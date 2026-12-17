@@ -16,6 +16,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 using namespace piano::a830;
@@ -54,6 +55,7 @@ std::string disassemble(const ProgramInfo& info)
     isa_decode_options options{};
     options.gpu_id = 830;
     options.show_errors = true;
+    options.branch_labels = true;
     ir3_isa_disasm(const_cast<uint32_t*>(info.binary.data()), int(info.instruction_units * 128), stream, &options);
     fclose(stream);
     std::unique_ptr<char, decltype(&std::free)> owner(raw, std::free);
@@ -376,7 +378,74 @@ int main()
         if (fbf_assembly[0] == fbf_assembly[1])
             throw std::runtime_error("pad P17 fbf=1 circle and superellipse produced identical ir3");
 
-        std::puts("PASS graphics-corner-ir3: linked CA circle/superellipse and pad P17 FBF pairs retain analytic norms, input_attachment_mask=1, bindless and dsx/dsy");
+        // 3) Real QuartzCore Liquid Glass shaders (Safari BR_SP fault sites):
+        //    no (eq)/(eogm)/(eolm) inside branch-nested control flow, merged with (jp), or on (rptN)nop.
+        auto verify_glass_eq = [&](const char* vs_name, const char* fs_name) {
+            auto pipeline = DirectGraphicsPipeline::compile(
+                {library, vs_name}, {library, fs_name}, {.color_formats = {80}});
+            const std::string asm_text = disassemble(pipeline.program(Program::Fragment));
+            std::vector<std::string> instrs;
+            std::unordered_map<std::string, size_t> labels;
+            size_t main_start = 0;
+            size_t pos = 0;
+            while (pos < asm_text.size()) {
+                const size_t nl = asm_text.find('\n', pos);
+                std::string line = asm_text.substr(pos, nl == std::string::npos ? asm_text.size() - pos : nl - pos);
+                pos = nl == std::string::npos ? asm_text.size() : nl + 1;
+                while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
+                    line.pop_back();
+                const size_t first = line.find_first_not_of(" \t");
+                if (first == std::string::npos) continue;
+                line.erase(0, first);
+                if (line.empty() || line[0] == ';') continue;
+                if (line.back() == ':' && line.size() >= 3 && line[0] == 'l' &&
+                    std::all_of(line.begin() + 1, line.end() - 1, [](unsigned char c) { return std::isdigit(c); })) {
+                    labels[line.substr(0, line.size() - 1)] = instrs.size();
+                    continue;
+                }
+                if (line.find("shpe") != std::string::npos)
+                    main_start = instrs.size() + 1;
+                instrs.push_back(std::move(line));
+            }
+            std::vector<std::pair<size_t, size_t>> branches;
+            for (size_t i = main_start; i < instrs.size(); ++i) {
+                const size_t hash = instrs[i].find("#l");
+                if (hash == std::string::npos) continue;
+                size_t end = hash + 2;
+                while (end < instrs[i].size() && std::isdigit(static_cast<unsigned char>(instrs[i][end])))
+                    ++end;
+                auto it = labels.find(instrs[i].substr(hash + 1, end - (hash + 1)));
+                if (it != labels.end() && it->second > i)
+                    branches.emplace_back(i, it->second);
+            }
+            size_t eq_count = 0;
+            for (size_t i = 0; i < instrs.size(); ++i) {
+                const std::string& s = instrs[i];
+                const bool has_eq = s.find("(eq)") != std::string::npos;
+                const bool has_eof = has_eq || s.find("(eogm)") != std::string::npos ||
+                                     s.find("(eolm)") != std::string::npos;
+                if (has_eof) {
+                    if (i < main_start)
+                        throw std::runtime_error(std::string(fs_name) + ": end-of-feature flag in preamble: " + s);
+                    if (s.find("(jp)") != std::string::npos)
+                        throw std::runtime_error(std::string(fs_name) + ": end-of-feature flag merged with (jp): " + s);
+                    if (s.find("(rpt") != std::string::npos)
+                        throw std::runtime_error(std::string(fs_name) + ": end-of-feature flag on repeated nop: " + s);
+                    for (const auto& [src, dst] : branches) {
+                        if (src < i && i < dst)
+                            throw std::runtime_error(std::string(fs_name) + ": end-of-feature flag inside control flow: " + s);
+                    }
+                }
+                if (has_eq) ++eq_count;
+            }
+            if (eq_count != 1)
+                throw std::runtime_error(std::string(fs_name) + ": expected 1 top-level (eq)nop, got " +
+                                         std::to_string(eq_count));
+        };
+        verify_glass_eq("variable_blur_vert_lph", "glass_background_cr_lph");
+        verify_glass_eq("sdf_filter_vert_lph", "glass_background_sdf_cr_lph");
+
+        std::puts("PASS graphics-corner-ir3: linked CA circle/superellipse, pad P17 FBF pairs, and glass (eq) top-level placement verified");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL graphics-corner-ir3: %s\n", error.what());

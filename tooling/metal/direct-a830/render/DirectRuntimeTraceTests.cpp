@@ -7,12 +7,16 @@
 #include "DirectRenderEngine.hpp"
 #include "DirectRenderTransport.hpp"
 #include "DirectRenderMock.hpp"
+#include "DirectBrspAblation.h"
+#include "../gfx/DirectGraphicsPipeline.hpp"
+#include "../gfx/DirectGraphicsCompiler.h"
 #include "../pm4.hpp"
 #include "../RegisterPack.hpp"
 #include "../tex/DirectTextureIO.hpp"
 #include "adreno_pm4.xml.h"
 #include "fd6_hw.h"
 #include "a8xx_descriptors.xml.h"
+#include "freedreno/isa/ir3-isa.h"
 
 #include <IOSurface/IOSurface.h>
 #import <Foundation/Foundation.h>
@@ -2231,4 +2235,148 @@ void live_image_capture(std::span<const uint8_t> library)
     std::cout << "Live image capture: linear/IOSurface, UBWC, tiled RGBA16F, unaligned-pitch, "
                  "deduplication, match=, images_max=/64-pass cap, byte cap, feedback snapshot, "
                  "and unwritable-dir safety all verified\n";
+}
+
+namespace {
+
+std::string disassemble_a830(const gfx::ProgramInfo& info)
+{
+    char* raw = nullptr;
+    size_t bytes = 0;
+    FILE* stream = open_memstream(&raw, &bytes);
+    require(stream != nullptr, "open_memstream for ir3_isa_disasm");
+    isa_decode_options options{};
+    options.gpu_id = 830;
+    options.show_errors = true;
+    options.branch_labels = true;
+    ir3_isa_disasm(const_cast<uint32_t*>(info.binary.data()),
+                   int(info.instruction_units * 128), stream, &options);
+    require(fclose(stream) == 0, "close ir3_isa_disasm stream");
+    std::unique_ptr<char, decltype(&std::free)> owned(raw, std::free);
+    require(raw && bytes > 0, "non-empty A830 ir3 disassembly");
+    return std::string(raw, bytes);
+}
+
+void verify_end_of_feature_flags_outside_cf(std::string_view disasm, std::string_view tag,
+                                            bool require_eq_before_ldg4)
+{
+    std::vector<std::string> instrs;
+    std::unordered_map<std::string, size_t> labels;
+    size_t main_start = 0;
+
+    size_t pos = 0;
+    while (pos < disasm.size()) {
+        const size_t nl = disasm.find('\n', pos);
+        std::string line(disasm.substr(pos, nl == std::string_view::npos ? disasm.size() - pos : nl - pos));
+        pos = nl == std::string_view::npos ? disasm.size() : nl + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
+            line.pop_back();
+        const size_t first = line.find_first_not_of(" \t");
+        if (first == std::string::npos)
+            continue;
+        line.erase(0, first);
+        if (line.empty() || line[0] == ';')
+            continue;
+        if (line.back() == ':' && line.size() >= 3 && line[0] == 'l' &&
+            std::all_of(line.begin() + 1, line.end() - 1, [](unsigned char c) { return std::isdigit(c); })) {
+            labels[line.substr(0, line.size() - 1)] = instrs.size();
+            continue;
+        }
+        if (line.find("shpe") != std::string::npos)
+            main_start = instrs.size() + 1;
+        instrs.push_back(std::move(line));
+    }
+
+    // Collect forward branch intervals (branch_idx, target_idx) inside the main shader body.
+    std::vector<std::pair<size_t, size_t>> forward_branches;
+    for (size_t i = main_start; i < instrs.size(); ++i) {
+        const std::string& s = instrs[i];
+        const size_t hash = s.find("#l");
+        if (hash == std::string::npos)
+            continue;
+        size_t end = hash + 2;
+        while (end < s.size() && std::isdigit(static_cast<unsigned char>(s[end])))
+            ++end;
+        const std::string target = s.substr(hash + 1, end - (hash + 1));
+        const auto it = labels.find(target);
+        if (it != labels.end() && it->second > i)
+            forward_branches.emplace_back(i, it->second);
+    }
+
+    auto nesting_depth = [&](size_t idx) -> size_t {
+        size_t depth = 0;
+        for (const auto& [src, dst] : forward_branches) {
+            if (src < idx && idx < dst)
+                ++depth;
+        }
+        return depth;
+    };
+
+    size_t eq_count = 0;
+    size_t first_eq_idx = std::string::npos;
+    size_t ldg4_idx = std::string::npos;
+
+    for (size_t i = 0; i < instrs.size(); ++i) {
+        const std::string& s = instrs[i];
+        const bool has_eq = s.find("(eq)") != std::string::npos;
+        const bool has_eogm = s.find("(eogm)") != std::string::npos;
+        const bool has_eolm = s.find("(eolm)") != std::string::npos;
+        const bool has_eof_flag = has_eq || has_eogm || has_eolm;
+
+        if (has_eof_flag) {
+            if (i < main_start)
+                throw std::runtime_error(std::string(tag) + ": end-of-feature flag inside preamble: " + s);
+            if (s.find("(jp)") != std::string::npos)
+                throw std::runtime_error(std::string(tag) + ": end-of-feature flag merged with (jp): " + s);
+            if (s.find("(rpt") != std::string::npos)
+                throw std::runtime_error(std::string(tag) + ": end-of-feature flag on repeated nop: " + s);
+            if (const size_t depth = nesting_depth(i); depth != 0)
+                throw std::runtime_error(std::string(tag) + ": end-of-feature flag inside control flow (depth=" +
+                                         std::to_string(depth) + "): " + s);
+        }
+        if (has_eq) {
+            ++eq_count;
+            if (first_eq_idx == std::string::npos)
+                first_eq_idx = i;
+        }
+        if (i >= main_start && s.find("ldg.") != std::string::npos && s.find(", 4") != std::string::npos &&
+            ldg4_idx == std::string::npos) {
+            ldg4_idx = i;
+        }
+    }
+
+    require(eq_count == 1, std::string(tag) + ": expected exactly 1 top-level (eq)nop, got " + std::to_string(eq_count));
+    if (require_eq_before_ldg4) {
+        require(ldg4_idx != std::string::npos, std::string(tag) + ": expected post-reconvergence ldg ..., 4");
+        require(first_eq_idx < ldg4_idx,
+                std::string(tag) + ": expected top-level (eq)nop before post-reconvergence ldg ..., 4");
+    }
+}
+
+} // namespace
+
+void brsp_divergent_eq(std::span<const uint8_t> library)
+{
+    const std::array<std::pair<const char*, uint32_t>, 3> modes{{
+        {"default", PIANO_BRSP_ABLATE_NONE},
+        {"no-preamble", PIANO_BRSP_ABLATE_B},
+        {"no-mergedregs", PIANO_BRSP_ABLATE_F},
+    }};
+
+    for (const auto& [name, mask] : modes) {
+        struct MaskGuard {
+            uint32_t prev;
+            explicit MaskGuard(uint32_t m) : prev(gfx_set_compile_ablate_mask(m)) {}
+            ~MaskGuard() { gfx_set_compile_ablate_mask(prev); }
+        } guard(mask);
+
+        auto compiled = gfx::DirectGraphicsPipeline::compile(
+            {library, "quad_vs"}, {library, "divergent_eq_fs"},
+            {.color_formats = {uint32_t(rop::PixelFormat::BGRA8Unorm)}});
+        const std::string disasm = disassemble_a830(compiled.program(gfx::Program::Fragment));
+        verify_end_of_feature_flags_outside_cf(disasm, std::string("divergent_eq_fs[") + name + "]", true);
+    }
+    std::cout << "BR_SP divergent (eq): verified single top-level (eq)nop outside control flow, "
+                 "separate from (jp) and (rptN), before post-reconvergence ldg.u32 ..., 4 "
+                 "(default, no-preamble, no-mergedregs)\n";
 }

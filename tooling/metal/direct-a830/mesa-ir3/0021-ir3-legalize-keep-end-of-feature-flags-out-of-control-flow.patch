@@ -1,0 +1,235 @@
+From: Piano Direct A830 <piano@local>
+Subject: [PATCH] ir3/legalize: keep (eq)/(eolm)/(eogm) out of control flow, (jp), and (rptN)nop
+
+feature_usage_sched() documents that end-of-feature NOP flags ((eq), (eolm),
+(eogm)) cannot be used inside control flow, yet only excludes the preamble
+(OPC_SHPE). On Adreno 830 (dual-wave dispatch), placing (eq) inside divergent
+control flow — e.g. QuartzCore glass_background_cr_lph emitting (eq)(rpt2)nop
+in the THEN arm while helper fibers are parked on the branch stack for the
+ELSE arm, followed by (eq)(jp)nop in ELSE — desynchronizes ALU and cat6/LSU
+helper masking after reconvergence: mov rLo/rHi does not overwrite the helper
+fiber's address pair, while the immediately following ldg.u32 ..., g[rLo], 4
+still issues a global load from the helper's stale pre-(eq) registers, causing
+BR_SP SMMU translation faults.
+
+Track per-block branch-stack nesting (in_control_flow) in
+ir3_calc_reconvergence() across both wave-pair and thread divergence, plus
+predicated regions (predt/predf..prede) in feature_usage_sched(). Defer live
+end-of-feature flags across control-flow blocks to the first fully reconverged
+top-level block, never merge them onto a repeated (rptN)nop, and keep (jp) on
+a preceding nop before the flagged nop so reconvergence completes first.
+---
+--- a/src/freedreno/ir3/ir3.h
++++ b/src/freedreno/ir3/ir3.h
+@@ -765,6 +765,11 @@
+     */
+    bool wave_reconvergence_point;
+ 
++   /* True when the block executes while any thread- or wave-pair
++    * reconvergence point is outstanding on the branch stack.
++    */
++   bool in_control_flow;
++
+    bool in_early_preamble;
+ 
+    /* Track instructions which do not write a register but other-
+--- a/src/freedreno/ir3/ir3_reconvergence.c
++++ b/src/freedreno/ir3/ir3_reconvergence.c
+@@ -361,42 +361,42 @@
+          blocks[blocks[block->index].first_divergent_pred].divergence_count++;
+       }
+    }
+-
+-   /* If we've already calculated the branchstack in the first pass,
+-    * we can skip doing it a 2nd time
+-    */
+-   if (so->branchstack)
+-      goto out;
+ 
++   const bool calc_branchstack = !so->branchstack;
+    unsigned rc_level = 0;
+    foreach_block (block, &so->ir->block_list) {
+       if (block->reconvergence_point)
+          rc_level--;
+ 
+-      /* Account for lowerings that produce divergent control flow. */
+-      foreach_instr (instr, &block->instr_list) {
+-         switch (instr->opc) {
+-         case OPC_SCAN_MACRO:
+-            so->branchstack = MAX2(so->branchstack, rc_level + 2);
+-            break;
+-         case OPC_BALLOT_MACRO:
+-         case OPC_READ_COND_MACRO:
+-         case OPC_ELECT_MACRO:
+-         case OPC_READ_FIRST_MACRO:
+-            so->branchstack = MAX2(so->branchstack, rc_level + 1);
+-            break;
+-         default:
+-            break;
++      if (rc_level > 0)
++         block->in_control_flow = true;
++
++      if (calc_branchstack) {
++         /* Account for lowerings that produce divergent control flow. */
++         foreach_instr (instr, &block->instr_list) {
++            switch (instr->opc) {
++            case OPC_SCAN_MACRO:
++               so->branchstack = MAX2(so->branchstack, rc_level + 2);
++               break;
++            case OPC_BALLOT_MACRO:
++            case OPC_READ_COND_MACRO:
++            case OPC_ELECT_MACRO:
++            case OPC_READ_FIRST_MACRO:
++               so->branchstack = MAX2(so->branchstack, rc_level + 1);
++               break;
++            default:
++               break;
++            }
+          }
+       }
+ 
+       rc_level += blocks[block->index].divergence_count;
+ 
+-      so->branchstack = MAX2(so->branchstack, rc_level);
++      if (calc_branchstack)
++         so->branchstack = MAX2(so->branchstack, rc_level);
+    }
+    assert(rc_level == 0);
+ 
+-out:
+    ralloc_free(mem_ctx);
+ }
+ 
+@@ -405,6 +405,10 @@
+ {
+    so->branchstack = 0;
+ 
++   foreach_block (block, &so->ir->block_list) {
++      block->in_control_flow = false;
++   }
++
+    if (so->compiler->info->props.has_dual_wave_dispatch &&
+        (ir3_shader_compute(so) ||
+         so->type == MESA_SHADER_FRAGMENT)) {
+--- a/src/freedreno/ir3/ir3_legalize.c
++++ b/src/freedreno/ir3/ir3_legalize.c
+@@ -1895,6 +1895,11 @@
+     * using the feature will result in uses_feature_end = true for their block.
+     */
+    bool uses_feature_end;
++
++   /* Whether the block executes inside branch-nested or predicated control
++    * flow where end-of-feature flags ((eq)/(eolm)/(eogm)) are not allowed.
++    */
++   bool in_cf;
+ };
+ 
+ /* There are NOP flags which signify that certain feature will not be used after
+@@ -1915,10 +1920,12 @@
+                     uint32_t new_flag)
+ {
+    bool uses_feature = false;
++   bool in_pred = false;
+ 
+    foreach_block (block, &ir->block_list) {
+       struct ir3_end_of_feature_block_data *bd =
+          rzalloc(ctx, struct ir3_end_of_feature_block_data);
++      bd->in_cf = block->in_control_flow || in_pred;
+       foreach_instr (instr, &block->instr_list) {
+          if (check_instr(instr)) {
+             uses_feature = true;
+@@ -1936,6 +1943,11 @@
+             bd->uses_feature_beginning = true;
+             bd->uses_feature_end = true;
+          }
++
++         if (instr->opc == OPC_PREDT || instr->opc == OPC_PREDF)
++            in_pred = true;
++         else if (instr->opc == OPC_PREDE)
++            in_pred = false;
+       }
+ 
+       block->data = bd;
+@@ -1972,6 +1984,36 @@
+       }
+    } while (progress);
+ 
++   /* End-of-feature flags ((eq)/(eolm)/(eogm)) must not execute inside
++    * branch-nested or predicated control flow: on dual-wave / divergent
++    * paths a parked helper fiber can survive an inner (eq) and later issue
++    * cat6 loads from stale pre-(eq) address registers. Keep the feature
++    * live across any control-flow block it enters so the flag is placed at
++    * the first fully reconverged block outside control flow.
++    */
++   do {
++      progress = false;
++      foreach_block (block, &ir->block_list) {
++         struct ir3_end_of_feature_block_data *bd = block->data;
++         if (!bd->in_cf || bd->uses_feature_end)
++            continue;
++
++         bool live_in = bd->uses_feature_beginning;
++         for (unsigned i = 0; !live_in && i < block->physical_predecessors_count;
++              i++) {
++            struct ir3_end_of_feature_block_data *pred_bd =
++               block->physical_predecessors[i]->data;
++            if (pred_bd->uses_feature_end)
++               live_in = true;
++         }
++
++         if (live_in) {
++            bd->uses_feature_end = true;
++            progress = true;
++         }
++      }
++   } while (progress);
++
+    /* Now, we need to determine the points where the feature become
+     * unused.
+     */
+@@ -2049,14 +2091,25 @@
+          first_instr = instr;
+       }
+ 
++      struct ir3_instruction *block_first =
++         list_is_empty(&block->instr_list)
++            ? NULL
++            : list_first_entry(&block->instr_list, struct ir3_instruction,
++                               node);
++      const bool is_jp_block = block->reconvergence_point ||
++                               block->wave_reconvergence_point ||
++                               (block_first && (block_first->flags & IR3_INSTR_JP));
++
+       bool killed = false;
+       bool expensive_instruction_in_block = false;
+       if (first_instr) {
+          foreach_instr_from (instr, first_instr, &block->instr_list) {
+-            /* If there's already a nop, we don't have to worry about whether to
+-             * insert one.
++            /* If there's already a plain, non-reconvergence nop, reuse it.
++             * Never attach end-of-feature flags to a repeated (rptN)nop or
++             * to the (jp) reconvergence instruction itself.
+              */
+-            if (instr->opc == OPC_NOP) {
++            if (instr->opc == OPC_NOP && instr->repeat == 0 &&
++                !(is_jp_block && instr == block_first)) {
+                instr->flags |= new_flag;
+                killed = true;
+                break;
+@@ -2081,6 +2134,16 @@
+          struct ir3_cursor cursor = first_instr ? ir3_before_instr(first_instr)
+                                                 : ir3_before_terminator(block);
+          struct ir3_builder build = ir3_builder_at(cursor);
++         if (is_jp_block && first_instr == block_first) {
++            /* Keep (jp) on its own leading nop so reconvergence completes
++             * before the end-of-feature flag executes.
++             */
++            struct ir3_instruction *jp_nop = ir3_NOP(&build);
++            if (block_first && (block_first->flags & IR3_INSTR_JP)) {
++               block_first->flags &= ~IR3_INSTR_JP;
++               jp_nop->flags |= IR3_INSTR_JP;
++            }
++         }
+          struct ir3_instruction *nop = ir3_NOP(&build);
+          nop->flags |= new_flag;
+       }
