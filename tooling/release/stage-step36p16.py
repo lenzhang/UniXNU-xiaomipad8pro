@@ -327,9 +327,9 @@ DIRECT_DYLIBS[63] = 'ee316f3167dd549b8d18e48dd2c47f7ae6708ced5f28caeda74d82778fa
 # Step 3.6.64 (2026-12-17, "display batch 1j"): batch 1i + the drag-lag fix: indexed draws take their index snapshot from a reused
 # serial-worker slab instead of one GPU buffer per draw (claude/display-batch1j-1217 765975cc2). RC1's audited KC batch is reused
 # (KC map 64 -> 54); pad1 over its installed Step 3.6.63 (--predecessor-step 63 --step63).
-DIRECT_SOURCE_64 = '765975cc258547a91af30e608ff1e09d52c71732'
-UNIFIED_EXECUTABLES[64] = {'pure-direct': 'cb0934e01d03625724998b22b10ee9b275766cfb6fe740f21e6dd6d1ea7450dd'}
-DIRECT_DYLIBS[64] = 'ee316f3167dd549b8d18e48dd2c47f7ae6708ced5f28caeda74d82778fafe65a'
+DIRECT_SOURCE_64 = '2869da8eded177a769f9eddbc9c779477b2be1db'
+UNIFIED_EXECUTABLES[64] = {'pure-direct': 'ac0fa8df50d5a5db326fb7b6577cd96b65d5dcd3f48ad4abeb209da490daac4d'}
+DIRECT_DYLIBS[64] = '8f90b33f3f83bf761972817e5abfcef77d2f28a52dfcb9c602baaf591be487a4'
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 # From Step 3.6.26 on the stager installs the _modver=1.0 FastRPC userland (--fastrpc-stage) here: the CLI, the
