@@ -3,6 +3,8 @@
 """Exercise the AIR CLI, validator and simulated queue without opening IOKit."""
 import os
 from pathlib import Path
+import pwd
+import shutil
 import struct
 import subprocess
 import sys
@@ -30,7 +32,7 @@ def instructions(data):
 
 
 def compile_fixture(runner, validator, source, entry, local, shared, addressing):
-    with tempfile.TemporaryDirectory(dir=Path.cwd()) as work:
+    with tempfile.TemporaryDirectory(prefix="direct-air-") as work:
         output = Path(work) / "air.spv"
         env = dict(os.environ, TMPDIR=work)
         stdout = run([runner, "--compile", source, entry, *local, "--emit-spirv", output], env=env)
@@ -74,7 +76,7 @@ def bench(runner, fixtures):
 
 
 def refused(runner, valid):
-    with tempfile.TemporaryDirectory(dir=Path.cwd()) as work:
+    with tempfile.TemporaryDirectory(prefix="direct-air-refused-") as work:
         file = Path(work) / "broken.metallib"
         file.write_bytes(b"MTLB")
         for args in ((file, "vector_add", "64", "1", "1"),
@@ -84,7 +86,92 @@ def refused(runner, valid):
             assert stdout.strip() and "binary_bytes=" not in stdout
 
 
+def _candidate_builds():
+    repo = Path(__file__).resolve().parents[3]
+    roots = [repo]
+    git_common = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--git-common-dir"],
+        capture_output=True, text=True, check=False,
+    )
+    if git_common.returncode == 0:
+        common_dir = Path(git_common.stdout.strip())
+        if not common_dir.is_absolute():
+            common_dir = (repo / common_dir).resolve()
+        common_root = common_dir.parent
+        if common_root not in roots:
+            roots.append(common_root)
+    user_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    for worktree in ("wt-land-check", "wt-nam-s37"):
+        wt = user_home / "scratch" / worktree
+        if wt not in roots:
+            roots.append(wt)
+    for root in roots:
+        for arch in ("arm64", "arm64e"):
+            yield root / "out/direct-a830" / arch
+
+
+def _run_default_suite():
+    validator = shutil.which("spirv-val")
+    if not validator and Path("/opt/homebrew/bin/spirv-val").is_file():
+        validator = "/opt/homebrew/bin/spirv-val"
+    if not validator:
+        print("SKIP: spirv-val not found in PATH or /opt/homebrew/bin")
+        return
+
+    required = (
+        "piano-direct-metal-compute",
+        "vector_add.air",
+        "vector_add.metallib",
+        "matmul_tiled.metallib",
+        "gaussian_blur.metallib",
+        "parallel_reduce.metallib",
+        "phase2_textures.metallib",
+        "gb71_compute.metallib",
+    )
+    explicit = os.environ.get("DIRECT_A830_BUILD")
+    candidates = [Path(explicit)] if explicit else list(_candidate_builds())
+    base = None
+    for build in candidates:
+        cand = build / "src/piano-direct-a830"
+        if all((cand / name).is_file() for name in required):
+            base = cand
+            break
+    if base is None:
+        if explicit:
+            raise SystemExit(f"FAIL: DIRECT_A830_BUILD lacks required AIR fixtures: {explicit}")
+        print("SKIP: direct-a830 build with piano-direct-metal-compute and metallib fixtures not found")
+        return
+
+    here = Path(__file__).resolve().parent
+    runner = str(base / "piano-direct-metal-compute")
+    for name, x, y, z, shared in (
+        ("vector_add", "64", "1", "1", "0"),
+        ("matmul_tiled", "8", "8", "1", "32768"),
+        ("gaussian_blur", "8", "8", "1", "0"),
+        ("parallel_reduce", "64", "1", "1", "256"),
+    ):
+        compile_fixture(runner, validator, str(base / f"{name}.metallib"), name, [x, y, z], shared, "physical64")
+    compile_fixture(runner, validator, str(base / "gb71_compute.metallib"),
+                    "gb_horizon_half", ["16", "2", "1"], "0", "logical")
+    compile_fixture(runner, validator, str(here / "kernels/vector_add.metal"),
+                    "vector_add", ["128", "1", "1"], "0", "physical64")
+    compile_fixture(runner, validator, str(base / "vector_add.air"),
+                    "vector_triad", ["64", "1", "1"], "0", "physical64")
+    generic = base / "generic_private.metallib"
+    if generic.is_file():
+        compile_fixture(runner, validator, str(generic), "generic_private", ["1", "1", "1"], "0", "physical64")
+    for entry in ("phase2_sobel", "phase2_gaussian_sample", "phase2_feature_match",
+                  "phase2_texture_uint", "phase2_texture_int"):
+        compile_fixture(runner, validator, str(base / "phase2_textures.metallib"),
+                        entry, ["8", "4", "1"], "0", "logical")
+    refused(runner, str(base / "vector_add.metallib"))
+    bench(runner, str(base))
+
+
 if __name__ == "__main__":
+    if len(sys.argv) == 1:
+        _run_default_suite()
+        sys.exit(0)
     action, *args = sys.argv[1:]
     if action == "compile":
         runner, validator, source, entry, x, y, z, shared, *model = args
