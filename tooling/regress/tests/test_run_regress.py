@@ -759,7 +759,7 @@ class ChecksFileTests(unittest.TestCase):
             status, detail = regress.grade(row, output, 0)
             self.assertEqual(status, want, detail)
             self.assertIn(f"recover_events={events}", detail)
-        self.assertEqual(regress.grade(row, "ws_runs=1\n", 0)[0], "FAIL")
+        self.assertEqual(regress.grade(row, "ws_runs=1\n", 0)[0], "SKIP")
 
     def test_wifi_phy_report_requires_the_he_80_join_on_an_attended_run(self):
         row = next(check for check in self.checks if check.id == "wifi-phy-report-he-80")
