@@ -321,9 +321,9 @@ DIRECT_DYLIBS[62] = 'fe5c9c6584886fad1989483c0e9ec4ede5e9d21f74d2731efac239aed96
 # write-to-trigger SP_UPDATE_CNTL on every draw and graphics invalidates the bindless descriptor cache when a table reuses an upload
 # address (claude/display-batch1i-1217 5d05d411e). RC1's audited KC batch is reused (KC map 63 -> 54); pad1 over its installed
 # Step 3.6.62 (--predecessor-step 62 --step62).
-DIRECT_SOURCE_63 = 'PENDING'
-UNIFIED_EXECUTABLES[63] = {'pure-direct': 'PENDING'}
-DIRECT_DYLIBS[63] = 'PENDING'
+DIRECT_SOURCE_63 = '5d05d411e581516cc38466ede95ccff948069951'
+UNIFIED_EXECUTABLES[63] = {'pure-direct': '7e0bccd2b74679a0fbeabc9eeadb73ac9d275848b8e71d9142e96619a2d286f0'}
+DIRECT_DYLIBS[63] = 'ee316f3167dd549b8d18e48dd2c47f7ae6708ced5f28caeda74d82778fafe65a'
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 # From Step 3.6.26 on the stager installs the _modver=1.0 FastRPC userland (--fastrpc-stage) here: the CLI, the
