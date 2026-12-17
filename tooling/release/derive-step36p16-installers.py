@@ -12,7 +12,7 @@ REPO = Path(__file__).resolve().parents[2]
 # whose ESP records the installer ledger check admits. Step 3.6.24 was held at NO-GO and never installed, so Step 3.6.25
 # follows the installed Step 3.6.23 as Step 3.6.24 does, not the step before it. Step 3.6.26 follows the installed
 # Step 3.6.25 (the Path B ESPs its pins name); Step 3.6.27 the installed Step 3.6.26.
-INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25, 27: 26, 28: 27, 29: 28, 30: 29, 31: 30, 32: 31, 33: 32, 34: 33, 35: 34, 36: 35, 37: 36, 38: 37, 39: 38, 40: 39, 41: 40, 42: 41, 43: 42, 44: 43, 45: 44, 46: 45, 47: 46, 48: 46, 49: 48, 50: 48, 51: 50, 52: 50, 53: 51, 54: 52, 55: 54, 56: 54, 57: 54, 58: 54, 59: 54, 60: 54, 61: 54, 62: 54, 63: 54, 64: 54}
+INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25, 27: 26, 28: 27, 29: 28, 30: 29, 31: 30, 32: 31, 33: 32, 34: 33, 35: 34, 36: 35, 37: 36, 38: 37, 39: 38, 40: 39, 41: 40, 42: 41, 43: 42, 44: 43, 45: 44, 46: 45, 47: 46, 48: 46, 49: 48, 50: 48, 51: 50, 52: 50, 53: 51, 54: 52, 55: 54, 56: 54, 57: 54, 58: 54, 59: 54, 60: 54, 61: 54, 62: 54, 63: 54, 64: 54, 65: 64}
 # From Step 3.6.26 on the forward ESP replaces its ADT and boot menu as well (compose-step36p16.py FORWARD_BOOT_STEP):
 # the installer's ESP check takes the four replaced payloads and the menu digests the composer pinned per unit.
 FORWARD_BOOT_STEP = 26
@@ -265,11 +265,15 @@ def main():
     (kit / 'FREEZE').write_text(freeze + '\n')
     body = rename((old_kit / f'install-{old_release}.sh').read_text(), previous, step)
     body = replace_once(body, r'^FREEZE=[0-9a-f]{40}$', f'FREEZE={freeze}')
-    for name in ('archive_sha256', 'apply_sha256', 'trust_sha256', 'stage_sums_sha256',
-                 'kc_sha256', 'kc_26c60_sha256'):
+    for name in ('archive_sha256', 'apply_sha256', 'trust_sha256', 'stage_sums_sha256', 'kc_sha256'):
         body = body.replace(prior[name], pins[name]).replace(prior[name][:8], pins[name][:8])
-    for lane in ('kernel', 'kernel_26c60'):
-        body = body.replace(prior[lane]['sha256'], pins[lane]['sha256'])
+    body = body.replace(prior['kernel']['sha256'], pins['kernel']['sha256'])
+    if 'kc_26c60_sha256' in pins:
+        body = body.replace(prior['kc_26c60_sha256'], pins['kc_26c60_sha256']).replace(prior['kc_26c60_sha256'][:8], pins['kc_26c60_sha256'][:8])
+        body = body.replace(prior['kernel_26c60']['sha256'], pins['kernel_26c60']['sha256'])
+    else:
+        body = replace_once(body, r'^  file_is "26C60 standalone kernel" [^\n]+\n  file_is "26C60 kernel collection" [^\n]+$',
+                            '  item OK "26C60 lane" "omitted (beta1-only KC kit)"')
     live_sum = pins['predecessor_stage_sums_sha256']
     assert live_sum == prior['stage_sums_sha256']
     alternate_step = INSTALLED_PREDECESSOR.get(step)
