@@ -582,6 +582,45 @@ void descriptor_trace(std::span<const uint8_t> library)
 
     descriptor_checker_mutation();
 
+    // Mixed non-FBF + FBF + non-FBF pass (like WindowServer's fixed_frag_lph_cpf passes
+    // once isFramebufferReadSupported=YES): only FBF draws emit SP_PS_TEXMEMOBJ_BASE, so
+    // non-FBF draws in the same pass must not be checked against the pass-wide input heap.
+    {
+        RenderPass pass{.width = 64, .height = 32, .latency_sensitive = true};
+        pass.colors[0] = color(fixture.output.buffer, fixture.output.pitch);
+        auto mixed_pass = [&] {
+            RenderEncoder encoder(pass);
+            encoder.set_pipeline(fixture.program("quad_vs", "flat_fs"));
+            encoder.vertex().buffers[0] = {fixture.vertices};
+            encoder.draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4, .instance_count = 1});
+
+            encoder.set_pipeline(fixture.program("quad_vs", "fbf_accum_fs"));
+            encoder.vertex().buffers[0] = {fixture.vertices};
+            encoder.vertex().buffers[1] = {buffer(fixture.engine, std::array{0.f, 0.f, 0.f, 0.f})};
+            encoder.draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4, .instance_count = 1});
+
+            encoder.set_pipeline(fixture.program("quad_vs", "flat_fs"));
+            encoder.vertex().buffers[0] = {fixture.vertices};
+            encoder.draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4, .instance_count = 1});
+            return fixture.engine.encode(encoder);
+        };
+        std::filesystem::remove(out);
+        touch_trigger(trigger, "frames=1\nmatch=_fs\ndescriptors=1\n");
+        // Advance mtime by 1 s so re-arm fires immediately.
+        const timeval tv[2] = {{1700000100, 0}, {1700000100, 0}};
+        utimes(trigger.c_str(), tv);
+        fixture.submit(mixed_pass());
+        fixture.submit(mixed_pass());
+        const auto mixed_lines = read_lines(out);
+        require(any_starting(mixed_lines, "fbf-desc draw=1 "), "mixed pass traces FBF descriptor on draw 1");
+        require(any_starting(mixed_lines, "descriptor-read pass=1 chunk=0 draw=1 stage=fs input slot=0"),
+                "mixed pass validates and reads input attachment on FBF draw 1");
+        require(std::ranges::none_of(mixed_lines, [](const auto& line) {
+            return line.starts_with("descriptor-read ") && line.find(" input ") != std::string::npos &&
+                   (line.find(" draw=0 ") != std::string::npos || line.find(" draw=2 ") != std::string::npos);
+        }), "non-FBF draws in a mixed pass carry no input-attachment trace");
+    }
+
     std::filesystem::remove(trigger);
     std::filesystem::remove(out);
     std::filesystem::remove(dir);
