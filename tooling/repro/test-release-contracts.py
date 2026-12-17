@@ -273,14 +273,21 @@ class ManifestContracts(unittest.TestCase):
 class FirmwareWrapper(unittest.TestCase):
     def test_reads_darwinboot_pin_without_a_real_checkout(self):
         commit = pin_reader.read_pins(LOCK)['DarwinBoot']['commit']
+        nvram_headers = (
+            'package/include/PianoNvram.h',
+            'package/include/PianoNvramDisk.h',
+            'firmware/nvram/PianoNvramBoot.h',
+            'firmware/nvram/PianoNvramEfi.h',
+        )
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             device = root / "device's recipe"
-            for name in ('tooling/unixnu.sh', 'scripts/repo_manifest.py', LOCK.name):
+            for name in ('tooling/unixnu.sh', 'scripts/repo_manifest.py', LOCK.name, *nvram_headers):
                 write(device / name, (ROOT / name).read_bytes())
             research = root / 'sources'
             write(research / 'DarwinBoot/.git/HEAD', (commit + '\n').encode())
             write(research / 'DarwinBoot/example.txt', b'synthetic source')
+            write(research / 'DarwinBoot/DarwinBootPkg/Driver/placeholder.txt', b'driver dir')
             cli = write(research / 'UniXNU/unixnu', b'#!/bin/sh\nprintf "%s\\n" "$@"\n')
             cli.chmod(0o755)
             env = dict(child_env(root / 'bin'), UNIXNU_RESEARCH=str(research))
@@ -291,6 +298,9 @@ class FirmwareWrapper(unittest.TestCase):
             staged = device / 'out/deps/DarwinBoot'
             self.assertIn(f'DarwinBoot={staged}', result.stdout.splitlines())
             self.assertEqual((staged / 'example.txt').read_bytes(), b'synthetic source')
+            for header in nvram_headers:
+                self.assertEqual((staged / 'DarwinBootPkg/Driver' / Path(header).name).read_bytes(),
+                                 (ROOT / header).read_bytes())
             self.assertFalse((staged / '.git').exists())
 
 
