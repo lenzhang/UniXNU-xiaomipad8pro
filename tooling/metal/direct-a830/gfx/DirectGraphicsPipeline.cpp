@@ -81,7 +81,7 @@ std::vector<render::TraceConstant> trace_constants(std::span<const FunctionConst
         else if (type >= 81 && type <= 84) lanes(81, TraceScalar::signed_int, 8);
         else if (type >= 85 && type <= 88) lanes(85, TraceScalar::unsigned_int, 8);
         else if (type >= 121 && type <= 124) lanes(121, TraceScalar::floating, 2);
-        if (constant.bytes.size() == size_t(constant.width) * constant.components && constant.width <= 8)
+        if (source.bytes.size() == size_t(constant.width) * constant.components && constant.width <= 8)
             constant.bytes.assign(source.bytes.begin(), source.bytes.end());
         else
             constant.components = 1;
