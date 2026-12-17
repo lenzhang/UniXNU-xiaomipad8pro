@@ -980,6 +980,23 @@ class Flipper {
     // glyph-slot switch, base flips, and a stuck prior async flush stay synchronous.
     const bool doAsync = asyncCursor && !frame && !flush && !requireFrame && !retire && !cursorStaged &&
                          cursorMask == overlay::kCursorFlush && cursor && cursor->visible() && !asyncStuck;
+    // A pending flush can latch between any two shadow writes. Drain it before replacing a source word: a clipped mix of
+    // old SRC_XY and new SRC_SIZE (or a new address/stride) can fetch beyond the glyph and its four guard pages.
+    const bool rewritesCursorSource = cursorMask && cursor->visible() &&
+                                      (!cursorShown.visible() || cursorShown.addr != cursor->addr ||
+                                       cursorShown.stride != cursor->stride || cursorShown.rect.src != cursor->rect.src);
+    if (cursorAsyncPending && rewritesCursorSource) {
+      vsyncOn();
+      Latch prior = waitLatch(overlay::kCursorFlush);
+      vsyncOff();
+      if (!prior.ok) {
+        if (result) *result = Result::latch;
+        return done(prior);
+      }
+      cursorAsyncPending = false;
+      cursorAsyncSinceUs = 0;
+      rec.cursorHeld = -1;
+    }
     if (cursorMask) {
       // A failed readback can leave partially staged shadow registers.
       // Remember the write before touching either mixer.

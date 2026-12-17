@@ -3908,7 +3908,27 @@ static void testCursorAsyncNoVblankStarvation()
     CHECK(!glyph.refs && !alt.refs && !r.hw.liveCookies);
   }
 
-  // 6. 6 s drag at 120 Hz cursor + 60 Hz base AND 120 Hz cursor + 120 Hz base:
+  // 6. A VBlank between SRC_SIZE and SRC_XY must never latch a clipped mix that fetches past the glyph + guard pages.
+  {
+    Rig r;
+    CHECK(readyCursor(r));
+    FakeSurface glyph(testram::kWindowStretch + 0x6000000, 65536);
+    auto show = cursorReq(&glyph, -110, -110);
+    CHECK(r.f.requestCursor(show) == R::shown);
+    auto pending = cursorReq(&glyph, -100, -100);
+    CHECK(r.f.requestCursor(pending) == R::shown && r.dpu.pendingFlush == overlay::kCursorFlush);
+    r.dpu.latchAtWrite = 1;   // new SRC_SIZE (108x108), old SRC_XY (100,100): last byte 106815, beyond 81920 mapped bytes
+    auto clipped = cursorReq(&glyph, -20, -20);
+    CHECK(r.f.requestCursor(clipped) == R::shown);
+    r.dpu.fetch();            // the frame start that latched the mix also fetches it
+    CHECK(!r.f.fsr());
+    const uint32_t size = r.dpu.act(overlay::kCursorPipe, kSrcSize), xy = r.dpu.act(overlay::kCursorPipe, kSrcXy);
+    CHECK((xy & 0xffffu) + (size & 0xffffu) <= 128 && (xy >> 16) + (size >> 16) <= 128);
+    r.f.revert("model done");
+    CHECK(!glyph.refs && !r.hw.liveCookies);
+  }
+
+  // 7. 6 s drag at 120 Hz cursor + 60 Hz base AND 120 Hz cursor + 120 Hz base:
   //    base latches >= 95% of submitted within 6.0 s (720 VBlanks), cursor active coords keep up.
   for (unsigned baseHz : {60u, 120u}) {
     Rig r;
@@ -3951,7 +3971,7 @@ static void testCursorAsyncNoVblankStarvation()
     CHECK(!s0.refs && !s1.refs && !s2.refs && !glyph.refs && !r.hw.liveCookies);
   }
 
-  // 7. 6 s cursor-only motion (no base flips): latches every VBlank (720/720).
+  // 8. 6 s cursor-only motion (no base flips): latches every VBlank (720/720).
   {
     Rig r;
     CHECK(readyCursor(r));
