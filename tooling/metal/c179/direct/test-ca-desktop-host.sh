@@ -14,7 +14,9 @@
 #   clipped image and bordered keyboard keys), shadow (shadow panels with and without a shadowPath, the two shadow paths CA takes),
 #   blur (the vibrancy material path: a CABackdropLayer with gaussianBlur and vibrancy keys under a sidebar, plus a
 #   backgroundFilters panel), partial (frame 1 renders whole, then a changed text sublayer re-renders its region alone through
-#   CARenderer's update rect — the partial-redraw path), selectors (every row of ws-stack-selectors.txt, the Metal selectors
+#   CARenderer's update rect — the partial-redraw path), swap-sync (WindowServer's MetalContext::Flush -> IOMFB::swap_submit
+#   contract: every CARenderer and flush render pass must already be submitted to PianoA830 when commitAndWaitUntilSubmitted
+#   returns, so NativeGopDisplay reads a covering fence rather than a stale retired one), selectors (every row of ws-stack-selectors.txt, the Metal selectors
 #   SkyLight's compositor and the rest of
 #   the WindowServer stack send, is a method of the Direct object itself: WindowServer's CompositorMetal is not CARenderer, and a
 #   selector the host scene never sends still ends WindowServer on the tablet).
@@ -132,6 +134,7 @@ for variant; do
         wallpaper) env_variant=(WSDRAG_WALLPAPER="${CA_DESKTOP_WALLPAPER:-/System/Library/Wallpapers/.default/DefaultAerial.jpg}") ;;
         selectors) env_variant=(WSDRAG_SELREQUIRE="$here/ws-stack-selectors.txt") ;;
         iosprobe) env_variant=(WSDRAG_IOSPROBE=1) ;;
+        swap-sync) env_variant=(WSDRAG_SWAP_SYNC=1) ;;
         *) echo "unknown variant $variant" >&2; exit 2 ;;
     esac
     log="$out/$variant.log"
@@ -179,6 +182,7 @@ for variant; do
     draws=$(sed -n 's/^host_stats .* draws=\([0-9]*\).*/\1/p' "$log" | tail -1)
     caerr=$(sed -n 's/^census \([0-9]*\) ca-command-buffer-error.*/\1/p' "$log" | awk '{s+=$1} END {print s+0}')
     poison_pixels=$(sed -n 's/^poison_check=1 poison_pixels=\([0-9]*\).*/\1/p' "$log" | tail -1)
+    swap_sync_unsubmitted=$(sed -n 's/^swap_sync=1 unsubmitted_frames=\([0-9]*\).*/\1/p' "$log" | tail -1)
     status=$(sed -n 's/^frames=.* status=\([A-Z]*\).*/\1/p' "$log" | tail -1)
     if [ "$variant" = selectors ]; then
         missing=$(sed -n 's/^selectors rows=.* missing=\([0-9]*\).*/\1/p' "$log")
@@ -194,6 +198,7 @@ for variant; do
     if [ -n "$shipping_iosurface" ]; then reason="refused WindowServer-stack IOSurfaces:$shipping_iosurface"
     elif [ -n "$shipping_formats" ]; then reason="unsupported WindowServer-stack formats:$shipping_formats"
     elif [ -n "$poison_pixels" ] && [ "$poison_pixels" != 0 ]; then reason="heap poison in presented frame: $poison_pixels pixels"
+    elif [ -n "$swap_sync_unsubmitted" ] && [ "$swap_sync_unsubmitted" != 0 ]; then reason="unsubmitted frames at commitAndWaitUntilSubmitted return: $swap_sync_unsubmitted"
     elif [ "$rc" != 0 ]; then reason="exit $rc: $(grep -m1 -E 'Terminating|abort|reason|invalid descriptor|FAIL' "$log" | cut -c1-200)"
     elif [ "$unsupported" != 0 ]; then reason="$unsupported unsupported: $(grep -m1 'native-metal direct: unsupported ' "$log")"
     elif [ "${cberr:-x}" != 0 ] || [ "${plerr:-x}" != 0 ] || [ "$caerr" != 0 ]; then reason="errors: command_buffer=${cberr:-?} pipeline=${plerr:-?} ca=$caerr"

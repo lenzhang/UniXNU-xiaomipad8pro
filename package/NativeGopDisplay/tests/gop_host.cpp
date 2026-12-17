@@ -1141,6 +1141,9 @@ struct Config {
   int64_t fullPeriod = 400000;
   unsigned dropOneIn = 0;    // the family drops a queued frame swap that a newer frame swap follows, one in N (0: never)
   bool gapGuard = true;      // the driver makes a frame whole after a swap-number gap (SwapSequence)
+  // Async frontend submission delay (us): when > 200 us (swap_submit), the frame's GPU work reaches the ring AFTER
+  // prepareProgrammed() reads gpuFence(). Models Pure NativeAdrenoMetal's async commitAndWaitUntilSubmitted (2c4e2ea77).
+  int64_t submitDelay = 0;
 };
 struct Result {
   unsigned torn = 0, garbage = 0, idleChecks = 0, idleMismatches = 0, timeouts = 0, frames = 0, swaps = 0, deferred = 0;
@@ -1233,6 +1236,7 @@ private:
   const void *flippedSurface = nullptr;
   // the GPU
   uint32_t submitted = 0, retired = 0;
+  unsigned pendingSubmits = 0;
   int64_t gpuBusyUntil = 0;
   std::map<uint32_t, int64_t> retireTime;
   // WindowServer: the scene its frames show (each frame changes a part of it and draws all of it into its framebuffer)
@@ -1297,10 +1301,7 @@ private:
       lastUse[s.id] = now;
       s.claimed = true;
       const int frame = ++frameNumber;
-      const int64_t start = std::max(now, gpuBusyUntil), end = start + cfg.gpuMin + int64_t(random() % (cfg.gpuMax - cfg.gpuMin + 1));
-      gpuBusyUntil = end;
-      const uint32_t fence = ++submitted;
-      retireTime[fence] = end;
+      const int64_t gpuCost = cfg.gpuMin + int64_t(random() % (cfg.gpuMax - cfg.gpuMin + 1));
       // what this frame changes of the scene: mostly a small part, sometimes all of it, sometimes nothing
       Rect changed;
       const unsigned roll = random() % 10;
@@ -1321,20 +1322,35 @@ private:
         const uint32_t words[4] = {uint32_t(said.x), uint32_t(said.y), uint32_t(said.w), uint32_t(said.h)};
         dirty = dirtyRegion(true, words, kW, kH);
       }
-      at(start, [this, &s] {
-        markWrite(s);
-        s.writing = true;
-        for (uint32_t y = 0; y < kH; y++)
-          for (uint32_t x = 0; x < kW; x++) *s.pixels.word(x, y) = kGarbage;
-      });
-      at(end, [this, &s, frame, fence, picture] {
-        s.frame = frame;
-        for (uint32_t y = 0; y < kH; y++)
-          for (uint32_t x = 0; x < kW; x++) *s.pixels.word(x, y) = picture[size_t(y) * kW + x];
-        s.writing = false;
-        retired = std::max(retired, fence);
-        wakeFence();
-      });
+      auto enqueueGpu = [this, &s, frame, gpuCost, picture = std::move(picture)]() mutable {
+        const int64_t start = std::max(now, gpuBusyUntil), end = start + gpuCost;
+        gpuBusyUntil = end;
+        const uint32_t fence = ++submitted;
+        retireTime[fence] = end;
+        at(start, [this, &s] {
+          markWrite(s);
+          s.writing = true;
+          for (uint32_t y = 0; y < kH; y++)
+            for (uint32_t x = 0; x < kW; x++) *s.pixels.word(x, y) = kGarbage;
+        });
+        at(end, [this, &s, frame, fence, picture = std::move(picture)] {
+          s.frame = frame;
+          for (uint32_t y = 0; y < kH; y++)
+            for (uint32_t x = 0; x < kW; x++) *s.pixels.word(x, y) = picture[size_t(y) * kW + x];
+          s.writing = false;
+          retired = std::max(retired, fence);
+          wakeFence();
+        });
+      };
+      if (cfg.submitDelay > 0) {
+        pendingSubmits++;
+        at(now + cfg.submitDelay, [this, fn = std::move(enqueueGpu)]() mutable {
+          pendingSubmits--;
+          fn();
+        });
+      } else {
+        enqueueGpu();
+      }
       // the swap goes when the command buffer is scheduled, before the GPU finished it
       at(now + 200, [this, &s, dirty] {
         s.claimed = false;
@@ -1668,7 +1684,7 @@ private:
   // ---------------------------------------------------------------- checks
   bool idle() const
   {
-    if (copyBusy || slot.busy || hasCurrent || !queue.empty() || pipe.pending || gpuBusyUntil > now || waitingFence || unfinished)
+    if (copyBusy || slot.busy || hasCurrent || !queue.empty() || pipe.pending || gpuBusyUntil > now || waitingFence || unfinished || pendingSubmits)
       return false;
     for (const Surface &s : surfaces)
       if (s.writing || s.claimed) return false;
@@ -1893,6 +1909,26 @@ static void testSimulation()
     CHECK(r.finalMatches);
     std::printf("sim flip mode, GPU fences unavailable: %u frames, %u flips (%u uncovered), %u full copies, %u in-flight reads\n",
                 r.frames, r.flips, r.uncoveredFlips, r.copies, r.garbage);
+  }
+  {   // Async GPU submission after swap_submit (Pure NativeAdrenoMetal 2c4e2ea77): gpuFence() succeeds and returns the stale
+      // already-retired fence, so RC1's covered-only flip guard sees covered=1 (uncoveredFlips == 0) and flips the live surface
+      // before the GPU starts rasterizing kGarbage into it (torn > 0). Submitting before swap_submit closes torn to 0.
+    Config asyncSubmit;
+    asyncSubmit.flipMode = true;
+    asyncSubmit.gpuAnswers = true;
+    asyncSubmit.submitDelay = 1000;
+    asyncSubmit.seed = 1;
+    const Result bad = World(asyncSubmit).run();
+    CHECK(bad.uncoveredFlips == 0);
+    CHECK(bad.flips > 0);
+    CHECK(bad.torn > 0);
+    CHECK(bad.finalMatches);
+    Config syncSubmit = asyncSubmit;
+    syncSubmit.submitDelay = 0;
+    const Result good = World(syncSubmit).run();
+    CHECK(good.uncoveredFlips == 0 && good.flips > 0 && good.torn == 0 && good.garbage == 0 && good.finalMatches);
+    std::printf("sim flip mode, async submit after swap_submit: %u flips (%u uncovered), %u live-scanout writes (sync submit: %u)\n",
+                bad.flips, bad.uncoveredFlips, bad.torn, good.torn);
   }
 }
 
