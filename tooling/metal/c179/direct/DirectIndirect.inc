@@ -491,6 +491,8 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
 {
     try {
         auto* icb = directICB(self.device, buffer);
+        [self.commandBuffer holdReference:icb];
+        [self.commandBuffer holdReference:indirect];
         if (self.ended || !icb.compute || (!indirect && !directICBRange(range, icb.size)))
             throw std::invalid_argument("invalid Direct indirect compute execution");
 

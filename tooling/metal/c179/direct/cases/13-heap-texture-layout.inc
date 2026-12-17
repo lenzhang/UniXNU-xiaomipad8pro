@@ -87,8 +87,12 @@ bool reuseAfterCommand(id<MTLDevice> device, MTLTextureDescriptor* desc, NSUInte
         printf("heap-reuse heap=%lu release=%s timing=%s placed=%s used=%lu command=%d\n",
                (unsigned long)bytes, alias ? "alias" : "release", afterWait ? "after_wait" : "after_commit",
                second ? "yes" : "no", (unsigned long)heap.usedSize, int(command.status));
+        const bool reusable = alias || afterWait;
+        require((second != nil) == reusable, "retained heap range reuse did not match completion/alias state");
         if (!afterWait)
             [command waitUntilCompleted];
+        if (!second)
+            second = [heap newTextureWithDescriptor:desc];
         require(command.status == MTLCommandBufferStatusCompleted && !command.error,
                 "full-screen reuse clear command failed");
         return second != nil && heap.usedSize == [device heapTextureSizeAndAlignWithDescriptor:desc].size;
@@ -176,7 +180,8 @@ bool reuseWhileHeld(id<MTLDevice> device, MTLTextureDescriptor* desc, NSUInteger
         id<MTLBuffer> freeNextVertices = [freeVertexHeap newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
         printf("unretained-refs pending attachment=%d sampled=%d vertex=%d\n",
                freeNext != nil, freeNextSampled != nil, freeNextVertices != nil);
-        require(freeNext != nil, "unretained command unexpectedly retained its attachment");
+        require(freeNext != nil && freeNextSampled == nil && freeNextVertices == nil,
+                "unretained attachment or pre-existing render-operation ownership changed");
 
         releaseFence();
         [first waitUntilCompleted];
@@ -188,6 +193,12 @@ bool reuseWhileHeld(id<MTLDevice> device, MTLTextureDescriptor* desc, NSUInteger
         id<MTLTexture> afterAttachment = [attachmentHeap newTextureWithDescriptor:desc];
         id<MTLTexture> afterSampled = [sampledHeap newTextureWithDescriptor:desc];
         id<MTLBuffer> afterVertices = [vertexHeap newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+        // The unretained render operations release their own captures at the
+        // same terminal point; all three ranges must then be reusable.
+        if (!freeNextSampled)
+            freeNextSampled = [freeSampledHeap newTextureWithDescriptor:desc];
+        if (!freeNextVertices)
+            freeNextVertices = [freeVertexHeap newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
         const auto need = [device heapTextureSizeAndAlignWithDescriptor:desc].size;
         printf("retained-refs completed attachment=%d sampled=%d vertex=%d used=%lu/%lu/%lu/%lu\n",
                afterAttachment != nil, afterSampled != nil, afterVertices != nil,
@@ -195,7 +206,8 @@ bool reuseWhileHeld(id<MTLDevice> device, MTLTextureDescriptor* desc, NSUInteger
                (unsigned long)vertexHeap.usedSize, (unsigned long)aliasHeap.usedSize);
         return afterAttachment && afterSampled && afterVertices && freeNextSampled && freeNextVertices &&
                attachmentHeap.usedSize == need && sampledHeap.usedSize == need &&
-               vertexHeap.usedSize == bytes && aliasHeap.usedSize == need;
+               vertexHeap.usedSize == bytes && aliasHeap.usedSize == need &&
+               freeHeap.usedSize == need && freeSampledHeap.usedSize == need && freeVertexHeap.usedSize == bytes;
     }
 }
 
