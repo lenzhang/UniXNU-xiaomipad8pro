@@ -367,6 +367,13 @@ def manifest_tests(tmp):
     stage.check_file({'dest': f'{pp}/MacOS/PianoTablet', 'build': 'cc', 'arch': stage.FAT_ARCH, 'trust': False, 'mode': '0755',
                       'source': 'configs/userland.toml'}, {'name': 'u', 'planned': False}, probs)
     check(not probs, 'a fat cc file with trust = false passes the manifest check')
+    if sys.platform == 'darwin':
+        stage._TOOLCHAIN = None
+        tc1 = stage.toolchain()
+        stage._TOOLCHAIN = None
+        tc2 = stage.toolchain()
+        check(bool(tc1) and tc1 == tc2 and 'xcodebuild: error:' not in tc1 and 'xcrun: error:' not in tc1,
+              'toolchain(): stable across fresh evaluations with no xcrun/xcodebuild errors')
 
 
 # ---- 2. the installer --------------------------------------------------------------------------------------------------------

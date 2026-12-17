@@ -976,15 +976,45 @@ def name_script(job, scripts):
 _TOOLCHAIN = None
 
 
+def sdk_version(sdk_path):
+    """The SDK's Version from its SDKSettings.json or SDKSettings.plist, without invoking xcodebuild."""
+    root = Path(sdk_path)
+    for name, loader in (('SDKSettings.json', lambda p: json.loads(p.read_text(encoding='utf-8'))),
+                         ('SDKSettings.plist', lambda p: plistlib.loads(p.read_bytes()))):
+        settings = root / name
+        if settings.is_file():
+            try:
+                version = loader(settings).get('Version')
+            except (OSError, ValueError):
+                continue
+            if isinstance(version, str) and version:
+                return version
+    return ''
+
+
 def toolchain():
     """What a build depends on beyond its sources: clang, Swift, ld and the SDK."""
     global _TOOLCHAIN
     if _TOOLCHAIN is None:
         parts = []
-        for command in (['xcrun', 'clang', '--version'], ['xcrun', '--show-sdk-path'], ['xcrun', '--show-sdk-version'],
-                        ['xcrun', 'ld', '-v'], ['xcrun', 'swiftc', '--version']):
+        # Query --sdk macosx explicitly: plain `xcrun --show-sdk-version` invokes xcodebuild on the default
+        # CommandLineTools SDK path when xcode-select points to Xcode, failing with a timestamped ResultBundle
+        # error path that would invalidate every build stamp on every run.
+        for command in (['xcrun', 'clang', '--version'],
+                        ['xcrun', '--sdk', 'macosx', '--show-sdk-path'],
+                        ['xcrun', '--sdk', 'macosx', '--show-sdk-version'],
+                        ['xcrun', 'ld', '-v'],
+                        ['xcrun', 'swiftc', '--version']):
             r = sh(command, timeout=60, capture_output=True, text=True)
+            if r.returncode:
+                raise SystemExit(f'toolchain check failed ({shlex.join(command)}): {(r.stdout + r.stderr).strip()}')
             parts.append((r.stdout + r.stderr).strip())
+        default_sdk = sh(['xcrun', '--show-sdk-path'], timeout=60, capture_output=True, text=True)
+        if default_sdk.returncode == 0 and default_sdk.stdout.strip():
+            sdk_path = Path(default_sdk.stdout.strip()).resolve()
+            parts.append(str(sdk_path))
+            if version := sdk_version(sdk_path):
+                parts.append(version)
         _TOOLCHAIN = '\n'.join(parts)
     return _TOOLCHAIN
 
