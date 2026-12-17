@@ -333,9 +333,9 @@ DIRECT_DYLIBS[64] = '8f90b33f3f83bf761972817e5abfcef77d2f28a52dfcb9c602baaf591be
 # Step 3.6.65 (2026-12-17, "cursor-swap KC"): pad1 installed Step 3.6.64 + NativeGopDisplay/PianoDpu cursor-swap fix
 # (own audited beta1 KC kit audited-kcs-s36p65 at aebedae00, KC map 65 -> 65; K-beta1.macho 1140cdb505f2 reused, not rebuilt).
 # Userland unchanged from Step 3.6.64 unless the source commit changes Pure/Direct hashes; pad1 over installed 64 (--step64).
-DIRECT_SOURCE_65 = 'PENDING'
-UNIFIED_EXECUTABLES[65] = {'pure-direct': 'PENDING'}
-DIRECT_DYLIBS[65] = 'PENDING'
+DIRECT_SOURCE_65 = '2869da8eded177a769f9eddbc9c779477b2be1db'
+UNIFIED_EXECUTABLES[65] = {'pure-direct': 'ac0fa8df50d5a5db326fb7b6577cd96b65d5dcd3f48ad4abeb209da490daac4d'}
+DIRECT_DYLIBS[65] = '8f90b33f3f83bf761972817e5abfcef77d2f28a52dfcb9c602baaf591be487a4'
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 # From Step 3.6.26 on the stager installs the _modver=1.0 FastRPC userland (--fastrpc-stage) here: the CLI, the
