@@ -209,7 +209,7 @@ IOReturn A830Recovery::recoverClientExit()
     if(!shutdownRequested() && !lost() && !power_->guardLimit() && rops_.cancelledJobs && rops_.cancelledJobs(rops_.context))
         result=recoverNowLocked(A830FaultClientExit,0);
     /* A closed context can expedite one revive per loss episode. */
-    if(lost() && !clientReviveTried_) {
+    if(!shutdownRequested() && lost() && !clientReviveTried_) {
         clientReviveTried_=true;
         result=recoverNowLocked(A830FaultClientExit,0,true);
     }
@@ -479,8 +479,8 @@ IOReturn A830Recovery::recoverLocked(uint8_t cause,uint64_t detail,bool revive)
     __atomic_store_n(&running_,true,__ATOMIC_RELEASE);
     const uint64_t begin=env_.nowNs(env_.context);
     stats_.lastCause=cause;
-    if(cause==A830FaultWatchdog)++stats_.watchdogHangs;
-    if(hangClass(cause))adreno830_status_add32(&adreno830_status.hangs,1);
+    if(!revive && cause==A830FaultWatchdog)++stats_.watchdogHangs;
+    if(!revive && hangClass(cause))adreno830_status_add32(&adreno830_status.hangs,1);
     /* Stop admission and drain host register/table access before a reset. */
     if(closesQualification(cause))closeQualification(cause);
     else rops_.gate(rops_.context,A830GateRecovering,cause);
@@ -513,10 +513,11 @@ IOReturn A830Recovery::recoverLocked(uint8_t cause,uint64_t detail,bool revive)
     /* Context cancellation is a controlled reset. Counting it against the fault budget could lose every live client on exit. */
     const bool restartAllowed=config_.enabled &&
         (A830ContextReset(cause) || allowed(begin) || (revive && !strictMode()));
+    const uint64_t budgetOpens=config_.enabled && !restartAllowed?budgetOpensAt(begin):0;
     if(!qualification_ && !restartAllowed) {
         /* Final: the Lost gate faults every connection, so every job in flight is lost with it. */
         if(replay)stats_.jobsFailed+=rops_.failInflight(rops_.context);
-        loseLocked(cause,A830SRunning,cause,A830ReturnNotResponding,budgetOpensAt(begin));
+        loseLocked(cause,A830SRunning,cause,A830ReturnNotResponding,budgetOpens);
         return A830ReturnNotResponding;
     }
     Progress progress={this,begin,&env_};
@@ -545,7 +546,7 @@ IOReturn A830Recovery::recoverLocked(uint8_t cause,uint64_t detail,bool revive)
             if(strictMode())stage("strict-unsafe",off);
             ++stats_.failures;
             if(replay)stats_.jobsFailed+=rops_.failInflight(rops_.context);   /* final: lost with the Lost gate */
-            loseLocked(cause,A830SGmu,0,off);
+            loseLocked(cause,A830SGmu,0,off,budgetOpens);
             if(!daily_ && unsafe_)unsafe_(unsafeContext_,A830ExitOrigin::StrictOffFailed);
             return off;
         }
@@ -553,7 +554,7 @@ IOReturn A830Recovery::recoverLocked(uint8_t cause,uint64_t detail,bool revive)
     }
     if(!restartAllowed) {
         if(replay)stats_.jobsFailed+=rops_.failInflight(rops_.context);   /* final: lost with the Lost gate */
-        loseLocked(cause,A830SGmu,0,A830ReturnNotResponding);
+        loseLocked(cause,A830SGmu,0,A830ReturnNotResponding,budgetOpens);
         return A830ReturnNotResponding;
     }
     /* The GPU stopped: no fence moves now. The replay's plan: the culprit (a client's cause only) and the fence S6 restarts at. */
@@ -613,7 +614,7 @@ IOReturn A830Recovery::recoverLocked(uint8_t cause,uint64_t detail,bool revive)
         }
     }
     power_->endRecovery(true,level,bus);
-    __atomic_fetch_add(&stats_.recoveries,1u,__ATOMIC_RELAXED);
+    __atomic_fetch_add(&stats_.recoveries,1u,__ATOMIC_RELEASE);
     adreno830_status_add32(&adreno830_status.recoveries,1);
     const uint64_t end=env_.nowNs(env_.context);
     stats_.lastMs=uint32_t((end-begin)/NsPerMs);

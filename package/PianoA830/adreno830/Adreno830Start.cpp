@@ -12,6 +12,7 @@
 #include "A830CxGate.h"
 #include "A830Votes.h"
 #include "A830Smmu.h"
+#include "A830Sched.h"
 #include "A830GmuFirmware.h"
 #include "A830Gmu.h"
 #include "A830Hfi.h"
@@ -154,7 +155,7 @@ struct Adreno830Device {
     ArmSmmu4KIo smmu_raw;               /* pagani-gpu-trace: the io A830SmmuBindMmio bound, which smmu_io forwards to */
     A830Smmu smmu;
     void *smmu_fault_call;
-    void *smmu_poll_call;
+    A830Call *smmu_poll_call;
     uint32_t fault_lines[2];            /* the bottom half's: A830SmmuFaultLine this boot, [1] the GPU's bank, [0] the others */
     bool smmu_claimed;
     NativeAdrenoGmuMemory gmu_memory;
@@ -1051,7 +1052,7 @@ void scmWake(void *,const void *event) {os().wake(event);}
 int dwordWrite(void *,uint32_t reg,uint32_t value) {return writeDword(reg,value)?0:1;}
 int ringWrite(void *cookie,uint32_t reg,uint32_t value)
 {
-    if(reg==A8XX_CP_RB_WPTR && g830.powerBound())g830.smmu.kickGpuPoll();
+    if(reg==A8XX_CP_RB_WPTR && g830.powerBound() && !g830.recovery.shutdownRequested())g830.smmu.kickGpuPoll();
     return dwordWrite(cookie,reg,value);
 }
 int dwordRead(void *,uint32_t reg,uint32_t *value) {return readDword(reg,value)?0:1;}
@@ -1121,15 +1122,16 @@ void smmuFaultNotify(void *) {if(g830.smmu_fault_call && os().call_enter)os().ca
 #ifndef ADRENO830_HOST_TEST
 void smmuSchedulePoll(void *,uint32_t delayUs)
 {
-    uint64_t deadline;
-    clock_interval_to_deadline(delayUs,NSEC_PER_USEC,&deadline);
-    thread_call_enter_delayed(static_cast<thread_call_t>(g830.smmu_poll_call),deadline);
+    a830CallEnterDelayed(g830.smmu_poll_call,a830DeadlineAfterNs(uint64_t(delayUs)*1000));
 }
-void smmuPollWork(void *)
+void smmuPollWork(void *,void *)
 {
     const bool accessible=!g830.recovery.shutdownRequested() && g830.power_state.accessBegin(false);
     g830.smmu.runGpuPoll(accessible);
     if(accessible)g830.power_state.accessEnd(false);
+    // Recovery may have reopened while this call was dropping its pending poll.
+    else if(!g830.recovery.shutdownRequested() && g830.power_state.phase()==A830PowerActive &&
+            g830.fence.completed()!=g830.ring.lastSubmitted())g830.smmu.kickGpuPoll();
 }
 #endif
 int smmuAperture(void *,uint32_t bank,int64_t *x0)
@@ -1817,7 +1819,7 @@ IOReturn stageSmmu(Adreno830Device *d,Adreno830Failure *f)
     config.io=&d->smmu_io;config.phys=b->smmu.phys;
     config.platform={nullptr,smmuNow,smmuDelay,spiAttach,spiDisable,spiEnable,smmuFaultNotify,smmuAperture,smmuFences};
 #ifndef ADRENO830_HOST_TEST
-    if(!d->smmu_poll_call && os().call_allocate)d->smmu_poll_call=os().call_allocate(smmuPollWork,nullptr);
+    if(!d->smmu_poll_call)d->smmu_poll_call=a830CallAllocate(smmuPollWork,nullptr);
     if(d->smmu_poll_call)config.platform.schedule_gpu_poll=smmuSchedulePoll;
 #endif
     config.actlr=b->knobs.actlr;config.cb_gpu=b->cb_gpu;config.cb_gmu=b->cb_gmu;
@@ -2899,7 +2901,7 @@ void ropGate(void *,uint8_t gate,uint8_t cause)
     }
     else if(gate==A830GateOpen) {
         native_adreno_recovery_end(true,cause,&g830.recovery.snapshot());
-        if(g830.power_state.inFlight())g830.smmu.kickGpuPoll();
+        if(g830.fence.completed()!=g830.ring.lastSubmitted())g830.smmu.kickGpuPoll();
         traceRecoveryGate(gate);
     }
     else {native_adreno_recovery_end(false,cause,&g830.recovery.snapshot());traceRecoveryGate(gate);}
@@ -2919,7 +2921,11 @@ void ropRetryResult(void *,IOReturn result)
 {
     char line[72];
     snprintf(line,sizeof line,"LOST retry %s result=%#x",result==kIOReturnSuccess?"reopened":"failed",unsigned(result));
+#ifdef ADRENO830_MACOS
     boot_progress_gpu_event(line);
+#else
+    boot_progress_trace(line);
+#endif
 }
 void ropFenceSignal(void *) {g830.fence.wakeAll();}
 void ropIrqRestore(void *)
@@ -4472,9 +4478,11 @@ extern "C" size_t adreno830_gpu_state(char *out,size_t size)
     const uint64_t hold=__atomic_load_n(&gThermalHoldWord,__ATOMIC_ACQUIRE),zones=__atomic_load_n(&gThermalZoneWord,__ATOMIC_ACQUIRE);
     const uint32_t why=uint32_t(hold>>8)&255u;
     const A830DcvsStats &dcvs=g830.dcvs.stats();
-    const auto *gpuBank=g830.powerBound()?g830.smmu.bankState(g830.board->cb_gpu):nullptr;
+    const bool powerBound=g830.powerBound();
+    const auto *gpuBank=powerBound?g830.smmu.bankState(g830.board->cb_gpu):nullptr;
+    const uint64_t terminated=gpuBank?__atomic_load_n(&gpuBank->terminated,__ATOMIC_ACQUIRE):0;
     const uint64_t smmuFaults=gpuBank?__atomic_load_n(&gpuBank->faults,__ATOMIC_RELAXED):0;
-    const uint64_t terminated=gpuBank?__atomic_load_n(&gpuBank->terminated,__ATOMIC_RELAXED):0;
+    const uint32_t recoveries=powerBound?g830.recovery.recoveries():0;
     snprintf(out,size,"%s resumes=%u resume_lvl=%u hfi_dep=%s hfi_fallbacks=%u thermal_hold=%u hold_reason=%s "
              "faulted_zones=%02x missing_zones=%02x zone_episodes=%u zone_exclusions=%u zone_recoveries=%u "
              "smmu_faults=%llu recover_events=%u pf_recovers=%u pf_charged_single=%u faults_terminated=%llu recoveries=%u lost_events=%u",
@@ -4484,7 +4492,7 @@ extern "C" size_t adreno830_gpu_state(char *out,size_t size)
              kThermalHoldNames[why<=6?why:0],unsigned(hold>>16)&255u,unsigned(hold>>24)&255u,unsigned(hold>>32),
              unsigned(uint32_t(zones)),unsigned(zones>>32),static_cast<unsigned long long>(smmuFaults),
              g830.recovery.recoverEvents(),g830.recovery.pageFaultRecovers(),g830.recovery.pageFaultChargedSingle(),
-             static_cast<unsigned long long>(terminated),g830.recovery.recoveries(),g830.recovery.lostEvents());
+             static_cast<unsigned long long>(terminated),recoveries,g830.recovery.lostEvents());
     return strlen(out);
 }
 /* gpu-nolatch: machdep.piano_gpu_limits' reader (the guard thread's last published line; read-only). */

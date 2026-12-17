@@ -689,6 +689,7 @@ unsigned A830Smmu::drainFaults(void (*sink)(void *,const A830SmmuFault &),void *
     const unsigned drained=unsigned(faultsToDrain.size());
     for(const A830SmmuFault &fault:faultsToDrain) {
         ++banks_[fault.cb].faults;
+        if(fault.terminated)++banks_[fault.cb].terminated;
         sink(context,fault);
     }
     faultsToDrain.clear();
@@ -1526,7 +1527,7 @@ static void testQualifiedHfi()
     adreno830_gpu_state(state,sizeof state);
     CHECK(std::strstr(state,"hfi_dep=linux hfi_fallbacks=0"));
     CHECK(std::strstr(state,"thermal_hold=0 hold_reason=none faulted_zones=00 missing_zones=00 zone_episodes=0"));   // gpu-thermal-latch
-    CHECK(std::strstr(state,"smmu_faults=0 recover_events=0 pf_recovers=0 pf_charged_single=0"));
+    CHECK(std::strstr(state,"smmu_faults=0 recover_events=0 pf_recovers=0 pf_charged_single=0 faults_terminated=0 recoveries=0 lost_events=0"));
 
     faults["A830Hfi::start"]={kIOReturnIOError,A830S5StepM1,A830ReasonHfiStatus,1};
     CHECK(run(&board)==kIOReturnSuccess && adreno830_running() && called("A830Gmu::coldBoot")==2 &&
@@ -1908,6 +1909,16 @@ int main()
 #else
         CHECK(faultLines()==2*A830SmmuFaultLines);
 #endif
+        A830SmmuFault terminated=polled;
+        terminated.terminated=true;
+        faultsToDrain={terminated};
+        faultsNoted.clear();
+        const unsigned reports=called("A830Recovery::report");
+        smmuConfigSeen.platform.fault_notify(smmuConfigSeen.platform.cookie);
+        hostEntered->function(hostEntered->argument);
+        CHECK(faultsNoted.size()==1 && faultsNoted.back().terminated && called("A830Recovery::report")==reports);
+        adreno830_gpu_state(state,sizeof state);
+        CHECK(std::strstr(state,"faults_terminated=1 recoveries=0 lost_events=0"));
         adreno830_status_diag(false);adreno830_status_mode(0);logOn=0;logLines.clear();faultsNoted.clear();
     }
     /* A second start in the same boot is refused and changes nothing. */

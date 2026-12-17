@@ -27,6 +27,8 @@ struct A830SmmuModel {
     std::vector<uint64_t> tlbival;
     std::vector<std::pair<uint32_t,uint32_t>> s2cr_writes;   /* (slot, value) in order */
     uint32_t busy_left[Banks]{};
+    bool stalled[Banks]{};
+    unsigned terminate_resumes=0;
     uint32_t last_tlbiasid=0;
     ArmSmmu4KIo io{};
 
@@ -40,6 +42,8 @@ struct A830SmmuModel {
         std::memset(r,0,sizeof r);
         aborts=violations=tlbiasid=tlbiall=tlbsync=writes=reads=0;tlbival.clear();s2cr_writes.clear();
         for(auto &b:busy_left)b=0;
+        for(auto &b:stalled)b=false;
+        terminate_resumes=0;
         at(0x00)=0x002E0406;at(0x20)=0x4C017E18;at(0x24)=0x40000015;at(0x28)=0x5511;
         at(0x10)=0x00000002|(cache_lock?(1u<<26):0);at(0x48)=sgfsr;
         for(uint32_t n=0;n<Smrs;++n) {at(0x800+4*n)=0;at(0xC00+4*n)=0x03000018;}
@@ -102,8 +106,15 @@ struct A830SmmuModel {
             switch(in) {
             case 0x000:m->r[o/4]=value&~0x1000u;return 0;                 /* ASIDPNE is not kept */
             case 0x004:if(!(m->r[0x10/4]&(1u<<26)))m->r[o/4]=value;return 0;
+            case 0x008:
+                if(m->stalled[bank] && value==1 && m->at(cb(bank)+0x58)==(1u<<30)) {
+                    m->stalled[bank]=false;
+                    m->at(cb(bank)+0x58)=0;
+                    ++m->terminate_resumes;
+                }
+                return 0;
             case 0x010:m->r[o/4]=value|0x60u;return 0;                     /* TBI0/TBI1 read as 1 */
-            case 0x058:m->r[o/4]&=~value;return 0;                         /* write one to clear */
+            case 0x058:m->r[o/4]&=~(value&~(m->stalled[bank]?(1u<<30):0));return 0;
             case 0x610:++m->tlbiasid;m->last_tlbiasid=value;return 0;
             case 0x618:++m->tlbiall;return 0;
             case 0x7F0:++m->tlbsync;m->busy_left[bank]=m->tlb_busy;return 0;
@@ -131,6 +142,11 @@ struct A830SmmuModel {
     void fault(unsigned bank,uint32_t fsr,uint64_t far,uint16_t sid)
     {
         at(cb(bank)+0x58)|=fsr;set64(cb(bank)+0x60,far);at(cb(bank)+0x68)=0x11;at(0x1400+4*bank)=sid;
+    }
+    void stallFault(unsigned bank,uint32_t fsr,uint64_t far,uint16_t sid)
+    {
+        stalled[bank]=true;
+        fault(bank,fsr|(1u<<30),far,sid);
     }
 };
 
@@ -174,6 +190,20 @@ struct A830SmmuHostPlatform {
     bool fenced=false;
     uint32_t completed=0,issued=0;
     unsigned fence_reads=0;
+    uint64_t poll_due=0;
+    static void schedule(void *cookie,uint32_t delay_us)
+    {
+        auto *p=static_cast<A830SmmuHostPlatform *>(cookie);
+        MODEL_CHECK(!p->poll_due);
+        p->poll_due=p->clock+delay_us;
+    }
+    void runPoll(A830Smmu &smmu,bool accessible)
+    {
+        MODEL_CHECK(poll_due && poll_due>=clock);
+        clock=poll_due;
+        poll_due=0;
+        smmu.runGpuPoll(accessible);
+    }
     static void fences(void *cookie,uint32_t *completed,uint32_t *issued)
     {
         auto *p=static_cast<A830SmmuHostPlatform *>(cookie);

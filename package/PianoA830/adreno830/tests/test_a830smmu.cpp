@@ -36,7 +36,7 @@ static A830SmmuModel model;
 static unsigned cases;
 
 /* The context values each profile writes and the SMMU reads back (ASIDPNE is not kept). */
-static uint32_t sctlrRead() {return annibale()?0x27u:0x167u;}
+static uint32_t sctlrRead(unsigned cb) {return annibale()?(cb?0x27u:0x127u):0x167u;}
 static uint32_t tcrOf(unsigned cb) {return annibale()?0x00803519u:cb==0?0xB5A03520u:0x80803520u;}   /* CB0 with its guard */
 /* CB0's TCR for an aperture: the design's T0SZ (and the guard's T1SZ) follow the input size, 34 bits for 16 GiB (T0SZ 30). */
 static uint32_t tcrOf0(uint32_t aperture_gib)
@@ -269,10 +269,10 @@ static void takeOverCases(uint32_t aperture_gib)
     CHECK(gmuReport.step==NativeAdrenoGmuContext::Ready && gmuReport.output_bits==36 && gmuReport.streams==1);
     CHECK(model.at(0x800+4)==0x80000005 && model.at(0xC00+4)==0x302);
     CHECK(model.at(0x1000+8)==0x1F300 && model.at(0x1800+8)==1);
-    CHECK(model.at(cb2+0x30)==tcrOf(2) && model.at(cb2+0x10)==0x38071 && model.at(cb2)==sctlrRead());
+    CHECK(model.at(cb2+0x30)==tcrOf(2) && model.at(cb2+0x10)==0x38071 && model.at(cb2)==sctlrRead(2));
     CHECK(model.at64(cb2+0x20)==(uint64_t(3)<<48|gmu.tables().spans()[0].physical) && model.at64(cb2+0x28)==0);
     CHECK(model.at(cb2+0x38)==mair0() && model.at(cb2+0x3C)==0 && model.at(cb2+4)==(annibale()?cb2Actlr:0x303u));
-    CHECK(gmuReport.program.mismatch==0 && gmuReport.program.got.tcr2==0x38071 && gmuReport.program.got.sctlr==sctlrRead());
+    CHECK(gmuReport.program.mismatch==0 && gmuReport.program.got.tcr2==0x38071 && gmuReport.program.got.sctlr==sctlrRead(2));
     CHECK(gmuReport.program.actlr_read==(annibale()?cb2Actlr:0x303u) && gmuReport.program.context_offset==cb2);
     CHECK(gmuReport.program.actlr==(annibale()?0u:0x303u) && smmu.bankState(2)->actlr_written==!annibale());
     CHECK(stored(cb2+4)==!annibale());   /* annibale: the GMU bank's ACTLR is never stored */
@@ -299,7 +299,7 @@ static void takeOverCases(uint32_t aperture_gib)
     CHECK(gpu.smmu().arena()->bytes==gpu.apertureBytes() && gpu.smmu().stateHandle()->tables.table_pages==gpuReport.table_pages);
     CHECK(wcPages-wcBefore==(0x1C000+0x7000+0x8000+3*0x1000)/4096);   /* every kernel buffer write-combined */
     CHECK(model.at(0x800)==0x80000000 && model.at(0xC00)==0x300 && model.at(0x800+12)==0x80000001 && model.at(0xC00+12)==0x300);
-    CHECK(model.at(cb0+0x30)==tcrOf0(aperture_gib) && model.at(cb0)==sctlrRead() && model.at(cb0+4)==0x303 && model.at(cb0+0x38)==mair0());
+    CHECK(model.at(cb0+0x30)==tcrOf0(aperture_gib) && model.at(cb0)==sctlrRead(0) && model.at(cb0+4)==0x303 && model.at(cb0+0x38)==mair0());
     CHECK(gpuReport.program.actlr==0x303 && gpuReport.program.actlr_read==0x303 && smmu.bankState(0)->actlr_written);
     if(annibale())CHECK(model.at64(cb0+0x28)==0 && gpuReport.program.want.ttbr1==0);   /* TTBR1 0 whatever the guard */
     else CHECK(model.at64(cb0+0x28)==(uint64_t(1)<<48|gpu.guardTable()) && gpu.guardTable());
@@ -543,7 +543,7 @@ static void stormAndPollCases()
     CHECK(smmu.claimStream({0,0,0})==kIOReturnSuccess);
     ArmSmmu4KContextImage image{0x1F300,1,0x80803520,0x38011,0xFF44,0,0x1167,0,uint64_t(1)<<48|0x9A000000,uint64_t(1)<<48};
     A830SmmuReadback rb;
-    CHECK(smmu.programContext(0,image,0x303,0,&rb)==kIOReturnSuccess && !rb.mismatch && rb.sctlr==sctlrRead() && rb.tcr2==0x38071);
+    CHECK(smmu.programContext(0,image,0x303,0,&rb)==kIOReturnSuccess && !rb.mismatch && rb.sctlr==sctlrRead(0) && rb.tcr2==0x38071);
     CHECK(smmu.routeStream({0,0,0})==kIOReturnSuccess);
     if(!annibale()) {
         /* A level line nobody clears (the status stays the same fault): 64 times and it is off. */
@@ -553,7 +553,7 @@ static void stormAndPollCases()
         for(unsigned i=0;i<200 && host.lines[0].enabled;++i) {model.at(A830SmmuModel::cb(0)+0x58)=0;ran+=host.fire(710);}
         CHECK(!host.lines[0].enabled && (status.irq_off&A830SmmuIrqOffGpu) && smmu.storms()==1 && host.disables==1);
         CHECK(!(model.at(A830SmmuModel::cb(0))&A830_SMMU_SCTLR_CFIE) && ran);
-    } else CHECK((status.irq_off&A830SmmuIrqOffGpu) && model.at(A830SmmuModel::cb(0))==0x27 && !smmu.storms());
+    } else CHECK((status.irq_off&A830SmmuIrqOffGpu) && model.at(A830SmmuModel::cb(0))==0x127 && !smmu.storms());
     /* Polled now: the next fault is found once a second by the DCVS thread. */
     model.fault(0,0x8,0x2000,0);
     const uint32_t before=status.smmu_faults;
@@ -566,7 +566,7 @@ static void stormAndPollCases()
         CHECK(smmu.restoreIrqs()==1 && host.lines[0].enabled && !(status.irq_off&A830SmmuIrqOffGpu) && host.enables==1);
         CHECK(model.at(A830SmmuModel::cb(0))&A830_SMMU_SCTLR_CFIE);
     } else {
-        CHECK(smmu.restoreIrqs()==0 && model.at(A830SmmuModel::cb(0))==0x27 && (status.irq_off&A830SmmuIrqOffGpu));
+        CHECK(smmu.restoreIrqs()==0 && model.at(A830SmmuModel::cb(0))==0x127 && (status.irq_off&A830SmmuIrqOffGpu));
         CHECK(!host.enables);
     }
     /* No SPI interface: nothing wired, both banks polled. */
@@ -692,8 +692,8 @@ static void restoreCases()
     const unsigned apertures=host.apertures;
     CHECK(smmu.restore()==kIOReturnSuccess && smmu.routesIntact() && host.apertures==apertures+1);
     CHECK(model.at(0xC00)==0x300 && model.at(0xC00+4)==0x302 && model.at(0xC00+12)==0x300 && model.at(0x800+12)==0x80000001);
-    CHECK(model.at(cb0+0x30)==tcrOf(0) && model.at64(cb0+0x20)==gpuImage.ttbr0 && model.at(cb0)==sctlrRead());
-    CHECK(model.at64(cb0+0x28)==ttbr1 && model.at(cb2+0x30)==tcrOf(2) && model.at(cb2)==sctlrRead() && model.at(cb2+0x38)==mair0());
+    CHECK(model.at(cb0+0x30)==tcrOf(0) && model.at64(cb0+0x20)==gpuImage.ttbr0 && model.at(cb0)==sctlrRead(0));
+    CHECK(model.at64(cb0+0x28)==ttbr1 && model.at(cb2+0x30)==tcrOf(2) && model.at(cb2)==sctlrRead(2) && model.at(cb2+0x38)==mair0());
     CHECK(model.at(cb2+4)==(annibale()?cb2Actlr:0x303u) && model.at(cb0+4)==0x303);
     CHECK(model.at64(cb2+0x20)==gmuImage.ttbr0 && model.aborts==0 && model.violations==0);
     /* Releasing one stream: FAULT and its bank off, its TLB invalidated (design TLBIALL, annibale TLBIASID 3). */
@@ -731,10 +731,10 @@ static void sequenceCases()
             {off+0x20,uint32_t(image.ttbr0),32},{off+0x24,uint32_t(image.ttbr0>>32),32},{off+0x28,uint32_t(ttbr1),32},
             {off+0x2C,uint32_t(ttbr1>>32),32},{off+0x38,mair0(),32},{off+0x3C,0,32},{off+0x58,0xC00001FE,32},
             annibale()?Store{off+0x610,cb+1,32}:Store{off+0x618,0xFFFFFFFF,32},{off+0x7F0,sync,32},
-            {off,annibale()?0x27u:0x1167u,32}};
+            {off,annibale()?sctlrRead(cb):0x1167u,32}};
         want.insert(want.end(),rest.begin(),rest.end());
         CHECK(stores==want);
-        CHECK(rb.sctlr==sctlrRead() && rb.tcr==tcr && rb.mair0==mair0() && rb.mair1==0 && rb.ttbr1==ttbr1 && rb.ttbr0==image.ttbr0);
+        CHECK(rb.sctlr==sctlrRead(cb) && rb.tcr==tcr && rb.mair0==mair0() && rb.mair1==0 && rb.ttbr1==ttbr1 && rb.ttbr0==image.ttbr0);
         CHECK(smmu.bankState(cb)->actlr_written==(!annibale() || cb==0) && smmu.bankState(cb)->image.tcr==tcr);
     }
     /* The VM's TLB I/O on CB0 (ASID 1): two TLBIVAL, a TLBIALL, a TLBIASID, the TLBSYNC; then a global store passes as is. */

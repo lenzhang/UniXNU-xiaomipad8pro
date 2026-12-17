@@ -2359,6 +2359,24 @@ IOReturn NativeAdrenoGpuPublished::newUserClient(task_t owningTask,void *securit
 }
 
 /* ---- Device-level fault plumbing (NativeAdrenoStatus.h) ------------------------------------------------------------------------ */
+#ifdef ADRENO830_MACOS
+__attribute__((noinline)) static void logTerminatedFault(const A830SmmuFault &fault,const char *owner,uint32_t context,unsigned slot)
+{
+    static uint64_t nextLogUs;
+    const uint64_t now=nowUs();
+    if(now<nextLogUs)return;
+    nextLogUs=now+1000000;
+    char line[A830SmmuFaultLineBytes],source[NativeAdrenoUcheClientBytes];
+    A830SmmuFaultLine(line,fault);
+    NativeAdrenoFaultDetail detail{};
+    detail.mid=uint8_t(fault.fsynr1&0xff);
+    detail.uche=fault.ucheKnown;
+    detail.uche_pf=fault.uche;
+    NativeAdrenoUcheClientText(source,detail);
+    IOLog("PianoA830: %s TERMINATE (%s) owner=%s ctx=%u slot=%u %s\n",line,
+          fault.fsr&A830_SMMU_FSR_SS?"resume":"bank",owner,context,slot,source);
+}
+#endif
 extern "C" void native_adreno_note_page_fault(const A830SmmuFault &fault)
 {
     const uint64_t far=fault.far;
@@ -2376,7 +2394,8 @@ extern "C" void native_adreno_note_page_fault(const A830SmmuFault &fault)
             context=g.submit->singleInFlightContext(fault.completed,fault.issued,at);
         if(CoreBox *box=slotBox(at);box && (fromWindow || (context && box->core.context()==context))) {
             context=box->core.context();
-            box->status.noteFault();
+            // GetStatus clients interpret a fault increment as context loss.
+            if(!fault.terminated)box->status.noteFault();
             attributed=true;
             strlcpy(name,box->name,sizeof name);
         }
@@ -2390,20 +2409,7 @@ extern "C" void native_adreno_note_page_fault(const A830SmmuFault &fault)
     }
 #ifdef ADRENO830_MACOS
     if(fault.terminated) {
-        static uint64_t nextLogUs;
-        const uint64_t now=nowUs();
-        if(now>=nextLogUs) {
-            nextLogUs=now+1000000;
-            char line[A830SmmuFaultLineBytes],source[NativeAdrenoUcheClientBytes];
-            A830SmmuFaultLine(line,fault);
-            NativeAdrenoFaultDetail detail{};
-            detail.mid=uint8_t(fault.fsynr1&0xff);
-            detail.uche=fault.ucheKnown;
-            detail.uche_pf=fault.uche;
-            NativeAdrenoUcheClientText(source,detail);
-            IOLog("PianoA830: %s TERMINATE (%s) owner=%s ctx=%u slot=%u %s\n",line,
-                  fault.fsr&A830_SMMU_FSR_SS?"resume":"bank",name,context,at,source);
-        }
+        logTerminatedFault(fault,name,context,at);
         return;
     }
     /* UniXNU-piano: the fault's address and whose window it is in, the first fault and then every decade (one key for every fault). */

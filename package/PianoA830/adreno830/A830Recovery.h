@@ -163,7 +163,7 @@ public:
     /* Thread context. If the callback cancels the identified context, reset and replay the other jobs. */
     bool recoverPageFault(uint64_t far,uint32_t recoveries,void *context,A830PageFaultContain contain);
     uint32_t recoverEvents() const {return __atomic_load_n(&recoverEvents_,__ATOMIC_RELAXED);}
-    uint32_t recoveries() const {return __atomic_load_n(&stats_.recoveries,__ATOMIC_RELAXED);}
+    uint32_t recoveries() const {return __atomic_load_n(&stats_.recoveries,__ATOMIC_ACQUIRE);}
     uint32_t lostEvents() const {return __atomic_load_n(&lostEvents_,__ATOMIC_RELAXED);}
     uint32_t pageFaultRecovers() const {return __atomic_load_n(&pageFaultRecovers_,__ATOMIC_RELAXED);}
     uint32_t pageFaultChargedSingle() const {return __atomic_load_n(&pageFaultChargedSingle_,__ATOMIC_RELAXED);}

@@ -681,8 +681,8 @@ void A830Smmu::recordFault(Bank &b,uint32_t fsr,bool polled,bool sampled,uint32_
     fault.far=uint64_t(far_hi)<<32|far_lo;fault.fsr=fsr;fault.sid=uint16_t(frsynra);fault.cb=b.cb;fault.polled=polled;
     fault.sampled=sampled;fault.completed=completed;fault.issued=issued;fault.recoveries=recoveries;
     fault.terminated=acknowledgeFault(off,fsr) && b.cb==config_.cb_gpu;
-    if(fault.terminated)__atomic_fetch_add(&b.terminated,uint64_t(1),__ATOMIC_RELAXED);
     __atomic_fetch_add(&b.faults,uint64_t(1),__ATOMIC_RELAXED);
+    if(fault.terminated)__atomic_fetch_add(&b.terminated,uint64_t(1),__ATOMIC_RELEASE);
     if(config_.status)__atomic_fetch_add(&config_.status->smmu_faults,1u,__ATOMIC_RELAXED);
     noteSticky(b.cb,fsr);
     (void)pushFault(fault);
@@ -701,7 +701,11 @@ void A830Smmu::stormGuard(Bank &b,bool progress)
     __atomic_fetch_add(&storms_,1u,__ATOMIC_RELAXED);
     if(config_.status)
         __atomic_fetch_or(&config_.status->irq_off,b.cb==config_.cb_gpu?A830SmmuIrqOffGpu:A830SmmuIrqOffGmu,__ATOMIC_RELAXED);
-    if(b.cb==config_.cb_gpu)kickGpuPoll();
+    if(b.cb==config_.cb_gpu && config_.platform.schedule_gpu_poll && config_.platform.fences) {
+        uint32_t completed=0,issued=0;
+        config_.platform.fences(config_.platform.cookie,&completed,&issued);
+        if(completed!=issued)armGpuPoll(completed);
+    }
 }
 void A830Smmu::contextIrq(void *context)
 {

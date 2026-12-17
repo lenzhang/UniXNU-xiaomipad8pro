@@ -508,6 +508,17 @@ static void testRevive()
     gEnv.now+=A830Recovery::ReviveDelayNs;
     CHECK(gRecovery.reviveTick(gEnv.now) && gRecovery.stats().revives==2);
     CHECK(gRecovery.runPending()==kIOReturnSuccess && !gRecovery.lost());
+    /* A failed timed attempt leaves the same loss open and waits a full window before trying again. */
+    boot();
+    gRecovery.declareLost(A830FaultWake,0,kIOReturnTimeout);
+    gOps.fail["gmuStart"]=kIOReturnTimeout;
+    gEnv.now+=A830Recovery::ReviveDelayNs;
+    CHECK(gRecovery.reviveTick(gEnv.now) && gRecovery.lost());
+    CHECK(gRecovery.stats().revives==1 && gRecovery.lostEvents()==1 && gRecovery.recoveries()==0);
+    gOps.fail.erase("gmuStart");
+    CHECK(!gRecovery.reviveTick(gEnv.now+A830Recovery::ReviveDelayNs-1));
+    gEnv.now+=A830Recovery::ReviveDelayNs;
+    CHECK(gRecovery.reviveTick(gEnv.now) && !gRecovery.lost() && gRecovery.lostEvents()==1);
     /* the M7-M9 line (enabled=false) never revives: its loss is final by design (a fresh init's counters start at 0) */
     A830RecoveryConfig off;off.enabled=false;
     boot(off);

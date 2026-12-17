@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* host-test: A830PowerState.cpp A830Recovery.cpp A830Dcvs.cpp platform/sm8750/Sm8750Tsens.c NativeAdrenoMemory.cpp NativeAdrenoSmmuMemory.cpp NativeAdrenoVm.cpp NativeAdrenoRing.cpp NativeAdrenoSubmit.cpp
+/* host-test: A830PowerState.cpp A830Recovery.cpp A830Smmu.cpp A830Dcvs.cpp platform/sm8750/Sm8750Tsens.c NativeAdrenoMemory.cpp NativeAdrenoSmmuMemory.cpp NativeAdrenoVm.cpp NativeAdrenoRing.cpp NativeAdrenoSubmit.cpp
  * UniXNU-piano (2026-11-22, private 20261122-render/ANALYSIS.md "ONE change"; Linux msm recover_worker as the behaviour reference): the
  * replaying GPU recovery end to end on the host. The real A830Recovery orchestration (over A830PowerFakes' register model and
  * operation log) drives the real NativeAdrenoRing, NativeAdrenoVm and NativeAdrenoSubmit (over test_submit's software SMMU and CP
@@ -16,6 +16,7 @@
 #include "A830PowerFakes.h"
 #include "A830Qualification.h"
 #include "A830Smmu.h"
+#include "A830SmmuModel.h"
 #include "NativeAdrenoABI.h"
 #include "NativeAdrenoSubmit.h"
 #include "NativeAdrenoPublish.h"
@@ -71,7 +72,14 @@ struct CpPeer {
 };
 static CpPeer cp;
 static uint64_t clockUs=0;
-static int cwrite(void *c,uint32_t reg,uint32_t v) {CHECK(c==&cp && reg<cp.regs.size());cp.regs[reg]=v;return 0;}
+static A830Smmu *faultPoll;
+static int cwrite(void *c,uint32_t reg,uint32_t v)
+{
+    CHECK(c==&cp && reg<cp.regs.size());
+    if(reg==A8XX_CP_RB_WPTR && faultPoll)faultPoll->kickGpuPoll();
+    cp.regs[reg]=v;
+    return 0;
+}
 static int cread(void *c,uint32_t reg,uint32_t *v) {CHECK(c==&cp && v && reg<cp.regs.size());*v=cp.regs[reg];return 0;}
 static int cbarrier(void *c) {CHECK(c==&cp);return 0;}
 static int cpublish(void *c,const volatile uint32_t *w,size_t bytes)
@@ -1069,6 +1077,101 @@ static void testDailyColdRecovery()
     CHECK(submitJob(WS)==innocent+1);
 }
 
+static void testTerminateThenRecover()
+{
+    const uint32_t oldProfile=adreno830_profile_value;
+    adreno830_profile_value=A830ProfileAnnibale;
+    boot();
+    A830Smmu smmu;
+    auto smmuModel=std::make_unique<A830SmmuModel>();
+    auto &model=*smmuModel;
+    A830SmmuHostPlatform host;
+    model.boot(29);
+    auto config=A830SmmuBoardConfig(model,host,&adreno830_status);
+    config.platform.fences=[](void *,uint32_t *completed,uint32_t *issued) {
+        *completed=fencemem[1];
+        *issued=W->ring.lastSubmitted();
+    };
+    config.platform.schedule_gpu_poll=A830SmmuHostPlatform::schedule;
+    CHECK(!smmu.init(config) && !smmu.survey(nullptr));
+    CHECK(!smmu.resetBank(0) && !smmu.resetBank(2) && !smmu.attachIrqs());
+    ArmSmmu4KContextImage image{0x1f300,1,0x80803520,0x38011,0xff44,0,0x1167,0,uint64_t(1)<<48|0x9a000000,0};
+    CHECK(!smmu.programContext(0,image,0x303,0,nullptr));
+    constexpr uint32_t bank=A830SmmuModel::cb(0);
+    constexpr uint32_t fsr=bank+A830_SMMU_CB_FSR;
+    constexpr uint64_t far=0x101003f3f8000;
+    model.at(fsr)=0; // Model fault syndromes below describe transactions after bring-up.
+    CHECK((model.at(bank)&0x180)==0x100); // CFCFG clear, HUPCF set.
+    faultPoll=&smmu;
+    const auto inject=[&](uint32_t fence,bool stalled) {
+        const uint64_t occurred=host.clock;
+        CHECK(host.poll_due && host.poll_due-occurred<=10000);
+        if(stalled)model.stallFault(0,0x402,far,0);
+        else model.fault(0,0x402,far,0);
+        model.at(bank+A830_SMMU_CB_FSYNR0)=0xa0000;
+        model.at(bank+A830_SMMU_CB_FSYNR1)=3;
+        host.runPoll(smmu,true);
+        CHECK(host.clock-occurred<=10000 && model.at(fsr)==0 && !model.stalled[0]);
+        A830SmmuFault seen{};
+        CHECK(smmu.drainFaults([](void *out,const A830SmmuFault &fault) {
+            *static_cast<A830SmmuFault *>(out)=fault;
+        },&seen)==1);
+        CHECK(seen.terminated && seen.polled && seen.sampled && seen.completed!=fence && seen.issued==fence);
+        CHECK(seen.cb==0 && seen.far==far && seen.fsr==(stalled?0x40000402u:0x402u));
+        CHECK(seen.fsynr0==0xa0000 && seen.fsynr1==3);
+        return seen;
+    };
+
+    CHECK(!host.poll_due);
+    for(unsigned i=0;i<5;++i) {
+        const uint32_t frame=submitJob(WS);
+        const uint64_t begin=gEnv.now;
+        CHECK(!gRecovery.watchdogTick(begin));
+        const auto fault=inject(frame,i%2);
+        CHECK(model.terminate_resumes==(i+1)/2);
+        CHECK(!gRecovery.pending() && !gRecovery.recoverEvents() && !gShell.lost);
+        complete(frame,wptr());
+        CHECK(!W->submit.wait(frame,&ringclock,0,&gShell.status[WS]));
+        unsigned range=NativeAdrenoMaxClients;
+        CHECK(W->submit.singleInFlightContext(fault.completed,fault.issued,range)==contextOf(WS) && range==WS);
+        CHECK(!gShell.faults(WS) && !gRecovery.watchdogTick(gEnv.now=begin+2000000000ull));
+        host.runPoll(smmu,true);
+        CHECK(!host.poll_due);  // Completed jobs leave no periodic wakeup.
+    }
+    CHECK(smmu.bankState(0)->terminated==5 && gRecovery.recoveries()==0 && gStatus.recovering.empty());
+
+    uint64_t windowEnd=0;
+    for(unsigned i=0;i<3;++i) {
+        const uint32_t frame=submitJob(WS);
+        const uint64_t begin=gEnv.now;
+        CHECK(!gRecovery.watchdogTick(begin));
+        inject(frame,false);
+        CHECK(!gRecovery.pending() && gRecovery.recoveries()==i);
+        CHECK(!gRecovery.watchdogTick(gEnv.now=begin+1999000000ull));
+        CHECK(gRecovery.watchdogTick(gEnv.now=begin+2000000000ull));
+        if(!i)windowEnd=gEnv.now+60000000000ull;
+        CHECK(gRecovery.runPending()==(i<2?kIOReturnSuccess:A830ReturnNotResponding));
+        if(i<2) {
+            CHECK(gShell.plan.culprit_fence==frame && gShell.plan.culprit_context==contextOf(WS));
+            CHECK(gShell.faults(WS)==i+1 && !gShell.faults(BENCH));
+        }
+        if(host.poll_due)host.runPoll(smmu,i<2);
+        CHECK(gRecovery.lost()==(i==2));
+    }
+    CHECK(smmu.bankState(0)->terminated==8 && gRecovery.recoveries()==2 && gRecovery.lostEvents()==1);
+    CHECK(!gRecovery.reviveTick(gEnv.now=windowEnd-1));
+    CHECK(gRecovery.reviveTick(gEnv.now=windowEnd));
+    CHECK(gRecovery.recoveries()==3 && gRecovery.recoverEvents()==4 && gRecovery.lostEvents()==1 &&
+          gRecovery.stats().revives==1 && !gRecovery.lost() && !gShell.status[WS].contextLost());
+    const uint32_t frame=submitJob(WS);
+    complete(frame,wptr());
+    CHECK(!W->submit.wait(frame,&ringclock,0,&gShell.status[WS]));
+    host.runPoll(smmu,true);
+    CHECK(!host.poll_due);
+    faultPoll=nullptr;
+    adreno830_profile_value=oldProfile;
+}
+
 static void testWatchdogRollover()
 {
     for(const uint32_t done:{UINT32_MAX-1,UINT32_MAX}) {
@@ -1154,13 +1257,15 @@ int main()
     testDailyLine();
     testDailyColdRecovery();
     testWatchdogRollover();
+    testTerminateThenRecover();
     delete W;W=nullptr;
     std::printf("PASS: A830 recovery replay end to end: culprit alone faulted (WindowServer kept), innocent jobs replayed with their own "
                 "fences and context entries, S6 at the restart fence, the hold packet, culprit on the final fence, driver causes "
                 "replay all, repeated culprit refused after %u hangs, third in 60 s final, hang during replay, poisoned/gap/room "
                 "fallbacks, replay failure at S6.0x18, A/B switch, client-exit cancellation and reopen, R3b daily vs strict, "
                 "10 s watchdog on both sides of fence rollover, "
-                "capped restart vote, page-fault IB and single-client attribution, 2 s watchdog bound and 1.5 s job (%u checks)\n",
+                "capped restart vote, page-fault IB and single-client attribution, 2 s watchdog bound and 1.5 s job, "
+                "5 ms SMMU poll, terminate and retire, 3 no-progress hangs and timed reopen (%u checks)\n",
                 unsigned(NativeAdrenoClientHangLimit),gChecks);
     return 0;
 }
