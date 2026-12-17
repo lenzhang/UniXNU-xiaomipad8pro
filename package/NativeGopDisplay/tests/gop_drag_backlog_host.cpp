@@ -19,6 +19,7 @@
 //      pile up behind cursor swaps (0 latches/s unperturbed, ~15 latches/s with periodic sample
 //      pauses) and drain at 120.0 Hz for 4.0 s after drag input stops.
 
+#include "GopCompose.h"
 #include "SwapChainTimeline.h"
 
 #include <algorithm>
@@ -201,6 +202,261 @@ DisplayDrainResult runCursorStarvationModel(bool withSamplePauses)
     };
 }
 
+struct DragPipelineResult {
+    uint32_t baseSubmitted;
+    uint32_t baseLatchesDuringDrag;
+    uint32_t baseLatchesPostDrag;
+    uint32_t cursorLatchesDuringDrag;
+    uint32_t maxQueuedBaseSwaps;
+    uint32_t prematureSwapWaitCompletes;
+    uint32_t cursorMatchesOnVblank;
+};
+
+// End-to-end host harness combining GopCompose.h (Pipeline/Slot/Busy/admitSwap), SwapChainTimeline.h,
+// and IOMobileFramebufferLegacy's LIFO cursor head-insertion + swap_begin_gated while-loop.
+DragPipelineResult runDragPipelineModel(uint32_t baseHz, bool cursorOnly, uint32_t cursorPerTick = 1)
+{
+    constexpr uint32_t kHz = 120;
+    constexpr uint32_t kDragTicks = 6 * kHz;   // 6.0 s drag
+    constexpr uint32_t kPostTicks = 2 * kHz;   // 2.0 s post-drag observation
+    constexpr uint64_t kVblankNs = 8333333ULL;
+
+    static const int baseSurf[3] = {1, 2, 3};
+    static const int glyphSurf = 4;
+
+    gopcompose::Pipeline pipe{};
+    gopcompose::Slot slot{};
+    gopcompose::Busy busy{};
+    gopcompose::Job running{};
+    uint64_t doneSerial = 0;
+
+    SwapChainTimeline tl{};
+    struct Pending {
+        uint32_t id;
+        gopcompose::SwapLayers layers;
+        bool cursorOnly;
+        int surface;
+    };
+    std::deque<Pending> queue;
+    bool hasCurrent = false;
+    Pending current{};
+    uint32_t nextSwapID = 100;
+    std::array<uint32_t, 3> surfaceSwapID{0, 0, 0};
+    int nextSurface = 0;
+
+    auto completeSwap = [&](const Pending &s, uint64_t tsNs) {
+        tl.noteComplete(s.id, tsNs);
+    };
+
+    // Initial base + cursor show (synchronous steady-state before drag begins).
+    {
+        gopcompose::SwapLayers init{};
+        init.mask = 3u;
+        init.surface[0] = &baseSurf[0];
+        init.surface[1] = &glyphSurf;
+        init.x1 = 100;
+        init.y1 = 100;
+        gopcompose::LayerChange ch{};
+        const auto job = pipe.swapJob(init, false, 0, true, &ch);
+        const auto ad = gopcompose::admitSwap(slot, busy, job, ch, gopcompose::kDeferAlways);
+        CHECK(ad.hadJob && ad.waitSerial == job.serial);
+        CHECK(gopcompose::takeJob(slot, busy, &running));
+        gopcompose::finishJob(busy, &doneSerial, ad.waitSerial);
+        const uint32_t id = nextSwapID++;
+        tl.noteSubmit(id);
+        tl.noteVblank(1, kVblankNs);
+        tl.noteComplete(id, kVblankNs);
+    }
+
+    uint32_t baseSubmitted = 0;
+    uint32_t baseLatchesDrag = 0;
+    uint32_t baseLatchesPost = 0;
+    uint32_t cursorLatchesDrag = 0;
+    uint32_t maxBaseDepth = 0;
+    uint32_t prematureCompletes = 0;
+    uint32_t cursorMatches = 0;
+    int32_t expectedX = 100, expectedY = 100;
+    int32_t latchedX = 100, latchedY = 100;
+
+    for (uint32_t tick = 0; tick < kDragTicks + kPostTicks; ++tick) {
+        const bool inDrag = tick < kDragTicks;
+        const uint64_t nowNs = uint64_t(tick + 2) * kVblankNs;
+
+        if (inDrag) {
+            const bool submitBase = !cursorOnly && (baseHz == 120 ? true : (baseHz == 60 ? (tick % 2 == 0) : false));
+            if (submitBase) {
+                const int surf = nextSurface;
+                const uint32_t prevOnSurf = surfaceSwapID[surf];
+                bool canReuse = true;
+                const bool active = hasCurrent || !queue.empty();
+                if (prevOnSurf != 0) {
+                    const auto d = tl.evaluate(prevOnSurf, kSwapWaitBufferReleased | kSwapWaitNonBlocking,
+                                               0, tl.vblankCount, active);
+                    canReuse = d.verdict == WaitVerdict::CompleteNow;
+                    if (canReuse) {
+                        const bool stillLive =
+                            (hasCurrent && current.id == prevOnSurf) ||
+                            std::any_of(queue.begin(), queue.end(), [&](const Pending &p) { return p.id == prevOnSurf; });
+                        if (stillLive)
+                            ++prematureCompletes;
+                    }
+                }
+                if (canReuse) {
+                    gopcompose::SwapLayers l{};
+                    l.mask = 1u;
+                    l.surface[0] = &baseSurf[surf];
+                    const uint32_t id = nextSwapID++;
+                    tl.noteSubmit(id);
+                    queue.push_back({id, l, false, surf});
+                    surfaceSwapID[surf] = id;
+                    nextSurface = (nextSurface + 1) % 3;
+                    ++baseSubmitted;
+                }
+            }
+
+            // Cursor-only swap(s) at 120 Hz (or 240 Hz burst), head-inserted in kSwapQueueFirst.
+            for (uint32_t c = 0; c < cursorPerTick; ++c) {
+                expectedX = int32_t(100 + tick * cursorPerTick + c);
+                expectedY = int32_t(200 + tick * cursorPerTick + c);
+                gopcompose::SwapLayers l{};
+                l.mask = 2u;
+                l.surface[1] = &glyphSurf;
+                l.x1 = expectedX;
+                l.y1 = expectedY;
+                const uint32_t cid = nextSwapID++;
+                tl.noteSubmit(cid);
+                queue.push_front({cid, l, true, -1});
+            }
+        }
+
+        // NativeGopDisplay::swap_begin_gated while (clean_queue_gated()) loop.
+        while (!hasCurrent && !queue.empty()) {
+            current = queue.front();
+            queue.pop_front();
+            hasCurrent = true;
+            gopcompose::LayerChange ch{};
+            const auto job = pipe.swapJob(current.layers, false, 0, true, &ch);
+            const auto ad = gopcompose::admitSwap(slot, busy, job, ch, gopcompose::kDeferAlways);
+            if (ad.waitSerial && doneSerial < ad.waitSerial) {
+                pipe.pending = true;
+                pipe.waitSerial = ad.waitSerial;
+            } else {
+                const Pending done = current;
+                hasCurrent = false;
+                completeSwap(done, nowNs);
+            }
+        }
+
+        uint32_t baseDepth = (hasCurrent && !current.cursorOnly) ? 1u : 0u;
+        for (const auto &p : queue)
+            baseDepth += !p.cursorOnly;
+        maxBaseDepth = std::max(maxBaseDepth, baseDepth);
+
+        // One VBlank latches whatever single job the copy thread picked up.
+        tl.noteVblank(tick + 2, nowNs);
+        if (!busy.serial && gopcompose::takeJob(slot, busy, &running)) {
+            latchedX = running.x1;
+            latchedY = running.y1;
+            if (running.kind == gopcompose::Job::kFull) {
+                if (inDrag)
+                    ++baseLatchesDrag;
+                else
+                    ++baseLatchesPost;
+            } else if (running.kind == gopcompose::Job::kCursor) {
+                if (inDrag)
+                    ++cursorLatchesDrag;
+            }
+            const bool wakes = gopcompose::finishJob(busy, &doneSerial, pipe.waitSerial);
+            if (wakes && pipe.pending) {
+                pipe.pending = false;
+                pipe.waitSerial = 0;
+                const Pending done = current;
+                hasCurrent = false;
+                completeSwap(done, nowNs);
+            }
+        }
+        if (inDrag && latchedX == expectedX && latchedY == expectedY)
+            ++cursorMatches;
+    }
+
+    return {
+        .baseSubmitted = baseSubmitted,
+        .baseLatchesDuringDrag = baseLatchesDrag,
+        .baseLatchesPostDrag = baseLatchesPost,
+        .cursorLatchesDuringDrag = cursorLatchesDrag,
+        .maxQueuedBaseSwaps = maxBaseDepth,
+        .prematureSwapWaitCompletes = prematureCompletes,
+        .cursorMatchesOnVblank = cursorMatches,
+    };
+}
+
+void testAdmitSwapCursorCoalescing()
+{
+    static const int baseSurf[2] = {1, 2};
+    static const int glyphSurf[2] = {3, 4};
+
+    gopcompose::Pipeline pipe{};
+    gopcompose::Slot slot{};
+    gopcompose::Busy busy{};
+    gopcompose::LayerChange ch{};
+
+    // Initial base + cursor show: taken[1] != nullptr -> must defer under kDeferAlways.
+    gopcompose::SwapLayers s0{};
+    s0.mask = 3u;
+    s0.surface[0] = &baseSurf[0];
+    s0.surface[1] = &glyphSurf[0];
+    s0.x1 = 10;
+    s0.y1 = 20;
+    auto j0 = pipe.swapJob(s0, false, 0, true, &ch);
+    auto a0 = gopcompose::admitSwap(slot, busy, j0, ch, gopcompose::kDeferAlways);
+    CHECK(a0.hadJob && a0.waitSerial == j0.serial);
+    gopcompose::Job running{};
+    uint64_t done = 0;
+    CHECK(gopcompose::takeJob(slot, busy, &running));
+    gopcompose::finishJob(busy, &done, a0.waitSerial);
+
+    // Pure same-glyph cursor move: no surface taken or released -> coalesces immediately (waitSerial == 0).
+    gopcompose::SwapLayers move1{};
+    move1.mask = 2u;
+    move1.surface[1] = &glyphSurf[0];
+    move1.x1 = 300;
+    move1.y1 = 400;
+    auto j1 = pipe.swapJob(move1, false, 0, true, &ch);
+    auto a1 = gopcompose::admitSwap(slot, busy, j1, ch, gopcompose::kDeferAlways);
+    CHECK(a1.hadJob && a1.waitSerial == 0);
+
+    // Ready base swap merges with the queued cursor move in Slot, carrying newest cursor (300, 400).
+    gopcompose::SwapLayers base1{};
+    base1.mask = 1u;
+    base1.surface[0] = &baseSurf[1];
+    auto j2 = pipe.swapJob(base1, false, 0, true, &ch);
+    auto a2 = gopcompose::admitSwap(slot, busy, j2, ch, gopcompose::kDeferAlways);
+    CHECK(a2.hadJob && a2.offer == gopcompose::Offer::Merged && a2.waitSerial == j2.serial);
+    CHECK(slot.busy && slot.job.kind == gopcompose::Job::kFull && slot.job.x1 == 300 && slot.job.y1 == 400);
+    CHECK(gopcompose::takeJob(slot, busy, &running));
+    gopcompose::finishJob(busy, &done, a2.waitSerial);
+
+    // Glyph surface replacement (released[1] != nullptr) must still defer synchronously.
+    gopcompose::SwapLayers glyphSwitch{};
+    glyphSwitch.mask = 2u;
+    glyphSwitch.surface[1] = &glyphSurf[1];
+    glyphSwitch.x1 = 305;
+    glyphSwitch.y1 = 405;
+    auto j3 = pipe.swapJob(glyphSwitch, false, 0, true, &ch);
+    auto a3 = gopcompose::admitSwap(slot, busy, j3, ch, gopcompose::kDeferAlways);
+    CHECK(a3.hadJob && a3.waitSerial == j3.serial);
+    CHECK(gopcompose::takeJob(slot, busy, &running));
+    gopcompose::finishJob(busy, &done, a3.waitSerial);
+
+    // Cursor hide (released[1] != nullptr) must still defer synchronously.
+    gopcompose::SwapLayers hide{};
+    hide.mask = 2u;
+    hide.surface[1] = nullptr;
+    auto j4 = pipe.swapJob(hide, false, 0, true, &ch);
+    auto a4 = gopcompose::admitSwap(slot, busy, j4, ch, gopcompose::kDeferAlways);
+    CHECK(a4.hadJob && a4.waitSerial == j4.serial);
+}
+
 } // namespace
 
 int main()
@@ -221,36 +477,52 @@ int main()
     CHECK(fixedRes.syncFrameMs < baseRes.syncFrameMs * 0.55);
     CHECK(fixedRes.syncFps > baseRes.syncFps * 1.9);
 
-    // 2a. Unperturbed 6 s drag (s57 window-drag, s59hi3/s59osk osk-drag):
-    //     120 Hz composed (cursor-only), 0 base latches during drag, ~480 queued base swaps
-    //     released prematurely by SwapChainTimeline monotonic completedSwapID, draining at 120 Hz
-    //     over 4.0 s after drag ends.
-    const auto unperturbed = runCursorStarvationModel(false);
-    CHECK(unperturbed.composedDuringDrag == 720);   // 120.0 composed fps
-    CHECK(unperturbed.baseLatchesDuringDrag == 0);  // 0.0 latches/s during drag
-    CHECK(unperturbed.maxQueuedBaseSwaps >= 470 && unperturbed.maxQueuedBaseSwaps <= 485);
-    CHECK(unperturbed.prematureSwapWaitCompletes >= 470);
-    CHECK(unperturbed.baseLatchesPostDrag == unperturbed.maxQueuedBaseSwaps);
-    CHECK(unperturbed.postDrainS >= 3.9 && unperturbed.postDrainS <= 4.1);
+    // 2. Cursor-move coalescing and anti-starvation contract (FIX-cursor-starvation.md):
+    //    Pure same-glyph cursor moves coalesce instead of blocking kCurrentSwap for a VBlank,
+    //    so 120 Hz cursor motion never starves 60 Hz or 120 Hz base swaps, queue depth stays
+    //    bounded by the 3-surface ring, there is no post-drag drain burst, and cursor-only motion
+    //    still latches every VBlank (newest wins under >120 Hz arrival).
+    testAdmitSwapCursorCoalescing();
 
-    // 2b. Sample-paused 6 s drag (s59-2055 & s59hi3-2127 window-drag):
-    //     composed ~120 fps while ~15 new-surface latches/s (p95 >= 66.7 ms) sneak through gaps.
-    const auto sampled = runCursorStarvationModel(true);
-    const double composedFps = double(sampled.composedDuringDrag) / 6.0;
-    const double latchFps = double(sampled.baseLatchesDuringDrag) / 6.0;
-    CHECK(composedFps >= 105.0 && composedFps <= 120.0);
-    CHECK(latchFps >= 14.0 && latchFps <= 16.0);
-    CHECK(sampled.latchDtP95Ms >= 66.0);
-    CHECK(sampled.prematureSwapWaitCompletes > 300);
+    const auto drag60 = runDragPipelineModel(60, false);
+    CHECK(drag60.baseSubmitted == 360);
+    CHECK(drag60.baseLatchesDuringDrag * 100 >= drag60.baseSubmitted * 95);
+    CHECK(drag60.maxQueuedBaseSwaps <= 3);
+    CHECK(drag60.baseLatchesPostDrag <= 3);
+    CHECK(drag60.prematureSwapWaitCompletes == 0);
+    CHECK(drag60.cursorMatchesOnVblank == 720);
+
+    const auto drag120 = runDragPipelineModel(120, false);
+    CHECK(drag120.baseSubmitted == 720);
+    CHECK(drag120.baseLatchesDuringDrag * 100 >= drag120.baseSubmitted * 95);
+    CHECK(drag120.maxQueuedBaseSwaps <= 3);
+    CHECK(drag120.baseLatchesPostDrag <= 3);
+    CHECK(drag120.prematureSwapWaitCompletes == 0);
+    CHECK(drag120.cursorMatchesOnVblank == 720);
+
+    const auto cursor120 = runDragPipelineModel(0, true, 1);
+    CHECK(cursor120.baseSubmitted == 0);
+    CHECK(cursor120.cursorLatchesDuringDrag == 720);
+    CHECK(cursor120.cursorMatchesOnVblank == 720);
+
+    const auto cursor240 = runDragPipelineModel(0, true, 2);
+    CHECK(cursor240.cursorLatchesDuringDrag == 720);
+    CHECK(cursor240.cursorMatchesOnVblank == 720);
+
+    // 3. Historical BASE starvation reproduction (pure synchronous cursor-per-VBlank model, kept
+    //    to document the pre-fix pad1 s59/s62 failure shape).
+    const auto unperturbed = runCursorStarvationModel(false);
+    CHECK(unperturbed.composedDuringDrag == 720);
+    CHECK(unperturbed.baseLatchesDuringDrag == 0);
 
     std::printf(
-        "gop_drag_backlog_host: OK | worker drain=%.1fs->%.1fs (sync %.1fms/%.1ffps -> %.1fms/%.1ffps, gpu=%.1f%%) "
-        "| unperturbed drag composed=%.1f/s latches=%u queued=%u premature_wait=%u post_drain=%.2fs "
-        "| sample-gapped drag composed=%.1f/s latches=%.1f/s p95=%.1fms\n",
-        baseRes.drainAfterInputS, fixedRes.drainAfterInputS, baseRes.syncFrameMs, baseRes.syncFps,
-        fixedRes.syncFrameMs, fixedRes.syncFps, baseRes.gpuBusyPctDuringDrain,
-        double(unperturbed.composedDuringDrag) / 6.0, unperturbed.baseLatchesDuringDrag,
-        unperturbed.maxQueuedBaseSwaps, unperturbed.prematureSwapWaitCompletes, unperturbed.postDrainS,
-        composedFps, latchFps, sampled.latchDtP95Ms);
+        "gop_drag_backlog_host: OK | worker drain=%.1fs->%.1fs | drag60 base=%u/%u q=%u post=%u prem=%u "
+        "| drag120 base=%u/%u q=%u post=%u prem=%u | cursor120=%u/720 cursor240=%u/720\n",
+        baseRes.drainAfterInputS, fixedRes.drainAfterInputS,
+        drag60.baseLatchesDuringDrag, drag60.baseSubmitted, drag60.maxQueuedBaseSwaps,
+        drag60.baseLatchesPostDrag, drag60.prematureSwapWaitCompletes,
+        drag120.baseLatchesDuringDrag, drag120.baseSubmitted, drag120.maxQueuedBaseSwaps,
+        drag120.baseLatchesPostDrag, drag120.prematureSwapWaitCompletes,
+        cursor120.cursorLatchesDuringDrag, cursor240.cursorLatchesDuringDrag);
     return 0;
 }
