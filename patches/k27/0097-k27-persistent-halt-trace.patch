@@ -427,7 +427,7 @@ index a87114a..4068fd1 100644
 +	if (!halt_ready) return;
 +	boolean_t irq;
 +	if (!halt_bus_take(&irq)) return;
-+	unsigned veto = !reset && value > PH_GPU_VETO && value <= PH_GPU_VETO + 5 ?
++	unsigned veto = !reset && value > PH_GPU_VETO && value <= PH_GPU_VETO + 6 ?
 +	    1u << (value - PH_GPU_VETO) : 0;
 +	if (!reset && (halt_firing || (halt_vetoes & veto))) {
 +		halt_bus_give(irq);
@@ -656,9 +656,9 @@ index 0000000..2d26d7f
 +        "NativeRamBlock","NativeUfs","PianoWifi","PianoBluetooth","PianoPower","PianoIR","PianoTorch",
 +        "console-restart","thermal-halt","halt-timeout","panic","console-panic","quick-reboot","guard-no-ping","console-fastboot"};
 +    static const char *const veto[] = {"A830-veto-raw105","A830-veto-deadline","A830-veto-strict-off",
-+        "A830-veto-restart-reoff","A830-veto-lost-off"};
++        "A830-veto-restart-reoff","A830-veto-lost-off","A830-veto-raw125"};
 +    if (e < sizeof(names)/sizeof(names[0])) return names[e];
-+    if (e > PH_GPU_VETO && e <= PH_GPU_VETO + 5) return veto[e-PH_GPU_VETO-1];
++    if (e > PH_GPU_VETO && e <= PH_GPU_VETO + 6) return veto[e-PH_GPU_VETO-1];
 +    return "invalid";
 +}
 +static inline const char *piano_site_name(unsigned s)
@@ -667,12 +667,12 @@ index 0000000..2d26d7f
 +        "guard-test-watchdog-armed","PE-reset","PE-off","halt-fallback-reset","halt-fallback-off",
 +        "panic-PE-reset","panic-PE-off","panic-fallback-reset","panic-fallback-off","USB-PE-reset","USB-fastboot-PE-reset"};
 +    static const char *const off[] = {"A830-off-raw105","A830-off-deadline","A830-off-strict-off",
-+        "A830-off-restart-reoff","A830-off-lost-off"};
++        "A830-off-restart-reoff","A830-off-lost-off","A830-off-raw125"};
 +    static const char *const reset[] = {"A830-reset-raw105","A830-reset-deadline","A830-reset-strict-off",
-+        "A830-reset-restart-reoff","A830-reset-lost-off"};
++        "A830-reset-restart-reoff","A830-reset-lost-off","A830-reset-raw125"};
 +    if (s < sizeof(names)/sizeof(names[0])) return names[s];
-+    if (s > PR_GPU_OFF && s <= PR_GPU_OFF+5) return off[s-PR_GPU_OFF-1];
-+    if (s > PR_GPU_RESET && s <= PR_GPU_RESET+5) return reset[s-PR_GPU_RESET-1];
++    if (s > PR_GPU_OFF && s <= PR_GPU_OFF+6) return off[s-PR_GPU_OFF-1];
++    if (s > PR_GPU_RESET && s <= PR_GPU_RESET+6) return reset[s-PR_GPU_RESET-1];
 +    return "invalid";
 +}
 +// 0 virgin, 1 previous boot, 2 interrupted clearing, -1 foreign.
@@ -723,7 +723,7 @@ index 0000000..498bb25
 +    PH_REBOOT = 1, PH_PASS1, PH_PASS1_END, PH_PASS2, PH_PASS2_END, PH_GPU_SHUTDOWN,
 +    PH_UFS_ISSUED, PH_UFS_DONE, PH_FINAL, PH_USBHOST, PH_RAMBLOCK, PH_UFS,
 +    PH_WIFI, PH_BT, PH_POWER, PH_IR, PH_TORCH, PH_USB, PH_THERMAL, PH_TIMEOUT,
-+    PH_PANIC, PH_USB_PANIC, PH_QUICK, PH_GUARD_NOPING, PH_USB_FASTBOOT, PH_GPU_VETO = 32 /* + A830ExitOrigin, 1..5 */
++    PH_PANIC, PH_USB_PANIC, PH_QUICK, PH_GUARD_NOPING, PH_USB_FASTBOOT, PH_GPU_VETO = 32 /* + A830ExitOrigin, 1..6 */
 +};
 +enum piano_reset_site {
 +    PR_NONE, PR_TIMER, PR_GUARD_CPU, PR_GUARD_EXEC, PR_GUARD_TEST,
