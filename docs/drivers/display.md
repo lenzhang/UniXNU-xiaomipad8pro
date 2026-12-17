@@ -66,7 +66,30 @@ flush staged are held (never taken for another frame, never unmapped) until a la
   a give-up whose own flush did not latch, three dropped re-arm flips or the fourth give-up.
 
 Host tests: `package/PianoDpu/tests/dpu_flip_host.cpp` (`testSafety`, `testRecovery`, `testRecoveryOwnership`, `testRecoveryCursor`,
-`testRecoveryDirectVictim`, `testUbwcRecovery`). [dpu.md](dpu.md) §4.2 item 5 and its `piano-dpu-latch` / `piano-dpu-underrun` rows still describe the old revert.
+`testRecoveryDirectVictim`, `testUbwcRecovery`, `testCursorAsyncNoVblankStarvation`). [dpu.md](dpu.md) §4.2 item 5 and its `piano-dpu-latch` / `piano-dpu-underrun` rows still describe the old revert.
+
+## Async cursor updates and swap-timeline backpressure
+
+During high-rate drag input (~120 Hz), `IOMobileFramebufferLegacy` head-inserts cursor-only swaps (`layers=08`) ahead of
+queued base swaps (`layers=01`). Previously each cursor move held `kCurrentSwap` for a full VBlank latch in
+`PianoDpu::requestCursor` and advanced `SwapChainTimeline::completedSwapID`, starving base flips and releasing queued
+base swaps prematurely from `swap_wait`.
+
+The fix ships always-on across both kexts:
+- **NativeGopDisplay (`GopCompose.h`, `SwapChainTimeline.h`, `NativeGopDisplay.cpp`)**: pure same-glyph cursor moves
+  (no surface taken or released) coalesce in the waiting job slot and complete immediately so `swap_begin_gated()` pops
+  ready base swaps in the same VBlank tick; LIFO stale cursor inversions are dropped via `dropStaleCursorMove()`.
+  `SwapChainTimeline` tracks cursor-only completions separately from `completedSwapID` (ignoring cursor IDs written into
+  `kLastCompletedSwap`) so `swap_wait()` on an older queued base swap stays blocked until a base swap latches, while
+  cancelled/superseded base swaps still retire when superseded or when no base swaps remain in flight.
+- **PianoDpu (`DpuFlip.h`, `DpuIdle.h`, `DpuSlices.cpp`)**: same-slot visible cursor-only moves program DMA4 shadow
+  registers and write `CTL_FLUSH=0x2000` asynchronously without waiting for VBlank (coalescing within a VBlank; show,
+  hide, glyph-slot switches, `clearCursor()`, and hung-VBlank fallback stay synchronous). Cursor-only presents notify
+  `PianoDpuSwap` with `kPianoDpuSwapCursorOnly`, updating `cursors=` in `machdep.piano_dpu_idle_state` without inflating
+  `frames=` or `content_frames` and without changing idle down-switch behavior once motion stops.
+
+Host tests: `gop_drag_backlog_host.cpp`, `gop_swap_timeline_host.cpp` (ASan+UBSan and TSan), `test_gop_swap_wait.py`,
+`gop_host.cpp`, `dpu_flip_host.cpp`, and `dpu_idle_host.cpp`.
 
 ## Display sleep
 

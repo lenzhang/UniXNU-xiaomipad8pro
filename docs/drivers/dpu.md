@@ -144,10 +144,20 @@ the live stream reset the SoC on Linux); the bank itself is reprogrammed in plac
    driver clips all four edges in panel coordinates and advances the source origin by the clipped amount. Both mixers select
    DMA4 at stage 6, even when the glyph fits wholly on one side. A move across the seam keeps the same selectors.
 
-   The DMA4-only flush is `0x2000` for moves and glyph changes while visible. Show and hide add LM0, LM1 and CTL
-   (`0x220c0`). A simultaneous frame uses the same flush with the VIG0/VIG1 bits added. A hide, refusal, display-off edge,
-   panel sleep or mode change removes the selectors and the active bits before proceeding. If a recovery latch cannot be
-   verified, the flipper quarantines the output and holds the mappings.
+   The DMA4-only flush is `0x2000` for moves and glyph changes while visible. Same-slot visible cursor moves write the
+   DMA4 shadow registers and set `CTL_FLUSH` bit 13 (`0x2000`) asynchronously without waiting for VBlank (matching Linux
+   `drm/msm` legacy cursor updates): multiple moves within one VBlank coalesce with newest winning, a subsequent base flip
+   in the same VBlank waits on both its base bits and any pending `0x2000`, and `cursorRoute()` / `directBasePlan()`
+   permit only `0x2000` when an async cursor flush is pending. Show, hide, glyph-slot replacement, `clearCursor()`,
+   mode/panel transitions, and fallback after `latchLimitUs()` without a VBlank remain synchronous (`waitDirectLatch` /
+   `waitLatch`) so `CTL_FLUSH` drains to zero before any backing retires or timing changes. Show and hide add LM0, LM1 and
+   CTL (`0x220c0`). A simultaneous frame uses the same flush with the VIG0/VIG1 bits added. A hide, refusal, display-off
+   edge, panel sleep or mode change removes the selectors and the active bits before proceeding. If a recovery latch cannot
+   be verified, the flipper quarantines the output and holds the mappings.
+
+   Cursor-only swaps notify `PianoDpuSwap` with `kPianoDpuSwapCursorOnly`: `DpuIdle::Controller::cursor()` keeps lit static
+   idle at 120 Hz during pointer motion and drops back to `idleHz` after `idleMs` of stillness, while incrementing a
+   separate `cursors=` counter in `machdep.piano_dpu_idle_state` instead of `frames=` or `content_frames`.
 
    The route is checked before every cursor request (`cursorRoute`, `DpuFlip.h`): the boot path's crossbar exactly as the plan
    has it, so that a quarantining flush puts back what was there. A refusal names its first failing check: PianoDpu notes each
