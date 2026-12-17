@@ -1,29 +1,16 @@
 diff --git a/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFb.c b/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFb.c
-index 7264cf3..a3eabc6 100644
+index 7264cf3..db8fd8a 100644
 --- a/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFb.c
 +++ b/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFb.c
-@@ -12,6 +12,20 @@
+@@ -12,6 +12,7 @@
  // Global Variables
  //
  STATIC FRAME_BUFFER_CONFIGURE *FrameBufferConfiguration;
 +STATIC BOOLEAN                mBootPicturePending;
-+
-+STATIC
-+VOID
-+EFIAPI
-+ReleaseBootPicture (
-+  IN EFI_EVENT Event,
-+  IN VOID      *Context
-+  )
-+{
-+  (VOID)Context;
-+  mBootPicturePending = FALSE;
-+  gBS->CloseEvent (Event);
-+}
  
  EFI_STATUS
  FrameBufferQueryMode (
-@@ -68,6 +82,12 @@ FrameBufferGopBlt (
+@@ -68,6 +69,12 @@ FrameBufferGopBlt (
    // Raise TPL Level
    Tpl = gBS->RaiseTPL (TPL_NOTIFY);
  
@@ -36,51 +23,45 @@ index 7264cf3..a3eabc6 100644
    // Draw to Frame Buffer
    Status = FrameBufferBlt (FrameBufferConfiguration, BltBuffer, BltOperation, SourceX, SourceY, DestinationX, DestinationY, Width, Height, Delta);
  
-@@ -264,6 +284,7 @@ RegisterFrameBuffer (
-   UINT32               Width;
-   UINT32               Height;
-   UINT32               ColorDepth;
-+  EFI_EVENT            BootPictureReady;
- 
-   // Get Frame Buffer Infos
-   Status = GetFrameBufferInfos (&BaseAddress, &Width, &Height, &ColorDepth);
-@@ -289,9 +310,21 @@ RegisterFrameBuffer (
+@@ -289,9 +296,23 @@ RegisterFrameBuffer (
      goto cleanup;
    }
  
 +  if (FixedPcdGetBool (PcdPianoEarlyBootPicture)) {
-+    Status = gBS->CreateEventEx (
-+                    EVT_NOTIFY_SIGNAL, TPL_CALLBACK, ReleaseBootPicture, NULL,
-+                    &gPianoBootPictureReadyGuid, &BootPictureReady
++    mBootPicturePending = TRUE;
++    Status = gBS->InstallProtocolInterface (
++                    &ImageHandle, &gPianoBootPicturePendingProtocolGuid, EFI_NATIVE_INTERFACE, &mBootPicturePending
 +                    );
-+    mBootPicturePending = !EFI_ERROR (Status);
++    if (EFI_ERROR (Status)) {
++      mBootPicturePending = FALSE;
++    }
 +  }
 +
    // Register GOP Protocol
    Status = gBS->InstallMultipleProtocolInterfaces (&ImageHandle, &gEfiDevicePathProtocolGuid, &DisplayDevicePath, &gEfiGraphicsOutputProtocolGuid, &mFrameBuffer, NULL);
    if (EFI_ERROR (Status)) {
 +    if (mBootPicturePending) {
-+      gBS->CloseEvent (BootPictureReady);
++      gBS->UninstallProtocolInterface (ImageHandle, &gPianoBootPicturePendingProtocolGuid, &mBootPicturePending);
 +      mBootPicturePending = FALSE;
 +    }
      DEBUG ((EFI_D_ERROR, "Failed to Register GOP Protocol!\n"));
      ASSERT_EFI_ERROR (Status);
    }
 diff --git a/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf b/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf
-index 5f42554..75063fc 100644
+index 5f42554..b3ad1e5 100644
 --- a/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf
 +++ b/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf
-@@ -29,6 +29,10 @@
+@@ -29,8 +29,10 @@
    gSiliciumPkgTokenSpaceGuid.PcdFrameBufferWidth
    gSiliciumPkgTokenSpaceGuid.PcdFrameBufferHeight
    gSiliciumPkgTokenSpaceGuid.PcdFrameBufferColorDepth
 +  gSiliciumPkgTokenSpaceGuid.PcdPianoEarlyBootPicture
-+
-+[Guids]
-+  gPianoBootPictureReadyGuid
  
  [Protocols]
++  gPianoBootPicturePendingProtocolGuid
    gEfiGraphicsOutputProtocolGuid
+   gEfiDevicePathProtocolGuid
+ 
 diff --git a/Silicon/Silicium/SiliciumPkg/Include/PianoBoot/BootFile.h b/Silicon/Silicium/SiliciumPkg/Include/PianoBoot/BootFile.h
 new file mode 100644
 index 0000000..5b1ddbe
@@ -524,7 +505,7 @@ index 0000000..be1f02f
 +
 +#endif
 diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
-index 4cebac4..85450e4 100644
+index 4cebac4..3a69473 100644
 --- a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
 +++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
 @@ -22,6 +22,7 @@
@@ -535,14 +516,23 @@ index 4cebac4..85450e4 100644
  
  //
  // Global Variables
-@@ -245,7 +246,15 @@ PlatformBootManagerAfterConsole ()
+@@ -236,6 +237,7 @@ PlatformBootManagerAfterConsole ()
+ {
+   EFI_STATUS                    Status      = EFI_SUCCESS;
+   EFI_GRAPHICS_OUTPUT_PROTOCOL *GopProtocol = NULL;
++  BOOLEAN                      *BootPicturePending;
+ 
+   // Post Setup GOP
+   PostGopSetup (&GopProtocol);
+@@ -245,7 +247,16 @@ PlatformBootManagerAfterConsole ()
      gST->ConOut->EnableCursor (gST->ConOut, FALSE);
    }
  
 -  DrawMinimalBootRing (GopProtocol);
-+  if (FixedPcdGetBool (PcdPianoEarlyBootPicture)) {
++  // SimpleFb holds console writes until the complete early picture is ready.
++  if (!EFI_ERROR (gBS->LocateProtocol (&gPianoBootPicturePendingProtocolGuid, NULL, (VOID **)&BootPicturePending))) {
 +    BOOLEAN Painted = DrawEarlyBootPicture (GopProtocol);
-+    EfiEventGroupSignal (&gPianoBootPictureReadyGuid);
++    *BootPicturePending = FALSE;
 +    if (!Painted) {
 +      DrawMinimalBootRing (GopProtocol);
 +    }
@@ -553,7 +543,7 @@ index 4cebac4..85450e4 100644
    // Register Key Callback (keeps Volume Up/Down/Power handling without on-screen prompt text)
    Status = RegisterKeyCallback ((EFI_DEVICE_PATH_PROTOCOL *)&KeypadDevicePath);
 diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf
-index 2310dc6..bbd4b95 100644
+index 2310dc6..90c87a0 100644
 --- a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf
 +++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf
 @@ -14,6 +14,7 @@
@@ -564,7 +554,7 @@ index 2310dc6..bbd4b95 100644
    KeyCallback.c
  
  [Packages]
-@@ -37,14 +38,27 @@
+@@ -37,14 +38,24 @@
    BootGraphicsLib
    DevicePathLib
    PrintLib
@@ -576,16 +566,13 @@ index 2310dc6..bbd4b95 100644
  [Pcd]
    gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut
  
-+[FixedPcd]
-+  gSiliciumPkgTokenSpaceGuid.PcdPianoEarlyBootPicture
-+
  [Guids]
    gEfiEndOfDxeEventGroupGuid
 +  gEfiFileInfoGuid
 +  gEfiPartTypeSystemPartGuid
-+  gPianoBootPictureReadyGuid
  
  [Protocols]
++  gPianoBootPicturePendingProtocolGuid
    gKeypadDeviceProtocolGuid
 +  gEfiBlockIoProtocolGuid
 +  gEfiPartitionInfoProtocolGuid
@@ -760,19 +747,340 @@ index 0000000..5e6407f
 +}
 +
 +#endif
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/Test/early-boot-picture.c b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/Test/early-boot-picture.c
+new file mode 100644
+index 0000000..b45edb1
+--- /dev/null
++++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/Test/early-boot-picture.c
+@@ -0,0 +1,314 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// cc -fshort-wchar -I"$MDE_INCLUDE" -I"$MDE_INCLUDE/AArch64" -I"$SILICIUM_INCLUDE" early-boot-picture.c
++#include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#undef NULL
++#include "../EarlyBootPicture.h"
++
++enum { LogoWidth = 153, LogoHeight = 188, Margin = 7 };
++enum CASE { Good, Missing, Corrupt, Oversize, BadWidth, BadHeight, ShortRead };
++
++static UINT8 LogoBytes[BootLogoHeaderSize + LogoWidth * LogoHeight];
++static UINTN FileSize;
++static enum CASE TestCase;
++static BOOLEAN Published, Mounted, WrongPartition, OtherLun, ExpireOnConnect;
++static unsigned Connects, Opens, Reads, Allocations, Closes, Flushes;
++static EFI_PARTITION_INFO_PROTOCOL Gpt = { .Type = PARTITION_TYPE_GPT };
++static char Disk, Esp, Other, Timer;
++static struct {
++  VENDOR_DEVICE_PATH Vendor;
++  HARDDRIVE_DEVICE_PATH Hd;
++  EFI_DEVICE_PATH_PROTOCOL End;
++} EspPath;
++
++EFI_GUID gEfiBlockIoProtocolGuid = EFI_BLOCK_IO_PROTOCOL_GUID;
++EFI_GUID gEfiPartitionInfoProtocolGuid = EFI_PARTITION_INFO_PROTOCOL_GUID;
++EFI_GUID gEfiSimpleFileSystemProtocolGuid = EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID;
++EFI_GUID gEfiFileInfoGuid = EFI_FILE_INFO_ID;
++EFI_GUID gEfiPartTypeSystemPartGuid = EFI_PART_TYPE_EFI_SYSTEM_PART_GUID;
++
++VOID *EFIAPI AllocatePool (UINTN Size) { Allocations++; return malloc (Size); }
++VOID EFIAPI FreePool (VOID *Data) { free (Data); }
++VOID *EFIAPI ZeroMem (VOID *Data, UINTN Size) { return memset (Data, 0, Size); }
++INTN EFIAPI CompareMem (CONST VOID *A, CONST VOID *B, UINTN Size) { return memcmp (A, B, Size); }
++BOOLEAN EFIAPI CompareGuid (CONST EFI_GUID *A, CONST EFI_GUID *B)
++{
++  return CompareMem (A, B, sizeof (*A)) == 0;
++}
++UINT64 EFIAPI MultU64x32 (UINT64 A, UINT32 B) { return A * B; }
++UINTN EFIAPI Print (CONST CHAR16 *Format, ...)
++{
++  (VOID)Format;
++  assert (!"optional boot logo tried printing");
++  return 0;
++}
++VOID *EFIAPI WriteBackInvalidateDataCacheRange (VOID *Data, UINTN Size)
++{
++  assert (Data && Size);
++  Flushes++;
++  return Data;
++}
++
++UINTN EFIAPI DevicePathNodeLength (CONST VOID *Node)
++{
++  CONST EFI_DEVICE_PATH_PROTOCOL *Path = Node;
++  return Path->Length[0] | (Path->Length[1] << 8);
++}
++EFI_DEVICE_PATH_PROTOCOL *EFIAPI NextDevicePathNode (CONST VOID *Node)
++{
++  return (EFI_DEVICE_PATH_PROTOCOL *)((CONST UINT8 *)Node + DevicePathNodeLength (Node));
++}
++UINT8 EFIAPI DevicePathType (CONST VOID *Node) { return ((CONST EFI_DEVICE_PATH_PROTOCOL *)Node)->Type; }
++UINT8 EFIAPI DevicePathSubType (CONST VOID *Node) { return ((CONST EFI_DEVICE_PATH_PROTOCOL *)Node)->SubType; }
++BOOLEAN EFIAPI IsDevicePathEnd (CONST VOID *Node)
++{
++  return DevicePathType (Node) == END_DEVICE_PATH_TYPE && DevicePathSubType (Node) == END_ENTIRE_DEVICE_PATH_SUBTYPE;
++}
++EFI_DEVICE_PATH_PROTOCOL *EFIAPI DevicePathFromHandle (EFI_HANDLE Handle)
++{
++  assert (Handle == &Esp || Handle == &Other);
++  return Handle == &Esp ? &EspPath.Vendor.Header : &EspPath.Hd.Header;
++}
++
++static EFI_STATUS EFIAPI CloseFile (EFI_FILE_PROTOCOL *File)
++{
++  assert (File);
++  Closes++;
++  return EFI_SUCCESS;
++}
++static EFI_STATUS EFIAPI GetInfo (EFI_FILE_PROTOCOL *File, EFI_GUID *Guid, UINTN *Size, VOID *Data)
++{
++  assert (File && Guid == &gEfiFileInfoGuid && *Size >= sizeof (EFI_FILE_INFO));
++  EFI_FILE_INFO *Info = Data;
++  Info->Attribute = 0;
++  Info->FileSize = FileSize;
++  return EFI_SUCCESS;
++}
++static EFI_STATUS EFIAPI Read (EFI_FILE_PROTOCOL *File, UINTN *Size, VOID *Data)
++{
++  assert (File && *Size == FileSize && *Size <= sizeof (LogoBytes));
++  Reads++;
++  if (TestCase == ShortRead) {
++    --*Size;
++  }
++  memcpy (Data, LogoBytes, *Size);
++  return EFI_SUCCESS;
++}
++static EFI_FILE_PROTOCOL LogoHandle = { .Close = CloseFile, .Read = Read, .GetInfo = GetInfo };
++static EFI_STATUS EFIAPI Open (EFI_FILE_PROTOCOL *Root, EFI_FILE_PROTOCOL **File, CHAR16 *Path, UINT64 Mode, UINT64 Attr)
++{
++  assert (Root && Mode == EFI_FILE_MODE_READ && Attr == 0);
++  assert (CompareMem (Path, L"\\EFI\\UniXNU\\boot-logo.bin", sizeof (L"\\EFI\\UniXNU\\boot-logo.bin")) == 0);
++  Opens++;
++  if (TestCase == Missing) {
++    return EFI_NOT_FOUND;
++  }
++  *File = &LogoHandle;
++  return EFI_SUCCESS;
++}
++static EFI_FILE_PROTOCOL Root = { .Open = Open, .Close = CloseFile };
++static EFI_STATUS EFIAPI OpenVolume (EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs, EFI_FILE_PROTOCOL **File)
++{
++  assert (Fs && Mounted);
++  *File = &Root;
++  return EFI_SUCCESS;
++}
++static EFI_SIMPLE_FILE_SYSTEM_PROTOCOL SimpleFs = { .OpenVolume = OpenVolume };
++
++static EFI_STATUS EFIAPI LocateHandles (EFI_LOCATE_SEARCH_TYPE Type, EFI_GUID *Guid, VOID *Key,
++                                       UINTN *Count, EFI_HANDLE **Handles)
++{
++  assert (Type == ByProtocol && Guid == &gEfiPartitionInfoProtocolGuid && !Key);
++  *Count = Published ? 2 : 1;
++  *Handles = malloc (*Count * sizeof (**Handles));
++  assert (*Handles);
++  (*Handles)[0] = &Other;
++  if (Published) {
++    (*Handles)[1] = &Esp;
++  }
++  return EFI_SUCCESS;
++}
++static EFI_STATUS EFIAPI LocateDisk (EFI_GUID *Guid, EFI_DEVICE_PATH_PROTOCOL **Path, EFI_HANDLE *Handle)
++{
++  assert (Guid == &gEfiBlockIoProtocolGuid && *Path == &mPianoUfsLu0.Vendor.Header);
++  if (OtherLun) {
++    return EFI_NOT_FOUND;
++  }
++  *Path = NextDevicePathNode (*Path);
++  *Handle = &Disk;
++  return EFI_SUCCESS;
++}
++static EFI_STATUS EFIAPI HandleProtocol (EFI_HANDLE Handle, EFI_GUID *Guid, VOID **Interface)
++{
++  assert (Handle == &Esp);
++  if (Guid == &gEfiPartitionInfoProtocolGuid) {
++    *Interface = &Gpt;
++    return EFI_SUCCESS;
++  }
++  assert (Guid == &gEfiSimpleFileSystemProtocolGuid);
++  if (!Mounted) {
++    return EFI_UNSUPPORTED;
++  }
++  *Interface = &SimpleFs;
++  return EFI_SUCCESS;
++}
++static EFI_STATUS EFIAPI Connect (EFI_HANDLE Controller, EFI_HANDLE *Driver, EFI_DEVICE_PATH_PROTOCOL *Path, BOOLEAN Recurse)
++{
++  assert (!Driver && !Path && !Recurse);
++  Connects++;
++  if (Controller == &Disk) {
++    assert (!Published);
++    Published = TRUE;
++  } else {
++    assert (Controller == &Esp && Published && !Mounted && !WrongPartition);
++    Mounted = TRUE;
++  }
++  return EFI_SUCCESS;
++}
++static EFI_STATUS EFIAPI CreateTimer (UINT32 Type, EFI_TPL Tpl, EFI_EVENT_NOTIFY Notify, VOID *Context, EFI_EVENT *Event)
++{
++  assert (Type == EVT_TIMER && Tpl == TPL_APPLICATION && !Notify && !Context);
++  *Event = &Timer;
++  return EFI_SUCCESS;
++}
++static EFI_STATUS EFIAPI SetTimer (EFI_EVENT Event, EFI_TIMER_DELAY Delay, UINT64 Time)
++{
++  assert (Event == &Timer && Delay == TimerRelative && Time == 10000000);
++  return EFI_SUCCESS;
++}
++static EFI_STATUS EFIAPI CheckTimer (EFI_EVENT Event)
++{
++  assert (Event == &Timer);
++  return ExpireOnConnect && Connects ? EFI_SUCCESS : EFI_NOT_READY;
++}
++static EFI_STATUS EFIAPI CloseTimer (EFI_EVENT Event)
++{
++  assert (Event == &Timer);
++  return EFI_SUCCESS;
++}
++static EFI_BOOT_SERVICES Services = {
++  .LocateHandleBuffer = LocateHandles, .LocateDevicePath = LocateDisk, .HandleProtocol = HandleProtocol,
++  .ConnectController = Connect, .CreateEvent = CreateTimer, .SetTimer = SetTimer, .CheckEvent = CheckTimer,
++  .CloseEvent = CloseTimer
++};
++EFI_BOOT_SERVICES *gBS = &Services;
++
++static void Put32 (UINTN Offset, UINT32 Value)
++{
++  for (unsigned I = 0; I < 4; I++) {
++    LogoBytes[Offset + I] = (UINT8)(Value >> (8 * I));
++  }
++}
++
++static void Fixture (enum CASE Case, BOOLEAN AlreadyMounted)
++{
++  TestCase = Case;
++  Published = Mounted = AlreadyMounted;
++  WrongPartition = OtherLun = ExpireOnConnect = FALSE;
++  Connects = Opens = Reads = Allocations = Closes = Flushes = 0;
++  FileSize = Case == Oversize ? BootLogoMaxFileSize + 1 : sizeof (LogoBytes);
++  Put32 (0, 0x474c4250);
++  Put32 (4, 1);
++  Put32 (8, Case == BadWidth ? 1025 : LogoWidth);
++  Put32 (12, Case == BadHeight ? 0 : LogoHeight);
++  Put32 (16, 1);
++  Put32 (20, LogoWidth);
++  Put32 (24, LogoWidth * LogoHeight);
++  for (UINTN I = BootLogoHeaderSize; I < sizeof (LogoBytes); I++) {
++    LogoBytes[I] = (UINT8)I;
++  }
++  Put32 (28, BootLogoCrc32 (LogoBytes + BootLogoHeaderSize, LogoWidth * LogoHeight));
++  if (Case == Corrupt) {
++    LogoBytes[BootLogoHeaderSize] ^= 1;
++  }
++
++  EspPath.Vendor = mPianoUfsLu0.Vendor;
++  EspPath.Hd = (HARDDRIVE_DEVICE_PATH) {
++    .Header = { MEDIA_DEVICE_PATH, MEDIA_HARDDRIVE_DP, {sizeof (HARDDRIVE_DEVICE_PATH), 0} },
++    .PartitionNumber = 37, .MBRType = MBR_TYPE_EFI_PARTITION_TABLE_HEADER, .SignatureType = SIGNATURE_TYPE_GUID
++  };
++  EspPath.End = mPianoUfsLu0.End;
++  Gpt.Info.Gpt.PartitionTypeGUID = gEfiPartTypeSystemPartGuid;
++  memcpy (Gpt.Info.Gpt.PartitionName, L"esp", sizeof (L"esp"));
++}
++
++static void CheckPaint (BOOLEAN Valid, UINTN ExpectedConnects, UINTN ExpectedOpens, UINTN ExpectedReads)
++{
++  enum { Width = 3200, Height = 2136, Pitch = Width + Margin };
++  UINTN Size = Pitch * Height * sizeof (UINT32);
++  UINT32 *Early = malloc (Size);
++  UINT32 *Late = malloc (Size);
++  assert (Early && Late);
++  memset (Early, 0xc4, Size);
++  memset (Late, 0xd5, Size);
++
++  EFI_GRAPHICS_OUTPUT_MODE_INFORMATION Info = {
++    .HorizontalResolution = Width, .VerticalResolution = Height,
++    .PixelFormat = PixelBlueGreenRedReserved8BitPerColor, .PixelsPerScanLine = Pitch
++  };
++  EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE Mode = {
++    .Info = &Info, .SizeOfInfo = sizeof (Info),
++    .FrameBufferBase = (UINTN)Early, .FrameBufferSize = Size
++  };
++  EFI_GRAPHICS_OUTPUT_PROTOCOL Gop = { .Mode = &Mode };
++
++  // An invalid linear GOP must neither touch storage nor write the framebuffer.
++  Mode.FrameBufferSize--;
++  assert (!DrawEarlyBootPicture (&Gop));
++  assert (Early[0] == 0xc4c4c4c4 && !Connects && !Opens && !Flushes);
++  Mode.FrameBufferSize++;
++  assert (DrawEarlyBootPicture (&Gop));
++  assert (Connects == ExpectedConnects && Opens == ExpectedOpens && Reads == ExpectedReads && Flushes == 1);
++  assert (Allocations == Reads);
++  assert (Closes == (ExpectedOpens ? 1 + (TestCase != Missing) : 0));
++
++  BOOT_PICTURE Picture = BootPictureGeometry (Width, Height, 0x00010020);
++  BOOT_LOGO Logo = {0};
++  VOID *File = NULL;
++  EFI_STATUS Status = ReadBootLogo (&Root, &Picture, Width, Height, &File, &Logo);
++  assert (!EFI_ERROR (Status) == (TestCase == Good));
++  if (!Valid) {
++    Logo = (BOOT_LOGO){0};
++    Picture = BootPictureGeometry (Width, Height, 0x00010020);
++    Picture.Track = (BOOT_PICTURE_RECT){0};
++    assert (Early[1068 * Pitch + 1547] == 0xffffffff);
++    assert (Early[1939 * Pitch + 1600] == 0xff000000);
++  } else {
++    assert (Early[970 * Pitch + 1520] == 0xff202020);
++    assert (Early[1939 * Pitch + 1600] == 0xff262626);
++  }
++  BootPicturePaint (Late, Pitch, Height, Picture, &Logo);
++  assert (memcmp (Early, Late, Size) == 0);
++  free (File);
++  free (Late);
++  free (Early);
++}
++
++int main (void)
++{
++  for (enum CASE Case = Good; Case <= ShortRead; Case++) {
++    Fixture (Case, FALSE);
++    CheckPaint (Case == Good, 2, 1, Case != Missing && Case != Oversize);
++  }
++  Fixture (Good, TRUE);
++  CheckPaint (TRUE, 0, 1, 1);
++  Fixture (Good, FALSE);
++  Published = TRUE;
++  CheckPaint (TRUE, 1, 1, 1);
++  Fixture (Good, TRUE);
++  WrongPartition = TRUE;
++  Gpt.Info.Gpt.PartitionName[0] = 'x';
++  OtherLun = TRUE;
++  CheckPaint (FALSE, 0, 0, 0);
++  Fixture (Good, FALSE);
++  ExpireOnConnect = TRUE;
++  CheckPaint (FALSE, 1, 0, 0);
++  Fixture (Good, FALSE);
++  OtherLun = TRUE;
++  CheckPaint (FALSE, 0, 0, 0);
++  puts ("early-boot-picture: 12 ESP and framebuffer cases passed");
++  return 0;
++}
 diff --git a/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dec b/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dec
-index b378617..2dcb56f 100644
+index b378617..a50756a 100644
 --- a/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dec
 +++ b/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dec
-@@ -8,6 +8,7 @@
-   Include                              # Root Include for the Package
- 
- [Guids]
-+  gPianoBootPictureReadyGuid           = { 0x214F699C, 0xA7DF, 0x480F, { 0x97, 0x1C, 0xB9, 0xC2, 0x1F, 0x14, 0x65, 0x59 } }
-   gSiliciumEntryArgHobGuid            = { 0xDAEE82E6, 0x8090, 0x4E72, { 0xBF, 0xB9, 0x78, 0xC1, 0x3C, 0xD4, 0xE3, 0x59 } }
+@@ -12,6 +12,8 @@
    gSiliciumPkgTokenSpaceGuid          = { 0x055720A6, 0xA739, 0x0047, { 0xBE, 0xC1, 0x67, 0xFC, 0x38, 0x34, 0x54, 0x53 } }
  
-@@ -22,6 +23,7 @@
+ [Protocols]
++  # Pointer to SimpleFb's write gate, released by BootManager after the first picture.
++  gPianoBootPicturePendingProtocolGuid = { 0x214F699C, 0xA7DF, 0x480F, { 0x97, 0x1C, 0xB9, 0xC2, 0x1F, 0x14, 0x65, 0x59 } }
+   gKeypadDeviceProtocolGuid           = { 0xA412C1AC, 0x0295, 0x4AE3, { 0xB5, 0x9F, 0x52, 0x23, 0x1F, 0x26, 0x55, 0x4D } }
+ 
+ [PcdsFixedAtBuild]
+@@ -22,6 +24,7 @@
    gSiliciumPkgTokenSpaceGuid.PcdFrameBufferHeight|0|UINT32|0x0000A001
    gSiliciumPkgTokenSpaceGuid.PcdFrameBufferColorDepth|0|UINT8|0x0000A002
    gSiliciumPkgTokenSpaceGuid.PcdFrameBufferDelay|0|UINT32|0x0000A003
