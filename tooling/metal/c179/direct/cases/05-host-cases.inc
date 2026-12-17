@@ -165,6 +165,7 @@ void sparseLayoutAndTrace()
     appendRegister(child, REG_A6XX_SP_PS_INSTR_SIZE, {1});
     appendAddress(child, REG_A7XX_SP_GFX_BINDLESS_BASE(0), (address + vertexTable) | BINDLESS_DESCRIPTOR_64B);
     appendAddress(child, REG_A7XX_SP_GFX_BINDLESS_BASE(1), (address + fragmentTable) | BINDLESS_DESCRIPTOR_64B);
+    appendRegister(child, REG_A6XX_SP_GFX_BINDLESS_INVALIDATE, {1});
     child.insert(child.end(), {pm4_pkt7_hdr(CP_DRAW_INDX_OFFSET, 3), 0, 1, 3});
     const std::array<uint32_t, 4> root{
         pm4_pkt7_hdr(CP_INDIRECT_BUFFER, 3), uint32_t(address + childOffset), uint32_t(address >> 32),
