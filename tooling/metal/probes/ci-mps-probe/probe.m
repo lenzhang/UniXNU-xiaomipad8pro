@@ -970,8 +970,7 @@ int main(int argc, char *argv[])
                    (mps ?: @"ok").UTF8String, (surfaces ?: @"ok").UTF8String, direct);
             return !device || ci || mps || surfaces ? 1 : 0;
         }
-        fprintf(stderr, "usage: %s --device|--ci|--mps|--iosurface|--formats|--all|--redirect-check
-", argv[0]);
+        fprintf(stderr, "usage: %s --device|--ci|--mps|--iosurface|--formats|--all|--redirect-check\n", argv[0]);
         return 2;
     }
 }
