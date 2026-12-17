@@ -54,14 +54,15 @@ class PolicyChecks(unittest.TestCase):
             root = Path(tmp)
             k27 = root / 'tooling/k27'
             k27.mkdir(parents=True)
-            for name in ('test-piano-pm.sh', 'check-policy-header.py', 'check-cpuidle-gate-patch.py'):
+            for name in ('test-piano-pm.sh', 'check-policy-header.py', 'check-cpuidle-gate-patch.py',
+                         'check-cpuidle-wake-patch.py', 'check-cpuidle-ceiling-patch.py'):
                 shutil.copyfile(HERE / name, k27 / name)
             shutil.copytree(HERE / 'piano-pm', k27 / 'piano-pm')
             patches = root / 'patches/k27'
             patches.mkdir(parents=True)
-            # The suite's header checks cover 0061+0062, 0064, 0082, 0086+0087 (applied in order), 0088 and 0140; the
-            # fake worktree needs every patch the loop names, else the check exits before the --kext step.
-            for prefix in ('0061', '0062', '0064', '0082', '0086', '0087', '0088', '0140'):
+            # The suite's header checks cover 0061+0062, 0064, 0082, 0086+0087 (applied in order), 0088, 0140 and
+            # 0150+0162; the fake worktree needs every patch the loop names, else the check exits before the --kext step.
+            for prefix in ('0061', '0062', '0064', '0082', '0086', '0087', '0088', '0140', '0150', '0162'):
                 patch, = PATCHES.glob(f'{prefix}-*.patch')
                 shutil.copyfile(patch, patches / patch.name)
             compiler = root / 'stub-cc'
