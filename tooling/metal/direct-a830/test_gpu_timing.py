@@ -2,9 +2,54 @@
 """Compare complete primary IBs in fresh processes and check fence-retired samples."""
 import os
 from pathlib import Path
+import pwd
 import subprocess
 import sys
 import tempfile
+
+
+def _candidate_builds():
+    repo = Path(__file__).resolve().parents[3]
+    roots = [repo]
+    git_common = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--git-common-dir"],
+        capture_output=True, text=True, check=False,
+    )
+    if git_common.returncode == 0:
+        common_dir = Path(git_common.stdout.strip())
+        if not common_dir.is_absolute():
+            common_dir = (repo / common_dir).resolve()
+        common_root = common_dir.parent
+        if common_root not in roots:
+            roots.append(common_root)
+    user_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    for worktree in ("wt-land-check", "wt-nam-s37"):
+        wt = user_home / "scratch" / worktree
+        if wt not in roots:
+            roots.append(wt)
+    for root in roots:
+        for arch in ("arm64", "arm64e"):
+            yield root / "out/direct-a830" / arch
+
+
+def _resolve_command():
+    if len(sys.argv) > 1:
+        return sys.argv[1:]
+    explicit = os.environ.get("DIRECT_A830_BUILD")
+    candidates = [Path(explicit)] if explicit else list(_candidate_builds())
+    for build in candidates:
+        base = build / "src/piano-direct-a830"
+        binary = base / "piano-gpu-timing-tests"
+        fixture = base / "vector-add.spv"
+        if binary.is_file() and fixture.is_file():
+            return [str(binary), str(fixture)]
+    if explicit:
+        raise SystemExit(f"FAIL: DIRECT_A830_BUILD lacks piano-gpu-timing-tests/vector-add.spv: {explicit}")
+    print("SKIP: direct-a830 build with piano-gpu-timing-tests and vector-add.spv not found")
+    sys.exit(0)
+
+
+CMD = _resolve_command()
 
 
 def run(setting, fold, directory):
@@ -18,7 +63,7 @@ def run(setting, fold, directory):
         else:
             env[var] = option
     mode = setting if setting in ("1", "2") else "0"
-    proc = subprocess.run([*sys.argv[1:], mode, str(int(fold == "1"))], env=env, text=True, capture_output=True)
+    proc = subprocess.run([*CMD, mode, str(int(fold == "1"))], env=env, text=True, capture_output=True)
     if proc.returncode:
         raise RuntimeError(proc.stderr)
     if mode == "0":
@@ -43,7 +88,7 @@ def run(setting, fold, directory):
     assert int(shader["pipelined_group_launches"]) == (28 if mode == "1" else 0)
 
 
-with tempfile.TemporaryDirectory(dir=".") as tmp:
+with tempfile.TemporaryDirectory(prefix="direct-gpu-timing-") as tmp:
     directory = Path(tmp).resolve()
     default = run(None, None, directory)
     assert default == run("0", "0", directory) == run("invalid", "yes", directory)
@@ -53,5 +98,5 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
     # Exercise the native-style endpoint stream for short and growing IBs.
     for mode in ("0", "1", "2"):
         env = dict(os.environ, PIANO_DIRECT_GPU_TIMING=mode, PIANO_DIRECT_FOLD_TILE_EXPORTS="0")
-        subprocess.run([*sys.argv[1:], mode, "0", "composition"], env=env, check=True,
+        subprocess.run([*CMD, mode, "0", "composition"], env=env, check=True,
                        capture_output=True, text=True)
