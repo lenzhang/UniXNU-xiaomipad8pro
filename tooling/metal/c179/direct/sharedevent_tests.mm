@@ -732,6 +732,104 @@ static void testMisuseStillFails(id<MTLDevice> device)
     puts("PASS misuse: open encoder and after-commit still fail with named reasons");
 }
 
+// ============================================================================
+// notifyListener: queue resolution — the directListenerQueue helper of
+// DirectCommands.inc, compiled into this test through DirectMetal.mm (the
+// production helper itself, not a copy). QuartzCore passes an
+// IOSurfaceSharedEventListener: no dispatchQueue accessor, the queue in the
+// _dispatchQueue ivar. The pad1 S44 WindowServer abort was the unrecognized
+// selector that sent. CA::CASharedEvent::force_complete expects the block to
+// run, so every listener type must schedule it.
+// ============================================================================
+
+// A listener with neither a dispatchQueue accessor nor a _dispatchQueue ivar.
+@interface NAMHostQueuelessListener : NSObject
+@end
+@implementation NAMHostQueuelessListener
+@end
+
+static char listenerQueueKey;
+
+// One notification: register at `value`, advance the timeline to `signalTo`
+// when the value is pending, and wait for the block. The block records that it
+// ran and whether it ran on the listener's queue (`expect`) or on the global
+// default-QoS queue (`expect == NULL`).
+static void requireListenerBlock(id<MTLSharedEvent> event, id listener, uint64_t value,
+                                 uint64_t signalTo, dispatch_queue_t expect, const char* what)
+{
+    auto ran = std::make_shared<std::atomic<bool>>(false);
+    auto onQueue = std::make_shared<std::atomic<bool>>(false);
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    [event notifyListener:listener atValue:value block:^(id<MTLSharedEvent>, uint64_t) {
+        ran->store(true, std::memory_order_release);
+        bool here = expect
+            ? dispatch_get_specific(&listenerQueueKey) == (void *)1
+            : dispatch_get_current_queue() == dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+        onQueue->store(here, std::memory_order_release);
+        dispatch_semaphore_signal(done);
+    }];
+    if (signalTo > 0)
+        event.signaledValue = signalTo;
+    require(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0,
+            "%s: the notification block did not run", what);
+    require(ran->load(std::memory_order_acquire), "%s: the block did not record its run", what);
+    require(onQueue->load(std::memory_order_acquire), "%s: the block did not run on its queue", what);
+}
+
+static void testListenerQueueResolution(id<MTLDevice> device)
+{
+    id<MTLSharedEvent> event = [device newSharedEvent];
+    require(event != nil, "listener-queue fixture event returned nil");
+
+    // (a) The real IOSurfaceSharedEventListener: the block runs on the queue the
+    // listener was created with, for a value already reached AND for a pending
+    // value signalled later. No exception on either path.
+    Class surfaceClass = NSClassFromString(@"IOSurfaceSharedEventListener");
+    require(surfaceClass != nil, "host lacks IOSurfaceSharedEventListener");
+    require(![surfaceClass instancesRespondToSelector:@selector(dispatchQueue)],
+            "IOSurfaceSharedEventListener gained a dispatchQueue accessor");
+    dispatch_queue_t surfaceQueue = dispatch_queue_create("sharedevent.surface.listener", NULL);
+    require(surfaceQueue != NULL, "could not create the surface listener queue");
+    dispatch_queue_set_specific(surfaceQueue, &listenerQueueKey, (void *)1, NULL);
+    id surface = [[surfaceClass alloc] initWithDispatchQueue:surfaceQueue];
+    require(surface != nil, "IOSurfaceSharedEventListener init failed");
+    require(directListenerQueue(surface) == surfaceQueue,
+            "the helper did not resolve the surface listener's queue");
+    event.signaledValue = 10;
+    requireListenerBlock(event, surface, 5, 0, surfaceQueue, "surface reached");
+    requireListenerBlock(event, surface, 20, 20, surfaceQueue, "surface pending");
+
+    // (b) A listener with no dispatchQueue and no ivar: the block still runs
+    // (the global default-QoS queue).
+    NAMHostQueuelessListener *queueless = [NAMHostQueuelessListener new];
+    require(![queueless respondsToSelector:@selector(dispatchQueue)] &&
+            class_getInstanceVariable([queueless class], "_dispatchQueue") == nil,
+            "the queueless fixture exposes a queue path");
+    require(directListenerQueue(queueless) == dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0),
+            "the helper did not fall back to the global queue");
+    requireListenerBlock(event, queueless, 15, 0, NULL, "queueless reached");
+    requireListenerBlock(event, queueless, 25, 25, NULL, "queueless pending");
+
+    // (c) MTLSharedEventListener with a queue: unchanged behaviour.
+    dispatch_queue_t metalQueue = dispatch_queue_create("sharedevent.metal.listener", NULL);
+    require(metalQueue != NULL, "could not create the MTL listener queue");
+    dispatch_queue_set_specific(metalQueue, &listenerQueueKey, (void *)1, NULL);
+    MTLSharedEventListener *metal = [[MTLSharedEventListener alloc] initWithDispatchQueue:metalQueue];
+    require(metal != nil && [metal respondsToSelector:@selector(dispatchQueue)],
+            "MTLSharedEventListener fixture failed");
+    require(directListenerQueue(metal) == metalQueue,
+            "the helper did not resolve the MTL listener's queue");
+    requireListenerBlock(event, metal, 20, 0, metalQueue, "MTL reached");
+    requireListenerBlock(event, metal, 30, 30, metalQueue, "MTL pending");
+
+    // (d) A nil listener: the block still runs (the global queue).
+    require(directListenerQueue(nil) == dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0),
+            "the helper did not fall back to the global queue for nil");
+    requireListenerBlock(event, nil, 25, 0, NULL, "nil reached");
+    requireListenerBlock(event, nil, 35, 35, NULL, "nil pending");
+    puts("PASS listener queue: IOSurface ivar, MTL accessor, queueless and nil run the block on its queue");
+}
+
 int main()
 {
     @autoreleasepool {
@@ -751,6 +849,7 @@ int main()
         testForeignSharedEventWait(device);
         testOrdinaryForeignEvent(device);
         testMisuseStillFails(device);
+        testListenerQueueResolution(device);
         puts("RESULT PASS");
         return 0;
     }
