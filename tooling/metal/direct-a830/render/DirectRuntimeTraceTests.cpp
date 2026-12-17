@@ -497,7 +497,91 @@ void runtime_trace(std::span<const uint8_t> library)
                     "capture-end captures=" + std::to_string(f.engine.trace().captures()),
                 "the fallback stream ends the capture like the file stream");
         f.engine.trace().set_output_path(out);
+    }
+
+    // (g) heap=1 trigger parse, check_heap() arming, frames bound, and byte cap.
+    {
+        const auto heap_out = dir / "heap-out.txt";
+        std::filesystem::remove(heap_out);
+        f.engine.trace().set_output_path(heap_out);
+
+        // Default off & non-1 values: check_heap() does not arm, emit_heap() is inert.
+        touch_trigger(trigger, "frames=1\nheap=0\n");
+        const timeval t0[2] = {{3000, 0}, {3000, 0}};
+        require(utimes(trigger.c_str(), t0) == 0, "set trigger mtime for heap=0 check");
+        require(!f.engine.trace().check_heap() && !f.engine.trace().heap() && !RuntimeTrace::any_heap_capturing(),
+                "heap=0 leaves heap trace unarmed and check_heap() does not steal submit arming");
+        require(f.engine.trace().check() && !f.engine.trace().heap() && !RuntimeTrace::any_heap_capturing(),
+                "submit check() still arms non-heap capture after check_heap() declined");
+        RuntimeTrace::emit_heap("heap-place should-not-appear");
+        require(f.engine.trace().heap_bytes() == 0, "unarmed heap emit writes zero bytes");
+        f.engine.trace().frame(); // close capture
+
+        // Explicit heap=1: check_heap() arms immediately before any submit; frames=2 bounds it.
+        touch_trigger(trigger, "frames=2\nmatch=\nheap=1\n");
+        const timeval t1[2] = {{3500, 0}, {3500, 0}};
+        require(utimes(trigger.c_str(), t1) == 0, "set trigger mtime for heap=1 check");
+        require(f.engine.trace().check_heap() && f.engine.trace().heap() && RuntimeTrace::any_heap_capturing(),
+                "heap=1 arms immediately through check_heap()");
+        RuntimeTrace::emit_heap("heap-new heap_id=1 size=28311552");
+        const std::array<std::string, 2> block = {
+            "heap-refusal-begin heap_id=1",
+            "heap-refusal-end heap_id=1",
+        };
+        RuntimeTrace::emit_heap_lines(block);
+        require(f.engine.trace().heap_bytes() > 0 && !f.engine.trace().heap_truncated(),
+                "armed heap=1 records heap lines within the byte cap");
+        f.engine.trace().frame(); // frame 1
+        require(f.engine.trace().heap() && RuntimeTrace::any_heap_capturing(),
+                "heap=1 remains active until frames quota drains");
+        f.engine.trace().frame(); // frame 2 closes capture
+        require(!f.engine.trace().capturing() && !f.engine.trace().heap() && !RuntimeTrace::any_heap_capturing(),
+                "frames quota stops heap=1 capture cleanly");
+        const auto bytes_after_close = f.engine.trace().heap_bytes();
+        RuntimeTrace::emit_heap("heap-place after-frames-close");
+        require(f.engine.trace().heap_bytes() == bytes_after_close,
+                "post-close heap emit is ignored");
+
+        // Byte cap: stops heap output once the limit is reached, emits one sentinel,
+        // and drops any_heap_capturing() even while frames remain.
+        f.engine.trace().set_heap_byte_limit(96);
+        const timeval bump[2] = {{4000, 0}, {4000, 0}};
+        require(utimes(trigger.c_str(), bump) == 0, "bump trigger mtime for byte-cap check");
+        require(f.engine.trace().check_heap() && f.engine.trace().heap() && !f.engine.trace().heap_truncated(),
+                "re-armed heap=1 resets truncation state");
+        RuntimeTrace::emit_heap("heap-line-1 012345678901234567890123456789"); // 43 B
+        RuntimeTrace::emit_heap("heap-line-2 012345678901234567890123456789"); // 43 B (total 86 B)
+        RuntimeTrace::emit_heap("heap-line-3 012345678901234567890123456789"); // exceeds 96 B -> truncates
+        RuntimeTrace::emit_heap("heap-line-4 012345678901234567890123456789"); // dropped
+        require(f.engine.trace().heap_truncated() && !f.engine.trace().heap() && !RuntimeTrace::any_heap_capturing(),
+                "byte cap truncates heap output and disarms fast-path flag");
+        require(f.engine.trace().heap_bytes() <= 96, "recorded heap bytes stay within byte cap");
+        f.engine.trace().frame();
+        f.engine.trace().frame();
+
+        const auto lines = read_lines(heap_out);
+        require(std::ranges::any_of(lines, [](const auto& line) {
+            return line.starts_with("capture pid=") && line.find(" heap=1") != std::string::npos;
+        }), "capture header announces heap=1");
+        require(count_starting(lines, "heap-new heap_id=1") == 1 &&
+                count_starting(lines, "heap-refusal-begin heap_id=1") == 1 &&
+                count_starting(lines, "heap-refusal-end heap_id=1") == 1,
+                "armed heap lines and refusal block appear in trace output");
+        require(std::ranges::none_of(lines, [](const auto& line) {
+            return line.find("should-not-appear") != std::string::npos ||
+                   line.find("after-frames-close") != std::string::npos ||
+                   line.find("heap-line-3") != std::string::npos ||
+                   line.find("heap-line-4") != std::string::npos;
+        }), "unarmed, post-close, and over-cap heap lines are excluded");
+        require(count_starting(lines, "heap-line-1") == 1 &&
+                count_starting(lines, "heap-line-2") == 1 &&
+                count_starting(lines, "heap-truncated bytes=") == 1,
+                "byte cap emits lines up to limit plus exactly one heap-truncated sentinel");
+
+        f.engine.trace().set_heap_byte_limit(4 * 1024 * 1024);
+        f.engine.trace().set_output_path(out);
         f.engine.trace().set_clock(nullptr);
+        std::filesystem::remove(heap_out);
     }
 
     std::filesystem::remove(trigger);

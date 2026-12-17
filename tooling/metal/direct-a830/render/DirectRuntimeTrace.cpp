@@ -26,6 +26,12 @@ constexpr const char* kDefaultTrigger = "/var/tmp/piano-direct-trace";
 constexpr const char* kDefaultOutput = "/var/tmp/piano-direct-trace.out";
 constexpr size_t kTriggerReadLimit = 512;
 
+std::string default_trace_path(const char* env_name, const char* fallback)
+{
+    const char* value = std::getenv(env_name);
+    return (value && *value) ? std::string(value) : std::string(fallback);
+}
+
 uint64_t monotonic_ns_default()
 {
     timespec time{};
@@ -34,6 +40,7 @@ uint64_t monotonic_ns_default()
 }
 
 std::atomic<uint32_t> active_captures{};
+std::atomic<uint32_t> active_heap_captures{};
 struct ActiveEntry {
     RuntimeTrace* trace;
     size_t users = 0;
@@ -204,11 +211,13 @@ void append_varyings(std::string& line, std::string_view direction,
 
 // Whitespace- or newline-separated key=value tokens; unknown keys and
 // unparsable values fall back to defaults.
-void parse_trigger(const std::string& path, int& frames, std::string& match, bool& descriptors)
+void parse_trigger(const std::string& path, int& frames, std::string& match,
+                   bool& descriptors, bool& heap)
 {
     frames = 3;
     match.clear();
     descriptors = false;
+    heap = false;
     std::ifstream file(path, std::ios::binary);
     if (!file)
         return;
@@ -252,13 +261,19 @@ void parse_trigger(const std::string& path, int& frames, std::string& match, boo
         {
             descriptors = value == "1";
         }
+        else if (key == "heap")
+        {
+            heap = value == "1";
+        }
     }
 }
 
 } // namespace
 
 RuntimeTrace::RuntimeTrace()
-    : clock_(monotonic_ns_default), trigger_path_(kDefaultTrigger), output_path_(kDefaultOutput),
+    : clock_(monotonic_ns_default),
+      trigger_path_(default_trace_path("PIANO_DIRECT_TRACE_TRIGGER", kDefaultTrigger)),
+      output_path_(default_trace_path("PIANO_DIRECT_TRACE_OUTPUT", kDefaultOutput)),
       log_(os_log_create("com.unixnu.piano.direct", "trace"))
 {
 }
@@ -267,6 +282,11 @@ RuntimeTrace::~RuntimeTrace()
 {
     unregister_trace(this, true);
     std::lock_guard lock(mutex_);
+    if (heap_registered_)
+    {
+        active_heap_captures.fetch_sub(1, std::memory_order_release);
+        heap_registered_ = false;
+    }
     if (output_)
         std::fclose(static_cast<FILE*>(output_));
 }
@@ -290,6 +310,12 @@ void RuntimeTrace::set_clock(std::function<uint64_t()> clock)
     std::lock_guard lock(mutex_);
     clock_ = std::move(clock);
     next_check_ns_ = 0;
+}
+
+void RuntimeTrace::set_heap_byte_limit(size_t bytes)
+{
+    std::lock_guard lock(mutex_);
+    heap_byte_limit_ = bytes;
 }
 
 bool RuntimeTrace::check()
@@ -322,14 +348,59 @@ bool RuntimeTrace::check()
     return arm_locked();
 }
 
+bool RuntimeTrace::check_heap()
+{
+    std::lock_guard lock(mutex_);
+    if (state_ == State::active)
+        return false;
+    const auto now = clock_();
+    if (now < next_check_ns_)
+        return false;
+    next_check_ns_ = now + kRateNs;
+    struct stat info{};
+    const bool present = stat(trigger_path_.c_str(), &info) == 0 && S_ISREG(info.st_mode);
+    if (!present)
+    {
+        if (state_ == State::done)
+            state_ = State::idle;
+        return false;
+    }
+    if (state_ == State::done && info.st_mtimespec.tv_sec == mtime_sec_ && info.st_mtimespec.tv_nsec == mtime_nsec_)
+        return false;
+    int frames = 3;
+    std::string pattern;
+    bool descriptors = false;
+    bool heap = false;
+    parse_trigger(trigger_path_, frames, pattern, descriptors, heap);
+    if (!heap)
+    {
+        // Leave non-heap trigger files for submit()'s check() so shader/pass
+        // captures keep their exact submit-boundary semantics.
+        next_check_ns_ = 0;
+        return false;
+    }
+    return arm_parsed_locked(frames, std::move(pattern), descriptors, heap);
+}
+
 bool RuntimeTrace::arm_locked()
 {
     int frames = 3;
     std::string pattern;
-    parse_trigger(trigger_path_, frames, pattern, descriptors_);
+    bool descriptors = false;
+    bool heap = false;
+    parse_trigger(trigger_path_, frames, pattern, descriptors, heap);
+    return arm_parsed_locked(frames, std::move(pattern), descriptors, heap);
+}
+
+bool RuntimeTrace::arm_parsed_locked(int frames, std::string pattern, bool descriptors, bool heap)
+{
     state_ = State::active;
     frames_left_ = frames;
     match_ = std::move(pattern);
+    descriptors_ = descriptors;
+    heap_ = heap;
+    heap_bytes_ = 0;
+    heap_truncated_ = false;
     pass_seq_ = 0;
     traced_pipelines_.clear();
     ++captures_;
@@ -350,14 +421,24 @@ bool RuntimeTrace::arm_locked()
     std::string header = "capture pid=" + std::to_string(getpid()) + " name=" +
                          (getprogname() ? getprogname() : "?") + " build=render:" PIANO_DIRECT_BUILD_TAG +
                          " out=" + output_path_ + " frames=" + std::to_string(frames_left_) +
-                         " match=" + match_ + (descriptors_ ? " descriptors=1" : "");
+                         " match=" + match_ + (descriptors_ ? " descriptors=1" : "") +
+                         (heap_ ? " heap=1" : "");
     if (open_failed_)
         header += " open-failed=errno=" + std::to_string(errno) + " os-log-fallback";
     emit_locked(header);
     if (frames_left_ == 0)
+    {
         close_locked(); // frames=0 traces nothing
+    }
     else
+    {
         register_trace(this);
+        if (heap_)
+        {
+            active_heap_captures.fetch_add(1, std::memory_order_release);
+            heap_registered_ = true;
+        }
+    }
     return true;
 }
 
@@ -398,6 +479,64 @@ bool RuntimeTrace::matches(std::string_view vertex_name, std::string_view fragme
 bool RuntimeTrace::any_capturing()
 {
     return active_captures.load(std::memory_order_acquire) != 0;
+}
+
+bool RuntimeTrace::any_heap_capturing()
+{
+    return active_heap_captures.load(std::memory_order_acquire) != 0;
+}
+
+void RuntimeTrace::emit_heap(std::string_view line)
+{
+    if (!any_heap_capturing())
+        return;
+    const auto traces = acquire_traces();
+    for (const auto& item : traces)
+        item.trace->emit_heap_line(line);
+    release_traces(traces);
+}
+
+void RuntimeTrace::emit_heap_lines(std::span<const std::string> lines)
+{
+    if (lines.empty() || !any_heap_capturing())
+        return;
+    const auto traces = acquire_traces();
+    for (const auto& item : traces)
+    {
+        std::lock_guard lock(item.trace->mutex_);
+        for (const auto& line : lines)
+            if (!item.trace->emit_heap_locked(line))
+                break;
+    }
+    release_traces(traces);
+}
+
+bool RuntimeTrace::emit_heap_line(std::string_view line)
+{
+    std::lock_guard lock(mutex_);
+    return emit_heap_locked(line);
+}
+
+bool RuntimeTrace::emit_heap_locked(std::string_view line)
+{
+    if (state_ != State::active || frames_left_ <= 0 || !heap_ || heap_truncated_)
+        return false;
+    const size_t needed = line.size() + 1;
+    if (heap_byte_limit_ > 0 && (needed > heap_byte_limit_ || heap_bytes_ > heap_byte_limit_ - needed))
+    {
+        heap_truncated_ = true;
+        emit_locked("heap-truncated bytes=" + std::to_string(heap_bytes_) +
+                    " limit=" + std::to_string(heap_byte_limit_));
+        if (heap_registered_)
+        {
+            active_heap_captures.fetch_sub(1, std::memory_order_release);
+            heap_registered_ = false;
+        }
+        return false;
+    }
+    heap_bytes_ += needed;
+    emit_locked(line);
+    return true;
 }
 
 void RuntimeTrace::pipeline_created(std::shared_ptr<const PipelineTrace> pipeline)
@@ -475,6 +614,12 @@ bool RuntimeTrace::descriptors() const
     return state_ == State::active && descriptors_;
 }
 
+bool RuntimeTrace::heap() const
+{
+    std::lock_guard lock(mutex_);
+    return state_ == State::active && frames_left_ > 0 && heap_ && !heap_truncated_;
+}
+
 void RuntimeTrace::close_locked()
 {
     emit_locked("capture-end captures=" + std::to_string(captures_));
@@ -484,6 +629,11 @@ void RuntimeTrace::close_locked()
         output_ = nullptr;
     }
     state_ = State::done;
+    if (heap_registered_)
+    {
+        active_heap_captures.fetch_sub(1, std::memory_order_release);
+        heap_registered_ = false;
+    }
     unregister_trace(this, false);
 }
 
@@ -546,6 +696,18 @@ uint64_t RuntimeTrace::os_log_lines() const
 {
     std::lock_guard lock(mutex_);
     return os_log_lines_;
+}
+
+uint64_t RuntimeTrace::heap_bytes() const
+{
+    std::lock_guard lock(mutex_);
+    return heap_bytes_;
+}
+
+bool RuntimeTrace::heap_truncated() const
+{
+    std::lock_guard lock(mutex_);
+    return heap_truncated_;
 }
 
 bool RuntimeTrace::output_open_failed() const

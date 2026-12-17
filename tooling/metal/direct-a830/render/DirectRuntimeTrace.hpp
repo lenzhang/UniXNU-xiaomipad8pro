@@ -50,10 +50,16 @@ struct PipelineTrace {
 // allocation, no formatting, no open.
 //
 // File contents (all optional, whitespace- or newline-separated key=value tokens):
-//   frames=N     frames to trace, default 3
-//   match=S      function-name substring for the per-draw dump; empty = no
-//                per-draw dump
+//   frames=N       frames to trace, default 3
+//   match=S        function-name substring for the per-draw dump; empty = no
+//                  per-draw dump
 //   descriptors=1  dump matching draws' descriptor heaps and submit mappings
+//   heap=1         log Direct heap creation, >= 1 MiB placement/aliasable/
+//                  dealloc/lease-release events, and full refusal dumps
+//                  (bounded by frames= and a 4 MiB per-capture byte cap)
+//
+// Host tests may override the default /var/tmp paths with
+// PIANO_DIRECT_TRACE_TRIGGER and PIANO_DIRECT_TRACE_OUTPUT.
 //
 // A frame is one DirectRenderEngine::submit() call — the command-buffer
 // commit, with or without a display present, as the engine sees it. The
@@ -80,11 +86,17 @@ public:
     void set_trigger_path(std::string path);
     void set_output_path(std::string path);
     void set_clock(std::function<uint64_t()> clock);
+    void set_heap_byte_limit(size_t bytes);
 
     // Submit-path rate-limited trigger check. Returns true when the capture
     // was armed by this call; the caller must not count that submit as a
     // traced frame.
     bool check();
+
+    // Rate-limited trigger check for heap entry points (newHeapWithDescriptor
+    // and heap refusals). Arms immediately only when the trigger file enables
+    // heap=1; leaves non-heap triggers for submit()'s check().
+    bool check_heap();
 
     // Submit-path frame consumption; closes the capture when the quota is
     // exhausted.
@@ -98,14 +110,22 @@ public:
     // vertex or the fragment function name. Empty match never hits.
     bool matches(std::string_view vertex_name, std::string_view fragment_name);
     bool descriptors() const;
+    bool heap() const;
 
     // Graphics compiler hooks. Both return immediately when no capture is
     // active. Creation is logged immediately for a match; otherwise the first
     // matching draw logs the saved metadata and its actual VS buffer slots.
     static bool any_capturing();
+    static bool any_heap_capturing();
     static void pipeline_created(std::shared_ptr<const PipelineTrace> pipeline);
     static void pipeline_prepared(std::shared_ptr<const PipelineTrace> pipeline,
                                   gfx::Program stage, std::span<const gfx::GpuRange> buffers);
+
+    // Direct heap trace hooks. Return immediately when no heap=1 capture is
+    // active; bounded by the active capture's frames quota and byte cap.
+    static void emit_heap(std::string_view line);
+    static void emit_heap_lines(std::span<const std::string> lines);
+    bool emit_heap_line(std::string_view line);
 
     // Append one line to the capture output (os_log fallback when the output
     // could not be opened).
@@ -122,6 +142,8 @@ public:
     uint64_t captures() const;
     uint64_t file_lines() const;
     uint64_t os_log_lines() const;
+    uint64_t heap_bytes() const;
+    bool heap_truncated() const;
     bool output_open_failed() const;
     // Last line routed through os_log (tests assert the fallback notice).
     std::string last_log_line() const;
@@ -130,8 +152,10 @@ private:
     enum class State { idle, active, done };
 
     bool arm_locked();
+    bool arm_parsed_locked(int frames, std::string pattern, bool descriptors, bool heap);
     void close_locked();
     void emit_locked(std::string_view line);
+    bool emit_heap_locked(std::string_view line);
     bool matches_locked(std::string_view vertex_name, std::string_view fragment_name) const;
     void trace_pipeline(const PipelineTrace& pipeline, std::string_view origin,
                         std::span<const uint8_t> vertex_buffers);
@@ -149,6 +173,11 @@ private:
     long mtime_sec_ = 0, mtime_nsec_ = 0;
     int frames_left_ = 0;
     bool descriptors_ = false;
+    bool heap_ = false;
+    bool heap_registered_ = false;
+    bool heap_truncated_ = false;
+    size_t heap_bytes_ = 0;
+    size_t heap_byte_limit_ = 4 * 1024 * 1024;
     uint64_t captures_ = 0, file_lines_ = 0, os_log_lines_ = 0, pass_seq_ = 0;
     std::string match_;
     std::string last_log_line_;
