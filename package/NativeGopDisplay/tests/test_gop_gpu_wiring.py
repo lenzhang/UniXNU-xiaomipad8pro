@@ -26,10 +26,12 @@ def ordered(code, *markers):
 def main():
     display = source("package/NativeGopDisplay/NativeGopDisplay.cpp")
     run_job = display.split("bool NativeGopDisplay::runJob(", 1)[1].split("bool NativeGopDisplay::directProducerReady(", 1)[0]
-    ordered(run_job, "runCursorJob(", "dpuFlip(base", "if (!*flipped && plan.count)",
+    ordered(run_job, "runCursorJob(", "if (plan.tryFlip && frameCovered && dpuFlip(base, &request, frameCovered))",
+            "if (!*flipped && plan.count)",
             "gopgpu::present(", "copy == gopgpu::Result::gpu", "compose(glyph,",
             "compose(plan,", "dpuFlip(nullptr", "commitJob(")
     copy_loop = display.split("void NativeGopDisplay::copyLoop()", 1)[1].split("NativeGopDisplay::surfaceBytes(", 1)[0]
+    assert 'append("", "flip-withheld-uncovered", &gFlipWithheldUncovered);' in display
     ordered(copy_loop, "runJob(job,", "if (fCopyStop)", "finishJob(fBusy,", "fJobDone->interruptOccurred(")
     startup = display.split("bool NativeGopDisplay::startOnce(", 1)[1].split("void NativeGopDisplay::stop(", 1)[0]
     ordered(startup, "IOMobileFramebufferLegacy::start(provider)", "uint32_t gpuCopy = 1;",
