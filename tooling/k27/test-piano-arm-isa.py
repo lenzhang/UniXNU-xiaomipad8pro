@@ -14,6 +14,16 @@ import re
 import subprocess
 from tempfile import TemporaryDirectory
 
+from k27_xnu_input import resolve_xnu
+
+NEEDED_XNU_FILES = (
+    'osfmk/arm/commpage/commpage.c',
+    'osfmk/arm64/proc_reg.h',
+    'osfmk/arm/cpu_capabilities.h',
+    'osfmk/arm/arm_features.inc',
+    'bsd/kern/kern_mib.c',
+)
+
 
 HARNESS = r'''
 #include <assert.h>
@@ -53,6 +63,8 @@ static uint64_t *reg(const char *name)
 
 #define __builtin_arm_rsr64(name) (*reg(name))
 #define __builtin_arm_wsr64(name, value) (*reg(name) = (value))
+uint32_t piano_user_ssbs64;
+#define os_atomic_store(p, v, order) (*(p) = (v))
 #include "decoder.inc"
 
 #ifdef TEST_SIMD_ALIASES
@@ -263,7 +275,7 @@ def decoder_source(xnu):
     definitions = []
     for name in ('arm64/proc_reg.h', 'arm/cpu_capabilities.h'):
         definitions.extend(re.findall(
-            r'^#define (?:ID_AA64|FPCR_|CPACR_FPEN_|SCTLR_EnRCTX|kHas)[^\n]+',
+            r'^#define (?:ID_AA64|FPCR_|CPACR_FPEN_|SCTLR_EnRCTX|PSR64_SSBS_(?:SHIFT_)?64|kHas)[^\n]+',
             (osfmk / name).read_text(), re.MULTILINE))
     single_line_definitions = (definition for definition in definitions if not definition.endswith('\\'))
     return '\n'.join(dict.fromkeys(single_line_definitions)) + '\n' + source[start:end]
@@ -360,7 +372,7 @@ def report_fixture(banks, binary):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('xnu', type=Path)
+    parser.add_argument('xnu', nargs='?', type=Path)
     parser.add_argument('--report', type=Path, help='also qualify an eight-CPU piano-arm-isa.txt capture')
     parser.add_argument('--aliases', action='store_true', help='test the flat Advanced SIMD names in staged 0152')
     args = parser.parse_args()
@@ -368,9 +380,12 @@ def main():
         banks = parse_report(args.report.read_text()) if args.report else None
     except ValueError as err:
         parser.error(str(err))
-    xnu = args.xnu.resolve(strict=True)
     with TemporaryDirectory(prefix='piano-arm-isa-') as directory:
         root = Path(directory)
+        xnu = resolve_xnu(args.xnu, NEEDED_XNU_FILES, root / 'staged-xnu')
+        if xnu is None:
+            print('SKIP: staged k27 XNU tree not found (pass XNU or provide K27_SOURCE_REPO and K27_BASELINE_DIR)')
+            return
         (root / 'decoder.inc').write_text(decoder_source(xnu))
         if args.aliases:
             mib = (xnu / 'bsd/kern/kern_mib.c').read_text()
