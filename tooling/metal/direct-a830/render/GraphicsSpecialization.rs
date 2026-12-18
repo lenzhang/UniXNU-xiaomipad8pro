@@ -145,18 +145,16 @@ unsafe extern "C" fn gfx_translate_stage_air(
 
 fn translate_with_constants(
     vs: &[u8],
-    fs: &[u8],
+    fs: Option<(&[u8], &str)>,
     vertex: &str,
-    fragment: &str,
     options: &Options,
     specialization: [StageInputs; 2],
-    consume: impl FnOnce(&AirStage, &AirStage) -> i32,
+    consume: impl FnOnce(&AirStage, Option<&AirStage>) -> i32,
 ) -> Result<i32, String> {
     let budget = Budget::standard();
     let vs = library(vs)?.function(vertex).map_err(|e| e.to_string())?;
-    let fs = library(fs)?.function(fragment).map_err(|e| e.to_string())?;
-    if vs.info().stage != FunctionStage::Vertex || fs.info().stage != FunctionStage::Fragment {
-        return Err("expected a vertex entry and a fragment entry".into());
+    if vs.info().stage != FunctionStage::Vertex {
+        return Err("expected a vertex entry".into());
     }
     let attributes = vertex_descriptor(&vs, &budget)?;
     let [vertex_inputs, fragment_inputs] = specialization;
@@ -167,9 +165,14 @@ fn translate_with_constants(
         descriptor
     };
     let vertex = stage(vs, vertex_inputs);
-    let fragment = stage(fs, fragment_inputs);
     let mut descriptor = RenderPipelineDescriptor::new(StageSource::Function(vertex));
-    descriptor.fragment = Some(StageSource::Function(fragment));
+    if let Some((fs_bytes, fragment)) = fs {
+        let fs_fn = library(fs_bytes)?.function(fragment).map_err(|e| e.to_string())?;
+        if fs_fn.info().stage != FunctionStage::Fragment {
+            return Err("expected a vertex entry and a fragment entry".into());
+        }
+        descriptor.fragment = Some(StageSource::Function(stage(fs_fn, fragment_inputs)));
+    }
     if !attributes.attributes.is_empty() {
         descriptor.vertex_descriptor = Some(attributes);
     }
@@ -211,8 +214,11 @@ fn translate_with_constants(
     let pipeline = loop {
         match device()?.compile_render_pipeline(&descriptor, &budget) {
             Err(Error::NeedsInput(RuntimeInput::FunctionConstant { index })) if zeroed < limit => {
-                let fragment = descriptor.fragment.as_mut().ok_or("no fragment stage")?;
-                if !zero_unset_constant(fragment, index)? && !zero_unset_constant(&mut descriptor.vertex, index)? {
+                let zeroed_fs = match descriptor.fragment.as_mut() {
+                    Some(fragment) => zero_unset_constant(fragment, index)?,
+                    None => false,
+                };
+                if !zeroed_fs && !zero_unset_constant(&mut descriptor.vertex, index)? {
                     return Err(format!("needs function constant {index}, which neither stage leaves unset"));
                 }
                 zeroed += 1;
@@ -220,12 +226,18 @@ fn translate_with_constants(
             other => break other.map_err(|e| e.to_string())?,
         }
     };
-    let [vs, fs] = pipeline.stages.as_slice() else {
-        return Err("direct render requires linked VS and FS stages".into());
-    };
-    let vs = Translation::new(&pipeline, vs, Stage::Vertex, options.samples)?;
-    let fs = Translation::new(&pipeline, fs, Stage::Fragment, options.samples)?;
-    Ok(consume(&vs.view(), &fs.view()))
+    match (fs.is_some(), pipeline.stages.as_slice()) {
+        (true, [vs, fs]) => {
+            let vs = Translation::new(&pipeline, vs, Stage::Vertex, options.samples)?;
+            let fs = Translation::new(&pipeline, fs, Stage::Fragment, options.samples)?;
+            Ok(consume(&vs.view(), Some(&fs.view())))
+        }
+        (false, [vs]) => {
+            let vs = Translation::new(&pipeline, vs, Stage::Vertex, options.samples)?;
+            Ok(consume(&vs.view(), None))
+        }
+        _ => Err("direct render requires linked VS/FS stages".into()),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -249,16 +261,27 @@ unsafe extern "C" fn piano_render_translate_air(
         };
     };
     let result = catch_unwind(|| {
+        if vs.is_null() || vs_len == 0 || vertex.is_null() {
+            return Err("graphics vertex stage requires AIR bytes and an entry name".into());
+        }
         let vertex = unsafe { CStr::from_ptr(vertex) }.to_str().map_err(|e| e.to_string())?;
-        let fragment = unsafe { CStr::from_ptr(fragment) }.to_str().map_err(|e| e.to_string())?;
+        let fragment_name = if fragment.is_null() {
+            ""
+        } else {
+            unsafe { CStr::from_ptr(fragment) }.to_str().map_err(|e| e.to_string())?
+        };
+        let fs_opt = match (fs.is_null() || fs_len == 0, fragment_name.is_empty()) {
+            (true, true) => None,
+            (false, false) => Some((unsafe { slice::from_raw_parts(fs, fs_len) }, fragment_name)),
+            _ => return Err("fragment stage requires both AIR bytes and an entry name".into()),
+        };
         translate_with_constants(
             unsafe { slice::from_raw_parts(vs, vs_len) },
-            unsafe { slice::from_raw_parts(fs, fs_len) },
+            fs_opt,
             vertex,
-            fragment,
             unsafe { &*options },
             specialization,
-            |vs, fs| unsafe { consume(context, vs, fs) },
+            |vs, fs| unsafe { consume(context, vs, fs.map_or(std::ptr::null(), |s| s as *const _)) },
         )
     });
     let message = match result {

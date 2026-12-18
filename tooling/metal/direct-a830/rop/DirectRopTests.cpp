@@ -1209,6 +1209,10 @@ void test_depth_plane()
     s = base;
     s.depth_stencil_format = PixelFormat::Stencil8;
     same(mode_of(s), HwDepthMode::LateZ, "a stencil-only attachment takes the late plane");
+    s.shader.disable_fs = true;
+    same(mode_of(s), HwDepthMode::EarlyZ, "FS bypass requires early Z even on stencil-only");
+    s.shader.kills_fragments = true;
+    REQUIRE(contains(refused_state(s), "FS bypass is unsafe"));
     s = base;
     s.depth_stencil_format = PixelFormat::Invalid;
     same(mode_of(s), HwDepthMode::EarlyZ, "no depth or stencil attachment: early Z");

@@ -165,6 +165,7 @@ public:
     std::span<const gfx_air_resource> resources(Program program) const;
     StageUpload prepare(Program program, const StageBindings& bindings) const;
     bool can_bin() const;
+    bool has_fragment() const;
     uint32_t input_attachment_mask() const;
 
     // Returns pipeline state for the caller's binning_ib or draw_ib. Append

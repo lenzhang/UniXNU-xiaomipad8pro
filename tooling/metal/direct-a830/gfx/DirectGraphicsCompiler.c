@@ -446,6 +446,22 @@ import_stage(struct gfx_native *native, enum gfx_stage stage,
     return nir;
 }
 
+static nir_shader *
+create_noop_fs(struct gfx_native *native)
+{
+    /* Mirror Mesa Turnip's tu_empty_fs_create (tu_shader.cc): compile an empty
+     * fragment shader so SP_PS_BASE/SP_PS_CONFIG always name a valid end
+     * program while RB/GRAS/SP fs_disable bypasses FS execution. */
+    nir_builder b = nir_builder_init_simple_shader(
+        MESA_SHADER_FRAGMENT, ir3_get_compiler_options(native->compiler), "noop_fs");
+    ir3_nir_lower_io_vars_to_temporaries(b.shader);
+    nir_assign_io_var_locations(b.shader, nir_var_shader_in);
+    nir_assign_io_var_locations(b.shader, nir_var_shader_out);
+    ir3_nir_lower_io(b.shader);
+    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+    return b.shader;
+}
+
 static struct gfx_native *
 compile_native(const struct gfx_air_stage *const air[2], unsigned stages,
                const uint64_t xr[2], const char **error)
@@ -499,7 +515,15 @@ compile_native(const struct gfx_air_stage *const air[2], unsigned stages,
             continue;
         struct gfx_native_stage *target = &native->stages[i];
         target->data.idx = -1;
-        nir_shader *nir = import_stage(native, i, air[i], xr[i], error);
+        nir_shader *nir = NULL;
+        if (i == GFX_FRAGMENT && !air[i]) {
+            nir = create_noop_fs(native);
+        } else if (!air[i]) {
+            *error = "missing graphics shader stage input";
+            goto fail;
+        } else {
+            nir = import_stage(native, i, air[i], xr[i], error);
+        }
         if (!nir)
             goto fail;
         const enum ir3_wavesize_option waves = i == GFX_FRAGMENT &&

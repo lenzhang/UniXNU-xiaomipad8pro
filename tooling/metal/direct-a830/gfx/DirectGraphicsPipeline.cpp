@@ -585,6 +585,7 @@ struct DirectGraphicsPipeline::Impl {
     LinkedPass render, bin;
     uint32_t samples = 1;
     uint32_t input_attachments = 0;
+    bool has_fragment = true;
     std::exception_ptr exception;
     const char* compile_error = nullptr;
     std::array<std::vector<piano::a830::render::TraceConstant>, 2> constants;
@@ -609,6 +610,7 @@ struct DirectGraphicsPipeline::Impl {
     {
         auto& self = *static_cast<Impl*>(ctx);
         try {
+            self.has_fragment = fs != nullptr;
             const TextureClasses ordinary{};
             self.native.reset(gfx_compile_native(vs, fs, ordinary.data(), &self.compile_error));
             if (!self.native)
@@ -616,6 +618,8 @@ struct DirectGraphicsPipeline::Impl {
             auto stages = std::make_shared<std::array<Stage, 2>>();
             const std::array source{vs, fs};
             for (unsigned i = 0; i < source.size(); ++i) {
+                if (!source[i])
+                    continue;
                 auto& stage = (*stages)[i];
                 const auto& air = *source[i];
                 if (air.resource_count)
@@ -641,6 +645,8 @@ struct DirectGraphicsPipeline::Impl {
             // specialization and runtime BR_SP compile-variant ablation (A/B/F)
             // can recompile native variants on demand from any existing pipeline.
             for (unsigned i = 0; i < source.size(); ++i) {
+                if (!source[i])
+                    continue;
                 auto& stage = (*stages)[i];
                 const auto& air = *source[i];
                 stage.words.assign(air.words, air.words + air.word_count);
@@ -688,11 +694,11 @@ DirectGraphicsPipeline::DirectGraphicsPipeline(std::shared_ptr<const Impl> impl)
 DirectGraphicsPipeline DirectGraphicsPipeline::compile(ShaderSource vs, ShaderSource fs,
                                                         const Options& options)
 {
-    for (const auto& source : {vs, fs}) {
-        if (source.bytes.empty() || source.entry.empty() ||
-            source.entry.find('\0') != std::string_view::npos)
-            throw std::invalid_argument("graphics stages require AIR bytes and NUL-free entry names");
-    }
+    if (vs.bytes.empty() || vs.entry.empty() || vs.entry.find('\0') != std::string_view::npos)
+        throw std::invalid_argument("graphics vertex stage requires AIR bytes and a NUL-free entry name");
+    const bool has_fs = !fs.bytes.empty() || !fs.entry.empty();
+    if (has_fs && (fs.bytes.empty() || fs.entry.empty() || fs.entry.find('\0') != std::string_view::npos))
+        throw std::invalid_argument("graphics fragment stage requires AIR bytes and a NUL-free entry name");
     if (options.samples != 1 && options.samples != 2 && options.samples != 4)
         throw std::invalid_argument("A830 requires a raster sample count of 1, 2 or 4");
     gfx_air_options air_options{.samples = options.samples, .depth_format = options.depth_format};
@@ -700,15 +706,17 @@ DirectGraphicsPipeline DirectGraphicsPipeline::compile(ShaderSource vs, ShaderSo
     auto impl = std::make_shared<Impl>();
     const std::string vertex(vs.entry), fragment(fs.entry);
     std::array<char, 2048> error{};
-    if (gfx_translate_air(vs.bytes.data(), vs.bytes.size(), fs.bytes.data(), fs.bytes.size(),
-                          vertex.c_str(), fragment.c_str(), &air_options, Impl::consume, impl.get(),
-                          error.data(), error.size())) {
+    if (gfx_translate_air(vs.bytes.data(), vs.bytes.size(),
+                          has_fs ? fs.bytes.data() : nullptr, has_fs ? fs.bytes.size() : 0,
+                          vertex.c_str(), has_fs ? fragment.c_str() : nullptr,
+                          &air_options, Impl::consume, impl.get(), error.data(), error.size())) {
         if (impl->exception)
             std::rethrow_exception(impl->exception);
         throw std::runtime_error(impl->compile_error ? impl->compile_error : error.data());
     }
 
-    impl->constants = {trace_constants(vs.constants), trace_constants(fs.constants)};
+    impl->constants = {trace_constants(vs.constants),
+                       has_fs ? trace_constants(fs.constants) : std::vector<render::TraceConstant>{}};
     impl->samples = options.samples;
     impl->link();
     impl->trace = impl->make_trace(vertex, fragment);
@@ -739,6 +747,7 @@ DirectGraphicsPipeline DirectGraphicsPipeline::specialize_variant(TextureClasses
     impl->samples = impl_->samples;
     impl->stages = impl_->stages;
     impl->input_attachments = impl_->input_attachments;
+    impl->has_fragment = impl_->has_fragment;
     impl->constants = impl_->constants;
     impl->mask = impl_->mask;
     const auto vs = (*impl->stages)[GFX_VERTEX].compiler_input();
@@ -748,7 +757,8 @@ DirectGraphicsPipeline DirectGraphicsPipeline::specialize_variant(TextureClasses
         explicit CompileAblateGuard(uint32_t mask) : previous(gfx_set_compile_ablate_mask(mask)) {}
         ~CompileAblateGuard() { gfx_set_compile_ablate_mask(previous); }
     } guard(compile_ablate);
-    impl->native.reset(gfx_compile_native(&vs, &fs, effective_classes.data(), &impl->compile_error));
+    impl->native.reset(gfx_compile_native(&vs, impl->has_fragment ? &fs : nullptr,
+                                          effective_classes.data(), &impl->compile_error));
     if (!impl->native)
         throw std::runtime_error(impl->compile_error);
     impl->link();
@@ -814,6 +824,8 @@ std::span<const gfx_air_resource> DirectGraphicsPipeline::resources(Program prog
 }
 
 bool DirectGraphicsPipeline::can_bin() const { return !(*impl_->stages)[GFX_VERTEX].writes; }
+
+bool DirectGraphicsPipeline::has_fragment() const { return impl_->has_fragment; }
 
 uint32_t DirectGraphicsPipeline::input_attachment_mask() const { return impl_->input_attachments; }
 
@@ -1050,10 +1062,11 @@ std::vector<uint32_t> DirectGraphicsPipeline::emit(Pass pass, const ResidentStag
     fragment_inputs(w, fs ? *fs : disabled, info);
     fragment_outputs(&w, fs ? *fs : disabled);
 
-    w.reg(RB_RENDER_CNTL(A8XX, .fs_disable = binning, .raster_mode = TYPE_TILED,
+    const bool disable_fs = binning || (!impl_->has_fragment && !draw.alpha_to_coverage);
+    w.reg(RB_RENDER_CNTL(A8XX, .fs_disable = disable_fs, .raster_mode = TYPE_TILED,
                          .raster_direction = LR_TB));
-    w.reg(GRAS_SU_RENDER_CNTL(A8XX, .fs_disable = binning));
-    w.reg(SP_RENDER_CNTL(A8XX, .fs_disable = binning));
+    w.reg(GRAS_SU_RENDER_CNTL(A8XX, .fs_disable = disable_fs));
+    w.reg(SP_RENDER_CNTL(A8XX, .fs_disable = disable_fs));
 
     const auto samples = a3xx_msaa_samples(std::countr_zero(impl_->samples));
     const bool msaa_disabled = samples == MSAA_ONE;
@@ -1066,7 +1079,8 @@ std::vector<uint32_t> DirectGraphicsPipeline::emit(Pass pass, const ResidentStag
 
     // KILL is an ir3 instruction. Depth/stencil writes must remain pending
     // until discard, sample-mask, and depth export results are known.
-    const bool late = fs && !fs->fs.early_fragment_tests &&
+    // Turnip tu_cmd_buffer.cc:8171: FS bypass requires early Z.
+    const bool late = !disable_fs && fs && !fs->fs.early_fragment_tests &&
         (fs->has_kill || fs->writes_pos || fs->writes_smask || fs->writes_stencilref ||
          fs->no_earlyz || draw.alpha_to_coverage || draw.force_late_depth);
     const auto zmode = late ? A6XX_LATE_Z : A6XX_EARLY_Z;

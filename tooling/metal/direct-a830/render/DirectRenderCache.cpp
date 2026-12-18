@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 
 using piano::a830::render::detail::RenderCacheScope;
@@ -17,7 +18,7 @@ extern "C" int piano_render_translate_air(const uint8_t*, size_t, const uint8_t*
 
 namespace {
 
-constexpr uint32_t artifact_version = 2;
+constexpr uint32_t artifact_version = 3;
 using namespace piano::a830::artifact;
 thread_local RenderCacheScope* active_cache = nullptr;
 
@@ -71,8 +72,11 @@ struct Callback {
         try {
             auto& bytes = active_cache->air;
             append(bytes, artifact_version);
+            const uint32_t has_fragment = fragment != nullptr ? 1u : 0u;
+            append(bytes, has_fragment);
             pack_stage(bytes, *vertex);
-            pack_stage(bytes, *fragment);
+            if (fragment)
+                pack_stage(bytes, *fragment);
         } catch (...) {
             active_cache->air.clear();
         }
@@ -142,10 +146,17 @@ extern "C" int piano_render_cached_translate_air(
         if (active_cache->artifact) {
             Reader reader(active_cache->artifact->binary());
             if (reader.read<uint32_t>() == std::vector<uint32_t>{artifact_version}) {
-                const Stage vertex_stage(reader), fragment_stage(reader);
-                active_cache->native = reader.bytes_for(1);
-                if (reader.empty() && !active_cache->native.empty())
-                    return consume(context, &vertex_stage.stage, &fragment_stage.stage);
+                const auto flags = reader.read<uint32_t>();
+                if (flags.size() == 1 && flags[0] <= 1) {
+                    const Stage vertex_stage(reader);
+                    std::optional<Stage> fragment_stage;
+                    if (flags[0])
+                        fragment_stage.emplace(reader);
+                    active_cache->native = reader.bytes_for(1);
+                    if (reader.empty() && !active_cache->native.empty())
+                        return consume(context, &vertex_stage.stage,
+                                       fragment_stage ? &fragment_stage->stage : nullptr);
+                }
             }
         }
     } catch (...) {

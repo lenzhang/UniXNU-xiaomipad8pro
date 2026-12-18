@@ -652,6 +652,14 @@ Plan make_plan(const RopState& s)
         mode = HwDepthMode::LateZ;
     if ((p.stencil && !has_depth) || (any_test && r.depth_plane == DepthPlaneMode::ForceLateZ))
         mode = HwDepthMode::LateZ;
+    // Turnip tu_cmd_buffer.cc:8171: FS bypass requires early Z, overriding the
+    // stencil-only S8_UINT late-Z rule when no fragment stage runs.
+    if (s.shader.disable_fs) {
+        if (kills || s.shader.writes_depth)
+            refuse("FS bypass is unsafe when the fragment stage kills fragments, writes depth "
+                   "or uses alpha-to-coverage");
+        mode = HwDepthMode::EarlyZ;
+    }
     if (r.depth_plane == DepthPlaneMode::ForceEarlyZ && mode != HwDepthMode::EarlyZ)
         refuse("the early depth plane is unsafe here: the fragment stage kills fragments or reads "
                "the depth-stencil attachment while the state writes depth or stencil, or the "

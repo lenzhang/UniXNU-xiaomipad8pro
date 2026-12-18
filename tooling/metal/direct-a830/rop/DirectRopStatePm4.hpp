@@ -197,6 +197,7 @@ struct ShaderHazards {
     bool writes_depth = true;           // [[depth(any)]] or [[depth(greater)]]
     bool per_sample_shading = true;
     bool reads_depth_stencil = true;    // the attachment it writes is also its input
+    bool disable_fs = false;            // fragment stage bypassed (tu_cmd_buffer.cc:8172)
 };
 
 // The selection Turnip's tu6_build_depth_plane_z_mode makes, minus what Metal

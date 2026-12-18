@@ -17,12 +17,17 @@
 static int directCreateLinkedRenderPipeline(piano_render_engine* engine, const piano_render_pipeline_desc* desc,
                                            piano_render_pipeline** out, MTLRenderPipelineDescriptor* source)
 {
+    id<MTLDevice> device = source.vertexFunction.device;
     auto stage = [&](id<MTLFunction> entry, MTLLinkedFunctions* list, NSArray* preloaded, auto consume) {
+        if (!entry) {
+            std::vector<native::LinkedAirFunction> empty;
+            return consume(empty);
+        }
         for (NSArray* group in @[list.functions ?: @[], list.privateFunctions ?: @[], list.binaryFunctions ?: @[]])
             for (id function in group)
-                verifyObject((NAMDirectObject*)function, NAMDirectFunction.class, entry.device);
+                verifyObject((NAMDirectObject*)function, NAMDirectFunction.class, device);
         for (id library in preloaded)
-            verifyObject((NAMDirectObject*)library, NAMDirectDynamicLibrary.class, entry.device);
+            verifyObject((NAMDirectObject*)library, NAMDirectDynamicLibrary.class, device);
         return withDirectLinks(list.functions, list.privateFunctions, list.binaryFunctions, [&](auto& links) {
             directAppendLibraries(links, preloaded);
             directAppendLibraries(links, ((NAMDirectFunction*)entry).dependencies);

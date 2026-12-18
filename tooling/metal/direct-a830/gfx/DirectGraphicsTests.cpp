@@ -27,6 +27,7 @@ constexpr uint32_t vpc_interp = 0x9240, vpc_replacement = 0x9248;
 constexpr uint32_t pc_vs = 0x9b02, vpc_vs = 0x9300;
 constexpr uint32_t ps_descriptor_base = 0xab0c, ps_sysvals = 0xa9c8;
 constexpr uint32_t gras_interp = 0x8080, rb_param_limit = 0x8866;
+constexpr uint32_t rb_render_cntl = 0x8801, gras_render_cntl = 0x8088, sp_render_cntl = 0xa9aa;
 
 unsigned checks = 0, negatives = 0, packets = 0, decoded = 0;
 
@@ -519,10 +520,67 @@ int main(int argc, char** argv)
         const auto raw_pair = DirectGraphicsPipeline::compile({air, "quad_vs"}, {library, "quad_fs"});
         check(!raw_pair.program(Program::BinningVertex).binary.empty(), "raw AIR plus metallib pair");
 
+        // Fragment-less (depth/stencil-only) pipeline: compiles VS with a
+        // Turnip-style noop_fs, enables FS bypass (fs_disable=1) on all three
+        // render-control registers, forces EARLY_Z, and emits zero MRT outputs.
+        {
+            const Options depth_only{.color_formats = {70, 0, 0, 0, 0, 0, 0, 0}, .depth_format = 252, .samples = 1};
+            const auto fl = DirectGraphicsPipeline::compile({library, "quad_vs"}, {}, depth_only);
+            check(!fl.has_fragment(), "fragment-less pipeline reports has_fragment() == false");
+            const auto vs = fl.program(Program::RenderingVertex);
+            const auto bin = fl.program(Program::BinningVertex);
+            const auto fs = fl.program(Program::Fragment);
+            const bool inspect_opcodes = !std::getenv("PIANO_TEST_NO_DISASSEMBLY");
+            check_program(vs, inspect_opcodes);
+            check_program(bin, inspect_opcodes);
+            check_program(fs, inspect_opcodes);
+            check(fs.mrt_mask == 0 && !fs.discard && !fs.depth_export && !fs.per_sample,
+                  "noop_fs has zero outputs and no fragment hazards");
+            check(fl.linkage(Pass::Rendering).fragment_components == 0,
+                  "fragment-less pipeline links zero fragment varyings");
+            StageBindings bindings;
+            bindings.buffers[0] = {0x4000000, 512};
+            const auto vs_data = fl.prepare(Program::RenderingVertex, bindings);
+            const auto fs_data = fl.prepare(Program::Fragment, bindings);
+            check(fs_data.data.empty() && fs_data.descriptors.empty(), "noop_fs needs no UBO or descriptors");
+            const auto vbo = resident(0x100000100000, vs, vs_data);
+            const auto fbo = resident(0x100000900000, fs, fs_data);
+            const auto render = fl.emit(Pass::Rendering, vbo, fbo, {.force_late_depth = true});
+            const PacketStream pm4(render);
+            check(fl.validate(Pass::Rendering, vbo, fbo, {.force_late_depth = true}, render),
+                  "fragment-less rendering stream round-trip");
+            check_shader(vs, pm4, vbo, false);
+            check_shader(fs, pm4, fbo, true);
+            check(pm4.reg(REG_A6XX_RB_PS_OUTPUT_MASK) == 0 && pm4.reg(REG_A6XX_SP_PS_OUTPUT_MASK) == 0,
+                  "fragment-less pipeline masks all PS outputs");
+            check(pm4.reg(REG_A6XX_RB_DEPTH_PLANE_CNTL) == A6XX_RB_DEPTH_PLANE_CNTL_Z_MODE(A6XX_EARLY_Z),
+                  "FS bypass forces EARLY_Z even with force_late_depth");
+            // Gen8 RB_RENDER_CNTL, GRAS_SU_RENDER_CNTL, and SP_RENDER_CNTL must match binning's fs_disable.
+            const auto bin_data = fl.prepare(Program::BinningVertex, bindings);
+            const auto bbo = resident(0x100000500000, bin, bin_data);
+            const auto binning = fl.emit(Pass::Binning, bbo);
+            const PacketStream bin_pm4(binning);
+            check(pm4.reg(rb_render_cntl) == bin_pm4.reg(rb_render_cntl) &&
+                  pm4.reg(gras_render_cntl) == bin_pm4.reg(gras_render_cntl) &&
+                  pm4.reg(sp_render_cntl) == bin_pm4.reg(sp_render_cntl),
+                  "fragment-less rendering sets fs_disable across RB/GRAS/SP_RENDER_CNTL");
+            const auto specialized = fl.specialize_variant({}, 1u);
+            check(!specialized.has_fragment() && !specialized.program(Program::Fragment).binary.empty(),
+                  "specialize_variant preserves fragment-less pipeline");
+            std::cout << "PASS fragment-less depth/stencil-only (VS/BV/FS " << vs.instruction_units << '/'
+                      << bin.instruction_units << '/' << fs.instruction_units << " instruction units)\n";
+        }
+
         rejects("wrong function stage", [&] { DirectGraphicsPipeline::compile(
             {library, "quad_fs"}, {library, "quad_vs"}); });
         rejects("missing entry", [&] { DirectGraphicsPipeline::compile(
             {library, "not_found"}, {library, "quad_fs"}); });
+        rejects("half-specified fragment bytes without entry", [&] { DirectGraphicsPipeline::compile(
+            {library, "quad_vs"}, {library, ""}); });
+        rejects("half-specified fragment entry without bytes", [&] { DirectGraphicsPipeline::compile(
+            {library, "quad_vs"}, {{}, "quad_fs"}); });
+        rejects("fragment stage used as vertex without fragment", [&] { DirectGraphicsPipeline::compile(
+            {library, "quad_fs"}, {}); });
         rejects("malformed library", [&] { DirectGraphicsPipeline::compile(
             {std::span(library).first(12), "quad_vs"}, {library, "quad_fs"}); });
         rejects("incompatible vertex and fragment varyings", [&] { DirectGraphicsPipeline::compile(
