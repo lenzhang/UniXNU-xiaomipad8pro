@@ -170,10 +170,11 @@ void check_op(const std::vector<BlitBuffer>& buffers, const BlitOp& op, int& src
         refuse("copy range leaves every bound buffer", src_buffer < 0 ? op.src : op.dst);
 
     if (src_buffer == dst_buffer && op.src < op.dst + dst_bytes && op.dst < op.src + src_bytes) {
-        // Same buffer. A 1D copy is direction-safe (descending dwords when it
-        // shifts up). A strided 2D overlap has no safe row order: refuse it.
-        if (op.kind == BlitKind::CopyBuffer || (op.src_pitch == op.width_bytes &&
-                                                op.dst_pitch == op.width_bytes))
+        // Same buffer. 1D copies, single-row 2D copies, and same-pitch strided
+        // 2D copies share a single displacement (dst - src), so ascending or
+        // descending traversal is exact. Only mismatched-pitch multi-row 2D
+        // overlaps lack a safe row order without scratch staging.
+        if (op.kind == BlitKind::CopyBuffer || op.height == 1 || op.src_pitch == op.dst_pitch)
             return;
         throw std::invalid_argument("overlapping 2D copy in one buffer has no safe row order");
     }
@@ -262,9 +263,18 @@ void emit_copy(Writer& w, const Plan& plan)
     const uint64_t width = rows ? op.width_bytes : op.bytes;
     // Keep directional dword copies for aliases and single-dword transfers
     // (where CP_MEM_TO_MEM has the same 6-word size and an inline wait flag).
-    // Any non-overlapping 2+ dword span (1D or 2D row) uses CP_MEMCPY so
-    // narrow strided repacks emit 1 packet per row instead of 1 per dword.
-    if (width >= 8 && !overlaps(op.src, plan.src_bytes, op.dst, plan.dst_bytes)) {
+    // Any non-overlapping 2+ dword span (1D, disjoint 2D spans, or same-pitch
+    // 2D tiles whose column ranges are disjoint mod pitch) uses CP_MEMCPY so
+    // narrow strided repacks and side-by-side tile copies emit 1 packet per row.
+    auto same_pitch_disjoint = [&]() {
+        if (!rows || op.src_pitch != op.dst_pitch)
+            return false;
+        const uint64_t diff = op.dst >= op.src ? op.dst - op.src : op.src - op.dst;
+        const uint64_t rem = diff % op.src_pitch;
+        return rem >= width && op.src_pitch - rem >= width;
+    };
+    const bool disjoint = !overlaps(op.src, plan.src_bytes, op.dst, plan.dst_bytes) || same_pitch_disjoint();
+    if (width >= 8 && disjoint) {
         if (waited) {
             w.packet({pkt7_header(kOpcodeWaitMemWrites, 0)});
             w.dirty.clear();
@@ -279,12 +289,17 @@ void emit_copy(Writer& w, const Plan& plan)
             }
         }
     } else if (rows) {
+        // Traverse both rows and columns in the memmove direction so constant-delta
+        // same-pitch overlaps never overwrite an unread source dword.
         const uint32_t dwords = op.width_bytes / 4;
-        for (uint32_t row = 0; row < op.height; ++row) {
+        for (uint32_t step = 0; step < op.height; ++step) {
+            const uint32_t row = plan.ascending ? step : op.height - 1 - step;
             const uint64_t src = op.src + uint64_t(row) * op.src_pitch;
             const uint64_t dst = op.dst + uint64_t(row) * op.dst_pitch;
-            for (uint32_t column = 0; column < dwords; ++column)
+            for (uint32_t col_step = 0; col_step < dwords; ++col_step) {
+                const uint32_t column = plan.ascending ? col_step : dwords - 1 - col_step;
                 copy_dword(w, src + 4 * column, dst + 4 * column, waited);
+            }
         }
     } else {
         // Descending dwords are the memmove direction for an upward shift.
@@ -306,8 +321,8 @@ Plan resolve(const std::vector<BlitBuffer>& buffers, const BlitOp& op)
     plan.src_bytes = plan.dst_bytes = op.bytes;
     if (op.kind == BlitKind::CopyLinear2D) {
         linear_extents(op, plan.src_bytes, plan.dst_bytes);
-        if (op.src_pitch == op.width_bytes && op.dst_pitch == op.width_bytes) {
-            // Full-pitch rows are contiguous: one 1D copy.
+        if (op.height == 1 || (op.src_pitch == op.width_bytes && op.dst_pitch == op.width_bytes)) {
+            // Single-row or full-pitch rows are contiguous: one 1D copy.
             plan.op.kind = BlitKind::CopyBuffer;
             plan.op.bytes = uint64_t(op.width_bytes) * op.height;
         }

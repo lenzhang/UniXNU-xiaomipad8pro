@@ -398,8 +398,10 @@ void copy_and_fill_test()
     same(stats.packets, decoded(ibs[0]).size(), "simulated packets");
 }
 
-// Overlapping copies inside one buffer follow memmove in both directions, a
-// strided 2D overlap is refused, a full-pitch one takes the 1D path.
+// Overlapping copies inside one buffer follow memmove in both directions: 1D
+// copies, full-pitch 2D copies, and same-pitch strided 2D copies are all
+// direction-safe (disjoint same-pitch tiles even keep CP_MEMCPY); only a
+// mismatched-pitch strided 2D overlap has no safe row order at the PM4 layer.
 void overlap_test()
 {
     const uint64_t a = 0x100000;
@@ -427,11 +429,58 @@ void overlap_test()
         checked_encode(encoder.batch());
     }
     {
-        // Strided overlap has no safe row order.
+        // Same-pitch disjoint side-by-side tiles in one buffer: 1D spans overlap,
+        // but rows are disjoint mod pitch -> uses fast CP_MEMCPY and preserves padding.
+        constexpr uint32_t pitch = 128, width = 16, height = 4, row_bytes = width * 4;
+        std::vector<uint8_t> data = pattern_bytes(0x1000, 17), expect = data;
+        BlitEncoder encoder({buffer_at(a, 0x1000)}, fence_at(a + 0xff0));
+        encoder.copy_linear_2d(a + 0x100, a + 0x140, width, height, pitch, pitch, 4);
+        const auto ibs = checked_encode(encoder.batch());
+        for (uint32_t r = 0; r < height; ++r)
+            std::memcpy(expect.data() + 0x140 + r * pitch, data.data() + 0x100 + r * pitch, row_bytes);
+        const uint32_t tag = 0x51;
+        std::memcpy(expect.data() + 0xff0, &tag, 4);
+        std::vector<BlitRegion> regions{{a, data}};
+        BlitSimStats stats;
+        simulate(ibs, regions, &stats);
+        same(stats.mem_to_mem, 0u, "disjoint same-pitch tiles use CP_MEMCPY");
+        same(stats.copied_dwords, uint64_t(width) * height, "disjoint tile dwords");
+        REQUIRE(std::memcmp(region_data(regions, a), expect.data(), 0x1000) == 0);
+    }
+    {
+        // Same-pitch strided 2D overlap in every direction (and identity):
+        // constant (dst - src) delta makes lexicographical ascending/descending order exact.
+        constexpr uint32_t pitch = 128, width = 16, height = 4, row_bytes = width * 4;
+        const int64_t shifts[] = {
+            0, 16, -16, 32, -32, 128, -128,
+            128 + 16, -128 - 16, 128 - 16, -128 + 16,
+            256 + 4, -256 - 4,
+        };
+        for (const int64_t shift : shifts) {
+            std::vector<uint8_t> data = pattern_bytes(0x2000, 29), expect = data;
+            const uint64_t from = a + 0x800, to = uint64_t(int64_t(from) + shift);
+            BlitEncoder encoder({buffer_at(a, 0x2000)}, fence_at(a + 0x1ff0));
+            encoder.copy_linear_2d(from, to, width, height, pitch, pitch, 4);
+            const auto ibs = checked_encode(encoder.batch());
+            // CPU snapshot reference for overlapping 2D copy.
+            std::vector<uint8_t> snap(size_t(row_bytes) * height);
+            for (uint32_t r = 0; r < height; ++r)
+                std::memcpy(snap.data() + r * row_bytes, data.data() + (from - a) + r * pitch, row_bytes);
+            for (uint32_t r = 0; r < height; ++r)
+                std::memcpy(expect.data() + (to - a) + r * pitch, snap.data() + r * row_bytes, row_bytes);
+            const uint32_t tag = 0x51;
+            std::memcpy(expect.data() + 0x1ff0, &tag, 4);
+            std::vector<BlitRegion> regions{{a, data}};
+            simulate(ibs, regions);
+            REQUIRE(std::memcmp(region_data(regions, a), expect.data(), 0x2000) == 0);
+        }
+    }
+    {
+        // Mismatched-pitch strided overlap has no safe row order without scratch staging.
         BlitEncoder encoder({buffer_at(a, 0x4000)}, fence_at(a + 0x3ff0));
         // Refused when the operation is recorded, not when the batch closes.
         REQUIRE(!refusal([&] {
-            encoder.copy_linear_2d(a + 0x100, a + 0x120, 16, 4, 128, 128, 4);
+            encoder.copy_linear_2d(a + 0x100, a + 0x120, 16, 4, 128, 96, 4);
         }).empty());
         same(encoder.batch().ops.size(), 0u, "ops after a refusal");
     }
