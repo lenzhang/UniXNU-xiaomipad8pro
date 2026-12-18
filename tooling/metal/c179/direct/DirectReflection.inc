@@ -317,7 +317,7 @@ static NAMDirectStructType* directBuildStructType(NSDictionary* json)
         member->_pointerType = directBuildPointerType(m[@"pointer"]);
         member->_textureReferenceType = directBuildTextureReferenceType(m[@"texture"]);
         [members addObject:member];
-        if (member->_memberName.length && !byName[member->_memberName])
+        if (member->_memberName)
             byName[member->_memberName] = member;
     }
     auto* type = [NAMDirectStructType new];

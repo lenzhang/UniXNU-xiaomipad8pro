@@ -135,8 +135,13 @@ static void compareStructType(const std::string& ctx, MTLStructType* got, MTLStr
         checkEqU64(mctx, "member.dataType", g.dataType, w.dataType);
         checkEqU64(mctx, "member.argumentIndex", g.argumentIndex, w.argumentIndex);
         if (w.name) {
-            MTLStructMember* lookedUp = [got memberByName:w.name];
-            require(lookedUp == g, "dm61 memberByName identity");
+            MTLStructMember* gotLookedUp = [got memberByName:w.name];
+            MTLStructMember* wantLookedUp = [want memberByName:w.name];
+            require((gotLookedUp != nil) == (wantLookedUp != nil), "dm61 memberByName presence");
+            if (wantLookedUp) {
+                require([gm indexOfObjectIdenticalTo:gotLookedUp] == [wm indexOfObjectIdenticalTo:wantLookedUp],
+                        "dm61 memberByName identity");
+            }
         }
         compareStructType(mctx, g.structType, w.structType);
         compareArrayType(mctx, g.arrayType, w.arrayType);

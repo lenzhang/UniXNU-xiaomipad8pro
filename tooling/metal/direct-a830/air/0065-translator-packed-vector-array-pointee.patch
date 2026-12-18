@@ -1,0 +1,98 @@
+Subject: [PATCH] abi: validate whole-array pointees used for packed Metal vector buffers
+
+AIR lowers packed Metal vectors (`packed_float2`, `packed_float3`,
+`packed_half2`, `packed_uchar4`, ...) to `[n x scalar]` array pointees in
+typed-pointer bitcode (such as PencilKit's `uber_vertex` `vertices` and
+`texCoords` buffers) while setting `air.arg_type_size` to the full vector size
+(`layout.alloc_size`). Accept whole-array `air.arg_type_size` alongside
+single-element metadata for reference-to-array buffers (`constant T (&)[n]`),
+while keeping `air.buffer_size` checked as a multiple of the complete array.
+---
+diff --git a/crates/metal2vulkan-air/src/abi/check.rs b/crates/metal2vulkan-air/src/abi/check.rs
+index e43e936..95a9280 100644
+--- a/crates/metal2vulkan-air/src/abi/check.rs
++++ b/crates/metal2vulkan-air/src/abi/check.rs
+@@ -446,15 +446,22 @@ pub(super) fn pointee_check(
+     let Some(layout) = layouts.get(pointee) else {
+         return Ok(());
+     };
+-    // Clang keeps [0 x T] or [n x T] in the pointer type, but describes T in the metadata.
++    // Clang keeps [0 x T] or [n x T] in the pointer type for a reference to an array
++    // (`constant T (&)[n]`), describing one element T in the metadata. A packed Metal vector
++    // (`packed_float2`, `packed_half2`, ...) is also lowered as `[n x T]` in LLVM IR, and its
++    // metadata describes the complete array (`p.ty.size == layout.alloc_size`).
+     let metadata_layout = match types.get(pointee) {
+         Some(Type::Array { elem, .. })
+             if *super::ARRAY_BUFFER_ELEMENT_LAYOUT.get_or_init(|| true) =>
+         {
+-            // A sized array always has a sized element under the same DataLayout.
+-            layouts
+-                .get(*elem)
+-                .ok_or_else(|| site.err(AbiError::TypeSizeMismatch, Some("air.arg_type_size")))?
++            if p.ty.size.map(u64::from) == Some(layout.alloc_size) {
++                layout
++            } else {
++                // A sized array always has a sized element under the same DataLayout.
++                layouts
++                    .get(*elem)
++                    .ok_or_else(|| site.err(AbiError::TypeSizeMismatch, Some("air.arg_type_size")))?
++            }
+         }
+         _ => layout,
+     };
+diff --git a/crates/metal2vulkan-air/src/abi/mod.rs b/crates/metal2vulkan-air/src/abi/mod.rs
+index a115ab0..9bcc613 100644
+--- a/crates/metal2vulkan-air/src/abi/mod.rs
++++ b/crates/metal2vulkan-air/src/abi/mod.rs
+@@ -24,7 +24,8 @@
+ //! parameter once, with a role that agrees with the parameter's type, and has a scalar or vector
+ //! output exactly when it returns a value. For typed-pointer bitcode, a buffer's (or Core Image
+ //! pointer's) `air.arg_type_size` equals the allocation size of its pointee under the DataLayout.
+-//! For reference-to-array buffers Metal describes one element, including its struct members.
++//! For an array pointee, Metal describes either the complete array (as for packed Metal vectors
++//! lowered to `[n x T]`) or one element (as for reference-to-array buffers `constant T (&)[n]`).
+ //! A buffer's `air.buffer_size` is a multiple of the full pointee's allocation size, and every
+ //! `air.struct_type_info` member starts inside its container, with arrays and nested structs wholly
+ //! inside. `air.arg_type_align_size` is Metal's alignment, which the LLVM type does not carry
+diff --git a/crates/metal2vulkan-air/src/abi/tests.rs b/crates/metal2vulkan-air/src/abi/tests.rs
+index 35069a8..f8c21ba 100644
+--- a/crates/metal2vulkan-air/src/abi/tests.rs
++++ b/crates/metal2vulkan-air/src/abi/tests.rs
+@@ -2220,6 +2220,7 @@ fn pointee_size_and_layout_checks() {
+     let i32t = b.int(32);
+     let st = b.struct_ty(&[f32t, i32t]);
+     let arr = b.array(i32t, 4);
++    let packed = b.array(f32t, 3);
+     let m = b.finish().unwrap();
+     let mut me = meter();
+     let layouts = TypeLayouts::new(m.data_layout(), m.types(), &mut me).unwrap();
+@@ -2330,7 +2331,17 @@ fn pointee_size_and_layout_checks() {
+         Err(AbiError::TypeSizeMismatch)
+     );
+     assert_eq!(
+-        check(&element, &param(Some(16), None, None, s0), arr),
++        check(&element, &param(Some(12), None, None, s0), arr),
++        Err(AbiError::TypeSizeMismatch)
++    );
++    // AIR represents packed vectors (`packed_float2`, `packed_float3`, `packed_half2`, ...) as
++    // `[n x scalar]` array pointees whose `air.arg_type_size` describes the whole vector.
++    assert_eq!(
++        check(&element, &param(Some(12), Some(4), Some(24), None), packed),
++        Ok(())
++    );
++    assert_eq!(
++        check(&element, &param(Some(12), Some(4), Some(16), None), packed),
+         Err(AbiError::TypeSizeMismatch)
+     );
+     let whole = abi(vec![member(0, 4, 4, None)]);
+@@ -2338,6 +2349,10 @@ fn pointee_size_and_layout_checks() {
+         check(&whole, &param(Some(4), None, None, s0), arr),
+         Err(AbiError::StructInfoMismatch)
+     );
++    assert_eq!(
++        check(&whole, &param(Some(16), Some(4), Some(32), s0), arr),
++        Ok(())
++    );
+ 
+     // The member walk follows nested layouts with an explicit stack: a chain far past the
+     // nesting cap (decode refuses one, but the walk does not rely on that) is checked on a
