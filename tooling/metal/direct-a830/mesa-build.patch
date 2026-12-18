@@ -1220,3 +1220,48 @@ diff --git a/src/compiler/nir/nir_range_analysis.c b/src/compiler/nir/nir_range_
        }
        break;
     }
+# Backport the signed-shift UUB correctness fixes exposed by the
+# constant signed-16-bit division/modulo sweep (upstream Mesa, MIT):
+#   e7dedf0780c7918edae876cf90397706dce18fea (MR !46324)
+#     "nir/range_analysis: fix 8/16bit ishr uub"
+diff --git a/src/compiler/nir/nir_range_analysis.c b/src/compiler/nir/nir_range_analysis.c
+--- a/src/compiler/nir/nir_range_analysis.c
++++ b/src/compiler/nir/nir_range_analysis.c
+@@ -2007,7 +2007,7 @@ get_alu_uub(struct analysis_state *state, struct scalar_query q, uint32_t *resul
+    case nir_op_ishr: {
+       nir_scalar src1_scalar = nir_scalar_chase_alu_src(q.scalar, 1);
+       uint32_t mask = q.scalar.def->bit_size - 1u;
+-      if (src[0] <= 2147483647 && nir_scalar_is_const(src1_scalar))
++      if (src[0] <= bitmask(mask) && nir_scalar_is_const(src1_scalar))
+          *result = src[0] >> (nir_scalar_as_uint(src1_scalar) & mask);
+       else
+          *result = src[0];
+#   15f28d15d5aa26b61d8c776fc1a3b9dbd6d3cfdd (MR !46698)
+#     "nir/range_analysis: fix ishr uub of possibly negative sources"
+diff --git a/src/compiler/nir/nir_range_analysis.c b/src/compiler/nir/nir_range_analysis.c
+--- a/src/compiler/nir/nir_range_analysis.c
++++ b/src/compiler/nir/nir_range_analysis.c
+@@ -2007,10 +2007,19 @@ get_alu_uub(struct analysis_state *state, struct scalar_query q, uint32_t *resul
+    case nir_op_ishr: {
+       nir_scalar src1_scalar = nir_scalar_chase_alu_src(q.scalar, 1);
+       uint32_t mask = q.scalar.def->bit_size - 1u;
+-      if (src[0] <= bitmask(mask) && nir_scalar_is_const(src1_scalar))
+-         *result = src[0] >> (nir_scalar_as_uint(src1_scalar) & mask);
+-      else
++      if (src[0] <= bitmask(mask)) {
++         /* Non-negative sources behave the same as ushr. */
++         if (nir_scalar_is_const(src1_scalar))
++            *result = src[0] >> (nir_scalar_as_uint(src1_scalar) & mask);
++         else
++            *result = src[0];
++      } else {
++         /* Sign extension can increase the unsigned value
++          * (0xfc000000 >> 26 = 0xffffffff)
++          */
++         unsigned shift = MIN2(src[1],  mask);
++         *result = (uint32_t)(util_sign_extend(src[0], q.scalar.def->bit_size) >> shift) & max;
++      }
+-         *result = src[0];
+       break;
+    }
+    case nir_op_iadd:

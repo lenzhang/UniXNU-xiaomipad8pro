@@ -754,7 +754,6 @@ main(int argc, char **argv)
    uint64_t grand_cases = 0;
    uint64_t grand_evals = 0;
    uint64_t grand_fail_cases = 0;
-   uint64_t fixed_domain_fail_cases = wrap_fails;
 
    static int64_t consts[2300];
    static uint32_t inputs[1024];
@@ -824,16 +823,6 @@ main(int argc, char **argv)
                         if (fs.sample_const_count < 8)
                            fs.sample_consts[fs.sample_const_count++] = consts[off + i];
                         ++fs.failed_cases;
-                        /* Separate upstream Mesa 16-bit ishr UUB bug
-                         * (e7dedf0780c7 / 15f28d15d5aa): only affects 16-bit
-                         * signed ops when either the operand or quotient can
-                         * be negative. */
-                        bool known_16bit_ishr =
-                           (bit_size == 16 && op_is_signed(op) &&
-                            (r == RANGE_S8_SEXT || r == RANGE_FULL ||
-                             (op == OP_IDIV && consts[off + i] < 0)));
-                        if (!known_16bit_ishr)
-                           ++fixed_domain_fail_cases;
                         if (!fs.printed_nir) {
                            verify_single_and_maybe_dump(compiler, op, bit_size, r,
                                                         consts[off + i], raw_in, dump_nir);
@@ -865,14 +854,13 @@ main(int argc, char **argv)
       }
    }
 
-   printf("TOTAL: cases=%" PRIu64 " evals=%" PRIu64 " fail_cases=%" PRIu64
-          " (fixed_domain_fail=%" PRIu64 ")\n",
-          grand_cases, grand_evals, grand_fail_cases, fixed_domain_fail_cases);
+   printf("TOTAL: cases=%" PRIu64 " evals=%" PRIu64 " fail_cases=%" PRIu64 "\n",
+          grand_cases, grand_evals, grand_fail_cases);
 
    ralloc_free(compiler);
    glsl_type_singleton_decref();
 
    if (report_only)
       return 0;
-   return fixed_domain_fail_cases == 0 ? 0 : 1;
+   return grand_fail_cases == 0 && wrap_fails == 0 ? 0 : 1;
 }
