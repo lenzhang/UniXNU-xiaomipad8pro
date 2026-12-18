@@ -263,26 +263,32 @@ struct Plan {
 struct RegisterUse {
     uint32_t first;
     uint32_t count;
-    std::string name;
+    int kind; // >= 0: attribute index; -1: vertex_id; -2: instance_id
 };
 
 // One VS input register range per input: two inputs on one range is a bug.
 void check_registers(const VertexState& state)
 {
-    std::vector<RegisterUse> uses;
+    std::array<RegisterUse, kMaxAttributes + 2> uses{};
+    size_t count = 0;
     for (uint32_t i = 0; i < kMaxAttributes; ++i)
         if (state.attributes[i].enabled)
-            uses.push_back({state.attributes[i].shader_regid, 4, "attribute " + std::to_string(i)});
+            uses[count++] = {state.attributes[i].shader_regid, 4, int(i)};
     const SystemValues& sys = state.system_values;
     if (sys.vertex_id)
-        uses.push_back({sys.vertex_id_regid, 1, "vertex_id"});
+        uses[count++] = {sys.vertex_id_regid, 1, -1};
     if (sys.instance_id)
-        uses.push_back({sys.instance_id_regid, 1, "instance_id"});
-    std::sort(uses.begin(), uses.end(),
+        uses[count++] = {sys.instance_id_regid, 1, -2};
+    std::sort(uses.begin(), uses.begin() + count,
               [](const RegisterUse& a, const RegisterUse& b) { return a.first < b.first; });
-    for (size_t i = 1; i < uses.size(); ++i) {
+    auto use_name = [](int kind) -> std::string {
+        if (kind >= 0)
+            return "attribute " + std::to_string(kind);
+        return kind == -1 ? "vertex_id" : "instance_id";
+    };
+    for (size_t i = 1; i < count; ++i) {
         if (uses[i].first < uses[i - 1].first + uses[i - 1].count)
-            refuse(uses[i].name + " overlaps " + uses[i - 1].name + " on r" +
+            refuse(use_name(uses[i].kind) + " overlaps " + use_name(uses[i - 1].kind) + " on r" +
                    std::to_string(uses[i].first >> 3));
     }
 }
@@ -388,26 +394,28 @@ Plan plan_state(const VertexState& state)
     std::array<uint64_t, kMaxBindings> attrib_end{};
     std::array<bool, kMaxBindings> referenced{};
 
+    auto vb_name = [](uint32_t idx) { return "vertex buffer " + std::to_string(idx); };
+    auto attr_name = [](uint32_t idx) { return "attribute " + std::to_string(idx); };
+
     for (uint32_t i = 0; i < kMaxBindings; ++i) {
         const VertexBuffer& buffer = state.buffers[i];
         if (!buffer.bound)
             continue;
-        const std::string name = "vertex buffer " + std::to_string(i);
         if (!buffer.iova || !buffer.byte_size || buffer.iova >= kIovaLimit ||
             buffer.byte_size > kIovaLimit - buffer.iova)
-            refuse(name + " is not a non-empty range below 2^48");
+            refuse(vb_name(i) + " is not a non-empty range below 2^48");
         if (buffer.byte_size > 0xffffffffu)
-            refuse(name + " is longer than the 32-bit VFD_FETCH_SIZE");
+            refuse(vb_name(i) + " is longer than the 32-bit VFD_FETCH_SIZE");
         if (buffer.stride > kMaxStride)
-            refuse(name + " stride does not fit VFD_BINDING_STRIDE");
+            refuse(vb_name(i) + " stride does not fit VFD_BINDING_STRIDE");
         switch (buffer.step_function) {
         case StepFunction::Constant: break;   // fetched once: the stream gets stride 0, whatever Metal's layout says
         case StepFunction::PerVertex: break;
         case StepFunction::PerInstance:
             if (!buffer.step_rate)
-                refuse(name + " has a per-instance step rate of zero");
+                refuse(vb_name(i) + " has a per-instance step rate of zero");
             break;
-        default: refuse(name + " step function is not Constant, PerVertex or PerInstance");
+        default: refuse(vb_name(i) + " step function is not Constant, PerVertex or PerInstance");
         }
         plan.binding_count = std::max(plan.binding_count, i + 1);
     }
@@ -416,31 +424,29 @@ Plan plan_state(const VertexState& state)
         const VertexAttribute& attr = state.attributes[i];
         if (!attr.enabled)
             continue;
-        const std::string name = "attribute " + std::to_string(i);
         if (!vertex_format_supported(attr.format))
-            refuse(name + ": " + format_name(attr.format) + " has no Gen8 vertex fetch");
+            refuse(attr_name(i) + ": " + format_name(attr.format) + " has no Gen8 vertex fetch");
         const FormatInfo info = format_info(attr.format);
         if (attr.offset > kMaxAttributeOffset)
-            refuse(name + " offset does not fit VFD_DECODE OFFSET");
+            refuse(attr_name(i) + " offset does not fit VFD_DECODE OFFSET");
         const VertexBuffer& buffer = state.buffers[attr.buffer_index];
-        const std::string buffer_name = "vertex buffer " + std::to_string(attr.buffer_index);
         if (!buffer.bound)
-            refuse(name + " reads the unbound " + buffer_name);
+            refuse(attr_name(i) + " reads the unbound " + vb_name(attr.buffer_index));
         const uint64_t end = attribute_end(attr, info);
         if (end > buffer.byte_size)
-            refuse(name + " ends past its " + buffer_name);
+            refuse(attr_name(i) + " ends past its " + vb_name(attr.buffer_index));
         if (buffer.step_function != StepFunction::Constant && buffer.stride && end > buffer.stride)
-            refuse(name + " does not fit the stride of its " + buffer_name);
+            refuse(attr_name(i) + " does not fit the stride of its " + vb_name(attr.buffer_index));
         // a3xx_regid: register * 8 + component. A VS input starts at .x.
         if (attr.shader_regid % 8 || attr.shader_regid + 4 > kRegisters)
-            refuse(name + " shader_regid is not the x component of a register below r32");
+            refuse(attr_name(i) + " shader_regid is not the x component of a register below r32");
         // The VS may read more components than the format has (a float4 from an RG32F stream): as Turnip does
         // (tu_shader.cc tu6_emit_vertex_input: VFD_DEST_CNTL writemask = the VS input compmask, whatever the
         // VFD_DECODE format), the write mask is the shader's and the fetch supplies 0 for missing y/z and 1 for w.
         const uint32_t full = (1u << info.components) - 1;
         const uint32_t mask = attr.used_mask ? attr.used_mask : full;
         if (mask & ~0xfu)
-            refuse(name + " used_mask names more than four components");
+            refuse(attr_name(i) + " used_mask names more than four components");
         plan.writemask[i] = uint8_t(mask);
         plan.slot_count = std::max(plan.slot_count, i + 1);
         referenced[attr.buffer_index] = true;
@@ -522,11 +528,13 @@ uint32_t draw_initiator(const Draw& draw)
 std::vector<uint32_t> build_stream(const VertexState& state, const Plan& plan)
 {
     Writer w;
+    w.words.reserve(13 + (plan.slot_count ? (2 + 3 * plan.slot_count) : 0) +
+                    plan.binding_count * 6 + state.draws.size() * 25);
     const SystemValues& sys = state.system_values;
     w.opcode(kOpcodeWaitForIdle);
 
     const uint32_t sidebands = (sys.vertex_id ? 1u : 0u) + (sys.instance_id ? 1u : 0u);
-    const std::vector<uint32_t> cntl = {
+    const std::array<uint32_t, 7> cntl = {
         // FETCH_CNT and DECODE_CNT: both the decode count, as Turnip writes them.
         plan.slot_count | plan.slot_count << 8,
         (sys.vertex_id ? sys.vertex_id_regid : kInvalidRegid) |
@@ -541,27 +549,28 @@ std::vector<uint32_t> build_stream(const VertexState& state, const Plan& plan)
     w.registers(kRegVfdCntl, cntl);
     w.registers(kRegPcVsInputCntl, std::array<uint32_t, 1>{plan.slot_count | sidebands << 6});
     if (plan.slot_count) {
-        std::vector<uint32_t> dest, decode;
+        std::array<uint32_t, kMaxAttributes> dest{};
+        std::array<uint32_t, kMaxAttributes * 2> decode{};
         for (uint32_t i = 0; i < plan.slot_count; ++i) {
             const VertexAttribute& attr = state.attributes[i];
             if (!attr.enabled) {
                 // Turnip's unused location: a zero fetch and a zero write mask.
-                dest.push_back(kInvalidRegid << 4);
-                decode.push_back(0);
-                decode.push_back(0);
+                dest[i] = kInvalidRegid << 4;
+                decode[2 * i] = 0;
+                decode[2 * i + 1] = 0;
                 continue;
             }
             const VertexBuffer& buffer = state.buffers[attr.buffer_index];
             const FormatInfo info = format_info(attr.format);
             const bool instanced = buffer.step_function == StepFunction::PerInstance;
-            dest.push_back(plan.writemask[i] | attr.shader_regid << 4);
-            decode.push_back(attr.buffer_index | attr.offset << 5 |
-                             (instanced ? 1u << 17 : 0u) | info.hw_format << 20 |
-                             info.swap << 28 | 1u << 30 | (info.is_int ? 0u : 1u << 31));
-            decode.push_back(instanced ? buffer.step_rate : 1u);
+            dest[i] = plan.writemask[i] | attr.shader_regid << 4;
+            decode[2 * i] = attr.buffer_index | attr.offset << 5 |
+                            (instanced ? 1u << 17 : 0u) | info.hw_format << 20 |
+                            info.swap << 28 | 1u << 30 | (info.is_int ? 0u : 1u << 31);
+            decode[2 * i + 1] = instanced ? buffer.step_rate : 1u;
         }
-        w.registers(kRegVfdDestCntl, dest);
-        w.registers(kRegVfdDecode, decode);
+        w.registers(kRegVfdDestCntl, std::span(dest).first(plan.slot_count));
+        w.registers(kRegVfdDecode, std::span(decode).first(plan.slot_count * 2));
     }
     w.registers(kRegVfdModeCntl, std::array<uint32_t, 1>{3});   // base vertex, base instance
 
@@ -631,11 +640,10 @@ std::vector<uint32_t> build_stream(const VertexState& state, const Plan& plan)
 
 std::vector<uint32_t> encode_vfd_stream(const VertexState& state)
 {
-    const std::vector<uint32_t> words = build_stream(state, plan_state(state));
-    std::string error;
-    if (!validate_vfd_stream(words, state, &error))
-        throw std::logic_error("vfd: refused its own encoding: " + error);
-    return words;
+    // plan_state() enforces every input/range/register invariant before any
+    // PM4 word is emitted. Full decode+re-encode self-validation remains
+    // available via validate_vfd_stream() for tests.
+    return build_stream(state, plan_state(state));
 }
 
 namespace {

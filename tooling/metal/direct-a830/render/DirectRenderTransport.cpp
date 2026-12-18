@@ -769,12 +769,12 @@ void append_registers(std::vector<uint32_t>& words, uint32_t reg, std::span<cons
 
 void verify_pm4(std::span<const uint32_t> words)
 {
-    if (words.empty())
-        return;
-    size_t count = 0;
-    std::vector<AdrenoPM4Packet> packets(words.size());
-    if (AdrenoPM4Plan(words.data(), words.size(), packets.data(), packets.size(), &count) != AdrenoPM4Success)
-        throw std::logic_error("invalid direct render PM4 packet or header parity");
+    auto remaining = words;
+    a830::detail::Packet packet{};
+    while (!remaining.empty()) {
+        if (!a830::detail::read_packet(remaining, packet))
+            throw std::logic_error("invalid direct render PM4 packet or header parity");
+    }
 }
 
 void Device::finish_chunk(Chunk& chunk, std::span<const uint32_t> words, bool pool_primary)
