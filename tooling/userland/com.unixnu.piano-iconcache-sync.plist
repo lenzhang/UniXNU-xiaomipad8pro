@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- UniXNU-piano: GPU-driver-keyed IconServices and Dock cache invalidation (tooling/userland/piano-iconcache-sync.sh).
+     Install as /Library/LaunchDaemons/com.unixnu.piano-iconcache-sync.plist (root:wheel 644) with the script at
+     /usr/local/libexec/piano-iconcache-sync (root:wheel 755): configs/userland.toml. One run per boot
+     (LaunchOnlyOnce); idempotent: when the installed NativeAdrenoMetal fingerprint matches driver.sha256 it
+     writes, clears and restarts nothing. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.unixnu.piano-iconcache-sync</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>/usr/local/libexec/piano-iconcache-sync</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>LaunchOnlyOnce</key><true/>
+</dict>
+</plist>

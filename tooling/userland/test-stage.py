@@ -2162,7 +2162,7 @@ def live_tests(tmp):
                 'system/com.unixnu.piano-lw-quiet', 'system/com.unixnu.piano-wifi-controls', 'system/com.unixnu.piano-boot-quiet',
                 'system/com.unixnu.piano-keepawake', 'system/com.unixnu.piano-power-settings',
                 'system/com.unixnu.piano-spotlight-index', 'system/com.unixnu.piano-spotlight-scope', 'system/com.unixnu.piano-desktop-ux',
-                'system/com.unixnu.piano-swap-vm', 'system/com.unixnu.piano-airplay-420'}
+                'system/com.unixnu.piano-swap-vm', 'system/com.unixnu.piano-airplay-420', 'system/com.unixnu.piano-iconcache-sync'}
         check(code == 0 and rig.loaded() == want and rig.root('/usr/local/bin/piano-torch').is_file() and
               rig.root('/usr/local/bin/piano-ir').is_file() and
               rig.root('/Library/PreferencePanes/PianoTablet.prefPane/Contents/MacOS/PianoTablet').is_file() and

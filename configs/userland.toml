@@ -1008,3 +1008,20 @@ source = "tooling/userland/com.unixnu.piano-airplay-420.plist"
 build = "copy"
 dest = "/Library/LaunchDaemons/com.unixnu.piano-airplay-420.plist"
 mode = "0644"
+
+[[unit]]
+name = "piano-iconcache-sync"
+about = "GPU-driver-keyed invalidation for persistent IconServices and Dock icon caches: hashes the installed NativeAdrenoMetal / libpiano_a830_direct binaries once per boot (LaunchOnlyOnce) against /private/var/db/piano-userland/iconcache-sync/driver.sha256; unchanged driver touches nothing, while a driver upgrade clears poisoned /Library/Caches/com.apple.iconservices.store and per-user IconServices/Dock caches and kickstarts loaded cache holders; kill switch iconcache-sync/off"
+default_on = true
+
+[[unit.file]]
+source = "tooling/userland/piano-iconcache-sync.sh"
+build = "copy"
+dest = "/usr/local/libexec/piano-iconcache-sync"
+mode = "0755"
+
+[[unit.file]]
+source = "tooling/userland/com.unixnu.piano-iconcache-sync.plist"
+build = "copy"
+dest = "/Library/LaunchDaemons/com.unixnu.piano-iconcache-sync.plist"
+mode = "0644"
