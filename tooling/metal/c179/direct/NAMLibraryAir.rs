@@ -7,7 +7,7 @@ mod nam_library_air {
         DynamicLibrary, Function, FunctionConstantValue, FunctionStage, Library,
     };
     use metal2vulkan::metal::{
-        AttributeFormat, IndexType, StepFunction, VertexFormat, VertexStepFunction,
+        AttributeFormat, IndexType, PatchType, StepFunction, VertexFormat, VertexStepFunction,
     };
     use metal2vulkan::pipeline::{
         ComputePipelineDescriptor, FunctionDescriptor, RenderPipelineDescriptor,
@@ -229,6 +229,61 @@ mod nam_library_air {
                     out.push(',');
                 }
                 binding(out, b);
+            }
+            out.push(']');
+        }
+
+        pub(super) fn attributes(
+            out: &mut String,
+            key: &str,
+            attrs: Option<&[metal2vulkan::reflection::Attribute]>,
+        ) {
+            let _ = write!(out, "\"{key}\":");
+            let Some(attrs) = attrs else {
+                out.push_str("null");
+                return;
+            };
+            out.push('[');
+            for (i, a) in attrs.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str("{\"name\":");
+                string(out, a.name());
+                let _ = write!(
+                    out,
+                    ",\"attributeIndex\":{},\"attributeType\":{},\"active\":{},\"patchData\":{},\"patchControlPointData\":{}}}",
+                    a.attribute_index(),
+                    a.attribute_type().as_raw(),
+                    a.is_active(),
+                    a.is_patch_data(),
+                    a.is_patch_control_point_data()
+                );
+            }
+            out.push(']');
+        }
+
+        pub(super) fn function_constants(
+            out: &mut String,
+            constants: &std::collections::BTreeMap<
+                String,
+                metal2vulkan::reflection::FunctionConstant,
+            >,
+        ) {
+            out.push_str("\"functionConstants\":[");
+            for (i, c) in constants.values().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str("{\"name\":");
+                string(out, c.name());
+                let _ = write!(
+                    out,
+                    ",\"type\":{},\"index\":{},\"required\":{}}}",
+                    c.data_type().as_raw(),
+                    c.index(),
+                    c.is_required()
+                );
             }
             out.push(']');
         }
@@ -511,6 +566,89 @@ mod nam_library_air {
                 json.push_str(",\"userAnnotation\":");
                 reflection_json::string(&mut json, annotation);
             }
+            json.push('}');
+            visit(context, json.as_ptr(), json.len());
+            Some(())
+        })
+        .ok()
+        .flatten()
+        .is_some()
+    }
+
+    pub(super) unsafe fn function_properties(
+        library: *const AirLibrary,
+        bytes: *const u8,
+        length: usize,
+        entry: *const c_char,
+        specialized: bool,
+        constants: *const crate::compute::FunctionConstant,
+        constant_count: usize,
+        context: *mut c_void,
+        visit: extern "C" fn(*mut c_void, *const u8, usize),
+    ) -> bool {
+        use std::fmt::Write;
+        std::panic::catch_unwind(|| {
+            let budget = Budget::standard();
+            let (props, cdict) = if !specialized {
+                let function = unsafe { resolve_function(library, bytes, length, entry) }?;
+                let props = function.properties(&budget).ok()?;
+                let cdict = function.function_constants_dictionary().ok()?;
+                (props, cdict)
+            } else {
+                let fd = unsafe {
+                    stage_descriptor(
+                        library,
+                        bytes,
+                        length,
+                        entry,
+                        constants,
+                        constant_count,
+                        std::ptr::null(),
+                        0,
+                    )
+                }?;
+                let mut stage = StageSource::Function(fd);
+                let limit = declared_constant_limit(&stage);
+                let mut zeroed = 0usize;
+                let props = loop {
+                    let StageSource::Function(ref cur) = stage else {
+                        return None;
+                    };
+                    match cur.function.specialized_properties(&cur.constants, &budget) {
+                        Ok(p) => break p,
+                        Err(Error::NeedsInput(RuntimeInput::FunctionConstant { index }))
+                            if zeroed < limit && zero_unset_stage_constant(&mut stage, index) =>
+                        {
+                            zeroed += 1;
+                        }
+                        Err(_) => return None,
+                    }
+                };
+                (props, std::collections::BTreeMap::new())
+            };
+            let patch_type: u32 = match props.patch_type() {
+                PatchType::None => 0,
+                PatchType::Triangle => 1,
+                PatchType::Quad => 2,
+                _ => 0,
+            };
+            let patch_count: i64 = props
+                .patch_control_point_count()
+                .map_or(-1, i64::from);
+            let mut json = String::from("{");
+            let _ = write!(
+                json,
+                "\"patchType\":{patch_type},\"patchControlPointCount\":{patch_count},"
+            );
+            reflection_json::attributes(&mut json, "vertexAttributes", props.vertex_attributes());
+            json.push(',');
+            reflection_json::attributes(
+                &mut json,
+                "stageInputAttributes",
+                props.stage_input_attributes(),
+            );
+            json.push(',');
+            reflection_json::function_constants(&mut json, &cdict);
             json.push('}');
             visit(context, json.as_ptr(), json.len());
             Some(())
@@ -867,6 +1005,33 @@ unsafe extern "C" fn piano_nam_air_function_reflection(
     visit: extern "C" fn(*mut c_void, *const u8, usize),
 ) -> bool {
     unsafe { nam_library_air::function_reflection(library, bytes, length, entry, context, visit) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn piano_nam_air_function_properties(
+    library: *const nam_library_air::AirLibrary,
+    bytes: *const u8,
+    length: usize,
+    entry: *const c_char,
+    specialized: bool,
+    constants: *const compute::FunctionConstant,
+    constant_count: usize,
+    context: *mut c_void,
+    visit: extern "C" fn(*mut c_void, *const u8, usize),
+) -> bool {
+    unsafe {
+        nam_library_air::function_properties(
+            library,
+            bytes,
+            length,
+            entry,
+            specialized,
+            constants,
+            constant_count,
+            context,
+            visit,
+        )
+    }
 }
 
 #[unsafe(no_mangle)]

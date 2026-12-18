@@ -237,8 +237,11 @@ CARGO_ENCODED_RUSTFLAGS=$(printf '%s\x1f' "${rustflags[@]}")
 export CARGO_ENCODED_RUSTFLAGS=${CARGO_ENCODED_RUSTFLAGS%$'\x1f'}
 # BEGIN NAM metadata
 if [ -n "$nam_source" ]; then
-  cargo "+$toolchain" build --locked --release --manifest-path "$out/nam-air/Cargo.toml" \
-    ${args[@]+"${args[@]}"} --target "$spec"
+  # Single codegen unit for the NAM wrapper crate so every #[no_mangle] C entry
+  # point shares one archive object with the compiler callbacks and is retained
+  # by libpiano_a830_direct.dylib without perturbing cache-identity.
+  cargo "+$toolchain" rustc --locked --release --manifest-path "$out/nam-air/Cargo.toml" \
+    ${args[@]+"${args[@]}"} --target "$spec" -- -C codegen-units=1
 else
 # END NAM metadata
 cargo "+$toolchain" build --locked --release --manifest-path "$out/air/Cargo.toml" \
