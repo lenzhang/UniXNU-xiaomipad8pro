@@ -571,6 +571,41 @@ int main(int argc, char** argv)
                       << bin.instruction_units << '/' << fs.instruction_units << " instruction units)\n";
         }
 
+        // Fragment [[primitive_id]]: lowered via BuiltIn PrimitiveId -> VARYING_SLOT_PRIMITIVE_ID
+        // and delivered by A830 fixed-function PC/VFD/VPC passthrough without VS export or push constants.
+        {
+            const auto pid = DirectGraphicsPipeline::compile({library, "quad_vs"}, {library, "primid_fs"});
+            const auto vs = pid.program(Program::RenderingVertex);
+            const auto bin = pid.program(Program::BinningVertex);
+            const auto fs = pid.program(Program::Fragment);
+            const bool inspect_opcodes = !std::getenv("PIANO_TEST_NO_DISASSEMBLY");
+            check_program(vs, inspect_opcodes);
+            check_program(bin, inspect_opcodes);
+            check_program(fs, inspect_opcodes);
+            StageBindings bindings;
+            const auto vs_data = pid.prepare(Program::RenderingVertex, bindings);
+            const auto fs_data = pid.prepare(Program::Fragment, bindings);
+            const auto vbo = resident(0x100000100000, vs, vs_data);
+            const auto fbo = resident(0x100000900000, fs, fs_data);
+            const auto render = pid.emit(Pass::Rendering, vbo, fbo);
+            const PacketStream pm4(render);
+            check(pid.validate(Pass::Rendering, vbo, fbo, {}, render), "fragment primitive_id round-trip");
+            const auto& link = pid.linkage(Pass::Rendering);
+            check_link(link, pm4);
+            check(pm4.reg(REG_A6XX_VFD_CNTL_6) == A6XX_VFD_CNTL_6(.primid4psen = true).value,
+                  "VFD_CNTL_6 enables primid4psen");
+            check(pm4.reg(PC_PS_CNTL(A8XX, .primitiveiden = true).reg) ==
+                  PC_PS_CNTL(A8XX, .primitiveiden = true).value,
+                  "PC_PS_CNTL enables primitiveiden");
+            const uint32_t vpc_ps = pm4.reg(VPC_PS_CNTL(A8XX).reg);
+            const uint32_t primid_loc = (vpc_ps >> 8) & 0xff;
+            check(primid_loc < link.fragment_components && primid_loc != 0xff,
+                  "VPC_PS_CNTL assigns valid non-0xff primidloc within fragment varyings");
+            const uint32_t interp_mode = (link.interpolation[primid_loc / 16] >> ((primid_loc % 16) * 2)) & 3u;
+            check(interp_mode == INTERP_FLAT, "VARYING_SLOT_PRIMITIVE_ID uses flat VPC interpolation");
+            std::cout << "PASS fragment primitive_id passthrough (primidloc=" << primid_loc << ")\n";
+        }
+
         rejects("wrong function stage", [&] { DirectGraphicsPipeline::compile(
             {library, "quad_fs"}, {library, "quad_vs"}); });
         rejects("missing entry", [&] { DirectGraphicsPipeline::compile(

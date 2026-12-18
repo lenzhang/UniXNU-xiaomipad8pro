@@ -80,6 +80,10 @@ fragment float4 coverage_fs(Quad in [[stage_in]], uint coverage [[sample_mask]])
     return float4(in.uv, float(coverage) / 15, in.alpha);
 }
 
+fragment float4 primid_fs(Quad in [[stage_in]], uint pid [[primitive_id]]) {
+    return float4(in.uv, float(pid) * 0.25f, in.alpha);
+}
+
 vertex Quad sampled_vs(QuadIn in [[stage_in]], texture2d<float> displacement [[texture(2)]],
                        sampler samples [[sampler(1)]]) {
     float z = displacement.sample(samples, in.uv, level(0)).r;

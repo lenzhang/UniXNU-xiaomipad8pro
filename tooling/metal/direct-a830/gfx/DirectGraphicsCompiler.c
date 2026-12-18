@@ -382,10 +382,14 @@ import_stage(struct gfx_native *native, enum gfx_stage stage,
         nir->info.fs.uses_sample_shading = true;
     NIR_PASS(_, nir, nir_lower_system_values);
     if (stage == GFX_FRAGMENT) {
-        /* ir3 has no point-coordinate system value: as in Turnip (tu_shader.cc), it is a varying, whose
-         * S and T the VPC replaces for points (DirectGraphicsPipeline.cpp, VARYING_SLOT_PNTC). Core
-         * Animation's generic fixed-function fragment shader reads it. */
-        const nir_lower_sysvals_to_varyings_options sysvals = {.point_coord = true};
+        /* ir3 has neither point-coordinate nor fragment primitive-id system values: as in Turnip
+         * (tu_shader.cc), both are varyings (DirectGraphicsPipeline.cpp, VARYING_SLOT_PNTC and
+         * VARYING_SLOT_PRIMITIVE_ID). Core Animation's generic fixed-function fragment shader
+         * reads point_coord; VFX/Weather custom mesh shaders read [[primitive_id]]. */
+        const nir_lower_sysvals_to_varyings_options sysvals = {
+            .point_coord = true,
+            .primitive_id = true,
+        };
         NIR_PASS(_, nir, nir_lower_sysvals_to_varyings, &sysvals);
     }
     NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_all,
