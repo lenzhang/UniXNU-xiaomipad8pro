@@ -363,9 +363,9 @@ DIRECT_DYLIBS[69] = 'abfee09475f3b3487243bf3c59a88dfe4400b05740717c0b96f7c32bed2
 # Step 3.6.70 (2026-12-18, "display batch 1q"): pad1 installed Step 3.6.69 + new Metal userland (Pure + Direct)
 # from 235008e57. Reuses Step 3.6.65's audited beta1 KC kit (KC map 70 -> 65, one-lane mode; K-beta1.macho
 # 1140cdb505f2 reused, not rebuilt); pad1 over installed Step 3.6.69 (--predecessor-step 69 --step69).
-DIRECT_SOURCE_70 = 'PENDING'
-UNIFIED_EXECUTABLES[70] = {'pure-direct': 'PENDING'}
-DIRECT_DYLIBS[70] = 'PENDING'
+DIRECT_SOURCE_70 = '235008e57d0f9b341681716146cb0f06f8bc613a'
+UNIFIED_EXECUTABLES[70] = {'pure-direct': '51e95f84a76032ff7c4cf67dabed2c16c80621181e544f07066181c6b5c5f153'}
+DIRECT_DYLIBS[70] = 'f1590ed7b9d4cad63b41d1c9b4529adc16da15eaf161261543483c481c1bda86'
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 # From Step 3.6.26 on the stager installs the _modver=1.0 FastRPC userland (--fastrpc-stage) here: the CLI, the
