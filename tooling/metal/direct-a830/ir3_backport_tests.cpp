@@ -1074,6 +1074,77 @@ void udiv_correction(const char* path, bool print)
               << " fused correction(s)\n";
 }
 
+// Upstream Mesa acdc92ace4fe (MR !46098): nir_unsigned_upper_bound for
+// nir_op_imul by a constant previously clamped overflowing products to
+// (max / C) * C, which is unsound for any non-power-of-two constant C because
+// modular multiplication wraps modulo 2^N (for odd C it is a bijection on
+// [0, 2^N - 1]).
+//
+// In pitchsweep's eval_fmt, t = h_prev * 0x297A2D39u feeds
+// 1u + (((t ^ (t >> 15)) >> 24) % 254u), which AIR lowers to
+// ((t > 0xFDFFFFFFu ? ((t >> 24) + 2u) : (t >> 24)) & 0xFFu) + 1u.
+// Without acdc92ace4fe, uub(t) = (0xFFFFFFFFu / 0x297A2D39u) * 0x297A2D39u =
+// 0xF8DD0F56u < 0xFDFFFFFFu, so nir_opt_uub folds the comparison to false and
+// deletes the wrap-around add/select/mask, leaving 1u + (t >> 24).
+void uub_imul_urem(const char* air_path, bool print)
+{
+    std::ifstream file(air_path, std::ios::binary);
+    REQUIRE(file.good());
+    const std::vector<uint8_t> air{std::istreambuf_iterator<char>(file), {}};
+    REQUIRE(!air.empty());
+
+    struct Result {
+        Shader shader;
+        const char* error = nullptr;
+    } result;
+    const auto consume = [](void* context, const uint32_t* words, size_t count,
+                            const char* entry, const piano_direct_air_abi* abi) {
+        auto& r = *static_cast<Result*>(context);
+        return piano_direct_compile_air_spirv(PIANO_GPU_CHIP_ID, 0, words, count, entry, abi,
+                                              &r.shader.code, &r.error);
+    };
+    const uint32_t local[] = {64, 1, 1};
+    char error[2048]{};
+    if (piano_direct_translate_air(air.data(), air.size(), "uub_imul_urem", local, false,
+                                   nullptr, 0, consume, &result, error, sizeof(error)))
+        throw std::runtime_error(result.error ? result.error : error);
+
+    const auto program = disassemble(result.shader.code, print);
+
+    // Check that the modulo-254 threshold comparison (0xfdffffff in code or
+    // constant pool), the +2 wrap adjustment, and the low-byte mask
+    // (and.b ..., 255) survive nir_opt_uub. Without acdc92ace4fe all vanish.
+    bool saw_threshold_const = false;
+    bool saw_add2 = false;
+    bool saw_mask255 = false;
+    for (const auto& instr : program) {
+        if (mentions(instr, 0xfdffffffu) ||
+            instr.text.find("-33554433") != std::string::npos)
+            saw_threshold_const = true;
+        if (starts(instr, "add.u") && mentions(instr, 2u))
+            saw_add2 = true;
+        if (instr.opcode == "and.b" && mentions(instr, 255u))
+            saw_mask255 = true;
+    }
+    if (result.shader.code.constant_data_offset &&
+        result.shader.code.constant_data_offset < result.shader.code.binary_bytes) {
+        const auto* words = reinterpret_cast<const uint32_t*>(
+            reinterpret_cast<const uint8_t*>(result.shader.code.binary) +
+            result.shader.code.constant_data_offset);
+        const size_t count =
+            (result.shader.code.binary_bytes - result.shader.code.constant_data_offset) / 4;
+        for (size_t i = 0; i < count; ++i) {
+            if (words[i] == 0xfdffffffu)
+                saw_threshold_const = true;
+        }
+    }
+    REQUIRE(saw_threshold_const);
+    REQUIRE(saw_add2);
+    REQUIRE(saw_mask255);
+    std::cout << "uub-imul-urem: " << program.size()
+              << " instructions preserve 0xfdffffff threshold, +2 wrap, and & 255 mask\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1081,7 +1152,7 @@ try {
     if (argc != 3 && !(argc == 4 && std::string_view(argv[1]) == "unroll"))
         throw std::invalid_argument("usage: piano-direct-ir3-tests "
                                     "barrier-sync|mixed-width|signed-fold|narrow-select|native-half|"
-                                    "gather-offset|unroll-count|udiv-correction|dump INPUT or "
+                                    "gather-offset|unroll-count|udiv-correction|uub-imul-urem|dump INPUT or "
                                     "unroll HINTED NOHINT");
     const std::string_view mode = argv[1];
     // Every check reads the decoded program. Report a Meson skip without it.
@@ -1106,6 +1177,8 @@ try {
         unroll_count(argv[2], print);
     else if (mode == "udiv-correction")
         udiv_correction(argv[2], print);
+    else if (mode == "uub-imul-urem")
+        uub_imul_urem(argv[2], print);
     else if (mode == "dump") {
         Shader shader;
         compile(argv[2], shader);
