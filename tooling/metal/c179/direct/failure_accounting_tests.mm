@@ -1939,13 +1939,19 @@ static void testCallerCompileOptions()
     err = nil;
     require([device newLibraryWithSource:probe options:nil error:&err] == nil, "kernel compiled without its macro");
 
-    // 4. Opt-in fidelity check: a Core Image run-time source captured from a real process
-    //    (PIANO_CI_RUNTIME_SOURCE, with PIANO_CI_RUNTIME_KERNEL naming the kernel) through the same options.
+    // 4. Opt-in fidelity check: what a real Core Image process handed its device for a custom CIKL kernel
+    //    (captured outside the repository; these are Apple's texts). PIANO_CI_RUNTIME_SOURCE is the run-time
+    //    Metal source and PIANO_CI_RUNTIME_KERNEL its kernel; both compile through the options above. With
+    //    PIANO_CI_DAG (the render DAG), PIANO_CI_DAG_KERNEL (its entry), PIANO_CI_DAG_FUNCTIONS (its functions,
+    //    one name per line, the run-time kernel among the stdlib's) and PIANO_CI_STDLIB (the stitchable stdlib
+    //    metallib), the device also links, translates and encodes that DAG, as newLibraryWithStitchedDescriptor:
+    //    does for Core Image.
     if (const char *captured = std::getenv("PIANO_CI_RUNTIME_SOURCE")) {
         NSString *source = [NSString stringWithContentsOfFile:@(captured)
                                                      encoding:NSUTF8StringEncoding error:nil];
         const char *kernel = std::getenv("PIANO_CI_RUNTIME_KERNEL");
         require(source.length > 0 && kernel, "PIANO_CI_RUNTIME_SOURCE unreadable or PIANO_CI_RUNTIME_KERNEL unset");
+        err = nil;
         id<MTLLibrary> real = [device newLibraryWithSource:source
             options:coreImageCompileOptions(@"-w -D_BUILDING_CORE_IMAGE_LIB_ -D__BUILDING_RUNTIME_COMPILE_HEADER__")
             error:&err];
@@ -1955,6 +1961,74 @@ static void testCallerCompileOptions()
         require([real newFunctionWithName:@(kernel)] != nil, "captured Core Image kernel is not handed out");
         std::cout << "PASS captured Core Image run-time source: " << real.functionNames.count
                   << " function(s), kernel " << kernel << " present\n";
+
+        if (const char *dagPath = std::getenv("PIANO_CI_DAG")) {
+            const char *stdlibPath = std::getenv("PIANO_CI_STDLIB");
+            const char *functionsPath = std::getenv("PIANO_CI_DAG_FUNCTIONS");
+            const char *entry = std::getenv("PIANO_CI_DAG_KERNEL");
+            require(stdlibPath && functionsPath && entry,
+                    "PIANO_CI_DAG needs PIANO_CI_DAG_FUNCTIONS, PIANO_CI_DAG_KERNEL and PIANO_CI_STDLIB");
+            NSString *dag = [NSString stringWithContentsOfFile:@(dagPath) encoding:NSUTF8StringEncoding error:nil];
+            NSString *names = [NSString stringWithContentsOfFile:@(functionsPath)
+                                                        encoding:NSUTF8StringEncoding error:nil];
+            require(dag.length > 0 && names.length > 0, "PIANO_CI_DAG or PIANO_CI_DAG_FUNCTIONS unreadable");
+            err = nil;
+            id<MTLLibrary> stdlib = [device newLibraryWithURL:[NSURL fileURLWithPath:@(stdlibPath)] error:&err];
+            require(stdlib != nil, "Core Image's stitchable stdlib did not load");
+            NSMutableArray<id<MTLFunction>> *functions = [NSMutableArray array];
+            for (NSString *line in [names componentsSeparatedByString:@"\n"]) {
+                NSString *name = [line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                if (!name.length)
+                    continue;
+                id<MTLFunction> function = [real newFunctionWithName:name] ?: [stdlib newFunctionWithName:name];
+                require(function != nil, "a DAG function is in neither the run-time nor the stdlib library");
+                [functions addObject:function];
+            }
+            err = nil;
+            // newLibraryWithDAG:functions:error: is SPI; it is what newLibraryWithStitchedDescriptor: ends in.
+            SEL dagSelector = sel_registerName("newLibraryWithDAG:functions:error:");
+            require([device respondsToSelector:dagSelector], "device lacks newLibraryWithDAG:functions:error:");
+            id<MTLLibrary> linked = ((id (*)(id, SEL, NSString *, NSArray *, NSError **))objc_msgSend)(
+                device, dagSelector, dag, functions, &err);
+            require(linked != nil, "Core Image's render DAG did not link");
+            id<MTLFunction> kernelFunction = [linked newFunctionWithName:@(entry)];
+            require(kernelFunction != nil, "the linked DAG lacks its entry kernel");
+            err = nil;
+            id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithFunction:kernelFunction
+                                                                                         error:&err];
+            require(pipeline != nil, "Core Image's render DAG did not translate");
+
+            // Encode as Core Image does: constant buffer 0, destination texture 0, source texture 1, sampler 0.
+            id<MTLCommandQueue> queue = [device newCommandQueue];
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> encoder = [cb computeCommandEncoder];
+            id<MTLBuffer> constants = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+            [encoder setComputePipelineState:pipeline];
+            auto *texture = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                            width:64 height:64 mipmapped:NO];
+            texture.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+            id<MTLTexture> destination = [device newTextureWithDescriptor:texture];
+            texture.usage = MTLTextureUsageShaderRead;
+            id<MTLTexture> sourceTexture = [device newTextureWithDescriptor:texture];
+            auto *sampler = [MTLSamplerDescriptor new];
+            sampler.minFilter = MTLSamplerMinMagFilterLinear;
+            sampler.magFilter = MTLSamplerMinMagFilterLinear;
+            id<MTLSamplerState> samplerState = [device newSamplerStateWithDescriptor:sampler];
+            require(constants && destination && sourceTexture && samplerState && encoder,
+                    "DAG dispatch resources");
+            [encoder setBuffer:constants offset:0 atIndex:0];
+            [encoder setTexture:destination atIndex:0];
+            [encoder setTexture:sourceTexture atIndex:1];
+            [encoder setSamplerState:samplerState atIndex:0];
+            [encoder dispatchThreadgroups:MTLSizeMake(4, 4, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+            [encoder endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            require(cb.status == MTLCommandBufferStatusCompleted,
+                    "Core Image's render DAG command buffer did not complete on the mock engine");
+            std::cout << "PASS captured Core Image render DAG: " << functions.count << " function(s) linked, "
+                         << entry << " translated and encoded\n";
+        }
     }
 
     set_failure_test_hooks(nullptr, nullptr);
