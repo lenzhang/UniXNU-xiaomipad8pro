@@ -1632,6 +1632,107 @@ static void testPureDirectPaths(NSData *vectorAddAir)
         require([sharedHeap newTextureWithDescriptor:d2d] == nil, "mismatched heap texture accepted");
         require(failure_count(FailureReason::creation_texture_refused) == 5, "heap texture mismatch not counted once");
         require(gLogCapture.faultCount(FailureReason::creation_texture_refused) == 1, "texture FAULT repeated");
+
+        // Every nil texture view, remote view, tiled no-copy and non-zero slice IOSurface path
+        // must also log a direct-failure line with full descriptor context (no silent nil).
+        auto *viewSrcDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                               width:16 height:16 mipmapped:NO];
+        viewSrcDesc.storageMode = MTLStorageModeShared;
+        viewSrcDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+        id<MTLTexture> viewSrc = [device newTextureWithDescriptor:viewSrcDesc];
+        require(viewSrc != nil, "valid BGRA8 view source texture failed");
+
+        const size_t evBeforeBadViewFmt = gLogCapture.events.size();
+        require([viewSrc newTextureViewWithPixelFormat:MTLPixelFormat(160)] == nil,
+                "unsupported view pixel format accepted");
+        require(failure_count(FailureReason::creation_texture_refused) == 6,
+                "unsupported view pixel format must increment creation_texture_refused");
+        require(gLogCapture.events.size() == evBeforeBadViewFmt + 1,
+                "unsupported view pixel format must emit a direct-failure line");
+        requireContains(gLogCapture.events.back().message, "op=newTextureView", "view bad format op");
+        requireContains(gLogCapture.events.back().message, "format=160", "view bad format code");
+        requireContains(gLogCapture.events.back().message, "width=16 height=16 depth=1 layers=1 mips=1 samples=1",
+                        "view bad format full descriptor");
+
+        const size_t evBeforeIncompatView = gLogCapture.events.size();
+        require([viewSrc newTextureViewWithPixelFormat:MTLPixelFormatRGBA16Float] == nil,
+                "incompatible view format accepted");
+        require(failure_count(FailureReason::creation_texture_refused) == 7,
+                "incompatible view format must increment creation_texture_refused");
+        require(gLogCapture.events.size() == evBeforeIncompatView + 1,
+                "incompatible view format must emit a direct-failure line");
+        requireContains(gLogCapture.events.back().message, "op=newTextureView", "incompat view op");
+        requireContains(gLogCapture.events.back().message, "format=115", "incompat view format");
+        requireContains(gLogCapture.events.back().message, "parent_format=80", "incompat view parent format");
+
+        const size_t evBeforeBadRange = gLogCapture.events.size();
+        require([viewSrc newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                           textureType:MTLTextureType2D
+                                                levels:NSMakeRange(3, 1)
+                                                slices:NSMakeRange(0, 1)] == nil,
+                "out-of-range texture view accepted");
+        require(failure_count(FailureReason::creation_texture_refused) == 8,
+                "out-of-range view must increment creation_texture_refused");
+        require(gLogCapture.events.size() == evBeforeBadRange + 1,
+                "out-of-range view must emit a direct-failure line");
+        requireContains(gLogCapture.events.back().message, "levels=3+1", "out-of-range view levels");
+
+        const size_t evBeforeNullViewDesc = gLogCapture.events.size();
+        id nullViewDescRes = ((id (*)(id, SEL, id))objc_msgSend)(
+            viewSrc, sel_registerName("newTextureViewWithDescriptor:"), nil);
+        require(nullViewDescRes == nil, "nil texture view descriptor accepted");
+        require(failure_count(FailureReason::creation_texture_refused) == 9,
+                "nil view descriptor must increment creation_texture_refused");
+        require(gLogCapture.events.size() == evBeforeNullViewDesc + 1,
+                "nil view descriptor must emit a direct-failure line");
+        requireContains(gLogCapture.events.back().message, "op=newTextureViewDescriptor", "nil view desc op");
+        requireContains(gLogCapture.events.back().message, "desc=null", "nil view desc marker");
+
+        const size_t evBeforeRemote = gLogCapture.events.size();
+        id remoteRes = ((id (*)(id, SEL, id))objc_msgSend)(
+            viewSrc, sel_registerName("newRemoteTextureViewForDevice:"), device);
+        require(remoteRes == nil, "remote texture view accepted");
+        require(failure_count(FailureReason::creation_texture_refused) == 10,
+                "remote texture view must increment creation_texture_refused");
+        require(gLogCapture.events.size() == evBeforeRemote + 1,
+                "remote texture view must emit a direct-failure line");
+        requireContains(gLogCapture.events.back().message, "op=newRemoteTextureView", "remote view op");
+        requireContains(gLogCapture.events.back().message, "format=80", "remote view descriptor format");
+
+        const size_t evBeforeTiled = gLogCapture.events.size();
+        uint8_t dummyBytes[4096]{};
+        id tiled1 = ((id (*)(id, SEL, void*, NSUInteger, id, id, NSUInteger, NSUInteger))objc_msgSend)(
+            device,
+            sel_registerName("newTiledTextureWithBytesNoCopy:length:deallocator:descriptor:offset:bytesPerRow:"),
+            dummyBytes, sizeof(dummyBytes), nil, d2d, 0, 64);
+        require(tiled1 == nil, "tiled no-copy texture (with deallocator) accepted");
+        require(failure_count(FailureReason::creation_texture_refused) == 11,
+                "tiled no-copy texture must increment creation_texture_refused");
+        require(gLogCapture.events.size() == evBeforeTiled + 1,
+                "tiled no-copy texture must emit a direct-failure line");
+        requireContains(gLogCapture.events.back().message, "op=newTiledTextureNoCopy", "tiled no-copy op");
+        requireContains(gLogCapture.events.back().message, "format=70", "tiled no-copy descriptor format");
+        id tiled2 = ((id (*)(id, SEL, void*, NSUInteger, id, NSUInteger, NSUInteger))objc_msgSend)(
+            device,
+            sel_registerName("newTiledTextureWithBytesNoCopy:length:descriptor:offset:bytesPerRow:"),
+            dummyBytes, sizeof(dummyBytes), d2d, 0, 64);
+        require(tiled2 == nil, "tiled no-copy texture accepted");
+        require(failure_count(FailureReason::creation_texture_refused) == 12,
+                "second tiled no-copy overload must increment creation_texture_refused");
+
+        const size_t evBeforeSlice = gLogCapture.events.size();
+        id sliceRes = ((id (*)(id, SEL, id, IOSurfaceRef, NSUInteger, NSUInteger))objc_msgSend)(
+            device,
+            sel_registerName("newTextureWithDescriptor:iosurface:plane:slice:"),
+            d2d, nullptr, 0, 1);
+        require(sliceRes == nil, "nonzero slice IOSurface texture accepted");
+        require(failure_count(FailureReason::creation_texture_refused) == 13,
+                "nonzero slice IOSurface must increment creation_texture_refused");
+        require(gLogCapture.events.size() == evBeforeSlice + 1,
+                "nonzero slice IOSurface must emit a direct-failure line");
+        requireContains(gLogCapture.events.back().message, "slice=1", "nonzero slice field");
+
+        require(gLogCapture.faultCount(FailureReason::creation_texture_refused) == 1, "texture FAULT repeated");
     }
 
     // 5. creation_accel_struct_refused (RT off -> newAccelerationStructureWithSize & WithDescriptor)
@@ -1650,10 +1751,11 @@ static void testPureDirectPaths(NSData *vectorAddAir)
 
     // 6. selector_fallthrough (NAMDirectDevice forwardInvocation + NAMDirectCommandBuffer unsupported:)
     {
+        const uint64_t baseFallthrough = failure_count(FailureReason::selector_fallthrough);
         // This factory has a protocol signature and no Direct implementation.
         auto *descriptor = [MTLRasterizationRateMapDescriptor rasterizationRateMapDescriptorWithScreenSize:MTLSizeMake(8, 8, 1)];
         require(![device newRasterizationRateMapWithDescriptor:descriptor], "missing device factory did not return nil");
-        require(failure_count(FailureReason::selector_fallthrough) == 1, "device forwardInvocation not counted once");
+        require(failure_count(FailureReason::selector_fallthrough) == baseFallthrough + 1, "device forwardInvocation not counted once");
         NAMDirectObject *object = [NAMDirectObject new];
         NSInvocation *invocation = [NSInvocation invocationWithMethodSignature:
             [NSMethodSignature signatureWithObjCTypes:"Q@:"]];
@@ -1663,7 +1765,7 @@ static void testPureDirectPaths(NSData *vectorAddAir)
         NSUInteger result = 1;
         [invocation getReturnValue:&result];
         require(result == 0, "selector fall-through did not zero the return value");
-        require(failure_count(FailureReason::selector_fallthrough) == 2, "object forwarding not counted once");
+        require(failure_count(FailureReason::selector_fallthrough) == baseFallthrough + 2, "object forwarding not counted once");
         require(gLogCapture.faultCount(FailureReason::selector_fallthrough) == 0,
                 "forwardInvocation duplicated the missing-selector FAULT");
 
@@ -1675,7 +1777,7 @@ static void testPureDirectPaths(NSData *vectorAddAir)
         [cb waitUntilCompleted];
         require(cb.status == MTLCommandBufferStatusCompleted && !cb.error,
                 "unsupported non-writing selector failed the command buffer");
-        require(failure_count(FailureReason::selector_fallthrough) == 3, "CB unsupported not counted as selector_fallthrough");
+        require(failure_count(FailureReason::selector_fallthrough) == baseFallthrough + 3, "CB unsupported not counted as selector_fallthrough");
         require(failure_count(FailureReason::command_buffer_failed) == 0, "CB unsupported double-counted as command_buffer_failed");
     }
 
