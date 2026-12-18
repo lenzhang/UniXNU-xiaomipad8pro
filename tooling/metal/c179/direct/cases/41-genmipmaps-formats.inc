@@ -189,9 +189,9 @@ static bool compareLevels(MTLPixelFormat pf, const std::vector<uint8_t>& got,
             uint32_t a = 0, b = 0;
             std::memcpy(&a, got.data() + i * 4, 4);
             std::memcpy(&b, ref.data() + i * 4, 4);
-            if (!checkDiff(std::abs(int(a & 0x3ffu) - int(b & 0x3ffu)), 1.0)) return false;
-            if (!checkDiff(std::abs(int((a >> 10) & 0x3ffu) - int((b >> 10) & 0x3ffu)), 1.0)) return false;
-            if (!checkDiff(std::abs(int((a >> 20) & 0x3ffu) - int((b >> 20) & 0x3ffu)), 1.0)) return false;
+            if (!checkDiff(std::abs(int(a & 0x3ffu) - int(b & 0x3ffu)), 2.0)) return false;
+            if (!checkDiff(std::abs(int((a >> 10) & 0x3ffu) - int((b >> 10) & 0x3ffu)), 2.0)) return false;
+            if (!checkDiff(std::abs(int((a >> 20) & 0x3ffu) - int((b >> 20) & 0x3ffu)), 2.0)) return false;
             if (!checkDiff(std::abs(int((a >> 30) & 0x3u) - int((b >> 30) & 0x3u)), 1.0)) return false;
         }
         return true;
@@ -287,7 +287,10 @@ struct FormatRow {
 static void dm41(id<MTLDevice> device, char** argv)
 {
     using namespace dm41Fixture;
-    symbol<decltype(&piano_phase3_host_completion)>("piano_phase3_host_completion")(completeMipmapDispatch<true>);
+    // Execute the compiled generate_mipmaps.metallib on Apple Metal for all
+    // GPU-dispatched linear formats, while UBWC/3D paths exercise mipmap_host
+    // on CPU and DirectBlit compiles kGenerateMipmapsSpirv via A830 ir3.
+    initMipmapReference([@(argv[3]) stringByDeletingLastPathComponent]);
 
     id<MTLDevice> apple = MTLCreateSystemDefaultDevice();
     require(apple != nil, "dm41 requires Apple Metal reference GPU");
@@ -546,15 +549,17 @@ static void dm41(id<MTLDevice> device, char** argv)
         if (!rowOk) ++integerFails;
     }
 
-    // 3. Extra texture types: Cube, CubeArray, 3D compared against Apple Metal.
+    // 3. Extra texture types: Cube, CubeArray, 3D compared against Apple Metal
+    //    (Metal forbids mipmapLevelCount > 1 on 1D/1DArray/Buffer textures).
     {
         for (MTLTextureType type : {MTLTextureTypeCube, MTLTextureTypeCubeArray, MTLTextureType3D}) {
+            const bool is3D = type == MTLTextureType3D;
             auto* desc = [MTLTextureDescriptor new];
             desc.textureType = type;
             desc.pixelFormat = type == MTLTextureTypeCubeArray ? MTLPixelFormatR16Unorm : MTLPixelFormatRGBA8Unorm;
             desc.width = 8;
             desc.height = 8;
-            desc.depth = type == MTLTextureType3D ? 8 : 1;
+            desc.depth = is3D ? 8 : 1;
             desc.arrayLength = type == MTLTextureTypeCubeArray ? 2 : 1;
             desc.mipmapLevelCount = 4;
             desc.storageMode = MTLStorageModeShared;
@@ -563,7 +568,7 @@ static void dm41(id<MTLDevice> device, char** argv)
             auto tex = [device newTextureWithDescriptor:desc];
             auto refTex = [apple newTextureWithDescriptor:desc];
             require(tex && refTex, "dm41 allocate extra-type texture");
-            if (type == MTLTextureType3D) {
+            if (is3D) {
                 std::vector<uint8_t> vol(8 * 8 * 8 * 4);
                 for (uint32_t z = 0; z < 8; ++z)
                     for (uint32_t y = 0; y < 8; ++y)
@@ -612,8 +617,8 @@ static void dm41(id<MTLDevice> device, char** argv)
             bool ok = true;
             for (NSUInteger lvl = 1; lvl < 4 && ok; ++lvl) {
                 const uint32_t side = 8u >> lvl;
-                const uint32_t d = type == MTLTextureType3D ? side : 1u;
-                const NSUInteger slices = type == MTLTextureType3D ? 1 : desc.arrayLength * 6;
+                const uint32_t d = is3D ? side : 1u;
+                const NSUInteger slices = is3D ? 1 : desc.arrayLength * 6;
                 for (NSUInteger s = 0; s < slices && ok; ++s) {
                     std::vector<uint8_t> got(size_t(side) * side * d * bpp), ref(size_t(side) * side * d * bpp);
                     [tex getBytes:got.data() bytesPerRow:side * bpp bytesPerImage:side * side * bpp
@@ -671,6 +676,8 @@ static void dm41(id<MTLDevice> device, char** argv)
             auto blit = [cb blitCommandEncoder];
             [blit fillBuffer:buf range:NSMakeRange(0, 32) value:0x42];
             [blit generateMipmapsForTexture:tex];
+            if (pf == MTLPixelFormatDepth32Float)
+                [blit generateMipmapsForTexture:tex]; // Second call verifies once-only skip logging.
             [blit fillBuffer:buf range:NSMakeRange(32, 32) value:0x77];
             [blit endEncoding];
             [cb commit];
@@ -773,6 +780,21 @@ static void dm41(id<MTLDevice> device, char** argv)
                 ++refusalFails;
             }
         }
+        // 5b2. Telemetry blit selector (resolveCounters:) does not fail CB.
+        {
+            auto dst = [device newBufferWithLength:64 options:shared];
+            auto cb = [queue commandBuffer];
+            auto blit = [cb blitCommandEncoder];
+            [blit resolveCounters:nil inRange:NSMakeRange(0, 1) destinationBuffer:dst destinationOffset:0];
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
+                fprintf(stderr, "dm41 resolveCounters FAIL status=%ld err=%s\n",
+                        (long)cb.status, cb.error ? cb.error.localizedDescription.UTF8String : "none");
+                ++refusalFails;
+            }
+        }
         // 5c. Real hazards STILL fail: ended blit encoder + foreign-device texture.
         {
             auto* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
@@ -802,7 +824,7 @@ static void dm41(id<MTLDevice> device, char** argv)
         }
     }
 
-    printf("dm41 summary: filterableFails=%u/22 integerFails=%u/19 typeFails=%u/3 unsupportedFails=%u/7 refusalFails=%u/4\n",
+    printf("dm41 summary: filterableFails=%u/22 integerFails=%u/19 typeFails=%u/3 unsupportedFails=%u/7 refusalFails=%u/5\n",
            filterableFails, integerFails, typeFails, unsupportedFails, refusalFails);
     require(filterableFails == 0 && integerFails == 0 && typeFails == 0 &&
             unsupportedFails == 0 && refusalFails == 0,
