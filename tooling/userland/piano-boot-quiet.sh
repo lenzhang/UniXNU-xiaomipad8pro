@@ -35,6 +35,7 @@ R=${PIANO_USERLAND_ROOT:-}
 STATE=$R/private/var/db/piano-userland/boot-quiet
 RECEIPT=$STATE/receipt.tsv
 R1_RECEIPT=$STATE/r1-restore.tsv
+R2_RECEIPT=$STATE/r2-restore.tsv
 POWERNAP_ORIG=$STATE/powernap.orig
 LOCK=$STATE/policy.lock
 POLICY_VER=bootquiet1
@@ -62,8 +63,10 @@ NOTIFY_DIR=''
 # com.apple.WindowManager.plist), com.apple.usernoted and com.apple.chronod (owner
 # policy keeps chronod and weatherd on in any case). Genuinely noisy/broken/useless jobs stay put:
 # passd (piano-passd-policy), mobileactivationd (bootout), siriappintentsd, suggestd,
-# duetexpertd, PerfPowerServices (k27-deny-exec + the desktop images' LOOPS),
+# PerfPowerServices (k27-deny-exec + the desktop images' LOOPS),
 # xprotectd's respawn loop (the images' LOOPS), fairplayd, mediaanalysisd (buckets).
+# com.apple.duetexpertd left GUI_BLOAT on 2026-12-18 (R2_GUI): it hosts
+# com.apple.proactive.appDirectory for Siri AI's Apps (Launchpad) grid.
 # The Spotlight indexers (com.apple.metadata.mds, .index, .scan) are likewise never
 # disabled here; piano-spotlight-index clears the VM-era seed's disable of them.
 # ---------------------------------------------------------------------------
@@ -122,8 +125,11 @@ com.apple.parsec-fbf
 # dies in WidgetKit/ControlAction.swift:70 at every login. retire_stale() gives an
 # installed system its recorded state back.
 # com.apple.speech.speechdatainstallerd left this list on 2026-12-09 (R1_GUI): a weekly one-shot.
+# com.apple.duetexpertd left this list on 2026-12-18 (R2_GUI): it is an adaptive on-demand
+# MachService agent hosting com.apple.proactive.appDirectory (ATXAppDirectoryClient), without
+# which Siri AI.app's Apps / Launchpad grid (SpotlightUIShared.AppZKWQuery, shouldUseDefault=NO)
+# fails XPC lookup with NSCocoaErrorDomain 4099 and renders 0 categories and 0 app icons.
 GUI_BLOAT='
-com.apple.duetexpertd
 com.apple.amsengagementd
 com.apple.tipsd
 com.apple.newsd
@@ -177,6 +183,16 @@ com.apple.pluginkit.pkreporter
 com.apple.appleseed.seedusaged
 com.apple.loginwindow.LWWeeklyMessageTracer
 com.apple.speech.speechdatainstallerd
+'
+
+# Restore batch R2 (2026-12-18): com.apple.duetexpertd left GUI_BLOAT because it hosts
+# com.apple.proactive.appDirectory for Siri AI's Apps (Launchpad) grid. Like R1, an existing
+# disabled override (whether recorded by an earlier boot-quiet run or inherited from the VM-era
+# seed's disabled.plist) is ours and is enabled once in r2-restore.tsv; unlike the R1 calendar
+# jobs, if gui/<uid> is already live and the agent is not loaded, it is also bootstrapped at once
+# so com.apple.proactive.appDirectory answers immediately without a logout or reboot.
+R2_GUI='
+com.apple.duetexpertd
 '
 
 say() {
@@ -378,6 +394,7 @@ do_dry_run() {
     done < "$RECEIPT"
   fi
   printf '  R1     one-time enable: %s of 8 label(s) still to look at (launchctl enable only; no bootstrap)\n' "$(r1_open)"
+  printf '  R2     one-time enable: %s of 1 label(s) still to look at (launchctl enable + live gui bootstrap)\n' "$(r2_open)"
   pn=$(read_ac_powernap)
   printf '  PMSET AC powernap=%s -> 0\n' "$pn"
   say "DRY-RUN complete (zero changes made)"
@@ -398,11 +415,16 @@ do_apply() {
 
   domain_present "$GUI_DOMAIN" && gui_up=1
 
-  # The one-time enable of the R1 labels comes first: each is looked at once, then never again.
+  # The one-time enable of the R1/R2 labels comes first: each is looked at once, then never again.
   reenable_r1 || { say "FAIL cannot write $R1_RECEIPT"; exit 1; }
   errs=$((errs + R1_ERRS))
   pending=$((pending + R1_WAIT))
   [ "$R1_GIVEN" -gt 0 ] && fe_note="$fe_note r1=$R1_GIVEN"
+
+  reenable_r2 || { say "FAIL cannot write $R2_RECEIPT"; exit 1; }
+  errs=$((errs + R2_ERRS))
+  pending=$((pending + R2_WAIT))
+  [ "$R2_GIVEN" -gt 0 ] && fe_note="$fe_note r2=$R2_GIVEN"
 
   retire_stale || { say "FAIL cannot rewrite the receipt for retired labels"; exit 1; }
   errs=$((errs + RETIRE_ERRS))
@@ -546,7 +568,7 @@ do_boot() {
 # --status
 # ---------------------------------------------------------------------------
 do_status() {
-  local dom label cur ld ok=0 drift=0 pending=0 pn last='' r1_wait
+  local dom label cur ld ok=0 drift=0 pending=0 pn last='' r1_wait r2_wait
   if [ ! -f "$RECEIPT" ]; then
     say "NOT_APPLIED no receipt at $RECEIPT"
     exit 1
@@ -573,6 +595,8 @@ do_status() {
   done < "$RECEIPT"
   r1_wait=$(r1_open)
   [ "$r1_wait" -eq 0 ] || say "R1 pending: the one-time enable of $r1_wait label(s) waits for the next apply or login pass"
+  r2_wait=$(r2_open)
+  [ "$r2_wait" -eq 0 ] || say "R2 pending: the one-time enable of $r2_wait label(s) waits for the next apply or login pass"
   pn=$(read_ac_powernap)
   if [ -f "$POWERNAP_ORIG" ] && [ "$pn" != 0 ]; then
     say "DRIFT AC powernap=$pn (expected 0)"
@@ -587,7 +611,7 @@ do_status() {
     say "FAIL last policy run failed; inspect $STATE/status"
     exit 1
   fi
-  if [ "$pending" -gt 0 ] || [ "$r1_wait" -gt 0 ] || [ "$last" = PENDING ]; then
+  if [ "$pending" -gt 0 ] || [ "$r1_wait" -gt 0 ] || [ "$r2_wait" -gt 0 ] || [ "$last" = PENDING ]; then
     say "PENDING ok=$ok ac_powernap=$pn (GUI policy waiting for login or apply)"
     exit 0
   fi
@@ -665,7 +689,7 @@ retire_stale() {
       printf '%s\t%s\t%s\n' "$dom" "$label" "$orig" >> "$RECEIPT.keep" || return 1
       continue
     fi
-    if r1_is_open "$dom" "$label"; then
+    if r1_is_open "$dom" "$label" || r2_is_open "$dom" "$label"; then
       printf '%s\t%s\t%s\n' "$dom" "$label" "$orig" >> "$RECEIPT.keep" || return 1
       continue
     fi
@@ -775,6 +799,94 @@ reenable_r1() {
     printf '%s\t%s\t%s\n' "$dom" "$label" "$cur" >> "$R1_RECEIPT.keep"
   done < "$R1_RECEIPT"
   mv -f "$R1_RECEIPT.keep" "$R1_RECEIPT"
+}
+
+r2_has() {
+  [ -f "$R2_RECEIPT" ] && awk -v d="$1" -v l="$2" '$1 == d && $2 == l { f=1; exit 0 } END { exit !f }' "$R2_RECEIPT"
+}
+
+r2_is_open() {
+  [ -f "$R2_RECEIPT" ] && awk -v d="$1" -v l="$2" '$1 == d && $2 == l && $3 == "" { f=1; exit 0 } END { exit !f }' "$R2_RECEIPT"
+}
+
+r2_open() {
+  local n=0 dom label state
+  if [ -f "$R2_RECEIPT" ]; then
+    while IFS='	' read -r dom label state; do
+      [ -n "$dom" ] && [ -z "$state" ] && n=$((n + 1))
+    done < "$R2_RECEIPT"
+  else
+    for label in $R2_GUI; do n=$((n + 1)); done
+  fi
+  printf '%s\n' "$n"
+}
+
+R2_GIVEN=0
+R2_WAIT=0
+R2_ERRS=0
+reenable_r2() {
+  local dom label state eff cur after plist
+  R2_GIVEN=0; R2_WAIT=0; R2_ERRS=0
+  : > "$R2_RECEIPT.new" || return 1
+  [ ! -f "$R2_RECEIPT" ] || cat "$R2_RECEIPT" >> "$R2_RECEIPT.new"
+  for label in $R2_GUI; do
+    r2_has "$GUI_DOMAIN" "$label" && continue
+    printf '%s\t%s\t\n' "$GUI_DOMAIN" "$label" >> "$R2_RECEIPT.new" || return 1
+  done
+  mv -f "$R2_RECEIPT.new" "$R2_RECEIPT" || return 1
+  : > "$R2_RECEIPT.keep" || return 1
+  while IFS='	' read -r dom label state; do
+    [ -n "$dom" ] || continue
+    if [ -n "$state" ]; then
+      printf '%s\t%s\t%s\n' "$dom" "$label" "$state" >> "$R2_RECEIPT.keep"
+      continue
+    fi
+    eff=$dom
+    if [ "$dom" != system ] && ! domain_present "$dom"; then
+      eff=user/${dom#gui/}
+      if ! domain_present "$eff"; then
+        R2_WAIT=$((R2_WAIT + 1))
+        printf '%s\t%s\t\n' "$dom" "$label" >> "$R2_RECEIPT.keep"
+        continue
+      fi
+    fi
+    cur=$(read_override "$eff" "$label") || cur=err
+    case "$cur" in
+      false|default) ;;
+      true)
+        after=err
+        if launchctl enable "$eff/$label" >/dev/null 2>&1; then
+          after=$(read_override "$eff" "$label" 2>/dev/null) || after=err
+        fi
+        if [ "$after" != false ]; then
+          say "FAIL $eff/$label: the one-time enable did not take (got '$after')"
+          R2_ERRS=$((R2_ERRS + 1))
+          printf '%s\t%s\t\n' "$dom" "$label" >> "$R2_RECEIPT.keep"
+          continue
+        fi
+        plist=$(plist_path "$dom" "$label")
+        if [ "$eff" = "$dom" ] && [ -f "$plist" ] && ! job_loaded "$dom" "$label"; then
+          if ! launchctl bootstrap "$dom" "$plist" >/dev/null 2>&1; then
+            say "FAIL $dom/$label: bootstrap of $plist failed"
+            R2_ERRS=$((R2_ERRS + 1))
+            printf '%s\t%s\t\n' "$dom" "$label" >> "$R2_RECEIPT.keep"
+            continue
+          fi
+        fi
+        R2_GIVEN=$((R2_GIVEN + 1))
+        say "restored $eff/$label: disabled before; enabled again for Apps grid (com.apple.proactive.appDirectory)"
+        ;;
+      *)
+        say "FAIL $eff/$label: unrecognized override '$cur' (one-time enable)"
+        R2_ERRS=$((R2_ERRS + 1))
+        printf '%s\t%s\t\n' "$dom" "$label" >> "$R2_RECEIPT.keep"
+        continue
+        ;;
+    esac
+    receipt_drop "$dom" "$label"
+    printf '%s\t%s\t%s\n' "$dom" "$label" "$cur" >> "$R2_RECEIPT.keep"
+  done < "$R2_RECEIPT"
+  mv -f "$R2_RECEIPT.keep" "$R2_RECEIPT"
 }
 
 # ---------------------------------------------------------------------------

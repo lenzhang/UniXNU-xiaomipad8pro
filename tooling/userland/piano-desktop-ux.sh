@@ -19,8 +19,9 @@
 # bootstrap the exact plist path, so a label that differs from its file name (WindowManager) still resolves cleanly.
 #
 # All five are event-driven user-facing services with no idle timer of their own; the genuinely noisy or broken jobs
-# (passd, mobileactivationd, siriappintentsd, suggestd, duetexpertd, PerfPowerServices, xprotectd, fairplayd,
-# mediaanalysisd and the rest) stay exactly where the quiet policy has them (docs/userland.md, the boot quiet policy).
+# (passd, mobileactivationd, siriappintentsd, suggestd, PerfPowerServices, xprotectd, fairplayd,
+# mediaanalysisd and the rest) stay exactly where the quiet policy has them (docs/userland.md, the boot quiet policy;
+# com.apple.duetexpertd left GUI_BLOAT on 2026-12-18 because it hosts com.apple.proactive.appDirectory for Apps).
 # A job whose plist is missing is skipped with a log line, never an error: the label list is what a stock macOS 27.x
 # ships, and a system update that renames one must not fail the boot run.
 # Kill switch: the file /private/var/db/piano-userland/desktop-ux/off makes a run change nothing.
