@@ -11,6 +11,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <dlfcn.h>
+#include <objc/message.h>
 #include <objc/runtime.h>
 #include <cstdio>
 #include <stdexcept>
@@ -80,6 +81,35 @@ int main(int argc, char** argv)
             for (id<MTLDevice> listedDevice in MTLCopyAllDevices())
                 listed |= (listedDevice == device);
             require(listed, "MTLAddDevice did not list NAMDirectDevice in MTLCopyAllDevices()");
+
+            // Confirm supportsBinaryArchives returns YES (matching Apple devices) and
+            // loading a foreign/non-Direct archive fails cleanly with NSError (VectorKit path).
+            SEL supportsBinaryArchivesSel = sel_registerName("supportsBinaryArchives");
+            const BOOL supportsBinaryArchives =
+                ((BOOL (*)(id, SEL))objc_msgSend)(device, supportsBinaryArchivesSel);
+            require(supportsBinaryArchives == YES, "supportsBinaryArchives must return YES");
+
+            auto* emptyArchiveDesc = [MTLBinaryArchiveDescriptor new];
+            NSError* archiveErr = nil;
+            id<MTLBinaryArchive> emptyArchive = [device newBinaryArchiveWithDescriptor:emptyArchiveDesc
+                                                                                 error:&archiveErr];
+            require(emptyArchive != nil && archiveErr == nil,
+                    "newBinaryArchiveWithDescriptor: failed for empty archive");
+
+            NSString* foreignPath = [NSTemporaryDirectory()
+                stringByAppendingPathComponent:@"catalyst-foreign-archive.metallib"];
+            const char foreignHeader[] = "MTLB\x00\x00\x00\x00not-a-piano-direct-archive";
+            require([[NSData dataWithBytes:foreignHeader length:sizeof(foreignHeader)]
+                        writeToFile:foreignPath atomically:YES],
+                    "write foreign binary archive fixture");
+            auto* foreignDesc = [MTLBinaryArchiveDescriptor new];
+            foreignDesc.url = [NSURL fileURLWithPath:foreignPath];
+            NSError* foreignErr = nil;
+            id<MTLBinaryArchive> foreignArchive = [device newBinaryArchiveWithDescriptor:foreignDesc
+                                                                                   error:&foreignErr];
+            [[NSFileManager defaultManager] removeItemAtPath:foreignPath error:nil];
+            require(foreignArchive == nil && foreignErr != nil,
+                    "foreign binary archive must return nil with NSError");
 
             // Confirm the registered device can also submit a command buffer.
             id<MTLCommandQueue> queue = [device newCommandQueue];
