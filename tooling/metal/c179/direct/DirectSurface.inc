@@ -139,10 +139,12 @@ static DirectPlane planeSpan(IOSurfaceRef surface, NSUInteger plane, MTLTextureD
     const auto requested = format <= UINT32_MAX ? tex::metalKey(uint32_t(format)) : std::nullopt;
     const auto* requestedCaps = requested ? tex::caps(*requested) : nullptr;
     // Validate physical storage compatibility against the surface plane's
-    // projection (matching Apple's MTLIOAccelTexture bytes-per-element rule
-    // and DirectRenderC's copyClass check). Linear vs sRGB and channel swizzle
-    // variants sharing the same physical block/element size (e.g. BGRA8Unorm_sRGB
-    // on a 'BGRA' IOSurface) are valid; incompatible element sizes are refused.
+    // projection (matching Apple's _mtlValidateStrideTextureParameters and
+    // DirectRenderC's packed-video copyClass check). Packed YCbCr video planes
+    // (420v/420f/NV12/P010/P012) keep their exact copyClass; ordinary color
+    // surfaces (e.g. 'BGRA') allow width-scaled color format reinterpretations
+    // such as RGBA32Uint (format=123) at width/4, bounded strictly by pitch
+    // and plane allocation bytes.
     if (const auto projection = tex::planeProjection(code, uint32_t(plane), tex::Aspect::all)) {
         const bool depthFamily = projection->numeric == uint8_t(tex::Numeric::Depth) ||
                                  projection->numeric == uint8_t(tex::Numeric::Stencil);
@@ -150,12 +152,17 @@ static DirectPlane planeSpan(IOSurfaceRef surface, NSUInteger plane, MTLTextureD
             span.error = "unsupported Direct texture pixel format";
             return span;
         }
+        const auto& planeCaps = tex::requireCaps(projection->physical);
         if (depthFamily) {
             if (!(requestedCaps->aspects & (uint8_t(tex::AspectMask::depth) | uint8_t(tex::AspectMask::stencil)))) {
                 span.error = "Direct IOSurface format is incompatible with plane";
                 return span;
             }
-        } else if (requestedCaps->copyClass != tex::requireCaps(projection->physical).copyClass) {
+        } else if (requestedCaps->aspects != uint8_t(tex::AspectMask::color) ||
+                   ((requestedCaps->bw > 1 || requestedCaps->bh > 1) &&
+                    planeCaps.bw == 1 && planeCaps.bh == 1) ||
+                   (tex::plane_encoding(code, 0).valid_bits &&
+                    requestedCaps->copyClass != planeCaps.copyClass)) {
             span.error = "Direct IOSurface format is incompatible with plane";
             return span;
         }

@@ -62,12 +62,18 @@ void iosurfaceCases(id<MTLDevice> device, id<MTLLibrary> graphics)
             require([device newTextureWithDescriptor:tooWide iosurface:surf plane:0] == nil,
                     "dm92(a) oversized width on BGRA IOSurface must be refused");
 
-            // Incompatible copyClass (8-BPE RGBA16Float on 4-BPE BGRA) must still be refused.
+            // Row-bytes overflow (2048 * 8 = 16384 > bpr 8192) must be refused,
+            // while width-scaled 1024x768 RGBA16Float (1024 * 8 = 8192 <= bpr) fits.
             auto* badFmt = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
-                                                                             width:1024 height:768 mipmapped:NO];
+                                                                             width:2048 height:1538 mipmapped:NO];
             badFmt.storageMode = MTLStorageModeShared;
             require([device newTextureWithDescriptor:badFmt iosurface:surf plane:0] == nil,
-                    "dm92(a) incompatible 8-BPE format on 4-BPE BGRA IOSurface must be refused");
+                    "dm92(a) 8-BPE format whose row bytes exceed bpr must be refused");
+            auto* scaledFmt = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                width:1024 height:768 mipmapped:NO];
+            scaledFmt.storageMode = MTLStorageModeShared;
+            require([device newTextureWithDescriptor:scaledFmt iosurface:surf plane:0] != nil,
+                    "dm92(a) width-scaled 1024x768 RGBA16Float fitting bpr=8192 must succeed");
         }
         CFRelease(surf);
     }
