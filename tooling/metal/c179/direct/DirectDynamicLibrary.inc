@@ -50,9 +50,41 @@ static NSData* directCompileLibrary(id<MTLDevice> device, NSString* source, MTLC
             return nil;
         }
         arguments = [arguments stringByAppendingFormat:@" -dynamiclib -install_name %@", compileArgument(options.installName)];
+        const SEL visibilitySel = sel_registerName("compileSymbolVisibility");
+        if ([options respondsToSelector:visibilitySel] &&
+            ((NSInteger (*)(id, SEL))objc_msgSend)(options, visibilitySel) == 1)
+            arguments = [arguments stringByAppendingString:@" -fvisibility hidden"];
     }
     if (options.allowReferencingUndefinedSymbols)
         arguments = [arguments stringByAppendingString:@" -Wl,-undefined,suppress"];
+    const SEL maxThreadsSel = sel_registerName("maxTotalThreadsPerThreadgroup");
+    if ([options respondsToSelector:maxThreadsSel]) {
+        const NSUInteger maxThreads = ((NSUInteger (*)(id, SEL))objc_msgSend)(options, maxThreadsSel);
+        if (maxThreads > 0)
+            arguments = [arguments stringByAppendingFormat:@" -fmax-total-threads-per-threadgroup=%lu",
+                         (unsigned long)maxThreads];
+    }
+    const SEL requiredThreadsSel = sel_registerName("requiredThreadsPerThreadgroup");
+    if ([options respondsToSelector:requiredThreadsSel]) {
+        const MTLSize required = ((MTLSize (*)(id, SEL))objc_msgSend)(options, requiredThreadsSel);
+        if (required.width && required.height && required.depth)
+            arguments = [arguments stringByAppendingFormat:@" -frequired-threads-per-threadgroup=%lu,%lu,%lu",
+                         (unsigned long)required.width, (unsigned long)required.height, (unsigned long)required.depth];
+    }
+    const SEL fbReadSel = sel_registerName("framebufferReadEnabled");
+    if ([options respondsToSelector:fbReadSel] &&
+        ((BOOL (*)(id, SEL))objc_msgSend)(options, fbReadSel))
+        arguments = [arguments stringByAppendingString:@" -fframebuffer-fetch"];
+    const SEL loggingSel = sel_registerName("enableLogging");
+    if ([options respondsToSelector:loggingSel] &&
+        ((BOOL (*)(id, SEL))objc_msgSend)(options, loggingSel))
+        arguments = [arguments stringByAppendingString:@" -fmetal-enable-logging"];
+    const SEL additionalSel = sel_registerName("additionalCompilerArguments");
+    if ([options respondsToSelector:additionalSel]) {
+        NSString* additional = ((NSString* (*)(id, SEL))objc_msgSend)(options, additionalSel);
+        if ([additional isKindOfClass:NSString.class] && additional.length)
+            arguments = [arguments stringByAppendingFormat:@" %@", additional];
+    }
 
     // The source compiler's linker takes file paths. Give it private, unique
     // temporary names. The resulting dependency uses each embedded install name.
