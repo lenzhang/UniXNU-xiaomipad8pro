@@ -116,6 +116,7 @@ patches=(
   "$here/air/0046-gl-frontend-abi-tests-installed.patch"
   "$here/air/0047-gl-frontend-abi-module-merged-lists-installed.patch"
   "$lineage/final15-system-options-translator.patch"
+  "$here/air/0064-translator-reflection-sizeless-pointee.patch"
   # S47 01-fix-lineage-test-hunks-1216: 0010's test companion. The fork recipe git-am's 0010 and
   # 0011 together; the Direct line carried only the behaviour patch, leaving the two canon tests
   # expecting the typed FunctionConstantIndex error the `continue` replaced.

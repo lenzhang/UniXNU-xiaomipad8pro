@@ -1,0 +1,358 @@
+Subject: [PATCH] reflection: derive sizeless opaque pointees and unlinked stage isUsed parity
+
+Metal omits air.arg_type_size and air.arg_type_align_size for any incomplete or
+void pointee (such as VFX's BreakthroughData / VirtualEnvProbeTextures pointers
+in entityArgumentBuffer and sceneArgumentBuffer, void*, or 27.2+ sizeless
+metal::rasterization_rate_map_data), answering DataType::None with dataSize 0
+and natural alignment 0 (clamped to 4 in constant address space, including
+argument-buffer pointer members).
+
+Metal also derives a specialized stage function's argument isUsed flags and
+standalone properties before linking external [[visible]] functions or dynamic
+libraries, so arguments passed to live external visible calls remain isUsed=true
+even when the linked callee's body ignores the parameter, while dead
+constant-gated branches and unused internal-callee parameters become isUsed=false.
+---
+diff --git a/crates/metal2vulkan-air/src/canon/mod.rs b/crates/metal2vulkan-air/src/canon/mod.rs
+index a9af252..2257c17 100644
+--- a/crates/metal2vulkan-air/src/canon/mod.rs
++++ b/crates/metal2vulkan-air/src/canon/mod.rs
+@@ -425,6 +425,39 @@ pub fn specialize_dynamic_with_fallbacks(
+     fallbacks: &BTreeMap<u32, ConstValue>,
+     (linked, dynamic): (&[LinkedModule], &DynamicLinks),
+     m: &mut Meter,
++) -> Result<Entry, Error> {
++    specialize_impl(module, abi, req, fallbacks, (linked, dynamic), false, m)
++}
++
++/// Specialize a single module's function constants and internal callees without resolving external
++/// visible functions, visible-function tables, or dynamic-library imports (used for reflection and
++/// standalone function properties, where Metal compiles the stage module before pipeline linking).
++pub fn specialize_unlinked_with_fallbacks(
++    module: Module,
++    abi: &AirAbi,
++    req: &SpecRequest,
++    fallbacks: &BTreeMap<u32, ConstValue>,
++    m: &mut Meter,
++) -> Result<Entry, Error> {
++    specialize_impl(
++        module,
++        abi,
++        req,
++        fallbacks,
++        (&[], &DynamicLinks::default()),
++        true,
++        m,
++    )
++}
++
++fn specialize_impl(
++    module: Module,
++    abi: &AirAbi,
++    req: &SpecRequest,
++    fallbacks: &BTreeMap<u32, ConstValue>,
++    (linked, dynamic): (&[LinkedModule], &DynamicLinks),
++    allow_unlinked: bool,
++    m: &mut Meter,
+ ) -> Result<Entry, Error> {
+     // A linkage signature describes how a closed module was produced: a stitched module defines
+     // every stitched function, and a linked-constants module was specialized with the constants it
+@@ -447,7 +480,11 @@ pub fn specialize_dynamic_with_fallbacks(
+     // that can call through a visible-function table, one it takes or one an argument buffer it
+     // takes holds, imports what a table can hold. Each dynamic-library import a library exports is
+     // resolved to the library's definition.
+-    let tables = table_params(ep);
++    let tables = if allow_unlinked {
++        Vec::new()
++    } else {
++        table_params(ep)
++    };
+     let intersection_candidates = linked
+         .iter()
+         .any(|l| l.code.is_err() && l.functions.iter().any(|f| f.handle.is_some()));
+@@ -455,7 +492,7 @@ pub fn specialize_dynamic_with_fallbacks(
+         module.into_parts(),
+         abi,
+         (linked, dynamic),
+-        abi.reaches_function_tables(ep),
++        !allow_unlinked && abi.reaches_function_tables(ep),
+         m,
+     )?;
+     fc::bind(
+@@ -634,7 +671,15 @@ pub fn specialize_dynamic_with_fallbacks(
+         body = solved;
+     }
+     matmul2d::refuse_left(&body, &parts, &ep.stage, &name, m)?;
+-    post_check(&body, &parts, &stubs, &name, &control_points(ep), m)?;
++    post_check(
++        &body,
++        &parts,
++        &stubs,
++        &name,
++        &control_points(ep),
++        allow_unlinked,
++        m,
++    )?;
+     // A branch's short arms that Metal's backend speculates, where a group operation in them
+     // answers over the lanes of the branch's block.
+     let (body, unmeasured_speculation) = {
+@@ -1313,9 +1358,10 @@ fn post_check(
+     stubs: &Stubs,
+     name: &DiagName,
+     control_points: &[(u32, FuncId)],
++    allow_unlinked: bool,
+     m: &mut Meter,
+ ) -> Result<(), Error> {
+-    if stubs.imports_variables() {
++    if !allow_unlinked && stubs.imports_variables() {
+         rewrite::scoped(m, |m, held| declared_imports(body, parts, stubs, m, held))?;
+     }
+     for (b, block) in body.blocks.iter() {
+@@ -1402,12 +1448,19 @@ fn post_check(
+                                     );
+                                     return Err(InputError::new(kind, at).into());
+                                 }
++                                _ if allow_unlinked
++                                    && (matches!(stubs.get(f), Some(Stub::Missing(_)))
++                                        || stubs.get(f).is_none()) =>
++                                {
++                                    continue;
++                                }
+                                 _ => undefined(f)?,
+                             }
+                         }
+                         None => match parts.consts.inline_asm(callee) {
+                             Some(asm) => Unsupported::not_implemented(Feature::InlineAsm)
+                                 .naming(DiagName::new(asm.spelling())),
++                            None if allow_unlinked => continue,
+                             None => Unsupported::not_implemented(Feature::DynamicCall),
+                         },
+                     }
+@@ -1426,6 +1479,12 @@ fn post_check(
+                         }
+                         Unsupported::not_implemented(Feature::Tessellation).naming(diag(symbol(f)))
+                     }
++                    _ if allow_unlinked
++                        && (matches!(stubs.get(f), Some(Stub::Missing(_)))
++                            || stubs.get(f).is_none()) =>
++                    {
++                        continue;
++                    }
+                     _ => undefined(f)?,
+                 },
+                 Callee::UnknownIntrinsic(f) => {
+diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
+index eb48135..59721b8 100644
+--- a/crates/metal2vulkan/src/pipeline/compile.rs
++++ b/crates/metal2vulkan/src/pipeline/compile.rs
+@@ -484,6 +484,58 @@ fn specialize_request(
+     )?)
+ }
+ 
++/// Specialize `decoded` for `req` without linking external visible functions or dynamic libraries.
++fn specialize_unlinked_request(
++    decoded: air::Decoded,
++    req: &SpecRequest,
++    r: &Request<'_>,
++    m: &mut Meter,
++) -> Result<air::Entry, Error> {
++    let fallbacks = r
++        .consts
++        .fallbacks_by_index
++        .iter()
++        .map(|(&index, value)| {
++            (
++                index,
++                ConstValue {
++                    ty: value.ty,
++                    bytes: value.bytes.clone(),
++                },
++            )
++        })
++        .collect();
++    Ok(air::canon::specialize_unlinked_with_fallbacks(
++        decoded.module,
++        &decoded.abi,
++        req,
++        &fallbacks,
++        m,
++    )?)
++}
++
++/// Pre-linking read set for reflection of a module that declares function constants.
++fn unspecialized_reads(
++    decoded: &air::Decoded,
++    req: &SpecRequest,
++    r: &Request<'_>,
++) -> reflection::UnspecializedReads {
++    if !reflection::specialization_decides_reads(&decoded.abi) {
++        return reflection::UnspecializedReads::default();
++    }
++    let Ok(ep) = air::canon::select(&decoded.module, &decoded.abi, &req.entry) else {
++        return reflection::UnspecializedReads::default();
++    };
++    let mut before = reflection::UnspecializedReads::of(&decoded.module, &decoded.abi, ep);
++    if !r.linked.is_empty() || !r.dynamic.libraries.is_empty() {
++        let mut sub_meter = Meter::new(&crate::Budget::standard());
++        if let Ok(unlinked) = specialize_unlinked_request(decoded.clone(), req, r, &mut sub_meter) {
++            before.record_unlinked_reads(&unlinked);
++        }
++    }
++    before
++}
++
+ /// Run `f` under `catch_unwind`: a panic is `Internal(Panic)`.
+ pub fn guarded<T>(f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+     match catch_unwind(AssertUnwindSafe(f)) {
+@@ -606,7 +658,7 @@ pub(crate) fn argument_buffer_layout(
+                 match decoded_layout {
+                     EntryLayout::Done(layout) => Ok(layout),
+                     EntryLayout::Specialize => {
+-                        let spec = specialize_request(decoded, &req, r, m)?;
++                        let spec = specialize_unlinked_request(decoded, &req, r, m)?;
+                         match argument_buffer::entry_layout(
+                             &spec.ep.params,
+                             &spec.structs,
+@@ -669,7 +721,7 @@ pub(crate) fn stage_reflection(
+                         attributes: reflection::read_attributes(ep)?,
+                     });
+                 }
+-                let before = reflection::UnspecializedReads::of(&decoded.module, &decoded.abi, ep);
++                let before = unspecialized_reads(&decoded, &req, r);
+                 let spec = specialize_request(decoded, &req, r, m)?;
+                 let read = reflection::specialized_reads(&spec, &before)?;
+                 Ok(reflection::StageReflection {
+@@ -717,7 +769,7 @@ pub(crate) fn stage_slot_writes(
+                 {
+                     return Ok(reflection::entry_slot_writes(ep));
+                 }
+-                let before = reflection::UnspecializedReads::of(&decoded.module, &decoded.abi, ep);
++                let before = unspecialized_reads(&decoded, &req, r);
+                 let spec = specialize_request(decoded, &req, r, m)?;
+                 match reflection::specialized_reads(&spec, &before) {
+                     Ok(read) => Ok(reflection::entry_slot_writes(&read)),
+@@ -770,7 +822,7 @@ pub(crate) fn stage_uses_direct_arguments(
+                 {
+                     return Ok(direct(ep));
+                 }
+-                let before = reflection::UnspecializedReads::of(&decoded.module, &decoded.abi, ep);
++                let before = unspecialized_reads(&decoded, &req, r);
+                 let spec = specialize_request(decoded, &req, r, m)?;
+                 let read = reflection::specialized_reads(&spec, &before)?;
+                 Ok(direct(&read))
+@@ -1220,7 +1272,7 @@ pub(crate) fn specialized_properties(
+                     return reflection::entry_properties(ep);
+                 }
+                 let before = reflection::UnspecializedReads::of(&decoded.module, &decoded.abi, ep);
+-                let spec = specialize_request(decoded, &req, r, m)?;
++                let spec = specialize_unlinked_request(decoded, &req, r, m)?;
+                 reflection::entry_properties(&reflection::specialized_reads(&spec, &before)?)
+             },
+         )
+@@ -2418,12 +2470,7 @@ fn specialize_one(r: &Request<'_>, m: &mut Meter) -> Result<Specialized, Error>
+     req.call_stack_depth = r.inputs.call_stack_depth();
+     // Only a module that declares function constants needs them; specialization selects the
+     // entry the same way.
+-    let before = if reflection::specialization_decides_reads(&decoded.abi) {
+-        let ep = air::canon::select(&decoded.module, &decoded.abi, &req.entry)?;
+-        reflection::UnspecializedReads::of(&decoded.module, &decoded.abi, ep)
+-    } else {
+-        reflection::UnspecializedReads::default()
+-    };
++    let before = unspecialized_reads(&decoded, &req, r);
+     let spec = specialize_request(decoded, &req, r, m)?;
+     Ok(Specialized {
+         air_hash: r.air_hash,
+diff --git a/crates/metal2vulkan/src/reflection/derive.rs b/crates/metal2vulkan/src/reflection/derive.rs
+index 54627d5..2d5ecfd 100644
+--- a/crates/metal2vulkan/src/reflection/derive.rs
++++ b/crates/metal2vulkan/src/reflection/derive.rs
+@@ -23,13 +23,13 @@ use crate::metal::{BindingAccess, BindingType, DataType};
+ /// own alignment is (the measurement is stated where it is applied, in `buffer`).
+ const CONSTANT_ALIGNMENT: u64 = 4;
+ 
+-/// The one opaque pointee for which Metal answers a binding when AIR omits both layout fields.
+-fn is_sizeless_rate_map(ty: &ArgTypeInfo) -> bool {
+-    ty.size.is_none()
+-        && ty.align.is_none()
+-        && ty.name
+-            .as_ref()
+-            .is_some_and(|name| name.to_string() == "metal::rasterization_rate_map_data")
++/// An opaque or incomplete pointee (`void`, a forward-declared struct such as VFX's
++/// `BreakthroughData` or `VirtualEnvProbeTextures`, or 27.2+ `metal::rasterization_rate_map_data`)
++/// for which AIR omits both `air.arg_type_size` and `air.arg_type_align_size`: Metal answers
++/// `DataType::None` with size 0 and natural alignment 0 (clamped to `CONSTANT_ALIGNMENT` in the
++/// `constant` address space).
++fn is_sizeless_pointee(ty: &ArgTypeInfo) -> bool {
++    ty.size.is_none() && ty.align.is_none() && ty.name.is_some()
+ }
+ 
+ /// Whose answer a reflection gives. They differ in one measured respect: an argument buffer's
+@@ -120,6 +120,7 @@ pub(crate) fn specialization_decides_reads(abi: &AirAbi) -> bool {
+ #[derive(Clone, Debug, Default)]
+ pub(crate) struct UnspecializedReads {
+     read: BTreeSet<u32>,
++    unlinked_read: BTreeSet<u32>,
+     control_points: Vec<ParamBinding>,
+ }
+ 
+@@ -142,9 +143,17 @@ impl UnspecializedReads {
+             .collect();
+         UnspecializedReads {
+             read: args_read(module, ep.func),
++            unlinked_read: BTreeSet::new(),
+             control_points,
+         }
+     }
++
++    /// Record the arguments still read by the stage module's own specialized code before external
++    /// linked functions or dynamic libraries are inlined: Metal derives `isUsed` from the
++    /// specialized stage function prior to pipeline linking.
++    pub(crate) fn record_unlinked_reads(&mut self, spec: &crate::air::Entry) {
++        self.unlinked_read = args_read(&spec.module, spec.func);
++    }
+ }
+ 
+ /// The parameters (by index) that the instructions of function `func`'s body in `module` name.
+@@ -180,7 +189,8 @@ pub(crate) fn specialized_reads(
+     if !spec.function_constants {
+         return Ok(ep);
+     }
+-    let read = args_read(&spec.module, spec.func);
++    let mut read = args_read(&spec.module, spec.func);
++    read.extend(before.unlinked_read.iter().copied());
+     for p in ep
+         .params
+         .iter_mut()
+@@ -291,8 +301,7 @@ impl Cx<'_> {
+     fn size_align(&self, param: u32, ty: &ArgTypeInfo) -> Result<(u64, u64), Error> {
+         match (ty.size, ty.align) {
+             (Some(size), Some(align)) => Ok((u64::from(size), u64::from(align))),
+-            // Metal 27.2 answers size 0 and alignment 4 for this exact size-less argument.
+-            (None, None) if is_sizeless_rate_map(ty) => Ok((0, CONSTANT_ALIGNMENT)),
++            (None, None) if is_sizeless_pointee(ty) => Ok((0, 0)),
+             _ => Err(self.gap(Some(param), ty.name.as_ref())),
+         }
+     }
+@@ -490,7 +499,7 @@ impl Cx<'_> {
+             )),
+             None => {
+                 let name = self.type_name(arg, ty)?;
+-                let dt = if is_sizeless_rate_map(ty) {
++                let dt = if is_sizeless_pointee(ty) {
+                     // Unlike the sized Weather shape's opaque Struct, Metal answers None here.
+                     DataType::None
+                 } else {
+@@ -605,7 +614,11 @@ impl Cx<'_> {
+                     ParamRole::Sampler { .. } => (DataType::Sampler, TypeDetail::Plain),
+                     ParamRole::Buffer(b) | ParamRole::ArgumentBuffer(b) => {
+                         let nested = matches!(ia.role, ParamRole::ArgumentBuffer(_));
+-                        let (size, align) = self.size_align(arg, &ia.ty)?;
++                        let (size, natural) = self.size_align(arg, &ia.ty)?;
++                        let align = match b.space {
++                            AddrSpace::Constant => natural.max(CONSTANT_ALIGNMENT),
++                            _ => natural,
++                        };
+                         let (pointee, detail) = self.pointee(arg, &ia.ty, b.layout, nested)?;
+                         let pointer = PointerType::new(
+                             pointee,
