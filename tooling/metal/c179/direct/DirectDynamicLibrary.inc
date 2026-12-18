@@ -12,6 +12,32 @@
 }
 @end
 
+// The source compiler fragment (DirectSourceCompiler.inc) is cut from the unpatched adapter, before the frontend
+// series runs, so its compileArguments is the adapter's: it forwards none of a caller's
+// MTLCompileOptions.additionalCompilerArguments, which frontend 0009 added for the Turnip device. The Direct device
+// forwards them itself.
+//
+// Core Image compiles CIKL at run time through -[CIKernelLibrary initWithSource:error:]: the Metal source is its
+// __TEXT,__runtimeheader text followed by the converted kernel, and the options carry
+// "-w -D_BUILDING_CORE_IMAGE_LIB_ -D__BUILDING_RUNTIME_COMPILE_HEADER__" in additionalCompilerArguments. That
+// header ends in `#include "CIKernelMetalLib.h"` under `#ifndef __BUILDING_RUNTIME_COMPILE_HEADER__`. Without the
+// define the compiler stops at that include, +[CIKernel kernelsWithString:] answers the empty array it allocated,
+// and a client reading element 0 raises NSRangeException (Photo Booth 13.1 -[PBEffectFishEye init], pad1,
+// 2026-12-19). The value is already-tokenized compiler syntax, not one quoted argument.
+static NSString* directCallerCompileArguments(MTLCompileOptions* options)
+{
+    SEL selector = sel_registerName("additionalCompilerArguments");
+    if (![options respondsToSelector:selector])
+        return nil;
+    id extra = ((id (*)(id, SEL))objc_msgSend)(options, selector);
+    if (![extra isKindOfClass:NSString.class] || ![extra length])
+        return nil;
+    static std::atomic_flag noted = ATOMIC_FLAG_INIT;
+    if (!noted.test_and_set(std::memory_order_relaxed))
+        os_log(OS_LOG_DEFAULT, "native-metal: direct compiler-extra-args-v1 forwarded");
+    return extra;
+}
+
 static NAMDirectDynamicLibrary* directDynamicLibrary(id<MTLDevice> device, NSData* bytes,
                                                       DirectAirLibrary parsed, NSError** error)
 {
@@ -43,7 +69,11 @@ static void directAppendLibraries(std::vector<native::LinkedAirFunction>& links,
 
 static NSData* directCompileLibrary(id<MTLDevice> device, NSString* source, MTLCompileOptions* options, NSError** error)
 {
+    // A caller's additional compiler arguments follow the device's own, so the caller's choice wins.
     NSString* arguments = compileArguments(options);
+    NSString* callerArguments = directCallerCompileArguments(options);
+    if (callerArguments.length)
+        arguments = [arguments stringByAppendingFormat:@" %@", callerArguments];
     if (options.libraryType == MTLLibraryTypeDynamic) {
         if (!options.installName.length) {
             if (error) *error = directError(@"A dynamic Metal library needs an install name", MTLLibraryErrorDomain);

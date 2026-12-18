@@ -1853,6 +1853,115 @@ static void testPureDirectPaths(NSData *vectorAddAir)
     std::cout << "PASS pure Direct device accounting checks (all creation/selector/CB/present/open paths)\n";
 }
 
+// Core Image compiles CIKL at run time: -[CIKernelLibrary initWithSource:error:] hands the device its
+// __TEXT,__runtimeheader text followed by the converted kernel, and passes
+// "-w -D_BUILDING_CORE_IMAGE_LIB_ -D__BUILDING_RUNTIME_COMPILE_HEADER__" only through the
+// MTLCompileOptions.additionalCompilerArguments SPI. The header ends with
+//   #ifndef __BUILDING_RUNTIME_COMPILE_HEADER__
+//   #include "CIKernelMetalLib.h"
+//   #include "CIKernelMetalLibPrivate.h"
+//   #endif
+// so the caller's define is what carries the compile past that include. Without it
+// +[CIKernel kernelsWithString:] returns the empty array it allocated, and a client that reads
+// element 0 raises NSRangeException (Photo Booth 13.1 -[PBEffectFishEye init], pad1, 2026-12-19).
+static MTLCompileOptions *coreImageCompileOptions(NSString *extra)
+{
+    auto *options = [MTLCompileOptions new];
+    options.languageVersion = MTLLanguageVersion3_1;
+    SEL extraSelector = sel_registerName("setAdditionalCompilerArguments:");
+    require([options respondsToSelector:extraSelector],
+            "MTLCompileOptions no longer answers additionalCompilerArguments (SPI renamed?)");
+    if (extra)
+        ((void (*)(id, SEL, id))objc_msgSend)(options, extraSelector, extra);
+    return options;
+}
+
+static void testCallerCompileOptions()
+{
+    reset_failure_accounting_for_tests();
+    gLogCapture.clear(500'000'000'000ULL);
+    set_failure_test_hooks(&testClockNowNs, &testLogSink);
+    id<MTLDevice> device = native_bridge_metal_open_direct(0x1000, 42);
+    require(device != nil, "compile options: device");
+    NSString *runtimeSource = @"#include <metal_stdlib>\n"
+                              @"using namespace metal;\n"
+                              @"#ifndef __BUILDING_RUNTIME_COMPILE_HEADER__\n"
+                              @"#include \"CIKernelMetalLib.h\"\n"
+                              @"#include \"CIKernelMetalLibPrivate.h\"\n"
+                              @"#endif //__BUILDING_RUNTIME_COMPILE_HEADER__\n"
+                              @"kernel void ci_runtime_probe(device uint *out [[buffer(0)]], "
+                              @"uint id [[thread_position_in_grid]])\n"
+                              @"{ out[id] = 1u; }\n";
+
+    // 0. The forwarder answers a non-empty string, and only from options that carry the SPI.
+    SEL setExtra = sel_registerName("setAdditionalCompilerArguments:");
+    auto *options = [MTLCompileOptions new];
+    require(directCallerCompileArguments(nil) == nil, "nil options answered additional arguments");
+    require(directCallerCompileArguments(options) == nil, "unset additional arguments answered");
+    require(directCallerCompileArguments((MTLCompileOptions *)[NSObject new]) == nil,
+            "an object without the SPI answered additional arguments");
+    ((void (*)(id, SEL, id))objc_msgSend)(options, setExtra, @"-DPIANO_DIRECT_EXTRA_PROBE=420");
+    require([directCallerCompileArguments(options) isEqualToString:@"-DPIANO_DIRECT_EXTRA_PROBE=420"],
+            "additional arguments not answered verbatim");
+    ((void (*)(id, SEL, id))objc_msgSend)(options, setExtra, @"");
+    require(directCallerCompileArguments(options) == nil, "empty additional arguments answered");
+
+    // 1. Core Image's runtime header: the guarded include compiles with Core Image's own arguments.
+    NSError *err = nil;
+    const uint64_t refusals = failure_count(FailureReason::dispatch_variant_failed);
+    id<MTLLibrary> library = [device newLibraryWithSource:runtimeSource
+        options:coreImageCompileOptions(@"-w -D_BUILDING_CORE_IMAGE_LIB_ -D__BUILDING_RUNTIME_COMPILE_HEADER__")
+        error:&err];
+    require(library != nil, "Core Image's runtime header did not compile with its additional compiler arguments");
+    require([library newFunctionWithName:@"ci_runtime_probe"] != nil, "runtime header library lacks its kernel");
+
+    // 2. Control: the same source without the define is refused at that include, so 1 passed because the
+    //    caller's arguments reached the compiler.
+    err = nil;
+    id<MTLLibrary> refused = [device newLibraryWithSource:runtimeSource
+        options:coreImageCompileOptions(nil) error:&err];
+    require(refused == nil && err != nil, "the runtime header compiled without __BUILDING_RUNTIME_COMPILE_HEADER__");
+    requireContains(err.localizedDescription.UTF8String ?: "", "CIKernelMetalLib.h",
+                    "control refusal names the include");
+    require(failure_count(FailureReason::dispatch_variant_failed) == refusals + 1,
+            "compile refusal not counted once");
+
+    // 3. The arguments are compiler input: a kernel that needs the caller's macro exists only with it.
+    NSString *probe = @"#include <metal_stdlib>\nusing namespace metal;\n"
+                      "kernel void ci_extra_probe(device uint *out [[buffer(0)]], "
+                      "uint id [[thread_position_in_grid]])\n"
+                      "{ out[id] = PIANO_DIRECT_EXTRA_PROBE; }\n";
+    id<MTLLibrary> defined = [device newLibraryWithSource:probe
+        options:coreImageCompileOptions(@"-DPIANO_DIRECT_EXTRA_PROBE=420") error:&err];
+    require(defined != nil, "a caller's -D did not reach the compiler");
+    require([defined newFunctionWithName:@"ci_extra_probe"] != nil,
+            "kernel defined through additional compiler arguments is missing");
+    err = nil;
+    require([device newLibraryWithSource:probe options:nil error:&err] == nil, "kernel compiled without its macro");
+
+    // 4. Opt-in fidelity check: a Core Image run-time source captured from a real process
+    //    (PIANO_CI_RUNTIME_SOURCE, with PIANO_CI_RUNTIME_KERNEL naming the kernel) through the same options.
+    if (const char *captured = std::getenv("PIANO_CI_RUNTIME_SOURCE")) {
+        NSString *source = [NSString stringWithContentsOfFile:@(captured)
+                                                     encoding:NSUTF8StringEncoding error:nil];
+        const char *kernel = std::getenv("PIANO_CI_RUNTIME_KERNEL");
+        require(source.length > 0 && kernel, "PIANO_CI_RUNTIME_SOURCE unreadable or PIANO_CI_RUNTIME_KERNEL unset");
+        id<MTLLibrary> real = [device newLibraryWithSource:source
+            options:coreImageCompileOptions(@"-w -D_BUILDING_CORE_IMAGE_LIB_ -D__BUILDING_RUNTIME_COMPILE_HEADER__")
+            error:&err];
+        require(real != nil, "captured Core Image run-time source did not compile");
+        require([real.functionNames containsObject:@(kernel)],
+                "captured Core Image kernel is not in the library's function names");
+        require([real newFunctionWithName:@(kernel)] != nil, "captured Core Image kernel is not handed out");
+        std::cout << "PASS captured Core Image run-time source: " << real.functionNames.count
+                  << " function(s), kernel " << kernel << " present\n";
+    }
+
+    set_failure_test_hooks(nullptr, nullptr);
+    std::cout << "PASS caller compile options: Core Image runtime header compiles with its define, is refused "
+                 "without it, and a -D from the caller reaches the compiler\n";
+}
+
 static void testRenderFailureDiagnostics(NSData *vectorAddAir)
 {
     reset_failure_accounting_for_tests();
@@ -2196,6 +2305,7 @@ int main(int argc, char **argv)
             require(vectorAddAir && vectorAddAir.length > 0, "missing vector_add.metallib");
 
             testPureDirectPaths(vectorAddAir);
+            testCallerCompileOptions();
             testRenderFailureDiagnostics(vectorAddAir);
             testDistinctFailureKeys();
             testDispatchStatsCounters(vectorAddAir);
