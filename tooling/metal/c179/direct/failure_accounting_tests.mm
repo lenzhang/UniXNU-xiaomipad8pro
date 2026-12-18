@@ -1705,7 +1705,7 @@ static void testPureDirectPaths(NSData *vectorAddAir)
         id<MTLCommandQueue> q = [device newCommandQueue];
         auto *cb = (NAMDirectCommandBuffer *)[q commandBuffer];
         auto *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-        rp.visibilityResultBuffer = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        rp.threadgroupMemoryLength = 64;
         require([cb renderCommandEncoderWithDescriptor:rp] == nil, "unsupported render pass accepted");
         [cb fail:@"second failure on same command buffer must not double count"];
         [cb commit];
@@ -1713,6 +1713,8 @@ static void testPureDirectPaths(NSData *vectorAddAir)
         require(cb.status == MTLCommandBufferStatusError, "failed CB did not report error status");
         require(failure_count(FailureReason::command_buffer_failed) == 1, "command_buffer_failed not counted once");
         require(gLogCapture.faultCount(FailureReason::command_buffer_failed) == 1, "CB FAULT != 1");
+        requireContains(gLogCapture.firstFaultMessage(FailureReason::command_buffer_failed),
+                        "threadgroupMemoryLength", "command_buffer_failed must name refused pass feature");
     }
 
     // 9. present_failed (ThrowingDrawable triggers present catch on presentation queue)

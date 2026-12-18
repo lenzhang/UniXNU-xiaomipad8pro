@@ -150,10 +150,166 @@ void iosurfaceCases(id<MTLDevice> device, id<MTLLibrary> graphics)
     puts("dm92 IOSurface sRGB, VectorKit shapes and derived-pitch bounds passed");
 }
 
+void visibilityCases(id<MTLDevice> device, id<MTLLibrary> graphics)
+{
+    auto queue = [device newCommandQueue];
+    auto pipeline = renderPipeline(device, graphics, MTLPixelFormatBGRA8Unorm_sRGB, false, false, false);
+    auto vbuf = [device newBufferWithBytes:vertices.data() length:sizeof(vertices) options:shared];
+    auto* texDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB
+                                                                      width:64 height:64 mipmapped:NO];
+    texDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    texDesc.storageMode = MTLStorageModeShared;
+    auto target = [device newTextureWithDescriptor:texDesc];
+    require(target != nil, "dm92 visibility render target");
+
+    // (a) VectorKit unconditionally attaches an 8008-byte visibilityResultBuffer
+    // to every render pass even when no occlusion queries run.
+    auto visBuf = [device newBufferWithLength:8008 options:shared];
+    require(visBuf != nil, "dm92 8008-byte visibilityResultBuffer");
+    constexpr uint64_t kSentinel = 0xdeadbeefcafebabeULL;
+    auto* slots = static_cast<uint64_t*>(visBuf.contents);
+    for (size_t i = 0; i < 8008 / 8; ++i)
+        slots[i] = kSentinel;
+
+    {
+        auto cb = [queue commandBuffer];
+        auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = target;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        pass.visibilityResultBuffer = visBuf;
+        auto enc = [cb renderCommandEncoderWithDescriptor:pass];
+        require(enc != nil, "dm92(a) pass with visibilityResultBuffer must be accepted");
+        [enc setRenderPipelineState:pipeline];
+        [enc setVertexBuffer:vbuf offset:0 atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        finish(cb);
+        require(slots[0] == kSentinel && slots[1] == kSentinel,
+                "dm92(a) pass with disabled visibility mode must not clobber visibilityResultBuffer");
+    }
+
+    // (b) Active Boolean, Counting, and zero-draw occlusion queries at distinct
+    // 8-byte offsets leave neighboring slots untouched.
+    {
+        auto cb = [queue commandBuffer];
+        auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = target;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        pass.visibilityResultBuffer = visBuf;
+        auto enc = [cb renderCommandEncoderWithDescriptor:pass];
+        require(enc != nil, "dm92(b) occlusion query encoder");
+        [enc setRenderPipelineState:pipeline];
+        [enc setVertexBuffer:vbuf offset:0 atIndex:0];
+
+        // Slot 1 (offset 8): Boolean query with 1 passing draw -> 1.
+        [enc setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:8];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+
+        // Slot 2 (offset 16): Counting query with 2 passing draws -> >= 2.
+        [enc setVisibilityResultMode:MTLVisibilityResultModeCounting offset:16];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+
+        // Slot 3 (offset 24): Boolean query with 0 draws -> 0.
+        [enc setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:24];
+        [enc setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+        [enc endEncoding];
+        finish(cb);
+
+        require(slots[0] == kSentinel, "dm92(b) slot 0 untouched");
+        require(slots[1] == 1, "dm92(b) boolean query expected 1");
+        require(slots[2] >= 2, "dm92(b) counting query expected >= 2");
+        require(slots[3] == 0, "dm92(b) zero-draw query expected 0");
+        require(slots[4] == kSentinel, "dm92(b) slot 4 untouched");
+    }
+
+    // (c) Invalid visibility calls fail the command buffer cleanly.
+    {
+        // Enabled mode without visibilityResultBuffer.
+        auto cb = [queue commandBuffer];
+        auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = target;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        auto enc = [cb renderCommandEncoderWithDescriptor:pass];
+        require(enc != nil, "dm92(c) encoder without visibility buffer");
+        [enc setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:0];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        require(cb.status == MTLCommandBufferStatusError,
+                "dm92(c) enabling visibility without buffer must fail CB");
+    }
+    {
+        // Unaligned offset (4).
+        auto cb = [queue commandBuffer];
+        auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = target;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        pass.visibilityResultBuffer = visBuf;
+        auto enc = [cb renderCommandEncoderWithDescriptor:pass];
+        require(enc != nil, "dm92(c) encoder for unaligned offset");
+        [enc setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:4];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        require(cb.status == MTLCommandBufferStatusError,
+                "dm92(c) unaligned visibility offset must fail CB");
+    }
+    {
+        // Out-of-bounds offset (8008).
+        auto cb = [queue commandBuffer];
+        auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = target;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        pass.visibilityResultBuffer = visBuf;
+        auto enc = [cb renderCommandEncoderWithDescriptor:pass];
+        require(enc != nil, "dm92(c) encoder for OOB offset");
+        [enc setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:8008];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        require(cb.status == MTLCommandBufferStatusError,
+                "dm92(c) OOB visibility offset must fail CB");
+    }
+
+    // (d) Remaining unsupported render pass features name the exact feature.
+    auto checkRefusal = [&](MTLRenderPassDescriptor* pass, const char* expectedToken) {
+        auto cb = [queue commandBuffer];
+        require([cb renderCommandEncoderWithDescriptor:pass] == nil,
+                "dm92(d) unsupported render pass feature must be refused");
+        [cb commit];
+        [cb waitUntilCompleted];
+        require(cb.status == MTLCommandBufferStatusError && cb.error != nil,
+                "dm92(d) refused pass must fail CB with error");
+        const char* msg = cb.error.localizedDescription.UTF8String;
+        require(msg && std::strstr(msg, expectedToken) != nullptr,
+                expectedToken);
+    };
+    {
+        auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.threadgroupMemoryLength = 64;
+        checkRefusal(pass, "threadgroupMemoryLength");
+    }
+    {
+        auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.imageblockSampleLength = 32;
+        checkRefusal(pass, "imageblockSampleLength");
+    }
+    checkRefusal(nil, "null descriptor");
+
+    puts("dm92 visibilityResultBuffer, occlusion queries and named pass refusals passed");
+}
+
 } // namespace dm92Fixture
 
 static void dm92(id<MTLDevice> device, char** argv)
 {
     id<MTLLibrary> graphics = library(device, argv[2]);
     dm92Fixture::iosurfaceCases(device, graphics);
+    dm92Fixture::visibilityCases(device, graphics);
 }
