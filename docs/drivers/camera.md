@@ -164,6 +164,13 @@ The userland compatibility agent therefore selects Core Image's existing legacy 
 `com.apple.coreimage` preference suite and the GUI session environment before apps launch. This affects custom CIKL kernels in that user's apps; it leaves ordinary Metal rendering
 available. The helper saves the prior typed preference and GUI environment value and restores them with `piano-coreimage-compat --remove`. The normal
 Metal CIKL path can return when the frontend supplies full function reflection. No Apple app binary or resource is modified.
+
+2026-12-19 follow-up: the legacy policy is retired (cikl1), and the Direct device repeated the abort at
+launch on pad1. Its source-compiler fragment is cut from the unpatched adapter, so frontend 0009's forwarding of
+`MTLCompileOptions.additionalCompilerArguments` never reached `NAMDirectDevice`; Core Image's run-time header then
+stopped at `#include "CIKernelMetalLib.h"`. The Direct device now appends the caller's arguments itself
+(`tooling/metal/c179/direct/DirectDynamicLibrary.inc`), with a host case in `direct/test-lazy-engine.sh`. The camera
+extension is not on this path: the session had committed and the device answered every format and rate the app asked for.
 Actual stock-app preview, switching and recording are still unqualified; the combined test runs QuickTime first, polls app
 processes and windows, then tests Photo Booth independently and retains user/system crash reports from each phase.
 

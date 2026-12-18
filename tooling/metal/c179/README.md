@@ -163,6 +163,23 @@ own placement, extent and reservation through retirement. Each dispatch still
 supplies its own offset and length. `binding-reuse` and `binding-heap` check
 the ranges, count BO maps and imports, and time encoding with five buffers.
 
+Metal source compiled at run time (`newLibraryWithSource:options:error:` on
+`NAMDirectDevice`) takes the caller's `MTLCompileOptions.additionalCompilerArguments`
+after the device's own arguments, so a caller's choice wins. Core Image
+depends on it: `+[CIKernel kernelsWithString:]` compiles its run-time header,
+which includes `CIKernelMetalLib.h` unless `__BUILDING_RUNTIME_COMPILE_HEADER__`
+is defined, and Core Image passes that define only through the additional
+arguments. The Direct compiler fragment is cut from the unpatched adapter
+(frontend 0009 never reaches it), so the forwarding lives in
+`DirectDynamicLibrary.inc`. The pure Direct case of
+`direct/test-lazy-engine.sh` covers it: Core Image's header tail compiles with
+the define, is refused at the include without it, and a kernel that needs a
+caller's `-D` exists only with it. With `PIANO_CI_RUNTIME_SOURCE` and
+`PIANO_CI_RUNTIME_KERNEL` (a run-time source captured from a Core Image
+process, kept outside the repository) it also compiles that source; with
+`PIANO_CI_DAG`, `PIANO_CI_DAG_KERNEL`, `PIANO_CI_DAG_FUNCTIONS` and
+`PIANO_CI_STDLIB` it links, translates and encodes the captured render DAG.
+
 `direct/test-bundle-host.sh BUNDLE DIRECT-A830-BUILD OUTPUT-DIR` exercises the
 loaded bundle through Metal with simulated GPU and display transports. For
 both bundle types it checks automatic and placement heaps, concurrent and
@@ -208,4 +225,6 @@ scratch output directory, and the optional bundle to
 harness and direct library. `tooling/metal/c179/direct/test-lazy-engine.sh`
 exercises `DirectSession.inc` and `DirectCompute.inc` against a mock ICD and
 mock kernel ledger under plain, ASan, and TSan builds with
-`PIANO_TEST_NO_REAL_DEVICE=1`.
+`PIANO_TEST_NO_REAL_DEVICE=1`. Its pure Direct step builds the production
+`DirectMetal.mm` over the same compiler fragment the bundle links. It needs an
+arm64 Direct build; name one with `DIRECT_A830_BUILD` or it skips.
