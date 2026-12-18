@@ -10,6 +10,12 @@
 //   1. colour: Unknown + setColorStoreAction:Store completes
 //   2. depth + colour: Unknown + setDepthStoreAction:DontCare completes
 //   3. a final action that is not a real action (Unknown) is refused truthfully
+//   4. GL's other Step 74 failure, `dispatch_variant_failed ... label=com.apple.metal.gl
+//      detail=foreign Direct Metal object`: GL builds its shaders with the device SPI
+//      newFunctionWithGLCoreIR:inputsDescription:functionType:, which the base _MTLDevice
+//      answers with an Apple function object. The refusal is correct (a Direct pipeline
+//      cannot take it) and now names the class that arrived, so the next measurement can
+//      say what the SPI returned instead of only that something was foreign.
 
 namespace dm96Fixture {
 
@@ -79,6 +85,23 @@ static void dm96(id<MTLDevice> device, char** argv)
         require(error && [error.localizedDescription containsString:@"setColorStoreAction"],
                 "dm96 a final store action of Unknown must be refused by name");
         [encoder endEncoding];
+    }
+    {
+        id<MTLDevice> real = MTLCreateSystemDefaultDevice();
+        NSError* error = nil;
+        id<MTLLibrary> library = [real newLibraryWithSource:@"#include <metal_stdlib>\nvertex float4 dm96_vs() { return float4(0); }\n"
+                                                    options:nil error:&error];
+        id<MTLFunction> foreign = [library newFunctionWithName:@"dm96_vs"];
+        require(foreign != nil, error.localizedDescription.UTF8String ?: "dm96 real vertex function");
+        auto* desc = [MTLRenderPipelineDescriptor new];
+        desc.label = @"com.apple.metal.gl";
+        desc.vertexFunction = foreign;
+        desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        error = nil;
+        id<MTLRenderPipelineState> state = [device newRenderPipelineStateWithDescriptor:desc error:&error];
+        NSString* expected = [NSString stringWithFormat:@"foreign Direct Metal object class=%s", object_getClassName(foreign)];
+        require(state == nil && error && [error.localizedDescription containsString:expected],
+                "dm96 a function from another device must be refused with the class that arrived");
     }
     puts("dm96 deferred GL store actions passed");
 }
