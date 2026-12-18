@@ -402,6 +402,73 @@ void generalFragmentlessCases(id<MTLDevice> device, id<MTLLibrary> graphics)
     puts("dm93 general fragmentless, 0-color depth/stencil, archive and negative cases passed");
 }
 
+void asyncPipelineOptionsCases(id<MTLDevice> device, id<MTLLibrary> graphics)
+{
+    id<MTLFunction> meshVS = [graphics newFunctionWithName:@"mesh_vs"];
+    id<MTLFunction> flatFS = [graphics newFunctionWithName:@"flat_fs"];
+    require(meshVS != nil && flatFS != nil, "dm93 async graphics functions");
+
+    // Weather (14-weather) calls newRenderPipelineStateWithDescriptor:options:completionHandler:.
+    // Before this fix, _MTLDevice forwarded to nil self.compiler and never invoked the handler.
+    auto runAsync = [&](MTLRenderPipelineDescriptor* desc, MTLPipelineOption opts,
+                        bool expectSuccess, const char* tag) {
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        __block id<MTLRenderPipelineState> gotPso = nil;
+        __block MTLRenderPipelineReflection* gotReflection = nil;
+        __block NSError* gotError = nil;
+        [device newRenderPipelineStateWithDescriptor:desc
+                                             options:opts
+                                   completionHandler:^(id<MTLRenderPipelineState> pso,
+                                                       MTLRenderPipelineReflection* reflection,
+                                                       NSError* error) {
+            gotPso = pso;
+            gotReflection = reflection;
+            gotError = error;
+            dispatch_semaphore_signal(done);
+        }];
+        const long waited = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC));
+        require(waited == 0, tag);
+        if (expectSuccess) {
+            require(gotPso != nil && gotError == nil, tag);
+        } else {
+            require(gotPso == nil && gotError != nil, tag);
+        }
+        (void)gotReflection;
+    };
+
+    // (a) Standard VS+FS pipeline with MTLPipelineOptionNone.
+    {
+        auto* desc = [MTLRenderPipelineDescriptor new];
+        desc.label = @"dm93.async_options_vs_fs";
+        desc.vertexFunction = meshVS;
+        desc.fragmentFunction = flatFS;
+        desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        runAsync(desc, MTLPipelineOptionNone, true, "dm93 async options VS+FS callback");
+    }
+
+    // (b) Fragment-less (depth-only) pipeline with MTLPipelineOptionNone.
+    {
+        auto* desc = [MTLRenderPipelineDescriptor new];
+        desc.label = @"dm93.async_options_fragmentless";
+        desc.vertexFunction = meshVS;
+        desc.fragmentFunction = nil;
+        desc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        runAsync(desc, MTLPipelineOptionNone, true, "dm93 async options fragmentless callback");
+    }
+
+    // (c) Error path (missing vertex) must still invoke handler with nil pipeline and non-nil error.
+    {
+        auto* desc = [MTLRenderPipelineDescriptor new];
+        desc.label = @"dm93.async_options_error";
+        desc.vertexFunction = nil;
+        desc.fragmentFunction = nil;
+        desc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        runAsync(desc, MTLPipelineOptionNone, false, "dm93 async options error callback");
+    }
+
+    puts("dm93 async newRenderPipelineStateWithDescriptor:options:completionHandler: passed");
+}
+
 } // namespace dm93Fixture
 
 static void dm93(id<MTLDevice> device, char** argv)
@@ -409,4 +476,5 @@ static void dm93(id<MTLDevice> device, char** argv)
     id<MTLLibrary> graphics = library(device, argv[2]);
     dm93Fixture::renderBoxSystemMetallibCases(device, graphics);
     dm93Fixture::generalFragmentlessCases(device, graphics);
+    dm93Fixture::asyncPipelineOptionsCases(device, graphics);
 }
