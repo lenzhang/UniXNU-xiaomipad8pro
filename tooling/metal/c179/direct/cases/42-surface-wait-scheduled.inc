@@ -1,0 +1,455 @@
+/* SPDX-License-Identifier: MIT */
+// dm-42: Safari black-tiles/black-bands regression — waitUntilScheduled and
+// MTLCommandBufferStatusScheduled on a non-gated command buffer that writes an
+// IOSurface or presents a drawable must wait until its GPU work has actually
+// been submitted and retired on PianoA830 (CA::CG::AccelQueue::flush_all_renderers
+// FlushMode=3 / CA::OGL::MetalContext::flush(true) and SkyLight MetalContext::Flush
+// fallback), without blocking on Objective-C completion handlers or deadlocking
+// externally-gated / runtime-parked command buffers.
+
+namespace dm42Fixture {
+
+struct WorkerPause {
+    dispatch_semaphore_t entered = dispatch_semaphore_create(0);
+    dispatch_semaphore_t release = dispatch_semaphore_create(0);
+};
+
+id<MTLCommandBuffer> pauseWorker(id<MTLDevice> device, const std::shared_ptr<WorkerPause>& pause)
+{
+    id<MTLCommandQueue> holdQ = [device newCommandQueue];
+    id<MTLCommandBuffer> holder = [holdQ commandBuffer];
+    const size_t page = getpagesize();
+    void* pages = mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    require(pages != MAP_FAILED, "dm42 mmap worker pause");
+    @autoreleasepool {
+        auto buf = [device newBufferWithBytesNoCopy:pages length:page options:shared
+            deallocator:^(void* addr, NSUInteger len) {
+                dispatch_semaphore_signal(pause->entered);
+                dispatch_semaphore_wait(pause->release, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+                munmap(addr, len);
+            }];
+        require(buf != nil, "dm42 noCopy worker pause");
+        auto blit = [holder blitCommandEncoder];
+        [blit fillBuffer:buf range:NSMakeRange(0, 64) value:0x55];
+        [blit endEncoding];
+    }
+    [holder commit];
+    require(dispatch_semaphore_wait(pause->entered, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0,
+            "dm42 worker did not pause in holder deallocator");
+    return holder;
+}
+
+id<MTLTexture> wrapSurface(id<MTLDevice> device, IOSurfaceRef surf, unsigned w, unsigned h)
+{
+    auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                    width:w height:h mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> tex = [device newTextureWithDescriptor:desc iosurface:surf plane:0];
+    require(tex != nil, "dm42 wrap IOSurface texture");
+    return tex;
+}
+
+void encodeDrawPass(id<MTLCommandBuffer> cb, id<MTLTexture> target,
+                    id<MTLRenderPipelineState> pipeline, id<MTLBuffer> vtx, unsigned step)
+{
+    auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = target;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0.2, 0.4, double(step % 8u) / 8.0, 1.0);
+    auto enc = [cb renderCommandEncoderWithDescriptor:pass];
+    require(enc != nil, "dm42 render encoder");
+    [enc setRenderPipelineState:pipeline];
+    [enc setVertexBuffer:vtx offset:0 atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+}
+
+void encodeFailingPass(id<MTLCommandBuffer> cb, id<MTLTexture> target)
+{
+    auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = target;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    auto enc = [cb renderCommandEncoderWithDescriptor:pass];
+    require(enc != nil, "dm42 failing render encoder");
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+}
+
+id<MTLDrawable> makeTestDrawable(const std::shared_ptr<std::atomic<unsigned>>& presented)
+{
+    static std::mutex hookMutex;
+    static std::weak_ptr<std::atomic<unsigned>> activeCounter;
+    {
+        std::lock_guard lock(hookMutex);
+        activeCounter = presented;
+    }
+    static Class cls = []() -> Class {
+        Class c = objc_allocateClassPair(NSObject.class, "DM42Drawable", 0);
+        require(c != Nil, "dm42 allocate drawable class");
+        IMP presentImp = imp_implementationWithBlock(^(id) {
+            std::shared_ptr<std::atomic<unsigned>> counter;
+            {
+                std::lock_guard lock(hookMutex);
+                counter = activeCounter.lock();
+            }
+            if (counter)
+                counter->fetch_add(1, std::memory_order_release);
+        });
+        require(class_addMethod(c, @selector(present), presentImp, "v@:"), "dm42 add present method");
+        objc_registerClassPair(c);
+        return c;
+    }();
+    return (id<MTLDrawable>)[cls new];
+}
+
+// 1. WebKit.GPU CA::CG::AccelQueue::flush_all_renderers(FlushMode=3) pattern:
+//    Pass 1 calls [cb commit], Pass 2 calls [cb waitUntilScheduled] (never
+//    commitAndWaitUntilSubmitted / waitUntilCompleted). All render passes
+//    writing the tile IOSurface must already be submitted and retired before
+//    waitUntilScheduled returns, and status must not claim Scheduled early.
+void testRenderSurfaceWaitUntilScheduled(id<MTLDevice> device, id<MTLCommandQueue> queue,
+                                         id<MTLRenderPipelineState> pipeline, id<MTLBuffer> vtx)
+{
+    const PixelSurface tile(64, 64, false);
+    id<MTLTexture> tex = wrapSurface(device, tile.surface, 64, 64);
+
+    // Warm up pipeline and pools.
+    @autoreleasepool {
+        auto warm = [queue commandBuffer];
+        encodeDrawPass(warm, tex, pipeline, vtx, 0);
+        finish(warm);
+    }
+
+    constexpr unsigned kIters = 8;
+    constexpr unsigned kPasses = 8;
+    for (unsigned iter = 0; iter < kIters; ++iter) {
+        const auto before = readStats();
+        auto cb = [queue commandBuffer];
+        for (unsigned p = 0; p < kPasses; ++p)
+            encodeDrawPass(cb, tex, pipeline, vtx, iter * kPasses + p);
+        [cb commit];
+        [cb waitUntilScheduled];
+        const auto after = readStats();
+        const unsigned submitted = after.renders - before.renders;
+        const unsigned retired = after.retired - before.retired;
+        if (submitted != kPasses || retired != kPasses) {
+            char msg[256];
+            std::snprintf(msg, sizeof(msg),
+                          "dm42 render-surface waitUntilScheduled returned early on iter=%u "
+                          "(renders=%u/%u retired=%u/%u status=%lu)",
+                          iter, submitted, kPasses, retired, kPasses, (unsigned long)cb.status);
+            [cb waitUntilCompleted];
+            require(false, msg);
+        }
+        [cb waitUntilCompleted];
+        require(cb.status == MTLCommandBufferStatusCompleted && !cb.error,
+                "dm42 render-surface command buffer did not complete");
+    }
+
+    // SkyLight MetalContext::Flush(true) fallback checks status == Committed
+    // before calling waitUntilScheduled. Verify status never claims Scheduled
+    // while IOSurface render passes are still unsubmitted.
+    {
+        constexpr unsigned kStatusPasses = 12;
+        const auto before = readStats();
+        auto cb = [queue commandBuffer];
+        for (unsigned p = 0; p < kStatusPasses; ++p)
+            encodeDrawPass(cb, tex, pipeline, vtx, p);
+        [cb commit];
+        bool sawPrematureScheduled = false;
+        while (true) {
+            const auto st = cb.status;
+            const auto snap = readStats();
+            if (st == MTLCommandBufferStatusScheduled &&
+                (snap.renders - before.renders < kStatusPasses || snap.retired - before.retired < kStatusPasses)) {
+                sawPrematureScheduled = true;
+                break;
+            }
+            if (st >= MTLCommandBufferStatusCompleted)
+                break;
+            std::this_thread::yield();
+        }
+        [cb waitUntilCompleted];
+        require(!sawPrematureScheduled,
+                "dm42 IOSurface-writing buffer reported MTLCommandBufferStatusScheduled before PianoA830 submission");
+    }
+}
+
+// 2. Blit writes into IOSurface-backed buffer and texture must land before
+//    waitUntilScheduled returns.
+void testBlitSurfaceWaitUntilScheduled(id<MTLDevice> device, id<MTLCommandQueue> queue)
+{
+    const PixelSurface surf(64, 64, false);
+    id<MTLBuffer> surfBuf = ((id<MTLBuffer> (*)(id, SEL, IOSurfaceRef))objc_msgSend)(
+        device, @selector(newBufferWithIOSurface:), surf.surface);
+    require(surfBuf != nil, "dm42 newBufferWithIOSurface");
+    std::memset(IOSurfaceGetBaseAddress(surf.surface), 0, 256);
+
+    const auto before = readStats();
+    auto cb = [queue commandBuffer];
+    auto blit = [cb blitCommandEncoder];
+    [blit fillBuffer:surfBuf range:NSMakeRange(0, 256) value:0xAB];
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilScheduled];
+    const auto after = readStats();
+    const uint8_t byte0 = static_cast<const uint8_t*>(IOSurfaceGetBaseAddress(surf.surface))[0];
+    [cb waitUntilCompleted];
+    require(after.blits > before.blits && after.retired > before.retired && byte0 == 0xAB,
+            "dm42 blit-to-IOSurface waitUntilScheduled returned before GPU blit landed");
+
+    // Texture blit copy into an IOSurface-backed texture.
+    const PixelSurface texSurf(32, 32, false);
+    id<MTLTexture> dstTex = wrapSurface(device, texSurf.surface, 32, 32);
+    id<MTLBuffer> src = [device newBufferWithLength:32 * 32 * 4 options:shared];
+    std::memset(src.contents, 0xCD, src.length);
+    std::memset(IOSurfaceGetBaseAddress(texSurf.surface), 0, IOSurfaceGetAllocSize(texSurf.surface));
+
+    const auto beforeTex = readStats();
+    auto cbTex = [queue commandBuffer];
+    auto enc = [cbTex blitCommandEncoder];
+    [enc copyFromBuffer:src sourceOffset:0 sourceBytesPerRow:32 * 4 sourceBytesPerImage:32 * 32 * 4
+             sourceSize:MTLSizeMake(32, 32, 1) toTexture:dstTex destinationSlice:0 destinationLevel:0
+      destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [enc endEncoding];
+    [cbTex commit];
+    [cbTex waitUntilScheduled];
+    const auto afterTex = readStats();
+    const uint8_t texByte0 = static_cast<const uint8_t*>(IOSurfaceGetBaseAddress(texSurf.surface))[0];
+    [cbTex waitUntilCompleted];
+    require(afterTex.blits > beforeTex.blits && afterTex.retired > beforeTex.retired && texByte0 == 0xCD,
+            "dm42 texture-blit-to-IOSurface waitUntilScheduled returned before copy landed");
+}
+
+// 3. Pure-compute write to an IOSurface-backed buffer must also defer scheduled
+//    until PianoA830 submission/retirement (never take runComputeWindow early mark).
+void testComputeSurfaceWaitUntilScheduled(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> genericLib)
+{
+    id<MTLFunction> fn = [genericLib newFunctionWithName:@"generic_private"];
+    require(fn != nil, "dm42 generic_private function");
+    id<MTLComputePipelineState> cps = [device newComputePipelineStateWithFunction:fn error:nil];
+    require(cps != nil, "dm42 compute pipeline");
+
+    const PixelSurface surf(64, 64, false);
+    id<MTLBuffer> surfBuf = ((id<MTLBuffer> (*)(id, SEL, IOSurfaceRef))objc_msgSend)(
+        device, @selector(newBufferWithIOSurface:), surf.surface);
+    require(surfBuf != nil, "dm42 compute newBufferWithIOSurface");
+
+    const auto before = readStats();
+    auto cb = [queue commandBuffer];
+    for (unsigned i = 0; i < 4; ++i) {
+        auto enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:cps];
+        [enc setBuffer:surfBuf offset:0 atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [enc endEncoding];
+    }
+    [cb commit];
+    [cb waitUntilScheduled];
+    const auto after = readStats();
+    [cb waitUntilCompleted];
+    require(after.compute > before.compute && after.retired > before.retired,
+            "dm42 compute-to-IOSurface waitUntilScheduled returned before compute retired");
+}
+
+// 4. presentDrawable: on a non-IOSurface render pass must also defer scheduled
+//    until render submission/retirement completes.
+void testPresentDrawableWaitUntilScheduled(id<MTLDevice> device, id<MTLCommandQueue> queue,
+                                           id<MTLRenderPipelineState> pipeline, id<MTLBuffer> vtx)
+{
+    auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                    width:64 height:64 mipmapped:NO];
+    desc.storageMode = MTLStorageModePrivate;
+    desc.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> target = [device newTextureWithDescriptor:desc];
+    require(target != nil, "dm42 private target for presentDrawable");
+
+    auto presented = std::make_shared<std::atomic<unsigned>>(0);
+    id<MTLDrawable> drawable = makeTestDrawable(presented);
+
+    const auto before = readStats();
+    auto cb = [queue commandBuffer];
+    for (unsigned p = 0; p < 4; ++p)
+        encodeDrawPass(cb, target, pipeline, vtx, p);
+    [cb presentDrawable:drawable];
+    [cb commit];
+    [cb waitUntilScheduled];
+    const auto after = readStats();
+    [cb waitUntilCompleted];
+    require(after.renders == before.renders + 4 && after.retired == before.retired + 4,
+            "dm42 presentDrawable waitUntilScheduled returned before render passes retired");
+}
+
+// 5. Blocked addCompletedHandler: must NOT block waitUntilScheduled, and
+//    scheduled handlers must still fire strictly before completed handlers.
+void testHandlersAndCompletionNonBlocking(id<MTLDevice> device, id<MTLCommandQueue> queue,
+                                          id<MTLRenderPipelineState> pipeline, id<MTLBuffer> vtx)
+{
+    const PixelSurface tile(64, 64, false);
+    id<MTLTexture> tex = wrapSurface(device, tile.surface, 64, 64);
+
+    // (a) Blocked completion handler must not stall waitUntilScheduled.
+    dispatch_semaphore_t releaseCompleted = dispatch_semaphore_create(0);
+    const auto before = readStats();
+    auto cb = [queue commandBuffer];
+    encodeDrawPass(cb, tex, pipeline, vtx, 0);
+    encodeDrawPass(cb, tex, pipeline, vtx, 1);
+    [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+        dispatch_semaphore_wait(releaseCompleted, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+    }];
+    __block unsigned rendersAtReturn = 0, retiredAtReturn = 0;
+    withinTwoSeconds(^{
+        [cb commit];
+        [cb waitUntilScheduled];
+        const auto snap = readStats();
+        rendersAtReturn = snap.renders - before.renders;
+        retiredAtReturn = snap.retired - before.retired;
+        dispatch_semaphore_signal(releaseCompleted);
+        [cb waitUntilCompleted];
+    });
+    require(rendersAtReturn == 2 && retiredAtReturn == 2 && cb.status == MTLCommandBufferStatusCompleted,
+            "dm42 waitUntilScheduled blocked on completed handler or missed IOSurface renders");
+
+    // (b) Scheduled handlers still run before completed handlers on the serial callbacks queue.
+    auto order = std::make_shared<std::atomic<unsigned>>(0);
+    auto ordered = [queue commandBuffer];
+    encodeDrawPass(ordered, tex, pipeline, vtx, 2);
+    [ordered addScheduledHandler:^(id<MTLCommandBuffer>) {
+        order->store(order->load() * 10 + 1);
+    }];
+    [ordered addScheduledHandler:^(id<MTLCommandBuffer>) {
+        order->store(order->load() * 10 + 2);
+    }];
+    [ordered addCompletedHandler:^(id<MTLCommandBuffer>) {
+        order->store(order->load() * 10 + 3);
+    }];
+    [ordered addCompletedHandler:^(id<MTLCommandBuffer>) {
+        order->store(order->load() * 10 + 4);
+    }];
+    withinTwoSeconds(^{
+        [ordered commit];
+        [ordered waitUntilScheduled];
+        [ordered waitUntilCompleted];
+    });
+    require(order->load() == 1234 && ordered.status == MTLCommandBufferStatusCompleted,
+            "dm42 IOSurface buffer scheduled/completed handler order broken");
+}
+
+// 6. Externally-gated IOSurface-writing buffer must still wake waitUntilScheduled
+//    immediately so the caller can open the gate without deadlocking.
+void testExternallyGatedSurfaceDoesNotDeadlock(id<MTLDevice> device, id<MTLCommandQueue> queue,
+                                               id<MTLRenderPipelineState> pipeline, id<MTLBuffer> vtx)
+{
+    const PixelSurface tile(64, 64, false);
+    id<MTLTexture> tex = wrapSurface(device, tile.surface, 64, 64);
+
+    auto gate = [device newSharedEvent];
+    auto gated = [queue commandBuffer];
+    [gated encodeWaitForEvent:gate value:1];
+    encodeDrawPass(gated, tex, pipeline, vtx, 0);
+
+    const auto before = readStats();
+    __block MTLCommandBufferStatus midStatus = MTLCommandBufferStatusNotEnqueued;
+    __block unsigned midRenders = 0;
+    withinTwoSeconds(^{
+        [gated commit];
+        [gated waitUntilScheduled];
+        midStatus = gated.status;
+        midRenders = readStats().renders - before.renders;
+        gate.signaledValue = 1;
+        [gated waitUntilCompleted];
+    });
+    const auto after = readStats();
+    require(midStatus == MTLCommandBufferStatusScheduled && midRenders == 0 &&
+            gated.status == MTLCommandBufferStatusCompleted && after.renders == before.renders + 1,
+            "dm42 externally-gated IOSurface buffer deadlocked or skipped gate");
+}
+
+// 7. Failed-promise runtime park: b2 depends on an event promised by b1 (so b2
+//    is NOT externallyGated at commit time), then b1 fails before signaling.
+//    b2 parks at runtime in runTasksFrom: and must still wake waitUntilScheduled
+//    before parking so the caller can release the event.
+void testFailedPromiseRuntimeParkDoesNotDeadlock(id<MTLDevice> device,
+                                                 id<MTLRenderPipelineState> pipeline, id<MTLBuffer> vtx)
+{
+    id<MTLCommandQueue> q1 = [device newCommandQueue];
+    id<MTLCommandQueue> q2 = [device newCommandQueue];
+    const PixelSurface tile(64, 64, false);
+    id<MTLTexture> tex = wrapSurface(device, tile.surface, 64, 64);
+
+    auto ev = [device newSharedEvent];
+    auto pause = std::make_shared<WorkerPause>();
+    id<MTLCommandBuffer> holder = pauseWorker(device, pause);
+
+    auto b1 = [q1 commandBuffer];
+    encodeFailingPass(b1, tex);
+    [b1 encodeSignalEvent:ev value:1];
+    [b1 commit];
+
+    // While holder pauses worker, b1's promise for ev=1 is still live, so b2
+    // commits with externallyGated == NO and deferScheduled == YES.
+    auto b2 = [q2 commandBuffer];
+    [b2 encodeWaitForEvent:ev value:1];
+    encodeDrawPass(b2, tex, pipeline, vtx, 0);
+    [b2 commit];
+
+    const auto before = readStats();
+    dispatch_semaphore_signal(pause->release);
+
+    __block MTLCommandBufferStatus parkedStatus = MTLCommandBufferStatusNotEnqueued;
+    withinTwoSeconds(^{
+        [b1 waitUntilCompleted];
+        [b2 waitUntilScheduled];
+        parkedStatus = b2.status;
+        ev.signaledValue = 1;
+        [b2 waitUntilCompleted];
+        [holder waitUntilCompleted];
+    });
+    require(b1.status == MTLCommandBufferStatusError &&
+            parkedStatus == MTLCommandBufferStatusScheduled &&
+            b2.status == MTLCommandBufferStatusCompleted && !b2.error &&
+            readStats().renders == before.renders + 1,
+            "dm42 failed-promise runtime park on IOSurface buffer stalled waitUntilScheduled");
+}
+
+// 8. Execution error in an IOSurface-writing buffer must still leave _scheduled
+//    and wake waitUntilScheduled with Error status.
+void testFailingSurfaceBufferWakesScheduled(id<MTLDevice> device, id<MTLCommandQueue> queue)
+{
+    const PixelSurface tile(64, 64, false);
+    id<MTLTexture> tex = wrapSurface(device, tile.surface, 64, 64);
+    auto bad = [queue commandBuffer];
+    encodeFailingPass(bad, tex);
+    withinTwoSeconds(^{
+        [bad commit];
+        [bad waitUntilScheduled];
+        [bad waitUntilCompleted];
+    });
+    require(bad.status == MTLCommandBufferStatusError && bad.error != nil,
+            "dm42 failing IOSurface buffer did not wake waitUntilScheduled with Error");
+}
+
+} // namespace dm42Fixture
+
+static void dm42(id<MTLDevice> device, char** argv)
+{
+    auto graphics = library(device, argv[2]);
+    auto generic = library(device, argv[4]);
+    auto pipeline = renderPipeline(device, graphics, MTLPixelFormatBGRA8Unorm, false, false, false);
+    auto vtx = [device newBufferWithBytes:vertices.data() length:sizeof(vertices) options:shared];
+    auto queue = [device newCommandQueue];
+    require(pipeline && vtx && queue, "dm42 setup");
+
+    dm42Fixture::testRenderSurfaceWaitUntilScheduled(device, queue, pipeline, vtx);
+    dm42Fixture::testBlitSurfaceWaitUntilScheduled(device, queue);
+    dm42Fixture::testComputeSurfaceWaitUntilScheduled(device, queue, generic);
+    dm42Fixture::testPresentDrawableWaitUntilScheduled(device, queue, pipeline, vtx);
+    dm42Fixture::testHandlersAndCompletionNonBlocking(device, queue, pipeline, vtx);
+    dm42Fixture::testExternallyGatedSurfaceDoesNotDeadlock(device, queue, pipeline, vtx);
+    dm42Fixture::testFailedPromiseRuntimeParkDoesNotDeadlock(device, pipeline, vtx);
+    dm42Fixture::testFailingSurfaceBufferWakesScheduled(device, queue);
+    puts("dm-42: IOSurface waitUntilScheduled waits for PianoA830 submission without stalling gated/parked/handler paths");
+}
