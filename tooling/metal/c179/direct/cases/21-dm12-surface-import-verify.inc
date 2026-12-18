@@ -163,21 +163,26 @@ void projections(id<MTLDevice> device)
         CFRelease(surface);
     }
 
-    // A 16x5 pitch-64 BGRA surface with a second plane; the sRGB request is the
-    // format the plane does not project to, so it must be refused.
+    // A 16x5 pitch-64 BGRA surface with a second plane; sRGB shares the 4-BPE
+    // physical layout of 'BGRA' and is accepted (matching Apple MTLIOAccelTexture
+    // and CAMetalLayer/VectorKit), whereas an 8-BPE format or wider extent is refused.
     auto bgra = @{(__bridge NSString*)kIOSurfaceWidth: @16, (__bridge NSString*)kIOSurfaceHeight: @5,
                   (__bridge NSString*)kIOSurfacePixelFormat: @((OSType)'BGRA'), (__bridge NSString*)kIOSurfaceAllocSize: @640,
                   (__bridge NSString*)kIOSurfacePlaneInfo: @[plane(16, 5, 4, 64, 0, 320), plane(16, 5, 4, 64, 320, 320)]};
     surface = IOSurfaceCreate((__bridge CFDictionaryRef)bgra);
     require(surface, "verify BGRA two-plane IOSurfaceCreate");
     @autoreleasepool {
-        require([device newTextureWithDescriptor:desc(MTLPixelFormatBGRA8Unorm_sRGB, 16, 5) iosurface:surface plane:0] == nil,
-                "an sRGB key on a plain BGRA plane must fail the projection check");
+        auto srgb = [device newTextureWithDescriptor:desc(MTLPixelFormatBGRA8Unorm_sRGB, 16, 5) iosurface:surface plane:0];
+        require(srgb != nil && srgb.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB &&
+                srgb.bufferBytesPerRow == 64 && backingLength(srgb) == 320,
+                "an sRGB view on a 4-BPE BGRA plane must succeed within the plane bounds");
+        require([device newTextureWithDescriptor:desc(MTLPixelFormatRGBA16Float, 16, 5) iosurface:surface plane:0] == nil,
+                "an 8-BPE format on a 4-BPE BGRA plane must fail the copy-class check");
         require([device newTextureWithDescriptor:desc(MTLPixelFormatBGRA8Unorm, 17, 5) iosurface:surface plane:0] == nil,
                 "a descriptor wider than the plane is refused");
         CFRelease(surface);
     }
-    puts("CX2 plane projections, P010 row bytes and the sRGB rejection passed");
+    puts("CX2 plane projections, P010 row bytes, BGRA sRGB view and copy-class rejection passed");
 }
 
 // A 16x5 pitch-64 plane owns exactly 320 bytes; a 0x6d sentinel at 320 belongs

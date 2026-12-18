@@ -8,6 +8,11 @@
 struct DirectPlane {
     uint64_t offset, length;
     uint32_t width, height, pitch;
+    // Raw IOSurface geometry read before validation so diagnostics never
+    // report synthetic zeros when a format or bounds check rejects a plane.
+    uint64_t rawOffset;
+    size_t rawWidth, rawHeight, rawPitch;
+    const char* error;
 };
 
 static NAMDirectBuffer* importSurface(id<MTLDevice> device, IOSurfaceRef surface, const char*& error)
@@ -70,53 +75,113 @@ static NAMDirectBuffer* importSurface(id<MTLDevice> device, IOSurfaceRef surface
     return buffer;
 }
 
+// Derive a packed row pitch when an IOSurface leaves bytesPerRow absent (0)
+// while carrying a real backing and extent. Never claims past remainingBytes.
+static uint32_t deriveDirectSurfacePitch(size_t rawPitch, size_t width, size_t height,
+                                         uint64_t remainingBytes, const tex::FormatCaps* row) noexcept
+{
+    if (rawPitch)
+        return rawPitch <= UINT32_MAX ? uint32_t(rawPitch) : 0;
+    if (!row || !width || !height || !remainingBytes || width > UINT32_MAX || height > UINT32_MAX)
+        return 0;
+    const uint64_t bw = std::max<uint64_t>(1, row->bw);
+    const uint64_t bh = std::max<uint64_t>(1, row->bh);
+    const uint64_t xBlocks = (uint64_t(width) + bw - 1) / bw;
+    const uint64_t yBlocks = (uint64_t(height) + bh - 1) / bh;
+    if (!xBlocks || !yBlocks || !row->bytes || xBlocks > UINT32_MAX / row->bytes)
+        return 0;
+    const uint64_t packed = xBlocks * row->bytes;
+    if (packed > UINT32_MAX || packed > remainingBytes / yBlocks)
+        return 0;
+    return uint32_t(packed);
+}
+
 // The geometry and the exclusive ownership end of one surface plane. A plane
 // before the surface base, a missing backing, an offset or pitch that cannot
-// be expressed, or a descriptor format that is not the plane's projection all
-// yield a zero span, which the caller refuses.
-static DirectPlane planeSpan(IOSurfaceRef surface, NSUInteger plane, MTLPixelFormat format)
+// be expressed, or a descriptor format whose physical storage is incompatible
+// with the plane all yield a zero-length span with span.error set, while
+// preserving the raw IOSurface geometry for diagnostics.
+static DirectPlane planeSpan(IOSurfaceRef surface, NSUInteger plane, MTLTextureDescriptor* desc)
 {
     DirectPlane span{};
-    if (!surface || plane >= std::max(NSUInteger(1), IOSurfaceGetPlaneCount(surface)))
+    if (!surface || plane >= std::max(NSUInteger(1), IOSurfaceGetPlaneCount(surface))) {
+        span.error = "Direct IOSurface plane does not exist";
         return span;
+    }
     const auto planes = IOSurfaceGetPlaneCount(surface);
     const auto allocation = IOSurfaceGetAllocSize(surface);
     const auto code = IOSurfaceGetPixelFormat(surface);
     const auto address = uintptr_t(IOSurfaceGetBaseAddress(surface));
     // A non-planar surface carries its geometry in the base getters; plane 0
     // is the only plane it can name.
-    const auto pitch = planes ? IOSurfaceGetBytesPerRowOfPlane(surface, plane) : IOSurfaceGetBytesPerRow(surface);
-    const auto width = planes ? IOSurfaceGetWidthOfPlane(surface, plane) : IOSurfaceGetWidth(surface);
-    const auto height = planes ? IOSurfaceGetHeightOfPlane(surface, plane) : IOSurfaceGetHeight(surface);
-    if (!address || !pitch || pitch > UINT32_MAX || width > UINT32_MAX || height > UINT32_MAX)
-        return span;
+    const auto rawPitch = planes ? IOSurfaceGetBytesPerRowOfPlane(surface, plane) : IOSurfaceGetBytesPerRow(surface);
+    const auto rawWidth = planes ? IOSurfaceGetWidthOfPlane(surface, plane) : IOSurfaceGetWidth(surface);
+    const auto rawHeight = planes ? IOSurfaceGetHeightOfPlane(surface, plane) : IOSurfaceGetHeight(surface);
     const auto start = planes ? uintptr_t(IOSurfaceGetBaseAddressOfPlane(surface, plane)) : address;
-    if (!start)
+    const auto rawOffset = (address && start && start >= address) ? uint64_t(start - address) : 0;
+    span.rawPitch = rawPitch;
+    span.rawWidth = rawWidth;
+    span.rawHeight = rawHeight;
+    span.rawOffset = rawOffset;
+
+    if (!address || !allocation || !start) {
+        span.error = "empty Direct IOSurface backing";
         return span;
+    }
     // Normalize a nonzero import origin once: a plane below the surface base
     // is not an offset this driver can express.
-    const auto offset = start >= address ? start - address : UINT64_MAX;
-    if (offset >= allocation)
+    const auto offset = start >= address ? uint64_t(start - address) : UINT64_MAX;
+    if (offset >= allocation) {
+        span.error = "Direct IOSurface plane offset exceeds its allocation";
         return span;
-    // The descriptor's format must be the projection the surface plane
-    // carries. Depth and stencil aspects have several physical
-    // representations for one surface, so they stay inside their own family
-    // instead of demanding one exact row.
+    }
+    const MTLPixelFormat format = desc ? desc.pixelFormat : MTLPixelFormatInvalid;
+    const auto requested = format <= UINT32_MAX ? tex::metalKey(uint32_t(format)) : std::nullopt;
+    const auto* requestedCaps = requested ? tex::caps(*requested) : nullptr;
+    // Validate physical storage compatibility against the surface plane's
+    // projection (matching Apple's MTLIOAccelTexture bytes-per-element rule
+    // and DirectRenderC's copyClass check). Linear vs sRGB and channel swizzle
+    // variants sharing the same physical block/element size (e.g. BGRA8Unorm_sRGB
+    // on a 'BGRA' IOSurface) are valid; incompatible element sizes are refused.
     if (const auto projection = tex::planeProjection(code, uint32_t(plane), tex::Aspect::all)) {
         const bool depthFamily = projection->numeric == uint8_t(tex::Numeric::Depth) ||
                                  projection->numeric == uint8_t(tex::Numeric::Stencil);
-        if (format > UINT32_MAX)
-            return span;
-        const auto requested = tex::metalKey(uint32_t(format));
-        if (!requested)
-            return span;
-        if (depthFamily) {
-            const auto* row = tex::caps(*requested);
-            if (!row || !(row->aspects & (uint8_t(tex::AspectMask::depth) | uint8_t(tex::AspectMask::stencil))))
-                return span;
-        } else if (*requested != projection->physical) {
+        if (!requested || !requestedCaps) {
+            span.error = "unsupported Direct texture pixel format";
             return span;
         }
+        if (depthFamily) {
+            if (!(requestedCaps->aspects & (uint8_t(tex::AspectMask::depth) | uint8_t(tex::AspectMask::stencil)))) {
+                span.error = "Direct IOSurface format is incompatible with plane";
+                return span;
+            }
+        } else if (requestedCaps->copyClass != tex::requireCaps(projection->physical).copyClass) {
+            span.error = "Direct IOSurface format is incompatible with plane";
+            return span;
+        }
+    }
+    // Single-plane allocSize-only IOSurfaces carry width=height=bpr=0; use the
+    // requested descriptor extent in that case while strictly bounding against
+    // the real IOSurface allocation. Any surface with nonzero width/height keeps
+    // its reported plane extent.
+    const bool allocOnly = !planes && !rawPitch && !rawWidth && !rawHeight;
+    const size_t width = allocOnly && desc ? desc.width : rawWidth;
+    const size_t height = allocOnly && desc ? desc.height : rawHeight;
+    if (!width || !height || width > UINT32_MAX || height > UINT32_MAX) {
+        span.error = "Direct IOSurface plane has invalid dimensions";
+        return span;
+    }
+    const uint64_t remaining = allocation - offset;
+    const uint32_t pitch = deriveDirectSurfacePitch(rawPitch, width, height, remaining, requestedCaps);
+    if (!pitch) {
+        span.error = "Direct IOSurface texture exceeds its plane";
+        return span;
+    }
+    const uint64_t bh = requestedCaps ? std::max<uint64_t>(1, requestedCaps->bh) : 1;
+    const uint64_t yBlocks = (uint64_t(height) + bh - 1) / bh;
+    if (!rawPitch && yBlocks > remaining / pitch) {
+        span.error = "Direct IOSurface texture exceeds its plane";
+        return span;
     }
     // Bound the ownership by the actual plane extent, the nearest following
     // plane and the allocation. The import maps whole pages, but the texture
@@ -124,8 +189,8 @@ static DirectPlane planeSpan(IOSurfaceRef surface, NSUInteger plane, MTLPixelFor
     // needs beyond that end is staged, never claimed from a neighbor.
     uint64_t end = allocation;
     if (planes) {
-        if (uint64_t(height) <= (allocation - offset) / pitch)
-            end = offset + uint64_t(pitch) * height;
+        if (yBlocks <= remaining / pitch)
+            end = offset + uint64_t(pitch) * yBlocks;
         for (size_t i = 0; i < planes; ++i) {
             const auto next = uintptr_t(IOSurfaceGetBaseAddressOfPlane(surface, i));
             if (next > start && next - address < end)
@@ -136,6 +201,6 @@ static DirectPlane planeSpan(IOSurfaceRef surface, NSUInteger plane, MTLPixelFor
     span.length = end;
     span.width = uint32_t(width);
     span.height = uint32_t(height);
-    span.pitch = uint32_t(pitch);
+    span.pitch = pitch;
     return span;
 }

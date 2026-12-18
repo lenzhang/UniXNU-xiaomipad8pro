@@ -410,6 +410,7 @@ constexpr std::optional<Format> surfaceKey(uint32_t code) noexcept
 {
     switch (code) {
     case 'BGRA': return Format::bgra8_unorm;
+    case 'RGBA': return Format::rgba8_unorm;
     case 'RGhA': return Format::rgba16_float;
     case 'l10r': return Format::bgr10a2_unorm;
     case 'l64r': return Format::rgba16_unorm;
