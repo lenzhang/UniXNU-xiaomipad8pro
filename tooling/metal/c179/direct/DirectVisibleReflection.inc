@@ -17,6 +17,7 @@
 // name, vector, matrix, texture, sampler, reference) mapped onto the same
 // MTLType family real Metal returns.
 
+#include <CommonCrypto/CommonDigest.h>
 #include <map>
 #include <string>
 
@@ -379,8 +380,10 @@ static bool parseModule(const uint8_t* data, size_t size, Module& m)
 // The bitcode of one function inside a metallib container ("MTLB"), or the
 // whole buffer when it already is a single module.
 static bool functionBitcode(const uint8_t* data, size_t size, const std::string& name,
-                            const uint8_t*& bitcode, size_t& bitcodeSize)
+                            const uint8_t*& bitcode, size_t& bitcodeSize, const uint8_t** hash = nullptr)
 {
+    if (hash)
+        *hash = nullptr;
     if (size < 4 || std::memcmp(data, "MTLB", 4)) {
         bitcode = data;
         bitcodeSize = size;
@@ -414,6 +417,7 @@ static bool functionBitcode(const uint8_t* data, size_t size, const std::string&
         std::string entryName;
         uint64_t bitcodeOffset = 0, moduleSize = 0;
         bool haveOffset = false, haveSize = false;
+        const uint8_t* entryHash = nullptr;
         for (size_t p = at; end - p >= 4;) {
             if (!std::memcmp(data + p, "ENDT", 4))
                 break;
@@ -426,6 +430,8 @@ static bool functionBitcode(const uint8_t* data, size_t size, const std::string&
             const uint8_t* payload = data + p + 6;
             if (!std::memcmp(data + p, "NAME", 4))
                 entryName.assign(reinterpret_cast<const char*>(payload), strnlen(reinterpret_cast<const char*>(payload), length));
+            else if (!std::memcmp(data + p, "HASH", 4) && length == 32)
+                entryHash = payload;
             else if (!std::memcmp(data + p, "OFFT", 4) && length >= 24) {
                 std::memcpy(&bitcodeOffset, payload + 16, 8);
                 haveOffset = true;
@@ -439,6 +445,8 @@ static bool functionBitcode(const uint8_t* data, size_t size, const std::string&
             moduleSize <= bitcodeLength - bitcodeOffset) {
             bitcode = data + bitcodeAt + bitcodeOffset;
             bitcodeSize = size_t(moduleSize);
+            if (hash)
+                *hash = entryHash;
             return true;
         }
         at = end;
@@ -737,5 +745,57 @@ static NAMDirectVisibleSignature* directVisibleSignature(NAMDirectFunction* func
 {
     NAMDirectVisibleSignature* signature = directVisibleSignature(self);
     return signature ? signature->arguments : nil;
+}
+@end
+
+// -[MTLFunction bitCodeHash] is a pointer to 32 bytes (r^{?=[32C]}) that Core
+// Image copies into its pipeline cache key for every kernel it builds; the
+// missing selector answered NULL and CI::MetalKernel::MetalKernel dereferenced
+// it (the crash that follows the reflection fix). Real Metal returns the
+// SHA-256 the compiler stored for the function; take the library's own HASH tag
+// and hash the function name and library bytes when the library has none.
+typedef struct {
+    unsigned char bytes[32];
+} NAMDirectBitCodeHash;
+
+static NSData* directFunctionHash(NAMDirectFunction* function)
+{
+    static char key;
+    @synchronized(function) {
+        NSData* cached = objc_getAssociatedObject(function, &key);
+        if (!cached) {
+            NSData* bytes = function.libraryBytes;
+            NSString* name = function.entryName ?: function.name;
+            unsigned char digest[CC_SHA256_DIGEST_LENGTH] = {};
+            const uint8_t *bitcode = nullptr, *stored = nullptr;
+            size_t bitcodeSize = 0;
+            if (bytes.length && name.length &&
+                directVisible::functionBitcode(static_cast<const uint8_t*>(bytes.bytes), bytes.length, name.UTF8String,
+                                               bitcode, bitcodeSize, &stored) && stored) {
+                std::memcpy(digest, stored, sizeof(digest));
+            } else {
+                CC_SHA256_CTX context;
+                CC_SHA256_Init(&context);
+                if (name.length)
+                    CC_SHA256_Update(&context, name.UTF8String, CC_LONG(strlen(name.UTF8String)));
+                if (bytes.length)
+                    CC_SHA256_Update(&context, bytes.bytes, CC_LONG(bytes.length));
+                CC_SHA256_Final(digest, &context);
+            }
+            cached = [NSData dataWithBytes:digest length:sizeof(digest)];
+            objc_setAssociatedObject(function, &key, cached, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        return cached;
+    }
+}
+
+@interface NAMDirectFunction (NAMDirectBitCodeHash)
+- (const NAMDirectBitCodeHash*)bitCodeHash;
+@end
+
+@implementation NAMDirectFunction (NAMDirectBitCodeHash)
+- (const NAMDirectBitCodeHash*)bitCodeHash
+{
+    return reinterpret_cast<const NAMDirectBitCodeHash*>(directFunctionHash(self).bytes);
 }
 @end

@@ -58,6 +58,36 @@ std::string describe(id function)
     return out;
 }
 
+// Core Image builds its CIKernelLibrary on its own default device (the real system device on
+// this host) and reads the reflection of what that device compiles. Make that device answer
+// with the Direct library compiled from the same source and options, which is what Core Image
+// gets on the pad, and let Core Image consolidate it with its FOSL reflection: before the
+// fix this stored into the empty Metal argument vector and crashed.
+static id<MTLDevice> gDirect;
+
+void coreImageKernels(id<MTLDevice> direct)
+{
+    gDirect = direct;
+    id<MTLDevice> real = MTLCreateSystemDefaultDevice();
+    const SEL selector = @selector(newLibraryWithSource:options:error:);
+    Method method = class_getInstanceMethod(object_getClass(real), selector);
+    const IMP original = method_getImplementation(method);
+    __block int compiled = 0;
+    method_setImplementation(method, imp_implementationWithBlock(^id(id, NSString* source, MTLCompileOptions* options, NSError** error) {
+        ++compiled;
+        // The replaced selector is in the `new` family: the caller owns what it returns.
+        id<MTLLibrary> library = [gDirect newLibraryWithSource:source options:options error:error];
+        return (__bridge id)CFBridgingRetain(library);
+    }));
+    NSArray* kernels = [CIKernel kernelsWithString:
+        @"kernel vec4 dm95FishEye(sampler image, vec2 center, float factor)\n"
+         "{ vec2 v = destCoord() - center; return sample(image, samplerTransform(image, center + v * factor)); }\n"
+         "kernel vec2 dm95MirrorEdge(vec2 sZ)\n{ return vec2(abs(sZ.x), sZ.y); }\n"];
+    method_setImplementation(method, original);
+    printf("dm95 coreimage compiled=%d kernels=%lu\n", compiled, (unsigned long)kernels.count);
+    require(compiled > 0 && kernels.count == 2, "dm95 Core Image must build both kernels over Direct libraries");
+}
+
 } // namespace dm95Fixture
 
 static void dm95(id<MTLDevice> device, char** argv)
@@ -80,5 +110,6 @@ static void dm95(id<MTLDevice> device, char** argv)
         require(want.find("count=-1") == std::string::npos && want == got,
                 "dm95 Direct reflection of a Core Image function must equal the real Metal reflection");
     }
+    dm95Fixture::coreImageKernels(device);
     puts("dm95 Core Image visible-function reflection passed");
 }
