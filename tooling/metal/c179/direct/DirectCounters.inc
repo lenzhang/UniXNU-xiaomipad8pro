@@ -6,6 +6,14 @@
 
 @implementation NAMDirectCounter
 - (NSString*)name { return MTLCommonCounterTimestamp; }
+- (NSMethodSignature*)methodSignatureForSelector:(SEL)selector
+{
+    return [super methodSignatureForSelector:selector] ?: directProtocolSignature(self, selector);
+}
+- (void)forwardInvocation:(NSInvocation*)invocation
+{
+    forwardUnsupportedDirectInvocation(invocation);
+}
 @end
 
 @interface NAMDirectCounterSet : NSObject <MTLCounterSet>
@@ -17,6 +25,14 @@
 {
     static NSArray<id<MTLCounter>>* const counters = @[[NAMDirectCounter new]];
     return counters;
+}
+- (NSMethodSignature*)methodSignatureForSelector:(SEL)selector
+{
+    return [super methodSignatureForSelector:selector] ?: directProtocolSignature(self, selector);
+}
+- (void)forwardInvocation:(NSInvocation*)invocation
+{
+    forwardUnsupportedDirectInvocation(invocation);
 }
 @end
 
@@ -115,6 +131,14 @@ static bool directCounterWriteIndexValid(NSUInteger index, NSUInteger count)
 @end
 
 @implementation NAMDirectCounterStorage
+- (NSMethodSignature*)methodSignatureForSelector:(SEL)selector
+{
+    return [super methodSignatureForSelector:selector] ?: directProtocolSignature(self, selector);
+}
+- (void)forwardInvocation:(NSInvocation*)invocation
+{
+    forwardUnsupportedDirectInvocation(invocation);
+}
 - (instancetype)initWithDevice:(id<MTLDevice>)device count:(NSUInteger)count
 {
     if (!(self = [super init]))

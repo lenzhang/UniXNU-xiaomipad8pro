@@ -203,6 +203,14 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
 }
 
 @implementation NAMDirectIndirectCommand
+- (NSMethodSignature*)methodSignatureForSelector:(SEL)selector
+{
+    return [super methodSignatureForSelector:selector] ?: directProtocolSignature(self, selector);
+}
+- (void)forwardInvocation:(NSInvocation*)invocation
+{
+    forwardUnsupportedDirectInvocation(invocation);
+}
 - (void)edit:(void (^)(DirectICBRecord&, DirectICBResources&))update
 {
     [_owner editAt:_index update:update];

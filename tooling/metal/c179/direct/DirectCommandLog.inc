@@ -101,4 +101,12 @@ struct DirectLogRing {
 - (NSString*)label { return _label; }
 - (NSArray<NSString*>*)debugSignposts { return _debugSignposts; }
 - (MTLCommandEncoderErrorState)errorState { return _errorState; }
+- (NSMethodSignature*)methodSignatureForSelector:(SEL)selector
+{
+    return [super methodSignatureForSelector:selector] ?: directProtocolSignature(self, selector);
+}
+- (void)forwardInvocation:(NSInvocation*)invocation
+{
+    forwardUnsupportedDirectInvocation(invocation);
+}
 @end
