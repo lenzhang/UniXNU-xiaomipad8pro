@@ -14,9 +14,10 @@
 #import "Devices.h"
 #include "CameraOutput.h"
 
-// Private 27.x CoreMediaIO export (CoreMediaIO.tbd:51, no SDK header declares it): the stream-facing
-// position key AVFoundation reads to label a device front/back. Weak-import so a future OS that drops
-// the symbol still links and runs (uses are guarded on the symbol address being non-NULL).
+// Private CoreMediaIO exports (CoreMediaIO.tbd:21,51, no SDK header declares them). Weak-import so a future OS that drops
+// either symbol still links and runs (uses are guarded on the symbol address being non-NULL).
+extern CMIOExtensionProperty const CMIOExtensionPropertyDeviceManufacturer __attribute__((weak_import));
+// Stream-facing position key AVFoundation reads to label a device front/back.
 extern CMIOExtensionProperty const CMIOExtensionPropertyStreamPosition __attribute__((weak_import));
 
 static os_log_t gLog;

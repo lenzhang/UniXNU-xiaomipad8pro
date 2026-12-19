@@ -424,18 +424,36 @@ static void metadata(void)
   assert([provider.deviceSources[1].device.localizedName isEqualToString:PIANO_REAR_NAME]);
   for (PianoDeviceSource *device in provider.deviceSources) {
     assert(device.streamSource.stream.clockType == CMIOExtensionStreamClockTypeHostTime);
+    // AVFoundation classifies a DAL camera as built-in only when its transport is bltn/usb/pci and its
+    // device-level manufacturer starts with Apple. Without the device property DAL falls back to the
+    // provider manufacturer, which deliberately remains UniXNU-piano.
+    if (&CMIOExtensionPropertyDeviceManufacturer != NULL && CMIOExtensionPropertyDeviceManufacturer != nil) {
+      assert([device.availableProperties containsObject:CMIOExtensionPropertyDeviceManufacturer]);
+      CMIOExtensionDeviceProperties *deviceProperties =
+          [device devicePropertiesForProperties:device.availableProperties error:NULL];
+      CMIOExtensionPropertyState *manufacturer =
+          deviceProperties.propertiesDictionary[CMIOExtensionPropertyDeviceManufacturer];
+      assert([manufacturer.value hasPrefix:@"Apple"]);
+      assert(deviceProperties.transportType.unsignedIntValue == (uint32_t)'bltn');
+      assert([deviceProperties.model isEqualToString:@"Xiaomi Pad 8 Pro"]);
+    } else {
+      puts("SKIP device manufacturer checks: CMIOExtensionPropertyDeviceManufacturer is not exported by this macOS");
+    }
     dispatch_sync(provider.provider.clientQueue, ^{
       assert(set(device.streamSource, @(stream1080p), kCMTimeInvalid, kCMTimeInvalid));
       state(device.streamSource, stream1080p, 30, 30);
     });
   }
+  CMIOExtensionProviderProperties *providerProperties =
+      [provider providerPropertiesForProperties:provider.availableProperties error:NULL];
+  assert([providerProperties.manufacturer isEqualToString:@"UniXNU-piano"]);
 
   const int widths[] = {1280, 1632, 2040}, heights[] = {720, 918, 1536};
   const uint32_t sensors[] = {0, kPianoCameraFront, kPianoCameraRear};
   for (unsigned i = 0; i < 3; ++i) {
     PianoStreamSource *source = [[PianoStreamSource alloc] initWithWidth:widths[i] height:heights[i] sensor:sensors[i]];
     assert(source && source.formats.count == kPianoOutputFormatCount);
-    // The private stream position key: the real sensors answer it (AVCaptureDevicePosition Front=1, Back=2);
+    // The private stream position key: the real sensors answer it (AVCaptureDevicePosition Back=1, Front=2);
     // the pattern sensor stays unspecified. Skipped when the weak import did not bind: an OS whose CoreMediaIO does not
     // export the symbol (macOS 26, the CI runners) cannot answer it, which is what the product's guard is for.
     if (&CMIOExtensionPropertyStreamPosition != NULL && CMIOExtensionPropertyStreamPosition != nil) {
@@ -444,7 +462,7 @@ static void metadata(void)
       CMIOExtensionStreamProperties *p = [source streamPropertiesForProperties:source.availableProperties error:NULL];
       CMIOExtensionPropertyState *position = p.propertiesDictionary[CMIOExtensionPropertyStreamPosition];
       assert((position != nil) == real);
-      if (real) assert([position.value isEqualToNumber:@(sensors[i] == kPianoCameraFront ? 1 : 2)]);
+      if (real) assert([position.value isEqualToNumber:@(sensors[i] == kPianoCameraFront ? 2 : 1)]);
     } else if (sensors[i] != 0) {
       puts("SKIP stream position checks: CMIOExtensionPropertyStreamPosition is not exported by this macOS (a 27 export)");
     }
