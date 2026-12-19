@@ -194,6 +194,14 @@ com.apple.speech.speechdatainstallerd
 R2_GUI='
 com.apple.duetexpertd
 '
+# The clients of an R2 service. One that looked the service up while it was disabled holds an invalidated
+# NSXPCConnection and never retries: measured on a tablet 2026-12-19, Siri AI (com.apple.campo, started 11:00
+# with duetexpertd disabled) answered every Apps-grid request with NSCocoaErrorDomain 4099 and no new lookup for
+# 41 minutes after duetexpertd was enabled and running; one kickstart of com.apple.campo filled the grid at once.
+# So when R2 brings a service into a GUI session that is already up, its loaded clients are restarted once.
+R2_GUI_CLIENTS='
+com.apple.campo
+'
 
 say() {
   printf 'piano-boot-quiet: %s\n' "$*"
@@ -597,6 +605,8 @@ do_status() {
   [ "$r1_wait" -eq 0 ] || say "R1 pending: the one-time enable of $r1_wait label(s) waits for the next apply or login pass"
   r2_wait=$(r2_open)
   [ "$r2_wait" -eq 0 ] || say "R2 pending: the one-time enable of $r2_wait label(s) waits for the next apply or login pass"
+  check_r2
+  drift=$((drift + R2_DRIFT))
   pn=$(read_ac_powernap)
   if [ -f "$POWERNAP_ORIG" ] && [ "$pn" != 0 ]; then
     say "DRIFT AC powernap=$pn (expected 0)"
@@ -824,9 +834,10 @@ r2_open() {
 R2_GIVEN=0
 R2_WAIT=0
 R2_ERRS=0
+R2_KICK=0
 reenable_r2() {
   local dom label state eff cur after plist
-  R2_GIVEN=0; R2_WAIT=0; R2_ERRS=0
+  R2_GIVEN=0; R2_WAIT=0; R2_ERRS=0; R2_KICK=0
   : > "$R2_RECEIPT.new" || return 1
   [ ! -f "$R2_RECEIPT" ] || cat "$R2_RECEIPT" >> "$R2_RECEIPT.new"
   for label in $R2_GUI; do
@@ -873,6 +884,8 @@ reenable_r2() {
             continue
           fi
         fi
+        # The session is up: its clients may hold a dead connection to the service (R2_GUI_CLIENTS).
+        [ "$eff" = "$dom" ] && R2_KICK=1
         R2_GIVEN=$((R2_GIVEN + 1))
         say "restored $eff/$label: disabled before; enabled again for Apps grid (com.apple.proactive.appDirectory)"
         ;;
@@ -886,7 +899,44 @@ reenable_r2() {
     receipt_drop "$dom" "$label"
     printf '%s\t%s\t%s\n' "$dom" "$label" "$cur" >> "$R2_RECEIPT.keep"
   done < "$R2_RECEIPT"
-  mv -f "$R2_RECEIPT.keep" "$R2_RECEIPT"
+  mv -f "$R2_RECEIPT.keep" "$R2_RECEIPT" || return 1
+  [ "$R2_KICK" = 1 ] && restart_r2_clients
+  return 0
+}
+
+# Restart the loaded clients of the R2 services in the live GUI session (see R2_GUI_CLIENTS). A client that
+# is not loaded starts later and looks the service up fresh; a failed restart is reported, never fatal.
+restart_r2_clients() {
+  local client
+  for client in $R2_GUI_CLIENTS; do
+    job_loaded "$GUI_DOMAIN" "$client" || continue
+    if launchctl kickstart -k "$GUI_DOMAIN/$client" >/dev/null 2>&1; then
+      say "restarted $GUI_DOMAIN/$client: it looks the restored service up again"
+    else
+      say "WARN $GUI_DOMAIN/$client: restart failed; it keeps its old connection until it next starts"
+    fi
+  done
+}
+
+# DRIFT lines for the R2 labels: a service this policy says it restored must not read disabled again (an older
+# copy of this helper that still lists it, or anything else, turned it off: the Apps grid is empty again).
+# A label whose one-time enable is still open is pending, not drift. Whether the service answers is the
+# installed regression row appsgrid-appdirectory-served (tooling/regress/checks.tsv).
+R2_DRIFT=0
+check_r2() {
+  local label cur
+  R2_DRIFT=0
+  [ -f "$R2_RECEIPT" ] || return 0
+  domain_present "$GUI_DOMAIN" || return 0
+  for label in $R2_GUI; do
+    r2_has "$GUI_DOMAIN" "$label" || continue
+    r2_is_open "$GUI_DOMAIN" "$label" && continue
+    cur=$(read_override "$GUI_DOMAIN" "$label" 2>/dev/null || echo err)
+    if [ "$cur" = true ] || [ "$cur" = err ]; then
+      say "DRIFT $GUI_DOMAIN/$label override=$cur (R2 restored it: expected enabled)"
+      R2_DRIFT=$((R2_DRIFT + 1))
+    fi
+  done
 }
 
 # ---------------------------------------------------------------------------

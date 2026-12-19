@@ -140,6 +140,15 @@ bootstrap)
   grep -qxF "loaded $dom $lbl" "$db" || printf 'loaded %s %s\n' "$dom" "$lbl" >>"$db"
   exit 0
   ;;
+kickstart)
+  # launchctl kickstart -k <dom>/<label>: restarts a loaded job; an unknown one is an error.
+  target=$3
+  dom=${target%/*}
+  lbl=${target##*/}
+  grep -qxF "fail kickstart:$dom/$lbl" "$db" && exit 1
+  grep -qxF "loaded $dom $lbl" "$db" || exit 113
+  exit 0
+  ;;
 *)
   exit 2
   ;;
@@ -820,7 +829,69 @@ def run_tests():
         assert "com.apple.duetexpertd" in db["loaded"]["gui/501"]
         assert "com.apple.duetexpertd" not in (state / "receipt.tsv").read_text()
 
-    print("ALL 15 HOST UNIT TESTS PASSED (piano-boot-quiet.sh)")
+        # 16. Measured on a tablet 2026-12-19: Siri AI (com.apple.campo) had started while duetexpertd was
+        #     disabled; after duetexpertd was enabled and running, the Apps grid stayed empty (every request
+        #     answered NSCocoaErrorDomain 4099, no new lookup) until com.apple.campo was restarted. So an R2
+        #     enable in a GUI session that is already up restarts the loaded clients once; and --status reads
+        #     DRIFT when a label R2 says it restored is disabled again or not loaded in the live session.
+        def campo_kicks(start):
+            return [c for c in h.db()["calls"][start:] if c[0] == "kickstart"]
+
+        # a. Live gui/501 with Siri AI loaded: one kickstart of com.apple.campo, after the bootstrap.
+        fresh(disabled={"uid/501": {"com.apple.duetexpertd": "disabled"}},
+              loaded={"system": ["com.apple.mobileactivationd"], "gui/501": ["com.apple.weatherd", "com.apple.campo"]})
+        start = len(h.db()["calls"])
+        r_kick = h.run("--apply")
+        assert r_kick.returncode == 0 and " r2=1" in r_kick.stdout, r_kick.stdout + r_kick.stderr
+        calls = h.db()["calls"][start:]
+        assert campo_kicks(start) == [["kickstart", "-k", "gui/501/com.apple.campo"]], calls
+        boot_at = next(i for i, c in enumerate(calls) if c[0] == "bootstrap" and c[2].endswith("com.apple.duetexpertd.plist"))
+        kick_at = next(i for i, c in enumerate(calls) if c[0] == "kickstart")
+        assert boot_at < kick_at, calls
+        assert "restarted gui/501/com.apple.campo" in r_kick.stdout, r_kick.stdout
+        # Settled: the next apply restarts nothing.
+        start = len(h.db()["calls"])
+        assert h.run("--apply").returncode == 0 and campo_kicks(start) == []
+        r_st = h.run("--status")
+        assert r_st.returncode == 0 and "DRIFT" not in r_st.stdout, r_st.stdout
+
+        # b. The service was already enabled (override enabled or default): nothing is restarted.
+        fresh(disabled={"uid/501": {"com.apple.duetexpertd": "enabled"}},
+              loaded={"system": ["com.apple.mobileactivationd"],
+                      "gui/501": ["com.apple.duetexpertd", "com.apple.campo"]})
+        start = len(h.db()["calls"])
+        assert h.run("--apply").returncode == 0 and campo_kicks(start) == []
+
+        # c. Siri AI not loaded (it starts later and looks the service up fresh): no restart, no failure.
+        fresh(disabled={"uid/501": {"com.apple.duetexpertd": "disabled"}},
+              loaded={"system": ["com.apple.mobileactivationd"], "gui/501": ["com.apple.weatherd"]})
+        start = len(h.db()["calls"])
+        r_none = h.run("--apply")
+        assert r_none.returncode == 0 and " r2=1" in r_none.stdout and campo_kicks(start) == [], r_none.stdout
+
+        # d. A failed restart is reported and does not fail the policy run or reopen the R2 line.
+        fresh(disabled={"uid/501": {"com.apple.duetexpertd": "disabled"}},
+              loaded={"system": ["com.apple.mobileactivationd"], "gui/501": ["com.apple.campo"]},
+              fail_ops=["kickstart:gui/501/com.apple.campo"])
+        r_kf = h.run("--apply")
+        assert r_kf.returncode == 0 and "WARN gui/501/com.apple.campo" in r_kf.stdout, r_kf.stdout + r_kf.stderr
+        assert r2_file.read_text().strip() == "gui/501\tcom.apple.duetexpertd\ttrue"
+
+        # e. --status: a label R2 restored reads DRIFT (exit 1) when something disabled it again (on the
+        #    tablet: the older installed copy of this helper, which still listed it); enabled, it passes.
+        fresh(disabled={"uid/501": {"com.apple.duetexpertd": "disabled"}},
+              loaded={"system": ["com.apple.mobileactivationd"], "gui/501": ["com.apple.weatherd"]})
+        assert h.run("--apply").returncode == 0
+        r_ok = h.run("--status")
+        assert r_ok.returncode == 0 and "PASS" in r_ok.stdout and "DRIFT" not in r_ok.stdout, r_ok.stdout
+        db = h.db()
+        db["disabled"]["uid/501"]["com.apple.duetexpertd"] = "disabled"
+        db["loaded"]["gui/501"].remove("com.apple.duetexpertd")
+        h.save(db)
+        r_dis = h.run("--status")
+        assert r_dis.returncode == 1 and "DRIFT gui/501/com.apple.duetexpertd override=true (R2 restored it" in r_dis.stdout, r_dis.stdout
+
+    print("ALL 16 HOST UNIT TESTS PASSED (piano-boot-quiet.sh)")
 
 
 if __name__ == "__main__":
