@@ -59,9 +59,12 @@ static bool directDecimal(const char* text, uint64_t* value)
         return false;
     uint64_t parsed = 0;
     for (const char* c = text; *c; c++) {
-        if (*c < '0' || *c > '9' || parsed > UINT32_MAX)
+        if (*c < '0' || *c > '9')
             return false;
-        parsed = parsed * 10 + uint64_t(*c - '0');
+        const uint64_t digit = uint64_t(*c - '0');
+        if (parsed > (UINT64_MAX - digit) / 10)   // the real bound: uint64 overflow (was UINT32_MAX, review79)
+            return false;
+        parsed = parsed * 10 + digit;
     }
     *value = parsed;
     return parsed != 0;

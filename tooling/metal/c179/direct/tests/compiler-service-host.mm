@@ -250,6 +250,19 @@ static void unavailable(const char* file)
     check(first.length > 0 && [first isEqualToData:second], "unavailable: in-process compiles still work");
 }
 
+// The Versions/N parser: any uint64 the directory name holds, refusing only non-digits, zero and overflow
+// (review79: it refused every value above UINT32_MAX).
+static void versionDecimal()
+{
+    uint64_t v = 0;
+    check(directDecimal("31", &v) && v == 31, "decimal: a plain version");
+    check(directDecimal("5000000000", &v) && v == 5000000000ull, "decimal: above UINT32_MAX is a version");
+    check(directDecimal("18446744073709551615", &v) && v == UINT64_MAX, "decimal: the uint64 limit");
+    check(!directDecimal("18446744073709551616", &v), "decimal: overflow refused");
+    check(!directDecimal("12a", &v) && !directDecimal("", &v) && !directDecimal(nullptr, &v) &&
+          !directDecimal("0", &v), "decimal: non-digits, empty, null and zero refused");
+}
+
 int main(int argc, char** argv)
 {
     @autoreleasepool {
@@ -266,6 +279,8 @@ int main(int argc, char** argv)
             inProcessWeakLlvm(argv[2]);
         else if (mode == "faults")
             faults();
+        else if (mode == "decimal")
+            versionDecimal();
         else if (mode == "unavailable" && argc == 3)
             unavailable(argv[2]);
         else

@@ -93,6 +93,7 @@ informational = run("in-process-weak-llvm", [harness, "in-process-weak-llvm", fa
 print(f"info in-process compile with the weak LLVM image: rc={informational.returncode}"
       f"{' (called the fake LLVM: the failing shape)' if 'FAKE-LLVM-CALLED' in informational.stderr else ''}")
 run("faults", [harness, "faults"])
+run("decimal", [harness, "decimal"])
 run("unavailable", [absent, "unavailable", shader])
 print("PASS compiler-service-host" if not failed else f"FAIL compiler-service-host ({failed})")
 sys.exit(1 if failed else 0)
