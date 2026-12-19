@@ -61,8 +61,8 @@ int pf_pool_free(PfPool *p, uint64_t off, uint64_t bytes);
 /* 1 when [off, off+bytes) lies inside the currently allocated area (a sanity check for unmapping). */
 int pf_pool_holds(const PfPool *p, uint64_t off, uint64_t bytes);
 
-/* A detached inline invoke owns its pool span until a full matching reply or acknowledged PD release.
- * The caller holds the pool lock. Clearing the context makes a duplicate reply harmless. */
+/* An unanswered invoke owns its pool span until a full matching reply or proved PD exit.
+ * Quarantine also retains its mapped buffers. The caller holds the pool lock. */
 typedef struct {uint64_t context, offset, bytes;} PfLateInvoke;
 typedef enum {
     PF_INVOKE_FREE,

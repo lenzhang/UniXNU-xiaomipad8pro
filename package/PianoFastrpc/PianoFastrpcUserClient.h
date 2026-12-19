@@ -40,7 +40,7 @@ private:
     // The remote handles and dspqueue queues this client opened on the shared PD and has not closed (under gUserLock);
     // clientClose closes them on the DSP for it (closeRemote).
     PfUcRemoteTrack fRemote = {};
-    void closeRemote();
+    bool closeRemote();
     volatile uint32_t fAbort = 0;
     static const IOExternalMethodDispatch sMethods[PF_UC_METHOD_COUNT];
     static IOReturn methodInvoke(PianoFastrpcUserClient *self, void *ref, IOExternalMethodArguments *args);

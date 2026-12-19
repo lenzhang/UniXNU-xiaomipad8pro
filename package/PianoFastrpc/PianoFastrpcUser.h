@@ -81,7 +81,7 @@ int pf_uc_munmap(const void *owner, uint64_t dsp, uint64_t bytes);
 int pf_uc_memmap(const void *owner, int32_t handle, uint32_t flags, uint64_t offset, uint64_t length, uint64_t *vaddrout,
                  int32_t *dspStatus);
 int pf_uc_memunmap(const void *owner, int32_t handle, uint64_t vaddrout, int32_t *dspStatus);
-void pf_uc_release_buffers(const void *owner);
+void pf_uc_release_buffers(const void *owner, bool remote_quiesced);
 /* clientClose's DSP-side cleanup of a client's leftovers (PfUcRemoteTrack), counted in the state's user line. */
 void pf_uc_count_remote_close(uint32_t handles, uint32_t queues, uint32_t failures);
 
@@ -107,45 +107,57 @@ static inline const T *pf_uc_dispatch_entry(const T *table, uint32_t count, uint
     return index < 0 || (uint32_t)index >= count ? nullptr : &table[index];
 }
 
-/* What the client's close does with each of its buffers. The PD is shared and outlives the client, so a buffer the
- * DSP holds by its fd registration (MEM_MAP: dspqueue's state and queue buffers, which the DSP keeps writing after a
- * killed client's last packet) is neither unmapped nor freed: its owner is cleared and the registration stays until
- * the PD's release frees it (as a KEPT span). A remote-heap map goes back through INIT_MUNMAP, a plain buffer is
- * freed (Step 78 review P1: the unmap and the pool free at a client's death handed pages the DSP still wrote). */
-enum PfUcReleaseAction {PF_UC_RELEASE_FREE, PF_UC_RELEASE_MUNMAP, PF_UC_RELEASE_KEEP};
-static inline PfUcReleaseAction pf_uc_release_action(uint64_t remote_va, uint8_t map_fd)
+/* A shared PD can still write through a dead client's fd registrations. Request MEM_UNMAP only after
+ * quiescing the known DSP writers. Otherwise keep the registration until PD exit. */
+enum PfUcReleaseAction {PF_UC_RELEASE_FREE, PF_UC_RELEASE_MUNMAP, PF_UC_RELEASE_KEEP, PF_UC_RELEASE_MEMUNMAP};
+static inline PfUcReleaseAction pf_uc_release_action(uint64_t remote_va, uint8_t map_fd, bool remote_quiesced = false)
 {
-    return map_fd ? PF_UC_RELEASE_KEEP : remote_va ? PF_UC_RELEASE_MUNMAP : PF_UC_RELEASE_FREE;
+    if (map_fd) return remote_quiesced ? PF_UC_RELEASE_MEMUNMAP : PF_UC_RELEASE_KEEP;
+    return remote_va ? PF_UC_RELEASE_MUNMAP : PF_UC_RELEASE_FREE;
 }
 
 /* What a client left open on the shared PD (12-20; pad2 RAM boots 1 and 4: after a SIGKILLed dspqueue client the next
  * process's dspqueue_create answered 0x8000040e, while a properly closed one leaves the next create at 0). On Linux the
  * process's own PD dies with it; here every client shares ONE unsigned PD, so the kernel does what the dead client's
- * dspqueue_close / remote_handle_close would have done: close modules which may have imported the queues, then
- * cancel_wait_signal (7), destroy_queue (4), and close each queue handle. Recorded from the client's own successful
- * invokes. */
+ * dspqueue_close / remote_handle_close would have done: stop HTP sessions, close modules which may have imported
+ * the queues, then cancel_wait_signal (7), destroy_queue (4), and close each queue interface. */
 enum {PF_UC_TRACK_HANDLES = 32, PF_UC_TRACK_QUEUES = 32};
 struct PfUcRemoteTrack {
-    struct Handle {uint32_t handle; bool dspqueue;} handles[PF_UC_TRACK_HANDLES];
+    struct Handle {uint32_t handle; bool dspqueue, htp, started;} handles[PF_UC_TRACK_HANDLES];
     struct Queue {uint32_t handle; uint64_t id;} queues[PF_UC_TRACK_QUEUES];
     uint32_t nHandles, nQueues, dropped;   /* dropped: past the table (counted, the close then misses them) */
+    bool sawQueue, otherDma;              /* a shared PD with unknown producers requires conservative retention */
 
     static uint32_t method(uint32_t sc) {return (sc >> 24) & 0x1fu;}
     static uint32_t u32(const uint8_t *p) {uint32_t v; __builtin_memcpy(&v, p, 4); return v;}
     static uint64_t u64(const uint8_t *p) {uint64_t v; __builtin_memcpy(&v, p, 8); return v;}
+    template <size_t N>
+    static bool hasEntry(const uint8_t *name, uint32_t len, const char (&entry)[N]) {
+        for (uint32_t i = 0; name && i < len && name[i]; ++i) {
+            if (name[i] != '?') continue;
+            const uint32_t left = len - i - 1;
+            const uint8_t *symbol = name + i + 1;
+            return left >= N - 1 && !__builtin_memcmp(symbol, entry, N - 1) &&
+                   (left == N - 1 || !symbol[N - 1] || symbol[N - 1] == '&');
+        }
+        return false;
+    }
     static bool hasDspqueue(const uint8_t *name, uint32_t len) {
-        static const char key[] = "?dspqueue_rpc_skel_handle_invoke";
         static const char bare[] = "dspqueue_rpc";
         if (name && len == sizeof bare && !__builtin_memcmp(name, bare, sizeof bare)) return true;
-        for (uint32_t i = 0; name && i + sizeof key - 1 <= len; ++i)
-            if (!__builtin_memcmp(name + i, key, sizeof key - 1) &&
-                (i + sizeof key - 1 == len || !name[i + sizeof key - 1] || name[i + sizeof key - 1] == '&'))
-                return true;
-        return false;
+        return hasEntry(name, len, "dspqueue_rpc_skel_handle_invoke");
     }
     int findHandle(uint32_t h) const {
         for (uint32_t i = 0; i < nHandles; ++i) if (handles[i].handle == h) return (int)i;
         return -1;
+    }
+    void noteWait(uint32_t handle, uint32_t sc) {
+        const int i = findHandle(handle);
+        /* Only the queue wait has a known cancellation fence while the client is closing. */
+        if (i < 0 || !handles[i].dspqueue || sc != pf_sc(6, 0, 1)) otherDma = true;
+    }
+    bool mayUnmap(uint32_t failures) const {
+        return sawQueue && !otherDma && !failures && !dropped;
     }
     void dropQueues(uint32_t h, bool onlyId = false, uint64_t id = 0) {
         uint32_t w = 0;
@@ -161,7 +173,11 @@ struct PfUcRemoteTrack {
             const uint32_t h = u32(buf[2]), err = u32(buf[2] + 4);
             if (err || !h || findHandle(h) >= 0) return;
             if (nHandles == PF_UC_TRACK_HANDLES) {++dropped; return;}
-            handles[nHandles++] = {h, hasDspqueue(buf[1], (uint32_t)len[1])};
+            const bool dq = hasDspqueue(buf[1], (uint32_t)len[1]);
+            const bool htp = hasEntry(buf[1], (uint32_t)len[1], "htp_iface_skel_handle_invoke");
+            handles[nHandles++] = {h, dq, htp, false};
+            sawQueue |= dq;
+            otherDma |= !dq && !htp;
         } else if (handle == 0 && m == 1 && n >= 2 && buf[0] && len[0] >= 4 &&
                    buf[1] && len[1] >= 4 && !u32(buf[1])) {                                /* remotectl close */
             const uint32_t h = u32(buf[0]);
@@ -169,9 +185,15 @@ struct PfUcRemoteTrack {
             if (i < 0) return;
             handles[i] = handles[--nHandles];
             dropQueues(h);
-        } else if (handle != 0) {
+        } else {
             const int i = findHandle(handle);
-            if (i < 0 || !handles[i].dspqueue) return;
+            if (i < 0) {otherDma = true; return;}
+            if (handles[i].htp) {
+                if (m == 2) handles[i].started = true;
+                if (m == 3) handles[i].started = false;
+                return;
+            }
+            if (!handles[i].dspqueue) return;
             if (m == 3 && n == 2 && buf[1] && len[1] >= 8) {                                  /* create_queue */
                 if (nQueues == PF_UC_TRACK_QUEUES) {++dropped; return;}
                 queues[nQueues++] = {handle, u64(buf[1])};
@@ -182,12 +204,17 @@ struct PfUcRemoteTrack {
     }
     /* The remote modules can have imported queues, so close those modules first. Keep the queue interface open
      * through cancellation and destruction. Returns the count written (at most cap). */
-    enum Kind {CANCEL, DESTROY, CLOSE};
+    enum Kind {CANCEL, DESTROY, CLOSE, STOP_HTP};
     struct Step {Kind kind; uint32_t handle; uint64_t id;};
     uint32_t plan(Step *out, uint32_t cap) const {
         uint32_t k = 0;
-        for (uint32_t i = nHandles; i > 0; --i)
-            if (!handles[i - 1].dspqueue && k < cap) out[k++] = {CLOSE, handles[i - 1].handle, 0};
+        for (uint32_t i = nHandles; i > 0; --i) {
+            const Handle &h = handles[i - 1];
+            if (!handles[i - 1].dspqueue && k < cap) {
+                if (h.started) out[k++] = {STOP_HTP, h.handle, 0};
+                if (k < cap) out[k++] = {CLOSE, h.handle, 0};
+            }
+        }
         for (uint32_t i = 0; i < nHandles; ++i) {
             if (!handles[i].dspqueue) continue;
             if (k < cap) out[k++] = {CANCEL, handles[i].handle, 0};
@@ -211,6 +238,10 @@ struct PfUcCloseCall {
         handle = step.handle;
         closeErr = 0;
         switch (step.kind) {
+        case PfUcRemoteTrack::STOP_HTP:
+            sc = pf_sc(3, 0, 0);
+            count = 0;
+            break;
         case PfUcRemoteTrack::CANCEL:
             sc = pf_sc(7, 0, 0);
             count = 0;

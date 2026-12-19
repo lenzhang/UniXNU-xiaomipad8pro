@@ -767,6 +767,61 @@ static void remote_track(void)
     const uint64_t lens[4] = {8, 8, 8, 8};
     t.note(0, pf_sc(0, 2, 2), none, lens, 4);
     CHECK(t.nHandles == 0);
+
+    // llama returns 0 from main with a started HTP importer, a live queue and a parked receive thread.
+    // The next llama session uses the same DSP PD. Its queue init fails while any old state survives.
+    bool pdQueueState = false;
+    for (uint64_t session = 1; session <= 2; ++session) {
+        auto nextInit = [&] {return pdQueueState ? 0x8000040eu : 0;};
+        CHECK_EQ(nextInit(), 0);
+        pdQueueState = true;
+        t = {};
+        constexpr uint32_t queueHandle = 2966832, htpHandle = 7000;
+        const uint64_t queueId = 0x400000000ull + session;
+        open(dq, queueHandle, 0);
+        create(queueHandle, queueId);
+        t.noteWait(queueHandle, pf_sc(6, 0, 1));
+        open(htp, htpHandle, 0);
+        uint8_t start[48] = {};
+        const uint8_t *const startArgs[] = {start};
+        const uint64_t startLengths[] = {sizeof start};
+        pf_put64(start + 8, queueId);
+        t.note(htpHandle, pf_sc(2, 1, 0), startArgs, startLengths, 1);
+
+        // Task exit removes the CPU owner. The DSP never sees a userland stop, destroy, or close.
+        bool processing = true, htpOpen = true, waiting = true, queue = true;
+        CHECK_EQ(nextInit(), 0x8000040eu);
+        n = t.plan(s, 16);
+        CHECK_EQ(n, 5);
+        uint32_t teardownFailures = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            PfUcCloseCall call{};
+            call.build(s[i]);
+            if (call.handle == htpHandle && call.sc == pf_sc(3, 0, 0) && call.count == 0) {
+                processing = false;
+            } else if (call.handle == 0 && call.sc == pf_sc(1, 1, 2) && call.count == 3) {
+                const uint32_t target = pf_get32(call.args[0].bounce);
+                if (target == htpHandle && !processing) htpOpen = false;
+                else if (target == queueHandle && !queue && !waiting) pdQueueState = false;
+                else ++teardownFailures;
+            } else if (call.handle == queueHandle && call.sc == pf_sc(7, 0, 0) && call.count == 0) {
+                waiting = false;
+            } else if (call.handle == queueHandle && call.sc == pf_sc(4, 1, 0) && call.count == 1 &&
+                       pf_get64(call.args[0].bounce) == queueId && !processing && !htpOpen && !waiting) {
+                queue = false;
+            } else {
+                ++teardownFailures;
+            }
+        }
+        CHECK_EQ(teardownFailures, 0);
+        CHECK_EQ(nextInit(), 0);
+        CHECK_EQ(pf_uc_release_action(0, 1, t.mayUnmap(teardownFailures)), PF_UC_RELEASE_MEMUNMAP);
+        CHECK_EQ(pf_uc_release_action(0, 1, t.mayUnmap(teardownFailures + 1)), PF_UC_RELEASE_KEEP);
+        t.note(htpHandle, pf_sc(3, 0, 0), nullptr, nullptr, 0);
+        CHECK_EQ(t.plan(s, 16), 4);  // an explicit HTP stop needs no second stop
+        t.noteWait(htpHandle, pf_sc(5, 1, 0));
+        CHECK_EQ(pf_uc_release_action(0, 1, t.mayUnmap(0)), PF_UC_RELEASE_KEEP);
+    }
 }
 
 // ---- IOKit's default locking (pad2 12-19 RAM boot 3, a spindump): XNU puts every external method under the
@@ -800,7 +855,8 @@ static void default_locking_off(void)
     CHECK(close != std::string::npos && closeEnd != std::string::npos);
     if (close != std::string::npos && closeEnd != std::string::npos) {
         const std::string c = text.substr(close, closeEnd - close);
-        const size_t cr = c.find("closeRemote();"), rb = c.find("pf_uc_release_buffers(this);");
+        const size_t cr = c.find("const bool remoteQuiesced = closeRemote();");
+        const size_t rb = c.find("pf_uc_release_buffers(this, remoteQuiesced);");
         CHECK(cr != std::string::npos && rb != std::string::npos && cr < rb);
     }
     CHECK(text.find("if (!rc && !out.retval) noteRemote(self->fRemote, in, scratch);") != std::string::npos);
@@ -826,6 +882,14 @@ static void wait_send_order()
     CHECK(lock < check && check < send && send < unlock && unlock < wait && wait != std::string::npos);
     CHECK(text.find("wired = allocateDma(size, range);") != std::string::npos);
     CHECK(text.find("if (allocation) returnDma(allocation, backing.bytes);") != std::string::npos);
+    CHECK(text.find("const bool released = acknowledged || gPdExitNotified;") != std::string::npos);
+    CHECK(text.find("if (!gRetirePool || gPool.used_bytes)") != std::string::npos);
+    CHECK(text.find("if (idle) releaseIdlePool();") != std::string::npos);
+    const auto release = text.find("void pf_uc_release_buffers(");
+    const auto unmap = text.find("pf_uc_memunmap(owner, handle, buffer.mapFdVa, &dspStatus)", release);
+    const auto keep = text.find("continue;", unmap);
+    const auto freeBuffer = text.find("pf_uc_free_buffer(owner, handle);", release);
+    CHECK(release < unmap && unmap < keep && keep < freeBuffer && freeBuffer != std::string::npos);
 }
 
 // ---- the pool's lifetime ----
@@ -2732,10 +2796,8 @@ static void late_inline_reply(void)
     CHECK_S(first, 0);
     const PfLateInvoke payload{0x10110, (uint64_t)first, bytes};
     PfLateInvoke late{};
-    // An unsent or completed invoke needs no retention. A lost mapped or
-    // management reply cannot safely detach from the shared PD.
+    // An unsent or completed invoke needs no retention.
     CHECK_EQ(pf_invoke_dma_finish(&late, payload, false, false), PF_INVOKE_FREE);
-    CHECK_EQ(pf_invoke_dma_finish(&late, payload, true, false), PF_INVOKE_QUARANTINE);
     CHECK_EQ(late.context, 0);
     CHECK_EQ(pf_invoke_dma_finish(&late, payload, true, true), PF_INVOKE_DETACH);
     // The first caller has timed out and closed. The next client and listener can still allocate.
@@ -2750,6 +2812,13 @@ static void late_inline_reply(void)
     CHECK_S(pf_pool_alloc(&pool, 128, nullptr), first);
     CHECK(pf_pool_holds(&pool, (uint64_t)again, bytes));
     CHECK(pf_pool_holds(&pool, (uint64_t)listener, bytes));
+    // A lost mapped or management reply quarantines the PD. Keep its payload record
+    // so a confirmed PD exit can also return the span when no reply will ever arrive.
+    CHECK_EQ(pf_invoke_dma_finish(&late, payload, true, false), PF_INVOKE_QUARANTINE);
+    CHECK(pf_pool_holds(&pool, (uint64_t)first, bytes));
+    CHECK_EQ(late.context, payload.context);
+    CHECK_EQ(pf_pool_retire_invoke(&pool, &late, late.context), 1);
+    CHECK_EQ(pool.used_bytes, 2 * bytes);
 }
 
 static void dma_pool()

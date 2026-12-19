@@ -167,7 +167,10 @@ static IOReturn invokeReply(IOExternalMethodArguments *args, PfUcInvokeOut out, 
 // What the client opened and created on the shared PD, from its own successful invokes (the inline args' bounces
 // carry the reply here, before finishInvoke frees them).
 static void noteRemote(PfUcRemoteTrack &track, const PfUcInvokeIn *in, const PfUcScratch *scratch) {
-    if (in->n > 4) return;                                   // every recorded shape has at most 4 args
+    if (in->n > 4) {
+        track.note(in->handle, in->sc, nullptr, nullptr, 0);  // every tracked reply shape has at most 4 args
+        return;
+    }
     const uint8_t *buf[4];
     uint64_t len[4];
     const uint32_t n = in->n;
@@ -216,6 +219,7 @@ IOReturn PianoFastrpcUserClient::methodInvokeWait(PianoFastrpcUserClient *self, 
         return kIOReturnNoMemory;
     }
     int rc = stageInvoke(self->fTask, self, in, scratch);
+    if (!rc) self->fRemote.noteWait(in->handle, in->sc);
     IOLockUnlock(lock);
     if (!rc) rc = pf_uc_invoke(in->handle, in->sc, scratch->kern, in->n, scratch->wire, &out.retval, opt.timeoutMs, &self->fAbort);
     rc = finishInvoke(self->fTask, in, scratch, rc);
@@ -363,8 +367,8 @@ IOReturn PianoFastrpcUserClient::clientClose() {
     IOLock *lock = pf_uc_lock();
     IOLockLock(lock);
     fClosed = true;
-    closeRemote();
-    pf_uc_release_buffers(this);
+    const bool remoteQuiesced = closeRemote();
+    pf_uc_release_buffers(this, remoteQuiesced);
     IOLockUnlock(lock);
     // Only this connection ends. The provider owns the shared PD and listener.
     terminate();
@@ -381,8 +385,8 @@ struct PfCloseScratch {
 static_assert(sizeof(PfCloseScratch) <= sizeof(PfUcScratch), "close reuses the ordinary invoke scratch");
 }
 
-void PianoFastrpcUserClient::closeRemote() {
-    if (!fRemote.nHandles && !fRemote.dropped) return;
+bool PianoFastrpcUserClient::closeRemote() {
+    if (!fRemote.nHandles && !fRemote.dropped) return fRemote.mayUnmap(0);
     uint32_t handles = 0, queues = 0, failures = fRemote.dropped;
     // Available under gUserLock even when memory is too tight for a new scratch allocation.
     PfCloseScratch *const w = static_cast<PfCloseScratch *>(fScratch);
@@ -397,8 +401,10 @@ void PianoFastrpcUserClient::closeRemote() {
         else if (step.kind == PfUcRemoteTrack::DESTROY) ++queues;
         else if (step.kind == PfUcRemoteTrack::CLOSE) ++handles;
     }
+    const bool remoteQuiesced = fRemote.mayUnmap(failures);
     fRemote = {};
     pf_uc_count_remote_close(handles, queues, failures);
+    return remoteQuiesced;
 }
 bool PianoFastrpcUserClient::start(IOService *provider) {return IOUserClient::start(provider);}
 void PianoFastrpcUserClient::stop(IOService *provider) {IOUserClient::stop(provider);}
