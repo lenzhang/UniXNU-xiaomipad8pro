@@ -128,7 +128,8 @@ the configured down margin. The accumulated 50 ms busy-burst rule can request th
 requests under every ceiling. These constants are native KGSL-style behavior, not proof of an identical stock governor.
 
 The display-bound rule (`machdep.piano_gpu_dcvs_display_bound`, on by default) is a light floor only since 2026-12-20: at
-least the 550 MHz display OPP (607 MHz on this table) while a window is 3 % busy or more, with its 410 ms idle extension.
+at least the display floor - the first OPP at or above 550 MHz whose DDR vote reaches 10.7 GB/s, 734 MHz (GMU level 9) on
+piano's table - while a window is 3 % busy or more, with its 410 ms idle extension.
 Until then a window within 250 ms of display activity also jumped to the top clock at 3 % busy and lifted the sustain limit,
 which held the Apps grid at 1,100 MHz between its bursts on pad1 (`why=top`, 17-20 % busy). Neither KGSL's msm-adreno-tz
 nor drm/msm's simple_ondemand has such a jump. A load now reaches the top through the rules above only: a saturated one

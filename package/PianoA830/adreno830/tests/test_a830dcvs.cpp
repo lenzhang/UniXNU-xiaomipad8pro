@@ -2123,7 +2123,7 @@ static void testDisplayBoundDesktop()
      * load keeps it there. */
     CHECK(countLevel(burst2,11)==250);
     /* Second quiet phase: five windows at the top (the down rule waits for six after a raise), four at 832 MHz, then the light floor -
-     * 734 MHz in this table, 607 MHz on piano's. */
+     * 734 MHz here as on piano's table (the first OPP at or above 550 MHz whose DDR vote reaches 10.7 GB/s). */
     CHECK(countLevel(quiet2,11)==5 && countLevel(quiet2,10)==4 && countLevel(quiet2,9)==241 && quiet2[249]==9);
     displayBoundTraceCases+=4;
 }
