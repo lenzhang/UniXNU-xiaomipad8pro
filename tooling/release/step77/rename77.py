@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rename a sealed Step 76 kit's logs for Step 77.
+"""Rename a sealed Step 76 kit's logs for Step 77 (derived from rc1/rename76.py; KC dir: KC77_KIT or the default).
 
 rename77.py [--dry-run] PAD K TIP PURE DYL BENCH WHAT POLD INST REL KC9
 Only PAD1, POLD=75, INST=76, REL=77 is accepted. Default apply edits build logs;
@@ -22,10 +22,10 @@ assert re.fullmatch(r'[0-9a-f]{40}', new) and re.fullmatch(r'[0-9a-f]{9}', kc9)
 instpath = f'{SCRATCH}/wt-s36p55/out/step36p{inst}-{pad}'
 poldpath = f'{SCRATCH}/wt-s36p55/out/step36p{pold}-{pad}'
 KCOLD = '/Volumes/extssd2tb/scratch/s36p65-staging/audited-kcs-s36p65'
-KCNEW = '/Volumes/extssd2tb/scratch/s36p77-staging/audited-kcs-s36p77'
+KCNEW = os.environ.get('KC77_KIT', '/Volumes/extssd2tb/scratch/s36p77-staging/audited-kcs-s36p77')
 KCLINE_NEW = f'KCs, kernel and forward ADT = S36p77 (audited beta1 collection, kc_source_commit {kc9}: '
-KCTAIL = '): video-camera KC release (KC map 77 -> 77, beta1-only)"'
-COMMENT = "Step 3.6.77's own audited beta1 collection (KC map 77 -> 77, beta1-only): video-camera KC release"
+KCTAIL = '): own KC, kPianoDpuYuvDefault 0 (KC map 77 -> 77, beta1-only; KC inputs identical to the tip)"'
+COMMENT = "Step 3.6.77's own audited beta1 collection (KC map 77 -> 77, beta1-only): KC + userland release"
 MARK = '\x01'
 P = ('\x02KCDIR\x02', '\x02KCLINE\x02', '\x02KCPROV\x02', '\x02KCCOMMENT\x02', '\x02PRED\x02')
 seen = set()
@@ -76,10 +76,13 @@ for path in sorted(Path(K, 'logs').iterdir()):
                               f"'recipe': '{SCRATCH}/nam-s37/build.sh at claude/next {new[:9]}:", text)
         assert count == 1, (path.name, 'recipe line')
         text, count = re.subn(r"\n(\s*)'USERLAND release S(?:76|77) \([^)]*\) of [^']*',",
-            lambda m: f"\n{m.group(1)}'BATCHED KC + userland release S77 (video-camera KC) of {pad} over its installed Step 3.6.76 ({what})',",
+            lambda m: f"\n{m.group(1)}'KC + USERLAND release S77 (display batch 1x) of {pad} over its installed Step 3.6.76 ({what})',",
             text)
         assert count == 1, (path.name, 'release line')
         assert f"{pad} ledger is not S36p{inst}'" in text
+        assert 'display batch 1w' not in text, 'stale 1w batch label left in the seal script'
+        if new[:9] != '11c43bb08':
+            assert '11c43bb08' not in text, 'stale S76 producer sha left in the seal script'
         for guard in ("{pins['kc_26c60_sha256'][:8] if 'kc_26c60_sha256' in pins else 'omitted'}",
                       "'26c60': {'old': o_pins.get('kc_26c60_sha256'), 'new': pins.get('kc_26c60_sha256')}",
                       "'26c60': pins.get('kernel_26c60')"):
