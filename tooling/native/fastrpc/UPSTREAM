@@ -23,7 +23,26 @@ qualcomm/fastrpc (github.com/qualcomm/fastrpc), BSD-3-Clause (LICENSE in this di
   include/AEEStdErr.h: unchanged except trailing whitespace (the AEE_* error-code defines).
   include/AEEStdDef.h: unchanged except trailing whitespace (the AEEResult/AEEUID base types; dspqueue.h and the htp_iface shim read it).
   include/dspqueue.h: verbatim (the asynchronous DSP packet queue API's declarations; ggml-hexagon's driver
-    glue compiles against it — the implementations are ours, see below).
+    glue compiles against it).
+  src/dspqueue_darwin.c: the CPU side of the DSP packet queue, a port of src/dspqueue/dspqueue_cpu.c (the
+    Qualcomm BSD-3-Clause licence header kept at the top of the file). Taken as is: the packet format, the
+    shared block's layout, the signalling protocol (the wait counts, the early wakeup packets, the statistics),
+    the create/close/export/write/read/peek entry points and their error answers, the FastRPC-signal path (a send
+    thread and a receive thread per process over the static interface's signal / wait_signal). Taken and changed:
+    the driver-signalling (dspsignal) path is not taken (this driver has none; fastrpc_get_cap says so), the
+    multi-domain queue is not taken (one queue, one DSP; dspqueue_request answers AEE_EUNSUPPORTED), the
+    process status notifications are not served (the code only warns, as the reference does), the DSP
+    toolchain's FARF/VERIFY are two local macros (DSPQUEUE_TRACE=1 logs to stderr), and the buffer lookups run
+    over this port's fastrpc_buffer_ref (remote_darwin.c). Two deliberate fixes against the reference:
+    dspqueue_create's failure path destroys the space condition it initialized (the reference destroyed the
+    packet one twice), and the read path publishes the freed space (barrier_full) before it looks at the DSP
+    writer's wait count, as the reference's write path already does for the reader's.
+  include/dspqueue_shared.h: the queue's shared-memory layout, taken from inc/dspqueue_shared.h (licence header
+    kept; the multi-domain queue struct is not taken). The layout is what the DSP-side library agrees on and
+    must not change.
+  src/dspqueue_rpc.h and src/dspqueue_rpc_stub.c: NOT copies. The method order and the parameter kinds of
+    idl/dspqueue_rpc.idl (and the interface's URI of inc/dspqueue_rpc.h) are taken as data, like remotectl's;
+    the host client stub is hand-written to the qaic conventions (BSD-2-Clause-Patent, ours).
   LICENSE: verbatim (the project's BSD-3-Clause licence text).
 
   Not taken: everything of the runtime the kernel side replaces or S4 does not need — the ioctl wrapper
@@ -31,7 +50,9 @@ qualcomm/fastrpc (github.com/qualcomm/fastrpc), BSD-3-Clause (LICENSE in this di
   IOServiceOpen/IOConnectCallMethod/IOConnectMapMemory64 on the PianoFastrpc user client), the session and
   context framework (src/fastrpc_context.c, fastrpc_mem/notif/perf/pm/procbuf/cap/log/config), the reverse
   services (apps_std/apps_mem/remotectl skeletons and adsp_default_listener — the kernel's file service
-  serves them), the dspqueue/dspsignal/adspmsgd stacks, the daemons (dsprpcd/cdsprpcd), the config parser,
+  serves them), the dspsignal/adspmsgd stacks and the DSP side of the queue (src/dspqueue/dspqueue_dsp.c and
+  the rest of the DSP library: the DSP-side libggml-htp-v79.so is built elsewhere and never shipped), the
+  daemons (dsprpcd/cdsprpcd), the config parser,
   and the prebuilt DSP binaries of test/ (fetched at run time when needed, never committed here).
 
 The wire shapes the port produces are pinned by the S3 kernel's host tests (package/PianoFastrpc) and this
@@ -41,10 +62,11 @@ format taken as data, like the S3 kernel did.
 
 New here (BSD-2-Clause-Patent, UniXNU-piano): include/cdsprpc_darwin.h (the user client's ABI structures
 and the transport seam), src/remote_darwin.c, src/rpcmem_darwin.c, src/transport_ioconnect.c (the only
-replaced file — the Linux ioctl wrapper's job), src/dspqueue_stub.c (the dspqueue API's answers on this
-port: AEE_EUNSUPPORTED — the kernel has no dspqueue service yet, so ggml-hexagon's session init fails
-cleanly and llama.cpp falls back to the CPU), src/transport.h, build-fastrpc.sh,
-tests/fastrpc_port_host.cpp, README.md, LLAMA-HEXAGON.md, tests/llama_hexagon_smoke.cpp (the built backend's dlopen/dlsym smoke against this port), build-llama-hexagon.sh, and llama-shim/ (the compile shims for
+replaced file — the Linux ioctl wrapper's job; its mem_map/mem_unmap/invoke_wait ops are the dspqueue step's),
+src/dspqueue_rpc.h and src/dspqueue_rpc_stub.c (the queue's RPC client, written by hand), src/transport.h,
+build-fastrpc.sh, tests/fastrpc_port_host.cpp, tests/dspqueue_host.cpp (the queue against a fake DSP),
+tests/red-before.sh (the old sources against the new expectations), ../piano-fastrpc-dspqueue/ (the pad
+gate's probe), README.md, LLAMA-HEXAGON.md, tests/llama_hexagon_smoke.cpp (the built backend's dlopen/dlsym smoke against this port), build-llama-hexagon.sh, and llama-shim/ (the compile shims for
 ggml-hexagon's host side: domain.h re-declares the SDK header's shapes from the public API's own types,
 and llama-shim/htp_iface/{htp_iface.h,htp_iface_stub.c} are the hand-written host client of
 ggml-hexagon's htp_iface.idl to the qaic-generated stubs' wire conventions — primIn packing at natural

@@ -114,6 +114,7 @@ Every directory with an `UPSTREAM` provenance file:
 | `package/PianoXhciHost/` | GPL-2.0-or-later | our own code |
 | `package/SoftwareAES/` | BSD-2-Clause-Patent | UniXNU/SoftwareAES `4a45326da5c2cd6fe6813d79ee43db20805628af` |
 | `tooling/native/fastrpc/` (FastRPC public API headers) | BSD-3-Clause | qualcomm/fastrpc `8f59273` (`LICENSE` and `UPSTREAM` included) |
+| `tooling/native/fastrpc/src/dspqueue_darwin.c`, `tooling/native/fastrpc/include/dspqueue_shared.h` (the DSP packet queue's CPU side, a port of `src/dspqueue/dspqueue_cpu.c` and `inc/dspqueue_shared.h`) | BSD-3-Clause | qualcomm/fastrpc `8f5927397d1b7c87e6724cb1ddbde956a7f34cab` (Qualcomm licence headers kept; changes listed in `tooling/native/fastrpc/UPSTREAM`) |
 | `tooling/native/fastrpc/` (Hexagon host backend build and HTP interface) | MIT | ggml-org/llama.cpp `e1f7593c3` (upstream host sources built from an external checkout, local client shim follows the HTP IDL) |
 | `third_party/irext/` | MIT | github.com/irext/core `471f9688a6639dab16b74c7be26e02a3dbd359b2` (verbatim copy, `LICENSE.txt` included) |
 | `tooling/bootimg/darwinboot/` | BSD-2-Clause-Patent | UniXNU/DarwinBoot `8544957e04bdc43e2aac9243764ac16979f15c42` (`packed_ramdisk.py` verbatim) |

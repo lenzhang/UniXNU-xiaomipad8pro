@@ -21,6 +21,9 @@
 #include "../src/transport.h"
 #include "../../piano-fastrpc-hello/hello_module.h"
 #include "calculator_skel.h"
+// the dspqueue port's tests (tests/dspqueue_host.cpp): a fake DSP behind the fake user client
+void dspqueue_host_tests();
+extern unsigned dspqueue_host_checks, dspqueue_host_failures;
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -836,7 +839,11 @@ static void buffer_maps(void)
     const unsigned calls = gFake.memMapCalls;
     CHECK_S(fastrpc_mmap(ADSP_DOMAIN_ID, fc, c, 0, 4096, FASTRPC_MAP_FD), AEE_EBADPARM);
     CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, -1, c, 0, 4096, FASTRPC_MAP_FD), AEE_EBADPARM);
-    CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, fc, c, 4096, 4096, FASTRPC_MAP_FD), AEE_EBADPARM);
+    // fd 0 is no buffer handle: the kernel refuses it, and it never matches a free registration slot
+    CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, 0, c, 0, 4096, FASTRPC_MAP_FD), AEE_EBADPARM);
+    CHECK_S(fastrpc_buffer_ref(CDSP_DOMAIN_ID, 0, 0, nullptr, nullptr), AEE_ENOSUCHMAP);
+    CHECK_S(fastrpc_munmap(CDSP_DOMAIN_ID, 0, c, 4096), AEE_ENOSUCHMAP);
+    CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, fc, c, 4096, 4096, FASTRPC_MAP_FD), AEE_EBADPARM);   // the reference's own rule: offset 0
     CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, fc, c, 0, 0, FASTRPC_MAP_FD), AEE_EBADPARM);
     CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, fc, c, 0, 4096, FASTRPC_MAP_RESERVED), AEE_EBADPARM);
     CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, fc, c, 0, 4096, (enum fastrpc_map_flags)17), AEE_EBADPARM);
@@ -1046,6 +1053,10 @@ int main()
     // the seam cleared: the cached no-driver transport answers again
     remote_handle h = INVALID_HANDLE;
     CHECK_S(remote_handle_open("calculator", &h), AEE_ECONNREFUSED);
+    // the queue library, against its own fake DSP (tests/dspqueue_host.cpp; it installs a transport and clears it)
+    dspqueue_host_tests();
+    checks += dspqueue_host_checks;
+    failures += dspqueue_host_failures;
     printf("fastrpc port host tests: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;
 }

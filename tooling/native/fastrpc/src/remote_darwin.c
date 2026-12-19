@@ -253,6 +253,7 @@ static struct PfMapRec gMaps[PF_MAP_SLOTS];
 static pthread_mutex_t gMapLock = PTHREAD_MUTEX_INITIALIZER;
 
 static struct PfMapRec *mapOf(int fd) {
+    if (fd <= 0) return NULL;                        /* a free slot is fd 0: it is never a registration (handles start at 1) */
     for (unsigned i = 0; i < PF_MAP_SLOTS; ++i)
         if (gMaps[i].fd == fd) return &gMaps[i];
     return NULL;
@@ -270,7 +271,8 @@ static int mapFlagsOk(uint32_t flags) {
 
 int fastrpc_mmap(int domain, int fd, void *addr, int offset, size_t length, enum fastrpc_map_flags flags) {
     if (!queueDomain(domain)) return AEE_EBADPARM;
-    if (fd < 0 || offset != 0 || !length) return AEE_EBADPARM;
+    /* fd is the user client's buffer handle on this port (they start at 1); the reference's other rules follow */
+    if (fd <= 0 || offset != 0 || !length) return AEE_EBADPARM;
     if (!mapFlagsOk((uint32_t)flags)) return AEE_EBADPARM;
     PfTransport *t = pf_port_transport();
     if (!t || !t->invoke) return AEE_ECONNREFUSED;

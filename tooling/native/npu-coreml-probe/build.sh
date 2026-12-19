@@ -10,10 +10,10 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 repo=$(cd -- "$here/../../.." && pwd -P)
 fastrpc=$repo/tooling/native/fastrpc
 exec xcrun --sdk macosx clang -arch arm64e -mmacosx-version-min=15.0 -O2 -Wall -Wextra -Werror -fobjc-arc \
-    -I "$fastrpc/include" -I "$repo/tooling/native/piano-fastrpc-hello" \
+    -I "$fastrpc/include" -I "$fastrpc/src" -I "$repo/tooling/native/piano-fastrpc-hello" \
     "$here/npu-coreml-probe.mm" \
     "$fastrpc/src/remote_darwin.c" "$fastrpc/src/rpcmem_darwin.c" \
-    "$fastrpc/src/transport_ioconnect.c" "$fastrpc/src/dspqueue_stub.c" \
+    "$fastrpc/src/transport_ioconnect.c" "$fastrpc/src/dspqueue_darwin.c" "$fastrpc/src/dspqueue_rpc_stub.c" \
     -o "${1:-$here/npu-coreml-probe}" \
     -lc++ \
     -framework CoreML -framework Foundation -framework IOKit \
