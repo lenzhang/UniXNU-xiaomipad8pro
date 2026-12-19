@@ -3,6 +3,7 @@
 """Check the switcher menu patch and, with --fd, its presence in a built piano firmware volume."""
 import argparse
 import lzma
+import re
 import sys
 import uuid
 from pathlib import Path
@@ -25,6 +26,61 @@ MEMORY_PLAN_MARKERS = (MEMORY_PLAN_MARKER, 'memory-plan L%u'.encode('utf-16le'),
 CARVEOUT_ROW = 'PIL_Reserved'
 GUARD_ARM_DEBUG = 'DEBUG ((DEBUG_ERROR, "piano-guard: Gunyah watchdog %a, restart reason bootloader\\n",'
 GUARD_ARM_FD_MARKER = b'piano-guard: Gunyah watchdog %a, restart reason bootloader\n'
+
+# --require-loader, the FD of a kit that ships the loader boot_a with its logo (2026-12-17, defects 1-3 before macOS draws):
+# no debug text reaches the panel, and the boot logo readers are compiled in. Print (L"...") goes to ConOut, the panel, as
+# UTF-16; DEBUG ((...)) goes to the firmware's log (its buffer and the serial console) as ASCII.
+UTF16 = lambda text: text.encode('utf-16le')
+BOOT_LOGO_ESP_PATH = '\\EFI\\UniXNU\\boot-logo.bin'
+# mu-silicium 0003: the firmware reads the ESP before its first boot picture (SimpleFbDxe installs this protocol until then).
+BOOT_PICTURE_PENDING_GUID = uuid.UUID('214F699C-A7DF-480F-971C-B9C21F146559').bytes_le
+LOADER_VOLUME_MARKERS = (
+    (MEMORY_PLAN_MARKER, 'the probed memory plan logs through DEBUG (D1, darwinboot 0006)'),
+    (b'piano-guard: previous boot', 'the Gunyah guard logs through DEBUG (pianoPkg 0009)'),
+    (b'DARWINBOOT: boot logo esp=', 'DarwinBoot reads the boot logo from the targeted ESP (darwinboot 0011)'),
+    (BOOT_PICTURE_PENDING_GUID, 'the firmware reads the ESP before its first boot picture (mu-silicium 0003)'),
+)
+# Text of the installed line's FD that reached the panel on every boot (BOOT-FINAL.md defects 2 and 3, 2026-12-18).
+LOADER_VOLUME_REFUSED = (
+    (UTF16('memory-plan L%u'), 'memory-plan line on the panel (Print, before D1)'),
+    (UTF16('piano-guard'), 'guard event on the panel (Print)'),
+    (UTF16('hand-off L%u'), 'hand-off dump on the panel (Print)'),
+)
+# Every UTF-16 (ConOut) line of DarwinBoot a loader FD may hold: its failure paths, and the one degraded path (the window
+# shrunk to the largest run). Anything else is debug text on the panel.
+DARWINBOOT_PANEL_LINES = frozenset((
+    'DARWINBOOT: %s attr %lx size %lu limit %lu',
+    'DARWINBOOT: __PRELINK_INFO rejected (%d: %a); refusing boot',
+    'DARWINBOOT: boot args rejected at %lu',
+    'DARWINBOOT: boot refused: %r; firmware retained',
+    'DARWINBOOT: ramdisk layout rejected, %lu bytes',
+    'DARWINBOOT: unsupported inputs or exception level; firmware retained',
+    'DARWINBOOT: used %lu window %lu kernel %lu ramdisk %lu',
+    'DARWINBOOT: window 0x%lx requested, 0x%lx taken (largest run) at 0x%lx',
+))
+
+
+def darwinboot_panel_lines(volume):
+    """The UTF-16 (ConOut) lines of DarwinBoot a firmware volume holds, each up to its newline."""
+    lines = set()
+    for found in re.finditer(re.escape(UTF16('DARWINBOOT:')), volume):
+        lines.add(volume[found.start():found.start() + 2 * 200].decode('utf-16le', errors='replace').split('\n')[0])
+    return lines
+
+
+def loader_volume_checks(volume):
+    """[(ok, message)] of a built firmware volume that a kit ships as the loader's: the readers and the DEBUG-only log lines
+    are in, and no debug text goes to the panel."""
+    checks = [(marker in volume, ('built FD: ' if marker in volume else 'built FD lacks: ') + what)
+              for marker, what in LOADER_VOLUME_MARKERS]
+    # One copy of the path per reader (the firmware's and DarwinBoot's: separate modules).
+    checks.append((volume.count(UTF16(BOOT_LOGO_ESP_PATH)) >= 2,
+                   'built FD: both readers name ' + BOOT_LOGO_ESP_PATH + ' (mu-silicium 0003, darwinboot 0011)'))
+    checks += [(marker not in volume, 'built FD has no ' + what) for marker, what in LOADER_VOLUME_REFUSED]
+    extra = sorted(darwinboot_panel_lines(volume) - DARWINBOOT_PANEL_LINES)
+    checks.append((not extra, 'built FD holds no DarwinBoot panel line outside its failure paths'
+                  + ('' if not extra else ': ' + '; '.join(repr(line) for line in extra))))
+    return checks
 
 
 def guard_uses_debug_only(patch):
@@ -65,6 +121,9 @@ def main():
     parser.add_argument('--require-efi-map', action='store_true',
                         help='require the EFI-map audit marker, and the probed memory plan (a DarwinBoot with darwinboot 0006) or, '
                              'before 0006, the extra-RAM handoff')
+    parser.add_argument('--require-loader', action='store_true',
+                        help='require the loader\'s FD: no debug text on the panel (the plan and the guard log through DEBUG, no '
+                             'DarwinBoot ConOut line outside failure paths) and both boot logo readers')
     picker = parser.add_mutually_exclusive_group()
     picker.add_argument('--require-picker', action='store_true', help='require the picker with neutral sprites')
     picker.add_argument('--private-picker', '--require-private-sprites', action='store_true',
@@ -73,6 +132,8 @@ def main():
     args = parser.parse_args()
     if args.require_efi_map and args.fd is None:
         parser.error('--require-efi-map requires --fd')
+    if args.require_loader and args.fd is None:
+        parser.error('--require-loader requires --fd')
     if (args.require_picker or args.private_picker) and args.fd is None:
         parser.error('picker checks require --fd')
     patch = (R / 'firmware/patches/unixnu/0003-UniXNULib-piano-boot-flag-menu-actions.patch').read_text()
@@ -236,6 +297,8 @@ def main():
                            'built FD contains the probed memory plan (darwinboot 0006)' if probed
                            else 'built FD contains the extra-RAM handoff'))
             checks.append((b'piano-efi-map-audit\0' in volume, 'built FD contains the EFI-map audit handoff'))
+        if args.require_loader:
+            checks.extend(loader_volume_checks(volume))
     for ok, message in checks:
         print(('PASS ' if ok else 'FAIL ') + message)
     failures = sum(not ok for ok, _ in checks)
