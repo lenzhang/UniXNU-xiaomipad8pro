@@ -288,7 +288,9 @@ void testOutOfOrderEnqueueCommit(id<MTLDevice> device, id<MTLTexture> target)
     }
 
     waitB2.joinAndCheck(rendersBeforeB2 + 1, "dm33 b2 did not wait for its render submission");
-    waitB3.joinAndCheck(rendersBeforeB3 + 2, "dm33 b3 did not wait for both b2 and b3 render submissions");
+    // Adjacent render-only buffers share one drain; the wait still returns
+    // only after both have executed and completed in FIFO order.
+    waitB3.joinAndCheck(rendersBeforeB3 + 1, "dm33 b3 did not wait for the joined b2 and b3 render submission");
     [b0 waitUntilCompleted];
     [b1 waitUntilCompleted];
     require(b0.status == MTLCommandBufferStatusCompleted && b1.status == MTLCommandBufferStatusCompleted &&
@@ -384,7 +386,7 @@ void testTransientCrossProcessEvent(id<MTLDevice> device, id<MTLTexture> target)
     }
 
     waitB3.joinAndCheck(rendersBeforeB3 + 1, "dm33 b3 did not wait for its render pass submission");
-    waitB4.joinAndCheck(rendersBeforeB4 + 2, "dm33 b4 did not wait for both b3 and b4 render submissions");
+    waitB4.joinAndCheck(rendersBeforeB4 + 1, "dm33 b4 did not wait for the joined b3 and b4 render submission");
     [b1 waitUntilCompleted];
     [b2 waitUntilCompleted];
     [bMid waitUntilCompleted];
