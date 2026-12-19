@@ -105,6 +105,16 @@ extern "C" size_t piano_phase3_host_events(DirectHostFenceEvent*, size_t);
 extern "C" void piano_phase3_host_gl_device(void* device);
 extern "C" unsigned piano_phase3_host_gl_device_handed();
 extern "C" size_t piano_phase3_host_command_stream(uint8_t*, size_t);
+// The kernel's GL surface client (type 0 on the accelerator; selectors 20/21/22) as the GL drawable uses it.
+struct DirectHostGLBrokerStats {
+    unsigned opens = 0, closes = 0, queries = 0, registers = 0, unregisters = 0, removed = 0, badPorts = 0;
+};
+// SkyLight's bind of a window surface in this task (selector 7 + 9): the size and mode Query answers.
+extern "C" void piano_phase3_host_gl_bind(uint32_t sid, uint32_t width, uint32_t height, uint32_t flags);
+extern "C" void piano_phase3_host_gl_refuse_open(bool refuse);
+// The pair registered for `sid` (IOSurface IDs resolved from the send rights), its generation, and the totals.
+extern "C" void piano_phase3_host_gl_broker(uint32_t sid, uint32_t ids[2], uint64_t* generation, bool* inUse,
+                                            DirectHostGLBrokerStats* totals);
 
 // What the mock found when a submission retired: the submission, a range one of its draws read, and how that was no
 // longer as it was at submit (its BO freed, unmapped or remapped in flight; a range left without its BO, or holding other
