@@ -8,6 +8,7 @@
 #ifndef PIANO_FASTRPC_USERCLIENT_H
 #define PIANO_FASTRPC_USERCLIENT_H
 #include <IOKit/IOUserClient.h>
+#include "PianoFastrpcUser.h"
 
 class PianoFastrpcUserClient : public IOUserClient {
     OSDeclareDefaultStructors(PianoFastrpcUserClient)
@@ -36,7 +37,7 @@ private:
     void *fWaitScratch = nullptr;
     bool fWaitBusy = false;
     volatile uint32_t fAbort = 0;
-    static const IOExternalMethodDispatch sMethods[9];
+    static const IOExternalMethodDispatch sMethods[PF_UC_METHOD_COUNT];
     static IOReturn methodInvoke(PianoFastrpcUserClient *self, void *ref, IOExternalMethodArguments *args);
     static IOReturn methodInvokeWait(PianoFastrpcUserClient *self, void *ref, IOExternalMethodArguments *args);
     static IOReturn methodAlloc(PianoFastrpcUserClient *self, void *ref, IOExternalMethodArguments *args);

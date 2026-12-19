@@ -18,6 +18,8 @@
 #include "../PianoFastrpcPlan.h"
 #include "../PianoFastrpcReply.h"
 #include "../PianoFastrpcUser.h"
+// The userland's selector numbers: identical tokens or this file does not compile (-Werror, macro redefinition).
+#include "../../../tooling/native/fastrpc/include/cdsprpc_darwin.h"
 #include "../PianoFastrpcWire.h"
 #include "../PianoFastrpcPool.h"
 #include "../PianoFastrpcFiles.h"
@@ -462,6 +464,28 @@ static void invoke_option(void)
         CHECK_EQ(pf_get64(req + 16), 0x1800);
     }
     CHECK_EQ(PF_INVOKE_HEADER_BYTES + PF_INVOKE_MAX_ARGS * PF_INVOKE_ARG_BYTES, 784);   // the fixed structure
+}
+
+// ---- the user client's dispatch: one table entry per selector (pad2 12-19: the table base was handed to
+// IOUserClient::externalMethod, which ran entry 0 (invoke) for every selector: each ALLOC answered 0xe00002c2) ----
+static void dispatch_table(void)
+{
+    struct Entry { int id; };
+    const Entry table[PF_UC_METHOD_COUNT] = {{0}, {1}, {2}, {3}, {4}, {5}, {6}, {-7}, {8}, {9}};
+    for (uint32_t sel = 0; sel < PF_UC_METHOD_COUNT; ++sel) {
+        const Entry *e = pf_uc_dispatch_entry(table, PF_UC_METHOD_COUNT, sel);
+        if (sel == PF_UC_SEL_RESERVED7) { CHECK_EQ(e == nullptr, true); continue; }
+        CHECK_EQ(e == &table[sel], true);           // the selector's own entry, never the table base
+        CHECK_EQ(e->id, (int)sel);
+    }
+    CHECK_EQ(pf_uc_dispatch_entry(table, PF_UC_METHOD_COUNT, PF_UC_METHOD_COUNT) == nullptr, true);
+    CHECK_EQ(pf_uc_dispatch_entry(table, PF_UC_METHOD_COUNT, 0xffffffffu) == nullptr, true);
+    CHECK_EQ(pf_uc_dispatch_entry(table, 8, PF_UC_SEL_MEM_MAP) == nullptr, true);   // a short table: never past its end
+    CHECK_EQ(pf_uc_dispatch_entry(table, PF_UC_METHOD_COUNT, PF_UC_SEL_ALLOC)->id, 1);
+    CHECK_EQ(pf_uc_dispatch_entry(table, PF_UC_METHOD_COUNT, PF_UC_SEL_MEM_MAP)->id, 8);
+    CHECK_EQ(pf_uc_dispatch_entry(table, PF_UC_METHOD_COUNT, PF_UC_SEL_MEM_UNMAP)->id, 9);
+    CHECK_EQ(PF_UC_SEL_MEM_MAP, 8u);                // the userland's numbers (cdsprpc_darwin.h)
+    CHECK_EQ(PF_UC_SEL_MEM_UNMAP, 9u);
 }
 
 // ---- the pool's lifetime ----
@@ -2572,6 +2596,7 @@ int main(int argc, char **argv)
     wire();
     builders();
     invoke_option();
+    dispatch_table();
     pool();
     dma_pool();
     dma_copies();

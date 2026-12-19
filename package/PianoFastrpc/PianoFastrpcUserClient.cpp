@@ -294,7 +294,7 @@ IOReturn PianoFastrpcUserClient::methodMemUnmap(PianoFastrpcUserClient *self, vo
     return rc == ETIMEDOUT ? kIOReturnTimeout : rc ? kIOReturnError : kIOReturnSuccess;
 }
 
-const IOExternalMethodDispatch PianoFastrpcUserClient::sMethods[9] = {
+const IOExternalMethodDispatch PianoFastrpcUserClient::sMethods[PF_UC_METHOD_COUNT] = {
     {reinterpret_cast<IOExternalMethodAction>(&methodInvoke), 0, kIOUCVariableStructureSize, 0, sizeof(PfUcInvokeOut)},
     {reinterpret_cast<IOExternalMethodAction>(&methodAlloc), 0, kIOUCVariableStructureSize, 0, sizeof(PfUcAllocOut)},
     {reinterpret_cast<IOExternalMethodAction>(&methodFree), 0, kIOUCVariableStructureSize, 0, sizeof(PfUcSimpleOut)},
@@ -302,6 +302,7 @@ const IOExternalMethodDispatch PianoFastrpcUserClient::sMethods[9] = {
     {reinterpret_cast<IOExternalMethodAction>(&methodMunmap), 0, kIOUCVariableStructureSize, 0, sizeof(PfUcSimpleOut)},
     {reinterpret_cast<IOExternalMethodAction>(&methodSetOption), 0, kIOUCVariableStructureSize, 0, sizeof(PfUcSimpleOut)},
     {reinterpret_cast<IOExternalMethodAction>(&methodGetInfo), 0, kIOUCVariableStructureSize, 0, sizeof(PfUcSimpleOut)},
+    {nullptr, 0, 0, 0, 0},   // 7: reserved (externalMethod answers kIOReturnUnsupported before the table)
     {reinterpret_cast<IOExternalMethodAction>(&methodMemMap), 0, kIOUCVariableStructureSize, 0, sizeof(PfUcMemMapOut)},
     {reinterpret_cast<IOExternalMethodAction>(&methodMemUnmap), 0, kIOUCVariableStructureSize, 0, sizeof(PfUcSimpleOut)},
 };
@@ -353,8 +354,10 @@ void PianoFastrpcUserClient::free() {
 
 IOReturn PianoFastrpcUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *arguments,
                                                 IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) {
-    if (selector >= sizeof sMethods / sizeof sMethods[0]) return kIOReturnUnsupported;
-    const uint32_t replyBytes = sMethods[selector].checkStructureOutputSize;
+    static_assert(sizeof sMethods / sizeof sMethods[0] == PF_UC_METHOD_COUNT, "one table entry per selector");
+    const IOExternalMethodDispatch *method = pf_uc_dispatch_entry(sMethods, PF_UC_METHOD_COUNT, selector);
+    if (!method || !method->function) return kIOReturnUnsupported;
+    const uint32_t replyBytes = method->checkStructureOutputSize;
     if (!arguments->structureOutput || arguments->structureOutputSize < replyBytes) return kIOReturnBadArgument;
     arguments->structureOutputSize = replyBytes;
     // An invoke with the wait option takes the user lock for its staging only (methodInvokeWait); every other
@@ -369,7 +372,7 @@ IOReturn PianoFastrpcUserClient::externalMethod(uint32_t selector, IOExternalMet
     IOLock *lock = pf_uc_lock();
     IOLockLock(lock);
     const IOReturn result = fClosed ? kIOReturnNotOpen :
-        IOUserClient::externalMethod(selector, arguments, const_cast<IOExternalMethodDispatch *>(sMethods),
+        IOUserClient::externalMethod(selector, arguments, const_cast<IOExternalMethodDispatch *>(method),
                                      target ? target : this, reference);
     IOLockUnlock(lock);
     return result;

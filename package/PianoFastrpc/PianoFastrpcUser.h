@@ -13,9 +13,25 @@
 extern "C" {
 #endif
 
-/* The user client's selectors (PianoFastrpcUserClient.cpp's table): invoke, alloc, free, mmap, munmap, set option,
- * DSP info, mem map, mem unmap. */
+/* The user client's selectors (PianoFastrpcUserClient.cpp's table, indexed by selector): invoke, alloc, free, mmap,
+ * munmap, set option, DSP info, (7 reserved), mem map, mem unmap. The numbers are the userland's
+ * (tooling/native/fastrpc/include/cdsprpc_darwin.h); the host test includes both headers, so a drift does not compile. */
 #define PF_UC_SEL_INVOKE 0u
+#define PF_UC_SEL_ALLOC 1u
+#define PF_UC_SEL_FREE 2u
+#define PF_UC_SEL_MMAP 3u
+#define PF_UC_SEL_MUNMAP 4u
+#define PF_UC_SEL_SET_OPTION 5u
+#define PF_UC_SEL_GET_INFO 6u
+#define PF_UC_SEL_RESERVED7 7u
+#define PF_UC_SEL_MEM_MAP 8u
+#define PF_UC_SEL_MEM_UNMAP 9u
+#define PF_UC_METHOD_COUNT 10u
+/* The table entry for a selector, or -1 (out of range, or the reserved 7): kIOReturnUnsupported. */
+static inline int pf_uc_method_index(uint32_t selector)
+{
+    return selector < PF_UC_METHOD_COUNT && selector != PF_UC_SEL_RESERVED7 ? (int)selector : -1;
+}
 #define PF_UC_INVOKE_MS 10000u        /* an ordinary invoke's wait: the unsigned shell's close teardown holds its
                                       * control thread for seconds without answering (ANA-fn-fastrpc-e0201) */
 
@@ -77,6 +93,15 @@ int pf_uc_set_option(uint32_t request_id, uint32_t value);
 int pf_uc_get_info(uint32_t attribute_id, uint32_t *capability);
 
 #ifdef __cplusplus
+}
+/* The ONE entry IOUserClient::externalMethod is given: XNU checks and calls exactly the dispatch it is handed, so the
+ * table base would run entry 0 (invoke) for every selector (pad2 12-19: every ALLOC answered kIOReturnBadArgument from
+ * methodInvoke's size check). */
+template <typename T>
+static inline const T *pf_uc_dispatch_entry(const T *table, uint32_t count, uint32_t selector)
+{
+    const int index = pf_uc_method_index(selector);
+    return index < 0 || (uint32_t)index >= count ? nullptr : &table[index];
 }
 #endif
 #endif
