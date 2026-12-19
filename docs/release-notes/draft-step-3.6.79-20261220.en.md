@@ -3,8 +3,8 @@
 # DRAFT release notes — Step 3.6.79 candidate, December 20, 2026
 
 > **DRAFT: no public version or tag has been assigned.** This describes source candidate `aabb30405` plus tooling-only commit
-> `6b999047d`, not a published release. Final two-unit installed acceptance is still in progress, and a Step 3.6.80 may replace
-> this candidate. Nothing here authorizes a publish.
+> `6b999047d`, not a published release. Unit 1's installed runner finished **21 PASS / 0 FAIL**; unit 2 acceptance is still
+> in progress, and a Step 3.6.80 may replace this candidate. Nothing here authorizes a publish.
 >
 > **Developer preview; source only.** No Apple software, root volume, ready-to-flash image, vendor firmware or per-unit
 > calibration is distributed. Disk installation remains limited to the supported reference-unit layouts. Read
@@ -14,8 +14,8 @@
 **macOS:** 27.3 (26C5035r) · **Candidate:** Step 3.6.79 · **Test hardware:** the two Xiaomi Pad 8 Pro reference units ·
 **Build host:** Apple-silicon Mac; see the install guide for exact requirements.
 
-Every claim is labelled **tablet-targeted**, **RAM only**, **host-only**, or **being verified**. A targeted feature proof is not
-a final installed Step 79 acceptance result. The detailed evidence is in [results-20261220.md](../results-20261220.md).
+Every claim is labelled **installed**, **tablet-targeted**, **RAM only**, or **host-only**. A targeted feature proof is not
+a two-unit installed Step 79 acceptance result. The detailed evidence is in [results-20261220.md](../results-20261220.md).
 
 ## Highlights since the last public source
 
@@ -26,16 +26,16 @@ a final installed Step 79 acceptance result. The detailed evidence is in [result
 - **The desktop and Apps grid are usable.** The desktop remains clean after opening many apps, and the Apps grid and icons work.
   The graphics stack also includes newer Core Image, IOSurface, compute, WindowServer and recovery paths developed since
   December 7.
-- **Windowed OpenGL works in a targeted proof.** Chess shows the board and all 32 pieces; glwin rendered 412 frames in 14 s on
-  unit 1. Step 79 carries the direct GL drawable implementation. The renderer name still reads `(null)`.
+- **Windowed OpenGL works.** Chess shows the board and all 32 pieces; glwin rendered 412 frames in 14 s on
+  unit 1, and installed Step 79 Chess passed. The renderer name still reads `(null)`.
 - **Blender starts.** Shader compilation now goes through Apple's `MTLCompilerService`, avoiding the old in-process LLVM
   conflict. Its 3D viewport is still black.
 - **Maps receives a real overflow fix.** The Vulkan visibility stream grows after a GMEM overflow instead of leaving later
   frames without the required visibility data. Fast-zoom camera drift remains a separate open issue.
-- **The boot looks like a boot, not a debug console.** Unit 1 RAM video shows a centred, on-device-generated Apple logo and
-  progress bar with no debug text. Final installed cold-boot verification on both units remains part of acceptance.
+- **The boot looks like a boot, not a debug console.** Unit 1 RAM and installed cold-boot videos show a centred,
+  on-device-generated Apple logo and progress bar with no debug text. Unit 2's installed check remains.
 - **Lower graphics submission overhead.** Eligible pipelined SYSMEM render passes share one kernel job, up to engine and ABI
-  limits; host replay preserved pass commands and ordering. The Apps-grid and Weather thermal benefit is **being verified**.
+  limits. Unit 1 measured grid render-server jobs/s 1,038 -> 168 and Weather 3,682 -> 529, but temperatures did not improve.
 - **Hexagon NPU low-level calls advanced.** Unit 2 RAM tests pass rpcmem allocation, FastRPC mapping, dspqueue operations and
   2.5 MB inline. This is not a Core ML backend; larger inline allocation and post-kill queue re-creation still fail.
 - **Per-unit identity building blocks exist.** A private generator creates serial, MLB, ROM and UUID values without printing
@@ -56,10 +56,10 @@ re-benchmarked in that record. No benchmark binaries are included in this reposi
 
 | Evidence | Result |
 | --- | --- |
-| Installed two-unit Step 79 acceptance | **IN PROGRESS** — no final visual, stability and recovery verdict in this draft |
-| Unit 1 boot presentation | **RAM PASS** — logo, progress bar and no debug text; installed cold-boot carry-through still required |
+| Installed Step 79 acceptance | **Unit 1 PASS 21/0; unit 2 IN PROGRESS** — no final two-unit verdict |
+| Unit 1 boot presentation | **Installed PASS** — lead-judged logo/login sequence with no sampled debug text |
 | Unit 2 NPU | **RAM PASS for listed low-level calls** — not Core ML; the remaining failures are listed below |
-| QuickTime, camera discovery, clean desktop/Apps grid, Chess, Blender launch | **Tablet-targeted PASS** — final packaged Step 79 re-checks remain |
+| QuickTime, cameras, clean desktop/Apps grid, Chess, Blender launch | **Unit 1 installed PASS** — app tour 36/36; Blender alive 40 s |
 | Step 79 land chain | **Host PASS** — engine 166/0/4, bundle-host 240 cases, lazy engine, CA 12 scenarios, render suite |
 | FastRPC / dspqueue | **Host PASS** — 3,351,479/0 kernel checks, 5,527/0 port checks, 337/0 dspqueue checks |
 | Blender compiler-service test | **Host timing flake recorded** — one PASS; two runs failed only kill/replacement timing after the request had finished |
@@ -73,14 +73,13 @@ The full current list is [known-issues.md](../known-issues.md). In particular:
 
 - **RELEASE BLOCKER: per-unit identity is not enforced.** The generator is manual; the builders accept an omitted file and can
   retain the legacy shared serial. `IOPlatformUUID` also remains shared without a separate per-unit chip-ID migration.
-- **Apps grid and Weather run hot.** Step 79's submission-batching benefit is **being verified**, not measured.
-- **TODO (lead):** fill in Apps-grid render-server jobs/s `<APPS_GRID_JOBS_S>` and Weather process CPU
-  `<WEATHER_CPU_PERCENT>` from the 60-second Step 79 rows in both language versions before publication.
+- **Apps grid and Weather still run hot.** Unit 1's Step 79 rows measured 168 grid render-server jobs/s and 181.1 % Weather
+  process CPU; submission rates fell, but CPU/GPU temperatures did not improve. Smoothness and temperature are follow-up priorities.
 - **Weather particles are not drawn.** The fix is pending after Step 79.
 - **Safari VP9/AV1 hardware decode fails after some uptime.** A chunked decoder-arena fix is host-only and intended for the
   next kernel collection.
 - **On-screen keyboard drag over the bare desktop is 17-22 fps.** The cause is open.
-- **Maps camera drifts on fast zoom.**
+- **Maps camera drifts on fast zoom.** Installed Step 79 did record 0 visibility overflows and 0 direct failures.
 - **Music (FairPlay) does not work.**
 - **Blender's 3D viewport is black.** Its launch fix does not fix the viewport.
 - **NPU is not connected to Core ML; approximately 10 MB inline and post-kill queue creation fail.**

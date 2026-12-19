@@ -10,8 +10,9 @@ device repository.
 > [!WARNING]
 > **Step 3.6.79 developer-preview candidate (source only; public version and tag to be assigned).** Experimental, not for daily
 > use, not for non-developers. Installing needs an unlocked bootloader (which wipes the tablet) and a disk install can lose data;
-> installing to the disk of a unit other than the developers' two reference units is **not supported yet**. Final two-unit
-> acceptance and enforcement of per-unit identity are still open. Read the [install guide](docs/INSTALL.en.md), the
+> installing to the disk of a unit other than the developers' two reference units is **not supported yet**. Installed Step 79
+> acceptance has passed on unit 1 (21 PASS / 0 FAIL); unit 2 acceptance and enforcement of per-unit identity are still open.
+> Read the [install guide](docs/INSTALL.en.md), the
 > [December 20 results](docs/results-20261220.md), and the disclaimer at the end of this page first.
 
 <p align="center">
@@ -74,8 +75,8 @@ Taken on unit 2 with `w49-r5u6`, 2026-12-06, unless noted. The GIFs are captured
 ## Support status
 
 ✅ only for what passed on the tablet (the note names unit and build); 🟡 partial; ❌ failed or never run on the tablet. The current
-candidate is **Step 3.6.79** (content commit `aabb30405`; later commits add packaging tools only), and two-unit installed
-acceptance is still in progress. New results from 2026-12-19/20 come first below. A feature with no newer row keeps its old
+candidate is **Step 3.6.79** (content commit `aabb30405`; later commits add packaging tools only). Unit 1 installed acceptance
+passed 21/0; unit 2 acceptance is still in progress. New results from 2026-12-19/20 come first below. A feature with no newer row keeps its old
 measurement date: **it was not re-tested on Step 3.6.79**. Historical per-feature results: [docs/STATUS.md](docs/STATUS.md);
 this round's evidence and host-test counts: [December 20 results](docs/results-20261220.md); the public release-notes draft:
 [English](docs/release-notes/draft-step-3.6.79-20261220.en.md) / [中文](docs/release-notes/draft-step-3.6.79-20261220.md).
@@ -84,8 +85,8 @@ this round's evidence and host-test counts: [December 20 results](docs/results-2
 |---|---|---|
 | ✅ | Boot from disk | the release kernel collection: 5 of 7 boots clean on both units (2026-12-06); now and then a boot freezes early and returns to fastboot by itself — reboot from fastboot or hold the power button (3 in about 50 boots on 12-06) |
 | ✅ | Boot selector / no-cover boot | the selector on `boot_a` picks the OS at power-on; boots without the cover (2026-12-01) |
-| ✅ | Boot presentation | a centred Apple logo generated on the device, a progress bar below it, and no debug text (unit 1 RAM-boot video, 12-19; the Step 79 installed cold-boot check is in progress) |
-| ✅ | Desktop and Apps grid | the desktop stays clean after opening many apps; the Apps grid and icons work (12-19/20). Continuous grid composition runs hot; the Step 79 batching fix is **being verified** |
+| ✅ | Boot presentation | a centred Apple logo generated on the device, a progress bar below it, and no debug text (unit 1 RAM and installed Step 79 cold-boot videos, 12-19/20; unit 2 pending) |
+| ✅ | Desktop and Apps grid | the desktop stays clean after opening many apps; the Apps grid and icons work (unit 1 installed after-tour 36/36, 12-20). Grid composition still runs hot: Step 79 measured 168 render-server jobs/s with GPU median 1,100 MHz |
 | ✅ | Display and refresh | 120/60 Hz dynamic, 101.5 Hz and p50 8.3 ms after a reboot (unit 1, 12-06); TestUFO in Chrome at 120 fps (12-06); the GPU used to latch at 160 MHz after hours, the fix is in this release, soak pending |
 | ✅ | Brightness (manual) | set value and panel reading agree (unit 1, 12-06) |
 | ❌ | Automatic brightness | no ambient-light reading (unit 1, 12-06); no high-brightness mode |
@@ -103,10 +104,10 @@ this round's evidence and host-test counts: [December 20 results](docs/results-2
 | ✅ | Electron apps on the GPU | VS Code, Chrome, Edge, Discord, Kimi Code, Antigravity: GPU process up in 11 of 12 launches, 0 crashes (unit 2, 12-06); some apps still recompile shaders on the 2nd launch |
 | ✅ | Vulkan games | SuperTuxKart races in full 3D (unit 2, 12-06) |
 | ❌ | Firefox | the window stays blank, no crash (unit 2, 12-06); use Safari or Chrome |
-| ✅ | Windowed OpenGL | Chess shows its board and 32 pieces, and the glwin test app ran 412 frames in 14 s (unit 1 targeted proof, 12-19; packaged Step 79 re-check in progress); the GL renderer name still reads `(null)` |
-| 🟡 | Blender | starts without the old in-process shader-compiler crash (12-19); **its 3D viewport is still black**, and the remaining refusal fixes are not in Step 79 |
-| 🟡 | Weather | starts; particles are not drawn yet and that fix is pending. Step 78 reduced Weather's CPU, but the app and desktop composition still run hot; the Step 79 improvement is **being verified** |
-| 🟡 | Maps | renders the map; its camera drifts on fast zoom (12-19). The visibility-stream growth fix is in Step 79, with a full interaction re-check pending |
+| ✅ | Windowed OpenGL | Chess shows its board and 32 pieces, and glwin ran 412 frames in 14 s (unit 1 targeted proof, 12-19); installed Step 79 Chess re-check passed (12-20). The GL renderer name still reads `(null)` |
+| 🟡 | Blender | starts without the old in-process shader-compiler crash (12-19); installed Step 79 stayed alive 40 s with 0 new crash reports. **Its 3D viewport is still black**, and the remaining refusal fixes are not in Step 79 |
+| 🟡 | Weather | starts; particles are not drawn yet and that fix is pending. Step 79 measured Weather at 181.1 % CPU, WindowServer 36.0 %, CPU median 104.8 °C / peak 107.3 °C: **the heat is not fixed** |
+| 🟡 | Maps | renders the map; its camera drifts on fast zoom (12-19). Installed Step 79 recorded 0 visibility overflows and 0 direct failures; camera drift remains open |
 | ❌ | Music (FairPlay) | does not work |
 | 🟡 | OpenCL | simple kernels are correct; kernels with non-constant intrinsic immediates fail to build (unit 2, 12-06) |
 | ✅ | Charging (5 V) and battery level | verified on the installed system; charges to full (the 80 % hold is retired) |
@@ -118,9 +119,8 @@ this round's evidence and host-test counts: [December 20 results](docs/results-2
 | ❌ | External display, stylus, fingerprint | not supported in this release |
 | 🟡 | NPU / Hexagon low-level calls | unit 2 RAM proof: `rpcmem_alloc2`, FastRPC mapping, `dspqueue` create/export/write/close and 2.5 MB inline work (12-19); **not connected to Core ML**. Approximately 10 MB inline and queue re-creation after killing a client still fail |
 
-> **TODO (lead, fill in these two Step 79 measurements before release):** render-server jobs/s with the Apps grid open for
-> 60 s = `<APPS_GRID_JOBS_S>`; Weather process CPU with Weather open for 60 s = `<WEATHER_CPU_PERCENT>`. Until then keep
-> “being verified”; do not claim a measured temperature improvement.
+> **Step 79 thermal re-check (unit 1, 60 s):** Apps-grid render-server jobs/s = **168**; Weather process CPU = **181.1 %**.
+> Submission rates fell, but temperature did not improve. Smoothness and heat remain release-priority issues; do not claim a fix.
 
 ## Install
 

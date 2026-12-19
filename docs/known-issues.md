@@ -2,8 +2,8 @@
 
 ## Step 3.6.79 candidate — December 20, 2026
 
-The candidate has **not completed final two-unit installed acceptance**. These are the current user-visible open items from the
-December 19/20 tablet work. A host test or targeted pre-package proof is not a final Step 79 PASS. Evidence:
+Unit 1's installed Step 79 runner passed **21/0**; unit 2 acceptance is still in progress. These are the current user-visible
+open items from the December 19/20 tablet work. A host test or targeted pre-package proof is not a two-unit Step 79 PASS. Evidence:
 [December 20 results](results-20261220.md).
 
 - **RELEASE BLOCKER — per-unit identity is not enforced.** `gen-unit-identity.py` privately generates a serial, MLB, ROM and
@@ -11,26 +11,25 @@ December 19/20 tablet work. A host test or targeted pre-package proof is not a f
   missing file, and omission retains the legacy shared serial. `IOPlatformUUID` also remains shared without a separate per-unit
   `UNIQUE_CHIP_ID` decision. Do not claim the owner's per-unit identity requirement is met until the release path refuses a
   missing/mismatched identity and the UUID decision is resolved. No identity values belong in the repository.
-- **Apps grid and Weather run hot; improvement is being verified.** Step 78 measured about 546 render-server jobs/s with only
-  the grid open, and one Weather A/B reduced process CPU from 117 % to 66.8 %. Step 79 batches eligible render passes, but its
-  live effect and temperature improvement are not measured yet.
-- **TODO (lead): before release, replace the placeholders in both READMEs, both STATUS files and the release-notes drafts with
-  the two Step 79 numbers:** Apps-grid render-server jobs/s over 60 s `<APPS_GRID_JOBS_S>` and Weather process CPU over 60 s
-  `<WEATHER_CPU_PERCENT>`.
+- **Apps grid and Weather still run hot; Step 79 measurements are now received.** Unit 1's 60-second grid row measured 168
+  render-server jobs/s (down from 1,038 in the comparable Step 78 row), but GPU median stayed 1,100 MHz and CPU peaked at
+  105.4 °C. Weather measured 181.1 % CPU and WindowServer 36.0 %, with CPU median 104.8 °C / peak 107.3 °C (versus 66.8 % in
+  the earlier Step 78 A/B). Submission rates fell; the thermal problem did not close. Smoothness and temperature are the owner's
+  current priority for the follow-up package.
 - **Weather particles are not drawn.** The particle index-buffer fix is pending after Step 79.
 - **Safari VP9/AV1 hardware decode fails after some uptime.** A fresh Safari launch can work; later VP9 falls back to software
   and AV1 errors. The chunked decoder-arena allocation fix is host-only and planned for the next kernel collection.
 - **On-screen keyboard drag over the bare desktop is 17-22 fps** (unit 1, Step 78, December 19). The same measurement was
   75-85 fps over Safari; the cause is open.
-- **Maps camera drifts on fast zoom.** The separate visibility-stream overflow growth fix is in Step 79; full interaction
-  verification is pending.
+- **Maps camera drifts on fast zoom.** Installed Step 79 recorded 0 visibility-stream overflows and 0 direct failures; the
+  camera-drift issue remains open.
 - **Music (FairPlay) does not work.**
 - **Blender starts, but its 3D viewport is black.** The out-of-process compiler fix is in Step 79; the remaining viewport
   refusal fixes are not.
 - **NPU is not a Core ML backend.** Unit 2's RAM proof passed rpcmem allocation, FastRPC mapping, dspqueue
   create/export/write/close and 2.5 MB inline. Approximately 10 MB inline allocation fails, queue creation after killing a
   client fails, and no Apple ML model is accelerated by this path.
-- **Windowed OpenGL renderer name reads `(null)`** although Chess and glwin render. The final packaged Step 79 re-check is open.
+- **Windowed OpenGL renderer name reads `(null)`** although Chess and glwin render. Installed Step 79 Chess passed on unit 1.
 
 ### Earlier candidate items not re-tested on Step 79
 

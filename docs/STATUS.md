@@ -12,31 +12,31 @@ One row per feature. A current status comes from a tablet run; host tests, analy
 
 ## Current candidate: Step 3.6.79 (2026-12-19/20 evidence)
 
-Content commit `aabb30405`; the following tooling-only commit is `6b999047d`. The lead's two-unit installed acceptance is still
-in progress, so this table is **not a final release PASS**. “Targeted proof” means the feature was measured on a tablet before
+Content commit `aabb30405`; the following tooling-only commit is `6b999047d`. Unit 1's installed runner finished **21 PASS / 0
+FAIL**; unit 2 acceptance is still in progress, so this table is **not a final two-unit release PASS**. “Targeted proof” means the feature was measured on a tablet before
 or while its Step 79 package was being prepared; it does not prove the whole candidate. Full evidence and host counts:
 [December 20 results](results-20261220.md).
 
 | Feature | Current status | Latest tablet evidence | Remaining limitation |
 | --- | --- | --- | --- |
-| Disk boot and persistent install | 🟡 Previously works; Step 79 acceptance in progress | daily disk boots through Step 78; Step 79 installation began 12-20 | no final two-unit Step 79 visual/stability/recovery verdict yet |
-| Boot presentation | ✅ RAM only | unit 1, 12-19: on-device Apple logo, progress bar, no debug text | installed cold-boot carry-through on both units not final |
-| QuickTime video | ✅ Picture visible | black-video fix measured 12-19/20 | older decoder-session arena cap is not declared fixed |
-| Built-in cameras | 🟡 Partial | Magnifier, Photo Booth and FaceTime find the cameras, 12-19/20 | picture quality, rear daylight focus and a complete call not re-checked |
-| Desktop after many apps | ✅ Targeted proof | clean desktop and working Apps grid/icons, 12-19/20 | final after-tour Step 79 visual gate pending |
-| Windowed OpenGL | ✅ Targeted proof | unit 1, 12-19: Chess board + 32 pieces; glwin 412 frames/14 s | renderer name is `(null)`; packaged Step 79 re-check pending |
-| Blender | 🟡 Partial | starts after out-of-process compiler fix, 12-19 | 3D viewport remains black; remaining refusal fixes are post-79 |
-| Apps grid / Weather heat | 🟡 Fix being verified | Step 78: grid-only ~546 render-server jobs/s; Weather 117 % -> 66.8 % CPU in one A/B | Step 79 batching/pool effect and temperature improvement unmeasured |
+| Disk boot and persistent install | ✅ Unit 1 installed PASS; unit 2 pending | unit 1 Step 79 runner 21 PASS / 0 FAIL, 12-20 | no final two-unit visual/stability/recovery verdict yet |
+| Boot presentation | ✅ Unit 1 installed | unit 1 RAM + installed cold-boot videos: on-device Apple logo, progress, no debug text | unit 2 installed cold-boot check pending |
+| QuickTime video | ✅ Unit 1 installed | installed QuickTime colored-picture metric PASS, 12-20 | older decoder-session arena cap is not declared fixed |
+| Built-in cameras | 🟡 Partial | unit 1 installed camera rows PASS; Magnifier, Photo Booth and FaceTime discovery, 12-19/20 | picture quality, rear daylight focus and a complete call not re-checked |
+| Desktop after many apps | ✅ Unit 1 installed | after-tour desktop clean; tour 36/36, 12-20 | unit 2 after-tour visual gate pending |
+| Windowed OpenGL | ✅ Unit 1 installed | targeted Chess + glwin proof; installed Step 79 Chess PASS | renderer name is `(null)`; unit 2 re-check pending |
+| Blender | 🟡 Partial | installed Step 79 alive 40 s, 0 new crash reports | 3D viewport remains black; remaining refusal fixes are post-79 |
+| Apps grid / Weather heat | ❌ Measured, not fixed | unit 1 Step 79: grid 168 rs-jobs/s, GPU median 1100 MHz; Weather 181.1 % CPU, CPU median 104.8 °C / peak 107.3 °C | submission rates fell, but heat and smoothness remain release-priority defects |
 | Weather particles | ❌ Not yet | particles are not drawn, 12-19 | particle index-buffer fix is post-79 |
 | Safari VP9/AV1 hardware decode | 🟡 Fails after uptime | fresh launch can work; after some uptime VP9 falls back and AV1 errors, 12-19/20 | chunked arena allocation fix is planned for the next kernel collection |
 | On-screen keyboard drag | 🟡 Partial | unit 1 Step 78, 12-19: 75-85 fps over Safari, 58-63 fps window drag | **17-22 fps over the bare desktop**; cause open |
-| Maps | 🟡 Partial | land renders; fast-zoom camera drift measured 12-19 | Step 79 visibility-stream growth needs full interaction re-check |
+| Maps | 🟡 Partial | installed Step 79: 0 visibility overflows, 0 direct failures | fast-zoom camera drift remains open |
 | Music (FairPlay) | ❌ Not yet | owner-supplied current release fact, 12-20 | FairPlay playback does not work |
 | NPU / Hexagon low-level calls | 🟡 RAM only | unit 2, 12-19: rpcmem, FastRPC map, dspqueue operations and 2.5 MB inline pass | no Core ML backend; ~10 MB inline and post-kill queue re-creation fail |
 | Per-unit Mac identity | ❌ Release blocker | generator and ADT/NVRAM plumbing host-tested | generation is manual; omission silently keeps legacy shared serial; per-unit IOPlatformUUID unresolved |
 
-> **TODO (lead, two Step 79 numbers required before release):** Apps-grid render-server jobs/s over 60 s =
-> `<APPS_GRID_JOBS_S>`; Weather process CPU over 60 s = `<WEATHER_CPU_PERCENT>`. Keep heat “being verified” until both are filled.
+> **Step 79 heat measurements received (unit 1, 60 s):** Apps-grid render-server jobs/s = **168**; Weather process CPU =
+> **181.1 %**. The old TODO is closed, but the thermal defect is not: GPU/temperature rows remain in the results document.
 
 Every older row below is a **historical baseline, not a Step 79 re-test**. Unless the current table above gives a newer result,
 the older feature is **NOT-RECHECKED on Step 79**. Older build names and dates are retained deliberately.
