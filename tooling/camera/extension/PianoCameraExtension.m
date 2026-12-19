@@ -869,13 +869,23 @@ static BOOL validPixFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, ui
 
 - (NSSet<CMIOExtensionProperty> *)availableProperties
 {
-  return [NSSet setWithObjects:CMIOExtensionPropertyDeviceTransportType, CMIOExtensionPropertyDeviceModel, nil];
+  NSMutableSet *properties = [NSMutableSet setWithObjects:CMIOExtensionPropertyDeviceTransportType,
+                                                          CMIOExtensionPropertyDeviceModel, nil];
+  if (&CMIOExtensionPropertyDeviceManufacturer != NULL && CMIOExtensionPropertyDeviceManufacturer != nil)
+    [properties addObject:CMIOExtensionPropertyDeviceManufacturer];
+  return properties;
 }
 
 - (CMIOExtensionDeviceProperties *)devicePropertiesForProperties:(NSSet<CMIOExtensionProperty> *)properties error:(NSError **)outError
 {
   CMIOExtensionDeviceProperties *p = [CMIOExtensionDeviceProperties devicePropertiesWithDictionary:@{}];
-  if ([properties containsObject:CMIOExtensionPropertyDeviceTransportType]) p.transportType = @((uint32_t)'bltn');   // built in (kIOAudioDeviceTransportTypeBuiltIn)
+  // AVFoundation's built-in gate accepts bltn/usb/pci transport and an Apple-prefixed device manufacturer.
+  // The model and provider manufacturer still identify the real hardware and provider.
+  if (&CMIOExtensionPropertyDeviceManufacturer != NULL && CMIOExtensionPropertyDeviceManufacturer != nil &&
+      [properties containsObject:CMIOExtensionPropertyDeviceManufacturer])
+    [p setPropertyState:[CMIOExtensionPropertyState propertyStateWithValue:@"Apple"]
+            forProperty:CMIOExtensionPropertyDeviceManufacturer];
+  if ([properties containsObject:CMIOExtensionPropertyDeviceTransportType]) p.transportType = @((uint32_t)'bltn');   // built-in classification transport
   if ([properties containsObject:CMIOExtensionPropertyDeviceModel]) p.model = @"Xiaomi Pad 8 Pro";
   return p;
 }
