@@ -14,12 +14,9 @@ TIP=$(git -C "$REPO" rev-parse --verify "${TIP_ARG}^{commit}")
 END=$SCRATCH/producer78.end
 if [ "$MODE" = --dry-run ]; then
   echo "DRY PRODUCER78 TIP=$TIP: landdb1x -> KC78 -> Metal -> camera -> register -> make/seal -> verify -> RAM image"
-  echo "DRY: no RAM boot or install; camera approval and full-seed inputs are required only for --build"
+  echo "DRY: no RAM boot or install; a full scratch seed is optional and is not needed for the installed-store kit"
   exit 0
 fi
-: "${PIANO_CAMERA_APPROVAL:?set the genuine B-TC approval capture before --build}"
-: "${PIANO_FULL_SEED:?set a full sparse seed matching Step 77 pad1 geometry before --build}"
-[ -f "$PIANO_FULL_SEED" ] || { echo "PRODUCER78 full seed not found" >&2; exit 1; }
 [ "${RAM78_MODE:-}" = installed-store ] || { echo "PRODUCER78 requires the lead's explicit RAM78_MODE=installed-store decision" >&2; exit 1; }
 [ -f "$R/out/step36p77-pad1/manifest.json" ] || { echo "PRODUCER78 needs the sealed Step 77 kit" >&2; exit 1; }
 [ -z "$(git -C "$R" status --porcelain)" ] || { echo "PRODUCER78 release tree dirty" >&2; exit 1; }
@@ -45,7 +42,8 @@ bash "$HERE/package-camera78.sh" --build "$TIP"
 SUM77=$(sed -n 's/^EXPECTED_STAGE_SUM=//p' "$SCRATCH/run-pad1-s36p77-install.sh")
 [ ${#SUM77} = 64 ] || { echo "PRODUCER78 cannot read the Step 77 staging sum" >&2; exit 1; }
 python3 -I "$HERE/register78.py" "$SUM77" "${TIP:0:9}" --repo "$R"
-bash "$HERE/wt-s36p78-make.sh" --build "$TIP" "video-camera KC ${TIP:0:9}"
+CAMERA78_PACKAGE="$NW/out/camera-s36p78-package" CAMERA78_LAYER="$HERE/camera-layer78.py" CAMERA78_SOURCE_WT="$NW" \
+  bash "$HERE/wt-s36p78-make.sh" "$TIP" "package ${TIP:0:9}"
 python3 -I "$HERE/verify78.py" "$TIP" --source-repo "$REPO" --repo "$R" --source-tree "$NW"
 bash "$HERE/build-ram78.sh" --build "$TIP"
 RAM_RECORD=${RAM78_OUT:-/Volumes/extssd2tb/scratch/s36p78-staging/ram-pad1}/ram-record.json

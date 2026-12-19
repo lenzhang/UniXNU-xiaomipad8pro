@@ -141,8 +141,30 @@ if [ $h = 0 ]; then
       d=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$mp4" 2>/dev/null | cut -d. -f1); d=${d:-10}
       ffmpeg -hide_banner -loglevel error -ss $(( d * 40 / 100 )) -i "$mp4" -frames:v 1 -y "$A/quicktime-frame-1.jpg" </dev/null
       ffmpeg -hide_banner -loglevel error -ss $(( d * 65 / 100 )) -i "$mp4" -frames:v 1 -y "$A/quicktime-frame-2.jpg" </dev/null
-      res INFO quicktime-step "apptour rc=$qrc, $mp4 (${d}s), frames quicktime-frame-1/2.jpg: judge by eye"
-    else res FAIL quicktime-step "apptour rc=$qrc and no step.mp4 under $QT"; fi
+      for n in 1 2; do
+        ffmpeg -hide_banner -loglevel info -i "$A/quicktime-frame-$n.jpg" -vf signalstats,metadata=print -frames:v 1 -f null - > "$A/quicktime-frame-$n.signalstats" 2>&1
+      done
+      python3 -I - "$A/quicktime-frame-1.signalstats" "$A/quicktime-frame-2.signalstats" > "$A/quicktime-picture.txt" <<'PY'
+import re
+import sys
+values = []
+for path in sys.argv[1:]:
+    text = open(path).read()
+    y = re.search(r'lavfi\.signalstats\.YAVG=([0-9.]+)', text)
+    sat = re.search(r'lavfi\.signalstats\.SATAVG=([0-9.]+)', text)
+    assert y and sat, path
+    values.append((float(y.group(1)), float(sat.group(1))))
+print('QuickTime frames (YAVG,SATAVG):', values)
+# The Step 77 proof measured colored=95.3/41.7 and black-control=85.0/16.8.
+assert all(y >= 35 and sat >= 30 for y, sat in values), 'black or colourless QuickTime picture'
+PY
+      qvis=$?
+      if [ "$qrc" = 0 ] && [ "$qvis" = 0 ]; then
+        res PASS quicktime-picture "apptour rc=0; two recorded frames are non-black and coloured: $(tr '\n' ' ' < "$A/quicktime-picture.txt"); quicktime-frame-1/2.jpg retained"
+      else
+        res FAIL quicktime-picture "apptour rc=$qrc picture-check rc=$qvis: $(tr '\n' ' ' < "$A/quicktime-picture.txt")"
+      fi
+    else res FAIL quicktime-picture "apptour rc=$qrc and no step.mp4 under $QT"; fi
     snap ram-after-quicktime --no-wake
   else res FAIL quicktime-step "no iPhone camera: step not run"; fi
   # ---- Magnifier: a baseline only on this image (the camera fix needs the signed extension)

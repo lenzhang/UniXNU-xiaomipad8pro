@@ -9,7 +9,7 @@ The full plan is recorded in the lead's display host-check area as `STEP78-PACKA
 - The final integrated Step 77 + video + camera commit (`TIP`), containing `95fc7208a`, `d4e6545db`, `74b397a38`, `cdd6f93b2`, and `56fbdb15c`.
 - A sealed Step 77 pad1 kit and its `EXPECTED_STAGE_SUM`.
 - The normal Step 65/77 release and producer worktrees under `$HOME/scratch` (override with `PIANO_SCRATCH`, `RELEASE78_WT`, and `PRODUCER78_WT`).
-- For a real build: `PIANO_CAMERA_APPROVAL` naming the genuine B-TC approval capture, and `PIANO_FULL_SEED` naming a full sparse seed whose geometry exactly matches Step 77 pad1 (33,554,432 pages / 137,438,953,472 logical bytes). The old 12 GiB-class `out/turnip-a830/stage/scratch-data.img` is not accepted.
+- Optional scratch mode only: `PIANO_CAMERA_APPROVAL` naming the genuine B-TC approval capture, and `PIANO_FULL_SEED` naming a full sparse seed whose geometry exactly matches Step 77 pad1 (33,554,432 pages / 137,438,953,472 logical bytes). Neither is needed for the installed-store kit. The old 12 GiB-class `out/turnip-a830/stage/scratch-data.img` is not accepted.
 - Before the installed-store RAM path: the lead's explicit `RAM78_MODE=installed-store` decision. This path resumes and changes pad1's Data.
 
 ## Commands
@@ -33,16 +33,20 @@ RAM78_MODE=installed-store \
 bash tooling/release/step78/producer78.sh --build TIP
 ```
 
-`producer78.sh` runs `landdb1x`, the new KC and audits, the Metal build, the signed camera package, release registration, the Step 77 userland stager, the nine-row camera layer, full-seed generation, ESP/installer composition, sealing, offline verification, and RAM-image construction. For a custom RAM output, set `RAM78_OUT` before the producer and `RAM78_RECORD` before the proof runner.
+`producer78.sh` runs `landdb1x`, the new KC and audits, the Metal build, the signed camera package, release registration, the Step 77 userland stager, the nine-row camera layer, ESP/installer composition, sealing, offline verification, and RAM-image construction. Full-seed generation is a separate optional `seed-from-live78.py` step. For a custom RAM output, set `RAM78_OUT` before the producer and `RAM78_RECORD` before the proof runner.
 
 ## Artifact contract
 
 - `/Volumes/extssd2tb/scratch/s36p78-staging/audited-kcs-s36p78`: `KC-s36p78-beta1.bin`, `K-s36p78.macho`, audit/provenance JSON, firmware, SHA256SUMS.
 - `$RELEASE78_WT/out/camera-s36p78-package`: all three signed camera executables, both app seals, and `cdhashes.json`.
-- `$RELEASE78_WT/out/step36p78-pad1`: Step 77 userland plus exactly nine replaced camera rows, updated archive and trust cache, full `seed-s36p78`, composed ESP and rollback pair, manifest and SHA256SUMS.
+- `$RELEASE78_WT/out/step36p78-pad1`: Step 77 userland plus exactly nine replaced camera rows, updated archive and trust cache, composed ESP and rollback pair, manifest and SHA256SUMS; an optional `seed-s36p78` when scratch mode is explicitly built.
 - `/Volumes/extssd2tb/scratch/s36p78-staging/ram-pad1`: signed RAM image and `ram-record.json`.
 
-The installed ESP keeps the 32-byte installed-store placeholder. The full camera seed is a separate volatile/scratch artifact; it is not silently substituted into the pool-only installed-store boot.
+The installed ESP keeps the 32-byte installed-store placeholder. The full camera seed is an optional volatile/scratch artifact; it is not silently substituted into the pool-only installed-store boot.
+
+**A `data-persist=2` RAM boot runs pad1's INSTALLED userland.** It proves the new KC, trust cache, boot-time YUV default, CPUs, GUI and QuickTime path. It does not install or prove the Step 78 Metal driver or camera extension. Those driver/camera gates run only after the kit is installed and the camera extension is activated on the installed boot.
+
+The RAM proof's QuickTime gate requires the tour step and two recorded frames with non-black luma and average saturation at least 30 (the Step 77 colored/black controls measured 41.7/16.8). The frames remain in the evidence directory for human review.
 
 ## Proof, install, rollback
 
