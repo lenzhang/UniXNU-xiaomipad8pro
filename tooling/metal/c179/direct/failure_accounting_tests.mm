@@ -2036,6 +2036,80 @@ static void testCallerCompileOptions()
                  "without it, and a -D from the caller reaches the compiler\n";
 }
 
+static void testANGLEWebGL2()
+{
+    id<MTLDevice> device = native_bridge_metal_open_direct(0x1000, 42);
+    require(device != nil, "ANGLE WebGL2: device");
+
+    // ANGLE eb725ace1839's CreateShaderLibrary: WebKit 626.1.12 translates the tour's GLSL ES 3.00
+    // vertex and fragment shaders to MSL, then compiles with these options. Keep the compile before the
+    // family assertions so the unfixed driver proves this source path independently of its red family gate.
+    auto *options = [MTLCompileOptions new];
+    options.preserveInvariance = YES;
+    const SEL mathModeSel = sel_registerName("setMathMode:");
+    const SEL mathFunctionsSel = sel_registerName("setMathFloatingPointFunctions:");
+    if ([options respondsToSelector:mathModeSel])
+        ((void (*)(id, SEL, NSUInteger))objc_msgSend)(options, mathModeSel, 2); // MTLMathModeFast
+    if ([options respondsToSelector:mathFunctionsSel])
+        ((void (*)(id, SEL, NSUInteger))objc_msgSend)(options, mathFunctionsSel, 0); // fast functions
+    options.preprocessorMacros = @{ @"ANGLE_WEBGL2": @1 };
+    NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"
+        "#ifndef ANGLE_WEBGL2\n#error ANGLE options did not reach the compiler\n#endif\n"
+        "struct ANGLEVertexInput { float2 uv [[attribute(0)]]; };\n"
+        "struct ANGLEVertexOutput {\n"
+        "  float4 gl_Position [[position]];\n"
+        "  float3 vn [[user(locn0)]];\n"
+        "  float3 vp [[user(locn1)]];\n"
+        "};\n"
+        "vertex ANGLEVertexOutput angle_vertex(ANGLEVertexInput in [[stage_in]],\n"
+        "    constant float &uT [[buffer(0)]], constant float4 &uOff [[buffer(1)]]) {\n"
+        "  float u = in.uv.x * 6.28318;\n"
+        "  float v = in.uv.y * 6.28318;\n"
+        "  float r = 0.42 + 0.12 * sin(3.0 * u + uT);\n"
+        "  float3 p = float3((1.0 + r * cos(v)) * cos(u), r * sin(v),\n"
+        "                    (1.0 + r * cos(v)) * sin(u));\n"
+        "  ANGLEVertexOutput out;\n"
+        "  out.vp = p + uOff.xyz;\n"
+        "  out.vn = normalize(float3(cos(v) * cos(u), sin(v), cos(v) * sin(u)));\n"
+        "  out.gl_Position = float4(out.vp * 0.62, 1.0);\n"
+        "  return out;\n"
+        "}\n"
+        "fragment float4 angle_fragment(ANGLEVertexOutput in [[stage_in]],\n"
+        "    constant float &uT [[buffer(0)]]) {\n"
+        "  float3 L = normalize(float3(0.6, 0.8, 0.5));\n"
+        "  float d = max(dot(normalize(in.vn), L), 0.0);\n"
+        "  return float4(0.2 + 0.8 * d * float3(0.95, 0.55 + 0.3 * sin(uT + in.vp.y), 0.2), 1.0);\n"
+        "}\n";
+    NSError *error = nil;
+    id<MTLLibrary> library = [device newLibraryWithSource:source options:options error:&error];
+    require(library != nil, "ANGLE-generated MSL did not compile");
+    id<MTLFunction> vertex = [library newFunctionWithName:@"angle_vertex"];
+    id<MTLFunction> fragment = [library newFunctionWithName:@"angle_fragment"];
+    require(vertex && fragment, "ANGLE MSL library lacks its entry points");
+    auto *pipeline = [MTLRenderPipelineDescriptor new];
+    pipeline.vertexFunction = vertex;
+    pipeline.fragmentFunction = fragment;
+    pipeline.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    pipeline.vertexDescriptor.attributes[0].format = MTLVertexFormatFloat2;
+    pipeline.vertexDescriptor.attributes[0].offset = 0;
+    pipeline.vertexDescriptor.attributes[0].bufferIndex = 0;
+    pipeline.vertexDescriptor.layouts[0].stride = 8;
+    require([device newRenderPipelineStateWithDescriptor:pipeline error:&error] != nil,
+            "ANGLE MSL render pipeline was refused");
+
+    // WebKit GraphicsContextGLCocoa::platformInitializeContext (27.3 0x1ba1ba29c) asks Mac2 before EGL.
+    // DisplayMtl::initializeImpl then accepts Apple1 or Mac2; getMaxSupportedESVersion exposes ES 3 only
+    // for Apple4 or Mac2. The Direct Apple ladder is intentionally monotonic through the approved Apple7.
+    require([device supportsFamily:MTLGPUFamilyMac2], "WebKit platformSupportsMetal rejects the Direct device (Mac2=NO)");
+    require([device supportsFamily:MTLGPUFamilyApple1], "ANGLE DisplayMtl requireGpuFamily2 rejects Apple1=NO");
+    require([device supportsFamily:MTLGPUFamilyApple4], "ANGLE getMaxSupportedESVersion is limited to ES2 (Apple4=NO)");
+    for (NSUInteger family = MTLGPUFamilyApple1; family <= MTLGPUFamilyApple7; ++family)
+        require([device supportsFamily:(MTLGPUFamily)family], "Direct Apple family ladder is not monotonic through Apple7");
+    require(![device supportsFamily:MTLGPUFamilyApple8] && ![device supportsFamily:MTLGPUFamilyMetal4],
+            "unsupported Apple8/Metal4 family advertised");
+    std::cout << "PASS ANGLE WebGL2: generated MSL compiled and linked; WebKit/ANGLE family gates passed\n";
+}
+
 static void testRenderFailureDiagnostics(NSData *vectorAddAir)
 {
     reset_failure_accounting_for_tests();
@@ -2380,6 +2454,7 @@ int main(int argc, char **argv)
 
             testPureDirectPaths(vectorAddAir);
             testCallerCompileOptions();
+            testANGLEWebGL2();
             testRenderFailureDiagnostics(vectorAddAir);
             testDistinctFailureKeys();
             testDispatchStatsCounters(vectorAddAir);
