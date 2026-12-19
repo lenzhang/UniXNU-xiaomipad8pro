@@ -98,6 +98,12 @@ until a run prints it. Keep captures clean: no address, serial, SSID, MAC or acc
   a read-back that runs as another account FAILs on the header count, it never passes). The table's form was read on the
   build Mac only, so the row is `UNVERIFIED` on the pad until a run prints it. A label the owner had disabled before the
   unit (the receipt's original `true`) stays disabled by design and reads FAIL here, naming the label.
+* `boot-quiet-r2-appdirectory-enabled` judges the R2 restore (docs/userland.md): `com.apple.duetexpertd`, the host of the Apps
+  window's app list, reads `enabled` or has no line in `gui/501`. It FAILs on every system that still carries the helper of
+  12-09 (pad1 on Step 3.6.75: the Apps grid was empty). The `=> enabled` form was read on pad1 on 2026-12-19.
+* `iconcache-sync-driver-recorded` reads `piano-iconcache-sync --status` as root: the recorded fingerprint is the installed
+  Metal driver's, so the icon store was emptied after the last driver change. It FAILs where the unit is not installed (pad1 on
+  Step 3.6.75, which kept blank icons of an older driver), never ran, or recorded another driver; the owner's kill switch passes.
 * `video-arena-kva` reads the page-list backing's arena line (`kernel-va-bytes`, a direct session's two views under 32 MiB), a
   line no pad has printed yet: its healthy form is the host's. On an image whose arenas still hold two kernel mappings each it
   FAILs, as it should (no line carries a kernel VA, and the third 4K arena's refusal is in the log); a session that copies its

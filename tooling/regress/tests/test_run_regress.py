@@ -185,6 +185,15 @@ DISABLED = ('\n\tdisabled services = {\n\t\t"com.apple.prngseedd" => disabled\n\
             '\n\tdisabled services = {\n\t\t"com.apple.mediaanalysisd" => disabled\n'
             '\t\t"com.apple.pluginkit.pkreporter" => enabled\n\t}\n')
 DISABLED_OFF = DISABLED.replace('"com.apple.usbctelemetryd" => enabled', '"com.apple.usbctelemetryd" => disabled')
+# boot-quiet-r2-appdirectory-enabled reads the gui table alone, through grep: the header and the label's line (pad1,
+# 2026-12-19). The 12-09 helper that two installs carried leaves the label disabled and the Apps grid empty.
+R2_KEY = '"com\\.apple\\.duetexpertd"'
+R2_ENABLED = '\tdisabled services = {\n\t\t"com.apple.duetexpertd" => enabled\n'
+R2_DISABLED = R2_ENABLED.replace("=> enabled", "=> disabled")
+ICON_KEY = "piano-iconcache-sync --status"
+ICON_SHA = "5f2b9c1d" * 8
+ICON_RECORDED = f"piano-iconcache-sync: driver={ICON_SHA} recorded={ICON_SHA} kill_switch=off\n"
+ICON_NEVER_RAN = f"piano-iconcache-sync: driver={ICON_SHA} recorded=none kill_switch=off\n"
 
 HEALTHY = [
     ["uuid=$(", probe(), 0, 0, None],
@@ -212,7 +221,9 @@ HEALTHY = [
     ["codesign --verify --strict", "PianoMonitor: sealed and running in the console session", 0, 0, None],
     ["piano-userland/pmset-defaults", PMSET_SKIPPED, 0, 0, None],
     ["machdep.piano_wifi_ps", "1\n1", 0, 0, None],
+    [R2_KEY, R2_ENABLED, 0, 0, None],   # before the R1 entry: its key is part of this command too
     ["print-disabled", DISABLED, 0, 0, None],
+    [ICON_KEY, ICON_RECORDED, 0, 0, None],
     # the defaults audit's rows (2026-12-09): no capture of their own; the passing form is the values, then the header alone
     ["skForPassword", "lock ask=0 delay=300\n" + LOG, 0, 0, None],
     ["mdutil -s", "/:\n\tIndexing enabled. \n/System/Volumes/Data:\n\tIndexing disabled.\n" + LOG, 0, 0, None],
@@ -355,7 +366,9 @@ BROKEN = [  # (key, the installed systems' broken form): every fix read back in 
     ["codesign --verify --strict", "PianoMonitor.app: a sealed resource is missing or invalid"],
     ["piano-userland/pmset-defaults", PMSET_SKIPPED + PMSET_SET_BATTERY],
     ["machdep.piano_wifi_ps", "0\n1"],
+    [R2_KEY, R2_DISABLED],
     ["print-disabled", DISABLED_OFF],
+    [ICON_KEY, ICON_NEVER_RAN],
     # the defaults audit's rows: the line each removed override printed (from its source)
     ["skForPassword", "lock ask=0 delay=0\n" + LOG + "2026-12-09 05:44:01.100 Df piano-power-settings[801:1a] start: require "
      "password immediately after display sleep for uid 501: askForPassword 0 -> 1, askForPasswordDelay 300 -> 0\n"],
@@ -380,7 +393,7 @@ class RunnerTests(unittest.TestCase):
     def test_a_healthy_boot_passes_and_skips_only_what_this_boot_cannot_show(self):
         result = self.rig.run()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("RESULT PASS (PASS=32 FAIL=0 SKIP=4 TIMEOUT=0 ERROR=0; 4 attended rows not run", result.stdout)
+        self.assertIn("RESULT PASS (PASS=34 FAIL=0 SKIP=4 TIMEOUT=0 ERROR=0; 4 attended rows not run", result.stdout)
         self.assertEqual({name for name, (status, _) in self.rig.rows.items() if status == "SKIP"},
                          {"clock-early-boot", "vp9-first-psc-no-quarantine", "sleep-no-selfwake", "sleep-no-spurious-keyboard-wake"})
         self.assertEqual(self.rig.rows["boot-same"], ("PASS", "the same boot session answered at the end"))
@@ -405,13 +418,14 @@ class RunnerTests(unittest.TestCase):
                                             "aerial-one-session", "video-arena-kva", "video-bring-up-no-quarantine", "ws-mem-flat-idle",
                                             "hid-login-console-session", "piano-monitor-desktop",
                                             "pmset-defaults-no-override", "wifi-ps-sae-defaults", "boot-quiet-r1-not-disabled",
+                                            "boot-quiet-r2-appdirectory-enabled", "iconcache-sync-driver-recorded",
                                             "lock-screen-setting-untouched", "spotlight-flags-not-rewritten",
                                             "lw-quiet-active-resumed-at-login", "wifi-menu-join-600-ping",
                                             "memplan-pil-gate-adopted", "memplan-top-headroom-2mib", "prexnu-stage-byte-handoff",
                                             "pon-history-snapshot", "npu-cdsp-fastrpc-serving"})
         self.assertEqual(self.rig.rows["clock-rtc-cell-at-boot"][0], "PASS")   # row 19 holds while row 24's line is there
         self.assertEqual(self.rig.rows["aerial-hw-decode"][0], "PASS")
-        self.assertIn("RESULT FAIL (PASS=3 FAIL=29 SKIP=4", result.stdout)
+        self.assertIn("RESULT FAIL (PASS=3 FAIL=31 SKIP=4", result.stdout)
         self.assertIn("menu-join none this boot", self.rig.rows["wifi-menu-join-600-ping"][1])
         self.assertIn("is not count", self.rig.rows["clock-boot-calendar"][1])
         self.assertIn("no line matches 'PianoDpu: smmu: translation on in place", self.rig.rows["smmu-translation-on"][1])
@@ -583,7 +597,7 @@ class RunnerTests(unittest.TestCase):
     def test_the_sudo_credential_travels_on_standard_input_only(self):
         self.assertEqual(self.rig.run().returncode, 0)
         root = [call for call in self.rig.calls if call["command"].startswith("/usr/bin/sudo -S -p '' sh -c ")]
-        self.assertEqual(len(root), 6)   # includes the GPU faults row's WindowServer service read
+        self.assertEqual(len(root), 7)   # includes the GPU faults row's WindowServer service read and the icon cache unit's --status
         self.assertTrue(all(call["stdin"] == CREDENTIAL + "\n" for call in root))
         self.assertTrue(any("log show --start" in call["command"] and "kern.boottime" in call["command"]
                             and "flip mode:" in call["command"] for call in root))
@@ -664,10 +678,48 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(self.rig.rows[row][0], want, out)
             if detail:
                 self.assertIn(detail, self.rig.rows[row][1])
-        reads = [call for call in self.rig.calls if "print-disabled" in call["command"]]
+        reads = [call for call in self.rig.calls if "print-disabled system" in call["command"]]
         self.assertEqual(len(reads), 1)   # the row's one read, as the console user (no credential)
         self.assertEqual(reads[0]["stdin"], "")
         self.assertIn("/bin/launchctl print-disabled system 2>&1; /bin/launchctl print-disabled gui/501 2>&1", reads[0]["command"])
+
+    def test_the_r2_row_fails_while_the_app_directory_host_is_disabled(self):
+        """boot-quiet-r2-appdirectory-enabled: the label the policy says it restored reads enabled, or has no line, in
+        the gui table; still disabled (the helper of 12-09 on a Step 3.6.75 system), or no table, never passes."""
+        row = "boot-quiet-r2-appdirectory-enabled"
+        header = "\tdisabled services = {\n"
+        for out, want, detail in ((R2_ENABLED, "PASS", None),
+                                  (header, "PASS", None),   # never overridden: the plist's own state, which is enabled
+                                  (R2_DISABLED, "FAIL", '"com.apple.duetexpertd" => disabled'),
+                                  ("Could not find domain for user gui: 501\n", "FAIL", "n=0")):
+            self.rig.run(swap(HEALTHY, R2_KEY, out))
+            self.assertEqual(self.rig.rows[row][0], want, out)
+            if detail:
+                self.assertIn(detail, self.rig.rows[row][1])
+        reads = [call for call in self.rig.calls if "duetexpertd" in call["command"]]
+        self.assertEqual(len(reads), 1)
+        self.assertEqual(reads[0]["stdin"], "")   # as the console user: the gui table is the user's own
+        check = next(check for check in regress.load_checks(CHECKS) if check.id == row)
+        self.assertIn("NSCocoaErrorDomain 4099", check.known_positive)
+        self.assertTrue(check.owner_free)
+
+    def test_the_icon_cache_row_fails_until_the_unit_recorded_this_driver(self):
+        """iconcache-sync-driver-recorded: the unit's --status names the installed driver's fingerprint as recorded; a
+        unit that is not installed, never ran, or recorded another driver fails; its kill switch is the owner's."""
+        row = "iconcache-sync-driver-recorded"
+        other = ICON_RECORDED.replace(f"recorded={ICON_SHA}", "recorded=" + "0c" * 32)
+        for out, rc, want, detail in ((ICON_RECORDED, 0, "PASS", None),
+                                      (ICON_NEVER_RAN, 0, "FAIL", "recorded='none'"),
+                                      (other, 0, "FAIL", "is false"),
+                                      (ICON_RECORDED.replace("driver=" + ICON_SHA, "driver=none").replace(
+                                          "recorded=" + ICON_SHA, "recorded=none"), 0, "FAIL", "driver='none'"),
+                                      (ICON_NEVER_RAN.replace("kill_switch=off", "kill_switch=on"), 0, "PASS", None),
+                                      ("sh: /usr/local/libexec/piano-iconcache-sync: No such file or directory\nREGRESS-RC=127",
+                                       0, "FAIL", "does not match")):
+            self.rig.run(swap(HEALTHY, ICON_KEY, out, rc))
+            self.assertEqual(self.rig.rows[row][0], want, out)
+            if detail:
+                self.assertIn(detail, self.rig.rows[row][1])
 
     def test_the_menu_join_row_splits_on_the_h0c_word_and_never_skips(self):
         # Review P1-1 (2026-12-09): a WPA2/WPA3 transition access point is joined by whichever path airportd chose. The row
