@@ -891,6 +891,22 @@ def run_tests():
         r_dis = h.run("--status")
         assert r_dis.returncode == 1 and "DRIFT gui/501/com.apple.duetexpertd override=true (R2 restored it" in r_dis.stdout, r_dis.stdout
 
+        # f. --status as the console user: the records are root's, so an applied policy has no readable
+        #    receipt. It says so (exit 2); it does not claim NOT_APPLIED (the tablet's answer on 2026-12-19).
+        state = h.root / "private/var/db/piano-userland/boot-quiet"
+        if os.geteuid() != 0:
+            mode = state.stat().st_mode & 0o7777
+            state.chmod(0)
+            try:
+                r_user = h.run("--status")
+            finally:
+                state.chmod(mode)
+            assert r_user.returncode == 2 and "UNREADABLE" in r_user.stdout and "sudo" in r_user.stdout, r_user.stdout
+            assert "NOT_APPLIED" not in r_user.stdout, r_user.stdout
+        fresh()
+        r_none = h.run("--status")   # really never applied: the old answer stands
+        assert r_none.returncode == 1 and "NOT_APPLIED" in r_none.stdout, r_none.stdout
+
     print("ALL 16 HOST UNIT TESTS PASSED (piano-boot-quiet.sh)")
 
 

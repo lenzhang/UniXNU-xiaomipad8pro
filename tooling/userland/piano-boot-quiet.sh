@@ -578,6 +578,12 @@ do_boot() {
 do_status() {
   local dom label cur ld ok=0 drift=0 pending=0 pn last='' r1_wait r2_wait
   if [ ! -f "$RECEIPT" ]; then
+    # The records are root's (0700). Read as the console user, an applied policy has no visible receipt:
+    # say that, not NOT_APPLIED (measured on a tablet 2026-12-19).
+    if [ -d "$STATE" ] && [ ! -r "$STATE" ]; then
+      say "UNREADABLE $STATE: the policy's records are root's; run --status with sudo"
+      exit 2
+    fi
     say "NOT_APPLIED no receipt at $RECEIPT"
     exit 1
   fi
