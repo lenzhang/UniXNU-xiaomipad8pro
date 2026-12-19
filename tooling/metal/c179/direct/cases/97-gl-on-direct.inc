@@ -9,7 +9,8 @@
 //   B. End to end: Apple's own OpenGL renderer of this Mac, in this process, handed the Direct device under
 //      test by MTLCopyAllDevices (the host transport's GL hand-off), draws offscreen frames. Before the GL
 //      shader records were translated (DirectGLCoreIR.inc) they came back from Apple's _MTLDevice as foreign
-//      functions and every pipeline was refused; its reflection requests then ended the process.
+//      functions and every pipeline was refused; its reflection requests then ended the process, and so did
+//      glGenerateMipmap while canGenerateMipmapLevels answered yes (the renderer asserts on that path).
 #define GL_SILENCE_DEPRECATION 1
 #import <OpenGL/OpenGL.h>
 #import <OpenGL/gl.h>
@@ -146,7 +147,18 @@ static void dm97(id<MTLDevice> device, char** argv)
                     "dm97 the restart and provoking-vertex selectors are not methods of the render encoder");
             [encoder endEncoding];
         }
-        puts("dm97 encoder: indexed draws restart by default; provoking vertex and restart per index type are settable");
+        // OpenGL's renderer ends command buffers with commitAndHold: Metal's commit with wakeOnCommit cleared
+        // (Metal 0x1942c6b3c). Forwarded, nothing in them was committed.
+        @autoreleasepool {
+            auto* buffer = [queue commandBuffer];
+            require(reallyResponds(buffer, sel_registerName("commitAndHold")),
+                    "dm97 commitAndHold is not a method of the command buffer");
+            ((void (*)(id, SEL))objc_msgSend)(buffer, sel_registerName("commitAndHold"));
+            [buffer waitUntilCompleted];
+            require(buffer.status == MTLCommandBufferStatusCompleted, "dm97 commitAndHold did not commit its command buffer");
+        }
+        puts("dm97 encoder: indexed draws restart by default; provoking vertex and restart per index type are settable; "
+             "commitAndHold commits");
     }
     dm97GLFrames(device);
 }

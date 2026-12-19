@@ -1,6 +1,9 @@
 // Part B of the bundle host case dm-97 (cases/97-gl-on-direct.inc): Apple's OpenGL renderer draws on the
 // Direct device. Requires the host transport's GL hand-off (DirectBundleInterposer.cpp: MTLCopyAllDevices and
 // the IOAccelerator enumeration) and this Mac's OpenGL stack.
+// glGenerateMipmapEXT is EXT_framebuffer_object's entry point, which the legacy headers do not declare.
+extern "C" void glGenerateMipmapEXT(GLenum target);
+
 static void dm97GLFrames(id<MTLDevice> device)
 {
     auto handDevice = symbol<decltype(&::piano_phase3_host_gl_device)>("piano_phase3_host_gl_device");
@@ -75,7 +78,7 @@ static void dm97GLFrames(id<MTLDevice> device)
                                   (const GLubyte*)nullptr + slot * 3 * sizeof(GLfloat));
         }
         // Four draws in two frames: the first makes the renderer's shader records and pipelines, the second
-        // reuses them through another pipeline state.
+        // reuses them through another pipeline state; then two more through generated mipmaps.
         for (unsigned frame = 0; frame < 2; ++frame) {
             glEnable(GL_BLEND);
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -86,6 +89,26 @@ static void dm97GLFrames(id<MTLDevice> device)
             require(glGetError() == GL_NO_ERROR, "dm97 a GL frame raised an error");
             ++frames;
         }
+
+        // A mip chain made by the driver, then sampled through it. Apple's renderer asks its texture
+        // canGenerateMipmapLevels and, on a yes, takes a path that asserts when its own test fails: with the
+        // answer the Direct device used to give (yes for a mipmapped, uncompressed texture) this call ended the
+        // process. Apple's device answers no for every texture measured, and then the renderer generates the
+        // levels through the blit encoder.
+        GLuint mipmapped = 0;
+        glGenTextures(1, &mipmapped);
+        glBindTexture(GL_TEXTURE_2D, mipmapped);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        glGenerateMipmapEXT(GL_TEXTURE_2D);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        for (unsigned frame = 0; frame < 2; ++frame) {
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            glFinish();
+            require(glGetError() == GL_NO_ERROR, "dm97 a frame through generated mipmaps raised a GL error");
+            ++frames;
+        }
+        glDeleteTextures(1, &mipmapped);
 
         glUseProgram(0);
         glBindBuffer(GL_ARRAY_BUFFER, 0);
