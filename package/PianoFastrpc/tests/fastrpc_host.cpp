@@ -171,6 +171,19 @@ static void bank(void)
     CHECK_EQ(pf_ctx_id(PF_CTX_SENTINEL), 0xab);   // the sentinel never decodes to a real id/pd shape we use
     CHECK_EQ(PF_MSG_BYTES, 40);
     CHECK_EQ(PF_RSP_BYTES, 16);
+    uint8_t notice[32] = {};
+    pf_put64(notice, PF_CTX_SENTINEL);
+    pf_put32(notice + 8, 4);          // status notification
+    pf_put32(notice + 12, 1);         // the shared PD's client id
+    pf_put32(notice + 16, 1);         // exited
+    CHECK(pf_pd_exit_notice(notice, PF_PD_NOTICE_BYTES, 1));
+    CHECK(pf_pd_exit_notice(notice, sizeof notice, 1));
+    CHECK(!pf_pd_exit_notice(notice, PF_RSP_BYTES, 1));
+    CHECK(!pf_pd_exit_notice(notice, sizeof notice, 2));
+    pf_put32(notice + 16, 0);         // PD came up
+    CHECK(!pf_pd_exit_notice(notice, sizeof notice, 1));
+    pf_put32(notice + 16, 2);         // force-kill status alone does not prove exit
+    CHECK(!pf_pd_exit_notice(notice, sizeof notice, 1));
     // the wire constants
     CHECK_EQ(PF_INIT_HANDLE, 1);
     CHECK_EQ(PF_DSP_UTILITIES_HANDLE, 2);

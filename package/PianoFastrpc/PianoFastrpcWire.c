@@ -117,6 +117,13 @@ void pf_rsp_parse(const uint8_t in[16], uint64_t *ctx, int32_t *retval) {
     if (retval) *retval = (int32_t)pf_get32(in + 8);
 }
 
+int pf_pd_exit_notice(const uint8_t *data, size_t bytes, uint32_t client_id) {
+    enum {STATUS_RESPONSE = 4, USER_PD_EXIT = 1};
+    return bytes >= PF_PD_NOTICE_BYTES && pf_get64(data) == PF_CTX_SENTINEL &&
+           pf_get32(data + 8) == STATUS_RESPONSE && pf_get32(data + 12) == client_id &&
+           pf_get32(data + 16) == USER_PD_EXIT;
+}
+
 uint32_t pf_attach_build(uint8_t req[4], PfWireArg args[1], uint32_t client_id) {
     pf_put32(req, client_id);
     args[0] = (PfWireArg){0, req, 4, 0, 0};

@@ -77,6 +77,7 @@ mutants=(
 "K7|kext|PianoFastrpcUser.h|s/if \(!handles\[i - 1\].dspqueue && k < cap\)/if (false)/|the importer still owned the queue when the kernel tried to destroy it"
 "K8|kext|PianoFastrpcUser.h|s/len\[1\] >= 4 && !u32\(buf\[1\]\)/len[1] >= 4/|a DSP close error made the kernel forget a live handle"
 "K9|kext|PianoFastrpc.cpp|s/const int sent = !closed && channelReady\(\)/const int sent = channelReady()/|a staged wait could be sent after its client began closing"
+"K10|kext|PianoFastrpcWire.c|s/ && pf_get32\(data \+ 12\) == client_id//|an unsolicited exit for another PD could release this PD's heap"
 "P1|port|src/remote_darwin.c|s/(int fastrpc_mmap\([^{]*\{\n)/\$1    return 0;\n/|fastrpc_mmap was a 0-answering no-op (no MEM_MAP reached the kernel)"
 "P2|port|src/remote_darwin.c|s/switch \(req\) \{/switch (req ^ 0x40000000u) {/|remote_session_control answered AEE_EUNSUPPORTED for GET_URI and the rest"
 "P3|port|src/dspqueue_darwin.c|s/(AEEResult dspqueue_create\([^{]*\{\n)/\$1  return AEE_EUNSUPPORTED;\n/|dspqueue_create answered AEE_EUNSUPPORTED (the old dspqueue_stub.c)"
