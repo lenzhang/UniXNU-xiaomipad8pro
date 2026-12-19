@@ -12,7 +12,7 @@
 //   4. ggml-hexagon's session init as its own source runs it (ggml-hexagon.cpp's allocate()): the session
 //      controls, the module open, hwinfo, dspqueue_create, dspqueue_export, a pinned buffer and a delayed
 //      one registered, htp_iface_start, then stop, close.
-// Usage: piano-fastrpc-dspqueue [--no-htp] [--echo] [--uri URI] [--nhvx N] [--vtcm BYTES] [--vmem BYTES]
+// Usage: piano-fastrpc-dspqueue [--no-htp] [--echo] [--hold S] [--uri URI] [--nhvx N] [--vtcm BYTES] [--vmem BYTES]
 //        [--power N] [--loops N]   (PIANO_FASTRPC_TRACE=1 and DSPQUEUE_TRACE=1 add the port's and the queue's logs;
 //        PIANO_FASTRPC_MMAP=skip is the diagnostic that never asks the kernel to register a buffer)
 // Exit: 0 every link answered 0; 1 a link failed (the first one is named); 2 the driver is absent.
@@ -25,6 +25,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/types.h>
+/* unistd.h's link() would clash with this file's link(): the two calls the hold needs */
+extern unsigned int sleep(unsigned int);
+extern pid_t getpid(void);
 
 #define HTP_POWER_MODE_BURST 7                 /* htp-ops.h's htp_power_mode_t */
 #define HTP_OP_MAX_VMEM_DEFAULT 3355443200u    /* htp-ops.h's: the va space ggml-hexagon asks for */
@@ -118,7 +122,7 @@ static int one_packet(dspqueue_t q, unsigned char *base, uint32_t offset, uint32
     return !(nb == 1 && dbuf.ptr == base + offset && dbuf.fd == (uint32_t)rpcmem_to_fd(base));
 }
 
-static int queue_leg(unsigned loops, int echo) {
+static int queue_leg(unsigned loops, int echo, unsigned hold) {
     dspqueue_t q = NULL;
     if (link("dspqueue_create", dspqueue_create(CDSP_DOMAIN_ID, 0, 0, 0, NULL, NULL, NULL, &q)) || !q) return 1;
     uint64_t id = 0;
@@ -129,6 +133,14 @@ static int queue_leg(unsigned loops, int echo) {
         printf("the queue leg's buffer: FAILED to register\n");
         ++gFailures;
         return 1;
+    }
+    if (hold) {
+        /* the owner-death check (Step 78 review P1): the queue's receive thread now sits in the kernel's wait form
+           and a buffer is registered; the runner kills this process here and times its exit */
+        printf("HOLD pid %d: queue %#llx open, a registered 64 KiB buffer, sleeping %u s\n", (int)getpid(),
+               (unsigned long long)id, hold);
+        fflush(stdout);
+        sleep(hold);
     }
     unsigned done = 0;
     if (echo) {
@@ -236,10 +248,11 @@ int main(int argc, char **argv) {
     int noHtp = 0, echo = 0;
     uint32_t nhvx = 4, power = HTP_POWER_MODE_BURST;
     uint64_t vtcm = 0, vmem = HTP_OP_MAX_VMEM_DEFAULT;
-    unsigned loops = 16;
+    unsigned loops = 16, hold = 0;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--no-htp")) noHtp = 1;
         else if (!strcmp(argv[i], "--echo")) echo = 1;
+        else if (!strcmp(argv[i], "--hold") && i + 1 < argc) hold = (unsigned)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--uri") && i + 1 < argc) uri = argv[++i];
         else if (!strcmp(argv[i], "--nhvx") && i + 1 < argc) nhvx = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--vtcm") && i + 1 < argc) vtcm = strtoull(argv[++i], NULL, 0);
@@ -247,7 +260,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--power") && i + 1 < argc) power = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--loops") && i + 1 < argc) loops = (unsigned)atoi(argv[++i]);
         else {
-            fprintf(stderr, "usage: piano-fastrpc-dspqueue [--no-htp] [--echo] [--uri URI] [--nhvx N] [--vtcm BYTES] [--vmem BYTES] "
+            fprintf(stderr, "usage: piano-fastrpc-dspqueue [--no-htp] [--echo] [--hold S] [--uri URI] [--nhvx N] [--vtcm BYTES] [--vmem BYTES] "
                             "[--power N] [--loops N]\n");
             return 64;
         }
@@ -263,7 +276,7 @@ int main(int argc, char **argv) {
     rpcmem_leg(8192);
     rpcmem_leg((size_t)2490368);
     printf("piano-fastrpc-dspqueue: step 3, the queue%s\n", echo ? " (with round trips: a DSP peer is assumed)" : " (the CPU's half: no DSP module answers it yet)");
-    queue_leg(loops, echo);
+    queue_leg(loops, echo, hold);
     if (!noHtp) {
         printf("piano-fastrpc-dspqueue: step 4, the htp session init (%s)\n", uri);
         htp_leg(uri, nhvx, vtcm, vmem, power);
