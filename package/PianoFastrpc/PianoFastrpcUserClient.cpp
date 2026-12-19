@@ -21,7 +21,7 @@ IOLock *pf_uc_lock();
 
 // The invoke's staging: what the staging prepares and pf_uc_invoke marshals. Heap-owned per client (fScratch,
 // and fWaitScratch for the wait form; allocated by initWithTask, released by free); the ordinary methods run
-// under gUserLock, so fScratch is never shared, and the wait form has fWaitScratch and fWaitBusy to itself. The
+// under gUserLock, so fScratch is never shared; the wait form's first caller has fWaitScratch, later ones their own. The
 // arrays never sit on the 16 KiB kernel stack (the pad2 fastrpc-probe calculator overflowed the stack through
 // methodInvoke's kern[32] + bounces[32] on top of the IOKit dispatch).
 struct PfUcScratch {
@@ -179,7 +179,8 @@ IOReturn PianoFastrpcUserClient::methodInvoke(PianoFastrpcUserClient *self, void
 }
 
 // The wait form (the option present): gUserLock is held for the staging only, never across the invoke, whose
-// sleep may have no limit. One such invoke per client at a time.
+// sleep may have no limit. Any number may be in flight per client: the first uses the cached fWaitScratch, every
+// further one its own (PfUcWaitSlots).
 IOReturn PianoFastrpcUserClient::methodInvokeWait(PianoFastrpcUserClient *self, void *, IOExternalMethodArguments *args) {
     const PfUcInvokeIn *in = nullptr;
     PfUcInvokeOpt opt = {};
@@ -190,15 +191,21 @@ IOReturn PianoFastrpcUserClient::methodInvokeWait(PianoFastrpcUserClient *self, 
     IOLock *const lock = pf_uc_lock();
     IOLockLock(lock);
     if (self->fClosed) {IOLockUnlock(lock); return kIOReturnNotOpen;}
-    if (self->fWaitBusy) {IOLockUnlock(lock); return kIOReturnBusy;}
-    self->fWaitBusy = true;
-    PfUcScratch *const scratch = static_cast<PfUcScratch *>(self->fWaitScratch);
+    const bool cached = self->fWaits.acquire();
+    PfUcScratch *const scratch = cached ? static_cast<PfUcScratch *>(self->fWaitScratch)
+                                        : static_cast<PfUcScratch *>(IOMallocData(sizeof(PfUcScratch)));
+    if (!scratch) {
+        self->fWaits.release(cached);
+        IOLockUnlock(lock);
+        return kIOReturnNoMemory;
+    }
     int rc = stageInvoke(self->fTask, self, in, scratch);
     IOLockUnlock(lock);
     if (!rc) rc = pf_uc_invoke(in->handle, in->sc, scratch->kern, in->n, scratch->wire, &out.retval, opt.timeoutMs, &self->fAbort);
     rc = finishInvoke(self->fTask, in, scratch, rc);
+    if (!cached) IOFreeData(scratch, sizeof(PfUcScratch));
     IOLockLock(lock);
-    self->fWaitBusy = false;
+    self->fWaits.release(cached);
     IOLockUnlock(lock);
     return invokeReply(args, out, rc);
 }

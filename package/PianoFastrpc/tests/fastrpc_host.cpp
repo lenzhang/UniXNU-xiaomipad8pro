@@ -488,6 +488,73 @@ static void dispatch_table(void)
     CHECK_EQ(PF_UC_SEL_MEM_UNMAP, 9u);
 }
 
+// ---- the Step 78 review's three: the owner's death ends the wait, a closing client keeps MEM_MAP pages, and a
+// second wait-form invoke on one connection is served ----
+static void owner_death_wait(void)
+{
+    // The slice rule. A reply (woken) never ends it by itself; a timed-out or interrupted slice ends it on the abort
+    // word, the driver's stop or the owner's death; a signal's interruption (owner alive) keeps it waiting.
+    CHECK_EQ(pf_wait_slice_ends(PF_SLICE_WOKEN, true, true, true), false);
+    CHECK_EQ(pf_wait_slice_ends(PF_SLICE_TIMED_OUT, false, false, false), false);
+    CHECK_EQ(pf_wait_slice_ends(PF_SLICE_TIMED_OUT, true, false, false), true);
+    CHECK_EQ(pf_wait_slice_ends(PF_SLICE_TIMED_OUT, false, true, false), true);
+    CHECK_EQ(pf_wait_slice_ends(PF_SLICE_TIMED_OUT, false, false, true), true);
+    CHECK_EQ(pf_wait_slice_ends(PF_SLICE_INTERRUPTED, false, false, true), true);    // the review's P1 shape
+    CHECK_EQ(pf_wait_slice_ends(PF_SLICE_INTERRUPTED, false, false, false), false);
+    CHECK_EQ(pf_wait_slice_ends(PF_SLICE_INTERRUPTED, true, false, false), true);
+
+    // The failing shape end to end: a dspqueue receive thread parked in an unlimited wait on an idle queue (the DSP
+    // never answers); its process is killed after 3 slices, clientClose never arrives (XNU delivers it only after
+    // the dying task's threads are gone). The wait must end at the first slice after the kill, as a timeout (the
+    // DETACH path), not run until the loop's safety bound.
+    const uint64_t ctx = 0x1234;
+    PfReply reply{ctx, 0, false};
+    const uint32_t abortWord = 0;
+    unsigned slices = 0;
+    bool killed = false;
+    const int err = reply.wait([] {return true;}, [] {return false;}, [&] {
+        ++slices;
+        if (slices == 3) killed = true;
+        if (slices > 1000) return true;                          // the test's own bound, never the driver's
+        const PfSliceWake wake = killed ? PF_SLICE_INTERRUPTED : PF_SLICE_TIMED_OUT;
+        return pf_wait_slice_ends(wake, abortWord != 0, false, killed);
+    });
+    CHECK_EQ(err, ETIMEDOUT);
+    CHECK_EQ(slices, 3u);
+    // A late reply still wins over the owner's death in the same slice (the reply is published under the lock).
+    PfReply late{ctx, 0, false};
+    CHECK_EQ(late.wait([] {return true;}, [] {return false;}, [&] {
+        late.complete(ctx, 5);
+        return pf_wait_slice_ends(PF_SLICE_INTERRUPTED, false, false, true);
+    }), 0);
+    CHECK_EQ(late.value, 5);
+
+    // The close's buffer rule: a MEM_MAP registration (dspqueue's state and queue buffers) is kept for the PD, with
+    // or without a remote-heap map; a remote-heap map alone goes back through INIT_MUNMAP; a plain buffer is freed.
+    CHECK_EQ(pf_uc_release_action(0, 1), PF_UC_RELEASE_KEEP);
+    CHECK_EQ(pf_uc_release_action(0xc0000000ull, 1), PF_UC_RELEASE_KEEP);
+    CHECK_EQ(pf_uc_release_action(0xc0000000ull, 0), PF_UC_RELEASE_MUNMAP);
+    CHECK_EQ(pf_uc_release_action(0, 0), PF_UC_RELEASE_FREE);
+
+    // The wait-form slots: dspqueue's receive thread holds the first for the life of the process; a second and a
+    // third caller are served (each with a scratch of its own), never refused, and never share the cached one.
+    PfUcWaitSlots slots = {false, 0};
+    CHECK_EQ(slots.acquire(), true);                 // receive thread: the cached scratch
+    CHECK_EQ(slots.acquire(), false);                // second caller: its own scratch
+    CHECK_EQ(slots.acquire(), false);
+    CHECK_EQ(slots.inFlight, 3u);
+    slots.release(false);
+    CHECK_EQ(slots.cachedBusy, true);                // the receive thread still holds the cached one
+    CHECK_EQ(slots.acquire(), false);
+    slots.release(false);
+    slots.release(false);
+    slots.release(true);
+    CHECK_EQ(slots.cachedBusy, false);
+    CHECK_EQ(slots.inFlight, 0u);
+    CHECK_EQ(slots.acquire(), true);                 // the cached scratch serves again once free
+    slots.release(true);
+}
+
 // ---- the pool's lifetime ----
 static void pool(void)
 {
@@ -2597,6 +2664,7 @@ int main(int argc, char **argv)
     builders();
     invoke_option();
     dispatch_table();
+    owner_death_wait();
     pool();
     dma_pool();
     dma_copies();

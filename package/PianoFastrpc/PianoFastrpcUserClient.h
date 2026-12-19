@@ -32,10 +32,11 @@ private:
     // stay off the 16 KiB kernel stack (the pad2 fastrpc-probe calculator overflowed it through methodInvoke).
     void *fScratch = nullptr;
     // The wait-form invoke's own staging: it runs outside gUserLock while it sleeps, so it never shares fScratch.
-    // One such invoke per client at a time (fWaitBusy, under gUserLock); fAbort, read between its wait slices,
-    // is what ends it when the client closes.
+    // Any number in flight per client (fWaits, under gUserLock): the first stages in this scratch, the others in
+    // their own. fAbort, read between the wait slices, ends them when the client closes; the owner's death
+    // (an interrupted slice) ends them before that.
     void *fWaitScratch = nullptr;
-    bool fWaitBusy = false;
+    PfUcWaitSlots fWaits = {false, 0};
     volatile uint32_t fAbort = 0;
     static const IOExternalMethodDispatch sMethods[PF_UC_METHOD_COUNT];
     static IOReturn methodInvoke(PianoFastrpcUserClient *self, void *ref, IOExternalMethodArguments *args);

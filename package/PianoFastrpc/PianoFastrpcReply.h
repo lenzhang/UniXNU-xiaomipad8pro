@@ -32,6 +32,18 @@ struct PfReply {
     }
 };
 
+// The wait form's slice (an unlimited wait, re-read every kAbortSliceMs): how one sleep ended, and whether that
+// ends the wait. It sleeps interruptibly: a thread_abort (the owner's process exits, or its thread is terminated)
+// interrupts it, a signal's safe abort does not. A timed-out or interrupted slice ends the wait when the client's
+// abort word is set, the driver stops, or the owner is gone. Step 78 review P1: the slice slept THREAD_UNINT and only
+// the abort word (armed by clientClose, which XNU delivers after the dying task's threads are gone) ended it, so a
+// process with a dspqueue could not exit until the DSP happened to answer.
+enum PfSliceWake {PF_SLICE_WOKEN, PF_SLICE_TIMED_OUT, PF_SLICE_INTERRUPTED};
+static inline bool pf_wait_slice_ends(PfSliceWake wake, bool aborted, bool stopping, bool ownerGone) {
+    if (wake == PF_SLICE_WOKEN) return false;          // a reply or the channel's end: the wait loop reads which
+    return aborted || stopping || ownerGone;
+}
+
 struct PfInvokeTimes {
     uint64_t samples, last, minimum, maximum;
 

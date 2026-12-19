@@ -103,5 +103,36 @@ static inline const T *pf_uc_dispatch_entry(const T *table, uint32_t count, uint
     const int index = pf_uc_method_index(selector);
     return index < 0 || (uint32_t)index >= count ? nullptr : &table[index];
 }
+
+/* What the client's close does with each of its buffers. The PD is shared and outlives the client, so a buffer the
+ * DSP holds by its fd registration (MEM_MAP: dspqueue's state and queue buffers, which the DSP keeps writing after a
+ * killed client's last packet) is neither unmapped nor freed: its owner is cleared and the registration stays until
+ * the PD's release frees it (as a KEPT span). A remote-heap map goes back through INIT_MUNMAP, a plain buffer is
+ * freed (Step 78 review P1: the unmap and the pool free at a client's death handed pages the DSP still wrote). */
+enum PfUcReleaseAction {PF_UC_RELEASE_FREE, PF_UC_RELEASE_MUNMAP, PF_UC_RELEASE_KEEP};
+static inline PfUcReleaseAction pf_uc_release_action(uint64_t remote_va, uint8_t map_fd)
+{
+    return map_fd ? PF_UC_RELEASE_KEEP : remote_va ? PF_UC_RELEASE_MUNMAP : PF_UC_RELEASE_FREE;
+}
+
+/* The wait form's staging per client: the client's cached scratch serves the first wait in flight, every further one
+ * gets a scratch of its own for its length. A dspqueue receive thread holds a wait for the life of its process, so
+ * a refusal (the old one-wait rule) would have refused every other wait-form caller on that connection for good;
+ * the invoke ids (255) and the pool are the real bounds. Under the user-client lock. */
+struct PfUcWaitSlots {
+    bool cachedBusy;
+    uint32_t inFlight;
+    /* true: the cached scratch; false: the caller allocates one for this wait. */
+    bool acquire() {
+        ++inFlight;
+        if (cachedBusy) return false;
+        cachedBusy = true;
+        return true;
+    }
+    void release(bool cached) {
+        if (inFlight) --inFlight;
+        if (cached) cachedBusy = false;
+    }
+};
 #endif
 #endif
