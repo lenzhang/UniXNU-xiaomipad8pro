@@ -12,7 +12,6 @@
 #include <string.h>
 
 #define PF_RPCMEM_SLOTS 128u
-#define PF_RPCMEM_MAX_BYTES (8u * 1024u * 1024u)   /* the kernel's per-allocation ceiling */
 
 struct PfRpcmemRec {
     void *buf;
@@ -56,7 +55,7 @@ void rpcmem_deinit(void) {}
 static void *allocInternal(int heapid, uint32_t flags, size_t size) {
     (void)flags;                          /* DMA mappings use write combining */
     if (heapid == RPCMEM_HEAP_ID_SECURE) return NULL;
-    if (!size || size > PF_RPCMEM_MAX_BYTES) return NULL;
+    if (!size || size > UINT32_MAX) return NULL;    /* ALLOC_DMA_BUFF carries a uint32_t size. */
     PfTransport *t = pf_port_transport();
     if (!t || !t->alloc || !t->map) return NULL;
     int32_t handle = -1;

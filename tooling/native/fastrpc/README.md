@@ -13,12 +13,13 @@ unsigned PD from the device's dsp_a partition and serves the shell's file reques
 - `src/remote_darwin.c` — open/invoke/close; the open and the close ride the shell's remotectl service
   (well-known handle 0, methods 0/1) with the IDL stubs' wire; an rpcmem pointer in an invoke arg travels
   as a mapped DMA buffer (its handle in the `fd` field), a plain pointer travels inline.
-- `src/rpcmem_darwin.c` — `rpcmem_alloc` = the ALLOC selector + `IOConnectMapMemory64` (uncached both
-  sides); `rpcmem_to_fd` = the user client's buffer handle; each allocation can be up to 8 MiB.
+- `src/rpcmem_darwin.c` uses ALLOC and `IOConnectMapMemory64` for write-combined mappings.
+  `rpcmem_to_fd` returns the user client's handle. The kernel can obtain a separate contiguous DMA32
+  run when the handoff arena cannot fit the request.
 - `src/transport_ioconnect.c` — the only replaced file (the Linux ioctl wrapper's job): IOKit user client
   calls. Errors: IOReturn → errno; the DSP's retval travels on success (the kernel ABI's contract,
   `package/PianoFastrpc/PianoFastrpcUser.h`).
-- `tests/fastrpc_port_host.cpp` — the fake user client (the transport ops backed by malloc) + a fake shell
+- `tests/fastrpc_port_host.cpp` — the fake user client (the transport ops backed by host mappings) + a fake shell
   answering the wire: the remotectl shapes byte-exact, the calculator round trip, mapped args, the error
   paths.
 - `tests/calculator_skel.c` (+ `calculator_skel.h`, `calculator_skel.ld`) — the DSP-side calculator skel,

@@ -3,6 +3,30 @@
 #include "PianoFastrpcPool.h"
 #include <string.h>
 
+uint64_t pf_dma_allocation_bytes(uint64_t bytes) {
+    if (!bytes || bytes > PF_DMA_LIMIT - PF_POOL_ALIGN) return 0;
+    return (bytes + PF_POOL_ALIGN - 1) & ~(PF_POOL_ALIGN - 1);
+}
+
+void pf_dma_budget_init(PfDmaBudget *budget, uint64_t managed_bytes) {
+    /* DMA stays wired even under memory pressure. Limit this device to one eighth of managed RAM,
+     * with an upper bound from the address aperture. */
+    const uint64_t share = (managed_bytes / 8) & ~(PF_POOL_ALIGN - 1);
+    const uint64_t aperture = PF_DMA_LIMIT - PF_POOL_ALIGN;
+    *budget = (PfDmaBudget){share < aperture ? share : aperture, 0, 0};
+}
+
+int pf_dma_budget_charge(PfDmaBudget *budget, uint64_t bytes) {
+    if (bytes > budget->limit - budget->used) return 0;
+    budget->used += bytes;
+    if (budget->used > budget->high_water) budget->high_water = budget->used;
+    return 1;
+}
+
+void pf_dma_budget_return(PfDmaBudget *budget, uint64_t bytes) {
+    budget->used -= bytes;
+}
+
 int pf_dma_range_ok(PfDmaRange range) {
     return range.base && range.bytes && range.base < PF_DMA_LIMIT &&
            range.bytes <= PF_DMA_LIMIT - range.base &&
@@ -154,6 +178,15 @@ int64_t pf_pool_alloc(PfPool *p, uint64_t bytes, uint64_t *bytes_out) {
     }
     p->failed++;
     return -1;
+}
+
+int64_t pf_pool_alloc_user(PfPool *p, uint64_t bytes, uint64_t *bytes_out) {
+    /* Each control invoke needs one page. Leave pages for a forward call, reverse NEXT2,
+     * a reverse reply's nested INIT call, and a queue wait. */
+    const uint64_t control = 4 * PF_POOL_ALIGN;
+    const uint64_t available = p->bytes - p->used_bytes;
+    if (available < control || bytes > available - control) return -1;
+    return pf_pool_alloc(p, bytes, bytes_out);
 }
 
 int pf_pool_free(PfPool *p, uint64_t off, uint64_t bytes) {

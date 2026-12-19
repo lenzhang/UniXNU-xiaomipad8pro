@@ -824,6 +824,8 @@ static void wait_send_order()
     const auto unlock = text.find("if (abort) IOLockUnlock(gUserLock);", send);
     const auto wait = text.find("err = reply.wait(", send);
     CHECK(lock < check && check < send && send < unlock && unlock < wait && wait != std::string::npos);
+    CHECK(text.find("wired = allocateDma(size, range);") != std::string::npos);
+    CHECK(text.find("if (allocation) returnDma(allocation, backing.bytes);") != std::string::npos);
 }
 
 // ---- the pool's lifetime ----
@@ -888,6 +890,61 @@ static void pool(void)
     const int64_t x = pf_pool_alloc(&p, 0x80000, nullptr);
     CHECK(x >= 0);
     CHECK_EQ(p.high_water, 0x80000ull);
+}
+
+static void user_dma_growth()
+{
+    PfPool handoff{};
+    pf_pool_init(&handoff, 0xd1000000, PF_POOL_BYTES);
+    CHECK(pf_pool_alloc(&handoff, 0x1630000, nullptr) >= 0);  // the measured 22.2 MiB high water
+    PfDmaBudget budget{};
+    pf_dma_budget_init(&budget, 16ull << 30);
+    CHECK_EQ(budget.limit, 2ull << 30);
+    constexpr uint64_t model = 380ull << 20;
+    const uint64_t requests[] = {9792000, 7618560, model};
+    uint64_t charged = 0;
+    uint64_t pa = 0x80000000;
+    for (const auto request : requests) {
+        const uint64_t bytes = pf_dma_allocation_bytes(request);
+        CHECK(bytes >= request && bytes - request < PF_POOL_ALIGN);
+        CHECK(pf_pool_alloc_user(&handoff, bytes, nullptr) < 0);
+        CHECK(pf_dma_budget_charge(&budget, bytes));
+        CHECK(pf_dma_range_ok({pa, bytes}));
+        uint8_t req[32], pages[16], rsp[8] = {};
+        PfWireArg args[4];
+        CHECK_EQ(pf_memmap_build(req, pages, rsp, args, 1, 42, 0, PF_MAP_FD, 0, pf_dsp_addr(PF_BANK, pa), request),
+                 pf_sc(PF_RMID_INIT_MEM_MAP, 3, 1));
+        CHECK_EQ(pf_get64(pages), pf_dsp_addr(PF_BANK, pa));
+        CHECK_EQ(pf_get64(pages + 8), bytes);
+        pa += bytes;
+        charged += bytes;
+    }
+    CHECK_EQ(budget.used, charged);
+    CHECK_EQ(budget.high_water, charged);
+    CHECK(pf_dma_budget_charge(&budget, budget.limit - charged));
+    CHECK(!pf_dma_budget_charge(&budget, PF_POOL_ALIGN));
+    CHECK_EQ(budget.used, budget.limit);
+    pf_dma_budget_return(&budget, budget.limit - charged);  // VM could not supply the reserved run
+    CHECK_EQ(budget.used, charged);
+    CHECK_EQ(budget.high_water, budget.limit);
+    for (const auto request : requests)
+        pf_dma_budget_return(&budget, pf_dma_allocation_bytes(request));
+    CHECK_EQ(budget.used, 0);
+
+    pf_dma_budget_init(&budget, UINT64_MAX);
+    CHECK_EQ(budget.limit, PF_DMA_LIMIT - PF_POOL_ALIGN);
+    CHECK_EQ(pf_dma_allocation_bytes(UINT64_MAX), 0);
+    CHECK_EQ(pf_dma_allocation_bytes(UINT32_MAX), 0);
+    CHECK_EQ(pf_dma_allocation_bytes(PF_DMA_LIMIT - PF_POOL_ALIGN), PF_DMA_LIMIT - PF_POOL_ALIGN);
+    CHECK(pf_dma_range_ok({PF_DMA_LIMIT - PF_POOL_ALIGN, PF_POOL_ALIGN}));
+    CHECK(!pf_dma_range_ok({PF_DMA_LIMIT - PF_POOL_ALIGN, 2 * PF_POOL_ALIGN}));
+
+    // User allocations can fill the data portion but must leave the management path able to unmap it.
+    pf_pool_init(&handoff, 0xd1000000, 8 * PF_POOL_ALIGN);
+    CHECK_EQ(pf_pool_alloc_user(&handoff, 4 * PF_POOL_ALIGN, nullptr), 0);
+    CHECK(pf_pool_alloc_user(&handoff, 1, nullptr) < 0);
+    for (unsigned i = 0; i < 4; ++i) CHECK(pf_pool_alloc(&handoff, 512, nullptr) >= 0);
+    CHECK(pf_pool_alloc(&handoff, 512, nullptr) < 0);
 }
 
 // ---- the reverse file service against a memory backend ----
@@ -2992,6 +3049,7 @@ int main(int argc, char **argv)
     wait_send_order();
     remote_track();
     pool();
+    user_dma_growth();
     dma_pool();
     dma_copies();
     serve();

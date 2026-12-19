@@ -26,6 +26,7 @@
 void dspqueue_host_tests();
 extern unsigned dspqueue_host_checks, dspqueue_host_failures;
 #include <errno.h>
+#include <sys/mman.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -259,14 +260,12 @@ static int fakeInvoke(PfTransport *, const struct PfDspInvokeIn *in, struct PfDs
 
 static int fakeAlloc(PfTransport *, uint32_t bytes, uint32_t flags, int32_t *handle) {
     ++gFake.allocCalls;
-    if (flags) return EINVAL;
-    if (!bytes || bytes > 8u * 1024u * 1024u) return EINVAL;
+    if (flags || !bytes) return EINVAL;
     for (unsigned i = 0; i < 16; ++i)
         if (!gFake.buf[i].used) {
-            // page-aligned and zeroed, the way the kernel's mapping of a pool buffer arrives (IOConnectMapMemory64)
-            void *mem = NULL;
-            if (posix_memalign(&mem, 4096, bytes)) return ENOMEM;
-            memset(mem, 0, bytes);
+            // Model a large zeroed mapping without wiring or touching all its pages on the host.
+            void *mem = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (mem == MAP_FAILED) return ENOMEM;
             gFake.buf[i].mem = mem;
             gFake.buf[i].bytes = bytes;
             gFake.buf[i].used = 1;
@@ -280,7 +279,7 @@ static int fakeAlloc(PfTransport *, uint32_t bytes, uint32_t flags, int32_t *han
 static int fakeFree(PfTransport *, int32_t handle) {
     ++gFake.freeCalls;
     if (handle <= 0 || handle > 16 || !gFake.buf[handle - 1].used) return EINVAL;
-    free(gFake.buf[handle - 1].mem);
+    munmap(gFake.buf[handle - 1].mem, gFake.buf[handle - 1].bytes);
     gFake.buf[handle - 1] = {nullptr, 0, 0};
     return 0;
 }
@@ -769,10 +768,21 @@ static void rpcmem_errors(void)
     CHECK(!rpcmem_alloc(RPCMEM_HEAP_ID_SECURE, RPCMEM_DEFAULT_FLAGS, 4096));   // the secure heap is refused
     CHECK(!rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, 0));
     CHECK(!rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, -4));
-    CHECK(!rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, 9 * 1024 * 1024));   // over the kernel's 8 MiB
-    void *big = rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, 8 * 1024 * 1024);
-    CHECK(big);                                 // exactly the ceiling still fits
+    constexpr size_t outputWeightBytes = 9792000;  // stories15M output.weight on pad2
+    constexpr size_t modelBytes = 380 * 1024 * 1024;
+    void *big = rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, outputWeightBytes);
+    CHECK(big);
+    void *model = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, modelBytes);
+    CHECK(model);
+    const int modelFd = rpcmem_to_fd(model);
+    CHECK(modelFd > 0);
+    CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, modelFd, model, 0, modelBytes, FASTRPC_MAP_FD_DELAYED), 0);
+    CHECK_S(fastrpc_munmap(CDSP_DOMAIN_ID, modelFd, model, modelBytes), 0);
+    rpcmem_free(model);
     rpcmem_free(big);
+    const unsigned allocs = gFake.allocCalls;
+    CHECK(!rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, (size_t)UINT32_MAX + 4097));
+    CHECK_EQ(gFake.allocCalls, allocs);
     CHECK_EQ(rpcmem_to_fd(nullptr), -1);
 }
 
@@ -818,6 +828,7 @@ static void controls_and_info(void)
 // own address from the map.
 static void buffer_maps(void)
 {
+    const unsigned initialMaps = gFake.memMapCalls;
     unsigned char *a = (unsigned char *)rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, 4096);
     unsigned char *b = (unsigned char *)rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, 8192);
     unsigned char *c = (unsigned char *)rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, 4096);
@@ -830,7 +841,7 @@ static void buffer_maps(void)
     CHECK_EQ(bytes, 8192);
     CHECK(pf_rpcmem_by_handle(99, &bytes) != 0);
     CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, fa, a, 0, 4096, FASTRPC_MAP_FD), 0);
-    CHECK_EQ(gFake.memMapCalls, 1);
+    CHECK_EQ(gFake.memMapCalls, initialMaps + 1);
     CHECK_EQ(gFake.lastMapFd, fa);
     CHECK_EQ(gFake.lastMapFlags, 2);                     // FASTRPC_MAP_FD reaches the kernel as it is
     CHECK_EQ(gFake.lastMapLength, 4096);
@@ -846,7 +857,7 @@ static void buffer_maps(void)
     CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, fb, b, 0, 8192, FASTRPC_MAP_FD_DELAYED), 0);
     CHECK_EQ(gFake.lastMapFlags, 3);
     CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, fb, b, 0, 8192, FASTRPC_MAP_FD_DELAYED), AEE_EALREADY);   // once per fd
-    CHECK_EQ(gFake.memMapCalls, 3);
+    CHECK_EQ(gFake.memMapCalls, initialMaps + 3);
     CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, fc, c, 0, 4096, FASTRPC_MAP_FD_DELAYED_EXTENDED), 0);
     CHECK_EQ(gFake.lastMapFlags, 0x103);
     CHECK_S(fastrpc_munmap(CDSP_DOMAIN_ID, fc, c, 4096), 0);
