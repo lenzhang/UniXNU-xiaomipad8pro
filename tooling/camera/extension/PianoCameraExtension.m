@@ -199,12 +199,12 @@ static BOOL validDuration(unsigned mode, CMTime time)
     if ([properties containsObject:CMIOExtensionPropertyStreamActiveFormatIndex]) p.activeFormatIndex = @(self->_activeFormat);
     if ([properties containsObject:CMIOExtensionPropertyStreamFrameDuration]) p.frameDuration = timeDictionary(self->_duration);
     if ([properties containsObject:CMIOExtensionPropertyStreamMaxFrameDuration]) p.maxFrameDuration = timeDictionary(self->_maxDuration);
-    // AVCaptureDevicePosition convention (Unspecified=0, Front=1, Back=2) as a plain NSNumber:
+    // AVCaptureDevicePosition convention (Unspecified=0, Back=1, Front=2) as a plain NSNumber:
     // CMIOExtensionStreamProperties has no typed position accessor, so use the generic setter.
     if ((self->_sensor == kPianoCameraFront || self->_sensor == kPianoCameraRear) &&
         &CMIOExtensionPropertyStreamPosition != NULL && CMIOExtensionPropertyStreamPosition != nil &&
         [properties containsObject:CMIOExtensionPropertyStreamPosition])
-      [p setPropertyState:[CMIOExtensionPropertyState propertyStateWithValue:@(self->_sensor == kPianoCameraFront ? 1 : 2)]
+      [p setPropertyState:[CMIOExtensionPropertyState propertyStateWithValue:@(self->_sensor == kPianoCameraFront ? 2 : 1)]
               forProperty:CMIOExtensionPropertyStreamPosition];
     os_log(gLog, "camera format query sensor=%u index=%lu duration=%lld/%d max=%lld/%d", self->_sensor,
            (unsigned long)self->_activeFormat, self->_duration.value, self->_duration.timescale,
