@@ -849,6 +849,31 @@ void Device::finish_chunk(Chunk& chunk, std::span<const uint32_t> words, bool po
                           (tagged ? NativeAdrenoManifestFlagHasCpuTags : 0u);
 }
 
+tiler::VscLayout Device::vsc_layout() const
+{
+    if (const auto layout = tiler::vsc_layout(vsc_draw_pitch.load(), vsc_prim_pitch.load()))
+        return *layout;
+    return *tiler::vsc_layout();
+}
+
+void Device::grow_vsc(uint32_t used_draw_pitch, uint32_t used_prim_pitch, uint32_t draw_overflow,
+                      uint32_t prim_overflow)
+{
+    const auto used = tiler::vsc_layout(used_draw_pitch ? used_draw_pitch : tiler::initial_draw_pitch,
+                                        used_prim_pitch ? used_prim_pitch : tiler::initial_prim_pitch);
+    const auto grown = used ? tiler::grow_vsc(*used, draw_overflow, prim_overflow) : std::nullopt;
+    if (!grown)
+        return;
+    const auto raise = [](std::atomic<uint32_t>& pitch, uint32_t want, uint32_t initial) {
+        want = std::min(want, max_vsc_growth * (initial - tiler::vsc_pad) + tiler::vsc_pad);
+        uint32_t current = pitch.load();
+        while (current < want && !pitch.compare_exchange_weak(current, want)) {
+        }
+    };
+    raise(vsc_draw_pitch, grown->draw_pitch, tiler::initial_draw_pitch);
+    raise(vsc_prim_pitch, grown->prim_pitch, tiler::initial_prim_pitch);
+}
+
 uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelined, bool trace_submit)
 {
     // Destroy retired submissions after releasing queue so Commands::~Commands()
@@ -1058,8 +1083,10 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
             if (chunk.overflow) {
                 std::array<uint32_t, 2> overflow;
                 std::memcpy(overflow.data(), chunk.overflow->cpu, sizeof(overflow));
-                if (overflow[0] || overflow[1])
+                if (overflow[0] || overflow[1]) {
+                    grow_vsc(chunk.vsc_draw_pitch, chunk.vsc_prim_pitch, overflow[0], overflow[1]);
                     throw VisibilityOverflow{};
+                }
             }
         }
     }
