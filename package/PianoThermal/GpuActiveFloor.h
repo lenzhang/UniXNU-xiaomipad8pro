@@ -11,11 +11,11 @@
 // The load is the busy time scaled by the GPU clock (2026-12-20, ANALYSIS-cpufreq-c0-hold-1219.md): busy x current clock /
 // top clock, the time the window's work would take at the top clock. The first rule engaged on the raw busy percentage
 // (40 %), which is not GPU load: with the Apps grid open on pad1 the GPU ran 62-73 % busy at 1,100 MHz and c0 sat pinned at
-// 3,532 MHz against a demand of 1.3-2.0 GHz. A compositor burst at 62-73 % is about 65 % of the GPU; GB6's GPU workloads poll
-// 93-100 % busy at the top clock inside their scenes (REA-gpu-dcvs-subtest-ramp-1216; package/PianoA830/adreno830/tests/
-// test_a830dcvs.cpp, testFpRampResume's table - the polls that straddle an idle gap read 52-85 %). So the floor engages at a
-// benchmark-like load only: 85 % of the window, and never at a clock below 85 % of the top however busy (a GPU at 832 MHz
-// cannot be more than 76 % loaded).
+// 3,532 MHz against a demand of 1.3-2.0 GHz. A compositor burst at 62-73 % is about 65 % of the GPU; the polled busy of GB6's
+// GPU workloads inside their scenes is 93-100 % at the top clock (REA-gpu-dcvs-subtest-ramp-1216; package/PianoA830/adreno830/
+// tests/test_a830dcvs.cpp, testFpRampResume's table; its onset polls, which straddle an idle gap, read 52-85 %, and Photo Filter
+// and Feature Matching were polled at their onset only: 71 % and 83 %). So the floor engages at a benchmark-like load only:
+// 85 % of the window, and never at a clock below 85 % of the top however busy (a GPU at 832 MHz cannot be more than 76 % loaded).
 // Portable (no IOKit): host-tested by tests/gpu_floor_host.cpp.
 #ifndef PIANO_THERMAL_GPU_ACTIVE_FLOOR_H
 #define PIANO_THERMAL_GPU_ACTIVE_FLOOR_H

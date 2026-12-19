@@ -1184,7 +1184,8 @@ switch: while the GPU is at work the CPU minimums rise for the activity window a
   window's work would take at the top clock. Busy percent alone is not GPU load: 65 % at 1,100 MHz and 65 % at 342 MHz are three
   times apart. With the Apps grid open on pad1 (Step 78) the GPU ran 62-73 % busy at 1,100 MHz and the first rule of 2026-12-16,
   which engaged at 40 % busy, pinned c0 at 3,532 MHz against a demand of 1.3-2.0 GHz in every animation burst
-  (`ANALYSIS-cpufreq-c0-hold-1219.md`). GB6's GPU workloads poll 93-100 % busy at the top clock inside their scenes. The window
+  (`ANALYSIS-cpufreq-c0-hold-1219.md`). The polled busy of GB6's GPU workloads inside their scenes is 93-100 % at the top clock
+  (REA-gpu-dcvs-subtest-ramp-1216; Photo Filter and Feature Matching were polled at their onset only, 71 % and 83 %). The window
   mean of the load over the last `windowMs` (100 ms) at or above `engagePermille` (850 = 85 %) engages a floor; nothing engages at a
   clock below 85 % of the top however busy the GPU is (a GPU at 832 MHz is at most 76 % loaded). Continuously below it for
   `releaseMs` (500 ms) releases it (hysteresis, no flapping on a 90/80 % square wave). The floor follows GPU activity only:
