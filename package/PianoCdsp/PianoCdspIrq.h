@@ -6,6 +6,12 @@
 
 namespace cdspirq {
 constexpr uint32_t kPollMs = 20;
+// The armed edge's watchdog while nothing waits on it: the doorbell IRQ delivered every message so far (no missed
+// doorbell in the guard's run) and no bridge send or close is being retried. pad2 Step 3.6.80, settled desktop idle
+// 2026-12-20: the 20 ms watchdog was 47.6 wakes/s (9,136 in 192 s) with misses=0 since boot. A missed doorbell is
+// still found within this bound (and PianoAdsp's own timeout drain hands CDSP IDs over), then the run drops the
+// watchdog back to kPollMs until a doorbell is delivered again.
+constexpr uint32_t kQuietWatchdogMs = 250;
 constexpr uint32_t kDoorbells = adspipcc::kEvSmp2p | adspipcc::kEvGlink;
 constexpr uint32_t kPolledBell = 1u << 6; // PianoAdsp's timeout drain found a CDSP receive ID
 constexpr uint32_t kPoll = 1u << 7;
@@ -33,9 +39,16 @@ constexpr bool shouldArm(bool edge, bool enabled, bool sharedLineLive, const pia
     return edge && enabled && sharedLineLive && !guard.dead;
 }
 
-constexpr uint32_t sliceMs(uint32_t requested, bool edge)
+// quiet: the IRQ is armed, the miss guard's run is 0 and no bridge request is being retried (quietWatchdog()).
+constexpr uint32_t sliceMs(uint32_t requested, bool edge, bool quiet = false)
 {
-    return edge && requested > kPollMs ? kPollMs : requested;
+    const uint32_t bound = quiet ? kQuietWatchdogMs : kPollMs;
+    return edge && requested > bound ? bound : requested;
+}
+
+constexpr bool quietWatchdog(bool armed, const pianoirq::MissGuard &guard, bool bridgeRetrying)
+{
+    return armed && !guard.dead && guard.run == 0 && !bridgeRetrying;
 }
 
 constexpr uint32_t events(uint32_t pending, bool edge, bool armed, bool timedOut)

@@ -93,6 +93,23 @@ static void doorbells()
     CHECK_EQ(sliceMs(1000, false), 1000);
     CHECK_EQ(sliceMs(1000, true), 20);
     CHECK_EQ(sliceMs(3, true), 3);
+    // The quiet watchdog: armed, healthy doorbells, no bridge retry (pad2 idle: 47.6 wakes/s at 20 ms).
+    {
+        auto healthy = pianoirq::missGuard(adspipcc::kMissLimit);
+        CHECK(quietWatchdog(true, healthy, false));
+        CHECK(!quietWatchdog(false, healthy, false));        // polling edge: the short period
+        CHECK(!quietWatchdog(true, healthy, true));          // a bridge send/close waits for room
+        auto missed = healthy;
+        missed.miss();
+        CHECK(!missed.dead && !quietWatchdog(true, missed, false));  // a missed doorbell: back to kPollMs
+        missed.delivered();
+        CHECK(quietWatchdog(true, missed, false));           // a delivered doorbell ends the run
+        CHECK_EQ(sliceMs(1000, true, true), kQuietWatchdogMs);
+        CHECK_EQ(sliceMs(1000, true, false), kPollMs);
+        CHECK_EQ(sliceMs(100, true, true), 100);              // shorter waits keep their own bound
+        CHECK_EQ(sliceMs(1000, false, true), 1000);           // no edge: unchanged
+        CHECK(1000 / kQuietWatchdogMs <= 4 && kQuietWatchdogMs > kPollMs);
+    }
     CHECK_EQ(events(0, false, false, true), 0);
     CHECK_EQ(events(0, true, false, true), kPoll);
     CHECK_EQ(events(send, true, false, false), send | kPoll);

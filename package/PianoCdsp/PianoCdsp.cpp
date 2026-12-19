@@ -173,6 +173,7 @@ pianoirq::MissGuard gIrqMiss = pianoirq::missGuard(adspipcc::kMissLimit);
 uint64_t gIrqWatchdogs, gPollWakes;
 cdspirq::GlinkWakes gGlinkWakes;
 uint32_t gIrqMisses;
+bool gBridgeRetrying;  // a bridge send or close stayed queued in the last pass: keep the short watchdog
 
 void wake(uint32_t bits) {
     __atomic_fetch_or(&gPending, bits, __ATOMIC_RELEASE);
@@ -190,7 +191,8 @@ uint32_t waitEvents(uint32_t ms) {
     uint32_t bits = __atomic_exchange_n(&gPending, 0, __ATOMIC_ACQ_REL);
     bool timedOut = false;
     if (!bits) {
-        assert_wait_timeout((event_t)&gPending, THREAD_UNINT, cdspirq::sliceMs(ms, gPollEdge), kMillisecondScale);
+        const bool quiet = cdspirq::quietWatchdog(armed, gIrqMiss, __atomic_load_n(&gBridgeRetrying, __ATOMIC_ACQUIRE));
+        assert_wait_timeout((event_t)&gPending, THREAD_UNINT, cdspirq::sliceMs(ms, gPollEdge, quiet), kMillisecondScale);
         if (__atomic_load_n(&gPending, __ATOMIC_ACQUIRE)) clear_wait(current_thread(), THREAD_AWAKENED);
         else timedOut = thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT;
         bits = __atomic_exchange_n(&gPending, 0, __ATOMIC_ACQ_REL);
@@ -813,6 +815,7 @@ void bridgeDrain() {
         }
         bridgeRelease(s);
     }
+    bool retrying = false;
     for (auto &s : gBridge) {
         if (!s.used || s.done) continue;
         QcomGlinkChannel *ch = nullptr;
@@ -821,7 +824,7 @@ void bridgeDrain() {
         if (s.cmd == 2) {
             if (ch) {
                 const bool notify = mach_absolute_time() < s.deadline;
-                if (qcom_glink_unregister(&gGlink, ch, notify) == QcomGlinkAgain) continue;
+                if (qcom_glink_unregister(&gGlink, ch, notify) == QcomGlinkAgain) {retrying = true; continue;}
                 Bridge *&bridge = gBridgeByIndex[ch - gGlink.channel];
                 if (bridge) {IOFreeType(bridge, Bridge); bridge = nullptr;}
             }
@@ -830,9 +833,10 @@ void bridgeDrain() {
         }
         // A send stays queued until both an intent and FIFO room are available.
         const int rc = ch ? qcom_glink_send(&gGlink, ch, s.data, s.length) : QcomGlinkNotOpen;
-        if (rc == QcomGlinkAgain && mach_absolute_time() < s.deadline) continue;
+        if (rc == QcomGlinkAgain && mach_absolute_time() < s.deadline) {retrying = true; continue;}
         bridgeComplete(s, rc == QcomGlinkOk ? 0 : rc == QcomGlinkAgain ? -1 : -2);
     }
+    __atomic_store_n(&gBridgeRetrying, retrying, __ATOMIC_RELEASE);
     IOLockUnlock(gBridgeLock);
 }
 
