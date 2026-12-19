@@ -122,6 +122,7 @@ class A830Fence final {
     uint32_t q_polled_call_=0;   /* a call came without the fence interrupt: the next pass that accounts anything marks the period */
     uint32_t q_skip_=0,q_skip_set_=0;   /* queueSkip's seqno, applied by the next pass */
     /* the period (relaxed atomics; takeQueue takes them) */
+    uint64_t irq_wake_max_=0;    /* IRQ entry to waiter notification (absolute time) */
     uint64_t q_sum_=0;           /* the period: measured completions << 48 | their latency sum (absolute time, 48 bits) */
     uint64_t q_max_=0;           /* the period: longest latency (absolute time) */
     uint32_t q_slow_=0,q_depth_=0,q_submitted_=0,q_missed_=0,q_polled_=0,q_contexts_=0;
@@ -161,8 +162,9 @@ public:
     IOReturn watchDisplay(uint32_t seq,uint64_t timeout_ns,pianodisplay::FenceWake *wake=nullptr);
     /* NativeAdrenoRingWaiter::wait (NativeAdrenoRing.h): cookie = the fence; observed = the completed fence. */
     static IOReturn ringWaiter(void *cookie,uint32_t seq,uint32_t timeout_us,uint32_t *observed);
-    /* Primary interrupt context (A830Irq on bit20): fence_irq_seq += 1, the queue meter's completions, thread_wakeup. */
-    void signal();
+    /* The primary IRQ publishes its sequence and wakes waiters before accounting for completed jobs. */
+    void signal(uint64_t irqAt);
+    uint64_t irqWakeMax() const {return __atomic_load_n(&irq_wake_max_,__ATOMIC_RELAXED);}
     /* Wake every sleeper (connection closing, recovery). Any context. */
     void wakeAll();
     /* Global device loss: every wait returns kIOReturnNotResponding from now on; the watchdog stops. */

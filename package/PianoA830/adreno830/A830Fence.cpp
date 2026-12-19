@@ -225,12 +225,16 @@ IOReturn A830Fence::ringWaiter(void *cookie,uint32_t seq,uint32_t timeout_us,uin
     return result;
 }
 
-void A830Fence::signal()
+void A830Fence::signal(uint64_t irqAt)
 {
+    const uint64_t observedAt=a830Now();
     __atomic_fetch_add(&irq_seq_,1u,__ATOMIC_RELAXED);
-    queueCompleted(a830Now(),false);
-    a830Wakeup(&event_);
     signalDisplayWatch(false);
+    a830Wakeup(&event_);
+    const uint64_t wokeAt=a830Now();
+    atomicMax(&irq_wake_max_,wokeAt-irqAt);
+    // Account before the retire worker can recycle the timing and ownership records.
+    queueCompleted(observedAt,false);
 }
 
 void A830Fence::wakeAll()

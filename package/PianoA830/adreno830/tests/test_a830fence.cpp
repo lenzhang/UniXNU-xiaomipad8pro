@@ -315,6 +315,28 @@ void displayWatch()
     std::puts("PASS: display watch covers fence wrap, early IRQs, race, busy, timeouts, recovery, interruption and polling fallback");
 }
 
+unsigned accountingBeforeDisplayWake;
+void wakeBeforeAccounting()
+{
+    Rig *rig=fresh();
+    auto &fence=rig->fence;
+    constexpr uint32_t batch=64;
+    for(uint32_t seq=1;seq<=batch;++seq)fence.queueSubmitted(seq,a830Now(),NativeAdrenoRingSourceRender);
+    IOReturn result=kIOReturnNotReady;
+    std::thread display([&] {result=fence.watchDisplay(batch,handshake_ms*1000000);});
+    EXPECT(waitFor(handshake_ms,[&] {return a830HostWaiting(fence.displayWatchEvent())==1;}));
+    a830FencePassHook=[](A830Fence *current) {
+        accountingBeforeDisplayWake+=a830HostWaiting(current->displayWatchEvent());
+    };
+    complete(rig,batch);
+    a830FencePassHook=nullptr;
+    display.join();
+    EXPECT(accountingBeforeDisplayWake==0 && result==kIOReturnSuccess);
+    EXPECT(adreno830_status.retired==batch && fence.irqWakeMax()>0);
+    std::printf("PASS: %u completions accounted with %u accounting passes ahead of the display wake\n",
+                batch,accountingBeforeDisplayWake);
+}
+
 void interruptedReturnsTimeout()
 {
     Rig *rig=fresh();
@@ -1101,6 +1123,7 @@ int main()
     lateWithoutInterrupt();
     pollingWithoutInterrupt();
     displayWatch();
+    wakeBeforeAccounting();
     interruptedReturnsTimeout();
     closingAndLost();
     recoveryCompletesWaiters();

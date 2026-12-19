@@ -267,6 +267,7 @@ void A830Irq::fallBack()
 /* ARCHITECTURE 4.12.3. No lock; with IFPC off only RBBM_INT_0_STATUS, RBBM_INT_CLEAR_CMD and RBBM_INT_0_MASK are touched. */
 void A830Irq::primary()
 {
+    const uint64_t irqAt=a830Now();
     RecoveryAccess access(*this);
     if(!access.allowed())return;
     bump(stats_.entries);
@@ -306,7 +307,7 @@ void A830Irq::primary()
         __atomic_store_n(&stats_.last_fence_irq,a830Now(),__ATOMIC_RELEASE);
         adreno830_status_add64(&adreno830_status.fence_irqs,1);
         if(A830Fence *fence=config_.fence) {
-            fence->signal();
+            fence->signal(irqAt);
             if(fence->retirePending()) {bump(stats_.retire_calls);a830CallEnter(retire_call_);}
         }
     }

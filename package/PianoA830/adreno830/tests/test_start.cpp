@@ -67,6 +67,7 @@
 
 /* ---- The script every double follows ------------------------------------------------------------------------------ */
 struct Injected {IOReturn result;uint16_t step,reason;uint32_t times;};   /* times 0: every call */
+uint64_t a830AbsToNs(uint64_t abs) {return abs;}
 static std::vector<std::string> trace;               /* every module call, in order */
 static std::map<std::string,unsigned> counts;
 static std::map<std::string,Injected> faults;
