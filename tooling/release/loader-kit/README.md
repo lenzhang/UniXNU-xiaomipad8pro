@@ -3,7 +3,9 @@
 Host-only tools (no device, no pad lock). The order a package step N uses them in, after its own register script
 (`register-loader-step.py` needs N to be a registered `--step`):
 
-1. `register-loader-step.py N --repo RELEASE_TREE --apply` : `BOOT_LOGO_STEP = N`, the three release tests run.
+1. `apply-to-release-tree.sh N [RELEASE_TREE]` : the four loader commits of this branch cherry-picked onto the release tree and then
+   `register-loader-step.py N --repo RELEASE_TREE --apply` (`BOOT_LOGO_STEP = N`, the three release tests run, one commit);
+   in one sitting, the tree is put back where it was if any part fails. (Tried on a clone of the 4a6b7c1c0 tree: clean, 13 s.)
 2. `build-loader-boot-a.sh --pad PAD ...` : a unit's signed loader (pad1's proven image 1eb17bb3 needs no rebuild).
 3. `boot-logo.py fetch --ssh "ssh UNIT" --out FILE` : the logo, rendered on the tablet (the tablet agent runs this).
 4. `patch-run-compose.py KIT/logs/run-compose.sh --loader PAD=IMG --selector-key PAD=PUB --boot-logo PAD=FILE --firmware-volume FD_DIR`
