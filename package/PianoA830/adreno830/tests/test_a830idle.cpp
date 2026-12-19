@@ -203,22 +203,14 @@ static void testDcvsFloor()
     const uint64_t next=step(150,true,1000000ull);
     CHECK(gEnv.wakes==wakes+1 && next<=gEnv.now+WindowNs);   /* and the windows are 16 ms again */
     for(int i=0;i<4;++i)step(150,false);
-    CHECK(gDcvs.level()==1 && gDcvs.stats().wakeBoosts>=1);
+    CHECK(gDcvs.level()==1 && gDcvs.stats().idleExits>=1);
     /* A saturated load still climbs. */
     for(int i=0;i<4;++i)step(950,true);
     CHECK(gDcvs.level()>1);
-    /* The design's wake boost, for comparison: the same isolated frame goes to 525 MHz. */
-    A830DcvsConfig boosted;
-    boosted.initialLevel=1;boosted.initialBus=2;
-    boot(boosted);
-    for(int i=0;i<10;++i)step(0,false,100000000ull);
-    step(150,true,1000000ull);
-    CHECK(gDcvs.level()>=gDcvs.levelAtLeast(525000));
-    /* The login screen of 2026-11-11: about 10 frames a second of 2.5 ms of 342 MHz work, 5.3 ms at 160 MHz (a third of a window):
-     * the floor throughout without the boost; with it, every frame above the floor. And a light 120 Hz desktop (a window dragged,
-     * 2.5 ms of 342 MHz work every 8.3 ms frame: 64 % busy at 160 MHz, demand 137 MHz) stays at the floor too. */
-    for(const bool boost:{false,true}) {
-        boot(boost?boosted:config);
+    /* Sparse login frames keep the floor with either physical restart target. */
+    for(const uint32_t restartKhz:{0u,525000u}) {
+        config.wakeBoostKhz=restartKhz;
+        boot(config);
         for(int i=0;i<20;++i)step(0,false,100000000ull);
         unsigned above=0;
         for(int frame=0;frame<100;++frame) {
@@ -226,7 +218,7 @@ static void testDcvsFloor()
             above+=gDcvs.level()>1?1:0;
             for(int i=0;i<5;++i) {step(0,false);above+=gDcvs.level()>1?1:0;}
         }
-        CHECK(boost?above>=100:above==0);
+        CHECK(above==0);
     }
     boot(config);
     for(int i=0;i<200;++i) {step(640,true);CHECK(gDcvs.level()==1);}
@@ -572,7 +564,7 @@ int main()
     testSlumberBlocked();
     testLiveSlumber();
     std::printf("PASS: GPU idle policy: the scanout's DDR floor (level 5 for 3200x2136 at 120 Hz), the idle votes' state machine and "
-                "its lines; DCVS without the wake boost (an isolated frame, the login screen and a light 120 Hz desktop at the floor), "
+                "its lines; DCVS warm resume (an isolated frame, the login screen and a light 120 Hz desktop at the floor), "
                 "the idle window and its wake, the idle tick hook, the external ceiling (one wake per change, the next tick, the lowest "
                 "level below the table, cleared by 0, before S10 in fixed mode), a failed P1 slumber or wake ends P1 for the boot; "
                 "mode 1's CX-keeping slumber switch (off = P0, S1..S9 after its quiet time, GX off/on counted, the RSC-wake restart, a "

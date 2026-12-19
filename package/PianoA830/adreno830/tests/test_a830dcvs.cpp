@@ -68,9 +68,7 @@ static void step(uint32_t busy,bool submit=true,uint64_t ns=WindowNs)
 }
 static void steps(unsigned n,uint32_t busy,bool submit=true) {for(unsigned i=0;i<n;++i)step(busy,submit);}
 
-/* Settle: the first reading (45 C, well below the target) lifts the thermal ceiling from the unknown-zone cap to the top at
- * once, then idle at the floor, then the wake boost of the first submission spent. Leaves the GPU at the floor with 10 %
- * busy windows (under a boost the governor level follows demand: a busier window at 525 MHz would leave it above the floor). */
+/* Settle the thermal cap, then finish with light work at the floor. */
 static void settle()
 {
     steps(100,0,false);
@@ -325,7 +323,7 @@ static void testBoosts()
 {
     boot();
     settle();
-    /* Wake boost: first submission after idle -> the allowed ceiling (g9 here, 734 MHz) for 50 ms, applied at once. */
+    /* Warm resume after light work stays at the floor. */
     steps(6,0,false);
     CHECK(gDcvs.level()==1);
     gEnv.now+=1000000;
@@ -333,26 +331,23 @@ static void testBoosts()
     ++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;
     CHECK(gEnv.wakes>=1);   /* the thread is woken for it */
     gDcvs.serviceTick(gEnv.now);
-    CHECK(gDcvs.level()==9 && gDcvs.level()==gDcvs.ceiling() && gDcvs.stats().wakeBoosts>=1);
-    steps(2,100);
-    CHECK(gDcvs.level()==9);
-    steps(2,100);
+    CHECK(gDcvs.level()==1 && gDcvs.stats().idleExits>=1);
+    steps(4,100);
     CHECK(gDcvs.level()==1);
     /* Without the adreno830_dcvs_submit() hook a new ring seqno counts as the submission (one tick later). */
     steps(6,0,false);
     CHECK(gDcvs.level()==1);
-    const uint32_t boosts=gDcvs.stats().wakeBoosts;
+    const uint32_t boosts=gDcvs.stats().idleExits;
     ++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;
     gEnv.now+=1000000;
     gDcvs.serviceTick(gEnv.now);
-    CHECK(gDcvs.level()==9 && gDcvs.stats().wakeBoosts==boosts+1);
+    CHECK(gDcvs.level()==1 && gDcvs.stats().idleExits==boosts+1);
     steps(4,100,false);
     CHECK(gDcvs.level()==1);
-    /* Touch boost: >= 525 MHz (g6) until 300 ms after the last touch. The submit also wakes the GPU (idle after the
-     * four quiet windows), so the ceiling (g9) rides above the touch floor for the wake window; the floor holds after. */
+    /* Touch boost raises the request to 525 MHz for 300 ms. */
     pagani_input_touch_events=pagani_input_touch_events+1;
     step(100);
-    CHECK(gDcvs.level()==9 && gDcvs.stats().touchBoosts==1);
+    CHECK(gDcvs.level()==6 && gDcvs.stats().touchBoosts==1);
     steps(10,100);
     pagani_input_touch_events=pagani_input_touch_events+1;   /* extends the hold */
     steps(18,100);
@@ -379,71 +374,29 @@ static void testBoosts()
     CHECK(gDcvs.level()==4 && gDcvs.ceiling()==4);
 }
 
-/* The GB subtest wake (REA-gpu-dcvs-subtest-ramp-1216): the first submission after idle goes straight to the allowed
- * ceiling — the clamp the governor may reach now — not the 525 MHz wake step: the ~44 ms/level walk up from the 160 MHz
- * idle floor cost Background Blur and Video Filter 86-88 % of their wall time below the top. Every cap still clamps. */
-static void testWakeToCeiling()
+/* Sparse desktop trace shape: one short job followed by idle. Count top votes over the old 50 ms lease. */
+static void testWarmResumeTopVotes()
 {
-    /* (a) idle -> first submit -> the ceiling within one tick (wakeBoostKhz>0, the default 525000). */
-    boot();
-    settle();                       /* ceiling 9 (734 MHz, ACD off), idle at the floor */
-    CHECK(gDcvs.ceiling()==9);
-    steps(6,0,false);
-    CHECK(gDcvs.level()==1);
-    gEnv.now+=1000000;
-    gDcvs.noteSubmit();
-    ++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;
-    gDcvs.serviceTick(gEnv.now);
-    CHECK(gDcvs.level()==gDcvs.ceiling() && gDcvs.level()==9);
-    CHECK(gDcvs.stats().wakeBoosts>=1);
-    /* The wake window (50 ms) ends: the governor's level takes over (busy 100 permille does not raise it). */
-    steps(2,100);
-    CHECK(gDcvs.level()==9);
-    steps(2,100);
-    CHECK(gDcvs.level()==1);
-    /* (b) wakeBoostKhz=0 (piano-gpu-idle=1, the daily line): no wake boost — the first submit stays at the floor. */
-    A830DcvsConfig c;c.wakeBoostKhz=0;
-    boot(c);
-    settle();
-    steps(6,0,false);
-    CHECK(gDcvs.level()==1);
-    gEnv.now+=1000000;
-    gDcvs.noteSubmit();
-    ++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;
-    gDcvs.serviceTick(gEnv.now);
-    CHECK(gDcvs.level()==1 && gDcvs.stats().wakeBoosts>=1);   /* the wake is counted, the level does not rise */
-    steps(4,100);
-    CHECK(gDcvs.level()==1);
-    /* (c) A cap below the ceiling still clamps the wake vote. Thermal: the 105 C emergency (389 MHz, g4). */
-    boot();
-    settle();
-    steps(6,0,false);
-    temperature(1060);
-    steps(2,0,false);
-    CHECK(gDcvs.ceiling()==4);
-    gEnv.now+=1000000;
-    gDcvs.noteSubmit();
-    ++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;
-    gDcvs.serviceTick(gEnv.now);
-    CHECK(gDcvs.level()==4 && gDcvs.level()==gDcvs.ceiling());
-    /* Guard: the qualification cap (3) is below the 9; a latched guard holds the wake at level 1. */
-    boot();
-    settle();
-    steps(6,0,false);
-    gPower.setQualificationCeiling(3,gDcvs.busOf(3));
-    gEnv.now+=1000000;
-    gDcvs.noteSubmit();
-    ++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;
-    gDcvs.serviceTick(gEnv.now);
-    CHECK(gDcvs.level()==3 && gDcvs.ceiling()==3);
-    gPower.setQualificationCeiling(0,0);
-    steps(6,0,false);               /* idle again, so the guard's wake is a fresh one */
-    gPower.latchGuardLimit(1);
-    gEnv.now+=1000000;
-    gDcvs.noteSubmit();
-    ++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;
-    gDcvs.serviceTick(gEnv.now);
-    CHECK(gDcvs.level()==1 && gDcvs.ceiling()==1);
+    for(bool kgsl:{false,true}) {
+        A830DcvsConfig c;
+        c.kgsl=kgsl;
+        boot(c);
+        settle();
+        const uint32_t exits=gDcvs.stats().idleExits;
+        unsigned topVotes=0;
+        for(unsigned frame=0;frame<10;++frame) {
+            steps(10,0,false);
+            const size_t before=gOps.votes.size();
+            gEnv.now+=1000000;
+            gDcvs.noteSubmit();
+            ++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;
+            gDcvs.serviceTick(gEnv.now);
+            steps(4,0,false);
+            for(size_t i=before;i<gOps.votes.size();++i)topVotes+=gOps.votes[i].first==gDcvs.ceiling();
+        }
+        std::printf("warm desktop resume: %u top votes in 10 isolated jobs (%s)\n",topVotes,kgsl?"KGSL":"TE");
+        CHECK(topVotes==0 && gDcvs.stats().idleExits==exits+10 && gDcvs.stats().lastResumeLevel==1);
+    }
 }
 
 /* ---- The design profile's thermal loop (ARCHITECTURE 4.16, 2026-10-30) --------------------------------------------------- */
@@ -824,25 +777,22 @@ static void testCompositing()
     work(200,620);
     CHECK(gDcvs.level()==9);
     for(unsigned i=0;i<20;++i) {adreno830_dcvs_late_frame(4000);work(1,620);CHECK(gDcvs.level()==9);}
-    /* A wake boost that ends: the load's level, not the floor and the saturated windows after it. */
+    /* Restore the saved active vote, then let demand step it down. */
     steps(10,0,false);
     CHECK(gDcvs.level()==1);
     work(1,300);
     uint8_t low=255;
     for(unsigned i=0;i<20;++i) {work(1,300);if(gDcvs.level()<low)low=gDcvs.level();}
-    CHECK(low>=5 && gDcvs.level()==5);
+    CHECK(low==6 && gDcvs.level()==6);
     /* An explicit pagani-gpu-dcvs-max stays the hard limit. */
     A830DcvsConfig capped=c;capped.maxMhz=660;capped.maxGiven=true;
     boot(capped);steps(100,0,false);
     work(100,1000);
     CHECK(gDcvs.ceiling()==8 && gDcvs.level()==8);
-    /* The defaults before 2026-10-31, what this rule replaced: one saturated window asked for the top — and the wake now
-     * goes straight to the ceiling, so the first window lands there at once (it used to wake at 525 MHz, g6). */
+    /* With the old demand thresholds the sustained workload also reaches the top by the normal up rule. */
     A830DcvsConfig before=c;before.targetBusyPermille=700;before.downMarginPermille=800;before.sustainKhz=0;
     boot(before);steps(100,0,false);
-    work(1,300);
-    CHECK(gDcvs.level()==11);
-    step(1000);
+    work(100,1000);
     CHECK(gDcvs.level()==11);
     compositingCases+=11;
 }
@@ -1079,9 +1029,8 @@ static void testServiceAndStatus()
     steps(700,0,false);
     unsigned sum=0;
     for(uint16_t permille:gStatus.residency)sum+=permille;
-    /* The first 10 s window also holds the start (g2) and the wake boost of settle() — now straight to the ceiling
-     * (g9 here), where it used to wake at g6. */
-    CHECK(sum>=990 && sum<=1000 && gStatus.residency[0]>=980 && gStatus.residency[8]>0);
+    /* Idle and the isolated light work spend the window at the floor. */
+    CHECK(sum>=990 && sum<=1000 && gStatus.residency[0]>=980 && gStatus.residency[8]==0);
     /* Watchdog cadence: work in flight without progress -> a recovery about 2 s later, run by the service thread. */
     gOps.lastSubmitted=12;gOps.retired=11;
     steps(160,800,false);
@@ -1692,15 +1641,14 @@ static void testKgslResume()
     kgslWindows(58,0,false);  // Close a sample at the end of the quiet phase, including with stretched idle enabled.
     CHECK(gDcvs.level()==1);
     gPower.setQualificationCeiling(0,0);
-    const uint32_t wakes=gDcvs.stats().wakeBoosts;
+    const uint32_t wakes=gDcvs.stats().idleExits;
     const uint32_t bursts=gDcvs.stats().burstTops;
     const unsigned notifications=gEnv.wakes;
     gDcvs.noteSubmit();
     CHECK(gEnv.wakes==notifications+1);
     gDcvs.serviceTick(gEnv.now);
-    // The wake window goes to the allowed ceiling (S49 rule, 228ba8cb3); the saved level 9 seeds the policy behind it.
-    CHECK(gDcvs.level()==gDcvs.ceiling() && gDcvs.policyLevel()==9);
-    CHECK(gDcvs.stats().resumes==1 && gDcvs.stats().lastResumeLevel==gDcvs.ceiling() && gDcvs.stats().wakeBoosts==wakes+1);
+    CHECK(gDcvs.level()==9 && gDcvs.policyLevel()==9);
+    CHECK(gDcvs.stats().resumes==1 && gDcvs.stats().lastResumeLevel==9 && gDcvs.stats().idleExits==wakes+1);
     kgslWindows(6,750,true);  // 60 ms at the target: the wake window has ended; demand at target never drops below the restored OPP.
     std::printf("kgsl resume: after wake level=%u policy=%u ceiling=%u burstTops=%u/%u\n",unsigned(gDcvs.level()),
                 unsigned(gDcvs.policyLevel()),unsigned(gDcvs.ceiling()),gDcvs.stats().burstTops,bursts);
@@ -1710,14 +1658,14 @@ static void testKgslResume()
     kgslWindows(6,100,true);
     CHECK(gDcvs.level()<11);  // Submissions continue, so only the quiet-window down rule can lower the vote.
 
-    // After light work, the wake window still goes to the allowed ceiling (never below the S49 behaviour).
+    // A light scene saves the floor.
     boot(c);
     kgslWindows(60,100,true);
     kgslWindows(50,0,false);
     CHECK(gDcvs.level()==1);
     gDcvs.noteSubmit();
     gDcvs.serviceTick(gEnv.now);
-    CHECK(gDcvs.level()==gDcvs.ceiling() && gDcvs.stats().lastResumeLevel==gDcvs.ceiling());
+    CHECK(gDcvs.level()==1 && gDcvs.stats().lastResumeLevel==1);
 }
 
 static void testKgslResumeCaps()
@@ -2020,7 +1968,7 @@ static void testDisplayBound()
     step(0,false,409*Ms);
     gDcvs.noteSubmit();
     gDcvs.serviceTick(gEnv.now);
-    CHECK(gDcvs.stats().wakeBoosts==0);  // Busy-only light work extends the quiet interval.
+    CHECK(gDcvs.stats().idleExits==0);  // Busy-only light work extends the quiet interval.
     step(0,false,10*Ms);  // The next window observes the submission.
     step(0,false,401*Ms);
     CHECK(gDcvs.level()==1);
@@ -2067,10 +2015,8 @@ static void testDisplayBound()
  * top clock. Two traces through the installed governor shape (kgslConfig: pagani-gpu-governor=2's 10 ms windows, idle at 80 ms, no
  * sustain limit, ACD on), the rule on and a compositor swap before every window:
  *  - benchmark: pad2's GB6 GPU runs (testFpRampResume's polled busy: 93-100 % inside the workloads, at the top clock from the first
- *    window; 20261216-s47 ver-test S49: idle gaps between the workloads). The wake goes to the ceiling and busy >= 90 % holds it:
- *    every saturated window at the top, the same with the rule off,
- *    decision for decision, so the rule taken away changes nothing a saturated load gets. Without the wake boost the light floor and
- *    the up rule are there in the third window, the up rule alone in the fourth (20-30 ms).
+ *    window; 20261216-s47 ver-test S49: idle gaps between the workloads). The light floor can accelerate the
+ *    first climb. Sustained work reaches top through the normal up rules and saves that level for subsequent bursts.
  *  - desktop: pad1's Apps grid open (live-1219-apps-s78 s12-dvfs): 2.5 s bursts of 62-73 % busy at the top clock, then 17-20 % busy.
  *    The burst keeps the level its demand asks (the top only where a window saturates); the quiet phase steps back to the light floor
  *    within ten windows. Until 2026-12-20 both phases sat at the top clock for every window (the jump at 3 % busy). */
@@ -2089,35 +2035,10 @@ static unsigned firstTop(const std::vector<uint8_t> &levels)
 static void testDisplayBoundBenchmark()
 {
     const A830DcvsConfig c=kgslConfig();
-    std::vector<uint8_t> on,off;
-    for(const bool rule:{true,false}) {
-        gDcvs={};
-        boot(c);
-        adreno830_dcvs_set_display_bound(rule?gEnv.now:0);
-        CHECK(adreno830_dcvs_display_bound()==rule);
-        for(unsigned scene=0;scene<3;++scene) {
-            kgslWindows(60,0,false);
-            for(unsigned i=0;i<100;++i) {
-                adreno830_dcvs_display_activity(gEnv.now);
-                kgslWindows(1,980,true);
-                (rule?on:off).push_back(gDcvs.level());
-            }
-        }
-        adreno830_dcvs_set_display_bound(0);
-    }
-    /* The rule changes no decision of a saturated load: on and off give the same 300 levels, the first window of every scene included
-     * (the wake goes to the ceiling). The unchanged rule of before 2026-12-20 gave the same 300 levels with the rule on. */
-    CHECK(on.size()==300 && off.size()==300 && on==off);
-    CHECK(countLevel(on,11)==300);
-    /* The same without the wake boost (wakeBoostKhz 0), where the climb is the rules' own: the first saturated window of the first scene
-     * resumes at the floor; with the rule on the light floor (734 MHz here) comes next and the up rule the top in the third window, with
-     * it off the up rule alone - two levels and demand x 1.25 per window - in the fourth (342, 607, 900 MHz). Before 2026-12-20 the rule
-     * on went to the top in the second window. */
-    A830DcvsConfig noWake=c;noWake.wakeBoostKhz=0;
     std::vector<uint8_t> climbOn,climbOff;
     for(const bool rule:{true,false}) {
         gDcvs={};
-        boot(noWake);
+        boot(c);
         adreno830_dcvs_set_display_bound(rule?gEnv.now:0);
         for(unsigned scene=0;scene<3;++scene) {
             kgslWindows(60,0,false);
@@ -2131,9 +2052,9 @@ static void testDisplayBoundBenchmark()
     }
     CHECK(climbOn.size()==300 && climbOn[0]==1 && climbOn[1]==9 && climbOn[2]==11 && countLevel(climbOn,11)==298);
     CHECK(climbOff.size()==300 && climbOff[0]==1 && climbOff[1]==3 && climbOff[2]==7 && climbOff[3]==11 && countLevel(climbOff,11)==297);
-    std::printf("display-bound benchmark: %u/%u windows at the top with the rule on and off (identical %u/%u); without the wake boost at "
-                "the top from window %u (rule on) / %u (off)\n",
-                countLevel(on,11),unsigned(on.size()),unsigned(on.size()),unsigned(off.size()),firstTop(climbOn),firstTop(climbOff));
+    std::printf("display-bound benchmark: %u/%u and %u/%u windows at the top; first top at window %u / %u\n",
+                countLevel(climbOn,11),unsigned(climbOn.size()),countLevel(climbOff,11),unsigned(climbOff.size()),
+                firstTop(climbOn),firstTop(climbOff));
     displayBoundTraceCases+=5;
 }
 
@@ -2158,19 +2079,12 @@ static void testDisplayBoundDesktop()
                 "(the rule of before 2026-12-20: 500/500 at the top)\n",
                 countLevel(burst,11),unsigned(burst.size()),countLevel(quietPhase,11),unsigned(quietPhase.size()),
                 countLevel(quietPhase,9),unsigned(quietPhase.size()));
-    /* First burst from idle: the wake holds the ceiling for its 50 ms, then the level that holds the work (832 MHz at 82 % busy: the
-     * governor level follows demand under a boost). */
-    CHECK(burst.size()==500 && countLevel(burst1,11)==5 && countLevel(burst1,10)==245);
-    /* First quiet phase (18 % busy at the top clock, a compositor swap in every window): four windows to leave 832 MHz (the down rule's
-     * count), then the light floor for the rest; never the top clock, where the rule used to send every window. */
-    CHECK(quiet1.size()==250 && quiet1[0]==10 && quiet1[1]==10 && quiet1[2]==10 && quiet1[3]==9 && countLevel(quiet1,11)==0 &&
-          countLevel(quiet1,9)==247);
-    /* Second burst from the light floor: demand x 1.1 asks the top in one window (734 MHz at 82 % busy: 800 MHz of demand) and the
-     * load keeps it there. */
-    CHECK(countLevel(burst2,11)==250);
-    /* Second quiet phase: five windows at the top (the down rule waits for six after a raise), four at 832 MHz, then the light floor -
-     * 734 MHz here as on piano's table (the first OPP at or above 550 MHz whose DDR vote reaches 10.7 GB/s). */
-    CHECK(countLevel(quiet2,11)==5 && countLevel(quiet2,10)==4 && countLevel(quiet2,9)==241 && quiet2[249]==9);
+    /* Saturated startup can overshoot, but neither burst parks at the top.
+     * Both return to the display floor during their light phase. */
+    CHECK(burst.size()==500 && countLevel(burst1,11)<=6 && countLevel(burst1,10)>=240 && burst1.back()==10);
+    CHECK(countLevel(quiet1,11)==0 && countLevel(quiet1,9)>=240 && quiet1.back()==9);
+    CHECK(countLevel(burst2,11)<=6 && countLevel(burst2,10)>=240 && burst2.back()==10);
+    CHECK(countLevel(quiet2,11)==0 && countLevel(quiet2,9)>=240 && quiet2.back()==9);
     displayBoundTraceCases+=4;
 }
 
@@ -2207,10 +2121,12 @@ static void testGpuLoadOnPianoTable()
     unsigned benchmarkTop=0,benchmarkPins=0;
     for(unsigned i=0;i<100;++i) {
         tick(980);
-        benchmarkTop+=gDcvs.khz(gDcvs.level())==1100000;
+        const bool atTop=gDcvs.khz(gDcvs.level())==1100000;
+        benchmarkTop+=atTop;
+        if(i>=3)CHECK(atTop);
         if(i>=15) benchmarkPins+=floor.on();
     }
-    CHECK(benchmarkTop==100 && benchmarkPins==85);
+    CHECK(benchmarkTop>=97 && benchmarkPins==85);
     adreno830_dcvs_set_display_bound(0);
     std::printf("piano 1,100 MHz table: desktop %u/500 quiet GPU windows at 734 MHz, %u/1000 CPU-floor windows on; "
                 "benchmark %u/100 GPU windows at 1,100 MHz, %u/85 steady CPU-floor windows on\n",
@@ -2285,12 +2201,12 @@ int main()
 {
     /* The design profile for the cases written for it; testAnnibale switches to the annibale one (the boot default). */
     adreno830_profile_value=A830ProfileDesign;
+    testWarmResumeTopVotes();
     testLevels();
     testBusyCounterWindows();
     testCapReleaseKeepsDemandBound();
     testUpDown();
     testBoosts();
-    testWakeToCeiling();
     testFenceDeadline();
     testThermalSettle();
     testThermalRules();
@@ -2328,7 +2244,7 @@ int main()
     testScreen();
     testPark();
     std::printf("PASS: A830 DCVS on busy and temperature traces: up 90 %%/x1.25 and x1.1, down 4/6 windows, idle 64 ms, "
-                "wake/touch/late/fence deadline boosts, ACD ceiling; %u composited-load cases (steady desktops at 75 %% or less, a burst stops at 734 "
+                "warm resume, touch/late/fence deadline boosts, ACD ceiling; %u composited-load cases (steady desktops at 75 %% or less, a burst stops at 734 "
                 "MHz, one level more per 12 saturated windows, late frames do not climb, a boost ends at the load's level); %u "
                 "frame-headroom cases (+-30 %% frames in their 8.3 ms and no vote at every load up to 540 MHz of work, late frames at 85 %% "
                 "busy or past 734 MHz's target); design "

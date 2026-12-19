@@ -25,7 +25,7 @@
  *   down: one level after 4 consecutive windows (6 right after a step up) whose demand is <= 0.85 x the next lower level (above 734 MHz
  *       <= the next lower level: nothing keeps a load there that does not need it);
  *   idle: 64 ms without a submission and the ring empty -> the floor (pagani-gpu-dcvs-min, 160 MHz);
- *   wake boost: the first submission after idle -> at least 525 MHz for 50 ms;
+ *   warm resume: seed demand from the last workload-driven level;
  *   touch boost: a new touch (PaganiInput's pagani_input_touch_events) -> at least 525 MHz until 300 ms after the last;
  *   under a boost the governor level follows demand up, so the boost does not end in a drop to the floor and the burst of
  *       saturated windows that follows it;
@@ -118,7 +118,7 @@ struct A830DcvsConfig {
      * windows never hold 50 ms alone, so the busy time adds up over windows in a row at or above the target busy (75 %); a lighter
      * or idle window starts again (a light frame stream stays where demand puts it). */
     uint32_t burstTopMs=50;
-    uint32_t wakeBoostKhz=525000,wakeBoostMs=50;
+    uint32_t wakeBoostKhz=525000;       /* GMU restart submit floor */
     uint32_t touchBoostKhz=525000,touchHoldMs=300;
     uint16_t lateBusyPermille=500;
     uint32_t lateHoldMs=100;
@@ -178,7 +178,7 @@ struct A830DcvsOps {
 };
 
 struct A830DcvsStats {
-    uint32_t windows,votes,voteFailures,wakeBoosts,touchBoosts,lateBoosts,deadlineBoosts,lateFrames,thermalCaps,busMaxEntries,floorRaises;
+    uint32_t windows,votes,voteFailures,idleExits,touchBoosts,lateBoosts,deadlineBoosts,lateFrames,thermalCaps,busMaxEntries,floorRaises;
     uint32_t resumes,lastResumeLevel;   /* idle exits with a saved active vote and their last capped request */
     uint32_t boostRequests;             /* requestBoost calls (piano-gpu-boost: input kexts, the CPU agent) */
     /* gpu-boost342c (machdep.piano_gpu_busy): bursts begun (a submission after the input hold ran out), submissions inside a burst
@@ -223,7 +223,7 @@ public:
     void run();
 
     /* Hooks (lock-free, interrupt-safe). */
-    void noteSubmit();                  /* every submission (wake boost, idle clock) */
+    void noteSubmit();                  /* every submission (idle clock and prompt service) */
     void forceQualificationVote() {__atomic_store_n(&forceVote_,true,__ATOMIC_RELEASE);env_.wake(env_.context);}
     void noteVsync();                   /* a display TE */
     void noteLateFrame(uint32_t lateUs);/* a swap after its target TE */
@@ -351,7 +351,7 @@ private:
     bool darkPark_=false;                 /* UniXNU-piano (piano-dark-idle bit 1): park while slumbering (setDarkPark) */
     uint32_t darkParks_=0;                /* ticks that parked */
 #endif
-    uint64_t wakeUntil_=0,touchUntil_=0,lateUntil_=0,retryAt_=0;
+    uint64_t touchUntil_=0,lateUntil_=0,retryAt_=0;
     uint8_t lateLevel_=0;
     uint32_t lastBusyPermille_=0;
     uint64_t windowBusyNs_=0,burstBusyNs_=0;   /* the last window's busy time; the burst's so far (burstTopMs) */

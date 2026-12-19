@@ -91,7 +91,7 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     policy_=level_;
     lastActiveLevel_=0;
     haveSample_=false;down_=saturated_=0;raisedLast_=false;idle_=false;
-    wakeUntil_=touchUntil_=lateUntil_=retryAt_=0;lateLevel_=0;lastBusyPermille_=0;windowBusyNs_=burstBusyNs_=0;
+    touchUntil_=lateUntil_=retryAt_=0;lateLevel_=0;lastBusyPermille_=0;windowBusyNs_=burstBusyNs_=0;
     submits_=seenSubmits_=windowSubmits_=vsyncs_=windowVsyncs_=late_=seenLate_=underrunTotal_=seenUnderruns_=0;
     lastSubmitNs_=lastVsyncNs_=lastWindow_=0;touchPrimed_=false;
     inputFloorKhz_=config.inputFloorKhz;acFloorKhz_=0;acIdleHoldMs_=0;boostKhz_=0;boostUntilNs_=0;
@@ -611,12 +611,12 @@ bool A830Dcvs::window(uint64_t now)
     // The first busy sample can arrive without a new ring observation. Keep quiet windows on the existing idle rule.
     const bool active=submits!=windowSubmits_ || power_->inFlight() || (config_.kgsl && busy>=500);
     windowSubmits_=submits;
-    if(active && resume(now)) {
+    if(config_.kgsl && active && resume(now)) {
         // Only one active window can contribute at onset, even if the sample spanned a stretched idle window.
         if(busy>=config_.targetBusyPermille)burstBusyNs_=span<=ms(config_.windowMs)?busyNs:ms(config_.windowMs)*busy/1000;
         return true;
     }
-    if(config_.kgsl && active && busyNs)lastActiveLevel_=level_;
+    if(active && busyNs && !__atomic_load_n(&idle_,__ATOMIC_ACQUIRE))lastActiveLevel_=min8(level_,policy_);
     policy_=decide(now,busy,active);
     return false;
 }
@@ -647,8 +647,13 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
      * (>= 3 % busy) within 250 ms of display activity jumped straight to the top level and lifted the sustain limit; no Android
      * or Linux governor has it, and it held the Apps grid of pad1 at 1,100 MHz between its bursts (17-20 % busy, `why=top`).
      * The rule keeps its light floor below (the 550 MHz display floor while the GPU is lightly busy); a load reaches the top
-     * through the ordinary rules only, as a saturated one always did: the wake goes to the ceiling and busy >= 90 % asks two
-     * levels and demand x 1.25 per window. */
+     * through the ordinary up rules: busy >= 90 % asks two levels and demand x 1.25 per window. */
+    uint32_t downMargin=config_.downMarginPermille;
+#ifdef ADRENO830_MACOS
+    // If a display ramp overshoots, use the measured demand to leave the highest OPP.
+    // The ordinary consecutive-window requirement still applies.
+    if(lightActive && policy==table_.count)downMargin=1000;
+#endif
     if(busyPermille>=config_.upBusyPermille) {
         const uint8_t jump=min8(uint8_t(level_+config_.upJump),table_.count);
         const uint8_t needed=levelAtLeast(uint32_t(demand*config_.upBoostPermille/1000));
@@ -663,7 +668,7 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
     } else if(policy<level_ && demand>khz(policy)) {
         /* Under a boost: the governor level follows demand, so that the boost ends at the level the load needs, not at the floor. */
         policy=levelAtLeast(uint32_t(demand));down_=0;
-    } else if(policy>activeFloor && demand*1000<=uint64_t(khz(uint8_t(policy-1)))*(policy>sustainLevel_?1000u:config_.downMarginPermille)) {
+    } else if(policy>activeFloor && demand*1000<=uint64_t(khz(uint8_t(policy-1)))*(policy>sustainLevel_?1000u:downMargin)) {
         /* Past the sustain level no margin: a level the load no longer needs goes as soon as the next one holds it at the target, or
          * 470 MHz of work, which 734 MHz holds at 64 %, would stay at 832 MHz after every burst (demand 627 > 0.85 x 734). */
         if(++down_>=(raisedLast_?config_.downWindowsAfterUp:config_.downWindows)) {
@@ -786,14 +791,13 @@ void A830Dcvs::checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger)
 
 bool A830Dcvs::resume(uint64_t now,bool betweenWindows)
 {
-    if(!config_.kgsl || !config_.governor || !__atomic_load_n(&idle_,__ATOMIC_ACQUIRE))return false;
+    if(!config_.governor || !__atomic_load_n(&idle_,__ATOMIC_ACQUIRE))return false;
     // The R3b snapshot is refreshed every service tick. The other thermal loops normally sample in window().
-    if(betweenWindows && !config_.qualificationR3b)sampleThermal(now);
+    if(config_.kgsl && betweenWindows && !config_.qualificationR3b)sampleThermal(now);
     __atomic_store_n(&idle_,false,__ATOMIC_RELEASE);
-    wakeUntil_=now+ms(config_.wakeBoostMs);
-    ++stats_.wakeBoosts;
-    burstBusyNs_=0;
-    // Seed demand from the last active vote so the normal quiet-window rule can step it back down.
+    ++stats_.idleExits;
+    if(config_.kgsl)burstBusyNs_=0;
+    // Restore the last workload-driven level. Boosts and ordinary up/down rules apply independently.
     policy_=min8(max8(policy_,lastActiveLevel_),min8(sustainLevel_,ceiling()));
     return true;
 }
@@ -803,24 +807,15 @@ void A830Dcvs::steer(uint64_t now,bool resumed)
     const uint32_t submits=__atomic_load_n(&submits_,__ATOMIC_RELAXED);
     const bool submitted=submits!=seenSubmits_;
     seenSubmits_=submits;
-    if(config_.kgsl) {
-        if(!resumed && (submitted || power_->inFlight()))resumed=resume(now,true);
-    } else if(submitted && __atomic_load_n(&idle_,__ATOMIC_ACQUIRE)) {
-        __atomic_store_n(&idle_,false,__ATOMIC_RELEASE);
-        wakeUntil_=now+ms(config_.wakeBoostMs);
-        ++stats_.wakeBoosts;
-    }
+    if(!resumed && (submitted || (config_.kgsl && power_->inFlight())))resumed=resume(now,true);
     bool idleMin=false;
 #ifdef ADRENO830_MACOS
     idleMin=activeIdleFloor_ && __atomic_load_n(&idle_,__ATOMIC_ACQUIRE) && activeIdleDue(now);
 #endif
-    uint8_t level=wanted(now,idleMin);
-    if(resumed) {
-        level=min8(level,sustainLevel_);
-        if(lastActiveLevel_) {
-            __atomic_store_n(&stats_.lastResumeLevel,level,__ATOMIC_RELAXED);
-            __atomic_fetch_add(&stats_.resumes,1u,__ATOMIC_RELAXED);
-        }
+    const uint8_t level=wanted(now,idleMin);
+    if(resumed && lastActiveLevel_) {
+        __atomic_store_n(&stats_.lastResumeLevel,level,__ATOMIC_RELAXED);
+        __atomic_fetch_add(&stats_.resumes,1u,__ATOMIC_RELAXED);
     }
     const uint8_t bus=deadlineBoostActive(now) && level>=1 && level<=table_.count?table_.levels[level-1].bus_max:busOf(level);
     vote(now,level,bus,lastBusyPermille_,idleMin && level<floor_ && !power_->guardLimit());
@@ -830,11 +825,6 @@ uint8_t A830Dcvs::wanted(uint64_t now,bool idleMin) const
 {
     if(!config_.governor)return fixedLevel();
     uint8_t level=idleMin?1:policy_;
-    /* Wake to the ceiling the governor may reach now (228ba8cb3, REA-gpu-dcvs-subtest-ramp-1216), for every resume trigger
-     * (an observed submit, the ring seqno, or a busy-only window): the skin-band/thermal/guard/power clamps below still bound
-     * it, and wakeBoostKhz stays the enable (0 = piano-gpu-idle=1, no wake boost). After the wake window the policy holds the
-     * last active level that resume() seeded, so the onset does not fall back to the idle floor. */
-    if(now<wakeUntil_ && config_.wakeBoostKhz)level=max8(level,ceiling());
     if(now<touchUntil_)level=max8(level,levelAtLeast(config_.touchBoostKhz));
     if(now<lateUntil_)level=max8(level,lateLevel_);
     if(deadlineBoostActive(now))level=max8(level,deadlineBoostLevel_);
