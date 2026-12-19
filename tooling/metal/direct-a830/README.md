@@ -584,6 +584,22 @@ table address can refer to different descriptors on the next submission.
 By default overlapping ranges with a writer also get a UCHE clean/invalidate.
 A single dispatch uses the preallocated ring slot and one Submit.
 
+A render chunk names every buffer object it touches in the access record of
+ABI method 19, and a pass is split into chunks while that keeps each record
+inside the kext's fixed 40 entries (60 legacy). The kext reads the record for
+one thing, the write set of its per-surface fence
+(`NativeAdrenoUserClient::submitManifest`): a read entry is validated and
+dropped, and `NativeAdrenoManifestFlagComplete` is this driver's verdict that
+the list names every write. A draw that binds more buffer objects than the
+record holds is therefore submitted, not refused (Apple's reflection of VFX
+233.40.3 counts 18 and 16 buffer arguments for Weather's `particle_quad_vert`
+and `particle_quad_frag`). Its record names every
+write first and then the reads that fit; `Complete` clears only when a write
+itself did not fit, and the kext then applies its ring-wide rule to that fence.
+A single draw still fails only when its PM4 passes an indirect buffer's 20-bit
+size, or when its buffer objects pass the 128 slots of the submit's buffer list
+(`one draw exceeds the PianoA830 render IB capacity`).
+
 ### Dispatch footprints and grid specialization
 
 For each analyzed buffer slot, the compiler records a byte interval

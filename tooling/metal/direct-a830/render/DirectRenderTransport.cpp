@@ -799,9 +799,6 @@ void Device::finish_chunk(Chunk& chunk, std::span<const uint32_t> words, bool po
     wire.base.buffers[wire.base.buffer_count++] = {first.handle, first.address, instrumented.size() * sizeof(uint32_t)};
     const bool has_manifest = memory->params.flags & NativeAdrenoParamsSubmitManifest;
     const bool tagged = has_manifest && (memory->params.flags & NativeAdrenoParamsSubmitManifestSeed);
-    if (has_manifest)
-        wire.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete |
-                              (tagged ? NativeAdrenoManifestFlagHasCpuTags : 0u);
 
     for (const auto& access : chunk.accesses) {
         const auto& bo = *access.allocation;
@@ -811,22 +808,45 @@ void Device::finish_chunk(Chunk& chunk, std::span<const uint32_t> words, bool po
             wire.base.buffers[wire.base.buffer_count++] = {
                 bo.handle, bo.address + bo.mapped - anchor_bytes, anchor_bytes};
         }
-        if (!has_manifest)
-            continue;
-        const auto pages_and_flags = uint32_t(bo.mapped / page) | access.flags;
-        const auto index = wire.access_count++;
-        if (tagged) {
-            if (index >= NativeAdrenoAbiMaxManifestAccesses)
-                throw std::length_error("too many BOs in a tagged render manifest");
-            wire.accesses[index] = {bo.handle, 0, pages_and_flags, bo.tag};
-        } else {
-            if (index >= NativeAdrenoAbiMaxManifestLegacyAccesses)
-                throw std::length_error("too many BOs in a render manifest");
-            const NativeAdrenoAbiSubmitAccessLegacy entry{bo.handle, 0, pages_and_flags};
-            std::memcpy(reinterpret_cast<std::byte*>(wire.accesses) + index * sizeof(entry),
-                        &entry, sizeof(entry));
-        }
     }
+    if (!has_manifest)
+        return;
+    // The kext reads the access list for one thing: the write set of the per-surface fence
+    // (NativeAdrenoUserClient::submitManifest validates a read entry and drops it). Complete is
+    // this driver's verdict that the list names every write (NativeAdrenoSurfaceFence.h). The
+    // record is fixed at 40 tagged or 60 legacy entries, so a chunk with more accesses than
+    // that is submitted, not refused: every write is named first and reads take the entries
+    // that remain. The flag clears only when a write itself did not fit; the kext then applies
+    // its ring-wide rule to that fence. A chunk whose accesses all fit keeps its natural order.
+    const uint32_t capacity = manifest_capacity();
+    const bool trim = chunk.accesses.size() > capacity;
+    uint32_t writes = 0, named_writes = 0;
+    for (const auto& access : chunk.accesses)
+        writes += (access.flags & NativeAdrenoAccessFlagWrite) != 0;
+    auto name = [&](bool writers_only) {
+        for (const auto& access : chunk.accesses) {
+            const bool writer = (access.flags & NativeAdrenoAccessFlagWrite) != 0;
+            if (wire.access_count == capacity || (trim && writers_only != writer))
+                continue;
+            const auto& bo = *access.allocation;
+            const auto index = wire.access_count++;
+            named_writes += writer;
+            const auto pages_and_flags = uint32_t(bo.mapped / page) | access.flags;
+            if (tagged) {
+                wire.accesses[index] = {bo.handle, 0, pages_and_flags, bo.tag};
+            } else {
+                const NativeAdrenoAbiSubmitAccessLegacy entry{bo.handle, 0, pages_and_flags};
+                std::memcpy(reinterpret_cast<std::byte*>(wire.accesses) + index * sizeof(entry),
+                            &entry, sizeof(entry));
+            }
+        }
+    };
+    if (trim)
+        name(true);
+    name(false);
+    wire.manifest_flags = NativeAdrenoManifestFlagHasManifest |
+                          (named_writes == writes ? NativeAdrenoManifestFlagComplete : 0u) |
+                          (tagged ? NativeAdrenoManifestFlagHasCpuTags : 0u);
 }
 
 uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelined, bool trace_submit)
