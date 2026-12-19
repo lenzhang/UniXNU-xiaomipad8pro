@@ -446,6 +446,20 @@ bool allocations_alias(const Allocation* left, const Allocation* right)
     return left->host->base < right->host->base + right->host->mapped && right->host->base < left_end;
 }
 
+bool has_submit_anchor(const Allocation& allocation) noexcept
+{
+    return !allocation.imported && allocation.mapped - allocation.length >= anchor_bytes;
+}
+
+size_t submit_buffer_count(std::span<const Access> accesses) noexcept
+{
+    // The primary IB always has a slot. Only BOs with an executable anchor
+    // occupy the other slots. The command retains the full access list.
+    return 1 + std::ranges::count_if(accesses, [](const Access& access) {
+        return has_submit_anchor(*access.allocation);
+    });
+}
+
 uint64_t skipped_gmem_transfer_events() noexcept
 {
     return gmem_transfer_events_skipped.load(std::memory_order_relaxed);
@@ -954,7 +968,7 @@ void Device::finish_chunk(Chunk& chunk, std::span<const uint32_t> words, bool po
 
     for (const auto& access : chunk.accesses) {
         const auto& bo = *access.allocation;
-        if (bo.handle != first.handle && !bo.imported && bo.mapped - bo.length >= anchor_bytes) {
+        if (bo.handle != first.handle && has_submit_anchor(bo)) {
             if (wire.base.buffer_count == NativeAdrenoAbiMaxBuffers)
                 throw std::length_error("too many BOs in one render submission");
             wire.base.buffers[wire.base.buffer_count++] = {
@@ -1178,6 +1192,8 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
                     if (!(chunk->wire.manifest_flags & NativeAdrenoManifestFlagComplete))
                         line += " manifest_complete=0";
                 }
+                line += " submit_buffers=" + std::to_string(chunk->wire.base.buffer_count) +
+                        " primary_dwords=" + std::to_string(chunk->wire.base.buffers[0].bytes / sizeof(uint32_t));
                 line += " at_start_us=" + std::to_string(at_start_us) +
                         " at_end_us=" + std::to_string(at_end_us);
                 if (!ok)
