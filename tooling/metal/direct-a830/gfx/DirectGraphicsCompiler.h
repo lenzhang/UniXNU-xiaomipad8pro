@@ -18,7 +18,9 @@ enum {
     GFX_DRAW_START = GFX_PUSH_START + GFX_PUSH_DWORDS,
     GFX_ARGUMENT_START = GFX_DRAW_START + 4,
     /* Vertex amplification of an amplified pipeline (gfx_air_stage.amplification), both per
-     * draw: the amplification's id and its render target slice offset. */
+     * draw: the amplification's id, and its render target slice offset in the low half with the
+     * pass's last slice index (layer count - 1) in the high half, so the slice a vertex function
+     * writes stays inside the pass. */
     GFX_AMP_INDEX = GFX_DRAW_START + 2,
     GFX_AMP_LAYER = GFX_DRAW_START + 3,
 };

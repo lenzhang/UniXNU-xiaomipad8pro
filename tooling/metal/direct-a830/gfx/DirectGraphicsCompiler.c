@@ -336,10 +336,17 @@ valid_variables(const nir_shader *nir, const struct gfx_air_stage *air, bool *in
 }
 
 /* An amplified vertex function's render target slice is its own index plus the amplification's
- * offset (setVertexAmplificationCount:), a word of the draw. The word is read once into a
- * function temp; add_layer_offset() then adds it to every slice store. A function that writes
- * no slice stores zero here, so it stores the offset alone. */
-static nir_variable *
+ * offset (setVertexAmplificationCount:). The draw's word holds the offset in its low half and
+ * the pass's last slice index in its high half; both are read once into function temps, and
+ * add_layer_offset() then adds the offset to every slice store and keeps the sum inside the
+ * pass: a slice at or past the pass's layers would address memory past the attachment. A
+ * function that writes no slice stores zero here, so it stores the offset alone (0 in a pass of
+ * one layer, as Metal renders slice 0 there). Returns the two temps. */
+struct amplification_temps {
+    nir_variable *offset, *limit;
+};
+
+static struct amplification_temps
 amplification_slice(nir_shader *nir, struct ir3_driver_ubo *data)
 {
     nir_function_impl *impl = nir_shader_get_entrypoint(nir);
@@ -352,12 +359,15 @@ amplification_slice(nir_shader *nir, struct ir3_driver_ubo *data)
         slice->data.location = VARYING_SLOT_LAYER;
         slice->data.interpolation = INTERP_MODE_FLAT;
     }
-    nir_variable *offset = nir_variable_create(nir, nir_var_function_temp, glsl_uint_type(),
-                                               "amplification_layer");
+    struct amplification_temps temps = {
+        nir_variable_create(nir, nir_var_function_temp, glsl_uint_type(), "amplification_offset"),
+        nir_variable_create(nir, nir_var_function_temp, glsl_uint_type(), "amplification_limit")};
     nir_builder b = nir_builder_at(nir_before_block(nir_start_block(impl)));
-    nir_store_var(&b, offset, ir3_load_driver_ubo(&b, 1, data, GFX_AMP_LAYER), 1);
+    nir_def *word = ir3_load_driver_ubo(&b, 1, data, GFX_AMP_LAYER);
+    nir_store_var(&b, temps.offset, nir_iand_imm(&b, word, 0xffff), 1);
+    nir_store_var(&b, temps.limit, nir_ushr_imm(&b, word, 16), 1);
     nir_store_var(&b, slice, nir_imm_zero(&b, 1, 32), 1);
-    return offset;
+    return temps;
 }
 
 static bool
@@ -369,8 +379,10 @@ add_layer_offset(nir_builder *b, nir_instr *instr, void *state)
     if (intr->intrinsic != nir_intrinsic_store_output ||
         nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_LAYER)
         return false;
+    const struct amplification_temps *temps = state;
     b->cursor = nir_before_instr(instr);
-    nir_src_rewrite(&intr->src[0], nir_iadd(b, intr->src[0].ssa, nir_load_var(b, (nir_variable *)state)));
+    nir_def *sum = nir_iadd(b, intr->src[0].ssa, nir_load_var(b, temps->offset));
+    nir_src_rewrite(&intr->src[0], nir_umin(b, sum, nir_load_var(b, temps->limit)));
     return true;
 }
 
@@ -480,7 +492,7 @@ import_stage(struct gfx_native *native, enum gfx_stage stage,
     NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_data, nir_metadata_none, &lower);
     NIR_PASS(_, nir, nir_shader_instructions_pass, lower_texture, nir_metadata_none, &lower);
     /* Inside the driver UBO's accounting, which ir3_update_driver_ubo closes below. */
-    nir_variable *layer = NULL;
+    struct amplification_temps layer = {};
     if (stage == GFX_VERTEX && air->amplification > 1)
         layer = amplification_slice(nir, lower.data);
     if (lower.unsupported) {
@@ -504,8 +516,8 @@ import_stage(struct gfx_native *native, enum gfx_stage stage,
     nir_assign_io_var_locations(nir, nir_var_shader_in);
     nir_assign_io_var_locations(nir, nir_var_shader_out);
     ir3_nir_lower_io(nir);
-    if (layer)
-        NIR_PASS(_, nir, nir_shader_instructions_pass, add_layer_offset, nir_metadata_none, layer);
+    if (layer.offset)
+        NIR_PASS(_, nir, nir_shader_instructions_pass, add_layer_offset, nir_metadata_none, &layer);
     nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
     return nir;
 }

@@ -869,7 +869,9 @@ StageUpload DirectGraphicsPipeline::prepare(Program program, const StageBindings
     // An amplified pipeline reads its amplification from the same draw block.
     if (upload.data.size() > GFX_AMP_LAYER) {
         upload.data[GFX_AMP_INDEX] = bindings.amplification_index;
-        upload.data[GFX_AMP_LAYER] = bindings.amplification_layer;
+        // The offset in the low half, the pass's last slice index in the high half.
+        const uint32_t offset = std::min(bindings.amplification_layer, 0xffffu);
+        upload.data[GFX_AMP_LAYER] = offset | ((std::min(bindings.layer_count, 0x10000u) - 1) << 16);
     }
 
     auto pack_words = [&](const std::vector<gfx_air_word>& words, unsigned start) {
