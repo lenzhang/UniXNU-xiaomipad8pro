@@ -98,7 +98,8 @@ class SuiteTests(unittest.TestCase):
                 wrapper = root / path
                 wrapper.parent.mkdir(parents=True)
                 wrapper.write_text('sleep 30 &\nprintf "%s\\n" "$!"\nwait\n')
-                with patch.object(self_tests, 'ROOT', root), patch.object(self_tests, 'TIMEOUT', 1):
+                with patch.object(self_tests, 'ROOT', root), patch.object(self_tests, 'TIMEOUT', 1), \
+                     patch.dict(self_tests.TEST_TIMEOUTS, {path: 1}):
                     _, ok, _, output = self_tests.run_one('sh', path, None, 2)
                 self.assertFalse(ok)
                 timeout, child = output.splitlines()
@@ -189,6 +190,12 @@ class SuiteTests(unittest.TestCase):
 
 
 class SchedulingTests(unittest.TestCase):
+    def test_estimated_slow_suites_have_sufficient_timeout(self):
+        for path, estimate in self_tests.ESTIMATED_SECONDS.items():
+            if estimate > self_tests.TIMEOUT:
+                with self.subTest(path=path):
+                    self.assertGreaterEqual(self_tests.TEST_TIMEOUTS.get(path, self_tests.TIMEOUT), estimate)
+
     def test_runs_known_slow_suites_first_and_lists_in_discovery_order(self):
         priority = [
             'tooling/persist/test-k273-only.py',
