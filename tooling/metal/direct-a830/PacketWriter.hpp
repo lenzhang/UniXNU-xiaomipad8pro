@@ -61,30 +61,33 @@ inline void append_pm4(std::vector<uint32_t>& words, Packet packet)
 
 class PacketWriter {
 public:
-    explicit PacketWriter(std::vector<uint32_t>& words) : words_(&words) {}
-    explicit PacketWriter(PacketBuffer& packets) : packets_(&packets) {}
+    using Consumer = void (*)(void*, Packet);
+
+    PacketWriter(void* context, Consumer consume) : context_(context), consume_(consume) {}
+
+    explicit PacketWriter(std::vector<uint32_t>& words)
+        : PacketWriter(&words, [](void* context, Packet packet) {
+            append_pm4(*static_cast<std::vector<uint32_t>*>(context), packet);
+        }) {}
+
+    explicit PacketWriter(PacketBuffer& packets)
+        : PacketWriter(&packets, [](void* context, Packet packet) {
+            static_cast<PacketBuffer*>(context)->append(packet);
+        }) {}
 
     void registers(uint32_t reg, std::span<const uint32_t> values) const
     {
-        emit({true, reg, values});
+        consume_(context_, {true, reg, values});
     }
 
     void packet(uint32_t opcode, std::initializer_list<uint32_t> values = {}) const
     {
-        emit({false, opcode, values});
+        consume_(context_, {false, opcode, values});
     }
 
 private:
-    void emit(Packet packet) const
-    {
-        if (packets_)
-            packets_->append(packet);
-        else
-            append_pm4(*words_, packet);
-    }
-
-    std::vector<uint32_t>* words_ = nullptr;
-    PacketBuffer* packets_ = nullptr;
+    void* context_;
+    Consumer consume_;
 };
 
 } // namespace piano::a830::detail

@@ -193,8 +193,9 @@ public:
     std::vector<uint32_t> emit(Pass pass, const ResidentStage& vertex,
                                const ResidentStage& fragment = {},
                                const DrawState& draw = {}) const;
-    FragmentEffects emit(detail::PacketWriter out, Pass pass, const ResidentStage& vertex,
-                         const ResidentStage& fragment, const DrawState& draw) const;
+    FragmentEffects fragment_effects(const DrawState& draw) const;
+    void emit(detail::PacketWriter out, Pass pass, const ResidentStage& vertex,
+              const ResidentStage& fragment, const DrawState& draw) const;
     bool validate(Pass pass, const ResidentStage& vertex, const ResidentStage& fragment,
                   const DrawState& draw, std::span<const uint32_t> words) const;
 

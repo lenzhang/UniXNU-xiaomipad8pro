@@ -974,9 +974,20 @@ std::vector<uint32_t> DirectGraphicsPipeline::emit(Pass pass, const ResidentStag
     return words;
 }
 
-FragmentEffects DirectGraphicsPipeline::emit(detail::PacketWriter out, Pass pass,
-                                              const ResidentStage& vertex, const ResidentStage& fragment,
-                                              const DrawState& draw) const
+FragmentEffects DirectGraphicsPipeline::fragment_effects(const DrawState& draw) const
+{
+    const auto& fs = impl_->variant(Program::Fragment);
+    const bool disable_fs = !impl_->has_fragment && !draw.alpha_to_coverage;
+    // Keep depth/stencil writes pending until discard, sample-mask and depth
+    // export are known. Turnip uses early Z when the fragment shader is bypassed.
+    const bool late_depth = !disable_fs && !fs.fs.early_fragment_tests &&
+        (fs.has_kill || fs.writes_pos || fs.writes_smask || fs.writes_stencilref ||
+         fs.no_earlyz || draw.alpha_to_coverage || draw.force_late_depth);
+    return {late_depth, bool(fs.writes_stencilref), bool(fs.writes_smask)};
+}
+
+void DirectGraphicsPipeline::emit(detail::PacketWriter out, Pass pass, const ResidentStage& vertex,
+                                  const ResidentStage& fragment, const DrawState& draw) const
 {
     const bool binning = pass == Pass::Binning;
     if (binning && !can_bin())
@@ -984,42 +995,39 @@ FragmentEffects DirectGraphicsPipeline::emit(detail::PacketWriter out, Pass pass
     const auto& vs = impl_->variant(binning ? Program::BinningVertex : Program::RenderingVertex);
     const auto* fs = binning ? nullptr : &impl_->variant(Program::Fragment);
     const auto& info = *gfx_device(impl_->native.get());
-    std::vector<GpuRange> immutable, scratch;
-
+    // Each stage contributes at most a binary, UBO and descriptor table.
+    // The rendering stage can also use a pass-wide input attachment table.
+    std::array<GpuRange, 7> immutable;
+    size_t immutable_count = 0;
+    auto collect = [&](GpuRange range, uint64_t used, unsigned alignment, const char* name) {
+        require_range(range, used, alignment, name);
+        if (used)
+            immutable[immutable_count++] = {range.iova, used};
+    };
     auto verify = [&](enum gfx_stage index, const ir3_shader_variant& shader, const ResidentStage& resident) {
-        auto collect = [](std::vector<GpuRange>& ranges, GpuRange range, uint64_t used,
-                          unsigned alignment, const char* name) {
-            require_range(range, used, alignment, name);
-            if (used)
-                ranges.push_back({range.iova, used});
-        };
-        collect(immutable, resident.binary, shader.info.size, 128, "shader binary");
-        collect(immutable, resident.data, 4 * align(gfx_data_words(impl_->native.get(), index), 4),
-                16, "data UBO");
+        collect(resident.binary, shader.info.size, 128, "shader binary");
+        collect(resident.data, 4 * align(gfx_data_words(impl_->native.get(), index), 4), 16, "data UBO");
         const unsigned descriptors = shader.bindless_tex || shader.bindless_samp ?
                                      (*impl_->stages)[index].descriptors : 0;
-        collect(immutable, resident.descriptors, heap_stride * descriptors, heap_stride, "descriptor heap");
-        collect(scratch, resident.private_memory, private_total(shader, info), 32, "private memory");
+        collect(resident.descriptors, heap_stride * descriptors, heap_stride, "descriptor heap");
+        const auto bytes = private_total(shader, info);
+        require_range(resident.private_memory, bytes, 32, "private memory");
+        return GpuRange{resident.private_memory.iova, bytes};
     };
-    verify(GFX_VERTEX, vs, vertex);
+    const auto vertex_scratch = verify(GFX_VERTEX, vs, vertex);
     const unsigned input_count = fs ? std::bit_width(impl_->input_attachments) : 0;
+    GpuRange fragment_scratch{};
     if (fs) {
-        verify(GFX_FRAGMENT, *fs, fragment);
-        require_range(fragment.input_attachments, input_count * heap_stride, heap_stride, "input attachments");
-        if (input_count)
-            immutable.push_back({fragment.input_attachments.iova, input_count * heap_stride});
+        fragment_scratch = verify(GFX_FRAGMENT, *fs, fragment);
+        collect(fragment.input_attachments, input_count * heap_stride, heap_stride, "input attachments");
+        if (overlaps({vertex.binary.iova, vs.info.size}, {fragment.binary.iova, fs->info.size}))
+            throw std::invalid_argument("graphics shader binaries overlap");
     }
-
-    if (fs && overlaps({vertex.binary.iova, vs.info.size}, {fragment.binary.iova, fs->info.size}))
-        throw std::invalid_argument("graphics shader binaries overlap");
-    for (unsigned i = 0; i < scratch.size(); ++i) {
-        for (unsigned j = 0; j < i; ++j)
-            if (overlaps(scratch[i], scratch[j]))
-                throw std::invalid_argument("graphics private memory overlaps another stage");
-        for (const auto& range : immutable)
-            if (overlaps(scratch[i], range))
-                throw std::invalid_argument("graphics private memory aliases a shader upload");
-    }
+    if (overlaps(vertex_scratch, fragment_scratch))
+        throw std::invalid_argument("graphics private memory overlaps another stage");
+    for (const auto& range : std::span(immutable).first(immutable_count))
+        if (overlaps(vertex_scratch, range) || overlaps(fragment_scratch, range))
+            throw std::invalid_argument("graphics private memory aliases a shader upload");
 
     Writer w(out);
     w.reg(SP_HLSQ_MODE_CNTL(A8XX, 0));
@@ -1088,16 +1096,9 @@ FragmentEffects DirectGraphicsPipeline::emit(detail::PacketWriter out, Pass pass
     w.reg(A6XX_RB_RAS_MSAA_CNTL(samples));
     w.reg(A6XX_RB_DEST_MSAA_CNTL(.samples = samples, .msaa_disable = msaa_disabled));
 
-    // KILL is an ir3 instruction. Depth/stencil writes must remain pending
-    // until discard, sample-mask, and depth export results are known.
-    // Turnip tu_cmd_buffer.cc:8171: FS bypass requires early Z.
-    const bool late = !disable_fs && fs && !fs->fs.early_fragment_tests &&
-        (fs->has_kill || fs->writes_pos || fs->writes_smask || fs->writes_stencilref ||
-         fs->no_earlyz || draw.alpha_to_coverage || draw.force_late_depth);
-    const auto zmode = late ? A6XX_LATE_Z : A6XX_EARLY_Z;
+    const auto zmode = fs && fragment_effects(draw).late_depth ? A6XX_LATE_Z : A6XX_EARLY_Z;
     w.reg(GRAS_SU_DEPTH_PLANE_CNTL(A8XX, .z_mode = zmode));
     w.reg(A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = zmode));
-    return {late, fs && fs->writes_stencilref, fs && fs->writes_smask};
 }
 
 bool DirectGraphicsPipeline::validate(Pass pass, const ResidentStage& vertex, const ResidentStage& fragment,
