@@ -10,7 +10,9 @@
 //   1. colour: Unknown + setColorStoreAction:Store completes
 //   2. depth + colour: Unknown + setDepthStoreAction:DontCare completes
 //   3. a final action that is not a real action (Unknown) is refused truthfully
-//   4. GL's other Step 74 failure, `dispatch_variant_failed ... label=com.apple.metal.gl
+//   4. a final plain Store with a resolve attachment emits no resolve
+//   5. StoreAndMultisampleResolve emits exactly one resolve
+//   6. GL's other Step 74 failure, `dispatch_variant_failed ... label=com.apple.metal.gl
 //      detail=foreign Direct Metal object`: GL builds its shaders with the device SPI
 //      newFunctionWithGLCoreIR:inputsDescription:functionType:, which the base _MTLDevice
 //      answers with an Apple function object. The refusal is correct (a Direct pipeline
@@ -19,11 +21,12 @@
 
 namespace dm96Fixture {
 
-id<MTLTexture> target(id<MTLDevice> device, MTLPixelFormat format, MTLStorageMode storage)
+id<MTLTexture> target(id<MTLDevice> device, MTLPixelFormat format, MTLStorageMode storage, NSUInteger samples = 1)
 {
     auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:8 height:8 mipmapped:NO];
     desc.storageMode = storage;
     desc.usage = MTLTextureUsageRenderTarget;
+    desc.sampleCount = samples;
     id<MTLTexture> texture = [device newTextureWithDescriptor:desc];
     require(texture != nil, "dm96 create the attachment texture");
     return texture;
@@ -85,6 +88,36 @@ static void dm96(id<MTLDevice> device, char** argv)
         require(error && [error.localizedDescription containsString:@"setColorStoreAction"],
                 "dm96 a final store action of Unknown must be refused by name");
         [encoder endEncoding];
+    }
+    {
+        auto color = dm96Fixture::target(device, MTLPixelFormatRGBA8Unorm, MTLStorageModePrivate, 4);
+        auto resolved = dm96Fixture::target(device, MTLPixelFormatRGBA8Unorm, MTLStorageModeShared);
+        auto* pass = dm96Fixture::unknownStorePass(color, nil);
+        pass.colorAttachments[0].resolveTexture = resolved;
+        auto command = [queue commandBuffer];
+        auto encoder = [command renderCommandEncoderWithDescriptor:pass];
+        require(encoder != nil && command.error == nil, "dm96 begin deferred MSAA Store");
+        [encoder setColorStoreAction:MTLStoreActionStore atIndex:0];
+        [encoder endEncoding];
+        const uint32_t before = readStats().resolves;
+        finish(command);
+        require(readStats().resolves == before,
+                "dm96 a final plain Store must leave the resolve attachment untouched");
+    }
+    {
+        auto color = dm96Fixture::target(device, MTLPixelFormatRGBA8Unorm, MTLStorageModePrivate, 4);
+        auto resolved = dm96Fixture::target(device, MTLPixelFormatRGBA8Unorm, MTLStorageModeShared);
+        auto* pass = dm96Fixture::unknownStorePass(color, nil);
+        pass.colorAttachments[0].resolveTexture = resolved;
+        auto command = [queue commandBuffer];
+        auto encoder = [command renderCommandEncoderWithDescriptor:pass];
+        require(encoder != nil && command.error == nil, "dm96 begin deferred MSAA StoreAndResolve");
+        [encoder setColorStoreAction:MTLStoreActionStoreAndMultisampleResolve atIndex:0];
+        [encoder endEncoding];
+        const uint32_t before = readStats().resolves;
+        finish(command);
+        require(readStats().resolves == before + 1,
+                "dm96 a final StoreAndMultisampleResolve must resolve its attachment");
     }
     {
         id<MTLDevice> real = MTLCreateSystemDefaultDevice();
