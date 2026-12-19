@@ -7,8 +7,9 @@
 // the idle ac-strong hold at +1559 mW drain); strong AC + GPU load still engages; Low Power never engages; a thermal cap below the
 // floor wins; the clock scales the load (nothing at 832 or 900 MHz however busy, 967 MHz and above when saturated).
 // Two measured traces then run through the rule and through the rule it replaces, transcribed below (BusyFloor1216: the raw busy
-// mean, engage at 40 %): the Geekbench 6 GPU polls of pad2 (93-100 % busy at the top clock inside the scenes) give the same floor
-// as before, decision for decision inside every scene; the Apps grid of pad1 (2.5 s bursts of 62-73 % busy at the top clock, then
+// mean, engage at 40 %): the Geekbench 6 GPU polls of pad2 (93-100 % busy at the top clock inside the scenes) engage as before,
+// decision for decision inside every scene; since 2026-12-20 the shipped target is 0 (no CPU floor request on any tick), and the
+// target -1 (machdep.piano_cpufreq_gpu_floor_mhz) reproduces the old requests exactly; the Apps grid of pad1 (2.5 s bursts of 62-73 % busy at the top clock, then
 // 17-20 %) no longer pins c0 (the old rule engaged in every burst). Each DCVS window closes every 10 ms (pagani-gpu-governor=2)
 // and the CPU thread ticks every 5 ms (piano-cpufreq-perf-tick-ms).
 // In the tick fixtures each tick is 10 ms and carries its own window: a sample's busyNs is the busy time inside it, and the mean
@@ -397,6 +398,15 @@ size_t tickAt(uint64_t ms) { return ms / kTickMs - 1; }
       CHECK(gb.nowOn[i] && gb.thenOn[i]);
       ++sceneTicks;
     }
+    /* Since 2026-12-20 (Step 81) the shipped target is 0: the engagement above no longer reaches the governor and no tick of the
+     * benchmark asks a CPU floor; with machdep.piano_cpufreq_gpu_floor_mhz = -1 every tick asks exactly the levels it asked before
+     * (3532 / 3513 MHz while engaged, nothing while released), so the A/B on the tablet compares the old rule with the new default. */
+    for (size_t i = tickAt(startMs + kTickMs); i <= tickAt(s.gapLast * kWindowMs); ++i) {
+      CHECK(gpuFloorRequestMhz(gb.nowOn[i], true, kGpuFloorShippedMhz, 3532) == 0 &&
+            gpuFloorRequestMhz(gb.nowOn[i], true, kGpuFloorShippedMhz, 3513) == 0);
+      CHECK(gpuFloorRequestMhz(gb.nowOn[i], true, kGpuFloorLegacy, 3532) == (gb.nowOn[i] ? 3532u : 0u) &&
+            gpuFloorRequestMhz(gb.nowOn[i], true, kGpuFloorLegacy, 3513) == (gb.nowOn[i] ? 3513u : 0u));
+    }
     /* Both are released again before the next workload starts, and every tick the two rules disagree on is at an edge of the
      * workload: its onset (the 100 ms window must fill with 85 ms of load where 40 ms of busy did) or after its scene (a tail
      * below the load threshold starts the release earlier than idle starts it for the old rule). The rule is never on where the
@@ -466,7 +476,9 @@ int heatGate()
     CHECK(g.closes() == 2);
   }
   // the run-time target (machdep.piano_cpufreq_gpu_floor_mhz): default = boot level, 0 off, N below the boot level, never above
-  static_assert(gpuFloorTargetMhz(kGpuFloorDefault, 3532) == 3532 && gpuFloorTargetMhz(0, 3532) == 0);
+  static_assert(gpuFloorTargetMhz(kGpuFloorLegacy, 3532) == 3532 && gpuFloorTargetMhz(0, 3532) == 0);
+  static_assert(kGpuFloorShippedMhz == 0 && gpuFloorRequestMhz(true, true, kGpuFloorShippedMhz, 3532) == 0);
+  static_assert(gpuFloorRequestMhz(true, false, kGpuFloorLegacy, 3532) == 0 && gpuFloorRequestMhz(false, true, 2227, 3532) == 0);
   static_assert(gpuFloorTargetMhz(2227, 3532) == 2227 && gpuFloorTargetMhz(4320, 3513) == 3513);
   static const int32_t hot[] = {1023,988,988,1023,984,1019,1023,1015,1031,1019,1000,1000,1008,1019,1004,1004,1008,1035,1027,1035,1015,
                                 1023,1038,1031,950,915,903,946,892,896,876,984,1000,1027,938,896,888,872,1019,1031,996,1027,1008,1027,
@@ -500,7 +512,8 @@ int main()
     std::printf("FAIL: GPU-active CPU floor: %u failed checks (the FAIL lines above, the first eight)\n", gFailed);
     return 1;
   }
-  std::printf("PASS: GPU-active CPU floor on GPU load (busy x clock / top, 85 %% of the 100 ms window): %u checks; GB6 trace: %u "
+  std::printf("PASS: GPU-active CPU floor on GPU load (busy x clock / top, 85 %% of the 100 ms window), shipped target 0 (no request), "
+              "-1 = the old requests: %u checks; GB6 trace: %u "
               "workloads, %u scene ticks with the floor on for both rules, the floor on after %llu-%llu ms (the rule of 2026-12-16: "
               "%llu-%llu ms), %u differing ticks, all at workload edges; Apps-grid trace: engaged in %u of 20 bursts on 2026-12-16, "
               "in %u now\n",

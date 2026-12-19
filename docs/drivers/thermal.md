@@ -1177,6 +1177,15 @@ unpinned, 4880 mW with the sweep pin, 5463 mW with the higher k3 ladder). `GpuAc
 [gpu_floor_host.cpp](../../package/PianoThermal/tests/gpu_floor_host.cpp)) ships that shape permanently, on by default with no new
 switch: while the GPU is at work the CPU minimums rise for the activity window and fall when it ends, under every ceiling.
 
+**Since 2026-12-20 (Step 81) the floor ships with no target** (lead decision, smooth-1220): on pad1 Step 80 Weather's GPU-bound
+animation engaged it in 38 of 50 half-second samples and pinned cpu0-5 at 3,532 MHz for a demand of 650-1,370 MHz, with the hottest
+zones at 101-106 C; the +2.9 % above is one run, under the 3 % rule. The engagement logic below is unchanged and still reported;
+`machdep.piano_cpufreq_gpu_floor_mhz` (root writes) sets the target: `0` none (default, demand only), `-1` the levels of
+2026-12-16 (3532 / 3513 MHz), `N` the fastest level at or below N MHz on both clusters. Any non-zero target closes on the
+silicon gate: a cluster's floor ends when its hottest zone reaches gate-end (ceiling - 5 C) and re-arms below gate-open
+(ceiling - 15 C); `heat=` / `heat_closes=` on `machdep.piano_cpufreq_gpu_floor`. The A/B on Step 81 (Weather and PianoGpuBench
+at 0 / -1 / intermediate targets) decides whether a lower target returns in 82.
+
 - **Signal.** `A830Dcvs::window` samples GMU XO counter `POWER_COUNTER_XOCLK_0`, the same counter KGSL reads for gpubusy.
   At each close the GPU thread publishes the trailing 100 ms load and busy means as one snapshot (`adreno830_dcvs_load`).
   It prorates the window at the 100 ms cutoff, and a CPU poll can read the latest mean even when several windows have closed.

@@ -76,15 +76,21 @@ class GpuActiveFloor {
   uint32_t engages_ = 0, releases_ = 0;
 };
 
-// The floor's target at run time (machdep.piano_cpufreq_gpu_floor_mhz, smooth-1220 round 3): kGpuFloorDefault keeps the boot
-// levels (3532 / 3513), 0 turns the floor off (demand only), N MHz asks the fastest level at or below N on both clusters (never
-// above the boot level of a cluster). There was no live switch on Step 80, so the floor's benchmark gain could not be A/B'd
-// without a new kernel collection; with this one the decision (remove the pin, or the lowest target within 3 % of the score)
-// is a measurement on the running system.
-constexpr uint32_t kGpuFloorDefault = 0xffffffffu;
-constexpr uint32_t gpuFloorTargetMhz(uint32_t overrideMhz, uint32_t bootMhz)
+// The floor's target at run time (machdep.piano_cpufreq_gpu_floor_mhz, smooth-1220 rounds 3-4). Default 0: no floor, the
+// clusters follow demand (lead decision 2026-12-20 for Step 81: the pin's one justification was +2.9 % in one GB6 GPU run on pad2,
+// under the 3 % rule, against Weather at 106 C on pad1 with c0 pinned at 3,532 MHz for a demand of 650-1,370 MHz). The sysctl
+// stays as the A/B instrument: -1 (kGpuFloorLegacy) the levels of 2026-12-16 (3532 / 3513), N MHz the fastest level at or below N
+// on both clusters (never above a cluster's legacy level). The heat gate applies to any non-zero target.
+constexpr uint32_t kGpuFloorLegacy = 0xffffffffu;
+constexpr uint32_t kGpuFloorShippedMhz = 0;
+constexpr uint32_t gpuFloorTargetMhz(uint32_t overrideMhz, uint32_t legacyMhz)
 {
-  return overrideMhz == kGpuFloorDefault ? bootMhz : overrideMhz < bootMhz ? overrideMhz : bootMhz;
+  return overrideMhz == kGpuFloorLegacy ? legacyMhz : overrideMhz < legacyMhz ? overrideMhz : legacyMhz;
+}
+// The request a cluster's governor gets this tick (MHz, 0 none): the engaged floor, cool enough, at the target.
+constexpr uint32_t gpuFloorRequestMhz(bool engaged, bool cool, uint32_t overrideMhz, uint32_t legacyMhz)
+{
+  return engaged && cool ? gpuFloorTargetMhz(overrideMhz, legacyMhz) : 0;
 }
 
 // The floor's heat gate (2026-12-20, smooth-1220 round 2): the floor exists to feed a GPU benchmark from a cool CPU; on pad1 Step 80
