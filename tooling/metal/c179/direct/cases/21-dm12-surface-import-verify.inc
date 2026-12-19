@@ -158,8 +158,12 @@ void projections(id<MTLDevice> device)
                 "P010 luma owns pitch 256 rows to its exact last row");
         require(chroma.bufferOffset == 16384 && chroma.bufferBytesPerRow == 256 && backingLength(chroma) == 24576,
                 "P010 chroma ownership reaches the allocation end");
-        require([device newTextureWithDescriptor:desc(MTLPixelFormatRG16Unorm, 64, 32) iosurface:surface plane:0] == nil,
-                "the P010 luma plane is single-channel, not two-channel");
+        auto scaled = [device newTextureWithDescriptor:desc(MTLPixelFormatRG16Unorm, 64, 32) iosurface:surface plane:0];
+        require(scaled != nil && scaled.bufferOffset == 0 && scaled.bufferBytesPerRow == 256 &&
+                    backingLength(scaled) == 16384,
+                "two P010 luma elements form one bounded RG16 element on the same 256-byte rows");
+        require([device newTextureWithDescriptor:desc(MTLPixelFormatRG16Unorm, 65, 32) iosurface:surface plane:0] == nil,
+                "one RG16 element past the scaled P010 luma width is refused");
         CFRelease(surface);
     }
 
