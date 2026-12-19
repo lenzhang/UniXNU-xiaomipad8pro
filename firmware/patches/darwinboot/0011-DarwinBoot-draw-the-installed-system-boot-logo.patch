@@ -267,7 +267,7 @@ new file mode 100644
 index 0000000..a76cdc4
 --- /dev/null
 +++ b/Test/boot-logo.c
-@@ -0,0 +1,266 @@
+@@ -0,0 +1,271 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// cc -std=c11 -Wall -Wextra -Werror -I"$SILICIUM_INCLUDE" Test/boot-logo.c -o /tmp/boot-logo
 +#include <assert.h>
@@ -489,10 +489,7 @@ index 0000000..a76cdc4
 +          const unsigned i = (y - pic.Logo.Y) * pic.Logo.Width + x - pic.Logo.X;
 +          expected |= brightness[rot][i] * 0x010101u;
 +        }
-+        if (contains(pic.Track, x, y)) {
-+          expected = BootPictureTrackPixel(&pic, x - pic.Track.X, y - pic.Track.Y);
-+        }
-+        assert(fb[y * pitch + x] == expected);
++        assert(fb[y * pitch + x] == expected);   // the track rect too: black, XNU draws the track
 +      }
 +    }
 +    assert(buf[0] == canary && buf[pitch * height + 1] == canary);
@@ -505,7 +502,15 @@ index 0000000..a76cdc4
 +  assert(fb[240 * pitch + 320] == 0xff000000);
 +  assert(fb[240 * pitch + 372] == 0xffffffff);
 +  assert(fb[240 * pitch + 375] == 0xff000000);
-+  assert(fb[(fallback.Track.Y + 18) * pitch + 320] == 0xff262626);
++  assert(fb[(fallback.Track.Y + 18) * pitch + 320] == 0xff000000);
++  // k27 XNU's first meter draw (vc_draw_progress_meter, kDataAlpha | kSave, white): out = back * a / 256 + (255 - a), with
++  // the 2x middle track alpha 0xd9. It must give XNU's own track over black (38), not a doubled one (70 over a drawn 38).
++  for (unsigned rot = 0; rot < 4; rot++) {
++    const BOOT_PICTURE p = BootPictureGeometry(width, height, 0x10020 | (rot << 8));
++    BootPicturePaint(fb, pitch, height, p, &missing_logo);
++    const unsigned int back = fb[(p.Track.Y + p.Track.Height / 2) * pitch + p.Track.X + p.Track.Width / 2] & 0xff;
++    assert(((back * 0xd9 + 0x80) >> 8) + (0xff - 0xd9) == 38);
++  }
 +  assert(fb[240 * pitch + width] == 0xff000000);
 +  assert(buf[0] == canary && buf[pitch * height + 1] == canary);
 +  free(buf);

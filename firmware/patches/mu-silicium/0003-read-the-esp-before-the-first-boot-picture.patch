@@ -156,7 +156,7 @@ new file mode 100644
 index 0000000..49e844c
 --- /dev/null
 +++ b/Silicon/Silicium/SiliciumPkg/Include/PianoBoot/BootLogo.h
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,168 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#ifndef PIANO_BOOT_LOGO_H_
 +#define PIANO_BOOT_LOGO_H_
@@ -317,7 +317,10 @@ index 0000000..49e844c
 +  } else {
 +    BootRingDraw (Framebuffer, Pitch, &Picture.Logo);
 +  }
-+  BootPictureDrawTrack (Framebuffer, Pitch, &Picture);
++  // No track here. XNU's first vc_draw_progress_meter (kDataAlpha | kSave) saves what is under the meter and blends its
++  // own track over it: a track drawn here doubles (38 -> 70 on black) until WindowServer draws its own bar (38), two
++  // visible brightness steps. Clear the track rect with the background so XNU's first meter draws on black.
++  Picture.Track.Width = Picture.Track.Height = 0;
 +  BootPictureClearBackground (Framebuffer, Pitch, Height, &Picture);
 +}
 +
@@ -1033,7 +1036,7 @@ index 0000000..b45edb1
 +    assert (Early[1939 * Pitch + 1600] == 0xff000000);
 +  } else {
 +    assert (Early[970 * Pitch + 1520] == 0xff202020);
-+    assert (Early[1939 * Pitch + 1600] == 0xff262626);
++    assert (Early[1939 * Pitch + 1600] == 0xff000000);   // XNU draws the track (kSave blends over what is there)
 +  }
 +  BootPicturePaint (Late, Pitch, Height, Picture, &Logo);
 +  assert (memcmp (Early, Late, Size) == 0);
