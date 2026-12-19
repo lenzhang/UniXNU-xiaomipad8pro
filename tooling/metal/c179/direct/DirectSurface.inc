@@ -96,16 +96,16 @@ static uint32_t deriveDirectSurfacePitch(size_t rawPitch, size_t width, size_t h
     return uint32_t(packed);
 }
 
-// A packed-video chroma plane seen through a wider colour element: the view's
-// bytes-per-element is an integer multiple of the plane's and its width is the
-// plane width scaled by that ratio, so one view row is one plane row (960
-// pairs of 2 bytes as 480 elements of 4). The caller has already refused a
-// view that is not colour; the pitch, height and allocation bounds in planeSpan
-// apply to this view unchanged.
-static bool scaledChromaView(uint32_t plane, const tex::FormatCaps& requested, const tex::FormatCaps& planeCaps,
-                             size_t planeWidth, NSUInteger width) noexcept
+// A packed-video plane seen through a wider colour element: the view's
+// bytes-per-element is an integer multiple of the plane's and its width is at
+// most the plane width scaled by that ratio (960 pairs of 2 bytes as 480
+// elements of 4, or 1920 luma bytes as 480 elements of 4). The caller has
+// already refused a view that is not colour; the pitch, height and allocation
+// bounds in planeSpan apply to this view unchanged.
+static bool scaledPlaneView(const tex::FormatCaps& requested, const tex::FormatCaps& planeCaps,
+                            size_t planeWidth, NSUInteger width) noexcept
 {
-    if (plane != 1 || !planeCaps.bytes || requested.bytes % planeCaps.bytes)
+    if (!planeCaps.bytes || requested.bytes % planeCaps.bytes)
         return false;
     return planeWidth <= UINT32_MAX && width <= planeWidth / (requested.bytes / planeCaps.bytes);
 }
@@ -153,14 +153,11 @@ static DirectPlane planeSpan(IOSurfaceRef surface, NSUInteger plane, MTLTextureD
     const auto requested = format <= UINT32_MAX ? tex::metalKey(uint32_t(format)) : std::nullopt;
     const auto* requestedCaps = requested ? tex::caps(*requested) : nullptr;
     // Validate physical storage compatibility against the surface plane's
-    // projection (matching Apple's _mtlValidateStrideTextureParameters and
-    // DirectRenderC's packed-video copyClass check). Packed YCbCr video planes
-    // (420v/420f/NV12/P010/P012) keep their exact copyClass, except that the
-    // chroma plane also takes a wider colour element holding a whole number of
-    // its pairs at the width that ratio scales the plane to. Ordinary color
-    // surfaces (e.g. 'BGRA') allow width-scaled color format reinterpretations
-    // such as RGBA32Uint (format=123) at width/4. Every such view stays bounded
-    // strictly by the plane's width, pitch and allocation bytes.
+    // projection (matching Apple's _mtlValidateStrideTextureParameters).
+    // Uncompressed colour and biplanar YCbCr planes allow width-scaled colour
+    // reinterpretations. A packed-video view whose element is wider than the
+    // plane's must contain a whole number of plane elements and stay inside
+    // the scaled plane width; pitch, height and allocation bounds still apply.
     if (const auto projection = tex::planeProjection(code, uint32_t(plane), tex::Aspect::all)) {
         const bool depthFamily = projection->numeric == uint8_t(tex::Numeric::Depth) ||
                                  projection->numeric == uint8_t(tex::Numeric::Stencil);
@@ -179,7 +176,7 @@ static DirectPlane planeSpan(IOSurfaceRef surface, NSUInteger plane, MTLTextureD
                    ((requestedCaps->bw > 1 || requestedCaps->bh > 1) &&
                     planeCaps.bw == 1 && planeCaps.bh == 1) ||
                    (packedVideo && requestedCaps->copyClass != planeCaps.copyClass &&
-                    !scaledChromaView(uint32_t(plane), *requestedCaps, planeCaps, rawWidth, desc ? desc.width : 0))) {
+                    !scaledPlaneView(*requestedCaps, planeCaps, rawWidth, desc ? desc.width : 0))) {
             span.error = "Direct IOSurface format is incompatible with plane";
             return span;
         }
@@ -196,7 +193,9 @@ static DirectPlane planeSpan(IOSurfaceRef surface, NSUInteger plane, MTLTextureD
         return span;
     }
     const uint64_t remaining = allocation - offset;
-    const uint32_t pitch = deriveDirectSurfacePitch(rawPitch, width, height, remaining, requestedCaps);
+    const auto planeProjection = !allocOnly ? tex::planeProjection(code, uint32_t(plane), tex::Aspect::all) : std::nullopt;
+    const auto* pitchCaps = planeProjection ? &tex::requireCaps(planeProjection->physical) : requestedCaps;
+    const uint32_t pitch = deriveDirectSurfacePitch(rawPitch, width, height, remaining, pitchCaps);
     if (!pitch) {
         span.error = "Direct IOSurface texture exceeds its plane";
         return span;
