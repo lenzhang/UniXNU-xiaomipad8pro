@@ -1169,32 +1169,48 @@ stock skin steps of §14/§15 as the limiting skin curve; the silicon rules stay
   The GPU pack cap steps at 50/52/54/56/58 °C and composes with the skin cap in every Energy Mode.
   [Profile selection, GPU rungs and stock comparison](gpu-dvfs-thermal.md#docked-and-mobile-skin-bands)
 
-### 17. The GPU-active CPU floor: `machdep.piano_cpufreq_gpu_floor` (2026-12-16, updated 2026-12-17: no AC idle hold)
+### 17. The GPU-active CPU floor: `machdep.piano_cpufreq_gpu_floor` (2026-12-16, updated 2026-12-17 and 2026-12-20)
 
 The pad2 knob session of 20261216-s47/cpufloor pinned both clusters near the top while a GPU benchmark ran and gained +2.9 % on
 the Geekbench 7.1 Metal GPU score (ksw 15381 against k0's 14920 / 14891) because the CPU feeds the GPU; the cost is idle power (idle drain 3792 mW
 unpinned, 4880 mW with the sweep pin, 5463 mW with the higher k3 ladder). `GpuActiveFloor.h` (portable, host tests
 [gpu_floor_host.cpp](../../package/PianoThermal/tests/gpu_floor_host.cpp)) ships that shape permanently, on by default with no new
-switch: while the GPU is busy the CPU minimums rise for the activity window and fall when it ends, under every ceiling.
+switch: while the GPU is at work the CPU minimums rise for the activity window and fall when it ends, under every ceiling.
 
-- **Signal.** The busy of the last closed DCVS window (`adreno830_dcvs_window`, the `A830Dcvs::window` GMU XO power counter
-  `POWER_COUNTER_XOCLK_0` — the same counter kgsl's gpubusy reads), its close timestamp and its busy time, fed to `cpuUpdateGpuFloor`
-  from `cpuTick` once per tick; a window at or before the last fed one is ignored.
-- **Rule.** The window mean over the last `windowMs` (100 ms) at or above `engagePermille` (400 = 40 %) engages a floor immediately;
-  continuously below it for `releaseMs` (500 ms) releases it (hysteresis, no flapping on a 45/35 % square wave). The floor follows GPU
-  activity only: `acStrong` is accepted but unused (2026-12-17, S48 measured the idle ac-strong hold at 5351 mW against the 3792 mW
-  floors-off baseline, +1559 mW; the GB7 gain needs it only while the GPU is busy). The separate pre-existing AC path — Perf.h's
-  ac-strong / ac-weak PowerState logic and `piano-cpufreq-ac-floor` — is untouched. `lowPower` or `batteryLow` never engages and drops
-  an engaged floor at once.
+- **Signal.** The last closed DCVS window (`adreno830_dcvs_window`, the `A830Dcvs::window` GMU XO power counter
+  `POWER_COUNTER_XOCLK_0` — the same counter kgsl's gpubusy reads): its close timestamp, its busy time, the GPU clock it ran at and
+  the table's top clock, fed to `cpuUpdateGpuFloor` from `cpuTick` once per tick; a window at or before the last fed one is ignored.
+- **Load, not busy (2026-12-20).** A window's load is its busy time scaled by its clock, `busy x clock / top clock` — the time the
+  window's work would take at the top clock. Busy percent alone is not GPU load: 65 % at 1,100 MHz and 65 % at 342 MHz are three
+  times apart. With the Apps grid open on pad1 (Step 78) the GPU ran 62-73 % busy at 1,100 MHz and the first rule of 2026-12-16,
+  which engaged at 40 % busy, pinned c0 at 3,532 MHz against a demand of 1.3-2.0 GHz in every animation burst
+  (`ANALYSIS-cpufreq-c0-hold-1219.md`). GB6's GPU workloads poll 93-100 % busy at the top clock inside their scenes. The window
+  mean of the load over the last `windowMs` (100 ms) at or above `engagePermille` (850 = 85 %) engages a floor; nothing engages at a
+  clock below 85 % of the top however busy the GPU is (a GPU at 832 MHz is at most 76 % loaded). Continuously below it for
+  `releaseMs` (500 ms) releases it (hysteresis, no flapping on a 90/80 % square wave). The floor follows GPU activity only:
+  `acStrong` is accepted but unused (2026-12-17, S48 measured the idle ac-strong hold at 5351 mW against the 3792 mW floors-off
+  baseline, +1559 mW; the GB7 gain needs it only while the GPU is busy). The separate pre-existing AC path — Perf.h's ac-strong /
+  ac-weak PowerState logic and `piano-cpufreq-ac-floor` — is untouched. `lowPower` or `batteryLow` never engages and drops an engaged
+  floor at once.
+- **What the change keeps and moves (host test, two measured traces through the new rule and the rule of 2026-12-16).** The GB6
+  polls give the same floor as before inside every scene: 3,339 of 3,339 scene ticks on for both rules. At a workload's onset the
+  floor comes later than before, because 85 ms of top-clock load must collect in the 100 ms window where 40 ms of busy did: 90-100 ms
+  after the first window where the onset is already 93-100 % busy (before: 40-50 ms), 260 and 480 ms where the polled onset is
+  70 % and 52-61 % (before: 60 and 80 ms). The Apps grid's bursts (2.5 s at 62.5-72.8 % busy at the top clock, then 16.8-20.2 %)
+  engaged the old rule in 20 of 20 bursts and the new one in none.
 - **Levels.** Both clusters get a Governor floor of the pad2 sweep session's levels — `kGpuFloorMhz` = 3532 / 3513 MHz (the fastest
   level at or below each, cpu0-5's table top 3532.8 and cpu6-7's 3513.6). It is only a floor request: `Governor::enforce` clamps it
   to the ceiling, so the thermal limit, the skin steps and the hard caps always win, and the existing sweep test knobs keep working.
-- **State.** `machdep.piano_cpufreq_gpu_floor` (read-only) reports `state=on|off`, `reason=` (idle / gpu), the window
-  mean and the engage and release counters; the start log names the rule. Cost is idle power only while the GPU is busy - the floor
-  never holds on AC alone; never in Low Power.
-- **Pad2 check** (the lead's tablet lane runs these): idle drain within 150 mW of the 3792 mW floors-off baseline (S48's idle hold
-  measured 5351 mW, +1559 mW); Geekbench 7.1 Metal GPU gain kept - x2 against ksw's 15381;
-  `sysctl -n machdep.piano_cpufreq_gpu_floor` engages/releases before and after a GPU load window; per-run GPU cap residency (the tablet lane's cap-residency.py), because a CPU-zone 105 C trip capping the GPU would undo the gain until the cpu-trip GPU-cap fix is in.
+- **State.** `machdep.piano_cpufreq_gpu_floor` (read-only) reports `state=on|off`, `reason=` (idle / gpu), `avg=` (the 100 ms load
+  mean, the quantity against the 85 % threshold), the engage and release counters and, appended, `busy=` (the unscaled 100 ms busy
+  mean); the start log names the rule. Cost is idle power only while the GPU is at work - the floor never holds on AC alone; never
+  in Low Power.
+- **Pad check** (the lead's tablet lane runs these): with the Apps grid open `state=off` and c0 at its demand, not 3,532 MHz; during
+  a GPU benchmark `state=on reason=gpu` with `avg` at 85 % or more while the GPU is at the top clock, and c0 at 3,532 MHz; Geekbench
+  7.1 Metal GPU gain kept against the runs before the change (x2 against ksw's 15381, and the installed runs of 2026-12-17 at
+  16443 / 16453); idle drain within 150 mW of the 3792 mW floors-off baseline (S48's idle hold measured 5351 mW, +1559 mW);
+  `sysctl -n machdep.piano_cpufreq_gpu_floor` engages/releases before and after a GPU load window; per-run GPU cap residency (the
+  tablet lane's cap-residency.py), because a CPU-zone 105 C trip capping the GPU would undo the gain until the cpu-trip GPU-cap fix is in.
 
 ### CPU junction ladder = step_wise (2026-12-15)
 

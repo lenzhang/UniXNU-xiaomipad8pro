@@ -119,9 +119,9 @@ extern "C" {
 // the GPU driver is inert (piano-gpu unset: no DCVS).
 void adreno830_dcvs_park(void);
 int32_t adreno830_thermal_state(uint32_t *flags);
-// The GPU-active CPU floor's signal (GpuActiveFloor.h): the last closed DCVS window's busy permille, its close timestamp (ns)
-// and its busy time (ns); -1 while the GPU driver is inert.
-int adreno830_dcvs_window(uint64_t out[3]);
+// The GPU-active CPU floor's signal (GpuActiveFloor.h): the last closed DCVS window's busy permille, its close timestamp (ns), its
+// busy time (ns), the GPU clock it ran at and the table's top clock (kHz) - out[5]; -1 while the GPU driver is inert.
+int adreno830_dcvs_window(uint64_t out[5]);
 // The kernel (resolved from its symbol table by the KC builder).
 int piano_thermal_halt(char *message);
 kern_return_t processor_info(processor_t processor, processor_flavor_t flavor, host_t *host, processor_info_t info,
@@ -813,17 +813,20 @@ int sysctlGpuBatteryState(struct sysctl_oid *, void *, int, struct sysctl_req *r
   return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 // The GPU-active CPU floor (GpuActiveFloor.h, 2026-12-16): machdep.piano_cpufreq_gpu_floor (read-only) - the state as the CPU
-// thread last decided it, for the pad check (engage/release counters, the reason, the window mean).
-uint32_t gGpuFloorOn, gGpuFloorReason, gGpuFloorEngages, gGpuFloorReleases, gGpuFloorAvg;
+// thread last decided it, for the pad check (engage/release counters, the reason, the 100 ms means of the load and of the busy).
+uint32_t gGpuFloorOn, gGpuFloorReason, gGpuFloorEngages, gGpuFloorReleases, gGpuFloorAvg, gGpuFloorBusy;
 int sysctlGpuFloorState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   if (req->newptr) return EPERM;
   const uint32_t on = __atomic_load_n(&gGpuFloorOn, __ATOMIC_ACQUIRE), reason = __atomic_load_n(&gGpuFloorReason, __ATOMIC_ACQUIRE),
-                avg = __atomic_load_n(&gGpuFloorAvg, __ATOMIC_ACQUIRE);
+                avg = __atomic_load_n(&gGpuFloorAvg, __ATOMIC_ACQUIRE), busy = __atomic_load_n(&gGpuFloorBusy, __ATOMIC_ACQUIRE);
   char line[128];
-  snprintf(line, sizeof line, "state=%s reason=%s avg=%u.%u%% engages=%u releases=%u", on ? "on" : "off",
+  // avg is the load (busy x GPU clock / top clock), the quantity against the 85 % threshold; busy the unscaled mean, appended
+  // so that readers of the line up to releases= keep their fields.
+  snprintf(line, sizeof line, "state=%s reason=%s avg=%u.%u%% engages=%u releases=%u busy=%u.%u%%", on ? "on" : "off",
            perf::gpuFloorReasonName(reason <= 3 ? perf::GpuFloorReason(reason) : perf::GpuFloorReason::idle), avg / 10, avg % 10,
-           __atomic_load_n(&gGpuFloorEngages, __ATOMIC_ACQUIRE), __atomic_load_n(&gGpuFloorReleases, __ATOMIC_ACQUIRE));
+           __atomic_load_n(&gGpuFloorEngages, __ATOMIC_ACQUIRE), __atomic_load_n(&gGpuFloorReleases, __ATOMIC_ACQUIRE), busy / 10,
+           busy % 10);
   return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 int sysctlEnvelopeInt(struct sysctl_oid *oid, void *, int which, struct sysctl_req *req)
@@ -1321,7 +1324,8 @@ void registerPerf()
   fill(gGpuBatteryStateOid, "piano_gpu_battery_state", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2,
        sysctlGpuBatteryState, 0, "A", "Pack temperature and warmest source, GPU battery guard enable, active rung and level");
   fill(gGpuFloorOid, "piano_cpufreq_gpu_floor", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2, sysctlGpuFloorState, 0,
-       "A", "GPU-active CPU floor: state on/off, reason (idle, gpu - no AC hold), window mean, engage and release counters");
+       "A", "GPU-active CPU floor: state on/off, reason (idle, gpu - no AC hold), 100 ms load mean (busy x GPU clock / top clock), "
+       "engage and release counters, 100 ms busy mean");
   fill(gBatteryGuardOid, "piano_cpufreq_battery_guard", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2, sysctlEnvelopeInt, 1,
        "I", "CPU battery guard: battery 45 C no performance release (under 43), 48 C the Low Power cap (under 45), 55 C the "
        "slowest levels (under 50); root writes 0/1");
@@ -1793,9 +1797,8 @@ class PianoThermal : public IOService {
   // last reported (one line per change)
   perf::BoostLatch boostLatch_;
   perf::PinStats pinStats_[kDomains];
-  // the GPU-active CPU floor (GpuActiveFloor.h): the rule's state and the last DCVS window timestamp fed to it (ns)
+  // the GPU-active CPU floor (GpuActiveFloor.h): the rule's state; it keeps the timestamp of the last DCVS window fed to it
   perf::GpuActiveFloor gpuFloor_;
-  uint64_t gpuFloorSampledAt_ = 0;
   uint32_t clampSeen_ = 9, acFloorSeen_ = 9, lpmCapSeen_ = 9, powerStateSeen_ = 9;
   // the power states (Perf.h PowerState): PianoPower's service, the charger's capability as last read (mW; fresh) and the gate
   IOService *chargeSvc_ = nullptr;
@@ -2645,8 +2648,9 @@ void PianoThermal::cpuStart()
          gArgs.acFloor, gArgs.acFloor ? gArgs.acFloor0 : 0u, gArgs.acFloor,
          gArgs.acFloorAuto ? " or Automatic" : "", gArgs.lpmCap, gArgs.lpmCap ? gArgs.lpmCap0 : 0u, gArgs.lpmCap);
   if (cpuOk_ && mode == CpuMode::govern)
-    note("gpu-floor: the GPU-active CPU floor (GpuActiveFloor.h) is on by default: while the GPU's busy is at or above 40 %% "
-         "averaged over 100 ms, both clusters get a floor of %u / %u MHz (cpu0-5 / cpu6-7, the pad2 sweep session's levels); "
+    note("gpu-floor: the GPU-active CPU floor (GpuActiveFloor.h) is on by default: while the GPU's load (busy scaled by its clock: "
+         "busy x current / top) is at or above 85 %% averaged over 100 ms, both clusters get a floor of %u / %u MHz (cpu0-5 / cpu6-7, "
+         "the pad2 sweep session's levels); "
          "released after 500 ms below the threshold; follows GPU activity only (no AC hold); never in Low Power or battery-low; "
          "under every ceiling (thermal limit, skin steps, hard caps); machdep.piano_cpufreq_gpu_floor shows the state and counters",
          kGpuFloorMhz[0], kGpuFloorMhz[1]);
@@ -3075,11 +3079,9 @@ void PianoThermal::cpuUpdateSocLimit()
 
 [[clang::noinline]] void PianoThermal::cpuUpdateGpuFloor(uint64_t nowMs, perf::PowerState pstate)
 {
-  uint64_t w[3] = {};
-  if (adreno830_dcvs_window(w) == 0 && w[1] && w[1] != gpuFloorSampledAt_) {
-    gpuFloorSampledAt_ = w[1];
-    gpuFloor_.sample(w[1] / 1000000ull, w[2]);
-  }
+  uint64_t w[5] = {};
+  // the window's busy at the clock it ran at: the floor's load is busy x clock / top clock (GpuActiveFloor.h)
+  if (adreno830_dcvs_window(w) == 0) gpuFloor_.feed(w);
   const bool prevOn = gpuFloor_.on();
   gpuFloor_.update(nowMs, pstate == perf::PowerState::acStrong,
                    pstate == perf::PowerState::lowPower || pstate == perf::PowerState::batteryLow);
@@ -3088,11 +3090,13 @@ void PianoThermal::cpuUpdateSocLimit()
   __atomic_store_n(&gGpuFloorEngages, gpuFloor_.engages(), __ATOMIC_RELEASE);
   __atomic_store_n(&gGpuFloorReleases, gpuFloor_.releases(), __ATOMIC_RELEASE);
   __atomic_store_n(&gGpuFloorAvg, gpuFloor_.avgPermille(nowMs), __ATOMIC_RELEASE);
+  __atomic_store_n(&gGpuFloorBusy, gpuFloor_.busyPermille(nowMs), __ATOMIC_RELEASE);
   if (gArgs.cpufreq != 3 || !gPerfReady) return;
   if (gpuFloor_.on() != prevOn)
-    note("[%us] gpu-floor: %s (%s, %u.%u%% busy over the 100 ms window; engages=%u releases=%u)", upS(),
+    note("[%us] gpu-floor: %s (%s, %u.%u%% load over the 100 ms window at %u.%u%% busy; engages=%u releases=%u)", upS(),
          gpuFloor_.on() ? "the CPU floor on" : "the CPU floor off", perf::gpuFloorReasonName(gpuFloor_.reason()),
          __atomic_load_n(&gGpuFloorAvg, __ATOMIC_ACQUIRE) / 10, __atomic_load_n(&gGpuFloorAvg, __ATOMIC_ACQUIRE) % 10,
+         __atomic_load_n(&gGpuFloorBusy, __ATOMIC_ACQUIRE) / 10, __atomic_load_n(&gGpuFloorBusy, __ATOMIC_ACQUIRE) % 10,
          gpuFloor_.engages(), gpuFloor_.releases());
 }
 

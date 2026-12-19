@@ -576,12 +576,16 @@ bool A830Dcvs::window(uint64_t now)
     uint64_t busyNs=ticksToNs(ticks-lastTicks_);
     if(busyNs>span)busyNs=span;
     const uint32_t busy=uint32_t(busyNs*1000/span);
-    lastTicks_=ticks;lastSample_=lastWindow_=now;windowVsyncs_=vsyncs;
+    lastTicks_=ticks;lastSample_=now;windowVsyncs_=vsyncs;
     windowBusyNs_=busyNs;
     __atomic_store_n(&stats_.busyNs,stats_.busyNs+busyNs,__ATOMIC_RELAXED);
     if(level_<=1)__atomic_store_n(&stats_.lowBusyNs,stats_.lowBusyNs+busyNs,__ATOMIC_RELAXED);
     statusBusyNs_+=busyNs;statusNs_+=span;
     lastBusyPermille_=busy;
+    windowKhz_=khz(level_);   /* the clock this window ran at (account() charges it to the same level) */
+    /* The close timestamp last: PianoThermal's CPU thread (adreno830_dcvs_window) takes a window it has not seen yet together with
+     * the busy time and clock stored above it. */
+    __atomic_store_n(&lastWindow_,now,__ATOMIC_RELEASE);
     ++stats_.windows;
     account(now);
     sampleThermal(now);
@@ -1311,11 +1315,12 @@ extern "C" int adreno830_dcvs_busy(uint64_t out[6])
     return 0;
 }
 
-/* gpu-active CPU floor (PianoThermal): the last closed window's busy permille, its close timestamp (ns) and its busy time (ns).
- * -1 while the GPU driver is inert (no DCVS), as adreno830_dcvs_busy. */
-extern "C" int adreno830_dcvs_window(uint64_t out[3])
+/* gpu-active CPU floor (PianoThermal): the last closed window's busy permille, its close timestamp (ns), its busy time (ns), the
+ * GPU clock it ran at (kHz) and the table's top clock (kHz) - out[5]. -1 while the GPU driver is inert (no DCVS), as
+ * adreno830_dcvs_busy. */
+extern "C" int adreno830_dcvs_window(uint64_t out[5])
 {
-    for(unsigned i=0;i<3;++i)out[i]=0;
+    for(unsigned i=0;i<5;++i)out[i]=0;
     A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE);
     if(!dcvs)return -1;
     dcvs->lastWindow(out);

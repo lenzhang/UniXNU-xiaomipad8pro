@@ -127,6 +127,15 @@ two levels, with a 1.25 demand margin; ordinary increases use 1.10. Decreases re
 the configured down margin. The accumulated 50 ms busy-burst rule can request the top. Input/wake/launch floors remain
 requests under every ceiling. These constants are native KGSL-style behavior, not proof of an identical stock governor.
 
+The display-bound rule (`machdep.piano_gpu_dcvs_display_bound`, on by default) is a light floor only since 2026-12-20: at
+least the 550 MHz display OPP (607 MHz on this table) while a window is 3 % busy or more, with its 410 ms idle extension.
+Until then a window within 250 ms of display activity also jumped to the top clock at 3 % busy and lifted the sustain limit,
+which held the Apps grid at 1,100 MHz between its bursts on pad1 (`why=top`, 17-20 % busy). Neither KGSL's msm-adreno-tz
+nor drm/msm's simple_ondemand has such a jump. A load now reaches the top through the rules above only: a saturated one
+from its first window (the wake goes to the ceiling), by host trace `testDisplayBoundBenchmark` and `testDisplayBoundDesktop`
+in [test_a830dcvs.cpp](../../package/PianoA830/adreno830/tests/test_a830dcvs.cpp). The CPU floor that follows the GPU's load is
+[section 17 of thermal.md](thermal.md#17-the-gpu-active-cpu-floor-machdeppiano_cpufreq_gpu_floor-2026-12-16-updated-2026-12-17-and-2026-12-20).
+
 ```text
 Metal submissions + GMU busy counter
   -> demand policy / boost request
