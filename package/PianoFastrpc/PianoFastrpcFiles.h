@@ -37,10 +37,12 @@ extern "C" {
 #define PF_SERVE_FD_BASE 16u
 #define PF_SERVE_MAPS 16u
 #define PF_SERVE_MAP_FD_BASE 64u
+#define PF_SERVE_HEAP_MAPS 32u
 #define PF_SERVE_PATH_MAX 128u
 
 /* The DSP's own error numbers (the QuRT base's; the result of a served call). */
-enum {PF_OK = 0, PF_EFAILED = 1, PF_ENOMEMORY = 2, PF_EBADPARM = 14, PF_EUNSUPPORTED = 20, PF_EBADSIZE = 0x4d};
+enum {PF_OK = 0, PF_EFAILED = 1, PF_ENOMEMORY = 2, PF_EBADPARM = 14, PF_EUNSUPPORTED = 20, PF_ENOSUCHMAP = 0x48,
+      PF_EBADSIZE = 0x4d};
 
 /* Local interface handles (what our remotectl open answers with). */
 #define PF_LOCAL_REMOTECTL 0u
@@ -80,8 +82,10 @@ typedef struct {
     /* The DSP's stdout (fputs); 0 keeps it. The text is printable-checked already. */
     void (*print)(void *ctx, const char *bytes, uint32_t n);
     /* The DSP's heap (apps_mem's map64): the kernel allocates pool bytes (pa receives their physical address) and
-     * runs the INIT_MMAP invoke; nonzero is the error. dsp_vaddr receives the DSP's answer (its virtual address). */
-    int (*memmap)(void *ctx, uint64_t len, uint64_t *pa, uint64_t *dsp_vaddr);
+     * runs the INIT_MMAP invoke; nonzero is the error. dsp_vaddr receives the DSP's answer (its whole 64-bit virtual
+     * address, bits 63:32 included), pool_off and aligned_bytes the span the unmap hands back to the pool. */
+    int (*memmap)(void *ctx, uint64_t len, uint64_t *pa, uint64_t *dsp_vaddr, uint64_t *pool_off,
+                  uint64_t *aligned_bytes);
     /* Return PF_OK on success, PF_EUNSUPPORTED for local resource limits before a management RPC,
      * or PF_EFAILED for I/O or channel failures. The file handle is valid only during filemap.
      * fileunmap owns the DMA span after a successful map. It runs the shell's fclose_fd contract the way
@@ -92,12 +96,18 @@ typedef struct {
     int (*filemap)(void *ctx, int32_t fd, void *fh, uint64_t size, uint64_t *pool_off,
                    uint64_t *aligned_bytes, uint64_t *dsp_vaddr);
     int (*fileunmap)(void *ctx, int32_t fd, uint64_t pool_off, uint64_t aligned_bytes, uint64_t dsp_vaddr);
+    /* The DSP's heap release (apps_mem's unmap64): the kernel runs the INIT_MUNMAP of the span a memmap handed out
+     * (its DSP address, pool offset and rounded bytes). PF_UNMAP_RELEASED only when the DSP acknowledged the unmap,
+     * which is the point when the span is the pool's again; every other outcome answers PF_UNMAP_KEPT and the span
+     * stays pinned until the PD is released. Null when unset: every release is kept. */
+    int (*memunmap)(void *ctx, uint64_t dsp_vaddr, uint64_t pool_off, uint64_t aligned_bytes);
 } PfFs;
 
 typedef struct {
     PfFs fs;
     PfServeFile file[PF_SERVE_FILES];
     PfServeMap map[PF_SERVE_MAPS];
+    PfServeMap heap[PF_SERVE_HEAP_MAPS];  /* the DSP's own heap: one slot per live request_map64 (dsp_vaddr keyed) */
     const char *library_path;          /* what getenv("ADSP_LIBRARY_PATH") answers (a fixed string) */
     uint32_t next_id;                  /* the invoke context ids of the serve's own invokes */
     uint32_t rctx;                     /* the DSP call being answered */
@@ -112,6 +122,8 @@ typedef struct {
     uint32_t unknown_handle, unknown_method, unknown_call;
     uint32_t file_maps, file_map_fallbacks;
     uint32_t file_unmaps, file_unmaps_kept;   /* fclose_fd unmaps the DSP acknowledged / did not prove */
+    uint32_t heap_maps;                       /* request_map64 spans handed to the DSP */
+    uint32_t heap_unmaps, heap_unmaps_kept;   /* request_unmap64 releases the DSP acknowledged / did not prove */
     uint64_t bytes;
 } PfServe;
 

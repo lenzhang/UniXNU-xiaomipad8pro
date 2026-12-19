@@ -33,6 +33,7 @@ void pf_serve_close(PfServe *c) {
         c->file[i].used = 0;
     }
     for (uint32_t i = 0; i < PF_SERVE_MAPS; ++i) c->map[i].used = c->map[i].kept = 0;
+    for (uint32_t i = 0; i < PF_SERVE_HEAP_MAPS; ++i) c->heap[i].used = c->heap[i].kept = 0;
 }
 
 int pf_filemap_copy(const PfFs *fs, void *fh, uint64_t size, uint8_t *dma, uint8_t *scratch, uint32_t scratch_bytes) {
@@ -524,24 +525,71 @@ static int32_t apps_msgd(PfServe *c, const PfCall *k) {
     return PF_OK;
 }
 
-/* apps_mem's map64: pool bytes at an address the ops callback picked, made known with the init handle's mmap. */
-static int32_t apps_mem(PfServe *c, const PfCall *k) {
-    if (k->method == 3) return PF_OK;               /* unmap64: the pages stay the DSP's until the session ends */
-    if (k->method > 7) return unknown_call(c, PF_LOCAL_MEM, k->method, "apps_mem");
-    if (k->method != 2)
-        return PF_EUNSUPPORTED;
+/* apps_mem's map64 (the IDL: method 2, primIn { i32 heapid, u32 ion_flags, u32 rflags, pad, u64 vin, i64 len },
+ * primROut { u64 vapps, u64 vadsp }): pool bytes at an address the ops callback picked, made known with the init
+ * handle's mmap. The answer is the DSP's whole 64-bit address: the shell validates it against its own tables, and a
+ * 32-bit truncation made it refuse the map (D2's 0x80000606). The span is recorded by that address, so the DSP's
+ * request_unmap64 finds it again. */
+static int32_t apps_mem_map64(PfServe *c, const PfCall *k) {
     if (k->in_count < 1 || k->in[0].n < 32 || k->out_count < 1 || k->out[0].n < 16)
         return PF_EBADPARM;
     const uint32_t rflags = g32(k->in[0].p + 8);
     const uint64_t asked = g64(k->in[0].p + 24);
     if (!(rflags & PF_MMAP_ADD_PAGES) || !asked || asked > UINT64_MAX - 0xfffull) return PF_ENOMEMORY;
     const uint64_t length = (asked + 0xfffull) & ~0xfffull;
-    uint64_t dsp = 0, pa = 0;
-    if (c->fs.memmap(c->fs.ctx, length, &pa, &dsp)) return PF_ENOMEMORY;
-    c->heap_used += length;
+    uint32_t i = 0;
+    while (i < PF_SERVE_HEAP_MAPS && c->heap[i].used) ++i;
+    if (i >= PF_SERVE_HEAP_MAPS) return PF_ENOMEMORY;      /* no slot to remember the span by: none is handed out */
+    uint64_t dsp = 0, pa = 0, off = 0, bytes = 0;
+    if (c->fs.memmap(c->fs.ctx, length, &pa, &dsp, &off, &bytes)) return PF_ENOMEMORY;
+    PfServeMap *slot = &c->heap[i];
+    slot->used = 1;
+    slot->kept = 0;
+    slot->fd = 0;
+    slot->pool_off = off;
+    slot->aligned_bytes = bytes;
+    slot->size = asked;
+    slot->dsp_vaddr = dsp;
+    c->heap_used += bytes;
+    c->heap_maps++;
     p64(k->out[0].p, 0);
-    p64(k->out[0].p + 8, dsp & 0xffffffffu);
+    p64(k->out[0].p + 8, dsp);
     return PF_OK;
+}
+
+/* apps_mem's unmap64 (the IDL: method 3, primIn { u64 vadsp, i64 len }): the span map64 handed out for that address
+ * goes back to the pool once the DSP acknowledged the unmap (the way the reference listener's remote_munmap64 does);
+ * an unproven unmap pins it until the PD is released and its slot is never matched again. The DSP's length may be
+ * the one it asked for or its page-rounded form: it is only refused when it names more than we mapped. An address
+ * we never handed out answers AEE_ENOSUCHMAP (the reference's answer) and nothing is released. */
+static int32_t apps_mem_unmap64(PfServe *c, const PfCall *k) {
+    if (k->in_count < 1 || k->in[0].n < 16) return PF_EBADPARM;
+    const uint64_t vadsp = g64(k->in[0].p);
+    const uint64_t len = g64(k->in[0].p + 8);
+    for (uint32_t i = 0; i < PF_SERVE_HEAP_MAPS; ++i) {
+        PfServeMap *slot = &c->heap[i];
+        if (!slot->used || slot->kept || slot->dsp_vaddr != vadsp) continue;
+        if (len > slot->aligned_bytes) return PF_EBADPARM;
+        const uint64_t off = slot->pool_off, bytes = slot->aligned_bytes;
+        const int rc = c->fs.memunmap ? c->fs.memunmap(c->fs.ctx, vadsp, off, bytes) : PF_UNMAP_KEPT;
+        if (rc == PF_UNMAP_RELEASED) {
+            slot->used = 0;
+            c->heap_used -= bytes;
+            c->heap_unmaps++;
+        } else {
+            slot->kept = 1;
+            c->heap_unmaps_kept++;
+        }
+        return PF_OK;
+    }
+    return PF_ENOSUCHMAP;
+}
+
+static int32_t apps_mem(PfServe *c, const PfCall *k) {
+    if (k->method == 2) return apps_mem_map64(c, k);
+    if (k->method == 3) return apps_mem_unmap64(c, k);
+    if (k->method > 7) return unknown_call(c, PF_LOCAL_MEM, k->method, "apps_mem");
+    return PF_EUNSUPPORTED;                         /* the 32-bit pair and the share/dma-handle maps: not served */
 }
 
 int32_t pf_serve_call(PfServe *c, uint32_t handle, uint32_t sc, uint32_t length, uint8_t *shadow, PfCall *call) {

@@ -9,7 +9,8 @@
 // (the 40/16-byte layouts, the context word's id/seq/pd fields and the PD-exit sentinel), the pool's lifetime
 // (first-fit, alignment, coalescing, holds, exhaustion, high water), and the reverse file service against a
 // memory backend (fopen/fread/fseek/fgets/getenv/stat/fexists through every error path, remotectl's answers,
-// apps_mem's map64, the next2 framing, the unpack's bounds), the loader's stream fallback and FD-mapped
+// apps_mem's map64 with the DSP's whole 64-bit address and unmap64 giving the span back, the heap table's bounds, the
+// next2 framing, the unpack's bounds), the loader's stream fallback and FD-mapped
 // calculator close across connections, timed-out inline invokes with late DSP responses, and — the installed
 // system, where dsp_a is no FAT volume and the staged copy of its files arrives after the driver started — the shell's
 // sources and its lazy retry (the "not there yet" answers, the staged copy's rule, the bring-up's bounded wait with the open's
@@ -472,7 +473,12 @@ static const MemFile gMemFiles[] = {
     {"hello_skel.so", (const uint8_t *)"HELLOSKEL", 9},
     {"libcalculator_skel.so", gCalculator, sizeof gCalculator},
 };
-struct MemState {int opens, reads, closes, fail_next;};
+struct MemState {
+    int opens, reads, closes, fail_next;
+    // the heap backend's record: what memunmap was asked to release, and whether it proves it
+    int heapUnmaps, keepHeapUnmaps;
+    uint64_t lastHeapVaddr, lastHeapOff, lastHeapBytes;
+};
 
 static int memOpen(void *ctx, const char *path, void **fh, uint64_t *size) {
     MemState *s = static_cast<MemState *>(ctx);
@@ -511,15 +517,27 @@ static void memPrint(void *ctx, const char *bytes, uint32_t n) {
     printf("    dsp prints: %s\n", bytes);
     s->opens += 100;   // a marker: the print reached us
 }
-static int memMemmap(void *ctx, uint64_t len, uint64_t *pa, uint64_t *dsp) {
+// The heap backend: a page-rounded span of a pretend pool (base 0x9d230000), and the DSP's own answer, a 64-bit
+// address whose bits above 31 are set (the shell's tables hold more than 32 bits: D2's truncated answer was refused).
+static int memMemmap(void *ctx, uint64_t len, uint64_t *pa, uint64_t *dsp, uint64_t *off, uint64_t *bytes) {
     MemState *s = static_cast<MemState *>(ctx);
     static uint64_t next_pa = 0x9d230000;
     if (len > 0x100000) return 12;
     s->reads += 1000;
     *pa = next_pa;
+    *off = next_pa - 0x9d230000;
+    *bytes = (len + 0xfff) & ~0xfffull;
     *dsp = (1ull << 32) | next_pa;
     next_pa += (len + 0xfff) & ~0xfffull;
     return 0;
+}
+static int memMemunmap(void *ctx, uint64_t dspVaddr, uint64_t off, uint64_t bytes) {
+    MemState *s = static_cast<MemState *>(ctx);
+    ++s->heapUnmaps;
+    s->lastHeapVaddr = dspVaddr;
+    s->lastHeapOff = off;
+    s->lastHeapBytes = bytes;
+    return s->keepHeapUnmaps ? PF_UNMAP_KEPT : PF_UNMAP_RELEASED;
 }
 
 /* The DSP's call blob: one in buffer = [u32 len][pad to 8][the len bytes], then the out lengths (4 bytes each).
@@ -548,14 +566,42 @@ static int32_t serve1(PfServe *c, uint32_t handle, uint32_t sc, uint32_t length,
     return pf_serve_call(c, handle, sc, length, shadow, call);
 }
 
+/* apps_mem's two calls as the shell sends them (d2-pad2-live-20261217-1605: map64 sc 0x02010100, in 32, out 16;
+ * unmap64 sc 0x03010000, in 16). map64 answers the DSP's vadsp. */
+static uint64_t heapMap64(PfServe *c, uint32_t rflags, uint64_t asked, int32_t expected) {
+    uint8_t m[32] = {0};
+    pf_put32(m + 8, rflags);
+    pf_put64(m + 24, asked);
+    uint8_t blob[64] = {};
+    uint32_t ba = 0;
+    ba = blobLen(blob, ba, 32); ba = blobData(blob, ba, m, 32);
+    ba = blobOutLen(blob, ba, 16);
+    ServeView view;
+    PfCall call;
+    CHECK_S(serve1(c, PF_LOCAL_MEM, pf_sc(2, 1, 1), ba, blob, view.shadow, &call), expected);
+    return pf_get64(call.out[0].p + 8);
+}
+static void heapUnmap64(PfServe *c, uint64_t vaddr, uint64_t len, uint32_t bytes, int32_t expected) {
+    uint8_t u[16] = {0};
+    pf_put64(u, vaddr);
+    pf_put64(u + 8, len);
+    uint8_t blob[64] = {};
+    uint32_t ba = blobLen(blob, 0, bytes);
+    ba = blobData(blob, ba, u, bytes);
+    ServeView view;
+    PfCall call;
+    CHECK_S(serve1(c, PF_LOCAL_MEM, pf_sc(3, 1, 0), ba, blob, view.shadow, &call), expected);
+}
+
 static void serve(void)
 {
     struct Named {const char *text;};
-    MemState mem = {0, 0, 0, 0};
-    const PfFs fs = {&mem, memOpen, memRead, memClose, memGetenv, memPrint, memMemmap, nullptr, nullptr};
+    MemState mem{};
+    const PfFs fs = {&mem, memOpen, memRead, memClose, memGetenv, memPrint, memMemmap, nullptr, nullptr, memMemunmap};
     PfServe c;
     pf_serve_init(&c, &fs, "/npu");
     CHECK_S(c.result, -1);
+    CHECK_EQ(sizeof c.heap / sizeof c.heap[0], PF_SERVE_HEAP_MAPS);
     PfCall call;
     ServeView view;
     uint8_t blob[256];
@@ -776,7 +822,9 @@ static void serve(void)
         CHECK_S(serve1(&c, PF_LOCAL_REMOTECTL, pf_sc(0, 2, 2), ba, blob, view.shadow, &call), PF_OK);
         CHECK_EQ(pf_get32(call.out[0].p), PF_LOCAL_MEM);
     }
-    // apps_mem's map64: rflags must carry the apps' pages bit, the size is page-rounded, the answer is the DSP's
+    // apps_mem's map64: rflags must carry the apps' pages bit, the size is page-rounded, and the answer is the DSP's
+    // whole 64-bit address (pad2's d2 run: the shell's fastrpc_mmap_validate refused the 32-bit truncation and
+    // answered 0x80000606); unmap64 gives the span back by that address (it was a no-op that leaked the pool)
     {
         uint8_t m[32] = {0};
         pf_put32(m + 8, 0x1000);            // rflags: the application processor gives the pages
@@ -786,19 +834,47 @@ static void serve(void)
         ba = blobOutLen(blob, ba, 16);
         const unsigned reads_before = mem.reads;
         CHECK_S(serve1(&c, PF_LOCAL_MEM, pf_sc(2, 1, 1), ba, blob, view.shadow, &call), PF_OK);
-        CHECK_EQ(pf_get64(call.out[0].p), 0);
-        CHECK_EQ(pf_get64(call.out[0].p + 8), 0x9d230000);   // the DSP vaddr's low half
+        CHECK_EQ(pf_get64(call.out[0].p), 0);                  // vapps
+        CHECK_EQ(pf_get64(call.out[0].p + 8), 0x19d230000ull); // the DSP vaddr, bits 63:32 kept (was 0x9d230000)
         CHECK_EQ(mem.reads, reads_before + 1000);
-        pf_put32(m + 8, 0);
-        ba = 0;
-        ba = blobLen(blob, ba, 32); ba = blobData(blob, ba, m, 32);
-        ba = blobOutLen(blob, ba, 16);
-        CHECK_S(serve1(&c, PF_LOCAL_MEM, pf_sc(2, 1, 1), ba, blob, view.shadow, &call), PF_ENOMEMORY);
-        pf_put32(m + 8, 0x1000);
-        ba = 0;
-        ba = blobLen(blob, ba, 32); ba = blobData(blob, ba, m, 32);
-        ba = blobOutLen(blob, ba, 16);
-        CHECK_S(serve1(&c, PF_LOCAL_MEM, pf_sc(3, 1, 1), ba, blob, view.shadow, &call), PF_OK);   // unmap64: kept
+        CHECK_EQ(c.heap_maps, 1);
+        CHECK_EQ(c.heap_used, 0x1000);
+        heapMap64(&c, 0, 100, PF_ENOMEMORY);                   // rflags without the apps' pages bit
+        CHECK_EQ(c.heap_maps, 1);
+        CHECK_EQ(c.heap_used, 0x1000);
+        heapUnmap64(&c, 0x19d230000ull, 100, 16, PF_OK);        // the DSP's length is the one it asked for
+        CHECK_EQ(mem.heapUnmaps, 1);
+        CHECK_EQ(mem.lastHeapVaddr, 0x19d230000ull);
+        CHECK_EQ(mem.lastHeapOff, 0);
+        CHECK_EQ(mem.lastHeapBytes, 0x1000);                   // we release what we mapped
+        CHECK_EQ(c.heap_used, 0);
+        CHECK_EQ(c.heap_unmaps, 1);
+        // released: never matched again; an address we never handed out releases nothing
+        heapUnmap64(&c, 0x19d230000ull, 0x1000, 16, PF_ENOSUCHMAP);
+        heapUnmap64(&c, 0x1234, 8, 16, PF_ENOSUCHMAP);
+        CHECK_EQ(mem.heapUnmaps, 1);
+        const uint64_t v2 = heapMap64(&c, 0x1000, 0x2000, PF_OK);
+        CHECK_EQ(v2, 0x19d231000ull);
+        CHECK_EQ(c.heap_used, 0x2000);
+        heapUnmap64(&c, v2, 0x3000, 16, PF_EBADPARM);          // more than we mapped: refused, the span stays mapped
+        heapUnmap64(&c, v2, 0x1000, 8, PF_EBADPARM);           // a request too short to carry the address
+        CHECK_EQ(mem.heapUnmaps, 1);
+        CHECK_EQ(c.heap_used, 0x2000);
+        heapUnmap64(&c, v2, 0x1000, 16, PF_OK);                // the DSP's own (unrounded) length is fine too
+        CHECK_EQ(mem.heapUnmaps, 2);
+        CHECK_EQ(mem.lastHeapBytes, 0x2000);
+        CHECK_EQ(c.heap_used, 0);
+        // the backend cannot prove the unmap: kept, the span stays pinned and its slot is never matched again
+        mem.keepHeapUnmaps = 1;
+        const uint64_t v3 = heapMap64(&c, 0x1000, 4096, PF_OK);
+        heapUnmap64(&c, v3, 4096, 16, PF_OK);
+        CHECK_EQ(c.heap_unmaps_kept, 1);
+        CHECK_EQ(c.heap_unmaps, 2);
+        CHECK_EQ(c.heap_used, 0x1000);                         // still held
+        heapUnmap64(&c, v3, 4096, 16, PF_ENOSUCHMAP);
+        CHECK_EQ(mem.heapUnmaps, 3);
+        mem.keepHeapUnmaps = 0;
+        CHECK_EQ(c.heap_maps, 3);
     }
     // the write-mode refusals
     {
@@ -873,11 +949,58 @@ static void serve(void)
     CHECK_EQ(mem.closes, closes + 1);
 }
 
+// The heap table's bounds: a service without the release op keeps every span (nothing is handed back unproven), and
+// the table hands out no span it cannot remember (the backend is not even asked).
+static void heap_table()
+{
+    MemState mem{};
+    const PfFs keeping = {&mem, memOpen, memRead, memClose, memGetenv, memPrint, memMemmap, nullptr, nullptr, nullptr};
+    const PfFs releasing = {&mem, memOpen, memRead, memClose, memGetenv, memPrint, memMemmap, nullptr, nullptr, memMemunmap};
+    PfServe c;
+    pf_serve_init(&c, &keeping, "/npu");
+    const uint64_t v = heapMap64(&c, 0x1000, 16, PF_OK);
+    heapUnmap64(&c, v, 16, 16, PF_OK);
+    CHECK_EQ(c.heap_unmaps_kept, 1);
+    CHECK_EQ(c.heap_unmaps, 0);
+    CHECK_EQ(c.heap_used, 0x1000);         // still the DSP's
+    CHECK_EQ(mem.heapUnmaps, 0);
+    pf_serve_init(&c, &releasing, "/npu");
+    uint64_t vaddr[PF_SERVE_HEAP_MAPS];
+    for (uint32_t i = 0; i < PF_SERVE_HEAP_MAPS; ++i) vaddr[i] = heapMap64(&c, 0x1000, 16, PF_OK);
+    CHECK_EQ(c.heap_maps, PF_SERVE_HEAP_MAPS);
+    CHECK_EQ(c.heap_used, PF_SERVE_HEAP_MAPS * 0x1000ull);
+    const unsigned reads = mem.reads;
+    heapMap64(&c, 0x1000, 16, PF_ENOMEMORY);
+    CHECK_EQ(mem.reads, reads);
+    CHECK_EQ(c.heap_maps, PF_SERVE_HEAP_MAPS);
+    for (uint32_t i = 0; i < PF_SERVE_HEAP_MAPS; i += 2) heapUnmap64(&c, vaddr[i], 16, 16, PF_OK);
+    CHECK_EQ(c.heap_used, (PF_SERVE_HEAP_MAPS / 2) * 0x1000ull);
+    for (uint32_t i = 1; i < PF_SERVE_HEAP_MAPS; i += 2) vaddr[i] = heapMap64(&c, 0x1000, 16, PF_OK);   // the freed slots again
+    CHECK_EQ(c.heap_used, PF_SERVE_HEAP_MAPS * 0x1000ull);
+    heapMap64(&c, 0x1000, 16, PF_ENOMEMORY);
+    // the unserved methods: the 32-bit pair, the share and dma-handle maps
+    uint8_t u[16] = {0};
+    uint8_t blob[32] = {};
+    uint32_t ba = blobLen(blob, 0, 16);
+    blobData(blob, ba, u, 16);
+    ServeView view;
+    PfCall call;
+    CHECK_S(serve1(&c, PF_LOCAL_MEM, pf_sc(1, 1, 0), 24, blob, view.shadow, &call), PF_EUNSUPPORTED);   // request_unmap
+    CHECK_S(serve1(&c, PF_LOCAL_MEM, pf_sc(4, 1, 0), 24, blob, view.shadow, &call), PF_EUNSUPPORTED);   // share_map
+    CHECK_S(serve1(&c, PF_LOCAL_MEM, pf_sc(8, 1, 0), 24, blob, view.shadow, &call), PF_EUNSUPPORTED);
+    CHECK_EQ(c.unknown, 1);
+    CHECK_EQ(c.unknown_handle, PF_LOCAL_MEM);
+    CHECK_EQ(c.unknown_method, 8);
+    CHECK(!strcmp(c.note, "apps_mem"));
+    pf_serve_close(&c);
+    for (const auto &slot : c.heap) CHECK(!slot.used && !slot.kept);
+}
+
 // ---- loader reverse calls over one listener across successive client connections ----
 static void rtld_reopen(void)
 {
     MemState mem{};
-    const PfFs fs = {&mem, memOpen, memRead, memClose, memGetenv, memPrint, memMemmap, nullptr, nullptr};
+    const PfFs fs = {&mem, memOpen, memRead, memClose, memGetenv, memPrint, memMemmap, nullptr, nullptr, nullptr};
     PfServe c;
     pf_serve_init(&c, &fs, "/npu");
     PfCall call{};
@@ -1118,7 +1241,7 @@ static void loader_stream(const uint8_t (&elf)[kCalculatorSize])
             return pf_vfs_read(kStreamPath, off, to, n);
         },
         [](void *ctx, void *) {++*static_cast<unsigned *>(ctx);},
-        memGetenv, nullptr, nullptr, nullptr, nullptr
+        memGetenv, nullptr, nullptr, nullptr, nullptr, nullptr
     };
     PfServe c;
     pf_serve_init(&c, &fs, "/npu");
@@ -1516,7 +1639,7 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
         [](void *ctx, const char *name) -> const char * {
             return !strcmp(name, "ADSP_LIBRARY_PATH") ? static_cast<FileMapState *>(ctx)->pathList : nullptr;
         },
-        nullptr, nullptr, testFileMap, testFileUnmap
+        nullptr, nullptr, testFileMap, testFileUnmap, nullptr
     };
     PfServe c;
     pf_serve_init(&c, &state.fs, "/npu");
@@ -1850,12 +1973,12 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
             const uint64_t context = ((uint64_t)++sequence << 16) | (late.context ? 0x301 : 0x201);
             return calculator_invoke(state, late, context, handle, sc, args, timeout, dsp);
         };
-        const auto reverseReply = [&](uint32_t expectedBytes) {
+        const auto reverseReply = [&](uint32_t expectedBytes, int32_t expected = PF_OK) {
             PfWireArg next[4];
             pf_next2_prepare(arena, pf_dsp_addr(PF_BANK, state.pool.base), ++c.rctx, c.result,
                              view.shadow + PF_SERVE_IN_CAPACITY, c.out_length, next);
             CHECK_EQ(pf_get32(arena + PF_SERVE_PRIM_IN), c.rctx);
-            CHECK_EQ(pf_get32(arena + PF_SERVE_PRIM_IN + 4), PF_OK);
+            CHECK_EQ(pf_get32(arena + PF_SERVE_PRIM_IN + 4), expected);
             CHECK_EQ(next[1].length, expectedBytes);
         };
         // Skeleton is pad1 m187's exact path (fclose_fd of the skeleton inside the dlopen): 100 loops, the
@@ -1949,11 +2072,11 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
                 CHECK_EQ(pf_get32(arg(0)), moduleHandle);
                 CHECK_EQ(pf_get32(arg(0) + 4), sizeof errText);
                 if (scenario != Skeleton) {
-                    // A modeled heap unmap is acknowledged with the heap span retained by the PD.
+                    // A heap unmap of an address this service never handed out names no span: AEE_ENOSUCHMAP.
                     pf_put64(in, 0x80000000);
                     pf_put64(in + 8, PF_POOL_ALIGN);
-                    reverse(pf_sc(3, 1, 0), {{in, 16}}, {}, PF_OK, 1, PF_LOCAL_MEM);
-                    reverseReply(0);
+                    reverse(pf_sc(3, 1, 0), {{in, 16}}, {}, PF_ENOSUCHMAP, 1, PF_LOCAL_MEM);
+                    reverseReply(0, PF_ENOSUCHMAP);
                     pf_put32(in, streamFd);
                     reverse(pf_sc(3, 1, 0), {{in, 4}}, {}, PF_OK);
                     reverseReply(0);
@@ -2388,6 +2511,7 @@ int main(int argc, char **argv)
     dma_pool();
     dma_copies();
     serve();
+    heap_table();
     rtld_reopen();
     uint8_t elf[kCalculatorSize];
     if (calculator_fixture(argc > 1 ? argv[1] : nullptr, elf)) {
