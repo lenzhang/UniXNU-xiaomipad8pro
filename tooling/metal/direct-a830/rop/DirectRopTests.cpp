@@ -888,6 +888,12 @@ void test_scissor_clamping()
         {Viewport{-100.0, -100.0, 500.0, 500.0, 0.0, 1.0}, ScissorRect{0, 0, 1920, 1080}, 0, 0, 399, 399},
         {Viewport{0.0, 0.0, 100.0, 100.0, 0.0, 1.0}, ScissorRect{200, 200, 50, 50}, 1, 1, 0, 0},
         {full, ScissorRect{100, 100, 100, 100}, 100, 100, 199, 199},
+        // The same rectangles through a backwards (GL's) and a mirrored viewport.
+        {Viewport{0.0, 1080.0, 1920.0, -1080.0, 0.0, 1.0}, ScissorRect{0, 0, 1920, 1080}, 0, 0, 1919, 1079},
+        {Viewport{100.0, 300.0, 200.0, -200.0, 0.0, 1.0}, ScissorRect{0, 0, 1920, 1080}, 100, 100, 299, 299},
+        {Viewport{300.0, 100.0, -200.0, 200.0, 0.0, 1.0}, ScissorRect{0, 0, 1920, 1080}, 100, 100, 299, 299},
+        {Viewport{10.5, 20.25, 100.5, -50.75, 0.0, 1.0}, ScissorRect{0, 0, 1920, 1080}, 10, 0, 110, 20},
+        {Viewport{100.0, 300.0, 200.0, -200.0, 0.0, 1.0}, ScissorRect{150, 150, 200, 200}, 150, 150, 299, 299},
     };
     for (const Case& item : cases) {
         RopState s = plain_state();
@@ -1862,6 +1868,10 @@ void test_refusals()
         {"viewport width below -16384", "exceeds 16384", [](RopState& s) { s.viewport.width = -16385.0; }},
         {"viewport height below -16384", "exceeds 16384", [](RopState& s) { s.viewport.height = -16384.5; }},
         {"viewport origin below the guardband", "guardband", [](RopState& s) { s.viewport.origin_x = -40000.0; }},
+        {"a mirrored viewport below the guardband", "guardband", [](RopState& s) { s.viewport.origin_x = -32768.0; s.viewport.width = -1.0; }},
+        {"a backwards viewport below the guardband", "guardband", [](RopState& s) { s.viewport.origin_y = -32768.0; s.viewport.height = -1.0; }},
+        {"a mirrored viewport past the guardband", "guardband", [](RopState& s) { s.viewport.origin_x = 32767.0; s.viewport.width = 1.0; }},
+
         {"viewport end past the guardband", "guardband", [](RopState& s) { s.viewport.origin_x = 20000.0; s.viewport.width = 16384.0; }},
         {"viewport start past the guardband", "guardband", [](RopState& s) { s.viewport.origin_x = 40000.0; s.viewport.width = -100.0; }},
         {"viewport end below the guardband", "guardband", [](RopState& s) { s.viewport.origin_y = -40000.0; s.viewport.height = 100.0; }},
