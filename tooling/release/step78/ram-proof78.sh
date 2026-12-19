@@ -27,6 +27,7 @@ CAM=${VT_CAMERA:-$(sed -n 's/^CAM=${VT_CAMERA:-\(.*\)}$/\1/p' "$DISP/apptour/app
 [ -n "$CAM" ] || { echo "set VT_CAMERA to the bench camera's avfoundation name" >&2; exit 2; }
 RELEASE_WT=${RELEASE78_WT:-$SCRATCH/wt-s36p55}
 BASE_KIT=${RAM78_BASE_KIT:-$RELEASE_WT/out/step36p78-pad1}; BASE_STEP=${RAM78_BASE_STEP:-78}
+INSTALLED_KIT=${RAM78_INSTALLED_KIT:-$RELEASE_WT/out/step36p77-pad1}; INSTALLED_STEP=${RAM78_INSTALLED_STEP:-77}
 mkdir -p "$A"; L=$A/run.log; R=$A/results.tsv
 jget() { python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d[sys.argv[2]])' "$RECORD" "$1"; }
 IMG=$(jget image); IMG_SHA=$(jget image_sha256); KC_UUID=$(jget kc_uuid)
@@ -127,7 +128,7 @@ if [ $h = 0 ]; then
   [ $s = 0 ] && [ "$(sed -n 1p "$A/gui-ram.txt")" = leo ] && [ -n "$(sed -n 2p "$A/gui-ram.txt")" ] && res PASS gui-alive "console user leo, Finder pid $(sed -n 2p "$A/gui-ram.txt"), PianoSnap ram-desktop.png ok (menu bar row present)" || res FAIL gui-alive "snap rc=$s gui: $(tr '\n' ' ' < "$A/gui-ram.txt")"
   yuv_keys desktop; grep -q '"IOMFBYUVSupportKey" = No' "$A/yuv-keys-desktop.txt" && ! grep -q '"IOMFBYUVSupportKey" = Yes' "$A/yuv-keys-desktop.txt" && res PASS yuv-ioreg-desktop "after login: $(tr '\n' ';' < "$A/yuv-keys-desktop.txt" | tr -s ' ' | cut -c1-200)" || res FAIL yuv-ioreg-desktop "$(tr '\n' ';' < "$A/yuv-keys-desktop.txt" | tr -s ' ' | cut -c1-200)"
   # ---- camera extension: unchanged on this boot (no signed Step 78 package in this image): a regression read of the old one
-  CD=${PROOF78_CAMERA_CDHASH:-$(python3 -I -c 'import json,sys; print(next(f["cdhash"] for f in json.load(open(sys.argv[1]))["files"] if f["dest"].endswith("/com.unixnu.PianoCamera.Extension")))' "$BASE_KIT/ul-s36p$BASE_STEP/live/live.json")}
+  CD=${PROOF78_CAMERA_CDHASH:-$(python3 -I -c 'import json,sys; print(next(f["cdhash"] for f in json.load(open(sys.argv[1]))["files"] if f["dest"].endswith("/com.unixnu.PianoCamera.Extension")))' "$INSTALLED_KIT/ul-s36p$INSTALLED_STEP/live/live.json")}
   PS 'systemextensionsctl list 2>&1' > "$A/sysext-ram.txt" 2>&1
   PS "p=\$(pgrep -f 'com.unixnu.PianoCamera.Extension' | head -1); echo pid=\$p; [ -n \"\$p\" ] && /usr/local/bin/piano-camera-runtime \$p $CD; echo rc=\$?" > "$A/camera-runtime-ram.txt" 2>&1
   if grep -q 'activated enabled' "$A/sysext-ram.txt" || grep -q 'activated_enabled' "$A/sysext-ram.txt"; then res INFO camera-sysext "extension enabled; runtime check vs $CD: $(tr '\n' ' ' < "$A/camera-runtime-ram.txt" | cut -c1-160)"; else res INFO camera-sysext "not listed enabled: $(grep -i piano "$A/sysext-ram.txt" | cut -c1-160)"; fi
@@ -183,7 +184,7 @@ PY
   PS "ls -t /Library/Logs/DiagnosticReports 2>/dev/null | grep -iE 'panic' | head -3; find /Library/Logs/DiagnosticReports -maxdepth 1 -newermt '$BT' -name '*panic*' 2>/dev/null | wc -l; sysctl -n kern.bootsessionuuid" > "$A/panic-ram.txt" 2>&1
   [ "$(tail -1 "$A/panic-ram.txt")" = "$(sed -n 2p "$A/ident-ram.txt")" ] && [ "$(tail -2 "$A/panic-ram.txt" | head -1 | tr -d ' ')" = 0 ] && res PASS no-panic "same boot session at the end of the checks, no panic report since $BT" || res FAIL no-panic "$(tr '\n' ' ' < "$A/panic-ram.txt" | cut -c1-200)"
   if [ "${PROOF78_REGRESS:-1}" = 1 ]; then
-    (cd "$RELEASE_WT" && PAD_INSTALL_SUDO_SECRET=$SECRET timeout 900 python3 tooling/regress/run-regress.py pad1 --checks "$BASE_KIT/inst-s36p$BASE_STEP/checks.tsv" --quick --out "$A/regress-ram" > "$A/regress-ram.out" 2>&1); rrc=$?
+    (cd "$RELEASE_WT" && PAD_INSTALL_SUDO_SECRET=$SECRET timeout 900 python3 tooling/regress/run-regress.py pad1 --checks "$INSTALLED_KIT/inst-s36p$INSTALLED_STEP/checks.tsv" --quick --out "$A/regress-ram" > "$A/regress-ram.out" 2>&1); rrc=$?
     res INFO regress-quick "run-regress rc=$rrc: $(tail -3 "$A/regress-ram.out" | tr '\n' ' ' | cut -c1-240) (rows FAIL on a RAM boot by design are classified in CHECKLIST.md)"
   fi
   awake ram-end
