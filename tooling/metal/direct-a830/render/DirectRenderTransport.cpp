@@ -1350,7 +1350,7 @@ void Device::retire_for_slot_locked(std::vector<PendingSubmission>& retired)
         check(NativeAdrenoAbiFenceDiscarded, "PianoA830 render fence discarded by GPU recovery");
 }
 
-uint64_t Device::flush_batch_locked(std::vector<PendingSubmission>& retired)
+uint64_t Device::flush_batch_locked(std::vector<PendingSubmission>& retired, size_t inflight_limit)
 {
     if (batch.empty())
         return 0;
@@ -1361,7 +1361,7 @@ uint64_t Device::flush_batch_locked(std::vector<PendingSubmission>& retired)
         batch.clear();
         throw std::runtime_error("PianoA830 render queue is lost");
     }
-    while (!pending.empty() && inflight_jobs(pending) >= max_inflight_batched_jobs)
+    while (!pending.empty() && inflight_jobs(pending) >= inflight_limit)
         retire_for_slot_locked(retired);
     auto entries = std::move(batch);
     batch.clear();
@@ -1621,7 +1621,7 @@ bool Device::submit_queued(std::vector<PendingSubmission>& retired)
     std::lock_guard guard(queue);
     if (lost)
         throw std::runtime_error("PianoA830 render queue is lost");
-    flush_batch_locked(retired);
+    flush_batch_locked(retired, max_inflight_submitted_point_jobs);
     for (const auto& entry : pending)
         for (const auto& access : entry.commands->chunks[entry.chunk].accesses) {
             const auto* bo = access.allocation.get();
