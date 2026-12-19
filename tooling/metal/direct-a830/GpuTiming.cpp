@@ -60,7 +60,7 @@ double mach_seconds(uint64_t ticks)
     return double(ticks * scale);
 }
 
-IOReturn sample_clock(Transport& transport, ClockSample& pair)
+static IOReturn query_clock(Transport& transport, ClockSample& pair, uint64_t& queries)
 {
     pair = {};
     if (transport.synthetic_clock()) {
@@ -72,6 +72,7 @@ IOReturn sample_clock(Transport& transport, ClockSample& pair)
     for (unsigned attempt = 0; attempt < 3; ++attempt) {
         const auto before = mach_absolute_time();
         NativeAdrenoAbiTimestamp gpu{};
+        ++queries;
         status = transport.query(NativeAdrenoMethodGetTimestamp, gpu);
         const auto after = mach_absolute_time();
         if (status == kIOReturnSuccess) {
@@ -81,6 +82,28 @@ IOReturn sample_clock(Transport& transport, ClockSample& pair)
         if (status != kIOReturnIOError && status != kIOReturnNotReady && status != kIOReturnBusy)
             break;
     }
+    return status;
+}
+
+IOReturn sample_clock(Transport& transport, ClockSample& pair)
+{
+    uint64_t queries = 0;
+    return query_clock(transport, pair, queries);
+}
+
+IOReturn ClockCorrelation::get(Transport& transport, uint64_t continuous_now, ClockSample& pair)
+{
+    if (pair_.mach && continuous_now >= sampled_at_ &&
+        mach_seconds(continuous_now - sampled_at_) < max_age_seconds) {
+        ++stats_.hits;
+        pair = pair_;
+        return kIOReturnSuccess;
+    }
+
+    ++stats_.refreshes;
+    sampled_at_ = continuous_now;
+    const auto status = query_clock(transport, pair_, stats_.queries);
+    pair = pair_;
     return status;
 }
 

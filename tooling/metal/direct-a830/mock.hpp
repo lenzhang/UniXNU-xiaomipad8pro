@@ -205,6 +205,7 @@ struct MockPm4Stats {
     uint64_t unretained_slabs = 0;
     uint64_t ibs = 0, dwords = 0, clean = 0, invalidate = 0, cche = 0;
     uint64_t idle = 0, me = 0, flush = 0, timestamps = 0, counter_reads = 0;
+    uint64_t timestamp_queries = 0;
 };
 
 // The caller owns the counters for the lifetime of the transport.

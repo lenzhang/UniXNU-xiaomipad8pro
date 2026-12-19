@@ -268,6 +268,24 @@ static void clock_correlation()
     CHECK(timing::sample_clock(*failed, sampled) == kIOReturnIOError && !sampled.mach && !sampled.gpu);
     CHECK(timing::sample_clock(*make_mock(), sampled) == kIOReturnSuccess && sampled.mach && sampled.gpu);
 
+    // The transport reports real query calls, independent of the cache's
+    // accounting. Exercise a warm burst, expiration, and refresh failures.
+    MockPm4Stats counts;
+    const auto io = make_counting_mock({.execute_endpoints = true, .timestamp_error = kIOReturnIOError,
+                                      .timestamp_failures = 3}, counts);
+    timing::ClockCorrelation cache;
+    constexpr uint64_t continuous_start = 1000;
+    CHECK(cache.get(*io, continuous_start, sampled) == kIOReturnIOError && !sampled.mach);
+    CHECK(cache.get(*io, continuous_start, sampled) == kIOReturnSuccess && sampled.mach);
+    const auto original = sampled;
+    for (uint64_t offset = 0; offset < 60; ++offset) {
+        CHECK(cache.get(*io, continuous_start + offset, sampled) == kIOReturnSuccess);
+        CHECK(sampled.mach == original.mach && sampled.gpu == original.gpu);
+    }
+    CHECK(counts.timestamp_queries == 4 && cache.stats().hits == 60);
+    CHECK(cache.get(*io, UINT64_MAX, sampled) == kIOReturnSuccess);
+    CHECK(counts.timestamp_queries == 5 && cache.stats().queries == 5 && cache.stats().refreshes == 3);
+
     const timing::ClockSample pair{timing::counter_frequency, 3};
     const auto origin = timing::mach_seconds(pair.mach);
     const auto before_wrap = timing::correlated_seconds(pair, timing::counter_period - 7);

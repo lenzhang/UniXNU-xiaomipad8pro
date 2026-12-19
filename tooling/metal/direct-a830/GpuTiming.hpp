@@ -21,6 +21,25 @@ struct ClockSample {
     uint64_t mach = 0, gpu = 0;
 };
 IOReturn sample_clock(Transport&, ClockSample&);
+// Owned by one device's serial command worker. Explicit Metal timestamp
+// sampling continues to use sample_clock() for a fresh pair.
+class ClockCorrelation {
+public:
+    static constexpr double max_age_seconds = 0.050;
+    struct Stats {
+        uint64_t hits = 0, refreshes = 0, queries = 0;
+    };
+
+    // Age uses continuous Mach ticks, so sleep expires the pair too.
+    IOReturn get(Transport& transport, uint64_t continuous_now, ClockSample& pair);
+    Stats stats() const noexcept { return stats_; }
+
+private:
+    ClockSample pair_{};
+    uint64_t sampled_at_ = 0;
+    Stats stats_{};
+};
+
 double correlated_seconds(ClockSample, uint64_t gpu_tick);
 
 // Always-on Metal endpoints are independent of the opt-in profiler below.
