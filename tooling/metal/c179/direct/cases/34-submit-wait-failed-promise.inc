@@ -174,6 +174,7 @@ void testSucceedingProducerStillSatisfiesWaiter(id<MTLDevice> device, id<MTLText
     [cons encodeWaitForEvent:event value:1];
     [[cons renderCommandEncoderWithDescriptor:pass] endEncoding];
     require(submitToFIFO(cons), "dm34 succeeding producer waiter rejected");
+    [cons waitUntilCompleted];   // the call returns at submission (dm-114)
     require(readStats().renders >= rendersBefore + 1 &&
             cons.status == MTLCommandBufferStatusCompleted && !cons.error &&
             event.signaledValue == 1,

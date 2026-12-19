@@ -49,7 +49,7 @@ static void dm39(id<MTLDevice> device, char** argv)
     @autoreleasepool {
         auto cb = [queue commandBuffer];
         encodeIndexedPass(cb, 0, idx16, 0);
-        require(submitToFIFO(cb) && cb.status == MTLCommandBufferStatusCompleted, "dm39 warmup failed");
+        require(submitToFIFO(cb) && ([cb waitUntilCompleted], cb.status == MTLCommandBufferStatusCompleted), "dm39 warmup failed");
     }
 
     // 2. Drag-flush-shaped multi-pass command buffer: 24 consecutive render
@@ -62,6 +62,7 @@ static void dm39(id<MTLDevice> device, char** argv)
         for (unsigned i = 0; i < kPasses; ++i)
             encodeIndexedPass(cb, i, idx16, (i % 8u) * 3u * sizeof(uint16_t));
         require(submitToFIFO(cb), "dm39 multi-pass commitAndWaitUntilSubmitted rejected");
+        [cb waitUntilCompleted];   // the call returns at submission (dm-114), the passes retire after it
         require(cb.status == MTLCommandBufferStatusCompleted, "dm39 multi-pass command buffer failed");
     }
     const auto after1 = readStats();
@@ -75,7 +76,7 @@ static void dm39(id<MTLDevice> device, char** argv)
            deltaRenders1, deltaRetired1, deltaJobs1, deltaWaits1, after1.batchedJobs - before1.batchedJobs,
            after1.peakInFlight, after1.busy - before1.busy);
     require(deltaRenders1 == kPasses && deltaRetired1 == kPasses && after1.passes - before1.passes == kPasses,
-            "dm39 commitAndWaitUntilSubmitted must retire all 24 render passes before return");
+            "dm39 the 24 render passes must all retire by completion");
     require(deltaJobs1 >= 1 && deltaJobs1 < kPasses && after1.batchedJobs > before1.batchedJobs,
             "dm39 consecutive SYSMEM passes must share kernel jobs instead of one job per pass");
 
@@ -101,7 +102,7 @@ static void dm39(id<MTLDevice> device, char** argv)
         auto cb = [queue commandBuffer];
         for (unsigned i = 0; i < kPasses; ++i)
             encodeIndexedPass(cb, i + kPasses, idx16, (i % 8u) * 3u * sizeof(uint16_t));
-        require(submitToFIFO(cb) && cb.status == MTLCommandBufferStatusCompleted,
+        require(submitToFIFO(cb) && ([cb waitUntilCompleted], cb.status == MTLCommandBufferStatusCompleted),
                 "dm39 steady-state multi-pass command buffer failed");
     }
     const auto after2 = readStats();
@@ -127,7 +128,7 @@ static void dm39(id<MTLDevice> device, char** argv)
         for (unsigned i = 0; i < 4; ++i)
             encodeIndexedPass(cb, i + 3, stagedIdx16, 0);
         [cb encodeSignalEvent:event value:1];
-        require(submitToFIFO(cb) && cb.status == MTLCommandBufferStatusCompleted,
+        require(submitToFIFO(cb) && ([cb waitUntilCompleted], cb.status == MTLCommandBufferStatusCompleted),
                 "dm39 interleaved render/blit/event command buffer failed");
         require(event.signaledValue == 1, "dm39 shared event did not signal after pipelined renders");
     }
@@ -153,7 +154,7 @@ static void dm39(id<MTLDevice> device, char** argv)
         auto cb = [queue commandBuffer];
         for (unsigned i = 0; i < 8; ++i)
             encodeIndexedPass(cb, i, idx16, (i % 4u) * 3u * sizeof(uint16_t));
-        require(submitToFIFO(cb) && cb.status == MTLCommandBufferStatusCompleted,
+        require(submitToFIFO(cb) && ([cb waitUntilCompleted], cb.status == MTLCommandBufferStatusCompleted),
                 "dm39 post-error recovery command buffer failed");
     }
     const auto afterRecover = readStats();

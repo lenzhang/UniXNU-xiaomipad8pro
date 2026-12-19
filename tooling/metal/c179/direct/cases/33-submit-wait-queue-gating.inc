@@ -182,7 +182,10 @@ struct AsyncSubmitWait {
         require(finished, context);
         require(accepted.load(std::memory_order_acquire) &&
                 rendersAtReturn.load(std::memory_order_acquire) >= expectedRenders &&
-                statusAtReturn.load(std::memory_order_acquire) == MTLCommandBufferStatusCompleted,
+                // Returns at submission (dm-114): the render count above is the evidence; the status may still
+                // be Committed (a joined follower, or Scheduled deferred for a surface write) but is never an error.
+                statusAtReturn.load(std::memory_order_acquire) >= MTLCommandBufferStatusCommitted &&
+                statusAtReturn.load(std::memory_order_acquire) != MTLCommandBufferStatusError,
                 context);
     }
 };
@@ -293,6 +296,8 @@ void testOutOfOrderEnqueueCommit(id<MTLDevice> device, id<MTLTexture> target)
     waitB3.joinAndCheck(rendersBeforeB3 + 1, "dm33 b3 did not wait for the joined b2 and b3 render submission");
     [b0 waitUntilCompleted];
     [b1 waitUntilCompleted];
+    [b2 waitUntilCompleted];
+    [b3 waitUntilCompleted];
     require(b0.status == MTLCommandBufferStatusCompleted && b1.status == MTLCommandBufferStatusCompleted &&
             b2.status == MTLCommandBufferStatusCompleted && b3.status == MTLCommandBufferStatusCompleted,
             "dm33 out-of-order sequence did not complete cleanly");
@@ -390,6 +395,8 @@ void testTransientCrossProcessEvent(id<MTLDevice> device, id<MTLTexture> target)
     [b1 waitUntilCompleted];
     [b2 waitUntilCompleted];
     [bMid waitUntilCompleted];
+    [b3 waitUntilCompleted];
+    [b4 waitUntilCompleted];
     require(b1.status == MTLCommandBufferStatusCompleted && b2.status == MTLCommandBufferStatusCompleted &&
             bMid.status == MTLCommandBufferStatusCompleted && b3.status == MTLCommandBufferStatusCompleted &&
             b4.status == MTLCommandBufferStatusCompleted,

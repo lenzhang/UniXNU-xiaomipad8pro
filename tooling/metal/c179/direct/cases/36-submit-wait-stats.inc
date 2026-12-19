@@ -65,6 +65,7 @@ static void dm36(id<MTLDevice> device, char** argv)
     for (int i = 0; i < 2; ++i) {
         id<MTLCommandBuffer> fast = [q commandBuffer];
         require(submitToFIFO(fast), "dm36 fast submit rejected");
+        [fast waitUntilCompleted];   // the call returns at submission (dm-114)
         require(fast.status == MTLCommandBufferStatusCompleted, "dm36 fast buffer did not complete");
     }
     dispatch_semaphore_t entered = dispatch_semaphore_create(0);
@@ -73,6 +74,7 @@ static void dm36(id<MTLDevice> device, char** argv)
             "dm36 worker pause did not enter");
     id<MTLCommandBuffer> slow = [q commandBuffer];
     require(submitToFIFO(slow), "dm36 slow submit rejected");
+    [slow waitUntilCompleted];
     require(slow.status == MTLCommandBufferStatusCompleted, "dm36 slow buffer did not complete");
 
     puts("dm-36: exercised 3 synchronous commitAndWaitUntilSubmitted waits (plus 2 skipped waits)");
