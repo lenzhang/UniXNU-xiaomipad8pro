@@ -997,6 +997,11 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
             }
             if (batch.empty())
                 batch_wire = {};
+            // Room for the entry before its IBs join the wire: a failed growth
+            // after the merge left IBs in batch_wire without their Commands
+            // (Step 79 review P1). One allocation per batch; the push is nothrow.
+            if (batch.capacity() == batch.size())
+                batch.reserve(std::max(batch_chunks_max, batch.size() + 1));
             if (!merge_wire(batch_wire, chunk.wire))
                 throw std::logic_error("render chunk does not fit an empty submission");
             chunk.submitted = false;
