@@ -1898,9 +1898,10 @@ IOReturn PianoThermal::callPlatformFunction(const OSSymbol *functionName, bool w
     return adc::hookBoardTemps(param1) ? kIOReturnSuccess : kIOReturnBadArgument;
   if (functionName && functionName->isEqualTo("piano-thermal-gpu-temps"))
     return adc::hookGpuTemps(param1) ? kIOReturnSuccess : kIOReturnBadArgument;
-  // gpu-votes-follow: param1 = uint32_t *, the busiest CPU cluster's MHz now; NotReady before the perf domains run. Lock-free.
+  // GPU host DDR fallback uses the CPU clock only until the load-driven CPU ICC worker is ready.
   if (functionName && functionName->isEqualTo("piano-thermal-cpu-mhz")) {
     if (!param1) return kIOReturnBadArgument;
+    if (param2) *static_cast<bool *>(param2) = cpuBus::status().ready != 0;
     const uint32_t mhz = cpuMhzNow();
     if (!mhz) return kIOReturnNotReady;
     *static_cast<uint32_t *>(param1) = mhz;

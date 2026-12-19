@@ -143,110 +143,6 @@ static void testFollowHeld()
     CHECK(!r.have && r.step(300*Ms,1,Hold,nullptr) && r.held==1);
 }
 
-/* gpu-ddr-burst-hold (A830Idle.h, 2026-12-13): the top DDR level from the GPU's own burst, whatever the CPU clock. The schedutil=1
- * case on silicon (the CPU threads blocked on GPU fences at 1785 MHz, under the 2400 MHz CPU step): a GPU burst at 1100 MHz holds level
- * 11 (18.6 GB/s, reason gpu) through the DCVS's level drops and 1..50 ms gaps between submissions; quiet past the active window
- * (410 ms; machdep.piano_gpu_ac_idle_hold_ms when longer) the need is the display's floor again (level 5), and the follow's own 250 ms
- * hold then lowers the vote. A GPU working under 900 MHz (the Aerial's 832 MHz) never holds the top; a burst 410 ms old does not
- * either while later work runs slower. */
-static unsigned gBurstLooks;
-static void testFollowBurst()
-{
-    constexpr uint64_t Ms=1000000;
-    const Sm8750GpuLevel *l=Sm8750DtGpuBin2Levels,*l1=Sm8750DtGpuBin1Levels;
-    CHECK(l[13].khz==1100000 && l[10].khz==900000 && l[9].khz==832000 && l1[10].khz==900000 && l1[10].bus_min==7);
-    CHECK(A830FollowBurstHold(0)==410 && A830FollowBurstHold(300)==410 && A830FollowBurstHold(450)==450 &&
-          A830FollowBurstHold(2000)==2000 && A830FollowBurstHold(5000)==2000);
-    /* One look as Adreno830Start's followVotes makes it: the noted level (0 asleep), the CPU at cpuMhz, the GPU's newest work. */
-    A830FollowBurst burst;
-    auto look=[&](uint64_t now,unsigned level,uint64_t activity,uint32_t cpuMhz,uint32_t holdMs=410,const Sm8750GpuLevel *table=nullptr,
-                  uint64_t *next=nullptr) {
-        const Sm8750GpuLevel *t=table?table:l;
-        const bool high=level && t[level-1].khz>=A830FollowBurstKhz;
-        const bool on=burst.step(now,high,activity,A830FollowBurstHold(holdMs),next);
-        ++gBurstLooks;
-        return A830FollowNeedOf(uint8_t(level),level?t[level-1].vlvl:0u,level?t[level-1].bus_min:uint8_t(0),5,11,0x140,cpuMhz,2400,on);
-    };
-    /* Before the change (no burst input) the schedutil-dropped CPU and the DCVS's floor level gave the display's floor */
-    CHECK(A830FollowNeedOf(1,l[0].vlvl,l[0].bus_min,5,11,0x140,1785,2400).ddrLevel==5);
-    CHECK(A830FollowNeedOf(1,l[0].vlvl,l[0].bus_min,5,11,0x140,1785,2400,true).ddrLevel==11);
-    const uint64_t t=10000*Ms;
-    /* the burst: 1100 MHz in flight, the CPU at 1785 MHz */
-    A830FollowNeed n=look(t,14,t,1785);
-    CHECK(n.ddrLevel==11 && n.reason==A830FollowGpu && n.railsTop);
-    /* a 30 ms gap: nothing in flight (the newest submission at t+5), the DCVS reports its floor (160 MHz): still the top */
-    n=look(t+35*Ms,1,t+5*Ms,1785);
-    CHECK(n.ddrLevel==11 && n.reason==A830FollowGpu && !n.railsTop);
-    /* the next submission at t+40 runs at 734 MHz for a while (the DCVS stepped down): the top while the 1100 MHz look is in the window */
-    n=look(t+60*Ms,9,t+60*Ms,2246);
-    CHECK(n.ddrLevel==11 && n.reason==A830FollowGpu);
-    /* back at 1100 MHz: the window starts over from here */
-    CHECK(look(t+100*Ms,14,t+100*Ms,1785).ddrLevel==11);
-    /* quiet from t+100 (the CPU at 1785 MHz on a long fence wait of its own): the top until 410 ms, the look named at the end */
-    uint64_t next=0;
-    n=look(t+509*Ms,1,t+100*Ms,1785,410,nullptr,&next);
-    CHECK(n.ddrLevel==11 && next==t+510*Ms);
-    next=0;
-    n=look(t+510*Ms,1,t+100*Ms,1785,410,nullptr,&next);
-    CHECK(n.ddrLevel==5 && n.reason==A830FollowDisplay && !next);
-    /* asleep afterwards: the display's floor */
-    CHECK(look(t+2000*Ms,0,t+100*Ms,1785).ddrLevel==5);
-    /* machdep.piano_gpu_ac_idle_hold_ms=450 with the AC floor: the window is 450 ms */
-    burst.reset();
-    CHECK(look(t,14,t,1785,450).ddrLevel==11 && look(t+449*Ms,1,t,1785,450).ddrLevel==11 && look(t+450*Ms,1,t,1785,450).ddrLevel==5);
-    /* the CPU step still works on its own: no burst, the CPU at its top step */
-    burst.reset();
-    n=look(t,1,t,3300);
-    CHECK(n.ddrLevel==11 && n.reason==A830FollowCpuTop);
-    /* under 900 MHz (the lock screen's Aerial at 832 MHz, 48 % busy): its bus-min (7), never the top */
-    burst.reset();
-    for(unsigned i=0;i<100;++i) {
-        n=look(t+uint64_t(i)*12*Ms,10,t+uint64_t(i)*12*Ms,1785);
-        CHECK(n.ddrLevel==7 && n.reason==A830FollowGpu);
-    }
-    /* 900 MHz on bin 1 (bus-min 7) is a burst level: the top */
-    burst.reset();
-    CHECK(look(t,11,t,1785,410,l1).ddrLevel==11);
-    /* a burst 410 ms back while the work since then runs at 525 MHz: the work goes on, the top does not */
-    burst.reset();
-    CHECK(look(t,14,t,1785).ddrLevel==11);
-    CHECK(look(t+200*Ms,6,t+200*Ms,1785).ddrLevel==11);
-    n=look(t+410*Ms,6,t+410*Ms,1785);
-    CHECK(n.ddrLevel==5 && n.reason==A830FollowDisplay);
-    /* never a submission (activity 0): no burst even at a high level (the boot's first looks) */
-    burst.reset();
-    CHECK(look(t,14,0,1785).ddrLevel==11 && !burst.step(t,true,0,410,nullptr));
-    CHECK(burst.highAt==t);
-    /* never above the boot vote S5 left */
-    burst.reset();
-    CHECK(burst.step(t,true,t,410,nullptr) && A830FollowNeedOf(1,l[0].vlvl,l[0].bus_min,5,9,0x140,1785,2400,true).ddrLevel==9);
-    /* With the follow's 250 ms hold over the DDR kBps (Adreno830Start followVotes): a GPU stream of 1100 MHz bursts with 1..50 ms
-     * gaps and a 1785 MHz CPU holds 18.6 GB/s for its whole length (no lowering), and the vote reaches the display's floor (level 5)
-     * 410 + 250 ms after its last submission. */
-    burst.reset();
-    A830FollowHeld held;
-    uint64_t at=t,lastSubmit=0;
-    unsigned lowered=0;
-    for(unsigned frame=0;frame<400;++frame) {
-        const uint64_t gap=uint64_t(1+frame%50)*Ms;
-        lastSubmit=at;
-        n=look(at,14,at,1785);                                   /* in flight at 1100 MHz */
-        lowered+=held.step(at,kDdr[n.ddrLevel],250*Ms,nullptr) && held.held!=kDdr[11];
-        at+=3*Ms;
-        n=look(at+gap,1,lastSubmit,1785);                        /* the gap: the DCVS reports its floor */
-        lowered+=held.step(at+gap,kDdr[n.ddrLevel],250*Ms,nullptr) && held.held!=kDdr[11];
-        CHECK(held.held==kDdr[11] && n.ddrLevel==11);
-        at+=gap;
-    }
-    CHECK(!lowered && kDdr[11]==18597656 && kDdr[5]==6671875);   /* the DT table here; the board's runtime level 5 is 8,218,227 */
-    uint64_t lowAt=0;
-    for(uint64_t q=at;q<=lastSubmit+1000*Ms;q+=5*Ms) {
-        n=look(q,1,lastSubmit,1785);
-        if(held.step(q,kDdr[n.ddrLevel],250*Ms,nullptr) && held.held==kDdr[5] && !lowAt)lowAt=q;
-    }
-    CHECK(lowAt>=lastSubmit+660*Ms && lowAt<lastSubmit+670*Ms);
-}
-
 #ifdef ADRENO830_MACOS
 static A830PowerState gPower;
 static A830Recovery gRecovery;
@@ -667,7 +563,6 @@ int main()
     testP1Values();
     testFollowTable();
     testFollowHeld();
-    testFollowBurst();
     testDarkPolicy();
 #ifdef ADRENO830_MACOS
     testDarkPark();
@@ -681,10 +576,10 @@ int main()
                 "the idle window and its wake, the idle tick hook, the external ceiling (one wake per change, the next tick, the lowest "
                 "level below the table, cleared by 0, before S10 in fixed mode), a failed P1 slumber or wake ends P1 for the boot; "
                 "mode 1's CX-keeping slumber switch (off = P0, S1..S9 after its quiet time, GX off/on counted, the RSC-wake restart, a "
-                "new time at once, off while asleep, a failure ends it, a boot P1 unchanged); the followed host votes: no undervote at any of the %u levels of the 6 bins, the CPU step, the hold, the GPU burst's top DDR under a schedutil CPU (%u looks), the level noted before each idle tick (%u checks)\n",gFollowRows,gBurstLooks,gChecks);
+                "new time at once, off while asleep, a failure ends it, a boot P1 unchanged); the followed host votes: no undervote at any of the %u levels of the 6 bins, the CPU step, the rail hold and the level noted before each idle tick (%u checks)\n",gFollowRows,gChecks);
 #else
     std::printf("PASS: GPU idle policy helpers: the scanout's DDR floor, the idle votes' state machine and its lines, the slumber switch's values, "
-                "the followed host votes (%u levels, the CPU step, the hold, the GPU burst's top DDR under a schedutil CPU: %u looks) (%u checks)\n",gFollowRows,gBurstLooks,gChecks);
+                "the followed host votes (%u levels, the CPU step and the rail hold) (%u checks)\n",gFollowRows,gChecks);
 #endif
     return 0;
 }

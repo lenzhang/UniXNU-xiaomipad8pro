@@ -22,7 +22,6 @@ namespace {
 constexpr uint64_t NsPerMs=1000000,NsPerS=1000000000;
 // Leave one 10 ms KGSL window beyond the 400 ms gaps seen between frames.
 constexpr uint32_t FloorIdleMs=410;
-static_assert(FloorIdleMs==A830FollowBurstHoldMs,"gpu-ddr-burst-hold's active window is this submission idle threshold");
 A830Dcvs *gDcvs;
 // Low bit is enabled; the remaining bits invalidate queued work across toggles.
 uint64_t gDeadlineBoostGeneration=1;
@@ -508,8 +507,7 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         const A830PowerPhase phase=power_->phase();
         const bool quiet=(phase==A830PowerActive || phase==A830PowerSlumber) && !power_->inFlight() && !power_->holders();
         if(ops_.noteLevel) {
-            const uint8_t voted=power_->votedLevel();
-            ops_.noteLevel(ops_.context,phase==A830PowerActive?(level_>voted?level_:voted):uint8_t(0));
+            ops_.noteLevel(ops_.context,phase==A830PowerActive?power_->votedLevel():uint8_t(0));
         }
         idleNext=ops_.idleTick(ops_.context,now,quiet,__atomic_load_n(&lastSubmitNs_,__ATOMIC_ACQUIRE));
         if(idleNext && idleNext<next)next=idleNext;

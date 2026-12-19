@@ -800,8 +800,9 @@ uint32_t gScanoutW = 3200, gScanoutH = 2136;   // the scan-out's size, for the d
 // gpu-votes-follow: the busiest CPU cluster's MHz from PianoThermal ("piano-thermal-cpu-mhz", lock-free there), for the follow's CPU
 // step. The DCVS thread calls it at most every A830FollowCpuPollMs while the follow is on; the service is looked up once (again at most
 // every 5 s while it is missing) and kept: PianoThermal never goes away.
-extern "C" uint32_t adreno830_board_cpu_mhz(void)
+extern "C" uint32_t adreno830_board_cpu_mhz(bool *icc)
 {
+  *icc = false;
   static IOService *thermal;
   static const OSSymbol *symbol;
   static uint64_t lastLookNs;
@@ -819,7 +820,7 @@ extern "C" uint32_t adreno830_board_cpu_mhz(void)
     if (!thermal) return 0;
   }
   uint32_t mhz = 0;
-  if (thermal->callPlatformFunction(symbol, false, &mhz, nullptr, nullptr, nullptr) != kIOReturnSuccess) return 0;
+  if (thermal->callPlatformFunction(symbol, false, &mhz, icc, nullptr, nullptr) != kIOReturnSuccess) return 0;
   return mhz;
 }
 
@@ -1925,8 +1926,7 @@ int sysctlGpuIdleVotesState(struct sysctl_oid *, void *, int, struct sysctl_req 
   PianoTemporary<char[512]> textStorage;
   if(!textStorage)return ENOMEM;
   auto &text=textStorage.get();
-  // gpu-votes-follow: its fields after the idle votes' (their parsers keep working); reason = the DDR choice's; gpu-ddr-burst-hold's
-  // two last (the GPU's burst carried the DDR need at the last look; burst holds since the boot)
+  // The followed GPU floor and CPU voter ownership precede the successful DDR reduction count.
   const int n = snprintf(text, sizeof text, "mode=%u mask=%u applied=%u down=%u blocked=%u downs=%u ups=%u failures=%u down_ms=%llu "
                          "cx_vlvl=%#x mx_vlvl=%#x ddr_kbps=%u follow=%u follow_cpu_mhz=%u follow_blocked=%u reason=%s "
                          "gpu_level=%u need_ddr_level=%u need_rails_top=%u cpu_mhz=%u follow_votes=%u follow_failures=%u",
@@ -1936,7 +1936,7 @@ int sysctlGpuIdleVotesState(struct sysctl_oid *, void *, int, struct sysctl_req 
                          s.followCpuSeenMhz, s.followVotes, s.followFailures);
   // a second call for the two last (one call with all of them passes the kext's 384-byte frame limit)
   const int head = n < 0 ? 0 : n >= int(sizeof text) ? int(sizeof text) - 1 : n;
-  const int tail = snprintf(text + head, sizeof text - size_t(head), " gpu_burst=%u gpu_bursts=%u", s.followBurst, s.followBursts);
+  const int tail = snprintf(text + head, sizeof text - size_t(head), " cpu_icc=%u ddr_drops=%u", s.followCpuIcc, s.followDdrDrops);
   const int all = head + (tail < 0 ? 0 : tail);
   return SYSCTL_OUT(req, text, size_t(all >= int(sizeof text) ? int(sizeof text) - 1 : all) + 1);
 }
