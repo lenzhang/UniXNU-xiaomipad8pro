@@ -38,6 +38,11 @@ BOOTTIME = 's/.*\\{ sec = ([0-9]+),.*/\\1/'
 # read-back: the maintenance session's pair rule needs boot_a known before esp-final, and a dry run knows it only from that step);
 # the wrapper has no --with-selector.
 SELECTOR_INSTALLED_STEP = 28
+# From the loader step on (compose-step36p16.py BOOT_LOGO_STEP, named by the same register script) the kit ships the loader
+# boot_a with its logo: the launcher checks the boot logo of the forward ESP against the composer's pin, binds the kit's
+# firmware volume (the loader's, not the base kit's) and says that the boot-a step changes the unit's boot_a.
+BOOT_LOGO_STEP = 53
+BOOT_LOGO_PATH = 'EFI/UniXNU/boot-logo.bin'
 MICNS = '/Library/Audio/Plug-Ins/HAL/PianoMicNS.driver'
 
 
@@ -62,6 +67,38 @@ def bind_forward_boot(body, pins, step, previous):
                         f'assert record["files"]["{MENU}"] == {menus!r}[record["pad"]]')
     return replace_once(body, rf'Step 3\.6\.{step} KC and trust over the pinned Step 3\.6\.{previous} ESP',
                         f'Step 3.6.{step} KC, trust, Path B ADT and menu over the pinned Step 3.6.{previous} ESP')
+
+
+def bind_boot_logo(body, pins, step):
+    """The CHECK_ESP block of a loader kit: the forward ESP's boot logo is the one the composer pinned for the unit, and the
+    file on the ESP is that logo. Nothing turns it off, so a kit of the loader step without a pin per unit is refused."""
+    if step < BOOT_LOGO_STEP:
+        return body
+    logos = {}
+    for pad, entry in pins['pads'].items():
+        logo = entry.get('boot_logo')
+        if (not isinstance(logo, dict) or logo.get('path') != BOOT_LOGO_PATH
+                or not re.fullmatch(r'[0-9a-f]{64}', logo.get('sha256') or '')):
+            raise AssertionError(f'{pad}: no boot logo pinned (compose pins pads.<pad>.boot_logo from the loader step on)')
+        logos[pad] = logo['sha256']
+    pinned = ', '.join(f'{pad!r}: {checksum!r}' for pad, checksum in sorted(logos.items()))
+    body = replace_once(body, r'^assert record\["kc"\]\["kernel"\]\["uuid"\] == sys\.argv\[2\]$',
+                        'assert record["kc"]["kernel"]["uuid"] == sys.argv[2]\n'
+                        f'assert record["boot_logo"]["path"] == "{BOOT_LOGO_PATH}"\n'
+                        f'assert record["boot_logo"]["sha256"] == {{{pinned}}}[record["pad"]]\n'
+                        f'assert record["files"]["{BOOT_LOGO_PATH}"] == record["boot_logo"]["sha256"]')
+    return replace_once(body, 'KC, trust, Path B ADT and menu over the pinned',
+                        'KC, trust, Path B ADT, menu and boot logo over the pinned')
+
+
+def bind_firmware_volume(body, prior, pins):
+    """The launcher's FD digest (FD_SHA, and the one its signed-image check names) follows the kit's firmware volume when that
+    is not the base kit's: the loader's, from the loader step on (compose --firmware-volume)."""
+    old, new = prior.get('fd_sha256'), pins.get('fd_sha256')
+    if new in (None, old):
+        return body
+    assert re.fullmatch(r'[0-9a-f]{64}', new) and old and old in body, 'the launcher has no FD digest'
+    return body.replace(old, new).replace(old[:8], new[:8])
 
 
 def bind_stage_pins(wrapper, live_sum, expected_sum, alternate_stage=None):
@@ -170,9 +207,15 @@ case $PAD in {"|".join(pads)}) ;; *) echo "Step 3.6.{step} is a kit for {" and "
         return body   # a unit that never took a selector (pad2 on Step 3.6.26): boot_a keeps its inherited signed image
     if step >= SELECTOR_INSTALLED_STEP:
         assert set(selectors) == set(pads) and all(s.get('installed') for s in selectors.values()), 'no installed selector'
+        if step < BOOT_LOGO_STEP:
+            note = ('# The unit runs its registered selector (written by Step 3.6.27 --with-selector): every boot_a check reads it, '
+                    'and the\n# install\'s boot-a step writes back the same bytes.')
+        else:
+            note = ('# The unit\'s boot_a is the loader this kit registers (the forward and the rollback boot_a): every boot_a check '
+                    'reads it.\n# The install\'s boot-a step writes it over the image the unit runs, once the maintenance session has '
+                    'backed that\n# up; the kit\'s rollback action returns to it (the session\'s `rollback boot-a`).')
         body = replace_once(body, '^' + re.escape(boot) + '$', boot + f'''
-# The unit runs its registered selector (written by Step 3.6.27 --with-selector): every boot_a check reads it, and the
-# install's boot-a step writes back the same bytes.
+{note}
 case $PAD in{rows}
 esac''')
         return body
@@ -264,6 +307,7 @@ def main():
     freeze = subprocess.check_output(['git', '-C', REPO, 'rev-parse', 'HEAD'], text=True).strip()
     (kit / 'FREEZE').write_text(freeze + '\n')
     body = rename((old_kit / f'install-{old_release}.sh').read_text(), previous, step)
+    body = bind_firmware_volume(body, prior, pins)
     body = replace_once(body, r'^FREEZE=[0-9a-f]{40}$', f'FREEZE={freeze}')
     for name in ('archive_sha256', 'apply_sha256', 'trust_sha256', 'stage_sums_sha256', 'kc_sha256'):
         body = body.replace(prior[name], pins[name]).replace(prior[name][:8], pins[name][:8])
@@ -302,6 +346,7 @@ def main():
         body = body.replace('== [root + ".trustcache"]', '== [root, root + ".trustcache"]')
     if step >= FORWARD_BOOT_STEP:
         body = bind_forward_boot(body, pins, step, previous)
+    body = bind_boot_logo(body, pins, step)
     checks = pins["checks_sha256"]
     body = re.sub(r'tooling/regress/run-regress\.py "\$PAD"(?! --checks)',
                   'tooling/regress/run-regress.py "$PAD" --checks "$I/checks.tsv"', body)

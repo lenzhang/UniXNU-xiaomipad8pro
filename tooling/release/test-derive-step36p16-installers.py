@@ -555,5 +555,101 @@ echo "== $(date '+%F %T %Z') PAD1 STEP 3.6.27 DISK INSTALL + VERIFY PASS: $RUN_D
                         wrapper.index('DISK INSTALL + VERIFY PASS'))
 
 
+class BootLogoBinding(unittest.TestCase):
+    """From the loader step on the launcher checks the forward ESP's boot logo against the composer's pin of its unit, takes
+    the kit's firmware volume, and its boot-a step says that it changes the unit's boot_a."""
+
+    STEP = GENERATOR.get('BOOT_LOGO_STEP', 0)
+    PATH = GENERATOR.get('BOOT_LOGO_PATH', 'EFI/UniXNU/boot-logo.bin')
+    LOGOS = {'pad1': 'e' * 64, 'pad2': 'f' * 64}
+
+    def pins(self, pads=('pad1', 'pad2')):
+        return {'pads': {pad: {'menu_sha256': NEW_MENUS[pad],
+                              'boot_logo': {'path': self.PATH, 'sha256': self.LOGOS[pad]},
+                              'selector_v2': dict(UnitScope.SELECTOR, installed=True)} for pad in pads}}
+
+    def forward(self, pins):
+        return GENERATOR['bind_forward_boot'](CHECK_FIXTURE, pins, 26, 15)
+
+    def bound(self, step=None, pins=None):
+        pins = pins or self.pins()
+        return GENERATOR['bind_boot_logo'](self.forward(pins), pins, self.STEP if step is None else step)
+
+    def run_check(self, code, record):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'esp.json'
+            path.write_text(json.dumps(record))
+            return subprocess.run([sys.executable, '-I', '-c', code, str(path), UUID], capture_output=True).returncode
+
+    def logo_record(self, pad, logo=None, file_logo=None):
+        record = esp_record(pad, NEW_MENUS[pad])
+        record['boot_logo'] = {'path': self.PATH, 'sha256': logo or self.LOGOS[pad]}
+        record['files'][self.PATH] = file_logo or logo or self.LOGOS[pad]
+        return record
+
+    def test_the_block(self):
+        self.assertGreaterEqual(self.STEP, GENERATOR['SELECTOR_INSTALLED_STEP'])
+        body = self.bound()
+        self.assertIn('"ESP delta" "Step 3.6.26 KC, trust, Path B ADT, menu and boot logo over the pinned Step 3.6.15 ESP"', body)
+        code = check_esp(body)
+        self.assertIn('assert record["boot_logo"]["path"] == "EFI/UniXNU/boot-logo.bin"', code)
+        self.assertIn('assert record["files"]["EFI/UniXNU/boot-logo.bin"] == record["boot_logo"]["sha256"]', code)
+        self.assertIn("assert record[\"boot_logo\"][\"sha256\"] == {'pad1': '" + self.LOGOS['pad1'] + "', 'pad2': '"
+                      + self.LOGOS['pad2'] + "'}[record[\"pad\"]]", code)
+        for pad in ('pad1', 'pad2'):
+            with self.subTest(pad=pad):
+                self.assertEqual(self.run_check(code, self.logo_record(pad)), 0, code)
+                other = self.LOGOS['pad2' if pad == 'pad1' else 'pad1']
+                # The other unit's logo, a file that is not the pinned logo, a record without the logo: refused.
+                self.assertNotEqual(self.run_check(code, self.logo_record(pad, logo=other)), 0)
+                self.assertNotEqual(self.run_check(code, self.logo_record(pad, file_logo=other)), 0)
+                self.assertNotEqual(self.run_check(code, esp_record(pad, NEW_MENUS[pad])), 0)
+        # The Step 3.6.26 block itself takes a loader kit's record (it does not look): the two releases' checks differ.
+        self.assertEqual(self.run_check(check_esp(self.forward(self.pins())), self.logo_record('pad1')), 0)
+
+    def test_before_the_loader_step_nothing_changes(self):
+        pins = self.pins()
+        self.assertEqual(GENERATOR['bind_boot_logo'](self.forward(pins), pins, self.STEP - 1), self.forward(pins))
+        self.assertEqual(GENERATOR['bind_boot_logo'](CHECK_FIXTURE, {'pads': {'pad1': {}}}, self.STEP - 1), CHECK_FIXTURE)
+
+    def test_a_kit_without_a_pinned_logo_per_unit_is_refused(self):
+        for pins in ({'pads': {'pad1': {'menu_sha256': NEW_MENUS['pad1']}}},
+                     {'pads': {'pad1': {'menu_sha256': NEW_MENUS['pad1'],
+                                        'boot_logo': {'path': 'EFI/UniXNU/other.bin', 'sha256': self.LOGOS['pad1']}}}},
+                     {'pads': {'pad1': {'menu_sha256': NEW_MENUS['pad1'],
+                                        'boot_logo': {'path': self.PATH, 'sha256': 'short'}}}}):
+            with self.subTest(pins=pins):
+                with self.assertRaisesRegex(AssertionError, 'no boot logo pinned'):
+                    GENERATOR['bind_boot_logo'](self.forward(pins), pins, self.STEP)
+
+    def test_a_template_without_the_anchors_is_refused(self):
+        for anchor in ('assert record["kc"]["kernel"]["uuid"]', 'KC, trust, Path B ADT and menu over the pinned'):
+            with self.subTest(anchor=anchor), self.assertRaises(AssertionError):
+                GENERATOR['bind_boot_logo'](self.forward(self.pins()).replace(anchor, 'gone'), self.pins(), self.STEP)
+
+    def test_the_boot_a_step_says_it_changes_the_boot_a(self):
+        pins = {'pads': {'pad1': {'selector_v2': dict(UnitScope.SELECTOR, installed=True)}}}
+        same = GENERATOR['bind_unit_scope'](UnitScope.LAUNCHER, pins, 28)
+        loader = GENERATOR['bind_unit_scope'](UnitScope.LAUNCHER, pins, self.STEP)
+        self.assertIn("writes back the same bytes", same)
+        self.assertIn("is the loader this kit registers", loader)
+        self.assertIn("the session's `rollback boot-a`", loader)
+        self.assertNotIn('writes back the same bytes', loader)
+        self.assertEqual(loader.count('BOOT=cand-signed.img'), same.count('BOOT=cand-signed.img'))
+
+    def test_the_firmware_volume_digest_follows_the_kit(self):
+        base, loader = 'a' * 64, 'b' * 64
+        launcher = f'FD=$I/fd/fd-s36p15.fd; FD_SHA={base}\n  item OK "signed image registered" "fd {base[:8]}"\n'
+        bound = GENERATOR['bind_firmware_volume'](launcher, {'fd_sha256': base}, {'fd_sha256': loader})
+        self.assertEqual(bound, f'FD=$I/fd/fd-s36p15.fd; FD_SHA={loader}\n  item OK "signed image registered" "fd {loader[:8]}"\n')
+        self.assertEqual(GENERATOR['bind_firmware_volume'](launcher, {'fd_sha256': base}, {'fd_sha256': base}), launcher)
+        # A base kit whose pins name no FD, a launcher without its digest, a malformed digest: refused, never left stale.
+        for prior, pins, body in (({}, {'fd_sha256': loader}, launcher),
+                                  ({'fd_sha256': base}, {'fd_sha256': loader}, 'no digest here'),
+                                  ({'fd_sha256': base}, {'fd_sha256': 'short'}, launcher)):
+            with self.subTest(prior=prior, pins=pins, body=body), self.assertRaises(AssertionError):
+                GENERATOR['bind_firmware_volume'](body, prior, pins)
+
+
 if __name__ == '__main__':
     unittest.main()
