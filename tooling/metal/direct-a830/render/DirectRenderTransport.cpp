@@ -1109,6 +1109,15 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
                     line += " chunks=" + std::to_string(bm.blit_chunks);
                     line += " ib_dwords=" + std::to_string(bm.blit_ib_dwords);
                 }
+                // The access record as the kext receives it: entries named, then the
+                // accesses the chunk has. Equal while every access fits; a lone draw
+                // past the record names its writes and the reads that fit.
+                if (chunk->wire.manifest_flags) {
+                    line += " manifest=" + std::to_string(chunk->wire.access_count) + "/" +
+                            std::to_string(chunk->accesses.size());
+                    if (!(chunk->wire.manifest_flags & NativeAdrenoManifestFlagComplete))
+                        line += " manifest_complete=0";
+                }
                 line += " at_start_us=" + std::to_string(at_start_us) +
                         " at_end_us=" + std::to_string(at_end_us);
                 if (!ok)

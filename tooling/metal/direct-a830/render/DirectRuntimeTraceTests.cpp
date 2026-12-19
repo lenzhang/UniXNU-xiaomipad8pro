@@ -1539,17 +1539,17 @@ void brsp_live_ablation(std::span<const uint8_t> library)
                    l.find(" mode=blit size=2000x16 draws=0 pipelines=none ") != std::string::npos &&
                    l.find(" path=linear-repack:copy2d ops=1 bytes=32000 ") != std::string::npos &&
                    l.find(blit_addrs) != std::string::npos &&
-                   l.find(" pitch=2000/2048 chunks=1 ib_dwords=109 ") != std::string::npos &&
+                   l.find(" pitch=2000/2048 chunks=1 ib_dwords=109 manifest=4/4 ") != std::string::npos &&
                    l.find(" at_start_us=900000000 at_end_us=900000350") != std::string::npos;
-        }), "blit submit line carries size, path, ops, bytes, src/dst, pitch, chunks, ib_dwords, and monotonic at_us");
+        }), "blit submit line carries size, path, ops, bytes, src/dst, pitch, chunks, ib_dwords, the access record, and monotonic at_us");
         require(std::ranges::any_of(lines, [](const std::string& l) {
             return l.starts_with("submit id=2 ") &&
                    l.find(" dur_us=350 ") != std::string::npos &&
                    l.find(" pass=1 chunk=0 mode=sysmem size=64x32 draws=3 ") != std::string::npos &&
                    l.find(" pipelines=quad_vs/textured_fs,quad_vs/fbf_textured_fs,quad_vs/textured_fs") != std::string::npos &&
-                   l.find(" ablate=E") != std::string::npos &&
+                   l.find(" ablate=E manifest=8/8 ") != std::string::npos &&
                    l.find(" at_start_us=900000700 at_end_us=900001050") != std::string::npos;
-        }), "render submit line carries id, wall duration, pass/mode/size/draws, pipelines, ablate, and monotonic at_us");
+        }), "render submit line carries id, wall duration, pass/mode/size/draws, pipelines, ablate, the access record, and monotonic at_us");
         f.engine.trace().set_wall_clock(nullptr);
         f.engine.trace().set_uptime_clock(nullptr);
         f.engine.trace().set_output_path(out);

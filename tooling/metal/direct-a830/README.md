@@ -601,6 +601,10 @@ stream past an indirect buffer's 20-bit size (`one draw exceeds the PianoA830
 render IB capacity`), or more buffer objects than the 128 slots of the submit's
 buffer list (`too many BOs in one render submission`).
 
+With `submits=1` armed, each `submit` line of the runtime trace carries
+`manifest=<entries>/<accesses>` for that record, and `manifest_complete=0` when
+a write did not fit.
+
 ### Dispatch footprints and grid specialization
 
 For each analyzed buffer slot, the compiler records a byte interval
