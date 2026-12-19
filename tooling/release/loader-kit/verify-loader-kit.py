@@ -75,8 +75,12 @@ def verify(kit, pads, avbtool, repo, keys=None, launcher_checks=True):
         check(recovery.get('boot_a') == signed.get('image') and recovery.get('sha256') == signed.get('sha256'),
               f'{pad}: the recovery pair keeps this loader over the predecessor\'s ESP (the loader is the unit\'s boot_a both ways)')
         previous = entry.get('selector_v2', {}).get('previous') or {}
-        check(previous.get('sha256') and previous.get('sha256') != signed.get('sha256'),
-              f'{pad}: the boot_a the unit ran before ({str(previous.get("sha256"))[:8]}) is recorded as the deeper rollback and differs from the loader')
+        # The loader step records the boot_a the unit ran before it as the deeper rollback. A later package step over an installed
+        # loader step keeps that loader as boot_a: there the boot_a it ran before IS the loader (boot_a unchanged both ways).
+        same = previous.get('sha256') == signed.get('sha256')
+        check(bool(previous.get('sha256')),
+              f'{pad}: the boot_a the unit ran before ({str(previous.get("sha256"))[:8]}) is recorded'
+              + (' and is this loader (boot_a unchanged by this step)' if same else ' as the deeper rollback and differs from the loader'))
         # The unit's own public key: compose pins the name and SHA-256 of the --selector-key it verified with (the file is not
         # cloned into the kit), so --key PAD=PEM supplies it here, checked against the pin; no pin: the kit's own key.
         pinned = entry.get('selector_v2', {}).get('key')
