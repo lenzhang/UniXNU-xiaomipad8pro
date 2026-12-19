@@ -65,31 +65,31 @@ static void dm39(id<MTLDevice> device, char** argv)
         require(cb.status == MTLCommandBufferStatusCompleted, "dm39 multi-pass command buffer failed");
     }
     const auto after1 = readStats();
-    // Kernel jobs, not passes: consecutive self-contained SYSMEM passes share one job (up to
-    // Device::batch_chunks_max = 16), so 24 passes are a few jobs; every pass still runs.
+    // renders/retired count passes; consecutive self-contained SYSMEM passes share one kernel job
+    // (up to Device::batch_chunks_max = 16), so the 24 passes are a few jobs (renderJobs).
     const unsigned deltaRenders1 = after1.renders - before1.renders;
     const unsigned deltaRetired1 = after1.retired - before1.retired;
     const unsigned deltaWaits1 = after1.waits - before1.waits;
-    const unsigned deltaPasses1 = after1.passes - before1.passes;
-    printf("dm-39: 24-pass flush: jobs=%u passes=%u retired=%u waits=%u batched_jobs=%u peak_in_flight=%u busy=%u\n",
-           deltaRenders1, deltaPasses1, deltaRetired1, deltaWaits1, after1.batchedJobs - before1.batchedJobs,
+    const unsigned deltaJobs1 = after1.renderJobs - before1.renderJobs;
+    printf("dm-39: 24-pass flush: passes=%u retired=%u jobs=%u waits=%u batched_jobs=%u peak_in_flight=%u busy=%u\n",
+           deltaRenders1, deltaRetired1, deltaJobs1, deltaWaits1, after1.batchedJobs - before1.batchedJobs,
            after1.peakInFlight, after1.busy - before1.busy);
-    require(deltaPasses1 == kPasses && deltaRenders1 >= 1 && deltaRetired1 == deltaRenders1,
-            "dm39 commitAndWaitUntilSubmitted must run and retire all 24 render passes before return");
-    require(deltaRenders1 < kPasses && after1.batchedJobs > before1.batchedJobs,
+    require(deltaRenders1 == kPasses && deltaRetired1 == kPasses && after1.passes - before1.passes == kPasses,
+            "dm39 commitAndWaitUntilSubmitted must retire all 24 render passes before return");
+    require(deltaJobs1 >= 1 && deltaJobs1 < kPasses && after1.batchedJobs > before1.batchedJobs,
             "dm39 consecutive SYSMEM passes must share kernel jobs instead of one job per pass");
 
     if (singleSlot) {
         require(after1.peakInFlight == 1,
                 "dm39 single_slot mode must cap in-flight render passes to 1");
-        require(after1.busy >= before1.busy + deltaRenders1 - 1,
+        require(after1.busy >= before1.busy + deltaJobs1 - 1,
                 "dm39 single_slot mode must observe Busy fallback and drain oldest pending job");
     } else {
-        require(after1.peakInFlight >= std::min(deltaRenders1, 2u),
+        require(after1.peakInFlight >= std::min(deltaJobs1, 2u),
                 "dm39 consecutive render jobs serialized at depth 1 instead of pipelining");
         require(after1.busy == before1.busy,
                 "dm39 depth-4 render pipeline caused unexpected Busy retries");
-        require(deltaWaits1 == deltaRenders1,
+        require(deltaWaits1 == deltaJobs1,
                 "dm39 every job must have an exact fence-outcome observation after the tail wait");
     }
 
@@ -105,8 +105,7 @@ static void dm39(id<MTLDevice> device, char** argv)
                 "dm39 steady-state multi-pass command buffer failed");
     }
     const auto after2 = readStats();
-    require(after2.passes - before2.passes == kPasses && after2.renders - before2.renders >= 1 &&
-                after2.retired - before2.retired == after2.renders - before2.renders,
+    require(after2.renders - before2.renders == kPasses && after2.retired - before2.retired == kPasses,
             "dm39 steady-state passes did not all retire");
     require(after2.boMaps == before2.boMaps,
             "dm39 steady-state pipelined render passes allocated new BOs instead of reusing pools");
@@ -158,11 +157,11 @@ static void dm39(id<MTLDevice> device, char** argv)
                 "dm39 post-error recovery command buffer failed");
     }
     const auto afterRecover = readStats();
-    require(afterRecover.passes - beforeRecover.passes == 8 && afterRecover.renders - beforeRecover.renders >= 1 &&
-                afterRecover.retired - beforeRecover.retired == afterRecover.renders - beforeRecover.renders,
+    require(afterRecover.renders - beforeRecover.renders == 8 &&
+            afterRecover.retired - beforeRecover.retired == 8,
             "dm39 post-error recovery did not retire all 8 passes");
 
-    printf("dm-39: render pipeline OK (mode=%s jobs=%u waits=%u peak_in_flight=%u steady_maps=%u busy=%u)\n",
+    printf("dm-39: render pipeline OK (mode=%s passes=%u waits=%u peak_in_flight=%u steady_maps=%u busy=%u)\n",
            singleSlot ? "single_slot" : "native", deltaRenders1, deltaWaits1,
            after1.peakInFlight, after2.boMaps - before2.boMaps, after1.busy - before1.busy);
 }

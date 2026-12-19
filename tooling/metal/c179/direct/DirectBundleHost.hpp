@@ -26,9 +26,10 @@ struct DirectHostStats {
     uint32_t pixel = 0;
     uint64_t order = 0; // Four-bit operation IDs, appended at fence retirement.
     unsigned peakInFlight = 0;
-    // Primary IBs the mock GPU ran (one per pass, whether the pass had a job of its own or
-    // shared a batched job) and the jobs that ran more than one pass (renders count jobs).
-    unsigned passes = 0, batchedJobs = 0;
+    // renders and retired count render passes; renderJobs counts the kernel jobs that ran them
+    // (Device::execute batches consecutive self-contained SYSMEM passes into one job). passes:
+    // primary IBs the mock GPU ran; batchedJobs: jobs that ran more than one.
+    unsigned renderJobs = 0, passes = 0, batchedJobs = 0;
     uint32_t fragmentDescriptor[7]{};
 };
 
