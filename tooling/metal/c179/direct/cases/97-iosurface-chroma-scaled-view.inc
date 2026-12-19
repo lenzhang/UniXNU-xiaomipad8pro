@@ -102,6 +102,73 @@ void acceptedShape(id<MTLDevice> device)
     CFRelease(surface);
 }
 
+// The view as a compute store target, which is what the decoder asks of it:
+// the dispatch binds one image of the view's extent on the plane's rows, and
+// the stores land on the chroma rows only. The host transport decodes the
+// dispatch but does not execute it; its completion hook performs the stores
+// on the bound image, as the storage write-back case does.
+void computeStore(id<MTLDevice> device)
+{
+    auto surface = picture();
+    auto* bytes = static_cast<uint8_t*>(IOSurfaceGetBaseAddress(surface));
+    std::memset(bytes, 0x5a, allocation);
+    @autoreleasepool {
+        id<MTLTexture> view = [device newTextureWithDescriptor:
+            descriptor(MTLPixelFormatRGBA8Uint, 480, 540, MTLTextureUsageShaderWrite, MTLStorageModeManaged)
+                                   iosurface:surface plane:1];
+        require(view != nil, "dm97(g) the scaled chroma view was refused");
+        NSString* source = @R"msl(
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void store(texture2d<uint, access::write> dst [[texture(0)]],
+                              uint2 p [[thread_position_in_grid]]) {
+                if (p.x < dst.get_width() && p.y < dst.get_height())
+                    dst.write(uint4(p.x, p.y, 3u, 4u), p);
+            }
+        )msl";
+        NSError* error = nil;
+        auto library = [device newLibraryWithSource:source options:nil error:&error];
+        require(library, error.localizedDescription.UTF8String ?: "dm97(g) compile the store kernel");
+        auto pipeline = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"store"] error:&error];
+        require(pipeline, error.localizedDescription.UTF8String ?: "dm97(g) create the store pipeline");
+        auto commands = [[device newCommandQueue] commandBuffer];
+        auto encoder = [commands computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        [encoder setTexture:view atIndex:0];
+        [encoder dispatchThreads:MTLSizeMake(480, 540, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [encoder endEncoding];
+        // The engine issues the full threadgroups and the partial tail as two
+        // dispatches; each binds the view alone.
+        static unsigned dispatches;
+        dispatches = 0;
+        auto observe = symbol<decltype(&piano_phase3_host_completion)>("piano_phase3_host_completion");
+        observe(+[](const detail::MockDispatch& dispatch) {
+            require(dispatch.images.size() == 1, "dm97(g) a store dispatch does not bind exactly one image");
+            const auto& image = dispatch.images.front();
+            require(image.width == 480 && image.height == 540 && image.row_bytes == 1920 &&
+                        image.bytes.size() == chromaBytes,
+                    "dm97(g) the compute image is not the chroma rows on the plane's rows");
+            std::fill(const_cast<std::byte*>(image.bytes.data()),
+                      const_cast<std::byte*>(image.bytes.data()) + chromaBytes, std::byte{0x33});
+            ++dispatches;
+        });
+        finish(commands);
+        observe(nullptr);
+        require(commands.status == MTLCommandBufferStatusCompleted && !commands.error,
+                "dm97(g) the store into the scaled chroma view did not complete");
+        require(dispatches != 0, "dm97(g) the store never reached a decoded dispatch");
+        const auto untouched = [](uint8_t b) { return b == 0x5a; };
+        require(std::all_of(bytes, bytes + chromaOffset, untouched) &&
+                    std::all_of(bytes + chromaOffset + chromaBytes, bytes + allocation, untouched),
+                "dm97(g) the store touched the bytes outside the chroma plane");
+        require(std::all_of(bytes + chromaOffset, bytes + chromaOffset + chromaBytes,
+                            [](uint8_t b) { return b == 0x33; }),
+                "dm97(g) the store did not land on the chroma rows");
+        require(IOSurfaceGetUseCount(surface) == 0, "dm97(g) the store left the IOSurface in use");
+    }
+    CFRelease(surface);
+}
+
 void run(id<MTLDevice> device)
 {
     const auto write = [](MTLPixelFormat format, unsigned w, unsigned h) {
@@ -251,6 +318,9 @@ void run(id<MTLDevice> device)
         }
         CFRelease(surface);
     }
+
+    // (g) The view as a compute store target.
+    computeStore(device);
 
     puts("dm97 chroma-plane views through a wider colour element: accepted at the scaled width, bounded by width, height and allocation");
 }
