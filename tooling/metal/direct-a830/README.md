@@ -603,7 +603,9 @@ buffer list (`too many BOs in one render submission`).
 
 With `submits=1` armed, each `submit` line of the runtime trace carries
 `manifest=<entries>/<accesses>` for that record, and `manifest_complete=0` when
-a write did not fit.
+a write did not fit. `oversize_draw_mutants.py` lists the source mutants of
+these rules and `test_oversize_draw_mutants.sh BUILD` builds the render test
+against every one of them and requires each to fail `oversize-draw`.
 
 ### Dispatch footprints and grid specialization
 
