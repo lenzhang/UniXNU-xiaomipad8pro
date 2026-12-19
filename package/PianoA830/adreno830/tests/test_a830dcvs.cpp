@@ -14,7 +14,9 @@
  * settles at the target within one level, the trend holds the ceiling while it falls, the 5 C band holds it in between,
  * 525 MHz is the floor outside the 95 C emergency (389 MHz at once, back to the floor one level per 500 ms below 90 C),
  * recovery one level per 2 s, pagani-gpu-ttarget, 607 MHz without readings and the top at once from a cool first reading,
- * one-level up steps under thermal pressure, and the hooks PaganiArmCpu reads (adreno830_thermal_state, adreno830_cpu_hint). */
+ * one-level up steps under thermal pressure, and the hooks PaganiArmCpu reads (adreno830_thermal_state, adreno830_cpu_hint).
+ * With ADRENO830_MACOS: the display-bound rule is a light floor only (2026-12-20) - a saturated benchmark's decisions are the same
+ * with the rule on and off, an Apps-grid burst is no longer held at the top clock between its bursts (testDisplayBoundBenchmark, testDisplayBoundDesktop). */
 #include "A830PowerFakes.h"
 #ifdef ADRENO830_MACOS
 #include "../../../include/PianoGpuDisplayActivity.h"
@@ -1798,6 +1800,9 @@ static void testFpRampResume()
     }
 }
 
+/* 00-fix-dvfs-desktop-heat-1219: the display-bound trace tests' checks (ADRENO830_MACOS only; the PASS line names the count). */
+static unsigned displayBoundTraceCases;
+
 #ifdef ADRENO830_MACOS
 static void testActiveIdleMin()
 {
@@ -1954,11 +1959,12 @@ static void testDisplayBound()
     CHECK(adreno830_dcvs_display_bound());
     step(30,false,10*Ms);
     CHECK(gDcvs.khz(gDcvs.level())==734000 && gDcvs.bus()==8);  // The reading before enable is ignored.
+    /* Fresh display activity no longer sends a light window to the top (2026-12-20; it was level 11 at once): the light floor holds. */
     adreno830_dcvs_display_activity(gEnv.now);
     step(30,false,250*Ms);
-    CHECK(gDcvs.level()==11);
+    CHECK(gDcvs.level()==9 && gDcvs.bus()==8);
     for(unsigned i=0;i<30;++i)step(30,false,10*Ms);
-    CHECK(gDcvs.level()==9 && gDcvs.bus()==8);  // Stale display, sustained light load.
+    CHECK(gDcvs.level()==9 && gDcvs.bus()==8);  // Sustained light load: the floor holds, stale display or not.
 
     adreno830_dcvs_display_activity(gEnv.now);
     step(29,false,10*Ms);
@@ -1984,15 +1990,142 @@ static void testDisplayBound()
     step(30,false,10*Ms);
     CHECK(gDcvs.level()==1);
 
+    /* The sustain limit stays (the design default, 734 MHz here): an 85 % window with display activity asks above it and waits there
+     * like any other window (until 2026-12-20 display activity lifted the limit: the top at once). */
+    boot(c);
+    step(0,false,10*Ms);
+    adreno830_dcvs_set_display_bound(gEnv.now);
+    const uint32_t holds=gDcvs.stats().sustainHolds;
+    for(unsigned i=0;i<12;++i) {adreno830_dcvs_display_activity(gEnv.now);step(850,true,10*Ms);}
+    CHECK(gDcvs.level()==9 && gDcvs.stats().sustainHolds>=holds+11);
+    adreno830_dcvs_set_display_bound(0);
+
     c.thermalTargetDeci=800;
     boot(c);
     temperature(760);
     for(unsigned i=0;i<40;++i)step(0,false,10*Ms);
     adreno830_dcvs_set_display_bound(gEnv.now);
     adreno830_dcvs_display_activity(gEnv.now);
+    /* Under thermal pressure the light floor still climbs one level per window (2026-12-20: without the one-level jump to the top
+     * the up rule never ran here, so the cut is no longer counted). */
     step(30,false,10*Ms);
-    CHECK(gDcvs.level()==2 && gDcvs.stats().pressureSteps==1);
+    CHECK(gDcvs.level()==2 && gDcvs.stats().pressureSteps==0);
+    for(unsigned i=0;i<5;++i)step(30,false,10*Ms);
+    CHECK(gDcvs.level()==7 && gDcvs.ceiling()==7);   // one level per window, as far as the ceiling a 76 C reading holds
+    for(unsigned i=0;i<3;++i)step(30,false,10*Ms);
+    CHECK(gDcvs.level()==7 && gDcvs.stats().pressureSteps==0);
     adreno830_dcvs_set_display_bound(0);
+}
+
+/* 00-fix-dvfs-desktop-heat-1219 (ANALYSIS-gpu-dvfs-top-1219.md): the display-bound rule keeps its light floor and no longer jumps to the
+ * top clock. Two traces through the installed governor shape (kgslConfig: pagani-gpu-governor=2's 10 ms windows, idle at 80 ms, no
+ * sustain limit, ACD on), the rule on and a compositor swap before every window:
+ *  - benchmark: pad2's GB6 GPU runs (testFpRampResume's polled busy: 93-100 % inside the workloads, at the top clock from the first
+ *    window; 20261216-s47 ver-test S49: idle gaps between the workloads). The wake goes to the ceiling and busy >= 90 % holds it:
+ *    every saturated window at the top, the same with the rule off,
+ *    decision for decision, so the rule taken away changes nothing a saturated load gets. Without the wake boost the light floor and
+ *    the up rule are there in the third window, the up rule alone in the fourth (20-30 ms).
+ *  - desktop: pad1's Apps grid open (live-1219-apps-s78 s12-dvfs): 2.5 s bursts of 62-73 % busy at the top clock, then 17-20 % busy.
+ *    The burst keeps the level its demand asks (the top only where a window saturates); the quiet phase steps back to the light floor
+ *    within ten windows. Until 2026-12-20 both phases sat at the top clock for every window (the jump at 3 % busy). */
+static unsigned countLevel(const std::vector<uint8_t> &levels,uint8_t level)
+{
+    unsigned n=0;
+    for(uint8_t at:levels)n+=at==level;
+    return n;
+}
+/* The first window (1-based) at a level; 0 when none. */
+static unsigned firstTop(const std::vector<uint8_t> &levels)
+{
+    for(unsigned i=0;i<levels.size();++i)if(levels[i]==11)return i+1;
+    return 0;
+}
+static void testDisplayBoundBenchmark()
+{
+    const A830DcvsConfig c=kgslConfig();
+    std::vector<uint8_t> on,off;
+    for(const bool rule:{true,false}) {
+        gDcvs={};
+        boot(c);
+        adreno830_dcvs_set_display_bound(rule?gEnv.now:0);
+        CHECK(adreno830_dcvs_display_bound()==rule);
+        for(unsigned scene=0;scene<3;++scene) {
+            kgslWindows(60,0,false);
+            for(unsigned i=0;i<100;++i) {
+                adreno830_dcvs_display_activity(gEnv.now);
+                kgslWindows(1,980,true);
+                (rule?on:off).push_back(gDcvs.level());
+            }
+        }
+        adreno830_dcvs_set_display_bound(0);
+    }
+    /* The rule changes no decision of a saturated load: on and off give the same 300 levels, the first window of every scene included
+     * (the wake goes to the ceiling). The unchanged rule of before 2026-12-20 gave the same 300 levels with the rule on. */
+    CHECK(on.size()==300 && off.size()==300 && on==off);
+    CHECK(countLevel(on,11)==300);
+    /* The same without the wake boost (wakeBoostKhz 0), where the climb is the rules' own: the first saturated window of the first scene
+     * resumes at the floor; with the rule on the light floor (734 MHz here) comes next and the up rule the top in the third window, with
+     * it off the up rule alone - two levels and demand x 1.25 per window - in the fourth (342, 607, 900 MHz). Before 2026-12-20 the rule
+     * on went to the top in the second window. */
+    A830DcvsConfig noWake=c;noWake.wakeBoostKhz=0;
+    std::vector<uint8_t> climbOn,climbOff;
+    for(const bool rule:{true,false}) {
+        gDcvs={};
+        boot(noWake);
+        adreno830_dcvs_set_display_bound(rule?gEnv.now:0);
+        for(unsigned scene=0;scene<3;++scene) {
+            kgslWindows(60,0,false);
+            for(unsigned i=0;i<100;++i) {
+                adreno830_dcvs_display_activity(gEnv.now);
+                kgslWindows(1,980,true);
+                (rule?climbOn:climbOff).push_back(gDcvs.level());
+            }
+        }
+        adreno830_dcvs_set_display_bound(0);
+    }
+    CHECK(climbOn.size()==300 && climbOn[0]==1 && climbOn[1]==9 && climbOn[2]==11 && countLevel(climbOn,11)==298);
+    CHECK(climbOff.size()==300 && climbOff[0]==1 && climbOff[1]==3 && climbOff[2]==7 && climbOff[3]==11 && countLevel(climbOff,11)==297);
+    std::printf("display-bound benchmark: %u/%u windows at the top with the rule on and off (identical %u/%u); without the wake boost at "
+                "the top from window %u (rule on) / %u (off)\n",
+                countLevel(on,11),unsigned(on.size()),unsigned(on.size()),unsigned(off.size()),firstTop(climbOn),firstTop(climbOff));
+    displayBoundTraceCases+=5;
+}
+
+/* The desktop half of the traces: two cycles of a 2.5 s burst (600 MHz of work: 62-73 % busy at the 900 MHz top of this table) and 2.5 s
+ * quiet (165 MHz of work: 18 % at the top), the rule on and a compositor swap in every window. */
+static void testDisplayBoundDesktop()
+{
+    const A830DcvsConfig c=kgslConfig();
+    gDcvs={};
+    boot(c);
+    adreno830_dcvs_set_display_bound(gEnv.now);
+    kgslWindows(60,0,false);
+    std::vector<uint8_t> burst,quietPhase;
+    for(unsigned cycle=0;cycle<2;++cycle) {
+        for(unsigned i=0;i<250;++i) {adreno830_dcvs_display_activity(gEnv.now);kgslWindows(1,busyOf(600),true);burst.push_back(gDcvs.level());}
+        for(unsigned i=0;i<250;++i) {adreno830_dcvs_display_activity(gEnv.now);kgslWindows(1,busyOf(165),true);quietPhase.push_back(gDcvs.level());}
+    }
+    adreno830_dcvs_set_display_bound(0);
+    const std::vector<uint8_t> burst1(burst.begin(),burst.begin()+250),burst2(burst.begin()+250,burst.end());
+    const std::vector<uint8_t> quiet1(quietPhase.begin(),quietPhase.begin()+250),quiet2(quietPhase.begin()+250,quietPhase.end());
+    std::printf("display-bound desktop: burst %u/%u windows at the top, quiet phase %u/%u at the top and %u/%u at the light floor "
+                "(the rule of before 2026-12-20: 500/500 at the top)\n",
+                countLevel(burst,11),unsigned(burst.size()),countLevel(quietPhase,11),unsigned(quietPhase.size()),
+                countLevel(quietPhase,9),unsigned(quietPhase.size()));
+    /* First burst from idle: the wake holds the ceiling for its 50 ms, then the level that holds the work (832 MHz at 82 % busy: the
+     * governor level follows demand under a boost). */
+    CHECK(burst.size()==500 && countLevel(burst1,11)==5 && countLevel(burst1,10)==245);
+    /* First quiet phase (18 % busy at the top clock, a compositor swap in every window): four windows to leave 832 MHz (the down rule's
+     * count), then the light floor for the rest; never the top clock, where the rule used to send every window. */
+    CHECK(quiet1.size()==250 && quiet1[0]==10 && quiet1[1]==10 && quiet1[2]==10 && quiet1[3]==9 && countLevel(quiet1,11)==0 &&
+          countLevel(quiet1,9)==247);
+    /* Second burst from the light floor: demand x 1.1 asks the top in one window (734 MHz at 82 % busy: 800 MHz of demand) and the
+     * load keeps it there. */
+    CHECK(countLevel(burst2,11)==250);
+    /* Second quiet phase: five windows at the top (the down rule waits for six after a raise), four at 832 MHz, then the light floor -
+     * 734 MHz in this table, 607 MHz on piano's. */
+    CHECK(countLevel(quiet2,11)==5 && countLevel(quiet2,10)==4 && countLevel(quiet2,9)==241 && quiet2[249]==9);
+    displayBoundTraceCases+=4;
 }
 #endif
 
@@ -2096,6 +2229,8 @@ int main()
     testFpRampResume();
 #ifdef ADRENO830_MACOS
     testActiveIdleMin();
+    testDisplayBoundDesktop();
+    testDisplayBoundBenchmark();
     testDisplayBound();
 #endif
     adreno830_profile_value=A830ProfileDesign;
@@ -2118,7 +2253,10 @@ int main()
                 "160/342/607/734 MHz with the DT bus, level n, the top beyond the table under ACD off, dcvs-max, thermal "
                 "hold, fixed mode, design); input and AC floors across 90-400 ms submission gaps, idle release and thermal ceilings; "
                 "the screen rule through the service thread (PaganiPanel's word, dark touches "
-                "ignored, no window polling while dark, the display's refresh tick wakes it at the touch level) (%u checks)\n",
-                compositingCases,headroomCases,heatCases,maxLevelCases,gChecks);
+                "ignored, no window polling while dark, the display's refresh tick wakes it at the touch level); display-bound light "
+                "floor without the jump to the top: %u trace checks (a saturated benchmark at the top clock with the rule on and off, "
+                "decision for decision; an Apps-grid burst at the level its demand asks and its quiet phase back at the light floor) "
+                "(%u checks)\n",
+                compositingCases,headroomCases,heatCases,maxLevelCases,displayBoundTraceCases,gChecks);
     return 0;
 }

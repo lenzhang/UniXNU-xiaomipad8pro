@@ -1582,7 +1582,8 @@ void registerGpuDisplayBound()
   oid.oid_name = "piano_gpu_dcvs_display_bound";
   oid.oid_handler = sysctlGpuDisplayBound;
   oid.oid_fmt = "I";
-  oid.oid_descr = "A830 DCVS light-activity and recent display activity policy (0 off, 1 on)";
+  oid.oid_descr = "A830 DCVS light floor: at least the 550 MHz display OPP while the GPU is at least 3 % busy (0 off, 1 on); "
+                  "since 2026-12-20 no jump to the top clock";
   oid.oid_version = SYSCTL_OID_VERSION;
   sysctl_register_oid(&oid);
 }

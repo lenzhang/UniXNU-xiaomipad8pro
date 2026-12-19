@@ -29,9 +29,12 @@ uint64_t gDeadlineBoostGeneration=1;
 bool gParkRequested;  // The critical park may arrive before S5 or before the DCVS starts.
 #ifdef ADRENO830_MACOS
 uint32_t gExternalCeilingKhz;   /* UniXNU-piano: adreno830_dcvs_set_ceiling's kHz (any thread), read by init and the service tick */
-constexpr uint32_t DisplayBoundBusyPermille=30,DisplayActivityMs=250;
+constexpr uint32_t DisplayBoundBusyPermille=30;
 // Sheng's A740 floor is GPU level 6 (550 MHz, about 10.7 GB/s). Find the first A830 OPP meeting both with its nominal bus vote.
 constexpr uint32_t DisplayFloorKhz=550000,DisplayFloorDdrKbps=10687500;
+/* gDisplayBoundEnabledAtNs: the light floor's switch (machdep.piano_gpu_dcvs_display_bound, 0 off). gDisplayActivityNs: PianoDpu's last
+ * input report or lit-burst swap, still recorded for that feed (adreno830_dcvs_display_activity) and read by no rule since
+ * 2026-12-20, when the jump to the top it gated was removed (A830Dcvs::decide). */
 uint64_t gDisplayBoundEnabledAtNs,gDisplayActivityNs;
 #endif
 
@@ -621,20 +624,23 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
     const uint8_t oneUp=min8(uint8_t(level_+1),table_.count);
     const bool pressure=thermalPressure();
     uint8_t activeFloor=floor_;
-    bool displayBound=false;
 #ifdef ADRENO830_MACOS
     const uint64_t enabledAt=__atomic_load_n(&gDisplayBoundEnabledAtNs,__ATOMIC_ACQUIRE);
     const bool lightActive=enabledAt && busyPermille>=DisplayBoundBusyPermille;
     if(lightActive) {
         lastLightNs_=now;
         activeFloor=max8(floor_,displayFloor_);
-        const uint64_t displayAt=__atomic_load_n(&gDisplayActivityNs,__ATOMIC_ACQUIRE);
-        displayBound=displayAt>=enabledAt && now>=displayAt && now-displayAt<=ms(DisplayActivityMs);
         __atomic_store_n(&idle_,false,__ATOMIC_RELEASE);
     }
 #endif
-    if(busyPermille>=config_.upBusyPermille || displayBound) {
-        const uint8_t jump=displayBound?table_.count:min8(uint8_t(level_+config_.upJump),table_.count);
+    /* The display-bound rule no longer enters this rule (2026-12-20, ANALYSIS-gpu-dvfs-top-1219.md). Until then a light window
+     * (>= 3 % busy) within 250 ms of display activity jumped straight to the top level and lifted the sustain limit; no Android
+     * or Linux governor has it, and it held the Apps grid of pad1 at 1,100 MHz between its bursts (17-20 % busy, `why=top`).
+     * The rule keeps its light floor below (the 550 MHz display floor while the GPU is lightly busy); a load reaches the top
+     * through the ordinary rules only, as a saturated one always did: the wake goes to the ceiling and busy >= 90 % asks two
+     * levels and demand x 1.25 per window. */
+    if(busyPermille>=config_.upBusyPermille) {
+        const uint8_t jump=min8(uint8_t(level_+config_.upJump),table_.count);
         const uint8_t needed=levelAtLeast(uint32_t(demand*config_.upBoostPermille/1000));
         uint8_t up=max8(jump,needed);
         if(pressure && up>oneUp) {up=oneUp;++stats_.pressureSteps;}
@@ -678,8 +684,8 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
     uint8_t limit=max8(sustainLevel_,policy_);
     if(saturated_>=config_.sustainWindows) {limit=min8(uint8_t(limit+1),table_.count);saturated_=0;}
 #ifdef ADRENO830_MACOS
-    // The display request or active floor can exceed the sustain level. The ceiling still bounds the final vote.
-    if(lightActive)limit=max8(limit,displayBound?policy:activeFloor);
+    // The light floor can exceed the sustain level (the ceiling still bounds the final vote); a display-bound window no longer lifts the limit.
+    if(lightActive)limit=max8(limit,activeFloor);
 #endif
     if(policy>limit) {policy=limit;++stats_.sustainHolds;}
     /* Idle requires a quiet ring and no recent submission. A configured floor bridges longer frame gaps. */
