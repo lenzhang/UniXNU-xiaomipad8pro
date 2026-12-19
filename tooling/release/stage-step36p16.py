@@ -448,9 +448,9 @@ DIRECT_DYLIBS[80] = '249c8b02bc6970631404a8a1b201c9ac370f641cfaa77d9d17fb78416ca
 # KC: the Step 81 KC (GPU power: DDR vote, resume ceiling, barriers, wake accounting, fault poll; display: fence IRQ,
 # vblank idle tail, watchdog; FastRPC big memory), built by the Step 78 recipe (file KC-s36p78-beta1.bin, so KC map
 # 81 -> 78, one-lane mode; K-beta1.macho 1140cdb505f2 reused); over installed Step 3.6.80 (--predecessor-step 80 --step80).
-DIRECT_SOURCE_81 = '3accb60b4cf7e90a0b0303877289851b83595836'
-UNIFIED_EXECUTABLES[81] = {'pure-direct': 'ac568909020a2c7e8aa95c0e98e65696fe9cf167627e8886c2f8d66a8296cbd1'}
-DIRECT_DYLIBS[81] = '41595ce43b12afd0fb1e0715460d7c959f2a03f18cccb61d7fd3b69835b89bcb'
+DIRECT_SOURCE_81 = '14406a129b976bc109d69f0c9cfec57b37b719b4'
+UNIFIED_EXECUTABLES[81] = {'pure-direct': 'aab308b73b6a4e0f8fb9e948cf8fefd93617147b9841c18ee01d25e242003a79'}
+DIRECT_DYLIBS[81] = '182705c23eb49e3a7561199bb81e10321ea841563c828d962d23a3c3b9ab3d31'
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 # From Step 3.6.26 on the stager installs the _modver=1.0 FastRPC userland (--fastrpc-stage) here: the CLI, the
