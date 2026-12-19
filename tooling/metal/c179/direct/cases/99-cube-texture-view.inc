@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 // DM_DEFAULT_MODES: +real +stub
 
-// dm-97: views of cubemaps (Desk View on Step 74, `189-smoke-desk-view`):
+// dm-99: views of cubemaps (Desk View on Step 74, `189-smoke-desk-view`):
 //   `direct-failure reason=creation_texture_refused op=newTextureView type=cube format=115
 //    width=128 height=128 layers=6 mips=1 parent_type=cube parent_mips=5 parent_layers=1
 //    levels=1+1 slices=0+6 detail=invalid Direct texture view type, range or storage`.
@@ -16,7 +16,7 @@
 //   5. a cube view, a face-array view and a single-face view bind for sampling and as a
 //      render attachment
 
-namespace dm97Fixture {
+namespace dm99Fixture {
 
 id<MTLTexture> cube(id<MTLDevice> device, MTLTextureType type, NSUInteger cubes, MTLPixelFormat format,
                    MTLStorageMode storage, bool renderTarget)
@@ -108,11 +108,11 @@ constexpr Row table[] = {
     {MTLTextureType2D, 1, MTLTextureTypeCube, {0, 6}, false, {}},
 };
 
-} // namespace dm97Fixture
+} // namespace dm99Fixture
 
-static void dm97(id<MTLDevice> device, char** argv)
+static void dm99(id<MTLDevice> device, char** argv)
 {
-    using namespace dm97Fixture;
+    using namespace dm99Fixture;
     constexpr MTLPixelFormat bgra = MTLPixelFormatBGRA8Unorm;
     id<MTLDevice> real = MTLCreateSystemDefaultDevice();
     __block NSUInteger compared = 0;
@@ -120,25 +120,25 @@ static void dm97(id<MTLDevice> device, char** argv)
     // 1. Desk View's request: cube 128x128 BGRA8Unorm, 5 levels, managed; view cube level 1, six faces.
     {
         auto parent = cube(device, MTLTextureTypeCube, 1, bgra, MTLStorageModeManaged, false);
-        require(parent != nil, "dm97 create Desk View's cubemap");
+        require(parent != nil, "dm99 create Desk View's cubemap");
         require(parent.arrayLength == 1 && parent.mipmapLevelCount == 5 && parent.width == 128,
-                "dm97 cubemap reports one cube and five levels");
+                "dm99 cubemap reports one cube and five levels");
         auto view = [parent newTextureViewWithPixelFormat:bgra textureType:MTLTextureTypeCube
                                                  levels:NSMakeRange(1, 1) slices:NSMakeRange(0, 6)];
-        require(view != nil, "dm97 Desk View's cube view of level 1 was refused");
+        require(view != nil, "dm99 Desk View's cube view of level 1 was refused");
         const Shape want{MTLTextureTypeCube, 64, 64, 1, 1, 1, 1, 0, bgra};
         char got[160], expected[160];
         describe(shape(view), got, sizeof(got));
         describe(want, expected, sizeof(expected));
-        require(same(shape(view), want), ("dm97 cube view shape: got " + std::string(got) + " want " + expected).c_str());
+        require(same(shape(view), want), ("dm99 cube view shape: got " + std::string(got) + " want " + expected).c_str());
         require(view.parentTexture == parent && view.rootResource == parent,
-                "dm97 cube view keeps its parent and root");
+                "dm99 cube view keeps its parent and root");
         if (real) {
             auto theirs = cube(real, MTLTextureTypeCube, 1, bgra, MTLStorageModeManaged, false);
             auto answer = [theirs newTextureViewWithPixelFormat:bgra textureType:MTLTextureTypeCube
                                                        levels:NSMakeRange(1, 1) slices:NSMakeRange(0, 6)];
             require(answer != nil && same(shape(view), shape(answer)),
-                    "dm97 cube view does not match the system device");
+                    "dm99 cube view does not match the system device");
             ++compared;
         }
 
@@ -153,39 +153,39 @@ static void dm97(id<MTLDevice> device, char** argv)
             uint32_t pixel = 0;
             [view getBytes:&pixel bytesPerRow:sizeof(pixel) bytesPerImage:sizeof(pixel)
                   fromRegion:MTLRegionMake2D(17, 9, 1, 1) mipmapLevel:0 slice:face];
-            require(pixel == seeds[face], "dm97 cube view reads its face from parent level 1");
+            require(pixel == seeds[face], "dm99 cube view reads its face from parent level 1");
             const auto alias = [(id)view renderSurface:0 slice:face];
             const auto origin = [(id)parent renderSurface:1 slice:face];
             require(alias.memory.buffer == origin.memory.buffer && alias.memory.offset == origin.memory.offset &&
                     alias.row_pitch == origin.row_pitch && alias.layer_stride == origin.layer_stride,
-                    "dm97 cube view face uses the parent's level 1 allocation, offset and pitch");
+                    "dm99 cube view face uses the parent's level 1 allocation, offset and pitch");
         }
         uint32_t written = 0xff405060u, read = 0;
         [view replaceRegion:MTLRegionMake2D(2, 3, 1, 1) mipmapLevel:0 slice:4 withBytes:&written
                 bytesPerRow:sizeof(written) bytesPerImage:sizeof(written)];
         [parent getBytes:&read bytesPerRow:sizeof(read) bytesPerImage:sizeof(read)
               fromRegion:MTLRegionMake2D(2, 3, 1, 1) mipmapLevel:1 slice:4];
-        require(read == written, "dm97 cube view write lands in parent level 1 face 4");
+        require(read == written, "dm99 cube view write lands in parent level 1 face 4");
         [parent getBytes:&read bytesPerRow:sizeof(read) bytesPerImage:sizeof(read)
               fromRegion:MTLRegionMake2D(2, 3, 1, 1) mipmapLevel:1 slice:3];
-        require(read != written, "dm97 cube view write leaves the neighbouring face alone");
+        require(read != written, "dm99 cube view write leaves the neighbouring face alone");
         require(view.bufferOffset == [(id)parent renderSurface:1 slice:0].memory.offset &&
                 view.bufferBytesPerRow == [(id)parent renderSurface:1 slice:0].row_pitch,
-                "dm97 cube view reports its parent's offset and pitch");
+                "dm99 cube view reports its parent's offset and pitch");
 
         // The sampled descriptor keeps the cube class, level 1 and all six faces.
         const auto sampled = [(id)view sampledDescriptor];
         require(sampled.type == uint32_t(tex::TextureType::cube) + 1 && sampled.base_mip == 1 &&
                 sampled.mip_count == 1 && sampled.base_layer == 0 && sampled.layer_count == 6 &&
                 sampled.width == 128 && sampled.height == 128 && sampled.levels == 5,
-                "dm97 cube view samples the root cubemap at level 1, six faces");
+                "dm99 cube view samples the root cubemap at level 1, six faces");
 
         // 5. The cube view binds as a fragment texture; a single-face view is a colour attachment.
         id<MTLLibrary> graphics = library(device, argv[2]);
         auto face = [parent newTextureViewWithPixelFormat:bgra textureType:MTLTextureType2D
                                                   levels:NSMakeRange(1, 1) slices:NSMakeRange(5, 1)];
         require(face != nil && face.width == 64 && face.height == 64 && face.arrayLength == 1 &&
-                face.parentRelativeSlice == 5, "dm97 single-face view of level 1");
+                face.parentRelativeSlice == 5, "dm99 single-face view of level 1");
         auto pipeline = renderPipeline(device, graphics, bgra, false, false, false);
         auto commands = [[device newCommandQueue] commandBuffer];
         auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -193,7 +193,7 @@ static void dm97(id<MTLDevice> device, char** argv)
         pass.colorAttachments[0].loadAction = MTLLoadActionClear;
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
         auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
-        require(encoder != nil, commands.error.localizedDescription.UTF8String ?: "dm97 begin a pass on a cube face view");
+        require(encoder != nil, commands.error.localizedDescription.UTF8String ?: "dm99 begin a pass on a cube face view");
         [encoder setRenderPipelineState:pipeline];
         [encoder setFragmentTexture:view atIndex:0];
         [encoder setVertexBuffer:[device newBufferWithBytes:vertices.data() length:sizeof(vertices) options:shared]
@@ -202,11 +202,11 @@ static void dm97(id<MTLDevice> device, char** argv)
         [encoder endEncoding];
         finish(commands);
         require(commands.status == MTLCommandBufferStatusCompleted && commands.error == nil,
-                commands.error.localizedDescription.UTF8String ?: "dm97 draw sampling a cube view into a face view");
+                commands.error.localizedDescription.UTF8String ?: "dm99 draw sampling a cube view into a face view");
         const auto faceSampled = [(id)face sampledDescriptor];
         require(faceSampled.type == uint32_t(tex::TextureType::d2_array) + 1 && faceSampled.base_layer == 5 &&
                 faceSampled.layer_count == 1 && faceSampled.base_mip == 1,
-                "dm97 a face view samples with (u, v, layer): the array class at its own face");
+                "dm99 a face view samples with (u, v, layer): the array class at its own face");
     }
 
     // The format-only view of a cube keeps all levels and faces.
@@ -218,12 +218,12 @@ static void dm97(id<MTLDevice> device, char** argv)
         describe(shape(view), got, sizeof(got));
         describe(want, expected, sizeof(expected));
         require(view != nil && same(shape(view), want),
-                ("dm97 format-only cube view: got " + std::string(got) + " want " + expected).c_str());
+                ("dm99 format-only cube view: got " + std::string(got) + " want " + expected).c_str());
         if (real) {
             auto theirs = cube(real, MTLTextureTypeCube, 1, bgra, MTLStorageModeShared, false);
             auto answer = [theirs newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm];
             require(answer != nil && same(shape(view), shape(answer)),
-                    "dm97 format-only cube view does not match the system device");
+                    "dm99 format-only cube view does not match the system device");
             ++compared;
         }
     }
@@ -231,11 +231,11 @@ static void dm97(id<MTLDevice> device, char** argv)
     // 3 + 4. The view table.
     for (const auto& row : table) {
         auto parent = cube(device, row.parent, row.cubes, bgra, MTLStorageModeShared, false);
-        require(parent != nil, "dm97 create a table parent");
+        require(parent != nil, "dm99 create a table parent");
         auto view = [parent newTextureViewWithPixelFormat:bgra textureType:row.view levels:NSMakeRange(1, 1)
                                                  slices:row.slices];
         char request[96];
-        std::snprintf(request, sizeof(request), "dm97 type %lu(%lu cubes) -> type %lu slices %lu+%lu",
+        std::snprintf(request, sizeof(request), "dm99 type %lu(%lu cubes) -> type %lu slices %lu+%lu",
                       (unsigned long)row.parent, (unsigned long)row.cubes, (unsigned long)row.view,
                       (unsigned long)row.slices.location, (unsigned long)row.slices.length);
         if (!row.valid) {
@@ -258,6 +258,6 @@ static void dm97(id<MTLDevice> device, char** argv)
                 (std::string(request) + ": got " + got + " system device " + theirsText).c_str());
         ++compared;
     }
-    printf("dm97 cubemap views passed (%lu shapes compared with the system device)\n",
+    printf("dm99 cubemap views passed (%lu shapes compared with the system device)\n",
            (unsigned long)compared);
 }
