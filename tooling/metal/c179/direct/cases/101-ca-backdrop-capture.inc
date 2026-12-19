@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 
 // Core Animation's compute backdrop capture on the Direct device. With Apple4 answered YES (Step 3.6.76's
-// monotonic Apple ladder) CARenderer moves the backdrop blur from fragment shaders to compute kernels. Its
+// monotonic Apple ladder; NO again since Step 3.6.77, so Core Animation no longer sends this kernel) CARenderer
+// moves the backdrop blur from fragment shaders to compute kernels. Its
 // backdrop_capture_compute_tile_lph samples a read-only source at texture 0 and writes a
 // `texture2d<half, access::read_write>` destination at texture 1 under an imageblock of 32 x 32 cells. The
 // destination is the blur's temporary, which Core Animation creates with `ShaderRead | RenderTarget |

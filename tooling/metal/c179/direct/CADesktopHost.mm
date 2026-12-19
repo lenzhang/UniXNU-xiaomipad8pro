@@ -209,8 +209,8 @@ static const char *callerImage() {
 }
 // WSDRAG_CENSUS_ARGS=1: a call whose arguments and result are all integers (a device query) is also counted as
 // `answer <kind> <selector> <arguments> = <result>`, so a run shows which answer sent Core Animation down a path
-// (a device gate: the Apple4 answer, YES since Step 3.6.76's monotonic Apple ladder, moves Core Animation's backdrop
-// blur from fragment shaders to compute kernels).
+// (a device gate: the Apple4 answer moves Core Animation's backdrop blur from fragment shaders to compute kernels;
+// it was YES in Step 3.6.76 and is NO again, `answer device supportsFamily: 1004 = 0`).
 static bool gCensusArgs;
 static void queryAnswer(NSInvocation *inv, const std::string &kind) {
     NSMethodSignature *sig = inv.methodSignature;
