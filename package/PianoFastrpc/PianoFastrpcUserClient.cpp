@@ -370,56 +370,33 @@ IOReturn PianoFastrpcUserClient::clientClose() {
     terminate();
     return kIOReturnSuccess;
 }
-// The client's leftovers on the shared PD, closed for it (under gUserLock, like an ordinary invoke): for each dspqueue_rpc
-// handle cancel_wait_signal and destroy_queue per queue, then the remotectl close of every open handle. A client that
-// closed everything itself has nothing recorded. Each call is bounded by the ordinary invoke's limit; a failure is
-// counted and the rest still runs.
+// The client's leftovers on the shared PD, closed under gUserLock before handing off its buffers. A client that
+// closed everything itself has nothing recorded. A failed step is counted and the rest still runs.
 namespace {
-struct PfCloseScratch {   // closeRemote's working set, off the kext's 384-byte frames
+struct PfCloseScratch {
     PfUcRemoteTrack::Step steps[PF_UC_TRACK_HANDLES * 2 + PF_UC_TRACK_QUEUES];
     PfWireArg wire[3];
-    PfKernArg args[3];
-    uint32_t primIn[2];
-    uint32_t closeErr;
-    uint64_t id;
-    uint8_t dlerr[256];
+    PfUcCloseCall call;
 };
+static_assert(sizeof(PfCloseScratch) <= sizeof(PfUcScratch), "close reuses the ordinary invoke scratch");
 }
 
 void PianoFastrpcUserClient::closeRemote() {
     if (!fRemote.nHandles && !fRemote.dropped) return;
     uint32_t handles = 0, queues = 0, failures = fRemote.dropped;
-    PfCloseScratch *const w = static_cast<PfCloseScratch *>(IOMallocData(sizeof(PfCloseScratch)));
-    if (!w) {
-        pf_uc_count_remote_close(0, 0, failures + fRemote.nHandles);
-        fRemote = {};
-        return;
-    }
+    // Available under gUserLock even when memory is too tight for a new scratch allocation.
+    PfCloseScratch *const w = static_cast<PfCloseScratch *>(fScratch);
     const uint32_t n = fRemote.plan(w->steps, sizeof w->steps / sizeof w->steps[0]);
     for (uint32_t s = 0; s < n; ++s) {
         const PfUcRemoteTrack::Step &step = w->steps[s];
         int32_t retval = 0;
-        int rc = 0;
-        w->closeErr = 0;
-        if (step.kind == PfUcRemoteTrack::CANCEL) {
-            rc = pf_uc_invoke(step.handle, pf_sc(7, 0, 0), nullptr, 0, w->wire, &retval, PF_UC_INVOKE_MS, nullptr);
-        } else if (step.kind == PfUcRemoteTrack::DESTROY) {
-            w->id = step.id;
-            w->args[0] = {reinterpret_cast<uint8_t *>(&w->id), sizeof w->id, 0, 0, 0};
-            rc = pf_uc_invoke(step.handle, pf_sc(4, 1, 0), w->args, 1, w->wire, &retval, PF_UC_INVOKE_MS, nullptr);
-            if (!rc && !retval) ++queues;
-        } else {
-            w->primIn[0] = step.handle;
-            w->primIn[1] = sizeof w->dlerr;
-            w->args[0] = {reinterpret_cast<uint8_t *>(w->primIn), sizeof w->primIn, 0, 0, 0};
-            w->args[1] = {reinterpret_cast<uint8_t *>(&w->closeErr), sizeof w->closeErr, 0, 0, 1};
-            w->args[2] = {w->dlerr, sizeof w->dlerr, 0, 0, 1};
-            rc = pf_uc_invoke(0, pf_sc(1, 1, 2), w->args, 3, w->wire, &retval, PF_UC_INVOKE_MS, nullptr);
-            if (!rc && !retval && !w->closeErr) ++handles;
-        }
-        if (rc || retval || w->closeErr) ++failures;
+        auto &call = w->call;
+        call.build(step);
+        const int rc = pf_uc_invoke(call.handle, call.sc, call.args, call.count, w->wire, &retval, PF_UC_INVOKE_MS, nullptr);
+        if (rc || retval || call.closeErr) ++failures;
+        else if (step.kind == PfUcRemoteTrack::DESTROY) ++queues;
+        else if (step.kind == PfUcRemoteTrack::CLOSE) ++handles;
     }
-    IOFreeData(w, sizeof(PfCloseScratch));
     fRemote = {};
     pf_uc_count_remote_close(handles, queues, failures);
 }

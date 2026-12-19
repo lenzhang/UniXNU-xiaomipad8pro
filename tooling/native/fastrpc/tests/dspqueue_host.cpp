@@ -67,6 +67,7 @@ struct Fake {
     uint32_t earlyWakeupDelayUs;
     int killWaitStatus;
     unsigned createRefusals;                       // refuse the next version-2 creates (DSP_EUNSUPPORTED)
+    bool failInitAfterBind, refuseClose;
     // the DSP's state
     FakeQueue queues[4];
     uint8_t *state;
@@ -335,6 +336,10 @@ static int fakeMemUnmap(PfTransport *, int32_t handle, uint64_t vaddrout, uint64
     ++g.memUnmaps;
     if (handle <= 0 || handle > 16 || !g.buf[handle - 1].used) return EINVAL;
     if (vaddrout != 0x100000000ull + (uint64_t)handle * 0x100000ull) return EINVAL;
+    if (g.state == g.buf[handle - 1].mem) {
+        *dspStatus = DSP_EBADPARM;
+        return EIO;
+    }
     *dspStatus = 0;
     return 0;
 }
@@ -357,6 +362,7 @@ static int rpcInvoke(const struct PfDspInvokeIn *in, struct PfDspInvokeOut *out)
             if (fd <= 0 || fd > 16 || !g.buf[fd - 1].used) {out->retval = DSP_EBADPARM; return 0;}
             g.state = g.buf[fd - 1].mem;            // the shell maps the process state by its fd
             g.stateBytes = g.buf[fd - 1].bytes;
+            if (g.failInitAfterBind) out->retval = DSP_EBADPARM;
         }
         return 0;
     case 3: {                                       // create_queue(in id, fd, count; rout queue_id)
@@ -440,8 +446,10 @@ static int fakeInvoke(PfTransport *, const struct PfDspInvokeIn *in, struct PfDs
         return 0;
     }
     if (in->handle == 0 && method == 1 && REMOTE_SCALARS_INBUFS(in->sc) == 1 && REMOTE_SCALARS_OUTBUFS(in->sc) == 2) {
-        // remotectl close
-        uint32_t primROut[1] = {0};
+        // The process-state registration stays in use until the shell closes its queue interface.
+        std::lock_guard<std::mutex> lock(g.mutex);
+        uint32_t primROut[1] = {g.refuseClose ? (uint32_t)DSP_EBADPARM : 0};
+        if (!g.refuseClose) g.state = nullptr;
         memcpy((void *)(uintptr_t)in->args[1].ptr, primROut, sizeof primROut);
         return 0;
     }
@@ -822,7 +830,10 @@ static void early_wakeup(void) {
     CHECK_EQ(g.wakeupsSent.load(), 1u);
     uint64_t v = 0;
     CHECK_S(dspqueue_get_stat(q, DSPQUEUE_STAT_EARLY_WAKEUP_WAIT_TIME, &v), 0);
-    CHECK(v > 0 && v < 100000);
+    // The CPU can see both packets after a scheduling delay. That costs zero busy-wait time.
+    CHECK(v < 100000);
+    CHECK_S(dspqueue_get_stat(q, DSPQUEUE_STAT_READ_QUEUE_PACKETS, &v), 0);
+    CHECK_EQ(v, 0u);
     CHECK_S(dspqueue_get_stat(q, DSPQUEUE_STAT_EARLY_WAKEUP_MISSES, &v), 0);
     CHECK_EQ(v, 0u);
     CHECK(roundTrip(q, 64, 2));
@@ -998,6 +1009,34 @@ static void errors_and_fallbacks(void) {
     CHECK_S(dspqueue_request(&req), AEE_EUNSUPPORTED);
 }
 
+static void failed_process_init()
+{
+    makeFake();
+    g.failInitAfterBind = true;
+    g.refuseClose = true;
+    dspqueue_t q = nullptr;
+    CHECK_S(dspqueue_create(CDSP_DOMAIN_ID, 0, 4096, 4096, nullptr, nullptr, nullptr, &q), DSP_EBADPARM);
+    CHECK(q == nullptr);
+    CHECK_EQ(g.memUnmaps.load(), 0u);
+    CHECK_EQ(g.frees.load(), 0u);
+    auto *state = g.state;
+    CHECK(state != nullptr);
+    // Simulate the later successful close and disposal of the retained registration.
+    g.refuseClose = false;
+    CHECK_S(dspqueue_rpc_close(kRpcHandle), 0);
+    CHECK_S(fastrpc_munmap(CDSP_DOMAIN_ID, rpcmem_to_fd(state), state, 1024), 0);
+    rpcmem_free(state);
+
+    CHECK_S(dspqueue_create(CDSP_DOMAIN_ID, 0, 4096, 4096, nullptr, nullptr, nullptr, &q), DSP_EBADPARM);
+    CHECK(q == nullptr);
+    CHECK(g.state == nullptr);
+    CHECK_EQ(g.memMaps.load(), g.memUnmaps.load());
+    CHECK_EQ(g.allocs.load(), g.frees.load());
+    g.failInitAfterBind = false;
+    CHECK_S(dspqueue_create(CDSP_DOMAIN_ID, 0, 4096, 4096, nullptr, nullptr, nullptr, &q), 0);
+    if (q) CHECK_S(dspqueue_close(q), 0);
+}
+
 void dspqueue_host_tests() {
     create_and_close();
     traffic();
@@ -1006,6 +1045,7 @@ void dspqueue_host_tests() {
     early_wakeup();
     callback_mode();
     errors_and_fallbacks();
+    failed_process_init();
     // twenty queues one after another: every buffer given back, no thread and no registration left
     makeFake();
     for (unsigned i = 0; i < 20; ++i) {

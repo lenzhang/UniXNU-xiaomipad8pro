@@ -339,14 +339,14 @@ bail:
     if (sendmutex) {
       pthread_mutex_destroy(&dq->send_signal_mutex);
     }
-    if (state_mapped) {
+    // The DSP may have bound the shared state even if init or a later local step failed.
+    // Leave that registration with the client if the shell cannot confirm the close.
+    const int closed = !dq->dsp_handle || dspqueue_rpc_close(dq->dsp_handle) == 0;
+    if (state_mapped && closed) {
       fastrpc_munmap(domain, dq->state_fd, dq->state,
                      sizeof(struct dspqueue_process_queue_state));
     }
-    if (dq->dsp_handle) {
-      dspqueue_rpc_close(dq->dsp_handle);
-    }
-    if (dq->state) {
+    if (dq->state && (!state_mapped || closed)) {
       rpcmem_free(dq->state);
     }
     free(dq);

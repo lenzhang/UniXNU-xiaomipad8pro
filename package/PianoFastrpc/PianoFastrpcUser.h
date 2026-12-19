@@ -8,6 +8,7 @@
 #define PIANO_FASTRPC_USER_H
 #include <stddef.h>
 #include <stdint.h>
+#include "PianoFastrpcPlan.h"
 #include "PianoFastrpcWire.h"
 #ifdef __cplusplus
 extern "C" {
@@ -120,9 +121,9 @@ static inline PfUcReleaseAction pf_uc_release_action(uint64_t remote_va, uint8_t
 /* What a client left open on the shared PD (12-20; pad2 RAM boots 1 and 4: after a SIGKILLed dspqueue client the next
  * process's dspqueue_create answered 0x8000040e, while a properly closed one leaves the next create at 0). On Linux the
  * process's own PD dies with it; here every client shares ONE unsigned PD, so the kernel does what the dead client's
- * dspqueue_close / remote_handle_close would have done: for each dspqueue_rpc handle cancel_wait_signal (7) and
- * destroy_queue (4) for each queue it created (3), then the remotectl close (handle 0, method 1) of every remote
- * handle it opened (handle 0, method 0) and did not close. Recorded from the client's own successful invokes. */
+ * dspqueue_close / remote_handle_close would have done: close modules which may have imported the queues, then
+ * cancel_wait_signal (7), destroy_queue (4), and close each queue handle. Recorded from the client's own successful
+ * invokes. */
 enum {PF_UC_TRACK_HANDLES = 32, PF_UC_TRACK_QUEUES = 32};
 struct PfUcRemoteTrack {
     struct Handle {uint32_t handle; bool dspqueue;} handles[PF_UC_TRACK_HANDLES];
@@ -133,9 +134,13 @@ struct PfUcRemoteTrack {
     static uint32_t u32(const uint8_t *p) {uint32_t v; __builtin_memcpy(&v, p, 4); return v;}
     static uint64_t u64(const uint8_t *p) {uint64_t v; __builtin_memcpy(&v, p, 8); return v;}
     static bool hasDspqueue(const uint8_t *name, uint32_t len) {
-        static const char key[] = "dspqueue_rpc";
+        static const char key[] = "?dspqueue_rpc_skel_handle_invoke";
+        static const char bare[] = "dspqueue_rpc";
+        if (name && len == sizeof bare && !__builtin_memcmp(name, bare, sizeof bare)) return true;
         for (uint32_t i = 0; name && i + sizeof key - 1 <= len; ++i)
-            if (!__builtin_memcmp(name + i, key, sizeof key - 1)) return true;
+            if (!__builtin_memcmp(name + i, key, sizeof key - 1) &&
+                (i + sizeof key - 1 == len || !name[i + sizeof key - 1] || name[i + sizeof key - 1] == '&'))
+                return true;
         return false;
     }
     int findHandle(uint32_t h) const {
@@ -157,7 +162,8 @@ struct PfUcRemoteTrack {
             if (err || !h || findHandle(h) >= 0) return;
             if (nHandles == PF_UC_TRACK_HANDLES) {++dropped; return;}
             handles[nHandles++] = {h, hasDspqueue(buf[1], (uint32_t)len[1])};
-        } else if (handle == 0 && m == 1 && n >= 1 && buf[0] && len[0] >= 4) {             /* remotectl close */
+        } else if (handle == 0 && m == 1 && n >= 2 && buf[0] && len[0] >= 4 &&
+                   buf[1] && len[1] >= 4 && !u32(buf[1])) {                                /* remotectl close */
             const uint32_t h = u32(buf[0]);
             const int i = findHandle(h);
             if (i < 0) return;
@@ -174,21 +180,58 @@ struct PfUcRemoteTrack {
             }
         }
     }
-    /* The close's calls, in order: per dspqueue handle cancel (7) then destroy (4) per queue; then every handle's
-     * remotectl close. Returns the count written (at most cap). */
+    /* The remote modules can have imported queues, so close those modules first. Keep the queue interface open
+     * through cancellation and destruction. Returns the count written (at most cap). */
     enum Kind {CANCEL, DESTROY, CLOSE};
     struct Step {Kind kind; uint32_t handle; uint64_t id;};
     uint32_t plan(Step *out, uint32_t cap) const {
         uint32_t k = 0;
+        for (uint32_t i = nHandles; i > 0; --i)
+            if (!handles[i - 1].dspqueue && k < cap) out[k++] = {CLOSE, handles[i - 1].handle, 0};
         for (uint32_t i = 0; i < nHandles; ++i) {
             if (!handles[i].dspqueue) continue;
             if (k < cap) out[k++] = {CANCEL, handles[i].handle, 0};
             for (uint32_t q = 0; q < nQueues; ++q)
                 if (queues[q].handle == handles[i].handle && k < cap) out[k++] = {DESTROY, handles[i].handle, queues[q].id};
-        }
-        for (uint32_t i = 0; i < nHandles; ++i)
             if (k < cap) out[k++] = {CLOSE, handles[i].handle, 0};
+        }
         return k;
+    }
+};
+
+/* Use the same request layout as libcdsprpc. Kept in the scratch area shared with ordinary invokes. */
+struct PfUcCloseCall {
+    PfKernArg args[3];
+    uint32_t handle, sc, count;
+    uint32_t primIn[2], closeErr;
+    uint64_t id;
+    uint8_t dlerr[256];
+
+    void build(const PfUcRemoteTrack::Step &step) {
+        handle = step.handle;
+        closeErr = 0;
+        switch (step.kind) {
+        case PfUcRemoteTrack::CANCEL:
+            sc = pf_sc(7, 0, 0);
+            count = 0;
+            break;
+        case PfUcRemoteTrack::DESTROY:
+            sc = pf_sc(4, 1, 0);
+            count = 1;
+            id = step.id;
+            args[0] = {reinterpret_cast<uint8_t *>(&id), sizeof id, 0, 0, 0};
+            break;
+        case PfUcRemoteTrack::CLOSE:
+            handle = 0;
+            sc = pf_sc(1, 1, 2);
+            count = 3;
+            primIn[0] = step.handle;
+            primIn[1] = sizeof dlerr;
+            args[0] = {reinterpret_cast<uint8_t *>(primIn), sizeof primIn, 0, 0, 0};
+            args[1] = {reinterpret_cast<uint8_t *>(&closeErr), sizeof closeErr, 0, 0, 1};
+            args[2] = {dlerr, sizeof dlerr, 0, 0, 1};
+            break;
+        }
     }
 };
 

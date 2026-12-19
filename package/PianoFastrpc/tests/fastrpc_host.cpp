@@ -583,7 +583,7 @@ static void owner_death_wait(void)
 
 // ---- a client's leftovers on the shared PD (12-20, pad2 RAM boots 1 and 4: after a SIGKILLed dspqueue client the next
 // dspqueue_create answered 0x8000040e). PfUcRemoteTrack records what the client opened and created from its own
-// successful invokes; clientClose replays plan(): cancel + destroy per queue for dspqueue handles, then every close.
+// successful invokes; clientClose replays plan() and retains unproven registrations.
 static void remote_track(void)
 {
     PfUcRemoteTrack t = {};
@@ -600,10 +600,9 @@ static void remote_track(void)
         const uint64_t len[4] = {8, strlen(name) + 1, 8, 256};
         t.note(0, pf_sc(0, 2, 2), buf, len, 4);
     };
-    auto close = [&](uint32_t handle) {
+    auto close = [&](uint32_t handle, uint32_t err = 0) {
         uint32_t in[2] = {handle, 256};
-        uint32_t out = 0;
-        const uint8_t *buf[3] = {(const uint8_t *)in, (const uint8_t *)&out, dlerr};
+        const uint8_t *buf[3] = {(const uint8_t *)in, (const uint8_t *)&err, dlerr};
         const uint64_t len[3] = {8, 4, 256};
         t.note(0, pf_sc(1, 1, 2), buf, len, 3);
     };
@@ -628,6 +627,45 @@ static void remote_track(void)
     CHECK(s[0].kind == PfUcRemoteTrack::CANCEL && s[0].handle == 2966832);
     CHECK(s[1].kind == PfUcRemoteTrack::DESTROY && s[1].id == 0x400000000ull);
     CHECK(s[2].kind == PfUcRemoteTrack::CLOSE && s[2].handle == 2966832);
+    close(2966832, 0x8000040eu);
+    CHECK_EQ(t.nHandles, 1);
+    CHECK_EQ(t.nQueues, 1);
+
+    // A shared fake PD sees the old wait and queue even after the owning CPU client is gone.
+    // A second create returns the observed DSP error until the importer, wait, queue and interface are closed.
+    open(htp, 7000, 0);
+    bool imported = true, waiting = true, queue = true, state = true;
+    const auto nextCreate = [&] {return queue || state ? 0x8000040eu : 0;};
+    CHECK_EQ(nextCreate(), 0x8000040eu);
+    n = t.plan(s, 16);
+    CHECK_EQ(n, 4);
+    for (uint32_t i = 0; i < n; ++i) {
+        PfUcCloseCall call{};
+        call.build(s[i]);
+        CHECK_EQ(pf_uc_release_action(0, 1), PF_UC_RELEASE_KEEP);
+        if (!call.handle && call.sc == pf_sc(1, 1, 2)) {
+            CHECK_EQ(call.count, 3);
+            CHECK_EQ(call.args[0].length, 8);
+            CHECK_EQ(call.args[1].length, 4);
+            CHECK_EQ(call.args[2].length, 256);
+            CHECK(call.args[1].output && call.args[2].output);
+            const uint32_t h = pf_get32(call.args[0].bounce);
+            CHECK_EQ(pf_get32(call.args[0].bounce + 4), 256);
+            if (h == 7000) imported = false;
+            if (h == 2966832 && !queue && !waiting) state = false;
+        } else if (call.handle == 2966832 && call.sc == pf_sc(7, 0, 0)) {
+            CHECK_EQ(call.count, 0);
+            waiting = false;
+        } else if (call.handle == 2966832 && call.sc == pf_sc(4, 1, 0)) {
+            CHECK_EQ(call.count, 1);
+            CHECK_EQ(call.args[0].length, 8);
+            if (!waiting && !imported && pf_get64(call.args[0].bounce) == 0x400000000ull) queue = false;
+        } else {
+            CHECK(false);
+        }
+    }
+    CHECK_EQ(nextCreate(), 0);
+    close(7000);
     // a proper close leaves nothing: destroy, then the remotectl close
     destroy(2966832, 0x400000000ull);
     CHECK(t.nQueues == 0);
@@ -702,6 +740,26 @@ static void default_locking_off(void)
         CHECK(cr != std::string::npos && rb != std::string::npos && cr < rb);
     }
     CHECK(text.find("if (!rc && !out.retval) noteRemote(self->fRemote, in, scratch);") != std::string::npos);
+}
+
+static void wait_send_order()
+{
+    std::string path = __FILE__;
+    path = path.substr(0, path.find_last_of('/') + 1) + "../PianoFastrpc.cpp";
+    FILE *f = fopen(path.c_str(), "r");
+    CHECK(f != nullptr);
+    if (!f) return;
+    std::string text;
+    char chunk[4096];
+    size_t got;
+    while ((got = fread(chunk, 1, sizeof chunk, f)) > 0) text.append(chunk, got);
+    fclose(f);
+    const auto send = text.find("const int sent = !closed && channelReady() ? piano_cdsp_glink_send");
+    const auto lock = text.rfind("if (abort) IOLockLock(gUserLock);", send);
+    const auto check = text.rfind("const bool closed = abort && __atomic_load_n(abort, __ATOMIC_ACQUIRE);", send);
+    const auto unlock = text.find("if (abort) IOLockUnlock(gUserLock);", send);
+    const auto wait = text.find("err = reply.wait(", send);
+    CHECK(lock < check && check < send && send < unlock && unlock < wait && wait != std::string::npos);
 }
 
 // ---- the pool's lifetime ----
@@ -2867,6 +2925,7 @@ int main(int argc, char **argv)
     dispatch_table();
     owner_death_wait();
     default_locking_off();
+    wait_send_order();
     remote_track();
     pool();
     dma_pool();

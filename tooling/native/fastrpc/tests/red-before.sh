@@ -73,12 +73,17 @@ mutants=(
 "K3|kext|PianoFastrpcWire.c|s/if \(structure_bytes != need \+ 8\) return 0;/return 0;/|the wait option on an invoke was not recognised"
 "K4|kext|PianoFastrpcFiles.c|s/PfHeapMap \*span = ops->alloc\(c->fs.ctx, length, 1\);/PfHeapMap *span = NULL;/|reverse heap growth relied only on the handoff arena"
 "K5|kext|PianoFastrpcFiles.c|s/if \(!pd_exited\) return;/return;/|PD exit did not return the reverse heap backing"
+"K6|kext|PianoFastrpcUserClient.cpp|s/    closeRemote\(\);\n//|clientClose skipped remote queue and handle teardown"
+"K7|kext|PianoFastrpcUser.h|s/if \(!handles\[i - 1\].dspqueue && k < cap\)/if (false)/|the importer still owned the queue when the kernel tried to destroy it"
+"K8|kext|PianoFastrpcUser.h|s/len\[1\] >= 4 && !u32\(buf\[1\]\)/len[1] >= 4/|a DSP close error made the kernel forget a live handle"
+"K9|kext|PianoFastrpc.cpp|s/const int sent = !closed && channelReady\(\)/const int sent = channelReady()/|a staged wait could be sent after its client began closing"
 "P1|port|src/remote_darwin.c|s/(int fastrpc_mmap\([^{]*\{\n)/\$1    return 0;\n/|fastrpc_mmap was a 0-answering no-op (no MEM_MAP reached the kernel)"
 "P2|port|src/remote_darwin.c|s/switch \(req\) \{/switch (req ^ 0x40000000u) {/|remote_session_control answered AEE_EUNSUPPORTED for GET_URI and the rest"
 "P3|port|src/dspqueue_darwin.c|s/(AEEResult dspqueue_create\([^{]*\{\n)/\$1  return AEE_EUNSUPPORTED;\n/|dspqueue_create answered AEE_EUNSUPPORTED (the old dspqueue_stub.c)"
 "P4|port|src/remote_darwin.c|s/if \(t && t->invoke_wait\)/if (0 && t && t->invoke_wait)/|the queue's signal wait went through the ordinary invoke (10 s limit, the user lock held)"
 "P5|port|src/remote_darwin.c|s/int nErr = m \? 0 : AEE_ENOSUCHMAP;\n    if \(m && !m->refs\) nErr = AEE_ERPC;/int nErr = 0; if (!m) {static struct PfMapRec z; m = &z; m->refs = 1;}/|a packet's buffer that was never fastrpc_mmap'd was not refused (AEE_ENOSUCHMAP)"
 "P6|port|llama-shim/htp_iface/htp_iface_stub.c|s/REMOTE_SCALARS_MAKEX\(0, 2, 1, 0, 0, 0\)/REMOTE_SCALARS_MAKEX(0, 0, 1, 0, 0, 0)/|htp_iface_start went out as method 0 (the handle's open), not 2 (before 12-20)"
+"P7|port|src/dspqueue_darwin.c|s/(if \(state_mapped) && closed\)/\$1)/|a failed queue init unmapped process state before DSP close was proven"
 )
 i=0
 for spec in "${mutants[@]}"; do
