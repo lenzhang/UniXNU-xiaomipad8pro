@@ -135,6 +135,28 @@ extern "C" void piano_phase3_host_capture_ranges(bool enabled);
 // The verdicts so far: how many, with the first `capacity` copied to `out`. `clear` empties the list.
 extern "C" size_t piano_phase3_host_violations(DirectHostViolation* out, size_t capacity, bool clear);
 
+// What the fake kernel was asked to execute, as the mock decodes it: every render draw and compute dispatch of the
+// submissions since the last piano_phase3_host_record_kernel(true), each with its submission's ordinal (one count over
+// compute, blit and render submissions, in the order they reached the kernel). The mock runs no shaders, so this is
+// the output a host content model can read: where a draw may write and what it samples, what a dispatch covers and binds.
+struct DirectHostKernelDraw {
+    uint64_t target, ordinal;      // colour attachment 0's address; the submission's ordinal
+    uint32_t targetPitch, opcode, vertices;
+    uint8_t blendReadsDest, writeMask, sampledCount;
+    int32_t scissor[4];            // x, y, width, height
+    float viewport[4];             // x0, y0, x1, y1 (y runs downward for Metal's upward viewport)
+    uint64_t sampled[16];          // fragment texture addresses of bindless set 1
+};
+struct DirectHostKernelDispatch {
+    uint64_t ordinal;
+    uint32_t groups[3], local[3];
+    uint8_t dependencyBarrier, pipelined, imageCount;
+    struct { uint64_t address; uint32_t width, height, mips; } images[16];
+};
+extern "C" void piano_phase3_host_record_kernel(bool enabled);
+extern "C" size_t piano_phase3_host_kernel_draws(DirectHostKernelDraw* out, size_t capacity);
+extern "C" size_t piano_phase3_host_kernel_dispatches(DirectHostKernelDispatch* out, size_t capacity);
+
 namespace piano::a830::detail { struct MockDispatch; }
 using DirectHostCompletion = void (*)(const piano::a830::detail::MockDispatch&);
 extern "C" void piano_phase3_host_completion(DirectHostCompletion);

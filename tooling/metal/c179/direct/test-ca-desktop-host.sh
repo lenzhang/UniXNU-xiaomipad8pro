@@ -103,6 +103,8 @@ else
     shift 3
 fi
 [ "$#" -gt 0 ] || set -- base surf static noblur shapes shadow blur partial selectors
+# The output checks (CADesktopOutputModel.hpp) need no chain change: the two backdrop paths and the glass and window-move scenes run after every list.
+set -- "$@" compute-blur glass ghost
 direct="$root/tooling/metal/direct-a830"
 source="$(dirname "$build")/mesa"
 library="$bundle/Contents/MacOS/libpiano_a830_direct.dylib"
@@ -143,6 +145,11 @@ for variant; do
         selectors) env_variant=(WSDRAG_SELREQUIRE="$here/ws-stack-selectors.txt") ;;
         iosprobe) env_variant=(WSDRAG_IOSPROBE=1) ;;
         swap-sync) env_variant=(WSDRAG_SWAP_SYNC=1) ;;
+        # The same desktop with the Step 3.6.76 device answer (a4a954167: Apple1 through Apple7): Core Animation's compute backdrop blur.
+        compute-blur) env_variant=(WSDRAG_FAMILIES=3001,2002,1001,1002,1003,1004,1005,1006,1007,5001 WSDRAG_EXPECT_PATH=compute) ;;
+        # One glass panel over the wallpaper; one moving window over the wallpaper (the region it leaves behind).
+        glass) env_variant=(WSDRAG_GLASS=1 WSDRAG_EXPECT_PATH=fragment) ;;
+        ghost) env_variant=(WSDRAG_GHOST=1 WSDRAG_EXPECT_PATH=fragment) ;;
         *) echo "unknown variant $variant" >&2; exit 2 ;;
     esac
     log="$out/$variant.log"
