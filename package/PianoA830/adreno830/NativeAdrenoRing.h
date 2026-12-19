@@ -32,6 +32,8 @@ struct NativeAdrenoRingIo {
     int (*fence_status)(void *,int clear,uint32_t *status);
     /* Optional: busy-wait between fenced WPTR retries (IODelay); without it the retries follow each other directly. */
     void (*delay_us)(void *,uint32_t us);
+    /* Doorbell observer. Successful fenced commits publish their issued fence first. */
+    void (*published)(void *,uint32_t priorCompleted,bool fenced)=nullptr;
 };
 struct NativeAdrenoRingCache {
     void *cookie;

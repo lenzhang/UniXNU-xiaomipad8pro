@@ -150,6 +150,8 @@ struct A830SmmuPlatform {
      * so the bottom half can name the jobs that were in flight at the fault. Interrupt context: loads only. Null: faults carry none. */
     void (*fences)(void *cookie,uint32_t *completed,uint32_t *issued);
     void (*schedule_gpu_poll)(void *cookie,uint32_t delay_us)=nullptr;
+    /* The owner serializes kick, retire and timer work when supplying cancellation. */
+    bool (*cancel_gpu_poll)(void *cookie)=nullptr;
 };
 struct A830SmmuConfig {
     const ArmSmmu4KIo *io;            /* the whole 0x40000-byte window */
@@ -193,7 +195,9 @@ private:
     A830SmmuFault faults_[A830SmmuFaultRing]{};
     uint32_t fault_seq_[A830SmmuFaultRing]{};   /* index + 1 once faults_[index % ring] is written (lock-free ring) */
     uint32_t fault_head_=0,fault_tail_=0,fault_lost_=0;
-    uint64_t gpu_poll_=0;             /* bit 32: armed, low word: completed fence before the doorbell */
+    static constexpr uint64_t GpuPollNeedsTimer=1ull<<33, GpuPollArmed=1ull<<32;
+    uint64_t gpu_poll_=0;             /* uncertain completion, armed, completed fence before the first doorbell */
+    uint64_t gpu_poll_wakes_=0,gpu_poll_cancels_=0;
     mutable uint32_t writes_=0;
     /* The TLB sync budget of the VMs' transactions, per bank (the GMU and GPU VMs may synchronize at the same time). */
     uint64_t sync_started_us_[MaxBanks]{};
@@ -222,10 +226,10 @@ private:
     int streamIndex(const A830SmmuStream &stream) const;
     IOReturn tlbSyncAt(uint32_t cb_offset);
     IOReturn stopBank(unsigned cb);
-    void recordFault(Bank &bank,uint32_t fsr,bool polled,bool sampled,uint32_t completed,uint32_t issued,uint32_t recoveries);
+    bool recordFault(Bank &bank,uint32_t fsr,bool polled,bool sampled,uint32_t completed,uint32_t issued,uint32_t recoveries);
     bool acknowledgeFault(uint32_t offset,uint32_t fsr);
-    void armGpuPoll(uint32_t completed);
-    void pollBank(Bank &bank,const uint32_t *firstCompleted=nullptr);
+    void armGpuPoll(uint32_t completed,bool fenced);
+    bool pollBank(Bank &bank,const uint32_t *firstCompleted=nullptr);
     bool pushFault(const A830SmmuFault &fault);
     void noteSticky(unsigned cb,uint32_t fsr);
     void stormGuard(Bank &bank,bool progress);
@@ -306,7 +310,11 @@ public:
      * CB0/CB2 FSR read, recorded and written back; sGFSR as globalIrq (never on the submit path). */
     void poll();
     /* Called before the WPTR doorbell and after reopening with replayed work. Coalesces into one delayed call. */
-    void kickGpuPoll();
+    bool gpuNeedsPoll() const;
+    void kickGpuPoll(uint32_t priorCompleted,bool fenced);
+    void retireGpuPoll();
+    uint64_t gpuPollWakes() const {return __atomic_load_n(&gpu_poll_wakes_,__ATOMIC_RELAXED);}
+    uint64_t gpuPollCancels() const {return __atomic_load_n(&gpu_poll_cancels_,__ATOMIC_RELAXED);}
     /* A final pass covers jobs that finished since the doorbell. Only outstanding work rearms the call. */
     void runGpuPoll(bool accessible);
     /* The S6 start check (ARCHITECTURE 4.9, A830CpSmmu): the gate is the LPAC route reading back translate-to-CB0

@@ -17,6 +17,7 @@
 #include "A830Qualification.h"
 #include "A830Smmu.h"
 #include "A830SmmuModel.h"
+#include "AdrenoPM4.h"
 #include "NativeAdrenoABI.h"
 #include "NativeAdrenoSubmit.h"
 #include "NativeAdrenoPublish.h"
@@ -76,7 +77,6 @@ static A830Smmu *faultPoll;
 static int cwrite(void *c,uint32_t reg,uint32_t v)
 {
     CHECK(c==&cp && reg<cp.regs.size());
-    if(reg==A8XX_CP_RB_WPTR && faultPoll)faultPoll->kickGpuPoll();
     cp.regs[reg]=v;
     return 0;
 }
@@ -89,7 +89,8 @@ static uint64_t cnow(void *c) {CHECK(c==&cp);return clockUs;}
 static int cidle(void *c) {CHECK(c==&cp);clockUs+=1000;return 0;}
 static uint32_t ringmem[8192],fencemem[1024];
 static uint32_t replayStore[NativeAdrenoSubmitReplayStoreWords];   /* the publish shell's heap store (native_adreno_publish) */
-static NativeAdrenoRingIo ringio{&cp,cwrite,cread,cbarrier,nullptr,nullptr,nullptr};
+static NativeAdrenoRingIo ringio{&cp,cwrite,cread,cbarrier,nullptr,nullptr,nullptr,
+    [](void *,uint32_t priorCompleted,bool fenced) {if(faultPoll)faultPoll->kickGpuPoll(priorCompleted,fenced);}};
 static NativeAdrenoRingCache ringcache{&cp,cpublish,cacquire};
 static NativeAdrenoRingClock ringclock{&cp,cnow,cidle};
 enum : uint64_t {RingIova=0x100000,MemptrsIova=0x108000,BufferIova=0x800000};
@@ -1093,6 +1094,7 @@ static void testTerminateThenRecover()
         *issued=W->ring.lastSubmitted();
     };
     config.platform.schedule_gpu_poll=A830SmmuHostPlatform::schedule;
+    config.platform.cancel_gpu_poll=A830SmmuHostPlatform::cancel;
     CHECK(!smmu.init(config) && !smmu.survey(nullptr));
     CHECK(!smmu.resetBank(0) && !smmu.resetBank(2) && !smmu.attachIrqs());
     ArmSmmu4KContextImage image{0x1f300,1,0x80803520,0x38011,0xff44,0,0x1167,0,uint64_t(1)<<48|0x9a000000,0};
@@ -1168,6 +1170,51 @@ static void testTerminateThenRecover()
     CHECK(!W->submit.wait(frame,&ringclock,0,&gShell.status[WS]));
     host.runPoll(smmu,true);
     CHECK(!host.poll_due);
+    const uint64_t wakes=smmu.gpuPollWakes();
+    for(unsigned i=0;i<10;++i) {
+        const uint32_t shortFrame=submitJob(WS);
+        smmu.retireGpuPoll();
+        CHECK(host.poll_due);  // The deadline stays armed while the current job is outstanding.
+        host.clock+=275+i*12;
+        complete(shortFrame,wptr());
+        smmu.retireGpuPoll();
+        if(host.poll_due)host.runPoll(smmu,true);
+        CHECK(!W->submit.wait(shortFrame,&ringclock,0,&gShell.status[WS]));
+    }
+    CHECK(smmu.gpuPollWakes()==wakes && smmu.gpuPollCancels()==10);
+    std::puts("PASS: ten short GPU jobs cancel ten delayed polls with no timer wakes");
+
+    const uint32_t terminated=submitJob(WS);
+    model.fault(0,0x402,far,0);
+    complete(terminated,wptr());
+    smmu.retireGpuPoll();
+    CHECK(!host.poll_due && model.at(fsr)==0 && smmu.gpuPollCancels()==11);
+    A830SmmuFault seen{};
+    CHECK(smmu.drainFaults([](void *out,const A830SmmuFault &fault) {
+        *static_cast<A830SmmuFault *>(out)=fault;
+    },&seen)==1 && seen.completed!=terminated && seen.issued==terminated && seen.terminated);
+    CHECK(!W->submit.wait(terminated,&ringclock,0,&gShell.status[WS]));
+    smmu.kickGpuPoll(terminated-1,true); // A fence visible before the poll request never arms the timer.
+    CHECK(!host.poll_due);
+
+    uint32_t nop[2]={};
+    CHECK(AdrenoPM4Type7(A8XX_PM4_CP_NOP,1,&nop[0])==AdrenoPM4Success);
+    uint32_t rawWptr=0;
+    CHECK(W->ring.submitRaw(nop,2,&rawWptr)==kIOReturnSuccess && host.poll_due);
+    smmu.retireGpuPoll();
+    CHECK(host.poll_due && smmu.gpuPollCancels()==11);
+    host.runPoll(smmu,true);
+    CHECK(!host.poll_due && smmu.gpuPollWakes()==wakes+1);
+
+    const uint32_t racingFrame=submitJob(WS);
+    complete(racingFrame,wptr());
+    host.uncertainPollOnCancel=&smmu; // Model the storm IRQ requiring a timer while cancellation holds the worker lock.
+    smmu.retireGpuPoll();
+    host.uncertainPollOnCancel=nullptr;
+    CHECK(host.poll_due && smmu.gpuPollCancels()==11);
+    host.runPoll(smmu,true);
+    CHECK(!host.poll_due && smmu.gpuPollWakes()==wakes+2);
+    CHECK(!W->submit.wait(racingFrame,&ringclock,0,&gShell.status[WS]));
     faultPoll=nullptr;
     adreno830_profile_value=oldProfile;
 }

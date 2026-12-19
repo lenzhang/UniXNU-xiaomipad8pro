@@ -156,6 +156,7 @@ struct Adreno830Device {
     A830Smmu smmu;
     void *smmu_fault_call;
     A830Call *smmu_poll_call;
+    void *smmu_poll_mutex;
     uint32_t fault_lines[2];            /* the bottom half's: A830SmmuFaultLine this boot, [1] the GPU's bank, [0] the others */
     bool smmu_claimed;
     NativeAdrenoGmuMemory gmu_memory;
@@ -1050,11 +1051,6 @@ void scmWait(void *,const void *event,uint32_t timeout_us) {os().wait(event,time
 void scmWake(void *,const void *event) {os().wake(event);}
 /* GPU registers by dword (NativeAdrenoRingIo, A830CpIo, NativeAdrenoTimeIo). */
 int dwordWrite(void *,uint32_t reg,uint32_t value) {return writeDword(reg,value)?0:1;}
-int ringWrite(void *cookie,uint32_t reg,uint32_t value)
-{
-    if(reg==A8XX_CP_RB_WPTR && g830.powerBound() && !g830.recovery.shutdownRequested())g830.smmu.kickGpuPoll();
-    return dwordWrite(cookie,reg,value);
-}
 int dwordRead(void *,uint32_t reg,uint32_t *value) {return readDword(reg,value)?0:1;}
 int dwordBarrier(void *) {__asm__ volatile("dsb sy" ::: "memory");return 0;}
 int ahbFenceStatus(void *,int clear,uint32_t *status)
@@ -1120,18 +1116,32 @@ uint64_t smmuNow(void *) {return nowUs();}
 void smmuDelay(void *,uint32_t us) {os().delay_us(us);}
 void smmuFaultNotify(void *) {if(g830.smmu_fault_call && os().call_enter)os().call_enter(g830.smmu_fault_call);}
 #ifndef ADRENO830_HOST_TEST
+struct SmmuPollLock {
+    SmmuPollLock() {if(g830.smmu_poll_mutex)os().mutex_lock(g830.smmu_poll_mutex);}
+    ~SmmuPollLock() {if(g830.smmu_poll_mutex)os().mutex_unlock(g830.smmu_poll_mutex);}
+};
 void smmuSchedulePoll(void *,uint32_t delayUs)
 {
     a830CallEnterDelayed(g830.smmu_poll_call,a830DeadlineAfterNs(uint64_t(delayUs)*1000));
 }
+bool smmuCancelPoll(void *) {return a830CallCancel(g830.smmu_poll_call);}
+void smmuRingPublished(void *,uint32_t priorCompleted,bool fenced)
+{
+    if(!g830.powerBound() || g830.recovery.shutdownRequested() || !g830.smmu.gpuNeedsPoll())return;
+    SmmuPollLock lock;
+    g830.smmu.kickGpuPoll(priorCompleted,fenced);
+}
 void smmuPollWork(void *,void *)
 {
+    SmmuPollLock lock;
     const bool accessible=!g830.recovery.shutdownRequested() && g830.power_state.accessBegin(false);
     g830.smmu.runGpuPoll(accessible);
     if(accessible)g830.power_state.accessEnd(false);
     // Recovery may have reopened while this call was dropping its pending poll.
-    else if(!g830.recovery.shutdownRequested() && g830.power_state.phase()==A830PowerActive &&
-            g830.fence.completed()!=g830.ring.lastSubmitted())g830.smmu.kickGpuPoll();
+    else if(!g830.recovery.shutdownRequested() && g830.power_state.phase()==A830PowerActive) {
+        const uint32_t completed=g830.fence.completed();
+        if(completed!=g830.ring.lastSubmitted())g830.smmu.kickGpuPoll(completed,true);
+    }
 }
 #endif
 int smmuAperture(void *,uint32_t bank,int64_t *x0)
@@ -1820,7 +1830,11 @@ IOReturn stageSmmu(Adreno830Device *d,Adreno830Failure *f)
     config.platform={nullptr,smmuNow,smmuDelay,spiAttach,spiDisable,spiEnable,smmuFaultNotify,smmuAperture,smmuFences};
 #ifndef ADRENO830_HOST_TEST
     if(!d->smmu_poll_call)d->smmu_poll_call=a830CallAllocate(smmuPollWork,nullptr);
-    if(d->smmu_poll_call)config.platform.schedule_gpu_poll=smmuSchedulePoll;
+    if(d->smmu_poll_call) {
+        config.platform.schedule_gpu_poll=smmuSchedulePoll;
+        if(!d->smmu_poll_mutex && os().mutex_alloc)d->smmu_poll_mutex=os().mutex_alloc();
+        if(d->smmu_poll_mutex)config.platform.cancel_gpu_poll=smmuCancelPoll;
+    }
 #endif
     config.actlr=b->knobs.actlr;config.cb_gpu=b->cb_gpu;config.cb_gmu=b->cb_gmu;
     config.slot_gpu=b->slot_gpu;config.slot_lpac=b->slot_lpac;config.slot_gmu=b->slot_gmu;
@@ -1952,7 +1966,10 @@ IOReturn stageFirmware(Adreno830Device *d,Adreno830Failure *f)
     s.aux[3]=sqe|uint64_t(aqe)<<32;
     /* The ring and memptrs (cleared by the ring object), and a zero power-up list page (filled after the ZAP, 4.11 step 10). */
     adreno830_status_step(A830S4StepBuffers);
-    d->ring_io={nullptr,ringWrite,dwordRead,dwordBarrier,nullptr,ahbFenceStatus,ringDelay};
+    d->ring_io={nullptr,dwordWrite,dwordRead,dwordBarrier,nullptr,ahbFenceStatus,ringDelay};
+#ifndef ADRENO830_HOST_TEST
+    if(d->smmu_poll_call)d->ring_io.published=smmuRingPublished;
+#endif
     d->ring_cache={nullptr,nullptr,nullptr};
     d->clock={nullptr,clockNow,clockIdle};
     const NativeAdrenoGpuBuffer &ring=d->buffers[GpuBufferRing],&memptrs=d->buffers[GpuBufferMemptrs],&pwrup=d->buffers[GpuBufferPwrup];
@@ -2366,7 +2383,20 @@ void hookGmuFault(void *,uint16_t reason,uint32_t info,uint32_t ao)
     const uint8_t cause=(ao&1u) && reason!=A830ReasonF2hError?A830FaultGmuWatchdog:A830FaultGmu;
     g830.recovery.report(cause,uint64_t(info)|uint64_t(ao)<<32);
 }
-void irqRetire(void *,uint32_t) {native_adreno_retire_completed();}
+void irqRetire(void *,uint32_t)
+{
+#ifndef ADRENO830_HOST_TEST
+    if(g830.smmu_poll_mutex && g830.smmu.gpuNeedsPoll() && !g830.recovery.shutdownRequested() &&
+       g830.power_state.accessBegin(false)) {
+        {
+            SmmuPollLock lock;
+            g830.smmu.retireGpuPoll();
+        }
+        g830.power_state.accessEnd(false);
+    }
+#endif
+    native_adreno_retire_completed();
+}
 void irqSmmuSnapshot(void *,uint32_t *fsr,uint64_t *far)
 {
     const uint64_t cb=g830.smmu.contextOffset(g830.board->cb_gpu);
@@ -2901,7 +2931,10 @@ void ropGate(void *,uint8_t gate,uint8_t cause)
     }
     else if(gate==A830GateOpen) {
         native_adreno_recovery_end(true,cause,&g830.recovery.snapshot());
-        if(g830.fence.completed()!=g830.ring.lastSubmitted())g830.smmu.kickGpuPoll();
+#ifndef ADRENO830_HOST_TEST
+        const uint32_t completed=g830.fence.completed();
+        if(completed!=g830.ring.lastSubmitted())smmuRingPublished(nullptr,completed,true);
+#endif
         traceRecoveryGate(gate);
     }
     else {native_adreno_recovery_end(false,cause,&g830.recovery.snapshot());traceRecoveryGate(gate);}
@@ -3514,9 +3547,10 @@ extern "C" size_t adreno830_cp_timing_line(char *out,size_t bytes)
     const size_t n=a830cptiming::Format(r.text,sizeof r.text,r.report);
     if(!n || n>=bytes)return 0;
     memcpy(out,r.text,n+1);
-    const int added=snprintf(out+n,bytes-n,"prologue_skips=%llu irq_wake_max_us=%llu\n",
+    const int added=snprintf(out+n,bytes-n,"prologue_skips=%llu irq_wake_max_us=%llu smmu_poll_wakes=%llu smmu_poll_cancels=%llu\n",
                              (unsigned long long)g830.ring.prologueSkips(),
-                             (unsigned long long)(a830AbsToNs(fence->irqWakeMax())/1000));
+                             (unsigned long long)(a830AbsToNs(fence->irqWakeMax())/1000),
+                             (unsigned long long)g830.smmu.gpuPollWakes(),(unsigned long long)g830.smmu.gpuPollCancels());
     return added>0 && size_t(added)<bytes-n?n+size_t(added):0;
 }
 extern "C" void adreno830_cp_timing_reset(void)

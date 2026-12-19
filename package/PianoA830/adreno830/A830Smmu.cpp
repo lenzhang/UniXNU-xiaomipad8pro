@@ -670,7 +670,7 @@ bool A830Smmu::acknowledgeFault(uint32_t off,uint32_t fsr)
         (!write32(off+A830_SMMU_CB_RESUME,A830_SMMU_RESUME_TERMINATE) && !barrier());
     return cleared && resumed;
 }
-void A830Smmu::recordFault(Bank &b,uint32_t fsr,bool polled,bool sampled,uint32_t completed,uint32_t issued,uint32_t recoveries)
+bool A830Smmu::recordFault(Bank &b,uint32_t fsr,bool polled,bool sampled,uint32_t completed,uint32_t issued,uint32_t recoveries)
 {
     const uint32_t off=cbOffset(b.cb);
     A830SmmuFault fault{};
@@ -680,12 +680,14 @@ void A830Smmu::recordFault(Bank &b,uint32_t fsr,bool polled,bool sampled,uint32_
     (void)read32(A830_SMMU_GR1_CBFRSYNRA(b.cb),&frsynra);
     fault.far=uint64_t(far_hi)<<32|far_lo;fault.fsr=fsr;fault.sid=uint16_t(frsynra);fault.cb=b.cb;fault.polled=polled;
     fault.sampled=sampled;fault.completed=completed;fault.issued=issued;fault.recoveries=recoveries;
-    fault.terminated=acknowledgeFault(off,fsr) && b.cb==config_.cb_gpu;
+    const bool acknowledged=acknowledgeFault(off,fsr);
+    fault.terminated=acknowledged && b.cb==config_.cb_gpu;
     __atomic_fetch_add(&b.faults,uint64_t(1),__ATOMIC_RELAXED);
     if(fault.terminated)__atomic_fetch_add(&b.terminated,uint64_t(1),__ATOMIC_RELEASE);
     if(config_.status)__atomic_fetch_add(&config_.status->smmu_faults,1u,__ATOMIC_RELAXED);
     noteSticky(b.cb,fsr);
     (void)pushFault(fault);
+    return acknowledged;
 }
 void A830Smmu::stormGuard(Bank &b,bool progress)
 {
@@ -704,7 +706,8 @@ void A830Smmu::stormGuard(Bank &b,bool progress)
     if(b.cb==config_.cb_gpu && config_.platform.schedule_gpu_poll && config_.platform.fences) {
         uint32_t completed=0,issued=0;
         config_.platform.fences(config_.platform.cookie,&completed,&issued);
-        if(completed!=issued)armGpuPoll(completed);
+        // This IRQ can race a cancellation in the retire worker. Keep its fallback timer.
+        if(completed!=issued)armGpuPoll(completed,false);
     }
 }
 void A830Smmu::contextIrq(void *context)
@@ -759,14 +762,16 @@ void A830Smmu::poll()
     pollBank(banks_[config_.cb_gmu]);
     globalCheck();
 }
-void A830Smmu::pollBank(Bank &b,const uint32_t *firstCompleted)
+bool A830Smmu::pollBank(Bank &b,const uint32_t *firstCompleted)
 {
-    if(!b.reset || (b.irq_attached && !__atomic_load_n(&b.irq_off,__ATOMIC_ACQUIRE)))return;
-    if(__atomic_exchange_n(&b.polling,true,__ATOMIC_ACQUIRE))return;
+    if(!b.reset)return false;
+    if(b.irq_attached && !__atomic_load_n(&b.irq_off,__ATOMIC_ACQUIRE))return true;
+    if(__atomic_exchange_n(&b.polling,true,__ATOMIC_ACQUIRE))return false;
     const uint32_t off=cbOffset(b.cb);
     uint32_t fsr=0;
     bool notify=false;
-    if(!read32(off+A830_SMMU_CB_FSR,&fsr) && (fsr&kFault)) {
+    bool checked=read32(off+A830_SMMU_CB_FSR,&fsr)==0;
+    if(checked && (fsr&kFault)) {
         if(__atomic_load_n(&b.enabled,__ATOMIC_ACQUIRE)) {
             uint32_t completed=0,issued=0;
             const bool sampled=b.cb==config_.cb_gpu && config_.platform.fences;
@@ -776,36 +781,69 @@ void A830Smmu::pollBank(Bank &b,const uint32_t *firstCompleted)
                 if(firstCompleted)completed=*firstCompleted;
             }
             const uint32_t recoveries=config_.status?__atomic_load_n(&config_.status->recoveries,__ATOMIC_RELAXED):0;
-            recordFault(b,fsr,true,sampled,completed,issued,recoveries);
+            checked=recordFault(b,fsr,true,sampled,completed,issued,recoveries);
             notify=true;
-        } else (void)acknowledgeFault(off,fsr);
+        } else checked=acknowledgeFault(off,fsr);
     }
     __atomic_store_n(&b.polling,false,__ATOMIC_RELEASE);
     if(notify && config_.platform.fault_notify)config_.platform.fault_notify(config_.platform.cookie);
+    return checked;
 }
-void A830Smmu::kickGpuPoll()
+bool A830Smmu::gpuNeedsPoll() const
 {
-    const auto &platform=config_.platform;
-    if(!platform.schedule_gpu_poll || !platform.fences || __atomic_load_n(&gpu_poll_,__ATOMIC_RELAXED))return;
-    const Bank &b=banks_[config_.cb_gpu];
-    if(b.irq_attached && !__atomic_load_n(&b.irq_off,__ATOMIC_ACQUIRE))return;
+    const Bank &gpu=banks_[config_.cb_gpu];
+    return config_.platform.schedule_gpu_poll && config_.platform.fences &&
+           (!gpu.irq_attached || __atomic_load_n(&gpu.irq_off,__ATOMIC_ACQUIRE));
+}
+void A830Smmu::kickGpuPoll(uint32_t priorCompleted,bool fenced)
+{
+    if(!gpuNeedsPoll())return;
+    const auto &p=config_.platform;
+    // The CP can finish before the producer publishes the timer request.
+    if(fenced && p.cancel_gpu_poll && !__atomic_load_n(&gpu_poll_,__ATOMIC_ACQUIRE)) {
+        uint32_t completed=0,issued=0;
+        p.fences(p.cookie,&completed,&issued);
+        if(completed==issued && pollBank(banks_[config_.cb_gpu],&priorCompleted))return;
+    }
+    armGpuPoll(priorCompleted,fenced);
+}
+void A830Smmu::armGpuPoll(uint32_t completed,bool fenced)
+{
+    uint64_t state=__atomic_load_n(&gpu_poll_,__ATOMIC_RELAXED);
+    for(;;) {
+        const uint64_t next=(state?state:GpuPollArmed|completed)|(fenced?0:GpuPollNeedsTimer);
+        if(state==next)return;
+        if(__atomic_compare_exchange_n(&gpu_poll_,&state,next,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED)) {
+            if(!state)config_.platform.schedule_gpu_poll(config_.platform.cookie,GpuPollUs);
+            return;
+        }
+    }
+}
+void A830Smmu::retireGpuPoll()
+{
+    const auto &p=config_.platform;
+    const uint64_t armed=__atomic_load_n(&gpu_poll_,__ATOMIC_ACQUIRE);
+    if(!p.cancel_gpu_poll || !armed || (armed&GpuPollNeedsTimer))return;
     uint32_t completed=0,issued=0;
-    platform.fences(platform.cookie,&completed,&issued);
-    armGpuPoll(completed);
-}
-void A830Smmu::armGpuPoll(uint32_t completed)
-{
-    uint64_t idle=0;
-    if(__atomic_compare_exchange_n(&gpu_poll_,&idle,(uint64_t(1)<<32)|completed,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED))
-        config_.platform.schedule_gpu_poll(config_.platform.cookie,GpuPollUs);
+    p.fences(p.cookie,&completed,&issued);
+    if(completed!=issued)return;
+    // Even a completed job can leave a terminating fault. Service it before cancelling the delayed call.
+    const uint32_t firstCompleted=uint32_t(armed);
+    if(pollBank(banks_[config_.cb_gpu],&firstCompleted) && p.cancel_gpu_poll(p.cookie)) {
+        uint64_t expected=armed;
+        if(__atomic_compare_exchange_n(&gpu_poll_,&expected,0,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))
+            __atomic_fetch_add(&gpu_poll_cancels_,1u,__ATOMIC_RELAXED);
+        else p.schedule_gpu_poll(p.cookie,GpuPollUs); // Storm IRQ marked the pending call while it was being cancelled.
+    }
 }
 void A830Smmu::runGpuPoll(bool accessible)
 {
+    __atomic_fetch_add(&gpu_poll_wakes_,1u,__ATOMIC_RELAXED);
     const uint64_t armed=__atomic_exchange_n(&gpu_poll_,0,__ATOMIC_ACQ_REL);
     if(!armed || !accessible)return;
     uint32_t completed=0,issued=0;
     config_.platform.fences(config_.platform.cookie,&completed,&issued);
-    if(completed!=issued)armGpuPoll(completed);
+    if(completed!=issued && gpuNeedsPoll())armGpuPoll(completed,!(armed&GpuPollNeedsTimer));
     const uint32_t firstCompleted=uint32_t(armed);
     pollBank(banks_[config_.cb_gpu],&firstCompleted);
 }

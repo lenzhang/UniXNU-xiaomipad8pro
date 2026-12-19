@@ -683,7 +683,6 @@ IOReturn A830Smmu::grantAperture(unsigned cb)
 IOReturn A830Smmu::releaseAll() {return hit("A830Smmu::releaseAll");}
 IOReturn A830Smmu::restore() {return hit("A830Smmu::restore");}
 void A830Smmu::poll() {hit("A830Smmu::poll");}
-void A830Smmu::kickGpuPoll() {hit("A830Smmu::kickGpuPoll");}
 /* The fault ring as a test fills it: drained in order into the bottom half's sink. */
 static std::vector<A830SmmuFault> faultsToDrain;
 unsigned A830Smmu::drainFaults(void (*sink)(void *,const A830SmmuFault &),void *context)
@@ -719,7 +718,7 @@ IOReturn NativeAdrenoGmuContext::bringUp(const NativeAdrenoGmuContextConfig &con
     ready_=true;used_=true;
     return config.map(config.map_cookie,&vm_);
 }
-static uint8_t buffers[GpuBufferCount][0x1c000];
+alignas(uint64_t) static uint8_t buffers[GpuBufferCount][0x1c000];
 /* pagani-gpu-va=16 as the real context answers on an SMMU without a 34-bit IAS or the 32 MiB of tables: the 4 GiB aperture.
  * UniXNU-piano (GPU-SLOTS): the macOS default is pagani-gpu-va=64 (DeviceInfo 0x20000000 + 0xFE0000000, a 36-bit input).
  * gpu/slots2: the macOS default is pagani-gpu-va=256, which is the 64 GiB request without paged mode (these runs' pool mode) and the

@@ -191,11 +191,20 @@ struct A830SmmuHostPlatform {
     uint32_t completed=0,issued=0;
     unsigned fence_reads=0;
     uint64_t poll_due=0;
+    A830Smmu *uncertainPollOnCancel=nullptr;
     static void schedule(void *cookie,uint32_t delay_us)
     {
         auto *p=static_cast<A830SmmuHostPlatform *>(cookie);
         MODEL_CHECK(!p->poll_due);
         p->poll_due=p->clock+delay_us;
+    }
+    static bool cancel(void *cookie)
+    {
+        auto *p=static_cast<A830SmmuHostPlatform *>(cookie);
+        if(!p->poll_due)return false;
+        if(p->uncertainPollOnCancel)p->uncertainPollOnCancel->kickGpuPoll(0,false);
+        p->poll_due=0;
+        return true;
     }
     void runPoll(A830Smmu &smmu,bool accessible)
     {

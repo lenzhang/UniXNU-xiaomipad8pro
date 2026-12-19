@@ -387,7 +387,11 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
         if(kind!=RingFenceNone && waiter_.stamp)
             waiter_.stamp(waiter_.cookie,seq,(source&NativeAdrenoRingSourceMask)|(reset?NativeAdrenoRingStampContext:0u));
         if(io_.barrier(io_.cookie)) {status=poison();break;}   /* dsb: every ring word lands before the CP sees WPTR */
-        if((status=writeWptr(end)))break;
+        const uint32_t priorCompleted=io_.published?__atomic_load_n(&fence_[1],__ATOMIC_ACQUIRE):0;
+        if((status=writeWptr(end))) {
+            if(io_.published)io_.published(io_.cookie,priorCompleted,false);
+            break;
+        }
         next_=end;++submissions_;
         cache_barrier_pending_=!framed;
         if(framed && !needBarrier)__atomic_fetch_add(&prologue_skips_,1u,__ATOMIC_RELAXED);
@@ -402,6 +406,7 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
             *fence=seq;
             if(reset)reset_pending_=false;
         }
+        if(io_.published)io_.published(io_.cookie,priorCompleted,kind!=RingFenceNone);
     } while(false);
     leave();
     return status;
