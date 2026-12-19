@@ -180,6 +180,26 @@ process, kept outside the repository) it also compiles that source; with
 `PIANO_CI_DAG`, `PIANO_CI_DAG_KERNEL`, `PIANO_CI_DAG_FUNCTIONS` and
 `PIANO_CI_STDLIB` it links, translates and encodes the captured render DAG.
 
+OpenGL (Apple's renderer over Metal, label `com.apple.metal.gl`) builds its shaders with the device SPI
+`newFunctionWithGLCoreIR:inputsDescription:functionType:` and each state-dependent variant with
+`newFunctionWithPluginData:bitcodeType:`. On `NAMDirectDevice` the record is translated in the client with the
+system's own GL compiler, as Apple's MTLCompiler does in its service: `libGLVMPlugin32023`'s
+`oglCodeGenServiceGenerateIR` makes the LLVM module, the renderer's `GLDBuiltins.bc` supplies the `gld_air.*`
+bodies, and the AIR bitcode takes the library path above. A variant keeps the generator's return data, which
+the pipeline reflection answers as `vertexPluginReturnData` / `fragmentPluginReturnData` (the property list
+the renderer binds its textures and samplers by). Every LLVM context installs a diagnostic handler first:
+LLVM's own handling of a bad record ends the process. The translation is serialized on a 16 MiB stack like
+the source compiler and kept by content. `DirectGLCompiler.inc`, `DirectGLTranslate.inc`,
+`DirectGLConvert.inc` and `DirectGLCoreIR.inc` hold it; GLSL ES records (`newFunctionWithGLESIR:`) are
+refused by name. The pure case of `direct/test-lazy-engine.sh` writes its records as LLVM IR text; with
+`PIANO_GL_CAPTURE_DIR` (records Apple's renderer handed its own device on this Mac, kept outside the
+repository) it builds those pipelines and compares reflection and plugin return data with Apple's.
+`direct/test-bundle-host.sh`'s `dm-97-gl-on-direct` runs the system's OpenGL renderer on the Direct device
+itself (the host transport hands it the device through `MTLCopyAllDevices` and answers the IOAccelerator
+enumeration). A GL frame is drawn with a viewport of negative height, which the raster operand module takes
+since its signed-dimension change: a `libpiano_a830_direct` built before that refuses the first draw
+(`viewport height is negative`), and the case reports that by name until the library is rebuilt.
+
 `direct/test-bundle-host.sh BUNDLE DIRECT-A830-BUILD OUTPUT-DIR` exercises the
 loaded bundle through Metal with simulated GPU and display transports. For
 both bundle types it checks automatic and placement heaps, concurrent and
