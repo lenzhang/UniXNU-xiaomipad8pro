@@ -110,8 +110,10 @@ flags=(-target "$arch-apple-macos14.0" -O2 -std=c++20 -DHAVE_PTHREAD -DHAVE_STRU
     -I "$source/include" -I "$source/src" -I "$source/src/freedreno/common"
     -I "$build/src/freedreno/registers/adreno" -I "$root/tooling/metal/turnip-a830/frontend")
 mkdir -p "$out/home/Library/Preferences" "$out/tmp"
-xcrun clang++ "${flags[@]}" -dynamiclib -Wl,-headerpad_max_install_names "$here/DirectBundleInterposer.cpp" "$direct/render/DirectRenderMock.cpp" \
-    "$library" -framework IOKit -framework CoreFoundation -o "$out/phase3-iokit.dylib" || { echo "CA-DESKTOP FAIL build: interposer"; exit 1; }
+# The interposer includes <Metal/Metal.h> since 28cf69817 (GL renderer SPI): build it as Objective-C++ like test-bundle-host.sh does.
+xcrun clang++ "${flags[@]}" -dynamiclib -Wl,-headerpad_max_install_names -x objective-c++ -Wno-deprecated-declarations \
+    "$here/DirectBundleInterposer.cpp" -x c++ "$direct/render/DirectRenderMock.cpp" -x none \
+    "$library" -framework IOKit -framework CoreFoundation -framework Foundation -framework Metal -o "$out/phase3-iokit.dylib" || { echo "CA-DESKTOP FAIL build: interposer"; exit 1; }
 xcrun install_name_tool -change @loader_path/libpiano_a830_direct.dylib "$library" "$out/phase3-iokit.dylib"
 codesign --force --sign - --timestamp=none "$out/phase3-iokit.dylib" 2>/dev/null
 xcrun clang++ -target "$arch-apple-macos14.0" -O2 -std=c++17 -fobjc-arc "$here/CADesktopHost.mm" -framework Foundation -framework Metal \
