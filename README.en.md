@@ -11,8 +11,8 @@ device repository.
 > **Step 3.6.79 developer-preview candidate (source only; public version and tag to be assigned).** Experimental, not for daily
 > use, not for non-developers. Installing needs an unlocked bootloader (which wipes the tablet) and a disk install can lose data;
 > installing to the disk of a unit other than the developers' two reference units is **not supported yet**. Installed Step 79
-> acceptance has passed on unit 1 (21 PASS / 0 FAIL); unit 2 acceptance and enforcement of per-unit identity are still open.
-> Read the [install guide](docs/INSTALL.en.md), the
+> acceptance has passed on unit 1 (21 PASS / 0 FAIL). Unit 2 is installed and verified, but its runner is HOLD on an NPU RAM
+> helper's lock-owner-name check (a test-script bug). Per-unit identity enforcement is still open. Read the [install guide](docs/INSTALL.en.md), the
 > [December 20 results](docs/results-20261220.md), and the disclaimer at the end of this page first.
 
 <p align="center">
@@ -75,8 +75,9 @@ Taken on unit 2 with `w49-r5u6`, 2026-12-06, unless noted. The GIFs are captured
 ## Support status
 
 ✅ only for what passed on the tablet (the note names unit and build); 🟡 partial; ❌ failed or never run on the tablet. The current
-candidate is **Step 3.6.79** (content commit `aabb30405`; later commits add packaging tools only). Unit 1 installed acceptance
-passed 21/0; unit 2 acceptance is still in progress. New results from 2026-12-19/20 come first below. A feature with no newer row keeps its old
+candidate is **Step 3.6.79** (content commit `aabb30405`; later commits add packaging tools only). Both reference units are
+installed and verified: unit 1's runner passed 21/0, while unit 2's runner is HOLD only on the NPU RAM helper lock-name issue.
+New results from 2026-12-19/20 come first below. A feature with no newer row keeps its old
 measurement date: **it was not re-tested on Step 3.6.79**. Historical per-feature results: [docs/STATUS.md](docs/STATUS.md);
 this round's evidence and host-test counts: [December 20 results](docs/results-20261220.md); the public release-notes draft:
 [English](docs/release-notes/draft-step-3.6.79-20261220.en.md) / [中文](docs/release-notes/draft-step-3.6.79-20261220.md).
@@ -85,7 +86,7 @@ this round's evidence and host-test counts: [December 20 results](docs/results-2
 |---|---|---|
 | ✅ | Boot from disk | the release kernel collection: 5 of 7 boots clean on both units (2026-12-06); now and then a boot freezes early and returns to fastboot by itself — reboot from fastboot or hold the power button (3 in about 50 boots on 12-06) |
 | ✅ | Boot selector / no-cover boot | the selector on `boot_a` picks the OS at power-on; boots without the cover (2026-12-01) |
-| ✅ | Boot presentation | a centred Apple logo generated on the device, a progress bar below it, and no debug text (unit 1 RAM and installed Step 79 cold-boot videos, 12-19/20; unit 2 pending) |
+| ✅ | Boot presentation | a centred Apple logo generated on the device, a progress bar below it, and no debug text (unit 1 RAM and installed cold-boot videos; unit 2 loader RAM boot plus installed cold-boot GUI gate, 12-19/20) |
 | ✅ | Desktop and Apps grid | the desktop stays clean after opening many apps; the Apps grid and icons work (unit 1 installed after-tour 36/36, 12-20). Grid composition still runs hot: Step 79 measured 168 render-server jobs/s with GPU median 1,100 MHz |
 | ✅ | Display and refresh | 120/60 Hz dynamic, 101.5 Hz and p50 8.3 ms after a reboot (unit 1, 12-06); TestUFO in Chrome at 120 fps (12-06); the GPU used to latch at 160 MHz after hours, the fix is in this release, soak pending |
 | ✅ | Brightness (manual) | set value and panel reading agree (unit 1, 12-06) |
@@ -117,7 +118,7 @@ this round's evidence and host-test counts: [December 20 results](docs/results-2
 | ❌ | IR remote transmit | refused safely (unit 2, 12-06); reception unconfirmed |
 | ❌ | USB host / OTG | the port is powered, but USB keyboards, mice and hubs fail to enumerate (unit 1, 12-06); in progress, ships later as a patch |
 | ❌ | External display, stylus, fingerprint | not supported in this release |
-| 🟡 | NPU / Hexagon low-level calls | unit 2 RAM proof: `rpcmem_alloc2`, FastRPC mapping, `dspqueue` create/export/write/close and 2.5 MB inline work (12-19); **not connected to Core ML**. Approximately 10 MB inline and queue re-creation after killing a client still fail |
+| 🟡 | NPU / Hexagon low-level calls | unit 2 RAM and installed proofs: `rpcmem_alloc2`, FastRPC mapping, `dspqueue` create/export/write/close and 2.5 MB inline work; installed probe B, checksum and killed-client exit passed (12-19/20). **Not connected to Core ML**. Approximately 10 MB inline and queue re-creation after killing a client still fail; HTP model execution is unproven |
 
 > **Step 79 thermal re-check (unit 1, 60 s):** Apps-grid render-server jobs/s = **168**; Weather process CPU = **181.1 %**.
 > Submission rates fell, but temperature did not improve. Smoothness and heat remain release-priority issues; do not claim a fix.

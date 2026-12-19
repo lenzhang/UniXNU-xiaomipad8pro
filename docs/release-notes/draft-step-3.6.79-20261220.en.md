@@ -3,8 +3,9 @@
 # DRAFT release notes — Step 3.6.79 candidate, December 20, 2026
 
 > **DRAFT: no public version or tag has been assigned.** This describes source candidate `aabb30405` plus tooling-only commit
-> `6b999047d`, not a published release. Unit 1's installed runner finished **21 PASS / 0 FAIL**; unit 2 acceptance is still
-> in progress, and a Step 3.6.80 may replace this candidate. Nothing here authorizes a publish.
+> `6b999047d`, not a published release. Both reference units are installed and verified. Unit 1's runner finished **21/0**;
+> unit 2's runner is HOLD only on an NPU RAM helper lock-name bug. A Step 3.6.80 may replace this candidate. Nothing here
+> authorizes a publish.
 >
 > **Developer preview; source only.** No Apple software, root volume, ready-to-flash image, vendor firmware or per-unit
 > calibration is distributed. Disk installation remains limited to the supported reference-unit layouts. Read
@@ -33,11 +34,12 @@ a two-unit installed Step 79 acceptance result. The detailed evidence is in [res
 - **Maps receives a real overflow fix.** The Vulkan visibility stream grows after a GMEM overflow instead of leaving later
   frames without the required visibility data. Fast-zoom camera drift remains a separate open issue.
 - **The boot looks like a boot, not a debug console.** Unit 1 RAM and installed cold-boot videos show a centred,
-  on-device-generated Apple logo and progress bar with no debug text. Unit 2's installed check remains.
+  on-device-generated Apple logo and progress bar with no debug text. Unit 2's loader also passed RAM and cold-boot GUI checks.
 - **Lower graphics submission overhead.** Eligible pipelined SYSMEM render passes share one kernel job, up to engine and ABI
   limits. Unit 1 measured grid render-server jobs/s 1,038 -> 168 and Weather 3,682 -> 529, but temperatures did not improve.
-- **Hexagon NPU low-level calls advanced.** Unit 2 RAM tests pass rpcmem allocation, FastRPC mapping, dspqueue operations and
-  2.5 MB inline. This is not a Core ML backend; larger inline allocation and post-kill queue re-creation still fail.
+- **Hexagon NPU low-level calls advanced.** Unit 2 RAM and installed tests pass rpcmem allocation, FastRPC mapping, dspqueue
+  operations, 2.5 MB inline, probe B/checksum and killed-client exit. This is not a Core ML backend; larger inline allocation,
+  post-kill queue re-creation and HTP model execution remain unproven or failing.
 - **Per-unit identity building blocks exist.** A private generator creates serial, MLB, ROM and UUID values without printing
   them; ADT and NVRAM plumbing carries serial/MLB/ROM. Enforcement is incomplete and is a **release blocker**, not a finished
   feature; see below.
@@ -56,9 +58,9 @@ re-benchmarked in that record. No benchmark binaries are included in this reposi
 
 | Evidence | Result |
 | --- | --- |
-| Installed Step 79 acceptance | **Unit 1 PASS 21/0; unit 2 IN PROGRESS** — no final two-unit verdict |
-| Unit 1 boot presentation | **Installed PASS** — lead-judged logo/login sequence with no sampled debug text |
-| Unit 2 NPU | **RAM PASS for listed low-level calls** — not Core ML; the remaining failures are listed below |
+| Installed Step 79 acceptance | **Both units installed + verified** — unit 1 runner 21/0; unit 2 HOLD only on NPU RAM helper lock-name bug; tour 34 ok / 2 exceptions |
+| Boot presentation | **Both units PASS** — unit 1 lead-judged video; unit 2 loader RAM + installed cold-boot GUI |
+| Unit 2 NPU | **RAM + installed PASS for listed low-level calls** — not Core ML; remaining failures below |
 | QuickTime, cameras, clean desktop/Apps grid, Chess, Blender launch | **Unit 1 installed PASS** — app tour 36/36; Blender alive 40 s |
 | Step 79 land chain | **Host PASS** — engine 166/0/4, bundle-host 240 cases, lazy engine, CA 12 scenarios, render suite |
 | FastRPC / dspqueue | **Host PASS** — 3,351,479/0 kernel checks, 5,527/0 port checks, 337/0 dspqueue checks |
@@ -82,7 +84,8 @@ The full current list is [known-issues.md](../known-issues.md). In particular:
 - **Maps camera drifts on fast zoom.** Installed Step 79 did record 0 visibility overflows and 0 direct failures.
 - **Music (FairPlay) does not work.**
 - **Blender's 3D viewport is black.** Its launch fix does not fix the viewport.
-- **NPU is not connected to Core ML; approximately 10 MB inline and post-kill queue creation fail.**
+- **NPU is not connected to Core ML; approximately 10 MB inline and post-kill queue creation fail.** HTP model execution is
+  also unproven after the first library staging read-back mismatch.
 - **Windowed OpenGL's renderer name reads `(null)`**, despite the successful Chess/glwin rendering proof.
 - Older RC1 findings not re-run on Step 79 are marked **NOT-RECHECKED** in the known-issues list, not silently closed.
 

@@ -2,7 +2,8 @@
 
 ## Step 3.6.79 candidate — December 20, 2026
 
-Unit 1's installed Step 79 runner passed **21/0**; unit 2 acceptance is still in progress. These are the current user-visible
+Both reference units are installed and verified. Unit 1's runner passed **21/0**; unit 2's runner is HOLD only on an NPU RAM
+helper's lock-owner-name bug (its installed verify, cold GUI, userland, cameras, NPU probe and GPU-fault rows passed). These are the current user-visible
 open items from the December 19/20 tablet work. A host test or targeted pre-package proof is not a two-unit Step 79 PASS. Evidence:
 [December 20 results](results-20261220.md).
 
@@ -26,9 +27,10 @@ open items from the December 19/20 tablet work. A host test or targeted pre-pack
 - **Music (FairPlay) does not work.**
 - **Blender starts, but its 3D viewport is black.** The out-of-process compiler fix is in Step 79; the remaining viewport
   refusal fixes are not.
-- **NPU is not a Core ML backend.** Unit 2's RAM proof passed rpcmem allocation, FastRPC mapping, dspqueue
-  create/export/write/close and 2.5 MB inline. Approximately 10 MB inline allocation fails, queue creation after killing a
-  client fails, and no Apple ML model is accelerated by this path.
+- **NPU is not a Core ML backend.** Unit 2's RAM and installed proofs passed rpcmem allocation, FastRPC mapping, dspqueue
+  create/export/write/close, 2.5 MB inline, probe B/checksum and killed-client exit. Approximately 10 MB inline allocation
+  fails, queue creation after killing a client fails, no Apple ML model is accelerated by this path, and HTP model execution is
+  unproven (the first library staging attempt failed its read-back check).
 - **Windowed OpenGL renderer name reads `(null)`** although Chess and glwin render. Installed Step 79 Chess passed on unit 1.
 
 ### Earlier candidate items not re-tested on Step 79

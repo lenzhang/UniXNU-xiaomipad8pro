@@ -12,18 +12,19 @@ One row per feature. A current status comes from a tablet run; host tests, analy
 
 ## Current candidate: Step 3.6.79 (2026-12-19/20 evidence)
 
-Content commit `aabb30405`; the following tooling-only commit is `6b999047d`. Unit 1's installed runner finished **21 PASS / 0
-FAIL**; unit 2 acceptance is still in progress, so this table is **not a final two-unit release PASS**. “Targeted proof” means the feature was measured on a tablet before
+Content commit `aabb30405`; the following tooling-only commit is `6b999047d`. Both reference units are installed and verified.
+Unit 1's runner finished **21 PASS / 0 FAIL**; unit 2's runner is HOLD only on an NPU RAM helper's lock-owner-name check,
+so this table is **not an unconditional release PASS**. “Targeted proof” means the feature was measured on a tablet before
 or while its Step 79 package was being prepared; it does not prove the whole candidate. Full evidence and host counts:
 [December 20 results](results-20261220.md).
 
 | Feature | Current status | Latest tablet evidence | Remaining limitation |
 | --- | --- | --- | --- |
-| Disk boot and persistent install | ✅ Unit 1 installed PASS; unit 2 pending | unit 1 Step 79 runner 21 PASS / 0 FAIL, 12-20 | no final two-unit visual/stability/recovery verdict yet |
-| Boot presentation | ✅ Unit 1 installed | unit 1 RAM + installed cold-boot videos: on-device Apple logo, progress, no debug text | unit 2 installed cold-boot check pending |
+| Disk boot and persistent install | ✅ Both units installed + verified | unit 1 runner 21/0; unit 2 disk install + verify, cold GUI, userland 5/0 and GPU-fault PASS | unit 2 runner HOLD only on NPU RAM helper lock-name bug; tour 34 ok / 1 not installed / 1 no_window |
+| Boot presentation | ✅ Both units installed | unit 1 lead-judged video; unit 2 loader RAM boot + installed cold-boot GUI PASS | no boot-presentation blocker in the current rows |
 | QuickTime video | ✅ Unit 1 installed | installed QuickTime colored-picture metric PASS, 12-20 | older decoder-session arena cap is not declared fixed |
-| Built-in cameras | 🟡 Partial | unit 1 installed camera rows PASS; Magnifier, Photo Booth and FaceTime discovery, 12-19/20 | picture quality, rear daylight focus and a complete call not re-checked |
-| Desktop after many apps | ✅ Unit 1 installed | after-tour desktop clean; tour 36/36, 12-20 | unit 2 after-tour visual gate pending |
+| Built-in cameras | 🟡 Partial | installed camera rows PASS on both units; Magnifier, Photo Booth and FaceTime discovery, 12-19/20 | picture quality, rear daylight focus and a complete call not re-checked |
+| Desktop after many apps | ✅ Unit 1 installed | after-tour desktop clean; tour 36/36, 12-20 | unit 2 tour: 34 ok / 1 not installed / 1 no_window |
 | Windowed OpenGL | ✅ Unit 1 installed | targeted Chess + glwin proof; installed Step 79 Chess PASS | renderer name is `(null)`; unit 2 re-check pending |
 | Blender | 🟡 Partial | installed Step 79 alive 40 s, 0 new crash reports | 3D viewport remains black; remaining refusal fixes are post-79 |
 | Apps grid / Weather heat | ❌ Measured, not fixed | unit 1 Step 79: grid 168 rs-jobs/s, GPU median 1100 MHz; Weather 181.1 % CPU, CPU median 104.8 °C / peak 107.3 °C | submission rates fell, but heat and smoothness remain release-priority defects |
@@ -32,7 +33,7 @@ or while its Step 79 package was being prepared; it does not prove the whole can
 | On-screen keyboard drag | 🟡 Partial | unit 1 Step 78, 12-19: 75-85 fps over Safari, 58-63 fps window drag | **17-22 fps over the bare desktop**; cause open |
 | Maps | 🟡 Partial | installed Step 79: 0 visibility overflows, 0 direct failures | fast-zoom camera drift remains open |
 | Music (FairPlay) | ❌ Not yet | owner-supplied current release fact, 12-20 | FairPlay playback does not work |
-| NPU / Hexagon low-level calls | 🟡 RAM only | unit 2, 12-19: rpcmem, FastRPC map, dspqueue operations and 2.5 MB inline pass | no Core ML backend; ~10 MB inline and post-kill queue re-creation fail |
+| NPU / Hexagon low-level calls | 🟡 Unit 2 RAM + installed | probe B, checksum, dspqueue operations and 2.5 MB inline PASS; killed client exits in 0.006 s | no Core ML backend; ~10 MB inline and post-kill queue re-creation fail; HTP model execution unproven |
 | Per-unit Mac identity | ❌ Release blocker | generator and ADT/NVRAM plumbing host-tested | generation is manual; omission silently keeps legacy shared serial; per-unit IOPlatformUUID unresolved |
 
 > **Step 79 heat measurements received (unit 1, 60 s):** Apps-grid render-server jobs/s = **168**; Weather process CPU =
