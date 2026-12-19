@@ -652,6 +652,82 @@ static void testOrdinaryForeignEvent(id<MTLDevice> device)
     puts("PASS foreign MTLEvent: signal and wait complete on the owning device in order");
 }
 
+static void testRenderOnlyCommandJoin(id<MTLDevice> device)
+{
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLTexture> texture = [device newTextureWithDescriptor:
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                          width:16 height:16 mipmapped:NO]];
+    auto encode = ^id<MTLCommandBuffer> {
+        id<MTLCommandBuffer> buffer = [queue commandBuffer];
+        auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = texture;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        [[buffer renderCommandEncoderWithDescriptor:pass] endEncoding];
+        return buffer;
+    };
+    auto orderMutex = std::make_shared<std::mutex>();
+    auto completionOrder = std::make_shared<std::vector<int>>();
+    auto record = ^(int index) {
+        return ^(id<MTLCommandBuffer>) {
+            std::lock_guard lock(*orderMutex);
+            completionOrder->push_back(index);
+        };
+    };
+
+    // Queue both buffers before the worker can start. QuartzCore's radial-gradient
+    // may_flush produces exactly this shape: independent, adjacent render-only CBs.
+    dispatch_sync(gDirectDeviceState->worker, ^{});
+    const uint64_t drains = gDirectDeviceState->renderDrains.load();
+    const uint64_t joined = gDirectDeviceState->joinedRenderBuffers.load();
+    dispatch_suspend(gDirectDeviceState->worker);
+    id<MTLCommandBuffer> first = encode();
+    id<MTLCommandBuffer> second = encode();
+    [first addCompletedHandler:record(1)];
+    [second addCompletedHandler:record(2)];
+    [first commit];
+    [second commit];
+    dispatch_resume(gDirectDeviceState->worker);
+    [first waitUntilCompleted];
+    [second waitUntilCompleted];
+    require(first.status == MTLCommandBufferStatusCompleted &&
+            second.status == MTLCommandBufferStatusCompleted,
+            "render-only join did not complete both buffers");
+    require(gDirectDeviceState->renderDrains.load() == drains + 1,
+            "two adjacent render-only buffers did not share one drain (got %llu, wanted %llu)",
+            (unsigned long long)(gDirectDeviceState->renderDrains.load() - drains), 1ULL);
+    require(gDirectDeviceState->joinedRenderBuffers.load() == joined + 1,
+            "the second render-only buffer was not joined");
+    require(*completionOrder == std::vector<int>({1, 2}),
+            "render-only join changed FIFO completion order");
+
+    // An event boundary is never folded into the preceding render batch, even
+    // when the event is already signaled and cannot park the worker.
+    id<MTLSharedEvent> event = [device newSharedEvent];
+    event.signaledValue = 1;
+    dispatch_sync(gDirectDeviceState->worker, ^{});
+    const uint64_t eventDrains = gDirectDeviceState->renderDrains.load();
+    const uint64_t eventJoined = gDirectDeviceState->joinedRenderBuffers.load();
+    dispatch_suspend(gDirectDeviceState->worker);
+    id<MTLCommandBuffer> plain = encode();
+    id<MTLCommandBuffer> waiting = encode();
+    [waiting encodeWaitForEvent:event value:1];
+    [plain commit];
+    [waiting commit];
+    dispatch_resume(gDirectDeviceState->worker);
+    [plain waitUntilCompleted];
+    [waiting waitUntilCompleted];
+    require(plain.status == MTLCommandBufferStatusCompleted &&
+            waiting.status == MTLCommandBufferStatusCompleted,
+            "event-separated render buffers did not complete");
+    require(gDirectDeviceState->renderDrains.load() == eventDrains + 2,
+            "an event boundary shared the preceding render drain");
+    require(gDirectDeviceState->joinedRenderBuffers.load() == eventJoined,
+            "an event-waiting buffer was joined");
+    puts("PASS render-only commands: adjacent CBs share one FIFO drain; event boundaries stay separate");
+}
+
 // ============================================================================
 // Real misuse still fails, with a detail naming the condition that fired.
 // ============================================================================
@@ -848,6 +924,7 @@ int main()
         testForeignEventEncoding(device);
         testForeignSharedEventWait(device);
         testOrdinaryForeignEvent(device);
+        testRenderOnlyCommandJoin(device);
         testMisuseStillFails(device);
         testListenerQueueResolution(device);
         puts("RESULT PASS");
