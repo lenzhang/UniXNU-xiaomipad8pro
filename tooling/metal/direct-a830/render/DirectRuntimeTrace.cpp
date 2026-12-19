@@ -482,6 +482,7 @@ void RuntimeTrace::set_trigger_path(std::string path)
 {
     std::lock_guard lock(mutex_);
     trigger_path_ = std::move(path);
+    capture_active_.store(false, std::memory_order_release);
     state_ = State::idle;
     next_check_ns_ = 0;
     clear_controls_locked();
@@ -787,6 +788,7 @@ bool RuntimeTrace::arm_parsed_locked(int frames, std::string pattern, bool descr
         images_active_.store(images_ && image_pass_limit_ > 0 && image_byte_limit_ > 0,
                              std::memory_order_release);
         register_trace(this);
+        capture_active_.store(true, std::memory_order_release);
         if (heap_)
         {
             active_heap_captures.fetch_add(1, std::memory_order_release);
@@ -798,11 +800,29 @@ bool RuntimeTrace::arm_parsed_locked(int frames, std::string pattern, bool descr
 
 void RuntimeTrace::frame()
 {
+    if (!capture_active_.load(std::memory_order_acquire))
+        return;
     std::lock_guard lock(mutex_);
     if (state_ != State::active || frames_left_ <= 0)
         return;
     if (--frames_left_ == 0)
         close_locked();
+}
+
+RuntimeTrace::PassOptions RuntimeTrace::pass_options() const
+{
+    if (!capture_active_.load(std::memory_order_acquire))
+        return {};
+    std::lock_guard lock(mutex_);
+    const bool active = state_ == State::active && frames_left_ > 0;
+    const bool text = active && !output_truncated_;
+    return {.locked = true, .text = text,
+            .images = active && images_ && image_byte_limit_ > 0 && !images_truncated_ &&
+                      image_passes_written_ < image_pass_limit_ && (!image_state_ || !image_state_->dir_failed),
+            .images_requested = images_active_.load(std::memory_order_relaxed),
+            .details = text && (!submits_ || !match_.empty() || descriptors_ || programs_),
+            .programs = text && programs_, .descriptors = text && descriptors_,
+            .submits = text && submits_, .has_match = !match_.empty()};
 }
 
 bool RuntimeTrace::capturing() const
@@ -990,6 +1010,8 @@ bool RuntimeTrace::programs() const
 
 bool RuntimeTrace::submits() const
 {
+    if (!capture_active_.load(std::memory_order_acquire))
+        return false;
     std::lock_guard lock(mutex_);
     return state_ == State::active && frames_left_ > 0 && submits_ && !output_truncated_;
 }
@@ -1245,6 +1267,7 @@ void RuntimeTrace::emit_image_manifest_line(std::string_view line)
 
 void RuntimeTrace::close_locked()
 {
+    capture_active_.store(false, std::memory_order_release);
     images_active_.store(false, std::memory_order_release);
     close_image_state_locked();
     emit_locked("capture-end captures=" + std::to_string(captures_), true);

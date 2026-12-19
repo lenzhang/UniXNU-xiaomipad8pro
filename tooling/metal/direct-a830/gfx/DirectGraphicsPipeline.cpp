@@ -817,9 +817,14 @@ bool DirectGraphicsPipeline::has_fragment() const { return impl_->has_fragment; 
 
 uint32_t DirectGraphicsPipeline::input_attachment_mask() const { return impl_->input_attachments; }
 
-StageUpload DirectGraphicsPipeline::prepare(Program program, const StageBindings& bindings) const
+void DirectGraphicsPipeline::trace_vertex_bindings(std::span<const GpuRange> buffers) const
 {
-    if (render::RuntimeTrace::any_capturing())
+    render::RuntimeTrace::pipeline_prepared(impl_->trace, Program::RenderingVertex, buffers);
+}
+
+StageUpload DirectGraphicsPipeline::prepare(Program program, const StageBindings& bindings, bool trace_bindings) const
+{
+    if (trace_bindings)
         render::RuntimeTrace::pipeline_prepared(impl_->trace, program, bindings.buffers);
     const auto index = program == Program::Fragment ? GFX_FRAGMENT : GFX_VERTEX;
     const auto& native = impl_->variant(program);

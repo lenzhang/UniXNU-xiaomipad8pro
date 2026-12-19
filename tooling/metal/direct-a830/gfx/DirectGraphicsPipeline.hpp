@@ -182,7 +182,8 @@ public:
     const Linkage& linkage(Pass pass) const;
     std::span<const uint8_t> constant_blob(Program program) const;
     std::span<const gfx_air_resource> resources(Program program) const;
-    StageUpload prepare(Program program, const StageBindings& bindings) const;
+    StageUpload prepare(Program program, const StageBindings& bindings, bool trace_bindings = true) const;
+    void trace_vertex_bindings(std::span<const GpuRange> buffers) const;
     bool can_bin() const;
     bool has_fragment() const;
     uint32_t input_attachment_mask() const;

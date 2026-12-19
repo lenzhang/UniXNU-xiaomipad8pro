@@ -179,6 +179,16 @@ public:
     // exhausted.
     void frame();
 
+    struct PassOptions {
+        bool locked = false;
+        bool text = false, images = false, images_requested = false, details = false;
+        bool programs = false, descriptors = false, submits = false, has_match = false;
+    };
+
+    // A pass sees one set of options. Idle encoding only loads the atomic;
+    // trigger polling and frame accounting still belong to submission.
+    PassOptions pass_options() const;
+
     // True while a capture is active, i.e. its pass and draw lines are being
     // emitted.
     bool capturing() const;
@@ -307,6 +317,7 @@ private:
     std::atomic<bool> split_{false};
     std::atomic<bool> live_controls_{false};
     std::atomic<bool> images_active_{false};
+    std::atomic<bool> capture_active_{false};
     int frames_left_ = 0;
     bool descriptors_ = false;
     bool programs_ = false;
