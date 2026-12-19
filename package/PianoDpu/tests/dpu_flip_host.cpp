@@ -2292,6 +2292,40 @@ static void directCrossbar(Rig &r)
   }
 }
 
+static void testPresentTiming()
+{
+  Rig r;
+  directCrossbar(r);
+  CHECK(r.ready() && !r.f.ring.on());
+  r.f.cfg.clean = 0;
+  FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800);
+  auto &timing = r.f.presentTiming;
+  timing.observedUs = r.hw.nowUs();
+  timing.pending = true;
+  r.hw.advance(350);
+  r.dpu.stallFrames = 2;
+  auto q = req(&a);
+  CHECK(r.f.request(q) == kPianoDpuFlipShown);
+  CHECK(!timing.pending && timing.late[2] == 1 && timing.fenceToFlush[2] == 1);
+
+  timing.pending = true;
+  CHECK(r.f.request(q) == kPianoDpuFlipShown);
+  CHECK(timing.pending && timing.late[2] == 1);   // no base flush for a reshow
+
+  timing.observedUs = 0;
+  r.dpu.frameCount = r.dpu.rightFrameCount = UINT32_MAX;
+  const auto bonded = r.f.flushTo(r.f.current, r.f.path.flushMask);
+  CHECK(bonded.ok && bonded.acceptedFrame && bonded.frame == 0 && r.dpu.frameCount == 1);
+  CHECK(timing.late[0] == 1 && !timing.late[1] && !timing.latchTimeouts);
+
+  timing.pending = true;
+  r.dpu.latchNever = true;
+  q = req(&b);
+  CHECK(r.f.request(q) == kPianoDpuFlipLatch);
+  CHECK(timing.latchTimeouts == 1 && timing.late[0] == 1 && timing.late[2] == 1);
+  std::puts("PianoDpu present timing: late CTL acceptance, fence timestamp, reshow, bonded wrap and timeout");
+}
+
 static void testLatchTimer()
 {
   const auto polls = [](bool enabled, bool irq) {
@@ -4095,14 +4129,20 @@ static uint64_t bgraSessionHash(bool yuvSwitch, bool ubwcSwitch = false)
 #endif
   FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800), glyph(kXnuDramBase + 0x6000000, 65536);
   r.dpu.writes.clear();
+  auto &timing = r.f.presentTiming;
   auto q = req(&a);
+  timing.observedUs = r.hw.nowUs();
+  timing.pending = true;
   CHECK(r.f.request(q) == kPianoDpuFlipShown);
   auto c = cursorReq(&glyph);
   CHECK(r.f.requestCursor(c) == PianoDpuCursorResult::shown);
   c = cursorReq(&glyph, 1590, 200);
   CHECK(r.f.requestCursor(c) == PianoDpuCursorResult::shown);
   q = req(&b);
+  timing.observedUs = r.hw.nowUs();
+  timing.pending = true;
   CHECK(r.f.request(q) == kPianoDpuFlipShown);
+  CHECK(timing.late[0] == 2);
   CHECK(r.f.clearCursor());
   q = req(nullptr);
   CHECK(r.f.request(q) == kPianoDpuFlipShown);
@@ -4865,6 +4905,7 @@ int main(int argc, char **argv)
   testCheckSurface();
   testCadence();
   testFlipRing();
+  testPresentTiming();
   testLatchTimer();
   testRgbScaler();
   testDirectScanout();

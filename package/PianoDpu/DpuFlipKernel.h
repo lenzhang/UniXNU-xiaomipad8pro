@@ -21,7 +21,7 @@ namespace scaler { struct Snapshot; }
 void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t smmuLevel, bool reserveDp, uint32_t measuredFramePeriodUs);
 
 // PianoDpu::callPlatformFunction: true when name is "PianoDpuFlip" (PianoDpuFlipClient.h), with *result set.
-bool flipFunction(const OSSymbol *name, void *request, void *handoff, void *cursor, IOReturn *result);
+bool flipFunction(const OSSymbol *name, void *request, void *handoff, void *cursor, void *fenceObservedUs, IOReturn *result);
 IOReturn scaleRecoveryFunction(void *op, void *source);
 // K11 #6: the vsync clients (PianoDpuVblank; p2 the IOInterruptEventSource on arm), with *result set.
 bool vblankFunction(void *request, void *source, void *timestamp, IOReturn *result);

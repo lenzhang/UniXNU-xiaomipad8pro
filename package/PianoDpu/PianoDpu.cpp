@@ -634,7 +634,7 @@ IOReturn PianoDpu::callPlatformFunction(const OSSymbol *name, bool wait, void *p
   IOReturn result = kIOReturnUnsupported;
   if (fDpArena && name && name->isEqualTo(pianodpd::kScanoutFunction))
     return dp::dpScanoutRequest(p1, p2, p3, static_cast<OSObject *>(p4));
-  if (flipFunction(name, p1, p2, p3, &result)) return result;
+  if (flipFunction(name, p1, p2, p3, p4, &result)) return result;
   if (name && name->isEqualTo(kPianoDpuScaleRecoveryFunction))
     return scaleRecoveryFunction(p1, p2);
   if (name && name->isEqualTo(kPianoDpuVblankFunction)) {   // K11 #6: the vsync clients (NativeGopDisplay's ticks)

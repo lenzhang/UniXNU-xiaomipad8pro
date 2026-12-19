@@ -1150,7 +1150,7 @@ IOReturn scaleRecoveryFunction(void *operation, void *eventSource)
   return result;
 }
 
-bool flipFunction(const OSSymbol *name, void *request, void *handoff, void *directCursor, IOReturn *result)
+bool flipFunction(const OSSymbol *name, void *request, void *handoff, void *directCursor, void *fenceObservedUs, IOReturn *result)
 {
   const OSSymbol *ours = __atomic_load_n(&gSymbol, __ATOMIC_ACQUIRE);
   if (!name || !ours || !name->isEqualTo(ours)) return false;
@@ -1234,6 +1234,9 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, void *dire
     return true;
   }
   const bool before = gFlipper.watching();
+  auto &timing = gFlipper.presentTiming;
+  timing.pending = r->surface && !scale;
+  timing.observedUs = reinterpret_cast<uintptr_t>(fenceObservedUs);
   if (direct)
     gFlipper.requestDirect(*static_cast<PianoDpuDirectRequest *>(request), static_cast<PianoDpuCursorRequest *>(directCursor));
   else if (scale)
@@ -1244,6 +1247,7 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, void *dire
     gFlipper.requestUbwc(*static_cast<flip::UbwcRequest *>(request));
   else
     gFlipper.request(*r, kind == kPianoDpuFlipProducerComplete);
+  timing.pending = false;
   if (!r->surface && dp::dpScanoutBlocksDirect() && !gFlipper.directBusy() && !cursorYieldRequested())
     IOLockWakeup(lock, &gFlipper, false);
   const bool after = gFlipper.watching();
@@ -1492,6 +1496,38 @@ void registerCleanSkipSysctl()
   sysctl_register_oid(&oid);
 }
 
+int presentTimingSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  const auto &timing = gFlipper.presentTiming;
+  const auto get = [](const uint64_t &counter) {
+    return static_cast<unsigned long long>(__atomic_load_n(&counter, __ATOMIC_RELAXED));
+  };
+  char report[448];
+  const int n = snprintf(report, sizeof report,
+      "late_vsyncs_0/1/2/3/4+=%llu/%llu/%llu/%llu/%llu latch_timeouts=%llu "
+      "fence_to_flush_us_<100/250/500/1000/2000/4000/8000/overflow=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu",
+      get(timing.late[0]), get(timing.late[1]), get(timing.late[2]), get(timing.late[3]), get(timing.late[4]),
+      get(timing.latchTimeouts), get(timing.fenceToFlush[0]), get(timing.fenceToFlush[1]), get(timing.fenceToFlush[2]),
+      get(timing.fenceToFlush[3]), get(timing.fenceToFlush[4]), get(timing.fenceToFlush[5]), get(timing.fenceToFlush[6]),
+      get(timing.fenceToFlush[7]));
+  return SYSCTL_OUT(req, report, n + 1);
+}
+
+void registerPresentTimingSysctl()
+{
+  static struct sysctl_oid oid;
+  if (oid.oid_name) return;
+  oid.oid_parent = &sysctl__machdep_children;
+  oid.oid_number = OID_AUTO;
+  oid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  oid.oid_name = "piano_dpu_present_timing";
+  oid.oid_handler = presentTimingSysctl;
+  oid.oid_fmt = "A";
+  oid.oid_descr = "PianoDpu acceptance lateness and observed producer fence-to-flush latency histograms";
+  oid.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&oid);
+}
+
 }  // namespace
 
 void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t smmuLevel, bool reserveDp, uint32_t measuredFramePeriodUs)
@@ -1635,6 +1671,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   if (!ready) return;
   owner->setProperty("piano-dpu-scaler", cfg.scaler ? 1ULL : 0ULL, 32);
   if (cfg.latch2Stage) owner->setProperty("piano-dpu-latch-2stage", 1ULL, 32);
+  registerPresentTimingSysctl();
   __atomic_store_n(&gServing, true, __ATOMIC_RELEASE);
   if (dpReady) dp::dpPanelReady();
   // The watch: every piano-dpu-watch s while a surface is on the panel, else asleep until one is (an idle desktop on the boot

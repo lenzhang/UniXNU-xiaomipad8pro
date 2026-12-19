@@ -389,11 +389,42 @@ inline uint64_t rearmWaitUs(uint32_t rearmMs, uint32_t probes)
 struct Latch {
   bool ok = false;
   bool readback = false;   // not a missed latch: a programmed word did not read back (the registers' state is not known)
+  bool acceptedFrame = false;
   uint32_t us = 0, irqs = 0, slices = 0, flush = 0;
   uint32_t mask = 0;       // the CTL_FLUSH bits this flush wrote (the base plan's, the cursor's, or both)
   uint32_t frame = 0;      // INTF1's FRAME_COUNT at the latch as observed (0: no flush went out)
 };
 static_assert(kPianoDpuCursorPipeFlush == overlay::kCursorFlush, "the client's cursor pipe flush bit is DMA4's (DpuHw.h kPipes)");
+
+struct PresentTiming {
+  static constexpr uint64_t kFenceUpperUs[] = {100, 250, 500, 1000, 2000, 4000, 8000};
+  uint64_t fenceToFlush[8]{}, late[5]{}, latchTimeouts = 0;
+  uint64_t observedUs = 0;
+  bool pending = false;
+
+  void flush(uint64_t now)
+  {
+    pending = false;
+    if (!observedUs || observedUs > now) return;
+    const uint64_t elapsed = now - observedUs;
+    unsigned bin = 0;
+    while (bin < sizeof kFenceUpperUs / sizeof *kFenceUpperUs && elapsed >= kFenceUpperUs[bin])
+      ++bin;
+    __atomic_fetch_add(&fenceToFlush[bin], 1, __ATOMIC_RELAXED);
+  }
+
+  void latch(const Latch &l, uint32_t before)
+  {
+    if (!l.ok && !l.acceptedFrame) {
+      __atomic_fetch_add(&latchTimeouts, 1, __ATOMIC_RELAXED);
+      return;
+    }
+    const uint32_t edges = l.frame - before;
+    if (edges >= 0x80000000u) return;   // counter reset, rather than 32-bit wrap
+    const unsigned bin = edges <= 1 ? 0 : edges >= 5 ? 4 : edges - 1;
+    __atomic_fetch_add(&late[bin], 1, __ATOMIC_RELAXED);
+  }
+};
 
 // piano-dpu-cadence: what a period of flips showed (the 120 Hz analysis, private notes GPU-120.md: the interval between two latched
 // flips of new surfaces is the presented cadence; the CPU part before the flush decides whether one period of 8.333 ms is enough).
@@ -502,6 +533,7 @@ class Flipper {
 
   Hw &hw;
   Config cfg;
+  PresentTiming presentTiming;
   uint32_t framePeriodUs = 0;   // the running frame period when the idle refresh lowered the rate, else 0 (latchLimitUs)
   uint32_t measuredFramePeriodUs = 0;  // slower of the bonded links at the boot survey
   FlipPath path;
@@ -880,7 +912,8 @@ class Flipper {
           left = a;
           right = b;
           accepted = true;
-          l.frame = a;   // the frame counter as the flush was first seen done: the latch's (present() leaves it)
+          l.frame = a;   // the acceptance edge, including counter wrap through zero
+          l.acceptedFrame = true;
         }
       }
       if (l.us >= limit) {
@@ -967,7 +1000,7 @@ class Flipper {
     // Every answer passes done(): a request's flushMask and latchFrame (the flip trace) are read from it.
     const auto done = [&](Latch l) {
       l.mask = flush | cursorMask;
-      if (l.ok && !l.frame) l.frame = frames();
+      if (l.ok && !l.acceptedFrame && !l.frame) l.frame = frames();
       lastLatch = l;
       return l;
     };
@@ -1029,11 +1062,22 @@ class Flipper {
     vsyncOn();
     if (frame) programFrame(*frame);
     hw.barrier();
+    const bool sample = presentTiming.pending && frame && frame->surface && flush;
+    const uint32_t frameBefore = sample ? frames() : 0;
+    const uint64_t flushUs = sample ? hw.nowUs() : 0;
     hw.wr(path.flushPa(), flush | cursorMask);
     hw.barrier();
     // A second edge drains a replaced glyph before its IOVA can be recycled.
     Latch l = requireFrame || retire ? waitDirectLatch(scalerStaged ? scalerLatchLimitUs() : latchLimitUs())
                                     : waitLatch(waitMask);
+    if (sample) {
+      presentTiming.flush(flushUs);
+      if (l.ok && !l.acceptedFrame) {
+        l.frame = frames();
+        l.acceptedFrame = true;
+      }
+      presentTiming.latch(l, frameBefore);
+    }
     vsyncOff();
     if (l.ok && cursorAsyncPending && ((waitMask & overlay::kCursorFlush) || !(l.flush & overlay::kCursorFlush))) {
       cursorAsyncPending = false;

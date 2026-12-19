@@ -1071,6 +1071,7 @@ struct NativeGopDisplay::SwapState : gopswap::SwapChainTimeline {
     } surfFencePick;
 
     // Only copyLoop and synchronous calls from it use this section.
+    uint64_t fenceObservedUs = 0;
     Job current, retry, shadow;
     gopdirect::Layer layer;
     gopdirect::VideoSurface videoPixels;
@@ -4540,7 +4541,8 @@ bool __attribute__((noinline)) NativeGopDisplay::dpuFlip(IOSurface *surface, Pia
         return false;
     }
     void *handoff = producerComplete ? reinterpret_cast<void *>(kPianoDpuFlipProducerComplete) : nullptr;
-    const IOReturn result = fDpu->callPlatformFunction(fDpuFlipSymbol, false, request, handoff, nullptr, nullptr);
+    void *fence = producerComplete && surface ? reinterpret_cast<void *>(uintptr_t(fSwapTimeline->fenceObservedUs)) : nullptr;
+    const IOReturn result = fDpu->callPlatformFunction(fDpuFlipSymbol, false, request, handoff, nullptr, fence);
     OSSafeReleaseNULL(memory);
     if (result == kIOReturnOffline)
         markScaleTerminal();
@@ -4605,8 +4607,9 @@ uint32_t __attribute__((noinline)) NativeGopDisplay::callDirect(PianoDpuDirectRe
     request.flip.version = kPianoDpuDirectVersion;
     if (!findFlipService())
         return kPianoDpuFlipOff;
+    void *fence = request.flip.surface ? reinterpret_cast<void *>(uintptr_t(fSwapTimeline->fenceObservedUs)) : nullptr;
     const auto status = fDpu->callPlatformFunction(fDpuFlipSymbol, false, &request,
-        reinterpret_cast<void *>(kPianoDpuFlipDirect), cursor, nullptr);
+        reinterpret_cast<void *>(kPianoDpuFlipDirect), cursor, fence);
     if (status == kIOReturnOffline)
         markScaleTerminal();
     const uint32_t result = status == kIOReturnSuccess || status == kIOReturnOffline ? request.flip.result : kPianoDpuFlipOff;
@@ -6452,6 +6455,7 @@ void NativeGopDisplay::copyLoop()
             continue;
         }
         const bool covered = job.fenced && answered && retired;
+        fSwapTimeline->fenceObservedUs = covered ? ticketNowUs() : 0;
         bool flipped = false;
         IOLockLock(fCopyLock);
         if (fPanelNeedsFull) {
@@ -6490,6 +6494,7 @@ void NativeGopDisplay::copyLoop()
             const bool finished = runJob(job, retired, covered, &flipped, drawAt ? &shown : nullptr);
             settled = finished || (!job.scaledWidth && !fScaledPixels);
         }
+        fSwapTimeline->fenceObservedUs = 0;
         IOLockLock(fCopyLock);
         if (fShotEnabled)
             fCapture.finishWrite();
