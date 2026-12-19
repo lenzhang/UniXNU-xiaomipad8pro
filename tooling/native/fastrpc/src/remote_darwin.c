@@ -248,6 +248,7 @@ struct PfMapRec {
     uint32_t refs;
     uint64_t length, vaddr;
     void *va;
+    int kernel;                                      /* 1: the kernel's MEM_MAP registered it (0: the diagnostic below) */
 };
 static struct PfMapRec gMaps[PF_MAP_SLOTS];
 static pthread_mutex_t gMapLock = PTHREAD_MUTEX_INITIALIZER;
@@ -263,6 +264,14 @@ static struct PfMapRec *mapSlot(void) {
         if (gMaps[i].fd == 0) return &gMaps[i];
     return NULL;
 }
+/* PIANO_FASTRPC_MMAP=skip: a DIAGNOSTIC for the one open point of the dspqueue analysis (is the kernel's MEM_MAP
+ * needed on the bypass bank, or does the shell's create_queue resolve the fd without it?). The registration then
+ * lives in the port's own table only and the kernel is never asked; dspqueue_create's create_queue answers what
+ * the shell makes of an fd it was never told about. Never a default; read at every call so a test can flip it. */
+static int mmapSkipKernel(void) {
+    const char *e = getenv("PIANO_FASTRPC_MMAP");
+    return e && !strcmp(e, "skip");
+}
 static int mapFlagsOk(uint32_t flags) {
     /* upstream: 0 <= flags < FASTRPC_MAP_MAX (FASTRPC_MAP_FD_NOMAP + 1) and not the reserved one; plus the SDK's
      * extended form of the delayed map, the one flag above that range ggml-hexagon asks for. */
@@ -276,7 +285,8 @@ int fastrpc_mmap(int domain, int fd, void *addr, int offset, size_t length, enum
     if (!mapFlagsOk((uint32_t)flags)) return AEE_EBADPARM;
     PfTransport *t = pf_port_transport();
     if (!t || !t->invoke) return AEE_ECONNREFUSED;
-    if (!t->mem_map) return AEE_EUNSUPPORTED;       /* a kernel without the MEM_MAP selector */
+    const int skip = mmapSkipKernel();
+    if (!t->mem_map && !skip) return AEE_EUNSUPPORTED;   /* a kernel without the MEM_MAP selector */
     /* The slot is taken under the lock before the kernel is asked (with no reference yet: a lookup during the
      * registration answers AEE_ERPC), so two maps of one fd cannot both reach the kernel. */
     pthread_mutex_lock(&gMapLock);
@@ -285,27 +295,27 @@ int fastrpc_mmap(int domain, int fd, void *addr, int offset, size_t length, enum
     if (slot) nErr = AEE_EALREADY;
     else {
         slot = mapSlot();
-        if (slot) *slot = (struct PfMapRec){fd, 0, 0, 0, NULL};
+        if (slot) *slot = (struct PfMapRec){fd, 0, 0, 0, NULL, 0};
         else nErr = AEE_ENOMEMORY;
     }
     pthread_mutex_unlock(&gMapLock);
     if (nErr) return nErr;
     uint64_t vaddr = 0;
     int32_t dspStatus = 0;
-    const int rc = t->mem_map(t, fd, (uint32_t)flags, 0, length, &vaddr, &dspStatus);
+    const int rc = skip ? 0 : t->mem_map(t, fd, (uint32_t)flags, 0, length, &vaddr, &dspStatus);
     if (rc) {
         if (pfTraceEnabled())
             fprintf(stderr, "fastrpc-user: fastrpc_mmap(fd %d, flags %#x, %zu bytes) -> transport=%d dsp=0x%x\n",
                     fd, (unsigned)flags, length, rc, (unsigned)dspStatus);
         pthread_mutex_lock(&gMapLock);
-        if (mapOf(fd) == slot) *slot = (struct PfMapRec){0, 0, 0, 0, NULL};
+        if (mapOf(fd) == slot) *slot = (struct PfMapRec){0, 0, 0, 0, NULL, 0};
         pthread_mutex_unlock(&gMapLock);
         if (rc == ENOTTY || dspStatus == (int32_t)(DSP_AEE_EOFFSET + AEE_EUNSUPPORTED)) return AEE_EUNSUPPORTED;
         if (rc == EINVAL) return AEE_EBADPARM;
         return AEE_EFAILED;
     }
     pthread_mutex_lock(&gMapLock);
-    *slot = (struct PfMapRec){fd, 1, length, vaddr, addr};
+    *slot = (struct PfMapRec){fd, 1, length, vaddr, addr, !skip};
     pthread_mutex_unlock(&gMapLock);
     return 0;
 }
@@ -322,12 +332,18 @@ int fastrpc_munmap(int domain, int fd, void *addr, size_t length) {
     if (m && m->refs > 1) nErr = AEE_EBADPARM;      /* references taken by queue packets are still outstanding */
     pthread_mutex_unlock(&gMapLock);
     if (nErr) return nErr;
+    if (!m->kernel) {                               /* PIANO_FASTRPC_MMAP=skip: the kernel never heard of it */
+        pthread_mutex_lock(&gMapLock);
+        if (mapOf(fd) == m) *m = (struct PfMapRec){0, 0, 0, 0, NULL, 0};
+        pthread_mutex_unlock(&gMapLock);
+        return 0;
+    }
     if (!t->mem_unmap) return AEE_EUNSUPPORTED;
     int32_t dspStatus = 0;
     const int rc = t->mem_unmap(t, fd, m->vaddr, m->length, &dspStatus);
     if (rc) return rc == ENOTTY ? AEE_EUNSUPPORTED : rc == EINVAL ? AEE_EBADPARM : AEE_EFAILED;
     pthread_mutex_lock(&gMapLock);
-    if (mapOf(fd) == m) *m = (struct PfMapRec){0, 0, 0, 0, NULL};
+    if (mapOf(fd) == m) *m = (struct PfMapRec){0, 0, 0, 0, NULL, 0};
     pthread_mutex_unlock(&gMapLock);
     return 0;
 }

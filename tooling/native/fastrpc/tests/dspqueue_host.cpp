@@ -83,6 +83,7 @@ struct Fake {
 static Fake g;
 static PfTransport gTransport;
 
+static const unsigned kMissWorkMs = 120;          // the fake DSP's work behind a missed early wakeup
 static void busyWaitUs(unsigned us) {
     const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(us);
     while (std::chrono::steady_clock::now() < until) {}
@@ -213,7 +214,10 @@ static bool processAll(std::unique_lock<std::mutex> &lock) {
                 // wake the CPU early, finish the work, then answer
                 writeWakeup(q, g.earlyWakeupDelayUs);
                 lock.unlock();
-                busyWaitUs(g.earlyWakeupMiss ? 8000 : g.earlyWakeupDelayUs / 2);   // the DSP's work
+                // the DSP's work. A miss is a response that comes long after the reader's 2.5 ms wait is over: long
+                // enough that a test thread descheduled for tens of ms on a busy host still finds it missing
+                if (g.earlyWakeupMiss) std::this_thread::sleep_for(std::chrono::milliseconds(kMissWorkMs));
+                else busyWaitUs(g.earlyWakeupDelayUs / 2);
                 lock.lock();
             }
             std::vector<uint8_t> rsp;
@@ -822,9 +826,10 @@ static void early_wakeup(void) {
     CHECK_S(dspqueue_get_stat(q, DSPQUEUE_STAT_EARLY_WAKEUP_MISSES, &v), 0);
     CHECK_EQ(v, 0u);
     CHECK(roundTrip(q, 64, 2));
-    // the response misses the wait (it asks for 9 ms, more than the 2.5 ms a reader waits at most): the
-    // reader consumes the wakeup, waits, gives up on it (AEE_EWOULDBLOCK from the one read, a miss counted),
-    // and a blocking read then goes on waiting for the response, which arrives a few ms later
+    // the response misses the wait (the wakeup says 9 ms and the response comes much later still, more than the
+    // 2.5 ms a reader waits at most): the reader consumes the wakeup, waits, gives up on it (AEE_EWOULDBLOCK from
+    // the one read, a miss counted), and a blocking read then goes on waiting for the response, which arrives
+    // kMissWorkMs after the wakeup
     setKnob([&] {g.earlyWakeupDelayUs = 9000; g.earlyWakeupMiss = true;});
     std::vector<uint8_t> msg(40, 3);
     CHECK_S(dspqueue_write(q, 0, 0, nullptr, 40, msg.data(), kTimeoutUs), 0);
@@ -920,7 +925,10 @@ static void errors_and_fallbacks(void) {
     CHECK_EQ(v, 0u);
     const unsigned signals = g.rpc[8].load();
     CHECK(roundTrip(q, 100, 2));
-    CHECK_EQ(g.rpc[8].load(), signals + 1u);        // a signal for every packet
+    // a signal for every packet, both ways: the write's and the read's "space freed". The send thread keeps its
+    // request as a mask, so the two merge into one RPC when the first is still waiting: one or two, never none
+    const unsigned sent = g.rpc[8].load() - signals;
+    CHECK(sent >= 1u && sent <= 2u);
     CHECK_S(dspqueue_close(q), 0);
 
     // the queue is still imported on the DSP: close refuses until it is not

@@ -860,6 +860,21 @@ static void buffer_maps(void)
     CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, fc, c, 0, 4096, FASTRPC_MAP_FD), AEE_EUNSUPPORTED);
     CHECK_S(fastrpc_buffer_ref(CDSP_DOMAIN_ID, fc, 0, &va, &size), AEE_ENOSUCHMAP);
     CHECK_S(fastrpc_munmap(CDSP_DOMAIN_ID, fb, b, 8192), AEE_EUNSUPPORTED);
+    // the diagnostic switch (PIANO_FASTRPC_MMAP=skip), the measurement of whether the kernel's MEM_MAP is needed at
+    // all: the registration lives in the port's table only and the kernel is not asked, even a kernel that has no
+    // selector, and the buffer lookups the queue makes still answer
+    setenv("PIANO_FASTRPC_MMAP", "skip", 1);
+    const unsigned mapsBefore = gFake.memMapCalls, unmapsBefore = gFake.memUnmapCalls;
+    CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, fc, c, 0, 4096, FASTRPC_MAP_FD), 0);
+    CHECK_S(fastrpc_buffer_ref(CDSP_DOMAIN_ID, fc, 0, &va, &size), 0);
+    CHECK(va == c);
+    CHECK_EQ(size, 4096);
+    CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, fc, c, 0, 4096, FASTRPC_MAP_FD), AEE_EALREADY);
+    CHECK_S(fastrpc_munmap(CDSP_DOMAIN_ID, fc, c, 4096), 0);
+    CHECK_S(fastrpc_buffer_ref(CDSP_DOMAIN_ID, fc, 0, &va, &size), AEE_ENOSUCHMAP);
+    unsetenv("PIANO_FASTRPC_MMAP");
+    CHECK_EQ(gFake.memMapCalls, mapsBefore);
+    CHECK_EQ(gFake.memUnmapCalls, unmapsBefore);
     pf_transport_override = &gFakeTransport;
     // the shell's refusal names itself: unsupported or failed, and no registration stays behind
     gFake.memMapRefuse = DSP_EUNSUPPORTED;
