@@ -1359,10 +1359,18 @@ static int flagSysctl(struct sysctl_oid *oid, void *arg, int, struct sysctl_req 
     return 0;
 }
 
-// One internal panel uses the watch. Keep its control outside the framebuffer's typed allocation.
-static uint32_t gGpuFenceWatch;
+// The built-in worker's cumulative counters. Keep them outside the typed allocation.
 static struct sysctl_oid gGpuFenceWatchOid;
-static uint64_t gGpuWatchWakes, gGpuWatchTimeouts;
+static uint64_t gGpuWatchWakes, gGpuWatchTimeouts, gGpuFencePollTicks;
+
+static int gpuFenceWaitSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    char report[128];
+    const int n = snprintf(report, sizeof report, "irq=%llu safety=%llu poll_ticks=%llu",
+        __atomic_load_n(&gGpuWatchWakes, __ATOMIC_RELAXED), __atomic_load_n(&gGpuWatchTimeouts, __ATOMIC_RELAXED),
+        __atomic_load_n(&gGpuFencePollTicks, __ATOMIC_RELAXED));
+    return SYSCTL_OUT(req, report, n + 1);
+}
 
 static inline uint64_t ticketNowUs()
 {
@@ -2188,16 +2196,14 @@ bool NativeGopDisplay::startOnce(IOService *provider)
         GOPLOG("GPU scanout presenter active (machdep.native_gop_gpu_presenter)\n");
     }
     if (!fExternal && fGpuFences && fGpuFenceSymbol) {
-        __atomic_store_n(&gGpuFenceWatch, 1u, __ATOMIC_RELEASE);
         auto &oid = gGpuFenceWatchOid;
         oid.oid_parent = &sysctl__machdep_children;
         oid.oid_number = OID_AUTO;
-        oid.oid_kind = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
-        oid.oid_arg1 = &gGpuFenceWatch;
-        oid.oid_name = "native_gop_fence_watch";
-        oid.oid_handler = flagSysctl;
-        oid.oid_fmt = "I";
-        oid.oid_descr = "NativeGopDisplay internal-panel fence watch (0 off, 1 use the GPU fence IRQ when available)";
+        oid.oid_kind = static_cast<int>(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        oid.oid_name = "native_gop_fence_wait";
+        oid.oid_handler = gpuFenceWaitSysctl;
+        oid.oid_fmt = "A";
+        oid.oid_descr = "NativeGopDisplay producer fence IRQ, safety expiry and fallback poll totals";
         oid.oid_version = SYSCTL_OID_VERSION;
         sysctl_register_oid(&oid);
     }
@@ -2358,7 +2364,6 @@ void NativeGopDisplay::stop(IOService *provider)
     if (!fExternal && gGpuFenceWatchOid.oid_name) {
         sysctl_unregister_oid(&gGpuFenceWatchOid);
         gGpuFenceWatchOid = {};
-        __atomic_store_n(&gGpuFenceWatch, 0u, __ATOMIC_RELEASE);
     }
     if (fShotRegistered) {
         sysctl_unregister_oid(&fShotOid);   // drains active handlers before the boot mapping is released
@@ -3448,12 +3453,6 @@ IOReturn NativeGopDisplay::swap_begin_gated()
                            earlySwap, earlyPicked, earlyWriter, earlyGlobal);
             }
         }();
-        if (!fExternal) {
-            const auto watchWakes = __atomic_exchange_n(&gGpuWatchWakes, 0, __ATOMIC_RELAXED);
-            const auto watchTimeouts = __atomic_exchange_n(&gGpuWatchTimeouts, 0, __ATOMIC_RELAXED);
-            if (watchWakes || watchTimeouts)
-                GOPLOG("display fence watch: %llu ready, %llu safety timeouts\n", watchWakes, watchTimeouts);
-        }
         if (fFrameInfoMode) {
             const auto &f = fFrameInfoStats;
             if (f.stamped + f.unstamped + f.packets != fFrameInfoLogged) {
@@ -6154,12 +6153,9 @@ bool NativeGopDisplay::waitGpuFence(uint32_t fence, bool *answered)
     const uint64_t budget = fGpuFenceWaitMs * 1000000ull;
     using pianodisplay::FenceWake;
     FenceWake wake = FenceWake::Ready;
-    bool watch = !fExternal && __atomic_load_n(&gGpuFenceWatch, __ATOMIC_ACQUIRE) != 0;
+    bool watch = !fExternal;
+    bool sharedEvent = fGpuFenceEventSymbol != nullptr;
     FencePollTiming sample;
-    // gpu-gap A (machdep.piano_gpu_fence_event=1 on the GPU): once per wait, whether PianoA830 serves the event wait; a GPU
-    // that does not answer (the switch off, an older kext) leaves today's poll slices.
-    const bool event = fGpuFenceEventSymbol &&
-        gpu->callPlatformFunction(fGpuFenceEventSymbol, false, nullptr, nullptr, nullptr, nullptr) == kIOReturnSuccess;
     const auto elapsed = [start] {
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
@@ -6173,9 +6169,6 @@ bool NativeGopDisplay::waitGpuFence(uint32_t fence, bool *answered)
         const uint64_t before = elapsed();
         if (before >= budget)
             return;
-        uint64_t slice = gopfence::kPollNs;
-        if (budget - before < slice)
-            slice = budget - before;
         wake = FenceWake::Ready;
         const auto noteSleep = [&](uint64_t requested) {
             if (mode != gopfence::Unavailable) {
@@ -6186,27 +6179,36 @@ bool NativeGopDisplay::waitGpuFence(uint32_t fence, bool *answered)
             }
         };
         if (watch) {
-            // Arm for the target fence. Recheck the watermark within 1 ms if the IRQ is missed.
-            const IOReturn slept = gpu->callPlatformFunction("native-adreno-display-fence-watch", false, &fence, &slice, &wake, nullptr);
+            // The provider rechecks after arming. If the IRQ was lost, one
+            // safety deadline gets us back to polling the watermark.
+            watch = false;
+            uint64_t safety = budget - before < gopfence::kWatchSafetyNs ? budget - before : gopfence::kWatchSafetyNs;
+            const IOReturn slept = gpu->callPlatformFunction("native-adreno-display-fence-watch", false, &fence, &safety, &wake, nullptr);
             if (slept == kIOReturnSuccess || slept == kIOReturnTimeout) {
-                noteSleep(slice);
+                noteSleep(safety);
                 if (slept == kIOReturnTimeout)
                     wake = FenceWake::Slice;
-                auto *counter = slept == kIOReturnSuccess ? &gGpuWatchWakes : &gGpuWatchTimeouts;
-                __atomic_fetch_add(counter, 1, __ATOMIC_RELAXED);
+                if (wake == FenceWake::Event)
+                    __atomic_fetch_add(&gGpuWatchWakes, 1, __ATOMIC_RELAXED);
+                if (wake == FenceWake::Slice) {
+                    __atomic_fetch_add(&gGpuWatchTimeouts, 1, __ATOMIC_RELAXED);
+                    sharedEvent = false;
+                }
                 return;
             }
-            watch = false;
         }
-        if (event) {
-            // Use the shared completion event when the targeted watch is unavailable.
+        if (sharedEvent) {
+            uint64_t slice = budget - before < gopfence::kPollNs ? budget - before : gopfence::kPollNs;
             const IOReturn slept = gpu->callPlatformFunction(fGpuFenceEventSymbol, false, &fence, &slice, &wake, nullptr);
             if (slept == kIOReturnSuccess || slept == kIOReturnTimeout) {
                 noteSleep(slice);
                 if (slept == kIOReturnTimeout)
                     wake = FenceWake::Slice;
+                if (!fExternal && wake == FenceWake::Slice)
+                    __atomic_fetch_add(&gGpuFencePollTicks, 1, __ATOMIC_RELAXED);
                 return;
             }
+            sharedEvent = false;
         }
         if (deadline) {
             // The interval uses a 1 ns scale. Only the display worker waits on this channel.
@@ -6218,6 +6220,8 @@ bool NativeGopDisplay::waitGpuFence(uint32_t fence, bool *answered)
         }
         wake = FenceWake::Slice;
         noteSleep(gopfence::kPollNs);
+        if (!fExternal)
+            __atomic_fetch_add(&gGpuFencePollTicks, 1, __ATOMIC_RELAXED);
     };
     const auto result = gopfence::wait(fence, budget, deadline, readFence, elapsed, sleepPoll);
     const uint64_t waited = elapsed();

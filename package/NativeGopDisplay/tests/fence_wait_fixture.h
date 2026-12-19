@@ -14,8 +14,7 @@ constexpr int THREAD_UNINT = 0, TIMEOUT_URGENCY_SYS_CRITICAL = 1, TIMEOUT_URGENC
 constexpr auto THREAD_CONTINUE_NULL = nullptr;
 static uint64_t now;
 static unsigned pollSleeps;
-static uint32_t gGpuFenceWatch = 1;
-static uint64_t gGpuWatchWakes, gGpuWatchTimeouts;
+static uint64_t gGpuWatchWakes, gGpuWatchTimeouts, gGpuFencePollTicks;
 
 static uint64_t mach_absolute_time() { return now; }
 static void absolutetime_to_nanoseconds(uint64_t time, uint64_t *ns) { *ns = time; }
@@ -99,6 +98,7 @@ int main()
     };
     const auto run = [&](IOService &gpu) {
         now = pollSleeps = 0;
+        gGpuWatchWakes = gGpuWatchTimeouts = gGpuFencePollTicks = 0;
         NativeGopDisplay display{&gpu};
         bool answered = false;
         check(display.waitGpuFence(7, &answered) && answered, "worker observes the fence retirement");
@@ -107,14 +107,23 @@ int main()
 
     IOService watched{3 * ms + ms / 4};
     const auto irq = run(watched);
-    check(watched.watches == 4 && watched.longestSlice == ms, "default targeted wait uses 1 ms safety slices");
+    check(watched.watches == 1 && watched.longestSlice == gopfence::kWatchSafetyNs,
+          "a multi-millisecond fence needs one watch and no periodic alarm");
     check(now == watched.completesAt && pollSleeps == 0 && watched.events == 0, "IRQ releases the worker immediately");
-    check(irq.fGpuEventWakes == 1 && irq.fGpuSliceWakes == 0, "only the completion wake counts after three empty slices");
+    check(irq.fGpuEventWakes == 1 && irq.fGpuSliceWakes == 0 &&
+          gGpuWatchWakes == 1 && gGpuWatchTimeouts == 0 && gGpuFencePollTicks == 0, "only the completion wake counts");
 
     IOService missed{ms / 4, false};
     const auto fallback = run(missed);
-    check(now == ms && fallback.fGpuEventWakes == 0 && fallback.fGpuSliceWakes == 1,
-          "a missed IRQ is found by the first 1 ms slice and counted there");
+    check(now == gopfence::kWatchSafetyNs && fallback.fGpuEventWakes == 0 && fallback.fGpuSliceWakes == 1 &&
+          missed.watches == 1 && gGpuWatchTimeouts == 1 && gGpuFencePollTicks == 0,
+          "one safety alarm finds and counts a missed IRQ");
+
+    IOService slow{gopfence::kWatchSafetyNs + 2 * ms, false};
+    const auto recovered = run(slow);
+    check(now == slow.completesAt && slow.watches == 1 && gGpuWatchTimeouts == 1 &&
+          pollSleeps == 2 && gGpuFencePollTicks == 2 && recovered.fGpuSliceWakes == 1,
+          "after the single safety alarm, a still-pending fence takes the polling fallback");
 
     IOService shared{2 * ms + ms / 4, true, false};
     const auto sharedIrq = run(shared);
@@ -140,6 +149,6 @@ int main()
           guarded.fGpuEventWakes == 0 && guarded.fGpuSliceWakes == 0, "hang guard does not count an unfinished fence as retired");
 
     if (!failures)
-        std::puts("GOP fence wait: 6 cases passed");
+        std::puts("GOP fence wait: 7 cases passed");
     return failures ? 1 : 0;
 }

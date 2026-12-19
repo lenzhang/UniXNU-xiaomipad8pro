@@ -14,9 +14,12 @@ from test_gop_vblank_dispatch import methods
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument('--revision', help='read the display worker from this Git revision')
+    parser.add_argument('--mutate-watch-slice', action='store_true', help='restore the 1 ms safety slice')
     args = parser.parse_args()
     display = methods('package/NativeGopDisplay/NativeGopDisplay.cpp',
                       ['bool NativeGopDisplay::waitGpuFence'], args.revision)
+    if args.mutate_watch_slice:
+        display = [method.replace('gopfence::kWatchSafetyNs', 'gopfence::kPollNs') for method in display]
     with tempfile.TemporaryDirectory() as temp:
         source = Path(temp) / 'fence_wait.cpp'
         source.write_text('\n'.join(['#include "fence_wait_fixture.h"', *display]))

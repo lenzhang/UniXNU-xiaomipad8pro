@@ -6,6 +6,7 @@ namespace gopfence {
 
 enum PollMode : uint32_t { Unavailable, Legacy, Deadline };
 constexpr uint32_t kPollNs = 1000000;
+constexpr uint64_t kWatchSafetyNs = 16000000;
 
 constexpr bool deadlineControlAvailable(uint32_t modeHz, uint32_t publishedHz, bool flip, bool fences)
 {
