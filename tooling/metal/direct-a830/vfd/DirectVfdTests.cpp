@@ -977,6 +977,21 @@ void indirect_test()
     REQUIRE(records[1].restart);
     same(records[2].index, 1u, "index 3 of the buffer");
     same(records[2].vertex_id, 5u, "index + vertexOffset");
+
+    // The full Metal packet takes both bases from the buffer at execution,
+    // including a signed indexed vertex offset and a nonzero base instance.
+    state.indirect_args = {0x5000, 20};
+    state.draws = {{.indirect = true, .index_type = IndexType::UInt16, .indirect_multi = true}};
+    const auto full_words = checked_encode(state);
+    const VfdStream full = decoded(full_words);
+    same(full.draws[0].opcode, kOpcodeDrawIndirectMulti, "full-record hardware opcode");
+    same(full_words[full.draws[0].word - 1], kit_header, "full record waits for ME");
+    memory.add(0x5000, {3, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 9, 0, 0, 0});
+    REQUIRE(simulate_draw(full, 0, memory.memory, 16, &records, &error));
+    same(records.size(), size_t(6), "late record provides both counts");
+    same(records[0].vertex_id, 2u, "signed base vertex from the full record");
+    same(records[0].instance_id, 9u, "base instance from the full record");
+    same(records[3].instance_id, 10u, "second instance follows the base instance");
 }
 
 // A fetch outside the memory the host maps is the fault the checks prevent.
@@ -1736,6 +1751,7 @@ void print_table()
     value(opcodes, "CP_DRAW_INDX_OFFSET", kOpcodeDrawIndxOffset);
     value(opcodes, "CP_DRAW_INDIRECT", kOpcodeDrawIndirect);
     value(opcodes, "CP_DRAW_INDX_INDIRECT", kOpcodeDrawIndxIndirect);
+    value(opcodes, "CP_DRAW_INDIRECT_MULTI", kOpcodeDrawIndirectMulti);
     value("pc_di_primtype", "DI_PT_POINTLIST", 9);
     value("pc_di_primtype", "DI_PT_LINELIST", 2);
     value("pc_di_primtype", "DI_PT_LINESTRIP", 3);

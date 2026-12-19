@@ -315,7 +315,8 @@ Bounds check_draw(const VertexState& state, const Draw& draw, size_t at)
     case PrimitiveType::TriangleStrip: break;
     default: refuse_indexed("primitive is not Point, Line, LineStrip, Triangle or TriangleStrip", at);
     }
-    if (!draw.instance_count)
+    const bool metal_indirect = draw.indirect && draw.indirect_multi;
+    if (!metal_indirect && !draw.instance_count)
         refuse_indexed("has no instances", at);
 
     const bool indexed = draw.index_type != IndexType::None;
@@ -337,15 +338,17 @@ Bounds check_draw(const VertexState& state, const Draw& draw, size_t at)
             refuse_indexed("indirect draw carries base values: they are read from memory", at);
         if (state.system_values.base_vertex || state.system_values.base_instance)
             refuse_indexed("base_vertex or base_instance inputs need CP_DRAW_INDIRECT_MULTI", at);
-        const uint32_t bytes = indexed ? 16 : 12;
+        const uint32_t bytes = (indexed ? 16 : 12) + (metal_indirect ? 4 : 0);
         const GpuRange& args = state.indirect_args;
         if (!args.iova || args.iova >= kIovaLimit || !args.byte_size ||
             args.byte_size > kIovaLimit - args.iova)
             refuse_indexed("indirect arguments are not a range below 2^48", at);
-        if (draw.args_offset % 4)
+        if ((args.iova + draw.args_offset) % 4)
             refuse_indexed("indirect arguments offset is not 4-byte aligned", at);
         if (uint64_t(draw.args_offset) + bytes > args.byte_size)
             refuse_indexed("indirect arguments end past their buffer", at);
+        if (metal_indirect)
+            return bounds;
         if (indexed) {
             if (draw.vertex_count)
                 refuse_indexed("an indirect indexed draw bounds its fetches with max_index", at);
@@ -453,7 +456,13 @@ Plan plan_state(const VertexState& state)
     check_registers(state);
 
     for (size_t at = 0; at < state.draws.size(); ++at) {
-        const Bounds bounds = check_draw(state, state.draws[at], at);
+        const Draw& draw = state.draws[at];
+        const Bounds bounds = check_draw(state, draw, at);
+        // The CP reads mutable arguments at execution. An earlier CPU snapshot
+        // cannot prove their bounds. Use the index and vertex ranges sent to
+        // hardware, which were checked above and are encoded with their sizes.
+        if (draw.indirect && draw.indirect_multi)
+            continue;
         for (uint32_t i = 0; i < kMaxBindings; ++i) {
             if (!referenced[i])
                 continue;
@@ -594,7 +603,17 @@ std::vector<uint32_t> build_stream(const VertexState& state, const Plan& plan)
             // (Turnip's draw_wfm): wait for ME before the parameters are read.
             w.opcode(kOpcodeWaitForMe);
             const uint64_t args = state.indirect_args.iova + draw.args_offset;
-            if (indexed) {
+            if (draw.indirect_multi && indexed) {
+                // INDIRECT_OP_INDEXED, draw count 1, with no ir3 driver-const
+                // destination. Direct fills Metal's shader data separately.
+                w.packet(kOpcodeDrawIndirectMulti, {initiator, 4, 1,
+                    low(state.index_buffer.iova), high(state.index_buffer.iova),
+                    uint32_t(state.index_buffer.byte_size / index_size(draw.index_type)),
+                    low(args), high(args), 20});
+            } else if (draw.indirect_multi) {
+                // INDIRECT_OP_NORMAL.
+                w.packet(kOpcodeDrawIndirectMulti, {initiator, 2, 1, low(args), high(args), 16});
+            } else if (indexed) {
                 w.packet(kOpcodeDrawIndxIndirect, {initiator, low(state.index_buffer.iova),
                                                    high(state.index_buffer.iova),
                                                    uint32_t(state.index_buffer.byte_size /
@@ -955,16 +974,21 @@ bool decode_vfd_stream(std::span<const uint32_t> words, VfdStream& stream, std::
             return d.refuse("the stream ends before " + name);
         const AdrenoPM4Packet& packet = d.packets[d.at];
         const uint32_t* p = d.payload(packet);
-        const bool indirect = packet.identifier == kOpcodeDrawIndirect ||
+        const bool multi = packet.identifier == kOpcodeDrawIndirectMulti;
+        const bool indirect = multi || packet.identifier == kOpcodeDrawIndirect ||
                               packet.identifier == kOpcodeDrawIndxIndirect;
-        const bool indexed = packet.identifier == kOpcodeDrawIndxIndirect ||
+        const bool indexed = (multi && packet.payload_words == 9) || packet.identifier == kOpcodeDrawIndxIndirect ||
                              (packet.identifier == kOpcodeDrawIndxOffset && packet.payload_words == 7);
-        const uint32_t size = packet.identifier == kOpcodeDrawIndirect ? 3
+        const uint32_t size = multi ? (indexed ? 9u : 6u)
+                              : packet.identifier == kOpcodeDrawIndirect ? 3
                               : packet.identifier == kOpcodeDrawIndxIndirect ? 6
                               : packet.identifier == kOpcodeDrawIndxOffset ? (indexed ? 7u : 3u) : 0;
         if (packet.type != 7 || !size || packet.payload_words != size)
             return d.refuse(name + ": opcode " + hex(packet.identifier) +
-                            " is not CP_DRAW_INDX_OFFSET, CP_DRAW_INDIRECT or CP_DRAW_INDX_INDIRECT");
+                            " is not CP_DRAW_INDX_OFFSET, CP_DRAW_INDIRECT or CP_DRAW_INDX_INDIRECT "
+                            "or CP_DRAW_INDIRECT_MULTI");
+        if (multi && (p[1] != (indexed ? 4u : 2u) || p[2] != 1 || p[size - 1] != (indexed ? 20u : 16u)))
+            return d.refuse(name + ": CP_DRAW_INDIRECT_MULTI needs one full Metal record");
         ++d.at;
         if (waited != indirect)
             return d.refuse(name + (indirect ? ": CP_WAIT_FOR_ME is missing"
@@ -996,7 +1020,7 @@ bool decode_vfd_stream(std::span<const uint32_t> words, VfdStream& stream, std::
                 draw.first_index = p[3];
         }
         if (indexed) {
-            const uint32_t base = indirect ? 1 : 4;
+            const uint32_t base = multi ? 3 : indirect ? 1 : 4;
             draw.index_address = qword(p + base);
             draw.max_indices = p[base + 2];
             if (!draw.max_indices)
@@ -1009,7 +1033,7 @@ bool decode_vfd_stream(std::span<const uint32_t> words, VfdStream& stream, std::
                 return d.refuse(name + ": the index count runs past MAX_INDICES");
         }
         if (indirect) {
-            draw.args_address = qword(p + (indexed ? 4 : 1));
+            draw.args_address = qword(p + (indexed ? 4 : 1) + (multi ? 2 : 0));
             if (!draw.args_address || draw.args_address >= kIovaLimit || draw.args_address % 4)
                 return d.refuse(name + ": the indirect arguments IOVA is not 4-byte aligned below 2^48");
         }
@@ -1230,8 +1254,9 @@ bool simulate_draw(const VfdStream& stream, size_t draw_index, const VertexMemor
     uint32_t instances = draw.instances;
     uint32_t first = draw.first_index;
     if (draw.indirect) {
-        // {count, instances, first} or {count, instances, first index, vertex offset}.
-        const uint8_t* args = locate(memory, draw.args_address, draw.indexed ? 16 : 12,
+        const bool multi = draw.opcode == kOpcodeDrawIndirectMulti;
+        const size_t base_instance = draw.indexed ? 16 : 12;
+        const uint8_t* args = locate(memory, draw.args_address, base_instance + (multi ? 4 : 0),
                                      "the indirect arguments", error);
         if (!args)
             return false;
@@ -1241,7 +1266,7 @@ bool simulate_draw(const VfdStream& stream, size_t draw_index, const VertexMemor
         if (draw.indexed)
             first = read_le(args + 8, 4);
         regs.index_offset = read_le(args + (draw.indexed ? 12 : 8), 4);
-        regs.instance_start_offset = 0;
+        regs.instance_start_offset = multi ? read_le(args + base_instance, 4) : 0;
     }
     if (uint64_t(instances) * count > kMaxSimulatedIndices) {
         records->clear();

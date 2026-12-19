@@ -94,16 +94,20 @@ id<MTLRenderCommandEncoder> checkFailure(id<MTLCommandQueue> queue, id<MTLBuffer
     require(encoder && indirect && !command.error, "create the missing indirect draw fixture");
     encoder.label = @"dm10 indirect draw";
     [command presentDrawable:drawable];
-    const SEL selector = @selector(drawPrimitives:indirectBuffer:indirectBufferOffset:);
-    require(![encoder respondsToSelector:selector], "the indirect draw must enter selector forwarding");
+    // A draw the encoder does not answer (the tessellation indirect draw; the plain indirect draws
+    // are dm-114's): its selector reaches the base class's missing-selector path.
+    const SEL selector = @selector(drawPatches:patchIndexBuffer:patchIndexBufferOffset:indirectBuffer:indirectBufferOffset:);
+    require(![encoder respondsToSelector:selector], "the patch indirect draw must enter selector forwarding");
     const auto count = failures();
-    [encoder drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:indirect indirectBufferOffset:0];
+    [encoder drawPatches:MTLPrimitiveTypeTriangleStrip patchIndexBuffer:indirect patchIndexBufferOffset:0
+           indirectBuffer:indirect indirectBufferOffset:0];
     NSError* first = command.error;
     require(first && [first.domain isEqualToString:MTLCommandBufferErrorDomain] &&
             [first.localizedDescription containsString:NSStringFromSelector(selector)] &&
             [first.localizedDescription containsString:encoder.label],
             "first command error needs its domain, selector and label");
-    [encoder drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:indirect indirectBufferOffset:0];
+    [encoder drawPatches:MTLPrimitiveTypeTriangleStrip patchIndexBuffer:indirect patchIndexBufferOffset:0
+           indirectBuffer:indirect indirectBufferOffset:0];
     [encoder endEncoding];
     [encoder endEncoding];
 
@@ -294,7 +298,8 @@ static void dm10(id<MTLDevice> device, char** argv)
     expectOnce(log, completed, @selector(resourceStateCommandEncoder));
     expectOnce(log, texture, @selector(newSharedTextureHandle));
     expectOnce(log, detached, setter);
-    expectOnce(log, failedEncoder, @selector(drawPrimitives:indirectBuffer:indirectBufferOffset:));
+    expectOnce(log, failedEncoder,
+               @selector(drawPatches:patchIndexBuffer:patchIndexBufferOffset:indirectBuffer:indirectBufferOffset:));
     require(log.find(" selector=protectionOptions\n") == std::string::npos &&
             log.find(" selector=setProtectionOptions:\n") == std::string::npos &&
             log.find(" selector=setImageblockWidth:height:\n") == std::string::npos,

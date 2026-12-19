@@ -132,7 +132,8 @@ bool decodePackets(std::span<const std::byte> bytes, std::vector<DecodedPacket>&
 
 bool isDrawPacket(const DecodedPacket& p)
 {
-    return !p.reg && (p.id == CP_DRAW_INDX_OFFSET || p.id == CP_DRAW_INDIRECT || p.id == CP_DRAW_INDX_INDIRECT);
+    return !p.reg && (p.id == CP_DRAW_INDX_OFFSET || p.id == CP_DRAW_INDIRECT ||
+                      p.id == CP_DRAW_INDX_INDIRECT || p.id == CP_DRAW_INDIRECT_MULTI);
 }
 
 bool isOpcode(const DecodedPacket& p, uint32_t opcode)

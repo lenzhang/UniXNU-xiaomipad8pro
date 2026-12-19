@@ -21,7 +21,8 @@
 //   PC_VS_INPUT_CNTL       0x9b0c  INSTR_CNT [5:0], SIDEBAND_CNT [8:6]
 //   PC_CNTL 0x9b01, VPC_PC_CNTL 0x930f (same dword), PC_RESTART_INDEX 0x9b15
 //   CP_DRAW_INDX_OFFSET 0x38, CP_DRAW_INDIRECT 0x28, CP_DRAW_INDX_INDIRECT
-//   0x29, CP_LOAD_STATE6_GEOM 0x32, CP_WAIT_FOR_IDLE 0x26, CP_WAIT_FOR_ME 0x13
+//   0x29, CP_DRAW_INDIRECT_MULTI 0x2a, CP_LOAD_STATE6_GEOM 0x32,
+//   CP_WAIT_FOR_IDLE 0x26, CP_WAIT_FOR_ME 0x13
 // The newer spellings VFD_FETCH_BASE / VFD_FETCH_SIZE / VFD_BINDING_STRIDE are
 // the three fields of VFD_VERTEX_BUFFER[i]; VFD_BINDING_CNTL is the
 // INSTANCED bit with VFD_FETCH_INSTR[i].STEP_RATE; VFD_DECODE is
@@ -33,8 +34,9 @@
 // and the tile engine own those.
 //
 // Nothing is encoded before the whole state is proved: IOVAs are non-zero and
-// below 2^48, an index buffer is aligned to its index size, and every fetch a
-// draw can make (step index * stride + attribute end) is inside its binding.
+// below 2^48, and index buffers are aligned to their index size. Draws with
+// CPU-known bounds prove their vertex fetches; native Metal indirect draws
+// are bounded by MAX_INDICES and VFD_FETCH_SIZE at execution.
 
 #include <array>
 #include <cstdint>
@@ -61,6 +63,7 @@ inline constexpr uint32_t kOpcodeLoadState6Geom = 0x32;
 inline constexpr uint32_t kOpcodeDrawIndxOffset = 0x38;
 inline constexpr uint32_t kOpcodeDrawIndirect = 0x28;
 inline constexpr uint32_t kOpcodeDrawIndxIndirect = 0x29;
+inline constexpr uint32_t kOpcodeDrawIndirectMulti = 0x2a;
 
 inline constexpr uint32_t kRegVfdCntl = 0xa000;               // .. 0xa006
 inline constexpr uint32_t kRegVfdModeCntl = 0xa009;
@@ -184,6 +187,7 @@ struct Draw {
     // draw (for an indirect draw, index + vertexOffset included).
     uint32_t max_index = 0;
     uint32_t args_offset = 0;                // indirect: byte offset of the arguments
+    bool indirect_multi = false;            // single full Metal record, including baseInstance
 };
 
 struct VertexState {

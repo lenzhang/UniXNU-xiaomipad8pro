@@ -106,9 +106,12 @@ void descriptorCreditsAndLabels(id<MTLDevice> device)
     [encoder pushDebugGroup:@"A"];
     [encoder pushDebugGroup:@"B"];
     [encoder popDebugGroup];
-    const SEL invalid = @selector(drawPrimitives:indirectBuffer:indirectBufferOffset:);
-    require(![encoder respondsToSelector:invalid], "the indirect draw must enter selector forwarding");
-    [encoder drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:indirect indirectBufferOffset:0];
+    // A draw the encoder does not answer (the tessellation indirect draw; the plain indirect draws
+    // are dm-114's).
+    const SEL invalid = @selector(drawPatches:patchIndexBuffer:patchIndexBufferOffset:indirectBuffer:indirectBufferOffset:);
+    require(![encoder respondsToSelector:invalid], "the patch indirect draw must enter selector forwarding");
+    [encoder drawPatches:MTLPrimitiveTypeTriangleStrip patchIndexBuffer:indirect patchIndexBufferOffset:0
+           indirectBuffer:indirect indirectBufferOffset:0];
     [encoder endEncoding];
     [buffer commit];
     [buffer waitUntilCompleted];
@@ -135,7 +138,8 @@ void descriptorCreditsAndLabels(id<MTLDevice> device)
     // The report carries the groups still open on the encoder: Z stays open here,
     // exactly as A stays open on the first buffer (the popped B is not reported).
     [nextEncoder pushDebugGroup:@"Z"];
-    [nextEncoder drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:indirect indirectBufferOffset:0];
+    [nextEncoder drawPatches:MTLPrimitiveTypeTriangleStrip patchIndexBuffer:indirect patchIndexBufferOffset:0
+           indirectBuffer:indirect indirectBufferOffset:0];
     [nextEncoder endEncoding];
     [next commit];
     [next waitUntilCompleted];

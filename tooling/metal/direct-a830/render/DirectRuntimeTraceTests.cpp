@@ -962,7 +962,7 @@ DrawIbMetrics inspect_draw_ib(std::span<const uint32_t> words)
         const bool is_wfi = !pkt.register_write && pkt.id == CP_WAIT_FOR_IDLE;
         const bool is_draw = !pkt.register_write &&
             (pkt.id == CP_DRAW_INDX_OFFSET || pkt.id == CP_DRAW_INDIRECT ||
-             pkt.id == CP_DRAW_INDX_INDIRECT);
+             pkt.id == CP_DRAW_INDX_INDIRECT || pkt.id == CP_DRAW_INDIRECT_MULTI);
         const bool is_load6 = !pkt.register_write &&
             (pkt.id == CP_LOAD_STATE6_GEOM || pkt.id == CP_LOAD_STATE6_FRAG);
 
