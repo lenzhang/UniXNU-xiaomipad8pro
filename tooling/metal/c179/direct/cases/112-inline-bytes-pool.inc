@@ -126,7 +126,31 @@ static void dm112(id<MTLDevice> device, char** argv)
         require(after == before, reason);
     }
 
-    // 4. The largest slab range (64 KiB) is the pool's. A copy twice that size is a buffer of its own, as every copy was,
+    // 4. Eight command buffers are encoded and committed while the worker is still running the ones before, half of them
+    //    retaining nothing. Ranges come back on the worker as earlier buffers retire while the thread takes new ones: each
+    //    buffer's copies must be as it wrote them when its own submissions retire (step 6 reads the verdicts).
+    std::array<id<MTLCommandBuffer>, 8> inFlight;
+    const auto beforeMany = readStats();
+    for (unsigned b = 0; b < inFlight.size(); ++b) {
+        inFlight[b] = b % 2 ? [queue commandBufferWithUnretainedReferences] : [queue commandBuffer];
+        encode(inFlight[b], 7000 + b, kDrawsPerPass);
+        encode(inFlight[b], 7100 + b, kDrawsPerPass);
+        [inFlight[b] commit];
+    }
+    for (auto commands : inFlight) {
+        [commands waitUntilCompleted];
+        require(commands.status == MTLCommandBufferStatusCompleted,
+                commands.error.localizedDescription.UTF8String ?: "dm112 a committed command buffer did not complete");
+    }
+    const auto afterMany = readStats();
+    std::snprintf(reason, sizeof(reason),
+                  "dm112 eight command buffers in flight: %u of %u draws reached the engine, %u kernel BO maps for %u passes",
+                  unsigned(afterMany.draws - beforeMany.draws), 8u * 2u * kDrawsPerPass,
+                  unsigned(afterMany.boMaps - beforeMany.boMaps), 8u * 2u);
+    require(afterMany.draws - beforeMany.draws == 8u * 2u * kDrawsPerPass &&
+                afterMany.boMaps - beforeMany.boMaps <= 8u * 2u * kPassBudget, reason);
+
+    // 5. The largest slab range (64 KiB) is the pool's. A copy twice that size is a buffer of its own, as every copy was,
     //    and the slabs serve on.
     const std::array<float, 4> tint = fill(9003);
     std::vector<std::byte> largest(64u << 10), oversized(128u << 10);
@@ -156,15 +180,7 @@ static void dm112(id<MTLDevice> device, char** argv)
     require(afterMore.draws - beforeMore.draws == 2 * kPassesPerBuffer * kDrawsPerPass &&
                 afterMore.boMaps - beforeMore.boMaps <= 2 * kPassesPerBuffer * kPassBudget, reason);
 
-    // 5. A command buffer that retains nothing keeps its copies as long as one that does.
-    @autoreleasepool {
-        auto commands = [queue commandBufferWithUnretainedReferences];
-        encode(commands, 8101, kDrawsPerPass);
-        encode(commands, 8102, kDrawsPerPass);
-        finish(commands);
-    }
-
-    // 6. An encoder that fails after a copy took a range fails as before, and the slabs serve the next.
+    // 5. An encoder that fails after a copy took a range fails as before, and the slabs serve the next.
     @autoreleasepool {
         auto commands = [queue commandBuffer];
         auto* encoder = begin(commands);
@@ -187,13 +203,13 @@ static void dm112(id<MTLDevice> device, char** argv)
     require(afterRecover.draws - beforeRecover.draws == 2 * kPassesPerBuffer * kDrawsPerPass &&
                 afterRecover.boMaps - beforeRecover.boMaps <= 2 * kPassesPerBuffer * kPassBudget, reason);
 
-    // 7. Every submission retired with each byte its draws read as it was at submit.
+    // 6. Every submission retired with each byte its draws read as it was at submit.
     DirectHostViolation violation;
     const auto count = violations(&violation, 1, false);
     std::snprintf(reason, sizeof(reason), "dm112 %zu retire verdict(s); first: fence %u %s %s %s", size_t(count),
                   violation.fence, violation.kind, violation.reason, violation.detail);
     capture(false);
     require(count == 0, reason);
-    printf("dm-112: inline bytes pool OK (%u copies in %u passes -> %u kernel BO maps; oversize, unretained and failed encoder as before)\n",
+    printf("dm-112: inline bytes pool OK (%u copies in %u passes -> %u kernel BO maps; eight buffers in flight, oversize and failed encoder as before)\n",
            kCopies, kPasses, deltaMaps);
 }
