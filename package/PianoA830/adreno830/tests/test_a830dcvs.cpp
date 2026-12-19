@@ -1527,6 +1527,13 @@ static void testBoost342c()
     CHECK(gDcvs.level()==3);
     CHECK(adreno830_dcvs_busy(b)==0);
     CHECK(b[3]-a[3]==2 && b[4]-a[4]==0 && b[2]-a[2]==31);   /* two bursts, no burst submission at 160 */
+    {   /* the boost counters (machdep.piano_gpu_busy "boosts:") are the governor's own statistics */
+        uint64_t k[7];
+        CHECK(adreno830_dcvs_boosts(k)==0);
+        const A830DcvsStats &st=gDcvs.stats();
+        CHECK(k[0]==st.wakeBoosts && k[1]==st.touchBoosts && k[2]==st.lateBoosts && k[3]==st.deadlineBoosts &&
+              k[4]==st.sustainHolds && k[5]==st.resumes && k[6]==st.windows && k[6]>0);
+    }
     CHECK(b[0]>a[0] && b[1]-a[1]<(b[0]-a[0])/10);            /* nearly all its busy time at 342 */
     /* the floor off (the A/B's other half): the same stream stays at 160, its submissions and busy time count at the lowest level */
     CHECK(adreno830_dcvs_set_input_floor(0)==0);

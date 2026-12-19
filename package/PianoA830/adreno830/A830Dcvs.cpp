@@ -1311,6 +1311,19 @@ extern "C" int adreno830_dcvs_busy(uint64_t out[6])
     return 0;
 }
 
+extern "C" int adreno830_dcvs_boosts(uint64_t out[7])
+{
+    for(unsigned i=0;i<7;++i)out[i]=0;
+    A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE);
+    if(!dcvs)return -1;
+    const A830DcvsStats &s=dcvs->stats();
+    out[0]=__atomic_load_n(&s.wakeBoosts,__ATOMIC_RELAXED);out[1]=__atomic_load_n(&s.touchBoosts,__ATOMIC_RELAXED);
+    out[2]=__atomic_load_n(&s.lateBoosts,__ATOMIC_RELAXED);out[3]=__atomic_load_n(&s.deadlineBoosts,__ATOMIC_RELAXED);
+    out[4]=__atomic_load_n(&s.sustainHolds,__ATOMIC_RELAXED);out[5]=__atomic_load_n(&s.resumes,__ATOMIC_RELAXED);
+    out[6]=__atomic_load_n(&s.windows,__ATOMIC_RELAXED);
+    return 0;
+}
+
 #ifdef ADRENO830_MACOS
 /* PianoThermal reads one snapshot even if several DCVS windows closed since its last poll. */
 extern "C" uint64_t adreno830_dcvs_load()

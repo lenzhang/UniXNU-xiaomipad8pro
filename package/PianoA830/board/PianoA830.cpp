@@ -2095,6 +2095,18 @@ void registerGpuBoost()
 }
 // machdep.piano_gpu_busy (read-only, gpu-boost342c): the frame-weighted counters an A/B diffs between its marks (A830DcvsStats);
 // gpu-gap (20261130-ui-perf): its switches in force and the A/B counters since boot on a second line.
+/* smooth-1220 round 2 (the Apps grid sat at 1,050-1,100 MHz, why=top, at 33-45 % busy with no burst-to-top): the DCVS boost
+ * counters since boot, a fourth line of machdep.piano_gpu_busy. */
+__attribute__((noinline)) int sysctlGpuBoostsLine(struct sysctl_req *req,char *line,size_t size)
+{
+  uint64_t b[7];
+  if(adreno830_dcvs_boosts(b))return 0;
+  const int n=snprintf(line,size,"boosts: wake %llu touch %llu late %llu deadline %llu sustain_holds %llu resumes %llu windows %llu\n",
+                       (unsigned long long)b[0],(unsigned long long)b[1],(unsigned long long)b[2],(unsigned long long)b[3],
+                       (unsigned long long)b[4],(unsigned long long)b[5],(unsigned long long)b[6]);
+  if(n<=0)return EIO;
+  return SYSCTL_OUT(req,line,size_t(n)<size?size_t(n)+1:size);
+}
 int sysctlGpuBusy(struct sysctl_oid *,void *,int,struct sysctl_req *req)
 {
   if(req->newptr)return EPERM;
@@ -2138,6 +2150,8 @@ int sysctlGpuBusy(struct sysctl_oid *,void *,int,struct sysctl_req *req)
     const int we=SYSCTL_OUT(req,line,size_t(wn)<sizeof line?size_t(wn)+1:sizeof line);
     if(we)return we;
   }
+  /* smooth-1220 round 2: which DCVS rule raised the clock (the boost counters since boot); its own frame (the kext's 384-byte cap). */
+  if(const int be=sysctlGpuBoostsLine(req,line,sizeof line))return be;
   const NativeAdrenoSurfaceFenceStats &sf=native_adreno_surface_fence_table.stats;
   PianoTemporary<char[256]> surfStorage;   // off the stack: the kext build caps frames at 384 bytes
   if(!surfStorage)return ENOMEM;
