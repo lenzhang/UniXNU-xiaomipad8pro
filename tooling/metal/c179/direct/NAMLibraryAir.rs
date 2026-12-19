@@ -2,19 +2,22 @@
 // Included in the Direct AIR archive for the NAM object layer.
 mod nam_library_air {
     use metal2vulkan::Budget;
-    use metal2vulkan::error::{Error, RuntimeInput};
+    use metal2vulkan::error::{DescriptorError, Error, RuntimeInput};
     use metal2vulkan::library::{
         DynamicLibrary, Function, FunctionConstantValue, FunctionStage, Library,
     };
     use metal2vulkan::metal::{
-        AttributeFormat, IndexType, PatchType, StepFunction, VertexFormat, VertexStepFunction,
+        AttributeFormat, BindingAccess, BindingType, IndexType, PatchType, StepFunction,
+        VertexFormat, VertexStepFunction,
     };
     use metal2vulkan::pipeline::{
         ComputePipelineDescriptor, FunctionDescriptor, RenderPipelineDescriptor,
         StageInputAttributeDescriptor, StageInputDescriptor, StageInputLayoutDescriptor,
         StageSource, VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor,
     };
+    use metal2vulkan::reflection::SlotWrite;
     use std::ffi::{CStr, c_char, c_void};
+    use std::fmt::Write as _;
     use std::slice;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -805,6 +808,207 @@ mod nam_library_air {
         .is_some()
     }
 
+    // A stage's bindings as its arguments state them without a type description: the name, the
+    // kind, the index, the access and the use of each one. The buffer, texture and threadgroup
+    // kinds carry no type here (dataType 0 is MTLDataTypeNone, sizes 0).
+    fn fallback_stage(out: &mut String, name: &str, slots: &[SlotWrite]) {
+        let _ = write!(out, "\"{name}\":[");
+        let mut first = true;
+        for b in slots {
+            let (Some(kind), Some(index)) = (b.binding_type, b.index) else {
+                continue;
+            };
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            out.push_str("{\"name\":");
+            reflection_json::string(out, &b.name);
+            let _ = write!(
+                out,
+                ",\"type\":{},\"access\":{},\"index\":{},\"used\":{},\"argument\":true",
+                kind.as_raw(),
+                b.access.unwrap_or(BindingAccess::ReadOnly).as_raw(),
+                index,
+                b.used
+            );
+            match kind {
+                BindingType::Buffer => {
+                    out.push_str(",\"buffer\":{\"alignment\":0,\"size\":0,\"dataType\":0}")
+                }
+                BindingType::ThreadgroupMemory => {
+                    out.push_str(",\"threadgroup\":{\"alignment\":0,\"size\":0}")
+                }
+                BindingType::Texture => {
+                    let _ = write!(out,
+                        ",\"texture\":{{\"textureType\":0,\"dataType\":0,\"depth\":false,\"arrayLength\":{}}}",
+                        b.count.unwrap_or(1));
+                }
+                _ => {}
+            }
+            out.push('}');
+        }
+        out.push(']');
+    }
+
+    fn write_cause(cause: *mut c_char, capacity: usize, text: &str) {
+        if capacity == 0 || cause.is_null() {
+            return;
+        }
+        // Keep whole characters: the text is logged and shown, never parsed.
+        let mut end = text.len().min(capacity - 1);
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(text.as_ptr(), cause.cast(), end);
+            *cause.add(end) = 0;
+        }
+    }
+
+    // The reflection JSON of the pipeline, and what kept it from being the exact answer (None
+    // when it is). Every library or descriptor problem names itself in the Err: the pipeline is
+    // then not reflected.
+    unsafe fn render_pipeline_json(
+        vs_library: *const AirLibrary,
+        vs_bytes: *const u8,
+        vs_length: usize,
+        vs_entry: *const c_char,
+        vs_constants: *const crate::compute::FunctionConstant,
+        vs_constant_count: usize,
+        vs_linked: *const crate::compute::AirLink,
+        vs_linked_count: usize,
+        vs_max_depth: u32,
+        fs_library: *const AirLibrary,
+        fs_bytes: *const u8,
+        fs_length: usize,
+        fs_entry: *const c_char,
+        fs_constants: *const crate::compute::FunctionConstant,
+        fs_constant_count: usize,
+        fs_linked: *const crate::compute::AirLink,
+        fs_linked_count: usize,
+        fs_max_depth: u32,
+        vertex_attrs: *const AttrSpec,
+        vertex_attr_count: usize,
+        vertex_layouts: *const LayoutSpec,
+        vertex_layout_count: usize,
+    ) -> Result<(String, Option<String>), String> {
+        if vs_entry.is_null() {
+            return Err("missing vertex entry".into());
+        }
+        let entry_name = |entry: *const c_char| unsafe { CStr::from_ptr(entry) }.to_string_lossy();
+        let vs = unsafe { stage_descriptor(
+            vs_library,
+            vs_bytes,
+            vs_length,
+            vs_entry,
+            vs_constants,
+            vs_constant_count,
+            vs_linked,
+            vs_linked_count,
+        ) }
+        .ok_or_else(|| format!("entry {} is not in its library or its constants do not apply", entry_name(vs_entry)))?;
+        let mut descriptor = RenderPipelineDescriptor::new(StageSource::Function(vs));
+        descriptor.max_vertex_call_stack_depth = vs_max_depth.max(1);
+        descriptor.max_fragment_call_stack_depth = fs_max_depth.max(1);
+        if !fs_entry.is_null() {
+            let fs = unsafe { stage_descriptor(
+                fs_library,
+                fs_bytes,
+                fs_length,
+                fs_entry,
+                fs_constants,
+                fs_constant_count,
+                fs_linked,
+                fs_linked_count,
+            ) }
+            .ok_or_else(|| format!("entry {} is not in its library or its constants do not apply", entry_name(fs_entry)))?;
+            descriptor.fragment = Some(StageSource::Function(fs));
+        }
+        if vertex_attr_count != 0 || vertex_layout_count != 0 {
+            let mut vd = VertexDescriptor::new();
+            if vertex_attr_count != 0 && !vertex_attrs.is_null() {
+                for a in unsafe { slice::from_raw_parts(vertex_attrs, vertex_attr_count) } {
+                    let fmt = VertexFormat::try_from(a.format)
+                        .map_err(|_| format!("vertex attribute {} has an unknown format {}", a.attribute_index, a.format))?;
+                    vd.attributes.insert(
+                        a.attribute_index,
+                        VertexAttributeDescriptor::new(fmt, a.offset, a.buffer_index),
+                    );
+                }
+            }
+            if vertex_layout_count != 0 && !vertex_layouts.is_null() {
+                for l in unsafe { slice::from_raw_parts(vertex_layouts, vertex_layout_count) } {
+                    let stride = if l.stride == u64::MAX {
+                        None
+                    } else {
+                        Some(u32::try_from(l.stride).map_err(|_| {
+                            format!("vertex buffer {} has a stride beyond 32 bits", l.buffer_index)
+                        })?)
+                    };
+                    let mut ld = VertexBufferLayoutDescriptor::new(stride);
+                    ld.step_function = VertexStepFunction::try_from(l.step_function).map_err(|_| {
+                        format!("vertex buffer {} has an unknown step function {}", l.buffer_index, l.step_function)
+                    })?;
+                    ld.step_rate = l.step_rate;
+                    vd.layouts.insert(l.buffer_index, ld);
+                }
+            }
+            descriptor.vertex_descriptor = Some(vd);
+        }
+        let budget = Budget::standard();
+        let limit = declared_constant_limit(&descriptor.vertex)
+            + descriptor.fragment.as_ref().map_or(0, declared_constant_limit);
+        let mut zeroed = 0usize;
+        let mut layout_note = None;
+        let reflected = loop {
+            match descriptor.reflection(&budget) {
+                Ok(r) => break Ok(r),
+                Err(error @ Error::InvalidDescriptor(DescriptorError::VertexLayout { .. }))
+                    if descriptor.vertex_descriptor.is_some() =>
+                {
+                    descriptor.vertex_descriptor = None;
+                    layout_note = Some(format!("{error:?} (answered without vertex descriptor buffers)"));
+                }
+                Err(Error::NeedsInput(RuntimeInput::FunctionConstant { index })) if zeroed < limit => {
+                    let zeroed_fs = descriptor
+                        .fragment
+                        .as_mut()
+                        .is_some_and(|fs| zero_unset_stage_constant(fs, index));
+                    if !zeroed_fs && !zero_unset_stage_constant(&mut descriptor.vertex, index) {
+                        break Err(format!("function constant {index} has no value"));
+                    }
+                    zeroed += 1;
+                }
+                Err(error) => break Err(format!("{error:?}")),
+            }
+        };
+        let mut json = String::from("{");
+        let degraded = match reflected {
+            Ok(reflected) => {
+                reflection_json::stage(&mut json, "vertex", reflected.vertex_bindings());
+                json.push(',');
+                reflection_json::stage(&mut json, "fragment", reflected.fragment_bindings());
+                layout_note
+            }
+            // Slot metadata is available for some arguments whose complete
+            // type descriptions the reflector cannot represent.
+            Err(refused) => match descriptor.slot_writes(&budget) {
+                Ok(writes) => {
+                    fallback_stage(&mut json, "vertex", writes.vertex_slots());
+                    json.push(',');
+                    fallback_stage(&mut json, "fragment", writes.fragment_slots());
+                    Some(format!("{refused} (answered without type descriptions)"))
+                }
+                Err(error) => return Err(format!("{refused}; {error:?}")),
+            },
+        };
+        json.push('}');
+        Ok((json, degraded))
+    }
+
+    /// Report exact or partial stage bindings as JSON. The cause describes a
+    /// partial or unavailable reflection. False means no JSON was produced.
     pub(super) unsafe fn render_pipeline_reflection(
         vs_library: *const AirLibrary,
         vs_bytes: *const u8,
@@ -830,100 +1034,55 @@ mod nam_library_air {
         vertex_layout_count: usize,
         context: *mut c_void,
         visit: extern "C" fn(*mut c_void, *const u8, usize),
+        cause: *mut c_char,
+        cause_capacity: usize,
     ) -> bool {
-        std::panic::catch_unwind(|| {
-            let vs = unsafe {
-                stage_descriptor(
-                    vs_library,
-                    vs_bytes,
-                    vs_length,
-                    vs_entry,
-                    vs_constants,
-                    vs_constant_count,
-                    vs_linked,
-                    vs_linked_count,
-                )
-            }?;
-            let mut descriptor = RenderPipelineDescriptor::new(StageSource::Function(vs));
-            descriptor.max_vertex_call_stack_depth = vs_max_depth.max(1);
-            descriptor.max_fragment_call_stack_depth = fs_max_depth.max(1);
-            if !fs_entry.is_null() {
-                let fs = unsafe {
-                    stage_descriptor(
-                        fs_library,
-                        fs_bytes,
-                        fs_length,
-                        fs_entry,
-                        fs_constants,
-                        fs_constant_count,
-                        fs_linked,
-                        fs_linked_count,
-                    )
-                }?;
-                descriptor.fragment = Some(StageSource::Function(fs));
+        if cause_capacity != 0 && !cause.is_null() {
+            unsafe { *cause = 0 };
+        }
+        let outcome = std::panic::catch_unwind(|| unsafe {
+            render_pipeline_json(
+                vs_library,
+                vs_bytes,
+                vs_length,
+                vs_entry,
+                vs_constants,
+                vs_constant_count,
+                vs_linked,
+                vs_linked_count,
+                vs_max_depth,
+                fs_library,
+                fs_bytes,
+                fs_length,
+                fs_entry,
+                fs_constants,
+                fs_constant_count,
+                fs_linked,
+                fs_linked_count,
+                fs_max_depth,
+                vertex_attrs,
+                vertex_attr_count,
+                vertex_layouts,
+                vertex_layout_count,
+            )
+        });
+        match outcome {
+            Ok(Ok((json, degraded))) => {
+                if let Some(text) = degraded {
+                    write_cause(cause, cause_capacity, &text);
+                }
+                visit(context, json.as_ptr(), json.len());
+                true
             }
-            if vertex_attr_count != 0 || vertex_layout_count != 0 {
-                let mut vd = VertexDescriptor::new();
-                if vertex_attr_count != 0 && !vertex_attrs.is_null() {
-                    for a in unsafe { slice::from_raw_parts(vertex_attrs, vertex_attr_count) } {
-                        let fmt = VertexFormat::try_from(a.format).ok()?;
-                        vd.attributes.insert(
-                            a.attribute_index,
-                            VertexAttributeDescriptor::new(fmt, a.offset, a.buffer_index),
-                        );
-                    }
-                }
-                if vertex_layout_count != 0 && !vertex_layouts.is_null() {
-                    for l in unsafe { slice::from_raw_parts(vertex_layouts, vertex_layout_count) } {
-                        let stride = if l.stride == u64::MAX {
-                            None
-                        } else {
-                            Some(u32::try_from(l.stride).ok()?)
-                        };
-                        let mut ld = VertexBufferLayoutDescriptor::new(stride);
-                        ld.step_function = VertexStepFunction::try_from(l.step_function).ok()?;
-                        ld.step_rate = l.step_rate;
-                        vd.layouts.insert(l.buffer_index, ld);
-                    }
-                }
-                descriptor.vertex_descriptor = Some(vd);
+            Ok(Err(text)) => {
+                write_cause(cause, cause_capacity, &text);
+                false
             }
-            let budget = Budget::standard();
-            let limit = declared_constant_limit(&descriptor.vertex)
-                + descriptor
-                    .fragment
-                    .as_ref()
-                    .map_or(0, declared_constant_limit);
-            let mut zeroed = 0usize;
-            let reflected = loop {
-                match descriptor.reflection(&budget) {
-                    Ok(r) => break r,
-                    Err(Error::NeedsInput(RuntimeInput::FunctionConstant { index }))
-                        if zeroed < limit =>
-                    {
-                        let zeroed_fs = descriptor
-                            .fragment
-                            .as_mut()
-                            .is_some_and(|fs| zero_unset_stage_constant(fs, index));
-                        if !zeroed_fs && !zero_unset_stage_constant(&mut descriptor.vertex, index) {
-                            return None;
-                        }
-                        zeroed += 1;
-                    }
-                    Err(_) => return None,
-                }
-            };
-            let mut json = String::from("{");
-            reflection_json::stage(&mut json, "vertex", reflected.vertex_bindings());
-            json.push(',');
-            reflection_json::stage(&mut json, "fragment", reflected.fragment_bindings());
-            json.push('}');
-            visit(context, json.as_ptr(), json.len());
-            Some(())
-        })
-        .ok()
-        .flatten()
-        .is_some()
+            Err(_) => {
+                write_cause(cause, cause_capacity, "the AIR reflection panicked");
+                false
+            }
+        }
     }
 }
 
@@ -1128,6 +1287,8 @@ unsafe extern "C" fn piano_nam_air_render_pipeline_reflection(
     vertex_layout_count: usize,
     context: *mut c_void,
     visit: extern "C" fn(*mut c_void, *const u8, usize),
+    cause: *mut c_char,
+    cause_capacity: usize,
 ) -> bool {
     unsafe {
         nam_library_air::render_pipeline_reflection(
@@ -1155,6 +1316,8 @@ unsafe extern "C" fn piano_nam_air_render_pipeline_reflection(
             vertex_layout_count,
             context,
             visit,
+            cause,
+            cause_capacity,
         )
     }
 }

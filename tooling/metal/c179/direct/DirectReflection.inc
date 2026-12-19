@@ -39,7 +39,7 @@ bool piano_nam_air_render_pipeline_reflection(const PianoNamAirLibrary*, const v
                                               const struct piano_direct_linked_function*, size_t, uint32_t,
                                               const NAMDirectReflectionAttrSpec*, size_t,
                                               const NAMDirectReflectionLayoutSpec*, size_t,
-                                              void*, void (*)(void*, const void*, size_t));
+                                              void*, void (*)(void*, const void*, size_t), char*, size_t);
 }
 
 @class NAMDirectStructType, NAMDirectArrayType, NAMDirectPointerType, NAMDirectTextureReferenceType;
@@ -605,7 +605,8 @@ static NAMDirectComputeReflection* directComputePipelineReflection(MTLComputePip
     return reflection;
 }
 
-static NAMDirectRenderReflection* directRenderPipelineReflection(MTLRenderPipelineDescriptor* descriptor)
+static NAMDirectRenderReflection* directRenderPipelineReflection(MTLRenderPipelineDescriptor* descriptor,
+                                                                 std::string& note)
 {
     auto* vs = (NAMDirectFunction*)descriptor.vertexFunction;
     if (!vs)
@@ -632,12 +633,11 @@ static NAMDirectRenderReflection* directRenderPipelineReflection(MTLRenderPipeli
         }
         for (uint32_t b = 0; b < 31; ++b) {
             MTLVertexBufferLayoutDescriptor* l = vd.layouts[b];
-            if (!l)
+            // Only buffers referenced by attributes contribute vertex descriptor reflection.
+            if (!l || !referenced[b])
                 continue;
-            if (l.stride != 0 || referenced[b]) {
-                const uint64_t stride = (l.stride == MTLBufferLayoutStrideDynamic) ? UINT64_MAX : uint64_t(l.stride);
-                layouts.push_back({b, stride, uint32_t(l.stepFunction), uint32_t(l.stepRate)});
-            }
+            const uint64_t stride = l.stride == MTLBufferLayoutStrideDynamic ? UINT64_MAX : uint64_t(l.stride);
+            layouts.push_back({b, stride, uint32_t(l.stepFunction), uint32_t(l.stepRate)});
         }
     }
 
@@ -647,7 +647,8 @@ static NAMDirectRenderReflection* directRenderPipelineReflection(MTLRenderPipeli
     const uint32_t fsDepth = uint32_t(std::clamp<NSUInteger>(descriptor.maxFragmentCallStackDepth, 1, UINT32_MAX));
 
     __strong NSDictionary* decoded = nil;
-    if (!piano_nam_air_render_pipeline_reflection(
+    char cause[1024] = "";
+    const bool reflected = piano_nam_air_render_pipeline_reflection(
             vs.parsedAIR.get(), vsBytes.bytes, vsBytes.length,
             (vs.entryName ?: vs.name).UTF8String,
             vsWire.constants.data(), vsWire.constants.size(),
@@ -662,7 +663,10 @@ static NAMDirectRenderReflection* directRenderPipelineReflection(MTLRenderPipeli
             layouts.data(), layouts.size(),
             &decoded, [](void* ctx, const void* ptr, size_t len) {
                 *static_cast<__strong NSDictionary**>(ctx) = directDecodeReflectionJson(ptr, len);
-            }) || !decoded)
+            }, cause, sizeof(cause));
+    if (cause[0])
+        note = cause;
+    if (!reflected || !decoded)
         return nil;
 
     auto* reflection = [NAMDirectRenderReflection new];
