@@ -68,9 +68,11 @@ if run_test "$T/kext-base/kext_host" "$T/kext-base.log"; then echo "   kext test
 
 # name | kind | file (under the copy) | perl substitution | what the old code did   ('|' separates the fields)
 mutants=(
-"K1|kext|PianoFastrpcFiles.c|s/p64\(k->out\[0\]\.p \+ 8, dsp\);/p64(k->out[0].p + 8, dsp & 0xffffffffu);/|apps_mem.request_map64 answered the DSP's address truncated to 32 bits (D2's 0x80000606)"
+"K1|kext|PianoFastrpcFiles.c|s/p64\(k->out\[0\]\.p \+ 8, span->dsp_vaddr\);/p64(k->out[0].p + 8, span->dsp_vaddr & 0xffffffffu);/|apps_mem.request_map64 answered the DSP's address truncated to 32 bits (D2's 0x80000606)"
 "K2|kext|PianoFastrpcFiles.c|s/if \(k->method == 3\) return apps_mem_unmap64\(c, k\);/if (k->method == 3) return PF_OK;/|apps_mem.request_unmap64 was a no-op that leaked the pool span"
 "K3|kext|PianoFastrpcWire.c|s/if \(structure_bytes != need \+ 8\) return 0;/return 0;/|the wait option on an invoke was not recognised"
+"K4|kext|PianoFastrpcFiles.c|s/PfHeapMap \*span = ops->alloc\(c->fs.ctx, length, 1\);/PfHeapMap *span = NULL;/|reverse heap growth relied only on the handoff arena"
+"K5|kext|PianoFastrpcFiles.c|s/if \(!pd_exited\) return;/return;/|PD exit did not return the reverse heap backing"
 "P1|port|src/remote_darwin.c|s/(int fastrpc_mmap\([^{]*\{\n)/\$1    return 0;\n/|fastrpc_mmap was a 0-answering no-op (no MEM_MAP reached the kernel)"
 "P2|port|src/remote_darwin.c|s/switch \(req\) \{/switch (req ^ 0x40000000u) {/|remote_session_control answered AEE_EUNSUPPORTED for GET_URI and the rest"
 "P3|port|src/dspqueue_darwin.c|s/(AEEResult dspqueue_create\([^{]*\{\n)/\$1  return AEE_EUNSUPPORTED;\n/|dspqueue_create answered AEE_EUNSUPPORTED (the old dspqueue_stub.c)"

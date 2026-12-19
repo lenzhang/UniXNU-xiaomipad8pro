@@ -9,7 +9,7 @@
 // (the 40/16-byte layouts, the context word's id/seq/pd fields and the PD-exit sentinel), the pool's lifetime
 // (first-fit, alignment, coalescing, holds, exhaustion, high water), and the reverse file service against a
 // memory backend (fopen/fread/fseek/fgets/getenv/stat/fexists through every error path, remotectl's answers,
-// apps_mem's map64 with the DSP's whole 64-bit address and unmap64 giving the span back, the heap table's bounds, the
+// apps_mem's map64 with the DSP's whole 64-bit address and unmap64 giving the span back, heap growth and teardown, the
 // next2 framing, the unpack's bounds), the loader's stream fallback and FD-mapped
 // calculator close across connections, timed-out inline invokes with late DSP responses, and — the installed
 // system, where dsp_a is no FAT volume and the staged copy of its files arrives after the driver started — the shell's
@@ -780,8 +780,12 @@ static const MemFile gMemFiles[] = {
 struct MemState {
     int opens, reads, closes, fail_next;
     // the heap backend's record: what memunmap was asked to release, and whether it proves it
-    int heapUnmaps, keepHeapUnmaps;
-    uint64_t lastHeapVaddr, lastHeapOff, lastHeapBytes;
+    int heapUnmaps, keepHeapUnmaps, heapFrees, wiredAttempts;
+    uint64_t lastHeapVaddr, lastHeapOff, lastHeapBytes, wiredBytes;
+    uint64_t nextPa = 0x9d230000;
+    PfPool *handoff = nullptr;
+    bool noWired = false;
+    PfHeapMapResult mapResult = PF_HEAP_MAPPED;
 };
 
 static int memOpen(void *ctx, const char *path, void **fh, uint64_t *size) {
@@ -821,28 +825,44 @@ static void memPrint(void *ctx, const char *bytes, uint32_t n) {
     printf("    dsp prints: %s\n", bytes);
     s->opens += 100;   // a marker: the print reached us
 }
-// The heap backend: a page-rounded span of a pretend pool (base 0x9d230000), and the DSP's own answer, a 64-bit
-// address whose bits above 31 are set (the shell's tables hold more than 32 bits: D2's truncated answer was refused).
-static int memMemmap(void *ctx, uint64_t len, uint64_t *pa, uint64_t *dsp, uint64_t *off, uint64_t *bytes) {
-    MemState *s = static_cast<MemState *>(ctx);
-    static uint64_t next_pa = 0x9d230000;
-    if (len > 0x100000) return 12;
-    s->reads += 1000;
-    *pa = next_pa;
-    *off = next_pa - 0x9d230000;
-    *bytes = (len + 0xfff) & ~0xfffull;
-    *dsp = (1ull << 32) | next_pa;
-    next_pa += (len + 0xfff) & ~0xfffull;
-    return 0;
+// The model has independently wired backing and the real handoff suballocator.
+static PfHeapMap *memHeapAlloc(void *ctx, uint64_t bytes, int grow) {
+    auto &s = *static_cast<MemState *>(ctx);
+    if (grow) {
+        ++s.wiredAttempts;
+        if (s.noWired) return nullptr;
+        const uint64_t pa = s.nextPa;
+        s.nextPa += bytes;
+        s.wiredBytes += bytes;
+        return new PfHeapMap{nullptr, &s, pa, bytes, 0, 0};
+    }
+    if (!s.handoff) return nullptr;
+    const int64_t off = pf_pool_alloc(s.handoff, bytes, nullptr);
+    if (off < 0) return nullptr;
+    return new PfHeapMap{nullptr, nullptr, s.handoff->base + (uint64_t)off, bytes, 0, 0};
 }
-static int memMemunmap(void *ctx, uint64_t dspVaddr, uint64_t off, uint64_t bytes) {
-    MemState *s = static_cast<MemState *>(ctx);
-    ++s->heapUnmaps;
-    s->lastHeapVaddr = dspVaddr;
-    s->lastHeapOff = off;
-    s->lastHeapBytes = bytes;
-    return s->keepHeapUnmaps ? PF_UNMAP_KEPT : PF_UNMAP_RELEASED;
+static PfHeapMapResult memHeapMap(void *ctx, PfHeapMap *span) {
+    auto &s = *static_cast<MemState *>(ctx);
+    s.reads += 1000;
+    span->dsp_vaddr = (1ull << 32) | span->pa;
+    return s.mapResult;
 }
+static int memHeapUnmap(void *ctx, const PfHeapMap *span) {
+    auto &s = *static_cast<MemState *>(ctx);
+    ++s.heapUnmaps;
+    s.lastHeapVaddr = span->dsp_vaddr;
+    s.lastHeapOff = span->pa - 0x9d230000;
+    s.lastHeapBytes = span->bytes;
+    return s.keepHeapUnmaps ? PF_UNMAP_KEPT : PF_UNMAP_RELEASED;
+}
+static void memHeapFree(void *ctx, PfHeapMap *span) {
+    auto &s = *static_cast<MemState *>(ctx);
+    ++s.heapFrees;
+    if (span->memory) s.wiredBytes -= span->bytes;
+    else CHECK_EQ(pf_pool_free(s.handoff, span->pa - s.handoff->base, span->bytes), 0);
+    delete span;
+}
+static const PfHeapOps memHeapOps = {memHeapAlloc, memHeapMap, memHeapUnmap, memHeapFree};
 
 /* The DSP's call blob: one in buffer = [u32 len][pad to 8][the len bytes], then the out lengths (4 bytes each).
  * These helpers are the builder side of exactly what pf_serve_unpack reads. */
@@ -901,11 +921,11 @@ static void serve(void)
 {
     struct Named {const char *text;};
     MemState mem{};
-    const PfFs fs = {&mem, memOpen, memRead, memClose, memGetenv, memPrint, memMemmap, nullptr, nullptr, memMemunmap};
+    const PfFs fs = {&mem, memOpen, memRead, memClose, memGetenv, memPrint, &memHeapOps, nullptr, nullptr};
     PfServe c;
     pf_serve_init(&c, &fs, "/npu");
     CHECK_S(c.result, -1);
-    CHECK_EQ(sizeof c.heap / sizeof c.heap[0], PF_SERVE_HEAP_MAPS);
+    CHECK(c.heap == nullptr);
     PfCall call;
     ServeView view;
     uint8_t blob[256];
@@ -1247,41 +1267,73 @@ static void serve(void)
     CHECK_S(serve1(&c, PF_LOCAL_STD, pf_sc(19, 5, 1), ba, blob, view.shadow, &call), PF_OK);
     CHECK_EQ(pf_get32(call.out[0].p), PF_SERVE_FD_BASE);
     const int closes = mem.closes;
+    pf_serve_heap_release(&c, 1);
     pf_serve_close(&c);
     CHECK_EQ(mem.closes, closes + 1);
     pf_serve_close(&c);
     CHECK_EQ(mem.closes, closes + 1);
 }
 
-// The heap table's bounds: a service without the release op keeps every span (nothing is handed back unproven), and
-// the table hands out no span it cannot remember (the backend is not even asked).
-static void heap_table()
+// D L: the shell, earlier heap and a 9.96 MiB inline payload leave the handoff arena without a
+// 10 MiB run. Grow without using that arena, then unmap and release the PD's remaining spans.
+static void heap_growth()
 {
+    constexpr uint64_t large = 10ull * 1024 * 1024;
+    PfPool handoff;
+    pf_pool_init(&handoff, 0xd1000000, PF_POOL_BYTES);
+    CHECK_EQ(pf_pool_alloc(&handoff, 0x9c8000, nullptr), 0);
     MemState mem{};
-    const PfFs keeping = {&mem, memOpen, memRead, memClose, memGetenv, memPrint, memMemmap, nullptr, nullptr, nullptr};
-    const PfFs releasing = {&mem, memOpen, memRead, memClose, memGetenv, memPrint, memMemmap, nullptr, nullptr, memMemunmap};
+    mem.handoff = &handoff;
+    mem.noWired = true;
+    const PfFs fs = {&mem, memOpen, memRead, memClose, memGetenv, memPrint, &memHeapOps, nullptr, nullptr};
     PfServe c;
-    pf_serve_init(&c, &keeping, "/npu");
-    const uint64_t v = heapMap64(&c, 0x1000, 16, PF_OK);
-    heapUnmap64(&c, v, 16, 16, PF_OK);
+    pf_serve_init(&c, &fs, "/npu");
+    const uint64_t earlier = heapMap64(&c, PF_MMAP_ADD_PAGES, 3ull * 1024 * 1024, PF_OK);
+    CHECK_EQ(c.heap_used, 3ull * 1024 * 1024);
+    CHECK(pf_pool_alloc(&handoff, 10443817, nullptr) >= 0);
+    const uint64_t poolUsed = handoff.used_bytes;
+    CHECK(pf_pool_alloc(&handoff, large, nullptr) < 0);
+    heapMap64(&c, PF_MMAP_ADD_PAGES, large, PF_ENOMEMORY);
+    mem.noWired = false;
+    const uint64_t grown = heapMap64(&c, PF_MMAP_ADD_PAGES, large, PF_OK);
+    CHECK(grown != 0);
+    CHECK_EQ(handoff.used_bytes, poolUsed);
+    CHECK_EQ(mem.wiredBytes, large);
+    heapUnmap64(&c, grown, large, 16, PF_OK);
+    CHECK_EQ(mem.wiredBytes, 0);
+    CHECK_EQ(handoff.used_bytes, poolUsed);
+    CHECK_EQ(mem.heapFrees, 1);
+
+    mem.mapResult = PF_HEAP_REJECTED;
+    heapMap64(&c, PF_MMAP_ADD_PAGES, large, PF_ENOMEMORY);
+    CHECK_EQ(mem.wiredBytes, 0);
+    CHECK_EQ(mem.heapFrees, 2);
+    mem.mapResult = PF_HEAP_UNCERTAIN;
+    heapMap64(&c, PF_MMAP_ADD_PAGES, large, PF_ENOMEMORY);
+    CHECK_EQ(mem.wiredBytes, large);
+    CHECK_EQ(mem.heapFrees, 2);
+    mem.mapResult = PF_HEAP_MAPPED;
+    mem.keepHeapUnmaps = 1;
+    heapUnmap64(&c, earlier, 3ull * 1024 * 1024, 16, PF_OK);
     CHECK_EQ(c.heap_unmaps_kept, 1);
-    CHECK_EQ(c.heap_unmaps, 0);
-    CHECK_EQ(c.heap_used, 0x1000);         // still the DSP's
-    CHECK_EQ(mem.heapUnmaps, 0);
-    pf_serve_init(&c, &releasing, "/npu");
-    uint64_t vaddr[PF_SERVE_HEAP_MAPS];
-    for (uint32_t i = 0; i < PF_SERVE_HEAP_MAPS; ++i) vaddr[i] = heapMap64(&c, 0x1000, 16, PF_OK);
-    CHECK_EQ(c.heap_maps, PF_SERVE_HEAP_MAPS);
-    CHECK_EQ(c.heap_used, PF_SERVE_HEAP_MAPS * 0x1000ull);
-    const unsigned reads = mem.reads;
-    heapMap64(&c, 0x1000, 16, PF_ENOMEMORY);
-    CHECK_EQ(mem.reads, reads);
-    CHECK_EQ(c.heap_maps, PF_SERVE_HEAP_MAPS);
-    for (uint32_t i = 0; i < PF_SERVE_HEAP_MAPS; i += 2) heapUnmap64(&c, vaddr[i], 16, 16, PF_OK);
-    CHECK_EQ(c.heap_used, (PF_SERVE_HEAP_MAPS / 2) * 0x1000ull);
-    for (uint32_t i = 1; i < PF_SERVE_HEAP_MAPS; i += 2) vaddr[i] = heapMap64(&c, 0x1000, 16, PF_OK);   // the freed slots again
-    CHECK_EQ(c.heap_used, PF_SERVE_HEAP_MAPS * 0x1000ull);
-    heapMap64(&c, 0x1000, 16, PF_ENOMEMORY);
+    CHECK_EQ(handoff.used_bytes, poolUsed);
+    for (unsigned i = 0; i < 40; ++i) heapMap64(&c, PF_MMAP_ADD_PAGES, 16, PF_OK);
+    const int attempts = mem.wiredAttempts;
+    heapMap64(&c, PF_MMAP_ADD_PAGES, PF_DMA_LIMIT, PF_ENOMEMORY);
+    heapMap64(&c, PF_MMAP_ADD_PAGES, UINT64_MAX, PF_ENOMEMORY);
+    CHECK_EQ(mem.wiredAttempts, attempts);
+    pf_serve_heap_release(&c, 0);
+    CHECK_EQ(mem.heapFrees, 2);
+    CHECK_EQ(mem.wiredBytes, large + 40 * PF_POOL_ALIGN);
+    CHECK(c.heap != nullptr);
+    pf_serve_heap_release(&c, 1);
+    CHECK_EQ(mem.wiredBytes, 0);
+    CHECK_EQ(c.heap_used, 0);
+    CHECK_EQ(handoff.used_bytes, poolUsed - 3ull * 1024 * 1024);
+    CHECK_EQ(mem.heapFrees, 44);
+    CHECK(c.heap == nullptr);
+    pf_serve_heap_release(&c, 1);
+    CHECK_EQ(mem.heapFrees, 44);
     // the unserved methods: the 32-bit pair, the share and dma-handle maps
     uint8_t u[16] = {0};
     uint8_t blob[32] = {};
@@ -1297,14 +1349,14 @@ static void heap_table()
     CHECK_EQ(c.unknown_method, 8);
     CHECK(!strcmp(c.note, "apps_mem"));
     pf_serve_close(&c);
-    for (const auto &slot : c.heap) CHECK(!slot.used && !slot.kept);
+    CHECK(c.heap == nullptr);
 }
 
 // ---- loader reverse calls over one listener across successive client connections ----
 static void rtld_reopen(void)
 {
     MemState mem{};
-    const PfFs fs = {&mem, memOpen, memRead, memClose, memGetenv, memPrint, memMemmap, nullptr, nullptr, nullptr};
+    const PfFs fs = {&mem, memOpen, memRead, memClose, memGetenv, memPrint, nullptr, nullptr, nullptr};
     PfServe c;
     pf_serve_init(&c, &fs, "/npu");
     PfCall call{};
@@ -1545,7 +1597,7 @@ static void loader_stream(const uint8_t (&elf)[kCalculatorSize])
             return pf_vfs_read(kStreamPath, off, to, n);
         },
         [](void *ctx, void *) {++*static_cast<unsigned *>(ctx);},
-        memGetenv, nullptr, nullptr, nullptr, nullptr, nullptr
+        memGetenv, nullptr, nullptr, nullptr, nullptr
     };
     PfServe c;
     pf_serve_init(&c, &fs, "/npu");
@@ -1943,7 +1995,7 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
         [](void *ctx, const char *name) -> const char * {
             return !strcmp(name, "ADSP_LIBRARY_PATH") ? static_cast<FileMapState *>(ctx)->pathList : nullptr;
         },
-        nullptr, nullptr, testFileMap, testFileUnmap, nullptr
+        nullptr, nullptr, testFileMap, testFileUnmap
     };
     PfServe c;
     pf_serve_init(&c, &state.fs, "/npu");
@@ -2820,7 +2872,7 @@ int main(int argc, char **argv)
     dma_pool();
     dma_copies();
     serve();
-    heap_table();
+    heap_growth();
     rtld_reopen();
     uint8_t elf[kCalculatorSize];
     if (calculator_fixture(argc > 1 ? argv[1] : nullptr, elf)) {

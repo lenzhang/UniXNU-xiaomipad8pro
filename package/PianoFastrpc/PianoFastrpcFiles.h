@@ -37,7 +37,6 @@ extern "C" {
 #define PF_SERVE_FD_BASE 16u
 #define PF_SERVE_MAPS 16u
 #define PF_SERVE_MAP_FD_BASE 64u
-#define PF_SERVE_HEAP_MAPS 32u
 #define PF_SERVE_PATH_MAX 128u
 
 /* The DSP's own error numbers (the QuRT base's; the result of a served call). */
@@ -71,6 +70,22 @@ enum {PF_UNMAP_RELEASED = 0, PF_UNMAP_KEPT = 1};
  * the DSP answered 0 and the DMA state is certain; every other outcome keeps the span pinned. */
 int pf_unmap_outcome(int transport, int32_t dsp_status, int dma_uncertain);
 
+/* One DMA backing allocation per heap request. The listener owns the list for the life of the PD. */
+typedef struct PfHeapMap {
+    struct PfHeapMap *next;
+    void *memory;       /* DMA descriptor, or NULL for a span from the handoff arena */
+    uint64_t pa, bytes, dsp_vaddr;
+    uint8_t kept;       /* possibly still visible to the DSP; reclaim only at proven PD exit */
+} PfHeapMap;
+
+typedef enum {PF_HEAP_MAPPED, PF_HEAP_REJECTED, PF_HEAP_UNCERTAIN} PfHeapMapResult;
+typedef struct {
+    PfHeapMap *(*alloc)(void *ctx, uint64_t bytes, int grow);
+    PfHeapMapResult (*map)(void *ctx, PfHeapMap *span);
+    int (*unmap)(void *ctx, const PfHeapMap *span);   /* PF_UNMAP_RELEASED or PF_UNMAP_KEPT */
+    void (*free)(void *ctx, PfHeapMap *span);
+} PfHeapOps;
+
 typedef struct {
     void *ctx;
     /* A read-only open; nonzero is the error the DSP sees (PF_* or an errno-like positive). */
@@ -81,11 +96,7 @@ typedef struct {
     const char *(*getenv)(void *ctx, const char *name);
     /* The DSP's stdout (fputs); 0 keeps it. The text is printable-checked already. */
     void (*print)(void *ctx, const char *bytes, uint32_t n);
-    /* The DSP's heap (apps_mem's map64): the kernel allocates pool bytes (pa receives their physical address) and
-     * runs the INIT_MMAP invoke; nonzero is the error. dsp_vaddr receives the DSP's answer (its whole 64-bit virtual
-     * address, bits 63:32 included), pool_off and aligned_bytes the span the unmap hands back to the pool. */
-    int (*memmap)(void *ctx, uint64_t len, uint64_t *pa, uint64_t *dsp_vaddr, uint64_t *pool_off,
-                  uint64_t *aligned_bytes);
+    const PfHeapOps *heap;
     /* Return PF_OK on success, PF_EUNSUPPORTED for local resource limits before a management RPC,
      * or PF_EFAILED for I/O or channel failures. The file handle is valid only during filemap.
      * fileunmap owns the DMA span after a successful map. It runs the shell's fclose_fd contract the way
@@ -96,18 +107,13 @@ typedef struct {
     int (*filemap)(void *ctx, int32_t fd, void *fh, uint64_t size, uint64_t *pool_off,
                    uint64_t *aligned_bytes, uint64_t *dsp_vaddr);
     int (*fileunmap)(void *ctx, int32_t fd, uint64_t pool_off, uint64_t aligned_bytes, uint64_t dsp_vaddr);
-    /* The DSP's heap release (apps_mem's unmap64): the kernel runs the INIT_MUNMAP of the span a memmap handed out
-     * (its DSP address, pool offset and rounded bytes). PF_UNMAP_RELEASED only when the DSP acknowledged the unmap,
-     * which is the point when the span is the pool's again; every other outcome answers PF_UNMAP_KEPT and the span
-     * stays pinned until the PD is released. Null when unset: every release is kept. */
-    int (*memunmap)(void *ctx, uint64_t dsp_vaddr, uint64_t pool_off, uint64_t aligned_bytes);
 } PfFs;
 
 typedef struct {
     PfFs fs;
     PfServeFile file[PF_SERVE_FILES];
     PfServeMap map[PF_SERVE_MAPS];
-    PfServeMap heap[PF_SERVE_HEAP_MAPS];  /* the DSP's own heap: one slot per live request_map64 (dsp_vaddr keyed) */
+    PfHeapMap *heap;                     /* live and retained request_map64 backing (dsp_vaddr keyed) */
     const char *library_path;          /* what getenv("ADSP_LIBRARY_PATH") answers (a fixed string) */
     uint32_t next_id;                  /* the invoke context ids of the serve's own invokes */
     uint32_t rctx;                     /* the DSP call being answered */
@@ -147,8 +153,10 @@ typedef struct {
 } PfCall;
 
 void pf_serve_init(PfServe *c, const PfFs *fs, const char *library_path);
-/* The owner reclaims mapped pool spans after PD release, before clearing their slots here. */
+/* The owner reclaims file map spans after PD release, before clearing their slots here. */
 void pf_serve_close(PfServe *c);
+/* Called on the listener thread, after it stops dispatching. An uncertain exit retains the DMA backing. */
+void pf_serve_heap_release(PfServe *c, int pd_exited);
 
 /* Copy a file into an uncached DMA span using normal-memory scratch. */
 int pf_filemap_copy(const PfFs *fs, void *fh, uint64_t size, uint8_t *dma, uint8_t *scratch, uint32_t scratch_bytes);
