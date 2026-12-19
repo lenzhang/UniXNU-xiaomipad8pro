@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Prepare a Step 3.6.80 KC workspace from the audited Step 65 templates (the Step 78 recipe, scope widened).
+
+Step 80 adds the desktop-heat DVFS fix (PianoA830 + PianoThermal + its build script) and the PianoVideo arena
+fix to the KC scope. The whole kext set is rebuilt from the TIP snapshot either way; the scope list only states
+which kexts a step is meant to change. The kit keeps the Step 78 recipe label (KC-s36p78-beta1.bin).
+
+Default mode is a read-only dry run. --prepare copies templates; it never builds.
+"""
+import argparse
+import fnmatch
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+
+BASE = 'aebedae00eb3093a6ba00936b54726bf1d7369c5'
+OLD_BASE = '2869da8eded177a769f9eddbc9c779477b2be1db'
+OLD_WORK = 'kc-cursor-1217'
+NEW_WORK = 'kc-s80-1220'
+KIT_DEFAULT = '/Volumes/extssd2tb/scratch/s36p78-staging/audited-kcs-s36p78'
+# configs/userland.toml is the userland manifest (Steps 3.6.66-76 changed it): no KC build step reads it.
+ALLOWED = (
+    'configs/userland.toml',
+    'package/NativeGopDisplay/', 'package/PianoDpu/', 'package/PianoFastrpc/', 'package/include/',
+    'package/PianoA830/', 'package/PianoThermal/', 'package/PianoVideo/', 'tooling/k27/build-native-piano-thermal.sh',
+    'package/*/tests/', 'tooling/k27/tests/', 'tooling/k27/test-',
+    'tooling/k27/args-governed-defaults.txt', 'tooling/k273/tests/', 'tooling/k273/test-',
+)
+
+
+def git(repo, *args, output=False):
+    return subprocess.run(['git', '-C', str(repo), *args], check=True, text=True,
+                          capture_output=output).stdout.strip() if output else None
+
+
+def resolve(repo, arg):
+    """Content gate, not SHA ancestry: the fixes may arrive by merge or by cherry-pick (tipcheck78.py)."""
+    spec = importlib.util.spec_from_file_location('tipcheck78', Path(__file__).resolve().parent.parent / 'step78' / 'tipcheck78.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.check(repo, arg)
+
+
+def check_diff(repo, tip):
+    paths = git(repo, 'diff', '--name-only', BASE, tip, '--',
+                'package', 'patches', 'configs', 'tooling/k27', 'tooling/k273', output=True).splitlines()
+    bad = []
+    for path in paths:
+        ok = any(fnmatch.fnmatchcase(path, pattern) if '*' in pattern else
+                 path.startswith(pattern) if pattern.endswith(('/', 'test-')) else path == pattern
+                 for pattern in ALLOWED)
+        if not ok:
+            bad.append(path)
+    if bad:
+        raise SystemExit('KC-relevant paths outside the Step 80 allowlist: ' + ', '.join(bad))
+    return paths
+
+
+def sha(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def transformed(text, work_name=NEW_WORK, template_name=str(Path.home() / 'scratch' / OLD_WORK), kit=KIT_DEFAULT):
+    text = text.replace(template_name, work_name).replace(OLD_WORK, NEW_WORK)
+    text = text.replace('s36p65', 's36p78').replace('Step 3.6.65', 'Step 3.6.78')
+    text = text.replace('cursor-swap', 'video-camera').replace(OLD_BASE, BASE)
+    text = text.replace('Steps 3.6.54 and 3.6.56', 'Steps 3.6.54, 3.6.56 and 3.6.65')
+    old = 'package/NativeGopDisplay/*|package/PianoDpu/*|package/include/*|\\'
+    new = ('configs/userland.toml|package/NativeGopDisplay/*|package/PianoDpu/*|package/PianoFastrpc/*|package/include/*|'
+           'package/PianoA830/*|package/PianoThermal/*|package/PianoVideo/*|tooling/k27/build-native-piano-thermal.sh|'
+           'tooling/k27/args-governed-defaults.txt|\\')
+    if old in text:
+        text = text.replace(old, new)
+    return text.replace(KIT_DEFAULT, kit)
+
+
+def main():
+    scratch = Path(os.environ.get('PIANO_SCRATCH', str(Path.home() / 'scratch')))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('tip', help='integrated Step 76 + video + camera commit')
+    parser.add_argument('--repo', type=Path, default=Path.home() / 'Downloads/XiaomiPad8Pro-Ubuntu/UniXNU-piano')
+    parser.add_argument('--work', type=Path, default=scratch / NEW_WORK)
+    parser.add_argument('--template', type=Path, default=scratch / OLD_WORK)
+    parser.add_argument('--kit', type=Path, default=Path(os.environ.get('KC78_KIT', KIT_DEFAULT)),
+                        help='audited KC kit output directory (default: the extssd staging path, or KC78_KIT)')
+    parser.add_argument('--prepare', action='store_true', help='copy and transform templates (still no build)')
+    args = parser.parse_args()
+    tip = resolve(args.repo.resolve(), args.tip)
+    paths = check_diff(args.repo.resolve(), tip)
+    template = args.template.resolve()
+    work = args.work.resolve()
+    required = [template / 'final.sh', template / 'run.sh', template / 'K-beta1.macho',
+                template / 'K-beta1.origin', template / 'K-beta1.macho.sha256', template / 'private-expected.sha256']
+    if not all(path.is_file() for path in required) or not (template / 'tools').is_dir():
+        raise SystemExit(f'incomplete Step 65 template: {template}')
+    if sha(template / 'K-beta1.macho') != '1140cdb505f24fb1c130fbd8f07bceb05d5da3122245e8aa38055c7bf3031b97':
+        raise SystemExit('the beta1 standalone kernel differs from the audited Step 65 input')
+    tools = sorted(path for path in (template / 'tools').iterdir() if path.is_file() and path.suffix in ('.py', '.sh'))
+    if not args.prepare:
+        print(f'DRY KC78 TIP={tip} work={work} template={template} tools={len(tools)} KC-relevant-files={len(paths)}')
+        return
+    if work.exists():
+        raise SystemExit(f'workspace already exists (choose a new --work): {work}')
+    (work / 'tools').mkdir(parents=True)
+    for source in [template / 'final.sh', template / 'run.sh', *tools]:
+        data = source.read_bytes()
+        try:
+            text = transformed(data.decode(), str(work), str(template), str(args.kit))
+        except UnicodeDecodeError:
+            raise SystemExit(f'unexpected binary template: {source}') from None
+        if 'kc-cursor-1217' in text or 's36p65' in text:
+            raise SystemExit(f'stale Step 65 path in generated {source.name}')
+        dest = work / ('tools' if source.parent.name == 'tools' else '') / source.name
+        dest.write_text(text)
+        dest.chmod(source.stat().st_mode & 0o777)
+    for name in ('K-beta1.macho', 'K-beta1.origin', 'K-beta1.macho.sha256', 'private-expected.sha256'):
+        shutil.copy2(template / name, work / name)
+    (work / 'logs').mkdir()
+    record = {'format': 1, 'release': 'Step 3.6.78', 'source_commit': tip,
+              'template': str(template), 'workspace': str(work), 'kit': str(args.kit), 'kc_relevant_files': paths,
+              'standalone_kernel_sha256': sha(work / 'K-beta1.macho'), 'prepared_only': True}
+    (work / 'PREPARED.json').write_text(json.dumps(record, indent=2, sort_keys=True) + '\n')
+    print(f'PREPARED KC78 {work} at {tip}; next: bash {work / "final.sh"} {tip}')
+
+
+if __name__ == '__main__':
+    main()
