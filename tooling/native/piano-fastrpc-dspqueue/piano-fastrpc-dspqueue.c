@@ -5,12 +5,16 @@
 //   1. the calculator round trip (the S3/S4 gate, read first: nothing below means anything without it);
 //   2. the rpcmem leg pad2's D2 r2 stopped at: an allocation, its registration with the DSP (fastrpc_mmap,
 //      the kernel's new MEM_MAP selector), the mapping written and read back, the release;
-//   3. the queue alone: create, export, message and buffer packets both ways, the statistics, close;
+//   3. the queue alone: create, export, the CPU's half of the traffic (a message packet and a buffer packet
+//      accepted, a buffer that was never registered refused by the queue itself), the statistics, close. The
+//      packets are not ANSWERED here: only a DSP-side module that imports the queue answers (step 4's library does,
+//      once it runs graph ops); --echo adds the round trips for a DSP that has such a peer;
 //   4. ggml-hexagon's session init as its own source runs it (ggml-hexagon.cpp's allocate()): the session
 //      controls, the module open, hwinfo, dspqueue_create, dspqueue_export, a pinned buffer and a delayed
 //      one registered, htp_iface_start, then stop, close.
-// Usage: piano-fastrpc-dspqueue [--no-htp] [--uri URI] [--nhvx N] [--vtcm BYTES] [--vmem BYTES] [--power N]
-//        [--loops N]        (PIANO_FASTRPC_TRACE=1 and DSPQUEUE_TRACE=1 add the port's and the queue's logs)
+// Usage: piano-fastrpc-dspqueue [--no-htp] [--echo] [--uri URI] [--nhvx N] [--vtcm BYTES] [--vmem BYTES]
+//        [--power N] [--loops N]   (PIANO_FASTRPC_TRACE=1 and DSPQUEUE_TRACE=1 add the port's and the queue's logs;
+//        PIANO_FASTRPC_MMAP=skip is the diagnostic that never asks the kernel to register a buffer)
 // Exit: 0 every link answered 0; 1 a link failed (the first one is named); 2 the driver is absent.
 #include "hello_module.h"
 #include <remote.h>
@@ -114,7 +118,7 @@ static int one_packet(dspqueue_t q, unsigned char *base, uint32_t offset, uint32
     return !(nb == 1 && dbuf.ptr == base + offset && dbuf.fd == (uint32_t)rpcmem_to_fd(base));
 }
 
-static int queue_leg(unsigned loops) {
+static int queue_leg(unsigned loops, int echo) {
     dspqueue_t q = NULL;
     if (link("dspqueue_create", dspqueue_create(CDSP_DOMAIN_ID, 0, 0, 0, NULL, NULL, NULL, &q)) || !q) return 1;
     uint64_t id = 0;
@@ -127,10 +131,29 @@ static int queue_leg(unsigned loops) {
         return 1;
     }
     unsigned done = 0;
-    for (; done < loops; ++done)
-        if (one_packet(q, buf, 4096, 8192, (unsigned char)done)) break;
-    printf("queue round trips (a buffer packet and a 64-byte message each way): %u of %u\n", done, loops);
-    expect("every queue packet came back", done == loops);
+    if (echo) {
+        for (; done < loops; ++done)
+            if (one_packet(q, buf, 4096, 8192, (unsigned char)done)) break;
+        printf("queue round trips (a buffer packet and a 64-byte message each way): %u of %u\n", done, loops);
+        expect("every queue packet came back", done == loops);
+    } else {
+        /* no DSP-side module has imported this queue, so nothing answers: the CPU's half is what is checked */
+        unsigned char msg[64];
+        for (unsigned i = 0; i < sizeof msg; ++i) msg[i] = (unsigned char)(0x40 + i);
+        struct dspqueue_buffer dbuf = {};
+        dbuf.fd = (uint32_t)rpcmem_to_fd(buf);
+        dbuf.offset = 4096;
+        dbuf.size = 8192;
+        dbuf.flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
+        link("dspqueue_write(message packet)", dspqueue_write(q, 0, 0, NULL, sizeof msg, msg, 1000000));
+        link("dspqueue_write(buffer packet, registered buffer)", dspqueue_write(q, 0, 1, &dbuf, sizeof msg, msg, 1000000));
+        struct dspqueue_buffer bad = dbuf;
+        bad.fd = 0x7ff0;                           /* a number no buffer was registered under */
+        const int refused = dspqueue_write(q, 0, 1, &bad, sizeof msg, msg, 1000000);
+        printf("dspqueue_write(buffer packet, unregistered fd) = %s (expected: %d AEE_ENOSUCHMAP)\n", code(refused),
+               AEE_ENOSUCHMAP);
+        expect("a buffer that was never registered is refused by the queue", refused == AEE_ENOSUCHMAP);
+    }
     uint64_t perf = 0;
     link("dspqueue_get_stat(SIGNALING_PERF)", dspqueue_get_stat(q, DSPQUEUE_STAT_SIGNALING_PERF, &perf));
     printf("signalling perf: %llu (expected: 100 = wait counts over FastRPC signals; 0 = a first-cut DSP)\n",
@@ -138,7 +161,7 @@ static int queue_leg(unsigned loops) {
     if (link("dspqueue_close", dspqueue_close(q))) return 1;
     fastrpc_munmap(CDSP_DOMAIN_ID, rpcmem_to_fd(buf), buf, 65536);
     rpcmem_free(buf);
-    return done != loops;
+    return echo && done != loops;
 }
 
 /* ggml-hexagon's session init, link by link as ggml-hexagon.cpp's allocate() runs it. The DSP-side library
@@ -210,12 +233,13 @@ static int htp_leg(const char *uri, uint32_t nhvx, uint64_t vtcm, uint64_t vmem,
 
 int main(int argc, char **argv) {
     const char *uri = DEFAULT_HTP_URI;
-    int noHtp = 0;
+    int noHtp = 0, echo = 0;
     uint32_t nhvx = 4, power = HTP_POWER_MODE_BURST;
     uint64_t vtcm = 0, vmem = HTP_OP_MAX_VMEM_DEFAULT;
     unsigned loops = 16;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--no-htp")) noHtp = 1;
+        else if (!strcmp(argv[i], "--echo")) echo = 1;
         else if (!strcmp(argv[i], "--uri") && i + 1 < argc) uri = argv[++i];
         else if (!strcmp(argv[i], "--nhvx") && i + 1 < argc) nhvx = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--vtcm") && i + 1 < argc) vtcm = strtoull(argv[++i], NULL, 0);
@@ -223,7 +247,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--power") && i + 1 < argc) power = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--loops") && i + 1 < argc) loops = (unsigned)atoi(argv[++i]);
         else {
-            fprintf(stderr, "usage: piano-fastrpc-dspqueue [--no-htp] [--uri URI] [--nhvx N] [--vtcm BYTES] [--vmem BYTES] "
+            fprintf(stderr, "usage: piano-fastrpc-dspqueue [--no-htp] [--echo] [--uri URI] [--nhvx N] [--vtcm BYTES] [--vmem BYTES] "
                             "[--power N] [--loops N]\n");
             return 64;
         }
@@ -238,8 +262,8 @@ int main(int argc, char **argv) {
     printf("piano-fastrpc-dspqueue: step 2, the rpcmem leg (8 KiB, then D2's 2.49 MiB)\n");
     rpcmem_leg(8192);
     rpcmem_leg((size_t)2490368);
-    printf("piano-fastrpc-dspqueue: step 3, the queue\n");
-    queue_leg(loops);
+    printf("piano-fastrpc-dspqueue: step 3, the queue%s\n", echo ? " (with round trips: a DSP peer is assumed)" : " (the CPU's half: no DSP module answers it yet)");
+    queue_leg(loops, echo);
     if (!noHtp) {
         printf("piano-fastrpc-dspqueue: step 4, the htp session init (%s)\n", uri);
         htp_leg(uri, nhvx, vtcm, vmem, power);
