@@ -22,6 +22,7 @@ struct Resources {
     std::array<std::optional<FlagSurface>, 8> color_flags;
     std::optional<FlagSurface> depth_flags;
     uint32_t max_ib_words = max_pm4_ib_words; // Optional IB1 budget, in dwords.
+    bool elide_empty_pass = false; // The caller has ruled out non-raster effects.
 };
 
 enum class BuildError : uint8_t {

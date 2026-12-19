@@ -501,6 +501,15 @@ CommandStream build(const Pass& pass, const Resources& resources)
     if (error != BuildError::None)
         return {error, {}};
 
+    if (resources.elide_empty_pass && !resources.draw_ib.bytes) {
+        bool clears = false;
+        for (uint32_t id = 0; id <= stencil_id; ++id)
+            if (const auto& att = attachment(pass, id); att && att->load == LoadAction::Clear)
+                clears = true;
+        if (!clears)
+            return {};
+    }
+
     CommandStream result;
     Writer out(result.words, std::min(resources.max_ib_words, max_pm4_ib_words));
     disable_binning(out);

@@ -339,6 +339,7 @@ void flush_imports(const Chunk& chunk, bool after)
 }
 
 std::atomic<uint64_t> gmem_transfer_events_skipped{0};
+std::atomic<uint64_t> empty_sysmem_passes_elided{0};
 
 // Manifest entries of a chunk wire, in either encoding.
 NativeAdrenoAbiSubmitAccess read_access(const NativeAdrenoAbiSubmitManifest& wire, size_t index)
@@ -446,6 +447,11 @@ bool allocations_alias(const Allocation* left, const Allocation* right)
 uint64_t skipped_gmem_transfer_events() noexcept
 {
     return gmem_transfer_events_skipped.load(std::memory_order_relaxed);
+}
+
+uint64_t elided_sysmem_passes() noexcept
+{
+    return empty_sysmem_passes_elided.load(std::memory_order_relaxed);
 }
 
 Memory::Memory(std::shared_ptr<a830::detail::Transport> io, IovaWindow aperture)
@@ -999,6 +1005,10 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
         throw std::runtime_error("PianoA830 render queue is lost");
     if (!commands || commands->device.lock().get() != this)
         throw std::invalid_argument("render commands belong to a different engine");
+    if (commands->empty_sysmem_pass) {
+        empty_sysmem_passes_elided.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
     const bool can_pipeline = pipelined && !trace_submit && !recovery_pending &&
         commands->before.empty() && commands->after.empty() &&
         commands->transfer_accesses.empty() && commands->texture_uploads.empty() &&
