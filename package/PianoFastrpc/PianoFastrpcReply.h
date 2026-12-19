@@ -44,6 +44,17 @@ static inline bool pf_wait_slice_ends(PfSliceWake wake, bool aborted, bool stopp
     return aborted || stopping || ownerGone;
 }
 
+// The wait form with a finite limit (Step 79 review P1): it sleeps in the same interruptible slices as the unlimited
+// one, so the owner's death, the abort word or the driver's stop end it at once and not when the limit expires. Each
+// slice ends at the earlier of the slice and the absolute deadline; the wait expires when the slice rule ends it or
+// the deadline has passed (a reply in the same slice still wins: the wait loop reads done first).
+static inline uint64_t pf_wait_slice_deadline(uint64_t slice, bool finite, uint64_t deadline) {
+    return finite && deadline < slice ? deadline : slice;
+}
+static inline bool pf_wait_slice_expired(bool ends, bool finite, uint64_t now, uint64_t deadline) {
+    return ends || (finite && now >= deadline);
+}
+
 struct PfInvokeTimes {
     uint64_t samples, last, minimum, maximum;
 

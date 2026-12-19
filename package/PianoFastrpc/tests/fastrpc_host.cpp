@@ -568,6 +568,50 @@ static void owner_death_wait(void)
     }), 0);
     CHECK_EQ(late.value, 5);
 
+    // Step 79 review P1: a finite limit (a large one: 1e9 ticks away) with the owner killed after 3 slices ends at the
+    // fourth slice, not at the limit; each slice is capped at the deadline; a deadline passed in a quiet slice expires
+    // the wait (ETIMEDOUT), while a reply in that slice still wins.
+    CHECK_EQ(pf_wait_slice_deadline(500, true, 1000000000ull), 500u);
+    CHECK_EQ(pf_wait_slice_deadline(500, true, 200), 200u);
+    CHECK_EQ(pf_wait_slice_deadline(500, false, 0), 500u);
+    CHECK_EQ(pf_wait_slice_expired(false, true, 999, 1000), false);
+    CHECK_EQ(pf_wait_slice_expired(false, true, 1000, 1000), true);
+    CHECK_EQ(pf_wait_slice_expired(false, false, 5000, 0), false);
+    CHECK_EQ(pf_wait_slice_expired(true, true, 0, 1000), true);
+    {
+        PfReply finite{ctx, 0, false};
+        uint64_t now = 0;
+        const uint64_t limit = 1000000000ull;
+        unsigned n = 0;
+        bool dead = false;
+        CHECK_EQ(finite.wait([] {return true;}, [] {return false;}, [&] {
+            ++n;
+            if (n == 4) dead = true;
+            if (n > 1000) return true;
+            now = pf_wait_slice_deadline(now + 500, true, limit);
+            const PfSliceWake wake = dead ? PF_SLICE_INTERRUPTED : PF_SLICE_TIMED_OUT;
+            return pf_wait_slice_expired(pf_wait_slice_ends(wake, false, false, dead), true, now, limit);
+        }), ETIMEDOUT);
+        CHECK_EQ(n, 4u);
+        CHECK(now < limit);
+        PfReply quiet{ctx, 0, false};
+        now = 0; n = 0;
+        CHECK_EQ(quiet.wait([] {return true;}, [] {return false;}, [&] {
+            ++n;
+            if (n > 1000) return true;
+            now = pf_wait_slice_deadline(now + 500, true, 1200);
+            return pf_wait_slice_expired(pf_wait_slice_ends(PF_SLICE_TIMED_OUT, false, false, false), true, now, 1200);
+        }), ETIMEDOUT);
+        CHECK_EQ(n, 3u);
+        CHECK_EQ(now, 1200u);
+        PfReply answered{ctx, 0, false};
+        CHECK_EQ(answered.wait([] {return true;}, [] {return false;}, [&] {
+            answered.complete(ctx, 7);
+            return pf_wait_slice_expired(false, true, 1200, 1200);
+        }), 0);
+        CHECK_EQ(answered.value, 7);
+    }
+
     // The close's buffer rule: a MEM_MAP registration (dspqueue's state and queue buffers) is kept for the PD, with
     // or without a remote-heap map; a remote-heap map alone goes back through INIT_MUNMAP; a plain buffer is freed.
     CHECK_EQ(pf_uc_release_action(0, 1), PF_UC_RELEASE_KEEP);
