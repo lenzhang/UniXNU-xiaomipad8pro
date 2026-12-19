@@ -438,9 +438,9 @@ DIRECT_DYLIBS[79] = '69f379b6226c8787c7a7355542060483168dc4147216abae5221bf3ec2e
 # KC: the Step 80 KC (DVFS desktop heat, PianoVideo arena chunks, FastRPC heap growth + queue teardown), built by the
 # Step 78 recipe (file KC-s36p78-beta1.bin, so KC map 80 -> 78, one-lane mode; K-beta1.macho 1140cdb505f2 reused);
 # over installed Step 3.6.79 (--predecessor-step 79 --step79).
-DIRECT_SOURCE_80 = 'f8ae9464da130bf4e22784cba1325a38e08d417f'
-UNIFIED_EXECUTABLES[80] = {'pure-direct': '9498f8f56edfc832721ca1ae1272256cc581e70a579ad356197bdb0f40c03d53'}
-DIRECT_DYLIBS[80] = 'e30bedd1abf3fc13d1f75d83f4c4213ea8eab4cf149dc960ec08b662ce3d9ae4'
+DIRECT_SOURCE_80 = '533aca4f423101f84021ac98f6ea6e9564feb9af'
+UNIFIED_EXECUTABLES[80] = {'pure-direct': '1f8409ef30aa7397e5eb96b51744e401999624e3b5c6768ed6e3170df0f823fb'}
+DIRECT_DYLIBS[80] = '249c8b02bc6970631404a8a1b201c9ac370f641cfaa77d9d17fb78416ca521f6'
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 # From Step 3.6.26 on the stager installs the _modver=1.0 FastRPC userland (--fastrpc-stage) here: the CLI, the
