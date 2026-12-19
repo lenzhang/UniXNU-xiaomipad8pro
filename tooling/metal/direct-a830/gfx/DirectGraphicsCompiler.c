@@ -394,6 +394,14 @@ import_stage(struct gfx_native *native, enum gfx_stage stage,
     }
     NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_all,
              &(nir_remove_dead_variables_options){0});
+    if (stage == GFX_VERTEX) {
+        /* Vulkan's common runtime (vk_nir.c) does this once dead variables are gone: ir3 reads
+         * info.clip/cull_distance_array_size and one merged CLIP_DIST0/1 pair, and the VPC
+         * link programs PC_VS_CNTL, VPC_VS_CLIP_CULL_CNTL and GRAS_CL_VS_CLIP_CULL_DISTANCE
+         * from them (Metal [[clip_distance]] / [[cull_distance]]; Maps' DaVinci shaders). */
+        nir_gather_clip_cull_distance_sizes_from_vars(nir);
+        NIR_PASS(_, nir, nir_merge_clip_cull_distance_vars);
+    }
     bool input_attachments = false;
     if (!valid_variables(nir, air, &input_attachments)) {
         *error = "graphics SPIR-V uses an unsupported memory or resource mode";
