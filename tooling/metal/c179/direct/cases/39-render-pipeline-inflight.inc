@@ -62,7 +62,7 @@ static void dm39(id<MTLDevice> device, char** argv)
         for (unsigned i = 0; i < kPasses; ++i)
             encodeIndexedPass(cb, i, idx16, (i % 8u) * 3u * sizeof(uint16_t));
         require(submitToFIFO(cb), "dm39 multi-pass commitAndWaitUntilSubmitted rejected");
-        [cb waitUntilCompleted];   // the call returns at submission (dm-114), the passes retire after it
+        [cb waitUntilCompleted];   // the call returns at submission (dm-117), the passes retire after it
         require(cb.status == MTLCommandBufferStatusCompleted, "dm39 multi-pass command buffer failed");
     }
     const auto after1 = readStats();

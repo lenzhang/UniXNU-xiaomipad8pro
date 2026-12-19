@@ -182,7 +182,7 @@ struct AsyncSubmitWait {
         require(finished, context);
         require(accepted.load(std::memory_order_acquire) &&
                 rendersAtReturn.load(std::memory_order_acquire) >= expectedRenders &&
-                // Returns at submission (dm-114): the render count above is the evidence; the status may still
+                // Returns at submission (dm-117): the render count above is the evidence; the status may still
                 // be Committed (a joined follower, or Scheduled deferred for a surface write) but is never an error.
                 statusAtReturn.load(std::memory_order_acquire) >= MTLCommandBufferStatusCommitted &&
                 statusAtReturn.load(std::memory_order_acquire) != MTLCommandBufferStatusError,

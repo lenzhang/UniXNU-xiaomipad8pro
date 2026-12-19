@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 // DM_DEFAULT_MODES: +hold
-// dm-114: commitAndWaitUntilSubmitted (WindowServer's MetalContext::Flush, right before its IOMFB
+// dm-117: commitAndWaitUntilSubmitted (WindowServer's MetalContext::Flush, right before its IOMFB
 // swap_submit) returns once the buffer's render passes are in PianoA830's ring, not when the GPU
 // retired them: with the GPU's fence held, the call returns, the passes are submitted and none is
 // retired; releasing the fence completes the buffer. Without the hold the buffer completes as before.
 
-static void dm114(id<MTLDevice> device, char** argv)
+static void dm117(id<MTLDevice> device, char** argv)
 {
     const bool hold = argv[5] && std::string_view(argv[5]).ends_with("+hold");
     auto shaders = library(device, argv[2]);
@@ -17,7 +17,7 @@ static void dm114(id<MTLDevice> device, char** argv)
     texDesc.usage = MTLTextureUsageRenderTarget;
     auto target = [device newTextureWithDescriptor:texDesc];
     auto vertex = [device newBufferWithBytes:vertices.data() length:sizeof(vertices) options:shared];
-    require(pipeline && queue && target && vertex, "dm114 setup");
+    require(pipeline && queue && target && vertex, "dm117 setup");
     constexpr unsigned kPasses = 4;
     auto cb = [queue commandBuffer];
     for (unsigned i = 0; i < kPasses; ++i) {
@@ -26,7 +26,7 @@ static void dm114(id<MTLDevice> device, char** argv)
         pass.colorAttachments[0].loadAction = i ? MTLLoadActionLoad : MTLLoadActionClear;
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
         auto enc = [cb renderCommandEncoderWithDescriptor:pass];
-        require(enc != nil, "dm114 render encoder");
+        require(enc != nil, "dm117 render encoder");
         [enc setRenderPipelineState:pipeline];
         [enc setVertexBuffer:vertex offset:0 atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -55,19 +55,19 @@ static void dm114(id<MTLDevice> device, char** argv)
         flusher.join();
         [cb waitUntilCompleted];
         const auto after = readStats();
-        printf("dm-114: held=%d returned_while_held=%d jobs=%u retired_while_held=%u status_while_held=%d\n", held, early,
+        printf("dm-117: held=%d returned_while_held=%d jobs=%u retired_while_held=%u status_while_held=%d\n", held, early,
                during.renderJobs - before.renderJobs, during.retired - before.retired, int(status));
-        require(held && early && accepted->load(), "dm114 commitAndWaitUntilSubmitted waited for the GPU fence");
+        require(held && early && accepted->load(), "dm117 commitAndWaitUntilSubmitted waited for the GPU fence");
         require(during.renders - before.renders == kPasses && during.renderJobs > before.renderJobs &&
                     during.retired == before.retired && status != MTLCommandBufferStatusCompleted,
-                "dm114 the passes are submitted and not retired when the call returns");
+                "dm117 the passes are submitted and not retired when the call returns");
         require(cb.status == MTLCommandBufferStatusCompleted && !cb.error && after.retired - before.retired == kPasses,
-                "dm114 releasing the fence completes the buffer");
+                "dm117 releasing the fence completes the buffer");
     } else {
         flusher.join();
         [cb waitUntilCompleted];
         require(accepted->load() && cb.status == MTLCommandBufferStatusCompleted && !cb.error,
-                "dm114 native buffer completes");
+                "dm117 native buffer completes");
     }
-    puts("dm-114: commitAndWaitUntilSubmitted returns at submission");
+    puts("dm-117: commitAndWaitUntilSubmitted returns at submission");
 }

@@ -65,7 +65,7 @@ static void dm36(id<MTLDevice> device, char** argv)
     for (int i = 0; i < 2; ++i) {
         id<MTLCommandBuffer> fast = [q commandBuffer];
         require(submitToFIFO(fast), "dm36 fast submit rejected");
-        [fast waitUntilCompleted];   // the call returns at submission (dm-114)
+        [fast waitUntilCompleted];   // the call returns at submission (dm-117)
         require(fast.status == MTLCommandBufferStatusCompleted, "dm36 fast buffer did not complete");
     }
     dispatch_semaphore_t entered = dispatch_semaphore_create(0);
