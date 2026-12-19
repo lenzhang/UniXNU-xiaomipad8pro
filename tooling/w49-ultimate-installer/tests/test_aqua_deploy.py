@@ -369,7 +369,7 @@ exit 3
         send = Mock()
 
         def advance(seconds):
-            (self.tablet / "time").write_text(f"{int((self.tablet / 'time').read_text()) + seconds}\n")
+            (self.tablet / "time").write_text(f"{int(float((self.tablet / 'time').read_text())) + seconds}\n")
 
         with patch("pad_userland.time.sleep", side_effect=advance), \
                 patch("pad_userland.subprocess", SimpleNamespace(run=send, DEVNULL=subprocess.DEVNULL)):
@@ -413,7 +413,7 @@ exit 3
 
         def restart_windowserver(seconds):
             self.env["WINDOWSERVER_PID"] = "167"
-            (self.tablet / "time").write_text(f"{int((self.tablet / 'time').read_text()) + seconds}\n")
+            (self.tablet / "time").write_text(f"{int(float((self.tablet / 'time').read_text())) + seconds}\n")
 
         with patch("pad_userland.time.sleep", side_effect=restart_windowserver), \
                 patch("pad_userland.subprocess", SimpleNamespace(run=send, DEVNULL=subprocess.DEVNULL)):
@@ -442,7 +442,7 @@ exit 3
         return login_window_snapshot(self, BOOT.session, self.log)
 
     def shift_advanced(self, seconds=6):
-        (self.tablet / "time").write_text(f"{int((self.tablet / 'time').read_text()) + seconds}\n")
+        (self.tablet / "time").write_text(f"{int(float((self.tablet / 'time').read_text())) + seconds}\n")
 
     def test_front_app_unavailable_uses_the_login_window_frame_fallback(self):
         for helper in (self.FRONT_APP_UNAVAILABLE, self.CURRENT_FRONT_APP_UNAVAILABLE):
@@ -469,7 +469,7 @@ exit 3
         send = Mock()
 
         def advance(seconds):
-            (self.tablet / "time").write_text(f"{int((self.tablet / 'time').read_text()) + seconds}\n")
+            (self.tablet / "time").write_text(f"{int(float((self.tablet / 'time').read_text())) + seconds}\n")
 
         with patch("pad_userland.time.sleep", side_effect=advance), \
                 patch("pad_userland.subprocess", SimpleNamespace(run=send, DEVNULL=subprocess.DEVNULL)):
