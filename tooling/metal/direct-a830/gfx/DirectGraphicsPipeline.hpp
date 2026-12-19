@@ -27,6 +27,10 @@ struct Options {
     std::array<uint32_t, 8> color_formats{70}; // MTLPixelFormat, zero for an unused MRT.
     uint32_t depth_format = 0;
     uint32_t samples = 1;
+    // Vertex amplification: the pipeline's maxVertexAmplificationCount (1: none) and the count
+    // this pipeline is compiled for, the value its functions read as amplification_count.
+    uint32_t amplification_max = 1;
+    uint32_t amplification_count = 1;
 };
 
 struct GpuRange {
@@ -111,6 +115,10 @@ struct StageBindings {
     GpuRange constant_blob;
     uint32_t base_vertex = 0;
     uint32_t base_instance = 0;
+    // The draw's vertex amplification: its id and its render target slice offset.
+    uint32_t amplification_index = 0;
+    uint32_t amplification_layer = 0;
+    uint32_t layer_count = 1;   // the pass's render target array length
     std::array<std::vector<ArgumentDescriptor>, 2> indirect;
 
 };

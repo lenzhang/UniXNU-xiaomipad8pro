@@ -46,7 +46,7 @@ struct Stage {
         return {.words = words.data(), .word_count = words.size(), .entry = entry.c_str(),
                 .resources = resources.data(), .resource_count = resources.size(),
                 .spec = specs.data(), .spec_count = specs.size(), .writes = writes,
-                .force_sample_shading = force_sample_shading};
+                .force_sample_shading = force_sample_shading, .amplification = amplification};
     }
 
     std::vector<gfx_air_resource> resources;
@@ -54,6 +54,8 @@ struct Stage {
     std::vector<uint8_t> blob;
     std::array<uint32_t, 16> attributes{};
     uint32_t bindings = 0, writes = 0, descriptors = 0;
+    // Above 1: an amplified pipeline; each amplification is a draw of its own.
+    uint32_t amplification = 1;
 };
 
 std::vector<render::TraceConstant> trace_constants(std::span<const FunctionConstant> input)
@@ -634,6 +636,7 @@ struct DirectGraphicsPipeline::Impl {
                 stage.bindings = air.bindings;
                 stage.writes = air.writes;
                 stage.descriptors = air.heap_slots;
+                stage.amplification = air.amplification;
                 for (const auto& r : stage.resources) {
                     if ((r.kind == GFX_TEXTURE || r.kind == GFX_COMBINED) && r.texture < GFX_TEXTURE_SLOTS)
                         self.mask[i] |= 3u << (2 * r.texture);
@@ -703,6 +706,8 @@ DirectGraphicsPipeline DirectGraphicsPipeline::compile(ShaderSource vs, ShaderSo
         throw std::invalid_argument("A830 requires a raster sample count of 1, 2 or 4");
     gfx_air_options air_options{.samples = options.samples, .depth_format = options.depth_format};
     std::ranges::copy(options.color_formats, air_options.color_formats);
+    air_options.amplification_max = std::max(1u, options.amplification_max);
+    air_options.amplification_count = std::clamp(options.amplification_count, 1u, air_options.amplification_max);
     auto impl = std::make_shared<Impl>();
     const std::string vertex(vs.entry), fragment(fs.entry);
     std::array<char, 2048> error{};
@@ -861,6 +866,11 @@ StageUpload DirectGraphicsPipeline::prepare(Program program, const StageBindings
         upload.data[GFX_DRAW_START] = bindings.base_vertex;
         upload.data[GFX_DRAW_START + 1] = bindings.base_instance;
     }
+    // An amplified pipeline reads its amplification from the same draw block.
+    if (upload.data.size() > GFX_AMP_LAYER) {
+        upload.data[GFX_AMP_INDEX] = bindings.amplification_index;
+        upload.data[GFX_AMP_LAYER] = bindings.amplification_layer;
+    }
 
     auto pack_words = [&](const std::vector<gfx_air_word>& words, unsigned start) {
         for (const auto& field : words) {
@@ -887,6 +897,8 @@ StageUpload DirectGraphicsPipeline::prepare(Program program, const StageBindings
             uint32_t value = 0;
             if (field.kind == GFX_SAMPLER_WORD)
                 value = bindings.samplers.at(field.slot).runtime_word;
+            else if (field.kind == GFX_LAYER_COUNT)
+                value = bindings.layer_count;
             else if (field.kind != GFX_ZERO) {
                 const auto& texture = bindings.textures.at(field.slot);
                 switch (field.kind) {

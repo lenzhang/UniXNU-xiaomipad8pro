@@ -198,6 +198,8 @@ fn translate_with_constants(
         );
     }
     descriptor.raster_sample_count = options.samples;
+    // Above 1 the pipeline is a multiview pipeline: link checks the feature and the view limit.
+    descriptor.max_vertex_amplification_count = options.amplification_max.max(1);
     // Metal accepts a function whose code reads a constant the caller left unset (Core Animation's
     // generic fixed_frag_lph_cpf, spec Xgc, reads constants only its other specializations set);
     // the translator needs a value for that read (NeedsInput FunctionConstant). Each refusal names
@@ -228,12 +230,12 @@ fn translate_with_constants(
     };
     match (fs.is_some(), pipeline.stages.as_slice()) {
         (true, [vs, fs]) => {
-            let vs = Translation::new(&pipeline, vs, Stage::Vertex, options.samples)?;
-            let fs = Translation::new(&pipeline, fs, Stage::Fragment, options.samples)?;
+            let vs = Translation::new(&pipeline, vs, Stage::Vertex, options.samples, options.amplification_count.max(1))?;
+            let fs = Translation::new(&pipeline, fs, Stage::Fragment, options.samples, options.amplification_count.max(1))?;
             Ok(consume(&vs.view(), Some(&fs.view())))
         }
         (false, [vs]) => {
-            let vs = Translation::new(&pipeline, vs, Stage::Vertex, options.samples)?;
+            let vs = Translation::new(&pipeline, vs, Stage::Vertex, options.samples, options.amplification_count.max(1))?;
             Ok(consume(&vs.view(), None))
         }
         _ => Err("direct render requires linked VS/FS stages".into()),

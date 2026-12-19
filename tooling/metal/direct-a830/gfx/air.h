@@ -14,7 +14,7 @@ enum gfx_resource_kind { GFX_BUFFER, GFX_BLOB, GFX_TEXTURE, GFX_SAMPLER, GFX_COM
                          GFX_IMAGE_HEAP, GFX_SAMPLER_HEAP, GFX_INPUT_ATTACHMENT };
 enum gfx_word_kind { GFX_ZERO, GFX_BASE_VERTEX_INSTANCE, GFX_TEXTURE_LEVELS, GFX_SAMPLER_WORD,
                      GFX_TEXTURE_ALPHA, GFX_TEXTURE_SWIZZLE, GFX_TEXTURE_FORMAT,
-                     GFX_ROOT_ADDRESS, GFX_STATUS_ADDRESS, GFX_GUEST_BASE };
+                     GFX_ROOT_ADDRESS, GFX_STATUS_ADDRESS, GFX_GUEST_BASE, GFX_LAYER_COUNT };
 enum { GFX_UNUSED = UINT32_MAX, GFX_PUSH_DWORDS = 32, GFX_BUFFER_SLOTS = 31,
        GFX_TEXTURE_SLOTS = 16, GFX_COLOR_SLOTS = 8, GFX_MAX_UBO_DWORDS = 16383 * 4 };
 
@@ -22,6 +22,9 @@ struct gfx_air_options {
     uint32_t samples;
     uint32_t color_formats[8]; /* MTLPixelFormat values */
     uint32_t depth_format;
+    /* Vertex amplification: the pipeline's maxVertexAmplificationCount (1: none) and the count
+     * this pipeline is compiled for, the value of [[amplification_count]] (a specialization). */
+    uint32_t amplification_max, amplification_count;
 };
 
 struct gfx_air_resource {
@@ -57,6 +60,10 @@ struct gfx_air_stage {
     size_t blob_bytes;
     uint32_t bindings, writes, heap_slots, force_sample_shading;
     uint32_t attributes[16]; /* Linked vertex location to Metal attribute index. */
+    /* Above 1: the stage belongs to an amplified pipeline. Its vertex stage reads
+     * [[amplification_id]] from GFX_AMP_INDEX and adds GFX_AMP_LAYER to its render target
+     * slice; a fragment stage reads the same index. Each amplification is a draw of its own. */
+    uint32_t amplification;
 };
 
 typedef int (*gfx_air_consumer)(void *, const struct gfx_air_stage *, const struct gfx_air_stage *);

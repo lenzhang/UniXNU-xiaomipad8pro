@@ -123,6 +123,13 @@ lower_data(nir_builder *b, nir_intrinsic_instr *intr, void *state)
         nir_def_replace(&intr->def, ir3_load_driver_ubo(b, 1, lower->data, word));
         return true;
     }
+    if (lower->air->amplification > 1 && intr->intrinsic == nir_intrinsic_load_view_index) {
+        /* Metal's [[amplification_id]] (Vulkan ViewIndex). Direct draws each amplification as a
+         * draw of its own, so the id is a word of the draw, in either stage; no hardware view. */
+        b->cursor = nir_before_instr(&intr->instr);
+        nir_def_replace(&intr->def, ir3_load_driver_ubo(b, 1, lower->data, GFX_AMP_INDEX));
+        return true;
+    }
     const bool push = intr->intrinsic == nir_intrinsic_load_push_constant;
     const bool store = intr->intrinsic == nir_intrinsic_store_ssbo;
     const bool query = intr->intrinsic == nir_intrinsic_get_ssbo_size;
@@ -328,6 +335,45 @@ valid_variables(const nir_shader *nir, const struct gfx_air_stage *air, bool *in
     return true;
 }
 
+/* An amplified vertex function's render target slice is its own index plus the amplification's
+ * offset (setVertexAmplificationCount:), a word of the draw. The word is read once into a
+ * function temp; add_layer_offset() then adds it to every slice store. A function that writes
+ * no slice stores zero here, so it stores the offset alone. */
+static nir_variable *
+amplification_slice(nir_shader *nir, struct ir3_driver_ubo *data)
+{
+    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+    nir_variable *slice = NULL;
+    nir_foreach_variable_in_shader(var, nir)
+        if (var->data.mode == nir_var_shader_out && var->data.location == VARYING_SLOT_LAYER)
+            slice = var;
+    if (!slice) {
+        slice = nir_variable_create(nir, nir_var_shader_out, glsl_uint_type(), "amplification_slice");
+        slice->data.location = VARYING_SLOT_LAYER;
+        slice->data.interpolation = INTERP_MODE_FLAT;
+    }
+    nir_variable *offset = nir_variable_create(nir, nir_var_function_temp, glsl_uint_type(),
+                                               "amplification_layer");
+    nir_builder b = nir_builder_at(nir_before_block(nir_start_block(impl)));
+    nir_store_var(&b, offset, ir3_load_driver_ubo(&b, 1, data, GFX_AMP_LAYER), 1);
+    nir_store_var(&b, slice, nir_imm_zero(&b, 1, 32), 1);
+    return offset;
+}
+
+static bool
+add_layer_offset(nir_builder *b, nir_instr *instr, void *state)
+{
+    if (instr->type != nir_instr_type_intrinsic)
+        return false;
+    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+    if (intr->intrinsic != nir_intrinsic_store_output ||
+        nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_LAYER)
+        return false;
+    b->cursor = nir_before_instr(instr);
+    nir_src_rewrite(&intr->src[0], nir_iadd(b, intr->src[0].ssa, nir_load_var(b, (nir_variable *)state)));
+    return true;
+}
+
 static nir_shader *
 import_stage(struct gfx_native *native, enum gfx_stage stage,
              const struct gfx_air_stage *air, uint64_t xr, const char **error)
@@ -433,6 +479,10 @@ import_stage(struct gfx_native *native, enum gfx_stage stage,
     NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &mem_options);
     NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_data, nir_metadata_none, &lower);
     NIR_PASS(_, nir, nir_shader_instructions_pass, lower_texture, nir_metadata_none, &lower);
+    /* Inside the driver UBO's accounting, which ir3_update_driver_ubo closes below. */
+    nir_variable *layer = NULL;
+    if (stage == GFX_VERTEX && air->amplification > 1)
+        layer = amplification_slice(nir, lower.data);
     if (lower.unsupported) {
         *error = "graphics SPIR-V uses a resource access outside the direct binding layout";
         ralloc_free(nir);
@@ -454,6 +504,8 @@ import_stage(struct gfx_native *native, enum gfx_stage stage,
     nir_assign_io_var_locations(nir, nir_var_shader_in);
     nir_assign_io_var_locations(nir, nir_var_shader_out);
     ir3_nir_lower_io(nir);
+    if (layer)
+        NIR_PASS(_, nir, nir_shader_instructions_pass, add_layer_offset, nir_metadata_none, layer);
     nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
     return nir;
 }
