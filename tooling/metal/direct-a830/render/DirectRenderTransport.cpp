@@ -10,6 +10,7 @@
 #include <os/lock.h>
 #include <os/log.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -143,8 +144,11 @@ constexpr uint64_t wait_ns = 5'000'000'000;
 // The first wait can expire before a 10 s watchdog even starts the reset.
 constexpr uint64_t resync_wait_ns = 10'000'000'000;
 constexpr uint64_t anchor_bytes = 8;
-constexpr size_t max_transient_pool_bos = 24;
-constexpr uint64_t max_transient_pool_bytes = 4u << 20;
+// Sized for the passes a pipelined queue keeps outstanding: two batched jobs
+// in flight plus the batch being encoded, a few BOs each (draw IB, primary
+// IB, a 256 KiB arena).
+constexpr size_t max_transient_pool_bos = 160;
+constexpr uint64_t max_transient_pool_bytes = 16u << 20;
 constexpr uint64_t max_transient_pool_bo_bytes = 2u << 20;
 
 void check(IOReturn status, const char* action)
@@ -342,6 +346,97 @@ bool allocations_alias(const Allocation* left, const Allocation* right)
     return left->host->base < right->host->base + right->host->mapped && right->host->base < left_end;
 }
 
+// Manifest entries of a chunk wire, in either encoding.
+NativeAdrenoAbiSubmitAccess read_access(const NativeAdrenoAbiSubmitManifest& wire, size_t index)
+{
+    if (wire.manifest_flags & NativeAdrenoManifestFlagHasCpuTags)
+        return wire.accesses[index];
+    NativeAdrenoAbiSubmitAccessLegacy entry{};
+    std::memcpy(&entry, reinterpret_cast<const std::byte*>(wire.accesses) + index * sizeof(entry), sizeof(entry));
+    return {entry.handle, entry.offset_pages, entry.pages_and_flags, 0};
+}
+
+void write_access(NativeAdrenoAbiSubmitManifest& wire, size_t index, const NativeAdrenoAbiSubmitAccess& access)
+{
+    if (wire.manifest_flags & NativeAdrenoManifestFlagHasCpuTags) {
+        wire.accesses[index] = access;
+        return;
+    }
+    const NativeAdrenoAbiSubmitAccessLegacy entry{access.handle, access.offset_pages, access.pages_and_flags};
+    std::memcpy(reinterpret_cast<std::byte*>(wire.accesses) + index * sizeof(entry), &entry, sizeof(entry));
+}
+
+size_t manifest_limit(const NativeAdrenoAbiSubmitManifest& wire)
+{
+    return (wire.manifest_flags & NativeAdrenoManifestFlagHasCpuTags) ? NativeAdrenoAbiMaxManifestAccesses
+                                                                      : NativeAdrenoAbiMaxManifestLegacyAccesses;
+}
+
+// Folds `chunk` into `merged`: its IBs and anchors after the ones already
+// there, its manifest entries united by BO (flags or'ed, the larger page
+// count). Returns false, leaving `merged` unchanged, when the result would
+// exceed the submit's IB or manifest capacity or the wires disagree.
+bool merge_wire(NativeAdrenoAbiSubmitManifest& merged, const NativeAdrenoAbiSubmitManifest& chunk)
+{
+    if (!merged.base.buffer_count) {
+        merged = chunk;
+        return true;
+    }
+    if (merged.manifest_flags != chunk.manifest_flags || merged.base.queue != chunk.base.queue ||
+        merged.base.wait_fence || chunk.base.wait_fence ||
+        size_t(merged.base.buffer_count) + chunk.base.buffer_count > NativeAdrenoAbiMaxBuffers)
+        return false;
+    const bool manifest = chunk.manifest_flags != 0;
+    std::array<NativeAdrenoAbiSubmitAccess, NativeAdrenoAbiMaxManifestLegacyAccesses> united{};
+    size_t count = manifest ? merged.access_count : 0;
+    for (size_t i = 0; i < count; ++i)
+        united[i] = read_access(merged, i);
+    if (manifest) {
+        for (size_t i = 0; i < chunk.access_count; ++i) {
+            const auto entry = read_access(chunk, i);
+            auto* same = std::find_if(united.begin(), united.begin() + count, [&](const auto& known) {
+                return known.handle == entry.handle && known.offset_pages == entry.offset_pages;
+            });
+            if (same != united.begin() + count) {
+                const uint32_t pages = std::max(same->pages_and_flags & NativeAdrenoAccessPageCountMask,
+                                                entry.pages_and_flags & NativeAdrenoAccessPageCountMask);
+                same->pages_and_flags = pages |
+                    ((same->pages_and_flags | entry.pages_and_flags) & ~NativeAdrenoAccessPageCountMask);
+                continue;
+            }
+            if (count == manifest_limit(merged))
+                return false;
+            united[count++] = entry;
+        }
+    }
+    for (uint32_t i = 0; i < chunk.base.buffer_count; ++i)
+        merged.base.buffers[merged.base.buffer_count++] = chunk.base.buffers[i];
+    if (manifest) {
+        merged.access_count = uint32_t(count);
+        for (size_t i = 0; i < count; ++i)
+            write_access(merged, i, united[i]);
+    }
+    return true;
+}
+
+// Kernel jobs in flight: consecutive pending entries of one batched job share
+// its fence.
+size_t inflight_jobs(const std::deque<PendingSubmission>& pending)
+{
+    size_t jobs = 0;
+    for (size_t i = 0; i < pending.size(); ++i)
+        jobs += !i || pending[i].fence != pending[i - 1].fence;
+    return jobs;
+}
+
+size_t oldest_job_entries(const std::deque<PendingSubmission>& pending)
+{
+    size_t count = pending.empty() ? 0 : 1;
+    while (count < pending.size() && pending[count].fence == pending.front().fence)
+        ++count;
+    return count;
+}
+
 } // namespace
 
 Memory::Memory(std::shared_ptr<a830::detail::Transport> io, IovaWindow aperture)
@@ -480,10 +575,16 @@ ResidencySnapshot residency_snapshot(Device& device, bool imported)
     (void)imported;
     std::unique_lock pending_lock(device.queue, std::try_to_lock);
     snapshot.pending_read = pending_lock.owns_lock();
-    if (snapshot.pending_read && !device.pending.empty()) {
-        snapshot.pending_count = device.pending.size();
+    if (snapshot.pending_read && device.outstanding_locked()) {
+        snapshot.pending_count = device.outstanding_locked();
         std::set<const Allocation*> allocations;
-        for (const auto& entry : device.pending) {
+        std::vector<const PendingSubmission*> entries;
+        for (const auto& entry : device.pending)
+            entries.push_back(&entry);
+        for (const auto& entry : device.batch)
+            entries.push_back(&entry);
+        for (const auto* entry_ptr : entries) {
+            const auto& entry = *entry_ptr;
             if (!entry.commands)
                 continue;
             const auto& commands = *entry.commands;
@@ -888,6 +989,35 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
         commands->before.empty() && commands->after.empty() &&
         commands->transfer_accesses.empty() && commands->texture_uploads.empty() &&
         std::ranges::none_of(commands->chunks, [](const Chunk& chunk) { return bool(chunk.overflow); });
+    // A pipelined run of self-contained sysmem passes shares kernel jobs: one
+    // job per pass cost a kernel prologue (cache flush, invalidate, wait for
+    // idle), a fence interrupt and a WaitFence each, ~60 per WindowServer
+    // frame over a glass panel. The passes keep their own IBs, in order.
+    const bool batch_ok = can_pipeline && !commands->chunks.empty() &&
+        std::ranges::all_of(commands->chunks, [](const Chunk& chunk) { return chunk.batchable; });
+    if (batch_ok) {
+        // The newest job this call submitted, 0 while its passes are queued.
+        uint64_t last = 0;
+        for (size_t index = 0; index < commands->chunks.size(); ++index) {
+            auto& chunk = commands->chunks[index];
+            if (!batch.empty()) {
+                auto probe = batch_wire;
+                if (!merge_wire(probe, chunk.wire))
+                    last = flush_batch_locked(retired);
+            }
+            if (batch.empty())
+                batch_wire = {};
+            if (!merge_wire(batch_wire, chunk.wire))
+                throw std::logic_error("render chunk does not fit an empty submission");
+            chunk.submitted = false;
+            chunk.retired_ok = false;
+            batch.push_back({commands, RenderResidencyScope::current_, index, 0});
+            if (batch.size() >= batch_chunks_max)
+                last = flush_batch_locked(retired);
+        }
+        return last;
+    }
+    flush_batch_locked(retired);
     if (!can_pipeline && !pending.empty()) {
         bool any_discarded = false;
         const auto waited = retire_prefix(pending.size(), retired, wait_ns, any_discarded);
@@ -899,28 +1029,8 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
     uint64_t fence = 0;
     for (const auto& copy : commands->before) copy();
     for (size_t index = 0; index < commands->chunks.size(); ++index) {
-        if (can_pipeline && pending.size() >= max_inflight_chunks) {
-            // Reap any contiguous completed prefix with one blocking tail
-            // WaitFence plus exact prefix-outcome polls when the GPU is ahead
-            // of CPU encoding; otherwise wait only on the oldest in-flight
-            // chunk so newer chunks stay queued on GPU.
-            __asm__ volatile("dmb osh" ::: "memory");
-            size_t ready = 0;
-            while (ready < pending.size()) {
-                const auto& entry = pending[ready];
-                const auto& done = entry.commands->chunks[entry.chunk];
-                std::array<uint64_t, 2> ticks{};
-                std::memcpy(ticks.data(), done.timestamps, sizeof(ticks));
-                if (ticks[0] == UINT64_MAX || ticks[1] == UINT64_MAX)
-                    break;
-                ++ready;
-            }
-            bool any_discarded = false;
-            const auto waited = retire_prefix(ready ? ready : 1, retired, wait_ns, any_discarded);
-            check(waited, "PianoA830 render WaitFence");
-            if (any_discarded)
-                check(NativeAdrenoAbiFenceDiscarded, "PianoA830 render fence discarded by GPU recovery");
-        }
+        if (can_pipeline && inflight_jobs(pending) >= max_inflight_chunks)
+            retire_for_slot_locked(retired);
         auto& chunk = commands->chunks[index];
         auto wire = chunk.wire;
         const bool manifest = wire.manifest_flags != 0;
@@ -1098,6 +1208,141 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
     return fence;
 }
 
+// Frees a job slot of a full pipelined queue. Reaps any contiguous completed
+// prefix (whole jobs) with one blocking tail WaitFence plus exact
+// prefix-outcome polls when the GPU is ahead of CPU encoding; otherwise waits
+// only on the oldest in-flight job so newer jobs stay queued on the GPU.
+void Device::retire_for_slot_locked(std::vector<PendingSubmission>& retired)
+{
+    __asm__ volatile("dmb osh" ::: "memory");
+    size_t ready = 0;
+    while (ready < pending.size()) {
+        const auto& entry = pending[ready];
+        const auto& done = entry.commands->chunks[entry.chunk];
+        std::array<uint64_t, 2> ticks{};
+        std::memcpy(ticks.data(), done.timestamps, sizeof(ticks));
+        if (ticks[0] == UINT64_MAX || ticks[1] == UINT64_MAX)
+            break;
+        ++ready;
+    }
+    // A job retires whole: stop at the last job boundary inside the prefix.
+    while (ready && ready < pending.size() && pending[ready].fence == pending[ready - 1].fence)
+        --ready;
+    bool any_discarded = false;
+    const auto waited = retire_prefix(ready ? ready : oldest_job_entries(pending), retired, wait_ns, any_discarded);
+    check(waited, "PianoA830 render WaitFence");
+    if (any_discarded)
+        check(NativeAdrenoAbiFenceDiscarded, "PianoA830 render fence discarded by GPU recovery");
+}
+
+uint64_t Device::flush_batch_locked(std::vector<PendingSubmission>& retired)
+{
+    if (batch.empty())
+        return 0;
+    if (lost) {
+        // Never submitted: nothing on the GPU references these chunks.
+        for (auto& entry : batch)
+            retired.push_back(std::move(entry));
+        batch.clear();
+        throw std::runtime_error("PianoA830 render queue is lost");
+    }
+    while (!pending.empty() && inflight_jobs(pending) >= max_inflight_batched_jobs)
+        retire_for_slot_locked(retired);
+    auto entries = std::move(batch);
+    batch.clear();
+    auto wire = batch_wire;
+    batch_wire = {};
+    // On any failure before the kernel accepted the job, the chunks were never
+    // submitted: hand them to the caller for destruction outside the lock.
+    struct Unsubmitted {
+        std::vector<PendingSubmission>* entries;
+        std::vector<PendingSubmission>& retired;
+        ~Unsubmitted()
+        {
+            if (!entries)
+                return;
+            for (auto& entry : *entries) {
+                entry.commands->chunks[entry.chunk].submitted = false;
+                retired.push_back(std::move(entry));
+            }
+        }
+    } unsubmitted{&entries, retired};
+    if (wire.manifest_flags) {
+        if (++sequence == 0)
+            ++sequence;
+        wire.manifest_seq = sequence;
+    }
+    for (size_t index = 0; index < entries.size(); ++index) {
+        auto& chunk = entries[index].commands->chunks[entries[index].chunk];
+        std::memset(chunk.timestamps, 0xff, 2 * sizeof(uint64_t));
+        flush_imports(chunk, false);
+        if (!chunk.descriptor_trace.empty() && trace && trace->descriptors()) {
+            validate_descriptors(chunk);
+            trace_descriptors(*trace, chunk, index, wire.manifest_seq);
+        }
+    }
+    __asm__ volatile("dmb oshst" ::: "memory");
+    for (auto& entry : entries)
+        entry.commands->chunks[entry.chunk].submitted = true;
+    auto& io = *memory->transport;
+    NativeAdrenoAbiSubmitReply result{};
+    IOReturn status = kIOReturnSuccess;
+    bool accepted = false, issued = false;
+    const auto accept = [&](uint64_t fence) {
+        for (auto& entry : entries) {
+            entry.fence = fence;
+            pending.push_back(std::move(entry));
+        }
+        entries.clear();
+        unsubmitted.entries = nullptr;
+        accepted = true;
+    };
+    try {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(wait_ns);
+        do {
+            status = wire.manifest_flags ? io.request(NativeAdrenoMethodSubmitManifest, wire, result) :
+                                           io.request(NativeAdrenoMethodSubmit, wire.base, result);
+            if (status != kIOReturnBusy) {
+                issued = true;
+                break;
+            }
+            result = {};
+            if (!pending.empty()) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline)
+                    break;
+                const uint64_t remaining = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    deadline - now).count());
+                bool any_discarded = false;
+                const auto waited = retire_prefix(oldest_job_entries(pending), retired, remaining, any_discarded);
+                check(waited, "PianoA830 render WaitFence");
+                if (any_discarded)
+                    check(NativeAdrenoAbiFenceDiscarded, "PianoA830 render fence discarded by GPU recovery");
+                continue;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } while (std::chrono::steady_clock::now() < deadline);
+        check(status, "PianoA830 render Submit");
+        if (!result.fence || result.fence > UINT32_MAX)
+            throw std::runtime_error("PianoA830 returned an invalid render fence");
+        accept(result.fence);
+    } catch (...) {
+        // As for a single chunk: a non-busy error or a written reply may follow
+        // an accepted job, so its chunks stay pending and the queue is lost;
+        // NotResponding without a fence is the loss gate refusing the job.
+        if (!accepted) {
+            const bool kept = (issued || result.fence) &&
+                !(!result.fence && status == kIOReturnNotResponding);
+            if (kept) {
+                accept(result.fence);
+                lose();
+            }
+        }
+        throw;
+    }
+    return result.fence;
+}
+
 void Device::lose()
 {
     if (!lost) {
@@ -1130,7 +1375,8 @@ IOReturn Device::retire_prefix(size_t count, std::vector<PendingSubmission>& ret
     };
 
     const auto began = std::chrono::steady_clock::now();
-    const auto tail_status = wait_one(pending[count - 1].fence, timeout_ns);
+    const uint64_t tail_fence = pending[count - 1].fence;
+    const auto tail_status = wait_one(tail_fence, timeout_ns);
     if (tail_status == kIOReturnTimeout || tail_status == kIOReturnNotResponding)
         return tail_status;
     if (tail_status != kIOReturnSuccess && tail_status != NativeAdrenoAbiFenceDiscarded)
@@ -1141,6 +1387,8 @@ IOReturn Device::retire_prefix(size_t count, std::vector<PendingSubmission>& ret
     if (check_prefix)
         recovery_pending = true;
 
+    uint64_t polled_fence = 0;
+    IOReturn polled_status = kIOReturnSuccess;
     for (size_t i = 0; i < count; ++i) {
         auto& entry = pending.front();
         auto& chunk = entry.commands->chunks[entry.chunk];
@@ -1150,8 +1398,11 @@ IOReturn Device::retire_prefix(size_t count, std::vector<PendingSubmission>& ret
         // A tail wait covers normal FIFO completion, not exact recovery
         // outcomes: an earlier job can be discarded after writing both
         // endpoint timestamps while the tail replays successfully. Poll every
-        // prefix fence even when its timestamps look complete.
-        if (i + 1 < count) {
+        // prefix fence even when its timestamps look complete. The passes of
+        // one batched job share its fence and its outcome: poll it once.
+        if (entry.fence == polled_fence) {
+            status = polled_status;
+        } else if (i + 1 < count && entry.fence != tail_fence) {
             const auto elapsed = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - began).count());
             const uint64_t remaining = elapsed < timeout_ns ? timeout_ns - elapsed : 0;
@@ -1165,6 +1416,8 @@ IOReturn Device::retire_prefix(size_t count, std::vector<PendingSubmission>& ret
                 __asm__ volatile("dmb osh" ::: "memory");
                 std::memcpy(ticks.data(), chunk.timestamps, sizeof(ticks));
             }
+            polled_fence = entry.fence;
+            polled_status = status;
         }
         if (status == NativeAdrenoAbiFenceDiscarded) {
             any_discarded = true;
@@ -1187,6 +1440,7 @@ void Device::resync_pending(std::vector<PendingSubmission>& retired)
     std::lock_guard guard(queue);
     if (lost)
         throw std::runtime_error("PianoA830 render queue is lost");
+    flush_batch_locked(retired);
     if (!pending.empty()) {
         bool any_discarded = false;
         const auto status = retire_prefix(pending.size(), retired, resync_wait_ns, any_discarded);
@@ -1200,6 +1454,7 @@ void Device::drain_pending(std::vector<PendingSubmission>& retired)
     std::lock_guard guard(queue);
     if (lost)
         throw std::runtime_error("PianoA830 render queue is lost");
+    flush_batch_locked(retired);
     if (!pending.empty()) {
         bool any_discarded = false;
         const auto status = retire_prefix(pending.size(), retired, wait_ns, any_discarded);
@@ -1214,6 +1469,13 @@ void Device::drain_if_written(const Allocation* target, std::vector<PendingSubmi
     if (!target)
         return;
     std::lock_guard guard(queue);
+    const auto writes = [&](const PendingSubmission& entry) {
+        return std::ranges::any_of(entry.commands->chunks[entry.chunk].accesses, [&](const Access& access) {
+            return (access.flags & NativeAdrenoAccessFlagWrite) && allocations_alias(access.allocation.get(), target);
+        });
+    };
+    if (std::ranges::any_of(batch, writes))
+        flush_batch_locked(retired);
     if (pending.empty())
         return;
     if (lost)
@@ -1253,9 +1515,13 @@ uint64_t Device::surface_generation(const Allocation& allocation)
 Device::~Device()
 {
     purge_transient_pool(true);
+    std::vector<PendingSubmission> retired;
+    try {
+        flush_batch_locked(retired);
+    } catch (...) {
+    }
     if (pending.empty())
         return;
-    std::vector<PendingSubmission> retired;
     try {
         while (!pending.empty() && pending.front().fence) {
             bool any_discarded = false;
