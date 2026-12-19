@@ -176,3 +176,5 @@ tooling/metal/nam-ssbo-range/host/glcoreir/test-glcoreir-host.py # ARGS: takes t
 tooling/metal/nam-ssbo-range/host/reflection/test-reflection-rate-map-host.sh # ARGS: takes the installed-lineage translator tree; runs its real derive test before and after the patch
 tooling/metal/translator-rebase/p8-partfold/run-p8partfold-host.sh       # INPUT: needs the locally built nam2-r4a translator tree and hostsim shim (run by hand after the p8 bundle build)
 tooling/metal/translator-rebase/p8-pushreader/run-p8pushreader-host.sh   # INPUT: needs the locally built nam2-r4a translator tree and hostsim shim (run by hand after the p8 bundle build)
+tooling/metal/direct-a830/tools/test-brsp-byte-identical.py              # ARGS: needs baseline/candidate dylibs, a Mesa build and compiled DirectRenderTests fixtures
+tooling/metal/direct-a830/tools/test-live-image-capture.py               # ARGS: needs a completed direct-a830 build (--build-dir), its test binary and metallib/AIR outputs
