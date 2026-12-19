@@ -6,6 +6,7 @@
  * package/PianoA830/kits/AdrenoPM4 decodes.
  */
 #include "DirectRopStatePm4.hpp"
+#include "../PacketWriter.hpp"
 #include "../tex/FormatCaps.hpp"
 
 #include <algorithm>
@@ -713,13 +714,12 @@ void validate_rop_state(const RopState& state)
 // ---- Emitter -------------------------------------------------------------
 namespace {
 
-struct Writer {
-    std::vector<uint32_t> words;
+struct Writer : detail::PacketWriter {
+    explicit Writer(detail::PacketWriter out) : detail::PacketWriter(out) {}
 
     void pkt4(uint32_t reg, std::initializer_list<uint32_t> payload)
     {
-        words.push_back(pkt4_header(reg, uint32_t(payload.size())));
-        words.insert(words.end(), payload.begin(), payload.end());
+        registers(reg, payload);
     }
 };
 
@@ -861,10 +861,17 @@ void emit_blend_color(Writer& w, const Plan& p)
 
 std::vector<uint32_t> emit_rop_state(const RopState& state, uint32_t groups)
 {
+    std::vector<uint32_t> words;
+    emit_rop_state(detail::PacketWriter(words), state, groups);
+    return words;
+}
+
+void emit_rop_state(detail::PacketWriter out, const RopState& state, uint32_t groups)
+{
     const Plan p = make_plan(state);    // throws before anything is emitted
     if (groups & ~kRopAllGroups)
         refuse("unknown ROP state group bit " + std::to_string(groups & ~kRopAllGroups));
-    Writer w;
+    Writer w(out);
     if (groups & kRopRasterizer)
         emit_rasterizer(w, p);
     if (groups & kRopViewport)
@@ -879,7 +886,6 @@ std::vector<uint32_t> emit_rop_state(const RopState& state, uint32_t groups)
         emit_blend(w, p);
     if (groups & kRopBlendColor)
         emit_blend_color(w, p);
-    return std::move(w.words);
 }
 
 // ---- Decoder -------------------------------------------------------------

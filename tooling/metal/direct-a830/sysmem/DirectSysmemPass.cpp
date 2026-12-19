@@ -268,7 +268,6 @@ void begin_pass(Writer& out, const tiler::Carve& carve)
 {
     // tu6_sysmem_render_begin and tu_emit_cache_flush_ccu, with concurrent
     // binning disabled and no LRZ allocation.
-    disable_binning(out);
     out.packet(CP_REG_TEST, {A6XX_CP_REG_TEST_0_PRED_UPDATE | A6XX_CP_REG_TEST_0_SKIP_WAIT_FOR_ME,
                              1u << 2, 0});
     out.reg(GRAS_LRZ_CNTL(A8XX, 0));
@@ -504,6 +503,8 @@ CommandStream build(const Pass& pass, const Resources& resources)
 
     CommandStream result;
     Writer out(result.words, std::min(resources.max_ib_words, max_pm4_ib_words));
+    disable_binning(out);
+    result.thread_select_words = result.words.size();
     begin_pass(out, *carve);
     set_render_state(out, rect, pass);
     clear_attachments(out, pass, rect, resources, flags);
@@ -559,6 +560,8 @@ CommandStream copy_color(const Surface& source, Rect src, const Surface& destina
     const auto swap = [&](const Surface& surface) { return surface.tiled ? WZYX : a3xx_color_swap(format.swap); };
     CommandStream result;
     Writer out(result.words, max_pm4_ib_words);
+    disable_binning(out);
+    result.thread_select_words = result.words.size();
     begin_pass(out, *carve);
     out.reg(GRAS_A2D_DEST_TL(A8XX, .x = dst.x, .y = dst.y));
     out.reg(GRAS_A2D_DEST_BR(A8XX, .x = dst.x + dst.width - 1, .y = dst.y + dst.height - 1));

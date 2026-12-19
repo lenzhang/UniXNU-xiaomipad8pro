@@ -29,7 +29,8 @@ double correlated_seconds(ClockSample, uint64_t gpu_tick);
 constexpr size_t endpoint_words = 12, boundary_words = 11;
 bool instrument_endpoints(GpuRange samples, std::span<const uint32_t> primary,
                           std::span<const uint32_t> preamble, size_t max_words,
-                          std::vector<uint32_t>& output, std::span<const size_t> boundaries = {});
+                          std::vector<uint32_t>& output, std::span<const size_t> boundaries = {},
+                          size_t primary_thread_words = 0);
 
 struct SubmitTiming {
     struct Ticks { uint64_t begin, end; };

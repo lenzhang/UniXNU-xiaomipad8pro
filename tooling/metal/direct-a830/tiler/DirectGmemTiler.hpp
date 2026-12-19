@@ -177,6 +177,7 @@ struct CommandStream {
     Plan layout;
     BuildError error = BuildError::None;
     std::vector<uint32_t> words;
+    size_t thread_select_words = 0;
 };
 
 // Emits an IB1 body for the initialized A830 graphics context. The caller owns

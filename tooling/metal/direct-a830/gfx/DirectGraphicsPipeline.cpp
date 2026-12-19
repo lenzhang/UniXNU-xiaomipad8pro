@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "DirectGraphicsPipeline.hpp"
+#include "../PacketWriter.hpp"
 #include "DirectGraphicsCompiler.h"
 #include "AdrenoPM4.h"
 #include "../piano_a830_direct.hpp"
@@ -121,31 +122,13 @@ struct NativeDeleter {
     void operator()(gfx_native* native) const { gfx_free_native(native); }
 };
 
-struct Writer {
-    std::vector<uint32_t> words;
-
-    void registers(uint32_t reg, std::span<const uint32_t> data)
-    {
-        uint32_t header;
-        if (AdrenoPM4Type4(reg, uint32_t(data.size()), &header) != AdrenoPM4Success)
-            throw std::logic_error("graphics register packet is not representable");
-        words.push_back(header);
-        words.insert(words.end(), data.begin(), data.end());
-    }
+struct Writer : detail::PacketWriter {
+    explicit Writer(detail::PacketWriter out) : detail::PacketWriter(out) {}
 
     void reg(fd_reg_pair pair)
     {
         const std::array data{uint32_t(pair.value), uint32_t(pair.value >> 32)};
         registers(pair.reg, std::span(data).first(pair.is_address ? 2 : 1));
-    }
-
-    void packet(uint32_t opcode, std::initializer_list<uint32_t> data)
-    {
-        uint32_t header;
-        if (AdrenoPM4Type7(opcode, uint32_t(data.size()), &header) != AdrenoPM4Success)
-            throw std::logic_error("graphics opcode packet is not representable");
-        words.push_back(header);
-        words.insert(words.end(), data.begin(), data.end());
     }
 };
 
@@ -986,6 +969,15 @@ std::vector<uint32_t> DirectGraphicsPipeline::emit(Pass pass, const ResidentStag
                                                    const ResidentStage& fragment,
                                                    const DrawState& draw) const
 {
+    std::vector<uint32_t> words;
+    emit(detail::PacketWriter(words), pass, vertex, fragment, draw);
+    return words;
+}
+
+FragmentEffects DirectGraphicsPipeline::emit(detail::PacketWriter out, Pass pass,
+                                              const ResidentStage& vertex, const ResidentStage& fragment,
+                                              const DrawState& draw) const
+{
     const bool binning = pass == Pass::Binning;
     if (binning && !can_bin())
         throw std::invalid_argument("binning would replay vertex buffer writes");
@@ -1029,7 +1021,7 @@ std::vector<uint32_t> DirectGraphicsPipeline::emit(Pass pass, const ResidentStag
                 throw std::invalid_argument("graphics private memory aliases a shader upload");
     }
 
-    Writer w;
+    Writer w(out);
     w.reg(SP_HLSQ_MODE_CNTL(A8XX, 0));
     w.reg(A6XX_SP_MODE_CNTL(.constant_demotion_enable = true, .isammode = ISAMMODE_GL));
     w.reg(SP_UPDATE_CNTL(A8XX, .vs_state = true, .hs_state = true, .ds_state = true,
@@ -1105,7 +1097,7 @@ std::vector<uint32_t> DirectGraphicsPipeline::emit(Pass pass, const ResidentStag
     const auto zmode = late ? A6XX_LATE_Z : A6XX_EARLY_Z;
     w.reg(GRAS_SU_DEPTH_PLANE_CNTL(A8XX, .z_mode = zmode));
     w.reg(A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = zmode));
-    return std::move(w.words);
+    return {late, fs && fs->writes_stencilref, fs && fs->writes_smask};
 }
 
 bool DirectGraphicsPipeline::validate(Pass pass, const ResidentStage& vertex, const ResidentStage& fragment,

@@ -61,6 +61,8 @@
 #include <string>
 #include <vector>
 
+namespace piano::a830::detail { class PacketWriter; }
+
 namespace piano::a830::rop {
 
 inline constexpr uint32_t kMaxRenderSize = 1u << 14;   // MAX_VIEWPORT_SIZE, Turnip's maxViewportDimensions
@@ -274,6 +276,7 @@ enum RopGroup : uint32_t {
 void validate_rop_state(const RopState& state);
 
 // Encodes the requested groups in RopGroup order as PKT4 register writes.
+void emit_rop_state(detail::PacketWriter out, const RopState& state, uint32_t groups);
 std::vector<uint32_t> emit_rop_state(const RopState& state, uint32_t groups = kRopAllGroups);
 
 // Hardware enumerations: adreno_common.xml and a6xx_enums.xml values. The

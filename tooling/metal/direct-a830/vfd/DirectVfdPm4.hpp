@@ -44,6 +44,8 @@
 #include <string>
 #include <vector>
 
+namespace piano::a830::detail { class PacketWriter; }
+
 namespace piano::a830::vfd {
 
 inline constexpr uint32_t kMaxBindings = 31;
@@ -258,6 +260,14 @@ struct VfdStream {
 // outside its binding, a fetch a draw could make outside a binding, two
 // inputs on one register, a count outside the index buffer, an indirect
 // range, or a base value input on an indirect draw.
+// The composed graphics shader uses component register IDs. The source
+// layout is still validated under the standalone VFD register convention.
+struct ShaderRegisters {
+    std::array<uint32_t, kMaxAttributes> destinations;
+    uint32_t system_values;
+};
+
+void encode_vfd_stream(detail::PacketWriter out, const VertexState& state, const ShaderRegisters& registers);
 std::vector<uint32_t> encode_vfd_stream(const VertexState& state);
 
 // Structural decode: the AdrenoPM4 kit's parity plan, the packet whitelist,

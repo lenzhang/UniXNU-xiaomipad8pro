@@ -218,7 +218,6 @@ BuildError validate_resources(const Pass& pass, const Plan& plan, const Resource
 // offsets in the Gen8 GMEM window, including the byte-aligned BASE fields.
 void begin_pass(Writer& out)
 {
-    out.packet(CP_THREAD_CONTROL, {CP_SET_THREAD_BR | CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE});
     out.event(CCU_CLEAN_DEPTH);
     out.event(CCU_CLEAN_COLOR);
     out.event(CCU_INVALIDATE_DEPTH);
@@ -613,6 +612,8 @@ CommandStream build(const Pass& pass, const Resources& resources)
         return result;
 
     Writer out(result.words);
+    out.packet(CP_THREAD_CONTROL, {CP_SET_THREAD_BR | CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE});
+    result.thread_select_words = result.words.size();
     begin_pass(out);
     const bool binned = layout->hw_binning;
     if (binned)

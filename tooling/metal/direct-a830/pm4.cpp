@@ -449,8 +449,22 @@ bool GpuRange::contains(uint64_t start, uint64_t length, uint64_t alignment) con
            start - address < bytes && length <= bytes - (start - address);
 }
 
+static thread_local uint64_t* packet_read_count;
+
+CountPacketReads::CountPacketReads(uint64_t& count) noexcept : previous_(packet_read_count)
+{
+    packet_read_count = &count;
+}
+
+CountPacketReads::~CountPacketReads()
+{
+    packet_read_count = previous_;
+}
+
 bool read_packet(std::span<const uint32_t>& words, Packet& packet)
 {
+    if (packet_read_count)
+        ++*packet_read_count;
     if (words.empty())
         return false;
     const uint32_t header = words.front();

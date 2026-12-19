@@ -39,6 +39,7 @@ enum class BuildError : uint8_t {
 struct CommandStream {
     BuildError error = BuildError::None;
     std::vector<uint32_t> words;
+    size_t thread_select_words = 0;
 };
 
 // Emits the BR-only IB1 body for an initialized A830 graphics context. Route

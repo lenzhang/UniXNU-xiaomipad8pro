@@ -124,14 +124,20 @@ void append_counter(std::vector<uint32_t>& output, uint64_t destination)
 
 bool instrument_endpoints(GpuRange samples, std::span<const uint32_t> primary,
                           std::span<const uint32_t> preamble, size_t max_words,
-                          std::vector<uint32_t>& output, std::span<const size_t> boundaries)
+                          std::vector<uint32_t>& output, std::span<const size_t> boundaries,
+                          size_t primary_thread_words)
 {
     if (!samples.contains(samples.address, 2 * sizeof(uint64_t) * (boundaries.size() + 1), 8) || primary.empty())
         return false;
     output.clear();
     auto rest = primary;
     Packet packet{};
-    const bool inlined = read_packet(rest, packet) && !packet.register_write && packet.id == CP_THREAD_CONTROL;
+    if (primary_thread_words > primary.size())
+        return false;
+    const bool inlined = primary_thread_words ||
+        (read_packet(rest, packet) && !packet.register_write && packet.id == CP_THREAD_CONTROL);
+    if (primary_thread_words)
+        rest = primary.subspan(primary_thread_words);
     if (inlined) {
         output.insert(output.end(), primary.begin(), rest.begin());
     } else {

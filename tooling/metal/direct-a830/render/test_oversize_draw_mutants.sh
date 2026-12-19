@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# Source mutants of a render chunk's access record (oversize_draw_mutants.py): every one
-# must make the render test's oversize-draw scenario fail. A mutant that still passes is a
+# Source mutants of a render chunk's access record (oversize_draw_mutants.py).
+# Each one must fail oversize-draw or the GMEM split-chunk check. A mutant that still passes is a
 # rule that scenario does not pin. The mutants go into the staged copy the build compiles
 # (build.sh rsyncs the sources there), never into the tree; the copy is restored, rebuilt
 # and the scenario run green before this ends.
@@ -28,8 +28,8 @@ rebuild() {
     codesign --force --sign - --timestamp=none "$build/$tests" "$build/$dylib"
 }
 scenario() {
-  local r="$build/src/piano-direct-a830"
-  "$r/render/direct-render-tests" oversize-draw "$r/render/DirectRenderTests.metallib" \
+  local r="$build/src/piano-direct-a830" case_name=${1:-oversize-draw}
+  "$r/render/direct-render-tests" "$case_name" "$r/render/DirectRenderTests.metallib" \
     "$r/render/DirectRenderTests.air" "$r/render/DirectScanoutKernels.air"
 }
 
@@ -45,11 +45,15 @@ for ((i = 0; i < count; ++i)); do
   if ! rebuild > "$out/$i.build.log" 2>&1; then
     echo "ERROR mutant $i ($name): does not build ($out/$i.build.log)"; failed=1; continue
   fi
-  scenario > "$out/$i.log" 2>&1; status=$?
-  if [ "$status" = 0 ] || grep -q '^PASS oversize-draw' "$out/$i.log"; then
+  case_name=oversize-draw
+  if [ "$name" = "split chunks not retried with a trimmed record" ]; then
+    case_name=gmem-chunking
+  fi
+  scenario "$case_name" > "$out/$i.log" 2>&1; status=$?
+  if [ "$status" = 0 ] || grep -q "^PASS $case_name" "$out/$i.log"; then
     echo "SURVIVED mutant $i: $name ($out/$i.log)"; survived=1
-  elif grep -q '^FAIL oversize-draw: ' "$out/$i.log"; then
-    echo "mutant $i: $name fails on [$(grep -m 1 '^FAIL oversize-draw: ' "$out/$i.log" | cut -c 20-150)]"
+  elif grep -q "^FAIL $case_name: " "$out/$i.log"; then
+    echo "mutant $i: $name fails on [$(grep -m 1 "^FAIL $case_name: " "$out/$i.log" | cut -c 20-150)]"
   else
     echo "ERROR mutant $i ($name): ended with $status and no verdict ($out/$i.log)"; failed=1
   fi
@@ -57,15 +61,15 @@ done
 
 restore
 if rebuild > "$out/restore.build.log" 2>&1 && scenario > "$out/restore.log" 2>&1 &&
-   grep -q '^PASS oversize-draw' "$out/restore.log"; then
-  echo "restored: the tree's own sources pass oversize-draw again"
+   scenario gmem-chunking >> "$out/restore.log" 2>&1; then
+  echo "restored: the tree's own sources pass oversize-draw and gmem-chunking"
 else
   echo "FAIL the restored build does not pass oversize-draw ($out/restore.log)"; failed=1
 fi
 trap - EXIT
 
 if [ "$survived" = 0 ] && [ "$failed" = 0 ]; then
-  echo "PASS mutants: $count of $count source mutants fail oversize-draw"
+  echo "PASS mutants: $count of $count source mutants fail their render scenario"
 else
   echo "FAIL mutants: a source mutant passed oversize-draw or did not build"
 fi

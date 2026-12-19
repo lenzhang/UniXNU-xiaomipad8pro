@@ -15,6 +15,8 @@
 struct gfx_air_resource;
 namespace piano::a830 { struct FunctionConstant; }
 
+namespace piano::a830::detail { class PacketWriter; }
+
 namespace piano::a830::gfx {
 
 struct ShaderSource {
@@ -159,6 +161,12 @@ struct DrawState {
 // Compiles the linked AIR pair with the A830 Mesa ir3 backend.
 // Callers own VFD source/fetch state, fixed-function raster/depth/blend state,
 // resource lifetimes, uploads, memory coherency, and command submission.
+struct FragmentEffects {
+    bool late_depth;
+    bool exports_stencil;
+    bool exports_sample_mask;
+};
+
 class DirectGraphicsPipeline {
 public:
     static DirectGraphicsPipeline compile(ShaderSource vertex, ShaderSource fragment,
@@ -185,6 +193,8 @@ public:
     std::vector<uint32_t> emit(Pass pass, const ResidentStage& vertex,
                                const ResidentStage& fragment = {},
                                const DrawState& draw = {}) const;
+    FragmentEffects emit(detail::PacketWriter out, Pass pass, const ResidentStage& vertex,
+                         const ResidentStage& fragment, const DrawState& draw) const;
     bool validate(Pass pass, const ResidentStage& vertex, const ResidentStage& fragment,
                   const DrawState& draw, std::span<const uint32_t> words) const;
 

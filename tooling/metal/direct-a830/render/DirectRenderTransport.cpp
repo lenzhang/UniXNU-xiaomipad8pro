@@ -708,7 +708,6 @@ std::shared_ptr<Allocation> Device::allocate(uint64_t count, std::span<std::byte
             throw std::runtime_error("short PianoA830 render CPU mapping");
         if (anchored) {
             const std::array anchor{a830::detail::anchor_header(), 0u};
-            verify_pm4(anchor);
             std::memcpy(bo->cpu + mapped - anchor_bytes, anchor.data(), sizeof(anchor));
         }
     }
@@ -868,17 +867,8 @@ void append_registers(std::vector<uint32_t>& words, uint32_t reg, std::span<cons
     words.insert(words.end(), data.begin(), data.end());
 }
 
-void verify_pm4(std::span<const uint32_t> words)
-{
-    auto remaining = words;
-    a830::detail::Packet packet{};
-    while (!remaining.empty()) {
-        if (!a830::detail::read_packet(remaining, packet))
-            throw std::logic_error("invalid direct render PM4 packet or header parity");
-    }
-}
-
-void Device::finish_chunk(Chunk& chunk, std::span<const uint32_t> words, bool pool_primary)
+void Device::finish_chunk(Chunk& chunk, std::span<const uint32_t> words, bool pool_primary,
+                          size_t thread_select_words)
 {
     namespace timing = a830::detail::timing;
     constexpr size_t sample_bytes = 2 * sizeof(uint64_t);
@@ -890,7 +880,7 @@ void Device::finish_chunk(Chunk& chunk, std::span<const uint32_t> words, bool po
         allocate(sample_offset + sample_bytes, {}, {}, false, 0, true);
     std::vector<uint32_t> instrumented;
     if (!timing::instrument_endpoints({primary->address + sample_offset, sample_bytes},
-                                      words, {}, 0xfffff, instrumented))
+                                      words, {}, 0xfffff, instrumented, {}, thread_select_words))
         throw std::logic_error("render GPU endpoint stream exceeds the indirect buffer capacity");
     std::memcpy(primary->cpu, instrumented.data(), instrumented.size() * sizeof(uint32_t));
     chunk.timestamps = primary->cpu + sample_offset;

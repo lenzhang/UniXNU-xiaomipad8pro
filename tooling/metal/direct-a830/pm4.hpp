@@ -24,6 +24,18 @@ struct Packet {
 
 // Consumes one canonical Gen8 PKT4 or PKT7 header and payload.
 bool read_packet(std::span<const uint32_t>& words, Packet& packet);
+// Lets host tests count actual decoder calls across an encode operation.
+class CountPacketReads {
+public:
+    explicit CountPacketReads(uint64_t& count) noexcept;
+    ~CountPacketReads();
+    CountPacketReads(const CountPacketReads&) = delete;
+    CountPacketReads& operator=(const CountPacketReads&) = delete;
+
+private:
+    uint64_t* previous_;
+};
+
 uint32_t anchor_header();
 
 // Appends one Gen8 SP base register pair. Set indices are shared by the

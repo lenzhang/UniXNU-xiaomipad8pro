@@ -3,6 +3,7 @@
  * packet and format numbers are the Mesa cecc0e96 values named in the header;
  * the header parity is the one package/PianoA830/kits/AdrenoPM4 decodes. */
 #include "DirectVfdPm4.hpp"
+#include "../PacketWriter.hpp"
 
 #include "AdrenoPM4.h"
 
@@ -480,26 +481,6 @@ Plan plan_state(const VertexState& state)
     return plan;
 }
 
-struct Writer {
-    std::vector<uint32_t> words;
-
-    void opcode(uint32_t opcode) { words.push_back(pkt7_header(opcode, 0)); }
-
-    // PKT7: the header, then the payload.
-    void packet(uint32_t opcode, std::initializer_list<uint32_t> payload)
-    {
-        words.push_back(pkt7_header(opcode, uint32_t(payload.size())));
-        words.insert(words.end(), payload.begin(), payload.end());
-    }
-
-    // PKT4: a register, then its values and those of the registers after it.
-    void registers(uint32_t reg, std::span<const uint32_t> values)
-    {
-        words.push_back(pkt4_header(reg, uint32_t(values.size())));
-        words.insert(words.end(), values.begin(), values.end());
-    }
-};
-
 uint32_t low(uint64_t value) { return uint32_t(value); }
 uint32_t high(uint64_t value) { return uint32_t(value >> 32); }
 
@@ -524,21 +505,20 @@ uint32_t draw_initiator(const Draw& draw)
     return primtype | source << 6 | 1u << 8 | size << 10;
 }
 
-std::vector<uint32_t> build_stream(const VertexState& state, const Plan& plan)
+void emit_stream(detail::PacketWriter w, const VertexState& state, const Plan& plan,
+                 const ShaderRegisters* shader = nullptr)
 {
-    Writer w;
-    w.words.reserve(13 + (plan.slot_count ? (2 + 3 * plan.slot_count) : 0) +
-                    plan.binding_count * 6 + state.draws.size() * 25);
     const SystemValues& sys = state.system_values;
-    w.opcode(kOpcodeWaitForIdle);
+    w.packet(kOpcodeWaitForIdle);
 
     const uint32_t sidebands = (sys.vertex_id ? 1u : 0u) + (sys.instance_id ? 1u : 0u);
     const std::array<uint32_t, 7> cntl = {
         // FETCH_CNT and DECODE_CNT: both the decode count, as Turnip writes them.
         plan.slot_count | plan.slot_count << 8,
-        (sys.vertex_id ? sys.vertex_id_regid : kInvalidRegid) |
-            (sys.instance_id ? sys.instance_id_regid : kInvalidRegid) << 8 |
-            kInvalidRegid << 16 | kInvalidRegid << 24,
+        shader ? shader->system_values :
+            (sys.vertex_id ? sys.vertex_id_regid : kInvalidRegid) |
+                (sys.instance_id ? sys.instance_id_regid : kInvalidRegid) << 8 |
+                kInvalidRegid << 16 | kInvalidRegid << 24,
         0x0000f8f8u,   // no tessellation header
         0xf8f8f8f8u,   // no domain shader inputs
         0x000000f8u,   // no domain view id
@@ -554,7 +534,7 @@ std::vector<uint32_t> build_stream(const VertexState& state, const Plan& plan)
             const VertexAttribute& attr = state.attributes[i];
             if (!attr.enabled) {
                 // Turnip's unused location: a zero fetch and a zero write mask.
-                dest[i] = kInvalidRegid << 4;
+                dest[i] = (shader ? shader->destinations[i] : kInvalidRegid) << 4;
                 decode[2 * i] = 0;
                 decode[2 * i + 1] = 0;
                 continue;
@@ -562,7 +542,7 @@ std::vector<uint32_t> build_stream(const VertexState& state, const Plan& plan)
             const VertexBuffer& buffer = state.buffers[attr.buffer_index];
             const FormatInfo info = format_info(attr.format);
             const bool instanced = buffer.step_function == StepFunction::PerInstance;
-            dest[i] = plan.writemask[i] | attr.shader_regid << 4;
+            dest[i] = plan.writemask[i] | (shader ? shader->destinations[i] : attr.shader_regid) << 4;
             decode[2 * i] = attr.buffer_index | attr.offset << 5 |
                             (instanced ? 1u << 17 : 0u) | info.hw_format << 20 |
                             info.swap << 28 | 1u << 30 | (info.is_int ? 0u : 1u << 31);
@@ -601,7 +581,7 @@ std::vector<uint32_t> build_stream(const VertexState& state, const Plan& plan)
         if (draw.indirect) {
             // The indirect opcodes do not wait for a WFI on every firmware
             // (Turnip's draw_wfm): wait for ME before the parameters are read.
-            w.opcode(kOpcodeWaitForMe);
+            w.packet(kOpcodeWaitForMe);
             const uint64_t args = state.indirect_args.iova + draw.args_offset;
             if (draw.indirect_multi && indexed) {
                 // INDIRECT_OP_INDEXED, draw count 1, with no ir3 driver-const
@@ -642,7 +622,15 @@ std::vector<uint32_t> build_stream(const VertexState& state, const Plan& plan)
             w.packet(kOpcodeDrawIndxOffset, {initiator, draw.instance_count, draw.vertex_count});
         }
     }
-    return std::move(w.words);
+}
+
+std::vector<uint32_t> build_stream(const VertexState& state, const Plan& plan)
+{
+    std::vector<uint32_t> words;
+    words.reserve(13 + (plan.slot_count ? (2 + 3 * plan.slot_count) : 0) +
+                  plan.binding_count * 6 + state.draws.size() * 25);
+    emit_stream(detail::PacketWriter(words), state, plan);
+    return words;
 }
 
 } // namespace
@@ -653,6 +641,11 @@ std::vector<uint32_t> encode_vfd_stream(const VertexState& state)
     // PM4 word is emitted. Full decode+re-encode self-validation remains
     // available via validate_vfd_stream() for tests.
     return build_stream(state, plan_state(state));
+}
+
+void encode_vfd_stream(detail::PacketWriter out, const VertexState& state, const ShaderRegisters& registers)
+{
+    emit_stream(out, state, plan_state(state), &registers);
 }
 
 namespace {
