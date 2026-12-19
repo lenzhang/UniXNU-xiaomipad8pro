@@ -176,6 +176,16 @@
     "section": ["__TEXT", "__cstring"],
     "strings": [" cpu_icc=%u ddr_drops=%u"]
   },
+  "PianoA830 DCVS boost counters (4218e80df; idle exits since 0942eb6cf)": {
+    "entry": "com.unixnu.driver.PianoA830",
+    "section": ["__TEXT", "__cstring"],
+    "strings": ["boosts: idle_exits %llu touch %llu"]
+  },
+  "PianoThermal GPU-active CPU floor live target (9e7c93bfd)": {
+    "entry": "com.unixnu.driver.PianoThermal",
+    "section": ["__TEXT", "__cstring"],
+    "strings": ["piano_cpufreq_gpu_floor_mhz"]
+  },
   "PianoThermal schedutil saturated-core snap telemetry": {
     "entry": "com.unixnu.driver.PianoThermal",
     "section": ["__TEXT", "__cstring"],
