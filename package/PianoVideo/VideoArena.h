@@ -236,6 +236,8 @@ inline uint64_t viewBytes(const Layout &layout, bool copyOut)
 //   Page *pages(unsigned count)          count pages as a list, each zeroed by the allocator; null when refused. The kernel's
 //                                         grab never sleeps (KMA_NOPAGEWAIT): a pool too small is a refusal, not a wait
 //   static Page *next(Page *)            the successor of a page in the list (vmp_snext)
+//   static void link(Page *tail, Page *head)   chain one grab's list behind another's last page (its vmp_snext)
+//   void pause()                         one bounded wait for the pageout daemon to refill the free pool (the kernel: 5 ms)
 //   void unlink(Page *)                  take a page off the list: its list link zeroed. XNU keeps the list link and the queue links
 //                                         in ONE field (vm_page.h:287-289), and vm_page_wire / vm_page_free_unlocked assert the
 //                                         queue links are zero (vm_page_queues_remove), so a page is unlinked before it is wired
@@ -259,6 +261,16 @@ inline uint64_t viewBytes(const Layout &layout, bool copyOut)
 // sleep, and their count is bounded: nineteen lines for a direct 4K session (one that copies its pictures out adds two a view),
 // of which the wiring's are one in kStageStride pages.
 constexpr unsigned kStageStride = 16384;
+// The free pool macOS keeps is small: the pageout daemon refills it to vm_page_free_target (16000 pages, 62.5 MiB, on the
+// pads) and leaves the rest of the reclaimable memory on its inactive and speculative queues. One grab for a whole arena
+// (156 MiB for a 1080p VP9 session, 194 MiB for AVC) therefore meets a pool too small for it whenever the pad has run for a
+// while: pad1 2026-12-20 00:22 (40 min uptime, 6.4 GiB on those queues a minute before) refused a 1080p VP9 arena at free
+// 16527, and the session decoded in software (VP9) or failed (Safari AV1, which has no software path in VideoToolbox). Such a
+// grab goes on in chunks the pool covers, each refused chunk followed by one pause of the Api while the daemon refills it (a
+// grab under the target wakes it). Bounded: kGrabPauseBudget pauses in all (1.5 s in the kernel, the session-open thread
+// holding the core-operation lock as it does through the grab), then the arena is refused as before, holding nothing.
+constexpr unsigned kGrabChunkPages = 2048;   // 8 MiB, an eighth of the target
+constexpr unsigned kGrabPauseBudget = 300;
 struct NoStageNotes {
   static uint64_t nowUs() { return 0; }
   static void emit(const char *) {}
@@ -286,8 +298,8 @@ __attribute__((format(printf, 2, 0))) inline void arenaStage(unsigned step, cons
   arenaStageLine<Notes>(step, body, us);
 }
 // The first line, and the only one with a second formatter: it carries the free pool as the grab is about to meet it
-// (REA-arena-alloc-list-stall Q3). The grab passes KMA_NOPAGEWAIT, so a pool with too little in it now refuses the session
-// instead of freezing the pad (PianoVideo.cpp KernelPageApi::pages); whether it had 684 MiB and the reserve at uptime 18 s was
+// (REA-arena-alloc-list-stall Q3). The grab passes KMA_NOPAGEWAIT, so a pool with too little in it is taken in chunks with
+// bounded pauses (kGrabChunkPages) instead of freezing the pad (PianoVideo.cpp KernelPageApi::pages); whether it had 684 MiB and the reserve at uptime 18 s was
 // left open, and this line settles it on the next RAM boot. `pages` is what is asked for; Notes::pool gives the rest: free, the
 // pages the grab takes from; target, the free count the entry would wait for; reserved, what is kept for VM-privileged threads;
 // wired. The line has no duration.
@@ -329,6 +341,35 @@ struct PageArena {
     for (unsigned i = 0; i < viewCount; ++i) bytes += views[i].bytes;
     return bytes;
   }
+  // The pages of a fresh arena when one grab found the pool short (kGrabChunkPages): one chain in the same shape as a single
+  // grab's, still linked and unwired, so the wiring below is the same for both. Null, holding nothing, when the pauses ran out.
+  Page *chunkedChain(unsigned &pauses)
+  {
+    Page *head = nullptr, *tail = nullptr;
+    unsigned got = 0;
+    while (got < count) {
+      const unsigned want = count - got < kGrabChunkPages ? count - got : kGrabChunkPages;
+      Page *chunk = api.pages(want);
+      if (!chunk) {
+        if (pauses == kGrabPauseBudget) {
+          if (head) api.freeList(head);
+          return nullptr;
+        }
+        api.pause();
+        ++pauses;
+        continue;
+      }
+      Page *last = chunk;
+      for (Page *p = chunk; p; p = Api::next(p)) {
+        last = p;
+        ++got;
+      }
+      if (tail) Api::link(tail, chunk);
+      else head = chunk;
+      tail = last;
+    }
+    return head;
+  }
   // Every attach of a session. A fresh arena takes its pages: allocated zeroed, taken off the list and wired one by one (the
   // list link is the queue link, REA-arena-pagelist-link-assert), published on the PA list and cleaned to the Point of
   // Coherence, then described. A parked one is zeroed and cleaned again through its pages, as the
@@ -358,10 +399,17 @@ struct PageArena {
     }
     for (unsigned i = 0; i < count; ++i) handles[i] = nullptr;
     Page *chain = api.pages(count);   // linked through vmp_snext: no page of it is wired while it is on the chain
-    arenaStage<Notes>(1, chain ? "pages allocated count %llu" : "pages refused count %llu", count, 0, Notes::nowUs() - began);
-    if (!chain) {
-      release();
-      return false;
+    if (chain) {
+      arenaStage<Notes>(1, "pages allocated count %llu", count, 0, Notes::nowUs() - began);
+    } else {
+      unsigned pauses = 0;
+      chain = chunkedChain(pauses);
+      arenaStage<Notes>(1, chain ? "pages allocated count %llu in chunks after %llu pauses" : "pages refused count %llu after %llu pauses",
+                        count, pauses, Notes::nowUs() - began);
+      if (!chain) {
+        release();
+        return false;
+      }
     }
     began = Notes::nowUs();
     unsigned wired = 0;

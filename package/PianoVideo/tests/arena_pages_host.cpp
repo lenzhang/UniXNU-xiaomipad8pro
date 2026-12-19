@@ -9,8 +9,9 @@
 // (e) names each step of a fresh backing as it finishes it, from the one function the kext's console runs (arenaStage): the
 // lines, whole and in order, for a 4K session, a parked backing and every refusal (tests/arena_stage_notes_mutate.py deletes
 // each note in turn). The grab never sleeps (REA-arena-alloc-list-stall): every grab is made with KMA_ZERO | KMA_NOPAGEWAIT,
-// a free pool too small for it is a refusal holding nothing (the r5u9y pad2 state, which waited before), and the first line
-// carries the pool's four counts, so the next RAM boot shows what the grab met.
+// a free pool too small for the whole arena is taken in chunks with bounded pauses for the pageout daemon (VideoArena.h
+// kGrabChunkPages, the pads' steady state) and refused, holding nothing, when the pauses run out (the r5u9y pad2 state, which
+// waited before); the first line carries the pool's four counts, so the next RAM boot shows what the grab met.
 // The page list's link and the queue links are one field in XNU (REA-arena-pagelist-link-assert): see unlinking() below.
 // c++ -std=c++20 -O1 -Wall -Wextra -Werror -I .. -I ../vt -I ../../include arena_pages_host.cpp -o /tmp/arena_pages_host && /tmp/arena_pages_host
 #include <algorithm>
@@ -18,6 +19,7 @@
 #include <cstdlib>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include "VideoArena.h"
 #include "VideoEncode.h"
@@ -45,6 +47,9 @@ constexpr uint64_t kWindow = testram::kWindowStretch;   // a hole-free stretch o
 // size (freePages), so a grab the pool cannot cover runs it dry.
 constexpr unsigned int kZero = 0x80, kNoPageWait = 0x2;   // KMA_ZERO, KMA_NOPAGEWAIT: the kext's kPageListZero, kPageListNoPageWait
 constexpr unsigned int kGrabFlags = kZero | kNoPageWait;
+// Every grab one refused attach makes: the whole arena once, then one chunk after each of its kGrabPauseBudget pauses and one
+// before the first (VideoArena.h chunkedChain).
+constexpr unsigned kEveryGrab = 2 + kGrabPauseBudget;
 static_assert(kGrabFlags == 0x82);
 // XNU's struct vm_page starts with ONE union (vm_page.h:287-289): vmp_pageq, the queue links, and vmp_snext, the link of a page
 // list from vm_page_alloc_list, are the same storage. The double has that one field, `link`: next() reads it, and the fake wire
@@ -70,6 +75,8 @@ struct Ledger {
   unsigned listFrees = 0;   // calls of the list-free primitive
   unsigned nullViews = 0;   // the next views mapped, each without an address
   unsigned freePages = ~0u;   // pages in the free pool: a grab for more than this runs it dry
+  unsigned refill = 0;   // pages the pageout daemon returns to the pool during one pause of the arena's
+  unsigned pauses = 0;   // the arena's pauses
   std::vector<unsigned> flags;   // the flag word of every grab
   std::vector<std::unique_ptr<PageNode>> pageStore;
   std::vector<std::unique_ptr<ViewModel>> viewStore;
@@ -80,7 +87,8 @@ struct Api {
   using Map = ViewModel;
   Ledger *g = nullptr;
   uint64_t basePa = 0;
-  std::vector<Page *> order;   // page i of the arena, as the PA list numbers them
+  std::vector<Page *> order;   // page i of the arena, as the PA list numbers them: every grab of one attach, in chain order
+  std::unordered_map<uint64_t, unsigned> byPa;   // a page's PA -> its index in order
   std::vector<ViewModel *> liveViews;
   bool described = false;
   unsigned flags = kGrabFlags;   // the word this double's grab hands the entry
@@ -95,6 +103,8 @@ struct Api {
     }
     ++g->handleArrays;
     unlinks = 0;
+    order.clear();   // a fresh arena's grabs begin
+    byPa.clear();
     handleCount = count;
     return new Page *[count];
   }
@@ -136,6 +146,7 @@ struct Api {
       CHECK(flags & kNoPageWait);
       return nullptr;
     }
+    if (g->freePages != ~0u) g->freePages -= count;
     basePa = g->nextPa;
     count += g->extraPages;
     Page *list = nullptr;
@@ -150,14 +161,33 @@ struct Api {
       g->pageStore.push_back(std::move(page));
       ++g->allocated;
     }
-    order.clear();
-    for (Page *p = list; p; p = p->link) order.push_back(p);
+    for (Page *p = list; p; p = p->link) {
+      byPa.emplace(p->pa, unsigned(order.size()));
+      order.push_back(p);
+    }
     g->nextPa += 8192ull * count;
     return list;
   }
   static Page *next(Page *p) { return p->link; }
+  // The chunked grab's join: only ever the last page of one grab's list, to the head of the next.
+  static void link(Page *tail, Page *head)
+  {
+    CHECK(tail && head && tail->link == nullptr && !tail->wired && !head->wired);
+    tail->link = head;
+  }
+  void pause()
+  {
+    ++g->pauses;
+    if (g->freePages != ~0u) g->freePages += g->refill;
+  }
+  unsigned indexOf(uint64_t address) const
+  {
+    const auto it = byPa.find(address);
+    CHECK(it != byPa.end());
+    return it->second;
+  }
   static uint64_t pa(Page *p) { return p->pa; }
-  Page &at(uint64_t address) { return *order[order.size() - 1 - unsigned((address - basePa) / 8192)]; }   // the page of that PA: the list runs newest first
+  Page &at(uint64_t address) { return *order[indexOf(address)]; }   // the page of that PA
   void wire(Page *p)
   {
     CHECK(p->allocated && !p->wired && !p->freed);
@@ -246,7 +276,7 @@ struct Api {
   {
     CHECK(p->allocated && !p->freed && p->wired && !p->described && !p->dma);
     CHECK(p->link == nullptr);   // vm_page_free_prepare_queues -> vm_page_queues_remove asserts the same on a wired page
-    const unsigned index = unsigned((p->pa - basePa) / 8192);
+    const unsigned index = indexOf(p->pa);
     for (const ViewModel *v : liveViews) CHECK(!(index * 4096 < v->off + v->bytes && v->off < (index + 1) * 4096));
     p->freed = true;
     ++g->freed;
@@ -372,15 +402,39 @@ void refusals()
   PageArena<Api> arena;
   arena.api.g = &g;
   CHECK(!arena.attach(pas.data(), bytes + 1) && !arena.held() && !g.allocated);   // whole pages only
-  g.refusePages = 1;
+  g.refusePages = kEveryGrab;
   CHECK(!arena.attach(pas.data(), bytes) && !arena.held() && !g.allocated && !g.requests && !g.wired);
+  CHECK(!g.refusePages && g.pauses == kGrabPauseBudget && g.flags.size() == kEveryGrab);   // the whole grab, then every chunk's
   // The r5u9y pad2 state (REA-arena-alloc-list-stall): the pool holds fewer pages than the grab asks for. KMA_NOPAGEWAIT makes
-  // that the same refusal, one grab and nothing held, where the wait froze the pad; one page short is enough.
+  // the whole grab a refusal, not a wait, where the wait froze the pad; one page short is enough. The chunks then take what the
+  // pool holds, and with no page coming back while they pause the arena is refused, every chunk freed unwired off its list.
+  g.pauses = 0;
   g.freePages = bytes / 4096 - 1;
-  CHECK(!arena.attach(pas.data(), bytes) && !arena.held() && !g.allocated && !g.requests && !g.wired && g.flags.size() == 2);
+  CHECK(!arena.attach(pas.data(), bytes) && !arena.held() && !g.requests && !g.wired && g.pauses == kGrabPauseBudget);
+  CHECK(g.allocated && g.allocated == g.freed && g.allocated == g.listFreed && g.freePages < kGrabChunkPages);
+  // The pads' steady state (pad1 2026-12-20 00:22): the pool sits near the free target, far below the arena, and the pageout
+  // daemon refills it while the session-open thread pauses. The arena is taken in chunks, all of it, one chain in list order,
+  // every page off the list and wired, and released like any other.
+  const unsigned arenaPages = bytes / 4096;
+  CHECK(arenaPages > 2 * kGrabChunkPages);
+  for (const unsigned pool : {arenaPages / 8, arenaPages / 2 + 1, kGrabChunkPages - 1}) {
+    const unsigned before = g.allocated, wiredBefore = g.wired;
+    g.pauses = 0;
+    g.freePages = pool;
+    g.refill = arenaPages / 8 + 1;
+    CHECK(arena.attach(pas.data(), bytes) && arena.held() && g.allocated - before == bytes / 4096);
+    CHECK(g.pauses > 0 && g.pauses <= kGrabPauseBudget && g.wired - wiredBefore == bytes / 4096 && arena.api.order.size() == bytes / 4096);
+    for (unsigned i = 0; i < bytes / 4096; ++i) CHECK(arena.handles[i] == arena.api.order[i] && pas[i] == arena.api.order[i]->pa);
+    std::vector<uint64_t> sorted(pas);
+    std::sort(sorted.begin(), sorted.end());
+    CHECK(std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end());   // no page twice
+    arena.release();
+    CHECK(!arena.held() && g.allocated == g.freed && g.allocated == g.wired + g.listFreed);
+  }
+  g.refill = 0;
   g.freePages = ~0u;
   g.refuseDescribe = 1;
-  CHECK(!arena.attach(pas.data(), bytes) && !arena.held() && g.allocated == g.freed && !g.described && !g.requests);
+  CHECK(!arena.attach(pas.data(), bytes) && !arena.held() && g.allocated == g.freed && g.described == g.undescribed && !g.requests);
   // A list that is not exactly the pages asked for names no arena (the kernel's entry returns the count or fails).
   g.extraPages = 1;
   CHECK(!arena.attach(pas.data(), bytes) && !arena.held() && g.allocated == g.freed);
@@ -771,11 +825,26 @@ void stageNotes()
   // kernel map has no room for, and a mapping that comes back with no address.
   for (const bool dry : {false, true}) {
     Capture::lines.clear();
-    g.refusePages = !dry;
+    g.refusePages = dry ? 0 : kEveryGrab;
     g.freePages = dry ? pages - 1 : ~0u;
     CHECK(!arena.attach(pas.data(), l.arenaBytes()) && !arena.held());
-    CHECK(sameLines(dry ? "a pool too small for the grab" : "a refused list", {kBegin, "arena-stage: 1 pages refused count 175104 us 0"}));
+    // The refused list allocates nothing; the dry pool hands out whole chunks until it holds less than one (85 of them).
+    const std::string us = dry ? std::to_string((pages - 1) / kGrabChunkPages * kGrabChunkPages) : "0";
+    CHECK(sameLines(dry ? "a pool too small for the grab" : "a refused list",
+                    {kBegin, "arena-stage: 1 pages refused count 175104 after 300 pauses us " + us}));
   }
+  // A pool short for the whole arena that the pageout daemon refills: the chunks take it all, then the same lines as one grab.
+  Capture::lines.clear();
+  g.pauses = 0;
+  g.freePages = 16000;
+  g.refill = 16000;
+  CHECK(arena.attach(pas.data(), l.arenaBytes()) && arena.held() && g.pauses > 0);
+  std::vector<std::string> chunked{
+      kBegin, "arena-stage: 1 pages allocated count 175104 in chunks after " + std::to_string(g.pauses) + " pauses us 175104"};
+  chunked.insert(chunked.end(), fresh.begin() + 2, fresh.begin() + 15);   // the wiring, the clean and the descriptor as before
+  CHECK(sameLines("a pool refilled under a chunked grab", chunked));
+  arena.release();
+  g.refill = 0;
   g.freePages = ~0u;
   g.refuseDescribe = 1;
   Capture::lines.clear();
@@ -848,6 +917,10 @@ void stageNotes()
         occurrences(kext, "static Page **handles(unsigned n) { return IONew(Page *, n); }") == 1 &&
         occurrences(kext, "static void freeHandles(Page **handles, unsigned n) { IODelete(handles, Page *, n); }") == 1);
   CHECK(occurrences(kext, "static void unlink(Page *page) { *reinterpret_cast<Page *volatile *>(page) = nullptr; }") == 1);
+  // The chunked grab's two kernel steps: the join writes the same link word the unlink clears, and the pause is a bounded
+  // sleep of the session-open thread, never a wait inside the VM.
+  CHECK(occurrences(kext, "static void link(Page *tail, Page *head) { *reinterpret_cast<Page *volatile *>(tail) = head; }") == 1 &&
+        occurrences(kext, "static void pause() { IOSleep(5); }") == 1);
   CHECK(occurrences(kext, "free = vm_page_free_count;") == 1 && occurrences(kext, "target = vm_page_free_target;") == 1 &&
         occurrences(kext, "reserved = vm_page_free_reserved;") == 1 && occurrences(kext, "wired = vm_page_wire_count;") == 1);
 }
@@ -994,5 +1067,5 @@ int main()
   stageNotes();
   sessionViews();
   eightFourKPageLists();
-  std::printf("arena pages PASS: no whole-arena kernel mapping, kernel VA for the CPU-touched buffers alone, zero and clean before the SMMU map, views then descriptor then pages, no leak over 100 cycles, 4K and 8K layouts placed, each step of a fresh backing noted on the console in order with the free pool on the first line, every grab KMA_ZERO | KMA_NOPAGEWAIT and a pool too small for it a refusal holding nothing, every page off the list (one link field with the queue links, zero at wire and free) before it is wired and freed from a handle array, an unlink that does not take refused with the list freed whole, the decoder's V4 and streaming paths and their sentinel through per-buffer views (%u checks)\n", checks);
+  std::printf("arena pages PASS: no whole-arena kernel mapping, kernel VA for the CPU-touched buffers alone, zero and clean before the SMMU map, views then descriptor then pages, no leak over 100 cycles, 4K and 8K layouts placed, each step of a fresh backing noted on the console in order with the free pool on the first line, every grab KMA_ZERO | KMA_NOPAGEWAIT, a pool too small for one grab taken in chunks while the pageout daemon refills it, and a refusal holding nothing once the pauses run out, every page off the list (one link field with the queue links, zero at wire and free) before it is wired and freed from a handle array, an unlink that does not take refused with the list freed whole, the decoder's V4 and streaming paths and their sentinel through per-buffer views (%u checks)\n", checks);
 }

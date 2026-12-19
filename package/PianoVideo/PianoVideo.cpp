@@ -551,6 +551,11 @@ struct KernelPageApi {
     return vm_page_alloc_list(n, kPageListZero | kPageListNoPageWait, &list) == 0 && list ? list : nullptr;
   }
   static Page *next(Page *page) { return vm_page_get_next(page); }
+  // A pool short for one grab (VideoArena.h kGrabChunkPages): the next chunk's list goes behind the last page of the chain, in
+  // the same word vm_page_alloc_list links its own pages through (vmp_snext, offset 0, as unlink below), and the session-open
+  // thread waits 5 ms for the pageout daemon between refused chunks, never in the VM (no VM_PAGE_WAIT, KMA_NOPAGEWAIT stays).
+  static void link(Page *tail, Page *head) { *reinterpret_cast<Page *volatile *>(tail) = head; }
+  static void pause() { IOSleep(5); }
   // VM_PAGE_ZERO_PAGEQ_ENTRY: vmp_snext is the first member of vm_page's leading union (vm_page.h:287-289), so it is the
   // pointer-sized word at offset 0. The write is volatile so the arena's read-back through vm_page_get_next is never folded.
   static void unlink(Page *page) { *reinterpret_cast<Page *volatile *>(page) = nullptr; }
