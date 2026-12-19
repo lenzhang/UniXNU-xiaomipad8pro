@@ -405,34 +405,59 @@ static void builders(void)
 // ---- the user client's invoke option and the mem_map selectors' wire ----
 static void invoke_option(void)
 {
+    // The whole input structure, header first, as the user client receives it. Every arg's bytes are nonzero (a user
+    // pointer, a length, an attr), so an option read from anywhere but after the n args shows.
+    uint8_t s[PF_INVOKE_HEADER_BYTES + PF_INVOKE_MAX_ARGS * PF_INVOKE_ARG_BYTES + 8 + 8];
+    auto fill = [&](uint32_t n) {
+        memset(s, 0, sizeof s);
+        pf_put32(s + 8, n);
+        for (uint32_t i = 0; i < PF_INVOKE_MAX_ARGS; ++i) {
+            uint8_t *a = s + PF_INVOKE_HEADER_BYTES + i * PF_INVOKE_ARG_BYTES;
+            pf_put64(a, 0x16fdff3a4ull + i);            // a user stack address: its high word is 1
+            pf_put64(a + 8, 4);
+            pf_put32(a + 20, 1);
+        }
+    };
+    uint32_t ms = 12345;
     // The first port's transport passes the whole fixed structure (the header and all 32 args) whatever n says:
     // never an option, for every n.
-    const uint8_t none[8] = {};
-    uint32_t ms = 12345;
     for (uint32_t n = 0; n <= 32; ++n) {
-        CHECK_EQ(pf_invoke_option(16 + 32 * 24, n, none, &ms), 0);
+        fill(n);
+        CHECK_EQ(pf_invoke_option(16 + 32 * 24, n, s, &ms), 0);
         CHECK_EQ(ms, 12345);                        // untouched
     }
-    // the option: present exactly when the structure is the header, the args and its 8 bytes
+    // the option: present exactly when the structure is the header, the args and its 8 bytes, read after the args
     for (uint32_t n = 0; n <= 32; ++n) {
         const uint64_t with = 16 + (uint64_t)n * 24 + 8;
-        ms = 12345;
-        CHECK_EQ(pf_invoke_option(with, n, none, &ms), 1);
-        CHECK_EQ(ms, 0);                            // 0: the wait has no limit
-        uint8_t opt[8] = {};
-        pf_put32(opt, 4000);
+        uint8_t *const opt = s + 16 + n * 24;
+        fill(n);
+        pf_put32(opt, 0);
         pf_put32(opt + 4, 0);
-        CHECK_EQ(pf_invoke_option(with, n, opt, &ms), 1);
+        ms = 12345;
+        CHECK_EQ(pf_invoke_option(with, n, s, &ms), 1);   // pad2 12-19: n=1 (wait_signal) answered -1 here
+        CHECK_EQ(ms, 0);                            // 0: the wait has no limit
+        pf_put32(opt, 4000);
+        CHECK_EQ(pf_invoke_option(with, n, s, &ms), 1);
         CHECK_EQ(ms, 4000);
         pf_put32(opt + 4, 1);
-        CHECK_EQ(pf_invoke_option(with, n, opt, &ms), -1);   // the flags word is reserved
-        CHECK_EQ(pf_invoke_option(with + 4, n, opt, &ms), 0);   // a longer structure: no option
-        CHECK_EQ(pf_invoke_option(with - 4, n, opt, &ms), 0);   // padding after the args: no option
-        CHECK_EQ(pf_invoke_option(16 + (uint64_t)n * 24 - 1, n, opt, &ms), -1);   // too short for the args
+        CHECK_EQ(pf_invoke_option(with, n, s, &ms), -1);   // the flags word is reserved
+        CHECK_EQ(pf_invoke_option(with + 4, n, s, &ms), 0);   // a longer structure: no option
+        CHECK_EQ(pf_invoke_option(with - 4, n, s, &ms), 0);   // padding after the args: no option
+        CHECK_EQ(pf_invoke_option(16 + (uint64_t)n * 24 - 1, n, s, &ms), -1);   // too short for the args
     }
-    CHECK_EQ(pf_invoke_option(16 + 32 * 24 + 8, 33, none, &ms), -1);   // over the kernel's arg bound
-    CHECK_EQ(pf_invoke_option(16 + 32 * 24 + 8, 33, none, nullptr), -1);
-    CHECK_EQ(pf_invoke_option(16, 0, none, nullptr), 0);
+    // dspqueue's wait_signal exactly as the port sends it: sc MAKE(0, 6, 0, 1), one 4-byte output on the stack,
+    // timeout 0 (48 bytes)
+    fill(1);
+    pf_put32(s + 40, 0);
+    pf_put32(s + 44, 0);
+    ms = 7;
+    CHECK_EQ(pf_invoke_option(48, 1, s, &ms), 1);
+    CHECK_EQ(ms, 0);
+    fill(33);
+    CHECK_EQ(pf_invoke_option(16 + 32 * 24 + 8, 33, s, &ms), -1);   // over the kernel's arg bound
+    CHECK_EQ(pf_invoke_option(16 + 32 * 24 + 8, 33, s, nullptr), -1);
+    fill(0);
+    CHECK_EQ(pf_invoke_option(16, 0, s, nullptr), 0);
     // mem_map's request (the mainline fastrpc_req_mem_map): the fd is the buffer's handle, the flags are the
     // caller's and reach the DSP as they are (2 MAP_FD, 3 MAP_FD_DELAYED, 0x103 its extended form, 16 NOMAP), and
     // the page is the buffer's own DSP address with the asked length's span.

@@ -90,11 +90,12 @@ int pf_wire_read_outputs(uint8_t *payload, const PfWireArg *args, uint32_t n) {
     return 0;
 }
 
-int pf_invoke_option(uint64_t structure_bytes, uint32_t n, const uint8_t *trailer, uint32_t *timeout_ms) {
+int pf_invoke_option(uint64_t structure_bytes, uint32_t n, const uint8_t *structure, uint32_t *timeout_ms) {
     if (n > PF_INVOKE_MAX_ARGS) return -1;
     const uint64_t need = PF_INVOKE_HEADER_BYTES + (uint64_t)n * PF_INVOKE_ARG_BYTES;
     if (structure_bytes < need) return -1;
     if (structure_bytes != need + 8) return 0;
+    const uint8_t *const trailer = structure + need;      /* after the header and the n args */
     if (pf_get32(trailer + 4)) return -1;                 /* the flags word: reserved, zero */
     if (timeout_ms) *timeout_ms = pf_get32(trailer);
     return 1;

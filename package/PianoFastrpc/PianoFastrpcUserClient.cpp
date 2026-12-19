@@ -94,7 +94,7 @@ static IOReturn parseInvoke(IOExternalMethodArguments *args, const PfUcInvokeIn 
     if (!args->structureInput || args->structureInputSize < headerBytes) return kIOReturnBadArgument;
     in = static_cast<const PfUcInvokeIn *>(args->structureInput);
     const int option = pf_invoke_option(args->structureInputSize, in->n,
-                                        reinterpret_cast<const uint8_t *>(args->structureInput) + headerBytes, &opt->timeoutMs);
+                                        static_cast<const uint8_t *>(args->structureInput), &opt->timeoutMs);
     if (option < 0) return kIOReturnBadArgument;
     wait = option == 1;
     return kIOReturnSuccess;
