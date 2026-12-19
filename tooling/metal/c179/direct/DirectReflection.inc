@@ -215,6 +215,9 @@ static void directRegisterReflectionProtocols()
 @implementation NAMDirectComputeReflection
 - (NSArray<MTLArgument*>*)arguments { return _entries; }
 - (NSArray<id<MTLBinding>>*)bindings { return (NSArray*)_entries; }
+- (NSDictionary*)performanceStatistics { return @{}; }
+- (uint64_t)usageFlags { return 0; }
+- (NSData*)pluginReturnData { return nil; }
 @end
 
 // OpenGL's renderer asks a pipeline's reflection for the GL code generator's return data per stage
@@ -230,6 +233,12 @@ static void directRegisterReflectionProtocols()
 @implementation NAMDirectRenderReflection
 - (NSArray<MTLArgument*>*)vertexArguments { return _vertexEntries; }
 - (NSArray<MTLArgument*>*)fragmentArguments { return _fragmentEntries; }
+// MTLRenderPipelineReflectionSPI, both read by OpenGL's renderer for every pipeline it builds
+// (createMapping): the instruction count per stage (MTLPipelinePerformanceKeyVertexShader /
+// FragmentShader -> InstructionCount) and the pipeline's usage flags. Neither is produced by this
+// translation: no statistics (an empty dictionary reads as zero instructions) and no flag set.
+- (NSDictionary*)performanceStatistics { return @{}; }
+- (uint64_t)usageFlags { return 0; }
 - (NSArray<MTLArgument*>*)tileArguments { return nil; }
 - (NSArray<id<MTLBinding>>*)vertexBindings { return (NSArray*)_vertexEntries; }
 - (NSArray<id<MTLBinding>>*)fragmentBindings { return (NSArray*)_fragmentEntries; }

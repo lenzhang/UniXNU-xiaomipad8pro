@@ -100,6 +100,10 @@ extern "C" bool piano_phase3_host_wait_for_fence();
 extern "C" void piano_phase3_host_release_fence();
 extern "C" void piano_phase3_host_record_stream(bool);
 extern "C" size_t piano_phase3_host_events(DirectHostFenceEvent*, size_t);
+// OpenGL's renderer is handed this device by MTLCopyAllDevices (callers inside the renderer image only);
+// the second returns how many times it was.
+extern "C" void piano_phase3_host_gl_device(void* device);
+extern "C" unsigned piano_phase3_host_gl_device_handed();
 extern "C" size_t piano_phase3_host_command_stream(uint8_t*, size_t);
 
 namespace piano::a830::detail { struct MockDispatch; }
