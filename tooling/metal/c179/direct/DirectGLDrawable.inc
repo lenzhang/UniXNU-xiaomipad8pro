@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 // Windowed OpenGL on the Direct device: the GL drawable AppleMetalOpenGLRenderer asks for.
 //
-// Path (27.3, traced in private/host-checks/20261217-display/RCA-chess-blank.md section 7):
+// Path (27.3, traced from the renderer, AppKit and SkyLight; host case dm-104 follows it):
 //   NSOpenGLContext setView: -> CGLSetSurface(ctx, conn, window, SkyLight surface ID)
 //   -> GLE gliAttachDrawable -> renderer gldAttachDrawable -> [device newGLDrawable]
 //   -> GLRDrawable::attachDrawable: setSwapRectX:y:w:h:, setSwapInterval:limit:,

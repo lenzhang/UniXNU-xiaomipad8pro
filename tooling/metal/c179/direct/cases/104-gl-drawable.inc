@@ -2,7 +2,7 @@
 
 // Windowed OpenGL: the GL drawable of the Direct device (DirectGLDrawable.inc).
 //   A. The calls AppleMetalOpenGLRenderer makes on a window, in its order (GLRDrawable::attachDrawable,
-//      updateDrawableDepth, the attachment lookups; RCA-chess-blank.md section 7), against the kernel's GL
+//      updateDrawableDepth, the attachment lookups), against the kernel's GL
 //      surface client as the host transport fakes it (type 0, Query 20 / Register 21 / Unregister 22): the
 //      window size comes from the kernel, two IOSurfaces back GL_BACK (0) and GL_FRONT (1), the renderer's
 //      CFRelease of every lookup is balanced, the pair is registered for the window's surface and unregistered
