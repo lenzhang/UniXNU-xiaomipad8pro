@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare a Step 3.6.77 KC workspace from the audited Step 65 templates.
+"""Prepare a Step 3.6.78 KC workspace from the audited Step 65 templates.
 
 Default mode is a read-only dry run. --prepare copies templates; it never builds.
 """
@@ -18,11 +18,11 @@ BASE = 'aebedae00eb3093a6ba00936b54726bf1d7369c5'
 OLD_BASE = '2869da8eded177a769f9eddbc9c779477b2be1db'
 OLD_WORK = 'kc-cursor-1217'
 NEW_WORK = 'kc-video-camera-1219'
-KIT_DEFAULT = '/Volumes/extssd2tb/scratch/s36p77-staging/audited-kcs-s36p77'
+KIT_DEFAULT = '/Volumes/extssd2tb/scratch/s36p78-staging/audited-kcs-s36p78'
 # configs/userland.toml is the userland manifest (Steps 3.6.66-76 changed it): no KC build step reads it.
 ALLOWED = (
     'configs/userland.toml',
-    'package/NativeGopDisplay/', 'package/PianoDpu/', 'package/include/',
+    'package/NativeGopDisplay/', 'package/PianoDpu/', 'package/PianoFastrpc/', 'package/include/',
     'package/*/tests/', 'tooling/k27/tests/', 'tooling/k27/test-',
     'tooling/k27/args-governed-defaults.txt', 'tooling/k273/tests/', 'tooling/k273/test-',
 )
@@ -34,8 +34,8 @@ def git(repo, *args, output=False):
 
 
 def resolve(repo, arg):
-    """Content gate, not SHA ancestry: the fixes may arrive by merge or by cherry-pick (tipcheck77.py)."""
-    spec = importlib.util.spec_from_file_location('tipcheck77', Path(__file__).resolve().with_name('tipcheck77.py'))
+    """Content gate, not SHA ancestry: the fixes may arrive by merge or by cherry-pick (tipcheck78.py)."""
+    spec = importlib.util.spec_from_file_location('tipcheck78', Path(__file__).resolve().with_name('tipcheck78.py'))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module.check(repo, arg)
@@ -52,7 +52,7 @@ def check_diff(repo, tip):
         if not ok:
             bad.append(path)
     if bad:
-        raise SystemExit('KC-relevant paths outside the Step 77 allowlist: ' + ', '.join(bad))
+        raise SystemExit('KC-relevant paths outside the Step 78 allowlist: ' + ', '.join(bad))
     return paths
 
 
@@ -63,11 +63,11 @@ def sha(path):
 
 def transformed(text, work_name=NEW_WORK, template_name=str(Path.home() / 'scratch' / OLD_WORK), kit=KIT_DEFAULT):
     text = text.replace(template_name, work_name).replace(OLD_WORK, NEW_WORK)
-    text = text.replace('s36p65', 's36p77').replace('Step 3.6.65', 'Step 3.6.77')
+    text = text.replace('s36p65', 's36p78').replace('Step 3.6.65', 'Step 3.6.78')
     text = text.replace('cursor-swap', 'video-camera').replace(OLD_BASE, BASE)
     text = text.replace('Steps 3.6.54 and 3.6.56', 'Steps 3.6.54, 3.6.56 and 3.6.65')
     old = 'package/NativeGopDisplay/*|package/PianoDpu/*|package/include/*|\\'
-    new = ('configs/userland.toml|package/NativeGopDisplay/*|package/PianoDpu/*|package/include/*|'
+    new = ('configs/userland.toml|package/NativeGopDisplay/*|package/PianoDpu/*|package/PianoFastrpc/*|package/include/*|'
            'tooling/k27/args-governed-defaults.txt|\\')
     if old in text:
         text = text.replace(old, new)
@@ -81,8 +81,8 @@ def main():
     parser.add_argument('--repo', type=Path, default=Path.home() / 'Downloads/XiaomiPad8Pro-Ubuntu/UniXNU-piano')
     parser.add_argument('--work', type=Path, default=scratch / NEW_WORK)
     parser.add_argument('--template', type=Path, default=scratch / OLD_WORK)
-    parser.add_argument('--kit', type=Path, default=Path(os.environ.get('KC77_KIT', KIT_DEFAULT)),
-                        help='audited KC kit output directory (default: the extssd staging path, or KC77_KIT)')
+    parser.add_argument('--kit', type=Path, default=Path(os.environ.get('KC78_KIT', KIT_DEFAULT)),
+                        help='audited KC kit output directory (default: the extssd staging path, or KC78_KIT)')
     parser.add_argument('--prepare', action='store_true', help='copy and transform templates (still no build)')
     args = parser.parse_args()
     tip = resolve(args.repo.resolve(), args.tip)
@@ -97,7 +97,7 @@ def main():
         raise SystemExit('the beta1 standalone kernel differs from the audited Step 65 input')
     tools = sorted(path for path in (template / 'tools').iterdir() if path.is_file() and path.suffix in ('.py', '.sh'))
     if not args.prepare:
-        print(f'DRY KC77 TIP={tip} work={work} template={template} tools={len(tools)} KC-relevant-files={len(paths)}')
+        print(f'DRY KC78 TIP={tip} work={work} template={template} tools={len(tools)} KC-relevant-files={len(paths)}')
         return
     if work.exists():
         raise SystemExit(f'workspace already exists (choose a new --work): {work}')
@@ -116,11 +116,11 @@ def main():
     for name in ('K-beta1.macho', 'K-beta1.origin', 'K-beta1.macho.sha256', 'private-expected.sha256'):
         shutil.copy2(template / name, work / name)
     (work / 'logs').mkdir()
-    record = {'format': 1, 'release': 'Step 3.6.77', 'source_commit': tip,
+    record = {'format': 1, 'release': 'Step 3.6.78', 'source_commit': tip,
               'template': str(template), 'workspace': str(work), 'kit': str(args.kit), 'kc_relevant_files': paths,
               'standalone_kernel_sha256': sha(work / 'K-beta1.macho'), 'prepared_only': True}
     (work / 'PREPARED.json').write_text(json.dumps(record, indent=2, sort_keys=True) + '\n')
-    print(f'PREPARED KC77 {work} at {tip}; next: bash {work / "final.sh"} {tip}')
+    print(f'PREPARED KC78 {work} at {tip}; next: bash {work / "final.sh"} {tip}')
 
 
 if __name__ == '__main__':

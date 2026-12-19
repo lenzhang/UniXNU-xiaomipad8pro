@@ -1,7 +1,7 @@
 #!/bin/bash
-# Step 3.6.77 pad1 RAM proof (fastboot boot only; nothing is flashed, no userland or camera file is changed on the pad).
-#   ram-proof77.sh RAM_RECORD_JSON EVIDENCE_DIR
-# RAM_RECORD_JSON is build-ram77.sh's ram-record.json. Modeled on the pad1 RAM precedent display/glass-ram.sh (2026-12-17):
+# Step 3.6.78 pad1 RAM proof (fastboot boot only; nothing is flashed, no userland or camera file is changed on the pad).
+#   ram-proof78.sh RAM_RECORD_JSON EVIDENCE_DIR
+# RAM_RECORD_JSON is build-ram78.sh's ram-record.json. Modeled on the pad1 RAM precedent display/glass-ram.sh (2026-12-17):
 # take /tmp/pad1.lock (waits; never breaks it), settle the installed boot, console `reset fastboot`, `fastboot -s SERIAL boot`,
 # wait for ssh on the RAM boot (kern.bootargs carries piano-reset-after=), check, HID login, check, run the tour's QuickTime
 # step with the lock still held (apptour_run.py directly: apptour.sh would take the lock itself, and releasing it in the middle
@@ -9,8 +9,8 @@
 # fastboot reboot, HID login, Qianwen helper check, display-awake assertion, screenshot) and only then release the lock.
 # Every check appends "PASS|FAIL|INFO <id> <evidence>" to EVIDENCE_DIR/results.tsv. The image's own guard: piano-reset-after
 # 3600 returns a hung boot to the bootloader.
-# Environment: PROOF77_REGRESS=0 skips the non-gating installed regress read-backs; PROOF77_MAGNIFIER=0 skips the Magnifier
-# launch; PROOF77_CAMERA_CDHASH names the extension CDHash the running extension must have (default: the base layer's).
+# Environment: PROOF78_REGRESS=0 skips the non-gating installed regress read-backs; PROOF78_MAGNIFIER=0 skips the Magnifier
+# launch; PROOF78_CAMERA_CDHASH names the extension CDHash the running extension must have (default: the base layer's).
 set -u
 export PATH=/opt/homebrew/bin:$HOME/bin:$PATH
 unset GITEA_TOKEN CLAUDE_CODE_MESSAGING_TOKEN
@@ -25,8 +25,8 @@ SER=$(sed -n 's/^\(export \)\{0,1\}PIANO_PAD1_SERIAL=//p' "$HOME/.config/piano/e
 USER_SER=$(echo "$SER" | tr a-f A-F); HID=/dev/cu.usbmodemPIANO${USER_SER}5
 CAM=${VT_CAMERA:-$(sed -n 's/^CAM=${VT_CAMERA:-\(.*\)}$/\1/p' "$DISP/apptour/apptour.sh")}
 [ -n "$CAM" ] || { echo "set VT_CAMERA to the bench camera's avfoundation name" >&2; exit 2; }
-RELEASE_WT=${RELEASE77_WT:-$SCRATCH/wt-s36p55}
-BASE_KIT=${RAM77_BASE_KIT:-$RELEASE_WT/out/step36p75-pad1}; BASE_STEP=${RAM77_BASE_STEP:-75}
+RELEASE_WT=${RELEASE78_WT:-$SCRATCH/wt-s36p55}
+BASE_KIT=${RAM78_BASE_KIT:-$RELEASE_WT/out/step36p78-pad1}; BASE_STEP=${RAM78_BASE_STEP:-78}
 mkdir -p "$A"; L=$A/run.log; R=$A/results.tsv
 jget() { python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d[sys.argv[2]])' "$RECORD" "$1"; }
 IMG=$(jget image); IMG_SHA=$(jget image_sha256); KC_UUID=$(jget kc_uuid)
@@ -35,7 +35,7 @@ rel() { [ $LOCKED = 1 ] && { rm -f /tmp/pad1.lock/owner; rmdir /tmp/pad1.lock 2>
 trap 'rel' EXIT
 log() { echo "$(date '+%F %T') $*" | tee -a "$L"; }
 res() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$R"; log "$1 $2: $3"; }
-END() { log "END $*"; echo "RAM77-PROOF-END $(date '+%F %T') $* A=$A" > "$A/END"; exit 0; }
+END() { log "END $*"; echo "RAM78-PROOF-END $(date '+%F %T') $* A=$A" > "$A/END"; exit 0; }
 PS() { timeout "${T:-60}" /tmp/pssh.sh pad1 "$@"; }
 RS() { PS "sudo -S -p '' $1" < "$SECRET"; }
 upt() { PS 'b=$(sysctl -n kern.boottime | sed -E "s/^\{ sec = ([0-9]+),.*/\1/"); echo $(( $(date +%s) - b ))' 2>/dev/null; }
@@ -74,7 +74,7 @@ res INFO image "sha256 $IMG_SHA ($(basename "$IMG")), record $(shasum -a 256 "$R
 
 # ---------- lock, installed state before
 until mkdir /tmp/pad1.lock 2>/dev/null; do sleep 60; done; LOCKED=1
-echo "fable step77 RAM proof PID $$, $A" > /tmp/pad1.lock/owner
+echo "fable step78 RAM proof PID $$, $A" > /tmp/pad1.lock/owner
 log "lock taken"
 a=$(T=20 PS 'sysctl -n kern.bootargs' 2>/dev/null)
 [ -n "$a" ] || END "rc=3 pad1 not on ssh before the test (nothing done)"
@@ -104,7 +104,7 @@ res PASS ram-ssh "ssh answers on the RAM boot (bootargs carry piano-reset-after=
 echo "$a" > "$A/bootargs-ram.txt"
 PS 'sysctl -n kern.uuid kern.bootsessionuuid hw.ncpu hw.activecpu machdep.piano_dpu_yuv; sysctl kern.kernelcacheuuid kern.filesetuuid 2>&1; sysctl -n kern.version; b=$(sysctl -n kern.boottime | sed -E "s/^\{ sec = ([0-9]+),.*/\1/"); date -r $b "+%Y-%m-%d %H:%M:%S"' > "$A/ident-ram.txt" 2>&1
 BT=$(tail -1 "$A/ident-ram.txt"); log "RAM boot: $(tr '\n' ' ' < "$A/ident-ram.txt" | cut -c1-400)"
-# The KC UUID does not tell the Step 77 KC from its predecessor (same UUID by construction: only two kext text sections differ),
+# The KC UUID does not tell the Step 78 KC from its predecessor (same UUID by construction: only two kext text sections differ),
 # so it is an INFO line; what identifies the new KC on the pad is check yuv-sysctl (compiled default 0 with no boot argument).
 grep -qi "$KC_UUID" "$A/ident-ram.txt" && res INFO kc-uuid "running collection UUID $KC_UUID (also the predecessor's UUID: not a discriminator)" || res INFO kc-uuid "collection UUID not readable: $(grep -iE 'kernelcacheuuid|filesetuuid' "$A/ident-ram.txt" | tr '\n' ' ')"
 [ "$(sed -n 3p "$A/ident-ram.txt")" = 8 ] && [ "$(sed -n 4p "$A/ident-ram.txt")" = 8 ] && res PASS cpus-8 "hw.ncpu=8 hw.activecpu=8" || res FAIL cpus-8 "ncpu=$(sed -n 3p "$A/ident-ram.txt") activecpu=$(sed -n 4p "$A/ident-ram.txt")"
@@ -126,16 +126,16 @@ if [ $h = 0 ]; then
   snap ram-desktop; s=$?; [ $CAMOK = 1 ] && photo ram-desktop-iphone
   [ $s = 0 ] && [ "$(sed -n 1p "$A/gui-ram.txt")" = leo ] && [ -n "$(sed -n 2p "$A/gui-ram.txt")" ] && res PASS gui-alive "console user leo, Finder pid $(sed -n 2p "$A/gui-ram.txt"), PianoSnap ram-desktop.png ok (menu bar row present)" || res FAIL gui-alive "snap rc=$s gui: $(tr '\n' ' ' < "$A/gui-ram.txt")"
   yuv_keys desktop; grep -q '"IOMFBYUVSupportKey" = No' "$A/yuv-keys-desktop.txt" && ! grep -q '"IOMFBYUVSupportKey" = Yes' "$A/yuv-keys-desktop.txt" && res PASS yuv-ioreg-desktop "after login: $(tr '\n' ';' < "$A/yuv-keys-desktop.txt" | tr -s ' ' | cut -c1-200)" || res FAIL yuv-ioreg-desktop "$(tr '\n' ';' < "$A/yuv-keys-desktop.txt" | tr -s ' ' | cut -c1-200)"
-  # ---- camera extension: unchanged on this boot (no signed Step 77 package in this image): a regression read of the old one
-  CD=${PROOF77_CAMERA_CDHASH:-$(python3 -I -c 'import json,sys; print(next(f["cdhash"] for f in json.load(open(sys.argv[1]))["files"] if f["dest"].endswith("/com.unixnu.PianoCamera.Extension")))' "$BASE_KIT/ul-s36p$BASE_STEP/live/live.json")}
+  # ---- camera extension: unchanged on this boot (no signed Step 78 package in this image): a regression read of the old one
+  CD=${PROOF78_CAMERA_CDHASH:-$(python3 -I -c 'import json,sys; print(next(f["cdhash"] for f in json.load(open(sys.argv[1]))["files"] if f["dest"].endswith("/com.unixnu.PianoCamera.Extension")))' "$BASE_KIT/ul-s36p$BASE_STEP/live/live.json")}
   PS 'systemextensionsctl list 2>&1' > "$A/sysext-ram.txt" 2>&1
   PS "p=\$(pgrep -f 'com.unixnu.PianoCamera.Extension' | head -1); echo pid=\$p; [ -n \"\$p\" ] && /usr/local/bin/piano-camera-runtime \$p $CD; echo rc=\$?" > "$A/camera-runtime-ram.txt" 2>&1
   if grep -q 'activated enabled' "$A/sysext-ram.txt" || grep -q 'activated_enabled' "$A/sysext-ram.txt"; then res INFO camera-sysext "extension enabled; runtime check vs $CD: $(tr '\n' ' ' < "$A/camera-runtime-ram.txt" | cut -c1-160)"; else res INFO camera-sysext "not listed enabled: $(grep -i piano "$A/sysext-ram.txt" | cut -c1-160)"; fi
   # ---- QuickTime: the tour's own step, lock still held
   if [ $CAMOK = 1 ]; then
-    QT=$A/apptour-ram77
-    timeout 900 python3 "$DISP/apptour/apptour_run.py" --tag ram77 --out "$QT" --camera "$CAM" --bitrate 16M --hid $HID --key "$REPO/out/desk-dev/id_ed25519" --secret "$SECRET" --only quicktime-player > "$A/apptour-ram77.out" 2>&1
-    qrc=$?; log "apptour quicktime rc=$qrc: $(grep -E 'status=' "$A/apptour-ram77.out" | tail -1 | cut -c1-200)"
+    QT=$A/apptour-ram78
+    timeout 900 python3 "$DISP/apptour/apptour_run.py" --tag ram78 --out "$QT" --camera "$CAM" --bitrate 16M --hid $HID --key "$REPO/out/desk-dev/id_ed25519" --secret "$SECRET" --only quicktime-player > "$A/apptour-ram78.out" 2>&1
+    qrc=$?; log "apptour quicktime rc=$qrc: $(grep -E 'status=' "$A/apptour-ram78.out" | tail -1 | cut -c1-200)"
     mp4=$(ls "$QT"/*/step.mp4 "$QT"/*quicktime*/*.mp4 2>/dev/null | head -1)
     if [ -n "$mp4" ]; then
       d=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$mp4" 2>/dev/null | cut -d. -f1); d=${d:-10}
@@ -146,7 +146,7 @@ if [ $h = 0 ]; then
     snap ram-after-quicktime --no-wake
   else res FAIL quicktime-step "no iPhone camera: step not run"; fi
   # ---- Magnifier: a baseline only on this image (the camera fix needs the signed extension)
-  if [ "${PROOF77_MAGNIFIER:-1}" = 1 ]; then
+  if [ "${PROOF78_MAGNIFIER:-1}" = 1 ]; then
     RS "launchctl asuser 501 sudo -u '#501' /usr/bin/open -b com.apple.Magnifier" > "$A/magnifier-open.txt" 2>&1; sleep 12
     mp=$(PS 'pgrep -x Magnifier | head -1'); snap ram-magnifier --no-wake; [ $CAMOK = 1 ] && photo ram-magnifier-iphone
     PS "/usr/bin/log show --last 40s --style compact --predicate 'process == \"Magnifier\"' 2>&1 | grep -iE 'camera|capture|device' | head -20" > "$A/magnifier-log.txt" 2>&1
@@ -160,7 +160,7 @@ if [ $h = 0 ]; then
   [ -z "$bad" ] && res PASS gpu-faults "piano_gpu_state: $(cut -c1-200 "$A/gpu-state-ram.txt"); Direct failure lines: $(grep -c . "$A/direct-failures-ram.txt")" || res FAIL gpu-faults "non-zero: $bad"
   PS "ls -t /Library/Logs/DiagnosticReports 2>/dev/null | grep -iE 'panic' | head -3; find /Library/Logs/DiagnosticReports -maxdepth 1 -newermt '$BT' -name '*panic*' 2>/dev/null | wc -l; sysctl -n kern.bootsessionuuid" > "$A/panic-ram.txt" 2>&1
   [ "$(tail -1 "$A/panic-ram.txt")" = "$(sed -n 2p "$A/ident-ram.txt")" ] && [ "$(tail -2 "$A/panic-ram.txt" | head -1 | tr -d ' ')" = 0 ] && res PASS no-panic "same boot session at the end of the checks, no panic report since $BT" || res FAIL no-panic "$(tr '\n' ' ' < "$A/panic-ram.txt" | cut -c1-200)"
-  if [ "${PROOF77_REGRESS:-1}" = 1 ]; then
+  if [ "${PROOF78_REGRESS:-1}" = 1 ]; then
     (cd "$RELEASE_WT" && PAD_INSTALL_SUDO_SECRET=$SECRET timeout 900 python3 tooling/regress/run-regress.py pad1 --checks "$BASE_KIT/inst-s36p$BASE_STEP/checks.tsv" --quick --out "$A/regress-ram" > "$A/regress-ram.out" 2>&1); rrc=$?
     res INFO regress-quick "run-regress rc=$rrc: $(tail -3 "$A/regress-ram.out" | tr '\n' ' ' | cut -c1-240) (rows FAIL on a RAM boot by design are classified in CHECKLIST.md)"
   fi

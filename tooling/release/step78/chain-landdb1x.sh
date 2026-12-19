@@ -1,5 +1,5 @@
 #!/bin/bash
-# Trunk candidate 1x: Step 3.6.77 = 1w + Apps grid userland + Photo Booth destination fix (Direct) + KC-side yuv default 0 (derived from chain-landdb1w.sh)
+# Trunk candidate 1x: Step 3.6.78 = 1w + Apps grid userland + Photo Booth destination fix (Direct) + KC-side yuv default 0 (derived from chain-landdb1w.sh)
 # Usage: chain-landdb1x.sh TIP
 export PATH=$HOME/scratch/zcode-runs/guard-bin:$PATH
 unset GITEA_TOKEN CLAUDE_CODE_MESSAGING_TOKEN

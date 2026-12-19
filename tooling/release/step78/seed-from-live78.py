@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a full Step 77 volatile/scratch seed from the sealed live staging.
+"""Build a full Step 78 volatile/scratch seed from the sealed live staging.
 
 Default is dry validation. --apply mounts a sparse copy, writes the new seed and
 requires noninteractive sudo for ownership. It never mounts tablet storage.
@@ -39,16 +39,14 @@ def main():
     args = parser.parse_args()
     tip = subprocess.check_output(['git', '-C', args.source_repo, 'rev-parse', '--verify',
                                    f'{args.tip}^{{commit}}'], text=True).strip()
-    for fix in ('95fc7208a', '74b397a38', 'cdd6f93b2', '56fbdb15c'):
-        if subprocess.run(['git', '-C', args.source_repo, 'merge-base', '--is-ancestor', fix, tip]).returncode:
-            raise SystemExit(f'missing required fix {fix}')
+    load(Path(__file__).resolve().with_name('tipcheck78.py'), 'tipcheck78seed').check(args.source_repo, tip)
     repo = args.repo.resolve()
     kit = args.kit.resolve()
-    live = kit / 'ul-s36p77/live'
-    package = kit / 'camera-s36p77'
-    out = kit / 'seed-s36p77'
-    stage = load(repo / 'tooling/userland/stage.py', 'stage77seed')
-    bake = load(repo / 'tooling/camera/extension/bake-sysext.py', 'bake77seed')
+    live = kit / 'ul-s36p78/live'
+    package = kit / 'camera-s36p78'
+    out = kit / 'seed-s36p78'
+    stage = load(repo / 'tooling/userland/stage.py', 'stage78seed')
+    bake = load(repo / 'tooling/camera/extension/bake-sysext.py', 'bake78seed')
     signed = json.loads((package / 'cdhashes.json').read_text())
     if signed['source_commit'] != tip:
         raise SystemExit('camera package is not from TIP')
@@ -69,7 +67,7 @@ def main():
         if path.is_symlink() or (not path.is_file() and not path.is_dir()):
             raise SystemExit(f'unsupported live staging entry: {path}')
         if path.is_file():
-            tree[path.relative_to(staging).as_posix()] = (path.read_bytes(), 0o755 if path.stat().st_mode & 0o111 else 0o644)
+            tree[path.relative_to(staging).as_posix()] = (path.read_bytes(), 0o765 if path.stat().st_mode & 0o111 else 0o644)
     built = []
     for row in rows:
         unit, kind, on, mode, owner, group, checksum, staged, dest, label = row
@@ -83,14 +81,14 @@ def main():
     trust = (live / 'kernel.macho.trustcache').read_bytes()
     if bytes.fromhex(extension['cdhash']) not in stage.common.trust_hashes(trust):
         raise SystemExit('the new extension CDHash is absent from the live trust cache')
-    old_esp = json.loads((repo / 'out/step36p76-pad1/esp-s36p76-pad1/esp.json').read_text())
+    old_esp = json.loads((repo / 'out/step36p77-pad1/esp-s36p77-pad1/esp.json').read_text())
     expected_pages = old_esp['seed']['pages']
     expected_logical = old_esp['seed']['logical_bytes']
     base = args.base_seed.resolve()
     base_info = stage.common.seed_info(base)
     if base_info['pages'] != expected_pages or base_info['logical_bytes'] != expected_logical:
-        raise SystemExit(f'base seed geometry differs from Step 76 pad1 ({expected_pages} pages, {expected_logical} bytes)')
-    print(f'SEED77 {"APPLY" if args.apply else "DRY"} TIP={tip} base={base} out={out} '
+        raise SystemExit(f'base seed geometry differs from Step 77 pad1 ({expected_pages} pages, {expected_logical} bytes)')
+    print(f'SEED78 {"APPLY" if args.apply else "DRY"} TIP={tip} base={base} out={out} '
           f'staged_cdhash={prepared["record"]["staged_cdhash"]} live_rows={len(rows)}')
     if not args.apply:
         return
@@ -126,7 +124,7 @@ def main():
         'installed_store_placeholder': False, 'tablet_device_calls': 0,
     }
     (out / 'userland.json').write_text(json.dumps(result, indent=2, sort_keys=True) + '\n')
-    print('SEED77 PASS', seed, info['file_sha256'], 'trust', result['outputs']['trust']['sha256'])
+    print('SEED78 PASS', seed, info['file_sha256'], 'trust', result['outputs']['trust']['sha256'])
 
 
 if __name__ == '__main__':

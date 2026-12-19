@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Step 3.6.77 TIP content gate (replaces the draft's fixed-SHA ancestry checks).
+"""Step 3.6.78 TIP content gate (replaces the draft's fixed-SHA ancestry checks).
 
 The two fixes may reach the integrated TIP by merge or by cherry-pick, so a SHA
 ancestry test refuses valid tips. This checks what the tree at TIP contains:
   video : kPianoDpuYuvDefault == 0 and both governed piano-dpu-yuv rows at A|0
   camera: the extension publishes the device manufacturer and Back=1/Front=2
-Usage: tipcheck77.py [--repo REPO] [--video] [--camera] TIP   (default: both)
+Usage: tipcheck78.py [--repo REPO] [--video] [--camera] TIP   (default: both)
 Prints the resolved 40-character commit on success.
 """
 import argparse

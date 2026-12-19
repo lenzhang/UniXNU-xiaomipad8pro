@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replace Step 77's nine camera rows from a verified B-TC package.
+"""Replace Step 78's nine camera rows from a verified B-TC package.
 
 Default is dry: validate and compute all deltas without writing. --apply also
 regenerates the live archive, trust cache and records; it never touches a tablet.
@@ -67,12 +67,12 @@ def main():
     args = parser.parse_args()
     source = args.source_repo.resolve()
     # Content gate (merge or cherry-pick), not SHA ancestry.
-    tip = load(Path(__file__).resolve().with_name('tipcheck77.py'), 'tipcheck77').check(source, args.tip, video=False)
+    tip = load(Path(__file__).resolve().with_name('tipcheck78.py'), 'tipcheck78').check(source, args.tip, video=False)
     repo = args.repo.resolve()
     kit = args.kit.resolve()
     package = args.package.resolve()
-    live = kit / 'ul-s36p77/live'
-    stage = load(repo / 'tooling/userland/stage.py', 'stage77')
+    live = kit / 'ul-s36p78/live'
+    stage = load(repo / 'tooling/userland/stage.py', 'stage78')
     if subprocess.check_output(['git', '-C', args.source_tree, 'rev-parse', 'HEAD'], text=True).strip() != tip:
         raise SystemExit('--source-tree must be the clean TIP producer worktree')
     subprocess.run(['python3', '-I', args.source_tree / 'tooling/camera/extension/package-camera.py', package, '--verify'], check=True)
@@ -138,13 +138,13 @@ def main():
                 'new_sha256': sha_bytes(payloads[dest]), 'old_cdhashes': sorted(old_hashes[dest]),
                 'new_cdhashes': sorted(new_hashes[dest])}
                for row in old_camera for dest in [row[8]]]
-    print(f'CAMERA77 {"APPLY" if args.apply else "DRY"} rows=9 archive={sha_bytes(archive)} '
+    print(f'CAMERA78 {"APPLY" if args.apply else "DRY"} rows=9 archive={sha_bytes(archive)} '
           f'trust={sha_bytes(trust)} added={len(added)} capture_new_hash_trusted=False (old in cache: {capture_trusted})')
     if not args.apply:
         for change in changes:
-            print('CAMERA77 row', change['dest'], change['old_sha256'][:12], '->', change['new_sha256'][:12])
+            print('CAMERA78 row', change['dest'], change['old_sha256'][:12], '->', change['new_sha256'][:12])
         return
-    camera_out = kit / 'camera-s36p77'
+    camera_out = kit / 'camera-s36p78'
     if camera_out.exists():
         raise SystemExit(f'{camera_out} already exists')
     shutil.copytree(package, camera_out)
@@ -159,7 +159,7 @@ def main():
             raise SystemExit(f'staged bytes differ: {row[8]}')
     replace(live / 'userland-update.tar', archive)
     replace(live / 'apply-update.sh', stage.APPLY.format(staging=record['staging'], tar_sha=sha_bytes(archive)).encode(), 0o755)
-    for path in (live / 'kernel.macho.trustcache', kit / 'K-s36p77.macho.trustcache'):
+    for path in (live / 'kernel.macho.trustcache', kit / 'K-s36p78.macho.trustcache'):
         replace(path, trust)
     with tarfile.open(live / 'userland-update.tar') as tar:
         members = [member for member in tar if member.isfile()]
@@ -182,7 +182,7 @@ def main():
     record['desktop_manifest_sha256'] = stage.sha(tree['manifest.tsv'][0])
     record['trust'].update(sha256=sha_bytes(trust), count=len(stage.common.trust_hashes(trust)),
                            added_cdhashes=sorted(set(record['trust']['added_cdhashes']) | set(added)))
-    record['camera'] = {'source_commit': tip, 'package': 'camera-s36p77', 'cdhashes': signed['executables'],
+    record['camera'] = {'source_commit': tip, 'package': 'camera-s36p78', 'cdhashes': signed['executables'],
                         'capture_old_hash_in_cache': capture_trusted, 'capture_new_hash_trusted': False, 'staging_sha256': digest(live / 'staging/SHA256SUMS')}
     record.setdefault('rebuilt_carried', []).append({'unit': UNIT, 'source': f'verified B-TC package {tip}',
                                                      'dests': sorted(payloads)})
@@ -193,7 +193,7 @@ def main():
              'cdhashes_json_sha256': digest(camera_out / 'cdhashes.json')}
     (kit / 'logs').mkdir(exist_ok=True)
     replace(kit / 'logs/camera-layer.json', (json.dumps(layer, indent=2, sort_keys=True) + '\n').encode())
-    print('CAMERA77 LAYER PASS', kit)
+    print('CAMERA78 LAYER PASS', kit)
 
 
 if __name__ == '__main__':
