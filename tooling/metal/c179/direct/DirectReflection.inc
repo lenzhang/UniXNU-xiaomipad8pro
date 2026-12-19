@@ -217,9 +217,14 @@ static void directRegisterReflectionProtocols()
 - (NSArray<id<MTLBinding>>*)bindings { return (NSArray*)_entries; }
 @end
 
+// OpenGL's renderer asks a pipeline's reflection for the GL code generator's return data per stage
+// (MTLRenderPipelineReflectionInternal's vertexPluginReturnData / fragmentPluginReturnData): a property list
+// with the texture and sampler bindings of the variant the stage was built from, nil for a Metal function.
 @interface NAMDirectRenderReflection : MTLRenderPipelineReflection
 @property(nonatomic,copy) NSArray<NAMDirectArgument*>* vertexEntries;
 @property(nonatomic,copy) NSArray<NAMDirectArgument*>* fragmentEntries;
+@property(nonatomic,copy) NSData* vertexPluginReturnData;
+@property(nonatomic,copy) NSData* fragmentPluginReturnData;
 @end
 
 @implementation NAMDirectRenderReflection
@@ -654,6 +659,10 @@ static NAMDirectRenderReflection* directRenderPipelineReflection(MTLRenderPipeli
     auto* reflection = [NAMDirectRenderReflection new];
     reflection.vertexEntries = directBuildReflectionArguments(decoded[@"vertex"], vs);
     reflection.fragmentEntries = directBuildReflectionArguments(decoded[@"fragment"], fs);
+    if ([vs isKindOfClass:NAMDirectGLFunction.class])
+        reflection.vertexPluginReturnData = ((NAMDirectGLFunction*)vs).glPluginReturn;
+    if ([fs isKindOfClass:NAMDirectGLFunction.class])
+        reflection.fragmentPluginReturnData = ((NAMDirectGLFunction*)fs).glPluginReturn;
     return reflection;
 }
 
