@@ -341,27 +341,31 @@ valid_variables(const nir_shader *nir, const struct gfx_air_stage *air, bool *in
  * add_layer_offset() then adds the offset to every slice store and keeps the sum inside the
  * pass: a slice at or past the pass's layers would address memory past the attachment. A
  * function that writes no slice stores zero here, so it stores the offset alone (0 in a pass of
- * one layer, as Metal renders slice 0 there). Returns the two temps. */
+ * one layer, as Metal renders slice 0 there). ShaderOutputLayer without amplification has an
+ * offset of zero but needs the same bound. Returns the two temps, or none for an ordinary
+ * vertex function with no slice output. */
 struct amplification_temps {
     nir_variable *offset, *limit;
 };
 
 static struct amplification_temps
-amplification_slice(nir_shader *nir, struct ir3_driver_ubo *data)
+amplification_slice(nir_shader *nir, struct ir3_driver_ubo *data, bool amplified)
 {
+    struct amplification_temps temps = {};
     nir_function_impl *impl = nir_shader_get_entrypoint(nir);
     nir_variable *slice = NULL;
     nir_foreach_variable_in_shader(var, nir)
         if (var->data.mode == nir_var_shader_out && var->data.location == VARYING_SLOT_LAYER)
             slice = var;
+    if (!slice && !amplified)
+        return temps;
     if (!slice) {
         slice = nir_variable_create(nir, nir_var_shader_out, glsl_uint_type(), "amplification_slice");
         slice->data.location = VARYING_SLOT_LAYER;
         slice->data.interpolation = INTERP_MODE_FLAT;
     }
-    struct amplification_temps temps = {
-        nir_variable_create(nir, nir_var_function_temp, glsl_uint_type(), "amplification_offset"),
-        nir_variable_create(nir, nir_var_function_temp, glsl_uint_type(), "amplification_limit")};
+    temps.offset = nir_variable_create(nir, nir_var_function_temp, glsl_uint_type(), "amplification_offset");
+    temps.limit = nir_variable_create(nir, nir_var_function_temp, glsl_uint_type(), "amplification_limit");
     nir_builder b = nir_builder_at(nir_before_block(nir_start_block(impl)));
     nir_def *word = ir3_load_driver_ubo(&b, 1, data, GFX_AMP_LAYER);
     nir_store_var(&b, temps.offset, nir_iand_imm(&b, word, 0xffff), 1);
@@ -493,8 +497,8 @@ import_stage(struct gfx_native *native, enum gfx_stage stage,
     NIR_PASS(_, nir, nir_shader_instructions_pass, lower_texture, nir_metadata_none, &lower);
     /* Inside the driver UBO's accounting, which ir3_update_driver_ubo closes below. */
     struct amplification_temps layer = {};
-    if (stage == GFX_VERTEX && air->amplification > 1)
-        layer = amplification_slice(nir, lower.data);
+    if (stage == GFX_VERTEX)
+        layer = amplification_slice(nir, lower.data, air->amplification > 1);
     if (lower.unsupported) {
         *error = "graphics SPIR-V uses a resource access outside the direct binding layout";
         ralloc_free(nir);

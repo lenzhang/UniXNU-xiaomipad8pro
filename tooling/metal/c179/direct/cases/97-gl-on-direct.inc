@@ -140,6 +140,36 @@ static void dm97(id<MTLDevice> device, char** argv)
         requirePcCntl(draw(MTLIndexTypeUInt32, ^(id<MTLRenderCommandEncoder> encoder) {
             ((void (*)(id, SEL, BOOL))objc_msgSend)(encoder, restart, NO);
         }), 0u, "dm97 setPrimitiveRestartEnabled:NO did not turn restart off for 32-bit indices");
+
+        // State belongs to the draw recorded before a change, not to the encoder's final state at execution.
+        // Indexed and non-indexed draws cover provoking vertex; the indexed pair also covers primitive restart.
+        {
+            const size_t start = dm05Fixture::readTrace().size();
+            @autoreleasepool {
+                auto* buffer = [queue commandBuffer];
+                auto* encoder = [buffer renderCommandEncoderWithDescriptor:makePass()];
+                [encoder setRenderPipelineState:pipeline];
+                [encoder setVertexBuffer:vertex offset:0 atIndex:0];
+                [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
+                                  indexBuffer:index16 indexBufferOffset:0];
+                [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                ((void (*)(id, SEL, NSUInteger))objc_msgSend)(encoder, provoking, NSUInteger(1));
+                ((void (*)(id, SEL, BOOL, NSUInteger))objc_msgSend)(encoder, restartAt, NO, MTLIndexTypeUInt16);
+                [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
+                                  indexBuffer:index16 indexBufferOffset:0];
+                [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [encoder endEncoding];
+                finish(buffer);
+            }
+            const auto draws = collectDrawsSince(start);
+            require(draws.size() >= 4 && draws.size() % 4 == 0,
+                    "dm97 state-sequence pass did not emit groups of four draws");
+            const std::array<uint32_t, 4> expected{1u, 0u, 2u, 2u};
+            for (size_t i = 0; i < draws.size(); i += 4)
+                for (size_t j = 0; j < 4; ++j)
+                    require(draws[i + j].pc_cntl == expected[j] && draws[i + j].vpc_pc_cntl == expected[j],
+                            "dm97 a later provoking/restart change moved an earlier draw's raster state");
+        }
         @autoreleasepool {
             auto* encoder = [[queue commandBuffer] renderCommandEncoderWithDescriptor:makePass()];
             require(reallyResponds(encoder, restartAt) && reallyResponds(encoder, provoking) &&

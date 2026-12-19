@@ -725,7 +725,29 @@ static void testRenderOnlyCommandJoin(id<MTLDevice> device)
             "an event boundary shared the preceding render drain");
     require(gDirectDeviceState->joinedRenderBuffers.load() == eventJoined,
             "an event-waiting buffer was joined");
-    puts("PASS render-only commands: adjacent CBs share one FIFO drain; event boundaries stay separate");
+
+    // Presentation is a host boundary too. A render-only follower may not be pulled ahead of the
+    // leader's present block merely because the leader itself is not eligible to be followed.
+    dispatch_sync(gDirectDeviceState->worker, ^{});
+    const uint64_t presentDrains = gDirectDeviceState->renderDrains.load();
+    const uint64_t presentJoined = gDirectDeviceState->joinedRenderBuffers.load();
+    dispatch_suspend(gDirectDeviceState->worker);
+    id<MTLCommandBuffer> presenting = encode();
+    id<MTLCommandBuffer> afterPresent = encode();
+    [(NAMDirectCommandBuffer*)presenting addPresent:^{}];
+    [presenting commit];
+    [afterPresent commit];
+    dispatch_resume(gDirectDeviceState->worker);
+    [presenting waitUntilCompleted];
+    [afterPresent waitUntilCompleted];
+    require(presenting.status == MTLCommandBufferStatusCompleted &&
+            afterPresent.status == MTLCommandBufferStatusCompleted,
+            "present-separated render buffers did not complete");
+    require(gDirectDeviceState->renderDrains.load() == presentDrains + 2,
+            "a render follower crossed a present boundary and shared its drain");
+    require(gDirectDeviceState->joinedRenderBuffers.load() == presentJoined,
+            "a render follower was joined across a present boundary");
+    puts("PASS render-only commands: adjacent CBs share one FIFO drain; event and present boundaries stay separate");
 }
 
 // ============================================================================
