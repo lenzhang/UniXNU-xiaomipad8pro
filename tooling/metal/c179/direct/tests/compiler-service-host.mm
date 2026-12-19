@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: MIT
+// Host checks of the Direct source compiler's transport (DirectCompilerService.inc inside the generated
+// DirectSourceCompiler.inc, extract-source-compiler.py): Metal source compiles in Apple's MTLCompilerService, byte-identical
+// to the in-process compiler; an app image exporting weak LLVM definitions (Blender's liboslexec shape) no longer meets the
+// compiler; a killed or hung service costs one bounded request and is replaced. Driven by compiler-service-host.py.
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <CommonCrypto/CommonDigest.h>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
+#include <memory>
+#include <mutex>
+#include <objc/message.h>
+#include <os/log.h>
+#include <pthread.h>
+#include <signal.h>
+#include <string>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+#ifndef TEST_WAIT_MS
+#define TEST_WAIT_MS 8000
+#endif
+struct TestWaitSite {
+    std::atomic<uint64_t> timeouts{0};
+    void timeout() { timeouts.fetch_add(1); }
+};
+static TestWaitSite directCompilerWait;
+static constexpr auto directCompileWaitLimit = std::chrono::milliseconds(TEST_WAIT_MS);
+
+namespace {
+#include "DirectSourceCompiler.inc"
+} // namespace
+
+static int gFailures = 0;
+static void check(bool condition, const char* what)
+{
+    printf("%s %s\n", condition ? "ok  " : "FAIL", what);
+    if (!condition)
+        gFailures++;
+}
+
+static std::vector<uint8_t> sourceRequest(NSString* source, NSString* arguments)
+{
+    // compileMetalSource's request 13, built the same way.
+    NSData* text = [source dataUsingEncoding:NSUTF8StringEncoding];
+    const char* options = arguments.UTF8String;
+    const uint64_t sourceBytes = (text.length + 1 + 3) & ~uint64_t(3), optionBytes = strlen(options) + 1;
+    std::vector<uint8_t> request(16 + sourceBytes + optionBytes, 0);
+    memcpy(request.data(), &sourceBytes, 8);
+    memcpy(request.data() + 8, &optionBytes, 8);
+    memcpy(request.data() + 16, text.bytes, text.length);
+    memcpy(request.data() + 16 + sourceBytes, options, optionBytes);
+    return request;
+}
+
+// Compiler images (MTLCompiler.framework, GPUCompiler.framework's LLVM) that were not already loaded when main began:
+// Metal.framework itself links a few GPUCompiler libraries (libllvm-flatbuffers) at launch.
+static std::vector<std::string>& launchImages()
+{
+    static auto* images = new std::vector<std::string>;
+    return *images;
+}
+static void noteLaunchImages()
+{
+    for (uint32_t i = 0, n = _dyld_image_count(); i < n; i++)
+        if (const char* name = _dyld_get_image_name(i))
+            launchImages().push_back(name);
+}
+static bool compilerImageLoaded()
+{
+    bool loaded = false;
+    for (uint32_t i = 0, n = _dyld_image_count(); i < n; i++) {
+        const char* name = _dyld_get_image_name(i);
+        if (!name || (!strstr(name, "/MTLCompiler.framework/") && !strstr(name, "/GPUCompiler.framework/")))
+            continue;
+        if (std::find(launchImages().begin(), launchImages().end(), name) != launchImages().end())
+            continue;
+        printf("     loaded since launch: %s\n", name);
+        loaded = true;
+    }
+    return loaded;
+}
+
+static NSString* bigSource(unsigned functions)
+{
+    NSMutableString* text = [NSMutableString stringWithString:@"#include <metal_stdlib>\nusing namespace metal;\n"];
+    for (unsigned i = 0; i < functions; i++)
+        [text appendFormat:@"kernel void k%u(device float4 *a [[buffer(0)]], texture2d<float> t [[texture(0)]], sampler s "
+                           @"[[sampler(0)]], uint i [[thread_position_in_grid]]) { float4 v = a[i]; for (int j = 0; j < 16; j++) "
+                           @"{ v = sin(v) * cos(v + float(j)) + t.sample(s, float2(v.xy)) * %u.0f; } a[i] = v; }\n", i, i + 1];
+    return text;
+}
+
+// corpus FILE...: every file through the service, then every file in process; identical results.
+static void corpus(int count, char** files)
+{
+    NSString* arguments = compileArguments(nil);
+    std::vector<NSData*> viaService, inProcess;
+    std::vector<NSString*> failService, failProcess;
+    for (int i = 0; i < count; i++) {
+        NSString* source = [NSString stringWithContentsOfFile:@(files[i]) encoding:NSUTF8StringEncoding error:nil];
+        NSString *warnings = nil, *failure = nil;
+        viaService.push_back(codeGenRequest(13, sourceRequest(source ?: @"", arguments), &warnings, &failure));
+        failService.push_back(failure);
+    }
+    DirectCompilerService& service = directCompilerService();
+    check(service.answered.load() && !service.unavailable.load(), "corpus: the compiler service answered");
+    check(service.fallbacks.load() == 0, "corpus: no request compiled in process");
+    check(!compilerImageLoaded(), "corpus: no MTLCompiler/GPUCompiler image in the client after the service compiles");
+    unsigned same = 0, compiled = 0;
+    for (int i = 0; i < count; i++) {
+        NSString* source = [NSString stringWithContentsOfFile:@(files[i]) encoding:NSUTF8StringEncoding error:nil];
+        NSString *warnings = nil, *failure = nil;
+        NSData* local = codeGenRequestInProcess(13, sourceRequest(source ?: @"", arguments), &warnings, &failure);
+        const bool match = (local && viaService[i] && [local isEqualToData:viaService[i]]) || (!local && !viaService[i]);
+        if (match)
+            same++;
+        if (local)
+            compiled++;
+        if (!match)
+            printf("     differs: %s (service %s, in process %s)\n", files[i],
+                   viaService[i] ? "compiled" : failService[i].UTF8String, local ? "compiled" : failure.UTF8String);
+    }
+    printf("     corpus: %u/%d identical, %u compiled\n", same, count, compiled);
+    check(same == (unsigned)count, "corpus: service and in-process results byte-identical");
+    check(compiled * 2 >= (unsigned)count, "corpus: at least half the corpus compiles");
+}
+
+// weak-llvm DYLIB: an app image that exports weak LLVM definitions which abort when called (liboslexec's shape).
+static void weakLlvm(const char* dylib)
+{
+    void* fake = dlopen(dylib, RTLD_NOW | RTLD_GLOBAL);
+    check(fake != nullptr, "weak-llvm: the fake LLVM image loaded");
+    NSString* source = [NSString stringWithContentsOfFile:@(getenv("TEST_SHADER")) encoding:NSUTF8StringEncoding error:nil];
+    NSString *warnings = nil, *failure = nil;
+    NSData* library = codeGenRequest(13, sourceRequest(source, compileArguments(nil)), &warnings, &failure);
+    check(library.length > 0, "weak-llvm: Metal source compiled with the weak LLVM image loaded");
+    check(!compilerImageLoaded(), "weak-llvm: the compiler never entered the client");
+}
+
+// in-process-weak-llvm DYLIB: the same compile in process (informational; the parent reports how it ended).
+static void inProcessWeakLlvm(const char* dylib)
+{
+    dlopen(dylib, RTLD_NOW | RTLD_GLOBAL);
+    NSString* source = [NSString stringWithContentsOfFile:@(getenv("TEST_SHADER")) encoding:NSUTF8StringEncoding error:nil];
+    NSString *warnings = nil, *failure = nil;
+    NSData* library = codeGenRequestInProcess(13, sourceRequest(source, compileArguments(nil)), &warnings, &failure);
+    printf("in-process with weak LLVM: %s\n", library.length ? "compiled" : failure.UTF8String);
+}
+
+static pid_t servicePid()
+{
+    DirectCompilerService& service = directCompilerService();
+    std::lock_guard<std::timed_mutex> guard(service.lock);
+    return service.connection ? xpc_connection_get_pid(service.connection) : 0;
+}
+
+// faults: a service killed during a request, and a service that stops answering.
+static void faults()
+{
+    DirectCompilerService& service = directCompilerService();
+    NSString* arguments = compileArguments(nil);
+    NSString *warnings = nil, *failure = nil;
+    NSData* small = codeGenRequest(13, sourceRequest(bigSource(1), arguments), &warnings, &failure);
+    check(small.length > 0, "faults: first compile through the service");
+    const auto big = sourceRequest(bigSource(400), arguments);
+    auto began = std::chrono::steady_clock::now();
+    NSData* reference = codeGenRequestInProcess(13, big, &warnings, &failure);
+    const double referenceMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+    printf("     big shader in process: %.0f ms, %lu bytes\n", referenceMs, (unsigned long)reference.length);
+
+    // 1. SIGKILL the service while it compiles: the request is sent once more to a new instance.
+    const pid_t first = servicePid();
+    check(first > 0, "kill: the service instance is known");
+    const uint64_t replacedBefore = service.replaced.load();
+    __block NSData* result = nil;
+    __block NSString* why = nil;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *w = nil, *f = nil;
+        result = codeGenRequest(13, big, &w, &f);
+        why = f;
+        dispatch_semaphore_signal(done);
+    });
+    usleep(useconds_t(std::min(referenceMs / 3, 300.0) * 1000));
+    const bool killed = first > 0 && kill(first, SIGKILL) == 0;
+    began = std::chrono::steady_clock::now();
+    const bool finished = !dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, int64_t(3 * TEST_WAIT_MS) * NSEC_PER_MSEC));
+    printf("     kill: killed=%d finished=%d after %.0f ms, replaced %llu -> %llu, %s\n", killed, finished,
+           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count(),
+           (unsigned long long)replacedBefore, (unsigned long long)service.replaced.load(),
+           result ? "compiled" : why.UTF8String);
+    check(killed && finished, "kill: the request returned after the service was killed");
+    check(service.replaced.load() == replacedBefore + 1, "kill: the dead instance was replaced once");
+    check(result && [result isEqualToData:reference], "kill: the resent request compiled the same bytes");
+    check(servicePid() != first, "kill: a new service instance serves the process");
+
+    // 2. SIGSTOP the service during a request: bounded wait, clean error, then a fresh instance.
+    small = codeGenRequest(13, sourceRequest(bigSource(2), arguments), &warnings, &failure);
+    check(small.length > 0, "hang: a compile on the current instance");
+    const pid_t stopped = servicePid();
+    __block NSData* hung = nil;
+    __block NSString* hungWhy = nil;
+    dispatch_semaphore_t hungDone = dispatch_semaphore_create(0);
+    const uint64_t timeoutsBefore = directCompilerWait.timeouts.load();
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *w = nil, *f = nil;
+        hung = codeGenRequest(13, big, &w, &f);
+        hungWhy = f;
+        dispatch_semaphore_signal(hungDone);
+    });
+    usleep(100000);
+    const bool paused = stopped > 0 && kill(stopped, SIGSTOP) == 0;
+    began = std::chrono::steady_clock::now();
+    const bool returned = !dispatch_semaphore_wait(hungDone, dispatch_time(DISPATCH_TIME_NOW, int64_t(3 * TEST_WAIT_MS) * NSEC_PER_MSEC));
+    const double waited = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+    if (paused)
+        kill(stopped, SIGKILL);   // the instance this test stopped
+    printf("     hang: stopped=%d returned=%d after %.0f ms: %s\n", paused, returned, waited,
+           hung ? "compiled" : hungWhy.UTF8String);
+    check(paused && returned && waited < 2 * TEST_WAIT_MS, "hang: the request returned within the wait limit");
+    check(!hung && [hungWhy isEqualToString:@"Metal compiler timed out"], "hang: a clean timeout error");
+    check(directCompilerWait.timeouts.load() == timeoutsBefore + 1, "hang: the sourceCompiler timeout counter counted it");
+    NSData* after = codeGenRequest(13, big, &warnings, &failure);
+    check(after && [after isEqualToData:reference], "hang: the next request compiles on a new instance");
+    check(servicePid() != stopped, "hang: the stopped instance is no longer used");
+    check(service.fallbacks.load() == 0, "faults: nothing compiled in process");
+}
+
+// unavailable FILE: built with a service name that does not exist: requests compile in process, same bytes.
+static void unavailable(const char* file)
+{
+    NSString* source = [NSString stringWithContentsOfFile:@(file) encoding:NSUTF8StringEncoding error:nil];
+    NSString *warnings = nil, *failure = nil;
+    const auto request = sourceRequest(source, compileArguments(nil));
+    NSData* first = codeGenRequest(13, request, &warnings, &failure);
+    NSData* second = codeGenRequest(13, request, &warnings, &failure);
+    DirectCompilerService& service = directCompilerService();
+    check(service.unavailable.load(), "unavailable: the missing service is noted");
+    check(service.fallbacks.load() == 2, "unavailable: both requests compiled in process");
+    check(first.length > 0 && [first isEqualToData:second], "unavailable: in-process compiles still work");
+}
+
+int main(int argc, char** argv)
+{
+    @autoreleasepool {
+        setvbuf(stdout, nullptr, _IONBF, 0);
+        noteLaunchImages();
+        if (argc < 2)
+            return 2;
+        const std::string mode = argv[1];
+        if (mode == "corpus")
+            corpus(argc - 2, argv + 2);
+        else if (mode == "weak-llvm" && argc == 3)
+            weakLlvm(argv[2]);
+        else if (mode == "in-process-weak-llvm" && argc == 3)
+            inProcessWeakLlvm(argv[2]);
+        else if (mode == "faults")
+            faults();
+        else if (mode == "unavailable" && argc == 3)
+            unavailable(argv[2]);
+        else
+            return 2;
+        printf("%s %s\n", gFailures ? "FAIL" : "PASS", mode.c_str());
+        return gFailures ? 1 : 0;
+    }
+}

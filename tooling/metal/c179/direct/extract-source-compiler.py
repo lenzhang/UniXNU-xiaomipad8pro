@@ -42,6 +42,15 @@ def main():
         if compiler.count(old) != 1:
             raise RuntimeError(f"unexpected Direct compiler fragment: {old}")
         compiler = compiler.replace(old, new)
+    # Requests go to Apple's MTLCompilerService (DirectCompilerService.inc); the pinned in-process compiler stays as
+    # its fallback for a system where the service cannot be reached.
+    for old, new in (
+        ("static NSData *codeGenRequest(uint32_t type,", "static NSData *codeGenRequestInProcess(uint32_t type,"),
+        ("// Metal source, request 13:", '#include "DirectCompilerService.inc"\n// Metal source, request 13:'),
+    ):
+        if compiler.count(old) != 1:
+            raise RuntimeError(f"unexpected Direct compiler fragment: {old}")
+        compiler = compiler.replace(old, new)
     begin = text.index("static NSData *metallibFunctionBitcode(")
     end = text.index("static NSData *functionBitcode(", begin)
     output.write_text(compiler + "\n" + text[begin:end])

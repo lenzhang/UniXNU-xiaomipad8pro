@@ -128,6 +128,9 @@ static int dscTestInlineStack(pthread_attr_t *)
     return EAGAIN;
 }
 
+// The generated compiler sends requests to MTLCompilerService first (DirectCompilerService.inc); a service name that does
+// not exist makes it compile in process, through the stubs above.
+#define DIRECT_COMPILER_SERVICE_NAME "com.unixnu.piano.test.no-such-compiler-service"
 #define dlopen dscTestDlopen
 #define dlsym dscTestDlsym
 #define dladdr dscTestDladdr
