@@ -104,7 +104,9 @@ res PASS ram-ssh "ssh answers on the RAM boot (bootargs carry piano-reset-after=
 echo "$a" > "$A/bootargs-ram.txt"
 PS 'sysctl -n kern.uuid kern.bootsessionuuid hw.ncpu hw.activecpu machdep.piano_dpu_yuv; sysctl kern.kernelcacheuuid kern.filesetuuid 2>&1; sysctl -n kern.version; b=$(sysctl -n kern.boottime | sed -E "s/^\{ sec = ([0-9]+),.*/\1/"); date -r $b "+%Y-%m-%d %H:%M:%S"' > "$A/ident-ram.txt" 2>&1
 BT=$(tail -1 "$A/ident-ram.txt"); log "RAM boot: $(tr '\n' ' ' < "$A/ident-ram.txt" | cut -c1-400)"
-grep -qi "$KC_UUID" "$A/ident-ram.txt" && res PASS kc-identity "the running collection UUID is the Step 77 KC $KC_UUID" || res FAIL kc-identity "KC UUID $KC_UUID not in: $(grep -iE 'kernelcacheuuid|filesetuuid' "$A/ident-ram.txt" | tr '\n' ' ')"
+# The KC UUID does not tell the Step 77 KC from its predecessor (same UUID by construction: only two kext text sections differ),
+# so it is an INFO line; what identifies the new KC on the pad is check yuv-sysctl (compiled default 0 with no boot argument).
+grep -qi "$KC_UUID" "$A/ident-ram.txt" && res INFO kc-uuid "running collection UUID $KC_UUID (also the predecessor's UUID: not a discriminator)" || res INFO kc-uuid "collection UUID not readable: $(grep -iE 'kernelcacheuuid|filesetuuid' "$A/ident-ram.txt" | tr '\n' ' ')"
 [ "$(sed -n 3p "$A/ident-ram.txt")" = 8 ] && [ "$(sed -n 4p "$A/ident-ram.txt")" = 8 ] && res PASS cpus-8 "hw.ncpu=8 hw.activecpu=8" || res FAIL cpus-8 "ncpu=$(sed -n 3p "$A/ident-ram.txt") activecpu=$(sed -n 4p "$A/ident-ram.txt")"
 grep -qw 'data-persist=2' "$A/bootargs-ram.txt" && grep -qw 'native-ufs-pool-only=1' "$A/bootargs-ram.txt" && res PASS data-mode "data-persist=2 native-ufs-pool-only=1 (installed store resumed, as the 12-17 precedent)" || res FAIL data-mode "boot args lack data-persist=2 / pool-only"
 y=$(sed -n 5p "$A/ident-ram.txt")

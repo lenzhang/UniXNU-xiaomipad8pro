@@ -46,9 +46,9 @@ SUM76=$(sed -n 's/^EXPECTED_STAGE_SUM=//p' "$SCRATCH/run-pad1-s36p76-install.sh"
 [ ${#SUM76} = 64 ] || { echo "PRODUCER77 cannot read the Step 76 staging sum" >&2; exit 1; }
 python3 -I "$HERE/register77.py" "$SUM76" "${TIP:0:9}" --repo "$R" --apply
 bash "$HERE/wt-s36p77-make.sh" --build "$TIP" "video-camera KC ${TIP:0:9}"
-bash "$HERE/verify77.py" "$TIP" --source-repo "$REPO" --repo "$R" --source-tree "$NW"
+python3 -I "$HERE/verify77.py" "$TIP" --source-repo "$REPO" --repo "$R" --source-tree "$NW"
 bash "$HERE/build-ram77.sh" --build "$TIP"
 RAM_RECORD=${RAM77_OUT:-/Volumes/extssd2tb/scratch/s36p77-staging/ram-pad1}/ram-record.json
-bash "$HERE/verify77.py" "$TIP" --source-repo "$REPO" --repo "$R" --source-tree "$NW" --ram-record "$RAM_RECORD"
+python3 -I "$HERE/verify77.py" "$TIP" --source-repo "$REPO" --repo "$R" --source-tree "$NW" --ram-record "$RAM_RECORD"
 printf '%s\n' "PRODUCER77-END $(date '+%F %T') rc=0 TIP=$TIP PURE=$PURE DIRECT=$DYL RAM=$RAM_RECORD" > "$END"
 echo "PRODUCER77 READY: run the mandatory RAM proof before the generated installer"

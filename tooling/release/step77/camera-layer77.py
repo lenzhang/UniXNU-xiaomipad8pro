@@ -66,10 +66,8 @@ def main():
     parser.add_argument('--apply', action='store_true')
     args = parser.parse_args()
     source = args.source_repo.resolve()
-    tip = subprocess.check_output(['git', '-C', source, 'rev-parse', '--verify', f'{args.tip}^{{commit}}'], text=True).strip()
-    for fix in ('74b397a38', 'cdd6f93b2', '56fbdb15c'):
-        if subprocess.run(['git', '-C', source, 'merge-base', '--is-ancestor', fix, tip]).returncode:
-            raise SystemExit(f'missing camera fix {fix}')
+    # Content gate (merge or cherry-pick), not SHA ancestry.
+    tip = load(Path(__file__).resolve().with_name('tipcheck77.py'), 'tipcheck77').check(source, args.tip, video=False)
     repo = args.repo.resolve()
     kit = args.kit.resolve()
     package = args.package.resolve()
@@ -127,8 +125,12 @@ def main():
     wanted = set(new_hashes[ext_dest]) | set(new_hashes[host_dest])
     capture_old = next(iter(old_hashes[capture_dest]), None)
     capture_trusted = capture_old is not None and bytes.fromhex(capture_old) in prior_hashes
-    if capture_trusted:
-        wanted |= new_hashes[capture_dest]
+    # B-TC rule (owner 2026-11-18, lead 2026-12-19): the capture CLIENT stays OFF the trust cache (tccd denies consent
+    # prompts for platform binaries). The draft re-trusted a new Capture hash whenever the installed one was trusted
+    # (it is, in the Step 75 cache: an old stager policy). The old hash stays (no predecessor hash is ever dropped);
+    # the new Capture hash is NOT added.
+    if new_hashes[capture_dest] & {h.hex() for h in prior_hashes} and new_hashes[capture_dest] != old_hashes[capture_dest]:
+        raise SystemExit('the new Capture CDHash is already platform-trusted: refuse (B-TC)')
     trust, added = stage.add_trust(prior_trust, sorted(wanted), rekey_release=True)
     if not prior_hashes <= stage.common.trust_hashes(trust):
         raise SystemExit('trust-cache update dropped a predecessor CDHash')
@@ -137,7 +139,7 @@ def main():
                 'new_cdhashes': sorted(new_hashes[dest])}
                for row in old_camera for dest in [row[8]]]
     print(f'CAMERA77 {"APPLY" if args.apply else "DRY"} rows=9 archive={sha_bytes(archive)} '
-          f'trust={sha_bytes(trust)} added={len(added)} capture_trusted={capture_trusted}')
+          f'trust={sha_bytes(trust)} added={len(added)} capture_new_hash_trusted=False (old in cache: {capture_trusted})')
     if not args.apply:
         for change in changes:
             print('CAMERA77 row', change['dest'], change['old_sha256'][:12], '->', change['new_sha256'][:12])
@@ -181,13 +183,13 @@ def main():
     record['trust'].update(sha256=sha_bytes(trust), count=len(stage.common.trust_hashes(trust)),
                            added_cdhashes=sorted(set(record['trust']['added_cdhashes']) | set(added)))
     record['camera'] = {'source_commit': tip, 'package': 'camera-s36p77', 'cdhashes': signed['executables'],
-                        'capture_trusted_as_before': capture_trusted, 'staging_sha256': digest(live / 'staging/SHA256SUMS')}
+                        'capture_old_hash_in_cache': capture_trusted, 'capture_new_hash_trusted': False, 'staging_sha256': digest(live / 'staging/SHA256SUMS')}
     record.setdefault('rebuilt_carried', []).append({'unit': UNIT, 'source': f'verified B-TC package {tip}',
                                                      'dests': sorted(payloads)})
     replace(live / 'live.json', (json.dumps(record, indent=2, sort_keys=True) + '\n').encode())
     layer = {'format': 1, 'source_commit': tip, 'rows': changes, 'archive_sha256': sha_bytes(archive),
              'staging_sha256': digest(live / 'staging/SHA256SUMS'), 'trust_sha256': sha_bytes(trust),
-             'added_cdhashes': added, 'capture_trusted_as_before': capture_trusted,
+             'added_cdhashes': added, 'capture_old_hash_in_cache': capture_trusted, 'capture_new_hash_trusted': False,
              'cdhashes_json_sha256': digest(camera_out / 'cdhashes.json')}
     (kit / 'logs').mkdir(exist_ok=True)
     replace(kit / 'logs/camera-layer.json', (json.dumps(layer, indent=2, sort_keys=True) + '\n').encode())
