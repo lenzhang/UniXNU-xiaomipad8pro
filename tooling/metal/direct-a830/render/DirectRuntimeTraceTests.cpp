@@ -1547,7 +1547,7 @@ void brsp_live_ablation(std::span<const uint8_t> library)
                    l.find(" dur_us=350 ") != std::string::npos &&
                    l.find(" pass=1 chunk=0 mode=sysmem size=64x32 draws=3 ") != std::string::npos &&
                    l.find(" pipelines=quad_vs/textured_fs,quad_vs/fbf_textured_fs,quad_vs/textured_fs") != std::string::npos &&
-                   l.find(" ablate=E manifest=8/8 ") != std::string::npos &&
+                   l.find(" ablate=E manifest=10/10 ") != std::string::npos &&
                    l.find(" at_start_us=900000700 at_end_us=900001050") != std::string::npos;
         }), "render submit line carries id, wall duration, pass/mode/size/draws, pipelines, ablate, the access record, and monotonic at_us");
         f.engine.trace().set_wall_clock(nullptr);

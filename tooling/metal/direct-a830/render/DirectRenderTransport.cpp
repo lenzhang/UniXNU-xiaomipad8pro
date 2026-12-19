@@ -465,24 +465,39 @@ Memory::Memory(std::shared_ptr<a830::detail::Transport> io, IovaWindow aperture)
     os_unfair_lock_unlock(&imports.lock);
 }
 
-uint64_t Memory::reserve(uint64_t length, bool single_ib)
+uint64_t Memory::reserve(uint64_t length, IovaPlacement placement)
 {
     std::lock_guard lock(mutex);
-    for (auto i = free_ranges.begin(); i != free_ranges.end(); ++i) {
-        const auto start = i->first, end = start + i->second;
-        auto address = start;
-        // The IB length/base registers only cover one 4 GiB address segment.
-        if (single_ib && (address >> 32) != ((address + length - 1) >> 32))
-            address = ((address >> 32) + 1) << 32;
-        if (address > end || length > end - address)
-            continue;
-        if (address + length < end)
-            free_ranges.emplace(address + length, end - address - length);
-        if (address != start)
-            i->second = address - start;
-        else
-            free_ranges.erase(i);
-        return address;
+    if (placement == IovaPlacement::High) {
+        // Keep long-lived code above short-lived rendering and imported
+        // images, so recycling a surface can coalesce its lower IOVA range.
+        for (auto reverse = free_ranges.rbegin(); reverse != free_ranges.rend(); ++reverse) {
+            if (reverse->second < length)
+                continue;
+            auto entry = std::prev(reverse.base());
+            entry->second -= length;
+            const auto address = entry->first + entry->second;
+            if (!entry->second)
+                free_ranges.erase(entry);
+            return address;
+        }
+    } else {
+        for (auto i = free_ranges.begin(); i != free_ranges.end(); ++i) {
+            const auto start = i->first, end = start + i->second;
+            auto address = start;
+            // The IB length/base registers only cover one 4 GiB address segment.
+            if (placement == IovaPlacement::SingleIb && (address >> 32) != ((address + length - 1) >> 32))
+                address = ((address >> 32) + 1) << 32;
+            if (address > end || length > end - address)
+                continue;
+            if (address + length < end)
+                free_ranges.emplace(address + length, end - address - length);
+            if (address != start)
+                i->second = address - start;
+            else
+                free_ranges.erase(i);
+            return address;
+        }
     }
     throw std::runtime_error("PianoA830 render aperture exhausted");
 }
@@ -622,7 +637,7 @@ ResidencySnapshot residency_snapshot(Device& device, bool imported)
 
 std::shared_ptr<Allocation> Device::allocate(uint64_t count, std::span<std::byte> pages,
                                              std::shared_ptr<const void> owner,
-                                             bool read_only, uint64_t tag, bool single_ib, bool linear_image)
+                                             bool read_only, uint64_t tag, IovaPlacement placement, bool linear_image)
 {
     const bool imported = !pages.empty();
     const uint64_t maximum = memory->max_bo_bytes;
@@ -654,12 +669,12 @@ std::shared_ptr<Allocation> Device::allocate(uint64_t count, std::span<std::byte
     uint64_t base = 0;
     bool reserved = false;
     try {
-        base = memory->reserve(mapped, single_ib);
+        base = memory->reserve(mapped, placement);
         reserved = true;
     } catch (...) {
         if (purge_transient_pool() > 0) {
             try {
-                base = memory->reserve(mapped, single_ib);
+                base = memory->reserve(mapped, placement);
                 reserved = true;
             } catch (...) {
             }
@@ -757,7 +772,7 @@ std::shared_ptr<Allocation> Device::allocate_transient(Chunk& chunk, uint64_t co
             std::memcpy(bo->cpu + bo->mapped - anchor_bytes, anchor.data(), sizeof(anchor));
         }
     } else {
-        bo = allocate(count, {}, {}, false, 0, single_ib);
+        bo = allocate(count, {}, {}, false, 0, single_ib ? IovaPlacement::SingleIb : IovaPlacement::Low);
     }
     if (bo->mapped <= max_transient_pool_bo_bytes)
         chunk.pooled_bos.push_back(bo);
@@ -878,7 +893,7 @@ void Device::finish_chunk(Chunk& chunk, std::span<const uint32_t> words, bool po
     // lifetime and manifest entry. This also fits a full manifest.
     auto primary = pool_primary ?
         allocate_transient(chunk, sample_offset + sample_bytes, true) :
-        allocate(sample_offset + sample_bytes, {}, {}, false, 0, true);
+        allocate(sample_offset + sample_bytes, {}, {}, false, 0, IovaPlacement::SingleIb);
     std::vector<uint32_t> instrumented;
     if (!timing::instrument_endpoints({primary->address + sample_offset, sample_bytes},
                                       words, {}, 0xfffff, instrumented, {}, thread_select_words))
