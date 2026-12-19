@@ -259,14 +259,17 @@ void check_viewport(const Viewport& v)
     for (double value : fields)
         if (!std::isfinite(value))
             refuse("viewport has a field that is not finite");
-    if (v.width < 0.0)
-        refuse("viewport width is negative");
-    if (v.height < 0.0)
-        refuse("viewport height is negative");
-    if (v.width > kMaxRenderSize || v.height > kMaxRenderSize)
+    // A dimension may be negative: Metal's rectangle then runs backwards. Apple's OpenGL renderer draws
+    // every GL frame that way (GL's lower-left origin is a viewport of height -h at originY h): measured on
+    // an Apple GPU, clip y = -1 lands on originY and y = +1 on originY + height, and the front face turns
+    // around with the picture (a triangle that is counter-clockwise in clip space is culled with
+    // frontFacingWinding counterClockwise). The transform below is Turnip's with that signed height, whose
+    // positive Y scale gives the hardware the same picture and the same winding.
+    if (std::abs(v.width) > kMaxRenderSize || std::abs(v.height) > kMaxRenderSize)
         refuse("viewport width or height exceeds 16384 pixels");
-    if (v.origin_x < kGuardbandMin || v.origin_x + v.width > kGuardbandMax ||
-        v.origin_y < kGuardbandMin || v.origin_y + v.height > kGuardbandMax)
+    const double x0 = std::min(v.origin_x, v.origin_x + v.width), x1 = std::max(v.origin_x, v.origin_x + v.width);
+    const double y0 = std::min(v.origin_y, v.origin_y + v.height), y1 = std::max(v.origin_y, v.origin_y + v.height);
+    if (x0 < kGuardbandMin || x1 > kGuardbandMax || y0 < kGuardbandMin || y1 > kGuardbandMax)
         refuse("viewport leaves the [-32768, 32767] pixel guardband");
     if (v.znear > v.zfar)
         refuse("reversed depth range (znear > zfar) needs a negative ZSCALE, which the "
@@ -505,8 +508,15 @@ Plan make_plan(const RopState& s)
     p.z_clamp_min = float(v.znear);
     p.z_clamp_max = float(v.zfar);
     // Turnip's viewport scissor: the pixels the viewport covers, whole.
-    int32_t min_x = int32_t(vx);
-    int32_t max_x = int32_t(std::ceilf(vx + vw));
+    int32_t min_x = 0;
+    int32_t max_x = 0;
+    if (vw >= 0.0f) {
+        min_x = int32_t(vx);
+        max_x = int32_t(std::ceilf(vx + vw));
+    } else {
+        min_x = int32_t(vx + vw);
+        max_x = int32_t(std::ceilf(vx));
+    }
     int32_t min_y = 0;
     int32_t max_y = 0;
     if (vh >= 0.0f) {

@@ -778,6 +778,13 @@ void test_viewport_registers()
         Viewport{-32768.0, 0.0, 16384.0, 1.0, 0.0, 1.0},
         Viewport{0.0, 0.0, 1.0, 1.0, 1.0, 1.0},
         Viewport{0.0, 0.0, 7.0, 3.0, 0.25, 0.75},
+        // OpenGL's frames: the whole render area and a part of it, through a negative height.
+        Viewport{0.0, 1080.0, 1920.0, -1080.0, 0.0, 1.0},
+        Viewport{100.5, 250.75, 300.5, -200.75, 0.0, 1.0},
+        Viewport{-100.0, -50.0, 500.0, -400.0, 0.1, 0.9},
+        Viewport{0.0, 8.0, 8.0, -8.0, 0.0, 1.0},
+        Viewport{10.0, 20.0, -100.0, 50.0, 0.0, 1.0},
+        Viewport{10.0, 20.0, 0.0, -100.0, 0.0, 1.0},
     };
     for (const Viewport& v : cases) {
         check_viewport_registers(v);
@@ -1850,12 +1857,14 @@ void test_refusals()
         {"viewport NaN origin", "not finite", [](RopState& s) { s.viewport.origin_x = nan; }},
         {"viewport infinite width", "not finite", [](RopState& s) { s.viewport.width = double(infinity); }},
         {"viewport NaN depth", "not finite", [](RopState& s) { s.viewport.zfar = nan; }},
-        {"viewport negative width", "width is negative", [](RopState& s) { s.viewport.width = -1.0; }},
-        {"viewport negative height", "height is negative", [](RopState& s) { s.viewport.height = -1.0; }},
         {"viewport width past 16384", "exceeds 16384", [](RopState& s) { s.viewport.width = 16385.0; }},
         {"viewport height past 16384", "exceeds 16384", [](RopState& s) { s.viewport.height = 16384.5; }},
+        {"viewport width below -16384", "exceeds 16384", [](RopState& s) { s.viewport.width = -16385.0; }},
+        {"viewport height below -16384", "exceeds 16384", [](RopState& s) { s.viewport.height = -16384.5; }},
         {"viewport origin below the guardband", "guardband", [](RopState& s) { s.viewport.origin_x = -40000.0; }},
         {"viewport end past the guardband", "guardband", [](RopState& s) { s.viewport.origin_x = 20000.0; s.viewport.width = 16384.0; }},
+        {"viewport start past the guardband", "guardband", [](RopState& s) { s.viewport.origin_x = 40000.0; s.viewport.width = -100.0; }},
+        {"viewport end below the guardband", "guardband", [](RopState& s) { s.viewport.origin_y = -40000.0; s.viewport.height = 100.0; }},
         {"reversed depth range", "reversed depth range", [](RopState& s) { s.viewport.znear = 0.75; s.viewport.zfar = 0.25; }},
         {"scissor negative width", "scissor width is negative", [](RopState& s) { s.scissor.width = -1; }},
         {"scissor negative height", "scissor height is negative", [](RopState& s) { s.scissor.height = -1; }},
