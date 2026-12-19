@@ -65,7 +65,7 @@ and the transport seam), src/remote_darwin.c, src/rpcmem_darwin.c, src/transport
 replaced file — the Linux ioctl wrapper's job; its mem_map/mem_unmap/invoke_wait ops are the dspqueue step's),
 src/dspqueue_rpc.h and src/dspqueue_rpc_stub.c (the queue's RPC client, written by hand), src/transport.h,
 build-fastrpc.sh, tests/fastrpc_port_host.cpp, tests/dspqueue_host.cpp (the queue against a fake DSP),
-tests/red-before.sh (the old sources against the new expectations), ../piano-fastrpc-dspqueue/ (the pad
+tests/red-before.sh (the old behaviours put back, the tests must go red), tests/sanitize.sh (both host suites under ASan+UBSan), ../piano-fastrpc-dspqueue/ (the pad
 gate's probe), README.md, LLAMA-HEXAGON.md, tests/llama_hexagon_smoke.cpp (the built backend's dlopen/dlsym smoke against this port), build-llama-hexagon.sh, and llama-shim/ (the compile shims for
 ggml-hexagon's host side: domain.h re-declares the SDK header's shapes from the public API's own types,
 and llama-shim/htp_iface/{htp_iface.h,htp_iface_stub.c} are the hand-written host client of
