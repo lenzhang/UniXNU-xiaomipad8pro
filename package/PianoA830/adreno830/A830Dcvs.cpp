@@ -568,7 +568,8 @@ bool A830Dcvs::window(uint64_t now)
     readBusy(&ticks);
     power_->accessEnd(false);
     const uint32_t vsyncs=__atomic_load_n(&vsyncs_,__ATOMIC_ACQUIRE);
-    if(!haveSample_ || now<=lastSample_) {
+    // A GMU counter reset can occur between polls. Rebaseline instead of treating the unsigned underflow as full busy.
+    if(!haveSample_ || now<=lastSample_ || ticks<lastTicks_) {
         lastTicks_=ticks;lastSample_=lastWindow_=now;windowVsyncs_=vsyncs;haveSample_=true;
         return false;
     }

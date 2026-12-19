@@ -77,6 +77,37 @@ static void settle()
     CHECK(gDcvs.level()==1);
 }
 
+static void testBusyCounterWindows()
+{
+    constexpr uint64_t Ms=1000000;
+    boot();
+    settle();
+    const auto before=gDcvs.stats().windows;
+    const auto busyBefore=gDcvs.stats().busyNs;
+    // Model one in-flight fence over a 16 ms window, with two 1 ms bursts of actual GPU work.
+    ++gOps.lastSubmitted;
+    gDcvs.noteSubmit();
+    step(1000,false,Ms);
+    step(0,false,5*Ms);
+    step(1000,false,Ms);
+    CHECK(gDcvs.stats().windows==before && gDcvs.stats().busyNs==busyBefore);
+    step(0,false,9*Ms);
+    CHECK(gDcvs.stats().windows==before+1 && gDcvs.stats().busyNs==busyBefore+2*Ms);
+    step(0,false);
+    CHECK(gDcvs.stats().windows==before+2 && gDcvs.stats().busyNs==busyBefore+2*Ms);
+    gOps.retired=gOps.lastSubmitted;
+
+    // A counter reset with no intervening inactive service tick must not make a quiet window look saturated.
+    gHw.busyTicks=0;
+    step(0,false);
+    const auto resetCharge=gDcvs.stats().busyNs-busyBefore-2*Ms;
+    std::printf("busy counter: 2 ms charged in the 16 ms split-job window, 0 ms while the fence is still pending, "
+                "%llu ns charged on counter reset\n",static_cast<unsigned long long>(resetCharge));
+    CHECK(resetCharge==0 && gDcvs.stats().windows==before+2 && gDcvs.level()==1);
+    step(125);
+    CHECK(gDcvs.stats().windows==before+3 && gDcvs.stats().busyNs==busyBefore+4*Ms && gDcvs.level()==1);
+}
+
 static void testLevels()
 {
     boot();
@@ -2197,6 +2228,7 @@ int main()
     /* The design profile for the cases written for it; testAnnibale switches to the annibale one (the boot default). */
     adreno830_profile_value=A830ProfileDesign;
     testLevels();
+    testBusyCounterWindows();
     testCapReleaseKeepsDemandBound();
     testUpDown();
     testBoosts();
