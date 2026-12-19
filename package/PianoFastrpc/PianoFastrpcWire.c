@@ -188,9 +188,14 @@ uint32_t pf_memunmap_build(uint8_t req[24], PfWireArg args[1], uint32_t client_i
     return pf_sc(PF_RMID_INIT_MEM_UNMAP, 1, 0);
 }
 
-uint32_t pf_getinfo_build(uint8_t lenreq[4], PfWireArg args[2], uint32_t *attr_buf, uint32_t attr_count) {
-    pf_put32(lenreq, attr_count - 1);
+uint32_t pf_getinfo_build(uint8_t lenreq[4], PfWireArg args[2], uint32_t attrs[PF_DSP_ATTRIBUTE_COUNT]) {
+    const uint32_t count = PF_DSP_ATTRIBUTE_COUNT - 1;
+    pf_put32(lenreq, count);
     args[0] = (PfWireArg){0, lenreq, 4, 0, 0};
-    args[1] = (PfWireArg){0, attr_buf + 1, (uint64_t)(attr_count - 1) * 4, 0, 1};   /* the DSP fills the attributes */
+    args[1] = (PfWireArg){0, attrs + 1, count * sizeof(*attrs), 0, 1};
     return pf_sc(0, 1, 1);                          /* the utilities handle's method 0 */
+}
+
+uint32_t pf_getinfo_value(const uint32_t attrs[PF_DSP_ATTRIBUTE_COUNT], uint32_t attribute_id) {
+    return pf_get32((const uint8_t *)&attrs[attribute_id]);
 }

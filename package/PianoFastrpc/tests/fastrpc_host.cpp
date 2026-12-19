@@ -405,15 +405,22 @@ static void builders(void)
     CHECK_EQ(pf_get64(req + 8), 0x12345678);
     CHECK_EQ(pf_get64(req + 16), 0x800);
     // the DSP capability query on the utilities handle
-    uint32_t attrs[4] = {0xa, 0, 0, 0};
+    uint32_t attrs[PF_DSP_ATTRIBUTE_COUNT] = {};
     uint8_t lenreq[4];
-    sc = pf_getinfo_build(lenreq, args, attrs, 4);
+    sc = pf_getinfo_build(lenreq, args, attrs);
     CHECK_EQ(sc, pf_sc(0, 1, 1));
-    CHECK_EQ(pf_get32(lenreq), 3);
+    CHECK_EQ(pf_get32(lenreq), 255);
     CHECK_EQ(args[0].length, 4);
-    CHECK_EQ(args[1].length, 12);
+    CHECK_EQ(args[1].length, 255 * sizeof(uint32_t));
     CHECK_EQ(args[1].output, 1);
     CHECK_EQ(args[1].bytes, attrs + 1);
+    auto *words = reinterpret_cast<uint8_t *>(attrs + 1);
+    pf_put32(words + 4 * 5, 0x400079);  // ARCH_VER is the sixth DSP word, including its ABI version bits.
+    pf_put32(words + 4 * 6, 1);
+    pf_put32(words + 4 * 254, 0x55aa);
+    CHECK_EQ(pf_getinfo_value(attrs, 6), 0x400079);
+    CHECK_EQ(pf_getinfo_value(attrs, 7), 1);
+    CHECK_EQ(pf_getinfo_value(attrs, 255), 0x55aa);
 }
 
 // ---- the user client's invoke option and the mem_map selectors' wire ----

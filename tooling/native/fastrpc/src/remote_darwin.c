@@ -177,8 +177,13 @@ int remote_handle_close(remote_handle h) {
 int remote_handle64_close(remote_handle64 h) {return remote_handle_close((remote_handle)h);}
 
 int remote_handle_control(uint32_t req, void *data, uint32_t datalen) {
-    (void)req; (void)data; (void)datalen;
-    return AEE_EUNSUPPORTED;
+    if (req != DSPRPC_GET_DSP_INFO) return AEE_EUNSUPPORTED;
+    if (!data || datalen < sizeof(fastrpc_capability)) return AEE_EBADPARM;
+    fastrpc_capability query;
+    memcpy(&query, data, sizeof query);
+    const int rc = fastrpc_get_cap(query.domain, query.attribute_ID, &query.capability);
+    memcpy(data, &query, sizeof query);
+    return rc;
 }
 int remote_handle64_control(remote_handle64 h, uint32_t req, void *data, uint32_t datalen) {
     (void)h; (void)req; (void)data; (void)datalen;

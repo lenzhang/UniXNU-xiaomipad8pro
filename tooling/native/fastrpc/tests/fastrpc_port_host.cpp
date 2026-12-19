@@ -303,7 +303,7 @@ static int fakeUnmap(PfTransport *, int32_t handle, void *addr, uint64_t bytes) 
 static int fakeGetInfo(PfTransport *, uint32_t attribute_id, uint32_t *capability) {
     ++gFake.infoCalls;
     if (attribute_id >= 256) return EINVAL;
-    *capability = 0x12345678;
+    *capability = attribute_id == ARCH_VER ? 0x400079 : 0x12345678;
     return 0;
 }
 
@@ -790,6 +790,25 @@ static void controls_and_info(void)
     CHECK_S(t->get_info(t, 0x42, &v), 0);
     CHECK_EQ(v, 0x12345678);
     CHECK_EQ(gFake.infoCalls, 1);
+
+    // This is the public query used by the pinned llama.cpp's htpdrv_get_arch.
+    struct {
+        fastrpc_capability query;
+        uint32_t trailer;
+    } arch = {{CDSP_DOMAIN_ID, ARCH_VER, 0}, 0xfeed};
+    CHECK_S(remote_handle_control(DSPRPC_GET_DSP_INFO, &arch, sizeof arch), 0);
+    CHECK_EQ(arch.query.capability, 0x400079);
+    CHECK_EQ(arch.trailer, 0xfeed);
+    CHECK_EQ(gFake.infoCalls, 2);
+    CHECK_S(remote_handle_control(DSPRPC_GET_DSP_INFO, &arch, sizeof(fastrpc_capability) - 1), AEE_EBADPARM);
+    CHECK_S(remote_handle_control(DSPRPC_GET_DSP_INFO, nullptr, sizeof arch), AEE_EBADPARM);
+    arch.query.domain = ADSP_DOMAIN_ID;
+    CHECK_S(remote_handle_control(DSPRPC_GET_DSP_INFO, &arch, sizeof arch), AEE_EBADPARM);
+    CHECK_EQ(gFake.infoCalls, 2);
+    arch.query.domain = CDSP_DOMAIN_ID;
+    arch.query.attribute_ID = 258;
+    CHECK_S(remote_handle_control(DSPRPC_GET_DSP_INFO, &arch, sizeof arch), EINVAL);
+    CHECK_EQ(arch.query.capability, 0);
 }
 
 // ---- the buffer registrations the queue library rides (fastrpc_mmap / fastrpc_munmap / fastrpc_buffer_ref) ----

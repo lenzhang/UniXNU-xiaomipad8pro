@@ -89,7 +89,10 @@ uint32_t pf_memunmap_build(uint8_t req[24], PfWireArg args[1], uint32_t client_i
                            uint64_t len);                                                        /* RMID 11 */
 /* The DSP capability query on the utilities handle (2): sc and the two args (the capacity word in, the attributes
  * array out). attr_buf[0] stays the caller's; the DSP fills attr_buf[1..]. */
-uint32_t pf_getinfo_build(uint8_t lenreq[4], PfWireArg args[2], uint32_t *attr_buf, uint32_t attr_count);
+#define PF_DSP_ATTRIBUTE_COUNT 256u
+/* Attribute 0 describes host domain support. The utilities handle returns attributes 1 through 255. */
+uint32_t pf_getinfo_build(uint8_t lenreq[4], PfWireArg args[2], uint32_t attrs[PF_DSP_ATTRIBUTE_COUNT]);
+uint32_t pf_getinfo_value(const uint32_t attrs[PF_DSP_ATTRIBUTE_COUNT], uint32_t attribute_id);
 
 #ifdef __cplusplus
 }
