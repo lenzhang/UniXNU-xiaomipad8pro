@@ -10,6 +10,7 @@
 #include <os/lock.h>
 #include <os/log.h>
 #include <algorithm>
+#include <iterator>
 #include <array>
 #include <atomic>
 #include <cstdio>
@@ -1285,6 +1286,9 @@ uint64_t Device::flush_batch_locked(std::vector<PendingSubmission>& retired)
             trace_descriptors(*trace, chunk, index, wire.manifest_seq);
         }
     }
+    // A job the kernel accepted but pending could not take is kept here; the
+    // room is made before the submit so keeping it cannot fail.
+    stranded.reserve(stranded.size() + entries.size());
     __asm__ volatile("dmb oshst" ::: "memory");
     for (auto& entry : entries)
         entry.commands->chunks[entry.chunk].submitted = true;
@@ -1292,14 +1296,28 @@ uint64_t Device::flush_batch_locked(std::vector<PendingSubmission>& retired)
     NativeAdrenoAbiSubmitReply result{};
     IOReturn status = kIOReturnSuccess;
     bool accepted = false, issued = false;
+    // The kernel holds the job from here: ownership moves to pending in one
+    // step. A deque insert at its end has no effect when it throws, so a failed
+    // growth moves nothing; the entries are then kept (stranded, quarantined at
+    // teardown) and the queue is lost. The old per-entry push_back left moved-
+    // from entries behind that the catch accepted again as null Commands
+    // (Step 79 review P1).
     const auto accept = [&](uint64_t fence) {
-        for (auto& entry : entries) {
-            entry.fence = fence;
-            pending.push_back(std::move(entry));
-        }
-        entries.clear();
-        unsubmitted.entries = nullptr;
         accepted = true;
+        unsubmitted.entries = nullptr;
+        for (auto& entry : entries)
+            entry.fence = fence;
+        try {
+            pending.insert(pending.end(), std::make_move_iterator(entries.begin()),
+                           std::make_move_iterator(entries.end()));
+            entries.clear();
+        } catch (...) {
+            for (auto& entry : entries)
+                stranded.push_back(std::move(entry));   // reserved below, before the submit
+            entries.clear();
+            lose();
+            throw;
+        }
     };
     try {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(wait_ns);
@@ -1539,7 +1557,7 @@ Device::~Device()
         flush_batch_locked(retired);
     } catch (...) {
     }
-    if (pending.empty())
+    if (pending.empty() && stranded.empty())
         return;
     try {
         while (!pending.empty() && pending.front().fence) {
@@ -1550,7 +1568,7 @@ Device::~Device()
         }
     } catch (...) {
     }
-    if (pending.empty())
+    if (pending.empty() && stranded.empty())
         return;
     // The owner must close/reset the failed client before reclamation. Keep
     // imported owners and mapped storage alive when DMA retirement is unknown.
@@ -1560,6 +1578,9 @@ Device::~Device()
     for (auto& entry : pending)
         quarantine->push_back(std::move(entry));
     pending.clear();
+    for (auto& entry : stranded)
+        quarantine->push_back(std::move(entry));
+    stranded.clear();
 }
 
 } // namespace piano::a830::render::detail
