@@ -27,6 +27,26 @@ rollback files available until the disk boot verifies the profile and resumes th
 [November 26 ESP-only update](results-2026-11-26.md#later-the-same-day-v131y12m-installed) ·
 [Layer procedure](userland.md#74-the-procedure) · [Whole-disk layout](persistent-boot.md#138-the-whole-disk-layout-the-root-on-linux_rootfs-the-owners-data-grown-over-linux_data-2026-11-14)
 
+## Loader step: the loader boot_a and the boot logo ship with the kit (2026-12-19)
+
+From the package step that names it (`tooling/release/loader-kit/register-loader-step.py N`), a kit carries the loader and its
+Apple boot logo for every unit of `--pads`, and nothing turns the logo off. What the owner sees before macOS draws: the ABL
+splash (Mi logo, "Powered by android"; ABL's own, unchanged), then one blank frame (the selector zeroes ABL's splash range, D2),
+then the Apple logo from `EFI/UniXNU/boot-logo.bin` painted by the firmware before its own splash, held through DarwinBoot,
+with the XNU progress meter drawn over it; no debug text on the panel (the probed memory plan and the Gunyah guard go to the
+DEBUG log, serial and mailbox only).
+
+- **Loader per unit**: a signed boot_a of the unit's own key, `tooling/release/loader-kit/build-loader-boot-a.sh` (it refuses
+  an FD that fails `check-fd-patch.py --require-loader`, and a key that is not the AVB key of the boot_a the unit runs).
+- **Logo per unit**: rendered on the tablet from its installed macOS, never in the repo:
+  `tooling/release/loader-kit/boot-logo.py fetch --ssh "ssh UNIT" --out FILE`. Compose carries it forward from the ledger's ESP
+  (a logo ESP over an admissible ESP is admitted), else takes `--boot-logo PAD=FILE`.
+- **Compose**: `--selector-v2 PAD=LOADER.img --selector-key PAD=PUBLIC.pem [--boot-logo PAD=FILE] --firmware-volume FD_DIR`
+  (`patch-run-compose.py` adds them to a package step's `run-compose.sh`). The kit's FD is the loader's, so the FD pair and the
+  Path B check run for the registered loader. The recovery pair is the loader over the predecessor's plain ESP (boots, no logo);
+  the boot_a the unit ran before is recorded as the deeper rollback (`rollback boot-a` of the maintenance session).
+- **Gate**: `tooling/release/loader-kit/verify-loader-kit.py KIT --avbtool avbtool.py --key PAD=PUBLIC.pem`, offline.
+
 ## Historical ESP v3 checklist (2026-11-12, retired 2026-11-14)
 
 **Archive only.** ESP v3 (`esp-daily3-macos.img`, SHA-256
