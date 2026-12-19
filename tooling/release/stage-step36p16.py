@@ -428,9 +428,9 @@ DIRECT_DYLIBS[78] = 'c987e258ad81dc30f32957891013fbab7f4e75aaa97dae76bf9897fef58
 # tip's userland units (rc1/kit-userland.py; sealed only when check-kit-trunk-userland.py passes against the tip).
 # KC: the NPU FastRPC KC built at 246baa7ba (kext inputs identical to the tip; file KC-s36p78-beta1.bin, so KC map
 # 79 -> 78, one-lane mode; K-beta1.macho 1140cdb505f2 reused); over installed Step 3.6.78 (--predecessor-step 78 --step78).
-DIRECT_SOURCE_79 = 'PENDING'
-UNIFIED_EXECUTABLES[79] = {'pure-direct': 'PENDING'}
-DIRECT_DYLIBS[79] = 'PENDING'
+DIRECT_SOURCE_79 = 'aabb30405c6f92dcd2073ed94ed3c1be2acc9849'
+UNIFIED_EXECUTABLES[79] = {'pure-direct': '8f89f88f717425b984088db2580e4b9f12ff437b80667536da27c84ad7ba1d6e'}
+DIRECT_DYLIBS[79] = '69f379b6226c8787c7a7355542060483168dc4147216abae5221bf3ec2e547e6'
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 # From Step 3.6.26 on the stager installs the _modver=1.0 FastRPC userland (--fastrpc-stage) here: the CLI, the
