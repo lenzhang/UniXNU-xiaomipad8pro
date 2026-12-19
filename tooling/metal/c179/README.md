@@ -293,3 +293,26 @@ with the `DirectRenderTests.metallib`, `.air` and `DirectScanoutKernels.air`
 beside it), bundle cases `dm-97-cube-texture-view` and
 `dm-98-vertex-amplification` (`tooling/metal/c179/direct/test-bundle-host.sh`
 in its pure-Direct form), and the vfd `incomplete-primitives` test.
+
+## Texture usage on the Direct device
+
+A Direct texture answers the usage of the descriptor it was made from, except
+that `MTLTextureUsageUnknown` is answered with all four usages (ShaderRead |
+ShaderWrite | RenderTarget | PixelFormatView), which is what the system
+device's texture answers for the same descriptor (measured on an Apple M5 Pro
+on 2026-12-19: a plain, an IOSurface and a Core Animation drawable texture
+alike; an explicit usage is answered as given, a view answers its parent's).
+Core Animation asks for every `CAMetalLayer` drawable of a layer whose
+`framebufferOnly` is NO with `newTextureWithDescriptor:iosurface:plane:` and a
+private descriptor whose usage is Unknown (with `framebufferOnly` YES it writes
+RenderTarget into the descriptor instead). Answering Unknown made Core Image
+refuse each such texture as a render destination: `-[CIRenderDestination
+initWithMTLTexture:commandBuffer:]` reads the texture's depth, type and usage
+and needs ShaderWrite, so Photo Booth logged "texture usage must include
+MTLTextureUsageShaderWrite. The destination is nil." on every preview frame
+(Step 75). `isFramebufferOnly` still answers NO for every Direct texture.
+
+Host check: bundle case `dm-101-drawable-usage`, which compares Direct's usage
+answers and Core Image's destination verdicts with the system device's for the
+same creation calls and renders through the real Core Image into a Direct
+drawable.
