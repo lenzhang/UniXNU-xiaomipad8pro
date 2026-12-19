@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import plistlib
 import shutil
 import struct
 import subprocess
@@ -409,9 +410,9 @@ DIRECT_DYLIBS[76] = 'c987e258ad81dc30f32957891013fbab7f4e75aaa97dae76bf9897fef58
 # userland units (rc1/kit-userland.py; sealed only when check-kit-trunk-userland.py passes against the tip).
 # Reuses Step 3.6.65's audited beta1 KC kit (KC map 77 -> 65, one-lane mode; K-beta1.macho
 # 1140cdb505f2 reused, not rebuilt); pad1 over installed Step 3.6.76 (--predecessor-step 76 --step76).
-DIRECT_SOURCE_77 = 'PENDING'
-UNIFIED_EXECUTABLES[77] = {'pure-direct': 'PENDING'}
-DIRECT_DYLIBS[77] = 'PENDING'
+DIRECT_SOURCE_77 = 'c4479914079270b8617da08ea751f1e1720416fe'
+UNIFIED_EXECUTABLES[77] = {'pure-direct': '82446bde8656a178e95779654c98249fe02f16b0a2c9d87b41a3b0bce181973d'}
+DIRECT_DYLIBS[77] = 'c987e258ad81dc30f32957891013fbab7f4e75aaa97dae76bf9897fef589268c'
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 # From Step 3.6.26 on the stager installs the _modver=1.0 FastRPC userland (--fastrpc-stage) here: the CLI, the
@@ -533,17 +534,45 @@ def bundle_replacement(unit, dests, bundle):
     return {wanted[name]: path.read_bytes() for name, path in members.items()}
 
 
-def rebuild_replacement(unit, dests, build_dir):
-    """{dest: bytes} for the carried rows DESTS of UNIT rebuilt from this tree with the stage.py recipe."""
+def unit_rows(unit, build_dir, option, check=False):
+    """[(file, bytes)] of the ready UNIT of configs/userland.toml as tooling/userland/stage.py stages it (build_all):
+    each file built from this tree, a launchd job in the staged form (its script named directly when the shebang
+    selects the job's interpreter, Disabled for a unit that is off). CHECK also runs stage.py's job checks against
+    the whole manifest, which records each job's label."""
     plan = stage.load_manifest(REPO / 'configs/userland.toml')
     match = [u for u in plan['units'] if u['name'] == unit and not u['planned']]
     if not match:
-        raise SystemExit(f'--rebuild-unit {unit}: not a ready unit of configs/userland.toml')
-    files = match[0]['files']
-    if {f['dest'] for f in files} != set(dests):
-        raise SystemExit(f'--rebuild-unit {unit}: the manifest installs {sorted(f["dest"] for f in files)}, '
+        raise SystemExit(f'{option} {unit}: not a ready unit of configs/userland.toml')
+    built = []
+    for f in match[0]['files']:
+        f['on'] = match[0]['on'] and not f.get('inactive_resource', False)
+        built.append((f, stage.build_file(f, build_dir).read_bytes()))
+    if check:
+        stage.check_jobs(plan, built)
+    scripts = {f['dest']: data.partition(b'\n')[0] for f, data in built
+               if data.startswith(b'#!') and int(f['mode'], 8) & 0o111}
+    rows = []
+    for f, data in built:
+        if f['kind'] != 'file':
+            job = plistlib.loads(data)
+            changed = not stage.plan_unit_pinned(plan, f) and stage.name_script(job, scripts)
+            if not f['on']:
+                job['Disabled'] = True
+                changed = True
+            if changed:
+                data = plistlib.dumps(job, fmt=plistlib.FMT_XML)
+        rows.append((f, data))
+    return rows
+
+
+def rebuild_replacement(unit, dests, build_dir):
+    """{dest: bytes} for the carried rows DESTS of UNIT rebuilt from this tree with the stage.py recipe (a launchd
+    job in the staged form, so a unit whose job is unchanged rebuilds to its carried bytes)."""
+    built = unit_rows(unit, build_dir, '--rebuild-unit')
+    if {f['dest'] for f, _ in built} != set(dests):
+        raise SystemExit(f'--rebuild-unit {unit}: the manifest installs {sorted(f["dest"] for f, _ in built)}, '
                          f'the carried rows are {sorted(dests)}')
-    return {f['dest']: stage.build_file(f, build_dir).read_bytes() for f in files}
+    return {f['dest']: data for f, data in built}
 
 
 def check_replacement(dest, old, new):
@@ -813,10 +842,13 @@ def main():
                         help='Step 3.6.23 on: carry a unit whose sources changed, with the reason recorded')
     parser.add_argument('--drop-unit', action='append', default=[], metavar='UNIT',
                         help=f'Step 3.6.{DROP_STEP} on: leave a carried unit out of the release (its installed files are retired)')
+    parser.add_argument('--add-unit', action='append', default=[], metavar='UNIT',
+                        help='Step 3.6.23 on: stage a ready configs/userland.toml unit that the predecessor does not '
+                             'carry, built from this tree')
     parser.add_argument('--carried-freeze', help='the commit the carried rows were built from '
                         '(default: the predecessor manifest\'s source_freeze)')
     args = parser.parse_args()
-    fresh_options = args.rebuild_unit or args.replace_bundle or args.accept_stale or args.carried_freeze
+    fresh_options = args.rebuild_unit or args.replace_bundle or args.accept_stale or args.carried_freeze or args.add_unit
     if args.step < FRESH_STEP and fresh_options:
         parser.error(f'--rebuild-unit, --replace-bundle, --accept-stale and --carried-freeze start at Step 3.6.{FRESH_STEP}')
     replace_bundles = dict(split_pair(spec, '--replace-bundle') for spec in args.replace_bundle)
@@ -999,6 +1031,7 @@ def main():
     for row in kept:
         by_unit.setdefault(row[0], []).append(row[8])
     replacements, rebuilt = {}, []
+    added_rows, added_units = [], {}
     if args.step >= FRESH_STEP:
         for unit in [*args.rebuild_unit, *replace_bundles, *accepted]:
             if unit not in by_unit:
@@ -1010,6 +1043,16 @@ def main():
         for unit, directory in replace_bundles.items():
             replacements.update({target: (unit, f'bundle {Path(directory).name}', data) for target, data in
                                  bundle_replacement(unit, by_unit[unit], Path(directory).resolve()).items()})
+        for unit in args.add_unit:
+            if unit in by_unit or unit in added_units or unit in STAGER_UNITS or unit in dropped_units:
+                parser.error(f'--add-unit {unit}: the predecessor carries it, the stager owns it, it is dropped or named twice')
+            new_rows = [(dict(unit=f['unit'], kind=f['kind'], on=f['on'], mode=f['mode'], owner=f['owner'],
+                              sha256=stage.sha(data), staged=f.get('staged') or f'files/{f["unit"]}/{f["name"]}',
+                              dest=f['dest'], label=f.get('label', '-')), data)
+                        for f, data in unit_rows(unit, build_dir, '--add-unit', check=True)]
+            added_units[unit] = sorted(row['dest'] for row, _ in new_rows)
+            added_rows += new_rows
+            print(f'added {unit}: {len(new_rows)} new row(s) from this tree: {", ".join(added_units[unit])}')
         freeze = args.carried_freeze or json.loads((args.predecessor / 'manifest.json').read_text())['source_freeze']
         carried_units = set(by_unit) - set(STAGER_OWNED)
         report = freshness(carried_units, unit_sources(REPO / 'configs/userland.toml'),
@@ -1047,7 +1090,7 @@ def main():
         carried.append((dict(unit=unit, kind=kind, on=on == '1', mode=mode, owner=f'{owner}:{group}',
                              sha256=checksum, staged=staged, dest=target, label=label), data))
     assert not replacements, sorted(replacements)
-    items = [*carried, *gpu_rows, *pure_rows, *bench_rows, *fastrpc_stage_rows]
+    items = [*carried, *added_rows, *gpu_rows, *pure_rows, *bench_rows, *fastrpc_stage_rows]
     tree = stage.staging_tree({}, items)
     stage.sync_tree(live / 'staging', tree)
     installed_rows, installed_files = stage.read_staging(live / 'staging')
@@ -1155,6 +1198,7 @@ def main():
                              **({'fastrpc_m197_tools': fastrpc_tools} if fastrpc_tools else {}),
                              **({'dropped_carried': {unit: sorted(dests) for unit, dests in dropped.items()}}
                                 if args.step >= DROP_STEP else {}),
+                             **({'added_units': added_units} if added_units else {}),
                              'untrusted': untrusted, 'untrusted_as_installed': len(untrusted),
                              'trust': {'path': 'kernel.macho.trustcache', 'sha256': stage.sha(trust),
                                        'predecessor_count': len(prior_hashes), 'count': len(installed),
