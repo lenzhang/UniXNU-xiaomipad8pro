@@ -813,18 +813,24 @@ int sysctlGpuBatteryState(struct sysctl_oid *, void *, int, struct sysctl_req *r
 // The GPU-active CPU floor (GpuActiveFloor.h, 2026-12-16): machdep.piano_cpufreq_gpu_floor (read-only) - the state as the CPU
 // thread last decided it, for the pad check (engage/release counters, the reason, the 100 ms means of the load and of the busy).
 uint32_t gGpuFloorOn, gGpuFloorReason, gGpuFloorEngages, gGpuFloorReleases, gGpuFloorAvg, gGpuFloorBusy;
+// the heat gate per cluster (GpuFloorHeatGate): 1 while closed, and its closes so far
+uint32_t gGpuFloorHot[2], gGpuFloorHeatCloses[2];
 int sysctlGpuFloorState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   if (req->newptr) return EPERM;
   const uint32_t on = __atomic_load_n(&gGpuFloorOn, __ATOMIC_ACQUIRE), reason = __atomic_load_n(&gGpuFloorReason, __ATOMIC_ACQUIRE),
                 avg = __atomic_load_n(&gGpuFloorAvg, __ATOMIC_ACQUIRE), busy = __atomic_load_n(&gGpuFloorBusy, __ATOMIC_ACQUIRE);
-  char line[128];
+  char line[192];
   // avg is the load (busy x GPU clock / top clock), the quantity against the 85 % threshold; busy the unscaled mean, appended
   // so that readers of the line up to releases= keep their fields.
   snprintf(line, sizeof line, "state=%s reason=%s avg=%u.%u%% engages=%u releases=%u busy=%u.%u%%", on ? "on" : "off",
            perf::gpuFloorReasonName(reason <= 3 ? perf::GpuFloorReason(reason) : perf::GpuFloorReason::idle), avg / 10, avg % 10,
            __atomic_load_n(&gGpuFloorEngages, __ATOMIC_ACQUIRE), __atomic_load_n(&gGpuFloorReleases, __ATOMIC_ACQUIRE), busy / 10,
            busy % 10);
+  const size_t used = strlen(line);
+  snprintf(line + used, sizeof line - used, " heat=%u,%u heat_closes=%u,%u", __atomic_load_n(&gGpuFloorHot[0], __ATOMIC_ACQUIRE),
+           __atomic_load_n(&gGpuFloorHot[1], __ATOMIC_ACQUIRE), __atomic_load_n(&gGpuFloorHeatCloses[0], __ATOMIC_ACQUIRE),
+           __atomic_load_n(&gGpuFloorHeatCloses[1], __ATOMIC_ACQUIRE));
   return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 int sysctlEnvelopeInt(struct sysctl_oid *oid, void *, int which, struct sysctl_req *req)
@@ -1797,6 +1803,7 @@ class PianoThermal : public IOService {
   perf::PinStats pinStats_[kDomains];
   // The GPU-active CPU floor's hysteresis state.
   perf::GpuActiveFloor gpuFloor_;
+  perf::GpuFloorHeatGate gpuFloorHeat_[kDomains];
   uint32_t clampSeen_ = 9, acFloorSeen_ = 9, lpmCapSeen_ = 9, powerStateSeen_ = 9;
   // the power states (Perf.h PowerState): PianoPower's service, the charger's capability as last read (mW; fresh) and the gate
   IOService *chargeSvc_ = nullptr;
@@ -3587,8 +3594,15 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   Governor &g = governor_[d];
   // the GPU-active floor (GpuActiveFloor.h, 2026-12-16): the pad2 session's sweep levels as a request under every ceiling
   // (Governor::enforce clamps a boost floor to the ceiling, so the thermal limit, the skin steps and the hard caps win)
-  const uint32_t gpuFloorKhz =
-      __atomic_load_n(&gGpuFloorOn, __ATOMIC_ACQUIRE) ? g.khz(g.fastestAtMost(capKhz(kGpuFloorMhz[d]))) : 0;
+  // and closes on the silicon gate (GpuFloorHeatGate: off at gate-end, again below gate-open)
+  const bool gpuFloorCool = gpuFloorHeat_[d].allow(thermal[d].valid, thermal[d].hottestDeci, int32_t(gArgs.gateOpenC) * 10,
+                                                   int32_t(gArgs.gateEndC) * 10);
+  if (d < 2) {
+    __atomic_store_n(&gGpuFloorHot[d], gpuFloorCool ? 0u : 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gGpuFloorHeatCloses[d], gpuFloorHeat_[d].closes(), __ATOMIC_RELEASE);
+  }
+  const uint32_t gpuFloorKhz = __atomic_load_n(&gGpuFloorOn, __ATOMIC_ACQUIRE) && gpuFloorCool
+      ? g.khz(g.fastestAtMost(capKhz(kGpuFloorMhz[d]))) : 0;
   const perf::Skin &boostSkin = envOn ? envelopeSkin_ : skin_;
   g.setHispeedKhz(effectiveHispeedKhz(d, profile == Profile::performance && fullNow));
   // The silicon gate of bursts and boosts (perf-cpu1: a burst from the skin cap straight to 4089.6 MHz on a zone already at

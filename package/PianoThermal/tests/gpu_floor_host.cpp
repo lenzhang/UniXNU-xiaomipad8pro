@@ -36,6 +36,7 @@ namespace {
 int fixtures();
 int traces();
 int desktopTrace();
+int heatGate();
 
 // What the two traces showed, for the PASS line.
 struct TraceSummary {uint64_t thenMin, thenMax, nowMin, nowMax; unsigned sceneTicks, edgeTicks, deskThen, deskNow;};
@@ -445,11 +446,53 @@ size_t tickAt(uint64_t ms) { return ms / kTickMs - 1; }
 
 }  // namespace
 
+namespace {
+// The heat gate (GpuFloorHeatGate, smooth-1220 round 2). Fixtures at piano's defaults (hot 105 C: gate-open 90 C, gate-end
+// 100 C), then pad1's measured Weather run on Step 80 (r2c/default-s.txt: c0's hottest zone and the floor state every 0.5 s;
+// the floor was on in 38 of 50 samples, 33 of them with the zone at or above 100 C).
+int heatGate()
+{
+  constexpr int32_t open = 900, end = 1000;
+  {
+    GpuFloorHeatGate g;
+    CHECK(g.allow(true, 450, open, end));           // a cool cluster: the floor may engage
+    CHECK(g.allow(true, 999, open, end));           // just below gate-end
+    CHECK(!g.allow(true, 1000, open, end));         // gate-end closes it
+    CHECK(!g.allow(true, 950, open, end));          // between the two: stays closed (no flapping at 100 C)
+    CHECK(!g.allow(true, 900, open, end));          // at gate-open: still closed
+    CHECK(g.allow(true, 899, open, end));           // below gate-open: open again
+    CHECK(!g.allow(false, 450, open, end));         // no valid reading counts as hot
+    CHECK(!g.allow(true, 950, open, end));
+    CHECK(g.closes() == 2);
+  }
+  static const int32_t hot[] = {1023,988,988,1023,984,1019,1023,1015,1031,1019,1000,1000,1008,1019,1004,1004,1008,1035,1027,1035,1015,
+                                1023,1038,1031,950,915,903,946,892,896,876,984,1000,1027,938,896,888,872,1019,1031,996,1027,1008,1027,
+                                1015,1038,1042,1031,1019,930};
+  static const uint8_t floorOn[] = {1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,1,1,1,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,0};
+  static_assert(sizeof hot / sizeof hot[0] == sizeof floorOn, "one temperature per floor sample");
+  GpuFloorHeatGate g;
+  unsigned before = 0, after = 0, hotOn = 0;
+  for (size_t i = 0; i < sizeof floorOn; ++i) {
+    const bool cool = g.allow(true, hot[i], open, end);
+    before += floorOn[i];
+    after += floorOn[i] && cool;
+    hotOn += floorOn[i] && hot[i] >= end;
+  }
+  CHECK(before == 38 && hotOn == 33);
+  // The gate closes at the first sample (102.3 C) and opens again only once the zone is below 90 C (index 28: 89.2 C); the floor's
+  // next engagement there (indices 31-33) is the only one it lets through, and it closes on 100.0 C at index 32.
+  CHECK(after == 1);
+  std::printf("heat gate: Weather (pad1 Step 80) floor-on samples %u -> %u, %u of them at or above gate-end\n", before, after, hotOn);
+  return 0;
+}
+}  // namespace
+
 int main()
 {
   int bad = fixtures();
   bad |= traces();
   bad |= desktopTrace();
+  bad |= heatGate();
   if (bad || gFailed) {
     std::printf("FAIL: GPU-active CPU floor: %u failed checks (the FAIL lines above, the first eight)\n", gFailed);
     return 1;

@@ -76,6 +76,32 @@ class GpuActiveFloor {
   uint32_t engages_ = 0, releases_ = 0;
 };
 
+// The floor's heat gate (2026-12-20, smooth-1220 round 2): the floor exists to feed a GPU benchmark from a cool CPU; on pad1 Step 80
+// Weather's animation held the GPU at 85 % busy near 967-1,100 MHz, the floor engaged in 38 of 50 half-second samples and pinned
+// cpu0-5 at 3,532 MHz against a demand of ~650 MHz, with the hottest zones at 101-106 C (the junction limit then dithered the prime
+// cluster between 3,801 and 4,320 MHz). Every other boost of this driver already closes on the silicon gate (gate-open / gate-end,
+// ceiling - 15 / - 5 C), and stock Android has no GPU-busy CPU floor at all. The floor of a cluster now ends when its hottest
+// zone reaches gate-end and may engage again only below gate-open; an invalid reading counts as hot. Portable (host-tested).
+class GpuFloorHeatGate {
+ public:
+  bool allow(bool valid, int32_t hottestDeci, int32_t openDeci, int32_t endDeci)
+  {
+    if (!valid || hottestDeci >= endDeci) {
+      if (!hot_) ++closes_;
+      hot_ = true;
+    } else if (hottestDeci < openDeci) {
+      hot_ = false;
+    }
+    return !hot_;
+  }
+  bool hot() const { return hot_; }
+  uint32_t closes() const { return closes_; }
+
+ private:
+  bool hot_ = false;
+  uint32_t closes_ = 0;
+};
+
 }  // namespace pianothermal::perf
 
 #endif
