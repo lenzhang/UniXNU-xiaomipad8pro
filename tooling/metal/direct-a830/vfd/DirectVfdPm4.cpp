@@ -293,19 +293,6 @@ void check_registers(const VertexState& state)
     }
 }
 
-// The counts that make whole primitives, as Metal validates them.
-bool whole_primitives(PrimitiveType primitive, uint32_t count)
-{
-    switch (primitive) {
-    case PrimitiveType::Point: return count >= 1;
-    case PrimitiveType::Line: return count >= 2 && count % 2 == 0;
-    case PrimitiveType::LineStrip: return count >= 2;
-    case PrimitiveType::Triangle: return count >= 3 && count % 3 == 0;
-    case PrimitiveType::TriangleStrip: return count >= 3;
-    }
-    return false;
-}
-
 // The most a draw can fetch: vertex number + base, instance number + base.
 struct Bounds {
     uint64_t fetch_max = 0;
@@ -372,8 +359,11 @@ Bounds check_draw(const VertexState& state, const Draw& draw, size_t at)
     } else {
         if (!draw.vertex_count)
             refuse_indexed("has no vertices", at);
-        if (!whole_primitives(draw.primitive, draw.vertex_count))
-            refuse_indexed("count is not whole primitives", at);
+        // A count that is not a whole number of primitives is Metal's to draw, not to refuse:
+        // the complete primitives are drawn and the incomplete one dropped (measured on the
+        // system device with API validation: a triangle list of four, a line list of three and
+        // a triangle strip of two complete without error). The PC drops the incomplete
+        // primitive, as it does for Turnip; the fetch bound below keeps the requested count.
         if (!indexed) {
             if (draw.first_index || draw.max_index)
                 refuse_indexed("is not indexed but names index fields", at);

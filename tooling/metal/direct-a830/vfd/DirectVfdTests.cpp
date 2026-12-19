@@ -1124,13 +1124,6 @@ void refusal_test()
          "DST_OFF"},
         {"no instances", [](VertexState& s) { s.draws[0].instance_count = 0; }, "no instances"},
         {"no vertices", [](VertexState& s) { s.draws[0].vertex_count = 0; }, "no vertices"},
-        {"triangle of four", [](VertexState& s) { s.draws[0].vertex_count = 4; }, "whole primitives"},
-        {"line of three",
-         [](VertexState& s) { s.draws[0].primitive = PrimitiveType::Line; s.draws[0].vertex_count = 3; },
-         "whole primitives"},
-        {"strip of two",
-         [](VertexState& s) { s.draws[0].primitive = PrimitiveType::TriangleStrip; s.draws[0].vertex_count = 2; },
-         "whole primitives"},
         {"unknown primitive", [](VertexState& s) { s.draws[0].primitive = PrimitiveType(7); },
          "primitive is not"},
         {"unknown index type", [](VertexState& s) { s.draws[0].index_type = IndexType(3); },
@@ -1229,6 +1222,59 @@ void refusal_test()
         if (error.find("state refused") == std::string::npos ||
             error.find(case_.phrase) == std::string::npos)
             throw std::runtime_error(std::string(case_.name) + ": validator said \"" + error + "\"");
+    }
+}
+
+// A draw whose count is not a whole number of primitives is a draw (Maps 3D on Step 74:
+// `command_buffer_failed op=renderDraw ... count is not whole primitives (draw 0)` on
+// DaVinci::elevatedFillNoWidthClip). Metal draws the complete primitives and drops the
+// incomplete one: measured on the system device with API validation enabled, where a triangle
+// list of four, a line list of three and a triangle strip of two all complete without an
+// error and draw exactly their whole primitives. The stream carries the requested count.
+void incomplete_primitives_test()
+{
+    struct Case { PrimitiveType primitive; uint32_t count; uint32_t whole; };
+    const Case cases[] = {
+        {PrimitiveType::Triangle, 4, 1},      {PrimitiveType::Triangle, 7, 2},
+        {PrimitiveType::Triangle, 1, 0},      {PrimitiveType::Triangle, 2, 0},
+        {PrimitiveType::Line, 3, 1},          {PrimitiveType::Line, 1, 0},
+        {PrimitiveType::TriangleStrip, 2, 0}, {PrimitiveType::TriangleStrip, 5, 3},
+        {PrimitiveType::LineStrip, 1, 0},     {PrimitiveType::LineStrip, 4, 3},
+        {PrimitiveType::Point, 1, 1},
+    };
+    for (const Case& case_ : cases) {
+        (void)case_.whole;
+        {
+            VertexState state = triangle_state();
+            Draw draw = triangle(case_.count, 2);
+            draw.primitive = case_.primitive;
+            state.draws = {draw};
+            const VfdStream stream = decoded(checked_encode(state));
+            REQUIRE(stream.draws.size() == 1);
+            same(stream.draws[0].count, case_.count, "a non-multiple vertex count reaches the draw");
+            same(stream.draws[0].instances, 2u, "instances of a non-multiple draw");
+        }
+        {
+            // The same through an index buffer: 16-bit indices of the same count.
+            VertexState state = triangle_state();
+            state.index_buffer = {0x2000, 2 * case_.count};
+            Draw draw = triangle(case_.count, 1);
+            draw.primitive = case_.primitive;
+            draw.index_type = IndexType::UInt16;
+            draw.max_index = 5;
+            state.draws = {draw};
+            const VfdStream stream = decoded(checked_encode(state));
+            REQUIRE(stream.draws.size() == 1 && stream.draws[0].indexed);
+            same(stream.draws[0].count, case_.count, "a non-multiple index count reaches the draw");
+        }
+    }
+    // Nothing to draw is still nothing to encode: the empty draws are refused by name.
+    for (const PrimitiveType primitive : {PrimitiveType::Triangle, PrimitiveType::Line,
+                                          PrimitiveType::TriangleStrip}) {
+        VertexState state = triangle_state();
+        state.draws[0].primitive = primitive;
+        state.draws[0].vertex_count = 0;
+        REQUIRE(refusal([&] { encode_vfd_stream(state); }).find("no vertices") != std::string::npos);
     }
 }
 
@@ -1854,6 +1900,7 @@ const struct {
     {"indirect", indirect_test},
     {"simulator-fault", simulator_fault_test},
     {"refusal", refusal_test},
+    {"incomplete-primitives", incomplete_primitives_test},
     {"mutation", mutation_test},
     {"fuzz", fuzz_test},
 };
