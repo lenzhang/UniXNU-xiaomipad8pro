@@ -8,10 +8,11 @@ https://github.com/lenzhang/UniXNU-xiaomipad8pro (local checkout name UniXNU-pia
 device repository.
 
 > [!WARNING]
-> **v0.2.0-dp2 developer preview (source only).** Experimental, not for daily use, not for non-developers. Installing needs an
-> unlocked bootloader (which wipes the tablet) and a disk install can lose data; installing to the disk of a unit other than the
-> developers' two reference units is **not supported yet**. Read the [install guide](docs/INSTALL.en.md) and the disclaimer at
-> the end of this page first.
+> **Step 3.6.79 developer-preview candidate (source only; public version and tag to be assigned).** Experimental, not for daily
+> use, not for non-developers. Installing needs an unlocked bootloader (which wipes the tablet) and a disk install can lose data;
+> installing to the disk of a unit other than the developers' two reference units is **not supported yet**. Final two-unit
+> acceptance and enforcement of per-unit identity are still open. Read the [install guide](docs/INSTALL.en.md), the
+> [December 20 results](docs/results-20261220.md), and the disclaimer at the end of this page first.
 
 <p align="center">
   <img src="docs/media/r5u6-02-about.jpg" width="49%" alt="About This Mac">
@@ -72,32 +73,41 @@ Taken on unit 2 with `w49-r5u6`, 2026-12-06, unless noted. The GIFs are captured
 
 ## Support status
 
-✅ only for what passed on the tablet (the note names unit and build); 🟡 partial; ❌ failed or never run on the tablet. Reference
-build `w49-r5u9d` (installed on both units). Per-check results and dates: [docs/STATUS.md](docs/STATUS.md) (up to `w49-r5u6`); later
-changes are in the [release notes](docs/release-notes/v0.2.0-dp2.en.md).
+✅ only for what passed on the tablet (the note names unit and build); 🟡 partial; ❌ failed or never run on the tablet. The current
+candidate is **Step 3.6.79** (content commit `aabb30405`; later commits add packaging tools only), and two-unit installed
+acceptance is still in progress. New results from 2026-12-19/20 come first below. A feature with no newer row keeps its old
+measurement date: **it was not re-tested on Step 3.6.79**. Historical per-feature results: [docs/STATUS.md](docs/STATUS.md);
+this round's evidence and host-test counts: [December 20 results](docs/results-20261220.md); the public release-notes draft:
+[English](docs/release-notes/draft-step-3.6.79-20261220.en.md) / [中文](docs/release-notes/draft-step-3.6.79-20261220.md).
 
 | Status | Feature | Notes |
 |---|---|---|
 | ✅ | Boot from disk | the release kernel collection: 5 of 7 boots clean on both units (2026-12-06); now and then a boot freezes early and returns to fastboot by itself — reboot from fastboot or hold the power button (3 in about 50 boots on 12-06) |
 | ✅ | Boot selector / no-cover boot | the selector on `boot_a` picks the OS at power-on; boots without the cover (2026-12-01) |
+| ✅ | Boot presentation | a centred Apple logo generated on the device, a progress bar below it, and no debug text (unit 1 RAM-boot video, 12-19; the Step 79 installed cold-boot check is in progress) |
+| ✅ | Desktop and Apps grid | the desktop stays clean after opening many apps; the Apps grid and icons work (12-19/20). Continuous grid composition runs hot; the Step 79 batching fix is **being verified** |
 | ✅ | Display and refresh | 120/60 Hz dynamic, 101.5 Hz and p50 8.3 ms after a reboot (unit 1, 12-06); TestUFO in Chrome at 120 fps (12-06); the GPU used to latch at 160 MHz after hours, the fix is in this release, soak pending |
 | ✅ | Brightness (manual) | set value and panel reading agree (unit 1, 12-06) |
 | ❌ | Automatic brightness | no ambient-light reading (unit 1, 12-06); no high-brightness mode |
 | ✅ | Touch screen | dead touch fixed (the driver slowed its reads while the controller was still scanning): the owner's 19 taps on unit 1 all registered (12-06); gestures not re-run on this build |
 | ✅ | Keyboard cover and trackpad | typing and the brightness keys work (unit 1, 12-06); trackpad verified 2026-11-26 |
-| ✅ | On-screen keyboard | appears without a keyboard, minimizes, cannot be closed without a keyboard (back within 1 s); hides 0.44 s after a Bluetooth keyboard connects, reappears 0.36 s after it disconnects (unit 1, 12-06); also at the login window after boot (unit 1, two cold boots, 12-06); a 64 pt draggable dot inside the visible frame, off the Dock (unit 2, 12-06) |
+| ✅ | On-screen keyboard | appears without a keyboard, minimizes, cannot be closed without a keyboard (back within 1 s); hides 0.44 s after a Bluetooth keyboard connects, reappears 0.36 s after it disconnects (unit 1, 12-06); also at the login window after boot (unit 1, two cold boots, 12-06); a 64 pt draggable dot inside the visible frame, off the Dock (unit 2, 12-06). **Dragging over the bare desktop is only 17-22 fps** (unit 1, Step 78, 12-19) |
 | ✅ | Wi-Fi | rejoin 11.5 s after off/on (unit 1), works after wake (unit 2, 12-06); per-unit MAC; 20 MHz on VHT routers, power save off, WPA3 not enabled |
 | ✅ | Bluetooth | SSP pairing, Bluetooth keyboard and mouse work (both units, 12-06); Bluetooth headphones not re-tested on this release; after sleep, pairing a **new** device can fail — reboot first |
 | ✅ | Speakers and volume keys | test tone ~50 dB above the floor; the volume keys change the loudness (both units, microphone-measured, 12-06); speaker protection on for unit 2 (12-06) |
 | ✅ | Built-in microphone | two test tones 21.6 / 15.4 dB over the silent take (unit 2) and 26.2 / 12.4 dB (unit 1) (12-06) |
-| 🟡 | Cameras | Photo Booth works, hardware pixel path 1080p30 (installed system, 11-29; not re-checked on this release); FaceTime and rear-camera daylight focus not verified |
-| ✅ | Hardware video decode | 4K60 AVC/HEVC Main10 at 59.99 fps (unit 2, 12-05); AVC with 0 errors and VTDecoder at 0 % CPU (unit 1, 12-06); some 4K60 AVC film sources still fall back to software; Chrome decodes 4K VP9/AV1 in software |
+| 🟡 | Cameras | Magnifier, Photo Booth and FaceTime find the built-in cameras (12-19/20); Photo Booth's live preview was verified earlier. Picture quality, rear-camera daylight focus and a complete call were not re-checked on this candidate |
+| 🟡 | Hardware video decode | QuickTime's black video is fixed and shows a picture (12-19/20); 4K60 AVC/HEVC Main10 at 59.99 fps (unit 2, 12-05). **Safari VP9/AV1 hardware decode fails after some uptime**; the chunked-allocation fix waits for the next kernel collection. Chrome previously decoded 4K VP9/AV1 in software |
 | ✅ | Metal (Adreno 830) | verified on the installed system; heavy 3D is slow |
 | ✅ | Chrome / Safari GPU acceleration | Chrome back on the GPU with the system driver (unit 2, 12-05); Safari WebGPU 37-48 fps (round 2) |
 | ✅ | Electron apps on the GPU | VS Code, Chrome, Edge, Discord, Kimi Code, Antigravity: GPU process up in 11 of 12 launches, 0 crashes (unit 2, 12-06); some apps still recompile shaders on the 2nd launch |
 | ✅ | Vulkan games | SuperTuxKart races in full 3D (unit 2, 12-06) |
 | ❌ | Firefox | the window stays blank, no crash (unit 2, 12-06); use Safari or Chrome |
-| ❌ | Windowed OpenGL apps | crash at their first buffer swap (unit 2, 12-06) |
+| ✅ | Windowed OpenGL | Chess shows its board and 32 pieces, and the glwin test app ran 412 frames in 14 s (unit 1 targeted proof, 12-19; packaged Step 79 re-check in progress); the GL renderer name still reads `(null)` |
+| 🟡 | Blender | starts without the old in-process shader-compiler crash (12-19); **its 3D viewport is still black**, and the remaining refusal fixes are not in Step 79 |
+| 🟡 | Weather | starts; particles are not drawn yet and that fix is pending. Step 78 reduced Weather's CPU, but the app and desktop composition still run hot; the Step 79 improvement is **being verified** |
+| 🟡 | Maps | renders the map; its camera drifts on fast zoom (12-19). The visibility-stream growth fix is in Step 79, with a full interaction re-check pending |
+| ❌ | Music (FairPlay) | does not work |
 | 🟡 | OpenCL | simple kernels are correct; kernels with non-constant intrinsic immediates fail to build (unit 2, 12-06) |
 | ✅ | Charging (5 V) and battery level | verified on the installed system; charges to full (the 80 % hold is retired) |
 | 🟡 | Fast charging (USB-PD 9 V) | a direct PD charger negotiates 9 V (unit 2, Apple 140 W, 12-06); charging stuck at ~0.2 A after a renegotiation is fixed (host replay; tablet re-check pending); the charge pump is off by default; a computer USB port gives limited power |
@@ -105,7 +115,12 @@ changes are in the [release notes](docs/release-notes/v0.2.0-dp2.en.md).
 | ✅ | Auto-rotate | owner hands-on on the installed system (2026-11-30) |
 | ❌ | IR remote transmit | refused safely (unit 2, 12-06); reception unconfirmed |
 | ❌ | USB host / OTG | the port is powered, but USB keyboards, mice and hubs fail to enumerate (unit 1, 12-06); in progress, ships later as a patch |
-| ❌ | External display, stylus, fingerprint, NPU | not supported in this release |
+| ❌ | External display, stylus, fingerprint | not supported in this release |
+| 🟡 | NPU / Hexagon low-level calls | unit 2 RAM proof: `rpcmem_alloc2`, FastRPC mapping, `dspqueue` create/export/write/close and 2.5 MB inline work (12-19); **not connected to Core ML**. Approximately 10 MB inline and queue re-creation after killing a client still fail |
+
+> **TODO (lead, fill in these two Step 79 measurements before release):** render-server jobs/s with the Apps grid open for
+> 60 s = `<APPS_GRID_JOBS_S>`; Weather process CPU with Weather open for 60 s = `<WEATHER_CPU_PERCENT>`. Until then keep
+> “being verified”; do not claim a measured temperature improvement.
 
 ## Install
 
@@ -114,10 +129,18 @@ what never does), install (a read-only RAM-boot preview first), upgrade, recover
 
 1. Install the companion Ubuntu port first ([xiaomipad-8pro-mainline](https://github.com/yzddmr6/xiaomipad-8pro-mainline)): it
    unlocks, backs up, partitions and collects your unit's own data.
-2. Build on an Apple-silicon Mac (macOS 27.2 + Xcode 27.2): `bash tooling/repro/check-host.sh`, then
+2. Identify the unit read-only and generate its own Mac identity **before building**: `python3
+   tooling/identity/gen-unit-identity.py ~/.config/piano/SERIAL/mac-identity.toml`. The file is written once, mode 0600,
+   never printed and never committed.
+3. Build on an Apple-silicon Mac (macOS 27.2 + Xcode 27.2): `bash tooling/repro/check-host.sh`, then
    `bash tooling/repro/fetch-and-build.sh --dry-run`.
-3. RAM-boot with `fastboot boot` (nothing written).
-4. Disk install: reference units only in this release.
+4. RAM-boot with `fastboot boot` (nothing written).
+5. Disk install: reference units only in this release.
+
+**Identity gap (release blocker):** the current builder does not refuse a missing identity file; it falls back to the legacy
+shared serial. `IOPlatformUUID` also needs a separate per-unit `UNIQUE_CHIP_ID` decision. For now, manually create the file
+first and check that the build passes it; automatic per-unit identity is **not** complete. See
+[identity.md, section 10](docs/identity.md#10-the-per-unit-mac-identity-file-2026-12-13).
 
 **Not possible yet:** a complete build still needs four inputs that are not public; units other than the reference units cannot
 be written; no Linux build host. Details: INSTALL.en.md, "Not yet in place". Nothing from Apple and no vendor firmware is in this
@@ -163,7 +186,7 @@ from the tag (see [docs/build-identities.en.md](docs/build-identities.en.md)).
   services: [docs/FAQ.md](docs/FAQ.md).
 - **Can it damage the tablet? Can I go back to Android?** The project never writes firmware, calibration or any `_b` partition;
   you can go back to Android at any time with your own Android boot set (INSTALL.en.md, "Recover").
-- More: [docs/FAQ.md](docs/FAQ.md), [docs/known-issues.md](docs/known-issues.md), [release notes](docs/release-notes/v0.2.0-dp2.en.md).
+- More: [docs/FAQ.md](docs/FAQ.md), [docs/known-issues.md](docs/known-issues.md), [release-notes draft](docs/release-notes/draft-step-3.6.79-20261220.en.md).
 
 ## How it works
 

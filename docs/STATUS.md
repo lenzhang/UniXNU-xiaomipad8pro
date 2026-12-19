@@ -1,8 +1,8 @@
 English | [简体中文](STATUS.zh-CN.md)
 
-# Support status (rows up to 2026-12-01; reference build `w49-r5u6`, 2026-12-06)
+# Support status (Step 3.6.79 candidate, updated 2026-12-20)
 
-One row per feature. Every status comes from a run on the tablet; host tests, analyses and "built, not run" work do not count.
+One row per feature. A current status comes from a tablet run; host tests, analyses and "built, not run" work do not count.
 
 - **Works (installed)**: verified on the system installed on the tablet's disk, booted from disk.
 - **RAM only**: verified on a `fastboot boot` RAM image, not yet on the installed system.
@@ -10,7 +10,38 @@ One row per feature. Every status comes from a run on the tablet; host tests, an
 - **Not yet**: not working, or never run on the tablet.
 - **Built, tablet verification pending**: merged and host-tested, never run on the tablet.
 
-## Reference build of v0.2.0-dp2: `w49-r5u6` (2026-12-06)
+## Current candidate: Step 3.6.79 (2026-12-19/20 evidence)
+
+Content commit `aabb30405`; the following tooling-only commit is `6b999047d`. The lead's two-unit installed acceptance is still
+in progress, so this table is **not a final release PASS**. “Targeted proof” means the feature was measured on a tablet before
+or while its Step 79 package was being prepared; it does not prove the whole candidate. Full evidence and host counts:
+[December 20 results](results-20261220.md).
+
+| Feature | Current status | Latest tablet evidence | Remaining limitation |
+| --- | --- | --- | --- |
+| Disk boot and persistent install | 🟡 Previously works; Step 79 acceptance in progress | daily disk boots through Step 78; Step 79 installation began 12-20 | no final two-unit Step 79 visual/stability/recovery verdict yet |
+| Boot presentation | ✅ RAM only | unit 1, 12-19: on-device Apple logo, progress bar, no debug text | installed cold-boot carry-through on both units not final |
+| QuickTime video | ✅ Picture visible | black-video fix measured 12-19/20 | older decoder-session arena cap is not declared fixed |
+| Built-in cameras | 🟡 Partial | Magnifier, Photo Booth and FaceTime find the cameras, 12-19/20 | picture quality, rear daylight focus and a complete call not re-checked |
+| Desktop after many apps | ✅ Targeted proof | clean desktop and working Apps grid/icons, 12-19/20 | final after-tour Step 79 visual gate pending |
+| Windowed OpenGL | ✅ Targeted proof | unit 1, 12-19: Chess board + 32 pieces; glwin 412 frames/14 s | renderer name is `(null)`; packaged Step 79 re-check pending |
+| Blender | 🟡 Partial | starts after out-of-process compiler fix, 12-19 | 3D viewport remains black; remaining refusal fixes are post-79 |
+| Apps grid / Weather heat | 🟡 Fix being verified | Step 78: grid-only ~546 render-server jobs/s; Weather 117 % -> 66.8 % CPU in one A/B | Step 79 batching/pool effect and temperature improvement unmeasured |
+| Weather particles | ❌ Not yet | particles are not drawn, 12-19 | particle index-buffer fix is post-79 |
+| Safari VP9/AV1 hardware decode | 🟡 Fails after uptime | fresh launch can work; after some uptime VP9 falls back and AV1 errors, 12-19/20 | chunked arena allocation fix is planned for the next kernel collection |
+| On-screen keyboard drag | 🟡 Partial | unit 1 Step 78, 12-19: 75-85 fps over Safari, 58-63 fps window drag | **17-22 fps over the bare desktop**; cause open |
+| Maps | 🟡 Partial | land renders; fast-zoom camera drift measured 12-19 | Step 79 visibility-stream growth needs full interaction re-check |
+| Music (FairPlay) | ❌ Not yet | owner-supplied current release fact, 12-20 | FairPlay playback does not work |
+| NPU / Hexagon low-level calls | 🟡 RAM only | unit 2, 12-19: rpcmem, FastRPC map, dspqueue operations and 2.5 MB inline pass | no Core ML backend; ~10 MB inline and post-kill queue re-creation fail |
+| Per-unit Mac identity | ❌ Release blocker | generator and ADT/NVRAM plumbing host-tested | generation is manual; omission silently keeps legacy shared serial; per-unit IOPlatformUUID unresolved |
+
+> **TODO (lead, two Step 79 numbers required before release):** Apps-grid render-server jobs/s over 60 s =
+> `<APPS_GRID_JOBS_S>`; Weather process CPU over 60 s = `<WEATHER_CPU_PERCENT>`. Keep heat “being verified” until both are filled.
+
+Every older row below is a **historical baseline, not a Step 79 re-test**. Unless the current table above gives a newer result,
+the older feature is **NOT-RECHECKED on Step 79**. Older build names and dates are retained deliberately.
+
+## Historical reference build of v0.2.0-dp2: `w49-r5u6` (2026-12-06)
 
 Both reference units (unit 1: 16 GB/512 GB, unit 2: 24 GB/1 TB) run `w49-r5u6`, built from one source tree. It is the
 round-5 kernel collection plus the GPU temperature-sensor fault fix, the microphone boot argument and a new userland (Metal driver
@@ -33,7 +64,7 @@ row, the 2026-12-06 result is newer. `r5u3`/`r5u5` share `w49-r5u6`'s kernel col
 | Chrome WebGL2 / WebGPU; Safari WebGPU | ✅ 47-49 fps / ~79 fps; ~37 fps; 0 GPU crashes | unit 2, `r5u5` |
 | 15-minute everyday-use watch | ✅ no flicker or garbled frames, 0 GPU recoveries | unit 2, `r5u5` |
 | Firefox 161 | ❌ FAIL (window stays blank, no crash) | unit 2, `r5u5` |
-| Windowed OpenGL app | ❌ FAIL (`SIGBUS` at the first swap on the installed path) | unit 2, `r5u5` |
+| Windowed OpenGL app | ↗️ SUPERSEDED: works in the 12-19 targeted proof; see the current table | unit 2 `r5u5` had the old first-swap `SIGBUS` on 12-06 |
 | OpenCL | 🟡 simple kernels PASS; non-constant intrinsic immediates fail (CL -48) | unit 2, `r5u5` |
 | `pmset sleepnow` stays asleep | ❌ FAIL (wakes after ~2 s) | unit 2, `r5u3` |
 | IR transmit | ❌ FAIL (refused safely) | unit 2, `r5u3` |
@@ -113,7 +144,7 @@ RAM (`v131y12u-b3-rot1`, 104 PASS / 0 FAIL), and RAM16G GPU tier passed mode 1 &
 | Video playback (QuickTime) | ✅ Works (installed) | installed v13.1u/v13.1x, 2026-11-21 · installed v13.1y12u & RAM v131y12u-daily1, 2026-11-27 | AVC High and HEVC Main10 decoded in hardware; about 100 s each with 0 transient or dark frames on the webcam. The VideoToolbox pending-cancel fix (`a426ce70`) is now carried on installed **v13.1y12u** after passing `video-v6 --qualify` 13/13 (`V6_TOOL_EXIT=0`, 4/4 terminal `Demt`, `encs=0`) across consecutive RAM runs including `v131y12u-daily1`. [Combined RAM qual](results-2026-11-27.md#v131y12u-daily1-2026-11-27) |
 | Energy modes | 🟡 Partial | v13.1y12l, 2026-11-26 | Low Power, Automatic and High Power (the daily setting) set with `pmset` reach the power and thermal policy. The picker in System Settings is not verified by hand. |
 | Login window idle CPU | ✅ Works (installed) | v13.1y12l, 2026-11-26 | Fixed: an audio daemon looped at the login window (about 1.3 cores); it is now held until the login. |
-| App launches | ✅ Works (installed) | v13.1y12l, 2026-11-26 · app suite on the installed line, 2026-12-01 | Calculator, TextEdit and Notes open their first window in under 2.5 s. On 2026-12-01 a cold-launch suite of built-in apps (Notes, Maps, Photos, the App Store and more) and Chrome/Edge passed on the installed system. Not working (known issues, 2026-11-30): VLC (no OpenGL/CGL), Blender (Metal SIGSEGV), Telegram and Zoom (refused metallibs), IINA (stalls); Chromium-family helpers crash on the 4 KiB kernel pages. [Known issues](known-issues.md) |
+| App launches | ↗️ Historical row; current app results above | v13.1y12l, 2026-11-26 · app suite on the installed line, 2026-12-01 | Calculator, TextEdit and Notes opened quickly in the old run. Newer targeted results: Apps grid/icons work, Chess renders, and Blender starts with a black viewport. VLC, Telegram, Zoom and IINA were not re-checked on Step 79. [Known issues](known-issues.md) |
 | USB debug (console, root shell, ssh) | ✅ Works (installed) | installed v13.1y12q and RAM v131y12t-qual1, 2026-11-27; installed v13.1y12q, 2026-11-26 | USB-C debug console, root shell and SSH over the cable work. Patch 0076 lets the shell read boot arguments past the legacy 1024-byte cut. TX flow control is on by default since v13.1y12q and was active on the November 27 disk check. The November 27 RAM matrix passed 66/66 exact transfers with zero driver drops. |
 | OS switcher (Android / macOS) | 🟡 Partial (slot A deployed, macOS disk boot verified) | installed `v13.1y12u`, 2026-11-27 | `OWNER-1038` deployed Magisk `init_boot_a` (`dce4a752…`), Android `vendor_boot_a` (`99ef425b…`) and locally AVB-signed selector `boot_a` (`ef51f723…`) on slot A. SHA-256 verified both the pre-write backups and whole-partition read-backs. A cold disk boot (`fastboot reboot`, zero `fastboot boot` for this check) went directly into installed `v13.1y12u` (SSH in 13 s, 120 Hz, Night Shift and DPU M2 active, Data resumed with Disk M5 write-back). Unlocked ABL was reachable, slot A was marked successful, and rollback is ready. Interactive switching to Android and `piano-bootflag-write=1` remain untested. Boot-flag writes default to off. [Switcher install](results-2026-11-27.md#os-switcher-three-partition-install-and-cold-disk-boot-owner-1038) |
 | USB host / OTG (B7) | 🟡 RAM-only Phase-U Arm 1 CLOSED | RAM `v131y12u-usb-phaseu2`, 2026-11-27 | `v131y12u-usb-phaseu2` (`9ce65286`, 127 PASS / 0 FAIL) closed both Phase-U Arm 1 findings: unbroken ≤220 B `real loan armed` line (`IOLog` wrapping) and **0** transient `fresh 0` UCSI dips across 33 consecutive snapshots (`PIANO_USBC_NOTIFY_GRACE_MS=1000`, `ChargePolicy` fail-closed untouched), alongside 427-slot `PianoXhciHost`, sole shared SMMU S1 READY, unbroken `pianousb-shell`, `OwnBusGuard=1`, 80/75% + CP OFF, 0 host transitions/nubs/SMMU faults, and `PianoTouch` + `PianoBluetooth` coexistence. Phase-U U3 diagnostic loan & recovery is in qualification; VBUS under load and UFP peripheral enumeration remain **`needs-owner-attended`**. [Phase-U results](results-2026-11-27.md#b7-usb-c-host-phase-u-arm-1-fix-verification-v131y12u-usb-phaseu2) |
@@ -123,7 +154,7 @@ RAM (`v131y12u-b3-rot1`, 104 PASS / 0 FAIL), and RAM16G GPU tier passed mode 1 &
 | IR blaster, stylus, torch | 🟡 IR receive driver ✅ ready (reception unconfirmed); IR transmit ❌ not fixed on the installed candidate either; torch host-verified; stylus ❌ | IR RAM run, 2026-12-01 13:47 · installed c17.3 candidate survey, 2026-12-01 17:0x · torch host 400 mA configured, 2026-11-27 | IR **receive**: the driver comes up clean on the installed line (`ready: GENI SE15 at 1920000 Hz`), but no actual reception has been captured on hardware yet. IR **transmit still does nothing on the installed c17.3 candidate** (surveyed 2026-12-01 17:0x): SE15's FIFO interface is firmware-disabled (`IF_DISABLE=1`), so the refusal guard rejects sends instead of hanging the machine; the transmit path that would actually work (GPI DMA) has not landed. Torch: 200 mA per channel (400 mA total) configured with temperature guards, host-verified; an attended lit test is pending. Stylus remains unsupported. [December 1 IR run](results-2026-12-01.md) · [Torch checklist](drivers/torch.md#attended-t4-ram-qualification-checklist) |
 | Memory (16 GB) | 🟡 Partial (GPU tier mode 1/2 + HEVC mixed arena RAM PASS) | installed v13.1y12v · RAM `ram16g-hevc1`, `tier4`, `tier4-m2`, 2026-11-26–27 | Installed daily **v13.1y12v** uses 13 GiB (13310 MiB). On RAM, both `piano-gpu-tier=1` (`tier4`, 130/0) and `piano-gpu-tier=2` (`tier4-m2`, **132 PASS / 0 FAIL**) passed with 870 MiB `region1`, `piano-tier-workload` `0→126→0 MiB`, `video-v6 --qualify` 13/13, Metal Image 30/30, `PianoGpuBench` 60 fps, Safari WebGPU + H.264 1080p, and 322-slab EFI audit (`0` MiB firmware released); `ram16g-hevc1` passed 24/24 golden 4K Main10 frames on the 684 MiB mixed `region0`/XNU arena. Under **`OWNER-1355`**, Round 2 (`v13.1y12w`) combines `0077 + 0076-opt`, GPU tier `region1`, and video `region0` for combined RAM + `>=960 s` soak qualification. [RAM16G mode 2](results-2026-11-27.md#ram16g-private-gpu-tier-mode-2-qualification-v131y12u-ram16g-tier4-m2) · [Extra-RAM GPU tier](drivers/ram-extra.md) |
 | Internal storage (UFS) | ✅ Works (installed) | installed v13.1y12u, 2026-11-27; scratch-window A/B & power-cut tests, 2026-11-26–27 | Installed **v13.1y12u** runs **M4 concurrent mode** (`mode=concurrent depth=8`) **plus Disk M5 write-back** (`data-store-write-back=1`, `OWNER-0748`, after a fresh SHA-256 read-back verified owner Data backup): live disk boot logged `write_back=1`, `fua=0`, `cached=31,298` (`~27.9 µs` mean write), `flushes=1,311`, `errors=0`, and survived a clean reboot (`cached=3,966`, `flushes=137`, `errors=0`). Earlier A/B measured 4.9×–5.6× random-read IOPS (M4), 1.71×–4.12× write throughput and 42%–58% lower sync p50 (M5-wb), and 32/32 power-cut durability. `data-store-queue=0` stays off (unsuitable). [Installed v13.1y12u](results-2026-11-27.md#installed-v131y12u-esp-only-update-and-reboot-check) · [Scratch-window results](results-2026-11-27.md#disk-m5-scratch-window-ab) |
-| Fingerprint, NPU | ❌ Deferred | host tests only, 2026-11-30/12-01 | No Secure Enclave (no Touch ID); no Core ML backend on this SoC. The NPU/CDSP lane is host-tested only and is excluded from the c17 release (a kernel-collection packing regression blocks it). |
+| Fingerprint, NPU | ↗️ Historical row; see the current NPU table | fingerprint remains unsupported; NPU low-level calls passed a unit-2 RAM proof on 12-19 | No Secure Enclave / Touch ID. The current NPU limitations are no Core ML backend, failed ~10 MB inline allocation and failed queue re-creation after a client kill. |
 
 ## Known gaps
 
@@ -141,10 +172,11 @@ The complete open-problem list, each entry with its newest evidence date, lives 
   USB-PD — 2026-12-01.
 - Idle drain: ~1,100 wake-ups/s — 2026-12-01. Boot clock starts ~12 days early and Apple account services can
   busy-spin after it — diagnosed read-only 2026-11-30.
-- IR transmit does nothing (fix in the uninstalled RC); BT audio channel mix and HFP mic level; VLC / Blender /
-  Telegram / Zoom / IINA; Chromium helper crashes on 4 KiB pages.
+- Historical app failures: IR transmit, BT audio channel mix and HFP mic level; VLC / Telegram / Zoom / IINA are
+  NOT-RECHECKED on Step 79. Blender now starts but has a black viewport; see the current table.
 - USB host / OTG (B7) VBUS under load and UFP peripheral enumeration remain `needs-owner-attended`.
-- External display, stylus, VP9/AV1 decode, 10-bit encode, NPU/CDSP: untested or excluded from this release.
+- External display, stylus and 10-bit encode remain unverified or unsupported. Safari VP9/AV1 and NPU/CDSP have newer
+  results in the current table.
 - **Install on other units is not supported yet** (write tooling pinned to the reference unit); the c17.3 RC has
   never booted on real hardware. [Quick start](quick-start.md).
 

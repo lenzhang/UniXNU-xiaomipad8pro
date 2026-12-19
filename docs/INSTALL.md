@@ -144,7 +144,14 @@ python3 -I tooling/repro/boot-dtb.py "$PIANO_V110/release/boot/boot-ram-maintena
 
 （SKILL §2.2-2.3。KDK 头文件与 `ld-classic` 见 [ci.md](ci.md)「Phase 3 standalone kernel build」。）
 
-### 3. 构建（只在 Mac 上，不接触平板）
+### 3. 逐机身份，然后构建（只在 Mac 上，不接触平板）
+
+0. 只读识别本机，并在第一次构建镜像**之前**生成它自己的身份：
+   `python3 tooling/repro/detect-unit.py --getprop getprop.txt --meminfo meminfo.txt` 写出 `out/profiles/SERIAL.json`；
+   `python3 tooling/identity/gen-unit-identity.py ~/.config/piano/SERIAL/mac-identity.toml` 为本机生成 serial、MLB、ROM
+   和 UUID 文件，只写一次、权限 0600，不打印也不覆盖。请私下备份。**发布阻断项：** 当前缺少文件不会触发构建硬失败，
+   构建器会保留旧的共享 serial，所以必须核对构建命令确实传入 `--unit-identity`。详见
+   [identity.md](identity.md) 第 10 节及其中单独的 `IOPlatformUUID` 限制。
 
 ```sh
 bash tooling/repro/fetch-and-build.sh --dry-run                  # 列出全部命令；不下载、不构建、不写入
@@ -159,10 +166,8 @@ K273_ROOT_PART=linux_data PIANO_GPU=2 PIANO_RESET_AFTER=900 bash tooling/repro/f
 
 `fastboot boot` 只把镜像载入内存，**不写任何分区**（SKILL §4）：
 
-0. `python3 tooling/repro/detect-unit.py --getprop getprop.txt --meminfo meminfo.txt`（只读：序列号和 getvar 取自
-   `fastboot devices` 列出的那一台，getprop/meminfo 从 Android 中保存；写出 `out/profiles/SERIAL.json`，即后续各步读取的本机布局
-   档案），再运行 `python3 tooling/identity/gen-unit-identity.py ~/.config/piano/SERIAL/mac-identity.toml`（为本机生成新的 Mac
-   身份；不打印、不覆盖）。新设备不需要任何维护者变量：`tooling/persist/test-new-unit-no-env.py` 在全部未设置的情况下走通这一路径；
+0. 核对 `out/profiles/SERIAL.json` 与第 3 步的身份文件都属于 `fastboot devices` 列出的同一台设备。新设备不需要任何
+   维护者变量：`tooling/persist/test-new-unit-no-env.py` 在全部未设置的情况下走通这一路径；
 1. `python3 tooling/persist/maint-session.py --serial SERIAL abl-check`（只读；SERIAL 取自 `fastboot devices`，也可写入
    `~/.config/piano/env` 的 `PIANO_SERIAL`；没有序列号时真实运行会直接停止）；
 2. `python3 tooling/native/usb-console.py --capture 960`（通过 USB 获取内核日志）；

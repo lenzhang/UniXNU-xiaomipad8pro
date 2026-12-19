@@ -160,7 +160,14 @@ python3 -I tooling/repro/boot-dtb.py "$PIANO_V110/release/boot/boot-ram-maintena
 
 (SKILL §2.2-2.3. KDK headers and `ld-classic`: [ci.md](ci.md) "Phase 3 standalone kernel build".)
 
-### 3. Build (Mac only; nothing touches the tablet)
+### 3. Per-unit identity, then build (Mac only; nothing touches the tablet)
+
+0. Identify the unit read-only and generate its own identity **before the first image build**:
+   `python3 tooling/repro/detect-unit.py --getprop getprop.txt --meminfo meminfo.txt` writes `out/profiles/SERIAL.json`;
+   `python3 tooling/identity/gen-unit-identity.py ~/.config/piano/SERIAL/mac-identity.toml` creates that unit's serial, MLB,
+   ROM and UUID file once, mode 0600, without printing or overwriting it. Keep a private backup. **Release blocker:** omission
+   is not yet a hard build error; without the file the builder retains the legacy shared serial, so verify that the build
+   passes `--unit-identity`. See [identity.md](identity.md), section 10, including the separate `IOPlatformUUID` limitation.
 
 ```sh
 bash tooling/repro/fetch-and-build.sh --dry-run                  # every command; nothing fetched, built or written
@@ -175,11 +182,8 @@ Then the three image checks (`check-piano-bootargs-kc.py`, `check-ram-window.py`
 
 `fastboot boot` loads the image into memory and writes **no partition** (SKILL §4):
 
-0. `python3 tooling/repro/detect-unit.py --getprop getprop.txt --meminfo meminfo.txt` (read only: the serial and getvar come
-   from the one unit `fastboot devices` lists, getprop/meminfo are saved from Android; it writes `out/profiles/SERIAL.json`, the
-   unit layout profile every later step reads), then `python3 tooling/identity/gen-unit-identity.py
-   ~/.config/piano/SERIAL/mac-identity.toml` (this unit's own new Mac identity; never printed, never overwritten). No
-   maintainer variable is needed for a new unit: `tooling/persist/test-new-unit-no-env.py` runs this path with none set;
+0. Confirm that `out/profiles/SERIAL.json` and the identity file from step 3 belong to the one unit `fastboot devices` lists.
+   No maintainer variable is needed for a new unit: `tooling/persist/test-new-unit-no-env.py` runs this path with none set;
 1. `python3 tooling/persist/maint-session.py --serial SERIAL abl-check` (read only; SERIAL is what `fastboot devices` lists, or
    `PIANO_SERIAL` in `~/.config/piano/env`; without a serial a real run stops at once);
 2. `python3 tooling/native/usb-console.py --capture 960` (the kernel log over USB);

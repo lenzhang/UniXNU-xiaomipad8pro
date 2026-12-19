@@ -7,9 +7,10 @@
 [UniXNU](https://github.com/UniXNU/UniXNU) 设备仓库。
 
 > [!WARNING]
-> **v0.2.0-dp2 开发者预览版（只发布源码）。** 实验性质，不适合日常使用，也不面向非开发者。安装需要解锁 Bootloader（会清空
-> 平板），写盘可能导致数据丢失；开发者两台参考设备以外的设备**暂不支持写盘安装**。请先读[安装说明](docs/INSTALL.md)与本页末尾的
-> 免责声明。
+> **Step 3.6.79 开发者预览候选版（只发布源码；公开版本号与标签待定）。** 实验性质，不适合日常使用，也不面向非开发者。
+> 安装需要解锁 Bootloader（会清空平板），写盘可能导致数据丢失；开发者两台参考设备以外的设备**暂不支持写盘安装**。
+> 候选版的最终双机验收与逐机身份强制检查尚未闭环。请先读[安装说明](docs/INSTALL.md)、[12 月 20 日结果](docs/results-20261220.md)
+> 与本页末尾的免责声明。
 
 <p align="center">
   <img src="docs/media/r5u6-02-about.jpg" width="49%" alt="关于本机">
@@ -67,32 +68,40 @@
 
 ## 支持状态
 
-只有在平板上实测通过的才标 ✅（说明中注明设备与构建）；部分可用标 🟡；未通过或从未在平板上运行标 ❌。参考构建
-`w49-r5u9d`（两台设备都已安装）。逐项结果与日期见 [docs/STATUS.zh-CN.md](docs/STATUS.zh-CN.md)（记到 `w49-r5u6`），之后的变化见
-[发布说明](docs/release-notes/v0.2.0-dp2.md)。
+只有在平板上实测通过的才标 ✅（说明中注明设备与构建）；部分可用标 🟡；未通过或从未在平板上运行标 ❌。当前候选版为
+**Step 3.6.79**（内容提交 `aabb30405`，后续提交只增加打包工具），双机安装验收仍在进行。下表先列 2026-12-19/20 的新结果；
+没有新结果的功能保留上一次实测日期，**不代表已在 Step 3.6.79 重测**。逐项历史结果见
+[docs/STATUS.zh-CN.md](docs/STATUS.zh-CN.md)，本次证据与主机测试计数见 [12 月 20 日结果](docs/results-20261220.md)，
+公开版本说明草案见[中英发布说明](docs/release-notes/draft-step-3.6.79-20261220.md)。
 
 | 状态 | 功能 | 说明 |
 |---|---|---|
 | ✅ | 从磁盘启动 | 发布内核集合在两台设备上 7 次启动中 5 次干净（2026-12-06）；偶尔开机早期会卡住并自动回到 fastboot，在 fastboot 里重启或长按电源键即可（12-06 全天约 50 次启动中 3 次） |
 | ✅ | 启动选择器 / 无保护套开机 | `boot_a` 上的选择器开机选系统，不接保护套可开机（2026-12-01） |
+| ✅ | 启动画面 | 设备生成的 Apple 标志居中显示，进度条在下方，无调试文字（设备一 RAM 启动视频，12-19；Step 79 安装冷启动验收进行中） |
+| ✅ | 桌面与 Apps 网格 | 连开多款应用后桌面保持干净；Apps 网格与图标可用（12-19/20）。网格持续合成会发热；79 的合批修复**正在验证** |
 | ✅ | 显示与刷新率 | 120/60 Hz 动态刷新，重启后 101.5 Hz、p50 8.3 ms（设备一，12-06）；Chrome 中 TestUFO 120 fps（12-06）；长时间运行后 GPU 曾锁在 160 MHz，修复已在本版，长稳待验证 |
 | ✅ | 亮度（手动） | 设置值与面板读数一致（设备一，12-06） |
 | ❌ | 自动亮度 | 没有环境光读数（设备一，12-06）；无高亮度模式 |
 | ✅ | 触摸屏 | 修复了触摸失灵（驱动在控制器还在扫描时降速读取）：设备一机主连续点按 19 次全部响应（12-06）；手势本版未复测 |
 | ✅ | 键盘保护套与触控板 | 打字与亮度键可用（设备一，12-06）；触控板在 2026-11-26 验证 |
-| ✅ | 屏幕软键盘 | 不接键盘时自动出现、可最小化、无键盘时关不掉（1 秒内重新出现）；蓝牙键盘连上 0.44 秒后隐藏、断开 0.36 秒后重现（设备一，12-06）；开机后的登录窗口也有软键盘（设备一，两次冷启动，12-06）；小圆点 64 pt、在可见区域内不压程序坞、可拖动（设备二，12-06） |
+| ✅ | 屏幕软键盘 | 不接键盘时自动出现、可最小化、无键盘时关不掉（1 秒内重新出现）；蓝牙键盘连上 0.44 秒后隐藏、断开 0.36 秒后重现（设备一，12-06）；开机后的登录窗口也有软键盘（设备一，两次冷启动，12-06）；小圆点 64 pt、在可见区域内不压程序坞、可拖动（设备二，12-06）。**在空桌面上拖动只有 17-22 fps**（设备一，Step 78，12-19） |
 | ✅ | Wi-Fi | 关/开后 11.5 秒重连（设备一）、唤醒后正常（设备二，12-06）；每台设备独立 MAC；VHT 路由器下限 20 MHz，省电模式关闭，WPA3 未开启 |
 | ✅ | 蓝牙 | SSP 配对，蓝牙键盘与鼠标可用（两台设备，12-06）；蓝牙耳机本版未复测；睡眠后配对**新**设备可能失败，先重启 |
 | ✅ | 扬声器与音量键 | 测试音余量约 50 dB；音量键改变响度（两台设备，麦克风实测，12-06）；设备二的扬声器保护已启用（12-06） |
 | ✅ | 内置麦克风 | 两个测试音比静音录音高 21.6 / 15.4 dB（设备二）、26.2 / 12.4 dB（设备一）（12-06） |
-| 🟡 | 摄像头 | Photo Booth 可用，硬件像素管线 1080p30（已安装系统，11-29；本版未复测）；FaceTime、后摄日光对焦未验证 |
-| ✅ | 硬件视频解码 | 4K60 AVC/HEVC Main10 59.99 fps（设备二，12-05）；AVC 硬解 0 错误、VTDecoder CPU 0 %（设备一，12-06）；部分 4K60 AVC 电影片源仍退回软解；Chrome 的 4K VP9/AV1 为软解 |
+| 🟡 | 摄像头 | Magnifier、Photo Booth 与 FaceTime 能找到内置摄像头（12-19/20）；Photo Booth 实时预览此前已验证。画质、后摄日光对焦与完整通话未在本版复测 |
+| 🟡 | 硬件视频解码 | QuickTime 的黑画面已修复，能看到视频图像（12-19/20）；4K60 AVC/HEVC Main10 59.99 fps（设备二，12-05）。**Safari 的 VP9/AV1 硬解在运行一段时间后会失败**，分块分配修复待下一内核集合；Chrome 的 4K VP9/AV1 此前为软解 |
 | ✅ | Metal（Adreno 830） | 已安装系统上验证；重度 3D 偏慢 |
 | ✅ | Chrome / Safari GPU 加速 | Chrome 用系统驱动恢复 GPU 加速（设备二，12-05）；Safari WebGPU 37-48 fps（Round 2） |
 | ✅ | Electron 应用 GPU 加速 | VS Code、Chrome、Edge、Discord、Kimi Code、Antigravity：12 次启动中 11 次 GPU 进程正常、0 崩溃（设备二，12-06）；部分应用第二次启动仍重编译着色器 |
 | ✅ | Vulkan 游戏 | SuperTuxKart 比赛完整 3D（设备二，12-06） |
 | ❌ | Firefox | 窗口一直空白，不崩溃（设备二，12-06）；请用 Safari 或 Chrome |
-| ❌ | 窗口化 OpenGL 老应用 | 首次交换缓冲时崩溃（设备二，12-06） |
+| ✅ | 窗口化 OpenGL | Chess 显示棋盘与 32 枚棋子，测试应用 glwin 运行 412 帧 / 14 秒（设备一，12-19 定向实测；Step 79 打包复测进行中）；GL renderer 名称仍读作 `(null)` |
+| 🟡 | Blender | 能启动，不再因进程内着色器编译而崩溃（12-19）；**3D 视口仍是黑色**，相关拒绝修复未纳入 79 |
+| 🟡 | Weather | 能启动；粒子尚未绘制，修复待后续版本。78 已降低 Weather CPU，但应用与桌面合成仍发热；79 的修复效果**正在验证** |
+| 🟡 | Maps | 地图能渲染；快速缩放时相机漂移（12-19）。可见性流溢出增长修复在 79，完整交互复测待做 |
+| ❌ | Music（FairPlay） | 不工作 |
 | 🟡 | OpenCL | 简单内核正确；使用非常量内建立即数的内核编译失败（设备二，12-06） |
 | ✅ | 充电（5 V）与电量显示 | 已安装系统上验证；充满为止，不再限制 80 % |
 | 🟡 | 快充（USB-PD 9 V） | 直连 PD 充电头协商到 9 V（设备二，Apple 140 W，12-06）；重新协商后停在约 0.2 A 的问题已修复（主机回放，平板复测待验证）；电荷泵快充默认不启用；电脑 USB 口供电时功率有限 |
@@ -100,18 +109,28 @@
 | ✅ | 自动旋转 | 已安装系统上由机主手测（2026-11-30） |
 | ❌ | 红外遥控发射 | 安全拒发（设备二，12-06）；接收未确认 |
 | ❌ | USB 主机 / OTG | 平板能对外供电，但 USB 键盘、鼠标、Hub 枚举失败（设备一，12-06）；正在修，之后作为补丁发布 |
-| ❌ | 外接显示器、手写笔、指纹、NPU | 本版不支持 |
+| ❌ | 外接显示器、手写笔、指纹 | 本版不支持 |
+| 🟡 | NPU / Hexagon 低层调用 | 设备二 RAM 实测 `rpcmem_alloc2`、FastRPC 映射、`dspqueue` 创建/导出/写入/关闭与 2.5 MB inline 可用（12-19）；**尚未接入 Core ML**。约 10 MB inline 与杀掉客户端后重建队列仍失败 |
+
+> **TODO（lead，发布前填写两个 Step 79 实测数）：** Apps 网格打开 60 秒的 render-server jobs/s = `<APPS_GRID_JOBS_S>`；
+> Weather 打开 60 秒的 Weather 进程 CPU = `<WEATHER_CPU_PERCENT>`。填入前保留“正在验证”，不得宣称降温已验证。
 
 ## 安装
 
 **[docs/INSTALL.md](docs/INSTALL.md)**（[English](docs/INSTALL.en.md)）：准备（平板、电脑与输入、会写入与绝不写入的分区）、安装
 （先做只读的 RAM 启动预览）、升级、恢复（回到 Android）。简要：
 
-1. 先装配套的 Ubuntu 移植项目（[xiaomipad-8pro-mainline](https://github.com/yzddmr6/xiaomipad-8pro-mainline)）：解锁、备份、分区并
+1. 先装配套的 Ubuntu 移植项目（[xiaomipad-8pro-mainline](https://github.com/yzddmr6/xiaomipad-8pro-mainline)：解锁、备份、分区并
    提取本机数据。
-2. 在 Apple 芯片 Mac（macOS 27.2 + Xcode 27.2）上构建：`bash tooling/repro/check-host.sh`，再 `bash tooling/repro/fetch-and-build.sh --dry-run`。
-3. `fastboot boot` 做 RAM 启动（不写磁盘）。
-4. 写盘安装：本版仅限参考设备。
+2. 只读识别本机并先生成它自己的 Mac 身份：`python3 tooling/identity/gen-unit-identity.py
+   ~/.config/piano/SERIAL/mac-identity.toml`。身份文件只写一次、权限 0600、不打印也不入库。
+3. 在 Apple 芯片 Mac（macOS 27.2 + Xcode 27.2）上构建：`bash tooling/repro/check-host.sh`，再 `bash tooling/repro/fetch-and-build.sh --dry-run`。
+4. `fastboot boot` 做 RAM 启动（不写磁盘）。
+5. 写盘安装：本版仅限参考设备。
+
+**身份缺口（发布阻断项）：** 当前构建器在身份文件缺失时不会拒绝，仍会退回旧的共享 serial；`IOPlatformUUID` 也需要单独的
+逐机 `UNIQUE_CHIP_ID` 决策。因此现在必须手动先建文件并核对构建命令带入它，不能把“自动逐机身份”当作已完成。详见
+[identity.md 第 10 节](docs/identity.md#10-the-per-unit-mac-identity-file-2026-12-13)。
 
 **目前做不到的：** 完整构建还需要四项尚未公开的输入；非参考设备不能写盘；不能在 Linux 上构建。详见 INSTALL.md「尚不具备」。
 本仓库及其发布中没有任何苹果文件或厂商固件：macOS 的根镜像与内核集合在你自己的 Mac 上用你从苹果下载的 IPSW 构建。
@@ -151,7 +170,7 @@
 - **能用 iCloud、App Store、系统更新吗？** 本项目固定 macOS 27.3（26C5035r），不支持系统更新；苹果账号服务的情况见 [docs/FAQ.md](docs/FAQ.md)。
 - **会损坏平板吗？能回到 Android 吗？** 本项目从不写固件、校准分区和任何 `_b` 分区；任何时候都可以用你自己的 Android 启动组回到
   Android（INSTALL.md「恢复」）。
-- 更多：[docs/FAQ.md](docs/FAQ.md)、[docs/known-issues.md](docs/known-issues.md)、[发布说明](docs/release-notes/v0.2.0-dp2.md)。
+- 更多：[docs/FAQ.md](docs/FAQ.md)、[docs/known-issues.md](docs/known-issues.md)、[发布说明草案](docs/release-notes/draft-step-3.6.79-20261220.md)。
 
 ## 工作原理
 

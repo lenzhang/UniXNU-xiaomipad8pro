@@ -1,8 +1,8 @@
 [English](STATUS.md) | 简体中文
 
-# 支持状态（功能行截至 2026-12-01；参考构建 `w49-r5u6`，2026-12-06）
+# 支持状态（Step 3.6.79 候选版，更新于 2026-12-20）
 
-每项功能一行。所有状态都来自平板上的实际运行；主机测试、分析以及“已构建但未运行”的工作都不算。
+每项功能一行。当前状态来自平板实际运行；主机测试、分析以及“已构建但未运行”的工作都不算。
 
 - **可用（已安装）**：在安装到平板磁盘、从磁盘启动的系统上验证过。
 - **仅 RAM**：在 `fastboot boot` 的 RAM 镜像上验证过，尚未在已安装系统上验证。
@@ -10,7 +10,37 @@
 - **尚未支持**：不能用，或从未在平板上运行过。
 - **已构建，平板验证待做**：已合并并通过主机测试，从未在平板上运行。
 
-## v0.2.0-dp2 的参考构建：`w49-r5u6`（2026-12-06）
+## 当前候选版：Step 3.6.79（2026-12-19/20 证据）
+
+内容提交为 `aabb30405`，其后 `6b999047d` 只增加打包工具。lead 的双机安装验收仍在进行，所以下表**不是最终发布 PASS**。
+“定向实测”指功能在 Step 79 打包准备期间或之前已在平板上测量，并不代表整个候选版通过。完整证据与主机测试计数见
+[12 月 20 日结果](results-20261220.md)。
+
+| 功能 | 当前状态 | 最新平板证据 | 剩余限制 |
+| --- | --- | --- | --- |
+| 磁盘启动与持久安装 | 🟡 此前可用；Step 79 验收中 | 至 Step 78 有日常磁盘启动；Step 79 于 12-20 开始安装 | 尚无最终双机视觉、稳定性与恢复结论 |
+| 启动画面 | ✅ 仅 RAM | 设备一，12-19：本机生成 Apple 标志、进度条、无调试文字 | 双机安装冷启动的最终携带检查未完成 |
+| QuickTime 视频 | ✅ 能看到图像 | 黑画面修复于 12-19/20 实测 | 旧的解码会话 arena 上限未宣称修复 |
+| 内置摄像头 | 🟡 部分可用 | Magnifier、Photo Booth、FaceTime 能找到摄像头，12-19/20 | 画质、后摄日光对焦与完整通话未复测 |
+| 连开应用后的桌面 | ✅ 定向实测 | 桌面干净，Apps 网格和图标可用，12-19/20 | Step 79 最终应用巡回后的视觉门槛待完成 |
+| 窗口化 OpenGL | ✅ 定向实测 | 设备一，12-19：Chess 棋盘与 32 枚棋子；glwin 412 帧 / 14 秒 | renderer 名称读作 `(null)`；Step 79 打包复测待完成 |
+| Blender | 🟡 部分可用 | 进程外编译修复后能启动，12-19 | 3D 视口仍黑；其余拒绝修复在 79 之后 |
+| Apps 网格 / Weather 发热 | 🟡 修复正在验证 | Step 78：仅网格约 546 render-server jobs/s；一次 A/B 中 Weather CPU 117 % 降至 66.8 % | 79 的合批/内存池效果和降温尚未测量 |
+| Weather 粒子 | ❌ 尚未支持 | 粒子未绘制，12-19 | 粒子索引缓冲修复在 79 之后 |
+| Safari VP9/AV1 硬解 | 🟡 运行一段时间后失败 | 新启动可工作；运行一段时间后 VP9 回退、AV1 报错，12-19/20 | 分块 arena 分配修复计划进入下一内核集合 |
+| 屏幕软键盘拖动 | 🟡 部分可用 | 设备一 Step 78，12-19：Safari 上 75-85 fps，窗口拖动 58-63 fps | **空桌面上只有 17-22 fps**；原因未定位 |
+| Maps | 🟡 部分可用 | 地图能渲染；快速缩放相机漂移，12-19 | 79 的可见性流增长修复仍需完整交互复测 |
+| Music（FairPlay） | ❌ 尚未支持 | 机主提供的当前发布事实，12-20 | FairPlay 播放不工作 |
+| NPU / Hexagon 低层调用 | 🟡 仅 RAM | 设备二，12-19：rpcmem、FastRPC 映射、dspqueue 操作和 2.5 MB inline 通过 | 无 Core ML 后端；约 10 MB inline 与杀掉客户端后重建队列失败 |
+| 逐机 Mac 身份 | ❌ 发布阻断项 | 生成器与 ADT/NVRAM 传递有主机测试 | 生成仍需手动；缺文件会静默保留共享 serial；逐机 IOPlatformUUID 未解决 |
+
+> **TODO（lead，发布前必须填写两个 Step 79 实测数）：** Apps 网格打开 60 秒的 render-server jobs/s =
+> `<APPS_GRID_JOBS_S>`；Weather 打开 60 秒的 Weather 进程 CPU = `<WEATHER_CPU_PERCENT>`。填写前发热保持“正在验证”。
+
+以下所有旧行都是**历史基线，不是 Step 79 复测**。除非上表给出更新结果，旧功能一律标为 **Step 79 未复测**。旧构建名与日期
+特意保留，不能当成当前验证。
+
+## 历史参考构建 v0.2.0-dp2：`w49-r5u6`（2026-12-06）
 
 两台参考设备（设备一：16 GB/512 GB；设备二：24 GB/1 TB）运行 `w49-r5u6`，用的是同一份源码。它是 Round-5 内核集合加上 GPU
 温感容错修复、麦克风启动参数和新的用户态（Metal 驱动 NAM `bac0381f`、带空设备保护的 Turnip、屏幕软键盘守护及其设置修复、恢复为
@@ -32,7 +62,7 @@
 | Chrome WebGL2 / WebGPU；Safari WebGPU | ✅ 47-49 fps / 约 79 fps；约 37 fps；GPU 崩溃 0 | 设备二，`r5u5` |
 | 15 分钟日常使用观察 | ✅ 无闪烁、无花屏，GPU 恢复 0 次 | 设备二，`r5u5` |
 | Firefox 161 | ❌ 失败（窗口空白，不崩溃） | 设备二，`r5u5` |
-| 窗口化 OpenGL 应用 | ❌ 失败（已安装路径下首次交换缓冲时 `SIGBUS`） | 设备二，`r5u5` |
+| 窗口化 OpenGL 应用 | ↗️ 已被新结果取代：12-19 定向实测可用，见当前表 | 设备二 `r5u5` 在 12-06 曾有首次交换 `SIGBUS` |
 | OpenCL | 🟡 简单内核通过；非常量内建立即数失败（CL -48） | 设备二，`r5u5` |
 | `pmset sleepnow` 保持睡眠 | ❌ 失败（约 2 秒后醒来） | 设备二，`r5u3` |
 | 红外发射 | ❌ 失败（安全拒发） | 设备二，`r5u3` |
@@ -102,7 +132,7 @@
 | 红外发射、手写笔、手电筒 | 🟡 红外接收驱动 ✅ 就绪（实际接收未确认）；红外发送 ❌ 已安装候选版上同样未修复；手电筒主机验证；手写笔 ❌ | 红外 RAM 运行，2026-12-01 13:47；已安装 c17.3 候选版巡查，2026-12-01 17:0x；手电筒 400 mA 主机配置，2026-11-27 | 红外 **接收**：驱动在已安装线上干净拉起（`ready: GENI SE15 at 1920000 Hz`），但尚未在硬件上捕获到实际接收。红外 **发送在已安装的 c17.3 候选版上仍无任何效果**（2026-12-01 17:0x 巡查）：SE15 的 FIFO 接口被固件禁用（`IF_DISABLE=1`），拒绝保护直接拒发请求而不是让整机挂死；真正可用的发送路径（GPI DMA）尚未落地。手电筒：每通道 200 mA（总计 400 mA）配置电流，带温控保护，主机验证；现场点亮测试待做。手写笔仍未支持。[12 月 1 日红外运行](results-2026-12-01.md) · [手电筒清单](drivers/torch.md#attended-t4-ram-qualification-checklist) |后置手电筒在 macOS 上此前仅试过 20 mA 和 50 mA（`flip4`/`hands1`，12/12 写入回读正常、LED 未亮）；机主于 2026-11-27 批准 400 mA 总电流（2×200 mA）原厂安全上限（`OWNER-0717`）并将 **每通道 200 mA（总计 400 mA）** 设为默认点亮电流（不仅限于阶梯顶档，`OWNER-0801`），保留全部温控保护、回读校验和默认关闭启动行为（已通过主机测试，点亮测试待机主在场）。手写笔仍未支持。[已安装 v13.1y12v](results-2026-11-27.md#installed-v131y12v-esp-only-update-post-install-webgpu-and-cold-reboot-check-owner-1225-round-1) · [手电筒清单](drivers/torch.md#attended-t4-ram-qualification-checklist) |
 | 内存（16 GB） | 🟡 部分可用（GPU 分层 mode 1/2 + HEVC 混合区 RAM 通过） | 已安装 v13.1y12v；RAM `ram16g-hevc1`、`tier4`、`tier4-m2`，2026-11-26–27 | 已安装日常 **v13.1y12v** 使用 13 GiB（13310 MiB）。RAM 上 `piano-gpu-tier=1`（`tier4`，130/0）与 `piano-gpu-tier=2`（`tier4-m2`，**132 项通过 / 0 项失败**）均通过验证（870 MiB `region1`、`piano-tier-workload` `0→126→0 MiB`、`video-v6 --qualify` 13/13、Metal 图像 30/30、`PianoGpuBench` 60 fps、Safari WebGPU + H.264 1080p 与 322 块 EFI 审计，`0` MiB 固件释放）；`ram16g-hevc1` 在 684 MiB 混合 `region0`/XNU 区通过 24/24 4K Main10 金样本。按 **`OWNER-1355`**，第 2 批（`v13.1y12w`）将组合 `0077 + 0076-opt`、GPU `region1` 与视频 `region0` 进行合并 RAM 与 `>=960 s` 长稳资格测试。[RAM16G mode 2](results-2026-11-27.md#ram16g-private-gpu-tier-mode-2-qualification-v131y12u-ram16g-tier4-m2) · [GPU 分层](drivers/ram-extra.md) |
 | 内置存储（UFS） | ✅ 可用（已安装） | 已安装 v13.1y12u，2026-11-27；临时测试区 A/B 与断电测试，2026-11-26–27 | 已安装 **v13.1y12u** 默认运行 **M4 并发模式**（`mode=concurrent depth=8`）加 **磁盘 M5 写回**（`data-store-write-back=1`，`OWNER-0748`，在完成新鲜的 SHA-256 回读校验机主 Data 备份后启用）：实机磁盘启动记录 `write_back=1`、`fua=0`、`cached=31,298`（均写约 `27.9 µs`）、`flushes=1,311`、`errors=0`，并干净通过重启（`cached=3,966`、`flushes=137`、`errors=0`）。此前 A/B 测得 4.9–5.6 倍随机读 IOPS（M4）、1.71–4.12 倍写吞吐且同步延迟 p50 降 42%–58%（M5-wb），断电测试 32/32 通过。`data-store-queue=0` 保持关闭（不适合日常）。[已安装 v13.1y12u](results-2026-11-27.md#installed-v131y12u-esp-only-update-and-reboot-check) · [临时测试区结果](results-2026-11-27.md#disk-m5-scratch-window-ab) |
-| 指纹、NPU | ❌ 暂缓 | 无 | 没有安全隔区（无法使用触控 ID）；此 SoC 上没有 Core ML 后端。 |
+| 指纹、NPU | ↗️ 历史行；NPU 见当前表 | 指纹仍不支持；NPU 低层调用已于 12-19 在设备二 RAM 通过 | 没有安全隔区或触控 ID。当前 NPU 限制为无 Core ML 后端、约 10 MB inline 失败、杀掉客户端后重建队列失败。 |
 
 ## 已知缺口
 
@@ -117,7 +147,7 @@
   [NVRAM 设计](drivers/power-bh2-powerd-analysis.md#durable-nvram-persistence-design-post-v131y12u-bh2-opt1)
 - EFI 审计仍待机主核验，实际释放 0 MiB。混合内存区的 4K Main10 HEVC 解码在 RAM 启动下通过。GPU 内存分层和驱动内存池仍在开发。
 - USB 主机 / OTG（B7）的 VBUS 带载供电及 UFP 外设枚举仍待机主在场验证（`needs-owner-attended`）。
-- 外接显示器、自动旋转（分析中）、VideoToolbox 硬件编码（E2+）、Safari 中的 VP9/AV1。
+- 外接显示器、VideoToolbox 硬件编码（E2+）仍未验证；自动旋转与 Safari VP9/AV1 的新结果见当前表。
 - 安装指南在其他机器上的验证。
 - 已安装系统的麦克风采集与并发全双工已在 `inst-y12q-obs6` 上通过；QuickTime 与语音备忘录手动界面权限弹窗、QuickTime 录像、FaceTime 自拍预览、从菜单手动点击加入 Wi-Fi 网络及热点恢复后的自动重连仍待现场检查。
 

@@ -1,19 +1,44 @@
 # Known issues
 
-## RC1 candidate — December 17, 2026
+## Step 3.6.79 candidate — December 20, 2026
 
-The RC1 source candidate has **not completed an installed-tablet visual gate**. These are today's open items; a host test
-or an isolated probe is not marked as a tablet-verified fix. Evidence and measurements: [December 17 results](results-20261217.md).
+The candidate has **not completed final two-unit installed acceptance**. These are the current user-visible open items from the
+December 19/20 tablet work. A host test or targeted pre-package proof is not a final Step 79 PASS. Evidence:
+[December 20 results](results-20261220.md).
 
-- **pad1 S53 desktop compositing breakage:** seen on the same boot as 516,319 unsupported-clear errors; the 55-format change in RC1 is an inferred fix, not verified until the RC1 visual gate passes.
-- **Login wallpaper heap refusal:** pad1 refused a 3200x2136 BGRA8 automatic-heap placement; RC1b keeps the S54 heap series and adds the heap lifetime fix (host-proven, pad-unverified); the black login wallpaper remains open.
-- **NPU:** the Hexagon CDSP and FastRPC stack serves by default and the unsigned process domain loads our DSP code, but nothing accelerates Apple's ML yet: Core ML lists no Neural Engine, and the HVX demo stops at the shared DSP buffer allocation (`rpcmem_alloc2`) before any HVX call.
-- **A8Unorm as a destination:** pad2 probes still refuse it as a Core Image render destination and an MPS writable destination; the other final icon-probe cases pass.
-- **Rounded-corner mask artefacts:** straight 45-degree window-corner cuts remain; constant/linkage/descriptor tracing landed and host shader checks passed, but the pad cause and a rendering fix are open.
-- **WindowServer `Render timed out fence` in Mission Control:** six messages were captured on pad1 KC53 without a GPU fault or recovery; cause open.
-- **WindowServer GPU page faults at desktop idle (contained):** pad2 on installed RC1 logged 4 WindowServer faults in 10 minutes (`uche_client_pf` BR_SP); each terminated the faulting context with no recovery and no lost command buffer. The same fault shape is in pad2 logs from before RC1 (S47, S49, S50); cause open.
-- **Boot logo fallback:** the installer generates `EFI/UniXNU/boot-logo.bin` on the tablet over SSH; if that step reports it is unavailable, the loader shows its ring fallback instead of the logo.
-- **Cursor-plane flash candidate:** the first cursor-plane presents precede a white/banded flash class; the covered-only flip fix is host-proven but pad-unverified, and cursor active-bit/INTF-underflow checks remain open.
+- **RELEASE BLOCKER — per-unit identity is not enforced.** `gen-unit-identity.py` privately generates a serial, MLB, ROM and
+  UUID, and the ADT/NVRAM path can install the serial/MLB/ROM. But generation is manual, the build and compose tools accept a
+  missing file, and omission retains the legacy shared serial. `IOPlatformUUID` also remains shared without a separate per-unit
+  `UNIQUE_CHIP_ID` decision. Do not claim the owner's per-unit identity requirement is met until the release path refuses a
+  missing/mismatched identity and the UUID decision is resolved. No identity values belong in the repository.
+- **Apps grid and Weather run hot; improvement is being verified.** Step 78 measured about 546 render-server jobs/s with only
+  the grid open, and one Weather A/B reduced process CPU from 117 % to 66.8 %. Step 79 batches eligible render passes, but its
+  live effect and temperature improvement are not measured yet.
+- **TODO (lead): before release, replace the placeholders in both READMEs, both STATUS files and the release-notes drafts with
+  the two Step 79 numbers:** Apps-grid render-server jobs/s over 60 s `<APPS_GRID_JOBS_S>` and Weather process CPU over 60 s
+  `<WEATHER_CPU_PERCENT>`.
+- **Weather particles are not drawn.** The particle index-buffer fix is pending after Step 79.
+- **Safari VP9/AV1 hardware decode fails after some uptime.** A fresh Safari launch can work; later VP9 falls back to software
+  and AV1 errors. The chunked decoder-arena allocation fix is host-only and planned for the next kernel collection.
+- **On-screen keyboard drag over the bare desktop is 17-22 fps** (unit 1, Step 78, December 19). The same measurement was
+  75-85 fps over Safari; the cause is open.
+- **Maps camera drifts on fast zoom.** The separate visibility-stream overflow growth fix is in Step 79; full interaction
+  verification is pending.
+- **Music (FairPlay) does not work.**
+- **Blender starts, but its 3D viewport is black.** The out-of-process compiler fix is in Step 79; the remaining viewport
+  refusal fixes are not.
+- **NPU is not a Core ML backend.** Unit 2's RAM proof passed rpcmem allocation, FastRPC mapping, dspqueue
+  create/export/write/close and 2.5 MB inline. Approximately 10 MB inline allocation fails, queue creation after killing a
+  client fails, and no Apple ML model is accelerated by this path.
+- **Windowed OpenGL renderer name reads `(null)`** although Chess and glwin render. The final packaged Step 79 re-check is open.
+
+### Earlier candidate items not re-tested on Step 79
+
+The following RC1-era findings are retained as **NOT-RECHECKED**, not as current failures or fixes: WindowServer GPU page
+faults at idle (previously contained), Mission Control fence timeouts, rounded-corner mask artefacts, A8Unorm destination
+refusals, cursor-plane flash candidates, and boot-logo fallback behavior when the installer cannot generate the logo. The
+December 17 S53 desktop breakage and login-wallpaper heap refusal have newer desktop/boot work, but no claim here closes them
+without a matching Step 79 gate. See [December 17 results](results-20261217.md).
 
 ## Older release and installed-line notes
 
@@ -98,7 +123,8 @@ same day) are listed at the bottom.
   (verified 2026-11-30; a 16 KiB probe build exists, first tablet run pending as of 2026-12-01).
 - **VLC cannot play** (no OpenGL/CGL on this port; verified 2026-11-30). The fix ships later as one combined
   userland + kernel-collection step (noted 2026-12-01).
-- **Blender crashes on launch** (Metal SIGSEGV; verified 2026-11-30).
+- **Historical, superseded for the current candidate:** Blender crashed on launch on 2026-11-30. It starts after the 12-19
+  compiler-service fix; the current open issue is its black 3D viewport (see above).
 - **Telegram and Zoom refuse their Metal libraries** (`MTLAssetUpgraderD` aborts; verified 2026-11-30).
 - **IINA playback stalls** (verified 2026-11-30).
 - **The `cpufamily` sysctl reads 0** (verified 2026-11-30), which confuses tools that map CPU family to
@@ -113,8 +139,8 @@ same day) are listed at the bottom.
   The only owner mode that can actually transmit is GPI DMA, and that path has not landed. The receive driver
   comes up clean and reports ready, but no actual reception has been confirmed on the tablet yet (the dedicated
   receiver was never set up for a capture).
-- USB host devices, external displays (DisplayPort), stylus, VP9/AV1 decode and 10-bit encode: untested on the
-  tablet. NPU/CDSP work is host-tested only and is excluded from this release.
+- USB host devices, external displays (DisplayPort), stylus and 10-bit encode: not re-qualified on Step 79. Safari VP9/AV1
+  and NPU/CDSP have newer results in the current section above; the old “host-only / excluded” NPU statement is superseded.
 
 ## Closed (verified fixed, shipped on the installed line)
 
