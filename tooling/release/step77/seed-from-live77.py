@@ -76,8 +76,8 @@ def main():
         if unit == 'piano-camera-apps':
             built.append((dict(unit=unit, kind=kind, on=on == '1', mode=mode, owner=f'{owner}:{group}',
                                sha256=checksum, staged=staged, dest=dest, label=label), before[staged]))
-    if len(built) != 10:
-        raise SystemExit('the live layer does not contain exactly ten camera rows')
+    if len(built) != 9:
+        raise SystemExit('the live layer does not contain exactly nine camera rows')
     prepared = bake.prepare(args.camera_approval.resolve(), package, signed)
     extension = next(entry for entry in signed['executables'] if entry['identifier'] == bake.EXT)
     trust = (live / 'kernel.macho.trustcache').read_bytes()
@@ -100,10 +100,10 @@ def main():
     ssm = stage.soft_metal()
     command = 'sh /private/var/piano/userland/install.sh --boot'
     with stage.mounted_seed(base, out, packed) as (mount, volume):
-        stage.seed_boot_job(mount, ssm.BOOT_JOB, command, ssm.SETTIME, desktop=False, record=packed)
+        stage.seed_boot_job(mount, ssm.BOOT_JOB, command, ssm.SETTIME, desktop=True, record=packed)
         stage.sync_tree(mount / 'private/var/piano/userland', tree)
         installed = stage.seed_camera_apps(mount, 'private/var/piano/userland', built)
-        if len(installed) != 10:
+        if len(installed) != 9:
             raise SystemExit('camera apps were not placed completely before the approval bake')
         bake.seed(mount, prepared)
         packed['camera_ownership'] = True

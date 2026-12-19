@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replace Step 77's ten camera rows from a verified B-TC package.
+"""Replace Step 77's nine camera rows from a verified B-TC package.
 
 Default is dry: validate and compute all deltas without writing. --apply also
 regenerates the live archive, trust cache and records; it never touches a tablet.
@@ -87,8 +87,8 @@ def main():
     record = json.loads((live / 'live.json').read_text())
     rows, before = stage.read_staging(live / 'staging')
     old_camera = [row for row in rows if row[0] == UNIT]
-    if len(old_camera) != 10:
-        raise SystemExit(f'expected ten camera rows, found {len(old_camera)}')
+    if len(old_camera) != 9:
+        raise SystemExit(f'expected nine camera rows, found {len(old_camera)}')
     old_dests = {row[8] for row in old_camera}
     payloads = {}
     for app in APPS:
@@ -99,7 +99,7 @@ def main():
                 inside = path.relative_to(package).as_posix()
                 payloads['/Applications/' + inside] = path.read_bytes()
     if set(payloads) != old_dests:
-        raise SystemExit('signed package files differ from the ten carried camera rows')
+        raise SystemExit('signed package files differ from the nine carried camera rows')
     for inside, entry in expected.items():
         dest = '/Applications/' + inside
         data = payloads[dest]
@@ -136,7 +136,7 @@ def main():
                 'new_sha256': sha_bytes(payloads[dest]), 'old_cdhashes': sorted(old_hashes[dest]),
                 'new_cdhashes': sorted(new_hashes[dest])}
                for row in old_camera for dest in [row[8]]]
-    print(f'CAMERA77 {"APPLY" if args.apply else "DRY"} rows=10 archive={sha_bytes(archive)} '
+    print(f'CAMERA77 {"APPLY" if args.apply else "DRY"} rows=9 archive={sha_bytes(archive)} '
           f'trust={sha_bytes(trust)} added={len(added)} capture_trusted={capture_trusted}')
     if not args.apply:
         for change in changes:

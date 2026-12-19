@@ -91,7 +91,7 @@ def main():
         block = (
             '# Step 3.6.77 (2026-12-19, "video-camera KC"): Step 76 userland + built-in camera package and a NEW\n'
             f'# audited beta1 KC at {args.sha9} with kPianoDpuYuvDefault=0 (KC map 77 -> 77, one-lane mode).\n'
-            '# The camera-layer77.py pass replaces exactly ten camera rows after this stager and before compose.\n'
+            '# The camera-layer77.py pass replaces exactly nine camera rows after this stager and before compose.\n'
             '# pad1 over installed Step 3.6.76 (--predecessor-step 76 --step76).\n'
             "DIRECT_SOURCE_77 = 'PENDING'\n"
             "UNIFIED_EXECUTABLES[77] = {'pure-direct': 'PENDING'}\n"

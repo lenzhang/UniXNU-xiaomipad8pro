@@ -64,8 +64,9 @@ def sha(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def transformed(text):
-    text = text.replace(OLD_WORK, NEW_WORK).replace('s36p65', 's36p77').replace('Step 3.6.65', 'Step 3.6.77')
+def transformed(text, work_name=NEW_WORK, template_name=str(Path.home() / 'scratch' / OLD_WORK)):
+    text = text.replace(template_name, work_name).replace(OLD_WORK, NEW_WORK)
+    text = text.replace('s36p65', 's36p77').replace('Step 3.6.65', 'Step 3.6.77')
     text = text.replace('cursor-swap', 'video-camera').replace(OLD_BASE, BASE)
     text = text.replace('Steps 3.6.54 and 3.6.56', 'Steps 3.6.54, 3.6.56 and 3.6.65')
     old = 'package/NativeGopDisplay/*|package/PianoDpu/*|package/include/*|\\'
@@ -104,7 +105,7 @@ def main():
     for source in [template / 'final.sh', template / 'run.sh', *tools]:
         data = source.read_bytes()
         try:
-            text = transformed(data.decode())
+            text = transformed(data.decode(), str(work), str(template))
         except UnicodeDecodeError:
             raise SystemExit(f'unexpected binary template: {source}') from None
         if 'kc-cursor-1217' in text or 's36p65' in text:

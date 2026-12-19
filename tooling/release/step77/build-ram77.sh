@@ -74,22 +74,22 @@ SIGN_HOST=local SIGN_KEY="$PIANO_SIGN_KEY" bash tooling/bootimg/sign-on-remote.s
 [ "$(shasum -a 256 "$IMG" | cut -d' ' -f1)" = "$BEFORE" ]
 SIGNED=$RAM/boot-piano-macos-ram-A-bundled-signed.img
 python3 -I tooling/bootimg/verify-ram-images.py --reference "$REPO/out/inputs/ubuntu-boot-ram-maintenance.img" \
-  --fd "$OUT/fd/pad1.fd" --dtb "$PIANO_DTB" --require-boot-arg data-persist=2 \
+  --fd "$OUT/fd/pad1.fd" --dtb "$PIANO_DTB" --require-auto-boot --require-boot-arg data-persist=2 \
   --require-boot-arg native-ufs-pool-only=1 --require-boot-arg piano-reset-after=3600 \
   --desktop-archive "$KIT/ul-s36p77/live/userland-update.tar" "$RAM/build-A-bundled.json" "$SIGNED" > "$OUT/logs/verify.log" 2>&1
 python3 -I tooling/persist/check-fastrpc-boot-pair.py --adt "$OUT/adt/pathb-addon.adt" --fd "$OUT/fd/pad1.fd" --boot-image "$SIGNED" > "$OUT/logs/pair.log" 2>&1
-python3 -I - "$OUT" "$SIGNED" "$TIP" <<'PY'
+python3 -I - "$OUT" "$SIGNED" "$TIP" "$KCD" <<'PY'
 import hashlib
 import json
 from pathlib import Path
 import sys
-out, image, tip = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+out, image, tip, kcd = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4])
 def sha(path):
     with path.open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 record = {'format': 1, 'source_commit': tip, 'mode': 'installed-store', 'image': str(image),
-          'image_sha256': sha(image), 'kc_sha256': sha(out.parent / 'audited-kcs-s36p77/KC-s36p77-beta1.bin'),
-          'kernel_sha256': sha(out.parent / 'audited-kcs-s36p77/K-s36p77.macho'),
+          'image_sha256': sha(image), 'kc_sha256': sha(kcd / 'KC-s36p77-beta1.bin'),
+          'kernel_sha256': sha(kcd / 'K-s36p77.macho'),
           'trust_sha256': sha(out / 'esp/kernel.macho.trustcache'), 'seed_sha256': sha(out / 'esp/scratch-data.img'),
           'fd_sha256': sha(out / 'fd/pad1.fd'), 'tablet_writes_by_this_script': 0}
 (out / 'ram-record.json').write_text(json.dumps(record, indent=2, sort_keys=True) + '\n')
