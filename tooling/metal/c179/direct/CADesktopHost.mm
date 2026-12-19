@@ -14,7 +14,8 @@
 //      (CARenderer's update rect),
 //      WSDRAG_SURFACES=1 backs each window with an IOSurface (as client windows are), WSDRAG_WINDOWS=N windows (4),
 //      WSDRAG_CENSUS=1 counts every Metal call and state Core Animation asks for, attributed to the calling image
-//      (census lines at exit; WSDRAG_CENSUS_STREAM=1 also prints each first sighting at once),
+//      (census lines at exit; WSDRAG_CENSUS_STREAM=1 also prints each first sighting at once; WSDRAG_CENSUS_ARGS=1 also counts
+//      the arguments and answer of every integer device query),
 //      WSDRAG_DEVICE_BUNDLE=<NativeAdrenoMetal.bundle> renders on that bundle's Direct device over the fake PianoA830 of
 //      DirectBundleInterposer.cpp (DYLD_INSERT_LIBRARIES; see test-ca-desktop-host.sh),
 //      WSDRAG_SIGSHIM=1 (with the census, Direct device) lends Direct objects the signature of a selector they lack from the
@@ -183,6 +184,7 @@ static std::string samplerSummary(MTLSamplerDescriptor *d) {
 // Each Metal object class CA meets (device, queue, command buffer, every encoder kind) gets each of its methods routed through
 // forwardInvocation: (its IMP set to _objc_msgForward, the original kept under census_<sel>), so the real objects keep their identity.
 static void inspect(NSInvocation *inv, const std::string &kind);
+static void censusClass(Class c, const char *kind);
 static std::map<Class, IMP> gOrigForward;
 static std::map<Class, std::string> gKinds;
 static std::set<std::string> gSkip = {"retain", "release", "autorelease", "dealloc", "retainCount", "class", "hash", "isEqual:", "description",
@@ -205,10 +207,45 @@ static const char *callerImage() {
     }
     return "?";
 }
+// WSDRAG_CENSUS_ARGS=1: a call whose arguments and result are all integers (a device query) is also counted as
+// `answer <kind> <selector> <arguments> = <result>`, so a run shows which answer sent Core Animation down a path
+// (a device gate: the Apple4 answer, YES since Step 3.6.76's monotonic Apple ladder, moves Core Animation's backdrop
+// blur from fragment shaders to compute kernels).
+static bool gCensusArgs;
+static void queryAnswer(NSInvocation *inv, const std::string &kind) {
+    NSMethodSignature *sig = inv.methodSignature;
+    const char *rt = sig.methodReturnType;
+    std::string s = "answer " + kind + " " + sel_getName(inv.selector);
+    for (NSUInteger i = 2; i < sig.numberOfArguments; i++) {
+        const char *ty = [sig getArgumentTypeAtIndex:i];
+        uint64_t v = 0;
+        [inv getArgument:&v atIndex:i];
+        switch (ty[0]) {
+            case 'Q': case 'q': break;
+            case 'I': case 'i': case 'L': case 'l': v = uint32_t(v); break;
+            case 'C': case 'c': v = uint8_t(v); break;
+            case 'B': v &= 1; break;
+            default: return;   // an object, a float or a struct: not a gate
+        }
+        s += " " + std::to_string(v);
+    }
+    switch (rt[0]) {
+        case 'v': break;
+        case 'Q': case 'q': case 'I': case 'i': case 'L': case 'l': case 'C': case 'c': case 'B': {
+            uint64_t v = 0;
+            [inv getReturnValue:&v];
+            s += " = " + std::to_string(v);
+            break;
+        }
+        default: return;
+    }
+    note(s);
+}
 static void censusForward(id self, SEL _cmd, NSInvocation *inv) {
     Class c = object_getClass(self);
     gCaller = callerImage();
     const bool iosurfaceTexture = inv.selector == @selector(newTextureWithDescriptor:iosurface:plane:);
+    const bool newLibrary = strncmp(sel_getName(inv.selector), "newLibraryWith", 14) == 0;
     SEL alias = aliasOf(inv.selector);
     for (Class k = c; k; k = class_getSuperclass(k)) {
         auto it = gKinds.find(k);
@@ -227,6 +264,14 @@ static void censusForward(id self, SEL _cmd, NSInvocation *inv) {
             }
             inv.selector = alias;
             [inv invokeWithTarget:self];
+            if (gCensusArgs) queryAnswer(inv, it->second);
+            // The library a newLibraryWith... call hands out is censused from then on: the functions Core Animation
+            // makes from it (newFunctionWithDescriptor:'s metallib entry, its specializedName, its constants).
+            if (newLibrary) {
+                __unsafe_unretained id library = nil;
+                [inv getReturnValue:&library];
+                censusClass(object_getClass(library), "library");
+            }
             if (iosurfaceTexture) {
                 IOSurfaceRef surface = nullptr;
                 __unsafe_unretained id texture = nil;
@@ -306,12 +351,41 @@ static void inspect(NSInvocation *inv, const std::string &kind) {
             else if ([a isKindOfClass:[MTLSamplerDescriptor class]]) note("sampler " + samplerSummary(a));
             else if ([a isKindOfClass:[MTLDepthStencilDescriptor class]]) { MTLDepthStencilDescriptor *d = a; note("depthstencil cmp=" + std::to_string(d.depthCompareFunction) + " write=" + std::to_string(d.depthWriteEnabled) + " front_stencil=" + std::to_string(d.frontFaceStencil != nil) + " back_stencil=" + std::to_string(d.backFaceStencil != nil)); }
             else if ([a isKindOfClass:[MTLComputePipelineDescriptor class]]) note("compute-pipeline " + fnSummary(((MTLComputePipelineDescriptor *)a).computeFunction));
+            // newFunctionWithDescriptor:: the metallib entry `name` and the label Core Animation gives its specialization.
+            else if ([a isKindOfClass:[MTLFunctionDescriptor class]]) {
+                MTLFunctionDescriptor *d = a;
+                // The constant arrays are SPI (MTLFunctionConstantValuesSPI): read them as the frontend does.
+                auto count = ^(const char *array) {
+                    SEL selector = sel_registerName(array);
+                    return [d.constantValues respondsToSelector:selector]
+                        ? [(NSArray *)(((id (*)(id, SEL))objc_msgSend)(d.constantValues, selector)) count] : 0;
+                };
+                NSUInteger constants = d.constantValues ? count("newIndexedConstantArray") + count("newNamedConstantArray") : 0;
+                note(std::string("function-descriptor ") + sel + " " + (d.name.UTF8String ?: "?") + " as " +
+                     (d.specializedName.UTF8String ?: "-") + (d.constantValues ? " consts=" + std::to_string(constants) : ""));
+            }
             else if ([a conformsToProtocol:@protocol(MTLFunction)] && strstr(sel, "ompute")) note("compute-pipeline " + fnSummary(a));
             else if ([a isKindOfClass:[MTLTextureDescriptor class]]) { MTLTextureDescriptor *d = a; note(std::string("texdesc ") + fmtName(d.pixelFormat) + " type=" + std::to_string(d.textureType) + " usage=" + std::to_string(d.usage) + " storage=" + std::to_string(d.storageMode) + " samples=" + std::to_string(d.sampleCount) + " mips=" + std::to_string(d.mipmapLevelCount > 1) + " " + sel); }
-            else if ([a conformsToProtocol:@protocol(MTLTexture)]) note(kind + " " + sel + " arg " + texSummary(a));
+            else if ([a conformsToProtocol:@protocol(MTLTexture)]) {
+                std::string binding = kind + " " + sel + " arg " + texSummary(a);
+                // The slot a binding goes to (setTexture:atIndex:): which texture a shader argument reads or writes.
+                const char *nt = i + 1 < sig.numberOfArguments ? [sig getArgumentTypeAtIndex:i + 1] : "";
+                if (strstr(sel, "atIndex:") && (nt[0] == 'Q' || nt[0] == 'q' || nt[0] == 'I' || nt[0] == 'i')) {
+                    uint64_t index = 0;
+                    [inv getArgument:&index atIndex:i + 1];
+                    binding += " @" + std::to_string(index);
+                }
+                note(binding);
+            }
             else if ([a isKindOfClass:[NSString class]] && strstr(sel, "unction")) note(std::string("function ") + sel + " " + [(NSString *)a UTF8String]);
             else if ([a isKindOfClass:[MTLFunctionConstantValues class]]) note(std::string("constants ") + sel);
-            else if ([a isKindOfClass:[NSURL class]] || [a isKindOfClass:[NSBundle class]] || [a isKindOfClass:[NSData class]]) note(std::string("library ") + sel + " " + class_getName(object_getClass(a)));
+            else if ([a isKindOfClass:[NSURL class]] || [a isKindOfClass:[NSBundle class]] || [a isKindOfClass:[NSData class]]) {
+                // A URL is named by its file: which shader library Core Animation renders with (its whole path with the args).
+                const bool url = [a isKindOfClass:[NSURL class]];
+                note(std::string("library ") + sel + " " + (url ? [(NSString *)[(NSURL *)a lastPathComponent] UTF8String]
+                                                                : class_getName(object_getClass(a))));
+                if (gCensusArgs && url) note(std::string("library-path ") + [(NSString *)[(NSURL *)a path] UTF8String]);
+            }
             else if (strstr(sel, "ibrary")) note(std::string("library-arg ") + sel + " " + class_getName(object_getClass(a)));
         } else if (ty[0] == '^' && strstr(ty, "IOSurface")) {
             IOSurfaceRef s = nullptr; [inv getArgument:&s atIndex:i];
@@ -368,6 +442,7 @@ static void shimClasses() {
     }
 }
 static void censusDiscover(id<MTLDevice> device, id<MTLCommandQueue> q, id<MTLTexture> target) {
+    gCensusArgs = getenv("WSDRAG_CENSUS_ARGS") && atoi(getenv("WSDRAG_CENSUS_ARGS")) > 0;
     censusClass(object_getClass(device), "device");
     censusClass(object_getClass(q), "queue");
     id<MTLCommandBuffer> cb = [q commandBuffer];
