@@ -596,9 +596,10 @@ record holds is therefore submitted, not refused (Apple's reflection of VFX
 and `particle_quad_frag`). Its record names every
 write first and then the reads that fit; `Complete` clears only when a write
 itself did not fit, and the kext then applies its ring-wide rule to that fence.
-A single draw still fails only when its PM4 passes an indirect buffer's 20-bit
-size, or when its buffer objects pass the 128 slots of the submit's buffer list
-(`one draw exceeds the PianoA830 render IB capacity`).
+A single draw still fails only on the kernel interface's own two bounds: a PM4
+stream past an indirect buffer's 20-bit size (`one draw exceeds the PianoA830
+render IB capacity`), or more buffer objects than the 128 slots of the submit's
+buffer list (`too many BOs in one render submission`).
 
 ### Dispatch footprints and grid specialization
 
