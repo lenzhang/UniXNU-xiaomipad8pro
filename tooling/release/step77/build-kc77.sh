@@ -8,20 +8,18 @@ REPO=${PIANO_REPO:-$HOME/Downloads/XiaomiPad8Pro-Ubuntu/UniXNU-piano}
 MODE=${1:---check-only}
 TIP_ARG=${2:?usage: build-kc77.sh [--check-only|--build] TIP}
 case "$MODE" in --check-only|--dry-run|--build) ;; *) echo "usage: build-kc77.sh [--check-only|--build] TIP" >&2; exit 64;; esac
-TIP=$(git -C "$REPO" rev-parse --verify "${TIP_ARG}^{commit}")
-for fix in 95fc7208a 74b397a38 cdd6f93b2 56fbdb15c; do
-  git -C "$REPO" merge-base --is-ancestor "$fix" "$TIP" || { echo "STOP: $fix is not in $TIP" >&2; exit 1; }
-done
+# Content gate (video + camera fixes present in the tree at TIP), not SHA ancestry: tipcheck77.py.
+TIP=$(python3 -I "$HERE/tipcheck77.py" --repo "$REPO" "$TIP_ARG")
+KIT=${KC77_KIT:-/Volumes/extssd2tb/scratch/s36p77-staging/audited-kcs-s36p77}
 WORK=${KC77_WORK:-$SCRATCH/kc-video-camera-1219-${TIP:0:9}}
 TEMPLATE=${KC65_TEMPLATE:-$SCRATCH/kc-cursor-1217}
 if [ "$MODE" != --build ]; then
-  python3 -I "$HERE/clone-kc77.py" "$TIP" --repo "$REPO" --work "$WORK" --template "$TEMPLATE"
+  python3 -I "$HERE/clone-kc77.py" "$TIP" --repo "$REPO" --work "$WORK" --template "$TEMPLATE" --kit "$KIT"
   echo "DRY: would run bash $WORK/final.sh $TIP (beta1-only, host-only)"
   exit 0
 fi
-python3 -I "$HERE/clone-kc77.py" "$TIP" --repo "$REPO" --work "$WORK" --template "$TEMPLATE" --prepare
+python3 -I "$HERE/clone-kc77.py" "$TIP" --repo "$REPO" --work "$WORK" --template "$TEMPLATE" --kit "$KIT" --prepare
 bash "$WORK/final.sh" "$TIP"
-KIT=/Volumes/extssd2tb/scratch/s36p77-staging/audited-kcs-s36p77
 python3 -I - "$KIT" "$TIP" <<'PY'
 import json
 from pathlib import Path

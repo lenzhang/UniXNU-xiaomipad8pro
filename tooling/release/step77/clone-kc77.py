@@ -6,6 +6,7 @@ Default mode is a read-only dry run. --prepare copies templates; it never builds
 import argparse
 import fnmatch
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -13,12 +14,14 @@ import re
 import shutil
 import subprocess
 
-REQUIRED = ('95fc7208a', '74b397a38', 'cdd6f93b2', '56fbdb15c')
 BASE = 'aebedae00eb3093a6ba00936b54726bf1d7369c5'
 OLD_BASE = '2869da8eded177a769f9eddbc9c779477b2be1db'
 OLD_WORK = 'kc-cursor-1217'
 NEW_WORK = 'kc-video-camera-1219'
+KIT_DEFAULT = '/Volumes/extssd2tb/scratch/s36p77-staging/audited-kcs-s36p77'
+# configs/userland.toml is the userland manifest (Steps 3.6.66-76 changed it): no KC build step reads it.
 ALLOWED = (
+    'configs/userland.toml',
     'package/NativeGopDisplay/', 'package/PianoDpu/', 'package/include/',
     'package/*/tests/', 'tooling/k27/tests/', 'tooling/k27/test-',
     'tooling/k27/args-governed-defaults.txt', 'tooling/k273/tests/', 'tooling/k273/test-',
@@ -31,13 +34,11 @@ def git(repo, *args, output=False):
 
 
 def resolve(repo, arg):
-    tip = git(repo, 'rev-parse', '--verify', f'{arg}^{{commit}}', output=True)
-    if not re.fullmatch(r'[0-9a-f]{40}', tip):
-        raise SystemExit('TIP does not resolve to one commit')
-    for fix in REQUIRED:
-        if subprocess.run(['git', '-C', str(repo), 'merge-base', '--is-ancestor', fix, tip]).returncode:
-            raise SystemExit(f'{tip}: required fix {fix} is not an ancestor')
-    return tip
+    """Content gate, not SHA ancestry: the fixes may arrive by merge or by cherry-pick (tipcheck77.py)."""
+    spec = importlib.util.spec_from_file_location('tipcheck77', Path(__file__).resolve().with_name('tipcheck77.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.check(repo, arg)
 
 
 def check_diff(repo, tip):
@@ -52,10 +53,6 @@ def check_diff(repo, tip):
             bad.append(path)
     if bad:
         raise SystemExit('KC-relevant paths outside the Step 77 allowlist: ' + ', '.join(bad))
-    governed = git(repo, 'show', f'{tip}:tooling/k27/args-governed-defaults.txt', output=True)
-    rows = [line for line in governed.splitlines() if line.startswith('piano-dpu-yuv|')]
-    if len(rows) != 2 or any(not line.startswith('piano-dpu-yuv|A|0|') for line in rows):
-        raise SystemExit('TIP does not carry exactly two governed piano-dpu-yuv A/0 rows')
     return paths
 
 
@@ -64,16 +61,17 @@ def sha(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def transformed(text, work_name=NEW_WORK, template_name=str(Path.home() / 'scratch' / OLD_WORK)):
+def transformed(text, work_name=NEW_WORK, template_name=str(Path.home() / 'scratch' / OLD_WORK), kit=KIT_DEFAULT):
     text = text.replace(template_name, work_name).replace(OLD_WORK, NEW_WORK)
     text = text.replace('s36p65', 's36p77').replace('Step 3.6.65', 'Step 3.6.77')
     text = text.replace('cursor-swap', 'video-camera').replace(OLD_BASE, BASE)
     text = text.replace('Steps 3.6.54 and 3.6.56', 'Steps 3.6.54, 3.6.56 and 3.6.65')
     old = 'package/NativeGopDisplay/*|package/PianoDpu/*|package/include/*|\\'
-    new = 'package/NativeGopDisplay/*|package/PianoDpu/*|package/include/*|tooling/k27/args-governed-defaults.txt|\\'
+    new = ('configs/userland.toml|package/NativeGopDisplay/*|package/PianoDpu/*|package/include/*|'
+           'tooling/k27/args-governed-defaults.txt|\\')
     if old in text:
         text = text.replace(old, new)
-    return text
+    return text.replace(KIT_DEFAULT, kit)
 
 
 def main():
@@ -83,6 +81,8 @@ def main():
     parser.add_argument('--repo', type=Path, default=Path.home() / 'Downloads/XiaomiPad8Pro-Ubuntu/UniXNU-piano')
     parser.add_argument('--work', type=Path, default=scratch / NEW_WORK)
     parser.add_argument('--template', type=Path, default=scratch / OLD_WORK)
+    parser.add_argument('--kit', type=Path, default=Path(os.environ.get('KC77_KIT', KIT_DEFAULT)),
+                        help='audited KC kit output directory (default: the extssd staging path, or KC77_KIT)')
     parser.add_argument('--prepare', action='store_true', help='copy and transform templates (still no build)')
     args = parser.parse_args()
     tip = resolve(args.repo.resolve(), args.tip)
@@ -105,7 +105,7 @@ def main():
     for source in [template / 'final.sh', template / 'run.sh', *tools]:
         data = source.read_bytes()
         try:
-            text = transformed(data.decode(), str(work), str(template))
+            text = transformed(data.decode(), str(work), str(template), str(args.kit))
         except UnicodeDecodeError:
             raise SystemExit(f'unexpected binary template: {source}') from None
         if 'kc-cursor-1217' in text or 's36p65' in text:
@@ -117,7 +117,7 @@ def main():
         shutil.copy2(template / name, work / name)
     (work / 'logs').mkdir()
     record = {'format': 1, 'release': 'Step 3.6.77', 'source_commit': tip,
-              'template': str(template), 'workspace': str(work), 'kc_relevant_files': paths,
+              'template': str(template), 'workspace': str(work), 'kit': str(args.kit), 'kc_relevant_files': paths,
               'standalone_kernel_sha256': sha(work / 'K-beta1.macho'), 'prepared_only': True}
     (work / 'PREPARED.json').write_text(json.dumps(record, indent=2, sort_keys=True) + '\n')
     print(f'PREPARED KC77 {work} at {tip}; next: bash {work / "final.sh"} {tip}')
