@@ -76,6 +76,17 @@ class GpuActiveFloor {
   uint32_t engages_ = 0, releases_ = 0;
 };
 
+// The floor's target at run time (machdep.piano_cpufreq_gpu_floor_mhz, smooth-1220 round 3): kGpuFloorDefault keeps the boot
+// levels (3532 / 3513), 0 turns the floor off (demand only), N MHz asks the fastest level at or below N on both clusters (never
+// above the boot level of a cluster). There was no live switch on Step 80, so the floor's benchmark gain could not be A/B'd
+// without a new kernel collection; with this one the decision (remove the pin, or the lowest target within 3 % of the score)
+// is a measurement on the running system.
+constexpr uint32_t kGpuFloorDefault = 0xffffffffu;
+constexpr uint32_t gpuFloorTargetMhz(uint32_t overrideMhz, uint32_t bootMhz)
+{
+  return overrideMhz == kGpuFloorDefault ? bootMhz : overrideMhz < bootMhz ? overrideMhz : bootMhz;
+}
+
 // The floor's heat gate (2026-12-20, smooth-1220 round 2): the floor exists to feed a GPU benchmark from a cool CPU; on pad1 Step 80
 // Weather's animation held the GPU at 85 % busy near 967-1,100 MHz, the floor engaged in 38 of 50 half-second samples and pinned
 // cpu0-5 at 3,532 MHz against a demand of ~650 MHz, with the hottest zones at 101-106 C (the junction limit then dithered the prime

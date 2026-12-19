@@ -815,6 +815,21 @@ int sysctlGpuBatteryState(struct sysctl_oid *, void *, int, struct sysctl_req *r
 uint32_t gGpuFloorOn, gGpuFloorReason, gGpuFloorEngages, gGpuFloorReleases, gGpuFloorAvg, gGpuFloorBusy;
 // the heat gate per cluster (GpuFloorHeatGate): 1 while closed, and its closes so far
 uint32_t gGpuFloorHot[2], gGpuFloorHeatCloses[2];
+// machdep.piano_cpufreq_gpu_floor_mhz (root writes): -1 the boot levels, 0 off, N MHz (GpuActiveFloor.h gpuFloorTargetMhz)
+uint32_t gGpuFloorMhz = perf::kGpuFloorDefault;
+struct sysctl_oid gGpuFloorMhzOid;
+int sysctlGpuFloorMhz(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+  if (req->newptr && !kauth_cred_issuser(kauth_cred_get())) return EPERM;
+  if (req->newptr && req->newlen != sizeof(int)) return EINVAL;
+  const uint32_t now = __atomic_load_n(&gGpuFloorMhz, __ATOMIC_ACQUIRE);
+  int value = now == perf::kGpuFloorDefault ? -1 : int(now);
+  const int status = sysctl_handle_int(oid, &value, 0, req);
+  if (status || !req->newptr) return status;
+  if (value < -1 || value > 5000) return EINVAL;
+  __atomic_store_n(&gGpuFloorMhz, value < 0 ? perf::kGpuFloorDefault : uint32_t(value), __ATOMIC_RELEASE);
+  return 0;
+}
 int sysctlGpuFloorState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   if (req->newptr) return EPERM;
@@ -1327,6 +1342,9 @@ void registerPerf()
        "emergency; boosts end at 45 C), 0 the stock comfort scenes (normal / nolimits); root writes 0/1");
   fill(gGpuBatteryStateOid, "piano_gpu_battery_state", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2,
        sysctlGpuBatteryState, 0, "A", "Pack temperature and warmest source, GPU battery guard enable, active rung and level");
+  fill(gGpuFloorMhzOid, "piano_cpufreq_gpu_floor_mhz", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2, sysctlGpuFloorMhz,
+       0, "I", "GPU-active CPU floor target: -1 the boot levels (3532 / 3513 MHz), 0 off (demand only), N MHz on both clusters "
+       "(at most the boot level); root writes");
   fill(gGpuFloorOid, "piano_cpufreq_gpu_floor", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2, sysctlGpuFloorState, 0,
        "A", "GPU-active CPU floor: state on/off, reason (idle, gpu - no AC hold), 100 ms load mean (busy x GPU clock / top clock), "
        "engage and release counters, 100 ms busy mean");
@@ -3601,8 +3619,9 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     __atomic_store_n(&gGpuFloorHot[d], gpuFloorCool ? 0u : 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gGpuFloorHeatCloses[d], gpuFloorHeat_[d].closes(), __ATOMIC_RELEASE);
   }
-  const uint32_t gpuFloorKhz = __atomic_load_n(&gGpuFloorOn, __ATOMIC_ACQUIRE) && gpuFloorCool
-      ? g.khz(g.fastestAtMost(capKhz(kGpuFloorMhz[d]))) : 0;
+  const uint32_t gpuFloorMhz = perf::gpuFloorTargetMhz(__atomic_load_n(&gGpuFloorMhz, __ATOMIC_ACQUIRE), kGpuFloorMhz[d]);
+  const uint32_t gpuFloorKhz = __atomic_load_n(&gGpuFloorOn, __ATOMIC_ACQUIRE) && gpuFloorCool && gpuFloorMhz
+      ? g.khz(g.fastestAtMost(capKhz(gpuFloorMhz))) : 0;
   const perf::Skin &boostSkin = envOn ? envelopeSkin_ : skin_;
   g.setHispeedKhz(effectiveHispeedKhz(d, profile == Profile::performance && fullNow));
   // The silicon gate of bursts and boosts (perf-cpu1: a burst from the skin cap straight to 4089.6 MHz on a zone already at

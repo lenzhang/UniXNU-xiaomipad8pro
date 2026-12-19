@@ -465,6 +465,9 @@ int heatGate()
     CHECK(!g.allow(true, 950, open, end));
     CHECK(g.closes() == 2);
   }
+  // the run-time target (machdep.piano_cpufreq_gpu_floor_mhz): default = boot level, 0 off, N below the boot level, never above
+  static_assert(gpuFloorTargetMhz(kGpuFloorDefault, 3532) == 3532 && gpuFloorTargetMhz(0, 3532) == 0);
+  static_assert(gpuFloorTargetMhz(2227, 3532) == 2227 && gpuFloorTargetMhz(4320, 3513) == 3513);
   static const int32_t hot[] = {1023,988,988,1023,984,1019,1023,1015,1031,1019,1000,1000,1008,1019,1004,1004,1008,1035,1027,1035,1015,
                                 1023,1038,1031,950,915,903,946,892,896,876,984,1000,1027,938,896,888,872,1019,1031,996,1027,1008,1027,
                                 1015,1038,1042,1031,1019,930};
