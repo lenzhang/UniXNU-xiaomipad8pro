@@ -9,10 +9,16 @@
 // byte-exact, the invoke staging (fd/attr/length per arg, the sc), the retval mapping (the DSP's retval as
 // data, transport errnos positive), rpcmem's alloc/map/free/to_fd registry, and the error paths (the
 // driver absent, the load error, the oversize/secure allocations, the handle scalars, the bad lengths).
+// The dspqueue step's kernel surface rides the same fake: the mem_map / mem_unmap selectors (a buffer
+// registered with the DSP under its handle number: fastrpc_mmap, fastrpc_munmap and the queue packet paths'
+// lookups through fastrpc_buffer_ref), the session controls the backend's session init makes (GET_URI,
+// the effective domain, the unsigned-module switch), the capability query, and the invoke's wait form.
+// The queue itself is tests/dspqueue_host.cpp's (a fake DSP answering the queue's own RPCs).
 #include "../include/remote.h"
 #include "../include/rpcmem.h"
 #include "../include/cdsprpc_darwin.h"
 #include "../include/AEEStdErr.h"
+#include "../src/transport.h"
 #include "../../piano-fastrpc-hello/hello_module.h"
 #include "calculator_skel.h"
 #include <errno.h>
@@ -99,6 +105,11 @@ static struct {
     bool pdExited;
     unsigned pdExits;
     unsigned invokeCalls, allocCalls, freeCalls, mapCalls, unmapCalls, infoCalls, closeCalls;
+    unsigned memMapCalls, memUnmapCalls, waitInvokeCalls;
+    int32_t lastMapFd, lastUnmapFd;             // the MEM_MAP / MEM_UNMAP selectors' arguments
+    uint32_t lastMapFlags;
+    uint64_t lastMapLength, lastUnmapVaddr, lastWaitTimeoutMs;
+    int32_t memMapRefuse;                       // nonzero: the fake shell's status for the next MEM_MAP
     int nextTransportError;
     int32_t nextDspStatus;
     int32_t nextHandle;                 // the fake pool's handle space, from 1
@@ -248,7 +259,11 @@ static int fakeAlloc(PfTransport *, uint32_t bytes, uint32_t flags, int32_t *han
     if (!bytes || bytes > 8u * 1024u * 1024u) return EINVAL;
     for (unsigned i = 0; i < 16; ++i)
         if (!gFake.buf[i].used) {
-            gFake.buf[i].mem = calloc(1, bytes);
+            // page-aligned and zeroed, the way the kernel's mapping of a pool buffer arrives (IOConnectMapMemory64)
+            void *mem = NULL;
+            if (posix_memalign(&mem, 4096, bytes)) return ENOMEM;
+            memset(mem, 0, bytes);
+            gFake.buf[i].mem = mem;
             gFake.buf[i].bytes = bytes;
             gFake.buf[i].used = 1;
             *handle = (int32_t)(i + 1);
@@ -288,13 +303,53 @@ static int fakeGetInfo(PfTransport *, uint32_t attribute_id, uint32_t *capabilit
     return 0;
 }
 
+// The kernel's MEM_MAP selector over a fake pool buffer: the span must lie inside the buffer, and the DSP's
+// answer is a 64-bit address of its own (bits above 31 set: the shell's tables hold more than 32 bits).
+static uint64_t fakeDspVaddr(int32_t handle) {return 0x100000000ull + (uint64_t)handle * 0x100000ull;}
+static int fakeMemMap(PfTransport *, int32_t handle, uint32_t flags, uint64_t offset, uint64_t length,
+                      uint64_t *vaddrout, int32_t *dspStatus) {
+    ++gFake.memMapCalls;
+    if (handle <= 0 || handle > 16 || !gFake.buf[handle - 1].used) return EINVAL;
+    if (!length || offset > gFake.buf[handle - 1].bytes || length > gFake.buf[handle - 1].bytes - offset) return EINVAL;
+    gFake.lastMapFd = handle;
+    gFake.lastMapFlags = flags;
+    gFake.lastMapLength = length;
+    if (gFake.memMapRefuse) {
+        *dspStatus = gFake.memMapRefuse;
+        gFake.memMapRefuse = 0;
+        return EIO;
+    }
+    *vaddrout = fakeDspVaddr(handle);
+    return 0;
+}
+static int fakeMemUnmap(PfTransport *, int32_t handle, uint64_t vaddrout, uint64_t length, int32_t *) {
+    ++gFake.memUnmapCalls;
+    if (gFake.nextTransportError) {
+        const int error = gFake.nextTransportError;
+        gFake.nextTransportError = 0;
+        return error;
+    }
+    if (handle <= 0 || handle > 16 || !gFake.buf[handle - 1].used) return EINVAL;
+    if (vaddrout != fakeDspVaddr(handle) || length != gFake.buf[handle - 1].bytes) return EINVAL;
+    gFake.lastUnmapFd = handle;
+    gFake.lastUnmapVaddr = vaddrout;
+    return 0;
+}
+static int fakeWaitInvoke(PfTransport *t, const struct PfDspInvokeIn *in, uint32_t timeout_ms, struct PfDspInvokeOut *out) {
+    ++gFake.waitInvokeCalls;
+    gFake.lastWaitTimeoutMs = timeout_ms;
+    return fakeInvoke(t, in, out);
+}
+
 static void fakeClose(PfTransport *) {++gFake.closeCalls;}
+
+static PfTransport gFakeTransport;    // the fake with every op (makeFake fills it)
 
 static PfTransport makeFake() {
     memset(&gFake, 0, sizeof gFake);
-    static PfTransport t;
-    t = {0, fakeInvoke, fakeAlloc, fakeFree, fakeMap, fakeUnmap, fakeGetInfo, fakeClose};
-    return t;
+    gFakeTransport = {0, fakeInvoke, fakeAlloc, fakeFree, fakeMap, fakeUnmap, fakeGetInfo, fakeClose, fakeMemMap,
+                      fakeMemUnmap, fakeWaitInvoke};
+    return gFakeTransport;
 }
 
 // ---- the sections ----
@@ -733,6 +788,241 @@ static void controls_and_info(void)
     CHECK_EQ(gFake.infoCalls, 1);
 }
 
+// ---- the buffer registrations the queue library rides (fastrpc_mmap / fastrpc_munmap / fastrpc_buffer_ref) ----
+// The first port's fastrpc_mmap answered 0 and did nothing: the DSP shell never learned the buffer under its fd,
+// so nothing could find a queue's buffer by that number. The real one is the kernel's MEM_MAP selector with the
+// buffer's handle, the caller's flags and the asked length; munmap is MEM_UNMAP with the handle and the DSP's
+// own address from the map.
+static void buffer_maps(void)
+{
+    unsigned char *a = (unsigned char *)rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, 4096);
+    unsigned char *b = (unsigned char *)rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, 8192);
+    unsigned char *c = (unsigned char *)rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, 4096);
+    CHECK(a && b && c);
+    const int fa = rpcmem_to_fd(a), fb = rpcmem_to_fd(b), fc = rpcmem_to_fd(c);
+    uint64_t bytes = 0;
+    CHECK_S(pf_rpcmem_by_handle(fa, &bytes), 0);
+    CHECK_EQ(bytes, 4096);
+    CHECK_S(pf_rpcmem_by_handle(fb, &bytes), 0);
+    CHECK_EQ(bytes, 8192);
+    CHECK(pf_rpcmem_by_handle(99, &bytes) != 0);
+    CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, fa, a, 0, 4096, FASTRPC_MAP_FD), 0);
+    CHECK_EQ(gFake.memMapCalls, 1);
+    CHECK_EQ(gFake.lastMapFd, fa);
+    CHECK_EQ(gFake.lastMapFlags, 2);                     // FASTRPC_MAP_FD reaches the kernel as it is
+    CHECK_EQ(gFake.lastMapLength, 4096);
+    // the queue's own buffers: the current domain (-1), the system heap's internal entry the reference uses
+    void *noreg = rpcmem_alloc_internal(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS | RPCMEM_HEAP_NOREG, 1024);
+    CHECK(noreg);
+    CHECK(((uintptr_t)noreg & 4095) == 0);               // the alignment dspqueue checks for
+    CHECK(rpcmem_to_fd(noreg) > 0);
+    CHECK_S(fastrpc_mmap(-1, rpcmem_to_fd(noreg), noreg, 0, 1024, FASTRPC_MAP_FD), 0);
+    CHECK_EQ(gFake.lastMapFd, rpcmem_to_fd(noreg));
+    // the other flags ggml-hexagon asks for: the delayed map (tensor buffers and the fence), its extended form
+    // (weights) and the unmapped CPU side
+    CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, fb, b, 0, 8192, FASTRPC_MAP_FD_DELAYED), 0);
+    CHECK_EQ(gFake.lastMapFlags, 3);
+    CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, fb, b, 0, 8192, FASTRPC_MAP_FD_DELAYED), AEE_EALREADY);   // once per fd
+    CHECK_EQ(gFake.memMapCalls, 3);
+    CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, fc, c, 0, 4096, FASTRPC_MAP_FD_DELAYED_EXTENDED), 0);
+    CHECK_EQ(gFake.lastMapFlags, 0x103);
+    CHECK_S(fastrpc_munmap(CDSP_DOMAIN_ID, fc, c, 4096), 0);
+    CHECK_EQ(gFake.lastUnmapFd, fc);
+    CHECK_EQ(gFake.lastUnmapVaddr, 0x100000000ull + (uint64_t)fc * 0x100000ull);
+    CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, fc, c, 0, 4096, FASTRPC_MAP_FD_NOMAP), 0);
+    CHECK_EQ(gFake.lastMapFlags, 16);
+    CHECK_S(fastrpc_munmap(CDSP_DOMAIN_ID, fc, c, 4096), 0);
+    // the client-side guards (the reference library's): the domain, the fd, the offset, the length, the flags
+    const unsigned calls = gFake.memMapCalls;
+    CHECK_S(fastrpc_mmap(ADSP_DOMAIN_ID, fc, c, 0, 4096, FASTRPC_MAP_FD), AEE_EBADPARM);
+    CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, -1, c, 0, 4096, FASTRPC_MAP_FD), AEE_EBADPARM);
+    CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, fc, c, 4096, 4096, FASTRPC_MAP_FD), AEE_EBADPARM);
+    CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, fc, c, 0, 0, FASTRPC_MAP_FD), AEE_EBADPARM);
+    CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, fc, c, 0, 4096, FASTRPC_MAP_RESERVED), AEE_EBADPARM);
+    CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, fc, c, 0, 4096, (enum fastrpc_map_flags)17), AEE_EBADPARM);
+    CHECK_S(fastrpc_munmap(ADSP_DOMAIN_ID, fa, a, 4096), AEE_EBADPARM);
+    CHECK_S(fastrpc_munmap(CDSP_DOMAIN_ID, -1, a, 4096), AEE_EBADPARM);
+    CHECK_EQ(gFake.memMapCalls, calls);
+    // a kernel without the selectors (the S3 user client): unsupported, and nothing is registered
+    PfTransport old = *pf_transport_override;
+    old.mem_map = nullptr;
+    old.mem_unmap = nullptr;
+    pf_transport_override = &old;
+    void *va = nullptr;
+    size_t size = 0;
+    CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, fc, c, 0, 4096, FASTRPC_MAP_FD), AEE_EUNSUPPORTED);
+    CHECK_S(fastrpc_buffer_ref(CDSP_DOMAIN_ID, fc, 0, &va, &size), AEE_ENOSUCHMAP);
+    CHECK_S(fastrpc_munmap(CDSP_DOMAIN_ID, fb, b, 8192), AEE_EUNSUPPORTED);
+    pf_transport_override = &gFakeTransport;
+    // the shell's refusal names itself: unsupported or failed, and no registration stays behind
+    gFake.memMapRefuse = DSP_EUNSUPPORTED;
+    CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, fc, c, 0, 4096, FASTRPC_MAP_FD), AEE_EUNSUPPORTED);
+    gFake.memMapRefuse = (int)0x80000406u;
+    CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, fc, c, 0, 4096, FASTRPC_MAP_FD), AEE_EFAILED);
+    CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, fc, c, 0, 8192, FASTRPC_MAP_FD), AEE_EBADPARM);   // over the buffer: EINVAL
+    CHECK_S(fastrpc_buffer_ref(CDSP_DOMAIN_ID, fc, 0, &va, &size), AEE_ENOSUCHMAP);
+    // fastrpc_buffer_ref: the lookup the queue packet paths make (the address and the length as mapped), and
+    // the references a packet's REF/DEREF flags move. The mmap itself holds one.
+    CHECK_S(fastrpc_buffer_ref(CDSP_DOMAIN_ID, fa, 0, &va, &size), 0);
+    CHECK(va == a);
+    CHECK_S(size, 4096);
+    CHECK_S(fastrpc_buffer_ref(-1, 99, 0, &va, &size), AEE_ENOSUCHMAP);
+    CHECK_S(fastrpc_buffer_ref(ADSP_DOMAIN_ID, fa, 0, &va, &size), AEE_EBADPARM);
+    CHECK_S(fastrpc_buffer_ref(CDSP_DOMAIN_ID, fa, 1, nullptr, nullptr), 0);              // REF
+    CHECK_S(fastrpc_munmap(CDSP_DOMAIN_ID, fa, a, 4096), AEE_EBADPARM);                   // a packet still holds it
+    CHECK_S(fastrpc_buffer_ref(CDSP_DOMAIN_ID, fa, -1, nullptr, nullptr), 0);             // DEREF
+    CHECK_S(fastrpc_buffer_ref(CDSP_DOMAIN_ID, fa, -1, nullptr, nullptr), AEE_EBADPARM);  // not the mmap's own
+    CHECK_S(fastrpc_buffer_ref(CDSP_DOMAIN_ID, fa, 2, nullptr, nullptr), AEE_ERPC);
+    CHECK_S(fastrpc_munmap(CDSP_DOMAIN_ID, fa, a, 4096), 0);
+    CHECK_EQ(gFake.lastUnmapFd, fa);
+    CHECK_EQ(gFake.lastUnmapVaddr, 0x100000000ull + (uint64_t)fa * 0x100000ull);
+    CHECK_EQ(gFake.lastMapLength, 4096);
+    CHECK_S(fastrpc_buffer_ref(CDSP_DOMAIN_ID, fa, 0, &va, &size), AEE_ENOSUCHMAP);
+    CHECK_S(fastrpc_munmap(CDSP_DOMAIN_ID, fa, a, 4096), AEE_ENOSUCHMAP);
+    // the fake shell refuses the unmap: failed, and the registration stays (the kernel keeps the buffer too)
+    gFake.nextTransportError = EIO;
+    CHECK_S(fastrpc_munmap(CDSP_DOMAIN_ID, fb, b, 8192), AEE_EFAILED);
+    CHECK_S(fastrpc_buffer_ref(CDSP_DOMAIN_ID, fb, 0, &va, &size), 0);
+    CHECK(va == b);
+    CHECK_S(size, 8192);
+    CHECK_S(fastrpc_munmap(CDSP_DOMAIN_ID, fb, b, 8192), 0);
+    CHECK_S(fastrpc_munmap(CDSP_DOMAIN_ID, rpcmem_to_fd(noreg), noreg, 1024), 0);
+    // the registry by handle follows the free
+    rpcmem_free(noreg);
+    CHECK(pf_rpcmem_by_handle(fc, &bytes) == 0);
+    rpcmem_free(a);
+    rpcmem_free(b);
+    rpcmem_free(c);
+    CHECK(pf_rpcmem_by_handle(fc, &bytes) != 0);
+}
+
+// ---- the session controls ggml-hexagon's session init makes, and the capability query ----
+// The first port answered every session control AEE_EUNSUPPORTED. The backend's session init needs four of
+// them before it opens its module: the unsigned-module switch (it gives up on an error), the effective domain
+// (tolerated), the session URI (it then builds its own with domain and session keys the shell was never shown)
+// and, later, the dspsignal capabilities (unsupported ones are only warned about).
+static void session_controls(void)
+{
+    struct remote_rpc_control_unsigned_module um = {CDSP_DOMAIN_ID, 1};
+    CHECK_S(remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &um, sizeof um), 0);
+    um.domain = -1;
+    CHECK_S(remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &um, sizeof um), 0);
+    um.domain = ADSP_DOMAIN_ID;
+    CHECK_S(remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &um, sizeof um), AEE_EBADPARM);   // the one DSP
+    CHECK_S(remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &um, sizeof um - 1), AEE_EBADPARM);
+    CHECK_S(remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, nullptr, sizeof um), AEE_EBADPARM);
+
+    remote_rpc_effective_domain_id_t eff = {};
+    eff.domain_name = const_cast<char *>(CDSP_DOMAIN_NAME);
+    eff.domain_name_len = 4;
+    eff.effective_domain_id = 0xdeadbeef;
+    CHECK_S(remote_session_control(FASTRPC_GET_EFFECTIVE_DOMAIN_ID, &eff, sizeof eff), 0);
+    CHECK_EQ(eff.effective_domain_id, CDSP_DOMAIN_ID);
+    eff.session_id = 1;
+    CHECK_S(remote_session_control(FASTRPC_GET_EFFECTIVE_DOMAIN_ID, &eff, sizeof eff), AEE_ENOSESSION);
+    eff.session_id = 0;
+    eff.domain_name = const_cast<char *>("adsp");
+    CHECK_S(remote_session_control(FASTRPC_GET_EFFECTIVE_DOMAIN_ID, &eff, sizeof eff), AEE_EBADPARM);
+    eff.domain_name = nullptr;
+    CHECK_S(remote_session_control(FASTRPC_GET_EFFECTIVE_DOMAIN_ID, &eff, sizeof eff), AEE_EBADPARM);
+
+    // GET_URI: the one PD's URI is the module's own (the reference appends &_dom= and &_session= and strips
+    // them before the open); the size rule is the reference's
+    const char *htp = "file:///libggml-htp-v79.so?htp_iface_skel_handle_invoke&_modver=1.0";
+    char uri[160];
+    memset(uri, 'x', sizeof uri);
+    remote_rpc_get_uri_t u = {};
+    u.domain_name = const_cast<char *>(CDSP_DOMAIN_NAME);
+    u.domain_name_len = 4;
+    u.module_uri = const_cast<char *>(htp);
+    u.module_uri_len = (uint32_t)strlen(htp);
+    u.uri = uri;
+    u.uri_len = sizeof uri;
+    CHECK_S(remote_session_control(FASTRPC_GET_URI, &u, sizeof u), 0);
+    CHECK(!strcmp(uri, htp));
+    CHECK_EQ(strlen(uri), strlen(htp));
+    u.uri_len = strlen(htp);
+    CHECK_S(remote_session_control(FASTRPC_GET_URI, &u, sizeof u), AEE_EBADSIZE);        // no room for the NUL
+    u.uri_len = (uint32_t)strlen(htp) + 1;
+    CHECK_S(remote_session_control(FASTRPC_GET_URI, &u, sizeof u), 0);
+    u.uri_len = 0;
+    CHECK_S(remote_session_control(FASTRPC_GET_URI, &u, sizeof u), AEE_EBADSIZE);
+    u.uri_len = sizeof uri;
+    u.uri = nullptr;
+    CHECK_S(remote_session_control(FASTRPC_GET_URI, &u, sizeof u), AEE_EBADPARM);
+    u.uri = uri;
+    u.session_id = 2;
+    CHECK_S(remote_session_control(FASTRPC_GET_URI, &u, sizeof u), AEE_ENOSESSION);
+    u.session_id = 0;
+    u.domain_name = const_cast<char *>("cdsp1");
+    CHECK_S(remote_session_control(FASTRPC_GET_URI, &u, sizeof u), AEE_EBADPARM);
+    u.domain_name = const_cast<char *>(CDSP_DOMAIN_NAME);
+    u.module_uri = nullptr;
+    CHECK_S(remote_session_control(FASTRPC_GET_URI, &u, sizeof u), AEE_EBADPARM);
+    // everything else stays unsupported (dspqueue only warns about the status notifications)
+    remote_rpc_notif_register_t reg = {};
+    reg.domain = CDSP_DOMAIN_ID;
+    CHECK_S(remote_session_control(FASTRPC_REGISTER_STATUS_NOTIFICATIONS, &reg, sizeof reg), AEE_EUNSUPPORTED);
+    uint32_t v = 0;
+    CHECK_S(remote_session_control(FASTRPC_THREAD_PARAMS, &v, 4), AEE_EUNSUPPORTED);
+    CHECK_S(remote_session_control(FASTRPC_RESERVE_NEW_SESSION, &v, 4), AEE_EUNSUPPORTED);
+    CHECK_S(remote_session_control(999, &v, 4), AEE_EUNSUPPORTED);
+    // fastrpc_get_cap: the driver's own dspsignal attribute is answered here (there is none, so dspqueue takes
+    // its FastRPC-signal path); a DSP attribute goes through the capability query
+    const unsigned infos = gFake.infoCalls;
+    uint32_t cap = 1;
+    CHECK_S(fastrpc_get_cap(CDSP_DOMAIN_ID, 259, &cap), 0);        // DSPSIGNAL_DRIVER_SUPPORT
+    CHECK_EQ(cap, 0);
+    CHECK_EQ(gFake.infoCalls, infos);
+    CHECK_S(fastrpc_get_cap((uint32_t)-1, 259, &cap), 0);
+    cap = 0;
+    CHECK_S(fastrpc_get_cap(CDSP_DOMAIN_ID, 130, &cap), 0);        // DSPSIGNAL_DSP_SUPPORT: the DSP's word
+    CHECK_EQ(cap, 0x12345678);
+    CHECK_EQ(gFake.infoCalls, infos + 1);
+    CHECK_S(fastrpc_get_cap(ADSP_DOMAIN_ID, 130, &cap), AEE_EBADPARM);
+    CHECK_S(fastrpc_get_cap(CDSP_DOMAIN_ID, 260, &cap), AEE_EBADPARM);
+    CHECK_S(fastrpc_get_cap(CDSP_DOMAIN_ID, 130, nullptr), AEE_EBADPARM);
+}
+
+// ---- the invoke's wait form (the queue library's signal wait) ----
+static void wait_invoke(void)
+{
+    remote_handle h = INVALID_HANDLE;
+    CHECK_S(remote_handle_open(CALC_URI, &h), 0);
+    int a = 2, b = 3, c = 0;
+    remote_arg pra[3];
+    pra[0].buf.pv = &a; pra[0].buf.nLen = 4;
+    pra[1].buf.pv = &b; pra[1].buf.nLen = 4;
+    pra[2].buf.pv = &c; pra[2].buf.nLen = 4;
+    // it rides the transport's wait form with the limit it was given, staged like any invoke
+    CHECK_S(pf_invoke_wait(h, REMOTE_SCALARS_MAKE(2, 2, 1), pra, 0), 0);
+    CHECK_EQ(c, 5);
+    CHECK_EQ(gFake.waitInvokeCalls, 1);
+    CHECK_EQ(gFake.lastWaitTimeoutMs, 0);                 // no limit
+    CHECK_EQ(gFake.lastIn.handle, 21);
+    CHECK_EQ(gFake.lastIn.sc, REMOTE_SCALARS_MAKE(2, 2, 1));
+    CHECK_EQ(gFake.lastIn.args[2].attr, 1);
+    c = 0;
+    CHECK_S(pf_invoke_wait(h, REMOTE_SCALARS_MAKE(2, 2, 1), pra, 4000), 0);
+    CHECK_EQ(c, 5);
+    CHECK_EQ(gFake.lastWaitTimeoutMs, 4000);
+    CHECK_S(pf_invoke_wait(h, REMOTE_SCALARS_MAKE(0, 0, 1), nullptr, 0), AEE_EBADPARM);   // an out arg needs its array
+    // a transport without the wait form (the S3 user client's port): the plain invoke answers the same
+    PfTransport old = *pf_transport_override;
+    old.invoke_wait = nullptr;
+    pf_transport_override = &old;
+    c = 0;
+    CHECK_S(pf_invoke_wait(h, REMOTE_SCALARS_MAKE(2, 2, 1), pra, 0), 0);
+    CHECK_EQ(c, 5);
+    CHECK_EQ(gFake.waitInvokeCalls, 2);
+    pf_transport_override = &gFakeTransport;
+    // the transport's errors come back as they are, and so does the DSP's status
+    gFake.nextTransportError = ETIMEDOUT;
+    CHECK_S(pf_invoke_wait(h, REMOTE_SCALARS_MAKE(2, 2, 1), pra, 0), ETIMEDOUT);
+    CHECK_S(pf_invoke_wait(h, REMOTE_SCALARS_MAKE(4, 2, 1), pra, 0), (int)0x80000414u);
+    CHECK_S(remote_handle_close(h), 0);
+}
+
 int main()
 {
     absent_driver();          // first: pins the no-driver path before anything caches a transport
@@ -748,6 +1038,9 @@ int main()
     mapped_args();
     rpcmem_errors();
     controls_and_info();
+    buffer_maps();
+    session_controls();
+    wait_invoke();
     reconnect_after_invoke_errors(fake);
     pf_transport_override = nullptr;
     // the seam cleared: the cached no-driver transport answers again

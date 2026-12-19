@@ -5,10 +5,16 @@
 // user-client selector, the pool buffers through IOConnectMapMemory64 (uncached: kIOMapWriteCombineCache, the
 // clientMemoryForType contract). Error mapping: IOReturn → errno (kIOReturnError answers EIO; the DSP's
 // retval travels separately from the IOReturn transport status).
+// The dspqueue step adds the kernel's two new selectors (mem map / mem unmap: selectors 8 and 9) and the
+// invoke's wait option (an 8-byte trailer after the args, passed with the structure's exact size), and names
+// a failed allocation's leg under PIANO_FASTRPC_TRACE=1 (pad2's D2 r2 run could not say whether ALLOC or the
+// mapping failed).
 #include "cdsprpc_darwin.h"
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/errno.h>
 
 static int krErr(kern_return_t kr) {
@@ -17,14 +23,40 @@ static int krErr(kern_return_t kr) {
     case kIOReturnBadArgument: return EINVAL;
     case kIOReturnTimeout: return ETIMEDOUT;
     case kIOReturnUnsupported: return ENOTTY;
+    case kIOReturnBusy: return EBUSY;
     default: return EIO;
     }
+}
+
+static int traceEnabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("PIANO_FASTRPC_TRACE");
+        cached = (e && e[0] && e[0] != '0') ? 1 : 0;
+    }
+    return cached;
 }
 
 static int tInvoke(PfTransport *t, const struct PfDspInvokeIn *in, struct PfDspInvokeOut *out) {
     size_t outSize = sizeof *out;
     const kern_return_t kr = IOConnectCallMethod((io_connect_t)t->ctx, PF_UC_SEL_INVOKE, NULL, 0, in,
                                                  sizeof *in, NULL, NULL, out, &outSize);
+    if (kr == KERN_SUCCESS && outSize < sizeof *out) return EINVAL;
+    return krErr(kr);
+}
+
+/* The wait form: the same selector, the structure cut to its exact size (header, the args, the option), which is
+ * how the kernel tells the option is there. */
+static int tInvokeWait(PfTransport *t, const struct PfDspInvokeIn *in, uint32_t timeout_ms, struct PfDspInvokeOut *out) {
+    struct PfDspInvokeOpt opt = {timeout_ms, 0};
+    size_t inSize = offsetof(struct PfDspInvokeIn, args) + in->n * sizeof(struct PfDspArg) + sizeof opt;
+    uint8_t buffer[offsetof(struct PfDspInvokeIn, args) + PF_UC_MAX_ARGS * sizeof(struct PfDspArg) + sizeof opt];
+    if (in->n > PF_UC_MAX_ARGS) return EINVAL;
+    memcpy(buffer, in, offsetof(struct PfDspInvokeIn, args) + in->n * sizeof(struct PfDspArg));
+    memcpy(buffer + offsetof(struct PfDspInvokeIn, args) + in->n * sizeof(struct PfDspArg), &opt, sizeof opt);
+    size_t outSize = sizeof *out;
+    const kern_return_t kr = IOConnectCallMethod((io_connect_t)t->ctx, PF_UC_SEL_INVOKE, NULL, 0, buffer, inSize,
+                                                 NULL, NULL, out, &outSize);
     if (kr == KERN_SUCCESS && outSize < sizeof *out) return EINVAL;
     return krErr(kr);
 }
@@ -36,7 +68,10 @@ static int tAlloc(PfTransport *t, uint32_t bytes, uint32_t flags, int32_t *handl
     const kern_return_t kr = IOConnectCallMethod((io_connect_t)t->ctx, PF_UC_SEL_ALLOC, NULL, 0, &in,
                                                  sizeof in, NULL, NULL, &out, &outSize);
     const int rc = krErr(kr);
-    if (rc) return rc;
+    if (rc) {
+        if (traceEnabled()) fprintf(stderr, "fastrpc-user: ALLOC(%u) failed: kr=0x%x errno=%d\n", bytes, kr, rc);
+        return rc;
+    }
     if (outSize < sizeof out || out.fd <= 0) return EINVAL;
     *handle = out.fd;
     return 0;
@@ -57,7 +92,10 @@ static int tMap(PfTransport *t, int32_t handle, void **addr, uint64_t *bytes) {
     const kern_return_t kr = IOConnectMapMemory64((io_connect_t)t->ctx, (uint32_t)handle, mach_task_self(),
                                                   &address, &len, kIOMapAnywhere | kIOMapWriteCombineCache);
     const int rc = krErr(kr);
-    if (rc) return rc;
+    if (rc) {
+        if (traceEnabled()) fprintf(stderr, "fastrpc-user: MAP(handle %d) failed: kr=0x%x errno=%d\n", handle, kr, rc);
+        return rc;
+    }
     *addr = (void *)(uintptr_t)address;
     *bytes = (uint64_t)len;
     return 0;
@@ -83,6 +121,37 @@ static int tGetInfo(PfTransport *t, uint32_t attribute_id, uint32_t *capability)
     return 0;
 }
 
+static int tMemMap(PfTransport *t, int32_t handle, uint32_t flags, uint64_t offset, uint64_t length,
+                   uint64_t *vaddrout, int32_t *dspStatus) {
+    const struct PfDspMemMapIn in = {handle, flags, offset, length};
+    struct PfDspMemMapOut out = {0, 0, 0};
+    size_t outSize = sizeof out;
+    const kern_return_t kr = IOConnectCallMethod((io_connect_t)t->ctx, PF_UC_SEL_MEM_MAP, NULL, 0, &in, sizeof in,
+                                                 NULL, NULL, &out, &outSize);
+    const int rc = krErr(kr);
+    if (rc == EIO && outSize >= sizeof out && out.dsp) {
+        if (traceEnabled())
+            fprintf(stderr, "fastrpc-user: MEM_MAP(handle %d, flags %#x, %llu bytes) refused by the DSP: 0x%x\n",
+                    handle, flags, (unsigned long long)length, (unsigned)out.dsp);
+        *dspStatus = (int32_t)out.dsp;
+    }
+    if (rc) return rc;
+    if (outSize < sizeof out) return EINVAL;
+    *vaddrout = out.vaddrout;
+    return 0;
+}
+
+static int tMemUnmap(PfTransport *t, int32_t handle, uint64_t vaddrout, uint64_t length, int32_t *dspStatus) {
+    const struct PfDspMemUnmapIn in = {handle, 0, vaddrout, length};
+    struct PfDspSimpleOut out = {0, 0};
+    size_t outSize = sizeof out;
+    const kern_return_t kr = IOConnectCallMethod((io_connect_t)t->ctx, PF_UC_SEL_MEM_UNMAP, NULL, 0, &in, sizeof in,
+                                                 NULL, NULL, &out, &outSize);
+    const int rc = krErr(kr);
+    if (rc == EIO && outSize >= sizeof out && out.value) *dspStatus = (int32_t)out.value;
+    return rc;
+}
+
 static void tClose(PfTransport *t) {
     if (t->ctx) IOServiceClose((io_connect_t)t->ctx);
     t->ctx = 0;
@@ -95,7 +164,7 @@ PfTransport *pf_darwin_open(void) {
     const kern_return_t kr = IOServiceOpen(service, mach_task_self(), 0, &connect);
     IOObjectRelease(service);
     if (kr != KERN_SUCCESS) return NULL;
-    PfTransport *t = (PfTransport *)malloc(sizeof *t);
+    PfTransport *t = (PfTransport *)calloc(1, sizeof *t);
     if (!t) {
         IOServiceClose(connect);
         return NULL;
@@ -108,5 +177,8 @@ PfTransport *pf_darwin_open(void) {
     t->unmap = tUnmap;
     t->get_info = tGetInfo;
     t->close = tClose;
+    t->mem_map = tMemMap;
+    t->mem_unmap = tMemUnmap;
+    t->invoke_wait = tInvokeWait;
     return t;
 }

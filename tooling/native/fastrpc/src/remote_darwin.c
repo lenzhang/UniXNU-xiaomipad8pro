@@ -11,7 +11,19 @@
 #include "AEEStdErr.h"
 #include "transport.h"
 #include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+
+static int pfTraceEnabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("PIANO_FASTRPC_TRACE");
+        cached = (e && e[0] && e[0] != '0') ? 1 : 0;
+    }
+    return cached;
+}
 
 PfTransport *pf_transport_override = NULL;
 static pthread_once_t gOnce = PTHREAD_ONCE_INIT;
@@ -172,24 +184,210 @@ int remote_handle64_control(remote_handle64 h, uint32_t req, void *data, uint32_
     (void)h; (void)req; (void)data; (void)datalen;
     return AEE_EUNSUPPORTED;
 }
+/* ---- the session controls ggml-hexagon's session init makes before it opens anything ----
+ * The kernel boots one unsigned PD and every client shares it: there is one domain (the CDSP) and one session
+ * (0). The four requests the backend's session init needs are answered for that PD, the way the reference library
+ * answers them for a session of its own (fastrpc_apps_user.c's remote_session_control); everything else, among it
+ * the PD status notifications, is AEE_EUNSUPPORTED (dspqueue only warns about those). */
+static int queueDomain(int domain) {return domain == -1 || domain == CDSP_DOMAIN_ID;}
+
+static int sessionControl(uint32_t req, void *data, uint32_t datalen) {
+    switch (req) {
+    case DSPRPC_CONTROL_UNSIGNED_MODULE: {
+        struct remote_rpc_control_unsigned_module *u = (struct remote_rpc_control_unsigned_module *)data;
+        if (datalen != sizeof *u || !u || !queueDomain(u->domain)) return AEE_EBADPARM;
+        return 0;                                   /* the one PD there is already the unsigned shell's */
+    }
+    case FASTRPC_GET_EFFECTIVE_DOMAIN_ID: {
+        remote_rpc_effective_domain_id_t *eff = (remote_rpc_effective_domain_id_t *)data;
+        if (datalen != sizeof *eff || !eff || !eff->domain_name) return AEE_EBADPARM;
+        if (strcmp(eff->domain_name, CDSP_DOMAIN_NAME)) return AEE_EBADPARM;   /* the one DSP there is */
+        if (eff->session_id != 0) return AEE_ENOSESSION;      /* no second session on this driver */
+        eff->effective_domain_id = CDSP_DOMAIN_ID;
+        return 0;
+    }
+    case FASTRPC_GET_URI: {
+        remote_rpc_get_uri_t *u = (remote_rpc_get_uri_t *)data;
+        if (datalen != sizeof *u || !u || !u->domain_name) return AEE_EBADPARM;
+        if (strcmp(u->domain_name, CDSP_DOMAIN_NAME)) return AEE_EBADPARM;    /* the one DSP there is */
+        if (!u->module_uri || !u->module_uri_len) return AEE_EBADPARM;
+        if (u->session_id != 0) return AEE_ENOSESSION;
+        if (!u->uri) return AEE_EBADPARM;
+        /* The reference appends the domain and the session to the module URI and strips them again before the
+         * open. Here they name the one PD there is, so the URI collapses to the module's own. The size rule is
+         * the reference's: the caller's room must hold the URI and its NUL, or the answer is AEE_EBADSIZE. */
+        const size_t room = strlen(u->module_uri) + 1;
+        if (u->uri_len < room) return AEE_EBADSIZE;
+        memcpy(u->uri, u->module_uri, room);
+        return 0;
+    }
+    default:
+        return AEE_EUNSUPPORTED;
+    }
+}
+
 int remote_session_control(uint32_t req, void *data, uint32_t datalen) {
-    (void)req; (void)data; (void)datalen;
-    return AEE_EUNSUPPORTED;
+    return sessionControl(req, data, datalen);
 }
 
 void remote_register_buf(void *buf, int size, int fd) {(void)buf; (void)size; (void)fd;}
 void remote_register_buf_attr(void *buf, int size, int fd, int attr) {(void)buf; (void)size; (void)fd; (void)attr;}
 
-/* The SDK's fastrpc_mmap pair (upstream maps a dma-buf fd into the DSP's remote heap; ggml-hexagon resolves
- * them and requires both). On this port a DMA buffer is DSP-reachable from the moment rpcmem maps it —
- * every invoke arg carries the buffer's DSP address — so the pair are 0-answering no-ops. The fd is the
- * user client's buffer handle (rpcmem_to_fd's value); the kernel's MMAP/MUNMAP selectors stay for the
- * remote-heap flow (S3's INIT_MMAP path). */
+/* ---- fastrpc_mmap: the buffer registrations the queue library needs ----
+ * The SDK's fastrpc_mmap (upstream fastrpc_mem.c's) maps a DMA buffer's fd into the DSP process and tags the
+ * mapping with that fd: DSP code then finds the buffer by the number (dspqueue's process state and queue buffer,
+ * and every buffer a queue packet refers to; fastrpc_buffer_ref answers the packet paths' lookups). Here the fd is
+ * the user client's buffer handle: the kernel's MEM_MAP selector registers the buffer with the shell under that
+ * number, and MEM_UNMAP ends it. The first port answered 0 and did nothing, which left the shell without the
+ * table entry dspqueue's create_queue resolves: dspqueue_create then could not work.
+ * One registration per fd (a second map is AEE_EALREADY, as upstream's list answers), held by the caller's
+ * references: dspqueue packets add (REF) and drop (DEREF) them, and the munmap refuses while one is outstanding. */
+#define PF_MAP_SLOTS 128u
+struct PfMapRec {
+    int32_t fd;
+    uint32_t refs;
+    uint64_t length, vaddr;
+    void *va;
+};
+static struct PfMapRec gMaps[PF_MAP_SLOTS];
+static pthread_mutex_t gMapLock = PTHREAD_MUTEX_INITIALIZER;
+
+static struct PfMapRec *mapOf(int fd) {
+    for (unsigned i = 0; i < PF_MAP_SLOTS; ++i)
+        if (gMaps[i].fd == fd) return &gMaps[i];
+    return NULL;
+}
+static struct PfMapRec *mapSlot(void) {
+    for (unsigned i = 0; i < PF_MAP_SLOTS; ++i)
+        if (gMaps[i].fd == 0) return &gMaps[i];
+    return NULL;
+}
+static int mapFlagsOk(uint32_t flags) {
+    /* upstream: 0 <= flags < FASTRPC_MAP_MAX (FASTRPC_MAP_FD_NOMAP + 1) and not the reserved one; plus the SDK's
+     * extended form of the delayed map, the one flag above that range ggml-hexagon asks for. */
+    return (flags < 17u && flags != 1u) || flags == (uint32_t)FASTRPC_MAP_FD_DELAYED_EXTENDED;
+}
+
 int fastrpc_mmap(int domain, int fd, void *addr, int offset, size_t length, enum fastrpc_map_flags flags) {
-    (void)domain; (void)fd; (void)addr; (void)offset; (void)length; (void)flags;
+    if (!queueDomain(domain)) return AEE_EBADPARM;
+    if (fd < 0 || offset != 0 || !length) return AEE_EBADPARM;
+    if (!mapFlagsOk((uint32_t)flags)) return AEE_EBADPARM;
+    PfTransport *t = pf_port_transport();
+    if (!t || !t->invoke) return AEE_ECONNREFUSED;
+    if (!t->mem_map) return AEE_EUNSUPPORTED;       /* a kernel without the MEM_MAP selector */
+    /* The slot is taken under the lock before the kernel is asked (with no reference yet: a lookup during the
+     * registration answers AEE_ERPC), so two maps of one fd cannot both reach the kernel. */
+    pthread_mutex_lock(&gMapLock);
+    int nErr = 0;
+    struct PfMapRec *slot = mapOf(fd);
+    if (slot) nErr = AEE_EALREADY;
+    else {
+        slot = mapSlot();
+        if (slot) *slot = (struct PfMapRec){fd, 0, 0, 0, NULL};
+        else nErr = AEE_ENOMEMORY;
+    }
+    pthread_mutex_unlock(&gMapLock);
+    if (nErr) return nErr;
+    uint64_t vaddr = 0;
+    int32_t dspStatus = 0;
+    const int rc = t->mem_map(t, fd, (uint32_t)flags, 0, length, &vaddr, &dspStatus);
+    if (rc) {
+        if (pfTraceEnabled())
+            fprintf(stderr, "fastrpc-user: fastrpc_mmap(fd %d, flags %#x, %zu bytes) -> transport=%d dsp=0x%x\n",
+                    fd, (unsigned)flags, length, rc, (unsigned)dspStatus);
+        pthread_mutex_lock(&gMapLock);
+        if (mapOf(fd) == slot) *slot = (struct PfMapRec){0, 0, 0, 0, NULL};
+        pthread_mutex_unlock(&gMapLock);
+        if (rc == ENOTTY || dspStatus == (int32_t)(DSP_AEE_EOFFSET + AEE_EUNSUPPORTED)) return AEE_EUNSUPPORTED;
+        if (rc == EINVAL) return AEE_EBADPARM;
+        return AEE_EFAILED;
+    }
+    pthread_mutex_lock(&gMapLock);
+    *slot = (struct PfMapRec){fd, 1, length, vaddr, addr};
+    pthread_mutex_unlock(&gMapLock);
     return 0;
 }
+
 int fastrpc_munmap(int domain, int fd, void *addr, size_t length) {
-    (void)domain; (void)fd; (void)addr; (void)length;
+    (void)addr; (void)length;                       /* the reference finds the registration by the fd alone */
+    if (!queueDomain(domain)) return AEE_EBADPARM;
+    if (fd < 0) return AEE_EBADPARM;
+    PfTransport *t = pf_port_transport();
+    if (!t) return AEE_ECONNREFUSED;
+    pthread_mutex_lock(&gMapLock);
+    struct PfMapRec *m = mapOf(fd);
+    int nErr = m ? 0 : AEE_ENOSUCHMAP;
+    if (m && m->refs > 1) nErr = AEE_EBADPARM;      /* references taken by queue packets are still outstanding */
+    pthread_mutex_unlock(&gMapLock);
+    if (nErr) return nErr;
+    if (!t->mem_unmap) return AEE_EUNSUPPORTED;
+    int32_t dspStatus = 0;
+    const int rc = t->mem_unmap(t, fd, m->vaddr, m->length, &dspStatus);
+    if (rc) return rc == ENOTTY ? AEE_EUNSUPPORTED : rc == EINVAL ? AEE_EBADPARM : AEE_EFAILED;
+    pthread_mutex_lock(&gMapLock);
+    if (mapOf(fd) == m) *m = (struct PfMapRec){0, 0, 0, 0, NULL};
+    pthread_mutex_unlock(&gMapLock);
     return 0;
 }
+
+/* The queue packet paths' lookup (upstream fastrpc_mem.c's fastrpc_buffer_ref): the buffer mapped under fd, its
+ * address as mapped and its mapped length; a packet's REF/DEREF flags move the reference count, which the mmap
+ * itself holds once. An fd that was never mapped is AEE_ENOSUCHMAP: dspqueue_write then refuses the packet. */
+int fastrpc_buffer_ref(int domain, int fd, int ref, void **va, size_t *size) {
+    if (!queueDomain(domain)) return AEE_EBADPARM;
+    pthread_mutex_lock(&gMapLock);
+    struct PfMapRec *m = fd >= 0 ? mapOf(fd) : NULL;
+    int nErr = m ? 0 : AEE_ENOSUCHMAP;
+    if (m && !m->refs) nErr = AEE_ERPC;
+    if (!nErr) {
+        if (va) *va = m->va;
+        if (size) *size = (size_t)m->length;
+        if (ref == 1) m->refs++;
+        else if (ref == -1) {
+            if (m->refs == 1) nErr = AEE_EBADPARM;  /* the mmap's own reference: not a packet's to drop */
+            else m->refs--;
+        } else if (ref != 0) nErr = AEE_ERPC;
+    }
+    pthread_mutex_unlock(&gMapLock);
+    return nErr;
+}
+
+/* fastrpc_get_cap (upstream fastrpc_cap.c's): a DSP attribute through the transport's capability query, except
+ * the one the driver itself answers: DSPSIGNAL_DRIVER_SUPPORT (259) is the CPU driver's dspsignal support, and
+ * this driver has none, so dspqueue takes its FastRPC-signal path (the queue's send and receive threads). */
+int fastrpc_get_cap(uint32_t domain, uint32_t attributeID, uint32_t *capability) {
+    if (!queueDomain((int)domain) || !capability || attributeID >= 260u) return AEE_EBADPARM;
+    *capability = 0;
+    if (attributeID == 259u) return 0;              /* DSPSIGNAL_DRIVER_SUPPORT: not this driver */
+    PfTransport *t = pf_port_transport();
+    if (!t || !t->get_info) return AEE_ECONNREFUSED;
+    return t->get_info(t, attributeID, capability);
+}
+
+/* The queue library's signal wait: an invoke that may block as long as the queue lives. */
+int pf_invoke_wait(remote_handle64 h, uint32_t sc, remote_arg *pra, uint32_t timeout_ms) {
+    const uint32_t n = REMOTE_SCALARS_INBUFS(sc) + REMOTE_SCALARS_OUTBUFS(sc);
+    if (!pra && n) return AEE_EBADPARM;
+    struct PfDspInvokeIn in;
+    memset(&in, 0, sizeof in);
+    in.handle = (uint32_t)h;
+    in.sc = sc;
+    static const remote_arg none = {{0}};
+    const int rc = stageArgs(sc, pra ? pra : (remote_arg *)&none, &in);
+    if (rc) return rc;
+    PfTransport *t = pf_port_transport();
+    struct PfDspInvokeOut out;
+    memset(&out, 0, sizeof out);
+    int trc;
+    if (t && t->invoke_wait) trc = t->invoke_wait(t, &in, timeout_ms, &out);
+    else trc = transportInvoke(&in, &out);
+    if (trc) return trc;                            /* a transport errno (positive) */
+    return out.retval;                              /* the DSP's raw status */
+}
+
+/* The port's own structures against the kernel user client's (PianoFastrpcUserClient.cpp's static_asserts). */
+_Static_assert(offsetof(struct PfDspInvokeIn, args) == 16 && sizeof(struct PfDspArg) == 24 &&
+                   sizeof(struct PfDspInvokeIn) == 784 && sizeof(struct PfDspInvokeOpt) == 8 &&
+                   sizeof(struct PfDspMemMapIn) == 24 && sizeof(struct PfDspMemMapOut) == 16 &&
+                   sizeof(struct PfDspMemUnmapIn) == 24,
+               "the user client's structures: the kernel side's sizes");

@@ -38,6 +38,18 @@ int pf_rpcmem_lookup(const void *buf, int32_t *handle, uint64_t *bytes) {
     return r ? 0 : -1;
 }
 
+/* The same registry by the user client's handle (rpcmem_to_fd's value): the number a DSP-side table knows the
+ * buffer by once fastrpc_mmap registered it. */
+int pf_rpcmem_by_handle(int32_t handle, uint64_t *bytes) {
+    pthread_mutex_lock(&gLock);
+    const struct PfRpcmemRec *r = NULL;
+    for (unsigned i = 0; i < PF_RPCMEM_SLOTS; ++i)
+        if (gRec[i].used && gRec[i].handle == handle) {r = &gRec[i]; break;}
+    if (r && bytes) *bytes = r->bytes;
+    pthread_mutex_unlock(&gLock);
+    return r ? 0 : -1;
+}
+
 void rpcmem_init(void) {}
 void rpcmem_deinit(void) {}
 
@@ -79,6 +91,14 @@ void *rpcmem_alloc(int heapid, uint32_t flags, int size) {
 }
 
 void *rpcmem_alloc2(int heapid, uint32_t flags, size_t size) {
+    return allocInternal(heapid, flags, size);
+}
+
+/* The reference library's internal entry (rpcmem_internal.h's), the one dspqueue allocates its process state and
+ * queue buffers with: RPCMEM_HEAP_NOREG says "do not register it with every session", which on this port is the
+ * only behaviour there is (a buffer is DSP-reachable from its mapping on, flags are accepted and ignored), and the
+ * 4 KiB alignment the queue checks for is the mapping's. */
+void *rpcmem_alloc_internal(int heapid, uint32_t flags, size_t size) {
     return allocInternal(heapid, flags, size);
 }
 

@@ -178,6 +178,17 @@ void* rpcmem_alloc(int heapid, uint32_t flags, int size);
 void* rpcmem_alloc2(int heapid, uint32_t flags, size_t size);
 
 /**
+ * The reference library's internal entry (its rpcmem_internal.h's; Darwin port addition): the same allocation
+ * as rpcmem_alloc2, the heap id and the flags (RPCMEM_HEAP_NOREG among them) accepted and ignored as everywhere on
+ * this port, and the mapping page-aligned. dspqueue allocates its process state and queue buffers with it.
+ * @param[in] heapid  Heap ID (ignored: every non-secure heap is the kernel's pool).
+ * @param[in] flags   Flags (ignored).
+ * @param[in] size    Buffer size to allocate.
+ * @return            Pointer to the buffer on success; NULL on failure.
+ */
+void* rpcmem_alloc_internal(int heapid, uint32_t flags, size_t size);
+
+/**
  * Allocate a buffer with default settings.
  * @param[in] size  Size of the buffer to be allocated.
  * @return          Pointer to the allocated memory buffer.
