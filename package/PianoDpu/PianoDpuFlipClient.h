@@ -68,11 +68,12 @@ constexpr uintptr_t kPianoDpuScalePrepare = 3, kPianoDpuScalePresent = 4;
 constexpr uintptr_t kPianoDpuFlipCursor = 5;
 // The fullscreen-video flip (docs/drivers/dpu.md, "YUV base plane, increment 2"): a PianoDpuVideoRequest. Inert unless piano-dpu-yuv=1
 // (both kexts read the boot-arg; NativeGopDisplay also mirrors it in machdep.piano_dpu_yuv). PianoDpu answers kPianoDpuFlipOff
-// without it, so a caller that asks anyway changes nothing.
+// without it, so a caller that asks anyway changes nothing. Default stays 0 until two-plane windowed 420v underlay exists: QuartzCore
+// 27.3 AppleDisplay::update_display_limits reads IOMFBYUVSupportKey once at display creation and detaches 1:1 windowed 420v.
 constexpr uintptr_t kPianoDpuFlipVideo = 6;
 constexpr uint32_t kPianoDpuVideoVersion = 4;   // in flip.version (the direct request's is 2, the scale request's 3)
 constexpr char kPianoDpuYuvSwitch[] = "piano-dpu-yuv";
-constexpr uint32_t kPianoDpuYuvDefault = 1;   // the one compiled default of piano-dpu-yuv: both kexts read it (args-governed-defaults.txt)
+constexpr uint32_t kPianoDpuYuvDefault = 0;   // the one compiled default of piano-dpu-yuv: both kexts read it (args-governed-defaults.txt)
 constexpr char kPianoDpuYuvSysctl[] = "piano_dpu_yuv";
 constexpr bool pianoDpuYuvEnabled(uint32_t arg) { return arg == 1; }
 constexpr uint32_t kPianoDpuCursorVersion = 1;

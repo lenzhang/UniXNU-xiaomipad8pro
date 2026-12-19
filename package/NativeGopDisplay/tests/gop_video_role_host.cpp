@@ -3,6 +3,7 @@
 // The fullscreen-video role (piano-dpu-yuv, docs/drivers/dpu.md "YUV base plane, increment 2"): classification, the capability keys with
 // the switch off (the values main always published) and on, the unshowable fallback, and the role-form swap.
 #include "GopLayerRoles.h"
+#include "PianoDpuFlipClient.h"
 #include <cstdio>
 #include <initializer_list>
 #include <utility>
@@ -69,7 +70,23 @@ static void testCapability()
   CHECK(on.set(false) && on.capability() == main && !on.live());
   CHECK(!on.set(false));
   CHECK(off.set(true) && off.capability() == kOn);
-  std::puts("GopLayerRoles video: switch 0 keys equal main's, unshowable 420v withdraws the capability once, sysctl re-decides");
+
+  // Compiled default contract (QuickTime windowed 420v regression): QuartzCore 27.3 AppleDisplay::update_display_limits()
+  // reads IOMFBYUVSupportKey / IOMFBYUV420UnSupported once in AppleDisplay::AppleDisplay and never re-reads IORegistry on
+  // runtime setProperty(), while detaching every 1:1 unscaled windowed '420v' movie when latched support is true and punching
+  // (0, 0, 0, 0) into '&BGA'. Until two-plane windowed '420v' hardware underlay exists, the compiled default must stay 0 so
+  // default boot answers {false, true, true} truthfully and CA composites windowed '420v' into '&BGA'.
+  CHECK(kPianoDpuYuvDefault == 0 && !pianoDpuYuvEnabled(kPianoDpuYuvDefault));
+  YuvState bootDefault(pianoDpuYuvEnabled(kPianoDpuYuvDefault));
+  const YuvCapability bootKeys = bootDefault.capability();
+  CHECK(!bootDefault.live() && bootKeys == main);
+  const bool caLatched420vDetach = bootKeys.support && !bootKeys.unsupported420;
+  constexpr Rect qt1080pWindow{640, 528, 1920, 1080};
+  const SlotKind detachedWindowKind =
+      slotKind(2, kFormat420v, 1920, 1080, kW, kH, bootDefault.live(), qt1080pWindow);
+  CHECK(videoUnshowable(detachedWindowKind, kFormat420v));
+  CHECK(!caLatched420vDetach);   // CA never detaches an unshowable windowed 420v on default boot
+  std::puts("GopLayerRoles video: switch 0 keys equal main's, compiled default keeps 420v in CA's composed base, sysctl re-decides");
 }
 
 static void testSwap()

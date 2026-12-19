@@ -8,6 +8,7 @@
 #include "../GopLayerRoles.h"
 #include "../GopSwapInfo.h"
 #include "../../PianoDpu/DpuModes.h"
+#include "../../PianoDpu/PianoDpuFlipClient.h"
 #include "../../PianoDp/DpFake.h"
 #include "../../PianoDp/DpStream.h"
 #include <cassert>
@@ -80,7 +81,7 @@ struct IOService {
   uint64_t getRegistryEntryID() const { return reinterpret_cast<uintptr_t>(this); }
   void registerService(unsigned) { ++rematches; }
 };
-struct OSObject {};
+class OSObject {};
 struct OSDictionary : OSObject {
   uint64_t maxLayers = 0;
   unsigned maxLayersBits = 0;
@@ -448,11 +449,11 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   unsigned maxLayersBits = 0, layerPublications = 0, fMaxLayers = 1;
 };
 
-// piano-dpu-yuv (NativeGopDisplay.cpp's file-scope switch): the boot-arg value the test sets, read by the same yuvInit shape.
-unsigned yuvArg;
+// piano-dpu-yuv (NativeGopDisplay.cpp's file-scope switch): defaults to kPianoDpuYuvDefault like NativeGopDisplay::yuvInit().
+unsigned yuvArg = kPianoDpuYuvDefault;
 gopcompose::YuvState gYuv;
 NativeGopDisplay *gYuvDisplay;
-void yuvInit() { gYuv = gopcompose::YuvState(yuvArg == 1); }
+void yuvInit() { gYuv = gopcompose::YuvState(pianoDpuYuvEnabled(yuvArg)); }
 
 struct {
   uint64_t held, flushed, dropped, dispatched;
@@ -565,8 +566,8 @@ void testCursorLayerPolicy()
     assert(on.start(&nub1) && on.registered);
     assert(on.yuvSupport && !on.yuv420Unsupported && on.yuvPackedUnsupported);
     assert(on.yuvSupportPublications == 1 && on.yuv420Publications == 1 && on.yuvPackedPublications == 1);
-    yuvArg = 0;
-    gYuv = gopcompose::YuvState();
+    yuvArg = kPianoDpuYuvDefault;
+    gYuv = gopcompose::YuvState(pianoDpuYuvEnabled(yuvArg));
   }
 
   // Swap 1952 of 20261117-flash2242 under the two-layer contract: slot 0 cleared, the fullscreen '&BGA' desktop on slot 1,

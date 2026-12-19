@@ -71,9 +71,11 @@ constexpr YuvCapability yuvCapability(bool on)
   return on ? YuvCapability{true, false, true} : YuvCapability{false, true, true};
 }
 
-// The switch (boot-arg piano-dpu-yuv, machdep.piano_dpu_yuv) and what the driver does when CA detaches a 420v it cannot show. The
-// fallback is the capability: QuartzCore's detachable_layer_impl rejects a format whose capability is absent, so the keys are
-// republished unsupported (withdrawn) and CA keeps 420v in its composed base from its next display-limits update (live gate: unverified).
+// The switch (boot-arg piano-dpu-yuv, machdep.piano_dpu_yuv) and what the driver does when CA detaches a 420v it cannot show.
+// QuartzCore 27.3 AppleDisplay::update_display_limits() runs only once in AppleDisplay::AppleDisplay (never re-reading IORegistry on
+// runtime setProperty()), and without YUVLayer_* scaling limits detaches every 1:1 unscaled windowed '420v' movie while punching
+// (0, 0, 0, 0) into '&BGA'. Default boot therefore keeps piano-dpu-yuv=0 ({false, true, true}) until two-plane windowed 420v underlay
+// exists; under explicit piano-dpu-yuv=1 opt-in, YuvState still withdraws the IORegistry keys on the first unshowable 420v.
 // The slot role stays on while the switch is on, so a fullscreen video already in flight keeps showing.
 class YuvState {
   bool live_ = false, withdrawn_ = false;
