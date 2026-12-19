@@ -316,3 +316,14 @@ Host check: bundle case `dm-101-drawable-usage`, which compares Direct's usage
 answers and Core Image's destination verdicts with the system device's for the
 same creation calls and renders through the real Core Image into a Direct
 drawable.
+
+Core Image also logs, once each at error level, "Unable to find a compatible
+slice for binary archive at …/ubershader_archive_bin.metallib" and
+"…/ci_uberwrapper_bin.metallib". That is the designed fallback, not a fault:
+its loader asks `+[_MTLBinaryArchive archiveTypeAtURL:device:error:]`, Metal
+composes the device's slice id from `targetDeviceArchitecture` (Direct's own:
+cpuType 0x01000013, subType 0x130) and finds no slice of that id in Apple's
+archives, so Core Image goes on to compile its kernels from source. Bundle
+case `dm-102-archive-fallback` pins it: the system device loads both archives,
+Core Image's loader and `newBinaryArchiveWithDescriptor:` claim neither on
+Direct, and the latter refuses with `MTLBinaryArchiveErrorInvalidFile`.
