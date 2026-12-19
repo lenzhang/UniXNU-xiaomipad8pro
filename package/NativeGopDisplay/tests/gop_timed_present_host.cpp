@@ -111,6 +111,22 @@ static void testPeriodEstimator()
     assert(phase.anchor && !phase.measuredPeriod);
 }
 
+static void testRearmWithPendingIrq()
+{
+    VblankPhase phase;
+    phase.measuredPeriod = P;
+    phase.park();
+    assert(!phase.observe(edge, P, true));
+    assert(!phase.observe(edge + P / 2, P, true));   // first real edge after a pending IRQ
+    assert(!phase.anchor && phase.measuredPeriod == P);
+    assert(!phase.observe(edge + 3 * P / 2, P, true));
+    assert(phase.anchor == edge + 3 * P / 2 && phase.measuredPeriod == P);
+    phase.park();
+    phase.observe(edge + 4 * P, P, true);
+    phase.observe(edge + 6 * P, P, true);   // the real rate changed
+    assert(!phase.anchor && !phase.measuredPeriod);
+}
+
 static void testCalibratedPrediction()
 {
     const uint64_t now = edge + 20 * P + P / 4;
@@ -139,6 +155,7 @@ int main()
     testPhaseDecision();
     testVblankPhase();
     testPeriodEstimator();
+    testRearmWithPendingIrq();
     testCalibratedPrediction();
-    std::puts("NativeGopDisplay timed-present: 5 cases passed");
+    std::puts("NativeGopDisplay timed-present: 6 cases passed");
 }

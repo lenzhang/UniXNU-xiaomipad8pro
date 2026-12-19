@@ -30,6 +30,7 @@ def methods(path, signatures, revision, optional=()):
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument('--revision', help='read production methods from this Git revision')
+    parser.add_argument('--mutate-idle-window', action='store_true', help='restore the 66-frame idle window')
     args = parser.parse_args()
     dispatch = methods('package/PianoDpu/PianoDpu.cpp', ['IOReturn PianoDpu::callPlatformFunction'], args.revision)
     client = methods('package/PianoDpu/DpuFlip.cpp',
@@ -45,6 +46,8 @@ def main():
     # Model queue processing, then run the production VBL scheduling tail.
     _, schedule = swap_begin.split('    // D6: no tick', 1)
     scheduler = 'IOReturn NativeGopDisplay::scheduleVblank()\n{\n    const uint64_t pacedWake = 0;\n    // D6: no tick' + schedule
+    if args.mutate_idle_window:
+        scheduler = scheduler.replace('goptimed::VblankPhase::kIdleFrames', '(goptimed::VblankPhase::kSpanFrames + 2)')
     with tempfile.TemporaryDirectory() as temp:
         source = Path(temp) / 'vblank_dispatch.cpp'
         source.write_text('\n'.join(['#include "vblank_dispatch_fixture.h"', *dispatch, *client, *display,

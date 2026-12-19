@@ -548,7 +548,7 @@ private:
     // (native-gop-display-vblank-irq=0 never arms it).
     void vblankTick(bool fromIrq);
     static void vblankIrqFired(OSObject *, IOInterruptEventSource *, int);
-    bool vblankArm(bool arm);
+    bool vblankArm(bool arm, bool keepPeriod = false);
     bool vblankReady() const
     {
         return fVblankArg && !fVblankDead && fVblankIrq && !(fExternal && !fPhysical) && !softwarePaced();
@@ -1361,7 +1361,17 @@ static int flagSysctl(struct sysctl_oid *oid, void *arg, int, struct sysctl_req 
 
 // The built-in worker's cumulative counters. Keep them outside the typed allocation.
 static struct sysctl_oid gGpuFenceWatchOid;
+static struct sysctl_oid gIdleVblankOid;
 static uint64_t gGpuWatchWakes, gGpuWatchTimeouts, gGpuFencePollTicks;
+static uint64_t gIdleVblankIrqs, gIdleVblankDisarms;
+
+static int idleVblankSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    char report[96];
+    const int n = snprintf(report, sizeof report, "idle_irqs=%llu disarms=%llu",
+        __atomic_load_n(&gIdleVblankIrqs, __ATOMIC_RELAXED), __atomic_load_n(&gIdleVblankDisarms, __ATOMIC_RELAXED));
+    return SYSCTL_OUT(req, report, n + 1);
+}
 
 static int gpuFenceWaitSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
@@ -2294,8 +2304,18 @@ bool NativeGopDisplay::startOnce(IOService *provider)
     }
     if (fDirectEnabled)
         registerDirectStats();
-    if (!fExternal && !fPhysical)
+    if (!fExternal && !fPhysical) {
         registerFlipTrace();   // machdep.native_gop_flip_trace: the built-in display's presents
+        auto &oid = gIdleVblankOid;
+        oid.oid_parent = &sysctl__machdep_children;
+        oid.oid_number = OID_AUTO;
+        oid.oid_kind = static_cast<int>(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        oid.oid_name = "native_gop_vblank_idle";
+        oid.oid_handler = idleVblankSysctl;
+        oid.oid_fmt = "A";
+        oid.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&oid);
+    }
     GOPLOG("started, display %ux%u at %u Hz, %ux%u mm, %s copies, thumbnail %s%u s (at most %u, 0: no limit)\n",
           display_width(), display_height(), __atomic_load_n(&fRefreshHz, __ATOMIC_RELAXED),
           fWidthMM, fHeightMM, fRefreshPolicy ? "with refresh" : "no refresh",
@@ -2364,6 +2384,10 @@ void NativeGopDisplay::stop(IOService *provider)
     if (!fExternal && gGpuFenceWatchOid.oid_name) {
         sysctl_unregister_oid(&gGpuFenceWatchOid);
         gGpuFenceWatchOid = {};
+    }
+    if (!fExternal && !fPhysical && gIdleVblankOid.oid_name) {
+        sysctl_unregister_oid(&gIdleVblankOid);
+        gIdleVblankOid = {};
     }
     if (fShotRegistered) {
         sysctl_unregister_oid(&fShotOid);   // drains active handlers before the boot mapping is released
@@ -2924,6 +2948,8 @@ void NativeGopDisplay::vblankTick(bool fromIrq)
     if (fromIrq) {
         ++fVblankIrqTicks;
         fVblankMisses = 0;
+        if (fVblIdle && !fExternal)
+            __atomic_fetch_add(&gIdleVblankIrqs, 1, __ATOMIC_RELAXED);
     }
     if (fPhysical) {
         pollDpHead();
@@ -2940,17 +2966,18 @@ void NativeGopDisplay::vblankTick(bool fromIrq)
             const uint64_t stamp = __atomic_load_n(&fTimedVblankStamp, __ATOMIC_ACQUIRE);
             if (fTimedPhase.observe(stamp, fTimedPeriod, fTimedEstimate))
                 ++fTimedEstimates;
-        } else {
+        } else if (!fVblIdle) {
             fTimedPhase.reset();
         }
     }
     if (fVblIdle) {
-        // An idle queue needs no display work. Keep only the timed-present
-        // samples and the watchdog until the idle sampling deadline.
-        if (fVBLDue && fVblankArmed && fPowerPublishedOn && now < fVBLDue) {
-            fVBL->setTimeoutUS(2500000 / fRefreshHz);
-        } else if (fVBLDue) {
-            if (fVblankArmed) vblankArm(false);
+        // The absolute idle deadline is already armed. IRQs never extend it.
+        if (fVBLDue && now >= fVBLDue) {
+            if (fVblankArmed) {
+                vblankArm(false, fPowerPublishedOn);
+                if (!fExternal)
+                    __atomic_fetch_add(&gIdleVblankDisarms, 1, __ATOMIC_RELAXED);
+            }
             fVBL->cancelTimeout();
             fVBLDue = 0;
         }
@@ -2981,7 +3008,7 @@ bool NativeGopDisplay::timedVblankEligible() const
 // (Dis)arm this instance's client at PianoDpu (the panel instance INTF1's bit, the DP head's INTF0's; PianoDpuVblank,
 // PianoDpuFlipClient.h). False: the arm was refused while the line looked live (a handler without PianoDpu's serving
 // state) — the caller retires the client for the boot. A disarm with nothing armed still reports the state.
-bool NativeGopDisplay::vblankArm(bool arm)
+bool NativeGopDisplay::vblankArm(bool arm, bool keepPeriod)
 {
     if (!fDpuVblankSymbol) fDpuVblankSymbol = OSSymbol::withCStringNoCopy(kPianoDpuVblankFunction);
     if (!fDpuVblankSymbol) return false;
@@ -3008,12 +3035,16 @@ bool NativeGopDisplay::vblankArm(bool arm)
         fVblankArmed = false;
         if (fTimedPresent) {
             __atomic_store_n(&fTimedVblankStamp, 0ull, __ATOMIC_RELAXED);
-            fTimedPhase.reset();
+            if (keepPeriod) fTimedPhase.park();
+            else fTimedPhase.reset();
         }
         return true;
     }
     fVblankArmed = status == kIOReturnSuccess && r.outLive;
-    if (!fVblankArmed) {
+    if (fVblankArmed) {
+        fVblankMisses = 0;
+    } else {
+        fTimedPhase.reset();
         fVblankDead = true;
         GOPLOG("vblank: the DPU's vsync is not live (%#x): the software timer ticks\n", status);
     }
@@ -3038,7 +3069,7 @@ void NativeGopDisplay::vblFired(OSObject *owner, IOTimerEventSource *)
             display->fVBL->setTimeoutMS(display->fVblankArmed ? 250 : display->fPlugged ? 4 : 50);
         return;
     }
-    if (display->fVblankArmed) {
+    if (display->fVblankArmed && !display->fVblIdle) {
         if (++display->fVblankMisses >= 3 && display->vblankArm(false)) {
             display->fVblankDead = true;
             IOLog("NativeGopDisplay%s: vblank: %u ticks without a DPU vsync (SPI 83): the software timer ticks\n", display->logTag(),
@@ -3117,7 +3148,7 @@ void NativeGopDisplay::holdKickAction(OSObject *owner, IOInterruptEventSource *,
 
 bool NativeGopDisplay::deferTimedPresent(IOMFBSwapIORequest *swap)
 {
-    if (!fVblankArmed || !fTimedPhase.anchor || at<uint32_t>(swap, kSwapLayers) != 1 ||
+    if (at<uint32_t>(swap, kSwapLayers) != 1 ||
         !(at<uint32_t>(swap, kSwapFenceReady) & 1u) || (at<uint32_t>(swap, kSwapDropReasons) & ~8u) ||
         !at<IOSurface *>(swap, kSwapMainSurface))
         return false;
@@ -3125,10 +3156,17 @@ bool NativeGopDisplay::deferTimedPresent(IOMFBSwapIORequest *swap)
     if (!requested)
         return false;
     const uint64_t now = mach_absolute_time();
-    if (!fTimedPhase.usable(now, fTimedPeriod))
-        return false;
-    const uint64_t measured = fTimedPhase.measuredPeriod;
-    const goptimed::Clock clock{now, mach_continuous_time(), fTimedPhase.anchor, measured ? measured : fTimedPeriod,
+    const uint64_t continuous = mach_continuous_time();
+    const bool phased = fVblankArmed && fTimedPhase.usable(now, fTimedPeriod);
+    if (!phased) {
+        // A target well ahead of the next edge can wait for fresh phase after
+        // an idle park. Ordinary requests keep the unphased fast path.
+        if (!fTimedPhase.measuredPeriod || requested <= continuous || requested - continuous <= 2 * fTimedPeriod ||
+            !timedVblankEligible() || !vblankReady() || (!fVblankArmed && !vblankArm(true)))
+            return false;
+    }
+    const uint64_t measured = phased ? fTimedPhase.measuredPeriod : 0;
+    const goptimed::Clock clock{now, continuous, phased ? fTimedPhase.anchor : 0, measured ? measured : fTimedPeriod,
                                 fTimedHorizon, fSubmitTimes.peek(at<uint32_t>(swap, kSwapID)), measured != 0};
     const auto decision = goptimed::decide(requested, clock);
     ++fTimedEvaluated;
@@ -3528,15 +3566,18 @@ IOReturn NativeGopDisplay::swap_begin_gated()
     // No queue tick while nothing needs one. Completion and new swaps call this directly.
     if (gopcompose::vblIdleStops(fFlipMode || fVblIdleStop, fPipe.refreshLeft, __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE),
                                  fWaitingSwap != nullptr, at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr)) {
-        if (!fVblIdle)
+        if (!fVblIdle) {
             fIdleStops++;
+            // Keep two frames for the gaps between closely spaced swaps.
+            fVBLDue = mach_absolute_time() + fTimedPeriod * goptimed::VblankPhase::kIdleFrames;
+        }
         fVblIdle = true;
-        // The queue can empty between every pair of swaps. Give mode 2 a full
-        // calibration window across those gaps, with room for the first edge.
         if (!fExternal && fPowerPublished && fPowerPublishedOn && fTimedEstimate && timedVblankEligible() &&
-            vblankReady() && (fVblankArmed || vblankArm(true))) {
-            fVBLDue = mach_absolute_time() + fTimedPeriod * (goptimed::VblankPhase::kSpanFrames + 2);
-            return fVBL->setTimeoutUS(2500000 / fRefreshHz);
+            fVblankArmed) {
+            if (fVBLDue > mach_absolute_time())
+                return fVBL->wakeAtTime(fVBLDue);
+            vblankArm(false, true);
+            __atomic_fetch_add(&gIdleVblankDisarms, 1, __ATOMIC_RELAXED);
         }
         if (fVblankArmed) vblankArm(false);
         fVBLDue = 0;
@@ -4308,7 +4349,7 @@ void NativeGopDisplay::prepareProgrammed(IOMFBSwapIORequest *swap, uint8_t rawCh
         const uint64_t periodNs = fRefreshHz ? (1000000000ULL / fRefreshHz) : 8333333ULL;
         const uint64_t delayNs = periodNs > 500000ULL ? periodNs - 500000ULL : periodNs;
         uint64_t deadlineNs = nowNs > UINT64_MAX - delayNs ? UINT64_MAX : nowNs + delayNs;
-        const uint64_t vblDue = fVBLDue;
+        const uint64_t vblDue = fVblIdle ? 0 : fVBLDue;   // the idle deadline is for IRQ disarm
         if (vblDue > nowAbs) {
             uint64_t vblNs = 0;
             absolutetime_to_nanoseconds(vblDue, &vblNs);
@@ -7878,6 +7919,7 @@ IOReturn NativeGopDisplay::applyDynamicMode(unsigned index)
     }
     const bool rearmVblank = fNativeModes && fVblankArmed;
     if (rearmVblank) vblankArm(false);
+    if (fTimedPresent) fTimedPhase.reset();
     const unsigned previousHz = __atomic_load_n(&fRefreshHz, __ATOMIC_RELAXED);
     const IOReturn result = gopmodes::switchMode(index, previousHz, IOReturn(kIOReturnSuccess), IOReturn(kIOReturnAborted),
         IOReturn(kIOReturnOffline), IOReturn(kIOReturnNotReady), [this, previousHz](unsigned hz, unsigned &verified) {
@@ -7945,6 +7987,7 @@ void NativeGopDisplay::commitDynamicMode(unsigned index)
     // existing values without growing its table. The registry lock covers
     // both replacements and the work-loop gate covers the timer and slot 423.
     const unsigned hz = gopmodes::kTimings[index].hz;
+    if (fTimedPresent) fTimedPhase.reset();
     runPropertyAction([](OSObject *owner, void *value, void *, void *, void *) {
         auto *display = static_cast<NativeGopDisplay *>(owner);
         const unsigned selected = unsigned(uintptr_t(value));

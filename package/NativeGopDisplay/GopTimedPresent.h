@@ -28,6 +28,7 @@ constexpr bool consecutive(uint64_t now, uint64_t last, uint64_t nominal)
 
 struct VblankPhase {
     static constexpr unsigned kSpanFrames = 64;
+    static constexpr unsigned kIdleFrames = 2;
     uint64_t last = 0, anchor = 0;
     uint64_t spanStart = 0, measuredPeriod = 0;
     unsigned spanFrames = 0;
@@ -38,8 +39,14 @@ struct VblankPhase {
             return false;
         const uint64_t previous = last;
         last = stamp;
+        if (!previous)
+            return false;   // an idle rearm needs a second edge to validate cadence
         if (!consecutive(stamp, previous, nominal)) {
-            anchor = spanStart = measuredPeriod = 0;
+            // On rearm a pending IRQ can publish a stamp between real edges.
+            // Discard that short pair and keep the estimate until cadence is known.
+            if (anchor || stamp <= previous || stamp - previous >= nominal - nominal / 8)
+                measuredPeriod = 0;
+            anchor = spanStart = 0;
             spanFrames = 0;
             return false;
         }
@@ -65,6 +72,7 @@ struct VblankPhase {
     }
 
     void reset() { *this = {}; }
+    void park() { last = anchor = spanStart = spanFrames = 0; }
 };
 
 inline Decision decide(uint64_t requestedContinuous, const Clock &c)

@@ -21,6 +21,7 @@ constexpr IOReturn kIOReturnOffline = static_cast<IOReturn>(0xe00002d7);
 constexpr unsigned kIOMessageServicePropertyChange = 1;
 
 static uint64_t now;
+static uint64_t gIdleVblankIrqs, gIdleVblankDisarms;
 uint64_t mach_absolute_time() { return now; }
 uint64_t mach_continuous_time() { return now; }
 void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *stamp) { *stamp = ns; }
@@ -173,7 +174,7 @@ struct NativeGopDisplay : OSObject {
     }
     IOReturn scheduleVblank();
     bool timedVblankEligible() const;
-    bool vblankArm(bool);
+    bool vblankArm(bool, bool = false);
     void vblankTick(bool);
     static void vblankIrqFired(OSObject *, IOInterruptEventSource *, int);
     static void vblFired(OSObject *, IOTimerEventSource *);
@@ -270,6 +271,9 @@ static void testTimedPresentAcrossQueueIdle(IOInterruptEventSource &irq)
 
     // With no more work, IRQs must neither extend the idle window nor run the queue.
     const uint64_t idleDeadline = display.fVBLDue;
+    const uint64_t idleIrqs = gIdleVblankIrqs;
+    const uint64_t disarms = gIdleVblankDisarms;
+    assert(idleDeadline <= now + 2 * nominal);
     while (now < idleDeadline) {
         now += period;
         fireVblankClients(kPianoDpuVsyncIntf1);
@@ -278,9 +282,28 @@ static void testTimedPresentAcrossQueueIdle(IOInterruptEventSource &irq)
         display.vblankIrqFired(&display, &irq, 1);
     }
     assert(!display.fVblankArmed && !display.fTimedPhase.anchor && !display.timer.due);
+    assert(gIdleVblankIrqs - idleIrqs <= 2 && gIdleVblankDisarms - disarms == 1);
+    assert(display.fTimedPhase.measuredPeriod == period);
     assert(display.fTickRuns == 35 && gFlipper.intrEn == 0);
     display.vblankIrqFired(&display, &irq, 1);   // a pending action after disarm
     assert(!display.fVblankArmed && !display.timer.due);
+
+    now += 100 * period;
+    swap.requested = now + 5 * period;
+    display.queued = &swap;
+    display.swap_begin_gated();
+    assert(display.fVblankArmed && display.queued == &swap && !display.fTimedPhase.anchor);
+    for (unsigned i = 0; i < 2; ++i) {
+        now += period;
+        fireVblankClients(kPianoDpuVsyncIntf1);
+        assert(irq.pending);
+        irq.pending = false;
+        display.vblankIrqFired(&display, &irq, 1);
+        assert(display.queued == &swap && display.fTimedPhase.measuredPeriod == period);
+        assert(bool(display.fTimedPhase.anchor) == (i == 1));
+    }
+    assert(display.vblankArm(false));   // mode/power teardown discards the estimate
+    assert(!display.fTimedPhase.measuredPeriod);
 }
 
 static void testTimedIdleStops(IOInterruptEventSource &irq)
@@ -295,6 +318,9 @@ static void testTimedIdleStops(IOInterruptEventSource &irq)
     assert(!display.fVblankArmed && !display.timer.due);
 
     display.fTimedEstimate = true;
+    display.fPipe.refreshLeft = 1;
+    display.swap_begin_gated();
+    display.fPipe.refreshLeft = 0;
     display.swap_begin_gated();
     assert(display.fVblankArmed && display.timer.due);
     display.publishDisplayPower(false);
@@ -302,6 +328,7 @@ static void testTimedIdleStops(IOInterruptEventSource &irq)
     assert(!display.fTimedPhase.anchor && gFlipper.intrEn == 0);
 
     display.publishDisplayPower(true);
+    display.fPipe.refreshLeft = 1;
     display.swap_begin_gated();
     assert(display.fVblankArmed);
     now += goprefresh::periodNs(display.fRefreshHz);
@@ -314,7 +341,7 @@ static void testTimedIdleStops(IOInterruptEventSource &irq)
         now = display.timer.due;
         display.vblFired(&display, &display.timer);
     }
-    assert(display.fVblankDead && !display.fVblankArmed && !display.timer.due);
+    assert(display.fVblankDead && !display.fVblankArmed && display.timer.due);
     assert(!display.fTimedPhase.measuredPeriod && gFlipper.intrEn == 0);
 }
 

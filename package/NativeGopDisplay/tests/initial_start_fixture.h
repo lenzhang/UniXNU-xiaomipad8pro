@@ -7,6 +7,7 @@
 #include "../GopCompose.h"
 #include "../GopLayerRoles.h"
 #include "../GopSwapInfo.h"
+#include "../GopTimedPresent.h"
 #include "../../PianoDpu/DpuModes.h"
 #include "../../PianoDpu/PianoDpuFlipClient.h"
 #include "../../PianoDp/DpFake.h"
@@ -231,6 +232,8 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   bool fRefreshContract = true, fFlipMode = true, fDirectEnabled = false, fScalerEnabled = true, fFirmwareMode = false;
   bool fModeGateAttached = false, fDpuPanel = false, fPlugged = false, fDpuNightShift = false;
   bool fModeActive = false, fModeClosing = false, inactive = false;
+  bool fTimedPresent = true;
+  goptimed::VblankPhase fTimedPhase;
   bool fPowerPublished = false, fPowerPublishedOn = false, fVblankArmed = false;
   unsigned fPendingDynamicMode = gopmodes::kMaxTimings;
   gopcompose::PanelPower fPanelPower;
