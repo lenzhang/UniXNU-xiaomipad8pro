@@ -41,7 +41,7 @@ SELECTOR_INSTALLED_STEP = 28
 # From the loader step on (compose-step36p16.py BOOT_LOGO_STEP, named by the same register script) the kit ships the loader
 # boot_a with its logo: the launcher checks the boot logo of the forward ESP against the composer's pin, binds the kit's
 # firmware volume (the loader's, not the base kit's) and says that the boot-a step changes the unit's boot_a.
-BOOT_LOGO_STEP = 53
+BOOT_LOGO_STEP = 79
 BOOT_LOGO_PATH = 'EFI/UniXNU/boot-logo.bin'
 MICNS = '/Library/Audio/Plug-Ins/HAL/PianoMicNS.driver'
 
