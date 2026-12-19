@@ -18,7 +18,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/red-before.XXXXXX") || exit 1
 bad=0
 
 copy_port() {   # a copy of the port's include/src/tests under $1
-    mkdir -p "$1" && cp -R "$D/tooling/native/fastrpc/include" "$D/tooling/native/fastrpc/src" "$D/tooling/native/fastrpc/tests" "$1/" &&
+    mkdir -p "$1" && cp -R "$D/tooling/native/fastrpc/include" "$D/tooling/native/fastrpc/src" "$D/tooling/native/fastrpc/tests" "$D/tooling/native/fastrpc/llama-shim" "$1/" &&
     mkdir -p "$1/../piano-fastrpc-hello" && cp "$D"/tooling/native/piano-fastrpc-hello/hello_module.h "$1/../piano-fastrpc-hello/"
 }
 copy_kext() {   # a copy of the kext's sources and its host test under $1
@@ -30,6 +30,7 @@ build_port() {  # $1: the port copy; builds $1/port_host (no -Werror: a mutant m
         "$CC_BIN" -std=c11 -O1 -w -I "$F/include" -I "$F/src" -c "$F/src/$f.c" -o "$F/$f.o" || return 1
     done
     "$CC_BIN" -std=c11 -O1 -w -c "$F/tests/calculator_skel.c" -o "$F/calculator_skel_host.o" || return 1
+    "$CC_BIN" -std=c11 -O1 -w -I "$F/include" -I "$F/llama-shim/htp_iface" -c "$F/llama-shim/htp_iface/htp_iface_stub.c" -o "$F/htp_iface_stub.o" || return 1
     "$CXX_BIN" -std=c++20 -O1 -w -I "$F/include" -I "$F/src" "$F/tests/fastrpc_port_host.cpp" "$F/tests/dspqueue_host.cpp" \
         "$F"/*.o -o "$F/port_host" -framework IOKit -framework CoreFoundation
 }
@@ -39,7 +40,8 @@ build_kext() {  # $1: the kext copy; builds $1/kext_host
         "$CC_BIN" -std=c11 -O1 -w -I "$P" -c "$P/PianoFastrpc$f.c" -o "$P/$f.o" || return 1
     done
     "$CC_BIN" -std=c11 -O1 -w -I "$P" -DPF_VFS_HOST_TEST -c "$P/PianoFastrpcVfs.c" -o "$P/Vfs.o" || return 1
-    "$CXX_BIN" -std=c++20 -O1 -w -I "$P" -I "$D/package/PianoSensors" "$P/tests/fastrpc_host.cpp" \
+    # -I .../tests: the suite includes the port's cdsprpc_darwin.h by a path relative to the tree's own tests dir
+    "$CXX_BIN" -std=c++20 -O1 -w -I "$P" -I "$D/package/PianoSensors" -I "$D/package/PianoFastrpc/tests" "$P/tests/fastrpc_host.cpp" \
         "$P/Plan.o" "$P/Wire.o" "$P/Pool.o" "$P/Files.o" "$P/Vfs.o" -o "$P/kext_host"
 }
 # run a test binary: prints what went wrong; returns 0 green, 1 red
@@ -74,6 +76,7 @@ mutants=(
 "P3|port|src/dspqueue_darwin.c|s/(AEEResult dspqueue_create\([^{]*\{\n)/\$1  return AEE_EUNSUPPORTED;\n/|dspqueue_create answered AEE_EUNSUPPORTED (the old dspqueue_stub.c)"
 "P4|port|src/remote_darwin.c|s/if \(t && t->invoke_wait\)/if (0 && t && t->invoke_wait)/|the queue's signal wait went through the ordinary invoke (10 s limit, the user lock held)"
 "P5|port|src/remote_darwin.c|s/int nErr = m \? 0 : AEE_ENOSUCHMAP;\n    if \(m && !m->refs\) nErr = AEE_ERPC;/int nErr = 0; if (!m) {static struct PfMapRec z; m = &z; m->refs = 1;}/|a packet's buffer that was never fastrpc_mmap'd was not refused (AEE_ENOSUCHMAP)"
+"P6|port|llama-shim/htp_iface/htp_iface_stub.c|s/REMOTE_SCALARS_MAKEX\(0, 2, 1, 0, 0, 0\)/REMOTE_SCALARS_MAKEX(0, 0, 1, 0, 0, 0)/|htp_iface_start went out as method 0 (the handle's open), not 2 (before 12-20)"
 )
 i=0
 for spec in "${mutants[@]}"; do

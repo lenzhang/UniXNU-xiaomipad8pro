@@ -21,6 +21,7 @@
 #include "../src/transport.h"
 #include "../../piano-fastrpc-hello/hello_module.h"
 #include "calculator_skel.h"
+#include "../llama-shim/htp_iface/htp_iface.h"
 // the dspqueue port's tests (tests/dspqueue_host.cpp): a fake DSP behind the fake user client
 void dspqueue_host_tests();
 extern unsigned dspqueue_host_checks, dspqueue_host_failures;
@@ -1045,6 +1046,44 @@ static void wait_invoke(void)
     CHECK_S(remote_handle_close(h), 0);
 }
 
+// ggml-hexagon's HTP interface on the wire (llama-shim/htp_iface/htp_iface_stub.c): htp_iface derives from
+// remote_handle64, so its methods start at 2 (0/1 are the handle's open/close; dspqueue_rpc's
+// init_process_state is 2 on the tablet). The stub sent start as method 0 (= open) before 12-20.
+static void htp_iface_wire(void)
+{
+    remote_handle64 h = 0;
+    CHECK_S(remote_handle64_open(CALC_URI, &h), 0);
+    // the fake's skel answers only its own methods; the request's shape is what is checked here
+    (void)htp_iface_start(h, 0, 0x400000000ull, 4, 0, 8u << 20, 1u << 30, 3);
+    CHECK_EQ(gFake.lastIn.sc, REMOTE_SCALARS_MAKEX(0, 2, 1, 0, 0, 0));
+    CHECK_EQ(gFake.lastIn.n, 1);
+    CHECK_EQ(gFake.lastIn.args[0].length, 44);
+    (void)htp_iface_stop(h);
+    CHECK_EQ(gFake.lastIn.sc, REMOTE_SCALARS_MAKEX(0, 3, 0, 0, 0, 0));
+    CHECK_EQ(gFake.lastIn.n, 0);
+    (void)htp_iface_mmap(h, 7, 1u << 20);
+    CHECK_EQ(gFake.lastIn.sc, REMOTE_SCALARS_MAKEX(0, 4, 1, 0, 0, 0));
+    CHECK_EQ(gFake.lastIn.args[0].length, 16);
+    (void)htp_iface_munmap(h, 7);
+    CHECK_EQ(gFake.lastIn.sc, REMOTE_SCALARS_MAKEX(0, 5, 1, 0, 0, 0));
+    CHECK_EQ(gFake.lastIn.args[0].length, 4);
+    htp_iface_pmu_conf pmu;
+    memset(&pmu, 0, sizeof pmu);
+    (void)htp_iface_profiler(h, 1, &pmu);   // a by-value struct is packed into the primIn
+    CHECK_EQ(gFake.lastIn.sc, REMOTE_SCALARS_MAKEX(0, 6, 1, 0, 0, 0));
+    CHECK_EQ(gFake.lastIn.n, 1);
+    CHECK_EQ(gFake.lastIn.args[0].length, 36);
+    (void)htp_iface_etm(h, 0);
+    CHECK_EQ(gFake.lastIn.sc, REMOTE_SCALARS_MAKEX(0, 7, 1, 0, 0, 0));
+    uint32_t threads = 0, hvx = 0, hmx = 0;
+    uint64_t vtcm = 0;
+    (void)htp_iface_hwinfo(h, &threads, &hvx, &hmx, &vtcm);
+    CHECK_EQ(gFake.lastIn.sc, REMOTE_SCALARS_MAKEX(0, 8, 0, 1, 0, 0));
+    CHECK_EQ(gFake.lastIn.args[0].length, 24);
+    CHECK_EQ(gFake.lastIn.args[0].attr, 1);
+    CHECK_S(remote_handle64_close(h), 0);
+}
+
 int main()
 {
     absent_driver();          // first: pins the no-driver path before anything caches a transport
@@ -1063,6 +1102,7 @@ int main()
     buffer_maps();
     session_controls();
     wait_invoke();
+    htp_iface_wire();
     reconnect_after_invoke_errors(fake);
     pf_transport_override = nullptr;
     // the seam cleared: the cached no-driver transport answers again

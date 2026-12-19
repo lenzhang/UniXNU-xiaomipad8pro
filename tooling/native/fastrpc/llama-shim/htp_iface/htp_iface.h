@@ -30,7 +30,7 @@ __QAIC_REMOTE_EXPORT int htp_iface_stop(remote_handle64 h) __QAIC_REMOTE_ATTRIBU
 __QAIC_REMOTE_EXPORT int htp_iface_mmap(remote_handle64 h, uint32 fd, uint64 size) __QAIC_REMOTE_ATTRIBUTE;
 __QAIC_REMOTE_EXPORT int htp_iface_munmap(remote_handle64 h, uint32 fd) __QAIC_REMOTE_ATTRIBUTE;
 __QAIC_REMOTE_EXPORT int htp_iface_profiler(remote_handle64 h, uint32 mode,
-                                            htp_iface_pmu_conf* pmu) __QAIC_REMOTE_ATTRIBUTE;
+                                            const htp_iface_pmu_conf* pmu) __QAIC_REMOTE_ATTRIBUTE;
 __QAIC_REMOTE_EXPORT int htp_iface_etm(remote_handle64 h, uint32 enable) __QAIC_REMOTE_ATTRIBUTE;
 __QAIC_REMOTE_EXPORT int htp_iface_hwinfo(remote_handle64 h, uint32* n_threads, uint32* n_hvx,
                                           uint32* n_hmx, uint64* vtcm_size) __QAIC_REMOTE_ATTRIBUTE;

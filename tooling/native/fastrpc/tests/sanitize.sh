@@ -26,6 +26,7 @@ for f in remote_darwin rpcmem_darwin transport_ioconnect dspqueue_darwin dspqueu
     "$CC_BIN" -std=c11 -Wall -Wextra -Werror "${SAN[@]}" -I "$F/include" -I "$F/src" -c "$F/src/$f.c" -o "$T/$f.o" || exit 1
 done
 "$CC_BIN" -std=c11 -Wall -Wextra -Werror "${SAN[@]}" -c "$F/tests/calculator_skel.c" -o "$T/calculator_skel.o" || exit 1
+"$CC_BIN" -std=c11 -Wall -Wextra -Werror "${SAN[@]}" -I "$F/include" -I "$F/llama-shim/htp_iface" -c "$F/llama-shim/htp_iface/htp_iface_stub.c" -o "$T/htp_iface_stub.o" || exit 1
 "$CXX_BIN" -std=c++20 -Wall -Wextra -Werror "${SAN[@]}" -I "$F/include" -I "$F/src" \
     "$F/tests/fastrpc_port_host.cpp" "$F/tests/dspqueue_host.cpp" "$T"/*.o -o "$T/port_host" \
     -framework IOKit -framework CoreFoundation || exit 1

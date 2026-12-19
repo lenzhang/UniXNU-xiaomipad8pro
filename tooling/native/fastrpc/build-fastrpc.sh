@@ -47,11 +47,12 @@ echo "== host tests"
 "$CC_BIN" -std=c11 -Wall -Wextra -Werror -O2 -I "$F/include" -I "$F/src" -c "$F/src/dspqueue_rpc_stub.c" -o "$O/dspqueue_rpc_stub.o"
 # The DSP calculator skel's source, built for the host: the fake shell calls it like the CDSP shell does.
 "$CC_BIN" -std=c11 -Wall -Wextra -Werror -O2 -c "$F/tests/calculator_skel.c" -o "$O/calculator_skel_host.o"
+"$CC_BIN" -std=c11 -Wall -Wextra -Werror -O2 -I "$F/include" -I "$F/llama-shim/htp_iface" -c "$F/llama-shim/htp_iface/htp_iface_stub.c" -o "$O/htp_iface_stub_host.o"
 "$CXX_BIN" -std=c++20 -Wall -Wextra -Werror -O2 \
     -I "$F/include" -I "$F/src" "$F/tests/fastrpc_port_host.cpp" "$F/tests/dspqueue_host.cpp" \
     "$O/remote_darwin.o" "$O/rpcmem_darwin.o" "$O/transport_ioconnect.o" \
     "$O/dspqueue_darwin.o" "$O/dspqueue_rpc_stub.o" \
-    "$O/calculator_skel_host.o" \
+    "$O/calculator_skel_host.o" "$O/htp_iface_stub_host.o" \
     -o "$O/fastrpc_port_host" -framework IOKit -framework CoreFoundation
 "$O/fastrpc_port_host"
 
