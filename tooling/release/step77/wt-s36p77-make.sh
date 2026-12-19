@@ -15,15 +15,15 @@ HERE=$(cd "$(dirname "$0")" && pwd -P)
 TIP=$(git -C "$REPO" rev-parse --verify "${TIP_ARG}^{commit}")
 KCD=/Volumes/extssd2tb/scratch/s36p77-staging/audited-kcs-s36p77
 PACKAGE=$R/out/camera-s36p77-package
-FULL_SEED=${PIANO_FULL_SEED:-$REPO/out/turnip-a830/stage/scratch-data.img}
+FULL_SEED=${PIANO_FULL_SEED:-}
 END=$SCRATCH/s36p77-make.end
 if [ "$MODE" = --dry-run ]; then
-  echo "DRY MAKE77 TIP=$TIP release=$R producer=$NW KC=$KCD package=$PACKAGE full-seed=$FULL_SEED"
+  echo "DRY MAKE77 TIP=$TIP release=$R producer=$NW KC=$KCD package=$PACKAGE full-seed=${FULL_SEED:-<required PIANO_FULL_SEED>}"
   echo "DRY: stage Step 76 userland, camera-layer77, seed-from-live77, compose/derive, seal; no install"
   exit 0
 fi
 : "${PIANO_CAMERA_APPROVAL:?set the genuine B-TC approval capture directory}"
-[ -d "$PIANO_CAMERA_APPROVAL" ] && [ -f "$FULL_SEED" ] && [ -f "$PACKAGE/cdhashes.json" ] || { echo "MAKE77 missing camera/seed inputs" >&2; exit 1; }
+[ -n "$FULL_SEED" ] && [ -d "$PIANO_CAMERA_APPROVAL" ] && [ -f "$FULL_SEED" ] && [ -f "$PACKAGE/cdhashes.json" ] || { echo "MAKE77 missing camera/seed inputs (PIANO_FULL_SEED is required)" >&2; exit 1; }
 [ -f "$R/out/step36p76-pad1/manifest.json" ] || { echo "MAKE77 requires the sealed Step 76 kit" >&2; exit 1; }
 [ "$(git -C "$NW" rev-parse HEAD)" = "$TIP" ] && [ -z "$(git -C "$NW" status --porcelain)" ] || { echo "MAKE77 producer is not clean at TIP" >&2; exit 1; }
 grep -q '^PRECHECK PASS' "$B/build.out" && grep -q 'BUILD OK' "$B/build.out" && grep -q "HEAD $TIP" "$B/build.out"

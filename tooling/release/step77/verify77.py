@@ -104,6 +104,8 @@ def main():
     assert seed['source_commit'] == tip and not seed['installed_store_placeholder']
     assert seed['camera_approval']['staged_cdhash'] == cdhashes['com.unixnu.PianoCamera.Extension']
     assert seed['outputs']['trust']['sha256'] == trust_sha
+    assert seed['outputs']['seed']['pages'] == old_esp['seed']['pages']
+    assert seed['outputs']['seed']['logical_bytes'] == old_esp['seed']['logical_bytes']
     assert digest(kit / 'seed-s36p77/scratch-data.img') == seed['outputs']['seed']['file_sha256']
     pins = read(kit / 'inst-s36p77/pins.json')
     old_pins = read(old / 'inst-s36p76/pins.json')

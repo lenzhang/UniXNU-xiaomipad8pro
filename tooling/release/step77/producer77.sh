@@ -18,6 +18,8 @@ if [ "$MODE" = --dry-run ]; then
   exit 0
 fi
 : "${PIANO_CAMERA_APPROVAL:?set the genuine B-TC approval capture before --build}"
+: "${PIANO_FULL_SEED:?set a full sparse seed matching Step 76 pad1 geometry before --build}"
+[ -f "$PIANO_FULL_SEED" ] || { echo "PRODUCER77 full seed not found" >&2; exit 1; }
 [ "${RAM77_MODE:-}" = installed-store ] || { echo "PRODUCER77 requires the lead's explicit RAM77_MODE=installed-store decision" >&2; exit 1; }
 [ -f "$R/out/step36p76-pad1/manifest.json" ] || { echo "PRODUCER77 needs the sealed Step 76 kit" >&2; exit 1; }
 [ -z "$(git -C "$R" status --porcelain)" ] || { echo "PRODUCER77 release tree dirty" >&2; exit 1; }

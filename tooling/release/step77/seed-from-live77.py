@@ -83,10 +83,13 @@ def main():
     trust = (live / 'kernel.macho.trustcache').read_bytes()
     if bytes.fromhex(extension['cdhash']) not in stage.common.trust_hashes(trust):
         raise SystemExit('the new extension CDHash is absent from the live trust cache')
+    old_esp = json.loads((repo / 'out/step36p76-pad1/esp-s36p76-pad1/esp.json').read_text())
+    expected_pages = old_esp['seed']['pages']
+    expected_logical = old_esp['seed']['logical_bytes']
     base = args.base_seed.resolve()
     base_info = stage.common.seed_info(base)
-    if base_info['pages'] != stage.common.INSTALLED_STORE_PAGES:
-        raise SystemExit('base seed is not the installed store geometry')
+    if base_info['pages'] != expected_pages or base_info['logical_bytes'] != expected_logical:
+        raise SystemExit(f'base seed geometry differs from Step 76 pad1 ({expected_pages} pages, {expected_logical} bytes)')
     print(f'SEED77 {"APPLY" if args.apply else "DRY"} TIP={tip} base={base} out={out} '
           f'staged_cdhash={prepared["record"]["staged_cdhash"]} live_rows={len(rows)}')
     if not args.apply:
@@ -113,7 +116,7 @@ def main():
     seed = out / 'scratch-data.img'
     (out / 'kernel.macho.trustcache').write_bytes(trust)
     info = stage.common.seed_info(seed)
-    if info['pages'] != stage.common.INSTALLED_STORE_PAGES:
+    if info['pages'] != expected_pages or info['logical_bytes'] != expected_logical:
         raise SystemExit('output seed geometry changed')
     result = {
         'format': 1, 'source_commit': tip, 'base_seed_sha256': digest(base),
