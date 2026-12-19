@@ -20,6 +20,8 @@
 #include "A830PowerFakes.h"
 #ifdef ADRENO830_MACOS
 #include "../../../include/PianoGpuDisplayActivity.h"
+#include "../../board/PianoGpuInputs.h"
+#include "../../../PianoThermal/GpuActiveFloor.h"
 #endif
 
 static A830PowerState gPower;
@@ -85,12 +87,18 @@ static void testBusyCounterWindows()
     const auto before=gDcvs.stats().windows;
     const auto busyBefore=gDcvs.stats().busyNs;
     // Model one in-flight fence over a 16 ms window, with two 1 ms bursts of actual GPU work.
+#ifdef ADRENO830_MACOS
+    const uint64_t previousLoad=adreno830_dcvs_load();
+#endif
     ++gOps.lastSubmitted;
     gDcvs.noteSubmit();
     step(1000,false,Ms);
     step(0,false,5*Ms);
     step(1000,false,Ms);
     CHECK(gDcvs.stats().windows==before && gDcvs.stats().busyNs==busyBefore);
+#ifdef ADRENO830_MACOS
+    CHECK(adreno830_dcvs_load()==previousLoad);
+#endif
     step(0,false,9*Ms);
     CHECK(gDcvs.stats().windows==before+1 && gDcvs.stats().busyNs==busyBefore+2*Ms);
     step(0,false);
@@ -104,8 +112,15 @@ static void testBusyCounterWindows()
     std::printf("busy counter: 2 ms charged in the 16 ms split-job window, 0 ms while the fence is still pending, "
                 "%llu ns charged on counter reset\n",static_cast<unsigned long long>(resetCharge));
     CHECK(resetCharge==0 && gDcvs.stats().windows==before+2 && gDcvs.level()==1);
+#ifdef ADRENO830_MACOS
+    CHECK(adreno830_dcvs_load()==0);
+#endif
     step(125);
     CHECK(gDcvs.stats().windows==before+3 && gDcvs.stats().busyNs==busyBefore+4*Ms && gDcvs.level()==1);
+#ifdef ADRENO830_MACOS
+    const auto load=PianoGpuLoad::recent(adreno830_dcvs_load(),gEnv.now/Ms);
+    CHECK(load.busyPermille==20 && load.loadPermille==3); // 2 ms at 160 MHz on a 900 MHz table
+#endif
 }
 
 static void testLevels()
@@ -2158,6 +2173,49 @@ static void testDisplayBoundDesktop()
     CHECK(countLevel(quiet2,11)==5 && countLevel(quiet2,10)==4 && countLevel(quiet2,9)==241 && quiet2[249]==9);
     displayBoundTraceCases+=4;
 }
+
+static void testGpuLoadOnPianoTable()
+{
+    static constexpr Adreno830Level levels[]=PIANO_GPU_BIN2_LEVELS;
+    static constexpr uint32_t ddr[]=PIANO_GPU_DDR_KBPS;
+    static constexpr A830DcvsTable table={levels,PIANO_GPU_BIN2_COUNT,ddr,PIANO_GPU_DDR_KBPS_COUNT};
+    const auto c=kgslConfig();
+    gDcvs={};
+    boot(c,true,{},gDcvsOps,gPowerEnv,table);
+    adreno830_dcvs_set_display_bound(gEnv.now);
+    kgslWindows(60,0,false);
+    pianothermal::perf::GpuActiveFloor floor;
+    const auto tick=[&](uint32_t busy) {
+        adreno830_dcvs_display_activity(gEnv.now);
+        kgslWindows(1,busy,true);
+        const uint64_t nowMs=gEnv.now/1000000;
+        const auto load=PianoGpuLoad::recent(adreno830_dcvs_load(),nowMs);
+        floor.update(nowMs,load.loadPermille,false);
+    };
+    unsigned quietFloor=0,cpuPins=0;
+    for(unsigned cycle=0;cycle<2;++cycle) {
+        for(unsigned i=0;i<250;++i) {tick(busyOf(715));cpuPins+=floor.on();}
+        for(unsigned i=0;i<250;++i) {
+            tick(busyOf(198));
+            quietFloor+=gDcvs.khz(gDcvs.level())==734000;
+            cpuPins+=floor.on();
+            if(i>=30) CHECK(gDcvs.khz(gDcvs.level())==734000);
+        }
+    }
+    CHECK(cpuPins==0);
+    kgslWindows(60,0,false);
+    unsigned benchmarkTop=0,benchmarkPins=0;
+    for(unsigned i=0;i<100;++i) {
+        tick(980);
+        benchmarkTop+=gDcvs.khz(gDcvs.level())==1100000;
+        if(i>=15) benchmarkPins+=floor.on();
+    }
+    CHECK(benchmarkTop==100 && benchmarkPins==85);
+    adreno830_dcvs_set_display_bound(0);
+    std::printf("piano 1,100 MHz table: desktop %u/500 quiet GPU windows at 734 MHz, %u/1000 CPU-floor windows on; "
+                "benchmark %u/100 GPU windows at 1,100 MHz, %u/85 steady CPU-floor windows on\n",
+                quietFloor,cpuPins,benchmarkTop,benchmarkPins);
+}
 #endif
 
 /* gpu-thermal-latch (2026-12-06): the annibale 70/60 C hold with per-zone validity (Sm8750TsensZonesFilter). One gpuss zone that
@@ -2264,6 +2322,7 @@ int main()
     testDisplayBoundDesktop();
     testDisplayBoundBenchmark();
     testDisplayBound();
+    testGpuLoadOnPianoTable();
 #endif
     adreno830_profile_value=A830ProfileDesign;
     testScreen();

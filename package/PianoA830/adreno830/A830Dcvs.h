@@ -6,6 +6,9 @@
 #include "Adreno830Board.h"
 #include "Sm8750Tsens.h"
 #include <stddef.h>
+#ifdef ADRENO830_MACOS
+#include "../../include/PianoGpuLoad.h"
+#endif
 
 /* GPU frequency governor, thermal cap and the run-time service thread of the A830 (ARCHITECTURE 4.16, 5.3.6,
  * IMPLEMENTATION_PLAN M11; M13 d for the ACD ceiling).
@@ -270,15 +273,10 @@ public:
     uint8_t knobCeiling() const {return knobCeiling_;}   /* gpu/throttle1: the knob / ACD-off ceiling, for A830Bind */
     uint8_t policyLevel() const {return policy_;}        /* gpu/throttle1: the governor's own level before boosts and ceilings */
     const A830DcvsStats &stats() const {return stats_;}
-    /* gpu-active CPU floor (PianoThermal's adreno830_dcvs_window): the last closed window's busy permille, the timestamp it
-     * closed at, that window's busy time, the GPU clock it ran at and the table's top clock (kHz); zero until the first window
-     * closes. Another thread reads it: the close timestamp is taken first (the service thread stores it last, after the window's
-     * busy time and clock), so a timestamp not seen before comes with the values of its own window. */
-    void lastWindow(uint64_t out[5]) const
-    {
-        out[1]=__atomic_load_n(&lastWindow_,__ATOMIC_ACQUIRE);
-        out[0]=lastBusyPermille_;out[2]=windowBusyNs_;out[3]=windowKhz_;out[4]=khz(table_.count);
-    }
+#ifdef ADRENO830_MACOS
+    /* The 100 ms GPU load and raw busy mean, with the timestamp of the last close. */
+    uint64_t gpuLoad() const {return __atomic_load_n(&gpuLoad_,__ATOMIC_RELAXED);}
+#endif
     const Sm8750Thermal &thermal() const {return thermal_;}
     /* adreno830_thermal_state(): lock-free, any thread. */
     int32_t thermalState(uint32_t *flags) const;
@@ -357,7 +355,10 @@ private:
     uint8_t lateLevel_=0;
     uint32_t lastBusyPermille_=0;
     uint64_t windowBusyNs_=0,burstBusyNs_=0;   /* the last window's busy time; the burst's so far (burstTopMs) */
-    uint32_t windowKhz_=0;                     /* the last window's GPU clock (the acknowledged level), for the GPU-active CPU floor */
+#ifdef ADRENO830_MACOS
+    PianoGpuLoadHistory gpuLoadHistory_;
+    uint64_t gpuLoad_=0;
+#endif
     /* hooks */
     uint32_t submits_=0,seenSubmits_=0,windowSubmits_=0,vsyncs_=0,windowVsyncs_=0,late_=0,seenLate_=0,underrunTotal_=0,
              seenUnderruns_=0;

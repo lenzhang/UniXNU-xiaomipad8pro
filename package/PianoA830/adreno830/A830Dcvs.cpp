@@ -104,6 +104,8 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     for(auto &entry:deadlines_)entry={};
     deadlineGeneration_=0;deadlineBoostUntil_=0;deadlineBoostLevel_=0;
 #ifdef ADRENO830_MACOS
+    gpuLoadHistory_.reset();
+    __atomic_store_n(&gpuLoad_,0ull,__ATOMIC_RELAXED);
     displayFloor_=0;
     for(uint8_t level=1;level<=table_.count;++level) {
         const Adreno830Level &opp=table_.levels[level-1];
@@ -571,22 +573,27 @@ bool A830Dcvs::window(uint64_t now)
     // A GMU counter reset can occur between polls. Rebaseline instead of treating the unsigned underflow as full busy.
     if(!haveSample_ || now<=lastSample_ || ticks<lastTicks_) {
         lastTicks_=ticks;lastSample_=lastWindow_=now;windowVsyncs_=vsyncs;haveSample_=true;
+#ifdef ADRENO830_MACOS
+        gpuLoadHistory_.reset();
+        __atomic_store_n(&gpuLoad_,0ull,__ATOMIC_RELAXED);
+#endif
         return false;
     }
     const uint64_t span=now-lastSample_;
     uint64_t busyNs=ticksToNs(ticks-lastTicks_);
     if(busyNs>span)busyNs=span;
     const uint32_t busy=uint32_t(busyNs*1000/span);
-    lastTicks_=ticks;lastSample_=now;windowVsyncs_=vsyncs;
+    lastTicks_=ticks;lastSample_=lastWindow_=now;windowVsyncs_=vsyncs;
     windowBusyNs_=busyNs;
     __atomic_store_n(&stats_.busyNs,stats_.busyNs+busyNs,__ATOMIC_RELAXED);
     if(level_<=1)__atomic_store_n(&stats_.lowBusyNs,stats_.lowBusyNs+busyNs,__ATOMIC_RELAXED);
     statusBusyNs_+=busyNs;statusNs_+=span;
     lastBusyPermille_=busy;
-    windowKhz_=khz(level_);   /* the clock this window ran at (account() charges it to the same level) */
-    /* The close timestamp last: PianoThermal's CPU thread (adreno830_dcvs_window) takes a window it has not seen yet together with
-     * the busy time and clock stored above it. */
-    __atomic_store_n(&lastWindow_,now,__ATOMIC_RELEASE);
+#ifdef ADRENO830_MACOS
+    // Use the acknowledged clock before this window's governor decision.
+    const auto load=gpuLoadHistory_.close(now,span,busyNs,khz(level_),khz(table_.count));
+    __atomic_store_n(&gpuLoad_,load.pack(now),__ATOMIC_RELAXED);
+#endif
     ++stats_.windows;
     account(now);
     sampleThermal(now);
@@ -1316,17 +1323,14 @@ extern "C" int adreno830_dcvs_busy(uint64_t out[6])
     return 0;
 }
 
-/* gpu-active CPU floor (PianoThermal): the last closed window's busy permille, its close timestamp (ns), its busy time (ns), the
- * GPU clock it ran at (kHz) and the table's top clock (kHz) - out[5]. -1 while the GPU driver is inert (no DCVS), as
- * adreno830_dcvs_busy. */
-extern "C" int adreno830_dcvs_window(uint64_t out[5])
+#ifdef ADRENO830_MACOS
+/* PianoThermal reads one snapshot even if several DCVS windows closed since its last poll. */
+extern "C" uint64_t adreno830_dcvs_load()
 {
-    for(unsigned i=0;i<5;++i)out[i]=0;
     A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE);
-    if(!dcvs)return -1;
-    dcvs->lastWindow(out);
-    return 0;
+    return dcvs?dcvs->gpuLoad():0;
 }
+#endif
 
 extern "C" int adreno830_dcvs_set_ac_floor(uint32_t mhz)
 {

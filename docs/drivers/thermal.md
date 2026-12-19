@@ -1177,19 +1177,19 @@ unpinned, 4880 mW with the sweep pin, 5463 mW with the higher k3 ladder). `GpuAc
 [gpu_floor_host.cpp](../../package/PianoThermal/tests/gpu_floor_host.cpp)) ships that shape permanently, on by default with no new
 switch: while the GPU is at work the CPU minimums rise for the activity window and fall when it ends, under every ceiling.
 
-- **Signal.** The last closed DCVS window (`adreno830_dcvs_window`, the `A830Dcvs::window` GMU XO power counter
-  `POWER_COUNTER_XOCLK_0` — the same counter kgsl's gpubusy reads): its close timestamp, its busy time, the GPU clock it ran at and
-  the table's top clock, fed to `cpuUpdateGpuFloor` from `cpuTick` once per tick; a window at or before the last fed one is ignored.
+- **Signal.** `A830Dcvs::window` samples GMU XO counter `POWER_COUNTER_XOCLK_0`, the same counter KGSL reads for gpubusy.
+  At each close the GPU thread publishes the trailing 100 ms load and busy means as one snapshot (`adreno830_dcvs_load`).
+  It prorates the window at the 100 ms cutoff, and a CPU poll can read the latest mean even when several windows have closed.
 - **Load, not busy (2026-12-20).** A window's load is its busy time scaled by its clock, `busy x clock / top clock` — the time the
   window's work would take at the top clock. Busy percent alone is not GPU load: 65 % at 1,100 MHz and 65 % at 342 MHz are three
   times apart. With the Apps grid open on pad1 (Step 78) the GPU ran 62-73 % busy at 1,100 MHz and the first rule of 2026-12-16,
   which engaged at 40 % busy, pinned c0 at 3,532 MHz against a demand of 1.3-2.0 GHz in every animation burst
   (`ANALYSIS-cpufreq-c0-hold-1219.md`). The polled busy of GB6's GPU workloads inside their scenes is 93-100 % at the top clock
   (REA-gpu-dcvs-subtest-ramp-1216; Photo Filter and Feature Matching were polled at their onset only, 71 % and 83 %). The window
-  mean of the load over the last `windowMs` (100 ms) at or above `engagePermille` (850 = 85 %) engages a floor; nothing engages at a
+  mean of the load over 100 ms at or above `engagePermille` (850 = 85 %) engages a floor; nothing engages at a
   clock below 85 % of the top however busy the GPU is (a GPU at 832 MHz is at most 76 % loaded). Continuously below it for
-  `releaseMs` (500 ms) releases it (hysteresis, no flapping on a 90/80 % square wave). The floor follows GPU activity only:
-  `acStrong` is accepted but unused (2026-12-17, S48 measured the idle ac-strong hold at 5351 mW against the 3792 mW floors-off
+  `releaseMs` (500 ms) releases it (hysteresis, no flapping on a 90/80 % square wave). The floor follows GPU activity only
+  (2026-12-17, S48 measured the idle ac-strong hold at 5351 mW against the 3792 mW floors-off
   baseline, +1559 mW; the GB7 gain needs it only while the GPU is busy). The separate pre-existing AC path — Perf.h's ac-strong /
   ac-weak PowerState logic and `piano-cpufreq-ac-floor` — is untouched. `lowPower` or `batteryLow` never engages and drops an engaged
   floor at once.

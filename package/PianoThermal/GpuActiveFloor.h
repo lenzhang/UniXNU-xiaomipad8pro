@@ -24,7 +24,6 @@
 namespace pianothermal::perf {
 
 struct GpuFloorConfig {
-  uint32_t windowMs = 100;        // the averaging window of the load
   uint32_t releaseMs = 500;       // continuously below the threshold this long releases an engaged floor
   uint32_t engagePermille = 850;  // engage at or above this window mean of the load (85 %)
 };
@@ -32,45 +31,18 @@ struct GpuFloorConfig {
 enum class GpuFloorReason : uint8_t { idle = 0, gpu = 1 };
 inline const char *gpuFloorReasonName(GpuFloorReason r) { return r == GpuFloorReason::gpu ? "gpu" : "idle"; }
 
-// One policy object, fed from the CPU thread only (PianoThermal's cpuTick); the sysctl reads the published atomics.
-// feed(): the last closed DCVS window as adreno830_dcvs_window reports it. A window's load time is busy x clock / top clock.
-// update(): once per tick - the load mean over the last windowMs engages (immediately
-// at the threshold) or, after releaseMs continuously below it, releases; the floor follows GPU activity only (no AC hold: S48
-// measured it at +1559 mW idle); blocked (Low Power, battery-low) never engages and drops an engaged floor at once.
+// PianoThermal feeds the GPU's published 100 ms load mean on each CPU tick. Low Power and battery-low drop the floor at once.
 class GpuActiveFloor {
  public:
   void configure(const GpuFloorConfig &c) { config_ = c; }
-  // A report of adreno830_dcvs_window (A830Dcvs::lastWindow): [0] busy permille, [1] close timestamp (ns), [2] busy time (ns),
-  // [3] the GPU clock the window ran at (kHz), [4] the table's top clock (kHz). A report without a timestamp, or one at or before
-  // the last one fed (the poll can outlast the window), is ignored; true when it was fed.
-  bool feed(const uint64_t window[5])
-  {
-    if (!window[1] || window[1] <= fedNs_) return false;
-    fedNs_ = window[1];
-    sample(window[1] / 1000000ull, window[2], uint32_t(window[3]), uint32_t(window[4]));
-    return true;
-  }
-  // One closed DCVS window: its close timestamp (ms), its busy time, the GPU clock it ran at and the table's top clock (kHz); a
-  // timestamp at or before the last fed one is ignored.
-  void sample(uint64_t nowMs, uint64_t busyNs, uint32_t khz, uint32_t topKhz)
-  {
-    if (count_ && nowMs <= at_[ (head_ + kRing - 1) % kRing ]) return;
-    at_[head_] = nowMs;
-    busy_[head_] = busyNs;
-    load_[head_] = topKhz ? busyNs * khz / topKhz : 0;
-    head_ = (head_ + 1) % kRing;
-    if (count_ < kRing) ++count_;
-  }
-  // acStrong is accepted but deliberately unused: the S48 ac-strong idle hold cost +1559 mW at idle (pad2 S48, 5351 mW
-  // against the 3792 mW floors-off baseline); the floor follows GPU activity only.
-  void update(uint64_t nowMs, bool /*acStrong*/, bool blocked)
+  void update(uint64_t nowMs, uint32_t loadPermille, bool blocked)
   {
     if (blocked) {
       gpuOn_ = false;
       belowSince_ = 0;
       return;
     }
-    if (mean(load_, nowMs) >= config_.engagePermille) {
+    if (loadPermille >= config_.engagePermille) {
       belowSince_ = 0;
       if (!gpuOn_) {
         gpuOn_ = true;
@@ -90,40 +62,17 @@ class GpuActiveFloor {
   GpuFloorReason reason() const { return gpuOn_ ? GpuFloorReason::gpu : GpuFloorReason::idle; }
   uint32_t engages() const { return engages_; }
   uint32_t releases() const { return releases_; }
-  // the load mean (busy scaled by the clock) and the raw busy mean of the windows that closed within the last windowMs, per mille
-  uint32_t avgPermille(uint64_t nowMs) const { return mean(load_, nowMs); }
-  uint32_t busyPermille(uint64_t nowMs) const { return mean(busy_, nowMs); }
   uint64_t belowMs(uint64_t nowMs) const { return belowSince_ && nowMs >= belowSince_ ? nowMs - belowSince_ : 0; }
   void reset()
   {
-    head_ = count_ = 0;
     gpuOn_ = false;
     belowSince_ = engages_ = releases_ = 0;
-    fedNs_ = 0;
   }
 
  private:
-  static constexpr unsigned kRing = 32;
-  // the ring's values of the windows that closed within the last windowMs over that window (ns / (ms x 1000) = per mille;
-  // 0 without a fresh window), at most 1000
-  uint32_t mean(const uint64_t (&ring)[kRing], uint64_t nowMs) const
-  {
-    const uint64_t cutoff = nowMs > config_.windowMs ? nowMs - config_.windowMs : 0;
-    uint64_t sum = 0;
-    for (unsigned i = 0; i < count_; ++i) {
-      const unsigned idx = (head_ + kRing - 1 - i) % kRing;
-      if (at_[idx] <= cutoff) break;
-      sum += ring[idx];
-    }
-    const uint64_t avg = sum / (uint64_t(config_.windowMs) * 1000u);
-    return avg > 1000u ? 1000u : uint32_t(avg);
-  }
-  uint64_t at_[kRing] = {}, busy_[kRing] = {}, load_[kRing] = {};
-  unsigned head_ = 0, count_ = 0;
   GpuFloorConfig config_{};
   bool gpuOn_ = false;
   uint64_t belowSince_ = 0;
-  uint64_t fedNs_ = 0;   // the close timestamp of the last window fed
   uint32_t engages_ = 0, releases_ = 0;
 };
 

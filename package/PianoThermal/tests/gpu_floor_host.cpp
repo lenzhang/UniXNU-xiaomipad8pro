@@ -14,6 +14,7 @@
 // In the tick fixtures each tick is 10 ms and carries its own window: a sample's busyNs is the busy time inside it, and the mean
 // divides by the fixed 100 ms window.
 #include "../GpuActiveFloor.h"
+#include "../../include/PianoGpuLoad.h"
 #include "../Governor.h"
 #include <algorithm>
 #include <cstdint>
@@ -43,7 +44,7 @@ TraceSummary gTrace{};
 constexpr uint32_t kTopKhz = 1100000;   // piano's A830 table: GMU level 14, the top clock
 constexpr unsigned kWindowMs = 10, kTickMs = 5, kPollWindows = 20;   // a window, a CPU thread tick, a GB6 status poll (0.2 s)
 constexpr uint64_t kWindowNs = 10000000ull;   // one DCVS window: 10 ms
-unsigned gChecks, gFailed, gFeedErrors;
+unsigned gChecks, gFailed;
 [[clang::noinline]] void fail(const char *file, int line, const char *what)
 {
   ++gFailed;
@@ -102,11 +103,25 @@ class BusyFloor1216 {
   uint32_t engages_ = 0, releases_ = 0;
 };
 
-// One tick of the tick fixtures: a 10 ms window of `duty` permille that ran at `khz`, closed at t and seen by the tick at t.
-void tick(GpuActiveFloor &f, uint64_t t, uint32_t duty, uint32_t khz = kTopKhz, bool acStrong = false, bool blocked = false)
+// Exercise the same GPU producer and CPU consumer as the two kexts, with independently timed closes and polls.
+struct FloorFixture : GpuActiveFloor {
+  PianoGpuLoadHistory history;
+  uint64_t packed = 0;
+
+  void close(uint64_t t, uint64_t span, uint32_t duty, uint32_t khz)
+  {
+    packed = history.close(t * 1000000, span, span * duty / 1000, khz, kTopKhz).pack(t * 1000000);
+  }
+  void update(uint64_t t, bool blocked = false) { GpuActiveFloor::update(t, avgPermille(t), blocked); }
+  uint32_t avgPermille(uint64_t t) const { return PianoGpuLoad::recent(packed, t).loadPermille; }
+  uint32_t busyPermille(uint64_t t) const { return PianoGpuLoad::recent(packed, t).busyPermille; }
+};
+
+// One 10 ms window of `duty` permille that ran at `khz`, closed and read at t.
+void tick(FloorFixture &f, uint64_t t, uint32_t duty, uint32_t khz = kTopKhz, bool blocked = false)
 {
-  f.sample(t, kWindowNs * duty / 1000u, khz, kTopKhz);
-  f.update(t, acStrong, blocked);
+  f.close(t, kWindowNs, duty, khz);
+  f.update(t, blocked);
 }
 
 struct Window {uint32_t busyPermille; uint32_t khz;};   // one closed DCVS window
@@ -121,7 +136,7 @@ struct Trace {
 // The DCVS windows close every kWindowMs; the CPU thread ticks every kTickMs and feeds each closed window at its first tick.
 Trace replay(const std::vector<Window> &windows)
 {
-  auto now = std::make_unique<GpuActiveFloor>();
+  auto now = std::make_unique<FloorFixture>();
   auto then = std::make_unique<BusyFloor1216>();
   Trace trace;
   trace.windows = windows;
@@ -130,14 +145,12 @@ Trace replay(const std::vector<Window> &windows)
   const uint64_t totalMs = uint64_t(windows.size()) * kWindowMs;
   for (uint64_t t = kTickMs; t <= totalMs; t += kTickMs) {
     while (fed < windows.size() && (fed + 1) * kWindowMs <= t) {
-      // the report of adreno830_dcvs_window: busy permille, close ns, busy ns, the window's clock, the top clock
-      const uint64_t report[5] = {windows[fed].busyPermille, (fed + 1) * kWindowMs * 1000000u,
-                                  uint64_t(windows[fed].busyPermille) * kWindowMs * 1000u, windows[fed].khz, kTopKhz};
-      if (!now->feed(report) || now->feed(report)) ++gFeedErrors;   // fed once: the poll sees the same window again until the next closes
-      then->sample((fed + 1) * kWindowMs, report[2]);
+      const uint64_t closeMs = (fed + 1) * kWindowMs;
+      now->close(closeMs, kWindowNs, windows[fed].busyPermille, windows[fed].khz);
+      then->sample(closeMs, kWindowNs * windows[fed].busyPermille / 1000);
       ++fed;
     }
-    now->update(t, false, false);
+    now->update(t);
     then->update(t, false);
     if (now->on() != wasNow) { trace.nowEngages += now->on(); trace.nowReleases += !now->on(); wasNow = now->on(); }
     if (then->on() != wasThen) { trace.thenEngages += then->on(); trace.thenReleases += !then->on(); wasThen = then->on(); }
@@ -180,7 +193,7 @@ size_t tickAt(uint64_t ms) { return ms / kTickMs - 1; }
 [[clang::noinline]] int fixtures()   // kept out of its caller's frame: the kext recipe guards host frames at 384 bytes
 {
   {  // engage once the trailing 100 ms window's load mean reaches the threshold: 90 % duty at the top clock -> at t=100 (t=90: 81 %)
-    auto f = std::make_unique<GpuActiveFloor>();
+    auto f = std::make_unique<FloorFixture>();
     CHECK(!f->on());
     for (uint64_t t = 0; t <= 90; t += 10) { tick(*f, t, 900); CHECK(!f->on()); }
     CHECK(f->avgPermille(90) == 810 && f->busyPermille(90) == 810);
@@ -192,12 +205,12 @@ size_t tickAt(uint64_t ms) { return ms / kTickMs - 1; }
     CHECK(f->on() && f->engages() == 1);  // stays engaged, does not count again
   }
   {  // the boundary: 85.0 % duty at the top clock engages at t=100, 84.9 % never does
-    auto edge = std::make_unique<GpuActiveFloor>(), under = std::make_unique<GpuActiveFloor>();
+    auto edge = std::make_unique<FloorFixture>(), under = std::make_unique<FloorFixture>();
     for (uint64_t t = 0; t <= 300; t += 10) { tick(*edge, t, 850); tick(*under, t, 849); }
     CHECK(edge->on() && edge->engages() == 1 && !under->on() && under->engages() == 0);
   }
   {  // the Apps grid's burst on pad1: 62-73 % busy at the top clock is 62-73 % of the GPU - no engage, however long it lasts
-    auto f = std::make_unique<GpuActiveFloor>();
+    auto f = std::make_unique<FloorFixture>();
     uint32_t low = 1000, high = 0;
     for (uint64_t t = 0; t <= 20000; t += 10) {
       tick(*f, t, (t / 2500) % 2 ? 170 : 660);
@@ -207,12 +220,12 @@ size_t tickAt(uint64_t ms) { return ms / kTickMs - 1; }
     CHECK(f->engages() == 0 && low == 170 && high == 660);
   }
   {  // a 50 ms burst at 100 % duty: 50 ms of load never reaches the 85 ms the window asks for: no engage
-    auto f = std::make_unique<GpuActiveFloor>();
+    auto f = std::make_unique<FloorFixture>();
     for (uint64_t t = 0; t <= 200; t += 10) { tick(*f, t, t < 50 ? 1000u : 0u); CHECK(!f->on()); }
     CHECK(f->engages() == 0);
   }
   {  // release after 500 ms continuously below the threshold (100 % duty to t=100, idle from t=110: below since 120, release at 620)
-    auto f = std::make_unique<GpuActiveFloor>();
+    auto f = std::make_unique<FloorFixture>();
     for (uint64_t t = 0; t <= 100; t += 10) tick(*f, t, 1000);
     CHECK(f->on());
     for (uint64_t t = 110; t <= 620; t += 10) {
@@ -223,7 +236,7 @@ size_t tickAt(uint64_t ms) { return ms / kTickMs - 1; }
     CHECK(f->engages() == 1 && f->releases() == 1);
   }
   {  // no flapping on a 90/80 % square wave: the mean touches the threshold, belowSince_ never runs 500 ms
-    auto f = std::make_unique<GpuActiveFloor>();
+    auto f = std::make_unique<FloorFixture>();
     int flaps = 0;
     bool prev = false;
     for (uint64_t t = 0; t <= 5000; t += 10) {
@@ -232,39 +245,39 @@ size_t tickAt(uint64_t ms) { return ms / kTickMs - 1; }
     }
     CHECK(flaps == 1);  // engages once at the threshold, never releases
   }
-  {  // no AC hold: strong AC with the GPU idle keeps the floor released (the S48 ac-strong hold cost +1559 mW idle); strong AC
-     // with the GPU at a benchmark-like load still engages, and a later idle releases after 500 ms
-    auto f = std::make_unique<GpuActiveFloor>();
-    f->update(1000, true, false);
+  {  // Idle leaves the GPU floor released, including on AC: the policy takes GPU load as its only activity input.
+    auto f = std::make_unique<FloorFixture>();
+    f->update(1000);
     CHECK(!f->on() && !f->gpuEngaged() && f->reason() == GpuFloorReason::idle);
-    for (uint64_t t = 1000; t <= 3000; t += 10) { tick(*f, t, 0, kTopKhz, true); }
+    for (uint64_t t = 1000; t <= 3000; t += 10) { tick(*f, t, 0); }
     CHECK(!f->on() && f->engages() == 0);
-    for (uint64_t t = 3010; t <= 3100; t += 10) tick(*f, t, 950, kTopKhz, true);
+    for (uint64_t t = 3010; t <= 3100; t += 10) tick(*f, t, 950);
     CHECK(f->on() && f->gpuEngaged() && f->reason() == GpuFloorReason::gpu);
     uint64_t releasedAt = 0;
     for (uint64_t t = 3110; t <= 3700 && !releasedAt; t += 10) {
-      tick(*f, t, 0, kTopKhz, true);
+      tick(*f, t, 0);
       if (!f->on()) releasedAt = t;
     }
     CHECK(releasedAt && releasedAt - 3110 >= 500);
     CHECK(f->reason() == GpuFloorReason::idle && f->engages() == 1 && f->releases() == 1);
   }
   {  // Low Power (blocked) never engages and drops an engaged floor at once
-    auto f = std::make_unique<GpuActiveFloor>();
+    auto f = std::make_unique<FloorFixture>();
     for (uint64_t t = 0; t <= 100; t += 10) tick(*f, t, 1000);
     CHECK(f->on() && f->engages() == 1);
-    f->update(110, false, true);
+    f->update(110, true);
     CHECK(!f->on());
-    for (uint64_t t = 110; t <= 2000; t += 10) { tick(*f, t, 1000, kTopKhz, true, true); }
+    for (uint64_t t = 110; t <= 2000; t += 10) { tick(*f, t, 1000, kTopKhz, true); }
     CHECK(!f->on() && f->reason() == GpuFloorReason::idle && f->engages() == 1);
   }
-  {  // counters move; a timestamp at or before the last fed one is ignored; reset restores
-    auto f = std::make_unique<GpuActiveFloor>();
+  {  // counters move; reinitializing the history and the policy clears both
+    auto f = std::make_unique<FloorFixture>();
     for (uint64_t t = 0; t <= 100; t += 10) tick(*f, t, 1000);
     CHECK(f->engages() == 1);
-    f->sample(50, kWindowNs, kTopKhz, kTopKhz);  // stale: ignored (50 <= 100)
     for (uint64_t t = 110; t <= 620; t += 10) { tick(*f, t, 0); }
     CHECK(!f->on() && f->engages() == 1 && f->releases() == 1);
+    f->history.reset();
+    f->packed = 0;
     f->reset();
     CHECK(!f->on() && f->engages() == 0 && f->releases() == 0 && f->avgPermille(1000) == 0 && f->busyPermille(1000) == 0);
     for (uint64_t t = 10; t <= 100; t += 10) tick(*f, t, 1000);
@@ -276,7 +289,7 @@ size_t tickAt(uint64_t ms) { return ms / kTickMs - 1; }
     const Level levels[] = {{1100000, 1000, true}, {1050000, 954, true}, {967000, 879, true}, {900000, 818, false},
                             {832000, 756, false}, {734000, 667, false}, {607000, 551, false}, {160000, 145, false}};
     for (const Level &level : levels) {
-      auto f = std::make_unique<GpuActiveFloor>();
+      auto f = std::make_unique<FloorFixture>();
       for (uint64_t t = 0; t <= 80; t += 10) { tick(*f, t, 1000, level.khz); CHECK(!f->on()); }   // the window fills first
       tick(*f, 90, 1000, level.khz);
       CHECK(!f->on() || level.engages);   // nine windows hold 85 ms of load from 94 % of the top clock up
@@ -284,20 +297,35 @@ size_t tickAt(uint64_t ms) { return ms / kTickMs - 1; }
       CHECK(f->engages() == (level.engages ? 1u : 0u) && f->busyPermille(2000) == 1000 && f->avgPermille(2000) == level.load);
     }
   }
-  {  // the report of adreno830_dcvs_window as the kext hands it over: without a timestamp (the GPU driver inert) nothing is
-     // fed; a window fed twice counts once; its clock is the fourth word and the top clock the fifth
-    auto f = std::make_unique<GpuActiveFloor>();
-    const uint64_t none[5] = {};
-    CHECK(!f->feed(none));
-    uint64_t report[5] = {1000, 0, kWindowNs, kTopKhz, kTopKhz};
-    for (uint64_t closeMs = 10; closeMs <= 700; closeMs += 10) {
-      report[1] = closeMs * 1000000u;
-      report[3] = closeMs > 100 ? 832000 : kTopKhz;   // the first ten windows saturated at the top clock, then at 832 MHz
-      CHECK(f->feed(report) && !f->feed(report));
-      f->update(closeMs, false, false);
-      CHECK(f->on() == (closeMs >= 90 && closeMs < 670));   // on at 90 ms (85 ms of load or more), released 500 ms after the load fell below 85 %
+  {  // GPU windows and CPU polls have independent cadences.
+    auto f = std::make_unique<FloorFixture>();
+    CHECK(f->avgPermille(0) == 0 && f->busyPermille(0) == 0);
+    for (uint64_t t = 10; t <= 150; t += 10) {
+      f->close(t, kWindowNs, 980, kTopKhz);
+      if (t % 50 == 0) {
+        f->update(t);
+        CHECK(f->on() == (t >= 100));
+      }
     }
-    CHECK(f->engages() == 1 && f->releases() == 1 && f->busyPermille(700) == 1000 && f->avgPermille(700) == 756);
+    const auto slowPoll = f->avgPermille(150);
+    CHECK(slowPoll == 980 && f->avgPermille(151) == 980);
+    CHECK(f->avgPermille(250) == 0 && f->busyPermille(250) == 0);
+    f->update(250);
+    f->update(749);
+    CHECK(f->on());
+    f->update(750);
+    CHECK(!f->on() && f->engages() == 1 && f->releases() == 1);
+    std::printf("50 ms CPU polls with 10 ms GPU closes: %u permille (latest-window polling would contribute 196)\n", slowPoll);
+  }
+  {  // Seven 16 ms windows overlap the trailing 100 ms. Including all seven would report 89.6% on an 80% workload.
+    auto f = std::make_unique<FloorFixture>();
+    for (uint64_t t = 16; t <= 320; t += 16) {
+      f->close(t, 16000000, 800, kTopKhz);
+      f->update(t);
+      CHECK(!f->on());
+    }
+    CHECK(f->avgPermille(320) == 800 && f->busyPermille(320) == 800);
+    std::printf("16 ms windows at 80%% duty: trailing mean %u permille (896 without clipping)\n", f->avgPermille(320));
   }
   {  // a thermal cap below the floor wins: enforce() clamps to the ceiling, the floor never lifts past it
     static const uint32_t levels[] = {1000000, 2000000, 3000000, 3532000};
@@ -422,7 +450,6 @@ int main()
   int bad = fixtures();
   bad |= traces();
   bad |= desktopTrace();
-  CHECK(gFeedErrors == 0);
   if (bad || gFailed) {
     std::printf("FAIL: GPU-active CPU floor: %u failed checks (the FAIL lines above, the first eight)\n", gFailed);
     return 1;

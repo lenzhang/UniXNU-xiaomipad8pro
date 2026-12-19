@@ -53,7 +53,7 @@ if [ -f "$DTB" ] && command -v dtc > /dev/null; then
 fi
 python3 "$D/tooling/k27/build-native-kext.py" PianoThermal "$P/PianoThermal.cpp" "$P/PianoThermalAdc.cpp" "$P/PianoThermalIrq.cpp" "$P/PianoCpuIcc.cpp" \
   "$D/tooling/k27/NativeKextGlue.cpp" -I "$P" --obj "${K27_OBJ:-k27-native-obj}" --extra-flag=-Wframe-larger-than=384
-# The GPU hooks (adreno830_dcvs_park, adreno830_thermal_state, adreno830_dcvs_window) come from PianoA830, a library of the descriptor, resolved by the KC link.
+# The GPU hooks come from PianoA830, a library of the descriptor, resolved by the KC link.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _adreno830_dcvs_park \
-  --library-prefix _adreno830_dcvs_window --library-prefix _adreno830_thermal_state --library-prefix _piano_log_verbose --library-prefix _piano_spmi_words \
+  --library-prefix _adreno830_dcvs_load --library-prefix _adreno830_thermal_state --library-prefix _piano_log_verbose --library-prefix _piano_spmi_words \
   --library-prefix _Sm8750CmdDb --library-prefix _Sm8750BcmCommand --library-prefix _Sm8750RpmhCpuIcc >&2
