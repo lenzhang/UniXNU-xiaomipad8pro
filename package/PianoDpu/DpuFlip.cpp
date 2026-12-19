@@ -448,7 +448,7 @@ class KernelHw {
   {
     if (miss.dead) return;
     if (miss.miss())
-      note("vsync: %u waits of 10 ms in a row with no interrupt (SPI 83 count %llu, %llu strays): polled from now on", miss.run,
+      note("vsync: %u waits with an advancing frame counter and no interrupt (SPI 83 count %llu, %llu strays): polled from now on", miss.run,
            (unsigned long long)line.count(), (unsigned long long)line.strays);
   }
   void irqDelivered() { miss.delivered(); }
@@ -1502,14 +1502,15 @@ int presentTimingSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req
   const auto get = [](const uint64_t &counter) {
     return static_cast<unsigned long long>(__atomic_load_n(&counter, __ATOMIC_RELAXED));
   };
-  char report[448];
+  char report[512];
   const int n = snprintf(report, sizeof report,
       "late_vsyncs_0/1/2/3/4+=%llu/%llu/%llu/%llu/%llu latch_timeouts=%llu "
-      "fence_to_flush_us_<100/250/500/1000/2000/4000/8000/overflow=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu",
+      "fence_to_flush_us_<100/250/500/1000/2000/4000/8000/overflow=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu "
+      "irq_wait_timeouts=%llu irq_missed_edge_waits=%llu",
       get(timing.late[0]), get(timing.late[1]), get(timing.late[2]), get(timing.late[3]), get(timing.late[4]),
       get(timing.latchTimeouts), get(timing.fenceToFlush[0]), get(timing.fenceToFlush[1]), get(timing.fenceToFlush[2]),
       get(timing.fenceToFlush[3]), get(timing.fenceToFlush[4]), get(timing.fenceToFlush[5]), get(timing.fenceToFlush[6]),
-      get(timing.fenceToFlush[7]));
+      get(timing.fenceToFlush[7]), get(gFlipper.irqWaitTimeouts), get(gFlipper.irqMissedEdges));
   return SYSCTL_OUT(req, report, n + 1);
 }
 

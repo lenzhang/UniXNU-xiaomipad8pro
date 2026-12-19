@@ -2059,6 +2059,30 @@ static void testIrq()
   CHECK(r.f.request(q) == kPianoDpuFlipShown);
 }
 
+static void testSlowVsyncIrq()
+{
+  Rig r;
+  CHECK(r.ready());
+  r.hw.frameUs = 33333;
+  r.hw.nextFrame = r.hw.nowUs() + r.hw.frameUs;
+  r.dpu.regs[kMdp + kIntfBase + kIntfStride + kIntfVsyncPeriod] = 576u * 9240u;
+  const auto slow = r.f.flushTo(Target{});
+  CHECK(slow.ok && slow.irqs == 1 && slow.slices == 1 && r.f.irqWaitTimeouts == 0 && r.hw.irqLive());
+
+  r.hw.deliver = false;
+  r.hw.beforeFrame = [&] { --r.dpu.frameCount; };
+  for (unsigned i = 0; i < 4; ++i)
+    CHECK(r.f.flushTo(Target{}).ok && r.hw.irqLive());
+  CHECK(r.f.irqWaitTimeouts == 4 && r.f.irqMissedEdges == 0);
+
+  r.hw.beforeFrame = {};
+  for (unsigned i = 0; i < 3; ++i)
+    CHECK(r.f.flushTo(Target{}).ok);
+  CHECK(r.f.irqWaitTimeouts == 7 && r.f.irqMissedEdges == 3 && !r.hw.irqLive());
+  CHECK(r.f.flushTo(Target{}).ok);   // the missing IRQ falls back to polling
+  std::puts("PianoDpu slow vsync: one 30 Hz wait, frame-counter-qualified misses and polling fallback");
+}
+
 // 2026-11-15 (zcflip1, zcflip-nc1): WindowServer's three frames got windows 0/1/2 at the first flips and kept them (a window is kept
 // for the next flip of its surface, also once the boot framebuffer is back). Prepared kIODirectionOut, each was "prepared read only"
 // for as long, and NativeGopDisplay's copy of it (a prepare with the memory's own direction) was refused: every copied frame black.
@@ -4901,6 +4925,7 @@ int main(int argc, char **argv)
   testRecovery();
   testRecoveryOwnership();
   testIrq();
+  testSlowVsyncIrq();
   testSharedPrepare();
   testCheckSurface();
   testCadence();

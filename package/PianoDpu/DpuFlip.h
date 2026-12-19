@@ -534,6 +534,7 @@ class Flipper {
   Hw &hw;
   Config cfg;
   PresentTiming presentTiming;
+  uint64_t irqWaitTimeouts = 0, irqMissedEdges = 0;
   uint32_t framePeriodUs = 0;   // the running frame period when the idle refresh lowered the rate, else 0 (latchLimitUs)
   uint32_t measuredFramePeriodUs = 0;  // slower of the bonded links at the boot survey
   FlipPath path;
@@ -787,16 +788,41 @@ class Flipper {
       if (ps.multirect) hw.wr(b + kSrcFormatRec1, ps.format[1] & ~clear);
     }
   }
-  void waitLatchSlice(Latch &l, uint64_t remaining)
+  static uint32_t intfFramePeriodUs(uint32_t clocks)
   {
-    const bool live = hw.irqLive();
-    const uint64_t before = hw.nowUs();
+    const uint64_t us = (uint64_t(clocks) * 1000000 + modes::kPixelClockHz / 2) / modes::kPixelClockHz;
+    return us >= 1000000 / modes::kHighModeHz && us <= 1000000 / modes::kFamilyMinHz ? uint32_t(us) : 0;
+  }
+
+  uint32_t latchIrqWaitUs()
+  {
+    if (!hw.irqLive()) return 0;
+    const uint32_t live = intfFramePeriodUs(intf(1, kIntfVsyncPeriod));
+    const uint32_t period = live ? live : framePeriodUs ? framePeriodUs : measuredFramePeriodUs;
+    // Allow a full frame and time for interrupt delivery. The latch deadline
+    // can still end this wait early, with no evidence against the IRQ.
+    return period ? period + 1000 : 10000;
+  }
+
+  void waitLatchSlice(Latch &l, uint64_t remaining, uint32_t irqWait)
+  {
+    const bool live = irqWait && hw.irqLive();
+    const uint32_t cap = live ? irqWait : 10000;
+    const uint32_t wait = remaining < cap ? uint32_t(remaining) : cap;
+    const bool verifyIrq = live && wait == irqWait;
+    const uint32_t frame = verifyIrq ? frames() : 0;
+    const uint64_t before = verifyIrq ? hw.nowUs() : 0;
     ++l.slices;
-    if (hw.waitVsync(uint32_t(remaining < 10000 ? remaining : 10000))) {
+    if (hw.waitVsync(wait)) {
       ++l.irqs;
       hw.irqDelivered();
-    } else if (live && hw.nowUs() - before >= 10000) {
-      hw.irqMiss();
+    } else if (verifyIrq && hw.irqLive() && hw.nowUs() - before >= irqWait) {
+      __atomic_fetch_add(&irqWaitTimeouts, 1, __ATOMIC_RELAXED);
+      const uint32_t edges = frames() - frame;
+      if (edges && edges < 0x80000000u) {
+        __atomic_fetch_add(&irqMissedEdges, 1, __ATOMIC_RELAXED);
+        hw.irqMiss();
+      }
     }
   }
 
@@ -813,11 +839,10 @@ class Flipper {
     // rate (DpuHw.h and DpuModes.h). It also covers fixed and VFP mode changes
     // when the boot survey or the idle timeout's framePeriodUs is out of date.
     const uint32_t clocks = intf(1, kIntfVsyncPeriod);
-    const uint64_t periodUs = (uint64_t(clocks) * 1000000 + modes::kPixelClockHz / 2) / modes::kPixelClockHz;
-    if (periodUs < 1000000 / modes::kHighModeHz || periodUs > 1000000 / modes::kFamilyMinHz ||
-        !(intf(1, kIntfEn) & 1) || (intf(1, kIntfCountEn) & 3) != 3)
+    const uint32_t periodUs = intfFramePeriodUs(clocks);
+    if (!periodUs || !(intf(1, kIntfEn) & 1) || (intf(1, kIntfCountEn) & 3) != 3)
       return {};
-    return {clocks, uint32_t(periodUs)};
+    return {clocks, periodUs};
   }
 
   void waitLatchPoll(Latch &l, LatchPoll &poll, uint64_t now, uint64_t remaining)
@@ -859,6 +884,7 @@ class Flipper {
   {
     Latch l;
     const uint64_t t0 = hw.nowUs(), limit = latchLimitUs();
+    const uint32_t irqWait = latchIrqWaitUs();
     LatchPoll poll = latchPoll();
     for (;;) {
       l.flush = hw.rd(path.flushPa());
@@ -874,7 +900,7 @@ class Flipper {
         return l;
       }
       if (poll.clocks) waitLatchPoll(l, poll, t0 + dt, limit - dt);
-      else waitLatchSlice(l, limit - dt);
+      else waitLatchSlice(l, limit - dt, irqWait);
     }
   }
   uint64_t scalerLatchLimitUs() const
@@ -890,6 +916,7 @@ class Flipper {
   {
     Latch l;
     const uint64_t start = hw.nowUs();
+    const uint32_t irqWait = latchIrqWaitUs();
     LatchPoll poll = latchPoll();
     bool accepted = false;
     uint32_t left = 0, right = 0;
@@ -923,7 +950,7 @@ class Flipper {
       // After CTL acceptance the existing bonded drain still requires an
       // additional edge on both links before the outgoing backing can retire.
       if (poll.clocks && !accepted) waitLatchPoll(l, poll, now, limit - l.us);
-      else waitLatchSlice(l, limit - l.us);
+      else waitLatchSlice(l, limit - l.us, irqWait);
     }
   }
 
