@@ -171,10 +171,10 @@
     "section": ["__TEXT", "__cstring"],
     "strings": ["piano-gpu-ext-inflight"]
   },
-  "PianoA830 GPU burst DDR hold telemetry": {
+  "PianoA830 GPU DDR need-follow telemetry (replaces the burst DDR hold)": {
     "entry": "com.unixnu.driver.PianoA830",
     "section": ["__TEXT", "__cstring"],
-    "strings": [" gpu_burst=%u gpu_bursts=%u"]
+    "strings": [" cpu_icc=%u ddr_drops=%u"]
   },
   "PianoThermal schedutil saturated-core snap telemetry": {
     "entry": "com.unixnu.driver.PianoThermal",
