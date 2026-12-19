@@ -106,6 +106,19 @@ extern "C" void piano_phase3_host_gl_device(void* device);
 extern "C" unsigned piano_phase3_host_gl_device_handed();
 extern "C" size_t piano_phase3_host_command_stream(uint8_t*, size_t);
 
+// What the mock found when a submission retired: the submission, a range one of its draws read, and how that was no
+// longer as it was at submit (its BO freed, unmapped or remapped in flight; a range left without its BO, or holding other
+// bytes). The mock keeps these once a fence is held or the ranges are captured.
+struct DirectHostViolation {
+    uint32_t fence = 0;
+    uint64_t logicalID = 0, handle = 0, iova = 0, bytes = 0;
+    char kind[40], reason[48], detail[160];
+};
+// Snapshot what each submission's draws read, to compare it at retirement.
+extern "C" void piano_phase3_host_capture_ranges(bool enabled);
+// The verdicts so far: how many, with the first `capacity` copied to `out`. `clear` empties the list.
+extern "C" size_t piano_phase3_host_violations(DirectHostViolation* out, size_t capacity, bool clear);
+
 namespace piano::a830::detail { struct MockDispatch; }
 using DirectHostCompletion = void (*)(const piano::a830::detail::MockDispatch&);
 extern "C" void piano_phase3_host_completion(DirectHostCompletion);

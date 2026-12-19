@@ -43,6 +43,9 @@ void videoDescriptors(MTLTextureDescriptor* __strong (&desc)[2], MTLTextureUsage
     }
 }
 
+// The three draws of this case bind their constants as buffers. Inline bytes take a standing slab in the aperture, and
+// the 35 MiB one here is sized without it: after the 24 MiB x420 import is released, a slab placed above it leaves two
+// free ranges of which the larger (24 MiB) cannot hold the 26 MiB BGRA import. (pad1's aperture is 10.5 GiB.)
 void drawSample(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> shaders, id<MTLTexture> source)
 {
     auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64 height:64 mipmapped:NO];
@@ -51,7 +54,7 @@ void drawSample(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> 
     auto target = [device newTextureWithDescriptor:desc];
     require(target, "allocate the video sampling target");
     auto commands = [queue commandBuffer];
-    encodeRender(device, commands, shaders, target, false, false, true, source);
+    encodeRender(device, commands, shaders, target, false, false, true, source, false);
     finish(commands);
 }
 
@@ -169,7 +172,7 @@ void lostAndReopen(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrar
         auto target = [device newTextureWithDescriptor:targetDesc];
         auto commands = [queue commandBuffer];
         require(symbol<decltype(&dmHoldNextFence)>("dmHoldNextFence")(), "arm the one-fence loss fixture");
-        encodeRender(device, commands, shaders, target, false, false, true, views[0]);
+        encodeRender(device, commands, shaders, target, false, false, true, views[0], false);
         [commands commit];
         require(symbol<decltype(&piano_phase3_host_wait_for_fence)>("piano_phase3_host_wait_for_fence")(),
                 "the pre-loss frame did not reach its fence");
@@ -258,7 +261,7 @@ void mixedComputeFirst(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLi
         targetDesc.usage = MTLTextureUsageRenderTarget;
         auto target = [device newTextureWithDescriptor:targetDesc];
         auto render = [[device newCommandQueue] commandBuffer];
-        encodeRender(device, render, shaders, target, false, false, true, views[0]);
+        encodeRender(device, render, shaders, target, false, false, true, views[0], false);
         [render commit];
         require(symbol<decltype(&dmNotifyVmLoss)>("dmNotifyVmLoss")(), "lose the mixed compute-first connection");
         [compute waitUntilCompleted];

@@ -514,9 +514,11 @@ static bool readHostStats(DirectHostStats *out) {
 static void printHostStats() {
     DirectHostStats h{};
     if (!readHostStats(&h)) return;
-    printf("host_stats opens=%u compute=%u dispatches=%u renders=%u blits=%u draws=%u binDraws=%u tiles=%u resolves=%u imports=%u importedWrites=%u retired=%u liveImports=%llu\n",
+    // waits and boMaps count the fake kernel's fence waits and BO maps: what each cost the real kernel a call.
+    printf("host_stats opens=%u compute=%u dispatches=%u renders=%u blits=%u draws=%u binDraws=%u tiles=%u resolves=%u imports=%u importedWrites=%u retired=%u liveImports=%llu waits=%u busy=%u boMaps=%u boAllocatedBytes=%llu liveBOs=%llu peakInFlight=%u\n",
            h.opens, h.compute, h.dispatches, h.renders, h.blits, h.draws, h.binDraws, h.tiles, h.resolves, h.boImports, h.importedWrites, h.retired,
-           (unsigned long long)h.liveImports);
+           (unsigned long long)h.liveImports, h.waits, h.busy, h.boMaps, (unsigned long long)h.boAllocatedBytes,
+           (unsigned long long)h.liveBOs, h.peakInFlight);
     FbfSyncStatsSnapshot fbf{};
     if (readFbfSyncStats(fbf)) {
         printf("fbf_sync_stats render_chunks=%llu fbf_chunks=%llu fbf_draws=%llu full_wait_sets=%llu sysmem_flushes=%llu clear_invalidates=%llu gmem_invalidates=%llu general_discharges=%llu elided=%llu\n",
