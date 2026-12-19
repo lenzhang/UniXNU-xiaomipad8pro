@@ -164,6 +164,20 @@ static IOReturn invokeReply(IOExternalMethodArguments *args, PfUcInvokeOut out, 
     return rc == ETIMEDOUT ? kIOReturnTimeout : rc ? kIOReturnError : kIOReturnSuccess;
 }
 
+// What the client opened and created on the shared PD, from its own successful invokes (the inline args' bounces
+// carry the reply here, before finishInvoke frees them).
+static void noteRemote(PfUcRemoteTrack &track, const PfUcInvokeIn *in, const PfUcScratch *scratch) {
+    if (in->n > 4) return;                                   // every recorded shape has at most 4 args
+    const uint8_t *buf[4];
+    uint64_t len[4];
+    const uint32_t n = in->n;
+    for (uint32_t i = 0; i < n; ++i) {
+        buf[i] = scratch->kern[i].mapped ? nullptr : scratch->kern[i].bounce;
+        len[i] = scratch->kern[i].length;
+    }
+    track.note(in->handle, in->sc, buf, len, n);
+}
+
 // The ordinary invoke: gUserLock is held by externalMethod for its whole length.
 IOReturn PianoFastrpcUserClient::methodInvoke(PianoFastrpcUserClient *self, void *, IOExternalMethodArguments *args) {
     const PfUcInvokeIn *in = nullptr;
@@ -175,6 +189,7 @@ IOReturn PianoFastrpcUserClient::methodInvoke(PianoFastrpcUserClient *self, void
     PfUcScratch *const scratch = static_cast<PfUcScratch *>(self->fScratch);
     int rc = stageInvoke(self->fTask, self, in, scratch);
     if (!rc) rc = pf_uc_invoke(in->handle, in->sc, scratch->kern, in->n, scratch->wire, &out.retval, PF_UC_INVOKE_MS, nullptr);
+    if (!rc && !out.retval) noteRemote(self->fRemote, in, scratch);
     rc = finishInvoke(self->fTask, in, scratch, rc);
     return invokeReply(args, out, rc);
 }
@@ -348,11 +363,65 @@ IOReturn PianoFastrpcUserClient::clientClose() {
     IOLock *lock = pf_uc_lock();
     IOLockLock(lock);
     fClosed = true;
+    closeRemote();
     pf_uc_release_buffers(this);
     IOLockUnlock(lock);
     // Only this connection ends. The provider owns the shared PD and listener.
     terminate();
     return kIOReturnSuccess;
+}
+// The client's leftovers on the shared PD, closed for it (under gUserLock, like an ordinary invoke): for each dspqueue_rpc
+// handle cancel_wait_signal and destroy_queue per queue, then the remotectl close of every open handle. A client that
+// closed everything itself has nothing recorded. Each call is bounded by the ordinary invoke's limit; a failure is
+// counted and the rest still runs.
+namespace {
+struct PfCloseScratch {   // closeRemote's working set, off the kext's 384-byte frames
+    PfUcRemoteTrack::Step steps[PF_UC_TRACK_HANDLES * 2 + PF_UC_TRACK_QUEUES];
+    PfWireArg wire[3];
+    PfKernArg args[3];
+    uint32_t primIn[2];
+    uint32_t closeErr;
+    uint64_t id;
+    uint8_t dlerr[256];
+};
+}
+
+void PianoFastrpcUserClient::closeRemote() {
+    if (!fRemote.nHandles && !fRemote.dropped) return;
+    uint32_t handles = 0, queues = 0, failures = fRemote.dropped;
+    PfCloseScratch *const w = static_cast<PfCloseScratch *>(IOMallocData(sizeof(PfCloseScratch)));
+    if (!w) {
+        pf_uc_count_remote_close(0, 0, failures + fRemote.nHandles);
+        fRemote = {};
+        return;
+    }
+    const uint32_t n = fRemote.plan(w->steps, sizeof w->steps / sizeof w->steps[0]);
+    for (uint32_t s = 0; s < n; ++s) {
+        const PfUcRemoteTrack::Step &step = w->steps[s];
+        int32_t retval = 0;
+        int rc = 0;
+        w->closeErr = 0;
+        if (step.kind == PfUcRemoteTrack::CANCEL) {
+            rc = pf_uc_invoke(step.handle, pf_sc(7, 0, 0), nullptr, 0, w->wire, &retval, PF_UC_INVOKE_MS, nullptr);
+        } else if (step.kind == PfUcRemoteTrack::DESTROY) {
+            w->id = step.id;
+            w->args[0] = {reinterpret_cast<uint8_t *>(&w->id), sizeof w->id, 0, 0, 0};
+            rc = pf_uc_invoke(step.handle, pf_sc(4, 1, 0), w->args, 1, w->wire, &retval, PF_UC_INVOKE_MS, nullptr);
+            if (!rc && !retval) ++queues;
+        } else {
+            w->primIn[0] = step.handle;
+            w->primIn[1] = sizeof w->dlerr;
+            w->args[0] = {reinterpret_cast<uint8_t *>(w->primIn), sizeof w->primIn, 0, 0, 0};
+            w->args[1] = {reinterpret_cast<uint8_t *>(&w->closeErr), sizeof w->closeErr, 0, 0, 1};
+            w->args[2] = {w->dlerr, sizeof w->dlerr, 0, 0, 1};
+            rc = pf_uc_invoke(0, pf_sc(1, 1, 2), w->args, 3, w->wire, &retval, PF_UC_INVOKE_MS, nullptr);
+            if (!rc && !retval && !w->closeErr) ++handles;
+        }
+        if (rc || retval || w->closeErr) ++failures;
+    }
+    IOFreeData(w, sizeof(PfCloseScratch));
+    fRemote = {};
+    pf_uc_count_remote_close(handles, queues, failures);
 }
 bool PianoFastrpcUserClient::start(IOService *provider) {return IOUserClient::start(provider);}
 void PianoFastrpcUserClient::stop(IOService *provider) {IOUserClient::stop(provider);}

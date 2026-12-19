@@ -581,6 +581,92 @@ static void owner_death_wait(void)
     slots.release(true);
 }
 
+// ---- a client's leftovers on the shared PD (12-20, pad2 RAM boots 1 and 4: after a SIGKILLed dspqueue client the next
+// dspqueue_create answered 0x8000040e). PfUcRemoteTrack records what the client opened and created from its own
+// successful invokes; clientClose replays plan(): cancel + destroy per queue for dspqueue handles, then every close.
+static void remote_track(void)
+{
+    PfUcRemoteTrack t = {};
+    const char dq[] = "file:///libdspqueue_rpc_skel.so?dspqueue_rpc_skel_handle_invoke&_modver=1.0&_dom=cdsp";
+    const char htp[] = "file:///libggml-htp-v79.so?htp_iface_skel_handle_invoke&_modver=1.0";
+    uint32_t primIn[2] = {0, 256};
+    uint32_t rout[2] = {0, 0};
+    uint8_t dlerr[256] = {};
+    auto open = [&](const char *name, uint32_t handle, uint32_t err) {
+        primIn[0] = (uint32_t)strlen(name) + 1;
+        rout[0] = handle;
+        rout[1] = err;
+        const uint8_t *buf[4] = {(const uint8_t *)primIn, (const uint8_t *)name, (const uint8_t *)rout, dlerr};
+        const uint64_t len[4] = {8, strlen(name) + 1, 8, 256};
+        t.note(0, pf_sc(0, 2, 2), buf, len, 4);
+    };
+    auto close = [&](uint32_t handle) {
+        uint32_t in[2] = {handle, 256};
+        uint32_t out = 0;
+        const uint8_t *buf[3] = {(const uint8_t *)in, (const uint8_t *)&out, dlerr};
+        const uint64_t len[3] = {8, 4, 256};
+        t.note(0, pf_sc(1, 1, 2), buf, len, 3);
+    };
+    auto create = [&](uint32_t handle, uint64_t id) {
+        uint8_t in[12] = {};
+        const uint8_t *buf[2] = {in, (const uint8_t *)&id};
+        const uint64_t len[2] = {12, 8};
+        t.note(handle, pf_sc(3, 1, 1), buf, len, 2);
+    };
+    auto destroy = [&](uint32_t handle, uint64_t id) {
+        const uint8_t *buf[1] = {(const uint8_t *)&id};
+        const uint64_t len[1] = {8};
+        t.note(handle, pf_sc(4, 1, 0), buf, len, 1);
+    };
+    PfUcRemoteTrack::Step s[16];
+    // the killed holder's shape: the dspqueue handle open, one queue created, nothing closed
+    open(dq, 2966832, 0);
+    create(2966832, 0x400000000ull);
+    CHECK(t.nHandles == 1 && t.handles[0].dspqueue && t.nQueues == 1);
+    uint32_t n = t.plan(s, 16);
+    CHECK(n == 3);
+    CHECK(s[0].kind == PfUcRemoteTrack::CANCEL && s[0].handle == 2966832);
+    CHECK(s[1].kind == PfUcRemoteTrack::DESTROY && s[1].id == 0x400000000ull);
+    CHECK(s[2].kind == PfUcRemoteTrack::CLOSE && s[2].handle == 2966832);
+    // a proper close leaves nothing: destroy, then the remotectl close
+    destroy(2966832, 0x400000000ull);
+    CHECK(t.nQueues == 0);
+    close(2966832);
+    CHECK(t.nHandles == 0 && t.plan(s, 16) == 0);
+    // an HTP session (not a queue handle): only its close; a create-shaped call on it records no queue
+    open(htp, 7000, 0);
+    create(7000, 5);
+    CHECK(t.nHandles == 1 && !t.handles[0].dspqueue && t.nQueues == 0);
+    n = t.plan(s, 16);
+    CHECK(n == 1 && s[0].kind == PfUcRemoteTrack::CLOSE && s[0].handle == 7000);
+    // a failed open (dlerror code) and a handle 0 are not recorded; a repeated handle once; closing an unknown is a no-op
+    open(dq, 9000, 0x80000406u);
+    open(dq, 0, 0);
+    open(htp, 7000, 0);
+    close(4242);
+    CHECK(t.nHandles == 1);
+    // the queue rows go with their handle's close
+    open(dq, 11, 0);
+    create(11, 1);
+    create(11, 2);
+    close(11);
+    CHECK(t.nQueues == 0 && t.nHandles == 1);
+    // the tables' bounds: past them counted, never written out of range
+    PfUcRemoteTrack full = {};
+    t = full;
+    for (uint32_t h = 1; h <= PF_UC_TRACK_HANDLES + 3; ++h) open(dq, h, 0);
+    CHECK(t.nHandles == PF_UC_TRACK_HANDLES && t.dropped == 3);
+    for (uint64_t q = 1; q <= PF_UC_TRACK_QUEUES + 2; ++q) create(1, q);
+    CHECK(t.nQueues == PF_UC_TRACK_QUEUES && t.dropped == 5);
+    CHECK(t.plan(s, 16) == 16);   // the cap holds
+    // a mapped arg (nullptr) or a short reply records nothing
+    t = full;
+    const uint8_t *none[4] = {nullptr, nullptr, nullptr, nullptr};
+    const uint64_t lens[4] = {8, 8, 8, 8};
+    t.note(0, pf_sc(0, 2, 2), none, lens, 4);
+    CHECK(t.nHandles == 0);
+}
+
 // ---- IOKit's default locking (pad2 12-19 RAM boot 3, a spindump): XNU puts every external method under the
 // client's read lock and IOConnectMapMemory64 / the client's death under its write lock unless the client sets
 // IOUserClientDefaultLocking to false, so the parked wait form blocked the queue's next rpcmem map and SIGKILL. The
@@ -605,6 +691,17 @@ static void default_locking_off(void)
     CHECK(body.find("setProperty(kIOUserClientDefaultLockingKey, kOSBooleanFalse)") != std::string::npos);
     // and nothing turns it back on
     CHECK(text.find("kIOUserClientDefaultLockingKey, kOSBooleanTrue") == std::string::npos);
+    // (12-20) the leftovers' cleanup is wired: clientClose runs closeRemote before the buffers go, and the ordinary
+    // invoke records what succeeded (remote_track tests what they do)
+    const size_t close = text.find("IOReturn PianoFastrpcUserClient::clientClose() {");
+    const size_t closeEnd = close == std::string::npos ? close : text.find("\n}\n", close);
+    CHECK(close != std::string::npos && closeEnd != std::string::npos);
+    if (close != std::string::npos && closeEnd != std::string::npos) {
+        const std::string c = text.substr(close, closeEnd - close);
+        const size_t cr = c.find("closeRemote();"), rb = c.find("pf_uc_release_buffers(this);");
+        CHECK(cr != std::string::npos && rb != std::string::npos && cr < rb);
+    }
+    CHECK(text.find("if (!rc && !out.retval) noteRemote(self->fRemote, in, scratch);") != std::string::npos);
 }
 
 // ---- the pool's lifetime ----
@@ -2718,6 +2815,7 @@ int main(int argc, char **argv)
     dispatch_table();
     owner_death_wait();
     default_locking_off();
+    remote_track();
     pool();
     dma_pool();
     dma_copies();

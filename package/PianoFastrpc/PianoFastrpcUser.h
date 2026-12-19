@@ -81,6 +81,8 @@ int pf_uc_memmap(const void *owner, int32_t handle, uint32_t flags, uint64_t off
                  int32_t *dspStatus);
 int pf_uc_memunmap(const void *owner, int32_t handle, uint64_t vaddrout, int32_t *dspStatus);
 void pf_uc_release_buffers(const void *owner);
+/* clientClose's DSP-side cleanup of a client's leftovers (PfUcRemoteTrack), counted in the state's user line. */
+void pf_uc_count_remote_close(uint32_t handles, uint32_t queues, uint32_t failures);
 
 extern "C" {
 #endif
@@ -114,6 +116,81 @@ static inline PfUcReleaseAction pf_uc_release_action(uint64_t remote_va, uint8_t
 {
     return map_fd ? PF_UC_RELEASE_KEEP : remote_va ? PF_UC_RELEASE_MUNMAP : PF_UC_RELEASE_FREE;
 }
+
+/* What a client left open on the shared PD (12-20; pad2 RAM boots 1 and 4: after a SIGKILLed dspqueue client the next
+ * process's dspqueue_create answered 0x8000040e, while a properly closed one leaves the next create at 0). On Linux the
+ * process's own PD dies with it; here every client shares ONE unsigned PD, so the kernel does what the dead client's
+ * dspqueue_close / remote_handle_close would have done: for each dspqueue_rpc handle cancel_wait_signal (7) and
+ * destroy_queue (4) for each queue it created (3), then the remotectl close (handle 0, method 1) of every remote
+ * handle it opened (handle 0, method 0) and did not close. Recorded from the client's own successful invokes. */
+enum {PF_UC_TRACK_HANDLES = 32, PF_UC_TRACK_QUEUES = 32};
+struct PfUcRemoteTrack {
+    struct Handle {uint32_t handle; bool dspqueue;} handles[PF_UC_TRACK_HANDLES];
+    struct Queue {uint32_t handle; uint64_t id;} queues[PF_UC_TRACK_QUEUES];
+    uint32_t nHandles, nQueues, dropped;   /* dropped: past the table (counted, the close then misses them) */
+
+    static uint32_t method(uint32_t sc) {return (sc >> 24) & 0x1fu;}
+    static uint32_t u32(const uint8_t *p) {uint32_t v; __builtin_memcpy(&v, p, 4); return v;}
+    static uint64_t u64(const uint8_t *p) {uint64_t v; __builtin_memcpy(&v, p, 8); return v;}
+    static bool hasDspqueue(const uint8_t *name, uint32_t len) {
+        static const char key[] = "dspqueue_rpc";
+        for (uint32_t i = 0; name && i + sizeof key - 1 <= len; ++i)
+            if (!__builtin_memcmp(name + i, key, sizeof key - 1)) return true;
+        return false;
+    }
+    int findHandle(uint32_t h) const {
+        for (uint32_t i = 0; i < nHandles; ++i) if (handles[i].handle == h) return (int)i;
+        return -1;
+    }
+    void dropQueues(uint32_t h, bool onlyId = false, uint64_t id = 0) {
+        uint32_t w = 0;
+        for (uint32_t i = 0; i < nQueues; ++i)
+            if (!(queues[i].handle == h && (!onlyId || queues[i].id == id))) queues[w++] = queues[i];
+        nQueues = w;
+    }
+    /* One successful invoke (transport 0, DSP retval 0): buf[i]/len[i] are the inline args after the reply
+     * (nullptr for a mapped one). */
+    void note(uint32_t handle, uint32_t sc, const uint8_t *const *buf, const uint64_t *len, uint32_t n) {
+        const uint32_t m = method(sc);
+        if (handle == 0 && m == 0 && n == 4 && buf[1] && buf[2] && len[2] >= 8) {          /* remotectl open */
+            const uint32_t h = u32(buf[2]), err = u32(buf[2] + 4);
+            if (err || !h || findHandle(h) >= 0) return;
+            if (nHandles == PF_UC_TRACK_HANDLES) {++dropped; return;}
+            handles[nHandles++] = {h, hasDspqueue(buf[1], (uint32_t)len[1])};
+        } else if (handle == 0 && m == 1 && n >= 1 && buf[0] && len[0] >= 4) {             /* remotectl close */
+            const uint32_t h = u32(buf[0]);
+            const int i = findHandle(h);
+            if (i < 0) return;
+            handles[i] = handles[--nHandles];
+            dropQueues(h);
+        } else if (handle != 0) {
+            const int i = findHandle(handle);
+            if (i < 0 || !handles[i].dspqueue) return;
+            if (m == 3 && n == 2 && buf[1] && len[1] >= 8) {                                  /* create_queue */
+                if (nQueues == PF_UC_TRACK_QUEUES) {++dropped; return;}
+                queues[nQueues++] = {handle, u64(buf[1])};
+            } else if (m == 4 && n == 1 && buf[0] && len[0] >= 8) {                           /* destroy_queue */
+                dropQueues(handle, true, u64(buf[0]));
+            }
+        }
+    }
+    /* The close's calls, in order: per dspqueue handle cancel (7) then destroy (4) per queue; then every handle's
+     * remotectl close. Returns the count written (at most cap). */
+    enum Kind {CANCEL, DESTROY, CLOSE};
+    struct Step {Kind kind; uint32_t handle; uint64_t id;};
+    uint32_t plan(Step *out, uint32_t cap) const {
+        uint32_t k = 0;
+        for (uint32_t i = 0; i < nHandles; ++i) {
+            if (!handles[i].dspqueue) continue;
+            if (k < cap) out[k++] = {CANCEL, handles[i].handle, 0};
+            for (uint32_t q = 0; q < nQueues; ++q)
+                if (queues[q].handle == handles[i].handle && k < cap) out[k++] = {DESTROY, handles[i].handle, queues[q].id};
+        }
+        for (uint32_t i = 0; i < nHandles; ++i)
+            if (k < cap) out[k++] = {CLOSE, handles[i].handle, 0};
+        return k;
+    }
+};
 
 /* The wait form's staging per client: the client's cached scratch serves the first wait in flight, every further one
  * gets a scratch of its own for its length. A dspqueue receive thread holds a wait for the life of its process, so
