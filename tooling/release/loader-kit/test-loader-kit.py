@@ -24,7 +24,7 @@ def load(name):
     return module
 
 
-boot_logo, patch_run, verify = load('boot-logo'), load('patch-run-compose'), load('verify-loader-kit')
+boot_logo, patch_run, verify, patch_seal = load('boot-logo'), load('patch-run-compose'), load('verify-loader-kit'), load('patch-seal')
 
 
 def pblg(width=4, height=3, **override):
@@ -211,6 +211,25 @@ class VerifyLoaderKit(unittest.TestCase):
         self.assertTrue(verify.pblg(pblg()))
         self.assertFalse(verify.pblg(pblg(crc=7)))
         self.assertFalse(verify.pblg(b'PBLG'))
+
+
+class PatchSeal(unittest.TestCase):
+    LINE = "{'signed_sha256': x, 'note': 'installed selector-v2 pad1-1213 (the forward and rollback boot_a), same bytes as S36p76'}\n"
+
+    def test_the_note_names_the_loader_and_what_the_unit_ran_before(self):
+        text = patch_seal.patch(self.LINE)
+        self.assertNotIn('1213', text)
+        pad = {'selector_v2': {'previous': {'image': 'old-selector.img'}}}
+        namespace = {'x': 1, 'pad': pad}
+        value = eval(text.strip(), namespace)   # the dict literal still evaluates
+        self.assertIn('loader boot_a', value['note'])
+        self.assertIn('old-selector.img', value['note'])
+        self.assertEqual(patch_seal.patch(text), text)
+
+    def test_zero_or_two_notes_are_refused(self):
+        for text in ('nothing\n', self.LINE + self.LINE):
+            with self.assertRaises(SystemExit):
+                patch_seal.patch(text)
 
 
 if __name__ == '__main__':
