@@ -534,9 +534,10 @@ void resolve_color(Writer& out, const tex::FormatInfo& f, const Surface& dst,
 
 enum class TilePhase { Load, Store };
 
-void transfer_tile(Writer& out, const Pass& pass, const Plan& plan, Rect region, TilePhase phase,
-                   bool binned, uint32_t pipe, uint32_t slot)
+uint32_t transfer_tile(Writer& out, const Pass& pass, const Plan& plan, Rect region, TilePhase phase,
+                       bool binned, uint32_t pipe, uint32_t slot)
 {
+    uint32_t conditional_transfers = 0;
     for (uint32_t id = 0; id < plan.planes.size(); ++id) {
         const auto& att = attachment(pass, id);
         const bool load = phase == TilePhase::Load;
@@ -576,9 +577,12 @@ void transfer_tile(Writer& out, const Pass& pass, const Plan& plan, Rect region,
                     transfer(out, *att, id, plane, layer, pass.samples, BLIT_EVENT_STORE, att->backing, pass.samples);
             }
         }
-        if (gated)
+        if (gated) {
             out.end_visibility_test(condition);
+            conditional_transfers += pass.layers;
+        }
     }
+    return conditional_transfers;
 }
 
 Rect intersect(Rect x, Rect y)
@@ -629,14 +633,18 @@ CommandStream build(const Pass& pass, const Resources& resources)
                 continue;
             uint32_t pipe = 0, slot = 0;
             select_tile(out, *layout, region, x, y, binned ? &*vsc : nullptr, pipe, slot);
-            transfer_tile(out, pass, *layout, region, TilePhase::Load, binned, pipe, slot);
+            const auto loads = transfer_tile(out, pass, *layout, region, TilePhase::Load, binned, pipe, slot);
             out.event(CCU_RESOLVE_CLEAN);
             out.packet(CP_WAIT_FOR_IDLE);
             out.call(resources.draw_ib);
             if (binned)
                 out.marker(RM6_BIN_END_OF_DRAWS, true);
             out.packet(CP_WAIT_FOR_IDLE);
-            transfer_tile(out, pass, *layout, region, TilePhase::Store, binned, pipe, slot);
+            const auto stores = transfer_tile(out, pass, *layout, region, TilePhase::Store, binned, pipe, slot);
+            if (loads || stores) {
+                result.transfer_visibility_masks[pipe] |= uint32_t{1} << slot;
+                result.conditional_transfers_per_tile = loads + stores;
+            }
             out.packet(CP_WAIT_FOR_IDLE);
             out.marker(RM6_BIN_RENDER_END);
             if (result.words.size() > max_ib_words - 7) {

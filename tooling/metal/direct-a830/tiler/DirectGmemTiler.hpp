@@ -178,6 +178,8 @@ struct CommandStream {
     BuildError error = BuildError::None;
     std::vector<uint32_t> words;
     size_t thread_select_words = 0;
+    std::array<uint32_t, num_vsc_pipes> transfer_visibility_masks{};
+    uint32_t conditional_transfers_per_tile = 0;
 };
 
 // Emits an IB1 body for the initialized A830 graphics context. The caller owns

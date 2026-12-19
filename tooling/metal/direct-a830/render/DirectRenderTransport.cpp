@@ -13,6 +13,7 @@
 #include <iterator>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <set>
@@ -337,15 +338,7 @@ void flush_imports(const Chunk& chunk, bool after)
     }
 }
 
-bool allocations_alias(const Allocation* left, const Allocation* right)
-{
-    if (left == right)
-        return true;
-    if (!left || !right || !left->host || !right->host)
-        return false;
-    const auto left_end = left->host->base + left->host->mapped;
-    return left->host->base < right->host->base + right->host->mapped && right->host->base < left_end;
-}
+std::atomic<uint64_t> gmem_transfer_events_skipped{0};
 
 // Manifest entries of a chunk wire, in either encoding.
 NativeAdrenoAbiSubmitAccess read_access(const NativeAdrenoAbiSubmitManifest& wire, size_t index)
@@ -439,6 +432,21 @@ size_t oldest_job_entries(const std::deque<PendingSubmission>& pending)
 }
 
 } // namespace
+
+bool allocations_alias(const Allocation* left, const Allocation* right)
+{
+    if (left == right)
+        return true;
+    if (!left || !right || !left->host || !right->host)
+        return false;
+    const auto left_end = left->host->base + left->host->mapped;
+    return left->host->base < right->host->base + right->host->mapped && right->host->base < left_end;
+}
+
+uint64_t skipped_gmem_transfer_events() noexcept
+{
+    return gmem_transfer_events_skipped.load(std::memory_order_relaxed);
+}
 
 Memory::Memory(std::shared_ptr<a830::detail::Transport> io, IovaWindow aperture)
     : transport(std::move(io))
@@ -1216,6 +1224,15 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
                 if (overflow[0] || overflow[1]) {
                     grow_vsc(chunk.vsc_draw_pitch, chunk.vsc_prim_pitch, overflow[0], overflow[1]);
                     throw VisibilityOverflow{};
+                }
+                if (const auto& visibility = chunk.transfer_visibility) {
+                    std::array<uint32_t, tiler::num_vsc_pipes> bits;
+                    std::memcpy(bits.data(), visibility->table, sizeof(bits));
+                    uint32_t empty_tiles = 0;
+                    for (size_t pipe = 0; pipe < bits.size(); ++pipe)
+                        empty_tiles += std::popcount(visibility->masks[pipe] & ~bits[pipe]);
+                    gmem_transfer_events_skipped.fetch_add(
+                        empty_tiles * visibility->transfers_per_tile, std::memory_order_relaxed);
                 }
             }
         }
