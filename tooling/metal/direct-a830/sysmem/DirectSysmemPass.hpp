@@ -41,6 +41,8 @@ struct CommandStream {
     BuildError error = BuildError::None;
     std::vector<uint32_t> words;
     size_t thread_select_words = 0;
+    size_t head_sync_begin = 0, head_sync_end = 0;
+    size_t attachments_begin = 0, attachments_end = 0;
 };
 
 // Emits the BR-only IB1 body for an initialized A830 graphics context. Route

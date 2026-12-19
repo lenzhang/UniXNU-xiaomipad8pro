@@ -70,6 +70,7 @@ public:
     }
 
     bool full() const { return exceeded; }
+    size_t size() const { return words.size(); }
 
 private:
     void append(uint32_t header, std::span<const uint32_t> values)
@@ -264,7 +265,7 @@ void disable_binning(Writer& out)
     out.packet(CP_THREAD_CONTROL, {CP_SET_THREAD_BR | CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE});
 }
 
-void begin_pass(Writer& out, const tiler::Carve& carve)
+void begin_pass(Writer& out, const tiler::Carve& carve, CommandStream* stream = nullptr)
 {
     // tu6_sysmem_render_begin and tu_emit_cache_flush_ccu, with concurrent
     // binning disabled and no LRZ allocation.
@@ -277,6 +278,8 @@ void begin_pass(Writer& out, const tiler::Carve& carve)
     out.packet(CP_SKIP_IB2_ENABLE_GLOBAL, {0});
     out.packet(CP_SKIP_IB2_ENABLE_LOCAL, {0});
 
+    if (stream)
+        stream->head_sync_begin = out.size();
     out.event(CCU_CLEAN_COLOR);
     out.event(CCU_CLEAN_DEPTH);
     out.event(CCU_INVALIDATE_COLOR);
@@ -284,6 +287,8 @@ void begin_pass(Writer& out, const tiler::Carve& carve)
     out.event(CACHE_CLEAN);
     out.event(CACHE_INVALIDATE7);
     out.packet(CP_WAIT_FOR_IDLE);
+    if (stream)
+        stream->head_sync_end = out.size();
 
     out.reg(RB_CCU_CACHE_CNTL(A8XX, .depth_cache_size = CCU_CACHE_SIZE_FULL, .depth_offset = carve.depth,
                               .color_cache_size = CCU_CACHE_SIZE_FULL, .color_offset = carve.color));
@@ -514,10 +519,12 @@ CommandStream build(const Pass& pass, const Resources& resources)
     Writer out(result.words, std::min(resources.max_ib_words, max_pm4_ib_words));
     disable_binning(out);
     result.thread_select_words = result.words.size();
-    begin_pass(out, *carve);
+    begin_pass(out, *carve, &result);
     set_render_state(out, rect, pass);
     clear_attachments(out, pass, rect, resources, flags);
+    result.attachments_begin = out.size();
     set_attachments(out, pass, resources, flags);
+    result.attachments_end = out.size();
     const auto ib = resources.draw_ib;
     if (ib.bytes)
         out.packet(CP_INDIRECT_BUFFER, {lo(ib.iova), hi(ib.iova), uint32_t(ib.bytes / 4)});

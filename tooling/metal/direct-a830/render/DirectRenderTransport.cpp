@@ -340,6 +340,8 @@ void flush_imports(const Chunk& chunk, bool after)
 
 std::atomic<uint64_t> gmem_transfer_events_skipped{0};
 std::atomic<uint64_t> empty_sysmem_passes_elided{0};
+std::atomic<uint64_t> sysmem_batch_sync_pairs_folded{0};
+enum : unsigned { SkipHeadSync = 1, SkipTailSync = 2, BatchVariants = 4 };
 
 // Manifest entries of a chunk wire, in either encoding.
 NativeAdrenoAbiSubmitAccess read_access(const NativeAdrenoAbiSubmitManifest& wire, size_t index)
@@ -452,6 +454,11 @@ uint64_t skipped_gmem_transfer_events() noexcept
 uint64_t elided_sysmem_passes() noexcept
 {
     return empty_sysmem_passes_elided.load(std::memory_order_relaxed);
+}
+
+uint64_t folded_sysmem_sync_pairs() noexcept
+{
+    return sysmem_batch_sync_pairs_folded.load(std::memory_order_relaxed);
 }
 
 Memory::Memory(std::shared_ptr<a830::detail::Transport> io, IovaWindow aperture)
@@ -902,7 +909,9 @@ void Device::finish_chunk(Chunk& chunk, std::span<const uint32_t> words, bool po
 {
     namespace timing = a830::detail::timing;
     constexpr size_t sample_bytes = 2 * sizeof(uint64_t);
-    const size_t sample_offset = (words.size_bytes() + timing::endpoint_words * sizeof(uint32_t) + 63) & ~size_t(63);
+    const size_t ib_bytes = words.size_bytes() + timing::endpoint_words * sizeof(uint32_t);
+    const auto variants = chunk.batch_sync ? BatchVariants : 1u;
+    const size_t sample_offset = (variants * ib_bytes + 63) & ~size_t(63);
     // Keep samples outside the executed IB in the same BO, under the same
     // lifetime and manifest entry. This also fits a full manifest.
     auto primary = pool_primary ?
@@ -913,6 +922,28 @@ void Device::finish_chunk(Chunk& chunk, std::span<const uint32_t> words, bool po
                                       words, {}, 0xfffff, instrumented, {}, thread_select_words))
         throw std::logic_error("render GPU endpoint stream exceeds the indirect buffer capacity");
     std::memcpy(primary->cpu, instrumented.data(), instrumented.size() * sizeof(uint32_t));
+    if (auto& sync = chunk.batch_sync) {
+        // Keep per-edge variants in the same BO, sharing the original
+        // timestamps and manifest entry. A pending or repeat submission
+        // never sees its packet memory changed by the next batch.
+        const auto* start = reinterpret_cast<const uint32_t*>(primary->cpu);
+        sync->attachment_registers = {start + sync->attachment_begin + timing::start_sample_words,
+                                      sync->attachment_end - sync->attachment_begin};
+        const auto patch_nop = [](uint32_t* ib, size_t at, size_t count) {
+            uint32_t header;
+            if (AdrenoPM4Type7(CP_NOP, uint32_t(count - 1), &header) != AdrenoPM4Success)
+                throw std::logic_error("render sync range does not fit a NOP packet");
+            ib[at + timing::start_sample_words] = header;
+        };
+        for (unsigned variant = 1; variant < BatchVariants; ++variant) {
+            auto* dst = reinterpret_cast<uint32_t*>(primary->cpu + variant * ib_bytes);
+            std::memcpy(dst, start, ib_bytes);
+            if (variant & SkipHeadSync)
+                patch_nop(dst, sync->head_begin, sync->head_end - sync->head_begin);
+            if (variant & SkipTailSync)
+                patch_nop(dst, sync->tail_begin, words.size() - sync->tail_begin);
+        }
+    }
     chunk.timestamps = primary->cpu + sample_offset;
     chunk.accesses.push_back({primary, NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite});
     auto& wire = chunk.wire;
@@ -1319,8 +1350,26 @@ uint64_t Device::flush_batch_locked(std::vector<PendingSubmission>& retired)
             ++sequence;
         wire.manifest_seq = sequence;
     }
+    unsigned folded_pairs = 0, previous_sync = 0;
+    size_t primary_index = 0;
     for (size_t index = 0; index < entries.size(); ++index) {
         auto& chunk = entries[index].commands->chunks[entries[index].chunk];
+        bool skip_tail = false;
+        if (chunk.batch_sync && index + 1 < entries.size()) {
+            const auto& next = entries[index + 1].commands->chunks[entries[index + 1].chunk];
+            // Both chunks use the same SYSMEM cache carve on this device.
+            // The previous end_pass still cleans CCU and UCHE and waits.
+            if (next.batch_sync && std::ranges::equal(chunk.batch_sync->attachment_registers,
+                                                      next.batch_sync->attachment_registers)) {
+                skip_tail = true;
+                ++folded_pairs;
+            }
+        }
+        auto& primary = wire.base.buffers[primary_index];
+        const unsigned variant = previous_sync | (skip_tail ? SkipTailSync : 0u);
+        primary.iova += variant * primary.bytes;
+        primary_index += chunk.wire.base.buffer_count;
+        previous_sync = skip_tail ? SkipHeadSync : 0u;
         std::memset(chunk.timestamps, 0xff, 2 * sizeof(uint64_t));
         flush_imports(chunk, false);
         if (!chunk.descriptor_trace.empty() && trace && trace->descriptors()) {
@@ -1390,6 +1439,8 @@ uint64_t Device::flush_batch_locked(std::vector<PendingSubmission>& retired)
         if (!result.fence || result.fence > UINT32_MAX)
             throw std::runtime_error("PianoA830 returned an invalid render fence");
         accept(result.fence);
+        if (folded_pairs)
+            sysmem_batch_sync_pairs_folded.fetch_add(folded_pairs, std::memory_order_relaxed);
     } catch (...) {
         // As for a single chunk: a non-busy error or a written reply may follow
         // an accepted job, so its chunks stay pending and the queue is lost;
