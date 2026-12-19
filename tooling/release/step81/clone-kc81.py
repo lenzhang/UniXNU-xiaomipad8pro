@@ -28,6 +28,7 @@ ALLOWED = (
     'configs/userland.toml',
     'package/NativeGopDisplay/', 'package/PianoDpu/', 'package/PianoFastrpc/', 'package/include/',
     'package/PianoA830/', 'package/PianoThermal/', 'package/PianoVideo/', 'tooling/k27/build-native-piano-thermal.sh',
+    'package/PianoCdsp/',   # Step 81: smooth2 round 2 (038dba6fe, IPC watchdog 250 ms while the doorbells are healthy)
     'package/*/tests/', 'tooling/k27/tests/', 'tooling/k27/test-',
     'tooling/k27/args-governed-defaults.txt', 'tooling/k273/tests/', 'tooling/k273/test-',
 )
@@ -73,7 +74,7 @@ def transformed(text, work_name=NEW_WORK, template_name=str(Path.home() / 'scrat
     text = text.replace('Steps 3.6.54 and 3.6.56', 'Steps 3.6.54, 3.6.56 and 3.6.65')
     old = 'package/NativeGopDisplay/*|package/PianoDpu/*|package/include/*|\\'
     new = ('configs/userland.toml|package/NativeGopDisplay/*|package/PianoDpu/*|package/PianoFastrpc/*|package/include/*|'
-           'package/PianoA830/*|package/PianoThermal/*|package/PianoVideo/*|tooling/k27/build-native-piano-thermal.sh|'
+           'package/PianoA830/*|package/PianoThermal/*|package/PianoVideo/*|package/PianoCdsp/*|tooling/k27/build-native-piano-thermal.sh|'
            'tooling/k27/args-governed-defaults.txt|\\')
     if old in text:
         text = text.replace(old, new)
