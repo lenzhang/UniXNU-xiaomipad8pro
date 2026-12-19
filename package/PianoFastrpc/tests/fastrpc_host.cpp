@@ -400,6 +400,70 @@ static void builders(void)
     CHECK_EQ(args[1].bytes, attrs + 1);
 }
 
+// ---- the user client's invoke option and the mem_map selectors' wire ----
+static void invoke_option(void)
+{
+    // The first port's transport passes the whole fixed structure (the header and all 32 args) whatever n says:
+    // never an option, for every n.
+    const uint8_t none[8] = {};
+    uint32_t ms = 12345;
+    for (uint32_t n = 0; n <= 32; ++n) {
+        CHECK_EQ(pf_invoke_option(16 + 32 * 24, n, none, &ms), 0);
+        CHECK_EQ(ms, 12345);                        // untouched
+    }
+    // the option: present exactly when the structure is the header, the args and its 8 bytes
+    for (uint32_t n = 0; n <= 32; ++n) {
+        const uint64_t with = 16 + (uint64_t)n * 24 + 8;
+        ms = 12345;
+        CHECK_EQ(pf_invoke_option(with, n, none, &ms), 1);
+        CHECK_EQ(ms, 0);                            // 0: the wait has no limit
+        uint8_t opt[8] = {};
+        pf_put32(opt, 4000);
+        pf_put32(opt + 4, 0);
+        CHECK_EQ(pf_invoke_option(with, n, opt, &ms), 1);
+        CHECK_EQ(ms, 4000);
+        pf_put32(opt + 4, 1);
+        CHECK_EQ(pf_invoke_option(with, n, opt, &ms), -1);   // the flags word is reserved
+        CHECK_EQ(pf_invoke_option(with + 4, n, opt, &ms), 0);   // a longer structure: no option
+        CHECK_EQ(pf_invoke_option(with - 4, n, opt, &ms), 0);   // padding after the args: no option
+        CHECK_EQ(pf_invoke_option(16 + (uint64_t)n * 24 - 1, n, opt, &ms), -1);   // too short for the args
+    }
+    CHECK_EQ(pf_invoke_option(16 + 32 * 24 + 8, 33, none, &ms), -1);   // over the kernel's arg bound
+    CHECK_EQ(pf_invoke_option(16 + 32 * 24 + 8, 33, none, nullptr), -1);
+    CHECK_EQ(pf_invoke_option(16, 0, none, nullptr), 0);
+    // mem_map's request (the mainline fastrpc_req_mem_map): the fd is the buffer's handle, the flags are the
+    // caller's and reach the DSP as they are (2 MAP_FD, 3 MAP_FD_DELAYED, 0x103 its extended form, 16 NOMAP), and
+    // the page is the buffer's own DSP address with the asked length's span.
+    for (const uint32_t flags : {2u, 3u, 0x103u, 16u}) {
+        uint8_t req[32], pages[16], rsp[8] = {};
+        PfWireArg args[4];
+        const uint32_t sc = pf_memmap_build(req, pages, rsp, args, 1, 7, 0, flags, 0, pf_dsp_addr(PF_BANK, 0x9d210800), 0x1800);
+        CHECK_EQ(sc, pf_sc(PF_RMID_INIT_MEM_MAP, 3, 1));
+        CHECK_EQ(pf_get32(req), 1);                     // the forward session's client id
+        CHECK_EQ(pf_get32(req + 4), 7);                 // fd: the buffer's handle
+        CHECK_EQ(pf_get32(req + 8), 0);                 // offset
+        CHECK_EQ(pf_get32(req + 12), flags);
+        CHECK_EQ(pf_get64(req + 16), 0);                // vaddrin
+        CHECK_EQ(pf_get32(req + 24), 16);               // num
+        CHECK_EQ(pf_get64(pages), pf_dsp_addr(PF_BANK, 0x9d210000));
+        CHECK_EQ(pf_get64(pages + 8), 0x2000);
+        CHECK_EQ(args[3].output, 1);
+        CHECK_EQ(args[3].length, 8);
+    }
+    // mem_unmap's request: the fd and the DSP's own address, with the length that was registered
+    {
+        uint8_t req[24];
+        PfWireArg args[1];
+        const uint32_t sc = pf_memunmap_build(req, args, 1, 7, 0x19d230000ull, 0x1800);
+        CHECK_EQ(sc, pf_sc(PF_RMID_INIT_MEM_UNMAP, 1, 0));
+        CHECK_EQ(pf_get32(req), 1);
+        CHECK_EQ(pf_get32(req + 4), 7);
+        CHECK_EQ(pf_get64(req + 8), 0x19d230000ull);
+        CHECK_EQ(pf_get64(req + 16), 0x1800);
+    }
+    CHECK_EQ(PF_INVOKE_HEADER_BYTES + PF_INVOKE_MAX_ARGS * PF_INVOKE_ARG_BYTES, 784);   // the fixed structure
+}
+
 // ---- the pool's lifetime ----
 static void pool(void)
 {
@@ -2507,6 +2571,7 @@ int main(int argc, char **argv)
     init_create();
     wire();
     builders();
+    invoke_option();
     pool();
     dma_pool();
     dma_copies();

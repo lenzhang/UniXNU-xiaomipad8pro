@@ -2,6 +2,9 @@
 // The user client's surface (the NPU lane's S3): the mainline ioctl semantics as external methods. One selector
 // per ioctl; the structures carry the same fields (the dma-buf fd is a pool buffer handle, see
 // PianoFastrpcUser.h). clientMemoryForType(handle) maps a pool buffer into the caller (rpcmem's mmap).
+// Selectors 8 and 9 are the mem_map / mem_unmap ioctls (a buffer registered with the DSP under its handle number),
+// and an invoke may carry the wait option (cdsprpc_darwin.h's PfDspInvokeOpt, after its args): it then waits
+// without the shared user lock and, when asked, without a limit.
 #ifndef PIANO_FASTRPC_USERCLIENT_H
 #define PIANO_FASTRPC_USERCLIENT_H
 #include <IOKit/IOUserClient.h>
@@ -27,14 +30,23 @@ private:
     // free() releases it, and every method runs under gUserLock, so one scratch serves them all. The arrays
     // stay off the 16 KiB kernel stack (the pad2 fastrpc-probe calculator overflowed it through methodInvoke).
     void *fScratch = nullptr;
-    static const IOExternalMethodDispatch sMethods[7];
+    // The wait-form invoke's own staging: it runs outside gUserLock while it sleeps, so it never shares fScratch.
+    // One such invoke per client at a time (fWaitBusy, under gUserLock); fAbort, read between its wait slices,
+    // is what ends it when the client closes.
+    void *fWaitScratch = nullptr;
+    bool fWaitBusy = false;
+    volatile uint32_t fAbort = 0;
+    static const IOExternalMethodDispatch sMethods[9];
     static IOReturn methodInvoke(PianoFastrpcUserClient *self, void *ref, IOExternalMethodArguments *args);
+    static IOReturn methodInvokeWait(PianoFastrpcUserClient *self, void *ref, IOExternalMethodArguments *args);
     static IOReturn methodAlloc(PianoFastrpcUserClient *self, void *ref, IOExternalMethodArguments *args);
     static IOReturn methodFree(PianoFastrpcUserClient *self, void *ref, IOExternalMethodArguments *args);
     static IOReturn methodMmap(PianoFastrpcUserClient *self, void *ref, IOExternalMethodArguments *args);
     static IOReturn methodMunmap(PianoFastrpcUserClient *self, void *ref, IOExternalMethodArguments *args);
     static IOReturn methodSetOption(PianoFastrpcUserClient *self, void *ref, IOExternalMethodArguments *args);
     static IOReturn methodGetInfo(PianoFastrpcUserClient *self, void *ref, IOExternalMethodArguments *args);
+    static IOReturn methodMemMap(PianoFastrpcUserClient *self, void *ref, IOExternalMethodArguments *args);
+    static IOReturn methodMemUnmap(PianoFastrpcUserClient *self, void *ref, IOExternalMethodArguments *args);
 };
 
 #endif

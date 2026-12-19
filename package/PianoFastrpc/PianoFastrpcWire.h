@@ -51,6 +51,19 @@ int64_t pf_wire_build(uint8_t *payload, uint64_t capacity, uint64_t payload_dsp,
 /* Copies the inline output scalars' bytes back from the payload. 0 ok, -1 bad arguments. */
 int pf_wire_read_outputs(uint8_t *payload, const PfWireArg *args, uint32_t n);
 
+/* The user client's invoke structure: the 16-byte header, n args of 24 bytes, and the optional 8-byte wait option
+ * (PianoFastrpcUserClient.cpp's PfUcInvokeOpt) right after the args. */
+#define PF_INVOKE_HEADER_BYTES 16u
+#define PF_INVOKE_ARG_BYTES 24u
+#define PF_INVOKE_MAX_ARGS 32u
+/* Reads the invoke's wait option. The option is present exactly when structure_bytes is the header, the n args
+ * and the option's 8 bytes, never by a prefix match: the first port's transport passes the whole fixed structure
+ * (header + 32 args) whatever n says, and that size meets no n's "with option" size. trailer is where the option
+ * would start (after the args); it is read only when the size says it is there.
+ * Returns 1 with *timeout_ms read (0: no limit), 0 when there is no option, -1 when the call is bad: n over the
+ * maximum, a structure too short for its args, or an option with flags set. */
+int pf_invoke_option(uint64_t structure_bytes, uint32_t n, const uint8_t *trailer, uint32_t *timeout_ms);
+
 /* The 40-byte invoke message and the 16-byte response (little-endian fields). */
 void pf_msg_pack(uint8_t out[40], uint32_t client_id, uint32_t tid, uint64_t ctx, uint32_t handle, uint32_t sc,
                  uint64_t addr, uint64_t size);

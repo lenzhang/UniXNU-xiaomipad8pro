@@ -90,6 +90,16 @@ int pf_wire_read_outputs(uint8_t *payload, const PfWireArg *args, uint32_t n) {
     return 0;
 }
 
+int pf_invoke_option(uint64_t structure_bytes, uint32_t n, const uint8_t *trailer, uint32_t *timeout_ms) {
+    if (n > PF_INVOKE_MAX_ARGS) return -1;
+    const uint64_t need = PF_INVOKE_HEADER_BYTES + (uint64_t)n * PF_INVOKE_ARG_BYTES;
+    if (structure_bytes < need) return -1;
+    if (structure_bytes != need + 8) return 0;
+    if (pf_get32(trailer + 4)) return -1;                 /* the flags word: reserved, zero */
+    if (timeout_ms) *timeout_ms = pf_get32(trailer);
+    return 1;
+}
+
 void pf_msg_pack(uint8_t out[40], uint32_t client_id, uint32_t tid, uint64_t ctx, uint32_t handle, uint32_t sc,
                  uint64_t addr, uint64_t size) {
     pf_put32(out, client_id);
