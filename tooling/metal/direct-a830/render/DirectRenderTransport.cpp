@@ -341,6 +341,7 @@ void flush_imports(const Chunk& chunk, bool after)
 std::atomic<uint64_t> gmem_transfer_events_skipped{0};
 std::atomic<uint64_t> empty_sysmem_passes_elided{0};
 std::atomic<uint64_t> sysmem_batch_sync_pairs_folded{0};
+std::atomic<uint64_t> blit_transient_bo_reuses{0};
 enum : unsigned { SkipHeadSync = 1, SkipTailSync = 2, BatchVariants = 4 };
 
 // Manifest entries of a chunk wire, in either encoding.
@@ -473,6 +474,11 @@ uint64_t elided_sysmem_passes() noexcept
 uint64_t folded_sysmem_sync_pairs() noexcept
 {
     return sysmem_batch_sync_pairs_folded.load(std::memory_order_relaxed);
+}
+
+uint64_t reused_blit_transient_bos() noexcept
+{
+    return blit_transient_bo_reuses.load(std::memory_order_relaxed);
 }
 
 Memory::Memory(std::shared_ptr<a830::detail::Transport> io, IovaWindow aperture)
@@ -765,7 +771,7 @@ std::shared_ptr<Allocation> Device::allocate(uint64_t count, std::span<std::byte
     return bo;
 }
 
-std::shared_ptr<Allocation> Device::allocate_transient(Chunk& chunk, uint64_t count, bool single_ib)
+std::shared_ptr<Allocation> Device::take_transient(uint64_t count, bool single_ib, bool blit)
 {
     const uint64_t maximum = memory->max_bo_bytes;
     if (!count || count > maximum)
@@ -801,6 +807,8 @@ std::shared_ptr<Allocation> Device::allocate_transient(Chunk& chunk, uint64_t co
         }
     }
     if (bo) {
+        if (blit)
+            blit_transient_bo_reuses.fetch_add(1, std::memory_order_relaxed);
         bo->length = count;
         if (anchored) {
             const std::array anchor{a830::detail::anchor_header(), 0u};
@@ -809,6 +817,13 @@ std::shared_ptr<Allocation> Device::allocate_transient(Chunk& chunk, uint64_t co
     } else {
         bo = allocate(count, {}, {}, false, 0, single_ib ? IovaPlacement::SingleIb : IovaPlacement::Low);
     }
+    return bo;
+}
+
+std::shared_ptr<Allocation> Device::allocate_transient(Chunk& chunk, uint64_t count, bool single_ib)
+{
+    const bool blit = chunk.submit_meta && chunk.submit_meta->blit_kind;
+    auto bo = take_transient(count, single_ib, blit);
     if (bo->mapped <= max_transient_pool_bo_bytes)
         chunk.pooled_bos.push_back(bo);
     return bo;
@@ -851,7 +866,9 @@ Commands::~Commands()
     if (!dev)
         return;
     for (auto& chunk : chunks) {
-        if (chunk.pooled_bos.empty())
+        if (chunk.pooled_bos.empty() && !blit_writeback)
+            continue;
+        if (blit_writeback && !chunk.retired_ok)
             continue;
         if (chunk.submitted && !chunk.retired_ok)
             continue;
@@ -863,6 +880,10 @@ Commands::~Commands()
                 dev->recycle_transient(std::move(bo));
         }
     }
+    // Refused, unretired or discarded blits retain their access references
+    // until destruction. The shared writeback needs every chunk to retire.
+    if (blit_writeback && blit_writeback.use_count() == 1)
+        dev->recycle_transient(std::move(blit_writeback));
 }
 
 uint32_t Device::manifest_capacity() const
