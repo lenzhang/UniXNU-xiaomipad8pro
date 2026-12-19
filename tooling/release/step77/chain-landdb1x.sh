@@ -22,6 +22,7 @@ fi
 export PATH="$SCRATCH/zcode-runs/guard-bin:/opt/homebrew/opt/llvm@23/bin:/opt/homebrew/bin:$PATH"
 unset GITEA_TOKEN CLAUDE_CODE_MESSAGING_TOKEN
 trap 'rc=$?; echo "CHAIN1X-END rc=$rc"; exit $rc' EXIT
+echo "== $(date +%T) tip $TIP"
 cd "$Q"
 LAND_WT="$W" bash land.sh landdb1x "$TIP"
 echo "CHAIN land landdb1x: $(tail -1 land-landdb1x.log) $(date +%T)"
