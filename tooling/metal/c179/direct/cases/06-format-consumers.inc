@@ -104,11 +104,12 @@ void projections()
 
 void splitClearPackets()
 {
-    // A GMEM CLEAR programs the clear word and format. A subsequent STORE
-    // identifies the backing address for each cleared tile plane.
+    // SYSMEM clears write the plane address directly. GMEM clears write
+    // tile memory, then a STORE identifies the backing for each plane.
     constexpr std::array expectedClear{0x4000ffbcu, 0x3f000000u, 0xa5u};
     constexpr std::array expectedFormat{0x30u, 0x4au, 0x05u};
     std::array<bool, 3> cleared{};
+    std::array<uint64_t, 3> clear_targets{};
     std::array<uint64_t, 3> stored{};
     for (const auto& record : dm05Fixture::readTrace()) {
         if (record.meta.kind != uint32_t(DMTraceKind::ib))
@@ -134,15 +135,19 @@ void splitClearPackets()
                         break;
                     const auto rb = (words[i] >> 7) & 0xff;
                     const auto swap = (words[i] >> 5) & 3;
+                    const auto tile = words[i] & A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO_TILE_MODE__MASK;
+                    const uint64_t target = words[i + 1] | (uint64_t(words[i + 2]) << 32);
                     const auto index = std::ranges::find(expectedFormat, rb) - expectedFormat.begin();
                     const auto type = operation & A6XX_RB_RESOLVE_OPERATION_TYPE__MASK;
                     if (type == A6XX_RB_RESOLVE_OPERATION_TYPE(BLIT_EVENT_CLEAR)) {
                         require(size_t(index) < cleared.size() && clear == expectedClear[index] &&
-                                swap == (index == 0 ? 1u : 0u), "RB clear word, format and plane swap");
+                                swap == (index == 0 && tile == TILE6_LINEAR ? 1u : 0u),
+                                "RB clear word, format and plane swap");
                         cleared[index] = true;
+                        clear_targets[index] = target;
                     } else if (type == A6XX_RB_RESOLVE_OPERATION_TYPE(BLIT_EVENT_STORE) &&
                                size_t(index) < stored.size()) {
-                        stored[index] = words[i + 1] | (uint64_t(words[i + 2]) << 32);
+                        stored[index] = target;
                     }
                     break;
                 }
@@ -152,8 +157,10 @@ void splitClearPackets()
             i += count;
         }
     }
-    require(cleared[0] && cleared[1] && cleared[2] && stored[1] && stored[2] && stored[1] != stored[2],
-            "separate D32F/S8 clear words and store destinations");
+    require(std::ranges::all_of(cleared, [](bool clear) { return clear; }), "all three planes are cleared");
+    const auto& destinations = clear_targets[0] ? clear_targets : stored;
+    require(destinations[0] && destinations[1] && destinations[2] && destinations[1] != destinations[2],
+            "separate D32F/S8 destinations for direct clears or tile stores");
 }
 
 } // namespace dm06Fixture
