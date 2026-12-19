@@ -989,11 +989,12 @@ IOReturn NativeAdrenoVm::setTableWalkCoherent(bool coherent)
     coherent_walk_=coherent;
     return kIOReturnSuccess;
 }
-IOReturn NativeAdrenoVm::cleanForSubmission()
+IOReturn NativeAdrenoVm::cleanForSubmission(bool *maintained)
 {
     if(!attached_)return kIOReturnNotReady;
     VM_LOCKED;
     if(poisoned_)return kIOReturnNotReady;
+    if(maintained)*maintained=maintained_count_!=0;
     uint64_t p0b_spans=0;   /* GPU-PAGED P0b: the submission's walk of physical pages */
     for(uint32_t slot=maintained_head_;slot!=UINT32_MAX;slot=mappings_[slot].next) {
         const Mapping &m=mappings_[slot];

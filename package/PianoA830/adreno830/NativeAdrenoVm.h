@@ -314,7 +314,7 @@ public:
     bool idle(uint64_t handle) const;
     /* Before a submission: cleans the CPU caches over the maintained list only (GPU-read-only imports mapped non-cacheable; empty
      * from coherence level 1). Own write-combined BOs and GPU-written imports take no maintenance per submission (4.14.1). */
-    IOReturn cleanForSubmission();
+    IOReturn cleanForSubmission(bool *maintained=nullptr);
     size_t maintainedCount() const;
     /* The previous names of the submission and completion maintenance: publishMapped() is cleanForSubmission(); acquireImported()
      * does nothing (GPU-written imports were cleaned and invalidated once when mapped, ARCHITECTURE 4.14.1). */

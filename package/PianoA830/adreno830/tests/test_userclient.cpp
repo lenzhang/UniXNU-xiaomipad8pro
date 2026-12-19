@@ -1043,7 +1043,7 @@ int main(int argc,char **argv)
         submit.buffer_count=1;submit.buffers[0]={handle,Base,1024};
         NativeAdrenoAbiSubmitReply reply{};
         CHECK(p.client.submit(&submit,&reply,&ringclock)==kIOReturnSuccess && reply.fence==1);
-        const uint32_t ib=NativeAdrenoRingPrologueWords+NativeAdrenoRingResetWords;
+        const uint32_t ib=NativeAdrenoRingPrologueWords+NativeAdrenoRingResetWords+NativeAdrenoRingBarrierWords;
         CHECK((ringmem[ib]>>16&0x7fu)==0x3f && ringmem[ib+1]==Base && ringmem[ib+3]==256);
         CHECK(p.execbuf.stats().references_held==1);
         NativeAdrenoAbiBoFree released{handle};
@@ -1691,7 +1691,7 @@ int main(int argc,char **argv)
         for(auto &b:request.buffers)b={h1,Base+0x4000,256};
         CHECK(second.submit(&request,&reply,&ringclock)==kIOReturnBusy && !second.retryFence());
         /* The CP finishes fence 1 and consumes its words: the third client gets in. */
-        fencemem[1]=1;fencemem[0]=NativeAdrenoRingPrologueWords+NativeAdrenoRingResetWords+4*NativeAdrenoAbiMaxBuffers+NativeAdrenoRingFramedFenceWords;
+        fencemem[1]=1;fencemem[0]=NativeAdrenoRing::framedWords(4*NativeAdrenoAbiMaxBuffers,true);
         for(auto &b:request.buffers)b={h2,Base+0x8000,256};
         CHECK(third.submit(&request,&reply,&ringclock)==kIOReturnSuccess && reply.fence==15 && !third.retryFence());
         complete(15);
@@ -1798,7 +1798,7 @@ int main(int argc,char **argv)
         submit.buffer_count=1;submit.buffers[0]={allocated.handle,Base,2048};
         NativeAdrenoAbiSubmitReply reply{};
         CHECK(p.client.dispatch(NativeAdrenoMethodSubmit,&submit,sizeof(submit),&reply,sizeof(reply),&ringclock)==kIOReturnSuccess);
-        CHECK(reply.fence==1 && cp.regs[0x0807]==NativeAdrenoRingPrologueWords+NativeAdrenoRingResetWords+4+NativeAdrenoRingFramedFenceWords);
+        CHECK(reply.fence==1 && cp.regs[0x0807]==NativeAdrenoRing::framedWords(4,true));
         NativeAdrenoAbiWaitFence wait{reply.fence,0};
         CHECK(p.client.dispatch(NativeAdrenoMethodWaitFence,&wait,sizeof(wait),nullptr,0,&ringclock)==kIOReturnTimeout);
         complete(1);

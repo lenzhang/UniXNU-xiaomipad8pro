@@ -133,11 +133,6 @@ static int exposed(Path &p,bool write_combined=true)
         return kIOReturnBadArgument;
     return p.submit.attach(&p.vm,&p.ring);
 }
-/* The ring index right after a submission of n IB packets, from the ring index before it (and whether it carried the context entry). */
-static uint32_t after(uint32_t at,uint32_t n,bool reset)
-{
-    return at+NativeAdrenoRingPrologueWords+(reset?NativeAdrenoRingResetWords:0)+4*n+NativeAdrenoRingFramedFenceWords;
-}
 /* The CP finished everything up to fence (and consumed the ring up to rptr). */
 static void complete(uint32_t fence,uint32_t rptr)
 {
@@ -205,7 +200,7 @@ static unsigned maintenanceSites()
                                            {k.h_import_rw,kImportRwIova,4096},{k.h_import_ro,kImportRoIova,4096}};
     uint32_t fence=0;
     cache=fixture.cache_calls;physical=fixture.physical_calls;owned_filtered=0;
-    CHECK(p.submit.submit(all,4,0,&fence)==kIOReturnSuccess && fence==1 && cp.regs[0x0807]==after(0,4,true));
+    CHECK(p.submit.submit(all,4,0,&fence)==kIOReturnSuccess && fence==1 && cp.regs[0x0807]==NativeAdrenoRing::framedWords(4*4,true));
     CHECK(owned_filtered==1 && owned_filtered_op==NativeAdrenoClean &&
           fixture.physical_calls==physical+k.import_ro.spanCount());++checks;   /* the submission's clean, under the Ring lock */
     /* retireCompleted(): the fence interrupt's retire call (Adreno830Start's irqRetire) and the DCVS tick's fallback. */

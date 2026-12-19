@@ -3514,7 +3514,8 @@ extern "C" size_t adreno830_cp_timing_line(char *out,size_t bytes)
     const size_t n=a830cptiming::Format(r.text,sizeof r.text,r.report);
     if(!n || n>=bytes)return 0;
     memcpy(out,r.text,n+1);
-    return n;
+    const int added=snprintf(out+n,bytes-n,"prologue_skips=%llu\n",(unsigned long long)g830.ring.prologueSkips());
+    return added>0 && size_t(added)<bytes-n?n+size_t(added):0;
 }
 extern "C" void adreno830_cp_timing_reset(void)
 {

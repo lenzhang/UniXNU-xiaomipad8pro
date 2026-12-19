@@ -332,7 +332,7 @@ static uint32_t checkFramed(uint32_t at,bool reset,uint32_t n,uint32_t seq,uint3
         CHECK((ringmem[at+2]>>16&0x7fu)==0x14 && (ringmem[at+2]&0x3fffu)==4);   /* CP_WAIT_TIMESTAMP on the memptrs fence */
         CHECK(ringmem[at+3]==0 && ringmem[at+4]==uint32_t(MemptrsIova+4) && ringmem[at+6]==waitFor);
     }
-    uint32_t user=at+NativeAdrenoRingPrologueWords+(reset?NativeAdrenoRingResetWords:0);
+    uint32_t user=at+NativeAdrenoRingPrologueWords+(reset?NativeAdrenoRingResetWords+NativeAdrenoRingBarrierWords:0);
     if(held) {
         CHECK((ringmem[user]>>16&0x7fu)==0x14 && (ringmem[user]&0x3fffu)==4);   /* the hold: CP_WAIT_TIMESTAMP ... */
         CHECK(ringmem[user+1]==0 && ringmem[user+2]==uint32_t(uint64_t(MemptrsIova)+NativeAdrenoSubmitHoldOffset) && ringmem[user+3]==0 &&
@@ -779,31 +779,31 @@ static void testFallbacks()
     CHECK(gShell.plan.fallback==NativeAdrenoSubmitFallbackPoisoned &&
           gShell.plan.fault_ranges==(NativeAdrenoRangeBit(WS)|NativeAdrenoRangeBit(BENCH)) && W->submit.poisoned());
     CHECK(!gRecovery.recoverClientExit() && !W->submit.poisoned() && !W->submit.outstanding() && W->object.deviceReferences()==1);
-    /* No room: WindowServer's thirteen frames of 128 IBs, the bench's and one of 30 IBs fill the ring (8002 of 8192 words); with the
+    /* No room: WindowServer's thirteen frames of 128 IBs, the bench's and one of 30 IBs fill the ring (7942 of 8192 words); with the
      * margin they would not fit again. */
     boot();
     for(uint32_t i=0;i<1+NativeAdrenoSubmitSharedJobs;++i)submitJob(WS,NativeAdrenoSubmitMaxBuffers);
     submitJob(BENCH,NativeAdrenoSubmitMaxBuffers);
     const uint32_t last=submitJob(9,30);
-    CHECK(last==15 && wptr()==8002);
+    CHECK(last==15 && wptr()==7942);
     CHECK(gRecovery.recover(A830FaultGmu,1)==kIOReturnNotReady && gRecovery.lost());
     CHECK(gShell.plan.fallback==NativeAdrenoSubmitFallbackRoom && gShell.plan.restart==last && gShell.faults(WS)==1 &&
           gShell.faults(BENCH)==1 && W->submit.outstanding()==15);
     /* UniXNU-piano (2026-12-13): the replay's room counts the CP-side timing's words too (NativeAdrenoRing::timingWords, 16 a
-     * job). The same frames with 8 IBs on the last job (7914 words) fit again as they are and, the ring bound to the timing (240
-     * words more for the fifteen jobs, 8154), do not. */
+     * job). The same frames with 8 IBs on the last job (7854 words) fit again as they are and, the ring bound to the timing (240
+     * words more for the fifteen jobs, 8094), do not. */
     boot();
     for(uint32_t i=0;i<1+NativeAdrenoSubmitSharedJobs;++i)submitJob(WS,NativeAdrenoSubmitMaxBuffers);
     submitJob(BENCH,NativeAdrenoSubmitMaxBuffers);
     submitJob(9,8);
-    CHECK(wptr()==7914 && wptr()+NativeAdrenoRingGapWords+256<=8192);   /* 256: the plan's replay margin */
+    CHECK(wptr()==7854 && wptr()+NativeAdrenoRingGapWords+256<=8192);   /* 256: the plan's replay margin */
     CHECK(gRecovery.recover(A830FaultGmu,1)==kIOReturnSuccess && gShell.plan.mode==NativeAdrenoSubmitPlanReplay &&
           gShell.plan.replay_jobs==15);
     boot();CHECK(W->ring.setTiming(0x302800)==kIOReturnSuccess && W->ring.timingWords()==NativeAdrenoRingTimingWords);
     for(uint32_t i=0;i<1+NativeAdrenoSubmitSharedJobs;++i)submitJob(WS,NativeAdrenoSubmitMaxBuffers);
     submitJob(BENCH,NativeAdrenoSubmitMaxBuffers);
     const uint32_t timedLast=submitJob(9,8);
-    CHECK(wptr()==7914+15*NativeAdrenoRingTimingWords && wptr()+NativeAdrenoRingGapWords+256>8192);
+    CHECK(wptr()==7854+15*NativeAdrenoRingTimingWords && wptr()+NativeAdrenoRingGapWords+256>8192);
     CHECK(gRecovery.recover(A830FaultGmu,1)==kIOReturnNotReady && gRecovery.lost() &&
           gShell.plan.fallback==NativeAdrenoSubmitFallbackRoom && gShell.plan.restart==timedLast);
     CHECK(W->ring.setTiming(0)==kIOReturnSuccess && !W->ring.timing());   /* the frames after are as before */
@@ -1008,7 +1008,7 @@ static void testRingReplay()
     CHECK(W->ring.replayFramed(words,4,f2,f1,NativeAdrenoRingSourceExternal)==kIOReturnSuccess && W->ring.lastSubmitted()==f2);
     CHECK(wptr()==NativeAdrenoRing::framedWords(4,true) && NativeAdrenoRing::framedWords(4,false)==4+NativeAdrenoRingPrologueWords+
           NativeAdrenoRingFramedFenceWords);
-    CHECK(ringmem[6]==f1 && ringmem[NativeAdrenoRingPrologueWords+NativeAdrenoRingResetWords+4+1]==f2);
+    CHECK(ringmem[6]==f1 && ringmem[NativeAdrenoRingPrologueWords+NativeAdrenoRingResetWords+NativeAdrenoRingBarrierWords+4+1]==f2);
     /* A hold on a memptrs page too small for its word is refused; disarming always works. */
     static uint32_t ring2[2048],fence2[16];
     static NativeAdrenoRing r2;

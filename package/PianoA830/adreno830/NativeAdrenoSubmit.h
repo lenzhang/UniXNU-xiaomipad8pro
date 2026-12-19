@@ -148,7 +148,7 @@ class NativeAdrenoSubmit final {
         /* UniXNU-piano (2026-11-22): what the ring got, for a recovery's replay: the packets (in the replay store's slice of this job
          * slot, kept says they are there), the client's GPU context, the source. */
         uint32_t word_count=0,context=0,source=0;
-        bool kept=false,cancelled=false;
+        bool kept=false,cancelled=false,cache_barrier=false;
     } jobs_[NativeAdrenoSubmitJobs];
     NativeAdrenoVm *vm_=nullptr;
     NativeAdrenoRing *ring_=nullptr;

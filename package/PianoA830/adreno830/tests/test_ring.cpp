@@ -235,18 +235,31 @@ int main()
         CHECK(op(ring[f+27])==0x17 && ring[f+28]==3 && op(ring[f+29])==0x65 && ring[f+30]==0x100);
         consume(1);
         r.useContext(7);
-        CHECK(r.submitFramed(words,2,&fence)==kIOReturnSuccess && fence==2 && peer.regs[0x807]==first+11+2+31);
-        CHECK(op(ring[first])==0x17 && op(ring[first+2])==0x46 && ring[first+3]==0x32);   /* no context entry */
-        CHECK(lastThread(first,first+11)==A8XX_CP_THREAD_BOTH && ring[first+11]==words[0]);
+        CHECK(r.submitFramed(words,2,&fence)==kIOReturnSuccess && fence==2);
+        CHECK(r.prologueSkips()==1);
+        const uint32_t third=first+6+2+31;
+        CHECK(peer.regs[0x807]==third);
+        CHECK(op(ring[first])==0x17 && op(ring[first+2])==0x17 && op(ring[first+4])==0x65);
+        CHECK(lastThread(first,first+6)==A8XX_CP_THREAD_BOTH && ring[first+6]==words[0]);
         consume(2);
         r.useContext(8);
-        CHECK(r.submitFramed(words,2,&fence)==kIOReturnSuccess && peer.regs[0x807]==first+(11+2+31)+first);
-        const uint32_t third=first+11+2+31;
+        CHECK(r.submitFramed(words,2,&fence)==kIOReturnSuccess && fence==3 && peer.regs[0x807]==third+first);
         CHECK(op(ring[third+2])==0x14 && ring[third+6]==2);   /* the new context waits for the last fence */
         CHECK(lastThread(third,third+39)==A8XX_CP_THREAD_BOTH && ring[third+39]==words[0]);
         r.requestContextReset();
         consume(3);
         CHECK(r.submitFramed(words,2,&fence)==kIOReturnSuccess && op(ring[third+first+2])==0x14);
+        consume(4);
+        const uint32_t hazardAt=r.writeIndex();
+        CHECK(r.submitFramed(words,2,&fence,NativeAdrenoRingSourceExternal,true)==kIOReturnSuccess);
+        CHECK(r.prologueSkips()==1 && r.writeIndex()==hazardAt+11+2+31);
+        CHECK(op(ring[hazardAt+2])==0x46 && ring[hazardAt+3]==0x32 && op(ring[hazardAt+6])==0x26);
+        consume(5);
+        CHECK(r.submit(words,2,&fence)==kIOReturnSuccess);
+        consume(6);
+        const uint32_t afterKernel=r.writeIndex();
+        CHECK(r.submitFramed(words,2,&fence)==kIOReturnSuccess && r.prologueSkips()==1);
+        CHECK(r.writeIndex()==afterKernel+11+2+31 && op(ring[afterKernel+6])==0x26);
         std::memcpy(byProfile[profile],ring,sizeof(ring));
     }
     CHECK(!std::memcmp(byProfile[A830ProfileDesign],byProfile[A830ProfileAnnibale],sizeof(ring)));
@@ -568,21 +581,20 @@ int main()
         CHECK(op(ring[g+34])==0x46 && ring[g+35]==0x88000031u && ring[g+36]==0x300004 && ring[g+38]==1);
         CHECK(op(ring[g+39])==0x17 && ring[g+40]==3 && op(ring[g+41])==0x65 && ring[g+42]==0x100);
         ++timingCases;
-        /* without the context entry: 15 words before the user words, 43 after; the stamp after the idle boundary */
+        /* Same context: ten words before the users, with the start stamp on BR. */
         consume(1);
-        CHECK(r.submitFramed(words,2,&fence)==kIOReturnSuccess && fence==2 && r.writeIndex()==88+15+2+43);
+        CHECK(r.submitFramed(words,2,&fence)==kIOReturnSuccess && fence==2 && r.writeIndex()==88+10+2+43);
         const uint32_t second=88;
-        CHECK(op(ring[second+2])==0x46 && op(ring[second+4])==0x46 && op(ring[second+6])==0x26);
-        CHECK(op(ring[second+7])==0x3e && ring[second+9]==0x302840 && op(ring[second+11])==0x17 && ring[second+12]==3 &&
-              ring[second+15]==words[0]);
-        CHECK(lastThread(second,second+15)==A8XX_CP_THREAD_BOTH);
-        CHECK(reg4(ring[second+17])==0x82c && op(ring[second+21])==0x3e && ring[second+23]==0x302848);
-        CHECK(op(ring[second+43])==0x3e && ring[second+45]==0x302850 && op(ring[second+47])==0x3d && ring[second+48]==0x302858 &&
-              ring[second+50]==2);
+        CHECK(op(ring[second+2])==0x3e && ring[second+4]==0x302840 && op(ring[second+6])==0x17 && ring[second+7]==3 &&
+              ring[second+10]==words[0]);
+        CHECK(lastThread(second,second+10)==A8XX_CP_THREAD_BOTH);
+        CHECK(reg4(ring[second+12])==0x82c && op(ring[second+16])==0x3e && ring[second+18]==0x302848);
+        CHECK(op(ring[second+38])==0x3e && ring[second+40]==0x302850 && op(ring[second+42])==0x3d && ring[second+43]==0x302858 &&
+              ring[second+45]==2);
         ++timingCases;
         /* the kernel's own work carries none of it */
         const uint32_t one[1]={0x1234};
-        CHECK(r.submit(one,1,&fence)==kIOReturnSuccess && fence==3 && r.writeIndex()==88+60+1+7);
+        CHECK(r.submit(one,1,&fence)==kIOReturnSuccess && fence==3 && r.writeIndex()==88+55+1+7);
         CHECK(reg4(ring[r.writeIndex()-7])==0x82c && ring[r.writeIndex()-6]==3 && op(ring[r.writeIndex()-5])==0x46 &&
               ring[r.writeIndex()-4]==0x88000031u && ring[r.writeIndex()-3]==0x300004 && ring[r.writeIndex()-1]==3 &&
               r.timingSlot(3)==0x302860);
@@ -590,8 +602,8 @@ int main()
         /* the slot wraps with the seqno: 64 + 5 shares the slot of 5 */
         consume(3);
         for(uint32_t seq=4;seq<=69;++seq)CHECK(r.submitFramed(one,1,&fence)==kIOReturnSuccess && fence==seq);
-        const uint32_t at=r.writeIndex()-(11+a830cptiming::PrologueWords+1+NativeAdrenoRingFramedFenceWords+a830cptiming::FenceWords);
-        CHECK(r.timingSlot(69)==0x302800+32*5 && ring[at+9]==0x302800+32*5 && ring[at+8]==0x400808e7u);
+        const uint32_t at=r.writeIndex()-(6+a830cptiming::PrologueWords+1+NativeAdrenoRingFramedFenceWords+a830cptiming::FenceWords);
+        CHECK(r.timingSlot(69)==0x302800+32*5 && ring[at+4]==0x302800+32*5 && ring[at+3]==0x400808e7u);
         ++timingCases;
         /* a whole timed submission decodes, and every stamp lands where the thread in force is BR */
         consume(69);
@@ -602,7 +614,7 @@ int main()
         CHECK(r.submitFramed(ib,4,&fence)==kIOReturnSuccess && fence==70);
         AdrenoPM4Packet plan[64];
         size_t count=0,stamps=0;
-        CHECK(AdrenoPM4Plan(ring+third,15+4+43,plan,64,&count)==AdrenoPM4Success && count==22);
+        CHECK(AdrenoPM4Plan(ring+third,10+4+43,plan,64,&count)==AdrenoPM4Success && count==19);
         for(size_t i=0;i<count;++i) {
             if(plan[i].type!=7 || plan[i].identifier!=0x3e)continue;
             uint32_t thread=0xffffffffu;

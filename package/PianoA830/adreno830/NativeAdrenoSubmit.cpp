@@ -344,14 +344,15 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
         ++stats_.references_held;
     }
     /* GPU-read-only imports that are not mapped coherent (the maintained list; empty from coherence level 1, ARCHITECTURE 4.14.1). */
-    IOReturn status=vm_->cleanForSubmission();
+    bool maintained=false;
+    IOReturn status=vm_->cleanForSubmission(&maintained);
     if(status) {
         dropReferences(handles,handle_count);
         return SUBMIT_REFUSE(Other,status);
     }
-    if(context)ring_->useContext(context);
+    ring_->useContext(context);
     uint32_t value=0;
-    status=ring_->submitFramed(words,word_count,&value,source);
+    status=ring_->submitFramed(words,word_count,&value,source,maintained);
     if(status==kIOReturnBusy) {
         /* No room in the ring now. Room comes back as the CP consumes: the oldest outstanding submission's fence is the event. */
         dropReferences(handles,handle_count);
@@ -380,7 +381,7 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
     }
     job->fence=value;job->queue=queue;job->count=(uint32_t)handle_count;job->active=true;
     /* The packets as the ring got them, for a recovery's replay (2 KiB at most, into the replay store; the ring copied them already). */
-    job->word_count=(uint32_t)word_count;job->context=context;job->source=source;job->kept=store_!=nullptr;
+    job->word_count=(uint32_t)word_count;job->context=context;job->source=source;job->kept=store_!=nullptr;job->cache_barrier=maintained;
     if(store_) {uint32_t *kept=keptWords(*job);for(size_t i=0;i<word_count;++i)kept[i]=words[i];}
     if(hold) {hold_ranges_=0;held_fence_=value;++stats_.holds;}
     /* Whose job this fence is, for a page fault's attribution (rangesInFlight): kept after the job retires. */
@@ -700,9 +701,10 @@ IOReturn NativeAdrenoSubmit::plan(bool charge,NativeAdrenoSubmitPlan *out,uint32
         uint32_t context=0;
         for(uint32_t i=skip;i<n;++i) {
             const Job &job=jobs_[order[i]];
-            const bool reset=i==skip || (job.context && job.context!=context);
-            if(job.context)context=job.context;
-            words+=NativeAdrenoRing::framedWords(job.cancelled?SubmitCancelledWords:job.word_count,reset)+ring_->timingWords();
+            const bool reset=i==skip || job.context!=context;
+            context=job.context;
+            words+=NativeAdrenoRing::framedWords(job.cancelled?SubmitCancelledWords:job.word_count,reset,
+                                                !context || (!job.cancelled && job.cache_barrier))+ring_->timingWords();
         }
         if(words+NativeAdrenoRingGapWords+SubmitReplayMarginWords>ring_->ringBytes()/4)p.fallback=NativeAdrenoSubmitFallbackRoom;
         else p.replay_words=uint32_t(words);
@@ -765,7 +767,7 @@ IOReturn NativeAdrenoSubmit::replay(uint32_t *replayed)
     uint32_t after=p.restart;
     for(uint32_t i=0;i<n;++i) {
         Job &job=jobs_[order[i]];
-        if(job.context)ring_->useContext(job.context);
+        ring_->useContext(job.context);
         if(job.cancelled) {
             /* Keep both pipe timestamps in order, including a dead job at the tail. The restarted CP never sees its IBs. */
             uint32_t nop[SubmitCancelledWords]={};
@@ -779,7 +781,7 @@ IOReturn NativeAdrenoSubmit::replay(uint32_t *replayed)
             continue;
         }
         if(!job.kept) {poisoned_=true;return kIOReturnNotReady;}   /* the plan saw every one kept; a store detached since */
-        const IOReturn status=ring_->replayFramed(keptWords(job),job.word_count,job.fence,after,job.source);
+        const IOReturn status=ring_->replayFramed(keptWords(job),job.word_count,job.fence,after,job.source,job.cache_barrier);
         if(status) {poisoned_=true;return status;}   /* the device is lost then (A830Recovery) */
         after=job.fence;
         ++stats_.replayed;

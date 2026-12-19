@@ -117,7 +117,7 @@ static int exposed(Path &p,bool write_combined=true)
 /* The ring index right after a submission of n IB packets, from the ring index before it (and whether it carried the context entry). */
 static uint32_t after(uint32_t at,uint32_t n,bool reset)
 {
-    return at+NativeAdrenoRingPrologueWords+(reset?NativeAdrenoRingResetWords:0)+4*n+NativeAdrenoRingFramedFenceWords;
+    return at+NativeAdrenoRing::framedWords(4*n,reset);
 }
 /* The CP finished everything up to fence (and consumed the ring up to rptr). */
 static void complete(uint32_t fence,uint32_t rptr)
@@ -411,7 +411,7 @@ int main()
         CHECK(p.submit.submit(&buffer,1,0,&fence,&retry,5)==kIOReturnSuccess && fence==1 && retry==0);
         CHECK(mf.calls==smmu && fixture.cache_calls==cache && fixture.physical_calls==physical && mmio[(CB+0x618)/4]==0xffffffffu);
         CHECK(cp.writes.size()==wptr_writes+1 && cp.writes.back()==0x0807);
-        const uint32_t ib=NativeAdrenoRingPrologueWords+NativeAdrenoRingResetWords;   /* the first submission enters a fresh context */
+        const uint32_t ib=NativeAdrenoRingPrologueWords+NativeAdrenoRingResetWords+NativeAdrenoRingBarrierWords;   /* the first submission enters a fresh context */
         CHECK(cp.regs[0x0807]==after(0,1,true));
         CHECK((ringmem[ib]>>16&0x7fu)==0x3f && (ringmem[ib]&0x3fffu)==3);
         CHECK(ringmem[ib+1]==0x800000 && ringmem[ib+2]==0 && ringmem[ib+3]==1024);
@@ -431,6 +431,7 @@ int main()
         /* The same client again: no context entry; another client: the entry again. */
         const uint32_t second=cp.regs[0x0807];
         CHECK(p.submit.submit(&buffer,1,0,&fence,nullptr,5)==kIOReturnSuccess && fence==2 && cp.regs[0x0807]==after(second,1,false));
+        CHECK(p.ring.prologueSkips()==1);
         complete(2,cp.regs[0x0807]);
         const uint32_t third=cp.regs[0x0807];
         CHECK(p.submit.submit(&buffer,1,8,&fence,nullptr,6)==kIOReturnSuccess && fence==3 && cp.regs[0x0807]==after(third,1,true));

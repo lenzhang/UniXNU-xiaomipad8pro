@@ -107,7 +107,8 @@ struct NativeAdrenoRingWptrStats {
     uint32_t failures;   /* writes still dropped after the last retry: the ring is poisoned, the device goes to recovery */
 };
 enum : uint32_t {
-    NativeAdrenoRingPrologueWords = 11,      /* framed prologue without the context entry */
+    NativeAdrenoRingPrologueWords = 6,       /* thread selection and IFPC marker */
+    NativeAdrenoRingBarrierWords = 5,        /* cache flush, invalidate and wait for idle */
     NativeAdrenoRingResetWords = 28,         /* a6xx_set_pagetable()'s A8XX context entry (two SRAM init writes) */
     NativeAdrenoRingFenceWords = 7,          /* kernel submissions: CP_SCRATCH_GLOBAL[2] + CACHE_CLEAN|IRQ timestamp */
     NativeAdrenoRingFramedFenceWords = 31,   /* user submissions: scratch, BV timestamp, BR wait, ring timestamp */
@@ -130,8 +131,9 @@ class NativeAdrenoRing final {
     size_t ring_bytes_=0,fence_bytes_=0;
     uint64_t ring_iova_=0,fence_iova_=0,timing_iova_=0;   /* timing: the CP-side timing slots' base IOVA (A830CpTiming.h), 0: none */
     uint32_t next_=0,rptr_shadow_=0,completed_=0,submissions_=0,replays_=0;
+    uint64_t prologue_skips_=0;
     uint64_t issued_=0;   /* low word is the ABI fence, high word counts wraps */
-    bool attached_=false,poisoned_=false,reset_pending_=false;
+    bool attached_=false,poisoned_=false,reset_pending_=false,cache_barrier_pending_=false;
     uint32_t context_=0;
     IOReturn poison();
     void enter() const;
@@ -140,14 +142,14 @@ class NativeAdrenoRing final {
     uint32_t readShadow();
     /* wait: the fence a context entry waits for (the newest issued one; a replay's: the fence replayed before it); seq: the
      * submission's own fence, which names its timing slot. */
-    IOReturn emitPrologue(uint32_t at,bool reset,uint32_t wait,uint32_t seq,uint32_t *end);
+    IOReturn emitPrologue(uint32_t at,bool reset,bool barrier,uint32_t wait,uint32_t seq,uint32_t *end);
     IOReturn emitFence(uint32_t at,uint32_t seqno,uint32_t *end);
     IOReturn emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end);
     IOReturn publish(uint32_t from,uint32_t to);
-    uint32_t extraWords(bool framed,bool reset) const;
+    uint32_t extraWords(bool framed,bool reset,bool barrier) const;
     /* replay (nonzero, framed only): the submission takes that issued fence again, behind fence after; the numbering does not move. */
     IOReturn submitWords(const uint32_t *words,size_t word_count,uint32_t *fence,int kind,uint32_t source,uint32_t replay=0,
-        uint32_t after=0);
+        uint32_t after=0,bool barrier=false);
     NativeAdrenoRingFence poll(uint32_t fence,const NativeAdrenoRingClock *,uint32_t timeout_us,uint32_t *observed,bool retire);
     void noteCompleted(uint32_t value);
 public:
@@ -171,7 +173,7 @@ public:
     /* UniXNU-piano (2026-12-13, REA-a830-submit-timing-1213): the CP-side timing of framed submissions (A830CpTiming.h). With
      * slots_iova (the base of a830cptiming::Slots slots of a830cptiming::SlotBytes bytes, 8-byte aligned, in memory the CP can
      * write and the CPU read) every framed submission from here on carries NativeAdrenoRingTimingWords more: CP_REG_TO_MEM of
-     * CP_ALWAYS_ON_COUNTER after the prologue's wait for idle, at the framed fence's BR selection and after its wait on the BV
+     * CP_ALWAYS_ON_COUNTER before the user IBs, at the framed fence's BR selection and after its wait on the BV
      * fence, and CP_MEM_WRITE of its seqno last, all into the slot seqno & 63. No wait, thread switch or fence is added and
      * kernel and raw submissions are as before. Zero ends it. kIOReturnBadArgument: a misaligned base (nothing changes). May be
      * called before or after attach (it survives detach) and between submissions; never changes a submission already written. */
@@ -189,7 +191,7 @@ public:
     /* User command buffers: Linux a7xx_submit() framing (BR/BV threads, CCU invalidates, BV timestamp, BR wait) and, on a
      * context change, the A8XX context entry of a6xx_set_pagetable() with both SRAM init writes and the 0x19F wait. source
      * (NativeAdrenoRingSourceRender or External) changes no word: it only goes to the stamp, for the queue meter's attribution. */
-    IOReturn submitFramed(const uint32_t *words,size_t word_count,uint32_t *fence,uint32_t source=NativeAdrenoRingSourceExternal);
+    IOReturn submitFramed(const uint32_t *words,size_t word_count,uint32_t *fence,uint32_t source=NativeAdrenoRingSourceExternal,bool barrier=false);
     /* Packets without a timestamp fence (CP_ME_INIT, CP_SET_SECURE_MODE: KGSL/Linux spin on RPTR == WPTR instead). wptr
      * receives the new write index, which the CP has consumed everything at when CP_RB_RPTR equals it (A830Cp::waitIdle). */
     IOReturn submitRaw(const uint32_t *words,size_t word_count,uint32_t *wptr);
@@ -226,10 +228,11 @@ public:
      * words are the job's packets as submitFramed() got them. Busy when they do not fit now; BadArgument for a fence outside (after,
      * lastSubmitted()]. The numbering does not move (lastSubmitted() stays). */
     IOReturn replayFramed(const uint32_t *words,size_t word_count,uint32_t fence,uint32_t after,
-        uint32_t source=NativeAdrenoRingSourceExternal);
+        uint32_t source=NativeAdrenoRingSourceExternal,bool barrier=false);
     /* The ring words one framed submission of word_count words takes (reset: with the context entry), without the gap and
      * without the timing (a ring with the timing adds timingWords()). */
-    static uint32_t framedWords(size_t word_count,bool reset);
+    static uint32_t framedWords(size_t word_count,bool reset,bool barrier=false);
+    uint64_t prologueSkips() const {return __atomic_load_n(&prologue_skips_,__ATOMIC_RELAXED);}
     uint32_t replays() const {return replays_;}
     size_t memptrsBytes() const {return fence_bytes_;}
     /* The CP_INDIRECT_BUFFER packet that ends just before ring index rptr (what a thread whose read pointer is rptr executes):
