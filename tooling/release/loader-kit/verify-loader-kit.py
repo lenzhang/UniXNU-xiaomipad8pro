@@ -47,7 +47,7 @@ def pblg(data):
             and stride == width and length == width * height == len(data) - 32 and crc == zlib.crc32(data[32:]))
 
 
-def verify(kit, pads, avbtool, repo, keys=None):
+def verify(kit, pads, avbtool, repo, keys=None, launcher_checks=True):
     """[(ok, message)] for every unit of KIT named in PADS (all the kit's when empty)."""
     results, keys = [], keys or {}
 
@@ -115,10 +115,11 @@ def verify(kit, pads, avbtool, repo, keys=None):
                   f'{pad}: the forward ESP carries {LOGO_PATH}, a valid PBLG file, the logo the pins name (nothing turns it off)')
         else:
             check(False, f'{pad}: no forward ESP image at {esp}')
-        launcher = next(iter(sorted(inst.glob('install-s36p*.sh'))), None)
-        text = launcher.read_text() if launcher else ''
-        check(logo.get('sha256') and logo['sha256'] in text, f'{pad}: the launcher binds the boot logo ({str(logo.get("sha256"))[:8]})')
-        check(pins.get('fd_sha256') and pins['fd_sha256'] in text, f'{pad}: the launcher binds the kit firmware volume ({str(pins.get("fd_sha256"))[:8]})')
+        if launcher_checks:
+            launcher = next(iter(sorted(inst.glob('install-s36p*.sh'))), None)
+            text = launcher.read_text() if launcher else ''
+            check(logo.get('sha256') and logo['sha256'] in text, f'{pad}: the launcher binds the boot logo ({str(logo.get("sha256"))[:8]})')
+            check(pins.get('fd_sha256') and pins['fd_sha256'] in text, f'{pad}: the launcher binds the kit firmware volume ({str(pins.get("fd_sha256"))[:8]})')
     return results
 
 
@@ -128,10 +129,11 @@ def main():
     parser.add_argument('--pad', action='append', default=[])
     parser.add_argument('--avbtool', type=Path, help='avbtool.py: verify each loader with its public key')
     parser.add_argument('--key', action='append', default=[], metavar='PAD=PUBLIC.pem', help='the unit\'s boot public key (what compose got as --selector-key)')
+    parser.add_argument('--no-launcher', action='store_true', help='the kit has no derived launcher yet: skip the two launcher checks')
     parser.add_argument('--repo', type=Path, default=REPO)
     args = parser.parse_args()
     keys = {item.partition('=')[0]: Path(item.partition('=')[2]).resolve() for item in args.key}
-    results = verify(args.kit.resolve(), args.pad, args.avbtool, args.repo, keys)
+    results = verify(args.kit.resolve(), args.pad, args.avbtool, args.repo, keys, not args.no_launcher)
     for ok, message in results:
         print(('PASS ' if ok else 'FAIL ') + message)
     failed = sum(not ok for ok, _ in results)

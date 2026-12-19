@@ -10,5 +10,5 @@ Host-only tools (no device, no pad lock). The order a package step N uses them i
    after the make script's own `--selector-v2` rewrite; then compose, derive, seal as the package step does.
 5. `verify-loader-kit.py KIT --avbtool AVBTOOL --key PAD=PUB` : the offline gate (13 checks per unit).
 
-`rehearse-pad1.sh` runs 1, 4 and 5 on a temporary copy of the release tree (UNIT=<pad1's ledger folder> required); `test-loader-kit.py`
+`rehearse-unit.sh` runs 1, 4 and 5 on a temporary copy of the release tree (PAD=pad1|pad2; UNIT=<the unit's ledger folder> required); `test-loader-kit.py`
 holds the unit tests. The plan and the RAM-proof checklist are in the lead's display host-check area (LOADER-LOGO-PLAN.md).
