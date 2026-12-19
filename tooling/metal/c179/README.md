@@ -228,3 +228,45 @@ mock kernel ledger under plain, ASan, and TSan builds with
 `PIANO_TEST_NO_REAL_DEVICE=1`. Its pure Direct step builds the production
 `DirectMetal.mm` over the same compiler fragment the bundle links. It needs an
 arm64 Direct build; name one with `DIRECT_A830_BUILD` or it skips.
+
+## Clip distances, vertex amplification and cubemap views on the Direct device
+
+Three things the app tour found refused on Step 74 are drawn now. Each is a
+general path with no application named.
+
+- **Clip distances.** A vertex function's `[[clip_distance]]` array reaches
+  ir3's `VARYING_SLOT_CLIP_DIST0/1` pair and from there `PC_VS_CNTL`,
+  `VPC_VS_CLIP_CULL_CNTL` and `GRAS_CL_VS_CLIP_CULL_DISTANCE`, in the
+  binning and the rendering pass. The limit is the hardware's: eight planes
+  (Turnip's `maxClipDistances`, `maxCullDistances` and their sum), four per
+  VPC slot. A ninth is refused by the translator as a limit.
+- **Vertex amplification.** `maxVertexAmplificationCount` is 6 (Turnip's
+  `MAX_VIEWS` on this generation) and `supportsVertexAmplificationCount:`
+  answers 1 to 6. Each amplification of a draw is a draw of its own: the
+  pipeline compiled for the draw's count, with the amplification's id and
+  render target slice offset as words of the draw (`GFX_AMP_INDEX`,
+  `GFX_AMP_LAYER`) in place of a hardware view. This is the route the
+  translator's own binder takes where Vulkan's multiview cannot express
+  Metal's view mappings; it costs one vertex pass per amplification and no
+  multi-position hardware. A pipeline whose maximum is above one keeps its
+  descriptor and compiles the pipeline for a count on the first draw of
+  that count. Not applied: a view mapping's viewport offset, and
+  `[[viewport_array_index]]` above zero; the encoder has one viewport.
+  Draws recorded in an indirect command buffer take no amplification.
+- **A count that is not whole primitives** is a draw: the complete
+  primitives are drawn and the incomplete one dropped, as Metal does.
+- **Cubemap views.** A cube's six faces are its slices: a cube view, a
+  cube-array view, a face-array view and a single-face view are accepted
+  from a cube or cube-array parent, with Metal's rules (a length in whole
+  cubes for the cube types, any start face).
+
+The graphics shader cache artifact is version 4 (a stage records whether it
+belongs to an amplified pipeline), so graphics records written before this
+change are not read.
+
+Host checks: render scenarios `clip-distance` and `vertex-amplification`
+(`out/direct-a830/arm64/src/piano-direct-a830/render/direct-render-tests`
+with the `DirectRenderTests.metallib`, `.air` and `DirectScanoutKernels.air`
+beside it), bundle cases `dm-97-cube-texture-view` and
+`dm-98-vertex-amplification` (`tooling/metal/c179/direct/test-bundle-host.sh`
+in its pure-Direct form), and the vfd `incomplete-primitives` test.
