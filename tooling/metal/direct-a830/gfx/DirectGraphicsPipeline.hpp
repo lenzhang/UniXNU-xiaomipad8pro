@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
 
+#include <optional>
+
 #include "../tex/DirectTextureDescriptors.hpp"
 
 #include <array>
@@ -120,7 +122,8 @@ struct StageBindings {
     uint32_t amplification_layer = 0;
     uint32_t layer_count = 1;   // the pass's render target array length
     std::array<std::vector<ArgumentDescriptor>, 2> indirect;
-
+    // The resolved byte stride for each shader-pulled vertex buffer.
+    std::array<std::optional<uint32_t>, 31> vertex_strides;
 };
 
 struct StageUpload {

@@ -901,7 +901,12 @@ StageUpload DirectGraphicsPipeline::prepare(Program program, const StageBindings
                 value = bindings.samplers.at(field.slot).runtime_word;
             else if (field.kind == GFX_LAYER_COUNT)
                 value = bindings.layer_count;
-            else if (field.kind != GFX_ZERO) {
+            else if (field.kind == GFX_VERTEX_STRIDE) {
+                const auto stride = bindings.vertex_strides.at(field.slot);
+                if (!stride)
+                    throw std::invalid_argument("missing dynamic vertex buffer stride");
+                value = *stride;
+            } else if (field.kind != GFX_ZERO) {
                 const auto& texture = bindings.textures.at(field.slot);
                 switch (field.kind) {
                 case GFX_TEXTURE_LEVELS: value = texture.levels; break;
