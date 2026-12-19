@@ -17,6 +17,13 @@
 # com.apple.iconservicesd.clearCache.immediately, restart loaded cache holders via launchctl kickstart -k,
 # and record the new fingerprint.
 #
+#
+# A driver binary that was put in place during this boot is an install in progress (the userland installer loads this
+# job as soon as it is installed, before the reboot that brings the new driver's trust cache). The running system
+# cannot load that driver yet, so icons rendered until the reboot may be blank; a purge now would be refilled with
+# them and the recorded fingerprint would keep them for good. Such a run changes nothing and records nothing: the
+# next boot's run sees the same unrecorded fingerprint and invalidates then.
+#
 # Kill switch: /private/var/db/piano-userland/iconcache-sync/off leaves caches untouched.
 set -u
 umask 022
@@ -29,10 +36,8 @@ say() {
   logger -t piano-iconcache-sync "$*" 2>/dev/null || :
 }
 
-driver_fingerprint() {
-  entries=''
-  nl='
-'
+# The installed driver binaries, one path per line.
+driver_files() {
   for bundle in \
     "$R/System/Library/Extensions/NativeAdrenoMetal.bundle" \
     "$R/Library/GPUBundles/NativeAdrenoMetal.bundle" \
@@ -43,16 +48,49 @@ driver_fingerprint() {
   do
     for bin in NativeAdrenoMetal libpiano_a830_direct.dylib; do
       f=$bundle/Contents/MacOS/$bin
-      [ -f "$f" ] || continue
-      h=$(shasum -a 256 "$f" 2>/dev/null | awk '{print $1}') || continue
-      [ -n "$h" ] || continue
-      row="$bin:$h"
-      case "$nl$entries$nl" in
-        *"$nl$row$nl"*) ;;
-        *) entries="${entries}${entries:+$nl}$row" ;;
-      esac
+      [ -f "$f" ] && printf '%s\n' "$f"
     done
   done
+  return 0
+}
+
+# True when a driver binary was put in place during this boot: boot time < its inode change time <= now. A change
+# time in the future means the clock is not set yet (early boot): that is a boot run, not an install.
+driver_changed_this_boot() {
+  boot=$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/^{ sec = \([0-9][0-9]*\),.*/\1/p')
+  now=$(date +%s 2>/dev/null)
+  case "$boot" in ''|*[!0-9]*) return 1 ;; esac
+  case "$now" in ''|*[!0-9]*) return 1 ;; esac
+  driver_files | {
+    while IFS= read -r f; do
+      c=$(stat -f %c "$f" 2>/dev/null) || continue
+      case "$c" in ''|*[!0-9]*) continue ;; esac
+      if [ "$c" -gt "$boot" ] && [ "$c" -le "$now" ]; then
+        exit 0
+      fi
+    done
+    exit 1
+  }
+}
+
+driver_fingerprint() {
+  entries=''
+  nl='
+'
+  old_ifs=$IFS
+  IFS='
+'
+  for f in $(driver_files); do
+    bin=${f##*/}
+    h=$(shasum -a 256 "$f" 2>/dev/null | awk '{print $1}') || continue
+    [ -n "$h" ] || continue
+    row="$bin:$h"
+    case "$nl$entries$nl" in
+      *"$nl$row$nl"*) ;;
+      *) entries="${entries}${entries:+$nl}$row" ;;
+    esac
+  done
+  IFS=$old_ifs
   [ -n "$entries" ] || return 1
   printf '%s\n' "$entries" | LC_ALL=C sort | shasum -a 256 | awk '{print $1}'
 }
@@ -154,6 +192,11 @@ cur=$(driver_fingerprint 2>/dev/null || echo '')
 
 prev=$(recorded_fingerprint 2>/dev/null || echo '')
 [ "$cur" != "$prev" ] || exit 0
+
+if driver_changed_this_boot; then
+  say "GPU driver ${prev:-none} -> $cur was installed during this boot: caches are invalidated at the next boot"
+  exit 0
+fi
 
 [ ! -L "$STATE" ] || { echo "piano-iconcache-sync: $STATE is a symlink" >&2; exit 1; }
 mkdir -p "$STATE" || { echo "piano-iconcache-sync: cannot create $STATE" >&2; exit 1; }

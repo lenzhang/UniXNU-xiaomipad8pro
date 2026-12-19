@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -63,6 +64,12 @@ case "$cmd" in
     ;;
 esac
 exit 2
+'''
+
+# kern.boottime as the tablet prints it; STUB_BOOT is the boot's second.
+SYSCTL_STUB = r'''#!/bin/sh
+[ "$*" = "-n kern.boottime" ] || exit 1
+printf '{ sec = %s, usec = 621429 } Tue Dec  9 06:46:40 2026\n' "$STUB_BOOT"
 '''
 
 NOTIFYUTIL_STUB = r'''#!/bin/sh
@@ -126,13 +133,18 @@ class IconCacheSyncTests(unittest.TestCase):
             db_path = tmp / 'stub.db'
             db_path.write_text('')
 
-            for name, body in (('launchctl', LAUNCHCTL_STUB), ('notifyutil', NOTIFYUTIL_STUB),
+            for name, body in (('launchctl', LAUNCHCTL_STUB), ('notifyutil', NOTIFYUTIL_STUB), ('sysctl', SYSCTL_STUB),
+                               ('date', '#!/bin/sh\n[ -n "$STUB_CLOCK" ] && [ "$*" = "+%s" ] && { echo "$STUB_CLOCK"; exit 0; }\n'
+                                        'exec /bin/date "$@"\n'),
                                ('logger', '#!/bin/sh\nprintf "logger %s\\n" "$*" >> "$STUB_DB"\nexit 0\n')):
                 p = bin_dir / name
                 p.write_text(body)
                 p.chmod(0o755)
 
-            def run_sync(*args, loaded=()):
+            def run_sync(*args, loaded=(), boot=None, clock=None):
+                # boot: the second this boot started. Default: after every file of the test was written (a boot
+                # that follows the install); a second in the past is a system that was up when the driver arrived.
+                boot = int(time.time()) + 3600 if boot is None else boot
                 lines = [f'loaded {svc}' for svc in loaded]
                 db_path.write_text('\n'.join(lines) + ('\n' if lines else ''))
                 env = {
@@ -140,6 +152,8 @@ class IconCacheSyncTests(unittest.TestCase):
                     'PIANO_USERLAND_ROOT': str(root),
                     'PIANO_ICONCACHE_UID': '501',
                     'STUB_DB': str(db_path),
+                    'STUB_BOOT': str(boot),
+                    'STUB_CLOCK': '' if clock is None else str(clock),
                 }
                 r = subprocess.run(['/bin/sh', str(SCRIPT), *args], env=env, capture_output=True, text=True, timeout=30)
                 calls = [l for l in db_path.read_text().splitlines() if not l.startswith('loaded ')]
@@ -240,6 +254,39 @@ class IconCacheSyncTests(unittest.TestCase):
             self.assertNotEqual(stamp.read_text().strip(), fp_v73)
             self.assertIn('launchctl kickstart -k system/com.apple.iconservices.iconservicesd', calls3)
             self.assertFalse(any('kickstart -k gui/' in c for c in calls3), calls3)
+
+            # 4b. A driver put in place while the system is up (the userland installer loads this job right after it
+            #     wrote the new driver, before the reboot that brings its trust cache): nothing is cleared, nothing
+            #     restarted, nothing recorded, one log line. The next boot's run invalidates and records.
+            fp_v74 = stamp.read_text().strip()
+            warm_unit.write_bytes(b'rendered-by-v74')
+            dock_cache.write_bytes(b'warm-dock-v74')
+            (real_bundle / 'libpiano_a830_direct.dylib').write_bytes(b'direct-backend-v74b')
+            up_since = int(time.time()) - 7200
+            r3b, calls3b = run_sync(loaded=loaded_live, boot=up_since)
+            self.assertEqual(r3b.returncode, 0, r3b.stdout + r3b.stderr)
+            self.assertEqual(warm_unit.read_bytes(), b'rendered-by-v74')
+            self.assertEqual(dock_cache.read_bytes(), b'warm-dock-v74')
+            self.assertEqual(stamp.read_text().strip(), fp_v74)
+            self.assertFalse(any(c.startswith(('notifyutil ', 'launchctl ')) for c in calls3b), calls3b)
+            self.assertEqual(len([c for c in calls3b if 'installed during this boot' in c]), 1, calls3b)
+            r3s, _ = run_sync('--status', boot=up_since)   # the status tells: recorded is not the driver yet
+            self.assertNotIn(f'recorded={r3s.stdout.split("driver=")[1].split()[0]}', r3s.stdout)
+            warm_unit.write_bytes(b'blank-icon-rendered-before-the-reboot')
+            r3c, calls3c = run_sync(loaded=('system/com.apple.iconservices.iconservicesd',))   # the next boot
+            self.assertEqual(r3c.returncode, 0, r3c.stdout + r3c.stderr)
+            self.assertFalse(warm_unit.exists())
+            self.assertFalse(dock_cache.exists())
+            self.assertNotEqual(stamp.read_text().strip(), fp_v74)
+            self.assertIn('launchctl kickstart -k system/com.apple.iconservices.iconservicesd', calls3c)
+            # A change time later than the clock (the clock is not set yet, early in a boot) is a boot run.
+            (real_bundle / 'libpiano_a830_direct.dylib').write_bytes(b'direct-backend-v74c')
+            fp_v74b = stamp.read_text().strip()
+            warm_unit.write_bytes(b'again')
+            r3d, _ = run_sync(boot=up_since, clock=int(time.time()) - 3600)
+            self.assertEqual(r3d.returncode, 0, r3d.stdout + r3d.stderr)
+            self.assertFalse(warm_unit.exists())
+            self.assertNotEqual(stamp.read_text().strip(), fp_v74b)
 
             # 5. Kill switch (`off`) leaves caches untouched even when driver changes.
             (stamp.parent / 'off').touch()
