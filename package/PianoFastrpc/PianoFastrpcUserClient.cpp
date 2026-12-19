@@ -11,6 +11,7 @@
 #include "PianoFastrpcUserClient.h"
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOKitKeys.h>
 #include <sys/errno.h>
 #include <string.h>
 #include "PianoFastrpcUser.h"
@@ -326,6 +327,14 @@ PianoFastrpcUserClient *PianoFastrpcUserClient::withTask(task_t task) {
 bool PianoFastrpcUserClient::initWithTask(task_t owningTask, void *securityToken, UInt32 type) {
     // The inherited four-argument initializer calls this overload virtually.
     if (!IOUserClient::initWithTask(owningTask, securityToken, type)) return false;
+    // No IOKit default locking (XNU turns it on unless this is false: is_io_service_open_extended reads it after
+    // newUserClient). Under it every external method runs under the client's read lock and IOConnectMapMemory64
+    // and the client's death take its write lock, so the wait form (a dspqueue receive thread parked for the
+    // queue's life) held the reader forever: pad2 12-19 RAM boot 3, the probe's main thread sat in
+    // is_io_connect_map_memory_into_task -> lck_rw_lock_exclusive behind the parked wait_signal, and SIGKILL never
+    // ended the process. This client serialises itself: every method, clientMemoryForType and clientClose take
+    // gUserLock, the wait form only for its staging.
+    setProperty(kIOUserClientDefaultLockingKey, kOSBooleanFalse);
     fTask = owningTask;
     fScratch = IOMallocData(sizeof(PfUcScratch));
     fWaitScratch = IOMallocData(sizeof(PfUcScratch));

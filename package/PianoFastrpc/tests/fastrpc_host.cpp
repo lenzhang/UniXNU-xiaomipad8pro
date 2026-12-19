@@ -34,6 +34,7 @@
 #include <thread>
 #include <map>
 #include <vector>
+#include <string>
 #include <initializer_list>
 #include <errno.h>
 #include <stdio.h>
@@ -578,6 +579,32 @@ static void owner_death_wait(void)
     CHECK_EQ(slots.inFlight, 0u);
     CHECK_EQ(slots.acquire(), true);                 // the cached scratch serves again once free
     slots.release(true);
+}
+
+// ---- IOKit's default locking (pad2 12-19 RAM boot 3, a spindump): XNU puts every external method under the
+// client's read lock and IOConnectMapMemory64 / the client's death under its write lock unless the client sets
+// IOUserClientDefaultLocking to false, so the parked wait form blocked the queue's next rpcmem map and SIGKILL. The
+// user client must opt out in initWithTask (read right after newUserClient). A source contract: XNU is not on the host.
+static void default_locking_off(void)
+{
+    std::string path = __FILE__;
+    path = path.substr(0, path.find_last_of('/') + 1) + "../PianoFastrpcUserClient.cpp";
+    FILE *f = fopen(path.c_str(), "r");
+    CHECK(f != nullptr);
+    if (!f) return;
+    std::string text;
+    char chunk[4096];
+    size_t got;
+    while ((got = fread(chunk, 1, sizeof chunk, f)) > 0) text.append(chunk, got);
+    fclose(f);
+    const size_t init = text.find("PianoFastrpcUserClient::initWithTask(task_t owningTask");
+    const size_t end = init == std::string::npos ? init : text.find("\n}\n", init);
+    CHECK(init != std::string::npos && end != std::string::npos);
+    if (init == std::string::npos || end == std::string::npos) return;
+    const std::string body = text.substr(init, end - init);
+    CHECK(body.find("setProperty(kIOUserClientDefaultLockingKey, kOSBooleanFalse)") != std::string::npos);
+    // and nothing turns it back on
+    CHECK(text.find("kIOUserClientDefaultLockingKey, kOSBooleanTrue") == std::string::npos);
 }
 
 // ---- the pool's lifetime ----
@@ -2690,6 +2717,7 @@ int main(int argc, char **argv)
     invoke_option();
     dispatch_table();
     owner_death_wait();
+    default_locking_off();
     pool();
     dma_pool();
     dma_copies();
