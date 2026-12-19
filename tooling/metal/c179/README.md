@@ -198,7 +198,10 @@ repository) it builds those pipelines and compares reflection and plugin return 
 itself (the host transport hands it the device through `MTLCopyAllDevices` and answers the IOAccelerator
 enumeration). A GL frame is drawn with a viewport of negative height, which the raster operand module takes
 since its signed-dimension change: a `libpiano_a830_direct` built before that refuses the first draw
-(`viewport height is negative`), and the case reports that by name until the library is rebuilt.
+(`viewport height is negative`), and the case reports that by name until the library is rebuilt. Three answers
+of that case are Apple's, measured on this Mac: `canGenerateMipmapLevels` is no for every texture (a yes sends
+Apple's renderer down a path that ends the process on `glGenerateMipmap`), `commitAndHold` commits (Metal's
+commit with `wakeOnCommit` cleared), and `setLineWidth:` accepts any width (one-pixel lines).
 
 `direct/test-bundle-host.sh BUNDLE DIRECT-A830-BUILD OUTPUT-DIR` exercises the
 loaded bundle through Metal with simulated GPU and display transports. For
