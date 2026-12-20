@@ -42,6 +42,10 @@ ALLOWED = (
     # Step 85k (RAM proof): sol-fix-idle-wakeups 54a39aac6 documents the PianoInput PMIC summary IRQ default (comments + README)
     'package/PianoInput/',
 )
+# Step 85k U1 (sol-fix-usb-log-pump): k27 0171 adds the kernel's USB log-wake producer. A KC that takes it must link a kernel built
+# with it: these paths pass only with KC84_KERNEL (a daily-kernel.sh build of the same TIP, strip -S), which replaces K-beta1.
+KERNEL_PATHS = ('patches/k27/0171-k27-piano-usb-console-log-wake.patch', 'tooling/k27/build-native-piano-dwc3.sh')
+BETA1_SHA = '1140cdb505f24fb1c130fbd8f07bceb05d5da3122245e8aa38055c7bf3031b97'
 
 
 def git(repo, *args, output=False):
@@ -65,6 +69,8 @@ def check_diff(repo, tip):
         ok = any(fnmatch.fnmatchcase(path, pattern) if '*' in pattern else
                  path.startswith(pattern) if pattern.endswith(('/', 'test-')) else path == pattern
                  for pattern in ALLOWED)
+        if not ok and path in KERNEL_PATHS and os.environ.get('KC84_KERNEL'):
+            ok = True
         if not ok:
             bad.append(path)
     if bad:
@@ -88,9 +94,13 @@ def transformed(text, work_name=NEW_WORK, template_name=str(Path.home() / 'scrat
            'package/NativeRamBlock/*|package/PianoBluetooth/*|package/PianoDwc3/*|package/PianoTorch/*|package/PianoUsbHost/*|'
            'package/PianoWifi/*|tooling/k27/build-native-piano-wifi-ethernet.sh|'
            'tooling/k27/args-governed-defaults.txt|tooling/k27/check-args-defaults.py|'
-           'package/PianoTouch/*|package/common/PianoIrq.h|package/PianoInput/*|\\')
+           'package/PianoTouch/*|package/common/PianoIrq.h|package/PianoInput/*|'
+           + (''.join(path + '|' for path in KERNEL_PATHS) if os.environ.get('KC84_KERNEL') else '') + '\\')
     if old in text:
         text = text.replace(old, new)
+    kernel_sha = os.environ.get('KC84_KERNEL_SHA256')
+    if kernel_sha:
+        text = text.replace(BETA1_SHA, kernel_sha)
     return text.replace(KIT_DEFAULT, kit)
 
 
@@ -113,8 +123,11 @@ def main():
                 template / 'K-beta1.origin', template / 'K-beta1.macho.sha256', template / 'private-expected.sha256']
     if not all(path.is_file() for path in required) or not (template / 'tools').is_dir():
         raise SystemExit(f'incomplete Step 65 template: {template}')
-    if sha(template / 'K-beta1.macho') != '1140cdb505f24fb1c130fbd8f07bceb05d5da3122245e8aa38055c7bf3031b97':
+    if sha(template / 'K-beta1.macho') != BETA1_SHA:
         raise SystemExit('the beta1 standalone kernel differs from the audited Step 65 input')
+    kernel = Path(os.environ['KC84_KERNEL']).resolve(strict=True) if os.environ.get('KC84_KERNEL') else None
+    if kernel is not None:
+        os.environ['KC84_KERNEL_SHA256'] = sha(kernel)
     tools = sorted(path for path in (template / 'tools').iterdir() if path.is_file() and path.suffix in ('.py', '.sh'))
     if not args.prepare:
         print(f'DRY KC78 TIP={tip} work={work} template={template} tools={len(tools)} KC-relevant-files={len(paths)}')
@@ -135,6 +148,11 @@ def main():
         dest.chmod(source.stat().st_mode & 0o777)
     for name in ('K-beta1.macho', 'K-beta1.origin', 'K-beta1.macho.sha256', 'private-expected.sha256'):
         shutil.copy2(template / name, work / name)
+    if kernel is not None:
+        shutil.copy2(kernel, work / 'K-beta1.macho')
+        (work / 'K-beta1.macho.sha256').write_text(os.environ['KC84_KERNEL_SHA256'] + '\n')
+        (work / 'K-beta1.origin').write_text(f'K-beta1 replaced by KC84_KERNEL {kernel} (daily-kernel.sh at the KC tip, strip -S; '
+                                             f'sha256 {os.environ["KC84_KERNEL_SHA256"]})\n')
     (work / 'logs').mkdir()
     record = {'format': 1, 'release': 'Step 3.6.78', 'source_commit': tip,
               'template': str(template), 'workspace': str(work), 'kit': str(args.kit), 'kc_relevant_files': paths,
