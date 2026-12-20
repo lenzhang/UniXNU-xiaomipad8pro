@@ -5,10 +5,9 @@
 //   piano-thermal=1  read only: every TSENS sensor of the four controllers (Tsens.h) each poll (piano-thermal-poll-ms, 1000; every
 //                    piano-thermal-fast-ms, 5 (c17.2), while a sensor is within 10 C of its trip or a cluster is thermally limited), the
 //                    hottest per controller on the console every piano-thermal-log-s (30) and as IORegistry properties; at start the
-//                    controllers' version/enable/thresholds (TM and SROT loads), the SCMI channel's status word (a load), and every 30 s
-//                    each core's clock measured with a chain of dependent adds (no device access; piano-thermal-clock=0 skips it;
-//                    since 2026-11-12 not while the display is off, which would wake every idle core for a log line: =2 measures
-//                    then too, as before).
+//                    controllers' version/enable/thresholds (TM and SROT loads) and the SCMI channel's status word (a load).
+//                    The clock sweep binds to each core to time dependent adds. Use machdep.piano_cpufreq_measure on demand.
+//                    Explicit piano-thermal-clock=1 adds it to lit reports; =2 includes dark reports.
 //                    Nothing is written at this level: every MMIO access is a load.
 //   piano-thermal=2  level 1 + the protection policy (Policy.h): warm (85 C) logged; at a sensor's stock passive trip the GPU is
 //                    capped (PianoA830's "piano-gpu-ceiling", reversible) or, while PianoA830 has none, parked at its lowest level
@@ -248,7 +247,7 @@ void readArgs()
   gArgs.shutdown = bootArg("piano-thermal-shutdown", 1);   // c17.2 governance: absent = the halt; an explicit =0 keeps log-only
   gArgs.pollMs = clampU(bootArg("piano-thermal-poll-ms", 1000), 100, 10000);
   gArgs.logS = clampU(bootArg("piano-thermal-log-s", 30), 5, 3600);
-  gArgs.clock = bootArg("piano-thermal-clock", 1);
+  gArgs.clock = bootArg("piano-thermal-clock", 0);
   gArgs.srot = bootArg("piano-thermal-srot", 1);
   gArgs.warmC = clampU(bootArg("piano-thermal-warm", 85), 50, 104);
   gArgs.marginC = clampU(bootArg("piano-thermal-margin", 10), 5, 30);

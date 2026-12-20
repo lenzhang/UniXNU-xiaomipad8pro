@@ -263,7 +263,7 @@ once); the fixed level (mode 2) has no power caps and ignores it. One line per c
 | `piano-thermal-fast-ms` / `-fast-mhz` | 10 / 2500 | the fast tier (near a trip or the ceiling, limited, or a cluster above this clock from `-fast-temp` up); also the thermal limit's step |
 | `piano-thermal-fast-temp=<C>` / `-clock-ms` | 70 / 100 | 2026-11-12: a cluster above `-fast-mhz` polls at the fast tier only from this hottest reading up, else every `-clock-ms` (5..100) |
 | `piano-thermal-gpu-mhz` | 160 | the reversible GPU ceiling at passive (when PianoA830 offers it) |
-| `piano-thermal-clock=0` / `-srot=0` | 1 / 1 | skip the per-core clock measurement / the SROT reads; since 2026-11-12 the measurement (it binds a thread onto every running core) waits while the display is off (NativeGopDisplay's `piano-display-power`), `piano-thermal-clock=2` measures then too (before) |
+| `piano-thermal-clock=N` / `-srot=0` | 0 / 1 | Clock measurement is available on request via `machdep.piano_cpufreq_measure`. Explicit `piano-thermal-clock=1` adds a per-core sweep to lit reports and `=2` includes dark reports. `-srot=0` skips SROT reads. |
 | `piano-cpufreq=N` | 0 | 1 report (SCMI messages, nothing set); 2 fixed level; 3 governor. Implies `piano-thermal=1` |
 | `piano-cpufreq-cap=<MHz>`, `-cap0`, `-cap1` | 1785 / 1958 (Power Saver) | mode 2: each cluster at the fastest level ≤ cap (and ≤ sustained); mode 3: a hard ceiling when given. A cap admits its whole MHz (1785 admits 1785.6) |
 | `piano-cpufreq-bat0/1`, `-ac0/1` | 1785/1958, 3532/4089 | mode 3 ceilings on battery or power unknown (Power Saver) / on external power (Balanced) |

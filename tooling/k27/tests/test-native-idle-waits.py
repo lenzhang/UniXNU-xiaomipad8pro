@@ -41,6 +41,10 @@ def fixture():
     ram = between("NativeRamBlock/NativeRamBlock.cpp", "void idle() {", "void unlock()", "void NativeRamBlock::volatileRefillThread")
     adc = between("PianoThermal/PianoThermalAdc.cpp", "if (!ok || gBoard.adc.stopped", "const uint64_t t0 = nowNs();",
                   "void adcThread(")
+    thermal = "PianoThermal/PianoThermal.cpp"
+    clock_default = between(thermal, 'gArgs.clock = bootArg("piano-thermal-clock"', "gArgs.srot =")
+    clock_report = between(thermal, "if (clock && gArgs.clock", "\n    uint32_t mhz")
+    clock_request = between(thermal, "if (governing && __atomic_exchange_n(&gMeasureReq", "\n    if (slow)")
     bt_branch = between("PianoBluetooth/PianoBluetooth.cpp", "const IdleWait idle = idleWait(",
                         "\n  }\n}", "void PianoBluetooth::run()")
     return HEADER + "\nnamespace pianoirq {\n" + shared + "\n}\n" + f"""
@@ -185,6 +189,21 @@ bool adcSampled;
 void adcRound(bool ok) {{
     {adc}
     adcSampled = true;
+}}
+struct {{ unsigned clock = 1; }} gArgs;
+struct {{ bool dark() const {{ return false; }} }} gDisplay;
+unsigned bootArg(const char *, unsigned fallback) {{ return fallback; }}
+unsigned gMeasureReq, sweeps;
+void measureSweep() {{ ++sweeps; }}
+void thermalArgs() {{ {clock_default} }}
+void thermalClockReport(bool clock) {{
+    {clock_report}
+        measureSweep();
+    }}
+}}
+void thermalClockRequest() {{
+    const bool governing = true;
+    {clock_request}
 }}
 
 using namespace pianobt;
@@ -425,6 +444,17 @@ int main() {
     adcRound(true);
     assert(adcSampled);
     ++tests;
+
+    thermalArgs();
+    minute("Thermal diagnostic sweeps off by default", 30000, [] {
+        for (unsigned i = 0; i < 2; ++i) thermalClockReport(true);
+        assert(sweeps == 0);
+    });
+    event("Thermal explicit measure request", [] {
+        IOLockSleep(nullptr, &gMeasureReq, THREAD_UNINT);
+        thermalClockRequest();
+    }, [] { gMeasureReq = 1; thread_wakeup(0); });
+    assert(sweeps == 1 && gMeasureReq == 0);
 
     Bt bt;
     minute("Bluetooth attached and IRQ proved", 10, [&] { bt.wait(bt.wake.now(), true, false); });
