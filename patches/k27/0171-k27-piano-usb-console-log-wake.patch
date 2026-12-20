@@ -1,0 +1,143 @@
+Subject: [PATCH] k27: coalesce PianoDwc3 wakes after kernel log publication
+
+Publish a wake for the selected pstore console or legacy message buffer.
+Batch producer notifications on one interrupt-safe 16 ms timer. The wake
+generation is owned by the kernel, and panic and debugger writes continue
+to publish the ring bytes without entering the timer queue.
+
+diff --git a/bsd/kern/subr_log.c b/bsd/kern/subr_log.c
+--- a/bsd/kern/subr_log.c
++++ b/bsd/kern/subr_log.c
+@@ -143,6 +143,7 @@
+ extern void bsd_log_unlock(void);
+
+ extern void logwakeup(void);
++extern void piano_usb_msgbuf_written(void);
+ extern void oslogwakeup(void);
+ extern bool os_log_disabled(void);
+
+@@ -335,6 +336,9 @@
+ void
+ logwakeup(void)
+ {
++	/* The formatted msgbuf writers call here after releasing the log lock. */
++	piano_usb_msgbuf_written();
++
+ 	/*
+ 	 * Legacy logging is rarely enabled during a typical system run. Check
+ 	 * log_open without taking a lock as a shortcut.
+@@ -588,6 +592,8 @@
+ 	}
+ 	if (c == '\n' || unread_count >= (msgbufp->msg_size / 2)) {
+ 		logwakeup();
++	} else {
++		piano_usb_msgbuf_written();
+ 	}
+ }
+
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -48,6 +48,10 @@
+ #include <kern/thread.h>
+ #include <kern/cpu_data.h>
+ #include <kern/sched_prim.h>
++#include <kern/clock.h>
++#include <kern/debug.h>
++#include <kern/thread_call.h>
++#include <os/atomic_private.h>
+ #include <libkern/section_keywords.h>
+
+ #if __arm64__
+@@ -58,7 +62,6 @@
+ #ifdef CONFIG_XNUPOST
+ #include <tests/xnupost.h>
+ #include <pexpert/pexpert.h>
+-#include <os/atomic_private.h>
+ kern_return_t console_serial_test(void);
+ kern_return_t console_serial_parallel_log_tests(void);
+ #endif
+@@ -557,6 +560,75 @@
+ static uint32_t console_pstore_early_len;
+ static bool console_pstore_wanted = true;       /* cleared by pstore-console=0 or a refused region */
+
++/*
++ * PianoDwc3 waits on this kernel-owned generation for both USB and log events.
++ * The first publication in a batch queues one timer. Later writers publish
++ * into that batch without moving its deadline or taking the timer queue lock.
++ */
++uint32_t piano_usb_wake_generation __attribute__((used));
++static struct thread_call piano_usb_log_call;
++static unsigned int piano_usb_log_pending;
++static unsigned int piano_usb_log_source;
++enum { PIANO_USB_LOG_OFF, PIANO_USB_LOG_PSTORE, PIANO_USB_LOG_MSGBUF };
++
++void piano_usb_log_select(bool live, bool msgbuf);
++void piano_usb_msgbuf_written(void);
++
++void
++piano_usb_log_select(bool live, bool msgbuf)
++{
++	unsigned int source = !live ? PIANO_USB_LOG_OFF :
++	    msgbuf ? PIANO_USB_LOG_MSGBUF : PIANO_USB_LOG_PSTORE;
++	if (os_atomic_load(&piano_usb_log_source, relaxed) != source) {
++		(void)os_atomic_xchg(&piano_usb_log_source, source, acq_rel);
++	}
++}
++
++static void
++piano_usb_log_signal(thread_call_param_t unused0 __unused, thread_call_param_t unused1 __unused)
++{
++	/* Acquire all publications that joined this batch before releasing its wake. */
++	(void)os_atomic_xchg(&piano_usb_log_pending, 0u, acq_rel);
++	if (os_atomic_load(&piano_usb_log_source, acquire) != PIANO_USB_LOG_OFF) {
++		os_atomic_inc(&piano_usb_wake_generation, release);
++		thread_wakeup((event_t)&piano_usb_wake_generation);
++	}
++}
++
++static void
++piano_usb_log_startup(void)
++{
++	thread_call_setup_with_options(&piano_usb_log_call, piano_usb_log_signal,
++	    NULL, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_SIGNAL);
++}
++STARTUP(THREAD_CALL, STARTUP_RANK_SECOND, piano_usb_log_startup);
++
++static void
++piano_usb_log_written(unsigned int source)
++{
++	if (os_atomic_load(&piano_usb_log_source, acquire) != source ||
++	    debug_mode_active() || panic_active()) {
++		return;
++	}
++	if (os_atomic_xchg(&piano_usb_log_pending, 1u, acq_rel)) {
++		return;
++	}
++
++	/* This path also runs in interrupt context. The callout is preallocated. */
++	uint64_t deadline;
++	clock_interval_to_deadline(16, NSEC_PER_MSEC, &deadline);
++	thread_call_enter_delayed_with_leeway(&piano_usb_log_call, NULL, deadline,
++	    0, THREAD_CALL_DELAY_SYS_CRITICAL | THREAD_CALL_DELAY_LEEWAY);
++}
++
++void
++piano_usb_msgbuf_written(void)
++{
++	/* Publish the unlocked msgbuf stores before sampling console activation. */
++	os_atomic_thread_fence(seq_cst);
++	piano_usb_log_written(PIANO_USB_LOG_MSGBUF);
++}
++
+ static void
+ console_pstore_put(const char *str, int size)
+ {
+@@ -586,6 +658,7 @@
+ 		console_pstore_hdr[5 + 2 * k] = (uint32_t)(total < console_pstore_cap ? total : console_pstore_cap);
+ 	}
+ 	__builtin_arm_dsb(0xf);
++	piano_usb_log_written(PIANO_USB_LOG_PSTORE);
+ }
+
+ #if defined(__arm64__) && defined(XNU_VM_GUEST)
