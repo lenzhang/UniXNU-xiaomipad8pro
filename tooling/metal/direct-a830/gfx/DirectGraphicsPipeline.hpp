@@ -141,6 +141,9 @@ struct StageUpload {
     uint32_t root_dword = UINT32_MAX, status_dword = UINT32_MAX;
     uint32_t buffer_mask = 0;
     uint32_t written_buffers = 0;
+    // The function may store memory of its own (not the translator's no_memory_writes). A
+    // root table (argument buffer) alone does not make a stage a writer.
+    bool writes_memory = true;
 };
 
 struct ResidentStage {

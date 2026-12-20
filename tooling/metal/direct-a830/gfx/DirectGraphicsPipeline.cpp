@@ -47,7 +47,8 @@ struct Stage {
         return {.words = words.data(), .word_count = words.size(), .entry = entry.c_str(),
                 .resources = resources.data(), .resource_count = resources.size(),
                 .spec = specs.data(), .spec_count = specs.size(), .writes = writes,
-                .force_sample_shading = force_sample_shading, .amplification = amplification};
+                .force_sample_shading = force_sample_shading, .amplification = amplification,
+                .no_memory_writes = no_memory_writes};
     }
 
     std::vector<gfx_air_resource> resources;
@@ -57,6 +58,7 @@ struct Stage {
     uint32_t bindings = 0, writes = 0, descriptors = 0;
     // Above 1: an amplified pipeline; each amplification is a draw of its own.
     uint32_t amplification = 1;
+    uint32_t no_memory_writes = 0;
 };
 
 std::vector<render::TraceConstant> trace_constants(std::span<const FunctionConstant> input)
@@ -620,6 +622,7 @@ struct DirectGraphicsPipeline::Impl {
                 stage.writes = air.writes;
                 stage.descriptors = air.heap_slots;
                 stage.amplification = air.amplification;
+                stage.no_memory_writes = air.no_memory_writes;
                 for (const auto& r : stage.resources) {
                     if ((r.kind == GFX_TEXTURE || r.kind == GFX_COMBINED) && r.texture < GFX_TEXTURE_SLOTS)
                         self.mask[i] |= 3u << (2 * r.texture);
@@ -832,6 +835,7 @@ StageUpload DirectGraphicsPipeline::prepare(Program program, const StageBindings
     StageUpload upload;
     upload.buffer_mask = stage.bindings;
     upload.written_buffers = stage.writes;
+    upload.writes_memory = !stage.no_memory_writes;
     upload.data.resize(align(gfx_data_words(impl_->native.get(), index), 4));
     auto record = [&](unsigned slot, GpuRange buffer) {
         if (slot * 4 + 4 > upload.data.size() || !buffer.bytes)

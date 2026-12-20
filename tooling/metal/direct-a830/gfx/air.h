@@ -65,6 +65,10 @@ struct gfx_air_stage {
      * [[amplification_id]] from GFX_AMP_INDEX and adds GFX_AMP_LAYER to its render target
      * slice; a fragment stage reads the same index. Each amplification is a draw of its own. */
     uint32_t amplification;
+    /* 1: the translator proved the function stores no memory of its own (no buffer, pointer,
+     * texture or atomic write; the ExecutionStatus words its resident checks update are the
+     * driver's). 0: it may write, the safe reading of a stage restored without the field. */
+    uint32_t no_memory_writes;
 };
 
 typedef int (*gfx_air_consumer)(void *, const struct gfx_air_stage *, const struct gfx_air_stage *);
