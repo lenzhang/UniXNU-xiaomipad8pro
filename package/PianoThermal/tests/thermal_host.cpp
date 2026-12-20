@@ -463,6 +463,86 @@ struct Cpucp {
   CHECK(g.tick({0, PowerSource::external, 0, 20 * ms, 0}) == 0);
 }
 
+// The worker's wakes at a settled idle desktop (2026-12-20, pad2 installed 83 in High Power: ~60 load samples/s, 47 of them the
+// 20 ms rest check, plus ~12 sweeps/s on their own phase). A virtual clock runs the loop's wait and due rules (PianoThermal.cpp
+// thermalLoop: sensorsDue on the sweep period, loadTick on the load period or restLoadWithSweep, the wait = the earlier of
+// restLoadWaitMs and the sweep's delay) for 20 s from every initial phase offset.
+namespace idlewake {
+struct Result {
+  uint32_t wakes = 0, loads = 0, sweeps = 0;
+  uint64_t minLoadNs = ~0ull, maxLoadNs = 0;
+};
+[[gnu::noinline]] Result run(uint32_t loadPeriodMs, uint32_t sweepPeriodMs, uint32_t offsetMs, bool rest)
+{
+  constexpr uint64_t ms = 1000000ull;
+  Result r;
+  uint64_t now = 1000 * ms, lastLoad = now, lastSensors = now - uint64_t(offsetMs) * ms;
+  const uint64_t end = now + 20000 * ms;
+  while (now < end) {
+    const uint32_t sensorWait = pollDelayMs(now, lastSensors, sweepPeriodMs);
+    const uint32_t plain = pollDelayMs(now, lastLoad, loadPeriodMs);
+    const uint32_t loadWait = rest ? restLoadWaitMs(plain, sensorWait, loadPeriodMs) : plain;
+    now += uint64_t(loadWait < sensorWait ? loadWait : sensorWait) * ms;
+    ++r.wakes;
+    const bool sensorsDue = now - lastSensors >= uint64_t(sweepPeriodMs) * ms;
+    if (sensorsDue) {
+      lastSensors = now;
+      ++r.sweeps;
+    }
+    const uint64_t window = now - lastLoad;
+    if (window >= uint64_t(loadPeriodMs) * ms || (rest && restLoadWithSweep(sensorsDue, window, loadPeriodMs, sweepPeriodMs))) {
+      if (r.loads > 2) {   // after the first alignment
+        if (window < r.minLoadNs) r.minLoadNs = window;
+        if (window > r.maxLoadNs) r.maxLoadNs = window;
+      }
+      lastLoad = now;
+      ++r.loads;
+    }
+  }
+  return r;
+}
+}  // namespace idlewake
+
+[[gnu::noinline]] static void testIdleWakes()
+{
+  constexpr uint64_t ms = 1000000ull;
+  // the holding condition: High Power's 20 ms rest check only without event-driven requests on both clusters
+  CHECK(ActivityCadence::restProbe(true, false) && !ActivityCadence::restProbe(true, true) && !ActivityCadence::restProbe(false, false));
+  ActivityCadence cadence;
+  CHECK(cadence.period(5000 * ms, 5, 0, 0, 0, 0, ActivityCadence::restProbe(true, false)) == 20);    // before: polled, or PerfMax
+  CHECK(cadence.period(5000 * ms, 5, 0, 0, 0, 0, ActivityCadence::restProbe(true, true)) == 100);    // High Power, event-driven
+  CHECK(cadence.period(5000 * ms, 5, 4900 * ms, 200, 0, 0, ActivityCadence::restProbe(true, true)) == 5);   // input still 5 ms
+  CHECK(cadence.period(5000 * ms, 5, 0, 0, 4500 * ms, 600, ActivityCadence::restProbe(true, true)) == 5);   // a launch too
+  cadence.observe(4900 * ms, 400, 0);
+  CHECK(cadence.period(5000 * ms, 5, 0, 0, 0, 0, ActivityCadence::restProbe(true, true)) == 5);   // recent busy: 5 ms
+  CHECK(cadence.period(5100 * ms, 5, 0, 0, 0, 0, ActivityCadence::restProbe(true, true)) == 100);
+  cadence.observe(5100 * ms, -1, 0);
+  CHECK(cadence.period(5101 * ms, 5, 0, 0, 0, 0, ActivityCadence::restProbe(true, true)) == 5);   // an unknown sample: 5 ms
+  // the helpers: active periods and dense sweeps untouched
+  CHECK(restLoadWaitMs(3, 40, 5) == 3 && restLoadWaitMs(30, 70, 100) == 70 && restLoadWaitMs(30, 81, 100) == 30 &&
+        restLoadWaitMs(60, 40, 100) == 60);
+  CHECK(restLoadWithSweep(true, 50 * ms, 100, 100) && !restLoadWithSweep(true, 49 * ms, 100, 100) &&
+        !restLoadWithSweep(false, 90 * ms, 100, 100) && !restLoadWithSweep(true, 90 * ms, 20, 100) &&
+        !restLoadWithSweep(true, 90 * ms, 100, 5));
+  uint32_t worstRest100 = 0, worstBefore100 = 0, worstRest250 = 0, worstHot = 0;
+  for (uint32_t off = 0; off < 100; ++off) {
+    const idlewake::Result r = idlewake::run(100, 100, off, true), b = idlewake::run(100, 100, off, false);
+    worstRest100 = r.wakes > worstRest100 ? r.wakes : worstRest100;
+    worstBefore100 = b.wakes > worstBefore100 ? b.wakes : worstBefore100;
+    CHECK(r.loads >= 195 && r.sweeps >= 199 && r.minLoadNs >= 50 * ms && r.maxLoadNs <= 150 * ms);
+    const idlewake::Result q = idlewake::run(100, 250, off * 5 / 2, true);   // the covered 250 ms guard: never moved
+    worstRest250 = q.wakes > worstRest250 ? q.wakes : worstRest250;
+    CHECK(q.sweeps >= 79 && q.loads >= 133 && q.minLoadNs >= 50 * ms && q.maxLoadNs <= 150 * ms);
+    const idlewake::Result h = idlewake::run(100, 5, off % 5, true);   // hot: 5 ms sweeps, the load on its own 100 ms
+    worstHot = h.wakes > worstHot ? h.wakes : worstHot;
+    CHECK(h.sweeps >= 3990 && h.loads >= 195 && h.loads <= 201 && h.maxLoadNs <= 105 * ms);
+  }
+  // 20 s: <= 10.1 wakes/s with 100 ms sweeps (before: two phases, up to 20/s), <= 14.1/s with the 250 ms guard
+  CHECK(worstRest100 <= 202 && worstBefore100 >= 390 && worstRest250 <= 282 && worstHot <= 4002);
+  std::printf("idle wakes per 20 s: rest 100/100 %u (before %u), 100/250 %u, hot 100/5 %u\n", worstRest100, worstBefore100,
+              worstRest250, worstHot);
+}
+
 [[gnu::noinline]] static void testScmiSleep()
 {
   auto firmwareStorage = std::make_unique<Cpucp>();
@@ -3542,6 +3622,7 @@ int main(int argc, char **argv)
   testScmiFastChannels();
   testScmiSleep();
   testActivityCadence();
+  testIdleWakes();
   testLoadWindow();
   testActiveTicks();
   testActiveTicksRamp();

@@ -2867,8 +2867,10 @@ void PianoThermal::cpuAndroidSuspend()
 // once (fixed), the level; report mode asks LEVEL_GET at the log cadence only (slow).
 uint32_t PianoThermal::loadPeriodMs(uint64_t now, uint32_t base, bool responsive) const
 {
+  // the 20 ms rest check only without event-driven requests on both clusters (ActivityCadence::restProbe; poll thread only)
   return loadCadence_.period(now, base, __atomic_load_n(&gInputNs, __ATOMIC_ACQUIRE), gArgs.inputMs,
-                            __atomic_load_n(&gLaunchNs, __ATOMIC_ACQUIRE), gArgs.launchMs, responsive);
+                            __atomic_load_n(&gLaunchNs, __ATOMIC_ACQUIRE), gArgs.launchMs,
+                            ActivityCadence::restProbe(responsive, eventControl_[0] && eventControl_[1]));
 }
 
 [[clang::noinline]] bool PianoThermal::cpuSample(const Monitor &m, uint64_t now, bool fullBefore, bool loadTick,
@@ -4225,7 +4227,8 @@ void PianoThermal::cpuPerfReport()
     const uint32_t loadPeriod = adaptive || responsive ? loadPeriodMs(now, base, responsive) : governing ? base : gArgs.tickMs;
     const uint64_t loadWindow = !first && !rebase && now >= lastLoad ? now - lastLoad : 0;
     const bool loadTick = first || rebase || darkEntered || darkLeaving || now < lastLoad ||
-                          loadWindow >= uint64_t(loadPeriod) * 1000000ull;
+                          loadWindow >= uint64_t(loadPeriod) * 1000000ull ||
+                          (timedWait && restLoadWithSweep(sensorsDue, loadWindow, loadPeriod, sensorPeriod(now, responsive)));
     if (loadTick) lastLoad = now;
     if (gArgs.cpufreq) cpuTick(monitor_, slow, loadTick, sensorsDue, loadWindow);
     if (darkEntered || darkLeaving) reportDark(darkLeaving, litTick);
@@ -4264,8 +4267,8 @@ void PianoThermal::cpuPerfReport()
       const uint32_t sweepPeriod = sensorPeriod(finished, fastLoad);
       __atomic_store_n(&gLoadPeriodMs, period, __ATOMIC_RELAXED);
       __atomic_store_n(&gSensorPeriodMs, sweepPeriod, __ATOMIC_RELAXED);
-      const uint32_t loadWait = pollDelayMs(finished, lastLoad, period);
       const uint32_t sensorWait = pollDelayMs(finished, lastSensors, sweepPeriod);
+      const uint32_t loadWait = restLoadWaitMs(pollDelayMs(finished, lastLoad, period), sensorWait, period);   // rides the sweep at rest
       irq::hookSleep(loadWait < sensorWait ? loadWait : sensorWait, &sleepWanted_, wakeEpoch);
     } else {
       __atomic_store_n(&gLoadPeriodMs, loadPeriod, __ATOMIC_RELAXED);

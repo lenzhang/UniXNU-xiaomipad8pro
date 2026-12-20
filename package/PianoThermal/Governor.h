@@ -154,6 +154,11 @@ class ActivityCadence {
     if (domain0 < 0 || domain1 < 0 || domain0 >= 350 || domain1 >= 350) lastBusyNs_ = now;
   }
   void reset() { lastBusyNs_ = 0; }
+  // High Power's 20 ms rest check exists to find a burst nothing signalled. With the scheduler's event-driven requests on
+  // (schedutil, both clusters) the context-switch callbacks set the clock on such a burst themselves, so the worker rests at the
+  // ordinary period there too (pad2 installed 83, 2026-12-20: 47 of the worker's ~60 load samples/s at a settled idle desktop
+  // were this 20 ms check; input, launches and unknown samples: none). PerfMax and the polled governor keep the 20 ms check.
+  static bool restProbe(bool responsive, bool eventDriven) { return responsive && !eventDriven; }
   uint32_t period(uint64_t now, uint32_t activeMs, uint64_t inputNs, uint32_t inputMs,
                   uint64_t launchNs, uint32_t launchMs, bool responsive = false) const
   {
@@ -177,6 +182,23 @@ inline uint32_t pollDelayMs(uint64_t now, uint64_t last, uint32_t periodMs)
   if (now < last) return 1;
   const uint64_t elapsed = (now - last) / 1000000ull;
   return elapsed >= periodMs ? 1 : periodMs - uint32_t(elapsed);
+}
+
+// At rest the load sample rides the sensor sweep, one worker wake instead of two (2026-12-20). The load period and the sweep
+// period are both 100 ms at a cool idle but keep independent phases, so the worker woke twice per 100 ms. A rest load due up to
+// half its period before the next sweep waits for that sweep (restLoadWaitMs); a sweep at least half a rest period after the last
+// load takes the load with it while sweeps are sparse (restLoadWithSweep). The load interval at rest stays within 50..150 ms.
+// The sweep's own timing is never changed, and an active load period (under ActivityCadence::kIdleMs) is never moved.
+inline uint32_t restLoadWaitMs(uint32_t loadWaitMs, uint32_t sensorWaitMs, uint32_t loadPeriodMs)
+{
+  if (loadPeriodMs < ActivityCadence::kIdleMs || sensorWaitMs <= loadWaitMs || sensorWaitMs - loadWaitMs > loadPeriodMs / 2)
+    return loadWaitMs;
+  return sensorWaitMs;
+}
+inline bool restLoadWithSweep(bool sensorsDue, uint64_t loadWindowNs, uint32_t loadPeriodMs, uint32_t sweepPeriodMs)
+{
+  return sensorsDue && loadPeriodMs >= ActivityCadence::kIdleMs && sweepPeriodMs >= loadPeriodMs / 2 &&
+         loadWindowNs >= uint64_t(loadPeriodMs) * 500000ull;
 }
 
 struct GovernorConfig {

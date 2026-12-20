@@ -741,6 +741,15 @@ specification only); PI = `docs/power-irq.md` §2.1.
 The thread's wait at rest is the uplow path's (`PianoThermal::pollWait` hands over to it): an interrupt ends it at once, and so does
 the system-sleep park request (it also kicks that wait). The 30 s report and the policy run as before, on the iterations there are.
 
+The governing worker's load sample at a settled idle desktop (2026-12-20): with the scheduler's event-driven requests on
+(schedutil, both clusters) it rests at 100 ms in every Energy Mode; High Power's 20 ms rest check (for bursts nothing signalled)
+stays only for PerfMax and the polled governor, since the context-switch callbacks already set the clock on such a burst. Input,
+a launch, recent busy (>= 35 % in a window, held 200 ms) or an unknown sample still give the active 5 ms period. At rest the load
+sample also rides the TSENS sweep (one wake instead of two; `restLoadWaitMs` / `restLoadWithSweep` in `Governor.h`): its interval
+stays within 50..150 ms and the sweep's timing is unchanged. Measured on pad2's installed Step 83 before the change: ~60 load
+samples/s (47/s the 20 ms check) and ~12 sweeps/s; host model after it: <= 10.1 worker wakes/s with 100 ms sweeps (two phases:
+up to 20/s), <= 8.1/s with the 250 ms guard. `machdep.piano_cpufreq_state`: `load_period_ms`, `load_samples`, `sensor_polls`.
+
 #### 13.5 Boot arguments
 
 `piano-thermal-irq=0` turns the path off for the boot (without the argument it is on: needs PianoThermal running: `piano-thermal`
