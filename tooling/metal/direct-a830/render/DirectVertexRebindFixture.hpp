@@ -107,6 +107,7 @@ size_t check_draws(std::span<const uint32_t> words, Variant variant,
     uint64_t data = 0;
     size_t draws = 0;
     bool invalidated = false;
+    uint32_t class_fetch = 0;
     const auto invalidate = SP_UPDATE_CNTL(A8XX, .vs_state = true);
     while (!words.empty()) {
         const uint32_t header = words.front();
@@ -123,6 +124,9 @@ size_t check_draws(std::span<const uint32_t> words, Variant variant,
                 invalidated = true;
                 data = 0;
             }
+            const auto fetch_reg = REG_A6XX_VFD_FETCH_INSTR_INSTR(1);
+            if (reg <= fetch_reg && fetch_reg - reg < count)
+                class_fetch = payload[fetch_reg - reg];
             continue;
         }
         const auto op = cp_type7_opcode(header);
@@ -140,6 +144,12 @@ size_t check_draws(std::span<const uint32_t> words, Variant variant,
                   CP_DRAW_INDX_OFFSET_0_PRIM_TYPE(lines ? DI_PT_LINELIST : DI_PT_TRILIST),
               "unexpected draw topology, vertex or instance count");
         check(invalidated && data != 0, "draw must invalidate and reload VS driver data");
+        if (variant.indexed)
+            check(pkt_field_get(A6XX_VFD_FETCH_INSTR_INSTR_IDX, class_fetch) == 1 &&
+                  pkt_field_get(A6XX_VFD_FETCH_INSTR_INSTR_OFFSET, class_fetch) == offsetof(Vertex, vclass) &&
+                  pkt_field_get(A6XX_VFD_FETCH_INSTR_INSTR_FORMAT, class_fetch) == FMT6_32_SINT &&
+                  !(class_fetch & A6XX_VFD_FETCH_INSTR_INSTR_FLOAT),
+                  "signed camera class must fetch from byte 12 of Metal buffer 1");
         const auto uploaded = read_upload(data);
         Range range{};
         check(uploaded.size() >= sizeof(range), "missing slot 0 from VS driver data");
@@ -163,6 +173,11 @@ inline Buffers encode(id<MTLDevice> device, id<MTLLibrary> library,
     desc.colorAttachments[0].pixelFormat = target.pixelFormat;
     desc.vertexDescriptor.attributes[0].format = MTLVertexFormatFloat3;
     desc.vertexDescriptor.attributes[0].bufferIndex = 1;
+    if (variant.indexed) {
+        desc.vertexDescriptor.attributes[1].format = MTLVertexFormatInt;
+        desc.vertexDescriptor.attributes[1].offset = offsetof(Vertex, vclass);
+        desc.vertexDescriptor.attributes[1].bufferIndex = 1;
+    }
     desc.vertexDescriptor.layouts[1].stride = sizeof(Vertex);
     NSError* error = nil;
     auto pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];

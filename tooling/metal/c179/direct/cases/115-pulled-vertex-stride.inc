@@ -1,71 +1,50 @@
 /* SPDX-License-Identifier: MIT */
-// dm-115: an attribute the vertex function fetches itself (Blender's overlay_extra on pad1,
-// Step 78: "newRenderPipeline overlay_extra: unsupported graphics push field
-// VertexBufferStride(1)"). `int vclass [[attribute(1)]]`, a signed-integer format read into an
-// integer input, is pulled into the shader: the translator states its element offset as the
-// vertex index times a push field, the stride of the buffer's layout. Verifies that:
-//   1) the vertex stage states that field for buffer 1 and nothing else is refused;
-//   2) the pipeline is created with its reflection: the descriptor's two buffers, the function's;
-//   3) static layouts supply that field, and each draw of a dynamic layout snapshots the stride
-//      supplied by its buffer binding.
-#include "gfx/DirectGraphicsCompiler.h"
-
+// Verify a signed stage input uses its Metal format and offset, and that
+// fixed and dynamically bound vertex strides reach the draw.
 namespace dm115Fixture {
 
 constexpr std::array<NSUInteger, 3> kStrides{20, 28, 36};
 
-struct StrideWord {
-    bool found = false;
-    uint32_t offset = 0, slot = 0;
-};
-
-StrideWord strideWord(const std::vector<uint8_t>& metallib)
+void check_fetches(size_t start, std::span<const NSUInteger> expected_strides)
 {
-    const auto translate = symbol<decltype(&gfx_translate_air)>("gfx_translate_air");
-    gfx_air_options options{};
-    options.samples = 1;
-    options.amplification_max = 1;
-    options.amplification_count = 1;
-    options.color_formats[0] = MTLPixelFormatBGRA8Unorm;
-    StrideWord word;
-    char error[256] = "";
-    const int result = translate(metallib.data(), metallib.size(), metallib.data(), metallib.size(),
-                                 "pulled_vs", "flat_fs", &options,
-                                 [](void* context, const gfx_air_stage* vertex, const gfx_air_stage*) -> int {
-                                     auto& word = *static_cast<StrideWord*>(context);
-                                     for (size_t i = 0; i < vertex->push_count; ++i) {
-                                         if (vertex->push[i].kind != GFX_VERTEX_STRIDE)
-                                             continue;
-                                         word.found = true;
-                                         word.offset = vertex->push[i].offset;
-                                         word.slot = vertex->push[i].slot;
-                                     }
-                                     return 0;
-                                 },
-                                 &word, error, sizeof(error));
-    require(result == 0 && word.found && word.slot == 1 && word.offset % 4 == 0,
-            error[0] ? error : "dm115 the vertex stage states no stride of buffer 1");
-    return word;
-}
-
-// The uploads of one draw, in trace order, that hold `value` in dword `dword`.
-std::vector<size_t> uploadsHolding(const std::vector<dm05Fixture::Record>& records, size_t start,
-                                   size_t dword, uint32_t value)
-{
-    std::vector<size_t> uploads, hits;
+    const auto records = dm05Fixture::readTrace();
+    size_t draws = 0;
     for (size_t i = start; i < records.size(); ++i) {
         const auto& record = records[i];
-        if (record.meta.kind != uint32_t(DMTraceKind::upload))
+        if (record.meta.kind != uint32_t(DMTraceKind::ib))
             continue;
-        if (!(record.data.size() & 3) && record.data.size() >= 4 * (dword + 1)) {
-            uint32_t at = 0;
-            std::memcpy(&at, record.data.data() + 4 * dword, 4);
-            if (at == value)
-                hits.push_back(uploads.size());
+        require(record.data.size() % sizeof(uint32_t) == 0, "dm115 dword IB");
+        std::vector<uint32_t> words(record.data.size() / sizeof(uint32_t));
+        std::memcpy(words.data(), record.data.data(), record.data.size());
+        uint32_t fetch = 0, stride = 0;
+        for (size_t at = 0; at < words.size();) {
+            const uint32_t header = words[at++];
+            const bool pkt4 = pkt_is_type4(header);
+            require(pkt4 || pkt_is_type7(header), "dm115 packet header");
+            const size_t count = pkt4 ? type4_pkt_size(header) : type7_pkt_size(header);
+            require(count <= words.size() - at, "dm115 packet payload");
+            if (pkt4) {
+                const auto reg = type4_pkt_offset(header);
+                const auto fetch_reg = REG_A6XX_VFD_FETCH_INSTR_INSTR(1);
+                const auto stride_reg = REG_A6XX_VFD_VERTEX_BUFFER_STRIDE(1);
+                if (fetch_reg >= reg && fetch_reg - reg < count)
+                    fetch = words[at + fetch_reg - reg];
+                if (stride_reg >= reg && stride_reg - reg < count)
+                    stride = words[at + stride_reg - reg];
+            } else if (cp_type7_opcode(header) == CP_DRAW_INDX_OFFSET) {
+                require(pkt_field_get(A6XX_VFD_FETCH_INSTR_INSTR_IDX, fetch) == 1 &&
+                        pkt_field_get(A6XX_VFD_FETCH_INSTR_INSTR_OFFSET, fetch) == 4 &&
+                        pkt_field_get(A6XX_VFD_FETCH_INSTR_INSTR_FORMAT, fetch) == FMT6_32_SINT &&
+                        !(fetch & A6XX_VFD_FETCH_INSTR_INSTR_FLOAT),
+                        "dm115 signed VFD fetch must use byte 4 of Metal buffer 1");
+                require(draws < expected_strides.size() && stride == expected_strides[draws],
+                        "dm115 missing per-draw VFD stride");
+                ++draws;
+            }
+            at += count;
         }
-        uploads.push_back(i);
     }
-    return hits;
+    require(draws == expected_strides.size(), "dm115 missing signed vertex draws");
 }
 
 } // namespace dm115Fixture
@@ -73,20 +52,6 @@ std::vector<size_t> uploadsHolding(const std::vector<dm05Fixture::Record>& recor
 static void dm115(id<MTLDevice> device, char** argv)
 {
     using namespace dm115Fixture;
-
-    require(access(argv[2], R_OK) == 0, "dm115 needs the harness render metallib fixture");
-    std::vector<uint8_t> metallib;
-    {
-        FILE* file = fopen(argv[2], "rb");
-        require(file != nullptr, "dm115 open the render metallib");
-        std::array<uint8_t, 65536> block;
-        for (size_t got; (got = fread(block.data(), 1, block.size(), file)) != 0;)
-            metallib.insert(metallib.end(), block.begin(), block.begin() + got);
-        fclose(file);
-    }
-    const auto word = strideWord(metallib);
-    // GFX_PUSH_START is the push block's first dword of the driver data block.
-    const size_t dword = GFX_PUSH_START + word.offset / 4;
 
     auto shaders = library(device, argv[2]);
     auto queue = [device newCommandQueue];
@@ -98,7 +63,7 @@ static void dm115(id<MTLDevice> device, char** argv)
     auto target = [device newTextureWithDescriptor:descriptor];
     require(target != nil, "dm115 target texture");
 
-    // Blender's vertex descriptor for overlay_extra: pos in buffer 0, vclass in buffer 1.
+    // Use separate streams here. The camera replay also covers an interleaved layout.
     const auto makePipeline = [&](NSUInteger stride, MTLRenderPipelineReflection** reflection) {
         auto* pipeline = [MTLRenderPipelineDescriptor new];
         pipeline.vertexFunction = [shaders newFunctionWithName:@"pulled_vs"];
@@ -118,7 +83,7 @@ static void dm115(id<MTLDevice> device, char** argv)
                                                                         options:MTLPipelineOptionBufferTypeInfo
                                                                      reflection:&reflected error:&error]
                                 : [device newRenderPipelineStateWithDescriptor:pipeline error:&error];
-        require(state && !error, error.localizedDescription.UTF8String ?: "dm115 pipeline with a pulled attribute");
+        require(state && !error, error.localizedDescription.UTF8String ?: "dm115 pipeline with a signed attribute");
         if (reflection)
             *reflection = reflected;
         return state;
@@ -154,7 +119,6 @@ static void dm115(id<MTLDevice> device, char** argv)
     auto tintBuffer = [device newBufferWithBytes:tint length:sizeof(tint) options:shared];
     require(positionBuffer && classBuffer && tintBuffer, "dm115 stream buffers");
 
-    std::array<std::vector<size_t>, 3> hits;
     for (NSUInteger k = 0; k < kStrides.size(); ++k) {
         if (k)
             pipeline = makePipeline(kStrides[k], nullptr);
@@ -174,17 +138,8 @@ static void dm115(id<MTLDevice> device, char** argv)
             [enc endEncoding];
             finish(cb);
         }
-        hits[k] = uploadsHolding(dm05Fixture::readTrace(), t0, dword, uint32_t(kStrides[k]));
-        require(!hits[k].empty(), "dm115 no upload of the draw holds the layout's stride in the push block");
+        check_fetches(t0, std::span(kStrides).subspan(k, 1));
     }
-    // The same upload of each draw (one position in each draw's upload list) holds its stride.
-    bool common = false;
-    for (const size_t candidate : hits[0]) {
-        if (std::ranges::find(hits[1], candidate) != hits[1].end() &&
-            std::ranges::find(hits[2], candidate) != hits[2].end())
-            common = true;
-    }
-    require(common, "dm115 one upload of each draw holds 20, 28 and 36 in the stride dword");
 
     auto dynamic = makePipeline(MTLBufferLayoutStrideDynamic, nullptr);
     const size_t start = dm05Fixture::readTrace().size();
@@ -212,13 +167,7 @@ static void dm115(id<MTLDevice> device, char** argv)
         [enc endEncoding];
         finish(cb);
     }
-    const auto records = dm05Fixture::readTrace();
-    size_t nextUpload = 0;
-    for (const uint32_t stride : {20, 28, 36, 32}) {
-        const auto uploads = uploadsHolding(records, start, dword, stride);
-        const auto drawUpload = std::ranges::lower_bound(uploads, nextUpload);
-        require(drawUpload != uploads.end(), "dm115 dynamic stride did not reach its draw's push block");
-        nextUpload = *drawUpload + 1;
-    }
-    printf("dm-115: static layout and per-draw dynamic strides reach the pulled vertex attribute\n");
+    constexpr std::array<NSUInteger, 4> dynamic_strides{20, 28, 36, 32};
+    check_fetches(start, dynamic_strides);
+    printf("dm-115: static and dynamic strides reach the signed vertex fetch\n");
 }
