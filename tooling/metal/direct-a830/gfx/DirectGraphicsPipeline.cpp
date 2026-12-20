@@ -1087,6 +1087,16 @@ void DirectGraphicsPipeline::emit(detail::PacketWriter out, Pass pass, const Res
         w.reg(A6XX_SP_PS_CNTL_0());
         w.reg(RB_PS_CNTL(A8XX, 0));
     }
+    if (!input_count) {
+        // The FS input-attachment descriptor base and count are context
+        // registers: they outlive the job that set them. A later draw without
+        // input attachments must not inherit a base that points into an
+        // earlier job's transient upload BO, which may be freed by then; the
+        // hardware still reads TSIZE descriptors from it (an SMMU fault at the
+        // freed BO's first page, 20261220 gpufault83).
+        w.reg(pack_A6XX_SP_PS_TEXMEMOBJ_BASE({.qword = 0}));
+        w.reg(A6XX_SP_PS_TSIZE(0));
+    }
     fragment_inputs(w, fs ? *fs : disabled, info);
     fragment_outputs(&w, fs ? *fs : disabled);
 
