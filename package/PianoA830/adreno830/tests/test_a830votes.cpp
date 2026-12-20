@@ -648,6 +648,8 @@ static void testPianoFullOpp()
                            0x00e00b0a,0x01000c0b,0x01400d0c,0x01a00e0d,0x01c00f0e};
     const uint32_t dep[15]={0xffffffff,0xffffc2ff,0xffffc2ff,0xffffc2ff,0xffffc2ff,0xffffc2ff,0xffffc3ff,0xffffc3ff,0xffffc4ff,
                             0xffffc4ff,0xffffc5ff,0xffffc5ff,0xffffc6ff,0xffffc8ff,0xffffc9ff};
+    /* stock-05-live.dts:11010-11151, rounded onto PianoMx by the rule in a6xx_gmu.c:1862-1872. */
+    const uint16_t mx[15]={0,64,64,64,64,64,128,128,192,192,256,256,320,416,448};
     const uint8_t bus[15]={0,2,2,3,4,4,4,6,6,8,10,10,11,11,11};
     for(unsigned g=0;g<15;++g) {
         CHECK(t.gx[g].khz==mhz[g]*1000 && t.gx[g].vote==gx[g] && t.gx[g].dep==dep[g]);
@@ -655,6 +657,18 @@ static void testPianoFullOpp()
     }
     /* the 15 GX entries are in the M1 message as KGSL lays them out: hdr, version, type, entry {count, stride}, then {vote, dep, khz} */
     for(unsigned g=0;g<15;++g)CHECK(t.perf[5+3*g]==gx[g] && t.perf[6+3*g]==dep[g] && t.perf[7+3*g]==mhz[g]*1000);
+    CHECK(A830Votes::build(res,board,levels,A830VotesFullTable|A830VotesLinuxDependency,&t)==kIOReturnSuccess);
+    CHECK(t.perf[3]==15 && t.perf[4]==3 && t.perf[6]==0xffffffff);
+    for(unsigned g=1;g<15;++g) {
+        const uint32_t word=t.perf[6+3*g];
+        const unsigned mxIndex=(word>>8)&0x3f;
+        CHECK((word&0xffffc0ff)==0x0fffc0ff && mxIndex<res.mx.count && res.mx.vlvl[mxIndex]==mx[g]);
+        CHECK(t.perf[5+3*g]==gx[g] && t.perf[7+3*g]==mhz[g]*1000);
+    }
+    /* stock-05-live.dts:33056 and the separate CX entry in a6xx_hfi.c:313-325. */
+    CHECK(t.perf[50]==3 && t.perf[51]==2 && t.perf[52]==0 && t.perf[53]==0);
+    CHECK(t.perf[54]==0x00400204 && t.perf[55]==500000);
+    CHECK(t.perf[56]==0x00800307 && t.perf[57]==650000);
     CHECK(t.acd_levels==11 && t.acd_mask==0x7FF0);
     CHECK(A830Votes::levelAtOrBelow(t,1100)==14 && A830Votes::levelAtOrBelow(t,1050)==13 && A830Votes::levelAtOrBelow(t,734)==9);
     adreno830_profile_value=A830ProfileDesign;

@@ -146,6 +146,12 @@ requests GX `50, 52, 56, 60, 64, 80, 128, 144, 192, 224, 256, 320, 416, 448`. Th
 corners are `64, 64, 64, 64, 64, 128, 128, 192, 192, 256, 256, 320, 416, 448`. The independently chosen GMU
 CX corner is 64 or 128 with the GMU on. At 1100 MHz the MX dependency selects the exact 448 entry.
 
+On macOS, S1 provides the bring-up votes. S10 lowers the APPS votes to the shared NOM_L1 floor after the GMU accepts
+its tables and initial performance vote. A failed write attempts to restore the S1 vote and logs `shared rail floor
+handoff failed`. The runtime DDR follow switch governs bandwidth. At 1050 and 1100 MHz the host CX/MX votes normally
+read 320/320, while the GPU RSC supplies the MX dependency of 416/448. The CDSP proxy can independently raise host CX.
+The existing suspend path saves the active pair and restores it before client wake.
+
 `machdep.piano_gpu_idle_votes_state` reports the acknowledged host software vote. It does not measure the aggregate
 corner after RPMh combines APPS, GPU RSC, and other voter requests. The stock regulator and devfreq captures do not
 provide synchronized aggregate CX/MX corner readings at 1050 or 1100 MHz.

@@ -246,6 +246,8 @@ int Sm8750RpmhResourcesParse(const Sm8750CmdDb *,Sm8750RpmhResources *out)
     *out={};
     if(hit("Sm8750RpmhResourcesParse")) {out->failed=Sm8750RpmhResAcv;return Sm8750RpmhNotFound;}
     out->gfx.present=out->mx.present=out->cx.present=1;out->gfx.count=16;out->mx.count=out->cx.count=15;
+    const uint16_t vlvls[15]={0,0x10,0x30,0x40,0x80,0xc0,0x100,0x140,0x150,0x180,0x1a0,0x1c0,0x1d0,0x1e0,0x1f0};
+    for(unsigned i=0;i<15;++i)out->mx.vlvl[i]=out->cx.vlvl[i]=vlvls[i];
     out->sh0.present=out->mc0.present=out->acv.present=out->cn0.present=1;
     return Sm8750RpmhOk;
 }
@@ -286,6 +288,7 @@ int Sm8750RpmhHostRails(Sm8750RpmhHost *host,int highest)
     if(ioScript.rails)ioScript.rails(host->drv2);
     if(hit("Sm8750RpmhHostRails"))return Sm8750RpmhTimeout;
     host->held|=Sm8750RpmhHeldRails;host->last.tcs=0;host->last.status=1;host->last.command[0]=host->last.command[1]=0x10100;
+    host->mx_hlvl=host->cx_hlvl=highest?14:3;
     counts[highest?"rails-top":"rails-lowsvs"]++;
     return Sm8750RpmhOk;
 }
@@ -313,11 +316,15 @@ uint32_t Sm8750RpmhAmcBcm(const Sm8750RpmhIo *,Sm8750RpmhCmd *,uint32_t,Sm8750Rp
     return 0;
 }
 int Sm8750CmdDbAt(const Sm8750CmdDb *,uint32_t,Sm8750CmdDbAddr *) {return Sm8750RpmhNotFound;}
-int Sm8750RpmhHostRailsIdle(Sm8750RpmhHost *host,uint32_t vlvl)   /* UniXNU-piano (A830Idle.h): piano-gpu-idle=2 only */
+int Sm8750RpmhHostRailsIdle(Sm8750RpmhHost *host,uint32_t vlvl)
 {
+    if(checkHostVotesLock)CHECK(hostVotesLocked);
     if(hit("Sm8750RpmhHostRailsIdle"))return Sm8750RpmhTimeout;
-    if(vlvl)counts["rails-idle"]++;
-    (void)host;
+    if(vlvl) {
+        counts["rails-idle"]++;
+        while(host->mx_hlvl && host->res->mx.vlvl[host->mx_hlvl-1]>=vlvl)--host->mx_hlvl;
+        while(host->cx_hlvl && host->res->cx.vlvl[host->cx_hlvl-1]>=vlvl)--host->cx_hlvl;
+    }
     return Sm8750RpmhOk;
 }
 int Sm8750RpmhHostCxProxy(Sm8750RpmhHost *,int) {return Sm8750RpmhOk;}
@@ -2812,8 +2819,7 @@ int main()
 #ifdef ADRENO830_MACOS
     /* ---- UniXNU-piano: piano-gpu-idle (A830Idle.h) through the board hook: 0 as before; 1 the 250 ms idle window,
      * no touch pre-wake; 2 also P1's full slumber after idle-ms (unless pagani-gpu-slumber chose) and the idle votes on the DCVS
-     * thread: down after the quiet time (DDR to the display's floor, the rails to NOM_L1), held while quiet, up at the next submission
-     * (rails, then the DDR floor S5 left), a line for each; a failed vote puts back what went down and ends them for the boot. --- */
+     * thread: down after the quiet time (DDR to the display's floor), up at the next submission to the DDR floor S5 left, a line for each; a failed vote puts back what went down and ends them for the boot. --- */
     unsigned idleCases=0;
     {
         struct Mode {uint8_t mode;bool slumber,knob;uint8_t want;bool tick;};
@@ -2829,10 +2835,24 @@ int main()
                   (m.want==A830SlumberOff || powerConfig.idleMs==1000));
             CHECK(lastDcvs.wakeBoostKhz==525000u && lastDcvs.sustainKhz==0 &&
                   (lastDcvsOps.idleTick!=nullptr)==m.tick);
+            A830IdleVotesState state{};
+            adreno830_idle_votes_state(&state);
+            CHECK(state.cxVlvl==0x140 && state.mxVlvl==0x140 && called("rails-top")==1 && called("rails-idle")==1);
+            CHECK(position("A830Hfi::start")<position("Sm8750RpmhHostRailsIdle") &&
+                  position("Sm8750RpmhHostRailsIdle")<position("A830Dcvs::start"));
             ++idleCases;
         }
-        /* Mode 2 by default: the boot DDR vote (level 11) falls to the display's floor at S10, after S5's, before the DCVS starts;
-         * the idle votes then move the rails alone. */
+        /* A failed handoff restores S1's rail vote and reports the transport error even with the DDR follow off. */
+        testIdle=A830IdleConfig{};
+        idleEvents.clear();
+        faults["Sm8750RpmhHostRailsIdle"]={kIOReturnTimeout,0,0,0};
+        b=board13t();
+        CHECK(run(&b)==kIOReturnSuccess && called("rails-top")==2);
+        CHECK(idleEvents.size()==1 && idleEvents[0].kind==A830IdleEventRailFloorFailed &&
+              idleEvents[0].result==Sm8750RpmhTimeout && idleEvents[0].cxVlvl==0x1f0);
+        faults.erase("Sm8750RpmhHostRailsIdle");
+        ++idleCases;
+        /* Mode 2 by default: the boot DDR vote (level 11) falls to the display's floor at S10, after S5's, before the DCVS starts. */
         testIdle=A830IdleConfig{};testIdle.mode=2;
         idleEvents.clear();
         b=board13t();
@@ -2843,10 +2863,9 @@ int main()
         const uint64_t s=5000000000ull,ms=1000000ull;
         ddrVotes.clear();idleEvents.clear();
         unsigned top=called("rails-top");
-        CHECK(tick(nullptr,s+1000*ms,true,s)==0 && ddrVotes.empty() && called("rails-idle")==1 && trace.back()=="Sm8750RpmhHostRailsIdle");
+        CHECK(tick(nullptr,s+1000*ms,true,s)==0 && ddrVotes.empty() && called("rails-idle")==2 && trace.back()=="Sm8750RpmhHostRailsIdle");
         CHECK(idleEvents.size()==1 && idleEvents[0].kind==A830IdleEventDown && idleEvents[0].ddrLevel==5);
-        CHECK(tick(nullptr,s+2001*ms,true,s+2000*ms)==0 && ddrVotes.empty() && called("rails-top")==top+1 &&
-              trace.back()=="Sm8750RpmhHostRails");
+        CHECK(tick(nullptr,s+2001*ms,true,s+2000*ms)==0 && ddrVotes.empty() && called("rails-top")==top);
         CHECK(idleEvents.size()==2 && idleEvents[1].kind==A830IdleEventUp && idleEvents[1].ddrLevel==5);
         ++idleCases;
         /* A failed floor vote: the boot vote stays, the line says so, the idle votes carry the DDR. */
@@ -2864,16 +2883,16 @@ int main()
         tick=lastDcvsOps.idleTick;
         ddrVotes.clear();idleEvents.clear();
         top=called("rails-top");
-        CHECK(tick(nullptr,s+500*ms,true,s)==s+1000*ms && ddrVotes.empty() && !called("rails-idle"));
+        CHECK(tick(nullptr,s+500*ms,true,s)==s+1000*ms && ddrVotes.empty() && called("rails-idle")==1);
         CHECK(tick(nullptr,s+1000*ms,false,s)==0 && ddrVotes.empty());      /* work in flight */
-        CHECK(tick(nullptr,s+1000*ms,true,s)==0 && ddrVotes==std::vector<uint32_t>({6671875}) && called("rails-idle")==1);
+        CHECK(tick(nullptr,s+1000*ms,true,s)==0 && ddrVotes==std::vector<uint32_t>({6671875}) && called("rails-idle")==2);
         CHECK(trace.size()>=2 && trace[trace.size()-2]=="Sm8750RpmhHostDdr" && trace.back()=="Sm8750RpmhHostRailsIdle");
         CHECK(idleEvents.size()==1 && idleEvents[0].kind==A830IdleEventDown && idleEvents[0].ms==1000 && idleEvents[0].count==1 &&
               idleEvents[0].ddrLevel==5 && idleEvents[0].ddrKbps==6671875);
         CHECK(tick(nullptr,s+9000*ms,true,s)==0 && ddrVotes.size()==1 && called("rails-top")==top);
         CHECK(tick(nullptr,s+9001*ms,true,s+9000*ms)==0 && ddrVotes.size()==2 && ddrVotes[1]==18597656 &&
-              called("rails-top")==top+1);
-        CHECK(trace[trace.size()-2]=="Sm8750RpmhHostRails" && trace.back()=="Sm8750RpmhHostDdr");   /* rails first */
+              called("rails-top")==top);
+        CHECK(trace.back()=="Sm8750RpmhHostDdr");
         CHECK(idleEvents.size()==2 && idleEvents[1].kind==A830IdleEventUp && idleEvents[1].ms==8001 && idleEvents[1].ddrLevel==11);
         /* A minute after the first look: the summary (one down, one up, 8 s down of 60 s: 133 permille). */
         CHECK(tick(nullptr,s+60600*ms,false,s+9000*ms)==0 && idleEvents.size()==3 && idleEvents[2].kind==A830IdleEventSummary &&
@@ -2887,7 +2906,7 @@ int main()
         ++idleCases;
         /* ---- idle-power (2026-11-29): mode 1's run-time switch (adreno830_idle_votes_set, machdep.piano_gpu_idle_votes). The daily
          * line: mode 1, piano-gpu-ddr-floor=11. Off: the tick touches nothing, however long the quiet. Rails only, DDR only, both;
-         * a submission brings them back (rails first); off under votes that are down brings them back at the next look; a change of
+         * a submission restores DDR; off under votes that are down brings them back at the next look; a change of
          * the mask goes up and down again; the state for the status line; mode 2 and a mask above 3 refuse the switch. --- */
         testIdle=A830IdleConfig{};testIdle.mode=1;
         b=board13t();b.knobs.ddr_floor=11;b.flags|=1u<<Adreno830KnobDdrFloor;
@@ -2900,42 +2919,41 @@ int main()
         adreno830_idle_votes_state(&st);
         CHECK(st.mode==1 && st.mask==0 && !st.down && !st.downs && st.ddrKbps==18597656);
         CHECK(tick(nullptr,s+500*ms,true,s)==0 && tick(nullptr,s+60000*ms,true,s)==0 && tick(nullptr,s+700000*ms,true,s)==0);
-        CHECK(ddrVotes.empty() && !called("rails-idle") && called("rails-top")==top && idleEvents.empty());   /* off: as before */
+        CHECK(ddrVotes.empty() && called("rails-idle")==1 && called("rails-top")==top && idleEvents.empty());   /* off: as before */
         CHECK(adreno830_idle_votes_set(4)==-1 && adreno830_idle_votes_set(A830IdleVotesRails)==0);
         const uint64_t u=s+800000*ms;   /* the last submission from here on */
-        CHECK(tick(nullptr,u+200*ms,true,u)==u+1000*ms && !called("rails-idle"));            /* not quiet long enough yet */
-        CHECK(tick(nullptr,u+1000*ms,false,u)==0 && !called("rails-idle"));                  /* work in flight */
-        CHECK(tick(nullptr,u+1000*ms,true,u)==0 && called("rails-idle")==1 && ddrVotes.empty());   /* rails only: the DDR stays */
+        CHECK(tick(nullptr,u+200*ms,true,u)==u+1000*ms && called("rails-idle")==1);            /* not quiet long enough yet */
+        CHECK(tick(nullptr,u+1000*ms,false,u)==0 && called("rails-idle")==1);                  /* work in flight */
+        CHECK(tick(nullptr,u+1000*ms,true,u)==0 && called("rails-idle")==2 && ddrVotes.empty());   /* rails only: the DDR stays */
         CHECK(idleEvents.size()==1 && idleEvents[0].kind==A830IdleEventDown && idleEvents[0].ddrLevel==11);
         adreno830_idle_votes_state(&st);
         CHECK(st.mask==1 && st.applied==1 && st.down==1 && st.downs==1 && st.ups==0 && !st.blocked);
-        CHECK(tick(nullptr,u+3000*ms,true,u)==0 && called("rails-idle")==1 && called("rails-top")==top);   /* held */
+        CHECK(tick(nullptr,u+3000*ms,true,u)==0 && called("rails-idle")==2 && called("rails-top")==top);   /* held */
         adreno830_idle_votes_state(&st);
         CHECK(st.downMs==2000);
-        CHECK(tick(nullptr,u+3001*ms,true,u+3000*ms)==0 && called("rails-top")==top+1 && ddrVotes.empty());   /* a submission */
+        CHECK(tick(nullptr,u+3001*ms,true,u+3000*ms)==0 && called("rails-top")==top && ddrVotes.empty());   /* a submission */
         CHECK(idleEvents.size()==2 && idleEvents[1].kind==A830IdleEventUp);
         adreno830_idle_votes_state(&st);
         CHECK(!st.down && st.applied==0 && st.ups==1 && st.downMs==2001);
-        /* Both bits: the DDR to the display's floor first, then the rails; the mask changed to DDR only while down: up (rails,
-         * then DDR), a look 1 ms later, down again with the DDR alone. */
+        /* Both bits: a mask change while down restores DDR, then drops it again under the new mask. */
         const uint64_t w=u+3000*ms;
         CHECK(adreno830_idle_votes_set(A830IdleVotesAll)==0);
-        CHECK(tick(nullptr,w+1000*ms,true,w)==0 && ddrVotes==std::vector<uint32_t>({6671875}) && called("rails-idle")==2);
+        CHECK(tick(nullptr,w+1000*ms,true,w)==0 && ddrVotes==std::vector<uint32_t>({6671875}) && called("rails-idle")==3);
         CHECK(trace[trace.size()-2]=="Sm8750RpmhHostDdr" && trace.back()=="Sm8750RpmhHostRailsIdle");
         CHECK(adreno830_idle_votes_set(A830IdleVotesDdr)==0);
-        CHECK(tick(nullptr,w+2000*ms,true,w)==w+2001*ms && called("rails-top")==top+2 && ddrVotes.size()==2 && ddrVotes[1]==18597656);
-        CHECK(trace[trace.size()-2]=="Sm8750RpmhHostRails" && trace.back()=="Sm8750RpmhHostDdr");
-        CHECK(tick(nullptr,w+2001*ms,true,w)==0 && ddrVotes.size()==3 && ddrVotes[2]==6671875 && called("rails-idle")==2);
+        CHECK(tick(nullptr,w+2000*ms,true,w)==w+2001*ms && called("rails-top")==top && ddrVotes.size()==2 && ddrVotes[1]==18597656);
+        CHECK(trace.back()=="Sm8750RpmhHostDdr");
+        CHECK(tick(nullptr,w+2001*ms,true,w)==0 && ddrVotes.size()==3 && ddrVotes[2]==6671875 && called("rails-idle")==3);
         adreno830_idle_votes_state(&st);
         CHECK(st.mask==2 && st.applied==2 && st.down==1 && st.downs==3 && st.ups==2 && st.ddrKbps==6671875);
         /* Switched off while down: back up at the next look although nothing was submitted, and then nothing more. */
         CHECK(adreno830_idle_votes_set(0)==0);
-        CHECK(tick(nullptr,w+5000*ms,true,w)==0 && ddrVotes.size()==4 && ddrVotes[3]==18597656 && called("rails-top")==top+3);
+        CHECK(tick(nullptr,w+5000*ms,true,w)==0 && ddrVotes.size()==4 && ddrVotes[3]==18597656 && called("rails-top")==top);
         adreno830_idle_votes_state(&st);
         CHECK(st.mask==0 && !st.down && st.ups==3 && st.ddrKbps==18597656);
         const size_t events=idleEvents.size();
         CHECK(tick(nullptr,w+9000*ms,true,w)==0 && tick(nullptr,w+900000*ms,true,w)==0 && ddrVotes.size()==4 &&
-              called("rails-idle")==2 && idleEvents.size()==events);
+              called("rails-idle")==3 && idleEvents.size()==events);
         /* A failed vote under the switch: put back, blocked for the boot (the switch stays readable). */
         CHECK(adreno830_idle_votes_set(A830IdleVotesAll)==0);
         faults["Sm8750RpmhHostRailsIdle"]={kIOReturnTimeout,0,0,0};
@@ -2962,14 +2980,7 @@ int main()
         adreno830_idle_votes_state(&st);
         CHECK(st.mode==0 && st.mask==0);
         ++idleCases;
-        /* ---- gpu-votes-follow (2026-11-29): mode 1's followed host votes (adreno830_votes_follow_set, machdep.piano_gpu_votes_follow).
-         * The daily line (mode 1, piano-gpu-ddr-floor=11), the 11 common levels (607 MHz = GMU level 7: bus-min 4; 734 = 9: bus-min 6;
-         * 832 = 10: GX 0xe0, bus-min 7; 900 = 11: GX 0x100, bus-min 7). Off: nothing, whatever the level. On: the need at once (DDR
-         * first when it falls, the rails last);
-         * DDR follows current need and rails keep a 250 ms hold; asleep = the display's floor; the rails to the top for a GX
-         * above the idle rails (here piano-gpu-idle-rails=0xe0, so 900 MHz needs it) before the DDR goes up; the CPU step; the idle
-         * votes take nothing down while it is on and their Up goes to the need; a failed vote: the top, blocked, one line; off: the
-         * top at the next look; the switch's values; at boot. --- */
+        /* Mode 1's DDR follow through OPP changes, CPU ICC, idle vote ownership, errors and the runtime switch. */
         unsigned followCases=0;
         {
             testIdle=A830IdleConfig{};testIdle.mode=1;
@@ -2989,11 +3000,11 @@ int main()
             adreno830_idle_votes_state(&fs);
             CHECK(fs.follow==0 && fs.followVotes==0 && fs.ddrKbps==18597656);
             CHECK(adreno830_votes_follow_set(2)==-1 && adreno830_votes_follow_set(1)==0);
-            /* on, 607 MHz busy (the AC floor): DDR to the display's floor (level 5) then the rails to NOM_L1, at once */
+            /* On, at 607 MHz: DDR goes to the display floor immediately. */
             uint64_t t=f0+6000*ms;
             note(nullptr,7);
-            CHECK(ftick(nullptr,t,false,t)==0 && ddrVotes==std::vector<uint32_t>({6671875}) && called("rails-idle")==idle0+1);
-            CHECK(trace[trace.size()-2]=="Sm8750RpmhHostDdr" && trace.back()=="Sm8750RpmhHostRailsIdle");
+            CHECK(ftick(nullptr,t,false,t)==0 && ddrVotes==std::vector<uint32_t>({6671875}) && called("rails-idle")==idle0);
+            CHECK(trace.back()=="Sm8750RpmhHostDdr");
             CHECK(idleEvents.size()==1 && idleEvents[0].kind==A830IdleEventFollow && idleEvents[0].us==7 &&
                   idleEvents[0].result==A830FollowDisplay && idleEvents[0].ddrLevel==5);
             adreno830_idle_votes_state(&fs);
@@ -3003,7 +3014,7 @@ int main()
             CHECK(ftick(nullptr,t+10*ms,false,t)==0 && ddrVotes.size()==1);
             /* 832 MHz (the Aerial's level, bus-min 7): up at once to 10.7 GB/s, the rails stay NOM_L1 */
             note(nullptr,10);
-            CHECK(ftick(nullptr,t+20*ms,false,t+20*ms)==0 && ddrVotes.size()==2 && ddrVotes[1]==10687500 && called("rails-idle")==idle0+1);
+            CHECK(ftick(nullptr,t+20*ms,false,t+20*ms)==0 && ddrVotes.size()==2 && ddrVotes[1]==10687500 && called("rails-idle")==idle0);
             adreno830_idle_votes_state(&fs);
             CHECK(fs.followLevel==10 && fs.followDdrLevel==7 && fs.followReason==A830FollowGpu && !fs.followRailsTop);
             /* The first look after each acknowledged drop releases the previous GPU bandwidth vote. */
@@ -3012,19 +3023,19 @@ int main()
             note(nullptr,1);
             CHECK(ftick(nullptr,t+31*ms,true,t+30*ms)==0 && ddrVotes.size()==4 && ddrVotes.back()==6671875);
             note(nullptr,0);
-            CHECK(ftick(nullptr,t+32*ms,true,t+30*ms)==0 && ddrVotes.size()==4 && called("rails-idle")==idle0+1);
+            CHECK(ftick(nullptr,t+32*ms,true,t+30*ms)==0 && ddrVotes.size()==4 && called("rails-idle")==idle0);
             adreno830_idle_votes_state(&fs);
             CHECK(fs.followLevel==0 && fs.followDdrLevel==5 && fs.followReason==A830FollowDisplay && fs.followVotes==4 &&
                   fs.followDdrDrops==3);
             /* the idle votes (mask 3) while it is on: nothing goes down however long the quiet; state applied 0 */
             CHECK(adreno830_idle_votes_set(A830IdleVotesAll)==0);
-            CHECK(ftick(nullptr,t+60000*ms,true,t+30*ms)==0 && ddrVotes.size()==4 && called("rails-idle")==idle0+1);
+            CHECK(ftick(nullptr,t+60000*ms,true,t+30*ms)==0 && ddrVotes.size()==4 && called("rails-idle")==idle0);
             adreno830_idle_votes_state(&fs);
             CHECK(fs.mask==3 && fs.applied==0 && !fs.down && fs.downs==0);
-            /* off: back to the top at the next look (rails first, then DDR), one line; then the idle votes again */
+            /* Off: restore the DDR baseline, then process the idle votes. */
             CHECK(adreno830_votes_follow_set(0)==0);
             const unsigned topOff=called("rails-top");
-            CHECK(ftick(nullptr,t+61000*ms,true,t+30*ms)==0 && called("rails-top")==topOff+1 && ddrVotes.size()==6 &&
+            CHECK(ftick(nullptr,t+61000*ms,true,t+30*ms)==0 && called("rails-top")==topOff && ddrVotes.size()==6 &&
                   ddrVotes[4]==18597656);
             CHECK(idleEvents.back().kind==A830IdleEventDown);   /* the idle votes (quiet a minute) went down in the same look */
             CHECK(idleEvents[idleEvents.size()-2].kind==A830IdleEventFollow && idleEvents[idleEvents.size()-2].result==A830FollowOff);
@@ -3040,52 +3051,42 @@ int main()
             CHECK(!fs.down && fs.ups==1 && fs.ddrKbps==10687500 && fs.followDdrLevel==7);
             CHECK(adreno830_idle_votes_set(0)==0);
             ++followCases;
-            /* the rails to the top for a GX corner above the idle rails: piano-gpu-idle-rails=0xe0, 900 MHz (GX 0x100) */
-            testIdle=A830IdleConfig{};testIdle.mode=1;testIdle.railVlvl=0xe0;testIdle.follow=1;testIdle.followCpuMhz=0;
-            b=board13t();b.knobs.ddr_floor=11;b.flags|=1u<<Adreno830KnobDdrFloor;
+            /* Full stock bin: the APPS rail votes stay at the shared floor across every GPU level and back to off. */
+            testIdle=A830IdleConfig{};testIdle.mode=1;testIdle.follow=1;testIdle.followCpuMhz=0;
+            Adreno830Level full[14];
+            b=androidCurveBoard(full);
+            full[11].vlvl=0x140;full[12].vlvl=0x1a0;full[13].vlvl=0x1c0;
+            full[11].bus_min=full[12].bus_min=full[13].bus_min=11;
+            const uint32_t oldBin=speedBin;speedBin=0xe8;
             CHECK(run(&b)==kIOReturnSuccess);
+            speedBin=oldBin;
             ftick=lastDcvsOps.idleTick;note=lastDcvsOps.noteLevel;
-            adreno830_idle_votes_state(&fs);
-            CHECK(fs.follow==1 && fs.followCpuMhz==0);   /* piano-gpu-votes-follow=1 at boot */
             ddrVotes.clear();idleEvents.clear();
-            const unsigned top1=called("rails-top"),idle1=called("rails-idle");
-            note(nullptr,10);
-            CHECK(ftick(nullptr,t,false,t)==0 && called("rails-idle")==idle1+1 && ddrVotes==std::vector<uint32_t>({10687500}));
-            /* The 900 MHz OPP needs the higher rail and the current bus-min (7). Its old top DDR tail is gone. */
-            note(nullptr,11);
-            CHECK(ftick(nullptr,t+8*ms,false,t+8*ms)==0 && called("rails-top")==top1+1 && ddrVotes.size()==1);
-            adreno830_idle_votes_state(&fs);
-            CHECK(fs.followRailsTop==1 && fs.followDdrLevel==7 && fs.followReason==A830FollowGpu);
-            /* Independent CPU fallback can still hold the top until its own demand drops. */
-            CHECK(adreno830_votes_follow_cpu_set(1000)==0);
-            testCpuMhz=1800;
-            CHECK(ftick(nullptr,t+9*ms,false,t+8*ms)==t+209*ms && ddrVotes.size()==2 && ddrVotes.back()==18597656);
-            note(nullptr,10);
-            CHECK(ftick(nullptr,t+10*ms,false,t+10*ms)==t+209*ms && ddrVotes.size()==2);
-            adreno830_idle_votes_state(&fs);
-            CHECK(fs.followReason==A830FollowCpuTop && fs.followDdrLevel==11);
-            CHECK(adreno830_votes_follow_cpu_set(0)==0);
-            testCpuMhz=0;
-            CHECK(ftick(nullptr,t+11*ms,false,t+10*ms)==t+260*ms && ddrVotes.size()==3 && ddrVotes.back()==10687500);
-            CHECK(ftick(nullptr,t+260*ms,false,t+10*ms)==0 && called("rails-idle")==idle1+2);
-            adreno830_idle_votes_state(&fs);
-            CHECK(fs.followDdrDrops==2 && fs.followDdrLevel==7 && fs.followReason==A830FollowGpu && !fs.followRailsTop);
-            /* a failed vote: the top (rails, DDR), blocked for the boot, one line; nothing more (no look named for the burst) */
-            faults["Sm8750RpmhHostRails"]={kIOReturnTimeout,0,0,0};
-            note(nullptr,11);
+            CHECK(called("rails-top")==1 && called("rails-idle")==1);
+            for(uint8_t level : {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,12,0}) {
+                note(nullptr,level);
+                t+=10*ms;
+                CHECK(ftick(nullptr,t,false,t)==0);
+                adreno830_idle_votes_state(&fs);
+                CHECK(fs.follow==1 && fs.followLevel==level && !fs.followRailsTop && fs.cxVlvl==0x140 && fs.mxVlvl==0x140);
+                CHECK(called("rails-top")==1 && called("rails-idle")==1);
+            }
+            /* A failed DDR vote restores the DDR baseline while keeping the same rail votes. */
+            ddrFailKbps=8171875;
+            note(nullptr,9);
             CHECK(ftick(nullptr,t+700*ms,false,t+700*ms)==0);
-            faults.erase("Sm8750RpmhHostRails");
+            ddrFailKbps=0;
             CHECK(idleEvents.back().kind==A830IdleEventFollowFailed && idleEvents.back().result==Sm8750RpmhTimeout);
-            CHECK(ddrVotes.back()==18597656);   /* the DDR back to the boot's although the rails failed */
+            CHECK(ddrVotes.back()==18597656);
             adreno830_idle_votes_state(&fs);
             CHECK(fs.followBlocked==1 && fs.followFailures==1 && fs.followReason==A830FollowFailed && fs.ddrKbps==18597656);
-            const size_t afterFail=ddrVotes.size();const unsigned railsAfter=called("rails-idle")+called("rails-top");
+            CHECK(fs.cxVlvl==0x140 && fs.mxVlvl==0x140 && called("rails-top")==1 && called("rails-idle")==1);
+            const size_t afterFail=ddrVotes.size();
             note(nullptr,1);
-            CHECK(ftick(nullptr,t+1300*ms,true,t+700*ms)==0 && ftick(nullptr,t+9000*ms,true,t+700*ms)==0 && ddrVotes.size()==afterFail &&
-                  called("rails-idle")+called("rails-top")==railsAfter);
+            CHECK(ftick(nullptr,t+1300*ms,true,t+700*ms)==0 && ddrVotes.size()==afterFail);
             ++followCases;
             /* the CPU step (piano-gpu-votes-follow-cpu=2400): any cluster at 2400 MHz lifts an idle GPU's DDR to level 8, at 3200 to the
-             * top; asked at most every 200 ms (the look it names); below the threshold back to the floor after the hold */
+             * top; asked at most every 200 ms (the look it names); below the threshold back to the floor */
             testIdle=A830IdleConfig{};testIdle.mode=1;testIdle.follow=1;
             b=board13t();b.knobs.ddr_floor=11;b.flags|=1u<<Adreno830KnobDdrFloor;
             CHECK(run(&b)==kIOReturnSuccess);
@@ -3126,11 +3127,8 @@ int main()
             b=board13t();
             CHECK(run(&b)==kIOReturnSuccess && adreno830_votes_follow_set(0)==-2 && lastDcvsOps.noteLevel==nullptr);
             ++followCases;
-            std::printf("PASS: piano-gpu-votes-follow (UniXNU-piano): %u orchestrator cases (off = as before; on: the need at once, DDR "
-                        "before the rails going down, the rails before the DDR going up, current DDR need and the 250 ms rail hold, asleep = "
-                        "the display's floor, the rails at the top only above the idle rails, the CPU step and its poll, the idle votes "
-                        "standing aside and their Up to the need, a failed vote back to the top and final, off = the top, boot args, "
-                        "modes 0 and 2 refuse)\n",followCases);
+            std::printf("PASS: piano-gpu-votes-follow: %u orchestrator cases, all 14 stock OPPs with a constant shared rail floor, "
+                        "DDR floor and GPU demand, both CPU ICC paths, idle vote ownership and DDR failure restore\n",followCases);
         }
         /* ---- gpu-slumber (2026-11-29): mode 1's CX-keeping slumber switch (adreno830_idle_p1_set, machdep.piano_gpu_idle_p1). The boot's
          * P1 stays Off (S10's rule and the power config are untouched); the switch takes 0 / 1 (= piano-gpu-idle-ms) / 100..60000 and
@@ -3155,7 +3153,7 @@ int main()
         ddrVotes.clear();idleEvents.clear();
         top=called("rails-top");
         CHECK(tick(nullptr,s+5000*ms,true,s)==0 && tick(nullptr,s+600000*ms,true,s)==0);
-        CHECK(ddrVotes.empty() && !called("rails-idle") && called("rails-top")==top && idleEvents.empty());   /* no votes moved */
+        CHECK(ddrVotes.empty() && called("rails-idle")==1 && called("rails-top")==top && idleEvents.empty());   /* no votes moved */
         CHECK(adreno830_idle_p1_set(0)==0);
         adreno830_idle_p1_state(&p1);
         CHECK(p1.ms==0);
@@ -3265,7 +3263,7 @@ int main()
         CHECK(lastDcvsOps.idleTick && lastDcvsOps.hostDdr);
         idleEvents.clear();
         CHECK(lastDcvsOps.idleTick(nullptr,90000000000ull,true,1000000000ull)==0 && idleEvents.empty() && ddrVotes.empty() &&
-              !called("rails-idle"));
+              called("rails-idle")==1);
         CHECK(lastDcvsOps.hostDdr(nullptr,10687500)==kIOReturnNotReady && ddrVotes.empty());
         ++suspendCases;
         /* PreSleep while the panel scans: DDR to level 5, then the rails at NOM_L1 (hlvl 7); the report says what changed. */
@@ -3359,9 +3357,8 @@ int main()
                 "back before kOn (cx.lvl first, a rail saved at 0 or not held left out); PostResume's rails then DDR as found, once; "
                 "a failed vote undone; kOn's resume with and without the wake; a pending recovery waited out and refused)\n",suspendCases);
     std::printf("PASS: piano-gpu-idle (UniXNU-piano): %u full runs (modes 0, 1, 2 with and without its slumber, pagani-gpu-slumber's "
-                "choice kept; mode 2 drops the boot DDR vote to the display's floor at S10, a failed drop keeps it, a chosen "
-                "pagani-gpu-ddr-floor is kept) and the idle votes through the DCVS hook (down after 1 s quiet to DDR level 5 and "
-                "NOM_L1 rails, held, up at the next submission rails first, the minute's summary, a failed vote undone and final)\n",
+                "choice kept; S10 shared rail floor, failed handoff restore, mode 2 DDR floor and failed drop) and the idle votes "
+                "through the DCVS hook (DDR down after 1 s quiet, restored on submission, summary and failed vote restore)\n",
                 idleCases);
 #endif
     parkRequested=true;

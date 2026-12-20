@@ -19,14 +19,11 @@
  *   2: 1, and the boot bandwidth vote goes once the GMU votes the GPU's own (Linux on this GPU drops its boot vote the same way; a
  *      kept one holds the DDR at its top speed): at S10 the host DDR vote falls to the display's floor for the rest of the boot
  *      (unless pagani-gpu-ddr-floor chose a floor), the GMU adding what each GPU level needs (its bus table) while the GPU runs.
- *      And after idleMs (1000 ms) with nothing submitted, nothing in flight and no holder: the idle votes, the host DDR vote at the
- *      display's floor (when a chosen floor is above it) and the host CX/MX votes at railVlvl (NOM_L1; never raised by this), held
- *      until the next submission, and with slumber (piano-gpu-idle-slumber=1) the GPU's full slumber (A830PowerState P1, CX
- *      collapsed, the GMU's own votes dropped through its RSC's sleep) after the same idleMs.
- *      The GPU needs none of the host votes for its own work: the GMU votes its GX, CX and DDR through the GPU's RSC, so the host
- *      votes go back up (rails first, then DDR) on the DCVS thread right after the first submission and the GPU's work does not wait
- *      for them; a wake from slumber starts at the host's idle rails, which are above every CX level the GMU's own table asks (its
- *      500/650 MHz at LOW_SVS/SVS).
+ *      And after idleMs (1000 ms) with nothing submitted, nothing in flight and no holder: the host DDR vote at the display's floor
+ *      (when a chosen floor is above it), held until the next submission, and with slumber (piano-gpu-idle-slumber=1) the GPU's full
+ *      slumber (A830PowerState P1, CX collapsed, the GMU's own votes dropped through its RSC's sleep) after the same idleMs.
+ *      The GMU votes GX and its MX dependency, its own CX, and DDR through the GPU's RSC. In every mode S10 lowers the host rails
+ *      to the shared client floor after the GMU has started. The host DDR vote can go back up on the DCVS thread after a submission.
  *      The DDR floor: what the panel's scanout reads from DDR (the GOP framebuffer, width x height x 4 bytes at 120 Hz: 3.28 GB/s at
  *      3200x2136) twice over (the fetch is bursty, and the CPU copies frames into it), at the lowest bus level that holds it: level 5,
  *      6.67 GB/s, on piano. Linux on this tablet (the Ubuntu port's DT, read as facts) votes the boot framebuffer's display path at
@@ -45,11 +42,11 @@ struct A830IdleConfig {
     bool slumber=true;         /* piano-gpu-idle-slumber: with mode 2, also the full slumber */
     uint32_t idleMs=1000;      /* piano-gpu-idle-ms: quiet this long -> the idle votes (and slumber) */
     uint8_t ddrLevel=5;        /* piano-gpu-idle-ddr: the host DDR bus level while idle (the board computes the default) */
-    uint32_t railVlvl=0x140;   /* piano-gpu-idle-rails: host CX/MX vlvl while idle (0x140 NOM_L1); 0 = keep the rails */
+    uint32_t railVlvl=0x140;   /* piano-gpu-idle-rails: shared host CX/MX floor (0x140 NOM_L1); 0 = keep the bring-up vote */
     bool activeMin=false;      /* piano-gpu-idle-active-min=1: level 1 at active idle on the guarded daily fullopp curve */
     uint8_t liveVotes=0;       /* piano-gpu-idle-votes: mode 1's idle votes at boot (A830IdleVotesRails | A830IdleVotesDdr), 0 none */
     uint32_t liveSlumberMs=0;  /* piano-gpu-idle-p1: mode 1's CX-keeping slumber at boot, the quiet time in ms (0 off; below) */
-    uint8_t follow=0;          /* piano-gpu-votes-follow: mode 1's host votes follow need from the boot (0 off, 1 on; below) */
+    uint8_t follow=0;          /* piano-gpu-votes-follow: mode 1's host DDR follows need from boot (0 off, 1 on; below) */
     uint32_t followCpuMhz=2400;/* piano-gpu-votes-follow-cpu: the CPU step's threshold in MHz (0 no CPU input; below) */
 };
 
@@ -83,8 +80,8 @@ struct A830IdleP1State {
 
 /* UniXNU-piano (idle-power, 2026-11-29): the idle votes as a run-time switch in mode 1, the daily line's mode (its guarded fullopp
  * curve refuses mode 2). What stays as mode 1 has it: no slumber, no S10 drop of the boot DDR vote. What the switch adds, per bit,
- * is mode 2's part (b) alone: after idleMs of quiet the host CX/MX votes at railVlvl (bit 0) and the host DDR vote at the display's
- * floor (bit 1), back at the next submission, rails first. machdep.piano_gpu_idle_votes (root writes) and piano-gpu-idle-votes=N
+ * is mode 2's quiet DDR vote at the display's floor (bit 1), back at the next submission. Bit 0 can reapply the shared floor after
+ * a failed S10 handoff. machdep.piano_gpu_idle_votes (root writes) and piano-gpu-idle-votes=N
  * (default 0: nothing changes, the tick returns at once). A change while the votes are down puts them back first; the next look
  * takes down what the new mask says. Mode 2 is the whole mask from the start and the switch is refused there. */
 enum : uint32_t {A830IdleVotesRails=1u,A830IdleVotesDdr=2u,A830IdleVotesAll=3u};
@@ -104,7 +101,7 @@ struct A830IdleVotesState {
     uint32_t follow,followCpuMhz,followBlocked;
     uint32_t followReason;          /* A830FollowReason of the DDR choice */
     uint32_t followLevel;           /* the GMU level the need came from (0: the GPU asleep or recovering) */
-    uint32_t followDdrLevel,followRailsTop;   /* the need's DDR bus level and whether the rails had to be at the top */
+    uint32_t followDdrLevel,followRailsTop;   /* the need's DDR bus level, and the retired GPU rail request field (zero) */
     uint32_t followCpuSeenMhz;      /* the CPU input at the last look (the highest cluster's MHz; 0 none) */
     uint32_t followVotes,followFailures;      /* host votes the follow sent, failed ones; since the boot */
     uint32_t followCpuIcc,followDdrDrops;  /* CPU ICC owns CPU demand, successful host DDR reductions */
@@ -124,14 +121,9 @@ struct A830IdleVotesState {
  *          followCpuMhz: level A830FollowCpuLevel; at or above followCpuMhz + A830FollowCpuTopMhz: the top), used when CPU ICC
  *          is unavailable. CPU ICC otherwise votes actual CPU demand through the shared APPS voter. Never above the vote S5 left
  *          (the boot level, 11 on the daily line).
- *   CX/MX = railVlvl (NOM_L1, the lit panel's level) while the GPU level's GX vlvl is at or below it; the top of their tables (as S1 set
- *          them) for a GX level above it (1050 MHz and up: 0x1a0..0x1c4), so the host never asks less than the MX the GX corner
- *          depends on, whatever the GMU votes.
- * DDR follows the current need. The rails retain A830FollowHoldMs on a drop. A failed vote puts the
- * rails and DDR back to the top and the follow is off for the boot. While the switch is on it owns the host votes: the idle votes'
- * machine (piano_gpu_idle_votes) takes nothing down (an idle GPU's need already is their level). Off again: back to the top at the next
- * look. machdep.piano_gpu_votes_follow (root, 0|1), machdep.piano_gpu_votes_follow_cpu (root, 0 or 1000..5000 MHz), the fields above. */
-enum : uint32_t {A830FollowHoldMs=250,A830FollowCpuPollMs=200,A830FollowCpuLevel=8,A830FollowCpuTopMhz=800,
+ * A failed vote or switching off restores the DDR baseline. While the switch is on it owns the host DDR vote. machdep.piano_gpu_votes_follow
+ * (root, 0|1), machdep.piano_gpu_votes_follow_cpu (root, 0 or 1000..5000 MHz), the fields above. */
+enum : uint32_t {A830FollowCpuPollMs=200,A830FollowCpuLevel=8,A830FollowCpuTopMhz=800,
                  A830FollowCpuMinMhz=1000,A830FollowCpuMaxMhz=5000};
 enum A830FollowReason : uint8_t {
     A830FollowOff=0,       /* the switch is off (or the follow is blocked): the votes are the boot's */
@@ -144,42 +136,22 @@ enum A830FollowReason : uint8_t {
 /* The switch's CPU value: 0 (no CPU input) or A830FollowCpuMinMhz..A830FollowCpuMaxMhz; false for anything else. */
 static inline bool A830FollowCpuValid(uint32_t mhz) {return !mhz || (mhz>=A830FollowCpuMinMhz && mhz<=A830FollowCpuMaxMhz);}
 
-struct A830FollowNeed {uint8_t ddrLevel;bool railsTop;uint8_t reason;};
-/* The need for one look. gmuLevel: the DCVS's (0 asleep); gxVlvl, busMin: that level's qcom,level and qcom,bus-min; floorLevel: the
- * display's; topLevel: the level S5 left (the follow never asks more); railVlvl: the idle rails (0 keeps them at the top); cpuMhz: the
+struct A830FollowNeed {uint8_t ddrLevel,reason;};
+/* The need for one look. gmuLevel: the DCVS's (0 asleep); busMin: that level's qcom,bus-min; floorLevel: the
+ * display's; topLevel: the level S5 left (the follow never asks more); cpuMhz: the
  * highest cluster clock (0 unknown); cpuStepMhz: the fallback threshold when the CPU ICC voter is unavailable. */
-static inline A830FollowNeed A830FollowNeedOf(uint8_t gmuLevel,uint32_t gxVlvl,uint8_t busMin,uint8_t floorLevel,uint8_t topLevel,
-    uint32_t railVlvl,uint32_t cpuMhz,uint32_t cpuStepMhz)
+static inline A830FollowNeed A830FollowNeedOf(uint8_t gmuLevel,uint8_t busMin,uint8_t floorLevel,uint8_t topLevel,
+    uint32_t cpuMhz,uint32_t cpuStepMhz)
 {
-    A830FollowNeed need{floorLevel,false,A830FollowDisplay};
+    A830FollowNeed need{floorLevel,A830FollowDisplay};
     if(gmuLevel && busMin>need.ddrLevel) {need.ddrLevel=busMin;need.reason=A830FollowGpu;}
     if(cpuStepMhz && cpuMhz>=cpuStepMhz) {
         const uint8_t cpu=cpuMhz>=cpuStepMhz+A830FollowCpuTopMhz?topLevel:uint8_t(A830FollowCpuLevel);
         if(cpu>need.ddrLevel) {need.ddrLevel=cpu;need.reason=cpuMhz>=cpuStepMhz+A830FollowCpuTopMhz?A830FollowCpuTop:A830FollowCpu;}
     }
     if(need.ddrLevel>topLevel)need.ddrLevel=topLevel;
-    need.railsTop=!railVlvl || (gmuLevel && gxVlvl>railVlvl);
     return need;
 }
-/* One value the follow holds (the DDR kBps, or the rails as 0 idle / 1 top): raised at once, lowered to the highest need of the last
- * holdNs once the need stayed below what is held that long. step returns true when *held changed; *next (unchanged when 0 wanted) gets
- * the time a pending lowering is due. */
-struct A830FollowHeld {
-    bool have=false;
-    uint32_t held=0,windowMax=0;
-    uint64_t belowSince=0;
-    bool step(uint64_t now,uint32_t need,uint64_t holdNs,uint64_t *next)
-    {
-        if(!have || need>held) {have=true;held=need;belowSince=0;return true;}
-        if(need==held) {belowSince=0;return false;}
-        if(!belowSince) {belowSince=now;windowMax=need;}
-        else if(need>windowMax)windowMax=need;
-        if(now-belowSince>=holdNs) {held=windowMax;belowSince=0;return true;}
-        if(next && (!*next || belowSince+holdNs<*next))*next=belowSince+holdNs;
-        return false;
-    }
-    void reset() {have=false;held=windowMax=0;belowSince=0;}
-};
 
 /* The display scanout's DDR floor: the lowest level of the bus table (kBps, ascending) holding the scanout's read rate (width x height x
  * bytesPerPixel x hz) times marginPermille / 1000; the top level when none does. *scanoutKbps (may be null) gets the scanout's own rate. */
@@ -271,6 +243,7 @@ enum A830IdleEventKind : uint8_t {
     A830IdleEventFollow,    /* gpu-votes-follow: a change of the followed votes (count: the follow's votes; us: the GMU level;
                                result: the A830FollowReason); logged as A830IdleLogged says, the rest in the summary */
     A830IdleEventFollowFailed, /* a followed vote failed (result: the Sm8750Rpmh status): the top, no follow for the boot */
+    A830IdleEventRailFloorFailed, /* S10 rail handoff failed; restoration of the bring-up vote was attempted */
 };
 struct A830IdleEvent {
     uint8_t kind;
