@@ -419,10 +419,9 @@ void adcThread(void *, wait_result_t)
   if (ok) note("adc: running: a round every %u s", gHook.periodS);
   uint32_t previousPeriodMs = 0;
   for (;;) {
-    if (!ok || gBoard.adc.stopped != Err::none || !gBoard.enabledCount()) {
-      IOSleep(3600 * 1000);   // nothing left to do
-      continue;
-    }
+    // These terminal states already have a published snapshot. Only this
+    // worker owns the ADC state, so a later timeout cannot restore sampling.
+    if (!ok || gBoard.adc.stopped != Err::none || !gBoard.enabledCount()) return;
     const uint64_t t0 = nowNs();
     convertRound();
     Snapshot s = snapshotOf(gBoard, periodMs);

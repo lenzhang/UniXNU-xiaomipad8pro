@@ -39,6 +39,8 @@ def fixture():
     torch = between("PianoTorch/PianoTorch.cpp", "if (!gStopping && !gReq.pending)", "const bool stopping = gStopping;")
     nub = between("PianoUsbHost/PianoUsbHost.cpp", "if (!q.gate.enabled()) {", "IOSleep(1);", "void nubPoll(")
     ram = between("NativeRamBlock/NativeRamBlock.cpp", "void idle() {", "void unlock()", "void NativeRamBlock::volatileRefillThread")
+    adc = between("PianoThermal/PianoThermalAdc.cpp", "if (!ok || gBoard.adc.stopped", "const uint64_t t0 = nowNs();",
+                  "void adcThread(")
     bt_branch = between("PianoBluetooth/PianoBluetooth.cpp", "const IdleWait idle = idleWait(",
                         "\n  }\n}", "void PianoBluetooth::run()")
     return HEADER + "\nnamespace pianoirq {\n" + shared + "\n}\n" + f"""
@@ -174,6 +176,16 @@ struct RamRefill {{
     bool stopping() {{ return false; }}
     {ram}
 }};
+enum class Err {{ none, terminal }};
+struct {{
+    struct {{ Err stopped = Err::none; }} adc;
+    unsigned enabledCount() const {{ return 1; }}
+}} gBoard;
+bool adcSampled;
+void adcRound(bool ok) {{
+    {adc}
+    adcSampled = true;
+}}
 
 using namespace pianobt;
 struct Bt {{
@@ -406,6 +418,13 @@ int main() {
     RamRefill refill{&disk};
     minute("RAM disk refill reserve satisfied", 10000, [&] { refill.idle(); });
     event("RAM disk writer needs refill", [&] { refill.idle(); }, [] { thread_wakeup(0); });
+    gBoard.adc.stopped = Err::terminal;
+    minute("Terminal ADC worker", 3600000, [] { adcRound(true); }, 3570000);
+    assert(!adcSampled);
+    gBoard.adc.stopped = Err::none;
+    adcRound(true);
+    assert(adcSampled);
+    ++tests;
 
     Bt bt;
     minute("Bluetooth attached and IRQ proved", 10, [&] { bt.wait(bt.wake.now(), true, false); });
