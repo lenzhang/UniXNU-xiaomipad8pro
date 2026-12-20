@@ -117,6 +117,39 @@ the resource's last index. Those encodings and ACKs establish the request path. 
 and on-load supply behavior remain hardware questions.
 [Table encoder](../../package/PianoA830/adreno830/A830Votes.cpp) · [Host RPMh transport](../../package/PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.c) · [GMU start and restart](../../package/PianoA830/adreno830/Adreno830Start.cpp) · [HFI transport](../../package/PianoA830/adreno830/A830Hfi.cpp)
 
+### Stock-to-port rail vote comparison
+
+The port column refers to candidate 85 at `927ee5d30`. `stock-05-live.dts` is the decompile of
+`android-ref-20261120/root/rootcap/05-live.dtb`. The Linux files refer to the `linux-sm8750-piano` reference checkout.
+The GPU level selects a GX row and its memory dependency. The GMU clock selects one of its own CX rows independently.
+
+| Reference file and lines | Candidate 85 file and lines | Comparison |
+| --- | --- | --- |
+| `stock-05-live.dts:11010–11151`, speed bin `0xe8` GPU frequency and `qcom,level` | `Sm8750GpuLevels.h:65–80` | Same frequencies and GX corner requests. |
+| `stock-05-live.dts:33048–33065` and `sm8750.dtsi:2533–2545`, GMU frequency and corner pairs | `Sm8750GpuLevels.h:32–33`, `A830Votes.cpp:79–89` | Same 500 MHz/64 and 650 MHz/128 requests, plus the off row in HFI. |
+| `a6xx_gmu.c:1767–1778,1804–1825,1910–1919`, GX primary and GMXC/MX secondary | `A830Votes.cpp:58–67,201–218` | Same rounding and secondary saturation. The port also treats an empty GMXC entry as a dummy and uses MX. |
+| `a6xx_gmu.c:1839–1860,1862–1872`, per-GPU-OPP MX dependency | `A830Votes.cpp:61–68,220–226` | Same first MX corner at or above the requested GX corner, saturating at the last. The port emits the matching dependency form for the shipped HFI profile. |
+| `a6xx_gmu.c:1850–1856,1874–1886`, optional BX dependency | `A830Votes.cpp:69–75` | Same rounding from the selected GX corner when BX is usable. |
+| `a6xx_gmu.c:1924–1926,2012–2019`, GMU-clock CX with MX as secondary | `A830Votes.cpp:79–89,207–218` | Same GMU-clock input and ARC encoder. These rows contain packed ARC words. |
+| `a6xx_hfi.c:284–327`, HFI GX `{vote, dep, kHz}` and CX `{vote, kHz}` | `A830Votes.cpp:93–109` | Same table type, order, and strides. |
+| `a6xx_gmu.c:1892–1926`, firmware executes the per-level GPU votes | `A830Idle.h:151–162`, `Adreno830Start.cpp:3252–3271`, `Sm8750Rpmh.c:299–311,1048–1080` | Different. The port additionally voted host CX and MX to their respective maxima whenever acknowledged GX exceeded the configured shared rail floor. |
+| `sm8750-xiaomi-piano.dts:67–80`, `rpmhpd.c:659–670`, `sm8750.dtsi:6889–6890,6921–6930`, display MMCX/CX and UFS performance requirements | `A830Idle.h:27–36`, `A830Suspend.h:14–22` | Different. The port carries a shared host CX/MX floor at NOM_L1 for clients without their own rail votes. The cited display path establishes the CX requirement. The port keeps the shared MX floor already documented for its clients. |
+
+The `railsTop` change in `d300fd5f1` reduced a persistent top host vote during Aerial playback. Its high-OPP exception
+was a conservative MX backup even if the GMU failed to provide the dependency. The commit and its design note identify
+no high-OPP fault that required CX at its table top. Earlier commits `234d01896` and `9f69e4d6e` establish the S1
+bring-up votes and the NOM_L1 shared floor. The existing per-OPP GMU MX dependency covers the GPU requirement at runtime.
+
+MX follows the command-db ladder. The Piano ladder recorded by the `gpu-daily3b` S0 log and carried as `PianoMx` in
+`test_a830votes.cpp` is `0, 16, 64, 128, 192, 256, 320, 384, 416, 448`. From 160 through 1100 MHz, bin `0xe8`
+requests GX `50, 52, 56, 60, 64, 80, 128, 144, 192, 224, 256, 320, 416, 448`. The corresponding MX dependency
+corners are `64, 64, 64, 64, 64, 128, 128, 192, 192, 256, 256, 320, 416, 448`. The independently chosen GMU
+CX corner is 64 or 128 with the GMU on. At 1100 MHz the MX dependency selects the exact 448 entry.
+
+`machdep.piano_gpu_idle_votes_state` reports the acknowledged host software vote. It does not measure the aggregate
+corner after RPMh combines APPS, GPU RSC, and other voter requests. The stock regulator and devfreq captures do not
+provide synchronized aggregate CX/MX corner readings at 1050 or 1100 MHz.
+
 ## Closed-loop path and guard ownership
 
 The demand loop is in [A830Dcvs.cpp](../../package/PianoA830/adreno830/A830Dcvs.cpp), `window`, `decide`, `wanted`,
