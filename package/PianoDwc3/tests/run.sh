@@ -15,3 +15,4 @@ for t in usb_gadget_host ncm_host smmu_stream_host hid_input_host usb_idle_host 
   "$T/$t" "$@"
 done
 python3 "$P/tests/test_piano_usbnet_tx.py"
+python3 "$P/tests/test_log_wake.py"
