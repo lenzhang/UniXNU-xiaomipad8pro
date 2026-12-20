@@ -542,8 +542,9 @@ int main(int argc, char **argv)
                 st.lineWidth = 6;
                 [root addSublayer:st];
             }
-            if (getenv("CA_GLASS_TEXT"))
-                clockAddScene(root, @(getenv("CA_GLASS_TEXT")),
+            const char *glassText = getenv("CA_GLASS_TEXT");
+            if (glassText)
+                clockAddScene(root, @(glassText),
                               getenv("CA_GLASS_TEXT_OUT") ? @(getenv("CA_GLASS_TEXT_OUT")) : nil);
             [CATransaction commit];
             [CATransaction flush];
@@ -551,7 +552,11 @@ int main(int argc, char **argv)
             if (!r) { fputs("FAIL: no Core Animation renderer\n", stderr); return 1; }
             r.layer = root;
             r.bounds = CGRectMake(0, 0, W, H);
-            for (int frame = 0; frame < 2; frame++) {
+            // System CA may use a fallback while its glass pipelines compile asynchronously.
+            // Give each warm-up frame a chance to finish before asking CA to render again.
+            const bool warmGlass = system && glassText;
+            const int frames = warmGlass ? 8 : 2;
+            for (int frame = 0; frame < frames; frame++) {
                 fprintf(stderr, "=== CA render %d\n", frame);
                 [CATransaction flush];
                 [r beginFrameAtTime:CACurrentMediaTime() + frame timeStamp:nullptr];
@@ -559,13 +564,15 @@ int main(int argc, char **argv)
                 [r addUpdateRect:CGRectMake(0, 0, W, H)];
                 [r render];
                 [r endFrame];
-            }
-            id<MTLCommandBuffer> cb = [q commandBuffer];
-            [cb commit];
-            [cb waitUntilCompleted];
-            if (cb.status != MTLCommandBufferStatusCompleted) {
-                fprintf(stderr, "FAIL: trace completion: %s\n", cb.error.localizedDescription.UTF8String ?: "unavailable");
-                return 1;
+                if (warmGlass || frame == frames - 1) {
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    if (cb.status != MTLCommandBufferStatusCompleted) {
+                        fprintf(stderr, "FAIL: trace completion: %s\n", cb.error.localizedDescription.UTF8String ?: "unavailable");
+                        return 1;
+                    }
+                }
             }
             fprintf(stderr, "passes %u draws %u barriers %u\n", gPasses, gDraws, gBarriers);
             if (system && getenv("CA_GLASS_TEXT_OUT") &&
