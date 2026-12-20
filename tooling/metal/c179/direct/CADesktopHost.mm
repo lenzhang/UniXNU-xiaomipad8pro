@@ -1052,6 +1052,8 @@ int main(int argc, char **argv) {
         [CATransaction flush];
 
         const bool swapSync = getenv("WSDRAG_SWAP_SYNC") && !strcmp(getenv("WSDRAG_SWAP_SYNC"), "1");
+        id<MTLBuffer> swapPixels = nil;
+        const NSUInteger swapPixelOffset = IOSurfaceGetBytesPerRow(surface) * (H - 1) + (W - 1) * 4;
         const auto enableHolds = reinterpret_cast<decltype(&piano_phase3_host_enable_display_holds)>(
             dlsym(RTLD_DEFAULT, "piano_phase3_host_enable_display_holds"));
         const auto swapFence = reinterpret_cast<decltype(&piano_phase3_host_swap_fence)>(
@@ -1060,6 +1062,12 @@ int main(int argc, char **argv) {
             swizzleQueueCommandBuffers(object_getClass(q), q);
             if (enableHolds)
                 enableHolds();
+            swapPixels = ((id<MTLBuffer> (*)(id, SEL, IOSurfaceRef))objc_msgSend)(
+                device, sel_registerName("newBufferWithIOSurface:"), surface);
+            if (!swapPixels) {
+                puts("FAIL: swap-sync pixel buffer");
+                return 1;
+            }
         }
         const bool census = getenv("WSDRAG_CENSUS") && atoi(getenv("WSDRAG_CENSUS")) > 0;
         if (census) censusDiscover(device, q, target);
@@ -1140,6 +1148,11 @@ int main(int argc, char **argv) {
                 flushPass.colorAttachments[0].storeAction = MTLStoreActionStore;
                 id<MTLRenderCommandEncoder> fe = [cb renderCommandEncoderWithDescriptor:flushPass];
                 [fe endEncoding];
+                // The mock executes blits. Leave a distinct pixel in each
+                // frame to test the buffer read independently of shader replay.
+                auto blit = [cb blitCommandEncoder];
+                [blit fillBuffer:swapPixels range:NSMakeRange(swapPixelOffset, 4) value:uint8_t(f + 1)];
+                [blit endEncoding];
                 if (wsEvent)
                     [cb encodeSignalEvent:wsEvent value:(uint64_t)(f + 1)];
                 const double waitStartMs = nowMs();
@@ -1205,6 +1218,10 @@ int main(int argc, char **argv) {
                                 ++framePoison;
                             pixelHash = (pixelHash ^ row[x]) * UINT64_C(1099511628211);
                         }
+                    }
+                    if (swapSync && base[swapPixelOffset] != uint8_t(f + 1)) {
+                        printf("FAIL: swap-sync frame %d read a stale marker pixel\n", f);
+                        failed = true;
                     }
                 }
                 IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
