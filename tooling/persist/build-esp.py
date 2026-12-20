@@ -537,7 +537,8 @@ def config_text(a, lines, prev, guard=0):
 
 
 def mtools(*command, capture=True):
-    env = dict(os.environ, MTOOLS_SKIP_CHECK='1', TZ='UTC', SOURCE_DATE_EPOCH=str(EPOCH))
+    # mtools 4.0.50 can append underscores to extracted FAT names in the C locale.
+    env = dict(os.environ, LC_ALL='C.UTF-8', MTOOLS_SKIP_CHECK='1', TZ='UTC', SOURCE_DATE_EPOCH=str(EPOCH))
     return subprocess.run(list(command), check=True, env=env, capture_output=capture, text=True)
 
 
