@@ -102,7 +102,7 @@ else
     out=$(cd "$3" && pwd) || exit 1
     shift 3
 fi
-[ "$#" -gt 0 ] || set -- base surf static noblur shapes shadow blur partial selectors
+[ "$#" -gt 0 ] || set -- base surf static noblur shapes shadow blur partial swap-partial selectors
 # The output checks (CADesktopOutputModel.hpp) need no chain change: the two backdrop paths and the glass and window-move scenes run after every list.
 set -- "$@" compute-blur glass ghost
 direct="$root/tooling/metal/direct-a830"
