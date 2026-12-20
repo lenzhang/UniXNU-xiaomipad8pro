@@ -910,11 +910,12 @@ the cluster ceiling (thermal limit, power and perf caps). A Geekbench-class sing
 into its run (the snap: ~29 ms) and stays there; a load that idles 1 ms or more between frames or handoff bursts stays
 on its load estimate. An idle cluster still drops at once. On battery High Power the ceiling is the firmware's
 sustained level (Prime 4089.6 MHz, never 4204.8 / 4320) and the load estimate alone stops at the 80 % rung; the curve
-and the launch / input boosts go above that rung, up to 4089.6 MHz. The sustained cap is the last step of every poll's cap
-selection (`perf::applyPowerStateCap`, after the full-table / policy / sweep branch, the burst and the launch pin), so it
-also holds with the default full table, in a sweep, on unplugging at 4320 and on switching to High Power on battery; back
-on AC, 4320 returns on the next poll. Host replays: `tests/schedutil_host.cpp` testCurveReplays; cap selection:
-`tests/thermal_host.cpp` testBatteryHighCap.
+and the launch / input boosts go above that rung, up to 4089.6 MHz. Every Energy Mode on a measured battery (High Power,
+Balanced, Low Power, the battery-low range) has the same sustained cap; a lower scene step or Low Power cap stays. It is the
+last step of every poll's cap selection (`perf::applyOnBatteryCap`, after the full-table / policy / sweep branch, the burst
+and the launch pin), so it also holds with the default full table, in a sweep, on unplugging at 4320 and on an Energy Mode
+change on battery; external power is unchanged and 4320 returns on the next poll. Host replays: `tests/schedutil_host.cpp`
+testCurveReplays; cap selection: `tests/thermal_host.cpp` testBatteryCap.
 
 Read `machdep.piano_cpufreq_sched` for readiness, mode, context switch and quantum update counts, the number
 of scheduler-driven FastChannel changes, `saturated_permille` (0 since the curve), the poll decisions on the

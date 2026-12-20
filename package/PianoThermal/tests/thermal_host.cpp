@@ -3186,46 +3186,53 @@ static int32_t socFall(uint64_t ms) { return ms < 500 ? 35 : ms < 1500 ? 29 : ms
   return launchsim::run(opt).stateAtT0;
 }
 
-// Battery High Power through the production cap selection (P1 of SOL-review84, 12-20): each cpuConfigureDomain branch's own Perf.h
-// function (sweepCap / fullOppCap / policyCap with highPowerCap), the setRuntimeCaps the branch makes, the launch pin's floor, then
-// the common final cap (applyPowerStateCap) as cpuConfigureDomain runs it; the level after the poll's enforce / tick. Prime NCC1:
-// sustained 13 = 4089.6, 14 = 4204.8, 15 = 4320; Energy Mode / source changes arrive as a new PowerState on the next poll.
-namespace hpcap {
+// The battery cap through the production cap selection (P1 of SOL-review84 and its follow-up, 12-20): each cpuConfigureDomain
+// branch's own Perf.h function (sweepCap / fullOppCap / policyCap with highPowerCap), the setRuntimeCaps the branch makes, the
+// launch pin's floor, then the common final cap (applyOnBatteryCap) as cpuConfigureDomain runs it; the level after the poll's
+// enforce / tick. Prime NCC1: sustained 13 = 4089.6, 14 = 4204.8, 15 = 4320; source / Energy Mode changes arrive on the next poll.
+namespace batcap {
 using namespace pianothermal::perf;
 enum class Branch : uint8_t { sweep, fullopp, policy };   // sweep on; fullopp=1 (the default); fullopp=0 (policy 1/2)
 const uint32_t kNcc1[] = {1017600, 1209600, 1401600, 1689600, 1958400, 2246400, 2438400, 2649600, 2841600, 3072000, 3283200,
                           3513600, 3801600, 4089600, 4204800, 4320000};
-constexpr uint32_t kSkinKhz = 3072000;   // Balanced's skin step (policy branch) and scene step (full table) in the Energy Mode case
-// one cpuConfigureDomain for cluster 1: launch = the launch pin (4320 MHz, the full table's clamp form); final = the common cap
-[[gnu::noinline]] void configure(Governor &g, Branch b, PowerState s, bool launch, bool final = true)
+struct CapPoll {
+  Branch b;
+  PowerState s;
+  bool battery;            // the measured source (Low Power can be on either)
+  bool launch = false;     // the launch pin (4320 MHz)
+  uint32_t sceneKhz = 0;   // Balanced / Low Power: the scene's step cap (0: none, below its first trigger)
+  uint32_t lpmMhz = 0;     // Low Power's cap (0: none)
+  bool final = true;       // the common final cap
+};
+// one cpuConfigureDomain for cluster 1
+[[gnu::noinline]] void configure(Governor &g, const CapPoll &p)
 {
-  const bool high = s == PowerState::acStrong || s == PowerState::acWeak || s == PowerState::batteryHigh;   // High Power on
+  const bool high = p.s == PowerState::batteryHigh || (!p.battery && p.s != PowerState::lowPower);   // High Power on
   const uint32_t top = capKhz(4320), sustainedKhz = g.khz(g.sustained());
-  const FullBoost fb = fullBoost({launch ? BoostKind::launch : BoostKind::none, true, true, false, false, true, 4320, 3513});
-  const uint32_t lowPower = capKhz(lowPowerCapMhz(1, 2438, 1497, s));   // Low Power's cap: 2438.4 (level 6)
+  const FullBoost fb = fullBoost({p.launch ? BoostKind::launch : BoostKind::none, true, true, false, false, true, 4320, 3513});
+  const uint32_t lowPower = capKhz(lowPowerCapMhz(1, p.lpmMhz, 0, p.s));
   RuntimeCap rc{};
-  if (b == Branch::sweep) {
+  if (p.b == Branch::sweep) {
     const uint32_t pin = g.khz(g.fastestAtMost(top));
     g.setBoostFloor(pin);
     rc = sweepCap(pin, sustainedKhz, false);
-  } else if (b == Branch::fullopp) {
+  } else if (p.b == Branch::fullopp) {
     g.setBoostFloor(fb.floorKhz);
-    rc = fullOppCap(high ? top : kSkinKhz, false, 0, capKhz(fb.capMhz), lowPower, false);
+    rc = fullOppCap(high || !p.sceneKhz ? top : p.sceneKhz, false, 0, capKhz(fb.capMhz), lowPower, false);
   } else {
     g.setBoostFloor(fb.floorKhz);
-    rc = policyCap(high, false, highPowerCap(top, false), high ? 0 : kSkinKhz, false, 0, capKhz(fb.capMhz), lowPower, false);
+    rc = policyCap(high, false, highPowerCap(top, false), high ? 0 : p.sceneKhz, false, 0, capKhz(fb.capMhz), lowPower, false);
   }
   g.setRuntimeCaps(false, 0, rc.khz, rc.above);
-  if (final) applyPowerStateCap(g, s);
+  if (p.final) applyOnBatteryCap(g, p.battery);
 }
-PowerSource source(PowerState s) { return s == PowerState::acStrong || s == PowerState::acWeak ? PowerSource::external : PowerSource::battery; }
 // n full-load polls (configure, then the Governor's tick); the highest level seen
-[[gnu::noinline]] unsigned run(Governor &g, Branch b, PowerState s, bool launch, int n)
+[[gnu::noinline]] unsigned run(Governor &g, const CapPoll &p, int n)
 {
   unsigned hi = 0;
   for (int i = 0; i < n; ++i) {
-    configure(g, b, s, launch);
-    const unsigned l = g.tick({1000, source(s)});
+    configure(g, p);
+    const unsigned l = g.tick({1000, p.battery ? PowerSource::battery : PowerSource::external});
     if (l > hi) hi = l;
   }
   return hi;
@@ -3236,64 +3243,81 @@ PowerSource source(PowerState s) { return s == PowerState::acStrong || s == Powe
   g->init(CpuMode::govern, GovernorConfig{}, kNcc1, 16, 13, 0);
   return g;
 }
-}  // namespace hpcap
+}  // namespace batcap
 
-[[gnu::noinline]] static void testBatteryHighCapBranch(hpcap::Branch b)
+[[gnu::noinline]] static void testBatteryCapBranch(batcap::Branch b)
 {
-  using namespace hpcap;
+  using namespace batcap;
+  const CapPoll acHigh{b, PowerState::acStrong, false}, batHigh{b, PowerState::batteryHigh, true};
+  CapPoll batHighLaunch = batHigh;
+  batHighLaunch.launch = true;
   // fail-before: the branch caps alone (no final cap) leave every branch at 4320 on battery High Power
   {
     auto g = fresh();
-    configure(*g, b, PowerState::batteryHigh, false, false);
+    CapPoll p = batHigh;
+    p.final = false;
+    configure(*g, p);
     CHECK(g->ceiling(PowerSource::battery) == 15 && g->aboveSustained());
   }
   // AC -> battery while the core runs at 4320: the next poll's enforce drops it to 4089.6 and it stays there, launch pin or not
   {
     auto g = fresh();
-    CHECK(run(*g, b, PowerState::acStrong, false, 6) == 15 && g->level() == 15);
-    configure(*g, b, PowerState::batteryHigh, false);
+    CHECK(run(*g, acHigh, 6) == 15 && g->level() == 15);
+    configure(*g, batHigh);
     CHECK(g->ceiling(PowerSource::battery) == 13 && !g->aboveSustained() && g->enforce(PowerSource::battery) == 13);
-    CHECK(run(*g, b, PowerState::batteryHigh, false, 20) == 13 && run(*g, b, PowerState::batteryHigh, true, 20) == 13);
+    CHECK(run(*g, batHigh, 20) == 13 && run(*g, batHighLaunch, 20) == 13);
     // battery -> AC: 4320 back (permission and cap)
-    CHECK(run(*g, b, PowerState::acStrong, false, 6) == 15 && g->aboveSustained() && g->level() == 15);
+    CHECK(run(*g, acHigh, 6) == 15 && g->aboveSustained() && g->level() == 15);
   }
   // battery from boot, a launch at once: never over 4089.6, the pin's 4320 floor held under the ceiling
   {
     auto g = fresh();
-    CHECK(run(*g, b, PowerState::batteryHigh, true, 1) == 13 && g->level() == 13);
-    CHECK(run(*g, b, PowerState::batteryHigh, false, 40) == 13 && g->khz(g->ceiling(PowerSource::battery)) == 4089600);
+    CHECK(run(*g, batHighLaunch, 1) == 13 && g->level() == 13);
+    CHECK(run(*g, batHigh, 40) == 13 && g->khz(g->ceiling(PowerSource::battery)) == 4089600);
   }
-  // the Energy Mode on battery: Balanced (the branch's own cap, unchanged) -> High Power (4089.6) -> Low Power -> High Power
+  // the Energy Mode on battery, each with and without a scene step cap / Low Power cap: never over 4089.6, a lower cap kept
+  // (the TEST sweep pins over the scene and Low Power caps as before, under the battery cap)
   {
     auto g = fresh();
-    const unsigned balanced = run(*g, b, PowerState::batteryAuto, false, 6);
-    CHECK(b == Branch::sweep ? balanced == 15 : balanced == 9);   // the sweep pins whatever the mode; 9 = the 3072 step
-    CHECK(run(*g, b, PowerState::batteryHigh, false, 6) == 13 && g->level() == 13);
-    CHECK(run(*g, b, PowerState::batteryHigh, true, 6) == 13);
-    run(*g, b, PowerState::lowPower, false, 20);
-    CHECK(b == Branch::sweep ? g->level() == 15 : g->level() <= 6);   // the TEST sweep pins over Low Power (unchanged)
-    CHECK(run(*g, b, PowerState::batteryHigh, false, 6) == 13);
+    const CapPoll balNone{b, PowerState::batteryAuto, true}, balStep{b, PowerState::batteryAuto, true, false, 3072000};
+    const CapPoll lowNone{b, PowerState::lowPower, true}, lowCap{b, PowerState::lowPower, true, false, 0, 2438};
+    CapPoll balLaunch = balNone;
+    balLaunch.launch = true;
+    CHECK(run(*g, balNone, 20) == 13 && g->level() == 13 && !g->aboveSustained());
+    CHECK(run(*g, balLaunch, 6) == 13);
+    CHECK(run(*g, batHigh, 6) == 13);
+    run(*g, balStep, 20);
+    CHECK(g->level() == (b == Branch::sweep ? 13u : 9u));   // 9 = the 3072 step
+    run(*g, lowNone, 20);
+    CHECK(g->level() == 13);
+    run(*g, lowCap, 20);
+    CHECK(g->level() == (b == Branch::sweep ? 13u : 6u));   // 6 = Low Power's 2438.4
+    CHECK(run(*g, batHigh, 6) == 13);
+    // AC untouched: Balanced with no step and Low Power with no cap reach 4320 there (the branch's own cap, unchanged)
+    const CapPoll acBal{b, PowerState::acStrong, false}, acLow{b, PowerState::lowPower, false};
+    CHECK(run(*g, acBal, 6) == 15);
+    run(*g, acLow, 6);
+    CHECK(g->level() == (b == Branch::policy ? 13u : 15u));   // policy 1/2 without High Power: sustained, as before
   }
 }
 
-[[gnu::noinline]] static void testBatteryHighCap()
+[[gnu::noinline]] static void testBatteryCap()
 {
-  using namespace hpcap;
-  testBatteryHighCapBranch(Branch::fullopp);
-  testBatteryHighCapBranch(Branch::policy);
-  testBatteryHighCapBranch(Branch::sweep);
-  // the final cap keeps a hard cap and touches nothing in the other states
+  using namespace batcap;
+  testBatteryCapBranch(Branch::fullopp);
+  testBatteryCapBranch(Branch::policy);
+  testBatteryCapBranch(Branch::sweep);
+  // the final cap keeps a hard cap and changes nothing on external power
   auto g = fresh();
   g->setRuntimeCaps(true, capKhz(2438), 0);
-  applyPowerStateCap(*g, PowerState::batteryHigh);
+  applyOnBatteryCap(*g, true);
   CHECK(g->khz(g->ceiling(PowerSource::battery)) == 2438400 && g->perfKhz() == 0);
-  for (PowerState s : {PowerState::acStrong, PowerState::acWeak, PowerState::batteryAuto, PowerState::lowPower,
-                       PowerState::batteryLow}) {
-    const RuntimeCap c = powerStateCap(RuntimeCap{capKhz(4320), true}, s, 4089600);
-    CHECK(c.khz == capKhz(4320) && c.above);
-  }
-  const RuntimeCap c = powerStateCap(RuntimeCap{capKhz(4320), true}, PowerState::batteryHigh, 4089600);
+  RuntimeCap c = onBatteryCap(RuntimeCap{capKhz(4320), true}, false, 4089600);
+  CHECK(c.khz == capKhz(4320) && c.above);
+  c = onBatteryCap(RuntimeCap{capKhz(4320), true}, true, 4089600);
   CHECK(c.khz == 4089600 && !c.above);
+  c = onBatteryCap(RuntimeCap{3072000, false}, true, 4089600);
+  CHECK(c.khz == 3072000 && !c.above);
 }
 
 [[gnu::noinline]] static void testPowerStates()
@@ -3540,7 +3564,7 @@ int main(int argc, char **argv)
   testPrimeBusyRamp();
   testLaunchClamp();
   testPowerStates();
-  testBatteryHighCap();
+  testBatteryCap();
   if (failures) {
     std::printf("thermal_host: %d of %d checks FAILED\n", failures, checks);
     return 1;

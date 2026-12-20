@@ -626,19 +626,21 @@ inline bool acReleased(PowerState s) { return s == PowerState::acStrong; }
 // Every other state: no such cap (0).
 constexpr uint32_t kBatteryHighOrdinaryPermille = 800;
 inline uint32_t ordinaryPermille(PowerState s) { return s == PowerState::batteryHigh ? kBatteryHighOrdinaryPermille : 0; }
-// Battery High Power (owner 12-20), the last word over every branch (full table, policy 1/2, sweep), burst and boost: the
-// firmware's sustained level (Prime 4089.6), never a level over it (4204.8 / 4320). A launch or input boost floor stays under it
-// (Governor::enforce keeps the floor under the ceiling). Every other power state passes through.
-inline RuntimeCap powerStateCap(RuntimeCap c, PowerState s, uint32_t sustainedKhz)
+// On battery (owner 12-20: "on battery it may come down a little"; every Energy Mode on a measured battery: High Power,
+// Balanced, Low Power, the battery-low range), the last word over every branch (full table, policy 1/2, sweep), burst and boost:
+// at most the firmware's sustained level (Prime 4089.6), never a level over it (4204.8 / 4320); a lower scene / Low Power cap
+// stays (the min). A launch or input boost floor stays under it (Governor::enforce keeps the floor under the ceiling). On
+// external power (and with the source not yet known) the cap passes through.
+inline RuntimeCap onBatteryCap(RuntimeCap c, bool onBattery, uint32_t sustainedKhz)
 {
-  if (s != PowerState::batteryHigh) return c;
+  if (!onBattery) return c;
   return RuntimeCap{c.khz ? fullCapKhz(c.khz, sustainedKhz) : 0, false};
 }
 // The common final cap of PianoThermal::cpuConfigureDomain on the Governor after its branches (G: Governor; a template so that
 // Perf.h needs no Governor.h): the hard cap stays, only the perf cap and the over-sustained permission change.
-template <class G> inline void applyPowerStateCap(G &g, PowerState s)
+template <class G> inline void applyOnBatteryCap(G &g, bool onBattery)
 {
-  const RuntimeCap c = powerStateCap(RuntimeCap{g.perfKhz(), g.aboveSustained()}, s, g.khz(g.sustained()));
+  const RuntimeCap c = onBatteryCap(RuntimeCap{g.perfKhz(), g.aboveSustained()}, onBattery, g.khz(g.sustained()));
   g.setPerfCap(c.khz, c.above);
 }
 

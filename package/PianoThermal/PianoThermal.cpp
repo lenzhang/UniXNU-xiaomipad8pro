@@ -3736,10 +3736,11 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
                                                                                         gArgs.bat[1], gArgs.bat[0]))));
   // Maximum requests obey every skin rung, including the approach rungs where a normal burst can briefly lift the cap.
   if (perfMax && envOn) g.clampPerfKhz(envCaps_[d].khz());
-  // Battery High Power (owner 12-20), last over every branch above (sweep, full table, policy 1/2), the burst and the launch
-  // pin: the firmware's sustained level (Prime 4089.6), never 4204.8 / 4320; the boost floors stay under it (Governor::enforce).
-  // The ordinary demand stops lower still (perf::ordinaryPermille, the schedutil policy).
-  perf::applyPowerStateCap(g, pstate);
+  // On a measured battery (owner 12-20; every Energy Mode), last over every branch above (sweep, full table, policy 1/2), the
+  // burst and the launch pin: at most the firmware's sustained level (Prime 4089.6), never 4204.8 / 4320; lower scene / Low Power
+  // caps stay; the boost floors stay under it (Governor::enforce). In High Power the ordinary demand stops lower still
+  // (perf::ordinaryPermille, the schedutil policy). External power: unchanged.
+  perf::applyOnBatteryCap(g, power_ == PowerSource::battery);
   pinStats_[d].tick(now, pinLimited, pinRefused, launchNs);
   gPd[d].pinLimitedMs = pinStats_[d].limitedMs();
   gPd[d].pinCancels = pinStats_[d].cancels();
