@@ -1349,20 +1349,38 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
             submit_guard.start_us = trace->wall_us();
             submit_guard.at_start_us = trace->uptime_us();
         }
+        stranded.reserve(stranded.size() + 1);
         __asm__ volatile("dmb oshst" ::: "memory");
-        chunk.submitted = true;
         chunk.retired_ok = false;
         NativeAdrenoAbiSubmitReply result{};
         IOReturn status = kIOReturnSuccess;
-        bool pushed_pending = false;
+        bool accepted = false, issued = false;
+        const auto accept = [&](uint64_t accepted_fence) {
+            accepted = true;
+            auto held = entry;
+            held.fence = accepted_fence;
+            try {
+                pending.push_back(std::move(held));
+                pending_transient_bytes += chunk.transient_bytes;
+                pending_staging_chunks += chunk.staging_imports;
+            } catch (...) {
+                // The enqueue happened even if userland ran out of memory
+                // recording it. The preallocated hold needs no allocation.
+                stranded.push_back(std::move(held));
+                lose();
+                throw;
+            }
+        };
         try {
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(wait_ns);
             do {
                 chunk.submitted = true;
                 status = manifest ? io.request(NativeAdrenoMethodSubmitManifest, wire, result) :
                                     io.request(NativeAdrenoMethodSubmit, wire.base, result);
-                if (status != kIOReturnBusy)
+                if (status != kIOReturnBusy) {
+                    issued = true;
                     break;
+                }
                 ++batch_stats.kernel_busy;
                 const auto busy_started = std::chrono::steady_clock::now();
                 chunk.submitted = false;
@@ -1386,38 +1404,24 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
                 batch_stats.kernel_busy_wait_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - busy_started).count());
             } while (std::chrono::steady_clock::now() < deadline);
-            // A non-busy error or short reply may still follow an accepted submit.
-            if (status != kIOReturnBusy) {
-                pending.push_back(entry);
-                pending_transient_bytes += chunk.transient_bytes;
-                pending_staging_chunks += chunk.staging_imports;
-                pushed_pending = true;
-            }
             check(status, "PianoA830 render Submit");
             if (!result.fence || result.fence > UINT32_MAX)
                 throw std::runtime_error("PianoA830 returned an invalid render fence");
-            pending.back().fence = fence = result.fence;
+            accept(result.fence);
+            fence = result.fence;
             record_inflight_locked();
             submit_guard.fence = fence;
         } catch (...) {
-            // A throwing transport may have already written a reply.
-            if (!pushed_pending && result.fence) {
-                pending.push_back({commands, RenderResidencyScope::current_, index, result.fence});
-                pending_transient_bytes += chunk.transient_bytes;
-                pending_staging_chunks += chunk.staging_imports;
-                pushed_pending = true;
+            if (!accepted) {
+                // An error or short reply can follow an accepted submit.
+                // NotResponding with an empty reply is the pre-submit loss gate.
+                if ((issued || result.fence) && (result.fence || status != kIOReturnNotResponding)) {
+                    accept(result.fence);
+                    lose();
+                } else {
+                    chunk.submitted = false;
+                }
             }
-            // NotResponding without a fence means the loss gate refused the job.
-            // Leave the connection available for a successful revive.
-            if (pushed_pending && !result.fence && status == kIOReturnNotResponding) {
-                pending.pop_back();
-                pending_transient_bytes -= chunk.transient_bytes;
-                pending_staging_chunks -= chunk.staging_imports;
-                pushed_pending = false;
-                chunk.submitted = false;
-            }
-            if (pushed_pending)
-                lose();
             throw;
         }
         if (!can_pipeline) {
