@@ -19,6 +19,7 @@
 #include "A830SmmuModel.h"
 #include "AdrenoPM4.h"
 #include "NativeAdrenoABI.h"
+#include "NativeAdrenoDispatch.h"
 #include "NativeAdrenoSubmit.h"
 #include "NativeAdrenoPublish.h"
 #include <cstring>
@@ -1078,6 +1079,58 @@ static void testDailyColdRecovery()
     CHECK(submitJob(WS)==innocent+1);
 }
 
+static void testPriorityRecoveryAndSlumber()
+{
+    boot();
+    using Dispatch=NativeAdrenoDispatch;
+    Dispatch queue;
+    int app=0,compositor=0;
+    Dispatch::Request hung{&app},display{&compositor},ordinary{&app};
+    queue.setOwner(&compositor);
+    auto publish=[&](Dispatch::Request &request,uint32_t range) {
+        uint32_t blocked=0;
+        CHECK(queue.select(request,fencemem[1],blocked)==Dispatch::Publish);
+        CHECK(gPower.acquire()==kIOReturnSuccess && gPower.phase()==A830PowerActive);
+        const uint32_t seq=submitJob(range);
+        gPower.release();
+        queue.finish(seq,false);
+        return seq;
+    };
+    queue.append(hung);
+    CHECK(publish(hung,HOG)==1);
+    queue.append(ordinary);
+    queue.append(display);
+    CHECK(publish(display,WS)==2);
+    queue.append(display);
+    CHECK(gPower.holders()==0 && W->submit.outstanding()==2 && W->ring.lastSubmitted()==2);
+    CHECK(gPower.enterSlumber(A830SlumberFull)==kIOReturnBusy && gPower.phase()==A830PowerActive);
+
+    // Only published work belongs to recovery. The parked jobs acquire
+    // fresh fences and follow the replayed display job on the same ring.
+    gRecovery.report(A830FaultWatchdog,0);
+    CHECK(gRecovery.runPending()==kIOReturnSuccess && !gRecovery.lost());
+    CHECK(fencemem[1]==1 && W->ring.lastSubmitted()==2 && gRecovery.stats().jobsReplayed==1);
+    CHECK(W->submit.wait(1,&ringclock,0)==NativeAdrenoAbiFenceDiscarded);
+    CHECK(W->submit.wait(2,&ringclock,0)==kIOReturnTimeout);
+    CHECK(queue.pending() && gPower.holders()==0);
+    complete(2,wptr());
+    CHECK(W->submit.wait(2,&ringclock,0)==kIOReturnSuccess && W->submit.outstanding()==0);
+
+    // The pending software work carries neither a power holder nor DMA
+    // references. It survives collapse and the winner wakes before WPTR.
+    gHw.at(A830PowerWinGpu,G(A8XX_RBBM_STATUS))=0;
+    CHECK(gPower.enterSlumber(A830SlumberFull)==kIOReturnSuccess && gPower.phase()==A830PowerSlumber);
+    CHECK(publish(display,WS)==3 && gOps.count("cpStart")==2);
+    CHECK(publish(ordinary,BENCH)==4 && !queue.pending());
+    complete(3,0);
+    CHECK(W->submit.wait(3,&ringclock,0)==kIOReturnSuccess);
+    CHECK(W->submit.wait(4,&ringclock,0)==kIOReturnTimeout);
+    complete(4,wptr());
+    CHECK(W->submit.wait(4,&ringclock,0)==kIOReturnSuccess);
+    CHECK(!W->submit.outstanding() && !gPower.holders());
+    std::puts("PASS: mixed dispatch queue survives hang/replay and full slumber, with fresh in-order fences after wake");
+}
+
 static void testTerminateThenRecover()
 {
     const uint32_t oldProfile=adreno830_profile_value;
@@ -1303,6 +1356,7 @@ int main()
     testRingReplay();
     testDailyLine();
     testDailyColdRecovery();
+    testPriorityRecoveryAndSlumber();
     testWatchdogRollover();
     testTerminateThenRecover();
     delete W;W=nullptr;

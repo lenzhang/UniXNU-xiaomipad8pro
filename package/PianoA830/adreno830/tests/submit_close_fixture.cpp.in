@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Host fixture for the publish shell's Submit and clientClose methods.
+#include "NativeAdrenoABI.h"
+#include "NativeAdrenoDispatch.h"
 #include "NativeAdrenoSubmit.h"
 #include <cassert>
 #include <condition_variable>
@@ -27,8 +29,21 @@ static void IOLockSleep(IOLock *lock,void *,int)
     guard.release();
 }
 static void IOLockWakeup(IOLock *lock,void *,bool) {lock->changed.notify_all();}
-static constexpr int THREAD_UNINT=0,Adreno830WaitConnection=0;
+static constexpr int THREAD_UNINT=0,THREAD_ABORTSAFE=1,THREAD_INTERRUPTED=2,Adreno830WaitConnection=0;
+static constexpr int kMicrosecondScale=1;
+static void clock_interval_to_deadline(uint32_t interval,int,uint64_t *deadline) {*deadline=interval;}
+static int IOLockSleepDeadline(IOLock *lock,void *event,uint64_t,int mode)
+{
+    IOLockSleep(lock,event,mode);
+    return 0;
+}
 static void lockMetered(IOLock *lock,int) {IOLockLock(lock);}
+static void *current_task() {return nullptr;}
+static void task_deallocate(void *) {assert(false);}
+struct IOMemoryDescriptor {void release() {assert(false);}};
+static struct {
+    IOMemoryDescriptor *memory() {return nullptr;}
+} gDisplayHandoff;
 
 struct Ring {
     std::promise<void> retry;
@@ -41,6 +56,8 @@ struct Ring {
     }
     bool poisoned() const {return false;}
     uint32_t lastSubmitted() const {return 0;}
+    const uint32_t *memptrs() const {return ptrs;}
+    uint32_t ptrs[2]{};
     struct {unsigned failures=0;} stats;
     auto wptrStats() const {return stats;}
 };
@@ -49,6 +66,8 @@ struct A830Fence {
     bool woken=false;
     void wakeAll() {woken=true;}
     void submitted(uint32_t) {assert(false);}
+    IOReturn waitNs(uint32_t,uint64_t,void *,const volatile uint32_t *,const volatile uint32_t *)
+    {assert(false);return kIOReturnTimeout;}
 };
 struct A830PowerState {
     IOReturn acquire() {return kIOReturnSuccess;}
@@ -68,6 +87,10 @@ static void adreno830_dcvs_submit() {assert(false);}
 static constexpr unsigned NativeAdrenoClientCloseTimeoutUs=200000;
 static struct {
     IOLock *lock;
+    IOLock *dispatch_lock;
+    NativeAdrenoDispatch dispatch;
+    uint64_t dispatch_generation=0;
+    struct {uint32_t recovering=0;} gate;
     Ring *ring;
     NativeAdrenoRingClock clock{};
     struct {void change(bool,uint32_t) {}} displayProducer;
@@ -89,6 +112,7 @@ struct AGXDeviceUserClient {
     CoreBox *box_=nullptr;
     bool live_=false,displayProducer_=false;
     uint32_t closing_=0;
+    void *ownerTask_=nullptr;
     unsigned active_submits_=0,closing_views_=0,releases=0;
     bool dropped=false;
     bool closing() const {return __atomic_load_n(&closing_,__ATOMIC_ACQUIRE)!=0;}
@@ -116,7 +140,7 @@ static bool gMailboxMapped;
 
 int main()
 {
-    IOLock connection,global;
+    IOLock connection,global,dispatcher;
     Ring ring;
     CoreBox box;
     AGXDeviceUserClient client;
@@ -127,6 +151,7 @@ int main()
     client.box_=&box;
     client.live_=true;
     g.lock=&global;
+    g.dispatch_lock=&dispatcher;
     g.ring=&ring;
 
     std::promise<void> resume;
@@ -151,4 +176,24 @@ int main()
     assert(client.releases==1 && box.core.begins==1 && box.core.ends==1 && box.core.attempts==1);
     assert(submit()==NativeAdrenoReturnAborted);   // no core remains after close
     std::puts("PASS submit/close: retry drained before view drop and core release; late submissions refused");
+
+    // A caller waiting for a turn must leave the queue on close without
+    // touching the core's dispatch or waiting for an unrelated publisher.
+    IOLock queuedLock;
+    CoreBox queuedBox;
+    AGXDeviceUserClient queued;
+    queued.lock_=&queuedLock;queued.box_=&queuedBox;queued.live_=true;
+    NativeAdrenoDispatch::Request publisher{nullptr};
+    g.dispatch.append(publisher);
+    uint32_t fence=0;
+    assert(g.dispatch.select(publisher,0,fence)==NativeAdrenoDispatch::Publish);
+    auto parked=dispatcher.sleeping.get_future();
+    auto queuedWorker=std::async(std::launch::async,[&]{return queued.submit(0,nullptr,0,nullptr,0);});
+    parked.wait();
+    assert(queued.clientClose()==kIOReturnSuccess);
+    assert(queuedWorker.get()==NativeAdrenoReturnAborted);
+    assert(!queuedBox.core.attempts && queuedBox.core.ends==1);
+    g.dispatch.finish(0,false);
+    assert(!g.dispatch.pending());
+    std::puts("PASS submit/close: queued Submit wakes and unlinks before core release");
 }

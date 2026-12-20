@@ -15,6 +15,7 @@
  * (the Apple AGX kext is never loaded without an Apple GPU), so the name only decides whether the Adreno Metal plugin may open
  * its own driver. */
 #ifdef ADRENO830_MACOS
+#include "NativeAdrenoDispatch.h"
 #include "NativeAdrenoSurfaceClient.h"
 
 /* GL drawable broker adapted from UniXNU/Adreno740 cecd849 (MIT, see ../NOTICE).
@@ -599,7 +600,7 @@ extern "C" int native_adreno_failure_line(unsigned entry,unsigned row,char *line
     if(line && size)line[0]=0;return 0;
 }
 /* Hand-off method numbers of NativeGOPWire.h (NGP_METHOD_*), as offsets from NativeAdrenoHandoffBase. */
-enum : uint32_t {HandoffWaitSwap=2,HandoffCompleteSwap=3,HandoffBand=4,HandoffWaitSwap2=5};
+enum : uint32_t {HandoffMode=0,HandoffWaitSwap=2,HandoffCompleteSwap=3,HandoffBand=4,HandoffWaitSwap2=5};
 
 /* Mailbox: a last-resort command channel for a sandbox that admits no external-method selector at all. It is one shared page (memory
  * type NativeAdrenoMailboxType through IOConnectMapMemory64, which the selector filter does not cover) served by a kernel thread for the
@@ -658,6 +659,10 @@ struct Published {
     NativeAdrenoRecoveryGate gate;
     unsigned client_exits=0; /* teardown recovery requests holding open admission, under g.lock */
 #ifdef ADRENO830_MACOS
+    IOLock *dispatch_lock=nullptr;
+    IOLock *handoff_lock=nullptr;  // serialize MODE and close without holding the submit lock over presenter teardown
+    NativeAdrenoDispatch dispatch;
+    uint64_t dispatch_generation=0;
     // Recovery telemetry. Copy identities under the registry lock while their CoreBox is alive.
     uint64_t recoveryStartUs=0,logWindowUs=0;
     uint32_t eventSequence=0,windowLines=0,eventReplayed=0;
@@ -671,6 +676,13 @@ struct Published {
     char slot_line[NativeAdrenoSlotLineBytes]{};   /* that line: too long for a stack; under g.lock */
     bool past_4g_noted=false;  /* notePast4G wrote its line */
 } g;
+#ifdef ADRENO830_MACOS
+void dispatchChangedLocked()
+{
+    ++g.dispatch_generation;
+    if(g.dispatch.pending())IOLockWakeup(g.dispatch_lock,&g.dispatch,false);
+}
+#endif
 IOBufferMemoryDescriptor *gMailbox=nullptr;
 volatile uint32_t *gMailboxWords=nullptr;
 bool gPollerStarted=false,gMailboxMapped=false;
@@ -1432,6 +1444,11 @@ IOReturn AGXDeviceUserClient::clientClose()
      * that may still own the connection lock. */
     if(__atomic_exchange_n(&closing_,1u,__ATOMIC_ACQ_REL))return kIOReturnSuccess;
     if(A830Fence *fence=A830Fence::instance())fence->wakeAll();
+#ifdef ADRENO830_MACOS
+    IOLockLock(g.dispatch_lock);
+    dispatchChangedLocked();
+    IOLockUnlock(g.dispatch_lock);
+#endif
     if(lock_) {
         IOLockLock(lock_);
 #ifdef ADRENO830_MACOS
@@ -1536,7 +1553,22 @@ void AGXDeviceUserClient::handoffClosed()
 {
     task_t task=__atomic_exchange_n(&handoffTask_,static_cast<task_t>(nullptr),__ATOMIC_ACQ_REL);
     if(!task)return;
+#ifdef ADRENO830_MACOS
+    // Serialize the presenter's ownership transitions with submit selection.
+    IOLockLock(g.handoff_lock);
+#endif
     gDisplayHandoff.closed(task);
+#ifdef ADRENO830_MACOS
+    IOLockLock(g.dispatch_lock);
+    const bool was_owner=g.dispatch.owner()==task;
+    if(was_owner) {
+        g.dispatch.setOwner(nullptr);
+        dispatchChangedLocked();
+    }
+    IOLockUnlock(g.dispatch_lock);
+    IOLockUnlock(g.handoff_lock);
+    if(was_owner)task_deallocate(task);
+#endif
     task_deallocate(task);
 }
 void AGXDeviceUserClient::free()
@@ -1861,7 +1893,7 @@ IOReturn AGXDeviceUserClient::submit(uint32_t method,const void *input,size_t in
     ++active_submits_;
     box_->core.submitBegin();
     IOLockUnlock(lock_);
-    const IOReturn status=NativeAdrenoSubmitWithRetry(
+    const auto publish=
         [&](uint32_t *retry_fence)->IOReturn {
 #ifdef ADRENO830_MACOS
             if(refusal)*refusal={};   /* only the last try's refusal is reported */
@@ -1898,16 +1930,89 @@ IOReturn AGXDeviceUserClient::submit(uint32_t method,const void *input,size_t in
             }
             if(result==NativeAdrenoSubmitRetry)native_adreno_submit_outer[0]=native_adreno_submit_outer[0]+1;
             return result;
+        };
+#ifdef ADRENO830_MACOS
+    NativeAdrenoDispatch::Request request{ownerTask_};
+    bool wait_turn=false,wait_ordinary=false,interrupted=false;
+    uint64_t observed_generation=0;
+    IOMemoryDescriptor *scanout=nullptr;
+    bool dropped_owner=false;
+    IOLockLock(g.dispatch_lock);
+    if(ownerTask_ && ownerTask_==current_task() && ownerTask_==g.dispatch.owner()) {
+        // A display deactivation can drop the hand-off without a GPU close.
+        scanout=gDisplayHandoff.memory();
+        if(!scanout) {
+            g.dispatch.setOwner(nullptr);
+            dispatchChangedLocked();
+            dropped_owner=true;
+        }
+    }
+    g.dispatch.append(request);
+    IOLockUnlock(g.dispatch_lock);
+    if(scanout)scanout->release();
+    if(dropped_owner)task_deallocate(ownerTask_);
+#endif
+    const IOReturn status=NativeAdrenoSubmitWithRetry(
+#ifdef ADRENO830_MACOS
+        [&](uint32_t *retry_fence) -> IOReturn {
+            wait_turn=wait_ordinary=false;
+            if(lost())return NativeAdrenoReturnNotResponding;
+            if(closing())return NativeAdrenoReturnAborted;
+            if(recovering())return NativeAdrenoSubmitRetry;
+            if(interrupted)return kIOReturnBusy;
+            IOLockLock(g.dispatch_lock);
+            observed_generation=g.dispatch_generation;
+            const uint32_t done=__atomic_load_n(g.ring->memptrs()+1,__ATOMIC_ACQUIRE);
+            const auto turn=g.dispatch.select(request,done,*retry_fence);
+            IOLockUnlock(g.dispatch_lock);
+            if(turn!=NativeAdrenoDispatch::Publish) {
+                wait_turn=turn==NativeAdrenoDispatch::Wait;
+                wait_ordinary=turn==NativeAdrenoDispatch::WaitFence;
+                return NativeAdrenoSubmitRetry;
+            }
+            const IOReturn result=publish(retry_fence);
+            NativeAdrenoAbiSubmitReply reply{};
+            if(result==kIOReturnSuccess)memcpy(&reply,output,sizeof reply);
+            IOLockLock(g.dispatch_lock);
+            g.dispatch.finish(uint32_t(reply.fence),result==NativeAdrenoSubmitRetry);
+            dispatchChangedLocked();
+            IOLockUnlock(g.dispatch_lock);
+            return result;
         },
+#else
+        publish,
+#endif
         [&](uint32_t fence,uint64_t deadline_us) {
             const uint64_t now=nowUs();
             if(now>=deadline_us || closing())return;
+#ifdef ADRENO830_MACOS
+            if(wait_turn) {
+                uint64_t deadline=0;
+                clock_interval_to_deadline(uint32_t(deadline_us-now),kMicrosecondScale,&deadline);
+                IOLockLock(g.dispatch_lock);
+                if(g.dispatch_generation==observed_generation && !closing())
+                    interrupted=IOLockSleepDeadline(g.dispatch_lock,&g.dispatch,deadline,THREAD_ABORTSAFE)==THREAD_INTERRUPTED;
+                IOLockUnlock(g.dispatch_lock);
+                return;
+            }
+            if(wait_ordinary && !recovering()) {
+                if(A830Fence *waiter=A830Fence::instance()) {
+                    (void)waiter->waitNs(fence,(deadline_us-now)*1000,nullptr,&closing_,&g.gate.recovering);
+                    return;
+                }
+            }
+#endif
             uint32_t observed=0;
             /* A halted ring (recovery) gives no fence: a short sleep, then the submission is tried again. */
             if(!fence || recovering() || g.ring->observeFence(fence,&g.clock,(uint32_t)(deadline_us-now),&observed)==NativeAdrenoRingFenceArgument)
                 IOSleep(1);
         },
         []{return nowUs();});
+#ifdef ADRENO830_MACOS
+    IOLockLock(g.dispatch_lock);
+    if(g.dispatch.remove(request))dispatchChangedLocked();
+    IOLockUnlock(g.dispatch_lock);
+#endif
     IOLockLock(lock_);
     box_->core.submitEnd();
     if(!--active_submits_ && closing())IOLockWakeup(lock_,&active_submits_,false);
@@ -2036,8 +2141,35 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
             return kIOReturnNotPrivileged;
 #endif
         const uint32_t op=method-NativeAdrenoHandoffBase;
-        noteHandoffTask();
-        const IOReturn status=gDisplayHandoff.call(op,current_task(),input,input_size,output,output_size);
+        IOReturn status;
+#ifdef ADRENO830_MACOS
+        if(op==HandoffMode) {
+            task_t task=current_task();
+            task_t previous=nullptr;
+            IOLockLock(g.handoff_lock);
+            status=NativeAdrenoReturnAborted;
+            if(!closing()) {
+                noteHandoffTask();
+                status=gDisplayHandoff.call(op,task,input,input_size,output,output_size);
+            }
+            if(!status) {
+                IOLockLock(g.dispatch_lock);
+                if(g.dispatch.owner()!=task) {
+                    previous=static_cast<task_t>(const_cast<void *>(g.dispatch.owner()));
+                    task_reference(task);
+                    g.dispatch.setOwner(task);
+                    dispatchChangedLocked();
+                }
+                IOLockUnlock(g.dispatch_lock);
+            }
+            IOLockUnlock(g.handoff_lock);
+            if(previous)task_deallocate(previous);
+        } else
+#endif
+        {
+            noteHandoffTask();
+            status=gDisplayHandoff.call(op,current_task(),input,input_size,output,output_size);
+        }
         if(!status && (op==HandoffWaitSwap || op==HandoffWaitSwap2))native_adreno_ngp_stats[0]=native_adreno_ngp_stats[0]+1;
         if(!status && op==HandoffCompleteSwap)native_adreno_ngp_stats[1]=native_adreno_ngp_stats[1]+1;
         if(op==HandoffBand)native_adreno_ngp_stats[3]=native_adreno_ngp_stats[3]+1;
@@ -2685,6 +2817,17 @@ extern "C" void native_adreno_retire_completed(void)
     __atomic_store_n(&native_adreno_fence_notice_us,nowUs(),__ATOMIC_RELAXED);
     if(g.published && g.submit)(void)g.submit->retireCompleted();
 }
+#ifdef ADRENO830_MACOS
+bool native_adreno_dispatch_stats(NativeAdrenoDispatchStats &out)
+{
+    if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE))return false;
+    IOLockLock(g.dispatch_lock);
+    out=g.dispatch.stats();
+    const bool display_owned=g.dispatch.owner()!=nullptr;
+    IOLockUnlock(g.dispatch_lock);
+    return display_owned;
+}
+#endif
 /* Once a second (Adreno830Start's memory row on the DCVS thread). First the orphans: a closed connection whose jobs had not completed
  * within its 2 s teardown (or whose objects refused) is released as soon as that is possible, not only when a later open finds every
  * slot taken; only while the GPU is awake (the unmaps touch the SMMU), never during a recovery (its end reaps) or after a loss. Then
@@ -2949,6 +3092,9 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
     if(!g.memory_lock)g.memory_lock=IOLockAlloc();
     if(!g.lock || !g.ring_lock || !g.memory_lock)return kIOReturnNoMemory;
 #ifdef ADRENO830_MACOS
+    if(!g.dispatch_lock)g.dispatch_lock=IOLockAlloc();
+    if(!g.handoff_lock)g.handoff_lock=IOLockAlloc();
+    if(!g.dispatch_lock || !g.handoff_lock)return kIOReturnNoMemory;
     PianoGLSurfaceClient::prepareBroker();
     if(!gEventLock)gEventLock=IOLockAlloc();   /* UniXNU-piano: the event lines' table; without it they are only not written */
 #endif
