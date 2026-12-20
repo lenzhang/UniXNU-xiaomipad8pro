@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <string_view>
+
+#define CHECK(test) do { if (!(test)) { std::fprintf(stderr, "%s: %s\n", scenario, #test); std::exit(1); } } while (0)
+const char *scenario;
+using IOReturn = unsigned;
+constexpr IOReturn kIOReturnSuccess = 0, kIOReturnNotReady = 1, kIOReturnIOError = 2;
+constexpr IOReturn kIOReturnOffline = 3, kIOReturnNoResources = 4, kIOReturnBusy = 5;
+constexpr unsigned kVtotal60 = 4620, kVtotal120 = 2310, kDsiIntfSlave = 2;
+namespace modes { constexpr unsigned kInheritedModeHz = 120; }
+
+unsigned gHz, appliedHz, busyAttempts, failedLogs, starts, stores, sleeps, wakeups;
+bool gAsleep, gEnginesStopped, gPanelUnsafe, gPanelBroken, gDisplayOff, paused;
+bool gRefreshBroken, gNightShiftVerified, gPccBroken;
+IOReturn gModeFailure;
+struct { bool pending; } gNightShiftReplay;
+unsigned gPanelWakes, gPanelWakeFails;
+uint64_t gRefreshRetryMs;
+struct Service { void setProperty(const char *, unsigned, unsigned) {} } *gService;
+namespace pianopower {
+constexpr const char *kDisplayDdrHzKey = "piano-display-ddr-hz";
+IOReturn setDisplayDdrRate(unsigned hz)
+{
+  if (hz > appliedHz && busyAttempts) {
+    --busyAttempts;
+    return kIOReturnIOError;
+  }
+  appliedHz = hz;
+  return kIOReturnSuccess;
+}
+}
+
+struct LivePath {
+  int ctl = 0;
+  unsigned intfActive = kDsiIntfSlave;
+  const char *why = "ok";
+  struct Link { unsigned dsiCtrl = 3; } link[2];
+} gPath;
+int gIo, gPanelOptions, gPanelFetch;
+struct {
+  unsigned ahbVote;
+  bool pcc, directScanout, nightShift;
+  const char *idleRefusal(bool) { return nullptr; }
+} gA;
+namespace panel {
+struct TraceRing {};
+struct Result { bool ok = true, scanoutRestored = true; };
+Result panelOn(int, LivePath, int, bool stopped, int, TraceRing *)
+{
+  CHECK(paused);
+  CHECK(appliedHz == gHz);
+  starts += stopped;
+  return {};
+}
+}
+
+void note(const char *format, ...)
+{
+  if (std::string_view(format).starts_with("scanout: DDR vote")) ++failedLogs;
+}
+bool flipPresentationQuarantined() { return false; }
+bool flipPanelBegin() { paused = true; return true; }
+void flipPanelEnd(bool keepPaused) { paused = keepPaused; }
+LivePath readPath(int, bool, bool) { return {}; }
+void refreshPanelOptions() {}
+panel::TraceRing *beginPanelTrace() { return nullptr; }
+void finishPanelTrace(panel::TraceRing *, bool, panel::Result) {}
+void logPanel(const char *, panel::Result) {}
+bool reread(const char *) { return true; }
+void pccUpdate(bool, const char *) {}
+void publish() { pianopower::setDisplayDdrRate(gEnginesStopped ? 0 : gHz); }
+void IOSleep(unsigned) { CHECK(gAsleep && gEnginesStopped && paused); ++sleeps; }
+uint64_t nowMs() { return 100; }
+uint64_t nowUs() { return 100000; }
+
+struct IOLock { bool held; } flip{}, state{}, *gLock = &state;
+void IOLockLock(IOLock *lock) { CHECK(!lock->held); lock->held = true; }
+bool IOLockTryLock(IOLock *lock) { IOLockLock(lock); return true; }
+void IOLockUnlock(IOLock *lock) { CHECK(lock->held); lock->held = false; }
+void IOLockWakeup(IOLock *lock, void *, bool) { CHECK(lock->held); ++wakeups; }
+IOLock *flipTransactionLock() { return &flip; }
+bool flipClearCursor() { return true; }
+bool flipDirectBusy() { return false; }
+namespace idle {
+enum class Reason { wake };
+enum class Outcome { refused };
+struct Failure { const char *why; Outcome outcome; Reason reason; unsigned from, to; uint64_t atMs; };
+const char *reasonName(Reason) { return "wake"; }
+}
+enum class IdleOutcome { switched, retry, failed, directOwned };
+struct {
+  bool idleInFlight;
+  int idle;
+  struct {
+    const char *lastWhy;
+    unsigned retries;
+    void failed(idle::Failure) { CHECK(false); }
+  } idleStats;
+} gS;
+void idleDisableLocked(const char *) { CHECK(false); }
+
+void changeTiming(unsigned hz)
+{
+  CHECK(flip.held);
+  CHECK(appliedHz >= hz);
+  ++stores;
+  gHz = hz;
+  IOLockUnlock(&flip);
+  gS.idleInFlight = false;
+}
+
+#include "DpuDdrGate.inc"
+
+int main(int argc, char **argv)
+{
+  if (argc != 2) return 2;
+  scenario = argv[1];
+  const std::string_view name(scenario);
+  if (name.starts_with("wake-")) {
+    gAsleep = paused = true;
+    gHz = 120;
+    gEnginesStopped = name != "wake-scanning";
+    appliedHz = gEnginesStopped ? 0 : gHz;
+    busyAttempts = name == "wake-retry" ? 1 : 100;
+    if (name == "wake-busy") {
+      CHECK(!panelWake());
+      CHECK(gAsleep && gEnginesStopped && paused && !gPanelUnsafe);
+      CHECK(starts == 0 && appliedHz == 0 && failedLogs == 1 && sleeps > 0 && sleeps < 100);
+    } else {
+      CHECK(panelWake());
+      CHECK(!gAsleep && !gEnginesStopped && !paused && appliedHz == 120);
+      if (name == "wake-retry") CHECK(starts == 1 && failedLogs == 1 && sleeps == 1);
+      if (name == "wake-scanning") CHECK(starts == 0 && failedLogs == 0 && sleeps == 0 && busyAttempts == 100);
+    }
+  } else {
+    gHz = appliedHz = 60;
+    busyAttempts = 1;
+    const bool legacy = name == "legacy-refresh", idle = name == "idle-refresh";
+    const unsigned target = name == "initial-mode" ? 144 : 120;
+    const auto transition = [&] {
+      if (legacy) return doSwitch(target, "test");
+      if (idle) {
+        const auto result = doIdleSwitch(target, idle::Reason::wake);
+        if (!stores) CHECK(result == IdleOutcome::retry && !gS.idleInFlight && wakeups == 1);
+        return result == IdleOutcome::switched;
+      }
+      const auto status = doModeSwitch(target, name == "initial-mode" ? 0 : gHz, false, true);
+      if (!stores) CHECK(status == kIOReturnNotReady);
+      return status == kIOReturnSuccess;
+    };
+    CHECK(!transition());
+    CHECK(stores == 0 && gHz == 60 && appliedHz == 60 && !flip.held && !state.held && failedLogs == 1);
+    if (legacy) CHECK(gRefreshRetryMs > nowMs());
+    CHECK(transition());
+    CHECK(stores == 1 && gHz == target && appliedHz == target && !flip.held && failedLogs == 1);
+  }
+  std::printf("%s passed\n", scenario);
+}

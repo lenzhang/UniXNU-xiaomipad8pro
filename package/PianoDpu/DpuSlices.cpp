@@ -512,11 +512,14 @@ void milliHz(uint64_t mhz, unsigned *whole, unsigned *frac)
 
 pianopower::DarkIdle gDarkIdle;   // piano-dark-idle bit 0 (include/PianoDarkIdle.h): the slot, and the scan-out rate it publishes
 
-void voteScanoutDdr(unsigned hz)
+IOReturn voteScanoutDdr(unsigned hz)
 {
+  static bool failed;
   if (gService) gService->setProperty(pianopower::kDisplayDdrHzKey, hz, 32);
   const IOReturn rc = pianopower::setDisplayDdrRate(hz);
-  if (rc != kIOReturnSuccess) note("scanout: DDR vote for %u Hz failed (%#x)", hz, rc);
+  if (rc != kIOReturnSuccess && !failed) note("scanout: DDR vote for %u Hz failed (%#x)", hz, rc);
+  failed = rc != kIOReturnSuccess;
+  return rc;
 }
 
 void publish()
@@ -578,7 +581,11 @@ bool doSwitch(unsigned hz, const char *why)
   }
   gRefreshRetryMs = 0;
   const unsigned vt = hz == 60 ? kVtotal60 : kVtotal120;
-  if (hz > gHz) voteScanoutDdr(hz);
+  if (hz > gHz && voteScanoutDdr(hz) != kIOReturnSuccess) {
+    IOLockUnlock(flipLock);
+    gRefreshRetryMs = nowMs() + 25;
+    return false;
+  }
   const uint64_t t0 = nowUs();
   const refresh::Switch s = refresh::switchTo(gIo, gPath, vt, gRefreshOptions);
   const bool pathOk = reread("a switch");
@@ -864,7 +871,10 @@ IOReturn doModeSwitch(unsigned hz, unsigned previousHz, bool preparePair, bool n
   }
   const uint64_t lockedAt = runtime ? nowUs() : 0;
   const unsigned from = gHz ? gHz : modes::kInheritedModeHz;
-  if (!panelUnavailable && hz > from) voteScanoutDdr(hz);
+  if (!panelUnavailable && hz > from && voteScanoutDdr(hz) != kIOReturnSuccess) {
+    IOLockUnlock(flipLock);
+    return kIOReturnNotReady;
+  }
   const modes::Options options{.db = refresh::Db(gA.refreshDb), .boe = gBoe, .hwGatedAhb = gA.ahbVote == 1,
                                .panelUnavailable = panelUnavailable, .fixedHz = gA.modeHz, .runtime = runtime,
                                .nativeModes = nativeModes, .previousHz = previousHz};
@@ -1064,7 +1074,16 @@ IdleOutcome doIdleSwitch(unsigned hz, idle::Reason why)
     IOLockUnlock(gLock);
     return IdleOutcome::failed;
   }
-  if (hz > from) voteScanoutDdr(hz);
+  if (hz > from && voteScanoutDdr(hz) != kIOReturnSuccess) {
+    IOLockUnlock(flipLock);
+    IOLockLock(gLock);
+    gS.idleInFlight = false;
+    gS.idleStats.lastWhy = "the scanout DDR vote failed";
+    ++gS.idleStats.retries;
+    IOLockWakeup(gLock, &gS.idle, false);
+    IOLockUnlock(gLock);
+    return IdleOutcome::retry;
+  }
   const modes::Options options{.db = refresh::Db(gA.refreshDb), .boe = gBoe, .hwGatedAhb = gA.ahbVote == 1,
                                .panelUnavailable = false, .fixedHz = gA.modeHz, .runtime = true, .previousHz = from,
                                .vfpFamily = true};
@@ -1748,7 +1767,19 @@ bool panelWake()
     return false;
   }
   refreshPanelOptions();
-  if (gEnginesStopped) voteScanoutDdr(gHz ? gHz : modes::kInheritedModeHz);
+  if (gEnginesStopped) {
+    const unsigned hz = gHz ? gHz : modes::kInheritedModeHz;
+    // Retry before sleep-out, within the synchronous wake's reply budget.
+    for (unsigned attempt = 0; voteScanoutDdr(hz) != kIOReturnSuccess; ++attempt) {
+      if (attempt == 4) {
+        ++gPanelWakeFails;
+        flipPanelEnd(true);   // The panel is still asleep. Keep the presentation pause set by panelSleep().
+        publish();
+        return false;
+      }
+      IOSleep(25);
+    }
+  }
   panel::TraceRing *trace = beginPanelTrace();
   const panel::Result r = panel::panelOn(gIo, gPath, gPanelOptions, gEnginesStopped, gPanelFetch, trace);
   finishPanelTrace(trace, true, r);
