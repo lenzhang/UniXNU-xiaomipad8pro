@@ -49,17 +49,20 @@ case "$out/" in "$root/"*) echo 'output must be outside the worktree' >&2; exit 
 xcrun clang++ -O1 -std=c++17 -fobjc-arc "$here/../../turnip-a830/render_trace_host.mm" \
     -framework Foundation -framework Metal -framework IOSurface -framework CoreGraphics \
     -framework ImageIO -framework QuartzCore -framework CoreVideo -framework CoreText -o "$out/render-trace-host"
-for effect in fill displacement highlight shadow inner-shadow all; do
+for effect in fill displacement highlight shadow inner-shadow all clock; do
     mkdir -p "$out/reference/$effect"
     env CA_MODE=1 CA_GLASS_TEXT="$effect" CA_GLASS_TEXT_OUT="$out/reference/$effect" \
         "$out/render-trace-host" system 960 540 "$out/reference/$effect/result.png" \
         >"$out/reference/$effect/state.log" 2>&1
-    if ! rg -q 'glass_text variant=' "$out/reference/$effect/state.log" || \
-       ! rg -q 'pipeline .*(fixed_frag_lph_cp[fh]|_Idfr|glass_background_|Tdff|Tdfs|Tdfh|Tkfh|Tdfd)' "$out/reference/$effect/state.log"; then
-        echo "FAIL: $effect did not reach the glyph SDF/fixed shader scene" >&2
+    state="$out/reference/$effect/state.log"
+    if ! rg -Fq "glass_text variant=$effect " "$state" ||
+       ! rg -q 'pipeline .*(sdf_gen_field_lph|sdf_gen_gradients_lph)' "$state" ||
+       ! rg -q 'pipeline .*(fixed_frag_lph_cp[fh]|_Idfr|glass_background_|Tdff|Tdfs|Tdfh|Tkfh|Tdfd)' "$state"; then
+        echo "FAIL: $effect did not generate and composite a glyph SDF" >&2
+        tail -20 "$state" >&2
         exit 1
     fi
-    if rg -q 'PIPELINE FAILED|FAIL:|MISSING ' "$out/reference/$effect/state.log"; then
+    if rg -q 'PIPELINE FAILED|FAIL:|MISSING ' "$state"; then
         echo "FAIL: $effect has a shader/device error; inspect state.log" >&2
         exit 1
     fi
@@ -77,5 +80,5 @@ highlight = (out / 'highlight/result.bgra').read_bytes()
 if len(fill) != 960 * 540 * 4 or len(highlight) != len(fill) or fill == highlight:
     raise SystemExit('FAIL: fill/highlight pixels are absent or identical; no effect isolation')
 PY
-echo "REFERENCE READY: $out/reference; inspect six PNGs and state.log pass chains."
+echo "REFERENCE READY: $out/reference; inspect the PNGs and state.log pass chains."
 echo 'Mock results validate calls/state/compilation only; they do not execute A830 shaders.'
