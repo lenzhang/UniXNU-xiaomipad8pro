@@ -1107,8 +1107,15 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
             auto& chunk = commands->chunks[index];
             if (!batch.empty()) {
                 auto probe = batch_wire;
-                if (!merge_wire(probe, chunk.wire))
+                if (!merge_wire(probe, chunk.wire)) {
+                    switch (merge_refusal(batch_wire, chunk.wire)) {
+                    case MergeRefusal::fence: ++batch_stats.split_fence; break;
+                    case MergeRefusal::buffers: ++batch_stats.split_buffers; break;
+                    case MergeRefusal::accesses: ++batch_stats.split_accesses; break;
+                    case MergeRefusal::other: ++batch_stats.split_other; break;
+                    }
                     last = flush_batch_locked(retired);
+                }
             }
             if (batch.empty())
                 batch_wire = {};
@@ -1122,8 +1129,10 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
             chunk.submitted = false;
             chunk.retired_ok = false;
             batch.push_back({commands, RenderResidencyScope::current_, index, 0});
-            if (batch.size() >= batch_chunks_max)
+            if (batch.size() >= batch_chunks_max) {
+                ++batch_stats.split_cap;
                 last = flush_batch_locked(retired);
+            }
         }
         return last;
     }
@@ -1141,6 +1150,7 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
     for (size_t index = 0; index < commands->chunks.size(); ++index) {
         if (can_pipeline && inflight_jobs(pending) >= max_inflight_chunks)
             retire_for_slot_locked(retired);
+        ++batch_stats.unbatched_passes;
         auto& chunk = commands->chunks[index];
         auto wire = chunk.wire;
         const bool manifest = wire.manifest_flags != 0;
@@ -1376,6 +1386,17 @@ void Device::retire_for_slot_locked(std::vector<PendingSubmission>& retired)
         check(NativeAdrenoAbiFenceDiscarded, "PianoA830 render fence discarded by GPU recovery");
 }
 
+MergeRefusal merge_refusal(const NativeAdrenoAbiSubmitManifest& merged, const NativeAdrenoAbiSubmitManifest& chunk)
+{
+    if (merged.manifest_flags != chunk.manifest_flags || merged.base.queue != chunk.base.queue)
+        return MergeRefusal::other;
+    if (merged.base.wait_fence || chunk.base.wait_fence)
+        return MergeRefusal::fence;
+    if (size_t(merged.base.buffer_count) + chunk.base.buffer_count > NativeAdrenoAbiMaxBuffers)
+        return MergeRefusal::buffers;
+    return MergeRefusal::accesses;
+}
+
 uint64_t Device::flush_batch_locked(std::vector<PendingSubmission>& retired, size_t inflight_limit)
 {
     if (batch.empty())
@@ -1387,8 +1408,16 @@ uint64_t Device::flush_batch_locked(std::vector<PendingSubmission>& retired, siz
         batch.clear();
         throw std::runtime_error("PianoA830 render queue is lost");
     }
-    while (!pending.empty() && inflight_jobs(pending) >= inflight_limit)
-        retire_for_slot_locked(retired);
+    if (!pending.empty() && inflight_jobs(pending) >= inflight_limit) {
+        const auto started = std::chrono::steady_clock::now();
+        while (!pending.empty() && inflight_jobs(pending) >= inflight_limit)
+            retire_for_slot_locked(retired);
+        ++batch_stats.slot_waits;
+        batch_stats.slot_wait_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - started).count());
+    }
+    ++batch_stats.batched_jobs;
+    batch_stats.batched_passes += batch.size();
     auto entries = std::move(batch);
     batch.clear();
     auto wire = batch_wire;
