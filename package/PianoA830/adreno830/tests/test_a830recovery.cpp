@@ -411,6 +411,45 @@ static void quiet()
     gOps.retired=gOps.lastSubmitted;
 }
 
+static void testIfpcFallbackMode()
+{
+    adreno830_profile_value=A830ProfileAnnibale;
+    A830PowerOps ops=gPowerOps;
+    ops.gmuStart=[](void *,const A830GmuStartArgs *args,uint16_t *step) {
+        const IOReturn result=opGmuStart(nullptr,args,step);
+        if(result==kIOReturnSuccess) {
+            CHECK(args->negotiatedIfpc);
+            *args->negotiatedIfpc=false;
+            gOps.oobDepth=1;   /* ACTIVE retains the startup hold in annibale */
+            gHw.at(A830PowerWinGmu,M(A8XX_GMUCX_RPMH_POWER_STATE))=A830_GMU_RPMH_POWER_STATE_ACTIVE;
+            gHw.at(A830PowerWinGmu,M(A8XX_GMUCX_GFX_PWR_CLK_STATUS))=0;
+        }
+        return result;
+    };
+    ops.gmuForceOff=[](void *) {gOps.oobDepth=0;return opForceOff(nullptr);};
+    for(const bool initiallyEnabled:{false,true}) {
+        A830PowerConfig config;
+        config.ifpc=initiallyEnabled;config.slumber=A830SlumberCxKeep;
+        boot(A830RecoveryConfig{},config,gRecoveryOps,ops);
+        quiet();
+        if(initiallyEnabled) {
+            gHw.at(A830PowerWinGmu,M(A8XX_GMUCX_RPMH_POWER_STATE))=A830_GMU_RPMH_POWER_STATE_IFPC;
+            gHw.at(A830PowerWinGmu,M(A8XX_GMUCX_GFX_PWR_CLK_STATUS))=A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF;
+        } else gOps.oobDepth=1;
+        CHECK(gPower.enterSlumber(A830SlumberCxKeep)==kIOReturnSuccess && gOps.oobDepth==0);
+        CHECK(gPower.acquire()==kIOReturnSuccess && gOps.lastArgs.ifpc==initiallyEnabled && !gPower.ifpcActive() &&
+              gPower.gmuEpoch()==2 && gOps.oobDepth==1);
+        gPower.release();
+        CHECK(gRecovery.recover(A830FaultHang,0)==kIOReturnSuccess && gPower.phase()==A830PowerActive &&
+              !gOps.lastArgs.ifpc && !gPower.ifpcActive() && gPower.gmuEpoch()==3 && gOps.oobDepth==1);
+        CHECK(gPower.acquire()==kIOReturnSuccess);
+        gPower.release();
+        CHECK(gOps.count("cpStart")==2 && gOps.count("secureResume")==2);
+    }
+    adreno830_profile_value=A830ProfileDesign;
+    std::printf("PASS: P1 wake and recovery continue in ACTIVE after boot or wake negotiates IFPC off\n");
+}
+
 static void testSlumberInteraction()
 {
     /* A wake failure goes to the recovery through the fault sink; CX is off, so the recovery powers it up, restores
@@ -603,6 +642,7 @@ int main()
     testMinimalRecovery();
     testGxOff();
     testIfpcDuringRecovery();
+    testIfpcFallbackMode();
     testRateLimit();
     testCauseMatrix();
     testCauseNames();

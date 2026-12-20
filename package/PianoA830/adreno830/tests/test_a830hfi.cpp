@@ -424,10 +424,25 @@ static void testTolerated()
     /* ... and fatal for the IFPC on form. */
     boot(hfi);
     fw.scripts[A830_HFI_H2F_FEATURE_CTRL].status=A830_HFI_V5_ERROR_TIMEOUT;
-    A830HfiStartOptions options={A830HfiStartIfpc,2,2,0x1680,0};
+    uint16_t ifpcFailure=0;
+    A830HfiStartOptions options={A830HfiStartIfpc,2,2,0x1680,0,&ifpcFailure};
     CHECK(hfi.start(tables,options)==kIOReturnIOError);
     CHECK(hfi.failure().step==0x15 && hfi.failure().reason==A830ReasonHfiStatus && hfi.failure().value==6 &&
-          hfi.failure().hdr==0x0030040B && !hfi.started() && fw.received.size()==3);
+          hfi.failure().hdr==0x0030040B && !hfi.started() && fw.received.size()==3 && ifpcFailure==A830ReasonHfiStatus);
+    expectCommand(2,0x0030040B,{9,1,0x1680});
+
+    boot(hfi);
+    fw.scripts[A830_HFI_H2F_FEATURE_CTRL].drop=true;
+    CHECK(hfi.start(tables,options)==kIOReturnTimeout && ifpcFailure==A830ReasonTimeout && !hfi.started());
+    boot(hfi);
+    CHECK(hfi.start(tables,options)==kIOReturnSuccess && hfi.started() && ifpcFailure==0);
+
+    boot(hfi);
+    fw.scripts[A830_HFI_H2F_FEATURE_CTRL].before={{A830_HFI_HDR(A830_HFI_F2H_ERR,A830_HFI_MSG_CMD,2,0),8}};
+    CHECK(hfi.start(tables,options)==kIOReturnIOError && ifpcFailure==0 && hfi.failure().reason==A830ReasonF2hError);
+    boot(hfi);
+    fw.scripts[A830_HFI_H2F_CORE_FW_START].drop=true;
+    CHECK(hfi.start(tables,options)==kIOReturnTimeout && ifpcFailure==0 && hfi.status(A830HfiM5Ifpc)==0);
 }
 
 static void testFailures()
@@ -787,8 +802,10 @@ static void testAnnibaleStrict()
     CHECK(hfi.start(annibaleTables,1,2)==kIOReturnIOError && hfi.failure().value==8 && hfi.status(5)==8);
     boot(hfi);
     fw.ackDwords[A830_HFI_H2F_FEATURE_CTRL]=3;
-    CHECK(hfi.start(annibaleTables,1,2)==kIOReturnIOError && hfi.failure().step==0x15 && hfi.failure().value==3 &&
-          hfi.failure().expect==4 && hfi.status(5)==A830HfiStatusNone);
+    uint16_t ifpcFailure=A830ReasonTimeout;
+    const A830HfiStartOptions options={A830HfiStartIfpc,1,2,0x1680,0,&ifpcFailure};
+    CHECK(hfi.start(annibaleTables,options)==kIOReturnIOError && hfi.failure().step==0x15 && hfi.failure().value==3 &&
+          hfi.failure().expect==4 && hfi.status(5)==A830HfiStatusNone && ifpcFailure==0);
     boot(hfi);
     fw.ackDwords[A830_HFI_H2F_TABLE]=2;
     CHECK(hfi.start(annibaleTables,1,2)==kIOReturnIOError && hfi.failure().step==0x11 && hfi.failure().value==2 &&
