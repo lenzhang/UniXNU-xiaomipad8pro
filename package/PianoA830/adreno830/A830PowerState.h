@@ -66,6 +66,7 @@ struct A830GmuStartArgs {
     bool rsccWake;          /* B3: the last power-down ran the RSCC sleep sequence (4.7.4) */
     bool cxLost;            /* CX collapsed since the last start: TCM and GMU-side registers are gone */
     uint8_t *ackLevel=nullptr,*ackBus=nullptr; // optional actual M9 result after the last-moment R3b cap
+    bool *negotiatedIfpc=nullptr; // actual M5 mode on successful start
 };
 
 /* Line bits of A830PowerOps::irqEnable: the A830IrqOff* bits of Adreno830Status.h. */

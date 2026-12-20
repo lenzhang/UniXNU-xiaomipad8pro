@@ -307,6 +307,7 @@ public:
     IOReturn slumber(const A830GmuSlumberOps &ops);
     /* P2 (IFPC): the RPMH idle level slumber waits for (A830_GMU_RPMH_POWER_STATE_ACTIVE or _IFPC). */
     void setIdleLevel(uint32_t level) {config_.idle_level=level;}
+    void setFenceRange(uint32_t range) {config_.ahb_fence_range=range;}
     /* P2: GMUCX PWR_COL_KEEPALIVE (the GPU interrupt service holds it while it reads GX registers). */
     IOReturn keepalive(bool on);
     /* P2: AHB_FENCE_CTRL == 0 (allow), polled every 1 us at most `polls` times (KGSL: 100). */

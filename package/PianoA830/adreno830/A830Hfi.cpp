@@ -523,14 +523,20 @@ IOReturn A830Hfi::startLocked(const A830VoteTables &tables,const A830HfiStartOpt
     /* M3 (P3): ACD, only after the AOP was told ACD is on (QMP val 1). */
     if((options.flags&A830HfiStartAcd) && (result=acdLocked(tables))!=kIOReturnSuccess)return result;
     /* M5: IFPC. P0 sends the off form explicitly (annibale ordinary mode); KGSL never sends it with IFPC off, so the
-     * firmware default is off and a non-zero answer is only recorded. P2: on with the hysteresis, fatal on error.
+     * firmware default is off and a non-zero answer is only recorded. P2: on with the hysteresis, fail this start on error.
      * annibale: the off form must be answered 0/0 as well (K/adreno8_hfi.c:717, section 14 row 26). */
     const bool ifpc=options.flags&A830HfiStartIfpc;
     const uint32_t feature[3]={A830_HFI_FEATURE_IFPC,ifpc?1u:0u,
                                ifpc?(options.ifpc_hysteresis?options.ifpc_hysteresis:A830_HFI_IFPC_HYSTERESIS):0u};
     if((result=transact(A830_HFI_H2F_FEATURE_CTRL,feature,3,nullptr,StepTransport+A830HfiM5Ifpc,A830HfiM5Ifpc,
-                        !ifpc && !annibale))!=kIOReturnSuccess)
+                        !ifpc && !annibale))!=kIOReturnSuccess) {
+        const uint16_t status=status_[A830HfiM5Ifpc];
+        if(ifpc && options.ifpc_failure &&
+           (failure_.reason==A830ReasonTimeout ||
+            (failure_.reason==A830ReasonHfiStatus && status && status!=A830HfiStatusNone)))
+            *options.ifpc_failure=failure_.reason;
         return result;
+    }
     /* M6 CORE_FW_START {handle 0}. */
     const uint32_t handle=0;
     if((result=transact(A830_HFI_H2F_CORE_FW_START,&handle,1,nullptr,StepTransport+A830HfiM6CoreFwStart,
@@ -572,6 +578,7 @@ IOReturn A830Hfi::start(const A830VoteTables &tables,uint8_t init_level,uint8_t 
 IOReturn A830Hfi::start(const A830VoteTables &tables,const A830HfiStartOptions &options)
 {
     lock();
+    if(options.ifpc_failure)*options.ifpc_failure=0;
     const IOReturn result=startLocked(tables,options);
     unlock();
     return result;

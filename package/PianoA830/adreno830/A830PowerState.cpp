@@ -534,9 +534,12 @@ IOReturn A830PowerState::bringUp(uint8_t &level,uint8_t &bus,bool powerOn,uint16
     /* cxLost stays set until a GMU start succeeds: every attempt after a collapse reloads the whole firmware. */
     limitQualification(level,bus);
     const bool requireLow=__atomic_load_n(&qualificationLow_,__ATOMIC_ACQUIRE) && level==1 && bus==2;
-    const A830GmuStartArgs args={level,bus,config_.ifpc,rsccSlept_,cxLost_,&level,&bus};
+    bool ifpc=config_.ifpc;
+    const A830GmuStartArgs args={level,bus,ifpc,rsccSlept_,cxLost_,&level,&bus,&ifpc};
     result=ops_.gmuStart(ops_.context,&args,subStep);
     if(result!=kIOReturnSuccess)return result;
+    config_.ifpc=ifpc;
+    __atomic_store_n(&ifpcActive_,ifpc,__ATOMIC_RELEASE);
     __atomic_add_fetch(&gmuEpoch_,1u,__ATOMIC_RELEASE);
     if(requireLow && (level!=1 || bus!=2))return kIOReturnIOError;
     if(qualificationLowAtWake_ && level==1 && bus==2) {
@@ -544,7 +547,6 @@ IOReturn A830PowerState::bringUp(uint8_t &level,uint8_t &bus,bool powerOn,uint16
         holdQualificationLow(false);
     }
     rsccSlept_=false;cxLost_=false;cxRestored_=false;
-    __atomic_store_n(&ifpcActive_,config_.ifpc,__ATOMIC_RELEASE);
     at(A830WakeStepCp);
     result=ops_.cpStart(ops_.context,restart?*restart:ops_.lastSubmitted(ops_.context),subStep);
     if(result!=kIOReturnSuccess)return result;

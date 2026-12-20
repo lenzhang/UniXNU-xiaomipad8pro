@@ -158,7 +158,7 @@ Sm8750LlccStatus adreno830_llcc_cpuss_set_wrs(int enable);
 struct A830IfpcCounter {
     uint64_t entries,offNsMin,samples,offSamples;
     uint64_t wakes,wakeFailures,wakeLastUs,wakeMaxUs,keepaliveTimeouts;
-    uint32_t boots,active,gxOff;
+    uint32_t boots,active,negotiated,fallbacks,gxOff;
     uint32_t hwcgValid,hwcgGlobal,hwcgP2s; // cached after secure startup, not live GX reads
     uint32_t hwcgLoads,hwcgTimeouts;
 };

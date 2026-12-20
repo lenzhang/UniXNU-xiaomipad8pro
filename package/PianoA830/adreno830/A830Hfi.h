@@ -77,6 +77,7 @@ struct A830HfiStartOptions {
     uint8_t level,bus;          /* M9 GX_BW_PERF_VOTE: GMU level (1..levels) and DDR level; 0xFF = no vote */
     uint32_t ifpc_hysteresis;   /* A830HfiStartIfpc: 0x1680 (300 us of XO) */
     uint32_t hfi_version;       /* DTCM HFI version read at B5; 0 = read it here */
+    uint16_t *ifpc_failure=nullptr; /* reason for an enabled M5 rejection or ACK timeout */
 };
 
 enum : uint16_t {
