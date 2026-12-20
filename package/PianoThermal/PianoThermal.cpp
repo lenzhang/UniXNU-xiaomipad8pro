@@ -1743,6 +1743,7 @@ class PianoThermal : public IOService {
   uint32_t describeReply_[scmi::kPayloadWords - 1];
   PollLoop poll_;
   CpuDomainPolicy cpuPolicy_{};
+  ZoneReadings zoneReadings_[kDomains] = {};   // each cluster's cpu-* zones of the last sweep (beside cpuPolicy_.thermal[d])
   Monitor monitor_;
   Policy policy_;
   int32_t peakDeci_ = 0;
@@ -3041,7 +3042,8 @@ void PianoThermal::cpuUpdateSocLimit()
   }
   const bool bridgeReleaseBand = trips.coolRecovery && config.pstate == perf::PowerState::acStrong;
   for (unsigned d = 0; d < kDomains; ++d) {
-    config.thermal[d] = clusterThermal(m, d, trips, critical);
+    config.thermal[d] = clusterThermal(m, d, trips, critical, &zoneReadings_[d]);
+    governor_[d].bindZones(&zoneReadings_[d]);
     governor_[d].setBridgeReleaseBand(bridgeReleaseBand);
     governor_[d].setJunctionStages(clusterJunctionStages(d, trips));
   }

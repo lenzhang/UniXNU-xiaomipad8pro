@@ -16,7 +16,8 @@
 //           4089.6 MHz), the thermal limit); floor piano-cpufreq-min0/1. A ceiling that drops applies at once.
 // thermal limit (both modes; thermal() is called on every sensor poll): with setProportionalJunction(true) (PianoThermal.cpp:
 //   machdep.piano_cpufreq_prop_junction, default 0) the 4-stage proportional closed loop of ProportionalJunction.h; else a
-//   step_wise ladder (Cluster.h) per poll on the trend of hottestDeci against the previous call: tripped is set at
+//   step_wise ladder (thermalLadder) per poll, decided per cpu-* zone on that zone's own trend (Linux: one instance per zone) with
+//   the deepest zone target applied (the cooling device's max over its instances); the rules below are per zone: tripped is set at
 //   hotExcessDeci >= 0 (piano-cpufreq-hot, 95 C in every power state: the stock die trip, Envelope.h kMaxJunctionC;
 //   never above a zone's stock passive trip, 105/118 C; 0 = stock trips)
 //   and cleared only when under the active release point and falling (limit -> top). At/over the
@@ -196,6 +197,16 @@ struct TickInput {
   PowerSource power;
   uint32_t demandKhz = 0;  // the WALT-like demand (Perf.h WaltCore; kHz-equivalent work): when set, the need is demand / target
   uint64_t windowNs = 0, downHoldNs = 0;  // adaptive perf: elapsed time, rather than a fixed number of equal-size windows
+};
+
+// Each cpu-* zone of a cluster for one poll, in map order: its reading and its own trip and release point. Cluster.h
+// clusterThermal fills it beside the cluster's ThermalInput; the Governor bound to it (Governor::bindZones) decides its step_wise
+// ladder per zone from it (Linux: one step_wise instance per zone, the cooling device takes the deepest target). Kept outside
+// ThermalInput so that the input stays small in the callers' 384-byte frames.
+struct ZoneReadings {
+  static constexpr unsigned kMax = 12;
+  uint8_t count = 0;
+  int16_t deci[kMax] = {}, hotDeci[kMax] = {}, releaseDeci[kMax] = {};
 };
 
 // The cluster's temperature against its trips (Cluster.h computes it from a poll).
@@ -495,49 +506,12 @@ class Governor {
   bool thermal(const ThermalInput &in, uint64_t nowMs, const junction::Loop *peer = nullptr)
   {
     if (proportional_) return thermalProportional(in, nowMs, peer);
-    const uint8_t before = limit_;
-    const unsigned top = count_ - 1u;
-    if (!in.valid || in.cut) {
-      limit_ = 0;
-      ladderTripped_ = true;
-      ladderLastDeci_ = in.valid ? in.hottestDeci : kNoLastDeci;
-      return limit_ != before;
-    }
-    const bool hasPrev = ladderLastDeci_ != kNoLastDeci;
-    const bool rising = hasPrev && in.hottestDeci > ladderLastDeci_;
-    const bool falling = hasPrev && in.hottestDeci < ladderLastDeci_;
-    ladderLastDeci_ = in.hottestDeci;
-    if (in.hotExcessDeci >= 0) {
-      const bool first = !ladderTripped_;
-      ladderTripped_ = true;
-      if (in.hotExcessDeci >= kLadderBackstopDeci || first || !hasPrev || rising) {
-        if (limit_ > 0) {
-          --limit_;
-          ++ladderDown_;
-        }
-      } else if (falling) {
-        const unsigned maxLimit = top > 0 ? top - 1u : 0u;
-        if (limit_ < maxLimit) {
-          ++limit_;
-          ++ladderUp_;
-        }
-      }
-    } else if (!ladderTripped_) {
-      limit_ = uint8_t(top);
-    } else if (in.releaseExcessDeci < 0) {
-      if (falling) {
-        limit_ = uint8_t(top);
-        ladderTripped_ = false;
-        ++ladderClears_;
-      }
-    } else if (falling) {
-      if (limit_ < top) {
-        ++limit_;
-        ++ladderUp_;
-      }
-    }
-    return limit_ != before;
+    return thermalLadder(in);
   }
+
+  // The cluster's per-zone readings for the step_wise ladder (Cluster.h clusterThermal fills them beside each poll's input; null or
+  // count 0: the ladder decides on the input's single hottest series as one zone). Each thermal() call reads them as they are then.
+  void bindZones(const ZoneReadings *zones) { zones_ = zones; }
 
   // The two domains share one TSENS sweep. Update both local loops before either consumes a peer cap.
   // A skipped domain accrues no cooling time. Faults and the uncoupled ladder keep their single-domain path.
@@ -748,9 +722,13 @@ class Governor {
   void clearDown() { lowTicks_ = pending_ = 0; lowTimeNs_ = 0; }
   static constexpr int32_t kNoLastDeci = INT32_MIN;
   static constexpr int32_t kLadderBackstopDeci = 50;
-  int32_t ladderLastDeci_ = kNoLastDeci;
+  static constexpr int8_t kNoTarget = -1;   // a zone without a target (Linux THERMAL_NO_TARGET): not tripped
   uint32_t ladderDown_ = 0, ladderUp_ = 0, ladderClears_ = 0;
   bool ladderTripped_ = false;
+  uint8_t ladderZones_ = 0;   // the zone count the per-zone state belongs to (0: not seeded)
+  const ZoneReadings *zones_ = nullptr;   // bindZones: the cluster's per-zone readings (null: the input's single series)
+  int32_t zoneLast_[ZoneReadings::kMax] = {};
+  int8_t zoneTarget_[ZoneReadings::kMax] = {};   // throttle state (levels under the top) or kNoTarget
   bool proportional_ = false;
   junction::Loop junction_;
   junction::Coupling coupling_;
@@ -769,8 +747,8 @@ class Governor {
   [[gnu::noinline]] void resetThermal()
   {
     ladderTripped_ = false;
-    ladderLastDeci_ = kNoLastDeci;
     ladderDown_ = ladderUp_ = ladderClears_ = 0;
+    seedZones(0);
     resetJunction();
   }
 
@@ -780,8 +758,92 @@ class Governor {
     resetJunction();
     if (!on) {
       ladderTripped_ = limit_ < count_ - 1u;
-      ladderLastDeci_ = kNoLastDeci;
+      seedZones(0);
     }
+  }
+
+  // The per-zone state for `zones` zones from the cluster's present limit: every zone holds the present throttle while the ladder
+  // is tripped (none otherwise), no previous reading (unknown trend).
+  void seedZones(unsigned zones)
+  {
+    const int8_t state = ladderTripped_ ? int8_t(count_ - 1u - limit_) : kNoTarget;
+    for (unsigned z = 0; z < ZoneReadings::kMax; ++z) {
+      zoneTarget_[z] = z < zones ? state : kNoTarget;
+      zoneLast_[z] = kNoLastDeci;
+    }
+    ladderZones_ = uint8_t(zones);
+  }
+
+  void zoneReading(const ThermalInput &in, unsigned z, int32_t &deci, int32_t &hot, int32_t &release)
+  {
+    if (!zones_ || !zones_->count) {
+      deci = in.hottestDeci;
+      hot = in.hottestDeci - in.hotExcessDeci;
+      release = in.hottestDeci - in.releaseExcessDeci;
+      return;
+    }
+    deci = zones_->deci[z];
+    hot = zones_->hotDeci[z];
+    release = zones_->releaseDeci[z];
+  }
+
+  // The step_wise ladder, one decision per zone and poll (Linux gov_step_wise.c get_target_state per thermal instance, from the
+  // cooling device's present state cur = top - limit), the cluster's limit = the deepest zone target (thermal_cdev_update: the
+  // max over the instances). Per zone, on its own trend (its reading against its previous one):
+  //   at/over its trip: first crossing, unknown trend, rising, or >= trip + 5 C (backstop) -> cur + 1; falling -> cur - 1 but at
+  //     least one level of throttle; stable -> keep its target;
+  //   tripped under its trip: under its release point and falling -> no target (cleared); in the band and falling -> cur - 1;
+  //     else keep its target; not tripped under its trip: no target.
+  // All zones decide from the same cur (one TSENS sweep), so the limit moves at most one level down per poll; a zone at/over the
+  // trip and rising holds the throttle against another zone that falls, which the single hottest series could not (the hottest
+  // zone changing between polls reads as rising/falling noise: the pad1 Step 83 Weather dither, 335 down / 342 up at 98-99 C).
+  // Invalid reading or cut: the slowest level at once, every zone tripped at the deepest target.
+  [[gnu::noinline]] bool thermalLadder(const ThermalInput &in)
+  {
+    const uint8_t before = limit_;
+    const unsigned top = count_ - 1u;
+    const unsigned given = zones_ ? zones_->count : 0u;
+    const unsigned zones = given ? (given < ZoneReadings::kMax ? given : ZoneReadings::kMax) : 1u;
+    if (zones != ladderZones_) seedZones(zones);
+    if (!in.valid || in.cut) {
+      limit_ = 0;
+      ladderTripped_ = true;
+      for (unsigned z = 0; z < zones; ++z) {
+        int32_t deci, hot, release;
+        zoneReading(in, z, deci, hot, release);
+        zoneTarget_[z] = int8_t(top);
+        zoneLast_[z] = in.valid ? deci : kNoLastDeci;
+      }
+      return limit_ != before;
+    }
+    const int cur = int(top) - int(limit_);
+    const int up = cur + 1 < int(top) ? cur + 1 : int(top);
+    const int keepOne = top ? 1 : 0;
+    int deepest = kNoTarget;
+    for (unsigned z = 0; z < zones; ++z) {
+      int32_t deci, hot, release;
+      zoneReading(in, z, deci, hot, release);
+      const bool hasPrev = zoneLast_[z] != kNoLastDeci;
+      const bool rising = hasPrev && deci > zoneLast_[z];
+      const bool falling = hasPrev && deci < zoneLast_[z];
+      zoneLast_[z] = deci;
+      int target = zoneTarget_[z];
+      if (deci >= hot) {
+        if (deci - hot >= kLadderBackstopDeci || target == kNoTarget || !hasPrev || rising) target = up;
+        else if (falling) target = cur - 1 > keepOne ? cur - 1 : keepOne;
+      } else if (target != kNoTarget && falling) {
+        target = deci < release ? kNoTarget : (cur > 0 ? cur - 1 : 0);
+      }
+      zoneTarget_[z] = int8_t(target);
+      if (target > deepest) deepest = target;
+    }
+    const bool tripped = deepest != kNoTarget;
+    limit_ = uint8_t(tripped ? int(top) - deepest : int(top));
+    if (limit_ < before) ladderDown_ += before - limit_;
+    else if (limit_ > before && tripped) ladderUp_ += limit_ - before;
+    if (ladderTripped_ && !tripped) ++ladderClears_;
+    ladderTripped_ = tripped;
+    return limit_ != before;
   }
 
   // The proportional loop's limit: the slowest level without a reading or at a cut (as the ladder), else the coupled ceiling.

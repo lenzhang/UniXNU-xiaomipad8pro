@@ -9,7 +9,8 @@
 // piano-cpufreq-release (default 5 C under the ceiling; with the stock trips each zone's hysteresis, 5 or 8 C), and against the
 // critical threshold (125 C - piano-thermal-margin, or piano-cpufreq-cut). hotDeci 0 is the stock trips (the old behaviour).
 // With the optional proportional junction loop (ProportionalJunction.h) the Governor reads only hottestDeci, valid and cut from
-// this input and its thresholds from clusterJunctionStages(); the trip / release excesses drive the step-wise ladder.
+// this input and its thresholds from clusterJunctionStages(); the step-wise ladder decides per zone on each zone's own reading,
+// trip and release point (Governor.h thermalLadder: Linux step_wise per zone, the deepest zone target applies).
 // Ubuntu's history: one prime-core load heats a zone at ~200 C/s, so Linux polls these zones every 10 ms while passive;
 // PianoThermal's poll tiers are pollTier() below.
 #ifndef PIANO_THERMAL_CLUSTER_H
@@ -62,12 +63,25 @@ inline int32_t sensorRelease(const Sensor &sn, const ClusterTrips &t)
   return release;
 }
 
-inline ThermalInput clusterThermal(const Monitor &m, unsigned cluster, const ClusterTrips &t, bool critical)
+static_assert(kMap[0].cpuLast - kMap[0].cpuFirst + 1 <= int(ZoneReadings::kMax) &&
+                  kMap[1].cpuLast - kMap[1].cpuFirst + 1 <= int(ZoneReadings::kMax),
+              "every cpu-* zone of a cluster has its own step_wise state");
+
+// The cluster's input for one poll: the aggregate (valid, cut, the maximum excesses and reading) and, with zones, every cpu-*
+// zone's own reading, trip and release point for the per-zone step_wise ladder (Governor.h bindZones / thermalLadder).
+inline ThermalInput clusterThermal(const Monitor &m, unsigned cluster, const ClusterTrips &t, bool critical,
+                                   ZoneReadings *zones = nullptr)
 {
   ThermalInput in{false, -100000, -100000, critical};
   if (cluster > 1) return in;
   const Controller &k = kMap[cluster];
   in.valid = true;
+  if (zones) {
+    // Every cpu-* zone has its slot whether or not it read this poll (a stale one makes the input invalid: the slowest level).
+    const unsigned last = k.cpuLast < k.count ? k.cpuLast : k.count - 1u;
+    *zones = ZoneReadings{};
+    zones->count = uint8_t(last >= k.cpuFirst ? last - k.cpuFirst + 1u : 0u);
+  }
   for (unsigned s = k.cpuFirst; s <= k.cpuLast && s < k.count; ++s) {
     if (!m.fresh(cluster, s)) {
       in.valid = false;
@@ -78,6 +92,12 @@ inline ThermalInput clusterThermal(const Monitor &m, unsigned cluster, const Clu
     const int32_t hot = sensorHot(sn, t);
     const int32_t release = sensorRelease(sn, t);
     const int32_t cut = t.cutDeci ? t.cutDeci : sn.criticalDeci - t.marginDeci;
+    const unsigned z = s - k.cpuFirst;
+    if (zones && z < ZoneReadings::kMax) {
+      zones->deci[z] = int16_t(d < -32768 ? -32768 : d > 32767 ? 32767 : d);
+      zones->hotDeci[z] = int16_t(hot);
+      zones->releaseDeci[z] = int16_t(release);
+    }
     if (d > in.hottestDeci) in.hottestDeci = d;
     if (d - hot > in.hotExcessDeci) in.hotExcessDeci = d - hot;
     if (d - release > in.releaseExcessDeci) in.releaseExcessDeci = d - release;
