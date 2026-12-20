@@ -765,16 +765,6 @@ void testWakeReadHandoff()
   tty.open = true;
   CHECK(!bt_tty_session_attach(&tty, 0));
   CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended));
-  CHECK(!bt_tty_session_close(&tty));  // PM already held the file. Wake still brings the radio up.
-  CHECK(!tty.closing && !tty.user_off);
-  CHECK(bt_tty_session_resume(&tty));
-  CHECK(bt_tty_session_result(&tty, 0));
-  CHECK(bt_tty_session_read_status(&tty, tty.generation, false) == ENXIO);
-
-  tty.open = true;
-  CHECK(bt_tty_session_request_on(&tty, true) && bt_tty_session_result(&tty, 0));
-  CHECK(!bt_tty_session_attach(&tty, 0));
-  CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended));
   CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtyShuttingDown));  // Shutdown during sleep retires the held file as before.
   CHECK(!bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended));
   CHECK(!bt_tty_session_resume(&tty) && !bt_tty_session_result(&tty, 0));
@@ -790,6 +780,79 @@ void testWakeReadHandoff()
   CHECK(!bt_tty_session_request_on(&closing, true));
   bt_tty_session_closed(&closing, EIO);
   CHECK(closing.boot == EIO && closing.user_off && !bt_tty_session_result(&closing, 0));
+}
+
+void testCloseDuringSleepEntry()
+{
+  for (const bool wakeBeforeCloseCompletes : {false, true}) {
+    BtTtySession tty{};
+    tty.open = true;
+    CHECK(!bt_tty_session_attach(&tty, 0));
+    const uint64_t file = tty.generation;
+    CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended));
+    CHECK(tty.held && tty.attached);
+
+    // PM has fenced the tty and has yet to park the radio. A true return
+    // sends the final close through the synchronous UART-owner callback.
+    CHECK(bt_tty_session_close(&tty));
+    CHECK(tty.user_off && tty.closing && tty.boot == ENETDOWN);
+    CHECK(!tty.held && !tty.attached && tty.generation != file);
+    CHECK(bt_tty_session_read_status(&tty, file, false) == ENXIO);
+
+    // After PM parks the radio, wake and the close callback can take the
+    // owner lock in either order.
+    if (!wakeBeforeCloseCompletes) bt_tty_session_closed(&tty, 0);
+    CHECK(bt_tty_session_resume(&tty) && tty.user_off && tty.boot == ENETDOWN);
+    if (wakeBeforeCloseCompletes) {
+      CHECK(!bt_tty_session_request_on(&tty, true));
+      bt_tty_session_closed(&tty, 0);
+    }
+    CHECK(!tty.closing && tty.user_off && !bt_tty_session_result(&tty, 0));
+    CHECK(bt_tty_session_request_on(&tty, true) && bt_tty_session_result(&tty, 0));
+  }
+}
+
+void testCloseDuringWakeDownload()
+{
+  struct WakeBoard : Board {
+    BtTtySession tty{};
+    bool closeStarted = false;
+    bool stopRequested = false;
+  } board;
+  Hw hw = hwFor(board);
+  const FwIo fw = fwFor(board);
+  Options options;
+  options.level = 4;
+  Bringup bt;
+  std::array<uint8_t, kNvmMaxBytes> scratch{};
+  BtTtySession &tty = board.tty;
+
+  CHECK(bringUp(bt, hw, options, fw, scratch.data(), scratch.size()) == kBtOk);
+  tty.open = true;
+  CHECK(!bt_tty_session_attach(&tty, 0));
+  CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended));
+  safeOff(bt, hw, options, PowerOff::sleep);
+  CHECK(bt_tty_session_resume(&tty) && tty.held && !tty.user_off);
+
+  // Admit the close inside the worker's firmware transfer. The tty's stop
+  // return sends completion through the owner lock, which the climb holds.
+  hw.cancelled = [](void *ctx) {
+    auto &b = *static_cast<WakeBoard *>(static_cast<Board *>(ctx));
+    if (!b.closeStarted && b.chip.segments[Sim::kPatch] == 1) {
+      CHECK(b.powered && b.tty.held && !b.chip.segments[Sim::kNvm]);
+      b.closeStarted = true;
+      b.stopRequested = bt_tty_session_close(&b.tty);
+    }
+    return false;
+  };
+  CHECK(bringUp(bt, hw, options, fw, scratch.data(), scratch.size()) == kBtOk);
+  CHECK(board.closeStarted && board.stopRequested && tty.closing && tty.user_off);
+  CHECK(board.powered && !bt_tty_session_result(&tty, 0));
+  CHECK(!bt_tty_session_request_on(&tty, true));
+  safeOff(bt, hw, options);
+  bt_tty_session_closed(&tty, 0);
+  CHECK(!board.powered && !board.mActive && !board.sActive);
+  CHECK(!tty.closing && tty.user_off && tty.boot == ENETDOWN);
 }
 
 void testSleepHoldsFile()
@@ -1098,10 +1161,12 @@ int main()
   testGeniCancelAndAbort();
   testConnectedSleepAndCoexistence();
   testWakeReadHandoff();
+  testCloseDuringSleepEntry();
+  testCloseDuringWakeDownload();
   testSleepHoldsFile();
   testRuntimeFaultReadHandoff();
   testRuntimeFaultRecovery();
   testFaultSleepRailHandoff();
   testDownloadsAndPowerCycles();
-  std::puts("PASS 14 cases covering NVM, HCI and UART, runtime toggles with Wi-Fi, shared-rail sleep handoff, and tty reopen");
+  std::puts("PASS 16 cases covering NVM, HCI and UART, runtime toggles with Wi-Fi, shared-rail sleep handoff, and tty reopen");
 }
