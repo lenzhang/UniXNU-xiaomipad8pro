@@ -31,8 +31,10 @@ int main()
         uint32_t blocked=0;
         assert(queue.select(waiting[0],0,blocked)==Dispatch::WaitFence && blocked==1);
         queue.append(display);
+        assert(queue.next()==&display);
         assert(queue.select(waiting[0],0,blocked)==Dispatch::Wait);
         publish(queue,display,0,2);
+        assert(queue.next()==&waiting[0]);
         for(unsigned i=0;i<n;++i) {
             if(i+1<n)assert(queue.select(waiting[i+1],i+1,blocked)==Dispatch::Wait);
             publish(queue,waiting[i],i?i+2:1,i+3);
@@ -44,14 +46,18 @@ int main()
     // turn. A retry consumes no credit and another app cannot jump the FIFO.
     Dispatch queue;
     int otherApp=0;
-    Dispatch::Request appA{&app},appB{&otherApp},displayA{&scanout},displayB{&scanout};
+    Dispatch::Request appA{&app,&app},appB{&otherApp,&otherApp},displayA{&scanout,&scanout},displayB{&scanout,&scanout};
     queue.setOwner(&scanout);
     queue.append(appA);
     queue.append(appB);
     queue.append(displayA);
     queue.append(displayB);
+    unsigned wakes=0;
+    queue.wakeConnection(&scanout,[&](auto *p) {assert(p==&displayA || p==&displayB);++wakes;});
+    assert(wakes==2 && queue.next()==&displayA);
     uint32_t blocked=0,done=0,issued=0;
     assert(queue.select(displayA,done,blocked)==Dispatch::Publish);
+    assert(!queue.next());
     assert(queue.select(displayB,done,blocked)==Dispatch::Wait);
     queue.finish(0,true);
     for(auto *ordinary : {&appA,&appB}) {

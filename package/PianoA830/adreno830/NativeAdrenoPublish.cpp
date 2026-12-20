@@ -662,7 +662,6 @@ struct Published {
     IOLock *dispatch_lock=nullptr;
     IOLock *handoff_lock=nullptr;  // serialize MODE and close without holding the submit lock over presenter teardown
     NativeAdrenoDispatch dispatch;
-    uint64_t dispatch_generation=0;
     // Recovery telemetry. Copy identities under the registry lock while their CoreBox is alive.
     uint64_t recoveryStartUs=0,logWindowUs=0;
     uint32_t eventSequence=0,windowLines=0,eventReplayed=0;
@@ -679,8 +678,7 @@ struct Published {
 #ifdef ADRENO830_MACOS
 void dispatchChangedLocked()
 {
-    ++g.dispatch_generation;
-    if(g.dispatch.pending())IOLockWakeup(g.dispatch_lock,&g.dispatch,false);
+    g.dispatch.changed([](auto *request) {IOLockWakeup(g.dispatch_lock,request,true);});
 }
 #endif
 IOBufferMemoryDescriptor *gMailbox=nullptr;
@@ -1446,7 +1444,7 @@ IOReturn AGXDeviceUserClient::clientClose()
     if(A830Fence *fence=A830Fence::instance())fence->wakeAll();
 #ifdef ADRENO830_MACOS
     IOLockLock(g.dispatch_lock);
-    dispatchChangedLocked();
+    g.dispatch.wakeConnection(this,[](auto *request) {IOLockWakeup(g.dispatch_lock,request,true);});
     IOLockUnlock(g.dispatch_lock);
 #endif
     if(lock_) {
@@ -1932,8 +1930,8 @@ IOReturn AGXDeviceUserClient::submit(uint32_t method,const void *input,size_t in
             return result;
         };
 #ifdef ADRENO830_MACOS
-    NativeAdrenoDispatch::Request request{ownerTask_};
-    bool wait_turn=false,wait_ordinary=false,interrupted=false;
+    NativeAdrenoDispatch::Request request{ownerTask_,this};
+    bool wait_turn=false,wait_ordinary=false;
     uint64_t observed_generation=0;
     IOMemoryDescriptor *scanout=nullptr;
     bool dropped_owner=false;
@@ -1959,9 +1957,8 @@ IOReturn AGXDeviceUserClient::submit(uint32_t method,const void *input,size_t in
             if(lost())return NativeAdrenoReturnNotResponding;
             if(closing())return NativeAdrenoReturnAborted;
             if(recovering())return NativeAdrenoSubmitRetry;
-            if(interrupted)return kIOReturnBusy;
             IOLockLock(g.dispatch_lock);
-            observed_generation=g.dispatch_generation;
+            observed_generation=g.dispatch.generation();
             const uint32_t done=__atomic_load_n(g.ring->memptrs()+1,__ATOMIC_ACQUIRE);
             const auto turn=g.dispatch.select(request,done,*retry_fence);
             IOLockUnlock(g.dispatch_lock);
@@ -1990,8 +1987,8 @@ IOReturn AGXDeviceUserClient::submit(uint32_t method,const void *input,size_t in
                 uint64_t deadline=0;
                 clock_interval_to_deadline(uint32_t(deadline_us-now),kMicrosecondScale,&deadline);
                 IOLockLock(g.dispatch_lock);
-                if(g.dispatch_generation==observed_generation && !closing())
-                    interrupted=IOLockSleepDeadline(g.dispatch_lock,&g.dispatch,deadline,THREAD_ABORTSAFE)==THREAD_INTERRUPTED;
+                if(g.dispatch.generation()==observed_generation && !closing())
+                    IOLockSleepDeadline(g.dispatch_lock,&request,deadline,THREAD_UNINT);
                 IOLockUnlock(g.dispatch_lock);
                 return;
             }
@@ -2009,9 +2006,12 @@ IOReturn AGXDeviceUserClient::submit(uint32_t method,const void *input,size_t in
         },
         []{return nowUs();});
 #ifdef ADRENO830_MACOS
-    IOLockLock(g.dispatch_lock);
-    if(g.dispatch.remove(request))dispatchChangedLocked();
-    IOLockUnlock(g.dispatch_lock);
+    if(request.linked) {
+        IOLockLock(g.dispatch_lock);
+        g.dispatch.remove(request);
+        dispatchChangedLocked();
+        IOLockUnlock(g.dispatch_lock);
+    }
 #endif
     IOLockLock(lock_);
     box_->core.submitEnd();

@@ -6,6 +6,7 @@
 #include <cassert>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <future>
 #include <mutex>
 #include <thread>
@@ -29,7 +30,7 @@ static void IOLockSleep(IOLock *lock,void *,int)
     guard.release();
 }
 static void IOLockWakeup(IOLock *lock,void *,bool) {lock->changed.notify_all();}
-static constexpr int THREAD_UNINT=0,THREAD_ABORTSAFE=1,THREAD_INTERRUPTED=2,Adreno830WaitConnection=0;
+static constexpr int THREAD_UNINT=0,Adreno830WaitConnection=0;
 static constexpr int kMicrosecondScale=1;
 static void clock_interval_to_deadline(uint32_t interval,int,uint64_t *deadline) {*deadline=interval;}
 static int IOLockSleepDeadline(IOLock *lock,void *event,uint64_t,int mode)
@@ -89,12 +90,15 @@ static struct {
     IOLock *lock;
     IOLock *dispatch_lock;
     NativeAdrenoDispatch dispatch;
-    uint64_t dispatch_generation=0;
     struct {uint32_t recovering=0;} gate;
     Ring *ring;
     NativeAdrenoRingClock clock{};
     struct {void change(bool,uint32_t) {}} displayProducer;
 } g;
+static void dispatchChangedLocked()
+{
+    g.dispatch.changed([](auto *request) {IOLockWakeup(g.dispatch_lock,request,true);});
+}
 
 struct CoreBox {
     struct {
