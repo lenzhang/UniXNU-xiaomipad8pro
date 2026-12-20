@@ -35,6 +35,8 @@ ALLOWED = (
     'package/PianoWifi/', 'tooling/k27/build-native-piano-wifi-ethernet.sh',
     'package/*/tests/', 'tooling/k27/tests/', 'tooling/k27/test-',
     'tooling/k27/args-governed-defaults.txt', 'tooling/k273/tests/', 'tooling/k273/test-',
+    # Step 83: the stock 95 C die trips (3d6f9e4d8) also change the host checker of the governed defaults (no KC build step reads it)
+    'tooling/k27/check-args-defaults.py',
 )
 
 
@@ -81,7 +83,7 @@ def transformed(text, work_name=NEW_WORK, template_name=str(Path.home() / 'scrat
            'package/PianoA830/*|package/PianoThermal/*|package/PianoVideo/*|package/PianoCdsp/*|tooling/k27/build-native-piano-thermal.sh|'
            'package/NativeRamBlock/*|package/PianoBluetooth/*|package/PianoDwc3/*|package/PianoTorch/*|package/PianoUsbHost/*|'
            'package/PianoWifi/*|tooling/k27/build-native-piano-wifi-ethernet.sh|'
-           'tooling/k27/args-governed-defaults.txt|\\')
+           'tooling/k27/args-governed-defaults.txt|tooling/k27/check-args-defaults.py|\\')
     if old in text:
         text = text.replace(old, new)
     return text.replace(KIT_DEFAULT, kit)
