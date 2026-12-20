@@ -50,13 +50,13 @@ if [ -z "$log_wake_source" ] && [ -f "$fallback_object" ]; then unlink "$fallbac
 # and PianoUsbNet.o calling the identity externally (a folded constant would drop the reference).
 for o in "$D/out/native-kexts/PianoDwc3"/*.o; do
   case ${o##*/} in UsbIdentity.o) continue ;; esac
-  if nm "$o" 2> /dev/null | grep -q "unitIdentityMutableEvE"; then
+  if nm "$o" 2> /dev/null | grep -F "unitIdentityMutableEvE" > /dev/null; then
     echo "Error: ${o##*/} holds a TU-local unit identity static (UsbIdentity.cpp must own the storage)" >&2; exit 1
   fi
 done
-nm "$D/out/native-kexts/PianoDwc3/UsbIdentity.o" 2> /dev/null | grep -q "T __ZN8pianousb19unitIdentityMutableEv" ||
+nm "$D/out/native-kexts/PianoDwc3/UsbIdentity.o" 2> /dev/null | grep -F "T __ZN8pianousb19unitIdentityMutableEv" > /dev/null ||
   { echo "Error: UsbIdentity.o does not define pianousb::unitIdentityMutable()" >&2; exit 1; }
-nm "$D/out/native-kexts/PianoDwc3/PianoUsbNet.o" 2> /dev/null | grep -q "U __ZN8pianousb19unitIdentityMutableEv" ||
+nm "$D/out/native-kexts/PianoDwc3/PianoUsbNet.o" 2> /dev/null | grep -F "U __ZN8pianousb19unitIdentityMutableEv" > /dev/null ||
   { echo "Error: PianoUsbNet.o does not call the unit identity (a folded constant? UsbDescriptors.h changed?)" >&2; exit 1; }
 # IOHIDDevice's and IOHIDSystemActivityTickle's (PianoHidActivity.h) symbols come from IOHIDFamily and IONetworkingFamily's from
 # IONetworkingFamily (libraries of the descriptor), PianoA830's lock words from PianoA830 (a library too), resolved by the KC link.
