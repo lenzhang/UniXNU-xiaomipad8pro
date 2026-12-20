@@ -17,11 +17,15 @@ namespace dm22Fixture {
 // Layout mirror of the bundle's DirectRange/DirectAccess (DirectMetal.inc), read
 // out of the command buffer through the ivar offset; the bundle owns the storage.
 struct Range {
-    uint64_t gpu = 0, host = 0, offset = 0, length = 0, surface = 0, stride = 0, layers = 1;
+    uint64_t gpu = 0, host = 0, offset = 0, length = 0;
+    IOSurfaceID surface = 0;
+    uint64_t stride = 0, layers = 1;
+    bool operator==(const Range&) const = default;
 };
 struct Access {
     Range range;
     bool write = false;
+    bool operator==(const Access&) const = default;
 };
 static_assert(sizeof(Access) == 64, "mirror must match the bundle's recorded access layout");
 
@@ -84,12 +88,6 @@ bool completed(id<MTLCommandBuffer> command)
     [command commit];
     [command waitUntilCompleted];
     return command.status == MTLCommandBufferStatusCompleted;
-}
-
-bool sameCaptures(const std::vector<Access>& a, const std::vector<Access>& b)
-{
-    return a.size() == b.size() &&
-           std::memcmp(a.data(), b.data(), a.size() * sizeof(Access)) == 0;
 }
 
 } // namespace dm22Fixture
@@ -211,7 +209,7 @@ static void dm22(id<MTLDevice> device, char** argv)
     const std::vector<Access> before = *accesses(command);
     std::memset(arg.contents, 0x5a, arg.length);
     *reinterpret_cast<uint64_t*>(arg.contents) = extra.gpuAddress;
-    require(sameCaptures(before, *accesses(command)), "the captured snapshot is independent of the argument bytes");
+    require(before == *accesses(command), "the captured snapshot is independent of the argument bytes");
 
     // Caller removal before commit: the snapshot keeps every declared root alive.
     __weak id weakArg = arg, weakHeap = heap, weakExtra = extra;
