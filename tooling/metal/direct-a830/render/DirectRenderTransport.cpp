@@ -149,8 +149,11 @@ constexpr uint64_t anchor_bytes = 8;
 // Sized for the passes a pipelined queue keeps outstanding: two batched jobs
 // in flight plus the batch being encoded, a few BOs each (draw IB, primary
 // IB, a 256 KiB arena).
-constexpr size_t max_transient_pool_bos = 160;
+constexpr size_t max_transient_pool_bos = Device::max_inflight_jobs * NativeAdrenoAbiMaxBuffers;
 constexpr uint64_t max_transient_pool_bytes = 16u << 20;
+// Keep a recyclable working set in flight. A single large job can use the
+// existing BO/VA allocation limits, but waits for previous transient users.
+constexpr uint64_t inflight_transient_budget = max_transient_pool_bytes;
 constexpr uint64_t max_transient_pool_bo_bytes = 2u << 20;
 
 void check(IOReturn status, const char* action)
@@ -809,6 +812,8 @@ std::shared_ptr<Allocation> Device::take_transient(uint64_t count, bool single_i
                 continue;
             if (best == transient_pool.size() || candidate->mapped < transient_pool[best]->mapped)
                 best = i;
+            if (candidate->mapped == needed_mapped)
+                break;
         }
         if (best < transient_pool.size()) {
             bo = std::move(transient_pool[best]);
@@ -835,6 +840,7 @@ std::shared_ptr<Allocation> Device::allocate_transient(Chunk& chunk, uint64_t co
 {
     const bool blit = chunk.submit_meta && chunk.submit_meta->blit_kind;
     auto bo = take_transient(count, single_ib, blit);
+    chunk.transient_bytes += bo->mapped;
     if (bo->mapped <= max_transient_pool_bo_bytes)
         chunk.pooled_bos.push_back(bo);
     return bo;
@@ -1148,10 +1154,10 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
     uint64_t fence = 0;
     for (const auto& copy : commands->before) copy();
     for (size_t index = 0; index < commands->chunks.size(); ++index) {
-        if (can_pipeline && inflight_jobs(pending) >= max_inflight_chunks)
-            retire_for_slot_locked(retired);
         ++batch_stats.unbatched_passes;
         auto& chunk = commands->chunks[index];
+        if (can_pipeline)
+            admit_job_locked(chunk.transient_bytes, retired);
         auto wire = chunk.wire;
         const bool manifest = wire.manifest_flags != 0;
         if (manifest) {
@@ -1273,6 +1279,8 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
                                     io.request(NativeAdrenoMethodSubmit, wire.base, result);
                 if (status != kIOReturnBusy)
                     break;
+                ++batch_stats.kernel_busy;
+                const auto busy_started = std::chrono::steady_clock::now();
                 chunk.submitted = false;
                 result = {};
                 if (!pending.empty()) {
@@ -1282,34 +1290,42 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
                     const uint64_t remaining = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                         deadline - now).count());
                     bool any_discarded = false;
-                    const auto waited = retire_prefix(1, retired, remaining, any_discarded);
+                    const auto waited = retire_prefix(oldest_job_entries(pending), retired, remaining, any_discarded);
+                    batch_stats.kernel_busy_wait_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - busy_started).count());
                     check(waited, "PianoA830 render WaitFence");
                     if (any_discarded)
                         check(NativeAdrenoAbiFenceDiscarded, "PianoA830 render fence discarded by GPU recovery");
                     continue;
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                batch_stats.kernel_busy_wait_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - busy_started).count());
             } while (std::chrono::steady_clock::now() < deadline);
             // A non-busy error or short reply may still follow an accepted submit.
             if (status != kIOReturnBusy) {
                 pending.push_back({commands, RenderResidencyScope::current_, index, 0});
+                pending_transient_bytes += chunk.transient_bytes;
                 pushed_pending = true;
             }
             check(status, "PianoA830 render Submit");
             if (!result.fence || result.fence > UINT32_MAX)
                 throw std::runtime_error("PianoA830 returned an invalid render fence");
             pending.back().fence = fence = result.fence;
+            record_inflight_locked();
             submit_guard.fence = fence;
         } catch (...) {
             // A throwing transport may have already written a reply.
             if (!pushed_pending && result.fence) {
                 pending.push_back({commands, RenderResidencyScope::current_, index, result.fence});
+                pending_transient_bytes += chunk.transient_bytes;
                 pushed_pending = true;
             }
             // NotResponding without a fence means the loss gate refused the job.
             // Leave the connection available for a successful revive.
             if (pushed_pending && !result.fence && status == kIOReturnNotResponding) {
                 pending.pop_back();
+                pending_transient_bytes -= chunk.transient_bytes;
                 pushed_pending = false;
                 chunk.submitted = false;
             }
@@ -1397,10 +1413,42 @@ MergeRefusal merge_refusal(const NativeAdrenoAbiSubmitManifest& merged, const Na
     return MergeRefusal::accesses;
 }
 
-uint64_t Device::flush_batch_locked(std::vector<PendingSubmission>& retired, size_t inflight_limit)
+void Device::admit_job_locked(uint64_t transient_bytes, std::vector<PendingSubmission>& retired)
+{
+    const auto free_for_older_jobs = inflight_transient_budget -
+        std::min(transient_bytes, inflight_transient_budget);
+    while (!pending.empty()) {
+        const bool memory_pressure = pending_transient_bytes > free_for_older_jobs;
+        if (!memory_pressure && inflight_jobs(pending) < max_inflight_jobs)
+            break;
+        const auto started = std::chrono::steady_clock::now();
+        retire_for_slot_locked(retired);
+        const auto elapsed = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - started).count());
+        if (memory_pressure) {
+            ++batch_stats.memory_waits;
+            batch_stats.memory_wait_us += elapsed;
+        } else {
+            ++batch_stats.slot_waits;
+            batch_stats.slot_wait_us += elapsed;
+        }
+    }
+}
+
+void Device::record_inflight_locked()
+{
+    batch_stats.peak_inflight_jobs = std::max(batch_stats.peak_inflight_jobs, uint64_t(inflight_jobs(pending)));
+    batch_stats.peak_inflight_transient_bytes = std::max(batch_stats.peak_inflight_transient_bytes,
+                                                        pending_transient_bytes);
+}
+
+uint64_t Device::flush_batch_locked(std::vector<PendingSubmission>& retired)
 {
     if (batch.empty())
         return 0;
+    // The pressure wait may retire every pending entry, then fail before
+    // submission. Reserve space to drop the unsent batch outside the lock.
+    retired.reserve(retired.size() + pending.size() + batch.size());
     if (lost) {
         // Never submitted: nothing on the GPU references these chunks.
         for (auto& entry : batch)
@@ -1408,16 +1456,6 @@ uint64_t Device::flush_batch_locked(std::vector<PendingSubmission>& retired, siz
         batch.clear();
         throw std::runtime_error("PianoA830 render queue is lost");
     }
-    if (!pending.empty() && inflight_jobs(pending) >= inflight_limit) {
-        const auto started = std::chrono::steady_clock::now();
-        while (!pending.empty() && inflight_jobs(pending) >= inflight_limit)
-            retire_for_slot_locked(retired);
-        ++batch_stats.slot_waits;
-        batch_stats.slot_wait_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - started).count());
-    }
-    ++batch_stats.batched_jobs;
-    batch_stats.batched_passes += batch.size();
     auto entries = std::move(batch);
     batch.clear();
     auto wire = batch_wire;
@@ -1437,6 +1475,11 @@ uint64_t Device::flush_batch_locked(std::vector<PendingSubmission>& retired, siz
             }
         }
     } unsubmitted{&entries, retired};
+    const size_t pass_count = entries.size();
+    uint64_t transient_bytes = 0;
+    for (const auto& entry : entries)
+        transient_bytes += entry.commands->chunks[entry.chunk].transient_bytes;
+    admit_job_locked(transient_bytes, retired);
     if (wire.manifest_flags) {
         if (++sequence == 0)
             ++sequence;
@@ -1493,6 +1536,7 @@ uint64_t Device::flush_batch_locked(std::vector<PendingSubmission>& retired, siz
         try {
             pending.insert(pending.end(), std::make_move_iterator(entries.begin()),
                            std::make_move_iterator(entries.end()));
+            pending_transient_bytes += transient_bytes;
             entries.clear();
         } catch (...) {
             for (auto& entry : entries)
@@ -1511,6 +1555,8 @@ uint64_t Device::flush_batch_locked(std::vector<PendingSubmission>& retired, siz
                 issued = true;
                 break;
             }
+            ++batch_stats.kernel_busy;
+            const auto busy_started = std::chrono::steady_clock::now();
             result = {};
             if (!pending.empty()) {
                 const auto now = std::chrono::steady_clock::now();
@@ -1520,17 +1566,24 @@ uint64_t Device::flush_batch_locked(std::vector<PendingSubmission>& retired, siz
                     deadline - now).count());
                 bool any_discarded = false;
                 const auto waited = retire_prefix(oldest_job_entries(pending), retired, remaining, any_discarded);
+                batch_stats.kernel_busy_wait_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - busy_started).count());
                 check(waited, "PianoA830 render WaitFence");
                 if (any_discarded)
                     check(NativeAdrenoAbiFenceDiscarded, "PianoA830 render fence discarded by GPU recovery");
                 continue;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            batch_stats.kernel_busy_wait_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - busy_started).count());
         } while (std::chrono::steady_clock::now() < deadline);
         check(status, "PianoA830 render Submit");
         if (!result.fence || result.fence > UINT32_MAX)
             throw std::runtime_error("PianoA830 returned an invalid render fence");
         accept(result.fence);
+        ++batch_stats.batched_jobs;
+        batch_stats.batched_passes += pass_count;
+        record_inflight_locked();
         if (folded_pairs)
             sysmem_batch_sync_pairs_folded.fetch_add(folded_pairs, std::memory_order_relaxed);
     } catch (...) {
@@ -1635,6 +1688,7 @@ IOReturn Device::retire_prefix(size_t count, std::vector<PendingSubmission>& ret
             a830::detail::timing::record({.retired = {{ticks[0], ticks[1], 0}}});
         }
         retired.push_back(std::move(entry));
+        pending_transient_bytes -= chunk.transient_bytes;
         pending.pop_front();
     }
     if (pending.empty())
@@ -1676,7 +1730,7 @@ bool Device::submit_queued(std::vector<PendingSubmission>& retired)
     std::lock_guard guard(queue);
     if (lost)
         throw std::runtime_error("PianoA830 render queue is lost");
-    flush_batch_locked(retired, max_inflight_submitted_point_jobs);
+    flush_batch_locked(retired);
     for (const auto& entry : pending)
         for (const auto& access : entry.commands->chunks[entry.chunk].accesses) {
             const auto* bo = access.allocation.get();
