@@ -37,6 +37,8 @@ ALLOWED = (
     'tooling/k27/args-governed-defaults.txt', 'tooling/k273/tests/', 'tooling/k273/test-',
     # Step 83: the stock 95 C die trips (3d6f9e4d8) also change the host checker of the governed defaults (no KC build step reads it)
     'tooling/k27/check-args-defaults.py',
+    # Step 84x (RAM proof variant): sol-perf-idle-threads df08eff1c (touch pacing, the shared IRQ helper, the buttons host test)
+    'package/PianoTouch/', 'package/common/PianoIrq.h', 'package/PianoInput/tests/',
 )
 
 
@@ -83,7 +85,8 @@ def transformed(text, work_name=NEW_WORK, template_name=str(Path.home() / 'scrat
            'package/PianoA830/*|package/PianoThermal/*|package/PianoVideo/*|package/PianoCdsp/*|tooling/k27/build-native-piano-thermal.sh|'
            'package/NativeRamBlock/*|package/PianoBluetooth/*|package/PianoDwc3/*|package/PianoTorch/*|package/PianoUsbHost/*|'
            'package/PianoWifi/*|tooling/k27/build-native-piano-wifi-ethernet.sh|'
-           'tooling/k27/args-governed-defaults.txt|tooling/k27/check-args-defaults.py|\\')
+           'tooling/k27/args-governed-defaults.txt|tooling/k27/check-args-defaults.py|'
+           'package/PianoTouch/*|package/common/PianoIrq.h|package/PianoInput/tests/*|\\')
     if old in text:
         text = text.replace(old, new)
     return text.replace(KIT_DEFAULT, kit)
