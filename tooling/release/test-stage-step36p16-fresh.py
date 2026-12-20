@@ -344,8 +344,8 @@ class Options(unittest.TestCase):
             (('--step', '24'), refused),
             (('--step', '23', '--step22', 'x', '--step23', 'y'), refused),
             (('--step', '25', '--step24', 'x'), 'unrecognized arguments: --step24'),
-            (('--step', '83', '--step24', 'x'), "argument --step: invalid choice: '83' (choose from '16', '18', '19', "
-                                                  "'20', '21', '22', '23', '24', '25', '26', '27', '28', '29', '30', '31', '32', '33', '34', '35', '36', '37', '38', '39', '40', '41', '42', '43', '44', '45', '46', '47', '48', '49', '50', '51', '52', '53', '54', '55', '56', '57', '58', '59', '60', '61', '62', '63', '64', '65', '66', '67', '68', '69', '70', '71', '72', '73', '74', '75', '76', '77', '78', '79', '80', '81', '82')"),
+            (('--step', '84', '--step24', 'x'), "argument --step: invalid choice: '84' (choose from '16', '18', '19', "
+                                                  "'20', '21', '22', '23', '24', '25', '26', '27', '28', '29', '30', '31', '32', '33', '34', '35', '36', '37', '38', '39', '40', '41', '42', '43', '44', '45', '46', '47', '48', '49', '50', '51', '52', '53', '54', '55', '56', '57', '58', '59', '60', '61', '62', '63', '64', '65', '66', '67', '68', '69', '70', '71', '72', '73', '74', '75', '76', '77', '78', '79', '80', '81', '82', '83')"),
             (('--step', '26', '--step25', 'x', '--fastrpc-stage', 'f', '--drop-unit', 'u'), '--drop-unit starts at Step 3.6.27'),
         ):
             with self.subTest(argv=argv):
@@ -451,6 +451,17 @@ class Options(unittest.TestCase):
                 result = self.run_stager(*argv)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(message, result.stderr)
+
+    def test_step_83_is_package_over_installed_step_82(self):
+        # Step 3.6.83 (package): the Step 83 KC, rebuilt Direct userland and the tip's userland units over the
+        # installed Step 3.6.82 of either pad (KC map 83 -> 78).
+        self.assertEqual(G['INSTALLED_PREDECESSOR'][83], 82)
+        self.assertGreaterEqual(83, G['NO_VULKAN_STEP'])
+        self.assertIn(83, G['UNIFIED_EXECUTABLES'])
+        self.assertIn(83, G['DIRECT_DYLIBS'])
+        result = self.run_stager('--step', '83')
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('--step82 is required only for Step 3.6.83', result.stderr)
 
     def test_step_82_is_package_over_installed_step_81(self):
         # Step 3.6.82 (package): the Step 82 KC, rebuilt Direct userland and the tip's userland units over the
@@ -773,7 +784,7 @@ class Options(unittest.TestCase):
                       "                            30: DIRECT_SOURCE_30, 31: DIRECT_SOURCE_31,\n"
                       "                            32: DIRECT_SOURCE_32, 33: DIRECT_SOURCE_33, 34: DIRECT_SOURCE_34, 35: DIRECT_SOURCE_35,\n"
                       "                            36: DIRECT_SOURCE_36, 37: DIRECT_SOURCE_37, 38: DIRECT_SOURCE_38,\n"
-                      "                            39: DIRECT_SOURCE_39, 40: DIRECT_SOURCE_40, 41: DIRECT_SOURCE_41, 42: DIRECT_SOURCE_42, 43: DIRECT_SOURCE_43, 44: DIRECT_SOURCE_44, 45: DIRECT_SOURCE_45, 46: DIRECT_SOURCE_46, 47: DIRECT_SOURCE_47, 48: DIRECT_SOURCE_48, 49: DIRECT_SOURCE_49, 50: DIRECT_SOURCE_50, 51: DIRECT_SOURCE_51, 52: DIRECT_SOURCE_52, 53: DIRECT_SOURCE_53, 54: DIRECT_SOURCE_54, 55: DIRECT_SOURCE_55, 56: DIRECT_SOURCE_56, 57: DIRECT_SOURCE_57, 58: DIRECT_SOURCE_58, 59: DIRECT_SOURCE_59, 60: DIRECT_SOURCE_60, 61: DIRECT_SOURCE_61, 62: DIRECT_SOURCE_62, 63: DIRECT_SOURCE_63, 64: DIRECT_SOURCE_64, 65: DIRECT_SOURCE_65, 66: DIRECT_SOURCE_66, 67: DIRECT_SOURCE_67, 68: DIRECT_SOURCE_68, 69: DIRECT_SOURCE_69, 70: DIRECT_SOURCE_70, 71: DIRECT_SOURCE_71, 72: DIRECT_SOURCE_72, 73: DIRECT_SOURCE_73, 74: DIRECT_SOURCE_74, 75: DIRECT_SOURCE_75, 76: DIRECT_SOURCE_76, 77: DIRECT_SOURCE_77, 78: DIRECT_SOURCE_78, 79: DIRECT_SOURCE_79, 80: DIRECT_SOURCE_80, 81: DIRECT_SOURCE_81, 82: DIRECT_SOURCE_82}[args.step]",
+                      "                            39: DIRECT_SOURCE_39, 40: DIRECT_SOURCE_40, 41: DIRECT_SOURCE_41, 42: DIRECT_SOURCE_42, 43: DIRECT_SOURCE_43, 44: DIRECT_SOURCE_44, 45: DIRECT_SOURCE_45, 46: DIRECT_SOURCE_46, 47: DIRECT_SOURCE_47, 48: DIRECT_SOURCE_48, 49: DIRECT_SOURCE_49, 50: DIRECT_SOURCE_50, 51: DIRECT_SOURCE_51, 52: DIRECT_SOURCE_52, 53: DIRECT_SOURCE_53, 54: DIRECT_SOURCE_54, 55: DIRECT_SOURCE_55, 56: DIRECT_SOURCE_56, 57: DIRECT_SOURCE_57, 58: DIRECT_SOURCE_58, 59: DIRECT_SOURCE_59, 60: DIRECT_SOURCE_60, 61: DIRECT_SOURCE_61, 62: DIRECT_SOURCE_62, 63: DIRECT_SOURCE_63, 64: DIRECT_SOURCE_64, 65: DIRECT_SOURCE_65, 66: DIRECT_SOURCE_66, 67: DIRECT_SOURCE_67, 68: DIRECT_SOURCE_68, 69: DIRECT_SOURCE_69, 70: DIRECT_SOURCE_70, 71: DIRECT_SOURCE_71, 72: DIRECT_SOURCE_72, 73: DIRECT_SOURCE_73, 74: DIRECT_SOURCE_74, 75: DIRECT_SOURCE_75, 76: DIRECT_SOURCE_76, 77: DIRECT_SOURCE_77, 78: DIRECT_SOURCE_78, 79: DIRECT_SOURCE_79, 80: DIRECT_SOURCE_80, 81: DIRECT_SOURCE_81, 82: DIRECT_SOURCE_82, 83: DIRECT_SOURCE_83}[args.step]",
                       STAGER.read_text())
         # Step 3.6.32 (pad2) carries the Step 3.6.31 producer unchanged.
         self.assertEqual((G['UNIFIED_EXECUTABLES'][32], G['DIRECT_DYLIBS'][32], G['DIRECT_SOURCE_32']),
