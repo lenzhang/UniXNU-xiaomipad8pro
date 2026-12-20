@@ -746,6 +746,114 @@ inline ThermalInput hotEvery(uint64_t ms)   // the junction at its 95 C trip for
   CHECK(hotSamples > 0);
 }
 
+// The same ramp through Tsens.h's Monitor and clusterThermal with the Governor bound to the cluster's zones (the per-zone
+// step_wise ladder, as the kext runs it): every cpu-* zone of both clusters in turn is the heating one, under every power
+// envelope, skin and full-OPP case. The other zones of the cluster start 4 C hotter and fall 0.5 C per poll while the heating
+// zone climbs past the trip: the single hottest series read that as falling and lifted the limit; per zone, the climbing zone
+// holds it. No poll with any zone at/over 95 C at the top level, no lift while a zone at/over its trip is not falling, released
+// only with every zone under its trip and every tripped zone under its release point.
+struct ZoneRamp {
+  uint32_t words[kControllers][kMaxSensors] = {};
+  Monitor monitor;
+  ZoneReadings zones;
+  Governor g;
+  unsigned atTop = 0, lifted = 0, badRelease = 0, hot = 0;
+
+  int32_t deci[ZoneReadings::kMax] = {};
+
+  [[gnu::noinline]] void sample(unsigned c, const ClusterTrips &trips, uint64_t ms)
+  {
+    const Controller &k = kMap[c];
+    for (unsigned s = k.cpuFirst; s <= k.cpuLast; ++s) words[c][s] = kStatusValid | uint32_t(deci[s - k.cpuFirst] & 0xfff);
+    int32_t before[ZoneReadings::kMax];
+    for (unsigned z = 0; z < ZoneReadings::kMax; ++z) before[z] = zones.deci[z];
+    const bool first = ms == 5;
+    monitor.poll({this, [](void *ctx, unsigned cc, uint32_t reg) { return static_cast<ZoneRamp *>(ctx)->words[cc][(reg - kTmStatus) / 4]; },
+                  [](void *, unsigned) { return true; }});
+    const ThermalInput in = clusterThermal(monitor, c, trips, false, &zones);
+    const unsigned limitBefore = g.limit();
+    const bool trippedBefore = g.ladderTripped();
+    g.thermal(in, ms);
+    bool over = false, holding = false;
+    for (unsigned z = 0; z < zones.count; ++z)
+      if (zones.deci[z] >= zones.hotDeci[z]) {
+        over = true;
+        if (!first && zones.deci[z] >= before[z]) holding = true;
+      }
+    if (over) {
+      ++hot;
+      if (g.limit() >= g.count() - 1u) ++atTop;
+    }
+    if (holding && g.limit() > limitBefore) ++lifted;
+    if (trippedBefore && !g.ladderTripped())
+      for (unsigned z = 0; z < zones.count; ++z)
+        if (zones.deci[z] >= zones.releaseDeci[z]) ++badRelease;   // every zone of this ramp tripped (all start over 95 C)
+  }
+};
+
+[[gnu::noinline]] static unsigned runZoneRamp(unsigned c, unsigned heat, const ClusterTrips &trips)
+{
+  const unsigned n = kMap[c].cpuLast - kMap[c].cpuFirst + 1u;
+  auto r = std::make_unique<ZoneRamp>();
+  GovernorConfig config;
+  config.stepMs = 5;
+  config.riseMs = 100;
+  r->g.init(CpuMode::govern, config, c ? kNcc1 : kNcc0, 16, 15, 15);
+  r->g.bindZones(&r->zones);
+  uint64_t ms = 0;
+  int32_t others = 940;
+  const auto poll = [&](int32_t j) {
+    for (unsigned z = 0; z < n; ++z) r->deci[z] = z == heat ? j : others - int32_t(z % 3u);
+    r->sample(c, trips, ms += 5);
+  };
+  // The others reach 99.5 C, then fall 0.1 C per poll while the heating zone climbs under them from 95.0 C at 0.1 C per poll:
+  // the hottest series falls the whole time (the single-series ladder lifted the limit every poll), the heating zone rises.
+  for (; others < 995; others += 5) poll(others - 60);
+  for (int32_t j = 950; j < 990; ++j, --others) poll(j);
+  for (int32_t j = 990; j <= 1000; j += 2) poll(j);
+  for (unsigned i = 0; i < 40; ++i, others -= 3) poll(1000);
+  for (int32_t j = 1000; j >= 800; j -= 5) poll(j);
+  others = 800;
+  for (unsigned i = 0; i < 3; ++i) poll(795 - int32_t(i) * 5);
+  CHECK(r->atTop == 0 && r->lifted == 0 && r->badRelease == 0);
+  CHECK(r->g.limit() == 15u && !r->g.ladderTripped());
+  return r->hot;
+}
+
+[[gnu::noinline]] static void testStockDieTripRampPerZone()
+{
+  const Skin skins[] = {{true, 40499, kSkinMask}, {true, 45000, kSkinMask}, {false, 0, 0}};
+  unsigned runs = 0, hot = 0;
+  for (unsigned c = 0; c < 2; ++c) {
+    const unsigned n = kMap[c].cpuLast - kMap[c].cpuFirst + 1u;
+    for (unsigned heat = 0; heat < n; ++heat)
+      for (bool highPower : {false, true})
+        for (const Skin &skin : skins)
+          for (bool fullOpp : {true, false}) {
+            const ClusterTrips trips =
+                junctionEnvelope(cpuJunctionTrips({}, perf::kMaxJunctionC, fullOpp, 0), highPower, skin, BatteryHeat::normal);
+            hot += runZoneRamp(c, heat, trips);
+            ++runs;
+          }
+  }
+  CHECK(runs == (12u + 4u) * 2u * 3u * 2u && hot > 0);
+
+  // The seven cpu-0-* zones whose stock passive trip is 118 C (stock: core pause only): at the daily 95 C trip they trip the
+  // cluster ladder at 95 C like the others (ours stricter, unchanged); with the stock trips their own 118 / 110 C.
+  const ClusterTrips daily = cpuJunctionTrips({}, perf::kMaxJunctionC, true, 0), stock{};
+  unsigned at118 = 0;
+  for (unsigned s = kMap[0].cpuFirst; s <= kMap[0].cpuLast; ++s) {
+    const Sensor &sn = kMap[0].sensors[s];
+    if (sn.passiveDeci != 1180) continue;
+    ++at118;
+    CHECK(sensorHot(sn, daily) == 950 && sensorRelease(sn, daily) == 870);
+    CHECK(sensorHot(sn, stock) == 1180 && sensorRelease(sn, stock) == 1100);
+  }
+  CHECK(at118 == 7);
+  std::printf("envelope: per-zone stock die-trip ramp %u runs (every cpu-* zone x envelope x skin x full OPP), %u hot polls\n", runs,
+              hot);
+}
+
 int main()
 {
   testShape();
@@ -758,6 +866,7 @@ int main()
   testCoolJunctionRecovery();
   testElevatedJunctionEnvelope();
   testStockDieTripRamp();
+  testStockDieTripRampPerZone();
   testCoolRecoveryLimitCycle();
   testDiscoveryTickRecovery(0);
   testDiscoveryTickRecovery(1);
