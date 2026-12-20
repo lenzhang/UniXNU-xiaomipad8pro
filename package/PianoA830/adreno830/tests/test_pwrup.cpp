@@ -5,6 +5,7 @@
 #include "XnuMemoryFixture.h"
 #include "NativeAdrenoPwrup.h"
 #include "A830HwInit.h"
+#include "A830IfpcGolden.h"
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -45,6 +46,13 @@ int main()
      * entry's mask (BR..DDE_BV, LPAC included as Linux reads it), into one 4 KiB page that is zero after the image. */
     {
         CHECK(A830_HWINIT_IFPC_COUNT==77 && A830_HWINIT_PWRUP_COUNT==49 && A830_HWINIT_DYN_COUNT==28 && A830_HWINIT_DYN_TRIPLETS==60);
+        static_assert(sizeof ifpcgolden::Ifpc==sizeof A830HwInitIfpc);
+        static_assert(sizeof ifpcgolden::Pwrup==sizeof A830HwInitPwrup);
+        static_assert(sizeof ifpcgolden::Dynamic==sizeof A830HwInitDynPwrup);
+        for(uint32_t i=0;i<A830_HWINIT_DYN_COUNT;++i) {
+            CHECK(A830HwInitDynPwrup[i].offset==ifpcgolden::Dynamic[i].offset);
+            CHECK(A830HwInitDynPwrup[i].pipes==ifpcgolden::Dynamic[i].pipes);
+        }
         std::vector<uint32_t> ifpc(A830_HWINIT_IFPC_COUNT),pwrup(A830_HWINIT_PWRUP_COUNT),dyn;
         for(uint32_t i=0;i<A830_HWINIT_IFPC_COUNT;++i)ifpc[i]=A830HwInitIfpc[i]^0x5a5a0000u;
         for(uint32_t i=0;i<A830_HWINIT_PWRUP_COUNT;++i)pwrup[i]=A830HwInitPwrup[i]^0x00a50000u;
@@ -63,9 +71,16 @@ int main()
         CHECK(bytes==16+(77+49)*8+60*12 && bytes==1744);
         CHECK(word(page,0)==0 && word(page,1)==0 && word(page,2)==0 && page[12]==77 && page[13]==49 && page[14]==60 && page[15]==0);
         size_t at=4;
-        for(uint32_t i=0;i<77;++i,at+=2)CHECK(word(page,at)==A830HwInitIfpc[i] && word(page,at+1)==ifpc[i]);
-        for(uint32_t i=0;i<49;++i,at+=2)CHECK(word(page,at)==A830HwInitPwrup[i] && word(page,at+1)==pwrup[i]);
-        for(size_t i=0;i<dyn.size();++i,++at)CHECK(word(page,at)==dyn[i]);
+        for(uint32_t i=0;i<77;++i,at+=2)CHECK(word(page,at)==ifpcgolden::Ifpc[i] && word(page,at+1)==ifpc[i]);
+        for(uint32_t i=0;i<49;++i,at+=2)CHECK(word(page,at)==ifpcgolden::Pwrup[i] && word(page,at+1)==pwrup[i]);
+        for(uint32_t pipe=1;pipe<=7;++pipe)
+            for(uint32_t i=0;i<A830_HWINIT_DYN_COUNT;++i)
+                if(ifpcgolden::Dynamic[i].pipes&(1u<<pipe)) {
+                    CHECK(word(page,at++)==pipe<<12);
+                    CHECK(word(page,at++)==ifpcgolden::Dynamic[i].offset);
+                    CHECK(word(page,at++)==pipe*0x100000u+i);
+                }
+        CHECK(at==bytes/4);
         CHECK(word(page,4+2*77)==0x00e01u);   /* the pwrup list starts with UCHE_MODE_CNTL */
         CHECK(word(page,4+2*126)==0x1000 && word(page,4+2*126+1)==0x008b4u);   /* BR CP_HW_FAULT_STATUS_MASK_PIPE first */
         for(size_t i=bytes;i<sizeof(page);++i)CHECK(page[i]==0);

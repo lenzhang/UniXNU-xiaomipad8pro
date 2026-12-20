@@ -5,11 +5,12 @@
  * gating (P2S timeout not fatal), the recovery halts and the fault reads; then the same steps in the annibale profile
  * (A830Profile.h; annibale kernel-sequences 9.2, 9.4, 9.7, section 14 rows 29, 32, 33, 35): annibale's hw_init list and order
  * with RBBM_INT_0_MASK = 0, the strict read-backs, the cold-ring and SQE_CNTL gates, the sGFSR and GMU hooks, the 200 ms
- * CP_ME_INIT criterion, no clock gating after the secure exit, the 3 x 1 us P2S poll. No GPU access.
+ * CP_ME_INIT criterion and the 3 x 1 us P2S poll after secure exit. No GPU access.
  * host-test: A830Cp.cpp NativeAdrenoRing.cpp NativeAdrenoPwrup.cpp */
 #include "XnuMemoryFixture.h"
 #include "A830Cp.h"
 #include "A830HwInit.h"
+#include "A830IfpcGolden.h"
 #include "A830Profile.h"
 #include "A830Regs.h"
 #include "Adreno830Status.h"
@@ -392,10 +393,10 @@ int main()
         /* HWCG: CGC_0_PC, the AO table, the global override on, load, P2S, override off */
         std::vector<Write> tail;
         for(auto &w:m.writes)if(w.reg==0x10b || w.reg==0x9a || w.reg==0x9b || w.reg==0x9c || (w.reg>=0x23b09 && w.reg<=0x23b0b))tail.push_back(w);
-        const Expect hwcg[]={{0x10b,0x702,0},{0x23b09,0x20000,0},{0x23b0a,0x10111,0},{0x23b0b,0x5555,0},{0x9a,1,0},{0x9b,1,0},{0x9c,1,0},
-                             {0x9a,0,0}};
         CHECK(tail.size()==8);
-        for(size_t i=0;i<8;++i)CHECK(tail[i].reg==hwcg[i].reg && tail[i].value==hwcg[i].value);
+        for(size_t i=0;i<8;++i)
+            CHECK(tail[i].reg==ifpcgolden::Hwcg[i].offset && tail[i].value==ifpcgolden::Hwcg[i].value);
+        CHECK(m.regs[ifpcgolden::P2sControl.offset]==ifpcgolden::P2sControl.value);
         CHECK(cp.record().hwcg_timeouts==0 && cp.record().p2s_status==1 && m.aperture==0 && m.locks==m.unlocks);
         CHECK(cp.record().hwcg_snapshot_valid==3 && cp.record().hwcg_global_snapshot==0 && cp.record().hwcg_p2s_snapshot==1);
         /* A second secure exit does not patch the list again (Linux: once). */
@@ -775,6 +776,10 @@ int main()
         size_t gmem=0;for(auto &w:m.writes)gmem+=w.reg==0x8e09 && w.pipe==1 && !w.secure && w.value==0x0c000000;
         CHECK(gmem==1 && page[12]==77 && page[13]==49 && page[14]==60);
         for(uint32_t reg:{0x10bu,0x9bu,0x9cu,0x23b09u,0x23b0au,0x23b0bu})CHECK(writesTo(reg)==1);
+        const auto *tail=m.writes.data()+m.writes.size()-8;
+        for(size_t i=0;i<8;++i)
+            CHECK(tail[i].reg==ifpcgolden::Hwcg[i].offset && tail[i].value==ifpcgolden::Hwcg[i].value);
+        CHECK(m.regs[ifpcgolden::P2sControl.offset]==ifpcgolden::P2sControl.value);
         CHECK(writesTo(0x9a)==2 && cp.record().hwcg_loads==1);
         CHECK(cp.record().hwcg_timeouts==0 && cp.record().p2s_status==1 && m.locks==m.unlocks);
         CHECK(cp.record().hwcg_snapshot_valid==3 && cp.record().hwcg_global_snapshot==0);
