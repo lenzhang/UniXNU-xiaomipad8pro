@@ -5,7 +5,6 @@
 #include <IOKit/IOMapTypes.h>
 
 namespace {
-constexpr uint32_t handoffBase = 0x7000;
 constexpr uint32_t scanoutMemory = 0x5343;
 constexpr size_t gpuPage = 4096;
 
@@ -65,7 +64,7 @@ void serveScanout(const NGPMode& mode)
     for (;;) {
         @autoreleasepool {
             NGPSwap frame{};
-            const auto status = io.request(handoffBase + NGP_METHOD_WAIT_SWAP, NGPWait{500}, frame);
+            const auto status = io.request(directHandoffBase + NGP_METHOD_WAIT_SWAP, NGPWait{500}, frame);
             if (status == kIOReturnTimeout)
                 continue;
             if (status != kIOReturnSuccess)
@@ -106,7 +105,7 @@ void serveScanout(const NGPMode& mode)
                             return;
                     }
                     const NGPComplete done{frame.sequence, uint32_t(result), 0};
-                    delivered = mapping->transport->send(handoffBase + NGP_METHOD_COMPLETE_SWAP, done) == kIOReturnSuccess;
+                    delivered = mapping->transport->send(directHandoffBase + NGP_METHOD_COMPLETE_SWAP, done) == kIOReturnSuccess;
                 });
                 if (!dispatch_group_wait(group, directDeadline())) {
                     if (!delivered)
@@ -119,7 +118,7 @@ void serveScanout(const NGPMode& mode)
                 completed = kIOReturnTimeout;
             }
             const NGPComplete done{frame.sequence, uint32_t(completed), 0};
-            if (io.send(handoffBase + NGP_METHOD_COMPLETE_SWAP, done) != kIOReturnSuccess)
+            if (io.send(directHandoffBase + NGP_METHOD_COMPLETE_SWAP, done) != kIOReturnSuccess)
                 return;
         }
     }
@@ -131,7 +130,7 @@ void startScanout()
         @autoreleasepool {
             try {
                 NGPMode mode{};
-                const auto status = gDirectDeviceState->backend->transport->query(handoffBase + NGP_METHOD_MODE, mode);
+                const auto status = gDirectDeviceState->backend->transport->query(directHandoffBase + NGP_METHOD_MODE, mode);
                 if (status == kIOReturnSuccess)
                     serveScanout(mode);
                 else if (status == kIOReturnNotReady)
