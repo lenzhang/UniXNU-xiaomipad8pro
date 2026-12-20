@@ -118,6 +118,22 @@ int main()
     l.run(l.now + 5000);
     CHECK(l.poll.cur == 8);
   }
+  {
+    // The reader's rate once the loop parks (pad2 Step 82, Wi-Fi power off: turns frozen at 599751 over 68 s while
+    // machdep.piano_wifi_poll_state kept printing wakeups/s=150). The field step() keeps is the last busy second; the
+    // reported rate falls to the truth once no turn has closed the window for 2 s, and stays perSecond while turning.
+    Loop a;
+    a.max = 0;
+    a.run(10000);   // 500 turns a second at the fixed 2 ms
+    CHECK(a.poll.rateAt(a.now) == a.poll.perSecond && a.poll.perSecond >= 480);
+    CHECK(a.poll.rateAt(a.now + 500) == a.poll.perSecond);    // a sysctl read between two windows
+    const uint64_t parkedAt = a.now;
+    CHECK(a.poll.perSecond >= 480);                             // what the old line printed while parked
+    CHECK(a.poll.rateAt(parkedAt + 68000) <= 15);               // at most the partial window's turns over 68 s
+    CHECK(a.poll.rateAt(parkedAt + 600000) <= 1);
+    a.run(a.now + 68000 + 3000);   // unparked: the loop turns again, the next full window reports it
+    CHECK(a.poll.rateAt(a.now) >= 480 && a.poll.rateAt(a.now) <= 520);
+  }
   if (failures) {
     std::printf("poll_backoff_wifi_host: %d failure(s)\n", failures);
     return 1;

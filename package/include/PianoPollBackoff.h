@@ -44,6 +44,16 @@ struct PianoPollBackoff {
     perSecond = 0;
   }
 
+  // The wake-up rate a reader should report at nowMs. perSecond is computed only inside step(), so a loop that stopped
+  // turning (PianoWifi's ladder parked with the radio off) kept showing its last busy second for ever: pad1 Step 82's
+  // "off wakeups/s=151" and pad2's 150 with turns frozen over 68 s. Once the window is overdue (no turn closed it for 2 s),
+  // this is the turns since the window began over the time since then.
+  uint32_t rateAt(uint64_t nowMs) const
+  {
+    if (!windowAt || nowMs < windowAt + 2000) return perSecond;
+    return uint32_t((turns - windowTurns) * 1000 / (nowMs - windowAt));
+  }
+
   // From any thread: new work arrived from above; the loop returns to its fast interval at its next step().
   void kick() { (void)__atomic_add_fetch(&kicksTotal, 1u, __ATOMIC_ACQ_REL); }
   uint32_t kicks() const { return __atomic_load_n(&kicksTotal, __ATOMIC_ACQUIRE); }

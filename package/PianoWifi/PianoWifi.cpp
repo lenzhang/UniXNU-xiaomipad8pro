@@ -4478,7 +4478,7 @@ int sysctlPollState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   memcpy(&p, &gPoll, sizeof p);
   char line[160];
   snprintf(line, sizeof line, "max=%u cur=%u base=%u wakeups/s=%u backoffs=%u resets=%u kicks=%u turns=%llu",
-           __atomic_load_n(&gPollWanted, __ATOMIC_ACQUIRE), p.cur, p.base, p.perSecond, p.backoffs, p.resets, p.kicksTotal,
+           __atomic_load_n(&gPollWanted, __ATOMIC_ACQUIRE), p.cur, p.base, p.rateAt(nowMs()), p.backoffs, p.resets, p.kicksTotal,
            (unsigned long long)p.turns);
   if (req->newptr) return EPERM;
   return SYSCTL_OUT(req, line, strlen(line) + 1);
