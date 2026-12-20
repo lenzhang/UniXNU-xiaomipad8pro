@@ -8368,7 +8368,7 @@ bool chipDown(IOService *owner, PowerState &power, const Options &opt, bool rele
   const bool held = gChipHeld;
   if (!chipPowerOff(power, opt, releaseForSleep)) return false;
   releaseDmaWindow();
-  gSoftParked = false;
+  __atomic_store_n(&gSoftParked, false, __ATOMIC_RELEASE);
   invalidateRegulatory();
   invalidateScanCache(owner);
   renew(gLink);
@@ -8426,7 +8426,7 @@ void softOff(unsigned how)
   } else if (how == kSoftOffModeOff && gClient.step == kWlfwStepOff) {
     note("wifi-softoff: the firmware is already OFF");
   }
-  gSoftParked = true;
+  __atomic_store_n(&gSoftParked, true, __ATOMIC_RELEASE);
 }
 
 // The VM pressure call (k27 0136, the background class; ADDENDUM-arbitration.md 2): it frees nothing itself — the
@@ -8437,8 +8437,10 @@ void pressureWindow(void *ref, uint32_t reasons, uint32_t level)
 {
   (void)ref; (void)reasons; (void)level;
   if (pressureReleaseWanted(gUserControl, __atomic_load_n(&gSoftParked, __ATOMIC_ACQUIRE),
-                            __atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE)))
+                            __atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE))) {
     __atomic_store_n(&gPressureRelease, 1u, __ATOMIC_RELEASE);
+    gMsixWake.kick();
+  }
 }
 
 void finishRadioStop(IOService *owner)
@@ -10297,7 +10299,7 @@ bool PianoWifi::restartWait(uint32_t pass, PowerState &power, const Options &opt
                                                   __atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE));
       if (soft) {
         const uint32_t user = gUserControl.read();
-        const bool first = !gSoftParked;
+        const bool first = !__atomic_load_n(&gSoftParked, __ATOMIC_ACQUIRE);
         softOff(soft);
         if (first || (!userParked || (user & WifiUserControl::kCycle))) {
           note("PianoWifiPowerLifecycleV1 radio off (soft, piano-wifi-softoff=%u): WLAN_EN high, %s, the virtual device deleted, "
@@ -10344,13 +10346,13 @@ bool PianoWifi::restartWait(uint32_t pass, PowerState &power, const Options &opt
       }
       // k27 0136 pressure (the background class): the user's parked radio does not need the DMA window while it
       // waits — run the same hard-off the ON path would, so a thread wiring memory can have the pages now. A
-      // refused power-down keeps the request for the next poll; the user turning the radio back on answers it anyway.
+      // A failed power-down keeps the request for the teardown retry.
       if (__atomic_exchange_n(&gPressureRelease, 0u, __ATOMIC_ACQ_REL) && chipCleanupNeeded() && !chipDown(this, power, opt)) {
         __atomic_store_n(&gPressureRelease, 1u, __ATOMIC_RELEASE);
         IOSleep(50);
         continue;
       }
-      gMsixWake.wait(seen, pianodark::backoffMs(20, wifiDark(), pianodark::kWifiRestartMs));
+      gMsixWake.wait(seen);
       continue;
     }
     if (systemParkRequested) {
@@ -10380,7 +10382,7 @@ bool PianoWifi::restartWait(uint32_t pass, PowerState &power, const Options &opt
       if (resume) __atomic_store_n(&gStopRequested, 0u, __ATOMIC_SEQ_CST);
       IOLockUnlock(gScanLock);
       if (resume) {
-        if (gUserControl.radioStop()) { IOSleep(20); continue; }
+        if (gUserControl.radioStop()) continue;
         woke = true;
         break;
       }
@@ -10401,13 +10403,14 @@ bool PianoWifi::restartWait(uint32_t pass, PowerState &power, const Options &opt
       }
       if (!untilWake && !gUserControl.radioStop() && nowMs() >= until) break;
     }
-    uint32_t ms = pianodark::backoffMs(50, wifiDark(), pianodark::kWifiRestartMs);
-    if (ms > 50 && !untilWake && !systemParkRequested && !gUserControl.radioStop()) {
+    // Power, stop and a new native join kick this generation. Only a failed
+    // pass with a scheduled restart has a deadline here.
+    if (untilWake || systemParkRequested || gUserControl.radioStop()) {
+      gMsixWake.wait(seen);
+    } else {
       const uint64_t now = nowMs();
-      if (now >= until) continue;
-      if (until - now < ms) ms = uint32_t(until - now);
+      if (now < until) gMsixWake.wait(seen, uint32_t(until - now), /*coalesce=*/false);
     }
-    gMsixWake.wait(seen, ms);
   }
   if (__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE)) return false;
   if (woke || (userParked && userRestart)) gBgScanRecovery.reset();

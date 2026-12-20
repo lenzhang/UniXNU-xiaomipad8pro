@@ -71,7 +71,6 @@ class PianoWifi80211 : public IO80211Controller {
   using State = pianowifi::a80211::State;
   using Seen = pianowifi::a80211::Seen;
   static constexpr unsigned kAttachTickMs = 200, kAttachTicks = 900;   // the ifnet waited for up to 180 s
-  static constexpr unsigned kReportMs = 60000;
   static constexpr unsigned kAssociationTickMs = 250;
   static constexpr uint32_t kScanLinesMax = 400;   // two lines a scan: about 200 scans, the first half hour of a boot
 
@@ -84,7 +83,7 @@ class PianoWifi80211 : public IO80211Controller {
   IOService *fWifi = nullptr;             // PianoWifi, whose registry property piano-wifi-scan is the scan list
   interface_filter_t fFilter = nullptr;
   volatile bool fFilterGone = false, fStopping = false;
-  thread_call_t fAttachCall = nullptr, fScanDoneCall = nullptr, fReportCall = nullptr, fAssociationCall = nullptr;
+  thread_call_t fAttachCall = nullptr, fScanDoneCall = nullptr, fAssociationCall = nullptr;
   pianopower::DarkPoller fAssociationDark;
   char fIfName[16] = {};
   unsigned fAttachTries = 0;
@@ -131,7 +130,6 @@ class PianoWifi80211 : public IO80211Controller {
   static void filterDetached(void *cookie, ifnet_t);
   static void attachTick(thread_call_param_t self, thread_call_param_t);
   static void scanDoneTick(thread_call_param_t self, thread_call_param_t);
-  static void reportTick(thread_call_param_t self, thread_call_param_t);
   static void associationTick(thread_call_param_t self, thread_call_param_t);
   static void associationDarkChanged(void *);
   static int userIn(void *, uint64_t from, void *to, uint32_t length) { return copyin(from, to, length); }
@@ -418,9 +416,8 @@ bool PianoWifi80211::start(IOService *provider)
   fSeen = static_cast<Seen *>(IOMallocZeroData(sizeof(Seen)));
   fAttachCall = thread_call_allocate(&PianoWifi80211::attachTick, this);
   fScanDoneCall = thread_call_allocate(&PianoWifi80211::scanDoneTick, this);
-  fReportCall = thread_call_allocate(&PianoWifi80211::reportTick, this);
   fAssociationCall = thread_call_allocate(&PianoWifi80211::associationTick, this);
-  if (!fLock || !fSyncLock || !fState || !fScratch || !fSeen || !fAttachCall || !fScanDoneCall || !fReportCall || !fAssociationCall) {
+  if (!fLock || !fSyncLock || !fState || !fScratch || !fSeen || !fAttachCall || !fScanDoneCall || !fAssociationCall) {
     note80211("no memory for the apple80211 state: not started");
     return false;
   }
@@ -560,7 +557,6 @@ void PianoWifi80211::attachStep()
   postEvent(pianowifi::a80211::kEvLinkChanged, down);
   postEvent(pianowifi::a80211::kEvSsidChanged);
   postEvent(pianowifi::a80211::kEvBssidChanged);
-  arm(fReportCall, 5000);   // the first summary soon (who matched the controller), then every minute
 }
 
 void PianoWifi80211::attachTick(thread_call_param_t p, thread_call_param_t)
@@ -820,6 +816,7 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
     if (powerSetAccepted)
       note80211("PianoWifiPowerAckV2 SET19 %s accepted: coherent power notification", a.powerOn ? "on" : "off");
     syncAssociation(true, powerSetAccepted);
+    if (powerSetAccepted) armAssociation();
   }
   IOLockLock(fLock);
   const bool first = fSeen->first(type, set, length, a.error);
@@ -1351,12 +1348,14 @@ void PianoWifi80211::armAssociation()
   // Link changes synchronize through linkChanged(), SET20 has its own
   // outcome wait, and scan completion has a separate timer.
   IOLockLock(fLock);
-  if (!stopping()) {
+  if (!stopping() && fState->power) {
     const uint32_t ms = pianodark::backoffMs(kAssociationTickMs, fAssociationDark.active() && linkUp(),
                                            pianodark::kWifiAssociationMs);
     uint64_t deadline = 0;
     clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
     thread_call_enter_delayed(fAssociationCall, deadline);
+  } else {
+    thread_call_cancel(fAssociationCall);
   }
   IOLockUnlock(fLock);
 }
@@ -1941,20 +1940,11 @@ void PianoWifi80211::report(const char *why)
             unsigned(powerSets), events, eventErrors, other);
 }
 
-void PianoWifi80211::reportTick(thread_call_param_t p, thread_call_param_t)
-{
-  auto *self = static_cast<PianoWifi80211 *>(p);
-  if (self->stopping()) return;
-  self->report("summary");
-  self->arm(self->fReportCall, kReportMs);
-}
-
 // Every thread call out of its callback and none armed: fStopping is already set, so no callback arms another (review F4).
 void PianoWifi80211::quiesceCalls()
 {
   if (fAttachCall) thread_call_cancel_wait(fAttachCall);
   if (fScanDoneCall) thread_call_cancel_wait(fScanDoneCall);
-  if (fReportCall) thread_call_cancel_wait(fReportCall);
   if (fAssociationCall) thread_call_cancel_wait(fAssociationCall);
 }
 
@@ -1989,9 +1979,8 @@ void PianoWifi80211::free()
 {
   if (fAttachCall) thread_call_free(fAttachCall);
   if (fScanDoneCall) thread_call_free(fScanDoneCall);
-  if (fReportCall) thread_call_free(fReportCall);
   if (fAssociationCall) thread_call_free(fAssociationCall);
-  fAttachCall = fScanDoneCall = fReportCall = fAssociationCall = nullptr;
+  fAttachCall = fScanDoneCall = fAssociationCall = nullptr;
   if (fState) IOFreeData(fState, sizeof(State));
   if (fScratch) IOFreeData(fScratch, pianowifi::a80211::kScratchBytes);
   if (fSeen) IOFreeData(fSeen, sizeof(Seen));
