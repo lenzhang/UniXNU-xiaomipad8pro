@@ -33,7 +33,7 @@ struct Adreno830Status;
  *    BR and BV shadow addresses in that order and requires CP_RB_RPTR = CP_RB_WPTR = 0 first; startCp requires CP_SQE_CNTL
  *    to read back 1 and, with the A830CpHealth hook, fails on sGFSR bits that appear across the SQE start.
  *  - Every idle wait uses annibale's criterion (see waitIdle) and CP_ME_INIT is bounded by 2000 polls of 100 us (200 ms).
- *  - finishSecure leaves the clock gating as inherited; an explicit enableHwcg polls P2S 3 x 1 us and fails without TXDONE.
+ *  - finishSecure loads GX clock gating and polls P2S 3 x 1 us on annibale.
  * The design profile (A830ProfileDesign) is ARCHITECTURE 4.8-4.11 as written above. */
 
 /* reg: GPU-space dword index as in A830Regs.h (physical = 0x03D00000 + 4 * reg). The board's implementation maps the GX/GBIF
@@ -139,7 +139,7 @@ struct A830CpRecord {
     uint32_t lpac_route;                    /* the LPAC S2CR the SMMU callback read */
     uint32_t gbif_halt,rbbm_gbif_halt;      /* the read-back of the halt clears in step 1 */
     uint32_t cx_busy_idle;                  /* GMUAO GPU_CX_BUSY_STATUS at the last idle */
-    uint32_t p2s_status,hwcg_timeouts;      /* RBBM_CGC_P2S_STATUS, P2S polls that timed out */
+    uint32_t p2s_status,hwcg_timeouts,hwcg_loads;  /* Last P2S status and cumulative transfer results */
     uint32_t hwcg_snapshot_valid,hwcg_global_snapshot,hwcg_p2s_snapshot; /* post-secure startup read, under existing OOB */
     uint32_t idle_us;                       /* the last waitIdle's duration */
     uint32_t gbif_ack[3];                   /* recovery halt acknowledges: RBBM GX, client, arbiter */
@@ -247,15 +247,13 @@ public:
      * RBBM_CGC_GLOBAL_LOAD_CMD = 1, RBBM_CGC_P2S_TRIG_CMD = 1, RBBM_CGC_P2S_STATUS bit 0 polled 10 x 1 us, then
      * RBBM_CLOCK_CNTL_GLOBAL = 0. A P2S timeout is only counted (record().hwcg_timeouts) and, as in Linux and KGSL, leaves the
      * global clock override on (kIOReturnSuccess). Access errors are returned and kept in failure().
-     * annibale (9.4): a barrier after the trigger, P2S polled 3 times with 1 us before each; without TXDONE the override stays
-     * on and the result is kIOReturnTimeout (A830ReasonTimeout at RBBM_CGC_P2S_STATUS), as annibale treats it as fatal. */
+     * The trigger is posted before polling. Annibale uses KGSL's three-poll budget. */
     IOReturn enableHwcg();
     /* Clock gating off (a8xx_set_hwcg off): AO HWCG 0, RBBM_CLOCK_CNTL_GLOBAL = 1, RBBM_CGC_GLOBAL_LOAD_CMD = 0, and the GBIF
      * CX clock gating bit (GBIF_CX_CONFIG bit 0) cleared; for the recovery's diagnostics and the M13 experiments. */
     IOReturn disableHwcg();
     /* S7 steps 8-11 in order: exitSecure, programGmemProtect, patchPwrup (first time only; pwrup_page may be null to skip it),
-     * enableHwcg. The OOB_GPU clear (step 12) is the GMU's. annibale (section 14 row 35): steps 8-10 only, the clock gating
-     * stays as inherited in the first round. */
+     * enableHwcg. The caller holds OOB_GPU through all four operations. */
     IOReturn finishSecure(void *pwrup_page,uint32_t timeout_us);
     /* Recovery (ARCHITECTURE 4.13.4): CP_SQE_CNTL = 3 halts the SQE (Linux a8xx_recover when GX is on). */
     IOReturn haltSqe();

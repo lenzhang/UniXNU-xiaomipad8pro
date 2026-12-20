@@ -712,10 +712,8 @@ IOReturn A830Cp::patchPwrup(void *page)
     if(!s)pwrup_patched_=true;
     return s;
 }
-/* a8xx_set_hwcg(on) with the KGSL AO values; the P2S transfer is polled 10 x 1 us. A timeout is recorded only (the author's
- * build treated it as fatal, which it is not); like Linux and KGSL it then leaves RBBM_CLOCK_CNTL_GLOBAL at 1 (clocks forced
- * on, gating not loaded) instead of turning the override off over an incomplete transfer. The annibale profile posts the
- * trigger with a barrier and polls 3 x 1 us; without TXDONE the override also stays on, and the call fails (annibale 9.4). */
+/* Load GX HWCG under the start's OOB_GPU. Use KGSL's A830 AO values and three polls on annibale,
+ * or Linux's ten polls on the design profile. Both references leave the override on at timeout. */
 IOReturn A830Cp::enableHwcg()
 {
     if(!attached_)return kIOReturnNotReady;
@@ -726,7 +724,7 @@ IOReturn A830Cp::enableHwcg()
     if(!s)s=write(A830CpStepHwcg,A8XX_RBBM_CLOCK_CNTL_GLOBAL,1);
     if(!s)s=write(A830CpStepHwcg,A8XX_RBBM_CGC_GLOBAL_LOAD_CMD,1);
     if(!s)s=write(A830CpStepHwcg,A8XX_RBBM_CGC_P2S_TRIG_CMD,1);
-    if(!s && annibale)s=barrier(A830CpStepHwcg);
+    if(!s)s=barrier(A830CpStepHwcg);
     if(s)return s;
     uint32_t status=0;
     const uint32_t polls=annibale?AnnibaleP2sPolls:P2sPolls;
@@ -738,10 +736,11 @@ IOReturn A830Cp::enableHwcg()
     record_.p2s_status=status;
     if(!(status&A8XX_RBBM_CGC_P2S_STATUS_TXDONE)) {
         ++record_.hwcg_timeouts;
-        return annibale?fail(A830CpStepHwcg,A830ReasonTimeout,A8XX_RBBM_CGC_P2S_STATUS,status,A8XX_RBBM_CGC_P2S_STATUS_TXDONE,
-                             kIOReturnTimeout):kIOReturnSuccess;
+        return kIOReturnSuccess;
     }
-    return write(A830CpStepHwcg,A8XX_RBBM_CLOCK_CNTL_GLOBAL,0);
+    s=write(A830CpStepHwcg,A8XX_RBBM_CLOCK_CNTL_GLOBAL,0);
+    if(!s)++record_.hwcg_loads;
+    return s;
 }
 IOReturn A830Cp::disableHwcg()
 {
@@ -762,10 +761,9 @@ IOReturn A830Cp::finishSecure(void *pwrup_page,uint32_t timeout_us)
     if(!s)s=programGmemProtect();
     if(!s && pwrup_page && !pwrup_patched_)s=patchPwrup(pwrup_page);
     if(s)return s;
-    /* Step 11. annibale's first round keeps the inherited clock gating (section 14 row 35: fewer variables until the desktop
-     * runs); the design turns it on. */
-    if(!adreno830_annibale() && (s=enableHwcg()))return s;
-    /* Observe inherited gating while the startup's OOB already holds GX up. A later sysctl reads only this cache;
+    /* Run on the first start and each host-managed restart. The GMU/CP own the hardware IFPC resume. */
+    if((s=enableHwcg()))return s;
+    /* Observe the result while the startup's OOB already holds GX up. A later sysctl reads only this cache;
      * no diagnostic failure changes startup's result, and no query wakes GX or loads its clock-gating registers. */
     record_.hwcg_snapshot_valid=0;
     if(!io_.read32(io_.cookie,A8XX_RBBM_CLOCK_CNTL_GLOBAL,&record_.hwcg_global_snapshot))record_.hwcg_snapshot_valid|=1;

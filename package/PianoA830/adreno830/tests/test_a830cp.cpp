@@ -762,8 +762,7 @@ int main()
               cp.failure().value==(4ull|10ull<<32) && m.sleeps==3);
         ++cases;
     }
-    /* After the ZAP: the secure exit with annibale's criterion, the GMEM protect rewrite after it, the power-up list, and no
-     * clock gating (section 14 row 35); an explicit enableHwcg polls P2S 3 x 1 us after a barrier and fails without TXDONE. */
+    /* After ZAP, annibale takes the GMEM protect and restore-list path, then loads HWCG with the KGSL polling budget. */
     {
         reset(A830ProfileAnnibale);NativeAdrenoRing r;A830Cp cp;
         bringUp(r,cp);
@@ -775,13 +774,12 @@ int main()
         CHECK(r.writeIndex()==12 && m.writes[0].reg==0x807 && m.writes[0].value==12 && m.writes[0].secure);
         size_t gmem=0;for(auto &w:m.writes)gmem+=w.reg==0x8e09 && w.pipe==1 && !w.secure && w.value==0x0c000000;
         CHECK(gmem==1 && page[12]==77 && page[13]==49 && page[14]==60);
-        for(uint32_t reg:{0x10bu,0x9au,0x9bu,0x9cu,0x23b09u,0x23b0au,0x23b0bu})CHECK(!writesTo(reg));
-        CHECK(cp.record().hwcg_timeouts==0 && cp.record().p2s_status==0 && m.locks==m.unlocks);
-        CHECK(cp.record().hwcg_snapshot_valid==3 && cp.record().hwcg_global_snapshot==1);
+        for(uint32_t reg:{0x10bu,0x9bu,0x9cu,0x23b09u,0x23b0au,0x23b0bu})CHECK(writesTo(reg)==1);
+        CHECK(writesTo(0x9a)==2 && cp.record().hwcg_loads==1);
+        CHECK(cp.record().hwcg_timeouts==0 && cp.record().p2s_status==1 && m.locks==m.unlocks);
+        CHECK(cp.record().hwcg_snapshot_valid==3 && cp.record().hwcg_global_snapshot==0);
         m.failReadReg=0x9a;
         CHECK(cp.finishSecure(nullptr,A830_T_CP_IDLE_US)==kIOReturnSuccess && cp.record().hwcg_snapshot_valid==2);
-        m.failReadReg=0x9f;
-        CHECK(cp.finishSecure(nullptr,A830_T_CP_IDLE_US)==kIOReturnSuccess && cp.record().hwcg_snapshot_valid==1);
         m.failReadReg=0;
         m.writes.clear();m.log.clear();m.delays=0;
         CHECK(cp.enableHwcg()==kIOReturnSuccess && m.delays==1 && m.regs[0x9a]==0 && writesTo(0x10b)==1);
@@ -789,8 +787,7 @@ int main()
         for(size_t i=0;i<m.log.size();++i)if(m.log[i].kind=='w' && m.log[i].reg==0x9c)trigger=i;
         CHECK(m.log[trigger+1].kind=='b' && m.log[trigger+2].kind=='r' && m.log[trigger+2].reg==0x9f);
         m.p2s=false;m.delays=0;m.writes.clear();
-        CHECK(cp.enableHwcg()==kIOReturnTimeout && cp.failure().step==A830CpStepHwcg && cp.failure().reason==A830ReasonTimeout &&
-              cp.failure().reg==A830_GPU_REG_PHYS(0x9f) && cp.failure().expect==1 && m.delays==3 && cp.record().hwcg_timeouts==1);
+        CHECK(cp.enableHwcg()==kIOReturnSuccess && m.delays==3 && cp.record().hwcg_timeouts==1 && cp.record().hwcg_loads==3);
         size_t offWrites=0;for(auto &w:m.writes)offWrites+=w.reg==0x9a && w.value==0;
         CHECK(offWrites==0 && m.regs[0x9a]==1);   /* the override stays on */
         ++cases;
@@ -811,6 +808,7 @@ int main()
         CHECK(cp.startRing(0x200000,0x8000,0x300000)==kIOReturnSuccess && cp.startCp(0x301000,&fence)==kIOReturnSuccess &&
               fence==10 && cp.record().hw_inits==2 && cp.record().cp_starts==2);
         CHECK(cp.finishSecure(page,A830_T_CP_IDLE_US)==kIOReturnSuccess && !m.secure && cp.record().secure_exits==2);
+        CHECK(cp.record().hwcg_loads==2 && cp.record().hwcg_snapshot_valid==3 && cp.record().hwcg_global_snapshot==0);
         CHECK(m.locks==m.unlocks && m.depth==0 && m.aperture==0);
         ++cases;
     }
@@ -818,6 +816,6 @@ int main()
     std::printf("PASS: A830Cp over a register-level CP model, design and annibale profiles: S6 sequences (2+2 configurations) "
                 "against ARCHITECTURE 4.8, annibale 9.2 and A830HwInit.h, strict read-backs and the status check, cold ring, "
                 "SQE_CNTL and sGFSR gates, ME_INIT criteria (2 s / 2000 x 100 us), dumps, secure exit with GMEM protect, "
-                "power-up list, HWCG (10 x 1 us recorded / none, 3 x 1 us fatal), recovery halts and re-runs, fault reads "
+                "power-up list, HWCG (10 or 3 x 1 us, timeout keeps override), recovery halts and re-runs, fault reads "
                 "(%u cases)\n",cases);
 }
