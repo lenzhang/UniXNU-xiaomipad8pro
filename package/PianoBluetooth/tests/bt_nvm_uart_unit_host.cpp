@@ -527,7 +527,7 @@ Bytes complete(uint16_t opcode)
   return {kH4Event, kEvCommandComplete, 4, 1, uint8_t(opcode), uint8_t(opcode >> 8), 0};
 }
 
-uint64_t drainLink(HciLinkModel &link, bool timeout)
+uint64_t connectLink(HciLinkModel &link)
 {
   CHECK(link.beginWake(link.snapshot().epoch));
   const uint64_t epoch = link.snapshot().epoch;
@@ -551,7 +551,12 @@ uint64_t drainLink(HciLinkModel &link, bool timeout)
   Bytes acl = {kH4Acl, 0x2a, 0, 4, 0, 0, 0, 4, 0};
   for (unsigned i = 0; i < HciLinkModel::kAclCapacity; ++i) CHECK(link.transmit(epoch, acl));
   CHECK(!link.snapshot().aclCredits() && !link.transmit(epoch, acl));
+  return epoch;
+}
 
+uint64_t drainLink(HciLinkModel &link, bool timeout)
+{
+  const uint64_t epoch = connectLink(link);
   CHECK(link.beginSuspend(epoch) && !link.resetAfterDrain(epoch));
   if (timeout) {
     link.advance(epoch, HciLinkModel::kDrainMs);
@@ -570,6 +575,10 @@ uint64_t drainLink(HciLinkModel &link, bool timeout)
 void testConnectedSleepAndCoexistence()
 {
   Board board;
+  const uint32_t wlan = kPins[kPinWlanEn].gpio * kTlmmStride;
+  board.tlmm[wlan] = pinConfig(-1, 0, 2, true);
+  board.tlmm[wlan + 4] = 2;  // Wi-Fi's enable output stays high.
+  const uint32_t wlanConfig = board.tlmm[wlan];
   constexpr uint32_t peerVote = kVoteCore | (1u << 17);
   board.gcc[kGccQup2Vote] = peerVote;
   const Hw hw = hwFor(board);
@@ -635,22 +644,50 @@ void testConnectedSleepAndCoexistence()
   CHECK(bt_tty_session_read_status(&tty, oldFile, false) == EAGAIN);   // No ESTALE: no reopen; data parks until it arrives.
   CHECK(!bt_tty_session_read_status(&tty, oldFile, true));             // The same reader gets the wake's first event.
   CHECK(!bt_tty_session_status(&tty, oldFile));                        // The held write proceeds on the same generation.
-  // When the daemon does close its (still live) file, the worker resets the H4 controller before the next open.
-  bt_tty_session_close(&tty);
-  CHECK(bt_tty_session_take_recovery(&tty));   // Taken by the worker before its reset climb.
-  CHECK(bt_tty_session_result(&tty, 0));       // The reset climb's result admits the next open.
+  // Off while connected. Late On results cannot admit a new file during teardown.
+  const uint64_t awakeLink = connectLink(link);
+  board.rxFifo.insert(board.rxFifo.end(), {kH4Acl, 0x2a});
+  CHECK(!link.snapshot().aclCredits());
+  CHECK(bt_tty_session_close(&tty) && tty.closing && tty.user_off);
+  CHECK(!bt_tty_session_request_on(&tty, false) && !bt_tty_session_result(&tty, 0));
+  safeOff(bt, hw, options);
+  bt_tty_session_closed(&tty, 0);
+  CHECK(tty.boot == ENETDOWN && !tty.closing && board.rxFifo.empty());
+  CHECK(link.beginSuspend(awakeLink));
+  link.advance(awakeLink, HciLinkModel::kDrainMs);
+  CHECK(link.powerOff(awakeLink));
+  CHECK(!board.powered && !board.sActive && !board.mActive);
+  CHECK(board.rails.allOn() && board.rails.txs == 6 &&
+        (piano_wcn_rails_owners(&board.bt) & PIANO_WCN_CLIENTS) == PIANO_WCN_WLAN);
+
+  // The system can sleep and wake with no HCI client. No bring-up is due on wake.
+  const unsigned bytesBeforeSleep = board.toChip;
+  CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended));
+  safeOff(bt, hw, options, PowerOff::sleep);
+  CHECK(bt_tty_session_resume(&tty) && tty.user_off && tty.boot == ENETDOWN);
+  CHECK(!bt_tty_session_result(&tty, 0) && board.toChip == bytesBeforeSleep && !board.powered);
+  CHECK(bt_tty_session_request_on(&tty, true) && tty.boot == -1);
+  bringOnline();
   const uint64_t newFile = open();
   CHECK(bt_tty_session_read_status(&tty, oldFile, true) == EIO && !bt_tty_session_read_status(&tty, newFile, true));
   const uint64_t newLink = drainLink(link, false);
   CHECK(newLink != oldLink && !link.receive(oldLink, complete(kReset)));
 
-  bt_tty_session_close(&tty);
-  CHECK(!bt_tty_session_result(&tty, 0));   // Late BlueTool acknowledgement cannot admit a new open.
-  tty.open = true;
-  CHECK(bt_tty_session_attach(&tty, 0) == EAGAIN && bt_tty_session_take_recovery(&tty));
-  CHECK(!bt_tty_session_take_recovery(&tty));
-  safeOff(bt, hw, options);
-  CHECK(link.powerOff(newLink) && board.g(kGccQup2Vote) == peerVote && board.rails.txs == 6);
+  uint64_t epoch = newLink;
+  for (unsigned cycle = 0; cycle != 4; ++cycle) {
+    CHECK(bt_tty_session_close(&tty));
+    safeOff(bt, hw, options);
+    bt_tty_session_closed(&tty, 0);
+    CHECK(link.powerOff(epoch) && !board.powered && tty.user_off && tty.boot == ENETDOWN);
+    CHECK(board.g(kGccQup2Vote) == peerVote && board.rails.allOn() && board.rails.txs == 6);
+    CHECK(board.tlmm[wlan] == wlanConfig && board.tlmm[wlan + 4] == 2);
+    if (cycle == 3) break;
+    CHECK(bt_tty_session_request_on(&tty, true));
+    bringOnline();
+    CHECK(board.chip.chipBaud == 3200000 && board.chip.segments[Sim::kPatch] && board.chip.segments[Sim::kNvm]);
+    open();
+    epoch = drainLink(link, false);
+  }
   CHECK(piano_wcn_rails_put(&board.wifi, PIANO_WCN_WLAN | PIANO_WCN_RELEASE) == 0);
   CHECK(!board.rails.allOn() && board.rails.txs == 12);
 }
@@ -685,7 +722,7 @@ void testWakeReadHandoff()
       CHECK(bt_tty_session_read_status(&tty, oldFile, false) == EAGAIN);   // Parks for data, it does not fail.
       CHECK(!bt_tty_session_read_ready(&tty, false) && bt_tty_session_read_ready(&tty, true));
       CHECK(!bt_tty_session_status(&tty, oldFile));                        // The held write proceeds.
-      CHECK(!bt_tty_session_take_recovery(&tty));
+      CHECK(!tty.closing && !tty.user_off);
       // Repeated sleep with the same file must park it again and release it again.
       CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended));
       CHECK(bt_tty_session_read_status(&tty, oldFile, false) == EAGAIN && tty.held);
@@ -706,15 +743,17 @@ void testWakeReadHandoff()
       CHECK(bt_tty_session_read_status(&tty, oldFile, false) == ESTALE);
     }
 
-    bt_tty_session_close(&tty);
+    CHECK(bt_tty_session_close(&tty) == (wakeResult == 0));
     CHECK(bt_tty_session_read_status(&tty, oldFile, false) == ENXIO);
     tty.open = true;
     if (wakeResult == 0) {
-      CHECK(bt_tty_session_take_recovery(&tty));   // The close of a LIVE file arms the worker's H4 reset.
-      CHECK(bt_tty_session_result(&tty, 0));       // The reset climb's result admits the new open.
+      CHECK(bt_tty_session_attach(&tty, 0) == EAGAIN);
+      bt_tty_session_closed(&tty, 0);
+      CHECK(bt_tty_session_attach(&tty, 0) == ENETDOWN);
+      CHECK(bt_tty_session_request_on(&tty, true) && bt_tty_session_result(&tty, 0));
       CHECK(!bt_tty_session_attach(&tty, 0));
     } else {
-      CHECK(!bt_tty_session_take_recovery(&tty));  // The retired file was already dead; no reset is needed.
+      CHECK(!tty.closing && !tty.user_off);
       CHECK(bt_tty_session_attach(&tty, 0) == wakeResult);   // The restart path: the new open fails with the climb's error.
       CHECK(bt_tty_session_result(&tty, 0) && !bt_tty_session_attach(&tty, 0));
     }
@@ -726,13 +765,16 @@ void testWakeReadHandoff()
   tty.open = true;
   CHECK(!bt_tty_session_attach(&tty, 0));
   CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended));
-  bt_tty_session_close(&tty);  // A daemon that closes during its own held sleep still held a live session: the worker resets.
-  CHECK(bt_tty_session_take_recovery(&tty));   // Taken by the worker before its reset climb.
+  CHECK(bt_tty_session_close(&tty));  // A close that overlaps sleep still retires the live session.
+  CHECK(tty.closing && tty.user_off);
   CHECK(bt_tty_session_resume(&tty));
-  CHECK(bt_tty_session_result(&tty, 0));       // The reset climb's result.
+  CHECK(!bt_tty_session_request_on(&tty, true));
+  bt_tty_session_closed(&tty, EIO);
+  CHECK(tty.boot == EIO && tty.user_off && !bt_tty_session_result(&tty, 0));
   CHECK(bt_tty_session_read_status(&tty, tty.generation, false) == ENXIO);
 
   tty.open = true;
+  CHECK(bt_tty_session_request_on(&tty, true) && bt_tty_session_result(&tty, 0));
   CHECK(!bt_tty_session_attach(&tty, 0));
   CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended));
   CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtyShuttingDown));  // Shutdown during sleep retires the held file as before.
@@ -753,7 +795,7 @@ void testSleepHoldsFile()
   CHECK(!bt_tty_session_status(&tty, file) && tty.attached);
   // Sleep entry: the file is kept (attached, same generation, no wake churn), I/O reports EAGAIN while held.
   CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended));
-  CHECK(tty.held && tty.attached && tty.generation == file && !tty.recover);
+  CHECK(tty.held && tty.attached && tty.generation == file && !tty.closing && !tty.user_off);
   CHECK(tty.boot == ENETDOWN && tty.power == kBtTtySuspended && tty.wake == kBtTtyWakeNone);
   CHECK(bt_tty_session_status(&tty, file) == EAGAIN);                 // a write blocks here; it does not fail
   CHECK(bt_tty_session_read_status(&tty, file, false) == EAGAIN);     // the reader parks across the sleep
@@ -840,8 +882,7 @@ void testRuntimeFaultReadHandoff()
       CHECK(bt_tty_session_fault_finished(&tty) && tty.fault_relaunched);
     }
     CHECK(bt_tty_session_read_ready(&tty, false) && bt_tty_session_read_status(&tty, oldFile, false) == ESTALE);
-    bt_tty_session_close(&tty);
-    CHECK(!bt_tty_session_take_recovery(&tty));
+    CHECK(!bt_tty_session_close(&tty));
     tty.open = true;
     CHECK(bt_tty_session_attach(&tty, 0) == (sleep_before_reopen ? 0 : EIO));
     CHECK(bt_tty_session_result(&tty, 0) && !bt_tty_session_attach(&tty, 0));
@@ -853,12 +894,13 @@ void testRuntimeFaultReadHandoff()
   BtTtySession tty{};
   tty.open = true;
   CHECK(!bt_tty_session_attach(&tty, 0));
-  bt_tty_session_close(&tty);   // Native close won before the fault was reported.
+  CHECK(bt_tty_session_close(&tty));   // Native close won before the fault was reported.
   tty.open = true;              // Open is waiting for setup, with no H4 reader yet.
   CHECK(bt_tty_session_attach(&tty, 0) == EAGAIN);
-  CHECK(bt_tty_session_fault(&tty, EIO, 0));
+  CHECK(!bt_tty_session_fault(&tty, EIO, 0));
   CHECK(bt_tty_session_read_status(&tty, tty.generation, false) == EIO);
-  CHECK(!bt_tty_session_take_recovery(&tty));
+  bt_tty_session_closed(&tty, 0);
+  CHECK(bt_tty_session_request_on(&tty, true));
   CHECK(bt_tty_session_result(&tty, EIO) && bt_tty_session_attach(&tty, 0) == EIO);
   CHECK(bt_tty_session_result(&tty, 0) && !bt_tty_session_attach(&tty, 0));
 }
@@ -898,8 +940,7 @@ void testRuntimeFaultRecovery()
       CHECK(bt_tty_session_read_status(&tty, file, true) == readError);
       CHECK(!board.powered && !board.sActive && !board.mActive && !bt.port.rawHave);
       board.rtsStuck = false;
-      bt_tty_session_close(&tty);
-      CHECK(!bt_tty_session_take_recovery(&tty));
+      CHECK(!bt_tty_session_close(&tty));
     };
 
     const uint64_t old = open(0);
@@ -1054,5 +1095,5 @@ int main()
   testRuntimeFaultRecovery();
   testFaultSleepRailHandoff();
   testDownloadsAndPowerCycles();
-  std::puts("PASS 14 cases covering NVM bounds, ACL/SCO/HID and credits, CTS and RX fault recovery, shared-rail sleep handoff, and the sleep-held tty file");
+  std::puts("PASS 14 cases covering NVM, HCI and UART, runtime toggles with Wi-Fi, shared-rail sleep handoff, and tty reopen");
 }

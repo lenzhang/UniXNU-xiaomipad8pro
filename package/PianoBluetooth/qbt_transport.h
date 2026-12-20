@@ -9,7 +9,7 @@ extern "C" {
 struct qbt_transport_ops {
     void *context;
     void (*wake)(void *);
-    /* Queue power transition on the UART worker; never call back inline. */
+    /* With the tty lock dropped: queue startup, or stop the UART and return its teardown result. */
     int (*power)(void *, bool);
 };
 extern volatile uint32_t qbt_transport_activity[4];
@@ -52,9 +52,8 @@ bool qbt_transport_boot_result(int error, const char *firmware, uint32_t baud);
 bool qbt_transport_fault(int error, uint32_t baud);
 void qbt_transport_fault_finished(void);
 void qbt_transport_suspend(bool sleeping, uint32_t baud);
-bool qbt_transport_resume(void);
-void qbt_transport_starting(void);
-bool qbt_transport_take_recovery(void);
+bool qbt_transport_resume(bool *enabled);
+bool qbt_transport_request_on(bool restart);
 bool qbt_transport_attached(void);
 uint32_t qbt_transport_receive(const uint8_t *, uint32_t);
 uint32_t qbt_transport_tx_pending(void);

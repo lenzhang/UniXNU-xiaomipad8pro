@@ -1100,6 +1100,7 @@ class PianoBluetooth : public IOService {
   void transportResult();
   void replayHost(unsigned commandMs);
   void resetTransportStream();
+  bool stopController(PowerOff reason);
   void flushRx();
   void transportFault(int error);
   void pump();
@@ -1359,14 +1360,24 @@ void PianoBluetooth::transportWake(void *context)
 int PianoBluetooth::transportPower(void *context, bool enabled)
 {
   PianoBluetooth *self = static_cast<PianoBluetooth *>(context);
-  if (!enabled) return ENOTSUP;
   IOLockLock(self->fLock);
-  if (self->fSuspended || hwCancelled(nullptr)) { IOLockUnlock(self->fLock); return ENETDOWN; }
-  self->fPowerRequest = true;
-  if (self->fBootError && self->fRuns) {
-    qbt_transport_starting();
-    self->fWant = true;
+  if (!enabled) {
+    self->fHostConfig.clear();
+    // A PM transition may have acquired fLock while the TTY was closing.
+    const bool stopped = self->fSuspended
+        ? !gB.power.touched && !gB.power.railsHeld && !gB.uart.added
+        : self->stopController(powerOffRequest());
+    self->setProperty("piano-bt-state", stopped ? "user off" : "user off: teardown incomplete");
+    IOLockUnlock(self->fLock);
+    return stopped ? 0 : EIO;
   }
+  const bool restart = self->fBootError && self->fRuns;
+  if (self->fSuspended || hwCancelled(nullptr) || !qbt_transport_request_on(restart)) {
+    IOLockUnlock(self->fLock);
+    return ENETDOWN;
+  }
+  self->fPowerRequest = true;
+  if (restart) self->fWant = true;
   transportWake(self);
   IOLockUnlock(self->fLock);
   return 0;
@@ -1908,7 +1919,7 @@ void PianoBluetooth::levels()
   unsigned level = gArgs.level > 4 ? 4 : gArgs.level;
   fBootError = EIO;
   ++fRuns;
-  note("levels 2..%u: climb %u%s", level, fRuns, fRuns > 1 ? " (after a wake)" : "");
+  note("levels 2..%u: climb %u", level, fRuns);
   if (!mapWindows()) {
     stage(-200, "levels 2+: the windows could not be mapped; nothing was written");
     if (fTransport) transportResult();
@@ -2123,14 +2134,6 @@ void PianoBluetooth::run()
       continue;
     }
     bool hold = false;   // this turn did a bring-up or a power step: the next poll stays fast
-    if (fTransport && qbt_transport_take_recovery()) {
-      setProperty("piano-bt-host-ready", false);
-      note("bt-path1: client closed; resetting the H4 controller before reopen");
-      safeOff(gB, gHw, bringupOptions(4, false));
-      resetTransportStream();
-      fHostConfig.clear();   // the next client configures its controller itself
-      fWant = true;
-    }
     if (fWant) {
       fWant = false;
       hold = true;
@@ -2175,6 +2178,21 @@ void PianoBluetooth::run()
   }
 }
 
+// Shared teardown with fLock held. An in-flight worker cannot access the UART
+// after this point, and the RX interrupt is disarmed before clocks are dropped.
+bool PianoBluetooth::stopController(PowerOff reason)
+{
+  fBootError = ENETDOWN;
+  fWant = fPowerRequest = false;
+  disarmRxWake();
+  fRxProofAt = __atomic_load_n(&fRxIrqs, __ATOMIC_ACQUIRE);
+  if (fTransport) setProperty("piano-bt-host-ready", false);
+  safeOff(gB, gHw, bringupOptions(gArgs.level, false), reason);
+  resetTransportStream();
+  transportWake(this);
+  return !gB.power.touched && !gB.power.railsHeld && !gB.uart.added;
+}
+
 // Off: whatever runs stops at its next poll, then everything this driver holds is let go (BtBringup.h safeOff). Synchronous: the
 // engine's cancels, one SPMI write, the vote word and at most six rail transactions.
 void PianoBluetooth::quiesce(const char *why, bool sleeping)
@@ -2192,19 +2210,11 @@ void PianoBluetooth::quiesce(const char *why, bool sleeping)
   if (fTransport) qbt_transport_suspend(sleeping, kOperBaud);
   IOLockLock(fLock);
   const bool wasUp = gB.up;
-  fBootError = ENETDOWN;
   fSuspended = true;
-  fWant = fPowerRequest = false;
-  disarmRxWake();
-  fRxProofAt = __atomic_load_n(&fRxIrqs, __ATOMIC_ACQUIRE);
-  transportWake(this);
-  if (fTransport) setProperty("piano-bt-host-ready", false);
-  safeOff(gB, gHw, bringupOptions(gArgs.level, false), reason);
-  const bool retained = gB.power.railsHeld;
-  resetTransportStream();
+  const bool stopped = stopController(reason);
   IOLockUnlock(fLock);
-  if (retained) {
-    note("%s: BT_EN low could not be confirmed; keeping the Bluetooth rail owner", why);
+  if (!stopped) {
+    note("%s: Bluetooth teardown could not finish", why);
     return;
   }
   note("%s: the radio is off (%s; BT_EN low, the UART stopped, the clock votes and the rails let go; rails state %#x)", why,
@@ -2220,13 +2230,16 @@ IOReturn PianoBluetooth::setPowerState(unsigned long state, IOService *)
   }
   IOLockLock(fLock);
   PowerOff expected = PowerOff::sleep, running = PowerOff::runtime;
-  if (fSuspended && powerOffRequest() == expected && (!fTransport || qbt_transport_resume()) &&
+  bool enabled = true;
+  if (fSuspended && powerOffRequest() == expected && (!fTransport || qbt_transport_resume(&enabled)) &&
       __atomic_compare_exchange(&gPowerOff, &expected, &running, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
     fSuspended = false;
-    fWant = true;
-    fBootError = EAGAIN;
-    transportWake(this);
-    note("wake: the ladder climbs again to level %u", gArgs.level > 4 ? 4 : gArgs.level);
+    if (enabled) {
+      fWant = true;
+      fBootError = EAGAIN;
+      transportWake(this);
+      note("wake: the ladder climbs again to level %u", gArgs.level > 4 ? 4 : gArgs.level);
+    }
   }
   IOLockUnlock(fLock);
   return pianopower::kAckNow;

@@ -151,29 +151,24 @@ uint32_t qbt_transport_tx_take(uint8_t *data,uint32_t max)
     lck_mtx_unlock(&bt_tty_lock);
     return n;
 }
-void qbt_transport_starting(void)
+bool qbt_transport_request_on(bool restart)
 {
     lck_mtx_lock(&bt_tty_lock);
-    if(bt_tty.session.power==kBtTtyRunning) bt_tty.session.boot=-1;
+    const bool accepted=bt_tty.power_pending && bt_tty_session_request_on(&bt_tty.session,restart);
     lck_mtx_unlock(&bt_tty_lock);
+    return accepted;
 }
-bool qbt_transport_resume(void)
+bool qbt_transport_resume(bool *enabled)
 {
     lck_mtx_lock(&bt_tty_lock);
     const bool resumed=bt_tty_session_resume(&bt_tty.session);
-    if(resumed) {
+    *enabled=!bt_tty.session.user_off;
+    if(resumed && bt_tty.session.held) {
         /* Held writes get 30 s from the WAKE, not from the sleep entry. */
         bt_tty.hold_deadline_ms=qbt_bt_uptime_ms()+30000;
     }
     lck_mtx_unlock(&bt_tty_lock);
     return resumed;
-}
-bool qbt_transport_take_recovery(void)
-{
-    lck_mtx_lock(&bt_tty_lock);
-    bool recover=bt_tty_session_take_recovery(&bt_tty.session);
-    lck_mtx_unlock(&bt_tty_lock);
-    return recover;
 }
 
 bool qbt_transport_attached(void)
@@ -184,26 +179,38 @@ bool qbt_transport_attached(void)
     return attached;
 }
 
+/* Called with the tty lock held. */
+static void bt_tty_ack_start(int error)
+{
+    if(!bt_tty.power_pending)return;
+    bt_tty.power_pending=false;
+    bt_tty.power_result=error;
+    wakeup(&bt_tty.power_pending);
+}
+
 /* Asks the worker to start the controller and waits for its result (the worker keeps a running controller as it is).
  * Called without the lock; returns 0 or an errno. */
 static int bt_tty_power_on(void)
 {
     int error=0,result;
+    struct timespec timeout={30,0};
     lck_mtx_lock(&bt_tty_lock);
+    while((bt_tty.session.closing || bt_tty.power_busy) && !error)
+        error=msleep(&bt_tty.power_busy,&bt_tty_lock,PZERO|PCATCH,"btpowerq",&timeout);
+    if(error){lck_mtx_unlock(&bt_tty_lock);return error;}
     if(bt_tty.session.power!=kBtTtyRunning){lck_mtx_unlock(&bt_tty_lock);return ENETDOWN;}
-    if(bt_tty.power_busy || !bt_ops.power){lck_mtx_unlock(&bt_tty_lock);return EBUSY;}
     /* Keep the request slot until the caller has consumed its result. */
     bt_tty.power_busy=bt_tty.power_pending=true;
     bt_tty.power_result=EINPROGRESS;
     lck_mtx_unlock(&bt_tty_lock);
     error=bt_ops.power(bt_ops.context,true);
     lck_mtx_lock(&bt_tty_lock);
-    if(error && bt_tty.power_pending){bt_tty.power_pending=false;bt_tty.power_result=error;}
+    if(error)bt_tty_ack_start(error);
     error=0;
-    struct timespec timeout={30,0};
     while(bt_tty.power_pending && !error)error=msleep(&bt_tty.power_pending,&bt_tty_lock,PZERO|PCATCH,"btpower",&timeout);
     result=bt_tty.power_result;
     bt_tty.power_pending=bt_tty.power_busy=false;
+    wakeup(&bt_tty.power_busy);
     lck_mtx_unlock(&bt_tty_lock);
     return error?error:result;
 }
@@ -224,7 +231,7 @@ static int bt_tty_open(dev_t dev __unused,int flags __unused,int devtype __unuse
     /* The worker's first bring-up may still be running: wait for its result before deciding. */
     struct timespec timeout={30,0};
     int error=0;
-    while(bt_tty.session.boot<0 && !error)
+    while((bt_tty.session.closing || bt_tty.session.boot<0) && !error)
         error=msleep(&bt_tty.session.boot,&bt_tty_lock,PZERO|PCATCH,"btopen",&timeout);
     int boot=bt_tty.session.boot;
     /* A client on a stopped controller restarts it. */
@@ -246,13 +253,26 @@ static int bt_tty_open(dev_t dev __unused,int flags __unused,int devtype __unuse
 static int bt_tty_close(dev_t dev __unused,int flags __unused,int devtype __unused,struct proc *p __unused)
 {
     lck_mtx_lock(&bt_tty_lock);
-    bt_tty_session_close(&bt_tty.session);
+    const bool stop=bt_tty_session_close(&bt_tty.session);
+    if(stop)bt_tty_ack_start(ENETDOWN);
     bt_tty_wake_readers();bt_tty_wake_writers();
     BT_LOG("[bluetooth tty] close rx_dropped=%llu",bt_tty.rx_dropped);
     bt_tty.rx_head=bt_tty.rx_len=bt_tty.tx_head=bt_tty.tx_len=0;
     lck_mtx_unlock(&bt_tty_lock);
+    int error=0;
+    if(stop) {
+        /* The POSIX H4 transport powers off by closing its file. Acknowledge
+         * after the UART owner has fenced hardware and discarded the stream. */
+        error=bt_ops.power(bt_ops.context,false);
+        lck_mtx_lock(&bt_tty_lock);
+        bt_tty_session_closed(&bt_tty.session,error);
+        wakeup(&bt_tty.power_busy);
+        wakeup(&bt_tty.session.boot);
+        lck_mtx_unlock(&bt_tty_lock);
+        BT_LOG("[bluetooth tty] close power=0 error=%d",error);
+    }
     bt_kick();
-    return 0;
+    return error;
 }
 static int bt_tty_read(dev_t dev __unused,struct uio *uio,int ioflag __unused)
 {
@@ -800,11 +820,7 @@ static bool bt_tty_power_result(bool enabled,BtTtyPower power,int boot,const cha
     if(firmware) strlcpy(bt_tty.firmware,firmware,sizeof(bt_tty.firmware));
     if(!boot){bt_tty.speed=speed;if(!bt_tty.session.open)bt_tty_termios_default();}
     if(boot)bt_tty.rx_head=bt_tty.rx_len=bt_tty.tx_head=bt_tty.tx_len=0;
-    if(bt_tty.power_pending) {
-        bt_tty.power_pending=false;
-        bt_tty.power_result=boot;
-        wakeup(&bt_tty.power_pending);
-    }
+    bt_tty_ack_start(boot);
     BT_LOG("[bluetooth tty] power=%u error=%d firmware=%s speed=%u",enabled,boot,firmware?firmware:"",speed);
     if(held_result && !boot) {
         BT_LOG("[bluetooth tty] wake: %u writes held %llu ms, released",

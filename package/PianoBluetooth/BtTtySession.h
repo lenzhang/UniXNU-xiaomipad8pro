@@ -28,7 +28,8 @@ typedef struct {
     uint64_t generation;
     uint64_t attached_at_ms;
     int boot;  /* -1 pending, 0 ready, else errno */
-    bool open, attached, recover, fault_relaunched;
+    bool open, attached, closing, fault_relaunched;
+    bool user_off;  /* Keep the controller off across PM transitions until startup is requested. */
     /* Down for a plain system sleep: the open file is KEPT (attached and its
      * generation unchanged) and I/O blocks until the wake climb reports. The
      * controller resets underneath the same file, and bluetoothd re-initialises
@@ -73,44 +74,50 @@ static inline int bt_tty_session_attach(BtTtySession *s, uint64_t now_ms)
     return 0;
 }
 
-static inline void bt_tty_session_close(BtTtySession *s)
+static inline bool bt_tty_session_close(BtTtySession *s)
 {
-    if (s->attached) {
-        /* A close can abandon an H4 frame in either direction. Hold any
-         * new open until the worker has reinitialized the controller. */
-        s->recover = true;
-        s->boot = -1;
+    const bool stop = s->attached && s->power != kBtTtyShuttingDown;
+    if (stop) {
+        s->user_off = s->closing = true;
+        if (s->power == kBtTtyRunning) s->boot = -1;
     }
     ++s->generation;
     s->open = s->attached = s->held = false;
     s->wake = kBtTtyWakeNone;
+    return stop;
 }
 
-static inline bool bt_tty_session_take_recovery(BtTtySession *s)
+static inline void bt_tty_session_closed(BtTtySession *s, int error)
 {
-    const bool recover = s->recover;
-    s->recover = false;
-    return recover;
+    s->closing = false;
+    if (s->power == kBtTtyRunning) s->boot = error ? error : ENETDOWN;
+}
+
+static inline bool bt_tty_session_request_on(BtTtySession *s, bool restart)
+{
+    if (s->power != kBtTtyRunning || s->closing) return false;
+    s->user_off = false;
+    if (restart) s->boot = -1;
+    return true;
 }
 
 static inline bool bt_tty_session_result(BtTtySession *s, int boot)
 {
-    if (s->power != kBtTtyRunning) return false;
-    /* An acknowledgement of an already running controller can race a close. */
-    if (!boot && s->recover) return false;
+    /* A startup result can race the last close of the serial endpoint. */
+    if (s->power != kBtTtyRunning || s->user_off) return false;
     if (s->held) {
         s->held = false;
         if (boot > 0) {
             /* The wake climb failed: retire the held file exactly as a sleep
              * retire did (EIO on write, ESTALE on read once this result is
              * seen), so the daemon's restart path stays the fallback. */
-            s->attached = s->recover = false;
+            s->attached = false;
             s->wake = kBtTtyWakeFinished;
         }
         /* boot == 0: the controller is back underneath the SAME open file —
          * no retire, no ESTALE, no reopen; the held write proceeds. */
     } else {
-        if (boot > 0) s->attached = s->recover = false;
+        if (boot > 0) s->attached = false;
         if (s->wake == kBtTtyWakePending) s->wake = kBtTtyWakeFinished;
     }
     s->boot = boot;
@@ -124,7 +131,7 @@ static inline bool bt_tty_session_hold_expire(BtTtySession *s, int error)
 {
     if (!s->held) return false;
     s->held = false;
-    s->attached = s->recover = false;
+    s->attached = false;
     s->wake = kBtTtyWakePending;
     s->boot = error;
     return true;
@@ -133,7 +140,7 @@ static inline bool bt_tty_session_hold_expire(BtTtySession *s, int error)
 static inline bool bt_tty_session_off(BtTtySession *s, int error, BtTtyPower power)
 {
     if (s->power == kBtTtyShuttingDown ||
-        (power == kBtTtyRunning && s->power != kBtTtyRunning)) return false;
+        (power == kBtTtyRunning && (s->power != kBtTtyRunning || s->user_off))) return false;
     if (power == kBtTtySuspended && s->open && s->attached) {
         /* A plain system sleep does NOT retire the open file: the wake climb
          * brings the controller back underneath the same generation. Shutdown,
@@ -144,7 +151,7 @@ static inline bool bt_tty_session_off(BtTtySession *s, int error, BtTtyPower pow
         return true;
     }
     const bool retire_reader = s->attached || s->wake != kBtTtyWakeNone;
-    s->attached = s->recover = s->held = false;
+    s->attached = s->held = false;
     s->wake = kBtTtyWakeNone;
     if (retire_reader && power == kBtTtySuspended) s->wake = kBtTtyWakePending;
     s->boot = error;
@@ -175,7 +182,7 @@ static inline bool bt_tty_session_resume(BtTtySession *s)
 {
     if (s->power != kBtTtySuspended) return false;
     s->power = kBtTtyRunning;
-    s->boot = -1;
+    s->boot = s->user_off ? ENETDOWN : -1;
     return true;
 }
 
