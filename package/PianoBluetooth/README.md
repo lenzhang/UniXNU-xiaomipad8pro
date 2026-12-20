@@ -30,12 +30,15 @@ measure idle wakeups, since `wakeups/s` reflects the last completed counting win
 - `piano-bt=5`: the level-4 controller at fixed 3.2 Mbit/s, IBS disabled, followed by a persistent byte-stream worker and
   `/dev/cu.BLTH` (root:wheel 0600, one open). The daemon's termios/IOSSIOSPEED calls record line settings; the worker owns the
   actual hardware configuration. RX backpressure retains bytes and leaves the hardware FIFO untouched when full. BlueTool's
-  `machdep.piano_bt_power_on` read queues an acknowledgement on the same worker; it does not repeat firmware download on an already
-  initialized controller. Publishes `bluetooth` with OSData transport properties and the same valid address written to HCI,
+  `machdep.piano_bt_power_on` read queues startup on the worker or acknowledges the already initialized controller.
+  The daemon's POSIX H4 close retires the session and completes after the radio is parked. A later open or BlueTool startup
+  request runs the full bring-up, including the baud change, rampatch and board NVM. Publishes `bluetooth` with OSData transport
+  properties and the same valid address written to HCI,
   and releases the `PianoBluetoothStack` resource for the separately gated Apple consumer. Only level 5 derives a stable locally
   administered address from the chosen chip identifier when no private ADT address was supplied. Addresses are never logged.
-- From level 2 the driver joins the power tree: system sleep takes the radio down (BT_EN low, the UART stopped, its clock votes and
-  the rails let go), the wake climbs the ladder again. Every failure leaves the radio off the same way.
+- From level 2 the driver joins the power tree. System sleep and the POSIX H4 close use the same teardown (BT_EN low, UART
+  stopped, Bluetooth's clock and rail ownership dropped). Wi-Fi keeps its own enable line and rail ownership. Wake brings an
+  enabled controller back with its held file. A user-disabled controller stays off until the next startup request.
 
 Design, hardware facts, the shared-power helper and the change PianoWifi makes to use it, the macOS-side verdict, the ladder, the
 batched tablet test list with its expected lines: `docs/drivers/bluetooth.md`.
@@ -54,6 +57,7 @@ batched tablet test list with its expected lines: `docs/drivers/bluetooth.md`.
 | `QcaCodec.h` | portable: the QCA vendor commands and replies, file names, the NVM tag patcher, the download plan, the controller set-up sequence (steps 400..412) over callbacks |
 | `tests/bt_host.cpp` | host tests: the survey against register models, the plans, the RCG table, H4, the codec, the set-up against a simulated controller with faults |
 | `tests/bt_bringup_host.cpp` | host tests: levels 2..4 whole against a board model (GCC, TLMM, SE6 as a GENI UART, BT_EN over SPMI, the rails through the real shared helper) wired to the simulated controller, with faults at every level, sleep and wake, Wi-Fi first; the RSC transaction |
+| `tests/bt_nvm_uart_unit_host.cpp` | host tests: Bluetooth power toggles and H4 lifecycle with the controller and board models, including an active connection, sleep while off and Wi-Fi rail ownership |
 | `tests/QcaSim.h` | the simulated controller both host tests use |
 
 Build: `tooling/k27/build-native-piano-bluetooth.sh` (the shared helper's tests, the host tests, a store check of the survey headers,
