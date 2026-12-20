@@ -14,10 +14,8 @@
  * CX/MX rails at their top voltage for everything, all the time.
  *
  * The levels:
- *   0: as before.
- *   1: while the governor sits idle at the floor its window is windowMs (250 ms) instead of 16 ms; the first submission
- *      retains the wake boost and wakes the thread
- *      (A830Dcvs::noteSubmit), so nothing waits for that window.
+ *   0: no runtime idle votes.
+ *   1: allow runtime idle votes and CX-keeping slumber.
  *   2: 1, and the boot bandwidth vote goes once the GMU votes the GPU's own (Linux on this GPU drops its boot vote the same way; a
  *      kept one holds the DDR at its top speed): at S10 the host DDR vote falls to the display's floor for the rest of the boot
  *      (unless pagani-gpu-ddr-floor chose a floor), the GMU adding what each GPU level needs (its bus table) while the GPU runs.
@@ -46,7 +44,6 @@ struct A830IdleConfig {
     uint8_t mode=0;            /* piano-gpu-idle: 0, 1 or 2 (above) */
     bool slumber=true;         /* piano-gpu-idle-slumber: with mode 2, also the full slumber */
     uint32_t idleMs=1000;      /* piano-gpu-idle-ms: quiet this long -> the idle votes (and slumber) */
-    uint32_t windowMs=250;     /* the DCVS window while the governor idles at the floor */
     uint8_t ddrLevel=5;        /* piano-gpu-idle-ddr: the host DDR bus level while idle (the board computes the default) */
     uint32_t railVlvl=0x140;   /* piano-gpu-idle-rails: host CX/MX vlvl while idle (0x140 NOM_L1); 0 = keep the rails */
     bool activeMin=false;      /* piano-gpu-idle-active-min=1: level 1 at active idle on the guarded daily fullopp curve */

@@ -1343,7 +1343,7 @@ void envWaitIfUnchanged(void *,uint64_t deadline_ns,uint32_t generation)
 #endif
 void envWake(void *)
 {
-#ifdef ADRENO830_MACOS
+#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
     __atomic_fetch_add(&g830.power_wakes,1u,__ATOMIC_SEQ_CST);
 #endif
     os().wake(&g830.power_event);
@@ -3895,9 +3895,6 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
     config.hostFloorKbps=adreno830_ddr_kbps(b->knobs.ddr_floor);
     const A830DcvsTable table={d->votes.level,d->votes.levels,b->ddr_kbps,b->ddr_levels};
 #ifdef ADRENO830_MACOS
-    /* UniXNU-piano (A830Idle.h): from piano-gpu-idle=1 on use the stretched idle window;
-     * from 2 on the idle votes. */
-    if(gIdle.mode>=1) {config.idleWindowMs=gIdle.windowMs;}
     config.activeIdleMin=gIdle.activeMin && gIdle.mode==1 && fullopp && b->qualification_daily==1 && config.kgsl &&
                          config.governor && config.minMhz==222;
     gIdleVotes=A830IdleVotes{};gIdleReport=IdleReport{};

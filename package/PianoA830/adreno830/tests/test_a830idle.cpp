@@ -189,15 +189,15 @@ static void testDcvsFloor()
 {
     A830DcvsConfig config;
     config.initialLevel=1;config.initialBus=2;
-    config.wakeBoostKhz=0;config.idleWindowMs=250;
+    config.wakeBoostKhz=0;
     boot(config);
     for(int i=0;i<10;++i)step(0,false);
     for(int i=0;i<10;++i)step(0,false,100000000ull);   /* quiet for a second */
     CHECK(gDcvs.level()==1);
-    /* Idle at the floor: one window per 250 ms, not one per 16 ms (looks between them do not sample). */
+    /* Status ticks do not close sampling windows while the ring stays idle. */
     const uint32_t windows=gDcvs.stats().windows;
     for(int i=0;i<10;++i)step(0,false);
-    CHECK(gDcvs.stats().windows<=windows+1);
+    CHECK(gDcvs.stats().windows==windows);
     /* An isolated frame after idle: no wake boost, the floor stays (a light frame), and the submission woke the thread. */
     const unsigned wakes=gEnv.wakes;
     const uint64_t next=step(150,true,1000000ull);
@@ -521,7 +521,7 @@ static void testDarkPolicy()
 static void testDarkPark()
 {
     A830DcvsConfig config;
-    config.initialLevel=1;config.initialBus=2;config.wakeBoostKhz=0;config.idleWindowMs=250;
+    config.initialLevel=1;config.initialBus=2;config.wakeBoostKhz=0;
     A830PowerConfig power;power.touchPrewake=false;
     boot(config,power);
     gPower.setLiveSlumber(A830DarkSlumberMs);
@@ -565,7 +565,7 @@ int main()
     testLiveSlumber();
     std::printf("PASS: GPU idle policy: the scanout's DDR floor (level 5 for 3200x2136 at 120 Hz), the idle votes' state machine and "
                 "its lines; DCVS warm resume (an isolated frame, the login screen and a light 120 Hz desktop at the floor), "
-                "the idle window and its wake, the idle tick hook, the external ceiling (one wake per change, the next tick, the lowest "
+                "the parked sampler and its wake, the idle tick hook, the external ceiling (one wake per change, the next tick, the lowest "
                 "level below the table, cleared by 0, before S10 in fixed mode), a failed P1 slumber or wake ends P1 for the boot; "
                 "mode 1's CX-keeping slumber switch (off = P0, S1..S9 after its quiet time, GX off/on counted, the RSC-wake restart, a "
                 "new time at once, off while asleep, a failure ends it, a boot P1 unchanged); the followed host votes: no undervote at any of the %u levels of the 6 bins, the CPU step, the rail hold and the level noted before each idle tick (%u checks)\n",gFollowRows,gChecks);

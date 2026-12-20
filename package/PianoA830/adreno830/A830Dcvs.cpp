@@ -103,6 +103,7 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     for(auto &entry:deadlines_)entry={};
     deadlineGeneration_=0;deadlineBoostUntil_=0;deadlineBoostLevel_=0;
 #ifdef ADRENO830_MACOS
+    windowsPaused_=false;quietDownAt_=0;
     gpuLoadHistory_.reset();
     __atomic_store_n(&gpuLoad_,0ull,__ATOMIC_RELAXED);
     displayFloor_=0;
@@ -268,8 +269,8 @@ void A830Dcvs::updateWakeTargets()
 void A830Dcvs::noteSubmit()
 {
     const uint64_t now=env_.nowNs(env_.context);
-    __atomic_fetch_add(&submits_,1u,__ATOMIC_RELAXED);
     const uint64_t previous=__atomic_exchange_n(&lastSubmitNs_,now,__ATOMIC_ACQ_REL);
+    __atomic_fetch_add(&submits_,1u,__ATOMIC_SEQ_CST);
     /* Keep the 80 ms burst boundary used by machdep.piano_gpu_busy. */
     const bool burst=now-previous>=ms(config_.burstGapMs);
     if(burst)__atomic_fetch_add(&stats_.burstStarts,1u,__ATOMIC_RELAXED);
@@ -283,7 +284,12 @@ void A830Dcvs::noteSubmit()
         if(level<=1)__atomic_fetch_add(&stats_.lowSubmits,1u,__ATOMIC_RELAXED);
     }
     /* Wake the service thread on work after idle or at the start of a burst with a floor configured. */
-    if(__atomic_load_n(&idle_,__ATOMIC_ACQUIRE) || (burst && (__atomic_load_n(&inputFloorKhz_,__ATOMIC_ACQUIRE) || __atomic_load_n(&acFloorKhz_,__ATOMIC_ACQUIRE))))env_.wake(env_.context);
+#ifdef ADRENO830_MACOS
+    const bool paused=__atomic_load_n(&windowsPaused_,__ATOMIC_SEQ_CST);
+#else
+    const bool paused=false;
+#endif
+    if(paused || __atomic_load_n(&idle_,__ATOMIC_ACQUIRE) || (burst && (__atomic_load_n(&inputFloorKhz_,__ATOMIC_ACQUIRE) || __atomic_load_n(&acFloorKhz_,__ATOMIC_ACQUIRE))))env_.wake(env_.context);
 }
 
 void A830Dcvs::noteVsync()
@@ -291,7 +297,12 @@ void A830Dcvs::noteVsync()
     __atomic_store_n(&lastVsyncNs_,env_.nowNs(env_.context),__ATOMIC_RELEASE);
     const uint32_t count=__atomic_add_fetch(&vsyncs_,1u,__ATOMIC_ACQ_REL);
     /* A window every two TEs, while the GPU is up (asleep, the thread keeps its own touch cadence). */
-    if(!(count&1u) && power_->phase()==A830PowerActive)env_.wake(env_.context);
+#ifdef ADRENO830_MACOS
+    const bool paused=__atomic_load_n(&windowsPaused_,__ATOMIC_RELAXED);
+#else
+    const bool paused=false;
+#endif
+    if(!paused && !(count&1u) && power_->phase()==A830PowerActive)env_.wake(env_.context);
     /* Refresh ticks again while the GPU sleeps through a dark display (the display ticks only while it is on): the thread looks
      * at the screen at once and wakes the GPU before the first frame (A830PowerState screen rule). */
     else if(power_->screenSlept() && power_->phase()==A830PowerSlumber)env_.wake(env_.context);
@@ -447,38 +458,63 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         const bool teMode=!config_.kgsl && __atomic_load_n(&vsyncs_,__ATOMIC_ACQUIRE) &&
                           now-__atomic_load_n(&lastVsyncNs_,__ATOMIC_ACQUIRE)<ms(config_.teTimeoutMs);
         const uint32_t vsyncs=__atomic_load_n(&vsyncs_,__ATOMIC_ACQUIRE);
+        bool sampling=true;
 #ifdef ADRENO830_MACOS
-        /* UniXNU-piano: idle at the floor, the window stretches (A830DcvsConfig::idleWindowMs); the next submission wakes the thread
-         * and its steer applies at once. */
-        const bool canStretch=!activeIdleFloor_ || activeIdleDue(now);
-        const uint32_t windowMs=canStretch && __atomic_load_n(&idle_,__ATOMIC_ACQUIRE) && config_.idleWindowMs?
-                                config_.idleWindowMs:config_.windowMs;
-        const bool due=teMode?vsyncs-windowVsyncs_>=2u || now-lastWindow_>=ms(config_.teTimeoutMs)
-                             :now-lastWindow_>=ms(windowMs);
-#else
-        const bool due=teMode?vsyncs-windowVsyncs_>=2u || now-lastWindow_>=ms(config_.teTimeoutMs)
-                             :now-lastWindow_>=ms(config_.windowMs);
+        if(__atomic_load_n(&windowsPaused_,__ATOMIC_SEQ_CST)) {
+            sampling=__atomic_load_n(&submits_,__ATOMIC_SEQ_CST)!=windowSubmits_ || power_->inFlight();
+            // Account for the quiet down hysteresis with OPP deadlines, without reading an empty busy counter.
+            const uint64_t downInterval=ms(config_.windowMs)*(config_.downWindows?config_.downWindows:1u);
+            while(policy_>floor_ && now>=quietDownAt_) {
+                --policy_;raisedLast_=false;down_=0;
+                quietDownAt_+=downInterval;
+            }
+            if(sampling) {
+                // The last quiet sample supplies the counter baseline. Exclude the parked time from the new window.
+                lastSample_=lastWindow_=now;
+                windowVsyncs_=vsyncs;
+                __atomic_store_n(&windowsPaused_,false,__ATOMIC_SEQ_CST);
+                if(!config_.qualificationR3b && (!config_.kgsl || !__atomic_load_n(&idle_,__ATOMIC_ACQUIRE)))
+                    sampleThermal(now);
+            } else {
+                if(!__atomic_load_n(&idle_,__ATOMIC_ACQUIRE)) {
+                    const uint64_t idleAt=idleDeadline();
+                    if(now>=idleAt)enterIdle();
+                    else if(idleAt<next)next=idleAt;
+                }
+                if(!config_.qualificationR3b && now>=nextStatus_)sampleThermal(now);
+            }
+        }
+        if(activeIdleQuietSince_ && activeIdleFloor_) {
+            const uint64_t quietSince=power_->lastActivityNs();
+            const uint64_t lastSubmit=__atomic_load_n(&lastSubmitNs_,__ATOMIC_ACQUIRE);
+            const uint64_t since=quietSince>activeIdleQuietSince_?quietSince:activeIdleQuietSince_;
+            const uint64_t idleMinAt=(since>lastSubmit?since:lastSubmit)+ms(config_.idleMs);
+            if(idleMinAt>now && idleMinAt<next)next=idleMinAt;
+        }
 #endif
-        const bool resumed=(due || !haveSample_) && window(now);
+        const uint64_t windowNs=ms(teMode?config_.teTimeoutMs:config_.windowMs);
+        const bool due=(teMode && vsyncs-windowVsyncs_>=2u) || now-lastWindow_>=windowNs;
+        const bool resumed=sampling && (due || !haveSample_) && window(now);
         uint64_t nextDeadlineTrigger=0;
         checkDeadlineBoost(now,&nextDeadlineTrigger);
         /* Boosts can start between windows (first submission after idle, a touch, fence deadline): apply them right away. */
         steer(now,resumed);
 #ifdef ADRENO830_MACOS
-        /* After the window and the steer: the window may have begun the idle, a submission the steer saw ended it. */
-        const uint32_t nextMs=canStretch && __atomic_load_n(&idle_,__ATOMIC_ACQUIRE) && config_.idleWindowMs?
-                              config_.idleWindowMs:config_.windowMs;
-        const uint64_t windowNext=lastWindow_+ms(teMode?config_.teTimeoutMs:nextMs);
-#else
-        const uint64_t windowNext=lastWindow_+ms(teMode?config_.teTimeoutMs:config_.windowMs);
+        sampling=!__atomic_load_n(&windowsPaused_,__ATOMIC_SEQ_CST);
+        if(!sampling && !__atomic_load_n(&idle_,__ATOMIC_ACQUIRE)) {
+            const uint64_t idleAt=idleDeadline();
+            if(idleAt<next)next=idleAt;
+            if(policy_>floor_ && quietDownAt_<next)next=quietDownAt_;
+        }
 #endif
-        if(windowNext<next)next=windowNext;
+        if(sampling && lastWindow_+windowNs<next)next=lastWindow_+windowNs;
         if(nextDeadlineTrigger && nextDeadlineTrigger<next)next=nextDeadlineTrigger;
         if(deadlineBoostUntil_>now && deadlineBoostUntil_<next)next=deadlineBoostUntil_;
 #ifdef ADRENO830_MACOS
-        /* Time explicit boosts independently of the stretched idle window. */
-        const uint64_t boostEnd=__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE);
-        if(boostEnd>now && boostEnd<next)next=boostEnd;
+        /* Service boost expiry and failed votes even when sampling is paused. */
+        const uint64_t ends[]={touchUntil_,lateUntil_,retryAt_,__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE),
+                               __atomic_load_n(&boostCapUntilNs_,__ATOMIC_ACQUIRE)};
+        for(uint64_t end:ends)if(end>now && end<next)next=end;
 #endif
     } else {
         /* Asleep (or being recovered): no register, no vote. The GPU is idle, so the governor sits at the floor and
@@ -622,7 +658,7 @@ bool A830Dcvs::window(uint64_t now)
             ++stats_.lateBoosts;
         }
     }
-    const uint32_t submits=__atomic_load_n(&submits_,__ATOMIC_RELAXED);
+    const uint32_t submits=__atomic_load_n(&submits_,__ATOMIC_SEQ_CST);
     // The first busy sample can arrive without a new ring observation. Keep quiet windows on the existing idle rule.
     const bool active=submits!=windowSubmits_ || power_->inFlight() || (config_.kgsl && busy>=500);
     windowSubmits_=submits;
@@ -633,6 +669,16 @@ bool A830Dcvs::window(uint64_t now)
     }
     if(active && busyNs && !__atomic_load_n(&idle_,__ATOMIC_ACQUIRE))lastActiveLevel_=min8(level_,policy_);
     policy_=decide(now,busy,active);
+#ifdef ADRENO830_MACOS
+    if(config_.governor && !active && !busyNs) {
+        const uint16_t hysteresis=raisedLast_?config_.downWindowsAfterUp:config_.downWindows;
+        quietDownAt_=now+ms(config_.windowMs)*(hysteresis>down_?hysteresis-down_:1u);
+        // A racing submit sees the pause or this tick sees the submit counter.
+        __atomic_store_n(&windowsPaused_,true,__ATOMIC_SEQ_CST);
+        if(__atomic_load_n(&submits_,__ATOMIC_SEQ_CST)!=submits || power_->inFlight())
+            __atomic_store_n(&windowsPaused_,false,__ATOMIC_SEQ_CST);
+    }
+#endif
     return false;
 }
 
@@ -721,7 +767,16 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
 #endif
     if(upJump)++stats_.upJumps;
     if(policy>limit) {policy=limit;++stats_.sustainHolds;if(upJump)++stats_.upJumpsHeld;}
-    /* Idle requires a quiet ring and no recent submission. A configured floor bridges longer frame gaps. */
+    if(!active && now>=idleDeadline()) {
+        enterIdle();
+        policy=floor_;
+    }
+    return min8(max8(policy,floor_),ceiling());
+}
+
+uint64_t A830Dcvs::idleDeadline() const
+{
+    /* The frequency floor can bridge a gap even when the busy-counter sampler has already stopped. */
     const uint64_t lastSubmit=__atomic_load_n(&lastSubmitNs_,__ATOMIC_ACQUIRE);
     uint32_t idleMs=config_.idleMs;
     const uint32_t ac=acFloor();
@@ -732,16 +787,20 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
     }
     uint64_t lastActive=lastSubmit;
 #ifdef ADRENO830_MACOS
+    const uint64_t enabledAt=__atomic_load_n(&gDisplayBoundEnabledAtNs,__ATOMIC_ACQUIRE);
     if(enabledAt && lastLightNs_>=enabledAt) {
         if(lastLightNs_>lastActive)lastActive=lastLightNs_;
         if(idleMs<FloorIdleMs)idleMs=FloorIdleMs;
     }
 #endif
-    if(!active && now>=lastActive && now-lastActive>=ms(idleMs)) {
-        policy=floor_;down_=saturated_=0;raisedLast_=false;burstBusyNs_=0;
-        __atomic_store_n(&idle_,true,__ATOMIC_RELEASE);
-    }
-    return min8(max8(policy,floor_),ceiling());
+    return lastActive+ms(idleMs);
+}
+
+void A830Dcvs::enterIdle()
+{
+    if(!config_.governor)return;
+    policy_=floor_;down_=saturated_=0;raisedLast_=false;burstBusyNs_=0;
+    __atomic_store_n(&idle_,true,__ATOMIC_RELEASE);
 }
 
 bool A830Dcvs::deadlineBoostActive(uint64_t now) const
