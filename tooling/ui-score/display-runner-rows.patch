@@ -1,0 +1,79 @@
+--- a/autogo84.sh
++++ b/autogo84.sh
+@@ -49,2 +49,5 @@
+ SECRET=$REPO/private/login.secret
++UI_SCORE_DIR=${PIANO_UI_SCORE_ROOT:-$REPO/tooling/ui-score}
++export PIANO_PRIVATE_DIR="${PIANO_PRIVATE_DIR:-$REPO/private}"
++export PIANO_UIPROBE="${PIANO_UIPROBE:-$HOME/scratch/wt-vt-hi/out/ui-score/uiprobe}"
+ SER=$(sed -n 's/^\(export \)\{0,1\}PIANO_PAD1_SERIAL=//p' "$HOME/.config/piano/env" | tail -1 | tr -d '"')
+@@ -285,7 +288,13 @@
+   row INFO caspin-blur-sample "sample run rc=$src: WindowServer.sample $([ -s "$O/caspin-blur-sample/WindowServer.sample" ] && echo saved || echo missing) in caspin-blur-sample/ (pacing of that run not used)"; }
+-maps_pan_row() {   # maps81.py (the precheck84 scene): Maps at z=12 and z=6 via /usr/bin/open, 12 s HID circle drags each, flip-ring fps
+-  local mrc mj t0 ov fps
++apps_grid_row() {
++  local arc
++  take "Apps grid animation cycles"
++  timeout 120 python3 "$UI_SCORE_DIR/appsgrid.py" pad1 "$O/apps-anim" --hid "$HID" > "$O/apps-anim.out" 2>&1; arc=$?
++  rel
++  row INFO apps-anim "rc=$arc $(sed -n 's/^APPS_ANIM //p' "$O/apps-anim.out" | tail -1); artifacts $O/apps-anim/"; }
++maps_pan_row() {   # Matched Finder and Maps drags, then Maps keyboard animations
++  local mrc t0 ov
+   take "maps pan (maps84)"
+   t0=$(padnow)
+-  timeout 300 python3 "$D/maps81.py" pad1 "$O/maps" 12 > "$O/maps84.out" 2>&1; mrc=$?
++  timeout 300 python3 "$UI_SCORE_DIR/maps84.py" pad1 "$O/maps" 12 --hid "$HID" > "$O/maps84.out" 2>&1; mrc=$?
+   T=200 RS "/usr/bin/log show --start '$t0' --style compact --predicate 'subsystem == \"com.unixnu.piano.direct\" AND category == \"failure\"'" > "$O/maps-pan-failures.txt" 2>&1
+@@ -294,5 +303,4 @@
+   rel
+-  mj=$(sed -n 's/^MAPS81 //p' "$O/maps84.out" | tail -1)
+-  fps=$(echo "$mj" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("fps"), [(p.get("latches"), p.get("gap_med_ms"), p.get("gap_max_ms")) for p in d.get("pans", [])])' 2>&1)
+-  row INFO maps-pan "maps84 rc=$mrc fps(z12,z6)=$fps; direct-failure lines $(grep -c direct-failure "$O/maps-pan-failures.txt"), visibility-stream overflow $ov | Step 81 installed 6.5-7.6 fps; Step 82 installed pad1 9.7/10.4 fps; expected on installed 84: 15.0 / 13.4 fps (84 live in WindowServer pad1 (visible-1220)); snaps $O/maps/"; }
++  row INFO maps-pan "rc=$mrc $(sed -n 's/^MAPS_PAN //p' "$O/maps84.out" | tail -1); direct-failure lines $(grep -c direct-failure "$O/maps-pan-failures.txt"), visibility-stream overflow $ov; artifacts $O/maps/"
++  while IFS= read -r keys; do row INFO maps-keyboard "$keys"; done < <(sed -n 's/^MAPS_KEYS //p' "$O/maps84.out"); }
+ gpubench_row() {   # PianoGpuBench --bench3d 20 s (hwregress read_gpu) with the GPU state, the CPU floor and c0 sampled every 1 s
+@@ -587,2 +595,3 @@
+ ctr_post appsgrid
++apps_grid_row
+ ctr_pre weather
+--- a/session7.sh
++++ b/session7.sh
+@@ -26,2 +26,4 @@
+ inp() { python3 "$REPO/tooling/native/piano-input.py" --device "$HID" "$@" >/dev/null 2>&1; }
++export PIANO_PRIVATE_DIR="${PIANO_PRIVATE_DIR:-$REPO/private}"
++export PIANO_UIPROBE="${PIANO_UIPROBE:-$HOME/scratch/wt-vt-hi/out/ui-score/uiprobe}"
+ LOCKED=0; COPIED=0
+@@ -76,2 +78,3 @@
+   local A=$1 B=$2 O t0 t1
++  local score=${PIANO_UI_SCORE_ROOT:-$REPO/tooling/ui-score}
+   [ "$(left)" -lt 420 ] && { log "$A: skipped (time: $(left) s left)"; return 1; }
+@@ -86,10 +89,8 @@
+   python3 -c 'import sys; sys.exit(0 if float(sys.argv[1] or 0) >= 100 else 1)' "${cf:-0}" || { log "$A: caspin < 100 fps: arm stopped"; return 1; }
+-  # (2) Apps grid 8 cycles with the flip ring (anim5 idle 40 s) + one snap with the grid open
++  # (2) Eight Apps-grid cycles with tablet-clock markers, then a separate optical capture
+   mkdir -p "$O/apps"; edges "$O/apps/pre.txt"; t0=$(padnow)
+-  NOSAMPLE=1 timeout 200 python3 "$T/anim5.py" pad1 "$O/apps/ring" idle 42 > "$O/apps/ring.out" 2>&1 & local rp=$!
+-  sleep 1; local i=0
+-  while [ $i -lt 8 ]; do U "/usr/bin/open -b com.apple.apps.launcher" >/dev/null 2>&1; sleep 3; key escape; sleep 2; i=$((i+1)); done
+-  wait $rp; t1=$(padnow); edges "$O/apps/post.txt"; direct_logs "$O/apps" "$t0" "$t1"
++  timeout 120 python3 "$score/appsgrid.py" pad1 "$O/apps/ring" --hid "$HID" > "$O/apps/ring.out" 2>&1
++  t1=$(padnow); edges "$O/apps/post.txt"; direct_logs "$O/apps" "$t0" "$t1"
+   U "/usr/bin/open -b com.apple.apps.launcher" >/dev/null 2>&1; sleep 4; snap "$O" "$A-apps-grid"; key escape; sleep 2
+-  log "$A: apps ring $(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("fps"), d.get("vsync_hist"))' "$O/apps/ring/result.json" 2>/dev/null); WS batch lines $(grep -c 'WindowServer.*batched_jobs=' "$O/apps/direct-log.txt"); R3b $(grep -c 'R3b ' "$O/apps/kernel-r3b.txt")"
++  log "$A: apps $(sed -n 's/^APPS_ANIM //p' "$O/apps/ring.out" | tail -1); WS batch lines $(grep -c 'WindowServer.*batched_jobs=' "$O/apps/direct-log.txt"); R3b $(grep -c 'R3b ' "$O/apps/kernel-r3b.txt")"
+   # (3) Maps z12 + z6 pan (no trace); sample during the z12 drag in CONTROL and B
+@@ -97,3 +98,3 @@
+   case $A in CONTROL|B) export MAPS_SAMPLE_DIR=$SP MAPS_SAMPLE_LABELS=z12;; *) unset MAPS_SAMPLE_DIR;; esac
+-  timeout 300 python3 "$T/maps84.py" pad1 "$O/maps" 12 > "$O/maps/maps84.out" 2>&1
++  timeout 300 python3 "$score/maps84.py" pad1 "$O/maps" 12 --hid "$HID" > "$O/maps/maps84.out" 2>&1
+   unset MAPS_SAMPLE_DIR
+@@ -102,3 +103,4 @@
+   P 'pgrep -x Maps | while read p; do kill $p; done' >/dev/null 2>&1; sleep 2
+-  log "$A: maps $(sed -n 's/^MAPS81 //p' "$O/maps/maps84.out" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print([(p.get("label"), p.get("fps"), p.get("gaps_over_50ms"), p.get("gap_max_ms")) for p in d.get("pans", [])])' 2>&1)"
++  log "$A: maps $(sed -n 's/^MAPS_PAN //p' "$O/maps/maps84.out" | tail -1)"
++  while IFS= read -r keys; do log "$A: maps keyboard $keys"; done < <(sed -n 's/^MAPS_KEYS //p' "$O/maps/maps84.out")
+   # (3b) Maps-only trace (separate short run) in CONTROL and B: own trigger + output in Maps' container via open --env
+@@ -108,3 +110,3 @@
+     t0=$(padnow); mkdir -p "$O/maps-trace"
+-    MAPS_OPEN_ENV="PIANO_DIRECT_TRACE_TRIGGER=/var/tmp/piano-maps-trace --env PIANO_DIRECT_TRACE_OUTPUT=$MT" timeout 300 python3 "$T/maps84.py" pad1 "$O/maps-trace" 6 > "$O/maps-trace/maps84.out" 2>&1 || true
++    MAPS_OPEN_ENV="PIANO_DIRECT_TRACE_TRIGGER=/var/tmp/piano-maps-trace --env PIANO_DIRECT_TRACE_OUTPUT=$MT" timeout 300 python3 "$score/maps84.py" pad1 "$O/maps-trace" 6 --hid "$HID" > "$O/maps-trace/maps84.out" 2>&1 || true
+     P 'rm -f /var/tmp/piano-maps-trace' >/dev/null 2>&1

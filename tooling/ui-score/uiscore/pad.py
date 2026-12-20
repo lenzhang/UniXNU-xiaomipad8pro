@@ -3,6 +3,7 @@
 the HID input port (piano-input.py's protocol, kept open), and the host-to-pad clock (uiprobe clockd)."""
 import importlib.util
 import os
+import re
 import shlex
 import subprocess
 import time
@@ -16,6 +17,20 @@ PAD_DIR = "/tmp/ui-score"
 
 def now_us():
     return time.monotonic_ns() / 1000.0
+
+
+def unit_serial(pad):
+    key = f"PIANO_{pad.upper()}_SERIAL"
+    value = os.environ.get(key, "")
+    env = Path.home() / ".config/piano/env"
+    if not value and env.is_file():
+        for line in env.read_text().splitlines():
+            match = re.fullmatch(rf"\s*(?:export\s+)?{key}=[\"']?([^\"'\s#]*)[\"']?\s*(?:#.*)?", line)
+            if match:
+                value = match[1]
+    if not value:
+        raise SystemExit(f"{key} is not set (environment or ~/.config/piano/env); or pass --hid")
+    return value.upper()
 
 
 def discover_fe80(iface, key, user="leo", cache=None):
