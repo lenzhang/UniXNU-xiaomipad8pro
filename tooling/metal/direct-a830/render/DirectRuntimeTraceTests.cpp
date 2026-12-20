@@ -1122,8 +1122,8 @@ void brsp_live_ablation(std::span<const uint8_t> library)
         return f.engine.encode(enc);
     };
 
-    auto encode_depth = [&]() {
-        RenderPass pass{.width = 1024, .height = 768, .latency_sensitive = false};
+    auto encode_depth = [&](Mode mode = Mode::Automatic, BufferView first = {}, BufferView second = {}) {
+        RenderPass pass{.width = 1024, .height = 768, .mode = mode, .latency_sensitive = false};
         pass.colors[0] = color(depth_color_bo, 4096);
         pass.depth = Attachment{
             .format = rop::PixelFormat::Depth32Float,
@@ -1134,8 +1134,10 @@ void brsp_live_ablation(std::span<const uint8_t> library)
         RenderEncoder enc(pass);
         enc.set_pipeline(pipe_depth);
         enc.vertex().buffers[0] = {f.vertices};
-        enc.vertex().buffers[1] = {vs_offset};
+        enc.vertex().buffers[1] = first.buffer ? first : BufferView{vs_offset};
         enc.draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4, .instance_count = 1});
+        if (second.buffer)
+            enc.vertex().buffers[1] = second;
         enc.draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4, .instance_count = 1});
         return f.engine.encode(enc);
     };
@@ -1602,6 +1604,70 @@ void brsp_live_ablation(std::span<const uint8_t> library)
         require(got_ib.size() == exp_ib.size() &&
                 std::memcmp(got_ib.data(), exp_ib.data(), exp_ib.size()) == 0,
                 "programs=1 reconstructs exact lossless draw-IB PM4 bytes");
+
+        const auto gmem_out = dir / "gmem-programs-out.txt";
+        f.engine.trace().set_output_path(gmem_out);
+        set_trigger("frames=1 match=flat_fs programs=1\n", ++mtime);
+        f.submit(encode_depth()); // arms
+        const auto slices = buffer(f.engine, std::array<float, 128>{});
+        const auto gmem = encode_depth(Mode::Gmem, {slices, 0, 16}, {slices, 256, 16});
+        f.submit(gmem);
+        const auto& frame = gmem.streams().front();
+        require(frame.mode == Mode::Gmem && !frame.binning.empty(), "programs=1 test needs both GMEM child IBs");
+        const auto gmem_lines = read_lines(gmem_out);
+        const auto row = [&](std::string_view prefix) -> const std::string& {
+            const auto it = std::ranges::find_if(gmem_lines, [&](const auto& line) {
+                return line.starts_with(prefix);
+            });
+            require(it != gmem_lines.end(), prefix);
+            return *it;
+        };
+        for (const auto* child : {"render", "binning"}) {
+            const bool binning = std::string_view(child) == "binning";
+            const auto& words = binning ? frame.binning : frame.rendering;
+            const auto ib = std::ranges::find_if(gmem_lines, [&](const auto& line) {
+                return line.starts_with("draw-ib pass=1 iova=") &&
+                       line.find(" child=" + std::string(child) + " offset=") != std::string::npos;
+            });
+            require(ib != gmem_lines.end(), "missing lossless GMEM child IB");
+            const auto hex = reconstruct_hex_rows(gmem_lines, ib->substr(0, ib->find(" offset=")));
+            require(std::ranges::equal(hex, std::as_bytes(std::span(words))), "GMEM child IB byte round trip");
+
+            for (size_t draw = 0; draw < 2; ++draw) {
+                const auto scope = " pass=1 chunk=0 child=" + std::string(child) + " draw=" + std::to_string(draw);
+                const auto& load = row("pm4-load" + scope + " stage=vs ");
+                const auto& update = row("pm4-register" + scope + " name=SP_UPDATE_CNTL ");
+                const auto& binding = row("shader-buffer" + scope + " stage=vs slot=1 ");
+                const auto& base = row("pm4-register" + scope + " name=SP_VS_BASE ");
+                const auto word = [](const std::string& line) {
+                    return std::stoul(line.substr(line.find(" ib_word=") + 9));
+                };
+                const size_t load_word = word(load), update_word = word(update);
+                require(update_word + 1 < load_word && load_word + 5 < words.size() &&
+                        pkt_is_type4(words[update_word]) &&
+                        type4_pkt_offset(words[update_word]) == SP_UPDATE_CNTL(A8XX).reg &&
+                        (words[update_word + 1] & A8XX_SP_UPDATE_CNTL_VS_STATE) &&
+                        update.ends_with(" emitted=yes") &&
+                        pkt_is_type7(words[load_word]) &&
+                        cp_type7_opcode(words[load_word]) == CP_LOAD_STATE6_GEOM &&
+                        load.find(" state_type=ubo state_src=direct block=vs_shader ") != std::string::npos,
+                        "trace PM4 words identify the VS invalidation and direct UBO load");
+                const auto& upload = row("upload-scope" + scope + " stage=vs data=0x");
+                const auto address = uint64_t(words[load_word + 5] & A6XX_UBO_1_BASE_HI__MASK) << 32 |
+                                     words[load_word + 4];
+                require(std::stoull(load.substr(load.find(" addr=0x") + 8), nullptr, 16) == address &&
+                        std::stoull(upload.substr(upload.find(" data=0x") + 8), nullptr, 16) == address,
+                        "trace load points to the same draw and child upload");
+                const auto offset = 256 * draw;
+                require(binding.find(" offset=" + std::to_string(offset) + " bytes=16 blob_dword=4 ") !=
+                            std::string::npos &&
+                        std::stoull(binding.substr(binding.find(" buffer_iova=0x") + 15), nullptr, 16) ==
+                            slices.gpu_address() + offset &&
+                        base.ends_with(draw ? " ib_word=none emitted=no" : " emitted=yes"),
+                        "trace retains the new buffer slice and records base-register elision");
+            }
+        }
+        std::filesystem::remove(gmem_out);
 
         // Hard per-capture byte cap bounds programs=1 output strictly.
         const auto cap_out = dir / "cap-out.txt";
