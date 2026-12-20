@@ -295,7 +295,8 @@ void IOLockSleepDeadline(void *, void *, uint64_t due, int) {
 
 CHECKS = r"""
 unsigned tests;
-void minute(const char *name, unsigned oldMs, std::function<void()> wait, uint64_t phase = 0) {
+void minute(const char *name, unsigned oldMs, std::function<void()> wait, uint64_t phase = 0,
+            const char *unit = "timer wakes") {
     fakeClock = Clock{};
     while (fakeClock.now + oldMs - phase <= fakeClock.limit) {
         assert_wait_timeout(0, 0, unsigned(oldMs - phase), 0);
@@ -306,7 +307,7 @@ void minute(const char *name, unsigned oldMs, std::function<void()> wait, uint64
     fakeClock = Clock{};
     try { wait(); } catch (const EndOfWindow &) {}
     assert(fakeClock.timeouts == 0);
-    std::printf("%s: %u -> 0 timer wakes / simulated minute\n", name, oldWakes);
+    std::printf("%s: %u -> 0 %s / simulated minute\n", name, oldWakes, unit);
     ++tests;
 }
 
@@ -449,7 +450,7 @@ int main() {
     minute("Thermal diagnostic sweeps off by default", 30000, [] {
         for (unsigned i = 0; i < 2; ++i) thermalClockReport(true);
         assert(sweeps == 0);
-    });
+    }, 0, "per-core sweeps");
     event("Thermal explicit measure request", [] {
         IOLockSleep(nullptr, &gMeasureReq, THREAD_UNINT);
         thermalClockRequest();
