@@ -341,6 +341,37 @@ void flush_imports(const Chunk& chunk, bool after)
     }
 }
 
+bool staged_logical_overlap(const Allocation& older, const Allocation& newer)
+{
+    if (!older.host || !newer.host || (!older.host->staging && !newer.host->staging))
+        return false;
+    const auto a = reinterpret_cast<uintptr_t>(older.host->logical);
+    const auto b = reinterpret_cast<uintptr_t>(newer.host->logical);
+    return a <= b ? b - a < older.host->bytes : a - b < newer.host->bytes;
+}
+
+bool staging_conflict(const Chunk& older, const Chunk& newer, bool shared_job)
+{
+    if (!older.staging_imports && !newer.staging_imports)
+        return false;
+    for (const auto& a : older.accesses) {
+        if (!a.allocation->host)
+            continue;
+        for (const auto& b : newer.accesses) {
+            // Different mappings of overlapping logical pages need the
+            // older GPU writes copied back before the next upload or read.
+            // Even a GPU read of the same staging mapping must finish before
+            // another CPU upload overwrites it. One job uploads before all
+            // its passes, so that last hazard only spans separate jobs.
+            if (!staged_logical_overlap(*a.allocation, *b.allocation))
+                continue;
+            if (a.allocation == b.allocation ? !shared_job : bool(a.flags & NativeAdrenoAccessFlagWrite))
+                return true;
+        }
+    }
+    return false;
+}
+
 std::atomic<uint64_t> gmem_transfer_events_skipped{0};
 std::atomic<uint64_t> vsc_fallbacks{0}, vsc_pitch_growths{0};
 std::atomic<uint64_t> empty_sysmem_passes_elided{0};
@@ -1000,6 +1031,10 @@ void Device::finish_chunk(Chunk& chunk, std::span<const uint32_t> words, bool po
     }
     chunk.timestamps = primary->cpu + sample_offset;
     chunk.accesses.push_back({primary, NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite});
+    chunk.staging_imports = std::ranges::any_of(chunk.accesses, [](const Access& access) {
+        const auto& bo = *access.allocation;
+        return bo.host && bo.host->staging;
+    });
     auto& wire = chunk.wire;
     const auto& first = *primary;
     wire.base.buffers[wire.base.buffer_count++] = {first.handle, first.address, instrumented.size() * sizeof(uint32_t)};
@@ -1098,6 +1133,18 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
         empty_sysmem_passes_elided.fetch_add(1, std::memory_order_relaxed);
         return 0;
     }
+    if (std::exchange(commands->issued_once, true)) {
+        // A replay of this exact object reuses its timestamp and scratch
+        // storage. Retire its prior use before any CPU reset or GPU write.
+        const auto same = [&](const PendingSubmission& entry) { return entry.commands == commands; };
+        if (std::ranges::any_of(batch, same))
+            flush_batch_locked(retired);
+        size_t count = 0;
+        for (size_t i = 0; i < pending.size(); ++i)
+            if (same(pending[i]))
+                count = i + 1;
+        retire_through_job_locked(count, retired);
+    }
     const bool can_pipeline = pipelined && !trace_submit && !recovery_pending &&
         commands->before.empty() && commands->after.empty() &&
         commands->transfer_accesses.empty() && commands->texture_uploads.empty() &&
@@ -1128,6 +1175,11 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
                 } else if (chunk.transient_bytes > inflight_transient_budget -
                            std::min(batch_transient_bytes, inflight_transient_budget)) {
                     ++batch_stats.split_memory;
+                } else if ((batch_has_staging || chunk.staging_imports) &&
+                           std::ranges::any_of(batch, [&](const PendingSubmission& entry) {
+                               return staging_conflict(entry.commands->chunks[entry.chunk], chunk, true);
+                           })) {
+                    ++batch_stats.split_staging;
                 } else if (append_batch_buffers(batch_wire.base, chunk.wire.base)) {
                     batch_stats.anchors_reused += chunk.wire.base.buffer_count -
                         (batch_wire.base.buffer_count - primary);
@@ -1135,6 +1187,7 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
                     chunk.retired_ok = false;
                     batch.push_back({commands, RenderResidencyScope::current_, index, 0, primary});
                     batch_transient_bytes += chunk.transient_bytes;
+                    batch_has_staging |= chunk.staging_imports;
                     continue;
                 } else {
                     ++batch_stats.split_buffers;
@@ -1149,6 +1202,7 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
             chunk.retired_ok = false;
             batch.push_back({commands, RenderResidencyScope::current_, index, 0, 0});
             batch_transient_bytes = chunk.transient_bytes;
+            batch_has_staging = chunk.staging_imports;
         }
         return last;
     }
@@ -1168,8 +1222,11 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
     for (size_t index = 0; index < commands->chunks.size(); ++index) {
         ++batch_stats.unbatched_passes;
         auto& chunk = commands->chunks[index];
-        if (can_pipeline)
+        const PendingSubmission entry{commands, RenderResidencyScope::current_, index, 0};
+        if (can_pipeline) {
+            retire_staging_locked(std::span(&entry, 1), retired);
             admit_job_locked(chunk.transient_bytes, retired);
+        }
         auto wire = chunk.wire;
         const bool manifest = wire.manifest_flags != 0;
         if (manifest) {
@@ -1327,8 +1384,9 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
             } while (std::chrono::steady_clock::now() < deadline);
             // A non-busy error or short reply may still follow an accepted submit.
             if (status != kIOReturnBusy) {
-                pending.push_back({commands, RenderResidencyScope::current_, index, 0});
+                pending.push_back(entry);
                 pending_transient_bytes += chunk.transient_bytes;
+                pending_staging_chunks += chunk.staging_imports;
                 pushed_pending = true;
             }
             check(status, "PianoA830 render Submit");
@@ -1342,6 +1400,7 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
             if (!pushed_pending && result.fence) {
                 pending.push_back({commands, RenderResidencyScope::current_, index, result.fence});
                 pending_transient_bytes += chunk.transient_bytes;
+                pending_staging_chunks += chunk.staging_imports;
                 pushed_pending = true;
             }
             // NotResponding without a fence means the loss gate refused the job.
@@ -1349,6 +1408,7 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
             if (pushed_pending && !result.fence && status == kIOReturnNotResponding) {
                 pending.pop_back();
                 pending_transient_bytes -= chunk.transient_bytes;
+                pending_staging_chunks -= chunk.staging_imports;
                 pushed_pending = false;
                 chunk.submitted = false;
             }
@@ -1454,6 +1514,41 @@ void Device::record_inflight_locked()
                                                         pending_transient_bytes);
 }
 
+void Device::retire_through_job_locked(size_t count, std::vector<PendingSubmission>& retired)
+{
+    if (!count)
+        return;
+    while (count < pending.size() && pending[count].fence == pending[count - 1].fence)
+        ++count;
+    bool any_discarded = false;
+    const auto status = retire_prefix(count, retired, wait_ns, any_discarded);
+    check(status, "PianoA830 render WaitFence");
+    if (any_discarded)
+        check(NativeAdrenoAbiFenceDiscarded, "PianoA830 render fence discarded by GPU recovery");
+}
+
+void Device::retire_staging_locked(std::span<const PendingSubmission> entries,
+                                   std::vector<PendingSubmission>& retired)
+{
+    if (pending.empty() || (!pending_staging_chunks &&
+        std::ranges::none_of(entries, [](const PendingSubmission& entry) {
+            return entry.commands->chunks[entry.chunk].staging_imports;
+        })))
+        return;
+    size_t count = 0;
+    for (size_t i = 0; i < pending.size(); ++i) {
+        const auto& older = pending[i].commands->chunks[pending[i].chunk];
+        if (std::ranges::any_of(entries, [&](const PendingSubmission& entry) {
+                return staging_conflict(older, entry.commands->chunks[entry.chunk], false);
+            }))
+            count = i + 1;
+    }
+    if (count) {
+        ++batch_stats.staging_waits;
+        retire_through_job_locked(count, retired);
+    }
+}
+
 uint64_t Device::flush_batch_locked(std::vector<PendingSubmission>& retired)
 {
     if (batch.empty())
@@ -1468,6 +1563,7 @@ uint64_t Device::flush_batch_locked(std::vector<PendingSubmission>& retired)
         batch.clear();
         batch_wire = {};
         batch_transient_bytes = 0;
+        batch_has_staging = false;
         throw std::runtime_error("PianoA830 render queue is lost");
     }
     auto entries = std::move(batch);
@@ -1491,6 +1587,11 @@ uint64_t Device::flush_batch_locked(std::vector<PendingSubmission>& retired)
     } unsubmitted{&entries, retired};
     const size_t pass_count = entries.size();
     const uint64_t transient_bytes = std::exchange(batch_transient_bytes, 0);
+    const size_t staged = batch_has_staging ? std::ranges::count_if(entries, [](const PendingSubmission& entry) {
+        return entry.commands->chunks[entry.chunk].staging_imports;
+    }) : 0;
+    batch_has_staging = false;
+    retire_staging_locked(entries, retired);
     admit_job_locked(transient_bytes, retired);
     const bool incomplete = wire.manifest_flags && !pack_batch_manifest(wire, entries);
     if (wire.manifest_flags) {
@@ -1548,6 +1649,7 @@ uint64_t Device::flush_batch_locked(std::vector<PendingSubmission>& retired)
             pending.insert(pending.end(), std::make_move_iterator(entries.begin()),
                            std::make_move_iterator(entries.end()));
             pending_transient_bytes += transient_bytes;
+            pending_staging_chunks += staged;
             entries.clear();
         } catch (...) {
             for (auto& entry : entries)
@@ -1701,6 +1803,7 @@ IOReturn Device::retire_prefix(size_t count, std::vector<PendingSubmission>& ret
         }
         retired.push_back(std::move(entry));
         pending_transient_bytes -= chunk.transient_bytes;
+        pending_staging_chunks -= chunk.staging_imports;
         pending.pop_front();
     }
     if (pending.empty())
@@ -1759,7 +1862,8 @@ void Device::drain_if_written(const Allocation* target, std::vector<PendingSubmi
     std::lock_guard guard(queue);
     const auto writes = [&](const PendingSubmission& entry) {
         return std::ranges::any_of(entry.commands->chunks[entry.chunk].accesses, [&](const Access& access) {
-            return (access.flags & NativeAdrenoAccessFlagWrite) && allocations_alias(access.allocation.get(), target);
+            return (access.flags & NativeAdrenoAccessFlagWrite) &&
+                (allocations_alias(access.allocation.get(), target) || staged_logical_overlap(*access.allocation, *target));
         });
     };
     if (std::ranges::any_of(batch, writes))
@@ -1769,23 +1873,10 @@ void Device::drain_if_written(const Allocation* target, std::vector<PendingSubmi
     if (lost)
         throw std::runtime_error("PianoA830 render queue is lost");
     size_t need = 0;
-    for (size_t i = 0; i < pending.size(); ++i) {
-        const auto& chunk = pending[i].commands->chunks[pending[i].chunk];
-        for (const auto& access : chunk.accesses) {
-            if ((access.flags & NativeAdrenoAccessFlagWrite) &&
-                allocations_alias(access.allocation.get(), target)) {
-                need = i + 1;
-                break;
-            }
-        }
-    }
-    if (!need)
-        return;
-    bool any_discarded = false;
-    const auto status = retire_prefix(need, retired, wait_ns, any_discarded);
-    check(status, "PianoA830 render WaitFence");
-    if (any_discarded)
-        check(NativeAdrenoAbiFenceDiscarded, "PianoA830 render fence discarded by GPU recovery");
+    for (size_t i = 0; i < pending.size(); ++i)
+        if (writes(pending[i]))
+            need = i + 1;
+    retire_through_job_locked(need, retired);
 }
 
 uint64_t Device::surface_generation(const Allocation& allocation)
