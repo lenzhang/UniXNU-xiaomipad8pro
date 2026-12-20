@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 // DM_DEFAULT_MODES: +busy
 // dm-39: RCA-window-drag-fps regression — consecutive render passes in a
-// command buffer must pipeline into PianoA830's multi-slot ring (depth 4)
+// command buffer must pipeline into PianoA830's multi-slot ring
 // instead of blocking on synchronous WaitFence after every single pass.
 
 static void dm39(id<MTLDevice> device, char** argv)
@@ -66,8 +66,8 @@ static void dm39(id<MTLDevice> device, char** argv)
         require(cb.status == MTLCommandBufferStatusCompleted, "dm39 multi-pass command buffer failed");
     }
     const auto after1 = readStats();
-    // renders/retired count passes; consecutive self-contained SYSMEM passes share one kernel job
-    // (up to Device::batch_chunks_max = 16), so the 24 passes are a few jobs (renderJobs).
+    // renders/retired count passes. Consecutive SYSMEM passes share jobs
+    // within the kernel's executable capacity.
     const unsigned deltaRenders1 = after1.renders - before1.renders;
     const unsigned deltaRetired1 = after1.retired - before1.retired;
     const unsigned deltaWaits1 = after1.waits - before1.waits;
@@ -89,14 +89,12 @@ static void dm39(id<MTLDevice> device, char** argv)
         require(after1.peakInFlight >= std::min(deltaJobs1, 2u),
                 "dm39 consecutive render jobs serialized at depth 1 instead of pipelining");
         require(after1.busy == before1.busy,
-                "dm39 depth-4 render pipeline caused unexpected Busy retries");
+                "dm39 render pipeline caused unexpected Busy retries");
         require(deltaWaits1 == deltaJobs1,
                 "dm39 every job must have an exact fence-outcome observation after the tail wait");
     }
 
-    // 3. Steady-state second 24-pass drag flush must reuse both the transient
-    //    chunk BO pool (depth 4 = 12 BOs <= 16) and the index-snapshot slab
-    //    with zero additional BO mappings.
+    // 3. The second drag flush reuses the transient BO pool and index slab.
     const auto before2 = readStats();
     @autoreleasepool {
         auto cb = [queue commandBuffer];
@@ -132,6 +130,24 @@ static void dm39(id<MTLDevice> device, char** argv)
                 "dm39 interleaved render/blit/event command buffer failed");
         require(event.signaledValue == 1, "dm39 shared event did not signal after pipelined renders");
     }
+
+    // A wait for the value already published by the preceding buffer
+    // interposes no dependency between the two groups of render passes.
+    const auto beforeReady = readStats();
+    @autoreleasepool {
+        auto cb = [queue commandBuffer];
+        for (unsigned i = 0; i < 6; ++i) {
+            if (i == 3)
+                [cb encodeWaitForEvent:event value:1];
+            encodeIndexedPass(cb, i, idx16, (i % 4u) * 3u * sizeof(uint16_t));
+        }
+        require(submitToFIFO(cb) && ([cb waitUntilCompleted], cb.status == MTLCommandBufferStatusCompleted),
+                "dm39 ready shared-event wait command buffer failed");
+    }
+    const auto afterReady = readStats();
+    require(afterReady.renders - beforeReady.renders == 6 && afterReady.retired - beforeReady.retired == 6 &&
+            afterReady.renderJobs - beforeReady.renderJobs == 1,
+            "dm39 a satisfied event wait leaves all six render passes in one job");
 
     // 5. Mid-pipeline error discards the index-snapshot slab safely and drains
     //    earlier in-flight passes cleanly so the next multi-pass CB recovers.
