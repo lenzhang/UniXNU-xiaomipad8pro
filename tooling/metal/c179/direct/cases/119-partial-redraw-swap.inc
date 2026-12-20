@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-// dm-31: WindowServer partial (damage-only) redraw across rotating IOSurface
+// dm-119: WindowServer partial (damage-only) redraw across rotating IOSurface
 // swap targets A and B (Candidates 1, 2, 3):
 //   1A: Swap rotation A, B, A with loadAction=Load, scissor=R only, real
 //       IOSurface targets, WS::SurfacePool release/re-import, in-place icon
@@ -17,7 +17,7 @@
 //   3 : Multi-chunk split_pass (>128 scissored draws) with loadAction=Load on
 //       swap A plus empty-draw / non-empty-draw damage preservation.
 
-namespace dm31Fixture {
+namespace dm119Fixture {
 
 constexpr uint32_t kBgA = 0xff112233u;
 constexpr uint32_t kBgB = 0xff445566u;
@@ -79,7 +79,7 @@ void simulateShadowFill(const detail::MockDispatch& dispatch)
 uint64_t textureGpuAddress(id<MTLTexture> texture)
 {
     SEL sel = sel_registerName("virtualAddress");
-    require([texture respondsToSelector:sel], "dm31 texture exposes virtualAddress");
+    require([texture respondsToSelector:sel], "dm119 texture exposes virtualAddress");
     return uintptr_t(((void* (*)(id, SEL))objc_msgSend)(texture, sel));
 }
 
@@ -110,7 +110,7 @@ IOSurfaceRef makeBgraSurface(unsigned width, unsigned height, size_t bpr, size_t
     };
     auto surface = IOSurfaceCreate((__bridge CFDictionaryRef)props);
     require(surface && IOSurfaceGetBaseAddress(surface) && IOSurfaceGetBytesPerRowOfPlane(surface, 0) == bpr,
-            "dm31 create BGRA IOSurface");
+            "dm119 create BGRA IOSurface");
     return surface;
 }
 
@@ -122,7 +122,7 @@ size_t surfaceBytesPerRow(IOSurfaceRef surface)
 
 void fillSurface(IOSurfaceRef surface, uint32_t bg, Rect r, uint32_t inside, uint8_t guard = 0)
 {
-    require(IOSurfaceLock(surface, 0, nullptr) == kIOReturnSuccess, "dm31 lock IOSurface for fill");
+    require(IOSurfaceLock(surface, 0, nullptr) == kIOReturnSuccess, "dm119 lock IOSurface for fill");
     const size_t w = IOSurfaceGetWidth(surface);
     const size_t h = IOSurfaceGetHeight(surface);
     const size_t bpr = surfaceBytesPerRow(surface);
@@ -137,7 +137,7 @@ void fillSurface(IOSurfaceRef surface, uint32_t bg, Rect r, uint32_t inside, uin
             row[x] = inR ? inside : bg;
         }
     }
-    require(IOSurfaceUnlock(surface, 0, nullptr) == kIOReturnSuccess, "dm31 unlock IOSurface after fill");
+    require(IOSurfaceUnlock(surface, 0, nullptr) == kIOReturnSuccess, "dm119 unlock IOSurface after fill");
 }
 
 void fillSurfaceSolid(IOSurfaceRef surface, uint32_t color)
@@ -148,7 +148,7 @@ void fillSurfaceSolid(IOSurfaceRef surface, uint32_t color)
 bool checkSurfaceRegions(IOSurfaceRef surface, uint32_t expectedBg, Rect r, uint32_t expectedInside,
                          const char* tag, bool checkGuard = false, uint8_t guard = 0)
 {
-    require(IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess, "dm31 lock IOSurface for check");
+    require(IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess, "dm119 lock IOSurface for check");
     const size_t w = IOSurfaceGetWidth(surface);
     const size_t h = IOSurfaceGetHeight(surface);
     const size_t bpr = surfaceBytesPerRow(surface);
@@ -161,7 +161,7 @@ bool checkSurfaceRegions(IOSurfaceRef surface, uint32_t expectedBg, Rect r, uint
             const bool inR = x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
             const uint32_t want = inR ? expectedInside : expectedBg;
             if (row[x] != want) {
-                fprintf(stderr, "dm31 %s pixel mismatch at (%zu,%zu) inR=%d got=0x%08x want=0x%08x\n",
+                fprintf(stderr, "dm119 %s pixel mismatch at (%zu,%zu) inR=%d got=0x%08x want=0x%08x\n",
                         tag, x, y, int(inR), row[x], want);
                 ok = false;
                 break;
@@ -171,14 +171,14 @@ bool checkSurfaceRegions(IOSurfaceRef surface, uint32_t expectedBg, Rect r, uint
     if (ok && checkGuard) {
         for (size_t i = h * bpr; i < alloc; ++i) {
             if (base[i] != guard) {
-                fprintf(stderr, "dm31 %s guard byte clobbered at offset %zu got=0x%02x want=0x%02x\n",
+                fprintf(stderr, "dm119 %s guard byte clobbered at offset %zu got=0x%02x want=0x%02x\n",
                         tag, i, base[i], guard);
                 ok = false;
                 break;
             }
         }
     }
-    require(IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess, "dm31 unlock IOSurface after check");
+    require(IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess, "dm119 unlock IOSurface after check");
     return ok;
 }
 
@@ -287,7 +287,7 @@ void encodeTexturedPartialDraw(id<MTLCommandBuffer> cb, id<MTLRenderPipelineStat
     pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     auto enc = [cb renderCommandEncoderWithDescriptor:pass];
-    require(enc != nil, cb.error.localizedDescription.UTF8String ?: "dm31 create render encoder");
+    require(enc != nil, cb.error.localizedDescription.UTF8String ?: "dm119 create render encoder");
     [enc setRenderPipelineState:pipe];
     [enc setViewport:MTLViewport{0, 0, double(target.width), double(target.height), 0, 1}];
     [enc setScissorRect:MTLScissorRect{r.x, r.y, r.w, r.h}];
@@ -304,7 +304,7 @@ void encodeTexturedPartialDraw(id<MTLCommandBuffer> cb, id<MTLRenderPipelineStat
 void encodePartialBlit(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, Rect r)
 {
     auto blit = [cb blitCommandEncoder];
-    require(blit != nil, "dm31 create blit encoder");
+    require(blit != nil, "dm119 create blit encoder");
     [blit copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
                sourceSize:MTLSizeMake(r.w, r.h, 1)
                 toTexture:dst destinationSlice:0 destinationLevel:0
@@ -342,12 +342,12 @@ bool subtest1A_swapLoadRotate(id<MTLDevice> device, id<MTLLibrary> shaders)
         auto texA = importBgra(device, surfA, rwUsage);
         auto texB = importBgra(device, surfB, rwUsage);
         auto texIcon = importBgra(device, surfIcon, MTLTextureUsageShaderRead);
-        require(texA && texB && texIcon, "dm31 1A import Frame 1 surfaces");
+        require(texA && texB && texIcon, "dm119 1A import Frame 1 surfaces");
         const uint64_t iovaA = textureGpuAddress(texA);
         const uint64_t iovaB = textureGpuAddress(texB);
         const uint64_t iovaIcon = textureGpuAddress(texIcon);
         if (iovaA == iovaB || IOSurfaceIsInUse(surfA) || IOSurfaceIsInUse(surfB)) {
-            fprintf(stderr, "dm31 [1A] FAIL: distinct IOVAs or in-use on import violated\n");
+            fprintf(stderr, "dm119 [1A] FAIL: distinct IOVAs or in-use on import violated\n");
             ok = false;
         }
         for (int s = 0; s < 2; ++s) {
@@ -364,7 +364,7 @@ bool subtest1A_swapLoadRotate(id<MTLDevice> device, id<MTLLibrary> shaders)
                 !audit.allMrtMatch || audit.lastMrtPitch != W * 4 || !audit.sawScissor ||
                 audit.scissorTL != wantTL || audit.scissorBR != wantBR || fragBase != iovaIcon ||
                 IOSurfaceIsInUse(surf)) {
-                fprintf(stderr, "dm31 [1A] FAIL frame1 surf=%d submits=%u clears=%u mrtMatch=%d pitch=%u sc=%08x/%08x frag=0x%llx/0x%llx inUse=%d\n",
+                fprintf(stderr, "dm119 [1A] FAIL frame1 surf=%d submits=%u clears=%u mrtMatch=%d pitch=%u sc=%08x/%08x frag=0x%llx/0x%llx inUse=%d\n",
                         s, audit.renderSubmits, audit.clearEvents, int(audit.allMrtMatch), audit.lastMrtPitch,
                         audit.scissorTL, audit.scissorBR, (unsigned long long)fragBase,
                         (unsigned long long)iovaIcon, int(IOSurfaceIsInUse(surf)));
@@ -373,7 +373,7 @@ bool subtest1A_swapLoadRotate(id<MTLDevice> device, id<MTLLibrary> shaders)
         }
     }
     if ([(id)device directIOSurfaceImportCacheCount] != cacheBase) {
-        fprintf(stderr, "dm31 [1A] FAIL: surface import cache leaked after wrapper release\n");
+        fprintf(stderr, "dm119 [1A] FAIL: surface import cache leaked after wrapper release\n");
         ok = false;
     }
 
@@ -401,7 +401,7 @@ bool subtest1A_swapLoadRotate(id<MTLDevice> device, id<MTLLibrary> shaders)
             const uint32_t livePixel = *static_cast<const uint32_t*>(IOSurfaceGetBaseAddress(surfIcon));
             if (audit.clearEvents != 0 || !audit.allMrtMatch || audit.scissorTL != wantTL ||
                 audit.scissorBR != wantBR || fragmentDescriptorBase() != iovaIcon || livePixel != kGreen1) {
-                fprintf(stderr, "dm31 [1A] FAIL pass A1 PM4/descriptor check\n");
+                fprintf(stderr, "dm119 [1A] FAIL pass A1 PM4/descriptor check\n");
                 ok = false;
             }
             ok &= checkSurfaceRegions(surfA, kBgA, R, kGreen1, "1A-A1-surfA");
@@ -422,7 +422,7 @@ bool subtest1A_swapLoadRotate(id<MTLDevice> device, id<MTLLibrary> shaders)
             const uint32_t livePixel = *static_cast<const uint32_t*>(IOSurfaceGetBaseAddress(surfIcon));
             if (audit.clearEvents != 0 || !audit.allMrtMatch || audit.scissorTL != wantTL ||
                 audit.scissorBR != wantBR || fragmentDescriptorBase() != iovaIcon || livePixel != kGreen2) {
-                fprintf(stderr, "dm31 [1A] FAIL pass B1 PM4/descriptor check\n");
+                fprintf(stderr, "dm119 [1A] FAIL pass B1 PM4/descriptor check\n");
                 ok = false;
             }
             ok &= checkSurfaceRegions(surfB, kBgB, R, kGreen2, "1A-B1-surfB");
@@ -437,9 +437,9 @@ bool subtest1A_swapLoadRotate(id<MTLDevice> device, id<MTLLibrary> shaders)
             mach_port_t entry = MACH_PORT_NULL;
             memory_object_size_t extent = imgBytes;
             require(mach_make_memory_entry_64(mach_task_self(), &extent, 0, MAP_MEM_NAMED_CREATE | VM_PROT_DEFAULT,
-                                              &entry, MACH_PORT_NULL) == KERN_SUCCESS, "dm31 1A named entry");
+                                              &entry, MACH_PORT_NULL) == KERN_SUCCESS, "dm119 1A named entry");
             require(mach_vm_map(mach_task_self(), &addr, extent, 0, VM_FLAGS_ANYWHERE, entry, 0, false,
-                                VM_PROT_DEFAULT, VM_PROT_DEFAULT, VM_INHERIT_NONE) == KERN_SUCCESS, "dm31 1A map");
+                                VM_PROT_DEFAULT, VM_PROT_DEFAULT, VM_INHERIT_NONE) == KERN_SUCCESS, "dm119 1A map");
             mach_port_deallocate(mach_task_self(), entry);
 
             auto fillAddr = [&](uint32_t px) {
@@ -451,7 +451,7 @@ bool subtest1A_swapLoadRotate(id<MTLDevice> device, id<MTLLibrary> shaders)
             @autoreleasepool {
                 auto buf = [device newBufferWithBytesNoCopy:reinterpret_cast<void*>(addr)
                                                      length:imgBytes options:shared deallocator:nil];
-                require(buf != nil, "dm31 1A initial no-copy import");
+                require(buf != nil, "dm119 1A initial no-copy import");
                 oldNoCopyIova = buf.gpuAddress;
                 auto* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                               width:R.w height:R.h mipmapped:NO];
@@ -465,12 +465,12 @@ bool subtest1A_swapLoadRotate(id<MTLDevice> device, id<MTLLibrary> shaders)
             // Replace the VM object at the SAME virtual address with bright blue content.
             const auto fixedAddr = addr;
             require(mach_vm_allocate(mach_task_self(), &addr, imgBytes, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE) == KERN_SUCCESS &&
-                    addr == fixedAddr, "dm31 1A overwrite VM object at same VA");
+                    addr == fixedAddr, "dm119 1A overwrite VM object at same VA");
             fillAddr(kBlue);
             @autoreleasepool {
                 auto buf = [device newBufferWithBytesNoCopy:reinterpret_cast<void*>(addr)
                                                      length:imgBytes options:shared deallocator:nil];
-                require(buf != nil, "dm31 1A replacement no-copy import");
+                require(buf != nil, "dm119 1A replacement no-copy import");
                 auto* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                               width:R.w height:R.h mipmapped:NO];
                 td.storageMode = MTLStorageModeShared;
@@ -485,7 +485,7 @@ bool subtest1A_swapLoadRotate(id<MTLDevice> device, id<MTLLibrary> shaders)
                 const uint32_t saw = *static_cast<const uint32_t*>(buf.contents);
                 if (audit.clearEvents != 0 || !audit.allMrtMatch ||
                     fragmentDescriptorBase() != buf.gpuAddress || saw != kBlue) {
-                    fprintf(stderr, "dm31 [1A] FAIL pass A2 no-copy replacement old=0x%llx new=0x%llx frag=0x%llx px=0x%08x\n",
+                    fprintf(stderr, "dm119 [1A] FAIL pass A2 no-copy replacement old=0x%llx new=0x%llx frag=0x%llx px=0x%08x\n",
                             (unsigned long long)oldNoCopyIova, (unsigned long long)buf.gpuAddress,
                             (unsigned long long)fragmentDescriptorBase(), saw);
                     ok = false;
@@ -500,7 +500,7 @@ bool subtest1A_swapLoadRotate(id<MTLDevice> device, id<MTLLibrary> shaders)
     CFRelease(surfA);
     CFRelease(surfB);
     CFRelease(surfIcon);
-    printf("dm31 [1A] swap-load-rotate: %s\n", ok ? "PASS" : "FAIL");
+    printf("dm119 [1A] swap-load-rotate: %s\n", ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -530,7 +530,7 @@ bool subtest1B_stagedEdgeLoad(id<MTLDevice> device, id<MTLLibrary> shaders)
         auto texB = importBgra(device, surfB, rwUsage);
         auto texIcon = importBgra(device, surfIcon, MTLTextureUsageShaderRead);
         if (!texA || !texB || !texIcon) {
-            fprintf(stderr, "dm31 [1B] FAIL: refused 80-byte-pitch render IOSurface\n");
+            fprintf(stderr, "dm119 [1B] FAIL: refused 80-byte-pitch render IOSurface\n");
             ok = false;
         } else {
             // Same command buffer: Blit green into R of A, then loadAction=Load render pass on A.
@@ -564,7 +564,7 @@ bool subtest1B_stagedEdgeLoad(id<MTLDevice> device, id<MTLLibrary> shaders)
     CFRelease(surfA);
     CFRelease(surfB);
     CFRelease(surfIcon);
-    printf("dm31 [1B] staged-edge-load: %s\n", ok ? "PASS" : "FAIL");
+    printf("dm119 [1B] staged-edge-load: %s\n", ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -598,7 +598,7 @@ bool subtest1C_repackedWritableShadow(id<MTLDevice> device, id<MTLLibrary> shade
     NSError* error = nil;
     auto lib = [device newLibraryWithSource:src options:nil error:&error];
     auto cpipe = lib ? [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"paint_icon"] error:&error] : nil;
-    require(cpipe != nil, error.localizedDescription.UTF8String ?: "dm31 1C compute pipeline");
+    require(cpipe != nil, error.localizedDescription.UTF8String ?: "dm119 1C compute pipeline");
 
     auto queue = [device newCommandQueue];
     auto vertex = [device newBufferWithBytes:vertices.data() length:sizeof(vertices) options:shared];
@@ -610,7 +610,7 @@ bool subtest1C_repackedWritableShadow(id<MTLDevice> device, id<MTLLibrary> shade
         auto texB = importBgra(device, surfB, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
         auto texIcon = importBgra(device, surfIcon, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
         if (!texIcon) {
-            fprintf(stderr, "dm31 [1C] FAIL: writable 96B-pitch IOSurface texture creation returned nil\n");
+            fprintf(stderr, "dm119 [1C] FAIL: writable 96B-pitch IOSurface texture creation returned nil\n");
             ok = false;
         } else {
             gShadowSim = ShadowSim{iconW, iconH, uint32_t(iconBpr), 0, kGreen1};
@@ -631,7 +631,7 @@ bool subtest1C_repackedWritableShadow(id<MTLDevice> device, id<MTLLibrary> shade
             setCompletion(nullptr);
 
             if (cb.status != MTLCommandBufferStatusCompleted || cb.error || gShadowSim.calls == 0) {
-                fprintf(stderr, "dm31 [1C] FAIL: compute+render CB status=%lu err=%s calls=%u\n",
+                fprintf(stderr, "dm119 [1C] FAIL: compute+render CB status=%lu err=%s calls=%u\n",
                         (unsigned long)cb.status, cb.error ? cb.error.localizedDescription.UTF8String : "-",
                         gShadowSim.calls);
                 ok = false;
@@ -651,7 +651,7 @@ bool subtest1C_repackedWritableShadow(id<MTLDevice> device, id<MTLLibrary> shade
     CFRelease(surfA);
     CFRelease(surfB);
     CFRelease(surfIcon);
-    printf("dm31 [1C] repacked-writable-shadow: %s\n", ok ? "PASS" : "FAIL");
+    printf("dm119 [1C] repacked-writable-shadow: %s\n", ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -665,7 +665,7 @@ bool subtest1D_heapSwapLifetime(id<MTLDevice> device)
     desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
     desc.allowGPUOptimizedContents = NO;
     const auto sa = [device heapTextureSizeAndAlignWithDescriptor:desc];
-    require(sa.size >= R.w * R.h * 4, "dm31 1D heap texture size");
+    require(sa.size >= R.w * R.h * 4, "dm119 1D heap texture size");
 
     IOSurfaceRef surfA = makeBgraSurface(W, H, W * 4);
     IOSurfaceRef surfB = makeBgraSurface(W, H, W * 4);
@@ -681,7 +681,7 @@ bool subtest1D_heapSwapLifetime(id<MTLDevice> device)
         auto heap = [device newHeapWithDescriptor:hdesc];
         auto texA = importBgra(device, surfA, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
         auto texB = importBgra(device, surfB, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
-        require(heap && texA && texB, "dm31 1D allocate heap and swap targets");
+        require(heap && texA && texB, "dm119 1D allocate heap and swap targets");
 
         auto queue = [device newCommandQueue];
         auto gate = [device newSharedEvent];
@@ -693,7 +693,7 @@ bool subtest1D_heapSwapLifetime(id<MTLDevice> device)
         [cb1 encodeWaitForEvent:gate value:1];
         @autoreleasepool {
             id<MTLTexture> t1 = [heap newTextureWithDescriptor:desc];
-            require(t1 != nil, "dm31 1D allocate T1");
+            require(t1 != nil, "dm119 1D allocate T1");
             addrT1 = textureGpuAddress(t1);
             [t1 replaceRegion:MTLRegionMake2D(0, 0, R.w, R.h) mipmapLevel:0
                     withBytes:f1Pixels.data() bytesPerRow:R.w * 4];
@@ -705,7 +705,7 @@ bool subtest1D_heapSwapLifetime(id<MTLDevice> device)
         auto cb2 = [queue commandBufferWithUnretainedReferences];
         @autoreleasepool {
             id<MTLTexture> t2 = [heap newTextureWithDescriptor:desc];
-            require(t2 != nil, "dm31 1D allocate T2 in 2-slot heap");
+            require(t2 != nil, "dm119 1D allocate T2 in 2-slot heap");
             addrT2 = textureGpuAddress(t2);
             [t2 replaceRegion:MTLRegionMake2D(0, 0, R.w, R.h) mipmapLevel:0
                     withBytes:f2Pixels.data() bytesPerRow:R.w * 4];
@@ -719,7 +719,7 @@ bool subtest1D_heapSwapLifetime(id<MTLDevice> device)
         [cb2 waitUntilCompleted];
         if (cb1.status != MTLCommandBufferStatusCompleted || cb2.status != MTLCommandBufferStatusCompleted ||
             addrT1 == addrT2) {
-            fprintf(stderr, "dm31 [1D] FAIL: heap aliasing addrT1=0x%llx addrT2=0x%llx cb1=%lu cb2=%lu\n",
+            fprintf(stderr, "dm119 [1D] FAIL: heap aliasing addrT1=0x%llx addrT2=0x%llx cb1=%lu cb2=%lu\n",
                     (unsigned long long)addrT1, (unsigned long long)addrT2,
                     (unsigned long)cb1.status, (unsigned long)cb2.status);
             ok = false;
@@ -730,7 +730,7 @@ bool subtest1D_heapSwapLifetime(id<MTLDevice> device)
 
     CFRelease(surfA);
     CFRelease(surfB);
-    printf("dm31 [1D] heap-swap-lifetime: %s\n", ok ? "PASS" : "FAIL");
+    printf("dm119 [1D] heap-swap-lifetime: %s\n", ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -761,9 +761,9 @@ bool subtest2A_inplaceTextureUpdates(id<MTLDevice> device, id<MTLLibrary> shader
             td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
             td.allowGPUOptimizedContents = optimized ? YES : NO;
             auto layer = [device newTextureWithDescriptor:td];
-            require(layer != nil, "dm31 2A allocate layer texture");
+            require(layer != nil, "dm119 2A allocate layer texture");
             if (optimized && ![(id)layer renderSurface:0 slice:0].flags.buffer) {
-                fprintf(stderr, "dm31 [2A] FAIL: optimized texture did not choose UBWC layout\n");
+                fprintf(stderr, "dm119 [2A] FAIL: optimized texture did not choose UBWC layout\n");
                 ok = false;
             }
 
@@ -785,7 +785,7 @@ bool subtest2A_inplaceTextureUpdates(id<MTLDevice> device, id<MTLLibrary> shader
                        withBytes:green.data() bytesPerRow:R.w * 4];
             const auto afterReplace = readStats();
             if (optimized && afterReplace.blits <= beforeReplace.blits) {
-                fprintf(stderr, "dm31 [2A] FAIL: UBWC replaceRegion did not run GPU copy_color (blits %u -> %u)\n",
+                fprintf(stderr, "dm119 [2A] FAIL: UBWC replaceRegion did not run GPU copy_color (blits %u -> %u)\n",
                         beforeReplace.blits, afterReplace.blits);
                 ok = false;
             }
@@ -794,7 +794,7 @@ bool subtest2A_inplaceTextureUpdates(id<MTLDevice> device, id<MTLLibrary> shader
                 [layer getBytes:readback.data() bytesPerRow:R.w * 4
                      fromRegion:MTLRegionMake2D(0, 0, R.w, R.h) mipmapLevel:0];
                 if (readback != green) {
-                    fprintf(stderr, "dm31 [2A] FAIL: opt=%d replaceRegion readback stale (got=0x%08x want=0x%08x)\n",
+                    fprintf(stderr, "dm119 [2A] FAIL: opt=%d replaceRegion readback stale (got=0x%08x want=0x%08x)\n",
                             optimized, readback[0], kGreen1);
                     ok = false;
                 }
@@ -816,7 +816,7 @@ bool subtest2A_inplaceTextureUpdates(id<MTLDevice> device, id<MTLLibrary> shader
                 const bool descOk = optimized ? ((st.fragmentDescriptor[4] & A8XX_TEX_MEMOBJ_4_FLAG) != 0)
                                               : (fragmentDescriptorBase() == textureGpuAddress(layer));
                 if (capped || audit.renderSubmits < 1 || audit.clearEvents != 0 || !audit.allMrtMatch || !descOk) {
-                    fprintf(stderr, "dm31 [2A] FAIL opt=%d step=%d capped=%d submits=%u clears=%u mrtMatch=%d descOk=%d\n",
+                    fprintf(stderr, "dm119 [2A] FAIL opt=%d step=%d capped=%d submits=%u clears=%u mrtMatch=%d descOk=%d\n",
                             optimized, step, int(capped), audit.renderSubmits, audit.clearEvents,
                             int(audit.allMrtMatch), int(descOk));
                     ok = false;
@@ -832,7 +832,7 @@ bool subtest2A_inplaceTextureUpdates(id<MTLDevice> device, id<MTLLibrary> shader
 
     CFRelease(surfA);
     CFRelease(surfB);
-    printf("dm31 [2A] inplace-texture-updates: %s\n", ok ? "PASS" : "FAIL");
+    printf("dm119 [2A] inplace-texture-updates: %s\n", ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -859,7 +859,7 @@ bool subtest2B_pendingWriteAliasDischarge(id<MTLDevice> device, id<MTLLibrary> s
     )msl";
     NSError* error = nil;
     auto readLib = [device newLibraryWithSource:src options:nil error:&error];
-    require(readLib != nil, error.localizedDescription.UTF8String ?: "dm31 2B compile reader");
+    require(readLib != nil, error.localizedDescription.UTF8String ?: "dm119 2B compile reader");
 
     auto makePipe = [&](id<MTLFunction> vs, id<MTLFunction> fs) {
         auto* d = [MTLRenderPipelineDescriptor new];
@@ -874,7 +874,7 @@ bool subtest2B_pendingWriteAliasDischarge(id<MTLDevice> device, id<MTLLibrary> s
         d.vertexDescriptor = v;
         NSError* err = nil;
         auto p = [device newRenderPipelineStateWithDescriptor:d error:&err];
-        require(p != nil, err.localizedDescription.UTF8String ?: "dm31 2B render pipeline");
+        require(p != nil, err.localizedDescription.UTF8String ?: "dm119 2B render pipeline");
         return p;
     };
 
@@ -883,7 +883,7 @@ bool subtest2B_pendingWriteAliasDischarge(id<MTLDevice> device, id<MTLLibrary> s
 
     const size_t twoPages = 2 * vm_page_size;
     void* mem = mmap(nullptr, twoPages, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
-    require(mem != MAP_FAILED, "dm31 2B mmap");
+    require(mem != MAP_FAILED, "dm119 2B mmap");
     std::memset(mem, 0, twoPages);
 
     @autoreleasepool {
@@ -891,7 +891,7 @@ bool subtest2B_pendingWriteAliasDischarge(id<MTLDevice> device, id<MTLLibrary> s
         auto bufRead = [device newBufferWithBytesNoCopy:mem length:vm_page_size options:shared deallocator:nil];
         auto texA = importBgra(device, surfA, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
         require(bufWrite && bufRead && texA && bufWrite.gpuAddress != bufRead.gpuAddress,
-                "dm31 2B distinct overlapping host imports");
+                "dm119 2B distinct overlapping host imports");
 
         auto queue = [device newCommandQueue];
         auto vertex = [device newBufferWithBytes:vertices.data() length:sizeof(vertices) options:shared];
@@ -919,7 +919,7 @@ bool subtest2B_pendingWriteAliasDischarge(id<MTLDevice> device, id<MTLLibrary> s
         if (audit.clearEvents != 0 || !audit.allMrtMatch || audit.drawsSeen != 2 ||
             audit.drawCcuBeforeLastDraw == 0 || audit.drawWfiBeforeLastDraw == 0 ||
             audit.drawCacheClean == 0 || audit.drawCacheInv == 0) {
-            fprintf(stderr, "dm31 [2B] FAIL: missing pending-write alias discharge before draw1 draws=%u ccu=%u(pre=%u) clean=%u inv=%u wfi=%u(pre=%u) clears=%u submits=%u trace=%zu->%zu lastKind=%u lastFlags=0x%x\n",
+            fprintf(stderr, "dm119 [2B] FAIL: missing pending-write alias discharge before draw1 draws=%u ccu=%u(pre=%u) clean=%u inv=%u wfi=%u(pre=%u) clears=%u submits=%u trace=%zu->%zu lastKind=%u lastFlags=0x%x\n",
                     audit.drawsSeen, audit.drawCcuClean, audit.drawCcuBeforeLastDraw,
                     audit.drawCacheClean, audit.drawCacheInv, audit.drawWfi, audit.drawWfiBeforeLastDraw,
                     audit.clearEvents, audit.renderSubmits, t0, trace.size(),
@@ -931,7 +931,7 @@ bool subtest2B_pendingWriteAliasDischarge(id<MTLDevice> device, id<MTLLibrary> s
 
     munmap(mem, twoPages);
     CFRelease(surfA);
-    printf("dm31 [2B] pending-write-alias-discharge: %s\n", ok ? "PASS" : "FAIL");
+    printf("dm119 [2B] pending-write-alias-discharge: %s\n", ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -1002,7 +1002,7 @@ bool subtest3_splitPassAndDamage(id<MTLDevice> device, id<MTLLibrary> shaders)
         const auto audit = auditRenderSlice(trace, t0, iovaA);
         if (audit.renderSubmits < 2 || audit.clearEvents != 0 || !audit.allMrtMatch ||
             after.draws != before.draws + kDraws) {
-            fprintf(stderr, "dm31 [3] FAIL: split_pass submits=%u clears=%u mrtMatch=%d draws=%u/%u trace=%zu->%zu lastKind=%u\n",
+            fprintf(stderr, "dm119 [3] FAIL: split_pass submits=%u clears=%u mrtMatch=%d draws=%u/%u trace=%zu->%zu lastKind=%u\n",
                     audit.renderSubmits, audit.clearEvents, int(audit.allMrtMatch),
                     after.draws - before.draws, kDraws, t0, trace.size(),
                     trace.empty() ? 0u : trace.back().meta.kind);
@@ -1034,7 +1034,7 @@ bool subtest3_splitPassAndDamage(id<MTLDevice> device, id<MTLLibrary> shaders)
         [e1 endEncoding];
         finish(cbAfter);
         if (readStats().draws != beforeAfterEmpty.draws + 1) {
-            fprintf(stderr, "dm31 [3] FAIL: draw after empty load=Load pass was dropped\n");
+            fprintf(stderr, "dm119 [3] FAIL: draw after empty load=Load pass was dropped\n");
             ok = false;
         }
         ok &= checkSurfaceRegions(surfA, kBgA, R, kGreen1, "3-surfA-intact");
@@ -1043,15 +1043,15 @@ bool subtest3_splitPassAndDamage(id<MTLDevice> device, id<MTLLibrary> shaders)
 
     CFRelease(surfA);
     CFRelease(surfB);
-    printf("dm31 [3] split-pass-and-damage: %s\n", ok ? "PASS" : "FAIL");
+    printf("dm119 [3] split-pass-and-damage: %s\n", ok ? "PASS" : "FAIL");
     return ok;
 }
 
-} // namespace dm31Fixture
+} // namespace dm119Fixture
 
-static void dm31(id<MTLDevice> device, char** argv)
+static void dm119(id<MTLDevice> device, char** argv)
 {
-    using namespace dm31Fixture;
+    using namespace dm119Fixture;
     auto shaders = library(device, argv[2]);
     unsigned failures = 0;
     auto run = [&](const char* name, bool result) {
@@ -1066,6 +1066,6 @@ static void dm31(id<MTLDevice> device, char** argv)
     run("1B", subtest1B_stagedEdgeLoad(device, shaders));
     run("1C", subtest1C_repackedWritableShadow(device, shaders));
     run("1D", subtest1D_heapSwapLifetime(device));
-    printf("dm-31-partial-redraw-swap: failures=%u/7\n", failures);
-    require(failures == 0, "dm31 partial-redraw swap test failed (see subtest lines above)");
+    printf("dm-119-partial-redraw-swap: failures=%u/7\n", failures);
+    require(failures == 0, "dm119 partial-redraw swap test failed (see subtest lines above)");
 }
