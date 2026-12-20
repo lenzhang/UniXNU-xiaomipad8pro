@@ -765,12 +765,10 @@ void testWakeReadHandoff()
   tty.open = true;
   CHECK(!bt_tty_session_attach(&tty, 0));
   CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended));
-  CHECK(bt_tty_session_close(&tty));  // A close that overlaps sleep still retires the live session.
-  CHECK(tty.closing && tty.user_off);
+  CHECK(!bt_tty_session_close(&tty));  // PM already held the file. Wake still brings the radio up.
+  CHECK(!tty.closing && !tty.user_off);
   CHECK(bt_tty_session_resume(&tty));
-  CHECK(!bt_tty_session_request_on(&tty, true));
-  bt_tty_session_closed(&tty, EIO);
-  CHECK(tty.boot == EIO && tty.user_off && !bt_tty_session_result(&tty, 0));
+  CHECK(bt_tty_session_result(&tty, 0));
   CHECK(bt_tty_session_read_status(&tty, tty.generation, false) == ENXIO);
 
   tty.open = true;
@@ -782,6 +780,16 @@ void testWakeReadHandoff()
   CHECK(!bt_tty_session_resume(&tty) && !bt_tty_session_result(&tty, 0));
   CHECK(bt_tty_session_read_status(&tty, tty.generation, false) == EIO);
   CHECK(bt_tty_session_attach(&tty, 0) == ENETDOWN);
+
+  BtTtySession closing{};
+  closing.open = true;
+  CHECK(!bt_tty_session_attach(&closing, 0));
+  CHECK(bt_tty_session_close(&closing) && closing.user_off);
+  CHECK(bt_tty_session_off(&closing, ENETDOWN, kBtTtySuspended));
+  CHECK(bt_tty_session_resume(&closing) && closing.boot == ENETDOWN);
+  CHECK(!bt_tty_session_request_on(&closing, true));
+  bt_tty_session_closed(&closing, EIO);
+  CHECK(closing.boot == EIO && closing.user_off && !bt_tty_session_result(&closing, 0));
 }
 
 void testSleepHoldsFile()

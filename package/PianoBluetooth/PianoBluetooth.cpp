@@ -1998,6 +1998,7 @@ void PianoBluetooth::levels()
   if (!rc) stage(int32_t(level * 100 + 99), "the ladder reached its level");
   fBootError = !rc && level == 4 && gB.setup.step == kStepLocalVersion ? 0 : EIO;
   if (fTransport) {
+    if (!qbt_transport_attached()) fHostConfig.clear();
     if (!fBootError) replayHost(o.setup.commandMs);   // a wake climb: the host's configuration before its held writes
     if (fBootError) safeOff(gB, gHw, bringupOptions(4, false));
     transportResult();
