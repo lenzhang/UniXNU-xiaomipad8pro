@@ -3,6 +3,7 @@
 // memory-backed FastChannels. No scheduler or physical MMIO is needed.
 #include "Governor.h"
 #include "Schedutil.h"
+#include "pad1_weather_s83.inc"
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -414,6 +415,209 @@ void testDrain()
 }
 }  // namespace
 
+// Replays: the curve (new) against the 12-13 snap (old, modelled here: the event rule "PELT wall busy >= 85 % -> the ceiling" and
+// the poll's 5 ms tick "the core's trailing 30 ms busy >= 85 % -> the ceiling", the kext's CoreLoad burst window) on one Prime
+// core driven by the real CoreLoad / schedTarget at 100 us resolution, decisions on every switch and every 1 ms (callbacks;
+// the FC rate limit is 1 ms), the level applied at once.
+//   saturated: one thread that never stops for 2 s (Geekbench-class single-core phase): time to the ceiling, time at 4320,
+//              the time to finish its fixed work;
+//   weather:   the pad1 Step 83 Weather fixture's 29 windows (c1 demand_mhz per 2 s): 120 Hz frames, each frame's work =
+//              that window's demand x 8.33 ms, run as 3 handoffs (one a fresh GCD thread each frame), idle until the next
+//              frame; window 0 (the launch, c1 98.8 C) at its sample's demand.
+struct CurveSim {
+  static constexpr uint32_t kPrime[16] = {1017600, 1209600, 1401600, 1689600, 1958400, 2246400, 2438400, 2649600,
+                                          2841600, 3072000, 3283200, 3513600, 3801600, 4089600, 4204800, 4320000};
+  scmi::Domain table;
+  Scheduler sched;
+  ThreadLoad threads[3] = {};
+  bool old = false;
+  uint8_t busyMs[64] = {};   // per-1-ms busy (x10 = permille) ring for the old poll snap
+  uint64_t topUs = 0, sumKhzUs = 0, totalUs = 0, firstTopUs = 0, lateFrames = 0, frames = 0;
+  unsigned writes = 0;
+
+  void init(bool useOld)
+  {
+    old = useOld;
+    table.canSet = true;
+    for (unsigned i = 0; i < 16; ++i) scmi::addLevel(table, {i + 1, 0, kPrime[i], 0, 0});
+    sched.halfLife = halfLife;
+    auto &ds = sched.domains[1];
+    ds.table = &table;
+    ds.mask = 0x40;
+    ds.current = 0;
+    ds.idleSinceUpdate = true;
+  }
+  unsigned level() const { return sched.domains[1].current; }
+  void decide(uint64_t t, bool demandEvent)
+  {
+    auto &ds = sched.domains[1];
+    auto &core = sched.cores[6];
+    const schedutil::Policy policy{0, 15, true};
+    unsigned target;
+    if (old) {
+      const uint64_t keep = core.runStart;
+      core.runStart = t;   // no curve: the demand alone, then the old snap rule
+      target = schedTarget(sched, ds, policy, t);
+      core.runStart = keep;
+      const uint32_t busy = core.running ? schedutil::grow(core.wall, schedutil::kUtilOne,
+                                                           schedutil::remains(t > core.stamp ? t - core.stamp : 0, halfLife))
+                                         : 0;
+      if (uint64_t(busy) * 1000u >= 850ull * schedutil::kUtilOne) target = 15;
+    } else {
+      target = schedTarget(sched, ds, policy, t);
+    }
+    if (demandEvent) ds.idleSinceUpdate = false;
+    if (target != ds.current) {
+      ds.current = target;
+      ++writes;
+    }
+  }
+  void pollSnap(uint64_t t)   // the old poll: trailing 30 ms busy >= 85 % -> the ceiling (every 5 ms)
+  {
+    unsigned sum = 0;
+    for (unsigned i = 1; i <= 30; ++i) sum += busyMs[(t / 1000 + 64 - i) % 64];
+    if (sum * 10 / 30 >= 850 && sched.domains[1].current != 15) {
+      sched.domains[1].current = 15;
+      ++writes;
+    }
+  }
+  void account(uint64_t t, uint64_t dt, bool running)
+  {
+    const uint32_t khz = kPrime[level()];
+    sumKhzUs += uint64_t(khz) * dt;
+    totalUs += dt;
+    if (level() == 15) {
+      topUs += dt;
+      if (!firstTopUs) firstTopUs = t;
+    }
+    if (running) busyMs[(t / 1000) % 64] = uint8_t(busyMs[(t / 1000) % 64] + dt / 10);
+  }
+};
+
+struct CurveResult {
+  double firstTopMs, topMs, topPct, meanMhz, doneMs;
+  uint64_t late, frames;
+  unsigned writes;
+};
+
+[[gnu::noinline]] static CurveResult runSaturated(bool old)
+{
+  auto sim = std::make_unique<CurveSim>();
+  sim->init(old);
+  auto &core = sim->sched.cores[6];
+  // fixed work: 2 s at 4320 MHz
+  const uint64_t workKhzUs = 4320000ull * 2000000ull;
+  uint64_t done = 0, t = 1000;
+  core.contextSwitch(t, halfLife, nullptr, &sim->threads[0], uint32_t(uint64_t(1017600) * schedutil::kUtilOne / 4320000));
+  sim->decide(t, true);
+  uint64_t finished = 0;
+  for (; !finished && t < 10000000; t += 100) {
+    if (t % 1000 == 0) {
+      core.contextSwitch(t, halfLife, &sim->threads[0], &sim->threads[0],
+                         uint32_t(uint64_t(CurveSim::kPrime[sim->level()]) * schedutil::kUtilOne / 4320000));   // quantum
+      sim->decide(t, false);
+      sim->busyMs[(t / 1000) % 64] = 0;
+    }
+    if (old && t % 5000 == 0) sim->pollSnap(t);
+    sim->account(t - 1000, 100, true);
+    done += uint64_t(CurveSim::kPrime[sim->level()]) * 100;
+    if (done >= workKhzUs) finished = t;
+  }
+  return {double(sim->firstTopUs) / 1000.0, double(sim->topUs) / 1000.0, 100.0 * double(sim->topUs) / double(sim->totalUs),
+          double(sim->sumKhzUs) / double(sim->totalUs) / 1000.0, double(finished - 1000) / 1000.0, 0, 0, sim->writes};
+}
+
+[[gnu::noinline]] static CurveResult runWeather(bool old)
+{
+  auto sim = std::make_unique<CurveSim>();
+  sim->init(old);
+  auto &core = sim->sched.cores[6];
+  constexpr unsigned n = sizeof kWeatherS83 / sizeof kWeatherS83[0];
+  constexpr uint64_t frameUs = 8333;
+  uint64_t t = 1000, backlog = 0, seg = 0, segWork[3] = {}, frameStart = 1000;
+  int cur = -1;   // the running thread, -1 idle
+  const auto scale = [&] { return uint32_t(uint64_t(CurveSim::kPrime[sim->level()]) * schedutil::kUtilOne / 4320000); };
+  for (unsigned w = 0; w + 1 < n; ++w) {
+    const uint64_t end = t + uint64_t(kWeatherS83[w + 1].uptimeMs - kWeatherS83[w].uptimeMs) * 1000;
+    const uint64_t frameWork = uint64_t(kWeatherS83[w].c1DemandMhz) * 1000ull * frameUs;   // kHz x us
+    for (; t < end; t += 100) {
+      if (t >= frameStart) {   // a new frame: its work is queued behind any backlog
+        if (backlog) ++sim->lateFrames;
+        backlog += frameWork;
+        ++sim->frames;
+        frameStart += frameUs;
+        if (cur < 0 && backlog) {
+          sim->threads[2] = ThreadLoad{};   // the frame's fresh GCD worker
+          seg = 0;
+          for (auto &v : segWork) v = backlog / 3;
+          cur = 0;
+          core.contextSwitch(t, halfLife, nullptr, &sim->threads[0], scale());
+          sim->decide(t, true);
+        }
+      }
+      if (t % 1000 == 0) {
+        sim->busyMs[(t / 1000) % 64] = 0;
+        if (cur >= 0) {
+          core.contextSwitch(t, halfLife, &sim->threads[cur], &sim->threads[cur], scale());
+          sim->decide(t, false);
+        } else {
+          sim->decide(t, false);
+        }
+      }
+      if (old && t % 5000 == 0) sim->pollSnap(t);
+      sim->account(t, 100, cur >= 0);
+      if (cur < 0) continue;
+      const uint64_t did = uint64_t(CurveSim::kPrime[sim->level()]) * 100;
+      backlog = backlog > did ? backlog - did : 0;
+      segWork[seg] = segWork[seg] > did ? segWork[seg] - did : 0;
+      if (!segWork[seg] || !backlog) {
+        if (seg + 1 < 3 && backlog) {   // handoff to the next thread of the frame
+          core.contextSwitch(t + 100, halfLife, &sim->threads[seg], &sim->threads[seg + 1], scale());
+          ++seg;
+          cur = int(seg);
+          sim->decide(t + 100, true);
+        } else if (backlog) {           // still behind: the next frame's threads, no idle
+          seg = 0;
+          for (auto &v : segWork) v = backlog / 3 + 1;
+          sim->threads[2] = ThreadLoad{};
+          core.contextSwitch(t + 100, halfLife, &sim->threads[cur], &sim->threads[0], scale());
+          cur = 0;
+          sim->decide(t + 100, true);
+        } else {                        // the frame is done: idle until the next one
+          core.contextSwitch(t + 100, halfLife, &sim->threads[cur], nullptr, scale());
+          sim->sched.domains[1].idleSinceUpdate = true;
+          cur = -1;
+          sim->decide(t + 100, true);
+        }
+      }
+    }
+  }
+  return {double(sim->firstTopUs) / 1000.0, double(sim->topUs) / 1000.0, 100.0 * double(sim->topUs) / double(sim->totalUs),
+          double(sim->sumKhzUs) / double(sim->totalUs) / 1000.0, double(t) / 1000.0, sim->lateFrames, sim->frames, sim->writes};
+}
+
+void testCurveReplays()
+{
+  auto results = std::make_unique<CurveResult[]>(4);
+  results[0] = runSaturated(true);
+  results[1] = runSaturated(false);
+  results[2] = runWeather(true);
+  results[3] = runWeather(false);
+  const CurveResult &so = results[0], &sn = results[1], &wo = results[2], &wn = results[3];
+  for (const CurveResult *r : {&so, &sn})
+    std::printf("  replay saturated (%s): ceiling at %.1f ms, 4320 for %.0f ms (%.1f %%), mean %.0f MHz, 2 s@4320 of work done in "
+                "%.1f ms, %u writes\n", r == &so ? "old snap" : "new curve", r->firstTopMs, r->topMs, r->topPct, r->meanMhz,
+                r->doneMs, r->writes);
+  for (const CurveResult *r : {&wo, &wn})
+    std::printf("  replay weather (%s): first ceiling at %.1f ms, 4320 for %.0f ms (%.2f %%), mean %.0f MHz, late frames %llu of "
+                "%llu, %u writes\n", r == &wo ? "old snap" : "new curve", r->firstTopMs, r->topMs, r->topPct, r->meanMhz,
+                (unsigned long long)r->late, (unsigned long long)r->frames, r->writes);
+  // Sustained heavy: the ceiling within the curve's 32 ms (the old poll snap ~26-30 ms), the work done within 1 % of the old time.
+  CHECK(sn.firstTopMs <= 33.0 && sn.topPct >= 98.0 && sn.doneMs <= so.doneMs * 1.01);
+  // Weather: at most half the old time at 4320, no more late frames than the old (+1 %).
+  CHECK(wn.topMs <= wo.topMs * 0.5 && wn.late <= wo.late + wo.frames / 100);
+}
+
 int main()
 {
   setup();
@@ -421,6 +625,7 @@ int main()
   testFloor();
   testEvents();
   testSaturationCurve();
+  testCurveReplays();
   testDrain();
   std::printf("schedutil_host: %u checks passed\n", checks);
 }

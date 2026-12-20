@@ -902,16 +902,19 @@ The poll thread sets the power and thermal limits, reconciles the last requested
 readback. Residency counters sample the last transition seen at each poll. PerfMax and sweep pins keep control
 of their requests. A quantum can raise the clock only if it can acquire the writer lock immediately.
 
-A saturated core goes to the cluster ceiling in one decision (2026-12-13): a core whose load estimate is at or
-above 85 % busy, or a poll whose busiest core of the cluster was 85 % busy or more over its load window, requests
-the ceiling (4320 MHz Prime, 3532.8 MHz Perf, under the power and perf caps) instead of climbing the table one
-OPP per convergence of the load estimate (a new thread otherwise sat at 2841.6 MHz and reached 4320 MHz about
-44 ms and seven requests later). The poll's snap needs thermal headroom: the cluster's thermal limit at the top
-of the table, fresh readings, no cut and every sensor under its trip. An idle cluster still drops at once.
+A saturated core climbs a duration curve (2026-12-20; it replaced the 2026-12-13 snap, which sent a cluster to its
+ceiling as soon as a core read 85 % busy, at any clock). A core's unbroken run (no idle gap of 1 ms or more) raises
+its demand to 65 % of the top after 8 ms (Prime 2841.6, Perf 2400 MHz), 80 % after 16 ms (3513.6 / 2918.4 MHz: the
+last levels before the firmware cost table's +15 % per MHz step) and the top after 32 ms (one PELT half-life), under
+the cluster ceiling (thermal limit, power and perf caps). A Geekbench-class single-core phase reaches 4320 MHz 32 ms
+into its run (the snap: ~29 ms) and stays there; a load that idles 1 ms or more between frames or handoff bursts stays
+on its load estimate. An idle cluster still drops at once. On battery High Power the ceiling is the firmware's
+sustained level (Prime 4089.6 MHz, never 4204.8 / 4320) and the load estimate alone stops at the 80 % rung; the curve
+and the launch / input boosts go above it. Host replays: `tests/schedutil_host.cpp` testCurveReplays.
 
 Read `machdep.piano_cpufreq_sched` for readiness, mode, context switch and quantum update counts, the number
-of scheduler-driven FastChannel changes, the saturation threshold (`saturated_permille`) and the poll's snaps to
-the ceiling (`saturated_snaps`). As root, write `machdep.piano_cpufreq_schedutil=0` to use the polled
+of scheduler-driven FastChannel changes, `saturated_permille` (0 since the curve), the poll decisions on the
+curve's top rung (`saturated_snaps`) and the rungs (`sat_curve`). As root, write `machdep.piano_cpufreq_schedutil=0` to use the polled
 governor or `1` to resume event-driven requests. Tracking continues while requests are disabled.
 `piano-cpufreq-schedutil=0` starts in polled mode. The separate `piano-cpufreq-inherit=0` boot option leaves
 utility and background thread-group recommendations at XNU defaults. The load intervals below describe the
