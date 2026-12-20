@@ -581,6 +581,7 @@ void note(const char *fmt, ...)
       snprintf(gDeferBuf + (n % kDeferLines) * kDeferBytes, kDeferBytes, "%s [+%llu ms]", line,
                (unsigned long long)(nowMs() - gDeferSince));
       __atomic_store_n(&gDeferCount, n + 1, __ATOMIC_RELEASE);   // the helper reads the line only after this
+      gPrinterWake.kick();
     } else {
       ++gDeferDropped;
     }
@@ -610,11 +611,8 @@ void deferPrinter(void *arg, wait_result_t)
   uint32_t phase = __atomic_load_n(&gDeferPhase, __ATOMIC_ACQUIRE);
   uint64_t pendingSince = 0, lastWatch = 0;
   unsigned watches = 0;
-  uint32_t seen = gPrinterWake.now();
   while (__atomic_load_n(&gPrinterRun, __ATOMIC_ACQUIRE)) {
-    const uint32_t period = pianodark::backoffMs(lastWatch ? 1000 : kDeferTickMs, wifiDark(), pianodark::kWifiPrinterMs);
-    gPrinterWake.wait(seen, period);
-    seen = gPrinterWake.now();
+    const uint32_t seen = gPrinterWake.now();
     if (!__atomic_load_n(&gPrinterRun, __ATOMIC_ACQUIRE)) break;
     const uint64_t now = nowMs();
     const uint32_t nowPhase = __atomic_load_n(&gDeferPhase, __ATOMIC_ACQUIRE);
@@ -637,6 +635,14 @@ void deferPrinter(void *arg, wait_result_t)
             __atomic_load_n(&gLevelNow, __ATOMIC_ACQUIRE), (unsigned long long)(now - deadline), piano_wifi_stage,
             __atomic_load_n(&gDeferCount, __ATOMIC_ACQUIRE));
     }
+    uint64_t next = pendingSince ? pendingSince + kDeferAgeMs : 0;
+    if (deadline && watches < kWatchLines) {
+      uint64_t watchDue = deadline + kWatchGraceMs + 1;
+      if (lastWatch && watchDue < lastWatch + kWatchRepeatMs) watchDue = lastWatch + kWatchRepeatMs;
+      if (!next || watchDue < next) next = watchDue;
+    }
+    if (!next) gPrinterWake.wait(seen);
+    else if (next > now) gPrinterWake.wait(seen, uint32_t(next - now), /*coalesce=*/false);
   }
   __atomic_store_n(&gPrinterExited, 1u, __ATOMIC_RELEASE);
 }
@@ -693,7 +699,7 @@ void deferFlush()
 void deferPhase()
 {
   __atomic_add_fetch(&gDeferPhase, 1u, __ATOMIC_ACQ_REL);
-  if (wifiDark()) gPrinterWake.kick();
+  gPrinterWake.kick();
 }
 
 void reportStack(const char *where)
@@ -717,8 +723,12 @@ void levelBegin(uint32_t level, uint32_t ms)
 {
   __atomic_store_n(&gLevelNow, level, __ATOMIC_RELEASE);
   __atomic_store_n(&gLevelDeadline, nowMs() + ms, __ATOMIC_RELEASE);
+  gPrinterWake.kick();
 }
-void levelEnd() { __atomic_store_n(&gLevelDeadline, uint64_t(0), __ATOMIC_RELEASE); }
+void levelEnd()
+{
+  if (__atomic_exchange_n(&gLevelDeadline, uint64_t(0), __ATOMIC_ACQ_REL)) gPrinterWake.kick();
+}
 extern volatile uint32_t gStopRequested;
 extern const char *volatile gStopWhy;
 CompletionTimeout gCompletion;
