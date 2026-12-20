@@ -413,8 +413,12 @@ inline void dpSetReoAging(Dp &dp, const ChipIo &io, bool enabled)
   dp.reoAging = enabled ? 1 : 0;
 }
 
-// With the MSI wake (WifiMsix.h), the five MSI rings use the shared DP vector or one vector each. TCL and TX completion use 1000 us / 256 entries,
-// REO2SW1 and WBM2SW3 use 200 us / 128, and the exception ring uses 256 us / 1. The idle link ring has no MSI.
+// With the MSI wake (WifiMsix.h), the four rings the chip produces into use the shared DP vector or one vector each: TX
+// completion 1000 us / 256 entries, REO2SW1 and WBM2SW3 200 us / 128, the exception ring 256 us / 1. TCL (the host's transmit
+// source ring) and the idle link ring have no MSI, as in ath12k (dp.c ath12k_dp_srng_calculate_msi_group: HAL_TCL_DATA is in
+// no interrupt group, msi_addr 0): a transmitted frame's end arrives on TX completion, and the TCL tail is read on that turn.
+// pad2 Step 82 (RCA-frame-pacing-1220 round 4): with TCL's consumer interrupt on, the empty TCL ring raised ~120 MSIs a second
+// with Wi-Fi powered and not associated (tcl0 irqs 483790, of them 483491 empty turns), each one a ladder wake-up.
 template <class Trace>
 inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint32_t lastBlock, Trace trace, bool msix = false, bool splitDp = false)
 {
@@ -436,9 +440,13 @@ inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint32_t lastBlock, Trace 
       dp.probeGen = io.read(io.ctx, kDpReoGenEnable);
       dp.probeIdleMisc = io.read(io.ctx, kDpIdleLinkR0 + kRingMisc);
       break;
-    case kDpBlockTcl:
-      programMsiRing(DpMsiRing::tcl, dp.tcl, true, kMsixTmrTxUs, kMsixBatchTxEntries);
+    case kDpBlockTcl: {
+      program(dp, io, dp.tcl, true);   // no consumer interrupt, no MSI words (see above)
+      DpRingActivity &activity = dp.activity(DpMsiRing::tcl);
+      activity.msiData = -1;
+      activity.intSetup = 0;
       break;
+    }
     case kDpBlockTxComp:
       programMsiRing(DpMsiRing::txComp, dp.txComp, false, kMsixTmrTxUs, kMsixBatchTxEntries);
       break;

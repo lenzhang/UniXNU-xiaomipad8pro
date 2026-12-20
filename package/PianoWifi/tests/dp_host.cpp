@@ -218,11 +218,17 @@ static void testSplitRingMsi()
   Dp dp;
   CHECK(dpPlan(dp, arena, nullptr));
   const CeRing *const rings[] = {&dp.tcl, &dp.txComp, &dp.reo, &dp.reoExc, &dp.rel3};
-  const uint32_t setups[] = {0x03e80800, 0x007d0800, 0x00190400, 0x00200008, 0x00190400};
+  const uint32_t setups[] = {0, 0x007d0800, 0x00190400, 0x00200008, 0x00190400};
   Chip shared;
   dpProgram(dp, ChipIo{&shared, chipRead, chipWrite}, true, false);
   auto expectedWrites = shared.writes;
-  for (unsigned i = 0; i < kDpMsiRingCount; ++i) {
+  // TCL, the host's transmit source ring, has no consumer interrupt and no MSI words (ath12k: HAL_TCL_DATA is in no
+  // interrupt group). pad2 Step 82: with them, an empty TCL raised ~120 MSIs a second while Wi-Fi was powered and not
+  // associated, every one a ladder wake-up with no work (tcl0 irqs 483790, empty turns 483491).
+  CHECK(shared.regs.at(dp.tcl.r0 + kSrcRingConsumerInt0) == 0 && shared.regs.at(dp.tcl.r0 + kSrcRingConsumerInt1) == 0);
+  CHECK(!written(shared, dp.tcl.r0 + kRingMsiBaseLo) && !written(shared, dp.tcl.r0 + kRingMsiBaseHi) &&
+        !written(shared, dp.tcl.r0 + kRingMsiData));
+  for (unsigned i = 1; i < kDpMsiRingCount; ++i) {
     const uint32_t r0 = rings[i]->r0;
     CHECK(shared.regs.at(r0 + (i == 0 ? kSrcRingConsumerInt0 : kDstRingProducerInt)) == setups[i]);
     CHECK(shared.regs.at(r0 + kRingMsiBaseLo) == 0x40100000u);
@@ -249,7 +255,8 @@ static void testSplitRingMsi()
   dpStartIrqSample(dp, msix);
   dpProgram(dp, io, true, true);
   CHECK(split.writes == expectedWrites);
-  for (unsigned i = 0; i < kDpMsiRingCount; ++i) {
+  CHECK(dp.ringActivity[0].msiData == -1 && dp.ringActivity[0].intSetup == 0);
+  for (unsigned i = 1; i < kDpMsiRingCount; ++i) {
     CHECK(dp.ringActivity[i].msiData == int(5 + i) && dp.ringActivity[i].intSetup == setups[i]);
   }
   split.writes.clear();
