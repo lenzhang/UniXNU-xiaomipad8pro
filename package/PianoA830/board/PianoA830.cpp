@@ -2105,7 +2105,7 @@ __attribute__((noinline)) int sysctlGpuBoostsLine(struct sysctl_req *req,char *l
                        (unsigned long long)b[0],(unsigned long long)b[1],(unsigned long long)b[2],(unsigned long long)b[3],
                        (unsigned long long)b[4],(unsigned long long)b[5],(unsigned long long)b[6]);
   if(n<=0)return EIO;
-  return SYSCTL_OUT(req,line,size_t(n)<size?size_t(n)+1:size);
+  return SYSCTL_OUT(req,line,size_t(n)<size?size_t(n):size-1);
 }
 int sysctlGpuBusy(struct sysctl_oid *,void *,int,struct sysctl_req *req)
 {
@@ -2119,7 +2119,7 @@ int sysctlGpuBusy(struct sysctl_oid *,void *,int,struct sysctl_req *req)
                        (unsigned long long)(v[0]/1000),(unsigned long long)(v[1]/1000),(unsigned long long)v[2],(unsigned long long)v[3],
                        (unsigned long long)v[4],(unsigned long long)v[5]);
   if(n<=0)return EIO;
-  const int error=SYSCTL_OUT(req,line,size_t(n)<sizeof line?size_t(n)+1:sizeof line);
+  const int error=SYSCTL_OUT(req,line,size_t(n)<sizeof line?size_t(n):sizeof line-1);
   if(error)return error;
   char gap[192];
   const int g=snprintf(gap,sizeof gap,
@@ -2131,7 +2131,7 @@ int sysctlGpuBusy(struct sysctl_oid *,void *,int,struct sysctl_req *req)
       __atomic_load_n(&adreno830_gap_jobs_peak,__ATOMIC_RELAXED));
   if(g<=0)return EIO;
   {
-    const int ge=SYSCTL_OUT(req,gap,size_t(g)<sizeof gap?size_t(g)+1:sizeof gap);
+    const int ge=SYSCTL_OUT(req,gap,size_t(g)<sizeof gap?size_t(g):sizeof gap-1);
     if(ge)return ge;
   }
   /* fix-waitfence-export-1216: the WaitFence round trip split from the GPU execution on a third line (native_adreno_wait_split,
@@ -2147,9 +2147,11 @@ int sysctlGpuBusy(struct sysctl_oid *,void *,int,struct sysctl_req *req)
       (unsigned long long)__atomic_load_n(&native_adreno_wait_split[5],__ATOMIC_RELAXED));
   if(wn<=0)return EIO;
   {
-    const int we=SYSCTL_OUT(req,line,size_t(wn)<sizeof line?size_t(wn)+1:sizeof line);
+    const int we=SYSCTL_OUT(req,line,size_t(wn)<sizeof line?size_t(wn):sizeof line-1);
     if(we)return we;
   }
+  /* smooth-1220 round 4: every line but the last goes out without its NUL; with one, `sysctl -n` stopped at the first line and the
+   * gap, waitsplit, boosts and surface-fence lines were readable only with `sysctl -b` (the Step 81 runner read "busy:no-fields"). */
   /* smooth-1220 round 2: which DCVS rule raised the clock (the boost counters since boot); its own frame (the kext's 384-byte cap). */
   if(const int be=sysctlGpuBoostsLine(req,line,sizeof line))return be;
   const NativeAdrenoSurfaceFenceStats &sf=native_adreno_surface_fence_table.stats;
