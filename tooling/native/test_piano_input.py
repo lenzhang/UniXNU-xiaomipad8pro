@@ -9,14 +9,17 @@ import importlib.util
 import io
 import os
 import re
+import select
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tty
 import unittest
 from contextlib import redirect_stdout, redirect_stderr
+from collections import deque
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -144,18 +147,34 @@ class Protocol(unittest.TestCase):
 class FakeTablet(threading.Thread):
     """The tablet's end of the input port on a pseudo-terminal: answers each line as PianoDwc3's HID thread does."""
 
-    def __init__(self):
+    def __init__(self, ack_delay=0.0):
         super().__init__(daemon=True)
         self.master, slave = os.openpty()
         tty.setraw(self.master)
         self.path = os.ttyname(slave)
         self.slave = slave
         self.lines, self.count = [], 0
+        self.ack_delay = ack_delay
+        self.stopping = threading.Event()
         self.release_received = threading.Event()
+
+    def close(self):
+        self.stopping.set()
+        self.join(timeout=1)
+        os.close(self.slave)
+        os.close(self.master)
 
     def run(self):
         buffer = b''
-        while True:
+        replies = deque()
+        while not self.stopping.is_set():
+            now = time.monotonic()
+            while replies and replies[0][0] <= now:
+                _, answer = replies.popleft()
+                os.write(self.master, answer.encode() + b'\n')
+            wait = min(0.05, max(0, replies[0][0] - now)) if replies else 0.05
+            if not select.select([self.master], [], [], wait)[0]:
+                continue
             try:
                 data = os.read(self.master, 4096)
             except OSError:
@@ -176,10 +195,16 @@ class FakeTablet(threading.Thread):
                         self.release_received.set()
                 else:
                     answer = 'err verb'
-                os.write(self.master, answer.encode() + b'\n')
+                replies.append((time.monotonic() + self.ack_delay, answer))
 
 
 class EndToEnd(unittest.TestCase):
+    def start_tablet(self, **kwargs):
+        tablet = FakeTablet(**kwargs)
+        tablet.start()
+        self.addCleanup(tablet.close)
+        return tablet
+
     def run_main(self, tablet, *args):
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
@@ -187,8 +212,7 @@ class EndToEnd(unittest.TestCase):
         return code, out.getvalue(), err.getvalue()
 
     def test_type_key_move_status(self):
-        tablet = FakeTablet()
-        tablet.start()
+        tablet = self.start_tablet()
         secret = 'Hunter2!'  # a fixture, not a secret (privacy-scan: ok)
         code, out, err = self.run_main(tablet, 'type', secret, '--enter')
         self.assertEqual(code, 0, err)
@@ -205,8 +229,7 @@ class EndToEnd(unittest.TestCase):
         self.assertIn('status keyboard 1 pointer 1', out)
 
     def test_refused_command_releases_and_reports(self):
-        tablet = FakeTablet()
-        tablet.start()
+        tablet = self.start_tablet()
         code, _, err = self.run_main(tablet, 'raw', 'Z 1')
         self.assertEqual(code, 1)
         self.assertIn('refused', err)
@@ -215,12 +238,34 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(tablet.lines, ['Z 1', 'R'])
 
     def test_unmapped_text_sends_nothing(self):
-        tablet = FakeTablet()
-        tablet.start()
+        tablet = self.start_tablet()
         code, out, err = self.run_main(tablet, 'type', 'naïve')
         self.assertEqual(code, 1)
         self.assertEqual(tablet.lines, [])
         self.assertNotIn('naïve', out + err)
+
+    def test_drag_paces_120_reports_per_second_with_21ms_ack_latency(self):
+        tablet = self.start_tablet(ack_delay=0.021)
+        count = 120
+        code, out, err = self.run_main(tablet, 'drag', '600', '-360', '--steps', str(count))
+        self.assertEqual(code, 0, err)
+        match = re.fullmatch(r'drag: (\d+) events sent, span ([\d.]+) s, ([\d.]+) events/s, (\d+) late steps\n', out)
+        self.assertIsNotNone(match, out)
+        self.assertEqual(int(match[1]), count)
+        self.assertAlmostEqual(float(match[2]), (count - 1) / 120, delta=0.05)
+        self.assertAlmostEqual(float(match[3]), 120, delta=120 * 0.05)
+        self.assertEqual(tablet.lines, pi.drag_lines(600, -360, steps=count))
+
+    def test_paced_write_keeps_order_and_collects_replies_on_the_same_port(self):
+        tablet = self.start_tablet(ack_delay=0.021)
+        port = pi.Port(tablet.path, delay=0)
+        self.addCleanup(port.close)
+        lines = ['P 1 1 0', 'P 1 2 -1', 'P 1 3 -2']
+        stats = port.send_paced(iter(lines), rate=60)
+        self.assertEqual(stats['events_sent'], len(lines))
+        self.assertAlmostEqual(stats['span_s'], 2 / 60, delta=0.01)
+        self.assertEqual(port.send('?'), 'status keyboard 1 pointer 1 commands 3 errors 0')
+        self.assertEqual(tablet.lines, lines + ['?'])
 
 
 if __name__ == '__main__':

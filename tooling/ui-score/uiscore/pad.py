@@ -151,8 +151,8 @@ def _load_input_module():
 
 
 class Hid:
-    """The pad's HID input port, kept open. Every report waits for the pad's 'ok'; each call returns the host time
-    halfway between send and ack (the event's arrival estimate on the host clock)."""
+    """The pad's HID input port, kept open. Individual inputs return the host time halfway between send and ack
+    (the event's arrival estimate on the host clock). Paced drag movements return the write statistics."""
 
     def __init__(self, device, delay_ms=8):
         self.m = _load_input_module()
@@ -199,6 +199,10 @@ class Hid:
 
     def drag_step(self, dx, dy, kind="drag"):
         return self._send([f"P 1 {dx} {dy}"], kind, pace=0)
+
+    def drag_paced(self, deltas, rate=120):
+        """Send movement reports during a held left button, leaving button transitions to the caller."""
+        return self.port.send_paced((f"P 1 {dx} {dy}" for dx, dy in deltas), rate)
 
     def scroll(self, dy, dx=0, kind="scroll"):
         return self._send(self.m.scroll_lines(dy, dx), kind)

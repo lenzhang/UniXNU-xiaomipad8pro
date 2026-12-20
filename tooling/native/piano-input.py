@@ -9,17 +9,18 @@ section 12; the tablet boots with piano-usb=2 piano-usb-hid=1).
   piano-input.py move DX DY [--steps N]     relative pointer motion (positive: right, down)
   piano-input.py click [left|right|middle] [--double]
   piano-input.py scroll DY [DX]             wheel notches (positive: up / right; macOS may invert with natural scrolling)
-  piano-input.py drag DX DY                 left button held while moving
+  piano-input.py drag DX DY [--steps N] [--rate HZ]   paced left-button drag (default 120 movement reports/s)
   piano-input.py release | status | keys    release everything; the tablet's counters; the key names
   piano-input.py raw "K 0 4"                one protocol line (package/PianoDwc3/HidInput.h)
 
 Typed text is never printed, logged or written anywhere: only counts are. Only the Python standard library; the port is found as
-usb-console.py finds the others (the interface "piano input"), --device overrides. Every command waits for the tablet's "ok"
-(--no-ack: do not wait; --delay MS between reports, default 8).
+usb-console.py finds the others (the interface "piano input"), --device overrides. Commands normally wait for the tablet's "ok"
+(--no-ack: send blind; --delay MS between ordinary reports, default 8). Drag movement writes are paced independently of replies.
 """
 import argparse
 import getpass
 import importlib.util
+import math
 import os
 import select
 import sys
@@ -28,6 +29,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PORT = 2
+DRAG_RATE = 120
 
 # ------------------------------------------------------------------------------------------------------------ the US layout
 MODIFIERS = {'ctrl': 0x01, 'control': 0x01, 'shift': 0x02, 'alt': 0x04, 'option': 0x04, 'opt': 0x04, 'cmd': 0x08, 'command': 0x08,
@@ -166,7 +168,7 @@ class Port:
         deadline = time.monotonic() + timeout
         while b'\n' not in self.buffer:
             left = deadline - time.monotonic()
-            if left <= 0 or not select.select([self.fd], [], [], left)[0]:
+            if not select.select([self.fd], [], [], max(0, left))[0]:
                 return None
             data = os.read(self.fd, 4096)
             if not data:
@@ -175,8 +177,18 @@ class Port:
         line, self.buffer = self.buffer.split(b'\n', 1)
         return line.decode(errors='replace').strip()
 
+    def _write(self, line):
+        data = line.encode() + b'\n'
+        deadline = time.monotonic() + 1.0
+        while data:
+            try:
+                data = data[os.write(self.fd, data):]
+            except BlockingIOError:
+                if not select.select([], [self.fd], [], max(0, deadline - time.monotonic()))[1]:
+                    raise InputError('input port not writable within 1 s')
+
     def send(self, line):
-        os.write(self.fd, line.encode() + b'\n')
+        self._write(line)
         answer = self.reply() if self.ack else 'ok'
         if answer is None:
             raise InputError('no answer from the tablet within 1 s (is it booted with piano-usb-hid=1? --no-ack sends blind)')
@@ -185,6 +197,55 @@ class Port:
         if self.delay:
             time.sleep(self.delay)
         return answer
+
+    def send_paced(self, lines, rate=DRAG_RATE):
+        """Write ordered movement reports on monotonic deadlines and collect replies without a round trip per write.
+
+        Count a step as late when its write completes at least one period past its deadline.
+        The first-to-last write span measures host pacing, excluding the final acknowledgement drain.
+        """
+        if not math.isfinite(rate) or rate <= 0:
+            raise InputError('drag rate must be a positive finite number')
+        period_ns = 1e9 / rate
+        first = last = None
+        sent = late = pending = 0
+        error = None
+        deadline = time.monotonic_ns()
+        for line in lines:
+            left = deadline - time.monotonic_ns()
+            # macOS can coalesce an 8 ms sleep to 40 ms under Utility QoS (see uiscore/pace.py).
+            if left > 120_000_000:
+                time.sleep(left / 1e9 - 0.12)
+            while time.monotonic_ns() < deadline:
+                pass
+            self._write(line)
+            last = time.monotonic_ns()
+            if first is None:
+                first = last
+            sent += 1
+            if last >= deadline + period_ns:
+                late += 1
+                deadline = last   # A missed slot should not produce a burst of catch-up writes.
+            deadline += period_ns
+            if self.ack:
+                pending += 1
+                while pending and (answer := self.reply(timeout=0)) is not None:
+                    pending -= 1
+                    if answer.startswith('err') and error is None:
+                        error = answer
+            else:
+                self.drain()
+        for _ in range(pending):
+            answer = self.reply()
+            if answer is None:
+                raise InputError('timed out waiting for drag acknowledgements')
+            if answer.startswith('err') and error is None:
+                error = answer
+        if error is not None:
+            raise InputError(f'the tablet refused a command: {error}')
+        span_s = (last - first) / 1e9 if sent > 1 else 0.0
+        return dict(events_sent=sent, span_s=span_s, events_per_s=(sent - 1) / span_s if span_s else 0.0,
+                    late_steps=late, first_sent_ns=first, last_sent_ns=last)
 
     def close(self):
         os.close(self.fd)
@@ -237,6 +298,8 @@ def main(argv=None):
     d = sub.add_parser('drag')
     d.add_argument('dx', type=int)
     d.add_argument('dy', type=int)
+    d.add_argument('--steps', type=int, default=10)
+    d.add_argument('--rate', type=float, default=DRAG_RATE, help='movement reports per second (default 120)')
     sub.add_parser('release')
     sub.add_parser('status')
     sub.add_parser('keys')
@@ -265,7 +328,7 @@ def main(argv=None):
         elif args.command == 'scroll':
             lines = scroll_lines(args.dy, args.dx)
         elif args.command == 'drag':
-            lines = drag_lines(args.dx, args.dy)
+            lines = drag_lines(args.dx, args.dy, args.steps)
         elif args.command == 'release':
             lines = ['R']
         elif args.command == 'status':
@@ -276,6 +339,13 @@ def main(argv=None):
         try:
             if args.command == 'status':
                 print(port.send('?'))
+                return 0
+            if args.command == 'drag':
+                port.send(lines[0])
+                stats = port.send_paced(lines[1:-1], args.rate)
+                port.send(lines[-1])
+                print(f"drag: {stats['events_sent']} events sent, span {stats['span_s']:.3f} s, "
+                      f"{stats['events_per_s']:.1f} events/s, {stats['late_steps']} late steps")
                 return 0
             sent = run(port, lines)
         except BaseException:
