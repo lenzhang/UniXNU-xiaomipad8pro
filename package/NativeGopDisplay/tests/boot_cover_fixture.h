@@ -117,6 +117,7 @@ int main()
         assert(d.fUnfinished && !d.fPanel.flipped && d.dpu.reads == 1 && d.bootFlips == 1);
         assert(d.boot.pixels == splash.pixels);
         d.dpu.artwork = blank;
+        assert(d.coverBootSwap(job, &splash, true));
         assert(d.coverBootSwap(job, &blank, true));
         assert(d.boot.pixels == splash.pixels && d.dpu.reads == 1 && d.bootFlips == 1);
         assert(!d.coverBootSwap(job, &login, true) && !d.state.bootCover.enabled);

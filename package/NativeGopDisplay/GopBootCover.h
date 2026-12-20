@@ -38,6 +38,7 @@ struct State {
     static constexpr uint64_t kBootWindowUs = 12000000;
     static constexpr uint64_t kCoverWindowUs = 2500000;
     bool enabled = false;
+    bool sawArtwork = false;
     uint64_t beganUs = 0;
     uint64_t coveredUs = 0;
 

@@ -6753,6 +6753,11 @@ bool NativeGopDisplay::coverBootSwap(const Job &job, IOSurface *base, bool cover
     case Picture::scene:
         return finish();
     case Picture::artwork:
+        // Once WindowServer's logo has faded, keep its saved image through
+        // any further boot artwork until the first scene or the deadline.
+        if (cover.coveredUs && cover.sawArtwork)
+            return true;
+        cover.sawArtwork = true;
         if (cover.coveredUs)
             GOPLOG("boot picture cover ends at %llu us (boot artwork resumed)\n", now);
         cover.coveredUs = 0;
