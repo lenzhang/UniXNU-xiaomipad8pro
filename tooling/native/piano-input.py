@@ -222,10 +222,11 @@ class Port:
             last = time.monotonic_ns()
             if first is None:
                 first = last
+                deadline = first
             sent += 1
             if last >= deadline + period_ns:
                 late += 1
-                deadline = last   # A missed slot should not produce a burst of catch-up writes.
+            # Keep the original schedule after a scheduling pause. Late reports are sent in order.
             deadline += period_ns
             if self.ack:
                 pending += 1
