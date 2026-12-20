@@ -151,6 +151,13 @@ inline constexpr Adreno830Firmware Adreno830Board::*Adreno830BoardFirmware[]={
 Sm8750LlccCpuss adreno830_llcc_cpuss_state();
 Sm8750LlccStatus adreno830_llcc_cpuss_set_wrs(int enable);
 
+struct A830IfpcCounter {
+    uint64_t ticks;
+    uint32_t boots,active;
+};
+/* 0: sampled, 1: sleeping/transitioning (no MMIO), -1: not ready, -2: read failed. Never wakes the GPU. */
+int adreno830_ifpc_counter(A830IfpcCounter *out);
+
 #ifdef ADRENO830_HOST_TEST
 extern "C" void adreno830_start_reset(void);   /* host tests only: forget that adreno830_start() already ran */
 void adreno830_set_os(const Adreno830Os *os);  /* host tests only: the kernel services the stages use */

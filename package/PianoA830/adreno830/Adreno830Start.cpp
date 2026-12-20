@@ -4078,6 +4078,19 @@ uint32_t adreno830_ddr_kbps(unsigned level)
 const Adreno830Failure *adreno830_last_failure(void) {return &g830.failure;}
 bool adreno830_running(void) {return __atomic_load_n(&g830.running,__ATOMIC_ACQUIRE);}
 
+int adreno830_ifpc_counter(A830IfpcCounter *out)
+{
+    if(!out)return -1;
+    *out={};
+    if(!g830.powerBound())return -1;
+    if(!g830.power_state.accessBegin(false))return 1;
+    const IOReturn result=g830.gmu.readIfpc(&out->ticks);
+    out->boots=g830.gmu.report().boots;
+    out->active=g830.power_state.ifpcActive()?1u:0u;
+    g830.power_state.accessEnd(false);
+    return result==kIOReturnSuccess?0:-2;
+}
+
 Sm8750LlccCpuss adreno830_llcc_cpuss_state()
 {
     LlccLock lock;

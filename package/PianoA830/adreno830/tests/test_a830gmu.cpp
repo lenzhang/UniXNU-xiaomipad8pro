@@ -42,7 +42,8 @@ enum : uint64_t {
     QTBL_ADDR=0x3D7E614,HFI_INIT=0x3D7E618,CLR=0x3D7E644,INFO=0x3D7E648,MASK=0x3D7E64C,H2G=0x3D7E650,GENERAL8=0x3D7E720,
     GENERAL9=0x3D7E724,GENERAL10=0x3D7E728,ICACHE=0x3D7D000,DCACHE=0x3D7D004,SYSBUS=0x3D7D03C,MRC_QOS=0x3D7D42C,
     KEEPALIVE=0x3D7DF90,GXSTAT=0x3D7DFA0,RPMH=0x3D7DFA4,FAL=0x3D7DFB0,FALNEXT=0x3D7DFB4,PWRCNT_EN=0x3D7F040,XOCLK0=0x3D7F100,
-    XOCLK1=0x3D7F104,BUSY_L=0x3D7F280,BUSY_H=0x3D7F284,AO_CLR=0x3D8EC10,AO_STATUS=0x3D8EC14,AO_MASK=0x3D8EC18,
+    XOCLK1=0x3D7F104,BUSY_L=0x3D7F280,BUSY_H=0x3D7F284,IFPC_L=0x3D7F288,IFPC_H=0x3D7F28C,
+    AO_CLR=0x3D8EC10,AO_STATUS=0x3D8EC14,AO_MASK=0x3D8EC18,
     RSCC_REQ=0x3D8EC1C,RSCC_ACK=0x3D8EC20,CGC_MODE=0x3D8EC24,CGC_DELAY=0x3D8EC28,CGC_HYST=0x3D8EC2C,CX_BUSY=0x3D8EC30,
     CX_BUSY_MASK=0x3D8EC38,FENCE_CTRL=0x3D8EC40,FENCE_RANGE=0x3D8EC44,FENCE_STATUS=0x3D8EC4C,FENCE_CLR=0x3D8EC50,
     ITCM=0x3D6D000,DTCM=0x3D71000,CORE_VER=0x3D74FE0,PWR_VER=0x3D74FE8,HFI_VER=0x3D74FF0,GX_GDSCR=0x3D68024,GX_CFG=0x3D68028,
@@ -64,6 +65,7 @@ struct Model {
     bool oob_ok=true;uint32_t oob_us=200;bool gx_ok=true;uint32_t gx_us=30;
     bool rscc_sleep_ok=true,rscc_wake_ok=true,gbif_ack=true,gx_collapse_ok=true,tcs_busy=false,cx_busy=false,cx_busy23=false;
     bool cm3_reset=true;
+    bool ifpc_carry=false;
     uint32_t noise_info=0,noise_ao=0,sticky_info=0,sticky_ao=0,fence_drops=0,idle_state=0,general9=0x1234;
     uint32_t cfg_ignore=0;            /* B6 register that ignores writes (diag read back) */
     uint64_t release_at=~0ull,hfi_at=~0ull,oob_at=~0ull,gx_at=~0ull,noise_at=~0ull;uint32_t noise_us=1000;
@@ -122,6 +124,9 @@ static int read32(void *cookie,unsigned window,uint32_t offset,uint32_t *value)
     if(m.reads==m.fail_read)return 1;
     advance();
     uint32_t v=m.reg.count(phys)?m.reg[phys]:0;
+    if(phys==IFPC_L && m.ifpc_carry) {
+        m.ifpc_carry=false;m.reg[IFPC_H]=6;m.reg[IFPC_L]=0x1234;
+    }
     if(phys==FENCE_STATUS) {v=m.fence_drops?1u:0u;if(m.fence_drops)--m.fence_drops;}
     if(phys>=TCS0 && phys<TCS0+10*TCS_STRIDE && !((phys-TCS0)%TCS_STRIDE))v=m.tcs_busy?0:1;
     if(phys==CX_BUSY)v=(m.cx_busy?(1u<<30):0)|(m.cx_busy23?(1u<<23):0);
@@ -508,6 +513,31 @@ int main()
         m.fail_write=m.writes+3;
         CHECK(gmu.writeCounters()==kIOReturnIOError && gmu.failure().step==0x22);
         checks+=6;
+    }
+
+    /* Read-only IFPC residency: Gen8 addresses, carry, each failed read and no GPU/OOB/clock write. */
+    {
+        initial();
+        A830Gmu gmu;
+        uint64_t ticks=99;
+        CHECK(gmu.readIfpc(&ticks)==kIOReturnNotReady && ticks==0);
+        bindGmu(gmu);boot(gmu);
+        const unsigned writes=m.writes,gx=m.gx_accesses;
+        R(IFPC_H)=5;R(IFPC_L)=0xfffffffeu;
+        CHECK(gmu.readIfpc(&ticks)==kIOReturnSuccess && ticks==0x5fffffffeull);
+        m.ifpc_carry=true;
+        CHECK(gmu.readIfpc(&ticks)==kIOReturnSuccess && ticks==0x600001234ull);
+        for(unsigned failed=1;failed<=4;++failed) {
+            R(IFPC_H)=5;R(IFPC_L)=0xfffffffeu;m.ifpc_carry=true;
+            m.fail_read=m.reads+failed;ticks=99;
+            CHECK(gmu.readIfpc(&ticks)==kIOReturnIOError && ticks==0);
+            m.fail_read=0;
+        }
+        R(IFPC_H)=0;R(IFPC_L)=0;
+        CHECK(gmu.readIfpc(&ticks)==kIOReturnSuccess && ticks==0);
+        CHECK(gmu.readIfpc(nullptr)==kIOReturnBadArgument);
+        CHECK(m.writes==writes && m.gx_accesses==gx && gmu.oobReferences()==0);
+        checks+=10;
     }
 
     /* Force-off (4.7.9) in KGSL order after a boot with GX on. */

@@ -667,10 +667,19 @@ IOReturn A830Gmu::writeCounters()
 
 IOReturn A830Gmu::readBusy(uint64_t *ticks)
 {
+    return readPowerCounter(gmuReg(A8XX_GMUCX_POWER_COUNTER_XOCLK_L_0),gmuReg(A8XX_GMUCX_POWER_COUNTER_XOCLK_H_0),ticks);
+}
+
+IOReturn A830Gmu::readIfpc(uint64_t *ticks)
+{
+    return readPowerCounter(gmuReg(A8XX_GMUCX_POWER_COUNTER_XOCLK_L_1),gmuReg(A8XX_GMUCX_POWER_COUNTER_XOCLK_H_1),ticks);
+}
+
+IOReturn A830Gmu::readPowerCounter(uint32_t low,uint32_t high,uint64_t *ticks)
+{
     if(!ticks)return kIOReturnBadArgument;
     *ticks=0;
     if(!bound_)return kIOReturnNotReady;
-    const uint32_t low=gmuReg(A8XX_GMUCX_POWER_COUNTER_XOCLK_L_0),high=gmuReg(A8XX_GMUCX_POWER_COUNTER_XOCLK_H_0);
     uint32_t first=0,low_word=0,second=0;
     if(!rd(A830GmuWindowGmu,high,&first) || !rd(A830GmuWindowGmu,low,&low_word) || !rd(A830GmuWindowGmu,high,&second))
         return kIOReturnIOError;

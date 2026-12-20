@@ -860,6 +860,7 @@ IOReturn A830Gmu::waitGxOn(uint32_t timeout_us)
     return r;
 }
 IOReturn A830Gmu::writeCounters() {IOReturn r;gmuStep("A830Gmu::writeCounters",failure_,&r);return r;}
+IOReturn A830Gmu::readIfpc(uint64_t *ticks) {*ticks=123456;return hit("A830Gmu::readIfpc");}
 IOReturn A830Gmu::attachInterrupts(const A830GmuIrqOps &ops)
 {
     CHECK(ops.attach && ops.work_allocate && ops.work_kick);
@@ -1246,10 +1247,10 @@ void A830PowerState::setFaultSink(void (*sink)(void *,uint8_t,uint64_t),void *) 
 /* UniXNU-piano (2026-12-09, UCHE client of a fault): the fault detail's GX window. No power state unless a case asks (fakeGx), and then
  * accessBegin is granted or refused (gxRefused) as the case says. */
 static bool fakeGx,gxRefused;
-static unsigned gxBegins;
+static unsigned gxBegins,cxEnds,powerAcquires;
 static A830PowerState fakePowerState;
 extern "C" A830PowerState *adreno830_power_state(void) {return fakeGx?&fakePowerState:nullptr;}
-IOReturn A830PowerState::acquire() {return kIOReturnSuccess;}
+IOReturn A830PowerState::acquire() {++powerAcquires;return kIOReturnSuccess;}
 IOReturn A830PowerState::wake(A830WakeReason) {hit("A830PowerState::wake");return kIOReturnSuccess;}   /* piano-dark-idle's lit wake */
 void A830PowerState::release() {}
 #ifdef ADRENO830_MACOS
@@ -1274,7 +1275,7 @@ IOReturn A830PowerState::resume(bool wakeNow,uint32_t *wakeUs)
 }
 #endif
 bool A830PowerState::accessBegin(bool) {++gxBegins;return !gxRefused;}
-void A830PowerState::accessEnd(bool) {}
+void A830PowerState::accessEnd(bool gx) {if(!gx)++cxEnds;}
 IOReturn A830Recovery::init(const A830RecoveryConfig &config,const A830PowerIo &,const A830PowerEnv &,const A830PowerOps &,
                             const A830RecoveryOps &ops,A830PowerState *power)
 {
@@ -3368,6 +3369,23 @@ int main()
     CHECK(run(&b)==kIOReturnSuccess);
     CHECK(startLevel==1 && startBus==2 && powerLevel==1 && lastDcvs.initialLevel==1);
     parkRequested=false;
+    {
+        A830IfpcCounter counter{};
+        const unsigned ends=cxEnds,acquires=powerAcquires,oob=called("A830Gmu::oobSet");
+        CHECK(adreno830_ifpc_counter(&counter)==0 && counter.ticks==123456 && cxEnds==ends+1);
+        gxRefused=true;
+        const unsigned reads=called("A830Gmu::readIfpc");
+        CHECK(adreno830_ifpc_counter(&counter)==1 && counter.ticks==0 && called("A830Gmu::readIfpc")==reads && cxEnds==ends+1);
+        gxRefused=false;
+        faults["A830Gmu::readIfpc"]={kIOReturnIOError,0,0,0};
+        CHECK(adreno830_ifpc_counter(&counter)==-2 && cxEnds==ends+2);
+        faults.erase("A830Gmu::readIfpc");
+        CHECK(powerAcquires==acquires && called("A830Gmu::oobSet")==oob);
+        CHECK(adreno830_ifpc_counter(nullptr)==-1);
+        adreno830_start_reset();
+        CHECK(adreno830_ifpc_counter(&counter)==-1 && counter.ticks==0);
+        std::printf("PASS: IFPC readout: active, sleeping without MMIO, failed read releases CX, not ready, null; no wake or OOB\n");
+    }
     std::printf("PASS: pagani-diag: %u cases (off when absent, its own name, no flag bit, S0 hands it over)\n",diagCases);
     std::printf("PASS: pagani-gpu-kopt: %u cases (default 127, stored by S0 as given, a bit past the known ones refused)\n",koptCases);
     std::printf("PASS: pagani-screenoff: %u full runs (bit 1 the screen rule with CX kept, bit 3 the full collapse, other bits "
