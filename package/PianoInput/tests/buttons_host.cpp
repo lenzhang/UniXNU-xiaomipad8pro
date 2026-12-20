@@ -614,7 +614,7 @@ static void testKeySim()
   }
 }
 
-// The PMIC periph interrupt path (piano-input-irq=1, default 2026-12-01; PianoInput.cpp attachIrq/irqAudit): the handler's
+// The opt-in PMIC periph interrupt path (PianoInput.cpp attachIrq/irqAudit): the handler's
 // entry over the accumulators, the idle wait's guard, and the whole loop against an injected press -- the accumulator asserts
 // at the press, the entry wakes the thread the same millisecond, the 10/40 ms idle polls are gone (a quiet minute is the 100 ms
 // guard's 600 wakes, not the 1500 of the 40 ms polls); a line that never delivers sees the press at the guard, and three latched
@@ -736,6 +736,25 @@ static void testInputIrq()
     run(l, 90000, 70000, 120);
     CHECK(l.irqLive && l.reported && l.released);
   }
+  // A silent summary can miss the first press even while the path still believes it is armed.
+  // Compare phases of a press long enough for the 40 ms fallback with its ordinary debounce.
+  unsigned missed = 0;
+  for (uint64_t phase = 0; phase < kIrqGuardMs; ++phase) {
+    const uint64_t at = 10000 + phase;
+    Loop polled;
+    polled.irqLive = false;
+    run(polled, at + 200, at, 82);
+    CHECK(polled.reported && polled.released);
+    Loop silent;
+    silent.delivering = false;
+    run(silent, at + 200, at, 82);
+    if (!silent.reported) {
+      CHECK(silent.irqLive);
+      ++missed;
+    }
+  }
+  CHECK(missed > 0);
+  std::printf("silent PMIC IRQ: 100 ms guard missed %u/%u modeled 82 ms presses\n", missed, kIrqGuardMs);
 }
 
 int main()
