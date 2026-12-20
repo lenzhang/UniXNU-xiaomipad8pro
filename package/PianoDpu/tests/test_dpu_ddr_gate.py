@@ -43,7 +43,8 @@ with tempfile.TemporaryDirectory(prefix='dpu-ddr-gate-') as temporary:
                     '-Wno-unused-parameter', '-Wno-unused-variable', '-fsanitize=address,undefined',
                     '-fno-sanitize-recover=all', '-I', str(build), '-x', 'c++', str(tests / 'dpu_ddr_gate_fixture.cpp.in'),
                     '-o', str(binary)], check=True)
-    cases = ('wake-busy', 'wake-retry', 'wake-scanning', 'legacy-refresh', 'initial-mode', 'runtime-mode', 'idle-refresh')
+    cases = ('wake-busy', 'wake-timeout', 'wake-retry', 'wake-scanning',
+             'legacy-refresh', 'initial-mode', 'runtime-mode', 'idle-refresh')
     failures = sum(subprocess.run([str(binary), case]).returncode != 0 for case in cases)
     print(f'PianoDpu DDR gate: {len(cases)} scenarios, {failures} failures')
     raise SystemExit(bool(failures))

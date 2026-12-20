@@ -1769,15 +1769,18 @@ bool panelWake()
   refreshPanelOptions();
   if (gEnginesStopped) {
     const unsigned hz = gHz ? gHz : modes::kInheritedModeHz;
-    // Retry before sleep-out, within the synchronous wake's reply budget.
-    for (unsigned attempt = 0; voteScanoutDdr(hz) != kIOReturnSuccess; ++attempt) {
-      if (attempt == 4) {
-        ++gPanelWakeFails;
-        flipPanelEnd(true);   // The panel is still asleep. Keep the presentation pause set by panelSleep().
-        publish();
-        return false;
-      }
+    // Retry quick failures before sleep-out. A long RPMh poll can consume the entire retry window.
+    const uint64_t retryUntil = nowMs() + 100;
+    IOReturn vote = voteScanoutDdr(hz);
+    while (vote != kIOReturnSuccess && nowMs() + 25 <= retryUntil) {
       IOSleep(25);
+      vote = voteScanoutDdr(hz);
+    }
+    if (vote != kIOReturnSuccess) {
+      ++gPanelWakeFails;
+      flipPanelEnd(true);   // The panel is still asleep. Keep the presentation pause set by panelSleep().
+      publish();
+      return false;
     }
   }
   panel::TraceRing *trace = beginPanelTrace();

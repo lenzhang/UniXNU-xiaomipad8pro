@@ -13,6 +13,8 @@ constexpr unsigned kVtotal60 = 4620, kVtotal120 = 2310, kDsiIntfSlave = 2;
 namespace modes { constexpr unsigned kInheritedModeHz = 120; }
 
 unsigned gHz, appliedHz, busyAttempts, failedLogs, starts, stores, sleeps, wakeups;
+unsigned voteDelayMs;
+uint64_t clockMs = 100;
 bool gAsleep, gEnginesStopped, gPanelUnsafe, gPanelBroken, gDisplayOff, paused;
 bool gRefreshBroken, gNightShiftVerified, gPccBroken;
 IOReturn gModeFailure;
@@ -26,6 +28,7 @@ IOReturn setDisplayDdrRate(unsigned hz)
 {
   if (hz > appliedHz && busyAttempts) {
     --busyAttempts;
+    clockMs += voteDelayMs;
     return kIOReturnIOError;
   }
   appliedHz = hz;
@@ -72,8 +75,8 @@ void logPanel(const char *, panel::Result) {}
 bool reread(const char *) { return true; }
 void pccUpdate(bool, const char *) {}
 void publish() { pianopower::setDisplayDdrRate(gEnginesStopped ? 0 : gHz); }
-void IOSleep(unsigned) { CHECK(gAsleep && gEnginesStopped && paused); ++sleeps; }
-uint64_t nowMs() { return 100; }
+void IOSleep(unsigned ms) { CHECK(gAsleep && gEnginesStopped && paused); ++sleeps; clockMs += ms; }
+uint64_t nowMs() { return clockMs; }
 uint64_t nowUs() { return 100000; }
 
 struct IOLock { bool held; } flip{}, state{}, *gLock = &state;
@@ -125,10 +128,13 @@ int main(int argc, char **argv)
     gEnginesStopped = name != "wake-scanning";
     appliedHz = gEnginesStopped ? 0 : gHz;
     busyAttempts = name == "wake-retry" ? 1 : 100;
-    if (name == "wake-busy") {
+    if (name == "wake-timeout") voteDelayMs = 2000;
+    if (name == "wake-busy" || name == "wake-timeout") {
       CHECK(!panelWake());
       CHECK(gAsleep && gEnginesStopped && paused && !gPanelUnsafe);
-      CHECK(starts == 0 && appliedHz == 0 && failedLogs == 1 && sleeps > 0 && sleeps < 100);
+      CHECK(starts == 0 && appliedHz == 0 && failedLogs == 1);
+      if (name == "wake-busy") CHECK(sleeps == 4 && busyAttempts == 95);
+      if (name == "wake-timeout") CHECK(sleeps == 0 && busyAttempts == 99);
     } else {
       CHECK(panelWake());
       CHECK(!gAsleep && !gEnginesStopped && !paused && appliedHz == 120);
