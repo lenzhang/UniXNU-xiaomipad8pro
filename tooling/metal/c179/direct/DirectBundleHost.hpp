@@ -102,6 +102,8 @@ extern "C" void piano_phase3_host_offer(const void*, uint64_t, uint64_t, uint32_
 extern "C" bool piano_phase3_host_second_open_refused();
 extern "C" bool piano_phase3_host_wait_for_fence();
 extern "C" void piano_phase3_host_release_fence();
+extern "C" void piano_phase3_host_enable_display_holds();
+extern "C" bool piano_phase3_host_swap_fence(uint64_t* fence, uint64_t timeoutMs);
 extern "C" void piano_phase3_host_record_stream(bool);
 extern "C" size_t piano_phase3_host_events(DirectHostFenceEvent*, size_t);
 // OpenGL's renderer is handed this device by MTLCopyAllDevices (callers inside the renderer image only);

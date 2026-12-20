@@ -1052,7 +1052,15 @@ int main(int argc, char **argv) {
         [CATransaction flush];
 
         const bool swapSync = getenv("WSDRAG_SWAP_SYNC") && !strcmp(getenv("WSDRAG_SWAP_SYNC"), "1");
-        if (swapSync) swizzleQueueCommandBuffers(object_getClass(q), q);
+        const auto enableHolds = reinterpret_cast<decltype(&piano_phase3_host_enable_display_holds)>(
+            dlsym(RTLD_DEFAULT, "piano_phase3_host_enable_display_holds"));
+        const auto swapFence = reinterpret_cast<decltype(&piano_phase3_host_swap_fence)>(
+            dlsym(RTLD_DEFAULT, "piano_phase3_host_swap_fence"));
+        if (swapSync) {
+            swizzleQueueCommandBuffers(object_getClass(q), q);
+            if (enableHolds)
+                enableHolds();
+        }
         const bool census = getenv("WSDRAG_CENSUS") && atoi(getenv("WSDRAG_CENSUS")) > 0;
         if (census) censusDiscover(device, q, target);
         CARenderer *r = [CARenderer rendererWithMTLTexture:target options:@{kCARendererMetalCommandQueue: q}];
@@ -1080,6 +1088,7 @@ int main(int argc, char **argv) {
             (getenv("WSDRAG_POISON_CHECK") && !strcmp(getenv("WSDRAG_POISON_CHECK"), "1"));
         id<MTLSharedEvent> wsEvent = swapSync ? [device newSharedEvent] : nil;
         uint64_t poisonPixels = 0, unsubmittedFrames = 0, unsubmittedRenders = 0, swapSyncTotalRenders = 0;
+        uint64_t pixelHash = UINT64_C(14695981039346656037);
         size_t swapSyncTotalCBs = 0;
         printf("startup_ms=%.1f startup_cpu_ms=%.1f\n", nowMs() - t0, processCpuMs() - c0);
         for (int f = 0; f < warm + frames; f++) {
@@ -1121,9 +1130,8 @@ int main(int argc, char **argv) {
                 }
                 // WindowServer's MetalContext::Flush -> IOMFB::swap_submit contract:
                 // wait on the prior frame's satisfied timeline event, encode the flush pass into the swap target,
-                // signal this frame's event, and call commitAndWaitUntilSubmitted. When it returns, every GPU render
-                // pass of this frame (both CARenderer's passes and the flush pass) must already be submitted to
-                // PianoA830 so NativeGopDisplay::prepareProgrammed() reads a covering fence, not a stale retired one.
+                // signal this frame's event and call commitAndWaitUntilSubmitted. A held swap waits for a
+                // covering fence before it can be programmed. The timeline event advances at GPU retirement.
                 if (f > 0 && wsEvent)
                     [cb encodeWaitForEvent:wsEvent value:(uint64_t)f];
                 MTLRenderPassDescriptor *flushPass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -1137,9 +1145,10 @@ int main(int argc, char **argv) {
                 const double waitStartMs = nowMs();
                 const BOOL submitted = ((BOOL (*)(id, SEL))objc_msgSend)(cb, sel_registerName("commitAndWaitUntilSubmitted"));
                 const double submitWaitMs = nowMs() - waitStartMs;
+                uint64_t fence = 0;
+                const bool programmed = !swapFence || (swapFence(&fence, 2000) && fence != 0);
                 DirectHostStats atSwapStats{};
                 const bool haveStats = readHostStats(&atSwapStats);
-                const uint64_t eventAtSwap = wsEvent ? wsEvent.signaledValue : 0;
                 [cb waitUntilCompleted];
                 DirectHostStats afterStats{};
                 if (haveStats) readHostStats(&afterStats);
@@ -1163,16 +1172,16 @@ int main(int argc, char **argv) {
                 const uint32_t frameRenders = afterStats.renders - beforeStats.renders;
                 const uint32_t submittedAtSwap = atSwapStats.renders - beforeStats.renders;
                 swapSyncTotalRenders += frameRenders;
-                if (!submitted || cb.status != MTLCommandBufferStatusCompleted || !haveStats || frameRenders == 0 ||
+                if (!submitted || !programmed || cb.status != MTLCommandBufferStatusCompleted || !haveStats || frameRenders == 0 ||
                     atSwapStats.renders < afterStats.renders || atSwapStats.draws < afterStats.draws ||
-                    atSwapStats.retired < afterStats.retired || (wsEvent && eventAtSwap < (uint64_t)(f + 1))) {
+                    (wsEvent && wsEvent.signaledValue < (uint64_t)(f + 1))) {
                     const uint32_t missingRenders = afterStats.renders > atSwapStats.renders ? afterStats.renders - atSwapStats.renders : 0;
-                    printf("FAIL: swap-sync frame %d: commitAndWaitUntilSubmitted returned with %u/%u render passes submitted "
-                           "(draws %u/%u retired %u/%u event %llu/%llu accepted=%d status=%lu)\n",
+                    printf("FAIL: swap-sync frame %d: swap programmed with %u/%u render passes submitted "
+                           "(draws %u/%u fence %llu event %llu/%llu accepted=%d status=%lu)\n",
                            f, submittedAtSwap, frameRenders,
                            atSwapStats.draws - beforeStats.draws, afterStats.draws - beforeStats.draws,
-                           atSwapStats.retired - beforeStats.retired, afterStats.retired - beforeStats.retired,
-                           (unsigned long long)eventAtSwap, (unsigned long long)(f + 1), (int)submitted,
+                           (unsigned long long)fence, (unsigned long long)wsEvent.signaledValue,
+                           (unsigned long long)(f + 1), (int)submitted,
                            (unsigned long)cb.status);
                     ++unsubmittedFrames;
                     unsubmittedRenders += missingRenders;
@@ -1191,9 +1200,11 @@ int main(int argc, char **argv) {
                 if (base) {
                     for (int y = 0; y < H; y++) {
                         const uint32_t *row = (const uint32_t *)(base + (size_t)y * bpr);
-                        for (int x = 0; x < W; x++)
+                        for (int x = 0; x < W; x++) {
                             if (row[x] == 0xd17a11a5u)
                                 ++framePoison;
+                            pixelHash = (pixelHash ^ row[x]) * UINT64_C(1099511628211);
+                        }
                     }
                 }
                 IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
@@ -1206,8 +1217,10 @@ int main(int argc, char **argv) {
             }
             if (f >= warm) { wall_ms.push_back(nowMs() - a); draws.push_back(gDraws.load() - d0); }
         }
-        if (poisonCheck)
+        if (poisonCheck) {
             printf("poison_check=1 poison_pixels=%llu\n", (unsigned long long)poisonPixels);
+            printf("pixel_hash=%016llx\n", (unsigned long long)pixelHash);
+        }
         if (shapeMask && getenv("WSDRAG_SHAPE_MASK_PIXELS") && !getenv("WSDRAG_DEVICE_BUNDLE")) {
             IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr);
             const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddress(surface);

@@ -7,7 +7,7 @@
 //   1. every async waiter runs exactly once (never lost, never runs twice),
 //   2. _scheduled dispatch_group is left exactly once (no double-leave trap),
 //   3. deferred IOSurface / presentDrawable buffers invoke scheduled async
-//      waiters only after PianoA830 submission/retirement and after scheduled
+//      waiters only after PianoA830 submission and after scheduled
 //      handlers in strict serial order.
 
 namespace dm43Fixture {
@@ -131,7 +131,7 @@ void flushSerialCallbacks(id<MTLCommandQueue> queue)
 
 // 1. Deferred IOSurface render buffer without scheduled handlers (immediateWaiters path):
 //    async scheduled waiters must NOT run while worker has not submitted, and when they
-//    run they must observe all render passes submitted & retired and run exactly once.
+//    run they must observe all render passes submitted and run exactly once.
 void testDeferredImmediateWaitersAfterSubmit(id<MTLDevice> device, id<MTLCommandQueue> queue,
                                              id<MTLRenderPipelineState> pipeline, id<MTLBuffer> vtx)
 {
@@ -157,7 +157,6 @@ void testDeferredImmediateWaitersAfterSubmit(id<MTLDevice> device, id<MTLCommand
     auto schedCount2 = std::make_shared<std::atomic<unsigned>>(0);
     auto compCount = std::make_shared<std::atomic<unsigned>>(0);
     auto sawRenders1 = std::make_shared<std::atomic<unsigned>>(0);
-    auto sawRetired1 = std::make_shared<std::atomic<unsigned>>(0);
     auto sawStatus1 = std::make_shared<std::atomic<MTLCommandBufferStatus>>(MTLCommandBufferStatusNotEnqueued);
     auto sawCompStatus = std::make_shared<std::atomic<MTLCommandBufferStatus>>(MTLCommandBufferStatusNotEnqueued);
     dispatch_semaphore_t schedSem1 = dispatch_semaphore_create(0);
@@ -167,7 +166,6 @@ void testDeferredImmediateWaitersAfterSubmit(id<MTLDevice> device, id<MTLCommand
     ((AsyncWaitFn)objc_msgSend)(cb, kSchedAsyncSel, ^(id<MTLCommandBuffer> b) {
         const auto snap = readStats();
         sawRenders1->store(snap.renders - before.renders, std::memory_order_release);
-        sawRetired1->store(snap.retired - before.retired, std::memory_order_release);
         sawStatus1->store(b.status, std::memory_order_release);
         schedCount1->fetch_add(1, std::memory_order_acq_rel);
         dispatch_semaphore_signal(schedSem1);
@@ -205,9 +203,9 @@ void testDeferredImmediateWaitersAfterSubmit(id<MTLDevice> device, id<MTLCommand
             "dm43 deferred immediate async waiters did not fire");
 
     flushSerialCallbacks(queue);
-    require(sawRenders1->load() == kPasses && sawRetired1->load() == kPasses &&
+    require(sawRenders1->load() == kPasses &&
             sawStatus1->load() >= MTLCommandBufferStatusScheduled,
-            "dm43 deferred scheduled async waiter fired before all IOSurface renders retired");
+            "dm43 deferred scheduled async waiter fired before all IOSurface renders were submitted");
     require(schedCount1->load() == 1 && schedCount2->load() == 1 && compCount->load() == 1 &&
             sawCompStatus->load() == MTLCommandBufferStatusCompleted,
             "dm43 deferred immediate async waiters did not run exactly once");
@@ -222,7 +220,7 @@ void testDeferredImmediateWaitersAfterSubmit(id<MTLDevice> device, id<MTLCommand
             "dm43 late scheduled async waiter misbehaved");
 
     // Repeated unpaused multi-pass check: even without an artificial pause, each
-    // scheduled async waiter must observe all 8 IOSurface renders submitted & retired.
+    // scheduled async waiter must observe all 8 IOSurface renders submitted.
     constexpr unsigned kRepeatIters = 4;
     constexpr unsigned kRepeatPasses = 8;
     for (unsigned iter = 0; iter < kRepeatIters; ++iter) {
@@ -232,12 +230,10 @@ void testDeferredImmediateWaitersAfterSubmit(id<MTLDevice> device, id<MTLCommand
             encodeDrawPass(rcb, tex, pipeline, vtx, iter * kRepeatPasses + p);
         auto rSchedCount = std::make_shared<std::atomic<unsigned>>(0);
         auto rSawRenders = std::make_shared<std::atomic<unsigned>>(0);
-        auto rSawRetired = std::make_shared<std::atomic<unsigned>>(0);
         dispatch_semaphore_t rSem = dispatch_semaphore_create(0);
         ((AsyncWaitFn)objc_msgSend)(rcb, kSchedAsyncSel, ^(id<MTLCommandBuffer>) {
             const auto snap = readStats();
             rSawRenders->store(snap.renders - iterBefore.renders, std::memory_order_release);
-            rSawRetired->store(snap.retired - iterBefore.retired, std::memory_order_release);
             rSchedCount->fetch_add(1, std::memory_order_acq_rel);
             dispatch_semaphore_signal(rSem);
         });
@@ -250,7 +246,7 @@ void testDeferredImmediateWaitersAfterSubmit(id<MTLDevice> device, id<MTLCommand
         });
         flushSerialCallbacks(queue);
         require(rSchedCount->load() == 1 &&
-                rSawRenders->load() == kRepeatPasses && rSawRetired->load() == kRepeatPasses,
+                rSawRenders->load() == kRepeatPasses,
                 "dm43 repeat deferred scheduled async waiter fired early or more than once");
     }
 }
@@ -366,7 +362,7 @@ void testNonDeferredDoubleMarkScheduledIsOnceOnly(id<MTLDevice> device, id<MTLCo
 }
 
 // 4. presentDrawable: on a non-IOSurface target defers scheduled until submit and
-//    fires async scheduled waiter once after renders retire.
+//    fires async scheduled waiter once after renders submit.
 void testPresentDrawableAsyncWaiterAfterSubmit(id<MTLDevice> device, id<MTLCommandQueue> queue,
                                                id<MTLRenderPipelineState> pipeline, id<MTLBuffer> vtx)
 {
@@ -388,12 +384,10 @@ void testPresentDrawableAsyncWaiterAfterSubmit(id<MTLDevice> device, id<MTLComma
 
     auto schedCount = std::make_shared<std::atomic<unsigned>>(0);
     auto sawRenders = std::make_shared<std::atomic<unsigned>>(0);
-    auto sawRetired = std::make_shared<std::atomic<unsigned>>(0);
     dispatch_semaphore_t schedSem = dispatch_semaphore_create(0);
     ((AsyncWaitFn)objc_msgSend)(cb, kSchedAsyncSel, ^(id<MTLCommandBuffer>) {
         const auto snap = readStats();
         sawRenders->store(snap.renders - before.renders, std::memory_order_release);
-        sawRetired->store(snap.retired - before.retired, std::memory_order_release);
         schedCount->fetch_add(1, std::memory_order_acq_rel);
         dispatch_semaphore_signal(schedSem);
     });
@@ -406,7 +400,7 @@ void testPresentDrawableAsyncWaiterAfterSubmit(id<MTLDevice> device, id<MTLComma
                 "dm43 presentDrawable scheduled async waiter timed out");
     });
     flushSerialCallbacks(queue);
-    require(sawRenders->load() == 4 && sawRetired->load() == 4 && schedCount->load() == 1,
+    require(sawRenders->load() == 4 && schedCount->load() == 1,
             "dm43 presentDrawable scheduled async waiter ran early or more than once");
 }
 

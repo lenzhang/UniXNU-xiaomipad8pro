@@ -15,8 +15,8 @@
 #   blur (the vibrancy material path: a CABackdropLayer with gaussianBlur and vibrancy keys under a sidebar, plus a
 #   backgroundFilters panel), partial (frame 1 renders whole, then a changed text sublayer re-renders its region alone through
 #   CARenderer's update rect — the partial-redraw path), swap-sync (WindowServer's MetalContext::Flush -> IOMFB::swap_submit
-#   contract: every CARenderer and flush render pass must already be submitted to PianoA830 when commitAndWaitUntilSubmitted
-#   returns, so NativeGopDisplay reads a covering fence rather than a stale retired one), selectors (every row of ws-stack-selectors.txt, the Metal selectors
+#   contract: every CARenderer and flush render pass must already be submitted to PianoA830 when the swap is programmed),
+#   selectors (every row of ws-stack-selectors.txt, the Metal selectors
 #   SkyLight's compositor and the rest of
 #   the WindowServer stack send, is a method of the Direct object itself: WindowServer's CompositorMetal is not CARenderer, and a
 #   selector the host scene never sends still ends WindowServer on the tablet).
@@ -203,7 +203,7 @@ for variant; do
     if [ -n "$shipping_iosurface" ]; then reason="refused WindowServer-stack IOSurfaces:$shipping_iosurface"
     elif [ -n "$shipping_formats" ]; then reason="unsupported WindowServer-stack formats:$shipping_formats"
     elif [ -n "$poison_pixels" ] && [ "$poison_pixels" != 0 ]; then reason="heap poison in presented frame: $poison_pixels pixels"
-    elif [ -n "$swap_sync_unsubmitted" ] && [ "$swap_sync_unsubmitted" != 0 ]; then reason="unsubmitted frames at commitAndWaitUntilSubmitted return: $swap_sync_unsubmitted"
+    elif [ -n "$swap_sync_unsubmitted" ] && [ "$swap_sync_unsubmitted" != 0 ]; then reason="unsubmitted frames at swap programming: $swap_sync_unsubmitted"
     elif [ "$rc" != 0 ]; then reason="exit $rc: $(grep -m1 -E 'Terminating|abort|reason|invalid descriptor|FAIL' "$log" | cut -c1-200)"
     elif [ "$unsupported" != 0 ]; then reason="$unsupported unsupported: $(grep -m1 'native-metal direct: unsupported ' "$log")"
     elif [ "${cberr:-x}" != 0 ] || [ "${plerr:-x}" != 0 ] || [ "$caerr" != 0 ]; then reason="errors: command_buffer=${cberr:-?} pipeline=${plerr:-?} ca=$caerr"
