@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <memory>
 #include "pad1_weather_s83.inc"
+#include "pad2_heavy_s84.inc"
 
 using namespace pianothermal;
 
@@ -84,13 +85,17 @@ static int32_t noise1(uint32_t &state)
   unsigned p3Min = kTop, p3Max = 0;
   for (unsigned i = 0; i < 200; ++i, ms += kPollMs) {
     const int32_t d = (i & 1u) ? 959 : 961;
+    const unsigned lim = g.limit(), up = g.ladderUp();
     g.thermal(reading(d, release), ms);
-    CHECK(g.limit() + 1 >= p3Start && g.limit() <= p3Start + 1);
+    // Over the trip the ladder never lifts (section 9 of ANALYSIS-cpufreq-heat-1220.md): the falling polls hold, the rising
+    // ones step down one level, so a die that stays over its trip is throttled to the floor (the reading here does not respond).
+    CHECK(g.ladderUp() == up && g.limit() <= lim && g.limit() + 1 >= lim && g.limit() <= p3Start);
     CHECK(g.limit() <= kTop - 1 && g.ladderTripped());
     if (g.limit() < p3Min) p3Min = g.limit();
     if (g.limit() > p3Max) p3Max = g.limit();
   }
   const unsigned p3End = g.limit();
+  CHECK(p3End == 0);   // 100 rising polls over the trip: one level down each, never back
 
   // Phase 4: falling 0.5 C per call from 95.5 C to 70.0 C.
   int firstUnderTrip = -1, topReachedAt = -1, clearedAt = -1;
@@ -196,6 +201,9 @@ static int32_t noise1(uint32_t &state)
   const double meanMhz = double(sumKhz) / double(meanSamples) / 1000.0;
   CHECK(maxT < 105.0 && maxSensor < 1050 && cuts == 0);
   if (!adversarial) CHECK(meanT >= 90.0 && meanT <= 98.0);
+  // The trip holds under sensor noise (no lift at/over the trip; before: mean 97.9 / 97.5 C, max 100.1 / 100.3 C, the noise
+  // walking the level up to the +5 C backstop).
+  CHECK(meanT <= 95.3 && maxT <= 96.0);
   std::printf("stepwise %s: maxT=%.2f C maxSensor=%d.%d C last200s meanT=%.2f C meanLvl=%.2f (%.1f MHz) "
               "dn=%u up=%u clr=%u trip=%u\n",
               adversarial ? "3c2 (adversarial +-0.2 C)" : "3c (soak +-0.1 C)",
@@ -351,9 +359,11 @@ static int32_t noise1(uint32_t &state)
   CHECK(g.thermal(reading(1160, kRelease, true, true), 30) && g.limit() == 0 && g.ladderTripped());
   // Falling over trip but still >= trip + 5 C -> backstop holds at 0 (does not rise above 100 C!).
   CHECK(!g.thermal(reading(1020), 35) && g.limit() == 0 && g.ladderTripped());
-  // Falling over trip under backstop (98.0 -> 97.5) -> row 6 steps up toward top-1.
-  CHECK(g.thermal(reading(980), 40) && g.limit() == 1 && g.ladderUp() == 3);
-  CHECK(g.thermal(reading(975), 45) && g.limit() == 2 && g.ladderUp() == 4);
+  // Falling over trip under backstop (98.0 -> 97.5) -> holds: no lift at/over the trip.
+  CHECK(!g.thermal(reading(980), 40) && g.limit() == 0 && g.ladderUp() == 2);
+  CHECK(!g.thermal(reading(975), 45) && g.limit() == 0 && g.ladderUp() == 2);
+  // Falling in the band under the trip -> steps up.
+  CHECK(g.thermal(reading(945), 47) && g.limit() == 1 && g.ladderUp() == 3);
   // Falling under release -> clears to top.
   CHECK(g.thermal(reading(860), 50) && g.limit() == kTop && !g.ladderTripped() && g.ladderClears() == 2);
 
@@ -395,8 +405,10 @@ static int32_t noise1(uint32_t &state)
   CHECK(g.thermal(reading(1000), 605) && g.limit() == 11 && g.ladderDown() == 4);
   CHECK(g.thermal(reading(1010), 610) && g.limit() == 10 && g.ladderDown() == 5);
   CHECK(g.thermal(reading(1005), 615) && g.limit() == 9 && g.ladderDown() == 6);  // falling >= +5 C still steps down
-  // Falling to 99.9 C (< backstop) now steps up toward top-1.
-  CHECK(g.thermal(reading(999), 620) && g.limit() == 10 && g.ladderUp() == 1);
+  // Falling to 99.9 C (< backstop): holds (no lift at/over the trip); the first fall under the trip lifts.
+  CHECK(!g.thermal(reading(999), 620) && g.limit() == 9 && g.ladderUp() == 0);
+  CHECK(!g.thermal(reading(960), 625) && g.limit() == 9 && g.ladderUp() == 0);
+  CHECK(g.thermal(reading(945), 630) && g.limit() == 10 && g.ladderUp() == 1);
 }
 
 // Both clusters share Governor: verify the Perf (c0) table follows the same step_wise rules.
@@ -417,10 +429,11 @@ static int32_t noise1(uint32_t &state)
   CHECK(g.thermal(reading(950), 5) && g.limit() == 14 && g.ladderTripped() && g.ladderDown() == 1);
   CHECK(g.thermal(reading(960), 10) && g.limit() == 13 && g.ladderDown() == 2);
   CHECK(!g.thermal(reading(960), 15) && g.limit() == 13);
-  CHECK(g.thermal(reading(955), 20) && g.limit() == 14 && g.ladderUp() == 1);
-  CHECK(!g.thermal(reading(950), 25) && g.limit() == 14);  // capped at top-1 at/over trip
-  CHECK(g.thermal(reading(940), 30) && g.limit() == 15 && g.ladderUp() == 2 && g.ladderTripped());
-  CHECK(!g.thermal(reading(865), 35) && g.limit() == 15 && !g.ladderTripped() && g.ladderClears() == 1);
+  CHECK(!g.thermal(reading(955), 20) && g.limit() == 13 && g.ladderUp() == 0);  // falling at/over the trip holds
+  CHECK(!g.thermal(reading(950), 25) && g.limit() == 13);
+  CHECK(g.thermal(reading(940), 30) && g.limit() == 14 && g.ladderUp() == 1 && g.ladderTripped());
+  CHECK(g.thermal(reading(930), 35) && g.limit() == 15 && g.ladderUp() == 2 && g.ladderTripped());
+  CHECK(!g.thermal(reading(865), 40) && g.limit() == 15 && !g.ladderTripped() && g.ladderClears() == 1);
 }
 
 
@@ -599,16 +612,173 @@ struct WeatherReplay {
                 s->meanMhz, s->holdBroken, s->badReleases, s->bandClears, s->retripsWithin1s);
   std::printf("stepwise 3h sustained windows 0-1 peak: old %d.%d C, new %d.%d C (trip 95.0 C)\n", old.sustainedPeak / 10,
               old.sustainedPeak % 10, now.sustainedPeak / 10, now.sustainedPeak % 10);
-  // (1) the old single series reproduces the trace's dither: as many lifts as drops, hundreds of reversals, ~99 C.
-  CHECK(old.dn >= 300 && old.up >= 300 && old.reversals >= 400 && old.peak >= 985 && old.sustainedPeak >= 985);
-  // Per zone: no lift while a zone at/over its trip is not falling; the sustained load held at the trip + one poll's rise
-  // (<= 96.0 C); the burst peaks (one level per 5 ms poll against a ~0.5 C/poll climb) and the time over the trip lower.
-  CHECK(now.holdBroken == 0 && old.holdBroken > 0 && now.overTripAtTop == 0 && old.overTripAtTop == 0);
-  CHECK(now.sustainedPeak <= 960 && now.peak <= 970 && now.peak + 20 <= old.peak);
-  CHECK(now.msOverTrip <= 0.8 * old.msOverTrip);
+  // (1) The trace's dither (335 down / 342 up at 98-99 C) came from the lift at/over the trip on a falling reading (before section
+  // 9 of ANALYSIS-cpufreq-heat-1220.md, this replay: single series 413 / 421, peak 99.4 C, sustained 99.4 C, hold broken 219
+  // times; per zone 361 / 371, 3620 ms over the trip). With no lift at/over the trip both series hold: no lift while a zone is
+  // at/over its trip, the sustained load at the trip + one poll's rise, the burst peaks under 97.5 C.
+  CHECK(old.holdBroken == 0 && now.holdBroken == 0 && now.overTripAtTop == 0 && old.overTripAtTop == 0);
+  CHECK(old.sustainedPeak <= 960 && old.peak <= 975 && old.dn < 330 && old.up < 330);
+  CHECK(now.sustainedPeak <= 960 && now.peak <= 970);
+  // Per zone against the single series: no more time over the trip (2435 vs 2895 ms; per zone before: 3620 ms).
+  CHECK(now.msOverTrip <= old.msOverTrip && now.msOverTrip <= 2600.0);
   // (3) releases only with every zone under its trip and every tripped zone under 87 C; no trip / release cycling (no re-trip
   // within 1 s of a release); no more releases than the old ladder.
   CHECK(now.badReleases == 0 && now.retripsWithin1s == 0 && now.clr <= old.clr);
+}
+
+// 3i. pad2 Step 84 heavy-load replay (pad2_heavy_s84.inc; ANALYSIS-cpufreq-heat-1220.md section 9). Measured on the tablet: the
+// prime cluster under 8 frame-paced processes (~15 of each 16.7 ms busy, 300 s) sat at 95-104 C (median 97.7 C, 93 % of the 200 ms
+// samples at/over 95 C, 65 % at/over 97 C) with the limit dithering over 2246-2841 MHz and ~58 ladder steps/s each way (17.6k down,
+// 17.6k up: every 10 ms poll a step). Mechanism: the hotspot answers a one-rung step within a poll (tens of ms, ~200 C/s at onset),
+// so each step down reads as "falling" at the next poll and the over-trip falling rule lifted it back: over the trip the ladder had
+// no net pull (down on rising = up on falling), only the +5 C backstop and the under-trip lift bias bounded it, and the level sat
+// wherever the dither left it between 95 and 100 C.
+// Plant per zone of c1 (4 cpu-1-* zones at their 95 C trips, through the Monitor and clusterThermal, the per-zone ladder bound,
+// the 10 ms hotspot poll): T = B(t) + F + offset + N. B open loop from the trace: each sample's hot_dC minus the fast part its
+// now_mhz explains, averaged over +-2.5 s (the 200 ms samples' swings are the dither, uncorrelated with the limit: r = 0.05). F
+// first order (tau) toward gain x 27.5 C x 0.9 x (f / 4320)^2.5, f = the request capped by the limit. N white, sd `white`. The
+// calibrated points (tau 5-10 ms, white 0.1 C, gain 1-2) reproduce the measurement with the pre-change ladder (old ladder replay,
+// the same file built against 9eb3c6421's Governor.h: median 98.1 C, >= 95 C 94-97 %, >= 97 C 80-92 %, 47-50 steps/s each way,
+// mean 2676-2715 MHz). The open-loop B does not credit a deeper throttle with less slow heat, so the hot side is favoured.
+struct HeavyStats {
+  unsigned dn = 0, up = 0, polls = 0, overTrip = 0, overTrip2 = 0;
+  int32_t peak = -100000, peakSettled = -100000, median = 0;
+  double meanMhz = 0;
+};
+struct HeavyReplay {
+  ZoneModel model;
+  ZoneReadings zones;
+  Governor g;
+  ClusterTrips trips = cpuJunctionTrips({}, 95, true, 0);
+  uint32_t rng = 0x5eed2084u;
+  double fast = 0, gain = 2.0, white = 0.1, tauS = 0.01;
+  unsigned pollMs = 10;
+  uint32_t hist[400] = {};   // poll counts by the hottest zone, 70.0 .. 109.9 C
+  static constexpr unsigned kLoadStartMs = 10200, kLoadEndMs = 310000, kSettledMs = 12200, kN = sizeof kHeavyS84 / sizeof kHeavyS84[0];
+
+  static bool loaded(uint32_t ms) { return ms >= kLoadStartMs && ms < kLoadEndMs; }
+  double rawBase(unsigned i) const
+  {
+    const HeavySample &w = kHeavyS84[i];
+    return double(w.hotDeci) / 10.0 - gain * fastTarget(loaded(w.ms) ? 0.9 : 0.1, uint32_t(w.nowMhz) * 1000u);
+  }
+  double baseAt(unsigned i) const   // +-12 samples (+-2.5 s), not across the load's start or end
+  {
+    const bool load = loaded(kHeavyS84[i].ms);
+    double sum = 0;
+    unsigned cnt = 0;
+    for (unsigned j = i >= 12 ? i - 12 : 0; j < kN && j <= i + 12; ++j)
+      if (loaded(kHeavyS84[j].ms) == load) {
+        sum += rawBase(j);
+        ++cnt;
+      }
+    return sum / double(cnt);
+  }
+  double gauss()   // Irwin-Hall, unit sd
+  {
+    double u = 0;
+    for (int k = 0; k < 12; ++k) {
+      rng = rng * 1664525u + 1013904223u;
+      u += double(rng >> 8) / 16777216.0;
+    }
+    return u - 6.0;
+  }
+  [[gnu::noinline]] HeavyStats run()
+  {
+    HeavyStats st;
+    initPrime(g);
+    g.bindZones(&zones);
+    const Controller &k = kMap[1];
+    const double alpha = 1.0 - std::exp(-double(pollMs) / 1000.0 / tauS);
+    uint64_t sumKhz = 0, ms = 0;
+    double b0 = baseAt(0);
+    for (unsigned i = 0; i + 1 < kN; ++i) {
+      const HeavySample &w = kHeavyS84[i], &nx = kHeavyS84[i + 1];
+      const unsigned polls = (nx.ms - w.ms) / pollMs;
+      const bool load = loaded(w.ms) || loaded(nx.ms);
+      const double b1 = baseAt(i + 1);
+      for (unsigned j = 0; j < polls; ++j, ms += pollMs) {
+        const double base = b0 + (b1 - b0) * double(j) / double(polls);
+        const uint32_t khz = kPrime[load ? g.limit() : (g.limit() < 8u ? g.limit() : 8u)];
+        fast += alpha * (gain * fastTarget(load ? 0.9 : 0.1, khz) - fast);
+        for (unsigned z = 0; z < 4; ++z) {
+          const int32_t d = int32_t(std::lround((base + fast + (load ? white * gauss() : 0.0)) * 10.0)) + kZoneOffsetDeci[z];
+          model.words[1][k.cpuFirst + z] = kStatusValid | uint32_t(d & 0xfff);
+        }
+        model.monitor.poll(model.io());
+        const ThermalInput in = clusterThermal(model.monitor, 1, trips, false, &zones);
+        const unsigned dn0 = g.ladderDown(), up0 = g.ladderUp();
+        g.thermal(in, ms);
+        if (!loaded(uint32_t(ms))) continue;
+        ++st.polls;
+        st.dn += g.ladderDown() - dn0;
+        st.up += g.ladderUp() - up0;
+        sumKhz += kPrime[g.limit()];
+        const int32_t h = in.hottestDeci;
+        if (h > st.peak) st.peak = h;
+        if (ms >= kSettledMs && h > st.peakSettled) st.peakSettled = h;
+        if (h >= kTrip) ++st.overTrip;
+        if (h >= kTrip + 20) ++st.overTrip2;
+        ++hist[h < 700 ? 0 : h > 1099 ? 399 : h - 700];
+      }
+      b0 = b1;
+    }
+    unsigned acc = 0;
+    for (unsigned bin = 0; bin < 400; ++bin) {
+      acc += hist[bin];
+      if (acc * 2 >= st.polls) {
+        st.median = int32_t(bin) + 700;
+        break;
+      }
+    }
+    st.meanMhz = double(sumKhz) / double(st.polls) / 1000.0;
+    return st;
+  }
+};
+
+[[gnu::noinline]] static HeavyStats runHeavyReplay(double tauS, double gain, double white)
+{
+  auto r = std::make_unique<HeavyReplay>();
+  r->tauS = tauS;
+  r->gain = gain;
+  r->white = white;
+  return r->run();
+}
+
+[[gnu::noinline]] static void testHeavyReplay()
+{
+  unsigned traceOver = 0, traceOver2 = 0, traceN = 0;
+  int32_t tracePeak = 0;
+  for (const HeavySample &w : kHeavyS84)
+    if (HeavyReplay::loaded(w.ms)) {
+      ++traceN;
+      traceOver += w.hotDeci >= kTrip;
+      traceOver2 += w.hotDeci >= kTrip + 20;
+      tracePeak = w.hotDeci > tracePeak ? w.hotDeci : tracePeak;
+    }
+  const double traceShare2 = double(traceOver2) / double(traceN);
+  std::printf("stepwise 3i trace (pad2 s84 heavy, c1, %u samples): >= 95 C %.0f %%, >= 97 C %.0f %%, peak %d.%d C\n", traceN,
+              100.0 * traceOver / traceN, 100.0 * traceShare2, tracePeak / 10, tracePeak % 10);
+  CHECK(traceN > 1400 && traceShare2 > 0.6 && tracePeak == 1038);
+  struct Point { double tau, gain, white; };
+  for (const Point pt : {Point{0.01, 2.0, 0.1}, Point{0.005, 1.0, 0.1}, Point{0.01, 1.0, 0.3}, Point{0.005, 2.0, 0.3}}) {
+    const HeavyStats s = runHeavyReplay(pt.tau, pt.gain, pt.white);
+    const double secs = double(s.polls) * 0.010, share2 = double(s.overTrip2) / double(s.polls);
+    std::printf("stepwise 3i heavy (tau %.0f ms, gain x%.0f, noise sd %.1f C): median %d.%d C, >= 95 C %.0f %%, >= 97 C %.1f %%, "
+                "peak %d.%d C (after the first 2 s %d.%d C), steps %.0f/s down %.0f/s up, mean %.0f MHz\n", pt.tau * 1000.0,
+                pt.gain, pt.white, s.median / 10, s.median % 10, 100.0 * s.overTrip / s.polls, 100.0 * share2, s.peak / 10,
+                s.peak % 10, s.peakSettled / 10, s.peakSettled % 10, double(s.dn) / secs, double(s.up) / secs, s.meanMhz);
+    // The trip holds: the median at the trip, time at/over trip + 2 C down >= 80 % (against the measured trace and the old
+    // ladder's replay, 80-92 %), the settled peak within trip + 5 C (the backstop) and the step rate below the measured ~58/s.
+    CHECK(s.median <= kTrip && s.median >= kTrip - 15);
+    CHECK(share2 <= 0.2 * traceShare2 && share2 <= 0.05);
+    CHECK(s.peakSettled < kTrip + 50);
+    CHECK(double(s.dn) / secs < 45.0 && double(s.up) / secs < 45.0);
+    CHECK(s.meanMhz >= 1900.0);
+  }
+  // The calibrated point's settled peak within trip + 3 C (the coordinator's target), the onset spike aside.
+  const HeavyStats cal = runHeavyReplay(0.01, 2.0, 0.1);
+  CHECK(cal.peakSettled <= kTrip + 30);
 }
 
 int main()
@@ -622,6 +792,7 @@ int main()
   testStableOverTrip();
   testPerfClusterTable();
   testWeatherReplay();
+  testHeavyReplay();
   std::printf("stepwise_host: %u of %u checks passed\n", checks - failures, checks);
   return failures ? 1 : 0;
 }

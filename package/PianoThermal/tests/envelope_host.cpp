@@ -419,7 +419,7 @@ static CycleResult runCoolRecoveryCycle(const ClusterTrips &trips)
   };
   CHECK(tick == 20);
   CHECK(sample(1000, 0) == 14 && sample(1001, 1) == 13 && sample(1001, 2) == 13);   // first, rising, stable hold
-  CHECK(sample(1000, 3) == 14 && governor->ladderTripped());                         // falling at trip -> up to top-1
+  CHECK(sample(1000, 3) == 13 && governor->ladderTripped());                         // falling at trip -> hold (no lift)
   CHECK(sample(880, 4) == 15 && !governor->ladderTripped());                         // falling under 97 C release -> clear
   CHECK(sample(1000, 5) == 14 && sample(1002, 6) == 13);
   CHECK(sample(990, 7) == 14 && sample(995, 8) == 14 && governor->ladderTripped());  // falling in band +1, rising in band holds

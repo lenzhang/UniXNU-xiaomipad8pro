@@ -786,11 +786,14 @@ static double clusterWatts(unsigned c, uint32_t khz, Load load)
               ladder.meanMhz[1], ladder.minMhz[1], ladder.lowMs, ladder.peak);
   std::printf("loop Prime mean %u min %u MHz, Perf mean %u MHz, peak %.1f C, %u clamp polls, %u polls at >= 115.0 C\n",
               loop.meanMhz[1], loop.minMhz[1], loop.meanMhz[0], loop.peak, clampPolls[0], cutPolls[0]);
-  CHECK(ladder.meanMhz[1] >= 3072 && ladder.lowMs < 2000);
+  // The ladder holds its 95 C trip (no lift at/over the trip, ANALYSIS-cpufreq-heat-1220.md section 9): before, it sat over
+  // the trip (Prime mean 96.5 C, 93 % of the load at/over 97 C) at 3304 MHz; now 94.1 C / 23 % at 2594 MHz, the lagged sensor
+  // letting the rising polls step it past the level that holds (18 s of 48 at <= 1689.6 MHz). The loop keeps its throughput.
+  CHECK(ladder.meanMhz[1] >= 2400 && ladder.lowMs < 25000);
   CHECK(ladder.peak * 10.0 < kDefault.clampEnter);
   CHECK(loop.minMhz[1] >= 2649 && loop.lowMs == 0 && loop.floorTransitions == 0 && clampPolls[0] == 0);
   CHECK(loop.meanMhz[1] >= 3072 && loop.meanMhz[1] <= 3513);
-  CHECK(loop.meanMhz[1] + 100 >= ladder.meanMhz[1] && ladder.meanMhz[1] + 100 >= loop.meanMhz[1]);
+  CHECK(loop.meanMhz[1] + 100 >= ladder.meanMhz[1]);
   CHECK(loop.peak * 10.0 < kDefault.clampEnter);   // the all-core ramp settles under the clamp entry: never the clamp OPP
   CHECK(cutPolls[0] == 0);
   // the same loop at a 10 / 100 ms poll: the same convergence (time constants on elapsed ms, not poll counts). A 100 ms poll

@@ -226,10 +226,9 @@ struct Bench {
   }
   for (int32_t t = 1049; t >= kReleaseDeci; --t) {
     const auto r = b.step(t);
-    // >= trip + 5 C (1000 dC): backstop holds at 0; falling 999..950 rises up to top-1; falling in band rises to top, tripped stays set.
-    const unsigned limit = t >= kHotDeci + 50 ? 0u
-                         : t >= kHotDeci ? std::min(kTopLevel - 1, unsigned(kHotDeci + 49 - t) + 1u)
-                                         : kTopLevel;
+    // >= trip + 5 C (1000 dC): backstop holds at 0; falling 999..950 holds 0 (no lift at/over the trip); falling in the band
+    // rises one level per poll to top, tripped stays set.
+    const unsigned limit = t >= kHotDeci ? 0u : std::min(kTopLevel, unsigned(kHotDeci - t));
     CHECK(r.limits == Pair{limit, limit} && r.caps == Pair{kLevels[0][limit], kLevels[1][limit]});
     CHECK(b.cpu[0].ladderTripped() && b.cpu[1].ladderTripped());
     CHECK(r.protection.gpuLimited() == (t >= 1000));

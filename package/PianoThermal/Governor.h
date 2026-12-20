@@ -819,9 +819,12 @@ class Governor {
   // The step_wise ladder, one decision per zone and poll (Linux gov_step_wise.c get_target_state per thermal instance, from the
   // cooling device's present state cur = top - limit), the cluster's limit = the deepest zone target (thermal_cdev_update: the
   // max over the instances). Per zone, on its own trend (its reading against its previous one):
-  //   at/over its trip: first crossing, unknown trend, rising, or >= trip + 5 C (backstop) -> cur + 1; falling -> cur - 1 but at
-  //     least one level of throttle; stable -> cur (Linux keeps the zone's own target; holding cur keeps a zone that stays over
-  //     the trip from letting another zone's fall lift the limit);
+  //   at/over its trip: first crossing, unknown trend, rising, or >= trip + 5 C (backstop) -> cur + 1; stable or falling -> cur
+  //     (Linux keeps the zone's own target when stable and lifts one level when dropping; holding cur keeps a zone that stays
+  //     over the trip from letting another zone's fall lift the limit, and no lift at/over the trip at all: the hotspot answers
+  //     a one-level step within a 10 ms poll, so the lift on the reading its own step made fall turned every poll into a step
+  //     and left the level ungoverned between the trip and the backstop, pad2 Step 84 heavy load 97.7 C median, 17.6k steps
+  //     each way in 300 s; ANALYSIS-cpufreq-heat-1220.md section 9);
   //   tripped under its trip: under its release point and falling -> no target (cleared); in the band and falling -> cur - 1;
   //     else keep its target; not tripped under its trip: no target.
   // All zones decide from the same cur (one TSENS sweep), so the limit moves at most one level down per poll; a zone at/over the
@@ -848,7 +851,6 @@ class Governor {
     }
     const int cur = int(top) - int(limit_);
     const int up = cur + 1 < int(top) ? cur + 1 : int(top);
-    const int keepOne = top ? 1 : 0;
     int deepest = kNoTarget;
     for (unsigned z = 0; z < zones; ++z) {
       int32_t deci, hot, release;
@@ -860,8 +862,7 @@ class Governor {
       int target = zoneTarget_[z];
       if (deci >= hot) {
         if (deci - hot >= kLadderBackstopDeci || target == kNoTarget || !hasPrev || rising) target = up;
-        else if (falling) target = cur - 1 > keepOne ? cur - 1 : keepOne;
-        else target = cur;   // stable at/over the trip: hold the cluster's throttle (the single-series ladder's hold)
+        else target = cur;   // stable or falling at/over the trip: hold the cluster's throttle, never lift over the trip
       } else if (target != kNoTarget && falling) {
         target = deci < release ? kNoTarget : (cur > 0 ? cur - 1 : 0);
       }
