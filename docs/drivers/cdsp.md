@@ -164,6 +164,30 @@ foreground-mask 12.5 / - / 19.9; text-accurate 137.3 / 99.3 / 131.4; text-fast 2
 classify 24.7 / 76.3 / 23.6; person-balanced 17.0 / 100.2 / 48.0; person-accurate 41.3 / 719.6 /
 41.7. The pad run is the measurement: the same lines, with no `ane` in any devices list.
 
+### D1 mps-device: the MPS gates on the installed device (REA 2026-12-16)
+
+`npu-coreml-probe --mps-device` inspects the system Metal device. It prints one
+`mps <key> = <value>` line each for: the class name, `MPSSupportsMTLDevice`, `supportsFamily:` for
+1001..1011 / 3001..3003 / 5001, `gpuCoreCount` (responds + value), the three memory limits, `name`,
+`isLowPower`, and the 17 private `supports*` SPIs (responds + value each - guarded by
+`respondsToSelector:` and called via `objc_msgSend` only when the device answers, so a missing selector
+never crashes). It then prints nil / non-nil for `MPSMatrixMultiplication` (4x4, alpha 1 / beta 0) and
+`MPSCNNConvolution` (a tiny 1x1 descriptor through `initWithDevice:weights:` - the path Espresso takes).
+
+Failure reporting: the probe does **not** force `MTL_DEBUG_LAYER` on. There is no public setter for the
+private `MTLReportFailureTypeEnabled` that gates MPS's nil-return diagnostics, and the only public lever
+(`MTL_DEBUG_LAYER=1`, the Metal API validation layer) wraps the device - class becomes `MTLDebugDevice`
+and private selectors like `gpuCoreCount` are hidden - which would distort the very gate readings this
+mode takes. The probe reports the ambient `MTL_DEBUG_LAYER` state and the private symbol's visibility;
+the caller opts in with `MTL_DEBUG_LAYER=1` when they want the nil reason printed at the cost of a
+wrapped device.
+
+Host control (Apple M5 Pro, 2026-12-16): `class = AGXG17SDevice`, `MPSSupportsMTLDevice = 1`,
+`gpuCoreCount = 20`, both kernels non-nil, all 17 `supports*` respond. Run the same probe on the pad
+to record its device and kernel-construction results:
+
+    npu-coreml-probe --mps-device
+
 ### PAS completes and ready times out
 
 The piano boot DT and the SM8750 Linux DTSI list CDSP SMP2P items `<94 432>`
