@@ -37,6 +37,8 @@ def fixture():
     hid = between(dwc, "if (!gRx2.used() && !gHidReleaseWanted)", "const uint32_t n = gRx2.get")
     net = between("PianoDwc3/PianoUsbNet.cpp", "if (!gFromHost.used() && !gLinkChanged", "const bool changed =")
     torch = between("PianoTorch/PianoTorch.cpp", "if (!gStopping && !gReq.pending)", "const bool stopping = gStopping;")
+    nub = between("PianoUsbHost/PianoUsbHost.cpp", "if (!q.gate.enabled()) {", "IOSleep(1);", "void nubPoll(")
+    ram = between("NativeRamBlock/NativeRamBlock.cpp", "void idle() {", "void unlock()", "void NativeRamBlock::volatileRefillThread")
     bt_branch = between("PianoBluetooth/PianoBluetooth.cpp", "const IdleWait idle = idleWait(",
                         "\n  }\n}", "void PianoBluetooth::run()")
     return HEADER + "\nnamespace pianoirq {\n" + shared + "\n}\n" + f"""
@@ -150,6 +152,28 @@ struct Torch {{
     uint64_t deadlineMs() const {{ return nowMs() + 500; }}
 }} gTorch;
 void torchWait() {{ {torch} }}
+
+struct UsbNub {{
+    struct {{ bool enabled() const {{ return false; }} }} gate;
+    pianoirq::Waiter pollWake;
+}};
+void nubWait(UsbNub &q) {{
+    do {{
+        const auto seen = q.pollWake.now();
+        {nub}
+    }} while (false);
+}}
+struct RamDisk {{
+    struct {{ bool wantsRefill() const {{ return false; }} }} pool;
+    void *gate = nullptr;
+    void volatileReserveShown() {{}}
+    void volatileStatus() {{}}
+}};
+struct RamRefill {{
+    RamDisk *self;
+    bool stopping() {{ return false; }}
+    {ram}
+}};
 
 using namespace pianobt;
 struct Bt {{
@@ -374,6 +398,14 @@ int main() {
     torchWait();
     assert(fakeClock.timeouts == 1 && fakeClock.now == 501);
     ++tests;
+
+    UsbNub nub;
+    minute("USB host polled IRQ disabled", 1, [&] { nubWait(nub); });
+    event("USB host enable interrupt", [&] { nubWait(nub); }, [&] { nub.pollWake.kick(); });
+    RamDisk disk;
+    RamRefill refill{&disk};
+    minute("RAM disk refill reserve satisfied", 10000, [&] { refill.idle(); });
+    event("RAM disk writer needs refill", [&] { refill.idle(); }, [] { thread_wakeup(0); });
 
     Bt bt;
     minute("Bluetooth attached and IRQ proved", 10, [&] { bt.wait(bt.wake.now(), true, false); });

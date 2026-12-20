@@ -193,7 +193,7 @@ template <class Env> bool volatileRefillOnce(VolatilePool &p, Env &env)
 
 // The refill thread's loop, entered and left with the caller's lock held. Env:
 //   bool stopping();                the disk is going away
-//   void idle();                    sleep, the lock released, until woken or the status interval passes
+//   void idle();                    sleep, the lock released, until demand changes or stop
 //   void unlock(); void lock();
 //   uint32_t kinds();               how many allocators to try, in order
 //   uint8_t *allocChunk(uint32_t pages, uint32_t kind);   pages * 4096 bytes, may wait for memory (without the lock), null on failure

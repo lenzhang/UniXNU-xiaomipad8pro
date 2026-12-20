@@ -1078,6 +1078,7 @@ struct NubIrq {
   void *refCon;
   PianoUsbHostNub *nub;
   pianousbhost::NubIrqGate gate;   // enabled / inFlight / quiescing
+  pianoirq::Waiter pollWake;
   volatile bool polled, pollThread;
   pianoirq::SpiLine line;
   pianoirq::StormGuard storm;
@@ -1164,6 +1165,11 @@ void nubPoll(void *, wait_result_t)
   thread_set_thread_name(current_thread(), "piano-usbhost-poll");
   NubIrq &q = gNubIrq;
   for (;;) {
+    const uint32_t seen = q.pollWake.now();
+    if (!q.gate.enabled()) {
+      q.pollWake.wait(seen);
+      continue;
+    }
     IOSleep(1);
     if (!q.gate.enabled()) continue;
     const boolean_t was = ml_set_interrupts_enabled(FALSE);
@@ -1244,6 +1250,7 @@ IOReturn PianoUsbHostNub::enableInterrupt(int source)
   if (source != 0) return kIOReturnNoInterrupt;
   pianoirq::bump(q.enables);
   if (!__atomic_load_n(&q.action, __ATOMIC_ACQUIRE) || !q.gate.enable(lineUnmask)) return kIOReturnNotReady;
+  if (q.polled) q.pollWake.kick();
   return kIOReturnSuccess;
 }
 

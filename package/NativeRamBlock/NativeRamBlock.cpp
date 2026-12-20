@@ -1994,7 +1994,7 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
     }
     actual=refused?0:volatileDiskIO(big,vol,write,block*512,bytes,vops,vops,noMemory);
     if(noMemory){refused=kIOReturnIOError;++pool.refusedNoMemory;}   // a page missing after the admit (a bug): an I/O error as well
-    if(refused)IOLockWakeup(gate,&pool,false);   // the status line says it within a second
+    if (refused || (write && pool.wantsRefill())) IOLockWakeup(gate, &pool, false);
     if(write)__atomic_fetch_add(&native_ram_block_writes,1,__ATOMIC_RELAXED);
     else __atomic_fetch_add(&native_ram_block_reads,1,__ATOMIC_RELAXED);
     native_ram_block_volatile_bytes=vol.resident;
@@ -2134,9 +2134,9 @@ void NativeRamBlock::volatileRefillThread(void *argument, wait_result_t)
     bool stopping() { return self->refillStop; }
     void idle() {
       self->volatileReserveShown();
-      AbsoluteTime deadline;
-      clock_interval_to_deadline(10, kSecondScale, &deadline);
-      IOLockSleepDeadline(self->gate, &self->pool, deadline, THREAD_UNINT);
+      // Reserve reporting drops the gate. Recheck before sleeping so a
+      // writer or stop that ran during the report cannot lose its wake.
+      if (!stopping() && !self->pool.wantsRefill()) IOLockSleep(self->gate, &self->pool, THREAD_UNINT);
       self->volatileStatus();
     }
     void unlock() { IOLockUnlock(self->gate); }
