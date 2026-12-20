@@ -154,11 +154,12 @@ class ActivityCadence {
     if (domain0 < 0 || domain1 < 0 || domain0 >= 350 || domain1 >= 350) lastBusyNs_ = now;
   }
   void reset() { lastBusyNs_ = 0; }
-  // High Power's 20 ms rest check exists to find a burst nothing signalled. With the scheduler's event-driven requests on
-  // (schedutil, both clusters) the context-switch callbacks set the clock on such a burst themselves, so the worker rests at the
-  // ordinary period there too (pad2 installed 83, 2026-12-20: 47 of the worker's ~60 load samples/s at a settled idle desktop
-  // were this 20 ms check; input, launches and unknown samples: none). PerfMax and the polled governor keep the 20 ms check.
-  static bool restProbe(bool responsive, bool eventDriven) { return responsive && !eventDriven; }
+  // High Power's 20 ms rest check finds a burst nothing signalled, also with the scheduler's event-driven requests on: those do
+  // not raise the clock for a new busy thread before its utilisation builds. Measured on pad2 (K1 RAM proof 2026-12-21, a 1.2 s
+  // busy child after 3 s idle, 5 trials): with the check dropped under event-driven requests the first rung came 43-47 ms after
+  // the step in 4 of 5 trials (control 7-17 ms) and the top rung 120-132 ms (control 31-38 ms), for 53.6 -> 14.1 load samples/s
+  // and 254 -> 212 kernel idle wakeups/s at a settled idle desktop. The check stays: responsiveness first.
+  static bool restProbe(bool responsive, bool eventDriven) { (void)eventDriven; return responsive; }
   uint32_t period(uint64_t now, uint32_t activeMs, uint64_t inputNs, uint32_t inputMs,
                   uint64_t launchNs, uint32_t launchMs, bool responsive = false) const
   {

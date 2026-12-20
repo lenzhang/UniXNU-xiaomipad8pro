@@ -2867,7 +2867,7 @@ void PianoThermal::cpuAndroidSuspend()
 // once (fixed), the level; report mode asks LEVEL_GET at the log cadence only (slow).
 uint32_t PianoThermal::loadPeriodMs(uint64_t now, uint32_t base, bool responsive) const
 {
-  // the 20 ms rest check only without event-driven requests on both clusters (ActivityCadence::restProbe; poll thread only)
+  // High Power keeps the 20 ms rest check, also with event-driven requests (ActivityCadence::restProbe; poll thread only)
   return loadCadence_.period(now, base, __atomic_load_n(&gInputNs, __ATOMIC_ACQUIRE), gArgs.inputMs,
                             __atomic_load_n(&gLaunchNs, __ATOMIC_ACQUIRE), gArgs.launchMs,
                             ActivityCadence::restProbe(responsive, eventControl_[0] && eventControl_[1]));

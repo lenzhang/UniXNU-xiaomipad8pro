@@ -506,16 +506,19 @@ struct Result {
 [[gnu::noinline]] static void testIdleWakes()
 {
   constexpr uint64_t ms = 1000000ull;
-  // the holding condition: High Power's 20 ms rest check only without event-driven requests on both clusters
-  CHECK(ActivityCadence::restProbe(true, false) && !ActivityCadence::restProbe(true, true) && !ActivityCadence::restProbe(false, false));
+  // the holding condition: High Power's 20 ms rest check, also with event-driven requests (the K1 RAM proof: dropping it there
+  // delayed a load step's first rung by ~35 ms); Balanced/Low Power rest at the ordinary period
+  CHECK(ActivityCadence::restProbe(true, false) && ActivityCadence::restProbe(true, true) && !ActivityCadence::restProbe(false, false) &&
+        !ActivityCadence::restProbe(false, true));
   ActivityCadence cadence;
   CHECK(cadence.period(5000 * ms, 5, 0, 0, 0, 0, ActivityCadence::restProbe(true, false)) == 20);    // before: polled, or PerfMax
-  CHECK(cadence.period(5000 * ms, 5, 0, 0, 0, 0, ActivityCadence::restProbe(true, true)) == 100);    // High Power, event-driven
+  CHECK(cadence.period(5000 * ms, 5, 0, 0, 0, 0, ActivityCadence::restProbe(true, true)) == 20);     // High Power, event-driven too
+  CHECK(cadence.period(5000 * ms, 5, 0, 0, 0, 0, ActivityCadence::restProbe(false, true)) == 100);   // Balanced: ordinary rest
   CHECK(cadence.period(5000 * ms, 5, 4900 * ms, 200, 0, 0, ActivityCadence::restProbe(true, true)) == 5);   // input still 5 ms
   CHECK(cadence.period(5000 * ms, 5, 0, 0, 4500 * ms, 600, ActivityCadence::restProbe(true, true)) == 5);   // a launch too
   cadence.observe(4900 * ms, 400, 0);
   CHECK(cadence.period(5000 * ms, 5, 0, 0, 0, 0, ActivityCadence::restProbe(true, true)) == 5);   // recent busy: 5 ms
-  CHECK(cadence.period(5100 * ms, 5, 0, 0, 0, 0, ActivityCadence::restProbe(true, true)) == 100);
+  CHECK(cadence.period(5100 * ms, 5, 0, 0, 0, 0, ActivityCadence::restProbe(true, true)) == 20);
   cadence.observe(5100 * ms, -1, 0);
   CHECK(cadence.period(5101 * ms, 5, 0, 0, 0, 0, ActivityCadence::restProbe(true, true)) == 5);   // an unknown sample: 5 ms
   // the helpers: active periods and dense sweeps untouched
