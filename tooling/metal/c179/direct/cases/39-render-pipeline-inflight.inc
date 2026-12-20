@@ -145,6 +145,8 @@ static void dm39(id<MTLDevice> device, char** argv)
                 "dm39 ready shared-event wait command buffer failed");
     }
     const auto afterReady = readStats();
+    printf("dm-39: satisfied event: passes=%u jobs=%u\n",
+           afterReady.renders - beforeReady.renders, afterReady.renderJobs - beforeReady.renderJobs);
     require(afterReady.renders - beforeReady.renders == 6 && afterReady.retired - beforeReady.retired == 6 &&
             afterReady.renderJobs - beforeReady.renderJobs == 1,
             "dm39 a satisfied event wait leaves all six render passes in one job");
