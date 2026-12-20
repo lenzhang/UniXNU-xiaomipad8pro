@@ -154,9 +154,10 @@ when polled. The 20 ms open tier bounds host-to-device latency on that path. Wit
 Step 84, the handler masks GEVNTSIZ when events are pending and kicks the thread. The gadget drains and acknowledges the events,
 then the thread unmasks before waiting. The IRQ periods are 10/250/200/1000 ms. A storm or three missed interrupts in a row
 return the controller to polling. Console commands, `/dev/pianousb`, HID and NCM queues kick the thread as they have work.
-With a live console session, k27 0171 batches new pstore or msgbuf writes on a 16 ms timer and kicks the same wait word. The
-log cursor may take a 1 ms follow-up to settle an idle tail. The k27 reference kernel without that producer uses the 20 ms
-open tier for log polling. The HID thread sleeps 60 s instead of 100 ms when nothing is held.
+With a live console session, k27 0171 batches new pstore or msgbuf writes and kicks the same wait word after 4 ms from idle,
+with at least 16 ms between sustained kicks. The log cursor may take a 1 ms follow-up to settle an idle tail. The k27 reference
+kernel without that producer uses the 20 ms open tier for log polling. The HID thread sleeps 60 s instead of 100 ms when nothing
+is held.
 
 **PianoInput** (default: adaptive, idle 40 ms). 10 ms polls while a key reads down, is held or is being debounced and 1 s after;
 40 ms otherwise. Host-tested at every phase: every press of 82 ms or more is reported and released, at most 82 ms late (a

@@ -99,6 +99,7 @@ static wait_result_t thread_block(decltype(nullptr))
 #define OS_ORDER_acq_rel __ATOMIC_ACQ_REL
 #define OS_ORDER_seq_cst __ATOMIC_SEQ_CST
 #define os_atomic_load(p, order) __atomic_load_n(p, OS_ORDER_##order)
+#define os_atomic_store(p, value, order) __atomic_store_n(p, value, OS_ORDER_##order)
 #define os_atomic_xchg(p, value, order) __atomic_exchange_n(p, value, OS_ORDER_##order)
 #define os_atomic_inc(p, order) __atomic_add_fetch(p, 1, OS_ORDER_##order)
 #define os_atomic_thread_fence(order) __atomic_thread_fence(OS_ORDER_##order)
@@ -136,6 +137,7 @@ static void reset(bool msgbuf = false)
 {
   piano_usb_log_source = PIANO_USB_LOG_OFF;
   piano_usb_log_pending = piano_usb_wake_generation = 0;
+  piano_usb_log_next_signal = 0;
   piano_usb_log_startup();
   nowUs = 10000;
   timerAt = waitAt = timers = signals = 0;
@@ -178,7 +180,7 @@ static void idlePublication(bool msgbuf)
   publish('a');
   waitForLog(seen);
   drainAfterSettle();
-  assert(sent == "a" && nowUs - loggedAt <= 20000);
+  assert(sent == "a" && nowUs - loggedAt <= 16000);
 }
 
 static void sleepRace(int stage)
@@ -200,22 +202,26 @@ static void storm()
 {
   reset();
   assert(!logPump().moved);
+  const uint32_t initial = generation(&piano_usb_wake_generation);
+  publish('x');
+  waitForLog(initial);
   const uint64_t start = nowUs;
+  drainAfterSettle();
   for (unsigned batch = 0; batch < 64; ++batch) {
     const uint32_t seen = generation(&piano_usb_wake_generation);
     const uint64_t firstWrite = nowUs;
     publish('x');
     const uint64_t firstDeadline = timerAt;
     for (unsigned byte = 1; byte < 256; ++byte) {
-      advanceTo(firstWrite + byte * 60);
+      advanceTo(firstWrite + byte * 50);
       publish('x');
     }
-    assert(timers == batch + 1 && timerAt == firstDeadline);
+    assert(timers == batch + 2 && timerAt == firstDeadline);
     waitForLog(seen);
     drainAfterSettle();
   }
-  assert(signals == 64 && nowUs - start >= signals * 16000);
-  assert(sent.size() == 64 * 256 && sent.find_first_not_of('x') == std::string::npos);
+  assert(signals == 65 && nowUs - start >= (signals - 1) * 16000);
+  assert(sent.size() == 1 + 64 * 256 && sent.find_first_not_of('x') == std::string::npos);
 }
 
 static void streamingTailWait()
