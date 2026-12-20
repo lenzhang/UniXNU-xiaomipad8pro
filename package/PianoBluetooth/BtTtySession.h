@@ -76,12 +76,11 @@ static inline int bt_tty_session_attach(BtTtySession *s, uint64_t now_ms)
 
 static inline bool bt_tty_session_close(BtTtySession *s)
 {
-    /* A file held by PM can disappear during sleep or wake. PM still owns
-     * that transition, so the close leaves the requested radio state alone. */
-    const bool stop = s->attached && !s->held && s->power == kBtTtyRunning;
+    /* The final close requests Off even while PM holds the attached file. */
+    const bool stop = s->attached && s->power != kBtTtyShuttingDown;
     if (stop) {
         s->user_off = s->closing = true;
-        s->boot = -1;
+        if (s->power == kBtTtyRunning) s->boot = -1;
     }
     ++s->generation;
     s->open = s->attached = s->held = false;
