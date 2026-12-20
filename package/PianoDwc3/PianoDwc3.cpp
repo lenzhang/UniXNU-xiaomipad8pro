@@ -2612,7 +2612,7 @@ void handoffPark()
       handoffSet(kHoFailed);
       continue;
     }
-    gWake.wait(seen, 60000);   // a kick (the ask) ends it
+    gWake.wait(seen);   // the reclaim request kicks this generation
   }
 }
 
@@ -3019,10 +3019,14 @@ void hidThread(void *, wait_result_t)
     if (!gRx2.used() && !gHidReleaseWanted) {
       // 100 ms only while something is held (the auto-release); commands and a closed port wake the thread themselves, so
       // otherwise it sleeps (it used to wake 10 times a second for nothing; docs/power-irq.md).
-      const uint32_t waitMs = keys || consumer || buttons ? 100 : gHid.commands != reportedCommands ? 1000 : 60000;
-      uint64_t deadline = 0;
-      clock_interval_to_deadline(waitMs, kMillisecondScale, &deadline);
-      IOLockSleepDeadline(gLock, &gRx2, deadline, THREAD_UNINT);
+      const uint32_t waitMs = keys || consumer || buttons ? 100 : gHid.commands != reportedCommands ? 1000 : 0;
+      if (waitMs) {
+        uint64_t deadline = 0;
+        clock_interval_to_deadline(waitMs, kMillisecondScale, &deadline);
+        IOLockSleepDeadline(gLock, &gRx2, deadline, THREAD_UNINT);
+      } else {
+        IOLockSleep(gLock, &gRx2, THREAD_UNINT);
+      }
     }
     const uint32_t n = gRx2.get(buf, sizeof buf);
     const uint64_t session = gHidSession;

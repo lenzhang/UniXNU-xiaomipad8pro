@@ -186,13 +186,14 @@ void cdspDoorbell(uint32_t bits, bool fromIrq) {
 
 void updateDoorbells();
 uint32_t waitEvents(uint32_t ms) {
-    updateDoorbells();
+    if (ms) updateDoorbells();
     const bool armed = __atomic_load_n(&gIrqArmed, __ATOMIC_ACQUIRE);
     uint32_t bits = __atomic_exchange_n(&gPending, 0, __ATOMIC_ACQ_REL);
     bool timedOut = false;
     if (!bits) {
         const bool quiet = cdspirq::quietWatchdog(armed, gIrqMiss, __atomic_load_n(&gBridgeRetrying, __ATOMIC_ACQUIRE));
-        assert_wait_timeout((event_t)&gPending, THREAD_UNINT, cdspirq::sliceMs(ms, gPollEdge, quiet), kMillisecondScale);
+        if (ms) assert_wait_timeout((event_t)&gPending, THREAD_UNINT, cdspirq::sliceMs(ms, gPollEdge, quiet), kMillisecondScale);
+        else assert_wait((event_t)&gPending, THREAD_UNINT);
         if (__atomic_load_n(&gPending, __ATOMIC_ACQUIRE)) clear_wait(current_thread(), THREAD_AWAKENED);
         else timedOut = thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT;
         bits = __atomic_exchange_n(&gPending, 0, __ATOMIC_ACQ_REL);
@@ -1196,7 +1197,7 @@ void runCdsp() {
         // Parked: nothing runs until the power tree asks for kOn again (a stop asked while parked is answered at once).
         while (!__atomic_load_n(&gRestartRequested, __ATOMIC_ACQUIRE) &&
                !__atomic_load_n(&gServiceStopping, __ATOMIC_ACQUIRE)) {
-            waitEvents(1000);
+            waitEvents(0);
             if (__atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE)) {__atomic_store_n(&gStopRequested, 0u, __ATOMIC_RELEASE); powerAck();}
         }
     }

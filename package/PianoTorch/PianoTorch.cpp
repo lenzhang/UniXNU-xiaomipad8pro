@@ -903,13 +903,17 @@ void PianoTorch::serve()
   for (;;) {
     IOLockLock(gLock);
     if (!gStopping && !gReq.pending) {
-      uint64_t deadline = 0;
       const bool active = gTorch.operational() && (gTorch.lit() || gTorch.needsOff());
-      const uint64_t now = nowMs();
-      const uint64_t due = gTorch.deadlineMs();
-      const unsigned wait = gTorch.lit() && due < now + 1000 ? (due > now ? unsigned(due - now) : 1) : 1000;
-      clock_interval_to_deadline(active ? wait : 60000, kMillisecondScale, &deadline);
-      IOLockSleepDeadline(gLock, &gReq, deadline, THREAD_UNINT);
+      if (active) {
+        const uint64_t now = nowMs();
+        const uint64_t due = gTorch.deadlineMs();
+        const unsigned wait = gTorch.lit() && due < now + 1000 ? (due > now ? unsigned(due - now) : 1) : 1000;
+        uint64_t deadline = 0;
+        clock_interval_to_deadline(wait, kMillisecondScale, &deadline);
+        IOLockSleepDeadline(gLock, &gReq, deadline, THREAD_UNINT);
+      } else {
+        IOLockSleep(gLock, &gReq, THREAD_UNINT);
+      }
     }
     const bool stopping = gStopping;
     const bool work = gTorch.operational() && (gReq.pending || gTorch.lit() || gTorch.needsOff());

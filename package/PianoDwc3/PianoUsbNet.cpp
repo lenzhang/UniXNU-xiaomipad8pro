@@ -348,7 +348,9 @@ void netThread(void *arg, wait_result_t)
   for (;;) {
     IOLockLock(gNetLock);
     if (!gFromHost.used() && !gLinkChanged && !(gNet && gTxGate.needsService()) && !first) {
-      if (gLinkUp) {
+      if (gLinkUp && !named) {
+        // BSD name publication can lag link-up. RX, carrier and TX service
+        // wake the worker after publication.
         uint64_t deadline = 0;
         clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
         IOLockSleepDeadline(gNetLock, &gFromHost, deadline, THREAD_UNINT);

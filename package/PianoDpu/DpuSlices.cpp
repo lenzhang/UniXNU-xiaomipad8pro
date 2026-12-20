@@ -1880,7 +1880,7 @@ void serve()
   for (;;) {
     IOLockLock(gLock);
     while (gS.owner == SliceOwner::modeCaller) IOLockSleep(gLock, &gS, THREAD_UNINT);
-    uint64_t due = nextAlive;
+    uint64_t due = UINT64_MAX;
     const uint64_t now = nowMs();
     const refresh::Policy::Decision d0 = gS.policy.decide(now);
     const bool autoRefresh = gA.refresh == kRefreshAuto && !gRefreshBroken && !gAsleep && !gPanelUnsafe && !gDisplayOff;
@@ -1901,7 +1901,9 @@ void serve()
       }
     }
     if (!gS.wake && !idleNow && !(autoRefresh && d0.hz != gHz && now >= gRefreshRetryMs)) {
-      if (due > now) {
+      if (due == UINT64_MAX) {
+        IOLockSleep(gLock, &gS, THREAD_UNINT);
+      } else if (due > now) {
         uint64_t deadline = 0;
         clock_interval_to_deadline(uint32_t(due - now), kMillisecondScale, &deadline);
         IOLockSleepDeadline(gLock, &gS, deadline, THREAD_UNINT);

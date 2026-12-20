@@ -1695,7 +1695,8 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
       stage(-8, "B1b: off for the boot (copies); the revert lines above say why");
       return;
     }
-    gWatch.wait(seen, watching ? cfg.watchS * 1000 : 3600u * 1000);
+    if (watching) gWatch.wait(seen, cfg.watchS * 1000);
+    else gWatch.wait(seen);
   }
 }
 
