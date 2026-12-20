@@ -320,7 +320,14 @@ static void testIfpc()
     CHECK(gPower.enterSlumber(A830SlumberFull)==kIOReturnTimeout && gSinkCause==A830FaultSlumber);
 
     both.slumber=A830SlumberCxKeep;both.idleMs=80;
-    boot(both);
+    A830PowerOps ops=gPowerOps;
+    ops.drainGpuIrq=[](void *) {
+        CHECK(gOps.oobDepth==1 && gOps.count("irq:01:off")==1);
+        // A bottom half which was running during quiesce finishes and rearms the mask.
+        gHw.at(A830PowerWinGpu,G(A8XX_RBBM_INT_0_MASK))=A830_INT_MASK_FENCE_ONLY;
+        return gOps.hit("drainGpuIrq");
+    };
+    boot(both,true,ops);
     gHw.at(A830PowerWinGmu,M(A8XX_GMUCX_RPMH_POWER_STATE))=A830_GMU_RPMH_POWER_STATE_IFPC;
     gHw.at(A830PowerWinGmu,M(A8XX_GMUCX_GFX_PWR_CLK_STATUS))=A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF;
     const uint64_t quiet=gEnv.now;
@@ -329,6 +336,7 @@ static void testIfpc()
     CHECK(gPower.phase()==A830PowerActive && gOps.calls.empty());
     gEnv.now=quiet+80000000;gPower.tick(gEnv.now);
     CHECK(gPower.phase()==A830PowerSlumber && gOps.oobDepth==0);
+    CHECK(gHw.at(A830PowerWinGpu,G(A8XX_RBBM_INT_0_MASK))==0 && gOps.count("drainGpuIrq")==1);
     CHECK(gPower.acquire()==kIOReturnSuccess && gPower.gmuEpoch()==2 && gOps.lastArgs.ifpc);
     CHECK(gOps.count("smmuRestore")==0 && gOps.count("cxPowerOff")==0);
     CHECK(gOps.oobDepth==0 && gOps.index("oobClear",gOps.index("gmuStart"))>gOps.index("irq:3f:on"));

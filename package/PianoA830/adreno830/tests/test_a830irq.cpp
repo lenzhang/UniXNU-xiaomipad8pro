@@ -13,6 +13,7 @@
 #include "Adreno830Status.h"
 #include <algorithm>
 #include <cstring>
+#include <functional>
 
 namespace {
 constexpr uint32_t kGpuIntid=A830_IRQ_GPU,kCxIntid=A830_IRQ_CX_HOST;
@@ -24,6 +25,7 @@ struct Sink {
     uint32_t last_completed=0,error_bits=0;
     A830FaultReport report{};
     unsigned locks=0,unlocks=0;
+    std::function<void()> onLock;
 };
 Sink sink;
 
@@ -31,7 +33,11 @@ A830IrqHooks hooks()
 {
     A830IrqHooks h{};
     h.cookie=&sink;
-    h.lockMmio=[](void *c) {++static_cast<Sink *>(c)->locks;};
+    h.lockMmio=[](void *c) {
+        auto &s=*static_cast<Sink *>(c);
+        ++s.locks;
+        if(s.onLock)s.onLock();
+    };
     h.unlockMmio=[](void *c) {++static_cast<Sink *>(c)->unlocks;};
     h.retire=[](void *c,uint32_t completed) {Sink *s=static_cast<Sink *>(c);++s->retires;s->last_completed=completed;};
     h.reportFault=[](void *c,const A830FaultReport *r) {Sink *s=static_cast<Sink *>(c);++s->lost;s->report=*r;};
@@ -477,6 +483,17 @@ void ifpcKeepalive()
         const auto &w=rig->gmu.writes;
         EXPECT(w.size()==2 && w[0].dword==keepalive && w[0].value==1 && w[1].dword==keepalive && w[1].value==0);
     }
+    /* An IRQ arriving during a worker's GX read must leave that reader's KEEPALIVE in force. */
+    sink.onLock=[&] {
+        EXPECT(rig->gmu.get(keepalive)==1);
+        rig->gpu.raise(A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS);
+        EXPECT(gGic.pulse(kGpuIntid) && rig->irq.fenceIrqs()==2);
+        EXPECT(rig->gmu.get(keepalive)==1);
+    };
+    uint32_t rptr=0,remaining=0;
+    uint64_t ib=0;
+    EXPECT(rig->irq.probe(&rptr,&ib,&remaining,nullptr) && rig->gmu.get(keepalive)==0);
+    sink.onLock=nullptr;
     /* the AHB fence never opens: no GX access, a GMU fault from thread context (KGSL gen8_irq_poll_fence) */
     rig->gmu.set(fence,1);
     rig->gpu.raise(A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS);

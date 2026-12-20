@@ -2084,6 +2084,7 @@ IOReturn bindGmu(Adreno830Device *d,Adreno830Failure *f)
     d->gmu_hooks={nullptr,hookResetQueues,hfiLock,hfiUnlock,hookDrainDebug,hookGmuFault,gxVote,&d->gx_voter};
     A830GmuConfig config={};
     A830GmuDefaultConfig(&config);
+    if(b->knobs.ifpc)config.ahb_fence_range=A830_AHB_FENCE_RANGE_LINUX;   /* Linux A8XX and KGSL Gen8 both start at 0x8c0. */
     config.diag=b->knobs.diag;config.hfi_irq=b->irq_hfi;config.gmu_irq=b->irq_gmu;
     const IOReturn r=d->gmu.bind(d->gmu_io,d->gmu_os,config,&d->gmu_blocks,&d->gmu_memory,&d->gmu_hooks);
     if(r!=kIOReturnSuccess)return refuse(f,A830S5StepBind,A830ReasonArgument,0,uint64_t(r),0,r);

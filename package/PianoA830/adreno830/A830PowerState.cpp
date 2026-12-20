@@ -390,10 +390,16 @@ IOReturn A830PowerState::enterLocked(uint8_t mode,uint64_t now)
     wr(A830PowerWinGpu,gpuReg(A8XX_RBBM_INT_0_MASK),0);
     io_.barrier(io_.context);
     if(ops_.irqEnable)ops_.irqEnable(ops_.context,A830PowerIrqGpu,false);
-    if(ops_.drainGpuIrq && (result=ops_.drainGpuIrq(ops_.context))!=kIOReturnSuccess) {
-        ops_.oobClear(ops_.context);
-        fail(A830SlumberStepGmuIrq,result,A830FaultSlumber);
-        return result;
+    if(ops_.drainGpuIrq) {
+        result=ops_.drainGpuIrq(ops_.context);
+        if(result!=kIOReturnSuccess) {
+            ops_.oobClear(ops_.context);
+            fail(A830SlumberStepGmuIrq,result,A830FaultSlumber);
+            return result;
+        }
+        /* A handler already in flight could have rearmed the device mask. Post the final mask while GX is still held. */
+        wr(A830PowerWinGpu,gpuReg(A8XX_RBBM_INT_0_MASK),0);
+        io_.barrier(io_.context);
     }
     ops_.oobClear(ops_.context);
     /* The annibale profile holds the OOB_GPU of the last bring-up while the GPU is up (secureResume leaves it set,
