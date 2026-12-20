@@ -22,6 +22,7 @@ with Night Shift routing and native panel sleep off. Display, EFI memory, batter
 | 5 | [gpu.md](gpu.md) | `PianoA830`: k27 native Adreno830 KMD, piano board glue and AGXAccelerator for the Metal plugin | M5: GPU-composited desktop | `Adreno830`, `Sm8750Platform` and `AdrenoMetal` |
 | 5a | [gpu-userspace.md](gpu-userspace.md) | `NativeAdrenoMetal.bundle`: the Metal plugin with Turnip on Adreno830 ABI v2 | M5: GPU userspace | VM-era plugin and Mesa pin (`tooling/metal/UPSTREAM`) |
 | 5b | [gpu-dvfs-thermal.md](gpu-dvfs-thermal.md) | Adreno 830 DVFS ladder, thermal guard and Energy Mode budget analysis | Fix-image HOLD; battery/AC and high-refresh thermal evidence pending | PianoA830, PianoThermal, PianoPolicy and pinned Ubuntu kernel |
+| 5c | [gpu-die-stock.md](gpu-die-stock.md) | Stock GPU die trips and the Step 84 guard | Host comparison | Xiaomi live DT, Android 6.6, Linux port and PianoA830 |
 | 6 | [wifi.md](wifi.md) | `PianoWifi`: WCN7860 over PCIe, firmware over MHI, QMI, scan, association and the data path | M5: networking | UniXNU-sheng `WifiProbe`, PaganiWifi and Ath12kWifi |
 | 7 | [audio.md](audio.md) | `PianoAudio`: four FS19xx amplifiers on TDM, digital microphones and AudioReach over GPR | Speaker and microphone devices | UniXNU-sheng GPR/AudioReach, PianoPower DSP and VM-era audio frontend |
 | 8 | [sensors.md](sensors.md) | `PianoSensors`: ambient light and accelerometer through the ADSP hub, including FastRPC and QMI | Automatic brightness and rotation | PaganiSensors and PianoPower DSP/router |

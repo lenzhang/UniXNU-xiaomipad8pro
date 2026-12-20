@@ -214,6 +214,8 @@ rounds (nominally one second). Two distinct fresh, advancing board rounds and a 
 arming. Before opening, the cap cannot exceed 342 MHz; missing health can require 160 MHz. Daily mode has no practical
 soak expiry, but retains the short heartbeat lease and sticky fault latch.
 
+The table and filtered-ladder results below describe the December 15 build. For the installed Step 84 raw die rules, see the [stock GPU die comparison](gpu-die-stock.md#line-by-line-comparison).
+
 | Fullopp die/XO condition | Action in the guard |
 | --- | --- |
 | Filtered GPU ≥ 95 °C, while running and healthy | Step down one GMU level per ≥ 500 ms, down to level 3. The filter takes one quarter of the difference to the reading, rounded toward it, at each eligible round. A late round does not catch up with multiple drops. |

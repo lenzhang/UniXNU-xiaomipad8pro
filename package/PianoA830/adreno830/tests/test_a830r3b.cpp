@@ -82,6 +82,52 @@ static piano_skin_temps skinOf(int32_t virtualMilli,int32_t xoMilli=40000) {
     k.valid=(1u<<PIANO_SKIN_COUNT)-1u;k.milli_c[PIANO_SKIN_XO]=xoMilli;k.virtual_milli_c=virtualMilli;k.virtual_valid=1;k.virtual_used=31;
     return k;
 }
+static void stockDieReplay() {
+    // Pad 1 Step 84 gpubench.txt, S1–S21 (raw_dC). Replay one update per
+    // row with zone 0 hottest and the other zones cool. The roughly 1 Hz
+    // capture does not contain individual zone histories or governor ticks.
+    struct Row { int16_t deci; uint8_t stockState, guardLevel; };
+    constexpr Row rows[] = {
+        {838,0,14},{872,0,14},{938,0,14},{942,0,14},{926,0,14},{934,0,14},{926,0,14},
+        {923,0,14},{911,0,14},{934,0,14},{957,1,13},{926,0,13},{969,1,12},{977,2,11},
+        {961,2,12},{950,2,13},{942,1,13},{969,2,12},{957,2,13},{953,2,13},{942,1,13},
+        // Extend the capture to observe both release rules.
+        {920,0,13},{900,0,13},{899,0,14},
+    };
+    A830R3bThermal guard;
+    guard.useAndroid();
+    guard.skinTable=3;
+    guard.top=guard.step=14;
+    const auto skin=skinOf(37300,55000);
+    const auto freshBoard=board();
+    Sm8750TsensSample gpu{};
+    gpu.valid=0xff;
+    for (auto &sensor:gpu.deci) sensor=700;
+
+    // One initialized instance with limits [0, 13] and no other active maps.
+    // Its effective KGSL state is zero when its target is removed.
+    uint8_t stockState=0;
+    int16_t previous=700;
+    uint64_t now=0;
+    unsigned fixedHoldAboveStock=0,step84AboveStock=0;
+    for (const auto &row:rows) {
+        if (row.deci>=950 && row.deci>previous && stockState<13) ++stockState;
+        if (row.deci<950 && row.deci<previous && stockState) --stockState;
+        CHECK(stockState==row.stockState);
+        previous=row.deci;
+
+        gpu.max_deci=gpu.deci[0]=row.deci;
+        now+=A830R3bThermal::Period;
+        guard.tick(now,gpu,freshBoard,true,true,&skin);
+        const uint8_t guardLevel=uint8_t(guard.published());
+        CHECK(guard.raw==row.deci && guard.healthy && guard.skinCap==14);
+        CHECK(guardLevel==row.guardLevel);
+        if (guardLevel>14-stockState) ++step84AboveStock;
+        if (guard.diePassive && stockState>1) ++fixedHoldAboveStock;
+    }
+    CHECK(fixedHoldAboveStock==6 && step84AboveStock==3);
+    CHECK(!guard.diePassive && uint8_t(guard.published())==14);
+}
 static void bootFull(uint8_t top=14,uint32_t mhz=1100) {
     A830RecoveryOps ops=gRecoveryOps;ops.qualificationLowVote=lowVote;ops.qualificationQuiesce=quiesce;
     ops.qualificationGxOff=[](void *) {return true;};
@@ -934,7 +980,7 @@ int A830_R3B_ENTRY() {
     auto slow=board(10);slow.period_ms=10000;
     tickB(450,100000000,slow);
     CHECK(qual.reason()==A830QualSensor && !power.qualificationBlocked());
-    pureBoundaries();topLevels();androidProfile();dockedProfile();envelopeProfile();bindNames();stepsAndBoard();failuresB();gpuhotRelease();gpuHotReleaseFast();gpuHotSensorRelease();residencyBudget();
+    pureBoundaries();topLevels();stockDieReplay();androidProfile();dockedProfile();envelopeProfile();bindNames();stepsAndBoard();failuresB();gpuhotRelease();gpuHotReleaseFast();gpuHotSensorRelease();residencyBudget();
 #ifdef ADRENO830_MACOS
     leaseAcrossSuspend();
     leaseAcrossSystemSleep();
