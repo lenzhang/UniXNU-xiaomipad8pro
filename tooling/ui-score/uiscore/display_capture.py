@@ -19,9 +19,9 @@ class DisplayCapture:
     def __init__(self, pad, out, hid):
         self.pad, self.out = pad, Path(out)
         self.device = hid or f"/dev/cu.usbmodemPIANO{unit_serial(pad)}5"
-        self.private = Path(os.environ.get("PIANO_PRIVATE_DIR", REPO / "private"))
+        self.private_dir = Path(os.environ.get("PIANO_PRIVATE_DIR", REPO / "private"))
         self.probe = Path(os.environ.get("PIANO_UIPROBE", REPO / "out/ui-score/uiprobe"))
-        self.secret = self.private / "login.secret"
+        self.secret = self.private_dir / "login.secret"
         self.out.mkdir(parents=True, exist_ok=True)
 
     def input(self):
@@ -90,7 +90,7 @@ class DisplayCapture:
         return self.mouse()
 
     def snapshot(self, label):
-        result = subprocess.run(["bash", str(self.private / "harness/snap/snap.sh"), self.pad,
+        result = subprocess.run(["bash", str(self.private_dir / "harness/snap/snap.sh"), self.pad,
                                  label, "--out", str(self.out), "--no-wake"], capture_output=True, timeout=180)
         print(f"snap {label} rc={result.returncode}", flush=True)
 
