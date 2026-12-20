@@ -285,9 +285,11 @@ inline void kick(volatile uint32_t *gen)   // any context, also primary interrup
   thread_wakeup_prim((event_t)(uintptr_t)gen, FALSE, THREAD_AWAKENED);
 }
 // True: woken (the generation is not `seen` any more); false: the timeout ended.
-inline bool waitFor(volatile uint32_t *gen, uint32_t seen, uint32_t ms, bool timed = true, bool coalesce = true)
+inline bool waitFor(volatile uint32_t *gen, uint32_t seen, uint32_t ms, bool timed = true, bool coalesce = true,
+                    const volatile uint32_t *control = nullptr, uint32_t controlSeen = 0)
 {
-  if (generation(gen) != seen) return true;
+  const auto changed = [&] { return generation(gen) != seen || (control && generation(control) != controlSeen); };
+  if (changed()) return true;
   const event_t event = (event_t)(uintptr_t)gen;
   if (!timed) {
     assert_wait(event, THREAD_UNINT);
@@ -297,12 +299,12 @@ inline bool waitFor(volatile uint32_t *gen, uint32_t seen, uint32_t ms, bool tim
                                     leeway ? TIMEOUT_URGENCY_SYS_NORMAL | TIMEOUT_URGENCY_LEEWAY : TIMEOUT_URGENCY_SYS_NORMAL, ms ? ms : 1,
                                     leeway, NSEC_PER_MSEC);
   }
-  if (generation(gen) != seen) {
+  if (changed()) {
     clear_wait(current_thread(), THREAD_AWAKENED);
     return true;
   }
   const wait_result_t r = thread_block(THREAD_CONTINUE_NULL);
-  return r == THREAD_AWAKENED || generation(gen) != seen;
+  return r == THREAD_AWAKENED || changed();
 }
 struct Waiter {
   volatile uint32_t gen;
@@ -529,6 +531,15 @@ struct Pin {
   }
   // True: the handler fired for this pin (or the line went away: live() then says which).
   bool wait(uint32_t seen, uint32_t ms) { return ok && waitFor(&s->gen[slot], seen, ms); }
+  // Control publishers kick their own generation before waking this event. Keep the pin's counter for hardware delivery.
+  bool wait(uint32_t seen, uint32_t ms, const Waiter &control, uint32_t controlSeen)
+  {
+    return ok && waitFor(&s->gen[slot], seen, ms, true, true, &control.gen, controlSeen);
+  }
+  void wakeWaiter()
+  {
+    if (ok) thread_wakeup_prim((event_t)(uintptr_t)&s->gen[slot], FALSE, THREAD_AWAKENED);
+  }
   // Latched, not enabled, as before, also without the interrupt path.
   void latchOnly(uintptr_t pageVa, Trigger t, bool preserveLatch = false)
   {

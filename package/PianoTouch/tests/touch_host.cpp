@@ -2529,7 +2529,7 @@ static void testIrqIdleEdge()
                 bool *fellBack) {
     const uint32_t idleMs = kIdleReadMs, periodMs = 1500;   // the quiet controller's announced frame
     uint64_t t = 0, lastRead = 0, edgeAt = 0, nextPass = 0, steadyLatency = 0;
-    bool latched = false, pending = false, live = irq;
+    bool latched = false, pending = false, live = irq, proven = false;
     uint32_t missRun = 0;
     *maxLatency = *wakes = *reads = 0;
     *fellBack = false;
@@ -2556,6 +2556,7 @@ static void testIrqIdleEdge()
         lastRead = t;
         if (irq && live) {
           missRun = deliver ? 0 : missRun + 1;   // delivered: the edge woke the wait; else it latched under a timeout
+          proven = deliver && *reads > 1;
           if (missRun >= 3) {
             live = false;   // fMiss's limit: the summary line is done for
             *fellBack = true;
@@ -2571,7 +2572,8 @@ static void testIrqIdleEdge()
       else {
         uint64_t nextEdge = (t / periodMs) * periodMs + phase % periodMs;   // the next announcement after t
         if (nextEdge <= t) nextEdge += periodMs;
-        next = deliver && nextEdge < t + idleMs ? nextEdge : t + idleMs;
+        const uint64_t deadline = t + idleIrqGuardMs(idleMs, false, proven, false);
+        next = deliver && nextEdge < deadline ? nextEdge : deadline;
       }
       nextPass = next;
       ++t;
@@ -2587,7 +2589,7 @@ static void testIrqIdleEdge()
     run(false, false, phase, 60000, &pollLat, &pollWakes, &pollReads, &fellBack);
     CHECK(pollLat > 0 && pollLat <= kIdleReadMs);   // the polled edge waits for the next latch look, at most one idle period
     CHECK(irqReads == pollReads && irqReads >= 38);   // the same frames are read either way (~39 a minute, desk-diag's pace)
-    CHECK(irqWakes <= pollWakes + 2 * irqReads);      // at rest 2 wakeups per idle read (AB-IRQ.md's expectation), never more
+    CHECK(irqWakes < pollWakes / 6);
   }
   {   // the line live but never delivering: three latched edges under timeouts put the latch look back
     uint64_t lat = 0, wakes = 0, reads = 0;
@@ -2595,6 +2597,13 @@ static void testIrqIdleEdge()
     run(true, false, 5, 300000, &lat, &wakes, &reads, &fellBack);
     CHECK(fellBack);
   }
+  // Settled minute with no frames. The first edge reaches the worker without waiting for the guard, even just after arming.
+  const uint32_t quiet = idleIrqGuardMs(kIdleReadMs, false, true, false);
+  CHECK(quiet == 1000 && 60000 / kIdleReadMs == 1200 && 60000 / quiet == 60);
+  CHECK(idleIrqGuardMs(kIdleReadMs, false, false, false) == kIdleReadMs);
+  CHECK(idleIrqGuardMs(kIdleReadMs, false, true, true) == kIdleReadMs);
+  CHECK(idleIrqGuardMs(kIdleReadMs, true, true, false) == 20);
+  std::printf("settled touch timer wakes/min: %u -> %u\n", 60000 / kIdleReadMs, 60000 / quiet);
 }
 
 int main(int argc, char **argv)

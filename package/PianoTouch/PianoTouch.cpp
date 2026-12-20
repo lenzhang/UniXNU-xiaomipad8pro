@@ -729,8 +729,9 @@ class PianoTouch : public IOService {
   int fDisplayState = -1;
   pianodisplay::Follow fDisplayFollow;
   pianopower::DarkPoller fMutedDark;
-  uint32_t fDisplayRefresh = 0, fDarkDisplayResume = 0;
+  uint32_t fDisplayRefresh = 0;
   void displayKick();
+  void wakeWorker();
   // transfer statistics
   uint32_t fXfers = 0, fXferErrors = 0;
   // serving statistics
@@ -748,6 +749,7 @@ class PianoTouch : public IOService {
   pianoirq::tlmm::Pin fPin = {};
   pianoirq::MissGuard fMiss = pianoirq::missGuard(3);
   bool fIrqLive = false, fEdgeByIrq = false, fPollNextEdge = false;
+  bool fIrqProven = false;
   uint32_t fIdleSleeps = 0, fIrqEdges = 0, fIrqReads = 0, fIrqBadReads = 0;
   uint32_t fDuplicatePeeks = 0, fStormDrains = 0, fBackoff16 = 0, fBackoff32 = 0, fWakePeeks = 0, fWakeFresh = 0;
   uint32_t fReDozes = 0, fReDozeAcks = 0, fReDozeErrors = 0;
@@ -1493,7 +1495,7 @@ void PianoTouch::latchIrq(bool restore)
   if (restore) {
     fIrqLive = fPin.live();
     fMiss.delivered();
-    fEdgeByIrq = fPollNextEdge = false;
+    fIrqProven = fEdgeByIrq = fPollNextEdge = false;
   }
 }
 
@@ -1505,6 +1507,7 @@ void PianoTouch::clearLatch()
     dsb();
   }
   fEdgePending = false;
+  fIrqProven = false;
 }
 
 void PianoTouch::armIrq()
@@ -1670,19 +1673,19 @@ IOReturn PianoTouch::callPlatformFunction(const OSSymbol *name, bool wait, void 
   if (name && name->isEqualTo(pianotouch::kFunctionPanel)) {
     if (p1) {
       fPanelPark.release();
-      fWake.kick();
+      wakeWorker();
       return kIOReturnSuccess;
     }
     if (!__atomic_load_n(&fServing, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
     fPanelPark.request();
-    fWake.kick();
+    wakeWorker();
     const uint64_t end = nowMs() + 600;
     do {
       if (fPanelPark.state() == PanelPark::held ||
           __atomic_load_n(&fParked, __ATOMIC_ACQUIRE)) return kIOReturnSuccess;
       IOSleep(1);
     } while (nowMs() < end);
-    if (fPanelPark.cancelRequest()) fWake.kick();
+    if (fPanelPark.cancelRequest()) wakeWorker();
     return fPanelPark.state() == PanelPark::held ? kIOReturnSuccess : kIOReturnTimeout;
   }
   if (name && name->isEqualTo(pianotouch::kFunctionContact)) {   // PianoTouchClient.h: one word, no lock, no wait
@@ -2080,7 +2083,7 @@ int PianoTouch::nativeWrite(const char *text, unsigned len)
   }
   else return EINVAL;
   note("native: \"%s\" asked: taken when no contact is active", w);
-  fWake.kick();
+  wakeWorker();
   return 0;
 }
 
@@ -2207,7 +2210,7 @@ IOReturn PianoTouch::setPowerState(unsigned long state, IOService *)
 {
   const bool off = state == pianopower::kOff;
   __atomic_store_n(&fSystemOff, off, __ATOMIC_RELEASE);
-  fWake.kick();
+  wakeWorker();
   if (!off || !__atomic_load_n(&fServing, __ATOMIC_ACQUIRE)) return pianopower::kAckNow;
   unsigned waited = 0;
   while (!__atomic_load_n(&fParked, __ATOMIC_ACQUIRE) && waited < 600) {
@@ -2224,7 +2227,13 @@ IOReturn PianoTouch::setPowerState(unsigned long state, IOService *)
 void PianoTouch::displayKick()
 {
   __atomic_store_n(&fDisplayRefresh, 1u, __ATOMIC_RELEASE);
+  wakeWorker();
+}
+
+void PianoTouch::wakeWorker()
+{
   fWake.kick();
+  if (__atomic_load_n(&fServing, __ATOMIC_ACQUIRE)) fPin.wakeWaiter();
 }
 
 int PianoTouch::displayState(uint64_t now)
@@ -2504,15 +2513,11 @@ void PianoTouch::serve()
          "display off %u ms), the rules before 2026-11-12 (A/B only)", pace.blindMs, pace.noEdgeMs(false), pace.noEdgeMs(true), kMutedReadMs);
   fPower.followDisplay = gArgs.display != 0;
   if (fPower.followDisplay) {
-    fDisplayFollow.start([](void *context, int state) {
-      auto *self = static_cast<PianoTouch *>(context);
-      if (state == pianodisplay::kOn && __atomic_exchange_n(&self->fDarkDisplayResume, 0u, __ATOMIC_ACQ_REL))
-        self->displayKick();
+    fDisplayFollow.start([](void *context, int) {
+      static_cast<PianoTouch *>(context)->displayKick();
     }, this);
     fMutedDark.start(pianodark::kSlotTouch, [](void *context) {
-      auto *self = static_cast<PianoTouch *>(context);
-      if (self->fMutedDark.active()) __atomic_store_n(&self->fDarkDisplayResume, 1u, __ATOMIC_RELEASE);
-      self->displayKick();
+      static_cast<PianoTouch *>(context)->displayKick();
     }, this);
   }
   __atomic_store_n(&fServing, true, __ATOMIC_RELEASE);
@@ -2664,6 +2669,7 @@ void PianoTouch::serve()
       // A bad frame on an IRQ edge makes the next idle edge use polling.
       if (fEdgeByIrq) {
         ++fIrqReads;
+        fIrqProven = result == FrameResult::usable;
         fPollNextEdge = result == FrameResult::invalid || result == FrameResult::duplicate;
         if (fPollNextEdge) ++fIrqBadReads;
         fEdgeByIrq = false;
@@ -2746,26 +2752,35 @@ void PianoTouch::serve()
       const uint32_t sleep = pace.sleepMs(nowMs(), fLastReadMs);
       if (sleep || (!pace.blindMs && !irqWait)) {
         // Before the idle period's end; or after it without the interrupt: the latch looked at again in one idle period.
-        const uint32_t seen = fWake.now();   // a power change (setPowerState) ends the sleep at once
-        if (!__atomic_load_n(&fSystemOff, __ATOMIC_ACQUIRE)) fWake.wait(seen, sleep ? sleep : pace.idleMs);
+        if (!__atomic_load_n(&fSystemOff, __ATOMIC_ACQUIRE)) fWake.wait(panelWakeSeen, sleep ? sleep : pace.idleMs);
         wakes.count(pianoirq::Woke::timeout);
         ++fIdleSleeps;
         continue;   // the latch, set during the sleep (the frame waits), is taken at the top
       }
       if (irqWait) {
         const uint32_t seen = fPin.gen();
+        const bool maintenance = fRecovery.pending || reDoze.pending() || fPointerDelivery.releaseBytes ||
+            fPointerDelivery.releaseModifiers || fNativeDelivery.retry ||
+            __atomic_load_n(&fNativeDeferredMs, __ATOMIC_RELAXED);
+        const uint32_t guard = idleIrqGuardMs(pace.idleMs, pace.blindMs != 0, fIrqProven, maintenance);
         fPin.arm();   // the handler masks it again when the edge comes
-        if (fPin.wait(seen, pace.blindMs ? 20 : pace.idleMs)) {
+        const bool woken = fPin.wait(seen, guard, fWake, panelWakeSeen);
+        fPin.mask();
+        if (fPin.gen() != seen && fPin.live()) {
           wakes.count(pianoirq::Woke::irq);
           ++fIrqEdges;
           fMiss.delivered();
-          fEdgeByIrq = fPin.live();
+          fEdgeByIrq = true;
+        } else if (woken) {
+          wakes.count(pianoirq::Woke::kick);
         } else {
           wakes.count(pianoirq::Woke::timeout);
-          fPin.mask();
-          if (fPin.latched() && fMiss.miss()) {
-            fIrqLive = false;
-            note("frames: gpio162 latched but no interrupt in 3 waits in a row: idle edges by a look per idle period from now on");
+          if (fPin.latched()) {
+            fIrqProven = false;
+            if (fMiss.miss()) {
+              fIrqLive = false;
+              note("frames: gpio162 latched but no interrupt in 3 waits in a row: idle edges by a look per idle period from now on");
+            }
           }
         }
         if (fIrqLive && !fPin.live()) {
@@ -2802,7 +2817,7 @@ int PianoTouch::injectWrite(const char *text, unsigned len)
     return EINVAL;
   }
   note("inject: script of %u segments, %u ms queued", segments, ms);
-  fWake.kick();
+  wakeWorker();
   return 0;
 }
 

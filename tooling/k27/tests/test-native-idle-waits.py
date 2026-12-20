@@ -322,6 +322,23 @@ void event(const char *name, std::function<void()> wait, std::function<void()> w
 }
 
 int main() {
+    volatile uint32_t touchPin = 0;
+    pianoirq::Waiter touchControl{};
+    auto touchWait = [&] {
+        assert(pianoirq::waitFor(&touchPin, touchPin, 1000, true, true, &touchControl.gen, touchControl.now()));
+    };
+    fakeClock = Clock{};
+    fakeClock.afterRegistration = [&] { touchControl.kick(); };
+    touchWait();
+    assert(fakeClock.now == 1 && fakeClock.timeouts == 0 && touchPin == 0);
+    ++tests;
+    fakeClock = Clock{};
+    fakeClock.eventAt = 30;
+    fakeClock.event = [&] { pianoirq::kick(&touchPin); };
+    touchWait();
+    assert(fakeClock.now == 30 && touchPin == 1 && fakeClock.timeouts == 0);
+    ++tests;
+
     auto wifi = [] { wifiPark(gRestartWake.now()); };
     minute("Wi-Fi radio off", 20, wifi);
     event("Wi-Fi ON", wifi, [] { gUserControl.off = false; gRestartWake.kick(); });

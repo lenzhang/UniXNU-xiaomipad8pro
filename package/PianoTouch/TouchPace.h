@@ -38,6 +38,13 @@
 namespace pianotouch {
 
 constexpr uint32_t kIdleReadMs = 50, kIdleReadMinMs = 20, kIdleReadMaxMs = 200, kHoldMs = 1500, kStallMs = 250;
+constexpr uint32_t kQuietIrqGuardMs = 1000;
+
+inline uint32_t idleIrqGuardMs(uint32_t idleMs, bool blind, bool proven, bool maintenance)
+{
+  if (blind) return 20;
+  return proven && !maintenance ? kQuietIrqGuardMs : idleMs;
+}
 // The controller quiet: no edge for kQuietMs (active it announces a frame every ~12.6 ms, or one scan after each read at the rest
 // pace); active again after kActiveEdges edges (an idling one announces a single frame every ~1.5 s).
 constexpr uint32_t kQuietMs = 400, kActiveEdges = 3;
