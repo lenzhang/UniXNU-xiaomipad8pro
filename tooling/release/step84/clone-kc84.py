@@ -39,6 +39,8 @@ ALLOWED = (
     'tooling/k27/check-args-defaults.py',
     # Step 84x (RAM proof variant): sol-perf-idle-threads df08eff1c (touch pacing, the shared IRQ helper, the buttons host test)
     'package/PianoTouch/', 'package/common/PianoIrq.h', 'package/PianoInput/tests/',
+    # Step 85k (RAM proof): sol-fix-idle-wakeups 54a39aac6 documents the PianoInput PMIC summary IRQ default (comments + README)
+    'package/PianoInput/',
 )
 
 
@@ -86,7 +88,7 @@ def transformed(text, work_name=NEW_WORK, template_name=str(Path.home() / 'scrat
            'package/NativeRamBlock/*|package/PianoBluetooth/*|package/PianoDwc3/*|package/PianoTorch/*|package/PianoUsbHost/*|'
            'package/PianoWifi/*|tooling/k27/build-native-piano-wifi-ethernet.sh|'
            'tooling/k27/args-governed-defaults.txt|tooling/k27/check-args-defaults.py|'
-           'package/PianoTouch/*|package/common/PianoIrq.h|package/PianoInput/tests/*|\\')
+           'package/PianoTouch/*|package/common/PianoIrq.h|package/PianoInput/*|\\')
     if old in text:
         text = text.replace(old, new)
     return text.replace(KIT_DEFAULT, kit)
