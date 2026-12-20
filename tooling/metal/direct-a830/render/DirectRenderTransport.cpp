@@ -776,13 +776,17 @@ std::shared_ptr<Allocation> Device::allocate(uint64_t count, std::span<std::byte
     bo->address = base + (host ? host->head : 0);
     auto& io = *memory->transport;
     NativeAdrenoAbiBoAllocReply result{};
-    if (imported)
-        check(io.request(NativeAdrenoMethodBoImport,
-                         NativeAdrenoAbiBoImport{host->base, mapped},
-                         result), "PianoA830 render BoImport");
-    else
-        check(io.request(NativeAdrenoMethodBoAlloc,
-                         NativeAdrenoAbiBoAlloc{mapped, 12, 0}, result), "PianoA830 render BoAlloc");
+    const auto request = [&] {
+        return imported ? io.request(NativeAdrenoMethodBoImport, NativeAdrenoAbiBoImport{host->base, mapped}, result) :
+                          io.request(NativeAdrenoMethodBoAlloc, NativeAdrenoAbiBoAlloc{mapped, 12, 0}, result);
+    };
+    auto status = request();
+    if (!result.handle && (status == kIOReturnNoResources || status == kIOReturnNoMemory) &&
+        purge_transient_pool() != 0) {
+        result = {};
+        status = request();
+    }
+    check(status, imported ? "PianoA830 render BoImport" : "PianoA830 render BoAlloc");
     if (!result.handle)
         throw std::runtime_error("PianoA830 returned an empty render BO handle");
     bo->handle = result.handle;
