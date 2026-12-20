@@ -2875,7 +2875,7 @@ bool NativeGopDisplay::pollDpHead()
         fDpVblank = false;
     }
     // K11 #6: the head poll rides INTF0's vsync while it is live (armed once here; fVBL the 250 ms leash, armed with
-    // the client), the 50 ms poll stays for the unplugged watch and a retired client falls back to the 4 ms plugged one.
+    // the client). The 50 ms poll backs up the unplugged watch; a retired client falls back to the 4 ms plugged poll.
     if (vblankReady() && fPlugged) {
         if (!fVblankArmed && vblankArm(true)) {
             fVblankMisses = 0;

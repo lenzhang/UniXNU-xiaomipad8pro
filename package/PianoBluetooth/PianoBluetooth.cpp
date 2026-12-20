@@ -2088,7 +2088,7 @@ void PianoBluetooth::pollPublish(uint64_t nowMs, bool force, IdleWait wait)
   const char *mode = wait == IdleWait::uart ? "uart" : wait == IdleWait::host ? "host" : wait == IdleWait::probe ? "probe" : "poll";
   char line[208];
   snprintf(line, sizeof line, "max=%u cur=%u base=%u wakeups/s=%u backoffs=%u resets=%u kicks=%u turns=%llu links=%u idle=%s rx-irqs=%u",
-           fPoll.maxSeen, parked ? 0u : wait == IdleWait::probe ? kRxWakeProbeMs : fPoll.cur, fPoll.base, fPoll.perSecond,
+           fPoll.maxSeen, parked ? 0u : wait == IdleWait::probe ? rxWakeProbeMs(fPoll.cur) : fPoll.cur, fPoll.base, fPoll.perSecond,
            fPoll.backoffs, fPoll.resets, fPoll.kicks(), (unsigned long long)fPoll.turns,
            fAudio.bredrLinks() + fAudio.syncLinks() + fLeReady.liveLinks(), mode, __atomic_load_n(&fRxIrqs, __ATOMIC_ACQUIRE));
   qbt_transport_set_poll_state(line);
@@ -2165,7 +2165,7 @@ void PianoBluetooth::run()
     if (idle == IdleWait::probe || idle == IdleWait::uart) {
       if (armRxWake()) {
         pollPublish(nowMs, ms != wasMs, idle);
-        waitForWork(seen, idle == IdleWait::probe ? (ms < kRxWakeProbeMs ? ms : kRxWakeProbeMs) : 0u);
+        waitForWork(seen, idle == IdleWait::probe ? rxWakeProbeMs(ms) : 0u);
       }
       disarmRxWake();
     } else {

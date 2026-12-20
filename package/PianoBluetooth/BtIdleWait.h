@@ -8,6 +8,7 @@ namespace pianobt {
 
 enum class IdleWait { poll, host, probe, uart };
 constexpr uint32_t kRxWakeProbeMs = 50;
+inline uint32_t rxWakeProbeMs(uint32_t pollMs) { return pollMs < kRxWakeProbeMs ? pollMs : kRxWakeProbeMs; }
 
 // A detached tty cannot consume controller data. Its open (or recovery) kicks
 // the worker. An attached tty also needs a wake source for unsolicited HCI RX.
