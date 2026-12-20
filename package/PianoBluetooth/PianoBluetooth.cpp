@@ -2011,7 +2011,7 @@ bool PianoBluetooth::rxWakeAvailable()
     fRxTried = true;
     // DT SPI 461 is GIC INTID 493. The source is still masked by uartUp().
     const IOReturn rc = fRxLine.attach(kSpiUart14 + 32, false, rxInterrupt, this);
-    note("dark idle UART RX interrupt attach: %#x", rc);
+    note("idle UART RX interrupt attach: %#x", rc);
   }
   return fRxLine.live();
 }
@@ -2152,19 +2152,20 @@ void PianoBluetooth::run()
                       fLeScanClamp.needsReplay(ch6) || fLeScanClamp.suppressPending() != 0;
     const uint64_t nowMs = nowUs() / 1000;
     const uint32_t wasMs = fPoll.cur;
-    const bool dark = __atomic_load_n(&fDark, __ATOMIC_ACQUIRE) != 0;
     const uint32_t cap = pollCap();
     const bool live = linksLive();
     const uint32_t ms = fPoll.step(cap, work, hold || live, nowMs);
     const bool ready = fTransport && !fBootError && gB.up && !hwCancelled(nullptr);
-    const bool busy = work || hold || live || gB.port.rawHave;
-    if (dark && ready && !busy && attached) rxWakeAvailable();
-    const IdleWait idle = idleWait(dark, ready, busy, attached, fRxLine.live(),
+    // AWDL publishes coexistence as a shared word. While a change in
+    // either direction could require replay, keep looking at that word.
+    const bool busy = work || hold || live || gB.port.rawHave || (attached && fLeScanClamp.needsReplay(!ch6));
+    if (ready && !busy && attached) rxWakeAvailable();
+    const IdleWait idle = idleWait(ready, busy, attached, fRxLine.live(),
                                    __atomic_load_n(&fRxIrqs, __ATOMIC_ACQUIRE) != fRxProofAt);
     if (idle == IdleWait::probe || idle == IdleWait::uart) {
       if (armRxWake()) {
         pollPublish(nowMs, ms != wasMs, idle);
-        waitForWork(seen, idle == IdleWait::probe ? kRxWakeProbeMs : 0u);
+        waitForWork(seen, idle == IdleWait::probe ? (ms < kRxWakeProbeMs ? ms : kRxWakeProbeMs) : 0u);
       }
       disarmRxWake();
     } else {

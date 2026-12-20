@@ -154,31 +154,30 @@ void sysctlMidRun()
   CHECK(w.idle(100) == 10);
 }
 
-void darkIdleWake()
+void idleWake()
 {
   Worker w;
-  CHECK(idleWait(false, true, false, true, true, true) == IdleWait::poll);
-  CHECK(idleWait(true, false, false, true, true, true) == IdleWait::poll);
-  CHECK(idleWait(true, true, false, false, false, false) == IdleWait::host);
-  CHECK(idleWait(true, true, false, true, false, false) == IdleWait::poll);
-  CHECK(idleWait(true, true, false, true, true, false) == IdleWait::probe);
+  CHECK(idleWait(false, false, true, true, true) == IdleWait::poll);
+  CHECK(idleWait(true, false, false, false, false) == IdleWait::host);
+  CHECK(idleWait(true, true, false, false, false) == IdleWait::host);
+  CHECK(idleWait(true, false, true, false, false) == IdleWait::poll);
+  CHECK(idleWait(true, false, true, true, false) == IdleWait::probe);
   CHECK(kRxWakeProbeMs == 50);
-  CHECK(idleWait(true, true, false, true, true, true) == IdleWait::uart);
+  CHECK(idleWait(true, false, true, true, true) == IdleWait::uart);
   // A host write makes the turn busy. A UART wake can bring a link, which
   // keeps the next turn fast even if it found no more bytes.
   w.poll.kick();
   CHECK(w.poll.kickedSince());
-  CHECK(idleWait(true, true, true, true, true, true) == IdleWait::poll);
+  CHECK(idleWait(true, true, true, true, true) == IdleWait::poll);
   CHECK(w.turn(true) == 1);
   const std::vector<uint8_t> links[] = {Worker::aclConnected(0x32), Worker::syncConnected(0x32), Worker::leConnected(0x32)};
   for (const auto &up : links) {
     w.event(up);
-    CHECK(idleWait(true, true, w.linksLive(), true, true, true) == IdleWait::poll);
+    CHECK(idleWait(true, w.linksLive(), true, true, true) == IdleWait::poll);
     CHECK(w.turn() == 1);
     w.event(Worker::disconnected(0x32));
-    CHECK(idleWait(true, true, w.linksLive(), true, true, true) == IdleWait::uart);
+    CHECK(idleWait(true, w.linksLive(), true, true, true) == IdleWait::uart);
   }
-  CHECK(idleWait(false, true, w.linksLive(), true, true, true) == IdleWait::poll);
 }
 }  // namespace
 
@@ -192,7 +191,7 @@ int main()
   resetForgetsLinks();
   workAndKick();
   sysctlMidRun();
-  darkIdleWake();
+  idleWake();
   if (failures) {
     std::printf("poll_backoff_bt_host: %d failure(s)\n", failures);
     return 1;
