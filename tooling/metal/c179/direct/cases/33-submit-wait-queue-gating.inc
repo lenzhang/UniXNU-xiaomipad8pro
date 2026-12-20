@@ -225,6 +225,7 @@ void testDeadEnqueueHole(id<MTLDevice> device, id<MTLTexture> target)
     }
     waiter.joinAndCheck(rendersBefore + 1, "dm33 buffer after dead enqueue hole did not wait for render submission");
     [holder waitUntilCompleted];
+    [cb waitUntilCompleted];
     require(cb.status == MTLCommandBufferStatusCompleted && !cb.error, "dm33 dead-hole follower failed");
 }
 
@@ -291,8 +292,8 @@ void testOutOfOrderEnqueueCommit(id<MTLDevice> device, id<MTLTexture> target)
     }
 
     waitB2.joinAndCheck(rendersBeforeB2 + 1, "dm33 b2 did not wait for its render submission");
-    // Adjacent render-only buffers share one drain; the wait still returns
-    // only after both have executed and completed in FIFO order.
+    // Adjacent render-only buffers can share a job. The submission checks
+    // above and below both require that their render passes reached the kernel.
     waitB3.joinAndCheck(rendersBeforeB3 + 1, "dm33 b3 did not wait for the joined b2 and b3 render submission");
     [b0 waitUntilCompleted];
     [b1 waitUntilCompleted];
