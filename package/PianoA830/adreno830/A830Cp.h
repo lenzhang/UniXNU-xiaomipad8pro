@@ -142,6 +142,7 @@ struct A830CpRecord {
     uint32_t gbif_halt,rbbm_gbif_halt;      /* the read-back of the halt clears in step 1 */
     uint32_t cx_busy_idle;                  /* GMUAO GPU_CX_BUSY_STATUS at the last idle */
     uint32_t p2s_status,hwcg_timeouts;      /* RBBM_CGC_P2S_STATUS, P2S polls that timed out */
+    uint32_t hwcg_snapshot_valid,hwcg_global_snapshot,hwcg_p2s_snapshot; /* post-secure startup read, under existing OOB */
     uint32_t idle_us;                       /* the last waitIdle's duration */
     uint32_t gbif_ack[3];                   /* recovery halt acknowledges: RBBM GX, client, arbiter */
     uint32_t hw_inits,cp_starts,secure_exits;

@@ -152,8 +152,9 @@ Sm8750LlccCpuss adreno830_llcc_cpuss_state();
 Sm8750LlccStatus adreno830_llcc_cpuss_set_wrs(int enable);
 
 struct A830IfpcCounter {
-    uint64_t ticks;
+    uint64_t entries;
     uint32_t boots,active;
+    uint32_t hwcgValid,hwcgGlobal,hwcgP2s; // cached after secure startup, not live GX reads
 };
 /* 0: sampled, 1: sleeping/transitioning (no MMIO), -1: not ready, -2: read failed. Never wakes the GPU. */
 int adreno830_ifpc_counter(A830IfpcCounter *out);

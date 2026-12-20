@@ -765,7 +765,13 @@ IOReturn A830Cp::finishSecure(void *pwrup_page,uint32_t timeout_us)
     if(s)return s;
     /* Step 11. annibale's first round keeps the inherited clock gating (section 14 row 35: fewer variables until the desktop
      * runs); the design turns it on. */
-    return adreno830_annibale()?kIOReturnSuccess:enableHwcg();
+    if(!adreno830_annibale() && (s=enableHwcg()))return s;
+    /* Observe inherited gating while the startup's OOB already holds GX up. A later sysctl reads only this cache;
+     * no diagnostic failure changes startup's result, and no query wakes GX or loads its clock-gating registers. */
+    record_.hwcg_snapshot_valid=0;
+    if(!io_.read32(io_.cookie,A8XX_RBBM_CLOCK_CNTL_GLOBAL,&record_.hwcg_global_snapshot))record_.hwcg_snapshot_valid|=1;
+    if(!io_.read32(io_.cookie,A8XX_RBBM_CGC_P2S_STATUS,&record_.hwcg_p2s_snapshot))record_.hwcg_snapshot_valid|=2;
+    return kIOReturnSuccess;
 }
 IOReturn A830Cp::haltSqe()
 {

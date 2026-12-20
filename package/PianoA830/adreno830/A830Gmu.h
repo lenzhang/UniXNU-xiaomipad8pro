@@ -277,8 +277,8 @@ public:
     IOReturn writeCounters();
     /* DCVS busy ticks (POWER_COUNTER_XOCLK_0, 19.2 MHz): high, low, high; the low word is read again when high moved. */
     IOReturn readBusy(uint64_t *ticks);
-    /* Raw IFPC XO ticks, reset by a GMU power cycle. Caller holds CX access; no wake or OOB vote here. */
-    IOReturn readIfpc(uint64_t *ticks);
+    /* Raw IFPC entries (XOCLK4 countable 4), reset by a GMU power cycle. Caller holds CX access; no wake or OOB vote here. */
+    IOReturn readIfpc(uint64_t *entries);
     /* 4.7.9 in KGSL gen8_gmu_pwrctrl_suspend order: mask the GMU interrupts, FALNEXT veto, keepalive off; wait the GPU
      * RSCC TCSes (1 ms each, record only); clear the AHB fence; CM3 reset; GBIF arbiter halt (100 ms, record only); GX GDSC
      * collapse with a temporary host GX vote when GX is still on; RSCC sleep (record only); GBIF halt released. Always

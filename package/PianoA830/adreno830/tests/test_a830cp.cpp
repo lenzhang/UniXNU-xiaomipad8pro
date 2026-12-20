@@ -398,6 +398,7 @@ int main()
         CHECK(tail.size()==8);
         for(size_t i=0;i<8;++i)CHECK(tail[i].reg==hwcg[i].reg && tail[i].value==hwcg[i].value);
         CHECK(cp.record().hwcg_timeouts==0 && cp.record().p2s_status==1 && m.aperture==0 && m.locks==m.unlocks);
+        CHECK(cp.record().hwcg_snapshot_valid==3 && cp.record().hwcg_global_snapshot==0 && cp.record().hwcg_p2s_snapshot==1);
         /* A second secure exit does not patch the list again (Linux: once). */
         CHECK(cp.exitSecure(A830_T_CP_IDLE_US)==kIOReturnSuccess && cp.record().secure_exits==2);
         ++cases;
@@ -770,12 +771,19 @@ int main()
         static uint8_t page[4096];
         std::memset(page,0xee,sizeof(page));
         m.writes.clear();
+        m.regs[0x9a]=1;
         CHECK(cp.finishSecure(page,A830_T_CP_IDLE_US)==kIOReturnSuccess && !cp.secure() && !m.secure && cp.pwrupPatched());
         CHECK(r.writeIndex()==12 && m.writes[0].reg==0x807 && m.writes[0].value==12 && m.writes[0].secure);
         size_t gmem=0;for(auto &w:m.writes)gmem+=w.reg==0x8e09 && w.pipe==1 && !w.secure && w.value==0x0c000000;
         CHECK(gmem==1 && page[12]==77 && page[13]==49 && page[14]==60);
         for(uint32_t reg:{0x10bu,0x9au,0x9bu,0x9cu,0x23b09u,0x23b0au,0x23b0bu})CHECK(!writesTo(reg));
         CHECK(cp.record().hwcg_timeouts==0 && cp.record().p2s_status==0 && m.locks==m.unlocks);
+        CHECK(cp.record().hwcg_snapshot_valid==3 && cp.record().hwcg_global_snapshot==1);
+        m.failReadReg=0x9a;
+        CHECK(cp.finishSecure(nullptr,A830_T_CP_IDLE_US)==kIOReturnSuccess && cp.record().hwcg_snapshot_valid==2);
+        m.failReadReg=0x9f;
+        CHECK(cp.finishSecure(nullptr,A830_T_CP_IDLE_US)==kIOReturnSuccess && cp.record().hwcg_snapshot_valid==1);
+        m.failReadReg=0;
         m.writes.clear();m.log.clear();m.delays=0;
         CHECK(cp.enableHwcg()==kIOReturnSuccess && m.delays==1 && m.regs[0x9a]==0 && writesTo(0x10b)==1);
         size_t trigger=0;

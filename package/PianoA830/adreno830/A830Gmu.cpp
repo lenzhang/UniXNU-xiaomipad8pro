@@ -645,7 +645,7 @@ IOReturn A830Gmu::writeCounters()
     };
     const uint32_t busy_mask=gmuReg(A8XX_GMUAO_GPU_CX_BUSY_MASK);
     if(!wr(A830GmuWindowGmu,busy_mask,A830_GMU_CX_BUSY_MASK_VALUE))return access(busy_mask,A830_GMU_CX_BUSY_MASK_VALUE);
-    /* XOCLK_0 [7:0] |= 0x20 (GPU busy, the DCVS counter), XOCLK_1 [7:0] = 0x04 (IFPC residency); the upper selectors (BCL)
+    /* XOCLK_0 [7:0] |= 0x20 (GPU busy, the DCVS counter), SELECT_XOCLK_1 [7:0] = 0x04 (counter4 IFPC entries); the upper selectors (BCL)
      * are kept. */
     const uint32_t select0=gmuReg(A8XX_GMUCX_POWER_COUNTER_SELECT_XOCLK_0),select1=gmuReg(A8XX_GMUCX_POWER_COUNTER_SELECT_XOCLK_1);
     uint32_t value=0;
@@ -670,9 +670,9 @@ IOReturn A830Gmu::readBusy(uint64_t *ticks)
     return readPowerCounter(gmuReg(A8XX_GMUCX_POWER_COUNTER_XOCLK_L_0),gmuReg(A8XX_GMUCX_POWER_COUNTER_XOCLK_H_0),ticks);
 }
 
-IOReturn A830Gmu::readIfpc(uint64_t *ticks)
+IOReturn A830Gmu::readIfpc(uint64_t *entries)
 {
-    return readPowerCounter(gmuReg(A8XX_GMUCX_POWER_COUNTER_XOCLK_L_1),gmuReg(A8XX_GMUCX_POWER_COUNTER_XOCLK_H_1),ticks);
+    return readPowerCounter(gmuReg(A8XX_GMUCX_POWER_COUNTER_XOCLK_L_4),gmuReg(A8XX_GMUCX_POWER_COUNTER_XOCLK_H_4),entries);
 }
 
 IOReturn A830Gmu::readPowerCounter(uint32_t low,uint32_t high,uint64_t *ticks)

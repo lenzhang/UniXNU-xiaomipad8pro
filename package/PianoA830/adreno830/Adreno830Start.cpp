@@ -4084,9 +4084,13 @@ int adreno830_ifpc_counter(A830IfpcCounter *out)
     *out={};
     if(!g830.powerBound())return -1;
     if(!g830.power_state.accessBegin(false))return 1;
-    const IOReturn result=g830.gmu.readIfpc(&out->ticks);
+    const IOReturn result=g830.gmu.readIfpc(&out->entries);
     out->boots=g830.gmu.report().boots;
     out->active=g830.power_state.ifpcActive()?1u:0u;
+    const auto &cp=g830.cp.record();
+    out->hwcgValid=cp.hwcg_snapshot_valid;
+    out->hwcgGlobal=cp.hwcg_global_snapshot;
+    out->hwcgP2s=cp.hwcg_p2s_snapshot;
     g830.power_state.accessEnd(false);
     return result==kIOReturnSuccess?0:-2;
 }

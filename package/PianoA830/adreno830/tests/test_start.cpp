@@ -3372,10 +3372,10 @@ int main()
     {
         A830IfpcCounter counter{};
         const unsigned ends=cxEnds,acquires=powerAcquires,oob=called("A830Gmu::oobSet");
-        CHECK(adreno830_ifpc_counter(&counter)==0 && counter.ticks==123456 && cxEnds==ends+1);
+        CHECK(adreno830_ifpc_counter(&counter)==0 && counter.entries==123456 && cxEnds==ends+1);
         gxRefused=true;
         const unsigned reads=called("A830Gmu::readIfpc");
-        CHECK(adreno830_ifpc_counter(&counter)==1 && counter.ticks==0 && called("A830Gmu::readIfpc")==reads && cxEnds==ends+1);
+        CHECK(adreno830_ifpc_counter(&counter)==1 && counter.entries==0 && called("A830Gmu::readIfpc")==reads && cxEnds==ends+1);
         gxRefused=false;
         faults["A830Gmu::readIfpc"]={kIOReturnIOError,0,0,0};
         CHECK(adreno830_ifpc_counter(&counter)==-2 && cxEnds==ends+2);
@@ -3383,7 +3383,7 @@ int main()
         CHECK(powerAcquires==acquires && called("A830Gmu::oobSet")==oob);
         CHECK(adreno830_ifpc_counter(nullptr)==-1);
         adreno830_start_reset();
-        CHECK(adreno830_ifpc_counter(&counter)==-1 && counter.ticks==0);
+        CHECK(adreno830_ifpc_counter(&counter)==-1 && counter.entries==0);
         std::printf("PASS: IFPC readout: active, sleeping without MMIO, failed read releases CX, not ready, null; no wake or OOB\n");
     }
     std::printf("PASS: pagani-diag: %u cases (off when absent, its own name, no flag bit, S0 hands it over)\n",diagCases);
