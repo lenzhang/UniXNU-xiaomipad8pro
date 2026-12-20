@@ -24,7 +24,8 @@
 //   programmed on an earlier fence (stale or partial pixels; SOL review of 12-21). The expired entry stays (stale, no longer waited
 //   on) until its late end (the frame reached the ring: later swaps are covered again), the owner's drop, or the owner's end of a
 //   hold taken after it (its FIFO moved past the stalled frame). In the last case the interval from the stale hold's take to the
-//   later hold's take stays poisoned: a swap submitted inside it is dropped even if it is checked later.
+//   later hold's take stays poisoned: a swap submitted inside it is dropped even if it is checked later. A stale hold nothing
+//   resolves is abandoned after kAbandonGuards guards (interval poisoned up to then), so a leaked ticket cannot freeze the display.
 #pragma once
 
 #include <stdint.h>
@@ -39,7 +40,12 @@ struct Stats {
     uint64_t taken = 0, ended = 0, refused = 0, strays = 0, dropped = 0, expired = 0;
     uint64_t late = 0;      // ends of expired (stale) holds
     uint64_t cleared = 0;   // stale holds cleared by a later hold's end (their interval poisoned)
+    uint64_t abandoned = 0; // stale holds removed after kAbandonGuards guards without any end (their interval poisoned)
 };
+
+// A stale hold nobody resolves (a leaked ticket, or a table full of stale holds so no later hold can be taken and ended) is removed
+// after this many guards: the swaps submitted while it was outstanding stay dropped, later ones program (no permanent freeze).
+constexpr uint64_t kAbandonGuards = 8;
 
 class Table {
     struct Entry {
@@ -158,6 +164,13 @@ public:
                     expired |= !submittedAt || (submittedAt >= fPoisonFrom && submittedAt < fPoisonTo);
                     continue;
                 }
+            }
+            if (entry.stale && now - entry.takenAt >= kAbandonGuards * guard) {
+                poison(entry.takenAt, now);
+                entry = {};
+                ++stats.abandoned;
+                expired |= !submittedAt || (submittedAt >= fPoisonFrom && submittedAt < fPoisonTo);
+                continue;
             }
             if (entry.stale)
                 expired = true;

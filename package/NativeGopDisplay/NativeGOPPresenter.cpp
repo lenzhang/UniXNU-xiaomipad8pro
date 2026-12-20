@@ -103,8 +103,8 @@ __attribute__((noinline)) int appendHolds(char *out, size_t size)
     unsigned held = 0;
     const gophold::Stats holds = gophold::snapshot(&held);
     return snprintf(out, size, " holds_taken=%llu holds_ended=%llu holds_refused=%llu holds_strays=%llu holds_dropped=%llu "
-        "holds_expired=%llu holds_out=%u holds_late=%llu holds_cleared=%llu", holds.taken, holds.ended, holds.refused, holds.strays,
-        holds.dropped, holds.expired, held, holds.late, holds.cleared);
+        "holds_expired=%llu holds_out=%u holds_late=%llu holds_cleared=%llu holds_abandoned=%llu", holds.taken, holds.ended,
+        holds.refused, holds.strays, holds.dropped, holds.expired, held, holds.late, holds.cleared, holds.abandoned);
 }
 
 int readStats(struct sysctl_oid *, void *, int, struct sysctl_req *req)

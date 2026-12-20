@@ -116,6 +116,14 @@ static void testExpiredHoldDropsCoveredSwaps()
     for (unsigned i = 0; i < kSlots; ++i)
         assert(w.take(&ownerA, i));
     assert(w.check(kSlots, 5000, guard) == Verdict::expired && w.stale() == kSlots && !w.take(&ownerA, 5000));
+    // (f) A leaked ticket on a full table: no hold can be taken and ended, so nothing resolves the stale ones. After kAbandonGuards
+    // guards they are abandoned: the swaps submitted while they were out stay dropped, later ones program; slots are free again.
+    const uint64_t abandonAt = (kSlots - 1) + kAbandonGuards * guard;   // the newest stale hold (taken at kSlots - 1) goes last
+    assert(w.check(kSlots, abandonAt - 1, guard) == Verdict::expired);
+    assert(w.check(kSlots, abandonAt, guard) == Verdict::expired && w.stats.abandoned == kSlots && w.outstanding() == 0);
+    assert(w.check(abandonAt - 1, abandonAt + 1, guard) == Verdict::expired);   // submitted while they were out
+    assert(w.check(abandonAt + 1, abandonAt + 2, guard) == Verdict::go);        // submitted after: programs
+    assert(w.take(&ownerA, abandonAt + 3));
     puts("GopDisplayHold: an expired hold drops the swaps it covers (no stale fence), later frames program");
 }
 
