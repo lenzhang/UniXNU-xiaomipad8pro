@@ -1,12 +1,17 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
 # Build/run on the lead's Mac outside the sandbox. No device/image/KC build.
-# Usage: test-ca-glass-text-host.sh OUT [BUNDLE DIRECT-A830-BUILD]
+# Usage: test-ca-glass-text-host.sh [OUT [BUNDLE DIRECT-A830-BUILD]]
 #        test-ca-glass-text-host.sh --check-source
 #        test-ca-glass-text-host.sh --compare OUR-OUT REFERENCE-OUT
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../../.." && pwd)
+if [ "$#" = 0 ]; then
+    temp=$(mktemp -d "${TMPDIR:-/tmp}/ca-glass-text-host.XXXXXX")
+    trap 'rm -rf "$temp"' EXIT
+    set -- "$temp"
+fi
 if [ "${1:-}" = --check-source ]; then
     xcrun clang++ -std=c++17 -fobjc-arc -fsyntax-only "$here/CADesktopHost.mm"
     xcrun clang++ -std=c++17 -fobjc-arc -fsyntax-only "$here/../../turnip-a830/render_trace_host.mm"
