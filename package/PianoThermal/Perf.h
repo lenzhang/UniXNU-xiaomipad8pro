@@ -324,6 +324,38 @@ inline uint32_t fullCapKhz(uint32_t sceneKhz, uint32_t socKhz)
   return socKhz < sceneKhz ? socKhz : sceneKhz;
 }
 
+// The perf cap each branch of PianoThermal::cpuConfigureDomain hands the Governor (setRuntimeCaps' perfKhz and aboveSustained),
+// as functions so that the host tests run the production selection (tests/thermal_host.cpp testBatteryHighCap).
+struct RuntimeCap {
+  uint32_t khz;   // 0: no perf cap
+  bool above;     // the cap may lift the ceiling over the firmware's sustained level
+};
+// piano-cpufreq-sweep (TEST): the pinned level, over sustained when it is a level over it and the firmware did not refuse one
+inline RuntimeCap sweepCap(uint32_t pinKhz, uint32_t sustainedKhz, bool aboveRefused)
+{
+  return RuntimeCap{pinKhz, pinKhz > sustainedKhz && !aboveRefused};
+}
+// the full table (fullopp): the scene's step cap (or the top), an open onset burst over it, the launch pin over both, the Low
+// Power / battery-low cap last
+inline RuntimeCap fullOppCap(uint32_t capNowKhz, bool burstOpen, uint32_t burstKhz, uint32_t boostCapKhz, uint32_t lowPowerKhz,
+                             bool aboveRefused)
+{
+  uint32_t khz = burstOpen && burstKhz > capNowKhz ? burstKhz : capNowKhz;
+  if (boostCapKhz > khz) khz = boostCapKhz;
+  return RuntimeCap{fullCapKhz(khz, lowPowerKhz), !aboveRefused};
+}
+// policy 1/2: High Power's top (hp) under the skin step, else the skin step and its burst (beyond: the burst alone); the launch
+// pin over it; the Low Power / battery-low cap last
+inline RuntimeCap policyCap(bool high, bool beyond, HighPowerCap hp, uint32_t skinKhz, bool burstOpen, uint32_t burstKhz,
+                            uint32_t boostCapKhz, uint32_t lowPowerKhz, bool aboveRefused)
+{
+  uint32_t khz = high ? fullCapKhz(hp.khz, skinKhz)
+               : beyond && !skinKhz ? (burstOpen ? burstKhz : 0) : perfCapKhz(skinKhz, burstOpen, burstKhz);
+  if (boostCapKhz && khz && boostCapKhz > khz) khz = boostCapKhz;
+  khz = fullCapKhz(khz, lowPowerKhz);
+  return RuntimeCap{khz, high ? hp.aboveSustained : beyond && burstOpen && !aboveRefused};
+}
+
 // ------------------------------------------------------------------------------------------------- the launch clamp (2026-11-29)
 // machdep.piano_cpufreq_launch_clamp (root, 0/1; boot default piano-cpufreq-launch-clamp, 1), the full table only. The stock
 // Android's launch hint (odm thermalbreakboostconfig.xml PerfBreak, hints 4225/4226 = perf HAL 0x1081/0x1082) pins cpu0 2784 (->
@@ -594,6 +626,21 @@ inline bool acReleased(PowerState s) { return s == PowerState::acStrong; }
 // Every other state: no such cap (0).
 constexpr uint32_t kBatteryHighOrdinaryPermille = 800;
 inline uint32_t ordinaryPermille(PowerState s) { return s == PowerState::batteryHigh ? kBatteryHighOrdinaryPermille : 0; }
+// Battery High Power (owner 12-20), the last word over every branch (full table, policy 1/2, sweep), burst and boost: the
+// firmware's sustained level (Prime 4089.6), never a level over it (4204.8 / 4320). A launch or input boost floor stays under it
+// (Governor::enforce keeps the floor under the ceiling). Every other power state passes through.
+inline RuntimeCap powerStateCap(RuntimeCap c, PowerState s, uint32_t sustainedKhz)
+{
+  if (s != PowerState::batteryHigh) return c;
+  return RuntimeCap{c.khz ? fullCapKhz(c.khz, sustainedKhz) : 0, false};
+}
+// The common final cap of PianoThermal::cpuConfigureDomain on the Governor after its branches (G: Governor; a template so that
+// Perf.h needs no Governor.h): the hard cap stays, only the perf cap and the over-sustained permission change.
+template <class G> inline void applyPowerStateCap(G &g, PowerState s)
+{
+  const RuntimeCap c = powerStateCap(RuntimeCap{g.perfKhz(), g.aboveSustained()}, s, g.khz(g.sustained()));
+  g.setPerfCap(c.khz, c.above);
+}
 
 // The GPU's power policy state (combined7: claude/ws-cadence on this PowerState; PianoA830's PianoGpuCeiling.h kPowerGovernor /
 // kPowerFloor / kPowerLowCap, sent as "piano-gpu-power-state"), from the SAME computation as the CPU's (the measured source, the

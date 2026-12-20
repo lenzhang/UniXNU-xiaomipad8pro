@@ -3651,7 +3651,8 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     boostOn_[d] = false;
     g.setBoostFloor(pin);
     g.setDownTicks(perf::downTicksFor(gArgs.perfDownMs, policyTick));
-    g.setRuntimeCaps(false, 0, pin, pin > g.khz(g.sustained()) && !gAboveRefused[d]);
+    const perf::RuntimeCap rc = perf::sweepCap(pin, g.khz(g.sustained()), gAboveRefused[d]);
+    g.setRuntimeCaps(false, 0, rc.khz, rc.above);
     gPd[d].sweepKhz = pin;
   } else if (perfMode && fullNow) {
     // the full table (Perf.h fullopp): the scene's step cap (normal / nolimits by Energy Mode; none below its first trigger =
@@ -3682,11 +3683,10 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     if (gpuFloorKhz > wantFloor) wantFloor = gpuFloorKhz;
     g.setBoostFloor(wantFloor);
     g.setDownTicks(perf::downTicksFor(gArgs.perfDownMs, policyTick));
-    uint32_t perfKhz = burst_[d].open() && burstKhz > capNow ? burstKhz : capNow;
-    if (boostCap > perfKhz) perfKhz = boostCap;
     // the Low Power cap last: nothing (a pin, a burst) lifts the ceiling over it
-    perfKhz = perf::fullCapKhz(perfKhz, capKhz(perf::lowPowerCapMhz(d, lpmCapMhz, gArgs.lpmCap0, pstate, gArgs.bat[1], gArgs.bat[0])));
-    g.setRuntimeCaps(false, 0, perfKhz, !gAboveRefused[d]);
+    const perf::RuntimeCap rc = perf::fullOppCap(capNow, burst_[d].open(), burstKhz, boostCap,
+        capKhz(perf::lowPowerCapMhz(d, lpmCapMhz, gArgs.lpmCap0, pstate, gArgs.bat[1], gArgs.bat[0])), gAboveRefused[d]);
+    g.setRuntimeCaps(false, 0, rc.khz, rc.above);
   } else if (perfMode) {
     const bool high = highNow;
     const uint32_t skinKhz = envOn ? envCaps_[d].khz() : !beyond && !high ? skinCaps_[d].khz(perf::Scene::normal) : 0;
@@ -3712,22 +3712,12 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     if (gpuFloorKhz > wantFloor) wantFloor = gpuFloorKhz;
     g.setBoostFloor(wantFloor);
     g.setDownTicks(perf::downTicksFor(gArgs.perfDownMs, policyTick));
-    // Battery High Power (owner 12-20): the firmware's sustained level (Prime 4089.6), never the levels over it; the ordinary
-    // demand stops lower still (perf::ordinaryPermille, the schedutil policy).
-    const bool batteryHigh = pstate == perf::PowerState::batteryHigh;
-    const perf::HighPowerCap hp = perf::highPowerCap(batteryHigh ? g.khz(g.sustained()) : capKhz(gArgs.hpmTop[d]),
-                                                     gAboveRefused[d] || batteryHigh);
-    uint32_t perfKhz = high ? perf::fullCapKhz(hp.khz, skinKhz)
-                     : beyond && !skinKhz ? (burst_[d].open() ? burstKhz : 0) : perf::perfCapKhz(skinKhz, burst_[d].open(), burstKhz);
-    if (boostCap && perfKhz && boostCap > perfKhz) perfKhz = boostCap;
-    perfKhz = perf::fullCapKhz(perfKhz, capKhz(perf::lowPowerCapMhz(d, lpmCapMhz, gArgs.lpmCap0, pstate, gArgs.bat[1],
-                                                                    gArgs.bat[0])));   // Low Power / battery-low, last
-    if (high)     // the top level as the cap, over sustained unless refused this boot; the thermal limit on top
-      g.setRuntimeCaps(false, 0, perfKhz, hp.aboveSustained);
-    else if (beyond)   // no skin table: the sustained ceiling, the burst over it while open (unless the firmware refused that)
-      g.setRuntimeCaps(false, 0, perfKhz, burst_[d].open() && !gAboveRefused[d]);
-    else
-      g.setRuntimeCaps(false, 0, perfKhz);
+    // High Power: the top level as the cap, over sustained unless refused this boot; beyond (no skin table): the sustained
+    // ceiling, the burst over it while open (unless the firmware refused that); the thermal limit on top; Low Power last
+    const perf::HighPowerCap hp = perf::highPowerCap(capKhz(gArgs.hpmTop[d]), gAboveRefused[d]);
+    const perf::RuntimeCap rc = perf::policyCap(high, beyond, hp, skinKhz, burst_[d].open(), burstKhz, boostCap,
+        capKhz(perf::lowPowerCapMhz(d, lpmCapMhz, gArgs.lpmCap0, pstate, gArgs.bat[1], gArgs.bat[0])), gAboveRefused[d]);
+    g.setRuntimeCaps(false, 0, rc.khz, rc.above);
   } else {
     burst_[d].cancel(nowMs);
     boostOn_[d] = false;
@@ -3746,6 +3736,10 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
                                                                                         gArgs.bat[1], gArgs.bat[0]))));
   // Maximum requests obey every skin rung, including the approach rungs where a normal burst can briefly lift the cap.
   if (perfMax && envOn) g.clampPerfKhz(envCaps_[d].khz());
+  // Battery High Power (owner 12-20), last over every branch above (sweep, full table, policy 1/2), the burst and the launch
+  // pin: the firmware's sustained level (Prime 4089.6), never 4204.8 / 4320; the boost floors stay under it (Governor::enforce).
+  // The ordinary demand stops lower still (perf::ordinaryPermille, the schedutil policy).
+  perf::applyPowerStateCap(g, pstate);
   pinStats_[d].tick(now, pinLimited, pinRefused, launchNs);
   gPd[d].pinLimitedMs = pinStats_[d].limitedMs();
   gPd[d].pinCancels = pinStats_[d].cancels();

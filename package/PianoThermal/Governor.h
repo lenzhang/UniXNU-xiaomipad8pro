@@ -638,6 +638,13 @@ class Governor {
     perfKhz_ = mode_ == CpuMode::govern ? perfKhz : 0;
     above_ = mode_ == CpuMode::govern && aboveSustained;
   }
+  // the perf cap and the over-sustained permission alone, the hard cap kept (Perf.h applyPowerStateCap)
+  void setPerfCap(uint32_t perfKhz, bool aboveSustained)
+  {
+    perfKhz_ = mode_ == CpuMode::govern ? perfKhz : 0;
+    above_ = mode_ == CpuMode::govern && aboveSustained;
+  }
+  bool aboveSustained() const { return above_; }
   void setDownTicks(uint32_t n) { config_.downTicks = n ? n : 1; }
   void setHispeedKhz(uint32_t khz) { config_.hispeedKhz = khz; }
   void clampPerfKhz(uint32_t khz)
