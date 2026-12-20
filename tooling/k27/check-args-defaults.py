@@ -293,7 +293,7 @@ def self_test():
 
 # -- knob-row flattening (2026-12-15) -----------------------------------------------------------------------------------
 # PianoThermal's readCpuKnobs: an explicit boot argument such as piano-cpufreq-hot fills its WHOLE per-power-state knob row
-# (gCpuKnobs.fillRow), so one value replaces CpuKnobs.h's row in every state - hot=105 on a line raises battery-auto,
+# (gCpuKnobs.fillRow), so one value replaces CpuKnobs.h's row in every state - hot=105 on a line raised battery-auto,
 # low-power and battery-low from 95 to 105 C without anyone choosing it. Such an argument on a line FAILs unless the line
 # marks it intended with a comment naming every power state whose row value it changes:
 #     # intended piano-cpufreq-hot: battery-auto low-power battery-low (why)
@@ -384,13 +384,17 @@ def knob_self_test(repo):
     assert hot[0] == 'hot' and len(hot[1]) == len(KNOB_STATES)
     top, low = max(hot[1]), min(hot[1])
     assert knob_flatten_failures(repo, ['piano-smc=1'], {}, 't') == []
+    if top == low:   # a uniform row (95 C in every state since smooth-1220 round 7): any other value changes all six states
+        assert knob_flatten_failures(repo, [f'piano-cpufreq-hot={top}'], {}, 't') == []
+        top = low - 5
     fail = knob_flatten_failures(repo, [f'piano-cpufreq-hot={top}'], {}, 't')
     assert len(fail) == 1 and 'low-power' in fail[0], fail
     changed = ' '.join(st for st, rv in zip(KNOB_STATES, hot[1]) if rv != top)
     assert knob_flatten_failures(repo, [f'piano-cpufreq-hot={top}'], {'piano-cpufreq-hot': changed + ' (test)'}, 't') == []
     partial = knob_flatten_failures(repo, [f'piano-cpufreq-hot={top}'], {'piano-cpufreq-hot': 'low-power'}, 't')
     assert len(partial) == 1 and 'the mark lacks' in partial[0], partial
-    assert knob_flatten_failures(repo, [f'piano-cpufreq-hot={low}'], {}, 't')   # 95 changes the AC rows
+    if top != low - 5:
+        assert knob_flatten_failures(repo, [f'piano-cpufreq-hot={low}'], {}, 't')   # the lowest value changes the other rows
     assert len(knob_flatten_failures(repo, ['piano-cpufreq-hot=0'], {'piano-cpufreq-hot': 'ac-strong'}, 't')) == 1
     if 'piano-cpufreq-fullopp' in knob_rows(repo) and len(set(knob_rows(repo)['piano-cpufreq-fullopp'][1])) == 1:
         assert knob_flatten_failures(repo, ['piano-cpufreq-fullopp=1'], {}, 't') == []   # a uniform row: nothing changes

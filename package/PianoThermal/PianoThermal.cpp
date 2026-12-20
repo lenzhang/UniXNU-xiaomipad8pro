@@ -185,7 +185,7 @@ void readCpuKnobs()
 {
   uint32_t value;
   if (PE_parse_boot_argn("piano-cpufreq-hot", &value, sizeof value))
-    gCpuKnobs.fillRow(knobs::hot, value ? clampU(value, 40, perf::kMaxJunctionC) : 0);
+    gCpuKnobs.fillRow(knobs::hot, value ? clampU(value, 40, perf::kMaxJunctionC) : perf::kMaxJunctionC);   // 0: the stock trip
   if (PE_parse_boot_argn("piano-cpufreq-launch-clamp", &value, sizeof value))
     gCpuKnobs.fillRow(knobs::launchClamp, value != 0);
   if (PE_parse_boot_argn("piano-cpufreq-perf-tick-ms", &value, sizeof value))
@@ -403,7 +403,7 @@ void buildTrips()
     const junction::Stages st = clusterJunctionStages(1, gTrips);
     snprintf(gTripsText, sizeof gTripsText, "proportional: full under %d.%d C, 1000 -> 450 permille to %d.%d C, then the clamp OPP "
              "(prop_junction=0: the ladder at %u C), slowest at %u C", st.fairEnter / 10, st.fairEnter % 10, st.clampEnter / 10,
-             st.clampEnter % 10, gArgs.hotC ? gArgs.hotC : 105u,
+             st.clampEnter % 10, gArgs.hotC ? gArgs.hotC : unsigned(perf::kMaxJunctionC),
              gArgs.cutC ? gArgs.cutC : 125 - gArgs.marginC);
   } else if (gTrips.hotDeci)
     snprintf(gTripsText, sizeof gTripsText, "step_wise per poll at %u C (stock 105/118 C if lower): down rising/+5 C, up falling, "

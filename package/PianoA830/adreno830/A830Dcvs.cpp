@@ -86,7 +86,7 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     emergencyLevel_=levelAtMost(config.thermalEmergencyKhz);
     unreadableLevel_=levelAtMost(Sm8750ThermalUnreadableCapKhz);
     thermalCeiling_=annibale_?table_.count:unreadableLevel_;
-    filtered16_=trendRef16_=0;filterValid_=emergency_=false;trend_=0;trendAt_=coolSince_=recoverAt_=0;
+    filtered16_=trendRef16_=0;filterValid_=emergency_=false;trend_=0;trendAt_=coolSince_=recoverAt_=0;lastRawValid_=false;
     __atomic_store_n(&published_,0u,__ATOMIC_RELEASE);
     policy_=level_;
     lastActiveLevel_=0;
@@ -1090,10 +1090,11 @@ void A830Dcvs::thermalLoop(uint64_t now)
         else if(thermalCeiling_<unreadableLevel_ && now>=recoverAt_) {
             ++thermalCeiling_;recoverAt_=now+ms(config_.thermalRecoverMs);
         }
-        filterValid_=emergency_=false;trend_=0;coolSince_=0;
+        filterValid_=emergency_=lastRawValid_=false;trend_=0;coolSince_=0;
         return;
     }
     const int32_t deci=thermal_.last_deci,target=config_.thermalTargetDeci,cool=target-config_.thermalBandDeci;
+    const bool filterValidBefore=filterValid_;
     if(!filterValid_) {
         filtered16_=trendRef16_=deci*16;trendAt_=now;trend_=0;filterValid_=true;coolSince_=0;
         /* First reading: well below the target nothing has to be held back (the top at once); otherwise the loop works from
@@ -1116,10 +1117,24 @@ void A830Dcvs::thermalLoop(uint64_t now)
         if(!emergency_) {emergency_=true;++stats_.emergencies;}
         if(thermalCeiling_>emergencyLevel_)thermalCeiling_=emergencyLevel_;
         coolSince_=0;recoverAt_=now+ms(config_.thermalRecoverMs);
+        lastRawDeci_=deci;lastRawValid_=true;
         return;
     }
     emergency_=false;
-    if(thermalCeiling_<thermalFloor_) {
+    /* Stock step_wise (smooth-1220 round 7; android-ref 05-live.dtb: gpuss-0..7 passive at 95 C / 5 C hysteresis, 4 ms passive
+     * polling, the GPU cooling device over all its states; GKI 6.6 gov_step_wise): at or above the stock 95 C trip and rising on the
+     * raw hottest reading, one level down per sample, down to the lowest level (the 525 MHz loop floor does not bind here); at or
+     * above it and not rising, hold (no recovery). The trip is absolute: pagani-gpu-ttarget cannot move it up. The filtered 500 ms
+     * rule on the target below stays as well. */
+    const bool rawHot=deci>=A830StockGpuTripDeci,rawRising=lastRawValid_ && deci>lastRawDeci_;
+    lastRawDeci_=deci;lastRawValid_=true;
+    if(rawHot && (rawRising || !filterValidBefore)) {
+        const uint8_t ceiling=min8(thermalCeiling_,knobCeiling_);
+        if(ceiling>1) {thermalCeiling_=uint8_t(ceiling-1);++stats_.thermalDowns;}
+        coolSince_=0;
+        return;
+    }
+    if(thermalCeiling_<thermalFloor_ && !rawHot) {
         /* Back from an emergency: up to the floor one level per 500 ms; below it the desktop is not fluid. */
         if(now>=recoverAt_) {++thermalCeiling_;recoverAt_=now+ms(config_.thermalRecoverMs);++stats_.thermalUps;}
         coolSince_=0;

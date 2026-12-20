@@ -294,22 +294,23 @@ static uint32_t orTop(unsigned cluster, uint32_t khz) { return khz ? khz : kTop[
   const auto normal = BatteryHeat::normal;
   const ClusterTrips boot{950};
   CHECK(cpuJunctionTrips(boot, 95, true, 0).releaseDeci == 870);
-  // The write handler accepts 105, then the next policy decision uses the new setting.
-  CHECK(cpuHotWriteError(true, 105) == 0);
-  const auto requested = cpuJunctionTrips(boot, 105, true, 0);
+  // The write handler refuses anything above the stock 95 C die trip (smooth-1220 round 7: 105 was allowed before); 95 is the
+  // highest setting, and the next policy decision uses it.
+  CHECK(cpuHotWriteError(true, 105) == EINVAL && cpuHotWriteError(true, 95) == 0);
+  const auto requested = cpuJunctionTrips(boot, 95, true, 0);
   const ClusterTrips raised = junctionEnvelope(requested, true, cool, normal);
   CHECK(raised.coolRecovery);
   for (unsigned c = 0; c < 2; ++c) {
     const Controller &ctl = kMap[c];
     for (unsigned s = ctl.cpuFirst; s <= ctl.cpuLast; ++s) {
       const Sensor &zone = ctl.sensors[s];
-      CHECK(zone.passiveDeci >= 1050 && sensorHot(zone, raised) == 1050 && sensorRelease(zone, raised) == 1020);
+      CHECK(zone.passiveDeci >= 1050 && sensorHot(zone, raised) == 950 && sensorRelease(zone, raised) == 920);
     }
   }
   auto lowerPassive = kMap[1].sensors[kMap[1].cpuFirst];
-  lowerPassive.passiveDeci = 990;
-  CHECK(sensorHot(lowerPassive, raised) == 990 && sensorRelease(lowerPassive, raised) == 960);
-  CHECK(sensorRelease(lowerPassive, junctionEnvelope({1000, 965}, true, cool, normal)) == 965);
+  lowerPassive.passiveDeci = 930;
+  CHECK(sensorHot(lowerPassive, raised) == 930 && sensorRelease(lowerPassive, raised) == 900);
+  CHECK(sensorRelease(lowerPassive, junctionEnvelope({1000, 910}, true, cool, normal)) == 910);
 
   const auto &zone = kMap[1].sensors[kMap[1].cpuFirst];
   const ClusterTrips cool85 = junctionEnvelope({850, 870}, true, cool, normal);
@@ -317,21 +318,23 @@ static uint32_t orTop(unsigned cluster, uint32_t khz) { return khz ? khz : kTop[
   const ClusterTrips cool102 = junctionEnvelope({1020, 870}, true, cool, normal);
   CHECK(sensorHot(zone, cool102) == 1020 && sensorRelease(zone, cool102) == 990);
   const auto checkOrdinaryRecovery = [&](ClusterTrips trips) {
-    CHECK(!trips.coolRecovery && trips.hotDeci == 1050 && sensorHot(zone, trips) == 1050 && sensorRelease(zone, trips) == 1000);
+    CHECK(!trips.coolRecovery && trips.hotDeci == 950 && sensorHot(zone, trips) == 950 && sensorRelease(zone, trips) == 870);
   };
   checkOrdinaryRecovery(junctionEnvelope(requested, true, {true, 40500, kSkinMask}, normal));
   checkOrdinaryRecovery(junctionEnvelope(requested, true, {false, 0, 0}, normal));
   checkOrdinaryRecovery(junctionEnvelope(requested, false, cool, normal));
   checkOrdinaryRecovery(junctionEnvelope(requested, true, cool, BatteryHeat::warm));
-  const auto explicitRelease = cpuJunctionTrips(boot, 105, true, 990);
-  CHECK(sensorRelease(zone, explicitRelease) == 990);
+  const auto explicitRelease = cpuJunctionTrips(boot, 95, true, 900);
+  CHECK(sensorRelease(zone, explicitRelease) == 900);
+  // Without full OPP: the stock 8 C hysteresis (87 C), unless a release was given.
+  CHECK(sensorRelease(zone, cpuJunctionTrips({}, 95, false, 0)) == 870);
   CHECK(sensorRelease(zone, cpuJunctionTrips({950, 990}, 105, false, 870)) == 990);
 
-  for (int hot : {-1, 0, 84, 106, 118}) {
+  for (int hot : {-1, 0, 84, 96, 100, 105, 106, 118}) {
     CHECK(cpuHotWriteError(true, hot) == EINVAL);
     CHECK(cpuHotWriteError(false, hot) == EPERM);
   }
-  for (int hot : {85, 95, 100, 102, 105}) {
+  for (int hot : {85, 90, 95}) {
     CHECK(cpuHotWriteError(true, hot) == 0);
     CHECK(cpuHotWriteError(false, hot) == EPERM);
   }
@@ -701,6 +704,48 @@ inline ThermalInput hotEvery(uint64_t ms)   // the junction at its 95 C trip for
   CHECK(pianodark::cpuFwCheckMs(1000, true) == pianodark::kCpuFwCheckMs && pianodark::cpuFwCheckMs(1000, false) == 1000);
 }
 
+// smooth-1220 round 7: a heat ramp against the stock die trip. The stock DT throttles each cluster's cpufreq at 95 C (step_wise,
+// 4 ms passive polling); our ceiling may never exceed it (kMaxJunctionC) and, in every envelope (AC/High Power with a cool or warm
+// skin, battery), no CPU zone may sit at or above 95 C without the ladder tripped and the clock below the top.
+[[gnu::noinline]] static void testStockDieTripRamp()
+{
+  CHECK(perf::kMaxJunctionC == 95 && cpuHotWriteError(true, 96) == EINVAL);
+  const Skin skins[] = {{true, 40499, kSkinMask}, {true, 45000, kSkinMask}, {false, 0, 0}};
+  unsigned hotSamples = 0;
+  for (unsigned c = 0; c < 2; ++c) {
+    for (unsigned s = kMap[c].cpuFirst; s <= kMap[c].cpuLast; ++s) {
+      const Sensor &sensor = kMap[c].sensors[s];
+      for (bool highPower : {false, true})
+        for (const Skin &skin : skins)
+          for (bool fullOpp : {true, false}) {
+            const ClusterTrips trips =
+                junctionEnvelope(cpuJunctionTrips({}, perf::kMaxJunctionC, fullOpp, 0), highPower, skin, BatteryHeat::normal);
+            CHECK(sensorHot(sensor, trips) <= 950 && sensorRelease(sensor, trips) <= 920);
+            auto gStorage = std::make_unique<Governor>();
+            auto &g = *gStorage;
+            GovernorConfig config;
+            config.stepMs = 5;
+            config.riseMs = 100;
+            g.init(CpuMode::govern, config, c ? kNcc1 : kNcc0, 16, 15, 15);
+            uint64_t ms = 0;
+            const auto sample = [&](int32_t junction) {
+              ms += 5;
+              g.thermal({true, junction - sensorHot(sensor, trips), junction - sensorRelease(sensor, trips), false, junction}, ms);
+              if (junction >= 950) {
+                ++hotSamples;
+                CHECK(g.ladderTripped() && g.limit() < 15u);
+              }
+            };
+            for (int32_t j = 850; j <= 1000; j += 5) sample(j);       // +1 C per 5 ms: a prime-core burst
+            for (unsigned i = 0; i < 40; ++i) sample(1000);
+            for (int32_t j = 1000; j >= 850; j -= 5) sample(j);
+            CHECK(g.limit() == 15u && !g.ladderTripped());              // released once cool
+          }
+    }
+  }
+  CHECK(hotSamples > 0);
+}
+
 int main()
 {
   testShape();
@@ -712,6 +757,7 @@ int main()
   testJunctionTrips();
   testCoolJunctionRecovery();
   testElevatedJunctionEnvelope();
+  testStockDieTripRamp();
   testCoolRecoveryLimitCycle();
   testDiscoveryTickRecovery(0);
   testDiscoveryTickRecovery(1);

@@ -14,7 +14,7 @@ constexpr uint32_t kPerfTickMinMs = 4, kPerfTickMaxMs = 1000;
 // every state; one with an idle or battery cost only on AC and battery High Power (hot: light use +0.76 W over the default band;
 // launch_clamp=0: +0.33 W), per the 12-15 daily windows (docs/drivers/thermal.md, knob table).
 constexpr Spec kCpuKnobs[cpuKnobCount] = {
-  {"hot",          perf::kMinJunctionC, perf::kMaxJunctionC, {{105, 105, 105, 95, 95, 95}}},
+  {"hot",          perf::kMinJunctionC, perf::kMaxJunctionC, {{95, 95, 95, 95, 95, 95}}},   // stock 95 C die trip in every state
   {"launch_clamp", 0, 1,                                      {{0, 0, 0, 1, 1, 1}}},
   {"perf_tick_ms", kPerfTickMinMs, kPerfTickMaxMs,              {{5, 5, 5, 5, 5, 5}}},
   {"schedutil",    0, 1,                                      {{1, 1, 1, 1, 1, 1}}},

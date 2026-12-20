@@ -4,7 +4,8 @@
 //
 // The cluster's sensors are the zones with a CPU cooling map in the stock DT: cpu-0-* (tsens0 sensors 1..12) cool cpu0's policy,
 // cpu-1-* (tsens1 sensors 1..4) cpu6's (cpuss-* are monitoring only). Each sensor counts against the CPU ceiling (piano-cpufreq-hot,
-// selected by the power-state knob row) capped at its own zone's stock passive trip (105 C or 118 C), with the release point
+// selected by the power-state knob row; at most 95 C, the stock DT's cpufreq trip, Envelope.h kMaxJunctionC) capped at its own zone's
+// passive trip in the mainline board table (105 C or 118 C), with the release point
 // piano-cpufreq-release (default 5 C under the ceiling; with the stock trips each zone's hysteresis, 5 or 8 C), and against the
 // critical threshold (125 C - piano-thermal-margin, or piano-cpufreq-cut). hotDeci 0 is the stock trips (the old behaviour).
 // With the optional proportional junction loop (ProportionalJunction.h) the Governor reads only hottestDeci, valid and cut from
@@ -31,6 +32,7 @@ constexpr int32_t kCeilingDeci = 900;       // the original P9 90 C ceiling used
 constexpr int32_t kCeilingHystDeci = 50;    // its default release: 5 C under it
 constexpr int32_t kCoolRecoveryMarginDeci = 30;  // the automatic release point needs 3 C under the trip
 constexpr int32_t kDefaultJunctionDeci = 950, kDefaultFullReleaseDeci = 870;
+constexpr int32_t kStockCpuHystDeci = 80;   // the stock DT cpu-*-* cpufreq trips: 95 C, 8 C hysteresis
 
 inline ClusterTrips cpuJunctionTrips(ClusterTrips trips, uint32_t hotC, bool fullOpp, int32_t fullReleaseDeci)
 {
@@ -39,6 +41,9 @@ inline ClusterTrips cpuJunctionTrips(ClusterTrips trips, uint32_t hotC, bool ful
   // default belongs to the 95 C policy. An explicit full-OPP release still takes precedence here.
   if (fullOpp && fullReleaseDeci) trips.releaseDeci = fullReleaseDeci;
   else if (fullOpp && trips.hotDeci <= kDefaultJunctionDeci) trips.releaseDeci = kDefaultFullReleaseDeci;
+  // Without full OPP the stock 8 C hysteresis too (the default 5 C would release the ceiling 3 C earlier than stock).
+  else if (!trips.releaseDeci && trips.hotDeci && trips.hotDeci <= kDefaultJunctionDeci)
+    trips.releaseDeci = trips.hotDeci - kStockCpuHystDeci;
   return trips;
 }
 

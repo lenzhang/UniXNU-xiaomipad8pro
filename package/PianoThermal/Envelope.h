@@ -102,7 +102,11 @@ inline bool allowTopRetry(PerfMaxOptions options, bool lease, PowerSource measur
       thermal.valid && !thermal.cut && thermal.hotExcessDeci < 0;
 }
 
-constexpr int kMinJunctionC = 85, kMaxJunctionC = 105;
+// kMaxJunctionC is the stock CPU die trip: the stock DT binds each cluster's cpufreq cooling device to its cpu-*-* zones at 95 C with
+// 8 C hysteresis (step_wise, 4 ms passive polling; android-ref root/rootcap/05-live.dtb, smooth-1220 round 7). Die limits are stock
+// and never relaxed (owner): no power state, boot argument or sysctl may set the CPU ceiling above it. The 105 C of the mainline board
+// table (Tsens.h) is the stock thermal-HAL node, which has no kernel cooling binding.
+constexpr int kMinJunctionC = 85, kMaxJunctionC = 95;
 
 inline int cpuHotWriteError(bool root, int hotC)
 {

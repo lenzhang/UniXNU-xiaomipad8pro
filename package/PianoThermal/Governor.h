@@ -17,7 +17,7 @@
 // thermal limit (both modes; thermal() is called on every sensor poll): with setProportionalJunction(true) (PianoThermal.cpp:
 //   machdep.piano_cpufreq_prop_junction, default 0) the 4-stage proportional closed loop of ProportionalJunction.h; else a
 //   step_wise ladder (Cluster.h) per poll on the trend of hottestDeci against the previous call: tripped is set at
-//   hotExcessDeci >= 0 (piano-cpufreq-hot, 105 C on AC or in battery High Power and 95 C otherwise by default;
+//   hotExcessDeci >= 0 (piano-cpufreq-hot, 95 C in every power state: the stock die trip, Envelope.h kMaxJunctionC;
 //   never above a zone's stock passive trip, 105/118 C; 0 = stock trips)
 //   and cleared only when under the active release point and falling (limit -> top). At/over the
 //   trip: first crossing, unknown trend, rising, or >= trip + 5 C backstop -> one level down; falling -> one level up (never

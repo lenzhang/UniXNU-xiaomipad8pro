@@ -155,6 +155,7 @@ only); SCMI = Arm DEN0056; A830 = Adreno830 `Sm8750Tsens` (13T, SM8750); K90 = t
 | TSENS | four `qcom,sm8750-tsens` / `qcom,tsens-v2`: TM `0xc228000`/`0xc229000`/`0xc22a000`/`0xc22b000`, SROT `0xc222000`..`0xc225000` (0x1000 each), 15/7/16/9 sensors, IRQs "uplow" SPI 771-774 / "critical" SPI 484-487 (level high, the GIC; uplow when the path is live — on unless `piano-thermal-irq=0` (§13); critical never) | DT | verified (`check-tsens-irq.py`) |
 | Sensor map | tsens0: aoss0, cpu-0-{0..5}-{0,1} (1..12), cpuss-0-{0,1}; tsens1: aoss1, cpu-1-{0,1}-{0,1} (1..4), cpuss-1-{0,1}; tsens2: aoss2, gpuss0-7 (1..8), modem0-3, camera0-1, video; tsens3: aoss3, nsphvx0-2, nsphmx0-3, ddr. Cooling maps: cpu-0-* → cpu0's policy, cpu-1-* → cpu6's, gpuss* → the GPU | DT thermal-zones | verified (`check-thermal-map.py`) |
 | Stock trips | the nine CPU hotspots (cpu-0-0-0, cpu-0-2-\*, cpu-0-4-\*, cpu-1-\*) passive 105 C / 5 C (polling 10 ms while passive), the seven others cpu-0-* 118 C / 8 C; hot 120, critical 125; gpuss* passive 105, critical 125; others hot 120, critical 125; PMIC temp-alarms passive 95, hot 115 | DT, UH | verified |
+| Stock Android trips | stock DT (android-ref `05-live.dtb`, GKI 6.6, step_wise): the same nine CPU zones and gpuss0-7 **95 C passive** (CPU 8 C, GPU 5 C hysteresis, 4 ms passive polling) bound to the cluster cpufreq / GPU cooling devices over all states; the 105 C (thermal-HAL) and 135 C (thermal-engine) nodes have no kernel cooling binding; 118 C / 8 C core pause on the seven others, 120 C / 10 C pause, 125 C hot | stock DT | read from the archived DTB (smooth-1220 round 7) |
 | Heating | one prime-core load: a zone 34.5 → 91 C in 0.26 s (~200 C/s); stock (4.32 GHz) holds these zones at a median 102.4 C, never above 105.5 C | UH | measured on Ubuntu |
 | Readout | TM_Sn_STATUS `0xa0+4n`: [11:0] signed deci-C, VALID bit 21 (MIN..MAX status 16-20); thresholds `0x20+4n` (lower [11:0], upper [23:12]), critical `0x60+4n`; TRDY `0xe4`; SROT HW_VER `0x0`, CTRL `0x4` (EN bit 0, SENSOR_EN [18:3], temperature format bit 21) | TSV2 | status word verified on SM8750 (A830, K90); SROT/thresholds inferred |
 | Access | Ubuntu's tsens driver reads both ranges at EL1 under the same Gunyah stage 2 | DT, UH | inferred |
@@ -272,7 +273,7 @@ once); the fixed level (mode 2) has no power caps and ignores it. One line per c
 | `piano-cpufreq-boost=S` | 0 | (2026-11-14, `docs/boot-time.md` §11) the boot boost: every cluster that allows LEVEL_SET at its sustained level (3532.8 / 4089.6 MHz) from the start until S s of uptime (0..3600), the cluster thermal limit (`piano-cpufreq-hot`, 90 C) on top in every mode, then the mode's own level; implies `piano-cpufreq=1` (whose clusters then go back to the level the boot stages left: ~2.0 / ~1.0 GHz on 2026-11-14's boots). Ran on the tablet 2026-11-15 (probe ufs5): the clocks were the boot-time lever, but the 120-s boost peaked 97.3 C against the 92 C line (the cluster limit's ladder traded levels against an all-core ramp and its release let the peaks re-climb), so the boost now carries its own back-off (`-step` / `-end` below). Lines: `cpufreq: boot boost: ...` and `cpufreq: boot boost back-off: ...` at the start, `domain N: boot boost at M MHz (uptime T ms)`, `domain N: boost: capped at N C: M MHz` per step, `boost: N C ends the boot boost (the thermal back-off, ...)`, `domain N: boot boost over at S s of uptime / at N C: ...`. Host test `thermal_host` testBoost |
 | `piano-cpufreq-boost-cap=<MHz>` | 0 | the boost no faster than that (both clusters) |
 | `piano-cpufreq-boost-step=<C>` / `-end=<C>` | 88 / 90 | (2026-11-15, ufs5r3) the boost's own thermal back-off, absolute C on the hottest CPU sensor of both clusters (Cluster.h `cpuHottest`): at `-step` the boost's own cap steps one level down per `piano-thermal-fast-ms` — never up again in that boot, unlike the cluster limit, which releases — and at `-end` the boost is over at once (every domain takes its boost-over transition on that poll). `-step=0`: the end alone. Host test `thermal_host` testBoost |
-| `piano-cpufreq-hot` / `-release` / `-cut` | knob table: 105 on AC and battery High Power, 95 otherwise (95 everywhere until 2026-12-15) / hot - 5 / 125 - margin | Cluster thermal limit at every `piano-thermal` level. Explicit trips from 40 to 105 °C apply to both clusters. Higher values remain bounded by each zone's stock DT passive trip (105 or 118 °C). `piano-cpufreq-hot=0` uses the stock DT trips and, for the ordinary governor release, their 5 or 8 °C hysteresis. See §15 for full OPP. |
+| `piano-cpufreq-hot` / `-release` / `-cut` | knob table: 95 in every power state, the stock Android die trip and the highest value accepted (105 on AC and battery High Power from 2026-12-15 to 2026-12-20) / 87 (stock 8 °C hysteresis) / 125 - margin | Cluster thermal limit at every `piano-thermal` level. Explicit trips from 40 to 105 °C apply to both clusters. Higher values remain bounded by each zone's stock DT passive trip (105 or 118 °C). `piano-cpufreq-hot=0` uses the stock DT trips and, for the ordinary governor release, their 5 or 8 °C hysteresis. See §15 for full OPP. |
 | `piano-thermal-adc=N` | 0 | B6 (§12): 0 off (no SPMI access); 1 the eleven board thermistors on the PMIC ADC (writes: the ADC SDAM's conversion bytes); 2 the same with each round's raw codes. Implies `piano-thermal=1` |
 | `piano-thermal-adc-s` | `-log-s` (30) | the ADC round period, 5..3600 s (the first round right after the start survey, after `-delay`) |
 | `piano-thermal-sleep-mask=1` | 0 | a system sleep also masks the threshold interrupts (the suspend hooks, §5); 0: the thread is parked only |
@@ -1094,7 +1095,7 @@ the order in `perf::PowerState`. Startup uses `battery-auto` until the first pow
 
 | Row | ac-strong | ac-weak | battery-high | battery-auto | low-power | battery-low |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `hot` (°C) | 105 | 105 | 105 | 95 | 95 | 95 |
+| `hot` (°C) | 95 | 95 | 95 | 95 | 95 | 95 |
 | `launch_clamp` | 0 | 0 | 0 | 1 | 1 | 1 |
 | `perf_tick_ms` | 5 | 5 | 5 | 5 | 5 | 5 |
 | `schedutil` | 1 | 1 | 1 | 1 | 1 | 1 |
@@ -1102,7 +1103,7 @@ the order in `perf::PowerState`. Startup uses `battery-auto` until the first pow
 | `perf_max` | 0 | 0 | 0 | 0 | 0 | 0 |
 
 - `machdep.piano_knob_table` reads all rows followed by `knob_state=<state>`. Root writes space-separated rows such as
-  `hot=105 launch_clamp=0,0,0,1,1,1`. Supply one value to fill a row or six values in column order. Writes clamp values to each
+  `hot=90 launch_clamp=0,0,0,1,1,1`. Supply one value to fill a row or six values in column order. Writes clamp values to each
   row's bounds. A malformed write leaves the entire table intact and logs one line.
 - Writing an existing `machdep.piano_cpufreq_<row>` sysctl sets an override across all states. `machdep.piano_knob_auto` reads the
   override count. Root writes `1` to clear the overrides. `machdep.piano_cpufreq_state` appends `knob_state` and each selected row as
@@ -1120,7 +1121,7 @@ The owner's direction of 2026-11-29 13:3x: macOS draws more power than Android, 
 comfort limits as long as the hardware temperatures stay safe. `Envelope.h` (portable, host tests `envelope_host`) replaces the
 stock skin steps of §14/§15 as the limiting skin curve; the silicon rules stay as they are.
 
-- **Junction**. `piano-cpufreq-hot` defaults to 105 °C on AC and in battery High Power, and to 95 °C otherwise. Explicit settings
+- **Junction**. `piano-cpufreq-hot` defaults to 95 °C in every power state: the stock Android DT binds each cluster's cpufreq cooling device at 95 °C / 8 °C (step_wise, 4 ms passive polling). Settings above 95 °C are refused (smooth-1220 round 7). Explicit settings
   accept 40–105 °C, and `0` selects the stock 105/118 °C DT passive trips. In High Power with `perf=1`, `fullopp=1`, the
   safety-envelope policy, valid skin under 40.5 °C and a normal battery, the ladder clears on a falling poll below 92 °C.
   That 92 °C release applies with the stock trips or a `piano-cpufreq-hot` ceiling of at least 95 °C, 3 °C above it. An explicit 93 or 94 °C ceiling keeps the
