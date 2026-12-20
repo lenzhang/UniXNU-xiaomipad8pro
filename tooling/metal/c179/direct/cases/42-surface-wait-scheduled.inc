@@ -439,7 +439,7 @@ static void testDisplayHoldSubmission(id<MTLDevice> device, id<MTLCommandQueue> 
     auto enableHolds = symbol<decltype(&piano_phase3_host_enable_display_holds)>("piano_phase3_host_enable_display_holds");
     auto swapFence = symbol<decltype(&piano_phase3_host_swap_fence)>("piano_phase3_host_swap_fence");
     enableHolds();
-    const dm42Fixture::PixelSurface surface(64, 64, false);
+    const PixelSurface surface(64, 64, false);
     auto target = dm42Fixture::wrapSurface(device, surface.surface, 64, 64);
     const auto pause = std::make_shared<dm42Fixture::WorkerPause>();
     auto holder = dm42Fixture::pauseWorker(device, pause);
