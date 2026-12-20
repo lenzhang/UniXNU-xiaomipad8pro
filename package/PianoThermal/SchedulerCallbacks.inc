@@ -40,7 +40,7 @@ struct Scheduler {
 schedutil::CallbackGate gGate;
 Scheduler *gScheduler;  // valid only inside an admitted scope
 uint32_t gFcReady, gSchedutil;
-uint64_t gCswUpdates, gQuantumUpdates, gFcChanges, gSaturatedSnaps;
+uint64_t gCswUpdates, gQuantumUpdates, gFcChanges, gSaturatedSnaps;   // gSaturatedSnaps: poll decisions on the curve's top rung
 
 ThreadLoad *threadLoad(struct perfcontrol_thread_data *thread)
 {
@@ -50,16 +50,21 @@ ThreadLoad *threadLoad(struct perfcontrol_thread_data *thread)
 
 // The poll refresh and both callbacks make the same sugov_hold_freq decision.
 // A fully idle domain can immediately release a boost or a stale floor.
-unsigned schedTarget(const Scheduler &sched, const SchedDomain &ds, const schedutil::Policy &policy, uint64_t now)
+// Each core's demand carries its saturation floor (Schedutil.h saturationFloorKhz); topRung: a core of the domain is on the
+// curve's top rung (run >= one half-life).
+unsigned schedTarget(const Scheduler &sched, const SchedDomain &ds, const schedutil::Policy &policy, uint64_t now,
+                     bool *topRung = nullptr)
 {
   uint32_t peak = 0;
-  bool active = false;
+  bool active = false, top = false;
   for (uint64_t m = ds.mask; m; m &= m - 1) {
     const auto &core = sched.cores[__builtin_ctzll(m)];
     active |= core.running;
-    const auto khz = core.demandKhz(now, sched.halfLife, ds.currentKhz(), ds.maxKhz());
+    const auto khz = core.demandKhz(now, sched.halfLife, ds.currentKhz(), ds.maxKhz(), policy.ordinaryPermille);
     if (khz > peak) peak = khz;
+    top |= core.saturationKhz(now, sched.halfLife, ds.maxKhz()) >= ds.maxKhz();
   }
+  if (topRung) *topRung = top;
   const unsigned demand = scmi::slowestAtLeast(*ds.table, peak);
   return policy.target(demand, ds.current, active && !ds.idleSinceUpdate);
 }

@@ -372,12 +372,12 @@ static int64_t driveUntil(Loop &l, int32_t t, uint64_t fromMs, uint32_t durMs, u
   CHECK(g[hot].junction().controlDeci() == t);
   const unsigned cap = ceilingLevel(kOpp[cool], 16, share, false, 0);
   const unsigned ceiling = g[cool].ceiling(PowerSource::external);
-  bool snapped = false;
-  const unsigned target = schedutil::pollTarget(0, ceiling, true, 900, g[cool].limit() == 15, snapped);
+  // a saturated core (the curve's top rung asks for the table top) gets no more than the coupled ceiling
+  const unsigned target = schedutil::Policy{0, ceiling, true}.target(15, 0, false);
   std::printf("junction c%u at %d dC: c%u ceiling %u kHz, expected %u kHz, saturated target %u kHz\n",
               hot, t, cool, g[cool].khz(ceiling), g[cool].khz(cap), g[cool].khz(target));
   CHECK(ceiling == cap && g[cool].junctionPermille() == share);
-  CHECK(!snapped && target <= cap);
+  CHECK(target <= cap);
   CHECK(g[cool].enforce(PowerSource::external, true) == cap);
   poll(10);
   CHECK(g[cool].limit() == cap);
@@ -403,10 +403,9 @@ static int64_t driveUntil(Loop &l, int32_t t, uint64_t fromMs, uint32_t durMs, u
   ThermalInput in{true, -100, -50, false};
   in.hottestDeci = 850;
   g.thermal(in, 0);
-  // Nominal: the top, so schedutil's saturated snap keeps its thermal headroom (limit + 1 >= count)
+  // Nominal: the top, so a saturated core's curve can reach it
   CHECK(g.limit() == 15 && g.limit() + 1u >= g.count() && g.junctionPermille() == 1000);
-  bool snapped = false;
-  CHECK(schedutil::pollTarget(9, g.limit(), true, 900, g.limit() + 1u >= g.count(), snapped) == 15 && snapped);
+  CHECK((schedutil::Policy{0, g.limit(), true}.target(15, 9, true) == 15));
   in.hottestDeci = 1010;   // Critical's entry: 710 permille, in the same update as the reading
   g.thermal(in, 5);
   CHECK(g.khz(g.limit()) == 3072000 && g.limit() + 1u < g.count());

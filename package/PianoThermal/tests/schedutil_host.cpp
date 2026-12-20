@@ -248,48 +248,67 @@ void testEvents()
   CHECK(ds.policy.target(0, 1, true) == 1 && ds.policy.target(0, 1, false) == 0);
 }
 
-// schedutil-snap (Schedutil.h kSaturatedPermille, pollTarget): the PELT snap at 85 % wall utilisation, and the poll's 1-tick snap
-// of a saturated core to the cluster ceiling on the SM8750 tables (Prime c1 16 OPPs to 4320 MHz, Perf c0 to 3532.8 MHz). Without
-// the poll's snap a fresh thread climbs the Prime table from its 2841.6 MHz seed one OPP per convergence; with it the first load
-// tick that sees the core saturated sets the ceiling, with no OPP between. A thermal step or a cut keeps the climb; a power cap is
-// the ceiling it snaps to; an idle core drops at once.
-void testSaturatedSnap()
+// The saturation curve (Schedutil.h saturationFloorKhz, 12-20; replaced the 12-13 snap at 85 % wall busy): an unbroken run of a
+// core raises its demand to 65 % of the top after 8 ms, 80 % after 16 ms, the top after 32 ms (one half-life), on the SM8750 tables
+// (Prime c1 16 OPPs to 4320 MHz, Perf c0 to 3532.8 MHz); an idle gap >= 1 ms starts a new run; the ceiling caps it; battery High
+// Power caps the demand part (not the floor) at the knee.
+void testSaturationCurve()
 {
   using namespace schedutil;
   static constexpr uint32_t primeKhz[] = {1017600, 1209600, 1401600, 1689600, 1958400, 2246400, 2438400, 2649600,
                                           2841600, 3072000, 3283200, 3513600, 3801600, 4089600, 4204800, 4320000};
   static constexpr uint32_t perfKhz[] = {384000, 556800, 748800, 960000, 1152000, 1363200, 1555200, 1785600,
                                          1996800, 2227200, 2400000, 2745600, 2918400, 3072000, 3321600, 3532800};
-  static_assert(kSaturatedPermille == 850 && kTargetPermille == 800);
-  // The threshold itself: 86 % wall busy is the top at any clock; 84 % is load-proportional (here 2.88 GHz from 2841.6 MHz).
+  static_assert(kTargetPermille == 800 && kSatLowPermille == 650 && kSatKneePermille == 800 && kSatGapDiv == 32);
+  const auto levelOf = [](const uint32_t (&khz)[16], uint32_t want) {
+    for (unsigned i = 0; i < 16; ++i)
+      if (khz[i] >= want) return khz[i];
+    return khz[15];
+  };
+  // The rungs land on the cost-table knees: Prime 2841.6 / 3513.6 / 4320, Perf 2400 / 2918.4 / 3532.8.
+  CHECK(saturationFloorKhz(halfLife / 4 - 1, halfLife, 4320000) == 0);
+  CHECK(levelOf(primeKhz, saturationFloorKhz(halfLife / 4, halfLife, 4320000)) == 2841600);
+  CHECK(levelOf(primeKhz, saturationFloorKhz(halfLife / 2, halfLife, 4320000)) == 3513600);
+  CHECK(saturationFloorKhz(halfLife, halfLife, 4320000) == 4320000);
+  CHECK(levelOf(perfKhz, saturationFloorKhz(halfLife / 4, halfLife, 3532800)) == 2400000);
+  CHECK(levelOf(perfKhz, saturationFloorKhz(halfLife / 2, halfLife, 3532800)) == 2918400);
+  CHECK(saturationFloorKhz(halfLife, halfLife, 3532800) == 3532800);
+  // 86 % wall busy is no longer the top by itself (the old snap): a run that just started stays load-proportional.
   for (const uint32_t maxKhz : {4320000u, 3532800u}) {
     schedutil::CoreLoad core;
     core.running = true;
-    core.stamp = 1000;
+    core.stamp = core.runStart = 1000;
     core.fi = kUtilOne / 2;
     core.wall = kUtilOne * 86 / 100;
-    CHECK(core.demandKhz(1000, halfLife, 2841600, maxKhz) == maxKhz);
-    core.wall = kUtilOne * 84 / 100;
-    const uint32_t below = core.demandKhz(1000, halfLife, 2841600, maxKhz);
-    CHECK(below < maxKhz && below >= 2841600u * 84 / 80 - 1000);
+    const uint32_t d = core.demandKhz(1000, halfLife, 2841600, maxKhz);
+    CHECK(d < maxKhz && d >= 2841600u * 86 / 80 - 1000);
+    CHECK(core.demandKhz(1000 + halfLife, halfLife, 2841600, maxKhz) == maxKhz);   // the same core 32 ms into an unbroken run
+    // battery High Power: the demand part stops at the knee, the floor does not
+    core.wall = kUtilOne;
+    CHECK(core.demandKhz(1000, halfLife, maxKhz, maxKhz, kSatKneePermille) == maxKhz * kSatKneePermille / 1000);
+    CHECK(core.demandKhz(1000 + halfLife, halfLife, maxKhz, maxKhz, kSatKneePermille) == maxKhz);
   }
-  CHECK(saturatedSnap(true, 850, true) && saturatedSnap(true, 1000, true));
-  CHECK(!saturatedSnap(true, 849, true) && !saturatedSnap(false, 1000, true) && !saturatedSnap(true, 1000, false) &&
-        !saturatedSnap(true, -1, true));
-  bool snapped = true;
-  CHECK(pollTarget(8, 15, true, 849, true, snapped) == 8 && !snapped);
-  CHECK(pollTarget(8, 15, true, 900, true, snapped) == 15 && snapped);
-  CHECK(pollTarget(15, 15, true, 900, true, snapped) == 15 && !snapped);   // already there: no snap counted
-  CHECK(pollTarget(8, 11, true, 900, true, snapped) == 11 && snapped);     // a power/perf cap is the ceiling
-  CHECK(pollTarget(8, 15, true, 900, false, snapped) == 8 && !snapped);    // a thermal step or cut: no snap
+  // Gaps: an idle gap under 1 ms continues the run, one of 1 ms starts a new run.
+  {
+    schedutil::CoreLoad core;
+    ThreadLoad t{};
+    core.contextSwitch(1000, halfLife, nullptr, &t, kUtilOne);
+    core.contextSwitch(20000, halfLife, &t, nullptr, kUtilOne);
+    core.contextSwitch(20500, halfLife, nullptr, &t, kUtilOne);   // 0.5 ms idle
+    CHECK(core.runStart == 1000 && core.saturationKhz(33000, halfLife, 4320000) == 4320000);
+    core.contextSwitch(34000, halfLife, &t, nullptr, kUtilOne);
+    core.contextSwitch(35000, halfLife, nullptr, &t, kUtilOne);   // 1 ms idle
+    CHECK(core.runStart == 35000 && core.saturationKhz(36000, halfLife, 4320000) == 0);
+    core.contextSwitch(36000, halfLife, &t, nullptr, kUtilOne);
+    CHECK(core.saturationKhz(60000, halfLife, 4320000) == 0);     // idle: no floor
+  }
 
-  // A fresh thread on one core of a cluster, a 5 ms poll (piano-thermal-fast-ms) plus the callbacks between: the level after each
-  // decision, with the poll's snap (snap) or as schedutil decided alone. busiest: the poll's window busy of that core.
+  // A fresh thread on one core of a cluster, decisions every 1 ms (callbacks and the 5 ms poll make the same schedTarget call).
   struct Run {
     unsigned topAtUs = 0, intermediate = 0, writes = 0;
   };
   // The table and the scheduler live on the heap: the host build keeps the kext's 384-byte frame limit.
-  auto run = [&](const uint32_t (&khz)[16], bool snap, bool headroom, unsigned ceiling) {
+  auto run = [&](const uint32_t (&khz)[16], unsigned ceiling, uint32_t ordinary) {
     const auto tStorage = std::make_unique<scmi::Domain>();
     auto &table = *tStorage;
     table.canSet = true;
@@ -302,7 +321,7 @@ void testSaturatedSnap()
     ds.mask = 0x40;
     ds.current = 0;
     ds.idleSinceUpdate = true;
-    const Policy policy{0, ceiling, true};
+    const Policy policy{0, ceiling, true, ordinary};
     auto &core = sched.cores[6];
     ThreadLoad thread{};
     const uint64_t t0 = 1000;
@@ -311,12 +330,7 @@ void testSaturatedSnap()
     Run r;
     unsigned seed = ~0u;
     for (uint64_t t = t0; t <= t0 + 200000 && !r.topAtUs; t += 1000) {
-      const bool pollTick = (t - t0) % 5000 == 0 && t > t0;
-      unsigned level = schedTarget(sched, ds, policy, t);
-      if (pollTick && snap) {
-        bool snapped = false;
-        level = pollTarget(level, ceiling, true, 1000, headroom, snapped);   // the core ran the whole 5 ms window
-      }
+      const unsigned level = schedTarget(sched, ds, policy, t);
       if (level != ds.current) {
         if (seed == ~0u) seed = level;
         else if (level != ceiling) ++r.intermediate;
@@ -328,25 +342,20 @@ void testSaturatedSnap()
     CHECK(seed != ~0u && khz[seed] >= 2700000 * khz[15] / 4320000);   // the 0.5 seed / 0.8 first
     return r;
   };
-  // Prime: schedutil alone climbs through several OPPs for tens of ms; the snap reaches 4320 MHz at the first 5 ms poll.
-  const Run climb = run(primeKhz, false, true, 15), snapRun = run(primeKhz, true, true, 15);
-  CHECK(climb.topAtUs >= 30000 && climb.intermediate >= 5);
-  CHECK(snapRun.topAtUs == 5000 && snapRun.intermediate == 0 && snapRun.writes == 2);
-  std::printf("  schedutil-snap Prime 4320 MHz: climb %u ms over %u intermediate OPPs; snap %u ms, %u intermediate\n",
-              climb.topAtUs / 1000, climb.intermediate, snapRun.topAtUs / 1000, snapRun.intermediate);
-  // Perf: 3532.8 MHz at the first poll too (its 2227.2 MHz seed starts climbing before it: the callbacks between polls).
-  const Run perfClimb = run(perfKhz, false, true, 15), perfSnap = run(perfKhz, true, true, 15);
-  CHECK(perfSnap.topAtUs == 5000 && perfSnap.intermediate < perfClimb.intermediate && perfClimb.topAtUs >= 30000);
-  std::printf("  schedutil-snap Perf 3532.8 MHz: climb %u ms over %u intermediate OPPs; snap %u ms, %u intermediate\n",
-              perfClimb.topAtUs / 1000, perfClimb.intermediate, perfSnap.topAtUs / 1000, perfSnap.intermediate);
-  // A thermal step in force: no snap, schedutil's climb (no faster than alone).
-  const Run hot = run(primeKhz, true, false, 15);
-  CHECK(hot.topAtUs == climb.topAtUs && hot.intermediate == climb.intermediate);
-  // A power cap at 3513.6 MHz (level 11): the snap goes there, never above.
-  const Run capped = run(primeKhz, true, true, 11);
-  CHECK(capped.topAtUs == 5000 && capped.intermediate == 0);
-  // Fast ramp-down: the snapped domain whose core goes idle drops to the floor at the next decision (no hold), and a poll whose
-  // busiest core is under 85 % does not snap it back.
+  // Prime: the ceiling 32 ms into the run (the 12-13 snap: the first 5 ms poll in this model, ~26-30 ms through the kext's 30 ms
+  // burst window), over the 2841.6 / 3513.6 rungs.
+  const Run prime = run(primeKhz, 15, 0), perf = run(perfKhz, 15, 0);
+  CHECK(prime.topAtUs == 32000 && prime.intermediate >= 1 && prime.intermediate <= 6);
+  CHECK(perf.topAtUs == 32000);
+  std::printf("  saturation curve: Prime 4320 MHz at %u ms over %u intermediate OPPs (%u writes); Perf 3532.8 MHz at %u ms\n",
+              prime.topAtUs / 1000, prime.intermediate, prime.writes, perf.topAtUs / 1000);
+  // A power cap at 3513.6 MHz (level 11) is the ceiling: reached at the knee rung (16 ms), never above.
+  const Run capped = run(primeKhz, 11, 0);
+  CHECK(capped.topAtUs == 16000);
+  // Battery High Power: sustained ceiling 4089.6 (level 13), demand capped at the knee: the ceiling only through the curve, 32 ms.
+  const Run battery = run(primeKhz, 13, kSatKneePermille);
+  CHECK(battery.topAtUs == 32000);
+  // Fast ramp-down: the domain whose core goes idle drops to the floor at the next decision (no hold, no floor).
   {
     const auto tStorage = std::make_unique<scmi::Domain>();
     auto &table = *tStorage;
@@ -363,13 +372,12 @@ void testSaturatedSnap()
     sched.cores[6].contextSwitch(1000, halfLife, nullptr, &thread, kUtilOne);
     ds.idleSinceUpdate = false;
     const Policy policy{0, 15, true};
-    CHECK(schedTarget(sched, ds, policy, 3000) == 15);                     // active: held
-    sched.cores[6].contextSwitch(4000, halfLife, &thread, nullptr, kUtilOne);
+    bool top = true;
+    CHECK(schedTarget(sched, ds, policy, 3000, &top) == 15 && !top);   // active: held; the run is 2 ms old
+    CHECK(schedTarget(sched, ds, policy, 40000, &top) == 15 && top);   // 39 ms: the top rung
+    sched.cores[6].contextSwitch(41000, halfLife, &thread, nullptr, kUtilOne);
     ds.idleSinceUpdate = true;
-    const unsigned idleLevel = schedTarget(sched, ds, policy, 4000);
-    CHECK(idleLevel == 0);
-    bool snapped = true;
-    CHECK(pollTarget(idleLevel, 15, true, 120, true, snapped) == 0 && !snapped);
+    CHECK(schedTarget(sched, ds, policy, 41000, &top) == 0 && !top);
   }
 }
 
@@ -412,7 +420,7 @@ int main()
   testProjection();
   testFloor();
   testEvents();
-  testSaturatedSnap();
+  testSaturationCurve();
   testDrain();
   std::printf("schedutil_host: %u checks passed\n", checks);
 }

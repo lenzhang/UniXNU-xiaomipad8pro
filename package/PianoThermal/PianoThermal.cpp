@@ -884,6 +884,7 @@ struct sysctl_oid gCpuHotOid, gPropJunctionOid, gFulloppOid, gWaltOid, gSweepOid
 void (*gKick)(void);                // the thread's wake-up (set in start)
 
 #include "SchedulerCallbacks.inc"
+static_assert(perf::kBatteryHighOrdinaryPermille == schedutil::kSatKneePermille, "battery High Power's ordinary cap is the knee rung");
 
 struct sysctl_oid gSchedOid, gSchedutilOid;
 
@@ -1019,13 +1020,14 @@ int sysctlKnobTable(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 int sysctlSched(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   char line[256];
-  // schedutil-snap's fields after the counters (their parsers keep working): the threshold and the poll's snaps to the ceiling
+  // The old snap's fields stay for their parsers: saturated_permille 0 (no busy-threshold snap since 12-20), saturated_snaps the
+  // poll decisions on the saturation curve's top rung; sat_curve the rungs (ms of an unbroken run, at 32 ms half-life).
   snprintf(line, sizeof line, "fc_ready=%u schedutil=%u csw_updates=%llu quantum_updates=%llu fc_level_changes=%llu "
-           "saturated_permille=%u saturated_snaps=%llu",
+           "saturated_permille=0 saturated_snaps=%llu sat_curve=8/16/32ms:%u/%u/1000",
            __atomic_load_n(&gFcReady, __ATOMIC_ACQUIRE), __atomic_load_n(&gSchedutil, __ATOMIC_ACQUIRE),
            __atomic_load_n(&gCswUpdates, __ATOMIC_RELAXED), __atomic_load_n(&gQuantumUpdates, __ATOMIC_RELAXED),
-           __atomic_load_n(&gFcChanges, __ATOMIC_RELAXED), schedutil::kSaturatedPermille,
-           __atomic_load_n(&gSaturatedSnaps, __ATOMIC_RELAXED));
+           __atomic_load_n(&gFcChanges, __ATOMIC_RELAXED), __atomic_load_n(&gSaturatedSnaps, __ATOMIC_RELAXED),
+           schedutil::kSatLowPermille, schedutil::kSatKneePermille);
   return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 
@@ -2459,7 +2461,7 @@ void PianoThermal::cpuResumeScheduler(bool unresolved, bool boost)
     schedutil::withWriter(ds.lock, FastRequest::Demand, [&] {
       ds.current = readback_[d].requested();
       ds.policy = {g.floorLevel(), g.ceiling(cpuPolicy_.power),
-                   eventControl_[d] && !unresolved && !boost && !retry_[d].uncertain()};
+                   eventControl_[d] && !unresolved && !boost && !retry_[d].uncertain(), perf::ordinaryPermille(cpuPolicy_.pstate)};
     });
   }
 }
@@ -3443,16 +3445,13 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
       !perfMax && !sweepSeen_[d] && !inputs.critical && !retry_[d].uncertain();
   if (eventControl_[d]) {
     auto &ds = sched_.domains[d];
+    bool topRung = false;
     schedutil::withWriter(ds.lock, FastRequest::Demand, [&] {
-      const schedutil::Policy policy{g.floorLevel(), ceiling, true};
-      target = schedTarget(sched_, ds, policy, mach_absolute_time());
+      const schedutil::Policy policy{g.floorLevel(), ceiling, true, perf::ordinaryPermille(config.pstate)};
+      target = schedTarget(sched_, ds, policy, mach_absolute_time(), &topRung);
     });
-    // schedutil-snap (Schedutil.h): a saturated core takes the domain to its ceiling now while the thermal side has headroom:
-    // the thermal limit at the top of the table, fresh readings, no cut, every sensor under its trip (cpuWiden's conditions)
-    const bool headroom = g.limit() + 1u >= g.count() && thermal[d].valid && !thermal[d].cut && thermal[d].hotExcessDeci < 0;
-    bool snapped = false;
-    target = schedutil::pollTarget(target, ceiling, loadTick, maxCoreBusy, headroom, snapped);
-    if (snapped) __atomic_fetch_add(&gSaturatedSnaps, 1ull, __ATOMIC_RELAXED);
+    // The saturation curve (Schedutil.h) is inside schedTarget, the same in the callbacks: no separate poll snap any more.
+    if (topRung && target == ceiling) __atomic_fetch_add(&gSaturatedSnaps, 1ull, __ATOMIC_RELAXED);
     g.setLevel(target);
   }
   gPd[d].ceilKhz = g.khz(ceiling);
@@ -3713,7 +3712,11 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     if (gpuFloorKhz > wantFloor) wantFloor = gpuFloorKhz;
     g.setBoostFloor(wantFloor);
     g.setDownTicks(perf::downTicksFor(gArgs.perfDownMs, policyTick));
-    const perf::HighPowerCap hp = perf::highPowerCap(capKhz(gArgs.hpmTop[d]), gAboveRefused[d]);
+    // Battery High Power (owner 12-20): the firmware's sustained level (Prime 4089.6), never the levels over it; the ordinary
+    // demand stops lower still (perf::ordinaryPermille, the schedutil policy).
+    const bool batteryHigh = pstate == perf::PowerState::batteryHigh;
+    const perf::HighPowerCap hp = perf::highPowerCap(batteryHigh ? g.khz(g.sustained()) : capKhz(gArgs.hpmTop[d]),
+                                                     gAboveRefused[d] || batteryHigh);
     uint32_t perfKhz = high ? perf::fullCapKhz(hp.khz, skinKhz)
                      : beyond && !skinKhz ? (burst_[d].open() ? burstKhz : 0) : perf::perfCapKhz(skinKhz, burst_[d].open(), burstKhz);
     if (boostCap && perfKhz && boostCap > perfKhz) perfKhz = boostCap;
