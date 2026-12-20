@@ -985,7 +985,10 @@ private:
     gopdp::HeadState fDpState;
     pianodpd::Head fDpMode;
     IOService *fDpPort = nullptr;     // copy worker
-    void pollDpHead();
+    bool pollDpHead();   // true only when the head is known to be disconnected
+    static void dpHeadChanged(OSObject *, IOInterruptEventSource *, int);
+    IOInterruptEventSource *fDpHeadEvent = nullptr;
+    bool fDpHeadWatching = false;
     bool removeDpHead();
     bool installDpHead(const pianodpd::Head &);
     bool runDpJob(const Job &, bool retired);
@@ -2434,6 +2437,7 @@ void NativeGopDisplay::releaseDisplayResources()
     OSSafeReleaseNULL(fRamSurface);
     fScanout = nullptr;
     OSSafeReleaseNULL(fPlugTimer);
+    OSSafeReleaseNULL(fDpHeadEvent);
     OSSafeReleaseNULL(fVblankIrq);   // F3: stop_hardware_gated disarmed the client first (PianoDpu's IRQ gate drained any
                                      // in-flight trigger) and disabled and removed the source: the primary handler has no
                                      // entry to load and no work loop to signal here any more
@@ -2589,6 +2593,9 @@ bool NativeGopDisplay::start_hardware()
     getPlatform()->PMRegisterDevice(getProvider(), this);   // the provider is no power-managed AppleARMIODevice here
     registerPowerDriver(this, gPowerStates, 2);
     if (fPhysical) {
+        fDpHeadEvent = IOInterruptEventSource::interruptEventSource(this, dpHeadChanged);
+        if (!fDpHeadEvent || getWorkLoop()->addEventSource(fDpHeadEvent) != kIOReturnSuccess)
+            OSSafeReleaseNULL(fDpHeadEvent);
         hotPlug_notify(0);
         fVBL->setTimeoutMS(10);
         return true;
@@ -2627,6 +2634,14 @@ IOReturn NativeGopDisplay::stop_hardware_gated()
         getWorkLoop()->removeEventSource(fModeGate);
     }
     if (fVblankArmed) vblankArm(false);   // K11 #6: the client goes before its source leaves the work loop
+    if (fDpHeadEvent) {
+        if (fDpHeadWatching)
+            getProvider()->callPlatformFunction(pianodpd::kHeadWatchFunction, false, fDpHeadEvent, nullptr, nullptr, nullptr);
+        fDpHeadWatching = false;
+        fDpHeadEvent->disable();
+        getWorkLoop()->removeEventSource(fDpHeadEvent);
+        OSSafeReleaseNULL(fDpHeadEvent);
+    }
     if (fVblankIrq) {   // released in stop(), once an in-flight trigger has nowhere left to fire
         // Review 2026-12-02 F3: the disarm above is the drain — PianoDpu's vblankFunction takes its IRQ gate (the SPI 83
         // handler holds it across the load of the client entry and the interruptOccurred of its source), so when the call
@@ -2820,28 +2835,36 @@ bool NativeGopDisplay::installDpHead(const pianodpd::Head &head)
     return true;
 }
 
-void NativeGopDisplay::pollDpHead()
+void NativeGopDisplay::dpHeadChanged(OSObject *owner, IOInterruptEventSource *, int)
+{
+    // Reuse the work-loop timer path so a contended query or a partially
+    // retired head keeps its existing retry.
+    auto *display = static_cast<NativeGopDisplay *>(owner);
+    if (display->fVBL) display->fVBL->setTimeoutMS(1);
+}
+
+bool NativeGopDisplay::pollDpHead()
 {
     pianodpd::Request request;
     const IOReturn result = queryDpHead(request);
     if (result != kIOReturnSuccess)
-        return;
+        return false;
     const auto &head = request.head;
     const bool live = gopdp::publishable(head);
     if (fPlugged && (!dpGeneration() || !live || head.generation != dpGeneration())) {
         if (!removeDpHead())
-            return;
-        if (fVblankArmed) vblankArm(false);   // K11 #6: no INTF0 vsync while unplugged; the 50 ms watch poll returns
+            return false;
+        if (fVblankArmed) vblankArm(false);
         // Publish a replacement on a later work-loop tick, after unplug.
-        return;
+        return !live;
     }
     if (!live) {
         if (fVblankArmed) vblankArm(false);
-        return;
+        return true;
     }
     if (!fPlugged) {
         installDpHead(head);
-        return;
+        return false;
     }
     if (fWaitingSwap)
         jobDoneAction(this, nullptr, 0);
@@ -2859,6 +2882,7 @@ void NativeGopDisplay::pollDpHead()
         }
     } else if (fVblankArmed)
         vblankArm(false);
+    return false;
 }
 
 static void invalidateRows(const gopcompose::RowSource &, int64_t x0, int64_t x1, int64_t y0, int64_t y1);
@@ -3065,8 +3089,13 @@ void NativeGopDisplay::vblFired(OSObject *owner, IOTimerEventSource *)
                       display->fVblankMisses);
             }
         }
-        display->pollDpHead();
-        if (display->fVBL)
+        if (!display->fDpHeadWatching && display->fDpHeadEvent) {
+            display->fDpHeadWatching =
+                display->getProvider()->callPlatformFunction(pianodpd::kHeadWatchFunction, false,
+                                                             display->fDpHeadEvent, display, nullptr, nullptr) == kIOReturnSuccess;
+        }
+        const bool disconnected = display->pollDpHead();
+        if (display->fVBL && (!display->fDpHeadWatching || !disconnected))
             display->fVBL->setTimeoutMS(display->fVblankArmed ? 250 : display->fPlugged ? 4 : 50);
         return;
     }
@@ -8499,18 +8528,17 @@ void AppleParavirtGPU::free()
     IOService::free();
 }
 
-// The physical IOMFB polls on its own work loop while both ports are registered.
+// Physical head queries and hotplug subscriptions are forwarded to PianoDpu.
 IOReturn AppleParavirtGPU::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
 {
     using namespace pianodpd;
-    if (!fDpHead || !name || !name->isEqualTo(kHeadFunction))
+    const bool watch = name && name->isEqualTo(kHeadWatchFunction);
+    if (!fDpHead || !name || (!watch && !name->isEqualTo(kHeadFunction)))
         return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
 
     auto *request = static_cast<Request *>(p1);
-    if (!request || !valid(*request) || request->action != pianodpd::Action::query)
+    if (!watch && (!request || !valid(*request) || request->action != pianodpd::Action::query))
         return kIOReturnBadArgument;
-    request->head = {};
-    request->result = Result::offline;
     auto *dpu = __atomic_load_n(&fDpDpu, __ATOMIC_ACQUIRE);
     if (!dpu) {
         OSDictionary *matching = IOService::serviceMatching(kPianoDpuServiceClass);
@@ -8525,6 +8553,10 @@ IOReturn AppleParavirtGPU::callPlatformFunction(const OSSymbol *name, bool wait,
             }
         }
     }
+    if (watch)
+        return dpu ? dpu->callPlatformFunction(kHeadWatchFunction, false, p1, p2, nullptr, nullptr) : kIOReturnNotReady;
+    request->head = {};
+    request->result = Result::offline;
     if (!dpu)
         return kIOReturnSuccess;
     const IOReturn status = dpu->callPlatformFunction(kScanoutFunction, false, request, nullptr, nullptr, nullptr);

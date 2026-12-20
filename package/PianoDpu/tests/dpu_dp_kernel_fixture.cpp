@@ -23,10 +23,24 @@ enum { kIOReturnSuccess, kIOReturnBusy, kIOReturnUnsupported, kIOReturnBadArgume
 enum { kIOMapAnywhere = 1, kIOMapInhibitCache = 2 };
 struct IOLock { bool held = false; };
 IOLock requestLock, flipLock;
+using IOSimpleLock = IOLock;
+IOSimpleLock headWatchLock;
 IOLock *IOLockAlloc() { return &requestLock; }
 void IOLockLock(IOLock *);
 void IOLockUnlock(IOLock *);
 bool IOLockTryLock(IOLock *lock) { IOLockLock(lock); return true; }
+IOSimpleLock *IOSimpleLockAlloc() { return &headWatchLock; }
+void IOSimpleLockLock(IOSimpleLock *lock) { IOLockLock(lock); }
+void IOSimpleLockUnlock(IOSimpleLock *lock) { IOLockUnlock(lock); }
+class IOInterruptEventSource {
+ public:
+  unsigned triggers = 0;
+  void interruptOccurred(void *, void *, int)
+  {
+    CHECK(!requestLock.held && headWatchLock.held);
+    ++triggers;
+  }
+};
 
 class OSObject {
  public:
@@ -379,6 +393,9 @@ Request request(Action action)
 void checkRelease(bool early, Fault fault)
 {
   CHECK(startDpScanout(true));
+  IOInterruptEventSource watch, other;
+  CHECK(dpHeadWatch(&watch, true) == kIOReturnSuccess);
+  CHECK(dpHeadWatch(&other, true) == kIOReturnBusy);
   dpPanelReady();
   gStream = Stream::desktop;
   gLive.gcc = kGcc + kGccDispAhb;
@@ -396,12 +413,16 @@ void checkRelease(bool early, Fault fault)
   const auto connection = request(Action::connect);
   if (early) {
     CHECK(connection.result == Result::held);
+    CHECK(watch.triggers == 0);
   } else {
+    CHECK(watch.triggers == 1 && other.triggers == 0);
     CHECK(connection.result == Result::ok && gScanout.head().generation == 1 && gLive.width == 3840 && gLive.height == 2160);
     CHECK(gHeldPipes == pipes && gScanout.heldPipes() == pipes && gLive.coreClock().mdpHz == highHz);
     CHECK(hw.configured && hw.video && gLive.dmaPinned && gLive.bandwidth.pending);
     CHECK(request(Action::disconnect).result == Result::held);
+    CHECK(watch.triggers == 2);
   }
+  CHECK(dpHeadWatch(&watch, false) == kIOReturnSuccess && gHeadWatch == nullptr);
   CHECK(hw.enteredRelease && !hw.observeUnlock && hw.pipesAtLock == pipes);
   CHECK(hw.retired == unsigned(!early) && hw.unconfigured == unsigned(!early) && hw.vbifReleased == unsigned(!early));
   CHECK(!gLive.dmaPinned && !gLive.streamAttempted && !gLive.haltRequested && !gLive.haltAcknowledged);

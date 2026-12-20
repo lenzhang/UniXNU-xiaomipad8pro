@@ -4,6 +4,7 @@
 #include "DpuDpScanout.h"
 
 class OSObject;
+class IOInterruptEventSource;
 
 namespace pianodpu {
 namespace dp {
@@ -35,6 +36,7 @@ bool mapDpDma(unsigned slot, uint32_t bytes, void *&pixels);
 bool retireDpDma(bool fetchRetired);
 void cleanDpDma(const void *, size_t);
 IOReturn dpScanoutRequest(void *request, const void *connection, const void *sourceOrPixels, OSObject *owner);
+IOReturn dpHeadWatch(IOInterruptEventSource *source, bool attach);
 
 }  // namespace dp
 }  // namespace pianodpu

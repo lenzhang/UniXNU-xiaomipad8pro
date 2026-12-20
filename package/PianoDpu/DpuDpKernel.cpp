@@ -24,6 +24,8 @@ constexpr uint32_t kVbifHaltRequest = 0x200, kVbifHaltStatus = 0x204;
 constexpr unsigned kFirstDpXin = 14;
 
 IOLock *gLock;
+IOSimpleLock *gHeadWatchLock;
+IOInterruptEventSource *gHeadWatch;
 Scanout gScanout;
 OSObject *gOwner;
 bool gPanelReady;
@@ -427,8 +429,23 @@ const Backend kBackend{
 bool startDpScanout(bool fixedPanel)
 {
   gStream = streamProfile(pianoirq::bootArg);
-  if (gStream != Stream::off && fixedPanel) gLock = IOLockAlloc();
+  if (gStream != Stream::off && fixedPanel) {
+    gLock = IOLockAlloc();
+    if (gLock) gHeadWatchLock = IOSimpleLockAlloc();
+  }
   return gLock != nullptr;
+}
+
+IOReturn dpHeadWatch(IOInterruptEventSource *source, bool attach)
+{
+  if (!gHeadWatchLock) return kIOReturnUnsupported;
+  // The publisher holds this lock across the trigger. Detach drains a
+  // trigger before the consumer removes and releases its event source.
+  IOSimpleLockLock(gHeadWatchLock);
+  const bool occupied = attach && gHeadWatch && source != gHeadWatch;
+  if (!occupied && (attach || gHeadWatch == source)) gHeadWatch = attach ? source : nullptr;
+  IOSimpleLockUnlock(gHeadWatchLock);
+  return occupied ? kIOReturnBusy : kIOReturnSuccess;
 }
 
 void dpPanelReady()
@@ -522,7 +539,14 @@ IOReturn dpScanoutRequest(void *request, const void *connection, const void *sou
     gOwner = nullptr;
     gLive.source = {};
   }
+  const bool changed = (r->action == Action::connect && r->result == Result::ok) ||
+                       (r->action == Action::disconnect && (r->result == Result::ok || r->result == Result::held));
   IOLockUnlock(gLock);
+  if (changed && gHeadWatchLock) {
+    IOSimpleLockLock(gHeadWatchLock);
+    if (gHeadWatch) gHeadWatch->interruptOccurred(nullptr, nullptr, 0);
+    IOSimpleLockUnlock(gHeadWatchLock);
+  }
   OSSafeReleaseNULL(release);
   return status;
 }

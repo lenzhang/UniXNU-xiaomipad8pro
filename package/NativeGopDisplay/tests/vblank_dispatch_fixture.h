@@ -48,8 +48,14 @@ class OSObject {};
 struct OSDictionary {
     void release() {}
 };
+struct IOInterruptEventSource;
 struct IOService {
     virtual IOReturn callPlatformFunction(const OSSymbol *, bool, void *, void *, void *, void *) { return kIOReturnUnsupported; }
+    IOReturn callPlatformFunction(const char *name, bool wait, void *p1, void *p2, void *p3, void *p4)
+    {
+        const OSSymbol symbol{name};
+        return callPlatformFunction(&symbol, wait, p1, p2, p3, p4);
+    }
     static OSDictionary *serviceMatching(const char *) { static OSDictionary match; return &match; }
     static IOService *copyMatchingService(OSDictionary *);
 };
@@ -64,9 +70,11 @@ IOReturn sendCursor(IOService *, PianoDpuCursorRequest &) { return kIOReturnSucc
 
 namespace pianodpd {
 constexpr const char *kScanoutFunction = "DPScanout";
+constexpr const char *kHeadWatchFunction = "PianoDpuDpHeadWatch";
 }
 namespace dp {
 IOReturn dpScanoutRequest(void *, void *, void *, OSObject *) { return kIOReturnUnsupported; }
+IOReturn dpHeadWatch(IOInterruptEventSource *, bool) { return kIOReturnSuccess; }
 }
 template <class... Args> bool flipFunction(const OSSymbol *, Args...) { return false; }
 IOReturn scaleRecoveryFunction(void *, void *) { return kIOReturnUnsupported; }
@@ -145,6 +153,8 @@ struct NativeGopDisplay : OSObject {
     const OSSymbol *fDpuVblankSymbol = nullptr;
     IOService *fDpuVblank = nullptr;
     IOInterruptEventSource *fVblankIrq;
+    IOInterruptEventSource *fDpHeadEvent = nullptr;
+    bool fDpHeadWatching = false, dpDisconnected = true;
     IOTimerEventSource timer;
     IOTimerEventSource *fVBL = &timer;
     goptimed::VblankPhase fTimedPhase;
@@ -158,7 +168,8 @@ struct NativeGopDisplay : OSObject {
     const char *logTag() const { return ""; }
     bool hardwarePair() const { return fDynamicRefresh && !fBuiltin; }
     bool softwarePaced() const { return fDynamicRefresh && fBuiltin && fRefreshHz != fDpuModeHz; }
-    void pollDpHead() {}
+    bool pollDpHead() { return dpDisconnected; }
+    IOService *getProvider() { return &dpu; }
     void setProperty(const char *, bool) {}
     void messageClients(unsigned, void *) {}
     void darkIdleDark() {}
@@ -177,6 +188,7 @@ struct NativeGopDisplay : OSObject {
     bool vblankArm(bool, bool = false);
     void vblankTick(bool);
     static void vblankIrqFired(OSObject *, IOInterruptEventSource *, int);
+    static void dpHeadChanged(OSObject *, IOInterruptEventSource *, int);
     static void vblFired(OSObject *, IOTimerEventSource *);
     void publishDisplayPower(bool);
     bool deferTimedPresent(IOMFBSwapIORequest *);
@@ -374,6 +386,35 @@ int main()
     testTimedPresentAcrossQueueIdle(irq);
     testTimedIdleStops(irq);
     testPacedVblank(irq);
+
+#if HAS_DP_HEAD_WATCH
+    NativeGopDisplay head;
+    head.fPhysical = true;
+    head.fPlugged = false;
+    now = 0;
+    unsigned wakeups = 0;
+    while (now < 60000000000ull) {
+        head.vblFired(&head, &head.timer);
+        assert(head.timer.due == now + 50000000ull);
+        now = head.timer.due;
+        ++wakeups;
+    }
+    assert(wakeups == 1200);
+    dpu.fDpArena = true;
+    head.fDpHeadEvent = &irq;
+    head.timer.cancelTimeout();
+    head.vblFired(&head, &head.timer);
+    assert(head.fDpHeadWatching && !head.timer.due);   // no timeout anywhere in the minute
+    now += 60000000000ull;
+    head.dpDisconnected = false;
+    head.fPlugged = true;
+    head.dpHeadChanged(&head, &irq, 1);
+    assert(head.timer.due == now + 1000000ull);
+    now = head.timer.due;
+    head.vblFired(&head, &head.timer);
+    assert(head.timer.due == now + 4000000ull);   // connected fallback stays active until IRQ takes over
+    std::puts("GOP DP hotplug: 1200 -> 0 timer wakes per simulated minute, first hotplug schedules a query within 1 ms");
+#endif
 
     const auto *name = OSSymbol::withCStringNoCopy(kPianoDpuVblankFunction);
     assert(dpu.callPlatformFunction(name, false, nullptr, &irq, nullptr, nullptr) == kIOReturnBadArgument);

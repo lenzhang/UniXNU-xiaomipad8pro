@@ -634,6 +634,8 @@ IOReturn PianoDpu::callPlatformFunction(const OSSymbol *name, bool wait, void *p
   IOReturn result = kIOReturnUnsupported;
   if (fDpArena && name && name->isEqualTo(pianodpd::kScanoutFunction))
     return dp::dpScanoutRequest(p1, p2, p3, static_cast<OSObject *>(p4));
+  if (fDpArena && name && name->isEqualTo(pianodpd::kHeadWatchFunction))
+    return dp::dpHeadWatch(static_cast<IOInterruptEventSource *>(p1), p2 != nullptr);
   if (flipFunction(name, p1, p2, p3, p4, &result)) return result;
   if (name && name->isEqualTo(kPianoDpuScaleRecoveryFunction))
     return scaleRecoveryFunction(p1, p2);

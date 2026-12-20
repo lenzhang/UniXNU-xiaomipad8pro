@@ -8,6 +8,7 @@ namespace pianodpd {
 constexpr char kBootArg[] = "piano-dpu-dp";
 constexpr char kScanoutFunction[] = "PianoDpuDpScanout";
 constexpr char kHeadFunction[] = "NativeGopDisplayDpHead";
+constexpr char kHeadWatchFunction[] = "PianoDpuDpHeadWatch";
 constexpr char kSubmitFunction[] = "PianoDpSubmit";
 constexpr uint32_t kVersion = 3;
 
