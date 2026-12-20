@@ -1263,6 +1263,17 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
                         " primary_dwords=" + std::to_string(chunk->wire.base.buffers[0].bytes / sizeof(uint32_t));
                 line += " at_start_us=" + std::to_string(at_start_us) +
                         " at_end_us=" + std::to_string(at_end_us);
+                // The IB's own begin/end samples (always-on counter): GPU time of the pass's
+                // commands, without the kernel job prologue, fence interrupt and wakeup in dur_us.
+                if (ok && chunk->timestamps) {
+                    std::array<uint64_t, 2> ticks{};
+                    std::memcpy(ticks.data(), chunk->timestamps, sizeof(ticks));
+                    if (ticks[0] != UINT64_MAX && ticks[1] != UINT64_MAX) {
+                        namespace timing = a830::detail::timing;
+                        line += " gpu_us=" + std::to_string(timing::counter_delta(ticks[0], ticks[1]) * 1000000 /
+                                                            timing::counter_frequency);
+                    }
+                }
                 if (!ok)
                     line += " status=err";
                 trace->emit(line);
