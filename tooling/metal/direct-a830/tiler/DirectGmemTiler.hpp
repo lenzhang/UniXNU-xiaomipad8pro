@@ -134,10 +134,13 @@ struct VscLayout {
 
 inline constexpr uint32_t initial_draw_pitch = 0x1000 + vsc_pad;
 inline constexpr uint32_t initial_prim_pitch = 0x4000 + vsc_pad;
-inline constexpr uint32_t vsc_overflow_bytes = 8;
+inline constexpr uint32_t vsc_overflow_flag = 1; // low bit of each reported pitch
+inline constexpr uint32_t vsc_overflow_status_bytes = 2 * sizeof(uint32_t);
+inline constexpr uint32_t vsc_overflow_bytes = vsc_overflow_status_bytes + num_vsc_pipes * sizeof(uint32_t);
 
 // Mesa tu6_lazy_init_vsc. Streams are two arrays, followed by the draw-size
-// and visibility tables. Feedback values are the overflowing stream pitches.
+// and visibility tables. The overflow BO holds two tagged pitches followed
+// by all-visible masks for rendering the current pass without bin data.
 std::optional<VscLayout> vsc_layout(uint32_t draw_pitch = initial_draw_pitch,
                                     uint32_t prim_pitch = initial_prim_pitch);
 std::optional<VscLayout> grow_vsc(const VscLayout& previous, uint32_t draw_overflow,

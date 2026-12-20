@@ -27,6 +27,9 @@ constexpr uint32_t max_ib_words = 0xfffff;
 constexpr uint32_t draw_group_const = 10;
 constexpr uint32_t resource_overflow_register = 5;
 constexpr uint32_t concurrent_binning_predicate = 1u << 2;
+constexpr uint32_t vsc_valid_bit = 8;
+constexpr uint32_t vsc_fallback_bit = 9;
+constexpr uint32_t vsc_predicates = (1u << vsc_valid_bit) | (1u << vsc_fallback_bit);
 
 uint32_t lo(uint64_t value) { return uint32_t(value); }
 uint32_t hi(uint64_t value) { return uint32_t(value >> 32); }
@@ -75,9 +78,10 @@ public:
             packet(CP_INDIRECT_BUFFER, {lo(ib.iova), hi(ib.iova), uint32_t(ib.bytes / 4)});
     }
 
-    size_t begin_visibility_test()
+    size_t begin_visibility_test(uint32_t bit = 0)
     {
-        packet(CP_COND_REG_EXEC, {CP_COND_REG_EXEC_0_MODE(PRED_TEST), 0});
+        const uint32_t select = bit ? CP_COND_REG_EXEC_0_PRED_BIT(bit) | CP_COND_REG_EXEC_0_SKIP_WAIT_FOR_ME : 0;
+        packet(CP_COND_REG_EXEC, {CP_COND_REG_EXEC_0_MODE(PRED_TEST) | select, 0});
         return words.size() - 1;
     }
 
@@ -336,7 +340,41 @@ void vsc_bases(Writer& out, uint64_t base, const VscLayout& vsc)
 void overflow_test(Writer& out, uint32_t reg, uint32_t pitch, uint64_t address)
 {
     out.packet(CP_COND_WRITE5, {CP_COND_WRITE5_0_FUNCTION(WRITE_GE) | CP_COND_WRITE5_0_WRITE_MEMORY,
-                               reg, 0, pitch - vsc_pad, UINT32_MAX, lo(address), hi(address), pitch});
+                               reg, 0, pitch - vsc_pad, UINT32_MAX, lo(address), hi(address),
+                               pitch | vsc_overflow_flag});
+}
+
+void load_scratch(Writer& out, uint32_t count, uint64_t address)
+{
+    out.packet(CP_MEM_TO_SCRATCH_MEM, {count, 0, lo(address), hi(address)});
+}
+
+void test_visibility(Writer& out, uint32_t pipe, uint32_t slot, bool skip_wait = true)
+{
+    out.packet(CP_REG_TEST, {A6XX_CP_REG_TEST_0_SCRATCH_MEM_OFFSET(pipe) |
+                             A6XX_CP_REG_TEST_0_SOURCE(SOURCE_SCRATCH_MEM) |
+                             A6XX_CP_REG_TEST_0_BIT(slot) |
+                             (skip_wait ? A6XX_CP_REG_TEST_0_SKIP_WAIT_FOR_ME : 0u)});
+}
+
+// Turnip grows the pitch after fence retirement. For this submission use the
+// freedreno visibility-override path before any tile consumes the bad stream.
+// Keep the transfer predicates enabled with all-visible masks on that path.
+void select_visibility_stream(Writer& out, uint64_t overflow, uint64_t visibility)
+{
+    load_scratch(out, vsc_overflow_status_bytes / sizeof(uint32_t), overflow);
+    out.packet(CP_REG_TEST, {A6XX_CP_REG_TEST_0_PRED_UPDATE, vsc_predicates, 1u << vsc_valid_bit});
+    for (uint32_t stream = 0; stream < 2; ++stream) {
+        test_visibility(out, stream, 0, false);
+        const auto condition = out.begin_visibility_test();
+        out.packet(CP_REG_TEST, {A6XX_CP_REG_TEST_0_PRED_UPDATE, vsc_predicates, 1u << vsc_fallback_bit});
+        out.end_visibility_test(condition);
+    }
+    load_scratch(out, num_vsc_pipes, visibility);
+    const auto fallback = out.begin_visibility_test(vsc_fallback_bit);
+    load_scratch(out, num_vsc_pipes, overflow + vsc_overflow_status_bytes);
+    out.end_visibility_test(fallback);
+    out.packet(CP_SET_VISIBILITY_OVERRIDE, {1});
 }
 
 // tu6_emit_binning_pass and tu6_tile_render_begin, with concurrent binning
@@ -396,14 +434,7 @@ void binning_pass(Writer& out, const Pass& pass, const Plan& plan,
     out.packet(CP_THREAD_CONTROL, {CP_SET_THREAD_BR});
     out.packet(CP_BV_BR_COUNT_OPS, {CP_BV_BR_COUNT_OPS_0_OP(PIPE_BR_WAIT_FOR_BV)});
     vsc_bases(out, resources.vsc.iova, vsc);
-    out.packet(CP_MEM_TO_SCRATCH_MEM, {num_vsc_pipes, 0, lo(visibility), hi(visibility)});
-}
-
-void test_visibility(Writer& out, uint32_t pipe, uint32_t slot)
-{
-    out.packet(CP_REG_TEST, {A6XX_CP_REG_TEST_0_SCRATCH_MEM_OFFSET(pipe) |
-                             A6XX_CP_REG_TEST_0_SOURCE(SOURCE_SCRATCH_MEM) |
-                             A6XX_CP_REG_TEST_0_BIT(slot) | A6XX_CP_REG_TEST_0_SKIP_WAIT_FOR_ME});
+    select_visibility_stream(out, overflow, visibility);
 }
 
 // tu6_emit_tile_select. Edge-pipe rows use the edge pipe's actual width.
@@ -419,6 +450,7 @@ void select_tile(Writer& out, const Plan& plan, Rect tile, uint32_t tile_x, uint
         pipe = tile_y / plan.pipe_h * plan.pipes_x + tile_x / plan.pipe_w;
         const auto p = plan.pipes[pipe];
         slot = (tile_y - p.y) * p.width + tile_x - p.x;
+        const auto valid = out.begin_visibility_test(vsc_valid_bit);
         out.packet(CP_WAIT_FOR_ME);
         out.packet(CP_SET_MODE, {0});
         out.packet(CP_SET_BIN_DATA5_OFFSET, {
@@ -426,8 +458,11 @@ void select_tile(Writer& out, const Plan& plan, Rect tile, uint32_t tile_x, uint
             CP_SET_BIN_DATA5_0_VSC_MASK(1) | CP_SET_BIN_DATA5_0_ABS_MASK(ABS_MASK),
             uint32_t{1} << slot, pipe * vsc->draw_pitch, pipe * 4, pipe * vsc->prim_pitch,
         });
+        out.packet(CP_SET_VISIBILITY_OVERRIDE, {0});
+        out.end_visibility_test(valid);
+    } else {
+        out.packet(CP_SET_VISIBILITY_OVERRIDE, {1});
     }
-    out.packet(CP_SET_VISIBILITY_OVERRIDE, {uint32_t(!vsc)});
     out.packet(CP_SET_MODE, {0});
 }
 
@@ -637,8 +672,11 @@ CommandStream build(const Pass& pass, const Resources& resources)
             out.event(CCU_RESOLVE_CLEAN);
             out.packet(CP_WAIT_FOR_IDLE);
             out.call(resources.draw_ib);
-            if (binned)
+            if (binned) {
+                const auto valid = out.begin_visibility_test(vsc_valid_bit);
                 out.marker(RM6_BIN_END_OF_DRAWS, true);
+                out.end_visibility_test(valid);
+            }
             out.packet(CP_WAIT_FOR_IDLE);
             const auto stores = transfer_tile(out, pass, *layout, region, TilePhase::Store, binned, pipe, slot);
             if (loads || stores) {

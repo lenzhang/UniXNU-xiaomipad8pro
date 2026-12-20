@@ -35,7 +35,7 @@ void check(bool condition, std::string_view message)
 Resources resources()
 {
     return {.binning_ib = {base + 0x1000, 64}, .draw_ib = {base + 0x2000, 128},
-            .vsc = {base + 0x10000, 0x200000}, .vsc_overflow = {base + 0x100, 8}};
+            .vsc = {base + 0x10000, 0x200000}, .vsc_overflow = {base + 0x100, vsc_overflow_bytes}};
 }
 
 Surface surface(uint32_t layer_count, uint32_t pitch, uint32_t rows, uint64_t iova, bool tiled = false)
@@ -181,6 +181,7 @@ struct Transfer {
 struct Tile {
     uint32_t x, y, scissor_top_left, scissor_bottom_right;
     std::vector<Transfer> before_draw, after_draw;
+    bool operator==(const Tile&) const = default;
 };
 
 // Interpret only the outer IB. The two indirect buffers are external shader
@@ -188,12 +189,13 @@ struct Tile {
 struct Execution {
     std::vector<Tile> tiles;
     uint32_t bin_selects = 0, conditional_blocks = 0;
+    uint32_t waits = 0, events = 0;
 };
 
 // Decode the packet stream independently of the writer, validating all
 // address-bearing tiler packets and tracking tile / resolve-group state.
 Execution decode(std::span<const uint32_t> words, const Plan& plan,
-                 const Resources& r, bool visible = true)
+                 const Resources& r, bool visible = true, uint32_t overflow = 0)
 {
     Execution result;
     std::map<uint32_t, uint32_t> reg;
@@ -202,9 +204,10 @@ Execution decode(std::span<const uint32_t> words, const Plan& plan,
     const auto qword = [](std::span<const uint32_t> data) { return uint64_t(data[0]) | (uint64_t(data[1]) << 32); };
     bool in_tile = false, drew = false, resolve_pending = false, closed = false;
     bool saw_binning_start = false, saw_binning_end = false, saw_bv = false, saw_wait = false;
-    bool scratch_ready = false, cb_disabled = false, render_cleanup = false;
+    bool scratch_ready = false, cb_disabled = false, render_cleanup = false, override = false;
+    bool all_visible = visible;
     uint32_t thread = 0, scratch_pipe = 0, scratch_slot = 0, condition = 0;
-    uint32_t pipe_count = 0, predicate_count = 0;
+    uint32_t pipe_count = 0, predicates = 0, scratch_count = 0;
     uint32_t expected_pipe = 0, expected_slot = 0;
     while (!words.empty()) {
         const auto size_before = words.size();
@@ -245,7 +248,7 @@ Execution decode(std::span<const uint32_t> words, const Plan& plan,
                 result.tiles.push_back({});
                 break;
             case 0x85:
-                check(plan.hw_binning && in_tile && drew, "binned draw ends on the active tile");
+                check(plan.hw_binning && !overflow && in_tile && drew, "binned draw ends on the active tile");
                 break;
             case 7:
                 check(in_tile && !resolve_pending, "tile ends after all groups close");
@@ -269,7 +272,8 @@ Execution decode(std::span<const uint32_t> words, const Plan& plan,
             check(pipe < plan.pipes_x * plan.pipes_y &&
                   data[1] == (prim ? REG_A6XX_VSC_PIPE_DATA_PRIM_SIZE(pipe) : REG_A6XX_VSC_PIPE_DATA_DRAW_SIZE(pipe)) &&
                   data[2] == 0 && data[3] == stride - 64 && data[4] == UINT32_MAX &&
-                  qword(data.subspan(5, 2)) == r.vsc_overflow.iova + (prim ? 4 : 0) && data[7] == stride,
+                  qword(data.subspan(5, 2)) == r.vsc_overflow.iova + (prim ? 4 : 0) &&
+                  data[7] == (stride | 1u),
                   "bounded per-pipe overflow write");
             ++pipe_count;
             break;
@@ -278,17 +282,28 @@ Execution decode(std::span<const uint32_t> words, const Plan& plan,
             check(data.size() == 3 && qword(data.subspan(1, 2)) == vsc_vis &&
                   data[0] == (REG_A6XX_VSC_CHANNEL_VISIBILITY(0) | (32u << 18)), "visibility capture address");
             break;
-        case CP_MEM_TO_SCRATCH_MEM:
-            check(data.size() == 4 && saw_wait && data[0] == 32 && data[1] == 0 &&
-                  qword(data.subspan(2, 2)) == vsc_vis, "copy 32 visibility masks into scratch");
-            scratch_ready = true;
+        case CP_MEM_TO_SCRATCH_MEM: {
+            check(data.size() == 4 && saw_wait && data[1] == 0, "BR loads visibility scratch");
+            const auto address = qword(data.subspan(2, 2));
+            if (!scratch_count) {
+                check(data[0] == 2 && address == r.vsc_overflow.iova, "read two overflow status words");
+            } else if (scratch_count == 1) {
+                check(data[0] == 32 && address == vsc_vis, "copy 32 visibility masks into scratch");
+                scratch_ready = true;
+            } else {
+                check(overflow && scratch_count == 2 && data[0] == 32 &&
+                      address == r.vsc_overflow.iova + 8, "overflow installs all-visible masks");
+                all_visible = true;
+            }
+            ++scratch_count;
             break;
+        }
         case CP_BV_BR_COUNT_OPS:
             check(data.size() == 1 && data[0] == PIPE_BR_WAIT_FOR_BV && saw_bv && thread == 1, "BR waits for BV");
             saw_wait = true;
             break;
         case CP_SET_BIN_DATA5_OFFSET: {
-            check(data.size() == 5 && in_tile && scratch_ready, "Gen8 absolute-mask bin selection");
+            check(data.size() == 5 && in_tile && scratch_ready && !overflow, "Gen8 absolute-mask bin selection");
             const uint32_t xy = reg.at(REG_A6XX_RB_WINDOW_OFFSET);
             const uint32_t x = (xy & 0x7fff) / plan.tile_width, y = (xy >> 16) / plan.tile_height;
             check(x < plan.tiles_x && y < plan.tiles_y, "selected tile inside the grid");
@@ -308,24 +323,34 @@ Execution decode(std::span<const uint32_t> words, const Plan& plan,
         }
         case CP_REG_TEST:
             if (data.size() == 3) {
-                check(!in_tile && thread == 1 && data[0] == 0x80000000 && data[1] == 4 && data[2] == 0,
-                      "clear the concurrent-binning predicate");
-                cb_disabled = true;
+                check(!in_tile && thread == 1 && data[0] == 0x80000000, "update BR predicates");
+                if (data[1] == 4 && data[2] == 0)
+                    cb_disabled = true;
+                else
+                    check(saw_wait && data[1] == 0x300 && (data[2] == 0x100 || data[2] == 0x200),
+                          "select healthy stream or fallback");
+                predicates = (predicates & ~data[1]) | (data[2] & data[1]);
                 break;
             }
-            check(data.size() == 1 && in_tile && plan.hw_binning && scratch_ready, "visibility test uses populated scratch");
+            check(data.size() == 1 && plan.hw_binning && scratch_count, "test uses populated scratch");
             scratch_pipe = data[0] & 0x3f;
             scratch_slot = (data[0] >> 20) & 31;
-            check(scratch_pipe == expected_pipe && scratch_slot == expected_slot &&
-                  (data[0] & A6XX_CP_REG_TEST_0_SKIP_WAIT_FOR_ME), "conditional test selects this tile's visibility");
-            ++predicate_count;
+            if (!in_tile) {
+                check(!scratch_ready && scratch_slot == 0 && scratch_pipe < 2, "test each tagged overflow word");
+                predicates = (predicates & ~1u) | ((overflow >> scratch_pipe) & 1u);
+            } else {
+                check(scratch_ready && (overflow || (scratch_pipe == expected_pipe && scratch_slot == expected_slot)) &&
+                      (data[0] & A6XX_CP_REG_TEST_0_SKIP_WAIT_FOR_ME), "test this tile's visibility");
+                predicates = (predicates & ~1u) | uint32_t(all_visible);
+            }
             break;
         case CP_COND_REG_EXEC: {
-            check(data.size() == 2 && !inside_condition && predicate_count != 0 &&
-                  data[0] == (1u << 28) && data[1] && data[1] < words.size(), "bounded load/store condition");
-            ++result.conditional_blocks;
-            --predicate_count;
-            if (visible)
+            check(data.size() == 2 && !inside_condition && (data[0] >> 28) == 1 &&
+                  data[1] && data[1] < words.size(), "bounded predicate block");
+            const auto predicate = (data[0] >> 18) & 31u;
+            if (in_tile && predicate == 0)
+                ++result.conditional_blocks;
+            if (predicates & (1u << predicate))
                 condition = data[1];
             else
                 words = words.subspan(data[1]);
@@ -337,7 +362,8 @@ Execution decode(std::span<const uint32_t> words, const Plan& plan,
             check(thread == 1 && qword(data) == expected.iova && data[2] * 4 == expected.bytes,
                   "IB call stays within supplied BO");
             if (in_tile) {
-                check(!drew && !resolve_pending, "draw consumes completed loads");
+                check(!drew && !resolve_pending && override == (!plan.hw_binning || bool(overflow)),
+                      "each tile draws once with completed loads and safe visibility");
                 drew = true;
             } else {
                 check(saw_binning_start && !saw_binning_end, "binning IB between VSC events");
@@ -346,6 +372,7 @@ Execution decode(std::span<const uint32_t> words, const Plan& plan,
         }
         case CP_EVENT_WRITE7:
             check(!data.empty(), "event has an opcode");
+            ++result.events;
             switch (data[0] & 255) {
             case VSC_BINNING_START: {
                 const auto dims = reg.at(0x0c02);
@@ -423,19 +450,24 @@ Execution decode(std::span<const uint32_t> words, const Plan& plan,
             check(data.size() == 3 && !in_tile && data[0] == ((1u << 17) | (10u << 24)) &&
                   data[1] == 0 && data[2] == 0, "binning constant state cleared");
             break;
-        case CP_SET_VISIBILITY_OVERRIDE: case CP_SET_MODE:
+        case CP_SET_VISIBILITY_OVERRIDE:
+            check(data.size() == 1 && data[0] <= 1, "visibility override");
+            override = data[0];
+            break;
+        case CP_SET_MODE:
         case CP_SKIP_IB2_ENABLE_GLOBAL: case CP_SKIP_IB2_ENABLE_LOCAL:
             check(data.size() == 1 && data[0] <= 1, "mode packet");
             break;
         case CP_WAIT_FOR_IDLE: case CP_WAIT_FOR_ME: case CP_WAIT_MEM_WRITES:
             check(data.empty(), "wait packet");
+            ++result.waits;
             break;
         default: throw std::runtime_error("unexpected tiler opcode");
         }
     }
     check(closed && !in_tile && !resolve_pending && !condition, "closed GMEM stream");
     check(!plan.hw_binning || (saw_bv && saw_wait && pipe_count == plan.pipes_x * plan.pipes_y * 2 &&
-                              result.bin_selects == result.tiles.size()), "complete binned lifecycle");
+                              result.bin_selects == (overflow ? 0 : result.tiles.size())), "complete binned lifecycle");
     check(reg.at(0x88e5) == 0x00ccc24cu, "CCU raw-offset encoding");
     check(reg.at(0x9315) == 2654208 && reg.at(0x9317) == 2506752 && reg.at(0x9319) == 2949120,
           "raw VPC offsets inside 3 MiB GMEM");
@@ -621,10 +653,24 @@ void simulation()
     const auto bindings = resources();
     const auto stream = build(pass, bindings);
     const auto execution = decode(stream.words, stream.layout, bindings);
+    const auto fallback = decode(stream.words, stream.layout, bindings, false, 3);
+    check(fallback.tiles == execution.tiles && fallback.events == execution.events &&
+          fallback.bin_selects == 0 && execution.waits == fallback.waits + execution.bin_selects,
+          "overflow ignores invalid visibility and executes the same ordered tile loads, draws and stores");
+    const auto transfers = [](const Execution& run) {
+        return std::accumulate(run.tiles.begin(), run.tiles.end(), size_t{0}, [](size_t n, const Tile& tile) {
+            return n + tile.before_draw.size() + tile.after_draw.size();
+        });
+    };
+    std::cout << "VSC fallback, normal -> overflow: tiles " << execution.tiles.size() << " -> " << fallback.tiles.size()
+              << ", bin selects " << execution.bin_selects << " -> " << fallback.bin_selects
+              << ", waits " << execution.waits << " -> " << fallback.waits
+              << ", events " << execution.events << " -> " << fallback.events
+              << ", transfers " << transfers(execution) << " -> " << transfers(fallback) << '\n';
     using Pixel = std::array<uint32_t, 4>;
     using PixelAddress = std::array<uint64_t, 3>; // surface/layer address, tile X and tile Y
     std::map<PixelAddress, Pixel> memory;
-    for (const auto& tile : execution.tiles) {
+    for (const auto& tile : fallback.tiles) {
         std::map<uint32_t, Pixel> gmem;
         for (const auto& op : tile.before_draw) {
             Pixel color{};
@@ -696,6 +742,9 @@ void invalid()
     auto invalid_bindings = bindings;
     invalid_bindings.vsc.bytes = 659711;
     check(build(initial, invalid_bindings).error == BuildError::InvalidVsc, "short VSC scratch");
+    invalid_bindings = bindings;
+    invalid_bindings.vsc_overflow.bytes = vsc_overflow_bytes - 4;
+    check(build(initial, invalid_bindings).error == BuildError::InvalidVsc, "short overflow mask backing");
     invalid_bindings = bindings;
     invalid_bindings.vsc_overflow.iova = bindings.vsc.iova;
     check(build(initial, invalid_bindings).error == BuildError::Aliasing, "overflow words cannot alias VSC data");

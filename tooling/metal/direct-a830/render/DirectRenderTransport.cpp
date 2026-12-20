@@ -339,6 +339,7 @@ void flush_imports(const Chunk& chunk, bool after)
 }
 
 std::atomic<uint64_t> gmem_transfer_events_skipped{0};
+std::atomic<uint64_t> vsc_fallbacks{0}, vsc_pitch_growths{0};
 std::atomic<uint64_t> empty_sysmem_passes_elided{0};
 std::atomic<uint64_t> sysmem_batch_sync_pairs_folded{0};
 std::atomic<uint64_t> blit_transient_bo_reuses{0};
@@ -464,6 +465,16 @@ size_t submit_buffer_count(std::span<const Access> accesses) noexcept
 uint64_t skipped_gmem_transfer_events() noexcept
 {
     return gmem_transfer_events_skipped.load(std::memory_order_relaxed);
+}
+
+uint64_t vsc_fallback_count() noexcept
+{
+    return vsc_fallbacks.load(std::memory_order_relaxed);
+}
+
+uint64_t vsc_pitch_growth_count() noexcept
+{
+    return vsc_pitch_growths.load(std::memory_order_relaxed);
 }
 
 uint64_t elided_sysmem_passes() noexcept
@@ -1043,22 +1054,26 @@ tiler::VscLayout Device::vsc_layout() const
     return *tiler::vsc_layout();
 }
 
-void Device::grow_vsc(uint32_t used_draw_pitch, uint32_t used_prim_pitch, uint32_t draw_overflow,
+bool Device::grow_vsc(uint32_t used_draw_pitch, uint32_t used_prim_pitch, uint32_t draw_overflow,
                       uint32_t prim_overflow)
 {
     const auto used = tiler::vsc_layout(used_draw_pitch ? used_draw_pitch : tiler::initial_draw_pitch,
                                         used_prim_pitch ? used_prim_pitch : tiler::initial_prim_pitch);
     const auto grown = used ? tiler::grow_vsc(*used, draw_overflow, prim_overflow) : std::nullopt;
     if (!grown)
-        return;
+        return false;
     const auto raise = [](std::atomic<uint32_t>& pitch, uint32_t want, uint32_t initial) {
         want = std::min(want, max_vsc_growth * (initial - tiler::vsc_pad) + tiler::vsc_pad);
         uint32_t current = pitch.load();
-        while (current < want && !pitch.compare_exchange_weak(current, want)) {
+        while (current < want) {
+            if (pitch.compare_exchange_weak(current, want))
+                return true;
         }
+        return false;
     };
-    raise(vsc_draw_pitch, grown->draw_pitch, tiler::initial_draw_pitch);
-    raise(vsc_prim_pitch, grown->prim_pitch, tiler::initial_prim_pitch);
+    const bool draw_grew = raise(vsc_draw_pitch, grown->draw_pitch, tiler::initial_draw_pitch);
+    const bool prim_grew = raise(vsc_prim_pitch, grown->prim_pitch, tiler::initial_prim_pitch);
+    return draw_grew || prim_grew;
 }
 
 uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelined, bool trace_submit)
@@ -1134,8 +1149,11 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
                 ++sequence;
             wire.manifest_seq = sequence;
         }
-        if (chunk.overflow)
-            std::memset(chunk.overflow->cpu, 0, tiler::vsc_overflow_bytes);
+        if (chunk.overflow) {
+            std::memset(chunk.overflow->cpu, 0, tiler::vsc_overflow_status_bytes);
+            std::memset(chunk.overflow->cpu + tiler::vsc_overflow_status_bytes, 0xff,
+                        tiler::vsc_overflow_bytes - tiler::vsc_overflow_status_bytes);
+        }
         std::memset(chunk.timestamps, 0xff, 2 * sizeof(uint64_t));
         flush_imports(chunk, false);
         if (!chunk.descriptor_trace.empty() && trace && trace->descriptors()) {
@@ -1300,10 +1318,18 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
                 std::array<uint32_t, 2> overflow;
                 std::memcpy(overflow.data(), chunk.overflow->cpu, sizeof(overflow));
                 if (overflow[0] || overflow[1]) {
-                    grow_vsc(chunk.vsc_draw_pitch, chunk.vsc_prim_pitch, overflow[0], overflow[1]);
-                    throw VisibilityOverflow{};
-                }
-                if (const auto& visibility = chunk.transfer_visibility) {
+                    const bool grew = grow_vsc(chunk.vsc_draw_pitch, chunk.vsc_prim_pitch,
+                        overflow[0] & ~tiler::vsc_overflow_flag, overflow[1] & ~tiler::vsc_overflow_flag);
+                    vsc_fallbacks.fetch_add(1, std::memory_order_relaxed);
+                    if (grew)
+                        vsc_pitch_growths.fetch_add(1, std::memory_order_relaxed);
+                    if (emit_submit)
+                        trace->emit("gmem-vsc-fallback pass=" + std::to_string(chunk.trace_pass) +
+                                    " chunk=" + std::to_string(index) +
+                                    " draw=" + std::to_string(bool(overflow[0])) +
+                                    " prim=" + std::to_string(bool(overflow[1])) +
+                                    " grew=" + std::to_string(grew));
+                } else if (const auto& visibility = chunk.transfer_visibility) {
                     std::array<uint32_t, tiler::num_vsc_pipes> bits;
                     std::memcpy(bits.data(), visibility->table, sizeof(bits));
                     uint32_t empty_tiles = 0;
@@ -1315,7 +1341,7 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
             }
         }
     }
-    // Never publish the temporary on a failed fence or visibility replay.
+    // Publish temporary attachments only after all fences succeed.
     for (const auto& copy : commands->after) copy();
     for (const auto& access : commands->transfer_accesses)
         if (access.allocation->imported && (access.flags & NativeAdrenoAccessFlagWrite))

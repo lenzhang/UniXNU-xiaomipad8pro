@@ -275,7 +275,7 @@ void compose_tiled_pass(std::span<const uint32_t> binning, std::span<const uint3
         .binning_ib = {0x8000000, bin_ib.size() * sizeof(uint32_t)},
         .draw_ib = {0x8100000, draw.size() * sizeof(uint32_t)},
         .vsc = {0x8200000, 0x200000},
-        .vsc_overflow = {0x8500000, 8},
+        .vsc_overflow = {0x8500000, tiler::vsc_overflow_bytes},
     };
     const auto tiled = tiler::build(pass, resources);
     check(tiled.error == tiler::BuildError::None && tiled.layout.hw_binning && !tiled.layout.use_sysmem,
