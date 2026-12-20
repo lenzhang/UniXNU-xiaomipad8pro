@@ -115,7 +115,7 @@ int cdevsw_setkqueueok(int, const struct cdevsw *, int);
 int kernel_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
 // k27 0171: the kernel owns the shared wait word. Log publications from the selected ring are coalesced before they kick it.
 extern uint32_t piano_usb_wake_generation;
-void piano_usb_log_select(bool live, bool msgbuf);
+bool piano_usb_log_select(bool live, bool msgbuf);
 }
 
 class PianoUsbHID;   // the HID input devices (piano-usb-hid=1), below
@@ -446,7 +446,7 @@ struct LogTail {
   const volatile uint32_t *hdr;
   const volatile uint8_t *data;
   uint32_t cap, startWord, sizeWord;
-  bool ok, msgbuf;
+  bool ok, msgbuf, eventWake;
   LogCursor cur;
   uint64_t lostShown;   // cur.lost as last reported on the console
 
@@ -501,6 +501,7 @@ void logInit()
     note("log source: the kernel message buffer (%u bytes)", gLog.cap);
   }
   if (gLog.ok) gLog.cur.init(gLog.cap, gLog.start(), gLog.size(), nowNs() / 1000);
+  gLog.eventWake = piano_usb_log_select(false, gLog.msgbuf);
 }
 
 void consoleClosed();   // below the gadget
@@ -2418,11 +2419,13 @@ bool attachCoreInterrupt()
   const IOReturn r = gIrqLine.attach(id, false, coreInterrupt, nullptr);
   if (r != kIOReturnSuccess) gIrqGate.disable();
   const uint32_t rb = gIrqLine.readback;
-  gHal.note("irq: SPI %u (INTID %u, level) %s (%#x): readback %#x (group 1 %u, enabled %u, edge %u, priority %#x), router %#llx; %s",
-            pianoirq::kSpiDwc3, id, r == kIOReturnSuccess ? "attached" : "NOT attached", r, rb, rb & 1, (rb >> 1) & 1, (rb >> 2) & 1,
-            (rb >> 8) & 0xff, (unsigned long long)gIrqLine.router,
-            r == kIOReturnSuccess ? "events wake the USB thread (periods: busy 10 ms, port open 250 ms, configured 200 ms, no host 1 s)"
-                                  : "polled instead");
+  const bool attached = r == kIOReturnSuccess, logNotifies = !gLog.ok || gLog.eventWake;
+  const auto &periods = attached ? kIrqPeriods : kPolledPeriods;
+  gHal.note("irq: SPI %u (INTID %u, level) %s (%#x): readback %#x (group 1 %u, enabled %u, edge %u, priority %#x), router %#llx; %s "
+            "(periods: busy %u ms, port open %u ms, configured %u ms, no host %u ms)",
+            pianoirq::kSpiDwc3, id, attached ? "attached" : "NOT attached", r, rb, rb & 1, (rb >> 1) & 1, (rb >> 2) & 1,
+            (rb >> 8) & 0xff, (unsigned long long)gIrqLine.router, attached ? "events wake the USB thread" : "polled instead",
+            periods.busy, usbPeriodMs(UsbTier::open, attached, logNotifies), periods.attached, periods.idle);
   return r == kIOReturnSuccess;
 }
 
@@ -2887,7 +2890,7 @@ void usbThread(void *prepared, wait_result_t)
     a.sinceEventMs = now - lastEvent;
     gTier = usbTier(a);
     ++passes[unsigned(gTier)];
-    const uint32_t fallback = periodMs(gTier, gIrqMode && !kept ? kIrqPeriods : kPolledPeriods);
+    const uint32_t fallback = usbPeriodMs(gTier, gIrqMode && !kept, !gLog.ok || gLog.eventWake);
     // LogCursor samples a racing writer twice. Follow up once its 1 ms settle window elapses.
     const bool settle = log.needsSettleWait() && !dwc3::linkSuspended(a.linkState);
     uint32_t period = settle ? uint32_t(LogCursor::kSettleUs / 1000) : fallback;

@@ -51,6 +51,11 @@ constexpr uint32_t periodMs(UsbTier t, const UsbPeriods &p)
   return t == UsbTier::busy ? p.busy : t == UsbTier::open ? p.open : t == UsbTier::attached ? p.attached : p.idle;
 }
 
+constexpr uint32_t usbPeriodMs(UsbTier tier, bool irq, bool logNotifies)
+{
+  return periodMs(tier, irq && (tier != UsbTier::open || logNotifies) ? kIrqPeriods : kPolledPeriods);
+}
+
 // Once the reset budget is spent, a new session rearms it after an observed
 // disconnect and reconnect, or when the worker parks for system sleep.
 class UsbRecovery {

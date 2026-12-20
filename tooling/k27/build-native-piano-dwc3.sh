@@ -17,12 +17,32 @@ HID=$K27_HEADER_ROOT/inc-hid NET=$K27_HEADER_ROOT/inc-net-piano
 "$D/package/common/tests/run.sh"      # PianoIrq.h: the interrupt helpers' facts and state machines
 "$D/package/PianoDwc3/tests/run.sh"   # host tests: gadget core (+ NCM), NTB16, TX FIFO plan, SMMU planner, input parser, wait tiers
 "$D/package/include/tests/run-hid-activity-host.sh" >&2   # the user-activity tickle after a report macOS took (ledger 25): hidSend, compiled out of this source
+log_wake_source=
+# CI also builds against a k27 reference kernel. Use its actual symbols, including when the kernel is an embedded fileset.
+if [ -f "$KERNEL" ] && ! python3 -B - "$D" "$KERNEL" <<'PY'
+from pathlib import Path
+import runpy
+import sys
+
+macho = runpy.run_path(str(Path(sys.argv[1]) / 'tooling/k27/check-kext-imports.py'))
+needed = {'_piano_usb_log_select', '_piano_usb_wake_generation'}
+for name, kind, _ in macho['symbols'](Path(sys.argv[2]).read_bytes()):
+    if not kind & macho['N_STAB'] and kind & macho['N_TYPE'] == macho['N_SECT']:
+        needed.discard(name)
+sys.exit(bool(needed))
+PY
+then
+  log_wake_source=$D/package/PianoDwc3/LogWakeFallback.cpp
+fi
 python3 "$D/tooling/k27/build-native-kext.py" PianoDwc3 "$D/package/PianoDwc3/PianoDwc3.cpp" "$D/package/PianoDwc3/PianoUsbNet.cpp" \
   "$D/package/PianoDwc3/UsbIdentity.cpp" \
-  "$D/tooling/k27/NativeKextGlue.cpp" \
+  "$D/tooling/k27/NativeKextGlue.cpp" ${log_wake_source:+"$log_wake_source"} \
   -I "$D/package/PianoDwc3" -I "$D/package/PianoKeyboard" -I "$D/package/PianoBacklight" -I "$D/package/PianoBluetooth" -I "$D/package/PianoPower" \
   -I "$HID" -I "$NET" -I "$K27_HEADER_ROOT/inc-gfx" -I "$K27_HEADER_ROOT/storage-abi/include" \
   -D U:TARGET_OS_OSX -D TARGET_OS_OSX=1 --obj "${K27_OBJ:-k27-native-obj}"
+# The CI artifact bundles all objects in this directory after building both kernel lines.
+fallback_object=$D/out/native-kexts/PianoDwc3/LogWakeFallback.o
+if [ -z "$log_wake_source" ] && [ -f "$fallback_object" ]; then unlink "$fallback_object"; fi
 # The unit identity's storage is UsbIdentity.cpp's, one external definition (its comment): the kernel recipe's -fapple-kext makes
 # an inline function's static TU-local, and 6f0b5a8e's header-only static split the kext — PianoDwc3.o took the per-unit serial
 # (the ADT read mutates it) while PianoUsbNet.o constant-folded the legacy MAC into getHardwareAddress (pad1, 2026-12-02: serial

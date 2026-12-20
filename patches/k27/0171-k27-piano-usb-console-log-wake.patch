@@ -57,7 +57,7 @@ diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
  kern_return_t console_serial_test(void);
  kern_return_t console_serial_parallel_log_tests(void);
  #endif
-@@ -557,6 +560,75 @@
+@@ -557,6 +560,76 @@
  static uint32_t console_pstore_early_len;
  static bool console_pstore_wanted = true;       /* cleared by pstore-console=0 or a refused region */
 
@@ -72,10 +72,10 @@ diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
 +static unsigned int piano_usb_log_source;
 +enum { PIANO_USB_LOG_OFF, PIANO_USB_LOG_PSTORE, PIANO_USB_LOG_MSGBUF };
 +
-+void piano_usb_log_select(bool live, bool msgbuf);
++bool piano_usb_log_select(bool live, bool msgbuf);
 +void piano_usb_msgbuf_written(void);
 +
-+void
++bool
 +piano_usb_log_select(bool live, bool msgbuf)
 +{
 +	unsigned int source = !live ? PIANO_USB_LOG_OFF :
@@ -83,6 +83,7 @@ diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
 +	if (os_atomic_load(&piano_usb_log_source, relaxed) != source) {
 +		(void)os_atomic_xchg(&piano_usb_log_source, source, acq_rel);
 +	}
++	return true;
 +}
 +
 +static void
@@ -133,7 +134,7 @@ diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
  static void
  console_pstore_put(const char *str, int size)
  {
-@@ -586,6 +658,7 @@
+@@ -586,6 +659,7 @@
  		console_pstore_hdr[5 + 2 * k] = (uint32_t)(total < console_pstore_cap ? total : console_pstore_cap);
  	}
  	__builtin_arm_dsb(0xf);
