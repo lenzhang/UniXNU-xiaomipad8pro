@@ -3522,9 +3522,13 @@ void dcvsQueueRow(void *)
             nowUs(),s.residencyTotalNs[0]/1000,s.residencyTotalNs[1]/1000,s.residencyTotalNs[2]/1000,s.residencyTotalNs[3]/1000,
             s.residencyTotalNs[4]/1000,s.residencyTotalNs[5]/1000,s.residencyTotalNs[6]/1000,s.residencyTotalNs[7]/1000,
             s.residencyTotalNs[8]/1000,s.residencyTotalNs[9]/1000,s.residencyTotalNs[10]/1000,s.residencyTotalNs[11]/1000,s.residencyHighLongestNs/1000,s.residency607LongestNs/1000);
-        if(gQualification.r3b())qualLog("R3b WORK at-us=%llu submitted=%u completed=%u missed=%u q-us=%u q-max=%u depth=%u polled=%u rs-jobs=%u rs-us=%u ext-jobs=%u ext-busy-us=%u ext-max-us=%u",
+        if(gQualification.r3b())qualLog("R3b WORK at-us=%llu submitted=%u completed=%u missed=%u q-us=%u q-max=%u depth=%u polled=%u rs-jobs=%u rs-us=%u ext-jobs=%u ext-busy-us=%u ext-max-us=%u fw-jobs=%u fw-us=%u fw-max-us=%u fw-over4=%u",
             nowUs(),queue.submitted,queue.completed,queue.missed,queue.avg_us,queue.max_us,queue.depth,queue.polled,
-            queue.rs_jobs,queue.rs_avg_us,queue.ext_jobs,queue.ext_busy_us,queue.ext_max_us);
+            queue.rs_jobs,queue.rs_avg_us,queue.ext_jobs,queue.ext_busy_us,queue.ext_max_us,
+            /* fw: the app (external) GPU work still ahead of a render-server job in the one ring when it was stamped
+             * (preemption phase 0 attribution). Was only in the diagnostic meter line; pad2 Step 81 needed it to tell a
+             * compositor frame queued behind an app frame from GPU saturation (RCA-frame-pacing-1220 round 3). */
+            queue.fw_jobs,queue.fw_avg_us,queue.fw_max_us,queue.fw_over4);
 #ifdef ADRENO830_MACOS
         HostVotes votes;
 #endif
