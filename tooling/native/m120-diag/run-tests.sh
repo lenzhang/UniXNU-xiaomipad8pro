@@ -4,6 +4,8 @@ set -euo pipefail
 dir=$(cd "$(dirname "$0")" && pwd)
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 compiler=${CXX:-c++}
 flags=(-std=c++17 -Wall -Wextra -Werror)

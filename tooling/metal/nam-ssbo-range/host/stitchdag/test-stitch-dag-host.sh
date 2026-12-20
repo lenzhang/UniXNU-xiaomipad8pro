@@ -85,6 +85,8 @@ if [ "$#" -eq 0 ]; then
     turnip=$(realpath "$turnip_input")
     out=$(mktemp -d "${TMPDIR:-/tmp}/stitch-dag-host.XXXXXX")
     trap 'rm -rf "$out"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     if [ -n "$hostsim_input" ]; then
         hostsim=$(realpath "$hostsim_input")
     else

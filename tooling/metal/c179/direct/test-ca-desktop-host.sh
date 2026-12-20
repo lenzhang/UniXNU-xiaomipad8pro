@@ -69,6 +69,8 @@ if [ "$#" -eq 0 ]; then
     build=$(cd "$build" && pwd) || exit 1
     out=$(mktemp -d "${TMPDIR:-/tmp}/ca-desktop-host.XXXXXX") || exit 1
     trap 'rm -rf "$out"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     build_lib="$build/src/piano-direct-a830/libpiano_a830_direct.dylib"
     build_arch=$(xcrun lipo -archs "$build_lib") || exit 1
     if [ -n "${DIRECT_BUNDLE:-}" ]; then

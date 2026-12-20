@@ -40,6 +40,8 @@ if [ -n "${2:-}" ]; then
 else
     work=$(mktemp -d "${TMPDIR:-/tmp}/nam-cache-sweep.XXXXXX")
     trap 'rm -rf "$work"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 fi
 
 patches_dir=$scope/source/bridge-inputs/patches

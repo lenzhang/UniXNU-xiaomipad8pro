@@ -34,6 +34,8 @@ echo "LINEAGE_TREE: $tree"
 patches=$scope/source/bridge-inputs/patches
 work=$(mktemp -d "${TMPDIR:-/tmp}/nam-reflection-rate-map.XXXXXX")
 trap 'rm -rf "$work"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 cp -Rc "$tree" "$work/translator"
 export PATH="$user_home/.cargo/bin:$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:$PATH"
 export CARGO_HOME=${CARGO_HOME:-$user_home/.cargo} RUSTUP_HOME=${RUSTUP_HOME:-$user_home/.rustup}

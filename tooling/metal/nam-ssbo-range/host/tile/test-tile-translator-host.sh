@@ -31,6 +31,8 @@ fi
 echo "LINEAGE_TREE: $tree"
 work=$(mktemp -d "${TMPDIR:-/tmp}/nam-tile-translator.XXXXXX")
 trap 'rm -rf "$work"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 cp -Rc "$tree" "$work/translator"
 export PATH="$user_home/.cargo/bin:$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:$PATH"
 export CARGO_HOME=${CARGO_HOME:-$user_home/.cargo} RUSTUP_HOME=${RUSTUP_HOME:-$user_home/.rustup}

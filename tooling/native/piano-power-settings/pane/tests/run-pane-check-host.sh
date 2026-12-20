@@ -27,8 +27,10 @@ verdict() {
 }
 old_verdict() { grep -q 'mapped file is not' "$1" && echo FAIL || echo PASS; }   # the pre-K23-fix verdict
 
-fx=$(mktemp -d /tmp/pane-check-host-XXXXXX)
+fx=$(mktemp -d "${TMPDIR:-/tmp}/pane-check-host-XXXXXX")
 trap 'rm -rf "$fx"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # F1 = the real false-FAIL capture (runs/20261201-222913-c17-checks/c17-pane-log.txt): header + log(1)'s own echo, zero refusals.
 cat > "$fx/f1" <<'EOF'

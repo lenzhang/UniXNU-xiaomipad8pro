@@ -67,6 +67,8 @@ if [ "$#" -ge 2 ]; then
 else
     out=$(mktemp -d "${TMPDIR:-/tmp}/lazy-engine-host.XXXXXX")
     trap 'rm -rf "$out"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 fi
 
 # Exercise the installed frontend's actual routing and local NSError methods.
@@ -76,6 +78,8 @@ inputs="$root/tooling/metal/nam-ssbo-range/source/build/c179-frontend-inputs"
 (
     stage=$(mktemp -d "$out/pure-link.XXXXXXXX")
     trap 'rm -rf "$stage"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     mkdir "$stage/work"
     ln -s "$inputs/AdrenoMetal" "$stage/work/frontend"
     ln -s "$inputs/piano" "$stage/work/piano"

@@ -4,6 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 flags=(-O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all)
 xcrun clang -std=c11 "${flags[@]}" sync_policy_host.c -o "$out/sync_policy_host"
 "$out/sync_policy_host"

@@ -17,6 +17,8 @@ cleanup() {
   rm -rf "$out"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 fail() {
   echo "FAIL: $*"
   exit 1

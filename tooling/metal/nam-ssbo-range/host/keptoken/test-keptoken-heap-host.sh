@@ -12,8 +12,8 @@
 # malloc_zone_statistics(NULL) size_in_use before and after. Expected: "before" FAILS (the heap grows by one pthread
 # mutex box a token, 64 bytes on macOS 27.2: 12.8 MB), "after" PASSES (under 1 MiB). With UNIT_FILTER (for example
 # "address texture buffer", words split), both copies then run the runtime's unit tests that match one, and the check
-# fails where "after" fails a test "before" passes. The cargo target dirs are deleted at the end; the copies and logs
-# stay in WORK_DIR for reading until the next run.
+# fails where "after" fails a test "before" passes. The default temporary work directory is cleaned on exit.
+# Pass WORK_DIR to keep the copies and logs for inspection. The cargo target dirs are deleted after the tests.
 set -uo pipefail
 
 scope=$(cd "$(dirname "$0")/../.." && pwd)
@@ -22,8 +22,15 @@ user_home=$(python3 -B -c 'import os, pwd; print(pwd.getpwuid(os.getuid()).pw_di
 default_tree=${TREE:-$user_home/scratch/gm-lane/final8d-src/artifacts/translator}
 [ -d "$default_tree" ] || default_tree=/private/tmp/shadercache-final8d-artifacts/translator
 tree=$(cd "${1:-$default_tree}" && pwd)
-work_input=${2:-$(mktemp -d "${TMPDIR:-/tmp}/keptoken-heap.XXXXXX")}
-mkdir -p "$work_input"
+if [ -n "${2:-}" ]; then
+    work_input=$2
+    mkdir -p "$work_input"
+else
+    work_input=$(mktemp -d "${TMPDIR:-/tmp}/keptoken-heap.XXXXXX") || exit 1
+    trap 'rm -rf "$work_input"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+fi
 work=$(cd "$work_input" && pwd)
 filter=${3:-}
 patches=$scope/source/bridge-inputs/patches

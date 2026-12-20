@@ -6,6 +6,8 @@ set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd); cd "$D"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 python3 -IB tooling/switch/test-switch-safety.py
 python3 -IB tooling/bootmenu/test-picker-assets.py
 make -C firmware/selector test OUT="$out"

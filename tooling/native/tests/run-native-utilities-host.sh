@@ -4,6 +4,8 @@ set -euo pipefail
 native=$(cd "$(dirname "$0")/.." && pwd)
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 flags=(-Wall -Wextra -Werror '-fsanitize=address,undefined' -fno-sanitize-recover=all)
 
 sh "$native/tests/test-piano-usbc.sh"

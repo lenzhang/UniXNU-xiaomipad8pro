@@ -7,6 +7,8 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 tool=$(dirname "$here")
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 bash "$tool/build.sh" "$out/launchwatch"
 fail=0
 check() { # check FIXTURE EXPECTED_EXIT KEY=VALUE...
