@@ -107,6 +107,32 @@ static void testGxOff()
     CHECK(gStatus.lost.empty() && gRecovery.snapshot().cause==A830FaultGmuWatchdog && adreno830_status.hangs==0);
 }
 
+static void testIfpcDuringRecovery()
+{
+    A830PowerConfig power;power.ifpc=true;
+    for(bool holdFailed:{false,true}) {
+        boot(A830RecoveryConfig{},power);
+        const size_t first=gHw.log.size();
+        const uint32_t clocks=M(A8XX_GMUCX_GFX_PWR_CLK_STATUS);
+        if(holdFailed)gOps.fail["oobSet"]=kIOReturnTimeout;
+        gOps.during=[&](const std::string &op) {
+            if(op=="oobSet" && holdFailed)
+                gHw.at(A830PowerWinGmu,clocks)=A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF;
+            if(op=="gmuForceOff")CHECK(gOps.oobDepth==0 && !gPower.accessBegin(true));
+        };
+        gHw.readHook=[&](uint8_t win,uint32_t reg,uint32_t *) {
+            if(win==A830PowerWinGpu && reg<G(0x3c00))CHECK(gOps.oobDepth>0);
+            return false;
+        };
+        CHECK(gRecovery.recover(A830FaultHang,0)==kIOReturnSuccess);
+        CHECK(gRecovery.snapshot().gxOn==!holdFailed);
+        CHECK((gHw.writeAt(A830PowerWinGpu,G(A8XX_RBBM_INT_0_MASK),0,first)>=0)==!holdFailed);
+        CHECK((gHw.writeAt(A830PowerWinGpu,G(A8XX_RBBM_GBIF_HALT),1,first)>=0)==!holdFailed);
+        CHECK(gPower.ifpcActive() && gPower.gmuEpoch()==2 && gOps.lastArgs.ifpc && gOps.oobDepth==0);
+    }
+    std::printf("PASS: recovery with IFPC keeps GX MMIO under OOB or skips it when GX collapses before the hold\n");
+}
+
 static void testRateLimit()
 {
     boot();
@@ -576,6 +602,7 @@ int main()
     testInit();
     testMinimalRecovery();
     testGxOff();
+    testIfpcDuringRecovery();
     testRateLimit();
     testCauseMatrix();
     testCauseNames();

@@ -94,7 +94,7 @@ IOReturn NativeAdrenoRing::setTiming(uint64_t slots_iova)
  * domain is not ready is dropped and flagged in WRITEDROPPED0. The write is then given again after 10 us, at most 200 times;
  * more than 100 tries is recorded, the 200th failure is an error and poisons the ring (the device goes to recovery). The
  * status is not cleared between tries, as in KGSL and Linux. */
-IOReturn NativeAdrenoRing::writeWptr(uint32_t value)
+IOReturn NativeAdrenoRing::fencedWptr(uint32_t value)
 {
     ++wptr_.writes;
     if(io_.write32(io_.cookie,regs_.wptr,value))return poison();
@@ -116,6 +116,22 @@ IOReturn NativeAdrenoRing::writeWptr(uint32_t value)
         ++wptr_.retries;
         if(io_.write32(io_.cookie,regs_.wptr,value))return poison();
     }
+}
+
+IOReturn NativeAdrenoRing::writeWptr(uint32_t value)
+{
+    const bool collapsed=io_.fence_status && io_.nowUs && io_.gxCollapsed && io_.gxCollapsed(io_.cookie);
+    const uint64_t begin=collapsed?io_.nowUs(io_.cookie):0;
+    const IOReturn result=fencedWptr(value);
+    if(collapsed && result==kIOReturnSuccess) {
+        const uint64_t us=io_.nowUs(io_.cookie)-begin;
+        __atomic_add_fetch(&wake_.wakes,1ull,__ATOMIC_RELAXED);
+        __atomic_store_n(&wake_.lastUs,us,__ATOMIC_RELAXED);
+        if(us>__atomic_load_n(&wake_.maxUs,__ATOMIC_RELAXED))__atomic_store_n(&wake_.maxUs,us,__ATOMIC_RELAXED);
+    } else if(collapsed) {
+        __atomic_add_fetch(&wake_.failures,1ull,__ATOMIC_RELAXED);
+    }
+    return result;
 }
 /* The BR read pointer as the CP last wrote it to memptrs+0 (CP_RB_RPTR_ADDR, RBRPWB privileged): the ring space check never
  * reads a GX register, so it costs no MMIO and works while GX is collapsed (IFPC). */
@@ -296,7 +312,7 @@ IOReturn NativeAdrenoRing::attach(const NativeAdrenoRingIo *io,const NativeAdren
     const NativeAdrenoRingRegs &chosen=regs?*regs:NativeAdrenoRingGen8Regs;
     if(!chosen.base || !chosen.cntl || !chosen.rptr_addr || !chosen.wptr || !chosen.scratch || !chosen.sram_init ||
         !chosen.sram_init_status)return kIOReturnBadArgument;
-    io_=*io;cache_=*cache;regs_=chosen;wptr_={};
+    io_=*io;cache_=*cache;regs_=chosen;wptr_={};wake_={};
     ring_=static_cast<volatile uint32_t *>(ring);ring_bytes_=ring_bytes;ring_iova_=ring_iova;
     fence_=static_cast<volatile uint32_t *>(fence);fence_bytes_=fence_bytes;fence_iova_=fence_iova;
     for(size_t i=0;i<ring_bytes_/4;++i)ring_[i]=0;

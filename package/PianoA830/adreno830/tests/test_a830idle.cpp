@@ -399,20 +399,24 @@ static void testLiveSlumber()
 }
 #endif
 
-/* gpu-slumber: the switch's values (both passes): 0 off, 1 = piano-gpu-idle-ms (clamped to 100..60000), 100..60000 itself, the rest
+/* gpu-slumber: the switch's values (both passes): 0 off, 1 = piano-gpu-idle-ms (clamped to 66..60000), 66..60000 itself, the rest
  * refused (the out value untouched on a refusal). */
 static void testP1Values()
 {
     uint32_t ms=77;
     CHECK(A830IdleP1Ms(0,1000,&ms)==0 && ms==0);
     CHECK(A830IdleP1Ms(1,1000,&ms)==0 && ms==1000);
-    CHECK(A830IdleP1Ms(1,50,&ms)==0 && ms==100 && A830IdleP1Ms(1,90000,&ms)==0 && ms==60000);
+    CHECK(A830IdleP1Ms(1,50,&ms)==0 && ms==66 && A830IdleP1Ms(1,90000,&ms)==0 && ms==60000);
     CHECK(A830IdleP1Ms(100,1000,&ms)==0 && ms==100 && A830IdleP1Ms(60000,1000,&ms)==0 && ms==60000);
     CHECK(A830IdleP1Ms(250,1000,&ms)==0 && ms==250);
     ms=77;
-    CHECK(A830IdleP1Ms(2,1000,&ms)==-1 && A830IdleP1Ms(99,1000,&ms)==-1 && A830IdleP1Ms(60001,1000,&ms)==-1 &&
+    CHECK(A830IdleP1Ms(2,1000,&ms)==-1 && A830IdleP1Ms(65,1000,&ms)==-1 && A830IdleP1Ms(60001,1000,&ms)==-1 &&
           A830IdleP1Ms(0xffffffffu,1000,&ms)==-1 && ms==77);
     CHECK(A830IdleP1Ms(1,1000,nullptr)==0);
+    CHECK(A830IdleP1Ms(1,A830IdleConfig{}.p1DefaultMs,&ms)==0 && ms==80);
+    CHECK(A830IdleP1Ms(66,1000,&ms)==0 && ms==66);
+    CHECK(A830IfpcBootEnabled(false,0) && A830IfpcBootEnabled(false,1));
+    CHECK(!A830IfpcBootEnabled(true,0) && A830IfpcBootEnabled(true,1) && A830IfpcBootEnabled(true,2));
 }
 
 /* UniXNU-piano (idle-power): mode 1's run-time switch. The mask in force per mode, and what the tick does with step's answer. */

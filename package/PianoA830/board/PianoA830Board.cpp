@@ -20,6 +20,7 @@
 #include <mach/vm_param.h>   // max_mem: the pool's default
 #include <string.h>
 #include "Adreno830Board.h"
+#include "A830Idle.h"
 #include "A830QualificationTop.h"
 #include "Sm8750SocInfo.h"
 #include "Sm8750Rpmh.h"
@@ -57,6 +58,7 @@ IOReturn setSmmuIrq(uint32_t intid, bool enable)
   pianoirq::dsb();
   return kIOReturnSuccess;
 }
+
 
 static_assert(PIANO_GPU_IRQ_SMMU_CB_COUNT == 4 && PIANO_GPU_DDR_KBPS_COUNT <= 255 && PIANO_GPU_CNOC_LEVELS_COUNT == 2 &&
                   PIANO_GPU_GMU_KHZ_COUNT == 2 && PIANO_GPU_GMU_VLVL_COUNT == 2 && PIANO_GPU_BIN_COUNT == Adreno830BinCount &&
@@ -193,6 +195,15 @@ bool bootArgument(void *, const char *name, uint32_t *value)
   }
   if (runLevel < 2 && !strcmp(name, "piano-gpu-stop")) {   // piano-gpu=1: S0 only, whatever was asked
     *value = 0;
+    return true;
+  }
+  if (!strcmp(name, "piano-gpu-ifpc")) {
+    uint32_t requested = 1;
+    PE_parse_boot_argn(name, &requested, sizeof requested);
+    // The installed boot also has a Data seed in RAM. Use the loader's RAM argument profile to identify proof boots.
+    char profile[16] = {};
+    PE_parse_boot_arg_str("piano-boot-args", profile, sizeof profile - 1);
+    *value = A830IfpcBootEnabled(!strcmp(profile, "ram"), requested);
     return true;
   }
   if (!strcmp(name, pianollcc::kGpuReadbackArg)) {

@@ -295,50 +295,47 @@ static void testFailures()
 
 static void testIfpc()
 {
-    /* config.ifpc: S5 always boots P0; the first quiet moment restarts the GMU (CX-keeping cycle) with IFPC on. */
     A830PowerConfig c;c.ifpc=true;
     boot(c);
-    CHECK(!gPower.ifpcActive() && gPower.ifpcRequested());
+    CHECK(gPower.ifpcActive() && gPower.gmuEpoch()==1);
     gPower.tick(gEnv.now);
-    CHECK(gPower.ifpcActive() && gPower.stats().ifpcCycles==1 && gOps.lastArgs.ifpc && gOps.count("cxPowerOff")==0);
-    CHECK(gOps.index("rsccSleep")<gOps.index("gmuStart") && gPower.phase()==A830PowerActive);
-    /* GX readers now go through OOB_GPU. */
-    gOps.calls.clear();
-    CHECK(gPower.accessBegin(true) && gOps.oobDepth==1);
-    gPower.accessEnd(true);
-    CHECK(gOps.oobDepth==0 && gOps.calls==std::vector<std::string>({"oobSet","oobClear"}));
-    CHECK(gPower.accessBegin(false) && gOps.calls.size()==2);
+    CHECK(gOps.calls.empty() && gPower.phase()==A830PowerActive);
+    /* Submit admission and CX readers leave the doorbell to wake GX. Direct GX readers use scoped OOB_GPU. */
+    CHECK(gPower.acquire()==kIOReturnSuccess && gOps.calls.empty());
+    gPower.release();
+    CHECK(gPower.accessBegin(false) && gOps.calls.empty());
     gPower.accessEnd(false);
-    /* P1 + P2: S3 waits for the IFPC level and GX clocks off. */
+    CHECK(gPower.accessBegin(true) && gOps.oobDepth==1);
+    CHECK(gPower.accessBegin(true) && gOps.oobDepth==2);
+    gPower.accessEnd(true);gPower.accessEnd(true);
+    CHECK(gOps.oobDepth==0 && gOps.count("oobSet")==2 && gOps.count("oobClear")==2);
+    gOps.fail["oobSet"]=kIOReturnTimeout;
+    CHECK(!gPower.accessBegin(true) && !gPower.registerAccessInProgress());
+
+    /* P1 waits for the negotiated IFPC level and for both GX-off bits. */
     A830PowerConfig both=full();both.ifpc=true;
     boot(both);
-    gPower.tick(gEnv.now);
-    CHECK(gPower.ifpcActive());
     gHw.at(A830PowerWinGmu,M(A8XX_GMUCX_RPMH_POWER_STATE))=A830_GMU_RPMH_POWER_STATE_IFPC;
-    gHw.at(A830PowerWinGmu,M(A8XX_GMUCX_GFX_PWR_CLK_STATUS))=0;   /* GX still on: not idle yet */
+    gHw.at(A830PowerWinGmu,M(A8XX_GMUCX_GFX_PWR_CLK_STATUS))=1;   /* Only one off bit. */
     CHECK(gPower.enterSlumber(A830SlumberFull)==kIOReturnTimeout && gSinkCause==A830FaultSlumber);
+
+    both.slumber=A830SlumberCxKeep;both.idleMs=80;
     boot(both);
-    gPower.tick(gEnv.now);
     gHw.at(A830PowerWinGmu,M(A8XX_GMUCX_RPMH_POWER_STATE))=A830_GMU_RPMH_POWER_STATE_IFPC;
     gHw.at(A830PowerWinGmu,M(A8XX_GMUCX_GFX_PWR_CLK_STATUS))=A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF;
-    CHECK(gPower.enterSlumber(A830SlumberFull)==kIOReturnSuccess);
-    /* Switching it off again also restarts the GMU. */
-    A830PowerConfig on;on.ifpc=true;
-    boot(on);
-    gPower.tick(gEnv.now);
-    gPower.setIfpc(false);
-    gOps.calls.clear();
-    /* The power cycle waits for the idle level now in force: IFPC with GX collapsed. */
-    gHw.at(A830PowerWinGmu,M(A8XX_GMUCX_RPMH_POWER_STATE))=A830_GMU_RPMH_POWER_STATE_IFPC;
-    gHw.at(A830PowerWinGmu,M(A8XX_GMUCX_GFX_PWR_CLK_STATUS))=A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF;
-    gPower.tick(gEnv.now);
-    CHECK(!gPower.ifpcActive() && !gOps.lastArgs.ifpc && gPower.stats().ifpcCycles==2);
+    const uint64_t quiet=gEnv.now;
+    CHECK(gPower.tick(quiet)==quiet+80000000);
+    gEnv.now=quiet+79000000;gPower.tick(gEnv.now);
+    CHECK(gPower.phase()==A830PowerActive && gOps.calls.empty());
+    gEnv.now=quiet+80000000;gPower.tick(gEnv.now);
+    CHECK(gPower.phase()==A830PowerSlumber && gOps.oobDepth==0);
+    CHECK(gPower.acquire()==kIOReturnSuccess && gPower.gmuEpoch()==2 && gOps.lastArgs.ifpc);
+    CHECK(gOps.count("smmuRestore")==0 && gOps.count("cxPowerOff")==0);
+    CHECK(gOps.oobDepth==0 && gOps.index("oobClear",gOps.index("gmuStart"))>gOps.index("irq:3f:on"));
+    gPower.release();
 }
 
-/* The annibale profile (A830Profile.h): every bring-up leaves its OOB_GPU set (the orchestrator's S7 and secureResume do
- * not clear it, kernel-sequences section 14 row 28), so slumber entry drops that reference together with its own and the
- * GMU can idle; an abort keeps it; the IFPC switch cycle does the same. The design profile clears once (above). Here the
- * held reference is the fake's oobDepth 1 at the start. */
+/* Annibale's ACTIVE control boot retains the bring-up OOB. Slumber drops it with its own temporary reference. */
 static void testAnnibale()
 {
     adreno830_profile_value=A830ProfileAnnibale;
@@ -359,12 +356,6 @@ static void testAnnibale()
     gHw.at(A830PowerWinGpu,G(A8XX_RBBM_INT_0_STATUS))=A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS;
     CHECK(gPower.enterSlumber(A830SlumberFull)==kIOReturnBusy && gOps.oobDepth==1);
     CHECK(gOps.calls==std::vector<std::string>({"oobSet","oobClear"}));
-    /* The IFPC switch (a CX-keeping cycle) releases it the same way; GX readers then stack on the held reference. */
-    A830PowerConfig c;c.ifpc=true;
-    boot(c);
-    gOps.oobDepth=1;
-    gPower.tick(gEnv.now);
-    CHECK(gPower.ifpcActive() && gOps.count("oobClear")==2 && gOps.oobDepth==0);
     /* The same full slumber in the design profile: one clear, nothing held before. */
     adreno830_profile_value=A830ProfileDesign;
     boot(full());
@@ -588,10 +579,10 @@ int main()
     testAnnibale();
     std::printf("PASS: A830 power states: P0 never sleeps, P1 slumber S1-S10 in order after 250 ms quiet, CX-keeping S1-S9, "
                 "wake with CX/SMMU/timer restore only after a collapse, touch pre-wake, aborts, 13 failure steps to the "
-                "fault sink, IFPC switch by GMU restart; the screen rule (pagani-screenoff): slumber 1 s after the display "
+                "fault sink, IFPC active from boot and across P1; the screen rule (pagani-screenoff): slumber 1 s after the display "
                 "goes off and the GPU is quiet, dark touches ignored, submissions wake and it sleeps again, the display back "
                 "wakes it at the touch level, a failed entry or wake ends the rule, the full variant, P1 alongside, off by "
                 "default; a release stamped after the tick's clock reading still waits the quiet time (rule and P1); annibale "
-                "profile: slumber and the IFPC cycle release the held OOB_GPU, an abort keeps it (%u checks)\n",gChecks);
+                "profile: slumber releases the ACTIVE boot OOB_GPU, an abort keeps it (%u checks)\n",gChecks);
     return 0;
 }

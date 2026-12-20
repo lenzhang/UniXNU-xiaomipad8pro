@@ -281,15 +281,15 @@ void A830Recovery::declareLost(uint8_t cause,uint64_t detail,IOReturn result)
             if(off!=kIOReturnSuccess && unsafe_)unsafe_(unsafeContext_,A830ExitOrigin::DeclareLostOffFailed);
         } else {
             rops_.gate(rops_.context,A830GateRecovering,cause);
-            power_->beginRecovery();
-            capture(cause,detail,&snapshot_);
-            if(snapshot_.gxOn) {wr(A830PowerWinGpu,gpuReg(A8XX_RBBM_INT_0_MASK),0);io_.barrier(io_.context);}
-            if(rops_.snapshot)rops_.snapshot(rops_.context,&snapshot_);
+            const IOReturn drained=power_->beginRecovery();
+            const bool registerBusy=drained!=kIOReturnSuccess && power_->registerAccessInProgress();
+            if(registerBusy)minimalSnapshot(cause,detail);
+            else capture(cause,detail,&snapshot_);
             stats_.jobsFailed+=rops_.failInflight(rops_.context);
             if(qualification_) {
                 power_->blockQualification(true);
                 power_->latchQualification();
-                const bool safe=snapshot_.cxOn && ops_.gmuForceOff(ops_.context)==kIOReturnSuccess;
+                const bool safe=!registerBusy && snapshot_.cxOn && ops_.gmuForceOff(ops_.context)==kIOReturnSuccess;
                 __atomic_store_n(&safeOff_,safe,__ATOMIC_RELEASE);
                 if(!safe && unsafe_ && !daily_)unsafe_(unsafeContext_,A830ExitOrigin::DeclareLostOffFailed);
             }
@@ -338,7 +338,9 @@ uint32_t A830Recovery::haltGbif(bool gx)
     /* Linux a8xx_bus_clear_pending_transactions: GX side first (only with GX up), then new client requests, then the
      * AXI arbiter, then the GBIF halt released. RBBM_GBIF_HALT stays: hw_init step 1 writes it back to 0. */
     uint32_t timeouts=0;
-    if(gx) {
+    const bool ifpc=power_->ifpcActive();
+    const bool hold=gx && ifpc && ops_.oobSet(ops_.context)==kIOReturnSuccess;
+    if(gx && (!ifpc || hold)) {
         wr(A830PowerWinGpu,gpuReg(A8XX_RBBM_GBIF_HALT),A8XX_RBBM_GBIF_HALT_GX);
         io_.barrier(io_.context);
         if(!pollGpu(A8XX_RBBM_GBIF_HALT_ACK,A8XX_RBBM_GBIF_HALT_GX,config_.gbifTimeoutUs))timeouts|=1u;
@@ -351,6 +353,7 @@ uint32_t A830Recovery::haltGbif(bool gx)
     if(!pollGpu(A8XX_GBIF_HALT_ACK,A8XX_GBIF_HALT_ARB,config_.gbifTimeoutUs))timeouts|=4u;
     wr(A830PowerWinGpu,gpuReg(A8XX_GBIF_HALT),0);
     io_.barrier(io_.context);
+    if(hold)ops_.oobClear(ops_.context);
     stats_.gbifTimeouts+=uint32_t(__builtin_popcount(timeouts));
     return timeouts;
 }
@@ -374,6 +377,10 @@ void A830Recovery::capture(uint8_t cause,uint64_t detail,A830HangSnapshot *out)
         s.intUnmasked=rd(A830PowerWinGmu,gmuReg(A8XX_GMUAO_RBBM_INT_UNMASKED_STATUS_SHADOW));
         s.gxOn=!(s.gfxPwrClkStatus&A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF);
     }
+    /* A status read alone cannot keep GX up. The scoped OOB is confirmed by the board before any GX MMIO. */
+    const bool ifpc=power_->ifpcActive();
+    const bool hold=s.gxOn && ifpc && ops_.oobSet(ops_.context)==kIOReturnSuccess;
+    s.gxOn=s.gxOn && (!ifpc || hold);
     if(s.gxOn) {
         /* GX registers only with GX powered: an access to a collapsed GX is a synchronous external abort (4.7.8). */
         s.rbbmStatus=rd(A830PowerWinGpu,gpuReg(A8XX_RBBM_STATUS));
@@ -389,8 +396,12 @@ void A830Recovery::capture(uint8_t cause,uint64_t detail,A830HangSnapshot *out)
             readIbs(A8XX_PIPE_BR,&br);
             s.ib1Base=br.ib1Base;s.ib1Rem=br.ib1Rem;s.ib2Base=br.ib2Base;s.ib2Rem=br.ib2Rem;
         }
+        wr(A830PowerWinGpu,gpuReg(A8XX_RBBM_INT_0_MASK),0);
+        io_.barrier(io_.context);
     }
     *out=s;
+    if(rops_.snapshot)rops_.snapshot(rops_.context,out);
+    if(hold)ops_.oobClear(ops_.context);
     /* Status block: what a photo of the overlay needs to place the loss (8.2 reg/value/expect). */
     adreno830_status.reg=A830_GPU_REG_PHYS(A8XX_RBBM_STATUS);
     adreno830_status.value=uint64_t(s.int0Status)<<32|s.rbbmStatus;
@@ -499,11 +510,7 @@ IOReturn A830Recovery::recoverLocked(uint8_t cause,uint64_t detail,bool revive)
         return drained;
     }
     if(strictMode())minimalSnapshot(cause,detail);
-    else {
-        capture(cause,detail,&snapshot_);
-        if(snapshot_.gxOn) {wr(A830PowerWinGpu,gpuReg(A8XX_RBBM_INT_0_MASK),0);io_.barrier(io_.context);}
-        if(rops_.snapshot)rops_.snapshot(rops_.context,&snapshot_);
-    }
+    else capture(cause,detail,&snapshot_);
     /* Without the replay the jobs in flight fail here (the gate faulted their connections); with it the plan decides below. */
     if(!replay)stats_.jobsFailed+=rops_.failInflight(rops_.context);
     adreno830_status_add32(&adreno830_status.faults,1);

@@ -268,21 +268,49 @@ int main()
     /* The fenced WPTR write (KGSL gen8_fenced_write): a dropped write is given again after 10 us, the status never cleared;
      * more than 100 tries is recorded; the 200th failure is an error that poisons the ring. Every WPTR write is fenced. */
     {
-        reset();NativeAdrenoRing r;CHECK(attach(r,fencedIo)==kIOReturnSuccess);
-        const uint32_t one[1]={0xabc};uint32_t fence=0;
+        reset();
+        NativeAdrenoRingIo ifpcIo=fencedIo;
+        ifpcIo.gxCollapsed=[](void *) {return true;};
+        ifpcIo.nowUs=now;
+        NativeAdrenoRing r;
+        CHECK(attach(r,ifpcIo)==kIOReturnSuccess);
+        const uint32_t one[]={0x70100000};
+        uint32_t fence=0;
+        // A submit that races IFPC can lose up to 199 WPTR writes. The software retry budget is 1990 us
+        // of delay (199 x 10 us), excluding MMIO and any scheduling delay. Success publishes exactly once.
+        peer.dropped=NativeAdrenoRingWptrRetries-1;
+        CHECK(r.submitFramed(one,1,&fence)==kIOReturnSuccess && fence==1 && r.lastSubmitted()==1);
+        CHECK(wptrWrites()==200 && clock_us==1990 && !r.poisoned());
+        auto wake=r.wakeStats();
+        CHECK(wake.wakes==1 && wake.lastUs==1990 && wake.maxUs==1990 && wake.failures==0);
+        CHECK(peer.reads.empty()); // all observations are over the GMU peer, with no GX read
+        consume(fence);
+        uint32_t retired=0;
+        CHECK(r.wait(fence,&clk,1,&retired)==NativeAdrenoRingFenceComplete && retired==1);
+        reset();
+        NativeAdrenoRing baseline;
+        CHECK(attach(baseline,fencedIo)==kIOReturnSuccess);
         peer.dropped=3;
-        CHECK(r.submit(one,1,&fence)==kIOReturnSuccess);
+        CHECK(baseline.submit(one,1,&fence)==kIOReturnSuccess);
         CHECK(wptrWrites()==4 && peer.fence_reads==4 && peer.fence_clears==0 && peer.delays==3 && peer.delay_us==30);
-        CHECK(r.wptrStats().writes==1 && r.wptrStats().dropped==1 && r.wptrStats().retries==3 && r.wptrStats().slow==0);
+        CHECK(baseline.wptrStats().writes==1 && baseline.wptrStats().dropped==1 && baseline.wptrStats().retries==3 && baseline.wptrStats().slow==0);
         peer.dropped=150;
-        CHECK(r.submit(one,1,&fence)==kIOReturnSuccess && r.wptrStats().slow==1 && r.wptrStats().retries==153);
+        CHECK(baseline.submit(one,1,&fence)==kIOReturnSuccess && baseline.wptrStats().slow==1 && baseline.wptrStats().retries==153);
         uint32_t wptr=0;peer.dropped=0;
-        CHECK(r.submitRaw(one,1,&wptr)==kIOReturnSuccess && r.kick()==kIOReturnSuccess && r.wptrStats().writes==4);
+        CHECK(baseline.submitRaw(one,1,&wptr)==kIOReturnSuccess && baseline.kick()==kIOReturnSuccess && baseline.wptrStats().writes==4);
         peer.dropped=1000;
         const size_t before=wptrWrites();
-        CHECK(r.submit(one,1,&fence)==kIOReturnTimeout && r.poisoned() && fence==0);
-        CHECK(wptrWrites()-before==200 && r.wptrStats().failures==1);
-        CHECK(r.submit(one,1,&fence)==kIOReturnNotReady && r.kick()==kIOReturnNotReady);
+        CHECK(baseline.submit(one,1,&fence)==kIOReturnTimeout && baseline.poisoned() && fence==0);
+        CHECK(wptrWrites()-before==200 && baseline.wptrStats().failures==1);
+        CHECK(baseline.submit(one,1,&fence)==kIOReturnNotReady && baseline.kick()==kIOReturnNotReady);
+        reset();
+        NativeAdrenoRing locked;
+        CHECK(attach(locked,ifpcIo)==kIOReturnSuccess);
+        peer.dropped=200;
+        CHECK(locked.submitFramed(one,1,&fence)==kIOReturnTimeout && locked.poisoned());
+        CHECK(fence==0 && locked.lastSubmitted()==0 && clock_us==1990 && wptrWrites()==200);
+        wake=locked.wakeStats();
+        CHECK(wake.wakes==0 && wake.failures==1 && wake.maxUs==0);
         ++cases;
     }
     /* Ring space: a stream that can never fit is NoResources; one that does not fit now is Busy, then fits once the CP's

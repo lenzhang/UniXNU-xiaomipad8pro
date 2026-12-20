@@ -44,8 +44,9 @@ IOReturn A830PowerState::init(const A830PowerConfig &config,const A830PowerIo &i
     if(config.slumber>A830SlumberCxKeep || !config.idleMs)return kIOReturnBadArgument;
     if(config.screenSlumber>A830SlumberCxKeep || (config.screenSlumber!=A830SlumberOff && !config.screenIdleMs))
         return kIOReturnBadArgument;
-    /* Every power cycle (slumber, IFPC switch) needs the whole bring-up; a full slumber also needs the CX restore. */
-    const bool cycles=config.slumber!=A830SlumberOff || config.ifpc || config.screenSlumber!=A830SlumberOff;
+    /* Each slumber cycle needs the whole bring-up. IFPC alone needs only scoped OOB for direct GX access. */
+    if(config.ifpc && (!ops.oobSet || !ops.oobClear))return kIOReturnBadArgument;
+    const bool cycles=config.slumber!=A830SlumberOff || config.screenSlumber!=A830SlumberOff;
     if(cycles && (!ops.gmuStart || !ops.oobSet || !ops.oobClear || !ops.hfiSend || !ops.rsccSleep || !ops.cpStart ||
                   !ops.secureResume))
         return kIOReturnBadArgument;
@@ -54,7 +55,8 @@ IOReturn A830PowerState::init(const A830PowerConfig &config,const A830PowerIo &i
         return kIOReturnBadArgument;
     config_=config;io_=io;env_=env;ops_=ops;stats_={};
     phase_=A830PowerDown;refs_=access_=gxAccess_=0;
-    cxOn_=true;cxLost_=cxRestored_=false;rsccSlept_=false;ifpcActive_=false;ifpcWanted_=config.ifpc;touchPending_=false;
+    cxOn_=true;cxLost_=cxRestored_=false;rsccSlept_=false;ifpcActive_=false;touchPending_=false;gmuEpoch_=0;
+    ifpcResidency_={};ifpcSampleEnd_=ifpcSampleEntries_=0;ifpcSampleEpoch_=0;
     screenOff_=screenSlept_=screenEntering_=false;screenOffAt_=0;
 #ifdef ADRENO830_MACOS
     suspended_=false;
@@ -75,8 +77,9 @@ IOReturn A830PowerState::init(const A830PowerConfig &config,const A830PowerIo &i
 void A830PowerState::start(uint8_t level,uint8_t bus)
 {
     if(!initialized_)return;
-    /* S5 always starts the GMU with IFPC off (P0, HFI M5 {9,0,0}); config.ifpc switches at the first idle cycle. */
-    ifpcActive_=false;
+    /* S5 has already negotiated the same boot idle level. */
+    __atomic_store_n(&ifpcActive_,config_.ifpc,__ATOMIC_RELEASE);
+    __atomic_add_fetch(&gmuEpoch_,1u,__ATOMIC_RELEASE);
     targetLevel_=votedLevel_=level;targetBus_=votedBus_=bus;
     __atomic_store_n(&lastActivity_,now(),__ATOMIC_RELEASE);
     idleSince_=0;
@@ -187,6 +190,32 @@ bool A830PowerState::drain(uint32_t us)
     }
 }
 
+void A830PowerState::sampleIfpc()
+{
+    if(!ifpcActive() || !ops_.readIfpcEntries)return;
+    const uint32_t epoch=gmuEpoch();
+    const uint64_t begin=now();
+    uint64_t first=0,last=0;
+    const bool sampled=ops_.readIfpcEntries(ops_.context,&first)==kIOReturnSuccess;
+    const uint32_t state=rd(A830PowerWinGmu,gmuReg(A8XX_GMUCX_RPMH_POWER_STATE));
+    const uint32_t clocks=rd(A830PowerWinGmu,gmuReg(A8XX_GMUCX_GFX_PWR_CLK_STATUS));
+    const bool off=state==A830_GMU_RPMH_POWER_STATE_IFPC && clocks!=UINT32_MAX &&
+        (clocks&A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF)==A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF;
+    const bool valid=sampled && clocks!=UINT32_MAX && state!=UINT32_MAX &&
+        (!off || (ops_.readIfpcEntries(ops_.context,&last)==kIOReturnSuccess && first==last));
+    const uint64_t previousEnd=ifpcSampleEnd_;
+    ifpcSampleEnd_=0;
+    if(!valid)return;
+    __atomic_add_fetch(&ifpcResidency_.samples,1ull,__ATOMIC_RELAXED);
+    if(!off)return;
+    __atomic_add_fetch(&ifpcResidency_.offSamples,1ull,__ATOMIC_RELAXED);
+    /* Two off samples with the same entry count in one GMU epoch bracket an uninterrupted collapse.
+     * Only count the interval between the samples, excluding the MMIO and every unobserved interval. */
+    if(ifpcSampleEpoch_==epoch && ifpcSampleEntries_==first && previousEnd && begin>previousEnd)
+        __atomic_add_fetch(&ifpcResidency_.offNsMin,begin-previousEnd,__ATOMIC_RELAXED);
+    ifpcSampleEpoch_=epoch;ifpcSampleEntries_=first;ifpcSampleEnd_=now();
+}
+
 /* ---- service thread --------------------------------------------------------------------------------------------- */
 
 void A830PowerState::noteTouch()
@@ -239,16 +268,6 @@ uint64_t A830PowerState::tick(uint64_t now)
     if(!idleSince_)idleSince_=now;
     const uint64_t last=lastActivityNs();
     const uint64_t since=last>idleSince_?last:idleSince_;
-    /* P2 switch: the GMU must restart for FEATURE_CTRL{9,...}; done in the first quiet moment (CX-keeping cycle). */
-    if(ifpcWanted_!=ifpcActive() && ops_.gmuStart) {
-        lock();
-        if(phase()==A830PowerActive && enterLocked(A830SlumberCxKeep,now)==kIOReturnSuccess) {
-            ++stats_.ifpcCycles;
-            wakeLocked(A830WakeIfpc);
-        }
-        unlock();
-        return now+idleNs;
-    }
     /* The screen rule (config.screenSlumber) where P1 is not configured: its mode once the display has been off and the GPU
      * quiet for screenIdleMs, counted from the later of the two. */
     uint8_t mode=config_.slumber;
@@ -300,7 +319,6 @@ IOReturn A830PowerState::enterSlumber(uint8_t mode)
     return result;
 }
 
-void A830PowerState::setIfpc(bool enable) {ifpcWanted_=enable;}
 
 void A830PowerState::setTarget(uint8_t level,uint8_t bus)
 {
@@ -372,11 +390,16 @@ IOReturn A830PowerState::enterLocked(uint8_t mode,uint64_t now)
     wr(A830PowerWinGpu,gpuReg(A8XX_RBBM_INT_0_MASK),0);
     io_.barrier(io_.context);
     if(ops_.irqEnable)ops_.irqEnable(ops_.context,A830PowerIrqGpu,false);
+    if(ops_.drainGpuIrq && (result=ops_.drainGpuIrq(ops_.context))!=kIOReturnSuccess) {
+        ops_.oobClear(ops_.context);
+        fail(A830SlumberStepGmuIrq,result,A830FaultSlumber);
+        return result;
+    }
     ops_.oobClear(ops_.context);
     /* The annibale profile holds the OOB_GPU of the last bring-up while the GPU is up (secureResume leaves it set,
      * kernel-sequences section 14 row 28); the GMU cannot idle under it, so slumber drops that reference too. The next
      * gmuStart sets it again. */
-    if(adreno830_annibale())ops_.oobClear(ops_.context);
+    if(adreno830_annibale() && !ifpcActive())ops_.oobClear(ops_.context);
     /* S3: the GMU reached the requested idle level (ACTIVE with IFPC off, IFPC with GX clocks off in P2). */
     const bool ifpc=ifpcActive();
     const uint32_t idleLevel=ifpc?A830_GMU_RPMH_POWER_STATE_IFPC:A830_GMU_RPMH_POWER_STATE_ACTIVE;
@@ -384,7 +407,8 @@ IOReturn A830PowerState::enterLocked(uint8_t mode,uint64_t now)
     for(uint32_t waited=0;;waited+=A830_POLL_STEP_US) {
         const uint32_t state=rd(A830PowerWinGmu,gmuReg(A8XX_GMUCX_RPMH_POWER_STATE));
         const uint32_t clocks=rd(A830PowerWinGmu,gmuReg(A8XX_GMUCX_GFX_PWR_CLK_STATUS));
-        if(state==idleLevel && !(ifpc && !(clocks&A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF))) {reached=true;break;}
+        if(state==idleLevel && (!ifpc || (clocks!=UINT32_MAX &&
+           (clocks&A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF)==A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF))) {reached=true;break;}
         if(waited>=A830_T_LOWEST_IDLE_US)break;
         env_.sleepUs(env_.context,A830_POLL_STEP_US);
     }
@@ -504,16 +528,17 @@ IOReturn A830PowerState::bringUp(uint8_t &level,uint8_t &bus,bool powerOn,uint16
     /* cxLost stays set until a GMU start succeeds: every attempt after a collapse reloads the whole firmware. */
     limitQualification(level,bus);
     const bool requireLow=__atomic_load_n(&qualificationLow_,__ATOMIC_ACQUIRE) && level==1 && bus==2;
-    const A830GmuStartArgs args={level,bus,ifpcWanted_,rsccSlept_,cxLost_,&level,&bus};
+    const A830GmuStartArgs args={level,bus,config_.ifpc,rsccSlept_,cxLost_,&level,&bus};
     result=ops_.gmuStart(ops_.context,&args,subStep);
     if(result!=kIOReturnSuccess)return result;
+    __atomic_add_fetch(&gmuEpoch_,1u,__ATOMIC_RELEASE);
     if(requireLow && (level!=1 || bus!=2))return kIOReturnIOError;
     if(qualificationLowAtWake_ && level==1 && bus==2) {
         qualificationLowAtWake_=false;
         holdQualificationLow(false);
     }
     rsccSlept_=false;cxLost_=false;cxRestored_=false;
-    __atomic_store_n(&ifpcActive_,ifpcWanted_,__ATOMIC_RELEASE);
+    __atomic_store_n(&ifpcActive_,config_.ifpc,__ATOMIC_RELEASE);
     at(A830WakeStepCp);
     result=ops_.cpStart(ops_.context,restart?*restart:ops_.lastSubmitted(ops_.context),subStep);
     if(result!=kIOReturnSuccess)return result;
@@ -522,6 +547,7 @@ IOReturn A830PowerState::bringUp(uint8_t &level,uint8_t &bus,bool powerOn,uint16
     if(result!=kIOReturnSuccess)return result;
     at(A830WakeStepIrq);
     if(ops_.irqEnable)ops_.irqEnable(ops_.context,A830PowerIrqGpuDomain,true);
+    if(ifpcActive())ops_.oobClear(ops_.context);
     noteVoted(level,bus);
     return kIOReturnSuccess;
 }

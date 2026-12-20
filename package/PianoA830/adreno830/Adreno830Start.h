@@ -31,8 +31,7 @@ extern "C" void adreno830_initial_display_scanout(uint32_t hz);
  *    bits); its CP_INIT criterion is bounded by 200 ms (row 33);
  *  - S6-S8 failures and hang verdicts: A830Hfi::drainLate (3 s of late GMU messages, field-notes 9-1) before the streams
  *    FAULT and the status block is written; the counts go to hfi_late ("L<messages>/<acks>/<errors>" on the pages);
- *  - S7, wakes and recoveries: the OOB_GPU of S5 stays set until the next cold boot (row 28, first round; only a P1
- *    slumber entry releases it, A830PowerState);
+ *  - IFPC: the start's OOB_GPU is released after IRQ setup. Annibale's ACTIVE control retains it until slumber.
  *  - S8: GPU interrupt 332 is not attached and not a gate: the CP_MEM_WRITE check passes on the polled fence (16 ms slice)
  *    and the scratch read-back, the DCVS thread retires completed jobs once a second (row 36);
  *  - S10: the DCVS stays at or below 342 MHz unless pagani-gpu-dcvs-max is given (row 38, A830Dcvs).
@@ -157,9 +156,11 @@ Sm8750LlccCpuss adreno830_llcc_cpuss_state();
 Sm8750LlccStatus adreno830_llcc_cpuss_set_wrs(int enable);
 
 struct A830IfpcCounter {
-    uint64_t entries;
-    uint32_t boots,active;
+    uint64_t entries,offNsMin,samples,offSamples;
+    uint64_t wakes,wakeFailures,wakeLastUs,wakeMaxUs,keepaliveTimeouts;
+    uint32_t boots,active,gxOff;
     uint32_t hwcgValid,hwcgGlobal,hwcgP2s; // cached after secure startup, not live GX reads
+    uint32_t hwcgLoads,hwcgTimeouts;
 };
 /* 0: sampled, 1: sleeping/transitioning (no MMIO), -1: not ready, -2: read failed. Never wakes the GPU. */
 int adreno830_ifpc_counter(A830IfpcCounter *out);

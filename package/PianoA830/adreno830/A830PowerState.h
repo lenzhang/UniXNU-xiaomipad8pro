@@ -13,9 +13,8 @@
  * while the display is off, under P0 too: entered once the display has been off and the GPU quiet for screenIdleMs, left at
  * the next submission or as soon as the display comes back. The same bring-up operations serve the wake path here and the
  * recovery of A830Recovery.
- * The annibale profile (A830Profile.h, read at run time) keeps OOB_GPU set from every bring-up until slumber (or for the
- * whole boot under P0): slumber entry releases that reference, and under P2 GX therefore never collapses between
- * submissions (IFPC is negotiated but idle).
+ * IFPC releases the bring-up OOB_GPU after the IRQ setup. Annibale's ACTIVE control boot retains its bring-up reference
+ * until slumber.
  *
  * Other modules are reached through two injected tables, so this file depends on no other driver header:
  *  - A830PowerIo: 32-bit MMIO in the GPU, GMU, RSCC and CX_MISC windows (byte offsets of A830Regs.h, ARCHITECTURE 0.3);
@@ -102,9 +101,7 @@ struct A830PowerOps {
     /* S6: A830Cp::hwInit + startCp. The ring restarts empty (software RPTR/WPTR 0, ring page cleared) and the memptrs
      * fence word is `fence` once it returns (written after any memptrs clearing), so no waiter sees it go back. */
     IOReturn (*cpStart)(void *context,uint32_t fence,uint16_t *step);
-    /* S7 without PAS (the ZAP stays resident): CP_SET_SECURE_MODE 0, RB_GC_GMEM_PROTECT, pwrup list, HWCG,
-     * OOB_GPU clear (A830Cp::exitSecure, resume form). The annibale profile leaves the OOB_GPU of gmuStart set (S7 does
-     * the same, kernel-sequences section 14 row 28); slumber entry then drops that reference with its own (S2). */
+    /* S7 without PAS: CP_SET_SECURE_MODE 0, RB_GC_GMEM_PROTECT and HWCG under the startup OOB_GPU. */
     IOReturn (*secureResume)(void *context,uint16_t *step);
     /* GIC lines (A830PowerIrq* bits): armcpu_spi_disable/enable of the wired lines (A830Irq). enable=true turns back
      * on only what an enable=false of this table turned off, never a line the storm guard switched off. May be null. */
@@ -113,6 +110,12 @@ struct A830PowerOps {
     uint32_t (*retired)(void *context);                               /* memptrs fence (BR completed seqno) */
     IOReturn (*releaseLlcc)(void *context)=nullptr;                   /* after RSCC sleep and GBIF quiesce */
     IOReturn (*prepareCxCollapse)(void *context)=nullptr;            /* recovery: hold CM3 reset and ensure GX is off */
+    IOReturn (*drainGpuIrq)(void *context)=nullptr;                  /* after masking GPU interrupts, before reset */
+    IOReturn (*readIfpcEntries)(void *context,uint64_t *entries)=nullptr;  /* CX counter, no wake */
+};
+
+struct A830IfpcResidency {
+    uint64_t offNsMin,samples,offSamples;
 };
 
 enum A830PowerPhase : uint8_t {
@@ -128,9 +131,9 @@ enum A830SlumberMode : uint8_t {A830SlumberOff,A830SlumberFull,A830SlumberCxKeep
 #ifdef ADRENO830_MACOS
 /* UniXNU-piano (A830Suspend.h): A830WakeSuspend is the system suspend's own wake (a CX-keeping slumber on its way to the full one),
  * the only one a shut suspend gate lets through. */
-enum A830WakeReason : uint8_t {A830WakeSubmit,A830WakeTouch,A830WakeIfpc,A830WakeExplicit,A830WakeScreen,A830WakeSuspend};
+enum A830WakeReason : uint8_t {A830WakeSubmit,A830WakeTouch,A830WakeExplicit,A830WakeScreen,A830WakeSuspend};
 #else
-enum A830WakeReason : uint8_t {A830WakeSubmit,A830WakeTouch,A830WakeIfpc,A830WakeExplicit,A830WakeScreen};
+enum A830WakeReason : uint8_t {A830WakeSubmit,A830WakeTouch,A830WakeExplicit,A830WakeScreen};
 #endif
 
 /* Fault causes reported to A830Recovery (also the step of a "GPU LOST S15.<cause>" row). */
@@ -182,7 +185,7 @@ struct A830PowerConfig {
 };
 
 struct A830PowerStats {
-    uint32_t entries,aborts,failures,wakes,touchWakes,ifpcCycles;
+    uint32_t entries,aborts,failures,wakes,touchWakes;
     uint32_t lastWakeUs,maxWakeUs,lastEntryUs;
     uint64_t sleptNs;                 /* total time in Slumber */
     uint16_t lastStep;                /* step of the last failure (A830SlumberStep* / A830WakeStep*) */
@@ -232,7 +235,7 @@ public:
     bool accessBegin(bool gx);
     void accessEnd(bool gx);
 
-    /* Service thread: idle -> slumber, touch pre-wake, IFPC switch, the screen rule. Returns the next deadline it needs (ns). */
+    /* Service thread: idle -> slumber, touch pre-wake, and the screen rule. Returns the next deadline it needs (ns). */
     uint64_t tick(uint64_t now);
     void noteTouch();                       /* a touch was seen (service thread, from the DCVS touch sampler) */
     /* The display's power as the DCVS service thread read it (pagani_screen_state bit 0) at `now`; ignored without
@@ -244,7 +247,7 @@ public:
     IOReturn wake(A830WakeReason reason);   /* takes the mutex; no-op when Active */
 #ifdef ADRENO830_MACOS
     /* UniXNU-piano (A830Suspend.h): the system suspend. suspend() shuts the gate (from then on acquire() waits for resume()
-     * instead of waking the GPU, no touch, screen or IFPC wake runs, tick() does nothing), waits up to waitUs for no holder and
+     * instead of waking the GPU, no touch or screen wake runs, tick() does nothing), waits up to waitUs for no holder and
      * nothing in flight with the GPU up or asleep (a recovery in progress is waited out), and enters the full slumber, from a
      * CX-keeping one through a wake. Success: asleep in the full slumber with the gate shut (*info: the wait, the entry, the
      * CX power-off's warnings, whether it slept already). kIOReturnBusy: not quiet within waitUs, nothing changed. kIOReturnIOError:
@@ -281,7 +284,6 @@ public:
     bool systemSleeping() const {return __atomic_load_n(&systemSleeping_,__ATOMIC_SEQ_CST);}
 #endif
     IOReturn enterSlumber(uint8_t mode);    /* takes the mutex; S1..S10 (Full) or S1..S9 (CxKeep) */
-    void setIfpc(bool enable);              /* applied by the next idle power cycle (the GMU must restart) */
 
     /* DCVS: the level of the next GMU start (HFI M9), and the start level after a submission/touch wake (boosts). */
     void setTarget(uint8_t level,uint8_t bus);
@@ -378,7 +380,13 @@ public:
     bool cxLost() const {return cxLost_;}
     void setCxState(bool on,bool lost) {__atomic_store_n(&cxOn_,on,__ATOMIC_RELEASE);cxLost_=lost;cxRestored_=false;}
     bool ifpcActive() const {return __atomic_load_n(&ifpcActive_,__ATOMIC_ACQUIRE);}
-    bool ifpcRequested() const {return ifpcWanted_;}
+    uint32_t gmuEpoch() const {return __atomic_load_n(&gmuEpoch_,__ATOMIC_ACQUIRE);}
+    void sampleIfpc();      /* DCVS window already holds CX access. */
+    A830IfpcResidency ifpcResidency() const {
+        return {__atomic_load_n(&ifpcResidency_.offNsMin,__ATOMIC_RELAXED),
+                __atomic_load_n(&ifpcResidency_.samples,__ATOMIC_RELAXED),
+                __atomic_load_n(&ifpcResidency_.offSamples,__ATOMIC_RELAXED)};
+    }
     bool rsccSlept() const {return rsccSlept_;}
     void setRsccSlept(bool slept) {rsccSlept_=slept;}
     uint8_t targetLevel() const {return __atomic_load_n(&targetLevel_,__ATOMIC_RELAXED);}
@@ -464,7 +472,11 @@ private:
     bool qualificationSticky_=false,qualificationParked_=false,qualificationBlocked_=false,qualificationLow_=false;
     bool qualificationLowAtWake_=false;
     uint8_t votedLevel_=0,votedBus_=0,slumberMode_=A830SlumberOff;
-    bool cxOn_=true,cxLost_=false,cxRestored_=false,rsccSlept_=false,ifpcActive_=false,ifpcWanted_=false,touchPending_=false;
+    bool cxOn_=true,cxLost_=false,cxRestored_=false,rsccSlept_=false,ifpcActive_=false,touchPending_=false;
+    uint32_t gmuEpoch_=0;
+    A830IfpcResidency ifpcResidency_{};
+    uint64_t ifpcSampleEnd_=0,ifpcSampleEntries_=0;
+    uint32_t ifpcSampleEpoch_=0;
     bool initialized_=false;
     /* the screen rule (config.screenSlumber) */
     bool screenOff_=false,screenSlept_=false,screenEntering_=false;

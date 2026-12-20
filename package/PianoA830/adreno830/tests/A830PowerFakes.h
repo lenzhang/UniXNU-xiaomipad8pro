@@ -197,6 +197,7 @@ static IOReturn opGmuStart(void *,const A830GmuStartArgs *args,uint16_t *step)
     gOps.lastArgs=*args;
     const IOReturn r=gOps.hit("gmuStart");
     if(r)*step=gOps.failStep;
+    else if(args->ifpc)++gOps.oobDepth;
     return r;
 }
 static IOReturn opForceOff(void *) {return gOps.hit("gmuForceOff");}
@@ -234,8 +235,14 @@ static void opIrq(void *,uint32_t lines,bool enable)
 }
 static uint32_t opLastSubmitted(void *) {return gOps.lastSubmitted;}
 static uint32_t opRetired(void *) {return gOps.retired;}
+static IOReturn opReadIfpcEntries(void *,uint64_t *entries)
+{
+    const uint64_t lo=gHw.read(A830PowerWinGmu,M(A8XX_GMUCX_POWER_COUNTER_XOCLK_L_4));
+    *entries=lo|uint64_t(gHw.read(A830PowerWinGmu,M(A8XX_GMUCX_POWER_COUNTER_XOCLK_H_4)))<<32;
+    return kIOReturnSuccess;
+}
 static const A830PowerOps gPowerOps={nullptr,opPowerOn,opPowerOff,opSmmu,opTimer,opGmuStart,opForceOff,opRscc,opOobSet,
-    opOobClear,opHfi,opCpStart,opSecure,opIrq,opLastSubmitted,opRetired};
+    opOobClear,opHfi,opCpStart,opSecure,opIrq,opLastSubmitted,opRetired,nullptr,nullptr,nullptr,opReadIfpcEntries};
 
 /* recovery */
 static uint32_t opFailInflight(void *) {gOps.hit("failInflight");return gOps.jobs;}

@@ -32,6 +32,9 @@ struct NativeAdrenoRingIo {
     int (*fence_status)(void *,int clear,uint32_t *status);
     /* Optional: busy-wait between fenced WPTR retries (IODelay); without it the retries follow each other directly. */
     void (*delay_us)(void *,uint32_t us);
+    /* Optional non-waking CX observation just before a doorbell. The clock measures time to fence acceptance. */
+    bool (*gxCollapsed)(void *)=nullptr;
+    uint64_t (*nowUs)(void *)=nullptr;
 };
 struct NativeAdrenoRingCache {
     void *cookie;
@@ -106,6 +109,9 @@ struct NativeAdrenoRingWptrStats {
     uint32_t slow;       /* writes that needed more than NativeAdrenoRingWptrSlowAfter retries (recorded, ARCHITECTURE 4.13.2) */
     uint32_t failures;   /* writes still dropped after the last retry: the ring is poisoned, the device goes to recovery */
 };
+struct NativeAdrenoRingWakeStats {
+    uint64_t wakes,failures,lastUs,maxUs;
+};
 enum : uint32_t {
     NativeAdrenoRingPrologueWords = 6,       /* thread selection and IFPC marker */
     NativeAdrenoRingBarrierWords = 5,        /* cache flush, invalidate and wait for idle */
@@ -135,6 +141,7 @@ class NativeAdrenoRing final {
     NativeAdrenoRingLock lock_{};
     NativeAdrenoRingRegs regs_{};
     NativeAdrenoRingWptrStats wptr_{};
+    NativeAdrenoRingWakeStats wake_{};
     volatile uint32_t *ring_=nullptr,*fence_=nullptr;
     size_t ring_bytes_=0,fence_bytes_=0;
     uint64_t ring_iova_=0,fence_iova_=0,timing_iova_=0;   /* timing: the CP-side timing slots' base IOVA (A830CpTiming.h), 0: none */
@@ -147,6 +154,7 @@ class NativeAdrenoRing final {
     void enter() const;
     void leave() const;
     IOReturn writeWptr(uint32_t value);
+    IOReturn fencedWptr(uint32_t value);
     uint32_t readShadow();
     /* wait: the fence a context entry waits for (the newest issued one; a replay's: the fence replayed before it); seq: the
      * submission's own fence, which names its timing slot. */
@@ -278,6 +286,10 @@ public:
     /* The memptrs page (A830Fence reads +4 with acquire semantics; A830Cp::waitIdle reads +0). Null before attach. */
     const volatile uint32_t *memptrs() const {return fence_;}
     const NativeAdrenoRingWptrStats &wptrStats() const {return wptr_;}
+    NativeAdrenoRingWakeStats wakeStats() const {
+        return {__atomic_load_n(&wake_.wakes,__ATOMIC_RELAXED),__atomic_load_n(&wake_.failures,__ATOMIC_RELAXED),
+                __atomic_load_n(&wake_.lastUs,__ATOMIC_RELAXED),__atomic_load_n(&wake_.maxUs,__ATOMIC_RELAXED)};
+    }
     const NativeAdrenoRingRegs &regs() const {return regs_;}
 };
 #endif
