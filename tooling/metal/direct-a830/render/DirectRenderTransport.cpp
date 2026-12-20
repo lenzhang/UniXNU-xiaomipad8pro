@@ -348,16 +348,6 @@ std::atomic<uint64_t> sysmem_batch_sync_pairs_folded{0};
 std::atomic<uint64_t> blit_transient_bo_reuses{0};
 enum : unsigned { SkipHeadSync = 1, SkipTailSync = 2, BatchVariants = 4 };
 
-// Manifest entries of a chunk wire, in either encoding.
-NativeAdrenoAbiSubmitAccess read_access(const NativeAdrenoAbiSubmitManifest& wire, size_t index)
-{
-    if (wire.manifest_flags & NativeAdrenoManifestFlagHasCpuTags)
-        return wire.accesses[index];
-    NativeAdrenoAbiSubmitAccessLegacy entry{};
-    std::memcpy(&entry, reinterpret_cast<const std::byte*>(wire.accesses) + index * sizeof(entry), sizeof(entry));
-    return {entry.handle, entry.offset_pages, entry.pages_and_flags, 0};
-}
-
 void write_access(NativeAdrenoAbiSubmitManifest& wire, size_t index, const NativeAdrenoAbiSubmitAccess& access)
 {
     if (wire.manifest_flags & NativeAdrenoManifestFlagHasCpuTags) {
@@ -368,57 +358,69 @@ void write_access(NativeAdrenoAbiSubmitManifest& wire, size_t index, const Nativ
     std::memcpy(reinterpret_cast<std::byte*>(wire.accesses) + index * sizeof(entry), &entry, sizeof(entry));
 }
 
-size_t manifest_limit(const NativeAdrenoAbiSubmitManifest& wire)
+// Only a primary's position matters to execution. Each following entry is
+// a two-word NOP anchor. One identical anchor holds that mapping for the
+// whole fence. Leave the destination's live prefix alone on overflow.
+bool append_batch_buffers(NativeAdrenoAbiSubmit& merged, const NativeAdrenoAbiSubmit& chunk)
 {
-    return (wire.manifest_flags & NativeAdrenoManifestFlagHasCpuTags) ? NativeAdrenoAbiMaxManifestAccesses
-                                                                      : NativeAdrenoAbiMaxManifestLegacyAccesses;
+    auto count = merged.buffer_count;
+    for (uint32_t i = 0; i < chunk.buffer_count; ++i) {
+        const auto& entry = chunk.buffers[i];
+        if (i && std::ranges::any_of(std::span(merged.buffers, count), [&](const auto& known) {
+                return known.handle == entry.handle && known.iova == entry.iova && known.bytes == entry.bytes;
+            }))
+            continue;
+        if (count == NativeAdrenoAbiMaxBuffers)
+            return false;
+        merged.buffers[count++] = entry;
+    }
+    merged.buffer_count = count;
+    return true;
 }
 
-// Folds `chunk` into `merged`: its IBs and anchors after the ones already
-// there, its manifest entries united by BO (flags or'ed, the larger page
-// count). Returns false, leaving `merged` unchanged, when the result would
-// exceed the submit's IB or manifest capacity or the wires disagree.
-bool merge_wire(NativeAdrenoAbiSubmitManifest& merged, const NativeAdrenoAbiSubmitManifest& chunk)
+// Access declarations track surface fences. The kernel's execution list and
+// Commands still retain the real BO references. Fit all distinct writes
+// first, add read hints with the remaining space, and use the same incomplete
+// manifest fallback as a single chunk when a write cannot be represented.
+bool pack_batch_manifest(NativeAdrenoAbiSubmitManifest& wire, std::span<const PendingSubmission> entries)
 {
-    if (!merged.base.buffer_count) {
-        merged = chunk;
-        return true;
-    }
-    if (merged.manifest_flags != chunk.manifest_flags || merged.base.queue != chunk.base.queue ||
-        merged.base.wait_fence || chunk.base.wait_fence ||
-        size_t(merged.base.buffer_count) + chunk.base.buffer_count > NativeAdrenoAbiMaxBuffers)
-        return false;
-    const bool manifest = chunk.manifest_flags != 0;
-    std::array<NativeAdrenoAbiSubmitAccess, NativeAdrenoAbiMaxManifestLegacyAccesses> united{};
-    size_t count = manifest ? merged.access_count : 0;
-    for (size_t i = 0; i < count; ++i)
-        united[i] = read_access(merged, i);
-    if (manifest) {
-        for (size_t i = 0; i < chunk.access_count; ++i) {
-            const auto entry = read_access(chunk, i);
-            auto* same = std::find_if(united.begin(), united.begin() + count, [&](const auto& known) {
-                return known.handle == entry.handle && known.offset_pages == entry.offset_pages;
-            });
-            if (same != united.begin() + count) {
-                const uint32_t pages = std::max(same->pages_and_flags & NativeAdrenoAccessPageCountMask,
-                                                entry.pages_and_flags & NativeAdrenoAccessPageCountMask);
-                same->pages_and_flags = pages |
-                    ((same->pages_and_flags | entry.pages_and_flags) & ~NativeAdrenoAccessPageCountMask);
-                continue;
+    std::array<uint64_t, NativeAdrenoAbiMaxManifestLegacyAccesses> handles{};
+    const auto capacity = wire.manifest_flags & NativeAdrenoManifestFlagHasCpuTags ?
+        NativeAdrenoAbiMaxManifestAccesses : NativeAdrenoAbiMaxManifestLegacyAccesses;
+    bool complete = true;
+    for (bool writes : {true, false}) {
+        for (const auto& entry : entries) {
+            const auto& chunk = entry.commands->chunks[entry.chunk];
+            for (const auto& access : chunk.accesses) {
+                const auto& bo = *access.allocation;
+                // finish_chunk owns and never exports the primary. Its only
+                // GPU writes are internal timestamps beyond the IB. They
+                // cannot affect any display surface or imported host pages.
+                const bool surface_write = (access.flags & NativeAdrenoAccessFlagWrite) &&
+                    bo.handle != chunk.wire.base.buffers[0].handle;
+                if (surface_write != writes)
+                    continue;
+                const auto end = handles.begin() + wire.access_count;
+                if (std::find(handles.begin(), end, bo.handle) != end)
+                    continue;
+                if (wire.access_count == capacity) {
+                    if (writes)
+                        complete = false;
+                    continue;
+                }
+                handles[wire.access_count] = bo.handle;
+                // A writer may be read in another pass sharing this fence.
+                write_access(wire, wire.access_count++, {bo.handle, 0,
+                    uint32_t(bo.mapped / page) | NativeAdrenoAccessFlagRead |
+                    (surface_write ? uint32_t(NativeAdrenoAccessFlagWrite) : 0), bo.tag});
             }
-            if (count == manifest_limit(merged))
-                return false;
-            united[count++] = entry;
         }
+        if (wire.access_count == capacity)
+            break;
     }
-    for (uint32_t i = 0; i < chunk.base.buffer_count; ++i)
-        merged.base.buffers[merged.base.buffer_count++] = chunk.base.buffers[i];
-    if (manifest) {
-        merged.access_count = uint32_t(count);
-        for (size_t i = 0; i < count; ++i)
-            write_access(merged, i, united[i]);
-    }
-    return true;
+    if (complete)
+        wire.manifest_flags |= NativeAdrenoManifestFlagComplete;
+    return complete;
 }
 
 // Kernel jobs in flight: consecutive pending entries of one batched job share
@@ -1100,48 +1102,58 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
         commands->before.empty() && commands->after.empty() &&
         commands->transfer_accesses.empty() && commands->texture_uploads.empty() &&
         std::ranges::none_of(commands->chunks, [](const Chunk& chunk) { return bool(chunk.overflow); });
+    if (can_pipeline && commands->chunks.empty())
+        return 0;
     // A pipelined run of self-contained sysmem passes shares kernel jobs: one
     // job per pass cost a kernel prologue (cache flush, invalidate, wait for
     // idle), a fence interrupt and a WaitFence each, ~60 per WindowServer
     // frame over a glass panel. The passes keep their own IBs, in order.
-    const bool batch_ok = can_pipeline && !commands->chunks.empty() &&
+    const bool batch_ok = can_pipeline &&
         std::ranges::all_of(commands->chunks, [](const Chunk& chunk) { return chunk.batchable; });
     if (batch_ok) {
         // The newest job this call submitted, 0 while its passes are queued.
         uint64_t last = 0;
         for (size_t index = 0; index < commands->chunks.size(); ++index) {
             auto& chunk = commands->chunks[index];
+            // Reserve before changing the wire so each published IB has an owner.
             if (!batch.empty()) {
-                auto probe = batch_wire;
-                if (!merge_wire(probe, chunk.wire)) {
-                    switch (merge_refusal(batch_wire, chunk.wire)) {
-                    case MergeRefusal::fence: ++batch_stats.split_fence; break;
-                    case MergeRefusal::buffers: ++batch_stats.split_buffers; break;
-                    case MergeRefusal::accesses: ++batch_stats.split_accesses; break;
-                    case MergeRefusal::other: ++batch_stats.split_other; break;
-                    }
-                    last = flush_batch_locked(retired);
+                if (batch.capacity() == batch.size())
+                    batch.reserve(batch.size() * 2);
+                const auto primary = batch_wire.base.buffer_count;
+                const auto kind = chunk.wire.manifest_flags & ~NativeAdrenoManifestFlagComplete;
+                if (batch_wire.manifest_flags != kind || batch_wire.base.queue != chunk.wire.base.queue) {
+                    ++batch_stats.split_other;
+                } else if (batch_wire.base.wait_fence || chunk.wire.base.wait_fence) {
+                    ++batch_stats.split_fence;
+                } else if (chunk.transient_bytes > inflight_transient_budget -
+                           std::min(batch_transient_bytes, inflight_transient_budget)) {
+                    ++batch_stats.split_memory;
+                } else if (append_batch_buffers(batch_wire.base, chunk.wire.base)) {
+                    batch_stats.anchors_reused += chunk.wire.base.buffer_count -
+                        (batch_wire.base.buffer_count - primary);
+                    chunk.submitted = false;
+                    chunk.retired_ok = false;
+                    batch.push_back({commands, RenderResidencyScope::current_, index, 0, primary});
+                    batch_transient_bytes += chunk.transient_bytes;
+                    continue;
+                } else {
+                    ++batch_stats.split_buffers;
                 }
-            }
-            if (batch.empty())
-                batch_wire = {};
-            // Room for the entry before its IBs join the wire: a failed growth
-            // after the merge left IBs in batch_wire without their Commands
-            // (Step 79 review P1). One allocation per batch; the push is nothrow.
-            if (batch.capacity() == batch.size())
-                batch.reserve(std::max(batch_chunks_max, batch.size() + 1));
-            if (!merge_wire(batch_wire, chunk.wire))
-                throw std::logic_error("render chunk does not fit an empty submission");
-            chunk.submitted = false;
-            chunk.retired_ok = false;
-            batch.push_back({commands, RenderResidencyScope::current_, index, 0});
-            if (batch.size() >= batch_chunks_max) {
-                ++batch_stats.split_cap;
                 last = flush_batch_locked(retired);
             }
+            if (batch.capacity() == 0)
+                batch.reserve(16);
+            batch_wire.base = chunk.wire.base;
+            batch_wire.manifest_flags = chunk.wire.manifest_flags & ~NativeAdrenoManifestFlagComplete;
+            chunk.submitted = false;
+            chunk.retired_ok = false;
+            batch.push_back({commands, RenderResidencyScope::current_, index, 0, 0});
+            batch_transient_bytes = chunk.transient_bytes;
         }
         return last;
     }
+    if (!batch.empty() && !commands->chunks.empty())
+        ++batch_stats.split_isolated;
     flush_batch_locked(retired);
     if (!can_pipeline && !pending.empty()) {
         bool any_discarded = false;
@@ -1402,17 +1414,6 @@ void Device::retire_for_slot_locked(std::vector<PendingSubmission>& retired)
         check(NativeAdrenoAbiFenceDiscarded, "PianoA830 render fence discarded by GPU recovery");
 }
 
-MergeRefusal merge_refusal(const NativeAdrenoAbiSubmitManifest& merged, const NativeAdrenoAbiSubmitManifest& chunk)
-{
-    if (merged.manifest_flags != chunk.manifest_flags || merged.base.queue != chunk.base.queue)
-        return MergeRefusal::other;
-    if (merged.base.wait_fence || chunk.base.wait_fence)
-        return MergeRefusal::fence;
-    if (size_t(merged.base.buffer_count) + chunk.base.buffer_count > NativeAdrenoAbiMaxBuffers)
-        return MergeRefusal::buffers;
-    return MergeRefusal::accesses;
-}
-
 void Device::admit_job_locked(uint64_t transient_bytes, std::vector<PendingSubmission>& retired)
 {
     const auto free_for_older_jobs = inflight_transient_budget -
@@ -1454,6 +1455,8 @@ uint64_t Device::flush_batch_locked(std::vector<PendingSubmission>& retired)
         for (auto& entry : batch)
             retired.push_back(std::move(entry));
         batch.clear();
+        batch_wire = {};
+        batch_transient_bytes = 0;
         throw std::runtime_error("PianoA830 render queue is lost");
     }
     auto entries = std::move(batch);
@@ -1476,17 +1479,15 @@ uint64_t Device::flush_batch_locked(std::vector<PendingSubmission>& retired)
         }
     } unsubmitted{&entries, retired};
     const size_t pass_count = entries.size();
-    uint64_t transient_bytes = 0;
-    for (const auto& entry : entries)
-        transient_bytes += entry.commands->chunks[entry.chunk].transient_bytes;
+    const uint64_t transient_bytes = std::exchange(batch_transient_bytes, 0);
     admit_job_locked(transient_bytes, retired);
+    const bool incomplete = wire.manifest_flags && !pack_batch_manifest(wire, entries);
     if (wire.manifest_flags) {
         if (++sequence == 0)
             ++sequence;
         wire.manifest_seq = sequence;
     }
     unsigned folded_pairs = 0, previous_sync = 0;
-    size_t primary_index = 0;
     for (size_t index = 0; index < entries.size(); ++index) {
         auto& chunk = entries[index].commands->chunks[entries[index].chunk];
         bool skip_tail = false;
@@ -1500,10 +1501,9 @@ uint64_t Device::flush_batch_locked(std::vector<PendingSubmission>& retired)
                 ++folded_pairs;
             }
         }
-        auto& primary = wire.base.buffers[primary_index];
+        auto& primary = wire.base.buffers[entries[index].primary_buffer];
         const unsigned variant = previous_sync | (skip_tail ? SkipTailSync : 0u);
         primary.iova += variant * primary.bytes;
-        primary_index += chunk.wire.base.buffer_count;
         previous_sync = skip_tail ? SkipHeadSync : 0u;
         std::memset(chunk.timestamps, 0xff, 2 * sizeof(uint64_t));
         flush_imports(chunk, false);
@@ -1583,6 +1583,7 @@ uint64_t Device::flush_batch_locked(std::vector<PendingSubmission>& retired)
         accept(result.fence);
         ++batch_stats.batched_jobs;
         batch_stats.batched_passes += pass_count;
+        batch_stats.incomplete_manifests += incomplete;
         record_inflight_locked();
         if (folded_pairs)
             sysmem_batch_sync_pairs_folded.fetch_add(folded_pairs, std::memory_order_relaxed);
