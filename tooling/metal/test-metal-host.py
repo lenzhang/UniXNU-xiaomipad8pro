@@ -836,7 +836,7 @@ def main():
         run_render_state_dedup_replay(out)
         subprocess.run([sys.executable, TESTS / "frontend_pressure_host.py", "--mock-iosurface", "--out", tmp], check=True)
         trace = out / "render_trace_host"
-        frameworks = ("Foundation", "Metal", "IOSurface", "CoreGraphics", "ImageIO", "QuartzCore", "CoreVideo")
+        frameworks = ("Foundation", "Metal", "IOSurface", "CoreGraphics", "ImageIO", "QuartzCore", "CoreVideo", "CoreText")
         subprocess.run(["xcrun", "clang++", "-std=c++17", "-mmacosx-version-min=14.0", "-fobjc-arc", "-O1", "-g",
                         "-Wall", "-Wextra", "-Werror",
                         "-fsanitize=address,undefined", "-fno-sanitize-recover=all", TURNIP / "render_trace_host.mm",
