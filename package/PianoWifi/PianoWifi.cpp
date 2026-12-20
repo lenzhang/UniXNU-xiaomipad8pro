@@ -545,7 +545,6 @@ thread_t gDeferThread;
 uint32_t gDeferPhase;                  // bumped at every phase change: the helper prints what is held
 uint32_t gPrinterRun, gPrinterExited;  // the helper runs / has returned (atomics)
 pianoirq::Waiter gPrinterWake;
-bool wifiDark();
 // The current level's hard deadline (ms since boot; 0 none), for the ladder's own checks and the helper's watch.
 uint64_t gLevelDeadline;
 uint32_t gLevelNow;

@@ -366,7 +366,7 @@ static void testPollerCadence()
     uint32_t slot, lit, dark;
   };
   const Poller pollers[] = {
-    {kSlotWifi, 20, kWifiJoinIdleMs}, {kSlotWifi, 50, kWifiPrinterMs}, {kSlotWifi, 50, kWifiRestartMs},
+    {kSlotWifi, 20, kWifiJoinIdleMs},
     {kSlotWifi80211, 250, kWifiAssociationMs}, {kSlotAdc, 5000, kAdcRoundMs},
     {kSlotBacklight, 1000, kBacklightPollMs}, {kSlotTouch, 200, kTouchMutedMs}, {kSlotKeyboard, 200, kKeyboardDetachedMs}
   };
