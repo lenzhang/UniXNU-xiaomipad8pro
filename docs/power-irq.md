@@ -149,16 +149,13 @@ sleep on the same wake instead of their 50/100 µs spins. Bounded fallbacks: the
 watch poll; the tick stops (`vblStops`/`vblIdleStops`) disarm the client. Details: docs/drivers/dpu.md's `PianoDpuVblank`
 row, docs/drivers/native-gop-display.md's `native-gop-display-vblank-irq` row.
 
-**PianoDwc3** (default: adaptive polling; IRQ opt-in). The wait tier per pass (`UsbIdle.h`): busy 1 ms (an event, moved log
-bytes or a kick within 200 ms, a control transfer past SETUP, bytes waiting for a free IN endpoint), open 20 ms (configured, a
-port's DTR set or the NCM link up: the kernel-log pump), configured 50 ms, no host 250 ms (nothing configured and no event for 3
-s, or the link in suspend/disconnected/early suspend). Writers and readers kick the thread (console, `/dev/pianousb`, HID
-replies and reads, the NCM queues), so data never waits for a period. Confident as default: the busy tier is the old loop; the
-only cost is that a cable plugged in after more than 3 s of no host can lose the first SETUP (the host retries the enumeration
-within seconds). With `piano-usb-irq=1`: the handler masks GEVNTSIZ when events are pending and kicks; the thread unmasks before
-each wait (pending events raise the line at once); periods become 10/20/200/1000 ms (bookkeeping only); a storm or three missed
-interrupts in a row turn it off for good and the thread polls. Opt-in because no native SPI has been delivered yet and this is
-the debug channel. The HID thread sleeps 60 s instead of 100 ms when nothing is held.
+**PianoDwc3** (default: adaptive polling; IRQ opt-in). The wait tiers (busy, open, configured, no host) are 1/20/50/250 ms
+when polled. The 20 ms open tier bounds host-to-device latency on that path. With `piano-usb-irq=1`, as used in installed
+Step 84, the handler masks GEVNTSIZ when events are pending and kicks the thread. The gadget drains and acknowledges the events,
+then the thread unmasks before waiting. The IRQ periods are 10/250/200/1000 ms. A storm or three missed interrupts in a row
+return the controller to polling. Console commands, `/dev/pianousb`, HID and NCM queues kick the thread as they have work.
+With a live console session, k27 0171 batches new pstore or msgbuf writes on a 16 ms timer and kicks the same wait word. The
+log cursor may take a 1 ms follow-up to settle an idle tail. The HID thread sleeps 60 s instead of 100 ms when nothing is held.
 
 **PianoInput** (default: adaptive, idle 40 ms). 10 ms polls while a key reads down, is held or is being debounced and 1 s after;
 40 ms otherwise. Host-tested at every phase: every press of 82 ms or more is reported and released, at most 82 ms late (a

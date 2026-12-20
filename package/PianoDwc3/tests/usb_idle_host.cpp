@@ -62,7 +62,7 @@ int main()
     a.configured = true;
     CHECK(usbTier(a) == UsbTier::attached && periodMs(UsbTier::attached, kPolledPeriods) == 50);
     a.portOpen = true;
-    CHECK(usbTier(a) == UsbTier::open && periodMs(UsbTier::open, kPolledPeriods) == 20 && periodMs(UsbTier::open, kIrqPeriods) == 20);
+    CHECK(usbTier(a) == UsbTier::open && periodMs(UsbTier::open, kPolledPeriods) == 20 && periodMs(UsbTier::open, kIrqPeriods) == 250);
     a.portOpen = false;
     a.netUp = true;
     CHECK(usbTier(a) == UsbTier::open);

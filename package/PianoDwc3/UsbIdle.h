@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // The USB thread's wait between passes (docs/power-irq.md). The loop used to sleep 1 ms after every pass without events, forever:
 // about 1000 wake-ups a second with no cable at all. Now the wait follows the link: 1 ms only while something moves (and 200 ms
-// after), 20 ms with a port open (the kernel-log pump), 50 ms configured without an open port, 250 ms with no host (nothing
+// after), 20 ms with a port open, 50 ms configured without an open port, 250 ms with no host (nothing
 // configured and no event for 3 s, or the link in suspend). With the core's interrupt (piano-usb-irq=1: SPI 133) and the producers'
-// kicks ending a wait early, the periods only bound the bookkeeping (EP0 watchdog, log pump, DSTS report): 10/20/200/1000 ms.
+// kicks ending a wait early, the periods only bound the bookkeeping (EP0 watchdog, log fallback, DSTS report): 10/250/200/1000 ms.
+// The polled open tier still bounds host-to-device latency when the controller cannot wake the thread.
 // Portable (tests/usb_idle_host.cpp).
 #pragma once
 #include "Dwc3Regs.h"
@@ -32,7 +33,7 @@ struct UsbPeriods {
   uint32_t busy, open, attached, idle;
 };
 constexpr UsbPeriods kPolledPeriods{1, 20, 50, 250};
-constexpr UsbPeriods kIrqPeriods{10, 20, 200, 1000};
+constexpr UsbPeriods kIrqPeriods{10, 250, 200, 1000};
 constexpr uint32_t kBusyHoldMs = 200, kQuietMs = 3000;
 
 constexpr UsbTier usbTier(const UsbActivity &a)

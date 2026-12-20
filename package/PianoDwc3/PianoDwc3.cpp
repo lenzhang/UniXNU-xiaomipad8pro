@@ -113,6 +113,9 @@ int cdevsw_setkqueueok(int, const struct cdevsw *, int);
 // The kernel's sysctl by name (bsd/kern/kern_newsysctl.c), as PianoPolicy uses it: k27 0069's machdep.piano_restart_started, by name,
 // so this kext still links and runs with a kernel that lacks it.
 int kernel_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
+// k27 0171: the kernel owns the shared wait word. Log publications from the selected ring are coalesced before they kick it.
+extern uint32_t piano_usb_wake_generation;
+void piano_usb_log_select(bool live, bool msgbuf);
 }
 
 class PianoUsbHID;   // the HID input devices (piano-usb-hid=1), below
@@ -296,9 +299,16 @@ void coreWr(uint32_t off, uint32_t v)
   if (off == dwc3::GCTL) __atomic_store_n(&gRoleSeen, dwc3::roleOf(v), __ATOMIC_RELAXED);
 }
 
-// The USB thread's wake-up word (docs/power-irq.md): it waits on it between passes; the core's interrupt (piano-usb-irq=1) and every
-// producer (console and pipe writers, the pipe and HID readers freeing room, the network queues) kick it.
-pianoirq::Waiter gWake;
+// USB events and queues kick immediately. Kernel log writers advance the same word from their coalesced timer.
+struct {
+  uint32_t now() const { return pianoirq::generation(&piano_usb_wake_generation); }
+  void kick() { pianoirq::kick(&piano_usb_wake_generation); }
+  bool wait(uint32_t seen, uint32_t ms, bool coalesce = true)
+  {
+    return pianoirq::waitFor(&piano_usb_wake_generation, seen, ms, true, coalesce);
+  }
+  void wait(uint32_t seen) { pianoirq::waitFor(&piano_usb_wake_generation, seen, 0, false); }
+} gWake;
 void usbKick() { gWake.kick(); }
 // The core's interrupt (below, at the USB thread) and the wait's state, for the monitor's `usb` command too.
 pianoirq::SpiLine gIrqLine;
@@ -376,7 +386,8 @@ void noteThread(void *, wait_result_t)
   }
 }
 
-// Console output (port 0): '\n' -> "\r\n". wait: block up to 2 s for room while the Mac has the port open.
+// Console output (port 0): '\n' -> "\r\n". The monitor may wait up to 2 s for room and kicks the USB thread as it queues bytes.
+// The USB thread's own writes are picked up by gGadget.pump() in the same pass.
 void consoleWrite(const char *s, size_t n, bool wait)
 {
   uint8_t chunk[256];
@@ -397,7 +408,7 @@ void consoleWrite(const char *s, size_t n, bool wait)
     const bool open = gLines[0] & 1;
     if (open) gTx[0].put(chunk, c);
     IOLockUnlock(gLock);
-    if (open) usbKick();
+    if (open && wait) usbKick();
   }
 }
 
@@ -453,7 +464,7 @@ struct LogTail {
   uint8_t at(uint32_t i) const { return msgbuf ? uint8_t(msgbufp->msg_bufc[i]) : data[i]; }
 };
 LogTail gLog;
-volatile int gRewindRequest;   // 1 replay, 2 from now: set by the monitor, applied by the USB thread (the tail's only user)
+int gRewindRequest;   // 1 replay, 2 from now: exchanged between the monitor and the USB thread (the tail's only user)
 
 void logInit()
 {
@@ -500,17 +511,24 @@ void logSync()
   if (gLog.ok) gLog.cur.sync(gLog.start(), nowNs() / 1000);
 }
 
-// Every pass of the USB thread, the port open or not (the writer's position stays known); sends while the port is open and live.
-// True when it moved bytes (the USB thread's activity), or when bytes wait for their settle time (the next pass comes soon).
-bool logPump()
+struct LogPumpResult {
+  bool moved, settling;
+
+  // An idle tail needs one short follow-up. A streaming tail already has its busy tier and USB IN completions.
+  bool needsSettleWait() const { return settling && !moved; }
+};
+
+// Follow the writer every pass. Subscribe before sampling the live ring so writes after the scan schedule another pass.
+LogPumpResult logPump()
 {
-  if (!gLog.ok) return false;
+  if (!gLog.ok) return {};
+  const bool live = (gLines[0] & 1) && __atomic_load_n(&gLive, __ATOMIC_ACQUIRE);
+  piano_usb_log_select(live, gLog.msgbuf);
   logSync();
-  if (const int request = gRewindRequest) {
-    gRewindRequest = 0;
+  if (const int request = __atomic_exchange_n(&gRewindRequest, 0, __ATOMIC_ACQ_REL)) {
     gLog.cur.rewind(request == 1);
   }
-  if (!(gLines[0] & 1) || !gLive) return false;
+  if (!live) return {};
   bool moved = false;
   char chunk[512];
   for (unsigned round = 0; round < 32; ++round) {
@@ -524,7 +542,7 @@ bool logPump()
     IOLockLock(gLock);
     const uint32_t room = gTx[0].space();
     IOLockUnlock(gLock);
-    if (room < 2 * sizeof chunk) return moved;   // '\n' may double; the host is behind (the wait tiers see the full queue)
+    if (room < 2 * sizeof chunk) return {moved, false};   // the IN completion gives us room, including for '\r'
     uint32_t n = 0, taken = 0;
     while (taken < avail && n < sizeof chunk) {
       const uint8_t c = gLog.at(gLog.cur.index(gLog.cur.sent + taken));
@@ -535,7 +553,7 @@ bool logPump()
     consoleWrite(chunk, n, false);
     moved = true;
   }
-  return moved || gLog.cur.unsettled();
+  return {moved, gLog.cur.unsettled()};
 }
 
 // ------------------------------------------------------------------------------------------------------------ the monitor
@@ -915,19 +933,22 @@ void execute(const char *line)
             "  reset [fastboot] force  restart immediately, bypassing orderly shutdown\n"
             "  panic          panic on purpose\n");
   } else if (word(s, "log")) {
-    gRewindRequest = 1;
-    gLive = true;
+    __atomic_store_n(&gRewindRequest, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&gLive, true, __ATOMIC_RELEASE);
+    usbKick();
   } else if (word(s, "live")) {
-    gLive = !word(s, "off");
-    cprintf("live log %s\n", gLive ? "on" : "off");
-    if (gLive) gRewindRequest = 2;
+    const bool live = !word(s, "off");
+    if (live) __atomic_store_n(&gRewindRequest, 2, __ATOMIC_RELEASE);
+    __atomic_store_n(&gLive, live, __ATOMIC_RELEASE);
+    usbKick();
+    cprintf("live log %s\n", live ? "on" : "off");
   } else if (word(s, "echo")) {
     gEcho = !word(s, "off");
   } else if (word(s, "usb")) {
     if (word(s, "cold")) {   // the USB thread does it in 0.5 s, after this reply went out; the link drops and the Mac enumerates again
       uint64_t mask = 0;
       if (word(s, "sim") && (!parseNumber(s, &mask) || mask > cold::kSimAll)) { cprintf("usb cold [sim MASK]: MASK 0..%#x\n", cold::kSimAll); return; }
-      gColdAskAtMs = nowNs() / 1000000 + 500;
+      __atomic_store_n(&gColdAskAtMs, nowNs() / 1000000 + 500, __ATOMIC_RELAXED);
       __atomic_store_n(&gColdAsk, 0x80000000u | uint32_t(mask), __ATOMIC_RELEASE);
       usbKick();
       cprintf("cold restart in 0.5 s (test hook %#llx): the link drops now; usb-console.py reconnects once the Mac enumerates again\n",
@@ -1341,7 +1362,7 @@ struct KernelHal {
       else
         cnotice("\nPianoDwc3: piano kernel console on USB (piano-usb=%u)%s. Type 'help'.\n", gArgs.level,
                 how == LogCursor::Start::replay ? "; the retained boot log follows" : "");
-      gLive = true;
+      __atomic_store_n(&gLive, true, __ATOMIC_RELEASE);
     }
     if (port == kPortPipe) {
       wakeup(&gTx[1]);
@@ -1384,6 +1405,7 @@ bool gRunning;
 void consoleClosed()
 {
   if (!gLog.ok) return;
+  piano_usb_log_select(false, gLog.msgbuf);
   gLog.cur.close(uint64_t(gTx[0].used()) + gGadget.takeInUnconfirmed(kPortConsole));
 }
 
@@ -2399,7 +2421,7 @@ bool attachCoreInterrupt()
   gHal.note("irq: SPI %u (INTID %u, level) %s (%#x): readback %#x (group 1 %u, enabled %u, edge %u, priority %#x), router %#llx; %s",
             pianoirq::kSpiDwc3, id, r == kIOReturnSuccess ? "attached" : "NOT attached", r, rb, rb & 1, (rb >> 1) & 1, (rb >> 2) & 1,
             (rb >> 8) & 0xff, (unsigned long long)gIrqLine.router,
-            r == kIOReturnSuccess ? "events wake the USB thread (periods: busy 10 ms, port open 20 ms, configured 200 ms, no host 1 s)"
+            r == kIOReturnSuccess ? "events wake the USB thread (periods: busy 10 ms, port open 250 ms, configured 200 ms, no host 1 s)"
                                   : "polled instead");
   return r == kIOReturnSuccess;
 }
@@ -2582,6 +2604,7 @@ bool handoffRelease()
 // false meanwhile, so a system sleep is answered by setPowerState itself without touching the core (UsbSleep.h's early state).
 void handoffPark()
 {
+  piano_usb_log_select(false, gLog.msgbuf);
   for (;;) {
     const uint32_t seen = gWake.now();
     const uint32_t ask = handoffTake();
@@ -2670,7 +2693,7 @@ void wedgeRecover()
 bool coldAskDue(uint64_t nowMs, uint32_t *sim)
 {
   const uint32_t ask = __atomic_load_n(&gColdAsk, __ATOMIC_ACQUIRE);
-  if (!(ask & 0x80000000u) || nowMs < gColdAskAtMs) return false;
+  if (!(ask & 0x80000000u) || nowMs < __atomic_load_n(&gColdAskAtMs, __ATOMIC_RELAXED)) return false;
   __atomic_store_n(&gColdAsk, 0u, __ATOMIC_RELEASE);
   *sim = ask & cold::kSimAll;
   return true;
@@ -2722,6 +2745,7 @@ void usbThread(void *prepared, wait_result_t)
   for (;;) {
     const uint32_t seen = gWake.now();   // before the pass: a kick during it ends the wait at once
     if (!sleepStep()) {   // a system sleep without a host kept, or the glue unclocked at the wake: the core is not touched
+      piano_usb_log_select(false, gLog.msgbuf);
       gWake.wait(seen);   // setPowerState(kOn) kicks this generation
       continue;
     }
@@ -2789,7 +2813,7 @@ void usbThread(void *prepared, wait_result_t)
                 gGadget.stats.recoveries);
       gRecovery.clear();
     }
-    const bool moved = !gGadget.wedged() && logPump();
+    const LogPumpResult log = gGadget.wedged() ? LogPumpResult{} : logPump();
     gGadget.pump();
     gGadget.tick(!kept && clocked && controllerAwake());   // the suspended-link reconnect never runs in a sleep's kept state
     if (!kept && gWedgeSimAtMs && nowNs() / 1000000 >= gWedgeSimAtMs) {
@@ -2845,7 +2869,7 @@ void usbThread(void *prepared, wait_result_t)
     }
     const uint64_t now = ns / 1000000;
     if (events) lastEvent = now;
-    if (events || moved || kicked) lastActivity = now;
+    if (events || log.moved || kicked) lastActivity = now;
     kicked = false;
     if (events) continue;   // as before: more may have come meanwhile
     if (gIrqMode && !gIrqLine.live()) irqOff("storm: the line stayed up with nothing to mask; disabled at the GIC");
@@ -2863,20 +2887,32 @@ void usbThread(void *prepared, wait_result_t)
     a.sinceEventMs = now - lastEvent;
     gTier = usbTier(a);
     ++passes[unsigned(gTier)];
-    const uint32_t period = periodMs(gTier, gIrqMode && !kept ? kIrqPeriods : kPolledPeriods);
+    const uint32_t fallback = periodMs(gTier, gIrqMode && !kept ? kIrqPeriods : kPolledPeriods);
+    // LogCursor samples a racing writer twice. Follow up once its 1 ms settle window elapses.
+    const bool settle = log.needsSettleWait() && !dwc3::linkSuspended(a.linkState);
+    uint32_t period = settle ? uint32_t(LogCursor::kSettleUs / 1000) : fallback;
+    bool fallbackWait = !settle;
+    // Honor the monitor's scheduled cold restart even when the control transfer has gone quiet.
+    if (!kept && __atomic_load_n(&gColdAsk, __ATOMIC_ACQUIRE)) {
+      const uint64_t due = __atomic_load_n(&gColdAskAtMs, __ATOMIC_RELAXED);
+      if (due <= now + period) {
+        period = due > now ? uint32_t(due - now) : 1;
+        fallbackWait = false;
+      }
+    }
     if (gIrqMode && !kept) {   // unmask: events already pending raise the line at once
       gHal.wr(dwc3::GEVNTSIZ, Layout::kEventBytes);
       gHal.barrier();
     }
     const uint32_t taken = __atomic_load_n(&gIrqTaken, __ATOMIC_ACQUIRE);
-    const bool woke = gWake.wait(seen, period);
+    const bool woke = gWake.wait(seen, period, fallbackWait);
     const bool byIrq = __atomic_load_n(&gIrqTaken, __ATOMIC_ACQUIRE) != taken;
     kicked = woke && !byIrq;
     wakes.count(byIrq ? pianoirq::Woke::irq : woke ? pianoirq::Woke::kick : pianoirq::Woke::timeout);
     if (gIrqMode) {
       if (byIrq) {
         gIrqMiss.delivered();
-      } else if (!woke && (gHal.rd(dwc3::GEVNTCOUNT) & 0xffffu) && !(gHal.rd(dwc3::GEVNTSIZ) & dwc3::GEVNTSIZ_INTMASK) &&
+      } else if (!woke && fallbackWait && (gHal.rd(dwc3::GEVNTCOUNT) & 0xffffu) && !(gHal.rd(dwc3::GEVNTSIZ) & dwc3::GEVNTSIZ_INTMASK) &&
                  gIrqMiss.miss()) {
         irqOff("events pending with the line unmasked after 3 waits in a row: no interrupt arrives");
       }
