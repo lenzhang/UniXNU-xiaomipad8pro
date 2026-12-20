@@ -146,9 +146,8 @@ constexpr uint64_t wait_ns = 5'000'000'000;
 // The first wait can expire before a 10 s watchdog even starts the reset.
 constexpr uint64_t resync_wait_ns = 10'000'000'000;
 constexpr uint64_t anchor_bytes = 8;
-// Sized for the passes a pipelined queue keeps outstanding: two batched jobs
-// in flight plus the batch being encoded, a few BOs each (draw IB, primary
-// IB, a 256 KiB arena).
+// Bound cached handles by the executable space of a full submit window.
+// The byte limit below also applies, including to small IBs and arenas.
 constexpr size_t max_transient_pool_bos = Device::max_inflight_jobs * NativeAdrenoAbiMaxBuffers;
 constexpr uint64_t max_transient_pool_bytes = 16u << 20;
 // Keep a recyclable working set in flight. A single large job can use the
