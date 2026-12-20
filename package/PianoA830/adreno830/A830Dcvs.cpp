@@ -186,7 +186,7 @@ void A830Dcvs::run()
     for(;;) {
         const uint64_t now=env_.nowNs(env_.context);
 #ifdef ADRENO830_MACOS
-        if(activeIdleFloor_ && env_.wakeGeneration && env_.waitIfUnchanged) {
+        if(env_.wakeGeneration && env_.waitIfUnchanged) {
             const uint32_t generation=__atomic_load_n(env_.wakeGeneration,__ATOMIC_SEQ_CST);
             env_.waitIfUnchanged(env_.context,serviceTick(now),generation);
             continue;
@@ -345,7 +345,15 @@ void A830Dcvs::requestBoost(uint32_t khz,uint32_t holdMs,uint32_t capKhz)
     env_.wake(env_.context);
 }
 
-void A830Dcvs::noteUnderruns(uint32_t total) {__atomic_store_n(&underrunTotal_,total,__ATOMIC_RELAXED);}
+void A830Dcvs::noteUnderruns(uint32_t total)
+{
+#ifdef ADRENO830_MACOS
+    const uint32_t before=__atomic_exchange_n(&underrunTotal_,total,__ATOMIC_ACQ_REL);
+    if(before!=total && power_->phase()==A830PowerSlumber)env_.wake(env_.context);
+#else
+    __atomic_store_n(&underrunTotal_,total,__ATOMIC_RELAXED);
+#endif
+}
 
 void A830Dcvs::park()
 {
@@ -512,10 +520,17 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         idleNext=ops_.idleTick(ops_.context,now,quiet,__atomic_load_n(&lastSubmitNs_,__ATOMIC_ACQUIRE));
         if(idleNext && idleNext<next)next=idleNext;
     }
-    /* 8. UniXNU-piano (piano-dark-idle bit 1): parked while the display is dark and the GPU slumbers with nothing pending. */
-    if(darkPark()) {
-        const bool slumbered=power_->phase()==A830PowerSlumber;
-        const bool quiet=!power_->inFlight() && !power_->holders();
+    /* 8. Slumber has no periodic status work. Keep actual vote deadlines and sources that still require polling. */
+    const bool slumbered=power_->phase()==A830PowerSlumber;
+    const bool quiet=!power_->inFlight() && !power_->holders();
+    const bool touchPoll=power_->config().touchPrewake && !power_->screenOff();
+    const uint32_t underruns=__atomic_load_n(&underrunTotal_,__ATOMIC_ACQUIRE);
+    if(env_.wakeGeneration && env_.waitIfUnchanged && slumbered && quiet && !touchPoll &&
+       !underrunAt_ && !floorRaised_ && underruns==seenUnderruns_) {
+        if(darkPark() && !idleNext)__atomic_fetch_add(&darkParks_,1u,__ATOMIC_RELAXED);
+        if(!idleNext)return NoDeadline;
+        next=idleNext;
+    } else if(darkPark() && !env_.waitIfUnchanged) {
         const uint64_t parked=A830DarkParkDeadline(true,slumbered,quiet,now,next,idleNext);
         if(parked!=next) {next=parked;__atomic_fetch_add(&darkParks_,1u,__ATOMIC_RELAXED);}
     }

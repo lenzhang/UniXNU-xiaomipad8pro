@@ -1326,11 +1326,16 @@ void envWait(void *,uint64_t deadline_ns)
 #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
 void envWaitIfUnchanged(void *,uint64_t deadline_ns,uint32_t generation)
 {
-    const uint64_t now=nowUs()*1000;
-    if(deadline_ns<=now)return;
-    const uint64_t us=(deadline_ns-now+999)/1000;
-    if(assert_wait_timeout(&g830.power_event,THREAD_UNINT,uint32_t(us>4000000000ull?4000000000ull:us),NSEC_PER_USEC)!=THREAD_WAITING)
-        return;
+    wait_result_t wait;
+    if(deadline_ns==A830Dcvs::NoDeadline) {
+        wait=assert_wait(&g830.power_event,THREAD_UNINT);
+    } else {
+        const uint64_t now=nowUs()*1000;
+        if(deadline_ns<=now)return;
+        const uint64_t us=(deadline_ns-now+999)/1000;
+        wait=assert_wait_timeout(&g830.power_event,THREAD_UNINT,uint32_t(us>4000000000ull?4000000000ull:us),NSEC_PER_USEC);
+    }
+    if(wait!=THREAD_WAITING)return;
     // Arm the wait before rechecking, so a wake during the tick and a wake after this check are both observed.
     if(__atomic_load_n(&g830.power_wakes,__ATOMIC_SEQ_CST)!=generation)clear_wait(current_thread(),THREAD_AWAKENED);
     else thread_block(THREAD_CONTINUE_NULL);
@@ -1339,7 +1344,7 @@ void envWaitIfUnchanged(void *,uint64_t deadline_ns,uint32_t generation)
 void envWake(void *)
 {
 #ifdef ADRENO830_MACOS
-    if(gIdle.activeMin)__atomic_fetch_add(&g830.power_wakes,1u,__ATOMIC_SEQ_CST);
+    __atomic_fetch_add(&g830.power_wakes,1u,__ATOMIC_SEQ_CST);
 #endif
     os().wake(&g830.power_event);
 }
@@ -3040,6 +3045,10 @@ void bindPower(Adreno830Device *d)
     d->power_mutex=os().mutex_alloc?os().mutex_alloc():nullptr;
     d->power_win={nullptr,powerWinRead,powerWinWrite,powerWinBarrier};
     d->power_env={nullptr,envNowNs,envSleepUs,envDelayUs,envLock,envUnlock,envWait,envWake,envStartThread};
+#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
+    d->power_env.wakeGeneration=&d->power_wakes;
+    d->power_env.waitIfUnchanged=envWaitIfUnchanged;
+#endif
     d->power_ops={nullptr,opCxPowerOn,opCxPowerOff,opSmmuRestore,opCxTimerSeed,opGmuStart,opGmuForceOff,opRsccSleep,opOobSet,
                   opOobClear,opHfiSend,opCpStart,opSecureResume,opIrqEnable,opLastSubmitted,opRetired,
                   d->board->knobs.llcc?llccRelease:nullptr,opPrepareCxCollapse};
@@ -3239,7 +3248,7 @@ int followVotes(uint64_t now,bool fresh,uint64_t *next)
     const uint32_t cpuStep=__atomic_load_n(&gFollowCpuMhz,__ATOMIC_ACQUIRE);
     const uint64_t poll=uint64_t(A830FollowCpuPollMs)*1000000u;
     if(!cpuStep) {f.cpuMhz=0;f.cpuAt=0;f.cpuIcc=false;}
-    else if(f.cpuAt && next && (!*next || f.cpuAt+poll<*next))*next=f.cpuAt+poll;   /* a CPU at work under a quiet GPU: seen within the poll */
+    else if(!f.cpuIcc && f.cpuAt && next && (!*next || f.cpuAt+poll<*next))*next=f.cpuAt+poll;
     const A830VoteTables &t=g830.votes;
     const uint8_t level=f.level<=t.levels?f.level:t.levels;
     const uint32_t gx=level?t.level[level-1].vlvl:0u;
@@ -3891,12 +3900,6 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
     if(gIdle.mode>=1) {config.idleWindowMs=gIdle.windowMs;}
     config.activeIdleMin=gIdle.activeMin && gIdle.mode==1 && fullopp && b->qualification_daily==1 && config.kgsl &&
                          config.governor && config.minMhz==222;
-#ifndef ADRENO830_HOST_TEST
-    if(config.activeIdleMin) {
-        d->power_env.wakeGeneration=&d->power_wakes;
-        d->power_env.waitIfUnchanged=envWaitIfUnchanged;
-    }
-#endif
     gIdleVotes=A830IdleVotes{};gIdleReport=IdleReport{};
     gIdleAppliedMask=0;gIdleDownClosedNs=0;gIdleState=IdleStateWords{};
     gFollow=FollowState{};gFollowWords=FollowStateWords{};
@@ -3914,7 +3917,11 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
         }
     }
     A830DcvsOps ops={nullptr,dcvsPerfVote,dcvsHostDdr,dcvsPollFaults,dcvsMemoryRow,dcvsQueueRow,
-                           gIdle.mode>=1?dcvsIdleTick:nullptr};   /* mode 1: for its run-time switch (returns at once while off) */
+        gIdle.mode>=1?+[](void *context,uint64_t now,bool quiet,uint64_t lastSubmit) {
+            const uint64_t next=dcvsIdleTick(context,now,quiet,lastSubmit);
+            const uint64_t inject=__atomic_load_n(&gQualificationInjectAt,__ATOMIC_ACQUIRE);
+            return inject && (!next || inject<next)?inject:next;
+        }:nullptr};
     ops.noteLevel=gIdle.mode==1?dcvsNoteLevel:nullptr;   /* gpu-votes-follow: the level the need comes from */
 #else
     A830DcvsOps ops={nullptr,dcvsPerfVote,dcvsHostDdr,dcvsPollFaults,dcvsMemoryRow,dcvsQueueRow};
@@ -4361,6 +4368,9 @@ extern "C" int adreno830_qual607_control(int command)
         // Schedule on the device clock. SSH latency cannot shorten the600-second normal soak or consume its2-second tail.
         const uint64_t at=gQualification.openedAt()+600000000000ull;
         __atomic_store_n(&gQualificationInjectAt,at,__ATOMIC_RELEASE);
+#ifdef ADRENO830_MACOS
+        envWake(nullptr);
+#endif
         qualLog("R3a injection scheduled for-us=%llu",at/1000);
     } else if(command==3 || command==4) {
         if(!g830.board->qualification_exit_test)return -2;
@@ -4379,12 +4389,12 @@ extern "C" void adreno830_qualification_display(const PianoGpuQualificationDispl
 
 /* gpu/throttle1: the board's side of the skin table, the ceiling holder and machdep.piano_gpu_state (A830Bind.h). */
 #ifdef ADRENO830_MACOS
-/* UniXNU-piano (A830Idle.h): mode 1's idle votes at run time. Any thread; the DCVS thread acts at its next look (within its window
- * or status second; a mask taken away under votes that are down brings them back there). */
+/* UniXNU-piano (A830Idle.h): mode 1's idle votes at run time. A new mask wakes the DCVS worker to reconcile the held votes. */
 extern "C" int adreno830_idle_votes_set(uint32_t mask)
 {
     if(mask>A830IdleVotesAll || gIdle.mode!=1)return -1;
     __atomic_store_n(&gIdleLiveMask,mask,__ATOMIC_RELEASE);
+    adreno830_dark_kick();
     return 0;
 }
 extern "C" void adreno830_idle_votes_state(A830IdleVotesState *state)
@@ -4422,13 +4432,13 @@ extern "C" void adreno830_idle_votes_state(A830IdleVotesState *state)
     state->followCpuIcc=__atomic_load_n(&fw.cpuIcc,__ATOMIC_ACQUIRE);
     state->followDdrDrops=__atomic_load_n(&fw.ddrDrops,__ATOMIC_ACQUIRE);
 }
-/* UniXNU-piano (gpu-votes-follow, A830Idle.h): the switch and the CPU threshold at run time. Any thread; the DCVS thread acts at its next
- * look (within its window, or its status second while the GPU idles); switched off, what the follow lowered goes back there. */
+/* UniXNU-piano (gpu-votes-follow, A830Idle.h): the switch and CPU threshold wake the worker to update or restore the held votes. */
 extern "C" int adreno830_votes_follow_set(uint32_t on)
 {
     if(on>1)return -1;
     if(gIdle.mode!=1)return -2;
     __atomic_store_n(&gFollowOn,on,__ATOMIC_RELEASE);
+    adreno830_dark_kick();
     return 0;
 }
 extern "C" int adreno830_votes_follow_cpu_set(uint32_t mhz)
@@ -4436,6 +4446,7 @@ extern "C" int adreno830_votes_follow_cpu_set(uint32_t mhz)
     if(!A830FollowCpuValid(mhz))return -1;
     if(gIdle.mode!=1)return -2;
     __atomic_store_n(&gFollowCpuMhz,mhz,__ATOMIC_RELEASE);
+    adreno830_dark_kick();
     return 0;
 }
 /* UniXNU-piano (gpu-slumber, A830Idle.h): mode 1's CX-keeping slumber at run time. Any thread; the DCVS thread's next look (A830PowerState::

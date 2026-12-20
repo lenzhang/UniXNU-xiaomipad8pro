@@ -3104,7 +3104,7 @@ int main()
             /* A load-driven CPU voter takes ownership even with a high clock request. */
             const uint32_t priorDrops=fs.followDdrDrops;
             testCpuIcc=true;
-            CHECK(ftick(nullptr,t+400*ms,true,t)==t+600*ms && ddrVotes.size()==3 && ddrVotes.back()==6671875);
+            CHECK(ftick(nullptr,t+400*ms,true,t)==0 && ddrVotes.size()==3 && ddrVotes.back()==6671875);
             adreno830_idle_votes_state(&fs);
             CHECK(fs.followCpuIcc && fs.followCpuSeenMhz==3300 && fs.followReason==A830FollowDisplay &&
                   fs.followDdrDrops==priorDrops+1);

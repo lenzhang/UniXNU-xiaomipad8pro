@@ -47,6 +47,9 @@ def fixture():
     clock_request = between(thermal, "if (governing && __atomic_exchange_n(&gMeasureReq", "\n    if (slow)")
     bt_branch = between("PianoBluetooth/PianoBluetooth.cpp", "const IdleWait idle = idleWait(",
                         "\n  }\n}", "void PianoBluetooth::run()")
+    gpu_logger = between("PianoA830/board/PianoA830.cpp", "void loggerWait(", "void logger(void")
+    gpu_wait = between("PianoA830/adreno830/Adreno830Start.cpp", "void envWaitIfUnchanged(", "\n#endif",
+                       "void envWait(").replace("&g830.power_event", "event_t(&g830.power_event)")
     return HEADER + "\nnamespace pianoirq {\n" + shared + "\n}\n" + f"""
 pianoirq::Waiter gRestartWake, gWatch, gWake, gPrinterWake;
 uint64_t nowMs() {{ return fakeClock.now; }}
@@ -206,6 +209,14 @@ void thermalClockRequest() {{
     {clock_request}
 }}
 
+static uint32_t gLoggerWaiting, gLoggerChanges;
+bool ringPending() {{ return false; }}
+{gpu_logger}
+struct A830Dcvs {{ static constexpr uint64_t NoDeadline = Never; }};
+struct {{ uint32_t power_event, power_wakes; }} g830;
+uint64_t nowUs() {{ return fakeClock.now * 1000; }}
+{gpu_wait}
+
 using namespace pianobt;
 struct Bt {{
     pianoirq::Waiter wake;
@@ -243,8 +254,9 @@ using event_t = uintptr_t;
 using wait_result_t = int;
 constexpr uint64_t Never = UINT64_MAX;
 constexpr unsigned kMillisecondScale = 1, NSEC_PER_MSEC = 1;
+constexpr unsigned NSEC_PER_USEC = 2;
 constexpr unsigned TIMEOUT_URGENCY_SYS_NORMAL = 0, TIMEOUT_URGENCY_LEEWAY = 1;
-constexpr int THREAD_UNINT = 0, THREAD_TIMED_OUT = 1, THREAD_AWAKENED = 2;
+constexpr int THREAD_UNINT = 0, THREAD_TIMED_OUT = 1, THREAD_AWAKENED = 2, THREAD_WAITING = 3;
 constexpr int THREAD_CONTINUE_NULL = 0, FALSE = 0;
 struct EndOfWindow {};
 struct Clock {
@@ -257,12 +269,19 @@ void assert_wait_timeout_with_leeway(event_t, int, unsigned, unsigned ms, unsign
     fakeClock.alarm = fakeClock.now + ms;
     if (fakeClock.afterRegistration) fakeClock.afterRegistration();
 }
-void assert_wait_timeout(event_t e, int, unsigned ms, unsigned) {
-    assert_wait_timeout_with_leeway(e, 0, 0, ms, 0, 0);
+wait_result_t assert_wait_timeout(event_t e, int, unsigned interval, unsigned scale) {
+    assert_wait_timeout_with_leeway(e, 0, 0, scale == NSEC_PER_USEC ? interval / 1000 : interval, 0, 0);
+    return THREAD_WAITING;
 }
-void assert_wait(event_t, int) {
+wait_result_t assert_wait(event_t, int) {
     fakeClock.alarm = Never;
     if (fakeClock.afterRegistration) fakeClock.afterRegistration();
+    return THREAD_WAITING;
+}
+wait_result_t assert_wait_deadline(event_t, int, uint64_t due) {
+    fakeClock.alarm = due;
+    if (fakeClock.afterRegistration) fakeClock.afterRegistration();
+    return THREAD_WAITING;
 }
 void thread_wakeup_prim(event_t, int, int) {}
 void thread_wakeup(event_t) {}
@@ -322,6 +341,21 @@ void event(const char *name, std::function<void()> wait, std::function<void()> w
 }
 
 int main() {
+    auto gpuLogger = [] { loggerWait(0, gLoggerChanges); };
+    minute("A830 logger with no pending rows", 1000, gpuLogger);
+    event("A830 logger push", gpuLogger, [] { ++gLoggerChanges; });
+    fakeClock = Clock{};
+    loggerWait(200, gLoggerChanges);
+    assert(fakeClock.now == 200 && fakeClock.timeouts == 1);
+    ++tests;
+    auto gpuPark = [] { envWaitIfUnchanged(nullptr, A830Dcvs::NoDeadline, g830.power_wakes); };
+    event("A830 slumber submit", gpuPark, [] { ++g830.power_wakes; });
+    fakeClock = Clock{};
+    fakeClock.afterRegistration = [] { ++g830.power_wakes; };
+    gpuPark();
+    assert(fakeClock.now == 1 && fakeClock.timeouts == 0);
+    ++tests;
+
     volatile uint32_t touchPin = 0;
     pianoirq::Waiter touchControl{};
     auto touchWait = [&] {

@@ -570,6 +570,9 @@ IOReturn A830PowerState::wakeLocked(A830WakeReason reason)
     idleSince_=0;
     __atomic_store_n(&phase_,uint8_t(A830PowerActive),__ATOMIC_SEQ_CST);
     adreno830_status_running();
+#ifdef ADRENO830_MACOS
+    if(env_.waitIfUnchanged)env_.wake(env_.context);
+#endif
     return kIOReturnSuccess;
 }
 
