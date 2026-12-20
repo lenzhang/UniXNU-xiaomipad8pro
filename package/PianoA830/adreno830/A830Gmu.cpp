@@ -612,6 +612,8 @@ IOReturn A830Gmu::oobSet(uint32_t *ack_us,uint32_t request)
     uint32_t value=0,elapsed=0;
     const int poll=pollMask(A830GmuWindowGmu,info_reg,ack,ack,A830_T_OOB_US,A830_POLL_STEP_US,true,&value,&elapsed);
     (void)wr(A830GmuWindowGmu,clear_reg,ack);
+    /* The firmware can service a request after the host's poll expires. Withdraw it even though no host reference was made. */
+    if(poll)(void)wr(A830GmuWindowGmu,gmuReg(A8XX_GMUCX_HOST2GMU_INTR_SET),A830_OOB_CLEAR(request));
     barrier();
     if(poll==2)return fail(A830GmuStepOob,A830ReasonReadback,A830_GMU_PHYS+info_reg,value,ack,kIOReturnIOError);
     if(poll==1)return fail(A830GmuStepOob,A830ReasonTimeout,A830_GMU_PHYS+info_reg,value,ack,kIOReturnTimeout);
@@ -998,8 +1000,9 @@ IOReturn A830Gmu::slumber(const A830GmuSlumberOps &ops)
                 rd(A830GmuWindowGmu,gmuReg(A8XX_GMUCX_GFX_PWR_CLK_STATUS),&gx);
             if(!read)return fail(step(3),A830ReasonReadback,A830_GMU_PHYS+gmuReg(A8XX_GMUCX_RPMH_POWER_STATE),state,
                                  config_.idle_level,kIOReturnIOError);
-            const bool gx_on=!(gx&A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF);
-            if(state==config_.idle_level && !(config_.idle_level==A830_GMU_RPMH_POWER_STATE_IFPC && gx_on))break;
+            const uint32_t off=A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF;
+            if(state==config_.idle_level &&
+               (state!=A830_GMU_RPMH_POWER_STATE_IFPC || (gx!=UINT32_MAX && (gx&off)==off)))break;
             if(os_.now_us(os_.cookie)-begin>=A830_T_LOWEST_IDLE_US)
                 return fail(step(3),A830ReasonTimeout,A830_GMU_PHYS+gmuReg(A8XX_GMUCX_RPMH_POWER_STATE),state,config_.idle_level,
                             kIOReturnTimeout);

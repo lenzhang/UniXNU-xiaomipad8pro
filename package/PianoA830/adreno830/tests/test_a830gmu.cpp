@@ -478,6 +478,7 @@ int main()
         m.oob_ok=false;
         const uint64_t start=m.now;
         CHECK(gmu.oobSet(&us)==kIOReturnTimeout && gmu.oobReferences()==0 && m.now-start>=100000);
+        CHECK(countOf('w',H2G,1u<<31)==3);
         CHECK(gmu.failure().step==0x20 && gmu.failure().reason==A830ReasonTimeout && gmu.failure().reg==INFO &&
               gmu.failure().expect==(1u<<31));
         checks+=10;

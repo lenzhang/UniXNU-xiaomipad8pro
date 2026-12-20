@@ -218,6 +218,7 @@ class A830Irq final {
     uint32_t error_pending_=0;    /* error bits handed to faultWork */
     uint32_t lost_kind_=0;        /* a global loss raised from the top half (AHB fence), handled by lostWork */
     uint32_t self_lock_=0;        /* aperture serialization without a hook */
+    uint32_t keepaliveLock_=0,keepaliveUsers_=0;
     bool started_=false,gx_on_=true,ifpc_=false,fatal_masked_=false,loss_active_=false;
     bool polled_=false;           /* fallBack(): 332 stays off for the boot, restore() leaves it off */
     uint32_t recoveryUsers_=0;
@@ -241,8 +242,8 @@ class A830Irq final {
     void gpuWrite(uint32_t dword,uint32_t value);
     void lockMmio();
     void unlockMmio();
-    bool keepAlive(bool on);      /* IFPC: KEEPALIVE and the AHB fence poll; false when the fence stayed closed */
-    bool gxAcquire();             /* thread context: GX may be read (on, and kept alive under IFPC); gxRelease() follows */
+    void voteKeepAlive(bool on);
+    bool gxAcquire();             /* Pair a successful acquire with gxRelease(), including in the primary interrupt. */
     void gxRelease();
     uint32_t readPipe(unsigned pipe,uint32_t dword);    /* under lockMmio */
     void writePipe(unsigned pipe,uint32_t dword,uint32_t value);
@@ -304,6 +305,7 @@ public:
     /* IFPC (P2, M13): the top half and the snapshot keep GX alive (GMU KEEPALIVE, AHB fence poll 100 x 1 us). */
     void setIfpc(bool on) {__atomic_store_n(&ifpc_,on,__ATOMIC_RELEASE);}
     bool ifpc() const {return __atomic_load_n(&ifpc_,__ATOMIC_ACQUIRE);}
+    uint64_t keepaliveTimeouts() const {return __atomic_load_n(&stats_.keepalive_timeouts,__ATOMIC_RELAXED);}
     void setGxOn(bool on) {__atomic_store_n(&gx_on_,on,__ATOMIC_RELEASE);}
     bool attached() const {return gpu_guard_.attached();}
     bool off() const {return gpu_guard_.off();}   /* 332 turned off (storm) or never attached: fence waits poll */
