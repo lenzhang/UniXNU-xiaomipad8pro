@@ -2826,7 +2826,7 @@ int main()
             CHECK(run(&b)==kIOReturnSuccess && powerStarted);
             CHECK(powerConfig.slumber==m.want && powerConfig.touchPrewake==(m.mode==0) &&
                   (m.want==A830SlumberOff || powerConfig.idleMs==1000));
-            CHECK(lastDcvs.wakeBoostKhz==525000u && lastDcvs.sustainKhz==0 && lastDcvs.idleWindowMs==(m.mode?250u:0u) &&
+            CHECK(lastDcvs.wakeBoostKhz==525000u && lastDcvs.sustainKhz==A830DcvsConfig::KgslSustainKhz && lastDcvs.idleWindowMs==(m.mode?250u:0u) &&
                   (lastDcvsOps.idleTick!=nullptr)==m.tick);
             ++idleCases;
         }

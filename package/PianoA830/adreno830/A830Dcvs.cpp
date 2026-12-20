@@ -649,6 +649,7 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
      * The rule keeps its light floor below (the 550 MHz display floor while the GPU is lightly busy); a load reaches the top
      * through the ordinary up rules: busy >= 90 % asks two levels and demand x 1.25 per window. */
     uint32_t downMargin=config_.downMarginPermille;
+    bool upJump=false;
 #ifdef ADRENO830_MACOS
     // If a display ramp overshoots, use the measured demand to leave the highest OPP.
     // The ordinary consecutive-window requirement still applies.
@@ -659,6 +660,7 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
         const uint8_t needed=levelAtLeast(uint32_t(demand*config_.upBoostPermille/1000));
         uint8_t up=max8(jump,needed);
         if(pressure && up>oneUp) {up=oneUp;++stats_.pressureSteps;}
+        if(up>policy)upJump=true;
         policy=max8(up,policy);
         raised=true;
     } else if(demand>current) {
@@ -702,7 +704,8 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
     // The light floor can exceed the sustain level (the ceiling still bounds the final vote); a display-bound window no longer lifts the limit.
     if(lightActive)limit=max8(limit,activeFloor);
 #endif
-    if(policy>limit) {policy=limit;++stats_.sustainHolds;}
+    if(upJump)++stats_.upJumps;
+    if(policy>limit) {policy=limit;++stats_.sustainHolds;if(upJump)++stats_.upJumpsHeld;}
     /* Idle requires a quiet ring and no recent submission. A configured floor bridges longer frame gaps. */
     const uint64_t lastSubmit=__atomic_load_n(&lastSubmitNs_,__ATOMIC_ACQUIRE);
     uint32_t idleMs=config_.idleMs;
@@ -1311,9 +1314,9 @@ extern "C" int adreno830_dcvs_busy(uint64_t out[6])
     return 0;
 }
 
-extern "C" int adreno830_dcvs_boosts(uint64_t out[7])
+extern "C" int adreno830_dcvs_boosts(uint64_t out[9])
 {
-    for(unsigned i=0;i<7;++i)out[i]=0;
+    for(unsigned i=0;i<9;++i)out[i]=0;
     A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE);
     if(!dcvs)return -1;
     const A830DcvsStats &s=dcvs->stats();
@@ -1321,6 +1324,7 @@ extern "C" int adreno830_dcvs_boosts(uint64_t out[7])
     out[2]=__atomic_load_n(&s.lateBoosts,__ATOMIC_RELAXED);out[3]=__atomic_load_n(&s.deadlineBoosts,__ATOMIC_RELAXED);
     out[4]=__atomic_load_n(&s.sustainHolds,__ATOMIC_RELAXED);out[5]=__atomic_load_n(&s.resumes,__ATOMIC_RELAXED);
     out[6]=__atomic_load_n(&s.windows,__ATOMIC_RELAXED);
+    out[7]=__atomic_load_n(&s.upJumps,__ATOMIC_RELAXED);out[8]=__atomic_load_n(&s.upJumpsHeld,__ATOMIC_RELAXED);
     return 0;
 }
 

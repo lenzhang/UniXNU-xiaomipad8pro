@@ -3846,10 +3846,11 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
         return refuse(f,A830S10StepDcvs,A830ReasonArgument,0,b->qualification_fullopp,1,kIOReturnBadArgument);
     config.governor=b->knobs.dcvs!=0;
     /* gpu/fullopp1 (ANALYSIS.md 3.2): pagani-gpu-governor=2, KGSL's open constants: 10 ms windows on the timer (no TE windows), the idle
-     * rule at 80 ms (the idle timer), no 734 MHz sustain limit, the race to the top without needing the input floor. */
+     * rule at 80 ms (the idle timer), the race to the top without needing the input floor; bursts stop at the 734 MHz sustain limit
+     * and a saturating load climbs on from there one level per sustainWindows (A830DcvsConfig::KgslSustainKhz, smooth-1220 round 4). */
     if(b->dcvs_governor) {
         if(b->dcvs_governor!=2)return refuse(f,A830S10StepDcvs,A830ReasonArgument,0,b->dcvs_governor,2,kIOReturnBadArgument);
-        config.kgsl=true;config.windowMs=10;config.idleMs=80;config.sustainKhz=0;
+        config.kgsl=true;config.windowMs=10;config.idleMs=80;
     }
     if(b->input_floor_mhz && (b->input_floor_mhz<160 || b->input_floor_mhz>1100))
         return refuse(f,A830S10StepDcvs,A830ReasonArgument,0,b->input_floor_mhz,1100,kIOReturnBadArgument);
@@ -3862,7 +3863,7 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
     config.thermalTargetDeci=int32_t(b->knobs.ttarget)*10;   /* pagani-gpu-ttarget (S0 checked 50..100 C) */
     config.fixedLevel=uint8_t(b->knobs.perf);
     config.acd=d->acd_running;   /* P3 (pagani-gpu-acd=1): the AOP took val 1 and the GMU acknowledged the ACD table */
-    config.sustainKhz=0;         /* no 734 MHz burst cap below the selected OPP maximum */
+    config.sustainKhz=A830DcvsConfig::KgslSustainKhz;   /* bursts stop at 734 MHz; sustained saturation climbs one level per 120 ms */
     config.abVote=d->hfi.abSupported();
     config.initialLevel=d->level;config.initialBus=d->bus;
     config.hostBootKbps=adreno830_ddr_kbps(b->knobs.ddr_boot);

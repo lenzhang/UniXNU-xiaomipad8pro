@@ -121,11 +121,17 @@ and on-load supply behavior remain hardware questions.
 
 The demand loop is in [A830Dcvs.cpp](../../package/PianoA830/adreno830/A830Dcvs.cpp), `window`, `decide`, `wanted`,
 `ceiling`, `steer`, `vote`, `serviceTick`. `Adreno830Start.cpp` configures governor 2 with **10 ms timer windows**, an
-**80 ms idle rule**, and no separate 734 MHz sustain ceiling (`sustainKhz=0`). The GMU busy-counter delta and elapsed
+**80 ms idle rule**, and a **734 MHz sustain cap** (`A830DcvsConfig::KgslSustainKhz`; `sustainKhz=0` until 2026-12-20). The GMU busy-counter delta and elapsed
 window produce busy permille. Demand is current kHz × busy / 750. At 900 permille busy the upward decision asks for at least
 two levels, with a 1.25 demand margin; ordinary increases use 1.10. Decreases require 4 windows, or 6 after a raise, with
 the configured down margin. The accumulated 50 ms busy-burst rule can request the top. Input/wake/launch floors remain
 requests under every ceiling. These constants are native KGSL-style behavior, not proof of an identical stock governor.
+Since 2026-12-20 (smooth-1220 round 4) a raise from these rules stops at 734 MHz; 12 saturated windows in a row (>= 90 % busy at
+734 MHz or above) lift that limit by one level, so a saturating load climbs 734 -> 1,100 MHz stepwise, 640 ms from its first
+saturated window in the host replay. Before it, one saturated window from >= 660 MHz reached the top and the one-level-per-60 ms way
+down held pad1's Apps grid (WindowServer-bound, ~15 fps, ~22 % busy) at 967-1,100 MHz; capped at 734 MHz it ran 14.8 fps against
+15.5 with the hottest CPU 10 C cooler. `machdep.piano_gpu_busy`'s `boosts:` line counts the up rule's raises (`up_jumps`) and
+the ones the cap cut (`up_held`).
 
 The display-bound rule (`machdep.piano_gpu_dcvs_display_bound`, on by default) is a light floor only since 2026-12-20: at
 at least the display floor - the first OPP at or above 550 MHz whose DDR vote reaches 10.7 GB/s, 734 MHz (GMU level 9) on

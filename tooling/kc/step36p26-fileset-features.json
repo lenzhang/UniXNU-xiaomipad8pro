@@ -181,6 +181,11 @@
     "section": ["__TEXT", "__cstring"],
     "strings": ["boosts: idle_exits %llu touch %llu"]
   },
+  "PianoA830 KGSL 734 MHz sustain cap and up-rule counters (smooth-1220 round 4)": {
+    "entry": "com.unixnu.driver.PianoA830",
+    "section": ["__TEXT", "__cstring"],
+    "strings": [" up_jumps %llu up_held %llu"]
+  },
   "PianoThermal GPU-active CPU floor live target (9e7c93bfd)": {
     "entry": "com.unixnu.driver.PianoThermal",
     "section": ["__TEXT", "__cstring"],
