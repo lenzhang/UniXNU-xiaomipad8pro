@@ -36,6 +36,8 @@ headers are a separate recorded stock-policy input, not a policy implemented by 
 | `drivers/iio/adc/qcom-spmi-adc5-gen3.c`: `adc5_gen3_configure`, `adc5_gen3_do_conversion`; `qcom-vadc-common.c` | ADC conversion transport, Gen3/Gen4 scale and resistance conversion inform our independently derived NTC readout. ADC sampling requires conversion writes; reading the published snapshot does not request another conversion. |
 | `drivers/cpufreq/scmi-cpufreq.c`: `scmi_cpufreq_set_target`; `drivers/firmware/arm_scmi/perf.c`; `drivers/mailbox/qcom-cpucp-mbox.c`: `qcom_cpucp_mbox_send_data` | CPU clocks belong to CPUCP/SCMI performance domains. Linux distinguishes a frequency request from the eventual physical transition. Our acknowledged LEVEL_SET and later LEVEL_GET likewise do not constitute a per-core clock measurement. |
 
+The [stock GPU die cooling comparison](gpu-die-stock.md) tracks the captured trip mappings and governor behavior.
+
 ## Complete ladder and GMU contracts
 
 The piano-specific source is [PianoGpuInputs.h](../../package/PianoA830/board/PianoGpuInputs.h),
