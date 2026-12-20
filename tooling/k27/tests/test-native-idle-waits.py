@@ -20,7 +20,7 @@ def between(path, start, end, after=""):
 def fixture():
     shared = between("common/PianoIrq.h", "inline uint32_t generation(", "// One GIC SPI through ArmCpu.")
     wifi = "PianoWifi/PianoWifi.cpp"
-    park = between(wifi, "gMsixWake.wait(seen);", "continue;", "bool PianoWifi::restartWait")
+    park = between(wifi, "gRestartWake.wait(seen);", "continue;", "bool PianoWifi::restartWait")
     restart = between(wifi, "if (untilWake || systemParkRequested", "\n  }\n  if (__atomic", "bool PianoWifi::restartWait")
     printer = between(wifi, "void deferPrinter(", "void deferStart(")
     pressure = between(wifi, "void pressureWindow(", "void finishRadioStop(")
@@ -40,7 +40,7 @@ def fixture():
     bt_branch = between("PianoBluetooth/PianoBluetooth.cpp", "const IdleWait idle = idleWait(",
                         "\n  }\n}", "void PianoBluetooth::run()")
     return HEADER + "\nnamespace pianoirq {\n" + shared + "\n}\n" + f"""
-pianoirq::Waiter gMsixWake, gWatch, gWake, gPrinterWake;
+pianoirq::Waiter gRestartWake, gWatch, gWake, gPrinterWake;
 uint64_t nowMs() {{ return fakeClock.now; }}
 void wifiPark(uint32_t seen) {{ {park} }}
 struct UserControl {{
@@ -266,25 +266,25 @@ void event(const char *name, std::function<void()> wait, std::function<void()> w
 }
 
 int main() {
-    auto wifi = [] { wifiPark(gMsixWake.now()); };
+    auto wifi = [] { wifiPark(gRestartWake.now()); };
     minute("Wi-Fi radio off", 20, wifi);
-    event("Wi-Fi ON", wifi, [] { gUserControl.off = false; gMsixWake.kick(); });
+    event("Wi-Fi ON", wifi, [] { gUserControl.off = false; gRestartWake.kick(); });
     gUserControl.off = true;
     event("Wi-Fi pressure", wifi, [] { pressureWindow(nullptr, 0, 0); });
     assert(gPressureRelease);
-    auto restart = [] { wifiRestart(gMsixWake.now(), true, false, 0); };
+    auto restart = [] { wifiRestart(gRestartWake.now(), true, false, 0); };
     minute("Wi-Fi dormant restart ladder", 50, restart);
-    event("Wi-Fi shutdown or new join", restart, [] { gMsixWake.kick(); });
+    event("Wi-Fi shutdown or new join", restart, [] { gRestartWake.kick(); });
     fakeClock = Clock{};
     gUserControl.off = false;
-    wifiRestart(gMsixWake.now(), false, false, fakeClock.now + 5000);
+    wifiRestart(gRestartWake.now(), false, false, fakeClock.now + 5000);
     assert(fakeClock.timeouts == 1 && fakeClock.now == 5001);
     ++tests;
     fakeClock = Clock{};
-    uint32_t seen = gMsixWake.now();
-    gMsixWake.kick();
+    uint32_t seen = gRestartWake.now();
+    gRestartWake.kick();
     wifiPark(seen);
-    fakeClock.afterRegistration = [] { gMsixWake.kick(); };
+    fakeClock.afterRegistration = [] { gRestartWake.kick(); };
     wifi();
     assert(fakeClock.timeouts == 0 && fakeClock.now == 1);
     ++tests;

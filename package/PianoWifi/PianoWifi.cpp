@@ -2053,6 +2053,7 @@ void msiSinkReport(const char *when)
 pianowifi::Msix gMsix;
 pianoirq::SpiLine gMsixLine;
 pianoirq::Waiter gMsixWake;
+pianoirq::Waiter gRestartWake;   // only control requests can wake a parked ladder
 pianoirq::WakeStats gMsixWakes = pianoirq::wakeStats(0);   // the window is set at level 7's start (piano-wake-log)
 bool gMsixLiveNoted, gMsixFallbackNoted;
 // Whether the chip's rings carry the MSI wake's words (piano-wifi-msix with the endpoint's MSI on). Programmed whenever
@@ -4760,6 +4761,7 @@ extern "C" int piano_wifi_net_menu_join_profile_v2(const struct piano_wifi_profi
   *acceptedGeneration = generation;
   IOLockUnlock(gProfileLock);
   gMsixWake.kick();
+  gRestartWake.kick();
   note("PianoWifiBootJoinReceiptV1: SET20 accepted; PianoWifiSET20Generation=%u", generation);
   note("PianoWifiMenuJoinProfile: menu join profile set (generation %u): a network name of %u byte(s), %s%s, the access point %s (none of it is logged)",
        generation, unsigned(incoming->ssid_len), piano_wifi_security_name(incoming->security),
@@ -4793,6 +4795,7 @@ extern "C" int piano_wifi_user_control(uint32_t operation)
   }
   IOLockUnlock(gProfileLock);
   gMsixWake.kick();
+  gRestartWake.kick();
   note("PianoWifiPowerLifecycleV1 request %s serial %u: power %u, join %u, cycle %u",
        operation == PIANO_WIFI_USER_LEAVE ? "leave" : operation == PIANO_WIFI_USER_ON ? "on" : "off",
        WifiUserControl::serial(w), WifiUserControl::power(w) ? 1u : 0u, (w & WifiUserControl::kJoin) ? 1u : 0u,
@@ -8449,7 +8452,7 @@ void pressureWindow(void *ref, uint32_t reasons, uint32_t level)
   if (pressureReleaseWanted(gUserControl, __atomic_load_n(&gSoftParked, __ATOMIC_ACQUIRE),
                             __atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE))) {
     __atomic_store_n(&gPressureRelease, 1u, __ATOMIC_RELEASE);
-    gMsixWake.kick();
+    gRestartWake.kick();
   }
 }
 
@@ -8477,6 +8480,7 @@ void stopRadio(IOService *owner, const char *why)
   if (gScanLock) IOLockUnlock(gScanLock);
   if (wasStopped) return;
   gMsixWake.kick();
+  gRestartWake.kick();
   profileClear();
   invalidateRegulatory();
 
@@ -9705,6 +9709,7 @@ IOReturn PianoWifi::setPowerState(unsigned long state, IOService *)
       __atomic_store_n(&gStopRequested, 1u, __ATOMIC_SEQ_CST);
       IOLockUnlock(gScanLock);
       gMsixWake.kick();
+      gRestartWake.kick();
       if (gArgs.awdl) piano_wifi_awdl_sleep_quiesce();
       // PianoA830's sleep-set gate (L2 stage 3): the sleep counted here is the one the park below reports for
       setProperty("piano-wifi-sleeps", n, 32);
@@ -9725,6 +9730,7 @@ IOReturn PianoWifi::setPowerState(unsigned long state, IOService *)
     if (state == pianopower::kOn && gSleeps != gWakes) {
       __atomic_store_n(&gWakes, __atomic_load_n(&gSleeps, __ATOMIC_SEQ_CST), __ATOMIC_SEQ_CST);
       gMsixWake.kick();
+      gRestartWake.kick();
       IOLog("PianoWifi: power: the wake (%u): the ladder brings the radio up again (the restart)\n", gWakes);
     }
     return pianopower::kAckNow;
@@ -10292,7 +10298,7 @@ bool PianoWifi::restartWait(uint32_t pass, PowerState &power, const Options &opt
   const uint64_t until = ended + waitMs;
   bool parked = false, woke = false, userParked = false, userRestart = false;
   for (;;) {
-    const uint32_t seen = gMsixWake.now();
+    const uint32_t seen = gRestartWake.now();
     if (__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE)) {
       return false;
     }
@@ -10362,7 +10368,7 @@ bool PianoWifi::restartWait(uint32_t pass, PowerState &power, const Options &opt
         IOSleep(50);
         continue;
       }
-      gMsixWake.wait(seen);
+      gRestartWake.wait(seen);
       continue;
     }
     if (systemParkRequested) {
@@ -10416,10 +10422,10 @@ bool PianoWifi::restartWait(uint32_t pass, PowerState &power, const Options &opt
     // Power, stop and a new native join kick this generation. Only a failed
     // pass with a scheduled restart has a deadline here.
     if (untilWake || systemParkRequested || gUserControl.radioStop()) {
-      gMsixWake.wait(seen);
+      gRestartWake.wait(seen);
     } else {
       const uint64_t now = nowMs();
-      if (now < until) gMsixWake.wait(seen, uint32_t(until - now), /*coalesce=*/false);
+      if (now < until) gRestartWake.wait(seen, uint32_t(until - now), /*coalesce=*/false);
     }
   }
   if (__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE)) return false;
