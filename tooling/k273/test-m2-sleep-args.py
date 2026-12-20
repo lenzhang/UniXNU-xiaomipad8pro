@@ -11,8 +11,8 @@ and the NPU daily set (D1 2026-12-16: piano-cdsp=1 piano-fastrpc=1 piano-fastrpc
 - the stage-2 set: all nine tokens (piano-sleep-state=3 piano-sleep-rpmh=1 piano-llcc-island-live=1
   piano-gpu-suspend=1 piano-gpu-sleep-ddr=1 piano-wcn-sleep-release=1 piano-sleep-usb=0
   piano-dark-idle=15 piano-sleep-sched=1), each exactly once with the exact value;
-- the CPU overrides: the profile and builder edits carry the 105 C trip, WALT and the clock verifier
-  once each, replacing the historical c17 values of 95 and 0;
+- the CPU overrides: use the compiled 95 C trip in every power state and carry the profile's WALT
+  and clock-verifier settings without duplicating tokens from the historical c17 line;
 - the prune's soundness: every dropped name is a governed row of tooling/k27/args-governed-defaults.txt
   whose installed value equals the value the line carried (the checker tooling/k27/check-args-defaults.py
   proves the compiled default: this test additionally runs it and requires 0 failed), and no KEEP pin is
@@ -147,10 +147,9 @@ class M2SleepArgs(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIn([name, 'E', value], rows)
                 self.assertNotIn(name, self.names, 'the daily profile must use this compiled default')
-        # piano-cpufreq-hot fills PianoThermal's whole per-power-state hot row (readCpuKnobs), so the profile carries none:
-        # CpuKnobs.h's row decides (105 C on AC / battery High Power, 95 C otherwise; pinned by the E row). The pinned c17
-        # base value 95 leaves the line by name (CPU_DROPS -> the builder's --drop-arg), and no retention row keeps it.
-        self.assertIn(['piano-cpufreq-hot', 'E', '105'], rows)
+        # Use CpuKnobs.h's stock 95 C row in every power state. Drop the c17 boot override by name
+        # so future changes to the compiled row take effect in the profile.
+        self.assertIn(['piano-cpufreq-hot', 'E', '95'], rows)
         self.assertNotIn('piano-cpufreq-hot', {r[0] for r in rows if len(r) > 1 and r[1] in 'BCDX'})
         self.assertIn(['piano-cpufreq-walt', 'E', '0'], rows)
         self.assertIn('piano-cpufreq-hot=95', self.base)
@@ -160,7 +159,7 @@ class M2SleepArgs(unittest.TestCase):
         self.assertEqual(m2.INTENDED_KNOB_ARGS, {})
         self.assertEqual(self.record['cpu_drops'], ['piano-cpufreq-hot'])
         self.assertEqual(self.record['builder']['--drop-arg'], ['piano-cpufreq-hot'])
-        self.assertNotIn('piano-cpufreq-hot', self.drop, 'a value-changing drop is not the value-neutral prune')
+        self.assertNotIn('piano-cpufreq-hot', self.drop, 'the CPU override is removed by the profile')
         self.assertEqual(self.names.get('piano-cpufreq-walt'), ['1'])
         self.assertEqual(self.names.get('piano-cpufreq-sweep'), ['1'])
         self.assertEqual(self.record['builder']['--arg'],
