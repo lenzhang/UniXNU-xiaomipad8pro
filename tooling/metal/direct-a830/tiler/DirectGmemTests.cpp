@@ -245,6 +245,7 @@ Execution decode(std::span<const uint32_t> words, const Plan& plan,
                       "GMEM tile starts after the BR wait");
                 in_tile = true;
                 drew = false;
+                override = false;
                 result.tiles.push_back({});
                 break;
             case 0x85:
@@ -327,7 +328,7 @@ Execution decode(std::span<const uint32_t> words, const Plan& plan,
                 if (data[1] == 4 && data[2] == 0)
                     cb_disabled = true;
                 else
-                    check(saw_wait && data[1] == 0x300 && (data[2] == 0x100 || data[2] == 0x200),
+                    check(saw_wait && data[1] == 0xc0 && (data[2] == 0x40 || data[2] == 0x80),
                           "select healthy stream or fallback");
                 predicates = (predicates & ~data[1]) | (data[2] & data[1]);
                 break;

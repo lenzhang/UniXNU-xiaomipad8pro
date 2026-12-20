@@ -27,8 +27,10 @@ constexpr uint32_t max_ib_words = 0xfffff;
 constexpr uint32_t draw_group_const = 10;
 constexpr uint32_t resource_overflow_register = 5;
 constexpr uint32_t concurrent_binning_predicate = 1u << 2;
-constexpr uint32_t vsc_valid_bit = 8;
-constexpr uint32_t vsc_fallback_bit = 9;
+// Turnip's fast-store pair uses these two predicate slots. The direct tiler
+// has no fast-store predicates, and keeps slot zero for attachment visibility.
+constexpr uint32_t vsc_valid_bit = 6;
+constexpr uint32_t vsc_fallback_bit = 7;
 constexpr uint32_t vsc_predicates = (1u << vsc_valid_bit) | (1u << vsc_fallback_bit);
 
 uint32_t lo(uint64_t value) { return uint32_t(value); }
@@ -374,7 +376,6 @@ void select_visibility_stream(Writer& out, uint64_t overflow, uint64_t visibilit
     const auto fallback = out.begin_visibility_test(vsc_fallback_bit);
     load_scratch(out, num_vsc_pipes, overflow + vsc_overflow_status_bytes);
     out.end_visibility_test(fallback);
-    out.packet(CP_SET_VISIBILITY_OVERRIDE, {1});
 }
 
 // tu6_emit_binning_pass and tu6_tile_render_begin, with concurrent binning
@@ -446,6 +447,9 @@ void select_tile(Writer& out, const Plan& plan, Rect tile, uint32_t tile_x, uint
     out.reg(A6XX_VFD_RENDER_MODE(.render_mode = RENDERING_PASS));
     set_scissor(out, tile);
     set_window(out, tile_x * plan.tile_width, tile_y * plan.tile_height);
+    // The unbinned sequence sets override at each new tile. A valid VSC
+    // stream replaces it after selecting a bin.
+    out.packet(CP_SET_VISIBILITY_OVERRIDE, {1});
     if (vsc) {
         pipe = tile_y / plan.pipe_h * plan.pipes_x + tile_x / plan.pipe_w;
         const auto p = plan.pipes[pipe];
@@ -460,8 +464,6 @@ void select_tile(Writer& out, const Plan& plan, Rect tile, uint32_t tile_x, uint
         });
         out.packet(CP_SET_VISIBILITY_OVERRIDE, {0});
         out.end_visibility_test(valid);
-    } else {
-        out.packet(CP_SET_VISIBILITY_OVERRIDE, {1});
     }
     out.packet(CP_SET_MODE, {0});
 }
