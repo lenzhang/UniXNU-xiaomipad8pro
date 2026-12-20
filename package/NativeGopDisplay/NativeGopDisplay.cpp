@@ -56,6 +56,7 @@
 #include "../PianoDp/DpFake.h"                 // D6: the second, RAM-backed test display (piano-dp-fake)
 #include "../PianoA830/adreno830/NativeAdrenoSurfaceFence.h"   // the per-surface GPU fence: the provider's reply and the pick (tests/gop_surface_fence_host.cpp)
 #include "GopCompose.h"                        // the composition and the swap pipeline (portable, tests/gop_host.cpp)
+#include "GopBootCover.h"
 #include "GopFlipTrace.h"                      // the flip trace: the last presents (portable, tests/gop_flip_trace_host.cpp)
 #include "GopDirectScanout.h"
 #include "SwapChainTimeline.h"
@@ -498,6 +499,8 @@ private:
         bool cached;
     };
     bool openSource(IOSurface *, gopcompose::RowSource *, Mapped *, bool base);
+    bool coverBootSwap(const Job &, IOSurface *, bool covered);
+    static int copyBootArtwork(void *, const OSObject *, IOMemoryMap *, uint64_t offset, uint32_t stride);
     bool ensureBuffers();
     struct ScaledCopy {
         pianodpu::overlay::BaseSize size;
@@ -1032,6 +1035,8 @@ struct NativeGopDisplay::BandWorker {
 // Per head. Work-loop records and copy-thread records never alias. The
 // copy thread joins every band worker before reusing its schedule or rows.
 struct NativeGopDisplay::SwapState : gopswap::SwapChainTimeline {
+    gopbootcover::State bootCover; // copy worker, initialized before it starts
+    bool bootCoverInterrupted = false; // a real display-off, published by the family gate
     unsigned submitting = 0;
     uint64_t timeouts = 0;
     uint32_t lastCursorSwapID = 0;
@@ -2124,7 +2129,7 @@ bool NativeGopDisplay::startOnce(IOService *provider)
     }
     // Keep the boot picture or text console until WindowServer's first frame.
     // The existing fill and bars arguments can override the picture for diagnostics.
-    [&]() __attribute__((noinline)) {
+    const bool keepBootPicture = [&]() __attribute__((noinline)) {
         unsigned bars = 0;
         PE_parse_boot_argn("native-gop-display-bars", &bars, sizeof(bars));
         uint32_t fillRgb = 0;
@@ -2161,6 +2166,7 @@ bool NativeGopDisplay::startOnce(IOService *provider)
             GOPLOG("framebuffer cleared to black\n");
             break;
         }
+        return !fExternal && !fPhysical && !textConsole && plan.kind == gopcompose::StartFill::Keep;
     }();
     unsigned shot = 1;   // governed default on: absence enables the shot; an explicit 0 or any non-1 still disables
     PE_parse_boot_argn("native-gop-display-shot", &shot, sizeof shot);
@@ -2170,6 +2176,8 @@ bool NativeGopDisplay::startOnce(IOService *provider)
     fShotRegistered = false;
     fShotBusy = {};
     fSwapTimeline = new SwapState;
+    if (fSwapTimeline)
+        fSwapTimeline->bootCover.enabled = keepBootPicture && !fDirectEnabled;
     fCopyLock = IOLockAlloc();
     thread_t copier = nullptr;
     if (!fSwapTimeline || !fCopyLock || kernel_thread_start(copyThreadMain, this, &copier) != KERN_SUCCESS) {
@@ -3853,6 +3861,8 @@ IOReturn NativeGopDisplay::do_power_state_change_gated()
     if (!presentationOnline())
         return kIOReturnSuccess;
     bool on = at<uint32_t>(this, kSystemPowerState) && at<uint32_t>(this, kAPIPowerState);
+    if (!on && fDisplayOn && fSwapTimeline)
+        __atomic_store_n(&fSwapTimeline->bootCoverInterrupted, true, __ATOMIC_RELEASE);
     if (fTimedPresent && (!on || on != fDisplayOn)) {
         __atomic_store_n(&fTimedVblankStamp, 0ull, __ATOMIC_RELAXED);
         fTimedPhase.reset();
@@ -5551,7 +5561,8 @@ bool NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
         fNeedFence = job.fence;
     }
     const bool panelFinished = !fNeedFenced || (job.refresh ? gpuRetired(fNeedFence) : retired);
-    switch (gopcompose::verdict(job, retired, job.gpuRepair ? gopcompose::kRefreshAlways : fRefreshPolicy,
+    const bool retryCover = job.refresh && fSwapTimeline->bootCover.coveredUs;
+    switch (gopcompose::verdict(job, retired, (job.gpuRepair || retryCover) ? gopcompose::kRefreshAlways : fRefreshPolicy,
                                 fFrameCovered, panelFinished)) {
     case gopcompose::Verdict::NotNeeded:
         fRefreshSkipped++;   // the GPU had finished the frame before its copy read it; the last refresh still runs
@@ -5598,6 +5609,8 @@ bool NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
 bool NativeGopDisplay::drawJob(const Job &job, bool covered, bool *flipped, bool *shown)
 {
     IOSurface *base = static_cast<IOSurface *>(const_cast<void *>(job.base));
+    if (fSwapTimeline->bootCover.enabled && coverBootSwap(job, base, covered))
+        return true;
     IOSurface *cursor = static_cast<IOSurface *>(const_cast<void *>(job.overlay));
     gopcompose::Overlay o;
     overlayOf(cursor, job.x1, job.y1, &o);
@@ -6669,6 +6682,110 @@ static void invalidateForRead(const uint8_t *start, uint64_t length, bool barrie
         __asm__ volatile("dc civac, %0" ::"r"(p) : "memory");
     if (barrier)
         __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static gopbootcover::Picture bootPicture(const gopcompose::RowSource &source, bool cached)
+{
+    return gopbootcover::picture(source.width, source.height, [&](uint32_t y) {
+        const auto *row = source.bytes + uint64_t(y) * source.rowBytes;
+        if (cached)
+            invalidateForRead(row, uint64_t(source.width) * 4);
+        return row;
+    });
+}
+
+// The DPU retains the settled scanout's map during this callback. Keep the
+// image in the reserved GOP buffer, which the producer cannot reuse.
+int NativeGopDisplay::copyBootArtwork(void *context, const OSObject *surface, IOMemoryMap *map,
+                                      uint64_t offset, uint32_t stride)
+{
+    auto *display = static_cast<NativeGopDisplay *>(context);
+    const uint32_t width = uint32_t(display->fVideo.v_width), height = uint32_t(display->fVideo.v_height);
+    const size_t rowBytes = size_t(width) * 4;
+    if (!surface || !map || !map->getVirtualAddress() ||
+        !gopcompose::surfaceRowsFit(map->getLength(), offset, stride, rowBytes, height))
+        return ENXIO;
+    const auto *iosurface = reinterpret_cast<const IOSurface *>(surface);
+    const uint32_t format = ioSurfacePixelFormat(iosurface);
+    if ((format != gopcompose::kFormatBGRA && format != gopcompose::kFormatBGRALossless) ||
+        ioSurfaceWidth(iosurface) != width || ioSurfaceHeight(iosurface) != height)
+        return ENOTSUP;
+    const auto *pixels = reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) + offset;
+    const bool cached = (map->getMapOptions() & kIOMapCacheMask) == kIOMapCopybackCache;
+    if (bootPicture({pixels, stride, width, height, gopcompose::kFormatBGRA}, cached) != gopbootcover::Picture::artwork)
+        return ENOENT;
+    if (cached)
+        invalidateForRead(pixels, uint64_t(height - 1) * stride + rowBytes);
+    for (uint32_t y = 0; y < height; ++y)
+        memcpy(display->fScanout + uint64_t(y) * display->fVideo.v_rowBytes, pixels + uint64_t(y) * stride, rowBytes);
+    __asm__ volatile("dsb sy" ::: "memory");
+    return 0;
+}
+
+bool NativeGopDisplay::coverBootSwap(const Job &job, IOSurface *base, bool covered)
+{
+    using gopbootcover::Picture;
+    auto &cover = fSwapTimeline->bootCover;
+    const uint64_t now = ticketNowUs();
+    const auto finish = [&] {
+        if (cover.coveredUs)
+            GOPLOG("boot picture cover ends at %llu us (held %llu us)\n", now, now - cover.coveredUs);
+        cover.finish();
+        return false;
+    };
+    if (job.video || job.gpuRepair || job.overlay || fCursorPlaneShown || !base || fScaledPixels ||
+        job.scaledWidth || job.scaledHeight ||
+        __atomic_load_n(&fSwapTimeline->bootCoverInterrupted, __ATOMIC_ACQUIRE))
+        return finish();
+    if (job.refresh && !cover.coveredUs)
+        return false;
+    if (!cover.withinWindow(now))
+        return finish();
+    if (job.refresh)
+        return true; // the worker already examined the base of this retry
+
+    gopcompose::RowSource source{};
+    Mapped mapped{};
+    if (!covered || !openSource(base, &source, &mapped, true) || source.format != gopcompose::kFormatBGRA ||
+        source.width != fVideo.v_width || source.height != fVideo.v_height)
+        return finish();
+    switch (bootPicture(source, mapped.cached)) {
+    case Picture::scene:
+        return finish();
+    case Picture::artwork:
+        if (cover.coveredUs)
+            GOPLOG("boot picture cover ends at %llu us (boot artwork resumed)\n", now);
+        cover.coveredUs = 0;
+        return false;
+    case Picture::dark:
+        break;
+    }
+    if (cover.coveredUs)
+        return true;
+
+    bool saved = false;
+    if (fPanel.flipped) {
+        if (!findFlipService())
+            return finish();
+        PianoDpuScanoutRequest read{copyBootArtwork, this, ENXIO};
+        const auto status = fDpu->callPlatformFunction(kPianoDpuScanoutFunction, false, &read, nullptr, nullptr, nullptr);
+        if (!read.error && status != kIOReturnSuccess)
+            return finish(); // the sample changed during the copy
+        saved = !read.error;
+    }
+    if (!saved && bootPicture({fScanout, fVideo.v_rowBytes, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height),
+                              gopcompose::kFormatBGRA}, false) != Picture::artwork)
+        return finish();
+    if (fPanel.flipped && !dpuFlip(nullptr, &fSwapTimeline->fallbackFlip))
+        return finish();
+
+    cover.coveredUs = now;
+    fPanel = {};
+    // Let the swap complete without reporting a latch for its dark IOSurface.
+    // The usual undrawn-frame retry also handles expiry if no new swap arrives.
+    __atomic_store_n(&fUnfinished, true, __ATOMIC_RELEASE);
+    GOPLOG("boot picture cover at %llu us (%s artwork)\n", now, saved ? "last scanout" : "GOP");
+    return true;
 }
 
 struct GopShotRead {
