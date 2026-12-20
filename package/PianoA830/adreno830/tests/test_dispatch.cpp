@@ -17,6 +17,18 @@ static void publish(Dispatch &dispatch,Dispatch::Request &request,uint32_t compl
 int main()
 {
     int app=0,scanout=0;
+    {
+        Dispatch queue;
+        Dispatch::Request preparing{&app},display{&scanout};
+        queue.setOwner(&scanout);
+        queue.append(preparing);
+        uint32_t blocked=0;
+        assert(queue.select(preparing,0,blocked,false)==Dispatch::Publish && queue.next()==&preparing);
+        queue.append(display);
+        assert(queue.select(preparing,0,blocked)==Dispatch::Wait);
+        publish(queue,display,0,1);
+        publish(queue,preparing,0,2);
+    }
     for(unsigned n=1;n<=16;++n) {
         Dispatch queue;
         Dispatch::Request running{&app},display{&scanout};
@@ -95,5 +107,5 @@ int main()
     queue.setOwner(nullptr);
     publish(queue,later,UINT32_MAX,3);
     assert(!queue.pending());
-    std::puts("PASS: dispatch overtakes for 1–16 parked jobs, FIFO per class across clients, four-job fairness, retry, cancellation, owner change and fence rollover");
+    std::puts("PASS: dispatch overtakes for 1–16 parked jobs and during preparation, FIFO per class, four-job fairness, retry, cancellation, owner change and fence rollover");
 }

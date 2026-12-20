@@ -67,7 +67,7 @@ public:
         return true;
     }
 
-    Turn select(Request &request,uint32_t completed,uint32_t &fence)
+    Turn select(Request &request,uint32_t completed,uint32_t &fence,bool reserve=true)
     {
         if(active_)return Wait;
         if(ordinary_fence_ && int32_t(completed-ordinary_fence_)>=0)ordinary_fence_=0;
@@ -81,6 +81,7 @@ public:
             ++stats_.throttled;
             return WaitFence;
         }
+        if(!reserve)return Publish;
         active_=&request;
         active_owner_=owner_;
         active_display_=selected.display;

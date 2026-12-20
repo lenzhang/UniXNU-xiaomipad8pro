@@ -1891,44 +1891,6 @@ IOReturn AGXDeviceUserClient::submit(uint32_t method,const void *input,size_t in
     ++active_submits_;
     box_->core.submitBegin();
     IOLockUnlock(lock_);
-    const auto publish=
-        [&](uint32_t *retry_fence)->IOReturn {
-#ifdef ADRENO830_MACOS
-            if(refusal)*refusal={};   /* only the last try's refusal is reported */
-#endif
-            if(lost())return NativeAdrenoReturnNotResponding;
-            if(closing())return NativeAdrenoReturnAborted;
-            if(recovering()) {*retry_fence=0;return NativeAdrenoSubmitRetry;}
-            /* M13 (ARCHITECTURE 4.17): a submission holds the GPU awake; under P1/P2 acquire() wakes it from slumber, under
-             * the default P0 it is two atomics. A transition or a recovery in progress is waited out like a full ring. */
-            A830PowerState *power=adreno830_power_state();
-            if(power && power->acquire()!=kIOReturnSuccess) {
-                if(lost())return NativeAdrenoReturnNotResponding;
-                *retry_fence=0;
-                native_adreno_submit_outer[0]=native_adreno_submit_outer[0]+1;
-                return NativeAdrenoSubmitRetry;
-            }
-            lockMetered(lock_,Adreno830WaitConnection);
-            const bool closed=closing();
-            IOReturn result=closed?NativeAdrenoReturnAborted:box_->core.dispatch(method,input,input_size,output,output_size,&g.clock);
-            if(result==NativeAdrenoSubmitRetry)*retry_fence=box_->core.retryFence();
-#ifdef ADRENO830_MACOS
-            /* Call-owned, under the lock: another thread's Submit on this connection replaces the core's record. */
-            if(refusal)*refusal=result && !closed?box_->core.lastSubmitRefusal():NativeAdrenoSubmitRefusal{};
-#endif
-            IOLockUnlock(lock_);
-            if(power)power->release();
-            if(result==kIOReturnSuccess) {
-                /* The fence watchdog learns of the work in flight even when nobody waits on it (ARCHITECTURE 4.13.3). */
-                if(A830Fence *fence=A830Fence::instance())fence->submitted(g.ring->lastSubmitted());
-            } else if(g.ring->poisoned() && !recovering() && !lost()) {
-                /* The fenced WPTR write was dropped 200 times (ARCHITECTURE 4.13.2): the ring stays poisoned until the
-                 * recovery restarts the CP (ARCHITECTURE 4.13.4); repeated reports coalesce. */
-                adreno830_recovery_report(A830FaultWptrFence,g.ring->wptrStats().failures);
-            }
-            if(result==NativeAdrenoSubmitRetry)native_adreno_submit_outer[0]=native_adreno_submit_outer[0]+1;
-            return result;
-        };
 #ifdef ADRENO830_MACOS
     NativeAdrenoDispatch::Request request{ownerTask_,this};
     bool wait_turn=false,wait_ordinary=false;
@@ -1949,7 +1911,75 @@ IOReturn AGXDeviceUserClient::submit(uint32_t method,const void *input,size_t in
     IOLockUnlock(g.dispatch_lock);
     if(scanout)scanout->release();
     if(dropped_owner)task_deallocate(ownerTask_);
+    auto select=[&](uint32_t &retry_fence,bool reserve) {
+        IOLockLock(g.dispatch_lock);
+        observed_generation=g.dispatch.generation();
+        const uint32_t done=__atomic_load_n(g.ring->memptrs()+1,__ATOMIC_ACQUIRE);
+        const auto turn=g.dispatch.select(request,done,retry_fence,reserve);
+        IOLockUnlock(g.dispatch_lock);
+        wait_turn=turn==NativeAdrenoDispatch::Wait;
+        wait_ordinary=turn==NativeAdrenoDispatch::WaitFence;
+        return turn==NativeAdrenoDispatch::Publish;
+    };
 #endif
+    const auto publish=
+        [&](uint32_t *retry_fence)->IOReturn {
+#ifdef ADRENO830_MACOS
+            if(refusal)*refusal={};   /* only the last try's refusal is reported */
+#endif
+            if(lost())return NativeAdrenoReturnNotResponding;
+            if(closing())return NativeAdrenoReturnAborted;
+            if(recovering()) {*retry_fence=0;return NativeAdrenoSubmitRetry;}
+            /* M13 (ARCHITECTURE 4.17): a submission holds the GPU awake; under P1/P2 acquire() wakes it from slumber, under
+             * the default P0 it is two atomics. A transition or a recovery in progress is waited out like a full ring. */
+            A830PowerState *power=adreno830_power_state();
+            if(power && power->acquire()!=kIOReturnSuccess) {
+                if(lost())return NativeAdrenoReturnNotResponding;
+                *retry_fence=0;
+                native_adreno_submit_outer[0]=native_adreno_submit_outer[0]+1;
+                return NativeAdrenoSubmitRetry;
+            }
+            lockMetered(lock_,Adreno830WaitConnection);
+            const bool closed=closing();
+#ifdef ADRENO830_MACOS
+            // Check again after taking the power lease and connection lock.
+            // Another client may have become eligible while those blocked.
+            const bool selected=!closed && select(*retry_fence,true);
+            if(!selected && !closed) {
+                IOLockUnlock(lock_);
+                if(power)power->release();
+                return NativeAdrenoSubmitRetry;
+            }
+#endif
+            IOReturn result=closed?NativeAdrenoReturnAborted:box_->core.dispatch(method,input,input_size,output,output_size,&g.clock);
+            if(result==NativeAdrenoSubmitRetry)*retry_fence=box_->core.retryFence();
+#ifdef ADRENO830_MACOS
+            /* Call-owned, under the lock: another thread's Submit on this connection replaces the core's record. */
+            if(refusal)*refusal=result && !closed?box_->core.lastSubmitRefusal():NativeAdrenoSubmitRefusal{};
+#endif
+            IOLockUnlock(lock_);
+            if(power)power->release();
+            if(result==kIOReturnSuccess) {
+                /* The fence watchdog learns of the work in flight even when nobody waits on it (ARCHITECTURE 4.13.3). */
+                if(A830Fence *fence=A830Fence::instance())fence->submitted(g.ring->lastSubmitted());
+            } else if(g.ring->poisoned() && !recovering() && !lost()) {
+                /* The fenced WPTR write was dropped 200 times (ARCHITECTURE 4.13.2): the ring stays poisoned until the
+                 * recovery restarts the CP (ARCHITECTURE 4.13.4); repeated reports coalesce. */
+                adreno830_recovery_report(A830FaultWptrFence,g.ring->wptrStats().failures);
+            }
+            if(result==NativeAdrenoSubmitRetry)native_adreno_submit_outer[0]=native_adreno_submit_outer[0]+1;
+#ifdef ADRENO830_MACOS
+            if(selected) {
+                NativeAdrenoAbiSubmitReply reply{};
+                if(result==kIOReturnSuccess)memcpy(&reply,output,sizeof reply);
+                IOLockLock(g.dispatch_lock);
+                g.dispatch.finish(uint32_t(reply.fence),result==NativeAdrenoSubmitRetry);
+                dispatchChangedLocked();
+                IOLockUnlock(g.dispatch_lock);
+            }
+#endif
+            return result;
+        };
     const IOReturn status=NativeAdrenoSubmitWithRetry(
 #ifdef ADRENO830_MACOS
         [&](uint32_t *retry_fence) -> IOReturn {
@@ -1957,24 +1987,7 @@ IOReturn AGXDeviceUserClient::submit(uint32_t method,const void *input,size_t in
             if(lost())return NativeAdrenoReturnNotResponding;
             if(closing())return NativeAdrenoReturnAborted;
             if(recovering())return NativeAdrenoSubmitRetry;
-            IOLockLock(g.dispatch_lock);
-            observed_generation=g.dispatch.generation();
-            const uint32_t done=__atomic_load_n(g.ring->memptrs()+1,__ATOMIC_ACQUIRE);
-            const auto turn=g.dispatch.select(request,done,*retry_fence);
-            IOLockUnlock(g.dispatch_lock);
-            if(turn!=NativeAdrenoDispatch::Publish) {
-                wait_turn=turn==NativeAdrenoDispatch::Wait;
-                wait_ordinary=turn==NativeAdrenoDispatch::WaitFence;
-                return NativeAdrenoSubmitRetry;
-            }
-            const IOReturn result=publish(retry_fence);
-            NativeAdrenoAbiSubmitReply reply{};
-            if(result==kIOReturnSuccess)memcpy(&reply,output,sizeof reply);
-            IOLockLock(g.dispatch_lock);
-            g.dispatch.finish(uint32_t(reply.fence),result==NativeAdrenoSubmitRetry);
-            dispatchChangedLocked();
-            IOLockUnlock(g.dispatch_lock);
-            return result;
+            return select(*retry_fence,false)?publish(retry_fence):NativeAdrenoSubmitRetry;
         },
 #else
         publish,

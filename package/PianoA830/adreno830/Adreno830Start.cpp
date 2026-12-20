@@ -3531,12 +3531,14 @@ void dcvsQueueRow(void *)
              * compositor frame queued behind an app frame from GPU saturation (RCA-frame-pacing-1220 round 3). */
             queue.fw_jobs,queue.fw_avg_us,queue.fw_max_us,queue.fw_over4);
 #ifdef ADRENO830_MACOS
+#ifndef ADRENO830_HOST_TEST
         if(gQualification.r3b()) {
             NativeAdrenoDispatchStats dispatch{};
             const bool owned=native_adreno_dispatch_stats(dispatch);
             qualLog("R3b SCHED at-us=%llu owner=%u display=%u ordinary=%u overtakes=%u fair=%u throttled=%u",
                     nowUs(),unsigned(owned),dispatch.display,dispatch.ordinary,dispatch.overtakes,dispatch.fair,dispatch.throttled);
         }
+#endif
         HostVotes votes;
 #endif
         qualLog("R3a ACK at-us=%llu l1=%u l2=%u l3=%u l4=%u l5=%u l6=%u l7=%u l8=%u l9=%u l10=%u l11=%u last=%08x hfi-vote-fail=%u host-sent=%u host-fail=%u host-held=%x mx=%u cx=%u ddr=%u gpu-peak=%d",

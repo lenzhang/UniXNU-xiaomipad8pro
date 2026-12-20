@@ -40,8 +40,6 @@ static int IOLockSleepDeadline(IOLock *lock,void *event,uint64_t,int mode)
 }
 static void lockMetered(IOLock *lock,int) {IOLockLock(lock);}
 static void *current_task() {return nullptr;}
-static void task_deallocate(void *) {assert(false);}
-struct IOMemoryDescriptor {void release() {assert(false);}};
 static struct {
     IOMemoryDescriptor *memory() {return nullptr;}
 } gDisplayHandoff;
