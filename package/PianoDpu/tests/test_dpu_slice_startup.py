@@ -25,9 +25,14 @@ assert 'gA = readStartupArgs(PE_parse_boot_argn, PE_parse_boot_arg_str);' in rea
 assert 'return gA.wanted();' in wanted
 panel_start = slices.split('void panelStart()\n{', 1)[1].split('\n}', 1)[0]
 panel_wake = slices.split('bool panelWake()\n{', 1)[1].split('\n}', 1)[0]
+panel_sleep = slices.split('bool panelSleep()\n{', 1)[1].split('\n}', 1)[0]
 assert 'gPanelOptions.videoOnly = gA.panelVideoOnly;' in panel_start
 assert 'panel::panelOn(gIo, gPath, gPanelOptions, gEnginesStopped, gPanelFetch, trace)' in panel_wake
 assert 'r.scanoutRestored && reread("the wake")' in panel_wake
+assert panel_wake.index('voteScanoutDdr(') < panel_wake.index('panel::panelOn(')
+assert panel_sleep.index('panel::panelOff(') < panel_sleep.index('gEnginesStopped = r.enginesStopped;') < panel_sleep.index('publish();')
+publication = slices.split('void publish()\n{', 1)[1].split('\n}', 1)[0]
+assert 'voteScanoutDdr(gEnginesStopped ? 0u' in publication
 flip = (package / 'DpuFlip.cpp').read_text()
 panel_begin = flip.split('bool flipPanelBegin(bool requireShadow)', 1)[1].split('\n}', 1)[0]
 assert panel_begin.index('IOLockLock(lock)') < panel_begin.index('!flipClearCursor()') < panel_begin.index('gPanelPaused = true')
@@ -35,7 +40,7 @@ for method, transaction in [('bool doSwitch(', 'refresh::switchTo('),
                             ('IOReturn doModeSwitch(', 'modes::switchRuntime('),
                             ('IdleOutcome doIdleSwitch(', 'modes::switchRuntime(')]:
     body = slices.split(method, 1)[1].split('\n}', 1)[0]
-    assert body.index('IOLockLock(flipLock)') < body.index('!flipClearCursor()') < body.index(transaction)
+    assert body.index('IOLockLock(flipLock)') < body.index('!flipClearCursor()') < body.index('voteScanoutDdr(') < body.index(transaction)
 idle_switch = slices.split('IdleOutcome doIdleSwitch(', 1)[1].split('\n}', 1)[0]
 assert idle_switch.index('IOLockLock(flipLock)') < idle_switch.index('hz < from ? gA.idleRefusal(flipDirectBusy())')
 assert idle_switch.index('return IdleOutcome::directOwned;') < idle_switch.index('modes::switchRuntime(')

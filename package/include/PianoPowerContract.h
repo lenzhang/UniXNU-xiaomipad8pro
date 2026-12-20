@@ -164,6 +164,34 @@ cancelSystemSleep(const char *who, const char *why)
 	return root->callPlatformFunction("piano-sleep-cancel", false, const_cast<char *>(who), const_cast<char *>(why), nullptr, nullptr);
 }
 
+constexpr const char *kDisplayDdrFunction = "piano-display-ddr-vote";
+constexpr const char *kDisplayDdrHzKey = "piano-display-ddr-hz";
+// PianoDpu publishes the mode to the shared host voter in thread context. Zero withdraws the vote after fetch stops.
+// The service is retained after the first successful lookup. Firmware supplies the initial bandwidth before it is available.
+inline IOReturn
+setDisplayDdrRate(unsigned hz)
+{
+	static IOService *gpu;
+	IOService *g = __atomic_load_n(&gpu, __ATOMIC_ACQUIRE);
+	if (g == nullptr) {
+		OSDictionary *match = IOService::serviceMatching("PianoA830");
+		IOService *found = match != nullptr ? IOService::copyMatchingService(match) : nullptr;
+		OSSafeReleaseNULL(match);
+		if (found == nullptr) {
+			return kIOReturnSuccess;
+		}
+		IOService *expected = nullptr;
+		if (!__atomic_compare_exchange_n(&gpu, &expected, found, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+			found->release();
+			found = expected;
+		}
+		g = found;
+	}
+	const IOReturn r = g->callPlatformFunction(kDisplayDdrFunction, false, reinterpret_cast<void *>(uintptr_t(hz)), nullptr, nullptr,
+	    nullptr);
+	return r == kIOReturnUnsupported ? kIOReturnSuccess : r;
+}
+
 // ---- piano-dark-idle (2026-11-29): the display-off mode every driver follows (PianoDarkIdle.h has the design and the numbers) ------
 // NativeGopDisplay (the panel's instance) owns the mode: the boot argument piano-dark-idle=MASK (default 0), the root sysctl
 // machdep.piano_dark_idle and the read-only machdep.piano_dark_idle_state, and one pianodark::Block in its own memory, handed to the
@@ -184,7 +212,6 @@ cancelSystemSleep(const char *who, const char *why)
 // its lit state is in force. Lock-free reads from any context: active() (its bit armed and the display dark; displayDark() below).
 constexpr const char *kDarkIdleBlockFunction = "PianoDarkIdleBlock";
 constexpr const char *kDarkIdleKey = "piano-dark-idle";
-constexpr const char *kGpuScanoutFunction = "piano-gpu-scanout-raise";
 
 // The clock of the block's times (the owner's and every driver's): uptime in microseconds.
 inline uint64_t darkIdleNowUs()
@@ -291,33 +318,6 @@ public:
 		va_start(ap, fmt);
 		pianodark::didv(*b, slot_, fmt, ap);
 		va_end(ap);
-	}
-
-	// PianoDpu, before any switch to a faster scan-out (thread context, no lock held): the GPU's host DDR vote, which may follow a dark
-	// scan-out's floor (bit 1), is raised for HZ first, synchronously (PianoA830's kGpuScanoutFunction). Success also without PianoA830
-	// (then nothing votes below the lit floor). The service is looked up once and kept.
-	static IOReturn
-	scanoutRaise(unsigned hz)
-	{
-		static IOService *gpu;
-		IOService *g = __atomic_load_n(&gpu, __ATOMIC_ACQUIRE);
-		if (g == nullptr) {
-			OSDictionary *match = IOService::serviceMatching("PianoA830");
-			IOService *found = match != nullptr ? IOService::copyMatchingService(match) : nullptr;
-			OSSafeReleaseNULL(match);
-			if (found == nullptr) {
-				return kIOReturnSuccess;
-			}
-			IOService *expected = nullptr;
-			if (!__atomic_compare_exchange_n(&gpu, &expected, found, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-				found->release();
-				found = expected;
-			}
-			g = found;
-		}
-		const IOReturn r = g->callPlatformFunction(kGpuScanoutFunction, false, reinterpret_cast<void *>(uintptr_t(hz)), nullptr, nullptr,
-		    nullptr);
-		return r == kIOReturnUnsupported ? kIOReturnSuccess : r;
 	}
 
 private:

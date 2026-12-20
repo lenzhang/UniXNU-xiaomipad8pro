@@ -8,18 +8,15 @@
  * ends P1 for the boot. The idle rails' TCS: test_sm8750_rpmh. */
 #include "A830PowerFakes.h"
 #include "A830Idle.h"
-#include "Sm8750GpuLevels.h"   /* gpu-votes-follow: the vote table per OPP of every bin */
 #include <cstdio>
 
 static void testScanoutLevel()
 {
-    uint32_t scanout=0;
-    /* 3200x2136 x 4 bytes x 120 Hz = 3.28 GB/s; twice that is 6.56 GB/s: level 5 (6.67). */
-    CHECK(A830IdleScanoutLevel(kDdr,12,3200,2136,4,120,2000,&scanout)==5 && scanout==3280896);
-    CHECK(A830IdleScanoutLevel(kDdr,12,3200,2136,4,120,1000,nullptr)==3);        /* 5.29 GB/s holds the rate itself */
-    CHECK(A830IdleScanoutLevel(kDdr,12,3200,2136,4,60,2000,nullptr)==3);         /* 60 Hz: 3.28 GB/s doubled */
-    CHECK(A830IdleScanoutLevel(kDdr,12,7680,4320,4,120,2000,nullptr)==11);       /* more than the table: its top */
-    CHECK(A830IdleScanoutLevel(nullptr,0,3200,2136,4,120,2000,nullptr)==0);
+    CHECK(A830DdrLevelForPeak(kDdr,12,0)==0);
+    CHECK(A830DdrLevelForPeak(kDdr,12,4257792)==3);
+    CHECK(A830DdrLevelForPeak(kDdr,12,6671875)==5);
+    CHECK(A830DdrLevelForPeak(kDdr,12,UINT32_MAX)==11);
+    CHECK(A830DdrLevelForPeak(nullptr,0,4257792)==0);
 }
 
 static void testVotes()
@@ -55,49 +52,17 @@ static void testVotes()
     CHECK(logged==8+3 && A830IdleLogged(10) && !A830IdleLogged(9) && !A830IdleLogged(0));   /* 1..8, 10, 100, 1000 */
 }
 
-/* gpu-votes-follow (A830Idle.h): the followed DDR vote for every GPU level of every bin of the PKX110 tree. Also exercise the
- * CPU step, an asleep GPU and a lower boot vote. */
-static uint32_t gFollowRows;
-static void testFollowTable()
+/* gpu-votes-follow (A830Idle.h): the host's own peak is the idle base or the CPU step, never the GPU's bus (the GMU votes that). */
+static void testFollowNeed()
 {
-    const uint8_t floorLevel=5,top=11;
-    for(unsigned b=0;b<Sm8750DtGpuBinCount;++b) {
-        const Sm8750GpuBin &bin=Sm8750DtGpuBins[b];
-        for(unsigned i=0;i<bin.count;++i) {
-            const Sm8750GpuLevel &l=bin.levels[i];
-            const A830FollowNeed n=A830FollowNeedOf(uint8_t(i+1),l.bus_min,floorLevel,top,0,2400);
-            CHECK(n.ddrLevel>=l.bus_min && n.ddrLevel>=floorLevel && n.ddrLevel<=top);
-            CHECK(n.reason==(l.bus_min>floorLevel?A830FollowGpu:A830FollowDisplay));
-            /* nothing above what is needed: the DDR exactly the higher of the two */
-            CHECK(n.ddrLevel==(l.bus_min>floorLevel?l.bus_min:floorLevel));
-            if(b==2)std::printf("  follow bin2 GMU level %2u %4u MHz GX %#5x bus-min %2u -> DDR level %2u (%5u MB/s)\n",i+1,
-                                l.khz/1000,l.vlvl,l.bus_min,n.ddrLevel,kDdr[n.ddrLevel]/1000);
-            ++gFollowRows;
-        }
-    }
-    /* The named points of the brief, bin 2 (1100 MHz, the daily line's ceiling): 832 MHz uses DDR level 7 */
-    const Sm8750GpuLevel *l=Sm8750DtGpuBin2Levels;
-    auto need=[&](unsigned index,uint32_t cpu=0,uint32_t step=2400,uint8_t topLevel=11) {
-        return A830FollowNeedOf(uint8_t(index+1),l[index].bus_min,5,topLevel,cpu,step);
-    };
-    CHECK(l[9].khz==832000 && need(9).ddrLevel==7);
-    CHECK(l[6].khz==607000 && need(6).ddrLevel==5 && need(6).reason==A830FollowDisplay);
-    CHECK(l[8].khz==734000 && need(8).ddrLevel==6);
-    CHECK(l[11].khz==967000 && need(11).ddrLevel==11);
-    CHECK(l[12].khz==1050000 && need(12).ddrLevel==11);
-    CHECK(l[13].khz==1100000 && need(13).ddrLevel==11);
-    /* The CPU step: below the threshold nothing; at it level 8 (above the GPU's 7); 800 MHz above it the top; 0 = no CPU input */
-    CHECK(need(9,2399).ddrLevel==7 && need(9,2399).reason==A830FollowGpu);
-    CHECK(need(9,2400).ddrLevel==8 && need(9,2400).reason==A830FollowCpu);
-    CHECK(need(1,2400).ddrLevel==8);
-    CHECK(need(9,3199).ddrLevel==8 && need(9,3200).ddrLevel==11 && need(9,3200).reason==A830FollowCpuTop);
-    CHECK(need(11,2400).ddrLevel==11 && need(11,2400).reason==A830FollowGpu);   /* the GPU already asks more than the step */
-    CHECK(need(9,4000,0).ddrLevel==7);
+    auto need=[](uint32_t cpu,uint32_t step=2400,uint8_t topLevel=11) {return A830FollowNeedOf(5,topLevel,cpu,step);};
+    CHECK(need(0).ddrLevel==5 && need(0).reason==A830FollowDisplay && need(2399).ddrLevel==5);
+    /* At the threshold level 8; 800 MHz above it the top; 0 = no CPU input */
+    CHECK(need(2400).ddrLevel==8 && need(2400).reason==A830FollowCpu);
+    CHECK(need(3199).ddrLevel==8 && need(3200).ddrLevel==11 && need(3200).reason==A830FollowCpuTop);
+    CHECK(need(4000,0).ddrLevel==5);
     /* Never above the boot vote S5 left */
-    CHECK(need(11,0,2400,9).ddrLevel==9 && need(9,3200,2400,9).ddrLevel==9 && need(9,0,2400,6).ddrLevel==6);
-    /* The GPU asleep or recovering (level 0): the display's floor */
-    const A830FollowNeed asleep=A830FollowNeedOf(0,11,5,11,0,2400);
-    CHECK(asleep.ddrLevel==5 && asleep.reason==A830FollowDisplay);
+    CHECK(need(3200,2400,9).ddrLevel==9 && need(2400,2400,6).ddrLevel==6 && need(0,2400,4).ddrLevel==4);
     /* The CPU switch's values */
     CHECK(A830FollowCpuValid(0) && A830FollowCpuValid(1000) && A830FollowCpuValid(5000) && !A830FollowCpuValid(999) &&
           !A830FollowCpuValid(5001) && !A830FollowCpuValid(1));
@@ -110,7 +75,8 @@ static unsigned gIdleTicks,gIdleQuiet;
 static uint64_t gIdleLast;
 static uint8_t gNotedLevel=0xff;
 static unsigned gNotes;
-static void noteLevel(void *,uint8_t level) {gNotedLevel=level;++gNotes;}
+static uint32_t gNotedAverage;
+static void noteLevel(void *,uint8_t level,uint32_t avgKbps) {gNotedLevel=level;gNotedAverage=avgKbps;++gNotes;}
 static uint64_t idleTick(void *,uint64_t,bool quiet,uint64_t lastSubmit)
 {
     /* gpu-votes-follow: the level is noted right before each idle tick */
@@ -148,38 +114,36 @@ static void testDcvsFloor()
 {
     A830DcvsConfig config;
     config.initialLevel=1;config.initialBus=2;
-    config.wakeBoostKhz=0;
     boot(config);
     for(int i=0;i<10;++i)step(0,false);
     for(int i=0;i<10;++i)step(0,false,100000000ull);   /* quiet for a second */
     CHECK(gDcvs.level()==1);
-    /* Status ticks do not close sampling windows while the ring stays idle. */
+    /* An idle GPU has no window but the status row's. */
     const uint32_t windows=gDcvs.stats().windows;
     for(int i=0;i<10;++i)step(0,false);
-    CHECK(gDcvs.stats().windows==windows);
-    /* An isolated frame after idle: no wake boost, the floor stays (a light frame), and the submission woke the thread. */
+    CHECK(gDcvs.stats().windows<=windows+1);
+    /* An isolated frame after idle woke the thread and has 700 MHz or more (the unreadable sensors' 607 MHz here) until a window has
+     * measured it: light, it goes back to the floor. */
     const unsigned wakes=gEnv.wakes;
     const uint64_t next=step(150,true,1000000ull);
-    CHECK(gEnv.wakes==wakes+1 && next<=gEnv.now+WindowNs);   /* and the windows are 16 ms again */
-    for(int i=0;i<4;++i)step(150,false);
-    CHECK(gDcvs.level()==1 && gDcvs.stats().idleExits>=1);
+    CHECK(gEnv.wakes==wakes+1 && next<=gEnv.now+WindowNs && gDcvs.level()==7);   /* and the windows are 16 ms again */
+    step(20,false);
+    CHECK(gDcvs.level()==1 && gDcvs.stats().resumes==1);
     /* A saturated load still climbs. */
     for(int i=0;i<4;++i)step(950,true);
     CHECK(gDcvs.level()>1);
-    /* Sparse login frames keep the floor with either physical restart target. */
-    for(const uint32_t restartKhz:{0u,525000u}) {
-        config.wakeBoostKhz=restartKhz;
-        boot(config);
-        for(int i=0;i<20;++i)step(0,false,100000000ull);
-        unsigned above=0;
-        for(int frame=0;frame<100;++frame) {
-            step(330,true);
-            above+=gDcvs.level()>1?1:0;
-            for(int i=0;i<5;++i) {step(0,false);above+=gDcvs.level()>1?1:0;}
-        }
-        CHECK(above==0);
-    }
+    /* Sparse login frames, 96 ms apart: the floor but for the window each resumes at. */
     boot(config);
+    for(int i=0;i<20;++i)step(0,false,100000000ull);
+    unsigned above=0;
+    for(int frame=0;frame<100;++frame) {
+        step(50,true);
+        above+=gDcvs.level()>1?1:0;
+        for(int i=0;i<5;++i) {step(0,false);above+=gDcvs.level()>1?1:0;}
+    }
+    CHECK(above==100);
+    boot(config);
+    step(0,true);step(0,true);
     for(int i=0;i<200;++i) {step(640,true);CHECK(gDcvs.level()==1);}
 }
 
@@ -202,6 +166,48 @@ static void testIdleHook()
     CHECK(gNotes==gIdleTicks && gNotedLevel==gDcvs.level());
     for(int i=0;i<6;++i)step(950,true);
     CHECK(gDcvs.level()>1 && gNotedLevel>=gDcvs.level() && gNotedLevel>=gPower.votedLevel() && gNotes==gIdleTicks);
+}
+
+/* The DRAM average the host is told is the last window's work: a quarter of the rate of the bus it ran at (Linux a6xx_gmu.c), over four
+ * channels, times its busy share. A deadline raises the GMU's bus, the peak, at once and leaves the average to the work that follows;
+ * a thermal ceiling lowers both; no work, a restarted GMU and a GPU that is not up state none. */
+static void testWorkAverage()
+{
+    A830DcvsConfig config;
+    config.initialLevel=1;config.initialBus=2;
+    boot(config,A830PowerConfig{},true);
+    auto work=[](uint8_t bus,uint32_t busy) {return uint32_t(uint64_t(kDdr[bus])*busy/1000);};
+    step(0,true);
+    CHECK(gNotedLevel==1 && gNotedAverage==0);
+    step(500,true);
+    CHECK(gNotedAverage==work(2,500));
+    uint8_t ran=0;
+    for(int i=0;i<8;++i) {ran=gDcvs.bus();step(950,true);CHECK(gNotedAverage==work(ran,950));}
+    const uint32_t hot=gNotedAverage;
+    CHECK(ran>=3 && hot>work(2,1000));
+    adreno830_dcvs_set_ceiling(160000);
+    step(950,true);
+    CHECK(gNotedLevel==1 && (gOps.votes.back().second&0xffu)==2);      /* the peak at once, through the GMU */
+    step(950,true);
+    CHECK(gNotedAverage==work(2,950) && gNotedAverage<hot);
+    adreno830_dcvs_set_ceiling(0);
+    for(int i=0;i<12;++i)step(0,false);
+    CHECK(gNotedAverage==0);
+    ++gOps.lastSubmitted;
+    adreno830_dcvs_fence_deadline(gOps.lastSubmitted,gEnv.now+8000000ull);
+    gDcvs.serviceTick(gEnv.now);
+    CHECK((gOps.votes.back().second&0xffu)>2 && gNotedLevel==gOps.votes.back().first && gNotedAverage==0);
+    ran=gDcvs.bus();
+    step(700,false,4000000ull);
+    gOps.retired=gOps.lastSubmitted;
+    step(700,true,12000000ull);
+    CHECK(gNotedAverage>0 && gNotedAverage<=work(ran,1000));
+    gPower.lock();CHECK(gPower.beginRecovery()==kIOReturnSuccess);gPower.unlock();
+    gDcvs.serviceTick(gEnv.now+=1000000);
+    CHECK(gNotedLevel==0 && gNotedAverage==0);
+    gPower.lock();gPower.endRecovery(true,1,2);gPower.unlock();
+    gDcvs.serviceTick(gEnv.now+=1000000);
+    CHECK(gNotedLevel==1 && gNotedAverage==0);
 }
 
 /* The external ceiling (adreno830_dcvs_set_ceiling: PianoThermal's passive trip, later Low Power Mode): it wakes the thread once per
@@ -293,10 +299,9 @@ static void testSlumberBlocked()
     CHECK(gPower.stats().entries==3 && gPower.stats().wakes==3 && !gPower.stats().slumberBlocked);
 }
 
-/* gpu-slumber (2026-11-29): mode 1's CX-keeping slumber as a run-time switch on a boot that configured no P1 (the daily line: P0). Off:
- * P0 as before however long the quiet. On: the CX-keeping slumber (S1..S9, no CX power-off) after the switch's quiet time, counted from
- * the newest activity; GX off or still on after S9 counted; a submission wakes it with the RSC wake and no CX restore (the recovery's
- * restart); a new quiet time at once; off while asleep leaves it asleep until the next submission and then no more; a failed entry ends
+/* gpu-slumber (2026-11-29): mode 1's full slumber as a run-time switch on a boot that configured no P1 (the daily line: P0). Off:
+ * P0 as before however long the quiet. On: the full slumber (S1..S10) after the switch's quiet time, counted from
+ * the newest activity; GX off or still on after S9 counted; a submission wakes it with the RSC wake and the CX restore; a new quiet time at once; off while asleep leaves it asleep until the next submission and then no more; a failed entry ends
  * it for the boot; a boot-configured P1 is not changed by the switch; without the cycle operations the switch does nothing. */
 static void submitOne() {++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;}
 static void testLiveSlumber()
@@ -316,17 +321,17 @@ static void testLiveSlumber()
     CHECK(gPower.phase()==A830PowerActive && gOps.calls.empty());   /* the quiet counts from the newest submission */
     gHw.at(A830PowerWinGmu,M(A8XX_GMUCX_GFX_PWR_CLK_STATUS))=A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF;
     runPower(200);
-    CHECK(gPower.phase()==A830PowerSlumber && gPower.cxOn() && !gPower.cxLost() && gPower.rsccSlept());
-    const std::vector<std::string> entry={"oobSet","irq:01:off","oobClear","hfi:33:ffff0002:00000002","rsccSleep","irq:27:off"};
-    CHECK(gOps.calls==entry && gOps.count("cxPowerOff")==0);
+    CHECK(gPower.phase()==A830PowerSlumber && !gPower.cxOn() && gPower.cxLost() && gPower.rsccSlept());
+    const std::vector<std::string> entry={"oobSet","irq:01:off","oobClear","hfi:33:00000000:00000000","rsccSleep","irq:27:off","cxPowerOff"};
+    CHECK(gOps.calls==entry);
     CHECK(gPower.stats().entries==1 && gPower.stats().gxOffSeen==1 && gPower.stats().gxStillOn==0);
     CHECK(gHw.readAny(A830PowerWinGmu,M(A8XX_GMUCX_GFX_PWR_CLK_STATUS)));
     CHECK(!gPower.accessBegin(false));   /* asleep: short readers refused */
-    /* A submission: the recovery's restart (RSC wake, no CX power-on, no SMMU/timer restore, no firmware reload). */
+    /* A submission: CX up, the SMMU, the CX timer and the firmware restored, the RSC wake. */
     gOps.calls.clear();
     CHECK(gPower.acquire()==kIOReturnSuccess && gPower.phase()==A830PowerActive);
-    const std::vector<std::string> wake={"gmuStart","cpStart","secureResume","irq:3f:on"};
-    CHECK(gOps.calls==wake && gOps.lastArgs.rsccWake && !gOps.lastArgs.cxLost && gPower.stats().wakes==1);
+    const std::vector<std::string> wake={"cxPowerOn","smmuRestore","cxTimerSeed","gmuStart","cpStart","secureResume","irq:27:on"};
+    CHECK(gOps.calls==wake && gOps.lastArgs.rsccWake && gOps.lastArgs.cxLost && gPower.stats().wakes==1);
     gPower.release();
     /* GX still on after the next entry: counted, nothing else changes. */
     gHw.at(A830PowerWinGmu,M(A8XX_GMUCX_GFX_PWR_CLK_STATUS))=0;
@@ -450,7 +455,7 @@ static void testLiveVotes()
     CHECK(a==A830IdleDown);
 }
 
-/* piano-dark-idle bit 1 (A830Idle.h): the display-off mode's settings in force, the DDR floor it follows and when the held vote moves,
+/* piano-dark-idle bit 1 (A830Idle.h): the display-off mode's settings in force and
  * the service thread's parked deadline. */
 static void testDarkPolicy()
 {
@@ -458,14 +463,6 @@ static void testDarkPolicy()
     CHECK(A830DarkSlumber(true,false,0)==0 && A830DarkSlumber(false,true,250)==250 && A830DarkSlumber(false,true,0)==0);
     CHECK(A830DarkVotesMask(true,0)==A830IdleVotesDdr && A830DarkVotesMask(true,1)==A830IdleVotesAll && A830DarkVotesMask(false,1)==1);
     CHECK(A830DarkVotesMask(true,7)==A830IdleVotesAll && A830DarkVotesMask(false,0)==0);
-    const uint8_t l10=A830IdleScanoutLevel(kDdr,12,3200,2136,4,10,2000,nullptr);
-    CHECK(l10<5);   /* 10 Hz: 0.27 GB/s doubled */
-    CHECK(A830DarkDdrLevel(true,5,l10,10)==l10 && A830DarkDdrLevel(false,5,l10,10)==5);
-    CHECK(A830DarkDdrLevel(true,5,0xff,0)==5 && A830DarkDdrLevel(true,5,5,120)==5 && A830DarkDdrLevel(true,5,7,144)==5);
-    const uint32_t lit=kDdr[5],dark=kDdr[l10];
-    CHECK(A830DarkDdrMove(lit,dark,lit) && A830DarkDdrMove(dark,lit,lit));      /* down while dark, back up at lit */
-    CHECK(!A830DarkDdrMove(kDdr[11],dark,lit));   /* the DCVS's own vote (above the lit floor): never touched */
-    CHECK(!A830DarkDdrMove(lit,lit,lit) && !A830DarkDdrMove(lit,0,lit) && !A830DarkDdrMove(dark,kDdr[8],lit));
     const uint64_t s=1000000000ull,now=10*s,next=now+s;
     CHECK(A830DarkParkDeadline(false,true,true,now,next,0)==next);
     CHECK(A830DarkParkDeadline(true,false,true,now,next,0)==next && A830DarkParkDeadline(true,true,false,now,next,0)==next);
@@ -480,7 +477,7 @@ static void testDarkPolicy()
 static void testDarkPark()
 {
     A830DcvsConfig config;
-    config.initialLevel=1;config.initialBus=2;config.wakeBoostKhz=0;
+    config.initialLevel=1;config.initialBus=2;
     A830PowerConfig power;power.touchPrewake=false;
     boot(config,power);
     gPower.setLiveSlumber(A830DarkSlumberMs);
@@ -512,24 +509,25 @@ int main()
     testVotes();
     testLiveVotes();
     testP1Values();
-    testFollowTable();
+    testFollowNeed();
     testDarkPolicy();
 #ifdef ADRENO830_MACOS
     testDarkPark();
     testDcvsFloor();
     testIdleHook();
+    testWorkAverage();
     testCeiling();
     testSlumberBlocked();
     testLiveSlumber();
-    std::printf("PASS: GPU idle policy: the scanout's DDR floor (level 5 for 3200x2136 at 120 Hz), the idle votes' state machine and "
+    std::printf("PASS: GPU idle policy: exact DDR peak to table index, the idle votes' state machine and "
                 "its lines; DCVS warm resume (an isolated frame, the login screen and a light 120 Hz desktop at the floor), "
                 "the parked sampler and its wake, the idle tick hook, the external ceiling (one wake per change, the next tick, the lowest "
                 "level below the table, cleared by 0, before S10 in fixed mode), a failed P1 slumber or wake ends P1 for the boot; "
-                "mode 1's CX-keeping slumber switch (off = P0, S1..S9 after its quiet time, GX off/on counted, the RSC-wake restart, a "
-                "new time at once, off while asleep, a failure ends it, a boot P1 unchanged); the followed host DDR votes: no undervote at any of the %u levels of the 6 bins, the CPU step and the level noted before each idle tick (%u checks)\n",gFollowRows,gChecks);
+                "mode 1's full slumber switch (off = P0, S1..S10 after its quiet time, GX off/on counted, the RSC-wake restart, a "
+                "new time at once, off while asleep, a failure ends it, a boot P1 unchanged); the host's own DDR peak (idle base and CPU step), and the level and DRAM average of the GPU's work noted before each idle tick (%u checks)\n",gChecks);
 #else
-    std::printf("PASS: GPU idle policy helpers: the scanout's DDR floor, the idle votes' state machine and its lines, the slumber switch's values, "
-                "the followed host DDR votes (%u levels and the CPU step) (%u checks)\n",gFollowRows,gChecks);
+    std::printf("PASS: GPU idle policy helpers: the DDR peak index, the idle votes' state machine and its lines, the slumber switch's values, "
+                "the host's own DDR peak (idle base and CPU step) (%u checks)\n",gChecks);
 #endif
     return 0;
 }

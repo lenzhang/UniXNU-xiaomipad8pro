@@ -512,12 +512,18 @@ void milliHz(uint64_t mhz, unsigned *whole, unsigned *frac)
 
 pianopower::DarkIdle gDarkIdle;   // piano-dark-idle bit 0 (include/PianoDarkIdle.h): the slot, and the scan-out rate it publishes
 
+void voteScanoutDdr(unsigned hz)
+{
+  if (gService) gService->setProperty(pianopower::kDisplayDdrHzKey, hz, 32);
+  const IOReturn rc = pianopower::setDisplayDdrRate(hz);
+  if (rc != kIOReturnSuccess) note("scanout: DDR vote for %u Hz failed (%#x)", hz, rc);
+}
+
 void publish()
 {
   if (!gService) return;
   gService->setProperty("piano-dpu-refresh-hz", gHz, 32);
-  // piano-dark-idle (2026-11-29): the scan-out for the power contract (PianoPowerContract.h displayScanout: true while an engine fetches)
-  // and its rate; the GPU's DDR vote follows the rate published in the slot (raised first before a faster one: doIdleSwitch).
+  // Backlight blanking can leave both engines fetching. Withdraw the vote after the engines actually stop.
   gService->setProperty("piano-display-scanout", !gEnginesStopped);
   gService->setProperty("piano-display-scanout-hz", gEnginesStopped ? 0u : gHz, 32);
   gDarkIdle.value(gEnginesStopped ? 0u : gHz);
@@ -527,6 +533,7 @@ void publish()
     snprintf(s, sizeof s, "%d %d %d", pcc::milli(gPccLast.m[0][0]), pcc::milli(gPccLast.m[1][1]), pcc::milli(gPccLast.m[2][2]));
     gService->setProperty("piano-dpu-pcc", s);
   }
+  voteScanoutDdr(gEnginesStopped ? 0u : gHz ? gHz : modes::kInheritedModeHz);
 }
 
 // ------------------------------------------------------------------------------------------------------------- B1c
@@ -571,6 +578,7 @@ bool doSwitch(unsigned hz, const char *why)
   }
   gRefreshRetryMs = 0;
   const unsigned vt = hz == 60 ? kVtotal60 : kVtotal120;
+  if (hz > gHz) voteScanoutDdr(hz);
   const uint64_t t0 = nowUs();
   const refresh::Switch s = refresh::switchTo(gIo, gPath, vt, gRefreshOptions);
   const bool pathOk = reread("a switch");
@@ -855,6 +863,8 @@ IOReturn doModeSwitch(unsigned hz, unsigned previousHz, bool preparePair, bool n
     return kIOReturnOffline;
   }
   const uint64_t lockedAt = runtime ? nowUs() : 0;
+  const unsigned from = gHz ? gHz : modes::kInheritedModeHz;
+  if (!panelUnavailable && hz > from) voteScanoutDdr(hz);
   const modes::Options options{.db = refresh::Db(gA.refreshDb), .boe = gBoe, .hwGatedAhb = gA.ahbVote == 1,
                                .panelUnavailable = panelUnavailable, .fixedHz = gA.modeHz, .runtime = runtime,
                                .nativeModes = nativeModes, .previousHz = previousHz};
@@ -890,6 +900,8 @@ IOReturn doModeSwitch(unsigned hz, unsigned previousHz, bool preparePair, bool n
   }
   const uint64_t heldUs = runtime ? nowUs() - lockedAt : 0;
   IOLockUnlock(flipLock);
+  // Restore the vote on verified rollback and store-free exits. With unknown timing, retain the larger request.
+  if (r.why && !panelUnavailable && (outcome == modes::ModeOutcome::rolledBack || !r.timingTouched)) publish();
   if (runtime && r.timingTouched) {
     const auto &a = r.runtimeEdges[0], &b = r.runtimeEdges[1];
     if (r.rate.lockstep)
@@ -924,7 +936,10 @@ IOReturn doModeSwitch(unsigned hz, unsigned previousHz, bool preparePair, bool n
     }
     return kIOReturnUnsupported;
   }
-  if (runtime && !r.timingTouched) return kIOReturnSuccess;
+  if (runtime && !r.timingTouched) {
+    publish();
+    return kIOReturnSuccess;
+  }
   if (r.timingTouched) {
     reread("M3");
     ++gSwitches;
@@ -1018,13 +1033,6 @@ IdleOutcome doIdleSwitch(unsigned hz, idle::Reason why)
     if (!retry) note("idle: %u -> %u Hz (%s) refused: %s; idle refresh off (a write of the bits re-arms)", from, hz, idle::reasonName(why), refusal);
     return retry ? IdleOutcome::retry : IdleOutcome::failed;
   }
-  if (hz > from) {
-    // piano-dark-idle: a faster scan-out needs the DDR for it first. Published before the GPU is asked, so its own thread never lowers
-    // under it; PianoA830 raises a vote it holds at a dark floor synchronously (nothing to do without one).
-    gDarkIdle.value(hz);
-    const IOReturn raised = pianopower::DarkIdle::scanoutRaise(hz);
-    if (raised != kIOReturnSuccess) note("idle: %u -> %u Hz: the GPU's DDR vote was not raised first (%#x); switching anyway", from, hz, raised);
-  }
   IOLockLock(gLock);
   gS.idleInFlight = true;
   IOLockUnlock(gLock);
@@ -1056,6 +1064,7 @@ IdleOutcome doIdleSwitch(unsigned hz, idle::Reason why)
     IOLockUnlock(gLock);
     return IdleOutcome::failed;
   }
+  if (hz > from) voteScanoutDdr(hz);
   const modes::Options options{.db = refresh::Db(gA.refreshDb), .boe = gBoe, .hwGatedAhb = gA.ahbVote == 1,
                                .panelUnavailable = false, .fixedHz = gA.modeHz, .runtime = true, .previousHz = from,
                                .vfpFamily = true};
@@ -1153,6 +1162,8 @@ IdleOutcome doIdleSwitch(unsigned hz, idle::Reason why)
          (unsigned long long)r.rate.us, r.underruns | r.restoreTransitionUnderruns, gHz,
          result == IdleOutcome::rolledBack ? "retried after a back-off (machdep.piano_dpu_idle_state fail_*)"
                                            : "idle refresh off (machdep.piano_dpu_idle_state fail_*; a write of the bits re-arms)");
+    if (!r.timingTouched || outcome == modes::ModeOutcome::rolledBack) publish();
+  } else if (transient && hz > from) {
     publish();
   }
   return result;
@@ -1725,13 +1736,6 @@ bool panelWake()
 {
   if (flipPresentationQuarantined()) return false;
   if (!gAsleep || gPanelUnsafe) return !gPanelUnsafe;
-  if (gEnginesStopped) {
-    // piano-dark-idle bit 1: the GPU's DDR vote may follow the stopped scan-out's floor. Raised for the rate the restart scans at
-    // before the first fetch (as doIdleSwitch does before an up-switch, with no lock held); the pre-lit point comes after this wake.
-    gDarkIdle.value(gHz);
-    const IOReturn raised = pianopower::DarkIdle::scanoutRaise(gHz);
-    if (raised != kIOReturnSuccess) note("panel: wake: the GPU's DDR vote was not raised for %u Hz first (%#x); waking anyway", gHz, raised);
-  }
   if (!flipPanelBegin()) return false;
   const LivePath live = readPath(gIo, gA.ahbVote == 1, gEnginesStopped);
   if (live.ctl != gPath.ctl || (gEnginesStopped && live.intfActive != kDsiIntfSlave) ||
@@ -1744,6 +1748,7 @@ bool panelWake()
     return false;
   }
   refreshPanelOptions();
+  if (gEnginesStopped) voteScanoutDdr(gHz ? gHz : modes::kInheritedModeHz);
   panel::TraceRing *trace = beginPanelTrace();
   const panel::Result r = panel::panelOn(gIo, gPath, gPanelOptions, gEnginesStopped, gPanelFetch, trace);
   finishPanelTrace(trace, true, r);

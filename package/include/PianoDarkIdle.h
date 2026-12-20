@@ -8,7 +8,7 @@
 // CPU floors and every poller ran as lit. With piano-dark-idle=MASK (boot) or machdep.piano_dark_idle=MASK (root, live) each driver
 // whose bit is set takes its display-off branch while the display is dark:
 //   bit 0 (1)  display: PianoDpu's idle refresh at the family floor (10 Hz) while dark, the scan-out published (piano-display-scanout);
-//   bit 1 (2)  GPU: PianoA830's CX-keeping slumber after 100 ms of quiet, the DDR idle vote at the dark scan-out's floor, the DCVS
+//   bit 1 (2)  GPU: PianoA830's CX-keeping slumber after 100 ms of quiet, the GPU's idle DDR base, and the DCVS
 //              service thread parked while slumbered;
 //   bit 2 (4)  CPU: PianoThermal's external-power CPU / GPU floors released, the governor tick 250 ms while cool, the firmware level
 //              check every 10 s;
@@ -23,9 +23,8 @@
 // it, so the boot screen stays lit and no driver takes a dark branch around it;
 // lit = the pre-lit point, BEFORE PianoDpu's up-switch and before the backlight: the owner clears `dark`, moves every slot that is dark
 // (or entering) to leaving, messages the drivers and waits (kLitWaitMs at most) until each of them except PianoDpu reported lit. PianoDpu
-// comes back in its own display-on call right after (it waits for 120 Hz, as before), so the GPU's DDR vote is back up before the panel
-// scans at 120 Hz again; a PianoDpu up-switch at any other time (a setting, a failure's recovery) raises the GPU's vote first itself
-// (pianopower::DarkIdle::scanoutRaise).
+// comes back in its own display-on call right after (it waits for 120 Hz). PianoDpu publishes its display DDR vote through
+// pianopower::setDisplayDdrRate before an up-switch or restarting the engines, independently of the dark mode.
 //
 // A slot's phase, per driver, with every transition a compare-and-swap (any thread):
 //   lit -> entering (the driver: enterBegin) -> dark (enterEnd) ; dark or entering -> leaving (the owner: litBegin, or a mask write

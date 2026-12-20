@@ -21,8 +21,10 @@
 #include "A830Irq.h"
 #include "A830Fence.h"
 #include "A830SelfTest.h"
+#include "A830Clock.h"
 #include "A830PowerState.h"
 #include "A830Recovery.h"
+#include "A830Perfctr.h"
 #include "A830Dcvs.h"
 #include "A830QualificationExitTest.h"
 #include "A830QualificationTop.h"
@@ -32,25 +34,26 @@
 #include <stdarg.h>
 #ifdef ADRENO830_MACOS
 #include "A830Idle.h"
-#include "A830Suspend.h"
 #endif
+#include "A830Suspend.h"
 #include "A830StatusLog.h"
 #include "A830Trace.h"
 #include "NativeAdrenoABI.h"
-#include "NativeAdrenoDispatch.h"
 #include "NativeAdrenoFirmware.h"
 #include "NativeAdrenoFenceSeq.h"
 #include "NativeAdrenoGmuContext.h"
 #include "NativeAdrenoGmuMemory.h"
 #include "NativeAdrenoGpuContext.h"
+#include "NativeAdrenoKernelTime.h"
 #include "NativeAdrenoPublish.h"
+#include "A830Rings.h"
 #include "NativeAdrenoRing.h"
 #include "NativeAdrenoStatus.h"
 #include "NativeAdrenoSubmit.h"
 #include "NativeAdrenoUserClient.h"
 #include "NativeAdrenoTimer.h"
 #include "Sm8750AossQmp.h"
-#include "Sm8750Llcc.h"
+#include "Sm8750BandwidthVotes.h"
 #include "Sm8750Tsens.h"
 #include <string.h>
 #ifdef ADRENO830_HOST_TEST
@@ -100,7 +103,7 @@ static uint32_t gFollowOn;
 static uint32_t gFollowCpuMhz=2400;
 /* The busiest CPU cluster's MHz (PianoThermal through the board); 0 without the board (the host tests set their own). */
 extern "C" __attribute__((weak)) uint32_t adreno830_board_cpu_mhz(bool *icc) {*icc=false;return 0;}
-/* UniXNU-piano (gpu-slumber, A830Idle.h): where mode 1's CX-keeping slumber may run: mode 1, and not the strict R3b line (pagani-gpu-r3b=1
+/* UniXNU-piano (gpu-slumber, A830Idle.h): where mode 1's full slumber may run: mode 1, and not the strict R3b line (pagani-gpu-r3b=1
  * without pagani-gpu-daily=1), whose recovery is the strict safe-off machine; the daily line (r3b + daily) and lines without R3b may. */
 static bool idleP1Allowed(const Adreno830Board *b)
 {
@@ -113,12 +116,15 @@ static uint32_t gUserP1Ms;
 static bool gDarkActive;
 extern "C" __attribute__((weak)) uint8_t adreno830_board_dark_op(uint32_t *scanoutHz) {if(scanoutHz)*scanoutHz=0;return A830DarkNone;}
 extern "C" __attribute__((weak)) bool adreno830_board_dark_step(uint8_t) {return false;}
-extern "C" __attribute__((weak)) uint8_t adreno830_board_scanout_level(uint32_t) {return 0xff;}
+extern "C" __attribute__((weak)) Sm8750RpmhBandwidth adreno830_board_display_ddr(uint32_t) {return {};}
 extern "C" __attribute__((weak)) void adreno830_board_dark_report(const A830DarkReport *) {}
 /* The kernel-wide secure-call lock (UniXNU-piano package/include/PianoScmLock.h): the board takes (1) and gives (0) one hold; a
  * no-op without the board (the host tests). Held around every yielding SCM request and once around the ZAP's PAS sequence. */
 extern "C" __attribute__((weak)) void adreno830_board_scm_hold(int) {}
 #endif
+/* The liveness beat's board hook (Sm8750ScmOps.alive): weak here for the host tests without the board; the board
+ * (PianoA830.cpp) replaces it with the kernel-wide lock's beat. */
+extern "C" __attribute__((weak)) void adreno830_board_scm_beat(void) {}
 
 /* An A830Irq window the bring-up trace forwards to (A830Trace.h): the window as bound, and its id for the lines. */
 struct A830TraceMmio {A830Mmio raw;unsigned window;};
@@ -156,8 +162,6 @@ struct Adreno830Device {
     ArmSmmu4KIo smmu_raw;               /* pagani-gpu-trace: the io A830SmmuBindMmio bound, which smmu_io forwards to */
     A830Smmu smmu;
     void *smmu_fault_call;
-    A830Call *smmu_poll_call;
-    void *smmu_poll_mutex;
     uint32_t fault_lines[2];            /* the bottom half's: A830SmmuFaultLine this boot, [1] the GPU's bank, [0] the others */
     bool smmu_claimed;
     NativeAdrenoGmuMemory gmu_memory;
@@ -173,6 +177,7 @@ struct Adreno830Device {
     A830GmuIrqOps gmu_irq_ops;
     A830GmuHooks gmu_hooks;
     A830GmuGxVoter gx_voter;
+    Sm8750RpmhHost gx_host;             /* A830PowerOps::gxSupply's gfx/gmxc votes; `host` is under the host-vote mutex */
     A830CxMisc cx_timer;
     A830Gmu gmu;
     A830HfiIo hfi_io;
@@ -181,29 +186,29 @@ struct Adreno830Device {
     bool gmu_bound,hfi_initialized,floor_done;
     uint8_t hfi_boot_dependency;
     uint32_t hfi_boot_fallbacks;
+    bool ifpc_negotiated;
+    uint32_t ifpc_fallbacks;
+    bool ifpcNegotiated() const {return __atomic_load_n(&ifpc_negotiated,__ATOMIC_ACQUIRE);}
     uint8_t level,bus;                  /* the M9 vote of S5 */
     /* S6/S7 */
     NativeAdrenoRingIo ring_io;
     NativeAdrenoRingCache ring_cache;
     NativeAdrenoRingClock clock;
-    NativeAdrenoRing ring;
+    A830Rings rings;
     A830CpIo cp_io;
     A830CpSmmu cp_smmu;
     A830Cp cp;
     void *mmio_mutex;
-    void *llcc_mutex;
-    Sm8750LlccCpuss llcc_cpuss;
-    Sm8750LlccIo llcc_io;
-    Sm8750Llcc llcc;
-    uint32_t llcc_scid;
-    bool llcc_route_attempted;
+    A830Perfctr perf;                   /* client performance counters (NativeAdrenoMethodPerfCounters), under perf_mutex */
+    void *perf_mutex;
     A830Zap zap;
     /* S8 */
     A830Irq irq;
     A830TraceMmio irq_windows[3];       /* pagani-gpu-trace: the GPU, GMU and CX_MISC windows A830Irq gets, as bound */
     A830Fence fence;
     NativeAdrenoTimeIo time_io;
-    NativeAdrenoTimer timer;
+    NativeAdrenoTimer timer;            /* the GMU's counter, for the self-test's comparison alone */
+    A830GpuClock gpu_clock;             /* the counter that jobs write, against mach time (A830Clock.h) */
     NativeAdrenoMemory probe[3];
     A830SelfTestReport selftest;
     /* S9 */
@@ -231,9 +236,55 @@ struct Adreno830Device {
 #endif
 };
 
+/* The AOSS QMP channel's owner word, one message at a time (0 free, else the holder's tag). A holder keeps it for one send, which the
+ * AOP answers or the sender gives up on within its own timeouts (Linux qcom_aoss qmp_send: HZ), so a taker waits for it without a
+ * deadline of its own and never writes the msgram without it. Whoever gives it back wakes the word (thread_wakeup on its address). */
 extern "C" {__attribute__((weak)) volatile uint32_t sm8750_aoss_qmp_owner;}
 namespace {
+const Adreno830Os &os();
+void qmpTake()
+{
+    for(;;) {
+        uint32_t expected=0;
+        if(__atomic_compare_exchange_n(&sm8750_aoss_qmp_owner,&expected,uint32_t(Sm8750RpmhLockOwnerGpu),false,__ATOMIC_ACQUIRE,
+                                       __ATOMIC_RELAXED))return;
+        os().wait_until(const_cast<uint32_t *>(&sm8750_aoss_qmp_owner),
+                        [](void *) {return __atomic_load_n(&sm8750_aoss_qmp_owner,__ATOMIC_ACQUIRE)==0;},nullptr,0);
+    }
+}
+void qmpGive()
+{
+    __atomic_store_n(&sm8750_aoss_qmp_owner,0u,__ATOMIC_RELEASE);
+    os().wake(const_cast<uint32_t *>(&sm8750_aoss_qmp_owner));
+}
+}
+namespace {
 Adreno830Device g830;
+/* Fenced WPTR writes still dropped after the last retry, the skipped prologues and the IFPC wakes of all rings. */
+uint32_t droppedWptrs()
+{
+    uint32_t failures=0;
+    for(unsigned ring=0;ring<A830Rings::Count;++ring)failures+=g830.rings[ring].wptrFailures();
+    return failures;
+}
+uint64_t ringPrologueSkips()
+{
+    uint64_t skips=0;
+    for(unsigned ring=0;ring<A830Rings::Count;++ring)skips+=g830.rings[ring].prologueSkips();
+    return skips;
+}
+NativeAdrenoRingWakeStats ringWakes()
+{
+    NativeAdrenoRingWakeStats all{};
+    for(unsigned ring=0;ring<A830Rings::Count;++ring) {
+        const NativeAdrenoRingWakeStats wake=g830.rings[ring].wakeStats();
+        all.wakes+=wake.wakes;all.failures+=wake.failures;all.sumUs+=wake.sumUs;
+        if(wake.wakes)all.lastUs=wake.lastUs;   /* the highest ring that woke it: which was last is not kept */
+        if(wake.maxUs>all.maxUs)all.maxUs=wake.maxUs;
+        for(uint32_t i=0;i<A830IfpcWakeBuckets;++i)all.hist[i]+=wake.hist[i];
+    }
+    return all;
+}
 extern "C" {volatile uint32_t native_adreno_gpu_pt_audit_s;}
 A830Qualification gQualification;
 bool gQualificationEnabled=false;
@@ -363,6 +414,14 @@ void kWait(const void *event,uint32_t timeout_us)
         thread_block(THREAD_CONTINUE_NULL);
 }
 void kWake(const void *event) {thread_wakeup(event_t(const_cast<void *>(event)));}
+void kWaitUntil(const void *event,bool (*ready)(void *),void *argument,uint64_t deadline_us)
+{
+    uint64_t deadline=0;
+    if(deadline_us)nanoseconds_to_absolutetime(deadline_us*1000,&deadline);
+    if(assert_wait_deadline(event_t(const_cast<void *>(event)),THREAD_UNINT,deadline)!=THREAD_WAITING)return;
+    if(ready(argument)) {clear_wait(current_thread(),THREAD_AWAKENED);return;}
+    thread_block(THREAD_CONTINUE_NULL);
+}
 struct KernelBody {void (*body)(void *);void *argument;};
 KernelBody kernelBodies[4];
 void kThreadEntry(void *parameter,wait_result_t)
@@ -401,7 +460,6 @@ void *kCallAllocate(void (*function)(void *),void *argument)
     return nullptr;
 }
 void kCallEnter(void *call) {if(call)thread_call_enter(static_cast<thread_call_t>(call));}
-uint64_t kCounter() {return mach_absolute_time();}
 uintptr_t kIrqDisable() {return uintptr_t(ml_set_interrupts_enabled(FALSE));}
 void kIrqRestore(uintptr_t state) {ml_set_interrupts_enabled(boolean_t(state));}
 
@@ -456,8 +514,8 @@ IOReturn kMetalPrepare(Adreno830MetalReport *report)
     /* The two keys the original _MTLRegisterDevices reads, and the processes whose open of this accelerator the kernel's
      * sandbox grant (zzw-native-adreno-sandbox-grant.patch) lets through: the render server and every Metal client the seed lists
      * (NativeAdrenoSandboxGrantList, NativeAdrenoPublish.h, the poster extensions among them). No Apple device identity is claimed. */
-    accelerator->setProperty("MetalPluginName","NativeAdrenoMetal");
-    accelerator->setProperty("MetalPluginClassName","NativeAdrenoMetalDevice");
+    accelerator->setProperty("MetalPluginName",NATIVE_ADRENO_PLUGIN_NAME);
+    accelerator->setProperty("MetalPluginClassName",NATIVE_ADRENO_PLUGIN_CLASS_NAME);
     /* 27.3's CGL renderer discovery (libGFXShared _gfxInitializeLibrary) reads "IOGLBundleName" on every IOAccelerator entry
      * and skips the ones that lack it: without it there are zero GL renderers and every CGL client fails pixel-format
      * selection (20261130-apps/CGL.md). Apple's own accelerator entry carries this pair beside the Metal keys; we only name
@@ -496,8 +554,8 @@ void kMetalDiscard()
 #endif
 
 const Adreno830Os kernelOs={kNowUs,kDelayUs,kSleepUs,kMap,kUnmap,Sm8750ScmSmcInstruction,kMutexAlloc,kMutexLock,kMutexUnlock,
-    kWait,kWake,kThreadStart,kCallAllocate,kCallEnter,armcpu_spi_attach,armcpu_spi_disable,armcpu_spi_enable,armcpu_spi_count,
-    kCounter,kIrqDisable,kIrqRestore,kMetalPrepare,kMetalCommit,kMetalDiscard};
+    kWait,kWake,kWaitUntil,kThreadStart,kCallAllocate,kCallEnter,armcpu_spi_attach,a830SpiDisable,a830SpiEnable,armcpu_spi_count,
+    NativeAdrenoKernelTime::counter,kIrqDisable,kIrqRestore,kMetalPrepare,kMetalCommit,kMetalDiscard};
 const Adreno830Os *osTable=&kernelOs;
 #else
 const Adreno830Os *osTable=nullptr;
@@ -513,8 +571,8 @@ uint64_t nowUs() {return osTable && osTable->now_us?osTable->now_us():0;}
  * each access gets its line before it is made. Outside a scope an access costs one relaxed load more; with the trace off
  * for the boot (pagani-gpu-trace=0, or no ramoops log) the SMMU, GMU, A830Irq and SMC tables are bound as before. */
 const char *const traceNames[A830WinCount+1]={"GPU","RSCC","DBGC","CXM","GMU","GMUAO","GPUCC","GCC","SMMU","CMDDB","SMEM",
-    "ZAP","QFP","DRV2","AOSS","IPCC","TSNS","LLC0","LLC1","LLC2","LLC3","LLCO","LLCA","SCM"};
-static_assert(A830WinCount==23 && A830WinLlccAnd==22,"one line name per window, in Adreno830WindowId order");
+    "ZAP","QFP","DRV2","AOSS","IPCC","TSNS","SCM"};
+static_assert(A830WinCount==17 && A830WinTsensTm==16,"one line name per window, in Adreno830WindowId order");
 constexpr unsigned TraceScm=A830WinCount;
 /* Memory-like inputs of S0 (cmd-db and SMEM copied word by word, qfprom read once) and the ZAP region get no lines. */
 constexpr uint32_t TraceQuietWindows=1u<<A830WinCmdDb|1u<<A830WinSmem|1u<<A830WinQfprom|1u<<A830WinZap;
@@ -936,106 +994,6 @@ int powerWrite(void *,unsigned block,uint32_t offset,uint32_t value)
     return 0;
 }
 int powerDelay(void *,unsigned us) {os().delay_us(us);return 0;}
-/* LLCC (Sm8750LlccIo): channel 0 and broadcast OR only; the broadcast-AND window is never mapped or accessed. */
-unsigned llccWindow(unsigned block)
-{
-    return block==Sm8750LlccChannel0?A830WinLlcc0:block==Sm8750LlccBroadcastOr?A830WinLlccOr:A830WinLlccAnd;
-}
-template <bool trace=true>
-int llccRead(void *,unsigned block,uint32_t offset,uint32_t *value)
-{
-    const unsigned id=llccWindow(block);
-    if((block!=Sm8750LlccBroadcastOr && (!trace || block!=Sm8750LlccChannel0)) ||
-       !mapped(id) || uint64_t(offset)+4>g830.win[id].bytes)return 1;
-    *value=trace?rd(id,offset,A830S6StepLlcc):adreno830_read32(&g830.win[id],offset);
-    return 0;
-}
-template <bool trace=true>
-int llccWrite(void *,unsigned block,uint32_t offset,uint32_t value)
-{
-    const unsigned id=llccWindow(block);
-    if(block!=Sm8750LlccBroadcastOr || !mapped(id) || uint64_t(offset)+4>g830.win[id].bytes)return 1;
-    if(trace)wr(id,offset,value,A830S6StepLlcc);
-    else adreno830_write32(&g830.win[id],offset,value);
-    return 0;
-}
-int llccDelay(void *,unsigned us) {os().delay_us(us);return 0;}
-
-/* Serialize CPUSS WRS read-modify-write with GPU enable/rollback/release on the shared WRS word. */
-struct LlccLock {
-    void *const mutex=__atomic_load_n(&g830.llcc_mutex,__ATOMIC_ACQUIRE);
-    LlccLock() {if(mutex)os().mutex_lock(mutex);}
-    ~LlccLock() {if(mutex)os().mutex_unlock(mutex);}
-    LlccLock(const LlccLock &)=delete;
-    LlccLock &operator=(const LlccLock &)=delete;
-};
-
-/* Synchronous boot evidence goes straight to the console, ahead of the SCID 1 access and stores. */
-const Sm8750LlccIo cpussIo={nullptr,llccRead<false>,llccWrite<false>,llccDelay,nullptr};
-void startCpussLlcc()
-{
-    if(!mapped(A830WinLlccOr) || g830.win[A830WinLlccOr].phys!=Sm8750LlccBroadcastOrPhys)return;
-    void *mutex=os().mutex_alloc?os().mutex_alloc():nullptr;
-#ifdef ADRENO830_HOST_TEST
-    Sm8750LlccEnableCpuss(&cpussIo,&g830.llcc_cpuss,nullptr);
-#else
-    Sm8750LlccEnableCpuss(&cpussIo,&g830.llcc_cpuss,IOLog);
-#endif
-    __atomic_store_n(&g830.llcc_mutex,mutex,__ATOMIC_RELEASE);
-}
-
-void llccLogSnapshot(const char *phase,const Sm8750Llcc &llcc,const Sm8750LlccSnapshot &snapshot)
-{
-#ifndef ADRENO830_HOST_TEST
-    const auto &wrs=snapshot.shared[Sm8750LlccSharedWrs];
-    const auto &cache=snapshot.shared[Sm8750LlccSharedWrsCacheable];
-    const auto &alloc=snapshot.shared[Sm8750LlccSharedAlloc3];
-    IOLog("A830 LLCC %s HW_INFO=%08x banks=%u ALLOC3=%08x/%08x[%u] WRS_EN=%08x/%08x[%u] WRS_CACHEABLE_EN=%08x/%08x[%u] changed=%08x (OR/AND[valid])\n",
-          phase,llcc.version,llcc.banks,alloc.any,alloc.all,alloc.valid,wrs.any,wrs.all,wrs.valid,cache.any,cache.all,cache.valid,llcc.changed);
-    IOLog("A830 LLCC %s ALGO STALE_EN=%08x STALE_CAP_EN=%08x MRU0=%08x MRU1=%08x ALLOC0=%08x ALLOC1=%08x ALLOC2=%08x (OR)\n",
-          phase,snapshot.shared[Sm8750LlccSharedStaleEn].any,snapshot.shared[Sm8750LlccSharedStaleCapEn].any,
-          snapshot.shared[Sm8750LlccSharedMru0].any,snapshot.shared[Sm8750LlccSharedMru1].any,
-          snapshot.shared[Sm8750LlccSharedAlloc0].any,snapshot.shared[Sm8750LlccSharedAlloc1].any,
-          snapshot.shared[Sm8750LlccSharedAlloc2].any);
-    for(unsigned i=0;i<2;i++) {
-        const auto &a=snapshot.attr[i];
-        const auto &trp=snapshot.trp[i];
-        IOLog("A830 LLCC %s SCID=%u TRP=%08x/%08x[%u] ATTR0=%08x/%08x[%u] ATTR1=%08x/%08x[%u] ATTR2=%08x/%08x[%u] ATTR3=%08x/%08x[%u]\n",
-              phase,i?11u:9u,trp.any,trp.all,trp.valid,a[0].any,a[0].all,a[0].valid,a[1].any,a[1].all,a[1].valid,
-              a[2].any,a[2].all,a[2].valid,a[3].any,a[3].all,a[3].valid);
-    }
-#else
-    (void)phase;(void)llcc;(void)snapshot;
-#endif
-}
-
-void llccLogSurvey(void *,const Sm8750Llcc *llcc) {llccLogSnapshot("pre",*llcc,llcc->pre);}
-
-void llccLogResult(const char *phase,Sm8750LlccStatus status,const Sm8750Llcc &llcc)
-{
-#ifndef ADRENO830_HOST_TEST
-    IOLog("A830 LLCC %s result=%u HW_INFO=%08x banks=%u active=%03x owned=%03x unknown=%03x changed=%03x rollback_count=%u rollback_mask=%03x SCID9=%u SCID11=%u\n",
-          phase,unsigned(status),llcc.version,llcc.banks,llcc.active,llcc.owned,llcc.unknown,llcc.changed,
-          llcc.rollback_count,llcc.rollback_slices,unsigned(llcc.rollback_status[0]),unsigned(llcc.rollback_status[1]));
-    const Sm8750LlccTrace *traces[]={&llcc.trace,&llcc.rollback};
-    for(const auto *t:traces)
-        if(t->status!=Sm8750LlccOk)
-            IOLog("A830 LLCC failure status=%u step=%u SCID=%u view=%u offset=%05x seen=%08x expected=%08x\n",
-                  unsigned(t->status),t->step,t->slice,t->block,t->offset,t->value,t->expect);
-#else
-    (void)phase;(void)status;(void)llcc;
-#endif
-}
-
-IOReturn llccRelease(void *)
-{
-    if(!g830.board->knobs.llcc || !g830.llcc.owned)return kIOReturnSuccess;
-    LlccLock lock;
-    g830.llcc_scid=0;
-    const auto status=Sm8750LlccDisableGpu(&g830.llcc_io,&g830.llcc);
-    llccLogResult("release",status,g830.llcc);
-    return status==Sm8750LlccOk?kIOReturnSuccess:kIOReturnIOError;
-}
 uint32_t tsensRead(void *,uint32_t offset) {return mapped(A830WinTsensTm) && offset+4<=g830.win[A830WinTsensTm].bytes?rd(A830WinTsensTm,offset):0;}
 /* SCM (Sm8750ScmOps) from the kernel services. */
 uint64_t scmNow(void *) {return nowUs();}
@@ -1050,6 +1008,35 @@ void scmUnlock(void *) {os().mutex_unlock(g830.scm_mutex);}
 #endif
 void scmWait(void *,const void *event,uint32_t timeout_us) {os().wait(event,timeout_us);}
 void scmWake(void *,const void *event) {os().wake(event);}
+/* Sm8750ScmOps.alive: the holder's liveness beat on the kernel-wide secure-call lock (PianoScmLock.h): every
+ * INTERRUPTED resume and every WAITQ slice of our yielding calls, so a long call keeps the lock past 30 s. */
+void scmAlive(void *) {adreno830_board_scm_beat();}
+#ifndef ADRENO830_HOST_TEST
+/* Print a newline-separated SCM report one console line at a time (each keeps the "Adreno830: " prefix). Separate so
+ * scmLog's frame stays under this kext's 384-byte whole-frame limit. */
+static void __attribute__((noinline)) scmLogPrint(char *text) {
+    char *line=text;
+    for(char *p=text;;++p) {
+        if(*p!='\n' && *p!='\0')continue;
+        const char end=*p;
+        *p='\0';
+        if(*line)IOLog("Adreno830: %s\n",line);
+        if(!end)break;
+        line=p+1;
+    }
+}
+#endif
+/* Sm8750ScmOps.log: the shared layer's diagnostics (INTERRUPTED stall, WAITQ_SLEEP with an unknown context); called with the SCM
+ * lock held, never sleeps. PianoCdsp's log carries the full GIC/DAIF line; here the fields are the layer's. */
+void scmLog(void *,const char *event,const Sm8750SmcResult *r) {
+#ifdef ADRENO830_HOST_TEST
+    (void)event;(void)r;
+#else
+    char text[320];  // worst-case two-line report (306 bytes); this kext enforces a 384-byte whole-frame limit
+    Sm8750ScmFormatEvent(text,sizeof text,event,r);
+    scmLogPrint(text);
+#endif
+}
 /* GPU registers by dword (NativeAdrenoRingIo, A830CpIo, NativeAdrenoTimeIo). */
 int dwordWrite(void *,uint32_t reg,uint32_t value) {return writeDword(reg,value)?0:1;}
 int dwordRead(void *,uint32_t reg,uint32_t *value) {return readDword(reg,value)?0:1;}
@@ -1062,6 +1049,15 @@ int ahbFenceStatus(void *,int clear,uint32_t *status)
 }
 void ringDelay(void *,uint32_t us) {os().delay_us(us);}
 uint64_t clockNow(void *) {return nowUs();}
+bool ringGxCollapsed(void *)
+{
+    if(!g830.powerBound() || !g830.power_state.ifpcActive() || !g830.power_state.accessBegin(false))return false;
+    uint32_t clocks=0;
+    const bool read=readDword(A8XX_GMUCX_GFX_PWR_CLK_STATUS,&clocks);
+    g830.power_state.accessEnd(false);
+    return read && clocks!=UINT32_MAX &&
+        (clocks&A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF)==A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF;
+}
 int clockIdle(void *) {os().sleep_us(100);return 0;}
 void cpSleep(void *,uint32_t us) {os().sleep_us(us);}
 void cpDelay(void *,uint32_t us) {os().delay_us(us);}
@@ -1092,6 +1088,16 @@ uint64_t hfiNow(void *) {return nowUs();}
 void hfiLock(void *) {os().mutex_lock(g830.hfi_mutex);}
 void hfiUnlock(void *) {os().mutex_unlock(g830.hfi_mutex);}
 bool hfiFaulted(void *) {return g830.gmu.fatalSeen();}
+bool hfiMsgSeq(void *,uint32_t *seq) {return g830.gmu.hfiSeq(seq);}
+bool hfiMsgWait(void *,uint32_t seen,uint64_t deadline_us) {return g830.gmu.hfiWait(seen,deadline_us);}
+void hfiMsgSilent(void *)
+{
+    if(!g830.gmu.hfiSilent())return;
+#ifndef ADRENO830_HOST_TEST
+    IOLog("PianoA830: GMU IRQ 336 silent: polling\n");
+#endif
+    adreno830_status_publish();
+}
 /* GMU services (A830GmuOs) and interrupt plumbing (A830GmuIrqOps). */
 uint64_t gmuNow(void *) {return nowUs();}
 void gmuSleep(void *,uint32_t us) {os().sleep_us(us);}
@@ -1108,6 +1114,7 @@ IOReturn spiAttach(uint32_t intid,bool edge,void (*handler)(void *),void *contex
 }
 IOReturn spiDisable(uint32_t intid) {return os().spi_disable?os().spi_disable(intid):kIOReturnUnsupported;}
 IOReturn spiEnable(uint32_t intid) {return os().spi_enable?os().spi_enable(intid):kIOReturnUnsupported;}
+IOReturn smmuSpiSetEnabled(uint32_t intid,bool enable) {return enable?spiEnable(intid):spiDisable(intid);}
 /* GMU hooks: the HFI queues, the HFI mutex, the debug queue, global faults, the temporary GX vote of the force-off. */
 int hookResetQueues(void *) {return g830.hfi.resetQueues()==kIOReturnSuccess?0:1;}
 int hookDrainDebug(void *) {return g830.hfi.drainDebug()==kIOReturnSuccess?0:1;}
@@ -1115,36 +1122,9 @@ void hookGmuFault(void *,uint16_t reason,uint32_t info,uint32_t ao);
 /* SMMU platform (A830SmmuPlatform). */
 uint64_t smmuNow(void *) {return nowUs();}
 void smmuDelay(void *,uint32_t us) {os().delay_us(us);}
+uintptr_t smmuLocalIrqDisable(void *) {return gmuIrqDisable(nullptr);}
+void smmuLocalIrqRestore(void *,uintptr_t state) {gmuIrqRestore(nullptr,state);}
 void smmuFaultNotify(void *) {if(g830.smmu_fault_call && os().call_enter)os().call_enter(g830.smmu_fault_call);}
-#ifndef ADRENO830_HOST_TEST
-struct SmmuPollLock {
-    SmmuPollLock() {if(g830.smmu_poll_mutex)os().mutex_lock(g830.smmu_poll_mutex);}
-    ~SmmuPollLock() {if(g830.smmu_poll_mutex)os().mutex_unlock(g830.smmu_poll_mutex);}
-};
-void smmuSchedulePoll(void *,uint32_t delayUs)
-{
-    a830CallEnterDelayed(g830.smmu_poll_call,a830DeadlineAfterNs(uint64_t(delayUs)*1000));
-}
-bool smmuCancelPoll(void *) {return a830CallCancel(g830.smmu_poll_call);}
-void smmuRingPublished(void *,uint32_t priorCompleted,bool fenced)
-{
-    if(!g830.powerBound() || g830.recovery.shutdownRequested() || !g830.smmu.gpuNeedsPoll())return;
-    SmmuPollLock lock;
-    g830.smmu.kickGpuPoll(priorCompleted,fenced);
-}
-void smmuPollWork(void *,void *)
-{
-    SmmuPollLock lock;
-    const bool accessible=!g830.recovery.shutdownRequested() && g830.power_state.accessBegin(false);
-    g830.smmu.runGpuPoll(accessible);
-    if(accessible)g830.power_state.accessEnd(false);
-    // Recovery may have reopened while this call was dropping its pending poll.
-    else if(!g830.recovery.shutdownRequested() && g830.power_state.phase()==A830PowerActive) {
-        const uint32_t completed=g830.fence.completed();
-        if(completed!=g830.ring.lastSubmitted())g830.smmu.kickGpuPoll(completed,true);
-    }
-}
-#endif
 int smmuAperture(void *,uint32_t bank,int64_t *x0)
 {
     Sm8750SmcResult result={};
@@ -1152,12 +1132,14 @@ int smmuAperture(void *,uint32_t bank,int64_t *x0)
     if(x0)*x0=result.x0;
     return status==Sm8750ScmOk?0:int(status);
 }
-/* The jobs in flight at a context fault, for its top half (M14 P0): the memptrs fence and the ring's last fence, two acquire loads
- * (0 and 0 before S4/S8 bound them: nothing in flight). */
-void smmuFences(void *,uint32_t *completed,uint32_t *issued)
+/* The jobs in flight at a context fault, for its top half (M14 P0): the ring the CP runs, its completed number and its last (0 and 0
+ * before S4 bound them: nothing in flight). */
+void smmuFences(void *,uint8_t *current,uint32_t *completed,uint32_t *issued)
 {
-    *completed=g830.fence.completed();
-    *issued=g830.ring.lastSubmitted();
+    *current=uint8_t(g830.rings.current());
+    const NativeAdrenoRing &ring=g830.rings[*current];
+    *completed=ring.completed();
+    *issued=ring.lastSubmitted();
 }
 /* The SMMU fault bottom half sends CB0 faults to the publish shell for attribution and containment. */
 #ifdef ADRENO830_MACOS
@@ -1167,7 +1149,7 @@ void smmuFences(void *,uint32_t *completed,uint32_t *issued)
  * command words (native_adreno_note_fault_detail). */
 /* The descriptor heap as the hardware holds it: SP_PS_TEXMEMOBJ_BASE, the reg64 at a6xx.xml's
  * A8XX offset 0xa9e4 (type "address", align 64) — the qword the engine writes before every draw
- * that samples its input attachments (tooling/metal/direct-a830/gfx/DirectGraphicsPipeline.cpp
+ * that samples its input attachments (DirectMetal/direct-a830/gfx/DirectGraphicsPipeline.cpp
  * emits the CP_LOAD_STATE6_FRAG qword and this register as the current chunk's descriptor-heap
  * iova). Split into its two dwords as A830Regs.h names this space's reg64s
  * (A8XX_SP_HLSQ_GC_GMEM_RANGE_MIN/_HI is the precedent). */
@@ -1204,7 +1186,7 @@ __attribute__((noinline)) void noteFaultDetail(const A830SmmuFault &fault,uint32
 {
     NativeAdrenoFaultDetail d{};
     d.far=fault.far;d.index=index;d.lines=A830SmmuFaultLines;
-    d.completed=g830.fence.completed();d.issued=g830.ring.lastSubmitted();
+    smmuFences(nullptr,&d.ring,&d.completed,&d.issued);
     d.mid=uint8_t(fault.fsynr1&0xff);
     A830PowerState *power=adreno830_power_state();
     uint64_t heap=0;bool heapKnown=false;
@@ -1235,6 +1217,13 @@ __attribute__((noinline)) void noteFaultDetail(const A830SmmuFault &fault,uint32
 void smmuFaultSink(void *,const A830SmmuFault &fault)
 {
     const bool gpu=fault.cb==g830.board->cb_gpu;
+    if(fault.firstWatchdogFault) {
+#ifdef ADRENO830_MACOS
+        boot_progress_gpu_event(gpu?"smmu CB0 fault serviced by watchdog":"smmu CB2 fault serviced by watchdog");
+#else
+        boot_progress_trace(gpu?"gpu smmu CB0 fault serviced by watchdog":"gpu smmu CB2 fault serviced by watchdog");
+#endif
+    }
     if(gpu && fault.terminated) {
         A830SmmuFault reported=fault;
 #ifdef ADRENO830_MACOS
@@ -1274,14 +1263,7 @@ uint32_t smmuRead(uint32_t offset)
     if(g830.smmu_io.read32)g830.smmu_io.read32(g830.smmu_io.cookie,offset,&v);
     return v;
 }
-void smmuWrite(uint32_t offset,uint32_t value) {if(g830.smmu_io.write32)g830.smmu_io.write32(g830.smmu_io.cookie,offset,value);}
 /* A context bank's 64-bit FAR, low word first (one deterministic order for the trace). */
-uint64_t smmuFar(uint64_t bank)
-{
-    const uint64_t low=smmuRead(uint32_t(bank+A830_SMMU_CB_FAR));
-    return low|uint64_t(smmuRead(uint32_t(bank+A830_SMMU_CB_FAR_HI)))<<32;
-}
-/* A830CpSmmu: the LPAC gate of S6 reads the LPAC slot's S2CR (functional bits only), and the sticky record. */
 IOReturn cpLpacRoute(void *,uint32_t *readback)
 {
     const A830SmmuStream lpac=g830.smmu.lpacStream();
@@ -1289,7 +1271,6 @@ IOReturn cpLpacRoute(void *,uint32_t *readback)
     if(readback)*readback=s2cr;
     return (s2cr&0x030303FFu)==(0x300u|lpac.cb)?kIOReturnSuccess:kIOReturnNotReady;
 }
-void cpRecordSticky(void *) {g830.smmu.poll();}
 /* A830PowerIo: the four windows the power state machine and the recovery touch. */
 unsigned powerWindow(uint8_t window)
 {
@@ -1348,6 +1329,11 @@ void envWake(void *)
 #endif
     os().wake(&g830.power_event);
 }
+void envWaitEvent(void *,const void *event,bool (*ready)(void *),void *argument,uint64_t deadline_ns)
+{
+    os().wait_until(event,ready,argument,deadline_ns/1000);
+}
+void envWakeEvent(void *,const void *event) {os().wake(event);}
 IOReturn envStartThread(void *,void (*body)(void *),void *argument)
 {
     return os().thread_start?os().thread_start(body,argument):kIOReturnUnsupported;
@@ -1385,11 +1371,6 @@ __attribute__((noinline)) IOReturn validateBoard(const Adreno830Board *board,Adr
         if((window.phys || window.bytes) && !windowOk(window))
             return refuse(failure,uint16_t(A830S0StepOptionalWindow+i),A830ReasonArgument,window.phys,window.bytes);
     }
-    for(unsigned i=0;i<Adreno830LlccWindows;++i) {
-        const Adreno830Window &window=board->llcc[i];
-        if((window.phys || window.bytes) && !windowOk(window))
-            return refuse(failure,uint16_t(A830S0StepLlccWindow+i),A830ReasonArgument,window.phys,window.bytes);
-    }
     if(!board->chip_id)return refuse(failure,A830S0StepIdentity,A830ReasonArgument,0,board->chip_id);
     if(!board->soc_id)return refuse(failure,A830S0StepIdentity,A830ReasonArgument,1,board->soc_id);
     const uint32_t irqs[Adreno830BoardIrqCount]={board->irq_gpu,board->irq_cx_host,board->irq_hfi,board->irq_gmu,
@@ -1426,12 +1407,12 @@ __attribute__((noinline)) IOReturn validateBoard(const Adreno830Board *board,Adr
     const Adreno830Board::Adreno830Knobs &knobs=board->knobs;
     const uint32_t ddrTop=board->ddr_levels-1u;   /* highest DDR level of the bus table */
     const struct {Adreno830Knob knob;uint32_t value,limit;} knobLimits[]={
-        {Adreno830KnobStatus,knobs.status,3},{Adreno830KnobAsync,knobs.async,1},{Adreno830KnobRails,knobs.rails,1},
+        {Adreno830KnobStatus,knobs.status,3},{Adreno830KnobRails,knobs.rails,1},
         {Adreno830KnobDdrBoot,knobs.ddr_boot,ddrTop},{Adreno830KnobDdrFloor,knobs.ddr_floor,ddrTop},
-        {Adreno830KnobCoherent,knobs.coherent,2},{Adreno830KnobDcvs,knobs.dcvs,1},{Adreno830KnobLlcc,knobs.llcc,1},
+        {Adreno830KnobCoherent,knobs.coherent,2},{Adreno830KnobDcvs,knobs.dcvs,1},
         {Adreno830KnobSpeedbin,knobs.speedbin,1},{Adreno830KnobAcd,knobs.acd,1},{Adreno830KnobDiag,knobs.diag,1},
         {Adreno830KnobQmp,knobs.qmp,1},{Adreno830KnobCohtest,knobs.cohtest,1},
-        {Adreno830KnobSlumber,knobs.slumber,2},{Adreno830KnobIfpc,knobs.ifpc,1},{Adreno830KnobAhbTimeout,knobs.ahbto,1},
+        {Adreno830KnobSlumber,knobs.slumber,2},{Adreno830KnobAhbTimeout,knobs.ahbto,1},
         {Adreno830KnobHfi,knobs.hfi,3},   /* bit0: Linux dependency vote, bit1: START after OOB; nothing else exists */
         {Adreno830KnobProfile,knobs.profile,A830ProfileCount-1u},
         {Adreno830KnobTrace,knobs.trace,2},   /* 0 off, 1 runs counted, 2 a line per access (A830Trace.h) */
@@ -1442,10 +1423,6 @@ __attribute__((noinline)) IOReturn validateBoard(const Adreno830Board *board,Adr
         {Adreno830KnobStop,knobs.stop==Adreno830StopNever?0:knobs.stop,A830SDcvs}};
     for(const auto &limit:knobLimits)
         if(limit.value>limit.limit)return refuse(failure,A830S0StepKnobs,A830ReasonArgument,limit.knob,limit.value,limit.limit);
-    /* pagani-gpu-hwsched is reserved until the GMU hardware scheduler exists: RB is the only submission mode built, so any
-     * other value is refused with its own reason instead of being ignored (kernel-sequences section 14 row 1). */
-    if(knobs.hwsched)
-        return refuse(failure,A830S0StepKnobs,A830ReasonUnsupported,Adreno830KnobHwsched,knobs.hwsched,0,kIOReturnUnsupported);
     /* The floor is what the host keeps of its boot DDR vote after the first GX_BW_PERF_VOTE answer (ARCHITECTURE 4.3.3):
      * never more than the boot level. */
     if(knobs.ddr_floor>knobs.ddr_boot)
@@ -1453,8 +1430,10 @@ __attribute__((noinline)) IOReturn validateBoard(const Adreno830Board *board,Adr
     /* pagani-gpu-perf indexes the level table: 1..Adreno830LevelMax (0 is off); S0 narrows it to the selected table. */
     if(knobs.perf<1 || knobs.perf>Adreno830LevelMax)
         return refuse(failure,A830S0StepKnobs,A830ReasonArgument,Adreno830KnobPerf,knobs.perf,Adreno830LevelMax);
-    if(knobs.va!=2 && knobs.va!=4 && knobs.va!=16 && knobs.va!=64 && knobs.va!=256 && knobs.va!=512)   /* UniXNU-piano: 64 (GPU-SLOTS), 256 (gpu/slots2), 512 (gpu/va512) */
+#ifndef ADRENO830_MACOS
+    if(knobs.va!=2 && knobs.va!=4 && knobs.va!=16)
         return refuse(failure,A830S0StepKnobs,A830ReasonArgument,Adreno830KnobVa,knobs.va,4);
+#endif
     if(knobs.dcvs_min_mhz>knobs.dcvs_max_mhz)
         return refuse(failure,A830S0StepKnobs,A830ReasonArgument,Adreno830KnobDcvsMin,knobs.dcvs_min_mhz,knobs.dcvs_max_mhz);
     if(!knobs.actlr)return refuse(failure,A830S0StepKnobs,A830ReasonArgument,Adreno830KnobActlr,knobs.actlr,1);
@@ -1591,13 +1570,17 @@ IOReturn stageInputs(Adreno830Device *d,Adreno830Failure *f)
 
 /* ===== S1: power ===================================================================================================== */
 void bindGmuServices(Adreno830Device *d);
-void recordTcs(const Sm8750RpmhResult &result)
+void logTcsTimeout(const Sm8750RpmhResult &result)
 {
     /* A poll that ran out (Sm8750RpmhStepPoll is where the timeout returns from): what CMD_STATUS
      * still said, once, now that it can no longer decide completion (GH6 a). */
     if(result.step == uint32_t(Sm8750RpmhStepPoll))
         qualLog("rpmh: tcs %u completion timeout: irq_status %#x, cmd_status %#x,%#x,%#x", result.tcs, result.irq_status,
                 result.command[0], result.command[1], result.command[2]);
+}
+void recordTcs(const Sm8750RpmhResult &result)
+{
+    logTcsTimeout(result);
     uint64_t &w=adreno830_status.aux[5];
     w=(w&(A830S1Power|A830S1Scm))|A830S1Tcs|
       A830StatusTcs(result.tcs>15?0xf:result.tcs,result.status,result.command[0],result.command[1],result.command[2]);
@@ -1632,16 +1615,9 @@ IOReturn mapPowerWindows(Adreno830Device *d,Adreno830Failure *f)
         const IOReturn r=mapWindow(w.id,*w.window,f,uint16_t(A830S1StepMap+w.id));
         if(r!=kIOReturnSuccess)return r;
     }
-    /* Optional windows of later stages: absent or unmappable ones leave their feature off (TSENS cap, LLCC). */
+    /* Optional windows of later stages: absent or unmappable ones leave their feature off (TSENS cap). */
     Adreno830Failure ignored={};
     if(b->tsens_tm.phys)mapWindow(A830WinTsensTm,b->tsens_tm,&ignored,0);
-    if(b->knobs.llcc) {
-        for(unsigned i=0;i<Adreno830LlccWindows;++i)
-            if(A830WinLlcc0+i!=A830WinLlccAnd && b->llcc[i].phys)mapWindow(A830WinLlcc0+i,b->llcc[i],&ignored,0);
-    } else {
-        const auto &window=b->llcc[A830WinLlccOr-A830WinLlcc0];
-        if(window.phys==Sm8750LlccBroadcastOrPhys)mapWindow(A830WinLlccOr,window,&ignored,0);
-    }
     return kIOReturnSuccess;
 }
 #ifdef ADRENO830_MACOS
@@ -1653,13 +1629,58 @@ struct HostVotes {
     HostVotes(const HostVotes &)=delete;
     HostVotes &operator=(const HostVotes &)=delete;
 };
-uint32_t gPcieDdrFloorKbps, gVideoDdrFloorKbps;  /* Protected by HostVotes and kept across HostInit. */
-static uint32_t sharedDdrFloorKbps()
+/* What everyone but the GPU and the CPUs needs of the DRAM (Sm8750BandwidthVotes.h). The CPU clusters' part is PianoThermal's. */
+enum DdrUser : unsigned {DdrDisplay,DdrStorage,DdrPcie,DdrVideo,DdrUsers};
+Sm8750BandwidthRate gDdrNeeds[DdrUsers];   /* Protected by HostVotes and kept across HostInit. */
+uint32_t gDisplayScanoutHz=UINT32_MAX;  /* No report yet: assume the inherited boot timing. Zero means fetch stopped. */
+static int syncDdrNeeds(Sm8750RpmhHost &host)
 {
-    const uint64_t kbps=uint64_t(gPcieDdrFloorKbps)+gVideoDdrFloorKbps;
-    return kbps>UINT32_MAX?UINT32_MAX:uint32_t(kbps);
+    if(!host.res)return Sm8750RpmhOk;
+    const Sm8750RpmhBandwidth display=adreno830_board_display_ddr(__atomic_load_n(&gDisplayScanoutHz,__ATOMIC_ACQUIRE));
+    gDdrNeeds[DdrDisplay]={display.avg_kbps,display.peak_kbps};
+    const Sm8750BandwidthRate clients[DdrUsers-1]={gDdrNeeds[DdrStorage],gDdrNeeds[DdrPcie],gDdrNeeds[DdrVideo]};
+    const Sm8750BandwidthRate sum=Sm8750BandwidthSum(clients);
+    host.display_ddr={gDdrNeeds[DdrDisplay].average,gDdrNeeds[DdrDisplay].peak};
+    host.clients_ddr={sum.average,sum.peak};
+    return (host.held&Sm8750RpmhHeldDdr)?Sm8750RpmhHostDdr(&host,host.ddr_want_kbps):Sm8750RpmhOk;
 }
 #endif
+/* What the first power-up after a CX power-off found (A830Suspend.h A830CxWakeReading): GPU_CC's kept words against the
+ * ones read after the last power-up, the power-up's own failure, and CX_MISC TCM_RET_CNTL. Only that first power-up
+ * records, so a recovery's later attempt does not overwrite the wake's reading before the wake's line is printed. */
+static_assert(unsigned(A830CxKeptWords)==unsigned(Sm8750GpuKeptWords),"A830CxWakeReading holds Sm8750GpuPowerReadKept's words");
+static_assert(sizeof A830CxWakeReading::gdscUp==Sm8750GpuGdscWords*sizeof(uint32_t),"A830CxWakeReading holds the GDSC's words");
+uint32_t gKeptAfterPowerUp[Sm8750GpuKeptWords],gGdscAfterPowerUp[Sm8750GpuGdscWords],gGdscAfterPowerOff[Sm8750GpuGdscWords];
+Sm8750GpuPowerDiag gDiagAfterPowerUp;
+/* The last Sm8750RpmhHostGx(on) of opGxSupply, for the reading of the power-up that follows it. */
+struct {uint8_t gfx,gmxc;int16_t rc;bool sent;} gGxLast;
+uint8_t aonOff(const Sm8750GpuPowerDiag &d)
+{
+    uint8_t bits=0;
+    for(unsigned i=0;i<Sm8750GpuDiagAon;++i)bits|=uint8_t((d.aon[i]>>31)<<i);
+    return bits;
+}
+A830CxClocks cxClocks(const Sm8750GpuPowerDiag &d)
+{
+    A830CxClocks c{};
+    c.aonOff=aonOff(d);
+    for(unsigned i=0;i<Sm8750GpuDiagAon;++i)c.aonEn|=uint8_t((d.aon[i]&1u)<<i);
+    c.ahbOff=uint8_t(d.gcc_ahb>>31);c.ahbEn=uint8_t(d.gcc_ahb&1u);
+    c.gpll0Vote=uint8_t(d.gcc_vote>>15&1u);c.gpll0DivVote=uint8_t(d.gcc_vote>>16&1u);c.gpll0Lock=uint8_t(d.gpll0_mode>>31);
+    c.valid=true;
+    return c;
+}
+/* The clocks as a wake finds them, before its gxSupply and power-up (only the first power-up after a power-off reads them). */
+A830CxClocks gClocksPre;
+bool gKeptValid,gCxWakeArmed;
+A830CxWakeReading gCxWake;
+void keepPowerUpWords()
+{
+    gKeptValid=Sm8750GpuPowerReadKept(&g830.power_io,gKeptAfterPowerUp)==Sm8750GpuPowerOk;
+    (void)Sm8750GpuPowerReadGdsc(&g830.power_io,gGdscAfterPowerUp);
+    (void)Sm8750GpuPowerReadDiag(&g830.power_io,&gDiagAfterPowerUp);
+}
+
 IOReturn stagePower(Adreno830Device *d,Adreno830Failure *f)
 {
     const Adreno830Board *b=d->board;
@@ -1676,18 +1697,9 @@ IOReturn stagePower(Adreno830Device *d,Adreno830Failure *f)
             d->qmp_msgram={reinterpret_cast<void *>(uintptr_t(A830WinAossMsgram)),rpmhRead,rpmhWrite,qmpDelay};
             d->qmp_ipcc={reinterpret_cast<void *>(uintptr_t(A830WinIpcc)),rpmhRead,rpmhWrite,qmpDelay};
             Sm8750AossQmpInit(&d->qmp,&d->qmp_msgram,uint32_t(b->aoss_msgram.bytes),&d->qmp_ipcc);
-            /* One message at a time on the channel PaganiAdsp and PaganiWifi share: their lock word, a 3 s wait, then this message anyway. */
-            bool qmpLocked=false;
-            for(unsigned waited=0;waited<3000 && !qmpLocked;++waited) {
-                uint32_t expected=0;
-                qmpLocked=__atomic_compare_exchange_n(&sm8750_aoss_qmp_owner,&expected,uint32_t(Sm8750RpmhLockOwnerGpu),false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED);
-                if(!qmpLocked)qmpDelay(nullptr,1000);
-            }
+            qmpTake();
             const int rc=Sm8750AossQmpSendAcdState(&d->qmp,b->knobs.acd?1:0);
-            if(qmpLocked) {
-                uint32_t expected=uint32_t(Sm8750RpmhLockOwnerGpu);
-                __atomic_compare_exchange_n(&sm8750_aoss_qmp_owner,&expected,0u,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED);
-            }
+            qmpGive();
             s.qmp=uint8_t(Sm8750AossQmpStatusCode(rc));
             d->acd_ready=b->knobs.acd && rc==Sm8750AossQmpOk;
         } else s.qmp=A830QmpRefused;
@@ -1701,20 +1713,29 @@ IOReturn stagePower(Adreno830Device *d,Adreno830Failure *f)
     if(!mutex)return refuse(f,A830S1StepRails,A830ReasonNoMemory,0,0,0,kIOReturnNoMemory);
     __atomic_store_n(&d->host_mutex,mutex,__ATOMIC_RELEASE);
 #endif
-    startCpussLlcc();
     {
 #ifdef ADRENO830_MACOS
         HostVotes votes(d);
 #endif
         d->drv2_io={reinterpret_cast<void *>(uintptr_t(A830WinRscDrv2)),rpmhRead,rpmhWrite,rpmhDelay};
         Sm8750RpmhHostInit(&d->host,&d->drv2_io,&d->rpmh);
+        Sm8750RpmhHostInit(&d->gx_host,&d->drv2_io,&d->rpmh);
 #ifdef ADRENO830_MACOS
-        d->host.ddr_floor_kbps=sharedDdrFloorKbps();
+        (void)syncDdrNeeds(d->host);
 #endif
         const int rc=Sm8750RpmhHostRails(&d->host,int(b->knobs.rails));
         recordTcs(d->host.last);
         if(rc!=Sm8750RpmhOk)
             return refuse(f,A830S1StepRails,A830ReasonRpmh,d->host.last.step,uint64_t(int64_t(rc)),d->host.last.tcs,
+                          rc==Sm8750RpmhTimeout?kIOReturnTimeout:kIOReturnIOError);
+    }
+    /* The CX GDSC's other supplies, gfx.lvl and gmxc.lvl at their enable levels, before its first power-up as before every later
+     * one (A830PowerOps::gxSupply); S5 takes them back once the GMU votes its own. */
+    {
+        const int rc=Sm8750RpmhHostGx(&d->gx_host,1);
+        recordTcs(d->gx_host.last);
+        if(rc!=Sm8750RpmhOk)
+            return refuse(f,A830S1StepRails,A830ReasonRpmh,d->gx_host.last.step,uint64_t(int64_t(rc)),d->gx_host.last.tcs,
                           rc==Sm8750RpmhTimeout?kIOReturnTimeout:kIOReturnIOError);
     }
     /* GCC/GPU_CC power-up (4.2.1). */
@@ -1742,6 +1763,7 @@ IOReturn stagePower(Adreno830Device *d,Adreno830Failure *f)
     /* CM3_SYSRESET: recorded only (expected 1; B1 writes it anyway, 4.2.1 step 10). */
     adreno830_status_step(A830S1StepCm3);
     recordPower(true,dwordOr(A8XX_GMUCX_CM3_SYSRESET,0));
+    keepPowerUpWords();
     return kIOReturnSuccess;
 }
 
@@ -1753,7 +1775,7 @@ IOReturn stageSecureCx(Adreno830Device *d,Adreno830Failure *f)
     if(!d->scm_mutex)d->scm_mutex=os().mutex_alloc?os().mutex_alloc():nullptr;
     /* Every SMC of the boot (this stage, the ZAP of S7, the SMMU aperture) goes through this table; the trace wraps it. */
     d->scm_ops={nullptr,traceAllowed && os().smc?scmTraceSmc:os().smc,scmNow,scmSleep,d->scm_mutex?scmLock:nullptr,
-                d->scm_mutex?scmUnlock:nullptr,scmWait,scmWake};
+                d->scm_mutex?scmUnlock:nullptr,scmWait,scmWake,scmLog,scmAlive};
     Sm8750ScmInit(&d->scm,&d->scm_ops);
     /* The TZ wait-queue interrupt before the first SMC (4.12.2, optional: without it GET_WQ_CTX is polled every 1 ms). */
     adreno830_status_step(A830S2StepWaitq);
@@ -1833,15 +1855,11 @@ IOReturn stageSmmu(Adreno830Device *d,Adreno830Failure *f)
     if(!d->smmu_fault_call && os().call_allocate)d->smmu_fault_call=os().call_allocate(smmuFaultWork,nullptr);
     A830SmmuConfig config={};
     config.io=&d->smmu_io;config.phys=b->smmu.phys;
-    config.platform={nullptr,smmuNow,smmuDelay,spiAttach,spiDisable,spiEnable,smmuFaultNotify,smmuAperture,smmuFences};
-#ifndef ADRENO830_HOST_TEST
-    if(!d->smmu_poll_call)d->smmu_poll_call=a830CallAllocate(smmuPollWork,nullptr);
-    if(d->smmu_poll_call) {
-        config.platform.schedule_gpu_poll=smmuSchedulePoll;
-        if(!d->smmu_poll_mutex && os().mutex_alloc)d->smmu_poll_mutex=os().mutex_alloc();
-        if(d->smmu_poll_mutex)config.platform.cancel_gpu_poll=smmuCancelPoll;
-    }
-#endif
+    const bool canControl=!b->prepare_smmu_irqs || b->prepare_smmu_irqs();
+    config.platform={nullptr,smmuNow,smmuDelay,spiAttach,canControl?(b->set_smmu_irq?b->set_smmu_irq:smmuSpiSetEnabled):nullptr,
+                     smmuFaultNotify,smmuAperture,smmuFences};
+    config.platform.irq_disable=smmuLocalIrqDisable;
+    config.platform.irq_restore=smmuLocalIrqRestore;
     config.actlr=b->knobs.actlr;config.cb_gpu=b->cb_gpu;config.cb_gmu=b->cb_gmu;
     config.slot_gpu=b->slot_gpu;config.slot_lpac=b->slot_lpac;config.slot_gmu=b->slot_gmu;
     config.sid_gpu=b->sid_gpu;config.sid_lpac=b->sid_lpac;config.sid_gmu=b->sid_gmu;
@@ -1867,7 +1885,7 @@ IOReturn stageSmmu(Adreno830Device *d,Adreno830Failure *f)
     adreno830_status_step(A830S3StepBankReset+A830S3Cb0);
     if((r=d->smmu.resetBank(b->cb_gpu))!=kIOReturnSuccess)return smmuFailure(f,r);
     adreno830_status_step(A830S3StepIrqs);
-    d->smmu.attachIrqs();   /* 710/712, optional: failures are in irq_off and the banks are polled (annibale: never attached) */
+    d->smmu.attachIrqs();   /* CB0 and CB2 stay masked until their contexts are programmed. */
     d->smmu_claimed=true;
     const unsigned oas=survey.output_bits>40?40:survey.output_bits;
     /* The GMU context (CB2, slot 1, SID 5, ASID 3) with every region of the firmware's PREALLOC plan mapped: the GMU fetches
@@ -1888,17 +1906,18 @@ IOReturn stageSmmu(Adreno830Device *d,Adreno830Failure *f)
     NativeAdrenoGpuContextConfig gpu={};
     gpu.programmer=d->smmu.programmer();gpu.bank=b->cb_gpu;gpu.asid=unsigned(b->cb_gpu)+1u;
     gpu.slot=survey.slot_gpu;gpu.lpac_slot=survey.slot_lpac;gpu.sid=b->sid_gpu;gpu.lpac_sid=b->sid_lpac;gpu.output_bits=0;
-    gpu.aperture_gib=b->knobs.va;
 #ifdef ADRENO830_MACOS
-    gpu.paged=true;
+    gpu.paged=true;   /* the SMMU's whole input range */
+#else
+    gpu.aperture_gib=b->knobs.va;
 #endif
     if((r=d->gpu_context.bringUp(gpu,nullptr,&d->gpu_report))!=kIOReturnSuccess) {
         const uint16_t bank=d->gpu_report.step==NativeAdrenoGpuContext::Lpac?A830S3Lpac:A830S3Cb0;
         return contextFailure(f,d->gpu_report,bank,r,NativeAdrenoGpuContext::Program,NativeAdrenoGpuContext::Lpac);
     }
     /* The aperture the context built, in GiB, and its table pages (hex, as every trace value): pagani-gpu-va=16 falls back to 4 GiB
-     * without a 34-bit UBS or the 32 MiB of tables. In both profiles: only the design profile's CB0 TCR (T0SZ 30) shows it otherwise,
-     * the annibale profile writes T0SZ 25 for any aperture. */
+     * without a 34-bit UBS or the 32 MiB of tables; paged (macOS) it is the SMMU's input range, 2^48, and the tables so far. In both profiles: only
+     * the design profile's CB0 TCR (T0SZ 30) shows it otherwise, the annibale profile writes T0SZ 25 up to 39 bits. */
     traceNote("gpu aperture GiB, table pages",2,d->gpu_context.apertureBytes()>>30,d->gpu_report.table_pages);
     if((r=d->gpu_context.buffers(d->buffers))!=kIOReturnSuccess)
         return refuse(f,A830S3StepContext+A830S3Cb0,A830ReasonNoMemory,NativeAdrenoGpuContext::Ready,uint64_t(r),0,r);
@@ -1970,19 +1989,17 @@ IOReturn stageFirmware(Adreno830Device *d,Adreno830Failure *f)
        !=kIOReturnSuccess)
         return refuse(f,A830S4StepAqe,A830ReasonFirmware,aqeBuffer.iova,b->aqe_fw.length,aqeBuffer.bytes,r);
     s.aux[3]=sqe|uint64_t(aqe)<<32;
-    /* The ring and memptrs (cleared by the ring object), and a zero power-up list page (filled after the ZAP, 4.11 step 10). */
+    /* The rings with what a switch needs, and a zero power-up list page (filled after the ZAP, 4.11 step 10). */
     adreno830_status_step(A830S4StepBuffers);
     d->ring_io={nullptr,dwordWrite,dwordRead,dwordBarrier,nullptr,ahbFenceStatus,ringDelay};
-#ifndef ADRENO830_HOST_TEST
-    if(d->smmu_poll_call)d->ring_io.published=smmuRingPublished;
-#endif
+    d->ring_io.gxCollapsed=ringGxCollapsed;
+    d->ring_io.nowUs=clockNow;
     d->ring_cache={nullptr,nullptr,nullptr};
     d->clock={nullptr,clockNow,clockIdle};
-    const NativeAdrenoGpuBuffer &ring=d->buffers[GpuBufferRing],&memptrs=d->buffers[GpuBufferMemptrs],&pwrup=d->buffers[GpuBufferPwrup];
-    if(!d->ring.attached() &&
-       (r=d->ring.attach(&d->ring_io,&d->ring_cache,const_cast<void *>(ring.cpu),size_t(ring.bytes),ring.iova,
-                         const_cast<void *>(memptrs.cpu),size_t(memptrs.bytes),memptrs.iova))!=kIOReturnSuccess)
-        return refuse(f,A830S4StepBuffers,A830ReasonArgument,ring.iova,uint64_t(r),0,r);
+    const NativeAdrenoGpuBuffer &pwrup=d->buffers[GpuBufferPwrup];
+    if(!d->rings[A830Rings::Desktop].attached() &&
+       (r=d->rings.attach(d->ring_io,d->ring_cache,d->buffers,d->gpu_context.ttbr0()))!=kIOReturnSuccess)
+        return refuse(f,A830S4StepBuffers,A830ReasonArgument,GpuRingIova,uint64_t(r),0,r);
     memset(const_cast<void *>(pwrup.cpu),0,size_t(pwrup.bytes));
     __asm__ volatile("dsb sy" ::: "memory");
     return kIOReturnSuccess;
@@ -2040,16 +2057,31 @@ IOReturn hfiFailure(Adreno830Failure *f,IOReturn r)
     const A830HfiFailure &hf=g830.hfi.failure();
     return refuse(f,hf.step,hf.reason?hf.reason:A830ReasonHfiStatus,hf.hdr,hf.value,hf.expect,hf.ior?hf.ior:r);
 }
+/* The GMU's force-off votes the same two rails through its own voter (A830GmuGxVote, Linux a6xx_gmu.c's gx_genpd toggle), so gx_host
+ * must not go on believing in the votes it sent: 0 after a completed off, unknown after anything else (then the next is sent). */
+void gxVotedElsewhere(int status,int on) {g830.gx_host.gx_on=!status && !on?0u:uint32_t(Sm8750RpmhGxUnknown);}
+int gxVote(void *voter,int on)
+{
+    const int status=A830GmuGxVote(voter,on);
+    gxVotedElsewhere(status,on);
+    return status;
+}
+int gxVoteStrict(void *voter,int on)
+{
+    const int status=A830GmuGxVoteStrict(voter,on);
+    gxVotedElsewhere(status,on);
+    return status;
+}
 IOReturn bindGmu(Adreno830Device *d,Adreno830Failure *f)
 {
     if(d->gmu_bound)return kIOReturnSuccess;
     const Adreno830Board *b=d->board;
     if(!d->hfi_mutex)d->hfi_mutex=os().mutex_alloc?os().mutex_alloc():nullptr;
     if(!d->hfi_mutex)return refuse(f,A830S5StepBind,A830ReasonNoMemory,0,0,0,kIOReturnNoMemory);
-    d->hfi_io={nullptr,hfiRead,hfiWrite,hfiSleep,hfiNow,hfiLock,hfiUnlock,hfiFaulted};
+    d->hfi_io={nullptr,hfiRead,hfiWrite,hfiSleep,hfiNow,hfiLock,hfiUnlock,hfiFaulted,hfiMsgSeq,hfiMsgWait,hfiMsgSilent};
     d->hfi.setIo(d->hfi_io);
     d->gx_voter={};d->gx_voter.drv2=&d->drv2_io;d->gx_voter.res=&d->rpmh;
-    d->gmu_hooks={nullptr,hookResetQueues,hfiLock,hfiUnlock,hookDrainDebug,hookGmuFault,A830GmuGxVote,&d->gx_voter};
+    d->gmu_hooks={nullptr,hookResetQueues,hfiLock,hfiUnlock,hookDrainDebug,hookGmuFault,gxVote,&d->gx_voter};
     A830GmuConfig config={};
     A830GmuDefaultConfig(&config);
     config.diag=b->knobs.diag;config.hfi_irq=b->irq_hfi;config.gmu_irq=b->irq_gmu;
@@ -2070,15 +2102,18 @@ IOReturn hfiInit(Adreno830Device *d,A830HfiLayout layout,Adreno830Failure *f)
 /* One GMU start after the firmware DDR blocks are in place: B1-B8, the HFI start messages (M9 = level/bus), the host DDR
  * floor once per boot, OOB_GPU and the GX power confirmation, the GMU-side counters. *fatal (when not null) says a retry
  * cannot help: a host resource request (reason 22) or the GX confirmation (no GX register may be touched, 4.7.8). */
-IOReturn gmuStartOnce(Adreno830Device *d,uint8_t level,uint8_t bus,bool ifpc,Adreno830Failure *f,bool *fatal)
+IOReturn gmuStartOnce(Adreno830Device *d,uint8_t level,uint8_t bus,bool ifpc,Adreno830Failure *f,bool *fatal,
+                      uint16_t *ifpcFailure=nullptr)
 {
     const Adreno830Board *b=d->board;
     if(fatal)*fatal=false;
+    d->gmu.setIdleLevel(ifpc?A830_GMU_RPMH_POWER_STATE_IFPC:A830_GMU_RPMH_POWER_STATE_ACTIVE);
+    d->gmu.setFenceRange(ifpc || adreno830_annibale()?A830_AHB_FENCE_RANGE_LINUX:A830_AHB_FENCE_RANGE_KGSL);
     uint32_t init=0;
     IOReturn r=d->gmu.coldBoot(&init);
     if(r!=kIOReturnSuccess)return gmuFailure(f,r);
-    /* 336/337 after B8 (4.12.2, optional: a failure is in irq_off and the fatal bits are polled). In the annibale profile
-     * A830Gmu attaches neither and polls both (section 14 row 18). */
+    /* 336/337 after B8 (4.12.2, optional: a failure is in irq_off and the fatal bits and HFI answers are polled), in both
+     * profiles (W-025: 336 wakes the HFI answer waits). */
     if(!d->gmu.interruptsWired() && !d->gmu.interruptsOff()) {
         adreno830_status_step(A830S5StepIrqs);
         d->gmu.attachInterrupts(d->gmu_irq_ops);
@@ -2086,7 +2121,8 @@ IOReturn gmuStartOnce(Adreno830Device *d,uint8_t level,uint8_t bus,bool ifpc,Adr
     A830HfiStartOptions options={};
     options.flags=A830HfiStartDefault|((b->knobs.hfi&2u)?A830HfiStartDeferStart:0u)|(ifpc?A830HfiStartIfpc:0u)|
                   (d->acd_ready && d->votes.acd_levels?A830HfiStartAcd:0u);
-    options.level=level;options.bus=bus;options.ifpc_hysteresis=0x1680;options.hfi_version=d->gmu.report().hfi;
+    options.level=level;options.bus=bus;options.ifpc_hysteresis=A830_HFI_IFPC_HYSTERESIS;options.hfi_version=d->gmu.report().hfi;
+    options.ifpc_failure=ifpcFailure;
     adreno830_status_step(A830S5StepM1);
     if((r=d->hfi.start(d->votes,options))!=kIOReturnSuccess) {
         if(fatal)*fatal=d->hfi.failure().reason==A830ReasonGmuHostResource;
@@ -2130,23 +2166,73 @@ IOReturn gmuStartOnce(Adreno830Device *d,uint8_t level,uint8_t bus,bool ifpc,Adr
     }
     return kIOReturnSuccess;
 }
+/* The safety net of IFPC (W-065), one per boot, latched in ifpc_fallbacks (machdep.piano_gpu_ifpc ifpc_fallbacks), one
+ * console line: every later start (P1 wake, recovery) runs at the ACTIVE idle level, as before IFPC. It is not a mode: nothing
+ * selects it, only a GMU that refused or did not answer IFPC does.
+ *  - M5 refused or not ACKed in its HFI timeout (ifpcFailure). M5 can also report unrelated transport errors, which keep the
+ *    normal failure path. The queues are rebuilt for the retry only after the CM3 reset is proven: the firmware may have
+ *    applied IFPC and dropped or delayed the ACK, and a running CM3 reads and writes the queue memory the rebuild replaces (a
+ *    DMA hazard), so a reset that cannot be proven stops the start (fatal) instead.
+ *  - A doorbell the GMU did not answer: with IFPC negotiated a fenced WPTR write was still dropped after both 1 ms budgets
+ *    (NativeAdrenoRing poisoned the ring; this start is the recovery's). GX not coming back on a doorbell drops every later
+ *    submission the same way (a recovery loop), so this restart and the rest of the boot go without IFPC. */
+IOReturn gmuStart(Adreno830Device *d,uint8_t level,uint8_t bus,bool ifpc,Adreno830Failure *f,bool *fatal)
+{
+    ifpc=ifpc && !__atomic_load_n(&d->ifpc_fallbacks,__ATOMIC_ACQUIRE);
+    const uint32_t dropped=droppedWptrs();
+    if(ifpc && d->ifpcNegotiated() && dropped) {
+        __atomic_add_fetch(&d->ifpc_fallbacks,1u,__ATOMIC_RELEASE);
+#ifndef ADRENO830_HOST_TEST
+        IOLog("PianoA830: IFPC exit failed on a doorbell (%u dropped WPTR writes), restarting with IFPC disabled\n",unsigned(dropped));
+#endif
+        ifpc=false;
+    }
+    uint16_t ifpcFailure=0;
+    IOReturn r=gmuStartOnce(d,level,bus,ifpc,f,fatal,&ifpcFailure);
+    if(ifpcFailure) {
+        d->hfi.stop();
+        uint32_t reset=0;
+        if(d->gmu.forceOff()!=kIOReturnSuccess ||
+           !readDword(A8XX_GMUCX_CM3_SYSRESET,&reset) || reset!=A830_GMU_CM3_SYSRESET_ASSERT || !d->gmu.gxOffProven()) {
+            if(fatal)*fatal=true;
+            const uint32_t warnings=__atomic_load_n(&d->gmu.report().warnings,__ATOMIC_RELAXED);
+            return refuse(f,A830GmuStepForceOff,A830ReasonReadback,0,warnings,0,kIOReturnIOError);
+        }
+        if((r=hfiInit(d,d->hfi.layout(),f))!=kIOReturnSuccess) {
+            if(fatal)*fatal=true;
+            return r;
+        }
+        __atomic_add_fetch(&d->ifpc_fallbacks,1u,__ATOMIC_RELEASE);
+#ifndef ADRENO830_HOST_TEST
+        IOLog("PianoA830: IFPC negotiation failed (reason=%u), retrying with IFPC disabled\n",unsigned(ifpcFailure));
+#endif
+        ifpc=false;
+        *f={};
+        r=gmuStartOnce(d,level,bus,ifpc,f,fatal);
+    }
+    if(r==kIOReturnSuccess)__atomic_store_n(&d->ifpc_negotiated,ifpc,__ATOMIC_RELEASE);
+    return r;
+}
 /* gpu/fullopp1: tell the AOP the ACD state again (val 0 once the GMU refused the ACD table), with S1's lock protocol. */
 int resendAcdState(Adreno830Device *d,int value)
 {
     if(!mapped(A830WinAossMsgram) || !mapped(A830WinIpcc))return -1;
-    bool locked=false;
-    for(unsigned waited=0;waited<3000 && !locked;++waited) {
-        uint32_t expected=0;
-        locked=__atomic_compare_exchange_n(&sm8750_aoss_qmp_owner,&expected,uint32_t(Sm8750RpmhLockOwnerGpu),false,__ATOMIC_ACQUIRE,
-                                           __ATOMIC_RELAXED);
-        if(!locked)qmpDelay(nullptr,1000);
-    }
+    qmpTake();
     const int rc=Sm8750AossQmpSendAcdState(&d->qmp,value);
-    if(locked) {
-        uint32_t expected=uint32_t(Sm8750RpmhLockOwnerGpu);
-        __atomic_compare_exchange_n(&sm8750_aoss_qmp_owner,&expected,0u,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED);
-    }
+    qmpGive();
     return rc;
+}
+/* A830PowerOps::gxSupply: the APPS gfx/gmxc votes around the CX GDSC (Sm8750RpmhHostGx); the send waits for both to complete. */
+IOReturn opGxSupply(void *,bool on)
+{
+    if(on && gCxWakeArmed) {
+        Sm8750GpuPowerDiag diag{};
+        gClocksPre=Sm8750GpuPowerReadDiag(&g830.power_io,&diag)==Sm8750GpuPowerOk?cxClocks(diag):A830CxClocks{};
+    }
+    const int rc=Sm8750RpmhHostGx(&g830.gx_host,on?1:0);
+    logTcsTimeout(g830.gx_host.last);   /* aux[5] is S5's page by now, not S1's */
+    if(on)gGxLast={uint8_t(g830.gx_host.gfx_hlvl),uint8_t(g830.gx_host.gmxc_hlvl),int16_t(rc),true};
+    return rc==Sm8750RpmhOk?kIOReturnSuccess:kIOReturnIOError;
 }
 IOReturn stageGmu(Adreno830Device *d,Adreno830Failure *f)
 {
@@ -2174,9 +2260,13 @@ IOReturn stageGmu(Adreno830Device *d,Adreno830Failure *f)
         s.attempts=attempt;
         bool fatal=false;
         *f={};
-        r=gmuStartOnce(d,d->level,d->bus,false,f,&fatal);
+        r=gmuStart(d,d->level,d->bus,true,f,&fatal);   /* IFPC asked on every start; gmuStart falls back once */
         recordGmu();
         if(r==kIOReturnSuccess) {
+            /* The GMU's RSC votes gfx and gmxc itself now: S1's APPS votes go (A830PowerOps::gxSupply). */
+            adreno830_status_step(A830S5StepGxSupply);
+            if(opGxSupply(nullptr,false)!=kIOReturnSuccess)
+                return refuse(f,A830S5StepGxSupply,A830ReasonRpmh,d->gx_host.last.step,0,d->gx_host.last.tcs,kIOReturnIOError);
             const bool linuxVotes=(d->votes.options&A830VotesLinuxDependency)!=0;
             __atomic_store_n(&d->hfi_boot_dependency,linuxVotes?BootHfiLinux:BootHfiKgsl,__ATOMIC_RELEASE);
             if(qualificationMode(d->board))
@@ -2251,10 +2341,11 @@ IOReturn bindCp(Adreno830Device *d,Adreno830Failure *f)
 {
     if(d->cp.attached())return kIOReturnSuccess;
     if(!d->mmio_mutex)d->mmio_mutex=os().mutex_alloc?os().mutex_alloc():nullptr;
+    if(!d->perf_mutex)__atomic_store_n(&d->perf_mutex,os().mutex_alloc?os().mutex_alloc():nullptr,__ATOMIC_RELEASE);
     d->cp_io={nullptr,dwordWrite,dwordRead,dwordBarrier,cpSleep,cpDelay,cpNow,d->mmio_mutex?mmioLock:nullptr,
               d->mmio_mutex?mmioUnlock:nullptr};
-    d->cp_smmu={nullptr,cpLpacRoute,cpRecordSticky};
-    const IOReturn r=d->cp.attach(&d->cp_io,&d->ring,&d->cp_smmu);
+    d->cp_smmu={nullptr,cpLpacRoute};
+    const IOReturn r=d->cp.attach(&d->cp_io,&d->rings[A830Rings::Desktop],&d->cp_smmu);
     if(r!=kIOReturnSuccess)return refuse(f,A830S6StepAttach,A830ReasonArgument,0,uint64_t(r),0,r);
     const A830CpHealth health={nullptr,cpGlobalFault,cpGmuFault};
     d->cp.setHealth(&health);
@@ -2265,54 +2356,122 @@ IOReturn bindCp(Adreno830Device *d,Adreno830Failure *f)
 IOReturn cpStartOnce(Adreno830Device *d,Adreno830Failure *f,bool cold)
 {
     const Adreno830Board *b=d->board;
-    d->llcc_scid=0;
-    if(b->knobs.llcc) {
-        LlccLock lock;
-        /* OR-view-only slice 9 + 11 activation (fn-rea-llcc-or-activation-1215): gate on channel 0 and broadcast OR only;
-         * the broadcast-AND window (0x26c00000) is never mapped, read or written. */
-        if(cold)adreno830_status_step(A830S6StepLlcc);
-        const bool available=mapped(A830WinLlcc0) && mapped(A830WinLlccOr);
-        d->llcc_io={nullptr,llccRead<>,llccWrite<>,llccDelay,llccLogSurvey};
-        const auto status=available?Sm8750LlccEnableGpu(&d->llcc_io,&d->llcc):Sm8750LlccUnsupported;
-        llccLogResult("enable",status,d->llcc);
-        if(status==Sm8750LlccOk) {
-            d->llcc_scid=uint32_t(Sm8750LlccGpuScid(&d->llcc));
-            llccLogSnapshot("post",d->llcc,d->llcc.post);
-        } else if(d->llcc_route_attempted || d->llcc.active || d->llcc.owned || d->llcc.unknown || d->llcc.changed)
-            return refuse(f,A830S6StepLlcc,A830ReasonUnexpectedState,0,status,Sm8750LlccOk,kIOReturnIOError);
-    }
     if(cold)adreno830_status_step(A830CpStepClearHalt);
     A830HwInitConfig config=A830HwInitDefaults();
     config.ubwc_mode=b->ubwc_mode;config.highest_bank_bit=b->highest_bank_bit;config.min_access_length=b->min_access_length;
-    config.gmem_base=A830_GMEM_BASE;config.uche_trap_base=A830_UCHE_TRAP_ADDR;config.llcc_scid=d->llcc_scid;
+    config.gmem_base=A830_GMEM_BASE;config.uche_trap_base=A830_UCHE_TRAP_ADDR;
     IOReturn r=d->cp.hwInit(config);
-    if(config.llcc_scid) {
-        d->llcc_route_attempted=true;
-#ifndef ADRENO830_HOST_TEST
-        const auto &readback=d->cp.record();
-        IOLog("A830 LLCC GBIF CNTL1=%08x CNTL0=%08x valid=%u hw_init=%x\n",
-              readback.scache_cntl1,readback.scache_cntl0,readback.scache_valid,unsigned(r));
-#endif
-    }
+    /* KGSL adreno_perfcounter_start: the client counter selects again after every CP start (cold, slumber exit, recovery),
+     * before the ring; a refusal (CP semaphore) is counted in the CP record and never fails the start. */
+    if(r==kIOReturnSuccess)(void)d->cp.reapplyPerfctr();
     if(r==kIOReturnSuccess)r=d->cp.loadMicrocode(GpuSqeIova,GpuAqeIova);
+    d->rings.restart();
     const NativeAdrenoGpuBuffer &ring=d->buffers[GpuBufferRing],&memptrs=d->buffers[GpuBufferMemptrs];
     if(r==kIOReturnSuccess)r=d->cp.startRing(ring.iova,ring.bytes,memptrs.iova);
-    if(r!=kIOReturnSuccess) {
-        if(config.llcc_scid) {
-            LlccLock lock;
-            Sm8750LlccAbortGpu(&d->llcc_io,&d->llcc);
-            d->llcc_scid=0;
-            llccLogResult("CP init rollback",d->llcc.rollback.status,d->llcc);
-        }
-        return cpFailure(f,r);
-    }
-    if(config.llcc_scid)Sm8750LlccCommitGpu(&d->llcc);
+    if(r!=kIOReturnSuccess)return cpFailure(f,r);
     uint32_t fence=0;
     if((r=d->cp.startCp(GpuPwrupIova,&fence))!=kIOReturnSuccess) {
         d->cp.dumpStall(&adreno830_status);
         return cpFailure(f,r);
     }
     return kIOReturnSuccess;
+}
+/* ===== Client performance counters (A830Perfctr; NativeAdrenoMethodPerfCounters) ==================================== */
+namespace {
+/* Under perf_mutex (kept off the stack: the kernel's 384-byte frame cap). */
+uint32_t gPerfImage[A830Perfctr::MaxTriplets*3],gPerfWrites[A830Perfctr::MaxTriplets*3];
+A830PerfctrRequest gPerfRequests[A830Perfctr::MaxRequests];
+A830PerfctrResult gPerfResults[A830Perfctr::MaxRequests],gPerfUndo[A830Perfctr::MaxRequests];
+uint16_t gPerfActivated[A830Perfctr::MaxRequests];
+struct PerfLock {
+    void *const mutex=__atomic_load_n(&g830.perf_mutex,__ATOMIC_ACQUIRE);
+    PerfLock() {if(mutex)os().mutex_lock(mutex);}
+    ~PerfLock() {if(mutex)os().mutex_unlock(mutex);}
+    PerfLock(const PerfLock &)=delete;
+    PerfLock &operator=(const PerfLock &)=delete;
+};
+}
+/* One call of a connection (owner = the connection object; closing = its closing flag, may be null). Get: A830Perfctr reserves, then A830Cp takes the new image (kept
+ * for every later CP start and appended to the power-up list) and, while the GPU is up (A830PowerState access with GX: OOB_GPU
+ * under IFPC), writes the new selects under the CP semaphore. A refused semaphore or list lock undoes the reservation
+ * (kIOReturnBusy). With the GPU not up the selects are written at the next CP start (flags bit 0). Put: the image shrinks;
+ * no register is written (KGSL); A830Cp takes a shrinking image even when the list lock times out (the list follows later),
+ * so a Put is never answered Busy after its references went. Lock order: perf_mutex, then the MMIO lock inside A830Cp. */
+extern "C" IOReturn adreno830_perfctr_call(uint64_t owner,const uint32_t *closing,const NativeAdrenoAbiPerfCounters *in,
+                                           NativeAdrenoAbiPerfCountersReply *out)
+{
+    if(!owner || !in || !out)return kIOReturnBadArgument;
+    memset(out,0,sizeof *out);
+    if((in->op!=NativeAdrenoPerfGet && in->op!=NativeAdrenoPerfPut) || !in->count || in->count>NativeAdrenoAbiPerfMaxEntries ||
+       in->reserved[0] || in->reserved[1])return kIOReturnBadArgument;
+    if(!g830.cp.attached() || !__atomic_load_n(&g830.perf_mutex,__ATOMIC_ACQUIRE))return kIOReturnNotReady;
+    static_assert(uint32_t(A830Perfctr::MaxRequests)==uint32_t(NativeAdrenoAbiPerfMaxEntries),"one request per ABI entry");
+    PerfLock lock;
+    /* The connection's close sets *closing, then releases under perf_mutex: read here under the same mutex, a call either
+     * completes before that release (which drops what it reserved) or is refused with nothing reserved. */
+    if(closing && __atomic_load_n(closing,__ATOMIC_ACQUIRE))return NativeAdrenoReturnAborted;
+    const uint32_t n=in->count;
+    A830PerfctrRequest *const requests=gPerfRequests;
+    A830PerfctrResult *const results=gPerfResults;
+    uint16_t *const activated=gPerfActivated;
+    memset(results,0,sizeof gPerfResults);
+    for(uint32_t i=0;i<n;++i)requests[i]={in->entries[i].group,in->entries[i].countable};
+    IOReturn status;
+    if(in->op==NativeAdrenoPerfGet) {
+        uint32_t fresh=0;
+        status=g830.perf.get(owner,requests,n,results,activated,&fresh);
+        if(status==kIOReturnSuccess) {
+            const uint32_t count=g830.perf.image(gPerfImage);
+            const bool gpu=fresh && g830.powerBound() && g830.power_state.accessBegin(true);
+            const uint32_t writes=gpu?g830.perf.writesFor(activated,fresh,gPerfWrites):0;
+            status=g830.cp.setPerfctr(gPerfImage,count,gPerfWrites,writes);
+            if(gpu)g830.power_state.accessEnd(true);
+            if(fresh && !gpu)out->flags|=NativeAdrenoPerfDeferred;
+            if(status!=kIOReturnSuccess) {
+                (void)g830.perf.put(owner,requests,n,gPerfUndo);
+                (void)g830.cp.setPerfctr(gPerfImage,g830.perf.image(gPerfImage),nullptr,0);
+            }
+        }
+    } else {
+        status=g830.perf.put(owner,requests,n,results);
+        if(status==kIOReturnSuccess)status=g830.cp.setPerfctr(gPerfImage,g830.perf.image(gPerfImage),nullptr,0);
+    }
+    out->count=n;
+    out->generation=g830.perf.generation();
+    out->reapplies=g830.cp.record().perf_reapplies;
+    out->active=uint16_t(g830.perf.active());
+    for(uint32_t i=0;i<n;++i)out->slots[i]={results[i].lo,results[i].hi,results[i].status,results[i].counter,0};
+    return status;
+}
+extern "C" void adreno830_perfctr_release(uint64_t owner)
+{
+    if(!owner || !__atomic_load_n(&g830.perf_mutex,__ATOMIC_ACQUIRE))return;
+    PerfLock lock;
+    if(g830.perf.release(owner) && g830.cp.attached())
+        (void)g830.cp.setPerfctr(gPerfImage,g830.perf.image(gPerfImage),nullptr,0);
+}
+/* The VM's way to A830Smmu::discardPage (NativeAdrenoVmPower::discard), asked for with the first sparse object: the GPU is held awake. */
+extern "C" IOReturn adreno830_smmu_discard(uint64_t physical)
+{
+    if(const IOReturn status=g830.power_state.acquire())return status;
+    const IOReturn status=g830.smmu.discardPage(physical);
+    g830.power_state.release();
+    return status;
+}
+/* machdep.piano_gpu_perfctr (the board's sysctl): the counting set and the CP side's counters. */
+extern "C" size_t adreno830_perfctr_line(char *out,size_t bytes)
+{
+    if(!out || bytes<2)return 0;
+    size_t n=0;
+    {
+        PerfLock lock;
+        n=g830.perf.describe(out,bytes);
+    }
+    const A830CpRecord &r=g830.cp.record();
+    const int added=snprintf(out+n,bytes-n," triplets=%u writes=%u reapplies=%u list=%u sem_timeouts=%u lock_timeouts=%u\n",
+                             g830.cp.perfTriplets(),r.perf_writes,r.perf_reapplies,r.perf_list_updates,r.perf_sem_timeouts,
+                             r.perf_lock_timeouts);
+    return added>0 && size_t(added)<bytes-n?n+size_t(added):0;
 }
 IOReturn stageCp(Adreno830Device *d,Adreno830Failure *f)
 {
@@ -2356,10 +2515,15 @@ IOReturn stageZap(Adreno830Device *d,Adreno830Failure *f)
         d->cp.dumpStall(&adreno830_status);
         return cpFailure(f,r);
     }
-    /* Step 12: OOB_GPU cleared (IFPC off: GX stays powered, 4.7.8). The annibale profile keeps the OOB_GPU of S5 set until
-     * the next cold boot, as the K90 port does (kernel-sequences 6.2, section 14 row 28: first round, clearing is a later
-     * single variable). */
-    if(!adreno830_annibale()) {
+#ifndef ADRENO830_HOST_TEST
+    const auto &hwcg=d->cp.record();
+    IOLog("PianoA830: IFPC idle=%u m5=%u hyst_xo=%u HWCG loads=%u timeouts=%u valid=%u global=%#x p2s=%#x\n",
+          d->ifpcNegotiated()?A830_GMU_RPMH_POWER_STATE_IFPC:A830_GMU_RPMH_POWER_STATE_ACTIVE,d->hfi.status(A830HfiM5Ifpc),
+          d->ifpcNegotiated()?A830_HFI_IFPC_HYSTERESIS:0,hwcg.hwcg_loads,hwcg.hwcg_timeouts,hwcg.hwcg_snapshot_valid,
+          hwcg.hwcg_global_snapshot,hwcg.hwcg_p2s_snapshot);
+#endif
+    /* With IFPC, S8 still needs the start's OOB while wiring the IRQ and proving the ring. */
+    if(!d->ifpcNegotiated() && !adreno830_annibale()) {
         adreno830_status_step(A830ZapStepOobClear);
         d->gmu.oobClear();
     }
@@ -2391,28 +2555,33 @@ void hookGmuFault(void *,uint16_t reason,uint32_t info,uint32_t ao)
 }
 void irqRetire(void *,uint32_t)
 {
-#ifndef ADRENO830_HOST_TEST
-    if(g830.smmu_poll_mutex && g830.smmu.gpuNeedsPoll() && !g830.recovery.shutdownRequested() &&
-       g830.power_state.accessBegin(false)) {
-        {
-            SmmuPollLock lock;
-            g830.smmu.retireGpuPoll();
-        }
-        g830.power_state.accessEnd(false);
-    }
-#endif
     native_adreno_retire_completed();
 }
 void irqSmmuSnapshot(void *,uint32_t *fsr,uint64_t *far)
 {
-    const uint64_t cb=g830.smmu.contextOffset(g830.board->cb_gpu);
-    *fsr=smmuRead(uint32_t(cb+A830_SMMU_CB_FSR));
-    *far=smmuFar(cb);
+    g830.smmu.snapshot(g830.board->cb_gpu,fsr,far,true);
 }
 void irqErrorNoted(void *,uint32_t) {}
+/* The fence watchdog's lost-interrupt detector (W-025): the first 8, then each 10th, 100th, ... (machdep.piano_gpu_busy's gap line
+ * has the count since boot). */
+void irqFenceMissed(void *,uint32_t fence,uint64_t missed)
+{
+    uint64_t step=1;
+    while(missed>8 && step<=missed/10)step*=10;
+#ifdef ADRENO830_HOST_TEST
+    (void)fence;
+#else
+    if(missed<=8 || missed%step==0)
+        IOLog("A830 fence interrupt missed: fence %u moved without it (%llu since boot); waiters woken, retire kicked\n",fence,
+              (unsigned long long)missed);
+#endif
+}
 /* The self-test's view of the GPU address space (V4 and V9, 4.14.2): one cacheable probe page at a time, mapped at a fixed
- * kernel address below the GMEM window. */
-enum : uint64_t {ProbeIova=0x00310000};
+ * kernel address below the GMEM window, outside every context buffer (the four memptrs pages end at 0x314000). */
+enum : uint64_t {ProbeIova=GpuProbeIova};
+static_assert(+A830SelfTestMapCoherentRw+1==3 &&
+              ProbeIova+uint64_t(+A830SelfTestMapCoherentRw+1)*uint64_t(GpuPageBytes)==
+                  uint64_t(GpuProbeIova)+uint64_t(GpuProbeBytes),"one probe page for each A830SelfTestMap mode");
 IOReturn probeAllocate(void *,A830SelfTestPage *page)
 {
     for(auto &memory:g830.probe)
@@ -2441,7 +2610,7 @@ IOReturn probeMap(void *,A830SelfTestPage *page,unsigned mode)
     else if(mode==A830SelfTestMapCoherentRw) {permissions|=ArmSmmu4KWrite;writeback=1;shareability=3;}
     const bool walk=vm->tableWalkCoherent();
     if(mode==A830SelfTestMapCachedTable)vm->setTableWalkCoherent(true);   /* V4: the new leaf with dsb ishst only */
-    page->iova=ProbeIova+uint64_t(mode)*NativeAdrenoGmuPageBytes;
+    page->iova=ProbeIova+uint64_t(mode)*GpuPageBytes;
     const IOReturn r=vm->map(static_cast<NativeAdrenoMemory *>(page->owner),0,page->iova,permissions,writeback,shareability,
                              &page->handle);
     if(mode==A830SelfTestMapCachedTable)vm->setTableWalkCoherent(walk);
@@ -2460,14 +2629,7 @@ void probeMaintain(void *,A830SelfTestPage *page,unsigned op)
 }
 uint32_t probeFaults(void *,uint64_t *far)
 {
-    const uint64_t cb=g830.smmu.contextOffset(g830.board->cb_gpu);
-    const uint32_t fsr=smmuRead(uint32_t(cb+A830_SMMU_CB_FSR))&A830_SMMU_FSR_FAULT_MASK;
-    if(fsr) {
-        if(far)*far=smmuFar(cb);
-        smmuWrite(uint32_t(cb+A830_SMMU_CB_FSR),fsr);
-        adreno830_status_sticky(A830StickyCb0Fsr,fsr);
-    }
-    return fsr;
+    return g830.smmu.probeFault(far);
 }
 void probePolicy(void *,const A830CoherenceResult *result)
 {
@@ -2476,10 +2638,23 @@ void probePolicy(void *,const A830CoherenceResult *result)
     /* M10 (4.6.1): a proved coherent table walk publishes page-table changes with dsb ishst only. */
     if(result->tables_cacheable && g830.gpu_context.vm())g830.gpu_context.vm()->setTableWalkCoherent(true);
 }
+/* The self-test's streams, before any client: on the desktop's ring, with a fence of the one line every wait goes by. */
 IOReturn ringSubmit(void *ring,const uint32_t *words,size_t count,uint32_t *fence)
 {
-    return static_cast<NativeAdrenoRing *>(ring)->submit(words,count,fence);
+    NativeAdrenoRing &desktop=*static_cast<NativeAdrenoRing *>(ring);
+    NativeAdrenoFenceLine &line=g830.submit.line();
+    const uint64_t given=line.issue();
+    if(!given)return kIOReturnNoResources;
+    line.placed(given,A830Rings::Desktop,desktop.lastSubmitted()+1);
+    uint32_t number=0;
+    const IOReturn r=desktop.submit(words,count,&number);
+    if(r!=kIOReturnSuccess) {line.done(given);return r;}
+    *fence=uint32_t(given);
+    return desktop.rest();                             /* without it no application gets the GPU until the desktop's first job */
 }
+/* Every fence interrupt, and every look of a waiter that polls: the CP may be done with a switch, or it is another ring's turn, and a
+ * suspend waiting for the work in flight looks again. */
+void ringSignalled(void *) {g830.rings.look();g830.power_state.noteRetired();}
 uint64_t aoCounter(void *timer)
 {
     uint64_t ticks=0;
@@ -2494,7 +2669,7 @@ IOReturn selfTestRecover(void *,uint16_t)
  * A830SelfTest::run without its attach step: CP_MEM_WRITE passes on the fence its waiter polls (16 ms slice) and on the
  * scratch read-back, while its interrupt criteria (count + 1, woken by the interrupt) are only recorded; the counters and
  * the coherence checks follow as in run(). Attaching 332 is the later single variable: pagani-gpu-irq=1 attaches it first
- * (A830Irq unmasks the fence interrupt only, own_mask) and keeps it when the CP_MEM_WRITE check also met the interrupt
+ * (A830Irq unmasks the rings' two, fence and switch, own_mask) and keeps it when the CP_MEM_WRITE check also met the interrupt
  * criteria; a refused attach (irq_off bit 0 already set) or missed criteria (A830Irq::fallBack) leave the polled fences of
  * the first round, and S8 goes on either way. */
 IOReturn selfTestPolled(Adreno830Device *d,A830SelfTest &test,const A830SelfTestEnv &env,A830SelfTestFailure *failure)
@@ -2520,6 +2695,7 @@ IOReturn selfTestPolled(Adreno830Device *d,A830SelfTest &test,const A830SelfTest
     return r;
 }
 void bindPower(Adreno830Device *d);
+void opOobClear(void *);
 /* UniXNU-piano (2026-12-13, REA-a830-submit-timing-1213): the CP-side timing's slots (A830CpTiming.h) live in the kernel scratch
  * page above the S8 self-test's bytes: the ring's framed submissions write them, the fence's accountant reads them. */
 static_assert(+GpuPageBytes>=size_t(+a830cptiming::OffsetInScratch+a830cptiming::RingBytes) &&
@@ -2527,6 +2703,21 @@ static_assert(+GpuPageBytes>=size_t(+a830cptiming::OffsetInScratch+a830cptiming:
 const volatile uint32_t *timingSlots(const Adreno830Device *d)
 {
     return static_cast<const volatile uint32_t *>(d->buffers[GpuBufferScratch].cpu)+a830cptiming::OffsetInScratch/4;
+}
+/* The clocks' pair is the scratch page's last 8 bytes below those slots. After every start of the CP, with the rings idle and nobody else on
+ * them: a wake or a recovery that is not over, or S9 before a program can open the device. */
+constexpr size_t ClockSlotInScratch=+a830cptiming::OffsetInScratch-sizeof(uint64_t);
+static_assert(ClockSlotInScratch>=+A830SelfTestScratchBytes && !(ClockSlotInScratch&7),"the clocks' slot is above the self-test's bytes");
+IOReturn pairClocks(Adreno830Device *d)
+{
+    auto *slot=reinterpret_cast<volatile uint64_t *>(static_cast<volatile uint8_t *>(const_cast<void *>(d->buffers[GpuBufferScratch].cpu))+
+                                                     ClockSlotInScratch);
+    A830ClockPair pair{};
+    NativeAdrenoRing &desktop=d->rings[A830Rings::Desktop];
+    const IOReturn r=a830PairClocks(desktop,slot,GpuScratchIova+ClockSlotInScratch,a830NsToAbs(10000000),a830Now,&pair);
+    if(r!=kIOReturnSuccess)return r;
+    d->gpu_clock.set(pair);
+    return desktop.rest();                             /* as after the self-test's streams: the CP can leave the ring */
 }
 IOReturn stageFence(Adreno830Device *d,Adreno830Failure *f)
 {
@@ -2540,25 +2731,21 @@ IOReturn stageFence(Adreno830Device *d,Adreno830Failure *f)
     irq.cx_misc=traceIrqWindow(2,A830WinCxMisc,a830MmioDirect(d->win[A830WinCxMisc].base));
     irq.platform=nullptr;irq.fence=&d->fence;
     irq.hooks={nullptr,d->mmio_mutex?mmioLock:nullptr,d->mmio_mutex?mmioUnlock:nullptr,irqRetire,irqReportFault,irqSmmuSnapshot,
-               irqErrorNoted};
+               irqErrorNoted,irqFenceMissed};
     /* annibale with pagani-gpu-irq=1: its hw_init masks every RBBM interrupt; A830Irq unmasks the fence one itself while 332
      * is attached (after the attach below, again after every re-initialization of the device side). 112 follows the same
      * switch as 332 (annibale: pagani-gpu-irq; the design: its self-test attaches 332): with pagani-gpu-irq=0 the polled
-     * daily default routes no host line, so a suspend or a recovery quiesce has nothing live to take down without the
-     * armcpu_spi_disable export (Codex C175R4B P1 #3). */
-    irq.own_mask=adreno830_annibale() && b->knobs.irq?uint32_t(A830_INT_MASK_FENCE_ONLY):0u;
+     * daily default routes no host line, so a suspend or a recovery quiesce has nothing live to take down. */
+    irq.own_mask=adreno830_annibale() && b->knobs.irq?uint32_t(A830_INT_MASK_RINGS):0u;
     irq.cx_host_irq=!adreno830_annibale() || b->knobs.irq!=0;
     irq.softwareFaultSnapshot=b->qualification_r3b==1;
     IOReturn r=d->irq.start(irq);
     if(r!=kIOReturnSuccess)return refuse(f,A830S8StepStart,A830ReasonNoMemory,0,uint64_t(r),0,r);
-#ifdef ADRENO830_MACOS
-    /* UniXNU-piano: piano-gpu-hang-ms (adreno830_board_hang_ms, 0: the 2000 ms default) for the fence watchdog, as for the recovery's. */
-    const A830FenceConfig fence={static_cast<volatile uint32_t *>(const_cast<void *>(d->buffers[GpuBufferMemptrs].cpu)),&d->irq,
-                                 0,adreno830_board_hang_ms(),0,b->watchdog_bv,timingSlots(d)};
-#else
-    const A830FenceConfig fence={static_cast<volatile uint32_t *>(const_cast<void *>(d->buffers[GpuBufferMemptrs].cpu)),&d->irq,
-                                 0,0,0,b->watchdog_bv,timingSlots(d)};
-#endif
+    d->irq.setIfpc(d->ifpcNegotiated());
+    for(unsigned ring=0;ring<A830Rings::Count;++ring)d->submit.line().bind(ring,d->rings[ring].memptrs()+1);
+    A830FenceConfig fence={static_cast<volatile uint32_t *>(const_cast<void *>(d->buffers[GpuBufferMemptrs].cpu)),&d->irq,
+                           0,timingSlots(d)};
+    fence.line=&d->submit.line();fence.signalled=ringSignalled;
     /* UniXNU-piano (2026-12-13, REA-a830-submit-timing-1213): the CP-side timing (A830CpTiming.h) is on by default - 16 words and
      * no wait per framed submission, read by the queue meter's accountant, printed by machdep.piano_gpu_cp_timing. Its slots start
      * empty: a tag is 0 until the CP writes a seqno. */
@@ -2567,12 +2754,14 @@ IOReturn stageFence(Adreno830Device *d,Adreno830Failure *f)
     if(d->recovery.shutdownRequested())d->fence.shutdownWatchdog();
     /* The completion waits, and the queue meter's stamp of every fenced submission (ARCHITECTURE 4.13.5). */
     const NativeAdrenoRingWaiter waiter={&d->fence,A830Fence::ringWaiter,A830Fence::ringStamp};
-    d->ring.setWaiter(&waiter);
-    /* ... and the ring's framed submissions write the three stamps and the tag into those slots (the scratch page: privileged
+    for(unsigned ring=0;ring<A830Rings::Count;++ring)d->rings[ring].setWaiter(&waiter);
+    /* ... and the framed submissions of every ring write the three stamps and the tag into those slots (the scratch page: privileged
      * read/write, above the S8 self-test's 0x300 bytes). */
-    if((r=d->ring.setTiming(uint64_t(GpuScratchIova)+a830cptiming::OffsetInScratch))!=kIOReturnSuccess)
+    for(unsigned ring=0;r==kIOReturnSuccess && ring<A830Rings::Count;++ring)
+        r=d->rings[ring].setTiming(uint64_t(GpuScratchIova)+a830cptiming::OffsetInScratch);
+    if(r!=kIOReturnSuccess)
         return refuse(f,A830S8StepStart,A830ReasonArgument,GpuScratchIova,uint64_t(r),0,r);
-    /* The GMU AO counter for GetTimestamp and the S8 counter comparison (1.3 #5). */
+    /* The GMU AO counter for the S8 counter comparison (1.3 #5). */
     adreno830_status_step(A830S8StepTimer);
     d->time_io={nullptr,timeRead};
     if(!d->timer.attached() && (r=d->timer.attach(&d->time_io,NativeAdrenoTimeGmu))!=kIOReturnSuccess)
@@ -2583,7 +2772,7 @@ IOReturn stageFence(Adreno830Device *d,Adreno830Failure *f)
      * pagani-gpu-cohtest=0 (4.14.2). The annibale profile leaves 332 out and runs the same checks on polled fences
      * (pagani-gpu-irq=1: 332 attached first, kept only when its fence interrupt works; selfTestPolled). */
     static A830SelfTestEnv env;env={};
-    env.irq=&d->irq;env.fence=&d->fence;env.ring=&d->ring;env.submit=ringSubmit;
+    env.irq=&d->irq;env.fence=&d->fence;env.ring=&d->rings[A830Rings::Desktop];env.submit=ringSubmit;
     env.scratch=static_cast<volatile uint32_t *>(const_cast<void *>(d->buffers[GpuBufferScratch].cpu));
     env.scratch_iova=GpuScratchIova;
     env.vm={nullptr,probeAllocate,probeRelease,probeMap,probeUnmap,probeMaintain,probeFaults,probePolicy};
@@ -2602,6 +2791,7 @@ IOReturn stageFence(Adreno830Device *d,Adreno830Failure *f)
      * irq_off bit 5, the GIC routes nothing). */
     adreno830_status_step(A830S8StepCxHost);
     d->irq.attachCxHost(b->irq_cx_host);
+    if(d->ifpcNegotiated())opOobClear(nullptr);
     return kIOReturnSuccess;
 }
 
@@ -2616,15 +2806,9 @@ IOReturn stageMetal(Adreno830Device *d,Adreno830Failure *f)
     info={};
     info.chip_id=b->chip_id;info.gmem_bytes=A830_GMEM_BYTES;info.gmem_base=A830_GMEM_BASE;info.uche_trap_base=A830_UCHE_TRAP_ADDR;
     info.va_start=A830_GPU_VA_CLIENT_BASE;
-    /* The aperture the GPU context actually built (pagani-gpu-va=16 falls back to 4 GiB without a 34-bit UBS or its 32 MiB of tables):
-     * the publish shell picks its client windows from this VA (NativeAdrenoClientWindowsFor). */
-    const uint64_t aperture=d->gpu_context.apertureBytes();
-    /* UniXNU-piano (GPU-SLOTS): above 16 GiB the 64 GiB aperture's end (pagani-gpu-va=64), whose table the shell then picks; gpu/slots2:
-     * above 64 GiB the 256 GiB one's (pagani-gpu-va=256 in paged mode); gpu/va512: above 256 GiB the 512 GiB one's (39-bit input). */
-    info.va_size=(aperture>A830_GPU_VA_CLIENT_END_256G?A830_GPU_VA_CLIENT_END_512G:
-        aperture>A830_GPU_VA_CLIENT_END_64G?A830_GPU_VA_CLIENT_END_256G:
-        aperture>A830_GPU_VA_CLIENT_END_16G?A830_GPU_VA_CLIENT_END_64G:aperture>A830_GPU_VA_CLIENT_END_4G?A830_GPU_VA_CLIENT_END_16G:
-        b->knobs.va==2?A830_GPU_VA_CLIENT_END_2G:A830_GPU_VA_CLIENT_END_4G)-A830_GPU_VA_CLIENT_BASE;
+    /* The aperture the GPU context actually built (upstream: pagani-gpu-va=16 falls back to 4 GiB without a 34-bit UBS or its 32 MiB of
+     * tables; macOS: the SMMU's whole input range): the publish shell's places follow from this VA (NativeAdrenoPlaceMap). */
+    info.va_size=d->gpu_context.apertureBytes()-A830_GPU_VA_CLIENT_BASE;
     info.highest_bank_bit=b->highest_bank_bit;info.ubwc_swizzle=A830_UBWC_SWIZZLE;info.macrotile_mode=A830_UBWC_MACROTILE_MODE;
     info.ubwc_version=b->ubwc_mode;
     info.flags=NativeAdrenoDeviceClientIova|(d->selftest.coherence.level>=A830CoherenceFull?NativeAdrenoDeviceCachedCoherent:0u)|
@@ -2637,8 +2821,11 @@ IOReturn stageMetal(Adreno830Device *d,Adreno830Failure *f)
     info.reserved=0;
     adreno830_status_step(A830S9StepSubmit);
     NativeAdrenoVm *vm=d->gpu_context.vm();
-    IOReturn r=d->submit.attach(vm,&d->ring);
+    IOReturn r=d->submit.attach(vm,&d->rings);
     if(r!=kIOReturnSuccess)return refuse(f,A830S9StepSubmit,A830ReasonPublish,0,uint64_t(r),0,r);
+    /* UniXNU-piano (2026-12-23, W-097): each retiring job's CP-side span (the timing slots stageFence set up) goes to its connection's
+     * GPU time, the registry's accumulatedGPUTime (NativeAdrenoUsage.h). */
+    d->submit.attachTiming(timingSlots(d));
     /* publishMetal up to the properties first: whatever can fail does before any service is registered (3.3). */
     adreno830_status_step(A830S9StepPrepare);
     r=os().metal_prepare?os().metal_prepare(&d->metal):kIOReturnUnsupported;
@@ -2647,8 +2834,12 @@ IOReturn stageMetal(Adreno830Device *d,Adreno830Failure *f)
         if(os().metal_discard)os().metal_discard();
         return refuse(f,uint16_t(A830S9StepPrepare+d->metal.step),A830ReasonPublish,d->metal.parent_bytes,uint64_t(r),d->metal.instance_bytes,r);
     }
+    if((r=pairClocks(d))!=kIOReturnSuccess) {
+        if(os().metal_discard)os().metal_discard();
+        return refuse(f,A830S8StepTimer,A830ReasonTimeout,A8XX_CP_ALWAYS_ON_COUNTER,uint64_t(r),0,r);
+    }
     adreno830_status_step(A830S9StepPublish);
-    r=native_adreno_publish(vm,&d->submit,&d->ring,&d->clock,&d->timer,&info,d->gpu_context.inputBits(),d->smmu.outputBits());
+    r=native_adreno_publish(vm,&d->submit,&d->rings,&d->clock,&d->gpu_clock,&info,d->gpu_context.inputBits(),d->smmu.outputBits());
     s.aux[0]=uint32_t(r);
     if(r!=kIOReturnSuccess) {
         if(os().metal_discard)os().metal_discard();
@@ -2677,18 +2868,68 @@ IOReturn stageMetal(Adreno830Device *d,Adreno830Failure *f)
 IOReturn opCxPowerOn(void *)
 {
     TraceScope scope("cxPowerOn");
+    const bool first=gCxWakeArmed;
+    if(first) {
+        const A830CxWakeReading last=gCxWake;
+        A830CxWakeCarry(last,&gCxWake);
+        for(unsigned i=0;i<Sm8750GpuGdscWords;++i) {
+            gCxWake.gdscUp[i]=gGdscAfterPowerUp[i];
+            gCxWake.gdscOff[i]=gGdscAfterPowerOff[i];
+        }
+        for(unsigned i=0;i<Sm8750GpuDiagCfg;++i)gCxWake.cfgUp[i]=gDiagAfterPowerUp.cfg[i];
+        gCxWake.aonOffUp=aonOff(gDiagAfterPowerUp);gCxWake.ahbOffUp=gDiagAfterPowerUp.gcc_ahb>>31;
+        gCxWake.gfxHlvl=gGxLast.gfx;gCxWake.gmxcHlvl=gGxLast.gmxc;gCxWake.gxRpmh=gGxLast.rc;gCxWake.gxSent=gGxLast.sent;
+        gCxWake.clocksPre=gClocksPre;gClocksPre=A830CxClocks{};
+        (void)Sm8750GpuPowerReadGdsc(&g830.power_io,gCxWake.gdscFound);
+        gCxWake.rsccFound=rd(A830WinRscc,A830_RSCC_REG_BYTE(A8XX_RSCC_RSC_STATUS0_DRV0));
+        if(gKeptValid && Sm8750GpuPowerReadKept(&g830.power_io,gCxWake.found)==Sm8750GpuPowerOk) {
+            gCxWake.compared=Sm8750GpuKeptWords;
+            for(unsigned i=0;i<Sm8750GpuKeptWords;++i) {
+                gCxWake.kept[i]=gKeptAfterPowerUp[i];
+                if(gCxWake.found[i]!=gKeptAfterPowerUp[i])gCxWake.lost|=1u<<i;
+            }
+        }
+    }
     g830.power={};
-    if(Sm8750GpuPowerOn(&g830.power_io,&g830.power)!=Sm8750GpuPowerOk)return scope.end(kIOReturnIOError);
+    const Sm8750GpuPowerStatus power=Sm8750GpuPowerOn(&g830.power_io,&g830.power);
+    if(power!=Sm8750GpuPowerOk) {
+        if(first) {
+            gCxWake.powerStatus=uint8_t(power);gCxWake.powerStep=uint8_t(g830.power.step);gCxWake.powerBlock=uint8_t(g830.power.block);
+            gCxWake.powerOffset=g830.power.offset;gCxWake.powerValue=g830.power.value;
+            (void)Sm8750GpuPowerReadGdsc(&g830.power_io,gCxWake.gdscFail);
+            Sm8750GpuPowerDiag diag{};
+            (void)Sm8750GpuPowerReadDiag(&g830.power_io,&diag);
+            for(unsigned i=0;i<Sm8750GpuDiagCfg;++i)gCxWake.cfgFail[i]=diag.cfg[i];
+            gCxWake.aonOffFail=aonOff(diag);gCxWake.ahbOffFail=diag.gcc_ahb>>31;
+            gCxWakeArmed=false;
+        }
+        return scope.end(kIOReturnIOError);
+    }
+    keepPowerUpWords();
     /* CX_MISC lost the AHB timeouts with CX: the annibale profile writes them again as S1 did, read back exactly (the design's
      * pagani-gpu-ahbto=1 is A830PowerState's armAhbTimeout after this operation). */
     if(adreno830_annibale() && a830CxAhbTimeout(g830.cx_timer)!=kIOReturnSuccess)return scope.end(kIOReturnIOError);
+    /* The SMMU's fault lines go back on over contexts that survived; ones the reading above shows lost wait for smmuRestore. */
+    if(!g830.power_state.cxLost() && !(first && gCxWake.lost) && !g830.smmu.resumeRetainedFaults())
+        g830.power_state.setCxState(true,true);
     return scope.end(kIOReturnSuccess);
+}
+/* A830PowerOps::cxLostFound, right after opCxPowerOn: CX_MISC is clocked again, so TCM_RET_CNTL can be read. */
+bool opCxLostFound(void *)
+{
+    const uint32_t tcm=dwordOr(A8XX_CX_MISC_TCM_RET_CNTL,UINT32_MAX);
+    const bool lost=tcm!=1 || (gCxWakeArmed && gCxWake.lost);
+    if(gCxWakeArmed) {gCxWake.tcmRet=tcm;gCxWake.coldFound=lost;gCxWakeArmed=false;}
+    return lost;
 }
 IOReturn opCxPowerOff(void *,uint32_t *warnings)
 {
     TraceScope scope("cxPowerOff");
+    gCxWakeArmed=true;
+    g830.smmu.suspendFaults();
     g830.power={};
     const Sm8750GpuPowerStatus status=Sm8750GpuPowerOff(&g830.power_io,&g830.power);
+    (void)Sm8750GpuPowerReadGdsc(&g830.power_io,gGdscAfterPowerOff);
     if(warnings)*warnings=g830.power.warnings;
     return scope.end(status==Sm8750GpuPowerOk?kIOReturnSuccess:kIOReturnIOError);
 }
@@ -2712,14 +2953,12 @@ IOReturn opGmuStart(void *,const A830GmuStartArgs *args,uint16_t *step)
 {
     TraceScope scope("gmuStart");
     Adreno830Failure f={};
-    /* S4 reload: the DDR blocks again only after CX lost power (the TCM blocks are written by B4 of every boot). */
-    if(args->cxLost) {
-        const IOReturn r=A830GmuFirmware::load(g830.gmu_blocks,g830.gmu_io,g830.gmu_memory,A830GmuLoadDdr);
-        if(r!=kIOReturnSuccess) {if(step)*step=A830S4StepGmuFirmware;return scope.end(r);}
-    }
+    /* B4 of coldBoot loads the TCM blocks and the DDR blocks together, with the annibale read-back of both; after CX lost
+     * power it reloads the DDR blocks there as well. A separate DDR load here copied and verified the image twice on a
+     * cold wake. */
     g830.gmu_memory.clear(1u<<NativeAdrenoGmuRegionLog|1u<<NativeAdrenoGmuRegionHfi);
     IOReturn r=hfiInit(&g830,g830.hfi.layout(),&f);
-    if(r==kIOReturnSuccess)r=gmuStartOnce(&g830,args->level,args->bus,args->ifpc,&f,nullptr);
+    if(r==kIOReturnSuccess)r=gmuStart(&g830,args->level,args->bus,args->ifpc,&f,nullptr);
     recordGmu();
     if(r!=kIOReturnSuccess) {
         if(step)*step=f.step;
@@ -2738,7 +2977,9 @@ IOReturn opGmuStart(void *,const A830GmuStartArgs *args,uint16_t *step)
             g830.hfi.header(A830HfiM9Vote),nowUs(),nowUs()-gQualification.failedAt()/1000,highAcks);
     }
     /* P2: with IFPC on (FEATURE_CTRL{IFPC,1,0x1680}) the GPU top half keeps GX up and polls the AHB fence (4.12.1, 4.17). */
-    g830.irq.setIfpc(args->ifpc);
+    const bool ifpc=g830.ifpcNegotiated();
+    g830.irq.setIfpc(ifpc);
+    if(args->negotiatedIfpc)*args->negotiatedIfpc=ifpc;
     return scope.end(kIOReturnSuccess);
 }
 /* The last CX gate check's words, for the low-failed console line (the exit journal holds them too, but it dies with a reset;
@@ -2759,9 +3000,9 @@ bool qualificationCxAccessible()
      * and the ENABLE-only test sent the exit strict and then unsafe). */
     bool accessible=cxOn && windows;
     if(accessible) {
-        const bool read=!powerRead(nullptr,Sm8750GpuGpuCc,SM8750_GPUCC_CX_GDS_HW_CTRL,&gdsc) && gdsc!=UINT32_MAX;
+        const bool read=!powerRead(nullptr,Sm8750GpuGpuCc,SM8750_GPUCC_CX_CFG_GDSCR,&gdsc) && gdsc!=UINT32_MAX;
         flags|=read?A830CxFlagReadGdsc:0u;
-        accessible=read && (gdsc&SM8750_GDSC_PWR_ON);
+        accessible=read && (gdsc&SM8750_GDSC_CFG_POWER_UP_COMPLETE);
     }
     if(accessible) {
         const bool read=!powerRead(nullptr,Sm8750GpuGpuCc,SM8750_GPUCC_AHB_CBCR,&ahb) && ahb!=UINT32_MAX;
@@ -2780,12 +3021,19 @@ bool qualificationCxAccessible()
     return accessible;
 }
 
+IOReturn quiesceForRecovery(bool cxAccessible);
 IOReturn opGmuForceOff(void *)
 {
     TraceScope scope("gmuForceOff");
+    /* With IFPC the IRQ top half and the workers hold KEEPALIVE and read GX registers: forcing GX off under one of them is an
+     * access to an unpowered block (an SError / bus hang), so they are quiesced and drained first (Linux a6xx_gmu.c:1150-1166
+     * clears KEEPALIVE in its force-off for the same reason). Without IFPC too (gpu-sleep-irq, 2026-12-26): 332 is off at the
+     * interrupt controller for as long as the GPU is down, whichever way it went; bringUp's irqEnable brings it back. */
+    const IOReturn quiesced=quiesceForRecovery(qualificationCxAccessible());
+    if(quiesced!=kIOReturnSuccess)return scope.end(quiesced);
     IOReturn r;
     if(gQualification.r3b() && !gQualification.isDaily()) {
-        r=qualificationCxAccessible()?g830.gmu.forceOffStrict(A830GmuGxVoteStrict,&g830.gx_voter):kIOReturnNotReady;
+        r=qualificationCxAccessible()?g830.gmu.forceOffStrict(gxVoteStrict,&g830.gx_voter):kIOReturnNotReady;
         const auto &f=g830.gmu.failure();
         if(r!=kIOReturnSuccess && r!=kIOReturnNotReady)
             a830ExitTrace.stage(A830ExitStage::StrictHwError,uint32_t(r),f.step,f.reg,f.value,f.expect);
@@ -2798,21 +3046,29 @@ IOReturn opGmuForceOff(void *)
     if(gQualificationEnabled)qualLog("R3a strict-off result=%x at-us=%llu elapsed-us=%llu",unsigned(r),nowUs(),
         nowUs()-gQualification.failedAt()/1000);
     if(r==kIOReturnSuccess && !g830.gmu.gxOffProven())r=kIOReturnNotReady;
-    if(r==kIOReturnSuccess && g830.llcc.owned)r=llccRelease(nullptr);
     return scope.end(r);
 }
 bool opRecoveryCxAccessible(void *) {return qualificationCxAccessible();}
 
-IOReturn quiesceForRecovery(bool cxAccessible)
+/* P1 entry and the recovery wait for the IRQ users still inside a GX window: stopping the GMU or forcing GX off under one of
+ * them is an access to an unpowered block. 100 ms bounds the wait (a handler stuck that long is itself a fault): the caller
+ * fails its step (P1: the slumber entry fails, recovery, P1 off for the boot) instead of powering GX down under it. */
+IOReturn opDrainGpuIrq(void *)
 {
-    g830.hfi.stop();
-    const IOReturn result=g830.irq.quiesceForRecovery(cxAccessible);
-    if(result!=kIOReturnSuccess)return result;
     for(unsigned waited=0;!g830.irq.recoveryUsersDrained();waited+=50) {
         if(waited>=100000)return kIOReturnTimeout;
         os().sleep_us(50);
     }
     return kIOReturnSuccess;
+}
+
+IOReturn opReadIfpcEntries(void *,uint64_t *entries) {return g830.gmu.readIfpc(entries);}
+
+IOReturn quiesceForRecovery(bool cxAccessible)
+{
+    g830.hfi.stop();
+    const IOReturn result=g830.irq.quiesceForRecovery(cxAccessible);
+    return result==kIOReturnSuccess?opDrainGpuIrq(nullptr):result;
 }
 
 IOReturn opPrepareCxCollapse(void *)
@@ -2821,10 +3077,12 @@ IOReturn opPrepareCxCollapse(void *)
     const bool accessible=qualificationCxAccessible();
     IOReturn result=quiesceForRecovery(accessible);
     if(result!=kIOReturnSuccess)return scope.end(result);
+    /* 336/337 as well: with CX unreachable no force-off below masks them, and their top halves would read a collapsed CX. */
+    g830.gmu.quiesceInterrupts();
     uint32_t gdsc=0;
-    if(powerRead(nullptr,Sm8750GpuGpuCc,SM8750_GPUCC_CX_GDS_HW_CTRL,&gdsc) || gdsc==UINT32_MAX)
+    if(powerRead(nullptr,Sm8750GpuGpuCc,SM8750_GPUCC_CX_CFG_GDSCR,&gdsc) || gdsc==UINT32_MAX)
         return scope.end(kIOReturnIOError);
-    if(gdsc&SM8750_GDSC_PWR_ON) {
+    if(gdsc&SM8750_GDSC_CFG_POWER_UP_COMPLETE) {
         bool reset=false;
         if(accessible) {
             uint32_t value=0;
@@ -2851,44 +3109,53 @@ IOReturn opPrepareCxCollapse(void *)
         }
         result=g830.gmu.collapseGxForCxOff();
         if(g830.gx_voter.held || g830.gx_voter.gfx_hlvl || g830.gx_voter.gmxc_hlvl)
-            if(A830GmuGxVote(&g830.gx_voter,0))result=kIOReturnIOError;
+            if(gxVote(&g830.gx_voter,0))result=kIOReturnIOError;
         if(result!=kIOReturnSuccess)return scope.end(result);
     }
-    return scope.end(g830.llcc.owned?llccRelease(nullptr):kIOReturnSuccess);
+    return scope.end(kIOReturnSuccess);
 }
 IOReturn opRsccSleep(void *)
 {
     TraceScope scope("rsccSleep");
     return scope.end(g830.gmu.rsccSleep(gQualification.r3b()));
 }
-IOReturn opOobSet(void *) {uint32_t ack=0;return g830.gmu.oobSet(&ack);}
-void opOobClear(void *) {g830.gmu.oobClear();}
+/* A scoped hold for a direct GX reader (recovery, the SMMU fault capture, the watchdog). With IFPC the reader may touch GX
+ * only once GX is confirmed on and the AHB fence allows host access: an access to a collapsed GX aborts (4.7.8, an SError).
+ * A hold not confirmed within A830_T_GX_ON_US / A830_AHB_FENCE_POLLS is dropped and refused; the caller then takes its
+ * CX-only path (A830Recovery) or skips the read (fault detail). */
+IOReturn opOobSet(void *)
+{
+    hfiLock(nullptr);
+    IOReturn result=g830.gmu.oobSet(nullptr);
+    if(result==kIOReturnSuccess && g830.power_state.ifpcActive()) {
+        result=g830.gmu.waitGxOn(A830_T_GX_ON_US);
+        if(result==kIOReturnSuccess)result=g830.gmu.waitFenceAllow(A830_AHB_FENCE_POLLS);
+        if(result!=kIOReturnSuccess)g830.gmu.oobClear();
+    }
+    hfiUnlock(nullptr);
+    return result;
+}
+void opOobClear(void *)
+{
+    hfiLock(nullptr);
+    g830.gmu.oobClear();
+    hfiUnlock(nullptr);
+}
 IOReturn opHfiSend(void *,uint8_t id,const uint32_t *payload,uint8_t dwords)
 {
     TraceScope scope("hfiSend");
     return scope.end(g830.hfi.send(id,payload,dwords,nullptr));
 }
-IOReturn opCpStart(void *,uint32_t fence,uint16_t *step)
+IOReturn opCpStart(void *,uint16_t *step)
 {
     TraceScope scope("cpStart");
     Adreno830Failure f={};
-    /* The fence is about to be forced (ring.recover, then fence below) over the jobs the recovery failed: the queue meter
-     * skips them (4.13.5). UniXNU-piano (2026-11-22, replay): fence is the recovery's restart fence, at or before the last issued
-     * one; the jobs after it are replayed and measured again, so only the seqnos up to it are skipped (without a replay fence is
-     * the last issued one, as before). */
-    g830.fence.queueSkip(fence);
-    IOReturn r=g830.ring.recover(nullptr,&fence);
-    if(r!=kIOReturnSuccess) {
-        if(step)*step=A830CpStepRing;
-        return scope.end(r);
-    }
-    r=cpStartOnce(&g830,&f,false);
+    const IOReturn r=cpStartOnce(&g830,&f,false);
     if(r!=kIOReturnSuccess) {
         if(step)*step=f.step;
         g830.failure=f;g830.failure.stage=A830SCp;
         return scope.end(r);
     }
-    /* The raw CP init packets do not change the restart timestamp installed by recover(). */
     g830.fence.wakeAll();
     return scope.end(kIOReturnSuccess);
 }
@@ -2901,12 +3168,16 @@ IOReturn opSecureResume(void *,uint16_t *step)
         if(step)*step=g830.cp.failure().step;
         return scope.end(r);
     }
-    /* As S7: the annibale profile keeps the OOB_GPU of this start's gmuStart set (A830PowerState releases it on slumber). */
-    if(!adreno830_annibale())g830.gmu.oobClear();
+    if((r=pairClocks(&g830))!=kIOReturnSuccess) {if(step)*step=A830S8StepTimer;return scope.end(r);}
+    /* With IFPC the start's OOB_GPU stays until A830PowerState::bringUp has the IRQs back (the S8 order); without it, as S7. */
+    if(!g830.ifpcNegotiated() && !adreno830_annibale())opOobClear(nullptr);
     return scope.end(kIOReturnSuccess);
 }
 void opIrqEnable(void *,uint32_t lines,bool enable)
 {
+    /* slumber S9 has masked both GMU sources: no 336/337 top half reads a register once the clocks or CX go (review R2) */
+    if(!enable && (lines&(A830PowerIrqHfi|A830PowerIrqGmu)))g830.gmu.quiesceInterrupts();
+    if(!enable && (lines&A830PowerIrqGmu))g830.smmu.watchdog();
     if(lines&A830PowerIrqGpu) {
         if(enable)g830.irq.restore();
         else g830.irq.quiesce(true);
@@ -2917,30 +3188,20 @@ void opIrqEnable(void *,uint32_t lines,bool enable)
     }
     if((lines&(A830PowerIrqHfi|A830PowerIrqGmu)) && enable)g830.gmu.reenableInterrupts();
 }
-uint32_t opLastSubmitted(void *) {return g830.ring.lastSubmitted();}
-uint32_t opRetired(void *) {return g830.fence.completed();}
+/* What keeps the GPU awake: a job until its fence passed, on a ring or in line for one, and the rings' own work, a switch with it. */
+uint32_t opLastSubmitted(void *) {return g830.submit.line().lastSubmitted()+g830.rings.submitted();}
+uint32_t opRetired(void *) {return uint32_t(g830.submit.line().passedSequence())+g830.rings.retired();}
 /* A830RecoveryOps: the publish shell's gate and fault accounting, the fence, the interrupt lines, the CP pipe registers. */
-uint32_t ropFailInflight(void *)
-{
-    const uint32_t done=g830.fence.completed(),issued=g830.ring.lastSubmitted();
-    return int32_t(issued-done)>0?NativeAdrenoFenceDistance(done,issued):0;
-}
-/* The publish shell halts the ring and faults the connections with work in flight whatever the cause; only a hang a client's job can
- * produce (A830FaultBlamesClient) is also charged to the process whose job the CP stood in. UniXNU-piano (2026-11-22): a replaying
- * recovery only halts the shell here; the plan charges and faults the culprit alone. */
+/* The shell admits and places nothing more, and no register of the rings is touched until the CP has started again. */
 void ropGate(void *,uint8_t gate,uint8_t cause)
 {
     if(gate==A830GateRecovering) {
         traceRecoveryGate(gate);
-        if(g830.recovery.replaying())native_adreno_recovery_begin_replay();
-        else native_adreno_recovery_begin(A830FaultBlamesClient(cause));
+        native_adreno_recovery_begin();
+        g830.rings.stop();
     }
     else if(gate==A830GateOpen) {
         native_adreno_recovery_end(true,cause,&g830.recovery.snapshot());
-#ifndef ADRENO830_HOST_TEST
-        const uint32_t completed=g830.fence.completed();
-        if(completed!=g830.ring.lastSubmitted())smmuRingPublished(nullptr,completed,true);
-#endif
         traceRecoveryGate(gate);
     }
     else {native_adreno_recovery_end(false,cause,&g830.recovery.snapshot());traceRecoveryGate(gate);}
@@ -2948,14 +3209,17 @@ void ropGate(void *,uint8_t gate,uint8_t cause)
         g830.power_state.votedLevel(),g830.power_state.votedBus(),nowUs(),nowUs()-gQualification.failedAt()/1000,
         g830.power_state.qualificationLatched());
 }
-/* The replay ops (A830RecoveryOps::plan/replay): the shell's plan over the submit object; before the shell is published (no client
- * job exists) the restart is the last issued fence and nothing is replayed. */
-uint32_t ropPlan(void *,uint8_t cause,uint32_t *restart)
+/* The GPU has stopped: what it was doing goes out of the records, and the jobs of all rings go back in line but for the one to blame. */
+uint32_t ropPlan(void *,bool blame,uint32_t *replayed)
 {
-    *restart=g830.ring.lastSubmitted();
-    return native_adreno_recovery_plan(A830FaultBlamesClient(cause),restart,g830.recovery.snapshot().clientExitFaultFence());
+    g830.rings.wipe();
+    return native_adreno_recovery_plan(blame,replayed,g830.recovery.snapshot().clientExitFaultFence());
 }
-IOReturn ropReplay(void *,uint32_t *replayed) {return native_adreno_recovery_replay(replayed);}
+/* Only a recovery helps: a register did not take a write, or the CP does not finish a switch. */
+bool ropOverdue(void *,uint64_t quiet)
+{
+    return g830.rings.failed() || (quiet>=A830Rings::SwitchNs && g830.rings.overdue(a830Now()));
+}
 void ropRetryResult(void *,IOReturn result)
 {
     char line[72];
@@ -2966,7 +3230,6 @@ void ropRetryResult(void *,IOReturn result)
     boot_progress_trace(line);
 #endif
 }
-void ropFenceSignal(void *) {g830.fence.wakeAll();}
 void ropIrqRestore(void *)
 {
     TraceScope scope("irqRestore");
@@ -2979,6 +3242,7 @@ IOReturn ropReadPipe(void *,uint8_t pipe,uint32_t reg,uint32_t *value) {return g
 void ropSnapshot(void *,A830HangSnapshot *snapshot)
 {
     TraceScope scope("snapshot");
+    snapshot->standing=g830.submit.standing();
     if(snapshot->gxOn)for(uint8_t pipe=0;pipe<2;++pipe) {
         g830.cp.readPipe(uint8_t(pipe+1),A8XX_CP_HW_FAULT_STATUS_PIPE,&snapshot->pipeHwFault[pipe]);
         g830.cp.readPipe(uint8_t(pipe+1),A8XX_CP_INTERRUPT_STATUS_PIPE,&snapshot->pipeIntStatus[pipe]);
@@ -2986,11 +3250,8 @@ void ropSnapshot(void *,A830HangSnapshot *snapshot)
         g830.cp.readPipe(uint8_t(pipe+1),A8XX_CP_PROTECT_STATUS_PIPE,&snapshot->pipeProtect[pipe]);
     }
     const uint8_t banks[2]={g830.board->cb_gpu,g830.board->cb_gmu};
-    if(snapshot->cxOn)for(unsigned i=0;i<2;++i) {
-        const uint64_t cb=g830.smmu.contextOffset(banks[i]);
-        snapshot->smmuFsr[i]=smmuRead(uint32_t(cb+A830_SMMU_CB_FSR));
-        snapshot->smmuFar[i]=smmuFar(cb);
-    }
+    if(snapshot->cxOn)for(unsigned i=0;i<2;++i)
+        g830.smmu.snapshot(banks[i],&snapshot->smmuFsr[i],&snapshot->smmuFar[i]);
     /* UniXNU-piano (2026-11-22, gpu-recover2 RECOVER2-CLASSIFY.md): the GMU's late report only for a fault the GMU or HFI can explain.
      * drainLate polls the HFI queues for 3 s (annibale). A client hang or attributed page fault does not need that wait. The drain
      * took 3.025 of gpu-recover2's 3.046 s recoveries, with the gate closed and every client stalled
@@ -3044,25 +3305,28 @@ void bindPower(Adreno830Device *d)
     if(d->powerBound())return;
     d->power_mutex=os().mutex_alloc?os().mutex_alloc():nullptr;
     d->power_win={nullptr,powerWinRead,powerWinWrite,powerWinBarrier};
-    d->power_env={nullptr,envNowNs,envSleepUs,envDelayUs,envLock,envUnlock,envWait,envWake,envStartThread};
+    d->power_env={nullptr,envNowNs,envSleepUs,envDelayUs,envLock,envUnlock,envWait,envWake,envStartThread,envWaitEvent,envWakeEvent};
 #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
     d->power_env.wakeGeneration=&d->power_wakes;
     d->power_env.waitIfUnchanged=envWaitIfUnchanged;
 #endif
     d->power_ops={nullptr,opCxPowerOn,opCxPowerOff,opSmmuRestore,opCxTimerSeed,opGmuStart,opGmuForceOff,opRsccSleep,opOobSet,
                   opOobClear,opHfiSend,opCpStart,opSecureResume,opIrqEnable,opLastSubmitted,opRetired,
-                  d->board->knobs.llcc?llccRelease:nullptr,opPrepareCxCollapse};
-    d->recovery_ops={nullptr,ropFailInflight,ropGate,ropFenceSignal,ropIrqRestore,ropReadPipe,ropSnapshot,ropPlan,ropReplay,
-                     ropQualificationLow,ropQualificationQuiesce,ropQualificationGxOff,ropQualificationStage,
-                     [](void *) {return g830.submit.hasCancelledJobs();},[](void *) {return native_adreno_recovery_discard();},
-                     opRecoveryCxAccessible,ropRetryResult};
-    /* P0 by default (ARCHITECTURE 4.17): no slumber, no IFPC; the machine still owns the transitions the recovery runs.
-     * pagani-gpu-slumber selects P1 (1: full collapse, 2: keeping CX), pagani-gpu-ifpc P2 and pagani-gpu-ahbto the CX_AHB
-     * timeout detection of each GMU start (IMPLEMENTATION_PLAN M13 c, e, f). */
+                  opPrepareCxCollapse,opDrainGpuIrq,opReadIfpcEntries,opGxSupply,
+                  opCxLostFound,[](void *) {return g830.smmu.discardIntact();}};
+    A830RecoveryOps ops{};
+    ops.gate=ropGate;ops.irqRestore=ropIrqRestore;ops.readPipe=ropReadPipe;ops.snapshot=ropSnapshot;ops.plan=ropPlan;
+    ops.qualificationLowVote=ropQualificationLow;ops.qualificationQuiesce=ropQualificationQuiesce;
+    ops.qualificationGxOff=ropQualificationGxOff;ops.qualificationStage=ropQualificationStage;
+    ops.cancelledJobs=[](void *) {return g830.submit.hasCancelledJobs();};
+    ops.cxAccessible=opRecoveryCxAccessible;ops.retryResult=ropRetryResult;ops.overdue=ropOverdue;
+    d->recovery_ops=ops;
+    /* Restarts use the idle level S5 negotiated (IFPC, or ACTIVE after gmuStart's one fallback). Slumber selects P1 (1: full
+     * collapse, 2: keeping CX); pagani-gpu-ahbto configures CX_AHB timeout detection of each GMU start (IMPLEMENTATION_PLAN M13 c, e). */
     const Adreno830Board::Adreno830Knobs &knobs=d->board->knobs;
     A830PowerConfig power;
     power.slumber=knobs.slumber==1?A830SlumberFull:knobs.slumber==2?A830SlumberCxKeep:A830SlumberOff;
-    power.ifpc=knobs.ifpc!=0;power.ahbTimeout=knobs.ahbto!=0;power.defaultLevel=d->level;power.defaultBus=d->bus;
+    power.ifpc=d->ifpcNegotiated();power.ahbTimeout=knobs.ahbto!=0;power.defaultLevel=d->level;power.defaultBus=d->bus;
     /* pagani-screenoff bit 1: slumber while the display is off (bit 3: the full collapse instead of keeping CX). */
     power.screenSlumber=!(knobs.screenoff&2u)?A830SlumberOff:(knobs.screenoff&8u)?A830SlumberFull:A830SlumberCxKeep;
 #ifdef ADRENO830_MACOS
@@ -3082,7 +3346,7 @@ void bindPower(Adreno830Device *d)
 #endif
     d->power_state.init(power,d->power_win,d->power_env,d->power_ops);
 #ifdef ADRENO830_MACOS
-    /* UniXNU-piano (gpu-slumber, A830Idle.h): piano-gpu-idle-p1, mode 1's CX-keeping slumber from the boot (the same rule as the
+    /* UniXNU-piano (gpu-slumber, A830Idle.h): piano-gpu-idle-p1, mode 1's full slumber from the boot (the same rule as the
      * run-time switch: mode 1, not the strict R3b line). */
     gIdleP1Used=false;
     __atomic_store_n(&gUserP1Ms,idleP1Allowed(d->board)?gIdle.liveSlumberMs:0u,__ATOMIC_RELEASE);
@@ -3092,11 +3356,6 @@ void bindPower(Adreno830Device *d)
     d->power_state.setFaultSink(powerFaultSink,nullptr);
     A830RecoveryConfig recovery;
     recovery.enabled=true;   /* M10: a global loss is recovered first */
-    recovery.watchdogBv=d->board->watchdog_bv;
-#ifdef ADRENO830_MACOS
-    /* UniXNU-piano: use the board's no-progress interval for both watchdogs. An explicit 0 keeps the watchdog default. */
-    if(const uint32_t hang_ms=adreno830_board_hang_ms())recovery.watchdogLimitMs=hang_ms;
-#endif
     d->recovery.init(recovery,d->power_win,d->power_env,d->power_ops,d->recovery_ops,&d->power_state);
     d->power_state.start(d->level,d->bus);
     __atomic_store_n(&d->power_bound,true,__ATOMIC_RELEASE);
@@ -3138,32 +3397,24 @@ struct IdleReport {
     bool slumberOffSaid=false;
 } gIdleReport;
 uint32_t railVlvl(const Sm8750RpmhArc &arc,uint32_t hlvl) {return hlvl<arc.count?arc.vlvl[hlvl]:0;}
-void idleEvent(A830IdleEvent event)
+__attribute__((noinline)) void idleEvent(const A830IdleEvent &input)
 {
+    A830IdleEvent event=input;
     const Sm8750RpmhHost &h=g830.host;
     event.ddrKbps=h.ddr_kbps;
-    event.ddrLevel=0;
-    for(uint8_t level=0;g830.board && level<g830.board->ddr_levels;++level)
-        if(adreno830_ddr_kbps(level)==h.ddr_kbps)event.ddrLevel=level;
+    event.ddrLevel=g830.board?A830DdrLevelForPeak(g830.board->ddr_kbps,g830.board->ddr_levels,h.ddr_kbps):0;
     event.cxVlvl=h.res?railVlvl(h.res->cx,h.cx_hlvl):0;
     event.mxVlvl=h.res?railVlvl(h.res->mx,h.mx_hlvl):0;
     adreno830_board_idle_event(&event);
 }
-/* Down: the DDR vote to the display's floor (only lower than what is held), then reapply the shared rail floor if requested.
- * Up: restore the DDR floor S5 left. The shared rail floor established in S10 also covers active use. */
-/* UniXNU-piano (piano-dark-idle bit 1): the idle DDR floor in force: the dark scan-out's while the mode holds, else the lit one. */
-uint8_t darkDdrLevel(uint32_t scanoutHz)
+/* Down: the DDR vote to the idle base (only lower than what is held; the display's own request is separate, Sm8750RpmhHostDisplayDdr),
+ * then reapply the shared rail floor if requested. Up: restore the DDR floor S5 left. The shared rail floor established in S10 also
+ * covers active use. */
+__attribute__((noinline)) int idleVotesDown(uint32_t mask)   /* mode 2: A830IdleVotesAll; mode 1: the switch's bits */
 {
-    const bool dark=__atomic_load_n(&gDarkActive,__ATOMIC_ACQUIRE);
-    const uint8_t at=scanoutHz?adreno830_board_scanout_level(scanoutHz):uint8_t(0xff);
-    return A830DarkDdrLevel(dark,gIdle.ddrLevel,at,scanoutHz);
-}
-uint32_t gDarkScanoutHz;   /* the scan-out rate the DCVS thread last read from the board (0 unknown) */
-int idleVotesDown(uint32_t mask)   /* mode 2: A830IdleVotesAll; mode 1: the switch's bits */
-{
-    const uint32_t floor=adreno830_ddr_kbps(darkDdrLevel(__atomic_load_n(&gDarkScanoutHz,__ATOMIC_ACQUIRE)));
+    const uint32_t floor=adreno830_ddr_kbps(gIdle.ddrLevel);
     int rc=Sm8750RpmhOk;
-    if((mask&A830IdleVotesDdr) && floor && floor<=g830.host.ddr_want_kbps)rc=Sm8750RpmhHostDdr(&g830.host,floor);
+    if((mask&A830IdleVotesDdr) && floor<=g830.host.ddr_want_kbps)rc=Sm8750RpmhHostDdr(&g830.host,floor);
     if(!rc && (mask&A830IdleVotesRails)) {
         rc=Sm8750RpmhHostRailsIdle(&g830.host,gIdle.railVlvl);
         if(rc)(void)Sm8750RpmhHostRails(&g830.host,int(g830.board->knobs.rails));
@@ -3182,29 +3433,30 @@ void idleStatePublish(uint64_t now)
     const uint64_t open=gIdleVotes.down && now>gIdleVotes.downAt?now-gIdleVotes.downAt:0;
     __atomic_store_n(&w.downMs,(gIdleDownClosedNs+open)/1000000u,__ATOMIC_RELEASE);
 }
-int idleVotesUp()
+__attribute__((noinline)) int idleVotesUp()
 {
     return Sm8750RpmhHostDdr(&g830.host,gIdleDdrFloorKbps);
 }
 /* ===== UniXNU-piano (gpu-votes-follow, A830Idle.h): host DDR follows need ========================================================= */
 struct FollowState {
     uint32_t ddrKbps=0;
+    bool have=false;               /* a followed DDR vote was sent since the switch came on (or the last restore) */
     A830FollowNeed need{};         /* the last look's need */
     bool lowered=false;            /* DDR is below its baseline: switching off restores it */
-    bool blocked=false;            /* a DDR vote failed: restore its baseline, then stop following for the boot */
     uint8_t level=0;               /* A830DcvsOps::noteLevel, the DCVS thread's */
+    uint32_t workKbps=0;           /* the DRAM average of the GPU's last window, from there too */
+    uint64_t lessSince=0;          /* since when the work asks less than the vote carries */
     uint32_t cpuMhz=0;uint64_t cpuAt=0;
     uint32_t votes=0,failures=0,periodVotes=0;
     bool cpuIcc=false;
     uint32_t ddrDrops=0;
 } gFollow;
 /* What adreno830_idle_votes_state reads of it (any thread): each word stored whole by the DCVS thread at its look. */
-struct FollowStateWords {uint32_t blocked,reason,level,ddrLevel,cpuMhz,votes,failures,cpuIcc,ddrDrops;} gFollowWords;
-void dcvsNoteLevel(void *,uint8_t level) {gFollow.level=level;}
+struct FollowStateWords {uint32_t reason,level,ddrLevel,cpuMhz,votes,failures,cpuIcc,ddrDrops;} gFollowWords;
+void dcvsNoteLevel(void *,uint8_t level,uint32_t avgKbps) {gFollow.level=level;gFollow.workKbps=avgKbps;}
 void followPublish()
 {
     FollowStateWords &w=gFollowWords;const FollowState &f=gFollow;
-    __atomic_store_n(&w.blocked,f.blocked?1u:0u,__ATOMIC_RELEASE);
     __atomic_store_n(&w.reason,uint32_t(f.need.reason),__ATOMIC_RELEASE);
     __atomic_store_n(&w.level,uint32_t(f.level),__ATOMIC_RELEASE);
     __atomic_store_n(&w.ddrLevel,uint32_t(f.need.ddrLevel),__ATOMIC_RELEASE);
@@ -3223,40 +3475,79 @@ uint8_t followTopLevel()
         if(adreno830_ddr_kbps(level)<=gIdleDdrFloorKbps)top=level;
     return top;
 }
-/* A followed DDR vote failed: restore the baseline (best effort), stop following for this boot, and log the error. */
-void followFail(int rc)
+/* A host DDR write that did not complete, whoever asked for it (the follow, the display, a client's rise or its release): the whole
+ * need is recorded in the host, so sending it again is the owner's request. The usual cause ends by itself: the RSC still holds a CPU
+ * bandwidth write that outlived its 8 ms wait (Sm8750RpmhBusy). The first look after it sends again, a repeat waits 200 ms. */
+constexpr uint64_t DdrRetryNs=200000000u;
+uint64_t gDdrRetryAt;          /* the DCVS thread's */
+void ddrFailed(int rc)
 {
     FollowState &f=gFollow;
-    (void)idleVotesUp();
-    f.blocked=true;f.lowered=false;++f.failures;
-    f.ddrKbps=0;
-    f.need.reason=A830FollowFailed;
-    A830IdleEvent e{};e.kind=A830IdleEventFollowFailed;e.result=rc;e.count=f.failures;
+    ++f.failures;
+    if(!A830IdleLogged(f.failures))return;
+    A830IdleEvent e{};e.kind=A830IdleEventDdrFailed;e.result=rc;e.count=f.failures;
     idleEvent(e);
 }
+/* The end of a look, under the host-vote mutex; sent: the host's transactions when it began. Returns the next try, 0 without one. */
+uint64_t ddrRetry(uint64_t now,uint32_t sent)
+{
+    Sm8750RpmhHost &h=g830.host;
+    if(h.ddr_retry && h.sent==sent && now>=gDdrRetryAt) {
+        const int rc=Sm8750RpmhHostDdr(&h,h.ddr_want_kbps);
+        if(rc!=Sm8750RpmhOk)ddrFailed(rc);
+        gDdrRetryAt=0;
+    }
+    if(!h.ddr_retry)return gDdrRetryAt=0;
+    if(now>=gDdrRetryAt)gDdrRetryAt=now+DdrRetryNs;
+    return gDdrRetryAt;
+}
+/* The DDR level the whole host vote asks for with this base and GPU average: that of its peak or of its average's share of a channel. */
+uint8_t ddrAsked(uint32_t baseKbps,uint32_t gpuAvgKbps)
+{
+    const Sm8750RpmhHost &h=g830.host;
+    const Sm8750RpmhBandwidth need=Sm8750RpmhBandwidthJoin({gpuAvgKbps,baseKbps},Sm8750RpmhBandwidthJoin(h.display_ddr,h.clients_ddr));
+    const uint32_t average=need.avg_kbps/Sm8750RpmhDdrChannels;
+    return A830DdrLevelForPeak(g830.board->ddr_kbps,g830.board->ddr_levels,average>need.peak_kbps?average:need.peak_kbps);
+}
+/* The GPU average to vote now (A830Idle.h): not one RPMh write per window, only what changes the DDR level asked for. */
+uint32_t followGpuAverage(uint64_t now,uint32_t baseKbps,uint64_t *next)
+{
+    FollowState &f=gFollow;
+    const uint32_t held=g830.host.gpu_avg_kbps;
+    const uint8_t asks=ddrAsked(baseKbps,f.workKbps),has=ddrAsked(baseKbps,held);
+    if(asks>has || (asks==has && (f.workKbps || !held))) {f.lessSince=0;return asks>has?f.workKbps:held;}
+    if(!f.lessSince)f.lessSince=now;
+    const uint64_t due=f.lessSince+uint64_t(A830FollowLessMs)*1000000u;
+    if(now>=due) {f.lessSince=0;return f.workKbps;}
+    if(!*next || due<*next)*next=due;
+    return held;
+}
 /* One look with DDR following enabled (the DCVS thread, under the host-vote mutex). fresh forces a DDR update after an idle vote. */
-int followVotes(bool fresh,uint64_t *next)
+int followVotes(uint64_t now,bool fresh,uint64_t *next)
 {
     FollowState &f=gFollow;
     const uint32_t cpuStep=__atomic_load_n(&gFollowCpuMhz,__ATOMIC_ACQUIRE);
     const uint64_t poll=uint64_t(A830FollowCpuPollMs)*1000000u;
     if(!cpuStep) {f.cpuMhz=0;f.cpuAt=0;f.cpuIcc=false;}
-    else if(!f.cpuIcc && f.cpuAt && next && (!*next || f.cpuAt+poll<*next))*next=f.cpuAt+poll;
+    else if(!f.cpuIcc && f.cpuAt && (!*next || f.cpuAt+poll<*next))*next=f.cpuAt+poll;
     const A830VoteTables &t=g830.votes;
     const uint8_t level=f.level<=t.levels?f.level:t.levels;
-    const uint8_t busMin=level?t.level[level-1].bus_min:uint8_t(0);
-    const uint8_t top=followTopLevel();
-    /* The GPU floor tracks the acknowledged OPP. CPU ICC composes independently in the shared APPS vote. */
-    f.need=A830FollowNeedOf(level,busMin,gIdle.ddrLevel,top,f.cpuMhz,f.cpuIcc?0:cpuStep);
-    uint32_t kbps=adreno830_ddr_kbps(f.need.ddrLevel);
-    if(!kbps || kbps>gIdleDdrFloorKbps)kbps=gIdleDdrFloorKbps;
-    if(!fresh && kbps==f.ddrKbps)return Sm8750RpmhOk;
+    /* CPU ICC composes independently in the shared APPS vote. */
+    f.need=A830FollowNeedOf(gIdle.ddrLevel,followTopLevel(),f.cpuMhz,f.cpuIcc?0:cpuStep);
+    /* The base may be 0 kBps (level 0): the display votes its own scanout bandwidth on top (Sm8750RpmhHostDisplayDdr). */
+    const uint32_t kbps=adreno830_ddr_kbps(f.need.ddrLevel);
+    const uint32_t gpu=followGpuAverage(now,kbps,next);
+    const uint8_t asked=ddrAsked(kbps,gpu);
+    if(asked>ddrAsked(kbps,0)) {f.need.ddrLevel=asked;f.need.reason=A830FollowGpu;}
+    if(!fresh && f.have && kbps==f.ddrKbps && gpu==g830.host.gpu_avg_kbps)return Sm8750RpmhOk;
     const uint32_t oldVote=g830.host.ddr_kbps;
+    g830.host.gpu_avg_kbps=gpu;
     const int rc=Sm8750RpmhHostDdr(&g830.host,kbps);
-    if(rc!=Sm8750RpmhOk) {followFail(rc);return rc;}
+    f.have=true;
     f.ddrKbps=kbps;
-    if(g830.host.ddr_kbps<oldVote)++f.ddrDrops;
     f.lowered=f.ddrKbps<gIdleDdrFloorKbps;
+    if(rc!=Sm8750RpmhOk) {ddrFailed(rc);return rc;}
+    if(g830.host.ddr_kbps<oldVote)++f.ddrDrops;
     ++f.votes;++f.periodVotes;
     if(A830IdleLogged(f.votes)) {
         A830IdleEvent e{};e.kind=A830IdleEventFollow;e.count=f.votes;e.us=level;e.result=int32_t(f.need.reason);
@@ -3266,7 +3557,7 @@ int followVotes(bool fresh,uint64_t *next)
 }
 /* The CPU input, sampled before the host-vote mutex is taken (the board's first call looks PianoThermal up through IOKit): at most
  * once per A830FollowCpuPollMs while the follow runs with a CPU threshold. */
-void followSampleCpu(uint64_t now)
+__attribute__((noinline)) void followSampleCpu(uint64_t now)
 {
     FollowState &f=gFollow;
     if(!__atomic_load_n(&gFollowCpuMhz,__ATOMIC_ACQUIRE))return;
@@ -3274,13 +3565,14 @@ void followSampleCpu(uint64_t now)
     if(!f.cpuAt || now<f.cpuAt || now-f.cpuAt>=poll) {f.cpuMhz=adreno830_board_cpu_mhz(&f.cpuIcc);f.cpuAt=now;}
 }
 /* The switch went off while DDR was below its baseline. Restore it once. */
-void followRestore()
+__attribute__((noinline)) void followRestore()
 {
     FollowState &f=gFollow;
+    g830.host.gpu_avg_kbps=0;
     const int rc=idleVotesUp();
-    f.ddrKbps=0;f.lowered=false;
+    f.ddrKbps=0;f.have=false;f.lowered=false;f.lessSince=0;
     f.need=A830FollowNeed{};f.need.reason=A830FollowOff;
-    if(rc!=Sm8750RpmhOk) {followFail(rc);return;}
+    if(rc!=Sm8750RpmhOk) {ddrFailed(rc);return;}
     ++f.votes;++f.periodVotes;
     A830IdleEvent e{};e.kind=A830IdleEventFollow;e.count=f.votes;e.us=0;e.result=int32_t(A830FollowOff);
     idleEvent(e);
@@ -3296,29 +3588,18 @@ void darkReport(uint8_t op,bool undone,bool woke,int32_t wakeResult)
     r.slumberMs=g830.powerBound()?g830.power_state.liveSlumberMs():0u;
     r.mask=A830IdleVotesMask(gIdle.mode,A830DarkVotesMask(__atomic_load_n(&gDarkActive,__ATOMIC_ACQUIRE),
                                                         __atomic_load_n(&gIdleLiveMask,__ATOMIC_ACQUIRE)));
-    r.scanoutHz=__atomic_load_n(&gDarkScanoutHz,__ATOMIC_ACQUIRE);
-    r.ddrLevel=darkDdrLevel(r.scanoutHz);
+    const uint32_t hz=__atomic_load_n(&gDisplayScanoutHz,__ATOMIC_ACQUIRE);
+    r.scanoutHz=hz==UINT32_MAX?120:hz;
     {
         HostVotes votes;
         r.ddrKbps=g830.host.ddr_kbps;
+        r.ddrLevel=A830DdrLevelForPeak(g830.board->ddr_kbps,g830.board->ddr_levels,gDdrNeeds[DdrDisplay].peak);
     }
     adreno830_board_dark_report(&r);
 }
-/* With the idle votes down under the DDR bit: the held vote moved to the floor in force (dark: lower; lit again: back up). Caller holds
- * the host-vote mutex (HostVotes). */
-void darkDdrSync()
+__attribute__((noinline)) void darkTurn()
 {
-    if(!gIdleVotes.down || !(gIdleAppliedMask&A830IdleVotesDdr) || !(g830.host.held&Sm8750RpmhHeldDdr))return;
-    const uint32_t want=adreno830_ddr_kbps(darkDdrLevel(__atomic_load_n(&gDarkScanoutHz,__ATOMIC_ACQUIRE)));
-    const uint32_t lit=adreno830_ddr_kbps(gIdle.ddrLevel);
-    const uint32_t demand=g830.host.ddr_want_kbps;
-    if(want && (want==demand || A830DarkDdrMove(demand,want,lit)))(void)Sm8750RpmhHostDdr(&g830.host,want);
-}
-void darkTurn()
-{
-    uint32_t hz=0;
-    const uint8_t op=adreno830_board_dark_op(&hz);
-    __atomic_store_n(&gDarkScanoutHz,hz,__ATOMIC_RELEASE);
+    const uint8_t op=adreno830_board_dark_op(nullptr);
     if(op==A830DarkEnter) {
         if(!adreno830_board_dark_step(A830DarkEnterBegin))return;
         __atomic_store_n(&gDarkActive,true,__ATOMIC_RELEASE);
@@ -3341,10 +3622,6 @@ void darkTurn()
         __atomic_store_n(&gDarkActive,false,__ATOMIC_RELEASE);
         g830.dcvs.setDarkPark(false);
         if(g830.powerBound() && idleP1Allowed(g830.board))g830.power_state.setLiveSlumber(__atomic_load_n(&gUserP1Ms,__ATOMIC_ACQUIRE));
-        {
-            HostVotes votes;
-            if(!suspendGateShut())darkDdrSync();
-        }
         /* The switch's own state is P0: a GPU the dark branch put to sleep is woken now, before the panel's first frame needs it. */
         bool woke=false;
         int32_t result=0;
@@ -3357,13 +3634,13 @@ void darkTurn()
         darkReport(A830DarkLeave,false,woke,result);
     }
 }
-uint64_t dcvsIdleTick(void *,uint64_t now,bool quiet,uint64_t lastSubmit)
+__attribute__((noinline)) uint64_t dcvsIdleTick(void *,uint64_t now,bool quiet,uint64_t lastSubmit)
 {
     darkTurn();
     /* Mode 1 (A830Idle.h, the run-time switch): with no mask and nothing down this is the daily line as it was: no lock, no look. */
     const uint32_t mask=A830IdleVotesMask(gIdle.mode,A830DarkVotesMask(__atomic_load_n(&gDarkActive,__ATOMIC_ACQUIRE),
                                                                         __atomic_load_n(&gIdleLiveMask,__ATOMIC_ACQUIRE)));
-    /* UniXNU-piano (gpu-slumber): with mode 1's CX-keeping slumber on (or slumbers and wakes not reported yet), the lines below report
+    /* UniXNU-piano (gpu-slumber): with mode 1's full slumber on (or slumbers and wakes not reported yet), the lines below report
      * it as they do mode 2's; the votes part stays as the mask says. */
     const uint32_t p1Ms=g830.powerBound()?g830.power_state.liveSlumberMs():0u;
     const A830PowerStats &p1Stats=g830.power_state.stats();
@@ -3371,21 +3648,23 @@ uint64_t dcvsIdleTick(void *,uint64_t now,bool quiet,uint64_t lastSubmit)
                         (p1Stats.entries!=gIdleReport.seenEntries || p1Stats.wakes!=gIdleReport.seenWakes);
     /* The follow switch controls host DDR and restores its baseline once when disabled. */
     const bool followOn=gIdle.mode==1 && __atomic_load_n(&gFollowOn,__ATOMIC_ACQUIRE)!=0;
-    const bool followActive=followOn && !gFollow.blocked;
-    if(gIdle.mode<2 && !mask && !gIdleVotes.down && !p1Ms && !p1Unseen && !followActive && !gFollow.lowered)return 0;
-    if(followActive)followSampleCpu(now);   /* the DCVS thread's alone; outside the host-vote mutex */
+    const bool owed=__atomic_load_n(&g830.host.ddr_retry,__ATOMIC_ACQUIRE)!=0;   /* any owner's DDR write to send again */
+    if(gIdle.mode<2 && !mask && !gIdleVotes.down && !p1Ms && !p1Unseen && !followOn && !gFollow.lowered && !owed)return 0;
+    if(followOn)followSampleCpu(now);   /* the DCVS thread's alone; outside the host-vote mutex */
     /* UniXNU-piano (A830Suspend.h): while a system suspend has the GPU (its gate shut), its votes are the suspend's: nothing here.
      * Looked at again under the host-vote mutex, so a vote of this tick and the suspend's never interleave. */
     HostVotes votes;
     if(suspendGateShut())return 0;
+    const uint32_t sent=g830.host.sent;
     IdleReport &r=gIdleReport;
+    A830IdleEvent e;
     if(!r.periodStart)r.periodStart=now;
     /* The slumbers and wakes A830PowerState counted since the last look (its own counters; their lines from here). */
     const A830PowerStats &ps=g830.power_state.stats();
     while(r.seenEntries<ps.entries) {
         ++r.seenEntries;++r.slumbers;
         if(A830IdleLogged(r.seenEntries)) {
-            A830IdleEvent e{};e.kind=A830IdleEventSlumber;e.count=r.seenEntries;e.us=ps.lastEntryUs;e.ms=p1Ms?p1Ms:gIdle.idleMs;
+            e=A830IdleEvent{};e.kind=A830IdleEventSlumber;e.count=r.seenEntries;e.us=ps.lastEntryUs;e.ms=p1Ms?p1Ms:gIdle.idleMs;
             idleEvent(e);
         }
     }
@@ -3393,7 +3672,7 @@ uint64_t dcvsIdleTick(void *,uint64_t now,bool quiet,uint64_t lastSubmit)
         ++r.seenWakes;++r.wakes;
         if(ps.lastWakeUs>r.maxWakeUs)r.maxWakeUs=ps.lastWakeUs;
         if(A830IdleLogged(r.seenWakes)) {
-            A830IdleEvent e{};e.kind=A830IdleEventWake;e.count=r.seenWakes;e.us=ps.lastWakeUs;
+            e=A830IdleEvent{};e.kind=A830IdleEventWake;e.count=r.seenWakes;e.us=ps.lastWakeUs;
             e.ms=(ps.sleptNs-r.seenSleptNs)/1000000u;   /* asleep since the last look (one sleep but for a burst) */
             idleEvent(e);
         }
@@ -3401,15 +3680,15 @@ uint64_t dcvsIdleTick(void *,uint64_t now,bool quiet,uint64_t lastSubmit)
     r.seenSleptNs=ps.sleptNs;
     if(ps.slumberBlocked && !r.slumberOffSaid) {
         r.slumberOffSaid=true;
-        A830IdleEvent e{};e.kind=A830IdleEventSlumberOff;e.count=ps.failures;e.result=int32_t(ps.lastError);e.us=ps.lastStep;
+        e=A830IdleEvent{};e.kind=A830IdleEventSlumberOff;e.count=ps.failures;e.result=int32_t(ps.lastError);e.us=ps.lastStep;
         idleEvent(e);
     }
     uint64_t next=0;
     bool again=false;
     /* Restore DDR before applying the idle mask. */
-    if(!followActive && gFollow.lowered)followRestore();
+    if(!followOn && gFollow.lowered)followRestore();
     A830IdleAction action=A830IdleKeep;
-    if(followActive) {
+    if(followOn) {
         /* The follow's need at an idle GPU is the idle votes' level: they take nothing down; votes they hold down come up, to the need. */
         action=gIdleVotes.down?A830IdleUp:A830IdleKeep;
     } else {
@@ -3420,7 +3699,7 @@ uint64_t dcvsIdleTick(void *,uint64_t now,bool quiet,uint64_t lastSubmit)
     if(action==A830IdleDown) {
         const int rc=idleVotesDown(mask);
         gIdleVotes.done(action,rc==Sm8750RpmhOk,now,lastSubmit);
-        A830IdleEvent e{};
+        e=A830IdleEvent{};
         if(rc==Sm8750RpmhOk) {
             gIdleAppliedMask=mask;
             ++r.downs;r.downSince=now;
@@ -3432,12 +3711,12 @@ uint64_t dcvsIdleTick(void *,uint64_t now,bool quiet,uint64_t lastSubmit)
             idleEvent(e);
         }
     } else if(action==A830IdleUp) {
-        const int rc=followActive?followVotes(true,&next):idleVotesUp();
+        const int rc=followOn?followVotes(now,true,&next):idleVotesUp();
         if(now>gIdleVotes.downAt)gIdleDownClosedNs+=now-gIdleVotes.downAt;
         gIdleVotes.done(action,rc==Sm8750RpmhOk,now,lastSubmit);
         gIdleAppliedMask=0;
         if(again && rc==Sm8750RpmhOk)next=now+1000000u;   /* the switch changed: the new mask's Down at the next look */
-        A830IdleEvent e{};
+        e=A830IdleEvent{};
         if(r.downSince) {r.downNs+=now-r.downSince;e.ms=(now-r.downSince)/1000000u;r.downSince=0;}
         if(rc==Sm8750RpmhOk) {
             ++r.ups;
@@ -3449,17 +3728,16 @@ uint64_t dcvsIdleTick(void *,uint64_t now,bool quiet,uint64_t lastSubmit)
         }
     }
     /* gpu-votes-follow: the look with the switch on (after the idle votes' Up, which already voted the need), or the way back. */
-    if(followActive && action!=A830IdleUp) {
-        const bool fresh=!gFollow.ddrKbps;   /* the switch just came on (or after a restore) */
-        (void)followVotes(fresh,&next);
+    if(followOn && action!=A830IdleUp) {
+        const bool fresh=!gFollow.have;   /* the switch just came on (or after a restore) */
+        (void)followVotes(now,fresh,&next);
     }
-    darkDdrSync();   /* UniXNU-piano (piano-dark-idle bit 1): a held DDR vote follows the floor in force (the scan-out's rate, the mode) */
     /* Once a minute, when anything happened in it: the summary (every transition past the logged ones is only counted here). */
     if(now-r.periodStart>=60000000000ull) {
         uint64_t down=r.downNs;
         if(r.downSince)down+=now-r.downSince;
         if(r.downs || r.ups || r.slumbers || r.wakes || gFollow.periodVotes) {
-            A830IdleEvent e{};e.kind=A830IdleEventSummary;e.ms=(now-r.periodStart)/1000000u;
+            e=A830IdleEvent{};e.kind=A830IdleEventSummary;e.ms=(now-r.periodStart)/1000000u;
             e.downs=r.downs;e.ups=r.ups;e.slumbers=r.slumbers;e.wakes=r.wakes;e.maxWakeUs=r.maxWakeUs;
             e.downPermille=uint32_t(down*1000u/(now-r.periodStart));
             e.follows=gFollow.periodVotes;
@@ -3471,16 +3749,22 @@ uint64_t dcvsIdleTick(void *,uint64_t now,bool quiet,uint64_t lastSubmit)
     }
     idleStatePublish(now);
     followPublish();
+    const uint64_t retry=ddrRetry(now,sent);
+    if(retry && (!next || retry<next))next=retry;
     return next;
 }
 #endif
 void dcvsPollFaults(void *)
 {
     if(g830.gmu.interruptsOff() || !g830.gmu.interruptsWired())g830.gmu.pollFatal();
-    g830.smmu.poll();
+    g830.smmu.watchdog();
     /* Without 332 (annibale profile, or turned off by the storm guard) nobody runs the fence interrupt's retire call:
      * completed jobs are retired here, once a second, so they never pin buffers or job slots (waiters poll on their own). */
-    if(!g830.irq.attached() || g830.irq.off())native_adreno_retire_completed();
+    if(!g830.irq.attached() || g830.irq.off()) {
+        g830.rings.look();
+        native_adreno_retire_completed();
+        g830.power_state.noteRetired();
+    }
 }
 void dcvsMemoryRow(void *,uint32_t *pool,uint32_t *used,uint32_t *imports,uint32_t *coherent)
 {
@@ -3492,6 +3776,28 @@ void dcvsMemoryRow(void *,uint32_t *pool,uint32_t *used,uint32_t *imports,uint32
     Adreno830StatusClients clients{};
     adreno830_status_clients(native_adreno_client_tick(&clients)?&clients:nullptr);
 }
+/* What the governor times a displayed frame with: the GPU's work that its fence ended, and the panel's rate. */
+bool dcvsRan(void *,uint32_t fence,uint64_t *since,uint64_t *done)
+{
+    A830Run run{};
+    if(!g830.fence.ran(fence,&run))return false;
+    *since=a830AbsToNs(run.since);*done=a830AbsToNs(run.done);
+    return true;
+}
+bool dcvsFence(void *,uint32_t fence,bool *issued)
+{
+    const NativeAdrenoFenceLine &line=g830.submit.line();
+    *issued=line.issuedFence(fence);
+    return line.passed(fence);
+}
+#ifdef ADRENO830_MACOS
+uint32_t dcvsPanelHz(void *)
+{
+    const uint32_t hz=__atomic_load_n(&gDisplayScanoutHz,__ATOMIC_ACQUIRE);
+    return hz==UINT32_MAX?0:hz;   /* no report yet */
+}
+#endif
+
 /* Once a second: the ring's queue over the last period (A830Fence's meter) for the run page's IRQ and MEM rows (ARCHITECTURE
  * 4.13.5), then the ramoops meter line's window (on the diagnostic pages at most one line a minute, only a changed one; M14 P0). */
 void dcvsQueueRow(void *)
@@ -3522,14 +3828,6 @@ void dcvsQueueRow(void *)
              * compositor frame queued behind an app frame from GPU saturation (RCA-frame-pacing-1220 round 3). */
             queue.fw_jobs,queue.fw_avg_us,queue.fw_max_us,queue.fw_over4);
 #ifdef ADRENO830_MACOS
-#ifndef ADRENO830_HOST_TEST
-        if(gQualification.r3b()) {
-            NativeAdrenoDispatchStats dispatch{};
-            const bool owned=native_adreno_dispatch_stats(dispatch);
-            qualLog("R3b SCHED at-us=%llu owner=%u display=%u ordinary=%u overtakes=%u fair=%u throttled=%u",
-                    nowUs(),unsigned(owned),dispatch.display,dispatch.ordinary,dispatch.overtakes,dispatch.fair,dispatch.throttled);
-        }
-#endif
         HostVotes votes;
 #endif
         qualLog("R3a ACK at-us=%llu l1=%u l2=%u l3=%u l4=%u l5=%u l6=%u l7=%u l8=%u l9=%u l10=%u l11=%u last=%08x hfi-vote-fail=%u host-sent=%u host-fail=%u host-held=%x mx=%u cx=%u ddr=%u gpu-peak=%d",
@@ -3545,16 +3843,26 @@ extern "C" size_t adreno830_cp_timing_line(char *out,size_t bytes)
 {
     A830Fence *fence=A830Fence::instance();
     PianoTemporary<a830cptiming::Reader> reader;
-    if(!fence || !out || !bytes || !reader)return 0;
+    if(!fence || !g830.board || !out || !bytes || !reader)return 0;
     a830cptiming::Reader &r=reader.get();
     r.report=fence->cpTimingReport(r.scratch);
     const size_t n=a830cptiming::Format(r.text,sizeof r.text,r.report);
     if(!n || n>=bytes)return 0;
     memcpy(out,r.text,n+1);
-    const int added=snprintf(out+n,bytes-n,"prologue_skips=%llu irq_wake_max_us=%llu smmu_poll_wakes=%llu smmu_poll_cancels=%llu\n",
-                             (unsigned long long)g830.ring.prologueSkips(),
+    /* W-025: the GMU's two lines (336 HFI, 337 AO) as delivered, the HFI answer waits 336 woke and the poll steps taken without it. */
+    const A830GmuReport &gr=g830.gmu.report();
+    const A830HfiStats &hs=g830.hfi.stats();
+    const int added=snprintf(out+n,bytes-n,"prologue_skips=%llu irq_wake_max_us=%llu smmu_cb0_watchdog_faults=%llu smmu_cb2_watchdog_faults=%llu "
+                             "smmu_cb0_irqs=%llu smmu_cb2_irqs=%llu gmu_hfi_irqs=%u gmu_ao_irqs=%u hfi_wakes=%u hfi_irq_waits=%u hfi_polls=%u "
+                             "gmu_irq_missed=%u gmu_irq_silent=%u\n",
+                             (unsigned long long)ringPrologueSkips(),
                              (unsigned long long)(a830AbsToNs(fence->irqWakeMax())/1000),
-                             (unsigned long long)g830.smmu.gpuPollWakes(),(unsigned long long)g830.smmu.gpuPollCancels());
+                             (unsigned long long)g830.smmu.watchdogFaultCount(g830.board->cb_gpu),(unsigned long long)g830.smmu.watchdogFaultCount(g830.board->cb_gmu),
+                             (unsigned long long)g830.smmu.irqCount(g830.board->cb_gpu),(unsigned long long)g830.smmu.irqCount(g830.board->cb_gmu),
+                             __atomic_load_n(&gr.hfi_irqs,__ATOMIC_RELAXED),__atomic_load_n(&gr.ao_irqs,__ATOMIC_RELAXED),
+                             __atomic_load_n(&gr.hfi_wakes,__ATOMIC_RELAXED),__atomic_load_n(&hs.irq_waits,__ATOMIC_RELAXED),
+                             __atomic_load_n(&hs.polls,__ATOMIC_RELAXED),__atomic_load_n(&hs.irq_missed,__ATOMIC_RELAXED),
+                             __atomic_load_n(&hs.irq_silent,__ATOMIC_RELAXED));
     return added>0 && size_t(added)<bytes-n?n+size_t(added):0;
 }
 extern "C" void adreno830_cp_timing_reset(void)
@@ -3824,6 +4132,32 @@ void qualificationService(void *,uint64_t now) {
     }
 }
 void qualificationSample(void *,uint64_t now,const Sm8750TsensSample *gpu) {gQualification.sample(now,*gpu);}
+#ifdef ADRENO830_MACOS
+/* static as config: its 104 bytes stay off stageDcvs's frame; the idle switch is read at every call. */
+static A830DcvsOps gDcvsOps;
+/* Own frames: the stack event records and the host-vote lock are not live in stageDcvs's (384-byte -Wframe-larger-than). */
+__attribute__((noinline)) void idleFloorVote(Adreno830Device *d,uint32_t &hostFloorKbps)
+{
+    HostVotes votes(d);
+    const uint32_t floor=adreno830_ddr_kbps(gIdle.ddrLevel);
+    if(floor<d->host.ddr_want_kbps) {
+        A830IdleEvent e{};e.kind=A830IdleEventFloor;
+        e.result=Sm8750RpmhHostDdr(&d->host,floor);
+        if(e.result==Sm8750RpmhOk)gIdleDdrFloorKbps=hostFloorKbps=floor;
+        idleEvent(e);
+    }
+}
+__attribute__((noinline)) void idleRailIdle(Adreno830Device *d)
+{
+    HostVotes votes(d);
+    const int rc=Sm8750RpmhHostRailsIdle(&d->host,gIdle.railVlvl);
+    if(rc!=Sm8750RpmhOk) {
+        (void)Sm8750RpmhHostRails(&d->host,int(d->board->knobs.rails));
+        A830IdleEvent e{};e.kind=A830IdleEventRailFloorFailed;e.result=rc;
+        idleEvent(e);
+    }
+}
+#endif
 IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
 {
     const Adreno830Board *b=d->board;
@@ -3849,16 +4183,6 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
     if(b->qualification_fullopp && (!fullopp || !config.qualificationR3b))
         return refuse(f,A830S10StepDcvs,A830ReasonArgument,0,b->qualification_fullopp,1,kIOReturnBadArgument);
     config.governor=b->knobs.dcvs!=0;
-    /* gpu/fullopp1 (ANALYSIS.md 3.2): pagani-gpu-governor=2, KGSL's open constants: 10 ms windows on the timer (no TE windows), the idle
-     * rule at 80 ms (the idle timer), no 734 MHz sustain limit, the race to the top without needing the input floor. The Step 82 cap
-     * (A830DcvsConfig::KgslSustainKhz) held every real load at 734 MHz on the tablet and is off again (smooth-1220 round 7). */
-    if(b->dcvs_governor) {
-        if(b->dcvs_governor!=2)return refuse(f,A830S10StepDcvs,A830ReasonArgument,0,b->dcvs_governor,2,kIOReturnBadArgument);
-        config.kgsl=true;config.windowMs=10;config.idleMs=80;config.sustainKhz=0;
-    }
-    if(b->input_floor_mhz && (b->input_floor_mhz<160 || b->input_floor_mhz>1100))
-        return refuse(f,A830S10StepDcvs,A830ReasonArgument,0,b->input_floor_mhz,1100,kIOReturnBadArgument);
-    config.inputFloorKhz=b->input_floor_mhz*1000u;
     // Use the 342 MHz control without a load generator; thermal and sticky limits still apply.
     config.minMhz=b->qualification_exit_test?342:b->knobs.dcvs_min_mhz;
     config.maxMhz=b->knobs.dcvs_max_mhz;
@@ -3867,44 +4191,34 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
     config.thermalTargetDeci=int32_t(b->knobs.ttarget)*10;   /* pagani-gpu-ttarget (S0 checked 50..100 C) */
     config.fixedLevel=uint8_t(b->knobs.perf);
     config.acd=d->acd_running;   /* P3 (pagani-gpu-acd=1): the AOP took val 1 and the GMU acknowledged the ACD table */
-    /* No 734 MHz burst cap below the selected OPP maximum. Step 82's cap (smooth-1220 round 4) never released a real load: at 734 MHz the
-     * bench, caspin blur, the Apps grid and Weather average 30-63 % busy and never hold >= 90 % for the 12 windows its climb needs
-     * (pad1 traces, tests/dcvs_traces_82.h; testReplay82Traces). A new cap ships only with a climb rule that passes those replays. */
-    config.sustainKhz=0;
     config.abVote=d->hfi.abSupported();
     config.initialLevel=d->level;config.initialBus=d->bus;
     config.hostBootKbps=adreno830_ddr_kbps(b->knobs.ddr_boot);
     config.hostFloorKbps=adreno830_ddr_kbps(b->knobs.ddr_floor);
     const A830DcvsTable table={d->votes.level,d->votes.levels,b->ddr_kbps,b->ddr_levels};
 #ifdef ADRENO830_MACOS
-    config.activeIdleMin=gIdle.activeMin && gIdle.mode==1 && fullopp && b->qualification_daily==1 && config.kgsl &&
+    config.activeIdleMin=gIdle.activeMin && gIdle.mode==1 && fullopp && b->qualification_daily==1 &&
                          config.governor && config.minMhz==222;
     gIdleVotes=A830IdleVotes{};gIdleReport=IdleReport{};
     gIdleAppliedMask=0;gIdleDownClosedNs=0;gIdleState=IdleStateWords{};
-    gFollow=FollowState{};gFollowWords=FollowStateWords{};
+    gFollow=FollowState{};gFollowWords=FollowStateWords{};gDdrRetryAt=0;
     gIdleDdrFloorKbps=config.hostFloorKbps;
     /* Mode 2: the boot bandwidth vote goes now that the GMU votes the GPU's own (S5, and at every wake): the host DDR vote falls to
      * the display's floor for the rest of the boot, unless pagani-gpu-ddr-floor chose a floor. A failed vote keeps the boot vote. */
-    if(gIdle.mode>=2 && !(b->flags&(1u<<Adreno830KnobDdrFloor))) {
-        HostVotes votes(d);
-        const uint32_t floor=adreno830_ddr_kbps(gIdle.ddrLevel);
-        if(floor && floor<d->host.ddr_want_kbps) {
-            A830IdleEvent e{};e.kind=A830IdleEventFloor;
-            e.result=Sm8750RpmhHostDdr(&d->host,floor);
-            if(e.result==Sm8750RpmhOk)gIdleDdrFloorKbps=config.hostFloorKbps=floor;
-            idleEvent(e);
-        }
-    }
-    A830DcvsOps ops={nullptr,dcvsPerfVote,dcvsHostDdr,dcvsPollFaults,dcvsMemoryRow,dcvsQueueRow,
+    if(gIdle.mode>=2 && !(b->flags&(1u<<Adreno830KnobDdrFloor))) idleFloorVote(d,config.hostFloorKbps);
+    A830DcvsOps &ops=gDcvsOps;
+    ops={nullptr,dcvsPerfVote,dcvsHostDdr,dcvsPollFaults,dcvsMemoryRow,dcvsQueueRow,
         gIdle.mode>=1?+[](void *context,uint64_t now,bool quiet,uint64_t lastSubmit) {
             const uint64_t next=dcvsIdleTick(context,now,quiet,lastSubmit);
             const uint64_t inject=__atomic_load_n(&gQualificationInjectAt,__ATOMIC_ACQUIRE);
             return inject && (!next || inject<next)?inject:next;
         }:nullptr};
     ops.noteLevel=gIdle.mode==1?dcvsNoteLevel:nullptr;   /* gpu-votes-follow: the level the need comes from */
+    ops.panelHz=dcvsPanelHz;
 #else
     A830DcvsOps ops={nullptr,dcvsPerfVote,dcvsHostDdr,dcvsPollFaults,dcvsMemoryRow,dcvsQueueRow};
 #endif
+    ops.ran=dcvsRan;ops.fence=dcvsFence;
     d->tsens_io={nullptr,tsensRead};
     if(config.qualification607) {
 #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
@@ -3938,11 +4252,11 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
             const auto &t=gQualification.thermal();
             [&]() __attribute__((noinline)) {
                 qualLog("R3b FULL v2 top=%u mhz=%u acd=%s soft=%d cool=%d hard=%d halt=%d skin25=%u,%d,%d skin45=%u,%d,%d xo=%u,%d,%d "
-                        "xo-hard=%d governor=%s floor-mhz=%u",unsigned(gQualification.top()),unsigned(b->knobs.dcvs_max_mhz),
+                        "xo-hard=%d floor-mhz=%u",unsigned(gQualification.top()),unsigned(b->knobs.dcvs_max_mhz),
                         d->acd_running?"on":b->knobs.acd?"refused":"off",int(t.softDeci),int(t.coolDeci),int(t.hardDeci),int(t.haltDeci),
                         unsigned(t.Skin25Level),int(t.Skin25On),int(t.Skin25Off),unsigned(t.Skin45Level),int(t.Skin45On),int(t.Skin45Off),
                         unsigned(t.Skin45Level),int(t.XoOn),int(t.XoOff),int(t.XoHard),
-                        config.kgsl?"kgsl":"r3b",unsigned(config.minMhz));
+                        unsigned(config.minMhz));
             }();
         }
         d->hfi.qualification(true);ops.qualificationFault=qualificationVoteFault;
@@ -3962,15 +4276,7 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
     if(r!=kIOReturnSuccess)return refuse(f,A830S10StepDcvs,A830ReasonArgument,0,uint64_t(r),0,r);
 #ifdef ADRENO830_MACOS
     /* S5 has sent the ARC tables and acknowledged M9. Leave GPU rail changes to the GMU, and keep the APPS floor for shared clients. */
-    {
-        HostVotes votes(d);
-        const int rc=Sm8750RpmhHostRailsIdle(&d->host,gIdle.railVlvl);
-        if(rc!=Sm8750RpmhOk) {
-            (void)Sm8750RpmhHostRails(&d->host,int(b->knobs.rails));
-            A830IdleEvent e{};e.kind=A830IdleEventRailFloorFailed;e.result=rc;
-            idleEvent(e);
-        }
-    }
+    idleRailIdle(d);
 #endif
     /* pagani-gpu-dcvs=0: one GX_BW_PERF_VOTE {perf, bus} and the level stays; =1: the governor. The service thread starts
      * in both modes (recovery, watchdog, fault polls, the status rows). */
@@ -4084,34 +4390,37 @@ int adreno830_ifpc_counter(A830IfpcCounter *out)
     if(!out)return -1;
     *out={};
     if(!g830.powerBound())return -1;
+    out->active=g830.power_state.ifpcActive()?1u:0u;
+    out->negotiated=g830.ifpcNegotiated()?1u:0u;
+    out->fallbacks=__atomic_load_n(&g830.ifpc_fallbacks,__ATOMIC_ACQUIRE);
+    const auto residency=g830.power_state.ifpcResidency();
+    out->offNsMin=residency.offNsMin;
+    out->samples=residency.samples;
+    out->offSamples=residency.offSamples;
+    out->entriesTotalMin=residency.entriesTotalMin;
+    const auto wake=ringWakes();
+    out->wakes=wake.wakes;
+    out->wakeFailures=wake.failures;
+    out->wakeLastUs=wake.lastUs;
+    out->wakeMaxUs=wake.maxUs;
+    out->wakeSumUs=wake.sumUs;
+    for(uint32_t i=0;i<A830IfpcWakeBuckets;++i)out->wakeHist[i]=wake.hist[i];
+    out->keepaliveTimeouts=g830.irq.keepaliveTimeouts();
+    out->gxOff=2;   /* unknown without a successful CX read */
     if(!g830.power_state.accessBegin(false))return 1;
     const IOReturn result=g830.gmu.readIfpc(&out->entries);
     out->boots=g830.gmu.report().boots;
-    out->active=g830.power_state.ifpcActive()?1u:0u;
+    uint32_t clocks=0;
+    if(readDword(A8XX_GMUCX_GFX_PWR_CLK_STATUS,&clocks) && clocks!=UINT32_MAX)
+        out->gxOff=(clocks&A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF)==A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF;
     const auto &cp=g830.cp.record();
     out->hwcgValid=cp.hwcg_snapshot_valid;
     out->hwcgGlobal=cp.hwcg_global_snapshot;
     out->hwcgP2s=cp.hwcg_p2s_snapshot;
+    out->hwcgLoads=cp.hwcg_loads;
+    out->hwcgTimeouts=cp.hwcg_timeouts;
     g830.power_state.accessEnd(false);
     return result==kIOReturnSuccess?0:-2;
-}
-
-Sm8750LlccCpuss adreno830_llcc_cpuss_state()
-{
-    LlccLock lock;
-    if(!lock.mutex)return {};
-    auto state=g830.llcc_cpuss;
-    if(state.result==Sm8750LlccCpussOk || state.result==Sm8750LlccCpussFirmwareActive) {
-        llccRead<false>(nullptr,Sm8750LlccBroadcastOr,SM8750_LLCC_TRP_STATUS(SM8750_LLCC_SCID_CPUSS),&state.trp_status);
-        llccRead<false>(nullptr,Sm8750LlccBroadcastOr,Sm8750LlccWrsEn,&state.wrs);
-    }
-    return state;
-}
-
-Sm8750LlccStatus adreno830_llcc_cpuss_set_wrs(int enable)
-{
-    LlccLock lock;
-    return lock.mutex?Sm8750LlccSetCpussWrs(&cpussIo,&g830.llcc_cpuss,enable):Sm8750LlccPolicy;
 }
 
 #ifdef ADRENO830_MACOS
@@ -4165,7 +4474,7 @@ extern "C" int32_t adreno830_suspend_gpu(uint32_t idleWaitMs,A830SuspendReport *
     return result;
 }
 
-/* Step 2 (PreSleep): the DDR to the keepalive minimum or the display's floor, then the rails (A830Suspend.h). Only with the GPU
+/* Step 2 (PreSleep): remove the GPU's DDR request, then lower its rails (A830Suspend.h). Only with the GPU
  * suspended; a failure puts back what went down. */
 extern "C" int32_t adreno830_suspend_votes(uint8_t scanout,const A830SuspendConfig *config,A830SuspendReport *report)
 {
@@ -4180,11 +4489,9 @@ extern "C" int32_t adreno830_suspend_votes(uint8_t scanout,const A830SuspendConf
     const uint32_t cxWant=h.cx_floor_hlvl?h.cx_want_hlvl:h.cx_hlvl;
     gSaved={true,h.held,h.mx_hlvl,cxWant,h.ddr_want_kbps};
     int rc=Sm8750RpmhOk;
-    if(h.held&Sm8750RpmhHeldDdr) {
-        const uint32_t demand=h.ddr_want_kbps<h.ddr_kbps?h.ddr_want_kbps:h.ddr_kbps;
-        const uint32_t ddr=A830SuspendDdrKbps(demand,scanout,adreno830_ddr_kbps(config->ddrFloorLevel));
-        rc=Sm8750RpmhHostDdr(&h,ddr);
-    }
+    /* PianoDpu reports stop and wake in order. The earlier scanout snapshot can predate a wake vote. */
+    h.gpu_avg_kbps=0;   /* a suspended GPU works on nothing; its first window after the resume measures anew */
+    if(h.held&Sm8750RpmhHeldDdr)rc=Sm8750RpmhHostDdr(&h,0);
     if(!rc && (h.held&Sm8750RpmhHeldRails)) {
         const uint32_t vlvl=A830SuspendRailVlvl(config->railVlvl,scanout);
         const uint32_t mx=A830SuspendRailHlvl(h.res->mx.vlvl,h.res->mx.count,h.mx_hlvl,vlvl);
@@ -4225,7 +4532,7 @@ extern "C" int32_t adreno830_resume_votes(A830SuspendReport *report)
 }
 
 /* Step 4 (kOn): the gate open, the GPU woken now with `wake` (A830PowerState::resume). */
-extern "C" int32_t adreno830_resume_gpu(bool wake,A830SuspendReport *report)
+extern "C" int32_t adreno830_resume_gpu(bool wake,A830SuspendReport *report,A830CxWakeReading *cx)
 {
     A830SuspendReport local{};
     A830SuspendReport *r=report?report:&local;
@@ -4234,85 +4541,11 @@ extern "C" int32_t adreno830_resume_gpu(bool wake,A830SuspendReport *report)
     uint32_t us=0;
     r->result=g830.power_state.resume(wake,&us);
     r->wakeUs=us;
+    if(cx)*cx=gCxWake;
     r->powerPhase=g830.power_state.phase();
     HostVotes votes;
     reportVotes(r,false);reportVotes(r,true);
     return r->result;
-}
-
-/* L2 stage 2 (piano-gpu-sleep-ddr=1): the AMC's standing words, named and classed (L2S2P-DDR: the probe rides this KC).
- * Sm8750RpmhAmcBcm reads DRV2's ACTIVE TCSes under the lock; Sm8750CmdDbAt names each address from the snapshot S0 took
- * (its aux gives the VCD, the sort key of the set; an address it cannot name sorts last, its own slot, and is voted
- * anyway); a clock / XO-class name is marked (A830SleepDdrClockClass) so the sleep set leaves it out. */
-extern "C" uint32_t adreno830_amc_standing(A830SleepBcm *out,uint32_t max)
-{
-    if(!out || !max)return 0;
-    Sm8750RpmhCmd cmds[Sm8750RpmhMaxCommands];
-    Sm8750RpmhResult r;
-    const uint32_t n=Sm8750RpmhAmcBcm(g830.host.drv2,cmds,Sm8750RpmhMaxCommands,&r);
-    const Sm8750CmdDb *db=adreno830_cmd_db();
-    uint32_t count=0;
-    for(uint32_t i=0;i<n && count<max;++i) {
-        A830SleepBcm &b=out[count];
-        b=A830SleepBcm{};
-        b.addr=cmds[i].addr;b.word=cmds[i].data;
-        Sm8750CmdDbAddr at;
-        if(db && Sm8750CmdDbAt(db,cmds[i].addr,&at)==Sm8750RpmhOk) {
-            for(uint32_t c=0;c<9;++c)b.name[c]=at.name[c];
-            b.unit=at.unit;b.width=at.width;b.aux8=at.aux8;
-            if(at.aux8)b.vcd=at.vcd;                      /* no aux: 0; the set's sort slots the unnamed itself */
-        }
-        b.clock=A830SleepDdrClockClass(b.name);
-        ++count;
-    }
-    return count;
-}
-
-/* L2 stage 2 (piano-gpu-sleep-ddr=1): the sleep set's BCMs as they stand at the flush (L2S2P-DDR: 2 -> 7 entries): the
- * three host BCMs as held, then the AMC's standing words (the boot chain's bandwidth BCMs and CN0) that the host three
- * do not cover. The board logs the names and leaves the clock-class words out (A830SleepDdrVotes). */
-extern "C" uint32_t adreno830_sleep_ddr_bcms(A830SleepBcm *out,uint32_t max,uint32_t *kbps)
-{
-    HostVotes votes;
-    const Sm8750RpmhHost &h=g830.host;
-    if(kbps)*kbps=h.held&Sm8750RpmhHeldDdr?h.ddr_kbps:0;
-    if(!out || max<A830SleepDdrHostBcm || !h.res || !(h.held&Sm8750RpmhHeldDdr) || h.ddr_retry || !gSaved.valid)return 0;
-    Sm8750RpmhRequest req;
-    if(Sm8750RpmhHostDdrRequest(h.res,h.ddr_kbps,&req)!=Sm8750RpmhOk || req.count!=3)return 0;
-    static const char *const names[3]={"SH0","MC0","ACV"};
-    const uint8_t vcd[3]={h.res->sh0.vcd,h.res->mc0.vcd,h.res->acv.vcd};
-    uint32_t count=0;
-    for(uint32_t i=0;i<A830SleepDdrHostBcm;++i) {
-        A830SleepBcm &b=out[count++];
-        b=A830SleepBcm{};
-        b.addr=req.cmd[i].addr;b.vcd=vcd[i];b.word=req.cmd[i].data;
-        for(uint32_t c=0;names[i][c] && c<8;++c)b.name[c]=names[i][c];
-    }
-    static A830SleepBcm amc[A830SleepDdrAmcBcm]; // HostVotes guard
-    const uint32_t namc=adreno830_amc_standing(amc,A830SleepDdrAmcBcm);
-    for(uint32_t i=0;i<namc && count<max;++i) {
-        bool seen=false;
-        for(uint32_t j=0;j<count;++j)seen=seen||out[j].addr==amc[i].addr;
-        if(!seen)out[count++]=amc[i];
-    }
-    return count;
-}
-
-/* L2 stage 3 (piano-sleep-cx=1): the host CX/MX rails as the same kernel table's entries. gSaved is what this PreSleep's
- * suspend lowered (votesDown); its levels are exactly what PostResume puts back through the ACTIVE votes before kOn wakes
- * the GPU, so the WAKE TCS restores the same level as it comes back with the CPU subsystem. cx.lvl first, then mx.lvl
- * (after the DDR set's entries: tcs3's first command stays MC0). asleep 0: the retention corner, hlvl 0, the votes gone;
- * awake the saved level. A rail with no saved level (already at 0: sleep would equal wake, the kernel refuses) or no
- * address is left out. */
-extern "C" uint32_t adreno830_sleep_cx_entries(A830SleepVote *out,uint32_t max)
-{
-    HostVotes votes;
-    const Sm8750RpmhHost &h=g830.host;
-    if(!out || max<2 || !gSaved.valid || !h.res || !(h.held&Sm8750RpmhHeldRails))return 0;
-    uint32_t count=0;
-    if(gSaved.cx && h.res->cx.present && h.res->cx.addr)out[count++]={h.res->cx.addr,0u,gSaved.cx};
-    if(count<max && gSaved.mx && h.res->mx.present && h.res->mx.addr)out[count++]={h.res->mx.addr,0u,gSaved.mx};
-    return count;
 }
 
 extern "C" void adreno830_host_votes(uint32_t *ddrKbps,uint32_t *cxVlvl,uint32_t *mxVlvl,bool *votesDown)
@@ -4337,7 +4570,7 @@ extern "C" void adreno830_start_reset(void)
     gQualificationInjectAt=0;gQualificationInjectionScheduled=false;gQualificationExitTest=0;
 #ifdef ADRENO830_MACOS
     gSaved=SuspendSaved{};   /* UniXNU-piano */
-    gPcieDdrFloorKbps=gVideoDdrFloorKbps=0;
+    for(auto &need:gDdrNeeds)need={};
 #endif
 
     memset(&cmdDbSnapshot,0,sizeof cmdDbSnapshot);
@@ -4407,15 +4640,28 @@ extern "C" void adreno830_idle_votes_state(A830IdleVotesState *state)
         state->cxVlvl=h.res?railVlvl(h.res->cx,h.cx_hlvl):0u;
         state->mxVlvl=h.res?railVlvl(h.res->mx,h.mx_hlvl):0u;
         state->ddrKbps=h.ddr_kbps;
+        state->ddrRetry=h.ddr_retry;
+        state->ddrLevel=g830.board?A830DdrLevelForPeak(g830.board->ddr_kbps,g830.board->ddr_levels,h.ddr_kbps):0;
+        if(h.held&Sm8750RpmhHeldDdr) {
+            state->displayAvgKbps=h.display_ddr.avg_kbps;
+            state->displayPeakKbps=h.display_ddr.peak_kbps;
+            state->avgKbps=h.ddr_avg_kbps;
+            state->gpuAvgKbps=h.gpu_avg_kbps;
+        }
     }
     state->downMs=__atomic_load_n(&w.downMs,__ATOMIC_ACQUIRE);
     const FollowStateWords &fw=gFollowWords;
     state->follow=gIdle.mode==1?__atomic_load_n(&gFollowOn,__ATOMIC_ACQUIRE):0u;
     state->followCpuMhz=__atomic_load_n(&gFollowCpuMhz,__ATOMIC_ACQUIRE);
-    state->followBlocked=__atomic_load_n(&fw.blocked,__ATOMIC_ACQUIRE);
     state->followReason=__atomic_load_n(&fw.reason,__ATOMIC_ACQUIRE);
     state->followLevel=__atomic_load_n(&fw.level,__ATOMIC_ACQUIRE);
     state->followDdrLevel=__atomic_load_n(&fw.ddrLevel,__ATOMIC_ACQUIRE);
+    const uint8_t displayLevel=g830.board?
+        A830DdrLevelForPeak(g830.board->ddr_kbps,g830.board->ddr_levels,state->displayPeakKbps):0;
+    if(state->follow && displayLevel>state->followDdrLevel) {
+        state->followDdrLevel=displayLevel;
+        state->followReason=A830FollowDisplay;
+    }
     state->followCpuSeenMhz=__atomic_load_n(&fw.cpuMhz,__ATOMIC_ACQUIRE);
     state->followVotes=__atomic_load_n(&fw.votes,__ATOMIC_ACQUIRE);
     state->followFailures=__atomic_load_n(&fw.failures,__ATOMIC_ACQUIRE);
@@ -4439,7 +4685,7 @@ extern "C" int adreno830_votes_follow_cpu_set(uint32_t mhz)
     adreno830_dark_kick();
     return 0;
 }
-/* UniXNU-piano (gpu-slumber, A830Idle.h): mode 1's CX-keeping slumber at run time. Any thread; the DCVS thread's next look (A830PowerState::
+/* UniXNU-piano (gpu-slumber, A830Idle.h): mode 1's full slumber at run time. Any thread; the DCVS thread's next look (A830PowerState::
  * tick, at most a second away while the GPU is quiet) acts on it. Switching off leaves a sleeping GPU asleep until its next submission. */
 extern "C" int adreno830_idle_p1_set(uint32_t value)
 {
@@ -4453,41 +4699,67 @@ extern "C" int adreno830_idle_p1_set(uint32_t value)
     if(g830.power_env.wake)g830.power_env.wake(g830.power_env.context);   /* the service thread looks at once */
     return 0;
 }
-/* UniXNU-piano (piano-dark-idle bit 1): the board's slot callback (any context: only a wake) and PianoDpu's raise. */
+/* UniXNU-piano (piano-dark-idle bit 1): the board's slot callback (any context: only a wake). */
 extern "C" void adreno830_dark_kick(void)
 {
     if(g830.power_env.wake)g830.power_env.wake(g830.power_env.context);
 }
-extern "C" int adreno830_dark_scanout_raise(uint32_t hz)
+extern "C" int adreno830_display_scanout(uint32_t hz)
 {
-    if(!g830.powerBound() || !hz)return 0;
-    /* Published by PianoDpu before this call: the DCVS thread's next look reads the higher rate too. */
-    if(hz>__atomic_load_n(&gDarkScanoutHz,__ATOMIC_ACQUIRE))__atomic_store_n(&gDarkScanoutHz,hz,__ATOMIC_RELEASE);
-    HostVotes votes;
-    if(suspendGateShut() || !(g830.host.held&Sm8750RpmhHeldDdr))return 0;
-    const uint8_t level=darkDdrLevel(hz);
-    const uint32_t want=adreno830_ddr_kbps(level);
-    if(!want)return 0;
-    const uint32_t demand=g830.host.ddr_want_kbps;
-    const int rc=Sm8750RpmhHostDdr(&g830.host,want>demand?want:demand);
+    int rc=Sm8750RpmhOk;
+    {
+        HostVotes votes;
+        __atomic_store_n(&gDisplayScanoutHz,hz,__ATOMIC_RELEASE);
+        if(votes.mutex)rc=syncDdrNeeds(g830.host);
+        else {
+            /* Stage S1 may have installed the mutex and read the earlier rate while this call was coming in. */
+            HostVotes joined;
+            if(joined.mutex)rc=syncDdrNeeds(g830.host);
+        }
+    }
+    if(rc!=Sm8750RpmhOk && g830.powerBound())adreno830_dark_kick();
     return rc==Sm8750RpmhOk?0:-1;
 }
-/* Preserve both DMA clients' floors across each other's changes and GPU idle transitions. */
-static int setDdrFloor(uint32_t &floor,uint32_t kbps)
+extern "C" void adreno830_initial_display_scanout(uint32_t hz)
 {
     HostVotes votes;
-    if(!votes.mutex)return kbps?kIOReturnNotReady:kIOReturnSuccess;
-    floor=kbps;
-    if(g830.host.res && Sm8750RpmhHostDdrFloor(&g830.host,sharedDdrFloorKbps())!=Sm8750RpmhOk)return kIOReturnIOError;
-    return kbps && !(g830.host.held&Sm8750RpmhHeldDdr)?kIOReturnNotReady:kIOReturnSuccess;
+    uint32_t unknown=UINT32_MAX;
+    if(votes.mutex) {
+        __atomic_compare_exchange_n(&gDisplayScanoutHz,&unknown,hz,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
+        (void)syncDdrNeeds(g830.host);
+    }
 }
+/* A need stands until its owner changes it, whatever the GPU, the other owners or a system suspend do. */
+static int setDdrNeed(DdrUser user,Sm8750BandwidthRate need)
+{
+    int rc;
+    bool held;
+    {
+        HostVotes votes;
+        if(!votes.mutex)return need.peak?kIOReturnNotReady:kIOReturnSuccess;
+        gDdrNeeds[user]=need;
+        rc=syncDdrNeeds(g830.host);
+        held=g830.host.held&Sm8750RpmhHeldDdr;
+    }
+    if(rc!=Sm8750RpmhOk) {
+        if(g830.powerBound())adreno830_dark_kick();
+        return kIOReturnIOError;
+    }
+    return need.peak && !held?kIOReturnNotReady:kIOReturnSuccess;
+}
+/* The bus masters' needs (Sm8750BandwidthVotes.h): the Wi-Fi link states the stock cnss row's average and its peak, video the same
+ * number twice (Linux iris with the vpu3x multiplier 1), storage a peak alone as Linux ufs-qcom does (icc_set_bw(icc_ddr, 0, mem_bw)). */
 extern "C" int adreno830_pcie_ddr_floor(uint32_t kbps)
 {
-    return setDdrFloor(gPcieDdrFloorKbps,kbps);
+    return setDdrNeed(DdrPcie,{kbps?A830PcieDdrAvgKbps:0u,kbps});
 }
 extern "C" int adreno830_video_ddr_floor(uint32_t kbps)
 {
-    return setDdrFloor(gVideoDdrFloorKbps,kbps);
+    return setDdrNeed(DdrVideo,{kbps,kbps});
+}
+extern "C" int adreno830_storage_ddr_floor(uint32_t kbps)
+{
+    return setDdrNeed(DdrStorage,{0,kbps});
 }
 // The host's CX vote is shared with CDSP during PAS. Serialize the floor
 // with the normal active, idle and system-suspend requests.
@@ -4517,6 +4789,12 @@ extern "C" void adreno830_idle_p1_state(A830IdleP1State *state)
     state->gxOff=__atomic_load_n(&s.gxOffSeen,__ATOMIC_RELAXED);
     state->gxOn=__atomic_load_n(&s.gxStillOn,__ATOMIC_RELAXED);
     state->sleptMs=__atomic_load_n(&s.sleptNs,__ATOMIC_RELAXED)/1000000u;
+    const A830IrqStats irq=g830.irq.stats();
+    const A830GmuReport &gmu=g830.gmu.report();
+    state->gated[0]=irq.gated;
+    for(unsigned i=0;i<2;++i)state->gated[1+i]=__atomic_load_n(&gmu.gated[i],__ATOMIC_RELAXED);
+    state->gated[3]=irq.cx_gated;
+    state->lineErrors=__atomic_load_n(&gmu.line_errors,__ATOMIC_RELAXED);
 }
 #endif
 extern "C" uint32_t adreno830_skin_profile() {return __atomic_load_n(&gSkinProfile,__ATOMIC_ACQUIRE);}
@@ -4550,13 +4828,13 @@ extern "C" size_t adreno830_gpu_state(char *out,size_t size)
     const uint32_t recoveries=powerBound?g830.recovery.recoveries():0;
     snprintf(out,size,"%s resumes=%u resume_lvl=%u hfi_dep=%s hfi_fallbacks=%u thermal_hold=%u hold_reason=%s "
              "faulted_zones=%02x missing_zones=%02x zone_episodes=%u zone_exclusions=%u zone_recoveries=%u "
-             "smmu_faults=%llu recover_events=%u pf_recovers=%u pf_charged_single=%u faults_terminated=%llu recoveries=%u lost_events=%u",
+             "smmu_faults=%llu recover_events=%u faults_terminated=%llu recoveries=%u lost_events=%u",
              gGpuState[at][0]?gGpuState[at]:"none (the fullopp guard has not reported yet)",
              __atomic_load_n(&dcvs.resumes,__ATOMIC_RELAXED),__atomic_load_n(&dcvs.lastResumeLevel,__ATOMIC_RELAXED),
              dep==BootHfiLinux?"linux":dep==BootHfiKgsl?"kgsl":"none",fallbacks,unsigned(hold&1u),
              kThermalHoldNames[why<=6?why:0],unsigned(hold>>16)&255u,unsigned(hold>>24)&255u,unsigned(hold>>32),
              unsigned(uint32_t(zones)),unsigned(zones>>32),static_cast<unsigned long long>(smmuFaults),
-             g830.recovery.recoverEvents(),g830.recovery.pageFaultRecovers(),g830.recovery.pageFaultChargedSingle(),
+             g830.recovery.recoverEvents(),
              static_cast<unsigned long long>(terminated),recoveries,g830.recovery.lostEvents());
     return strlen(out);
 }

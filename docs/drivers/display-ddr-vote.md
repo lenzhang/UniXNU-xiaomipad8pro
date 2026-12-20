@@ -24,3 +24,20 @@ The native Linux KMS path calls its margin-adjusted fetch **average** and sets i
 Commit `9f69e4d6e` introduced the 2000‰ headroom when adding idle GPU votes. Its message describes “twice the … scanout” as a conservative choice above Linux’s display votes and cites no underrun, flicker, or fault that it cured. The later 144 Hz underrun during mode qualification is documented in [Piano DPU M3 bandwidth at 144 Hz](dpu-m3-bandwidth.md). That path now has its own MM0 and timing transition sequencing.
 
 The archive `visible-1220/s4/step0/bench/C84-thermal.txt` has 23 recorded samples. S1–S22 show the host at 18,597,656 kB/s, index 11, with `reason=gpu`; S23 shows 6,671,875 kB/s, index 5, with `reason=display`. CPU ICC was ready throughout. The pre-benchmark `static-reads.txt` shows 8,171,875 kB/s, index 6, at GPU level 9. These are software requests. The capture lacks the CPU overlay’s applied request and a hardware DDR frequency measurement.
+
+## Driver behavior and readback
+
+PianoDpu sends its current rate to PianoA830 before a faster timing or a restart. It updates the request after a verified down-switch or rollback, and withdraws it after both internal INTF engines stop. Its inherited boot timing is 120 Hz. The existing backlight-only blanking path keeps fetching pixels and retains the vote. The panel sleep path clears its contribution when fetch stops, including during system suspend. PreSleep removes the GPU’s host base when GPU suspend runs. On resume, PianoA830 restores the GPU base and PianoDpu restores the display request for the first fetch. The CPU and ADSP overlays, the existing WLAN and codec base floor, and the GMU’s own firmware vote remain independent of the display’s lifetime.
+
+Piano adds the display’s channel-normalized X to the existing non-display host base X and takes the maximum Y. The CPU overlay continues to contribute zero X and its own Y. `machdep.piano_gpu_idle_votes_state` reports the acknowledged display pair as `display_avg_kbps` and `display_peak_kbps`. `ddr_kbps` is the host peak before the CPU and ADSP overlays. `ddr_level` is the first GPU table index that can cover that peak, a diagnostic for the software request.
+
+| Internal mode | Display average (kB/s) | Display peak (kB/s) | Host peak index with other requests zero |
+| --- | ---: | ---: | ---: |
+| 120 Hz | 3,280,896 | 4,257,792 | 3 |
+| 60 Hz | 1,640,448 | 4,257,792 | 3 |
+| 144 Hz | 3,937,075 | 5,109,350 | 3 |
+| Fetch stopped | 0 | 0 | 0 (BCM keepalive) |
+
+For the attended check, record the host state and `machdep.piano_cpufreq_state` together while the lit desktop is quiet. On the 120 Hz mode expect `ddr_level=3 ddr_kbps=4257792 display_avg_kbps=3280896 display_peak_kbps=4257792` when the remaining host consumers are at or below the display peak. At 60 Hz expect the same peak and index with `display_avg_kbps=1640448`. Confirm that both display fields reach zero on panel stop and come back on wake.
+
+Before and after the C84 GPU benchmark, blur animation, and video run, capture `machdep.piano_dpu_snapshot` when available, `machdep.piano_dpu_present_timing`, GPU/SoC state and fault logs. Require zero increases in INTF underruns, display and GPU faults, and latch timeouts. Match brightness, refresh, battery state and workload for before/after idle readings. Compare steady die temperature and signed `AppleSmartBattery.InstantAmperage` while unplugged. Capture the actual DDR frequency when the hardware exposes it.

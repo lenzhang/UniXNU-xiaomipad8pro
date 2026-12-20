@@ -1824,6 +1824,60 @@ static void test_cpu_icc(void)
     puts("PASS: CPU ICC merge, retained completion and restoration");
 }
 
+static void test_display_ddr(void)
+{
+    Sm8750RpmhResources res;
+    load(&Default);
+    CHECK(!Sm8750RpmhResourcesParse(&db, &res));
+    Rsc *m = rsc_new(3, 16);
+    Sm8750RpmhIo io = rsc_io(m);
+    Sm8750RpmhHost host;
+    Sm8750RpmhHostInit(&host, &io, &res);
+    const Sm8750RpmhBandwidth hz120 = {3280896, 4257792}, hz60 = {1640448, 4257792}, off = {0, 0};
+    const uint32_t addresses[] = {0x50008, 0x50004, 0x50000};
+    CHECK(!Sm8750RpmhHostDisplayDdr(&host, hz120) && !m->nsent);
+    CHECK(!Sm8750RpmhHostDdr(&host, 0) && host.ddr_kbps == 4257792);
+    check_sent(&m->sent[0], 3, 5, addresses, (const uint32_t[]){
+        Sm8750BcmCommand(1, 1, 1640, 8515), Sm8750BcmCommand(0, 1, 820, 4257), 0x60000001});
+    CHECK(!Sm8750RpmhHostDisplayDdr(&host, hz60) && m->nsent == 2 && host.ddr_kbps == 4257792);
+    check_sent(&m->sent[1], 3, 5, addresses, (const uint32_t[]){
+        Sm8750BcmCommand(1, 1, 820, 8515), Sm8750BcmCommand(0, 1, 410, 4257), 0x60000001});
+    CHECK(!Sm8750RpmhHostDisplayDdr(&host, hz60) && m->nsent == 2);
+    m->complete_ms = Sm8750RpmhPolls + 1;
+    CHECK(Sm8750RpmhHostDisplayDdr(&host, off) == Sm8750RpmhTimeout && host.ddr_retry);
+    CHECK(host.display_ddr.avg_kbps == 1640448 && host.ddr_kbps == 4257792);
+    rsc_delay(m, 1000);
+    m->complete_ms = 1;
+    CHECK(!Sm8750RpmhHostDisplayDdr(&host, off) && !host.ddr_retry && !host.ddr_kbps);
+    check_sent(&m->sent[m->nsent - 1], 3, 5, addresses, (const uint32_t[]){0x60004001, 0x20004001, 0x40000000});
+
+    /* Exercise all DDR indices, including every GPU nominal bus level, with the display average added to X. */
+    CHECK(!Sm8750RpmhHostDisplayDdr(&host, hz120));
+    for (unsigned level = 1; level < sizeof(DdrKbps) / sizeof(*DdrKbps); ++level) {
+        const uint32_t gpu = DdrKbps[level];
+        const uint32_t peak = level <= 2 ? 4257792 : gpu;
+        CHECK(!Sm8750RpmhHostDdr(&host, gpu) && host.ddr_kbps == peak);
+        const uint32_t sh0_x = 1640 + gpu / 500, mc0_x = 820 + gpu / 1000;
+        const uint32_t sh0_y = peak / 500, mc0_y = peak / 1000, max = Sm8750RpmhBcmVoteMask;
+        check_sent(&m->sent[m->nsent - 1], 3, 5, addresses, (const uint32_t[]){
+            Sm8750BcmCommand(1, 1, sh0_x < max ? sh0_x : max, sh0_y < max ? sh0_y : max),
+            Sm8750BcmCommand(0, 1, mc0_x < max ? mc0_x : max, mc0_y < max ? mc0_y : max), 0x60000001});
+    }
+    CHECK(!Sm8750RpmhHostDdr(&host, 0));
+    m->read_response = Sm8750BcmCommand(1, 1, 820, 4257);
+    const Sm8750RpmhRequest cpu = {
+        .cmd = {{res.mc0.addr, Sm8750BcmCommand(1, 1, 0, 10944)}}, .count = 1, .wait_mask = 1,
+    };
+    Sm8750RpmhResult result;
+    CHECK(!Sm8750RpmhCpuIcc(&io, &cpu, 0, &result));
+    CHECK(!Sm8750RpmhHostDisplayDdr(&host, hz60));
+    CHECK(m->sent[m->nsent - 1].data[1] == Sm8750BcmCommand(0, 1, 410, 10944));
+    CHECK(!Sm8750RpmhHostDisplayDdr(&host, off));
+    CHECK(m->sent[m->nsent - 1].data[1] == Sm8750BcmCommand(0, 1, 1, 10944));
+    CHECK(!Sm8750RpmhCpuIcc(&io, NULL, 0, &result));
+    free(m);
+}
+
 int main(void)
 {
     test_cmd_db_copy();
@@ -1862,6 +1916,7 @@ int main(void)
     test_host_cdsp_cx_proxy();
 #endif
     test_cpu_icc();
+    test_display_ddr();
     puts("PASS: SM8750 RPMh cmd-db lookups, DRV-2 ACTIVE TCS protocol, DRV-2 lock and host vote policy");
     return 0;
 }

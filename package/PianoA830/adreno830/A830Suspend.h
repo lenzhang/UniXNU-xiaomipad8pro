@@ -36,7 +36,6 @@ struct A830SuspendConfig {
     bool enabled=false;          /* piano-gpu-suspend=1 */
     uint32_t idleWaitMs=500;     /* piano-gpu-suspend-idle-ms: quiet within this or the suspend goes on without the GPU (50..2000) */
     uint32_t railVlvl=0x140;     /* piano-gpu-suspend-rails: host CX/MX while suspended (RPMh vlvl); 0: the rails' votes gone */
-    uint8_t ddrFloorLevel=5;     /* the display's DDR floor while it scans (piano-gpu-idle-ddr's level) */
     bool eagerWake=true;         /* piano-gpu-suspend-wake: wake the GPU in kOn (0: the first submission wakes it) */
     uint32_t wakeBoundMs=100;    /* piano-gpu-suspend-wake-ms: a wake slower than this is reported as over the bound */
     uint32_t displayWaitMs=300;  /* PreSleep: how long to wait for PianoDpu's panel sleep to finish (it runs on its own thread) */
@@ -45,14 +44,6 @@ struct A830SuspendConfig {
     bool sleepCx=false;          /* piano-sleep-cx=1 (UniXNU-piano, 2026-11-30): the host CX/MX rails into that same set (L2 stage 3) */
     uint32_t failTest=0;         /* piano-gpu-suspend-fail-test=N: suspend N counts as a failed entry, the GPU untouched (a test) */
 };
-
-/* The DDR vote while suspended: 0 kBps (Sm8750RpmhHostDdr's keepalive minimum: SH0/MC0 x = y = 1, ACV off) once the scanout
- * stopped; else the display's floor, never above what is held (a held vote below the floor stays). */
-static inline uint32_t A830SuspendDdrKbps(uint32_t heldKbps,uint8_t scanout,uint32_t floorKbps)
-{
-    if(scanout==A830ScanoutStopped)return 0;
-    return floorKbps && floorKbps<heldKbps?floorKbps:heldKbps;
-}
 
 /* The rails' RPMh level while suspended: the configured one, but at least the lit panel's while the scanout is not known stopped. */
 static inline uint32_t A830SuspendRailVlvl(uint32_t railVlvl,uint8_t scanout)

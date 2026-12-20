@@ -642,17 +642,16 @@ instance owns the mode.
 | Bit | Driver (slot) | While dark | Lit again |
 |---|---|---|---|
 | 0 (1) display | PianoDpu (`dpu`) | its idle refresh's dark state at the configured `dark_hz` (default 30 Hz) with the built-in presentation pair, or the 120 Hz VFP family's 10 Hz floor otherwise. Input does not raise it while dark. Publishes `piano-display-scanout` and `piano-display-scanout-hz` | the display-on call raises to 120 Hz and waits for it, then the slot reports lit |
-| 1 (2) GPU | PianoA830 (`gpu`) | the CX-keeping slumber after 100 ms of quiet (mode 1's `piano_gpu_idle_p1` path, where it may run), the idle votes' DDR bit on and their floor the scan-out's at its published rate (10 Hz: a lower level than the lit 120 Hz level 5), the DCVS service thread parked (60 s) while slumbering | the switch's own slumber time and mask, the DDR vote back at the lit floor, a slumbering GPU woken |
+| 1 (2) GPU | PianoA830 (`gpu`) | the CX-keeping slumber after 100 ms of quiet (mode 1's `piano_gpu_idle_p1` path, where it may run), the idle votes' DDR bit on, with the DCVS service thread parked (60 s) while slumbering | the switch's own slumber time and mask, with a slumbering GPU woken |
 | 2 (4) CPU | PianoThermal (`cpu`) | the external-power floors released (CPU `perfFloorKhz`, GPU `darkGpuPowerState`: governor instead of floor), the governor's tick 250 ms (the warm, clock and fast tiers keep theirs), the firmware level check every 10 s | floors and tick back in the same poll, then the report |
 | 3 (8) pollers | PianoPower ADSP thread (`adsp`), policy thread (`charger`), PianoInput (`power-key`), PianoWifi (`wifi`), PianoBluetooth (`bt`) | ADSP slice 200 ms with no reply pending and nothing moved for 1 s (an audio stream keeps 20 ms); policy floor 1 s; power-key idle poll 100 ms; Wi-Fi ASPM L1 asked and its back-off cap 20 ms; Bluetooth back-off cap 10 ms (a live link never backs off) | the lit values, the thread's wait ended at once |
 
 **Order.** Dark follows NativeGopDisplay's display-power message going off. Lit is the **pre-lit point**: in NativeGopDisplay's power
 change, before PianoDpu's display-on call (its up-switch) and before the backlight, the block's `dark` is cleared, every dark slot moved
 to "leaving" and messaged, and NativeGopDisplay waits up to 100 ms (`kLitWaitMs`) for every slot but PianoDpu's to report lit; then
-PianoDpu's display-on call (120 Hz verified), the display-power message, the backlight. So the GPU's DDR vote is back at the lit floor
-before the panel scans at 120 Hz; a PianoDpu up-switch at any other time (a setting written, a failure's recovery, a mode call) raises the
-GPU's vote itself first (`DarkIdle::scanoutRaise`, PianoA830's `piano-gpu-scanout-raise`). The pollers' branches are a word each: their
-callbacks switch them and end the thread's wait at once. A wait that ends at its bound is counted (`lit_timeouts`, the slots in
+PianoDpu's display-on call (120 Hz verified), the display-power message, and the backlight. PianoDpu sends its DDR request before
+raising the rate or restarting fetch. The display vote follows the scanout timing independently of the dark mode.
+The pollers' callbacks switch their settings and end their waits at once. [Display DDR vote](drivers/display-ddr-vote.md) A wait that ends at its bound is counted (`lit_timeouts`, the slots in
 `last_timeout_slots`, the driver's `late`); the backlight then goes on anyway.
 
 **Wake latency (worst case, added by the mode).** Touch and keyboard: none (their dark polling is their own, `piano-touch`/`piano-keyboard`,

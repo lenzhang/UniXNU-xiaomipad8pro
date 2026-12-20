@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* host-test: A830PowerState.cpp A830Recovery.cpp A830Dcvs.cpp platform/sm8750/Sm8750Tsens.c
- * UniXNU-piano: the GPU's part of a system suspend (A830Suspend.h, piano-gpu-suspend=1). Both passes: the targets (the DDR at the
- * display's floor while it scans, the keepalive minimum once it stopped, never above what is held; the rails at least NOM_L1 while
+ * UniXNU-piano: the GPU's part of a system suspend (A830Suspend.h, piano-gpu-suspend=1). Both passes: the rail targets (at least NOM_L1 while
  * it scans, 0 only on request and only with the scanout stopped, the hlvl of each table never above the held one) and the suspend's
  * state machine (kOff, PreSleep, PostResume, kOn in every order the system can give them, the refusals, the block after a failed
  * entry, the wake bound). ADRENO830_MACOS pass: A830PowerState's gate against the register model: the full slumber's exact sequence
@@ -16,12 +15,6 @@
 
 static void testTargets()
 {
-    /* The DDR: level 11's 18.6 GB/s held, the display's level 5 floor. */
-    CHECK(A830SuspendDdrKbps(18597656,A830ScanoutRunning,6671875)==6671875);
-    CHECK(A830SuspendDdrKbps(18597656,A830ScanoutUnknown,6671875)==6671875);
-    CHECK(A830SuspendDdrKbps(18597656,A830ScanoutStopped,6671875)==0);
-    CHECK(A830SuspendDdrKbps(5285156,A830ScanoutRunning,6671875)==5285156);   /* below the floor already: kept */
-    CHECK(A830SuspendDdrKbps(18597656,A830ScanoutRunning,0)==18597656);       /* no floor known: kept */
     /* The rails' vlvl. */
     CHECK(A830SuspendRailVlvl(0x140,A830ScanoutRunning)==0x140 && A830SuspendRailVlvl(0,A830ScanoutRunning)==0x140);
     CHECK(A830SuspendRailVlvl(0,A830ScanoutUnknown)==0x140 && A830SuspendRailVlvl(0,A830ScanoutStopped)==0);
@@ -361,13 +354,13 @@ int main()
     testFromP0();
     testRefusals();
     testFromSlumber();
-    std::printf("PASS: system suspend (UniXNU-piano): the DDR and rail targets, the DDR's sleep-set entries and their gate, the CX/MX gate, the four-step machine in every order with its "
+    std::printf("PASS: system suspend (UniXNU-piano): the rail targets, the DDR's sleep-set entries and their gate, the CX/MX gate, the four-step machine in every order with its "
                 "refusals and block, the power state's gate (full slumber from P0, from a CX-keeping slumber, kept from a full one; "
                 "no wake, tick or submission while shut, a waiting submission without the mutex; busy, holder, lost, unfinished "
                 "recovery and failed entry refused with nothing changed or with the recovery; resume with and without the wake) "
                 "(%u checks)\n",gChecks);
 #else
-    std::printf("PASS: system suspend (UniXNU-piano): the DDR and rail targets, the DDR's sleep-set entries and their gate, the CX/MX gate, the four-step machine (%u checks)\n",gChecks);
+    std::printf("PASS: system suspend (UniXNU-piano): the rail targets, the DDR's sleep-set entries and their gate, the CX/MX gate, the four-step machine (%u checks)\n",gChecks);
 #endif
     return 0;
 }

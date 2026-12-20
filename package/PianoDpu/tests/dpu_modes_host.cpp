@@ -7,6 +7,7 @@
 // The planner's 120 Hz words must be those exactly, and its 60 Hz words DpuRefresh.h's (period 00289b00, DSI total 120b023f).
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. dpu_modes_host.cpp -o /tmp/dpu_modes_host && /tmp/dpu_modes_host
 #include "DpuModes.h"
+#include "DpuBandwidth.h"
 #include "DpuSurvey.h"
 #include <cstdio>
 #include <cstring>
@@ -236,6 +237,26 @@ void testRateGroup()
   // The survey's ID-pin decode and this module order agree.
   check(std::strcmp(rateOrder(1), "B2 then B3") == 0 && std::strcmp(panelModule(1), "p81 35-02-0b") == 0, "ID pin high = BOE, B2 first");
 }
+
+void testScanoutDdr()
+{
+  const auto off = scanoutDdrVote(0);
+  checkEq(off.avg_kbps, 0, "stopped scanout has no average vote");
+  checkEq(off.peak_kbps, 0, "stopped scanout has no peak vote");
+  const auto hz120 = scanoutDdrVote(120);
+  checkEq(hz120.avg_kbps, 3280896, "120 Hz active-frame average");
+  checkEq(hz120.peak_kbps, 4257792, "120 Hz line-time peak");
+  const auto hz60 = scanoutDdrVote(60);
+  checkEq(hz60.avg_kbps, 1640448, "60 Hz halves the frame average");
+  checkEq(hz60.peak_kbps, 4257792, "60 Hz extends VFP and keeps the line-time peak");
+  const auto hz10 = scanoutDdrVote(10);
+  checkEq(hz10.avg_kbps, 273408, "10 Hz dark scanout still fetches");
+  checkEq(hz10.peak_kbps, 4257792, "10 Hz retains the line-time peak");
+  const auto hz144 = scanoutDdrVote(144);
+  checkEq(hz144.avg_kbps, 3937075, "144 Hz active-frame average");
+  checkEq(hz144.peak_kbps, 5109350, "144 Hz line-time peak");
+  checkEq(scanoutDdrVote(UINT32_MAX).peak_kbps, 4257792, "before PianoDpu reports, use inherited firmware timing");
+}
 }  // namespace
 
 int main()
@@ -248,6 +269,7 @@ int main()
   testProgFetch();
   testPlanLimits();
   testRateGroup();
+  testScanoutDdr();
   if (gFailures) {
     std::printf("PianoDpu modes host tests: %u of %u checks FAILED\n", gFailures, gChecks);
     return 1;

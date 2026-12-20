@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
-#include "DpuHw.h"
+#include "DpuModes.h"
 #include "../PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.h"
 
 namespace pianodpu::modes {
@@ -10,6 +10,21 @@ namespace pianodpu::modes {
 constexpr uint32_t scanoutAvgKBps(const Mode &mode)
 {
   return uint32_t(uint64_t(kPanelWidth) * 4 * modeVtotal(mode) * mode.hz * 120 / 100 / 1000);
+}
+
+// Firmware framebuffer OPP: average over the frame, peak over a line time
+// with the SM8750 DPU fetch margin. VFP-only modes retain the same peak.
+constexpr Sm8750RpmhBandwidth scanoutDdrVote(unsigned hz)
+{
+  if (!hz) return {};
+  const Mode family = familyMode(hz);
+  const Mode *mode = family.hz ? &family : &kModes[1];
+  for (const Mode &candidate : kModes)
+    if (candidate.hz == hz) mode = &candidate;
+  return {
+    uint32_t(uint64_t(kPanelWidth) * kPanelHeight * 4 * mode->hz / 1000),
+    scanoutAvgKBps(*mode),
+  };
 }
 
 // The fullscreen NV12 video's fetch (piano-dpu-yuv, docs/drivers/dpu.md "YUV base plane, increment 2"): width * height * 1.5 bytes a

@@ -5,6 +5,12 @@
 #include "Adreno830Device.h"
 #include "platform/sm8750/Sm8750Llcc.h"
 
+#ifdef ADRENO830_MACOS
+extern "C" Sm8750RpmhBandwidth adreno830_board_display_ddr(uint32_t hz);
+extern "C" int adreno830_display_scanout(uint32_t hz);
+extern "C" void adreno830_initial_display_scanout(uint32_t hz);
+#endif
+
 /* The orchestrator: adreno830_start() (declared in Adreno830Board.h) runs the stages S0..S10 of ARCHITECTURE 3.4 in
  * order, records each one in adreno830_status and stops at the first failure: no retry (except the GMU cold boot of S5,
  * at most three attempts with a forced power-off between them, 4.7.3), no rollback of hardware actions (except that a

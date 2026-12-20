@@ -15,7 +15,7 @@
  *
  * The levels:
  *   0: no runtime idle votes.
- *   1: allow runtime idle votes and CX-keeping slumber.
+ *   1: allow runtime idle votes and the full slumber (below).
  *   2: 1, and the boot bandwidth vote goes once the GMU votes the GPU's own (Linux on this GPU drops its boot vote the same way; a
  *      kept one holds the DDR at its top speed): at S10 the host DDR vote falls to the display's floor for the rest of the boot
  *      (unless pagani-gpu-ddr-floor chose a floor), the GMU adding what each GPU level needs (its bus table) while the GPU runs.
@@ -41,23 +41,24 @@ struct A830IdleConfig {
     uint8_t mode=0;            /* piano-gpu-idle: 0, 1 or 2 (above) */
     bool slumber=true;         /* piano-gpu-idle-slumber: with mode 2, also the full slumber */
     uint32_t idleMs=1000;      /* piano-gpu-idle-ms: quiet this long -> the idle votes (and slumber) */
-    uint8_t ddrLevel=5;        /* piano-gpu-idle-ddr: the host DDR bus level while idle (the board computes the default) */
+    uint8_t ddrLevel=0;        /* optional piano-gpu-idle-ddr host base while idle; scanout votes separately */
     uint32_t railVlvl=0x140;   /* piano-gpu-idle-rails: shared host CX/MX floor (0x140 NOM_L1); 0 = keep the bring-up vote */
     bool activeMin=false;      /* piano-gpu-idle-active-min=1: level 1 at active idle on the guarded daily fullopp curve */
     uint8_t liveVotes=0;       /* piano-gpu-idle-votes: mode 1's idle votes at boot (A830IdleVotesRails | A830IdleVotesDdr), 0 none */
-    uint32_t liveSlumberMs=0;  /* piano-gpu-idle-p1: mode 1's CX-keeping slumber at boot, the quiet time in ms (0 off; below) */
+    uint32_t liveSlumberMs=0;  /* piano-gpu-idle-p1: mode 1's full slumber at boot, the quiet time in ms (0 off; below) */
     uint8_t follow=0;          /* piano-gpu-votes-follow: mode 1's host DDR follows need from boot (0 off, 1 on; below) */
     uint32_t followCpuMhz=2400;/* piano-gpu-votes-follow-cpu: the CPU step's threshold in MHz (0 no CPU input; below) */
 };
 
-/* UniXNU-piano (gpu-slumber, 2026-11-29; private GPU-SLUMBER.md): mode 1's CX-keeping slumber as a run-time switch. The daily line
- * configures no slumber (P1 comes from pagani-gpu-slumber or mode 2, and S10 refuses mode 2 on the guarded fullopp curve), so GX, its
- * rail and the GMU stayed up at the floor level all day. With the switch A830PowerState runs its CX-keeping slumber (S1..S9: the GMU
- * stopped through PREPARE_SLUMBER and its RSC's sleep, GX off, CX, the SMMU and the GPU_CC clocks kept) after `ms` of quiet; the next
- * submission, VM map/free or GPU-time read wakes it through the bring-up the recovery runs (gmuStart with the RSC wake, no firmware
- * reload, CP, secure resume). The full collapse (CX off) and IFPC stay off the daily line. machdep.piano_gpu_idle_p1 (root) and
- * piano-gpu-idle-p1=N: 0 off, 1 on after piano-gpu-idle-ms, 100..60000 on after that many ms; anything else refused. A failed entry
- * or wake: the recovery takes the GPU and P1 is off for the boot (A830PowerStats::slumberBlocked). */
+/* UniXNU-piano: mode 1's slumber as a run-time switch, on by default. What an idle GPU costs: after `ms` of quiet A830PowerState runs its
+ * full slumber (S1..S10: the GMU stopped through PREPARE_SLUMBER with no vote and its RSC's sleep, GX off, then the CX GDSC collapsed and
+ * the APPS gfx/gmxc votes taken back), as the reference does for every idle GPU. The next submission, VM map/free or GPU-time read wakes
+ * it: CX up, whether the hardware kept CX read back, the SMMU, the CX timer and the GMU's firmware restored when it did not, then the
+ * bring-up the recovery runs (gmuStart with the RSC wake, CP, secure resume). IFPC (always negotiated, Adreno830Start.cpp S5) collapses GX
+ * 300 us after each submission retires; the slumber is the deeper step after 1000 ms (piano-gpu-idle-ms, the reference's idle time).
+ * machdep.piano_gpu_idle_p1 (root) and piano-gpu-idle-p1=N: 0 off, 1 on after piano-gpu-idle-ms, 100..60000 on after that many ms;
+ * anything else refused. A failed entry or wake: the recovery takes the GPU and the slumber is off for the boot
+ * (A830PowerStats::slumberBlocked). */
 enum : uint32_t {A830IdleP1MinMs=100,A830IdleP1MaxMs=60000};
 /* The switch's value -> the quiet time (ms, 0 off); -1 for a value it refuses. bootMs: piano-gpu-idle-ms (what 1 means). */
 static inline int A830IdleP1Ms(uint32_t value,uint32_t bootMs,uint32_t *ms)
@@ -76,6 +77,8 @@ struct A830IdleP1State {
     uint32_t lastWakeUs,maxWakeUs,lastEntryUs;
     uint32_t gxOff,gxOn;                 /* entries that found GFX_PWR_CLK_STATUS GX off / GX still on after S9 */
     uint64_t sleptMs;                    /* time asleep, the finished sleeps */
+    uint64_t gated[4];                   /* 332, 336, 337, 112 entries that found their gate closed (asleep or recovering) */
+    uint32_t lineErrors;                 /* 336/337: the interrupt controller refused an off or an on */
 };
 
 /* UniXNU-piano (idle-power, 2026-11-29): the idle votes as a run-time switch in mode 1, the daily line's mode (its guarded fullopp
@@ -97,10 +100,13 @@ struct A830IdleVotesState {
     uint32_t downs,ups,failures;    /* since the boot */
     uint64_t downMs;                /* time down since the boot, to the DCVS thread's last look */
     uint32_t cxVlvl,mxVlvl,ddrKbps; /* the host votes now */
-    /* gpu-votes-follow (below): the switch, the CPU threshold, blocked by a failure; what the last look chose and why */
-    uint32_t follow,followCpuMhz,followBlocked;
+    uint32_t ddrLevel,displayAvgKbps,displayPeakKbps; /* applied host peak index and display contribution */
+    uint32_t avgKbps,gpuAvgKbps;    /* applied host average over all channels, the GPU's part of it */
+    /* gpu-votes-follow (below): the switch, the CPU threshold; what the last look chose and why */
+    uint32_t follow,followCpuMhz;
+    uint32_t ddrRetry;              /* the last host DDR write did not complete and is to be sent again */
     uint32_t followReason;          /* A830FollowReason of the DDR choice */
-    uint32_t followLevel;           /* the GMU level the need came from (0: the GPU asleep or recovering) */
+    uint32_t followLevel;           /* the GMU level the GPU ran at (0: asleep or recovering) */
     uint32_t followDdrLevel,followRailsTop;   /* the need's DDR bus level, and the retired GPU rail request field (zero) */
     uint32_t followCpuSeenMhz;      /* the CPU input at the last look (the highest cluster's MHz; 0 none) */
     uint32_t followVotes,followFailures;      /* host votes the follow sent, failed ones; since the boot */
@@ -115,36 +121,37 @@ struct A830IdleVotesState {
  * A830Votes.h, the same as Linux a6xx_gmu_rpmh_arc_votes_init / dep_votes_init and KGSL), its own CX (500/650 MHz at LOW_SVS/SVS) and
  * its DDR (the level's bus-freq, Linux's opp-peak-kBps) through the GPU's RSC. The host votes are the HLOS's for everything else that
  * has no voter of its own on this system: the lit panel's scanout and MDP (MMCX under CX), UFS, and the CPU (no CPU bandwidth monitor).
- * With the switch, on the DCVS thread at each look, from the GMU level the DCVS voted (A830DcvsOps::noteLevel):
- *   DDR  = the highest of: the display's scanout floor (A830IdleConfig::ddrLevel, level 5 on piano); the GPU level's qcom,bus-min (what
- *          KGSL's bus DCVS never goes below at that level; 7 at 832 MHz, 11 from 967 MHz on); the CPU step (any cluster at or above
- *          followCpuMhz: level A830FollowCpuLevel; at or above followCpuMhz + A830FollowCpuTopMhz: the top), used when CPU ICC
- *          is unavailable. CPU ICC otherwise votes actual CPU demand through the shared APPS voter. Never above the vote S5 left
- *          (the boot level, 11 on the daily line).
- * A failed vote or switching off restores the DDR baseline. While the switch is on it owns the host DDR vote. machdep.piano_gpu_votes_follow
+ * With the switch, on the DCVS thread at each look:
+ *   peak: the host's own part is the higher of the configured idle base (A830IdleConfig::ddrLevel) and the CPU step (any cluster at or
+ *          above followCpuMhz: level A830FollowCpuLevel; at or above followCpuMhz + A830FollowCpuTopMhz: the top), used when CPU ICC is
+ *          unavailable. CPU ICC otherwise votes through the shared APPS voter. It is capped at S5's vote (normally level 11). The GPU's
+ *          peak, with its deadline and touch boosts and its thermal ceiling, is the bus level the GMU votes itself: the host does not
+ *          repeat it, or DRAM stays at the GPU's rate while GX is collapsed between two frames (Linux a6xx_gmu.c, "remove the bus
+ *          quota").
+ *   average: what the GPU's work moves (A830DcvsOps::noteLevel), which no GMU vote carries on the daily profile, added to the averages
+ *          of the display, storage, PCIe, video and Wi-Fi (Sm8750BandwidthVotes.h). A new number is sent when it makes the whole vote ask for another DDR level: a higher one
+ *          at once, a lower one, or no work at all, once it has held for A830FollowLessMs (Linux icc-bwmon: 16 windows of 4 ms).
+ * Switching off restores the DDR baseline. A write that did not complete (the RSC still busy with a CPU vote) is sent again, for
+ * every owner of the host DDR vote. While the switch is on it owns the host's own part of that vote. machdep.piano_gpu_votes_follow
  * (root, 0|1), machdep.piano_gpu_votes_follow_cpu (root, 0 or 1000..5000 MHz), the fields above. */
-enum : uint32_t {A830FollowCpuPollMs=200,A830FollowCpuLevel=8,A830FollowCpuTopMhz=800,
+enum : uint32_t {A830FollowLessMs=64,A830FollowCpuPollMs=200,A830FollowCpuLevel=8,A830FollowCpuTopMhz=800,
                  A830FollowCpuMinMhz=1000,A830FollowCpuMaxMhz=5000};
 enum A830FollowReason : uint8_t {
-    A830FollowOff=0,       /* the switch is off (or the follow is blocked): the votes are the boot's */
-    A830FollowDisplay=1,   /* the display's floor */
-    A830FollowGpu=2,       /* the GPU level's bus-min */
+    A830FollowOff=0,       /* the switch is off: the votes are the boot's */
+    A830FollowDisplay=1,   /* the idle base or the independent display peak */
+    A830FollowGpu=2,       /* the average of the GPU's work on top of the others' */
     A830FollowCpu=3,       /* the CPU step */
     A830FollowCpuTop=4,    /* the CPU's top step */
-    A830FollowFailed=5,    /* a vote failed: the top, no follow for the boot */
 };
 /* The switch's CPU value: 0 (no CPU input) or A830FollowCpuMinMhz..A830FollowCpuMaxMhz; false for anything else. */
 static inline bool A830FollowCpuValid(uint32_t mhz) {return !mhz || (mhz>=A830FollowCpuMinMhz && mhz<=A830FollowCpuMaxMhz);}
 
 struct A830FollowNeed {uint8_t ddrLevel,reason;};
-/* The need for one look. gmuLevel: the DCVS's (0 asleep); busMin: that level's qcom,bus-min; floorLevel: the
- * display's; topLevel: the level S5 left (the follow never asks more); cpuMhz: the
+/* The host's own peak for one look. floorLevel: the optional idle base; topLevel: the level S5 left (the follow never asks more); cpuMhz: the
  * highest cluster clock (0 unknown); cpuStepMhz: the fallback threshold when the CPU ICC voter is unavailable. */
-static inline A830FollowNeed A830FollowNeedOf(uint8_t gmuLevel,uint8_t busMin,uint8_t floorLevel,uint8_t topLevel,
-    uint32_t cpuMhz,uint32_t cpuStepMhz)
+static inline A830FollowNeed A830FollowNeedOf(uint8_t floorLevel,uint8_t topLevel,uint32_t cpuMhz,uint32_t cpuStepMhz)
 {
     A830FollowNeed need{floorLevel,A830FollowDisplay};
-    if(gmuLevel && busMin>need.ddrLevel) {need.ddrLevel=busMin;need.reason=A830FollowGpu;}
     if(cpuStepMhz && cpuMhz>=cpuStepMhz) {
         const uint8_t cpu=cpuMhz>=cpuStepMhz+A830FollowCpuTopMhz?topLevel:uint8_t(A830FollowCpuLevel);
         if(cpu>need.ddrLevel) {need.ddrLevel=cpu;need.reason=cpuMhz>=cpuStepMhz+A830FollowCpuTopMhz?A830FollowCpuTop:A830FollowCpu;}
@@ -153,17 +160,12 @@ static inline A830FollowNeed A830FollowNeedOf(uint8_t gmuLevel,uint8_t busMin,ui
     return need;
 }
 
-/* The display scanout's DDR floor: the lowest level of the bus table (kBps, ascending) holding the scanout's read rate (width x height x
- * bytesPerPixel x hz) times marginPermille / 1000; the top level when none does. *scanoutKbps (may be null) gets the scanout's own rate. */
-static inline uint8_t A830IdleScanoutLevel(const uint32_t *kbps,uint8_t levels,uint32_t width,uint32_t height,uint32_t bytesPerPixel,
-    uint32_t hz,uint32_t marginPermille,uint32_t *scanoutKbps)
+/* Diagnostic index for an exact request on the ascending GPU DDR table. */
+static inline uint8_t A830DdrLevelForPeak(const uint32_t *kbps,uint8_t levels,uint32_t peakKbps)
 {
-    const uint64_t rate=uint64_t(width)*height*bytesPerPixel*hz/1000;   /* kBps */
-    const uint64_t need=rate*marginPermille/1000;
-    if(scanoutKbps)*scanoutKbps=rate>0xffffffffu?0xffffffffu:uint32_t(rate);
     if(!kbps || !levels)return 0;
     for(uint8_t level=0;level<levels;++level)
-        if(kbps[level]>=need)return level;
+        if(kbps[level]>=peakKbps)return level;
     return uint8_t(levels-1);
 }
 
@@ -242,7 +244,8 @@ enum A830IdleEventKind : uint8_t {
     A830IdleEventFloor,     /* S10, mode 2: the boot DDR vote dropped to the display's floor (result 0) or could not (result) */
     A830IdleEventFollow,    /* gpu-votes-follow: a change of the followed votes (count: the follow's votes; us: the GMU level;
                                result: the A830FollowReason); logged as A830IdleLogged says, the rest in the summary */
-    A830IdleEventFollowFailed, /* a followed vote failed (result: the Sm8750Rpmh status): the top, no follow for the boot */
+    A830IdleEventDdrFailed, /* a host DDR write did not complete (result: the Sm8750Rpmh status; count: since the boot); it is sent
+                               again. Logged as A830IdleLogged says */
     A830IdleEventRailFloorFailed, /* S10 rail handoff failed; restoration of the bring-up vote was attempted */
 };
 struct A830IdleEvent {
@@ -259,7 +262,7 @@ struct A830IdleEvent {
 
 /* UniXNU-piano (piano-dark-idle bit 1, 2026-11-29; package/include/PianoDarkIdle.h, docs/power.md "Dark idle"): the GPU's display-off
  * mode. While the display is dark and machdep.piano_dark_idle has bit 1 the DCVS service thread takes the dark branch at its next look:
- *   - the CX-keeping slumber after A830DarkSlumberMs (100 ms) of quiet (mode 1's run-time switch, where it may run: idleP1Allowed);
+ *   - the full slumber after A830DarkSlumberMs (100 ms) of quiet (mode 1's run-time switch, where it may run: idleP1Allowed);
  *   - the idle votes' DDR bit on whatever the switch says, and their DDR floor the scan-out's at its published rate (PianoDpu's slot:
  *     10 Hz with bit 0) instead of the lit 120 Hz one; never a vote above the lit floor (the DCVS owns those);
  *   - the service thread parked while the GPU slumbers and nothing is pending (A830DarkParkDeadline): no 1 s status look.
@@ -269,7 +272,7 @@ struct A830IdleEvent {
 enum : uint32_t {A830DarkSlumberMs=100,A830DarkParkMs=60000};
 enum A830DarkOp : uint8_t {A830DarkNone=0,A830DarkEnter=1,A830DarkLeave=2};
 enum A830DarkStep : uint8_t {A830DarkEnterBegin=0,A830DarkEnterEnd=1,A830DarkLeaveDone=2};
-/* The CX-keeping slumber's quiet time in force (0 off): dark and allowed: A830DarkSlumberMs; else the switch's own. */
+/* The slumber's quiet time in force (0 off): dark and allowed: A830DarkSlumberMs; else the switch's own. */
 static inline uint32_t A830DarkSlumber(bool dark,bool allowed,uint32_t userMs)
 {
     return dark && allowed?uint32_t(A830DarkSlumberMs):userMs;
@@ -278,16 +281,6 @@ static inline uint32_t A830DarkSlumber(bool dark,bool allowed,uint32_t userMs)
 static inline uint32_t A830DarkVotesMask(bool dark,uint32_t userMask)
 {
     return dark?(userMask|A830IdleVotesDdr)&A830IdleVotesAll:userMask&A830IdleVotesAll;
-}
-/* The idle DDR floor in force: the scan-out's level at its published rate while dark (0 Hz: unknown, the lit floor), never above lit. */
-static inline uint8_t A830DarkDdrLevel(bool dark,uint8_t litLevel,uint8_t scanoutLevel,uint32_t scanoutHz)
-{
-    return dark && scanoutHz && scanoutLevel<litLevel?scanoutLevel:litLevel;
-}
-/* With the idle votes down: move the held DDR vote to the floor in force? Only between floors at or below the lit one. */
-static inline bool A830DarkDdrMove(uint32_t heldKbps,uint32_t wantKbps,uint32_t litKbps)
-{
-    return wantKbps && heldKbps!=wantKbps && heldKbps<=litKbps && wantKbps<=litKbps;
 }
 /* The service thread's next deadline: parked (now + A830DarkParkMs, or an earlier idle-votes deadline) while the mode holds, the GPU
  * slumbers and nothing is pending; else `next` as computed. Never earlier than `next`. */
@@ -313,15 +306,12 @@ extern "C" {
 #endif
 /* piano-dark-idle bit 1 (above): the board's slot (weak defaults in Adreno830Start.cpp: nothing to do, the host tests). op: what to do
  * now (A830DarkOp; *scanoutHz the published scan-out rate, 0 unknown); step: the slot's transitions (true: done, false for EnterBegin /
- * EnterEnd: do not enter / undo); level: the DDR floor of a scan-out at hz (0xff: unknown). kick wakes the service thread. */
+ * EnterEnd: do not enter / undo). kick wakes the service thread. */
 uint8_t adreno830_board_dark_op(uint32_t *scanoutHz);
 bool adreno830_board_dark_step(uint8_t step);
-uint8_t adreno830_board_scanout_level(uint32_t hz);
 void adreno830_board_dark_report(const A830DarkReport *report);
 void adreno830_dark_kick(void);
-/* PianoDpu's raise before a faster scan-out (the board's piano-gpu-scanout-raise): the host DDR vote at least the floor for hz, now. */
-int adreno830_dark_scanout_raise(uint32_t hz);
-/* A live PCIe link's DDR floor (PianoWifi, the board's piano-ddr-floor): folded into every host DDR vote while set. */
+/* A live PCIe link's DDR floor (PianoWifi, the board's piano-ddr-floor): part of every host DDR vote while set. */
 int adreno830_pcie_ddr_floor(uint32_t kbps);
 int adreno830_video_ddr_floor(uint32_t kbps);
 /* Board hooks (board/PianoA830Board.cpp, PianoA830.cpp); weak defaults in Adreno830Start.cpp: mode 0 and no line. */
@@ -330,7 +320,7 @@ void adreno830_board_idle_event(const A830IdleEvent *event);
 /* The run-time switch (Adreno830Start.cpp). set: 0, or -1 for a mask above A830IdleVotesAll or outside mode 1. */
 int adreno830_idle_votes_set(uint32_t mask);
 void adreno830_idle_votes_state(A830IdleVotesState *state);
-/* The CX-keeping slumber's switch (Adreno830Start.cpp). set: 0; -1 a value A830IdleP1Ms refuses; -2 outside mode 1, before the power
+/* The slumber's switch (Adreno830Start.cpp). set: 0; -1 a value A830IdleP1Ms refuses; -2 outside mode 1, before the power
  * state is bound, or on the strict R3b line (pagani-gpu-r3b=1 without pagani-gpu-daily=1). */
 int adreno830_idle_p1_set(uint32_t value);
 void adreno830_idle_p1_state(A830IdleP1State *state);
