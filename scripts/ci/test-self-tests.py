@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Host tests for the self-test runner's discovery, scheduling and duration summary."""
+"""Host tests for the self-test runner's discovery, scheduling, cleanup and duration summary."""
 import importlib.util
 import io
 import os
@@ -89,6 +89,37 @@ class SuiteTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn('stdout\ufffd', output)
         self.assertIn('stderr', output)
+
+    def test_timeout_removes_private_tmpdir_after_kill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parent_tmpdir = root / 'tmp'
+            parent_tmpdir.mkdir()
+            script = root / 'test-example.py'
+            script.write_text(
+                'import os, signal, time\n'
+                'from pathlib import Path\n'
+                'def on_term(*_):\n'
+                '    Path("received-term").touch()\n'
+                'signal.signal(signal.SIGTERM, on_term)\n'
+                'tmp = Path(os.environ["TMPDIR"])\n'
+                '(tmp / "left-behind").write_text("test data")\n'
+                'print(tmp, flush=True)\n'
+                'time.sleep(10)\n'
+                'Path("finished").touch()\n'
+            )
+            with patch.object(self_tests, 'ROOT', root), patch.object(self_tests, 'TIMEOUT', 1), \
+                 patch.object(tempfile, 'tempdir', str(parent_tmpdir)), \
+                 patch.dict(os.environ, {'TMPDIR': str(parent_tmpdir)}):
+                _, ok, _, output = self_tests.run_one('py', script.name, None)
+
+            self.assertFalse(ok, output)
+            timeout, child_tmpdir = output.splitlines()
+            self.assertEqual(timeout, 'timeout after 1 s')
+            self.assertEqual(Path(child_tmpdir).parent, parent_tmpdir)
+            self.assertTrue((root / 'received-term').is_file())
+            self.assertFalse((root / 'finished').exists())
+            self.assertEqual(list(parent_tmpdir.iterdir()), [])
 
     def test_timed_out_wrapper_stops_its_background_jobs(self):
         paths = (self_tests.CHARGE_HOST_TESTS, 'tooling/test-ordinary.sh')
