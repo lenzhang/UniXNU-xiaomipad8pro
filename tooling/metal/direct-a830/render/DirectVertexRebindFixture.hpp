@@ -2,9 +2,8 @@
 #pragma once
 
 #import <Metal/Metal.h>
-#include "fd6_hw.h"
+#include "../RegisterPack.hpp"
 #include "adreno_pm4.xml.h"
-#include "freedreno_pm4.h"
 #include <array>
 #include <cstring>
 #include <span>
