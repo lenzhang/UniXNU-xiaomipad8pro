@@ -424,11 +424,11 @@ bool pack_batch_manifest(NativeAdrenoAbiSubmitManifest& wire, std::span<const Pe
             const auto& chunk = entry.commands->chunks[entry.chunk];
             for (const auto& access : chunk.accesses) {
                 const auto& bo = *access.allocation;
-                // finish_chunk owns and never exports the primary. Its only
-                // GPU writes are internal timestamps beyond the IB. They
-                // cannot affect any display surface or imported host pages.
+                // The primary's timestamp tail and the private blit tag
+                // belong to the command. Neither BO can back a surface.
                 const bool surface_write = (access.flags & NativeAdrenoAccessFlagWrite) &&
-                    bo.handle != chunk.wire.base.buffers[0].handle;
+                    bo.handle != chunk.wire.base.buffers[0].handle &&
+                    access.allocation != entry.commands->blit_writeback;
                 if (surface_write != writes)
                     continue;
                 const auto end = handles.begin() + wire.access_count;
@@ -1147,7 +1147,7 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, bool pipelin
     }
     const bool can_pipeline = pipelined && !trace_submit && !recovery_pending &&
         commands->before.empty() && commands->after.empty() &&
-        commands->transfer_accesses.empty() && commands->texture_uploads.empty() &&
+        commands->transfer_accesses.empty() &&
         std::ranges::none_of(commands->chunks, [](const Chunk& chunk) { return bool(chunk.overflow); });
     if (can_pipeline && commands->chunks.empty())
         return 0;
@@ -1585,7 +1585,10 @@ uint64_t Device::flush_batch_locked(std::vector<PendingSubmission>& retired)
             }
         }
     } unsubmitted{&entries, retired};
-    const size_t pass_count = entries.size();
+    const size_t blits = std::ranges::count_if(entries, [](const PendingSubmission& entry) {
+        return bool(entry.commands->blit_writeback);
+    });
+    const size_t pass_count = entries.size() - blits;
     const uint64_t transient_bytes = std::exchange(batch_transient_bytes, 0);
     const size_t staged = batch_has_staging ? std::ranges::count_if(entries, [](const PendingSubmission& entry) {
         return entry.commands->chunks[entry.chunk].staging_imports;
@@ -1696,6 +1699,7 @@ uint64_t Device::flush_batch_locked(std::vector<PendingSubmission>& retired)
         accept(result.fence);
         ++batch_stats.batched_jobs;
         batch_stats.batched_passes += pass_count;
+        batch_stats.batched_blits += blits;
         batch_stats.incomplete_manifests += incomplete;
         record_inflight_locked();
         if (folded_pairs)
