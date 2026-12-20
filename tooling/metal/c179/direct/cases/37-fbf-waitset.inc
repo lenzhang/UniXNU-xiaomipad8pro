@@ -41,9 +41,13 @@ void auditDrawIb(std::span<const uint32_t> words, IbAudit& out)
                 const uint32_t off = REG_A6XX_SP_PS_TEXMEMOBJ_BASE - reg;
                 require(off + 1 < cnt, "dm37 SP_PS_TEXMEMOBJ_BASE lo+hi must be contiguous (S42 guard)");
                 const uint64_t addr = uint64_t(words[i + 1 + off + 1]) << 32 | words[i + 1 + off];
-                require((addr % 64) == 0 && (addr >> 32) != 0,
-                        "dm37 SP_PS_TEXMEMOBJ_BASE keeps 64B-aligned 48-bit heap IOVA");
-                ++out.texmem_writes;
+                // 0 = the explicit null base of a draw without input attachments (d54254139: no inherited
+                // base into a freed transient upload BO); every real descriptor base stays a 48-bit heap IOVA.
+                if (addr != 0) {
+                    require((addr % 64) == 0 && (addr >> 32) != 0,
+                            "dm37 SP_PS_TEXMEMOBJ_BASE keeps 64B-aligned 48-bit heap IOVA");
+                    ++out.texmem_writes;
+                }
             }
             i += 1 + cnt;
         } else if (pkt_is_type7(hdr)) {

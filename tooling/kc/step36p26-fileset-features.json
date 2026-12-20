@@ -191,9 +191,9 @@
     "section": ["__TEXT", "__cstring"],
     "strings": ["piano_cpufreq_gpu_floor_mhz"]
   },
-  "PianoThermal schedutil saturated-core snap telemetry": {
+  "PianoThermal schedutil saturated-core telemetry (load curve since 27810dcf7)": {
     "entry": "com.unixnu.driver.PianoThermal",
     "section": ["__TEXT", "__cstring"],
-    "strings": ["saturated_permille=%u saturated_snaps=%llu"]
+    "strings": ["saturated_permille=0 saturated_snaps=%llu sat_curve=8/16/32ms:%u/%u/1000"]
   }
 }
