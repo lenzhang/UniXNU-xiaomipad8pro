@@ -153,8 +153,11 @@ struct NativeGopDisplay : OSObject {
     const OSSymbol *fDpuVblankSymbol = nullptr;
     IOService *fDpuVblank = nullptr;
     IOInterruptEventSource *fVblankIrq;
-    IOInterruptEventSource *fDpHeadEvent = nullptr;
-    bool fDpHeadWatching = false, dpDisconnected = true;
+    struct SwapState {
+        IOInterruptEventSource *dpHeadEvent = nullptr;
+        bool dpHeadWatching = false;
+    } swapState, *fSwapTimeline = &swapState;
+    bool dpDisconnected = true;
     IOTimerEventSource timer;
     IOTimerEventSource *fVBL = &timer;
     goptimed::VblankPhase fTimedPhase;
@@ -401,10 +404,10 @@ int main()
     }
     assert(wakeups == 1200);
     dpu.fDpArena = true;
-    head.fDpHeadEvent = &irq;
+    head.swapState.dpHeadEvent = &irq;
     head.timer.cancelTimeout();
     head.vblFired(&head, &head.timer);
-    assert(head.fDpHeadWatching && !head.timer.due);   // no timeout anywhere in the minute
+    assert(head.swapState.dpHeadWatching && !head.timer.due);   // no timeout anywhere in the minute
     now += 60000000000ull;
     head.dpDisconnected = false;
     head.fPlugged = true;

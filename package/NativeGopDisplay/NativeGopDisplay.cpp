@@ -987,8 +987,6 @@ private:
     IOService *fDpPort = nullptr;     // copy worker
     bool pollDpHead();   // true only when the head is known to be disconnected
     static void dpHeadChanged(OSObject *, IOInterruptEventSource *, int);
-    IOInterruptEventSource *fDpHeadEvent = nullptr;
-    bool fDpHeadWatching = false;
     bool removeDpHead();
     bool installDpHead(const pianodpd::Head &);
     bool runDpJob(const Job &, bool retired);
@@ -1038,6 +1036,8 @@ struct NativeGopDisplay::SwapState : gopswap::SwapChainTimeline {
     uint64_t timeouts = 0;
     uint32_t lastCursorSwapID = 0;
     bool hasCursorSwapID = false;
+    IOInterruptEventSource *dpHeadEvent = nullptr;
+    bool dpHeadWatching = false;
     // Display holds (GopDisplayHold.h, 2026-12-14; here, not in the class, which is at its 16 KiB limit): WindowServer's frontend commits
     // a frame without waiting for its scheduling and holds the swap instead; swap_begin_gated leaves a queued swap queued while a hold
     // taken before it is outstanding (holdDefers), and the hold's end fires kick (an event source of the family work loop, registered
@@ -2437,7 +2437,6 @@ void NativeGopDisplay::releaseDisplayResources()
     OSSafeReleaseNULL(fRamSurface);
     fScanout = nullptr;
     OSSafeReleaseNULL(fPlugTimer);
-    OSSafeReleaseNULL(fDpHeadEvent);
     OSSafeReleaseNULL(fVblankIrq);   // F3: stop_hardware_gated disarmed the client first (PianoDpu's IRQ gate drained any
                                      // in-flight trigger) and disabled and removed the source: the primary handler has no
                                      // entry to load and no work loop to signal here any more
@@ -2593,9 +2592,10 @@ bool NativeGopDisplay::start_hardware()
     getPlatform()->PMRegisterDevice(getProvider(), this);   // the provider is no power-managed AppleARMIODevice here
     registerPowerDriver(this, gPowerStates, 2);
     if (fPhysical) {
-        fDpHeadEvent = IOInterruptEventSource::interruptEventSource(this, dpHeadChanged);
-        if (!fDpHeadEvent || getWorkLoop()->addEventSource(fDpHeadEvent) != kIOReturnSuccess)
-            OSSafeReleaseNULL(fDpHeadEvent);
+        auto *&event = fSwapTimeline->dpHeadEvent;
+        event = IOInterruptEventSource::interruptEventSource(this, dpHeadChanged);
+        if (!event || getWorkLoop()->addEventSource(event) != kIOReturnSuccess)
+            OSSafeReleaseNULL(event);
         hotPlug_notify(0);
         fVBL->setTimeoutMS(10);
         return true;
@@ -2634,13 +2634,14 @@ IOReturn NativeGopDisplay::stop_hardware_gated()
         getWorkLoop()->removeEventSource(fModeGate);
     }
     if (fVblankArmed) vblankArm(false);   // K11 #6: the client goes before its source leaves the work loop
-    if (fDpHeadEvent) {
-        if (fDpHeadWatching)
-            getProvider()->callPlatformFunction(pianodpd::kHeadWatchFunction, false, fDpHeadEvent, nullptr, nullptr, nullptr);
-        fDpHeadWatching = false;
-        fDpHeadEvent->disable();
-        getWorkLoop()->removeEventSource(fDpHeadEvent);
-        OSSafeReleaseNULL(fDpHeadEvent);
+    if (fSwapTimeline && fSwapTimeline->dpHeadEvent) {
+        auto *&event = fSwapTimeline->dpHeadEvent;
+        if (fSwapTimeline->dpHeadWatching)
+            getProvider()->callPlatformFunction(pianodpd::kHeadWatchFunction, false, event, nullptr, nullptr, nullptr);
+        fSwapTimeline->dpHeadWatching = false;
+        event->disable();
+        getWorkLoop()->removeEventSource(event);
+        OSSafeReleaseNULL(event);
     }
     if (fVblankIrq) {   // released in stop(), once an in-flight trigger has nowhere left to fire
         // Review 2026-12-02 F3: the disarm above is the drain — PianoDpu's vblankFunction takes its IRQ gate (the SPI 83
@@ -3089,13 +3090,14 @@ void NativeGopDisplay::vblFired(OSObject *owner, IOTimerEventSource *)
                       display->fVblankMisses);
             }
         }
-        if (!display->fDpHeadWatching && display->fDpHeadEvent) {
-            display->fDpHeadWatching =
+        auto &state = *display->fSwapTimeline;
+        if (!state.dpHeadWatching && state.dpHeadEvent) {
+            state.dpHeadWatching =
                 display->getProvider()->callPlatformFunction(pianodpd::kHeadWatchFunction, false,
-                                                             display->fDpHeadEvent, display, nullptr, nullptr) == kIOReturnSuccess;
+                                                             state.dpHeadEvent, display, nullptr, nullptr) == kIOReturnSuccess;
         }
         const bool disconnected = display->pollDpHead();
-        if (display->fVBL && (!display->fDpHeadWatching || !disconnected))
+        if (display->fVBL && (!state.dpHeadWatching || !disconnected))
             display->fVBL->setTimeoutMS(display->fVblankArmed ? 250 : display->fPlugged ? 4 : 50);
         return;
     }
