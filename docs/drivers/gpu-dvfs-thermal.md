@@ -140,11 +140,12 @@ was a conservative MX backup even if the GMU failed to provide the dependency. T
 no high-OPP fault that required CX at its table top. Earlier commits `234d01896` and `9f69e4d6e` establish the S1
 bring-up votes and the NOM_L1 shared floor. The existing per-OPP GMU MX dependency covers the GPU requirement at runtime.
 
-MX follows the command-db ladder. The Piano ladder recorded by the `gpu-daily3b` S0 log and carried as `PianoMx` in
+MX follows the command-db ladder. The Piano ladder recorded in `20261122-runs/gpu-daily3b/console.out:256–269` and carried as `PianoMx` in
 `test_a830votes.cpp` is `0, 16, 64, 128, 192, 256, 320, 384, 416, 448`. From 160 through 1100 MHz, bin `0xe8`
 requests GX `50, 52, 56, 60, 64, 80, 128, 144, 192, 224, 256, 320, 416, 448`. The corresponding MX dependency
 corners are `64, 64, 64, 64, 64, 128, 128, 192, 192, 256, 256, 320, 416, 448`. The independently chosen GMU
-CX corner is 64 or 128 with the GMU on. At 1100 MHz the MX dependency selects the exact 448 entry.
+CX corner is 64 or 128 with the GMU on. The captured CX ladder has both entries (`console.out:270–284`). At 1100 MHz
+the MX dependency selects the exact 448 entry.
 
 On macOS, S1 provides the bring-up votes. S10 lowers the APPS votes to the shared NOM_L1 floor after the GMU accepts
 its tables and initial performance vote. A failed write attempts to restore the S1 vote and logs `shared rail floor

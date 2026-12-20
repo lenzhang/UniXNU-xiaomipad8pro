@@ -82,9 +82,10 @@ struct Spec {
     int bx=0;              /* 0 absent, 1 real, 2 dummy */
     bool piano=false;      /* gpu/fullopp1: piano's own gfx/mx/gmxc arcs, as its S0 logged them (R3a ARC lines, gpu-daily3b) */
 };
-/* piano's cmd-db (gpu-daily3b console, R3a ARC lines): gfx.lvl has 0x1c0 and 0x1c4, gmxc.lvl 0x1c4 but no 0x1c0, mx.lvl up to 0x1c0. */
+/* Piano cmd-db from 20261122-runs/gpu-daily3b/console.out:236-305 (R3a ARC). */
 static const std::vector<uint16_t> PianoGfx={0x0,0x32,0x34,0x38,0x3c,0x40,0x50,0x80,0x90,0xc0,0xe0,0x100,0x140,0x1a0,0x1c0,0x1c4};
 static const std::vector<uint16_t> PianoMx={0x0,0x10,0x40,0x80,0xc0,0x100,0x140,0x180,0x1a0,0x1c0};
+static const std::vector<uint16_t> PianoCx={0x0,0x10,0x40,0x80,0xc0,0x100,0x140,0x180,0x1a0,0x1c0,0x1e0};
 static const std::vector<uint16_t> PianoGmxc={0x0,0x10,0x32,0x34,0x38,0x3c,0x40,0x50,0x80,0x90,0xc0,0xe0,0x100,0x140,0x1a0,0x1c4};
 
 static uint32_t imageRead(void *,uint32_t offset) {return get32(image.bytes+offset);}
@@ -100,7 +101,7 @@ static void load(const Spec &s)
                             {"CN0",0x5000c,bcmAux(1000,4,2)}};
     if(!s.noSh0)bcm.push_back({"SH0",0x50008,bcmAux(s.k90?4800000:1000000,s.k90?64:32,s.vcd[0])});
     slave(Sm8750CmdDbSlaveBcm,bcm);
-    std::vector<Entry> arc={{"cx.lvl",0x30000,arcAux(CxLevels)},{"mx.lvl",0x30010,arcAux(s.piano?PianoMx:MxLevels)},
+    std::vector<Entry> arc={{"cx.lvl",0x30000,arcAux(s.piano?PianoCx:CxLevels)},{"mx.lvl",0x30010,arcAux(s.piano?PianoMx:MxLevels)},
                             {"gfx.lvl",0x30020,arcAux(s.piano?PianoGfx:s.shortGfx?ShortGfx:GfxLevels)}};
     if(s.gmxc==1)arc.push_back({"gmxc.lvl",0x30030,arcAux(s.piano?PianoGmxc:GmxcLevels)});
     if(s.gmxc==2)arc.push_back({"gmxc.lvl",0x30030,arcAux({})});
@@ -667,8 +668,8 @@ static void testPianoFullOpp()
     }
     /* stock-05-live.dts:33056 and the separate CX entry in a6xx_hfi.c:313-325. */
     CHECK(t.perf[50]==3 && t.perf[51]==2 && t.perf[52]==0 && t.perf[53]==0);
-    CHECK(t.perf[54]==0x00400204 && t.perf[55]==500000);
-    CHECK(t.perf[56]==0x00800307 && t.perf[57]==650000);
+    CHECK(t.perf[54]==0x00400202 && t.perf[55]==500000);
+    CHECK(t.perf[56]==0x00800303 && t.perf[57]==650000);
     CHECK(t.acd_levels==11 && t.acd_mask==0x7FF0);
     CHECK(A830Votes::levelAtOrBelow(t,1100)==14 && A830Votes::levelAtOrBelow(t,1050)==13 && A830Votes::levelAtOrBelow(t,734)==9);
     adreno830_profile_value=A830ProfileDesign;
