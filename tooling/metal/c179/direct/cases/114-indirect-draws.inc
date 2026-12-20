@@ -134,6 +134,7 @@ static void dm114(id<MTLDevice> device, char** argv)
         auto arguments = [device newBufferWithBytes:records length:sizeof(records) options:shared];
         auto privateArguments = [device newBufferWithLength:sizeof(Arguments) options:MTLResourceStorageModePrivate];
         require(arguments && privateArguments, "dm114 argument buffers");
+        const auto before = readStats();
         const size_t t0 = dm05Fixture::readTrace().size();
         @autoreleasepool {
             auto cb = [queue commandBuffer];
@@ -179,13 +180,22 @@ static void dm114(id<MTLDevice> device, char** argv)
             require(packet.arguments_address == expected,
                     "dm114 indirect draw reads its arguments from another address");
         }
-        const auto trace = dm05Fixture::readTrace();
-        const auto written = std::ranges::find_if(trace.begin() + t0, trace.end(), [&](const auto& record) {
-            return record.meta.kind == uint32_t(DMTraceKind::upload) &&
-                record.payload.iova == privateArguments.gpuAddress &&
-                dm05Fixture::matches(record, std::span(records).subspan(1, 1));
-        });
-        require(written != trace.end(), "dm114 the draw must see the blit-produced private record");
+        const auto after = readStats();
+        require(after.waits == before.waits + 1 && after.renderJobs == before.renderJobs + 1 &&
+                (after.order & 0xffu) == 0x23u,
+                "dm114 the blit producing the arguments precedes the indirect draw in the same job");
+        // The trace captures DMA inputs at submit time, before the blit
+        // executes. Read back the private record after its producer retires.
+        auto readback = [device newBufferWithLength:sizeof(Arguments) options:shared];
+        require(readback, "dm114 allocate indirect argument readback");
+        auto readbackCmd = [queue commandBuffer];
+        auto readbackBlit = [readbackCmd blitCommandEncoder];
+        [readbackBlit copyFromBuffer:privateArguments sourceOffset:0 toBuffer:readback
+                 destinationOffset:0 size:sizeof(Arguments)];
+        [readbackBlit endEncoding];
+        finish(readbackCmd);
+        require(std::memcmp(readback.contents, &records[1], sizeof(Arguments)) == 0,
+                "dm114 retired blit produced the complete private argument record");
     }
 
     // Each malformed binding fails its command buffer before emitting a draw.
