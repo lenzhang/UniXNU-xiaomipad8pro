@@ -7,15 +7,14 @@
 // The HID class (provenance: UPSTREAM) is the only IOHIDDevice subclass proven on this macOS
 // 27.0.1 kernel collection (its 334-slot vtable checked at KC link time); the same overrides, without virtio. The keys are PMIC
 // interrupts (PON KPDPWR/RESIN, PM8550 GPIO6) that reach the CPU through the SPMI arbiter's summary line (PDC pin 1 -> SPI 746,
-// level high; docs/power-irq.md 2.4, Linux pm8941-pwrkey.c's semantics): by default (piano-input-irq=1) that line is attached --
+// level high; docs/power-irq.md 2.4, Linux pm8941-pwrkey.c's semantics): the diagnostic piano-input-irq=1 attaches that line,
 // the peripherals' key interrupts enabled and the arbiter's per-APID accumulators turned on, each write read back -- and a key
 // press clears the accumulator word and wakes the poll thread, which samples and clears the PMIC latch (the debounce, the power
 // key's PianoPolicy handoff and the reports are the same code as polled). The 10/40 ms polling is retired while the interrupt is
 // live: 10 ms samples only while a key is down, debouncing or within a second of that, and at rest a wait on the interrupt of at
 // most kIrqGuardMs (Buttons.h) -- the guard is the poll that stands in when the line never delivers, and three latched key edges
-// it never answered put the old polled loop back. piano-input-irq=0, a refused attach, a storm or those misses: the loop as it
-// always ran, every 10 ms while a key is busy and every piano-input-idle ms otherwise, read only (no PMIC register written, no
-// interrupt configured).
+// it never answered put the poll loop back. The installed default is piano-input-irq=0 after the SPI 746 self-rearm storm.
+// It reads keys every 10 ms while busy and every piano-input-idle ms at rest.
 //
 // Boot arguments (default: inert, the service does not even probe):
 //   piano-input=1        publish the buttons device and poll
@@ -24,8 +23,7 @@
 //   piano-input-idle=MS  the poll period while no key is busy (default 40; 0: every 10 ms always, as before; at most 200)
 //   piano-input-dark=MS  the idle period while the display is off (NativeGopDisplay's piano-display-power, followed through its
 //                        messages; default 0: as lit; at most 200): opt-in until short presses in the dark are tested (Buttons.h)
-//   piano-input-irq=0    the keys polled as before (default: the PMIC periph summary SPI 746 attached, keys wake the thread; see
-//                        the header above)
+//   piano-input-irq=1    diagnostic PMIC periph summary IRQ on SPI 746 (default 0, polled; docs/power-irq.md 2.4)
 //   piano-wake-log=S     the "idle: N wakeups" line every S seconds (default 60, 0 none; shared with the other converted drivers)
 //   piano-input-sim=1    machdep.piano_input_sim (root writes): a simulated press for unattended tests (KeySim.h; default 0: the
 //                        sysctl does not exist). It enters the same debounce, power key and HID path as a PMIC sample.
@@ -333,7 +331,7 @@ class PianoInput : public IOService {
   uint8_t fDown = 0, fSent = 0, fPon = 0, fGpio = 0;
   uint64_t fSamples = 0, fStartMs = 0;
   uint32_t fReadErrors = 0, fEdges = 0, fReports = 0, fSendErrors = 0;
-  // the PMIC periph interrupt (piano-input-irq=1, default; Buttons.h): SPI 746 and the two APIDs' accumulator pages
+  // The diagnostic PMIC periph IRQ (piano-input-irq=1, Buttons.h): SPI 746 and the two APIDs' accumulator pages.
   Region fChnls[2] = {};                        // [0] PON's, [1] GPIO6's owner-channel page (kAcc* registers)
   pianoirq::SpiLine fLine = {};                 // the summary line, level high, storm-guarded
   pianoirq::MissGuard fMiss = pianoirq::missGuard(3);
@@ -511,11 +509,11 @@ bool PianoInput::probeKeys()
   return true;
 }
 
-// The PMIC periph interrupt (piano-input-irq=1, default; the header above, docs/power-irq.md 2.4): the summary line attached
+// The diagnostic PMIC periph IRQ (piano-input-irq=1, docs/power-irq.md 2.4): the summary line attached
 // first (a press with the accumulators enabled but no handler would have ArmCpu disable the line at the GIC for good), then the
 // peripherals' stale key latches cleared and their key interrupts enabled over the owner channels (every write verified by its
-// readback), then the arbiter's per-APID accumulators turned on and their words cleared. Any refusal leaves fIrqLive 0: the
-// thread runs the 10/%u ms polls it always ran, and no PMIC register has been written before the point of refusal.
+// readback), then the arbiter's per-APID accumulators turned on and their words cleared. A setup failure leaves fIrqLive 0
+// and the thread polls. Failures after the SPI attaches can occur after some PMIC writes.
 bool PianoInput::attachIrq()
 {
   if (!gArgs.irq) {

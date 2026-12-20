@@ -5,7 +5,7 @@
 //          DT route is IRQ_TYPE_EDGE_BOTH, so this read observes the same press/release state without changing the PMIC latch.
 //   vol-   the same register, bit 6 (RESIN), active high
 //   vol+   PM8550 GPIO6, SID 1 base 0x8D00 (PPID 0x18D), INT_RT_STS 0x10 bit 0, active low
-// Polled and debounced here; no interrupt is configured and no PMIC register is written. The polling adapts (docs/power-irq.md):
+// The default path reads and debounces the keys. The polling adapts (docs/power-irq.md):
 // every kPollMs while a key is down or changing and for kActiveHoldMs after, every piano-input-idle ms otherwise.
 #ifndef PIANO_INPUT_BUTTONS_H
 #define PIANO_INPUT_BUTTONS_H
@@ -17,11 +17,10 @@ namespace pianoinput {
 
 constexpr uint16_t kPonPpid = 0x013, kVolUpGpioPpid = 0x18d;
 constexpr uint8_t kRegType = 0x04, kRegSubtype = 0x05, kRegRtStatus = 0x10, kRegGpioMode = 0x40, kRegGpioEnable = 0x46;
-// The peripherals' interrupt block (read once at start, for the interrupt path's facts; never written): SET_TYPE, POLARITY_HIGH,
-// POLARITY_LOW, EN_SET (reads back the enables), LATCHED_STS, PENDING_STS.
+// The peripherals' interrupt block, surveyed at start. The diagnostic IRQ path writes LATCHED_CLR and EN_SET.
 constexpr uint8_t kRegIntSetType = 0x11, kRegIntPolarityHigh = 0x12, kRegIntPolarityLow = 0x13, kRegIntEnable = 0x15,
                   kRegIntLatched = 0x18, kRegIntPending = 0x19;
-constexpr uint8_t kRegIntClear = 0x14;   // LATCHED_CLR: the latched key bits written here clear them (Linux's pon_pwrkey ack)
+constexpr uint8_t kRegIntClear = 0x14;   // LATCHED_CLR, also used by Linux qpnpint_irq_ack.
 constexpr uint8_t kPonPower = 0x80, kPonVolumeDown = 0x40, kGpioLevel = 0x01;
 constexpr uint32_t kPollMs = 10, kDebounceMs = 32;
 // Adaptive polling: the idle period's default, and how long after the last key activity the 10 ms polling continues. A press is
@@ -139,7 +138,7 @@ inline uint32_t darkIdlePeriod(uint32_t period, bool userDark, uint32_t userDark
 
 // ------------------------------------------------------------------- the PMIC periph interrupt (piano-input-irq, 2026-12-01)
 // The keys' interrupts reach the CPU through the SPMI arbiter's summary line (PDC pin 1 -> SPI 746, level high; docs/power-irq.md
-// 2.4, Linux pm8941-pwrkey.c's request_irq on the PON periph): the arbiter accumulates each APID's periph interrupts in its owner
+// 2.4, Linux pm8941_pwrkey_probe): the arbiter accumulates each APID's periph interrupts in its owner
 // channel page (chnls 0x0c500000 + 0x1000 * APID) at these offsets, the summary asserts while any enabled accumulator word is set,
 // and the entry clears the word (the line drops). Pure parts host-tested with buttons_host.cpp.
 constexpr uint32_t kAccEnable = 0x100, kAccStatus = 0x104, kAccClear = 0x108;   // in the APID's chnls page
@@ -148,7 +147,7 @@ constexpr uint32_t kAccEnableBit = 1u << 0;
 constexpr uint32_t kAccKeys[2] = {kPonPower | kPonVolumeDown, kGpioLevel};
 // The wait with the interrupt live: the idle periods (piano-input-idle, the dark tiers) give way to kIrqGuardMs -- the poll
 // that stands in when the line never delivers (a press is then seen at kIrqGuardMs + kDebounceMs + one 10 ms sample at worst,
-// 142 ms, instead of the 40 ms polls' 82 ms; delivering, the thread wakes only on a key). A busy key keeps the 10 ms PollPlan
+// 142 ms, compared with the normal polls' 82 ms). A busy key keeps the 10 ms PollPlan
 // period either way (so does a simulated press's sample-soon period).
 constexpr uint32_t kIrqGuardMs = 100;
 inline uint32_t irqWaitPeriod(uint32_t period, bool irqLive) { return irqLive && period > kPollMs ? kIrqGuardMs : period; }

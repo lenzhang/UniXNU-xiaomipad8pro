@@ -15,7 +15,7 @@ and measured: `ubuntu-history/kernel.md`, `ubuntu-history/device.md`), **inferre
 |---|---|---|---|---|
 | PianoDwc3 (USB console, HID, net) | 1 ms after every quiet pass, forever | adaptive wait by the link's state (`UsbIdle.h`) | `piano-usb-irq=1`: the core's SPI 133 | ~1000 → 4 (no cable); 20 / 50 attached; with the IRQ 1 / 5 |
 | PianoDwc3's HID thread | 100 ms deadline, forever | 100 ms only while a key/button is held, else 60 s | – | 10 → ~0 |
-| PianoInput (power, vol keys) | 10 ms | 10 ms while a key is busy and 1 s after, else 40 ms | `piano-input-irq=1` **default 2026-12-01** (§2.4): the PMIC periph summary SPI 746; `piano-input-irq=0` the polled form | 100 → 25 polled; ~0 with the IRQ (the 100 ms guard only if the line never delivers) |
+| PianoInput (power, vol keys) | 10 ms | 10 ms while a key is busy and 1 s after, else 40 ms | `piano-input-irq=0` by default; `=1` diagnoses the PMIC periph summary SPI 746 (§2.4) | Up to 25/s polled at rest; up to 10/s on the 100 ms IRQ guard |
 | PianoTouch (NT36532E) | latch polled every 1 ms, every frame read (~120/s) | every announced frame at once while busy; at rest the latch looked at once per 50 ms, a frame read only when announced (~0.7/s idling; `TouchPace.h`, 2026-11-12) | `piano-touch-irq=1` **default 2026-12-01**: gpio162 on the TLMM summary SPI | ~1000 → ~20 (one look per idle period, polled or by the IRQ) |
 | PianoKeyboard (cover) | (another change already made it adaptive: 4 / 30 / 200 ms) | – | §6: gpio97 on the TLMM summary SPI, **default 2026-12-01** (behind the touch flag's delivery run) | 33 idle → ~2 with the IRQ |
 | PianoThermal (TSENS) | 1 s; 250 ms from 70 C; 10 ms near a trip or with a cluster above 2.5 GHz | unchanged | `piano-thermal-irq=1`: the four uplow SPIs 771-774, a proof at each start, at rest a 5 s base (`thermal.md` §13) | 1 (100 with a fast cluster) → 0.2 |
@@ -51,7 +51,7 @@ reads stay on announced frames, `piano-touch-noedge=50` adds back the reads with
 | TSENS "uplow" tsens0..3 (the PDC's outputs for its pins 26-29) / "critical" | 803-806 (SPI 771-774) / SPI 484-487 | level high | PianoThermal `piano-thermal-irq=1` (uplow only) | DT verified (`check-tsens-irq.py`); delivery **needs-boot** (the start's proof says) |
 | IPCC receive doorbell (mailbox@406000: LPASS GLINK/QMP + SMP2P, AOP QMP); asserted while RECV_ID holds a pending id, cleared by RECV_CLEAR (Linux `qcom_ipcc` ISR, `qcom_glink_smem_intr` the consumer) | 261 (SPI 229) | level high | PianoAdsp `piano-adsp-irq` (default 1; `AdspIpcc.h`: the handler clears every pending id, marks the event bits and wakes the DSP thread; SpiLine storm guard + MissGuard fall back to the ladder) | DT (sm8750.dtsi mailbox) verified; delivery **needs-boot** |
 | apps RSC DRV-2 ACTIVE TCS done (IRQ_STATUS at DRV-2 + 0xd04) | 37 (SPI 5) | level high | `piano-rsc-irq=1` (default). A deferred worker registers it masked, drains it under the DRV-2 vote lock and verifies the source is quiet. PianoAdsp, PianoKeyboard and CameraRpmh arm one delivery per vote. | DT decoded (dtc on piano-boot.dtb); delivery **needs-boot** |
-| SPMI arbiter `periph_irq` (all PMIC interrupts: PON keys, PMIC GPIO6) | PDC pin 1 → SPI 746 | level high | PianoInput `piano-input-irq=1` (default 2026-12-01, §2.4) | DT + PDC map |
+| SPMI arbiter `periph_irq` (all PMIC interrupts: PON keys, PMIC GPIO6) | PDC pin 1 → SPI 746 | level high | PianoInput `piano-input-irq=1` (diagnostic, §2.4) | DT + PDC map |
 | Gunyah: every SPI the HLOS DT names reaches the HLOS (Linux takes them all); XNU is the HLOS | – | – | – | **inferred**; nothing in `hyp-evidence` lists the HLOS's virtual interrupts |
 
 ### 2.3 TLMM GPIO interrupts (SM8750)
@@ -84,13 +84,13 @@ LATCHED_STS 0x18) (spec). Four writers, all untestable offline, against a driver
 PianoInput now logs the two peripherals' interrupt registers once (`irq registers PON: type [11] .., ..., pending [19] ..`), the
 facts that step would start from.
 
-**2026-12-01: the path is implemented** (`piano-input-irq=1` default, `=0` polled; AUDIT.md rank 2, host-tested, not run on the
-tablet): the driver maps the two APIDs' owner-channel pages (chnls 0x0c500000 + 0x1000 × APID — the PianoPower write shape),
+**The installed default is polling** after the SPI 746 storm recorded by commit `05e5c423b`. The diagnostic path
+(`piano-input-irq=1`) maps the two APIDs' owner-channel pages (chnls 0x0c500000 + 0x1000 × APID using the PianoPower write shape),
 attaches SPI 746 (level, the shared `SpiLine` storm guard) *before* touching any enable (ArmCpu disables an SPI with no handler
 for good), then clears the peripherals' stale key latches (LATCHED_CLR 0x14) and sets EN_SET 0x15 bits 7/6 (PON) and 0 (GPIO6),
 each write verified by its readback, then enables the accumulators (kAccEnable 0x100, read back) and clears their words
 (kAccStatus 0x104 → kAccClear 0x108). The entry clears the asserted accumulator word (the line deasserts) and kicks the poll
-thread; the thread samples, clears the PMIC latch (the same ack after the handler Linux's pon_pwrkey does), and runs the same
+thread; the thread samples, clears the PMIC latch (as Linux's `qpnpint_irq_ack()` does), and runs the same
 debounce, PianoPolicy handoff and reports as polled. The 10/40 ms idle polling is retired while live (10 ms only while a key is
 busy, at rest a wait of at most kIrqGuardMs = 100 ms); a latched key edge the handler never answered is a miss (three → polled;
 the type/polarity registers are left as found and logged), a storm on the line likewise. The owner table (intr + 0x1000 × EE) is
