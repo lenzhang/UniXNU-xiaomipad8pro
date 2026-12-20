@@ -5,22 +5,61 @@
 #include "../RegisterPack.hpp"
 #include "adreno_pm4.xml.h"
 #include <array>
+#include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <span>
 #include <stdexcept>
 
 namespace vertex_rebind {
 
-using XY = std::array<float, 2>;
-using Transform = std::array<float, 4>;
-inline constexpr Transform frame{.55f, .45f, 0.f, -.20f};
-inline constexpr Transform marker{.20f, -.20f, 0.f, .68f};
-inline constexpr std::array<XY, 16> frame_vertices{{
-    {-1, -1}, {-1, 1}, {-1, 1}, {1, 1}, {1, 1}, {1, -1}, {1, -1}, {-1, -1},
-    {-1, -1}, {0, 0}, {-1, 1}, {0, 0}, {1, 1}, {0, 0}, {1, -1}, {0, 0},
+struct Vertex {
+    float x, y, z;
+    int32_t vclass;
+};
+static_assert(sizeof(Vertex) == 16);
+
+struct Transform {
+    std::array<float, 4> color;
+    std::array<std::array<float, 4>, 4> matrix;
+};
+static_assert(sizeof(Transform) == 80);
+
+// Blender start scene capture 2, pass 75. The host shader replays
+// the camera branch in local coordinates, before object/view projection.
+inline constexpr Transform frame{
+    {0, 0, 0, -0x1.638e38p+0f},
+    {{{0x1.5f30fep-1f, 0x1.7491fep-1f, 0, 0x1.70a3d8p-2f},
+      {-0x1.4bca30p-2f, 0x1.38c03ep-2f, 0x1.ca714cp-1f, 0x1.9eb854p-3f},
+      {0x1.4d990ap-1f, -0x1.3a748ap-1f, 0x1.c7f53ap-2f, 0},
+      {0x1.d6f814p+2f, -0x1.bb4028p+2f, 0x1.3d54f0p+2f, 0}}}
+};
+inline constexpr Transform marker = [] {
+    auto data = frame;
+    data.matrix[0][3] = data.matrix[1][3] = -0x1.020c4ap-2f;
+    data.matrix[3][3] = 0x1.f645a4p-2f;
+    return data;
+}();
+inline constexpr std::array<Vertex, 16> frame_vertices{{
+    {-1, -1, 1, 32}, {-1,  1, 1, 32}, {-1,  1, 1, 32}, { 1,  1, 1, 32},
+    { 1,  1, 1, 32}, { 1, -1, 1, 32}, { 1, -1, 1, 32}, {-1, -1, 1, 32},
+    {-1, -1, 1, 32}, {-1, -1, 0, 32}, {-1,  1, 1, 32}, {-1,  1, 0, 32},
+    { 1,  1, 1, 32}, { 1,  1, 0, 32}, { 1, -1, 1, 32}, { 1, -1, 0, 32},
 }};
-inline constexpr std::array<XY, 3> marker_vertices{{{-1, 1}, {1, 1}, {0, 0}}};
+inline constexpr std::array<Vertex, 16> marker_vertices{{{-1, 1, 1, 32}, {1, 1, 1, 32}, {0, 0, 1, 32}}};
+inline constexpr unsigned marker_vertex_count = 3;
 inline constexpr size_t marker_offset = 256;
+
+struct CameraBuffer {
+    Transform record;
+    std::array<std::byte, 768 - sizeof(Transform)> padding{};
+};
+struct CameraSlices {
+    Transform first = frame;
+    std::array<std::byte, marker_offset - sizeof(Transform)> padding{};
+    Transform second = marker;
+};
+static_assert(sizeof(CameraBuffer) == 768 && offsetof(CameraSlices, second) == marker_offset);
 
 struct Variant {
     const char* name;
@@ -34,11 +73,12 @@ inline constexpr Variant variants[] = {
 };
 
 // The probes run along the triangle's centerline, away from the frame lines.
-inline constexpr XY probe_y{.1f, .55f};
+inline constexpr std::array probe_y{.14f, .55f};
 inline bool covers(float y, const Transform& transform)
 {
-    const float tip = transform[3];
-    const float base = tip + transform[1];
+    const float distance = std::abs(transform.color[3]);
+    const float tip = transform.matrix[3][3] * distance;
+    const float base = (transform.matrix[3][3] + transform.matrix[1][3]) * distance;
     return (tip < y && y < base) || (base < y && y < tip);
 }
 
@@ -95,7 +135,7 @@ size_t check_draws(std::span<const uint32_t> words, Variant variant,
             continue;
         const bool lines = draws == 0 && variant.camera;
         check(draws < expected.size() && count == 3 && payload[1] == 1 &&
-              payload[2] == (lines ? frame_vertices.size() : marker_vertices.size()) &&
+              payload[2] == (lines ? frame_vertices.size() : marker_vertex_count) &&
               (payload[0] & CP_DRAW_INDX_OFFSET_0_PRIM_TYPE__MASK) ==
                   CP_DRAW_INDX_OFFSET_0_PRIM_TYPE(lines ? DI_PT_LINELIST : DI_PT_TRILIST),
               "unexpected draw topology, vertex or instance count");
@@ -121,9 +161,9 @@ inline Buffers encode(id<MTLDevice> device, id<MTLLibrary> library,
                                                                       @"vertex_rebind_constant_vs"];
     desc.fragmentFunction = [library newFunctionWithName:@"vertex_rebind_fs"];
     desc.colorAttachments[0].pixelFormat = target.pixelFormat;
-    desc.vertexDescriptor.attributes[0].format = MTLVertexFormatFloat2;
+    desc.vertexDescriptor.attributes[0].format = MTLVertexFormatFloat3;
     desc.vertexDescriptor.attributes[0].bufferIndex = 1;
-    desc.vertexDescriptor.layouts[1].stride = sizeof(XY);
+    desc.vertexDescriptor.layouts[1].stride = sizeof(Vertex);
     NSError* error = nil;
     auto pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
     check(pipeline != nil, error.localizedDescription.UTF8String ?: "create vertex rebind pipeline");
@@ -131,14 +171,13 @@ inline Buffers encode(id<MTLDevice> device, id<MTLLibrary> library,
     constexpr auto shared = MTLResourceStorageModeShared;
     Buffers transforms;
     if (variant.offset) {
-        std::array<Transform, marker_offset / sizeof(Transform) + 1> records{};
-        records.front() = frame;
-        records.back() = marker;
-        transforms.initial = [device newBufferWithBytes:records.data() length:sizeof(records) options:shared];
+        const CameraSlices records;
+        transforms.initial = [device newBufferWithBytes:&records length:sizeof(records) options:shared];
         transforms.final = transforms.initial;
     } else {
-        transforms.initial = [device newBufferWithBytes:frame.data() length:sizeof(frame) options:shared];
-        transforms.final = [device newBufferWithBytes:marker.data() length:sizeof(marker) options:shared];
+        const CameraBuffer first{frame}, second{marker};
+        transforms.initial = [device newBufferWithBytes:&first length:sizeof(first) options:shared];
+        transforms.final = [device newBufferWithBytes:&second length:sizeof(second) options:shared];
     }
     auto triangle = [device newBufferWithBytes:marker_vertices.data() length:sizeof(marker_vertices) options:shared];
     auto lines = variant.camera ?
@@ -149,13 +188,14 @@ inline Buffers encode(id<MTLDevice> device, id<MTLLibrary> library,
     pass.colorAttachments[0].texture = target;
     pass.colorAttachments[0].loadAction = MTLLoadActionClear;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(1, 1, 1, 1);
     auto enc = [command renderCommandEncoderWithDescriptor:pass];
     check(enc != nil, "create vertex rebind encoder");
     [enc setRenderPipelineState:pipeline];
     [enc setVertexBuffer:transforms.initial offset:0 atIndex:0];
     [enc setVertexBuffer:lines offset:0 atIndex:1];
     [enc drawPrimitives:variant.camera ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle
-             vertexStart:0 vertexCount:variant.camera ? frame_vertices.size() : marker_vertices.size()
+             vertexStart:0 vertexCount:variant.camera ? frame_vertices.size() : marker_vertex_count
            instanceCount:1 baseInstance:0];
     if (variant.offset)
         [enc setVertexBufferOffset:marker_offset atIndex:0];
@@ -163,7 +203,7 @@ inline Buffers encode(id<MTLDevice> device, id<MTLLibrary> library,
         [enc setVertexBuffer:transforms.final offset:0 atIndex:0];
     if (variant.camera)
         [enc setVertexBuffer:triangle offset:0 atIndex:1];
-    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:marker_vertices.size()
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:marker_vertex_count
            instanceCount:1 baseInstance:0];
     [enc endEncoding];
     return transforms;
