@@ -138,7 +138,7 @@ bool appendTiming(OSArray *array, OSArray *, unsigned id, unsigned width, unsign
   elements.push_back({width, height, hz, id, mode ? mode->hfp : 0});
   return array->setObject(nullptr);
 }
-enum { vblFired, vblankIrqFired, jobDoneAction, holdKickAction, plugFired, gPowerStates };
+enum { vblFired, vblankIrqFired, jobDoneAction, holdKickAction, plugFired, dpHeadChanged, gPowerStates };
 constexpr unsigned kMillisecondScale = 1000000;
 enum { THREAD_UNINT, THREAD_TIMED_OUT };
 void clock_interval_to_deadline(unsigned interval, unsigned scale, uint64_t *deadline) { *deadline = uint64_t(interval) * scale; }
@@ -252,8 +252,9 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   OSArray *fModeIDs = nullptr;
   Event *fVBL = nullptr, *fVblankIrq = nullptr, *fModeGate = nullptr, *fModeWorkLoop = nullptr, *fJobDone = nullptr,
         *fPlugTimer = nullptr;
-  // The swap timeline (NativeGopDisplay::SwapState in the driver): only the display hold's kick source matters here.
+  // The event sources allocated in start_hardware.
   struct SwapState {
+    Event *dpHeadEvent = nullptr;
     struct Hold {
       Event *kick = nullptr;
       bool kickRegistered = false;
@@ -735,6 +736,7 @@ void testGpliteFollowsLayers()
     d.fFlipMode = i != 4;
     d.notReady = i == 5 ? 80 : 0;
     assert(d.start(&nub) && d.registered && why[i]);
+    assert(bool(d.fSwapTimeline->dpHeadEvent) == d.fPhysical);
     assert(d.fMaxLayers == 1 && d.maxLayers == 1 && d.fFirmwareMode == (i == 5));
     assert(!d.gplite && d.gplitePublications == 0 && d.gpliteRemovals == 0 && why[i]);
   }
