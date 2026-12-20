@@ -48,16 +48,75 @@ static void testTable()
     assert(t.drop(&ownerA) == kSlots - 1 && t.outstanding() == 1 && t.stats.dropped == kSlots - 1);
     assert(t.drop(&ownerB) == 1 && t.outstanding() == 0);
 
-    // The hang guard: a hold at least guard old is removed and reported once; a younger one still waits.
+    // The hang guard: a hold at least guard old expires once (reported once) and stops being waited on; a younger one still waits.
     Table g;
     const uint64_t old = g.take(&ownerA, 0);
     const uint64_t young = g.take(&ownerA, 900);
     assert(old && young);
-    assert(g.check(950, 1000, guard) == Verdict::wait && g.stats.expired == 1 && g.outstanding() == 1);
-    assert(!g.end(&ownerA, old) && g.end(&ownerA, young));
-    const uint64_t lone = g.take(&ownerA, 2000);
-    assert(lone && g.check(2500, 3000, guard) == Verdict::expired && g.outstanding() == 0 && g.stats.expired == 2);
-    assert(g.check(2500, 3000, guard) == Verdict::go);
+    assert(g.check(950, 1000, guard) == Verdict::wait && g.stats.expired == 1 && g.stale() == 1);
+    assert(g.check(950, 1001, guard) == Verdict::wait && g.stats.expired == 1);   // reported once
+    // The younger hold ends on time: the owner's FIFO moved past the stale frame. The stale hold is cleared, the swaps between
+    // the two takes (the stale frame's) stay dropped, a swap after the younger take is covered by its end.
+    assert(g.end(&ownerA, young) && g.stats.cleared == 1 && g.outstanding() == 0 && !g.end(&ownerA, old));
+    assert(g.check(500, 1100, guard) == Verdict::expired);   // the stale frame's swap, checked late
+    assert(g.check(950, 1100, guard) == Verdict::go);
+    // A lone hold that expires: its swap is dropped, not programmed on an earlier fence, also when checked again (the
+    // ticket observer and the queue head both check), until the hold's late end.
+    Table l;
+    const uint64_t lone = l.take(&ownerA, 2000);
+    assert(lone && l.check(2500, 3000, guard) == Verdict::expired && l.stats.expired == 1 && l.stale() == 1);
+    assert(l.check(2500, 3001, guard) == Verdict::expired && l.check(0, 3001, guard) == Verdict::expired);
+    assert(l.check(1999, 3001, guard) == Verdict::go);   // submitted before the hold: an earlier frame's swap
+    assert(l.end(&ownerA, lone) && l.stats.late == 1 && l.outstanding() == 0);
+    assert(l.check(2500, 3002, guard) == Verdict::go);   // the late end put the frame on the ring: the newest fence covers it
+}
+
+// SOL review (12-21) P1: the worker stalls > guard in an earlier no-copy deallocator; WindowServer commits frame F (hold taken),
+// submits its swap S; the hold expires before F's command buffer reached the ring. Before: S went to prepareProgrammed and sampled an
+// earlier fence (stale or partial scanout). Now: whichever path sees the expiry first (observeTickets or the queue head), S is
+// dropped; frames after the stall program normally.
+static void testExpiredHoldDropsCoveredSwaps()
+{
+    const uint64_t guard = 1000;
+    // (a) observeTickets sees the expiry first (it checks every queued swap), then the queue head checks the same swap.
+    Table t;
+    const uint64_t f = t.take(&ownerA, 100);   // frame F committed
+    const uint64_t s = 101;                     // its swap submitted
+    assert(f && t.check(s, 500, guard) == Verdict::wait);    // tick: held
+    assert(t.check(s, 1200, guard) == Verdict::expired);     // observeTickets at 1200: expired, no ticket
+    assert(t.check(s, 1201, guard) == Verdict::expired);     // swap_begin_gated head check: dropped, never programmed
+    // (b) Frames after the stall: G takes a hold after F's (stale) one, its swap waits on its own hold and programs at its end.
+    const uint64_t g = t.take(&ownerA, 1300);
+    assert(g && t.check(1301, 1302, guard) == Verdict::wait);
+    assert(t.end(&ownerA, g) && t.stats.cleared == 1 && t.stale() == 0);
+    assert(t.check(1301, 1400, guard) == Verdict::go);
+    assert(t.check(s, 1400, guard) == Verdict::expired);     // F's swap stays dropped if it were checked again
+    // F's late end after it was cleared is a stray.
+    assert(!t.end(&ownerA, f) && t.stats.strays == 1);
+
+    // (c) A later frame's hold ended before F's expired (F parked, the FIFO moved on): F's swap is dropped at once, the later
+    // frame's swap programs.
+    Table u;
+    const uint64_t f2 = u.take(&ownerA, 100);
+    const uint64_t g2 = u.take(&ownerA, 200);
+    assert(f2 && g2 && u.end(&ownerA, g2));
+    assert(u.check(150, 1200, guard) == Verdict::expired && u.stats.cleared == 1 && u.stale() == 0);
+    assert(u.check(250, 1200, guard) == Verdict::go);
+    assert(u.check(0, 1200, guard) == Verdict::go);
+
+    // (d) Another owner's stale hold does not drop this owner's later frames once it is cleared by... nothing: its swaps (after its
+    // take) are dropped until its late end or drop; a process exit drops it.
+    Table v;
+    const uint64_t x = v.take(&ownerB, 100);
+    assert(x && v.check(101, 1200, guard) == Verdict::expired);
+    assert(v.drop(&ownerB) == 1 && v.check(101, 1201, guard) == Verdict::go);
+
+    // (e) Stale holds keep their slots (a full table refuses, and the frontend falls back to its synchronous wait).
+    Table w;
+    for (unsigned i = 0; i < kSlots; ++i)
+        assert(w.take(&ownerA, i));
+    assert(w.check(kSlots, 5000, guard) == Verdict::expired && w.stale() == kSlots && !w.take(&ownerA, 5000));
+    puts("GopDisplayHold: an expired hold drops the swaps it covers (no stale fence), later frames program");
 }
 
 // The frame loop. Times in microseconds. Main: a frame starts on a 120 Hz tick, records for kMain us (CA work; draws reach the encode
@@ -129,6 +188,7 @@ static void testModel()
 int main()
 {
     testTable();
+    testExpiredHoldDropsCoveredSwaps();
     testModel();
     std::printf("GopDisplayHold: table and frame-loop model OK\n");
     return 0;

@@ -538,7 +538,7 @@ private:
     void noteLayers(const gopcompose::SwapLayers &, uint32_t swapID);
     static void jobDoneAction(OSObject *, IOInterruptEventSource *, int);
     static void holdKickAction(OSObject *, IOInterruptEventSource *, int);
-    bool holdDefers(IOMFBSwapIORequest *swap);
+    gophold::Verdict holdDefers(IOMFBSwapIORequest *swap);   // expired: the swap was dropped
     bool createDisplayAttributes();
     bool publishLayerLimit(unsigned count);
     void drawBars();
@@ -3126,13 +3126,14 @@ void NativeGopDisplay::observeTickets()
     gopticket::Seen seen[gopticket::kSlots];
     unsigned count = 0;
     IOMFBSwapIORequest *swap = at<IOMFBSwapIORequest *>(this, kSwapQueueFirst);
-    // A swap a display hold defers gets no ticket while held (its frame's commit is not on the ring yet; GopDisplayHold.h).
+    // A swap a display hold defers gets no ticket while held (its frame's commit is not on the ring yet; GopDisplayHold.h), nor one an
+    // expired hold covers (it is dropped, never programmed).
     uint64_t guard = 0;
     nanoseconds_to_absolutetime(uint64_t(fGpuFenceWaitMs ? fGpuFenceWaitMs : 1000) * 1000000ull, &guard);
     const uint64_t now = mach_absolute_time();
     for (; swap && count < gopticket::kSlots; swap = at<IOMFBSwapIORequest *>(swap, kSwapNext)) {
         const uint32_t swapID = at<uint32_t>(swap, kSwapID);
-        const bool held = gophold::check(fSubmitTimes.peek(swapID), now, guard) == gophold::Verdict::wait;
+        const bool held = gophold::check(fSubmitTimes.peek(swapID), now, guard) != gophold::Verdict::go;
         seen[count++] = {swap, swapID, at<uint32_t>(swap, kSwapLayers), at<uint32_t>(swap, kSwapFenceReady), held};
         fSwapTimeline->hold.unticketed += held;
     }
@@ -3154,8 +3155,9 @@ bool NativeGopDisplay::clean_queue_gated()
 
 // GopDisplayHold.h: whether the queue's head waits for a display hold taken before it was submitted (its frame's command buffer not
 // scheduled yet). The submission time is the one swap_submit recorded (0 when it has none: every outstanding hold counts). The hang guard
-// is the GPU fence wait's (native-gop-display-gpu-fence-ms): a hold that old no longer holds the display.
-bool NativeGopDisplay::holdDefers(IOMFBSwapIORequest *swap)
+// is the GPU fence wait's (native-gop-display-gpu-fence-ms): a hold that old no longer holds the display, and the swap it covers is
+// dropped here (the display keeps its last programmed image): its frame is not on the ring, so no fence read now could cover it.
+gophold::Verdict NativeGopDisplay::holdDefers(IOMFBSwapIORequest *swap)
 {
     const uint32_t swapID = at<uint32_t>(swap, kSwapID);
     const uint64_t now = mach_absolute_time();
@@ -3163,10 +3165,12 @@ bool NativeGopDisplay::holdDefers(IOMFBSwapIORequest *swap)
     nanoseconds_to_absolutetime(uint64_t(fGpuFenceWaitMs ? fGpuFenceWaitMs : 1000) * 1000000ull, &guard);
     switch (gophold::check(fSubmitTimes.peek(swapID), now, guard)) {
     case gophold::Verdict::go:
-        return false;
+        return gophold::Verdict::go;
     case gophold::Verdict::expired:
         fSwapTimeline->hold.expired++;
-        return false;
+        dropSwap_gated(swap, false);
+        fDropped++;
+        return gophold::Verdict::expired;
     case gophold::Verdict::wait:
         break;
     }
@@ -3176,7 +3180,7 @@ bool NativeGopDisplay::holdDefers(IOMFBSwapIORequest *swap)
         h.swapID = swapID;
         h.deferredSwaps++;
     }
-    return true;
+    return gophold::Verdict::wait;
 }
 
 void NativeGopDisplay::holdKickAction(OSObject *owner, IOInterruptEventSource *, int)
@@ -3254,7 +3258,10 @@ IOReturn NativeGopDisplay::swap_begin_gated()
             ++fDropped;
             continue;
         }
-        if (holdDefers(swap)) {   // its frame is not scheduled yet: programmed (and its fence read) once the hold ends
+        const gophold::Verdict held = holdDefers(swap);
+        if (held == gophold::Verdict::expired)
+            continue;   // dropped: an expired hold covers it, its frame is not on the ring
+        if (held == gophold::Verdict::wait) {   // its frame is not scheduled yet: programmed (and its fence read) once the hold ends
             waitingForHold = true;
             break;
         }
@@ -3381,7 +3388,7 @@ IOReturn NativeGopDisplay::swap_begin_gated()
                 return;   // nothing new since the last line
             h.reported = holds.taken + holds.expired + h.expired;
             GOPLOG("display holds: %llu taken, %llu ended, %llu refused, %llu strays, %llu dropped, %llu expired, %u out; %llu swaps waited "
-                   "(%llu checks), %llu went on expired holds, %llu held sights unticketed%s\n", holds.taken, holds.ended, holds.refused,
+                   "(%llu checks), %llu dropped on expired holds, %llu held sights unticketed%s\n", holds.taken, holds.ended, holds.refused,
                    holds.strays, holds.dropped, holds.expired, held, h.deferredSwaps, h.deferrals, h.expired, h.unticketed,
                    h.kickRegistered ? "" : " (no kick: ticks only)");
         }();
