@@ -22,7 +22,10 @@ BINDFS_SOURCES = ("/private/var/ngpu/addons/", "/private/var/ngpu/app-library/",
 DESTINATIONS = ("/Applications/", "/Library/", "/usr/local/", *BINDFS_SOURCES)
 LOGIN_WINDOW_USERS = ("root", "loginwindow", "_mbsetupuser", "_windowserver")
 # These jobs in the first-login stage target gui/0 even after a user logs in.
-LOGIN_WINDOW_JOBS = {"com.unixnu.piano-osk-watch-loginwindow", "com.unixnu.piano-rotated-loginwindow"}
+LOGIN_WINDOW_JOBS = {
+    "com.unixnu.piano-osk-watch-loginwindow", "com.unixnu.piano-rotated-loginwindow",
+    "com.unixnu.piano-loginwindow-support",
+}
 MONITOR_BUNDLE = "/Applications/PianoMonitor.app/Contents/"
 # These two stage installers differ only in a LoginWindow (gui/0) OSK hook.
 # A live deploy targets the user's Aqua session. Keep the recorded boot script
@@ -723,7 +726,10 @@ def qualify_jobs(manifest, session):
     # Later stages register the Monitor's bundled agents at first login.
     # Older stages can have the same files without this registration job.
     bundled = []
-    if ("daemon", "1") in jobs.get("com.unixnu.piano-first-login", ()):
+    worker = "/usr/local/libexec/piano-first-login"
+    consolidated = ("daemon", "1") in jobs.get("com.unixnu.piano-system-support", ())
+    if ("daemon", "1") in jobs.get("com.unixnu.piano-first-login", ()) or (
+            consolidated and any(row[8] == worker and row[2] == "1" for _, row in rows.values())):
         prefix = MONITOR_BUNDLE + "Library/LaunchAgents/"
         for _, row in rows.values():
             if row[1:3] == ["file", "1"]:
@@ -732,7 +738,9 @@ def qualify_jobs(manifest, session):
                 elif row[8] == MONITOR_BUNDLE + "MacOS/PianoMonitor":
                     bundled.append("PianoMonitor (login item)")
     passd_job = "com.unixnu.piano-passd-policy"
-    check_policy = ("agent", "1") in jobs.get(passd_job, ()) or passd_job in bundled
+    check_policy = ("agent", "1") in jobs.get(passd_job, ()) or passd_job in bundled or (
+        ("agent", "1") in jobs.get("com.unixnu.piano-session-support", ()) and
+        any(row[8] == "/usr/local/libexec/piano-passd-policy" and row[2] == "1" for _, row in rows.values()))
     pending = []
     for line in session.output.splitlines():
         match = re.fullmatch(r"piano-userland: (\S+): (.*)", line)

@@ -82,6 +82,11 @@ BOOT_QUIET_DAEMON=/Library/LaunchDaemons/$BOOT_QUIET_LABEL.plist
 SWAP_VM=/usr/local/libexec/piano-swap-vm
 SWAP_VM_LABEL=com.unixnu.piano-swap-vm
 SWAP_VM_DAEMON=/Library/LaunchDaemons/$SWAP_VM_LABEL.plist
+STARTUP_LIST=/usr/local/libexec/piano-startup-retired.tsv
+STARTUP_BACKUP=$STATE/startup-legacy
+STARTUP_SYSTEM=com.unixnu.piano-system-support
+STARTUP_AQUA=com.unixnu.piano-session-support
+STARTUP_LOGINWINDOW=com.unixnu.piano-loginwindow-support
 
 # piano-swap-vm's step in the installer's root. A host test (NOCHOWN 1: a scratch root, a user who is not root) also
 # hands it the test's commands; on the tablet the step takes its own. It prints the step's line and returns its status.
@@ -208,7 +213,7 @@ loginwindow_domain() {
 domain_of() {   # domain_of KIND: system, gui/<uid> of the console user, or nothing (an agent with nobody logged in)
   if [ "$1" = daemon ]; then echo system; return; fi
   case "${2:-}" in
-    com.unixnu.piano-osk-watch-loginwindow|com.unixnu.piano-rotated-loginwindow)
+    com.unixnu.piano-osk-watch-loginwindow|com.unixnu.piano-rotated-loginwindow|"$STARTUP_LOGINWINDOW")
       loginwindow_domain
       return ;;
   esac
@@ -547,7 +552,7 @@ EOF
 
 # A persistent policy and its rollback require both files from one coherent unit.
 policy_unit_on() {
-  awk -F '\t' -v unit="$1" -v helper="$2" -v job="$3" -v kind="$4" '
+  awk -F '\t' -v unit="$1" -v helper="$2" -v job="$3" -v kind="$4" -v consolidated="$5" '
   # An excluded passd service still has its inactive resource in the app seal.
   unit == "piano-passd-policy" && $1 == "piano-monitor-app" && $9 == job && $2 == "file" && $3 == 0 && $10 == "-" {next}
   $1 == unit || $9 == helper || $9 == job {
@@ -560,7 +565,8 @@ policy_unit_on() {
     } else bad = 1
   }
   END {
-    if (bad || ((helpers || jobs) && (helpers != 1 || jobs != 1 || on != job_on))) exit 1
+    if (bad || ((helpers || jobs) && (helpers != 1 ||
+        (consolidated ? jobs != 0 : (jobs != 1 || on != job_on))))) exit 1
     if (helpers) print on
   }' "$S/manifest.tsv"
 }
@@ -569,12 +575,117 @@ if awk -F '\t' '$9 == "/Library/LaunchAgents/com.unixnu.piano-passd-policy.plist
   PASSD_AGENT=/Library/LaunchAgents/com.unixnu.piano-passd-policy.plist
   passd_kind=agent
 fi
-passd_on=$(policy_unit_on piano-passd-policy "$PASSD" "$PASSD_AGENT" "$passd_kind") ||
+startup_row=$(awk -F '\t' -v dest="$STARTUP_LIST" '$9 == dest {print $7, $8}' "$S/manifest.tsv")
+startup_paths=
+if [ -n "$startup_row" ]; then
+  startup_sha=${startup_row%% *}
+  startup_source=$S/${startup_row#* }
+  placed file "$startup_source" "$startup_sha" || { say 'startup retirement list failed read-back'; exit 1; }
+  startup_paths=$(awk -F '\t' -v bundle="$LOGIN_JOB_DIR" '
+    $1 == "system" {print $1, $2, "/Library/LaunchDaemons/" $2 ".plist"}
+    $1 == "loginwindow" || $1 == "aqua" {print $1, $2, "/Library/LaunchAgents/" $2 ".plist"}
+    $1 == "aqua" {print $1, $2, bundle "/" $2 ".plist"}
+  ' "$startup_source") || exit 1
+fi
+startup_system=$(awk -F '\t' -v label="$STARTUP_SYSTEM" '$2 == "daemon" && $10 == label {print 1}' "$S/manifest.tsv")
+startup_aqua=$(awk -F '\t' -v label="$STARTUP_AQUA" '$2 == "agent" && $10 == label {print 1}' "$S/manifest.tsv")
+passd_on=$(policy_unit_on piano-passd-policy "$PASSD" "$PASSD_AGENT" "$passd_kind" "${startup_aqua:-0}") ||
   { say 'passd policy: incomplete or invalid unit; hook refused'; exit 1; }
-boot_quiet_on=$(policy_unit_on piano-boot-quiet "$BOOT_QUIET" "$BOOT_QUIET_DAEMON" daemon) ||
+boot_quiet_on=$(policy_unit_on piano-boot-quiet "$BOOT_QUIET" "$BOOT_QUIET_DAEMON" daemon "${startup_system:-0}") ||
   { say 'boot quiet: incomplete or invalid unit; hook refused'; exit 1; }
-swap_vm_on=$(policy_unit_on piano-swap-vm "$SWAP_VM" "$SWAP_VM_DAEMON" daemon) ||
+swap_vm_on=$(policy_unit_on piano-swap-vm "$SWAP_VM" "$SWAP_VM_DAEMON" daemon "${startup_system:-0}") ||
   { say 'swap vm: incomplete or invalid unit; hook refused'; exit 1; }
+
+startup_stop() {
+  local scope="$1" name="$2" accounts domains domain detail
+  if [ "$scope" = system ]; then
+    domains=system
+  else
+    accounts=$(local_login_accounts) || return 1
+    domains=$(retirement_gui_domains "$name" "$accounts")
+  fi
+  for domain in $domains; do
+    if ! detail=$(bootout_if_loaded "$domain/$name" 2>&1); then
+      say "$name: bootout in $domain failed: $detail"
+      return 1
+    fi
+  done
+}
+
+startup_retire() {
+  local scope name path saved previous= bad=0
+  [ -n "$startup_paths" ] || return 0
+  if [ "$MODE" != --check ]; then
+    safe_parents /private/var/db/piano-userland/startup-legacy/paths &&
+      mkdir -p "$STARTUP_BACKUP" && chmod 0700 "$STARTUP_BACKUP" &&
+      printf '%s\n' "$startup_paths" > "$STARTUP_BACKUP/paths.new" &&
+      mv -fh "$STARTUP_BACKUP/paths.new" "$STARTUP_BACKUP/paths" || return 1
+  fi
+  while read -r scope name path; do
+    if [ "$MODE" != --check ] && [ "$name" != "$previous" ]; then
+      startup_stop "$scope" "$name" || return 1
+    fi
+    previous=$name
+    [ -e "$R$path" ] || [ -L "$R$path" ] || continue
+    if [ "$MODE" = --check ]; then
+      say "$path: legacy startup definition still present"
+      bad=1
+      continue
+    fi
+    safe_parents "$path" || return 1
+    if ours "$path"; then
+      # Rollback reads these definitions from the saved stage.
+      rm -f "$R$path" || return 1
+    else
+      saved=$STARTUP_BACKUP$path
+      mkdir -p "$(dirname "$saved")" || return 1
+      if [ -e "$saved" ] || [ -L "$saved" ]; then
+        [ "$(fingerprint "$saved")" = "$(fingerprint "$R$path")" ] &&
+          rm -f "$R$path" || return 1
+      else
+        mv -fh "$R$path" "$saved" || return 1
+      fi
+    fi
+    say "$name: retired $path"
+  done <<EOF
+$startup_paths
+EOF
+  return "$bad"
+}
+
+# The release rollback uses this same installer with the preceding stage.
+# Receipt-managed plists come from that stage. Restore legacy out-of-receipt
+# copies when the target does not already supply either form of the job.
+startup_restore_overlays() {
+  local scope name path saved domain
+  [ -z "$startup_paths" ] && [ -f "$STARTUP_BACKUP/paths" ] || return 0
+  awk -F '\t' '$10 == "com.unixnu.piano-first-login" {found=1} END {exit !found}' "$S/manifest.tsv" || return 0
+  while read -r scope name path; do
+    saved=$STARTUP_BACKUP$path
+    [ -e "$saved" ] || [ -L "$saved" ] || continue
+    if awk -F '\t' -v p="$path" -v m="$LOGIN_JOB_DIR/$name.plist" -v l="$name" '
+      $9 == p || $9 == m || $10 == l {found=1} END {exit !found}' "$S/manifest.tsv"; then
+      continue
+    fi
+    safe_parents "$path" || return 1
+    if [ -e "$R$path" ] || [ -L "$R$path" ]; then
+      [ "$(fingerprint "$R$path")" = "$(fingerprint "$saved")" ] || return 1
+    else
+      mkdirs "$(dirname "$R$path")" && cp -pPR "$saved" "$R$path.piano-prev" &&
+        mv -fh "$R$path.piano-prev" "$R$path" || return 1
+    fi
+    case "$scope:$path" in
+      system:*) domain=system ;;
+      *:"$LOGIN_JOB_DIR/"*) domain= ;;
+      *) domain=$(domain_of agent "$name") ;;
+    esac
+    if [ -n "$domain" ] && ! disabled "$domain" "$name"; then
+      loaded "$domain" "$name" || bootstrap_after_bootout "$domain" "$R$path" || return 1
+    fi
+    rm -f "$saved" || return 1
+  done < "$STARTUP_BACKUP/paths"
+}
+
 if [ "$MODE" != --check ]; then
   for rows in receipt.tsv pending.tsv; do
     if [ -e "$STATE/$rows" ]; then
@@ -585,6 +696,10 @@ if [ "$MODE" != --check ]; then
   # can also use this while holding the lock, before activating an old stage.
   check_bundle_retirements || exit "$FAILED"
   [ "$MODE" != --check-retirements ] || exit 0
+  if [ -z "$startup_paths" ] && ours "$STARTUP_LIST"; then
+    startup_stop system "$STARTUP_SYSTEM" && startup_stop aqua "$STARTUP_AQUA" &&
+      startup_stop loginwindow "$STARTUP_LOGINWINDOW" || exit 1
+  fi
   quarantine_bundle_extras before-install || { write_last_log; exit 1; }
   : > "$STATE/receipt.tsv.new" || exit 1
   if [ -f "$STATE/pending.tsv" ]; then
@@ -632,6 +747,10 @@ restore_saved_original() {
 }
 
 restore_original() {
+  if [ -n "$startup_paths" ] && printf '%s\n' "$startup_paths" | awk -v p="$dest" '$3 == p {found=1} END {exit !found}'; then
+    rm -f "$dst"
+    return
+  fi
   # A replacement seal describes the new layout. Keep saved originals in prev
   # for rollback, since restoring them into the updated bundle would break its seal.
   case "$dest" in *.[bB][uU][nN][dD][lL][eE]/*)
@@ -816,6 +935,10 @@ while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
   case "$kind" in daemon|agent) PLIST_CHANGED="$PLIST_CHANGED$unit " ;; esac
 done < "$S/manifest.tsv"
 
+if [ "$FAILED" = 0 ]; then
+  startup_retire || { say 'startup job retirement incomplete'; FAILED=1; }
+fi
+
 # A removed policy must restore its persistent state before losing its files.
 if [ -z "$passd_on" ] && [ "$MODE" != --check ]; then
   passd_revert || { FAILED=1; PASSD_KEEP=1; }
@@ -910,6 +1033,10 @@ if [ "$MODE" != --check ]; then
   rm -f "$STATE/retired.tsv.new" || exit 1
 else
   verify_bundle_seals
+fi
+
+if [ "$MODE" != --check ] && [ "$FAILED" = 0 ]; then
+  startup_restore_overlays || { say 'startup overlay restoration incomplete'; FAILED=1; }
 fi
 
 # Install/check only after the file receipt is written in the installer tree:
@@ -1060,6 +1187,10 @@ fi
 # shellcheck disable=SC2094
 while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
   case "$kind" in daemon|agent) ;; *) continue ;; esac
+  case "$label" in
+    "$STARTUP_SYSTEM"|"$STARTUP_AQUA"|"$STARTUP_LOGINWINDOW")
+      if [ "$MODE" != --check ] && [ "$FAILED" != 0 ]; then continue; fi ;;
+  esac
   d=$(domain_of "$kind" "$label")
   if [ -z "$d" ]; then
     [ "$on" = 1 ] && say "$label: an agent; nobody is logged in: the next login window or login loads it"
@@ -1099,6 +1230,13 @@ while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
   fi
   case "$CHANGED" in *" $unit "*) changed=1 ;; *) changed=0 ;; esac
   if loaded "$d" "$label"; then
+    case "$label:$changed" in
+      "$STARTUP_SYSTEM:0"|"$STARTUP_AQUA:0"|"$STARTUP_LOGINWINDOW:0")
+        if [ "$CHANGED" != ' ' ] && launchctl print "$d/$label" 2>/dev/null |
+          awk '$1 == "pid" && $2 == "=" && $3 > 0 {found=1} END {exit !found}'; then
+          launchctl kill SIGUSR1 "$d/$label" || { say "$label: task refresh failed"; FAILED=1; }
+        fi ;;
+    esac
     [ "$changed" = 1 ] || continue
     case "$PLIST_CHANGED" in
       *" $unit "*)

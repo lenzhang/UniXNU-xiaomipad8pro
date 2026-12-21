@@ -16,11 +16,18 @@ install -d -o root -g wheel -m 755 /usr/local/libexec
 install -o root -g wheel -m 755 "$S/piano-rotated" /usr/local/libexec/piano-rotated
 # On a managed installation, the two existing jobs own the session policy.
 # A standalone binary update must not reinstall the legacy mixed-session job.
-if [ -f /Applications/PianoMonitor.app/Contents/Library/LaunchAgents/com.unixnu.piano-rotated.plist ]; then
+if [ -f /usr/local/libexec/piano-startup-retired.tsv ] ||
+   [ -f /Applications/PianoMonitor.app/Contents/Library/LaunchAgents/com.unixnu.piano-rotated.plist ]; then
   U=$(stat -f %u /dev/console)
-  for service in "gui/$U/com.unixnu.piano-rotated" gui/0/com.unixnu.piano-rotated-loginwindow; do
-    if launchctl print "$service" >/dev/null 2>&1; then launchctl kickstart -k "$service"; fi
-  done
+  if [ -f /usr/local/libexec/piano-startup-retired.tsv ]; then
+    for service in "gui/$U/com.unixnu.piano-session-support" gui/0/com.unixnu.piano-loginwindow-support; do
+      if launchctl print "$service" >/dev/null 2>&1; then launchctl kill SIGUSR1 "$service"; fi
+    done
+  else
+    for service in "gui/$U/com.unixnu.piano-rotated" gui/0/com.unixnu.piano-rotated-loginwindow; do
+      if launchctl print "$service" >/dev/null 2>&1; then launchctl kickstart -k "$service"; fi
+    done
+  fi
   exit 0
 fi
 install -o root -g wheel -m 644 "$S/com.unixnu.piano-rotated.plist" "$JOB"

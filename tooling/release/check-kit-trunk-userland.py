@@ -112,7 +112,8 @@ def compare(repo, tip, by_dest, by_unit, source_head=None):
     if text is None:
         raise ValueError(f'{tip}: no configs/userland.toml')
     findings = []
-    for unit in tomllib.loads(text.decode()).get('unit', []):
+    manifest = tomllib.loads(text.decode())
+    for unit in manifest.get('unit', []):
         name = unit['name']
         if unit.get('status') == 'planned':
             continue
@@ -123,6 +124,8 @@ def compare(repo, tip, by_dest, by_unit, source_head=None):
         built = False
         for f in unit.get('file', []):
             dest = f.get('dest')
+            if dest and dest.startswith('@startup/'):
+                dest = dest.replace('@startup', manifest['startup_job_root'], 1)
             if f.get('build') != 'copy' or 'source' not in f or not dest:
                 built = True
                 continue

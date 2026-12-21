@@ -152,6 +152,8 @@ CAMERA_BUNDLE_FILE = re.compile(
     r'(?:Library/SystemExtensions/com\.unixnu\.PianoCamera\.Extension\.systemextension/Contents/)?'
     r'(?:Info\.plist|PkgInfo|MacOS/[A-Za-z0-9._-]+|_CodeSignature/CodeResources)')
 BUNDLED_AGENT = re.compile(re.escape(AGENT_DIR) + r'com\.unixnu\.piano-[a-z0-9-]+\.plist')
+STARTUP_UNIT = 'piano-system-support'
+STARTUP_SUPERSEDED_UNITS = {'piano-coreimage-restore', 'piano-slim-session'}
 
 
 def has_login_item(files):
@@ -271,6 +273,8 @@ def load_manifest(path, on=(), off=()):
         unit = {'name': name, 'about': u.get('about', ''), 'on': bool(u.get('default_on')), 'default_on': bool(u.get('default_on')),
                 'planned': u.get('status') == 'planned', 'files': []}
         for f in u.get('file', []):
+            if str(f.get('dest', '')).startswith('@startup/'):
+                f = dict(f, dest=f['dest'].replace('@startup', doc['startup_job_root'], 1))
             unit['files'].append(check_file(f, unit, problems))
         if not unit['files'] and not unit['planned']:
             problems.append(f'{where}: no files')
@@ -796,7 +800,9 @@ def carry_units(a, plan, built):
             problems.append(f'--drop {name}: not installed in the carried staging')
         elif name in names:
             problems.append(f'--drop {name}: the plan has it (use --exclude {name} to leave it out)')
-    pruned = [n for n in installed if n not in names and n not in report['carried'] and n not in a.drop]
+    superseded = STARTUP_SUPERSEDED_UNITS if STARTUP_UNIT in names else set()
+    report['dropped'].extend(sorted(superseded.intersection(installed) - set(a.drop)))
+    pruned = [n for n in installed if n not in names and n not in report['carried'] and n not in report['dropped']]
     if pruned:
         problems.append('installed units this update would prune: ' + ', '.join(pruned) + ' (put them in the manifest\'s addons, '
                         '--carry-unit them, or --drop them on purpose)')
@@ -2224,6 +2230,18 @@ def main():
         plan['desktop'] = True
         a.exclude.extend(u['name'] for u in plan['units']
                          if u['name'] not in DESKTOP_UNITS | {'piano-power-settings'})
+        # This restricted profile has no system supervisor. Keep its Monitor
+        # registration worker on the original launchd queue.
+        worker = next((u for u in plan['units'] if u['name'] == 'piano-first-login'), None)
+        if worker and not any(f['kind'] == 'daemon' for f in worker['files']):
+            problems = []
+            job = 'com.unixnu.piano-first-login.plist'
+            worker['files'].append(check_file({
+                'source': 'tooling/userland/login-items/' + job,
+                'dest': '/Library/LaunchDaemons/' + job, 'build': 'copy', 'mode': '0644',
+            }, worker, problems))
+            if problems:
+                raise SystemExit('\n'.join(problems))
     if plan['desktop']:
         selected = {u['name']: u for u in plan['units'] if not u['planned'] and u['name'] not in a.exclude}
         missing = DESKTOP_UNITS - selected.keys()
