@@ -1354,6 +1354,8 @@ def main():
         if packaged_catalog != catalog_data:
             raise SystemExit(f'{STARTUP_CATALOG}: shipping startup catalog differs from the pinned migration')
         stage_retirements(tree, prior_retirements, retired, catalog, items)
+    retirement_pin = ({'startup_retirements_sha256': stage.sha(tree[RELEASE_RETIREMENTS][0])}
+                      if RELEASE_RETIREMENTS in tree else {})
     stage.sync_tree(live / 'staging', tree)
     installed_rows, installed_files = stage.read_staging(live / 'staging')
     assert len(installed_rows) == len(items)
@@ -1471,6 +1473,7 @@ def main():
                                 if args.step >= DROP_STEP else {}),
                              **({'added_units': added_units} if added_units else {}),
                              **({'userland_tip': tip, 'retired_launchd': list(retired.values())} if tip else {}),
+                             **retirement_pin,
                              'untrusted': untrusted, 'untrusted_as_installed': len(untrusted),
                              'trust': {'path': 'kernel.macho.trustcache', 'sha256': stage.sha(trust),
                                        'predecessor_count': len(prior_hashes), 'count': len(installed),

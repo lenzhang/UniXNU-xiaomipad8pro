@@ -9,6 +9,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
 import unittest
@@ -31,6 +32,30 @@ def pin(path, data, private=False):
 def collection(*pins):
     """Stand-in collection bytes: the loader's pins sit in a kext's __const among other bytes."""
     return b'\xcf\xfa\xed\xfe' + b'\0' * 64 + b''.join(p + b'\0' * 13 for p in pins)
+
+
+class StartupArchive(unittest.TestCase):
+    def test_the_archive_must_keep_its_exact_retirement_list(self):
+        verify = COMPOSE['verify_startup_retirements']
+        with tempfile.TemporaryDirectory() as directory:
+            live = Path(directory)
+            staging = live / 'staging'
+            staging.mkdir()
+            name = 'release-startup-retirements.tsv'
+            data = b'system\tcom.example.fixture\t/Library/LaunchDaemons/com.example.fixture.plist\n'
+            checksum = hashlib.sha256(data).hexdigest()
+            (staging / name).write_bytes(data)
+            (staging / 'SHA256SUMS').write_text(f'{checksum}  {name}\n')
+            status = {'startup_retirements_sha256': checksum, 'retired_launchd': [{'label': 'com.example.fixture'}]}
+            with tarfile.open(live / 'userland-update.tar', 'w') as archive:
+                archive.add(staging / name, arcname=f'userland/{name}')
+                archive.add(staging / 'SHA256SUMS', arcname='userland/SHA256SUMS')
+            verify(live, status)
+            with tarfile.open(live / 'userland-update.tar', 'w') as archive:
+                archive.add(staging / 'SHA256SUMS', arcname='userland/SHA256SUMS')
+            with self.assertRaisesRegex(SystemExit, 'lost the pinned startup retirement list'):
+                verify(live, status)
+            verify(live, {})  # Historical stage metadata carries no migration.
 
 
 @unittest.skipUnless(shutil.which('mformat') and shutil.which('mcopy'), 'mtools')
