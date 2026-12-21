@@ -10,15 +10,22 @@ namespace pianodp {
 enum class DpPixelFormat : uint8_t { Rgb8, Rgb10, Ycbcr420 };
 
 struct DpExternalModes {
-  static constexpr size_t kMaxModes = 16;
+  static constexpr size_t kMaxModes = kMaxExternalTimingModes;
   static constexpr uint32_t kFirstTimingId = kFirstExternalTimingId;
   size_t count = 0;
   DpExternalTiming modes[kMaxModes]{};
+  // The EDID's true native format: preferred detailed timing when present, else the first native CTA SVD; active size
+  // (0 when the EDID names none). nativeIndex is its position in modes[] when admitted.
+  uint16_t nativeWidth = 0, nativeHeight = 0;
+  uint32_t nativeIndex = 0;
 
   constexpr uint32_t timingId(size_t index) const { return index < count ? kFirstTimingId + uint32_t(index) : 0; }
 };
 
 constexpr uint32_t kDpExternalMaxPixelKhz = 594000;  // CTA UHD at 60 Hz
+// Nominal 30/60 Hz standard timings: 29.97/59.94 (NTSC 1000/1001) and EDID clock rounding (e.g. 60.0002 Hz) fit within
+// +-0.5 Hz; anything further outside is refused.
+constexpr uint32_t kDpRefreshToleranceMilliHz = 500;
 
 // The exact filter that refused a parsed EDID timing in buildDpExternalModes (None: admitted).
 enum class DpModeRefusal : uint8_t {
@@ -77,50 +84,89 @@ inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, D
   if (edid.modeCount > EdidInfo::kMaxModes) { allModes(DpModeRefusal::ModeCount); return table; }
   if (edid.tile.multiTile()) { allModes(DpModeRefusal::Tile); return table; }
 
-  for (unsigned source = 0; source < 2; ++source) {
-    for (size_t i = 0; i < edid.modeCount; ++i) {
-      const EdidMode &mode = edid.modes[i];
-      const DpTiming &t = mode.timing;
-      if (unsigned(mode.vic != 0) != source) continue;
-      DpModeVerdict v;
-      v.evaluated = true;
-      DpMsaTu stream;
-      if (!mode.rgb) v.refusal = DpModeRefusal::NotRgb;
-      else if (!validFakeRaster(t.hActive, t.vActive)) v.refusal = DpModeRefusal::Raster;
-      else if (t.pixelKhz > kDpExternalMaxPixelKhz) v.refusal = DpModeRefusal::PixelKhzCap;
-      else {
-        const DpStreamRefusal r = dpStreamFitsRefusal(t, link);
-        if (r != DpStreamRefusal::None) {
-          v.refusal = DpModeRefusal::StreamFits;
-          v.stream = r;
-        } else if (!computeDpMsaTu(t, link, stream)) {
-          v.refusal = DpModeRefusal::StreamFits;
-          v.stream = DpStreamRefusal::InvalidTiming;
+  size_t nativeSource = EdidInfo::kNoMode;
+  if (edid.preferredMode < edid.modeCount) nativeSource = edid.preferredMode;
+  else {
+    for (size_t i = 0; i < edid.modeCount; ++i)
+      if (edid.modes[i].vic && edid.nativeVic(edid.modes[i].vic)) {
+        nativeSource = i;
+        break;
+      }
+  }
+  if (nativeSource != EdidInfo::kNoMode) {
+    table.nativeWidth = edid.modes[nativeSource].timing.hActive;
+    table.nativeHeight = edid.modes[nativeSource].timing.vActive;
+  }
+
+  // Order: the EDID preferred detailed timing first; then the other timings by descending pixel clock (best video
+  // timing the link carries), higher refresh at equal clock, detailed timings before VICs, then EDID / advertisement order.
+  bool used[EdidInfo::kMaxModes]{};
+  for (size_t pass = 0; pass < edid.modeCount; ++pass) {
+    size_t i = EdidInfo::kNoMode;
+    if (edid.preferredMode < edid.modeCount && !used[edid.preferredMode]) i = edid.preferredMode;
+    else {
+      for (size_t k = 0; k < edid.modeCount; ++k) {
+        if (used[k]) continue;
+        if (i == EdidInfo::kNoMode) {
+          i = k;
+          continue;
+        }
+        const DpTiming &a = edid.modes[k].timing, &b = edid.modes[i].timing;
+        if (a.pixelKhz != b.pixelKhz) {
+          if (a.pixelKhz > b.pixelKhz) i = k;
+        } else {
+          const uint64_t aPixels = uint64_t(a.hActive + a.hBlank) * (a.vActive + a.vBlank);
+          const uint64_t bPixels = uint64_t(b.hActive + b.hBlank) * (b.vActive + b.vBlank);
+          if (aPixels != bPixels) {
+            if (aPixels < bPixels) i = k; // same pixel clock: higher refresh first
+          } else if ((edid.modes[k].vic != 0) != (edid.modes[i].vic != 0)) {
+            if (edid.modes[k].vic == 0) i = k;
+          }
         }
       }
-      if (v.refusal == DpModeRefusal::None) {
-        const uint32_t pixelHz = t.pixelKhz * 1000;
-        const uint32_t framePixels = uint32_t(stream.hTotal) * stream.vTotal;
-        if (pixelHz < uint64_t(framePixels) * kFakeMinRefreshHz) v.refusal = DpModeRefusal::RefreshLow;
-        else if (pixelHz > uint64_t(framePixels) * kFakeMaxRefreshHz) v.refusal = DpModeRefusal::RefreshHigh;
-        else {
-          const uint32_t refresh = uint32_t(((uint64_t(pixelHz) << 16) + framePixels / 2) / framePixels);
-          v.timing = {
-            {stream.hTotal, t.hActive, t.hSyncWidth, uint16_t(stream.hStart - t.hSyncWidth), t.hSyncOffset, t.hSyncPositive},
-            {stream.vTotal, t.vActive, t.vSyncWidth, uint16_t(stream.vStart - t.vSyncWidth), t.vSyncOffset, t.vSyncPositive},
-            pixelHz, refresh,
-          };
-          size_t index = 0;
-          while (index < table.count && table.modes[index] != v.timing) ++index;
-          if (index != table.count) v.refusal = DpModeRefusal::Duplicate;
-          else v.admitted = true;
-        }
-      }
-      if (verdict && i < EdidInfo::kMaxModes) verdict[i] = v;
-      if (!v.admitted) continue;
-      table.modes[table.count++] = v.timing;
-      if (table.count == DpExternalModes::kMaxModes) return table;
     }
+    used[i] = true;
+    const EdidMode &mode = edid.modes[i];
+    const DpTiming &t = mode.timing;
+    DpModeVerdict v;
+    v.evaluated = true;
+    DpMsaTu stream;
+    if (!mode.rgb) v.refusal = DpModeRefusal::NotRgb;
+    else if (!validFakeRaster(t.hActive, t.vActive)) v.refusal = DpModeRefusal::Raster;
+    else if (t.pixelKhz > kDpExternalMaxPixelKhz) v.refusal = DpModeRefusal::PixelKhzCap;
+    else {
+      const DpStreamRefusal r = dpStreamFitsRefusal(t, link);
+      if (r != DpStreamRefusal::None) {
+        v.refusal = DpModeRefusal::StreamFits;
+        v.stream = r;
+      } else if (!computeDpMsaTu(t, link, stream)) {
+        v.refusal = DpModeRefusal::StreamFits;
+        v.stream = DpStreamRefusal::InvalidTiming;
+      }
+    }
+    if (v.refusal == DpModeRefusal::None) {
+      const uint32_t pixelHz = t.pixelKhz * 1000;
+      const uint32_t framePixels = uint32_t(stream.hTotal) * stream.vTotal;
+      if (pixelHz < uint64_t(framePixels) * kFakeMinRefreshHz) v.refusal = DpModeRefusal::RefreshLow;
+      else if (pixelHz > uint64_t(framePixels) * kFakeMaxRefreshHz) v.refusal = DpModeRefusal::RefreshHigh;
+      else {
+        const uint32_t refresh = uint32_t(((uint64_t(pixelHz) << 16) + framePixels / 2) / framePixels);
+        v.timing = {
+          {stream.hTotal, t.hActive, t.hSyncWidth, uint16_t(stream.hStart - t.hSyncWidth), t.hSyncOffset, t.hSyncPositive},
+          {stream.vTotal, t.vActive, t.vSyncWidth, uint16_t(stream.vStart - t.vSyncWidth), t.vSyncOffset, t.vSyncPositive},
+          pixelHz, refresh,
+        };
+        size_t index = 0;
+        while (index < table.count && table.modes[index] != v.timing) ++index;
+        if (index != table.count) v.refusal = DpModeRefusal::Duplicate;
+        else v.admitted = true;
+      }
+    }
+    if (verdict && i < EdidInfo::kMaxModes) verdict[i] = v;
+    if (!v.admitted) continue;
+    if (i == nativeSource) table.nativeIndex = uint32_t(table.count);
+    table.modes[table.count++] = v.timing;
+    if (table.count == DpExternalModes::kMaxModes) return table;
   }
   return table;
 }

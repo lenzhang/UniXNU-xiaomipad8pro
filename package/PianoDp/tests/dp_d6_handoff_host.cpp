@@ -58,8 +58,8 @@ void testPanHandoff()
       deliver(wire);
       h.advance(Handoff::kDebounceMs);
       const bool twoLanes = pin == 4;
-      active(h, kDpHbr2Khz, twoLanes ? 2 : 4, twoLanes ? 1920 : 3840, twoLanes ? 1080 : 2160,
-             twoLanes ? 148500000 : 594000000);
+      active(h, kDpHbr2Khz, twoLanes ? 2 : 4, 3840, 2160,
+             twoLanes ? 297000000 : 594000000); // two lanes: best fitting is UHD30, not the 1080p SVD
       const QmpRoute expected{uint8_t(twoLanes ? 2 : 4), uint8_t(twoLanes ? 0xf8 : 0xe0),
                              uint8_t((twoLanes ? 0x18 : 0) | (reverse ? 0x60 : 0)), uint8_t(twoLanes ? 3 : 2),
                              uint8_t(reverse ? 3 : 2), uint8_t(reverse ? 0x4c : 0x5c)};
@@ -301,10 +301,11 @@ void testModeAdmission()
   unplug(h);
 
   plug(h, 4); // pin D leaves two lanes for DP
-  active(h, kDpHbr2Khz, 2, 2560, 1440, 241500000);
-  CHECK(h.port.modes().count == 4 && h.port.modes().modes[0].pixelHz == 241500000);
-  CHECK(h.port.modes().modes[1].pixelHz == 148500000 && h.port.modes().modes[2].refresh16_16 == (24u << 16));
-  CHECK(h.selected == h.port.modes().modes[0] && h.port.modes().modes[3].refresh16_16 == (30u << 16));
+  active(h, kDpHbr2Khz, 2, 3840, 2160, 297000000);
+  CHECK(h.port.modes().count == 4 && h.port.modes().modes[0].pixelHz == 297000000);
+  CHECK(h.port.modes().modes[0].refresh16_16 == (30u << 16) && h.port.modes().modes[1].refresh16_16 == (24u << 16));
+  CHECK(h.port.modes().modes[2].pixelHz == 241500000 && h.port.modes().modes[3].pixelHz == 148500000);
+  CHECK(h.selected == h.port.modes().modes[0]);
   unplug(h);
 
   h.maxTrainedLanes = 2;

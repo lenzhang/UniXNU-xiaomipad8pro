@@ -469,7 +469,7 @@ static void testModeBudget()
     const bool fourLanes = pin == 3 || pin == 5;
     CHECK(edidModeFits(k4k60Rb, link) == fourLanes && edidModeFits(k4k60Cta, link) == fourLanes);
     for (const auto &mode : {k1440p60, k4k30, k1080p60}) CHECK(edidModeFits(mode, link));
-    CHECK(preferredFittingMode(info, link) == &info.modes[fourLanes ? 0 : 1]);
+    CHECK(preferredFittingMode(info, link) == &info.modes[fourLanes ? 0 : 4]); // 4K60 preferred, else 4K30
   }
   CHECK(preferredFittingMode(info, {kDpRbrKhz, 4}) == &info.modes[2]);
   CHECK(edidModeFits(k1080p60, {kDpRbrKhz, 4}) && !edidModeFits(k1080p60, {kDpRbrKhz, 2}));
@@ -1006,14 +1006,17 @@ static void testExternalModes()
   constexpr auto rgb8 = DpPixelFormat::Rgb8;
   const auto full = buildDpExternalModes(edid, wide, rgb8);
   CHECK(full.count == 5 && full.timingId(0) == 1000 && full.timingId(4) == 1004 && !full.timingId(5));
-  CHECK(full.modes[0].pixelHz == 533250000 && full.modes[1].pixelHz == 241500000 &&
-        full.modes[3].pixelHz == 594000000 && full.modes[4].pixelHz == 297000000);
-  CHECK((full.modes[2] == DpExternalTiming{{2200, 1920, 44, 148, 88, true}, {1125, 1080, 5, 36, 4, true},
+  // Preferred DTD first, then the remaining fitting timings by descending pixel clock.
+  CHECK(full.modes[0].pixelHz == 533250000 && full.modes[1].pixelHz == 594000000 && full.modes[2].pixelHz == 297000000 &&
+        full.modes[3].pixelHz == 241500000 && full.modes[4].pixelHz == 148500000);
+  CHECK(full.nativeWidth == 3840 && full.nativeHeight == 2160 && full.nativeIndex == 0);
+  CHECK((full.modes[4] == DpExternalTiming{{2200, 1920, 44, 148, 88, true}, {1125, 1080, 5, 36, 4, true},
                                           148500000, 60u << 16}));
-  CHECK(full.modes[1].refresh16_16 == 3928919);  // 241.5 MHz / (2720 * 1481), rounded to 16.16
+  CHECK(full.modes[3].refresh16_16 == 3928919);  // 241.5 MHz / (2720 * 1481), rounded to 16.16
   const auto limited = buildDpExternalModes(edid, narrow, rgb8);
-  CHECK(limited.count == 3 && limited.modes[0] == full.modes[1] && limited.modes[1] == full.modes[2] &&
+  CHECK(limited.count == 3 && limited.modes[0] == full.modes[2] && limited.modes[1] == full.modes[3] &&
         limited.modes[2] == full.modes[4]);
+  CHECK(limited.nativeWidth == 3840 && limited.nativeHeight == 2160);
   CHECK(!buildDpExternalModes(edid, {kDpRbrKhz, 1}, rgb8).count);
   CHECK(!buildDpExternalModes(edid, {kDpHbr2Khz, 3}, rgb8).count);
   for (auto format : {DpPixelFormat::Rgb10, DpPixelFormat::Ycbcr420, DpPixelFormat(255)})
@@ -1026,7 +1029,7 @@ static void testExternalModes()
   const auto fallback = wireEdid({base, cta});
   CHECK(parseEdid(fallback.data(), fallback.size(), edid) == Edid::Ok);
   const auto ctaModes = buildDpExternalModes(edid, narrow, rgb8);
-  CHECK(ctaModes.count == 2 && ctaModes.modes[0] == full.modes[4] && ctaModes.modes[1] == full.modes[2]);
+  CHECK(ctaModes.count == 2 && ctaModes.modes[0] == full.modes[2] && ctaModes.modes[1] == full.modes[4]);
 
   edid = {};
   edid.modeCount = 1;
@@ -1079,10 +1082,17 @@ static void testExternalModes()
   }
   const auto capped = buildDpExternalModes(edid, wide, rgb8);
   CHECK(capped.count == DpExternalModes::kMaxModes && !capped.timingId(capped.count));
-  for (size_t i = 0; i < capped.count; ++i) {
-    CHECK(capped.modes[i].pixelHz == edid.modes[i].timing.pixelKhz * 1000);
-    CHECK(capped.modes[i].vertical.positiveSync == edid.modes[i].timing.vSyncPositive);
+  // Descending pixel clock; equal clocks keep EDID order (detailed timings before VICs, then index ascending).
+  size_t at = 0;
+  for (size_t pair = 14; at < capped.count; --pair) {
+    for (const size_t source : {2 * pair, 2 * pair + 1}) {
+      if (at >= capped.count) break;
+      CHECK(capped.modes[at].pixelHz == edid.modes[source].timing.pixelKhz * 1000);
+      CHECK(capped.modes[at].vertical.positiveSync == edid.modes[source].timing.vSyncPositive);
+      ++at;
+    }
   }
+  CHECK(at == capped.count);
   ++edid.modeCount;
   CHECK(!buildDpExternalModes(edid, wide, rgb8).count);
 }
@@ -1240,7 +1250,7 @@ static void testHotplug()
   CHECK(sink.attempt == 4 && sink.starts == 1 && sink.streamOn && sink.edidReads == 34);
   CHECK(sink.delays.size() >= 2 && sink.delays[0] == kDpEdidAuxRetryDelayUs && sink.delays[1] == kDpEdidAuxRetryDelayUs);
   CHECK(port.link().rateKhz == kDpHbr2Khz && port.link().lanes == 2);
-  CHECK(port.modes().count == 3 && port.modes().modes[0].pixelHz == 241500000);
+  CHECK(port.modes().count == 3 && port.modes().modes[0].pixelHz == 297000000); // best fitting: 4K30, then 1440p, 1080p
   CHECK(sink.runningMode == port.modes().modes[0]);
   CHECK(port.hpd(sink, true, false, 4) == Hotplug::Active);
   CHECK(sink.edidReads == 34 && !sink.irqReads && !sink.teardowns);

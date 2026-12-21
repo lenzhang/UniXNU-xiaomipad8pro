@@ -17,5 +17,6 @@ struct DpExternalTiming {
 };
 
 constexpr uint32_t kFirstExternalTimingId = 1000;
+constexpr uint32_t kMaxExternalTimingModes = 16;
 
 }  // namespace pianodp

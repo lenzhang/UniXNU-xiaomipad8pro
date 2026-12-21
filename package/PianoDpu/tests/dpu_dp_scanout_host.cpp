@@ -146,8 +146,16 @@ static void modesAndReservations()
   auto qhdFast = qhd;
   qhdFast.mode.pixelHz = 241700000;
   qhdFast.mode.refresh16_16 = uint32_t(((uint64_t(241700000) << 16) + qhdPixels / 2) / qhdPixels);
-  CHECK(timingRefusal(qhdFast) && std::string_view(timingRefusal(qhdFast)) == "t.pixelHz > framePixels * 60");
-  CHECK(plan(qhdFast, panel, budget, p) == Result::mode);
+  // 60.000198... Hz: nominal 60 within the tolerance; the analysis's counterexample is admitted.
+  CHECK(timingRefusal(qhdFast) == nullptr && plan(qhdFast, panel, budget, p) == Result::ok);
+  // Nominal 29.97 Hz and the +-0.5 Hz bounds around 30/60 Hz (frame pixels 1,000,000, exact kHz clocks).
+  constexpr pianodp::DpExternalAxis h30{2000, 1920, 40, 32, 8, true}, v30{500, 476, 5, 10, 9, true};
+  const auto slow = mode(h30, v30, 29970000);
+  CHECK(timingRefusal(slow) == nullptr && plan(slow, panel, budget, p) == Result::ok);
+  CHECK(timingRefusal(mode(h30, v30, 29500000)) == nullptr);
+  CHECK(std::string_view(timingRefusal(mode(h30, v30, 29490000))) == "t.pixelHz < framePixels * 30 - 0.5 Hz");
+  CHECK(timingRefusal(mode(h30, v30, 60500000)) == nullptr);
+  CHECK(std::string_view(timingRefusal(mode(h30, v30, 60510000))) == "t.pixelHz > framePixels * 60 + 0.5 Hz");
 
   for (auto mask : {1u, 8u}) {
     auto busy = panel;

@@ -117,6 +117,8 @@ struct EdidTile {
 struct EdidInfo {
   // Four base DTDs, up to six per extension, and one entry per supported VIC.
   static constexpr size_t kMaxModes = 4 + (kEdidMaxBlocks - 1) * 6 + 8;
+  static constexpr size_t kNoMode = ~size_t(0);
+  size_t preferredMode = kNoMode; // base-block first DTD when the preferred-timing feature bit (byte 24 bit 1) is set
   char manufacturer[4]{};
   uint16_t vendorCode = 0, productCode = 0, year = 0;
   uint32_t serial = 0;
@@ -421,6 +423,7 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
     parsed.heightMm = uint16_t(bytes[22] * 10);
   }
   parsed.extensionCount = bytes[126];
+  size_t firstBaseDtd = EdidInfo::kNoMode;
   for (size_t i = 0; i < 4; ++i) {
     const uint8_t *descriptor = bytes + 54 + i * kDescriptorBytes;
     if (isDisplayDescriptor(descriptor)) {
@@ -433,9 +436,12 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
       }
       continue;
     }
+    const size_t index = parsed.modeCount;
     const EdidStatus status = appendDtd(parsed, descriptor);
     if (status != EdidStatus::Ok) return status;
+    if (firstBaseDtd == EdidInfo::kNoMode) firstBaseDtd = index;
   }
+  if ((bytes[24] & 0x02) && firstBaseDtd != EdidInfo::kNoMode) parsed.preferredMode = firstBaseDtd;
   unsigned displayIdVersion = 0, displayIdSectionsLeft = 0;
   for (size_t offset = kEdidBlockBytes; offset < length; offset += kEdidBlockBytes) {
     const uint8_t *block = bytes + offset;
@@ -464,17 +470,37 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
   return EdidStatus::Ok;
 }
 
-// Prefer detailed timings in EDID order, then VICs in advertisement order.
+// Preferred detailed timing first; then the other fitting timings by descending pixel clock (the largest video timing
+// the link budget carries), higher refresh at equal clock, detailed timings before VICs, then EDID / advertisement order.
 inline const EdidMode *preferredFittingMode(const EdidInfo &info, DpLink link)
 {
   if (info.modeCount > EdidInfo::kMaxModes || info.tile.multiTile()) return nullptr;
-  for (unsigned source = 0; source < 2; ++source) {
-    for (size_t i = 0; i < info.modeCount; ++i) {
-      const auto &mode = info.modes[i];
-      if (unsigned(mode.vic != 0) == source && mode.rgb && dpStreamFits(mode.timing, link)) return &mode;
+  const auto fits = [&](size_t i) {
+    const EdidMode &mode = info.modes[i];
+    return mode.rgb && dpStreamFits(mode.timing, link);
+  };
+  if (info.preferredMode < info.modeCount && fits(info.preferredMode)) return &info.modes[info.preferredMode];
+  size_t best = EdidInfo::kNoMode;
+  for (size_t i = 0; i < info.modeCount; ++i) {
+    if (i == info.preferredMode || !fits(i)) continue;
+    if (best == EdidInfo::kNoMode) {
+      best = i;
+      continue;
+    }
+    const EdidMode &a = info.modes[i], &b = info.modes[best];
+    if (a.timing.pixelKhz != b.timing.pixelKhz) {
+      if (a.timing.pixelKhz > b.timing.pixelKhz) best = i;
+    } else {
+      const uint64_t aPixels = uint64_t(a.timing.hActive + a.timing.hBlank) * (a.timing.vActive + a.timing.vBlank);
+      const uint64_t bPixels = uint64_t(b.timing.hActive + b.timing.hBlank) * (b.timing.vActive + b.timing.vBlank);
+      if (aPixels != bPixels) {
+        if (aPixels < bPixels) best = i;
+      } else if ((a.vic != 0) != (b.vic != 0)) {
+        if (a.vic == 0) best = i;
+      }
     }
   }
-  return nullptr;
+  return best == EdidInfo::kNoMode ? nullptr : &info.modes[best];
 }
 
 } // namespace pianodp
