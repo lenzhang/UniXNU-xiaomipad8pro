@@ -52,6 +52,51 @@ struct Child {
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 #define NS UINT64_C(1000000000)
 #define PREFERENCES "/Library/Preferences/com.unixnu.piano.startup-disabled"
+#define TRANSITION "/Library/Preferences/com.unixnu.piano.startup-transition"
+
+static bool present(const char *directory, const char *label)
+{
+    char path[PATH_MAX];
+    struct stat item;
+    int length = snprintf(path, sizeof(path), "%s/%s.plist", directory, label);
+    if (length < 0 || (size_t)length >= sizeof(path))
+        return true;
+    if (lstat(path, &item) == 0)
+        return true;
+    return errno != ENOENT && errno != ENOTDIR;
+}
+
+// The legacy definition owns the task whenever it is published. This is
+// also the selection rule on a cold boot from an interrupted installation.
+static bool legacy_owns(const struct Task *task)
+{
+    if (task->scope == SYSTEM)
+        return present("/Library/LaunchDaemons", task->label);
+    return present("/Library/LaunchAgents", task->label) ||
+        (task->scope == AQUA && present("/Applications/PianoMonitor.app/Contents/Library/LaunchAgents", task->label));
+}
+
+static int wait_for_transition(void)
+{
+    char boot[64], pending[64];
+    size_t size = sizeof(boot);
+    if (sysctlbyname("kern.bootsessionuuid", boot, &size, NULL, 0) < 0)
+        return errno;
+    for (;;) {
+        FILE *file = fopen(TRANSITION, "r");
+        if (!file)
+            return errno == ENOENT ? 0 : errno;
+        bool read = fgets(pending, sizeof(pending), file) != NULL;
+        int error = ferror(file) ? EIO : 0;
+        fclose(file);
+        if (!read)
+            return error;
+        pending[strcspn(pending, "\r\n")] = '\0';
+        if (strcmp(pending, boot) != 0)
+            return 0;
+        sleep(1);
+    }
+}
 
 static uint64_t next_start(const struct Task *task, struct Child *child, uint64_t now)
 {
@@ -388,7 +433,7 @@ static int supervise(enum Scope scope)
     uint64_t now = uptime();
     for (size_t i = 0; i < COUNT(tasks); i++) {
         const struct Task *task = &tasks[i];
-        if (task->scope != scope)
+        if (task->scope != scope || legacy_owns(task))
             continue;
         if (disabled[i]) {
             syslog(LOG_NOTICE, "%s: disabled for debugging", task->label);
@@ -492,12 +537,28 @@ static int supervise(enum Scope scope)
 int main(int argc, char *argv[])
 {
     const char *const names[] = {"system", "aqua", "loginwindow"};
+    // Internal installer operations. A replacement bundle is prepared and
+    // checked at its sibling path before exchanging the directory entries.
+    if (argc == 3 && !strcmp(argv[1], "sync-volume")) {
+        if (sync_volume_np(argv[2], SYNC_VOLUME_FULLSYNC | SYNC_VOLUME_WAIT) == 0)
+            return EXIT_SUCCESS;
+        perror("sync_volume_np");
+        return EXIT_FAILURE;
+    }
+    if (argc == 4 && !strcmp(argv[1], "exchange")) {
+        if (renamex_np(argv[2], argv[3], RENAME_SWAP) == 0)
+            return EXIT_SUCCESS;
+        perror("renamex_np");
+        return EXIT_FAILURE;
+    }
     if (argc != 2)
         return EX_USAGE;
     for (size_t i = 0; i < COUNT(names); i++) {
         if (!strcmp(names[i], argv[1])) {
             openlog("PianoSupport", LOG_PID, LOG_DAEMON);
-            int rc = supervise((enum Scope)i);
+            int rc = wait_for_transition();
+            if (!rc)
+                rc = supervise((enum Scope)i);
             if (rc)
                 syslog(LOG_ERR, "%s supervisor: %s", names[i], strerror(rc));
             return rc ? EXIT_FAILURE : EXIT_SUCCESS;

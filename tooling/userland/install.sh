@@ -83,10 +83,13 @@ SWAP_VM=/usr/local/libexec/piano-swap-vm
 SWAP_VM_LABEL=com.unixnu.piano-swap-vm
 SWAP_VM_DAEMON=/Library/LaunchDaemons/$SWAP_VM_LABEL.plist
 STARTUP_LIST=/usr/local/libexec/piano-startup-retired.tsv
+STARTUP_BIN=/usr/local/libexec/PianoSupport
 STARTUP_BACKUP=$STATE/startup-legacy
+STARTUP_TRANSITION=$R/Library/Preferences/com.unixnu.piano.startup-transition
 STARTUP_SYSTEM=com.unixnu.piano-system-support
 STARTUP_AQUA=com.unixnu.piano-session-support
 STARTUP_LOGINWINDOW=com.unixnu.piano-loginwindow-support
+MONITOR_APP=/Applications/PianoMonitor.app
 
 # piano-swap-vm's step in the installer's root. A host test (NOCHOWN 1: a scratch root, a user who is not root) also
 # hands it the test's commands; on the tablet the step takes its own. It prints the step's line and returns its status.
@@ -611,25 +614,27 @@ startup_stop() {
   done
 }
 
-startup_retire() {
-  local scope name path saved accounts domains previous= bad=0
-  [ -n "$startup_paths" ] || return 0
-  if [ "$MODE" != --check ]; then
-    accounts=$(local_login_accounts) || return 1
-    domains=$(retirement_gui_domains '' "$accounts")
-    # Leave every definition in place until the old services are stopped.
-    while read -r scope name path; do
-      [ "$name" != "$previous" ] || continue
-      startup_stop "$scope" "$name" "$domains" || return 1
-      previous=$name
-    done <<EOF
+startup_stop_legacy() {
+  local scope name path accounts domains previous=
+  accounts=$(local_login_accounts) || return 1
+  domains=$(retirement_gui_domains '' "$accounts")
+  while read -r scope name path; do
+    [ "$name" != "$previous" ] || continue
+    startup_stop "$scope" "$name" "$domains" || return 1
+    previous=$name
+  done <<EOF
 $startup_paths
 EOF
-    safe_parents /private/var/db/piano-userland/startup-legacy/paths &&
-      mkdir -p "$STARTUP_BACKUP" && chmod 0700 "$STARTUP_BACKUP" &&
-      printf '%s\n' "$startup_paths" > "$STARTUP_BACKUP/paths.new" &&
-      mv -fh "$STARTUP_BACKUP/paths.new" "$STARTUP_BACKUP/paths" || return 1
-  fi
+}
+
+startup_stop_supervisors() {
+  startup_stop system "$STARTUP_SYSTEM" && startup_stop aqua "$STARTUP_AQUA" &&
+    startup_stop loginwindow "$STARTUP_LOGINWINDOW"
+}
+
+startup_retire() {
+  local scope name path saved bad=0
+  [ -n "$startup_paths" ] || return 0
   while read -r scope name path; do
     [ -e "$R$path" ] || [ -L "$R$path" ] || continue
     if [ "$MODE" = --check ]; then
@@ -638,18 +643,22 @@ EOF
       continue
     fi
     safe_parents "$path" || return 1
+    case "$path" in
+      "$MONITOR_APP/"*) say "$path: a replacement sealed Piano Monitor is required"; return 1 ;;
+    esac
     if ours "$path"; then
       # Rollback reads these definitions from the saved stage.
       rm -f "$R$path" || return 1
     else
       saved=$STARTUP_BACKUP$path
       mkdir -p "$(dirname "$saved")" || return 1
-      if [ -e "$saved" ] || [ -L "$saved" ]; then
-        [ "$(fingerprint "$saved")" = "$(fingerprint "$R$path")" ] &&
-          rm -f "$R$path" || return 1
-      else
-        mv -fh "$R$path" "$saved" || return 1
+      if [ "$(fingerprint "$saved")" != "$(fingerprint "$R$path")" ]; then
+        # Commit the backup before the unlink, even across mounted volumes.
+        rm -f "$saved.new" && cp -pPR "$R$path" "$saved.new" &&
+          [ "$(fingerprint "$saved.new")" = "$(fingerprint "$R$path")" ] &&
+          mv -fh "$saved.new" "$saved" || return 1
       fi
+      startup_sync "$STARTUP_BACKUP" && rm -f "$R$path" || return 1
     fi
     say "$name: retired $path"
   done <<EOF
@@ -689,9 +698,83 @@ startup_restore_overlays() {
     if [ -n "$domain" ] && ! disabled "$domain" "$name"; then
       loaded "$domain" "$name" || bootstrap_after_bootout "$domain" "$R$path" || return 1
     fi
-    rm -f "$saved" || return 1
   done < "$STARTUP_BACKUP/paths"
 }
+
+# A cold boot chooses the legacy path if it exists, otherwise the supervisor.
+# In this boot, keep newly launched supervisors idle during the handoff. A stale
+# boot UUID lets a later boot select from the durable definitions immediately.
+startup_begin() {
+  local boot
+  boot=$(/usr/sbin/sysctl -n kern.bootsessionuuid) && [ -n "$boot" ] || return 1
+  safe_parents /Library/Preferences/com.unixnu.piano.startup-transition &&
+    mkdirs "$R/Library/Preferences" && rm -f "$STARTUP_TRANSITION.new" &&
+    printf '%s\n' "$boot" > "$STARTUP_TRANSITION.new" &&
+    chmod 0644 "$STARTUP_TRANSITION.new" && mv -fh "$STARTUP_TRANSITION.new" "$STARTUP_TRANSITION" &&
+    startup_stop_supervisors
+}
+
+startup_sync() { "$R$STARTUP_BIN" sync-volume "$1"; }
+
+# Build the complete destination seal while the predecessor executable and
+# all its BundleProgram resources still resolve together at the live path.
+startup_stage_monitor() {
+  local unit kind on mode owner group want staged dest label dst
+  awk -F '\t' -v p="$MONITOR_APP/" 'index($9,p)==1 {found=1} END {exit !found}' "$S/manifest.tsv" || return 0
+  safe_parents "$MONITOR_APP/Contents" && safe_parents /Applications/.piano-startup-stage/entry || return 1
+  startup_monitor=$R/Applications/.piano-startup-stage/PianoMonitor.app
+  mkdirs "$R/Applications" && mkdir -p "${startup_monitor%/*}" && chmod 0700 "${startup_monitor%/*}" &&
+    rm -rf "$startup_monitor" || return 1
+  while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
+    case "$dest" in "$MONITOR_APP/"*) ;; *) continue ;; esac
+    dst=$startup_monitor${dest#"$MONITOR_APP"}
+    [ "$kind" = file ] && placed file "$S/$staged" "$want" &&
+      mkdirs "${dst%/*}" && keep "$dest" "$R$dest" || return 1
+    if [ "$NOCHOWN" = 1 ]; then install -m "$mode" "$S/$staged" "$dst"
+    else install -o "$owner" -g "$group" -m "$mode" "$S/$staged" "$dst"; fi &&
+      placed file "$dst" "$want" || return 1
+  done < "$S/manifest.tsv"
+  /usr/bin/codesign --verify --strict "$startup_monitor"
+}
+
+startup_publish_monitor() {
+  [ -n "$startup_monitor" ] || return 0
+  startup_sync "$startup_monitor" || return 1
+  if [ -d "$R$MONITOR_APP" ]; then
+    "$R$STARTUP_BIN" exchange "$startup_monitor" "$R$MONITOR_APP" || return 1
+  else
+    mv -fh "$startup_monitor" "$R$MONITOR_APP" || return 1
+  fi
+  startup_sync "$R/Applications"
+}
+
+startup_finish() {
+  if [ "$startup_direction" = upgrade ]; then
+    # Both the fallback definitions and their executable must reach durable
+    # storage before any old definition can disappear.
+    startup_sync "$R/usr/local/libexec" && startup_sync "$R/Library" &&
+      startup_sync "$STATE" && startup_publish_monitor &&
+      startup_retire && startup_stop_legacy && startup_sync "$R/Library" || return 1
+  else
+    startup_publish_monitor && startup_restore_overlays &&
+      startup_sync "$R/Library" && startup_sync "$STATE" || return 1
+  fi
+  if [ -n "$startup_monitor" ]; then rm -rf "$startup_monitor" || return 1; fi
+  rm -f "$STARTUP_TRANSITION"
+}
+
+startup_direction=
+startup_monitor=
+if [ -n "$startup_paths" ]; then
+  while read -r scope name path; do
+    if [ -e "$R$path" ] || [ -L "$R$path" ]; then startup_direction=upgrade; break; fi
+  done <<EOF
+$startup_paths
+EOF
+  [ ! -f "$STARTUP_TRANSITION" ] || startup_direction=upgrade
+elif [ -x "$R$STARTUP_BIN" ] && { [ -f "$R$STARTUP_LIST" ] || [ -f "$STARTUP_TRANSITION" ]; }; then
+  startup_direction=rollback
+fi
 
 if [ "$MODE" != --check ]; then
   for rows in receipt.tsv pending.tsv; do
@@ -703,9 +786,14 @@ if [ "$MODE" != --check ]; then
   # can also use this while holding the lock, before activating an old stage.
   check_bundle_retirements || exit "$FAILED"
   [ "$MODE" != --check-retirements ] || exit 0
-  if [ -z "$startup_paths" ] && ours "$STARTUP_LIST"; then
-    startup_stop system "$STARTUP_SYSTEM" && startup_stop aqua "$STARTUP_AQUA" &&
-      startup_stop loginwindow "$STARTUP_LOGINWINDOW" || exit 1
+  if [ -n "$startup_direction" ]; then
+    if [ "$startup_direction" = upgrade ]; then
+      safe_parents /private/var/db/piano-userland/startup-legacy/paths &&
+        mkdir -p "$STARTUP_BACKUP" && chmod 0700 "$STARTUP_BACKUP" &&
+        printf '%s\n' "$startup_paths" > "$STARTUP_BACKUP/paths.new" &&
+        mv -fh "$STARTUP_BACKUP/paths.new" "$STARTUP_BACKUP/paths" || exit 1
+    fi
+    startup_begin || { say 'startup job handoff could not begin'; exit 1; }
   fi
   quarantine_bundle_extras before-install || { write_last_log; exit 1; }
   : > "$STATE/receipt.tsv.new" || exit 1
@@ -733,7 +821,13 @@ receipt_row() {
 }
 
 mark_pending() {
-  receipt_row >> "$STATE/pending.tsv" || exit 1
+  if [ -n "$startup_direction" ]; then
+    # Publish complete rows so the recovery pass never reads a partial append.
+    { cat "$STATE/pending.tsv" && receipt_row; } > "$STATE/pending.tsv.write" &&
+      mv -fh "$STATE/pending.tsv.write" "$STATE/pending.tsv" || exit 1
+  else
+    receipt_row >> "$STATE/pending.tsv" || exit 1
+  fi
 }
 
 restore_saved_original() {
@@ -850,6 +944,9 @@ if [ "$MODE" != --check ] && ours "$FIRST_LOGIN" && ! cut -f9 "$S/manifest.tsv" 
 fi
 
 # 1. Files.
+if [ "$MODE" != --check ] && [ -n "$startup_direction" ]; then
+  startup_stage_monitor || { say 'startup job handoff could not stage Piano Monitor'; exit 1; }
+fi
 for startup_phase in payload supervisors; do
 while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
   case "$unit" in ''|'#'*) continue ;; esac
@@ -859,6 +956,13 @@ while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
   esac
   src=$S/$staged
   dst=$R$dest
+  case "$dest" in "$MONITOR_APP/"*)
+    if [ -n "$startup_monitor" ]; then
+      mark_pending
+      if ! placed "$kind" "$dst" "$want"; then CHANGED="$CHANGED$unit "; fi
+      continue
+    fi ;;
+  esac
   safe_parents "$dest" || { say "$dest: symbolic link in destination directory"; FAILED=1; continue; }
   if [ "$MODE" = --check ] && [ "$kind" = link ]; then
     if [ ! -L "$dst" ]; then say "$dest: not a symbolic link ($unit)"; FAILED=1; continue; fi
@@ -947,20 +1051,28 @@ while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
   case "$kind" in daemon|agent) PLIST_CHANGED="$PLIST_CHANGED$unit " ;; esac
 done < "$S/manifest.tsv"
 
-  [ "$startup_phase" = payload ] && [ -n "$startup_paths" ] || break
-  if [ "$FAILED" != 0 ] && [ "$MODE" != --check ]; then
+  [ "$startup_phase" = payload ] || break
+  if [ "$MODE" != --check ] && { [ -n "$startup_paths" ] || [ -n "$startup_direction" ]; } && [ "$FAILED" != 0 ]; then
     write_last_log
     exit 1
   fi
-  if ! startup_retire; then
+  if [ "$MODE" = --check ]; then
+    startup_retire || FAILED=1
+    if [ -f "$STARTUP_TRANSITION" ]; then say 'startup job handoff pending'; FAILED=1; fi
+  elif [ "$startup_direction" = upgrade ] && ! startup_stop_legacy; then
     say 'startup job retirement incomplete'
-    FAILED=1
-    if [ "$MODE" != --check ]; then
-      write_last_log
-      exit 1
-    fi
+    write_last_log
+    exit 1
   fi
+  [ -n "$startup_paths" ] || break
 done
+if [ "$MODE" != --check ] && [ -n "$startup_direction" ]; then
+  if [ "$FAILED" != 0 ] || ! startup_finish; then
+    say 'startup job retirement incomplete'
+    write_last_log
+    exit 1
+  fi
+fi
 
 # A removed policy must restore its persistent state before losing its files.
 if [ -z "$passd_on" ] && [ "$MODE" != --check ]; then
@@ -1056,10 +1168,6 @@ if [ "$MODE" != --check ]; then
   rm -f "$STATE/retired.tsv.new" || exit 1
 else
   verify_bundle_seals
-fi
-
-if [ "$MODE" != --check ] && [ "$FAILED" = 0 ]; then
-  startup_restore_overlays || { say 'startup overlay restoration incomplete'; FAILED=1; }
 fi
 
 # Install/check only after the file receipt is written in the installer tree:
