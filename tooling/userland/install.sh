@@ -18,7 +18,8 @@
 #     it off (launchctl disable), launchd refuses the bootstrap and it stays off. A job that is off has Disabled in its plist (written
 #     by stage.py) and is never loaded here; `launchctl enable system/<label>` (an agent: gui/<uid>/<label>) turns it on for good.
 #   - A loaded job whose files changed is restarted (kickstart -k; bootout, wait for exit, and bootstrap when its plist changed).
-#   - Agents go to the console user's session; with nobody logged in, the next login window or login loads them.
+#   - Agents go to the console user's session. PianoSupport also updates every running Aqua session and the login window.
+#     If a domain is absent, launchd starts the installed version when that session opens.
 #   - A missing directory is made one level at a time, every level 0755 root:wheel (install -d -m 755 a/b/c sets c only; a and b took the
 #     caller's umask: the layer apply runs with 077, which left v13.1y7's PianoMicNS.driver/ at 0700 and the HAL plug-in unreadable for
 #     coreaudiod's driver service). Every directory of a plugin bundle (/Library/GPUBundles/<x>.bundle/..., /Library/Audio/Plug-Ins/HAL/
@@ -85,6 +86,7 @@ SWAP_VM_DAEMON=/Library/LaunchDaemons/$SWAP_VM_LABEL.plist
 STARTUP_LIST=/usr/local/libexec/piano-startup-retired.tsv
 STARTUP_BIN=/usr/local/libexec/PianoSupport
 STARTUP_BACKUP=$STATE/startup-legacy
+STARTUP_RESTART=$STATE/startup-restart
 STARTUP_TRANSITION=$R/Library/Preferences/com.unixnu.piano.startup-transition
 STARTUP_SYSTEM=com.unixnu.piano-system-support
 STARTUP_AQUA=com.unixnu.piano-session-support
@@ -240,6 +242,25 @@ retirement_gui_domains() {
     domain_of agent "$1"
     printf '%s\n' "$2" | awk '$NF ~ /^[0-9]+$/ && $NF >= 501 && $NF < 60000 {printf "gui/%d\n", $NF}'
   } | awk 'NF && !seen[$0]++'
+}
+
+startup_aqua_domains() {
+  local accounts processes domain rc detail
+  accounts=$(local_login_accounts) || return 1
+  # Fast-switched local users and logged-in directory users may both be
+  # absent from /dev/console. Probe only UIDs that can have an Aqua domain.
+  processes=
+  if [ -z "$R" ]; then processes=$(/bin/ps -axo uid=) || return 1; fi
+  for domain in $(retirement_gui_domains "$STARTUP_AQUA" "$accounts$NL$processes"); do
+    [ "$domain" != gui/0 ] || continue
+    rc=0
+    detail=$(LC_ALL=C launchctl print "$domain" 2>&1) || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      printf '%s\n' "$domain"
+    elif ! launchctl_print_absent "$rc" "$detail"; then
+      return 1
+    fi
+  done
 }
 
 launchctl_print_absent() {
@@ -1040,6 +1061,11 @@ while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
   fi
   keep "$dest" "$dst" || { say "$dest: no copy of the file it replaces could be kept: not installed ($unit)"; FAILED=1; continue; }
   mark_pending
+  if [ "$dest" = "$STARTUP_BIN" ]; then
+    # Journal the restart before replacing the shared executable. A retry
+    # must restart the domains even if their installed bytes now match.
+    : > "$STARTUP_RESTART" || exit 1
+  fi
   rm -f "$dst.piano-new" || { FAILED=1; continue; }
   # Installation, read-back and rename share the same failure cleanup.
   # shellcheck disable=SC2015
@@ -1322,12 +1348,33 @@ while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
     "$STARTUP_SYSTEM"|"$STARTUP_AQUA"|"$STARTUP_LOGINWINDOW")
       if [ "$MODE" != --check ] && [ "$FAILED" != 0 ]; then continue; fi ;;
   esac
-  d=$(domain_of "$kind" "$label")
-  if [ -z "$d" ]; then
-    [ "$on" = 1 ] && say "$label: an agent; nobody is logged in: the next login window or login loads it"
-    continue
+  primary_domain=$(domain_of "$kind" "$label")
+  if [ "$label" = "$STARTUP_LOGINWINDOW" ] && [ -z "$primary_domain" ] && loaded gui/0 "$label"; then
+    primary_domain=gui/0
   fi
+  domains=$primary_domain
+  if [ "$label" = "$STARTUP_AQUA" ]; then
+    if ! extra_domains=$(startup_aqua_domains); then
+      say 'startup supervisor: could not enumerate active Aqua domains'
+      FAILED=1
+    else
+      domains=$(printf '%s\n' "$primary_domain" "$extra_domains" | awk 'NF && !seen[$0]++')
+    fi
+  fi
+  if [ -z "$primary_domain" ]; then
+    [ "$on" = 1 ] && say "$label: an agent; nobody is logged in: the next login window or login loads it"
+  fi
+  for d in $domains; do
   if [ "$MODE" = --check ]; then
+    if [ "$d" != "$primary_domain" ]; then
+      if loaded "$d" "$label" || disabled "$d" "$label" || [ "$on" = 0 ]; then
+        say "startup supervisor $label: verified in $d"
+      else
+        say "startup supervisor $label: missing in $d"
+        FAILED=1
+      fi
+      continue
+    fi
     if loaded "$d" "$label"; then say "$label: loaded in $d"
     elif [ "$on" = 1 ] && disabled "$d" "$label"; then say "$label: on in the manifest, turned off by the owner (launchctl disable)"
     # launchd removes a LaunchOnlyOnce job after its one run of the boot (launchctl print then fails), so "not loaded" is its normal state
@@ -1360,6 +1407,10 @@ while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
     fi
   fi
   case "$CHANGED" in *" $unit "*) changed=1 ;; *) changed=0 ;; esac
+  case "$label" in
+    "$STARTUP_SYSTEM"|"$STARTUP_AQUA"|"$STARTUP_LOGINWINDOW")
+      if [ -f "$STARTUP_RESTART" ]; then changed=1; fi ;;
+  esac
   if loaded "$d" "$label"; then
     case "$label:$changed" in
       "$STARTUP_SYSTEM:0"|"$STARTUP_AQUA:0"|"$STARTUP_LOGINWINDOW:0")
@@ -1390,7 +1441,17 @@ while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
   elif bootstrap_rc=$?; [ "$d" = gui/0 ] && launchctl_print_absent "$bootstrap_rc" "$detail"; then
     say "$label: login window unavailable; the next login window loads it"
   else say "$label: launchctl bootstrap $d failed${detail:+: $detail}"; FAILED=1; fi
+  done
 done < "$S/manifest.tsv"
+
+if [ -f "$STARTUP_RESTART" ]; then
+  if [ "$MODE" = --check ]; then
+    say 'startup supervisor: shared executable restart pending'
+    FAILED=1
+  elif [ "$FAILED" = 0 ]; then
+    rm -f "$STARTUP_RESTART" || FAILED=1
+  fi
+fi
 
 # Complete registration for an existing Aqua session before returning from a
 # live install. Accounts without a GUI domain stay queued for the launchd job.
