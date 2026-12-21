@@ -21,13 +21,109 @@ methods = ['static gopdirect::Layout ioSurfaceLayout(', 'static bool ioSurfaceLi
            'bool NativeGopDisplay::coverBootSwap(',
            'bool NativeGopDisplay::directProducerReady(', 'bool NativeGopDisplay::directSourcesCurrent(',
            'void __attribute__((noinline)) NativeGopDisplay::recordDirectLeaseFailure(',
-           'bool NativeGopDisplay::runDirectJob(', 'bool NativeGopDisplay::runDpCursorShadow(']
+           'bool NativeGopDisplay::runDirectJob(', 'bool NativeGopDisplay::runDpCursorShadow(',
+           'int NativeGopDisplay::directStats(']
 assert 'fSwapTimeline->bootCover.enabled = keepBootPicture;' in driver
 start = [driver.index(method) for method in methods]
 bodies = '\n'.join(driver[at:driver.index('\n}', at) + 2] for at in start)
 bodies = bodies.replace('__asm__ volatile("dsb sy" ::: "memory");', 'std::atomic_thread_fence(std::memory_order_seq_cst);')
 main = r'''
 using namespace gopcompose;
+
+static void directLeaseDiagnostics()
+{
+  using gopdirect::LeaseFailure;
+  using gopdirect::kLeaseFailureNames;
+  constexpr auto lease = unsigned(gopdirect::Reason::lease);
+  constexpr uint32_t width = 3200, height = 2136, pitch = 12800;
+  std::vector<uint8_t> bytes(27983872);
+  IOSurface base{.format = 0x26424741, .width = width, .height = height, .rowBytes = pitch,
+                 .memory = {bytes.size(), bytes.data()}, .planes = 1, .compression = 2,
+                 .plane = {width, height, 0, pitch, 4}};
+  NativeGopDisplay d;
+  d.fDirectEnabled = true;
+  auto &stats = d.scratch.leaseStats;
+  Job job{};
+  job.kind = Job::kFull;
+  job.base = &base;
+  job.flip = job.fenced = job.scanoutFamilyReady = job.scanoutFullscreen = true;
+  job.scanoutActive = job.scanoutChanged = 1;
+  job.fence = 1;
+  const auto submit = [&] {
+    ++job.serial;
+    job.scanout[0] = {d.producer, ioSurfaceMemory(&base), base.seed};
+    bool flipped = false;
+    assert(d.runDirectJob(job, true, true, flipped, nullptr));
+  };
+  for (unsigned i = 1; i < unsigned(LeaseFailure::cursorCurrent); ++i) {
+    const auto reason = LeaseFailure(i);
+    d.fGpu = reason == LeaseFailure::noService ? nullptr : &d.gpu;
+    d.gpu.failPlatform = reason == LeaseFailure::platform;
+    d.gpu.emptyLease = reason == LeaseFailure::emptyToken;
+    // Exercise the actual zero-seed predicate. The other hardware-side outcomes
+    // are supplied by the platform double at the same output argument.
+    base.seed = reason == LeaseFailure::requestSeed ? 0 : 1;
+    const uint32_t usage = reason == LeaseFailure::mappingWritable ? 1 : 0;
+    d.gpu.refusal = i >= unsigned(LeaseFailure::requestNull) && i < unsigned(LeaseFailure::platform) &&
+                    reason != LeaseFailure::requestSeed ? pianodisplay::LeaseDiagnostic{reason, usage}
+                                                       : pianodisplay::LeaseDiagnostic{};
+    submit();
+    assert(!d.dpu.directFrames && d.fDirectRefused[lease] == i && d.fDirectFallbacks == i);
+    for (unsigned field = 1; field < unsigned(LeaseFailure::count); ++field)
+      assert(stats.counter(field) == (field <= i ? 1u : 0u));
+    const auto last = stats.last();
+    assert(last.values[0] == base.format && last.values[1] == unsigned(gopdirect::Layout::compressed));
+    assert(last.values[2] == width && last.values[3] == height && last.values[4] == pitch && last.values[5] == usage);
+  }
+  assert(!d.gpu.acquisitions && d.dpu.base == &base);
+  d.gpu.emptyLease = false;
+  submit();
+  assert(d.fDirectHits == 1 && d.gpu.acquisitions == 1 && d.dpu.directFrames == 1);
+  job.kind = Job::kCursor;
+  job.scanoutChanged = 2;
+  job.scanoutFullscreen = false;
+  d.gpu.leaseValid = false;
+  submit();
+  assert(stats.counter(unsigned(LeaseFailure::cursorCurrent)) == 1);
+  assert(d.fDirectFallbacks == unsigned(LeaseFailure::count) - 1 && d.fDirectRefused[lease] == d.fDirectFallbacks);
+  assert(!base.lease.refs && d.dpu.shadowFrames == 1);
+  submit();
+  assert(stats.counter(unsigned(LeaseFailure::cursorCurrent)) == 1);
+  assert(d.fDirectFallbacks == unsigned(LeaseFailure::count) - 1); // awaiting a new base
+
+  // Verify the existing name/order contract and enough room for every uint64
+  // at maximum width using the sysctl handler itself.
+  gFlipWithheldUncovered = d.fDirectHits = d.fDirectFallbacks = UINT64_MAX;
+  std::fill(std::begin(d.fDirectRefused), std::end(d.fDirectRefused), UINT64_MAX);
+  std::fill(std::begin(d.fDirectDpuRefused), std::end(d.fDirectDpuRefused), UINT64_MAX);
+  stats.record(LeaseFailure::noService, {{UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX}});
+  for (unsigned i = 1; i < unsigned(LeaseFailure::count); ++i)
+    const_cast<uint64_t &>(stats.counter(i)) = UINT64_MAX;
+  sysctl_req out;
+  assert(!d.directStats(nullptr, &d, 0, &out) && out.row.back() == '\0');
+  std::istringstream actual(out.row.substr(0, out.row.size() - 1));
+  const auto field = [&](const std::string &name) {
+    std::string token;
+    assert(actual >> token);
+    assert(token == name + "=18446744073709551615");
+  };
+  std::istringstream old("hits fallbacks flip-withheld-uncovered disabled layers roles z-order detach geometry color format "
+    "bounds missing-fence pending-fence visibility hardware in-flight serial cursor slot-move seed lease "
+    "dpu-off dpu-format dpu-planes dpu-size dpu-stride dpu-align dpu-memory dpu-slots dpu-clean dpu-latch dpu-fault "
+    "dpu-underrun dpu-version dpu-paused dpu-plan dpu-fence dpu-stale dpu-indeterminate dpu-cursor");
+  std::string word;
+  while (old >> word)
+    field(word);
+  for (unsigned i = 1; i < unsigned(LeaseFailure::count); ++i)
+    field(std::string("lease-") + kLeaseFailureNames[i]);
+  for (const char *name : {"format", "layout", "width", "height", "stride", "usage"})
+    field(std::string("lease-last-") + name);
+  assert(!(actual >> word));
+  gFlipWithheldUncovered = 0;
+  std::printf("NativeGopDisplay lease diagnostics: %u causes, legacy sysctl prefix and full-width decimal suffix passed\n",
+              unsigned(LeaseFailure::count) - 1);
+}
+
 // One swap through the role mapping and the pipeline, then the copy thread's cursor step for it.
 static bool present(NativeGopDisplay &d, LayerRoles &roles, Pipeline &pipe, const SwapLayers &in, const SlotKind kinds[kLayers],
                     Job *presented = nullptr, bool covered = true, bool *uncoveredFlip = nullptr)
@@ -317,6 +413,7 @@ static void uncoveredCombinedFrame()
 
 int main()
 {
+  directLeaseDiagnostics();
   uncoveredCombinedFrame();
   directDesktopWithCursor();
   directBootCover();
@@ -571,7 +668,7 @@ int main()
 '''
 with tempfile.TemporaryDirectory() as temp:
     source = Path(temp) / 'cursor_path.cpp'
-    source.write_text('#include "cursor_path_fixture.h"\n#include <string>\n#define DRIVER_SOURCE R"DRV(' + driver[driver.index('void NativeGopDisplay::program_hardware_gated()'):driver.index('void NativeGopDisplay::program_hardware_gated()') + 20000] + ')DRV"\n' + bodies + main)
+    source.write_text('#include "cursor_path_fixture.h"\n#include <sstream>\n#define DRIVER_SOURCE R"DRV(' + driver[driver.index('void NativeGopDisplay::program_hardware_gated()'):driver.index('void NativeGopDisplay::program_hardware_gated()') + 20000] + ')DRV"\n' + bodies + main)
     binary = source.with_suffix('')
     flags = shlex.split(os.environ.get('GOP_CURSOR_CXXFLAGS', '-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all'))
     subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-Wall', '-Wextra', '-Werror', *flags,

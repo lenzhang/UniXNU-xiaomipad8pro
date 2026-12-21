@@ -307,6 +307,7 @@ static unsigned extInflightCases()
 
 static void displayLeaseBlocksIssue()
 {
+    using F=pianodisplay::LeaseFailure;
     const auto savedKopt=native_adreno_kopt;
     NativeAdrenoMemory::setKopt(savedKopt|NativeAdrenoKoptImportPreflight);
     Path p;CHECK(exposed(p)==kIOReturnSuccess);
@@ -317,16 +318,32 @@ static void displayLeaseBlocksIssue()
     CHECK(backing.importTask(task,0x4000,bytes,40,bytes)==kIOReturnSuccess);
     auto *surface=IOMemoryDescriptor::withAddressRange(0x8000,bytes,kIODirectionInOut|kIOMemoryMapperNone,task);
     CHECK(surface && surface->prepare()==kIOReturnSuccess);
-    CHECK(!p.vm.beginDisplayLease(surface));  // foreign backing
+    const auto refusal=[&](F expected,uint32_t usage=0) {
+        pianodisplay::LeaseDiagnostic diagnostic;
+        CHECK(!p.vm.beginDisplayLease(surface,&diagnostic));
+        CHECK(diagnostic.failure==expected && diagnostic.usage==usage);
+    };
+    refusal(F::firstUnmapped);
+    const auto original=surface->physical_base;
+    surface->physical_base=0;
+    refusal(F::firstMissing);
+    surface->physical_base=original+1;
+    refusal(F::firstAlign);
     surface->physical_base=backing.spans()[0].physical;
     uint64_t handle=0,aliasHandle=0;
+    CHECK(p.vm.map(&backing,0,iova,1,0,2,&handle)==kIOReturnSuccess);
+    refusal(F::mappingWritable,1);
+    CHECK(p.vm.unmap(handle)==kIOReturnSuccess);
     CHECK(p.vm.map(&backing,0,iova,3,0,2,&handle)==kIOReturnSuccess);
+    surface->bytes=4096;
+    refusal(F::importLength,3);
+    surface->bytes=bytes;
     const auto nextPhysical=fixture.next_physical;
     fixture.next_physical=surface->physical_base;
     CHECK(alias.importTask(task,0xa000,bytes,40,bytes)==kIOReturnSuccess);
     fixture.next_physical=nextPhysical;
     CHECK(p.vm.map(&alias,0,aliasIova,3,0,2,&aliasHandle)==kIOReturnSuccess);
-    CHECK(!p.vm.beginDisplayLease(surface));  // somebody else can reach these pages
+    refusal(F::firstAlias);  // somebody else can reach these pages
     CHECK(p.vm.unmap(aliasHandle)==kIOReturnSuccess);
 
     const pianodisplay::Fence target{2,1ull<<63,0,1,1};
@@ -366,7 +383,7 @@ static void displayLeaseBlocksIssue()
         while(issue.attempts==attempts)std::this_thread::yield();
         CHECK(p.ring.lastSubmitted()==1);
         CHECK(p.vm.beginDisplayLease(surface)==&backing && backing.displayLease().effective());
-        CHECK(!p.vm.beginDisplayLease(surface));  // exactly one lease per backing
+        refusal(F::bufferHeld,3);  // exactly one lease per backing
     }
     writer.join();
     CHECK(blocked==NativeAdrenoSubmitRetry);

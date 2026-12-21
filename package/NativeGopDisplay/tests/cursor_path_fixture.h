@@ -8,12 +8,14 @@
 #include "../GopDirectScanout.h"
 #include "../GopDirectLeaseStats.h"
 #include "../../PianoDpu/PianoDpuFlipClient.h"
+#include "../../include/PianoTemporary.h"
 #include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 using gopcompose::Rect;
@@ -89,6 +91,7 @@ void IOLockLock(IOLock *) {}
 void IOLockUnlock(IOLock *) {}
 bool gEnabled = true;
 uint32_t gFlipLossless = 1;
+uint64_t gFlipWithheldUncovered = 0;
 bool cursorPlaneEnabled() { return gEnabled; }
 uint64_t mach_absolute_time() { return 1; }
 uint64_t clockUs = 10000000;
@@ -99,11 +102,23 @@ constexpr unsigned kIOMapCacheMask = 1, kIOMapCopybackCache = 1;
 struct IOService {
   unsigned acquisitions = 0;
   bool leaseValid = true;
-  int callPlatformFunction(const char *name, bool, void *arg, void *, void *, void *)
+  bool failPlatform = false, emptyLease = false;
+  pianodisplay::LeaseDiagnostic refusal{};
+  int callPlatformFunction(const char *name, bool, void *arg, void *output, void *, void *)
   {
     assert(!std::strcmp(name, "native-adreno-display-lease"));
     auto &request = *static_cast<PianoDpuDirectRequest *>(arg);
-    assert(pianoDpuValidLeaseRequest(request));
+    if (failPlatform)
+      return kIOReturnUnsupported;
+    auto diagnostic = refusal;
+    const auto invalid = pianoDpuLeaseRequestFailure(request);
+    if (invalid != pianodisplay::LeaseFailure::none)
+      diagnostic = {invalid};
+    *static_cast<pianodisplay::LeaseDiagnostic *>(output) = diagnostic;
+    if (diagnostic.failure != pianodisplay::LeaseFailure::none)
+      return kIOReturnUnsupported;
+    if (emptyLease)
+      return kIOReturnSuccess;
     auto *base = static_cast<IOSurface *>(request.flip.surface);
     request.lease = &base->lease;
     base->lease.retain();
@@ -111,6 +126,14 @@ struct IOService {
     return kIOReturnSuccess;
   }
 };
+
+struct sysctl_oid {};
+struct sysctl_req { void *newptr = nullptr; std::string row; };
+int SYSCTL_OUT(sysctl_req *request, const char *row, size_t length)
+{
+  request->row.assign(row, length);
+  return 0;
+}
 
 struct DpuModel {   // PianoDpu's DMA4 answer: a flush per shown request, a move when the origin changes, a new surface/seed
   std::vector<PianoDpuCursorRequest> calls;
@@ -189,6 +212,7 @@ struct NativeGopDisplay {
   bool directSourcesCurrent(const Job &);
   void recordDirectLeaseFailure(pianodisplay::LeaseDiagnostic, IOSurface *, IOMemoryDescriptor *,
                                 const gopdirect::Surface *);
+  static int directStats(sysctl_oid *, void *, int, sysctl_req *);
   bool restoreDirect();
   bool runDirectJob(const Job &, bool retired, bool covered, bool &flipped, bool *shown);
   bool runDpCursorShadow(const Job &, bool retired, bool covered);
