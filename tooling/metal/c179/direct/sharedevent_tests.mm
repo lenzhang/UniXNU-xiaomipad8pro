@@ -113,13 +113,13 @@ void captureSink(const FailureLogEvent& event) noexcept
 #include "mock.hpp"
 #include "render/DirectMetalBackend.hpp"
 #include "render/DirectRenderC.h"
-#include "render/DirectRenderMock.hpp"
+#include "tests/shared_event_transport.hpp"
 #include "transport.hpp"
 
 namespace piano::a830::render {
 
 struct PureMockBackend {
-    std::shared_ptr<piano::a830::detail::Transport> transport;
+    std::shared_ptr<test::GraphicsMock> transport;
     std::unique_ptr<piano::a830::Engine> compute;
     piano_render_engine *render = nullptr;
     piano::a830::detail::MockLedger ledger{};
@@ -150,7 +150,7 @@ struct PureMockBackend {
         compute = std::make_unique<piano::a830::Engine>(transport, upper);
 
         struct Holder {
-            std::shared_ptr<piano::a830::detail::Transport> io;
+            std::shared_ptr<test::GraphicsMock> io;
             std::atomic<unsigned> refs{1};
         };
         auto *holder = new Holder{transport};
@@ -158,7 +158,8 @@ struct PureMockBackend {
             .context = holder,
             .call = +[](void *ctx, uint32_t method, const void *in, size_t in_bytes,
                         void *out, size_t *out_bytes) -> int32_t {
-                return static_cast<Holder *>(ctx)->io->call(method, in, in_bytes, out, out_bytes);
+                return test::callWithRenderProgress(*static_cast<Holder *>(ctx)->io,
+                                                    method, in, in_bytes, out, out_bytes);
             },
             .map_cpu = +[](void *ctx, uint32_t token, uint8_t coherent, uintptr_t *address,
                            size_t *bytes) -> int32_t {
