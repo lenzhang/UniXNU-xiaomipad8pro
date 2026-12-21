@@ -86,6 +86,62 @@ class Freshness(unittest.TestCase):
                 G['split_pair'](bad, '--x')
 
 
+class RowRetirement(unittest.TestCase):
+    label = 'com.unixnu.piano-scope-fixture'
+    dest = '/Library/LaunchDaemons/' + label + '.plist'
+    helper = '/usr/local/libexec/piano-scope-fixture'
+
+    def setUp(self):
+        self.job = ['fixture', 'daemon', '1', '0644', 'root', 'wheel', 'sha',
+                    'files/fixture/job', self.dest, self.label]
+        self.rows = [self.job, ['fixture', 'file', '1', '0755', 'root', 'wheel', 'sha',
+                               'files/fixture/helper', self.helper, '-']]
+        self.files = {'files/fixture/job': plistlib.dumps({'Label': self.label})}
+        self.plan = {'units': [{'name': 'fixture', 'planned': False, 'files': [{'dest': self.helper}]}]}
+        self.catalog = G['retirement_catalog'](f'system\t{self.label}\n'.encode())
+        self.spec = f'{self.label}={self.dest}'
+
+    def retire(self, *specs):
+        return G['launchd_retirements'](self.rows, self.files, self.plan, specs, set(), self.catalog)
+
+    def test_removes_only_the_named_job_and_checksums_the_exact_runtime_paths(self):
+        retired = self.retire(self.spec)
+        self.assertEqual(set(retired), {self.dest})
+        self.assertIn('configs/userland.toml', retired[self.dest]['reason'])
+        tree = {'SHA256SUMS': (b'existing\n', 0o644)}
+        G['stage_retirements'](tree, b'', retired, self.catalog, [])
+        path = G['RELEASE_RETIREMENTS']
+        data = f'system\t{self.label}\t{self.dest}\n'.encode()
+        self.assertEqual(tree[path], (data, 0o644))
+        self.assertIn(f'{G["stage"].sha(data)}  {path}\n'.encode(), tree['SHA256SUMS'][0])
+
+    def test_refuses_an_unnamed_disappearance_even_without_a_rebuild(self):
+        with self.assertRaisesRegex(SystemExit, 'absent from the pinned userland manifest'):
+            self.retire()
+
+    def test_refuses_a_glob_a_helper_a_wrong_label_and_a_duplicate(self):
+        for specs in ((f'{self.label}=/Library/LaunchDaemons/*',), (f'{self.label}={self.helper}',),
+                      (f'com.example.other={self.dest}',), (self.spec, self.spec)):
+            with self.subTest(specs=specs), self.assertRaisesRegex(SystemExit, '--retire-launchd'):
+                self.retire(*specs)
+
+    def test_refuses_to_retire_a_job_the_manifest_still_installs(self):
+        self.plan['units'][0]['files'].append({'dest': self.dest.upper()})
+        with self.assertRaisesRegex(SystemExit, 'still in the pinned userland manifest'):
+            self.retire(self.spec)
+
+    def test_reads_embedded_label_from_plist_and_does_not_expand_to_loose_alias(self):
+        self.dest = G['stage'].AGENT_DIR + self.label + '.plist'
+        self.job[1], self.job[8], self.job[9] = 'file', self.dest, '-'
+        self.catalog = G['retirement_catalog'](f'aqua\t{self.label}\n'.encode())
+        self.assertEqual(set(self.retire(f'{self.label}={self.dest}')), {self.dest})
+
+    def test_keep_existing_path_and_launchd_byte_refusals(self):
+        with self.assertRaisesRegex(SystemExit, 'the manifest installs'):
+            with tempfile.TemporaryDirectory() as directory:
+                G['rebuild_replacement']('piano-top', ['/usr/local/bin/piano-top', self.dest], Path(directory))
+
+
 class Replacement(unittest.TestCase):
     def test_bundle_root(self):
         self.assertEqual(G['bundle_root'](DESTS), ROOT)

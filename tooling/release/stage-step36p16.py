@@ -6,6 +6,7 @@ import importlib.util
 import json
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import struct
 import subprocess
@@ -541,6 +542,9 @@ STAGER_UNITS = (*STAGER_OWNED, 'vtenc-probe')
 # retires its receipt-tracked files (tooling/userland/install.sh: a receipt row the manifest no longer lists is retired when
 # unchanged). The first such unit is audio-pianomicns, the PianoMicNS HAL plug-in (owner 2026-12-13: removed).
 DROP_STEP = 27
+STARTUP_CATALOG = '/usr/local/libexec/piano-startup-retired.tsv'
+RELEASE_RETIREMENTS = 'release-startup-retirements.tsv'
+CAMERA_CAPTURE = '/Applications/PianoCameraCapture.app/Contents/MacOS/PianoCameraCapture'
 
 
 def unit_sources(manifest):
@@ -569,6 +573,110 @@ def changed_paths(freeze, paths):
     result = subprocess.run(['git', '-C', REPO, 'diff', '--name-only', freeze, 'HEAD', '--', *paths],
                             capture_output=True, text=True, check=True)
     return sorted(result.stdout.split())
+
+
+def pinned_userland(tip):
+    commit = subprocess.check_output(['git', '-C', REPO, 'rev-parse', '--verify', f'{tip}^{{commit}}'],
+                                     text=True).strip()
+    manifest = 'configs/userland.toml'
+    data = subprocess.check_output(['git', '-C', REPO, 'show', f'{commit}:{manifest}'])
+    if (REPO / manifest).read_bytes() != data:
+        raise SystemExit(f'--userland-tip {commit[:12]}: sync {manifest} from the pinned commit before staging')
+    return commit, stage.load_manifest(REPO / manifest)
+
+
+def installed_userland(kit, step):
+    """Bind the carried stage and its archive to the installed kit's pins."""
+    live = kit / f'ul-s36p{step}/live'
+    pins = json.loads((kit / f'inst-s36p{step}/pins.json').read_text())
+    record = json.loads((live / 'live.json').read_text())
+    if (digest(live / 'staging/SHA256SUMS') != pins['stage_sums_sha256']
+            or digest(live / 'userland-update.tar') != record['archive_sha256']
+            or record['archive_sha256'] != pins['archive_sha256']):
+        raise SystemExit(f'{live}: the stage or archive differs from the installed kit pins')
+    return live
+
+
+def launchd_definition(row):
+    """The kind of launchd definition represented by a carried row."""
+    kind, dest = row[1], row[8]
+    if kind == 'daemon' and stage.dest_kind(dest) == 'daemon':
+        return 'daemon'
+    if (kind == 'agent' and stage.dest_kind(dest) == 'agent') or (
+            kind == 'file' and stage.BUNDLED_AGENT.fullmatch(dest)):
+        return 'agent'
+    return None
+
+
+def retirement_catalog(data):
+    paths = {}
+    for line in data.decode().splitlines():
+        if not line or line.startswith('#'):
+            continue
+        scope, _, label = line.partition('\t')
+        if scope not in ('system', 'aqua', 'loginwindow') or not re.fullmatch(r'[A-Za-z0-9._+-]+', label):
+            raise SystemExit(f'{STARTUP_CATALOG}: invalid scope or label in {line!r}')
+        directory = '/Library/LaunchDaemons/' if scope == 'system' else '/Library/LaunchAgents/'
+        paths[directory + label + '.plist'] = (scope, label)
+        if scope == 'aqua':
+            paths[stage.AGENT_DIR + label + '.plist'] = (scope, label)
+    return paths
+
+
+def launchd_retirements(rows, files, plan, specs, dropped, catalog):
+    """Check exact LABEL=DEST requests against the carried rows and pinned manifest."""
+    ready = {u['name']: u['files'] for u in plan['units'] if not u['planned']}
+    planned = {f['dest'].casefold() for unit in ready.values() for f in unit}
+    jobs = {r[8]: r for r in rows if launchd_definition(r)}
+    retired = {}
+    for spec in specs:
+        label, sep, dest = spec.partition('=')
+        if not sep or dest not in jobs or dest in retired:
+            raise SystemExit(f'--retire-launchd {spec!r}: name one carried launchd row as LABEL=DEST, once')
+        unit, _, _, _, _, _, _, staged, _, old_label = jobs[dest]
+        if dest.casefold() in planned:
+            raise SystemExit(f'--retire-launchd {spec!r}: destination is still in the pinned userland manifest')
+        if unit not in ready and unit not in dropped:
+            raise SystemExit(f'--retire-launchd {spec!r}: {unit} is absent from the pinned manifest; name --drop-unit {unit}')
+        if (old_label not in ('-', label) or plistlib.loads(files[staged]).get('Label') != label
+                or dest not in catalog or catalog[dest][1] != label):
+            raise SystemExit(f'--retire-launchd {spec!r}: carried plist and pinned startup catalog must agree on the label and path')
+        reason = ('destination removed from kept unit in configs/userland.toml' if unit in ready
+                  else 'unit removed from configs/userland.toml and named by --drop-unit')
+        retired[dest] = dict(unit=unit, label=label, dest=dest, scope=catalog[dest][0], reason=reason)
+
+    missing = [dest for dest, row in jobs.items()
+               if dest.casefold() not in planned and dest not in retired
+               and (row[0] in ready and row[0] not in dropped or row[0] in dropped and dest in catalog)]
+    if missing:
+        raise SystemExit('carried launchd rows absent from the pinned userland manifest; name each with --retire-launchd LABEL=DEST:\n  '
+                         + '\n  '.join(sorted(missing)))
+    retained = {r[0] for r in rows if r[8] not in retired}
+    for entry in retired.values():
+        unit = entry['unit']
+        if unit not in dropped and unit not in retained:
+            raise SystemExit(f'--retire-launchd would remove every carried row of {unit}; use --drop-unit for a removed unit')
+    return retired
+
+
+def stage_retirements(tree, carried, retired, catalog, items):
+    """Include the exact migration paths in the archive and staging checksums."""
+    paths = set(carried.decode().splitlines())
+    paths.update(f'{row["scope"]}\t{row["label"]}\t{row["dest"]}' for row in retired.values())
+    if paths:
+        allowed = {f'{scope}\t{label}\t{dest}' for dest, (scope, label) in catalog.items()}
+        if paths - allowed:
+            raise SystemExit(f'{RELEASE_RETIREMENTS}: carried retirement no longer agrees with the pinned catalog')
+        labels = {path.split('\t')[1].casefold() for path in paths}
+        for row, _ in items:
+            dest = row['dest']
+            if (row['kind'] in ('agent', 'daemon') or stage.BUNDLED_AGENT.fullmatch(dest)) and \
+                    Path(dest).stem.casefold() in labels:
+                raise SystemExit(f'{RELEASE_RETIREMENTS}: the kit still ships retired label at {dest}')
+        data = ('\n'.join(sorted(paths)) + '\n').encode()
+        tree[RELEASE_RETIREMENTS] = (data, 0o644)
+        sums, mode = tree['SHA256SUMS']
+        tree['SHA256SUMS'] = (sums + f'{stage.sha(data)}  {RELEASE_RETIREMENTS}\n'.encode(), mode)
 
 
 def freshness(units, sources, replaced, accepted, changed):
@@ -946,6 +1054,7 @@ def main():
                                                     'package 5a5e5bc91), for Step 3.6.86')
     parser.add_argument('--step86', type=Path, help='verified Step 3.6.86 kit a unit runs (the installed S36p86 of pad1 or pad2, '
                                                     'package 247be13f3), for Step 3.6.87')
+    parser.add_argument('--step87', type=Path, help='verified Step 3.6.87 kit a unit runs')
     parser.add_argument('--predecessor-step', type=int, metavar='N',
                         help='Step 3.6.29 on: the installed step of the unit(s) this kit is for, when not the table\'s')
     parser.add_argument('--fastrpc-stage', type=Path, metavar='DIR',
@@ -964,6 +1073,10 @@ def main():
                              'carry, built from this tree')
     parser.add_argument('--carried-freeze', help='the commit the carried rows were built from '
                         '(default: the predecessor manifest\'s source_freeze)')
+    parser.add_argument('--userland-tip', metavar='COMMIT',
+                        help='carry userland from the installed kit and compare with this pinned trunk manifest')
+    parser.add_argument('--retire-launchd', action='append', default=[], metavar='LABEL=DEST',
+                        help='retire exactly one carried launchd definition removed by --userland-tip')
     args = parser.parse_args()
     fresh_options = args.rebuild_unit or args.replace_bundle or args.accept_stale or args.carried_freeze or args.add_unit
     if args.step < FRESH_STEP and fresh_options:
@@ -996,15 +1109,34 @@ def main():
                          + (f' and Step 3.6.{followers[-1]}' if len(followers) > 1 else ''))
     if (args.step >= FASTRPC_STEP) != (args.fastrpc_stage is not None):
         parser.error(f'--fastrpc-stage is required only from Step 3.6.{FASTRPC_STEP} on')
+    installed_step = INSTALLED_PREDECESSOR.get(args.step)
+    installed_kit = getattr(args, f'step{installed_step}') if installed_step else None
+    if args.retire_launchd and not args.userland_tip:
+        parser.error('--retire-launchd requires --userland-tip')
+    if args.userland_tip and not installed_kit:
+        parser.error('--userland-tip requires an installed predecessor kit')
+    tip, plan = pinned_userland(args.userland_tip) if args.userland_tip else (None, None)
     release = f's36p{args.step}'
     out = args.out.resolve()
-    prior = args.predecessor / 'ul-s36p15/live'
+    base_live = args.predecessor / 'ul-s36p15/live'
+    prior = installed_userland(installed_kit, installed_step) if tip else base_live
+    prior_kit = installed_kit if tip else args.predecessor
     live = out / f'ul-{release}/live'
-    live.mkdir(parents=True, exist_ok=True)
     old_record = json.loads((prior / 'live.json').read_text())
     assert digest(prior / 'userland-update.tar') == old_record['archive_sha256']
     rows, before = stage.read_staging(prior / 'staging')
+    retired, catalog, catalog_data = {}, {}, None
+    if tip:
+        catalog_file = next((f for u in plan['units'] if not u['planned'] for f in u['files']
+                             if f['dest'] == STARTUP_CATALOG), None)
+        if catalog_file:
+            catalog_data = subprocess.check_output(['git', '-C', REPO, 'show', f'{tip}:{catalog_file["sources"][0]}'])
+            catalog = retirement_catalog(catalog_data)
+        retired = launchd_retirements(rows, before, plan, args.retire_launchd, dropped_units, catalog)
+        for entry in retired.values():
+            print(f'retired launchd {entry["label"]} {entry["dest"]}: {entry["reason"]} ({tip[:12]})')
 
+    live.mkdir(parents=True, exist_ok=True)
     subprocess.run(['/usr/bin/shasum', '-a', '256', '-c', 'SHA256SUMS'],
                    cwd=args.bundle_stage, check=True)
     no_vulkan = args.step >= NO_VULKAN_STEP
@@ -1133,7 +1265,8 @@ def main():
 
     fastrpc_stage_rows, fastrpc_tools = fastrpc_rows(args.fastrpc_stage) if args.fastrpc_stage else ([], {})
     kept = [row for row in rows if not row[8].startswith((base + '/', f'{stage.GPU_ADDONS}/{BUNDLE}/'))
-            and not (fastrpc_stage_rows and row[8].startswith(FASTRPC_DEST + '/'))]
+            and not (fastrpc_stage_rows and row[8].startswith(FASTRPC_DEST + '/'))
+            and not (tip and row[0] in STAGER_OWNED)]
     dropped = {}
     for row in kept:
         if row[0] in dropped_units:
@@ -1141,7 +1274,7 @@ def main():
     missing = sorted(dropped_units - set(dropped))
     if missing:
         parser.error(f'--drop-unit: no carried row has the unit {", ".join(missing)}')
-    kept = [row for row in kept if row[0] not in dropped_units]
+    kept = [row for row in kept if row[0] not in dropped_units and row[8] not in retired]
     for unit, dests in sorted(dropped.items()):
         print(f'dropped {unit}: {len(dests)} carried row(s) leave the manifest: {", ".join(sorted(dests))}')
     by_unit = {}
@@ -1170,7 +1303,8 @@ def main():
             added_units[unit] = sorted(row['dest'] for row, _ in new_rows)
             added_rows += new_rows
             print(f'added {unit}: {len(new_rows)} new row(s) from this tree: {", ".join(added_units[unit])}')
-        freeze = args.carried_freeze or json.loads((args.predecessor / 'manifest.json').read_text())['source_freeze']
+        freeze = args.carried_freeze or json.loads((prior_kit / 'manifest.json').read_text())[
+            'source_head' if tip else 'source_freeze']
         carried_units = set(by_unit) - set(STAGER_OWNED)
         report = freshness(carried_units, unit_sources(REPO / 'configs/userland.toml'),
                            set(args.rebuild_unit) | set(replace_bundles), accepted,
@@ -1209,6 +1343,12 @@ def main():
     assert not replacements, sorted(replacements)
     items = [*carried, *added_rows, *gpu_rows, *pure_rows, *bench_rows, *fastrpc_stage_rows]
     tree = stage.staging_tree({}, items)
+    prior_retirements = before.get(RELEASE_RETIREMENTS, b'')
+    if retired or prior_retirements:
+        packaged_catalog = next((data for row, data in items if row['dest'] == STARTUP_CATALOG), None)
+        if packaged_catalog != catalog_data:
+            raise SystemExit(f'{STARTUP_CATALOG}: shipping startup catalog differs from the pinned migration')
+        stage_retirements(tree, prior_retirements, retired, catalog, items)
     stage.sync_tree(live / 'staging', tree)
     installed_rows, installed_files = stage.read_staging(live / 'staging')
     assert len(installed_rows) == len(items)
@@ -1221,7 +1361,7 @@ def main():
     if args.step == 16:
         shutil.copytree(prior / 'qualification', live / 'qualification', dirs_exist_ok=True)
 
-    prior_cache = (prior / 'kernel.macho.trustcache').read_bytes()
+    prior_cache = (base_live / 'kernel.macho.trustcache').read_bytes()
     assert prior_cache == (args.predecessor / 'K-s36p15.macho.trustcache').read_bytes()
     trust_base = 'Step 3.6.15'
     trust_predecessor = (getattr(args, f'step{INSTALLED_PREDECESSOR[args.step]}')
@@ -1237,7 +1377,10 @@ def main():
         assert stage.common.trust_hashes(prior_cache) <= stage.common.trust_hashes(cache)
         prior_cache = cache
     prior_hashes = stage.common.trust_hashes(prior_cache)
-    overlay = set().union(*(hashes(name, data) for name, data in installed_files.items()))
+    # The separately signed capture client needs ordinary TCC consent. The
+    # camera layer leaves it out of boot trust, including when carrying its row.
+    capture_paths = {row[7] for row in installed_rows if tip and row[8] == CAMERA_CAPTURE}
+    overlay = set().union(*(hashes(name, data) for name, data in installed_files.items() if name not in capture_paths))
     wanted = overlay | {entry['cdhash'] for entry in fastrpc.values()}
     trust, added = stage.add_trust(prior_cache, wanted, rekey_release=True)
     installed = stage.common.trust_hashes(trust)
@@ -1316,6 +1459,7 @@ def main():
                              **({'dropped_carried': {unit: sorted(dests) for unit, dests in dropped.items()}}
                                 if args.step >= DROP_STEP else {}),
                              **({'added_units': added_units} if added_units else {}),
+                             **({'userland_tip': tip, 'retired_launchd': list(retired.values())} if tip else {}),
                              'untrusted': untrusted, 'untrusted_as_installed': len(untrusted),
                              'trust': {'path': 'kernel.macho.trustcache', 'sha256': stage.sha(trust),
                                        'predecessor_count': len(prior_hashes), 'count': len(installed),
