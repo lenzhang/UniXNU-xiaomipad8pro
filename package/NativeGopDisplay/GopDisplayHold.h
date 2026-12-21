@@ -71,12 +71,19 @@ class Table {
     // [from, to): swaps submitted inside are dropped (to == 0: free). Separate windows stay separate, so a valid swap queued
     // between two failures is not dropped; a window is forgotten once no queued swap can be that old.
     struct Window {
-        uint64_t from = 0, to = 0;
+        uint64_t from = 0, to = 0;   // continuous ticks, as submissions
+        uint64_t madeAt = 0;         // awake ticks when last widened, for forgetting it
     };
     static constexpr unsigned kWindows = 4;
     Window fPoison[kWindows] = {};
     const void *fLastEndOwner = nullptr;       // the newest hold ended on time, by take time
     uint64_t fLastEndTakenAt = 0;
+    uint64_t fAwake = 0;                       // the newest absolute (awake) time seen
+
+    void tick(Time now)
+    {
+        fAwake = now.absolute > fAwake ? now.absolute : fAwake;
+    }
 
     void poison(uint64_t from, uint64_t to)
     {
@@ -86,6 +93,7 @@ class Table {
             if (window.to && from <= window.to && window.from <= to) {   // overlapping or adjacent: widen it
                 window.from = from < window.from ? from : window.from;
                 window.to = to > window.to ? to : window.to;
+                window.madeAt = fAwake;
                 return;
             }
         Window *slot = &fPoison[0];   // a free window, else the one that ended first
@@ -97,7 +105,7 @@ class Table {
             if (window.to < slot->to)
                 slot = &window;
         }
-        *slot = {from, to};
+        *slot = {from, to, fAwake};
     }
 
     bool poisoned(uint64_t submittedAt) const
@@ -126,6 +134,7 @@ public:
         if (owner)
             for (Entry &entry : fEntries)
                 if (!entry.ticket) {
+                    tick(now);
                     entry = {fNext++, owner, now};
                     ++stats.taken;
                     return entry.ticket;
@@ -167,6 +176,7 @@ public:
     // up to now without one. The display keeps its last programmed image; no fence read could cover the missing writes.
     bool fail(const void *owner, uint64_t ticket, Time now)
     {
+        tick(now);
         Entry *found = nullptr;
         if (ticket)
             for (Entry &entry : fEntries)
@@ -223,9 +233,10 @@ public:
     {
         const uint64_t before = submittedAt && submittedAt <= now.continuous ? submittedAt : now.continuous;
         const uint64_t abandonAfter = guard > UINT64_MAX / kAbandonGuards ? UINT64_MAX : guard * kAbandonGuards;
+        tick(now);
         for (Window &window : fPoison)
-            if (window.to && now.continuous > window.to && now.continuous - window.to >= abandonAfter)
-                window = {};   // no queued swap is that old
+            if (window.to && fAwake - window.madeAt >= abandonAfter)
+                window = {};   // no queued swap is that old (awake time, as the guard)
         bool wait = false, expired = poisoned(submittedAt);
         for (Entry &entry : fEntries) {
             if (!entry.ticket || entry.takenAt.continuous > before)

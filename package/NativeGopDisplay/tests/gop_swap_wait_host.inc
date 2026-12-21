@@ -116,8 +116,36 @@ static void testHoldGuardUsesAwakeTime()
     continuousOffset = 0;
 }
 
+static void testFailedHoldUsesFamilyTimestamp()
+{
+    NativeGopDisplay display;
+    gophold::holds = {};
+    const auto failed = gophold::holds.take(&display, 100);
+    assert(failed && gophold::holds.finish(&display, failed | gophold::kFailedEnd, 200));
+    nowAbs = 250;
+    continuousOffset = 9000000;
+
+    IOMFBSwapIORequest covered{2};
+    covered.submittedAt = 200;
+    display.queue = &covered;
+    assert(display.fSubmitTimes.peek(covered.id) == 0);
+    display.observeTickets();
+    assert(display.fenceReads == 0 && display.fTickets.live() == 0);
+    assert(display.holdDefers(&covered) == gophold::Verdict::expired);
+    assert(!display.queue && covered.surfaceReleases == 1 && covered.requestReleases == 1);
+
+    IOMFBSwapIORequest subsequent{3};
+    subsequent.submittedAt = 201;
+    display.queue = &subsequent;
+    display.observeTickets();
+    assert(display.fenceReads == 1 && display.fTickets.find(&subsequent, subsequent.id));
+    assert(display.holdDefers(&subsequent) == gophold::Verdict::go);
+    continuousOffset = 0;
+}
+
 int main()
 {
+    testFailedHoldUsesFamilyTimestamp();
     testMissingDiagnosticTimestamp(0);
     testMissingDiagnosticTimestamp(9000000);
     testHoldGuardUsesAwakeTime();
