@@ -17,7 +17,8 @@ constexpr unsigned kSinkCapsRetryUs = 150000;
 
 enum class DpDiscoveryStatus : uint8_t {
   Ignored, Trained, HpdLost, RouteError, CapsError, EdidError, TrainError, Disconnected, TopologyError,
-  Probed,   // machdep.piano_usbc.dp=1: DPCD + EDID read, no link training; the route is closed again
+  Probed,     // machdep.piano_usbc.dp=1: DPCD + EDID read, no link training; the route is closed again
+  PowerError, // the sink did not verify in D0 before the capabilities read (or DPCD < 1.1 legacy skip failed)
 };
 
 struct DpDiscovery {
@@ -35,6 +36,9 @@ struct DpDiscovery {
   bool powerBeforeRead = false, powerAfterRead = false;
   DpAuxStatus powerBeforeStatus = DpAuxStatus::IoError, powerAfterStatus = DpAuxStatus::IoError;
   uint8_t powerBefore = 0, powerAfter = 0;
+  // Sink power-up stage (DPCD 0x600 D0 before capabilities and training).
+  bool powerWakeRead = false, powerWakeVerified = false;
+  DpAuxStatus powerWakeStatus = DpAuxStatus::IoError;
   DpSinkStatusObs linkStatusAfter{};
 };
 
@@ -117,6 +121,7 @@ class DpAuxEngine {
   uint32_t savedAuxCtrl_ = 0, savedTimeout_ = 0, savedLimits_ = 0, savedAuxMasks_ = 0, lastAuxStatus_ = 0;
   DpLink link_{};
   DpReceiverCaps caps_{};
+  uint8_t sinkRevision_ = 0;
   DpObsSink obs_;
   uint64_t irqLogWindowMs_ = 0, irqLogsSuppressed_ = 0;
   unsigned irqLinesInWindow_ = 0;
@@ -131,12 +136,15 @@ class DpAuxEngine {
   void observeEdid(DpDiscovery &result, DpLink link, bool trained);
   void emitIrq(const DpObsContext &ctx, const DpIrqObs &obs, const char *action);
   DpDiscoveryStatus discover(const PortEvent &event, DpDiscovery &result);
+  DpAuxStatus wakeSink(DpDiscovery &result);
+  void sinkPowerDown();
   DpTrainResult train(const DpReceiverCaps &caps);
   void ackAux(uint32_t status);
   void clearPhyIrq();
   void resetAux();
   DpAuxStatus native(uint32_t address, const uint8_t *tx, uint8_t *rx, size_t length);
-  DpAuxStatus transfer(uint32_t address, const uint8_t *tx, uint8_t *rx, size_t length, uint32_t flags);
+  DpAuxStatus transfer(uint32_t address, const uint8_t *tx, uint8_t *rx, size_t length, uint32_t flags,
+                       bool checkConnected = true);
   DpAuxStatus readEdidBlock(unsigned block, uint8_t *bytes);
   bool configureLink(DpLink link, DpDrive drive, const DpReceiverCaps &caps);
   bool setPattern(DpTrainingPattern pattern);

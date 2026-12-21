@@ -67,7 +67,15 @@ struct Fake {
   std::array<uint8_t, 512> edid{};
   std::deque<Fault> faults;
   std::deque<Fault> statusFaults;
+  std::deque<Fault> capsFaults; // scripted faults for the 16-byte receiver-caps read only
   std::map<uint32_t, Fault> addressFaults;
+  // Sink power model (DPCD 0x600): a sink in D3 that answers only its SET_POWER register until D0 has settled (1 ms), a
+  // configurable number of failed D0 writes, and a sink that never leaves D3.
+  bool d3Only = false, stuckInD3 = false;
+  unsigned wakeWriteFailures = 0;
+  bool wakeArmed = false;
+  uint64_t wakeAt = 0;
+  uint32_t d3Mainlink = UINT32_MAX, d3State = UINT32_MAX;
   std::deque<std::array<uint8_t, 6>> trainingStatus;
   std::vector<Transfer> requests;
   std::vector<std::pair<uint64_t, uint32_t>> stores;
@@ -388,7 +396,9 @@ struct Fake {
     rx.push_back(0);
     const bool statusRead = !req.i2c() && req.read && req.address == 0x202;
     if (statusRead) ++statusReads;
-    auto &script = statusRead && !statusFaults.empty() ? statusFaults : faults;
+    const bool capsRead = !req.i2c() && req.read && req.address == 0 && req.size == 16;
+    auto &script = statusRead && !statusFaults.empty() ? statusFaults
+                   : capsRead && !capsFaults.empty() ? capsFaults : faults;
     Fault fault = script.empty() ? Fault::None : script.front();
     if (!script.empty()) script.pop_front();
     if (!req.i2c()) {
@@ -396,6 +406,11 @@ struct Fake {
       if (it != addressFaults.end()) {
         fault = it->second;
         addressFaults.erase(it);
+      }
+      if (d3Only && req.address != 0x600 && !(wakeArmed && us >= wakeAt)) fault = Fault::Nack;
+      if (d3Only && req.address == 0x600 && !req.read && wakeWriteFailures) {
+        --wakeWriteFailures;
+        fault = Fault::Nack;
       }
     }
     if (statusRead && statusReads == dropHpdAt) fault = Fault::NoIrq;
@@ -453,6 +468,20 @@ struct Fake {
   {
     CHECK(!req.noAddress() && !req.mot());
     if (!req.read) {
+      if (d3Only && req.address == 0x600 && req.size == 1) {
+        if (stuckInD3) return; // the write is acknowledged but the sink stays in D3
+        const uint8_t state = req.payload[0] & 7;
+        if (state == kDpSetPowerD3) {
+          d3Mainlink = regs[kMain];
+          d3State = regs[kState];
+        }
+        for (unsigned i = 0; i < req.size; ++i) dpcd[req.address + i] = req.payload[i];
+        if (state == kDpSetPowerD0) {
+          wakeArmed = true;
+          wakeAt = us + 1000; // the DP 1.1 1 ms wake-up time the reference sleeps before the sink answers
+        }
+        return;
+      }
       for (unsigned i = 0; i < req.size; ++i) dpcd[req.address + i] = req.payload[i];
       if (req.address == 0x100) {
         CHECK(req.size == 2 && (regs[kMain] & 1));
@@ -862,7 +891,10 @@ void testTrainingDiscovery()
     CHECK(result.edid.hasAudio() == (blocks > 1) && result.edid.ycbcr444 == (blocks > 1) && !result.edid.ycbcr422);
     const auto &timing = result.edid.modes[0].timing;
     CHECK(timing.pixelKhz == 148500 && timing.hActive == 1920 && timing.vActive == 1080);
-    CHECK(f.requests[0].address == 0 && f.requests[1].address == 0x2200);
+    // Power-up stage first (revision probe, SET_POWER D0 write/read-back), then the base and extended caps reads.
+    CHECK(f.requests[0].address == 0 && f.requests[0].size == 1 && f.requests[1].address == 0x600);
+    CHECK(f.requests[4].address == 0 && f.requests[4].size == kDpReceiverCapBytes &&
+          f.requests[5].address == 0x2200 && f.requests[5].size == kDpReceiverCapBytes);
     CHECK(f.statusReads == 7 && f.trainingStatus.empty() && !f.ddcOpen);
     CHECK(f.dpcd[0x107] == 0x10 && f.dpcd[0x108] == 1 && f.dpcd[0x101] == 0x84);
     CHECK(f.states == (std::vector<uint32_t>{1, 1u << blocks}));
@@ -956,20 +988,20 @@ void testSinkCapsRetry()
   // The window's bound: the first read plus kSinkCapsRetries more, each kSinkCapsRetryUs after the last.
   const auto capsReads = [](const Fake &f) {
     return std::count_if(f.requests.begin(), f.requests.end(),
-                         [](const Transfer &r) { return !r.i2c() && r.read && r.address == 0; });
+                         [](const Transfer &r) { return !r.i2c() && r.read && r.address == 0 && r.size == 16; });
   };
   {
     // One silent read (a hub re-attaching its upstream link), then the sink answers: trained, one wait.
     Fake f;
     prepareEdid(f, 1);
-    f.faults = {Fault::Nack};
+    f.capsFaults = {Fault::Nack};
     DpComboPhy combo(f.ops());
     DpAuxEngine engine(2, combo);
     DpTrainingHpd hpd;
     const auto plug = event(4, true);
     DpDiscovery result;
     CHECK(engine.trainingEvent(1, plug, {hpd, hpd.observe(plug)}, result) == DpDiscoveryStatus::Trained);
-    CHECK(result.capsRetries == 1 && capsReads(f) == 2 && f.capsDelays == 1 && f.faults.empty());
+    CHECK(result.capsRetries == 1 && capsReads(f) == 2 && f.capsDelays == 1 && f.capsFaults.empty());
     CHECK(engine.close());
     checkUsbRestored(f, combo);
   }
@@ -977,14 +1009,14 @@ void testSinkCapsRetry()
     // The AUX attempt bound of each read is unchanged: a timed-out read still spends its four attempts inside the window.
     Fake f;
     prepareEdid(f, 1);
-    f.faults = {Fault::Nack, Fault::Timeout, Fault::Nack};
+    f.capsFaults = {Fault::Nack, Fault::Timeout, Fault::Nack};
     DpComboPhy combo(f.ops());
     DpAuxEngine engine(2, combo);
     DpTrainingHpd hpd;
     const auto plug = event(4, true);
     DpDiscovery result;
     CHECK(engine.trainingEvent(1, plug, {hpd, hpd.observe(plug)}, result) == DpDiscoveryStatus::Trained);
-    CHECK(result.capsRetries == 2 && capsReads(f) == 4 && f.capsDelays == 2 && f.faults.empty() && f.resets == 1);
+    CHECK(result.capsRetries == 2 && capsReads(f) == 4 && f.capsDelays == 2 && f.capsFaults.empty() && f.resets == 1);
     CHECK(engine.close());
     checkUsbRestored(f, combo);
   }
@@ -992,7 +1024,7 @@ void testSinkCapsRetry()
     // A sink that never answers: the window closes the route after exactly the bound, with the last wire status reported.
     Fake f;
     prepareEdid(f, 1);
-    f.faults.assign(kSinkCapsRetries + 1, Fault::Nack);
+    f.capsFaults.assign(kSinkCapsRetries + 1, Fault::Nack);
     DpComboPhy combo(f.ops());
     DpAuxEngine engine(2, combo);
     DpTrainingHpd hpd;
@@ -1001,7 +1033,7 @@ void testSinkCapsRetry()
     const auto status = engine.trainingEvent(1, plug, {hpd, hpd.observe(plug)}, result);
     CHECK(status == DpDiscoveryStatus::CapsError && result.training.status == DpTrainStatus::AuxError);
     CHECK(result.training.auxStatus == DpAuxStatus::Nack && result.capsRetries == kSinkCapsRetries);
-    CHECK(capsReads(f) == kSinkCapsRetries + 1 && f.capsDelays == kSinkCapsRetries && f.faults.empty());
+    CHECK(capsReads(f) == kSinkCapsRetries + 1 && f.capsDelays == kSinkCapsRetries && f.capsFaults.empty());
     CHECK(f.us >= kSinkCapsRetryUs * kSinkCapsRetries && !engine.active() && !result.restorePending);
     checkUsbRestored(f, combo);
   }
@@ -1009,7 +1041,7 @@ void testSinkCapsRetry()
     // HPD lost inside the window: the route is closed at once, no further read.
     Fake f;
     prepareEdid(f, 1);
-    f.faults.assign(3, Fault::Nack);
+    f.capsFaults.assign(3, Fault::Nack);
     f.unplug = event(4, true, false);
     f.dropCapsAt = 2;
     DpComboPhy combo(f.ops());
@@ -1021,7 +1053,7 @@ void testSinkCapsRetry()
     CHECK(engine.trainingEvent(1, plug, {hpd, hpd.observe(plug)}, result) == DpDiscoveryStatus::HpdLost);
     CHECK(result.capsRetries == 2 && result.training.auxStatus == DpAuxStatus::HpdLost);
     // The revocation is checked before the third read: nothing more reaches the wire (one scripted fault stays).
-    CHECK(capsReads(f) == 2 && f.capsDelays == 2 && f.faults.size() == 1 && !engine.active());
+    CHECK(capsReads(f) == 2 && f.capsDelays == 2 && f.capsFaults.size() == 1 && !engine.active());
     checkUsbRestored(f, combo);
   }
   {
@@ -1190,7 +1222,8 @@ void testTrainingBranch()
   auto plug = event(3, true);
   const auto ticket = DpTrainingTicket{hpd, hpd.observe(plug)};
   CHECK(engine.trainingEvent(1, plug, ticket, result) == DpDiscoveryStatus::TopologyError);
-  CHECK(f.requests.size() == 2 && f.requests.back().address == 0x200);
+  CHECK(f.requests.back().address == 0x200 && f.requests.back().size == 1 &&
+        std::count_if(f.requests.begin(), f.requests.end(), [](const Transfer &r) { return !r.i2c() && r.read && r.address == 0 && r.size == 16; }) == 1);
   checkUsbRestored(f, combo);
 
   plug.irq = true;
@@ -2454,6 +2487,116 @@ struct ObsCapture {
   }
 };
 
+void testSinkPowerWake()
+{
+  const auto capsReads = [](const Fake &f) {
+    return std::count_if(f.requests.begin(), f.requests.end(),
+                         [](const Transfer &r) { return !r.i2c() && r.read && r.address == 0 && r.size == 16; });
+  };
+  const auto powerWrites = [](const Fake &f, uint8_t state) {
+    return std::count_if(f.requests.begin(), f.requests.end(), [state](const Transfer &r) {
+      return !r.i2c() && !r.read && r.address == 0x600 && r.size == 1 && !r.payload.empty() &&
+             (r.payload[0] & kDpSetPowerStateMask) == state;
+    });
+  };
+  {
+    // A sink in D3 that answers only its SET_POWER register until 1 ms after the D0 write: read/modify/write D0 preserving
+    // the other bits, settle, verify by read-back, then read capabilities/EDID and train.
+    Fake f;
+    prepareEdid(f, 1);
+    f.d3Only = true;
+    f.dpcd[0x600] = 0x42; // D3 (bits 2:0 = 2) with an unrelated bit 6 set
+    DpComboPhy combo(f.ops());
+    DpAuxEngine engine(2, combo);
+    DpTrainingHpd hpd;
+    const auto plug = event(3, false);
+    const DpTrainingTicket ticket{hpd, hpd.observe(plug)};
+    DpDiscovery result;
+    CHECK(engine.trainingEvent(1, plug, ticket, result) == DpDiscoveryStatus::Trained);
+    CHECK(result.powerWakeRead && result.powerBeforeRead && result.powerBefore == 0x42 && result.powerWakeVerified &&
+          result.powerWakeStatus == DpAuxStatus::Ack && result.capsRetries == 0);
+    CHECK(f.dpcd[0x600] == 0x41 && powerWrites(f, kDpSetPowerD0) == 1);
+    size_t wakeWrite = f.requests.size(), firstCaps = f.requests.size();
+    for (size_t i = 0; i < f.requests.size(); ++i) {
+      const Transfer &r = f.requests[i];
+      if (!r.i2c() && !r.read && r.address == 0x600 && r.size == 1 && (r.payload[0] & kDpSetPowerStateMask) == kDpSetPowerD0)
+        wakeWrite = i;
+      if (r.address == 0 && r.size == 16 && r.read) {
+        firstCaps = i;
+        break;
+      }
+    }
+    CHECK(wakeWrite < firstCaps && firstCaps < f.requests.size());
+    CHECK(f.requests[firstCaps].started >= f.requests[wakeWrite].started + 1000);
+    CHECK(engine.sendVideo());
+    // Stream stop: the reference order is push idle, then D3, then mainlink disable and PHY power off.
+    CHECK(engine.close());
+    CHECK(f.dpcd[0x600] == 0x42 && powerWrites(f, kDpSetPowerD3) == 1);
+    CHECK(f.d3Mainlink != UINT32_MAX && (f.d3Mainlink & 1) && f.d3State == 0x100);
+    checkUsbRestored(f, combo);
+  }
+  {
+    // The reference retry: the first D0 write is NACKed; the next one wakes the sink within the three attempts.
+    Fake f;
+    prepareEdid(f, 1);
+    f.d3Only = true;
+    f.dpcd[0x600] = 0x02;
+    f.wakeWriteFailures = 1;
+    DpComboPhy combo(f.ops());
+    DpAuxEngine engine(2, combo);
+    DpTrainingHpd hpd;
+    const auto plug = event(3, false);
+    DpDiscovery result;
+    CHECK(engine.trainingEvent(1, plug, {hpd, hpd.observe(plug)}, result) == DpDiscoveryStatus::Trained);
+    CHECK(powerWrites(f, kDpSetPowerD0) == 2 && f.dpcd[0x600] == 0x01 && result.powerWakeVerified);
+    const size_t before = f.requests.size();
+    CHECK(engine.close());
+    CHECK(f.requests.size() > before && powerWrites(f, kDpSetPowerD3) == 1);
+    checkUsbRestored(f, combo);
+  }
+  {
+    // A sink that never leaves D3: three write/settle/read-back cycles per window attempt, then PowerError before caps.
+    Fake f;
+    prepareEdid(f, 1);
+    f.d3Only = true;
+    f.stuckInD3 = true;
+    f.dpcd[0x600] = 0x02;
+    DpComboPhy combo(f.ops());
+    DpAuxEngine engine(2, combo);
+    DpTrainingHpd hpd;
+    const auto plug = event(3, false);
+    DpDiscovery result;
+    const auto status = engine.trainingEvent(1, plug, {hpd, hpd.observe(plug)}, result);
+    CHECK(status == DpDiscoveryStatus::PowerError && result.training.status == DpTrainStatus::AuxError);
+    CHECK(result.powerWakeStatus == DpAuxStatus::IoError && result.capsRetries == kSinkCapsRetries);
+    CHECK(powerWrites(f, kDpSetPowerD0) == 3 * (kSinkCapsRetries + 1) && capsReads(f) == 0);
+    CHECK(f.us >= 1000 * 3 * (kSinkCapsRetries + 1) && !engine.active() && !result.restorePending);
+    checkUsbRestored(f, combo);
+  }
+  {
+    // DPCD < 1.1: the reference gate skips SET_POWER entirely, on power-up and on close.
+    Fake f;
+    prepareEdid(f, 1);
+    f.dpcd[0] = 0x10;
+    DpComboPhy combo(f.ops());
+    DpAuxEngine engine(2, combo);
+    DpTrainingHpd hpd;
+    const auto plug = event(3, false);
+    DpDiscovery result;
+    CHECK(engine.trainingEvent(1, plug, {hpd, hpd.observe(plug)}, result) == DpDiscoveryStatus::Trained);
+    CHECK(result.powerWakeVerified);
+    const auto anyPower = [](const Fake &f) {
+      return std::any_of(f.requests.begin(), f.requests.end(), [](const Transfer &r) {
+        return !r.i2c() && r.address == 0x600;
+      });
+    };
+    CHECK(!anyPower(f));
+    CHECK(engine.close());
+    CHECK(!anyPower(f));
+    checkUsbRestored(f, combo);
+  }
+}
+
 void testObservationDiscovery()
 {
   Fake f;
@@ -2470,9 +2613,12 @@ void testObservationDiscovery()
   DpDiscovery result;
   CHECK(engine.trainingEvent(1, plug, ticket, result) == DpDiscoveryStatus::Trained);
   CHECK(result.generation == ticket.generation && result.edidLength == 256);
-  CHECK(result.powerBeforeRead && result.powerBefore == 0x05 && result.powerAfterRead && result.powerAfter == 0x05);
+  CHECK(result.powerBeforeRead && result.powerBefore == 0x05 && result.powerAfterRead && result.powerAfter == 0x01);
+  CHECK(result.powerWakeVerified && f.dpcd[0x600] == 0x01);
   CHECK(result.linkStatusAfter.aux == DpAuxStatus::Ack && result.linkStatusAfter.sinkStatusAux == DpAuxStatus::Ack);
-  CHECK(std::none_of(f.requests.begin(), f.requests.end(), [](const Transfer &req) { return req.address == 0x600 && !req.read; }));
+  CHECK(std::count_if(f.requests.begin(), f.requests.end(), [](const Transfer &req) {
+    return req.address == 0x600 && !req.read && !req.payload.empty() && req.payload[0] == 0x01;
+  }) == 1);
   CHECK(dpSinkPowerName(0x81) == std::string_view("D0") && dpSinkPowerName(0x06) == std::string_view("unchanged/unknown"));
   for (const auto &line : obs.lines) CHECK(!line.empty() && line.size() <= kDpObsLineMax);
   const std::string route = "D3 obs route " + std::to_string(ticket.generation);
@@ -2484,7 +2630,7 @@ void testObservationDiscovery()
   CHECK(mode && mode->find(" dtd 1920x1080 pixel_khz 148500 h(a 1920 t 2200 s 44 bp 148 fp 88 +) v(a 1080 t 1125 s 5 bp 36 fp 4 +) "
                            "refresh 148500000/2475000 Hz preferred admitted 1920x1080@60") != std::string::npos);
   CHECK(obs.count(route + " DPCD 0x600 before training: 0x05 (D3, AUX on)") == 1);
-  CHECK(obs.count(route + " DPCD 0x600 after training: 0x05 (D3, AUX on)") == 1);
+  CHECK(obs.count(route + " DPCD 0x600 after training: 0x01 (D0)") == 1);
   std::array<uint8_t, 4> snk{};
   for (size_t i = 0; i < snk.size(); ++i) snk[i] = f.dpcd[0x200 + i];
   CHECK(obs.containing(route + " DPCD 0x200-0x203 after training: raw " + ObsCapture::hex(snk.data(), snk.size()) +
@@ -2507,7 +2653,7 @@ void testObservationDiscovery()
   const std::string route2 = "D3 obs route " + std::to_string(ticket2.generation);
   CHECK(obs.count(route2 + " edid block 0/2 checksum ok raw " + ObsCapture::hex(f.edid.data(), 128)) == 1);
   CHECK(obs.containing(" edid block ") == 4);
-  CHECK(obs.containing(route2 + " DPCD 0x600 before training: 0x05 (D3, AUX on)") == 1);
+  CHECK(obs.containing(route2 + " DPCD 0x600 before training: 0x02 (D3)") == 1);
   CHECK(obs.containing(route2 + " DPCD 0x200-0x203 after training: raw ") == 1);
   CHECK(engine.close());
   checkUsbRestored(f, combo);
@@ -2569,11 +2715,12 @@ void testObservationReadFailures()
     CHECK(engine.trainingEvent(1, plug, ticket, result) == DpDiscoveryStatus::Trained);
     CHECK(result.training.status == DpTrainStatus::Trained && result.training.link.lanes == 4 &&
           result.training.link.rateKhz == kDpHbr2Khz);
-    CHECK(!result.powerBeforeRead && result.powerBeforeStatus == DpAuxStatus::Nack && result.powerAfterRead &&
-          result.powerAfter == 0x02);
+    // The NACKed wake read is retried in the caps window; the next power-up stage reads the original D3 state and verifies D0.
+    CHECK(result.capsRetries == 1 && result.powerBeforeRead && result.powerBefore == 0x02 && result.powerAfterRead &&
+          result.powerAfter == 0x01);
     CHECK(f.addressFaults.empty());
-    CHECK(obs.containing("DPCD 0x600 before training: read failed (aux Nack)") == 1);
-    CHECK(obs.containing("DPCD 0x600 after training: 0x02 (D3)") == 1);
+    CHECK(obs.containing("DPCD 0x600 before training: 0x02 (D3)") == 1);
+    CHECK(obs.containing("DPCD 0x600 after training: 0x01 (D0)") == 1);
     CHECK(f.dpcd[0x102] == 0 && f.regs[kState] == 0 && f.claimCount == 1 && f.unclaimCount == 0);
     CHECK(engine.close());
     checkUsbRestored(f, combo);
@@ -2749,6 +2896,7 @@ int main()
   testTrainingPllDrop();
   testTrainingBranch();
   testTrainingGate();
+  testSinkPowerWake();
   testObservationDiscovery();
   testObservationEdidModes();
   testObservationReadFailures();

@@ -13,6 +13,10 @@ constexpr uint8_t kDdcSegment = 0x30, kDdcEdid = 0x50;
 constexpr uint8_t kWireNativeReplyMask = 0x3, kWireNativeDefer = 0x2, kWireI2cDefer = 0x8;
 constexpr uint64_t kAuxIrq = kDpAhb + kAhbIntrStatus, kLinkIrq = kDpAhb + kAhbIntrStatus2;
 constexpr uint64_t kMainlink = kDpLink + kLinkMainlinkCtrl, kLinkState = kDpLink + kLinkStateCtrl;
+// Sink power stage mirrored from drivers/gpu/drm/msm/dp/dp_link.c's msm_dp_aux_link_power_up()/_down() (dp_link.c:51-100,
+// DPCD >= 0x11 gate, read-modify-write of DP_SET_POWER 0x600) and its call sites in dp_display.c:336-342 and 1557-1578.
+constexpr uint8_t kDpDpcdRev = 0x000;
+constexpr unsigned kSinkPowerRetries = 3, kSinkPowerSettleUs = 1000; // reference: 3 writes, usleep_range(1000, 2000)
 
 bool retryAux(DpAuxStatus status) { return status == DpAuxStatus::Defer || status == DpAuxStatus::Timeout; }
 
@@ -70,6 +74,10 @@ bool DpAuxEngine::close()
   if (!owns_) return true;
   closing_ = true;
   if (drain_ && !drain_(drainContext_)) return false;
+  // Reference order (msm_dp_display_atomic_disable -> _unprepare, dp_display.c:1534-1578): push idle, write D3, then
+  // mainlink disable/reset and PHY power off. Best effort: the D3 write never holds the shared route restore.
+  if (videoOn_ && connected()) pushIdle(ticket_ ? ticket_ : &activeTicket_);
+  if (auxOn_ && trained_) sinkPowerDown();
   if (!stopMainlink()) return false;
   if (auxOn_) {
     if (!combo_->ops_.ready(io().context, DpResource::AuxClocks)) return false;
@@ -118,9 +126,10 @@ void DpAuxEngine::resetAux()
   io().write(kDpAux + kAuxCtrl, ctrl & ~kAuxReset);
 }
 
-DpAuxStatus DpAuxEngine::transfer(uint32_t address, const uint8_t *tx, uint8_t *rx, size_t length, uint32_t flags)
+DpAuxStatus DpAuxEngine::transfer(uint32_t address, const uint8_t *tx, uint8_t *rx, size_t length, uint32_t flags,
+                                  bool checkConnected)
 {
-  if (!connected()) return DpAuxStatus::HpdLost;
+  if (checkConnected && !connected()) return DpAuxStatus::HpdLost;
   const bool i2c = flags & kAuxI2c;
   const uint8_t header[] = {uint8_t((address >> 16) | (rx ? 0x10 : 0)),
                            uint8_t(address >> 8), uint8_t(address), uint8_t(length - 1)};
@@ -134,12 +143,12 @@ DpAuxStatus DpAuxEngine::transfer(uint32_t address, const uint8_t *tx, uint8_t *
 
   io().write(kDpAux + kAuxTransCtrl, 0);
   clearPhyIrq();
-  if (!connected()) return DpAuxStatus::HpdLost;
+  if (checkConnected && !connected()) return DpAuxStatus::HpdLost;
   io().write(kDpAux + kAuxTransCtrl, flags | kAuxGo);
 
   uint32_t irq = 0;
   for (unsigned elapsed = 0;; elapsed += kAuxPollUs) {
-    if (!connected()) break;
+    if (checkConnected && !connected()) break;
     irq = io().read(kAuxIrq);
     if ((irq & kAuxInterrupts) || elapsed == kAuxTimeoutUs) break;
     io().delay(kAuxPollUs);
@@ -151,7 +160,7 @@ DpAuxStatus DpAuxEngine::transfer(uint32_t address, const uint8_t *tx, uint8_t *
   io().write(kDpAux + kAuxTransCtrl, flags); // Drop GO before consuming RX.
 
   DpAuxStatus reply;
-  if (!connected()) reply = DpAuxStatus::HpdLost;
+  if (checkConnected && !connected()) reply = DpAuxStatus::HpdLost;
   else if (irq == UINT32_MAX || (irq & kAuxPhyError)) reply = DpAuxStatus::IoError;
   else if ((irq & kAuxWrongAddr) || (i2c && (irq & kAuxI2cNack))) reply = DpAuxStatus::Nack;
   else if (irq & kAuxWrongCount) reply = DpAuxStatus::ShortTransfer;
@@ -175,7 +184,7 @@ DpAuxStatus DpAuxEngine::transfer(uint32_t address, const uint8_t *tx, uint8_t *
         if (((word >> kAuxFifoIndexShift) & 0xff) != count) break;
         data[count] = fifoByte(word);
       }
-      if (!connected()) reply = DpAuxStatus::HpdLost;
+      if (checkConnected && !connected()) reply = DpAuxStatus::HpdLost;
       else if (count == length) {
         for (size_t i = 0; i < length; ++i) rx[i] = data[i];
         reply = DpAuxStatus::Ack;
@@ -187,7 +196,7 @@ DpAuxStatus DpAuxEngine::transfer(uint32_t address, const uint8_t *tx, uint8_t *
     ackAux(irq);
     if (irq & kAuxPhyError) clearPhyIrq();
   }
-  if (reply == DpAuxStatus::Timeout && connected()) resetAux();
+  if (reply == DpAuxStatus::Timeout && (!checkConnected || connected())) resetAux();
   return reply;
 }
 
@@ -314,6 +323,58 @@ struct DpAuxEngine::TrainingIo {
   bool connected() const { return engine.connected(); }
 };
 
+DpAuxStatus DpAuxEngine::wakeSink(DpDiscovery &result)
+{
+  // Reference msm_dp_aux_link_power_up(): DP_SET_POWER is only defined for DPCD >= 1.1; read the revision byte first so a
+  // legacy sink keeps the exact reference behaviour (no 0x600 transaction). A sink answering only SET_POWER while asleep
+  // leaves the revision read unanswered; the write still proceeds and the capabilities read learns the revision afterwards.
+  uint8_t revision = 0;
+  const DpAuxStatus rev = auxRead(kDpDpcdRev, &revision, 1);
+  if (rev == DpAuxStatus::Ack) sinkRevision_ = revision;
+  if (rev == DpAuxStatus::Ack && revision < 0x11) {
+    result.powerWakeVerified = true;
+    result.powerWakeStatus = DpAuxStatus::Ack;
+    return DpAuxStatus::Ack;
+  }
+  uint8_t value = 0;
+  result.powerWakeRead = true;
+  DpAuxStatus status = auxRead(kDpPowerState, &value, 1);
+  result.powerBeforeStatus = status;
+  result.powerBeforeRead = status == DpAuxStatus::Ack;
+  result.powerBefore = value;
+  if (status != DpAuxStatus::Ack) {
+    result.powerWakeStatus = status;
+    return status;
+  }
+  const uint8_t d0 = uint8_t((value & ~kDpSetPowerStateMask) | kDpSetPowerD0);
+  for (unsigned attempt = 0; attempt < kSinkPowerRetries; ++attempt) {
+    const DpAuxStatus wrote = auxWrite(kDpPowerState, &d0, 1);
+    io().delay(kSinkPowerSettleUs);
+    uint8_t after = 0;
+    status = auxRead(kDpPowerState, &after, 1);
+    if (status == DpAuxStatus::Ack && (after & kDpSetPowerStateMask) == kDpSetPowerD0) {
+      result.powerWakeVerified = true;
+      result.powerWakeStatus = DpAuxStatus::Ack;
+      return DpAuxStatus::Ack;
+    }
+    if (status == DpAuxStatus::Ack) status = wrote == DpAuxStatus::Ack ? DpAuxStatus::IoError : wrote;
+  }
+  result.powerWakeStatus = status;
+  return status;
+}
+
+void DpAuxEngine::sinkPowerDown()
+{
+  // Reference msm_dp_aux_link_power_down(): read-modify-write SET_POWER to D3, one write, no retry, no settle, no read-back;
+  // the caller ignores errors. transfer() bypasses native()'s closing gate because close() is already in progress here.
+  if (!auxOn_ || sinkRevision_ < 0x11) return;
+  uint8_t value = 0;
+  // Reference power_down does not consult HPD: the sink is put to D3 on the route still active during teardown.
+  if (transfer(kDpPowerState, nullptr, &value, 1, 0, false) != DpAuxStatus::Ack) return;
+  value = uint8_t((value & ~kDpSetPowerStateMask) | kDpSetPowerD3);
+  transfer(kDpPowerState, &value, nullptr, 1, 0, false);
+}
+
 DpTrainResult DpAuxEngine::train()
 {
   DpTrainResult result{.status = DpTrainStatus::AuxError, .auxStatus = DpAuxStatus::IoError, .link = {}};
@@ -415,19 +476,31 @@ DpDiscoveryStatus DpAuxEngine::discover(const PortEvent &event, DpDiscovery &res
 {
   if (!hpd(event)) return DpDiscoveryStatus::RouteError;
   result.generation = ticket_ ? ticket_->generation : 0;
+  // Sink power-up stage: put the sink in D0 (DPCD 0x600) and verify by read-back before the capabilities read and training.
   // After an alt-mode entry a hub may re-attach its upstream link: AUX then answers nothing for a few hundred milliseconds while
-  // HPD stays high, so no new notification follows. Keep the route and re-read the receiver caps inside the retry window, as long as
-  // the route's witness holds (the reference driver's window: 15 retries, 150 ms apart, for the reverse orientation).
-  while (!dp_train_detail::readReceiverCaps(*this, result.caps, result.training.auxStatus)) {
-    const bool wire = result.training.auxStatus != DpAuxStatus::Ack && result.training.auxStatus != DpAuxStatus::HpdLost;
+  // HPD stays high, so no new notification follows. Keep the route and retry the power-up stage and receiver caps inside the
+  // retry window, as long as the route's witness holds (the reference driver's window: 15 retries, 150 ms apart, for the reverse
+  // orientation).
+  bool awake = false;
+  for (;;) {
+    if (!awake) {
+      const DpAuxStatus wake = wakeSink(result);
+      if (wake == DpAuxStatus::Ack) awake = true;
+      else result.training.auxStatus = wake;
+    }
+    if (awake && dp_train_detail::readReceiverCaps(*this, result.caps, result.training.auxStatus)) break;
+    const DpAuxStatus status = result.training.auxStatus;
+    const bool wire = status != DpAuxStatus::Ack && status != DpAuxStatus::HpdLost;
     if (result.capsRetries == kSinkCapsRetries || !wire || !connected()) {
-      if (result.training.auxStatus != DpAuxStatus::Ack) result.training.status = DpTrainStatus::AuxError;
-      return connected() ? DpDiscoveryStatus::CapsError : DpDiscoveryStatus::HpdLost;
+      if (status != DpAuxStatus::Ack) result.training.status = DpTrainStatus::AuxError;
+      if (!connected()) return DpDiscoveryStatus::HpdLost;
+      return awake ? DpDiscoveryStatus::CapsError : DpDiscoveryStatus::PowerError;
     }
     ++result.capsRetries;
     io().delay(kSinkCapsRetryUs);
   }
   if (!connected()) return DpDiscoveryStatus::HpdLost;
+  sinkRevision_ = result.caps.revision;
   if (result.caps.hasSinkCount()) {
     uint8_t count = 0;
     result.training.auxStatus = auxRead(kDpSinkCount, &count, 1);
@@ -445,12 +518,15 @@ DpDiscoveryStatus DpAuxEngine::discover(const PortEvent &event, DpDiscovery &res
   result.edidLength = length;
 
   // Lane 2 observation only (active only with an observer installed): every read is bounded and a failure is
-  // logged and ignored, leaving the discovery outcome unchanged.
+  // logged and ignored, leaving the discovery outcome unchanged. The pre-training sample is the value read by the power-up
+  // stage before its D0 write (legacy DPCD < 1.1 skips that stage and reads 0x600 here).
   if (obs_.line) {
-    uint8_t power = 0;
-    result.powerBeforeStatus = auxRead(kDpPowerState, &power, 1);
-    result.powerBeforeRead = result.powerBeforeStatus == DpAuxStatus::Ack;
-    result.powerBefore = power;
+    if (!result.powerWakeRead) {
+      uint8_t power = 0;
+      result.powerBeforeStatus = auxRead(kDpPowerState, &power, 1);
+      result.powerBeforeRead = result.powerBeforeStatus == DpAuxStatus::Ack;
+      result.powerBefore = power;
+    }
     DpObsLine line;
     formatSinkPowerLine(line, DpObsContext{result.generation, sessionGeneration_}, true, result.powerBeforeRead,
                         result.powerBeforeStatus, result.powerBefore);

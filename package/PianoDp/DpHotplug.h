@@ -11,7 +11,8 @@ enum class DpHotplugStatus : uint8_t {
 };
 
 constexpr uint32_t kDpSinkCount = 0x200;
-constexpr uint32_t kDpPowerState = 0x600; // DPCD SET_POWER (0x01 D0, 0x02 D3)
+constexpr uint32_t kDpPowerState = 0x600; // DPCD SET_POWER (bits 2:0: 0x01 D0, 0x02 D3, 0x05 D3 with AUX on)
+constexpr uint8_t kDpSetPowerD0 = 0x01, kDpSetPowerD3 = 0x02, kDpSetPowerStateMask = 0x07;
 constexpr size_t kDpHpdIrqBytes = 8; // DPCD 0x200–0x207
 constexpr size_t kDpEdidAuxChunk = 16;
 static_assert(kEdidBlockBytes % kDpEdidAuxChunk == 0);
