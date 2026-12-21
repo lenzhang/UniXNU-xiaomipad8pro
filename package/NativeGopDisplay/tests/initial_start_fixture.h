@@ -203,8 +203,11 @@ using IOCommandGate = Event;
 // work loop): here registrations are counted, so start_hardware's unconditional kick registration stays checked.
 namespace gophold {
 inline unsigned kickRegistrations = 0;
-inline bool registerKick(Event *) { return ++kickRegistrations, true; }
-inline void unregisterKick(Event *) { --kickRegistrations; }
+struct Failure;
+struct DisplayQueue { bool registered = false; };
+inline void registerQueue(DisplayQueue &queue, Event *, OSObject *, Event *, void (*)(OSObject *, const Failure &))
+{ queue.registered = true; ++kickRegistrations; }
+inline void unregisterQueue(DisplayQueue &queue) { if (queue.registered) --kickRegistrations; queue = {}; }
 }
 namespace IOMFB
 {
@@ -257,11 +260,12 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
     Event *dpHeadEvent = nullptr;
     struct Hold {
       Event *kick = nullptr;
-      bool kickRegistered = false;
+      gophold::DisplayQueue queue;
       uint32_t swapID = 0;
       uint64_t deferredSwaps = 0, deferrals = 0, expired = 0;
     } hold;
   };
+  void dropFailedSwaps_gated(const gophold::Failure &) {}
   SwapState timeline;
   SwapState *fSwapTimeline = &timeline;
   Event *getWorkLoop() { return Event::source(); }
@@ -719,7 +723,7 @@ void testGpliteFollowsLayers()
   panel.reportedHz = 120;
   assert(panel.start(&nub) && panel.registered && panel.connected);
   // start_hardware creates the hold's kick source and registers it on the work loop (GopDisplayHold.h, 2026-12-14).
-  assert(panel.fSwapTimeline->hold.kick && panel.fSwapTimeline->hold.kickRegistered);
+  assert(panel.fSwapTimeline->hold.kick && panel.fSwapTimeline->hold.queue.registered);
   assert(panel.fMaxLayers == 2 && panel.maxLayers == 2 && panel.gplite && panel.gplitePublications == 1 && panel.gpliteRemovals == 0);
   assert(!panel.sclCursor);
   // Every display that keeps one composed plane registers without the key: external, physical DP, the cursor off, no DMA4 cursor

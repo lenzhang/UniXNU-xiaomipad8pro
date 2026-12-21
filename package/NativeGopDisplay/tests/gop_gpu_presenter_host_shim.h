@@ -76,6 +76,16 @@ public:
     void interruptOccurred(void *, void *, int) { ++interrupts; }
 };
 
+class IOWorkLoop : public OSObject {
+    std::mutex gate;
+public:
+    IOReturn runAction(IOReturn (*action)(OSObject *, void *, void *, void *, void *), OSObject *owner, void *arg)
+    {
+        const std::lock_guard lock(gate);
+        return action(owner, arg, nullptr, nullptr, nullptr);
+    }
+};
+
 struct IOLock {
     std::mutex mutex;
     std::condition_variable changed;
@@ -101,6 +111,13 @@ inline void clock_interval_to_deadline(uint32_t value, uint32_t scale, uint64_t 
 }
 inline void nanoseconds_to_absolutetime(uint64_t value, uint64_t *out) { *out = value; }
 inline void absolutetime_to_nanoseconds(uint64_t value, uint64_t *out) { *out = value; }
+inline wait_result_t IOLockSleep(IOLock *lock, void *, unsigned)
+{
+    std::unique_lock guard(lock->mutex, std::adopt_lock);
+    lock->changed.wait(guard);
+    guard.release();
+    return THREAD_AWAKENED;
+}
 inline wait_result_t IOLockSleepDeadline(IOLock *lock, void *, uint64_t deadline, unsigned)
 {
     std::unique_lock guard(lock->mutex, std::adopt_lock);

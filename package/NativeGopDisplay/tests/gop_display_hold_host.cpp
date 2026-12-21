@@ -14,6 +14,17 @@ using namespace gophold;
 
 static int ownerA, ownerB;
 
+static void testContinuousSubmissionAwakeGuard()
+{
+    Table table;
+    constexpr uint64_t guard = 1000;
+    assert(table.take(&ownerA, {10100, 100}));
+    assert(table.check(10099, {20150, 150}, guard) == Verdict::go);
+    assert(table.check(10100, {20150, 150}, guard) == Verdict::wait);
+    assert(table.check(10100, {21100, 1100}, guard) == Verdict::expired);
+    assert(table.stats.expired == 1);
+}
+
 static void testTable()
 {
     Table t;
@@ -71,17 +82,6 @@ static void testTable()
     assert(l.check(2500, 3002, guard) == Verdict::go);   // the late end put the frame on the ring: the newest fence covers it
 }
 
-static void testContinuousSubmissionAwakeGuard()
-{
-    Table table;
-    constexpr uint64_t guard = 1000;
-    assert(table.take(&ownerA, {10100, 100}));
-    assert(table.check(10099, {20150, 150}, guard) == Verdict::go);
-    assert(table.check(10100, {20150, 150}, guard) == Verdict::wait);
-    assert(table.check(10100, {21100, 1100}, guard) == Verdict::expired);
-    assert(table.stats.expired == 1);
-}
-
 // SOL review of S85A (12-21) P1: a frame whose lowering or submission fails after commitAndWaitUntilSubmitted returned ends its hold
 // as failed (kFailedEnd). The swaps it covers are dropped - never programmed on an earlier fence - up to the owner's next hold; later
 // frames program; the hold ends exactly once.
@@ -97,18 +97,20 @@ static void testFailedHoldDropsCoveredSwaps()
     assert(t.check(151, 201, guard) == Verdict::wait);      // Sg still waits for G's own hold
     assert(!t.finish(&ownerA, f | kFailedEnd, 202) && !t.finish(&ownerA, f, 202) && t.stats.strays == 2);   // exactly once
     assert(t.finish(&ownerA, g, 210) && t.check(151, 211, guard) == Verdict::go && t.check(101, 211, guard) == Verdict::expired);
+    t.finishFailure();
 
     // Without a later hold the window ends at the failure: a swap submitted afterwards programs.
     const uint64_t h = t.take(&ownerA, 300);
     assert(h && t.finish(&ownerA, h | kFailedEnd, 400) && t.outstanding() == 0);
     assert(t.check(301, 401, guard) == Verdict::expired && t.check(402, 403, guard) == Verdict::go);
-    // Separate failures stay separate windows: a valid swap queued between them is not dropped.
+    // A valid swap queued between failures is not dropped.
     assert(t.check(250, 404, guard) == Verdict::go);
     // Another owner's swap inside a window is that owner's own frame only if it holds one; an unheld swap in the window drops
     // (conservative: the window is the failed frame's submission interval).
     assert(t.check(350, 405, guard) == Verdict::expired);
-    // Windows are forgotten once no queued swap can be that old.
-    assert(t.check(301, 401 + kAbandonGuards * guard, guard) == Verdict::go);
+    // A display may stay off past eight guards. Its failed swap remains covered until the sweep.
+    assert(t.check(301, 401 + 8 * guard, guard) == Verdict::expired);
+    t.finishFailure();
 
     // A failed end also resolves the owner's earlier stale (expired) hold, as an end does.
     Table u;
@@ -119,6 +121,32 @@ static void testFailedHoldDropsCoveredSwaps()
     assert(u.check(10, 1701, guard) == Verdict::expired && u.check(1600, 1701, guard) == Verdict::expired &&
            u.check(1702, 1703, guard) == Verdict::go);
     puts("GopDisplayHold: a failed hold drops the swaps it covers once; later frames program");
+}
+
+static void testQueuedFailureSurvivesPressure()
+{
+    constexpr uint64_t guard = 1000;
+    Table holds;
+    struct Swap { uint64_t submittedAt; unsigned completions = 0; } queued[] = {{110}, {150}, {510}};
+    for (uint64_t from = 100; from <= 500; from += 100) {
+        const auto ticket = holds.take(&ownerA, from);
+        assert(ticket && holds.finish(&ownerA, ticket | kFailedEnd, from + 20));
+        const auto failure = holds.failure();
+        for (auto &swap : queued)
+            if (failure.covers(swap.submittedAt)) {
+                assert(holds.check(swap.submittedAt, 10000, guard) == Verdict::expired);
+                ++swap.completions;
+            }
+        holds.finishFailure();
+    }
+    assert(queued[0].completions == 1 && queued[1].completions == 0 && queued[2].completions == 1);
+
+    const auto earlier = holds.take(&ownerA, 10001);
+    const auto later = holds.take(&ownerA, 10004);
+    assert(earlier && later && holds.end(&ownerA, later));
+    assert(holds.finish(&ownerA, earlier | kFailedEnd, 10006));
+    assert(holds.failure().covers(10003) && !holds.failure().covers(10004) && !holds.failure().covers(10005));
+    holds.finishFailure();
 }
 
 // SOL review (12-21) P1: the worker stalls > guard in an earlier no-copy deallocator; WindowServer commits frame F (hold taken),
@@ -249,6 +277,7 @@ int main()
     testContinuousSubmissionAwakeGuard();
     testExpiredHoldDropsCoveredSwaps();
     testFailedHoldDropsCoveredSwaps();
+    testQueuedFailureSurvivesPressure();
     testModel();
     std::printf("GopDisplayHold: table and frame-loop model OK\n");
     return 0;

@@ -6,6 +6,7 @@
 #include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOWorkLoop.h>
 #include <kern/clock.h>
 #include <kern/task.h>
 #include <mach/kmod.h>
@@ -406,8 +407,8 @@ namespace {
 
 IOLock *holdLock;
 Table table;
-constexpr unsigned kKicks = 4;
-IOInterruptEventSource *kicks[kKicks];
+DisplayQueue *queues;
+uint64_t queueSerial;
 bool swapWaits;   // a check answered wait since the last kick: the next end or drop fires the displays' sources
 
 void kickLocked()
@@ -415,9 +416,39 @@ void kickLocked()
     if (!swapWaits)
         return;
     swapWaits = false;
-    for (IOInterruptEventSource *kick : kicks)
-        if (kick)
-            kick->interruptOccurred(nullptr, nullptr, 0);
+    for (auto *queue = queues; queue; queue = queue->next)
+        if (queue->kick)
+            queue->kick->interruptOccurred(nullptr, nullptr, 0);
+}
+
+// Pin each head and its work loop before leaving holdLock. Acquiring the
+// display gate under holdLock would invert the queue head's check() order.
+void dropFailedSwaps(Failure failure, uint64_t through)
+{
+    while (through) {
+        IOLockLock(holdLock);
+        auto *queue = queues;
+        while (queue && queue->serial > through)
+            queue = queue->next;
+        if (!queue) {
+            IOLockUnlock(holdLock);
+            break;
+        }
+        through = queue->serial - 1;
+        auto *owner = queue->owner;
+        auto *loop = queue->loop;
+        struct Visit { Failure failure; DisplayQueue::Drop drop; } visit{failure, queue->drop};
+        owner->retain();
+        loop->retain();
+        IOLockUnlock(holdLock);
+        loop->runAction([](OSObject *target, void *arg, void *, void *, void *) -> IOReturn {
+            auto &v = *static_cast<Visit *>(arg);
+            v.drop(target, v.failure);
+            return kIOReturnSuccess;
+        }, owner, &visit);
+        loop->release();
+        owner->release();
+    }
 }
 
 } // namespace
@@ -449,30 +480,28 @@ Stats snapshot(unsigned *outstanding)
     return copy;
 }
 
-bool registerKick(IOInterruptEventSource *kick)
+void registerQueue(DisplayQueue &queue, IOWorkLoop *loop, OSObject *owner, IOInterruptEventSource *kick,
+                   DisplayQueue::Drop drop)
 {
-    if (!holdLock || !kick)
-        return false;
-    bool registered = false;
-    IOLockLock(holdLock);
-    for (IOInterruptEventSource *&slot : kicks)
-        if (!slot) {
-            slot = kick;
-            registered = true;
-            break;
-        }
-    IOLockUnlock(holdLock);
-    return registered;
-}
-
-void unregisterKick(IOInterruptEventSource *kick)
-{
-    if (!holdLock || !kick)
+    if (!holdLock)
         return;
     IOLockLock(holdLock);
-    for (IOInterruptEventSource *&slot : kicks)
-        if (slot == kick)
-            slot = nullptr;
+    queue = {queues, ++queueSerial, loop, owner, kick, drop};
+    queues = &queue;
+    IOLockUnlock(holdLock);
+}
+
+void unregisterQueue(DisplayQueue &queue)
+{
+    if (!holdLock)
+        return;
+    IOLockLock(holdLock);
+    for (auto **slot = &queues; *slot; slot = &(*slot)->next)
+        if (*slot == &queue) {
+            *slot = queue.next;
+            queue = {};
+            break;
+        }
     IOLockUnlock(holdLock);
 }
 
@@ -488,13 +517,29 @@ IOReturn call(task_t task, const void *in, size_t inSize, void *out, size_t outS
     NGPHold hold;
     memcpy(&hold, in, sizeof(hold));
     const bool taking = hold.ticket == 0;
+    const bool failed = hold.ticket & kFailedEnd;
     IOLockLock(holdLock);
-    if (taking)
+    if (taking) {
         hold.ticket = table.take(task, {mach_continuous_time(), mach_absolute_time()});
-    else if (table.finish(task, hold.ticket, {mach_continuous_time(), mach_absolute_time()}))   // kFailedEnd: its swaps drop
-        kickLocked();
-    else
-        hold.ticket = 0;
+    } else {
+        if (failed)
+            while (table.failure().until)
+                IOLockSleep(holdLock, &table, THREAD_UNINT);
+        if (!table.finish(task, hold.ticket, {mach_continuous_time(), mach_absolute_time()})) {
+            hold.ticket = 0;
+        } else {
+            if (failed) {
+                const auto window = table.failure();
+                const auto through = queueSerial;
+                IOLockUnlock(holdLock);
+                dropFailedSwaps(window, through);
+                IOLockLock(holdLock);
+                table.finishFailure();
+                IOLockWakeup(holdLock, &table, false);
+            }
+            kickLocked();
+        }
+    }
     IOLockUnlock(holdLock);
     if (!hold.ticket)
         return taking ? kIOReturnNoResources : kIOReturnNotFound;

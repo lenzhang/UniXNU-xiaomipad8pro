@@ -131,6 +131,8 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
     void familyComplete(bool shown);
     void dropSwap_gated(IOMFBSwapIORequest *, bool shown);
     void observeTickets();
+    void dropHeldSwap_gated(IOMFBSwapIORequest *, IOMFBSwapIORequestHeadName *);
+    void dropFailedSwaps_gated(const gophold::Failure &);
     gophold::Verdict holdDefers(IOMFBSwapIORequest *);
     void completeDisplaySwap_gated(IOMFBSwapIORequest *);
     void flushSwapInfo_gated();
@@ -213,10 +215,15 @@ inline IOReturn IOMobileFramebufferLegacy::abort_swap_gated(IOMFBSwapIORequest *
 {
     if (head && abortResult == kIOReturnSuccess) {
         auto *display = static_cast<NativeGopDisplay *>(this);
-        assert(state == 8 && !display->current && display->queue == swap);
-        assert(head == reinterpret_cast<IOMFBSwapIORequestHeadName *>(&display->queue));
+        assert(state == 8 && display->current != swap);
+        assert(head == reinterpret_cast<IOMFBSwapIORequestHeadName *>(&display->queue) ||
+               head == reinterpret_cast<IOMFBSwapIORequestHeadName *>(&display->fence));
+        auto **link = reinterpret_cast<IOMFBSwapIORequest **>(head);
+        while (*link && *link != swap)
+            link = &(*link)->next;
+        assert(*link == swap);
         ++swap->surfaceReleases;
-        display->queue = swap->next;
+        *link = swap->next;
         return kIOReturnUnsupported;   // the family caller ignores the return register after unlinking
     }
     return abortResult;

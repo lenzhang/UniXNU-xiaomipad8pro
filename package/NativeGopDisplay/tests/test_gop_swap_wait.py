@@ -20,6 +20,7 @@ def main():
                          'IOReturn NativeGopDisplay::abort_swap_gated', 'IOReturn NativeGopDisplay::swap_complete_gated',
                          'void NativeGopDisplay::swapEdge_gated', 'IOReturn NativeGopDisplay::waitForSwap_gated',
                          'IOReturn NativeGopDisplay::swap_wait', 'void NativeGopDisplay::observeTickets',
+                         'void NativeGopDisplay::dropHeldSwap_gated', 'void NativeGopDisplay::dropFailedSwaps_gated',
                          'gophold::Verdict NativeGopDisplay::holdDefers',
                          'void NativeGopDisplay::completeDisplaySwap_gated', 'void NativeGopDisplay::flushSwapInfo_gated',
                          'IOReturn NativeGopDisplay::notify_swap_done_gated'], args.revision)

@@ -36,6 +36,12 @@ constexpr unsigned kSlots = 8;
 
 enum class Verdict : uint8_t { go, wait, expired };
 
+// The failed frame's half-open interval in the family's submission clock.
+struct Failure {
+    uint64_t from = 0, until = 0;
+    bool covers(uint64_t submittedAt) const { return submittedAt && submittedAt >= from && submittedAt < until; }
+};
+
 // Submission ordering uses the family's continuous clock. The hang guard measures awake time.
 struct Time {
     uint64_t continuous, absolute;
@@ -65,6 +71,7 @@ class Table {
         const void *owner = nullptr;
         Time takenAt{0};
         bool stale = false;    // expired: no longer waited on, but its swaps are dropped
+        uint64_t nextTakenAt = 0;  // the next take by this owner, even if it ends before this hold
     };
     Entry fEntries[kSlots] = {};
     uint64_t fNext = 1;
@@ -76,6 +83,7 @@ class Table {
     };
     static constexpr unsigned kWindows = 4;
     Window fPoison[kWindows] = {};
+    Failure fFailure;  // published until the display gates have removed every covered queued request
     const void *fLastEndOwner = nullptr;       // the newest hold ended on time, by take time
     uint64_t fLastEndTakenAt = 0;
     uint64_t fAwake = 0;                       // the newest absolute (awake) time seen
@@ -135,6 +143,10 @@ public:
             for (Entry &entry : fEntries)
                 if (!entry.ticket) {
                     tick(now);
+                    for (Entry &earlier : fEntries)
+                        if (earlier.ticket && earlier.owner == owner && !earlier.nextTakenAt &&
+                            earlier.takenAt.continuous < now.continuous)
+                            earlier.nextTakenAt = now.continuous;
                     entry = {fNext++, owner, now};
                     ++stats.taken;
                     return entry.ticket;
@@ -173,7 +185,7 @@ public:
 
     // The frame of the hold failed (lowering, allocation or submission error after the caller returned): resolve the hold once and
     // drop the swaps it covers - submitted from its take up to the owner's next hold (later frames, covered by their own holds), or
-    // up to now without one. The display keeps its last programmed image; no fence read could cover the missing writes.
+    // up to now without one. The caller serializes failures through finishFailure(), after settling both display queues.
     bool fail(const void *owner, uint64_t ticket, Time now)
     {
         tick(now);
@@ -188,17 +200,19 @@ public:
         }
         const uint64_t takenAt = found->takenAt.continuous;
         uint64_t until = now.continuous > takenAt ? now.continuous + 1 : takenAt + 1;
-        for (const Entry &entry : fEntries)
-            if (entry.ticket && entry.owner == owner && entry.takenAt.continuous > takenAt && entry.takenAt.continuous < until)
-                until = entry.takenAt.continuous;
+        if (found->nextTakenAt && found->nextTakenAt < until)
+            until = found->nextTakenAt;
         for (Entry &entry : fEntries)   // as an end: the owner's FIFO moved past its earlier stale holds
             if (entry.ticket && entry.stale && entry.owner == owner && entry.takenAt.continuous < takenAt)
                 clear(entry, takenAt);
-        poison(takenAt, until);
+        fFailure = {takenAt, until};
         *found = {};
         ++stats.failed;
         return true;
     }
+
+    Failure failure() const { return fFailure; }
+    void finishFailure() { fFailure = {}; }
 
     // An NGP_METHOD_HOLD end as received: a plain ticket ends the hold, one with kFailedEnd fails it.
     bool finish(const void *owner, uint64_t wire, Time now)
@@ -232,6 +246,8 @@ public:
     Verdict check(uint64_t submittedAt, Time now, uint64_t guard)
     {
         const uint64_t before = submittedAt && submittedAt <= now.continuous ? submittedAt : now.continuous;
+        if (fFailure.covers(submittedAt))
+            return Verdict::expired;
         const uint64_t abandonAfter = guard > UINT64_MAX / kAbandonGuards ? UINT64_MAX : guard * kAbandonGuards;
         tick(now);
         for (Window &window : fPoison)

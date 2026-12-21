@@ -7,6 +7,7 @@
 class IOMemoryDescriptor;
 class IOMemoryMap;
 class IOInterruptEventSource;
+class IOWorkLoop;
 class OSObject;
 
 namespace gopgpu {
@@ -28,13 +29,23 @@ bool needsRepair(IOMemoryMap *, bool consume);
 
 // The display holds (GopDisplayHold.h) under their own lock: NGP_METHOD_HOLD's take and end (native_gop_handoff_call), the drop when the
 // task's hand-off connection closes (native_gop_handoff_closed), and each display's check before it programs a queued swap
-// (swap_begin_gated). A display registers an event source of its work loop; an end fires the registered sources while a swap waits
-// (their action runs swap_begin_gated again). A source is unregistered before it leaves its work loop: no end fires it after that.
+// (swap_begin_gated). An end wakes waiting queues. A failure visits both queues under each display's work loop before its
+// interval can be reclaimed.
 namespace gophold {
+
+struct DisplayQueue {
+    using Drop = void (*)(OSObject *, const Failure &);
+    DisplayQueue *next = nullptr;
+    uint64_t serial = 0;
+    IOWorkLoop *loop = nullptr;
+    OSObject *owner = nullptr;
+    IOInterruptEventSource *kick = nullptr;
+    Drop drop = nullptr;
+};
 
 Verdict check(uint64_t submittedAt, Time now, uint64_t guard);
 Stats snapshot(unsigned *outstanding);
-bool registerKick(IOInterruptEventSource *);
-void unregisterKick(IOInterruptEventSource *);
+void registerQueue(DisplayQueue &, IOWorkLoop *, OSObject *, IOInterruptEventSource *, DisplayQueue::Drop);
+void unregisterQueue(DisplayQueue &);
 
 } // namespace gophold

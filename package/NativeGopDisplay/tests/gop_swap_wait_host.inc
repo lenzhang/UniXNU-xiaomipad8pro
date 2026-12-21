@@ -116,6 +116,40 @@ static void testHoldGuardUsesAwakeTime()
     continuousOffset = 0;
 }
 
+static void testFailedHoldDropsBothQueues()
+{
+    NativeGopDisplay display;
+    display.fFrameInfoMode = display.fRelbufInfo = true;
+    display.lastCompleted = display.shownID = 1;
+    IOMFBSwapIORequest current{2}, earlier{3}, failedReady{4}, good{5}, failedFence{6}, unsubmitted{7};
+    display.current = &current;
+    display.queue = &earlier;
+    display.fence = &failedFence;
+    earlier.submittedAt = 99;
+    earlier.next = &failedReady;
+    failedReady.submittedAt = 110;
+    failedReady.next = &good;
+    good.submittedAt = 129;
+    failedFence.submittedAt = 120;
+    failedFence.next = &unsubmitted;
+    gophold::holds = {};
+    for (uint64_t from = 100; from <= 500; from += 100) {
+        auto ticket = gophold::holds.take(&display, from);
+        assert(ticket && gophold::holds.finish(&display, ticket | gophold::kFailedEnd, from + 20));
+        nowAbs = 10000000;  // the display's normal queue processing has been paused
+        const auto failure = gophold::holds.failure();
+        display.dropFailedSwaps_gated(failure);
+        display.dropFailedSwaps_gated(failure);
+        gophold::holds.finishFailure();
+    }
+    assert(display.current == &current && display.lastCompleted == 1 && display.presented.empty());
+    assert(display.queue == &earlier && earlier.next == &good && display.fence == &unsubmitted);
+    assert(earlier.surfaceReleases == 0 && good.surfaceReleases == 0 && unsubmitted.surfaceReleases == 0);
+    assert(display.releases.size() == 2 && display.releases[0].id == 4 && display.releases[1].id == 6);
+    assert(failedReady.surfaceReleases == 1 && failedReady.requestReleases == 1);
+    assert(failedFence.surfaceReleases == 1 && failedFence.requestReleases == 1);
+}
+
 static void testFailedHoldUsesFamilyTimestamp()
 {
     NativeGopDisplay display;
@@ -140,12 +174,14 @@ static void testFailedHoldUsesFamilyTimestamp()
     display.observeTickets();
     assert(display.fenceReads == 1 && display.fTickets.find(&subsequent, subsequent.id));
     assert(display.holdDefers(&subsequent) == gophold::Verdict::go);
+    gophold::holds.finishFailure();
     continuousOffset = 0;
 }
 
 int main()
 {
     testFailedHoldUsesFamilyTimestamp();
+    testFailedHoldDropsBothQueues();
     testMissingDiagnosticTimestamp(0);
     testMissingDiagnosticTimestamp(9000000);
     testHoldGuardUsesAwakeTime();

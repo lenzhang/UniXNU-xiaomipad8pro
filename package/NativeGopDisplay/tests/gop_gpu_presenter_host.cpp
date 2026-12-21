@@ -102,7 +102,12 @@ static IOReturn hold(task_t task, uint64_t in, uint64_t *out)
 static void testHolds(Fixture &f)
 {
     IOInterruptEventSource panel, external;
-    CHECK(gophold::registerKick(&panel) && gophold::registerKick(&external));
+    IOWorkLoop panelLoop, externalLoop;
+    gophold::DisplayQueue panelQueue, externalQueue;
+    auto drop = [](OSObject *, const gophold::Failure &) {};
+    gophold::registerQueue(panelQueue, &panelLoop, &panel, &panel, drop);
+    gophold::registerQueue(externalQueue, &externalLoop, &external, &external, drop);
+    CHECK(panelQueue.serial && externalQueue.serial);
     uint64_t ticket = 0, echoed = 0;
     CHECK(native_gop_handoff_call(NGP_METHOD_HOLD, &f.owner, nullptr, 0, &ticket, sizeof(ticket)) == kIOReturnBadArgument);
     CHECK(hold(&f.owner, 0, &ticket) == kIOReturnSuccess && ticket);
@@ -121,14 +126,42 @@ static void testHolds(Fixture &f)
         CHECK(hold(&f.owner, 0, &ticket) == kIOReturnSuccess);
     CHECK(hold(&f.owner, 0, &ticket) == kIOReturnNoResources);
     CHECK(gophold::check(0, mach_continuous_time(), ~0ull) == gophold::Verdict::wait);
-    gophold::unregisterKick(&external);
+    gophold::unregisterQueue(externalQueue);
     native_gop_handoff_closed(&f.owner);
     CHECK(panel.interrupts == 2 && external.interrupts == 1);
     unsigned outstanding = 99;
     const gophold::Stats stats = gophold::snapshot(&outstanding);
     CHECK(outstanding == 0 && stats.taken == 2 + gophold::kSlots && stats.ended == 2 && stats.refused == 1 &&
           stats.strays == 2 && stats.dropped == gophold::kSlots);
-    gophold::unregisterKick(&panel);
+    gophold::unregisterQueue(panelQueue);
+}
+
+static void testFailedHoldSweep(Fixture &f)
+{
+    struct Head : OSObject {
+        uint64_t submitted = 0;
+        unsigned dropped = 0;
+    } panel, external;
+    IOWorkLoop panelLoop, externalLoop;
+    gophold::DisplayQueue panelQueue, externalQueue;
+    auto drop = [](OSObject *owner, const gophold::Failure &failure) {
+        auto &head = *static_cast<Head *>(owner);
+        CHECK(failure.covers(head.submitted));
+        CHECK(gophold::check(head.submitted, mach_continuous_time(), ~0ull) == gophold::Verdict::expired);
+        ++head.dropped;
+    };
+    gophold::registerQueue(panelQueue, &panelLoop, &panel, nullptr, drop);
+    gophold::registerQueue(externalQueue, &externalLoop, &external, nullptr, drop);
+    uint64_t ticket = 0;
+    CHECK(hold(&f.owner, 0, &ticket) == kIOReturnSuccess && ticket);
+    panel.submitted = external.submitted = mach_continuous_time();
+    CHECK(hold(&f.owner, ticket | gophold::kFailedEnd, nullptr) == kIOReturnSuccess);
+    CHECK(panel.dropped == 1 && external.dropped == 1);
+    CHECK(gophold::check(panel.submitted, mach_continuous_time(), ~0ull) == gophold::Verdict::go);
+    CHECK(hold(&f.owner, ticket | gophold::kFailedEnd, nullptr) == kIOReturnNotFound);
+    CHECK(panel.dropped == 1 && external.dropped == 1);
+    gophold::unregisterQueue(externalQueue);
+    gophold::unregisterQueue(panelQueue);
 }
 
 int main()
@@ -136,6 +169,7 @@ int main()
     Fixture f;
     CHECK(native_kext_start(nullptr, nullptr) == KERN_SUCCESS && registeredOid);
     testHolds(f);
+    testFailedHoldSweep(f);
     NGPMode mode{};
     taskInCall = &f.owner;
     CHECK(f.modeFor(&f.owner, mode) == kIOReturnNotReady && !native_gop_handoff_memory());
@@ -232,8 +266,8 @@ int main()
     for (const char *field : {"offered=8", "gpu_frames=1", "cpu_fallbacks=10", "no_client=2", "incompatible=1", "map_error=1",
                               "client_error=1", "cpu_timeout=3", "disconnected=1", "quarantined=1",
                               "timeouts=3", "late=1", "completions=2", "mean_ms=", "max_ms=", "p50_ms=",
-                              "holds_taken=10", "holds_ended=2", "holds_refused=1", "holds_strays=2", "holds_dropped=8",
-                              "holds_expired=0", "holds_out=0", "holds_late=0", "holds_cleared=0", "holds_abandoned=0", "holds_failed=0"})
+                              "holds_taken=11", "holds_ended=2", "holds_refused=1", "holds_strays=3", "holds_dropped=8",
+                              "holds_expired=0", "holds_out=0", "holds_late=0", "holds_cleared=0", "holds_abandoned=0", "holds_failed=1"})
         CHECK(report.value.find(field) != std::string::npos);
     Stats latency;
     for (uint64_t i = 1; i <= 257; ++i)

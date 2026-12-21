@@ -542,6 +542,8 @@ private:
     static void jobDoneAction(OSObject *, IOInterruptEventSource *, int);
     static void holdKickAction(OSObject *, IOInterruptEventSource *, int);
     gophold::Verdict holdDefers(IOMFBSwapIORequest *swap);   // expired: the swap was dropped
+    void dropHeldSwap_gated(IOMFBSwapIORequest *, IOMFBSwapIORequestHeadName *);
+    void dropFailedSwaps_gated(const gophold::Failure &);
     bool createDisplayAttributes();
     bool publishLayerLimit(unsigned count);
     void drawBars();
@@ -1052,7 +1054,7 @@ struct NativeGopDisplay::SwapState : gopswap::SwapChainTimeline {
     // with the presenter's table) to run swap_begin_gated again. swapID: the swap the last deferral counted (each swap counted once).
     struct Hold {
         IOInterruptEventSource *kick = nullptr;
-        bool kickRegistered = false;
+        gophold::DisplayQueue queue;
         uint32_t swapID = 0;
         uint64_t deferredSwaps = 0, deferrals = 0, expired = 0, reported = 0;
         uint64_t unticketed = 0;   // piano-dpu-pipeline: queue sights of a held swap, no ticket captured (observeTickets)
@@ -2569,15 +2571,18 @@ bool NativeGopDisplay::start_hardware()
             return false;
         }
     }
-    // The display holds' kick (GopDisplayHold.h). Without the source or a free registration slot nothing is held back here: a hold's swap
-    // is then still checked at each tick (holdDefers), only without the prompt run at the hold's end.
+    // The failure sweep needs both queues even if the optional hold kick cannot be installed.
     {
         auto &hold = fSwapTimeline->hold;
         hold.kick = IOInterruptEventSource::interruptEventSource(this, holdKickAction);
         if (!hold.kick || getWorkLoop()->addEventSource(hold.kick) != kIOReturnSuccess)
             OSSafeReleaseNULL(hold.kick);
-        else
-            hold.kickRegistered = gophold::registerKick(hold.kick);
+        gophold::registerQueue(hold.queue, getWorkLoop(), this, hold.kick,
+            [](OSObject *owner, const gophold::Failure &failure) {
+                auto *display = static_cast<NativeGopDisplay *>(owner);
+                if (display->fHardwareAttached)
+                    display->dropFailedSwaps_gated(failure);
+            });
     }
     if (NATIVE_GOP_IOMFB_ABI == 2 && !fExternal) {
         unsigned relbufInfo = 1;
@@ -2677,12 +2682,11 @@ IOReturn NativeGopDisplay::stop_hardware_gated()
         getWorkLoop()->removeEventSource(fScaleEvent);
     if (fJobDone)   // released in stop(), once the copy thread (which fires it) has ended
         getWorkLoop()->removeEventSource(fJobDone);
-    if (fSwapTimeline && fSwapTimeline->hold.kick) {   // unregistered first: no hold's end fires it once it left the work loop
+    if (fSwapTimeline) {
         auto &hold = fSwapTimeline->hold;
-        if (hold.kickRegistered)
-            gophold::unregisterKick(hold.kick);
-        hold.kickRegistered = false;
-        getWorkLoop()->removeEventSource(hold.kick);   // released in stop()
+        gophold::unregisterQueue(hold.queue);
+        if (hold.kick)
+            getWorkLoop()->removeEventSource(hold.kick);   // released in stop()
     }
     if (fPlugTimer) {   // released in stop()
         fPlugTimer->cancelTimeout();
@@ -3160,6 +3164,41 @@ bool NativeGopDisplay::clean_queue_gated()
 // scheduled yet). The family stamps the queued request at submission. The hang guard
 // is the GPU fence wait's (native-gop-display-gpu-fence-ms): a hold that old no longer holds the display, and the swap it covers is
 // dropped here (the display keeps its last programmed image): its frame is not on the ring, so no fence read now could cover it.
+void NativeGopDisplay::dropHeldSwap_gated(IOMFBSwapIORequest *swap, IOMFBSwapIORequestHeadName *head)
+{
+    const uint32_t swapID = at<uint32_t>(swap, kSwapID);
+    fSwapTimeline->hold.expired++;
+    // Retire like the family's obsolete swaps: abort and release the queued request without advancing last-completed.
+    IOMobileFramebufferLegacy::abort_swap_gated(swap, head, static_cast<IOMFBSwapCompletionState>(8));
+    reinterpret_cast<OSObject *>(swap)->release();
+    swapChanged_gated(swapID);
+#if NATIVE_GOP_IOMFB_ABI == 2
+    // The family has released the surfaces. This drop never enters the presented swap's callback context.
+    if (fRelbufInfo) {
+        const uint64_t releaseTime = mach_absolute_time();
+        (void)iomfbRelbufInfoDispatch(this, swapID, releaseTime, releaseTime);
+    }
+#endif
+    fDropped++;
+}
+
+void NativeGopDisplay::dropFailedSwaps_gated(const gophold::Failure &failure)
+{
+    // One gate serializes the native submission timestamp and both queue heads.
+    // Already programmed swaps cannot match a still-outstanding hold.
+    const decltype(kSwapQueueFirst) offsets[] = {kSwapQueueFirst, kFenceQueueFirst};
+    for (auto offset : offsets) {
+        auto *&first = at<IOMFBSwapIORequest *>(this, offset);
+        auto *head = reinterpret_cast<IOMFBSwapIORequestHeadName *>(&first);
+        for (auto *swap = first; swap;) {
+            auto *next = at<IOMFBSwapIORequest *>(swap, kSwapNext);
+            if (failure.covers(at<uint64_t>(swap, kSwapSubmittedAt)))
+                dropHeldSwap_gated(swap, head);
+            swap = next;
+        }
+    }
+}
+
 gophold::Verdict NativeGopDisplay::holdDefers(IOMFBSwapIORequest *swap)
 {
     const uint32_t swapID = at<uint32_t>(swap, kSwapID);
@@ -3169,23 +3208,10 @@ gophold::Verdict NativeGopDisplay::holdDefers(IOMFBSwapIORequest *swap)
     switch (gophold::check(at<uint64_t>(swap, kSwapSubmittedAt), now, guard)) {
     case gophold::Verdict::go:
         return gophold::Verdict::go;
-    case gophold::Verdict::expired: {
-        fSwapTimeline->hold.expired++;
-        // Retire like the family's obsolete swaps: abort and release the queued request without advancing last-completed.
-        auto *head = reinterpret_cast<IOMFBSwapIORequestHeadName *>(&at<IOMFBSwapIORequest *>(this, kSwapQueueFirst));
-        IOMobileFramebufferLegacy::abort_swap_gated(swap, head, static_cast<IOMFBSwapCompletionState>(8));
-        reinterpret_cast<OSObject *>(swap)->release();
-        swapChanged_gated(swapID);
-#if NATIVE_GOP_IOMFB_ABI == 2
-        // The family has released the surfaces. This drop never enters the presented swap's callback context.
-        if (fRelbufInfo) {
-            const uint64_t releaseTime = mach_absolute_time();
-            (void)iomfbRelbufInfoDispatch(this, swapID, releaseTime, releaseTime);
-        }
-#endif
-        fDropped++;
+    case gophold::Verdict::expired:
+        dropHeldSwap_gated(swap, reinterpret_cast<IOMFBSwapIORequestHeadName *>(
+            &at<IOMFBSwapIORequest *>(this, kSwapQueueFirst)));
         return gophold::Verdict::expired;
-    }
     case gophold::Verdict::wait:
         break;
     }
@@ -3405,7 +3431,7 @@ IOReturn NativeGopDisplay::swap_begin_gated()
             GOPLOG("display holds: %llu taken, %llu ended, %llu refused, %llu strays, %llu dropped, %llu expired, %u out; %llu swaps waited "
                    "(%llu checks), %llu dropped on expired holds, %llu held sights unticketed%s\n", holds.taken, holds.ended, holds.refused,
                    holds.strays, holds.dropped, holds.expired, held, h.deferredSwaps, h.deferrals, h.expired, h.unticketed,
-                   h.kickRegistered ? "" : " (no kick: ticks only)");
+                   h.kick ? "" : " (no kick: ticks only)");
         }();
         [&]() __attribute__((noinline)) {
             const bool cursorPlane = cursorPlaneEnabled();
@@ -3842,7 +3868,11 @@ IOReturn NativeGopDisplay::swap_submit(IOMFBSwapRec *rec, IOUserClient *client, 
     if (rec && fBacklightCallout)
         swapBrightness(reinterpret_cast<const uint8_t *>(rec));
     if (fExternal || !fModeGate)
-        return IOMobileFramebufferLegacy::swap_submit(rec, client, out);
+        return getWorkLoop()->runAction([](OSObject *owner, void *record, void *user, void *result, void *) {
+            auto *display = static_cast<NativeGopDisplay *>(owner);
+            return display->IOMobileFramebufferLegacy::swap_submit(static_cast<IOMFBSwapRec *>(record),
+                static_cast<IOUserClient *>(user), static_cast<unsigned int *>(result));
+        }, this, rec, client, out);
     return fModeGate->runAction([](OSObject *owner, void *record, void *user, void *result, void *value) {
         auto *d = static_cast<NativeGopDisplay *>(owner);
         if (d->fModeClosing || !d->presentationOnline())
