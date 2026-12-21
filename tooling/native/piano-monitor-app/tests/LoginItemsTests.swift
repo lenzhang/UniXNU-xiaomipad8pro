@@ -12,8 +12,9 @@ import ServiceManagement
     var calls: [String] = []
     var fail = true
     let wanted: Set<String> = ["agent", "main", "prior", "retry", "blocked"]
-    func configure(_ items: Set<String>, removing: Bool = false) throws {
-      try LoginItems.configure(items, receiptURL: url, removing: removing, status: { states[$0] ?? .notRegistered },
+    func configure(_ items: Set<String>, removing: Bool = false, preserving: Set<String> = []) throws {
+      try LoginItems.configure(items, receiptURL: url, removing: removing, preserving: preserving,
+        status: { states[$0] ?? .notRegistered },
         register: { name in
           calls.append("add " + name)
           if name == "retry" && fail { throw LoginItems.Failure("simulated error") }
@@ -73,6 +74,18 @@ import ServiceManagement
     try LoginItems.configure(["main"], receiptURL: url, removing: false, mainOptOut: true,
       status: { states[$0] ?? .notFound }, register: { _ in fatalError("owner opt-out was ignored") },
       unregister: { _ in fatalError("owner opt-out was ignored") })
-    print("14 login-item checks passed (journal, retry, partial replay, owner opt-out, profile change, rollback, prior state, replay, empty profile, notFound registers once, notFound never unregisters, lost record repair, persistent opt-out)")
+    let legacy: Set = ["migrated-allowed", "migrated-pending", "migrated-unregistered"]
+    try configure(legacy)
+    states["migrated-pending"] = .requiresApproval
+    states["migrated-unregistered"] = .notRegistered
+    calls = []
+    try configure([], preserving: legacy)
+    try configure([], preserving: legacy)
+    let saved = try PropertyListDecoder().decode(LoginItems.Receipt.self, from: Data(contentsOf: url))
+    precondition(saved.configured == legacy && saved.added == legacy && calls.isEmpty)
+    try configure(legacy)
+    precondition(calls.isEmpty && states["migrated-allowed"] == .enabled &&
+                 states["migrated-pending"] == .requiresApproval && states["migrated-unregistered"] == .notRegistered)
+    print("16 login-item checks passed (including migrated choices and ownership on rollback)")
   }
 }
