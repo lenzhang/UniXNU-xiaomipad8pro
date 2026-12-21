@@ -16,8 +16,12 @@ methods = ['static gopdirect::Layout ioSurfaceLayout(', 'static bool ioSurfaceLi
            'uint32_t NativeGopDisplay::callDirectFrame(',
            # caaf54b29 marked the definition noinline; the anchor must carry the attribute
            'bool __attribute__((noinline)) NativeGopDisplay::restoreDirect(',
+           'void NativeGopDisplay::noteJobFence(', 'bool NativeGopDisplay::runJob(',
+           'static gopbootcover::Picture bootPicture(', 'int NativeGopDisplay::copyBootArtwork(',
+           'bool NativeGopDisplay::coverBootSwap(',
            'bool NativeGopDisplay::directProducerReady(', 'bool NativeGopDisplay::directSourcesCurrent(',
            'bool NativeGopDisplay::runDirectJob(', 'bool NativeGopDisplay::runDpCursorShadow(']
+assert 'fSwapTimeline->bootCover.enabled = keepBootPicture;' in driver
 start = [driver.index(method) for method in methods]
 bodies = '\n'.join(driver[at:driver.index('\n}', at) + 2] for at in start)
 bodies = bodies.replace('__asm__ volatile("dsb sy" ::: "memory");', 'std::atomic_thread_fence(std::memory_order_seq_cst);')
@@ -180,6 +184,121 @@ static void directDesktopWithCursor()
   std::puts("NativeGopDisplay direct cursor: 4 leased desktop hits, cursor=0 for valid glyphs, move/hide and both lease owners retired");
 }
 
+static void directBootCover()
+{
+  using gopbootcover::State;
+  constexpr uint32_t width = 3200, height = 2136, row = width * 4;
+  std::vector<uint8_t> artwork(row * height), dark(row * height), scene(row * height, 80), gop(row * height);
+  for (uint32_t y = height / 2 - 64; y < height / 2 + 64; ++y)
+    std::fill_n(artwork.data() + y * row + 4 * (width / 2 - 64), 128 * 4, 240);
+  const auto surface = [](const std::vector<uint8_t> &bytes) {
+    return IOSurface{.width = width, .height = height, .rowBytes = row, .memory = {bytes.size(), bytes.data()}};
+  };
+  auto logo = surface(artwork);
+  auto blank = surface(dark);
+  auto login = surface(scene);
+  uint64_t serial = 0;
+  const auto submit = [&](NativeGopDisplay &d, IOSurface &base, bool refresh = false) {
+    Job job{};
+    job.kind = Job::kFull;
+    job.serial = ++serial;
+    job.base = &base;
+    job.fenced = !refresh;
+    job.fence = static_cast<uint32_t>(serial);
+    job.refresh = refresh;
+    job.scanoutFullscreen = true;
+    job.scanoutActive = job.scanoutChanged = 1;
+    job.scanoutFamilyReady = true;
+    job.scanout[0] = {d.producer, ioSurfaceMemory(&base), base.seed};
+    bool flipped = false, shown = false;
+    assert(d.runDirectJob(job, true, !refresh, flipped, &shown));
+    assert(flipped == shown);
+    return shown;
+  };
+  const auto arm = [&](NativeGopDisplay &d) {
+    clockUs = 10000000;
+    d.fScanout = gop.data();
+    d.fDirectEnabled = pianoDpuDirectEnabled(kPianoDpuDirectDefault, false, false, 0);
+    assert(d.fDirectEnabled);
+    d.scratch.bootCover.enabled = true;
+  };
+  const auto showLogo = [&](NativeGopDisplay &d) {
+    arm(d);
+    assert(submit(d, logo));
+    assert(d.scratch.bootCover.beganUs == clockUs && !d.scratch.bootCover.coveredUs);
+    assert(d.dpu.base == &logo && d.legacy == 1 && d.gpu.acquisitions == 0);
+  };
+  const auto hold = [&](NativeGopDisplay &d) {
+    assert(!submit(d, blank));
+    assert(d.scratch.bootCover.coveredUs == clockUs && d.fUnfinished);
+    assert(d.fFrameCovered && d.fNeedFenced && d.fNeedFence == serial);
+    assert(d.dpu.base == nullptr && d.dpu.scanoutReads == 1 && d.dpu.bootFlips == 1 && gop == artwork);
+    assert(!d.gpu.acquisitions && !d.fDirectHits && !d.fDirectFallbacks && !d.fDirectLastAttempt);
+  };
+  const auto expectDirect = [&](NativeGopDisplay &d, IOSurface &base, uint64_t hits = 1) {
+    assert(submit(d, base));
+    assert(!d.scratch.bootCover.enabled && !d.scratch.bootCover.coveredUs && !d.fUnfinished);
+    assert(d.dpu.base == &base && d.gpu.acquisitions == hits && d.fDirectHits == hits && !d.fDirectFallbacks);
+  };
+  {
+    NativeGopDisplay d;
+    showLogo(d);
+    ++clockUs;
+    hold(d);
+    const auto heldSince = clockUs++;
+    assert(!submit(d, logo) && !submit(d, blank));
+    assert(!d.gpu.acquisitions && d.dpu.scanoutReads == 1 && gop == artwork && d.scratch.bootCover.coveredUs == heldSince);
+    expectDirect(d, login);
+    expectDirect(d, blank, 2);
+    assert(d.restoreDirect());
+  }
+  {
+    NativeGopDisplay d;
+    showLogo(d);
+    ++clockUs;
+    hold(d);
+    clockUs += State::kCoverWindowUs - 1;
+    assert(!submit(d, blank, true) && d.fUnfinished && !d.gpu.acquisitions);
+    ++clockUs;
+    assert(submit(d, blank, true) && !d.scratch.bootCover.enabled && !d.fUnfinished && d.legacy == 2);
+    expectDirect(d, login);
+    assert(d.restoreDirect());
+  }
+  {
+    NativeGopDisplay d;
+    showLogo(d);
+    clockUs += State::kBootWindowUs - 2;
+    hold(d);
+    ++clockUs;
+    assert(!submit(d, blank) && !d.gpu.acquisitions);
+    ++clockUs;
+    expectDirect(d, blank);
+    assert(d.restoreDirect());
+  }
+  {
+    NativeGopDisplay d;
+    showLogo(d);
+    ++clockUs;
+    hold(d);
+    d.scratch.bootCoverInterrupted = true;
+    expectDirect(d, blank);
+    assert(d.restoreDirect());
+  }
+  {
+    NativeGopDisplay d;
+    gop = artwork;
+    arm(d);
+    assert(!submit(d, blank) && d.scratch.bootCover.coveredUs == clockUs);
+    assert(!d.dpu.scanoutReads && !d.dpu.bootFlips && !d.gpu.acquisitions);
+    ++clockUs;
+    assert(submit(d, logo) && d.scratch.bootCover.enabled && !d.scratch.bootCover.coveredUs);
+    assert(d.dpu.base == &logo && !d.gpu.acquisitions);
+    expectDirect(d, login);
+    assert(d.restoreDirect());
+  }
+  std::puts("NativeGopDisplay direct boot cover: 5 scenarios passed (scene, hold expiry with refresh, boot deadline, display-off, artwork resumed)");
+}
+
 static void uncoveredCombinedFrame()
 {
   NativeGopDisplay d;
@@ -199,6 +318,7 @@ int main()
 {
   uncoveredCombinedFrame();
   directDesktopWithCursor();
+  directBootCover();
   windowServerLosslessDesktop();
   NativeGopDisplay d;
   LayerRoles roles;

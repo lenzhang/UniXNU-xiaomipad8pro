@@ -2,12 +2,15 @@
 // Host doubles for the copy worker's cursor and direct presentation paths
 // (test_gop_cursor_path.py). PianoDpu's tests exercise the actual MMIO engine.
 #pragma once
+#include "../GopBootCover.h"
 #include "../GopCompose.h"
 #include "../GopLayerRoles.h"
 #include "../GopDirectScanout.h"
 #include "../../PianoDpu/PianoDpuFlipClient.h"
+#include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -40,6 +43,13 @@ struct IOMemoryDescriptor {
   uint64_t getLength() const { return length; }
   void retain() {}
   void release() {}
+};
+class IOMemoryMap {
+public:
+  const IOMemoryDescriptor &memory;
+  uintptr_t getVirtualAddress() const { return reinterpret_cast<uintptr_t>(memory.bytes); }
+  size_t getLength() const { return memory.length; }
+  unsigned getMapOptions() const { return 0; }
 };
 struct IOSurface : OSObject {
   uint32_t format = 'BGRA';
@@ -80,7 +90,11 @@ bool gEnabled = true;
 uint32_t gFlipLossless = 1;
 bool cursorPlaneEnabled() { return gEnabled; }
 uint64_t mach_absolute_time() { return 1; }
+uint64_t clockUs = 10000000;
+uint64_t ticketNowUs() { return clockUs; }
+void invalidateForRead(const uint8_t *, uint64_t) {}
 constexpr int kIOReturnSuccess = 0, kIOReturnUnsupported = 1;
+constexpr unsigned kIOMapCacheMask = 1, kIOMapCopybackCache = 1;
 struct IOService {
   unsigned acquisitions = 0;
   bool leaseValid = true;
@@ -108,6 +122,16 @@ struct DpuModel {   // PianoDpu's DMA4 answer: a flush per shown request, a move
   void *base = nullptr;
   OSObject *lease = nullptr;
   unsigned directFrames = 0, shadowFrames = 0;
+  unsigned scanoutReads = 0, bootFlips = 0;
+  int callPlatformFunction(const char *, bool, PianoDpuScanoutRequest *request, void *, void *, void *)
+  {
+    ++scanoutReads;
+    const auto *surface = static_cast<const IOSurface *>(base);
+    assert(surface && !lease);
+    IOMemoryMap map{surface->memory};
+    request->error = request->read(request->context, surface, &map, surface->offset, surface->rowBytes);
+    return kIOReturnSuccess;
+  }
 };
 
 struct NativeGopDisplay {
@@ -116,6 +140,9 @@ struct NativeGopDisplay {
     gopdirect::Layer layer{};
     PianoDpuDirectRequest direct{};
     gopcompose::Job shadow{};
+    gopbootcover::State bootCover;
+    bool bootCoverInterrupted = false;
+    PianoDpuFlipRequest fallbackFlip{};
   } scratch;
   SwapState *fSwapTimeline = &scratch;
   using Job = gopcompose::Job;
@@ -130,13 +157,16 @@ struct NativeGopDisplay {
   uint32_t fPlaneCacheMode = 0;
   uint64_t fPlaneRefusals[unsigned(PianoDpuCursorResult::count)] = {};   // the driver's totals per result
   gopcompose::PanelState fPanel;
-  DpuModel dpu;
+  DpuModel dpu, *fDpu = &dpu;
   IOService gpu, *fGpu = &gpu;
   pianodisplay::Fence producer{2, 1ull << 63, 0, 1, 1};
   bool fDirectNeedsShadow = false, fDirectMayFetch = false, fDirectAwaitingBase = false;
   bool fDpuSwaps = false, fUnfinished = false;
   bool fNeedFenced = false, fFrameCovered = false;
   uint32_t fNeedFence = 0;
+  uint32_t fRefreshPolicy = gopcompose::kRefreshOff, fGpuFenceWaitMs = 0;
+  uint64_t fRefreshSkipped = 0, fUnfinishedJobs = 0;
+  uint8_t *fScanout = nullptr;
   uint64_t fDirectLastAttempt = 0, fDirectClosedThrough = 0, fDirectShadowSerial = 0, fDirectHits = 0, fDirectFallbacks = 0, fFlips = 0;
   uint64_t fDirectRefused[unsigned(gopdirect::Reason::count)] = {}, fDirectDpuRefused[kPianoDpuFlipResults] = {};
   struct { uint32_t v_width = 3200, v_height = 2136, v_rowBytes = 12800; } fVideo;
@@ -159,8 +189,29 @@ struct NativeGopDisplay {
   bool runDirectJob(const Job &, bool retired, bool covered, bool &flipped, bool *shown);
   bool runDpCursorShadow(const Job &, bool retired, bool covered);
   bool gpuRetired(uint32_t) { return true; }
-  bool dpuFlip(IOSurface *, PianoDpuFlipRequest *) { assert(!dpu.lease); return true; }
-  bool runJob(const Job &, bool, bool, bool *, bool *) { ++legacy; return true; }
+  bool findFlipService() { return true; }
+  bool clearCursorPlane() { fCursorPlaneShown = false; return true; }
+  void checkSurfaceFence(const Job &, unsigned) {}
+  bool dpuFlip(IOSurface *surface, PianoDpuFlipRequest *)
+  {
+    assert(!dpu.lease);
+    dpu.base = surface;
+    if (!surface) ++dpu.bootFlips;
+    return true;
+  }
+  void noteJobFence(const Job &, bool covered);
+  bool runJob(const Job &, bool retired, bool covered, bool *flipped, bool *shown);
+  bool coverBootSwap(const Job &, IOSurface *, bool covered);
+  static int copyBootArtwork(void *, const OSObject *, IOMemoryMap *, uint64_t, uint32_t);
+  bool drawJob(const Job &job, bool, bool *flipped, bool *shown)
+  {
+    ++legacy;
+    dpu.base = const_cast<void *>(job.base);
+    *flipped = fPanel.flipped = job.base != nullptr;
+    if (shown) *shown = *flipped;
+    fUnfinished = false;
+    return true;
+  }
   bool compose(const gopcompose::Plan &, const Job &, IOSurface *, IOSurface *, const gopcompose::Overlay &, const Rect &, bool *done)
   {
     ++copies;
@@ -239,3 +290,4 @@ struct NativeGopDisplay {
   bool runCursorJob(const Job &job, IOSurface *base, IOSurface *glyph, const gopcompose::Overlay &o, const Rect &onPanel,
                     bool covered, bool &flipped, bool leasedBase = false, bool *uncoveredFlip = nullptr);
 };
+struct { unsigned swapID = 0; } gFlipTraceJob;
