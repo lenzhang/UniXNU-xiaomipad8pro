@@ -25,9 +25,15 @@ def legacy_layer(output):
     typed file, the typed passd helper, and a loose /Library/LaunchAgents agent for each on bundled agent and the Monitor."""
     plan = stage.load_manifest(stage.D / 'configs/userland.toml')
     files = [f for unit in plan['units'] for f in unit['files']]
-    on = {unit['name']: unit['on'] for unit in plan['units']}
-    subprocess.run(['bash', stage.D / 'tooling/native/piano-monitor-app/build-app.sh', output], check=True, capture_output=True)
+    monitor = stage.D / 'tooling/native/piano-monitor-app'
+    subprocess.run(['bash', monitor / 'build-app.sh', output], check=True, capture_output=True)
     app = output / 'PianoMonitor.app'
+    agents = sorted((monitor / 'LaunchAgents').glob('*.plist'))
+    for agent in agents:
+        shutil.copyfile(agent, app / 'Contents/Library/LaunchAgents' / agent.name)
+    subprocess.run(['codesign', '--force', '--sign', '-', '-r-', app],
+                   input='designated => identifier "com.unixnu.piano-monitor"\n',
+                   text=True, check=True, capture_output=True)
     rows = []
 
     def add(unit, kind, label, mode, dest, data):
@@ -40,10 +46,12 @@ def legacy_layer(output):
         if p.is_file():
             add('pad-install', 'file', '-', '0755' if p.name == 'PianoMonitor' else '0644',
                 '/Applications/PianoMonitor.app/' + p.relative_to(app).as_posix(), p.read_bytes())
-    for f in files:
-        if stage.BUNDLED_AGENT.fullmatch(f['dest']) and on[f['unit']]:
-            add(f['unit'], 'agent', Path(f['dest']).stem, '0644', '/Library/LaunchAgents/' + Path(f['dest']).name,
-                (stage.D / f['sources'][0]).read_bytes())
+    for agent in agents:
+        if agent.stem == 'com.unixnu.piano-coreimage-compat':
+            continue
+        unit = agent.stem.removeprefix('com.unixnu.')
+        add('piano-osk' if unit == 'piano-osk-watch' else unit, 'agent', agent.stem, '0644',
+            '/Library/LaunchAgents/' + agent.name, agent.read_bytes())
     helper = next(f for f in files if f['dest'] == '/usr/local/libexec/piano-passd-policy')
     add(helper['unit'], 'file', '-', helper['mode'], helper['dest'], (stage.D / helper['sources'][0]).read_bytes())
     add('pad-install', 'agent', 'com.unixnu.piano-monitor', '0644', '/Library/LaunchAgents/com.unixnu.piano-monitor.plist',
