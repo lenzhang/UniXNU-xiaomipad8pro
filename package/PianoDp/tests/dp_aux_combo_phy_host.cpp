@@ -2758,6 +2758,207 @@ void testObservationReadFailures()
   }
 }
 
+void testIrqService()
+{
+  {
+    // Healthy link + automated test request: EDID read answered with the last block checksum (0x261) and
+    // DP_TEST_EDID_CHECKSUM_WRITE (0x260=0x04); another test request is ACKed (0x260=0x01); no retrain.
+    Fake f;
+    prepareEdid(f, 1);
+    ObsCapture obs;
+    DpComboPhy combo(f.ops());
+    DpAuxEngine engine(2, combo);
+    engine.setObserver(ObsCapture::line, &obs, ObsCapture::nowMs);
+    DpTrainingHpd hpd;
+    const auto plug = event(3, false);
+    const DpTrainingTicket ticket{hpd, hpd.observe(plug)};
+    DpDiscovery result;
+    CHECK(engine.trainingEvent(1, plug, ticket, result) == DpDiscoveryStatus::Trained);
+    engine.setSessionGeneration(7);
+    CHECK(engine.sendVideo());
+    auto irq = plug;
+    irq.irq = true;
+    f.dpcd[0x200] = 0;
+    f.dpcd[0x201] = kDpAutomatedTestRequest;
+    f.dpcd[0x202] = 0x77;
+    f.dpcd[0x203] = 0x77;
+    f.dpcd[0x204] = 0x01;
+    f.dpcd[0x218] = kDpTestLinkEdidRead;
+    const size_t before = f.requests.size();
+    const unsigned claims = f.claimCount, unclaims = f.unclaimCount;
+    CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Ignored);
+    CHECK(f.claimCount == claims && f.unclaimCount == unclaims);
+    CHECK(f.requests.size() == before + 4);
+    CHECK(f.requests[before].address == 0x200 && f.requests[before].size == 8 && f.requests[before].read);
+    CHECK(f.requests[before + 1].address == 0x218 && f.requests[before + 1].size == 1 && f.requests[before + 1].read);
+    CHECK(f.requests[before + 2].address == 0x261 && !f.requests[before + 2].read &&
+          f.requests[before + 2].payload[0] == f.edid[127]);
+    CHECK(f.requests[before + 3].address == 0x260 && !f.requests[before + 3].read &&
+          f.requests[before + 3].payload[0] == kDpTestEdidChecksumWrite);
+    CHECK(f.dpcd[0x261] == f.edid[127] && f.dpcd[0x260] == kDpTestEdidChecksumWrite);
+    CHECK(obs.containing("request 0x218 0x04 answered 0x260 0x04") == 1);
+    f.dpcd[0x218] = 1u << 1; // video pattern test request: ACK, no retrain
+    const size_t before2 = f.requests.size();
+    CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Ignored);
+    CHECK(f.requests.size() == before2 + 3);
+    CHECK(f.requests[before2 + 1].address == 0x218 && f.requests[before2 + 2].address == 0x260 &&
+          f.requests[before2 + 2].payload[0] == kDpTestAck && f.dpcd[0x260] == kDpTestAck);
+    CHECK(f.claimCount == claims);
+    CHECK(engine.close());
+    checkUsbRestored(f, combo);
+  }
+  {
+    // Automated link-training request: ACK written first, then exactly one re-train; the link is healthy afterwards.
+    Fake f;
+    prepareEdid(f, 1);
+    ObsCapture obs;
+    DpComboPhy combo(f.ops());
+    DpAuxEngine engine(2, combo);
+    engine.setObserver(ObsCapture::line, &obs, ObsCapture::nowMs);
+    DpTrainingHpd hpd;
+    const auto plug = event(3, false);
+    const DpTrainingTicket ticket{hpd, hpd.observe(plug)};
+    DpDiscovery result;
+    CHECK(engine.trainingEvent(1, plug, ticket, result) == DpDiscoveryStatus::Trained);
+    engine.setSessionGeneration(7);
+    CHECK(engine.sendVideo());
+    auto irq = plug;
+    irq.irq = true;
+    f.dpcd[0x201] = kDpAutomatedTestRequest;
+    f.dpcd[0x218] = kDpTestLinkTraining;
+    f.dpcd[0x202] = 0x77;
+    f.dpcd[0x203] = 0x77;
+    f.dpcd[0x204] = 0x01;
+    const unsigned claims = f.claimCount, unclaims = f.unclaimCount;
+    const size_t before = f.requests.size();
+    CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Trained);
+    CHECK(f.claimCount == claims + 1 && f.unclaimCount == unclaims + 1);
+    CHECK(f.requests[before].address == 0x200 && f.requests[before + 1].address == 0x218 &&
+          f.requests[before + 2].address == 0x260 && f.requests[before + 2].payload[0] == kDpTestAck);
+    const auto *line = obs.find("close+retrain (link training requested)");
+    CHECK(line && line->find("request 0x218 0x01 answered 0x260 0x01") != std::string::npos);
+    f.dpcd[0x201] = 0;
+    f.dpcd[0x202] = 0x77;
+    f.dpcd[0x203] = 0x77;
+    f.dpcd[0x204] = 0x01;
+    const unsigned claims2 = f.claimCount;
+    CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Ignored);
+    CHECK(f.claimCount == claims2);
+    CHECK(engine.close());
+    checkUsbRestored(f, combo);
+  }
+  {
+    // Lost alignment: one re-train; the next healthy IRQ does not re-train again.
+    Fake f;
+    prepareEdid(f, 1);
+    ObsCapture obs;
+    DpComboPhy combo(f.ops());
+    DpAuxEngine engine(2, combo);
+    engine.setObserver(ObsCapture::line, &obs, ObsCapture::nowMs);
+    DpTrainingHpd hpd;
+    const auto plug = event(3, false);
+    const DpTrainingTicket ticket{hpd, hpd.observe(plug)};
+    DpDiscovery result;
+    CHECK(engine.trainingEvent(1, plug, ticket, result) == DpDiscoveryStatus::Trained);
+    engine.setSessionGeneration(7);
+    CHECK(engine.sendVideo());
+    auto irq = plug;
+    irq.irq = true;
+    f.dpcd[0x201] = 0;
+    f.dpcd[0x202] = 0x77;
+    f.dpcd[0x203] = 0x77;
+    f.dpcd[0x204] = 0x00; // both lanes equalized, interlane alignment lost
+    const unsigned claims = f.claimCount;
+    CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Trained);
+    CHECK(f.claimCount == claims + 1 && f.unclaimCount == 1);
+    CHECK(obs.containing("close+retrain (interlane alignment lost)") == 1);
+    f.dpcd[0x202] = 0x77;
+    f.dpcd[0x203] = 0x77;
+    f.dpcd[0x204] = 0x01;
+    CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Ignored);
+    CHECK(f.claimCount == claims + 1);
+    CHECK(engine.close());
+    checkUsbRestored(f, combo);
+  }
+  {
+    // Downstream change and sink count change: close + re-probe re-reads the EDID and re-plans/retrains.
+    Fake f;
+    prepareEdid(f, 1);
+    f.dpcd[5] = 1; // downstream DisplayPort port present; single-sink topology expected
+    f.dpcd[7] = 0;
+    f.dpcd[0x200] = 1;
+    ObsCapture obs;
+    DpComboPhy combo(f.ops());
+    DpAuxEngine engine(2, combo);
+    engine.setObserver(ObsCapture::line, &obs, ObsCapture::nowMs);
+    DpTrainingHpd hpd;
+    const auto plug = event(3, false);
+    const DpTrainingTicket ticket{hpd, hpd.observe(plug)};
+    DpDiscovery result;
+    CHECK(engine.trainingEvent(1, plug, ticket, result) == DpDiscoveryStatus::Trained);
+    engine.setSessionGeneration(7);
+    CHECK(engine.sendVideo());
+    auto irq = plug;
+    irq.irq = true;
+    f.dpcd[0x201] = 0;
+    f.dpcd[0x202] = 0x77;
+    f.dpcd[0x203] = 0x77;
+    f.dpcd[0x204] = 0x01;
+    CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Ignored);
+    const auto edidChunks = [&] {
+      return size_t(std::count_if(f.requests.begin(), f.requests.end(),
+                                  [](const Transfer &r) { return r.i2c() && r.read; }));
+    };
+    const unsigned claims = f.claimCount;
+    const size_t chunksBefore = edidChunks();
+    f.dpcd[0x204] = 0x41; // DOWNSTREAM_PORT_STATUS_CHANGED with the link healthy
+    CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Trained);
+    CHECK(f.claimCount == claims + 1 && edidChunks() == chunksBefore + 8);
+    CHECK(obs.containing("close+reprobe (downstream changed)") == 1);
+    f.dpcd[0x204] = 0x01;
+    f.dpcd[0x200] = 2; // sink count changed; the single-sink branch reports topology
+    const unsigned claims2 = f.claimCount;
+    CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::TopologyError);
+    CHECK(f.claimCount == claims2 + 1);
+    CHECK(obs.containing("close+reprobe (sink count changed)") == 1);
+    CHECK(engine.close());
+    checkUsbRestored(f, combo);
+  }
+  {
+    // Storm of 1000 serviced IRQs: bounded work per event, 4 log lines in the window, suppressed count reported.
+    Fake f;
+    prepareEdid(f, 1);
+    ObsCapture obs;
+    DpComboPhy combo(f.ops());
+    DpAuxEngine engine(2, combo);
+    engine.setObserver(ObsCapture::line, &obs, ObsCapture::nowMs);
+    DpTrainingHpd hpd;
+    const auto plug = event(3, false);
+    const DpTrainingTicket ticket{hpd, hpd.observe(plug)};
+    DpDiscovery result;
+    CHECK(engine.trainingEvent(1, plug, ticket, result) == DpDiscoveryStatus::Trained);
+    engine.setSessionGeneration(4);
+    CHECK(engine.sendVideo());
+    auto irq = plug;
+    irq.irq = true;
+    f.dpcd[0x201] = kDpAutomatedTestRequest;
+    f.dpcd[0x218] = kDpTestLinkEdidRead;
+    f.dpcd[0x202] = 0x77;
+    f.dpcd[0x203] = 0x77;
+    f.dpcd[0x204] = 0x01;
+    const size_t before = f.requests.size();
+    for (unsigned i = 0; i < 1000; ++i)
+      CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Ignored);
+    CHECK(f.requests.size() == before + 4000); // status read + 0x218 read + 0x261 write + 0x260 write each
+    CHECK(obs.containing("irq_hpd:") == 4);
+    obs.ms = 1000;
+    CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Ignored);
+    CHECK(obs.containing("irq_hpd:") == 6 && obs.containing("996 observation(s) suppressed") == 1);
+    CHECK(engine.close());
+    checkUsbRestored(f, combo);
+  }
+}
+
 void testObservationIrq()
 {
   {
@@ -2816,7 +3017,7 @@ void testObservationIrq()
     f.dpcd[0x204] = 0x00;
     CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Trained);
     CHECK(f.claimCount == claims + 1);
-    CHECK(obs.containing("action: close+retrain (link not equalized)") == 1);
+    CHECK(obs.containing("action: close+retrain (interlane alignment lost)") == 1);
 
     // An alternating-status storm keeps doing one health read per IRQ and shares the burst budget across sessions.
     engine.setSessionGeneration(6);
@@ -2900,6 +3101,7 @@ int main()
   testObservationDiscovery();
   testObservationEdidModes();
   testObservationReadFailures();
+  testIrqService();
   testObservationIrq();
   testLiveConnector();
   testDockCapture();

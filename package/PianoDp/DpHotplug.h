@@ -17,6 +17,11 @@ constexpr size_t kDpHpdIrqBytes = 8; // DPCD 0x200–0x207
 constexpr size_t kDpEdidAuxChunk = 16;
 static_assert(kEdidBlockBytes % kDpEdidAuxChunk == 0);
 constexpr unsigned kDpEdidAuxAttempts = 4, kDpEdidAuxRetryDelayUs = 400;
+// DPCD 0x201 DEVICE_SERVICE_IRQ_VECTOR bit 1 and 0x218 DP_TEST_REQUEST / 0x260 DP_TEST_RESPONSE bits (drm_dp.h).
+constexpr uint32_t kDpServiceVector = 0x201, kDpTestRequest = 0x218, kDpTestResponse = 0x260, kDpTestEdidChecksum = 0x261;
+constexpr uint8_t kDpAutomatedTestRequest = 1u << 1;
+constexpr uint8_t kDpTestLinkTraining = 1u << 0, kDpTestLinkEdidRead = 1u << 2;
+constexpr uint8_t kDpTestAck = 1u << 0, kDpTestNak = 1u << 1, kDpTestEdidChecksumWrite = 1u << 2;
 
 constexpr unsigned dpSinkCount(uint8_t byte, uint8_t revision)
 {
@@ -27,6 +32,8 @@ struct DpHpdIrq {
   unsigned sinkCount = 0;
   uint8_t serviceVector = 0;
   bool contentProtectionReady = false, downstreamChanged = false, linkStatusUpdated = false, linkHealthy = false;
+  // Per-phase link status (0x202-0x204): all active lanes / interlane alignment.
+  bool clockRecoveryOk = false, channelEqualizationOk = false, symbolLocked = false, alignOk = false;
 };
 
 inline bool parseDpHpdIrq(const uint8_t *bytes, size_t length, uint8_t revision, unsigned lanes, DpHpdIrq &irq)
@@ -38,7 +45,12 @@ inline bool parseDpHpdIrq(const uint8_t *bytes, size_t length, uint8_t revision,
   irq.contentProtectionReady = bytes[0] & 0x40;
   irq.downstreamChanged = bytes[4] & 0x40;
   irq.linkStatusUpdated = bytes[4] & 0x80;
-  irq.linkHealthy = dp_train_detail::linkEqualized(bytes + 2, lanes);
+  const uint8_t *status = bytes + 2;
+  irq.clockRecoveryOk = dp_train_detail::allLanesHaveStatus(status, lanes, dp_train_detail::kCrDone);
+  irq.channelEqualizationOk = dp_train_detail::allLanesHaveStatus(status, lanes, 1u << 1);
+  irq.symbolLocked = dp_train_detail::allLanesHaveStatus(status, lanes, 1u << 2);
+  irq.alignOk = (status[2] & dp_train_detail::kAlignDone) != 0;
+  irq.linkHealthy = irq.alignOk && irq.clockRecoveryOk && irq.channelEqualizationOk && irq.symbolLocked;
   return true;
 }
 

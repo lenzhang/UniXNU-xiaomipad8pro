@@ -516,6 +516,7 @@ DpDiscoveryStatus DpAuxEngine::discover(const PortEvent &event, DpDiscovery &res
   if (result.edidParse != EdidStatus::Ok) return DpDiscoveryStatus::EdidError;
   for (size_t i = 0; i < length && i < sizeof result.edidRaw; ++i) result.edidRaw[i] = bytes[i];
   result.edidLength = length;
+  edidChecksum_ = length ? bytes[length - 1] : 0; // last block's checksum byte, as msm_dp_panel_get_edid_checksum returns
 
   // Lane 2 observation only (active only with an observer installed): every read is bounded and a failure is
   // logged and ignored, leaving the discovery outcome unchanged. The pre-training sample is the value read by the power-up
@@ -556,16 +557,64 @@ DpDiscoveryStatus DpAuxEngine::discover(const PortEvent &event, DpDiscovery &res
   return result.training.status == DpTrainStatus::Trained ? DpDiscoveryStatus::Trained : DpDiscoveryStatus::TrainError;
 }
 
-bool DpAuxEngine::linkHealthy(DpIrqObs *obs)
+// The single link-maintenance status read and IRQ service: read DPCD 0x200-0x207 once, service the 0x201 automated test
+// request vector (0x218 request; 0x261 EDID checksum and 0x260 response acknowledge as msm_dp_link_parse_request /
+// msm_dp_link_send_test_response / msm_dp_link_send_edid_checksum do), then classify the reference action:
+// downstream change -> re-probe (EDID remeasure/re-plan), training request or lost CR/EQ/alignment -> retrain.
+void DpAuxEngine::serviceLinkIrq(LinkIrqService &out)
 {
-  DpIrqObs local;
-  DpIrqObs &o = obs ? *obs : local;
+  out = {};
+  DpIrqObs &o = out.sample;
   o.readAttempted = true;
   o.length = sizeof o.bytes;
   o.aux = auxRead(kDpSinkCount, o.bytes, sizeof o.bytes);
   o.readOk = o.aux == DpAuxStatus::Ack;
   o.parsed = o.readOk && parseDpHpdIrq(o.bytes, o.length, caps_.revision, link_.lanes, o.irq);
-  return o.parsed && o.irq.linkHealthy && (!caps_.hasSinkCount() || (o.irq.sinkCount == 1 && !o.irq.downstreamChanged));
+  if (!o.readOk) {
+    out.retrain = true;
+    out.reason = "AUX read failed";
+    return;
+  }
+  if (!o.parsed) {
+    out.retrain = true;
+    out.reason = "link status not parsed";
+    return;
+  }
+  if (o.irq.serviceVector & kDpAutomatedTestRequest) {
+    uint8_t request = 0;
+    if (auxRead(kDpTestRequest, &request, 1) == DpAuxStatus::Ack) {
+      out.testRequest = request;
+      uint8_t response = kDpTestAck;
+      if (request == kDpTestLinkEdidRead) {
+        const uint8_t checksum = edidChecksum_;
+        if (auxWrite(kDpTestEdidChecksum, &checksum, 1) == DpAuxStatus::Ack) out.checksumWritten = true;
+        response = kDpTestEdidChecksumWrite;
+      }
+      if (auxWrite(kDpTestResponse, &response, 1) == DpAuxStatus::Ack) {
+        out.responseWritten = true;
+        out.response = response;
+      }
+    }
+  }
+  if (o.irq.downstreamChanged) {
+    out.reprobe = true;
+    out.reason = "downstream changed";
+  } else if (caps_.hasSinkCount() && o.irq.sinkCount != 1) {
+    out.reprobe = true;
+    out.reason = "sink count changed";
+  } else if (out.testRequest == kDpTestLinkTraining) {
+    out.retrain = true;
+    out.reason = "link training requested";
+  } else if (!o.irq.clockRecoveryOk) {
+    out.retrain = true;
+    out.reason = "clock recovery lost";
+  } else if (!o.irq.channelEqualizationOk || !o.irq.symbolLocked) {
+    out.retrain = true;
+    out.reason = "channel equalization lost";
+  } else if (!o.irq.alignOk) {
+    out.retrain = true;
+    out.reason = "interlane alignment lost";
+  }
 }
 
 DpDiscoveryStatus DpAuxEngine::trainingEvent(unsigned flag, const PortEvent &event, const DpTrainingTicket &ticket,
@@ -591,13 +640,22 @@ DpDiscoveryStatus DpAuxEngine::trainingEvent(unsigned flag, const PortEvent &eve
   if (repeat && !event.irq && trained_ && !closing_) return DpDiscoveryStatus::Ignored;
   ticket_ = &ticket;
   bool irqLogged = false;
+  // The worker thread is sleepable: the IRQ status/service AUX transactions run here, never in an interrupt callback.
   if (repeat && trained_ && !closing_) {
-    DpIrqObs sample;
-    const bool healthy = linkHealthy(&sample);
+    LinkIrqService svc;
+    serviceLinkIrq(svc);
+    DpIrqObs &sample = svc.sample;
+    const bool healthy = sample.readOk && sample.parsed && !svc.reprobe && !svc.retrain;
     const bool conn = connected();
     if (healthy && conn) {
       if (irqEvent && obs_.line) {
-        emitIrq(irqCtx, sample, "none (link healthy; ignored)");
+        DpObsLine action;
+        if (svc.responseWritten)
+          action.addf("none (link healthy; request 0x218 0x%02x answered 0x260 0x%02x; ignored)", svc.testRequest,
+                      svc.response);
+        else
+          action.add("none (link healthy; ignored)");
+        emitIrq(irqCtx, sample, action.text);
         irqLogged = true;
       }
       activeTicket_ = ticket;
@@ -605,14 +663,17 @@ DpDiscoveryStatus DpAuxEngine::trainingEvent(unsigned flag, const PortEvent &eve
       return DpDiscoveryStatus::Ignored;
     }
     if (irqEvent && obs_.line) {
-      const char *action;
-      if (!sample.readOk) action = "close+retrain (AUX read failed; same as before)";
-      else if (!sample.parsed) action = "close+retrain (link status not parsed)";
-      else if (!sample.irq.linkHealthy) action = "close+retrain (link not equalized)";
-      else if (caps_.hasSinkCount() && sample.irq.sinkCount != 1) action = "close+reprobe (sink count changed)";
-      else if (caps_.hasSinkCount() && sample.irq.downstreamChanged) action = "close+reprobe (downstream changed)";
-      else action = "close+retrain (route lost during IRQ read)";
-      emitIrq(irqCtx, sample, action);
+      DpObsLine action;
+      if (!sample.readOk) action.add("close+retrain (AUX read failed; same as before)");
+      else if (!sample.parsed) action.add("close+retrain (link status not parsed)");
+      else if (svc.reprobe && sample.irq.downstreamChanged) action.add("close+reprobe (downstream changed)");
+      else if (svc.reprobe && caps_.hasSinkCount() && sample.irq.sinkCount != 1)
+        action.add("close+reprobe (sink count changed)");
+      else if (svc.retrain) action.addf("close+retrain (%s)", svc.reason);
+      else action.add("close+retrain (route lost during IRQ read)");
+      if (svc.responseWritten)
+        action.addf("; request 0x218 0x%02x answered 0x260 0x%02x", svc.testRequest, svc.response);
+      emitIrq(irqCtx, sample, action.text);
       irqLogged = true;
     }
   }

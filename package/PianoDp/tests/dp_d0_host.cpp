@@ -1323,13 +1323,20 @@ static void testHotplugErrors()
 
 static void testHpdIrq()
 {
-  const std::array<uint8_t, 8> bytes{0xc1, 0xff, 0x77, 0x07, 0xc1, 0, 0xff, 0xff};
+  std::array<uint8_t, 8> bytes{0xc1, 0xff, 0x77, 0x07, 0xc1, 0, 0xff, 0xff};
   DpHpdIrq irq;
   CHECK(parseDpHpdIrq(bytes.data(), bytes.size(), 0x11, 2, irq));
   CHECK(irq.sinkCount == 1 && irq.serviceVector == 0x4f && irq.contentProtectionReady &&
-        irq.downstreamChanged && irq.linkStatusUpdated && irq.linkHealthy);
+        irq.downstreamChanged && irq.linkStatusUpdated && irq.linkHealthy &&
+        irq.clockRecoveryOk && irq.channelEqualizationOk && irq.symbolLocked && irq.alignOk);
   CHECK(parseDpHpdIrq(bytes.data(), bytes.size(), 0x12, 4, irq));
-  CHECK(irq.sinkCount == 65 && irq.serviceVector == 0x7f && !irq.linkHealthy);
+  CHECK(irq.sinkCount == 65 && irq.serviceVector == 0x7f && !irq.linkHealthy &&
+        !irq.clockRecoveryOk && !irq.channelEqualizationOk && !irq.symbolLocked && irq.alignOk);
+  bytes[2] = 0x70; // lane 0 loses clock recovery (and EQ/symbol lock)
+  CHECK(parseDpHpdIrq(bytes.data(), bytes.size(), 0x12, 2, irq) && !irq.clockRecoveryOk && !irq.linkHealthy);
+  bytes[2] = 0x77;
+  bytes[4] = 0xc0; // alignment lost, downstream flag still set
+  CHECK(parseDpHpdIrq(bytes.data(), bytes.size(), 0x12, 2, irq) && !irq.alignOk && !irq.linkHealthy);
   CHECK(!parseDpHpdIrq(bytes.data(), bytes.size(), 0x14, 0, irq));
   CHECK(!irq.serviceVector && !irq.sinkCount && !irq.linkHealthy);
   CHECK(!parseDpHpdIrq(nullptr, bytes.size(), 0x14, 4, irq));

@@ -107,6 +107,14 @@ class DpAuxEngine {
 
  private:
   struct TrainingIo;
+  struct LinkIrqService {
+    DpIrqObs sample{};
+    uint8_t testRequest = 0;
+    uint8_t response = 0;
+    bool responseWritten = false, checksumWritten = false;
+    bool reprobe = false, retrain = false;
+    const char *reason = "";
+  };
   const unsigned level_;
   DpComboPhy *const combo_;
   unsigned stage_ = 2;
@@ -128,11 +136,12 @@ class DpAuxEngine {
   uint64_t sessionGeneration_ = 0;
   bool edidLogged_ = false;
   uint32_t edidLoggedGeneration_ = 0;
+  uint8_t edidChecksum_ = 0;
   DpVideoStateObs videoObs_{};
 
   const DpMmioOps &io() const { return combo_->ops_.mmio; }
   bool connected() const { return ticket_ ? ticket_->current() : activeTicket_.current(); }
-  bool linkHealthy(DpIrqObs *obs);
+  void serviceLinkIrq(LinkIrqService &out);
   void observeEdid(DpDiscovery &result, DpLink link, bool trained);
   void emitIrq(const DpObsContext &ctx, const DpIrqObs &obs, const char *action);
   DpDiscoveryStatus discover(const PortEvent &event, DpDiscovery &result);
