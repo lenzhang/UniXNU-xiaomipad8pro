@@ -44,7 +44,7 @@ is named `<full-label>.plist` in the specified directory.
 | piano-coreimage-compat | M | B piano-coreimage-compat --apply | Aqua Load, off | Obsolete legacy CIKL policy. `7829a9817` disabled it when the modern CIKL path became usable. Keep the executable for restore. |
 | piano-coreimage-restore | M | B piano-coreimage-compat --remove | Aqua Load | Keep for older per-user receipts and environment. An installation-wide capture cannot prove every account has migrated. |
 | piano-camera-default | M | B piano-camera-default --apply | Aqua Load | Keep front-camera preference provisioning. Separate from the camera extension and its seal. |
-| piano-passd-policy | M | L piano-passd-policy --apply | Aqua Load | Keep Aqua cleanup plus installer apply/check/revert for the existing passd policy. |
+| piano-passd-policy | M | L piano-passd-policy --apply | Aqua Load | Keep Aqua cleanup and its independent bootout during `--remove`, before restoring the Apple policy. |
 | piano-boot-quiet | D | L piano-boot-quiet.sh --boot | Load | Keep pre-login policy and installer restore behavior. `userland-check.txt` confirms 31 checks and no drift. |
 | pianousb-shell | D | L pianousb-shell /dev/pianousb /bin/zsh | Load + Retry 5 | Independent early maintenance transport for install and recovery. Keep its STDERR path and restart boundary. |
 | piano-lw-quiet | D | L piano-lw-quiet | Load + Always, Background, 5 s stop limit | Keep the login-window audiomxd workaround. The source still enables it for the installed beta. The capture does not establish that its cause is fixed. Retain launchd's process classification and independent cleanup. |
@@ -59,7 +59,7 @@ is named `<full-label>.plist` in the specified directory.
 | piano-swap-vm | D | L piano-swap-vm | Load + Once | Keep VM volume mount/prefix and installer check/rollback. |
 | piano-rotated | M | L piano-rotated | Aqua Load + Retry 10 | Keep orientation handling in Aqua. |
 | piano-rotated-loginwindow | A | L piano-rotated | LW Load + Retry 10 | Keep orientation before login. |
-| piano-camera-grab | D | B piano-camera-grab --boot | Load, console output | Obsolete automatic probe from level-5 bring-up `a72fe1a39`. Step 87 verifies the CMIO camera through the installed camera runtime and Photo Booth. Keep the diagnostic CLI and its flags. |
+| piano-camera-grab | D | B piano-camera-grab --boot | Load, console output | Obsolete automatic probe from level-5 bring-up `a72fe1a39`. The signed CMIO package introduced by `7bca5b053` supplies standard capture and qualification. Step 87 verifies that path through the installed camera runtime and Photo Booth. Keep the diagnostic CLI and its flags. |
 | piano-pmset-defaults | D | L piano-pmset-defaults | Load + Once | Keep applying existing sleep defaults. |
 | piano-keepawake | D | L piano-keepawake --run | Load + Retry 10 | Keep the user-configured maintenance assertion and existing legacy caffeinate cleanup. |
 | piano-power-settings | D | L piano-power-settings --run | Load + Always 10, MachServices | Keep native Mach service ownership at launchd for settings and boot-flag clients. |
@@ -123,6 +123,24 @@ Bluetooth runtime are outside this change.
 Reuse the install receipt and live rollback stage to retire exact old job
 paths and restore their definitions. Preserve helper dependencies and
 installer policy checks. Keep the maintenance transport, the native Mach
-service, Bluetooth, the on-demand Wi-Fi endpoint and the jobs with their own
+service, Bluetooth, the on-demand Wi-Fi endpoint, the independently reversible passd agent and the jobs with their own
 launchd process classifications as explicit exceptions. Runtime preferences
 are a single root-managed list of task labels, empty by default.
+
+The full carried manifest has 11 definitions. PianoSupport replaces 29 definitions,
+two obsolete registrations are gone, and eight exceptions remain. The true
+LoginWindow supervisor runs pre-login rotation. The independently managed OSK
+still keeps its launchd Adaptive process policy in both sessions. The inherited
+seed bootstrap runs before userland is installed and lies outside these counts.
+
+Use `/Library/Preferences/com.unixnu.piano.startup-disabled` for supervisor
+debugging. Put one full old label on each line and restart its supervisor to
+read the file. A missing or empty file runs every task. Existing explicit
+installer steps still run at install/check time. A new boot or Aqua audit
+session consumes its one-shot triggers. An in-place payload update restarts
+only the changed task. The paired boot trust cache must be active when the
+new executables are launched.
+
+The Settings row count and stale Background Task Management registration
+cleanup require device confirmation. The kit and host rehearsal operate on
+the launchd definitions, without depending on a system-volume exemption.

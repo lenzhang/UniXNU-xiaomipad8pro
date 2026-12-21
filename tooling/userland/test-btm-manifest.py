@@ -23,6 +23,11 @@ RESTORE = 'com.unixnu.piano-coreimage-restore'
 # BTM1 analysis: the default-off apply agent and active restore agent share
 # one helper. This exception is for exactly these two labels and operations.
 CORE_IMAGE_PAIR = {(CORE_IMAGE, COMPAT, ('--apply',)), (CORE_IMAGE, RESTORE, ('--remove',))}
+SUPPORT_SCOPES = {
+    ('/usr/local/libexec/PianoSupport', 'com.unixnu.piano-system-support', ('system',)),
+    ('/usr/local/libexec/PianoSupport', 'com.unixnu.piano-session-support', ('aqua',)),
+    ('/usr/local/libexec/PianoSupport', 'com.unixnu.piano-loginwindow-support', ('loginwindow',)),
+}
 
 
 def checked_job(path, job):
@@ -76,7 +81,8 @@ def check_duplicates(jobs):
         if len(paths) > 1:
             raise ValueError(f'duplicate Label {label}: {", ".join(map(str, paths))}')
     for name, attributions in helpers.items():
-        if len(attributions) > 1 and set(attributions) != CORE_IMAGE_PAIR:
+        if (len(attributions) > 1 and set(attributions) != CORE_IMAGE_PAIR
+                and not set(attributions) <= SUPPORT_SCOPES):
             raise ValueError(f'duplicate helper attribution for {name}: {attributions}')
 
 

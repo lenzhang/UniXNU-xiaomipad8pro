@@ -308,6 +308,27 @@ mkdir -p "$TABLET/loaded/gui/501"; touch "$TABLET/loaded/gui/501/{AGENT}"
         with self.assertRaisesRegex(ValueError, "Unverified gui/0 job"):
             qualify_jobs(manifest, AquaSession("", None, missing))
 
+    def test_support_stage_qualifies_loginwindow_and_the_registration_queue(self):
+        loginwindow = "com.unixnu.piano-loginwindow-support"
+        aqua = "com.unixnu.piano-session-support"
+        system = "com.unixnu.piano-system-support"
+        embedded = "com.unixnu.piano-osk-watch"
+        rows = (
+            ("agent", loginwindow, f"/Library/LaunchAgents/{loginwindow}.plist"),
+            ("agent", aqua, f"/Library/LaunchAgents/{aqua}.plist"),
+            ("daemon", system, f"/Library/LaunchDaemons/{system}.plist"),
+            ("file", "-", "/usr/local/libexec/piano-first-login"),
+            ("file", "-", f"/Applications/PianoMonitor.app/Contents/Library/LaunchAgents/{embedded}.plist"),
+        )
+        manifest = "".join(f"unit\t{kind}\t1\t0644\troot\twheel\t{'a' * 64}\tfiles/unit/{i}\t{dest}\t{label}\n"
+                           for i, (kind, label, dest) in enumerate(rows))
+        stable = f"piano-userland: {loginwindow}: loaded in gui/0\npiano-userland: {system}: loaded in system\n"
+        pending = f"piano-userland: {aqua}: an agent; nobody is logged in: the next login window or login loads it\n"
+        self.assertEqual(qualify_jobs(manifest, AquaSession("", None, stable + pending)),
+                         [f"gui/UID/{aqua}", f"gui/UID/{embedded}"])
+        logged_in = stable + f"piano-userland: {aqua}: loaded in gui/501\n"
+        self.assertIsNone(qualify_jobs(manifest, AquaSession("", "gui/501", logged_in)))
+
     def test_shared_label_still_needs_evidence_for_its_system_job(self):
         manifest = (self.stage / "manifest.tsv").read_text().replace(DAEMON, AGENT)
         agent = f"piano-userland: {AGENT}: PENDING no console user session; plist loads at next login\n"

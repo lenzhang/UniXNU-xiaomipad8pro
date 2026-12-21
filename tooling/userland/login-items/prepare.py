@@ -37,6 +37,32 @@ def prepare(source, output, trust):
     by_dest = {row[8]: (row, files[row[7]]) for row in rows}
     all_files = [f for unit in plan['units'] for f in unit['files']]
     monitor_files = [f for f in all_files if f['unit'] == 'piano-monitor-app' or stage.BUNDLED_AGENT.fullmatch(f['dest'])]
+    expected = {f['dest'] for f in monitor_files}
+    # The historical login-item migration can reuse a sealed predecessor
+    # which already includes agents absent from the current Monitor layout.
+    # Verify all of its sealed members together before carrying them.
+    older_agents = [
+        dict(unit=row[0], dest=dest, name=Path(dest).name, kind='file',
+             mode=row[3], owner=f'{row[4]}:{row[5]}', build='carry', trust=False)
+        for dest, (row, _) in by_dest.items()
+        if stage.BUNDLED_AGENT.fullmatch(dest) and dest not in expected
+    ]
+    sealed = released_monitor(monitor_files + older_agents, by_dest)
+    if sealed:
+        monitor_files.extend(older_agents)
+        all_files.extend(older_agents)
+    consolidated = '/usr/local/libexec/piano-startup-retired.tsv' in by_dest
+    if not consolidated:
+        worker = next(u for u in plan['units'] if u['name'] == 'piano-first-login')
+        all_files.append(stage.first_login_definition(worker))
+        legacy_rotation = 'com.unixnu.piano-rotated-loginwindow.plist'
+        problems = []
+        all_files.append(stage.check_file({
+            'source': 'package/PianoAuto/daemon/' + legacy_rotation,
+            'dest': '/Library/LaunchAgents/' + legacy_rotation, 'build': 'copy', 'mode': '0644',
+        }, next(u for u in plan['units'] if u['name'] == 'piano-rotated'), problems))
+        if problems:
+            raise SystemExit('\n'.join(problems))
     loose = {f['dest']: '/Library/LaunchAgents/' + f['name'] for f in monitor_files if stage.BUNDLED_AGENT.fullmatch(f['dest'])}
     loose[stage.MONITOR] = '/Library/LaunchAgents/com.unixnu.piano-monitor.plist'
     companions = stage.DESKTOP_UNITS - {'piano-first-login', 'piano-monitor-app'} | {'piano-power-settings'}
@@ -44,11 +70,11 @@ def prepare(source, output, trust):
     legacy = set(loose.values())
     if not (legacy <= by_dest.keys() or all(f['dest'] in by_dest for f in monitor_files)):
         raise SystemExit('expected the legacy Piano login layer or a complete Piano Monitor app')
-    sealed = released_monitor(monitor_files, by_dest)
 
     # Typed rows carry the profile. A generic pad-install app row says only
     # that the file is present, including the default-off Core Image agent.
     flags = {unit['name']: unit['on'] for unit in plan['units']}
+    embedded_on = {}
     for f in monitor_files:
         dest = f['dest']
         if dest not in loose:
@@ -56,16 +82,18 @@ def prepare(source, output, trust):
         current = by_dest.get(dest)
         old = by_dest.get(loose[dest])
         if current and current[0][0] != 'pad-install':
-            flags[f['unit']] = current[0][2] == '1'
+            embedded_on[dest] = current[0][2] == '1'
         elif old:
-            flags[f['unit']] = old[0][2] == '1' and not plistlib.loads(old[1]).get('Disabled', False)
+            embedded_on[dest] = old[0][2] == '1' and not plistlib.loads(old[1]).get('Disabled', False)
+        elif current:
+            embedded_on[dest] = current[0][2] == '1' and Path(dest).stem != 'com.unixnu.piano-coreimage-compat'
     selected = {}
     for f in all_files:
         dest, unit = f['dest'], f['unit']
         if f not in monitor_files and unit not in rebuild and unit != 'piano-first-login' and not dest.endswith('-loginwindow.plist'):
             continue
         data = sealed[dest] if dest in sealed else stage.build_file(f, output.parent / 'build').read_bytes()
-        info = dict(f, on=flags[unit])
+        info = dict(f, on=embedded_on.get(dest, flags.get(unit, True)))
         if f['kind'] in ('agent', 'daemon'):
             job = plistlib.loads(data)
             info['label'] = job['Label']

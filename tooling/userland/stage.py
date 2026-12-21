@@ -154,10 +154,22 @@ CAMERA_BUNDLE_FILE = re.compile(
 BUNDLED_AGENT = re.compile(re.escape(AGENT_DIR) + r'com\.unixnu\.piano-[a-z0-9-]+\.plist')
 STARTUP_UNIT = 'piano-system-support'
 STARTUP_SUPERSEDED_UNITS = {'piano-coreimage-restore', 'piano-slim-session'}
+STARTUP_CATALOG = 'tooling/userland/startup-jobs/retired.tsv'
 
 
 def has_login_item(files):
     return any(BUNDLED_AGENT.fullmatch(f['dest']) or f['dest'] == MONITOR for f in files)
+
+
+def retired_startup_paths(catalog):
+    for line in catalog.splitlines():
+        if not line or line.startswith('#'):
+            continue
+        scope, label = line.split('\t')
+        filename = label + '.plist'
+        if scope == 'aqua':
+            yield AGENT_DIR + filename
+        yield ('/Library/LaunchDaemons/' if scope == 'system' else '/Library/LaunchAgents/') + filename
 
 
 SYSTEM_PROGRAMS = ('/bin/', '/usr/bin/', '/sbin/', '/usr/sbin/', '/usr/libexec/')
@@ -396,6 +408,17 @@ def check_file(f, unit, problems):
             'sources': sources, 'arch': f.get('arch', 'arm64'), 'min_os': f.get('min_os', '14.0'), 'cflags': list(f.get('cflags', [])),
             'frameworks': list(f.get('frameworks', [])), 'command': list(f.get('command', [])), 'output': f.get('output'),
             'inputs': list(f.get('inputs', [])), 'trust': f.get('trust', True)}
+
+
+def first_login_definition(unit):
+    """Standalone worker for stages that do not contain Piano System Support."""
+    problems = []
+    job = 'com.unixnu.piano-first-login.plist'
+    f = check_file({'source': 'tooling/userland/login-items/' + job, 'build': 'copy',
+                    'dest': '/Library/LaunchDaemons/' + job, 'mode': '0644'}, unit, problems)
+    if problems:
+        raise SystemExit('\n'.join(problems))
+    return f
 
 
 BUNDLE_KINDS = {
@@ -801,6 +824,8 @@ def carry_units(a, plan, built):
         elif name in names:
             problems.append(f'--drop {name}: the plan has it (use --exclude {name} to leave it out)')
     superseded = STARTUP_SUPERSEDED_UNITS if STARTUP_UNIT in names else set()
+    retired_jobs = set(retired_startup_paths((D / STARTUP_CATALOG).read_text())) if STARTUP_UNIT in names else set()
+    report['retired_startup_jobs'] = sorted({r[8] for r in rows} & retired_jobs)
     report['dropped'].extend(sorted(superseded.intersection(installed) - set(a.drop)))
     pruned = [n for n in installed if n not in names and n not in report['carried'] and n not in report['dropped']]
     if pruned:
@@ -831,6 +856,8 @@ def carry_units(a, plan, built):
             problems.append(f'--carry-dest {d}: no installed row has this destination')
     out = []
     for unit, kind, on, mode, user, group, digest, staged, dest, label in rows:
+        if dest in retired_jobs:
+            continue
         loose = (keep_loose and kind == 'agent' and staged == 'files/pad-install' + dest and dest.startswith('/Library/LaunchAgents/')
                  and dest.rpartition('/')[2] in bundled)
         if unit not in report['carried'] and dest.casefold() not in extra and not loose:
@@ -2234,14 +2261,7 @@ def main():
         # registration worker on the original launchd queue.
         worker = next((u for u in plan['units'] if u['name'] == 'piano-first-login'), None)
         if worker and not any(f['kind'] == 'daemon' for f in worker['files']):
-            problems = []
-            job = 'com.unixnu.piano-first-login.plist'
-            worker['files'].append(check_file({
-                'source': 'tooling/userland/login-items/' + job,
-                'dest': '/Library/LaunchDaemons/' + job, 'build': 'copy', 'mode': '0644',
-            }, worker, problems))
-            if problems:
-                raise SystemExit('\n'.join(problems))
+            worker['files'].append(first_login_definition(worker))
     if plan['desktop']:
         selected = {u['name']: u for u in plan['units'] if not u['planned'] and u['name'] not in a.exclude}
         missing = DESKTOP_UNITS - selected.keys()

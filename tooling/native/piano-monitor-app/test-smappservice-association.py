@@ -12,10 +12,10 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 
 
-def associated_plists(directory, bundle_id):
+def associated_plists(directory, bundle_id, expected):
     agents = sorted(directory.glob('*.plist'))
-    if len(agents) != 9:
-        raise AssertionError(f'{directory}: expected 9 agent plists, found {len(agents)}')
+    if {path.name for path in agents} != expected:
+        raise AssertionError(f'{directory}: expected {sorted(expected)}, found {[path.name for path in agents]}')
     for agent in agents:
         with agent.open('rb') as stream:
             job = plistlib.load(stream)
@@ -46,7 +46,6 @@ def main():
     with tempfile.TemporaryDirectory(prefix='monitor-association-') as tmp:
         tmp = Path(tmp)
         cases = [
-            ('source agents', lambda: associated_plists(HERE / 'LaunchAgents', bundle_id)),
             ('built agents', lambda: build_and_check(tmp / 'build', bundle_id)),
             ('stale per-user app retirement', lambda: installer_check(tmp / 'installer')),
         ]
@@ -61,7 +60,7 @@ def main():
                 print(f'PASS {name}')
     if failures:
         raise SystemExit(f'FAIL: {len(failures)} SMAppService association guard case(s): {", ".join(failures)}')
-    print('PASS: all 9 source/built agents are associated; stale per-user app retirement has a dated revert receipt')
+    print('PASS: the bundled OSK and passd agents are associated; stale per-user app retirement has a dated revert receipt')
 
 
 def build_and_check(out, bundle_id):
@@ -69,7 +68,8 @@ def build_and_check(out, bundle_id):
                             capture_output=True, text=True, timeout=180)
     if result.returncode:
         raise AssertionError('build-app.sh failed:\n' + result.stdout + result.stderr)
-    associated_plists(out / 'PianoMonitor.app/Contents/Library/LaunchAgents', bundle_id)
+    associated_plists(out / 'PianoMonitor.app/Contents/Library/LaunchAgents', bundle_id,
+                      {'com.unixnu.piano-osk-watch.plist', 'com.unixnu.piano-passd-policy.plist'})
 
 
 if __name__ == '__main__':

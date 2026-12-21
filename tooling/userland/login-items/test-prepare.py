@@ -3,6 +3,7 @@
 """Exercise preparation of a mixed legacy and bundled release on the host."""
 import plistlib
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -26,6 +27,12 @@ class PrepareOverlay(unittest.TestCase):
                                 on=True, sha256=stage.sha(data)), data))
 
         app = tmp / 'PianoMonitor.app'
+        archived_agents = app / 'Contents/Library/LaunchAgents'
+        for old_agent in (monitor / 'LaunchAgents').glob('*.plist'):
+            shutil.copyfile(old_agent, archived_agents / old_agent.name)
+        subprocess.run(['codesign', '--force', '--sign', '-', '-r-', app],
+                       input='designated => identifier "com.unixnu.piano-monitor"\n',
+                       text=True, check=True, capture_output=True)
         for path in sorted(app.rglob('*')):
             if path.is_file():
                 add('/Applications/' + path.relative_to(tmp).as_posix(), path.read_bytes(),

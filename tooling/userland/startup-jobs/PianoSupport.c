@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include <bsm/audit.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -42,6 +43,7 @@ struct Child {
     uint64_t tick;
     bool pending;
     bool queued;
+    bool available;
     struct stat executable;
 };
 
@@ -233,12 +235,27 @@ static void read_disabled(bool disabled[COUNT(tasks)])
     fclose(file);
 }
 
-// LaunchOnlyOnce is boot-scoped even if the supervisor itself is restarted.
-static int boot_directory(char *boot, size_t size)
+// A one-shot remains consumed for its boot or Aqua audit session when the
+// supervisor restarts. An explicit install refresh may run a changed payload.
+static int session_directory(enum Scope scope, char *identity, size_t capacity)
 {
-    if (sysctlbyname("kern.bootsessionuuid", boot, &size, NULL, 0) < 0)
+    size_t size = capacity;
+    if (sysctlbyname("kern.bootsessionuuid", identity, &size, NULL, 0) < 0)
         return -1;
-    const char *directory = "/private/var/run/piano-startup";
+    char directory[PATH_MAX] = "/private/var/run/piano-startup";
+    if (scope == AQUA) {
+        struct auditinfo_addr audit;
+        if (getaudit_addr(&audit, sizeof(audit)) < 0)
+            return -1;
+        size_t length = strlen(identity);
+        int count = snprintf(identity + length, capacity - length, ":%d", audit.ai_asid);
+        size_t base = confstr(_CS_DARWIN_USER_TEMP_DIR, directory, sizeof(directory));
+        if (!base || base > sizeof(directory) || count < 0 || (size_t)count >= capacity - length ||
+            strlcat(directory, "/piano-startup", sizeof(directory)) >= sizeof(directory)) {
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+    }
     if (mkdir(directory, 0700) < 0 && errno != EEXIST)
         return -1;
     int fd = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
@@ -253,27 +270,37 @@ static int boot_directory(char *boot, size_t size)
     return fd;
 }
 
-static bool done_this_boot(int directory, const char *boot, const struct Task *task)
+static void launch_key(char key[128], const char *session, const struct Child *child)
+{
+    const struct stat *exe = &child->executable;
+    snprintf(key, 128, "%s:%llu:%lld:%ld", session, (unsigned long long)exe->st_ino,
+             (long long)exe->st_mtimespec.tv_sec, exe->st_mtimespec.tv_nsec);
+}
+
+static bool already_started(int directory, const char *session, const struct Task *task, const struct Child *child)
 {
     if (directory < 0)
         return false;
     int fd = openat(directory, task->label, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0)
         return false;
-    char buffer[64];
+    char key[128], buffer[128];
+    launch_key(key, session, child);
     ssize_t size = read(fd, buffer, sizeof(buffer));
     close(fd);
-    return size == (ssize_t)strlen(boot) && !memcmp(buffer, boot, (size_t)size);
+    return size == (ssize_t)strlen(key) && !memcmp(buffer, key, (size_t)size);
 }
 
-static void mark_done(int directory, const char *boot, const struct Task *task)
+static void mark_started(int directory, const char *session, const struct Task *task, const struct Child *child)
 {
     if (directory < 0)
         return;
     int fd = openat(directory, task->label, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
-    ssize_t size = fd < 0 ? -1 : write(fd, boot, strlen(boot));
-    if (size != (ssize_t)strlen(boot))
-        task_log(task, LOG_WARNING, "could not record boot launch, errno", errno);
+    char key[128];
+    launch_key(key, session, child);
+    ssize_t size = fd < 0 ? -1 : write(fd, key, strlen(key));
+    if (size != (ssize_t)strlen(key))
+        task_log(task, LOG_WARNING, "could not record session launch, errno", errno);
     if (fd >= 0)
         close(fd);
 }
@@ -296,12 +323,23 @@ static void refresh(const struct Task *task, struct Child *child, bool initializ
 {
     const char *program = task->payload ? task->payload : task->argv[0];
     struct stat latest = {0};
-    if (stat(program, &latest) < 0)
+    if (stat(program, &latest) < 0) {
+        // Reduced kit profiles omit their helpers. If a live layer removes
+        // one, stop it and leave the other helpers running.
+        if (errno == ENOENT || errno == ENOTDIR) {
+            child->available = false;
+            if (child->pid)
+                kill(child->pid, SIGTERM);
+        } else if (initialize) {
+            child->available = true;
+        }
         return;
+    }
     const struct stat *previous = &child->executable;
-    bool changed = latest.st_dev != previous->st_dev || latest.st_ino != previous->st_ino ||
+    bool changed = !child->available || latest.st_dev != previous->st_dev || latest.st_ino != previous->st_ino ||
         latest.st_mtimespec.tv_sec != previous->st_mtimespec.tv_sec ||
         latest.st_mtimespec.tv_nsec != previous->st_mtimespec.tv_nsec;
+    child->available = true;
     child->executable = latest;
     if (!initialize && changed) {
         // The installer used to kick only the job whose file changed. A new
@@ -311,6 +349,11 @@ static void refresh(const struct Task *task, struct Child *child, bool initializ
         child->pending = (task->flags & AT_LOAD) != 0;
         child->eligible = 0;
     }
+}
+
+static bool run_once(const struct Task *task)
+{
+    return (task->flags & AT_LOAD) && !(task->flags & (ALWAYS | ON_FAILURE)) && !task->interval;
 }
 
 static int supervise(enum Scope scope)
@@ -337,10 +380,10 @@ static int supervise(enum Scope scope)
     bool disabled[COUNT(tasks)] = {false};
     struct Child children[COUNT(tasks)] = {0};
     struct Watch watches[COUNT(tasks)] = {0};
-    char boot[64] = "";
-    int directory = scope == SYSTEM ? boot_directory(boot, sizeof(boot)) : -1;
-    if (scope == SYSTEM && directory < 0)
-        syslog(LOG_WARNING, "cannot open boot task state: %m");
+    char session[64] = "";
+    int directory = scope == LOGINWINDOW ? -1 : session_directory(scope, session, sizeof(session));
+    if (scope != LOGINWINDOW && directory < 0)
+        syslog(LOG_WARNING, "cannot open session task state: %m");
     read_disabled(disabled);
     uint64_t now = uptime();
     for (size_t i = 0; i < COUNT(tasks); i++) {
@@ -354,7 +397,7 @@ static int supervise(enum Scope scope)
         enabled[i] = true;
         refresh(task, &children[i], true);
         children[i].pending = (task->flags & AT_LOAD) &&
-            (!(task->flags & ONLY_ONCE) || !done_this_boot(directory, boot, task));
+            (!run_once(task) || !already_started(directory, session, task, &children[i]));
         children[i].tick = now + task->interval * NS;
         watches[i].fd = -1;
         if (task->path) {
@@ -364,6 +407,7 @@ static int supervise(enum Scope scope)
         }
     }
 
+    bool stopping = false;
     uint64_t stop = UINT64_MAX;
     int result = 0;
     for (;;) {
@@ -376,35 +420,36 @@ static int supervise(enum Scope scope)
             const struct Task *task = &tasks[i];
             struct Child *child = &children[i];
             // Resolve interval ticks against the child's pre-reap state.
-            uint64_t due = stop == UINT64_MAX ? next_start(task, child, now) : UINT64_MAX;
-            reap(task, child, stop != UINT64_MAX);
+            bool dispatch = !stopping && child->available;
+            uint64_t due = dispatch ? next_start(task, child, now) : UINT64_MAX;
+            reap(task, child, stopping);
             if (child->queued && !child->pid && due <= now) {
                 child->queued = queue_nonempty(task->path);
                 due = next_start(task, child, now);
             }
-            if (stop == UINT64_MAX && due <= now && !child->pid) {
+            if (dispatch && due <= now && !child->pid) {
                 started(task, child, now);
                 int rc = spawn_task(task, &child->pid);
                 if (rc) {
                     task_log(task, LOG_ERR, "spawn error", rc);
                     finished(task, child, true);
                 } else {
-                    if (task->flags & ONLY_ONCE)
-                        mark_done(directory, boot, task);
+                    if (run_once(task))
+                        mark_started(directory, session, task, child);
                     task_log(task, LOG_INFO, "started pid", child->pid);
                 }
             }
-            if (stop == UINT64_MAX) {
+            if (dispatch) {
                 due = next_start(task, child, now);
                 if (due < next)
                     next = due;
-            } else if (child->pid) {
+            } else if (stopping && child->pid) {
                 active = true;
                 if (now >= stop)
                     kill(child->pid, SIGKILL);
             }
         }
-        if (stop != UINT64_MAX && (!active || now >= stop))
+        if (stopping && (!active || now >= stop))
             return result;
         struct timespec timeout;
         if (next != UINT64_MAX) {
@@ -417,21 +462,25 @@ static int supervise(enum Scope scope)
             continue;
         if (count < 0 || (count && (event.flags & EV_ERROR))) {
             result = count < 0 ? errno : (int)event.data;
-        } else if (count && stop == UINT64_MAX && event.filter == EVFILT_VNODE) {
+        } else if (count && !stopping && event.filter == EVFILT_VNODE) {
             struct Watch *watch = event.udata;
             size_t i = (size_t)(watch - watches);
             if ((uintptr_t)watch->fd == event.ident &&
                 path_event(queue, &tasks[i], &children[i], watch) < 0)
                 result = errno;
-        } else if (count && stop == UINT64_MAX && event.filter == EVFILT_SIGNAL && event.ident == SIGUSR1) {
+        } else if (count && !stopping && event.filter == EVFILT_SIGNAL && event.ident == SIGUSR1) {
             for (size_t i = 0; i < COUNT(tasks); i++) {
                 if (enabled[i])
                     refresh(&tasks[i], &children[i], false);
             }
         }
-        if (stop == UINT64_MAX && (result || (count > 0 && event.filter == EVFILT_SIGNAL &&
-                                           (event.ident == SIGINT || event.ident == SIGTERM)))) {
-            stop = uptime() + 5 * NS;
+        if (!stopping && (result || (count > 0 && event.filter == EVFILT_SIGNAL &&
+                                    (event.ident == SIGINT || event.ident == SIGTERM)))) {
+            stopping = true;
+            // In normal shutdown launchd applies the same default stop
+            // deadline to the inherited group as on the original jobs.
+            if (result)
+                stop = uptime() + 5 * NS;
             for (size_t i = 0; i < COUNT(tasks); i++) {
                 if (children[i].pid)
                     kill(children[i].pid, SIGTERM);

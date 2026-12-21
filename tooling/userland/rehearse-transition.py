@@ -57,7 +57,7 @@ def root_problems(rig, stage):
 
 
 def launchd_calls(rig):
-    return [c for c in rig.calls if c.split()[0] in ('bootout', 'bootstrap', 'kickstart')]
+    return [c for c in rig.calls if c.split()[0] in ('bootout', 'bootstrap', 'kickstart', 'kill')]
 
 
 def rehearse(old, new, work, installer=None):

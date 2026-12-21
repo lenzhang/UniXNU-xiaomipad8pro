@@ -738,9 +738,7 @@ def qualify_jobs(manifest, session):
                 elif row[8] == MONITOR_BUNDLE + "MacOS/PianoMonitor":
                     bundled.append("PianoMonitor (login item)")
     passd_job = "com.unixnu.piano-passd-policy"
-    check_policy = ("agent", "1") in jobs.get(passd_job, ()) or passd_job in bundled or (
-        ("agent", "1") in jobs.get("com.unixnu.piano-session-support", ()) and
-        any(row[8] == "/usr/local/libexec/piano-passd-policy" and row[2] == "1" for _, row in rows.values()))
+    check_policy = ("agent", "1") in jobs.get(passd_job, ()) or passd_job in bundled
     pending = []
     for line in session.output.splitlines():
         match = re.fullmatch(r"piano-userland: (\S+): (.*)", line)

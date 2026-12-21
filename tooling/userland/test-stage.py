@@ -130,15 +130,12 @@ def manifest_tests(tmp):
     tree = stage.staging_tree(scoped, stage.build_all(scoped, tmp))
     staged = 'files/piano-spotlight-scope/'
     helper = 'piano-spotlight-scope'
-    job = 'com.unixnu.piano-spotlight-scope.plist'
     check(tree[staged + helper] == ((HERE / 'spotlight-scope/live-apply-item.sh').read_bytes(), 0o755)
           and scoped['units'][0]['on'], 'Spotlight scope: staging carries the live apply script byte for byte')
     editor = 'piano-spotlight-plist.pl'
     check(tree[staged + editor] == ((HERE / 'spotlight-scope' / editor).read_bytes(), 0o644),
           'Spotlight scope: the plist editor is staged beside the transaction script')
-    check(plistlib.loads(tree[staged + job][0])['ProgramArguments'] ==
-          ['/usr/local/libexec/' + helper, '--first-boot'] and tree[staged + job][1] == 0o644,
-          'Spotlight scope: the installed job invokes the one-time entry point')
+    check(len(scoped['units'][0]['files']) == 2, 'Spotlight scope is launched by the system supervisor')
     osk = names['piano-osk']
     setup = '/usr/local/libexec/piano-osk-setup'
     watcher = '/Library/LaunchAgents/com.unixnu.piano-osk-watch-loginwindow.plist'
@@ -149,14 +146,14 @@ def manifest_tests(tmp):
           ofiles['/usr/local/libexec/piano-osk-pinyin']['frameworks'] == ['Carbon'],
           'OSK stages the ordered session setup and Simplified Pinyin helper')
     loose = {f['dest'] for u in plan['units'] for f in u['files'] if f['kind'] == 'agent'}
-    check(loose == {watcher, '/Library/LaunchAgents/com.unixnu.piano-rotated-loginwindow.plist'},
-          'only the pre-login keyboard and rotation plists remain loose')
+    check(loose == {watcher, '/Library/LaunchAgents/com.unixnu.piano-loginwindow-support.plist',
+                    '/Library/LaunchAgents/com.unixnu.piano-session-support.plist'},
+          'the pre-login keyboard and the two session supervisors have loose plists')
     first = names['piano-osk-first-boot']
     scoped = dict(plan, units=[first])
     tree = stage.staging_tree(scoped, stage.build_all(scoped, tmp))
-    first_job = tree['files/piano-osk-first-boot/com.unixnu.piano-osk-first-boot.plist'][0]
-    check(first['on'] and plistlib.loads(first_job)['ProgramArguments'] ==
-          ['/usr/local/libexec/piano-osk-first-boot'], 'OSK stages the root login-window feature job')
+    check(first['on'] and tree['files/piano-osk-first-boot/piano-osk-first-boot'][1] == 0o755,
+          'OSK stages the root login-window feature helper')
     rig = Rig(tmp / 'osk-loginwindow', '/bin/sh')
     rig.files([('piano-osk', True, [(watcher, '0644', plistlib.dumps(wjob))])])
     rig.root('/dev/console').unlink()
@@ -165,31 +162,29 @@ def manifest_tests(tmp):
     check(code == 0 and 'gui/0/com.unixnu.piano-osk-watch-loginwindow' in rig.loaded(),
           'first install bootstraps the watcher into an already running login window')
     wall = {f['dest']: f for f in names['piano-still-wallpaper']['files']}
-    check(sorted(wall) == ['/Library/LaunchDaemons/com.unixnu.piano-still-wallpaper.plist', '/usr/local/libexec/piano-still-wallpaper',
+    check(sorted(wall) == ['/usr/local/libexec/piano-still-wallpaper',
                            '/usr/local/share/piano/wallpaper/Index.plist', '/usr/local/share/piano/wallpaper/Metadata.plist',
                            '/usr/local/share/piano/wallpaper/still.png'] and
           all(not f['trust'] and f['mode'] == '0644' for d, f in wall.items() if d.startswith('/usr/local/share/')),
-          'piano-still-wallpaper: the script, its job and its three data files (0644, no CDHash)')
+          'piano-still-wallpaper: the script and its three data files (0644, no CDHash)')
     idle = names['piano-aerial-idle-still']
     helper = '/usr/local/libexec/piano-aerial-idle-still'
-    agent = stage.AGENT_DIR + 'com.unixnu.piano-aerial-idle-still.plist'
     files = {f['dest']: f for f in idle['files']}
-    job = plistlib.loads((D / files[agent]['sources'][0]).read_bytes())
-    check(idle['on'] and set(files) == {helper, agent} and files[helper]['mode'] == '0755' and files[agent]['mode'] == '0644'
-          and job['RunAtLoad'] and job['LimitLoadToSessionType'] == 'Aqua'
-          and job['ProgramArguments'] == ['PianoMonitor', '--run-agent', helper, 'first-login'], 'idle still: per-user first-login default')
+    check(idle['on'] and set(files) == {helper} and files[helper]['mode'] == '0755',
+          'idle still: the Aqua supervisor has an executable helper')
     check(names['piano-wifi']['planned'] and {n for n, u in names.items() if u['planned']} == {'piano-wifi'},
           'piano-wifi is the planned unit (the settings app, the pane\'s fallback, is staged since combined13)')
-    # cikl1 (2026-11-22): the legacy CIKL policy is retired (off; its binary stays for piano-coreimage-restore's --remove)
-    check(all(u['on'] for u in plan['units'] if u['name'] != 'piano-coreimage-compat') and not names['piano-coreimage-compat']['on']
-          and names['piano-coreimage-restore']['on'], 'every unit is on in the installed profile but the retired piano-coreimage-compat')
+    check(all(u['on'] for u in plan['units']) and
+          {f['dest'] for f in names['piano-coreimage-compat']['files']} == {'/usr/local/bin/piano-coreimage-compat'},
+          'the retired Core Image apply job is absent and the restoration helper remains')
     dests = [f['dest'] for u in plan['units'] for f in u['files']]
     check(len(dests) == len(set(dests)) and all(d.rsplit('/', 1)[0] in stage.DIRS or stage.dest_kind(d) for d in dests),
           'destinations unique, in the allowed directories')
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         stage.show_plan(plan)
-    check('/Library/LaunchAgents/com.unixnu.piano-rotated-loginwindow.plist  root:wheel 0644  agent' in out.getvalue(), '--plan lists the agent')
+    check('/Library/LaunchAgents/com.unixnu.piano-loginwindow-support.plist  root:wheel 0644  agent' in out.getvalue(),
+          '--plan lists the login-window supervisor')
 
     src = write(tmp / 'm/tool.c', 'int main(void) { return 0; }\n')
     plist = write(tmp / 'm/com.test.a.plist', job_plist('com.test.a', ['/usr/local/libexec/tool']).decode())
@@ -394,6 +389,7 @@ case "$1" in
     echo "$2/$label" >> "$L/loaded" ;;
   bootout) grep -vxF "$2" "$L/loaded" > "$L/loaded.new"; mv "$L/loaded.new" "$L/loaded" ;;
   kickstart) grep -qxF "$3" "$L/loaded" ;;
+  kill) grep -qxF "$3" "$L/loaded" ;;
   *) exit 64 ;;
 esac
 '''
@@ -477,7 +473,6 @@ def charge_default_tests(tmp):
 
 def en0_wifi_service_tests(tmp):
     name = 'piano-en0-wifi-service'
-    label = f'com.unixnu.{name}'
     plan = stage.load_manifest(D / 'configs/userland.toml')
     unit = next(u for u in plan['units'] if u['name'] == name)
     scoped = dict(plan, units=[unit])
@@ -485,22 +480,12 @@ def en0_wifi_service_tests(tmp):
     rig = Rig(tmp / 'install', '/bin/sh')
     stage.sync_tree(rig.tmp / 'stage', stage.staging_tree(scoped, built))
     code, out = rig.run('--boot')
-    check(code == 0 and rig.loaded() == {f'system/{label}'}, 'en0: boot registers exactly the root job' + (out if code else ''))
-    exe = '/usr/local/libexec/' + name
-    job = plistlib.loads(rig.root(f'/Library/LaunchDaemons/{label}.plist').read_bytes())
-    log = f'/private/var/log/{name}.log'
-    # The job now normalises a non-root /private/var/piano in a /bin/sh -c wrapper before
-    # exec'ing the daemon (dadb234a8); the exec target is still the staged daemon itself.
-    args = job['ProgramArguments']
-    check(args[:2] == ['/bin/sh', '-c'] and len(args) == 3 and args[2].endswith(f'exec {exe}') and
-          job['UserName'] == 'root' and
-          job['RunAtLoad'] and not job.get('KeepAlive') and job['StandardOutPath'] == job['StandardErrorPath'] == log,
-          'en0: staged job runs once at load and both streams go to its persistent log')
-    check(len(built) == 2 and all(rig.root(f['dest']).read_bytes() == data and f['owner'] == 'root:wheel' and
+    check(code == 0 and rig.loaded() == set(), 'en0 is installed as a supervisor task' + (out if code else ''))
+    check(len(built) == 1 and all(rig.root(f['dest']).read_bytes() == data and f['owner'] == 'root:wheel' and
           rig.root(f['dest']).stat().st_mode & 0o777 == int(f['mode'], 8) for f, data in built),
-          'en0: installed executable and job match the staged bytes and modes')
+          'en0: installed executable matches the staged bytes and mode')
     code, out = rig.run('--check')
-    check(code == 0, 'en0: installer --check accepts both files' + (out if code else ''))
+    check(code == 0, 'en0: installer --check accepts the executable' + (out if code else ''))
 
 
 def bundle_seal_tests(tmp):
@@ -2113,6 +2098,7 @@ def live_tests(tmp):
                               '/usr/local/libexec/piano-login-readiness', '/usr/local/libexec/piano-wifi-controls',
                               '/usr/local/libexec/piano-mic-probe', '/usr/local/libexec/piano-keepawake',
                               '/usr/local/libexec/piano-power-settings',
+                              '/usr/local/libexec/PianoSupport',
                               '/usr/local/bin/piano-top', '/usr/local/libexec/piano-osk-watch', '/usr/local/libexec/piano-osk-pinyin',
                               '/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor',
                               '/Applications/PianoRemote.app/Contents/MacOS/PianoRemote',
@@ -2153,16 +2139,9 @@ def live_tests(tmp):
         shutil.rmtree(tmp / 'real/rig/stage')
         shutil.copytree(tmp / 'real/live/staging', tmp / 'real/rig/stage')
         code, out = rig.run()
-        want = {'system/com.unixnu.pianousb-shell', 'system/com.unixnu.piano-policy-agent', 'system/com.unixnu.piano-battery-saver',
-                'system/com.unixnu.piano-pmset-defaults',
-                'system/com.unixnu.piano-still-wallpaper', 'system/com.unixnu.piano-wifi-join', 'system/com.unixnu.piano-en0-wifi-service', 'system/com.unixnu.piano-camera-grab',
-                'system/com.unixnu.piano-wifi-supplicant', 'system/com.unixnu.piano-airportd-kick', 'system/com.unixnu.piano-usbnet-address', 'system/com.unixnu.piano-data-concurrent',
-                'system/com.unixnu.piano-first-login',
-                'system/com.unixnu.piano-brightness-sync', 'system/com.unixnu.piano-keyboard-type', 'system/com.unixnu.piano-osk-first-boot',
-                'system/com.unixnu.piano-lw-quiet', 'system/com.unixnu.piano-wifi-controls', 'system/com.unixnu.piano-boot-quiet',
-                'system/com.unixnu.piano-keepawake', 'system/com.unixnu.piano-power-settings',
-                'system/com.unixnu.piano-spotlight-index', 'system/com.unixnu.piano-spotlight-scope', 'system/com.unixnu.piano-desktop-ux',
-                'system/com.unixnu.piano-swap-vm', 'system/com.unixnu.piano-airplay-420', 'system/com.unixnu.piano-iconcache-sync'}
+        want = {'system/com.unixnu.pianousb-shell', 'system/com.unixnu.piano-wifi-join',
+                'system/com.unixnu.piano-lw-quiet', 'system/com.unixnu.piano-power-settings',
+                'system/com.unixnu.piano-system-support', f'gui/{rig.uid}/com.unixnu.piano-session-support'}
         check(code == 0 and rig.loaded() == want and rig.root('/usr/local/bin/piano-torch').is_file() and
               rig.root('/usr/local/bin/piano-ir').is_file() and
               rig.root('/Library/PreferencePanes/PianoTablet.prefPane/Contents/MacOS/PianoTablet').is_file() and

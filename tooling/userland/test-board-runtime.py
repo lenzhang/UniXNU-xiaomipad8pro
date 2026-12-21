@@ -14,8 +14,8 @@ import stage
 
 ROOT = Path(__file__).resolve().parents[2]
 PROFILE = 'macos-27.3-26C5035r'
-JOB = 'com.unixnu.piano-data-concurrent'
-UNIT = 'piano-data-concurrent'
+JOB = 'com.unixnu.piano-system-support'
+UNIT = 'piano-system-support'
 MANIFEST = ROOT / 'configs/userland.toml'
 
 
@@ -53,7 +53,7 @@ class BoardRuntime(unittest.TestCase):
     def test_changes_only_selected_job_and_its_inventory(self):
         manifest, environment = stage.load_board_runtime(ROOT / 'board.toml', PROFILE)
         with tempfile.TemporaryDirectory() as build:
-            plan = stage.load_manifest(manifest, off=[UNIT])
+            plan = stage.load_manifest(manifest)
             plan['units'] = [u for u in plan['units'] if u['name'] in (UNIT, 'piano-boot-quiet')]
             plain = stage.staging_tree(plan, stage.build_all(plan, Path(build)))
             stage.set_job_environment(plan, environment)
@@ -62,8 +62,8 @@ class BoardRuntime(unittest.TestCase):
         self.assertEqual(plain.keys(), opted.keys())
         self.assertEqual({key for key in plain if plain[key] != opted[key]}, {job_path, 'manifest.tsv', 'SHA256SUMS'})
         job = plistlib.loads(opted[job_path][0])
-        self.assertEqual(job['EnvironmentVariables'], {'PIANO_DATA_CONCURRENT_AT_BOOT': '1', 'PIANO_DC_WAIT': '180'})
-        self.assertTrue(job['Disabled'])
+        self.assertEqual(job['EnvironmentVariables'], {'PIANO_DC_WAIT': '180'})
+        self.assertNotIn('Disabled', job)
         self.assertEqual(opted[job_path][1], 0o644)
         digest = hashlib.sha256(opted[job_path][0]).hexdigest().encode()
         self.assertIn(digest, opted['manifest.tsv'][0])

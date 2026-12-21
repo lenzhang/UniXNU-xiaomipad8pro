@@ -20,7 +20,8 @@ bin=$app/Contents/MacOS
 jobs=$app/Contents/Library/LaunchAgents
 mkdir -p "$bin" "$jobs"
 rm -f "$jobs"/com.unixnu.piano-*.plist
-cp tooling/native/piano-monitor-app/LaunchAgents/com.unixnu.piano-osk-watch.plist "$jobs/"
+cp tooling/native/piano-monitor-app/LaunchAgents/com.unixnu.piano-osk-watch.plist \
+   tooling/native/piano-monitor-app/LaunchAgents/com.unixnu.piano-passd-policy.plist "$jobs/"
 if ! xcrun swiftc -O -target arm64-apple-macos14.0 \
   tooling/native/piano-monitor-app/PianoMonitorApp.swift tooling/native/piano-monitor-app/MonitorCore.swift \
   tooling/native/piano-monitor-app/LoginItems.swift -o "$bin/PianoMonitor"; then

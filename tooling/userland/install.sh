@@ -588,8 +588,7 @@ if [ -n "$startup_row" ]; then
   ' "$startup_source") || exit 1
 fi
 startup_system=$(awk -F '\t' -v label="$STARTUP_SYSTEM" '$2 == "daemon" && $10 == label {print 1}' "$S/manifest.tsv")
-startup_aqua=$(awk -F '\t' -v label="$STARTUP_AQUA" '$2 == "agent" && $10 == label {print 1}' "$S/manifest.tsv")
-passd_on=$(policy_unit_on piano-passd-policy "$PASSD" "$PASSD_AGENT" "$passd_kind" "${startup_aqua:-0}") ||
+passd_on=$(policy_unit_on piano-passd-policy "$PASSD" "$PASSD_AGENT" "$passd_kind" 0) ||
   { say 'passd policy: incomplete or invalid unit; hook refused'; exit 1; }
 boot_quiet_on=$(policy_unit_on piano-boot-quiet "$BOOT_QUIET" "$BOOT_QUIET_DAEMON" daemon "${startup_system:-0}") ||
   { say 'boot quiet: incomplete or invalid unit; hook refused'; exit 1; }
@@ -597,10 +596,10 @@ swap_vm_on=$(policy_unit_on piano-swap-vm "$SWAP_VM" "$SWAP_VM_DAEMON" daemon "$
   { say 'swap vm: incomplete or invalid unit; hook refused'; exit 1; }
 
 startup_stop() {
-  local scope="$1" name="$2" accounts domains domain detail
+  local scope="$1" name="$2" accounts domains="${3:-}" domain detail
   if [ "$scope" = system ]; then
     domains=system
-  else
+  elif [ -z "$domains" ]; then
     accounts=$(local_login_accounts) || return 1
     domains=$(retirement_gui_domains "$name" "$accounts")
   fi
@@ -613,19 +612,25 @@ startup_stop() {
 }
 
 startup_retire() {
-  local scope name path saved previous= bad=0
+  local scope name path saved accounts domains previous= bad=0
   [ -n "$startup_paths" ] || return 0
   if [ "$MODE" != --check ]; then
+    accounts=$(local_login_accounts) || return 1
+    domains=$(retirement_gui_domains '' "$accounts")
+    # Leave every definition in place until the old services are stopped.
+    while read -r scope name path; do
+      [ "$name" != "$previous" ] || continue
+      startup_stop "$scope" "$name" "$domains" || return 1
+      previous=$name
+    done <<EOF
+$startup_paths
+EOF
     safe_parents /private/var/db/piano-userland/startup-legacy/paths &&
       mkdir -p "$STARTUP_BACKUP" && chmod 0700 "$STARTUP_BACKUP" &&
       printf '%s\n' "$startup_paths" > "$STARTUP_BACKUP/paths.new" &&
       mv -fh "$STARTUP_BACKUP/paths.new" "$STARTUP_BACKUP/paths" || return 1
   fi
   while read -r scope name path; do
-    if [ "$MODE" != --check ] && [ "$name" != "$previous" ]; then
-      startup_stop "$scope" "$name" || return 1
-    fi
-    previous=$name
     [ -e "$R$path" ] || [ -L "$R$path" ] || continue
     if [ "$MODE" = --check ]; then
       say "$path: legacy startup definition still present"
@@ -659,10 +664,13 @@ EOF
 startup_restore_overlays() {
   local scope name path saved domain
   [ -z "$startup_paths" ] && [ -f "$STARTUP_BACKUP/paths" ] || return 0
-  awk -F '\t' '$10 == "com.unixnu.piano-first-login" {found=1} END {exit !found}' "$S/manifest.tsv" || return 0
+  awk -F '\t' 'FNR == NR {split($0, fields, " "); old[fields[3]]=1; next}
+    $9 in old {found=1} END {exit !found}' "$STARTUP_BACKUP/paths" "$S/manifest.tsv" || return 0
   while read -r scope name path; do
     saved=$STARTUP_BACKUP$path
     [ -e "$saved" ] || [ -L "$saved" ] || continue
+    # Only the rollback archive can supply members of the sealed app.
+    case "$path" in "$LOGIN_JOB_DIR/"*) continue ;; esac
     if awk -F '\t' -v p="$path" -v m="$LOGIN_JOB_DIR/$name.plist" -v l="$name" '
       $9 == p || $9 == m || $10 == l {found=1} END {exit !found}' "$S/manifest.tsv"; then
       continue
@@ -676,7 +684,6 @@ startup_restore_overlays() {
     fi
     case "$scope:$path" in
       system:*) domain=system ;;
-      *:"$LOGIN_JOB_DIR/"*) domain= ;;
       *) domain=$(domain_of agent "$name") ;;
     esac
     if [ -n "$domain" ] && ! disabled "$domain" "$name"; then
@@ -843,8 +850,13 @@ if [ "$MODE" != --check ] && ours "$FIRST_LOGIN" && ! cut -f9 "$S/manifest.tsv" 
 fi
 
 # 1. Files.
+for startup_phase in payload supervisors; do
 while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
   case "$unit" in ''|'#'*) continue ;; esac
+  case "$label" in
+    "$STARTUP_SYSTEM"|"$STARTUP_AQUA"|"$STARTUP_LOGINWINDOW") [ "$startup_phase" = supervisors ] || continue ;;
+    *) [ "$startup_phase" = payload ] || continue ;;
+  esac
   src=$S/$staged
   dst=$R$dest
   safe_parents "$dest" || { say "$dest: symbolic link in destination directory"; FAILED=1; continue; }
@@ -935,9 +947,20 @@ while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
   case "$kind" in daemon|agent) PLIST_CHANGED="$PLIST_CHANGED$unit " ;; esac
 done < "$S/manifest.tsv"
 
-if [ "$FAILED" = 0 ]; then
-  startup_retire || { say 'startup job retirement incomplete'; FAILED=1; }
-fi
+  [ "$startup_phase" = payload ] && [ -n "$startup_paths" ] || break
+  if [ "$FAILED" != 0 ] && [ "$MODE" != --check ]; then
+    write_last_log
+    exit 1
+  fi
+  if ! startup_retire; then
+    say 'startup job retirement incomplete'
+    FAILED=1
+    if [ "$MODE" != --check ]; then
+      write_last_log
+      exit 1
+    fi
+  fi
+done
 
 # A removed policy must restore its persistent state before losing its files.
 if [ -z "$passd_on" ] && [ "$MODE" != --check ]; then
