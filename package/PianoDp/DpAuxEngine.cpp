@@ -91,6 +91,7 @@ bool DpAuxEngine::close()
   owns_ = false;
   closing_ = false;
   activeTicket_ = {};
+  sessionGeneration_ = 0;
   return true;
 }
 
@@ -331,9 +332,75 @@ DpTrainResult DpAuxEngine::train(const DpReceiverCaps &caps)
   return dp_train_detail::trainWithCaps(training, pinInfo(pin_).lanes, caps);
 }
 
+DpAuxStatus DpAuxEngine::readSinkStatus(DpSinkStatusObs &out)
+{
+  out = {};
+  uint8_t bytes[sizeof out.bytes]{};
+  out.aux = auxRead(kDpSinkCount, bytes, sizeof bytes);
+  out.readOk = out.aux == DpAuxStatus::Ack;
+  if (out.readOk)
+    for (size_t i = 0; i < sizeof bytes; ++i) out.bytes[i] = bytes[i];
+  return out.aux;
+}
+
+void DpAuxEngine::observeEdid(DpDiscovery &result, DpLink link, bool trained)
+{
+  if (!obs_.line) return;
+  if (edidLogged_ && edidLoggedGeneration_ == result.generation) return;
+  edidLogged_ = true;
+  edidLoggedGeneration_ = result.generation;
+  const DpObsContext ctx{result.generation, sessionGeneration_};
+  const unsigned blocks = unsigned(result.edidLength / kEdidBlockBytes);
+  DpObsLine line;
+  for (unsigned b = 0; b < blocks; ++b) {
+    line.clear();
+    formatEdidBlockLine(line, ctx, result.edidRaw + b * kEdidBlockBytes, b, blocks);
+    obs_.emit(line.text);
+  }
+  const size_t count = result.edid.modeCount <= EdidInfo::kMaxModes ? result.edid.modeCount : EdidInfo::kMaxModes;
+  DpModeVerdict verdicts[EdidInfo::kMaxModes]{};
+  size_t admitted = 0;
+  if (trained && validDpLink(link)) {
+    buildDpExternalModes(result.edid, link, DpPixelFormat::Rgb8, kPianoDpMaxRateKhz, verdicts);
+    for (size_t i = 0; i < count; ++i) {
+      if (!verdicts[i].evaluated) {
+        verdicts[i].evaluated = true;
+        verdicts[i].refusal = DpModeRefusal::TableFull;
+      }
+      if (verdicts[i].admitted) ++admitted;
+    }
+  } else {
+    for (size_t i = 0; i < count; ++i) {
+      verdicts[i].evaluated = true;
+      verdicts[i].refusal = DpModeRefusal::NoTrainedLink;
+    }
+  }
+  int firstDtd = -1;
+  for (size_t i = 0; i < count; ++i)
+    if (firstDtd < 0 && result.edid.modes[i].vic == 0) firstDtd = int(i);
+  const unsigned preferredBit = result.edidLength > 24 ? unsigned((result.edidRaw[24] >> 1) & 1) : 0;
+  line.clear();
+  formatEdidSummaryLine(line, ctx, blocks, preferredBit, firstDtd, admitted, count);
+  obs_.emit(line.text);
+  for (size_t i = 0; i < count; ++i) {
+    line.clear();
+    formatEdidModeLine(line, ctx, i, count, result.edid, result.edid.modes[i], int(i) == firstDtd, verdicts[i]);
+    obs_.emit(line.text);
+  }
+}
+
+void DpAuxEngine::emitIrq(const DpObsContext &ctx, const DpIrqObs &obs, const char *action)
+{
+  if (!obs_.line) return;
+  DpObsLine line;
+  formatIrqLine(line, ctx, obs, caps_.revision, action);
+  obs_.emit(line.text);
+}
+
 DpDiscoveryStatus DpAuxEngine::discover(const PortEvent &event, DpDiscovery &result)
 {
   if (!hpd(event)) return DpDiscoveryStatus::RouteError;
+  result.generation = ticket_ ? ticket_->generation : 0;
   // After an alt-mode entry a hub may re-attach its upstream link: AUX then answers nothing for a few hundred milliseconds while
   // HPD stays high, so no new notification follows. Keep the route and re-read the receiver caps inside the retry window, as long as
   // the route's witness holds (the reference driver's window: 15 retries, 150 ms apart, for the reverse orientation).
@@ -360,19 +427,55 @@ DpDiscoveryStatus DpAuxEngine::discover(const PortEvent &event, DpDiscovery &res
   if (result.edidRead != DpEdidRead::Ok) return DpDiscoveryStatus::EdidError;
   result.edidParse = parseEdid(bytes, length, result.edid);
   if (result.edidParse != EdidStatus::Ok) return DpDiscoveryStatus::EdidError;
-  if (stage_ < 2) return DpDiscoveryStatus::Probed;
+  for (size_t i = 0; i < length && i < sizeof result.edidRaw; ++i) result.edidRaw[i] = bytes[i];
+  result.edidLength = length;
+
+  // Lane 2 observation only (active only with an observer installed): every read is bounded and a failure is
+  // logged and ignored, leaving the discovery outcome unchanged.
+  if (obs_.line) {
+    uint8_t power = 0;
+    result.powerBeforeStatus = auxRead(kDpPowerState, &power, 1);
+    result.powerBeforeRead = result.powerBeforeStatus == DpAuxStatus::Ack;
+    result.powerBefore = power;
+    DpObsLine line;
+    formatSinkPowerLine(line, DpObsContext{result.generation, sessionGeneration_}, true, result.powerBeforeRead,
+                        result.powerBeforeStatus, result.powerBefore);
+    obs_.emit(line.text);
+  }
+  if (stage_ < 2) {
+    observeEdid(result, DpLink{}, false);
+    return DpDiscoveryStatus::Probed;
+  }
 
   result.training = train(result.caps);
+  observeEdid(result, result.training.link, result.training.status == DpTrainStatus::Trained);
+  if (obs_.line) {
+    uint8_t power = 0;
+    result.powerAfterStatus = auxRead(kDpPowerState, &power, 1);
+    result.powerAfterRead = result.powerAfterStatus == DpAuxStatus::Ack;
+    result.powerAfter = power;
+    readSinkStatus(result.linkStatusAfter);
+    const DpObsContext ctx{result.generation, sessionGeneration_};
+    DpObsLine line;
+    formatSinkPowerLine(line, ctx, false, result.powerAfterRead, result.powerAfterStatus, result.powerAfter);
+    obs_.emit(line.text);
+    line.clear();
+    formatSinkStatusLine(line, ctx, "after training", result.linkStatusAfter, result.caps.revision);
+    obs_.emit(line.text);
+  }
   return result.training.status == DpTrainStatus::Trained ? DpDiscoveryStatus::Trained : DpDiscoveryStatus::TrainError;
 }
 
-bool DpAuxEngine::linkHealthy()
+bool DpAuxEngine::linkHealthy(DpIrqObs *obs)
 {
-  uint8_t bytes[kDpHpdIrqBytes]{};
-  DpHpdIrq irq;
-  return auxRead(kDpSinkCount, bytes, sizeof bytes) == DpAuxStatus::Ack &&
-         parseDpHpdIrq(bytes, sizeof bytes, caps_.revision, link_.lanes, irq) && irq.linkHealthy &&
-         (!caps_.hasSinkCount() || (irq.sinkCount == 1 && !irq.downstreamChanged));
+  DpIrqObs local;
+  DpIrqObs &o = obs ? *obs : local;
+  o.readAttempted = true;
+  o.length = sizeof o.bytes;
+  o.aux = auxRead(kDpSinkCount, o.bytes, sizeof o.bytes);
+  o.readOk = o.aux == DpAuxStatus::Ack;
+  o.parsed = o.readOk && parseDpHpdIrq(o.bytes, o.length, caps_.revision, link_.lanes, o.irq);
+  return o.parsed && o.irq.linkHealthy && (!caps_.hasSinkCount() || (o.irq.sinkCount == 1 && !o.irq.downstreamChanged));
 }
 
 DpDiscoveryStatus DpAuxEngine::trainingEvent(unsigned flag, const PortEvent &event, const DpTrainingTicket &ticket,
@@ -381,8 +484,14 @@ DpDiscoveryStatus DpAuxEngine::trainingEvent(unsigned flag, const PortEvent &eve
   if (!dpTrainingEnabled(level_, flag) || !combo_ || !event.valid || event.port != 0) return DpDiscoveryStatus::Ignored;
   static constexpr DpDiscovery empty{};
   result = empty;
-  if (!ticket.current()) return DpDiscoveryStatus::Ignored;
+  const bool irqEvent = event.irq;
+  const DpObsContext irqCtx{ticket.generation, sessionGeneration_};
+  if (!ticket.current()) {
+    if (irqEvent && obs_.line) emitIrq(irqCtx, DpIrqObs{}, "ignored (stale ticket; no AUX read)");
+    return DpDiscoveryStatus::Ignored;
+  }
   if (!activeDpRoute(event)) {
+    if (irqEvent && obs_.line) emitIrq(irqCtx, DpIrqObs{}, "close (route left; no AUX read)");
     const bool hadRoute = owns_;
     result.restorePending = !close();
     if (result.restorePending) return DpDiscoveryStatus::RouteError;
@@ -391,14 +500,46 @@ DpDiscoveryStatus DpAuxEngine::trainingEvent(unsigned flag, const PortEvent &eve
   const bool repeat = attempted_ && generation_ == ticket.generation;
   if (repeat && !event.irq && trained_ && !closing_) return DpDiscoveryStatus::Ignored;
   ticket_ = &ticket;
-  if (repeat && trained_ && !closing_ && linkHealthy() && connected()) {
-    activeTicket_ = ticket;
-    ticket_ = nullptr;
-    return DpDiscoveryStatus::Ignored;
+  bool irqLogged = false;
+  if (repeat && trained_ && !closing_) {
+    DpIrqObs sample;
+    const bool healthy = linkHealthy(&sample);
+    const bool conn = connected();
+    if (healthy && conn) {
+      if (irqEvent && obs_.line) {
+        emitIrq(irqCtx, sample, "none (link healthy; ignored)");
+        irqLogged = true;
+      }
+      activeTicket_ = ticket;
+      ticket_ = nullptr;
+      return DpDiscoveryStatus::Ignored;
+    }
+    if (irqEvent && obs_.line) {
+      const char *action;
+      if (!sample.readOk) action = "close+retrain (AUX read failed; same as before)";
+      else if (!sample.parsed) action = "close+retrain (link status not parsed)";
+      else if (!sample.irq.linkHealthy) action = "close+retrain (link not equalized)";
+      else if (caps_.hasSinkCount() && sample.irq.sinkCount != 1) action = "close+reprobe (sink count changed)";
+      else if (caps_.hasSinkCount() && sample.irq.downstreamChanged) action = "close+reprobe (downstream changed)";
+      else action = "close+retrain (route lost during IRQ read)";
+      emitIrq(irqCtx, sample, action);
+      irqLogged = true;
+    }
+  }
+  DpIrqObs pendingIrq;
+  const bool observePendingIrq = irqEvent && obs_.line && !irqLogged;
+  if (observePendingIrq && auxOn_ && !closing_ && connected()) {
+    pendingIrq.readAttempted = true;
+    pendingIrq.length = sizeof pendingIrq.bytes;
+    pendingIrq.aux = auxRead(kDpSinkCount, pendingIrq.bytes, sizeof pendingIrq.bytes);
+    pendingIrq.readOk = pendingIrq.aux == DpAuxStatus::Ack;
+    pendingIrq.parsed = pendingIrq.readOk &&
+                        parseDpHpdIrq(pendingIrq.bytes, pendingIrq.length, caps_.revision, link_.lanes, pendingIrq.irq);
   }
   if (!close()) {
     ticket_ = nullptr;
     result.restorePending = true;
+    if (observePendingIrq) emitIrq(irqCtx, pendingIrq, "close failed; restore pending (same as before)");
     return DpDiscoveryStatus::RouteError;
   }
   auto status = DpDiscoveryStatus::Ignored;
@@ -415,6 +556,13 @@ DpDiscoveryStatus DpAuxEngine::trainingEvent(unsigned flag, const PortEvent &eve
     activeTicket_ = ticket;
   }
   else result.restorePending = closing_ || !close();
+  if (observePendingIrq) {
+    const char *action = status == DpDiscoveryStatus::Trained ? "close+retrain (Trained)" :
+                         status == DpDiscoveryStatus::Probed ? "probe only (no training)" :
+                         status == DpDiscoveryStatus::HpdLost ? "close+retrain failed (route lost)" :
+                         "close+retrain failed (discovery error, see D3 line)";
+    emitIrq(irqCtx, pendingIrq, action);
+  }
   return status;
 }
 
@@ -423,6 +571,15 @@ bool DpAuxEngine::sendVideo()
   if (!trained_ || closing_ || !connected()) return false;
   io().write(kLinkState, kMainlinkSendVideo);
   videoOn_ = io().waitSet(kDpLink + kLinkMainlinkReady, kMainlinkVideoReady, 1000, 10, &activeTicket_);
+  // Observation only: the controller's state and video-ready bits right after the command (before any failure reset).
+  videoObs_ = {};
+  videoObs_.attempted = true;
+  videoObs_.ready = videoOn_;
+  videoObs_.stateCtrl = io().read(kLinkState);
+  videoObs_.mainlinkReady = io().read(kDpLink + kLinkMainlinkReady);
+  videoObs_.intrStatus2 = io().read(kDpAhb + kAhbIntrStatus2);
+  videoObs_.mainlinkCtrl = io().read(kMainlink);
+  videoObs_.configCtrl = io().read(kDpLink + kLinkConfigCtrl);
   if (!videoOn_) io().write(kLinkState, 0);
   return videoOn_;
 }

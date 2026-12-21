@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "DpComboPhy.h"
+#include "DpObserve.h"
 #include "DpStream.h"
 #include "PianoUsbComboLease.h"
 #include "PianoUsbcContract.h"
@@ -23,6 +24,9 @@ class DpSm8750 {
   DpComboOps ops();
   bool startStream(DpLink, uint32_t pixelHz, const DpMsaTu &);
   bool stopStream();
+  // Reads back the source stream configuration actually written (observation only; each word is UINT32_MAX
+  // when its block is not clocked/readable).
+  bool readStreamSource(DpStreamSourceObs &out) const;
 
  private:
   struct Change {

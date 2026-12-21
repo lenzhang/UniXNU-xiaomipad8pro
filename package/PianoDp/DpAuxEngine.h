@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "DpComboPhy.h"
+#include "DpObserve.h"
 
 namespace pianodp {
 
@@ -27,6 +28,14 @@ struct DpDiscovery {
   DpTrainResult training{.status = DpTrainStatus::InvalidCaps, .link = {}};
   uint8_t capsRetries = 0;    // receiver-caps retries spent in the post-entry window (0..15)
   bool restorePending = false;
+  // Lane 2 observation (read only; failures never change the discovery outcome).
+  uint32_t generation = 0;    // DP training ticket (route) generation
+  uint8_t edidRaw[kEdidMaxBytes]{};
+  size_t edidLength = 0;
+  bool powerBeforeRead = false, powerAfterRead = false;
+  DpAuxStatus powerBeforeStatus = DpAuxStatus::IoError, powerAfterStatus = DpAuxStatus::IoError;
+  uint8_t powerBefore = 0, powerAfter = 0;
+  DpSinkStatusObs linkStatusAfter{};
 };
 
 // Call from one serialized port worker. There is one lease on the shared
@@ -76,6 +85,19 @@ class DpAuxEngine {
   bool quiesceVideo(); // DPU has acknowledged the external fetch halt.
 
   uint32_t lastAuxStatus() const { return lastAuxStatus_; }
+  // Observation sink: complete lines without the "PianoDp: " prefix (null: silent).
+  void setObserver(void (*line)(void *context, const char *text), void *context)
+  {
+    obs_.line = line;
+    obs_.context = context;
+  }
+  // The stream session generation attached to subsequent IRQ/sink lines (0: none).
+  void setSessionGeneration(uint64_t generation) { sessionGeneration_ = generation; }
+  // State and video-ready bits sampled right after the last SEND_VIDEO command.
+  const DpVideoStateObs &videoState() const { return videoObs_; }
+  uint8_t sinkRevision() const { return caps_.revision; }
+  // Bounded DPCD 0x200-0x205 read for the +1 s observation (same AUX attempt bound as every read).
+  DpAuxStatus readSinkStatus(DpSinkStatusObs &out);
   // For the log: the combo PHY checkpoint that refused the last route (RouteError) and the one that keeps a restore pending.
   const char *routeFailure() const { return combo_ ? combo_->failure() : nullptr; }
   const char *restoreFailure() const { return combo_ ? combo_->restoreFailure() : nullptr; }
@@ -96,10 +118,17 @@ class DpAuxEngine {
   uint32_t savedAuxCtrl_ = 0, savedTimeout_ = 0, savedLimits_ = 0, savedAuxMasks_ = 0, lastAuxStatus_ = 0;
   DpLink link_{};
   DpReceiverCaps caps_{};
+  DpObsSink obs_;
+  uint64_t sessionGeneration_ = 0;
+  bool edidLogged_ = false;
+  uint32_t edidLoggedGeneration_ = 0;
+  DpVideoStateObs videoObs_{};
 
   const DpMmioOps &io() const { return combo_->ops_.mmio; }
   bool connected() const { return ticket_ ? ticket_->current() : activeTicket_.current(); }
-  bool linkHealthy();
+  bool linkHealthy(DpIrqObs *obs);
+  void observeEdid(DpDiscovery &result, DpLink link, bool trained);
+  void emitIrq(const DpObsContext &ctx, const DpIrqObs &obs, const char *action);
   DpDiscoveryStatus discover(const PortEvent &event, DpDiscovery &result);
   DpTrainResult train(const DpReceiverCaps &caps);
   void ackAux(uint32_t status);

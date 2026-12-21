@@ -469,16 +469,49 @@ bool DpSm8750::startStream(DpLink link, uint32_t pixelHz, const DpMsaTu &msa)
                              msa.vSyncWidth | (uint32_t(!msa.vSyncPositive) << 15));
   return set(stream_, kDpLink + kLinkMainlinkCtrl, 3u << 23, (version >= 0x10020000 ? 3u : 1u) << 23) &&
          set(stream_, kDpLink + kLinkConfigCtrl, 1, 0) && // asynchronous, software MVID
-         set(stream_, kDpLink + 0x10, UINT32_MAX, msa.mvid) &&
-         set(stream_, kDpLink + 0x18, UINT32_MAX, msa.nvid) &&
+         set(stream_, kDpLink + kLinkMvid, UINT32_MAX, msa.mvid) &&
+         set(stream_, kDpLink + kLinkNvid, UINT32_MAX, msa.nvid) &&
          set(stream_, kDpLink + kLinkTotalHorVer, UINT32_MAX, pair(msa.hTotal, msa.vTotal)) &&
-         set(stream_, kDpLink + 0x20, UINT32_MAX, pair(msa.hStart, msa.vStart)) &&
-         set(stream_, kDpLink + 0x24, UINT32_MAX, sync) &&
+         set(stream_, kDpLink + kLinkStartHorVer, UINT32_MAX, pair(msa.hStart, msa.vStart)) &&
+         set(stream_, kDpLink + kLinkSyncWidth, UINT32_MAX, sync) &&
          set(stream_, kDpLink + kLinkActiveHorVer, UINT32_MAX, pair(msa.hActive, msa.vActive)) &&
          set(stream_, kDpLink + kLinkMisc, UINT32_MAX, pair(msa.misc0 | uint32_t(msa.misc1) << 8, 0)) &&
-         set(stream_, kDpLink + 0x30, UINT32_MAX, tu.boundary) &&
-         set(stream_, kDpLink + 0x34, UINT32_MAX, tu.moderation) &&
+         set(stream_, kDpLink + kLinkTuBoundary, UINT32_MAX, tu.boundary) &&
+         set(stream_, kDpLink + kLinkTuModeration, UINT32_MAX, tu.moderation) &&
          set(stream_, kDpLink + kLinkTu, UINT32_MAX, tu.size);
+}
+
+bool DpSm8750::readStreamSource(DpStreamSourceObs &out) const
+{
+  out = {};
+  const uint64_t rcg = kDisp + kCcDpPixel0Rcg;
+  out.pixBranch = read(kDisp + kCcDpPixel0);
+  out.pixRcgCmd = read(rcg + kRcgCmd);
+  out.pixRcgCfg = read(rcg + kRcgCfg);
+  out.pixRcgM = read(rcg + kRcgM);
+  out.pixRcgN = read(rcg + kRcgN);
+  out.pixRcgD = read(rcg + kRcgD);
+  out.p0IntfConfig = read(kDpP0 + kP0IntfConfig);
+  out.p0Bist = read(kDpP0 + kP0BistEnable);
+  out.p0TimingEn = read(kDpP0 + kP0TimingEngineEn);
+  out.hwVersion = read(kDpAhb + kAhbHwVersion);
+  out.mainlinkCtrl = read(kDpLink + kLinkMainlinkCtrl);
+  out.stateCtrl = read(kDpLink + kLinkStateCtrl);
+  out.configCtrl = read(kDpLink + kLinkConfigCtrl);
+  out.laneMap = read(kDpLink + kLinkLaneMap);
+  out.mainlinkReady = read(kDpLink + kLinkMainlinkReady);
+  out.intrStatus2 = read(kDpAhb + kAhbIntrStatus2);
+  out.mvid = read(kDpLink + kLinkMvid);
+  out.nvid = read(kDpLink + kLinkNvid);
+  out.msaTotal = read(kDpLink + kLinkTotalHorVer);
+  out.msaStart = read(kDpLink + kLinkStartHorVer);
+  out.msaSync = read(kDpLink + kLinkSyncWidth);
+  out.msaActive = read(kDpLink + kLinkActiveHorVer);
+  out.msaMisc = read(kDpLink + kLinkMisc);
+  out.tuSize = read(kDpLink + kLinkTu);
+  out.tuBoundary = read(kDpLink + kLinkTuBoundary);
+  out.tuModeration = read(kDpLink + kLinkTuModeration);
+  return true;
 }
 
 bool DpSm8750::stopStream()
