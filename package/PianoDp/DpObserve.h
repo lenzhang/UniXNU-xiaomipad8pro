@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Lane 2 observation transaction: portable records and bounded log-line formatting for one connection
-// generation: the raw EDID and parsed timing verdicts, DPCD 0x600 (sink power), DPCD 0x200-0x205 (sink count
-// and link/lane status), the source stream configuration actually written, and IRQ_HPD status. No I/O, no
+// generation: the raw EDID and parsed timing verdicts, DPCD 0x600 (sink power), DPCD sink and lane status,
+// the source stream configuration actually written, and IRQ_HPD status. No I/O, no
 // allocation; every line is bounded to kDpObsLineMax characters (the kext log's 480-character line).
 #pragma once
 #include <stdarg.h>
@@ -175,19 +175,21 @@ inline const char *dpSinkPowerName(uint8_t value)
   return "unchanged/unknown";
 }
 
-// DPCD 0x200-0x205 (and 0x206-0x207 when the IRQ read supplied eight bytes).
+// DPCD 0x200-0x203, with 0x204-0x207 when the existing IRQ read supplies them.
 inline void addSinkStatusFields(DpObsLine &out, const uint8_t *bytes, size_t length, uint8_t revision)
 {
   out.add(" raw ");
   addHexBytes(out, bytes, length);
-  if (length < 6) return;
+  if (length < 4) return;
   const unsigned sinkCount = revision ? dpSinkCount(bytes[0], revision) : unsigned(bytes[0] & 0x3f);
   const uint8_t vectorMask = revision >= 0x12 ? 0x7f : 0x4f;
-  out.addf("; sink_count %u; service_vector 0x%02x; lane_status 0x%02x 0x%02x (lane0 0x%x lane1 0x%x lane2 0x%x lane3 0x%x); "
-           "0x204 0x%02x (align %u link_updated %u downstream_changed %u); 0x205 0x%02x",
+  out.addf("; sink_count %u; service_vector 0x%02x; lane_status 0x%02x 0x%02x (lane0 0x%x lane1 0x%x lane2 0x%x lane3 0x%x)",
            sinkCount, unsigned(bytes[1] & vectorMask), unsigned(bytes[2]), unsigned(bytes[3]), unsigned(bytes[2] & 0xf),
-           unsigned(bytes[2] >> 4), unsigned(bytes[3] & 0xf), unsigned(bytes[3] >> 4), unsigned(bytes[4]), unsigned(bytes[4] & 1),
-           unsigned((bytes[4] >> 7) & 1), unsigned((bytes[4] >> 6) & 1), unsigned(bytes[5]));
+           unsigned(bytes[2] >> 4), unsigned(bytes[3] & 0xf), unsigned(bytes[3] >> 4));
+  if (length >= 6)
+    out.addf("; 0x204 0x%02x (align %u link_updated %u downstream_changed %u); 0x205 0x%02x",
+             unsigned(bytes[4]), unsigned(bytes[4] & 1), unsigned((bytes[4] >> 7) & 1), unsigned((bytes[4] >> 6) & 1),
+             unsigned(bytes[5]));
   if (length >= 8) out.addf("; 0x206 0x%02x 0x207 0x%02x", unsigned(bytes[6]), unsigned(bytes[7]));
 }
 
@@ -202,11 +204,10 @@ struct DpIrqObs {
   DpHpdIrq irq{};
 };
 
-// DPCD 0x200-0x205 read after training or +1 s into the stream.
+// Separate DPCD reads after training or +1 s into the stream, skipping clear-on-read 0x204.
 struct DpSinkStatusObs {
-  bool readOk = false;
-  DpAuxStatus aux = DpAuxStatus::IoError;
-  uint8_t bytes[6]{};
+  DpAuxStatus aux = DpAuxStatus::IoError, sinkStatusAux = DpAuxStatus::IoError;
+  uint8_t bytes[4]{}, sinkStatus = 0;
 };
 
 // The DP controller's state and "video ready" bits sampled right after the SEND_VIDEO command.
@@ -295,19 +296,19 @@ inline void formatSinkStatusLine(DpObsLine &out, const DpObsContext &ctx, const 
                                  uint8_t revision)
 {
   addObsPrefix(out, ctx, "D3");
-  out.addf(" DPCD 0x200-0x205 %s:", when);
-  if (!obs.readOk) {
-    out.addf(" read failed (aux %s)", dpAuxStatusName(obs.aux));
-    return;
-  }
-  addSinkStatusFields(out, obs.bytes, sizeof obs.bytes, revision);
+  out.addf(" DPCD 0x200-0x203 %s:", when);
+  if (obs.aux == DpAuxStatus::Ack) addSinkStatusFields(out, obs.bytes, sizeof obs.bytes, revision);
+  else out.addf(" read failed (aux %s)", dpAuxStatusName(obs.aux));
+  out.add("; 0x204 unsampled (clear-on-read)");
+  if (obs.sinkStatusAux == DpAuxStatus::Ack) out.addf("; 0x205 0x%02x", unsigned(obs.sinkStatus));
+  else out.addf("; 0x205 read failed (aux %s)", dpAuxStatusName(obs.sinkStatusAux));
 }
 
 inline void formatIrqLine(DpObsLine &out, const DpObsContext &ctx, const DpIrqObs &obs, uint8_t revision, const char *action)
 {
   addObsPrefix(out, ctx, "D3");
   out.add(" irq_hpd:");
-  if (!obs.readAttempted) out.add(" DPCD 0x200-0x207 not read (no open AUX route)");
+  if (!obs.readAttempted) out.add(" DPCD 0x200-0x207 unsampled (no link-health read)");
   else if (!obs.readOk) out.addf(" DPCD 0x200-0x207 read failed (aux %s)", dpAuxStatusName(obs.aux));
   else {
     out.add(" DPCD 0x200-0x207");

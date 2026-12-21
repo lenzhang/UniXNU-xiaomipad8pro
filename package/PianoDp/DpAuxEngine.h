@@ -96,8 +96,8 @@ class DpAuxEngine {
   // State and video-ready bits sampled right after the last SEND_VIDEO command.
   const DpVideoStateObs &videoState() const { return videoObs_; }
   uint8_t sinkRevision() const { return caps_.revision; }
-  // Bounded DPCD 0x200-0x205 read for the +1 s observation (same AUX attempt bound as every read).
-  DpAuxStatus readSinkStatus(DpSinkStatusObs &out);
+  // Bounded DPCD 0x200-0x203 and 0x205 reads for the +1 s observation.
+  void readSinkStatus(DpSinkStatusObs &out);
   // For the log: the combo PHY checkpoint that refused the last route (RouteError) and the one that keeps a restore pending.
   const char *routeFailure() const { return combo_ ? combo_->failure() : nullptr; }
   const char *restoreFailure() const { return combo_ ? combo_->restoreFailure() : nullptr; }

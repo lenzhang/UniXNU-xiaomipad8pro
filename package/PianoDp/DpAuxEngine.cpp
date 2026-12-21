@@ -332,15 +332,12 @@ DpTrainResult DpAuxEngine::train(const DpReceiverCaps &caps)
   return dp_train_detail::trainWithCaps(training, pinInfo(pin_).lanes, caps);
 }
 
-DpAuxStatus DpAuxEngine::readSinkStatus(DpSinkStatusObs &out)
+void DpAuxEngine::readSinkStatus(DpSinkStatusObs &out)
 {
   out = {};
-  uint8_t bytes[sizeof out.bytes]{};
-  out.aux = auxRead(kDpSinkCount, bytes, sizeof bytes);
-  out.readOk = out.aux == DpAuxStatus::Ack;
-  if (out.readOk)
-    for (size_t i = 0; i < sizeof bytes; ++i) out.bytes[i] = bytes[i];
-  return out.aux;
+  // Reading 0x204 clears LINK_STATUS_UPDATED. Leave it to training and link health checks.
+  out.aux = auxRead(kDpSinkCount, out.bytes, sizeof out.bytes);
+  out.sinkStatusAux = auxRead(0x205, &out.sinkStatus, 1);
 }
 
 void DpAuxEngine::observeEdid(DpDiscovery &result, DpLink link, bool trained)
@@ -526,20 +523,11 @@ DpDiscoveryStatus DpAuxEngine::trainingEvent(unsigned flag, const PortEvent &eve
       irqLogged = true;
     }
   }
-  DpIrqObs pendingIrq;
   const bool observePendingIrq = irqEvent && obs_.line && !irqLogged;
-  if (observePendingIrq && auxOn_ && !closing_ && connected()) {
-    pendingIrq.readAttempted = true;
-    pendingIrq.length = sizeof pendingIrq.bytes;
-    pendingIrq.aux = auxRead(kDpSinkCount, pendingIrq.bytes, sizeof pendingIrq.bytes);
-    pendingIrq.readOk = pendingIrq.aux == DpAuxStatus::Ack;
-    pendingIrq.parsed = pendingIrq.readOk &&
-                        parseDpHpdIrq(pendingIrq.bytes, pendingIrq.length, caps_.revision, link_.lanes, pendingIrq.irq);
-  }
   if (!close()) {
     ticket_ = nullptr;
     result.restorePending = true;
-    if (observePendingIrq) emitIrq(irqCtx, pendingIrq, "close failed; restore pending (same as before)");
+    if (observePendingIrq) emitIrq(irqCtx, DpIrqObs{}, "close failed; restore pending (same as before)");
     return DpDiscoveryStatus::RouteError;
   }
   auto status = DpDiscoveryStatus::Ignored;
@@ -561,7 +549,7 @@ DpDiscoveryStatus DpAuxEngine::trainingEvent(unsigned flag, const PortEvent &eve
                          status == DpDiscoveryStatus::Probed ? "probe only (no training)" :
                          status == DpDiscoveryStatus::HpdLost ? "close+retrain failed (route lost)" :
                          "close+retrain failed (discovery error, see D3 line)";
-    emitIrq(irqCtx, pendingIrq, action);
+    emitIrq(irqCtx, DpIrqObs{}, action);
   }
   return status;
 }
