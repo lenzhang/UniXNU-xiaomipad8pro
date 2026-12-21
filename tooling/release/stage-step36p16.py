@@ -654,7 +654,7 @@ def launchd_retirements(rows, files, plan, specs, dropped, catalog):
 
     missing = [dest for dest, row in jobs.items()
                if dest.casefold() not in planned and dest not in retired
-               and ((row[0] in ready and row[0] not in dropped) or (row[0] in dropped and dest in catalog))]
+               and (dest in catalog or (row[0] in ready and row[0] not in dropped))]
     if missing:
         raise SystemExit('carried launchd rows absent from the pinned userland manifest; name each with --retire-launchd LABEL=DEST:\n  '
                          + '\n  '.join(sorted(missing)))

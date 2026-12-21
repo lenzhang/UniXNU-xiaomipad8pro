@@ -119,6 +119,13 @@ class RowRetirement(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, 'absent from the pinned userland manifest'):
             self.retire()
 
+    def test_refuses_to_carry_a_catalog_job_from_a_removed_unit(self):
+        self.plan['units'].clear()
+        with self.assertRaisesRegex(SystemExit, 'absent from the pinned userland manifest'):
+            self.retire()
+        with self.assertRaisesRegex(SystemExit, 'name --drop-unit fixture'):
+            self.retire(self.spec)
+
     def test_refuses_a_glob_a_helper_a_wrong_label_and_a_duplicate(self):
         for specs in ((f'{self.label}=/Library/LaunchDaemons/*',), (f'{self.label}={self.helper}',),
                       (f'com.example.other={self.dest}',), (self.spec, self.spec)):
@@ -136,10 +143,11 @@ class RowRetirement(unittest.TestCase):
         self.catalog = G['retirement_catalog'](f'aqua\t{self.label}\n'.encode())
         self.assertEqual(set(self.retire(f'{self.label}={self.dest}')), {self.dest})
 
-    def test_keep_existing_path_and_launchd_byte_refusals(self):
-        with self.assertRaisesRegex(SystemExit, 'the manifest installs'):
-            with tempfile.TemporaryDirectory() as directory:
-                G['rebuild_replacement']('piano-top', ['/usr/local/bin/piano-top', self.dest], Path(directory))
+    def test_retirement_cannot_stop_a_reintroduced_label(self):
+        renamed = '/Library/LaunchAgents/' + self.label + '.plist'
+        with self.assertRaisesRegex(SystemExit, 'still ships retired label'):
+            G['stage_retirements']({}, b'', self.retire(self.spec), self.catalog,
+                                   [({'kind': 'agent', 'dest': renamed}, b'')])
 
 
 class Replacement(unittest.TestCase):
