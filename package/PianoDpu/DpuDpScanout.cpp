@@ -18,6 +18,7 @@ constexpr uint32_t intf(unsigned i) { return kIntfBase + i * kIntfStride; }
 constexpr uint32_t pack(uint32_t hi, uint32_t lo) { return hi << 16 | lo; }
 constexpr uint64_t roundUp(uint64_t n, uint64_t d) { return n / d + (n % d != 0); }
 constexpr uint32_t kIntfDp = intf(kDpIntf);
+constexpr uint32_t kIntfActDataHctl = 0x068; // ACTIVE_DATA_HCTL, immediately after DATA_HCTL
 constexpr uint32_t kDpInterfaces = bit(0) | bit(3); // DP0 SST and its MST companion
 constexpr uint32_t kPanelInterfaces = bit(1) | bit(2), kPanelMixers = bit(0) | bit(1);
 constexpr unsigned kPanelMixerCount = 2;
@@ -43,7 +44,7 @@ bool validAxis(const pianodp::DpExternalAxis &a)
   return a.active && a.syncWidth && a.total == uint32_t(a.active) + a.syncWidth + a.backPorch + a.frontPorch;
 }
 
-bool makeTiming(const Connection &c, Plan &p)
+const char *makeTimingRefusal(const Connection &c)
 {
   const auto &t = c.mode;
   const auto &h = t.horizontal;
@@ -52,13 +53,33 @@ bool makeTiming(const Connection &c, Plan &p)
   const unsigned vblank = unsigned(v.syncWidth) + v.backPorch + v.frontPorch;
   // SM8750 DP0 uses wide bus for RGB8. Horizontal intervals in the shifted
   // raster must be exactly representable in two-pixel ticks.
-  if (!validAxis(h) || !validAxis(v) || h.active > 3840 || v.active > 2160 ||
-      ((h.active | h.total | h.syncWidth) & 1u) || vblank < 24 ||
-      t.pixelHz % 1000 || t.pixelHz > pianodp::kDpExternalMaxPixelKhz * 1000 ||
-      t.pixelHz < uint64_t(framePixels) * 30 || t.pixelHz > uint64_t(framePixels) * 60 ||
-      t.refresh16_16 != ((uint64_t(t.pixelHz) << 16) + framePixels / 2) / framePixels ||
-      c.link.rateKhz > pianodp::kPianoDpMaxRateKhz)
-    return false;
+  if (!validAxis(h)) return "!validAxis(h)";
+  if (!validAxis(v)) return "!validAxis(v)";
+  if (h.active > 3840) return "h.active > 3840";
+  if (v.active > 2160) return "v.active > 2160";
+  if ((h.active | h.total | h.syncWidth) & 1u) return "odd h (h.active | h.total | h.syncWidth) & 1u";
+  if (vblank < 24) return "vblank < 24";
+  if (t.pixelHz % 1000) return "t.pixelHz % 1000";
+  if (t.pixelHz > pianodp::kDpExternalMaxPixelKhz * 1000) return "t.pixelHz > kDpExternalMaxPixelKhz * 1000";
+  if (t.pixelHz < uint64_t(framePixels) * 30) return "t.pixelHz < framePixels * 30";
+  if (t.pixelHz > uint64_t(framePixels) * 60) return "t.pixelHz > framePixels * 60";
+  if (t.refresh16_16 != ((uint64_t(t.pixelHz) << 16) + framePixels / 2) / framePixels) return "t.refresh16_16 mismatch";
+  if (c.link.rateKhz > pianodp::kPianoDpMaxRateKhz) return "c.link.rateKhz > kPianoDpMaxRateKhz";
+  const pianodp::DpTiming wire{t.pixelHz / 1000u,
+    h.active, uint16_t(h.total - h.active), h.frontPorch, h.syncWidth,
+    v.active, uint16_t(vblank), v.frontPorch, v.syncWidth, h.positiveSync, v.positiveSync};
+  pianodp::DpMsaTu stream;
+  if (!pianodp::computeDpMsaTu(wire, c.link, stream)) return "!computeDpMsaTu(wire, c.link)";
+  return nullptr;
+}
+
+bool makeTiming(const Connection &c, Plan &p)
+{
+  if (makeTimingRefusal(c)) return false;
+  const auto &t = c.mode;
+  const auto &h = t.horizontal;
+  const auto &v = t.vertical;
+  const unsigned vblank = unsigned(v.syncWidth) + v.backPorch + v.frontPorch;
   const pianodp::DpTiming wire{t.pixelHz / 1000u,
     h.active, uint16_t(h.total - h.active), h.frontPorch, h.syncWidth,
     v.active, uint16_t(vblank), v.frontPorch, v.syncWidth, h.positiveSync, v.positiveSync};
@@ -149,6 +170,8 @@ uint32_t fetchMask(const Pipeline &path)
 }
 
 }  // namespace
+
+const char *timingRefusal(const Connection &c) { return makeTimingRefusal(c); }
 
 Result plan(const Connection &c, const Occupancy &busy, const Budget &budget, Plan &out)
 {
@@ -307,9 +330,33 @@ void Scanout::stage()
   write(kIntfDp + kIntfConfig, bit(29) | bit(30));
   write(kIntfDp + kIntfConfig2, bit(0) | bit(4));
   write(kIntfDp + kIntfDataHctl, t.hctl);
-  write(kIntfDp + 0x068, 0);           // ACTIVE_DATA_HCTL
+  write(kIntfDp + kIntfActDataHctl, 0); // ACTIVE_DATA_HCTL
   write(kIntfDp + kIntfPanelFormat, 0x213f);
   route(true);
+  // Observation only: read back INTF_0's timing/config words just staged.
+  stagedIntf = {};
+  stagedIntf.en = read(kIntfDp + kIntfEn);
+  stagedIntf.status = read(kIntfDp + kIntfStatus);
+  stagedIntf.config = read(kIntfDp + kIntfConfig);
+  stagedIntf.config2 = read(kIntfDp + kIntfConfig2);
+  stagedIntf.panelFormat = read(kIntfDp + kIntfPanelFormat);
+  stagedIntf.countEn = read(kIntfDp + kIntfCountEn);
+  stagedIntf.hsync = read(kIntfDp + kIntfHsyncCtl);
+  stagedIntf.vsyncPeriod = read(kIntfDp + kIntfVsyncPeriod);
+  stagedIntf.vsyncWidth = read(kIntfDp + kIntfVsyncWidth);
+  stagedIntf.dispHctl = read(kIntfDp + kIntfDispHctl);
+  stagedIntf.actHctl = read(kIntfDp + kIntfActHctl);
+  stagedIntf.dataHctl = read(kIntfDp + kIntfDataHctl);
+  stagedIntf.actDataHctl = read(kIntfDp + kIntfActDataHctl);
+  stagedIntf.dispVStart = read(kIntfDp + kIntfDispVStart);
+  stagedIntf.dispVEnd = read(kIntfDp + kIntfDispVEnd);
+  stagedIntf.actVStart = read(kIntfDp + kIntfActVStart);
+  stagedIntf.actVEnd = read(kIntfDp + kIntfActVEnd);
+  stagedIntf.polarity = read(kIntfDp + kIntfPolarity);
+  stagedIntf.border = read(kIntfDp + kIntfBorder);
+  stagedIntf.underflowColor = read(kIntfDp + kIntfUnderflowColor);
+  stagedIntf.hsyncSkew = read(kIntfDp + kIntfHsyncSkew);
+  stagedIntf.mux = read(kIntfDp + kIntfMux);
 }
 
 void Scanout::restoreMixers()
@@ -533,6 +580,9 @@ Result Scanout::connect(uint64_t generation, const Connection &c, const Backend 
   io.barrier(io.context);
   if (!current()) return unwind(Result::stale);
   if (writeFailed) return unwind(Result::backend);
+  stagedIntf.en = read(kIntfDp + kIntfEn);
+  stagedIntf.status = read(kIntfDp + kIntfStatus);
+  stagedIntf.frameAtEnable = read(kIntfDp + kIntfFrameCount);
   videoAttempted = true;
   uint32_t frame;
   if (!io.sendVideo(io.context, epoch) || !latch(0, first, frame))
@@ -541,6 +591,13 @@ Result Scanout::connect(uint64_t generation, const Connection &c, const Backend 
   info = {epoch, c.sink, c.mode, pianodp::kFirstExternalTimingId, frame, 0};
   state = State::online;
   return Result::ok;
+}
+
+bool Scanout::intfWords(uint64_t generation, pianodp::IntfWords &out) const
+{
+  if (state != State::online || !generation || generation != epoch) return false;
+  out = stagedIntf;
+  return true;
 }
 
 Result Scanout::present(uint64_t generation, unsigned slot)

@@ -46,9 +46,12 @@ constexpr uint32_t kAuxHpdCtrl = 0x00, kAuxHpdIntStatus = 0x04, kAuxHpdIntMask =
 constexpr uint32_t kAuxDataNeverRead = 0x34, kAuxHpdAckNeverRead = 0x08;
 // link (msm dp_reg.h): MAINLINK_CTRL bit 0 enable, bit 1 reset; STATE_CTRL TPS1..4 bits 0..3, bit 7 SEND_VIDEO, bit 8 PUSH_IDLE;
 // CONFIGURATION_CTRL lanes - 1 in 5:4, bpc code in 9:8; lane map 0x38 (2 bits a lane); MAINLINK_READY bit 0 ready for video.
-constexpr uint32_t kLinkMainlinkCtrl = 0x00, kLinkStateCtrl = 0x04, kLinkConfigCtrl = 0x08, kLinkTotalHorVer = 0x1c,
-                   kLinkActiveHorVer = 0x28, kLinkMisc = 0x2c, kLinkLaneMap = 0x38, kLinkMainlinkReady = 0x40, kLinkLevels = 0x44,
-                   kLinkTu = 0x4c;
+// REG_DP_SOFTWARE_MVID 0x10, REG_DP_SOFTWARE_NVID 0x18, REG_DP_START_HOR_VER_FROM_SYNC 0x20,
+// REG_DP_HSYNC_VSYNC_WIDTH_POLARITY 0x24, REG_DP_VALID_BOUNDARY 0x30, REG_DP_VALID_BOUNDARY_2 0x34.
+constexpr uint32_t kLinkMainlinkCtrl = 0x00, kLinkStateCtrl = 0x04, kLinkConfigCtrl = 0x08, kLinkMvid = 0x10, kLinkNvid = 0x18,
+                   kLinkTotalHorVer = 0x1c, kLinkStartHorVer = 0x20, kLinkSyncWidth = 0x24, kLinkActiveHorVer = 0x28,
+                   kLinkMisc = 0x2c, kLinkTuBoundary = 0x30, kLinkTuModeration = 0x34, kLinkLaneMap = 0x38, kLinkMainlinkReady = 0x40,
+                   kLinkLevels = 0x44, kLinkTu = 0x4c;
 // p0 (msm dp_reg.h, MMSS_DP_*): TIMING_ENGINE_EN bit 0, INTF_CONFIG, HSYNC_CTL, VSYNC_PERIOD_F0, DISPLAY_HCTL, TPG_MAIN_CONTROL.
 constexpr uint32_t kP0BistEnable = 0x00, kP0TimingEngineEn = 0x10, kP0IntfConfig = 0x14, kP0HsyncCtl = 0x18, kP0VsyncPeriodF0 = 0x1c,
                    kP0DisplayHctl = 0x4c, kP0TpgMain = 0x60;

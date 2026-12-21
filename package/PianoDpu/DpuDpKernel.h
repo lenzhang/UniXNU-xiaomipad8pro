@@ -36,6 +36,8 @@ bool mapDpDma(unsigned slot, uint32_t bytes, void *&pixels);
 bool retireDpDma(bool fetchRetired);
 void cleanDpDma(const void *, size_t);
 IOReturn dpScanoutRequest(void *request, const void *connection, const void *sourceOrPixels, OSObject *owner);
+// Observation only: copy the staged INTF_0 words for an online generation.
+bool dpScanoutIntfWords(uint64_t generation, pianodp::IntfWords &out);
 IOReturn dpHeadWatch(IOInterruptEventSource *source, bool attach);
 
 }  // namespace dp

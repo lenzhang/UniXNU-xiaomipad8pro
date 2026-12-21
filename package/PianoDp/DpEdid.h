@@ -57,13 +57,46 @@ constexpr bool edidModeFits(const DpTiming &timing, DpLink link)
 
 constexpr uint32_t dpLinkPayloadKbps(DpLink link) { return link.rateKhz * link.lanes * 8; }
 
+// The first predicate of dpStreamFits that refuses a timing (exact order; logs name it).
+enum class DpStreamRefusal : uint8_t {
+  None, InvalidTiming, InvalidLink, Bandwidth, Interlaced, SeparateSync, HSyncWidth, VSyncWidth, MvidRatio, TuFits,
+};
+
+constexpr DpStreamRefusal dpStreamFitsRefusal(const DpTiming &timing, DpLink link)
+{
+  if (!validDpTiming(timing)) return DpStreamRefusal::InvalidTiming;
+  if (!validDpLink(link)) return DpStreamRefusal::InvalidLink;
+  if (!modeFits(timing.pixelKhz, kDpRgb8BitsPerPixel, link.lanes, link.rateKhz / 100)) return DpStreamRefusal::Bandwidth;
+  if (timing.interlaced) return DpStreamRefusal::Interlaced;
+  if (!timing.separateSync) return DpStreamRefusal::SeparateSync;
+  if (timing.hSyncWidth > 0x7fff) return DpStreamRefusal::HSyncWidth;
+  if (timing.vSyncWidth > 0x7fff) return DpStreamRefusal::VSyncWidth;
+  if (!(uint64_t(timing.pixelKhz) * kDpNvid + link.rateKhz / 2 >= link.rateKhz)) return DpStreamRefusal::MvidRatio;
+  if (!(uint64_t(timing.pixelKhz) * kDpRgb8BitsPerPixel * kDpTuSize <=
+        uint64_t(dpLinkPayloadKbps(link)) * kDpTuMaxValidSymbols)) return DpStreamRefusal::TuFits;
+  return DpStreamRefusal::None;
+}
+
+constexpr const char *dpStreamRefusalName(DpStreamRefusal refusal)
+{
+  switch (refusal) {
+    case DpStreamRefusal::None: return "none";
+    case DpStreamRefusal::InvalidTiming: return "!validDpTiming";
+    case DpStreamRefusal::InvalidLink: return "!validDpLink(link)";
+    case DpStreamRefusal::Bandwidth: return "!modeFits(RGB8 bandwidth)";
+    case DpStreamRefusal::Interlaced: return "timing.interlaced";
+    case DpStreamRefusal::SeparateSync: return "!timing.separateSync";
+    case DpStreamRefusal::HSyncWidth: return "hSyncWidth > 0x7fff";
+    case DpStreamRefusal::VSyncWidth: return "vSyncWidth > 0x7fff";
+    case DpStreamRefusal::MvidRatio: return "pixelKhz*NVID + rate/2 < rate (MVID)";
+    case DpStreamRefusal::TuFits: return "pixelKhz*24*64 > payloadKbps*62 (TU)";
+  }
+  return "?";
+}
+
 constexpr bool dpStreamFits(const DpTiming &timing, DpLink link)
 {
-  return edidModeFits(timing, link) && !timing.interlaced && timing.separateSync &&
-         timing.hSyncWidth <= 0x7fff && timing.vSyncWidth <= 0x7fff &&
-         uint64_t(timing.pixelKhz) * kDpNvid + link.rateKhz / 2 >= link.rateKhz &&
-         uint64_t(timing.pixelKhz) * kDpRgb8BitsPerPixel * kDpTuSize <=
-             uint64_t(dpLinkPayloadKbps(link)) * kDpTuMaxValidSymbols;
+  return dpStreamFitsRefusal(timing, link) == DpStreamRefusal::None;
 }
 
 struct EdidMode {

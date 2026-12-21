@@ -4,6 +4,7 @@
 #include "DpuDpDma.h"
 #include "DpuOverlayPlan.h"
 #include "../PianoDp/DpLinkTrain.h"
+#include "../PianoDp/DpObserve.h"
 
 namespace pianodpu::dp {
 
@@ -95,6 +96,8 @@ struct Frame {
 };
 
 pianodpd::Result plan(const Connection &, const Occupancy &, const Budget &, Plan &);
+// The exact predicate of makeTiming that refuses c (nullptr when admitted); observation only.
+const char *timingRefusal(const Connection &c);
 
 // Synchronous worker callbacks. The owner holds the backend and serializes all
 // transactions for this engine. The provider keeps MMIO accessible until release
@@ -142,6 +145,8 @@ class Scanout {
   pianodpd::Result present(uint64_t generation, unsigned slot);
   pianodpd::Result disconnect(uint64_t generation);
   pianodpd::Head head();
+  // Observation only: the staged INTF_0 words for the online generation (false when not online/stale).
+  bool intfWords(uint64_t generation, pianodp::IntfWords &out) const;
   void revoke() { if (state == State::online) state = State::staged; }
 
  private:
@@ -154,6 +159,7 @@ class Scanout {
   Backend io;
   Plan active;
   pianodpd::Head info;
+  pianodp::IntfWords stagedIntf{};
   // Mixer size, op mode, blending and every source select touched by the lease.
   uint32_t mixer[2][kMixerWords]{};
 

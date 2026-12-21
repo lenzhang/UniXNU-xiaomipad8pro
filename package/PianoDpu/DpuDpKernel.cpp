@@ -551,6 +551,14 @@ IOReturn dpScanoutRequest(void *request, const void *connection, const void *sou
   return status;
 }
 
+bool dpScanoutIntfWords(uint64_t generation, pianodp::IntfWords &out)
+{
+  if (!gLock || !IOLockTryLock(gLock)) return false;
+  const bool ok = gScanout.intfWords(generation, out);
+  IOLockUnlock(gLock);
+  return ok;
+}
+
 bool dpScanoutHoldsPipe(unsigned pipe)
 {
   return (gHeldPipes >> pipe) & 1u;
