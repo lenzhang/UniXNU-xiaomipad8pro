@@ -1,0 +1,128 @@
+# PACKAGE step — Piano startup job inventory and design
+
+Baseline `ab55630f6`, installed Step 87. The pad2 archived run
+`pad2-s36p87-run-20261221-202426` records disk boot and verified stage
+`44146fde23bebf95` in `results.tsv` and `verify.out`. Its
+`install-check.out` names the staged kit. The kit's `SHA256SUMS`
+hash is `44146fde23bebf95547d2d1877d1338b02aa43cffd448b9372e75ab16a5c5c1e`.
+The manifest and each job's staged bytes were checked against those sums.
+
+`configs/userland.toml` and `tooling/userland/stage.py` define the
+current kit. `tooling/userland/install.sh` installs it through the live
+stage or seed boot job. The pinned Bluetooth addon supplies its own row.
+`tooling/w49-ultimate-installer/pad_userland.py` deploys and qualifies
+these stages. The `w49-ultimate-r5u9*` builders and
+`tooling/userland/login-items/prepare.py` describe earlier loose-Aqua and
+coexistence layouts. `package/PianoAuto/daemon` supplies the standalone
+rotation installer as well as the login-window plist. The
+`userland/piano-startup-disk` Info.plist describes an app.
+
+## Step 87 definitions
+
+Labels in the first column have the prefix `com.unixnu.`. Each definition
+is named `<full-label>.plist` in the specified directory.
+
+- **D** is `/Library/LaunchDaemons` and **A** is `/Library/LaunchAgents`.
+  On the owner's observed Settings page these legacy jobs can appear under
+  the executable's file name, including unsigned scripts.
+- **M** is `/Applications/PianoMonitor.app/Contents/Library/LaunchAgents`.
+  These are Aqua jobs registered through Piano Monitor. The bundle sets
+  `AssociatedBundleIdentifiers` and launches `PianoMonitor --run-agent`
+  followed by the command shown. The Core Image apply job is off. The
+  remaining embedded jobs are eligible for registration under Piano Monitor.
+  The Step 87 install capture records the installed definitions and
+  installer results. It supplies no enumeration of Settings rows or per-user
+  approval state.
+- Commands without an absolute directory use the prefix **L**
+  (`/usr/local/libexec/`) or **B** (`/usr/local/bin/`) as marked below.
+- **Load** means RunAtLoad. **Once** adds LaunchOnlyOnce. **Retry** is
+  KeepAlive on unsuccessful exit and **Always** is unconditional
+  KeepAlive. Numbers are the throttle in seconds. **LW** is LoginWindow.
+
+| Label suffix | Directory | Program and arguments | Trigger | Purpose and Step 87 disposition |
+| --- | --- | --- | --- | --- |
+| piano-coreimage-compat | M | B piano-coreimage-compat --apply | Aqua Load, off | Obsolete legacy CIKL policy. `7829a9817` disabled it when the modern CIKL path became usable. Keep the executable for restore. |
+| piano-coreimage-restore | M | B piano-coreimage-compat --remove | Aqua Load | Keep for older per-user receipts and environment. An installation-wide capture cannot prove every account has migrated. |
+| piano-camera-default | M | B piano-camera-default --apply | Aqua Load | Keep front-camera preference provisioning. Separate from the camera extension and its seal. |
+| piano-passd-policy | M | L piano-passd-policy --apply | Aqua Load | Keep Aqua cleanup plus installer apply/check/revert for the existing passd policy. |
+| piano-boot-quiet | D | L piano-boot-quiet.sh --boot | Load | Keep pre-login policy and installer restore behavior. `userland-check.txt` confirms 31 checks and no drift. |
+| pianousb-shell | D | L pianousb-shell /dev/pianousb /bin/zsh | Load + Retry 5 | Independent early maintenance transport for install and recovery. Keep its STDERR path and restart boundary. |
+| piano-lw-quiet | D | L piano-lw-quiet | Load + Always, Background, 5 s stop limit | Keep the login-window audiomxd workaround. The source still enables it for the installed beta. The capture does not establish that its cause is fixed. Retain launchd's process classification and independent cleanup. |
+| piano-usbnet-address | D | L piano-usbnet-address | Load | Keep setup of the maintenance link address and alias. |
+| piano-data-concurrent | D | L piano-data-concurrent | Load, env PIANO_DATA_CONCURRENT_AT_BOOT=1 | Keep post-mount admission and the board runtime environment. |
+| piano-policy-agent | D | L piano-policy-agent | Load + Always 10 | Keep desktop resource-policy daemon, including session notification. |
+| piano-slim-session | M | /usr/bin/notifyutil -p com.unixnu.piano.slim.session | Aqua Load | Keep notification upon each new Aqua session. |
+| piano-battery-saver | D | L piano-battery-saver | Load + Always 10 | Keep existing power-source policy helper unchanged. |
+| piano-spotlight-index | D | L piano-spotlight-index | Load + Once | Keep applying the indexing preference to mounted volumes. |
+| piano-spotlight-scope | D | L piano-spotlight-scope --first-boot | Load + Retry 60 | Keep provisioning system and Data exclusions on new Data stores. |
+| piano-desktop-ux | D | L piano-desktop-ux | Load + Once | Keep enabling and starting the selected Apple desktop daemons/agents. |
+| piano-swap-vm | D | L piano-swap-vm | Load + Once | Keep VM volume mount/prefix and installer check/rollback. |
+| piano-rotated | M | L piano-rotated | Aqua Load + Retry 10 | Keep orientation handling in Aqua. |
+| piano-rotated-loginwindow | A | L piano-rotated | LW Load + Retry 10 | Keep orientation before login. |
+| piano-camera-grab | D | B piano-camera-grab --boot | Load, console output | Obsolete automatic probe from level-5 bring-up `a72fe1a39`. Step 87 verifies the CMIO camera through the installed camera runtime and Photo Booth. Keep the diagnostic CLI and its flags. |
+| piano-pmset-defaults | D | L piano-pmset-defaults | Load + Once | Keep applying existing sleep defaults. |
+| piano-keepawake | D | L piano-keepawake --run | Load + Retry 10 | Keep the user-configured maintenance assertion and existing legacy caffeinate cleanup. |
+| piano-power-settings | D | L piano-power-settings --run | Load + Always 10, MachServices | Keep native Mach service ownership at launchd for settings and boot-flag clients. |
+| piano-keyboard-type | D | L piano-keyboard-type | Load + Once | Keep provisioning missing ANSI keyboard-type preferences. |
+| piano-login-front | M | L piano-login-front | Aqua Load | Keep Finder activation after Aqua login. |
+| piano-still-wallpaper | D | L piano-still-wallpaper | Load + Once, same output file | Keep stock still defaults and per-account migration stamps. |
+| piano-aerial-idle-still | M | L piano-aerial-idle-still first-login | Aqua Load | Keep stock idle/login still provisioning for new accounts. |
+| piano-wifi-controls | D | L piano-wifi-controls | Load + Retry 10 | Keep boot Wi-Fi control handoff after desktop readiness. |
+| piano-brightness-sync | D | L piano-brightness-sync --run | Load + Retry 10 | Keep brightness bridge and wake behavior. |
+| piano-osk-watch | M | L piano-osk-setup --watch-session | Aqua Load + Retry 10, Adaptive | Keep cover-aware accessibility keyboard with launchd's Adaptive process policy. |
+| piano-osk-watch-loginwindow | A | L piano-osk-setup --watch-session | LW Load + Retry 10, Adaptive | Keep touch login and lock-screen keyboard with its own launchd policy. |
+| piano-osk-first-boot | D | L piano-osk-first-boot | Load + Retry 60 | Keep new-store provisioning and existing retry preference. A per-store stamp is insufficient to drop the job from a reusable kit. |
+| piano-wifi-supplicant | D | L piano-wifi-supplicant | Load + Retry 10 | Keep legacy or opted-in Wi-Fi association helper, with its existing internal policy. |
+| piano-wifi-join | D | L piano-wifi-join | Explicit kickstart only, existing output file | Keep the launchctl endpoint used by airportd handoff. The plist has no automatic trigger. |
+| piano-en0-wifi-service | D | /bin/sh -c (normalize Data directory, then exec L piano-en0-wifi-service) | Load, existing output file | Keep Network Settings en0 service handover and its original preflight/argv. |
+| piano-airportd-kick | D | L piano-airportd-kick | Load | Keep readiness/adoption wait and on-demand Wi-Fi join. |
+| piano-first-login | D | L piano-first-login | QueueDirectories pending, throttle 15 | Keep queuing Piano Monitor and the remaining embedded job per user. The queue can receive new users and app builds after migration. |
+| piano-bluetooth-path1 | D | L piano-bluetooth-start | Load, console output | Pinned Bluetooth packaging and runtime, excluded by owner. |
+| piano-airplay-420 | D | L piano-airplay-420 | Load + Once | Keep the required AirPlay decoder preferences. `userland-check.txt` verifies helper and job. |
+| piano-iconcache-sync | D | L piano-iconcache-sync | Load + Once | Keep driver-fingerprint change handling. `userland-check.txt` confirms the fingerprint and no loaded job after its run. |
+
+The probe replacement evidence is the installed camera qualification in
+`results.tsv`, `installed-camera-runtime.txt` and `verify/photobooth.out`
+alongside the continuing capture CLI. No claim is made that the old
+debug capture option was replaced one-for-one.
+
+## Seed, historical and user registrations
+
+| Id or label | Destination | Program and trigger | Scope and Settings eligibility |
+| --- | --- | --- | --- |
+| org.droidvm.run.0 | D | Seed's existing settime/boot command at load, with staged installer appended by the legacy seed builder | Seed bootstrap, outside the staged kit and required for boot. Data-volume job on legacy seeds. |
+| com.unixnu.piano-userland-bootstrap | D | Seed installer command via /bin/sh at load on a desktop seed without org.droidvm.run.0 | Independent bootstrap so an unstaged seed can install the helpers. No second bootstrap on a legacy seed. |
+| com.unixnu.piano-monitor | A, older loose wrapper | PianoMonitor, Aqua Load in earlier overlay | Legacy listed app wrapper. The current app uses SMAppService.mainApp, retains its user toggle, and appears as an app login item when enabled. |
+| Nine labels marked M | A in older coexistence kits | Loose forms generated by the historical builders and rotation's standalone installer | Listed loose agents when present. None appear as loose rows in the checksum-bound Step 87 manifest. |
+| com.unixnu.piano.keepawake | D, older legacy job | /usr/bin/caffeinate, legacy assertion | Existing migration in piano-keepawake owns this exact historical job and its rollback. |
+| com.unixnu.piano-startup-disk | /Applications/PianoStartupDisk.app (developer install) | Installer/UI app | No launchd job. |
+
+The bounded source scan found no Piano `~/Library/LaunchAgents` writer in
+these paths and no staged `WatchPaths` or `StartInterval` definitions.
+The separate Login Items analysis was unavailable at inventory time. No
+placement choice relies on a system-volume listing or an Apple-private API.
+
+## Design
+
+Use a native supervisor named PianoSupport in the ordinary Data-volume
+LaunchDaemons and LaunchAgents locations. Keep the placement together in
+the kit plan. Use separate launchd domains for root, Aqua and LoginWindow.
+Use the task table for exact argv, environment, initial run, failure-only
+or unconditional retry, throttle and output paths. Watch events and
+intervals can be scheduled by the same supervisor. Follow the live first
+login queue as a level trigger because it remains active while entries
+are pending. Log supervisor lifecycle messages under the prior task labels,
+and preserve the helpers' own log destinations.
+
+Native spawn, event monitoring and child reaping require a new ad hoc
+Mach-O, so the updated stage needs its CDHash in the boot trust cache.
+Changing Piano Monitor's sealed layout also changes its CDHash. Stage both
+through the existing trust integration. The camera extension and the
+Bluetooth runtime are outside this change.
+
+Reuse the install receipt and live rollback stage to retire exact old job
+paths and restore their definitions. Preserve helper dependencies and
+installer policy checks. Keep the maintenance transport, the native Mach
+service, Bluetooth, the on-demand Wi-Fi endpoint and the jobs with their own
+launchd process classifications as explicit exceptions. Runtime preferences
+are a single root-managed list of task labels, empty by default.
