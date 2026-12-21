@@ -44,7 +44,7 @@ constexpr unsigned kBufferSlots = 2;
 
 // From the validated sink EDID. Generation is a nonzero, increasing session
 // number, including after retrain on the same attachment. Timing ID is local
-// to this generation. The first publisher exposes one admitted RGB8 SST mode.
+// to this generation; the publisher exposes the admitted RGB8 SST mode list.
 struct Sink {
   uint16_t manufacturer = 0, product = 0, widthMm = 0, heightMm = 0;
   uint32_t serial = 0;
@@ -66,6 +66,16 @@ struct Head {
   uint8_t frontSlot = 0; // only the other slot may be written by the producer
 };
 
+// The real supported-mode list behind a head generation and the EDID's true native format. list points at the publisher's
+// table, valid while the generation is live; the consumer copies the timings it publishes. Timing IDs are
+// pianodp::kFirstExternalTimingId + index in list.
+struct HeadModes {
+  const pianodp::DpExternalTiming *list = nullptr;
+  uint32_t count = 0;
+  uint32_t nativeIndex = 0;   // index in list when the EDID preferred/native timing was admitted
+  uint16_t nativeWidth = 0, nativeHeight = 0; // EDID preferred DTD, else first native SVD; 0 when none
+};
+
 enum class Action : uint32_t { query, connect, present, disconnect };
 enum class Result : uint32_t { offline, ok, stale, busy, mode, resources, budget, backend, held };
 
@@ -83,6 +93,7 @@ struct Request {
   uint8_t slot = 0;
   Result result = Result::offline;
   Head head;
+  HeadModes modes; // query reply: the supported mode list and true native size of head.generation
 };
 
 constexpr bool valid(const Request &request)

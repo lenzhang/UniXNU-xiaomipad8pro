@@ -721,6 +721,33 @@ void PianoDp::connectStream()
     reason = Result::mode;
     size_t untriedFrom = 0;
     const char *untriedWhy = nullptr;
+    // The real supported-mode list: every candidate fitting the trained link and the DPU timing admission, in fModes
+    // preference order (EDID preferred DTD first, then descending pixel clock). The true native size comes from the EDID,
+    // not from whichever mode is driven now. Candidates failing the timing predicate are still attempted and logged below.
+    pianodp::DpExternalTiming published[pianodp::kMaxExternalTimingModes]{};
+    int publishedOf[pianodp::kMaxExternalTimingModes];
+    for (auto &row : publishedOf) row = -1;
+    pianodpd::HeadModes headModes;
+    for (size_t m = 0; m < fModes.count && headModes.count < pianodp::kMaxExternalTimingModes; ++m) {
+      const auto &timing = fModes.modes[m];
+      if (fStream == Stream::pattern && timing != kTest1080p60) continue;
+      const Connection probe{fSink, timing, fLink};
+      if (pianodpu::dp::timingRefusal(probe) != nullptr) continue;
+      publishedOf[m] = int(headModes.count);
+      published[headModes.count++] = timing;
+    }
+    headModes.list = published;
+    headModes.nativeWidth = fModes.nativeWidth;
+    headModes.nativeHeight = fModes.nativeHeight;
+    headModes.nativeIndex = 0;
+    if (headModes.nativeWidth && headModes.nativeHeight) {
+      for (uint32_t k = 0; k < headModes.count; ++k)
+        if (published[k].horizontal.active == headModes.nativeWidth &&
+            published[k].vertical.active == headModes.nativeHeight) {
+          headModes.nativeIndex = k;
+          break;
+        }
+    }
     size_t i = 0;
     for (; i < fModes.count; ++i) {
       if (!fTicket.current() || !fAux->trained()) {
@@ -737,7 +764,9 @@ void PianoDp::connectStream()
       }
       fSession.begin(fTicket);
       Request request{.action = pianodpd::Action::connect, .generation = fSession.generation()};
-      const Connection connection{fSink, timing, fLink};
+      const uint32_t timingId =
+        pianodp::kFirstExternalTimingId + uint32_t(publishedOf[i] >= 0 ? publishedOf[i] : 0);
+      const Connection connection{fSink, timing, fLink, timingId, headModes};
       const IOReturn status = scanout(request, &connection, &source);
       reason = status == kIOReturnBusy ? Result::busy :
                status == kIOReturnSuccess ? request.result : Result::backend;

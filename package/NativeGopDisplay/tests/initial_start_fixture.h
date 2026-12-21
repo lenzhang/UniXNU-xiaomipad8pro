@@ -71,6 +71,8 @@ struct {
 } gInitialMode;
 uint64_t gRetriedPanel;
 void registerInitialModeSysctl() {}
+unsigned lastNativeWidth, lastNativeHeight;
+uint64_t lastAspect;
 void countInitial(unsigned &count) { ++count; }
 template <class T> T &at(void *, unsigned offset)
 {
@@ -119,6 +121,12 @@ bool appendNumber(OSDictionary *dictionary, const char *key, uint64_t value, uns
     dictionary->maxLayers = value;
     dictionary->maxLayersBits = bits;
   }
+  if (!strcmp(key, "NativeFormatHorizontalPixels"))
+    lastNativeWidth = unsigned(value);
+  if (!strcmp(key, "NativeFormatVerticalPixels"))
+    lastNativeHeight = unsigned(value);
+  if (!strcmp(key, "PreciseAspectRatio"))
+    lastAspect = value;
   return true;
 }
 template <class... Args> bool appendString(Args...) { return true; }
@@ -258,6 +266,12 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   // The event sources allocated in start_hardware.
   struct SwapState {
     Event *dpHeadEvent = nullptr;
+    pianodpd::Request dpHeadQuery, dpHeadConfirm;
+    struct DpModeTable {
+      pianodp::DpExternalTiming list[pianodp::kMaxExternalTimingModes]{};
+      uint32_t count = 0, nativeIndex = 0;
+      uint16_t nativeWidth = 0, nativeHeight = 0;
+    } dpModes;
     struct Hold {
       Event *kick = nullptr;
       gophold::DisplayQueue queue;
@@ -784,6 +798,53 @@ void testGpliteFollowsLayers()
 }
 
 #ifndef GOP_FIXTURE_NO_MAIN
+// Physical DP head publication: the real supported-mode list (each timing element with its own raster/refresh and ID
+// kFirstExternalTimingId + index), the true EDID native size for NativeFormat*, the chosen mode as initial ID, and any
+// published mode ID accepted by set_digital_out_mode.
+void testDpModePublication()
+{
+  NativeGopDisplay d;
+  d.fExternal = true;
+  d.fPhysical = true;
+  d.fDpuModeHz = 0;
+  d.fRefreshContract = false;
+  d.fDpMode.generation = 7;
+  d.fDpMode.sink.manufacturer = 0x4c2d;
+  d.fDpMode.sink.product = 0x1234;
+  d.fDpMode.sink.widthMm = 527;
+  d.fDpMode.sink.heightMm = 296;
+  d.fDpMode.sink.serial = 12345;
+  d.fDpMode.mode = {{2200, 1920, 44, 148, 88, true}, {1125, 1080, 5, 36, 4, true}, 148500000, 60u << 16};
+  d.fDpMode.timingId = pianodp::kFirstExternalTimingId + 2;
+  d.fVideo.v_width = 1920;
+  d.fVideo.v_height = 1080;
+  auto &m = d.fSwapTimeline->dpModes;
+  m.count = 3;
+  m.nativeWidth = 3840;
+  m.nativeHeight = 2160;
+  m.nativeIndex = 0;
+  m.list[0] = d.fDpMode.mode;
+  m.list[1] = {{2720, 2560, 32, 80, 48, true}, {1481, 1440, 5, 33, 3, false}, 241500000, 60u << 16};
+  m.list[2] = {{4400, 3840, 88, 296, 176, true}, {2250, 2160, 10, 72, 8, true}, 297000000, 30u << 16};
+  elements.clear();
+  lastNativeWidth = lastNativeHeight = 0;
+  lastAspect = 0;
+  assert(d.createDisplayAttributes());
+  assert(elements.size() == 3);
+  assert(elements[0].width == 1920 && elements[0].height == 1080 && elements[0].hz == 60 &&
+         elements[0].id == pianodp::kFirstExternalTimingId);
+  assert(elements[1].width == 2560 && elements[1].height == 1440 && elements[1].hz == 60 &&
+         elements[1].id == pianodp::kFirstExternalTimingId + 1);
+  assert(elements[2].width == 3840 && elements[2].height == 2160 && elements[2].hz == 30 &&
+         elements[2].id == pianodp::kFirstExternalTimingId + 2);
+  assert(lastNativeWidth == 3840 && lastNativeHeight == 2160 && lastAspect == ((uint64_t(3840) << 16) / 2160));
+  assert(d.timing == pianodp::kFirstExternalTimingId + 2);
+  assert(d.set_digital_out_mode(100, pianodp::kFirstExternalTimingId) == kIOReturnSuccess);
+  assert(d.set_digital_out_mode(100, pianodp::kFirstExternalTimingId + 2) == kIOReturnSuccess);
+  assert(d.set_digital_out_mode(100, pianodp::kFirstExternalTimingId + 3) == kIOReturnBadArgument);
+  assert(d.set_digital_out_mode(101, pianodp::kFirstExternalTimingId) == kIOReturnBadArgument);
+}
+
 void testInternalDisplayOpen()
 {
   for (const auto saved : gopmodes::kTimings) {
@@ -1024,6 +1085,7 @@ int main()
   }
   testCursorLayerPolicy();
   testGpliteFollowsLayers();
+  testDpModePublication();
   testInternalDisplayOpen();
   std::puts("NativeGopDisplay: 22 startup paths, release-buffer/selector 74 retirement, four display closes and cursor layer policy passed");
   std::puts("NativeGopDisplay: internal open 0x41 then 0x17 [100 1000/1001/1002] before API power-on, deferred wake commits, real mode changes, error propagation and offline guards passed");

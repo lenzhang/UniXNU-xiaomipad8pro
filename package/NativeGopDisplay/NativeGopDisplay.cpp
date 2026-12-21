@@ -999,7 +999,7 @@ private:
     bool pollDpHead();   // true only when the head is known to be disconnected
     static void dpHeadChanged(OSObject *, IOInterruptEventSource *, int);
     bool removeDpHead();
-    bool installDpHead(const pianodpd::Head &);
+    bool installDpHead(const pianodpd::Head &, const pianodpd::HeadModes &);
     bool runDpJob(const Job &, bool retired);
     void finishWaitingSwap(bool shown);
     void completeDisplaySwap_gated(IOMFBSwapIORequest *swap);
@@ -1052,6 +1052,13 @@ struct NativeGopDisplay::SwapState : gopswap::SwapChainTimeline {
     bool hasCursorSwapID = false;
     IOInterruptEventSource *dpHeadEvent = nullptr;
     bool dpHeadWatching = false;
+    // The physical DP head query/confirm requests and the published mode list (heap, so the class stays under 16 KiB).
+    pianodpd::Request dpHeadQuery, dpHeadConfirm;
+    struct DpModeTable {
+      pianodp::DpExternalTiming list[pianodp::kMaxExternalTimingModes]{};
+      uint32_t count = 0, nativeIndex = 0;
+      uint16_t nativeWidth = 0, nativeHeight = 0;
+    } dpModes;
     // Display holds (GopDisplayHold.h, 2026-12-14; here, not in the class, which is at its 16 KiB limit): WindowServer's frontend commits
     // a frame without waiting for its scheduling and holds the swap instead; swap_begin_gated leaves a queued swap queued while a hold
     // taken before it is outstanding (holdDefers), and the hold's end fires kick (an event source of the family work loop, registered
@@ -2814,7 +2821,7 @@ bool NativeGopDisplay::removeDpHead()
     return true;
 }
 
-bool NativeGopDisplay::installDpHead(const pianodpd::Head &head)
+bool NativeGopDisplay::installDpHead(const pianodpd::Head &head, const pianodpd::HeadModes &modes)
 {
     const auto &mode = head.mode;
     const uint32_t stride = mode.horizontal.active * 4;
@@ -2826,6 +2833,17 @@ bool NativeGopDisplay::installDpHead(const pianodpd::Head &head)
         return false;
     }
     fDpMode = head;
+    if (fSwapTimeline) {
+        auto &published = fSwapTimeline->dpModes;
+        published = {};
+        const uint32_t n = modes.list && modes.count
+            ? (modes.count < pianodp::kMaxExternalTimingModes ? modes.count : pianodp::kMaxExternalTimingModes) : 0;
+        for (uint32_t i = 0; i < n; ++i) published.list[i] = modes.list[i];
+        published.count = n;
+        published.nativeIndex = modes.nativeIndex;
+        published.nativeWidth = modes.nativeWidth;
+        published.nativeHeight = modes.nativeHeight;
+    }
     fVideo.v_width = mode.horizontal.active;
     fVideo.v_height = mode.vertical.active;
     fVideo.v_rowBytes = stride;
@@ -2836,7 +2854,8 @@ bool NativeGopDisplay::installDpHead(const pianodpd::Head &head)
         ram->release();
         return false;
     }
-    pianodpd::Request confirmed;
+    pianodpd::Request &confirmed = fSwapTimeline->dpHeadConfirm;
+    confirmed = pianodpd::Request{};
     if (queryDpHead(confirmed) != kIOReturnSuccess || confirmed.head.generation != head.generation ||
         !fDpState.observe(confirmed.head).plug) {
         ram->release();
@@ -2865,7 +2884,10 @@ void NativeGopDisplay::dpHeadChanged(OSObject *owner, IOInterruptEventSource *, 
 
 bool NativeGopDisplay::pollDpHead()
 {
-    pianodpd::Request request;
+    if (!fSwapTimeline)
+        return false;
+    auto &request = fSwapTimeline->dpHeadQuery;
+    request = pianodpd::Request{};
     const IOReturn result = queryDpHead(request);
     if (result != kIOReturnSuccess)
         return false;
@@ -2883,7 +2905,7 @@ bool NativeGopDisplay::pollDpHead()
         return true;
     }
     if (!fPlugged) {
-        installDpHead(head);
+        installDpHead(head, request.modes);
         return false;
     }
     if (fWaitingSwap)
@@ -7895,31 +7917,66 @@ bool NativeGopDisplay::createDisplayAttributes()
         }
     }
     uint32_t width = static_cast<uint32_t>(fVideo.v_width), height = static_cast<uint32_t>(fVideo.v_height);
+    // The physical DP head publishes the real supported-mode list (each timing's own raster and ID) and keeps the EDID's
+    // true native size for NativeFormat*, not the currently driven mode's size.
+    const pianodp::DpExternalTiming *dpList = nullptr;
+    uint32_t dpModeCount = 0;
+    if (fPhysical) {
+        if (fDpMode.generation && fSwapTimeline && fSwapTimeline->dpModes.count) {
+            dpModeCount = fSwapTimeline->dpModes.count < pianodp::kMaxExternalTimingModes
+                ? fSwapTimeline->dpModes.count : pianodp::kMaxExternalTimingModes;
+            dpList = fSwapTimeline->dpModes.list;
+        } else {
+            dpModeCount = 1; // pre-connect placeholder: one 1080p60 test timing
+        }
+    }
+    const unsigned elementCount = fPhysical ? dpModeCount : gopmodes::count(fDynamicRefresh, fNativeModes);
+    uint32_t nativeWidth = width, nativeHeight = height;
+    if (fPhysical && fDpMode.generation && fSwapTimeline && fSwapTimeline->dpModes.nativeWidth &&
+        fSwapTimeline->dpModes.nativeHeight) {
+        nativeWidth = fSwapTimeline->dpModes.nativeWidth;
+        nativeHeight = fSwapTimeline->dpModes.nativeHeight;
+    }
     bool done = false;
     OSDictionary *attributes = OSDictionary::withCapacity(16), *product = OSDictionary::withCapacity(8);
     OSDictionary *chromaticity = OSDictionary::withCapacity(3), *whitePoint = point(20493, 21561);
     OSDictionary *transport = OSDictionary::withCapacity(2), *sourceLimits = OSDictionary::withCapacity(5);
     OSDictionary *scalingLimits = OSDictionary::withCapacity(2), *numLayers = OSDictionary::withCapacity(1);
-    OSArray *colors = OSArray::withCapacity(1), *timings = OSArray::withCapacity(gopmodes::count(fDynamicRefresh, fNativeModes));
+    OSArray *colors = OSArray::withCapacity(1), *timings = OSArray::withCapacity(elementCount);
     OSArray *timingColors = OSArray::withCapacity(1);
     OSObject *color = ioavColorWithCapabilities(2, 8, 0, 0, 0, 16, false, nullptr, nullptr, nullptr, nullptr);
     do {
         if (!attributes || !product || !chromaticity || !whitePoint || !transport || !sourceLimits || !scalingLimits || !numLayers || !colors ||
-            !timings || !timingColors || !color)
+            !timings || !timingColors || !color || !elementCount)
             break;
         at<uint64_t>(color, kElementID) = kColorID;
         at<uint32_t>(color, kElementScore) = kColorID;
         if (!colors->setObject(color) || !timingColors->setObject(color))
             break;
-        for (unsigned i = 0; i < gopmodes::count(fDynamicRefresh, fNativeModes); ++i) {
-            const auto timing = gopmodes::timing(fDynamicRefresh, fRefreshHz, i);
-            const auto *mode = fDpuModeHz ? pianodpu::modes::modeByHz(timing.hz) : nullptr;
-            const auto *dp = fPhysical ? (fDpMode.generation ? &fDpMode.mode : &pianodp::kTest1080p60) : nullptr;
-            const uint32_t id = dp ? pianodp::kFirstExternalTimingId : timing.id;
-            if (!appendTiming(timings, timingColors, id, width, height, timing.hz, mode, dp))
-                break;
+        if (fPhysical) {
+            if (dpList) {
+                for (uint32_t i = 0; i < dpModeCount; ++i) {
+                    const auto &t = dpList[i];
+                    const unsigned hz = (t.refresh16_16 + 32768) >> 16;
+                    if (!appendTiming(timings, timingColors, pianodp::kFirstExternalTimingId + i, t.horizontal.active,
+                                      t.vertical.active, hz, nullptr, &t))
+                        break;
+                }
+            } else {
+                const auto timing = gopmodes::timing(fDynamicRefresh, fRefreshHz, 0);
+                if (!appendTiming(timings, timingColors, pianodp::kFirstExternalTimingId, width, height, timing.hz, nullptr,
+                                  &pianodp::kTest1080p60))
+                    break;
+            }
+        } else {
+            for (unsigned i = 0; i < gopmodes::count(fDynamicRefresh, fNativeModes); ++i) {
+                const auto timing = gopmodes::timing(fDynamicRefresh, fRefreshHz, i);
+                const auto *mode = fDpuModeHz ? pianodpu::modes::modeByHz(timing.hz) : nullptr;
+                if (!appendTiming(timings, timingColors, timing.id, width, height, timing.hz, mode, nullptr))
+                    break;
+            }
         }
-        if (timings->getCount() != gopmodes::count(fDynamicRefresh, fNativeModes))
+        if (timings->getCount() != elementCount)
             break;
         // The serial number is the size: WindowServer keeps the chosen mode per display identity. LegacyManufacturerID is the EDID
         // vendor code of the three letters ("XMI": 24 << 10 | 13 << 5 | 9 = 0x61a9), what a panel's EDID gives IOMFB and what
@@ -7954,8 +8011,9 @@ bool NativeGopDisplay::createDisplayAttributes()
               appendNumber(attributes, "ContinuousFrequencySupport", 3) &&
               appendNumber(attributes, "MaxHorizontalImageSize", (fWidthMM + 5) / 10) &&
               appendNumber(attributes, "MaxVerticalImageSize", (fHeightMM + 5) / 10) &&
-              appendNumber(attributes, "NativeFormatHorizontalPixels", width) && appendNumber(attributes, "NativeFormatVerticalPixels", height) &&
-              appendNumber(attributes, "PreciseAspectRatio", (static_cast<uint64_t>(width) << 16) / height)))
+              appendNumber(attributes, "NativeFormatHorizontalPixels", nativeWidth) &&
+              appendNumber(attributes, "NativeFormatVerticalPixels", nativeHeight) &&
+              appendNumber(attributes, "PreciseAspectRatio", (static_cast<uint64_t>(nativeWidth) << 16) / (nativeHeight ? nativeHeight : 1))))
             break;
         if (!(appendString(transport, "Upstream", "Other") && appendString(transport, "Downstream", "Other")))
             break;
@@ -8093,8 +8151,11 @@ IOReturn NativeGopDisplay::publishInitialMode()
     at<uint32_t>(this, kDisplayHeight) = static_cast<uint32_t>(fVideo.v_height);
     setProperty("DisplayWidth", fVideo.v_width, 32);
     setProperty("DisplayHeight", fVideo.v_height, 32);
+    uint32_t modeId = kTimingID;
+    if (fPhysical)
+        modeId = fDpMode.generation && fDpMode.timingId ? fDpMode.timingId : pianodp::kFirstExternalTimingId;
     const bool modePublished = fDynamicRefresh ? setProperty(fModeIDKey, fModeIDs->getObject(0)) :
-        setProperty("DPTimingModeId", fPhysical ? pianodp::kFirstExternalTimingId : kTimingID, 32);
+        setProperty("DPTimingModeId", modeId, 32);
     if (!modePublished && (fDpuModeHz || fPhysical))
         return kIOReturnNoResources;
     if (fDpuNightShift)
@@ -8107,8 +8168,13 @@ IOReturn NativeGopDisplay::publishInitialMode()
 IOReturn NativeGopDisplay::set_digital_out_mode(unsigned int colorID, unsigned int timingID)
 {
     if (fPhysical) {
-        return colorID == kColorID && timingID == pianodp::kFirstExternalTimingId ?
-            kIOReturnSuccess : kIOReturnBadArgument;
+        uint32_t count = 1; // pre-connect placeholder (ID 1000); afterwards the published supported list
+        if (fDpMode.generation && fSwapTimeline && fSwapTimeline->dpModes.count)
+            count = fSwapTimeline->dpModes.count < pianodp::kMaxExternalTimingModes
+                ? fSwapTimeline->dpModes.count : pianodp::kMaxExternalTimingModes;
+        return colorID == kColorID && count && timingID >= pianodp::kFirstExternalTimingId &&
+                       timingID < pianodp::kFirstExternalTimingId + count
+                   ? kIOReturnSuccess : kIOReturnBadArgument;
     }
     const auto selection = gopmodes::select(fDynamicRefresh, 0, colorID, timingID, fNativeModes);
     if (selection.action == gopmodes::Action::badColor)

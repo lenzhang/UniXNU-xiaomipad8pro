@@ -464,12 +464,14 @@ IOReturn dpScanoutRequest(void *request, const void *connection, const void *sou
   OSObject *release = nullptr;
   IOReturn status = kIOReturnSuccess;
   r->head = {};
+  r->modes = {};
   r->result = Result::offline;
   switch (r->action) {
   case Action::query:
     gLive.querying = true;
     gLive.queryBusy = false;
     r->head = gScanout.head();
+    r->modes = r->head.generation ? gScanout.headModes() : pianodpd::HeadModes{};
     gLive.querying = false;
     if (gLive.queryBusy) status = kIOReturnBusy;
     else if (!r->head.generation) gScanout.revoke();
