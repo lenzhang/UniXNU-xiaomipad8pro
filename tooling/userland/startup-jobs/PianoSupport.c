@@ -53,6 +53,7 @@ struct Child {
 #define NS UINT64_C(1000000000)
 #define PREFERENCES "/Library/Preferences/com.unixnu.piano.startup-disabled"
 #define TRANSITION "/Library/Preferences/com.unixnu.piano.startup-transition"
+#define MIGRATED "/Library/Preferences/com.unixnu.piano.startup-migrated"
 
 static bool present(const char *directory, const char *label)
 {
@@ -280,6 +281,38 @@ static void read_disabled(bool disabled[COUNT(tasks)])
     fclose(file);
 }
 
+static int read_migrated(enum Scope scope, bool disabled[COUNT(tasks)])
+{
+    FILE *file = fopen(MIGRATED, "r");
+    if (!file)
+        return errno == ENOENT ? 0 : errno;
+    char domain[32];
+    if (scope == SYSTEM)
+        strlcpy(domain, "system", sizeof(domain));
+    else
+        snprintf(domain, sizeof(domain), "gui/%u", scope == LOGINWINDOW ? 0 : getuid());
+    char *line = NULL;
+    size_t capacity = 0;
+    while (getline(&line, &capacity, file) >= 0) {
+        char *cursor = line;
+        const char *entry_domain = strsep(&cursor, " ");
+        const char *label = strsep(&cursor, " ");
+        const char *state = strsep(&cursor, " \t\r\n");
+        if (!label || !state || strcmp(entry_domain, domain) ||
+            (strcmp(state, "disabled") && strcmp(state, "default-off") &&
+             strcmp(state, "pending") && strcmp(state, "unregistered")))
+            continue;
+        for (size_t i = 0; i < COUNT(tasks); i++) {
+            if (!strcmp(label, tasks[i].label))
+                disabled[i] = true;
+        }
+    }
+    int result = ferror(file) ? EIO : 0;
+    free(line);
+    fclose(file);
+    return result;
+}
+
 // A one-shot remains consumed for its boot or Aqua audit session when the
 // supervisor restarts. An explicit install refresh may run a changed payload.
 static int session_directory(enum Scope scope, char *identity, size_t capacity)
@@ -430,13 +463,16 @@ static int supervise(enum Scope scope)
     if (scope != LOGINWINDOW && directory < 0)
         syslog(LOG_WARNING, "cannot open session task state: %m");
     read_disabled(disabled);
+    int migration_error = read_migrated(scope, disabled);
+    if (migration_error)
+        return migration_error;
     uint64_t now = uptime();
     for (size_t i = 0; i < COUNT(tasks); i++) {
         const struct Task *task = &tasks[i];
         if (task->scope != scope || legacy_owns(task))
             continue;
         if (disabled[i]) {
-            syslog(LOG_NOTICE, "%s: disabled for debugging", task->label);
+            syslog(LOG_NOTICE, "%s: disabled by startup preferences", task->label);
             continue;
         }
         enabled[i] = true;

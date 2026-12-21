@@ -9,6 +9,17 @@ enum LoginItems {
   static let main = "main"
   static let mainOptOutKey = "MonitorLaunchAtLoginOptOut"
 
+  static func migratedAgents(available: Set<String>) -> Set<String> {
+    let path = "/usr/local/libexec/piano-startup-retired.tsv"
+    guard let catalog = try? String(contentsOfFile: path, encoding: .utf8) else { return [] }
+    return Set(catalog.split(separator: "\n").compactMap { line in
+      let columns = line.split(separator: "\t", maxSplits: 1)
+      guard columns.count == 2, columns[0] == "aqua" else { return nil }
+      let name = String(columns[1]) + ".plist"
+      return available.contains(name) ? nil : name
+    })
+  }
+
   static func setMainEnabled(_ enabled: Bool) throws {
     if enabled { try SMAppService.mainApp.register() }
     else { try SMAppService.mainApp.unregister() }
@@ -74,9 +85,10 @@ enum LoginItems {
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     let url = folder.appendingPathComponent("login-items-v1.plist")
     let mainOptOut = UserDefaults.standard.bool(forKey: mainOptOutKey)
+    let migrated = migratedAgents(available: available)
     if command == "--verify-login-items" {
       let receipt = try PropertyListDecoder().decode(Receipt.self, from: Data(contentsOf: url))
-      guard receipt.configured == desired else { throw Failure("installed login-item profile differs") }
+      guard receipt.configured.subtracting(migrated) == desired else { throw Failure("installed login-item profile differs") }
       for name in desired {
         let current = status(name)
         // The in-app toggle unregisters mainApp. A system-settings opt-out of a
@@ -90,18 +102,21 @@ enum LoginItems {
     }
     guard command != "--revert-login-items" || desired.isEmpty else { throw Failure("unexpected revert arguments") }
     try configure(desired, receiptURL: url, removing: command == "--revert-login-items",
-                  mainOptOut: mainOptOut, status: status, register: register,
+                  mainOptOut: mainOptOut, preserving: migrated, status: status, register: register,
                   unregister: { try service($0).unregister() })
     if desired.contains(main) && status(main) == .enabled { print("main-enabled") }
   }
 
   static func configure(_ desired: Set<String>, receiptURL url: URL, removing: Bool,
-                        mainOptOut: Bool = false, status: (String) -> SMAppService.Status, register: (String) throws -> Void,
+                        mainOptOut: Bool = false, preserving: Set<String> = [],
+                        status: (String) -> SMAppService.Status, register: (String) throws -> Void,
                         unregister: (String) throws -> Void) throws {
     var receipt = try FileManager.default.fileExists(atPath: url.path)
       ? PropertyListDecoder().decode(Receipt.self, from: Data(contentsOf: url)) : Receipt()
     func save() throws { try PropertyListEncoder().encode(receipt).write(to: url, options: .atomic) }
-    for name in receipt.configured.union(receipt.added).subtracting(desired).sorted() {
+    // Retain the SM record and ownership receipt for legacy Aqua agents so
+    // restoring their sealed definitions can recover the user's approval.
+    for name in receipt.configured.union(receipt.added).subtracting(desired).subtracting(preserving).sorted() {
       // A missing BTM record (.notFound) has nothing to unregister, same as .notRegistered.
       if receipt.added.contains(name) {
         let current = status(name)
@@ -141,7 +156,7 @@ enum LoginItems {
       receipt.configured.insert(name)
       try save()
     }
-    if removing {
+    if removing && receipt.configured.isEmpty && receipt.added.isEmpty {
       if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
     } else if !FileManager.default.fileExists(atPath: url.path) {
       try save()  // A deliberately empty initial profile is also a completed installation.

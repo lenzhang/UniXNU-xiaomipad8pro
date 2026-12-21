@@ -88,6 +88,7 @@ STARTUP_BIN=/usr/local/libexec/PianoSupport
 STARTUP_BACKUP=$STATE/startup-legacy
 STARTUP_RESTART=$STATE/startup-restart
 STARTUP_TRANSITION=$R/Library/Preferences/com.unixnu.piano.startup-transition
+STARTUP_CHOICES=$R/Library/Preferences/com.unixnu.piano.startup-migrated
 STARTUP_SYSTEM=com.unixnu.piano-system-support
 STARTUP_AQUA=com.unixnu.piano-session-support
 STARTUP_LOGINWINDOW=com.unixnu.piano-loginwindow-support
@@ -244,14 +245,24 @@ retirement_gui_domains() {
   } | awk 'NF && !seen[$0]++'
 }
 
-startup_aqua_domains() {
-  local accounts processes domain rc detail
+startup_gui_candidates() {
+  local accounts processes
   accounts=$(local_login_accounts) || return 1
   # Fast-switched local users and logged-in directory users may both be
   # absent from /dev/console. Probe only UIDs that can have an Aqua domain.
   processes=
   if [ -z "$R" ]; then processes=$(/bin/ps -axo uid=) || return 1; fi
-  for domain in $(retirement_gui_domains "$STARTUP_AQUA" "$accounts$NL$processes"); do
+  {
+    printf '%s\n' gui/0 gui/501
+    domain_of agent "$STARTUP_AQUA"
+    printf '%s\n' "$accounts" "$processes" | awk '$NF ~ /^[0-9]+$/ && $NF >= 501 {print "gui/" $NF}'
+  } | awk 'NF && !seen[$0]++'
+}
+
+startup_aqua_domains() {
+  local candidates domain rc detail
+  candidates=$(startup_gui_candidates) || return 1
+  for domain in $candidates; do
     [ "$domain" != gui/0 ] || continue
     rc=0
     detail=$(LC_ALL=C launchctl print "$domain" 2>&1) || rc=$?
@@ -620,12 +631,11 @@ swap_vm_on=$(policy_unit_on piano-swap-vm "$SWAP_VM" "$SWAP_VM_DAEMON" daemon "$
   { say 'swap vm: incomplete or invalid unit; hook refused'; exit 1; }
 
 startup_stop() {
-  local scope="$1" name="$2" accounts domains="${3:-}" domain detail
+  local scope="$1" name="$2" domains="${3:-}" domain detail
   if [ "$scope" = system ]; then
     domains=system
   elif [ -z "$domains" ]; then
-    accounts=$(local_login_accounts) || return 1
-    domains=$(retirement_gui_domains "$name" "$accounts")
+    domains=$(startup_gui_candidates) || return 1
   fi
   for domain in $domains; do
     if ! detail=$(bootout_if_loaded "$domain/$name" 2>&1); then
@@ -636,9 +646,8 @@ startup_stop() {
 }
 
 startup_stop_legacy() {
-  local scope name path accounts domains previous=
-  accounts=$(local_login_accounts) || return 1
-  domains=$(retirement_gui_domains '' "$accounts")
+  local scope name path domains previous=
+  domains=$(startup_gui_candidates) || return 1
   while read -r scope name path; do
     [ "$name" != "$previous" ] || continue
     startup_stop "$scope" "$name" "$domains" || return 1
@@ -769,6 +778,213 @@ startup_publish_monitor() {
   startup_sync "$R/Applications"
 }
 
+# Keep only the fields shared by the choice migration and the installed
+# Login Items check. In particular, never log UUIDs or other apps' records.
+startup_btm() {
+  local dump
+  dump=$(LC_ALL=C sfltool dumpbtm) || return 1
+  printf '%s\n' "$dump" | LC_ALL=C awk '
+    function record( id) {
+      id=identifier
+      sub(/^(0x[0-9a-fA-F]+|[0-9]+)[.]/,"",id)
+      if (url ~ /PianoMonitor[.]app\/Contents\/Library\/LaunchAgents\/|^Contents\/Library\/LaunchAgents\//) {
+        id=url; sub(/^.*\//,"",id); sub(/[.]plist\/?$/,"",id)
+      }
+      if (id ~ /^com[.]unixnu[.]piano[A-Za-z0-9_.-]*$/ && type != "")
+        print uid, id, type, enabled && allowed ? "enabled" : "blocked"
+      identifier=url=type=""; enabled=allowed=0
+    }
+    /^[[:space:]]*Records for UID -?[0-9]+/ {
+      if (stores) record()
+      stores++; uid=$4; sub(/:.*/,"",uid); next
+    }
+    /^[[:space:]]*#[0-9]+:[[:space:]]*$/ {record(); next}
+    {sub(/^[[:space:]]*/,"")}
+    /^Identifier:/ {identifier=$2}
+    /^URL:/ {url=$2}
+    /^Type: legacy daemon/ {type="daemon"}
+    /^Type: legacy agent/ {type="loose-agent"}
+    /^Type: agent[[:space:]]/ {type="bundled-agent"}
+    /^Type: app[[:space:]]/ {type="app"}
+    /^Disposition:/ {
+      enabled=($0 ~ /[\[,][[:space:]]*enabled[,\]]/)
+      allowed=($0 ~ /[\[,][[:space:]]*allowed[,\]]/)
+    }
+    END {record(); if (!stores) exit 1}'
+}
+
+startup_user_app() {
+  launchctl asuser "$1" sudo -H -u "#$1" "$R$MONITOR_APP/Contents/MacOS/PianoMonitor" --login-status
+}
+
+startup_override_list() {
+  local domain=$1 detail rc=0
+  detail=$(LC_ALL=C launchctl print-disabled "$domain" 2>&1) || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    launchctl_print_absent "$rc" "$detail" && [ "$domain" != system ]
+    return
+  fi
+  printf '%s\n' "$detail" | awk '$2 == "=>" {
+    gsub(/"/,"",$1); sub(/[,;]$/,"",$3)
+    if ($3 ~ /^(disabled|true)$/) print $1, "disabled"
+    else if ($3 ~ /^(enabled|false)$/) print $1, "enabled"
+  }'
+}
+
+startup_snapshot_choices() {
+  local domains live domain uid scope job_scope name path bundle loose overrides status state btm
+  [ ! -f "$STARTUP_CHOICES" ] || return 0
+  domains=$(startup_gui_candidates) && live=$(startup_aqua_domains) || return 1
+  btm=
+  if [ -z "$R" ]; then btm=$(startup_btm) || return 1; fi
+  rm -f "$STARTUP_CHOICES.new" || return 1
+  for domain in system $domains; do
+    status=
+    uid=${domain#gui/}
+    case "$domain" in
+      system) scope=system; overrides=$(startup_override_list system) || return 1 ;;
+      gui/0)
+        scope=loginwindow
+        overrides=$(startup_override_list gui/0) || return 1
+        if [ -z "$overrides" ]; then overrides=$(startup_override_list user/0) || return 1; fi ;;
+      *)
+        scope=aqua
+        overrides=$(startup_override_list "$domain") || return 1
+        if [ -z "$overrides" ]; then overrides=$(startup_override_list "user/$uid") || return 1; fi
+        if [ -d "$R$LOGIN_JOB_DIR" ]; then
+          case "$NL$live$NL" in *"$NL$domain$NL"*)
+            status=$(startup_user_app "$uid") || return 1 ;;
+          *)
+            if launchctl print "user/$uid" > /dev/null 2>&1; then
+              status=$(startup_user_app "$uid") || return 1
+            fi ;;
+          esac
+        fi ;;
+    esac
+    while read -r job_scope name path; do
+      [ "$job_scope" = "$scope" ] || continue
+      # Handle each Aqua label once, taking a usable loose definition into
+      # account even if its bundled form was deliberately left unregistered.
+      case "$path" in "$LOGIN_JOB_DIR/"*) continue ;; esac
+      bundle=$R$LOGIN_JOB_DIR/$name.plist
+      loose=$R$path
+      [ -f "$loose" ] || { [ "$scope" = aqua ] && [ -f "$bundle" ]; } || continue
+      state=$(printf '%s\n' "$overrides" | awk -v n="$name" '$1==n {print $2; exit}')
+      if [ "$state" != disabled ]; then
+        if [ -f "$loose" ] && { [ "$state" = enabled ] ||
+          [ "$(/usr/bin/plutil -extract Disabled raw -o - "$loose" 2>/dev/null)" != true ]; }; then
+          state=enabled
+        elif [ "$scope" = aqua ] && [ -f "$bundle" ]; then
+          state=$(printf '%s\n' "$status" | awk -v n="$name.plist" '$1==n {sub(/^status=/,"",$2); print $2; exit}')
+          if [ -z "$state" ]; then
+            state=$(printf '%s\n' "$btm" | awk -v u="$uid" -v n="$name" '
+              $1==u && $2==n && $3=="bundled-agent" {print ($4=="enabled" ? 1 : 2); exit}')
+          fi
+          case "$state" in 1) state=enabled ;; 2) state=pending ;; *) state=unregistered ;; esac
+        else
+          state=default-off
+        fi
+      fi
+      printf '%s %s %s\n' "$domain" "$name" "$state" || return 1
+    done <<EOF
+$startup_paths
+EOF
+  done > "$STARTUP_CHOICES.new" || return 1
+  chmod 0644 "$STARTUP_CHOICES.new" && mv -fh "$STARTUP_CHOICES.new" "$STARTUP_CHOICES"
+}
+
+startup_check_btm() {
+  local records domains domain status main= expected report
+  records=$(startup_btm) && domains=$(startup_aqua_domains) || return 1
+  if [ -x "$R$MONITOR_APP/Contents/MacOS/PianoMonitor" ]; then
+    for domain in $domains; do
+      status=$(startup_user_app "${domain#gui/}") || return 1
+      if printf '%s\n' "$status" | grep -Eq '^main status=[12]$'; then
+        main="$main ${domain#gui/}"
+      fi
+    done
+  fi
+  expected=$(awk -F '\t' -v app="$LOGIN_JOB_DIR/" -v aqua="$STARTUP_AQUA" -v active="${domains:+1}" '
+    $2 == "daemon" && $10 ~ /^com[.]unixnu[.]piano/ {print $10, "daemon", $3}
+    $2 == "agent" && $10 ~ /^com[.]unixnu[.]piano/ {print $10, "loose-agent", ($10 == aqua && !active ? 0 : $3)}
+    index($9,app)==1 {label=$9; sub(/^.*\//,"",label); sub(/[.]plist$/,"",label); print label, "bundled-agent", 0}
+  ' "$S/manifest.tsv") || return 1
+  report=$(printf '%s\n' "$records" | BTM_EXPECTED="$expected" BTM_LEGACY="$startup_paths" awk -v main="$main" '
+    BEGIN {
+      n=split(ENVIRON["BTM_EXPECTED"],lines,"\n")
+      for (i=1;i<=n;i++) {
+        split(lines[i],fields," ")
+        key=fields[1] SUBSEP fields[2]
+        known[key]=1
+        if (fields[3]==1) required[key]=fields[1] " (" fields[2] ")"
+      }
+      n=split(ENVIRON["BTM_LEGACY"],lines,"\n")
+      for (i=1;i<=n;i++) {split(lines[i],fields," "); retired[fields[2]]=1}
+      n=split(main,users," ")
+      for (i=1;i<=n;i++) if (users[i]!="") monitor[users[i]]=1
+    }
+    NF {
+      key=$2 SUBSEP $3
+      if ($2 in retired) {print "retired record " $2 " in UID " $1; next}
+      if (key in known) {
+        if (seen[$1,key]++) print "duplicate record " $2 " in UID " $1
+        if ($3!="daemon" || $1==-2) delete required[key]
+      } else if (($3=="daemon" || $3=="loose-agent") &&
+                 $2!="com.unixnu.pianosnap" && $2!="com.unixnu.piano-userland-bootstrap") {
+        print "unexpected legacy record " $2 " in UID " $1
+      }
+      if ($2=="com.unixnu.piano-monitor" && $3=="app") delete monitor[$1]
+    }
+    END {
+      for (key in required) print "missing " required[key]
+      for (uid in monitor) print "missing PianoMonitor app in UID " uid
+    }') || return 1
+  if [ -n "$report" ]; then
+    while IFS= read -r line; do say "Login Items verification: $line"; done <<EOF
+$report
+EOF
+    return 1
+  fi
+}
+
+startup_restore_choices() {
+  local domain name state btm=
+  [ -f "$STARTUP_CHOICES" ] || return 0
+  if [ -z "$R" ]; then btm=$(startup_btm) || return 1; fi
+  while read -r domain name state; do
+    case "$domain:$state" in
+      gui/[1-9]*:pending|gui/[1-9]*:unregistered)
+        # Keep an existing pending SM record in charge of approval. If there
+        # is no such record, fail closed before the old job can be published.
+        if [ "$state" = pending ] && printf '%s\n' "$btm" | awk -v u="${domain#gui/}" -v n="$name" '
+          $1==u && $2==n && $3=="bundled-agent" && $4=="blocked" {found=1} END {exit !found}'; then
+          continue
+        fi
+        LC_ALL=C launchctl disable "user/${domain#gui/}/$name" || return 1
+        say "$name: preserved the prior Aqua opt-out in $domain" ;;
+    esac
+  done < "$STARTUP_CHOICES"
+}
+
+startup_restore_pending() {
+  local domains domain status name pending
+  [ -f "$STARTUP_CHOICES" ] && [ -x "$R$MONITOR_APP/Contents/MacOS/PianoMonitor" ] || return 0
+  domains=$(startup_aqua_domains) || return 1
+  for domain in $domains; do
+    pending=$(awk -v d="$domain" '$1==d && $3=="pending" {print $2}' "$STARTUP_CHOICES") || return 1
+    [ -n "$pending" ] || continue
+    status=$(startup_user_app "${domain#gui/}") || return 1
+    for name in $pending; do
+      # After the old bundle is back, SM can see its native pending record
+      # even on systems where dumpbtm omits embedded items.
+      if printf '%s\n' "$status" | grep -qxF "$name.plist status=2" &&
+         disabled "$domain" "$name"; then
+        LC_ALL=C launchctl enable "user/${domain#gui/}/$name" || return 1
+      fi
+    done
+  done
+}
+
 startup_finish() {
   if [ "$startup_direction" = upgrade ]; then
     # Both the fallback definitions and their executable must reach durable
@@ -777,8 +993,9 @@ startup_finish() {
       startup_sync "$STATE" && startup_publish_monitor &&
       startup_retire && startup_stop_legacy && startup_sync "$R/Library" || return 1
   else
-    startup_publish_monitor && startup_restore_overlays &&
+    startup_publish_monitor && startup_restore_pending && startup_restore_overlays &&
       startup_sync "$R/Library" && startup_sync "$STATE" || return 1
+    rm -f "$STARTUP_CHOICES" || return 1
   fi
   if [ -n "$startup_monitor" ]; then rm -rf "$startup_monitor" || return 1; fi
   rm -f "$STARTUP_TRANSITION"
@@ -815,6 +1032,12 @@ if [ "$MODE" != --check ]; then
         mv -fh "$STARTUP_BACKUP/paths.new" "$STARTUP_BACKUP/paths" || exit 1
     fi
     startup_begin || { say 'startup job handoff could not begin'; exit 1; }
+    if [ "$startup_direction" = upgrade ]; then
+      startup_snapshot_choices || { say 'startup job handoff could not capture legacy choices'; exit 1; }
+    else
+      startup_restore_choices && startup_sync "$STATE" ||
+        { say 'startup job handoff could not restore legacy choices'; exit 1; }
+    fi
   fi
   quarantine_bundle_extras before-install || { write_last_log; exit 1; }
   : > "$STATE/receipt.tsv.new" || exit 1
@@ -1451,6 +1674,10 @@ if [ -f "$STARTUP_RESTART" ]; then
   elif [ "$FAILED" = 0 ]; then
     rm -f "$STARTUP_RESTART" || FAILED=1
   fi
+fi
+
+if [ "$MODE" = --check ] && [ -n "$startup_paths" ] && [ -z "$R" ]; then
+  startup_check_btm || { say 'Login Items verification failed'; FAILED=1; }
 fi
 
 # Complete registration for an existing Aqua session before returning from a
