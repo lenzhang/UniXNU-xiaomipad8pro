@@ -599,6 +599,10 @@ def installed_userland(kit, step):
             or record['archive_sha256'] != pins['archive_sha256']
             or digest(live / 'kernel.macho.trustcache') != pins['trust_sha256']):
         raise SystemExit(f'{live}: the stage, archive or trust cache differs from the installed kit pins')
+    with tarfile.open(live / 'userland-update.tar') as archive:
+        member = archive.getmember('userland/SHA256SUMS')
+        if not member.isfile() or archive.extractfile(member).read() != (live / 'staging/SHA256SUMS').read_bytes():
+            raise SystemExit(f'{live}: the rollback archive describes a different staging tree')
     return live
 
 
@@ -1388,6 +1392,11 @@ def main():
     assert installed == prior_hashes | {bytes.fromhex(cdhash) for cdhash in wanted}
     untrusted = sorted(cdhash for cdhash in overlay if bytes.fromhex(cdhash) not in installed)
     assert not untrusted
+    manifest_sha = stage.sha(tree['manifest.tsv'][0])
+    desktop = {}
+    if tip and old_record.get('desktop'):
+        desktop['desktop_bundle_cdhashes'] = stage.verify_archive(
+            live / 'userland-update.tar', {value.hex() for value in installed}, manifest_sha=manifest_sha)
     if fastrpc_tools:
         # Every FastRPC Mach-O the release installs is in the trust cache it ships.
         assert all(bytes.fromhex(entry['cdhash']) in installed for entry in fastrpc_tools.values() if 'cdhash' in entry)
@@ -1449,7 +1458,8 @@ def main():
                              'metal': provenance, 'direct_a830': standalone, 'vtenc_probe': vtenc,
                              'fastrpc_host_tools': fastrpc, 'installed_trust': trust_base,
                              'installed_trust_sha256': stage.sha(prior_cache),
-                             'desktop_manifest_sha256': stage.sha(tree['manifest.tsv'][0]),
+                             'desktop_manifest_sha256': manifest_sha,
+                             **desktop,
                              'predecessor': {'archive_sha256': old_record['archive_sha256'],
                                              'stage_sums_sha256': digest(prior / 'staging/SHA256SUMS')},
                              'stage_delta': {'gpu_bundle': BUNDLE, 'standalone_directory': BENCH_DEST,
