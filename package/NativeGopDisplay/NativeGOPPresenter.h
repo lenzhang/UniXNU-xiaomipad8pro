@@ -32,7 +32,7 @@ bool needsRepair(IOMemoryMap *, bool consume);
 // (their action runs swap_begin_gated again). A source is unregistered before it leaves its work loop: no end fires it after that.
 namespace gophold {
 
-Verdict check(uint64_t submittedAt, uint64_t now, uint64_t guard);
+Verdict check(uint64_t submittedAt, Time now, uint64_t guard);
 Stats snapshot(unsigned *outstanding);
 bool registerKick(IOInterruptEventSource *);
 void unregisterKick(IOInterruptEventSource *);

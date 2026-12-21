@@ -106,12 +106,12 @@ static void testHolds(Fixture &f)
     uint64_t ticket = 0, echoed = 0;
     CHECK(native_gop_handoff_call(NGP_METHOD_HOLD, &f.owner, nullptr, 0, &ticket, sizeof(ticket)) == kIOReturnBadArgument);
     CHECK(hold(&f.owner, 0, &ticket) == kIOReturnSuccess && ticket);
-    const uint64_t submitted = mach_absolute_time();
+    const uint64_t submitted = mach_continuous_time();
     CHECK(gophold::check(submitted, submitted, ~0ull) == gophold::Verdict::wait);
     CHECK(hold(&f.stranger, ticket, &echoed) == kIOReturnNotFound && panel.interrupts == 0);
     CHECK(hold(&f.owner, ticket, &echoed) == kIOReturnSuccess && echoed == ticket);
     CHECK(panel.interrupts == 1 && external.interrupts == 1);
-    CHECK(gophold::check(submitted, mach_absolute_time(), ~0ull) == gophold::Verdict::go);
+    CHECK(gophold::check(submitted, mach_continuous_time(), ~0ull) == gophold::Verdict::go);
     CHECK(hold(&f.owner, ticket, &echoed) == kIOReturnNotFound);
     // An end while no swap waits fires nothing.
     CHECK(hold(&f.owner, 0, &ticket) == kIOReturnSuccess && hold(&f.owner, ticket, nullptr) == kIOReturnSuccess);
@@ -120,7 +120,7 @@ static void testHolds(Fixture &f)
     for (unsigned i = 0; i < gophold::kSlots; ++i)
         CHECK(hold(&f.owner, 0, &ticket) == kIOReturnSuccess);
     CHECK(hold(&f.owner, 0, &ticket) == kIOReturnNoResources);
-    CHECK(gophold::check(0, mach_absolute_time(), ~0ull) == gophold::Verdict::wait);
+    CHECK(gophold::check(0, mach_continuous_time(), ~0ull) == gophold::Verdict::wait);
     gophold::unregisterKick(&external);
     native_gop_handoff_closed(&f.owner);
     CHECK(panel.interrupts == 2 && external.interrupts == 1);

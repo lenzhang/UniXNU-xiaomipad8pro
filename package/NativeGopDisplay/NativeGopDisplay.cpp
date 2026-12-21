@@ -186,6 +186,7 @@ static constexpr size_t kSwapLayers = 1144;
 static constexpr size_t kSwapID = 1140;
 static constexpr size_t kSwapDropReasons = 1164;
 static constexpr size_t kSwapInfoA = 1072;
+static constexpr size_t kSwapSubmittedAt = 1080;  // swap_submit stores get_current_absolute_time() (continuous ticks) before queueing
 static constexpr size_t kSwapInfoB = 1136;
 static constexpr size_t kSwapMainSurface = 3336;
 static constexpr unsigned kSwapLayerCount = gopcompose::kLayers;
@@ -228,6 +229,7 @@ static constexpr size_t kSwapLayers = 984;         // bit 0: main surface, bit 1
 static constexpr size_t kSwapID = 980;             // u32: the swap's ID
 static constexpr size_t kSwapDropReasons = 1004;   // programmed when nothing but bit 3 is set, else dropped
 static constexpr size_t kSwapInfoA = 912;          // swap info words 3 and 4
+static constexpr size_t kSwapSubmittedAt = 920;   // as in k27.3, the family's own submission timestamp
 static constexpr size_t kSwapInfoB = 976;
 static constexpr size_t kSwapMainSurface = 2944;   // layer i's surface at + 8 * i
 static constexpr unsigned kSwapLayerCount = gopcompose::kLayers;
@@ -3131,10 +3133,10 @@ void NativeGopDisplay::observeTickets()
     // expired hold covers (it is dropped, never programmed).
     uint64_t guard = 0;
     nanoseconds_to_absolutetime(uint64_t(fGpuFenceWaitMs ? fGpuFenceWaitMs : 1000) * 1000000ull, &guard);
-    const uint64_t now = mach_absolute_time();
+    const gophold::Time now{mach_continuous_time(), mach_absolute_time()};
     for (; swap && count < gopticket::kSlots; swap = at<IOMFBSwapIORequest *>(swap, kSwapNext)) {
         const uint32_t swapID = at<uint32_t>(swap, kSwapID);
-        const bool held = gophold::check(fSubmitTimes.peek(swapID), now, guard) != gophold::Verdict::go;
+        const bool held = gophold::check(at<uint64_t>(swap, kSwapSubmittedAt), now, guard) != gophold::Verdict::go;
         seen[count++] = {swap, swapID, at<uint32_t>(swap, kSwapLayers), at<uint32_t>(swap, kSwapFenceReady), held};
         fSwapTimeline->hold.unticketed += held;
     }
@@ -3155,16 +3157,16 @@ bool NativeGopDisplay::clean_queue_gated()
 }
 
 // GopDisplayHold.h: whether the queue's head waits for a display hold taken before it was submitted (its frame's command buffer not
-// scheduled yet). The submission time is the one swap_submit recorded (0 when it has none: every outstanding hold counts). The hang guard
+// scheduled yet). The family stamps the queued request at submission. The hang guard
 // is the GPU fence wait's (native-gop-display-gpu-fence-ms): a hold that old no longer holds the display, and the swap it covers is
 // dropped here (the display keeps its last programmed image): its frame is not on the ring, so no fence read now could cover it.
 gophold::Verdict NativeGopDisplay::holdDefers(IOMFBSwapIORequest *swap)
 {
     const uint32_t swapID = at<uint32_t>(swap, kSwapID);
-    const uint64_t now = mach_absolute_time();
+    const gophold::Time now{mach_continuous_time(), mach_absolute_time()};
     uint64_t guard = 0;
     nanoseconds_to_absolutetime(uint64_t(fGpuFenceWaitMs ? fGpuFenceWaitMs : 1000) * 1000000ull, &guard);
-    switch (gophold::check(fSubmitTimes.peek(swapID), now, guard)) {
+    switch (gophold::check(at<uint64_t>(swap, kSwapSubmittedAt), now, guard)) {
     case gophold::Verdict::go:
         return gophold::Verdict::go;
     case gophold::Verdict::expired:

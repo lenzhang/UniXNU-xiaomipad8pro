@@ -71,6 +71,17 @@ static void testTable()
     assert(l.check(2500, 3002, guard) == Verdict::go);   // the late end put the frame on the ring: the newest fence covers it
 }
 
+static void testContinuousSubmissionAwakeGuard()
+{
+    Table table;
+    constexpr uint64_t guard = 1000;
+    assert(table.take(&ownerA, {10100, 100}));
+    assert(table.check(10099, {20150, 150}, guard) == Verdict::go);
+    assert(table.check(10100, {20150, 150}, guard) == Verdict::wait);
+    assert(table.check(10100, {21100, 1100}, guard) == Verdict::expired);
+    assert(table.stats.expired == 1);
+}
+
 // SOL review of S85A (12-21) P1: a frame whose lowering or submission fails after commitAndWaitUntilSubmitted returned ends its hold
 // as failed (kFailedEnd). The swaps it covers are dropped - never programmed on an earlier fence - up to the owner's next hold; later
 // frames program; the hold ends exactly once.
@@ -235,6 +246,7 @@ static void testModel()
 int main()
 {
     testTable();
+    testContinuousSubmissionAwakeGuard();
     testExpiredHoldDropsCoveredSwaps();
     testFailedHoldDropsCoveredSwaps();
     testModel();

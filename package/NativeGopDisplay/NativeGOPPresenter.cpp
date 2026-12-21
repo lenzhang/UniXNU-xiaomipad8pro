@@ -422,7 +422,7 @@ void kickLocked()
 
 } // namespace
 
-Verdict check(uint64_t submittedAt, uint64_t now, uint64_t guard)
+Verdict check(uint64_t submittedAt, Time now, uint64_t guard)
 {
     if (!holdLock)
         return Verdict::go;
@@ -490,8 +490,8 @@ IOReturn call(task_t task, const void *in, size_t inSize, void *out, size_t outS
     const bool taking = hold.ticket == 0;
     IOLockLock(holdLock);
     if (taking)
-        hold.ticket = table.take(task, mach_absolute_time());
-    else if (table.finish(task, hold.ticket, mach_absolute_time()))   // kFailedEnd: the frame failed, its swaps drop
+        hold.ticket = table.take(task, {mach_continuous_time(), mach_absolute_time()});
+    else if (table.finish(task, hold.ticket, {mach_continuous_time(), mach_absolute_time()}))   // kFailedEnd: its swaps drop
         kickLocked();
     else
         hold.ticket = 0;

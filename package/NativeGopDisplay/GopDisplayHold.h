@@ -36,6 +36,13 @@ constexpr unsigned kSlots = 8;
 
 enum class Verdict : uint8_t { go, wait, expired };
 
+// Submission ordering uses the family's continuous clock. The hang guard measures awake time.
+struct Time {
+    uint64_t continuous, absolute;
+    constexpr Time(uint64_t ticks) : Time(ticks, ticks) {}
+    constexpr Time(uint64_t continuous, uint64_t absolute) : continuous(continuous), absolute(absolute) {}
+};
+
 struct Stats {
     uint64_t taken = 0, ended = 0, refused = 0, strays = 0, dropped = 0, expired = 0;
     uint64_t late = 0;      // ends of expired (stale) holds
@@ -56,7 +63,7 @@ class Table {
     struct Entry {
         uint64_t ticket = 0;   // 0: free
         const void *owner = nullptr;
-        uint64_t takenAt = 0;
+        Time takenAt{0};
         bool stale = false;    // expired: no longer waited on, but its swaps are dropped
     };
     Entry fEntries[kSlots] = {};
@@ -106,7 +113,7 @@ class Table {
     // submitted between the two takes (the stale frame's); swaps after the later take are covered by its end.
     void clear(Entry &entry, uint64_t laterTakenAt)
     {
-        poison(entry.takenAt, laterTakenAt);
+        poison(entry.takenAt.continuous, laterTakenAt);
         entry = {};
         ++stats.cleared;
     }
@@ -114,7 +121,7 @@ class Table {
 public:
     Stats stats;
 
-    uint64_t take(const void *owner, uint64_t now)
+    uint64_t take(const void *owner, Time now)
     {
         if (owner)
             for (Entry &entry : fEntries)
@@ -144,11 +151,11 @@ public:
         } else {
             // The owner's FIFO moved past every stale hold it took earlier. Their frames' swaps stay dropped.
             for (Entry &entry : fEntries)
-                if (entry.ticket && entry.stale && entry.owner == owner && entry.takenAt < found->takenAt)
-                    clear(entry, found->takenAt);
-            if (owner != fLastEndOwner || found->takenAt > fLastEndTakenAt) {
+                if (entry.ticket && entry.stale && entry.owner == owner && entry.takenAt.continuous < found->takenAt.continuous)
+                    clear(entry, found->takenAt.continuous);
+            if (owner != fLastEndOwner || found->takenAt.continuous > fLastEndTakenAt) {
                 fLastEndOwner = owner;
-                fLastEndTakenAt = found->takenAt;
+                fLastEndTakenAt = found->takenAt.continuous;
             }
         }
         *found = {};
@@ -158,7 +165,7 @@ public:
     // The frame of the hold failed (lowering, allocation or submission error after the caller returned): resolve the hold once and
     // drop the swaps it covers - submitted from its take up to the owner's next hold (later frames, covered by their own holds), or
     // up to now without one. The display keeps its last programmed image; no fence read could cover the missing writes.
-    bool fail(const void *owner, uint64_t ticket, uint64_t now)
+    bool fail(const void *owner, uint64_t ticket, Time now)
     {
         Entry *found = nullptr;
         if (ticket)
@@ -169,21 +176,22 @@ public:
             ++stats.strays;
             return false;
         }
-        uint64_t until = now > found->takenAt ? now + 1 : found->takenAt + 1;
+        const uint64_t takenAt = found->takenAt.continuous;
+        uint64_t until = now.continuous > takenAt ? now.continuous + 1 : takenAt + 1;
         for (const Entry &entry : fEntries)
-            if (entry.ticket && entry.owner == owner && entry.takenAt > found->takenAt && entry.takenAt < until)
-                until = entry.takenAt;
+            if (entry.ticket && entry.owner == owner && entry.takenAt.continuous > takenAt && entry.takenAt.continuous < until)
+                until = entry.takenAt.continuous;
         for (Entry &entry : fEntries)   // as an end: the owner's FIFO moved past its earlier stale holds
-            if (entry.ticket && entry.stale && entry.owner == owner && entry.takenAt < found->takenAt)
-                clear(entry, found->takenAt);
-        poison(found->takenAt, until);
+            if (entry.ticket && entry.stale && entry.owner == owner && entry.takenAt.continuous < takenAt)
+                clear(entry, takenAt);
+        poison(takenAt, until);
         *found = {};
         ++stats.failed;
         return true;
     }
 
     // An NGP_METHOD_HOLD end as received: a plain ticket ends the hold, one with kFailedEnd fails it.
-    bool finish(const void *owner, uint64_t wire, uint64_t now)
+    bool finish(const void *owner, uint64_t wire, Time now)
     {
         return wire & kFailedEnd ? fail(owner, wire & ~kFailedEnd, now) : end(owner, wire);
     }
@@ -211,28 +219,30 @@ public:
     }
 
     // go: program it; wait: keep it queued; expired: drop it (a hold covering it expired before its frame reached the ring).
-    Verdict check(uint64_t submittedAt, uint64_t now, uint64_t guard)
+    Verdict check(uint64_t submittedAt, Time now, uint64_t guard)
     {
-        const uint64_t before = submittedAt && submittedAt <= now ? submittedAt : now;
+        const uint64_t before = submittedAt && submittedAt <= now.continuous ? submittedAt : now.continuous;
         const uint64_t abandonAfter = guard > UINT64_MAX / kAbandonGuards ? UINT64_MAX : guard * kAbandonGuards;
         for (Window &window : fPoison)
-            if (window.to && now > window.to && now - window.to >= abandonAfter)
+            if (window.to && now.continuous > window.to && now.continuous - window.to >= abandonAfter)
                 window = {};   // no queued swap is that old
         bool wait = false, expired = poisoned(submittedAt);
         for (Entry &entry : fEntries) {
-            if (!entry.ticket || entry.takenAt > before)
+            if (!entry.ticket || entry.takenAt.continuous > before)
                 continue;   // free, or taken after the swap was submitted (the next frame's): not this swap's
-            if (!entry.stale && now - entry.takenAt >= guard) {
+            // The caller may have sampled now just before another thread took the hold.
+            const uint64_t age = now.absolute >= entry.takenAt.absolute ? now.absolute - entry.takenAt.absolute : 0;
+            if (!entry.stale && age >= guard) {
                 entry.stale = true;
                 ++stats.expired;
-                if (entry.owner == fLastEndOwner && fLastEndTakenAt > entry.takenAt) {
+                if (entry.owner == fLastEndOwner && fLastEndTakenAt > entry.takenAt.continuous) {
                     clear(entry, fLastEndTakenAt);   // a later frame of the owner already reached the ring
                     expired |= !submittedAt || poisoned(submittedAt);
                     continue;
                 }
             }
-            if (entry.stale && now - entry.takenAt >= abandonAfter) {
-                poison(entry.takenAt, now);
+            if (entry.stale && age >= abandonAfter) {
+                poison(entry.takenAt.continuous, now.continuous);
                 entry = {};
                 ++stats.abandoned;
                 expired |= !submittedAt || poisoned(submittedAt);

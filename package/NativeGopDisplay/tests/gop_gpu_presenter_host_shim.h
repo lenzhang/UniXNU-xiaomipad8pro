@@ -94,6 +94,7 @@ inline uint64_t mach_absolute_time()
 {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
 }
+inline uint64_t mach_continuous_time() { return mach_absolute_time(); }
 inline void clock_interval_to_deadline(uint32_t value, uint32_t scale, uint64_t *out)
 {
     *out = mach_absolute_time() + uint64_t(value) * scale;
