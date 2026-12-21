@@ -945,17 +945,22 @@ void portWatch(Probe &pr, uint32_t seconds)
   note("port watch done: %u changes in %u s; USBSTS %08x", changes, seconds, gHal.rd(xhciAt(pr.x).op + kOpUsbSts));
 }
 
-// The end of a host session: the controller halted and reset (it forgets the rings); with piano-usbhost-back, device mode.
-bool hostEnd(Probe *pr, const SwitchResult &sw, bool back)
+// Stop every probed controller, including a partial start with an unconfirmed RUN.
+bool stopProbe(Probe *pr)
 {
-  // A failed RUN acknowledgement can still leave RS=1. Stop every probed
-  // controller, including partial starts, before changing role.
   if (pr && pr->x.sane) {
     const StopResult st = xhciStop(gHal, pr->x);
     note("xHCI stop: halted and reset: USBSTS %08x: %s", st.usbsts, st.ok ? "ok" : st.why);
     if (!st.ok) { stage(-20, "xHCI stop unconfirmed: device reclaim forbidden"); return false; }
     pr->running = false;
   }
+  return true;
+}
+
+// The end of a host session: the controller halted and reset (it forgets the rings); with piano-usbhost-back, device mode.
+bool hostEnd(Probe *pr, const SwitchResult &sw, bool back)
+{
+  if (!stopProbe(pr)) return false;
   if (!back) {
     note("host mode kept (piano-usbhost-back=0): the core stays in the host role until the next boot");
     return true;
@@ -1689,67 +1694,65 @@ void appleTick(const Xhci &x, AppleWatch &w)
 bool loanMediaPresent();
 volatile uint32_t gAppleTerminated;
 bool gAppleForceStop;
+TerminateResult appleTerminateResult()
+{
+  return TerminateResult(__atomic_load_n(&gAppleTerminated, __ATOMIC_ACQUIRE));
+}
+
+ServiceRetirement serviceRetirement(IOService *service)
+{
+  return service ? ServiceRetirement{service->isInactive(), service->getClient() != nullptr,
+                                     service->getProvider() != nullptr} : ServiceRetirement{};
+}
+
 void appleTerminate(void *arg, wait_result_t)
 {
   auto *nub = static_cast<PianoUsbHostNub *>(arg);
-  if (gArgs.teardownV2 && !gAppleForceStop && loanMediaPresent()) {
-    __atomic_store_n(&gAppleTerminated, 3u, __ATOMIC_RELEASE);
-    nub->release();
-    return;
+  TerminateResult result = TerminateResult::mediaDeferred;
+  if (!gArgs.teardownV2 || gAppleForceStop || !loanMediaPresent()) {
+    portHoldEnd();   // a deferred session keeps its ports held
+    const IOOptionBits options = kIOServiceSynchronous | (gAppleForceStop ? kIOServiceRequired : 0);
+    result = nub->terminate(options) ? TerminateResult::accepted : TerminateResult::refused;
   }
-  portHoldEnd();   // not on the deferred path above: a session that goes on keeps its ports held
-  const IOOptionBits options = kIOServiceSynchronous | (gAppleForceStop ? kIOServiceRequired : 0);
-  const bool ok = nub->terminate(options);
-  __atomic_store_n(&gAppleTerminated, ok ? 1u : 2u, __ATOMIC_RELEASE);
   nub->release();
+  __atomic_store_n(&gAppleTerminated, uint32_t(result), __ATOMIC_RELEASE);
+  kickPortWorker();
 }
-bool appleTerminateBounded(uint32_t waitMs, void (*check)(void *) = nullptr, void *context = nullptr)
+
+bool startAppleTerminate(bool force)
 {
+  gAppleForceStop = force && gArgs.teardownV2;
+  __atomic_store_n(&gAppleTerminated, uint32_t(gNub ? TerminateResult::pending : TerminateResult::accepted), __ATOMIC_RELEASE);
   if (!gNub) return true;
-  __atomic_store_n(&gAppleTerminated, 0u, __ATOMIC_RELEASE);
   thread_t thread = nullptr;
   gNub->retain();
-  if (kernel_thread_start(appleTerminate, gNub, &thread) != KERN_SUCCESS) { gNub->release(); return false; }
+  if (kernel_thread_start(appleTerminate, gNub, &thread) != KERN_SUCCESS) {
+    gNub->release();
+    __atomic_store_n(&gAppleTerminated, uint32_t(TerminateResult::startFailed), __ATOMIC_RELEASE);
+    return false;
+  }
   thread_deallocate(thread);
+  return true;
+}
+
+bool appleTerminateBounded(uint32_t waitMs)
+{
+  if (!startAppleTerminate(true)) return false;
   const uint64_t end = nowMs() + waitMs;
   for (;;) {
-    if (check) check(context);
-    const uint32_t result = __atomic_load_n(&gAppleTerminated, __ATOMIC_ACQUIRE);
-    if (result >= 2) return false;
+    const auto result = appleTerminateResult();
+    if (result != TerminateResult::pending && result != TerminateResult::accepted) return false;
     // IOKit can accept termination while a client still has deferred stop.
-    const auto retired = [](IOService *service) {
-      return !service || (service->isInactive() && !service->getClient() && !service->getProvider());
-    };
-    if (result == 1 && (!gArgs.teardownV2 || (retired(gNub) && retired(gAppleXhci))))
+    if (result == TerminateResult::accepted &&
+        (!gArgs.teardownV2 || (serviceRetirement(gNub).retired() && serviceRetirement(gAppleXhci).retired())))
       return true;
     if (nowMs() >= end) return false;
     IOSleep(10);
   }
 }
 
-bool appleDown(const Xhci &x, bool force = true, bool *deferred = nullptr,
-               void (*check)(void *) = nullptr, void *context = nullptr)
+bool appleStop(const Xhci &x)
 {
-  if (!gHal.glueClocked()) {
-    nubDrain();
-    note("usb-a2b clocks unavailable during retirement; controller held");
-    return false;
-  }
-  gAppleForceStop = force && gArgs.teardownV2;
-  const AppleDownResult result = appleDownOrder(gArgs.teardownV2, nubDrain,
-      [check, context](uint32_t waitMs) { return appleTerminateBounded(waitMs, check, context); });
-  if (result == AppleDownResult::drainUnconfirmed) {
-    note("usb-a2b poll callback drain unconfirmed; controller held");
-    return false;
-  }
-  if (result == AppleDownResult::terminationUnconfirmed) {
-    if (deferred && __atomic_load_n(&gAppleTerminated, __ATOMIC_ACQUIRE) == 3u) {
-      *deferred = true;
-      return false;
-    }
-    note("usb-a2b Apple termination unconfirmed; controller/DMA held for boot guard");
-    return false;
-  }
   if (gStrict) __atomic_store_n(&gNubIrq.faultPortCount, 0u, __ATOMIC_RELEASE);
   const StopResult st = xhciStop(gHal, x);
   note("xHCI stop: USBSTS %08x: %s", st.usbsts, st.ok ? "ok" : st.why);
@@ -1761,6 +1764,25 @@ bool appleDown(const Xhci &x, bool force = true, bool *deferred = nullptr,
   }
   OSSafeReleaseNULL(gAppleXhci);
   return true;
+}
+
+bool appleDown(const Xhci &x)
+{
+  if (!gHal.glueClocked()) {
+    nubDrain();
+    note("usb-a2b clocks unavailable during retirement; controller held");
+    return false;
+  }
+  const AppleDownResult result = appleDownOrder(gArgs.teardownV2, nubDrain, appleTerminateBounded);
+  if (result == AppleDownResult::drainUnconfirmed) {
+    note("usb-a2b poll callback drain unconfirmed; controller held");
+    return false;
+  }
+  if (result == AppleDownResult::terminationUnconfirmed) {
+    note("usb-a2b Apple termination unconfirmed; controller/DMA held for boot guard");
+    return false;
+  }
+  return appleStop(x);
 }
 
 void appleStack(const Xhci &x, uint32_t seconds, const QmpSession &qmp)
@@ -2201,10 +2223,12 @@ void acknowledgeHostSleep(bool unsafe)
 struct SourceLease {
   uint32_t ticket = 0, nextTicket = 0, generation = 0;
   uint64_t until = 0, renewedUntil = 0;
+  bool revoking = false;
   bool begin(uint32_t owner, uint64_t now)
   {
     ticket = ++nextTicket;
     generation = owner;
+    revoking = false;
     renewedUntil = 0;
     until = now + 10000;  // admission budget, before releasing DWC3
     if (renew(now)) return true;
@@ -2232,9 +2256,18 @@ struct SourceLease {
   {
     return generation == observed.generation && piano_usbc_source_valid(&observed, ticket, now);
   }
-  void revoke() const
+  void revoke()
   {
-    if (ticket) piano_usbc_source_request(generation, ticket, 0);
+    if (ticket && !revoking) revoking = piano_usbc_source_request(generation, ticket, 0) != 0;
+  }
+  bool confirmRetired()
+  {
+    if (!ticket) return true;
+    PianoUsbcObservation observed = {};
+    piano_usbc_observation(&observed);
+    if (observed.source_retired != ticket) return false;
+    ticket = 0;
+    return true;
   }
   bool retire()
   {
@@ -2242,12 +2275,7 @@ struct SourceLease {
     revoke();
     const uint64_t end = nowMs() + 2000;
     do {
-      PianoUsbcObservation observed = {};
-      piano_usbc_observation(&observed);
-      if (observed.source_retired == ticket) {
-        ticket = 0;
-        return true;
-      }
+      if (confirmRetired()) return true;
       IOSleep(20);
     } while (nowMs() < end);
     return false;
@@ -2298,6 +2326,7 @@ void loanFailure(const char *step)
 // ---- the live host session (the switch's "host")
 struct LiveHost {
   bool active = false;
+  bool needsAppleReturn = false;
   bool appleStartPending = false;
   SwitchResult sw;
   Probe pr;
@@ -2436,15 +2465,11 @@ bool liveUp(LiveHost &h, HostStartWitness &witness)
     }
     const int started = nowMs() >= gLoan.deadline ? 0 : appleUpBounded(gLoan.deadline,
         [](void *context) { return static_cast<HostStartWitness *>(context)->current(); }, &witness);
+    h.needsAppleReturn = true;
     if (started != 1) {
       loanFailure(started < 0 ? "apple-start-unconfirmed" : "apple-start");
       source.revoke();
-      if (started < 0) {
-        h.appleStartPending = true;
-        gReturnSafe = false;
-        note("usb-a2b Apple start unconfirmed; waiting for its worker before reclaim");
-      }
-      else gReturnSafe = appleDown(h.x) && liveHostEnd(h);
+      h.appleStartPending = started < 0;
       return false;
     }
     const XhciAt at = xhciAt(h.x);
@@ -2465,7 +2490,6 @@ bool liveUp(LiveHost &h, HostStartWitness &witness)
       note("usb-a2d Apple ready USBCMD %08x USBSTS %08x ports %u PPC %u powered %u", cmd, sts, h.x.maxPorts, h.x.ppc, portsPowered);
       loanFailure(notReady);
       source.revoke();
-      gReturnSafe = appleDown(h.x) && liveHostEnd(h);
       return false;
     }
     const AppleDmaReadback dma = appleDmaReadback(gHal, h.x);
@@ -2475,7 +2499,6 @@ bool liveUp(LiveHost &h, HostStartWitness &witness)
     if (dmaFailure) {
       loanFailure(dmaFailure);
       source.revoke();
-      gReturnSafe = appleDown(h.x) && liveHostEnd(h);
       return false;
     }
     appleWatchBegin(h.x, h.apple);
@@ -2496,7 +2519,7 @@ bool liveUp(LiveHost &h, HostStartWitness &witness)
   if (!witness.current() || (h.qmp.locked && !piano_usbc_combo_lease.publishUsb3(h.qmp.flipped))) {
     loanFailure("role-witness-before-publication");
     source.revoke();
-    gReturnSafe = gArgs.handoff == 6 ? appleDown(h.x) && liveHostEnd(h) : liveHostEnd(h, &h.pr);
+    if (!h.needsAppleReturn) gReturnSafe = liveHostEnd(h, &h.pr);
     return false;
   }
   h.active = true;
@@ -2541,35 +2564,132 @@ void livePoll(LiveHost &h)
   }
 }
 
-// Device mode again: the controller halted and reset, the core back in the device role (each glue store behind its clock gate).
-bool liveDown(LiveHost &h, SourceLease &source, bool force, bool &deferred)
+// Executed on the port worker. Apple termination and DWC3 reclaim have their
+// own completion owners. Waiting here leaves the connector event loop running.
+ReturnStep liveReturnStep(ReturnCheckpoint checkpoint, ControllerReturn &job, LiveHost &h,
+                          SourceLease &source, QmpLoanLease &lease)
 {
-  if (!h.active) return true;
-  // Withdraw DP admission before touching xHCI or the PHY. A display already
-  // using the route observes this request and drains while USB clocks remain on.
-  if (h.qmp.tried && !piano_usbc_combo_lease.retireUsb3(h.qmp.flipped)) {
-    deferred = true;
-    return false;
+  constexpr auto pending = ReturnStep::pending, passed = ReturnStep::passed, held = ReturnStep::held;
+  const bool apple = gArgs.handoff == 6;
+  switch (checkpoint) {
+  case ReturnCheckpoint::appleStart:
+    if (h.appleStartPending && !__atomic_load_n(&gAppleStarted, __ATOMIC_ACQUIRE)) return pending;
+    h.appleStartPending = false;
+    return passed;
+  case ReturnCheckpoint::dp:
+    // Set changing before inspecting DP's pin. This also bars a fresh DP2 user.
+    return !lease.usb3 || piano_usbc_combo_lease.retireUsb3(lease.flipped == 2) ? passed : pending;
+  case ReturnCheckpoint::preDrain:
+    if (!apple || gArgs.teardownV2) return passed;
+    return gNubIrq.gate.teardownDrained(lineMask) ? passed : pending;
+  case ReturnCheckpoint::launch:
+    if (!apple) return passed;
+    if (!gHal.glueClocked()) return pending;
+    return startAppleTerminate(job.force) ? passed : held;
+  case ReturnCheckpoint::terminate:
+    if (!apple) return passed;
+    switch (appleTerminateResult()) {
+    case TerminateResult::pending: return pending;
+    case TerminateResult::accepted: return passed;
+    case TerminateResult::mediaDeferred: return ReturnStep::deferred;
+    default: return held;
+    }
+  case ReturnCheckpoint::retired:
+    return !apple || (serviceRetirement(gNub).retired() && serviceRetirement(gAppleXhci).retired()) ? passed : pending;
+  case ReturnCheckpoint::drain:
+    if (!apple || !gArgs.teardownV2) return passed;
+    return gNubIrq.gate.teardownDrained(lineMask) ? passed : pending;
+  case ReturnCheckpoint::stop:
+    if (!gHal.glueClocked()) return pending;
+    if (!(apple ? appleStop(h.x) : stopProbe(&h.pr))) return held;
+    h.active = false;
+    return passed;
+  case ReturnCheckpoint::phy:
+    qmpDownLogged(h.qmp);
+    return h.qmp.tried ? held : passed;
+  case ReturnCheckpoint::role:
+    return hostEnd(nullptr, h.sw, true) && liveRestoreRepeater(h) ? passed : held;
+  case ReturnCheckpoint::source:
+    source.revoke();
+    return source.confirmRetired() ? passed : pending;
+  case ReturnCheckpoint::reclaim: {
+    if (hostSleeping()) return pending;
+    const auto ask = job.faultReclaim ? pianousb::kAskReclaimFault : pianousb::kAskReclaim;
+    const uint32_t state = dwc3Ask(ask, 0);
+    return state == pianousb::kHoDevice || state == pianousb::kHoReclaiming ? passed : held;
   }
-  note("hand-off: host session %u ends after %llu s (%u port changes): back to device mode", h.sessions,
-       (unsigned long long)((nowMs() - h.start) / 1000), h.changes);
-  if (gArgs.handoff == 6) {
-    const auto checkSource = [](void *lease) {
-      auto &active = *static_cast<SourceLease *>(lease);
-      if (!gHal.glueClocked() || __atomic_load_n(&gNubIrq.overcurrent, __ATOMIC_ACQUIRE)) active.revoke();
-      else active.check();
-    };
-    gReturnSafe = appleDown(h.x, force, &deferred, !force && source.ticket ? +checkSource : nullptr, &source) && liveHostEnd(h);
-  } else {
-    gReturnSafe = liveHostEnd(h, &h.pr);
+  case ReturnCheckpoint::waitReclaim: {
+    const uint32_t state = dwc3Ask(pianousb::kAskState, 0);
+    if (state == pianousb::kHoReclaiming) return pending;
+    return state == pianousb::kHoDevice ? passed : held;
   }
-  if (deferred && h.qmp.locked) piano_usbc_combo_lease.publishUsb3(h.qmp.flipped);
-  h.active = deferred;
-  return gReturnSafe;
+  case ReturnCheckpoint::lease:
+    lease.releaseUsb2Host(piano_usbc_combo_lease);
+    return lease.releaseUsb3(piano_usbc_combo_lease) ? passed : pending;
+  case ReturnCheckpoint::complete:
+    return passed;
+  }
+  return held;
+}
+
+void advanceReturn(ControllerReturn &job, SourceLease &source, QmpLoanLease &lease, RoleSwitch &rs,
+                   bool detached, const HostRoute &loanRoute, const HostRoute &currentRoute)
+{
+  job.detached |= detached;
+  if (job.detached || loanRoute.generation != currentRoute.generation || loanRoute.epoch != currentRoute.epoch ||
+      __atomic_load_n(&gNubIrq.overcurrent, __ATOMIC_ACQUIRE)) job.force = true;
+  if (job.force) source.revoke();
+  else if (job.checkpoint <= ReturnCheckpoint::stop && source.ticket && (!gHal.glueClocked() || !source.check())) {
+    job.force = true;
+    source.revoke();
+  }
+  job.advance([&](ReturnCheckpoint checkpoint) { return liveReturnStep(checkpoint, job, gLive, source, lease); });
+  if (job.pending()) return;
+  if (job.outcome == ReturnStep::deferred) {
+    if (gLive.qmp.locked) piano_usbc_combo_lease.publishUsb3(gLive.qmp.flipped);
+    gLoan.deferReturn();  // the worker found media before releasing holds or invoking terminate
+    return;
+  }
+  __atomic_store_n(&gReleaseState, 0u, __ATOMIC_RELEASE);
+  const bool reclaimed = job.outcome == ReturnStep::passed;
+  if (!reclaimed) source.revoke();
+  gLoan.returned(reclaimed, reclaimed, reclaimed);
+  if (!job.failedStart) {
+    rs.done(SwitchAction::toDevice, reclaimed);
+    rs.failedThisConnection = loanEndBars(job.end, gLoan.diagnostic) && !job.detached;
+  }
+  if (reclaimed) {
+    if (job.end == LoanEnd::role || job.end == LoanEnd::relay) {
+      rs.rearm(nowMs());
+      gLoan.retryAdmission();
+    } else if (job.failedStart && !rs.failedThisConnection) gLoan.retryAdmission();
+  }
+  note("usb-a2b loan RETURN %s", reclaimed ? "device" : "FAILED held for boot guard");
 }
 
 // ---- the published view
 const char *orientationWord(unsigned o) { return o == 1 ? "normal" : o == 2 ? "reverse" : "-"; }
+
+const char *controllerReadout(const RoleSwitch &rs)
+{
+  switch (gLoan.phase) {
+  case LoanPhase::returning: return "returning";
+  case LoanPhase::parked: return "parked";
+  case LoanPhase::held: return "held";
+  default: return roleName(rs.current);
+  }
+}
+
+void publishHandoff(IOService *self, const RoleSwitch &rs)
+{
+  char hand[120];
+  if (!rs.enabled && gLoan.phase == LoanPhase::idle)
+    snprintf(hand, sizeof hand, "off (piano-usbhost-handoff=0)");
+  else
+    snprintf(hand, sizeof hand, "%s: controller %s, %u to host, %u to device, %u failed", gArgs.handoff == 6 ? "Apple's xHCI" : "our probe",
+             controllerReadout(rs), rs.toHost, rs.toDevice, rs.failures);
+  self->setProperty("piano-usbhost-handoff", hand);
+}
 
 void publishPort(IOService *self, const pianoucsi::Client &c, bool ucsiOn, bool shared, const PortWitnesses &w, const PortView &v,
                  const RoleSwitch &rs, char *line, size_t size)
@@ -2608,18 +2728,13 @@ void publishPort(IOService *self, const pianoucsi::Client &c, bool ucsiOn, bool 
   self->setProperty("piano-usbhost-role", roleName(v.role.role));
   self->setProperty("piano-usbhost-role-why", v.role.why);
   self->setProperty("piano-usbhost-vbus", v.vbus == 1 ? "source" : v.vbus == 0 ? "sink" : "-");
-  char hand[120];
-  if (!rs.enabled)
-    snprintf(hand, sizeof hand, "off (piano-usbhost-handoff=0)%s", v.role.role == Role::host ? ": would switch to host" : "");
-  else
-    snprintf(hand, sizeof hand, "%s: controller %s, %u to host, %u to device, %u failed", gArgs.handoff == 6 ? "Apple's xHCI" : "our probe",
-             roleName(rs.current), rs.toHost, rs.toDevice, rs.failures);
-  self->setProperty("piano-usbhost-handoff", hand);
+  publishHandoff(self, rs);
   snprintf(line, size, "ucsi %s | port %s | orientation %s%s | vbus %s | role %s | hand-off %s",
            !ucsiOn ? "off" : shared ? (w.ucsiReady ? "shared fresh" : "shared waiting/stale") : c.phase == Phase::ready ? "ready" : c.phase == Phase::failed ? "failed" : c.phase == Phase::init ? "starting" : "waiting",
            !v.known ? "?" : !v.connected ? "empty" : w.ucsiReady ? partnerTypeName(w.ucsi.partnerType) : "connected",
            orientationWord(v.orientation), v.orientationKnown && !v.agree ? " (DISAGREE)" : "",
-           v.vbus == 1 ? "source" : v.vbus == 0 ? "sink" : "-", roleName(v.role.role), !rs.enabled ? "off" : roleName(rs.current));
+           v.vbus == 1 ? "source" : v.vbus == 0 ? "sink" : "-", roleName(v.role.role),
+           !rs.enabled && gLoan.phase == LoanPhase::idle ? "off" : controllerReadout(rs));
   self->setProperty("piano-usbhost-summary", line);
 }
 
@@ -2748,7 +2863,8 @@ void portManager(IOService *self)
                                    // piano-usbhost-qmp-init=1, the USB3 route (the SuperSpeed PIPE, orientation recorded at
                                    // claim time; a refused release keeps the claim for the next pass)
   bool usb3ReleaseStuck = false;   // the release is refused while a DP claim pins the route: noted once, retried every pass
-  LoanEndLog endLog;               // one END line per loan and reason while a deferred return repeats the END pass
+  LoanEndLog endLog;               // one END line per loan and reason while media defers a voluntary return
+  ControllerReturn job;
   uint32_t reportedHost = ~0u;
   uint64_t reportedEpoch = ~0ull;
   SourceLease source;
@@ -2761,6 +2877,7 @@ void portManager(IOService *self)
     const uint32_t seen = gPortWake.now();
     const uint64_t now = nowMs();
     const bool sleeping = hostSleeping();
+    const LoanPhase oldPhase = gLoan.phase;
     readSwitches();
     rs.enabled = gArgs.handoff != 0 && gSw.host != 0;
     PianoUsbcPlan plan{};
@@ -2769,7 +2886,7 @@ void portManager(IOService *self)
     if (sleeping && slept) {
       // The priority notification was acknowledged. Wait for the full power-on
       // notification before accessing the controller or refreshing a role.
-      acknowledgeHostSleep(gLoan.phase == LoanPhase::held || gLive.active);
+      acknowledgeHostSleep(__atomic_load_n(&gSleepUnsafe, __ATOMIC_ACQUIRE));
       portWait(seen, 0);
       continue;
     }
@@ -2787,23 +2904,6 @@ void portManager(IOService *self)
         }
         note("USB host wake: %s", reclaimed ? "PianoDwc3 reclaimed" : "controller held");
       }
-    }
-    if (gLive.appleStartPending && __atomic_load_n(&gAppleStarted, __ATOMIC_ACQUIRE)) {
-      gLive.appleStartPending = false;
-      const bool stopped = appleDown(gLive.x) && liveHostEnd(gLive);
-      const bool retired = source.retire();
-      const bool safe = stopped && retired;
-      if (hostSleeping()) gLoan.parked(safe);
-      else {
-        const auto reclaim = gSw.strict && gArgs.smmu == 2 ? pianousb::kAskReclaimFault : pianousb::kAskReclaim;
-        const bool reclaimed = safe && dwc3Ask(reclaim, 5000) == pianousb::kHoDevice;
-        gLoan.returned(safe, safe, reclaimed);
-        if (reclaimed) {
-          piano_usbc_plan_report(PIANO_USBC_FN_USB2HOST, planEpoch, PIANO_USBC_HOLDER_WAITING, gSw.host);
-          if (!rs.failedThisConnection) gLoan.retryAdmission();
-        }
-      }
-      note("usb-a2b late Apple start retired: %s", safe ? "controller safe to return" : "controller held");
     }
     const uint32_t ucsiActivity = gSw.strict ? __atomic_load_n(&gRx.ucsiActivity, __ATOMIC_ACQUIRE) : 0;
     bool viewDirty = first;
@@ -2990,7 +3090,7 @@ void portManager(IOService *self)
     if (diagnostic && gSw.host && ucsiFresh && (!gSw.strict || hostWitness) && gLoan.phase == LoanPhase::idle &&
         !sleeping && nowMs() >= __atomic_load_n(&gLoanRequestAt, __ATOMIC_ACQUIRE)) a = SwitchAction::toHost;
     bool present = false;
-    if (gLive.active) {
+    if (gLoan.phase == LoanPhase::host && gLive.active) {
       const uint32_t sts = gHal.glueClocked() ? gHal.rd(xhciAt(gLive.x).op + kOpUsbSts) : kUsbStsCnr;
       const bool fault = (sts & (kUsbStsHse | kUsbStsHce | kUsbStsHalted | kUsbStsCnr)) != 0;
       LoanFaults liveFaults;
@@ -3019,8 +3119,7 @@ void portManager(IOService *self)
                                    loanRoute.epoch == planEpoch && loanRoute.generation == portGeneration, presenceDetach, now);
       ending = gLoan.end(nowMs(), lv.relay, lv.connected, lv.hostRole && sourceOK && lanesAvailable, present, fault,
                          gSw.strict, liveFaults, requested);
-      const bool voluntary = ending == LoanEnd::timeout || ending == LoanEnd::release || ending == LoanEnd::suspend;
-      if (voluntary && realAppleLoan && loanMustDefer(ending, loanMediaPresent())) {
+      if (loanEndVoluntary(ending) && realAppleLoan && loanMediaPresent()) {
         if (sleeping) note("usb-a2b sleep deferred: USB storage still published");
         ending = LoanEnd::none;
       }
@@ -3124,9 +3223,13 @@ void portManager(IOService *self)
         if (!free) loanFailure(lateRelease ? "gadget-release-timeout" : "gadget-release");
         else if (!stillEligible) loanFailure("role-witness-changed");
         HostStartWitness witness{source, lease, loanRoute, panAfter, shared, sinkHost, realAppleLoan};
+        gLive.needsAppleReturn = false;
         const bool ok = free && stillEligible && !hostSleeping() && liveUp(gLive, witness);
         if (ok && realAppleLoan) __atomic_store_n(&gReleaseState, uint64_t(gLive.sessions) << 1, __ATOMIC_RELEASE);
-        if (!ok) {
+        if (!ok && gLive.needsAppleReturn) {
+          gLoan.returning();
+          job.begin(nowMs(), LoanEnd::failure, true, detached, gSw.strict && gArgs.smmu == 2);
+        } else if (!ok) {
           gLoan.returning();
           const bool safe = source.retire() && gReturnSafe;
           bool reclaimed = st == pianousb::kHoDevice;
@@ -3141,39 +3244,13 @@ void portManager(IOService *self)
         rs.done(a, ok, nowMs());
         if (!ok && !rs.failedThisConnection) gLoan.retryAdmission();   // the RoleSwitch retry may begin a new loan on this cable
       }
-    } else if (a == SwitchAction::toDevice && gLoan.returning()) {
-      const bool voluntary = ending == LoanEnd::timeout || ending == LoanEnd::release || ending == LoanEnd::suspend;
-      if (!voluntary) source.revoke();
-      bool deferred = false;
-      const bool stopped = liveDown(gLive, source, !voluntary, deferred);
-      if (deferred) {
-        gLoan.deferReturn();
-        if (endLog.deferred())
-          note("usb-a2b loan end deferred (lease word %#x; bit 0x4 = a DP claim pins the USB 3 route): the return is retried every "
-               "pass, not logged again until it goes through", piano_usbc_combo_lease.word());
-      } else {
-        if (const unsigned quiet = endLog.settle())
-          note("usb-a2b loan end went through after %u unlogged deferred passes", quiet);
-        __atomic_store_n(&gReleaseState, 0u, __ATOMIC_RELEASE);
-        const bool safe = source.retire() && stopped;
-        const auto reclaim = gSw.strict && gArgs.smmu == 2 ? pianousb::kAskReclaimFault : pianousb::kAskReclaim;
-        const bool park = hostSleeping();
-        const bool reclaimed = !park && safe && dwc3Ask(reclaim, 5000) == pianousb::kHoDevice;
-        if (park) gLoan.parked(safe);
-        else gLoan.returned(safe, safe, reclaimed);
-        rs.done(a, reclaimed || (park && safe));
-        rs.failedThisConnection = loanEndBars(ending, gLoan.diagnostic) && !detached;
-        // A loan that ended because the port's power/data role changed under the same cable (B3 pad1 21:33:37: a charger into the PD
-        // pass-through adapter while the hub stayed on it: VBUS source -> sink, no detach in between) may begin again once the new
-        // role says host; the per-cable latch otherwise waits for an unplug that never comes. Failures still wait for the unplug.
-        if (reclaimed && (ending == LoanEnd::role || ending == LoanEnd::relay)) {
-          rs.rearm(nowMs());
-          gLoan.retryAdmission();
-          note("usb-a2b loan may begin again on this cable: it ended on a %s change, not a failure", loanEndName(ending));
-        }
-        note("usb-a2b loan RETURN %s", reclaimed ? "device" : park && safe ? "parked for sleep" : "FAILED held for boot guard");
-      }
+    } else if (a == SwitchAction::toDevice && gLoan.returning())
+      job.begin(nowMs(), ending, false, detached, gSw.strict && gArgs.smmu == 2);
+    if (job.pending()) {
+      advanceReturn(job, source, lease, rs, detached, loanRoute, route);
+      if (job.outcome == ReturnStep::deferred && endLog.deferred()) note("usb-a2b loan return deferred: USB storage still published");
     }
+    if (gLoan.phase != oldPhase) publishPort(self, c, ucsiOn, shared, w, v, rs, line, sizeof line);
     // The USB2HOST lease covers a loan from before PianoDwc3's release until the device reclaim (a held controller keeps it);
     // the USB3 route (the SuperSpeed loan) the same, released with its recorded orientation bit - and only really released: a
     // word that refuses (a DP claim still pins the route) keeps the worker's claim, the next pass retries.
@@ -3188,7 +3265,7 @@ void portManager(IOService *self)
     }
     {
       const uint32_t state = !gArgs.handoff ? PIANO_USBC_HOLDER_STRUCTURAL : gLoan.phase == LoanPhase::held ? PIANO_USBC_HOLDER_HELD :
-                             gLive.active ? PIANO_USBC_HOLDER_RUNNING : !gSw.host ? PIANO_USBC_HOLDER_OFF :
+                             gLive.active || job.pending() ? PIANO_USBC_HOLDER_RUNNING : !gSw.host ? PIANO_USBC_HOLDER_OFF :
                              v.connected && v.role.role == Role::host && !hostWitness ? PIANO_USBC_HOLDER_REFUSED : PIANO_USBC_HOLDER_WAITING;
       const uint32_t word = state << 8 | gSw.host;
       if (word != reportedHost || planEpoch != reportedEpoch) {
@@ -3203,19 +3280,23 @@ void portManager(IOService *self)
            rs.failures, gLoan.phase == LoanPhase::held ? "controller still held" :
            rs.failedThisConnection ? "no further try until the partner is unplugged" : "retry in 5 s");
     }
-    __atomic_store_n(&gSleepWork, gLive.active || source.ticket || gLoan.phase == LoanPhase::held, __ATOMIC_SEQ_CST);
+    // Before the reclaim request, a fully stopped and restored controller can
+    // stay parked across sleep with its loan still reserved for the same job.
+    const bool unsafeSleep = gLive.active || source.ticket || gLoan.phase == LoanPhase::held ||
+                             (job.pending() && job.checkpoint != ReturnCheckpoint::reclaim);
+    __atomic_store_n(&gSleepWork, unsafeSleep, __ATOMIC_SEQ_CST);
     if (hostSleeping()) {
-      if (!sleeping && (gLive.active || source.ticket)) continue; // process a request received during a start
-      if (gLive.active && gLive.qmp.tried && piano_usbc_combo_lease.usb3Changing()) {
-        portWait(seen, nowMs() + 50); // DP is draining. Keep the USB clocks up until it releases its pin.
+      if (!sleeping && unsafeSleep) continue; // process a request received during a start
+      if (job.pending() && unsafeSleep && nowMs() < job.began + kReturnConfirmationMs) {
+        portWait(seen, nowMs() + 10);
         continue;
       }
       slept = true;
-      acknowledgeHostSleep(gLive.active || gLoan.phase == LoanPhase::held);
+      acknowledgeHostSleep(unsafeSleep);
       portWait(seen, 0);
       continue;
     }
-    if (gLive.active && nowMs() >= gLive.nextPoll) {
+    if (gLoan.phase == LoanPhase::host && gLive.active && nowMs() >= gLive.nextPoll) {
       livePoll(gLive);
       gLive.nextPoll = nowMs() + gArgs.period;
     }
@@ -3224,7 +3305,8 @@ void portManager(IOService *self)
     const auto earliest = [&deadline](uint64_t t) { if (t && (!deadline || t < deadline)) deadline = t; };
     if (gLoan.canBegin() && !testLoan && !holdingStatus) earliest(rs.deadline());
     if (ucsiOn) earliest(presence.deadline(nowMs()));   // a detach's confirmation, the empty port's refresh
-    if (gLive.active) {
+    if (job.pending()) earliest(nowMs() + (nowMs() < job.began + kReturnConfirmationMs ? 10 : 100));
+    if (gLoan.phase == LoanPhase::host && gLive.active) {
       earliest(gLive.nextPoll);
       if (gLoan.deadline > nowMs()) earliest(gLoan.deadline);
       if (gSw.strict || realAppleLoan) earliest(nowMs() + 100);

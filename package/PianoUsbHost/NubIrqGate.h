@@ -67,6 +67,12 @@ struct NubIrqGate {
     __atomic_fetch_and(&state_, ~(kUnregistered | kEnabled), __ATOMIC_SEQ_CST);
   }
   // appleDown(): latch, then drain.
+  template <class Mask> bool teardownDrained(Mask mask)
+  {
+    __atomic_fetch_or(&state_, kTeardown, __ATOMIC_SEQ_CST);
+    disable(mask);
+    return __atomic_load_n(&inFlight, __ATOMIC_SEQ_CST) == 0;
+  }
   template <class Mask, class Now, class Sleep> bool teardownDrain(Mask mask, Now nowMs, Sleep sleepMs, uint64_t timeoutMs = 1000)
   {
     __atomic_fetch_or(&state_, kTeardown, __ATOMIC_SEQ_CST);

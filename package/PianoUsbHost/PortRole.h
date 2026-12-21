@@ -374,9 +374,10 @@ struct RoleSwitch {
         }
       }
     } else if (a == SwitchAction::toDevice) {
-      current = Role::device;
-      toDevice++;
-      if (!ok) failures++;
+      if (ok) {
+        current = Role::device;
+        toDevice++;
+      } else failures++;
     }
   }
   // The device side is not ready to hand over yet: ask again later.

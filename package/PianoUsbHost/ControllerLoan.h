@@ -8,6 +8,11 @@ namespace pianousbhost {
 enum class LoanPhase:uint8_t { idle, starting, host, returning, parked, device, held };
 enum class LoanEnd:uint8_t { none, timeout, unplug, role, relay, failure, overcurrent, smmuFault, release, suspend };
 
+inline bool loanEndVoluntary(LoanEnd end)
+{
+  return end == LoanEnd::timeout || end == LoanEnd::release || end == LoanEnd::suspend;
+}
+
 struct LoanFaults {
   uint32_t portsc = 0, fsr = 0;
   bool domainUnavailable = false;
@@ -23,7 +28,7 @@ inline bool loanDomainReady(bool verified, bool requireGadgetLink, bool configur
 // faults still revoke immediately, even when a client has media open.
 inline bool loanMustDefer(LoanEnd reason, bool mediaOpen)
 {
-  return mediaOpen && (reason == LoanEnd::timeout || reason == LoanEnd::release || reason == LoanEnd::suspend);
+  return mediaOpen && loanEndVoluntary(reason);
 }
 
 struct AppleStartWait {
@@ -80,6 +85,56 @@ struct ControllerLoan {
   // a completed loan, a held or a parked controller still waits for the unplug.
   void retryAdmission() { if (phase == LoanPhase::device) latched = false; }
   void disconnected() {if (phase != LoanPhase::held && phase != LoanPhase::parked) latched = false;}
+};
+
+enum class ReturnCheckpoint : uint8_t {
+  appleStart, dp, preDrain, launch, terminate, retired, drain, stop, phy, role, source, reclaim, waitReclaim, lease, complete
+};
+enum class ReturnStep : uint8_t { pending, passed, deferred, held };
+inline constexpr uint64_t kReturnConfirmationMs = 2000;
+
+// Owned by the port worker. A pending checkpoint is revisited in place.
+// Only a passed checkpoint advances, so a request already issued is never replayed.
+struct ControllerReturn {
+  ReturnCheckpoint checkpoint = ReturnCheckpoint::complete;
+  ReturnStep outcome = ReturnStep::passed;
+  LoanEnd end = LoanEnd::none;
+  bool failedStart = false, detached = false, force = false, faultReclaim = false;
+  uint64_t began = 0;
+
+  void begin(uint64_t now, LoanEnd reason, bool startFailed, bool cableGone, bool clearFault)
+  {
+    checkpoint = ReturnCheckpoint::appleStart;
+    outcome = ReturnStep::pending;
+    end = reason;
+    failedStart = startFailed;
+    detached = cableGone;
+    force = !loanEndVoluntary(reason);
+    faultReclaim = clearFault;
+    began = now;
+  }
+
+  bool pending() const { return outcome == ReturnStep::pending; }
+
+  template <class Step> void advance(Step step)
+  {
+    while (pending()) {
+      const ReturnStep result = step(checkpoint);
+      if (result != ReturnStep::passed || checkpoint == ReturnCheckpoint::lease) {
+        outcome = result;
+        if (result == ReturnStep::passed) checkpoint = ReturnCheckpoint::complete;
+        return;
+      }
+      checkpoint = static_cast<ReturnCheckpoint>(static_cast<unsigned>(checkpoint) + 1);
+    }
+  }
+};
+
+enum class TerminateResult : uint32_t { pending, accepted, refused, mediaDeferred, startFailed };
+
+struct ServiceRetirement {
+  bool inactive = true, client = false, provider = false;
+  bool retired() const { return inactive && !client && !provider; }
 };
 // The loan END lines of one loan: a return that is deferred (a DP claim still pins the shared USB 3 route) runs the END pass
 // again every ~100 ms. Log a reason once per loan (and again when it changes), the deferral once, and how many passes were
