@@ -7,6 +7,8 @@
 // notifications, NTBs both ways (decoded by this file's own reading of NCM 1.0), the zero-length packet rule and the TX FIFO plan.
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -I.. usb_gadget_host.cpp ../UsbIdentity.cpp -o /tmp/usb_gadget_host && /tmp/usb_gadget_host
 #include "Dwc3FakeHal.h"
+#include "../../PianoUsbHost/ControllerLoan.h"
+#include "UsbHandoff.h"
 #include "UsbIdle.h"
 #include "UsbcPresence.h"
 #include <cassert>
@@ -1823,12 +1825,82 @@ static void ucsiDetach()
   }
 }
 
+static void lateHostReturn()
+{
+  using namespace pianousbhost;
+  FakeHal h;
+  G g{};
+  constexpr unsigned ports = 2;
+  g.bind(&h, ports, kProduct, 0, true);
+  h.regs[DSTS] = DSTS_DEVCTRLHLT;
+  auto takeover = [&] {
+    uint32_t waited = 0;
+    CHECK(g.softReset(true, &waited) && g.init() && g.run(10));
+  };
+  auto macEnumerates = [&](uint16_t address) {
+    h.hostReset();
+    h.regs[DSTS] = (h.regs[DSTS] & ~7u) | SPEED_HS;
+    h.devEvent(DEVT_CONNECT_DONE);
+    step(g);
+    CHECK(controlIn(h, g, setupBytes(0x80, 6, 0x0100, 0, 18)).size() == 18);
+    controlNoData(h, g, setupBytes(0, 5, address, 0, 0));
+    controlNoData(h, g, setupBytes(0, 9, 1, 0, 0));
+    CHECK(controlIn(h, g, setupBytes(0xa1, ncm::GET_NTB_PARAMETERS, 0, 2 * ports, 28)).size() == 28);
+    controlNoData(h, g, setupBytes(1, 0x0b, 1, 2 * ports + 1, 0));
+    CHECK(g.configured() && g.stats.address == address && g.netLinkUp() && h.linkUp && h.eps[kNetOutPhys].active);
+  };
+  takeover();
+  macEnumerates(5);
+  ControllerLoan loan;
+  CHECK(loan.begin(10, 60000, false) && g.quiesceForHandoff());
+  loan.started();
+  h.regs[GCTL] = kPrtcapHost << kGctlPrtcapShift;
+  CHECK(!g.netLinkUp() && !h.linkUp && !(h.regs[DCTL] & DCTL_RUN_STOP));
+  loan.disconnected();
+  CHECK(loan.returning());
+  ControllerReturn job;
+  job.begin(100, LoanEnd::unplug, false, true, false);
+  volatile uint32_t state = kHoReleased;
+  uint64_t now = job.began;
+  unsigned launches = 0, reclaims = 0;
+  const auto checkpoint = [&](ReturnCheckpoint cp) {
+    if (cp == ReturnCheckpoint::launch) ++launches;
+    if (cp == ReturnCheckpoint::terminate && now - job.began < 3500) return ReturnStep::pending;
+    if (cp == ReturnCheckpoint::role) h.regs[GCTL] = GCTL_PRTCAP_DEVICE;
+    if (cp == ReturnCheckpoint::reclaim) {
+      CHECK(roleOf(h.regs[GCTL]) == ROLE_DEVICE && handoffClaimReclaim(state, kHoReleased, kAskReclaim));
+      ++reclaims;
+    }
+    if (cp == ReturnCheckpoint::waitReclaim && state != kHoDevice) return ReturnStep::pending;
+    return ReturnStep::passed;
+  };
+  job.advance(checkpoint);
+  now += kReturnConfirmationMs;
+  job.advance(checkpoint);
+  CHECK(job.checkpoint == ReturnCheckpoint::terminate && launches == 1 && reclaims == 0 && !loan.canBegin());
+  CHECK(state == kHoReleased && roleOf(h.regs[GCTL]) == ROLE_HOST && !h.linkUp);
+  now = job.began + 3500;
+  job.advance(checkpoint);
+  CHECK(job.checkpoint == ReturnCheckpoint::waitReclaim && launches == 1 && reclaims == 1 && !loan.canBegin());
+  CHECK(handoffDecide(state, kAskReclaim) == HandoffDo::reclaim && !handoffSettled(kAskReclaim, state));
+  takeover();
+  state = kHoDevice;
+  job.advance(checkpoint);
+  CHECK(job.outcome == ReturnStep::passed && handoffSettled(kAskReclaim, state));
+  loan.returned(true, true, true);
+  macEnumerates(6);
+  CHECK(loan.canBegin() && loan.begin(now + 1000, 60000, false));
+  CHECK(handoffDecide(state, kAskRelease) == HandoffDo::release && g.quiesceForHandoff() && !h.linkUp);
+  std::puts("late host return: debug CDC-NCM enumerated again and the next loan released");
+}
+
 int main(int argc, char **argv)
 {
   (void)argv;
   hostRoleRefused();
   sleepCycle(false, argc < 2);
   sleepCycle(true, argc < 2);
+  lateHostReturn();
   wedgeScenarios(argc < 2);
   busSuspend(3);
   busSuspend(5);

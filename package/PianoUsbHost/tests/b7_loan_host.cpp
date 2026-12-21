@@ -4,6 +4,7 @@
 #include "Eusb2Repeater.h"
 #include "NubIrqGate.h"
 #include "PortRole.h"
+#include "QmpPhy.h"
 #include "UsbHandoff.h"
 #include "../../include/tests/PianoUsbcDockCapture.h"
 #include <algorithm>
@@ -870,6 +871,236 @@ static void testStartDetachAndReadmission()
   assert(selectHostPan(plan, old, 5, 0).port.full);
 }
 
+// Run the port worker's checkpoint progression against the existing Apple
+// completion, IRQ gate, connector lease and DWC3 handoff models.
+struct ReturnFixture {
+  ControllerLoan loan;
+  ControllerReturn job;
+  RoleSwitch roles;
+  ActiveEndpoints apple;
+  PianoUsbComboLease combo;
+  QmpLoanLease lease;
+  ServiceRetirement nub{false, true, true}, controller{false, true, true};
+  TerminateResult result = TerminateResult::pending;
+  volatile uint32_t dwc3State = pianousb::kHoReleased;
+  uint64_t now = 100;
+  unsigned terminateCalls = 0, phyDown = 0, roleStores = 0;
+  bool hostDma = true, sourceRetired = false, stopOK = true;
+  bool superSpeed;
+
+  explicit ReturnFixture(bool ss = false) : superSpeed(ss)
+  {
+    assert(loan.begin(now, 60000, false));
+    claim();
+    roles.enabled = true;
+    roles.done(SwitchAction::toHost, true);
+    loan.started();
+  }
+
+  void claim()
+  {
+    if (superSpeed) {
+      assert(lease.claimUsb3(combo, true));
+      assert(combo.publishUsb3(true));
+    } else assert(lease.claimUsb2Host(combo));
+  }
+
+  void unplug()
+  {
+    loan.disconnected();
+    assert(loan.returning());
+    job.begin(now, LoanEnd::unplug, false, true, true);
+    pass(now);
+  }
+
+  void finishApple()
+  {
+    assert(terminateCalls == 1 && apple.pending == 1);
+    assert(apple.irq.enter());
+    apple.pending--;
+    apple.completed++;
+    apple.erdp += 16;
+    apple.irq.leave();
+    result = TerminateResult::accepted;
+  }
+
+  ReturnStep step(ReturnCheckpoint checkpoint)
+  {
+    using namespace pianousb;
+    constexpr auto pending = ReturnStep::pending, passed = ReturnStep::passed, held = ReturnStep::held;
+    switch (checkpoint) {
+    case ReturnCheckpoint::dp:
+      return !lease.usb3 || combo.retireUsb3(true) ? passed : pending;
+    case ReturnCheckpoint::launch:
+      assert(++terminateCalls == 1 && !apple.irq.quiescing() && hostDma && combo.word());
+      apple.pending++;
+      return passed;
+    case ReturnCheckpoint::terminate:
+      if (result == TerminateResult::pending) return pending;
+      return result == TerminateResult::accepted ? passed : held;
+    case ReturnCheckpoint::retired:
+      return nub.retired() && controller.retired() ? passed : pending;
+    case ReturnCheckpoint::drain:
+      return apple.irq.teardownDrained([] {}) ? passed : pending;
+    case ReturnCheckpoint::stop:
+      assert(!apple.pending && apple.irq.quiescing() && !apple.irq.inFlight);
+      if (!stopOK) return held;
+      apple.resets++;
+      hostDma = false;
+      return passed;
+    case ReturnCheckpoint::phy:
+      assert(!hostDma && !(combo.word() & PianoUsbComboLease::kDp));
+      phyDown += superSpeed;
+      return passed;
+    case ReturnCheckpoint::role:
+      assert(!hostDma && phyDown == unsigned(superSpeed));
+      roleStores++;
+      return passed;
+    case ReturnCheckpoint::source:
+      return sourceRetired ? passed : pending;
+    case ReturnCheckpoint::reclaim:
+      assert(roleStores == 1 && sourceRetired && combo.word());
+      assert(handoffClaimReclaim(dwc3State, dwc3State, kAskReclaimFault));
+      apple.reclaims++;
+      return passed;
+    case ReturnCheckpoint::waitReclaim:
+      if (dwc3State == kHoReclaiming) return pending;
+      return dwc3State == kHoDevice ? passed : held;
+    case ReturnCheckpoint::lease:
+      assert(dwc3State == kHoDevice);
+      lease.releaseUsb2Host(combo);
+      return lease.releaseUsb3(combo) ? passed : pending;
+    default:
+      return passed;
+    }
+  }
+
+  void pass(uint64_t at)
+  {
+    now = at;
+    if (!job.pending()) return;
+    job.advance([this](ReturnCheckpoint cp) { return step(cp); });
+    if (job.pending()) {
+      assert(loan.phase == LoanPhase::returning && !loan.canBegin() && roles.current == Role::host);
+      return;
+    }
+    const bool done = job.outcome == ReturnStep::passed;
+    loan.returned(done, done, done);
+    roles.done(SwitchAction::toDevice, done);
+  }
+
+  void checkPinned() const
+  {
+    assert(hostDma && combo.word() && roles.toDevice == 0);
+    assert(!apple.resets && !phyDown && !roleStores && !apple.reclaims && dwc3State == pianousb::kHoReleased);
+  }
+};
+
+static void testResumableReturn()
+{
+  using namespace pianousb;
+  // USB-only detach and USB+DP detach. The dock must drop the pin before
+  // Apple retirement is even attempted. USB3 stays changing until reclaim.
+  for (const bool dock : {false, true}) {
+    ReturnFixture f(dock);
+    if (dock) assert(f.combo.claimDp(true, true));
+    f.unplug();
+    if (dock) {
+      assert(f.combo.word() == 0x16 && f.job.checkpoint == ReturnCheckpoint::dp && f.terminateCalls == 0);
+      f.pass(300);
+      assert(f.job.checkpoint == ReturnCheckpoint::dp && !f.combo.claimDp(true, true));
+      f.combo.releaseDp();
+      f.pass(400);
+      assert(f.combo.word() == 0x12 && !f.combo.claimDp(true, true));
+    }
+    assert(f.job.checkpoint == ReturnCheckpoint::terminate && f.terminateCalls == 1);
+    f.pass(2600);
+    f.checkPinned();
+    assert(f.apple.irq.enabled() && !f.apple.irq.quiescing());
+    // Another attach is processed during the old job; it cannot borrow it.
+    f.roles.detached(2600);
+    assert(f.roles.step(Role::host, true, 2700) == SwitchAction::none);
+    assert(!f.loan.begin(4000, 60000, false));
+    const uint64_t originalJob = f.job.began;
+    f.finishApple();
+    f.pass(4100);
+    assert(f.job.began == originalJob && f.job.checkpoint == ReturnCheckpoint::retired);
+    // Each of the three retirement predicates independently keeps DMA pinned.
+    for (const ServiceRetirement partial : {ServiceRetirement{false, false, false},
+                                            ServiceRetirement{true, true, false}, ServiceRetirement{true, false, true}}) {
+      f.nub = partial;
+      f.controller = {};
+      f.pass(f.now + 1);
+      f.checkPinned();
+      f.nub = {};
+      f.controller = partial;
+      f.pass(f.now + 1);
+      f.checkPinned();
+    }
+    assert(f.apple.irq.enter());
+    f.controller = {};
+    f.pass(4200);
+    assert(f.job.checkpoint == ReturnCheckpoint::drain && f.apple.irq.quiescing() && !f.apple.irq.enable([] {}));
+    f.checkPinned();
+    f.apple.irq.leave();
+    f.pass(4300);
+    assert(f.job.checkpoint == ReturnCheckpoint::source && f.apple.resets == 1 && f.roleStores == 1 && f.combo.word());
+    f.sourceRetired = true;
+    f.pass(4500);
+    assert(f.job.checkpoint == ReturnCheckpoint::waitReclaim && f.dwc3State == kHoReclaiming && f.combo.word());
+    f.pass(11000);
+    assert(f.terminateCalls == 1 && f.apple.resets == 1 && f.apple.reclaims == 1 && !f.loan.canBegin());
+    f.dwc3State = kHoDevice;
+    f.pass(12000);
+    assert(f.job.checkpoint == ReturnCheckpoint::complete && f.loan.phase == LoanPhase::device && !f.combo.word());
+    assert(f.roles.current == Role::device && f.roles.toDevice == 1 && f.roles.step(Role::host, true, 12000) == SwitchAction::toHost);
+    assert(f.loan.begin(12000, 60000, false));
+    f.claim();
+  }
+
+  // A wedged Apple worker leaves the controller usable for its own outstanding
+  // completions, and the port worker still handles cable events. The evidence
+  // timers run independently of completion and do not replay the launch.
+  ReturnFixture never(true);
+  never.unplug();
+  ReturnMilestones jobMarks, appleMarks;
+  for (const auto ms : kTerminateMilestonesMs) {
+    never.pass(never.job.began + ms);
+    assert(appleMarks.due(ms - 1, kTerminateMilestonesMs) == 0);
+    assert(appleMarks.due(ms, kTerminateMilestonesMs) == ms);
+  }
+  for (const auto ms : kReturnMilestonesMs) {
+    never.roles.step(Role::device, false, never.job.began + ms - 1);
+    never.loan.disconnected();
+    never.pass(never.job.began + ms);
+    assert(jobMarks.deadline(never.job.began, kReturnMilestonesMs) == never.job.began + ms);
+    assert(jobMarks.due(ms - 1, kReturnMilestonesMs) == 0);
+    assert(jobMarks.due(ms, kReturnMilestonesMs) == ms && jobMarks.due(ms, kReturnMilestonesMs) == 0);
+    never.checkPinned();
+    assert(never.job.checkpoint == ReturnCheckpoint::terminate && never.terminateCalls == 1 && !never.loan.canBegin());
+    assert(never.apple.irq.enter());
+    never.apple.irq.leave();
+  }
+  assert(!jobMarks.deadline(never.job.began, kReturnMilestonesMs) && never.combo.word() == 0x12);
+
+  ReturnFixture refused;
+  refused.unplug();
+  refused.result = TerminateResult::refused;
+  refused.pass(200);
+  refused.checkPinned();
+  assert(refused.loan.phase == LoanPhase::held && refused.roles.current == Role::host && refused.roles.failures == 1);
+
+  ReturnFixture stopFailed;
+  stopFailed.unplug();
+  stopFailed.finishApple();
+  stopFailed.nub = stopFailed.controller = {};
+  stopFailed.stopOK = false;
+  stopFailed.pass(200);
+  stopFailed.checkPinned();
+  assert(stopFailed.job.checkpoint == ReturnCheckpoint::stop && stopFailed.loan.phase == LoanPhase::held);
+  std::puts("resumable return: 5 scenarios passed (USB-only, USB+DP, never complete, refused, xHCI stop failed)");
+}
+
 // ------------------------------------------------------------------ the host session at a UCSI-confirmed detach (PortSession)
 // The port manager's pass (PianoUsbHost.cpp portManager) reduced to its session terms: the presence word from committed status,
 // PortSession, loanView, the loan's end, the return's bar and the switch. Adapted scenario from onepluspad-2pro-macos 6414644
@@ -1036,6 +1267,7 @@ int main()
   testOwnLeaseAndRetry();
   testLoanEndLog();
   testStartDetachAndReadmission();
+  testResumableReturn();
   testHostSession();
   std::printf("b7_loan_host: host session at a UCSI-confirmed detach: %u checks\n", sessionChecks);
   std::puts("b7_loan_host: PASS");
