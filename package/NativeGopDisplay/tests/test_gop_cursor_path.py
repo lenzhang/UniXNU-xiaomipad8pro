@@ -20,6 +20,7 @@ methods = ['static gopdirect::Layout ioSurfaceLayout(', 'static bool ioSurfaceLi
            'static gopbootcover::Picture bootPicture(', 'int NativeGopDisplay::copyBootArtwork(',
            'bool NativeGopDisplay::coverBootSwap(',
            'bool NativeGopDisplay::directProducerReady(', 'bool NativeGopDisplay::directSourcesCurrent(',
+           'void __attribute__((noinline)) NativeGopDisplay::recordDirectLeaseFailure(',
            'bool NativeGopDisplay::runDirectJob(', 'bool NativeGopDisplay::runDpCursorShadow(']
 assert 'fSwapTimeline->bootCover.enabled = keepBootPicture;' in driver
 start = [driver.index(method) for method in methods]

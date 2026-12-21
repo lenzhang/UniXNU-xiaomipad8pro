@@ -298,7 +298,7 @@ public:
     IOReturn holdJob(uint64_t handle);
     /* Ring issue must remain locked from the drained fence sample through
      * acquisition. A live mapping pins the BO while its display lease exists. */
-    NativeAdrenoMemory *beginDisplayLease(IOMemoryDescriptor *);
+    NativeAdrenoMemory *beginDisplayLease(IOMemoryDescriptor *,pianodisplay::LeaseDiagnostic * = nullptr);
     void endDisplayLease(NativeAdrenoMemory *);
     bool requestDisplayRetire(uint64_t windowStart,uint64_t windowBytes);
     /* Only a scheduler's actual successful GPU completion may call this.

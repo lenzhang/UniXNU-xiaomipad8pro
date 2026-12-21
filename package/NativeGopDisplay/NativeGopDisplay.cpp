@@ -59,6 +59,7 @@
 #include "GopBootCover.h"
 #include "GopFlipTrace.h"                      // the flip trace: the last presents (portable, tests/gop_flip_trace_host.cpp)
 #include "GopDirectScanout.h"
+#include "GopDirectLeaseStats.h"
 #include "SwapChainTimeline.h"
 #include "../include/PianoTemporary.h"
 #include "GopLayerRoles.h"                     // swap slots -> desktop/cursor roles under MaxNumLayers=2 (tests/gop_host.cpp)
@@ -899,6 +900,8 @@ private:
     struct sysctl_oid fDirectOid = {};
     void registerDirectStats();
     static int directStats(struct sysctl_oid *, void *, int, struct sysctl_req *);
+    void recordDirectLeaseFailure(pianodisplay::LeaseDiagnostic, IOSurface *, IOMemoryDescriptor *,
+                                  const gopdirect::Surface *);
     uint32_t __attribute__((noinline)) callDirect(PianoDpuDirectRequest &, PianoDpuCursorRequest * = nullptr);
     uint32_t callDirectFrame(PianoDpuDirectRequest &, const Job &, IOSurface *);
     bool runDirectJob(const Job &, bool retired, bool covered, bool &flipped, bool *shown);
@@ -1040,6 +1043,7 @@ struct NativeGopDisplay::BandWorker {
 // Per head. Work-loop records and copy-thread records never alias. The
 // copy thread joins every band worker before reusing its schedule or rows.
 struct NativeGopDisplay::SwapState : gopswap::SwapChainTimeline {
+    gopdirect::LeaseStats leaseStats;
     gopbootcover::State bootCover; // copy worker, initialized before it starts
     bool bootCoverInterrupted = false; // a real display-off, published by the family gate
     unsigned submitting = 0;
@@ -5854,6 +5858,23 @@ bool NativeGopDisplay::directSourcesCurrent(const Job &job)
     return true;
 }
 
+void __attribute__((noinline)) NativeGopDisplay::recordDirectLeaseFailure(pianodisplay::LeaseDiagnostic diagnostic,
+    IOSurface *base, IOMemoryDescriptor *memory, const gopdirect::Surface *pixels)
+{
+    gopdirect::Surface current;
+    if (!pixels && base) {
+        current = ioSurfacePackedRgb(base, memory);
+        pixels = &current;
+    }
+    gopdirect::LeaseBufferFacts facts;
+    if (pixels) {
+        // Read the allocation's advertised layout before the verified &BGA-to-BGRA normalization.
+        const auto layout = ioSurfaceLayout(base, pixels->planes);
+        facts = {{pixels->fourcc, unsigned(layout), pixels->width, pixels->height, pixels->rowBytes, diagnostic.usage}};
+    }
+    fSwapTimeline->leaseStats.record(diagnostic.failure, facts);
+}
+
 bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, bool &flipped, bool *shown)
 {
     using namespace gopdirect;
@@ -5926,6 +5947,9 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
     }
 
     const auto tryDirect = [&]() __attribute__((noinline)) -> bool {
+        using F = pianodisplay::LeaseFailure;
+        pianodisplay::LeaseDiagnostic leaseDiagnostic{F::cursorCurrent};
+        const Surface *leasePixels = nullptr;
         fDirectLastAttempt = job.serial;
         const bool admitCursor = hardwareCursor && cursor;
         Reason refusal = updateRefusal;
@@ -5970,13 +5994,25 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
                 // The producer's retained lease covers this backing, seed and fence.
                 const auto outcome = leasedHandoff(job.scanoutActive, job.scanoutChanged, layer,
                     [&] {
-                        const bool acquired = gpu && gpu->callPlatformFunction("native-adreno-display-lease", false, &request,
-                            nullptr, nullptr, nullptr) == kIOReturnSuccess && request.lease;
-                        if (acquired) {
-                            s = ioSurfacePackedRgb(base, memory);
-                            s.fence = Fence::retired;
+                        leasePixels = &s;
+                        leaseDiagnostic = {};
+                        if (!gpu) {
+                            leaseDiagnostic.failure = F::noService;
+                            return false;
                         }
-                        return acquired;
+                        if (gpu->callPlatformFunction("native-adreno-display-lease", false, &request,
+                                                      &leaseDiagnostic, nullptr, nullptr) != kIOReturnSuccess) {
+                            if (leaseDiagnostic.failure == F::none)
+                                leaseDiagnostic.failure = F::platform;
+                            return false;
+                        }
+                        if (!request.lease) {
+                            leaseDiagnostic.failure = F::emptyToken;
+                            return false;
+                        }
+                        s = ioSurfacePackedRgb(base, memory);
+                        s.fence = Fence::retired;
+                        return true;
                     }, [&] {
                         fillRgbFlip(request.flip, s, bgraFetchFormat(s, lossless));
                         __atomic_store_n(&fDirectMayFetch, true, __ATOMIC_RELEASE);
@@ -6025,6 +6061,8 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
                        ioSurfacePixelFormat(base), s.width, s.height, s.planes, layout, s.bytesPerElement, s.offset, s.rowBytes);
             }
         }
+        if (refusal == Reason::lease)
+            recordDirectLeaseFailure(leaseDiagnostic, base, memory, leasePixels);
         if (refusal != Reason::none)
             __atomic_add_fetch(&fDirectRefused[unsigned(refusal)], 1, __ATOMIC_RELAXED);
         __atomic_add_fetch(&fDirectFallbacks, 1, __ATOMIC_RELAXED);
@@ -7028,7 +7066,7 @@ int NativeGopDisplay::directStats(struct sysctl_oid *, void *arg, int, struct sy
     if (req->newptr)
         return EPERM;
     auto *display = static_cast<NativeGopDisplay *>(arg);
-    PianoTemporary<char[2048]> reportStorage;
+    PianoTemporary<char[6144]> reportStorage;
     if(!reportStorage)return ENOMEM;
     auto &report=reportStorage.get();
     unsigned used = 0;
@@ -7051,6 +7089,12 @@ int NativeGopDisplay::directStats(struct sysctl_oid *, void *arg, int, struct sy
         append("", names[i], &display->fDirectRefused[i]);
     for (unsigned i = 1; i < kPianoDpuFlipResults; ++i)
         append("dpu-", pianoDpuFlipResultName(i), &display->fDirectDpuRefused[i]);
+    const auto &leaseStats = display->fSwapTimeline->leaseStats;
+    for (unsigned i = 1; i < unsigned(gopdirect::LeaseFailure::count); ++i)
+        append("lease-", gopdirect::kLeaseFailureNames[i], &leaseStats.counter(i));
+    const auto facts = leaseStats.last();
+    for (unsigned i = 0; i < sizeof gopdirect::kLeaseBufferNames / sizeof gopdirect::kLeaseBufferNames[0]; ++i)
+        append("lease-last-", gopdirect::kLeaseBufferNames[i], &facts.values[i]);
     return SYSCTL_OUT(req, report, used + 1);
 }
 

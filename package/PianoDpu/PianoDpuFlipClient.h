@@ -26,6 +26,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "../include/PianoDisplayProducer.h"
+#include "../include/PianoDisplayLease.h"
 
 #define kPianoDpuServiceClass "PianoDpu"
 #define kPianoDpuFlipFunction "PianoDpuFlip"
@@ -178,10 +179,21 @@ struct PianoDpuDirectRequest {
   void *lease;
 };
 
+inline pianodisplay::LeaseFailure pianoDpuLeaseRequestFailure(const PianoDpuDirectRequest &r)
+{
+  using F = pianodisplay::LeaseFailure;
+  if (r.flip.version != kPianoDpuDirectVersion) return F::requestVersion;
+  if (r.flip.size < sizeof(r)) return F::requestSize;
+  if (!r.flip.surface) return F::requestSurface;
+  if (!r.flip.memory) return F::requestMemory;
+  if (!r.seed) return F::requestSeed;
+  if (!r.producer.fresh()) return F::requestProducer;
+  return r.lease ? F::requestOccupied : F::none;
+}
+
 inline bool pianoDpuValidLeaseRequest(const PianoDpuDirectRequest &r)
 {
-  return r.flip.version == kPianoDpuDirectVersion && r.flip.size >= sizeof(r) &&
-         r.flip.surface && r.flip.memory && r.seed && r.producer.fresh() && !r.lease;
+  return pianoDpuLeaseRequestFailure(r) == pianodisplay::LeaseFailure::none;
 }
 
 // A detached two-plane '420v' (video range) for the base VIG pair. flip.format is '420v', flip.planes 2, flip.width/height the luma

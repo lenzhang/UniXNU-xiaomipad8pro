@@ -265,7 +265,7 @@ public:
      * write-combined, so publishForDevice/acquireDeviceWrites have nothing left to do. release() restores the default attribute. */
     IOReturn makeWriteCombined();
     bool writeCombined() const {return write_combined_;}
-    bool matchesDisplayBacking(IOMemoryDescriptor *memory) const;
+    pianodisplay::LeaseFailure displayBackingFailure(IOMemoryDescriptor *memory) const;
     adrenodisplay::BackingLease &displayLease() {return display_lease_;}
     /* Restore the write-combine attribute if creating a user view changed it. */
     IOReturn reassertWriteCombined(uint32_t *reset) const

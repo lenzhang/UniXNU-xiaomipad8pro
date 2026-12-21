@@ -432,34 +432,50 @@ bool NativeAdrenoVm::physicalOwner(uint64_t page,uint32_t &owner) const
     return paged_?pg_->aliases.findPage(page,owner):phys_index_.findPage(page,owner);
 }
 
-NativeAdrenoMemory *NativeAdrenoVm::beginDisplayLease(IOMemoryDescriptor *memory)
+NativeAdrenoMemory *NativeAdrenoVm::beginDisplayLease(IOMemoryDescriptor *memory,pianodisplay::LeaseDiagnostic *diagnostic)
 {
-    if(!attached_ || !memory || !memory->getLength())return nullptr;
+    using F=pianodisplay::LeaseFailure;
+    const auto fail=[&](F reason) -> NativeAdrenoMemory * {
+        if(diagnostic)diagnostic->failure=reason;
+        return nullptr;
+    };
+    if(!attached_)return fail(F::vmDetached);
+    if(!memory)return fail(F::vmMemory);
+    if(!memory->getLength())return fail(F::vmLength);
     VM_LOCKED;
-    if(poisoned_ || phys_index_degraded_)return nullptr;
+    if(poisoned_)return fail(F::vmPoisoned);
+    if(phys_index_degraded_)return fail(F::vmIndex);
     auto **slot=display_leases_;
     while(slot!=display_leases_+2 && *slot)++slot;
-    if(slot==display_leases_+2)return nullptr;
+    if(slot==display_leases_+2)return fail(F::vmSlots);
 
     IOByteCount length=0;
     const auto first=memory->getPhysicalSegment(0,&length,kIOMemoryMapperNone);
     uint32_t owner;
-    if(!first || (first&4095) || length<4096 || !physicalOwner(first>>12,owner) || owner>=high_)
-        return nullptr;
+    if(!first)return fail(F::firstMissing);
+    if(first&4095)return fail(F::firstAlign);
+    if(length<4096)return fail(F::firstShort);
+    if(!physicalOwner(first>>12,owner))return fail(F::firstUnmapped);
+    if(owner>=high_)return fail(F::firstAlias);
     auto &mapping=mappings_[owner];
     auto *bo=mapping.memory;
-    if(!mapping.handle || !bo || !(mapping.permissions&ArmSmmu4KWrite) ||
-        !bo->matchesDisplayBacking(memory))return nullptr;
+    if(!mapping.handle)return fail(F::mappingHandle);
+    if(!bo)return fail(F::mappingBuffer);
+    if(diagnostic)diagnostic->usage=mapping.permissions;
+    if(!(mapping.permissions&ArmSmmu4KWrite))return fail(F::mappingWritable);
+    const F backing=bo->displayBackingFailure(memory);
+    if(backing!=F::none)return fail(backing);
     // Each page must belong uniquely to this mapping. A second alias could
     // be used by another connection or have different cache attributes.
     for(size_t i=0;i<bo->spanCount();++i) {
         const auto &span=bo->spans()[i];
         for(uint64_t page=span.physical>>12,end=page+span.bytes/4096;page<end;++page) {
             uint32_t mapped;
-            if(!physicalOwner(page,mapped) || mapped!=owner)return nullptr;
+            if(!physicalOwner(page,mapped))return fail(F::pageUnmapped);
+            if(mapped!=owner)return fail(F::pageAlias);
         }
     }
-    if(!bo->displayLease().begin())return nullptr;
+    if(!bo->displayLease().begin())return fail(F::bufferHeld);
     *slot=&mapping;
     __atomic_add_fetch(&display_lease_count_,1u,__ATOMIC_RELEASE);
     return bo;

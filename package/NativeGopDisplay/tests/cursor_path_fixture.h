@@ -6,6 +6,7 @@
 #include "../GopCompose.h"
 #include "../GopLayerRoles.h"
 #include "../GopDirectScanout.h"
+#include "../GopDirectLeaseStats.h"
 #include "../../PianoDpu/PianoDpuFlipClient.h"
 #include <algorithm>
 #include <atomic>
@@ -136,6 +137,7 @@ struct DpuModel {   // PianoDpu's DMA4 answer: a flush per shown request, a move
 
 struct NativeGopDisplay {
   struct SwapState {
+    gopdirect::LeaseStats leaseStats;
     PianoDpuCursorRequest planeCursor{}, directCursor{};
     gopdirect::Layer layer{};
     PianoDpuDirectRequest direct{};
@@ -185,6 +187,8 @@ struct NativeGopDisplay {
   bool directLeaseCurrent() { return fDirectLease && gpu.leaseValid; }
   bool directProducerReady(const Job &);
   bool directSourcesCurrent(const Job &);
+  void recordDirectLeaseFailure(pianodisplay::LeaseDiagnostic, IOSurface *, IOMemoryDescriptor *,
+                                const gopdirect::Surface *);
   bool restoreDirect();
   bool runDirectJob(const Job &, bool retired, bool covered, bool &flipped, bool *shown);
   bool runDpCursorShadow(const Job &, bool retired, bool covered);

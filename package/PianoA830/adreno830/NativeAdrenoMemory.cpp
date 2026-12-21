@@ -610,11 +610,16 @@ IOReturn NativeAdrenoMemory::importDevice(IOMemoryDescriptor *scanout,uint64_t o
     __atomic_fetch_add(&liveImports,1u,__ATOMIC_RELAXED);__atomic_fetch_add(&importBytes,bytes,__ATOMIC_RELAXED);live_import_=true;
     return kIOReturnSuccess;
 }
-bool NativeAdrenoMemory::matchesDisplayBacking(IOMemoryDescriptor *memory) const
+pianodisplay::LeaseFailure NativeAdrenoMemory::displayBackingFailure(IOMemoryDescriptor *memory) const
 {
-    if(!memory || !live_import_ || !imported_ || !prepared_ || quarantined_ ||
-        memory->getLength()!=bytes_)return false;
-    if(memory==imported_)return true;
+    using F=pianodisplay::LeaseFailure;
+    if(!memory)return F::vmMemory;
+    if(!live_import_)return F::importLive;
+    if(!imported_)return F::importDescriptor;
+    if(!prepared_)return F::importPrepared;
+    if(quarantined_)return F::importQuarantined;
+    if(memory->getLength()!=bytes_)return F::importLength;
+    if(memory==imported_)return F::none;
 
     // NAM's task-range import normally has a different descriptor. Compare
     // every wired page so that matching endpoints cannot certify an alias.
@@ -623,12 +628,14 @@ bool NativeAdrenoMemory::matchesDisplayBacking(IOMemoryDescriptor *memory) const
         for(size_t off=0;off<span.bytes;) {
             IOByteCount length=0;
             const auto pa=memory->getPhysicalSegment(span.offset+off,&length,kIOMemoryMapperNone);
-            if(pa!=span.physical+off || length<4096 || (length&4095))return false;
+            if(pa!=span.physical+off)return F::importPage;
+            if(length<4096)return F::importSegmentShort;
+            if(length&4095)return F::importSegmentAlign;
             const size_t left=span.bytes-off;
             off+=length<left?length:left;
         }
     }
-    return span_count_!=0;
+    return span_count_ ? F::none : F::importSpans;
 }
 
 IOReturn NativeAdrenoMemory::makeWriteCombined()

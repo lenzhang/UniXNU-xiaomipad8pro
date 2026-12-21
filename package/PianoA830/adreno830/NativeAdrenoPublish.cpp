@@ -3282,25 +3282,56 @@ extern "C" IOReturn native_adreno_surface_fences(uint64_t firstPa,NativeAdrenoSu
 }
 /* A whole-ring barrier for the display copy worker and lease acquisition.
  * The surface-ready event still belongs to IOMFB. */
-extern "C" bool native_adreno_display_fence(pianodisplay::Fence *out)
+enum class DisplayFenceSample {
+    ok, unpublished, reset, recovering, lost, poisoned, unreadable, resetChanged, producerChanged, count
+};
+
+static DisplayFenceSample sampleDisplayFence(pianodisplay::Fence *out)
 {
-    if(!out || !__atomic_load_n(&g.published,__ATOMIC_ACQUIRE))return false;
+    using R=DisplayFenceSample;
+    if(!out || !__atomic_load_n(&g.published,__ATOMIC_ACQUIRE))return R::unpublished;
     const auto producer=g.displayProducer.read();
     const auto serial=g.displayEpoch.read();
-    if((serial&1u) || recovering() || lost() || g.ring->poisoned())return false;
+    if(serial&1u)return R::reset;
+    if(recovering())return R::recovering;
+    if(lost())return R::lost;
+    if(g.ring->poisoned())return R::poisoned;
     const auto floor=g.displayEpoch.readFloor();
     uint32_t issued,completed;
-    if(!native_adreno_fences(&issued,&completed))return false;
+    if(!native_adreno_fences(&issued,&completed))return R::unreadable;
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    if(serial!=g.displayEpoch.read() || producer!=g.displayProducer.read() ||
-       recovering() || lost() || g.ring->poisoned())return false;
+    if(serial!=g.displayEpoch.read())return R::resetChanged;
+    if(producer!=g.displayProducer.read())return R::producerChanged;
+    if(recovering())return R::recovering;
+    if(lost())return R::lost;
+    if(g.ring->poisoned())return R::poisoned;
     *out={serial,producer,floor,issued,completed};
-    return true;
+    return R::ok;
+}
+
+extern "C" bool native_adreno_display_fence(pianodisplay::Fence *out)
+{
+    return sampleDisplayFence(out)==DisplayFenceSample::ok;
 }
 
 class IOSurface;
 uint32_t ioSurfaceUnlockSeed(const IOSurface *) __asm("__ZNK9IOSurface13getUnlockSeedEv");
 IOMemoryDescriptor *ioSurfaceMemory(const IOSurface *) __asm("__ZNK9IOSurface19getMemoryDescriptorEv");
+
+using LeaseFailure=pianodisplay::LeaseFailure;
+
+// The same sampler runs before prepare, under the ring lock, and during
+// final validation. Each group has one field for each sampler failure.
+static LeaseFailure leaseFenceFailure(pianodisplay::Fence &out,LeaseFailure first)
+{
+    using F=LeaseFailure;
+    constexpr unsigned reasons=unsigned(DisplayFenceSample::count)-1;
+    static_assert(unsigned(F::preRingBusy)-unsigned(F::preFenceUnpublished)==reasons);
+    static_assert(unsigned(F::lockedRingBusy)-unsigned(F::lockedFenceUnpublished)==reasons);
+    static_assert(unsigned(F::finalProducer)-unsigned(F::finalFenceUnpublished)==reasons);
+    const auto sample=sampleDisplayFence(&out);
+    return sample==DisplayFenceSample::ok ? F::none : F(unsigned(first)+unsigned(sample)-1);
+}
 
 class NativeAdrenoDisplayLease final : public OSObject {
     OSDeclareDefaultStructors(NativeAdrenoDisplayLease);
@@ -3312,10 +3343,12 @@ class NativeAdrenoDisplayLease final : public OSObject {
     pianodisplay::Fence producer_{};
     bool prepared_=false;
 
-    bool current() const
+    LeaseFailure surfaceFailure(LeaseFailure type,LeaseFailure memory,LeaseFailure seed) const
     {
         const auto *io=reinterpret_cast<const IOSurface *>(surface_->metaCast("IOSurface"));
-        return io && ioSurfaceMemory(io)==memory_ && ioSurfaceUnlockSeed(io)==seed_;
+        if(!io)return type;
+        if(ioSurfaceMemory(io)!=memory_)return memory;
+        return ioSurfaceUnlockSeed(io)==seed_ ? LeaseFailure::none : seed;
     }
 
     void free() override
@@ -3328,62 +3361,88 @@ class NativeAdrenoDisplayLease final : public OSObject {
     }
 
 public:
-    bool acquire(const PianoDpuDirectRequest &r)
+    LeaseFailure acquire(const PianoDpuDirectRequest &r,pianodisplay::LeaseDiagnostic &diagnostic)
     {
-        if(!OSObject::init())return false;
+        using F=LeaseFailure;
+        if(!OSObject::init())return F::initialization;
         surface_=static_cast<OSObject *>(r.flip.surface);
         surface_->retain();
         memory_=OSDynamicCast(IOMemoryDescriptor,static_cast<OSObject *>(r.flip.memory));
-        if(!memory_)return false;
+        if(!memory_)return F::descriptorType;
         memory_->retain();
         seed_=r.seed;
         producer_=r.producer;
         const auto length=memory_->getLength();
         using namespace pianodpu::smmu;
-        if(!length || (length&4095) || length>(kSlotPages-kGuardPages)*4096u || !current())return false;
+        if(!length)return F::lengthZero;
+        if(length&4095)return F::lengthAlign;
+        if(length>(kSlotPages-kGuardPages)*4096u)return F::lengthLimit;
+        if(const auto reason=surfaceFailure(F::initialSurface,F::initialMemory,F::initialSeed);reason!=F::none)
+            return reason;
         prepared_=pianoPrepareSurface([&](bool readOnly) {
             return memory_->prepare(readOnly?kIODirectionOut:kIODirectionNone)==kIOReturnSuccess;
         })!=pianoPrepareNone;
-        if(!prepared_ || !current())return false;
+        if(!prepared_)return F::prepare;
+        if(const auto reason=surfaceFailure(F::preparedSurface,F::preparedMemory,F::preparedSeed);reason!=F::none)
+            return reason;
         NativeAdrenoSubmitGuard ring(g.submit,NativeAdrenoSubmitLockRing);
         pianodisplay::Fence now;
-        if(!native_adreno_display_fence(&now) || !adrenodisplay::canAcquire(now,producer_))return false;
+        if(const auto reason=leaseFenceFailure(now,F::lockedFenceUnpublished);reason!=F::none)return reason;
+        if(const auto reason=adrenodisplay::acquireFenceFailure(now,producer_,F::lockedRingBusy,F::lockedProducer,F::lockedCoverage);
+            reason!=F::none)return reason;
         vm_=g.vm;
-        bo_=vm_->beginDisplayLease(memory_);
-        return bo_!=nullptr;
+        bo_=vm_->beginDisplayLease(memory_,&diagnostic);
+        return diagnostic.failure;
     }
 
-    bool effective(const PianoDpuDirectRequest *r) const
+    LeaseFailure effectiveFailure(const PianoDpuDirectRequest *r) const
     {
+        using F=LeaseFailure;
         if(r && (r->flip.surface!=surface_ || r->flip.memory!=memory_ || r->seed!=seed_ ||
                  r->producer.reset!=producer_.reset || r->producer.producer!=producer_.producer ||
-                 r->producer.issued!=producer_.issued))return false;
+                 r->producer.issued!=producer_.issued))return F::finalRequest;
+        if(!bo_)return F::finalNoBuffer;
+        if(!bo_->displayLease().effective())return F::finalRetiring;
+        if(const auto reason=surfaceFailure(F::finalSurface,F::finalMemory,F::finalSeed);reason!=F::none)
+            return reason;
         pianodisplay::Fence now;
-        return bo_ && bo_->displayLease().effective() && current() &&
-            native_adreno_display_fence(&now) && now.covers(producer_);
+        if(const auto reason=leaseFenceFailure(now,F::finalFenceUnpublished);reason!=F::none)return reason;
+        return adrenodisplay::coverageFailure(now,producer_,F::finalProducer,F::finalCoverage);
     }
 };
 OSDefineMetaClassAndStructors(NativeAdrenoDisplayLease,OSObject)
 
-extern "C" bool native_adreno_display_lease(PianoDpuDirectRequest *r)
+extern "C" bool native_adreno_display_lease(PianoDpuDirectRequest *r,pianodisplay::LeaseDiagnostic *out)
 {
-    if(!r || !pianoDpuValidLeaseRequest(*r))return false;
-    pianodisplay::Fence now;
-    if(!native_adreno_display_fence(&now) || !adrenodisplay::canAcquire(now,r->producer))return false;
-    auto *lease=new NativeAdrenoDisplayLease;
-    if(!lease)return false;
-    if(!lease->acquire(*r) || !lease->effective(r)) {
-        lease->release();
-        return false;
-    }
-    r->lease=lease;
-    return true;
+    using F=LeaseFailure;
+    pianodisplay::LeaseDiagnostic diagnostic;
+    const auto acquire=[&]() -> F {
+        if(!r)return F::requestNull;
+        if(const auto reason=pianoDpuLeaseRequestFailure(*r);reason!=F::none)return reason;
+        pianodisplay::Fence now;
+        if(const auto reason=leaseFenceFailure(now,F::preFenceUnpublished);reason!=F::none)return reason;
+        if(const auto reason=adrenodisplay::acquireFenceFailure(now,r->producer,F::preRingBusy,F::preProducer,F::preCoverage);
+            reason!=F::none)return reason;
+        auto *lease=new NativeAdrenoDisplayLease;
+        if(!lease)return F::allocation;
+        auto reason=lease->acquire(*r,diagnostic);
+        if(reason==F::none)reason=lease->effectiveFailure(r);
+        if(reason!=F::none) {
+            lease->release();
+            return reason;
+        }
+        r->lease=lease;
+        return F::none;
+    };
+    diagnostic.failure=acquire();
+    if(out)*out=diagnostic;
+    return diagnostic.failure==F::none;
 }
 
 extern "C" bool native_adreno_display_lease_current(OSObject *object,const PianoDpuDirectRequest *r)
 {
     const auto *lease=OSDynamicCast(NativeAdrenoDisplayLease,object);
-    return lease && lease->effective(r);
+    return lease && lease->effectiveFailure(r)==LeaseFailure::none;
 }
 /* UniXNU-piano (gpu-gap A, 20261130-ui-perf/ANALYSIS.md): the display's fence wait on the completion event instead of its
  * 1 ms poll (NativeGopDisplay's GopFence wait; PianoA830::callPlatformFunction "native-adreno-fence-event-wait"). seq /

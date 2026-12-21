@@ -3,14 +3,29 @@
 #define NATIVE_ADRENO_DISPLAY_LEASE_H
 
 #include "../../include/PianoDisplayProducer.h"
+#include "../../include/PianoDisplayLease.h"
 
 namespace adrenodisplay {
 
 /* The swap watermark alone can precede another writer. Certify a drained
  * ring with its issue lock held, then publish the BO exclusion under it. */
+inline pianodisplay::LeaseFailure coverageFailure(const pianodisplay::Fence &now,const pianodisplay::Fence &target,
+    pianodisplay::LeaseFailure producer,pianodisplay::LeaseFailure coverage)
+{
+    if(now.covers(target))return pianodisplay::LeaseFailure::none;
+    return now.reset!=target.reset || now.producer!=target.producer ? producer : coverage;
+}
+
+inline pianodisplay::LeaseFailure acquireFenceFailure(const pianodisplay::Fence &now,const pianodisplay::Fence &target,
+    pianodisplay::LeaseFailure busy,pianodisplay::LeaseFailure producer,pianodisplay::LeaseFailure coverage)
+{
+    return now.completed!=now.issued ? busy : coverageFailure(now,target,producer,coverage);
+}
+
 inline bool canAcquire(const pianodisplay::Fence &now,const pianodisplay::Fence &target)
 {
-    return now.completed==now.issued && now.covers(target);
+    using F=pianodisplay::LeaseFailure;
+    return acquireFenceFailure(now,target,F::preRingBusy,F::preProducer,F::preCoverage)==F::none;
 }
 
 class BackingLease {
