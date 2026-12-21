@@ -15,17 +15,14 @@
 //
 // The rules:
 // - take: a ticket (never 0) for owner (the WindowServer task), or 0 when all kSlots are in use (the frontend then waits as before).
-// - end: only the owner's own outstanding ticket; anything else (already ended, expired, dropped, another owner's) is a stray.
+// - end: only the owner's own outstanding ticket, including one whose swap guard expired.
 // - drop: an owner's hand-off connection closed (the process died): its holds end.
 // - check: a swap submitted at submittedAt (0: unknown, then every outstanding hold counts) waits while a hold taken at or before that
 //   time is outstanding. A hold older than guard (the GPU fence wait's hang guard) expires: a scheduler that never answers may hold
 //   the display no longer than a GPU that never retires a fence. An expired hold's frame is still not on the ring, so the newest fence
 //   does not cover it: every swap it covers is DROPPED (Verdict::expired; the display keeps the last programmed image) rather than
-//   programmed on an earlier fence (stale or partial pixels; SOL review of 12-21). The expired entry stays (stale, no longer waited
-//   on) until its late end (the frame reached the ring: later swaps are covered again), the owner's drop, or the owner's end of a
-//   hold taken after it (its FIFO moved past the stalled frame). In the last case the interval from the stale hold's take to the
-//   later hold's take stays poisoned: a swap submitted inside it is dropped even if it is checked later. A stale hold nothing
-//   resolves is abandoned after kAbandonGuards guards (interval poisoned up to then), so a leaked ticket cannot freeze the display.
+//   programmed on an earlier fence. A guard-expired hold keeps its slot and covers retries until its owner ends it,
+//   fails it, or closes the connection. Other command queues in the same task can finish while this producer is stalled.
 #pragma once
 
 #include <stdint.h>
@@ -52,18 +49,13 @@ struct Time {
 struct Stats {
     uint64_t taken = 0, ended = 0, refused = 0, strays = 0, dropped = 0, expired = 0;
     uint64_t late = 0;      // ends of expired (stale) holds
-    uint64_t cleared = 0;   // stale holds cleared by a later hold's end (their interval poisoned)
-    uint64_t abandoned = 0; // stale holds removed after kAbandonGuards guards without any end (their interval poisoned)
+    uint64_t cleared = 0, abandoned = 0;  // retained for the existing counter interface
     uint64_t failed = 0;    // holds ended as failed (their frame never got a covering submission; its swaps dropped)
 };
 
 // NGP_METHOD_HOLD's end carries this bit in the ticket when the frame failed before all its writes were submitted (tickets count
 // up from 1 and never reach it). A kernel without it finds no such ticket (a stray) and leaves the hold to its guard.
 constexpr uint64_t kFailedEnd = 1ull << 63;
-
-// A stale hold nobody resolves (a leaked ticket, or a table full of stale holds so no later hold can be taken and ended) is removed
-// after this many guards: the swaps submitted while it was outstanding stay dropped, later ones program (no permanent freeze).
-constexpr uint64_t kAbandonGuards = 8;
 
 class Table {
     struct Entry {
@@ -75,64 +67,7 @@ class Table {
     };
     Entry fEntries[kSlots] = {};
     uint64_t fNext = 1;
-    // [from, to): swaps submitted inside are dropped (to == 0: free). Separate windows stay separate, so a valid swap queued
-    // between two failures is not dropped; a window is forgotten once no queued swap can be that old.
-    struct Window {
-        uint64_t from = 0, to = 0;   // continuous ticks, as submissions
-        uint64_t madeAt = 0;         // awake ticks when last widened, for forgetting it
-    };
-    static constexpr unsigned kWindows = 4;
-    Window fPoison[kWindows] = {};
     Failure fFailure;  // published until the display gates have removed every covered queued request
-    const void *fLastEndOwner = nullptr;       // the newest hold ended on time, by take time
-    uint64_t fLastEndTakenAt = 0;
-    uint64_t fAwake = 0;                       // the newest absolute (awake) time seen
-
-    void tick(Time now)
-    {
-        fAwake = now.absolute > fAwake ? now.absolute : fAwake;
-    }
-
-    void poison(uint64_t from, uint64_t to)
-    {
-        if (to <= from)
-            return;
-        for (Window &window : fPoison)
-            if (window.to && from <= window.to && window.from <= to) {   // overlapping or adjacent: widen it
-                window.from = from < window.from ? from : window.from;
-                window.to = to > window.to ? to : window.to;
-                window.madeAt = fAwake;
-                return;
-            }
-        Window *slot = &fPoison[0];   // a free window, else the one that ended first
-        for (Window &window : fPoison) {
-            if (!window.to) {
-                slot = &window;
-                break;
-            }
-            if (window.to < slot->to)
-                slot = &window;
-        }
-        *slot = {from, to, fAwake};
-    }
-
-    bool poisoned(uint64_t submittedAt) const
-    {
-        if (submittedAt)
-            for (const Window &window : fPoison)
-                if (window.to && submittedAt >= window.from && submittedAt < window.to)
-                    return true;
-        return false;
-    }
-
-    // A stale hold whose owner already ended a later one: its frame is not on the ring, a later one is. Drop the swaps
-    // submitted between the two takes (the stale frame's); swaps after the later take are covered by its end.
-    void clear(Entry &entry, uint64_t laterTakenAt)
-    {
-        poison(entry.takenAt.continuous, laterTakenAt);
-        entry = {};
-        ++stats.cleared;
-    }
 
 public:
     Stats stats;
@@ -142,7 +77,6 @@ public:
         if (owner)
             for (Entry &entry : fEntries)
                 if (!entry.ticket) {
-                    tick(now);
                     for (Entry &earlier : fEntries)
                         if (earlier.ticket && earlier.owner == owner && !earlier.nextTakenAt &&
                             earlier.takenAt.continuous < now.continuous)
@@ -167,18 +101,8 @@ public:
             return false;
         }
         ++stats.ended;
-        if (found->stale) {
-            ++stats.late;   // the stalled frame reached the ring: swaps after it are covered again
-        } else {
-            // The owner's FIFO moved past every stale hold it took earlier. Their frames' swaps stay dropped.
-            for (Entry &entry : fEntries)
-                if (entry.ticket && entry.stale && entry.owner == owner && entry.takenAt.continuous < found->takenAt.continuous)
-                    clear(entry, found->takenAt.continuous);
-            if (owner != fLastEndOwner || found->takenAt.continuous > fLastEndTakenAt) {
-                fLastEndOwner = owner;
-                fLastEndTakenAt = found->takenAt.continuous;
-            }
-        }
+        if (found->stale)
+            ++stats.late;   // the stalled frame reached the ring: its fence covers later checks
         *found = {};
         return true;
     }
@@ -188,7 +112,6 @@ public:
     // up to now without one. The caller serializes failures through finishFailure(), after settling both display queues.
     bool fail(const void *owner, uint64_t ticket, Time now)
     {
-        tick(now);
         Entry *found = nullptr;
         if (ticket)
             for (Entry &entry : fEntries)
@@ -202,9 +125,6 @@ public:
         uint64_t until = now.continuous > takenAt ? now.continuous + 1 : takenAt + 1;
         if (found->nextTakenAt && found->nextTakenAt < until)
             until = found->nextTakenAt;
-        for (Entry &entry : fEntries)   // as an end: the owner's FIFO moved past its earlier stale holds
-            if (entry.ticket && entry.stale && entry.owner == owner && entry.takenAt.continuous < takenAt)
-                clear(entry, takenAt);
         fFailure = {takenAt, until};
         *found = {};
         ++stats.failed;
@@ -222,8 +142,6 @@ public:
 
     unsigned drop(const void *owner)
     {
-        if (owner == fLastEndOwner)
-            fLastEndOwner = nullptr;
         unsigned dropped = 0;
         for (Entry &entry : fEntries)
             if (entry.ticket && entry.owner == owner) {
@@ -248,12 +166,7 @@ public:
         const uint64_t before = submittedAt && submittedAt <= now.continuous ? submittedAt : now.continuous;
         if (fFailure.covers(submittedAt))
             return Verdict::expired;
-        const uint64_t abandonAfter = guard > UINT64_MAX / kAbandonGuards ? UINT64_MAX : guard * kAbandonGuards;
-        tick(now);
-        for (Window &window : fPoison)
-            if (window.to && fAwake - window.madeAt >= abandonAfter)
-                window = {};   // no queued swap is that old (awake time, as the guard)
-        bool wait = false, expired = poisoned(submittedAt);
+        bool wait = false, expired = false;
         for (Entry &entry : fEntries) {
             if (!entry.ticket || entry.takenAt.continuous > before)
                 continue;   // free, or taken after the swap was submitted (the next frame's): not this swap's
@@ -262,18 +175,6 @@ public:
             if (!entry.stale && age >= guard) {
                 entry.stale = true;
                 ++stats.expired;
-                if (entry.owner == fLastEndOwner && fLastEndTakenAt > entry.takenAt.continuous) {
-                    clear(entry, fLastEndTakenAt);   // a later frame of the owner already reached the ring
-                    expired |= !submittedAt || poisoned(submittedAt);
-                    continue;
-                }
-            }
-            if (entry.stale && age >= abandonAfter) {
-                poison(entry.takenAt.continuous, now.continuous);
-                entry = {};
-                ++stats.abandoned;
-                expired |= !submittedAt || poisoned(submittedAt);
-                continue;
             }
             if (entry.stale)
                 expired = true;

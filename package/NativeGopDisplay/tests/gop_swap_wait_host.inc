@@ -60,20 +60,21 @@ static void testExpiredHoldDoesNotRetireScannedSurface()
 static void testMissingDiagnosticTimestamp(uint64_t offset)
 {
     constexpr uint64_t us = 1000;
-    for (bool abandon : {false, true}) {
+    for (bool delayed : {false, true}) {
         NativeGopDisplay display;
         gophold::holds = {};
         IOMFBSwapIORequest stale{2}, fresh{3};
         // Simulate a missed diagnostic record. The family still stamps the queued request.
         continuousOffset = offset;
-        assert(gophold::holds.take(&display, {continuousOffset + 100 * us, 100 * us}));
+        const auto stalled = gophold::holds.take(&display, {continuousOffset + 100 * us, 100 * us});
+        assert(stalled);
         display.queue = &stale;
         stale.submittedAt = continuousOffset + 150 * us;
         assert(display.fSubmitTimes.peek(stale.id) == 0);
-        if (abandon) {
-            nowAbs = 8100 * us;
-            display.observeTickets();   // expires and abandons the hold on this check
-            assert(gophold::holds.stats.abandoned == 1);
+        if (delayed) {
+            nowAbs = 12100 * us;
+            display.observeTickets();   // expires the swap, even after many guards
+            assert(gophold::holds.stale() == 1 && gophold::holds.outstanding() == 1);
         } else {
             const uint64_t later = gophold::holds.take(&display, {continuousOffset + 200 * us, 200 * us});
             assert(later);
@@ -81,7 +82,7 @@ static void testMissingDiagnosticTimestamp(uint64_t offset)
             display.observeTickets();   // first hold goes stale, later hold is still active
             assert(gophold::holds.stats.expired == 1);
             nowAbs = 1101 * us;
-            assert(gophold::holds.end(&display, later) && gophold::holds.stats.cleared == 1);
+            assert(gophold::holds.end(&display, later) && gophold::holds.stale() == 1);
         }
         ++nowAbs;
         display.observeTickets();
@@ -89,6 +90,15 @@ static void testMissingDiagnosticTimestamp(uint64_t offset)
         assert(display.holdDefers(&stale) == gophold::Verdict::expired);
         assert(!display.queue && stale.surfaceReleases == 1 && stale.requestReleases == 1);
 
+        IOMFBSwapIORequest retry{4};
+        retry.submittedAt = mach_continuous_time();
+        display.queue = &retry;
+        display.observeTickets();
+        assert(display.fenceReads == 0 && display.holdDefers(&retry) == gophold::Verdict::expired);
+        assert(retry.surfaceReleases == 1 && retry.requestReleases == 1);
+        assert(gophold::holds.end(&display, stalled) && gophold::holds.stats.late == 1);
+
+        ++nowAbs;
         fresh.submittedAt = mach_continuous_time();
         display.queue = &fresh;
         display.observeTickets();
