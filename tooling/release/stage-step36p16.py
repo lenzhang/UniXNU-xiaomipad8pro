@@ -602,15 +602,10 @@ def installed_userland(kit, step):
     return live
 
 
-def launchd_definition(row):
-    """The kind of launchd definition represented by a carried row."""
-    kind, dest = row[1], row[8]
-    if kind == 'daemon' and stage.dest_kind(dest) == 'daemon':
-        return 'daemon'
-    if (kind == 'agent' and stage.dest_kind(dest) == 'agent') or (
-            kind == 'file' and stage.BUNDLED_AGENT.fullmatch(dest)):
-        return 'agent'
-    return None
+def launchd_definition(dest):
+    """Recognize loose and embedded launchd plists, including old rows typed file."""
+    return dest.endswith('.plist') and (
+        stage.dest_kind(dest) in ('daemon', 'agent') or bool(stage.BUNDLED_AGENT.fullmatch(dest)))
 
 
 def retirement_catalog(data):
@@ -632,7 +627,7 @@ def launchd_retirements(rows, files, plan, specs, dropped, catalog):
     """Check exact LABEL=DEST requests against the carried rows and pinned manifest."""
     ready = {u['name']: u['files'] for u in plan['units'] if not u['planned']}
     planned = {f['dest'].casefold() for unit in ready.values() for f in unit}
-    jobs = {r[8]: r for r in rows if launchd_definition(r)}
+    jobs = {r[8]: r for r in rows if r[1] != 'link' and launchd_definition(r[8])}
     retired = {}
     for spec in specs:
         label, sep, dest = spec.partition('=')
@@ -677,8 +672,7 @@ def stage_retirements(tree, carried, retired, catalog, items):
         labels = {path.split('\t')[1].casefold() for path in paths}
         for row, _ in items:
             dest = row['dest']
-            if (row['kind'] in ('agent', 'daemon') or stage.BUNDLED_AGENT.fullmatch(dest)) and \
-                    Path(dest).stem.casefold() in labels:
+            if launchd_definition(dest) and Path(dest).stem.casefold() in labels:
                 raise SystemExit(f'{RELEASE_RETIREMENTS}: the kit still ships retired label at {dest}')
         data = ('\n'.join(sorted(paths)) + '\n').encode()
         tree[RELEASE_RETIREMENTS] = (data, 0o644)

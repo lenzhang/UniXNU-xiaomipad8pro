@@ -143,6 +143,10 @@ class RowRetirement(unittest.TestCase):
         self.catalog = G['retirement_catalog'](f'aqua\t{self.label}\n'.encode())
         self.assertEqual(set(self.retire(f'{self.label}={self.dest}')), {self.dest})
 
+    def test_reads_a_legacy_loose_job_typed_file(self):
+        self.job[1], self.job[9] = 'file', '-'
+        self.assertEqual(set(self.retire(self.spec)), {self.dest})
+
     def test_retirement_cannot_stop_a_reintroduced_label(self):
         renamed = '/Library/LaunchAgents/' + self.label + '.plist'
         with self.assertRaisesRegex(SystemExit, 'still ships retired label'):

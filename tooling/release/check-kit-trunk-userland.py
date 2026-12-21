@@ -125,7 +125,10 @@ def compare(repo, tip, by_dest, by_unit, source_head=None):
         for f in unit.get('file', []):
             dest = f.get('dest')
             if dest and dest.startswith('@startup/'):
-                dest = dest.replace('@startup', manifest['startup_job_root'], 1)
+                root = manifest.get('startup_job_root')
+                if not isinstance(root, str):
+                    raise ValueError(f'{tip}: @startup/ needs a startup_job_root in configs/userland.toml')
+                dest = root + dest[len('@startup'):]
             if f.get('build') != 'copy' or 'source' not in f or not dest:
                 built = True
                 continue
