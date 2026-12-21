@@ -1126,7 +1126,7 @@ void PianoDp::run()
     }
   }
   DpAuxEngine aux(gArgs.level, combo);
-  aux.setObserver(observeLine, nullptr);
+  aux.setObserver(observeLine, nullptr, [](void *) { return nowMs(); });
   if (fStreamLock) {
     fAux = &aux;
     aux.beforeClose([](void *p) { return static_cast<PianoDp *>(p)->drainStream(); }, this);

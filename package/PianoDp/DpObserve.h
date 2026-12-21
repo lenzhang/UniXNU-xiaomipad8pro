@@ -19,6 +19,7 @@ constexpr size_t kDpObsLineMax = 440;
 struct DpObsSink {
   void (*line)(void *context, const char *text) = nullptr;
   void *context = nullptr;
+  uint64_t (*nowMs)(void *context) = nullptr;
   void emit(const char *text) const
   {
     if (line && text) line(context, text);

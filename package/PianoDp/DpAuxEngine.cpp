@@ -388,8 +388,25 @@ void DpAuxEngine::observeEdid(DpDiscovery &result, DpLink link, bool trained)
 
 void DpAuxEngine::emitIrq(const DpObsContext &ctx, const DpIrqObs &obs, const char *action)
 {
-  if (!obs_.line) return;
+  if (!obs_.line || !obs_.nowMs) return;
+  // Keep one budget across route and stream generations, including retraining during a storm.
+  constexpr unsigned kBurst = 4, kWindowMs = 1000;
+  const uint64_t now = obs_.nowMs(obs_.context);
+  if (now - irqLogWindowMs_ >= kWindowMs) irqLinesInWindow_ = 0;
+  if (irqLinesInWindow_ == kBurst) {
+    ++irqLogsSuppressed_;
+    return;
+  }
+  if (!irqLinesInWindow_) irqLogWindowMs_ = now;
+  ++irqLinesInWindow_;
   DpObsLine line;
+  if (irqLogsSuppressed_) {
+    addObsPrefix(line, ctx, "D3");
+    line.addf(" irq_hpd: %llu observation(s) suppressed", (unsigned long long)irqLogsSuppressed_);
+    obs_.emit(line.text);
+    irqLogsSuppressed_ = 0;
+    line.clear();
+  }
   formatIrqLine(line, ctx, obs, caps_.revision, action);
   obs_.emit(line.text);
 }

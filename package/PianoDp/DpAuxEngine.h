@@ -85,11 +85,10 @@ class DpAuxEngine {
   bool quiesceVideo(); // DPU has acknowledged the external fetch halt.
 
   uint32_t lastAuxStatus() const { return lastAuxStatus_; }
-  // Observation sink: complete lines without the "PianoDp: " prefix (null: silent).
-  void setObserver(void (*line)(void *context, const char *text), void *context)
+  // Observation sink and monotonic clock for the IRQ log budget. Lines omit the "PianoDp: " prefix.
+  void setObserver(void (*line)(void *context, const char *text), void *context, uint64_t (*nowMs)(void *context))
   {
-    obs_.line = line;
-    obs_.context = context;
+    obs_ = {line, context, nowMs};
   }
   // The stream session generation attached to subsequent IRQ/sink lines (0: none).
   void setSessionGeneration(uint64_t generation) { sessionGeneration_ = generation; }
@@ -119,6 +118,8 @@ class DpAuxEngine {
   DpLink link_{};
   DpReceiverCaps caps_{};
   DpObsSink obs_;
+  uint64_t irqLogWindowMs_ = 0, irqLogsSuppressed_ = 0;
+  unsigned irqLinesInWindow_ = 0;
   uint64_t sessionGeneration_ = 0;
   bool edidLogged_ = false;
   uint32_t edidLoggedGeneration_ = 0;
