@@ -107,6 +107,8 @@ extern "C" bool piano_phase3_host_swap_fence(uint64_t* fence, uint64_t timeoutMs
 // As above for a swap submitted at submittedAt (mach time); false also when the swap is dropped.
 extern "C" bool piano_phase3_host_swap_fence_at(uint64_t* fence, uint64_t timeoutMs, uint64_t submittedAt);
 extern "C" void piano_phase3_host_fail_allocations(unsigned afterBlits);
+// Every render/compute submission answers status (kIOReturnSuccess: normal again).
+extern "C" void piano_phase3_host_fail_submits(int status);
 extern "C" void piano_phase3_host_record_stream(bool);
 extern "C" size_t piano_phase3_host_events(DirectHostFenceEvent*, size_t);
 // OpenGL's renderer is handed this device by MTLCopyAllDevices (callers inside the renderer image only);

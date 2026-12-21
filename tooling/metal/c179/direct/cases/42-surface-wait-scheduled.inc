@@ -470,6 +470,7 @@ static void dm118(id<MTLDevice> device, char** argv)
     auto enableHolds = symbol<decltype(&piano_phase3_host_enable_display_holds)>("piano_phase3_host_enable_display_holds");
     auto swapFence = symbol<decltype(&piano_phase3_host_swap_fence_at)>("piano_phase3_host_swap_fence_at");
     auto failAlloc = symbol<decltype(&piano_phase3_host_fail_allocations)>("piano_phase3_host_fail_allocations");
+    auto failSubmit = symbol<decltype(&piano_phase3_host_fail_submits)>("piano_phase3_host_fail_submits");
     enableHolds();
     auto graphics = library(device, argv[2]);
     auto pipeline = renderPipeline(device, graphics, MTLPixelFormatBGRA8Unorm, false, false, false);
@@ -520,6 +521,42 @@ static void dm118(id<MTLDevice> device, char** argv)
         wronglyAuthorized += authorized;
     }
     require(wronglyAuthorized == 0, "failed held frames must drop the already queued swaps");
+
+    // A render-only follower joined to a leader whose shared submission fails shares the loss: neither swap may program.
+    {
+        const auto pause = std::make_shared<dm42Fixture::WorkerPause>();
+        auto holder = dm42Fixture::pauseWorker(device, pause);
+        const auto before = readStats();
+        auto leader = [queue commandBuffer];
+        auto follower = [queue commandBuffer];
+        dm42Fixture::encodeDrawPass(leader, target, pipeline, vertex, 1);
+        dm42Fixture::encodeDrawPass(follower, target, pipeline, vertex, 2);
+        auto returned = dispatch_semaphore_create(0);
+        __block BOOL accepted = NO;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            accepted = submitToFIFO(leader) && submitToFIFO(follower);
+            dispatch_semaphore_signal(returned);
+        });
+        const bool early = dispatch_semaphore_wait(returned, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC)) == 0;
+        const auto submittedAt = mach_absolute_time();
+        uint64_t fence = 0;
+        const bool deferred = !swapFence(&fence, 0, submittedAt);
+        failSubmit(kIOReturnNoResources);
+        dispatch_semaphore_signal(pause->release);
+        require(early && accepted && deferred, "joined frames returned and queued their held swap");
+        withinTwoSeconds(^{
+            [follower waitUntilCompleted];
+            [holder waitUntilCompleted];
+        });
+        failSubmit(kIOReturnSuccess);
+        const auto after = readStats();
+        const bool authorized = swapFence(&fence, 0, submittedAt);
+        std::fprintf(stderr, "joined frames: leader status=%ld follower status=%ld renders+%llu authorized=%d fence=%llu\n",
+                     long(leader.status), long(follower.status), (unsigned long long)(after.renders - before.renders),
+                     authorized, (unsigned long long)fence);
+        require(after.renders > before.renders || !authorized,
+                "a held frame whose writes never reached the ring must not authorize its swap");
+    }
 }
 
 static void dm42(id<MTLDevice> device, char** argv)
