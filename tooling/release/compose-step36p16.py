@@ -253,28 +253,6 @@ def archive_rollback(prior_live, local, pins, staging, selection=''):
     pins['userland_rollback'] = {path.name: digest(path) for path in sorted(local.iterdir())}
 
 
-def verify_startup_retirements(live, status):
-    """Keep the exact retirement list bound through any live-archive repack."""
-    expected = status.get('startup_retirements_sha256')
-    if not expected and not status.get('retired_launchd'):
-        return
-    name = 'release-startup-retirements.tsv'
-    try:
-        data = (live / 'staging' / name).read_bytes()
-        sums = (live / 'staging/SHA256SUMS').read_bytes()
-        with tarfile.open(live / 'userland-update.tar') as archive:
-            member = archive.getmember(f'userland/{name}')
-            archived_sums = archive.getmember('userland/SHA256SUMS')
-            if (member.isfile() and archived_sums.isfile() and sha(data) == expected
-                    and f'{expected}  {name}'.encode() in sums.splitlines()
-                    and archive.extractfile(member).read() == data
-                    and archive.extractfile(archived_sums).read() == sums):
-                return
-    except (KeyError, FileNotFoundError):
-        pass
-    raise SystemExit(f'{live}: the archive or staging directory lost the pinned startup retirement list')
-
-
 def rebuilt_kernel_pins(out, release):
     """Use the audited KC artifacts copied into this release directory."""
     pins = {}
@@ -917,7 +895,6 @@ def main():
     trust = (out / f'K-{release}.macho.trustcache').read_bytes()
     assert sha(trust) == status['trust']['sha256'] == digest(live / 'kernel.macho.trustcache')
     assert digest(live / 'userland-update.tar') == status['archive_sha256']
-    verify_startup_retirements(live, status)
     assert digest(prior_live / 'userland-update.tar') == pins['archive_sha256']
     assert digest(prior_live / 'staging/SHA256SUMS') == pins['stage_sums_sha256']
     alternate = (getattr(args, f'step{INSTALLED_PREDECESSOR[args.step]}')

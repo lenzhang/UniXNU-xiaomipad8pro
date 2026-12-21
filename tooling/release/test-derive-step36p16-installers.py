@@ -301,6 +301,11 @@ remote_command() {{
         self.assertEqual(table[85], 84)
         self.assertEqual(table[86], 85)
         self.assertEqual(table[87], 86)
+        self.assertEqual(table[88], 87)
+        self.assertEqual(table[89], 88)
+        self.assertEqual(table[90], 89)
+        self.assertEqual(table[91], 90)
+        self.assertEqual(table[92], 91)
         # Step 3.6.27 (pad1) follows the installed Step 3.6.26, Step 3.6.28 the installed Step 3.6.27, Step 3.6.30 (pad2) the
         # installed Step 3.6.29(b), Step 3.6.31 (pad2) the installed Step 3.6.30, Step 3.6.32 (pad2) the installed Step 3.6.31, Step 3.6.33 (pad2) the installed Step 3.6.32, Step 3.6.34 the installed Step 3.6.33, Step 3.6.35 the installed Step 3.6.34, Step 3.6.36 the installed Step 3.6.35, Step 3.6.37 the installed Step 3.6.36, Step 3.6.38 (pad1's re-roll) the installed Step 3.6.37, Step 3.6.39 (pad1's re-roll) the installed Step 3.6.38, Step 3.6.40 (pad1's re-roll) the installed Step 3.6.39, Step 3.6.41 (pad1's re-roll) Step 3.6.40, Step 3.6.42 (both units) the installed Step 3.6.41; nothing follows it yet.
         self.assertEqual((table[27], table[28], table[29], table[30], table[31], table[32], table[33], table[34], table[35], table[36], table[37], table[38], table[39], table[40], table[41], table[42], table[43], table[44], table[45], table[46], table[47], table[48], table[49]), (26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 46, 48))
@@ -308,8 +313,8 @@ remote_command() {{
         self.assertEqual(GENERATOR['FORWARD_BOOT_STEP'], 26)
         compose = (Path(__file__).parent / 'compose-step36p16.py').read_text()
         self.assertIn(f"'25': '{STEP25_SUM}'", compose)
-        self.assertIn('25: 23, 26: 25, 27: 26, 28: 27, 29: 28, 30: 29, 31: 30, 32: 31, 33: 32, 34: 33, 35: 34, 36: 35, 37: 36, 38: 37, 39: 38, 40: 39, 41: 40, 42: 41, 43: 42, 44: 43, 45: 44, 46: 45, 47: 46, 48: 46, 49: 48, 50: 48, 51: 50, 52: 50, 53: 51, 54: 52, 55: 54, 56: 54, 57: 54, 58: 54, 59: 54, 60: 54, 61: 54, 62: 54, 63: 54, 64: 54, 65: 64, 66: 65, 67: 66, 68: 67, 69: 68, 70: 69, 71: 70, 72: 71, 73: 72, 74: 73, 75: 74, 76: 75, 77: 76, 78: 77, 79: 78, 80: 79, 81: 80, 82: 81, 83: 82, 84: 83, 85: 84, 86: 85, 87: 86, 89: 87}', compose)
-        self.assertIn('25: 25, 26: 26, 27: 27, 28: 28, 29: 29, 30: 30, 31: 31, 32: 32, 33: 33, 34: 33, 35: 35, 36: 36, 37: 36, 38: 36, 39: 36, 40: 36, 41: 36, 42: 36, 43: 43, 44: 44, 45: 44, 46: 44, 47: 47, 48: 48, 49: 49, 50: 49, 51: 49, 52: 49, 53: 49, 54: 54, 55: 54, 56: 56, 57: 54, 58: 56, 59: 54, 60: 54, 61: 54, 62: 54, 63: 54, 64: 54, 65: 65, 66: 65, 67: 65, 68: 65, 69: 65, 70: 65, 71: 65, 72: 65, 73: 65, 74: 65, 75: 65, 76: 65, 77: 65, 78: 78, 79: 78, 80: 78, 81: 78, 82: 78, 83: 78, 84: 78, 85: 78, 86: 78, 87: 78, 89: 78}.get(args.step, 17)', compose)
+        self.assertIn('25: 23, 26: 25, 27: 26, 28: 27, 29: 28, 30: 29, 31: 30, 32: 31, 33: 32, 34: 33, 35: 34, 36: 35, 37: 36, 38: 37, 39: 38, 40: 39, 41: 40, 42: 41, 43: 42, 44: 43, 45: 44, 46: 45, 47: 46, 48: 46, 49: 48, 50: 48, 51: 50, 52: 50, 53: 51, 54: 52, 55: 54, 56: 54, 57: 54, 58: 54, 59: 54, 60: 54, 61: 54, 62: 54, 63: 54, 64: 54, 65: 64, 66: 65, 67: 66, 68: 67, 69: 68, 70: 69, 71: 70, 72: 71, 73: 72, 74: 73, 75: 74, 76: 75, 77: 76, 78: 77, 79: 78, 80: 79, 81: 80, 82: 81, 83: 82, 84: 83, 85: 84, 86: 85, 87: 86, 88: 87, 89: 88, 90: 89, 91: 90, 92: 91}', compose)
+        self.assertIn('25: 25, 26: 26, 27: 27, 28: 28, 29: 29, 30: 30, 31: 31, 32: 32, 33: 33, 34: 33, 35: 35, 36: 36, 37: 36, 38: 36, 39: 36, 40: 36, 41: 36, 42: 36, 43: 43, 44: 44, 45: 44, 46: 44, 47: 47, 48: 48, 49: 49, 50: 49, 51: 49, 52: 49, 53: 49, 54: 54, 55: 54, 56: 56, 57: 54, 58: 56, 59: 54, 60: 54, 61: 54, 62: 54, 63: 54, 64: 54, 65: 65, 66: 65, 67: 65, 68: 65, 69: 65, 70: 65, 71: 65, 72: 65, 73: 65, 74: 65, 75: 65, 76: 65, 77: 65, 78: 78, 79: 78, 80: 78, 81: 78, 82: 78, 83: 78, 84: 78, 85: 78, 86: 78, 87: 78, 88: 78, 89: 78, 90: 78, 91: 78, 92: 78}.get(args.step, 17)', compose)
 
 
 # The CHECK_ESP block of install-s36p15.sh as rename() and the KC-and-trust rewrite leave it for Step 3.6.26 (the
@@ -343,7 +348,7 @@ def check_esp(body):
 def esp_record(pad, menu, replaced=None):
     return {'pad': pad, 'step36': {'replaced': replaced or sorted([ROOT, ROOT + '.adt', ROOT + '.trustcache',
                                                                    'EFI/UniXNU/unixnu.toml']),
-                                   'timeout': 0, 'display_arg': 'piano-dpu-dyn-refresh=1'},
+                                   'timeout': 3, 'display_arg': 'piano-dpu-dyn-refresh=1'},
             'files': {'EFI/UniXNU/unixnu.toml': menu, ROOT: KC, ROOT + '.trustcache': TRUST},
             'kc': {'kernel': {'uuid': UUID}}}
 
@@ -409,6 +414,7 @@ class ForwardBootCheck(unittest.TestCase):
         self.assertIn('"ESP delta" "Step 3.6.26 KC, trust, Path B ADT and menu over the pinned Step 3.6.15 ESP"', body)
         self.assertIn('assert record["step36"]["replaced"] == sorted([root, root + ".adt", root + ".trustcache", '
                       '"EFI/UniXNU/unixnu.toml"])', body)
+        self.assertIn('assert record["step36"]["timeout"] == 3', body)
         self.assertIn(f'assert record["files"]["EFI/UniXNU/unixnu.toml"] == {NEW_MENUS!r}[record["pad"]]', body)
         for menu in OLD_MENUS.values():
             self.assertNotIn(menu, body)
@@ -429,7 +435,8 @@ class ForwardBootCheck(unittest.TestCase):
 
     def test_a_template_without_the_lines_is_refused(self):
         pins = {'pads': {pad: {'menu_sha256': menu} for pad, menu in NEW_MENUS.items()}}
-        for line in ('assert record["step36"]["replaced"]', 'assert record["files"]["EFI/UniXNU/unixnu.toml"]'):
+        for line in ('assert record["step36"]["replaced"]', 'assert record["step36"]["timeout"]',
+                     'assert record["files"]["EFI/UniXNU/unixnu.toml"]'):
             with self.subTest(line=line), self.assertRaises(AssertionError):
                 GENERATOR['bind_forward_boot'](re.sub(re.escape(line) + '.*\n', '', CHECK_FIXTURE), pins, 26, 15)
 

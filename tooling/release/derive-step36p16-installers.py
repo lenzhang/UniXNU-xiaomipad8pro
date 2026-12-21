@@ -2,6 +2,7 @@
 """Bind the established install chain and host drivers to a successor kit."""
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -12,7 +13,7 @@ REPO = Path(__file__).resolve().parents[2]
 # whose ESP records the installer ledger check admits. Step 3.6.24 was held at NO-GO and never installed, so Step 3.6.25
 # follows the installed Step 3.6.23 as Step 3.6.24 does, not the step before it. Step 3.6.26 follows the installed
 # Step 3.6.25 (the Path B ESPs its pins name); Step 3.6.27 the installed Step 3.6.26.
-INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25, 27: 26, 28: 27, 29: 28, 30: 29, 31: 30, 32: 31, 33: 32, 34: 33, 35: 34, 36: 35, 37: 36, 38: 37, 39: 38, 40: 39, 41: 40, 42: 41, 43: 42, 44: 43, 45: 44, 46: 45, 47: 46, 48: 46, 49: 48, 50: 48, 51: 50, 52: 50, 53: 51, 54: 52, 55: 54, 56: 54, 57: 54, 58: 54, 59: 54, 60: 54, 61: 54, 62: 54, 63: 54, 64: 54, 65: 64, 66: 65, 67: 66, 68: 67, 69: 68, 70: 69, 71: 70, 72: 71, 73: 72, 74: 73, 75: 74, 76: 75, 77: 76, 78: 77, 79: 78, 80: 79, 81: 80, 82: 81, 83: 82, 84: 83, 85: 84, 86: 85, 87: 86, 89: 87}
+INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25, 27: 26, 28: 27, 29: 28, 30: 29, 31: 30, 32: 31, 33: 32, 34: 33, 35: 34, 36: 35, 37: 36, 38: 37, 39: 38, 40: 39, 41: 40, 42: 41, 43: 42, 44: 43, 45: 44, 46: 45, 47: 46, 48: 46, 49: 48, 50: 48, 51: 50, 52: 50, 53: 51, 54: 52, 55: 54, 56: 54, 57: 54, 58: 54, 59: 54, 60: 54, 61: 54, 62: 54, 63: 54, 64: 54, 65: 64, 66: 65, 67: 66, 68: 67, 69: 68, 70: 69, 71: 70, 72: 71, 73: 72, 74: 73, 75: 74, 76: 75, 77: 76, 78: 77, 79: 78, 80: 79, 81: 80, 82: 81, 83: 82, 84: 83, 85: 84, 86: 85, 87: 86, 88: 87, 89: 88, 90: 89, 91: 90, 92: 91}
 # From Step 3.6.26 on the forward ESP replaces its ADT and boot menu as well (compose-step36p16.py FORWARD_BOOT_STEP):
 # the installer's ESP check takes the four replaced payloads and the menu digests the composer pinned per unit.
 FORWARD_BOOT_STEP = 26
@@ -61,6 +62,8 @@ def bind_forward_boot(body, pins, step, previous):
     body = replace_once(body, r'^assert record\["step36"\]\["replaced"\] == \[root, root \+ "\.trustcache"\]$',
                         'assert record["step36"]["replaced"] == sorted([root, root + ".adt", root + ".trustcache", '
                         f'"{MENU}"])')
+    body = replace_once(body, r'^assert record\["step36"\]\["timeout"\] == (?:0|3)$',
+                        'assert record["step36"]["timeout"] == 3')
     menus = {pad: pins['pads'][pad]['menu_sha256'] for pad in sorted(pins['pads'])}
     body = replace_once(body, r'^assert record\["files"\]\["EFI/UniXNU/unixnu\.toml"\] == '
                         r'\{[^\n]*\}\[record\["pad"\]\]$',
@@ -148,6 +151,31 @@ echo "pre-install {pad}: stage_sums=$LIVE_SUM"
     echo "STOP: unexpected pre-install {pad} userland SHA256SUMS $LIVE_SUM. Boot {stage} first." >&2
     exit 1
 }}''')
+
+
+def bind_rollback_pair(body):
+    """The launcher compares the kit with the unit's own ledger, images and records before anything is switched (W-259), and accepts
+    a kept image record that describes the same image from another build folder."""
+    body = replace_once(body, r'^stage_in\(\) \{.*\n', '''STAGE_PY=$S/tooling/userland/stage.py
+rollback_pair() {   # rollback_pair [LIVE_SUM]: the kit returns the unit to the pair it runs now (reads only)
+  python3 -I "$STAGE_PY" --check-rollback "$I" --unit "$PAD" --store "$PERSIST" ${1:+--live-sums "$1"}
+}
+
+stage_in() {   # copy the staged records and images into the unit's persist dir; an existing image must be byte-identical, a record the same image's
+''')
+    body = replace_once(body, r'cmp -s "\$P/\$f" "\$PERSIST/\$f" \|\| \{ echo',
+                        'cmp -s "$P/$f" "$PERSIST/$f" ||\n'
+                        '        { [[ $f == *.json ]] && python3 -I "$STAGE_PY" --same-record "$P/$f" "$PERSIST/$f"; } || { echo')
+    body = replace_once(body, r'^            PERSIST=\$rehearsal\n', '            rollback_pair\n            PERSIST=$rehearsal\n')
+    return replace_once(body, r'^  rejudge\)', '  pair)     rollback_pair "${4:-}";;\n  rejudge)')
+
+
+def check_pair_before_park(wrapper, pad, release):
+    """The wrapper runs the launcher's pair check with the stage it has just read, before the tablet leaves its system."""
+    stop = re.search(rf'^    echo "STOP: unexpected pre-install {pad} [^\n]*\n    exit 1\n\}}\n', wrapper, re.MULTILINE)
+    assert stop, 'the wrapper does not compare the live stage'
+    return replace_once(wrapper, re.escape(stop[0]), stop[0] +
+                        f'/bin/bash "$KIT/install-{release}.sh" {pad} pair "" "$LIVE_SUM"\n')
 
 
 def fix_boottime_parse(text):
@@ -284,6 +312,11 @@ def with_verify_waivers(body):
 
 
 def shell_write(path, text):
+    # The historical templates use literal /tmp paths as edit anchors. Bind the
+    # resulting commands only after the version-specific transformations.
+    if tools := os.environ.get('PIANO_INSTALL_TOOLS'):
+        for helper in (UPTIME_GATE, '/tmp/pssh.sh'):
+            text = text.replace(helper, shlex.quote(str(Path(tools) / Path(helper).name)))
     path.write_text(text)
     subprocess.run(['/bin/bash', '-n', path], check=True)
     path.chmod(0o700)
@@ -377,6 +410,11 @@ def main():
         body = bind_unit_scope(body, pins, step)
     if step >= UPTIME_GATE_STEP:
         body = fix_boottime_parse(body)
+    if step >= 92:
+        # W-170: the boot record is named with the ESP's tag (compose-step36p16.py), as the ESP image is.
+        assert f'boot-v12-{release}.json' in body, 'the installer names no boot record'
+        body = body.replace(f'boot-v12-{release}.json', f'boot-v12-{release}-{pins["tag"]}.json')
+    body = bind_rollback_pair(body)
     shell_write(kit / f'install-{release}.sh', body)
 
     wrapper_dir = out / 'scripts'
@@ -401,6 +439,7 @@ case "${{1:---run}}:$#" in
 esac
 [[ ${{PIANO_TEST_NO_REAL_DEVICE:-0}} != 1 ]] || {{ echo 'Host-only mode is active.' >&2; exit 1; }}''')
         wrapper = require_live_stage(wrapper, pad, previous, alternate_step)
+        wrapper = check_pair_before_park(wrapper, pad, release)
         if step >= UPTIME_GATE_STEP:
             wrapper = fix_boottime_parse(gate_park_uptime(wrapper, pad))
         if step >= UNIT_SCOPE_STEP:

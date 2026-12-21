@@ -12,10 +12,15 @@ import struct
 import subprocess
 import sys
 import tarfile
+import tomllib
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'tooling/userland'))
 import stage
+
+_plugin_spec = importlib.util.spec_from_file_location('plugin_name', REPO / 'tooling/k27/plugin-name.py')
+plugin_name = importlib.util.module_from_spec(_plugin_spec)
+_plugin_spec.loader.exec_module(plugin_name)
 
 MERGE_91 = '644588670adc9442075a9bccb96f293c93631a33'
 MERGE_101 = 'eeaf02f3946230b244ebed021d99953abd336f86'
@@ -56,9 +61,10 @@ DIRECT_SOURCE_34 = 'd37ec8d29431725c37f3b98fecf44c5824c398e5'
 # Step 3.6.35: claude/next e25f89d3e = the S36p34 producer + the guarded tile shuffle (direct-a830, 92e19bd48) + frontend 0163
 # (RenderStateCache in NBRenderEncoder). No Metal input changed from e25f89d3e to the release commit.
 DIRECT_SOURCE_35 = 'e25f89d3ec2fd4bb0e693fa1956f974a408c4e29'
-BUNDLE = 'NativeAdrenoMetal.bundle'
-GPU_UNIT = 'gpu-nativeadrenometal'
+BUNDLE = plugin_name.definition(REPO / 'package/PianoA830/adreno830/NativeAdrenoABI.h')[1] + '.bundle'
+GPU_UNIT = 'gpu-' + BUNDLE.removesuffix('.bundle').lower()
 MACHOS = ('NativeAdrenoMetal', 'libpiano_a830_direct.dylib', 'libvulkan_freedreno.dylib')
+COMPILER = 'libpiano_a830_compiler.dylib'   # the driver's compiler, which Metal's compiler service loads from beside it
 EXPECTED = {
     'Contents/MacOS/NativeAdrenoMetal': 'a2ddc5b26148728f9a0474d9180e713960347f28d1417c09c35f17029db795ab',
     'Contents/MacOS/libpiano_a830_direct.dylib': 'a5f37de10f92776d642b4c38bdd89b1c5fb5123f4ce0ac19b54b1cf65e56c0ee',
@@ -142,7 +148,7 @@ UNIFIED_EXECUTABLES[35] = {'hybrid': '74989b527154675d46c7d5e6f4ee5b001e166be0a5
 DIRECT_DYLIBS[35] = '3e3614e515f1355a301d01007e971c926916b7808c1cd9d581f194ce027a939c'
 # Step 3.6.36: the S36p35 Metal producer unchanged (no Metal input changed from e25f89d3e to the release commit; the
 # kernel k27 0164-0168 and the ICD input key landed); its Hybrid ICD rebuilt at the release tree reproduced 0596879d,
-# and the producer carries that build's input record (ICD_KEY_STEP).
+# and the producer carries that build's input record.
 DIRECT_SOURCE_36 = DIRECT_SOURCE_35
 UNIFIED_EXECUTABLES[36] = dict(UNIFIED_EXECUTABLES[35])
 DIRECT_DYLIBS[36] = DIRECT_DYLIBS[35]
@@ -160,7 +166,7 @@ DIRECT_DYLIBS[37] = 'b8cd08a2e65a7c413d2b8502a21b8a7736b583df37dacc940e9a78fbac5
 # installed, so Step 3.6.25 follows the installed Step 3.6.23 through the same --step23 as Step 3.6.24, not the step
 # before it. Step 3.6.26 follows the installed Step 3.6.25 (its Path B ESPs) through --step25, and Step 3.6.27 the installed
 # Step 3.6.26 through --step26; Step 3.6.28 the installed Step 3.6.27 through --step27.
-INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25, 27: 26, 28: 27, 29: 28, 30: 29, 31: 30, 32: 31, 33: 32, 34: 33, 35: 34, 36: 35, 37: 36, 38: 37, 39: 38, 40: 39, 41: 40, 42: 41, 43: 42, 44: 43, 45: 44, 46: 45, 47: 46, 48: 46, 49: 48, 50: 48, 51: 50, 52: 50, 53: 51, 54: 52, 55: 54, 56: 54, 57: 54, 58: 54, 59: 54, 60: 54, 61: 54, 62: 54, 63: 54, 64: 54, 65: 64, 66: 65, 67: 66, 68: 67, 69: 68, 70: 69, 71: 70, 72: 71, 73: 72, 74: 73, 75: 74, 76: 75, 77: 76, 78: 77, 79: 78, 80: 79, 81: 80, 82: 81, 83: 82, 84: 83, 85: 84, 86: 85, 87: 86, 89: 87}
+INSTALLED_PREDECESSOR = {19: 18, 20: 19, 21: 20, 22: 21, 23: 22, 24: 23, 25: 23, 26: 25, 27: 26, 28: 27, 29: 28, 30: 29, 31: 30, 32: 31, 33: 32, 34: 33, 35: 34, 36: 35, 37: 36, 38: 37, 39: 38, 40: 39, 41: 40, 42: 41, 43: 42, 44: 43, 45: 44, 46: 45, 47: 46, 48: 46, 49: 48, 50: 48, 51: 50, 52: 50, 53: 51, 54: 52, 55: 54, 56: 54, 57: 54, 58: 54, 59: 54, 60: 54, 61: 54, 62: 54, 63: 54, 64: 54, 65: 64, 66: 65, 67: 66, 68: 67, 69: 68, 70: 69, 71: 70, 72: 71, 73: 72, 74: 73, 75: 74, 76: 75, 77: 76, 78: 77, 79: 78, 80: 79, 81: 80, 82: 81, 83: 82, 84: 83, 85: 84, 86: 85, 87: 86, 88: 87, 89: 88, 90: 89, 91: 90, 92: 91}
 # From Step 3.6.29 on a release can be built for a unit whose installed line is an earlier step than the table names
 # (--predecessor-step N, with --stepN: pad2 runs Step 3.6.26 while pad1 runs Step 3.6.28b). The same content, the unit's own
 # installed predecessor as the live stage the installer admits and as the recovery pair. --predecessor-step may name the step
@@ -484,7 +490,7 @@ DIRECT_SOURCE_84 = '9eb3c6421571cc547de008845b5dd02b60b4775d'
 UNIFIED_EXECUTABLES[84] = {'pure-direct': '54a27f02799689a7a4dc2b5299379606ce75a863852bec02902f34c76b8655d9'}
 DIRECT_DYLIBS[84] = 'e012732c8553d016a9a472fea89d9abb5855baa918d2bdc24d50c7e6206d8609'
 # Step 3.6.85 (2026-12-21, "package", kernel half): both pads' installed Step 3.6.84 + the Metal userland (Pure + Direct)
-# from 5a5e5bc91 (userland content unchanged from Step 84: no tooling/metal or userland-unit change since 9eb3c6421).
+# from 5a5e5bc91 (userland content unchanged from Step 84: no GPU or userland-unit change since 9eb3c6421).
 # The kit carries the tip's userland units (rc1/kit-userland.py; sealed only when check-kit-trunk-userland.py passes).
 # KC: the Step 85 KC (85k: PianoThermal idle cadence, DPU/GOP/touch idle waits, PMIC summary IRQ, GPU slumber wake; plus
 # whichever single fixes passed their RAM proofs), built by the
@@ -511,12 +517,55 @@ DIRECT_DYLIBS[86] = '3b3c5c1062b8ad76945f9076f8e4285d262de7743854d12485a65394eca
 DIRECT_SOURCE_87 = 'ab55630f639e30e72ffe70c5393790de486f80b9'
 UNIFIED_EXECUTABLES[87] = {'pure-direct': '76bfef5ef4aeeaff56627edbdd1a7cdb93113674dea88ea645123197a601b656'}
 DIRECT_DYLIBS[87] = '3b3c5c1062b8ad76945f9076f8e4285d262de7743854d12485a65394eca22eb5'
-# Step 3.6.89 startup-only rehearsal uses the signed Step 87 Metal producer.
-DIRECT_SOURCE_89 = DIRECT_SOURCE_87
-UNIFIED_EXECUTABLES[89] = dict(UNIFIED_EXECUTABLES[87])
-DIRECT_DYLIBS[89] = DIRECT_DYLIBS[87]
+# Step 3.6.88 (2026-12-21, "package", kernel half): installed Step 3.6.87 + the Step 88 KC + the Metal userland (Pure + Direct)
+# from d07876b73 (K88b: userland content unchanged from Step 87 ab55630f6; only kext sources changed).
+# The kit carries the tip's userland units (rc1/kit-userland.py; sealed only when check-kit-trunk-userland.py passes).
+# KC: the Step 88 KC (K88b: the 87 line + boot cover + GOP hold re-cut + direct-scanout lease diagnostics, kernel 34839ba8), built by the
+# Step 78 recipe (file KC-s36p78-beta1.bin, so KC map 88 -> 78, one-lane mode);
+# over installed Step 3.6.87 (--predecessor-step 87 --step87).
+DIRECT_SOURCE_88 = 'd07876b73cd0e5488142ceb040cb6526fca09b9d'
+UNIFIED_EXECUTABLES[88] = {'pure-direct': '76bfef5ef4aeeaff56627edbdd1a7cdb93113674dea88ea645123197a601b656'}
+DIRECT_DYLIBS[88] = '3b3c5c1062b8ad76945f9076f8e4285d262de7743854d12485a65394eca22eb5'
+# Step 3.6.89 (2026-12-21, "package", kernel half): installed Step 3.6.88 + the Step 89 KC + the Metal userland (Pure + Direct)
+# from 763e98e90 (K89b: Step 88 d07876b73 + DPU settle lockstep + DP behaviour; userland per the tip).
+# The kit carries the tip's userland units (rc1/kit-userland.py; sealed only when check-kit-trunk-userland.py passes).
+# KC: the Step 89 KC (K89b: the 88 line + boot cover + GOP hold re-cut + direct-scanout lease diagnostics, kernel 34839ba8), built by the
+# Step 78 recipe (file KC-s36p78-beta1.bin, so KC map 89 -> 78, one-lane mode);
+# over installed Step 3.6.88 (--predecessor-step 88 --step88).
+DIRECT_SOURCE_89 = '763e98e90ff1b02b5ff3c732e699bb304bda235b'
+UNIFIED_EXECUTABLES[89] = {'pure-direct': '76bfef5ef4aeeaff56627edbdd1a7cdb93113674dea88ea645123197a601b656'}
+DIRECT_DYLIBS[89] = '3b3c5c1062b8ad76945f9076f8e4285d262de7743854d12485a65394eca22eb5'
+# Step 3.6.90 (2026-12-23, "package", startup jobs): installed Step 3.6.89 + PianoSupport in place of 31 startup jobs. The KC
+# (the Step 89 one, 051db86d, KC map 90 -> 78) and the Metal userland (763e98e90) are the installed Step 89 ones, unchanged;
+# the ESP is new because the boot trust cache gains the rebuilt helpers.
+# over installed Step 3.6.89 (--predecessor-step 89 --step89).
+DIRECT_SOURCE_90 = '763e98e90ff1b02b5ff3c732e699bb304bda235b'
+UNIFIED_EXECUTABLES[90] = {'pure-direct': '76bfef5ef4aeeaff56627edbdd1a7cdb93113674dea88ea645123197a601b656'}
+DIRECT_DYLIBS[90] = '3b3c5c1062b8ad76945f9076f8e4285d262de7743854d12485a65394eca22eb5'
+# Step 3.6.91 (2026-12-23, "userland", Metal / NAM driver): installed Step 3.6.90 + the integration of W-092 (Mac1 family),
+# W-088 (aligned copies for app pointers), W-090 (pipeline key without library copies), W-089 (dual-source blending) and
+# W-077 (shader-compiler UB). The KC (051db86d, KC map 91 -> 78), kernel and startup jobs are the installed Step 90 ones;
+# the ESP is new only because the boot trust cache carries the new Metal Mach-Os.
+# over installed Step 3.6.90 (--predecessor-step 90 --step90).
+DIRECT_SOURCE_91 = '682b019cf8cc0dbeaa86517b2a6e40d7276d859e'
+UNIFIED_EXECUTABLES[91] = {'pure-direct': 'c727b8f40ba45703d4d3dc04d7ae54d69faaa3e8d36e90488e998c2235124f83'}
+DIRECT_DYLIBS[91] = '7d308b091f5583ec839cb9e4db60b0a6fd177dec848211eaa4f06a76f36d2adc'
+# Step 3.6.92 (2026-12-23, "KC + userland", the first step whose KC and userland change together): installed Step 3.6.91 +
+# the Step 92 KC (the s92 kernel line f3f4df35e: kernel K-s92 166bc991, GPU submit ABI 5; built by the Step 78 recipe, file
+# KC-s36p78-beta1.bin, so KC map 92 -> 78, one-lane mode) + the v5 Metal / NAM bundle 92b (35a16f7dc, dm-125: W-095/W-097/W-089
+# Maps/W-093/W-088) + the line's userland units (W-125 retires piano-en0-wifi-service; userland tip = the release tip). The KC
+# and the bundle speak one A830 ABI and install together; the rollback set is the installed 91 kit as a whole.
+# over installed Step 3.6.91 (--predecessor-step 91 --step91).
+# Step 3.6.92d (2026-12-23, lead 23:17, "two trains"): the same KC; the bundle is 92b-w024 (2e7953517 = 92b + the W-024
+# render-pass merge fix on ABI 5), a userland-only update of the 92 line.
+# Step 3.6.93 (2026-12-25, built through the Step 92 respin path, --installed-kit): the kernel line 7e91e6370 (submit ABI 6) and the
+# ABI-6 bundle 93u2, NativeAdrenoMetal6.bundle, built at a51648ded, over the installed 92l (pad1) or 92m (pad2). The installed ABI-5
+# bundle stays on disk with its rows unchanged: it is what the rollback kernel loads.
+# The producer is not named here any more: tooling/pipeline/build stages the set of the commit it builds, and `staged_producer` reads
+# the set's own record.
+DIRECT_SOURCE_92 = None
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
-PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
+PURE_DEST = f'/private/var/piano/direct-pure/{BUNDLE}'
 # From Step 3.6.26 on the stager installs the _modver=1.0 FastRPC userland (--fastrpc-stage) here: the CLI, the
 # remote-call library and the calculator skel the CLI's handle_invoke URI needs, plus the arm64e builds when staged.
 FASTRPC_STEP = 26
@@ -541,20 +590,18 @@ ADDON_SOURCES = {
 # Rows that are never carried: the stager rebuilds them from the producers below. The freshness gate skips the units
 # the stager owns outright; the carried vtenc-probe row only has its bytes swapped, so it stays under the gate.
 STAGER_OWNED = (GPU_UNIT, 'piano-direct-pure', 'piano-direct-metal', FASTRPC_UNIT)
-STAGER_UNITS = (*STAGER_OWNED, 'vtenc-probe')
+INFER_UNITS = ('piano-ane-helper', FASTRPC_UNIT)
+STAGER_UNITS = (*STAGER_OWNED, 'vtenc-probe', 'piano-ane-helper')
 # From Step 3.6.27 on a carried unit can be dropped (--drop-unit): its rows leave the manifest, so the pad's userland installer
 # retires its receipt-tracked files (tooling/userland/install.sh: a receipt row the manifest no longer lists is retired when
 # unchanged). The first such unit is audio-pianomicns, the PianoMicNS HAL plug-in (owner 2026-12-13: removed).
 DROP_STEP = 27
-STARTUP_CATALOG = '/usr/local/libexec/piano-startup-retired.tsv'
-RELEASE_RETIREMENTS = 'release-startup-retirements.tsv'
 CAMERA_CAPTURE = '/Applications/PianoCameraCapture.app/Contents/MacOS/PianoCameraCapture'
 
 
 def unit_sources(manifest):
     """{unit: [repository paths]} of every ready unit of configs/userland.toml and the mapped addons: the files a
     rebuild reads (sources and the stamp's inputs, globbed), without tests and documentation."""
-    import tomllib
     doc = tomllib.loads(Path(manifest).read_text())
     sources = {name: list(paths) for name, paths in ADDON_SOURCES.items()}
     for unit in doc.get('unit', []):
@@ -562,6 +609,9 @@ def unit_sources(manifest):
             continue
         paths = set()
         for f in unit.get('file', []):
+            if f.get('build') == 'directinfer':
+                paths.update(('feeds.toml', 'tooling/build/fetch-enhancement-packs.py', 'package/PianoAne/PianoAneControl.h'))
+                continue
             patterns = ([f['source']] if 'source' in f else []) + list(f.get('sources', [])) + list(f.get('inputs', []))
             for pattern in patterns:
                 matched = [Path(p).relative_to(REPO).as_posix() for p in sorted(REPO.glob(pattern))] or [pattern]
@@ -609,79 +659,35 @@ def installed_userland(kit, step):
 def launchd_definition(dest):
     """Recognize loose and embedded launchd plists, including old rows typed file."""
     return dest.endswith('.plist') and (
-        stage.dest_kind(dest) in ('daemon', 'agent') or bool(stage.BUNDLED_AGENT.fullmatch(dest)))
+        stage.dest_kind(dest) in ('daemon', 'agent') or bool(stage.BUNDLED_AGENT.fullmatch(dest))
+        or bool(stage.view_job(dest)))
 
 
-def retirement_catalog(data):
-    paths = {}
-    for line in data.decode().splitlines():
-        if not line or line.startswith('#'):
-            continue
-        scope, _, label = line.partition('\t')
-        if scope not in ('system', 'aqua', 'loginwindow') or not re.fullmatch(r'[A-Za-z0-9._+-]+', label):
-            raise SystemExit(f'{STARTUP_CATALOG}: invalid scope or label in {line!r}')
-        directory = '/Library/LaunchDaemons/' if scope == 'system' else '/Library/LaunchAgents/'
-        paths[directory + label + '.plist'] = (scope, label)
-        if scope == 'aqua':
-            paths[stage.AGENT_DIR + label + '.plist'] = (scope, label)
-    return paths
-
-
-def launchd_retirements(rows, files, plan, specs, dropped, catalog):
-    """Check exact LABEL=DEST requests against the carried rows and pinned manifest."""
+def launchd_handover(rows, plan, dropped=()):
+    """{dest: record} of the carried rows a tree with the two startup helpers (stage.STARTUP_UNIT) leaves out of the release: the
+    superseded startup units whole, and every job of ours in /Library or in Piano Monitor's bundle. install.sh retires the installed files at the next boot
+    (docs/startup-jobs.md). Any other launchd job that disappears is refused unless --drop-unit names its unit (DROPPED)."""
     ready = {u['name']: u['files'] for u in plan['units'] if not u['planned']}
-    planned = {f['dest'].casefold() for unit in ready.values() for f in unit}
-    jobs = {r[8]: r for r in rows if r[1] != 'link' and launchd_definition(r[8])}
-    retired = {}
-    for spec in specs:
-        label, sep, dest = spec.partition('=')
-        if not sep or dest not in jobs or dest in retired:
-            raise SystemExit(f'--retire-launchd {spec!r}: name one carried launchd row as LABEL=DEST, once')
-        unit, _, _, _, _, _, _, staged, _, old_label = jobs[dest]
+    planned = {f['dest'].casefold() for files in ready.values() for f in files}
+    moved = stage.STARTUP_UNIT in ready
+    retired, unknown = {}, []
+    for row in rows:
+        unit, kind, dest = row[0], row[1], row[8]
         if dest.casefold() in planned:
-            raise SystemExit(f'--retire-launchd {spec!r}: destination is still in the pinned userland manifest')
-        if unit in ready and unit in dropped:
-            raise SystemExit(f'--retire-launchd {spec!r}: {unit} is kept by the pinned manifest and cannot also be dropped')
-        if unit not in ready and unit not in dropped:
-            raise SystemExit(f'--retire-launchd {spec!r}: {unit} is absent from the pinned manifest; name --drop-unit {unit}')
-        if (old_label not in ('-', label) or plistlib.loads(files[staged]).get('Label') != label
-                or dest not in catalog or catalog[dest][1] != label):
-            raise SystemExit(f'--retire-launchd {spec!r}: carried plist and pinned startup catalog must agree on the label and path')
-        reason = ('destination removed from kept unit in configs/userland.toml' if unit in ready
-                  else 'unit removed from configs/userland.toml and named by --drop-unit')
-        retired[dest] = dict(unit=unit, label=label, dest=dest, scope=catalog[dest][0], reason=reason)
-
-    missing = [dest for dest, row in jobs.items()
-               if dest.casefold() not in planned and dest not in retired
-               and (dest in catalog or (row[0] in ready and row[0] not in dropped))]
-    if missing:
-        raise SystemExit('carried launchd rows absent from the pinned userland manifest; name each with --retire-launchd LABEL=DEST:\n  '
-                         + '\n  '.join(sorted(missing)))
-    retained = {r[0] for r in rows if r[8] not in retired}
-    for entry in retired.values():
-        unit = entry['unit']
-        if unit not in dropped and unit not in retained:
-            raise SystemExit(f'--retire-launchd would remove every carried row of {unit}; use --drop-unit for a removed unit')
+            continue
+        if moved and unit in stage.STARTUP_SUPERSEDED_UNITS and unit not in ready:
+            reason = 'its unit is replaced by ' + stage.STARTUP_UNIT
+        elif moved and stage.announced_job(dest):
+            reason = 'no startup job of ours stays in /Library or in an app'
+        else:
+            if kind != 'link' and launchd_definition(dest) and unit not in dropped:
+                unknown.append(dest)
+            continue
+        retired[dest] = {'unit': unit, 'dest': dest, 'reason': reason}
+    if unknown:
+        raise SystemExit('carried launchd jobs the pinned manifest no longer installs, and that no startup helper replaces:\n  '
+                         + '\n  '.join(sorted(unknown)))
     return retired
-
-
-def stage_retirements(tree, carried, retired, catalog, items):
-    """Include the exact migration paths in the archive and staging checksums."""
-    paths = set(carried.decode().splitlines())
-    paths.update(f'{row["scope"]}\t{row["label"]}\t{row["dest"]}' for row in retired.values())
-    if paths:
-        allowed = {f'{scope}\t{label}\t{dest}' for dest, (scope, label) in catalog.items()}
-        if paths - allowed:
-            raise SystemExit(f'{RELEASE_RETIREMENTS}: carried retirement no longer agrees with the pinned catalog')
-        labels = {path.split('\t')[1].casefold() for path in paths}
-        for row, _ in items:
-            dest = row['dest']
-            if launchd_definition(dest) and Path(dest).stem.casefold() in labels:
-                raise SystemExit(f'{RELEASE_RETIREMENTS}: the kit still ships retired label at {dest}')
-        data = ('\n'.join(sorted(paths)) + '\n').encode()
-        tree[RELEASE_RETIREMENTS] = (data, 0o644)
-        sums, mode = tree['SHA256SUMS']
-        tree['SHA256SUMS'] = (sums + f'{stage.sha(data)}  {RELEASE_RETIREMENTS}\n'.encode(), mode)
 
 
 def freshness(units, sources, replaced, accepted, changed):
@@ -744,18 +750,26 @@ def bundle_replacement(unit, dests, bundle):
     return {wanted[name]: path.read_bytes() for name, path in members.items()}
 
 
-def unit_rows(unit, build_dir, option, check=False):
+def manifest_plan(recognizeme=None):
+    """The manifest plan, with the Face ID add-on of RECOGNIZEME as unit recognizeme when given (stage.py's
+    --recognizeme-dir: add_recognizeme checks the signed bundles and builds the unit's file list)."""
+    plan = stage.load_manifest(REPO / 'configs/userland.toml')
+    return stage.add_recognizeme(plan, Path(recognizeme)) if recognizeme is not None else plan
+
+
+def unit_rows(unit, build_dir, option, check=False, recognizeme=None):
     """[(file, bytes)] of the ready UNIT of configs/userland.toml as tooling/userland/stage.py stages it (build_all):
     each file built from this tree, a launchd job in the staged form (its script named directly when the shebang
-    selects the job's interpreter, Disabled for a unit that is off). CHECK also runs stage.py's job checks against
-    the whole manifest, which records each job's label."""
-    plan = stage.load_manifest(REPO / 'configs/userland.toml')
+    selects the job's interpreter, Disabled for a unit that is off), and the unit's symbolic links. CHECK also runs
+    stage.py's job checks against the whole manifest, which records each job's label. RECOGNIZEME names the local
+    add-on directory whose unit recognizeme (stage.py add_recognizeme) is staged with the manifest's units."""
+    plan = manifest_plan(recognizeme)
     match = [u for u in plan['units'] if u['name'] == unit and not u['planned']]
     if not match:
         raise SystemExit(f'{option} {unit}: not a ready unit of configs/userland.toml')
     built = []
     for f in match[0]['files']:
-        f['on'] = match[0]['on'] and not f.get('inactive_resource', False)
+        f['on'] = match[0]['on']
         built.append((f, stage.build_file(f, build_dir).read_bytes()))
     if check:
         stage.check_jobs(plan, built)
@@ -765,24 +779,40 @@ def unit_rows(unit, build_dir, option, check=False):
     for f, data in built:
         if f['kind'] != 'file':
             job = plistlib.loads(data)
-            changed = not stage.plan_unit_pinned(plan, f) and stage.name_script(job, scripts)
+            pinned = (stage.plan_unit_pinned(plan, f) if hasattr(stage, 'plan_unit_pinned')
+                      else any(u.get('pinned') for u in plan['units'] if u['name'] == f['unit']))
+            changed = not pinned and stage.name_script(job, scripts)
             if not f['on']:
                 job['Disabled'] = True
                 changed = True
             if changed:
                 data = plistlib.dumps(job, fmt=plistlib.FMT_XML)
         rows.append((f, data))
-    return rows
+    return rows + stage.link_rows(match[0])
 
 
 def rebuild_replacement(unit, dests, build_dir):
     """{dest: bytes} for the carried rows DESTS of UNIT rebuilt from this tree with the stage.py recipe (a launchd
     job in the staged form, so a unit whose job is unchanged rebuilds to its carried bytes)."""
-    built = unit_rows(unit, build_dir, '--rebuild-unit')
+    built = [(f, data) for f, data in unit_rows(unit, build_dir, '--rebuild-unit')
+             if f['dest'] in dests or not stage.view_job(f['dest'])]   # a moved job: moved_jobs()
     if {f['dest'] for f, _ in built} != set(dests):
         raise SystemExit(f'--rebuild-unit {unit}: the manifest installs {sorted(f["dest"] for f, _ in built)}, '
                          f'the carried rows are {sorted(dests)}')
     return {f['dest']: data for f, data in built}
+
+
+def moved_jobs(unit, plan, dests, build_dir):
+    """[(file, bytes)] of the App-cryptex view plists of the kept UNIT that are not among its carried rows DESTS."""
+    return [(dict(f, on=u['on']), stage.build_file(f, build_dir).read_bytes()) for u in plan['units'] if u['name'] == unit
+            for f in u['files'] if stage.view_job(f['dest']) and f['dest'] not in dests]
+
+
+def new_rows(built):
+    """The manifest rows of BUILT files the predecessor does not carry."""
+    return [(dict(unit=f['unit'], kind=f['kind'], on=f['on'], mode=f['mode'], owner=f['owner'], sha256=stage.sha(data),
+                  staged=f.get('staged') or f'files/{f["unit"]}/{f["name"]}', dest=f['dest'], label=f.get('label', '-')), data)
+            for f, data in built]
 
 
 def check_replacement(dest, old, new):
@@ -884,6 +914,28 @@ def dylib_build(path):
     return uuid, install, commands, segments, sections, sorted(symbols), payloads
 
 
+def carried_without_current_gpu(rows, base, replace_stager_owned=False):
+    """Keep the previous ABI's app2 unit: it is the previous ESP's rollback plugin.
+
+    Only the newly staged bundle's two app2 prefixes are replaced. In particular,
+    NativeAdrenoMetal.bundle is not a prefix-match casualty of staging
+    NativeAdrenoMetal6.bundle; retirement is a later, explicit --drop-unit.
+    With replace_stager_owned (compose-93u's --userland-tip), also drop every
+    unit this stager appends afresh, preventing duplicate destinations while
+    retaining the previous gpu-nativeadrenometal rollback unit.
+    """
+    prefixes = (base + '/', f'{stage.GPU_ADDONS}/{BUNDLE}/')
+    return [row for row in rows if not row[8].startswith(prefixes)
+            and not (replace_stager_owned and row[0] in STAGER_OWNED)]
+
+
+def retired_carried_units(rows, step):
+    """Carried units the release retires without a manifest unit of their own: piano-bluetooth-path1 (stage.RETIRED_BT) leaves
+    every layer from DROP_STEP on. Older kits carried it as an addon only (no unit row in the old manifest), so --drop-unit alone
+    missed it and its /usr/local/libexec/piano-bt-probe collided with the new piano-bt-probe (docs/userland.md: no layer carries it)."""
+    return {stage.RETIRED_BT} if step >= DROP_STEP and any(row[0] == stage.RETIRED_BT for row in rows) else set()
+
+
 def file_row(unit, dest, inside, data):
     mode = '0755' if hashes(dest, data) else '0644'
     return dict(unit=unit, name=Path(dest).name, kind='file', on=True, mode=mode,
@@ -931,18 +983,62 @@ def fastrpc_rows(stage_dir):
     return rows, record
 
 
-# From Step 3.6.36 on a producer stages the Turnip ICD's input record (tooling/metal/turnip_icd_key.py) beside its bundles.
-ICD_KEY_STEP = 36
-_icd_key_spec = importlib.util.spec_from_file_location('turnip_icd_key', REPO / 'tooling/metal/turnip_icd_key.py')
-icd_key = importlib.util.module_from_spec(_icd_key_spec)
-_icd_key_spec.loader.exec_module(icd_key)
+def historical_icd(record_path, icd):
+    """Check the Step 36 producer record without requiring the retired Turnip build tree."""
+    saved = json.loads(record_path.read_text())
+    def checksum(fields):
+        return hashlib.sha256(json.dumps(fields, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+    # Digest of the original input map at DIRECT_SOURCE_36 (builder, staged ABI headers and Mesa patches).
+    if checksum(saved['inputs']) != '7526210c7d3cef80051fed9292bd3cee58eaaa7646c726cabe5a285dabe3e36d':
+        raise SystemExit('Step 36 ICD input mismatch')
+    fields = {k: saved[k] for k in ('inputs', 'mesa_tree_sha256', 'bind_helper_sha256', 'arch')}
+    if checksum(fields) != saved['key'] or digest(icd) != saved['icd_sha256']:
+        raise SystemExit('Step 36 ICD record mismatch')
+    return {'icd_key': saved['key'], 'icd_inputs': saved['inputs'], 'mesa_tree_sha256': saved['mesa_tree_sha256'],
+            'icd_record_sha256': digest(record_path)}
+
+
+def pinned_metal(directory, bench):
+    """Check a cached producer against the verified release, including the standalone copies."""
+    root = Path(subprocess.check_output([sys.executable, REPO / 'tooling/build/fetch-enhancement-packs.py',
+                                         '--pack', 'directmetal'], text=True).strip())
+    expected = {p.name: p for p in (root / 'metallib').glob('*.metallib')}
+    for name in (COMPILER, 'libpiano_a830_direct.dylib'):
+        expected[name] = root / BUNDLE / 'Contents/MacOS' / name
+    def tree(folder):
+        return {p.relative_to(folder): digest(p) for p in folder.rglob('*') if p.is_file() and p != bench / 'SHA256SUMS'}
+
+    if tree(root / BUNDLE) != tree(directory / 'pure-direct' / BUNDLE):
+        raise SystemExit('staged bundle differs from the pinned DirectMetal release')
+    if tree(bench) != {Path(name): digest(p) for name, p in expected.items()}:
+        raise SystemExit('standalone files differ from the pinned DirectMetal release')
+
+
+def pinned_infer(build_dir):
+    """Use the same pack members, install paths and modes as a fresh userland stage."""
+    built = [item for unit in INFER_UNITS for item in unit_rows(unit, build_dir, 'DirectInfer')]
+    tools = {f['name']: identity(build_dir / FASTRPC_UNIT / f['name']) for f, _ in built if f['unit'] == FASTRPC_UNIT}
+    return new_rows(built), tools
+
+
+def staged_producer(directory):
+    """(source commit, {variant: executable digest}, Direct dylib digest) of the staged GPU userland, from its SOURCE_COMMIT.txt and
+    SHA256SUMS. main() checks every file of the set against that list."""
+    sums = dict(reversed(line.split('  ', 1)) for line in (directory / 'SHA256SUMS').read_text().splitlines())
+    commit = (directory / 'SOURCE_COMMIT.txt').read_text().strip()
+    name = f'pure-direct/{BUNDLE}/Contents/MacOS/NativeAdrenoMetal'
+    if not re.fullmatch('[0-9a-f]{40}', commit) or name not in sums or 'libpiano_a830_direct.dylib' not in sums:
+        raise SystemExit(f'{directory}: no staged GPU userland (SOURCE_COMMIT.txt, {name}, libpiano_a830_direct.dylib)')
+    return commit, {'pure-direct': sums[name]}, sums['libpiano_a830_direct.dylib']
 
 
 def main():
+    global DIRECT_SOURCE_92
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('predecessor', 'bundle_stage', 'bench_stage', 'out'):
         parser.add_argument(name, type=Path)
-    parser.add_argument('--step', type=int, choices=(16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 89), default=16)
+    parser.add_argument('--step', type=int, choices=(16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92), default=16)
     parser.add_argument('--step18', type=Path, help='verified Step 3.6.18 predecessor kit for Step 3.6.19')
     parser.add_argument('--step19', type=Path, help='verified Step 3.6.19 predecessor kit for Step 3.6.20')
     parser.add_argument('--step20', type=Path, help='verified Step 3.6.20 predecessor kit for Step 3.6.21')
@@ -1059,9 +1155,22 @@ def main():
                                                     'package 5a5e5bc91), for Step 3.6.86')
     parser.add_argument('--step86', type=Path, help='verified Step 3.6.86 kit a unit runs (the installed S36p86 of pad1 or pad2, '
                                                     'package 247be13f3), for Step 3.6.87')
-    parser.add_argument('--step87', type=Path, help='verified Step 3.6.87 kit a unit runs')
+    parser.add_argument('--step87', type=Path, help='verified Step 3.6.87 kit a unit runs (the installed S36p87 of pad1 or pad2, '
+                                                    'package ab55630f6), for Step 3.6.88')
+    parser.add_argument('--step88', type=Path, help='verified Step 3.6.88 kit a unit runs (the installed S36p88 of pad1 or pad2, '
+                                                    'package d07876b73), for Step 3.6.89')
+    parser.add_argument('--step89', type=Path, help='verified Step 3.6.89 kit a unit runs (the installed S36p89 of pad1 or pad2, '
+                                                    'package 763e98e90), for Step 3.6.90')
+    parser.add_argument('--step90', type=Path, help='verified Step 3.6.90 kit a unit runs (the installed S36p90 of pad1 or pad2, '
+                                                    'package a68310d6c), for Step 3.6.91')
+    parser.add_argument('--step91', type=Path, help='verified Step 3.6.91 kit a unit runs (the installed S36p91 of pad1 or pad2, '
+                                                    'package e4281c4bf), for Step 3.6.92')
     parser.add_argument('--predecessor-step', type=int, metavar='N',
                         help='Step 3.6.29 on: the installed step of the unit(s) this kit is for, when not the table\'s')
+    parser.add_argument('--installed-kit', type=Path, metavar='KIT',
+                        help='a respin: the verified kit of THIS step the unit(s) run (e.g. 92e over the installed 92d); the '
+                             'installer then admits that kit\'s ESP and keeps it as the recovery pair (same as --predecessor-step '
+                             'N --stepN for the step itself, without a per-step argument)')
     parser.add_argument('--fastrpc-stage', type=Path, metavar='DIR',
                         help=f'Step 3.6.{FASTRPC_STEP} on: the _modver=1.0 FastRPC userland (SHA256SUMS inside) '
                         f'installed under {FASTRPC_DEST}')
@@ -1075,17 +1184,24 @@ def main():
                         help=f'Step 3.6.{DROP_STEP} on: leave a carried unit out of the release (its installed files are retired)')
     parser.add_argument('--add-unit', action='append', default=[], metavar='UNIT',
                         help='Step 3.6.23 on: stage a ready configs/userland.toml unit that the predecessor does not '
-                             'carry, built from this tree')
+                             'carry, or that --drop-unit takes out because its files are others now, built from this tree')
     parser.add_argument('--carried-freeze', help='the commit the carried rows were built from '
                         '(default: the predecessor manifest\'s source_freeze)')
     parser.add_argument('--userland-tip', metavar='COMMIT',
                         help='carry userland from the installed kit and compare with this pinned trunk manifest')
-    parser.add_argument('--retire-launchd', action='append', default=[], metavar='LABEL=DEST',
-                        help='retire exactly one carried launchd definition removed by --userland-tip')
+    parser.add_argument('--recognizeme-dir', type=Path, metavar='DIR',
+                        help='stage a local RecognizeMe-piano build kept outside this repository as unit recognizeme '
+                             '(stage.py --recognizeme-dir): RecognizeMe.app, RecognizeMe.prefPane and '
+                             'ryo.RecognizeMe.agent.plist in DIR')
     args = parser.parse_args()
-    fresh_options = args.rebuild_unit or args.replace_bundle or args.accept_stale or args.carried_freeze or args.add_unit
+    recognizeme = stage.recognizeme_dir(args)
+    fresh_options = (args.rebuild_unit or args.replace_bundle or args.accept_stale or args.carried_freeze or args.add_unit
+                     or recognizeme is not None)
     if args.step < FRESH_STEP and fresh_options:
-        parser.error(f'--rebuild-unit, --replace-bundle, --accept-stale and --carried-freeze start at Step 3.6.{FRESH_STEP}')
+        parser.error(f'--rebuild-unit, --replace-bundle, --accept-stale, --carried-freeze and --recognizeme-dir start at '
+                     f'Step 3.6.{FRESH_STEP}')
+    if recognizeme is not None and stage.RECOGNIZEME_UNIT in args.add_unit:
+        parser.error(f'--recognizeme-dir stages unit {stage.RECOGNIZEME_UNIT} itself: no --add-unit {stage.RECOGNIZEME_UNIT}')
     replace_bundles = dict(split_pair(spec, '--replace-bundle') for spec in args.replace_bundle)
     accepted = dict(split_pair(spec, '--accept-stale') for spec in args.accept_stale)
     if args.drop_unit and args.step < DROP_STEP:
@@ -1097,10 +1213,20 @@ def main():
         | (dropped_units & (set(args.rebuild_unit) | set(replace_bundles) | set(accepted)))
     if overlap or len(set(args.rebuild_unit)) != len(args.rebuild_unit) or len(dropped_units) != len(args.drop_unit):
         parser.error(f'a unit is rebuilt, replaced or accepted once: {sorted(overlap) or args.rebuild_unit}')
-    if args.step >= 22 and (args.step not in UNIFIED_EXECUTABLES or args.step not in DIRECT_DYLIBS):
+    if 22 <= args.step < 92 and (args.step not in UNIFIED_EXECUTABLES or args.step not in DIRECT_DYLIBS):
         # Several candidate producers can sit side by side in the staging volume: the release names its own.
         parser.error(f'pin the signed Step 3.6.{args.step} Unified and Pure executables and their Direct dylib '
                      '(UNIFIED_EXECUTABLES, DIRECT_DYLIBS) before staging it')
+    if args.installed_kit is not None:
+        # A respin over the installed kit of the same step (lead 12-24: every later userland set of one KC, 92e, 92f, ...): the
+        # generic form of --predecessor-step N --stepN with N = this step, so no per-step argument is needed.
+        table_prior = INSTALLED_PREDECESSOR.get(args.step)
+        if (args.predecessor_step not in (None, args.step) or getattr(args, f'step{args.step}', None) is not None or
+                (table_prior is not None and getattr(args, f'step{table_prior}', None) is not None)):
+            parser.error('--installed-kit is a respin over this step: no --predecessor-step for another step and no '
+                         f'--step{args.step} or --step{table_prior} beside it')
+        args.predecessor_step = args.step
+        setattr(args, f'step{args.step}', args.installed_kit)
     if args.predecessor_step is not None and (args.step < UNIT_PREDECESSOR_STEP or
                                               (not hasattr(args, f'step{args.predecessor_step}')
                                                and args.predecessor_step != args.step)):
@@ -1112,12 +1238,12 @@ def main():
         if (getattr(args, f'step{prior_step}') is not None) != (INSTALLED_PREDECESSOR.get(args.step) == prior_step):
             parser.error(f'--step{prior_step} is required only for Step 3.6.{followers[0]}'
                          + (f' and Step 3.6.{followers[-1]}' if len(followers) > 1 else ''))
-    if (args.step >= FASTRPC_STEP) != (args.fastrpc_stage is not None):
+    if args.step < 92 and (args.step >= FASTRPC_STEP) != (args.fastrpc_stage is not None):
         parser.error(f'--fastrpc-stage is required only from Step 3.6.{FASTRPC_STEP} on')
+    if args.step >= 92 and args.fastrpc_stage:
+        parser.error('FastRPC comes from the pinned DirectInfer pack. Omit --fastrpc-stage.')
     installed_step = INSTALLED_PREDECESSOR.get(args.step)
     installed_kit = getattr(args, f'step{installed_step}') if installed_step else None
-    if args.retire_launchd and not args.userland_tip:
-        parser.error('--retire-launchd requires --userland-tip')
     if args.userland_tip and not installed_kit:
         parser.error('--userland-tip requires an installed predecessor kit')
     tip, plan = pinned_userland(args.userland_tip) if args.userland_tip else (None, None)
@@ -1131,16 +1257,18 @@ def main():
     old_record = json.loads((prior / 'live.json').read_text())
     assert digest(prior / 'userland-update.tar') == old_record['archive_sha256']
     rows, before = stage.read_staging(prior / 'staging')
-    retired, catalog, catalog_data = {}, {}, None
-    if tip:
-        catalog_file = next((f for u in plan['units'] if not u['planned'] for f in u['files']
-                             if f['dest'] == STARTUP_CATALOG), None)
-        if catalog_file:
-            catalog_data = subprocess.check_output(['git', '-C', REPO, 'show', f'{tip}:{catalog_file["sources"][0]}'])
-            catalog = retirement_catalog(catalog_data)
-        retired = launchd_retirements(rows, before, plan, args.retire_launchd, dropped_units, catalog)
-        for entry in retired.values():
-            print(f'retired launchd {entry["label"]} {entry["dest"]}: {entry["reason"]} ({tip[:12]})')
+    dropped_units |= retired_carried_units(rows, args.step)
+    if recognizeme is not None:
+        plan = stage.add_recognizeme(plan if plan is not None else stage.load_manifest(REPO / 'configs/userland.toml'),
+                                     recognizeme)
+    elif tip and plan is not None and any(row[0] == stage.RECOGNIZEME_UNIT for row in rows):
+        # A carried add-on keeps its launchd job: the pinned manifest does not list the unit, so name its rows here.
+        plan = {**plan, 'units': [*plan['units'], {
+            'name': stage.RECOGNIZEME_UNIT, 'on': True, 'planned': False,
+            'files': [{'dest': row[8]} for row in rows if row[0] == stage.RECOGNIZEME_UNIT and row[1] != 'link']}]}
+    retired = launchd_handover(rows, plan, dropped_units) if tip else {}
+    for entry in retired.values():
+        print(f'retired {entry["unit"]}: {entry["dest"]}: {entry["reason"]}')
 
     subprocess.run(['/usr/bin/shasum', '-a', '256', '-c', 'SHA256SUMS'],
                    cwd=args.bundle_stage, check=True)
@@ -1149,6 +1277,9 @@ def main():
     if args.step == 16:
         for name, wanted in EXPECTED.items():
             assert digest(source / name) == wanted, name
+    if args.step == 92:
+        pinned_metal(args.bundle_stage, args.bench_stage)
+        DIRECT_SOURCE_92, UNIFIED_EXECUTABLES[92], DIRECT_DYLIBS[92] = staged_producer(args.bundle_stage)
     if args.step in UNIFIED_EXECUTABLES:
         for variant, wanted in UNIFIED_EXECUTABLES[args.step].items():
             path = args.bundle_stage / variant / BUNDLE / 'Contents/MacOS/NativeAdrenoMetal'
@@ -1169,12 +1300,12 @@ def main():
                                     [(name, path.read_bytes()) for name, path in bundle_files.items()
                                      if name != seal])
     gpu_rows.append((file_row(GPU_UNIT, f'{base}/{seal}', seal, seal_data), seal_data))
-    subprocess.run([sys.executable, REPO / 'tooling/metal/check-bundle-paths.py',
+    subprocess.run([sys.executable, REPO / 'tooling/build/check-bundle-paths.py',
                     bundle, '--checkout', REPO], check=True)
     if no_vulkan:
-        macho_names = MACHOS[:2]
+        macho_names = (*MACHOS[:2], COMPILER)
         assert {path.name for path in (bundle / 'Contents/MacOS').iterdir()} == set(macho_names), 'not the Pure Direct bundle'
-        assert not (args.bundle_stage / 'hybrid').exists() and not (args.bundle_stage / icd_key.RECORD_NAME).exists()
+        assert not (args.bundle_stage / 'hybrid').exists() and not (args.bundle_stage / 'turnip-icd.inputs.json').exists()
     else:
         macho_names = (*MACHOS, 'nam-gl-compiler') if args.step >= 20 else MACHOS
     macho = {name: identity(bundle / 'Contents/MacOS' / name) for name in macho_names}
@@ -1192,7 +1323,7 @@ def main():
         pure = out / 'metal/pure-direct' / BUNDLE
         shutil.copytree(args.bundle_stage / 'pure-direct' / BUNDLE, pure, dirs_exist_ok=True)
         verify(pure, '--deep')
-        subprocess.run([sys.executable, REPO / 'tooling/metal/check-bundle-paths.py',
+        subprocess.run([sys.executable, REPO / 'tooling/build/check-bundle-paths.py',
                         pure, '--checkout', REPO], check=True)
         pure_files = {path.relative_to(pure).as_posix(): path for path in pure.rglob('*') if path.is_file()}
         assert not any(Path(name).name == 'libvulkan_freedreno.dylib' for name in pure_files)
@@ -1236,8 +1367,13 @@ def main():
         bench_direct = {'sha256': digest(bench / 'libpiano_a830_direct.dylib'),
                         'install_names': {name: build[1].decode() for name, build in builds.items()},
                         'one_build_with_the_bundles': True}
-        if (bench / 'piano-direct-metal-rt').is_file():
-            bench_names += ('piano-direct-metal-rt',)
+        if args.step >= 92:
+            bench_names = ('libpiano_a830_direct.dylib', COMPILER)
+        else:
+            if (bench / 'piano-direct-metal-rt').is_file():
+                bench_names += ('piano-direct-metal-rt',)
+            if no_vulkan:
+                bench_names += (COMPILER, 'libpiano_a830_direct_loopback.dylib')
     benchmark_files = sorted(set(args.bench_stage.glob('*.metallib')) |
                              {args.bench_stage / name for name in bench_names})
     bench_rows = []
@@ -1263,15 +1399,22 @@ def main():
         for name in ('fastrpc-probe', 'libcdsprpc.dylib', 'libcalculator_skel.so'):
             shutil.copy2(args.predecessor / 'tools' / name, tools / name)
         probe = tools / 'vtenc-probe'
-    fastrpc = {name: identity(tools / name) for name in ('fastrpc-probe', 'libcdsprpc.dylib')}
+    fastrpc = {} if args.step >= 92 else {name: identity(tools / name) for name in ('fastrpc-probe', 'libcdsprpc.dylib')}
     vtenc = identity(probe)
     probe_data = probe.read_bytes()
     dest = '/usr/local/bin/vtenc-probe'
 
-    fastrpc_stage_rows, fastrpc_tools = fastrpc_rows(args.fastrpc_stage) if args.fastrpc_stage else ([], {})
-    kept = [row for row in rows if not row[8].startswith((base + '/', f'{stage.GPU_ADDONS}/{BUNDLE}/'))
-            and not (fastrpc_stage_rows and row[8].startswith(FASTRPC_DEST + '/'))
-            and not (tip and row[0] in STAGER_OWNED)]
+    if args.step >= 92:
+        fastrpc_stage_rows, fastrpc_tools = pinned_infer(out.parent / f'work/rebuild-{release}')
+    else:
+        fastrpc_stage_rows, fastrpc_tools = fastrpc_rows(args.fastrpc_stage) if args.fastrpc_stage else ([], {})
+    kept = carried_without_current_gpu(rows, base, replace_stager_owned=bool(tip) or args.step >= 92)
+    if args.step >= 92:
+        kept = [row for row in kept if row[0] not in INFER_UNITS]
+    if fastrpc_stage_rows:
+        kept = [row for row in kept if not row[8].startswith(FASTRPC_DEST + '/')]
+    if recognizeme is not None:
+        kept = [row for row in kept if row[0] != stage.RECOGNIZEME_UNIT]
     dropped = {}
     for row in kept:
         if row[0] in dropped_units:
@@ -1295,19 +1438,29 @@ def main():
         for unit in args.rebuild_unit:
             replacements.update({target: (unit, 'rebuild', data)
                                  for target, data in rebuild_replacement(unit, by_unit[unit], build_dir).items()})
+        # A kept unit whose /Library job is retired gets the job's plist in the App-cryptex view; its program stays as carried.
+        for unit in sorted({entry['unit'] for entry in retired.values()} & by_unit.keys()):
+            for row, data in new_rows(moved_jobs(unit, plan, by_unit[unit], build_dir)):
+                added_rows.append((row, data))
+                print(f'moved {unit}: its startup job is now {row["dest"]}')
         for unit, directory in replace_bundles.items():
             replacements.update({target: (unit, f'bundle {Path(directory).name}', data) for target, data in
                                  bundle_replacement(unit, by_unit[unit], Path(directory).resolve()).items()})
         for unit in args.add_unit:
-            if unit in by_unit or unit in added_units or unit in STAGER_UNITS or unit in dropped_units:
-                parser.error(f'--add-unit {unit}: the predecessor carries it, the stager owns it, it is dropped or named twice')
-            new_rows = [(dict(unit=f['unit'], kind=f['kind'], on=f['on'], mode=f['mode'], owner=f['owner'],
-                              sha256=stage.sha(data), staged=f.get('staged') or f'files/{f["unit"]}/{f["name"]}',
-                              dest=f['dest'], label=f.get('label', '-')), data)
-                        for f, data in unit_rows(unit, build_dir, '--add-unit', check=True)]
-            added_units[unit] = sorted(row['dest'] for row, _ in new_rows)
-            added_rows += new_rows
-            print(f'added {unit}: {len(new_rows)} new row(s) from this tree: {", ".join(added_units[unit])}')
+            if unit in by_unit or unit in added_units or unit in STAGER_UNITS:
+                parser.error(f'--add-unit {unit}: the predecessor carries it (one whose files are others now: '
+                             f'--drop-unit {unit} beside it), the stager owns it or it is named twice')
+            added = new_rows(unit_rows(unit, build_dir, '--add-unit', check=True))
+            added_units[unit] = sorted(row['dest'] for row, _ in added)
+            added_rows += added
+            print(f'added {unit}: {len(added)} new row(s) from this tree: {", ".join(added_units[unit])}')
+        if recognizeme is not None:
+            added = new_rows(unit_rows(stage.RECOGNIZEME_UNIT, build_dir, '--recognizeme-dir', check=True,
+                                       recognizeme=recognizeme))
+            added_units[stage.RECOGNIZEME_UNIT] = sorted(row['dest'] for row, _ in added)
+            added_rows += added
+            print(f'added {stage.RECOGNIZEME_UNIT}: {len(added)} new row(s) from {recognizeme}: '
+                  f'{", ".join(added_units[stage.RECOGNIZEME_UNIT])}')
         freeze = args.carried_freeze or json.loads((prior_kit / 'manifest.json').read_text())[
             'source_head' if tip else 'source_freeze']
         carried_units = set(by_unit) - set(STAGER_OWNED)
@@ -1346,16 +1499,19 @@ def main():
         carried.append((dict(unit=unit, kind=kind, on=on == '1', mode=mode, owner=f'{owner}:{group}',
                              sha256=checksum, staged=staged, dest=target, label=label), data))
     assert not replacements, sorted(replacements)
+    if tip:
+        shipped = {row['dest'] for row, _ in (*carried, *added_rows)}
+        missing = [f'{f["dest"]} (--add-unit {u["name"]})' for u in plan['units']
+                   if u['on'] and not u['planned'] and u['name'] not in dropped_units - added_units.keys()
+                   for f in u['files'] if stage.view_job(f['dest']) and f['dest'] not in shipped]
+        if missing:
+            raise SystemExit('startup jobs of the pinned manifest that this release would leave out:\n  ' + '\n  '.join(missing))
     items = [*carried, *added_rows, *gpu_rows, *pure_rows, *bench_rows, *fastrpc_stage_rows]
-    tree = stage.staging_tree({}, items)
-    prior_retirements = before.get(RELEASE_RETIREMENTS, b'')
-    if retired or prior_retirements:
-        packaged_catalog = next((data for row, data in items if row['dest'] == STARTUP_CATALOG), None)
-        if packaged_catalog != catalog_data:
-            raise SystemExit(f'{STARTUP_CATALOG}: shipping startup catalog differs from the pinned migration')
-        stage_retirements(tree, prior_retirements, retired, catalog, items)
-    retirement_pin = ({'startup_retirements_sha256': stage.sha(tree[RELEASE_RETIREMENTS][0])}
-                      if RELEASE_RETIREMENTS in tree else {})
+    # The owner's recorded choices go on with the units they are about.
+    units = {row['unit'] for row, _ in items}
+    choices = {name: choice for name, choice in stage.staged_choices(before['manifest.tsv']).items()
+               if name not in added_units and (name in units) == (choice in ('on', 'off'))}
+    tree = stage.staging_tree({'choices': choices}, items)
     stage.sync_tree(live / 'staging', tree)
     installed_rows, installed_files = stage.read_staging(live / 'staging')
     assert len(installed_rows) == len(items)
@@ -1387,7 +1543,11 @@ def main():
     # The separately signed capture client needs ordinary TCC consent. The
     # camera layer leaves it out of boot trust, including when carrying its row.
     capture_paths = {row[7] for row in installed_rows if tip and row[8] == CAMERA_CAPTURE}
-    overlay = set().union(*(hashes(name, data) for name, data in installed_files.items() if name not in capture_paths))
+    # The Face ID add-on's consent client is recorded as untrusted: a platform binary loses its Camera prompt too.
+    untrusted_paths = {row[7] for row in installed_rows
+                       if row[0] == stage.RECOGNIZEME_UNIT and row[8] == stage.RECOGNIZEME_CLIENT}
+    overlay = set().union(*(hashes(name, data) for name, data in installed_files.items()
+                            if name not in capture_paths and name not in untrusted_paths))
     wanted = overlay | {entry['cdhash'] for entry in fastrpc.values()}
     trust, added = stage.add_trust(prior_cache, wanted, rekey_release=True)
     installed = stage.common.trust_hashes(trust)
@@ -1403,7 +1563,8 @@ def main():
         # Every FastRPC Mach-O the release installs is in the trust cache it ships.
         assert all(bytes.fromhex(entry['cdhash']) in installed for entry in fastrpc_tools.values() if 'cdhash' in entry)
         fastrpc_tools = {'destination': FASTRPC_DEST, 'unit': FASTRPC_UNIT, 'files': fastrpc_tools,
-                         'stage_sums_sha256': digest(args.fastrpc_stage / 'SHA256SUMS')}
+                         **({'stage_sums_sha256': digest(args.fastrpc_stage / 'SHA256SUMS')} if args.fastrpc_stage else
+                            {'pack': 'directinfer'})}
     for path in (live / 'kernel.macho.trustcache', out / f'K-{release}.macho.trustcache'):
         path.write_bytes(trust)
 
@@ -1412,10 +1573,15 @@ def main():
     for row, data in items:
         cdhashes = sorted(hashes(row['dest'], data))
         previous = old_files.get(row['dest'], {})
-        files.append({**previous, **row, 'cdhash': cdhashes[0] if len(cdhashes) == 1 else None,
+        addon_client = (row['unit'] == stage.RECOGNIZEME_UNIT and row['dest'] == stage.RECOGNIZEME_CLIENT
+                        and bool(cdhashes))
+        recorded = ((stage.fat_cdhashes(row['dest'], data) if stage.fat_slices(data)
+                     else {'thin': stage.macho_cdhash(data)}) if addon_client else None)
+        files.append({**previous, **row,
+                      'cdhash': None if addon_client else (cdhashes[0] if len(cdhashes) == 1 else None),
                       **({'slice_cdhashes': stage.fat_cdhashes(row['dest'], data)}
-                         if data[:4] in stage.FAT_MAGICS else {})})
-    patches = sorted((REPO / 'tooling/metal/turnip-a830/mesa').glob('*.patch'))
+                         if data[:4] in stage.FAT_MAGICS and not addon_client else {}),
+                      **({'untrusted_cdhashes': recorded} if recorded else {})})
     provenance = {'merge': {16: MERGE_91, 18: MERGE_101, 19: MERGE_103, 20: MERGE_114,
                             21: MERGE_127, 22: MERGE_132, 23: DIRECT_SOURCE_23, 24: DIRECT_SOURCE_24,
                             25: DIRECT_SOURCE_25, 26: DIRECT_SOURCE_26, 27: DIRECT_SOURCE_27,
@@ -1423,17 +1589,13 @@ def main():
                             30: DIRECT_SOURCE_30, 31: DIRECT_SOURCE_31,
                             32: DIRECT_SOURCE_32, 33: DIRECT_SOURCE_33, 34: DIRECT_SOURCE_34, 35: DIRECT_SOURCE_35,
                             36: DIRECT_SOURCE_36, 37: DIRECT_SOURCE_37, 38: DIRECT_SOURCE_38,
-                            39: DIRECT_SOURCE_39, 40: DIRECT_SOURCE_40, 41: DIRECT_SOURCE_41, 42: DIRECT_SOURCE_42, 43: DIRECT_SOURCE_43, 44: DIRECT_SOURCE_44, 45: DIRECT_SOURCE_45, 46: DIRECT_SOURCE_46, 47: DIRECT_SOURCE_47, 48: DIRECT_SOURCE_48, 49: DIRECT_SOURCE_49, 50: DIRECT_SOURCE_50, 51: DIRECT_SOURCE_51, 52: DIRECT_SOURCE_52, 53: DIRECT_SOURCE_53, 54: DIRECT_SOURCE_54, 55: DIRECT_SOURCE_55, 56: DIRECT_SOURCE_56, 57: DIRECT_SOURCE_57, 58: DIRECT_SOURCE_58, 59: DIRECT_SOURCE_59, 60: DIRECT_SOURCE_60, 61: DIRECT_SOURCE_61, 62: DIRECT_SOURCE_62, 63: DIRECT_SOURCE_63, 64: DIRECT_SOURCE_64, 65: DIRECT_SOURCE_65, 66: DIRECT_SOURCE_66, 67: DIRECT_SOURCE_67, 68: DIRECT_SOURCE_68, 69: DIRECT_SOURCE_69, 70: DIRECT_SOURCE_70, 71: DIRECT_SOURCE_71, 72: DIRECT_SOURCE_72, 73: DIRECT_SOURCE_73, 74: DIRECT_SOURCE_74, 75: DIRECT_SOURCE_75, 76: DIRECT_SOURCE_76, 77: DIRECT_SOURCE_77, 78: DIRECT_SOURCE_78, 79: DIRECT_SOURCE_79, 80: DIRECT_SOURCE_80, 81: DIRECT_SOURCE_81, 82: DIRECT_SOURCE_82, 83: DIRECT_SOURCE_83, 84: DIRECT_SOURCE_84, 85: DIRECT_SOURCE_85, 86: DIRECT_SOURCE_86, 87: DIRECT_SOURCE_87, 89: DIRECT_SOURCE_89}[args.step],
+                            39: DIRECT_SOURCE_39, 40: DIRECT_SOURCE_40, 41: DIRECT_SOURCE_41, 42: DIRECT_SOURCE_42, 43: DIRECT_SOURCE_43, 44: DIRECT_SOURCE_44, 45: DIRECT_SOURCE_45, 46: DIRECT_SOURCE_46, 47: DIRECT_SOURCE_47, 48: DIRECT_SOURCE_48, 49: DIRECT_SOURCE_49, 50: DIRECT_SOURCE_50, 51: DIRECT_SOURCE_51, 52: DIRECT_SOURCE_52, 53: DIRECT_SOURCE_53, 54: DIRECT_SOURCE_54, 55: DIRECT_SOURCE_55, 56: DIRECT_SOURCE_56, 57: DIRECT_SOURCE_57, 58: DIRECT_SOURCE_58, 59: DIRECT_SOURCE_59, 60: DIRECT_SOURCE_60, 61: DIRECT_SOURCE_61, 62: DIRECT_SOURCE_62, 63: DIRECT_SOURCE_63, 64: DIRECT_SOURCE_64, 65: DIRECT_SOURCE_65, 66: DIRECT_SOURCE_66, 67: DIRECT_SOURCE_67, 68: DIRECT_SOURCE_68, 69: DIRECT_SOURCE_69, 70: DIRECT_SOURCE_70, 71: DIRECT_SOURCE_71, 72: DIRECT_SOURCE_72, 73: DIRECT_SOURCE_73, 74: DIRECT_SOURCE_74, 75: DIRECT_SOURCE_75, 76: DIRECT_SOURCE_76, 77: DIRECT_SOURCE_77, 78: DIRECT_SOURCE_78, 79: DIRECT_SOURCE_79, 80: DIRECT_SOURCE_80, 81: DIRECT_SOURCE_81, 82: DIRECT_SOURCE_82, 83: DIRECT_SOURCE_83, 84: DIRECT_SOURCE_84, 85: DIRECT_SOURCE_85, 86: DIRECT_SOURCE_86, 87: DIRECT_SOURCE_87, 88: DIRECT_SOURCE_88, 89: DIRECT_SOURCE_89, 90: DIRECT_SOURCE_90, 91: DIRECT_SOURCE_91, 92: DIRECT_SOURCE_92}[args.step],
                   'bundle_files': {name: digest(path) for name, path in bundle_files.items()},
-                  'mach_o': macho, 'turnip': {'patches': {path.name: digest(path) for path in patches}}}
+                  'mach_o': macho}
+    if args.step >= 92:
+        provenance['packs'] = {p['name']: p['pack_sha256'] for p in tomllib.loads((REPO / 'feeds.toml').read_text())['pack']}
     if args.step >= 19:
-        metal = REPO / 'tooling/metal'
-        air_patches = (
-            metal / 'translator-rebase/fork/0010-translator-Ignore-undeclared-function-constant-values.patch',
-            metal / 'nam-ssbo-range/source/bridge-inputs/patches/air-generic-private-pointers-installed.patch',
-        )
-        provenance.update(pure_direct=pure_provenance,
-                          air_patches={path.name: digest(path) for path in air_patches})
+        provenance['pure_direct'] = pure_provenance
         if args.step >= 22:
             # The Step 3.6.22 producer staged the two signed bundles and the Direct dylib they both carry, and no
             # bridge archive: the provenance names that dylib where the earlier steps named the archive.
@@ -1448,12 +1610,9 @@ def main():
     if no_vulkan:
         provenance['turnip'] = {'icd': None, 'no_vulkan_step': NO_VULKAN_STEP}
         print('PASS no Vulkan: the Pure Direct bundle, no Turnip ICD and no translator bridge', flush=True)
-    elif args.step >= ICD_KEY_STEP:
-        # The Hybrid ICD compiles the ABI headers build-turnip-a830.sh stages (NativeAdrenoDirectShared.h gates Mesa 0032's Direct
-        # partition): the producer carries the ICD's input record, and it must name this tree's inputs, or the ICD is rebuilt.
-        provenance['turnip'].update(icd_key.release_check(REPO, args.bundle_stage / icd_key.RECORD_NAME,
-                                                          bundle / 'Contents/MacOS/libvulkan_freedreno.dylib'))
-        print(f"PASS the Hybrid ICD's input record names this tree's inputs (key {provenance['turnip']['icd_key'][:16]})")
+    elif args.step == 36:
+        provenance['turnip'] = historical_icd(args.bundle_stage / 'turnip-icd.inputs.json',
+                                              bundle / 'Contents/MacOS/libvulkan_freedreno.dylib')
     if args.step == 16 or args.step >= 19:
         dump(out / 'metal-provenance.json', provenance)
     dump(live / 'live.json', {**old_record, 'files': files, 'archive_sha256': stage.sha(archive),
@@ -1473,7 +1632,6 @@ def main():
                                 if args.step >= DROP_STEP else {}),
                              **({'added_units': added_units} if added_units else {}),
                              **({'userland_tip': tip, 'retired_launchd': list(retired.values())} if tip else {}),
-                             **retirement_pin,
                              'untrusted': untrusted, 'untrusted_as_installed': len(untrusted),
                              'trust': {'path': 'kernel.macho.trustcache', 'sha256': stage.sha(trust),
                                        'predecessor_count': len(prior_hashes), 'count': len(installed),

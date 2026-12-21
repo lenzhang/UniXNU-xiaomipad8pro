@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Host tests for the Step 3.6.23 carried-unit freshness gate of stage-step36p16.py."""
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -11,14 +12,18 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
+
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 HERE = Path(__file__).resolve().parent
 STAGER = HERE / 'stage-step36p16.py'
 G = runpy.run_path(str(STAGER), run_name='stage_step36p16_tests')
 REPO = G['REPO']
-HEAD = subprocess.check_output(['git', '-C', REPO, 'rev-parse', 'HEAD'], text=True).strip()
+HEAD = subprocess.check_output(['git', '-C', REPO, 'rev-parse', 'HEAD'], env=GIT_ENV, text=True).strip()
 
 
 def compile_macho(directory, name, arch):
@@ -49,6 +54,13 @@ ROOT = '/Library/Audio/Plug-Ins/HAL/Fixture.driver'
 DESTS = [f'{ROOT}/Contents/Info.plist', f'{ROOT}/Contents/MacOS/Fixture', f'{ROOT}/Contents/_CodeSignature/CodeResources']
 
 
+def setUpModule():
+    # The stager calls Git in-process when comparing a kit to the current tree.
+    environment = patch.dict(os.environ, GIT_ENV, clear=True)
+    environment.start()
+    unittest.addModuleCleanup(environment.stop)
+
+
 class Freshness(unittest.TestCase):
     def test_classifies_every_carried_unit(self):
         sources = {'a': ['x.c'], 'b': ['y.c'], 'c': ['z.c'], 'd': ['w.c']}
@@ -63,6 +75,9 @@ class Freshness(unittest.TestCase):
 
     def test_manifest_sources_cover_the_built_tools_without_tests(self):
         sources = G['unit_sources'](REPO / 'configs/userland.toml')
+        for unit in G['INFER_UNITS']:
+            self.assertIn('feeds.toml', sources[unit])
+            self.assertIn('package/PianoAne/PianoAneControl.h', sources[unit])
         self.assertIn('tooling/native/piano-top/piano-top.c', sources['piano-top'])
         self.assertIn('tooling/native/piano-top/monitor_parse.h', sources['piano-top'])
         self.assertIn('package/PianoMicNS/PianoMicNS.c', sources['audio-pianomicns'])
@@ -86,72 +101,130 @@ class Freshness(unittest.TestCase):
                 G['split_pair'](bad, '--x')
 
 
-class RowRetirement(unittest.TestCase):
-    label = 'com.unixnu.piano-scope-fixture'
-    dest = '/Library/LaunchDaemons/' + label + '.plist'
-    helper = '/usr/local/libexec/piano-scope-fixture'
+class RetiredCarried(unittest.TestCase):
+    """Retired carried units leave the layer without being named by the old manifest or --drop-unit."""
 
-    def setUp(self):
-        self.job = ['fixture', 'daemon', '1', '0644', 'root', 'wheel', 'sha',
-                    'files/fixture/job', self.dest, self.label]
-        self.rows = [self.job, ['fixture', 'file', '1', '0755', 'root', 'wheel', 'sha',
-                               'files/fixture/helper', self.helper, '-']]
-        self.files = {'files/fixture/job': plistlib.dumps({'Label': self.label})}
-        self.plan = {'units': [{'name': 'fixture', 'planned': False, 'files': [{'dest': self.helper}]}]}
-        self.catalog = G['retirement_catalog'](f'system\t{self.label}\n'.encode())
-        self.spec = f'{self.label}={self.dest}'
+    @staticmethod
+    def row(unit, dest):
+        return [unit, 'file', '1', '0755', 'root', 'wheel', 'sha', f'files/{unit}/x', dest, '-']
 
-    def retire(self, *specs):
-        return G['launchd_retirements'](self.rows, self.files, self.plan, specs, set(), self.catalog)
+    def test_piano_bluetooth_path1_leaves_from_the_drop_step_on(self):
+        rows = [self.row('piano-bluetooth-path1', '/usr/local/libexec/piano-bt-probe'),
+                self.row('pianousb-shell', '/usr/local/libexec/pianousb-shell')]
+        self.assertEqual(G['retired_carried_units'](rows, 92), {'piano-bluetooth-path1'})
+        self.assertEqual(G['retired_carried_units'](rows, G['DROP_STEP']), {'piano-bluetooth-path1'})
+        self.assertEqual(G['retired_carried_units'](rows, G['DROP_STEP'] - 1), set())
+        self.assertEqual(G['retired_carried_units'](rows[1:], 92), set())
 
-    def test_removes_only_the_named_job_and_checksums_the_exact_runtime_paths(self):
-        retired = self.retire(self.spec)
-        self.assertEqual(set(retired), {self.dest})
-        self.assertIn('configs/userland.toml', retired[self.dest]['reason'])
-        tree = {'SHA256SUMS': (b'existing\n', 0o644)}
-        G['stage_retirements'](tree, b'', retired, self.catalog, [])
-        path = G['RELEASE_RETIREMENTS']
-        data = f'system\t{self.label}\t{self.dest}\n'.encode()
-        self.assertEqual(tree[path], (data, 0o644))
-        self.assertIn(f'{G["stage"].sha(data)}  {path}\n'.encode(), tree['SHA256SUMS'][0])
 
-    def test_refuses_an_unnamed_disappearance_even_without_a_rebuild(self):
-        with self.assertRaisesRegex(SystemExit, 'absent from the pinned userland manifest'):
-            self.retire()
+class AddedUnit(unittest.TestCase):
+    """A new manifest unit is appended by --add-unit as one row, with no destination conflict over the carried layer."""
 
-    def test_refuses_to_carry_a_catalog_job_from_a_removed_unit(self):
-        self.plan['units'].clear()
-        with self.assertRaisesRegex(SystemExit, 'absent from the pinned userland manifest'):
-            self.retire()
-        with self.assertRaisesRegex(SystemExit, 'name --drop-unit fixture'):
-            self.retire(self.spec)
+    def test_piano_vm_is_staged_as_one_row_without_a_destination_conflict(self):
+        plan = G['stage'].load_manifest(REPO / 'configs/userland.toml')
+        unit = next(u for u in plan['units'] if u['name'] == 'piano-vm')
+        self.assertEqual([(f['dest'], f['mode'], f['build']) for f in unit['files']],
+                         [('/usr/local/bin/piano-vm', '0755', 'script')])
+        dests = [f['dest'] for u in plan['units'] if u['name'] != 'piano-vm' for f in u['files']]
+        self.assertNotIn('/usr/local/bin/piano-vm', dests)
+        with tempfile.TemporaryDirectory() as directory:
+            added = G['new_rows'](G['unit_rows']('piano-vm', Path(directory), '--add-unit', check=True))
+        rows = [row for row, _ in added]
+        self.assertEqual([(r['unit'], r['kind'], r['dest'], r['staged'], r['mode']) for r in rows],
+                         [('piano-vm', 'file', '/usr/local/bin/piano-vm', 'files/piano-vm/piano-vm', '0755')])
+        self.assertEqual(added[0][1][:4], G['stage'].MACHO)
 
-    def test_refuses_a_glob_a_helper_a_wrong_label_and_a_duplicate(self):
-        for specs in ((f'{self.label}=/Library/LaunchDaemons/*',), (f'{self.label}={self.helper}',),
-                      (f'com.example.other={self.dest}',), (self.spec, self.spec)):
-            with self.subTest(specs=specs), self.assertRaisesRegex(SystemExit, '--retire-launchd'):
-                self.retire(*specs)
 
-    def test_refuses_to_retire_a_job_the_manifest_still_installs(self):
-        self.plan['units'][0]['files'].append({'dest': self.dest.upper()})
-        with self.assertRaisesRegex(SystemExit, 'still in the pinned userland manifest'):
-            self.retire(self.spec)
+class StartupHandover(unittest.TestCase):
+    """The carried startup rows a release with the two startup helpers leaves out (launchd_handover)."""
+    VIEW = '/private/var/ngpu/app-library/LaunchDaemons/'
+    HELPER = {'name': 'piano-helper', 'planned': False, 'files': [{'dest': VIEW + 'com.unixnu.piano-system.plist'}]}
+    MONITOR = {'name': 'piano-monitor-app', 'planned': False, 'files': [{'dest': '/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor'}]}
 
-    def test_reads_embedded_label_from_plist_and_does_not_expand_to_loose_alias(self):
-        self.dest = G['stage'].AGENT_DIR + self.label + '.plist'
-        self.job[1], self.job[8], self.job[9] = 'file', self.dest, '-'
-        self.catalog = G['retirement_catalog'](f'aqua\t{self.label}\n'.encode())
-        self.assertEqual(set(self.retire(f'{self.label}={self.dest}')), {self.dest})
+    @staticmethod
+    def row(unit, kind, dest):
+        return [unit, kind, '1', '0644', 'root', 'wheel', 'sha', 'files/old/x', dest, '-']
 
-    def test_reads_a_legacy_loose_job_typed_file(self):
-        self.job[1], self.job[9] = 'file', '-'
-        self.assertEqual(set(self.retire(self.spec)), {self.dest})
+    def retired(self, rows, units, dropped=()):
+        return G['launchd_handover']([self.row(*r) for r in rows], {'units': units}, dropped)
 
-    def test_retirement_cannot_stop_a_reintroduced_label(self):
-        renamed = '/Library/LaunchAgents/' + self.label + '.plist'
-        with self.assertRaisesRegex(SystemExit, 'still ships retired label'):
-            G['stage_retirements']({}, b'', self.retire(self.spec), self.catalog,
-                                   [({'kind': 'agent', 'dest': renamed}, b'')])
+    def test_the_supervisor_layout_leaves_and_every_other_row_stays(self):
+        power = {'name': 'piano-power-settings', 'planned': False, 'files': [{'dest': '/usr/local/libexec/piano-power-settings'}]}
+        gone = [('piano-system-support', 'file', '/usr/local/libexec/PianoSupport'),
+                ('piano-system-support', 'daemon', '/Library/LaunchDaemons/com.unixnu.piano-system-support.plist'),
+                ('piano-session-support', 'agent', '/Library/LaunchAgents/com.unixnu.piano-session-support.plist'),
+                ('piano-login-front', 'file', '/usr/local/libexec/piano-login-front'),
+                ('pianousb-shell', 'daemon', '/Library/LaunchDaemons/com.unixnu.pianousb-shell.plist'),
+                ('piano-bluetooth-path1', 'daemon', '/Library/LaunchDaemons/com.unixnu.piano-bluetooth-path1.plist'),
+                ('piano-power-settings', 'daemon', '/Library/LaunchDaemons/com.unixnu.piano-power-settings.plist'),
+                ('piano-osk', 'file', '/Applications/PianoMonitor.app/Contents/Library/LaunchAgents/com.unixnu.piano-osk-watch.plist')]
+        stay = [('piano-power-settings', 'file', '/usr/local/libexec/piano-power-settings'),
+                ('piano-bluetooth-path1', 'file', '/usr/local/libexec/piano-bluetooth-start'),
+                ('piano-monitor-app', 'file', self.MONITOR['files'][0]['dest'])]
+        retired = self.retired(gone + stay, [self.HELPER, self.MONITOR, power])
+        self.assertEqual(set(retired), {dest for _, _, dest in gone})
+        self.assertTrue(all(entry['reason'] for entry in retired.values()))
+
+    def test_a_job_nothing_replaces_is_refused_unless_its_unit_is_dropped(self):
+        other = ('other', 'daemon', '/Library/LaunchDaemons/com.example.other.plist')
+        with self.assertRaisesRegex(SystemExit, 'com.example.other'):
+            self.retired([other], [self.HELPER])
+        self.assertEqual(self.retired([other], [self.HELPER], {'other'}), {})
+        with self.assertRaisesRegex(SystemExit, 'piano-gone'):   # a startup job of the installed helpers that the tree lost
+            self.retired([('piano-gone', 'file', self.VIEW + 'com.unixnu.piano-gone.plist')], [self.HELPER])
+
+    def test_a_tree_without_the_helpers_retires_nothing_by_itself(self):
+        with self.assertRaisesRegex(SystemExit, 'piano-system-support'):
+            self.retired([('piano-system-support', 'daemon', '/Library/LaunchDaemons/com.unixnu.piano-system-support.plist')],
+                         [self.MONITOR])
+
+    def test_the_recovery_shell_moves_with_its_plist_only(self):
+        plan = G['stage'].load_manifest(REPO / 'configs/userland.toml')
+        carried = ['/usr/local/libexec/pianousb-shell']
+        with tempfile.TemporaryDirectory() as directory:
+            [(f, data)] = G['moved_jobs']('pianousb-shell', plan, carried, Path(directory))
+            self.assertEqual(f['dest'], self.VIEW + 'com.unixnu.pianousb-shell.plist')
+            self.assertEqual(plistlib.loads(data)['Label'], 'com.unixnu.pianousb-shell')
+            self.assertEqual(G['moved_jobs']('pianousb-shell', plan, [*carried, f['dest']], Path(directory)), [])
+
+
+class InstalledKit(unittest.TestCase):
+    """The kit a release goes back to (the stager's --installed-kit, the composer's alternate predecessor) is the one its pins name."""
+
+    def test_stage_archive_and_trust_cache_are_bound_to_the_pins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = Path(tmp)
+            live = kit / 'ul-s36p92/live'
+            (live / 'staging').mkdir(parents=True)
+            (kit / 'inst-s36p92').mkdir()
+
+            def archive(sums):
+                with tarfile.open(live / 'userland-update.tar', 'w') as tar:
+                    member = tarfile.TarInfo('userland/SHA256SUMS')
+                    member.size = len(sums)
+                    tar.addfile(member, io.BytesIO(sums))
+
+            def pin(**wrong):
+                digest = lambda name: hashlib.sha256((live / name).read_bytes()).hexdigest()   # noqa: E731
+                (live / 'live.json').write_text(json.dumps({'archive_sha256': digest('userland-update.tar')}))
+                (kit / 'inst-s36p92/pins.json').write_text(json.dumps({
+                    'stage_sums_sha256': digest('staging/SHA256SUMS'), 'archive_sha256': digest('userland-update.tar'),
+                    'trust_sha256': digest('kernel.macho.trustcache'), **wrong}))
+
+            (live / 'staging/SHA256SUMS').write_bytes(b'one\n')
+            (live / 'kernel.macho.trustcache').write_bytes(b'trust')
+            archive(b'one\n')
+            pin()
+            self.assertEqual(G['installed_userland'](kit, '92'), live)
+            for name in ('stage_sums_sha256', 'archive_sha256', 'trust_sha256'):
+                with self.subTest(name=name):
+                    pin(**{name: '0' * 64})
+                    with self.assertRaisesRegex(SystemExit, 'differs from the installed kit pins'):
+                        G['installed_userland'](kit, '92')
+            archive(b'two\n')
+            pin()
+            with self.assertRaisesRegex(SystemExit, 'describes a different staging tree'):
+                G['installed_userland'](kit, '92')
 
 
 class Replacement(unittest.TestCase):
@@ -341,7 +414,7 @@ class Options(unittest.TestCase):
         self.assertEqual(G['DIRECT_DYLIBS'][23], 'b10e5a79c760825a33d6626bf1c03db97f6920e4312ffad816eecb1af4a74934')
         # DIRECT_SOURCE_23 is the Merge #154 commit this tree descends from.
         self.assertEqual(G['DIRECT_SOURCE_23'], '4aacb16e59601ab27369d472a4bd1ba37bd69b54')
-        merged = subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor', G['DIRECT_SOURCE_23'], 'HEAD'])
+        merged = subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor', G['DIRECT_SOURCE_23'], 'HEAD'], env=GIT_ENV)
         self.assertEqual(merged.returncode, 0)
 
     def test_step_24_needs_pinned_producers(self):
@@ -366,7 +439,7 @@ class Options(unittest.TestCase):
         self.assertEqual(G['DIRECT_DYLIBS'][24], '73d197f390ffbf3562f0b434d4e0f1bdd521f06ba866024283aed3415e4f658b')
         # DIRECT_SOURCE_24 is the Merge #158 commit this tree descends from.
         self.assertEqual(G['DIRECT_SOURCE_24'], '0d747e02438c22232c37167b331817caed6bcc05')
-        merged = subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor', G['DIRECT_SOURCE_24'], 'HEAD'])
+        merged = subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor', G['DIRECT_SOURCE_24'], 'HEAD'], env=GIT_ENV)
         self.assertEqual(merged.returncode, 0)
 
     def test_step_25_needs_pinned_producers(self):
@@ -391,7 +464,7 @@ class Options(unittest.TestCase):
         self.assertEqual(G['DIRECT_DYLIBS'][25], 'b70037ad452030078d937f974b178d9928739d70279d3987fe6dc845463ec7dc')
         # DIRECT_SOURCE_25 is the Merge #168 commit this tree descends from.
         self.assertEqual(G['DIRECT_SOURCE_25'], '3e1b9ff2b56babf81f1d4e7292958c587e002f62')
-        merged = subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor', G['DIRECT_SOURCE_25'], 'HEAD'])
+        merged = subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor', G['DIRECT_SOURCE_25'], 'HEAD'], env=GIT_ENV)
         self.assertEqual(merged.returncode, 0)
 
     def test_step_25_takes_the_installed_step_3_6_23_not_step_3_6_24(self):
@@ -412,8 +485,8 @@ class Options(unittest.TestCase):
             (('--step', '24'), refused),
             (('--step', '23', '--step22', 'x', '--step23', 'y'), refused),
             (('--step', '25', '--step24', 'x'), 'unrecognized arguments: --step24'),
-            (('--step', '88', '--step24', 'x'), "argument --step: invalid choice: '88' (choose from '16', '18', '19', "
-                                                  "'20', '21', '22', '23', '24', '25', '26', '27', '28', '29', '30', '31', '32', '33', '34', '35', '36', '37', '38', '39', '40', '41', '42', '43', '44', '45', '46', '47', '48', '49', '50', '51', '52', '53', '54', '55', '56', '57', '58', '59', '60', '61', '62', '63', '64', '65', '66', '67', '68', '69', '70', '71', '72', '73', '74', '75', '76', '77', '78', '79', '80', '81', '82', '83', '84', '85', '86', '87', '89')"),
+            (('--step', '93', '--step24', 'x'), "argument --step: invalid choice: '93' (choose from '16', '18', '19', "
+                                                  "'20', '21', '22', '23', '24', '25', '26', '27', '28', '29', '30', '31', '32', '33', '34', '35', '36', '37', '38', '39', '40', '41', '42', '43', '44', '45', '46', '47', '48', '49', '50', '51', '52', '53', '54', '55', '56', '57', '58', '59', '60', '61', '62', '63', '64', '65', '66', '67', '68', '69', '70', '71', '72', '73', '74', '75', '76', '77', '78', '79', '80', '81', '82', '83', '84', '85', '86', '87', '88', '89', '90', '91', '92')"),
             (('--step', '26', '--step25', 'x', '--fastrpc-stage', 'f', '--drop-unit', 'u'), '--drop-unit starts at Step 3.6.27'),
         ):
             with self.subTest(argv=argv):
@@ -456,7 +529,7 @@ class Options(unittest.TestCase):
                       source)
         self.assertIn("    if 19 <= args.step < NO_VULKAN_STEP:\n        pure = out / 'metal/pure-direct' / BUNDLE", source)
         self.assertIn("provenance['turnip'] = {'icd': None, 'no_vulkan_step': NO_VULKAN_STEP}", source)
-        merged = subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor', G['DIRECT_SOURCE_37'], 'HEAD'])
+        merged = subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor', G['DIRECT_SOURCE_37'], 'HEAD'], env=GIT_ENV)
         self.assertEqual(merged.returncode, 0)
 
     def test_step_38_is_pad1s_reroll_over_its_installed_step_37(self):
@@ -519,6 +592,69 @@ class Options(unittest.TestCase):
                 result = self.run_stager(*argv)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(message, result.stderr)
+
+    def test_step_92_is_kc_and_userland_over_installed_step_91(self):
+        # Step 3.6.92 (KC + userland): the s92 KC and the v5 Metal / NAM bundle 92b over the installed Step 3.6.91 of either pad.
+        self.assertEqual(G['INSTALLED_PREDECESSOR'][92], 91)
+        self.assertGreaterEqual(92, G['NO_VULKAN_STEP'])
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = Path(tmp)
+            name = f"pure-direct/{G['BUNDLE']}/Contents/MacOS/NativeAdrenoMetal"
+            (staged / 'SHA256SUMS').write_text(f'{"a" * 64}  {name}\n{"b" * 64}  libpiano_a830_direct.dylib\n')
+            (staged / 'SOURCE_COMMIT.txt').write_text('c' * 40 + '\n')
+            self.assertEqual(G['staged_producer'](staged), ('c' * 40, {'pure-direct': 'a' * 64}, 'b' * 64))
+            (staged / 'SOURCE_COMMIT.txt').write_text('main\n')
+            self.assertRaises(SystemExit, G['staged_producer'], staged)
+        result = self.run_stager('--step', '92')
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('--step91 is required only for Step 3.6.92', result.stderr)
+        result = self.run_stager('--step', '92', '--step90', 'x')
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('--step90 is required only for Step 3.6.91', result.stderr)
+
+    def test_step_91_is_userland_over_installed_step_90(self):
+        # Step 3.6.91 (userland): the new Metal / NAM driver over the installed Step 3.6.90 of either pad, same KC
+        # (KC map 91 -> 78) and startup jobs.
+        self.assertEqual(G['INSTALLED_PREDECESSOR'][91], 90)
+        self.assertGreaterEqual(91, G['NO_VULKAN_STEP'])
+        self.assertIn(91, G['UNIFIED_EXECUTABLES'])
+        self.assertIn(91, G['DIRECT_DYLIBS'])
+        result = self.run_stager('--step', '91')
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('--step90 is required only for Step 3.6.91', result.stderr)
+
+    def test_step_90_is_package_over_installed_step_89(self):
+        # Step 3.6.90 (package): the Step 90 KC, rebuilt Direct userland and the tip's userland units over the
+        # installed Step 3.6.89 of either pad (KC map 90 -> 78).
+        self.assertEqual(G['INSTALLED_PREDECESSOR'][90], 89)
+        self.assertGreaterEqual(90, G['NO_VULKAN_STEP'])
+        self.assertIn(90, G['UNIFIED_EXECUTABLES'])
+        self.assertIn(90, G['DIRECT_DYLIBS'])
+        result = self.run_stager('--step', '90')
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('--step89 is required only for Step 3.6.90', result.stderr)
+
+    def test_step_89_is_package_over_installed_step_88(self):
+        # Step 3.6.89 (package): the Step 89 KC, rebuilt Direct userland and the tip's userland units over the
+        # installed Step 3.6.88 of either pad (KC map 89 -> 78).
+        self.assertEqual(G['INSTALLED_PREDECESSOR'][89], 88)
+        self.assertGreaterEqual(89, G['NO_VULKAN_STEP'])
+        self.assertIn(89, G['UNIFIED_EXECUTABLES'])
+        self.assertIn(89, G['DIRECT_DYLIBS'])
+        result = self.run_stager('--step', '89')
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('--step88 is required only for Step 3.6.89', result.stderr)
+
+    def test_step_88_is_package_over_installed_step_87(self):
+        # Step 3.6.88 (package): the Step 88 KC, rebuilt Direct userland and the tip's userland units over the
+        # installed Step 3.6.87 of either pad (KC map 88 -> 78).
+        self.assertEqual(G['INSTALLED_PREDECESSOR'][88], 87)
+        self.assertGreaterEqual(88, G['NO_VULKAN_STEP'])
+        self.assertIn(88, G['UNIFIED_EXECUTABLES'])
+        self.assertIn(88, G['DIRECT_DYLIBS'])
+        result = self.run_stager('--step', '88')
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('--step87 is required only for Step 3.6.88', result.stderr)
 
     def test_step_87_is_package_over_installed_step_86(self):
         # Step 3.6.87 (package): the Step 87 KC, rebuilt Direct userland and the tip's userland units over the
@@ -890,13 +1026,13 @@ class Options(unittest.TestCase):
             'pure-direct': 'a674c3153fb2f5ffd35813efc47199c9e51c0a1b8a3953a423fd2d9bce87ddee'})
         self.assertEqual(G['DIRECT_DYLIBS'][26], '7a8dcbf30ade8711655badd621a4eca2067e94eb62cb1c5a37c5f12ff2910ddf')
         self.assertEqual(G['DIRECT_SOURCE_26'], '556ad9a3e91b1f0a95ee72b9e20c8af812057c03')
-        merged = subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor', G['DIRECT_SOURCE_26'], 'HEAD'])
+        merged = subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor', G['DIRECT_SOURCE_26'], 'HEAD'], env=GIT_ENV)
         self.assertEqual(merged.returncode, 0)
         self.assertIn("26: DIRECT_SOURCE_26, 27: DIRECT_SOURCE_27,\n                            28: DIRECT_SOURCE_28, 29: DIRECT_SOURCE_29,\n"
                       "                            30: DIRECT_SOURCE_30, 31: DIRECT_SOURCE_31,\n"
                       "                            32: DIRECT_SOURCE_32, 33: DIRECT_SOURCE_33, 34: DIRECT_SOURCE_34, 35: DIRECT_SOURCE_35,\n"
                       "                            36: DIRECT_SOURCE_36, 37: DIRECT_SOURCE_37, 38: DIRECT_SOURCE_38,\n"
-                      "                            39: DIRECT_SOURCE_39, 40: DIRECT_SOURCE_40, 41: DIRECT_SOURCE_41, 42: DIRECT_SOURCE_42, 43: DIRECT_SOURCE_43, 44: DIRECT_SOURCE_44, 45: DIRECT_SOURCE_45, 46: DIRECT_SOURCE_46, 47: DIRECT_SOURCE_47, 48: DIRECT_SOURCE_48, 49: DIRECT_SOURCE_49, 50: DIRECT_SOURCE_50, 51: DIRECT_SOURCE_51, 52: DIRECT_SOURCE_52, 53: DIRECT_SOURCE_53, 54: DIRECT_SOURCE_54, 55: DIRECT_SOURCE_55, 56: DIRECT_SOURCE_56, 57: DIRECT_SOURCE_57, 58: DIRECT_SOURCE_58, 59: DIRECT_SOURCE_59, 60: DIRECT_SOURCE_60, 61: DIRECT_SOURCE_61, 62: DIRECT_SOURCE_62, 63: DIRECT_SOURCE_63, 64: DIRECT_SOURCE_64, 65: DIRECT_SOURCE_65, 66: DIRECT_SOURCE_66, 67: DIRECT_SOURCE_67, 68: DIRECT_SOURCE_68, 69: DIRECT_SOURCE_69, 70: DIRECT_SOURCE_70, 71: DIRECT_SOURCE_71, 72: DIRECT_SOURCE_72, 73: DIRECT_SOURCE_73, 74: DIRECT_SOURCE_74, 75: DIRECT_SOURCE_75, 76: DIRECT_SOURCE_76, 77: DIRECT_SOURCE_77, 78: DIRECT_SOURCE_78, 79: DIRECT_SOURCE_79, 80: DIRECT_SOURCE_80, 81: DIRECT_SOURCE_81, 82: DIRECT_SOURCE_82, 83: DIRECT_SOURCE_83, 84: DIRECT_SOURCE_84, 85: DIRECT_SOURCE_85, 86: DIRECT_SOURCE_86, 87: DIRECT_SOURCE_87, 89: DIRECT_SOURCE_89}[args.step]",
+                      "                            39: DIRECT_SOURCE_39, 40: DIRECT_SOURCE_40, 41: DIRECT_SOURCE_41, 42: DIRECT_SOURCE_42, 43: DIRECT_SOURCE_43, 44: DIRECT_SOURCE_44, 45: DIRECT_SOURCE_45, 46: DIRECT_SOURCE_46, 47: DIRECT_SOURCE_47, 48: DIRECT_SOURCE_48, 49: DIRECT_SOURCE_49, 50: DIRECT_SOURCE_50, 51: DIRECT_SOURCE_51, 52: DIRECT_SOURCE_52, 53: DIRECT_SOURCE_53, 54: DIRECT_SOURCE_54, 55: DIRECT_SOURCE_55, 56: DIRECT_SOURCE_56, 57: DIRECT_SOURCE_57, 58: DIRECT_SOURCE_58, 59: DIRECT_SOURCE_59, 60: DIRECT_SOURCE_60, 61: DIRECT_SOURCE_61, 62: DIRECT_SOURCE_62, 63: DIRECT_SOURCE_63, 64: DIRECT_SOURCE_64, 65: DIRECT_SOURCE_65, 66: DIRECT_SOURCE_66, 67: DIRECT_SOURCE_67, 68: DIRECT_SOURCE_68, 69: DIRECT_SOURCE_69, 70: DIRECT_SOURCE_70, 71: DIRECT_SOURCE_71, 72: DIRECT_SOURCE_72, 73: DIRECT_SOURCE_73, 74: DIRECT_SOURCE_74, 75: DIRECT_SOURCE_75, 76: DIRECT_SOURCE_76, 77: DIRECT_SOURCE_77, 78: DIRECT_SOURCE_78, 79: DIRECT_SOURCE_79, 80: DIRECT_SOURCE_80, 81: DIRECT_SOURCE_81, 82: DIRECT_SOURCE_82, 83: DIRECT_SOURCE_83, 84: DIRECT_SOURCE_84, 85: DIRECT_SOURCE_85, 86: DIRECT_SOURCE_86, 87: DIRECT_SOURCE_87, 88: DIRECT_SOURCE_88, 89: DIRECT_SOURCE_89, 90: DIRECT_SOURCE_90, 91: DIRECT_SOURCE_91, 92: DIRECT_SOURCE_92}[args.step]",
                       STAGER.read_text())
         # Step 3.6.32 (pad2) carries the Step 3.6.31 producer unchanged.
         self.assertEqual((G['UNIFIED_EXECUTABLES'][32], G['DIRECT_DYLIBS'][32], G['DIRECT_SOURCE_32']),
@@ -940,7 +1076,7 @@ class Options(unittest.TestCase):
         self.assertIn(G['FASTRPC_UNIT'], G['STAGER_UNITS'])
         self.assertIn(G['FASTRPC_UNIT'], G['STAGER_OWNED'])
         self.assertNotIn('vtenc-probe', G['STAGER_OWNED'])
-        self.assertEqual(set(G['STAGER_UNITS']) - set(G['STAGER_OWNED']), {'vtenc-probe'})
+        self.assertEqual(set(G['STAGER_UNITS']) - set(G['STAGER_OWNED']), {'vtenc-probe', 'piano-ane-helper'})
         self.assertIn('carried_units = set(by_unit) - set(STAGER_OWNED)', STAGER.read_text())
         self.assertEqual(G['FASTRPC_DEST'], '/usr/local/libexec/piano-fastrpc')
 
@@ -975,6 +1111,42 @@ def fastrpc_stage(directory, arm64e=True, listed=True):
         names = [name for name in names if not name.startswith('arm64e/')]
     (stage_dir / 'SHA256SUMS').write_text(''.join(f'{G["digest"](stage_dir / n)}  {n}\n' for n in names))
     return stage_dir
+
+
+def recognizeme_addon(directory):
+    """A synthetic local RecognizeMe-piano build: the two signed bundles and the Aqua agent plist."""
+    addon = Path(directory) / 'RecognizeMe-addon'
+    for bundle_name, executable in (('RecognizeMe.app', 'RecognizeMe'), ('RecognizeMe.prefPane', 'RecognizeMe')):
+        bundle = addon / bundle_name
+        (bundle / 'Contents/MacOS').mkdir(parents=True)
+        (bundle / 'Contents/Info.plist').write_bytes(plistlib.dumps({
+            'CFBundleExecutable': executable, 'CFBundleIdentifier': f'org.example.{bundle_name}', 'CFBundlePackageType': 'BNDL'}))
+        built = compile_macho(directory, bundle_name.replace('.', '-'), 'arm64e')
+        built.rename(bundle / 'Contents/MacOS' / executable)
+        subprocess.run(['codesign', '--force', '--sign', '-', '--timestamp=none', bundle], check=True, capture_output=True)
+    (addon / 'ryo.RecognizeMe.agent.plist').write_bytes(plistlib.dumps({
+        'Label': 'ryo.RecognizeMe.agent', 'ProgramArguments': [G['stage'].RECOGNIZEME_CLIENT, '--background'],
+        'LimitLoadToSessionType': 'Aqua'}))
+    return addon
+
+
+class RecognizemeAddon(unittest.TestCase):
+    """--recognizeme-dir stages stage.py's unit recognizeme (files, job, untrusted consent client) into the kit."""
+
+    def test_unit_rows_stages_the_addon_unit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            addon = recognizeme_addon(directory)
+            rows = G['unit_rows'](G['stage'].RECOGNIZEME_UNIT, Path(directory) / 'build', '--recognizeme-dir',
+                                  check=True, recognizeme=addon)
+            by_dest = {f['dest']: f for f, _ in rows}
+            stage = G['stage']
+            self.assertIn('/Library/PreferencePanes/RecognizeMe.prefPane/Contents/MacOS/RecognizeMe', by_dest)
+            self.assertIn('/Applications/RecognizeMe.app/Contents/Info.plist', by_dest)
+            self.assertEqual(by_dest[stage.RECOGNIZEME_JOB]['kind'], 'agent')
+            self.assertEqual(by_dest[stage.RECOGNIZEME_JOB]['label'], 'ryo.RecognizeMe.agent')
+            client = (addon / 'RecognizeMe.app/Contents/MacOS/RecognizeMe').read_bytes()
+            self.assertEqual(by_dest[stage.RECOGNIZEME_CLIENT]['untrusted_cdhashes'],
+                             {'thin': stage.macho_cdhash(client)})
 
 
 class FastRpcStage(unittest.TestCase):
@@ -1066,7 +1238,7 @@ class RealStep26(unittest.TestCase):
                 '--accept-stale', 'piano-rotated=host test: build-piano-rotated.sh compiles none of SensorsRpc.c',
                 STEP15_KIT, STAGING / 'direct-metal-m207-unified',
                 STAGING / 'direct-metal-m207-unified/piano-direct-metal',
-                out], capture_output=True, text=True, env={**os.environ, 'PIANO_TEST_NO_REAL_DEVICE': '1'})
+                out], capture_output=True, text=True, env={**GIT_ENV, 'PIANO_TEST_NO_REAL_DEVICE': '1'})
             self.assertEqual(result.returncode, 0, result.stdout[-3000:] + result.stderr[-3000:])
             live = json.loads((out / 'ul-s36p26/live/live.json').read_text())
         self.assertEqual(live['installed_trust'], 'Step 3.6.25')
