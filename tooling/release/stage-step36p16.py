@@ -507,9 +507,9 @@ DIRECT_DYLIBS[86] = '3b3c5c1062b8ad76945f9076f8e4285d262de7743854d12485a65394eca
 # KC: the Step 87 KC (K87b: the 86 line + boot cover + GOP hold re-cut + direct-scanout lease diagnostics, kernel 34839ba8), built by the
 # Step 78 recipe (file KC-s36p78-beta1.bin, so KC map 87 -> 78, one-lane mode);
 # over installed Step 3.6.86 (--predecessor-step 86 --step86).
-DIRECT_SOURCE_87 = 'PENDING'
-UNIFIED_EXECUTABLES[87] = {'pure-direct': 'PENDING'}
-DIRECT_DYLIBS[87] = 'PENDING'
+DIRECT_SOURCE_87 = 'ab55630f639e30e72ffe70c5393790de486f80b9'
+UNIFIED_EXECUTABLES[87] = {'pure-direct': '76bfef5ef4aeeaff56627edbdd1a7cdb93113674dea88ea645123197a601b656'}
+DIRECT_DYLIBS[87] = '3b3c5c1062b8ad76945f9076f8e4285d262de7743854d12485a65394eca22eb5'
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 # From Step 3.6.26 on the stager installs the _modver=1.0 FastRPC userland (--fastrpc-stage) here: the CLI, the
