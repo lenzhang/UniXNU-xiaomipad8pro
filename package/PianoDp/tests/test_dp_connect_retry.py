@@ -45,8 +45,9 @@ with tempfile.TemporaryDirectory(prefix='dp-connect-retry-') as temporary:
     binary = build / 'dp-connect-retry'
     subprocess.run([*shlex.split(os.environ.get('CXX', 'c++')), *flags,
                     '-I', str(driver), '-I', str(driver.parent / 'PianoDpu'), '-I', str(build),
-                    str(tests / 'dp_connect_retry_fixture.cpp'), '-o', str(binary)], check=True)
-    cases = ('recovery', 'exhaustion', 'mixed', 'invalidation', 'new-ticket', 'terminal')
+                    str(tests / 'dp_connect_retry_fixture.cpp'), str(driver.parent / 'PianoDpu' / 'DpuDpScanout.cpp'),
+                    '-o', str(binary)], check=True)
+    cases = ('recovery', 'exhaustion', 'mixed', 'invalidation', 'new-ticket', 'terminal', 'observe', 'refusal')
     failures = sum(subprocess.run([str(binary), case]).returncode != 0 for case in cases)
     print(f'PianoDp connect retry: {len(cases)} scenarios, {failures} failures')
     raise SystemExit(bool(failures))

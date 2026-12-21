@@ -387,11 +387,26 @@ void testPixelAndStream()
         CHECK(clock.m == 11 && uint16_t(~clock.d) == (rate == 162000 ? 120 : 200));
         CHECK(hw.regs[rcg + kRcgCfg] == 0x2201 && hw.regs[pixel] == 1);
         CHECK(hw.regs[kDpP0 + kP0IntfConfig] == 0x12 && hw.regs[kDpP0 + kP0TimingEngineEn] == 0);
-        CHECK(hw.regs[kLink + 0x10] == msa.mvid && hw.regs[kLink + 0x18] == 0x8000);
-        CHECK(hw.regs[kLink + 0x1c] == (1125u << 16 | 2200) && hw.regs[kLink + 0x20] == (41u << 16 | 192));
-        CHECK(hw.regs[kLink + 0x24] == (5u << 16 | 44) && hw.regs[kLink + 0x28] == (1080u << 16 | 1920));
+        CHECK(hw.regs[kLink + kLinkMvid] == msa.mvid && hw.regs[kLink + kLinkNvid] == 0x8000);
+        CHECK(hw.regs[kLink + kLinkTotalHorVer] == (1125u << 16 | 2200) && hw.regs[kLink + kLinkStartHorVer] == (41u << 16 | 192));
+        CHECK(hw.regs[kLink + kLinkSyncWidth] == (5u << 16 | 44) && hw.regs[kLink + kLinkActiveHorVer] == (1080u << 16 | 1920));
         const auto tu = tuWords(msa, link, 148500000);
-        CHECK(hw.regs[kLink + 0x4c] == 63 && hw.regs[kLink + 0x30] == tu.boundary && hw.regs[kLink + 0x34] == tu.moderation);
+        CHECK(hw.regs[kLink + kLinkTu] == 63 && hw.regs[kLink + kLinkTuBoundary] == tu.boundary &&
+              hw.regs[kLink + kLinkTuModeration] == tu.moderation);
+        // The observation readback returns the words the stream was configured with.
+        DpStreamSourceObs src;
+        CHECK(board.readStreamSource(src));
+        CHECK(src.pixBranch == 1 && src.pixRcgCmd == 0 && src.pixRcgCfg == 0x2201);
+        CHECK(src.pixRcgM == clock.m && src.pixRcgN == clock.n && src.pixRcgD == clock.d);
+        CHECK(src.p0IntfConfig == 0x12 && src.p0Bist == 0 && src.p0TimingEn == 0);
+        CHECK(src.hwVersion == 0x10020000 && src.mainlinkReady != UINT32_MAX && src.intrStatus2 != UINT32_MAX);
+        CHECK(src.mainlinkCtrl == hw.regs[kLink + kLinkMainlinkCtrl]);
+        CHECK(src.laneMap == hw.regs[kLink + kLinkLaneMap] && src.configCtrl == hw.regs[kLink + kLinkConfigCtrl]);
+        CHECK(src.mvid == msa.mvid && src.nvid == 0x8000);
+        CHECK(src.msaTotal == hw.regs[kLink + kLinkTotalHorVer] && src.msaStart == hw.regs[kLink + kLinkStartHorVer] &&
+              src.msaSync == hw.regs[kLink + kLinkSyncWidth] && src.msaActive == hw.regs[kLink + kLinkActiveHorVer] &&
+              src.msaMisc == hw.regs[kLink + kLinkMisc]);
+        CHECK(src.tuSize == 63 && src.tuBoundary == tu.boundary && src.tuModeration == tu.moderation);
         hw.ignoredWrite = pixel;
         CHECK(!board.stopStream() && hw.regs[pixel] == 1);
       }

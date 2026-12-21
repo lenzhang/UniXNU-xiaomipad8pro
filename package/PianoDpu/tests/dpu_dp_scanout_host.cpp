@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <string_view>
 #include <vector>
 
 using namespace pianodpu;
@@ -130,6 +131,23 @@ static void modesAndReservations()
   bad = hd;
   bad.mode.vertical = {};
   CHECK(plan(bad, panel, budget, p) == Result::mode);
+  // The exact predicate strings, including the three conditions the analysis narrowed the 2560x1440 refusal to.
+  CHECK(timingRefusal(hd) == nullptr && timingRefusal(qhd) == nullptr && timingRefusal(uhd) == nullptr);
+  auto qhdOdd = qhd;
+  qhdOdd.mode.horizontal.syncWidth = 31;
+  qhdOdd.mode.horizontal.backPorch = 81;
+  CHECK(timingRefusal(qhdOdd) && std::string_view(timingRefusal(qhdOdd)) == "odd h (h.active | h.total | h.syncWidth) & 1u");
+  CHECK(plan(qhdOdd, panel, budget, p) == Result::mode);
+  auto qhdShort = qhd;
+  qhdShort.mode.vertical = {1448, 1440, 5, 2, 1, false};
+  CHECK(timingRefusal(qhdShort) && std::string_view(timingRefusal(qhdShort)) == "vblank < 24");
+  CHECK(plan(qhdShort, panel, budget, p) == Result::mode);
+  constexpr uint32_t qhdPixels = 2720u * 1481u;
+  auto qhdFast = qhd;
+  qhdFast.mode.pixelHz = 241700000;
+  qhdFast.mode.refresh16_16 = uint32_t(((uint64_t(241700000) << 16) + qhdPixels / 2) / qhdPixels);
+  CHECK(timingRefusal(qhdFast) && std::string_view(timingRefusal(qhdFast)) == "t.pixelHz > framePixels * 60");
+  CHECK(plan(qhdFast, panel, budget, p) == Result::mode);
 
   for (auto mask : {1u, 8u}) {
     auto busy = panel;
@@ -459,6 +477,17 @@ void hotplug()
   using E = Board::Event;
   CHECK(b.events == std::vector<E>({E::acquire, E::prepare, E::flush, E::start, E::send}));
   CHECK(b.engine.head().generation == 1 && b.engine.head().frontSlot == 0 && b.engine.head().frame == 0);
+  {
+    // The staged INTF_0 words read back for the online generation, with the frame counter sampled at enable.
+    pianodp::IntfWords iw;
+    CHECK(b.engine.intfWords(1, iw) && !b.engine.intfWords(0, iw) && !b.engine.intfWords(2, iw));
+    CHECK(iw.en == 1 && iw.status == 0 && iw.config == 0x60000000 && iw.config2 == 0x11 && iw.panelFormat == 0x213f &&
+          iw.countEn == 3 && iw.hsync == (2200u << 16 | 44) && iw.vsyncPeriod == 4950000 && iw.vsyncWidth == 22000 &&
+          iw.dispHctl == (2199u << 16 | 280) && iw.actHctl == iw.dispHctl && iw.dataHctl == iw.dispHctl &&
+          iw.actDataHctl == 0 && iw.dispVStart == 198280 && iw.dispVEnd == 4949999 && iw.actVStart == 198280 &&
+          iw.actVEnd == 4950279 && iw.polarity == 0 && iw.border == 0 && iw.underflowColor == 0xff && iw.hsyncSkew == 0 &&
+          iw.mux == 0x404 && iw.frameAtEnable == UINT32_MAX - 1);
+  }
   stagedWords(b, 2, uhd.mode.horizontal.active, uhd.mode.vertical.active);
   CHECK(b.read(ctl1 + kCtlIntfActive) == 1 && b.read(ctl1 + kCtlLayerActive) == 0x30);
   CHECK(b.read(ctl1 + kCtlFetchActive) == 0x30 && b.read(ctl1 + kCtlMerge3dActive) == 4);
@@ -485,6 +514,11 @@ void hotplug()
   for (auto [reg, value] : panelRegs)
     if (reg != kIntfBase + kIntfMux) CHECK(b.read(reg) == value);
   b.connect();
+  {
+    pianodp::IntfWords iw;
+    CHECK(b.engine.intfWords(2, iw) && iw.hsync == (1100u << 16 | 22) && iw.vsyncPeriod == 1237500 &&
+          iw.vsyncWidth == 5500 && iw.panelFormat == 0x213f && iw.mux == 0x404 && iw.en == 1);
+  }
   stagedWords(b, 1, hd.mode.horizontal.active, hd.mode.vertical.active);
   CHECK(b.engine.present(1, 0) == Result::stale && b.engine.disconnect(1) == Result::stale);
   CHECK(b.engine.head().generation == 2 && b.engine.disconnect(2) == Result::ok);

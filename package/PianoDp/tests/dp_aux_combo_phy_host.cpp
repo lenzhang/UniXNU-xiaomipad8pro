@@ -18,6 +18,7 @@
 #include <deque>
 #include <map>
 #include <vector>
+#include <string>
 #include <string_view>
 
 using namespace pianodp;
@@ -66,6 +67,7 @@ struct Fake {
   std::array<uint8_t, 512> edid{};
   std::deque<Fault> faults;
   std::deque<Fault> statusFaults;
+  std::map<uint32_t, Fault> addressFaults;
   std::deque<std::array<uint8_t, 6>> trainingStatus;
   std::vector<Transfer> requests;
   std::vector<std::pair<uint64_t, uint32_t>> stores;
@@ -389,6 +391,13 @@ struct Fake {
     auto &script = statusRead && !statusFaults.empty() ? statusFaults : faults;
     Fault fault = script.empty() ? Fault::None : script.front();
     if (!script.empty()) script.pop_front();
+    if (!req.i2c()) {
+      const auto it = addressFaults.find(req.address);
+      if (it != addressFaults.end()) {
+        fault = it->second;
+        addressFaults.erase(it);
+      }
+    }
     if (statusRead && statusReads == dropHpdAt) fault = Fault::NoIrq;
     pendingIrq = kDone;
     irqAt = us + 100;
@@ -2413,6 +2422,272 @@ void testByteLaneDock()
   }
 }
 
+struct ObsCapture {
+  std::vector<std::string> lines;
+  static void line(void *ctx, const char *text) { static_cast<ObsCapture *>(ctx)->lines.emplace_back(text); }
+  size_t count(const std::string &exact) const
+  {
+    return size_t(std::count(lines.begin(), lines.end(), exact));
+  }
+  size_t containing(const std::string &needle) const
+  {
+    return size_t(std::count_if(lines.begin(), lines.end(), [&](const std::string &l) { return l.find(needle) != std::string::npos; }));
+  }
+  const std::string *find(const std::string &needle) const
+  {
+    for (const auto &l : lines)
+      if (l.find(needle) != std::string::npos) return &l;
+    return nullptr;
+  }
+  static std::string hex(const uint8_t *bytes, size_t length)
+  {
+    static const char digits[] = "0123456789abcdef";
+    std::string out;
+    for (size_t i = 0; i < length; ++i) {
+      out.push_back(digits[bytes[i] >> 4]);
+      out.push_back(digits[bytes[i] & 15]);
+    }
+    return out;
+  }
+};
+
+void testObservationDiscovery()
+{
+  Fake f;
+  prepareEdid(f, 2);
+  f.dpcd[0x600] = 0x02; // the sink answers in D3; the transaction never writes it
+  f.dpcd[0x205] = 0x02;
+  ObsCapture obs;
+  DpComboPhy combo(f.ops());
+  DpAuxEngine engine(2, combo);
+  engine.setObserver(ObsCapture::line, &obs);
+  DpTrainingHpd hpd;
+  const auto plug = event(3, false);
+  const DpTrainingTicket ticket{hpd, hpd.observe(plug)};
+  DpDiscovery result;
+  CHECK(engine.trainingEvent(1, plug, ticket, result) == DpDiscoveryStatus::Trained);
+  CHECK(result.generation == ticket.generation && result.edidLength == 256);
+  CHECK(result.powerBeforeRead && result.powerBefore == 0x02 && result.powerAfterRead && result.powerAfter == 0x02);
+  CHECK(result.linkStatusAfter.readOk);
+  for (const auto &line : obs.lines) CHECK(!line.empty() && line.size() <= kDpObsLineMax);
+  const std::string route = "D3 obs route " + std::to_string(ticket.generation);
+  CHECK(obs.count(route + " edid block 0/2 checksum ok raw " + ObsCapture::hex(f.edid.data(), 128)) == 1);
+  CHECK(obs.count(route + " edid block 1/2 checksum ok raw " + ObsCapture::hex(f.edid.data() + 128, 128)) == 1);
+  CHECK(obs.containing(" edid block ") == 2);
+  CHECK(obs.count(route + " edid: 2 block(s), base preferred-feature bit1 1, first DTD mode 0, 1 admitted of 1 parsed timings") == 1);
+  const auto *mode = obs.find(route + " edid mode 1/1:");
+  CHECK(mode && mode->find(" dtd 1920x1080 pixel_khz 148500 h(a 1920 t 2200 s 44 bp 148 fp 88 +) v(a 1080 t 1125 s 5 bp 36 fp 4 +) "
+                           "refresh 148500000/2475000 Hz preferred admitted 1920x1080@60") != std::string::npos);
+  CHECK(obs.count(route + " DPCD 0x600 before training: 0x02 (D3)") == 1);
+  CHECK(obs.count(route + " DPCD 0x600 after training: 0x02 (D3)") == 1);
+  std::array<uint8_t, 6> snk{};
+  for (size_t i = 0; i < snk.size(); ++i) snk[i] = f.dpcd[0x200 + i];
+  CHECK(obs.containing(route + " DPCD 0x200-0x205 after training: raw " + ObsCapture::hex(snk.data(), snk.size()) +
+                       "; sink_count 0; service_vector 0x00; lane_status 0x77 0x77 (lane0 0x7 lane1 0x7 lane2 0x7 lane3 0x7); "
+                       "0x204 0x01 (align 1 link_updated 0 downstream_changed 0); 0x205 0x02") == 1);
+  // The same generation's repeat event logs nothing new.
+  const size_t lines = obs.lines.size();
+  CHECK(engine.trainingEvent(1, plug, ticket, result) == DpDiscoveryStatus::Ignored && obs.lines.size() == lines);
+  // A new connection generation logs its own EDID, power and link readings once.
+  const auto unplug = event(3, false, false);
+  CHECK(engine.trainingEvent(1, unplug, {hpd, hpd.observe(unplug)}, result) == DpDiscoveryStatus::Disconnected);
+  checkUsbRestored(f, combo);
+  const auto plug2 = event(3, false);
+  const DpTrainingTicket ticket2{hpd, hpd.observe(plug2)};
+  CHECK(ticket2.generation != ticket.generation);
+  CHECK(engine.trainingEvent(1, plug2, ticket2, result) == DpDiscoveryStatus::Trained);
+  const std::string route2 = "D3 obs route " + std::to_string(ticket2.generation);
+  CHECK(obs.count(route2 + " edid block 0/2 checksum ok raw " + ObsCapture::hex(f.edid.data(), 128)) == 1);
+  CHECK(obs.containing(" edid block ") == 4);
+  CHECK(obs.containing(route2 + " DPCD 0x600 before training: 0x02 (D3)") == 1);
+  CHECK(obs.containing(route2 + " DPCD 0x200-0x205 after training: raw ") == 1);
+  CHECK(engine.close());
+  checkUsbRestored(f, combo);
+}
+
+void testObservationEdidModes()
+{
+  // Base DTD 1080p60 and a CTA block with SVDs 97 (4K60), 95 (4K30) and 16 (1080p60, a duplicate of the DTD).
+  Fake f;
+  prepareEdid(f, 2);
+  const uint8_t cta[] = {2, 3, 8, 0, 0x43, 97, 95, 16};
+  std::copy(std::begin(cta), std::end(cta), f.edid.begin() + 128);
+  sealEdid(f.edid.data() + 128);
+  ObsCapture obs;
+  DpComboPhy combo(f.ops());
+  DpAuxEngine engine(2, combo);
+  engine.setObserver(ObsCapture::line, &obs);
+  DpTrainingHpd hpd;
+  const auto plug = event(4, true); // two lanes at HBR2: 8.64 Gbit/s payload
+  const DpTrainingTicket ticket{hpd, hpd.observe(plug)};
+  DpDiscovery result;
+  CHECK(engine.trainingEvent(1, plug, ticket, result) == DpDiscoveryStatus::Trained);
+  CHECK(result.training.link.lanes == 2 && result.training.link.rateKhz == kDpHbr2Khz);
+  CHECK(result.edid.modeCount == 4);
+  const std::string route = "D3 obs route " + std::to_string(ticket.generation);
+  const auto *first = obs.find(route + " edid mode 1/4:");
+  CHECK(first && first->find(" dtd 1920x1080 pixel_khz 148500 ") != std::string::npos &&
+        first->find(" preferred admitted 1920x1080@60") != std::string::npos);
+  const auto *uhd60 = obs.find(route + " edid mode 2/4:");
+  CHECK(uhd60 && uhd60->find(" vic 97 3840x2160 pixel_khz 594000 ") != std::string::npos &&
+        uhd60->find(" refused at dp-modes: !modeFits(RGB8 bandwidth)") != std::string::npos);
+  const auto *uhd30 = obs.find(route + " edid mode 3/4:");
+  CHECK(uhd30 && uhd30->find(" vic 95 3840x2160 pixel_khz 297000 ") != std::string::npos &&
+        uhd30->find(" admitted 3840x2160@30") != std::string::npos);
+  const auto *dup = obs.find(route + " edid mode 4/4:");
+  CHECK(dup && dup->find(" vic 16 1920x1080 pixel_khz 148500 ") != std::string::npos &&
+        dup->find(" refused at dp-modes: duplicate of an earlier admitted timing") != std::string::npos);
+  CHECK(obs.containing(route + " edid: 2 block(s), base preferred-feature bit1 1, first DTD mode 0, 2 admitted of 4 parsed timings") == 1);
+  for (const auto &line : obs.lines) CHECK(!line.empty() && line.size() <= kDpObsLineMax);
+  CHECK(engine.close());
+  checkUsbRestored(f, combo);
+}
+
+void testObservationReadFailures()
+{
+  {
+    Fake f;
+    prepareEdid(f, 1);
+    f.dpcd[0x600] = 0x02;
+    f.addressFaults[0x600] = Fault::Nack;
+    ObsCapture obs;
+    DpComboPhy combo(f.ops());
+    DpAuxEngine engine(2, combo);
+    engine.setObserver(ObsCapture::line, &obs);
+    DpTrainingHpd hpd;
+    const auto plug = event(3, false);
+    const DpTrainingTicket ticket{hpd, hpd.observe(plug)};
+    DpDiscovery result;
+    CHECK(engine.trainingEvent(1, plug, ticket, result) == DpDiscoveryStatus::Trained);
+    CHECK(result.training.status == DpTrainStatus::Trained && result.training.link.lanes == 4 &&
+          result.training.link.rateKhz == kDpHbr2Khz);
+    CHECK(!result.powerBeforeRead && result.powerBeforeStatus == DpAuxStatus::Nack && result.powerAfterRead &&
+          result.powerAfter == 0x02);
+    CHECK(f.addressFaults.empty());
+    CHECK(obs.containing("DPCD 0x600 before training: read failed (aux Nack)") == 1);
+    CHECK(obs.containing("DPCD 0x600 after training: 0x02 (D3)") == 1);
+    CHECK(f.dpcd[0x102] == 0 && f.regs[kState] == 0 && f.claimCount == 1 && f.unclaimCount == 0);
+    CHECK(engine.close());
+    checkUsbRestored(f, combo);
+  }
+  {
+    Fake f;
+    prepareEdid(f, 1);
+    f.dpcd[0x600] = 0x02;
+    f.addressFaults[0x200] = Fault::Nack;
+    ObsCapture obs;
+    DpComboPhy combo(f.ops());
+    DpAuxEngine engine(2, combo);
+    engine.setObserver(ObsCapture::line, &obs);
+    DpTrainingHpd hpd;
+    const auto plug = event(3, false);
+    const DpTrainingTicket ticket{hpd, hpd.observe(plug)};
+    DpDiscovery result;
+    CHECK(engine.trainingEvent(1, plug, ticket, result) == DpDiscoveryStatus::Trained);
+    CHECK(result.training.status == DpTrainStatus::Trained && result.training.link.lanes == 4 &&
+          result.training.link.rateKhz == kDpHbr2Khz && result.powerAfterRead);
+    CHECK(!result.linkStatusAfter.readOk && result.linkStatusAfter.aux == DpAuxStatus::Nack);
+    CHECK(obs.containing("DPCD 0x200-0x205 after training: read failed (aux Nack)") == 1);
+    CHECK(f.dpcd[0x102] == 0 && f.regs[kState] == 0);
+    CHECK(engine.sendVideo());
+    f.addressFaults[0x200] = Fault::Nack;
+    DpSinkStatusObs sink;
+    CHECK(engine.readSinkStatus(sink) == DpAuxStatus::Nack && !sink.readOk && sink.aux == DpAuxStatus::Nack);
+    DpObsLine line;
+    formatSinkStatusLine(line, DpObsContext{ticket.generation, 3}, "+1s after stream start", sink, 0x14);
+    CHECK(std::string(line.text).find("DPCD 0x200-0x205 +1s after stream start: read failed (aux Nack)") != std::string::npos);
+    CHECK(engine.trained() && engine.active());
+    CHECK(engine.close());
+    checkUsbRestored(f, combo);
+  }
+}
+
+void testObservationIrq()
+{
+  {
+    Fake f;
+    prepareEdid(f, 1);
+    ObsCapture obs;
+    DpComboPhy combo(f.ops());
+    DpAuxEngine engine(2, combo);
+    engine.setObserver(ObsCapture::line, &obs);
+    DpTrainingHpd hpd;
+    const auto plug = event(3, false);
+    const DpTrainingTicket ticket{hpd, hpd.observe(plug)};
+    DpDiscovery result;
+    CHECK(engine.trainingEvent(1, plug, ticket, result) == DpDiscoveryStatus::Trained);
+    engine.setSessionGeneration(5);
+    CHECK(engine.sendVideo());
+    f.dpcd[0x201] = 0x05;
+    f.dpcd[0x202] = 0x77;
+    f.dpcd[0x203] = 0x77;
+    f.dpcd[0x204] = 0x01;
+    f.dpcd[0x205] = 0x02;
+    f.dpcd[0x200] = 0;
+    auto irq = plug;
+    irq.irq = true;
+    const size_t requests = f.requests.size();
+    const auto linkStores = [&] {
+      return size_t(std::count_if(f.stores.begin(), f.stores.end(),
+                                  [](const std::pair<uint64_t, uint32_t> &s) { return s.first >= kLink && s.first < kLink + 0x770; }));
+    };
+    const size_t linkStoresBefore = linkStores();
+    const unsigned claims = f.claimCount, unclaims = f.unclaimCount;
+    const size_t lines = obs.lines.size();
+    CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Ignored);
+    CHECK(f.requests.size() == requests + 1 && f.requests.back().address == 0x200 && f.requests.back().size == 8);
+    CHECK(linkStores() == linkStoresBefore && f.claimCount == claims && f.unclaimCount == unclaims && f.regs[kState] == 0x80 &&
+          (f.regs[kMain] & 1));
+    CHECK(obs.lines.size() == lines + 1);
+    const std::string &line = obs.lines.back();
+    CHECK(line.starts_with("D3 obs route 1 gen 5 irq_hpd: DPCD 0x200-0x207 raw 0005777701020000; sink_count 0; service_vector 0x05; "
+                           "lane_status 0x77 0x77 (lane0 0x7 lane1 0x7 lane2 0x7 lane3 0x7); 0x204 0x01 (align 1 link_updated 0 "
+                           "downstream_changed 0); 0x205 0x02; 0x206 0x00 0x207 0x00; link_equalized 1; "
+                           "action: none (link healthy; ignored)"));
+    CHECK(line.size() <= kDpObsLineMax);
+    f.dpcd[0x201] = 0x01;
+    CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Ignored);
+    CHECK(obs.lines.back().find("service_vector 0x01") != std::string::npos && obs.lines.back().find("action: none") != std::string::npos);
+    CHECK(linkStores() == linkStoresBefore && f.claimCount == claims);
+    // Loss of interlane alignment takes today's existing retrain path; the line names it.
+    f.dpcd[0x204] = 0x00;
+    CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Trained);
+    CHECK(f.claimCount == claims + 1);
+    CHECK(obs.containing("action: close+retrain (link not equalized)") == 1);
+    CHECK(engine.close());
+    checkUsbRestored(f, combo);
+  }
+  {
+    // A failing IRQ AUX read is logged and the bring-up outcome is unchanged: today's close+retrain still runs.
+    Fake f;
+    prepareEdid(f, 1);
+    ObsCapture obs;
+    DpComboPhy combo(f.ops());
+    DpAuxEngine engine(2, combo);
+    engine.setObserver(ObsCapture::line, &obs);
+    DpTrainingHpd hpd;
+    const auto plug = event(3, false);
+    const DpTrainingTicket ticket{hpd, hpd.observe(plug)};
+    DpDiscovery result;
+    CHECK(engine.trainingEvent(1, plug, ticket, result) == DpDiscoveryStatus::Trained);
+    engine.setSessionGeneration(9);
+    CHECK(engine.sendVideo());
+    f.dpcd[0x202] = 0x77;
+    f.dpcd[0x203] = 0x77;
+    f.dpcd[0x204] = 0x01;
+    f.addressFaults[0x200] = Fault::Nack;
+    auto irq = plug;
+    irq.irq = true;
+    const unsigned claims = f.claimCount;
+    CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Trained);
+    CHECK(f.claimCount == claims + 1 && f.addressFaults.empty());
+    const auto *failed = obs.find("irq_hpd: DPCD 0x200-0x207 read failed (aux Nack)");
+    CHECK(failed && failed->find("action: close+retrain (AUX read failed; same as before)") != std::string::npos);
+    CHECK(engine.close());
+    checkUsbRestored(f, combo);
+  }
+}
+
 int main()
 {
   pianodpu::testram::bind();
@@ -2431,6 +2706,10 @@ int main()
   testTrainingPllDrop();
   testTrainingBranch();
   testTrainingGate();
+  testObservationDiscovery();
+  testObservationEdidModes();
+  testObservationReadFailures();
+  testObservationIrq();
   testLiveConnector();
   testDockCapture();
   testByteLaneDock();
