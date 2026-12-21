@@ -3169,11 +3169,23 @@ gophold::Verdict NativeGopDisplay::holdDefers(IOMFBSwapIORequest *swap)
     switch (gophold::check(at<uint64_t>(swap, kSwapSubmittedAt), now, guard)) {
     case gophold::Verdict::go:
         return gophold::Verdict::go;
-    case gophold::Verdict::expired:
+    case gophold::Verdict::expired: {
         fSwapTimeline->hold.expired++;
-        dropSwap_gated(swap, false);
+        // Retire like the family's obsolete swaps: abort and release the queued request without advancing last-completed.
+        auto *head = reinterpret_cast<IOMFBSwapIORequestHeadName *>(&at<IOMFBSwapIORequest *>(this, kSwapQueueFirst));
+        IOMobileFramebufferLegacy::abort_swap_gated(swap, head, static_cast<IOMFBSwapCompletionState>(8));
+        reinterpret_cast<OSObject *>(swap)->release();
+        swapChanged_gated(swapID);
+#if NATIVE_GOP_IOMFB_ABI == 2
+        // The family has released the surfaces. This drop never enters the presented swap's callback context.
+        if (fRelbufInfo) {
+            const uint64_t releaseTime = mach_absolute_time();
+            (void)iomfbRelbufInfoDispatch(this, swapID, releaseTime, releaseTime);
+        }
+#endif
         fDropped++;
         return gophold::Verdict::expired;
+    }
     case gophold::Verdict::wait:
         break;
     }
@@ -3685,7 +3697,7 @@ void NativeGopDisplay::swapChanged_gated(uint32_t aborted)
     if (!fModeGateAttached || fModeClosing || fExternal)
         return;
     fSwapTimeline->syncCompleted(at<uint32_t>(this, kLastCompletedSwap));
-    // An aborted swap (dropObsoleteSwaps_gated drops a held, never programmed one) is not retired: its waiter wakes here and waits on
+    // An aborted swap (obsolete or covered by an expired hold) is not retired: its waiter wakes here and waits on
     // for a later swap's latch or an idle queue (SwapChainTimeline::evaluate), never answered "shown" for a frame that was not.
     if (aborted)
         fSwapTimeline->onAbortSwap(aborted);

@@ -1,6 +1,128 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+static void testExpiredHoldReleasesBuffer()
+{
+    NativeGopDisplay display;
+    display.fFrameInfoMode = display.fRelbufInfo = true;
+    IOMFBSwapIORequest expired{2};
+    gophold::holds = {};
+    const auto hold = gophold::holds.take(&display, 100);
+    display.fSubmitTimes.record(expired.id, expired.submittedAt = 150);
+    display.queue = &expired;
+    nowAbs = 1000100;
+    assert(display.holdDefers(&expired) == gophold::Verdict::expired);
+    assert(expired.surfaceReleases == 1 && expired.requestReleases == 1 && !display.queue && !display.current);
+    assert(display.releases.size() == 1 && display.releases[0].id == 2);
+    assert(display.releases[0].firstTime == nowAbs && display.releases[0].secondTime == nowAbs);
+    assert(display.presented.empty());
+    assert(gophold::holds.end(&display, hold));   // no replacement swap is needed for the release
+    assert(expired.surfaceReleases == 1 && expired.requestReleases == 1 && display.releases.size() == 1);
+
+    IOMFBSwapIORequest latched{3};
+    display.current = &latched;
+    display.fFrameInfoPending = {3, 200, 201};
+    display.completeDisplaySwap_gated(&latched);
+    assert(latched.surfaceReleases == 1 && display.releases.size() == 2);
+    assert(display.releases[1].id == 3 && display.releases[1].firstTime == 201 && display.releases[1].secondTime == 201);
+    assert(display.presented.size() == 1 && display.presented[0].id == 3 && display.presented[0].words[0] == 200);
+}
+
+static void testExpiredHoldDoesNotRetireScannedSurface()
+{
+    NativeGopDisplay display;
+    display.fFrameInfoMode = display.fRelbufInfo = true;
+    display.lastCompleted = display.shownID = 1;   // surface A is still being scanned
+    display.timeline.noteComplete(1);
+    display.timeline.noteSubmit(2);
+    display.timeline.noteSubmit(3);
+    IOMFBSwapIORequest expired{2}, replacement{3};
+    expired.next = &replacement;
+    display.queue = &expired;
+    gophold::holds = {};
+    assert(gophold::holds.take(&display, 100));
+    display.fSubmitTimes.record(expired.id, expired.submittedAt = 150);
+    nowAbs = 1000100;
+    assert(display.holdDefers(&expired) == gophold::Verdict::expired);
+    assert(display.queue == &replacement && display.shownID == 1);
+    assert(display.lastCompleted == 1 && display.timeline.completedSwapID == 1);
+    assert(display.timeline.isAborted(2) && display.gate.wakes == 1);
+    constexpr uint32_t poll = gopswap::kSwapWaitNonBlocking | gopswap::kSwapWaitCompleted;
+    assert(display.swap_wait(nullptr, 2, poll, 0) == kIOReturnBusy);
+    assert(display.releases.size() == 1 && display.releases[0].id == 2 && expired.surfaceReleases == 1);
+
+    display.current = display.queue;
+    display.queue = nullptr;
+    assert(display.swap_wait(nullptr, 2, poll, 0) == kIOReturnBusy);
+    display.completeDisplaySwap_gated(&replacement);
+    assert(display.lastCompleted == 3 && display.shownID == 3);
+    assert(display.swap_wait(nullptr, 2, poll, 0) == kIOReturnSuccess);
+}
+
+static void testMissingDiagnosticTimestamp(uint64_t offset)
+{
+    constexpr uint64_t us = 1000;
+    for (bool abandon : {false, true}) {
+        NativeGopDisplay display;
+        gophold::holds = {};
+        IOMFBSwapIORequest stale{2}, fresh{3};
+        // Simulate a missed diagnostic record. The family still stamps the queued request.
+        continuousOffset = offset;
+        assert(gophold::holds.take(&display, {continuousOffset + 100 * us, 100 * us}));
+        display.queue = &stale;
+        stale.submittedAt = continuousOffset + 150 * us;
+        assert(display.fSubmitTimes.peek(stale.id) == 0);
+        if (abandon) {
+            nowAbs = 8100 * us;
+            display.observeTickets();   // expires and abandons the hold on this check
+            assert(gophold::holds.stats.abandoned == 1);
+        } else {
+            const uint64_t later = gophold::holds.take(&display, {continuousOffset + 200 * us, 200 * us});
+            assert(later);
+            nowAbs = 1100 * us;
+            display.observeTickets();   // first hold goes stale, later hold is still active
+            assert(gophold::holds.stats.expired == 1);
+            nowAbs = 1101 * us;
+            assert(gophold::holds.end(&display, later) && gophold::holds.stats.cleared == 1);
+        }
+        ++nowAbs;
+        display.observeTickets();
+        assert(display.fenceReads == 0 && display.fTickets.live() == 0);
+        assert(display.holdDefers(&stale) == gophold::Verdict::expired);
+        assert(!display.queue && stale.surfaceReleases == 1 && stale.requestReleases == 1);
+
+        fresh.submittedAt = mach_continuous_time();
+        display.queue = &fresh;
+        display.observeTickets();
+        assert(display.fenceReads == 1 && display.fTickets.find(&fresh, fresh.id));
+        assert(display.holdDefers(&fresh) == gophold::Verdict::go);
+    }
+    continuousOffset = 0;
+}
+
+static void testHoldGuardUsesAwakeTime()
+{
+    NativeGopDisplay display;
+    gophold::holds = {};
+    assert(gophold::holds.take(&display, 100));
+    IOMFBSwapIORequest swap{2};
+    swap.submittedAt = 150;
+    display.queue = &swap;
+    continuousOffset = 9000000;   // suspended since submission
+    nowAbs = 200;
+    assert(display.holdDefers(&swap) == gophold::Verdict::wait);
+    assert(display.queue == &swap && gophold::holds.stats.expired == 0);
+    nowAbs = 1000100;
+    assert(display.holdDefers(&swap) == gophold::Verdict::expired);
+    assert(!display.queue && gophold::holds.stats.expired == 1);
+    continuousOffset = 0;
+}
+
 int main()
 {
+    testMissingDiagnosticTimestamp(0);
+    testMissingDiagnosticTimestamp(9000000);
+    testHoldGuardUsesAwakeTime();
+    testExpiredHoldDoesNotRetireScannedSurface();
+    testExpiredHoldReleasesBuffer();
     constexpr uint32_t highBit = 0x80000000u;
     const struct {
         uint32_t lastCompleted, swapID, options;

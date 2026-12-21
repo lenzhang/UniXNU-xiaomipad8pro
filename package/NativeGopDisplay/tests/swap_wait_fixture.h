@@ -1,20 +1,44 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include "../GopDisplayHold.h"
+#include "../GopFrameInfo.h"
+#include "../GopSubmitDiagnostics.h"
+#include "../GopSwapInfo.h"
+#include "../GopSwapTickets.h"
 #include "../SwapChainTimeline.h"
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <vector>
+
+#define NATIVE_GOP_IOMFB_ABI 2
 
 using IOReturn = int32_t;
 struct IOMobileFramebufferUserClient;
-struct OSObject {};
-struct IOMFBSwapIORequest { uint32_t id; };
+struct OSObject {
+    unsigned requestReleases = 0;
+    void release() { ++requestReleases; }
+};
+struct IOMFBSwapIORequest : OSObject {
+    explicit IOMFBSwapIORequest(uint32_t id) : id(id) {}
+    uint32_t id;
+    uint32_t dropReasons = 0;
+    uint64_t requested = 0;
+    uint32_t sequence = 0;
+    IOMFBSwapIORequest *next = nullptr;
+    unsigned surfaceReleases = 0;
+    uint64_t submittedAt = 0;
+    uint32_t layers = 1, fenceReady = 1;
+};
+struct SwapInfoBlob;
 struct IOMFBSwapIORequestHeadName;
 using IOMFBSwapCompletionState = unsigned;
 constexpr int kIOReturnTimeout=-3, kIOReturnAborted=-4, THREAD_INTERRUPTED=2, THREAD_ABORTSAFE=1;
 static uint64_t nowAbs;
+static uint64_t continuousOffset;
 static uint64_t mach_absolute_time() {return nowAbs;}
+static uint64_t mach_continuous_time() { return nowAbs + continuousOffset; }
 static void nanoseconds_to_absolutetime(uint64_t n,uint64_t *v){*v=n;}
 static void absolutetime_to_nanoseconds(uint64_t n,uint64_t *v){*v=n;}
 static uint64_t refreshAbsoluteTime(uint64_t n){return n;}
@@ -40,13 +64,14 @@ struct Gate {
 static constexpr IOReturn kIOReturnSuccess = 0;
 static constexpr IOReturn kIOReturnBusy = -1;
 static constexpr IOReturn kIOReturnOffline = -2;
+static constexpr IOReturn kIOReturnUnsupported = -5, kIOReturnNotReady = -6;
 
 #define GOPLOG(...) ((void)0)
 
 struct IOMobileFramebufferLegacy : OSObject {
     IOReturn abortResult=0;
-    IOReturn abort_swap_gated(IOMFBSwapIORequest *,IOMFBSwapIORequestHeadName *,unsigned){return abortResult;}
-    IOReturn swap_complete_gated(){return 0;}
+    IOReturn abort_swap_gated(IOMFBSwapIORequest *, IOMFBSwapIORequestHeadName *, unsigned);
+    IOReturn swap_complete_gated();
     IOReturn familyResult = kIOReturnBusy;
     virtual IOReturn swap_wait(IOMobileFramebufferUserClient *, unsigned int, unsigned int, unsigned int)
     {
@@ -58,7 +83,14 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
     uint32_t lastCompleted = 0;
     bool fDirectMayFetch = false;
     bool online = true;
-    struct SwapState : gopswap::SwapChainTimeline {unsigned submitting=0; uint64_t timeouts=0;} timeline;
+    struct SwapState : gopswap::SwapChainTimeline {
+        unsigned submitting = 0;
+        uint64_t timeouts = 0;
+        struct {
+            uint32_t swapID = 0;
+            uint64_t expired = 0, deferrals = 0, deferredSwaps = 0, unticketed = 0;
+        } hold;
+    } timeline;
     SwapState *fSwapTimeline=&timeline;
     Gate gate{this}, *fModeGate=&gate;
     bool fExternal=false,fModeClosing=false,fModeGateAttached=true,fVblIdle=false,fVblStopped=false;
@@ -77,12 +109,45 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
 
     bool presentationOnline() const { return online; }
     IOReturn swap_wait(IOMobileFramebufferUserClient *, unsigned int, unsigned int, unsigned int) override;
+
+    uint32_t fGpuFenceWaitMs = 1;
+    uint64_t fDropped = 0;
+    gopsubmit::SubmitTimes fSubmitTimes;
+    gopticket::Table fTickets{};
+    unsigned fenceReads = 0;
+    uint64_t ticketNowUs() const { return nowAbs / 1000; }
+    bool gpuFence(uint32_t *sequence, void *) { ++fenceReads; *sequence = 42; return true; }
+    bool fFrameInfoMode = false, fRelbufInfo = false;
+    IOMFBSwapIORequest *fRelbufInfoSwap = nullptr;
+    gopframeinfo::Pending fFrameInfoPending;
+    gopframeinfo::Stats fFrameInfoStats;
+    struct SwapInfo { uint32_t id; uint64_t words[5]; };
+    gopswapinfo::Ring<SwapInfo, 4> fSwapInfo;
+    uint64_t familyTime = 0;
+    uint32_t shownID = 0;
+    struct Release { uint32_t id; uint64_t firstTime, secondTime; };
+    std::vector<Release> releases;
+    std::vector<SwapInfo> presented;
+    void familyComplete(bool shown);
+    void dropSwap_gated(IOMFBSwapIORequest *, bool shown);
+    void observeTickets();
+    gophold::Verdict holdDefers(IOMFBSwapIORequest *);
+    void completeDisplaySwap_gated(IOMFBSwapIORequest *);
+    void flushSwapInfo_gated();
+    IOReturn notify_swap_done_gated(unsigned int, SwapInfoBlob *, unsigned int *, unsigned int);
 };
 
 constexpr auto kCurrentSwap=&NativeGopDisplay::current,kSwapQueueFirst=&NativeGopDisplay::queue,kFenceQueueFirst=&NativeGopDisplay::fence;
 constexpr auto kHardwareStarted=&NativeGopDisplay::started;
 constexpr auto kHardwarePowered=&NativeGopDisplay::powered;
 constexpr auto kSwapID=&IOMFBSwapIORequest::id;
+constexpr auto kSwapNext = &IOMFBSwapIORequest::next;
+[[maybe_unused]] constexpr auto kSwapSubmittedAt = &IOMFBSwapIORequest::submittedAt;
+constexpr auto kSwapLayers = &IOMFBSwapIORequest::layers, kSwapFenceReady = &IOMFBSwapIORequest::fenceReady;
+constexpr auto kSwapDropReasons = &IOMFBSwapIORequest::dropReasons;
+constexpr auto kSwapInfoA = &IOMFBSwapIORequest::requested;
+constexpr auto kSwapInfoTime = &NativeGopDisplay::familyTime;
+constexpr auto kSwapInfoB = &IOMFBSwapIORequest::sequence;
 template<class T> T &at(IOMFBSwapIORequest *s,T IOMFBSwapIORequest::*field){return s->*field;}
 static constexpr auto kLastCompletedSwap = &NativeGopDisplay::lastCompleted;
 
@@ -90,4 +155,69 @@ template <typename T>
 T &at(NativeGopDisplay *display, T NativeGopDisplay::*field)
 {
     return display->*field;
+}
+
+namespace gophold {
+static Table holds;
+static Verdict check(uint64_t submittedAt, Time now, uint64_t guard)
+{
+    return holds.check(submittedAt, now, guard);
+}
+}
+
+namespace gopswapinfo {
+template <unsigned> bool held(NativeGopDisplay *) { return false; }
+}
+static struct { uint64_t held, dropped, flushed, dispatched; } gSwapInfoStats;
+static void iomfbSwapInfoDispatch(NativeGopDisplay *display, NativeGopDisplay::SwapInfo *info)
+{
+    display->presented.push_back(*info);
+}
+static void iomfbRelbufInfoDispatch(NativeGopDisplay *display, uint32_t id, uint64_t first, uint64_t second)
+{
+    display->releases.push_back({id, first, second});
+}
+
+inline void NativeGopDisplay::familyComplete(bool shown)
+{
+    assert(current);
+    // mac17j swap_complete_gated(bool): notification, then presentation or surface cleanup, then completed ID.
+    notify_swap_done_gated(current->id, nullptr, nullptr, 0);
+    if (shown)
+        shownID = current->id;
+    ++current->surfaceReleases;
+    if (current->dropReasons == 0 || current->dropReasons == 15)
+        lastCompleted = current->id;
+    current->release();
+    current = nullptr;
+}
+
+inline void NativeGopDisplay::dropSwap_gated(IOMFBSwapIORequest *swap, bool shown)
+{
+    assert(queue == swap && !current);
+    current = swap;
+    queue = swap->next;
+    familyComplete(shown);
+}
+
+inline IOReturn IOMobileFramebufferLegacy::swap_complete_gated()
+{
+    auto *display = static_cast<NativeGopDisplay *>(this);
+    if (display->current && display->fFrameInfoMode)
+        display->familyComplete(true);
+    return kIOReturnSuccess;
+}
+
+inline IOReturn IOMobileFramebufferLegacy::abort_swap_gated(IOMFBSwapIORequest *swap, IOMFBSwapIORequestHeadName *head,
+                                                           unsigned state)
+{
+    if (head && abortResult == kIOReturnSuccess) {
+        auto *display = static_cast<NativeGopDisplay *>(this);
+        assert(state == 8 && !display->current && display->queue == swap);
+        assert(head == reinterpret_cast<IOMFBSwapIORequestHeadName *>(&display->queue));
+        ++swap->surfaceReleases;
+        display->queue = swap->next;
+        return kIOReturnUnsupported;   // the family caller ignores the return register after unlinking
+    }
+    return abortResult;
 }

@@ -19,7 +19,10 @@ def main():
                         ['bool NativeGopDisplay::swapActive_gated', 'void NativeGopDisplay::swapChanged_gated',
                          'IOReturn NativeGopDisplay::abort_swap_gated', 'IOReturn NativeGopDisplay::swap_complete_gated',
                          'void NativeGopDisplay::swapEdge_gated', 'IOReturn NativeGopDisplay::waitForSwap_gated',
-                         'IOReturn NativeGopDisplay::swap_wait'], args.revision)
+                         'IOReturn NativeGopDisplay::swap_wait', 'void NativeGopDisplay::observeTickets',
+                         'gophold::Verdict NativeGopDisplay::holdDefers',
+                         'void NativeGopDisplay::completeDisplaySwap_gated', 'void NativeGopDisplay::flushSwapInfo_gated',
+                         'IOReturn NativeGopDisplay::notify_swap_done_gated'], args.revision)
     with tempfile.TemporaryDirectory() as temp:
         source = Path(temp) / 'gop_swap_wait_host.cpp'
         cases = (TESTS / 'gop_swap_wait_host.inc').read_text()
