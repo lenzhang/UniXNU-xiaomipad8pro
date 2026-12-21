@@ -596,8 +596,9 @@ def installed_userland(kit, step):
     record = json.loads((live / 'live.json').read_text())
     if (digest(live / 'staging/SHA256SUMS') != pins['stage_sums_sha256']
             or digest(live / 'userland-update.tar') != record['archive_sha256']
-            or record['archive_sha256'] != pins['archive_sha256']):
-        raise SystemExit(f'{live}: the stage or archive differs from the installed kit pins')
+            or record['archive_sha256'] != pins['archive_sha256']
+            or digest(live / 'kernel.macho.trustcache') != pins['trust_sha256']):
+        raise SystemExit(f'{live}: the stage, archive or trust cache differs from the installed kit pins')
     return live
 
 
@@ -640,6 +641,8 @@ def launchd_retirements(rows, files, plan, specs, dropped, catalog):
         unit, _, _, _, _, _, _, staged, _, old_label = jobs[dest]
         if dest.casefold() in planned:
             raise SystemExit(f'--retire-launchd {spec!r}: destination is still in the pinned userland manifest')
+        if unit in ready and unit in dropped:
+            raise SystemExit(f'--retire-launchd {spec!r}: {unit} is kept by the pinned manifest and cannot also be dropped')
         if unit not in ready and unit not in dropped:
             raise SystemExit(f'--retire-launchd {spec!r}: {unit} is absent from the pinned manifest; name --drop-unit {unit}')
         if (old_label not in ('-', label) or plistlib.loads(files[staged]).get('Label') != label
@@ -651,7 +654,7 @@ def launchd_retirements(rows, files, plan, specs, dropped, catalog):
 
     missing = [dest for dest, row in jobs.items()
                if dest.casefold() not in planned and dest not in retired
-               and (row[0] in ready and row[0] not in dropped or row[0] in dropped and dest in catalog)]
+               and ((row[0] in ready and row[0] not in dropped) or (row[0] in dropped and dest in catalog))]
     if missing:
         raise SystemExit('carried launchd rows absent from the pinned userland manifest; name each with --retire-launchd LABEL=DEST:\n  '
                          + '\n  '.join(sorted(missing)))
@@ -1126,6 +1129,7 @@ def main():
     prior = installed_userland(installed_kit, installed_step) if tip else base_live
     prior_kit = installed_kit if tip else args.predecessor
     live = out / f'ul-{release}/live'
+    live.mkdir(parents=True, exist_ok=True)
     old_record = json.loads((prior / 'live.json').read_text())
     assert digest(prior / 'userland-update.tar') == old_record['archive_sha256']
     rows, before = stage.read_staging(prior / 'staging')
@@ -1140,7 +1144,6 @@ def main():
         for entry in retired.values():
             print(f'retired launchd {entry["label"]} {entry["dest"]}: {entry["reason"]} ({tip[:12]})')
 
-    live.mkdir(parents=True, exist_ok=True)
     subprocess.run(['/usr/bin/shasum', '-a', '256', '-c', 'SHA256SUMS'],
                    cwd=args.bundle_stage, check=True)
     no_vulkan = args.step >= NO_VULKAN_STEP
