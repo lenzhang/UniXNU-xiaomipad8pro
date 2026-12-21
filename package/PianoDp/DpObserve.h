@@ -168,12 +168,15 @@ inline const char *dpAuxStatusName(DpAuxStatus status)
   return "?";
 }
 
-// DPCD 0x600 SET_POWER bits 1:0: 0x01 D0, 0x02 D3, 0x05 D3 with AUX; anything else is logged raw.
+// DPCD 0x600 SET_POWER state field (bits 2:0).
 inline const char *dpSinkPowerName(uint8_t value)
 {
-  if ((value & 3) == 1) return "D0";
-  if ((value & 3) == 2) return "D3";
-  return "unchanged/unknown";
+  switch (value & 0x07) {
+    case 0x01: return "D0";
+    case 0x02: return "D3";
+    case 0x05: return "D3, AUX on";
+    default: return "unchanged/unknown";
+  }
 }
 
 // DPCD 0x200-0x203, with 0x204-0x207 when the existing IRQ read supplies them.
