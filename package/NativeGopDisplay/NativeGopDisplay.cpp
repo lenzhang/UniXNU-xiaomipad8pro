@@ -525,6 +525,7 @@ private:
     __attribute__((noinline)) void admitProgrammed(IOMFBSwapIORequest *, const gopcompose::LayerChange &);
     __attribute__((noinline)) bool copyStats(const gopcompose::Plan &, uint64_t began, uint64_t abReadBefore,
                                             uint64_t width, uint64_t height, bool haveBase, bool first, bool thumb, bool refresh);
+    void noteJobFence(const Job &, bool covered);
     bool runJob(const Job &, bool retired, bool covered, bool *flipped, bool *shown);
     gopgpu::Frame gpuCopySource(IOSurface *);
     bool overlayOf(IOSurface *, int32_t x, int32_t y, gopcompose::Overlay *);
@@ -2177,7 +2178,7 @@ bool NativeGopDisplay::startOnce(IOService *provider)
     fShotBusy = {};
     fSwapTimeline = new SwapState;
     if (fSwapTimeline)
-        fSwapTimeline->bootCover.enabled = keepBootPicture && !fDirectEnabled;
+        fSwapTimeline->bootCover.enabled = keepBootPicture;
     fCopyLock = IOLockAlloc();
     thread_t copier = nullptr;
     if (!fSwapTimeline || !fCopyLock || kernel_thread_start(copyThreadMain, this, &copier) != KERN_SUCCESS) {
@@ -5556,17 +5557,22 @@ gopgpu::Frame NativeGopDisplay::gpuCopySource(IOSurface *base)
             pixels.width, pixels.height, bgra ? NGP_BGRX8888 : NGP_RGBA16F_ENCODED};
 }
 
-// The copy worker waits for the producer before choosing direct flip or
-// composing into the boot framebuffer. Only the worker sleeps for COMPLETE.
-bool NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *flipped, bool *shown)
+void NativeGopDisplay::noteJobFence(const Job &job, bool covered)
 {
-    *flipped = false;
     if (job.kind == Job::kFull && !job.refresh)
         fFrameCovered = covered;
     if (!job.refresh && (job.kind == Job::kFull || job.fenced)) {   // the newest swap job's fence: what the panel's state needs
         fNeedFenced = job.fenced;
         fNeedFence = job.fence;
     }
+}
+
+// The copy worker waits for the producer before choosing direct flip or
+// composing into the boot framebuffer. Only the worker sleeps for COMPLETE.
+bool NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *flipped, bool *shown)
+{
+    *flipped = false;
+    noteJobFence(job, covered);
     const bool panelFinished = !fNeedFenced || (job.refresh ? gpuRetired(fNeedFence) : retired);
     const bool retryCover = job.refresh && fSwapTimeline->bootCover.coveredUs;
     switch (gopcompose::verdict(job, retired, (job.gpuRepair || retryCover) ? gopcompose::kRefreshAlways : fRefreshPolicy,
@@ -5610,14 +5616,16 @@ bool NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
         if (shown) *shown = scaled == ScaledResult::shown;
         return scaled == ScaledResult::shown;
     }
+    // Direct swaps already examined this frame before attempting a lease.
+    if (fSwapTimeline->bootCover.enabled && (!fDirectEnabled || job.refresh) &&
+        coverBootSwap(job, static_cast<IOSurface *>(const_cast<void *>(job.base)), covered))
+        return true;
     return drawJob(job, covered, flipped, shown);
 }
 
 bool NativeGopDisplay::drawJob(const Job &job, bool covered, bool *flipped, bool *shown)
 {
     IOSurface *base = static_cast<IOSurface *>(const_cast<void *>(job.base));
-    if (fSwapTimeline->bootCover.enabled && coverBootSwap(job, base, covered))
-        return true;
     IOSurface *cursor = static_cast<IOSurface *>(const_cast<void *>(job.overlay));
     gopcompose::Overlay o;
     overlayOf(cursor, job.x1, job.y1, &o);
@@ -5825,6 +5833,13 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
     const bool unsupported = !supportedShadow(job.scanoutActive, cursor != nullptr);
     bool ready = directProducerReady(job);
     bool stale = !directSourcesCurrent(job);
+    auto &cover = fSwapTimeline->bootCover;
+    const bool wasCovering = cover.coveredUs != 0;
+    // Keep the base plane on ordinary scanout until the boot cover finishes.
+    if (cover.enabled && retired && coverBootSwap(job, base, covered && !unsupported && !stale)) {
+        noteJobFence(job, covered);
+        return true;
+    }
     auto *memory = base ? ioSurfaceMemory(base) : nullptr;
     const bool sameBacking = fDirectSurface && base &&
         (reinterpret_cast<OSObject *>(base) == fDirectSurface || memory == fDirectBacking);
@@ -5971,8 +5986,11 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
         __atomic_add_fetch(&fDirectFallbacks, 1, __ATOMIC_RELAXED);
         return false;
     };
-    if (job.serial != fDirectLastAttempt && tryDirect())
+    if (!cover.enabled && job.serial != fDirectLastAttempt && tryDirect()) {
+        if (wasCovering)
+            __atomic_store_n(&fUnfinished, false, __ATOMIC_RELEASE);
         return true;
+    }
 
     // Outside a direct handoff the normal flip, hardware cursor and copy
     // paths own the frame. A live direct window has to retire through shadow.
