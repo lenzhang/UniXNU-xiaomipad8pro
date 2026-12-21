@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 
 tests = Path(__file__).resolve().parent
@@ -24,30 +25,35 @@ def section(start, end, body=source):
     return body[offset:body.index(end, offset + len(start))]
 
 
-methods = section('void PianoDp::connectStream()', 'bool PianoDp::trainLink(')
+methods = section('void PianoDp::connectStream()', 'void PianoDp::handle(')
+port_pass = section('void PianoDp::portPass(', 'void PianoDp::runSurvey(')
+state = section('  bool fRoute = false, fRefused = false;', '  const char *fLevelWhy')
 setup = section('  if (fStreamLock) {\n    fAux = &aux;', '  static const PianoPortClient client')
-work = section('    if (fStreamLock) IOLockLock(fStreamLock);\n    uint32_t lostGeneration;',
-               '    if (fSleep.takeAck()) {')
-wait = section('    uint64_t wakeDue = restoreDue', '    IOSimpleLockLock(fLock);')
+work = section('    IOSimpleLockLock(fLock);\n    const bool pass = fPassWanted, awake', '    IOSimpleLockLock(fLock);\n    const bool pending = ')
 
 with tempfile.TemporaryDirectory(prefix='dp-connect-retry-') as temporary:
     build = Path(temporary)
-    (build / 'DpConnectMethods.inc').write_text(methods)
+    root = driver.parent.parent
+    subprocess.run([sys.executable, str(root / 'tooling/dp/dp-phy-tables.py'), 'header', str(root / 'data/dp'),
+                    str(build / 'DpQmpTables.h')], check=True)
+    (build / 'DpConnectMethods.inc').write_text(port_pass + methods)
     (build / 'DpWorkerSetup.inc').write_text(setup)
-    (build / 'DpWorkerTick.inc').write_text(work + wait)
+    (build / 'DpWorkerTick.inc').write_text(work)
+    (build / 'DpWorkerState.inc').write_text(state)
     (build / 'DpConnectConstants.inc').write_text(
         section('const char *scanoutResultName(', '\n}', source) + '\n}\n'
-        + '\n'.join(re.findall(r'^constexpr unsigned k(?:ConnectTries|ResourceRetries) = [^;]+;', source, re.MULTILINE)) + '\n'
-        + re.search(r'^  constexpr unsigned kRestoreRetries = [^;]+;', source, re.MULTILINE)[0] + '\n')
+        + '\n'.join(re.findall(r'^constexpr unsigned k(?:ConnectTries|ConnectRetryMs) = [^;]+;', source, re.MULTILINE)) + '\n')
     flags = ['-std=c++20', '-O1', '-g', '-Wall', '-Wextra', '-Werror']
     if args.sanitize:
         flags += ['-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-fno-omit-frame-pointer']
     binary = build / 'dp-connect-retry'
+    includes = [driver, build, *(driver.parent / name for name in ('PianoDpu', 'PianoUsbHost', 'PianoDwc3', 'include'))]
     subprocess.run([*shlex.split(os.environ.get('CXX', 'c++')), *flags,
-                    '-I', str(driver), '-I', str(driver.parent / 'PianoDpu'), '-I', str(build),
-                    str(tests / 'dp_connect_retry_fixture.cpp'), str(driver.parent / 'PianoDpu' / 'DpuDpScanout.cpp'),
-                    '-o', str(binary)], check=True)
-    cases = ('recovery', 'exhaustion', 'mixed', 'invalidation', 'new-ticket', 'terminal', 'observe', 'observe-timeout', 'refusal')
+                    *[arg for directory in includes for arg in ('-I', str(directory))],
+                    str(tests / 'dp_connect_retry_fixture.cpp'), '-o', str(binary)], check=True)
+    cases = ('recovery', 'mixed', 'invalidation', 'new-ticket', 'terminal',
+             'passes', 'sleep-pass', 'cut-short', 'late-route', 'live-switch',
+             'observe', 'observe-timeout', 'refusal', 'publish', 'irq-retry', 'mode-switch', 'sound', 'display-sleep', 'display-unplug')
     failures = sum(subprocess.run([str(binary), case]).returncode != 0 for case in cases)
     print(f'PianoDp connect retry: {len(cases)} scenarios, {failures} failures')
     raise SystemExit(bool(failures))

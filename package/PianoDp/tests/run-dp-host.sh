@@ -32,3 +32,4 @@ run dp_aux_combo_phy_host package/PianoDp/DpAuxEngine.cpp package/PianoDp/DpComb
   "$build_dir/ChargePolicy.o" "$build_dir/PianoMca.o" "$build_dir/PianoFwSets.o"
 run dp_sm8750_host package/PianoDp/DpSm8750.cpp package/PianoDp/DpAuxEngine.cpp package/PianoDp/DpComboPhy.cpp
 run dp_d6_handoff_host "$build_dir/PortEvents.o" "$build_dir/PianoMca.o" "$build_dir/PianoFwSets.o"
+TMPDIR="$build_dir" python3 -B package/PianoDp/tests/test_dp_connect_retry.py --sanitize
