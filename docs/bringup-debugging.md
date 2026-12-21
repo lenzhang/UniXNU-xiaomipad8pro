@@ -109,6 +109,7 @@ libraries, applies the relink patches and links at the pinned mac17j collection'
 | Check an image offline | [`verify-ram-images.py`](../tooling/bootimg/verify-ram-images.py) takes the build record, for example `out/ram/build-A-bundled.json`. [`check-piano-bootargs-kc.py`](../tooling/k27/check-piano-bootargs-kc.py) checks 0076 in the built kernel or with `--kc` in the collection. |
 | Build an install candidate | [`build-k273-esp.py`](../tooling/k273/build-k273-esp.py) builds the 27.3-only ESP with the current inputs and `--root-part linux_rootfs`. [Reference layout and install procedure](persistent-boot.md#138-the-whole-disk-layout-the-root-on-linux_rootfs-the-owners-data-grown-over-linux_data-2026-11-14) |
 | Grade qualification evidence | [GUI checks](tools/gui-checks.md) describe recorded desktop, networking and Energy Mode evidence. [Durability checks](tools/durability.md) cover RAM qualification against a bound scratch window. |
+| Check native kext imports before a build | [`check-kext-imports.py --collection`](../tooling/k27/check-kext-imports.py) builds each kext's arm64e objects by reusing its `build-native-*.sh` object step and fails when an undefined symbol is defined in another native kext without being declared as a library or allowed by the kext's `--library-prefix` list; the whole check takes about a minute cold for all 30 (faster with ccache). It is also a self-test when the kext SDK and build inputs are present. |
 
 ### Native kernel patches 0053–0076
 
