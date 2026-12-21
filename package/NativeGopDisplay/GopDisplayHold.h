@@ -41,7 +41,12 @@ struct Stats {
     uint64_t late = 0;      // ends of expired (stale) holds
     uint64_t cleared = 0;   // stale holds cleared by a later hold's end (their interval poisoned)
     uint64_t abandoned = 0; // stale holds removed after kAbandonGuards guards without any end (their interval poisoned)
+    uint64_t failed = 0;    // holds ended as failed (their frame never got a covering submission; its swaps dropped)
 };
+
+// NGP_METHOD_HOLD's end carries this bit in the ticket when the frame failed before all its writes were submitted (tickets count
+// up from 1 and never reach it). A kernel without it finds no such ticket (a stray) and leaves the hold to its guard.
+constexpr uint64_t kFailedEnd = 1ull << 63;
 
 // A stale hold nobody resolves (a leaked ticket, or a table full of stale holds so no later hold can be taken and ended) is removed
 // after this many guards: the swaps submitted while it was outstanding stay dropped, later ones program (no permanent freeze).
@@ -56,7 +61,13 @@ class Table {
     };
     Entry fEntries[kSlots] = {};
     uint64_t fNext = 1;
-    uint64_t fPoisonFrom = 0, fPoisonTo = 0;   // [from, to): swaps submitted here are dropped (to == 0: none)
+    // [from, to): swaps submitted inside are dropped (to == 0: free). Separate windows stay separate, so a valid swap queued
+    // between two failures is not dropped; a window is forgotten once no queued swap can be that old.
+    struct Window {
+        uint64_t from = 0, to = 0;
+    };
+    static constexpr unsigned kWindows = 4;
+    Window fPoison[kWindows] = {};
     const void *fLastEndOwner = nullptr;       // the newest hold ended on time, by take time
     uint64_t fLastEndTakenAt = 0;
 
@@ -64,13 +75,31 @@ class Table {
     {
         if (to <= from)
             return;
-        if (!fPoisonTo) {
-            fPoisonFrom = from;
-            fPoisonTo = to;
-            return;
+        for (Window &window : fPoison)
+            if (window.to && from <= window.to && window.from <= to) {   // overlapping or adjacent: widen it
+                window.from = from < window.from ? from : window.from;
+                window.to = to > window.to ? to : window.to;
+                return;
+            }
+        Window *slot = &fPoison[0];   // a free window, else the one that ended first
+        for (Window &window : fPoison) {
+            if (!window.to) {
+                slot = &window;
+                break;
+            }
+            if (window.to < slot->to)
+                slot = &window;
         }
-        fPoisonFrom = from < fPoisonFrom ? from : fPoisonFrom;
-        fPoisonTo = to > fPoisonTo ? to : fPoisonTo;
+        *slot = {from, to};
+    }
+
+    bool poisoned(uint64_t submittedAt) const
+    {
+        if (submittedAt)
+            for (const Window &window : fPoison)
+                if (window.to && submittedAt >= window.from && submittedAt < window.to)
+                    return true;
+        return false;
     }
 
     // A stale hold whose owner already ended a later one: its frame is not on the ring, a later one is. Drop the swaps
@@ -126,6 +155,39 @@ public:
         return true;
     }
 
+    // The frame of the hold failed (lowering, allocation or submission error after the caller returned): resolve the hold once and
+    // drop the swaps it covers - submitted from its take up to the owner's next hold (later frames, covered by their own holds), or
+    // up to now without one. The display keeps its last programmed image; no fence read could cover the missing writes.
+    bool fail(const void *owner, uint64_t ticket, uint64_t now)
+    {
+        Entry *found = nullptr;
+        if (ticket)
+            for (Entry &entry : fEntries)
+                if (entry.ticket == ticket && entry.owner == owner)
+                    found = &entry;
+        if (!found) {
+            ++stats.strays;
+            return false;
+        }
+        uint64_t until = now > found->takenAt ? now + 1 : found->takenAt + 1;
+        for (const Entry &entry : fEntries)
+            if (entry.ticket && entry.owner == owner && entry.takenAt > found->takenAt && entry.takenAt < until)
+                until = entry.takenAt;
+        for (Entry &entry : fEntries)   // as an end: the owner's FIFO moved past its earlier stale holds
+            if (entry.ticket && entry.stale && entry.owner == owner && entry.takenAt < found->takenAt)
+                clear(entry, found->takenAt);
+        poison(found->takenAt, until);
+        *found = {};
+        ++stats.failed;
+        return true;
+    }
+
+    // An NGP_METHOD_HOLD end as received: a plain ticket ends the hold, one with kFailedEnd fails it.
+    bool finish(const void *owner, uint64_t wire, uint64_t now)
+    {
+        return wire & kFailedEnd ? fail(owner, wire & ~kFailedEnd, now) : end(owner, wire);
+    }
+
     unsigned drop(const void *owner)
     {
         if (owner == fLastEndOwner)
@@ -152,7 +214,11 @@ public:
     Verdict check(uint64_t submittedAt, uint64_t now, uint64_t guard)
     {
         const uint64_t before = submittedAt && submittedAt <= now ? submittedAt : now;
-        bool wait = false, expired = submittedAt && fPoisonTo && submittedAt >= fPoisonFrom && submittedAt < fPoisonTo;
+        const uint64_t abandonAfter = guard > UINT64_MAX / kAbandonGuards ? UINT64_MAX : guard * kAbandonGuards;
+        for (Window &window : fPoison)
+            if (window.to && now > window.to && now - window.to >= abandonAfter)
+                window = {};   // no queued swap is that old
+        bool wait = false, expired = poisoned(submittedAt);
         for (Entry &entry : fEntries) {
             if (!entry.ticket || entry.takenAt > before)
                 continue;   // free, or taken after the swap was submitted (the next frame's): not this swap's
@@ -161,15 +227,15 @@ public:
                 ++stats.expired;
                 if (entry.owner == fLastEndOwner && fLastEndTakenAt > entry.takenAt) {
                     clear(entry, fLastEndTakenAt);   // a later frame of the owner already reached the ring
-                    expired |= !submittedAt || (submittedAt >= fPoisonFrom && submittedAt < fPoisonTo);
+                    expired |= !submittedAt || poisoned(submittedAt);
                     continue;
                 }
             }
-            if (entry.stale && now - entry.takenAt >= kAbandonGuards * guard) {
+            if (entry.stale && now - entry.takenAt >= abandonAfter) {
                 poison(entry.takenAt, now);
                 entry = {};
                 ++stats.abandoned;
-                expired |= !submittedAt || (submittedAt >= fPoisonFrom && submittedAt < fPoisonTo);
+                expired |= !submittedAt || poisoned(submittedAt);
                 continue;
             }
             if (entry.stale)

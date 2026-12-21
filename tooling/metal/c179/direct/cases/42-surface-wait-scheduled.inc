@@ -464,6 +464,64 @@ static void testDisplayHoldSubmission(id<MTLDevice> device, id<MTLCommandQueue> 
     [frame waitUntilCompleted];
 }
 
+
+static void dm118(id<MTLDevice> device, char** argv)
+{
+    auto enableHolds = symbol<decltype(&piano_phase3_host_enable_display_holds)>("piano_phase3_host_enable_display_holds");
+    auto swapFence = symbol<decltype(&piano_phase3_host_swap_fence_at)>("piano_phase3_host_swap_fence_at");
+    auto failAlloc = symbol<decltype(&piano_phase3_host_fail_allocations)>("piano_phase3_host_fail_allocations");
+    enableHolds();
+    auto graphics = library(device, argv[2]);
+    auto pipeline = renderPipeline(device, graphics, MTLPixelFormatBGRA8Unorm, false, false, false);
+    auto vertex = [device newBufferWithBytes:vertices.data() length:sizeof(vertices) options:shared];
+    auto queue = [device newCommandQueue];
+    const PixelSurface surface(64, 64, false);
+    auto target = dm42Fixture::wrapSurface(device, surface.surface, 64, 64);
+    auto scratch = [device newBufferWithLength:64 options:shared];
+    auto event = [device newSharedEvent];
+    unsigned wronglyAuthorized = 0;
+    for (bool prefix : {false, true}) {
+        const auto pause = std::make_shared<dm42Fixture::WorkerPause>();
+        auto holder = dm42Fixture::pauseWorker(device, pause);
+        const auto before = readStats();
+        auto frame = [queue commandBuffer];
+        if (prefix) {
+            auto blit = [frame blitCommandEncoder];
+            [blit fillBuffer:scratch range:NSMakeRange(0, 64) value:0x55];
+            [blit endEncoding];
+            [frame encodeSignalEvent:event value:1];
+        }
+        dm42Fixture::encodeDrawPass(frame, target, pipeline, vertex, 0);
+        auto returned = dispatch_semaphore_create(0);
+        __block BOOL accepted = NO;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            accepted = submitToFIFO(frame);
+            dispatch_semaphore_signal(returned);
+        });
+        const bool early = dispatch_semaphore_wait(returned, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC)) == 0;
+        const auto submittedAt = mach_absolute_time();
+        uint64_t fence = 0;
+        const bool deferred = !swapFence(&fence, 0, submittedAt);
+        const bool errorFreeAtReturn = !frame.error;
+        failAlloc(before.blits + unsigned(prefix));
+        dispatch_semaphore_signal(pause->release);
+        require(early && accepted && deferred && errorFreeAtReturn, "valid frame returned and queued its held swap");
+        withinTwoSeconds(^{
+            [frame waitUntilCompleted];
+            [holder waitUntilCompleted];
+        });
+        failAlloc(UINT32_MAX);
+        const auto after = readStats();
+        require(frame.status == MTLCommandBufferStatusError && after.renders == before.renders &&
+                after.blits == before.blits + unsigned(prefix), "lowering failed after the expected submitted prefix");
+        const bool authorized = swapFence(&fence, 0, submittedAt);
+        std::fprintf(stderr, "failed frame, prefix=%d, authorized=%d, sampled fence=%llu\n",
+                     prefix, authorized, fence);
+        wronglyAuthorized += authorized;
+    }
+    require(wronglyAuthorized == 0, "failed held frames must drop the already queued swaps");
+}
+
 static void dm42(id<MTLDevice> device, char** argv)
 {
     auto graphics = library(device, argv[2]);

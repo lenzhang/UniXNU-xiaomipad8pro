@@ -233,7 +233,7 @@ int main()
                               "client_error=1", "cpu_timeout=3", "disconnected=1", "quarantined=1",
                               "timeouts=3", "late=1", "completions=2", "mean_ms=", "max_ms=", "p50_ms=",
                               "holds_taken=10", "holds_ended=2", "holds_refused=1", "holds_strays=2", "holds_dropped=8",
-                              "holds_expired=0", "holds_out=0", "holds_late=0", "holds_cleared=0", "holds_abandoned=0"})
+                              "holds_expired=0", "holds_out=0", "holds_late=0", "holds_cleared=0", "holds_abandoned=0", "holds_failed=0"})
         CHECK(report.value.find(field) != std::string::npos);
     Stats latency;
     for (uint64_t i = 1; i <= 257; ++i)

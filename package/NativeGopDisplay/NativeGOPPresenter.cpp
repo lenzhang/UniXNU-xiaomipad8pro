@@ -103,8 +103,9 @@ __attribute__((noinline)) int appendHolds(char *out, size_t size)
     unsigned held = 0;
     const gophold::Stats holds = gophold::snapshot(&held);
     return snprintf(out, size, " holds_taken=%llu holds_ended=%llu holds_refused=%llu holds_strays=%llu holds_dropped=%llu "
-        "holds_expired=%llu holds_out=%u holds_late=%llu holds_cleared=%llu holds_abandoned=%llu", holds.taken, holds.ended,
-        holds.refused, holds.strays, holds.dropped, holds.expired, held, holds.late, holds.cleared, holds.abandoned);
+        "holds_expired=%llu holds_out=%u holds_late=%llu holds_cleared=%llu holds_abandoned=%llu holds_failed=%llu", holds.taken,
+        holds.ended, holds.refused, holds.strays, holds.dropped, holds.expired, held, holds.late, holds.cleared, holds.abandoned,
+        holds.failed);
 }
 
 int readStats(struct sysctl_oid *, void *, int, struct sysctl_req *req)
@@ -398,6 +399,8 @@ bool needsRepair(IOMemoryMap *scanout, bool consume)
 
 } // namespace gopgpu
 
+static_assert(gophold::kFailedEnd == NGP_HOLD_FAILED, "the hold table decodes the wire's failed end");
+
 namespace gophold {
 namespace {
 
@@ -474,7 +477,8 @@ void unregisterKick(IOInterruptEventSource *kick)
 }
 
 // NGP_METHOD_HOLD: in ticket 0 takes a hold for task (out its ticket; NoResources when every slot is in use, and the caller waits for
-// the scheduling as before); in a ticket ends task's own hold (out the same ticket; NotFound for anything else).
+// the scheduling as before); in a ticket ends task's own hold, or fails it with gophold::kFailedEnd set (out the same value; NotFound
+// for anything else).
 IOReturn call(task_t task, const void *in, size_t inSize, void *out, size_t outSize)
 {
     if (!holdLock)
@@ -487,7 +491,7 @@ IOReturn call(task_t task, const void *in, size_t inSize, void *out, size_t outS
     IOLockLock(holdLock);
     if (taking)
         hold.ticket = table.take(task, mach_absolute_time());
-    else if (table.end(task, hold.ticket))
+    else if (table.finish(task, hold.ticket, mach_absolute_time()))   // kFailedEnd: the frame failed, its swaps drop
         kickLocked();
     else
         hold.ticket = 0;

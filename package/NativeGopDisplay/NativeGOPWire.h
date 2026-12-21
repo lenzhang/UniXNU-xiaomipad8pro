@@ -15,7 +15,10 @@ enum { NGP_METHOD_MODE=0,NGP_METHOD_PRESENT=1,NGP_METHOD_WAIT_SWAP=2,NGP_METHOD_
 // Display hold (UniXNU-piano 2026-12-14, GopDisplayHold.h): selector 6 takes a hold for the calling task (in ticket 0, out its ticket) or
 // ends the caller's own ticket (in and out that ticket). A swap submitted while a hold taken before it is outstanding is programmed only
 // once the hold ended: WindowServer's frontend commits without waiting for the scheduling. 4 and 5 are PianoA830's BAND and WAIT_SWAP2.
+// An end with NGP_HOLD_FAILED set in the ticket fails the hold instead (its frame never got a covering submission): the swaps it covers
+// are dropped, never programmed. Tickets count up from 1 and never reach the bit; a driver without it treats such an end as a stray.
 enum { NGP_METHOD_HOLD=6 };
+static constexpr uint64_t NGP_HOLD_FAILED = 1ull << 63;
 struct NGPHold {uint64_t ticket;};
 struct NGPWait {uint64_t timeout_ms;};
 struct NGPSwap {uint64_t sequence,address,bytes,stride;uint32_t width,height,format,reserved;};
