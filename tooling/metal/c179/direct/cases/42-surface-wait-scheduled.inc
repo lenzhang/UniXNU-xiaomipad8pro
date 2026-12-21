@@ -465,7 +465,7 @@ static void testDisplayHoldSubmission(id<MTLDevice> device, id<MTLCommandQueue> 
 }
 
 
-static void dm118(id<MTLDevice> device, char** argv)
+static void dm120(id<MTLDevice> device, char** argv)
 {
     auto enableHolds = symbol<decltype(&piano_phase3_host_enable_display_holds)>("piano_phase3_host_enable_display_holds");
     auto swapFence = symbol<decltype(&piano_phase3_host_swap_fence_at)>("piano_phase3_host_swap_fence_at");
