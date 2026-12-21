@@ -5,6 +5,7 @@
 #include "DpuOverlayPlan.h"
 #include "../PianoDp/DpLinkTrain.h"
 #include "../PianoDp/DpObserve.h"
+#include "../PianoDp/DpExternalModes.h"
 
 namespace pianodpu::dp {
 
@@ -97,7 +98,41 @@ struct Frame {
 
 pianodpd::Result plan(const Connection &, const Occupancy &, const Budget &, Plan &);
 // The exact predicate of makeTiming that refuses c (nullptr when admitted); observation only.
-const char *timingRefusal(const Connection &c);
+// Header-inline on purpose: PianoDp (a separate kext) calls it for its D5 refusal notes, and a kext in the KC may import only from
+// the kernel and the libraries, never from another of our kexts (check-kext-imports). Each kext compiles its own copy.
+inline bool timingAxisValid(const pianodp::DpExternalAxis &a)
+{
+  return a.active && a.syncWidth && a.total == uint32_t(a.active) + a.syncWidth + a.backPorch + a.frontPorch;
+}
+
+inline const char *timingRefusal(const Connection &c)
+{
+  const auto &t = c.mode;
+  const auto &h = t.horizontal;
+  const auto &v = t.vertical;
+  const uint32_t framePixels = uint32_t(h.total) * v.total;
+  const unsigned vblank = unsigned(v.syncWidth) + v.backPorch + v.frontPorch;
+  // SM8750 DP0 uses wide bus for RGB8. Horizontal intervals in the shifted
+  // raster must be exactly representable in two-pixel ticks.
+  if (!timingAxisValid(h)) return "!validAxis(h)";
+  if (!timingAxisValid(v)) return "!validAxis(v)";
+  if (h.active > 3840) return "h.active > 3840";
+  if (v.active > 2160) return "v.active > 2160";
+  if ((h.active | h.total | h.syncWidth) & 1u) return "odd h (h.active | h.total | h.syncWidth) & 1u";
+  if (vblank < 24) return "vblank < 24";
+  if (t.pixelHz % 1000) return "t.pixelHz % 1000";
+  if (t.pixelHz > pianodp::kDpExternalMaxPixelKhz * 1000) return "t.pixelHz > kDpExternalMaxPixelKhz * 1000";
+  if (t.pixelHz < uint64_t(framePixels) * 30) return "t.pixelHz < framePixels * 30";
+  if (t.pixelHz > uint64_t(framePixels) * 60) return "t.pixelHz > framePixels * 60";
+  if (t.refresh16_16 != ((uint64_t(t.pixelHz) << 16) + framePixels / 2) / framePixels) return "t.refresh16_16 mismatch";
+  if (c.link.rateKhz > pianodp::kPianoDpMaxRateKhz) return "c.link.rateKhz > kPianoDpMaxRateKhz";
+  const pianodp::DpTiming wire{t.pixelHz / 1000u,
+    h.active, uint16_t(h.total - h.active), h.frontPorch, h.syncWidth,
+    v.active, uint16_t(vblank), v.frontPorch, v.syncWidth, h.positiveSync, v.positiveSync};
+  pianodp::DpMsaTu stream;
+  if (!pianodp::computeDpMsaTu(wire, c.link, stream)) return "!computeDpMsaTu(wire, c.link)";
+  return nullptr;
+}
 
 // Synchronous worker callbacks. The owner holds the backend and serializes all
 // transactions for this engine. The provider keeps MMIO accessible until release

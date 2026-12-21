@@ -39,43 +39,9 @@ uint32_t mdpOpp(uint32_t minHz)
   return 0;
 }
 
-bool validAxis(const pianodp::DpExternalAxis &a)
-{
-  return a.active && a.syncWidth && a.total == uint32_t(a.active) + a.syncWidth + a.backPorch + a.frontPorch;
-}
-
-const char *makeTimingRefusal(const Connection &c)
-{
-  const auto &t = c.mode;
-  const auto &h = t.horizontal;
-  const auto &v = t.vertical;
-  const uint32_t framePixels = uint32_t(h.total) * v.total;
-  const unsigned vblank = unsigned(v.syncWidth) + v.backPorch + v.frontPorch;
-  // SM8750 DP0 uses wide bus for RGB8. Horizontal intervals in the shifted
-  // raster must be exactly representable in two-pixel ticks.
-  if (!validAxis(h)) return "!validAxis(h)";
-  if (!validAxis(v)) return "!validAxis(v)";
-  if (h.active > 3840) return "h.active > 3840";
-  if (v.active > 2160) return "v.active > 2160";
-  if ((h.active | h.total | h.syncWidth) & 1u) return "odd h (h.active | h.total | h.syncWidth) & 1u";
-  if (vblank < 24) return "vblank < 24";
-  if (t.pixelHz % 1000) return "t.pixelHz % 1000";
-  if (t.pixelHz > pianodp::kDpExternalMaxPixelKhz * 1000) return "t.pixelHz > kDpExternalMaxPixelKhz * 1000";
-  if (t.pixelHz < uint64_t(framePixels) * 30) return "t.pixelHz < framePixels * 30";
-  if (t.pixelHz > uint64_t(framePixels) * 60) return "t.pixelHz > framePixels * 60";
-  if (t.refresh16_16 != ((uint64_t(t.pixelHz) << 16) + framePixels / 2) / framePixels) return "t.refresh16_16 mismatch";
-  if (c.link.rateKhz > pianodp::kPianoDpMaxRateKhz) return "c.link.rateKhz > kPianoDpMaxRateKhz";
-  const pianodp::DpTiming wire{t.pixelHz / 1000u,
-    h.active, uint16_t(h.total - h.active), h.frontPorch, h.syncWidth,
-    v.active, uint16_t(vblank), v.frontPorch, v.syncWidth, h.positiveSync, v.positiveSync};
-  pianodp::DpMsaTu stream;
-  if (!pianodp::computeDpMsaTu(wire, c.link, stream)) return "!computeDpMsaTu(wire, c.link)";
-  return nullptr;
-}
-
 bool makeTiming(const Connection &c, Plan &p)
 {
-  if (makeTimingRefusal(c)) return false;
+  if (timingRefusal(c)) return false;
   const auto &t = c.mode;
   const auto &h = t.horizontal;
   const auto &v = t.vertical;
@@ -170,8 +136,6 @@ uint32_t fetchMask(const Pipeline &path)
 }
 
 }  // namespace
-
-const char *timingRefusal(const Connection &c) { return makeTimingRefusal(c); }
 
 Result plan(const Connection &c, const Occupancy &busy, const Budget &budget, Plan &out)
 {
