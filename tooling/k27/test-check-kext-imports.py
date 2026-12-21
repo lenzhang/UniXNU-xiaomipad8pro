@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Host tests for check-kext-imports.py with synthetic 64-bit Mach-O files."""
+"""Host tests for check-kext-imports.py: synthetic 64-bit Mach-O files and the collection fixture objects."""
 import json
+import shutil
 import struct
 import subprocess
 import sys
@@ -10,6 +11,7 @@ import unittest
 from pathlib import Path
 
 TOOL = Path(__file__).with_name('check-kext-imports.py')
+FIXTURES = Path(__file__).with_name('kext-imports-fixtures')
 MH_MAGIC_64, CPU_TYPE_ARM64 = 0xfeedfacf, 0x0100000c
 MH_OBJECT, MH_EXECUTE, MH_FILESET = 1, 2, 12
 LC_SYMTAB, LC_FILESET_ENTRY = 2, 0x80000035
@@ -109,6 +111,63 @@ class TestKextImports(unittest.TestCase):
                 self.assertEqual(plain.stdout.encode(), fileset.stdout.encode())
                 self.assertEqual(plain.stderr.encode(), fileset.stderr.encode())
                 self.assertEqual(plain.returncode, fileset.returncode)
+
+    def compile_fixture(self, root, source):
+        clangxx = shutil.which('clang++') or shutil.which('c++')
+        if not clangxx:
+            self.skipTest('no clang++ to build the fixture objects')
+        output = root / (Path(source).stem + '.o')
+        built = subprocess.run([clangxx, '-arch', 'arm64e', '-O0', '-c', str(FIXTURES / source),
+                                '-o', str(output)], capture_output=True, text=True, check=False)
+        self.assertEqual(built.returncode, 0, built.stderr)
+        return output
+
+    def check_manifest(self, entries):
+        manifest = Path(self.fixture_root.name) / 'manifest.json'
+        manifest.write_text(json.dumps(entries))
+        return subprocess.run([sys.executable, str(TOOL), '--manifest', str(manifest)],
+                              capture_output=True, text=True, check=False)
+
+    def test_cross_kext_call_fails(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.fixture_root = temporary
+        root = Path(temporary.name)
+        a = self.compile_fixture(root, 'fail_consumer.cpp')
+        b = self.compile_fixture(root, 'fail_provider.cpp')
+        result = self.check_manifest([{'name': 'FakeA', 'objects': [str(a)]},
+                                      {'name': 'FakeB', 'objects': [str(b)]}])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('unresolved cross-kext imports', result.stdout)
+        self.assertIn('FakeA: provider() (__Z8providerv)', result.stdout)
+        self.assertIn('imported by: fail_consumer.o', result.stdout)
+        self.assertIn('defined in: FakeB (fail_provider.o)', result.stdout)
+        self.assertEqual(result.stderr, '')
+
+    def test_inline_shared_header_passes(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.fixture_root = temporary
+        root = Path(temporary.name)
+        a = self.compile_fixture(root, 'inline_consumer.cpp')
+        b = self.compile_fixture(root, 'inline_peer.cpp')
+        result = self.check_manifest([{'name': 'FakeA', 'objects': [str(a)]},
+                                      {'name': 'FakeB', 'objects': [str(b)]}])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('0 unresolved cross-kext imports', result.stdout)
+        self.assertEqual(result.stderr, '')
+
+    def test_declared_library_allows_cross_kext_call(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.fixture_root = temporary
+        root = Path(temporary.name)
+        a = self.compile_fixture(root, 'fail_consumer.cpp')
+        b = self.compile_fixture(root, 'fail_provider.cpp')
+        result = self.check_manifest([{'name': 'FakeA', 'objects': [str(a)], 'libraries': ['FakeB']},
+                                      {'name': 'FakeB', 'objects': [str(b)]}])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('0 unresolved cross-kext imports', result.stdout)
 
 
 if __name__ == '__main__':
