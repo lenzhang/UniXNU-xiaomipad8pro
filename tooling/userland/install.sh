@@ -16,21 +16,23 @@
 #     its pages). Owner and mode are set as the manifest says, also on an unchanged file.
 #   - A job that is on (default_on in configs/userland.toml) is loaded (launchctl bootstrap) when it is not; when the owner turned
 #     it off (launchctl disable), launchd refuses the bootstrap and it stays off. A job that is off has Disabled in its plist (written
-#     by stage.py) and is never loaded here; `launchctl enable system/<label>` (an agent: gui/<uid>/<label>) turns it on for good.
+#     by stage.py); `launchctl enable system/<label>` (an agent: gui/<uid>/<label>) turns it on for good, here as at boot.
 #   - A loaded job whose files changed is restarted (kickstart -k; bootout, wait for exit, and bootstrap when its plist changed).
-#   - Agents go to the console user's session. PianoSupport also updates every running Aqua session and the login window.
-#     If a domain is absent, launchd starts the installed version when that session opens.
+#   - Agents go to the console user's session. If it is absent, launchd starts the installed version when that session opens.
+#   - Piano's own startup jobs (docs/startup-jobs.md) are files in the App-cryptex view that launchd reads at boot. This script never
+#     loads, stops or disables one: a change of them takes effect at the next boot, and a changed program restarts only its own task.
 #   - A missing directory is made one level at a time, every level 0755 root:wheel (install -d -m 755 a/b/c sets c only; a and b took the
 #     caller's umask: the layer apply runs with 077, which left v13.1y7's PianoMicNS.driver/ at 0700 and the HAL plug-in unreadable for
 #     coreaudiod's driver service). Every directory of a plugin bundle (/Library/GPUBundles/<x>.bundle/..., /Library/Audio/Plug-Ins/HAL/
-#     <x>.driver/..., /Library/PreferencePanes/<x>.prefPane/..., /Applications/PianoTabletSettings.app/...: from the bundle root down to the
-#     file) is made 0755 root:wheel when it is not, also on an unchanged file;
-#     --check reports such a directory.
+#     <x>.driver/..., /Library/PreferencePanes/<x>.prefPane/..., /Applications/PianoTabletSettings.app/...,
+#     /Library/Input Methods/PianoTouchKeyboard.app/...: from the bundle root down to the file) is made 0755
+#     root:wheel when it is not, also on an unchanged file; --check reports such a directory.
 #   - A receipt-tracked file dropped from the manifest is retired if unchanged.
 #     A still-staged .bundle keeps its staged layout. Saved originals from partial retirement are restored when that bundle drops out.
 #     A changed file within a signed bundle blocks retirement and leaves the prior receipt in place.
 #   - Extra entries in a staged signed .bundle are moved to a private sibling quarantine before sealing the receipt.
-#   - kind link (LT-B3, gpu/cryptex2): DEST is a symbolic link; the staged file holds its absolute target (no newline) and the
+#   - kind link (LT-B3, gpu/cryptex2): DEST is a symbolic link; the staged file holds its absolute target (no newline; relative only
+#     for a framework's own link in RecognizeMe.app, bundle_link) and the
 #     sha256 column is that target's. It is made as DEST.piano-link and renamed over DEST (mv -fh: a regular file there, ours or a
 #     kept one, is replaced; a running program keeps its mapping). Set the link's owner and mode 0755 without following it.
 #     --check verifies that metadata and compares the target string; a file row whose DEST is a symlink replaces the link.
@@ -77,21 +79,21 @@ FIRST_LOGIN=/usr/local/libexec/piano-first-login
 MONITOR_BUNDLE_ID=com.unixnu.piano-monitor
 USER_APP_RECEIPT=$STATE/retired-user-apps.tsv
 BOOT_QUIET_KEEP=0
-BOOT_QUIET_LABEL=com.unixnu.piano-boot-quiet
 BOOT_QUIET=/usr/local/libexec/piano-boot-quiet.sh
-BOOT_QUIET_DAEMON=/Library/LaunchDaemons/$BOOT_QUIET_LABEL.plist
 SWAP_VM=/usr/local/libexec/piano-swap-vm
-SWAP_VM_LABEL=com.unixnu.piano-swap-vm
-SWAP_VM_DAEMON=/Library/LaunchDaemons/$SWAP_VM_LABEL.plist
-STARTUP_LIST=/usr/local/libexec/piano-startup-retired.tsv
-STARTUP_BIN=/usr/local/libexec/PianoSupport
-STARTUP_BACKUP=$STATE/startup-legacy
-STARTUP_RESTART=$STATE/startup-restart
-STARTUP_TRANSITION=$R/Library/Preferences/com.unixnu.piano.startup-transition
+SETUP_PAGES=/usr/local/libexec/piano-setup-pages
+SETUP_PAGES_KEEP=0
+# The startup layout (docs/startup-jobs.md). VIEW is stage.py's GPU_APP_LIBRARY, VIEW_POINT the place kernel 0074 shows it at.
+VIEW=/private/var/ngpu/app-library
+VIEW_POINT=/System/Volumes/Preboot/Cryptexes/App/System/Library
+VIEW_ALIAS=/System/Cryptexes/App/System/Library
+STARTUP_BIN=/usr/local/libexec/PianoHelper
+STARTUP_SYSTEM=com.unixnu.piano-system
+STARTUP_SESSION=com.unixnu.piano-session
+STARTUP_PREVIOUS=$STATE/startup-previous
+STARTUP_REBOOT=$STATE/startup-reboot-pending
 STARTUP_CHOICES=$R/Library/Preferences/com.unixnu.piano.startup-migrated
-STARTUP_SYSTEM=com.unixnu.piano-system-support
-STARTUP_AQUA=com.unixnu.piano-session-support
-STARTUP_LOGINWINDOW=com.unixnu.piano-loginwindow-support
+STARTUP_OFF=$R/Library/Preferences/com.unixnu.piano.startup-disabled
 MONITOR_APP=/Applications/PianoMonitor.app
 
 # piano-swap-vm's step in the installer's root. A host test (NOCHOWN 1: a scratch root, a user who is not root) also
@@ -126,11 +128,6 @@ boot_quiet_revert() {
     say 'boot quiet: could not record retirement; policy and files kept'
     return 1
   fi
-  # Stop the waiter before reverting its policy, including a pre-login apply.
-  if ! quiet_unload=$(bootout_if_loaded "system/$BOOT_QUIET_LABEL" 2>&1); then
-    say "boot quiet: could not unload the job; policy and files kept: $quiet_unload"
-    return 1
-  fi
   if [ ! -f "$quiet_state/receipt.tsv" ] && [ ! -f "$quiet_state/powernap.orig" ] &&
      [ ! -f "$quiet_state/policy.lock" ]; then return 0; fi
   if ! safe_parents "$BOOT_QUIET" || ! placed file "$R$BOOT_QUIET" "$1"; then
@@ -145,6 +142,27 @@ say() {
   logger -t piano-userland "$*" 2> /dev/null || true
   LOG="$LOG$*
 "
+}
+
+# Nothing is deleted recursively here, and an old name of ours is not taken for a file: an earlier round may have left a folder
+# under it (startup-choices.before on pad2, 2026-12-26). What is stale goes, by rename, into one dated folder that the log names.
+ASIDE=$STATE/aside-$(date +%Y%m%d-%H%M%S)-$$
+aside() {   # aside PATH...: files, links and folders alike
+  local stale to n
+  for stale; do
+    [ -e "$stale" ] || [ -L "$stale" ] || continue
+    to=$ASIDE/${stale##*/} n=1
+    while [ -e "$to" ] || [ -L "$to" ]; do n=$((n + 1)); to=$ASIDE/${stale##*/}.$n; done
+    mkdir -p "$ASIDE" && mv "$stale" "$to" || { say "${stale#"$R"}: could not be moved aside"; return 1; }
+    say "${stale#"$R"}: stale, moved aside to ${to#"$R"}"
+  done
+}
+
+drop() {   # drop PATH...: a file or link goes, a folder in its place is moved aside
+  local item
+  for item; do
+    if [ -d "$item" ] && [ ! -L "$item" ]; then aside "$item" || return 1; else rm -f "$item" || return 1; fi
+  done
 }
 
 write_last_log() {
@@ -180,6 +198,7 @@ valid_rows() {
   awk -F '\t' '
     function path(s) {
       sub(/^(files\/[a-z0-9-]+(\/pad-install)?)?\/Library\/Application Support\/MetalDrivers\/NativeAdrenoMetal\.bundle\//, "/NativeAdrenoMetal.bundle/", s)
+      sub(/^(files\/pad-install)?\/Library\/Input Methods\/PianoTouchKeyboard\.app\//, "/PianoTouchKeyboard.app/", s)
       return s ~ /^[A-Za-z0-9._+@\/-]+$/ && s !~ /(^|\/)\.{1,2}(\/|$)|\/\/|\/$/
     }
     /^#/ || /^$/ { next }
@@ -188,7 +207,7 @@ valid_rows() {
       length($7) != 64 || $7 ~ /[^0-9a-f]/ || !path($8) || (index($8, "files/" $1 "/") != 1 &&
         !(($2 == "agent" || $2 == "daemon") && $8 == "files/pad-install" $9 &&
           $9 == "/Library/" ($2 == "agent" ? "LaunchAgents/" : "LaunchDaemons/") $10 ".plist")) ||
-      !path($9) || $9 !~ /^\/(usr\/local\/|Library\/|Applications\/|private\/var\/(piano\/(bluetooth-path1|npu-dsp|direct-pure)|ngpu\/(addons|app-library))\/)/ ||
+      !path($9) || $9 !~ /^\/(usr\/local\/|Library\/|Applications\/|private\/etc\/bluetool\/|private\/var\/(piano\/(bluetooth-path1|npu-dsp|direct-pure)|ngpu\/(addons|app-library))\/)/ ||
       $10 !~ /^[A-Za-z0-9._+-]+$/ || seen[tolower($9)]++ { bad = 1 }
     END { exit bad }' "$1"
 }
@@ -204,45 +223,25 @@ has() {
   stat -f '%Su:%Sg 0%Lp' "$1" 2> /dev/null
 }
 
-loginwindow_domain() {
-  local print_rc=0
-  LC_ALL=C launchctl print gui/0 >/dev/null 2>&1 || print_rc=$?
-  # Some launchd versions refuse to print the LoginWindow domain even when
-  # bootstrap can reach it. Try it when the console is still owned by root.
-  case "$print_rc" in
-    0) echo gui/0 ;;
-    125) if [ "$(stat -f %u "$R/dev/console" 2>/dev/null)" = 0 ]; then echo gui/0; fi ;;
-  esac
-  return 0
+# console_uid: the owner of /dev/console (0 when it cannot be read). Below 501 nobody is logged in: root (0) or a system account such
+# as _windowserver (88), which owns the console at a login window whose compositor is not up (pad1 2026-12-23: gui/88 refused the
+# bootstrap with 125 "Domain does not support specified action"). Such a uid never has an Aqua domain of its own.
+console_uid() {
+  cu=$(stat -f %u "$R/dev/console" 2> /dev/null) || cu=0
+  case "$cu" in ''|*[!0-9]*) cu=0 ;; esac
+  echo "$cu"
 }
 
-domain_of() {   # domain_of KIND: system, gui/<uid> of the console user, or nothing (an agent with nobody logged in)
+domain_of() {   # domain_of KIND: system, gui/<uid> of the console user (uid 501 and up), or nothing (an agent with nobody logged in)
   if [ "$1" = daemon ]; then echo system; return; fi
-  case "${2:-}" in
-    com.unixnu.piano-osk-watch-loginwindow|com.unixnu.piano-rotated-loginwindow|"$STARTUP_LOGINWINDOW")
-      loginwindow_domain
-      return ;;
-  esac
-  u=$(stat -f %u "$R/dev/console" 2> /dev/null || echo 0)
-  if [ "$u" != 0 ]; then echo "gui/$u"
-  elif [ "${2:-}" = com.unixnu.piano-osk-watch ]; then
-    loginwindow_domain   # already at LoginWindow during first install
-  fi
+  u=$(console_uid)
+  if [ "$u" -ge 501 ]; then echo "gui/$u"; fi
 }
 
 loaded() { launchctl print "$1/$2" > /dev/null 2>&1; }
 
 local_login_accounts() {
   [ -n "$R" ] || dscl . -list /Users UniqueID
-}
-
-# Include the login window, the default account, the console user, and other local accounts.
-retirement_gui_domains() {
-  {
-    printf '%s\n' gui/0 gui/501
-    domain_of agent "$1"
-    printf '%s\n' "$2" | awk '$NF ~ /^[0-9]+$/ && $NF >= 501 && $NF < 60000 {printf "gui/%d\n", $NF}'
-  } | awk 'NF && !seen[$0]++'
 }
 
 startup_gui_candidates() {
@@ -254,7 +253,7 @@ startup_gui_candidates() {
   if [ -z "$R" ]; then processes=$(/bin/ps -axo uid=) || return 1; fi
   {
     printf '%s\n' gui/0 gui/501
-    domain_of agent "$STARTUP_AQUA"
+    domain_of agent
     printf '%s\n' "$accounts" "$processes" | awk '$NF ~ /^[0-9]+$/ && $NF >= 501 {print "gui/" $NF}'
   } | awk 'NF && !seen[$0]++'
 }
@@ -281,19 +280,15 @@ launchctl_print_absent() {
   esac
 }
 
-# bootout_if_loaded SERVICE [PLIST]: the optional path identifies a loose Aqua job.
+# bootout_if_loaded SERVICE
 bootout_if_loaded() {
-  local out rc bootout_path bootout_error bootout_wait
+  local out rc bootout_error bootout_wait
   rc=0
   out=$(LC_ALL=C launchctl print "$1" 2>&1) || rc=$?
   if [ "$rc" -ne 0 ]; then
     launchctl_print_absent "$rc" "$out" && return 0
     printf '%s\n' "$out" >&2
     return 1
-  fi
-  if [ "$#" -eq 2 ]; then
-    bootout_path=$(printf '%s\n' "$out" | awk '$1 == "path" && $2 == "=" {print $3; exit}')
-    [ "$bootout_path" = "$2" ] || return 0
   fi
   # A one-shot job may exit between print and bootout. Verify the final state
   # even when bootout reports ESRCH or returns successfully.
@@ -321,20 +316,6 @@ wait_for_bootout() {
     fi
     sleep 1
     elapsed=$((elapsed + 1))
-  done
-}
-
-# Check every candidate domain before retiring a receipt-tracked agent.
-bootout_receipt_agent() {
-  local accounts domains gui detail
-  accounts=$(local_login_accounts) ||
-    { say "$1: could not enumerate local login accounts"; return 1; }
-  domains=$(retirement_gui_domains "$2" "$accounts")
-  for gui in $domains; do
-    if ! detail=$(bootout_if_loaded "$gui/$2" 2>&1); then
-      say "$1: rollback bootout in $gui failed: $detail"
-      return 1
-    fi
   done
 }
 
@@ -392,6 +373,8 @@ keep() {
 }
 
 disabled() { launchctl print-disabled "$1" 2> /dev/null | grep -Eq "\"$2\" => (disabled|true)"; }
+# enabled DOMAIN LABEL: the owner turned it on (launchctl enable), which launchd puts before the plist's Disabled
+enabled() { launchctl print-disabled "$1" 2> /dev/null | grep -Eq "\"$2\" => (enabled|false)"; }
 
 # mkdirs DIR: DIR and every missing parent, one level at a time, each 0755 (root:wheel)
 mkdirs() {
@@ -402,13 +385,20 @@ mkdirs() {
 
 # bundle_dirs DEST: the directories of DEST's plugin bundle, from DEST's parent up to the bundle root (none outside a bundle)
 bundle_dirs() {
-  case "$1" in /Library/GPUBundles/*.bundle/*|/Library/Audio/Plug-Ins/HAL/*.driver/*|/Library/PreferencePanes/*.prefPane/*|/Applications/PianoTabletSettings.app/*|/Applications/PianoMonitor.app/*) ;; *) return 0 ;; esac
+  case "$1" in /Library/GPUBundles/*.bundle/*|/Library/Audio/Plug-Ins/HAL/*.driver/*|/Library/PreferencePanes/*.prefPane/*|/Applications/PianoTabletSettings.app/*|/Applications/PianoMonitor.app/*|/Applications/RecognizeMe.app/*|"/Library/Input Methods/PianoTouchKeyboard.app"/*) ;; *) return 0 ;; esac
   bd=$(dirname "$1")
   while [ "$bd" != / ]; do
     echo "$bd"
-    case "${bd##*/}" in *.bundle|*.driver|*.prefPane|PianoTabletSettings.app|PianoMonitor.app) return 0 ;; esac
+    case "${bd##*/}" in *.bundle|*.driver|*.prefPane|PianoTabletSettings.app|PianoMonitor.app|RecognizeMe.app|PianoTouchKeyboard.app) return 0 ;; esac
     bd=$(dirname "$bd")
   done
+}
+
+# bundle_link DEST TARGET: a framework's own relative link inside the RecognizeMe add-on (Versions/Current -> B). Without '..' and
+# without a leading '/' it cannot leave the framework; every other link target is absolute.
+bundle_link() {
+  case "$1" in /Applications/RecognizeMe.app/Contents/Frameworks/*.framework/*) ;; *) return 1 ;; esac
+  case "/$2/" in *//*|*/./*|*/../*|/-*|*[!A-Za-z0-9._+/-]*) return 1 ;; esac
 }
 
 # bundle_fix DEST: every directory of DEST's plugin bundle 0755 root:wheel (repaired and logged; --check: reported). 1 when one is not.
@@ -441,7 +431,7 @@ staged_signed_bundles() {
       while (sub(/\/[^\/]+$/, "", parent) && !seen[parent]) {}
       if (!seen[parent]) print roots[i]
     }
-  }' "$S/manifest.tsv"
+  }' "$MANIFEST"
 }
 
 verify_bundle_seal() {
@@ -527,7 +517,7 @@ quarantine_bundle_extras() {
       path=substr($9, length(prefix)+1)
       print path
       while (sub(/\/[^\/]+$/, "", path)) print path "/"
-    }' "$S/manifest.tsv" "$@") || return 1
+    }' "$MANIFEST" "$@") || return 1
     layout=$NL$layout$NL
     quarantine=
     walk_bundle_extras "$R$bundle" || return 1
@@ -540,7 +530,7 @@ check_bundle_retirements() {
   [ -f "$STATE/receipt.tsv" ] || return 0
   retirements=$(awk -F '\t' 'FILENAME == ARGV[1] { keep[tolower($9)]=1; next }
     !/^#/ && tolower($9) ~ /\.bundle\// && !keep[tolower($9)] { print $2 "\t" $7 "\t" $9 }' \
-    "$S/manifest.tsv" "$STATE/receipt.tsv") ||
+    "$MANIFEST" "$STATE/receipt.tsv") ||
     { say 'could not check signed-bundle retirements; prior receipt kept'; FAILED=1; return 1; }
   while IFS=$TAB read -r kind want dest; do
     [ -n "$dest" ] || continue
@@ -564,15 +554,18 @@ if [ "$MODE" != --check ]; then
   fi
   /usr/bin/lockf -s -t 0 9 || { say 'installer state is unavailable or another install is active'; exit 1; }
 fi
-[ -f "$S/manifest.tsv" ] || { say "no manifest at $S/manifest.tsv"; exit 1; }
-valid_rows "$S/manifest.tsv" || { say 'manifest has malformed or duplicate rows'; exit 1; }
+# Pack installs publish a merged file list under the same lock. The OS stage and its SHA256SUMS keep their identity.
+MANIFEST=$S/manifest.tsv
+if [ -f "$S/manifest.packs.tsv" ]; then MANIFEST=$S/manifest.packs.tsv; fi
+[ -f "$MANIFEST" ] || { say "no manifest at $MANIFEST"; exit 1; }
+valid_rows "$MANIFEST" || { say 'manifest has malformed or duplicate rows'; exit 1; }
 SIGNED_BUNDLES=$(staged_signed_bundles) || exit 1
 # Use the outermost .bundle and preserve the manifest's path spelling.
 STAGED_BUNDLES=$(LC_ALL=C awk -F '\t' '!/^#/ && match($9, /\.[bB][uU][nN][dD][lL][eE]\//) {
   root=substr($9, 1, RSTART+RLENGTH-2)
   if (!seen[root]++) print root
 }' \
-  "$S/manifest.tsv") || exit 1
+  "$MANIFEST") || exit 1
 
 in_staged_bundle() {
   local bundle
@@ -585,197 +578,86 @@ EOF
   return 1
 }
 
-# A persistent policy and its rollback require both files from one coherent unit.
+# policy_unit_on UNIT HELPER [JOB KIND]: 1 or 0, the switch of a unit whose helper changes persistent state; nothing without the unit.
+# It must be complete: the helper, and the job row when the unit has one (an earlier kit's passd policy; the others are tasks).
 policy_unit_on() {
-  awk -F '\t' -v unit="$1" -v helper="$2" -v job="$3" -v kind="$4" -v consolidated="$5" '
-  # An excluded passd service still has its inactive resource in the app seal.
-  unit == "piano-passd-policy" && $1 == "piano-monitor-app" && $9 == job && $2 == "file" && $3 == 0 && $10 == "-" {next}
-  $1 == unit || $9 == helper || $9 == job {
+  awk -F '\t' -v unit="$1" -v helper="$2" -v job="${3:-}" -v kind="${4:-}" '
+  $1 == unit || $9 == helper || (job != "" && $9 == job) {
     if (NF != 10 || $1 != unit || $3 !~ /^[01]$/ || $5 != "root" || $6 != "wheel")
       bad = 1
     if ($9 == helper && $2 == "file" && $4 == "0755" && $10 == "-") {
       helpers++; on = $3
-    } else if ($9 == job && $2 == kind && $4 == "0644" && ((kind == "file" && $10 == "-") || (kind != "file" && $10 == "com.unixnu." unit))) {
+    } else if (job != "" && $9 == job && $2 == kind && $4 == "0644" && ((kind == "file" && $10 == "-") || (kind != "file" && $10 == "com.unixnu." unit))) {
       jobs++; job_on = $3
     } else bad = 1
   }
   END {
-    if (bad || ((helpers || jobs) && (helpers != 1 ||
-        (consolidated ? jobs != 0 : (jobs != 1 || on != job_on))))) exit 1
+    if (bad || ((helpers || jobs) && (helpers != 1 || jobs != (job != "") || (job != "" && on != job_on)))) exit 1
     if (helpers) print on
-  }' "$S/manifest.tsv"
+  }' "$MANIFEST"
 }
+# A stage of the PianoHelper layout has the system service's plist.
+startup_new=$(awk -F '\t' -v p="$VIEW/LaunchDaemons/$STARTUP_SYSTEM.plist" '$9 == p {print 1}' "$MANIFEST")
 passd_kind="file"
-if awk -F '\t' '$9 == "/Library/LaunchAgents/com.unixnu.piano-passd-policy.plist" {found=1} END {exit !found}' "$S/manifest.tsv"; then
+if [ -n "$startup_new" ]; then PASSD_AGENT=   # a task of PianoHelper
+elif awk -F '\t' '$9 == "/Library/LaunchAgents/com.unixnu.piano-passd-policy.plist" {found=1} END {exit !found}' "$MANIFEST"; then
   PASSD_AGENT=/Library/LaunchAgents/com.unixnu.piano-passd-policy.plist
   passd_kind=agent
 fi
-startup_row=$(awk -F '\t' -v dest="$STARTUP_LIST" '$9 == dest {print $7, $8}' "$S/manifest.tsv")
-startup_paths=
-if [ -n "$startup_row" ]; then
-  startup_sha=${startup_row%% *}
-  startup_source=$S/${startup_row#* }
-  placed file "$startup_source" "$startup_sha" || { say 'startup retirement list failed read-back'; exit 1; }
-  startup_paths=$(awk -F '\t' -v bundle="$LOGIN_JOB_DIR" '
-    $1 == "system" {print $1, $2, "/Library/LaunchDaemons/" $2 ".plist"}
-    $1 == "loginwindow" || $1 == "aqua" {print $1, $2, "/Library/LaunchAgents/" $2 ".plist"}
-    $1 == "aqua" {print $1, $2, bundle "/" $2 ".plist"}
-  ' "$startup_source") || exit 1
-fi
-startup_system=$(awk -F '\t' -v label="$STARTUP_SYSTEM" '$2 == "daemon" && $10 == label {print 1}' "$S/manifest.tsv")
-passd_on=$(policy_unit_on piano-passd-policy "$PASSD" "$PASSD_AGENT" "$passd_kind" 0) ||
+passd_on=$(policy_unit_on piano-passd-policy "$PASSD" "$PASSD_AGENT" "$passd_kind") ||
   { say 'passd policy: incomplete or invalid unit; hook refused'; exit 1; }
-boot_quiet_on=$(policy_unit_on piano-boot-quiet "$BOOT_QUIET" "$BOOT_QUIET_DAEMON" daemon "${startup_system:-0}") ||
+boot_quiet_on=$(policy_unit_on piano-boot-quiet "$BOOT_QUIET") ||
   { say 'boot quiet: incomplete or invalid unit; hook refused'; exit 1; }
-swap_vm_on=$(policy_unit_on piano-swap-vm "$SWAP_VM" "$SWAP_VM_DAEMON" daemon "${startup_system:-0}") ||
+swap_vm_on=$(policy_unit_on piano-swap-vm "$SWAP_VM") ||
   { say 'swap vm: incomplete or invalid unit; hook refused'; exit 1; }
 
-startup_stop() {
-  local scope="$1" name="$2" domains="${3:-}" domain detail
-  if [ "$scope" = system ]; then
-    domains=system
-  elif [ -z "$domains" ]; then
-    domains=$(startup_gui_candidates) || return 1
-  fi
-  for domain in $domains; do
-    if ! detail=$(bootout_if_loaded "$domain/$name" 2>&1); then
-      say "$name: bootout in $domain failed: $detail"
-      return 1
-    fi
+# Piano's startup layout (docs/startup-jobs.md): one system service, one session helper and the USB recovery shell, whose plists are
+# in the App-cryptex view. An upgrade puts them there and moves the earlier definitions out of /Library; a rollback (the release's
+# rollback runs this installer with the preceding stage) puts those back first. No job is loaded, stopped or disabled here: what
+# runs now runs until the reboot. PianoHelper leaves a task alone while an earlier definition of it is on disk, so a boot after a
+# cut at any step finds one owner per task.
+startup_job() {   # startup_job DEST: a launchd definition of ours, in the view or where an earlier layout had it
+  case "$1" in
+    "$LOGIN_JOB_DIR"/com.unixnu.piano-*.plist) return 0 ;;
+    "$VIEW"/LaunchDaemons/*.plist|"$VIEW"/LaunchAgents/*.plist) return 0 ;;
+    /Library/LaunchDaemons/com.unixnu.piano-*.plist|/Library/LaunchAgents/com.unixnu.piano-*.plist) return 0 ;;
+    /Library/LaunchDaemons/com.unixnu.pianousb-shell.plist|/Library/LaunchDaemons/org.droidvm.run.0.plist) return 0 ;;
+  esac
+  return 1
+}
+
+startup_on_disk() {   # the earlier definitions: sealed in Piano Monitor, in /Library, and the one-job-per-task layout's in the view
+  local file
+  for file in "$R$LOGIN_JOB_DIR"/*.plist "$R"/Library/LaunchDaemons/*.plist "$R"/Library/LaunchAgents/*.plist "$R$VIEW"/LaunchDaemons/*.plist "$R$VIEW"/LaunchAgents/*.plist; do
+    { [ -e "$file" ] || [ -L "$file" ]; } && startup_job "${file#"$R"}" || continue
+    cut -f9 "$MANIFEST" | grep -qxF "${file#"$R"}" || printf '%s\n' "${file#"$R"}"
+  done
+  return 0
+}
+
+startup_sync() { "$R$STARTUP_BIN" sync-volume "$R/Library"; }
+
+startup_retire() {
+  local path
+  for path in $(startup_on_disk); do
+    safe_parents "$path" && safe_parents "/private/var/db/piano-userland/startup-previous$path" &&
+      mkdir -p "$STARTUP_PREVIOUS${path%/*}" && mv -fh "$R$path" "$STARTUP_PREVIOUS$path" ||
+      { say "$path: could not be retired"; return 1; }
+    say "$path: retired (its task runs from the App-cryptex view at the next boot)"
   done
 }
 
-startup_stop_legacy() {
-  local scope name path domains previous=
-  domains=$(startup_gui_candidates) || return 1
-  while read -r scope name path; do
-    [ "$name" != "$previous" ] || continue
-    startup_stop "$scope" "$name" "$domains" || return 1
-    previous=$name
-  done <<EOF
-$startup_paths
-EOF
-}
-
-startup_stop_supervisors() {
-  startup_stop system "$STARTUP_SYSTEM" && startup_stop aqua "$STARTUP_AQUA" &&
-    startup_stop loginwindow "$STARTUP_LOGINWINDOW"
-}
-
-startup_retire() {
-  local scope name path saved bad=0
-  [ -n "$startup_paths" ] || return 0
-  while read -r scope name path; do
-    [ -e "$R$path" ] || [ -L "$R$path" ] || continue
-    if [ "$MODE" = --check ]; then
-      say "$path: legacy startup definition still present"
-      bad=1
-      continue
-    fi
-    safe_parents "$path" || return 1
-    case "$path" in
-      "$MONITOR_APP/"*) say "$path: a replacement sealed Piano Monitor is required"; return 1 ;;
-    esac
-    if ours "$path"; then
-      # Rollback reads these definitions from the saved stage.
-      rm -f "$R$path" || return 1
-    else
-      saved=$STARTUP_BACKUP$path
-      mkdir -p "$(dirname "$saved")" || return 1
-      if [ "$(fingerprint "$saved")" != "$(fingerprint "$R$path")" ]; then
-        # Commit the backup before the unlink, even across mounted volumes.
-        rm -f "$saved.new" && cp -pPR "$R$path" "$saved.new" &&
-          [ "$(fingerprint "$saved.new")" = "$(fingerprint "$R$path")" ] &&
-          mv -fh "$saved.new" "$saved" || return 1
-      fi
-      startup_sync "$STARTUP_BACKUP" && rm -f "$R$path" || return 1
-    fi
-    say "$name: retired $path"
-  done <<EOF
-$startup_paths
-EOF
-  return "$bad"
-}
-
-# The release rollback uses this same installer with the preceding stage.
-# Receipt-managed plists come from that stage. Restore legacy out-of-receipt
-# copies when the target does not already supply either form of the job.
-startup_restore_overlays() {
-  local scope name path saved domain
-  [ -z "$startup_paths" ] && [ -f "$STARTUP_BACKUP/paths" ] || return 0
-  awk -F '\t' 'FNR == NR {split($0, fields, " "); old[fields[3]]=1; next}
-    $9 in old {found=1} END {exit !found}' "$STARTUP_BACKUP/paths" "$S/manifest.tsv" || return 0
-  while read -r scope name path; do
-    saved=$STARTUP_BACKUP$path
+# The definitions no manifest has (the seed's boot job, a hand-placed one) come back from the upgrade's copies.
+startup_restore() {
+  local saved path
+  for saved in "$STARTUP_PREVIOUS"/Library/Launch*/*.plist; do
     [ -e "$saved" ] || [ -L "$saved" ] || continue
-    # Only the rollback archive can supply members of the sealed app.
-    case "$path" in "$LOGIN_JOB_DIR/"*) continue ;; esac
-    if awk -F '\t' -v p="$path" -v m="$LOGIN_JOB_DIR/$name.plist" -v l="$name" '
-      $9 == p || $9 == m || $10 == l {found=1} END {exit !found}' "$S/manifest.tsv"; then
-      continue
-    fi
-    safe_parents "$path" || return 1
-    if [ -e "$R$path" ] || [ -L "$R$path" ]; then
-      [ "$(fingerprint "$R$path")" = "$(fingerprint "$saved")" ] || return 1
-    else
-      mkdirs "$(dirname "$R$path")" && cp -pPR "$saved" "$R$path.piano-prev" &&
-        mv -fh "$R$path.piano-prev" "$R$path" || return 1
-    fi
-    case "$scope:$path" in
-      system:*) domain=system ;;
-      *) domain=$(domain_of agent "$name") ;;
-    esac
-    if [ -n "$domain" ] && ! disabled "$domain" "$name"; then
-      loaded "$domain" "$name" || bootstrap_after_bootout "$domain" "$R$path" || return 1
-    fi
-  done < "$STARTUP_BACKUP/paths"
-}
-
-# A cold boot chooses the legacy path if it exists, otherwise the supervisor.
-# In this boot, keep newly launched supervisors idle during the handoff. A stale
-# boot UUID lets a later boot select from the durable definitions immediately.
-startup_begin() {
-  local boot
-  boot=$(/usr/sbin/sysctl -n kern.bootsessionuuid) && [ -n "$boot" ] || return 1
-  safe_parents /Library/Preferences/com.unixnu.piano.startup-transition &&
-    mkdirs "$R/Library/Preferences" && rm -f "$STARTUP_TRANSITION.new" &&
-    printf '%s\n' "$boot" > "$STARTUP_TRANSITION.new" &&
-    chmod 0644 "$STARTUP_TRANSITION.new" && mv -fh "$STARTUP_TRANSITION.new" "$STARTUP_TRANSITION" &&
-    startup_stop_supervisors
-}
-
-startup_sync() { "$R$STARTUP_BIN" sync-volume "$1"; }
-
-# Build the complete destination seal while the predecessor executable and
-# all its BundleProgram resources still resolve together at the live path.
-startup_stage_monitor() {
-  local unit kind on mode owner group want staged dest label dst
-  awk -F '\t' -v p="$MONITOR_APP/" 'index($9,p)==1 {found=1} END {exit !found}' "$S/manifest.tsv" || return 0
-  safe_parents "$MONITOR_APP/Contents" && safe_parents /Applications/.piano-startup-stage/entry || return 1
-  startup_monitor=$R/Applications/.piano-startup-stage/PianoMonitor.app
-  mkdirs "$R/Applications" && mkdir -p "${startup_monitor%/*}" && chmod 0700 "${startup_monitor%/*}" &&
-    rm -rf "$startup_monitor" || return 1
-  while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
-    case "$dest" in "$MONITOR_APP/"*) ;; *) continue ;; esac
-    dst=$startup_monitor${dest#"$MONITOR_APP"}
-    [ "$kind" = file ] && placed file "$S/$staged" "$want" &&
-      mkdirs "${dst%/*}" && keep "$dest" "$R$dest" || return 1
-    if [ "$NOCHOWN" = 1 ]; then install -m "$mode" "$S/$staged" "$dst"
-    else install -o "$owner" -g "$group" -m "$mode" "$S/$staged" "$dst"; fi &&
-      placed file "$dst" "$want" || return 1
-  done < "$S/manifest.tsv"
-  /usr/bin/codesign --verify --strict "$startup_monitor"
-}
-
-startup_publish_monitor() {
-  [ -n "$startup_monitor" ] || return 0
-  startup_sync "$startup_monitor" || return 1
-  if [ -d "$R$MONITOR_APP" ]; then
-    "$R$STARTUP_BIN" exchange "$startup_monitor" "$R$MONITOR_APP" || return 1
-  else
-    mv -fh "$startup_monitor" "$R$MONITOR_APP" || return 1
-  fi
-  startup_sync "$R/Applications"
+    path=${saved#"$STARTUP_PREVIOUS"}
+    if [ -e "$R$path" ] || [ -L "$R$path" ] || cut -f9 "$MANIFEST" | grep -qxF "$path"; then continue; fi
+    safe_parents "$path" && mkdirs "$R${path%/*}" && cp -pPR "$saved" "$R$path.piano-new" && mv -fh "$R$path.piano-new" "$R$path" ||
+      { say "$path: could not be restored"; return 1; }
+    say "$path: restored"
+  done
 }
 
 # Keep only the fields shared by the choice migration and the installed
@@ -790,7 +672,7 @@ startup_btm() {
       if (url ~ /PianoMonitor[.]app\/Contents\/Library\/LaunchAgents\/|^Contents\/Library\/LaunchAgents\//) {
         id=url; sub(/^.*\//,"",id); sub(/[.]plist\/?$/,"",id)
       }
-      if (id ~ /^com[.]unixnu[.]piano[A-Za-z0-9_.-]*$/ && type != "")
+      if (id ~ /^(com[.]unixnu[.]piano[A-Za-z0-9_.-]*|org[.]droidvm[.]run[.]0)$/ && type != "")
         print uid, id, type, enabled && allowed ? "enabled" : "blocked"
       identifier=url=type=""; enabled=allowed=0
     }
@@ -831,190 +713,212 @@ startup_override_list() {
   }'
 }
 
-startup_snapshot_choices() {
-  local domains live domain uid scope job_scope name path bundle loose overrides status state btm
-  [ ! -f "$STARTUP_CHOICES" ] || return 0
-  domains=$(startup_gui_candidates) && live=$(startup_aqua_domains) || return 1
-  btm=
-  if [ -z "$R" ]; then btm=$(startup_btm) || return 1; fi
-  rm -f "$STARTUP_CHOICES.new" || return 1
+# What an earlier layout has switched off, and PianoHelper cannot see on its own, goes into the list that layout's supervisor
+# already used for its tasks ("DOMAIN LABEL STATE" a line). The file as it was is kept for a rollback.
+startup_choice() {   # startup_choice DOMAIN LABEL STATE
+  # A newer explicit opt-out still counts beside a kit default. Keep the
+  # original lines for rollback and avoid adding duplicates after a cut.
+  if awk -v d="$1" -v n="$2" -v s="$3" '$1 == d && $2 == n &&
+      ($3 == s || $3 == "disabled" || $3 == "pending") {found=1} END {exit !found}' "$STARTUP_CHOICES.new"; then return 0; fi
+  case "$3" in
+    unregistered|default-off) say "$2: earlier kit default in $1, recorded for rollback" ;;
+    *) say "$2: $3 in $1: stays off" ;;
+  esac
+  printf '%s %s %s\n' "$1" "$2" "$3" >> "$STARTUP_CHOICES.new"
+}
+
+startup_record_choices() {
+  local domains domain label overrides uid status btm state file scope requests=$STATE/login-items
+  mkdirs "$R/Library/Preferences" && mkdir -p "$STARTUP_PREVIOUS" && drop "$STARTUP_CHOICES.new" || return 1
+  if [ -f "$STARTUP_CHOICES" ]; then cp -p "$STARTUP_CHOICES" "$STARTUP_CHOICES.new"; else : > "$STARTUP_CHOICES.new"; fi || return 1
+  if [ ! -f "$STARTUP_PREVIOUS/choices" ]; then
+    cp -p "$STARTUP_CHOICES.new" "$STARTUP_PREVIOUS/choices.new" && mv -fh "$STARTUP_PREVIOUS/choices.new" "$STARTUP_PREVIOUS/choices" || return 1
+  fi
+  domains=$(startup_gui_candidates) || return 1
   for domain in system $domains; do
-    status=
     uid=${domain#gui/}
-    case "$domain" in
-      system) scope=system; overrides=$(startup_override_list system) || return 1 ;;
-      gui/0)
-        scope=loginwindow
-        overrides=$(startup_override_list gui/0) || return 1
-        if [ -z "$overrides" ]; then overrides=$(startup_override_list user/0) || return 1; fi ;;
-      *)
-        scope=aqua
-        overrides=$(startup_override_list "$domain") || return 1
-        if [ -z "$overrides" ]; then overrides=$(startup_override_list "user/$uid") || return 1; fi
-        if [ -d "$R$LOGIN_JOB_DIR" ]; then
-          case "$NL$live$NL" in *"$NL$domain$NL"*)
-            status=$(startup_user_app "$uid") || return 1 ;;
-          *)
-            if launchctl print "user/$uid" > /dev/null 2>&1; then
-              status=$(startup_user_app "$uid") || return 1
-            fi ;;
-          esac
-        fi ;;
-    esac
-    while read -r job_scope name path; do
-      [ "$job_scope" = "$scope" ] || continue
-      # Handle each Aqua label once, taking a usable loose definition into
-      # account even if its bundled form was deliberately left unregistered.
-      case "$path" in "$LOGIN_JOB_DIR/"*) continue ;; esac
-      bundle=$R$LOGIN_JOB_DIR/$name.plist
-      loose=$R$path
-      [ -f "$loose" ] || { [ "$scope" = aqua ] && [ -f "$bundle" ]; } || continue
-      state=$(printf '%s\n' "$overrides" | awk -v n="$name" '$1==n {print $2; exit}')
-      if [ "$state" != disabled ]; then
-        if [ -f "$loose" ] && { [ "$state" = enabled ] ||
-          [ "$(/usr/bin/plutil -extract Disabled raw -o - "$loose" 2>/dev/null)" != true ]; }; then
-          state=enabled
-        elif [ "$scope" = aqua ] && [ -f "$bundle" ]; then
-          state=$(printf '%s\n' "$status" | awk -v n="$name.plist" '$1==n {sub(/^status=/,"",$2); print $2; exit}')
-          if [ -z "$state" ]; then
-            state=$(printf '%s\n' "$btm" | awk -v u="$uid" -v n="$name" '
-              $1==u && $2==n && $3=="bundled-agent" {print ($4=="enabled" ? 1 : 2); exit}')
-          fi
-          case "$state" in 1) state=enabled ;; 2) state=pending ;; *) state=unregistered ;; esac
-        else
-          state=default-off
-        fi
+    overrides=$(startup_override_list "$domain") || return 1
+    if [ -z "$overrides" ] && [ "$domain" != system ]; then overrides=$(startup_override_list "user/$uid") || return 1; fi
+    # Without that account's session, launchd's file for it.
+    file=$R/private/var/db/com.apple.xpc.launchd/disabled.$uid.plist
+    if [ -z "$overrides" ] && [ -f "$file" ]; then
+      overrides=$(/usr/bin/plutil -p "$file" | awk '$2 == "=>" {gsub(/"/,"",$1); print $1, ($3 ~ /^(1|true)$/ ? "disabled" : "enabled")}') || return 1
+    fi
+    # The one-job-per-task layout kept every choice in launchd's own list: where that can be read, it is the current one.
+    case "$domain" in system) scope=LaunchDaemons ;; *) scope=LaunchAgents ;; esac
+    for file in "$R$VIEW/$scope"/com.unixnu.piano-*.plist; do
+      { [ -f "$file" ] && [ -n "$overrides" ]; } || continue
+      label=${file##*/}; label=${label%.plist}
+      case "$domain:$label" in
+        system:"$STARTUP_SYSTEM"|*:"$STARTUP_SESSION") continue ;;
+        gui/0:*-loginwindow|system:*) ;;
+        gui/0:*|*:*-loginwindow) continue ;;
+      esac
+      state=$(printf '%s\n' "$overrides" | awk -v n="$label" '$1 == n {print $2; exit}')
+      label=${label%-aqua}
+      if [ "$label" = com.unixnu.piano-wifi-join ]; then
+        [ "$state" = disabled ] || continue
+        label=com.unixnu.piano-airportd-kick   # its last step now
       fi
-      printf '%s %s %s\n' "$domain" "$name" "$state" || return 1
-    done <<EOF
-$startup_paths
+      awk -v d="$domain" -v n="$label" '!($1 == d && $2 == n)' "$STARTUP_CHOICES.new" > "$STARTUP_CHOICES.tmp" &&
+        mv -fh "$STARTUP_CHOICES.tmp" "$STARTUP_CHOICES.new" || return 1
+      if [ "$state" = disabled ]; then startup_choice "$domain" "$label" disabled || return 1; fi
+    done
+    # The jobs that stood beside the supervisor. The Wi-Fi join is the last step of the airportd-kick task now.
+    case "$domain" in
+      system)
+        while read -r label scope; do
+          [ -f "$R/Library/LaunchDaemons/$label.plist" ] || continue
+          printf '%s\n' "$overrides" | grep -qxF "$label disabled" || continue
+          startup_choice system "$scope" disabled || return 1
+        done <<EOF
+com.unixnu.piano-lw-quiet com.unixnu.piano-lw-quiet
+com.unixnu.piano-power-settings com.unixnu.piano-power-settings
+com.unixnu.piano-bluetooth-path1 com.unixnu.piano-bluetooth-path1
+com.unixnu.piano-wifi-join com.unixnu.piano-airportd-kick
 EOF
-  done > "$STARTUP_CHOICES.new" || return 1
+        continue ;;
+      gui/0)
+        label=com.unixnu.piano-osk-watch-loginwindow
+        if [ -f "$R/Library/LaunchAgents/$label.plist" ] && printf '%s\n' "$overrides" | grep -qxF "$label disabled"; then
+          startup_choice gui/0 "$label" disabled || return 1
+        fi
+        continue ;;
+    esac
+    # The two agents an earlier Piano Monitor registered. An account whose registration never ran has made no choice.
+    [ -f "$requests/done/$uid" ] || [ -f "$requests/failed/$uid" ] || continue
+    status=; btm=
+    if launchctl print "user/$uid" > /dev/null 2>&1; then status=$(startup_user_app "$uid") || status=; fi
+    if [ -z "$status" ] && [ -z "$R" ]; then btm=$(startup_btm) || btm=; fi
+    for label in com.unixnu.piano-osk-watch com.unixnu.piano-passd-policy; do
+      [ -f "$R$LOGIN_JOB_DIR/$label.plist" ] || continue   # retired by a run that was cut: its choice is in the list already
+      grep -qxF "$label.plist" "$requests/done/$uid" "$requests/failed/$uid" 2>/dev/null || continue
+      if printf '%s\n' "$overrides" | grep -qxF "$label disabled"; then state=disabled
+      else
+        state=$(printf '%s\n' "$status" | awk -v n="$label.plist" '$1 == n {sub(/^status=/,"",$2); print $2; exit}')
+        [ -n "$state" ] || state=$(printf '%s\n' "$btm" | awk -v u="$uid" -v n="$label" '
+          $1 == u && $2 == n && $3 == "bundled-agent" {print ($4 == "enabled" ? 1 : 2); exit}')
+        case "$state" in 1) continue ;; 2) state=pending ;; *) state=unregistered ;; esac
+      fi
+      startup_choice "$domain" "$label" "$state" || return 1
+    done
+  done
   chmod 0644 "$STARTUP_CHOICES.new" && mv -fh "$STARTUP_CHOICES.new" "$STARTUP_CHOICES"
 }
 
-startup_check_btm() {
-  local records domains domain status main= expected report
-  records=$(startup_btm) && domains=$(startup_aqua_domains) || return 1
-  if [ -x "$R$MONITOR_APP/Contents/MacOS/PianoMonitor" ]; then
-    for domain in $domains; do
-      status=$(startup_user_app "${domain#gui/}") || return 1
-      if printf '%s\n' "$status" | grep -Eq '^main status=[12]$'; then
-        main="$main ${domain#gui/}"
-      fi
-    done
-  fi
-  expected=$(awk -F '\t' -v app="$LOGIN_JOB_DIR/" -v aqua="$STARTUP_AQUA" -v active="${domains:+1}" '
-    $2 == "daemon" && $10 ~ /^com[.]unixnu[.]piano/ {print $10, "daemon", $3}
-    $2 == "agent" && $10 ~ /^com[.]unixnu[.]piano/ {print $10, "loose-agent", ($10 == aqua && !active ? 0 : $3)}
-    index($9,app)==1 {label=$9; sub(/^.*\//,"",label); sub(/[.]plist$/,"",label); print label, "bundled-agent", 0}
-  ' "$S/manifest.tsv") || return 1
-  report=$(printf '%s\n' "$records" | BTM_EXPECTED="$expected" BTM_LEGACY="$startup_paths" awk -v main="$main" '
-    BEGIN {
-      n=split(ENVIRON["BTM_EXPECTED"],lines,"\n")
-      for (i=1;i<=n;i++) {
-        split(lines[i],fields," ")
-        key=fields[1] SUBSEP fields[2]
-        known[key]=1
-        if (fields[3]==1) required[key]=fields[1] " (" fields[2] ")"
-      }
-      n=split(ENVIRON["BTM_LEGACY"],lines,"\n")
-      for (i=1;i<=n;i++) {split(lines[i],fields," "); retired[fields[2]]=1}
-      n=split(main,users," ")
-      for (i=1;i<=n;i++) if (users[i]!="") monitor[users[i]]=1
-    }
-    NF {
-      key=$2 SUBSEP $3
-      if ($2 in retired) {print "retired record " $2 " in UID " $1; next}
-      if (key in known) {
-        if (seen[$1,key]++) print "duplicate record " $2 " in UID " $1
-        if ($3!="daemon" || $1==-2) delete required[key]
-      } else if (($3=="daemon" || $3=="loose-agent") &&
-                 $2!="com.unixnu.pianosnap" && $2!="com.unixnu.piano-userland-bootstrap") {
-        print "unexpected legacy record " $2 " in UID " $1
-      }
-      if ($2=="com.unixnu.piano-monitor" && $3=="app") delete monitor[$1]
-    }
-    END {
-      for (key in required) print "missing " required[key]
-      for (uid in monitor) print "missing PianoMonitor app in UID " uid
-    }') || return 1
-  if [ -n "$report" ]; then
-    while IFS= read -r line; do say "Login Items verification: $line"; done <<EOF
-$report
-EOF
-    return 1
-  fi
-}
-
+# Rollback: hand each choice back to what that layout reads. A single job knows only launchd's own switch; an agent that was not
+# registered stays so (its account counts as done for the old kit); the list is the old one again.
 startup_restore_choices() {
-  local domain name state btm=
-  [ -f "$STARTUP_CHOICES" ] || return 0
-  if [ -z "$R" ]; then btm=$(startup_btm) || return 1; fi
-  while read -r domain name state; do
-    case "$domain:$state" in
-      gui/[1-9]*:pending|gui/[1-9]*:unregistered)
-        # Keep an existing pending SM record in charge of approval. If there
-        # is no such record, fail closed before the old job can be published.
-        if [ "$state" = pending ] && printf '%s\n' "$btm" | awk -v u="${domain#gui/}" -v n="$name" '
-          $1==u && $2==n && $3=="bundled-agent" && $4=="blocked" {found=1} END {exit !found}'; then
-          continue
-        fi
-        LC_ALL=C launchctl disable "user/${domain#gui/}/$name" || return 1
-        say "$name: preserved the prior Aqua opt-out in $domain" ;;
-    esac
-  done < "$STARTUP_CHOICES"
-}
-
-startup_restore_pending() {
-  local domains domain status name pending
-  [ -f "$STARTUP_CHOICES" ] && [ -x "$R$MONITOR_APP/Contents/MacOS/PianoMonitor" ] || return 0
-  domains=$(startup_aqua_domains) || return 1
-  for domain in $domains; do
-    pending=$(awk -v d="$domain" '$1==d && $3=="pending" {print $2}' "$STARTUP_CHOICES") || return 1
-    [ -n "$pending" ] || continue
-    status=$(startup_user_app "${domain#gui/}") || return 1
-    for name in $pending; do
-      # After the old bundle is back, SM can see its native pending record
-      # even on systems where dumpbtm omits embedded items.
-      if printf '%s\n' "$status" | grep -qxF "$name.plist status=2" &&
-         disabled "$domain" "$name"; then
-        LC_ALL=C launchctl enable "user/${domain#gui/}/$name" || return 1
+  local label file uid requests=$STATE/login-items
+  for label in lw-quiet power-settings bluetooth-path1 wifi-join; do
+    [ -f "$R/Library/LaunchDaemons/com.unixnu.piano-$label.plist" ] || continue
+    file=$label
+    [ "$label" != wifi-join ] || file=airportd-kick
+    if grep -qxF "com.unixnu.piano-$file" "$STARTUP_OFF" 2>/dev/null && ! disabled system "com.unixnu.piano-$label"; then
+      launchctl disable "system/com.unixnu.piano-$label" || return 1
+      say "com.unixnu.piano-$label: switched off for the earlier layout too"
+    fi
+  done
+  if [ -x "$R$FIRST_LOGIN" ] && cut -f9 "$MANIFEST" | grep -qxF "$FIRST_LOGIN"; then
+    "$R$FIRST_LOGIN" --queue "$MANIFEST" || return 1
+    for file in "$requests"/pending/*; do
+      [ -f "$file" ] || continue
+      uid=${file##*/}
+      if [ -f "$STARTUP_CHOICES" ] && awk -v d="gui/$uid" '$1 == d && $3 ~ /^(unregistered|disabled)$/ &&
+           $2 ~ /^com[.]unixnu[.]piano-(osk-watch|passd-policy)$/ {found=1} END {exit !found}' "$STARTUP_CHOICES"; then
+        cp "$requests/bundle" "$requests/applied/$uid" && mv -f "$file" "$requests/done/$uid" || return 1
+        say "Piano Monitor: the keyboard and Wallet agents of uid $uid stay unregistered"
+      else
+        drop "$file" || return 1   # the earlier kit queues it at the next boot
       fi
     done
-  done
+  fi
+  [ -f "$STARTUP_PREVIOUS/choices" ] || return 0
+  if [ -s "$STARTUP_PREVIOUS/choices" ]; then
+    cp -p "$STARTUP_PREVIOUS/choices" "$STARTUP_CHOICES.new" && mv -fh "$STARTUP_CHOICES.new" "$STARTUP_CHOICES"
+  else drop "$STARTUP_CHOICES"; fi
 }
 
+# Without kernel 0074's view launchd never sees the new jobs, so nothing of the running layout may go.
+startup_view_ready() {
+  mount | grep -qF " on $VIEW_POINT " && return 0
+  say 'startup layout: this boot has no App-cryptex view (kernel patch 0074 and sheng-gpu-addon=1); the startup jobs stay as they were'
+  return 1
+}
+
+startup_mark_reboot() {
+  /usr/sbin/sysctl -n kern.bootsessionuuid > "$STARTUP_REBOOT.new" && mv -fh "$STARTUP_REBOOT.new" "$STARTUP_REBOOT"
+}
+
+# The files of this stage are in place. Each step is on the disk before the next one starts.
 startup_finish() {
+  local file
   if [ "$startup_direction" = upgrade ]; then
-    # Both the fallback definitions and their executable must reach durable
-    # storage before any old definition can disappear.
-    startup_sync "$R/usr/local/libexec" && startup_sync "$R/Library" &&
-      startup_sync "$STATE" && startup_publish_monitor &&
-      startup_retire && startup_stop_legacy && startup_sync "$R/Library" || return 1
+    startup_sync && startup_retire || return 1
+    if [ "$startup_pending" = 1 ]; then startup_mark_reboot || return 1; fi
+    # Records of the one-job-per-task layout's installer: nothing reads them any more.
+    aside "$STATE/startup-retired" "$STATE"/startup-choices.* "$STATE"/startup-handover* "$STATE/startup-kept" || return 1
   else
-    startup_publish_monitor && startup_restore_pending && startup_restore_overlays &&
-      startup_sync "$R/Library" && startup_sync "$STATE" || return 1
-    rm -f "$STARTUP_CHOICES" || return 1
+    startup_restore && startup_restore_choices && startup_sync || return 1
+    for file in "$R$VIEW"/LaunchDaemons/com.unixnu.piano*.plist "$R$VIEW"/LaunchAgents/com.unixnu.piano*.plist; do
+      cut -f9 "$MANIFEST" | grep -qxF "${file#"$R"}" || drop "$file" || return 1
+    done
+    startup_sync && aside "$STARTUP_PREVIOUS" && drop "$STARTUP_REBOOT" || return 1
   fi
-  if [ -n "$startup_monitor" ]; then rm -rf "$startup_monitor" || return 1; fi
-  rm -f "$STARTUP_TRANSITION"
+  startup_sync
+}
+
+# --check of this layout, after the reboot that starts it.
+startup_loaded_from_view() {   # startup_loaded_from_view DOMAIN LABEL
+  local detail path
+  detail=$(LC_ALL=C launchctl print "$1/$2" 2>&1) || { say "$2: not loaded in $1"; return 1; }
+  path=$(printf '%s\n' "$detail" | awk '/^[[:space:]]*path = / {sub(/^[[:space:]]*path = /, ""); print; exit}')
+  case "$path" in
+    "$VIEW_ALIAS"/Launch*/"$2.plist"|"$VIEW_POINT"/Launch*/"$2.plist") say "$2: loaded in $1 from $path" ;;
+    *) say "$2: loaded in $1 from ${path:-an unknown path}, not from the App-cryptex view"; return 1 ;;
+  esac
+}
+
+startup_check() {
+  local path domains domain uid bad=0
+  for path in $(startup_on_disk); do say "$path: a startup job is still in place"; bad=1; done
+  if [ "$startup_pending" = 1 ] && [ "$(cat "$STARTUP_REBOOT" 2>/dev/null)" = "$(/usr/sbin/sysctl -n kern.bootsessionuuid)" ]; then
+    say 'startup layout: in place, takes effect at the next boot'
+    return "$bad"
+  fi
+  startup_loaded_from_view system "$STARTUP_SYSTEM" || bad=1
+  startup_loaded_from_view system com.unixnu.pianousb-shell || bad=1
+  domains=$(startup_aqua_domains) || { say 'startup layout: could not list the open sessions'; return 1; }
+  if [ -z "$domains" ]; then say "$STARTUP_SESSION: an agent; nobody is logged in: the next login window or login loads it (deferred: console uid $(console_uid))"; fi
+  for domain in $domains; do
+    startup_loaded_from_view "$domain" "$STARTUP_SESSION" || bad=1
+  done
+  uid=${domains%%"$NL"*}; uid=${uid#gui/}
+  "$R$STARTUP_BIN" tasks "${uid:-501}" | while read -r domain path; do say "task $domain: $path"; done
+  # For information: macOS drops the record of a job that is gone in its own time. The regress row judges the records.
+  if [ -z "$R" ]; then
+    startup_btm | while read -r uid path domains; do say "Login Items: record of uid $uid: $path (${domains% *}, ${domains##* })"; done
+  fi
+  return "$bad"
 }
 
 startup_direction=
-startup_monitor=
-if [ -n "$startup_paths" ]; then
-  while read -r scope name path; do
-    if [ -e "$R$path" ] || [ -L "$R$path" ]; then startup_direction=upgrade; break; fi
-  done <<EOF
-$startup_paths
-EOF
-  [ ! -f "$STARTUP_TRANSITION" ] || startup_direction=upgrade
-elif [ -x "$R$STARTUP_BIN" ] && { [ -f "$R$STARTUP_LIST" ] || [ -f "$STARTUP_TRANSITION" ]; }; then
+startup_pending=0
+if [ -n "$startup_new" ]; then
+  loaded system "$STARTUP_SYSTEM" || startup_pending=1
+  [ -z "$(startup_on_disk)" ] || startup_direction=upgrade
+elif [ -e "$R$VIEW/LaunchDaemons/$STARTUP_SYSTEM.plist" ] || [ -d "$STARTUP_PREVIOUS" ]; then
   startup_direction=rollback
 fi
+if [ -n "$startup_new" ] && [ "$startup_pending" = 0 ] && [ "$MODE" != --check ]; then drop "$STARTUP_REBOOT"; fi
+if [ -z "$startup_new" ] && loaded system "$STARTUP_SYSTEM"; then startup_pending=1; fi
 
 if [ "$MODE" != --check ]; then
+  # An installer that was cut while it added a row left half of it. The row comes before the file it is for, so that file is as it was.
+  if [ -s "$STATE/pending.tsv" ] && [ -n "$(tail -c 1 "$STATE/pending.tsv")" ]; then
+    say 'pending.tsv: its last row was cut; dropped'
+    sed '$d' "$STATE/pending.tsv" > "$STATE/pending.tsv.write" && mv -fh "$STATE/pending.tsv.write" "$STATE/pending.tsv" || exit 1
+  fi
   for rows in receipt.tsv pending.tsv; do
     if [ -e "$STATE/$rows" ]; then
       valid_rows "$STATE/$rows" || { say "$rows has malformed or duplicate rows"; exit 1; }
@@ -1023,21 +927,17 @@ if [ "$MODE" != --check ]; then
   # Check before any payload write or receipt recovery. A rollback emitter
   # can also use this while holding the lock, before activating an old stage.
   check_bundle_retirements || exit "$FAILED"
-  [ "$MODE" != --check-retirements ] || exit 0
-  if [ -n "$startup_direction" ]; then
-    if [ "$startup_direction" = upgrade ]; then
-      safe_parents /private/var/db/piano-userland/startup-legacy/paths &&
-        mkdir -p "$STARTUP_BACKUP" && chmod 0700 "$STARTUP_BACKUP" &&
-        printf '%s\n' "$startup_paths" > "$STARTUP_BACKUP/paths.new" &&
-        mv -fh "$STARTUP_BACKUP/paths.new" "$STARTUP_BACKUP/paths" || exit 1
-    fi
-    startup_begin || { say 'startup job handoff could not begin'; exit 1; }
-    if [ "$startup_direction" = upgrade ]; then
-      startup_snapshot_choices || { say 'startup job handoff could not capture legacy choices'; exit 1; }
-    else
-      startup_restore_choices && startup_sync "$STATE" ||
-        { say 'startup job handoff could not restore legacy choices'; exit 1; }
-    fi
+  if [ "$MODE" = --check-retirements ]; then
+    # Before a new stage replaces the one in place.
+    if [ "$startup_direction" = upgrade ]; then startup_view_ready || exit 1; fi
+    exit 0
+  fi
+  if [ "$startup_direction" = upgrade ] && ! startup_view_ready; then
+    startup_direction=
+    FAILED=1
+  fi
+  if [ "$startup_direction" = upgrade ]; then
+    startup_record_choices || { say "the owner's startup choices could not be read; nothing changed"; exit 1; }
   fi
   quarantine_bundle_extras before-install || { write_last_log; exit 1; }
   : > "$STATE/receipt.tsv.new" || exit 1
@@ -1065,13 +965,9 @@ receipt_row() {
 }
 
 mark_pending() {
-  if [ -n "$startup_direction" ]; then
-    # Publish complete rows so the recovery pass never reads a partial append.
-    { cat "$STATE/pending.tsv" && receipt_row; } > "$STATE/pending.tsv.write" &&
-      mv -fh "$STATE/pending.tsv.write" "$STATE/pending.tsv" || exit 1
-  else
-    receipt_row >> "$STATE/pending.tsv" || exit 1
-  fi
+  # Publish complete rows so the recovery pass never reads a partial append.
+  { cat "$STATE/pending.tsv" && receipt_row; } > "$STATE/pending.tsv.write" &&
+    mv -fh "$STATE/pending.tsv.write" "$STATE/pending.tsv" || exit 1
 }
 
 restore_saved_original() {
@@ -1083,7 +979,7 @@ restore_saved_original() {
     # An interrupted restore may already have put the original back.
     [ "$(fingerprint "$dst")" = "$sig" ] || return 1
   else
-    mkdirs "$(dirname "$dst")" && rm -f "$dst.piano-prev" &&
+    mkdirs "$(dirname "$dst")" && drop "$dst.piano-prev" &&
       cp -pPR "$original" "$dst.piano-prev" && [ "$(fingerprint "$dst.piano-prev")" = "$sig" ] &&
       mv -fh "$dst.piano-prev" "$dst" && [ "$(fingerprint "$dst")" = "$sig" ] || return 1
   fi
@@ -1091,18 +987,25 @@ restore_saved_original() {
   say "$dest: no longer in the manifest: the file it had replaced is back"
 }
 
-restore_original() {
-  if [ -n "$startup_paths" ] && printf '%s\n' "$startup_paths" | awk -v p="$dest" '$3 == p {found=1} END {exit !found}'; then
-    rm -f "$dst"
-    return
+# leave_changed DEST: the owner replaced DEST after this installer did, and the manifest drops it. Theirs stays. The copy of the file
+# from before moves aside under its own sha256: were it still in place, the next take-over would count DEST as saved and lose theirs.
+leave_changed() {
+  original=$STATE/prev$1
+  if [ -e "$original" ] || [ -L "$original" ]; then
+    sig=$(fingerprint "$original") || return 1
+    mv -fh "$original" "$original.${sig##* }" || return 1
   fi
+  rm -f "$STATE/prev-sha256$1"
+}
+
+restore_original() {
   # A replacement seal describes the new layout. Keep saved originals in prev
   # for rollback, since restoring them into the updated bundle would break its seal.
   case "$dest" in *.[bB][uU][nN][dD][lL][eE]/*)
     while IFS= read -r signed_bundle; do
       [ -n "$signed_bundle" ] || continue
       case "$dest" in "$signed_bundle"/*)
-        rm -f "$dst" || return 1
+        drop "$dst" || return 1
         say "$dest: retired from the signed bundle"
         return 0 ;;
       esac
@@ -1112,30 +1015,20 @@ EOF
   esac
   # Keep the snapshot in prev while the kit still stages the bundle.
   if in_staged_bundle "$dest"; then
-    rm -f "$dst" || return 1
+    drop "$dst" || return 1
     say "$dest: retired from the staged bundle (no longer in its layout)"
     return 0
   fi
-  case "$dest" in /Library/LaunchAgents/com.unixnu.piano-*.plist)
-    if { [ "${dest##*/}" = com.unixnu.piano-monitor.plist ] && [ -f "$R$FIRST_LOGIN" ]; } ||
-       [ -f "$R$LOGIN_JOB_DIR/${dest##*/}" ]; then
-      # A taken-over copy may itself be the old login agent. Keep its original
-      # snapshot for rollback without putting a second definition back in Aqua.
-      rm -f "$dst" || return 1
-      say "$dest: retired in favor of Piano Monitor"
-      return 0
-    fi ;;
-  esac
   original=$STATE/prev$dest
   stamp=$STATE/prev-sha256$dest
   # A file this installer took over in Piano's own namespace was an earlier Piano overlay's copy (hand-deployed before the
   # receipt existed), never Apple's or the owner's: a dropped row removes it, as a row it installed itself (r5u9z pad2: putting
   # back the 12-02 copy of the retired piano-lw-quiet relaunched it at boot). Apple ships no com.unixnu.* job and nothing under
-  # /usr/local. The snapshot in $STATE/prev stays, as for the retired Aqua agents above.
+  # /usr/local. The snapshot in $STATE/prev stays.
   case "$dest" in
     /Library/LaunchDaemons/com.unixnu.piano-*.plist|/Library/LaunchAgents/com.unixnu.piano-*.plist|/usr/local/libexec/piano-*|/usr/local/bin/piano-*)
       if [ -e "$original" ] || [ -L "$original" ] || [ -e "$stamp" ]; then
-        rm -f "$dst" || return 1
+        drop "$dst" || return 1
         say "$dest: removed (no longer in the manifest; the copy it had replaced was an earlier Piano overlay's, kept in $STATE/prev)"
         return 0
       fi ;;
@@ -1143,7 +1036,7 @@ EOF
   if [ -e "$original" ] || [ -L "$original" ] || [ -e "$stamp" ]; then
     restore_saved_original tracked
   else
-    rm -f "$dst" || return 1
+    drop "$dst" || return 1
     say "$dest: removed (no longer in the manifest)"
   fi
 }
@@ -1153,7 +1046,7 @@ restore_deferred_bundle_originals() {
   [ -d "$STATE/prev-sha256" ] || return 0
   paths=$(cd "$STATE/prev-sha256" && LC_ALL=C find -P . -path '*.[bB][uU][nN][dD][lL][eE]/*' -type f -print) || return 1
   [ -n "$paths" ] || return 0
-  set -- "$S/manifest.tsv" "$STATE/receipt.tsv.new"
+  set -- "$MANIFEST" "$STATE/receipt.tsv.new"
   [ ! -f "$STATE/receipt.tsv" ] || set -- "$@" "$STATE/receipt.tsv"
   managed=$(cut -f9 "$@") || return 1
   while IFS= read -r saved_path; do
@@ -1179,7 +1072,7 @@ EOF
 
 # A smaller/older layer may retire the owner bundle. It must still exist when
 # its per-user SM services are unregistered. Live revert performs the same step.
-if [ "$MODE" != --check ] && ours "$FIRST_LOGIN" && ! cut -f9 "$S/manifest.tsv" | grep -qxF "$FIRST_LOGIN"; then
+if [ "$MODE" != --check ] && ours "$FIRST_LOGIN" && ! cut -f9 "$MANIFEST" | grep -qxF "$FIRST_LOGIN"; then
   first_want=$(awk -F '\t' -v file="$FIRST_LOGIN" '$9 == file {print $7}' "$STATE/receipt.tsv")
   if ! safe_parents "$FIRST_LOGIN" || ! placed file "$R$FIRST_LOGIN" "$first_want"; then
     say 'first-login rollback helper missing or changed; receipt kept'; exit 1
@@ -1188,25 +1081,13 @@ if [ "$MODE" != --check ] && ours "$FIRST_LOGIN" && ! cut -f9 "$S/manifest.tsv" 
 fi
 
 # 1. Files.
-if [ "$MODE" != --check ] && [ -n "$startup_direction" ]; then
-  startup_stage_monitor || { say 'startup job handoff could not stage Piano Monitor'; exit 1; }
-fi
-for startup_phase in payload supervisors; do
+for startup_phase in payload jobs; do
 while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
   case "$unit" in ''|'#'*) continue ;; esac
-  case "$label" in
-    "$STARTUP_SYSTEM"|"$STARTUP_AQUA"|"$STARTUP_LOGINWINDOW") [ "$startup_phase" = supervisors ] || continue ;;
-    *) [ "$startup_phase" = payload ] || continue ;;
-  esac
+  if startup_job "$dest"; then [ "$startup_phase" = jobs ] || continue
+  else [ "$startup_phase" = payload ] || continue; fi
   src=$S/$staged
   dst=$R$dest
-  case "$dest" in "$MONITOR_APP/"*)
-    if [ -n "$startup_monitor" ]; then
-      mark_pending
-      if ! placed "$kind" "$dst" "$want"; then CHANGED="$CHANGED$unit "; fi
-      continue
-    fi ;;
-  esac
   safe_parents "$dest" || { say "$dest: symbolic link in destination directory"; FAILED=1; continue; }
   if [ "$MODE" = --check ] && [ "$kind" = link ]; then
     if [ ! -L "$dst" ]; then say "$dest: not a symbolic link ($unit)"; FAILED=1; continue; fi
@@ -1243,7 +1124,10 @@ while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
   mkdirs "$dir" || { say "$dest: its directory could not be made: $unit not installed"; FAILED=1; continue; }
   if [ "$kind" = link ]; then
     target=$(cat "$src")
-    case "$target" in /*) ;; *) say "$dest: link target $target is not absolute: $unit not installed"; FAILED=1; continue ;; esac
+    case "$target" in /*) ;; *)
+      bundle_link "$dest" "$target" ||
+        { say "$dest: link target $target is not absolute: $unit not installed"; FAILED=1; continue; } ;;
+    esac
     if placed link "$dst" "$want"; then
       keep "$dest" "$dst" || { say "$dest: no verified copy of the existing link could be kept"; FAILED=1; continue; }
       mark_pending
@@ -1259,13 +1143,13 @@ while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
     if [ -d "$dst" ] && [ ! -L "$dst" ]; then say "$dest: a directory is there: link not installed ($unit)"; FAILED=1; continue; fi
     keep "$dest" "$dst" || { say "$dest: no copy of what it replaces could be kept: link not installed ($unit)"; FAILED=1; continue; }
     mark_pending
-    rm -f "$dst.piano-link"
+    drop "$dst.piano-link"
     if ln -s "$target" "$dst.piano-link" && { [ "$NOCHOWN" = 1 ] || chown -h "$owner:$group" "$dst.piano-link"; } &&
        chmod -h 0755 "$dst.piano-link" && placed link "$dst.piano-link" "$want" && mv -fh "$dst.piano-link" "$dst"; then
       say "$dest: link -> $target"
       CHANGED="$CHANGED$unit "
     else
-      rm -f "$dst.piano-link"; say "$dest: link install failed ($unit)"; FAILED=1
+      drop "$dst.piano-link"; say "$dest: link install failed ($unit)"; FAILED=1
     fi
     continue
   fi
@@ -1284,43 +1168,32 @@ while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
   fi
   keep "$dest" "$dst" || { say "$dest: no copy of the file it replaces could be kept: not installed ($unit)"; FAILED=1; continue; }
   mark_pending
-  if [ "$dest" = "$STARTUP_BIN" ]; then
-    # Journal the restart before replacing the shared executable. A retry
-    # must restart the domains even if their installed bytes now match.
-    : > "$STARTUP_RESTART" || exit 1
-  fi
-  rm -f "$dst.piano-new" || { FAILED=1; continue; }
+  drop "$dst.piano-new" || { FAILED=1; continue; }
   # Installation, read-back and rename share the same failure cleanup.
   # shellcheck disable=SC2015
   if [ "$NOCHOWN" = 1 ]; then install -m "$mode" "$src" "$dst.piano-new"; else install -o "$owner" -g "$group" -m "$mode" "$src" "$dst.piano-new"; fi &&
     placed "$kind" "$dst.piano-new" "$want" && mv -fh "$dst.piano-new" "$dst" ||
-    { rm -f "$dst.piano-new"; say "$dest: install failed ($unit)"; FAILED=1; continue; }
+    { drop "$dst.piano-new"; say "$dest: install failed ($unit)"; FAILED=1; continue; }
   say "$dest: installed (sha256 ${want%"${want#????????????????}"})"
   CHANGED="$CHANGED$unit "
   case "$kind" in daemon|agent) PLIST_CHANGED="$PLIST_CHANGED$unit " ;; esac
-done < "$S/manifest.tsv"
+done < "$MANIFEST"
 
-  [ "$startup_phase" = payload ] || break
-  if [ "$MODE" != --check ] && { [ -n "$startup_paths" ] || [ -n "$startup_direction" ]; } && [ "$FAILED" != 0 ]; then
-    write_last_log
-    exit 1
+  if [ "$startup_phase" = payload ] && [ "$MODE" != --check ] && [ -n "$startup_direction" ]; then
+    if [ "$FAILED" != 0 ] || ! startup_sync; then
+      say 'the startup layout stays as it was: a file it needs is not in place'
+      write_last_log
+      exit 1
+    fi
   fi
-  if [ "$MODE" = --check ]; then
-    startup_retire || FAILED=1
-    if [ -f "$STARTUP_TRANSITION" ]; then say 'startup job handoff pending'; FAILED=1; fi
-  elif [ "$startup_direction" = upgrade ] && ! startup_stop_legacy; then
-    say 'startup job retirement incomplete'
-    write_last_log
-    exit 1
-  fi
-  [ -n "$startup_paths" ] || break
 done
 if [ "$MODE" != --check ] && [ -n "$startup_direction" ]; then
   if [ "$FAILED" != 0 ] || ! startup_finish; then
-    say 'startup job retirement incomplete'
+    say 'the change of the startup layout is incomplete; the next run or boot continues it'
     write_last_log
     exit 1
   fi
+  say "startup layout: $startup_direction complete$([ "$startup_pending" = 0 ] || echo ', takes effect at the next boot')"
 fi
 
 # A removed policy must restore its persistent state before losing its files.
@@ -1330,6 +1203,15 @@ fi
 if [ -z "$boot_quiet_on" ] && [ "$MODE" != --check ] && ours "$BOOT_QUIET"; then
   boot_quiet_want=$(awk -F '\t' -v p="$BOOT_QUIET" '$9 == p {print $7}' "$STATE/receipt.tsv")
   boot_quiet_revert "$boot_quiet_want" || { FAILED=1; BOOT_QUIET_KEEP=1; }
+fi
+if [ "$boot_quiet_on" = 1 ] && [ "$MODE" != --check ]; then drop "$STATE/boot-quiet/retiring" || FAILED=1; fi
+# The managed file of Setup Assistant's pages has a flag that keeps it for good: its program takes it away.
+if [ "$MODE" != --check ] && ours "$SETUP_PAGES" && ! cut -f9 "$MANIFEST" | grep -qxF "$SETUP_PAGES"; then
+  setup_pages_want=$(awk -F '\t' -v p="$SETUP_PAGES" '$9 == p {print $7}' "$STATE/receipt.tsv")
+  if ! safe_parents "$SETUP_PAGES" || ! placed file "$R$SETUP_PAGES" "$setup_pages_want" || ! sh "$R$SETUP_PAGES" --remove; then
+    say 'setup pages: could not be given back; the unit is kept'
+    FAILED=1; SETUP_PAGES_KEEP=1
+  fi
 fi
 # The swap unit's fallback is a sysctl of this boot, undone while its helper is still in place; it is never a failed install
 # (the kernel's default prefix is back at the next boot). Its volume stays: docs/swap.md.
@@ -1350,13 +1232,23 @@ if [ "$MODE" != --check ]; then
     while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
       case "$unit" in ''|'#'*) continue ;; esac
       if cut -f9 "$STATE/receipt.tsv.new" | grep -qixF "$dest"; then continue; fi
-      if cut -f9 "$S/manifest.tsv" | grep -qixF "$dest" ||
+      if cut -f9 "$MANIFEST" | grep -qixF "$dest" ||
          { [ "$unit" = piano-passd-policy ] && [ "$PASSD_KEEP" = 1 ]; } ||
-         { [ "$unit" = piano-boot-quiet ] && [ "$BOOT_QUIET_KEEP" = 1 ]; }; then
+         { [ "$unit" = piano-boot-quiet ] && [ "$BOOT_QUIET_KEEP" = 1 ]; } ||
+         { [ "$unit" = piano-setup-pages ] && [ "$SETUP_PAGES_KEEP" = 1 ]; }; then
         receipt_row >> "$STATE/receipt.tsv.new" || exit 1
         continue
       fi
       dst=$R$dest
+      # A retired startup job left /Library by a rename. Its processes run until the next boot, and so do the programs they may start.
+      if [ -n "$startup_new" ] && startup_job "$dest"; then
+        if [ -e "$dst" ] || [ -L "$dst" ]; then receipt_row >> "$STATE/receipt.tsv.new" || exit 1; fi
+        continue
+      fi
+      case "$startup_pending:$dest" in 1:/usr/local/*)
+        receipt_row >> "$STATE/receipt.tsv.new" || exit 1
+        continue ;;
+      esac
       if ! safe_parents "$dest"; then
         say "$dest: symbolic link in rollback directory; receipt kept"
         receipt_row >> "$STATE/receipt.tsv.new" || exit 1
@@ -1371,26 +1263,22 @@ if [ "$MODE" != --check ]; then
               say "$dest: changed signed-bundle retirement refused; prior receipt kept"
               FAILED=1
               BUNDLE_FAILED=1 ;;
-            *) say "$dest: no longer in the manifest, but changed since it was installed: left" ;;
+            *)
+              if leave_changed "$dest"; then
+                say "$dest: no longer in the manifest, but changed since it was installed: left"
+              else
+                say "$dest: changed since it was installed; its saved original could not be moved aside: receipt kept"
+                receipt_row >> "$STATE/receipt.tsv.new" || exit 1
+                FAILED=1
+              fi ;;
           esac
           continue
         fi
       fi
-      # Some released overlay receipts described these legacy jobs as files.
-      # A login-window instance can also still be loaded beside the Aqua instance.
-      old_label=
-      case "$dest" in /Library/LaunchAgents/com.unixnu.piano-*.plist)
-        old_label=${dest##*/}; old_label=${old_label%.plist}
-        if ! bootout_receipt_agent "$dest" "$old_label"; then
-          receipt_row >> "$STATE/receipt.tsv.new" || exit 1
-          FAILED=1
-          continue
-        fi ;;
-      esac
       d=
       case "$kind" in
         daemon) d=system ;;
-        agent) [ "$label" = "$old_label" ] || d=$(domain_of "$kind" "$label") ;;
+        agent) d=$(domain_of agent) ;;
       esac
       if [ -n "$d" ] && ! detail=$(bootout_if_loaded "$d/$label" 2>&1); then
         say "$dest: rollback bootout in $d failed: $detail"
@@ -1410,11 +1298,11 @@ if [ "$MODE" != --check ]; then
   verify_bundle_seals
   [ "$BUNDLE_FAILED" = 0 ] || { write_last_log; exit "$FAILED"; }
   mv -fh "$STATE/receipt.tsv.new" "$STATE/receipt.tsv" || exit 1
-  rm -f "$STATE/pending.tsv" "$STATE/previous.tsv.new" || exit 1
+  drop "$STATE/pending.tsv" "$STATE/previous.tsv.new" || exit 1
   while IFS= read -r dest; do
-    rm -f "$STATE/prev$dest" "$STATE/prev-sha256$dest" || FAILED=1
+    drop "$STATE/prev$dest" "$STATE/prev-sha256$dest" || FAILED=1
   done < "$STATE/retired.tsv.new"
-  rm -f "$STATE/retired.tsv.new" || exit 1
+  drop "$STATE/retired.tsv.new" || exit 1
 else
   verify_bundle_seals
 fi
@@ -1427,7 +1315,7 @@ if [ -n "$passd_on" ]; then
   while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
     [ "$unit" = piano-passd-policy ] || continue
     placed "$kind" "$R$dest" "$want" || passd_valid=0
-  done < "$S/manifest.tsv"
+  done < "$MANIFEST"
   if [ "$passd_valid" != 1 ]; then say 'passd policy: incomplete unit; hook refused'; FAILED=1
   elif [ "$MODE" != --check ] && ! ours "$PASSD"; then say 'passd policy: file receipt missing; hook refused'; FAILED=1
   elif [ "$passd_on" = 0 ]; then
@@ -1449,7 +1337,7 @@ if [ -n "$swap_vm_on" ]; then
   while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
     [ "$unit" = piano-swap-vm ] || continue
     placed "$kind" "$R$dest" "$want" || swap_vm_valid=0
-  done < "$S/manifest.tsv"
+  done < "$MANIFEST"
   if [ "$swap_vm_valid" != 1 ]; then say 'swap vm: incomplete unit; step refused'; FAILED=1
   elif [ "$MODE" != --check ] && ! ours "$SWAP_VM"; then say 'swap vm: file receipt missing; step refused'; FAILED=1
   else
@@ -1465,55 +1353,6 @@ if [ -n "$swap_vm_on" ]; then
     esac
   fi
 fi
-
-# Older release overlays placed these jobs outside the installer's receipt.
-# Retire only the verified final14/carried-layer bytes at their original paths.
-retire_legacy_aqua_agents() {
-  legacy_domains=
-  while read -r suffix release_hash; do
-    legacy_label=com.unixnu.piano-$suffix
-    legacy_dest=/Library/LaunchAgents/$legacy_label.plist
-    [ -e "$R$legacy_dest" ] || [ -L "$R$legacy_dest" ] || continue
-    # A loose job this manifest installs itself is managed, not legacy (stage.py --keep-loose-agents: the r5u3 coexistence layout).
-    cut -f9 "$S/manifest.tsv" | grep -qxF "$legacy_dest" && continue
-    if [ "$suffix" != monitor ]; then
-      cut -f9 "$S/manifest.tsv" | grep -qxF "$LOGIN_JOB_DIR/$legacy_label.plist" || continue
-    fi
-    if [ "$MODE" = --check ]; then
-      say "$legacy_dest: legacy Aqua job still present"
-      return 1
-    fi
-    if ! safe_parents "$legacy_dest" || ! placed file "$R$legacy_dest" "$release_hash"; then
-      say "$legacy_dest: unrecognized legacy Aqua job kept"
-      return 1
-    fi
-    if [ -z "$legacy_domains" ]; then
-      legacy_users=$(local_login_accounts) ||
-        { say "$legacy_dest: could not enumerate local login accounts"; return 1; }
-      legacy_domains=$(retirement_gui_domains '' "$legacy_users")
-    fi
-    for legacy_gui in $legacy_domains; do
-      # The same label can already be loaded from the bundle in another session.
-      if ! detail=$(bootout_if_loaded "$legacy_gui/$legacy_label" "$legacy_dest" 2>&1); then
-        say "$legacy_dest: bootout failed in $legacy_gui; will retry: $detail"
-        return 1
-      fi
-    done
-    rm "$R$legacy_dest" || { say "$legacy_dest: retirement failed; will retry"; return 1; }
-    say "$legacy_dest: retired in favor of Piano Monitor"
-  done <<'EOF'
-aerial-idle-still f76b5e5127db2a3d1ecae51dd9cde8c85f82be3924ea1ab006ced50495f17c63
-camera-default 52c844d2d85e3c1f6df4441900993002f6e4b60643062de7e27383121a2a4eb0
-coreimage-compat 5a6eb6d790401d0778a2aebf04719f0f68fe53cff69a75ddedc4e2e724a2661a
-coreimage-restore b0b75d38a54f5ed03c7e7edfb4d2090980c251939ecbd02f14ce81f7db201c4c
-login-front 82f8382a296bf75064f71ae6fe40d006f281cb0f9f4e454ad82e60bd3390f083
-monitor 3d1c690fb907c961febdec1f626ef6e13f0b0d76ce3cda20d5ad06cab568c679
-osk-watch 8c90e7878dd73b4a2e3d93d07579249f4d9ff3ccae9515de1ae823cd5a8a2419
-passd-policy 2a92c2c91bdeaa493a6f707efadb9754af2ad2b5facdf2a21f777de5e9402cbd
-rotated 075e4819e4d47048ea1a20c1dff46613298066d5bbcf3cebb47825fac168ec3a
-slim-session f6c3b904e8d50b1f703ae534714c0c91202302669df28fa217bde0cd582d495e
-EOF
-}
 
 # LaunchServices can attribute the bundled agents to an old per-user copy instead of the sealed
 # /Applications app. Retire only our bundle id, and keep a rootless-path receipt for a manual revert.
@@ -1554,10 +1393,12 @@ retire_stale_user_app() {
 }
 
 first_login_queued=0
-if [ "$FAILED" = 0 ] && awk -F '\t' -v file="$FIRST_LOGIN" '$9 == file && $3 == 1 {seen=1} END {exit !seen}' "$S/manifest.tsv"; then
+# A rollback has handed the registrations over already (startup_restore_choices).
+if [ "$FAILED" = 0 ] && [ "$startup_direction" != rollback ] && { [ -n "$startup_new" ] || [ "$startup_pending" = 0 ]; } &&
+   awk -F '\t' -v file="$FIRST_LOGIN" '$9 == file && $3 == 1 {seen=1} END {exit !seen}' "$MANIFEST"; then
   if [ "$MODE" = --check ]; then first_mode=--check; else first_mode=--queue; fi
   if /usr/bin/codesign --verify --strict "$R/Applications/PianoMonitor.app"; then
-    if retire_stale_user_app && retire_legacy_aqua_agents && "$R$FIRST_LOGIN" "$first_mode" "$S/manifest.tsv"; then
+    if retire_stale_user_app && "$R$FIRST_LOGIN" "$first_mode" "$MANIFEST"; then
       first_login_queued=1
     else FAILED=1; fi
   else say 'Piano Monitor seal failed; first-login registration refused'; FAILED=1; fi
@@ -1567,37 +1408,18 @@ fi
 # shellcheck disable=SC2094
 while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
   case "$kind" in daemon|agent) ;; *) continue ;; esac
-  case "$label" in
-    "$STARTUP_SYSTEM"|"$STARTUP_AQUA"|"$STARTUP_LOGINWINDOW")
-      if [ "$MODE" != --check ] && [ "$FAILED" != 0 ]; then continue; fi ;;
-  esac
-  primary_domain=$(domain_of "$kind" "$label")
-  if [ "$label" = "$STARTUP_LOGINWINDOW" ] && [ -z "$primary_domain" ] && loaded gui/0 "$label"; then
-    primary_domain=gui/0
+  ! startup_job "$dest" || continue   # an earlier layout's startup job: launchd reads it at the next boot
+  d=$(domain_of "$kind")
+  if [ -z "$d" ]; then
+    # Deferred, not failed: the job file and its receipt row stay in place, and launchd loads it when the next login window or
+    # login opens that session (an install at a login window: the console uid is below 501).
+    # The line's prefix is the one tooling/w49-ultimate-installer/pad_userland.py matches.
+    [ "$on" = 1 ] &&
+      say "$label: an agent; nobody is logged in: the next login window or login loads it (deferred: console uid $(console_uid))"
+    continue
   fi
-  domains=$primary_domain
-  if [ "$label" = "$STARTUP_AQUA" ]; then
-    if ! extra_domains=$(startup_aqua_domains); then
-      say 'startup supervisor: could not enumerate active Aqua domains'
-      FAILED=1
-    else
-      domains=$(printf '%s\n' "$primary_domain" "$extra_domains" | awk 'NF && !seen[$0]++')
-    fi
-  fi
-  if [ -z "$primary_domain" ]; then
-    [ "$on" = 1 ] && say "$label: an agent; nobody is logged in: the next login window or login loads it"
-  fi
-  for d in $domains; do
+  if [ "$on" = 0 ] && [ "$unit" != piano-boot-quiet ] && enabled "$d" "$label"; then on=1; fi
   if [ "$MODE" = --check ]; then
-    if [ "$d" != "$primary_domain" ]; then
-      if loaded "$d" "$label" || disabled "$d" "$label" || [ "$on" = 0 ]; then
-        say "startup supervisor $label: verified in $d"
-      else
-        say "startup supervisor $label: missing in $d"
-        FAILED=1
-      fi
-      continue
-    fi
     if loaded "$d" "$label"; then say "$label: loaded in $d"
     elif [ "$on" = 1 ] && disabled "$d" "$label"; then say "$label: on in the manifest, turned off by the owner (launchctl disable)"
     # launchd removes a LaunchOnlyOnce job after its one run of the boot (launchctl print then fails), so "not loaded" is its normal state
@@ -1609,39 +1431,8 @@ while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
   if ! safe_parents "$dest" || ! placed "$kind" "$R$dest" "$want"; then
     say "$label: job file failed read-back"; FAILED=1; continue
   fi
-  if [ "$unit" = piano-boot-quiet ]; then
-    boot_quiet_want=$(awk -F '\t' -v p="$BOOT_QUIET" '$9 == p {print $7}' "$S/manifest.tsv")
-    if ! safe_parents "$BOOT_QUIET" || ! placed file "$R$BOOT_QUIET" "$boot_quiet_want" || ! ours "$BOOT_QUIET" || ! ours "$dest"; then
-      say 'boot quiet: incomplete install; job refused'
-      FAILED=1
-      continue
-    fi
-    if [ "$boot_quiet_on" = 0 ]; then
-      boot_quiet_revert "$boot_quiet_want" || FAILED=1
-      continue
-    fi
-    if [ -f "$STATE/boot-quiet/retiring" ]; then
-      if ! rm -f "$STATE/boot-quiet/retiring"; then
-        say 'boot quiet: could not clear retirement; job refused'
-        FAILED=1
-        continue
-      fi
-      CHANGED="$CHANGED$unit " # reapply if launchd loaded the disabled waiter before the install
-    fi
-  fi
   case "$CHANGED" in *" $unit "*) changed=1 ;; *) changed=0 ;; esac
-  case "$label" in
-    "$STARTUP_SYSTEM"|"$STARTUP_AQUA"|"$STARTUP_LOGINWINDOW")
-      if [ -f "$STARTUP_RESTART" ]; then changed=1; fi ;;
-  esac
   if loaded "$d" "$label"; then
-    case "$label:$changed" in
-      "$STARTUP_SYSTEM:0"|"$STARTUP_AQUA:0"|"$STARTUP_LOGINWINDOW:0")
-        if [ "$CHANGED" != ' ' ] && launchctl print "$d/$label" 2>/dev/null |
-          awk '$1 == "pid" && $2 == "=" && $3 > 0 {found=1} END {exit !found}'; then
-          launchctl kill SIGUSR1 "$d/$label" || { say "$label: task refresh failed"; FAILED=1; }
-        fi ;;
-    esac
     [ "$changed" = 1 ] || continue
     case "$PLIST_CHANGED" in
       *" $unit "*)
@@ -1649,8 +1440,6 @@ while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
         if ! detail=$(wait_for_bootout "$d/$label"); then
           say "$label: bootout in $d incomplete: $detail"; FAILED=1
         elif detail=$(bootstrap_after_bootout "$d" "$R$dest"); then say "$label: reloaded in $d (its job file changed)"
-        elif bootstrap_rc=$?; [ "$d" = gui/0 ] && launchctl_print_absent "$bootstrap_rc" "$detail"; then
-          say "$label: login window unavailable; the next login window loads it"
         elif [ "$on" = 0 ] || disabled "$d" "$label"; then say "$label: off now: booted out of $d"
         else say "$label: bootstrap in $d failed after the bootout: $detail"; FAILED=1; fi ;;
       *) if launchctl kickstart -k "$d/$label" > /dev/null 2>&1; then say "$label: restarted in $d (its files changed)"
@@ -1661,28 +1450,26 @@ while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
   [ "$on" = 1 ] || continue
   if disabled "$d" "$label"; then say "$label: turned off by the owner (launchctl disable): left off"; continue; fi
   if detail=$(LC_ALL=C launchctl bootstrap "$d" "$R$dest" 2>&1 >/dev/null); then say "$label: loaded in $d"
-  elif bootstrap_rc=$?; [ "$d" = gui/0 ] && launchctl_print_absent "$bootstrap_rc" "$detail"; then
-    say "$label: login window unavailable; the next login window loads it"
   else say "$label: launchctl bootstrap $d failed${detail:+: $detail}"; FAILED=1; fi
-  done
-done < "$S/manifest.tsv"
+done < "$MANIFEST"
 
-if [ -f "$STARTUP_RESTART" ]; then
-  if [ "$MODE" = --check ]; then
-    say 'startup supervisor: shared executable restart pending'
-    FAILED=1
-  elif [ "$FAILED" = 0 ]; then
-    rm -f "$STARTUP_RESTART" || FAILED=1
+# Changed programs: each helper restarts the tasks whose file changed and leaves the others alone.
+if [ "$MODE" != --check ] && [ -n "$startup_new" ] && [ "$startup_pending" = 0 ]; then
+  case "$CHANGED" in *' piano-helper '*) say 'startup layout: a changed helper or job file takes effect at the next boot' ;; esac
+  if [ "$CHANGED" != ' ' ]; then
+    if domains=$(startup_aqua_domains); then
+      for d in "system/$STARTUP_SYSTEM" "gui/0/$STARTUP_SESSION" $(printf '%s\n' "$domains" | awk -v n="$STARTUP_SESSION" 'NF {print $1 "/" n}'); do
+        launchctl print "$d" 2>/dev/null | awk '$1 == "pid" && $2 == "=" && $3 > 0 {found=1} END {exit !found}' || continue
+        launchctl kill SIGUSR1 "$d" || { say "$d: could not refresh its tasks"; FAILED=1; }
+      done
+    else say 'startup layout: could not list the open sessions'; FAILED=1; fi
   fi
 fi
-
-if [ "$MODE" = --check ] && [ -n "$startup_paths" ] && [ -z "$R" ]; then
-  startup_check_btm || { say 'Login Items verification failed'; FAILED=1; }
-fi
+if [ "$MODE" = --check ] && [ -n "$startup_new" ]; then startup_check || FAILED=1; fi
 
 # Complete registration for an existing Aqua session before returning from a
 # live install. Accounts without a GUI domain stay queued for the launchd job.
-if [ "$MODE" = --live ] && [ "$FAILED" = 0 ] && [ "$first_login_queued" = 1 ]; then
+if [ "$MODE" = --live ] && [ "$FAILED" = 0 ] && [ "$first_login_queued" = 1 ] && [ "$startup_direction" != rollback ]; then
   PIANO_USERLAND_LOCK_HELD="$STATE/install.lock" "$R$FIRST_LOGIN" --run-live ||
     { say 'Piano Monitor live registration or launch failed'; FAILED=1; }
 fi
