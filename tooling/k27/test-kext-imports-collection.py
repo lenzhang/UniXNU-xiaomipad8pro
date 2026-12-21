@@ -46,13 +46,13 @@ def main():
     private = ROOT / 'private/audio'
     if not private.is_dir() and common:
         private = common / 'private/audio'
-    if not private.is_dir() or not any(private.iterdir()):
+    audio_files = ('spk-prot.bin', 'spk-re25.bin', 'mic-ns.bin', 'fluence_ef_module_fvxiii.so.1', 'vendor-dsp.tgz')
+    if not private.is_dir() or not any((private / name).is_file() for name in audio_files):
         skip('no private/audio inputs (PianoAudio host files)')
-    if shared['firmware'] and not shared['firmware'].get('keyboard'):
-        pass  # PianoKeyboard builds with PIANO_KEYBOARD_NO_FIRMWARE=1
-    hidden = not (ROOT / 'out/k27/iomfb-abi').is_dir() and not (
-        common and (common / 'out/k27/iomfb-abi').is_dir()) and not os.environ.get('IOMFB_ABI_REFERENCE_KC')
-    if hidden and not (ROOT / 'out/inputs/k27/kc27.bin').is_file():
+    has_cache = (ROOT / 'out/k27/iomfb-abi').is_dir() or (
+        common and (common / 'out/k27/iomfb-abi').is_dir())
+    if not has_cache and not os.environ.get('IOMFB_ABI_REFERENCE_KC') and not (
+            ROOT / 'out/inputs/k27/kc27.bin').is_file():
         # NativeGopDisplay's cached ABI header comes from a previous build or a reference KC.
         skip('no IOMobileFramebuffer ABI cache or reference KC')
     run = subprocess.run([sys.executable, str(TOOL), '--collection'], cwd=str(ROOT),
