@@ -1306,6 +1306,7 @@ struct PortHolds {
   IONotifier *notifier = nullptr;
   bool open = false;
   pianousbhost::PortHoldTable<IOService *, PianoUsbPortHold *> table;
+  unsigned publishedHeld = 0; // diagnostic snapshot that never waits behind PMstop()
 } gPortHolds;
 
 void portHoldDrop(IOService *port, PianoUsbPortHold *hold)
@@ -1350,6 +1351,7 @@ bool portPublished(void *, void *, IOService *port, IONotifier *)
   bool ours = false;
   for (IORegistryEntry *e = port; gPortHolds.open && gNub && e && !ours; e = e->getParentEntry(gIOServicePlane)) ours = e == gNub;
   if (ours) portHoldAdd(port);
+  __atomic_store_n(&gPortHolds.publishedHeld, gPortHolds.table.held, __ATOMIC_RELAXED);
   IOLockUnlock(gPortHolds.lock);
   return true;
 }
@@ -1391,6 +1393,7 @@ void portHoldEnd()
   IOLockLock(h.lock);
   const unsigned total = h.table.total, refused = h.table.refused;
   const unsigned dropped = h.table.release([](IOService *, PianoUsbPortHold *) { return true; }, portHoldDrop);
+  __atomic_store_n(&h.publishedHeld, h.table.held, __ATOMIC_RELAXED);
   h.table.total = h.table.refused = 0;
   IOLockUnlock(h.lock);
   if (total || refused) note("port power hold: released %u (%u ports held in this session, %u without room)", dropped, total, refused);
@@ -1398,12 +1401,7 @@ void portHoldEnd()
 
 unsigned portHoldsHeld()
 {
-  auto &h = gPortHolds;
-  if (!h.lock) return 0;
-  IOLockLock(h.lock);
-  const unsigned held = h.table.held;
-  IOLockUnlock(h.lock);
-  return held;
+  return __atomic_load_n(&gPortHolds.publishedHeld, __ATOMIC_RELAXED);
 }
 
 // The nub, attached to the platform expert as QcomDwc3 does (the provider chain Apple's family sees above a PCI controller ends
@@ -1694,6 +1692,8 @@ void appleTick(const Xhci &x, AppleWatch &w)
 bool loanMediaPresent();
 volatile uint32_t gAppleTerminated;
 bool gAppleForceStop;
+enum class TerminateCheckpoint : uint32_t { queued, media, holds, terminate, done };
+uint32_t gAppleTerminateCheckpoint;
 TerminateResult appleTerminateResult()
 {
   return TerminateResult(__atomic_load_n(&gAppleTerminated, __ATOMIC_ACQUIRE));
@@ -1707,14 +1707,19 @@ ServiceRetirement serviceRetirement(IOService *service)
 
 void appleTerminate(void *arg, wait_result_t)
 {
+  thread_set_thread_name(current_thread(), "piano-usbhost-terminate");
   auto *nub = static_cast<PianoUsbHostNub *>(arg);
+  __atomic_store_n(&gAppleTerminateCheckpoint, uint32_t(TerminateCheckpoint::media), __ATOMIC_RELEASE);
   TerminateResult result = TerminateResult::mediaDeferred;
   if (!gArgs.teardownV2 || gAppleForceStop || !loanMediaPresent()) {
+    __atomic_store_n(&gAppleTerminateCheckpoint, uint32_t(TerminateCheckpoint::holds), __ATOMIC_RELEASE);
     portHoldEnd();   // a deferred session keeps its ports held
     const IOOptionBits options = kIOServiceSynchronous | (gAppleForceStop ? kIOServiceRequired : 0);
+    __atomic_store_n(&gAppleTerminateCheckpoint, uint32_t(TerminateCheckpoint::terminate), __ATOMIC_RELEASE);
     result = nub->terminate(options) ? TerminateResult::accepted : TerminateResult::refused;
   }
   nub->release();
+  __atomic_store_n(&gAppleTerminateCheckpoint, uint32_t(TerminateCheckpoint::done), __ATOMIC_RELEASE);
   __atomic_store_n(&gAppleTerminated, uint32_t(result), __ATOMIC_RELEASE);
   kickPortWorker();
 }
@@ -1722,12 +1727,14 @@ void appleTerminate(void *arg, wait_result_t)
 bool startAppleTerminate(bool force)
 {
   gAppleForceStop = force && gArgs.teardownV2;
+  __atomic_store_n(&gAppleTerminateCheckpoint, uint32_t(gNub ? TerminateCheckpoint::queued : TerminateCheckpoint::done), __ATOMIC_RELEASE);
   __atomic_store_n(&gAppleTerminated, uint32_t(gNub ? TerminateResult::pending : TerminateResult::accepted), __ATOMIC_RELEASE);
   if (!gNub) return true;
   thread_t thread = nullptr;
   gNub->retain();
   if (kernel_thread_start(appleTerminate, gNub, &thread) != KERN_SUCCESS) {
     gNub->release();
+    __atomic_store_n(&gAppleTerminateCheckpoint, uint32_t(TerminateCheckpoint::done), __ATOMIC_RELEASE);
     __atomic_store_n(&gAppleTerminated, uint32_t(TerminateResult::startFailed), __ATOMIC_RELEASE);
     return false;
   }
@@ -2564,9 +2571,143 @@ void livePoll(LiveHost &h)
   }
 }
 
+const char *returnCheckpointName(ReturnCheckpoint checkpoint)
+{
+  constexpr const char *names[] = {"apple-start", "dp-release", "legacy-pre-drain", "terminate-launch", "terminate",
+                                  "iokit-retire", "irq-drain", "xhci-stop", "qmp-down", "device-role/repeater",
+                                  "source-retire", "dwc3-reclaim", "dwc3-completion", "lease-release", "complete"};
+  return names[static_cast<unsigned>(checkpoint)];
+}
+
+struct ReturnDiagnostics {
+  uint32_t serial = 0;
+  uint32_t dwc3State = pianousb::kHoReleased;
+  uint64_t terminateAt = 0;
+  ReturnCheckpoint last = ReturnCheckpoint::complete;
+  ReturnMilestones jobMarks, terminateMarks;
+
+  void begin(IOService *self)
+  {
+    const uint32_t next = serial + 1;
+    *this = {};
+    serial = next;
+    self->setProperty("piano-usbhost-return-apple", "terminate not issued");
+    self->setProperty("piano-usbhost-return-hardware", "awaiting return readback");
+  }
+
+  uint64_t deadline(const ControllerReturn &job) const
+  {
+    if (!job.pending()) return 0;
+    const uint64_t total = jobMarks.deadline(job.began, kReturnMilestonesMs);
+    if (!terminateAt || job.checkpoint > ReturnCheckpoint::retired) return total;
+    const uint64_t apple = terminateMarks.deadline(terminateAt, kTerminateMilestonesMs);
+    return apple && (!total || apple < total) ? apple : total;
+  }
+};
+
+void publishReturnApple(IOService *self, uint32_t job, bool objectsLive)
+{
+  constexpr const char *checkpoints[] = {"queued", "media-check", "portHoldEnd", "IOService::terminate", "done"};
+  constexpr const char *results[] = {"pending", "accepted", "refused", "media-deferred", "launch-failed"};
+  const auto result = appleTerminateResult();
+  const unsigned worker = __atomic_load_n(&gAppleTerminateCheckpoint, __ATOMIC_ACQUIRE);
+  char line[340];
+  if (objectsLive) {
+    const ServiceRetirement nub = serviceRetirement(gNub), xhci = serviceRetirement(gAppleXhci);
+    snprintf(line, sizeof line,
+             "job %u result %u/%s worker %s nub-id %#llx inactive %u client %u provider %u xhci-id %#llx inactive %u client %u provider %u",
+             job, unsigned(result), results[unsigned(result)], checkpoints[worker],
+             gNub ? gNub->getRegistryEntryID() : 0ULL, nub.inactive, nub.client, nub.provider,
+             gAppleXhci ? gAppleXhci->getRegistryEntryID() : 0ULL, xhci.inactive, xhci.client, xhci.provider);
+    self->setProperty("piano-usbhost-return-apple", line);
+    note("usb-a2b return Apple %s", line);
+  }
+  const auto &irq = gNubIrq;
+  note("usb-a2b return job %u IRQ enabled %u inflight %u quiescing %u entries %llu polls %llu holds-last %u",
+       job, irq.gate.enabled(), __atomic_load_n(&irq.gate.inFlight, __ATOMIC_SEQ_CST), irq.gate.quiescing(),
+       (unsigned long long)__atomic_load_n(&irq.entries, __ATOMIC_RELAXED),
+       (unsigned long long)__atomic_load_n(&irq.polls, __ATOMIC_RELAXED), portHoldsHeld());
+}
+
+void publishReturnHardware(IOService *self, const ControllerReturn &job, const ReturnDiagnostics &diag, bool allowMmio)
+{
+  using namespace pianohw;
+  const auto read = [allowMmio](uint64_t address, bool phy = false) {
+    uint32_t word = 0;
+    return allowMmio && qmpGatedRead(gHal, address, word, phy) ? word : UINT32_MAX;
+  };
+  const uint32_t gctl = read(kDwc3 + kGctl), gsts = read(kDwc3 + kGsts);
+  const uint32_t qgeneral = read(kQscratch + kQsGeneralCfg);
+  const uint32_t extra = read(kQscratch + kQscratchExtraInp);
+  const uint32_t hs = read(kQscratch + kQsHsPhyCtrl), ss = read(kQscratch + kQsSsPhyCtrl);
+  const uint32_t pipe = read(kGcc + kGccUsb3PhyPipeMux);
+  const uint32_t mode = read(kQmp + kDpComPhyMode, true), typec = read(kQmp + kDpComTypec, true);
+  const uint32_t pcs = read(kQmp + kPcs + kPcsStatus1, true);
+  const uint32_t pcsStart = read(kQmp + kPcs + kPcsStart, true), pcsPower = read(kQmp + kPcs + kPcsPowerDown, true);
+  char line[340];
+  snprintf(line, sizeof line, "job %u %s GCTL %08x GSTS %08x QS general/HS/SS/extra %08x/%08x/%08x/%08x "
+           "PIPE %08x QMP mode/TypeC/PCS/start/power %08x/%08x/%08x/%08x/%08x",
+           diag.serial, returnCheckpointName(job.checkpoint), gctl, gsts, qgeneral, hs, ss, extra, pipe,
+           mode, typec, pcs, pcsStart, pcsPower);
+  self->setProperty("piano-usbhost-return-hardware", line);
+  note("usb-a2b return readback %s", line);
+  if (gctl == UINT32_MAX || prtcap(gctl) != kPrtcapHost || !gLive.x.sane) return;
+  const XhciAt at = xhciAt(gLive.x);
+  const auto pointer = [&read](uint64_t address) {
+    const uint32_t low = read(address), high = read(address + 4);
+    return ((unsigned long long)high << 32) | low;
+  };
+  note("usb-a2b return job %u xHCI USBCMD %08x USBSTS %08x DCBAAP %#llx ERSTBA %#llx ERDP %#llx CRCR-raw %#llx",
+       diag.serial, read(at.op + kOpUsbCmd), read(at.op + kOpUsbSts), pointer(at.op + kOpDcbaap),
+       pointer(at.rt + kRtIr0 + kIrErstba), pointer(at.rt + kRtIr0 + kIrErdp), pointer(at.op + kOpCrcr));
+}
+
+void publishReturn(IOService *self, const ControllerReturn &job, const ReturnDiagnostics &diag, const SourceLease &source,
+                   const char *event, unsigned threshold = 0)
+{
+  PianoUsbcPlan plan{};
+  PianoUsbcObservation observed{};
+  PianoUsbcDpObservation dpObserved{};
+  piano_usbc_plan(&plan);
+  piano_usbc_observation(&observed);
+  piano_usbc_dp_observation(&dpObserved);
+  const uint64_t now = nowMs();
+  const char *state = job.pending() ? "returning" : job.outcome == ReturnStep::held ? "held" :
+                      job.outcome == ReturnStep::deferred ? "media-deferred" : "device";
+  char line[356];
+  snprintf(line, sizeof line, "job %u host-session %u %s %s checkpoint %s at-ms %llu elapsed-ms %llu threshold-ms %u "
+           "end %s forced %u lease %#x dwc3 %u terminate-ms %llu source-owned/permit/retired %u/%u/%u",
+           diag.serial, gLive.sessions, state, event, returnCheckpointName(job.checkpoint), (unsigned long long)now,
+           (unsigned long long)(now - job.began), threshold, loanEndName(job.end), job.force, piano_usbc_combo_lease.word(),
+           diag.dwc3State, (unsigned long long)(diag.terminateAt ? now - diag.terminateAt : 0),
+           source.ticket, observed.source_ticket, observed.source_retired);
+  self->setProperty("piano-usbhost-return", line);
+  note("usb-a2b return %s", line);
+  note("usb-a2b return job %u at-ms %llu PAN %u plan-seq %u mux %u epoch %llu UCSI gen %u seq %u request %llu/%llu partner %u data %u power %u",
+       diag.serial, (unsigned long long)now, plan.pans, plan.seq, plan.mux, (unsigned long long)plan.epoch,
+       observed.generation, observed.seq, (unsigned long long)dpObserved.status_request,
+       (unsigned long long)dpObserved.committed_status_request, plan.partner, plan.data, plan.power);
+}
+
+void reportReturnWait(IOService *self, const ControllerReturn &job, ReturnDiagnostics &diag, const SourceLease &source, bool allowMmio)
+{
+  const uint64_t now = nowMs();
+  while (const auto threshold = diag.jobMarks.due(now - job.began, kReturnMilestonesMs)) {
+    publishReturn(self, job, diag, source, "pending", threshold);
+    if (diag.terminateAt) publishReturnApple(self, diag.serial, job.checkpoint <= ReturnCheckpoint::stop);
+    publishReturnHardware(self, job, diag, allowMmio);
+  }
+  if (diag.terminateAt && job.checkpoint <= ReturnCheckpoint::retired) {
+    while (const auto threshold = diag.terminateMarks.due(now - diag.terminateAt, kTerminateMilestonesMs)) {
+      publishReturn(self, job, diag, source, "apple-pending", threshold);
+      publishReturnApple(self, diag.serial, true);
+    }
+  }
+}
+
 // Executed on the port worker. Apple termination and DWC3 reclaim have their
 // own completion owners. Waiting here leaves the connector event loop running.
-ReturnStep liveReturnStep(ReturnCheckpoint checkpoint, ControllerReturn &job, LiveHost &h,
+ReturnStep liveReturnStep(ReturnCheckpoint checkpoint, ControllerReturn &job, ReturnDiagnostics &diag, LiveHost &h,
                           SourceLease &source, QmpLoanLease &lease)
 {
   constexpr auto pending = ReturnStep::pending, passed = ReturnStep::passed, held = ReturnStep::held;
@@ -2585,6 +2726,7 @@ ReturnStep liveReturnStep(ReturnCheckpoint checkpoint, ControllerReturn &job, Li
   case ReturnCheckpoint::launch:
     if (!apple) return passed;
     if (!gHal.glueClocked()) return pending;
+    diag.terminateAt = nowMs();
     return startAppleTerminate(job.force) ? passed : held;
   case ReturnCheckpoint::terminate:
     if (!apple) return passed;
@@ -2615,11 +2757,11 @@ ReturnStep liveReturnStep(ReturnCheckpoint checkpoint, ControllerReturn &job, Li
   case ReturnCheckpoint::reclaim: {
     if (hostSleeping()) return pending;
     const auto ask = job.faultReclaim ? pianousb::kAskReclaimFault : pianousb::kAskReclaim;
-    const uint32_t state = dwc3Ask(ask, 0);
+    const uint32_t state = diag.dwc3State = dwc3Ask(ask, 0);
     return state == pianousb::kHoDevice || state == pianousb::kHoReclaiming ? passed : held;
   }
   case ReturnCheckpoint::waitReclaim: {
-    const uint32_t state = dwc3Ask(pianousb::kAskState, 0);
+    const uint32_t state = diag.dwc3State = dwc3Ask(pianousb::kAskState, 0);
     if (state == pianousb::kHoReclaiming) return pending;
     return state == pianousb::kHoDevice ? passed : held;
   }
@@ -2632,8 +2774,8 @@ ReturnStep liveReturnStep(ReturnCheckpoint checkpoint, ControllerReturn &job, Li
   return held;
 }
 
-void advanceReturn(ControllerReturn &job, SourceLease &source, QmpLoanLease &lease, RoleSwitch &rs,
-                   bool detached, const HostRoute &loanRoute, const HostRoute &currentRoute)
+void advanceReturn(IOService *self, ControllerReturn &job, ReturnDiagnostics &diag, SourceLease &source,
+                   QmpLoanLease &lease, RoleSwitch &rs, bool detached, const HostRoute &loanRoute, const HostRoute &currentRoute)
 {
   job.detached |= detached;
   if (job.detached || loanRoute.generation != currentRoute.generation || loanRoute.epoch != currentRoute.epoch ||
@@ -2643,8 +2785,26 @@ void advanceReturn(ControllerReturn &job, SourceLease &source, QmpLoanLease &lea
     job.force = true;
     source.revoke();
   }
-  job.advance([&](ReturnCheckpoint checkpoint) { return liveReturnStep(checkpoint, job, gLive, source, lease); });
+  reportReturnWait(self, job, diag, source, true);
+  job.advance([&](ReturnCheckpoint checkpoint) {
+    const bool entering = checkpoint != diag.last;
+    if (entering) {
+      diag.last = checkpoint;
+      publishReturn(self, job, diag, source, "checkpoint");
+      if (diag.terminateAt && checkpoint >= ReturnCheckpoint::terminate && checkpoint <= ReturnCheckpoint::stop)
+        publishReturnApple(self, diag.serial, true);
+      if (checkpoint == ReturnCheckpoint::dp || checkpoint == ReturnCheckpoint::launch || checkpoint == ReturnCheckpoint::source)
+        publishReturnHardware(self, job, diag, true);
+    }
+    const auto result = liveReturnStep(checkpoint, job, diag, gLive, source, lease);
+    if (entering && checkpoint == ReturnCheckpoint::dp && result == ReturnStep::pending)
+      publishReturn(self, job, diag, source, "waiting-for-dp");
+    return result;
+  });
   if (job.pending()) return;
+  publishReturn(self, job, diag, source, "finished");
+  if (diag.terminateAt && job.checkpoint <= ReturnCheckpoint::stop) publishReturnApple(self, diag.serial, true);
+  publishReturnHardware(self, job, diag, true);
   if (job.outcome == ReturnStep::deferred) {
     if (gLive.qmp.locked) piano_usbc_combo_lease.publishUsb3(gLive.qmp.flipped);
     gLoan.deferReturn();  // the worker found media before releasing holds or invoking terminate
@@ -2865,6 +3025,7 @@ void portManager(IOService *self)
   bool usb3ReleaseStuck = false;   // the release is refused while a DP claim pins the route: noted once, retried every pass
   LoanEndLog endLog;               // one END line per loan and reason while media defers a voluntary return
   ControllerReturn job;
+  ReturnDiagnostics returnDiag;
   uint32_t reportedHost = ~0u;
   uint64_t reportedEpoch = ~0ull;
   SourceLease source;
@@ -2887,7 +3048,8 @@ void portManager(IOService *self)
       // The priority notification was acknowledged. Wait for the full power-on
       // notification before accessing the controller or refreshing a role.
       acknowledgeHostSleep(__atomic_load_n(&gSleepUnsafe, __ATOMIC_ACQUIRE));
-      portWait(seen, 0);
+      if (job.pending()) reportReturnWait(self, job, returnDiag, source, false);
+      portWait(seen, returnDiag.deadline(job));
       continue;
     }
     if (!sleeping && slept) {
@@ -3247,7 +3409,11 @@ void portManager(IOService *self)
     } else if (a == SwitchAction::toDevice && gLoan.returning())
       job.begin(nowMs(), ending, false, detached, gSw.strict && gArgs.smmu == 2);
     if (job.pending()) {
-      advanceReturn(job, source, lease, rs, detached, loanRoute, route);
+      if (oldPhase != LoanPhase::returning) {
+        returnDiag.begin(self);
+        publishPort(self, c, ucsiOn, shared, w, v, rs, line, sizeof line);
+      }
+      advanceReturn(self, job, returnDiag, source, lease, rs, detached, loanRoute, route);
       if (job.outcome == ReturnStep::deferred && endLog.deferred()) note("usb-a2b loan return deferred: USB storage still published");
     }
     if (gLoan.phase != oldPhase) publishPort(self, c, ucsiOn, shared, w, v, rs, line, sizeof line);
@@ -3293,7 +3459,7 @@ void portManager(IOService *self)
       }
       slept = true;
       acknowledgeHostSleep(unsafeSleep);
-      portWait(seen, 0);
+      portWait(seen, returnDiag.deadline(job));
       continue;
     }
     if (gLoan.phase == LoanPhase::host && gLive.active && nowMs() >= gLive.nextPoll) {
@@ -3305,7 +3471,13 @@ void portManager(IOService *self)
     const auto earliest = [&deadline](uint64_t t) { if (t && (!deadline || t < deadline)) deadline = t; };
     if (gLoan.canBegin() && !testLoan && !holdingStatus) earliest(rs.deadline());
     if (ucsiOn) earliest(presence.deadline(nowMs()));   // a detach's confirmation, the empty port's refresh
-    if (job.pending()) earliest(nowMs() + (nowMs() < job.began + kReturnConfirmationMs ? 10 : 100));
+    if (job.pending()) {
+      const uint64_t checkedAt = nowMs();
+      const uint64_t interval = checkedAt < job.began + kReturnConfirmationMs ? 10 :
+                                checkedAt < job.began + kReturnMilestonesMs[2] ? 100 : 1000;
+      earliest(checkedAt + interval);
+      earliest(returnDiag.deadline(job));
+    }
     if (gLoan.phase == LoanPhase::host && gLive.active) {
       earliest(gLive.nextPoll);
       if (gLoan.deadline > nowMs()) earliest(gLoan.deadline);

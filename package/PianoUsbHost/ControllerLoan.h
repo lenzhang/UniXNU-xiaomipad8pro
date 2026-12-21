@@ -91,7 +91,22 @@ enum class ReturnCheckpoint : uint8_t {
   appleStart, dp, preDrain, launch, terminate, retired, drain, stop, phy, role, source, reclaim, waitReclaim, lease, complete
 };
 enum class ReturnStep : uint8_t { pending, passed, deferred, held };
-inline constexpr uint64_t kReturnConfirmationMs = 2000;
+inline constexpr uint32_t kReturnConfirmationMs = 2000;
+inline constexpr uint32_t kReturnMilestonesMs[] = {kReturnConfirmationMs, 10000, 60000};
+inline constexpr uint32_t kTerminateMilestonesMs[] = {100, 1000, kReturnConfirmationMs};
+
+struct ReturnMilestones {
+  unsigned next = 0;
+
+  template <unsigned N> uint32_t due(uint64_t elapsed, const uint32_t (&thresholds)[N])
+  {
+    return next < N && elapsed >= thresholds[next] ? thresholds[next++] : 0;
+  }
+  template <unsigned N> uint64_t deadline(uint64_t start, const uint32_t (&thresholds)[N]) const
+  {
+    return next < N ? start + thresholds[next] : 0;
+  }
+};
 
 // Owned by the port worker. A pending checkpoint is revisited in place.
 // Only a passed checkpoint advances, so a request already issued is never replayed.

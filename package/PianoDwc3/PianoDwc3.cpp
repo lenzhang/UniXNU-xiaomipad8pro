@@ -2630,6 +2630,13 @@ void handoffPark()
       gCoreClocked = true;
       gWatch.disarm();   // the controller has two users now: no cold start behind PianoUsbHost's back
       if ((gArgs.smmu != 2 || identityVerify(ask == kAskReclaimFault)) && takeover(false)) {
+        if (glueClocked()) {
+          using namespace dwc3;
+          gHal.note("hand-off: reclaim %u completed ask %u state device: GCTL %08x GSTS %08x DCTL %08x DSTS %08x "
+                    "GEVNTADR %08x%08x GEVNTSIZ %08x GEVNTCOUNT %08x",
+                    gHandoffReclaims, ask, gHal.rd(GCTL), gHal.rd(GSTS), gHal.rd(DCTL), gHal.rd(DSTS),
+                    gHal.rd(GEVNTADRHI), gHal.rd(GEVNTADRLO), gHal.rd(GEVNTSIZ), gHal.rd(GEVNTCOUNT));
+        }
         handoffSet(kHoDevice);
         return;
       }
