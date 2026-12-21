@@ -314,9 +314,9 @@ NSError* commitAndWait(id<MTLCommandBuffer> buffer)
 
 // One WindowServer-style frame: wait the previous composite, render pass,
 // signal the new composite value. attachment/drawable stay tiny and reused.
-void runVerifyFrame(id<MTLCommandQueue> queue, id<MTLTexture> attachment,
-                    id<MTLSharedEvent> waitEvent, uint64_t waitValue,
-                    id<MTLSharedEvent> signalEvent, uint64_t signalValue, NSError** error)
+id<MTLCommandBuffer> encodeVerifyFrame(id<MTLCommandQueue> queue, id<MTLTexture> attachment,
+                                      id<MTLSharedEvent> waitEvent, uint64_t waitValue,
+                                      id<MTLSharedEvent> signalEvent, uint64_t signalValue)
 {
     id<MTLCommandBuffer> buffer = [queue commandBuffer];
     require(buffer != nil, "commandBuffer returned nil");
@@ -330,12 +330,55 @@ void runVerifyFrame(id<MTLCommandQueue> queue, id<MTLTexture> attachment,
     require(encoder != nil, "renderCommandEncoderWithDescriptor returned nil");
     [encoder endEncoding];
     [buffer encodeSignalEvent:signalEvent value:signalValue];
-    *error = commitAndWait(buffer);
+    return buffer;
 }
 
 void report(const char* what)
 {
     std::printf("PASS %s\n", what);
+}
+
+void testQuietRenderCompletion(id<MTLDevice> device, id<MTLCommandQueue> queue,
+                               id<MTLTexture> attachment)
+{
+    auto* gate = [ForeignWrapperEvent new];
+    auto signal = [device newSharedEvent];
+    auto buffer = encodeVerifyFrame(queue, attachment, gate, 1, signal, 1);
+    auto completion = std::make_shared<FrameCompletion>();
+    [buffer addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+        completion->error = finished.error;
+        dispatch_semaphore_signal(completion->semaphore);
+    }];
+
+    auto& state = *gDirectDeviceState;
+    auto& renderer = piano::a830::render::unwrap(state.backend->render);
+    const auto before = renderer.batch_stats();
+    const uint64_t drains = state.renderDrains.load();
+    [buffer commit];
+    [buffer waitUntilScheduled];
+    dispatch_sync(state.worker, ^{}); // The foreign listener is now registered.
+    require(buffer.status == MTLCommandBufferStatusScheduled && signal.signaledValue == 0 &&
+                renderer.pending_count() == 0,
+            "quiet frame ran before the foreign event");
+
+    // The producer is a CPU value publication. After it, the client only
+    // observes the handler and issues no more GPU work or completion requests.
+    [gate publishValue:1];
+    require(dispatch_semaphore_wait(completion->semaphore,
+                                    dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) == 0,
+            "quiet frame did not call its completion handler");
+    const auto after = renderer.batch_stats();
+    const auto waits = after.fence_wait_calls - before.fence_wait_calls;
+    const auto polls = after.fence_poll_calls - before.fence_poll_calls;
+    const auto drained = state.renderDrains.load() - drains;
+    std::printf("quiet frame: blocking_waits=%llu drains=%llu polls=%llu\n",
+                (unsigned long long)waits, (unsigned long long)drained, (unsigned long long)polls);
+    require(completion->error == nil, "quiet frame failed: %s",
+            completion->error.localizedDescription.UTF8String);
+    require(buffer.status == MTLCommandBufferStatusCompleted && signal.signaledValue == 1,
+            "quiet frame did not publish its terminal signal at completion");
+    require(!waits && !drained && polls, "quiet frame did not retire by nonblocking poll");
+    report("quiet render retired after a foreign event with only a completion handler");
 }
 
 // Commits with a completion handler and reports whether it finished inside the
@@ -391,6 +434,7 @@ int main(int argc, char** argv)
                 texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:NO];
             id<MTLTexture> attachment = [device newTextureWithDescriptor:texture];
             require(attachment != nil, "newTextureWithDescriptor returned nil");
+            testQuietRenderCompletion(device, queue, attachment);
 
             // ================================================================
             // eventPort mach-right contract (from the brief's reference:
@@ -522,8 +566,8 @@ int main(int argc, char** argv)
                 id<MTLSharedEvent> signalEvent =
                     (frame >= 1000) ? ((frame % 2) ? secondEvent : (id<MTLSharedEvent>)wrapper) : event;
                 const uint64_t signalValue = frameValue(frame);
-                NSError* error = nil;
-                runVerifyFrame(queue, attachment, event, mainValue, signalEvent, signalValue, &error);
+                auto buffer = encodeVerifyFrame(queue, attachment, event, mainValue, signalEvent, signalValue);
+                NSError* error = commitAndWait(buffer);
                 if (error) {
                     ++failedBuffers;
                     std::fprintf(stderr, "FAIL frame %d: %s\n", frame,
