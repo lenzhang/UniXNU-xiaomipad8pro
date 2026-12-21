@@ -30,7 +30,8 @@ measure idle wakeups, since `wakeups/s` reflects the last completed counting win
 - `piano-bt=5`: the level-4 controller at fixed 3.2 Mbit/s, IBS disabled, followed by a persistent byte-stream worker and
   `/dev/cu.BLTH` (root:wheel 0600, one open). The daemon's termios/IOSSIOSPEED calls record line settings; the worker owns the
   actual hardware configuration. RX backpressure retains bytes and leaves the hardware FIFO untouched when full. BlueTool's
-  `machdep.piano_bt_power_on` read queues startup on the worker or acknowledges the already initialized controller.
+  integer write to `machdep.piano_bt_power_on` queues startup on the worker or acknowledges the already initialized controller.
+  A write waits for the worker's result. A read returns the current boot result immediately.
   The daemon's POSIX H4 close retires the session and completes after the radio is parked. A later open or BlueTool startup
   request runs the full bring-up, including the baud change, rampatch and board NVM. Publishes `bluetooth` with OSData transport
   properties and the same valid address written to HCI,

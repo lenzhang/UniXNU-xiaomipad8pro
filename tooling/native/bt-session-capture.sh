@@ -208,7 +208,7 @@ marker() {
     [[ $epoch != unavailable ]]
 }
 
-# Explicit reads only. Reading machdep.piano_bt_power_on would ask BlueTool's transport to power on.
+# Read only the counters and status values used by this capture.
 counts=$(cat <<'REMOTE'
 section() {
     printf '\n== %s ==\n' "$*"

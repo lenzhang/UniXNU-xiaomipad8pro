@@ -89,7 +89,7 @@ static struct {
     uint64_t rx_dropped;
 } bt_tty={.major=-1,.session={.boot=-1},.speed=115200};
 
-/* Native stack activity: power requests, boot-state reads, opens, speed requests. */
+/* Native stack activity: power requests, reserved, opens, speed requests. */
 volatile uint32_t qbt_transport_activity[4];
 static inline void bt_tty_count(unsigned index)
 {
@@ -466,7 +466,6 @@ static int bt_tty_boot_sysctl SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp,arg1,arg2)
     int error=0,value;
-    bt_tty_count(1);
     lck_mtx_lock(&bt_tty_lock);
     struct timespec timeout={30,0};
     while(bt_tty.session.boot<0 && !error)
@@ -476,18 +475,23 @@ static int bt_tty_boot_sysctl SYSCTL_HANDLER_ARGS
     return error?error:SYSCTL_OUT(req,&value,sizeof(value));
 }
 
-/* A sandboxed client cannot write sysctls, so reading this value requests startup and waits for the worker's result. */
+/* Reads report the current boot result. An integer write requests startup. */
 static int bt_tty_power_on_sysctl SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp,arg1,arg2)
-    int result=0;
-    if(req->newptr)return EPERM;
-    if(!req->oldptr)return SYSCTL_OUT(req,&result,sizeof(result));
+    lck_mtx_lock(&bt_tty_lock);
+    const int boot=bt_tty.session.boot;
+    lck_mtx_unlock(&bt_tty_lock);
+    int error=SYSCTL_OUT(req,&boot,sizeof(boot));
+    if(error || !req->newptr)return error;
+    int requested;
+    error=SYSCTL_IN(req,&requested,sizeof(requested));
+    if(error)return error;
     bt_tty_count(0);
     if(qbt_bt_trace_enabled)BT_LOG("[bluetooth tty] BlueTool power request begin");
-    result=bt_tty_power_on();
-    if(qbt_bt_trace_enabled)BT_LOG("[bluetooth tty] BlueTool power request end error=%d",result);
-    return SYSCTL_OUT(req,&result,sizeof(result));
+    error=bt_tty_power_on();
+    if(qbt_bt_trace_enabled)BT_LOG("[bluetooth tty] BlueTool power request end error=%d",error);
+    return error;
 }
 static int bt_uptime_sysctl SYSCTL_HANDLER_ARGS
 {
@@ -761,7 +765,8 @@ int qbt_transport_init(const struct qbt_transport_ops *ops)
     lck_mtx_unlock(&bt_tty_lock);
     bt_tty_register_oid(&bt_boot_oid,"piano_bt_boot",CTLTYPE_INT,bt_tty_boot_sysctl,"I","WCN7860 kernel bring-up result");
     bt_tty_register_oid(&bt_firmware_oid,"piano_bt_firmware",CTLTYPE_STRING,sysctl_handle_string,"A","WCN7860 firmware build label");
-    bt_tty_register_oid(&bt_power_on_oid,"piano_bt_power_on",CTLTYPE_INT,bt_tty_power_on_sysctl,"I","WCN7860 startup request");
+    bt_tty_register_oid(&bt_power_on_oid,"piano_bt_power_on",CTLTYPE_INT|CTLFLAG_WR,bt_tty_power_on_sysctl,"I",
+                        "WCN7860 boot result (write an integer to request startup)");
     bt_tty_register_oid(&bt_lemask_oid, "piano_bt_lemask", CTLTYPE_INT|CTLFLAG_WR, bt_lemask_sysctl, "I",
                         "OR LE Data Length Change and PHY Update Complete into the host LE event mask (0 off, 1 on)");
     bt_tty_register_oid(&bt_lerdy_oid, "piano_bt_lerdy", CTLTYPE_INT|CTLFLAG_WR, bt_lerdy_sysctl, "I",

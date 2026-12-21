@@ -25,10 +25,9 @@ static void trace_script(const char *script, const char *phase, int error)
                   script,phase,error,(unsigned long long)ms);
 }
 static int power_on(void) {
-    int result=EIO;size_t length=sizeof(result);
-    /* A denied request is not a controller failure: UART.SK connect also starts it. */
-    if(sysctlbyname("machdep.piano_bt_power_on",&result,&length,NULL,0))return errno==EPERM?0:errno;
-    return length==sizeof(result)?result:EIO;
+    int requested=1;
+    if(sysctlbyname("machdep.piano_bt_power_on",NULL,NULL,&requested,sizeof(requested)))return errno;
+    return 0;
 }
 static int state(void) {
     int result=EIO;size_t length=sizeof(result);
