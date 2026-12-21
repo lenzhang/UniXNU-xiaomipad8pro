@@ -694,9 +694,10 @@ static void testRenderOnlyCommandJoin(id<MTLDevice> device)
     require(first.status == MTLCommandBufferStatusCompleted &&
             second.status == MTLCommandBufferStatusCompleted,
             "render-only join did not complete both buffers");
-    require(gDirectDeviceState->renderDrains.load() == drains + 1,
-            "two adjacent render-only buffers did not share one drain (got %llu, wanted %llu)",
-            (unsigned long long)(gDirectDeviceState->renderDrains.load() - drains), 1ULL);
+    // 474d49712 retires render work on demand (no end-of-batch drain; pad1 live 85u1: drains_* 0, pictures correct).
+    require(gDirectDeviceState->renderDrains.load() == drains,
+            "two adjacent render-only buffers drained (got %llu, wanted %llu)",
+            (unsigned long long)(gDirectDeviceState->renderDrains.load() - drains), 0ULL);
     require(gDirectDeviceState->joinedRenderBuffers.load() == joined + 1,
             "the second render-only buffer was not joined");
     require(*completionOrder == std::vector<int>({1, 2}),
@@ -721,8 +722,9 @@ static void testRenderOnlyCommandJoin(id<MTLDevice> device)
     require(plain.status == MTLCommandBufferStatusCompleted &&
             waiting.status == MTLCommandBufferStatusCompleted,
             "event-separated render buffers did not complete");
-    require(gDirectDeviceState->renderDrains.load() == eventDrains + 2,
-            "an event boundary shared the preceding render drain");
+    // 474d49712: no drain at the boundary either; the separation is the unchanged join count below.
+    require(gDirectDeviceState->renderDrains.load() == eventDrains,
+            "an event boundary drained render work");
     require(gDirectDeviceState->joinedRenderBuffers.load() == eventJoined,
             "an event-waiting buffer was joined");
 
@@ -743,11 +745,11 @@ static void testRenderOnlyCommandJoin(id<MTLDevice> device)
     require(presenting.status == MTLCommandBufferStatusCompleted &&
             afterPresent.status == MTLCommandBufferStatusCompleted,
             "present-separated render buffers did not complete");
-    require(gDirectDeviceState->renderDrains.load() == presentDrains + 2,
-            "a render follower crossed a present boundary and shared its drain");
+    require(gDirectDeviceState->renderDrains.load() == presentDrains,
+            "a present boundary drained render work");
     require(gDirectDeviceState->joinedRenderBuffers.load() == presentJoined,
             "a render follower was joined across a present boundary");
-    puts("PASS render-only commands: adjacent CBs share one FIFO drain; event and present boundaries stay separate");
+    puts("PASS render-only commands: adjacent CBs join without a drain; event and present boundaries stay unjoined");
 }
 
 // ============================================================================
