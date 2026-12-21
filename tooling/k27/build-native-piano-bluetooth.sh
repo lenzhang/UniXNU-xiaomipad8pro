@@ -22,6 +22,7 @@ for t in bt_host bt_bringup_host bt_host_config_host bt_nvm_uart_unit_host poll_
   "$O/host-tests/$t" || { echo "Error: PianoBluetooth host tests failed ($t)" >&2; exit 1; }
 done
 python3 "$P/tests/run-firmware-host.py"
+python3 "$P/tests/run-sysctl-host.py"
 python3 "$D/tooling/native/piano-bluetooth/tests/test-start-runtime.py"
 # The level 1 survey headers stay store-free: no str instruction and no assignment through a volatile pointer (the kext's stores are
 # in PianoBluetooth.cpp; levels 2..4 write only through BtBringup.h's callbacks).
