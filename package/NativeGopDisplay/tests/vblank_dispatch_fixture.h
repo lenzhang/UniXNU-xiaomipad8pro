@@ -5,8 +5,10 @@
 #include "../GopRefresh.h"
 #include "../GopSubmitDiagnostics.h"
 #include "../GopTimedPresent.h"
+#include "../../PianoDp/DpObserve.h"
 #include "../../PianoDpu/DpuModes.h"
 #include "../../PianoDpu/PianoDpuFlipClient.h"
+#include "../../include/PianoDpDisplay.h"
 
 #include <cassert>
 #include <cstdio>
@@ -17,6 +19,7 @@ constexpr IOReturn kIOReturnSuccess = 0;
 constexpr IOReturn kIOReturnBadArgument = static_cast<IOReturn>(0xe00002c2);
 constexpr IOReturn kIOReturnNoResources = static_cast<IOReturn>(0xe00002be);
 constexpr IOReturn kIOReturnUnsupported = static_cast<IOReturn>(0xe00002c7);
+constexpr IOReturn kIOReturnBusy = static_cast<IOReturn>(0xe00002d5);
 constexpr IOReturn kIOReturnOffline = static_cast<IOReturn>(0xe00002d7);
 constexpr unsigned kIOMessageServicePropertyChange = 1;
 
@@ -68,13 +71,10 @@ static PianoDpu dpu;
 IOService *IOService::copyMatchingService(OSDictionary *) { return &dpu; }
 IOReturn sendCursor(IOService *, PianoDpuCursorRequest &) { return kIOReturnSuccess; }
 
-namespace pianodpd {
-constexpr const char *kScanoutFunction = "DPScanout";
-constexpr const char *kHeadWatchFunction = "PianoDpuDpHeadWatch";
-}
 namespace dp {
 IOReturn dpScanoutRequest(void *, void *, void *, OSObject *) { return kIOReturnUnsupported; }
 IOReturn dpHeadWatch(IOInterruptEventSource *, bool) { return kIOReturnSuccess; }
+bool dpScanoutIntfWords(uint64_t, pianodp::IntfWords &) { return false; }
 }
 template <class... Args> bool flipFunction(const OSSymbol *, Args...) { return false; }
 IOReturn scaleRecoveryFunction(void *, void *) { return kIOReturnUnsupported; }

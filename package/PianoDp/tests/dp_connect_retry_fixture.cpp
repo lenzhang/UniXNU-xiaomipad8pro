@@ -105,6 +105,8 @@ struct Aux {
   bool ownsRoute = true, trainedLink = true, watchRoute = true;
   unsigned closes = 0, sinkReads = 0;
   uint64_t sessionGeneration = 0;
+  uint64_t *clock = nullptr, sinkDelayMs = 0;
+  DpAuxStatus sinkReadStatus = DpAuxStatus::Ack;
   bool (*drain)(void *) = nullptr;
   void *context = nullptr;
 
@@ -130,7 +132,7 @@ struct Aux {
   bool sendVideo() { CHECK(false); return false; }
   bool quiesceVideo() { CHECK(false); return false; }
   void setSessionGeneration(uint64_t generation) { sessionGeneration = generation; }
-  // Modelled state/video-ready bits and +1 s DPCD 0x200-0x205 sample.
+  // Modelled state/video-ready bits and +1 s DPCD sample.
   DpVideoStateObs videoState() const
   {
     DpVideoStateObs v;
@@ -143,15 +145,11 @@ struct Aux {
     return v;
   }
   uint8_t sinkRevision() const { return 0x14; }
-  DpAuxStatus readSinkStatus(DpSinkStatusObs &out)
+  void readSinkStatus(DpSinkStatusObs &out)
   {
     ++sinkReads;
-    out = {};
-    out.readOk = true;
-    out.aux = DpAuxStatus::Ack;
-    const uint8_t bytes[6] = {1, 0, 0x77, 0x07, 1, 0};
-    for (size_t i = 0; i < 6; ++i) out.bytes[i] = bytes[i];
-    return out.aux;
+    if (sinkDelayMs) *clock += sinkDelayMs;
+    out = {.aux = sinkReadStatus, .sinkStatusAux = DpAuxStatus::Ack, .bytes = {1, 0, 0x77, 0x07}};
   }
 };
 
@@ -223,9 +221,11 @@ class PianoDp {
   Result fallback = Result::resources;
   unsigned terminal = 0, exhaustionLogs = 0, modeRefusals = 0, disconnects = 0;
   uint64_t now = 1000, timer = 0, published = 0;
+  bool rasterStalled = false;
 
   explicit PianoDp(size_t modes = 2)
   {
+    aux.clock = &now;
     issueTicket();
     fModes.count = modes;
     for (size_t i = 0; i < modes; ++i) fModes.modes[i] = i ? kTest1080p60 : wide;
@@ -321,12 +321,14 @@ class PianoDp {
         if (!responses.empty()) responses.pop_front();
         break;
       }
-      case Action::query:
+      case Action::query: {
         CHECK(fStreamOnline && fSession.generation() == published);
         request.head.generation = published;
         // Modelled 1080p60 stream: frame counter 2 at enable, advancing 60 frames per second.
-        request.head.frame = uint32_t(2 + (now >= fStreamEnableMs ? (now - fStreamEnableMs) * 60 / 1000 : 0));
+        const uint64_t elapsed = now >= fStreamEnableMs ? now - fStreamEnableMs : 0;
+        request.head.frame = rasterStalled ? fFrame : uint32_t(2 + elapsed * 60 / 1000);
         break;
+      }
       case Action::disconnect:
         CHECK(!fSession.current(request.generation));
         ++disconnects;
@@ -512,9 +514,9 @@ void observe()
   CHECK(dp.loggedPrefix(base + " +1s:") == 0 && dp.aux.sinkReads == 0);
   dp.tick(2000);
   CHECK(dp.logged(base + " +1s: dt 1000 ms INTF_0 frame 2 at enable, 62 now, advanced 60 (~60 frames/s)") == 1);
-  CHECK(dp.logged("D3 obs route 1 gen 1 DPCD 0x200-0x205 +1s after stream start: raw 010077070100; sink_count 1; service_vector "
-                  "0x00; lane_status 0x77 0x07 (lane0 0x7 lane1 0x7 lane2 0x7 lane3 0x0); 0x204 0x01 (align 1 link_updated 0 "
-                  "downstream_changed 0); 0x205 0x00") == 1);
+  CHECK(dp.logged("D3 obs route 1 gen 1 DPCD 0x200-0x203 +1s after stream start: raw 01007707; sink_count 1; service_vector "
+                  "0x00; lane_status 0x77 0x07 (lane0 0x7 lane1 0x7 lane2 0x7 lane3 0x0); "
+                  "0x204 unsampled (clear-on-read); 0x205 0x00") == 1);
   CHECK(dp.aux.sinkReads == 1);
   dp.tick(3000);
   CHECK(dp.loggedPrefix(base + " +1s:") == 1 && dp.aux.sinkReads == 1);
@@ -538,6 +540,36 @@ void observe()
   CHECK(dp.loggedPrefix(base + " +1s:") == 1 && dp.loggedPrefix(second + " +1s:") == 1);
   dp.tick(5000);
   CHECK(dp.aux.sinkReads == 2);
+}
+
+void observeTimeout()
+{
+  for (const uint64_t delay : {249u, 250u, 251u, 1006u}) {
+    PianoDp dp;
+    dp.responses = {Result::ok};
+    dp.start();
+    dp.aux.sinkDelayMs = delay;
+    dp.aux.sinkReadStatus = DpAuxStatus::Timeout;
+    dp.tick(2000);
+    CHECK(dp.now == 2000 + delay && dp.fFrame == 62 && dp.fLastFrameMs == 2000);
+    CHECK(dp.aux.sinkReads == 1 && dp.fStreamOnline && dp.published == 1);
+    CHECK(!dp.fConnector.invalidations && !dp.disconnects && !dp.aux.closes);
+    CHECK(dp.loggedPrefix("D3 obs route 1 gen 1 DPCD 0x200-0x203 +1s after stream start: read failed (aux Timeout)") == 1);
+    dp.tick(dp.now);
+    CHECK(dp.fFrame > 62 && dp.fStreamOnline && dp.aux.sinkReads == 1);
+  }
+
+  // A genuine stall at the sample still takes the existing teardown path.
+  PianoDp dp;
+  dp.responses = {Result::ok};
+  dp.start();
+  dp.tick(1750);
+  dp.rasterStalled = true;
+  dp.aux.sinkDelayMs = 1006;
+  dp.aux.sinkReadStatus = DpAuxStatus::Timeout;
+  dp.tick(2000);
+  CHECK(dp.aux.sinkReads == 1 && !dp.fStreamOnline && !dp.published);
+  CHECK(dp.fConnector.invalidations == 1 && dp.disconnects == 1 && dp.aux.closes == 1);
 }
 
 void terminal()
@@ -590,6 +622,7 @@ int main(int argc, char **argv)
   else if (scenario == "new-ticket") newTicket();
   else if (scenario == "refusal") refusal();
   else if (scenario == "observe") observe();
+  else if (scenario == "observe-timeout") observeTimeout();
   else if (scenario == "terminal") terminal();
   else CHECK(false);
   std::printf("PianoDp %s: %u checks passed\n", argv[1], checks);
