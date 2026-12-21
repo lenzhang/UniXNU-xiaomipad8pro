@@ -2823,6 +2823,8 @@ void advanceReturn(IOService *self, ControllerReturn &job, ReturnDiagnostics &di
       rs.rearm(nowMs());
       gLoan.retryAdmission();
     } else if (job.failedStart && !rs.failedThisConnection) gLoan.retryAdmission();
+    piano_usbc_combo_lease.hostReturned();
+    kickPortWorker();  // Re-evaluate the current connector after releasing the old loan.
   }
   note("usb-a2b loan RETURN %s", reclaimed ? "device" : "FAILED held for boot guard");
 }

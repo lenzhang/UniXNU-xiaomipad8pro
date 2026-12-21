@@ -467,6 +467,8 @@ class PianoDp : public IOService {
   DpTrainingTicket fLastTicket;
   uint64_t fRouteRetryDue = 0;
   unsigned fRouteRetries = 0;
+  uint32_t fHostReturnsSeen = 0;
+  bool fWaitingForUsb3 = false;
   static constexpr unsigned kRouteRetryMs = 250;
   static unsigned routeRetries(uint8_t pin)
   {
@@ -942,12 +944,15 @@ bool PianoDp::trainLink(const PortEvent &e, DpAuxEngine &aux, const DpTrainingTi
     ticket.armSleep(fSleep);
     if (pinInfo(e.pin).usb3) ticket.usb3 = &piano_usbc_combo_lease;
   }
+  const bool usb3WasChanging = ticket.usb3 && ticket.usb3->usb3Changing();
   const auto status = aux.trainingEvent(gArgs.train, e, ticket, fDiscovery);
   fRouteRetryDue = 0;
   // PAN can precede the USB driver's publication of a usable 2+2 route.
   // Retry only route acquisition and only while the connector still agrees.
-  if (fRouteRetries && activeDpRoute(e) && !aux.active() && !fSleep.blockLive() &&
-      (status == DpDiscoveryStatus::RouteError || (ticket.usb3 && ticket.usb3->usb3Changing())) && routeTicket.current()) {
+  const bool routeBlocked = activeDpRoute(e) && !aux.active() && !fSleep.blockLive() &&
+      (status == DpDiscoveryStatus::RouteError || usb3WasChanging || (ticket.usb3 && ticket.usb3->usb3Changing())) && routeTicket.current();
+  fWaitingForUsb3 = ticket.usb3 && routeBlocked;
+  if (fRouteRetries && routeBlocked) {
     --fRouteRetries;
     fRouteRetryDue = nowMs() + kRouteRetryMs;
   }
@@ -1199,6 +1204,7 @@ void PianoDp::run()
         const bool route = activeDpRoute(training) != 0;
         fRouteRetryDue = 0;
         fRouteRetries = route ? routeRetries(training.pin) : 0;
+        fWaitingForUsb3 = false;
         fHaveLast = route;
         if (route) {
           fLastRoute = training;
@@ -1277,9 +1283,16 @@ void PianoDp::run()
       restoreRetries = aux.close() ? 0 : kRestoreRetries;
       restoreDue = restoreRetries ? nowMs() + kRestoreRetryMs : 0;
     }
-    if (fRouteRetryDue && nowMs() >= fRouteRetryDue && !aux.active()) {
+    // A completed return can release the shared route after the retry budget has ended.
+    const uint32_t hostReturns = piano_usbc_combo_lease.hostReturns();
+    const bool hostReturned = hostReturns != fHostReturnsSeen && !fSleep.blockLive() && !aux.restorePending() &&
+                              (!fWaitingForUsb3 || !waitingForWakeSample());
+    if (hostReturned) fHostReturnsSeen = hostReturns;
+    const bool readmit = hostReturned && fWaitingForUsb3;
+    if ((readmit || (fRouteRetryDue && nowMs() >= fRouteRetryDue)) && !aux.active()) {
       fRouteRetryDue = 0;
       if (fAppliedLevel && fHaveLast && !fRefused && lastRouteCurrent()) {
+        if (readmit) fRouteRetries = routeRetries(fLastRoute.pin);
         aux.forget();
         restoreRetries = trainLink(fLastRoute, aux, fLastTicket) ? kRestoreRetries : 0;
         restoreDue = restoreRetries ? nowMs() + kRestoreRetryMs : 0;

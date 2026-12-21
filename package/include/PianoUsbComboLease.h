@@ -28,6 +28,11 @@ class PianoUsbComboLease {
   }
   bool usb3Changing() const { return word() & kUsb3Changing; }
 
+  // The host worker publishes after the controller return and lease release.
+  // DP samples this on its existing policy wake, even after route retries end.
+  void hostReturned() { __atomic_add_fetch(&hostReturns_, 1u, __ATOMIC_RELEASE); }
+  uint32_t hostReturns() const { return __atomic_load_n(&hostReturns_, __ATOMIC_ACQUIRE); }
+
   bool claimDp(bool shareUsb3, bool flipped)
   {
     // DP4: no USB3 route and no DP. DP2 sharing: exactly this orientation's USB3 route and no DP.
@@ -78,6 +83,7 @@ class PianoUsbComboLease {
   }
 
   uint32_t state_ = 0;
+  uint32_t hostReturns_ = 0;
 };
 
 // Defined by PianoPower, with one boot-lifetime instance for the board port.
