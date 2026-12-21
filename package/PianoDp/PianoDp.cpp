@@ -899,20 +899,21 @@ bool PianoDp::serviceStream()
     const IOReturn status = scanout(request);
     if (status == kIOReturnBusy) return true;
     if (status == kIOReturnSuccess && request.head.generation == fSession.generation()) {
+      const uint64_t frameSampleMs = nowMs();
       if (request.head.frame != fFrame) {
         fFrame = request.head.frame;
-        fLastFrameMs = nowMs();
+        fLastFrameMs = frameSampleMs;
         if (fLastFrameMs >= fFrameReportDue) {
           setProperty("piano-dp-stream-frame", fFrame, 32);
           fFrameReportDue = fLastFrameMs + 1000;
         }
       }
-      if (fObservePending && fObserveGeneration == fSession.generation() && nowMs() >= fObserveDue) {
+      if (fObservePending && fObserveGeneration == fSession.generation() && frameSampleMs >= fObserveDue) {
         // Lane 2 +1 s reading, once per stream generation (read only; a failed AUX read is logged).
         fObservePending = false;
         const DpObsContext ctx{fTicket.generation, fSession.generation()};
         DpObsLine line;
-        formatOneSecondFrameLine(line, ctx, nowMs() - fStreamEnableMs, fFrameAtEnableValid, fFrameAtEnable, request.head.frame);
+        formatOneSecondFrameLine(line, ctx, frameSampleMs - fStreamEnableMs, fFrameAtEnableValid, fFrameAtEnable, request.head.frame);
         note("%s", line.text);
         DpSinkStatusObs sink;
         fAux->readSinkStatus(sink);
@@ -920,7 +921,8 @@ bool PianoDp::serviceStream()
         formatSinkStatusLine(line, ctx, "+1s after stream start", sink, fAux->sinkRevision());
         note("%s", line.text);
       }
-      if (nowMs() - fLastFrameMs < 250) return true;
+      // The AUX observation can block. Judge the frame at the time it was sampled.
+      if (frameSampleMs - fLastFrameMs < 250) return true;
     }
   }
   IOSimpleLockLock(fLock);
