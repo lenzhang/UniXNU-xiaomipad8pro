@@ -106,9 +106,9 @@ those of its newest submit, never of another process's work.
 @@ -1521,3 +1576,5 @@
     if (bo->map && bo->darwin_token)
        TU_RMV(bo_unmap, dev, bo);
-    TU_RMV(bo_destroy, dev, bo);
 +   if (bo->never_unmap && !bo->darwin_token)
 +      darwin_writes_remove(bo->darwin_handle);
+    TU_RMV(bo_destroy, dev, bo);
 @@ -1774,6 +1831,46 @@
     }
     dw.inflight[dw.inflight_count++] = fence;
