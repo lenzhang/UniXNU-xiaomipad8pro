@@ -127,6 +127,28 @@ printf '%s\\n' '--live done: ok' 'startup handoff complete' > "$LIVE_LOG"
         (self.scratch / '.piano-update.empty').mkdir()
         self.assertEqual(REHEARSAL['rollback_target'](stage, wanted), self.scratch / '.piano-update.rollback')
 
+    def test_rollback_holds_the_installers_lock_through_publication(self):
+        root = self.scratch / 'root'
+        active = root / REHEARSAL['STAGING']
+        work = active.parent / '.piano-update.target'
+        wanted = work / 'new'
+        wanted.mkdir(parents=True)
+        (wanted / 'SHA256SUMS').write_text('predecessor pins')
+        (root / REHEARSAL['STATE']).mkdir(parents=True)
+        guard = '''set -eu
+exec 7>> "$PIANO_USERLAND_LOCK_HELD"
+if /usr/bin/lockf -s -t 0 7; then exit 1; fi
+/usr/bin/lockf -s -t 0 9
+'''
+        installer = self.scratch / 'install-rollback.sh'
+        installer.write_text(guard + '''test -f "$PIANO_USERLAND_STAGE/SHA256SUMS"
+printf '%s\\n' '--live done: ok'
+''')
+        (work / 'publish.sh').write_text(guard + 'mv "$2/new" "$1"\n')
+        REHEARSAL['resume_installer'](self.scratch, dict(os.environ), self.scratch / 'apply-update.sh',
+                                      wanted, forward=False)
+        self.assertEqual((active / 'SHA256SUMS').read_text(), 'predecessor pins')
+
     @unittest.skipUnless(Path('/sbin/sha256sum').is_file(), 'native macOS checksum utility')
     def test_native_checksum_adapter_preserves_release_checks(self):
         adapter = self.scratch / 'shasum'

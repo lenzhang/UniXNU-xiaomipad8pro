@@ -426,7 +426,8 @@ def resume_installer(work, env, production, wanted, *, forward):
     else:
         update = rollback_target(active, wanted)
         lock = root / STATE / 'install.lock'
-        result = cmd(['/usr/bin/lockf', '-k', '-t', '0', lock, '/bin/sh', '-ec',
+        result = cmd(['/bin/sh', '-ec',
+                      'exec 9>> "$1"\n/usr/bin/lockf -s -t 0 9\n'
                       'export PIANO_USERLAND_LOCK_HELD="$1" PIANO_USERLAND_STAGE="$2/new"\n'
                       '/bin/sh "$3" --live\n/bin/sh "$2/publish.sh" "$4" "$2"',
                       'replay-rollback', lock, update, production.with_name('install-rollback.sh'), active],
