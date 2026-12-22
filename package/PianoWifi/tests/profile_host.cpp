@@ -39,14 +39,20 @@ static void installedAttach(uint32_t level, uint32_t translated, uint32_t l8)
   CHECK(level == 8 && translated == 1 && (l8 & kL8Rings));
   DmaConfig dma;
   dma.level = level;
-  dma.imageSegments = 30;
-  dma.phyBytes = 512u << 10;
+  // OS4.0.5 pinned AMSS, PHY and AUX inputs with the installed DMA defaults.
+  dma.imageSegments = (6930496 - kMhiSblBytes + kMhiSegBytes - 1) / kMhiSegBytes;
+  dma.phyBytes = 290816;
+  dma.auxBytes = 61440;
+  dma.crashDump = true;
+  dma.msiSink = true;
   dma.mode = level >= 6;
   dma.rx = kPreDefault & kPreRxRings;
   dma.dp = l8 & kL8Rings;
+  dma.reoPool = true;
   const uint32_t bytes = dmaWindowBytes(dma);
   const uint32_t extra = packetIovaBytes(level, kPreDefault);
   CHECK(bytes && extra == 6142 * iova::kPageBytes);
+  if (!bytes || !extra) return;
   constexpr uint64_t tablePa = 0x880000000ull;
   constexpr uint64_t dramTop = 0xe00000000ull;
   std::map<uint32_t, uint32_t> registers{
@@ -74,6 +80,13 @@ static void installedAttach(uint32_t level, uint32_t translated, uint32_t l8)
   CHECK(!iova::apply(plan, kStreamEndpoint, tablePa, read, write, [] { return true; }));
   CHECK(read(iova::s2crOffset(plan.slot)) == plan.bank);
   CHECK(!read(plan.cb + iova::kCbFsr));
+  // Leaves at both ends of the reserved suffix must be reachable when used.
+  uint64_t *packetLeaves = table.data() + 2 * iova::kTableEntries + bytes / iova::kPageBytes;
+  constexpr uint64_t txPa = 0x8a0000000ull, rxPa = txPa + iova::kPageBytes;
+  packetLeaves[0] = iova::readOnlyPageDesc(txPa);
+  packetLeaves[extra / iova::kPageBytes - 1] = iova::pageDesc(rxPa);
+  CHECK(iova::translate(window, uint64_t(window.base) + bytes) == txPa);
+  CHECK(iova::translate(window, uint64_t(window.base) + window.bytes - iova::kPageBytes) == rxPa);
 }
 
 int main(int argc, char **argv)
