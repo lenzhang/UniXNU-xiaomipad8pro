@@ -1,7 +1,7 @@
 Subject: [PATCH] k27: a generation of the cache attributes of a VM object's pages, for DMA readers
 
-The display controller reads memory without snooping the CPU caches. PianoDpu read the attributes of all 6675 pages of
-the surface twice for each flip, only to learn that they had not changed.
+The display controller reads memory without snooping the CPU caches. PianoDpu read the attributes of all pages of
+the surface (6832) at each flip, only to learn that they had not changed.
 
 struct vm_object gets wimg_generation: 0 while there is no answer, else a value from one counter that is never used
 twice. vm_object_iopl_request arms it. Every place where the VM changes the attribute of a page that is in an object
@@ -64,14 +64,14 @@ diff --git a/iokit/IOKit/IOSubMemoryDescriptor.h b/iokit/IOKit/IOSubMemoryDescri
 diff --git a/iokit/Kernel/IOMemoryDescriptor.cpp b/iokit/Kernel/IOMemoryDescriptor.cpp
 --- a/iokit/Kernel/IOMemoryDescriptor.cpp
 +++ b/iokit/Kernel/IOMemoryDescriptor.cpp
-@@ -83,6 +83,7 @@ __BEGIN_DECLS
- #include <kern/thread.h>
+@@ -84,6 +84,7 @@ __BEGIN_DECLS
  #if HAS_MTE
  #include <vm/vm_memtag.h>
-+#include <arm64/piano_vm_kpi.h>
  #endif /* HAS_MTE */
++#include <arm64/piano_vm_kpi.h>
  #include <sys/vnode.h>
  
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 @@ -5188,6 +5189,58 @@ IOGeneralMemoryDescriptor::complete(IODirection forDirection)
  	return kIOReturnSuccess;
  }
