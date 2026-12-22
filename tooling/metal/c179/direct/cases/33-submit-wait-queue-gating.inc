@@ -108,7 +108,7 @@ struct WorkerGate {
     dispatch_semaphore_t release = dispatch_semaphore_create(0);
 };
 
-void encodeDeallocatorGate(id<MTLDevice> device, id<MTLCommandBuffer> cb, const std::shared_ptr<WorkerGate>& gate)
+void encodeDeallocatorGate(id<MTLDevice> device, id<MTLCommandBuffer> cb, std::shared_ptr<WorkerGate> gate)
 {
     const size_t page = getpagesize();
     void* pages = mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -154,6 +154,13 @@ struct AsyncSubmitWait {
     std::atomic<BOOL> accepted{NO};
     std::atomic<unsigned> rendersAtReturn{0};
     std::atomic<MTLCommandBufferStatus> statusAtReturn{MTLCommandBufferStatusNotEnqueued};
+
+    ~AsyncSubmitWait()
+    {
+        // An assertion can unwind while the worker's bounded gate is still active.
+        if (thread.joinable())
+            thread.join();
+    }
 
     void start(id<MTLCommandBuffer> cb)
     {
@@ -269,8 +276,12 @@ void testOutOfOrderEnqueueCommit(id<MTLDevice> device, id<MTLTexture> target)
     // b0 finished; b1 is now running and paused in its deallocator.
     require(dispatch_semaphore_wait(b1Gate->entered, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0,
             "dm33 out-of-order b1 did not start");
-    require(!waitB2.returned.load(std::memory_order_acquire),
-            "dm33 b2 returned before b1 finished");
+    if (waitB2.returned.load(std::memory_order_acquire)) {
+        std::fprintf(stderr, "dm33 b2 returned while b1 held: renders %u -> %u, status %lu, accepted %d\n",
+                rendersBeforeB2, waitB2.rendersAtReturn.load(),
+                static_cast<unsigned long>(waitB2.statusAtReturn.load()), int(waitB2.accepted.load()));
+        require(false, "dm33 b2 returned before b1 finished");
+    }
 
     const unsigned rendersBeforeB3 = readStats().renders;
     id<MTLCommandBuffer> b3 = [q commandBuffer];
