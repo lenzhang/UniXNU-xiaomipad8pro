@@ -101,7 +101,7 @@ struct Connection {
 };
 /* The publish shell's registry, its three locks and the parts of a connection's life that touch them. */
 struct Shell {
-    std::mutex lock,submitLocks[2];
+    std::mutex lock,submitLocks[4];   /* the registry's; one per NativeAdrenoSubmitLock */
     NativeAdrenoVm vm;
     NativeAdrenoSmmuContext smmu;
     NativeAdrenoRing ring;
