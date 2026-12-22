@@ -6,7 +6,8 @@
  *     并检查同一地址空间里没有两个寄存器重叠、每个寄存器都落在自己的窗口里。
  * run-host-tests.py 以 C11 编译本文件；C++ 编译命令：
  *   xcrun clang++ -x c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined tests/test_a830regs.c -o <out>
- * 可选参数：docs/inputs/regs 目录（默认按 __FILE__ 推算）。 */
+ * 可选参数：--skip-mesa（只跑不依赖输入文件的布局与取值检查，Mesa 比对跳过），以及 docs/inputs/regs 目录
+ * （默认按 __FILE__ 推算）。 */
 #include "../A830Regs.h"
 #include "../platform/sm8750/Sm8750GpuPower.h"
 #include "../platform/sm8750/Sm8750Rpmh.h"
@@ -272,8 +273,9 @@ static unsigned check_against_mesa(const char *dir)
     return matched;
 }
 
-static void check_layout(void)
+static unsigned check_layout(void)
 {
+    unsigned checks = 0;
     /* 同一地址空间里互不重叠；每个寄存器落在自己的窗口里；reg64 的 _HI 在下一字 */
     for (size_t a = 0; a < CHECK_COUNT; ++a) {
         const RegCheck *x = &kChecks[a];
@@ -281,10 +283,12 @@ static void check_layout(void)
         int inside = x->space == SpaceGpu ? A830_GPU_REG_IN_WINDOW(last) :
                      x->space == SpaceGmu ? (A830_GMU_REG_IN_WINDOW(x->value) && A830_GMU_REG_IN_WINDOW(last)) :
                      A830_RSCC_REG_BYTE(last) < A830_RSCC_BYTES;
+        ++checks;
         if (!inside)
             fail(x->macro, "outside its window");
         for (size_t b = a + 1; b < CHECK_COUNT; ++b) {
             const RegCheck *y = &kChecks[b];
+            ++checks;
             if (x->space == y->space && x->value < y->value + y->span && y->value < x->value + x->span) {
                 char detail[160];
                 snprintf(detail, sizeof(detail), "overlaps %s", y->macro);
@@ -309,37 +313,49 @@ static void check_layout(void)
         {A830_SMMU_CB_TTBR0 / 4u, A830_SMMU_CB_TTBR0_HI / 4u}, {A830_SMMU_CB_TTBR1 / 4u, A830_SMMU_CB_TTBR1_HI / 4u},
         {A830_SMMU_CB_FAR / 4u, A830_SMMU_CB_FAR_HI / 4u}, {A830_SMMU_GR0_SGFAR / 4u, A830_SMMU_GR0_SGFAR_HI / 4u},
     };
-    for (size_t i = 0; i < sizeof(hi_pairs) / sizeof(hi_pairs[0]); ++i)
+    for (size_t i = 0; i < sizeof(hi_pairs) / sizeof(hi_pairs[0]); ++i) {
+        ++checks;
         if (hi_pairs[i][1] != hi_pairs[i][0] + 1u)
             fail("reg64", "high word is not the next dword");
-    for (unsigned n = 0; n < A8XX_RSCC_TCS_COUNT; ++n)
+    }
+    for (unsigned n = 0; n < A8XX_RSCC_TCS_COUNT; ++n) {
+        ++checks;
         if (A8XX_RSCC_TCS_DRV0_STATUS(n) != kInputTcs[n])
             fail("A8XX_RSCC_TCS_DRV0_STATUS", "differs from the power-gmu input table");
+    }
     /* 64 位失效寄存器必须 8 字节对齐（单条 str x），32 位的不能被 64 位写跨进相邻字 */
     const uint32_t tlbi64[] = {A830_SMMU_CB_TLBIVA, A830_SMMU_CB_TLBIVAA, A830_SMMU_CB_TLBIVAL, A830_SMMU_CB_TLBIVAAL};
-    for (size_t i = 0; i < sizeof(tlbi64) / sizeof(tlbi64[0]); ++i)
+    for (size_t i = 0; i < sizeof(tlbi64) / sizeof(tlbi64[0]); ++i) {
+        ++checks;
         if (tlbi64[i] % 8u)
             fail("SMMU TLBI", "64-bit invalidation register not 8-byte aligned");
+    }
+    return checks;
 }
 
-static void check_values(void)
+static unsigned check_values(void)
 {
+    unsigned checks = 0;
     /* GMU 档 g = 下标 + 1：ACD 有值的档恰好是 HFI ACD 表的 enable_by_level */
     uint32_t acd = 0;
     for (unsigned i = 0; i < (unsigned)Sm8750DtGpuCommonCount; ++i)
         if (Sm8750DtGpuCommonLevels[i].acd)
             acd |= 1u << (i + 1u);
+    ++checks;
     if (acd != A830_HFI_ACD_ENABLE_BY_LEVEL)
         fail("A830_HFI_ACD_ENABLE_BY_LEVEL", "differs from the common level table");
     const Sm8750GpuLevel *initial = &Sm8750DtGpuCommonLevels[Sm8750DtGpuCommonInitial];
+    ++checks;
     if (initial->khz != 222000u || initial->bus != A830_GMU_INITIAL_BUS)
         fail("A830_GMU_INITIAL_LEVEL", "initial level is not 222 MHz / bus 2");
+    ++checks;
     if (Sm8750DtDdrKbps[A830_DDR_BOOT_LEVEL] != A830_DDR_TOP_KBPS || Sm8750DtDdrKbps[7] != A830_ACV_PERFMODE_KBPS ||
         Sm8750DtDdrKbps[6] >= A830_ACV_PERFMODE_KBPS)
         fail("DDR levels", "top level or ACV perfmode threshold differs from the generated table");
     /* HFI 头编码可逆 */
     for (uint32_t seq = 0; seq < 0x1000u; seq += 0x111u) {
         uint32_t h = A830_HFI_HDR(A830_HFI_H2F_GX_BW_PERF_VOTE, A830_HFI_MSG_ACK, A830_HFI_GX_BW_PERF_VOTE_DWORDS, seq);
+        ++checks;
         if (A830_HFI_HDR_ID(h) != A830_HFI_H2F_GX_BW_PERF_VOTE || A830_HFI_HDR_TYPE(h) != A830_HFI_MSG_ACK ||
             A830_HFI_HDR_DWORDS(h) != A830_HFI_GX_BW_PERF_VOTE_DWORDS || A830_HFI_HDR_SEQ(h) != seq || (h & A830_HFI_HDR_RECORD))
             fail("A830_HFI_HDR", "does not decode back");
@@ -348,26 +364,43 @@ static void check_values(void)
     for (uint32_t sid = 0; sid < 8u; ++sid) {
         int gmu = A830_SMMU_SMR_COVERS(A830_SMMU_SMR(A830_SID_GMU, 0), sid) ? 1 : 0;
         int any = A830_SMMU_SMR_COVERS(A830_SMMU_SMR(0, 0x7FFF), sid) ? 1 : 0;
+        ++checks;
         if (gmu != (sid == A830_SID_GMU) || !any || A830_SMMU_SMR_COVERS(A830_SMMU_SMR(0, 0x7FFF) & ~A830_SMMU_SMR_VALID, sid))
             fail("A830_SMMU_SMR_COVERS", "wrong match");
     }
     /* 换算宏与 ARCH 0.3 的例子 */
+    ++checks;
     if (A830_GMU_REG_BYTE(A8XX_GMUCX_CM3_SYSRESET) != 0x47000u || A830_GPU_REG_PHYS(A8XX_GMUCX_CM3_SYSRESET) != 0x3D7E000ull ||
         A830_GMU_PHYS + A830_GMU_REG_BYTE(A8XX_GMUCX_CM3_SYSRESET) != A830_GPU_REG_PHYS(A8XX_GMUCX_CM3_SYSRESET) ||
         A830_CX_MISC_PHYS + A830_CX_MISC_REG_BYTE(A8XX_CX_MISC_AO_COUNTER_LO) != A830_GPU_REG_PHYS(A8XX_CX_MISC_AO_COUNTER_LO))
         fail("window helpers", "physical address mismatch");
+    return checks;
 }
 
 int main(int argc, char **argv)
 {
+    const char *dirArg = 0;
+    int skipMesa = 0;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--skip-mesa") == 0)
+            skipMesa = 1;
+        else if (!dirArg)
+            dirArg = argv[i];
+        else {
+            fprintf(stderr, "usage: %s [--skip-mesa] [docs/inputs/regs dir]\n", argv[0]);
+            return 2;
+        }
+    }
     char dir[1024];
-    if (argc > 1)
-        snprintf(dir, sizeof(dir), "%s", argv[1]);
+    if (dirArg)
+        snprintf(dir, sizeof(dir), "%s", dirArg);
     else
         default_dir(dir, sizeof(dir));
-    unsigned matched = check_against_mesa(dir);
-    check_layout();
-    check_values();
+    unsigned matched = 0;
+    if (!skipMesa)
+        matched = check_against_mesa(dir);
+    const unsigned layout = check_layout();
+    const unsigned values = check_values();
     if (failures) {
         printf("%d failure(s)\n", failures);
         return 1;
@@ -377,8 +410,16 @@ int main(int argc, char **argv)
 #else
     const char *language = "C";
 #endif
-    printf("PASS: A830Regs.h (%s) standalone with the sm8750 platform headers; %u/%u offsets match docs/inputs/regs "
-           "(RSCC TCS +%u as KGSL), no overlaps, windows and design values asserted\n",
-           language, matched, (unsigned)CHECK_COUNT, (unsigned)A8XX_RSCC_MESA_TCS_DELTA);
+    if (skipMesa)
+        printf("PASS: A830Regs.h (%s) standalone with the sm8750 platform headers; Mesa comparison skipped "
+               "(docs/inputs/regs not published); %u layout checks (%u register entries) and %u value checks, "
+               "no overlaps, windows and design values asserted\n",
+               language, layout, (unsigned)CHECK_COUNT, values);
+    else
+        printf("PASS: A830Regs.h (%s) standalone with the sm8750 platform headers; %u/%u offsets match docs/inputs/regs "
+               "(RSCC TCS +%u as KGSL); %u layout checks (%u register entries) and %u value checks, "
+               "no overlaps, windows and design values asserted\n",
+               language, matched, (unsigned)CHECK_COUNT, (unsigned)A8XX_RSCC_MESA_TCS_DELTA, layout,
+               (unsigned)CHECK_COUNT, values);
     return 0;
 }

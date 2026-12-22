@@ -13,8 +13,8 @@ Known differences on piano, reported as KNOWN and not as failures:
   test_sha256 gen80000_{sqe,aqe,zap}: the test also requires the image to equal Adreno830's built-in pin table
       (NativeAdrenoFirmware.cpp), which is the 13T's; nothing in the driver uses that table (S0 checks the board's pins, which are
       piano's). The GMU image is identical to the 13T's and passes in full.
-test_a830regs is the host runner's expected skip (needs upstream docs/inputs/regs (not published)); it is not a failure to
-report as known.
+test_a830regs runs its layout and value checks; only its Mesa comparison is the host runner's expected skip (needs
+upstream docs/inputs/regs (not published)); it is not a failure to report as known.
 
 test_userclient runs whole in both passes since 2026-11-12: its iPadOS client lists and upstream's 16 GiB window layout are left out of
 the ADRENO830_MACOS pass (the macOS lists have their structural check, macos_lists below: every entry matches as proc_selfname gives

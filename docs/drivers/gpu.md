@@ -25,26 +25,25 @@ Chrome on RAM boots remains pending.
 
 ## Hang recovery and render-server replacement
 
-A watchdog or CP report holds submissions. The recovery worker closes connection admission before resetting the GPU. A sleeping fence waiter wakes and can retry. Once the GPU stops, the first outstanding submit identifies the culprit by connection token. That token matters because the kernel and the render server share queue range zero. Only the owning connection gets device loss. Replay preserves innocent fences and uses fence-only packets for later work of the lost context. An unsafe replay plan, failed reset or exhausted restart budget takes the device offline. The service thread retries when the restart budget next allows it. A failed timed restart waits another window.
+A hang costs the queue it happened in. The kernel holds submissions, takes a snapshot, stops the GPU and then decides. The job the CP stood in is given up, and with it what that queue still had in line. Every other queue goes on, those of the same program included: jobs that were on a ring run again and the rest stays in line, each with the fence it was given. A discarded fence passes and answers `NativeAdrenoAbiFenceDiscarded`. Blame needs a sign that a shader ran. Without one (a lost doorbell, a failed GMU) nobody loses a job, unless the CP stands in the same job at the next recovery too. A program that hangs the GPU three times, each within 60 s of the last, loses all its jobs and gets no more, except WindowServer. A closed program's job ends like any other; when only such jobs are left and one does not end, the kernel restarts the GPU for it. No number of recoveries takes the GPU offline. A restart that fails does, until a program leaves or opens the device. After onepluspad-2pro-macos `4cd6dacb`.
 
 The installed GPU context bank is polled every 5 ms while work is outstanding. Its SCTLR terminates faulting accesses and allows later ones to proceed while the fault is pending. The driver clears FSR and explicitly terminates a stalled request through RESUME. A faulted read can supply invalid data and a faulted write is dropped. The fence can still retire, and the termination spends no recovery budget. The watchdog handles a job that stops making progress. The per-boot read-back in `machdep.piano_gpu_state` includes `smmu_faults`, `faults_terminated`, `recoveries` and `lost_events`.
 
 | Comparison | Qualcomm KGSL | Linux msm | PianoA830 |
 |---|---|---|---|
-| Same — fault attribution and snapshot | Records a context fault, snapshots and applies the guilty-context policy. [adreno_hwsched.c:2180–2205](https://github.com/qualcomm-linux/kgsl/blob/059b0b0b90f4fa3e2c24346cae1bd387f102d065/adreno_hwsched.c#L2180-L2205) | Looks up the stalled submit and increments its queue fault count. [msm_gpu.c:511–550](https://github.com/yzddmr6/linux-sm8750/blob/d9d5ae101a165f681bc870ee54938ac351a16634/drivers/gpu/drm/msm/msm_gpu.c#L511-L550) | Captures BR/BV and SMMU state. A client hang invalidates the owning connection. |
-| Same — preserve innocent work | Retires completed or invalid-context commands and resubmits eligible commands. [adreno_hwsched.c:1828–1865](https://github.com/qualcomm-linux/kgsl/blob/059b0b0b90f4fa3e2c24346cae1bd387f102d065/adreno_hwsched.c#L1828-L1865) | Advances the hung ring by one fence, retires the culprit and resubmits the remainder. An unusable VM supplies zero commands. [msm_gpu.c:599–641](https://github.com/yzddmr6/linux-sm8750/blob/d9d5ae101a165f681bc870ee54938ac351a16634/drivers/gpu/drm/msm/msm_gpu.c#L599-L641) | Restarts at the culprit fence and replays other contexts in order. |
-| Different — reset and throttle | Can request a context soft reset, throttle faults, or cold-boot the GMU and replay. [adreno_hwsched.c:2083–2094, 2303–2320](https://github.com/qualcomm-linux/kgsl/blob/059b0b0b90f4fa3e2c24346cae1bd387f102d065/adreno_hwsched.c#L2303-L2320) · [adreno_gen8_hwsched.c:1584–1632](https://github.com/qualcomm-linux/kgsl/blob/059b0b0b90f4fa3e2c24346cae1bd387f102d065/adreno_gen8_hwsched.c#L1584-L1632) | a6xx_recover performs the hardware reset under the worker's retirement/replay sequence. [a6xx_gpu.c:1635–1684](https://github.com/yzddmr6/linux-sm8750/blob/d9d5ae101a165f681bc870ee54938ac351a16634/drivers/gpu/drm/msm/adreno/a6xx_gpu.c#L1635-L1684) | Forces off and restarts the GMU/CP. Two charged hangs block new opens by that application name. A third GPU hang within 60 s takes the device offline until a retry succeeds. |
-| Missing — firmware attribution and compositor slots | Gen8 can obtain context IDs from the firmware fault packet. [adreno_hwsched.c:2246–2268](https://github.com/qualcomm-linux/kgsl/blob/059b0b0b90f4fa3e2c24346cae1bd387f102d065/adreno_hwsched.c#L2246-L2268) | DRM uses submit queues and VM references. [msm_gpu.c:531–556](https://github.com/yzddmr6/linux-sm8750/blob/d9d5ae101a165f681bc870ee54938ac351a16634/drivers/gpu/drm/msm/msm_gpu.c#L531-L556) | Infers the owner from the stopped single ring. WindowServer's reserved slot is local policy. Reopen retries releaseAll on closed connections under the registry lock before a replacement can acquire slot 0. |
+| Same — fault attribution and snapshot | Records a context fault, snapshots and applies the guilty-context policy. [adreno_hwsched.c:2180–2205](https://github.com/qualcomm-linux/kgsl/blob/059b0b0b90f4fa3e2c24346cae1bd387f102d065/adreno_hwsched.c#L2180-L2205) | Looks up the stalled submit and increments its queue fault count. [msm_gpu.c:511–550](https://github.com/yzddmr6/linux-sm8750/blob/d9d5ae101a165f681bc870ee54938ac351a16634/drivers/gpu/drm/msm/msm_gpu.c#L511-L550) | Captures BR/BV and SMMU state. A hang ends the queue's jobs, not the connection. |
+| Same — preserve innocent work | Retires completed or invalid-context commands and resubmits eligible commands. [adreno_hwsched.c:1828–1865](https://github.com/qualcomm-linux/kgsl/blob/059b0b0b90f4fa3e2c24346cae1bd387f102d065/adreno_hwsched.c#L1828-L1865) | Advances the hung ring by one fence, retires the culprit and resubmits the remainder. An unusable VM supplies zero commands. [msm_gpu.c:599–641](https://github.com/yzddmr6/linux-sm8750/blob/d9d5ae101a165f681bc870ee54938ac351a16634/drivers/gpu/drm/msm/msm_gpu.c#L599-L641) | Puts every other queue's jobs back in line, with their fences. |
+| Different — reset and throttle | Can request a context soft reset, throttle faults, or cold-boot the GMU and replay. [adreno_hwsched.c:2083–2094, 2303–2320](https://github.com/qualcomm-linux/kgsl/blob/059b0b0b90f4fa3e2c24346cae1bd387f102d065/adreno_hwsched.c#L2303-L2320) · [adreno_gen8_hwsched.c:1584–1632](https://github.com/qualcomm-linux/kgsl/blob/059b0b0b90f4fa3e2c24346cae1bd387f102d065/adreno_gen8_hwsched.c#L1584-L1632) | a6xx_recover performs the hardware reset under the worker's retirement/replay sequence. [a6xx_gpu.c:1635–1684](https://github.com/yzddmr6/linux-sm8750/blob/d9d5ae101a165f681bc870ee54938ac351a16634/drivers/gpu/drm/msm/adreno/a6xx_gpu.c#L1635-L1684) | Forces off and restarts the GMU/CP. The third hang of one program, each within 60 s of the last, bars that program. |
+| Missing — firmware attribution and compositor slots | Gen8 can obtain context IDs from the firmware fault packet. [adreno_hwsched.c:2246–2268](https://github.com/qualcomm-linux/kgsl/blob/059b0b0b90f4fa3e2c24346cae1bd387f102d065/adreno_hwsched.c#L2246-L2268) | DRM uses submit queues and VM references. [msm_gpu.c:531–556](https://github.com/yzddmr6/linux-sm8750/blob/d9d5ae101a165f681bc870ee54938ac351a16634/drivers/gpu/drm/msm/msm_gpu.c#L531-L556) | Takes the owner from the job on the ring the CP stood in. WindowServer's reserved slot is local policy. Reopen retries releaseAll on closed connections under the registry lock before a replacement can acquire slot 0. |
 
 Before the first recovery, opens and closes follow the kext12 slot policy. The first render-server open takes slot 0 and its mailbox. After a clean close the same PID can immediately acquire both again. A persistent slot-0 orphan gets one zero-timeout teardown attempt and a busy result. Only an orphan that participated in a completed reset can extend the replacement wait. The render open/close console records identify the connection and slot, sleeps, teardown status and producer/mailbox grants. Physical panel publication separately requires NativeGopDisplay to verify the DPU mode during framebuffer startup.
 
-The release watchdog defaults to 2 s on this board. An explicit `piano-gpu-hang-ms=0` also selects 2 s. The latest `GPU recovery event` in `machdep.piano_gpu_recovery` includes the outcome, cause, reason, culprit PID and name, captured fault address, elapsed microseconds, innocent submits replayed and orphans freed during reopen. The unified log emits up to eight such lines per minute. An unknown address means neither captured context bank reported a fault. An unknown owner means the driver could not attribute the event. The existing `machdep.piano_gpu_recovery_replay=0` selects the legacy fail-all-in-flight policy for a hang. The default is 1.
+The watchdog looks every 250 ms and calls a hang after 500 ms in which no job of a ring advanced and the shader cores were idle. The service thread asks a long job on its own to make room for a moment. A shader that keeps the cores busy is waited for, however long another program's switch waits for it: from outside, one that ends in 8 s looks like one that never does. Only the GPU's own hang detector (RBBM, `A830FaultHang`) ends the second kind. The latest `GPU recovery event` in `machdep.piano_gpu_recovery` includes the outcome, cause, reason, culprit PID and name, captured fault address, elapsed microseconds, innocent submits replayed and orphans freed during reopen. The unified log emits up to eight such lines per minute. An unknown address means neither captured context bank reported a fault. An unknown owner means the driver could not attribute the event.
 
 ## Host audit for OWNER-GOAL-GPU-1650 (2026-11-28)
 
 The daily profile keeps `piano-gpu=2 piano-gpu-daily=1 piano-gpu-r3b=1`. Its `piano-gpu-user-vm=1` is retired (IMPL-WP5, 2026-12-08): the kext no longer reads the argument and prints no `gpu bo backing: user fallback` line.
-The board supplies the hang interval to both watchdogs and bounds it to 1000–60000 ms. The audit exercised 10000 ms and three
-wire workers. The docked thermal table, qualification limits and external ceiling slots retain their existing settings.
+The audit exercised three wire workers. The docked thermal table, qualification limits and external ceiling slots retain their existing settings.
 
 | Path | Finding and repair |
 | --- | --- |
@@ -54,7 +53,7 @@ wire workers. The docked thermal table, qualification limits and external ceilin
 | Watchdog, GMU and DCVS | Recovery closes admission, drains host register and table access, checks force-off and GX-off proof, initializes HFI, and resets the CP ring before replay. A timed-out register or table operation, failed force-off, failed HFI init or failed ring reset leaves the device lost and preserves backing whose safety is uncertain. A successful daily recovery starts at the qualification low vote, carries the acknowledged GMU vote into DCVS, and can replay innocent jobs with their original fences. Existing restart and external thermal ceilings still bound the next vote. |
 
 The sanitizer fixtures exercise four concurrent client cores through 120 submission bursts, ring and fence rollover, a simulated
-abrupt close with a pending job, delayed teardown, TLB sync and VA reuse. The replay fixture triggers the watchdog at 10 seconds on
+abrupt close with a pending job, delayed teardown, TLB sync and VA reuse. The recovery fixture triggers the watchdog on
 either side of rollover and checks a capped restart, innocent-client replay and fresh work after recovery. The wire fixture blocks
 all three workers, cancels a client during prepare, injects an allocation failure in another batch and accounts for every descriptor.
 
@@ -98,8 +97,7 @@ Hardware qualification needs matched control and fix-image evidence:
 The design, boot arguments, test plans and measurements below describe the builds under test at the time.
 
 Status 2026-11-11: `package/PianoA830` is in the native kext list (`configs/k27-native-kexts.txt`), inert unless `piano-gpu=N`.
-Late on 2026-11-11, built and host-tested, not run: the GPU's part of a system suspend (`piano-gpu-suspend=1`), the LLCC island slice
-(read at every GPU boot; `piano-llcc-island=1` programs it), one ceiling slot per caller (§8).
+Late on 2026-11-11, built and host-tested, not run: the GPU's part of a system suspend (`piano-gpu-suspend=1`), one ceiling slot per caller (§8). The system cache slices are the kernel's since k27 0204.
 On the tablet: the read-only survey (piano-gpu=1, 07:12), S1..S10 all ok on the first full run (`GPU RUN 160M`, 44-53 C), and with
 the NativeAdrenoMetal plugin (Turnip on ABI v2) in the seed **the macOS login screen composited by WindowServer on the A830**
 (camera, about 3.5 min into the boot).
@@ -151,8 +149,8 @@ macOS-27 deltas (compiled only with `-DADRENO830_MACOS`; host tests build both w
 - k27 KPIs: none missing for this code (`check-kext-imports.py`: 0 unresolved); `armcpu_spi_attach/count` bind the kernel's exports
   — the k27 kernel defines both (docs/power-irq.md §2.1) and `build-native-piano-a830.sh` passes `coalesce-weak.py --externalize`
   for them, since with one weak definition per symbol the native linker would bind `kArmCpu` to A830Irq.cpp's own refusing stubs
-  (the fence line INTID 332 never attached, every stage polled); `armcpu_spi_enable/disable` stay the driver's weak refusing
-  defaults (the kernel exports neither): the optional lines are refused and recorded, their owners poll.
+  (the fence line INTID 332 never attached, every stage polled). `armcpu_spi_mask` has no default in the driver: a kernel without it fails the import
+  check. With it 332, 336, 337 and 112 are off at the interrupt controller while the GPU sleeps or recovers (docs/power-irq.md §2.1).
 - Weak definitions: the KC's native linker has no weak coalescing (each object would keep its own `adreno830_profile_value`, the
   publish shell its no-op `adreno830_dcvs_submit`); `tooling/k27/coalesce-weak.py` gives the objects ld's semantics (17 symbols).
 - The BootProgress hooks are the kext's: the status rows, stage results and the register trace go through a line ring that a
@@ -161,7 +159,7 @@ macOS-27 deltas (compiled only with `-DADRENO830_MACOS`; host tests build both w
 ### 5. IOKit family / ABI
 
 `PianoA830 : IOService` publishes the AGXAccelerator user client with open type
-`0x54147` and **ABI v5**. Direct selectors and the NTNL tunnel use the same records
+`0x64147` and **ABI v6**. Direct selectors and the NTNL tunnel use the same records
 from `package/PianoA830/adreno830/NativeAdrenoABI.h`. The driver logs an ABI
 mismatch when a GPU client opens with the obsolete type. Turnip and the kernel
 are built and staged as a pair. The offline handshake runs in
@@ -174,7 +172,31 @@ are built and staged as a pair. The offline handshake runs in
 | 18 Note | A 128-byte pass or pipeline record with up to 30 words. |
 | 20 GetSurfaceGen | An 8-byte BO handle and 8-byte reply with the conservative write epoch for a mapped import. |
 | 21 BoSetPurgeable | Sets the purgeable state of an eligible owned BO. |
-| 22 SubmitPins | A 4,088-byte request with up to 128 executable IBs and an out-of-line table of 64-bit BO handles. Query advertises the connection's pin ceiling, up to 16,384. The access manifest carries up to 40 tagged or 60 untagged entries for surface-write fences. |
+| 22 GetTransientInfo | No input; a 24-byte reply with the ring-wide overlap budget, the ring-wide in-flight transient charge, the connection's job slots and the memory pressure. |
+| 23 SubmitJob | One variable-length record: a 48-byte header, up to 128 executable IBs (24 bytes each), up to 60 tagged access entries for surface-write fences (24 bytes each) and up to the queried pin ceiling (16,384) of 64-bit BO handles, at most 135,632 bytes. The header carries the job's transient charge against the overlap budget. A record of up to 4,088 bytes travels in band; a larger one out of line. The kernel copies each part once. |
+
+`sysctl machdep.piano_adreno_submit_retry` (read-only) counts the kernel's Busy and retry answers to submissions since boot, one per
+answer, by reason: `transient` (the shared transient budget is over), `ring` (no ring room), `slot` (no job slot for the range),
+`power` (a power transition), `recovery` (a halt, a pending or just-finished recovery), `lease` (a display lease in the way), `gate`
+(the GPU dispatcher chose another request). It then shows the ring-wide transient state: `transient_bytes` now, `transient_peak` since
+boot, `limit` (the budget at the pressure now) and `pressure` (0 Normal, 1 Warning, 2 Urgent, 3 Critical; Critical gives a limit of 0). Host test: `test_submit`.
+
+`sysctl machdep.piano_adreno_submit_spans` (read-only, an instrument for the 91→92 submit-to-wake cost) shows the CPU time of seven
+kernel sections since boot, `name=calls/ns/items` each: `prepare` (the whole job preparation, Ring lock dropped), `hold` (the pin
+holdJob loop inside it; items = pins held), `relock` (submit retaking the Ring lock after it), `release` (the waiter's per-pin
+retireJobAfterCompletion with the Ring lock dropped; items = pins), `release_relock` (the waiter retaking the Ring lock), `charge`
+(the W-097 retirement charge) and `surface` (the user client's surface fence-table and CPU-lock record per submission; items =
+surfaces). Mean per call = ns / calls. Host tests: `test_submit`, `test_surfacesync`.
+
+`sysctl machdep.piano_adreno_submit_entry` (read-only) counts what reaches the SubmitJob entry since boot: `inband` and `ool`
+records (IOKit sends a structure input over 4,096 bytes out of line; the entry takes it from the structure-input descriptor), `ool_max`
+(the largest out-of-line record in bytes), then every non-success answer by its site: `selector` (no such method), `ool_size`,
+`ool_method` and `ool_read` (an out-of-line input that is not one readable SubmitJob record), `shape` (scalars on selector 23, in
+band or out of line alike, as the deleted table entry refused them, or a reply buffer of the wrong size; an async wake port is
+admitted, as it was), `record` (a record whose size does not match its counts, a count past its bound, or bytes that could
+not be read), `no_memory`, `closed` (the connection is closing or lost), `busy` (Busy or retry; reasons in `submit_retry`) and
+`refused` (any other refusal by submit). Each refusal also prints `gpu entry refused: ...` (the first per process, reason and status,
+then at the 10th, 100th, ... with the count). Host tests: `test_entry`, `test_p1vm`, the submit/close fixture.
 
 ### 6. Boot args
 
@@ -185,58 +207,97 @@ are built and staged as a pair. The offline handshake runs in
 | `piano-gpu-delay=<s>` | 0 | the survey/bring-up thread starts that late (ladder images: 20, after the root) |
 | `piano-gpu-stop=N` | none | stop after S_N (N=1 forces 0) |
 | `piano-gpu-trace=0/1/2/3` | 1 at N=2 | the register trace: every access and SMC before it is made; 0 off, 1 runs counted, 2 verbatim, both printed by the logger thread from a ring (with `-v` it can lag the driver by the whole bring-up); 3 runs counted and printed synchronously by the thread making the access, before it, with each line's uptime, plus a heartbeat line every second ([../forensics-2026-11-11.md](../forensics-2026-11-11.md)); slow with `-v` (tens of seconds for S1..S10) |
-| `piano-gpu-logger-ms=<ms>` | 0 | the logger thread's wait (2026-11-12, `docs/power.md` "Idle wakeups by driver"): 0 woken by each line pushed (thread_wakeup after the ring's unlock), a look once a second for the canary and the held rows; N polls every N ms (1: the 1 ms poll of before, 1000 wakeups a second whatever the GPU did); `piano-gpu-trace=3` always polls every 1 ms |
-| `piano-gpu-mailbox-poll=1` | 0 | the render server's mailbox server polls as before 2026-11-12 (1 ms for a second after a request, else 16 ms: about 1000 wakeups a second while WindowServer draws). Default: a look every 100 ms once the requests come with the mailbox's doorbell (8 rung, at most one in 64 not; line `gpu mailbox: the render server rings the doorbell: ...`), polled as before otherwise or when they stop ringing (`gpu mailbox: requests without the doorbell: polled again ...`); `board/PianoGpuIdle.h`, host test `test_gpu_idle` |
+| `piano-gpu-mailbox-poll=1` | 0 | the render server's mailbox server polls as before 2026-11-12 (1 ms for a second after a request, else 16 ms: about 1000 wakeups a second while WindowServer draws). Default: a look every 1000 ms once the requests come with the mailbox's doorbell (8 rung, at most one in 64 not; line `gpu mailbox: the render server rings the doorbell: ...`), polled as before otherwise or when they stop ringing (`gpu mailbox: requests without the doorbell: polled again ...`); `board/PianoGpuIdle.h`, host test `test_gpu_idle` |
 | `piano-gpu-mailbox-dark-ms=<ms>` | 250 | the mailbox server's wait while the display is off (NativeGopDisplay's `piano-display-power`, followed through its messages: `package/include/PianoDisplayFollow.h`) and no request came for a second; 0 keeps the lit wait; at most 1000; the display's power-on wakes the server at once |
 | `piano-gpu-status=0..3` | 2 at N=2 | status rows (2: the diagnostic page) |
 | other `piano-gpu-*`, `piano-screenoff`, `piano-diag` | driver's | Adreno830's `pagani-*` knobs renamed (README of `package/PianoA830/adreno830`), e.g. `piano-gpu-profile`, `piano-gpu-dcvs-max` |
 | `piano-screenoff=2` (driver's, bit 1) | 0 | the DCVS screen rule: the GPU slumbers (CX kept; with bit 3 the full collapse) once the display has been off and the GPU quiet for 1 s. Since 2026-11-12 the board feeds the rule's word (`pagani_screen_state`: bit 0 off, the changes above it) from NativeGopDisplay's display power, so the rule can act natively; without the bit nothing reads it (default unchanged). Proposed default after a run: 2 (`docs/power.md` "Idle wakeups by driver") |
 | `piano-gpu-tier` | retired | Removed with the GPU tier (IMPL-WP3): region1 is inside the probed window and the low DRAM is adopted, so no slab pool is left. The kext no longer reads the token; the kernel's inert WC runs (k27 0077/0089) still do until WP8 removes them. See [RAM16G R1, retired](ram-extra.md). |
 | `piano-gpu-pool=<MiB>` | a quarter of the RAM, 512..2048 (2048 on piano: XNU reports 8192 MiB, about 13300 MiB with the 13 GiB window; S0 takes at most 2048, but XNU maps no block of 2 GiB, so S3 starts at 1024: `NativeAdrenoContiguousMaxBytes`) | the write-combined BO pool S3 reserves (halved until it succeeds, 64..2048); §8, "The BO pool" |
-| `piano-gpu-va=256/64/16/4/2` | 256 (macOS) | the GPU aperture and its client window table (driver's `pagani-gpu-va`). 256 (gpu/slots2, 2026-11-25): a 256 GiB aperture with a 38-bit SMMU input, in paged mode (`piano-gpu-mem=paged`) only: WindowServer 3.5 GiB, large 2/1/1 GiB, 59 ordinary 4 GiB windows on 4 GiB lines, the decoder's 1.5 GiB at the top; the per-object limit (Query's `max_bo_bytes`, Metal's maxBufferLength) stays 1 GiB in every slot but WindowServer's. Without paged mode 256 is the 64 GiB request. 64: the 2026-11-22 table (36-bit input, 54 ordinary 1 GiB windows), the A/B switch. Falls back 256 -> 64 -> 16 -> 4 GiB (the S3/S9 note `gpu aperture GiB, table pages`); ioreg `NativeAdrenoGpu`: `NativeAdrenoClientSlots`, `NativeAdrenoClientVaEndMiB`, `NativeAdrenoClientWindowMiB`, `NativeAdrenoClientObjectMiB`, `NativeAdrenoClientInputBits` |
+| `piano-gpu-va` | retired | Removed on 2026-12-23 (W-091) with the fixed connection table it chose. The GPU's address space is as large as its SMMU's stage-1 input (48 bits, read from the SMMU) and is cut into places, one per connection, made on demand: see [Connections](#connections-places-in-the-gpus-address-space). ioreg `NativeAdrenoGpu` keeps `NativeAdrenoClientSlots`, `NativeAdrenoClientVaEndMiB`, `NativeAdrenoClientWindowMiB`, `NativeAdrenoClientObjectMiB`, `NativeAdrenoClientInputBits` |
 | `piano-gpu-metal-opens=<n>` | 0 (no limit) | connections ever granted to the plugin |
-| `piano-gpu-hang-ms=<ms>` | 2000 | the time without progress (fence, ring read pointer, BR's IB1) the fence and recovery watchdogs call a hang, 1000..60000. An explicit 0 selects 2000. |
 | `piano-gpu-idle=0/1/2` | 1 | 0 for legacy DCVS behavior. 1 uses the DCVS floor (222 MHz with the Android preset), a 250 ms idle window, and disables the wake boost and touch pre-wake. 2 also enables host DDR idle votes and optional P1 full slumber. |
 | `piano-gpu-idle-active-min=0/1` | 0 | With the guarded daily fullopp KGSL governor, a 222 MHz demand floor, and idle mode 1, vote 160 MHz after at least 80 ms quiet with no holders or work in flight. Submission admission restores the floor allowed by the existing ceilings and waits for the GMU ACK before dispatch. |
 | `piano-gpu-idle-ms=<ms>` | 1000 | quiet (nothing submitted, in flight or held) this long: the idle votes and the slumber of level 2; 100..60000 |
 | `piano-gpu-idle-slumber=0/1` | 1 | with level 2, P1's full slumber too (0: the votes alone); `piano-gpu-slumber` given wins |
 | `piano-gpu-idle-ddr=<level>` | the scanout's (5 on piano) | the host DDR bus level of the display's floor: the lowest level holding twice the boot framebuffer's 120 Hz read rate (3.28 GB/s at 3200x2136); 5 = 6.67 GB/s |
 | `piano-gpu-idle-rails=<vlvl>` | 0x140 | the shared host CX/MX floor in every idle mode (RPMh vlvl; 0x140 NOM_L1), applied in S10 after the GMU starts. The vote only lowers the bring-up request. Zero keeps the bring-up request. |
-| `piano-gpu-idle-votes=0\|1\|2\|3` | 0 | Mode 1 only. Bit 0 reapplies the shared rail floor after `piano-gpu-idle-ms` of quiet. Bit 1 votes host DDR down to the display's floor and restores its baseline on the next submission. `machdep.piano_gpu_idle_votes` accepts root writes. `machdep.piano_gpu_idle_votes_state` includes the acknowledged host votes and DDR follow state. `need_rails_top` stays zero. |
-| `piano-gpu-idle-p1=0\|1\|<ms>` | 0 | level 1 only (the daily line): A830PowerState's CX-keeping slumber as a run-time switch, the only slumber the daily line can have (S10 refuses level 2 on the guarded fullopp curve, and nothing else configures P1 there). After `piano-gpu-idle-ms` (1; or 100..60000 ms given) with nothing submitted, in flight or held: S1..S9 (OOB handshake, GPU interrupts masked, lowest idle, RSCC TCS idle, PREPARE_SLUMBER, CX idle, RSCC sleep, GBIF halt, GMU interrupts masked): the GMU stops, GX goes off with its RSC's sleep set, CX, the SMMU and the GPU_CC clocks stay. The next submission, VM map/free or GPU-time read wakes it with the bring-up the recovery runs on the tablet (gmuStart with the RSC wake, CP, secure resume; no firmware reload). A failed entry or wake: the recovery, then no slumber for the boot. The full collapse and IFPC stay off. Run-time switch `machdep.piano_gpu_idle_p1` (root; EINVAL for other values, EBUSY outside level 1 and on the strict R3b line); `machdep.piano_gpu_idle_p1_state` reads `mode ms phase entries aborts failures wakes blocked last_wake_us max_wake_us last_entry_us slept_ms gx_off gx_on` (gx_*: GFX_PWR_CLK_STATUS after each entry). Lines: `idle -> slumber ...`, `wake after N ms asleep ... the wake took X ms`, the minute summary. Built and host-tested 2026-11-29, not run on the tablet |
+| `piano-gpu-idle-votes=0\|1\|2\|3` | 0 | Mode 1 only. Bit 0 reapplies the shared rail floor after `piano-gpu-idle-ms` of quiet. Bit 1 votes host DDR down to the display's floor and restores its baseline on the next submission. `machdep.piano_gpu_idle_votes` accepts root writes. `machdep.piano_gpu_idle_votes_state` includes the acknowledged host votes and DDR follow state: `ddr_kbps` the peak, `avg_kbps` the average, `gpu_avg_kbps` the GPU's part of it, `ddr_retry=1` a write to be sent again. `need_rails_top` stays zero. |
+| `piano-gpu-idle-p1=0\|1\|<ms>` | 1 | level 1 only (the daily line): the GPU's full slumber, the only slumber the daily line can have (S10 refuses level 2 on the guarded fullopp curve, and nothing else configures P1 there). After `piano-gpu-idle-ms` (1; or 100..60000 ms given) with nothing submitted, in flight or held: S1..S10 (OOB handshake, GPU interrupts masked, lowest idle, RSCC TCS idle, PREPARE_SLUMBER with no vote, CX idle, RSCC sleep, GBIF halt, GMU and CX_MISC interrupts masked, the RCGs parked on XO, the CX GDSC collapsed, the APPS gfx/gmxc votes taken back). The next submission, VM map/free or GPU-time read wakes it: gfx/gmxc voted, CX up (CFG_GDSCR POWER_UP_COMPLETE), a look at whether GPU_CC and the GMU's TCM kept their state, then the SMMU, the CX timer and the GMU firmware restored when CX lost it, and the bring-up the recovery runs (gmuStart with the RSC wake, CP, secure resume). A failed entry or wake: the recovery, then no slumber for the boot. IFPC runs underneath it on every GMU start ([Idle power](#idle-power-ifpc-and-clock-gating)). Run-time switch `machdep.piano_gpu_idle_p1` (root; EINVAL for other values, EBUSY outside level 1 and on the strict R3b line); `machdep.piano_gpu_idle_p1_state` reads `mode ms phase entries aborts failures wakes blocked last_wake_us max_wake_us last_entry_us slept_ms gx_off gx_on gated332 gated336 gated337 gated112 line_errors` (gx_*: GFX_PWR_CLK_STATUS after each entry; gated*: interrupts of that line taken while the GPU was asleep or recovering, at most the few already on their way when the line went off; line_errors: the controller refused to switch 336 or 337). Lines: `idle -> slumber ...`, `wake after N ms asleep ... the wake took X ms`, the minute summary. The full collapse as the daily slumber is host-tested 2026-12-27, not run on the tablet; before it the slumber kept CX |
 | `piano-gpu-ddr-floor=<level>` | the boot level (11) | the driver's S5 floor; given, level 2's S10 drop is skipped and the idle votes lower the DDR only while idle |
 | `piano-gpu-suspend=0/1` | 0 | the GPU's part of a system suspend (§8, "System suspend"): kOff powers it down (the full slumber), PreSleep lowers its host votes, PostResume puts them back, kOn wakes it; only with `piano-gpu=2`, joined once the GPU runs |
 | `piano-gpu-suspend-idle-ms=<ms>` | 500 | how long kOff waits for the GPU to be quiet (50..2000); not quiet: the suspend goes on without the GPU's share |
-| `piano-gpu-suspend-rails=<vlvl>` | 0x140 | host CX/MX while suspended (RPMh vlvl, never above what is held, at least NOM_L1 while the panel scans); 0: the votes gone (CX-collapse configuration, only once UFS/USB/PCIe are down in their own kOff) |
+| `piano-gpu-suspend-rails=<vlvl>` | 0 | host CX/MX while suspended (RPMh vlvl, never above what is held, at least NOM_L1 while the panel scans); 0: the votes gone (CX-collapse configuration, only once UFS/USB/PCIe are down in their own kOff) |
 | `piano-gpu-suspend-wake=0/1` | 1 | kOn wakes the GPU at once (0: the first submission wakes it) |
 | `piano-gpu-suspend-fail-test=N` | 0 | a test's switch: suspend N counts as a failed slumber entry without touching the GPU (no gate, no wait, no slumber; no GPU suspend for the rest of the boot, as after a real failure): the cancel's proof (`docs/power.md` §6 test C2) |
-| `piano-gpu-suspend-cancel=1` | 0 | (2026-11-12, host-tested, not run) a failed slumber entry (`A830SuspendFailed`: the recovery had the GPU, waited for up to 3 s, possibly still running) asks the kernel to cancel the whole sleep from kOff (k27 0064, `piano-sleep-cancel=1`; `docs/power.md` §3.7): line `gpu suspend #N: cancel of the sleep: taken, nothing is suspended (a normal wake follows)` (or `refused ...`). Busy, lost or off only lose the GPU's share: no cancel (`A830SuspendMachine::cancelWanted`, `test_a830suspend`) |
-| `piano-gpu-sleep-ddr=1` | 0 | (2026-11-29, host-tested, not run; with `piano-gpu-suspend=1`) L2 stage 2: at PreSleep, after the votes went down, SH0 / MC0 / ACV go into the kernel's DRV2 sleep set (k27 0086 / 0087, `piano-sleep-rpmh=1`; asleep no bandwidth, awake the keepalive minimum, ordered by VCD with the commit on the last of each) when the GPU is in its full slumber, the scan-out is stopped, PianoDwc3's `piano-usb-quiesced` is true and `piano-usbhost` is 0; else none. Line `gpu suspend #N: sleep set: the DDR registered: 2 of 2 entries (...)` or `... NOT registered: <reason> (...)`; counts in the `piano-gpu-suspend` property (`A830SleepDdrVotes`, `A830SleepDdrGate`, `test_a830suspend`; `docs/power.md` §3.8) |
 | `piano-gpu-suspend-wake-ms=<ms>` | 100 | the first-frame bound the wake is reported against (1..10000) |
 | `piano-gpu-suspend-display-ms=<ms>` | 300 | how long PreSleep waits for PianoDpu's panel sleep to finish (0..2000) |
-| `piano-llcc-island=0/1` | 0 | §8, "The LLCC island": 1 reserves ISLAND1's ways (SCID 12) at the start of a `piano-gpu=2` boot, verified by read-back; the read-only line comes at every GPU boot |
-| `machdep.piano_llcc_cpuss` | 1 | PianoA830 activates CPUSS (SCID 1) through broadcast OR at startup. Read for register state and result. Write 0 or 1 to toggle write allocation while keeping the slice active. |
 | `piano-metal-report=0/1/2` | 1 | the plugin's abort reporter: off / the desktop's system processes / every process that loads the plugin (userspace, read through kern.bootargs) |
 | `native-gop-display-gpu-fence=0/1` | 1 | NativeGopDisplay waits for the GPU's fence before a swap's copy (§8) |
+
+The logger wakes for queued lines and pending row deadlines. Synchronous bring-up trace keeps its heartbeat.
 
 #### Knob table
 
 PianoA830 takes its column from PianoThermal's power-state report. It starts in `battery-auto` and also accepts reports from older
-PianoThermal builds. The GPU's floor, Low Power ceiling and pack-temperature policy still use the report's power and thermal fields.
+PianoThermal builds. The Low Power ceiling and the pack-temperature ladder use the report's power and thermal fields.
 
 | Row | ac-strong | ac-weak | battery-high | battery-auto | low-power | battery-low |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `input_floor` (MHz) | 607 | 607 | 607 | 607 | 607 | 607 |
-| `ac_floor` (MHz) | 607 | 607 | 607 | 607 | 607 | 607 |
 | `idle_votes` | 3 | 3 | 3 | 3 | 3 | 3 |
 
 - `machdep.piano_gpu_knob_table` reads all rows followed by `knob_state=<state>`. Root writes space-separated `name=value` or
-  `name=v0,v1,v2,v3,v4,v5` rows. A single value fills the row. Floor values accept zero (off) or clamp to 160–1100 MHz for
-  `input_floor` and 222–1100 MHz for `ac_floor`. `idle_votes` clamps to 0–3. Malformed input leaves the table intact and logs one line.
-- Successful writes to `machdep.piano_gpu_input_floor`, `machdep.piano_gpu_ac_floor` and `machdep.piano_gpu_idle_votes` override
-  the chosen row in every state. `machdep.piano_gpu_knob_auto` reads the override count. Root writes `1` to clear the overrides.
-- `piano-knob-input_floor`, `piano-knob-ac_floor` and `piano-knob-idle_votes` accept one or six boot values and take precedence
-  over their existing single-value `piano-gpu-*` arguments.
+  `name=v0,v1,v2,v3,v4,v5` rows. A single value fills the row. `idle_votes` clamps to 0–3. Malformed input leaves the
+  table intact and logs one line.
+- A successful write to `machdep.piano_gpu_idle_votes` overrides the row in every state. `machdep.piano_gpu_knob_auto` reads the override count. Root writes `1` to clear the overrides.
+- `piano-knob-idle_votes` accepts one or six boot values and takes precedence over the single-value `piano-gpu-idle-votes`.
+
+#### Connections: places in the GPU's address space
+
+Every open of the accelerator is a connection, and every connection has a place: its own window of the one GPU address space, and its
+own submit range. Until 2026-12-23 the driver had a table of 64 of them, some kept back for named processes: an idle desktop held 42,
+and a walk through System Settings was refused 29 times (W-091). Now (`NativeAdrenoPlaces.h`, `NativeAdrenoPlaceRegistry.h`):
+
+- **The limit is the hardware's**: the stage-1 input size of the GPU's SMMU, 48 bits on SM8750 (IDR2.UBS; the TCR's T0SZ follows it).
+  That is 26208 places: WindowServer's 63.5 GiB at 448 GiB, and 26207 windows of 10 GiB for everyone else. Place *n* follows from *n*,
+  so no table of windows exists. The first 45 lie below 512 GiB, where a normal session stays. WindowServer imports every window of every
+  app into its own space, so its window is several times what the memory budget lets it hold: memory runs out before addresses do, and
+  fragmentation cannot refuse an import. An object may be as large as its window, 4 GiB less a page at most.
+- **The lowest free place is taken first**, and no process has a reserve. The registry grows by 64 places when they are all taken, and
+  a connection's object tables grow with its objects (16384 at most, as before; they were allocated whole at every open).
+- **Jobs in flight belong to the ring**, not to a place. A connection's first job takes any free slot of a pool (one of them is
+  WindowServer's); a submit that finds none free waits inside the call.
+- **At the limit** an open answers `kIOReturnNoResources`, and the driver's log gets `open refused: <process>[pid] -> ...: every place
+  of the GPU address space is taken` (the first ones of a process, then every tenfold).
+- **The tables have a budget** (`NativeAdrenoTableBudget.h`, W-091 review): what the driver wires for its own bookkeeping of
+  connections is charged before it is allocated and given back when it is freed: per connection its user client, core box and lock
+  (8,984 bytes), its object table (312 bytes an entry, 256 a block), handle index and CPU view table; and the registry with the per-place
+  and per-name tables. The budget is 1/64 of `max_mem`, 256 MiB with 16 GiB. A refusal answers `kIOReturnNoResources` (an open: mount
+  failure 5; a BO: the `Objects` refusal), counts in `tables-refused`, and logs `tables: <process>[pid] refused <n> bytes: <used> of
+  <limit> KiB in use, <count> refusals` (the first, then at most one every 10 s). A full connection (16384 objects) holds about 5.9 MB,
+  one with up to 256 objects about 98 KB, an empty one 9.5 KB; all 26208 places' own tables 40 MB. So with 16 GiB the budget ends
+  before the places do: about 2,700 connections with objects, or 45 full ones. A BoAlloc or BoImport that fails takes no table entry:
+  its entry goes back where it came from (before, each failed import took a new one, up to the whole 5 MB table).
+- **The memory has a budget** (`NativeAdrenoGpuBudget.h`): what connections hold for the GPU, their own buffers and the IOSurfaces they
+  import, is charged before it is wired. The limit is 75 % of the RAM, never less than 2 GiB below it (so 12 GiB of 16), at least 4 GiB;
+  the last 1.5 GiB of it are the render server's, so that apps cannot take what the desktop needs to show them. An IOSurface is charged
+  once, however many connections import it. A refusal answers `kIOReturnNoResources`, which Turnip treats as it does an exhausted pool; before
+  the caller hears it, the driver parks idle connections' memory and tries once more, for a BoAlloc and for a BoImport. Parked memory is
+  not charged; it is charged again when its owner's next job or map takes it back, past the limit if need be, because the owner was
+  promised it.
+- **A sleeping GPU keeps its sleep when memory is freed**: with the SMMU powered down an unmap clears the tables and leaves the
+  translation caches to the next job, which invalidates them before it runs (`NativeAdrenoVm::settle`). While a reset owns the SMMU a
+  free is refused and changes nothing, as before.
+- **An address nobody mapped reads zeros**: the lowest addresses, where a shader's null buffer points, have one zero page mapped read-only.
+- **Read it** (any user): `sysctl machdep.piano_gpu_places` answers `live= orphans= peak= refused= limit= backed= input-bits=
+  window-MiB= tables-KiB= tables-limit-KiB= tables-peak-KiB= tables-refused= memory-MiB= memory-limit-MiB= memory-peak-MiB=
+  memory-refused=`; the `tables` figures are the tables budget's (also the GPU row's `tables` column of `machdep.piano_mem`), the
+  `memory` figures the memory budget's. An orphan is a closed connection whose jobs still drain; it keeps its place and its charge
+  until they have.
+- **Host tests**: `test_places` (500 connections in random order, every place and one more, clients that die with a job in the CP,
+  failed imports and allocations in a loop, connections up to a lowered table budget and one more, threads under ThreadSanitizer), `test_vamap`, `test_gpuinput48`, `test_gpuvm` (the memory budget, unmaps of a sleeping GPU, and 20000
+  random steps of apps that make, share, use and free windows while the fence sequence wraps and memory runs out). **Not yet run on the
+  tablet**: the four-level walk (T0SZ 16), addresses above 2^39, the memory budget and WindowServer's 63.5 GiB window.
 
 ### 7. Kernel archive / component
 
@@ -245,8 +306,8 @@ Build: `tooling/k27/build-native-piano-a830.sh`: (1) `gen-piano-gpu-inputs.py --
 dtc'd to `out/native-kexts/PianoA830/inputs/piano-boot.dts`, plus the stock DT's recorded KGSL policy, cross-checked; `--compare` with
 the 13T's header: only digests, SoC 639 and bin 1's length differ); (2) `stage-piano-gpu-firmware.py` (pins checked, copies in the
 ignored `out/native-kexts/PianoA830/firmware`, `.incbin` from there; firmware is never committed); (3) `run-a830-host-tests.py`
-(45 upstream and 44 macOS pass with `test_a830idle` and `test_a830suspend`, then the board's `test_llcc_island` and `test_gpu_ceiling`; known: `test_sha256` SQE/AQE/ZAP against the 13T's built-in pin table, `test_a830regs` needs upstream's unpublished
-`docs/inputs`, `test_userclient` asserts iPadOS names in the macOS pass, which has its own list check); (4) objects, coalescing,
+(45 upstream and 44 macOS pass with `test_a830idle` and `test_a830suspend`, then the board's `test_gpu_ceiling`; known: `test_sha256` SQE/AQE/ZAP against the 13T's built-in pin table, `test_a830regs` runs its layout/value checks with
+its Mesa comparison skipped (upstream's unpublished `docs/inputs`), `test_userclient` asserts iPadOS names in the macOS pass, which has its own list check); (4) objects, coalescing,
 import check. The installed-profile release proof covers GPU fault and performance checks.
 
 ### 8. Hardware test plan and results
@@ -285,23 +346,28 @@ retired it; since 2026-11-12 a frame the GPU has not finished is never copied (t
 (native-gop-display.md §5a; before: at most 50 ms, then copied anyway); `native-gop-display-gpu-fence=0` turns it off. Its 10 s line
 reports the waits.
 
-**The per-surface fence (2026-12-15).** That rule waits for everything the ring handed out, every client's work, not the work that
-wrote the scanout surface (measured on a plain drag: a flip's GPU wait 3.2 ms mean, 8.2 ms with a busy app). A submit that declares its
-writes (the manifest in `SubmitPins`, ABI v4 method 22; Turnip patch 0034 sends its Write accesses) is recorded in `NativeAdrenoSurfaceFence.h`'s
-table, keyed by the physical page of each BO base and first page with the fence the ring issued; any other submit (no manifest, an
-incomplete manifest, an unresolved handle) raises an unmanifested high-water that every answer is raised to, and a recovery epoch
-raises it to everything issued. NativeGopDisplay asks `callPlatformFunction("native-adreno-surface-fences")` by the physical address of
-its desktop surface's first byte (flip mode, internal panel, no video or detached layer); a matched answer becomes the job's fence,
-and the switch off (`machdep.piano_surface_fence=0`, boot arg `piano-surface-fence`, default 1), a GPU that does not answer, a page
-the table never saw or an unmanifested clients' fence leave the ring's newest fence (or the ticket) exactly as before. Its counters:
-the display's period line `surface fence: <hits> ... <unknown surfaces> ... <kept>` beside the unchanged GPU-wait line
-(`fGpuWaitMaxNs`, `fGpuTimeouts`), and the GPU's `machdep.piano_gpu_busy` line `surface fence: <switch> records .. unmanifested ..
-queries .. matched .. raised ..`, so one RAM boot reads the before and after with the sysctl as the A/B arm. At flip time, each
-hit-picked job re-queries the same surface page (`NativeAdrenoSurfaceFenceCheck`) and appends `check: early .. (max distance ..)
-advanced .. unknown ..` to that period line (plus one `surface fence EARLY:` line per period if any unretired pre-PROGRAM writer
-appears) to verify no early flips without a camera. Host tests:
-`SurfaceFenceTests.h` (`test_userclient --surface-fence`), `gop_surface_fence_host.cpp`, `test_gop_surface_fence.py`. Not yet proved on
-the tablet.
+**The per-surface fence.** NativeGopDisplay acquires the producing fence for an eligible ordinary internal flip. Submits with complete
+write manifests (`SubmitJob`, ABI v6 method 23) record the ring's 64-bit issued sequence by physical page, including the BO base and first page
+of the write. An incomplete or absent manifest raises a watermark for writes whose pages are unknown. Recovery raises the same
+watermark through the last issued sequence. The driver publishes each write record before exposing the issued sequence to PROGRAM.
+
+NativeGopDisplay queries the first physical page with `native-adreno-surface-fences-v2` and rechecks after waiting. It prepares the
+surface around each page lookup, because the query can come before the flip or the copy has wired a new surface, and XNU panics on
+a physical lookup in unwired memory. A miss, an unavailable query or a refused prepare uses the PROGRAM watermark. A later recorded writer of the page can extend the wait. A later opaque submit can
+hide an earlier unknown writer, so the display covers through PROGRAM and any recorded page writer. The table keeps a page's newest writer
+only, and jobs of different rings end in any order, so the fence counts as retired once every job up to it is over, on every ring. A
+short frame behind another program's long job is drawn early and flips after that job. The CP's 32-bit fence word
+still drives wakeups. Completion for these acquires uses the full sequence. Direct leases keep their producer proof.
+
+A fence passes when a recovery gives its job up, too. The query then answers `NativeAdrenoAbiFenceDiscarded`, for the page's writer or for a
+later job without a complete manifest (after a recovery that is the last one issued). The display asks again after its wait and before a
+direct lease, refuses the frame and keeps the one on the panel until the next swap.
+
+The display reports picks, misses, kept PROGRAM fences and the flip-time early, advanced and unknown counts. The early count
+records a prevented latch with a pending pre-PROGRAM writer. Advanced counts confirmed surface acquires while PROGRAM was still
+pending. Acquire counters report flips and time spent waiting by source, plus global fallbacks. The GPU busy row reports table
+records, queries, raises, evictions and recoveries. Host coverage includes `test_userclient --surface-fence`,
+`gop_surface_fence_host.cpp` and `test_gop_surface_fence.py`.
 
 **CPU locks of imported surfaces (2026-12-22).** `NativeAdrenoSurfaceSync` attaches one IOSurface device cache per imported surface, the
 mechanism the system's own GPU driver uses. Submit raises the surface's fences and makes the cache current. `IOSurfaceLock` in any
@@ -312,7 +378,18 @@ watchdog's own measure) or a reset begins or ends. After 5 s without any of thes
 that submitted it; after 10 s the lock is given to the caller with a second line. Direct therefore reports a command buffer as
 scheduled at its last Submit, also when it renders into an IOSurface. A staged or non-coherent import is drained first, because the
 CPU still has to finish its pixels. `sysctl machdep.piano_surface_sync` shows the imports, locks and waits since boot. Host test:
-`test_surfacesync`. Tablet probe: `tooling/metal/probes/iosurface-sched-lock`. Not yet proved on the tablet.
+`test_surfacesync`. Tablet probe: `DirectMetal/probes/iosurface-sched-lock`. Not yet proved on the tablet.
+
+**Pictures per process (2026-12-27).** `sysctl machdep.piano_gpu_frames` counts, since boot and always on, what each process draws for
+the render server and what becomes of it (`NativeAdrenoFrameLedger.h` has the rules): `pictures` begun, `read` by a render server job at
+least once, `replaced` before any read, `freed`, `reread`, and the queue meter's GPU time per process (`gpu_us`; time shared by
+completions of several processes seen at once is `mixed_us`, its jobs are `untimed`). An `s` line gives the same per shared surface. A
+picture is a run of writes to one surface; a new one begins with the first write after the render server read it, or after the process
+wrote another shared surface in between. Read is not shown: the display's own latches are in its flip ring, `admitted` counts the swaps
+per lane. Not seen: a surface the display scans out without the render server, what a CPU drew, and the surfaces of a job without a
+complete manifest (`unlisted`). A held surface costs about a dozen instructions of a Submit and no lock. Host tests: `test_frameledger`,
+`test_surfacesync`, `test_a830fence`; `tests/mutate_frameledger.py`, and `tests/check_frameledger_cost.py` for the instructions of a
+Submit. Not yet read on the tablet.
 
 **Presenting on finish (2026-12-22).** Core Animation presents a `CAMetalDrawable` by a shared event of the same mechanism. Where the
 display presents on finish (WindowServer's `IOMFBDisplay::presents_metal_layer_on_finish`, handed to the process in its image queue),
@@ -380,7 +457,8 @@ the first mx level at or above each level's vlvl from the boot DT's table); GMXC
 GX off); the HFI interrupt clears only its fault bits (K:891bc63f703a: 336's top half clears bits 1, 2, 15 and 23, never MSGQ or
 the OOB acks) and the GMU's interrupts are masked before its boot (K:ce9c0ed98aab: the annibale profile, piano's, masks both and
 polls); the GMU firmware's init wait is 100 ms (K:d86e3f7b2204: `A830_T_FW_INIT_US`). Linux slumbers this GPU 66 ms after its last
-work and runs IFPC (hysteresis 0x1680); level 2 starts at 1000 ms and without IFPC.
+work and runs IFPC (hysteresis 0x1680). Piano negotiates IFPC with the same hysteresis on every GMU start and keeps P1 at 1000 ms
+(see [Idle power: IFPC and clock gating](#idle-power-ifpc-and-clock-gating)).
 
 What the lines say (all `PianoA830: gpu ...` through the line ring, the first 8 of each kind and then every 10th, 100th, ...):
 `idle: piano-gpu-idle=2 (slumber 1, after 1000 ms); idle DDR level 5 (6671 MB/s; 3200x2136 scanout 3280 MB/s at 120 Hz), rails vlvl
@@ -402,7 +480,7 @@ wallpaper, charger unplugged, nothing touched after the login):
 ```sh
 for idle in 0 2; do
   PIANO_GPU=2 PIANO_VMM_PRESENT=0 PIANO_RESET_AFTER=1200 \
-  PIANO_EXTRA_ARGS="panic_on_crash_disabled=1 piano-usb=2 piano-usb-hid=1 piano-power=1 exec-log=1 stderr-log=1 piano-gpu-hang-ms=10000 piano-gpu-idle=$idle" \
+  PIANO_EXTRA_ARGS="panic_on_crash_disabled=1 piano-usb=2 piano-usb-hid=1 piano-power=1 exec-log=1 stderr-log=1 piano-gpu-idle=$idle" \
     tooling/k27/build-native-image.sh || break
   rm -rf out/ram-gpu-idle$idle && cp -R out/ram out/ram-gpu-idle$idle
 done
@@ -411,9 +489,80 @@ tooling/native/native-loop.sh out/ram-gpu-idle0/boot-piano-macos-ram-A-bundled.i
 
 Both images carry the same seed and kernel collection; only the boot line differs. Per run: log in, leave the desktop alone, average
 the `battery:` current from minute 3 to minute 10 after the login (14 lines), note `row0`'s temperature and, for level 2, the minute
-summaries (an idle desktop should be down most of the time) and the longest wake. Then, one variable at a time: `piano-gpu-idle-ms=100`
-(nearer Linux's 66 ms), `piano-gpu-ifpc=1` (P2, GX collapse between frames; Linux runs it on this GPU), `piano-gpu-idle-slumber=0`
-(the votes without the slumber, if a wake line shows trouble).
+summaries and the longest wake. IFPC has no switch: the control arm of its RAM proof is the kernel line without it.
+
+#### Idle power: IFPC and clock gating
+
+(W-065, 2026-12-23; built and host-tested, not run on the tablet yet.) Before this change GX
+stayed powered at the 607 MHz floor about 98 % of a boot: IFPC was never negotiated, the annibale profile held the S5 OOB_GPU until
+P1, and the GX clock-gating load was skipped on annibale (pad1 Step 89: P1 slept 2.15 % of 35,155 s, `startup_hwcg_p2s 0x0`,
+measured by the 12-23 audit). Now, as Linux and KGSL run this chip (Linux `d9d5ae101`, paths under `drivers/gpu/drm/msm/adreno/`;
+KGSL gen8_0_0 = `K`): every GMU start negotiates IFPC (the GMU collapses GX 300 µs after the CP idles, the next doorbell wakes it
+through the AHB fence, the CP replays the restore lists), the start's OOB_GPU is released once S8 is done, and the HWCG load runs at
+every start and restart on both profiles. There is no switch: the only IFPC-off state is the safety net in `gmuStart`
+(`Adreno830Start.cpp:2135`), once per boot, with one console line and `ifpc_fallbacks`: M5 refused or not ACKed
+(`PianoA830: IFPC negotiation failed (reason=R), retrying with IFPC disabled`), or a doorbell the GMU did not answer (a fenced WPTR
+write still dropped after both 1 ms budgets while IFPC was negotiated: `PianoA830: IFPC exit failed on a doorbell (N dropped WPTR
+writes), restarting with IFPC disabled`). P1 (the full slumber) keeps its 1000 ms: a wake with CX kept cost about 11.5 ms typical
+(measured, pad1 Step 89; 39-294 ms worst; a wake that also restores CX is not measured on piano yet), more than one 8.33 ms frame at 120 Hz, while an IFPC exit costs about 0.2 ms (K2 probe,
+pad2 12-21: 201 µs typical, 4.9-10.2 ms worst). After an idle gap shorter than 1 s the first frame pays an IFPC exit (about 2.4 %
+of a frame typical); after a gap longer than 1 s it pays a P1 wake (inferred: about one 120 Hz frame late).
+
+Boot line: `PianoA830: IFPC idle=3 m5=0 hyst_xo=5760 HWCG loads=1 timeouts=0 valid=3 global=0 p2s=0x1` (idle 3 = IFPC; 1 = ACTIVE after a
+fallback). `machdep.piano_gpu_ifpc` (read-only, never wakes GX; `A830IfpcStats.h`) is one line:
+`status S entries N boots N ifpc_active 0|1 ifpc_negotiated 0|1 ifpc_fallbacks N startup_hwcg_valid V startup_hwcg_global 0xG
+startup_hwcg_p2s 0xP hwcg_loads N hwcg_timeouts N gx_off 0|1|2 ifpc_off_ns_min NS ifpc_samples N ifpc_off_samples N submit_wakes N
+submit_wake_failures N submit_wake_last_us US submit_wake_max_us US keepalive_timeouts N entries_total_min N exits_min N
+residency_ms_min MS off_permille P submit_wake_mean_us US submit_wake_p50_le_us US submit_wake_hist b0,b1,b2,b3,b4,b5,b6`.
+`entries` is the GMU's own counter for this GMU boot; `entries_total_min` its growth across GMU boots as the DCVS thread samples it (every DCVS window; on the macOS build, whose
+quiet GPU pauses the windows since 95e50cefe, the 1 s status tick instead);
+`exits_min` = that less a collapse in progress; `submit_wakes` the exits a submission caused (a doorbell into a collapsed GX whose
+write was taken), with their latency in the histogram (bucket upper bounds 100, 250, 500, 1000, 2000, 5000 µs, open last bucket;
+`p50_le` is the median bucket's bound, the typical exit latency; `max` the worst); `residency_ms_min` counts only intervals between
+two consecutive samples that both saw GX collapsed with the same entry count (a lower bound); `off_permille` is the sampled share. Neither
+reference has a residency counter (KGSL sums only the entry count, K `adreno_gen8.c:3564-3576`). Relaxed atomics; the clock is read
+only on a doorbell into a collapsed GX, the sampler reuses the DCVS thread's tick timestamp.
+
+The reference, step by step (same / different / missing; every "different" says why it is kept):
+
+| # | Step | Reference (file:line) | Ours (file:line) | Status |
+|---|---|---|---|---|
+| E1 | Idle level IFPC for this chip | `a8xx_catalog.c:1534,1547` (chip 0x44050001, `ADRENO_QUIRK_IFPC`), `a6xx_gmu.c:2368-2369`; K `adreno_gen8_gmu.c:2162-2172` | `Adreno830Start.cpp:2216` (asked on every start), `:2066` (`setIdleLevel`) | same |
+| E2 | Hysteresis 0x1680 (300 µs) | `a6xx_hfi.c:860`; K `adreno_gen8_gmu.c:2083-2087` | `A830Regs.h:1020`, asserted `:1552`; `Adreno830Start.cpp:2080` | same |
+| E3 | FEATURE_CTRL {IFPC,1,0x1680}, in the start sequence before CORE_FW_START | `a6xx_hfi.c:862-867`, order `a6xx_hfi.c:1064-1108`; K `adreno_gen8_hfi.c:710-716`, `:790-827` | `A830Hfi.cpp:509-557` (M5 between M3 and M6) | same |
+| E4 | M5 refused / no ACK | `a6xx_hfi_start` fails, the GPU does not resume (no fallback) | `Adreno830Start.cpp:2135-2170`: HFI stop, force-off, CM3 reset and GX-off proven, queues rebuilt, one retry at ACTIVE, latched | different, safer: the GPU comes up at ACTIVE (the pre-IFPC state) instead of not at all; an unproven reset stops the start (the queues are firmware DMA memory) |
+| E5 | Legacy inter-frame registers | `a6xx_gmu.c:837-839` (a7xx/a8xx skip them) | none written | same |
+| E6 | AHB fence range for the doorbell | Linux direct-ring range (low 0x8C0) | `Adreno830Start.cpp:2067` (LINUX range whenever IFPC or annibale) | same |
+| E7 | OOB_GPU released after hw_init | `a8xx_gpu.c:846-850` | `Adreno830Start.cpp:2632` (end of S8), `A830PowerState.cpp:563` (after a P1 wake / recovery bring-up), `A830PowerState.cpp:413` | different, safer: released after S8's IRQ wiring and GX self-test instead of before them, so GX cannot collapse under those direct GX reads |
+| E8 | Per-submit IFPC markers | `a6xx_gpu.c:526-527` (0x101), `:628-629` (0x100) | `NativeAdrenoRing.cpp:206`, `:270`; `A830Regs.h:337-338` | same |
+| E9 | Restore lists the CP replays at exit (77 / 49 pairs, 60 triplets) | `a8xx_catalog.c:130-299`, packing `a8xx_gpu.c:399-473` | `A830HwInit.h:197-360`, `A830Cp.cpp:683-714` | same |
+| E10 | ME_INIT restore pointer | `a8xx_gpu.c:497-546` | `A830Cp.cpp:542-590` | same |
+| E11 | Slumber waits for the IFPC level with GX off | `a6xx_gmu.c:282-311` | `A830PowerState.cpp` S3 (both GX-off bits required) | same |
+| E12 | Runtime slumber timer | `msm_gpu.h:238` 66 ms (`a8xx_catalog.c:1541`) | `A830Idle.h:63`, board `PianoA830.cpp:921`: 1000 ms | different, kept: our P1 wake is 11.5 ms typical (measured) against 0.2 ms for an IFPC exit; IFPC already removes GX power 300 µs after idle, so a 66 ms P1 would add a frame-sized stall to most UI resumes for the small CX-side saving (K2 at 80 ms: about 2 P1 wakes per second, measured) |
+| X1 | Doorbell: fenced WPTR write | `a8xx_gpu.c:171-197` → `a6xx_gpu.c:59-101` (write, mb, poll 1 ms, rewrite, 1 ms, -ETIMEDOUT ignored by `a8xx_flush`) | `NativeAdrenoRing.cpp:97-119` (rewrite every 10 µs, 200 tries = 1,990 µs, then the ring is poisoned → recovery) | different, safer: a doorbell the GMU never takes is not lost silently (Linux leaves it to hang detection) |
+| X2 | No OOB / KEEPALIVE around a submission | `a8xx_flush` (none) | `NativeAdrenoRing.cpp:121-137` (none) | same (the "hold KEEPALIVE across submission" advice is refuted by this row) |
+| X3 | Exit telemetry | none (a rate-limited "delay in fenced register write") | `NativeAdrenoRing.cpp:121-137`, `ringGxCollapsed` `Adreno830Start.cpp:1066` (one CX read per doorbell while IFPC is active) | different, added for the proof: CX-only, never wakes GX |
+| X4 | Host work at an IFPC exit | none: the CP replays E9 (`a6xx_gpu.c:2603-2607`; K `adreno_gen8.c:2129-2131`) | none | same |
+| X5 | IRQ top half: KEEPALIVE, fence poll, release | `a6xx_gpu.c:1917-1955` | `A830Irq.cpp:176-219` (`voteKeepAlive`, `gxAcquire` / `gxRelease`), top half `:292-355` | same; ours reference-counts overlapping IRQ / worker holds (safer: one user cannot drop another's KEEPALIVE) |
+| X6 | Direct GX readers outside the IRQ | `gx_is_on` checks (`a8xx_gpu.c:894`) | `opOobSet` `Adreno830Start.cpp:2908` (OOB under the HFI lock, GX on and fence ALLOW confirmed) | different, safer: a confirmed hold instead of a sample |
+| X7 | Doorbell the GMU does not answer | none | `Adreno830Start.cpp:2137-2145` (the next start, the recovery's, and the rest of the boot at ACTIVE) | missing in the reference; added as the safety net (else every later submission is dropped: a recovery loop) |
+| H1 | RBBM_CGC_0_PC = 0x702 (A830) | `a8xx_gpu.c:205-206` | `A830Cp.cpp:721` | same |
+| H2 | GMU AO CGC MODE / DELAY / HYST | `a8xx_gpu.c:208-213` (0 / 0x110111 / 0x55555) | `A830HwInit.h:178-183` (K's 0x20000 / 0x10111 / 0x5555, K `adreno-gpulist.h:3197-3201`), `A830Cp.cpp:722-723`, `A830Gmu.cpp:658-663` | different (unchanged by this change): the vendor's values for exactly gen8_0_0, on every boot of the installed line |
+| H3 | GLOBAL=1, LOAD=1, P2S_TRIG=1, poll TXDONE, GLOBAL=0 | `a8xx_gpu.c:215-228` (10 × 1 µs) | `A830Cp.cpp:717-746` (10 polls design, 3 annibale as K `adreno_gen8.c:1672-1722`) | same sequence; annibale's poll count is K's (K2 measured `p2s 0x1`, 0 timeouts) |
+| H4 | P2S timeout | logged, override left on (`a8xx_gpu.c:220-224`) | counted (`hwcg_timeouts`), override left on, the start goes on | same |
+| H5 | At every hw_init | `a8xx_gpu.c:840-841` | `A830Cp.cpp:765` (first start and every restart, both profiles) | same (was skipped on annibale: fixed) |
+| H6 | CGC_P2S_CNTL 0x40 | `a8xx_catalog.c:39` | `A830HwInit.h:86` | same |
+| R1 | Fault IRQ takes KEEPALIVE before reading GX | `a8xx_gpu.c:1107-1130` | `A830Irq.cpp:292-355` (top half under `gxAcquire`), `faultWork` `:465-505` | same |
+| R2 | Recovery reads GX only when it is on | `a8xx_recover` `a8xx_gpu.c:880-922` (`gx_is_on`) | `A830Recovery.cpp:341-343`, `:381-383` (scoped OOB hold, else CX-only) | same purpose; ours holds GX for the read (safer than a sample) |
+| R3 | Hang detection under IFPC | `a6xx_gpu.c:2459-2466` (no GX read) | `A830Fence.cpp` watchdog (memptrs in memory) | same |
+| R4 | Force-off with IFPC | `a6xx_gmu.c:1150-1166` (KEEPALIVE cleared) | `opGmuForceOff` `Adreno830Start.cpp:2814-2822` (IRQ quiesced, workers drained) | same purpose; ours also waits out the workers (safer) |
+| R5 | Restart after recovery | resume + hw_init with IFPC again | `gmuStart` with the negotiated level (or ACTIVE once the fallback latched), HWCG again | same, plus the fallback |
+| R6 | P1 entry with IFPC | `a6xx_gmu.c:1441-1512` (IRQ off before the stop) | `A830PowerState.cpp:399` (GPU IRQ drained under the GX hold before the GMU stops) | same |
+| C1 | IFPC entry counter | `a8xx_gpu.c:679-681` (XOCLK_1 select 4); K reads it only with stats on | `A830Gmu.cpp:650-657`; sampled per DCVS window, or per 1 s status tick while macOS pauses the windows, `A830PowerState.cpp:194` (CX-only, three reads) | same select; sampling is added for the proof |
+
+Userland note (not this change): after an IFPC exit the context registers come back at their reset values (L and K rely on every
+command stream re-emitting its state). The W-146 stream-start block (`claude/fix-raster-audit-1223`) leaves one transition-only
+register family (1 → 0 in its audit) and 113 never-written families: IFPC should ship with or after that userland.
 
 The host votes are ACTIVE-only on DRV-2 and nothing programs its SLEEP/WAKE sets, so they survive into sleep: the system suspend below
 lowers them before the CPUs park and puts them back after. The thermal ceiling PianoThermal asks for at its passive trip
@@ -425,7 +574,7 @@ contract (`../power.md` §4, `package/include/PianoPowerContract.h`), in four st
 (`adreno830/A830Suspend.h`; the IOKit side `board/PianoA830.cpp`):
 
 1. **kOff** (setPowerState on a thread call, acknowledged when done; budget 10 s): A830PowerState's suspend gate shuts (from then on
-   a submission waits for the resume instead of waking the GPU, and no touch, screen or IFPC wake, no idle tick and no idle vote
+   a submission waits for the resume instead of waking the GPU, and no touch or screen wake, idle tick or idle vote
    runs), the GPU must be quiet within `piano-gpu-suspend-idle-ms` (no holder, everything retired; a recovery in progress is waited
    out), then P1's full slumber: PREPARE_SLUMBER, the RSCC sleep (the GMU's own GX, CX and DDR votes through the GPU's RSC drop),
    GBIF halt, the GMU interrupts masked, the CX power-off. From a CX-keeping slumber it goes up first and down again with CX; a
@@ -433,7 +582,7 @@ contract (`../power.md` §4, `package/include/PianoPowerContract.h`), in four st
 2. **The platform sleep action** (`IOPlatformSleepAction`, IOCPUSleepKernel's PreSleep: after every driver of the power tree
    acknowledged its kOff): the host votes, under a host-vote mutex the DCVS thread's idle votes share and the DRV-2 lock: the DDR
    (SH0/MC0/ACV) to the keepalive minimum once the display's scanout stopped, else to the display's floor (level 5); then CX and MX
-   to `piano-gpu-suspend-rails` (default 0x140 NOM_L1; 0: hlvl 0, the votes gone), never below NOM_L1 while the panel scans and
+   to `piano-gpu-suspend-rails` (default 0: hlvl 0, the votes gone), never below NOM_L1 while the panel scans and
    never above what is held. One TCS each, cx first when lowering (`Sm8750RpmhHostRailsSet`).
 3. **The platform wake action** (`IOPlatformWakeAction`, PostResume, before any driver's kOn): the rails back as found (mx first),
    then the DDR.
@@ -442,12 +591,9 @@ contract (`../power.md` §4, `package/include/PianoPowerContract.h`), in four st
    is reported against `piano-gpu-suspend-wake-ms` (100). `piano-gpu-suspend-wake=0` leaves it asleep and the first submission
    wakes it (the wake line of the idle policy then gives that frame's wait).
 
-Why the votes wait for PreSleep and why the rails stop at NOM_L1 by default: the GPU's host CX/MX/DDR votes are the only HLOS votes for
-those resources (UFS, the display and the CPU have none of their own), the power tree's drivers go down in no fixed order, and today
-no block that runs from them is gated in a sleep: NativeUfs's `native-ufs-suspend=1` takes the link to Hibern8 but keeps every UFS
-clock and GDSC as UEFI left them ([ufs.md](ufs.md) §12.2), PianoDwc3 and PianoWifi have no kOff of their own (UFS at HS-G5, USB and
-PCIe Gen3 need NOM, the lit panel's MMCX NOM_L1). `piano-gpu-suspend-rails=0` is the CX-collapse configuration, safe only once those
-blocks are gated in their own kOff. The display's
+Why the votes wait for PreSleep: the GPU's host CX/MX/DDR votes hold those resources for blocks without a vote of their own (UFS, the
+display and the CPU), and the power tree's drivers go down in no fixed order. By PreSleep every kOff has run: UFS, USB30 and PCIe0 have
+gated their clocks ([power.md](../power.md) §3.8), so the rails may go to 0, the default since 2026-12-27; before that they stopped at NOM_L1. The display's
 state comes from the contract (`pianopower::displayScanout`): stopped only when PianoDpu's panel slice (B1e, `piano-dpu-panel=1`)
 reports the panel asleep with its timing engines stopped; PreSleep waits up to `piano-gpu-suspend-display-ms` (300) for that slice's
 own thread to finish; without PianoDpu's slice the boot framebuffer scans as ABL left it (unknown = running). CN0 stays (the CPU's
@@ -457,7 +603,7 @@ minimum and CN0 go to 0 only through a SLEEP set, which is the kernel's (`../pow
 Failures never leave the GPU half down: busy after the wait (work in flight, a holder, an unfinished recovery) or lost: nothing
 changed, the GPU and its votes stay as they were; a failed slumber entry: the recovery takes the GPU (kOff waits up to 3 s for it)
 and the GPU takes no part in a suspend for the rest of the boot. In both cases the suspend goes on without the GPU's share (k27
-0064's driver cancel, `../power.md` §3.7, opt-in with `piano-sleep-cancel=1`, is not used here: a GPU left up is a lost saving, not a
+0064's driver cancel, `../power.md` §3.7, is not used here: a GPU left up is a lost saving, not a
 state the system must not sleep in). A vote that fails at PreSleep puts back what went
 down (the GPU stays down); one that fails at PostResume is tried again at kOn, and if it still fails the GPU stays asleep with its gate
 shut (no power-up on missing rails). The service's `piano-gpu-suspend` property counts suspends, refusals, vote failures, wakes and the
@@ -479,58 +625,23 @@ Trouble: `gpu suspend #n: REFUSED: still busy after 500 ms ...`, `REFUSED: the s
 after N ms; no GPU suspend for the rest of the boot`, `REFUSED: the GPU is lost`, `CX STILL ON: another voter keeps the GDSC`, `votes
 NOT lowered (rpmh R, ...)`, `votes NOT back`, `the WAKE FAILED`, `GPU awake in X ms (OVER the 100 ms bound)`.
 
-**The LLCC island (2026-11-11).** The ADSP's ISLAND1 slice (SCID 12) must hold reserved ways 0x7fffffff and no bonus ways before any
-CX-off suspend, or the SoC resets (`../ubuntu-history/kernel.md` §2.2: 16 of 16 suspends reset with bonus ways, 6 of 6 resumed with
-reserved ways). PianoA830 owns the LLCC, so `board/PianoLlccIsland.h`:
-- **at the start of every GPU boot** (`piano-gpu=1` or `2`, after `piano-gpu-delay`, before the survey or S0; read only, always):
-  COMMON_HW_INFO (0x26864000), ATTR0..3 (0x26841300..0x26841314) and slice 12's TRP_STATUS (0x2680c004) through the broadcast-OR view, one line:
-  `PianoA830: llcc: ISLAND1 (SCID 12) as found: ATTR0 0x... (0x26841300, expect 0x7fffffff) ATTR1 0x... (0x26841308, expect 0) ATTR2 0x...
-  ATTR3 0x...; TRP_STATUS 0x... (not active); hw-info 0x...: reserved | NOT reserved | not accessible`, then `llcc: island ready (...)`
-  or `llcc: island NOT ready: CX-off sleep must stay off`. The line before it names the addresses, so an abort is attributable.
-- **`piano-llcc-island=1`** (only with `piano-gpu=2`; `piano-gpu=1` writes nothing): ATTR0 = 0x7fffffff and ATTR1 = 0 through the
-  broadcast-OR view (every bank), ATTR2 (fixed size, priority 7) and ATTR3 (7936 KiB over the banks from COMMON_STATUS0) only where
-  they read 0, as llcc-qcom programs a slice; the per-slice algorithm bits are never written. Refused with nothing written when the
-  block does not answer as LLCC v6 (all ones, a version below 6.0: not accessible under Gunyah), when ATTR3 is needed and there is no
-  bank count, and when slice 12 is active on a bank (its user has it). Verified by reading ATTR0 back through the OR and AND views
-  (every bank holds every reserved way) and ATTR1 through the OR view; a mismatch (writes the hypervisor ignores or masks) puts the
-  values found back: `llcc: piano-llcc-island=1: programmed and read back; ATTR0 0x7fffffff (AND view 0x7fffffff) ATTR1 0 ...` or
-  `READ-BACK FAILED ... restored as found` with the first mismatch.
-- **"island ready"**: `callPlatformFunction("piano-llcc-island-ready", false, bool *)` on the PianoA830 service (lock-free, any
-  thread: the two words read again), `piano_a830_llcc_island_ready()` for kexts linked after PianoA830, and the contract's
-  `pianopower::llccIslandReady()`; the service property `piano-llcc-island` says what was found and whether PianoA830 programmed it.
-  PianoAudio's release of the LPASS votes waits for it. k27 0061/0062 read the slice themselves once at boot (their probe, before any
-  kext starts) and do not see a later programming; with k27 0064's `piano-llcc-island-live=1` (`../power.md` §3.6) they read the same
-  two words again at each ss3 decision and at each suspend's entry, so ss3 after a successful programming needs no
-  `piano-llcc-island-ok=1` (the kernel's boot line still says what the boot found; its later lines say `now reserved`).
+**The system cache.** The kernel configures and activates the slices once, at early boot, before any other CPU, driver or DMA master
+runs (k27 0204, `tooling/k27/piano-pm/piano_llcc_slices.h`): CPUSS 1, GPU 9, GPUHTW 11, MMUHWT 18 and WRCACHE 31, and ISLAND1 12, whose
+reserved ways must hold before CX goes off (`../power.md` §3.6). It writes through the broadcast-OR window and reads that and bank 0:
+Gunyah does not give this VM the broadcast-AND window (0x26c00000), whose first load aborted pad2 on 2026-12-14. PianoA830 never writes
+the LLCC and maps none of its windows. It tags its traffic: step 9a writes `GBIF_SCACHE_CNTL1` (0x3c02) = `0x09249249` and
+`GBIF_SCACHE_CNTL0` (0x3c01) = `0x02492500` (SCID 9) with read-back at every ring start, so also after a slumber and a recovery, and
+logs `A830 LLCC GBIF ...`. The board reads ISLAND1's two words once at the start of every GPU boot, read only, and answers with them:
+`callPlatformFunction("piano-llcc-island-ready", false, bool *)` on the PianoA830 service, `piano_a830_llcc_island_ready()` for kexts
+linked after PianoA830, the contract's `pianopower::llccIslandReady()`, and the CX/MX sleep set. Host tests:
+`tooling/k27/piano-pm/test_piano_llcc_slices.c` (a model of the banks, the windows a guest may not touch, a slice that never answers),
+`test_a830cp` (the GBIF words, order and read-back), `test_start` (no window in the LLCC's range).
 
-**GPU LLCC readback.** `piano-gpu-llcc=1` exposes `machdep.piano_gpu_llcc_readback` after a successful ADSP-owned
-`piano-llcc-island=4` transaction. The root-only diagnostic performs one readback when written with `1`: 42 requests over the 22
-Linux-read words (channel 0 STATUS0, broadcast-OR HW_INFO, TRP_STATUS 9/11, the SCID 9/11 attributes, the ten shared WRS and
-algorithm words), each 32-bit aligned inside its DT window. It never maps the broadcast-AND window (0x26c00000): that window's
-first load aborted pad2 on 2026-12-14 (`REA-llcc-readback-crash-1214`), so an AND-view request reads the OR word at the same
-offset and its line says `and=or-served` (the result line ends with it too). The OR==AND admission passes on the alias; the real
-bank-skew check stays with the activation transaction's ACT_COMPLETE poll (`Adreno830Start`, which maps all three windows).
-`GPU LLCC readback PRE pa=` names the physical address before every map and load, `POST pa= value=` follows it, so a death in the
-readback leaves the faulting address in the console ring and its pstore mirror. A complete readback is evidence of read access
-and bank policy. The GPU's own LLCC transaction (ACT/CLEAR stores, exact Gunyah store permissions, GPU-to-display visibility
-through LLCC write-back) stays off; the GPU route is the GBIF-only tag of the next paragraph.
-
-**GPU LLCC route: OR-view-only slice 9 + 11 activation (2026-12-15; host-tested, pad2 boot verification pending).** The board's
-shim keeps `piano-gpu-llcc` on by default (`piano-gpu-llcc=0` is the A/B off-switch, and the argument's own value still arms the
-read-only diagnostic above because `PianoA830.cpp` reads it raw). The 2026-12-15 pad2 readback proved the broadcast-OR TRP_STATUS
-loads survive (`0x26809004` = `0x00000002`, `0x2680b004` = `0x00000002`, both slices inactive) with GBIF `CNTL1=09249249`
-`CNTL0=02492500 valid=3` cleanly programmed. With `piano-gpu-llcc=1`, `Adreno830Start` maps channel 0 and broadcast OR only (the
-ungranted broadcast-AND window `0x26c00000` is never mapped, read or written; `llccRead` refuses it), gates `cpStartOnce` on
-`mapped(A830WinLlcc0) && mapped(A830WinLlccOr)`, and runs `Sm8750LlccEnableGpu` before step 9a. `Sm8750Llcc` reads broadcast OR
-only (`valid=1`), validates OR-only words, configures ATTR0..3 (slice 9 then 11) and WRS_EN/WRS_CACHEABLE_EN before triggering
-ACT_CTRL (slice 9 then 11), polls ACT_COMPLETE, opposite-state clear, target state and ACT_CLEAR exclusively on the OR view,
-and rolls back attempted votes and config writes on any failure; `cpStartOnce` commits after ring start (`Sm8750LlccCommitGpu`),
-aborts on CP-init failure (`Sm8750LlccAbortGpu`), releases owned votes on quiesced slumber (`Sm8750LlccDisableGpu`), and
-re-enables on restart. Step 9a keeps programming `GBIF_SCACHE_CNTL1` (0x3c02) = `0x09249249` then `GBIF_SCACHE_CNTL0` (0x3c01) =
-`0x02492500` with strict read-back and the `A830 LLCC GBIF ...` log line. Host tests: `test_sm8750_llcc` (zero BroadcastAnd
-accesses on every path, ATTR-before-ACT and pair ordering, OR-only completion/faults, fail-closed poll rollback), `test_start`
-(OR-only window gate, BroadcastAnd refused and unmapped, Enable/Commit/Disable/Abort/restart lifecycle), and `test_a830cp`
-(GBIF words, order and strict read-back).
+**Who asks the DRAM for how much.** The GPU votes for itself through its GMU. The others say what they need and the sum of the
+averages and the highest peak is voted (`platform/sm8750/Sm8750BandwidthVotes.h`): the display its scan-out, storage a peak while
+commands are waited for, PCIe and video both. `Adreno830Start.cpp` keeps those needs under the host votes' lock and sends them beside the
+GPU's own base; a vote that the RSC did not take stays pending and the DCVS thread sends it again. The CPU clusters' need follows their
+clocks (`thermal.md`, "The clusters' memory vote"). [display-ddr-vote.md](display-ddr-vote.md) has the display's numbers.
 
 **Ceiling slots (2026-11-11, `../policy.md` §5.3).** `callPlatformFunction("piano-gpu-ceiling", false, (void *)kHz, (void *)client)`:
 one slot per caller, client 0 (param2 null: PianoThermal's passive trip and every caller before the slots), 1 the power profile
@@ -655,8 +766,8 @@ replaced it.
    driver with `piano-gpu-idle=2` and `piano-power>=2` together are still to be seen.
 4. Real Metal client count on macOS (32 slots); the 3200x2136 hang seen under virgl.
 5. Whether the 50 ms fence wait is ever reached (NativeGopDisplay's 10 s line), and the real frame time on the panel.
-6. What the boot chain leaves in the LLCC ISLAND1 slice, and whether the HLOS's stores to it stick under Gunyah (Linux programs it from
-   the same VM; the read-only line of every GPU boot, then `piano-llcc-island=1`: power.md §6 L0, L1).
+6. What the boot chain leaves in the LLCC slices: k27 0204's boot lines `piano-pm: LLCC <name> (SCID n) ...: status A -> B after
+   N us` give each slice's state as found and as left (power.md §6 L0).
 7. Whether the GPU's lowered votes show in the RPMh counters while suspended (G1-G3): the keepalive BCMs (SH0/MC0 at x = y = 1, CN0)
    persist without a SLEEP set, and UFS/USB/PCIe have no kOff yet, so `cxsd`/`ddr` may stay still until those land.
 
@@ -746,10 +857,10 @@ time for the four guarded up-steps and at least 600 seconds of acknowledged leve
 
 #### Docked skin table, the binding limit and the Android-curve default (gpu/throttle1, 2026-11-24)
 
-- **Android-curve preset** (`package/include/PianoGpuAndroidPreset.h`): with `piano-gpu` >= 2 and none of the 15 GPU qualification
-  arguments on the command line (`piano-gpu-r3b`, `-daily`, `-fullopp`, `-governor`, `-profile`, `-speedbin`, `-dcvs`, `-maxlevel`,
+- **Android-curve preset** (`package/include/PianoGpuAndroidPreset.h`): with `piano-gpu` >= 2 and none of the 14 GPU qualification
+  arguments on the command line (`piano-gpu-r3b`, `-daily`, `-fullopp`, `-profile`, `-speedbin`, `-dcvs`, `-maxlevel`,
   `-dcvs-max`, `-dcvs-min`, `-acd`, `-hfi`, `-rails`, `-ddr`, `-ddr-floor`) they read as the installed line gives them (R3b daily
-  guard, bin-2 curve 222..1100 MHz, ACD, KGSL-style governor). One given argument turns the whole preset off (a test image is never a
+  guard, bin-2 curve 222..1100 MHz, ACD). One given argument turns the whole preset off (a test image is never a
   mix); `piano-gpu-android-curve=0` turns it off. PianoPolicy reads the same preset for the GPU maximum Power Saver's 342 MHz acts on.
 - **Skin table** (`piano-gpu-skin-table`, default 1; root `machdep.piano_gpu_skin_table`, fullopp only): 1 = docked, one GMU level
   per 2 C band of the virtual skin: 1050 MHz from 35 C (clear < 33), 967 from 45 (< 43), 900 from 47 (< 45), 832 from 49 (< 47), 734
@@ -762,23 +873,14 @@ time for the four guarded up-steps and at least 600 seconds of acknowledged leve
   table 2 (the same rows 2 C lower), is root's test override `machdep.piano_gpu_skin_profile=1`. The skin table switch
   (`machdep.piano_gpu_skin_table`) decides only with the policy 0 ([thermal.md](thermal.md) §16).
 - **Power policy** (`PianoGpuCeiling.h`; PianoThermal reports the state through `piano-gpu-power-state`, read-only
-  `machdep.piano_gpu_power_state`): **1 floor** on external power while performance is released (PianoThermal's `Perf.h` PowerState
-  ac-strong, `acReleased`, the same computation as the CPU's floor: the battery-balance latch `BalanceGate`, released while the
-  battery is not draining, never from a source under 5 W, always at 80 % or more; [thermal.md](thermal.md)), any Energy Mode but
-  Low Power, or on battery
-  with High Power: every submission holds
-  `piano-gpu-ac-floor` MHz (default 607; root `machdep.piano_gpu_ac_floor`, 0 = off or 222..1100) or more for 80 ms, an idle GPU
-  votes as before. **2 Low Power ceiling** in Low Power on any source: `piano-gpu-lpm-cap` MHz (default 342; root
-  `machdep.piano_gpu_lpm_cap`, 0 = off or 160..1100) in ceiling slot 3. **0** otherwise (Automatic on battery, any mode on a weak
-  source): the governor alone. **battery-strict**: on battery under `machdep.piano_gpu_battery_strict_pct` (default 30 %,
-  0 = off; entered under it, left at +3 or on external power) the Low Power ceiling whatever the Energy Mode, and no floor.
-  **Battery guard** (combined8; PianoThermal's `machdep.piano_cpufreq_battery_guard`, param4 of `piano-gpu-power-state`): pack 45 C
-  (left under 43) no floor (reported as the governor); the GPU's pack ceiling is the separate pack ladder (`PianoGpuBattery.h`
+  `machdep.piano_gpu_power_state`): **2 Low Power ceiling** in Low Power on any source: `piano-gpu-lpm-cap` MHz (default 342, the
+  same tablet's Ubuntu power-saver maximum; root `machdep.piano_gpu_lpm_cap`, 0 = off or 160..1100) in ceiling slot 3. **0** otherwise,
+  whatever the supply and the charge: the GPU's work and the frames the display shows drive the clock (`A830Governor.h`). Until 2026-12-27 external power and High Power held 607 MHz, a 607 MHz input floor held in
+  every state, and a battery under 30 % got the Low Power ceiling. The GPU's pack ceiling is the separate pack ladder (`PianoGpuBattery.h`
   `packBands`, the rung in param4 bits 2 and up, ceiling holder 5): 1050 / 900 / 734 / 607 / 342 MHz at 50 / 52 / 54 / 56 / 58 C, each
-  left 2 C under; the CPU's hot (48 C) and critical (55 C) caps do not cap the GPU. Every other ceiling (thermal, skin table, knob, slots) wins in every state. The levels come from
-  the compositor fence model 1.5 + 6.4 x 222 / MHz ms (7.4 ms heartbeat to flush measured at 222 MHz): 607 is the lowest level
-  at 4 ms or less for 120 Hz; 342 is the lowest level that keeps a 60 /s cadence in every latch phase with 1 ms of margin
-  (222 MHz: 7.9 of 8.33 ms). Log `power policy: state N (...)` on each change. Host tests: `test_a830dcvs` (`testAcFloor`),
+  left 2 C under; the CPU's hot (48 C) and critical (55 C) caps do not cap the GPU. Every other ceiling (thermal, skin table, knob, slots) wins in every state. The level comes from
+  the compositor fence model 1.5 + 6.4 x 222 / MHz ms (7.4 ms heartbeat to flush measured at 222 MHz): 342 is the lowest level that keeps a 60 /s cadence in every latch phase with 1 ms of margin
+  (222 MHz: 7.9 of 8.33 ms). Log `power policy: state N (...)` on each change. Host tests: `scenevote`,
   `test_gpu_ceiling`, PianoThermal `thermal_host`. Not yet run on the tablet.
 - **Binding limit** (`adreno830/A830Bind.h`): the LV line ends with `bind=` (lpm, thermal, sweep, top, ladder, skin25, skin45, skinband,
   xo, skin-unknown, hard, startup, permit, knob, boostcap), `why=` (`demand` when the governor votes below the cap) and `tab=`; its
@@ -817,3 +919,76 @@ time for the four guarded up-steps and at least 600 seconds of acknowledged leve
   jump, the window, the line), `test_ring` (the ring's timing cases), `test_a830fence` (the accountant), `test_start` (the S8
   binding), `test_gpu_sysctl`. **Not yet run on the tablet**: read `slow` and `jumps` over 30 s first, then the four spans on the
   CC-anim scene beside `busy_us / submits`.
+
+#### GPU usage for Activity Monitor (W-097, 2026-12-23)
+
+- **Why.** Activity Monitor's GPU %, GPU Time and GPU History read 0 for every process (pad1 Step 89): it reads the GPU through
+  SafeEjectGPU, which takes `PerformanceStatistics` / `Device Utilization %` from the accelerator and, per process, the
+  `accumulatedGPUTime` / `lastSubmittedTime` of the accelerator's submitter children; PianoA830 published neither and kept no GPU
+  time per client. The reader contract (from the 27.3 SafeEjectGPU and Activity Monitor binaries) is in
+  `package/PianoA830/adreno830/NativeAdrenoUsage.h`.
+- **Per connection** (macOS): `AGXDeviceUserClient` derives from a member-less `IOAccelSubmitter2` (the class name SafeEjectGPU's
+  third path takes; not in the 27.3 KC) and publishes `accumulatedGPUTime` (ns, monotonic: the sum of its retired jobs' CP
+  `start` -> `done` spans from the timing slots above, as Linux msm's `drm-engine-gpu`) and `lastSubmittedTime` (mach time of its
+  last accepted submission, the unit that path reads). A job 63 or more seqnos behind the newest (its slot may be reused), one
+  without valid stamps and one a recovery drops add nothing (`NativeAdrenoStatus::untimed`). Read with
+  `ioreg -r -c AGXDeviceUserClient -k accumulatedGPUTime` (any user).
+- **The accelerator**: `PerformanceStatistics = {"Device Utilization %"}`, the governor's GMU busy (`machdep.piano_gpu_busy`'s
+  `busy_us` source) over the reader's own interval (the newest checkpoint at least 0.9 s old; else the governor's last 100 ms).
+- **Cost.** Nothing periodic: a reader's read refreshes (at most every 100 ms per entry), in its own thread; no driver lock is held
+  across a registry call. Submit adds one mach time and two stores; the retire adds the CP's tag and three stamps and one add.
+- **Host tests**: `test_gpuusage` (spans, accounting at retire / wait / waitRange, slot reuse incl. the fence rollover, recovery,
+  client death, the utilization arithmetic, the readers' parsing, a 4-thread race; also built with TSan), mutants
+  `tests/mutate_gpuusage.py`. **Not yet run on the tablet.**
+
+#### Map TLB, fence wait, GMU interrupts and VM locks against Linux msm (W-025, 2026-12-23)
+
+Reference: `linux-sm8750-piano` HEAD 51d28211803b, `drivers/gpu/drm/msm` and `drivers/iommu/io-pgtable-arm.c`. Ours:
+`package/PianoA830/adreno830`. Lines are those of the W-025 branch. **Ref** = read in the reference; **host** = shown by a
+host test; **inferred** = not yet seen on the tablet.
+
+| # | Linux (file:line) | Linux does | Ours (file:line) | Verdict |
+|---|---|---|---|---|
+| 1 | io-pgtable-arm.c:612 (`arm_lpae_map_pages`) | map writes PTEs, `wmb()`, no TLB op | NativeAdrenoVm.cpp:750 (live), :1685 (paged) | **same** now. Before, every map in the annibale profile (the default) did TLBIASID + TLBSYNC (`sync_after_map`, `syncMap`); the design profile already did none. Deleted: a map fills only invalid descriptors, and an SMMU never caches an invalid one (Ref; host: test_vm, test_p1vm, test_a830smmu) |
+| 2 | msm_iommu.c:123, :138 (`msm_iommu_pagetable_unmap`) | unmap with a NULL gather, then `iommu_flush_iotlb_all` (TLBIASID of the context) | NativeAdrenoVm.cpp:1783 / :1786 (`unmapPagedTables`) | **same** in the annibale profile (the default): A830Smmu sends every unmap invalidation as TLBIASID + TLBSYNC. The design profile is **narrower**: TLBIVAL by page up to 512 pages, else TLBIASID. In both, one TLBSYNC completes before the pages go back, and nothing is global (no TLBIALL) |
+| 3 | (no table trim) | tables freed with the domain | NativeAdrenoVm.cpp:1841 (`trimTables`, 1 Hz) | **ours only**: one TLBIASID + TLBSYNC before emptied table pages are freed. Kept on purpose: the walk caches may hold the unlinked tables (a DMA hazard) |
+| 4 | msm_gpu.h:240, msm_gpu.c:698-757 (hangcheck) | 500 ms timer per submit; on expiry `msm_gpu_retire` ("workaround for missing irq") | A830Fence.cpp:12 (500 ms), :330-395 (`watchdogTick`) | **same role**. Every tick compares the completed fence with the one the top half last saw (`irq_seen_`, moved by `signal`). If the fence is past it, an interrupt went missing, even when an earlier job's interrupt came in the same period (review P1-1). The tick then wakes the waiters, kicks retirement and counts `irq_missed` once. It stays armed while a waiter sleeps or a completion waits for retirement. Each tick also kicks retirement, as `msm_gpu_retire` does |
+| 5 | msm_drv.c:782 (`dma_fence_wait_timeout`) | one sleep to the deadline, woken by the fence IRQ | A830Fence.cpp:83 (`sleepUntil`) | **same** now. Before, the wait woke every 1 ms with 332 live. Deleted with `machdep.piano_gpu_fence_event` and `piano-gpu-fence-event`. A 1 ms slice remains only while 332 is not attached or is polled (there is no interrupt then) |
+| 6 | a6xx_gmu.c:2137, :2486-2487 | requests both GMU IRQs (hfi, gmu) | A830Gmu.cpp:1101 (`attachInterrupts`) | **same** now. Before, annibale skipped 336/337 and polled `pollFatal` in 100 us steps. That skip is deleted, and the run masks open after HFI ready (A830Gmu.cpp:582) |
+| 7 | a6xx_gmu.c:38-60 (`a6xx_gmu_irq`), :62-80 (`a6xx_hfi_irq`) | AO: WDOG_BITE, AHB_BUS_ERROR, FENCE_ERR; HFI: CM3_FAULT | A830Gmu.cpp:1219 (`aoIrq`), :1187 (`hfiIrq`) | **same bits**, plus a storm guard (64) that turns a line off and falls back to `pollFatal` |
+| 8 | a6xx_hfi.c:111-151 (`a6xx_hfi_wait_for_msg_interrupt`) | polls GMU2HOST_INTR_INFO for MSGQ (100 us steps, 5 ms) | A830Hfi.cpp:375-424, A830Gmu.cpp:1197 (`hfiWait`), :1184 (`hfiSilent`) | **different, better**: MSGQ is unmasked and 336 wakes the answer wait. The 100 us step remains only while 336 is not live. A silent 336 cannot stall it. A live wait looks again after a 10 ms grace (twice Linux's 5 ms). An answer found there is taken and counted as `gmu_irq_missed` (A830Hfi.cpp:100). After 3 misses in a row, the waits poll for the boot (`gmu_irq_silent=1`, console `PianoA830: GMU IRQ 336 silent: polling`). Every deadline check follows a look at the queue |
+| 9 | a6xx_gmu.c:451-452 (OOB ack) | polled | A830Gmu.cpp:594 (`oobSet`) | **same** (polled; short and rare) |
+| 9b | a6xx_gmu.c `a6xx_gmu_irq_disable` (`disable_irq` of both lines, then masks) | waits for a running handler before the GMU goes down | A830Gmu.cpp:1175 (`quiesceInterrupts`), called by slumber S9 (A830PowerState.cpp:443 through the irq hook), `forceOff` and `forceOffStrict` | **same guarantee**, in the other order: masks first, then the top halves are shut out (seq_cst count and gate) and a running one is waited for (at most 1 ms, `quiesce_late`). coldBoot opens the gate again |
+| 10 | msm_gem_submit.c:631, :282-313, :386, :733 | submit: `queue->lock`, then drm_exec (VM resv + BO resv), `gem_lru_mutex`, `idr_lock`, sched push | NativeAdrenoSubmit.cpp:433 (`holdJobs`), :190 (`retireJobs`) | **different**: no per-BO lock. One VM records-lock acquisition per job holds every BO, and one retires them |
+| 11 | msm_ringbuffer.c:34-35 (`msm_job_run`) | global `gpu->lock` ("TODO per-ring lock") | NativeAdrenoSubmit Ring lock (one ring) | **same** (one ring, one lock; microseconds) |
+| 12 | msm_gem_vma.c:191 (`vm->mmu_lock`) | per-VM lock, only for VM_BIND table work | NativeAdrenoVm.cpp:56-95 (table lock + records lock) | **same split** now. Before, one VM lock covered table work *and* every submit's describe/hold/retire/clean, so a submission waited out another process's map (int-134: 135 ms) |
+
+**VM lock order (W-025).** A connection's own lock → Retire → Ring or Memory → VM table lock → VM records lock. The table lock
+covers map, unmap, park, trim, audit and every walk over the mapping slots. The records lock covers the handle index, each record's
+jobs and last use, the maintained list, the display leases, the BOs' device references and the poison bit. Rules:
+- Anything in that list changes only with both locks held.
+- A record's table fields change only before its handle is published or after it is removed.
+- An unmap hides its record under the records lock (with the busy check) before its table work, so a hold of it is refused at once.
+- The records lock is never held across a table transaction, and nothing takes the table lock while holding it.
+
+The meter line's `lk` gains a fifth figure: connection / Ring / Memory / VM table / VM records.
+
+**Host proof.**
+- `test_vmlocks`: a submission's describe, holds, maintenance and retirement finish, with no recorded wait, beside a map stopped
+  inside its table transaction.
+- `test_vmlocks --threads` (TSan): submitters, mappers, an unmapper racing the holds, the trim and the slot walks.
+- `test_vm`: the waiter's records-lock calls pass while an unmap holds the table lock in its TLBSYNC; only its slot walk waits.
+
+**Tablet proof (for the integration run; inferred until then).** Read-only:
+- `sysctl machdep.piano_gpu_paged`: the `tlbi trim-asid= unmap-asid= unmap-val= val-pages=` row. Sample it twice; the difference
+  over the interval gives invalidates per second by kind. A map adds none.
+- `sysctl machdep.piano_gpu_busy`: the `gap:` row. `slice_wakes` counts the fence-timer fires and stays flat while 332 is live;
+  `event_wakes` counts IRQ wakes; `irq_missed` counts the watchdog's finds.
+- `sysctl machdep.piano_gpu_cp_timing`: `gmu_hfi_irqs= gmu_ao_irqs= hfi_wakes= hfi_irq_waits= hfi_polls= gmu_irq_missed=
+  gmu_irq_silent=`. If 336 works: `hfi_polls` stays flat after boot and `gmu_irq_missed` and `gmu_irq_silent` stay at 0. If
+  336 is silent: `gmu_irq_missed=3 gmu_irq_silent=1`, the console has `PianoA830: GMU IRQ 336 silent: polling` once, and
+  `hfi_polls` climbs instead.
+- The ramoops `gpu meter` line (pagani-gpu-kopt bits 4 and 5): the `lk` figures give the longest lock wait per lock.
+
+Scenes: idle desktop 60 s, a Maps pan, a window drag. Then a 15 min mixed run with camera, Wi-Fi and GPU: the SMMU fault counters
+(`smmu_cb0_watchdog_faults`, `smmu_cb0_irqs` above) must stay at 0.

@@ -138,9 +138,10 @@ EXPECTED_FAIL = {}
 # Tests of code the architecture retired. Their files are gone (test_gmuconfig, test_gmuplatform, test_gpu, test_irq,
 # test_cpinit were deleted with the code); a test listed here would be reported as SKIP.
 RETIRED = {}
-# Tests expected to skip until their comparison input is published: reported as SKIP with the reason instead of
-# running to failure. test_a830regs compares A830Regs.h with upstream's docs/inputs/regs Mesa export, which the
-# published Adreno830 does not carry; a local docs/inputs/regs with both exports still runs it.
+# Register tests whose one input-dependent comparison is expected to skip until its input is published: the test still
+# runs with --skip-mesa (its input-independent layout and value checks) and only check_against_mesa() is reported as SKIP.
+# test_a830regs compares A830Regs.h with upstream's docs/inputs/regs Mesa export, which the published Adreno830 does not
+# carry; a local docs/inputs/regs with both exports runs the comparison too.
 EXPECTED_SKIP = {
     'test_a830regs': 'needs upstream docs/inputs/regs (not published)',
 }
@@ -304,14 +305,13 @@ def main():
             print(f'SKIP {name}: requested by --skip')
             runner.skipped.append(name)
             continue
-        if name in EXPECTED_SKIP and not all((ROOT / 'docs/inputs/regs' / file).is_file() for file in EXPECTED_SKIP_FILES):
-            print(f'SKIP {name}: {EXPECTED_SKIP[name]}')
-            runner.skipped.append(name)
-            continue
         if name in RETIRED:
             print(f'SKIP {name}: {RETIRED[name]}')
             runner.skipped.append(name)
             continue
+        skip_arguments = []
+        if name in EXPECTED_SKIP and not all((ROOT / 'docs/inputs/regs' / file).is_file() for file in EXPECTED_SKIP_FILES):
+            skip_arguments = ['--skip-mesa']
         if name == 'adreno_display_lease_host':
             sources, kinds, expected, note = [], [], None, ''
         elif name in KNOWN:
@@ -327,7 +327,10 @@ def main():
         if note and note != 'M0':
             print(f'  ({name}: {note})')
         if name != 'test_sha256':
-            runner.check(name, binary, expected)
+            runner.check(name, binary, expected, skip_arguments)
+            if skip_arguments:
+                print(f'SKIP {name} comparison: {EXPECTED_SKIP[name]}')
+                runner.skipped.append(f'{name} comparison')
             if name == 'test_userclient':
                 runner.check(name, binary, None, ['--abi-extensions'], label='test_userclient (ABI extensions)')
                 runner.check(name, binary, None, ['--surface-fence'], label='test_userclient (surface fence)')

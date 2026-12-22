@@ -81,10 +81,11 @@ share a temporary directory, and the 1,500-second budget covers the fetch, compi
 
 The suite covers the tier allocator, paged SMMU, PM4 submission, HFI votes and recovery, among other host checks.
 It runs the SHA-256 test vectors and synthetic firmware tests. Validating stock gen80000 images locally requires
-the stock images and the matching pin file, supplied to the runner with `--firmware` and `--pins`. The suite reports
-`test_a830regs` as an expected skip with its reason (`needs upstream docs/inputs/regs (not published)`), since its
-comparison needs the unpublished Mesa register export under `docs/inputs/regs`, and reports the kernel-object check as
-skipped without a built UniXNU tree. The standalone register-header checks still run.
+the stock images and the matching pin file, supplied to the runner with `--firmware` and `--pins`. The suite runs
+`test_a830regs` always: its layout and value checks need no input, and only the Mesa comparison is reported as an
+expected skip with its reason (`needs upstream docs/inputs/regs (not published)`), since that comparison needs the
+unpublished Mesa register export under `docs/inputs/regs`. It reports the kernel-object check as skipped without a built
+UniXNU tree. The standalone register-header checks still run.
 `test_a830fence` and `test_p1wire` run in CI like every other test. They used to be local-only, because a sliced wait of
 at least 40 ms and a parallel wiring speedup are wall-clock figures a loaded runner trips; neither asserts one now.
 `test_a830fence` keeps its 40 ms floor (a timeout returns only once `now >= deadline`, so load only overshoots it) and

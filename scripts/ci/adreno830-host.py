@@ -41,8 +41,9 @@ def main():
         os.environ.pop(name, None)
     os.environ['A830_ZAP_MBN'] = ''
     os.environ['TMPDIR'] = str(scratch)
-    # test_a830regs reports itself as an expected skip with its reason: its comparison needs register inputs that are not
-    # published. test_a830fence and test_p1wire used to be skipped here too (first CI run 45790630786: a >= 40 ms sliced
+    # test_a830regs runs its layout and value checks against the published tree and reports only its Mesa comparison as
+    # an expected skip with its reason: that comparison needs register inputs that are not published. test_a830fence and
+    # test_p1wire used to be skipped here too (first CI run 45790630786: a >= 40 ms sliced
     # wait and a parallel wiring speedup, both of which a loaded runner trips); they no longer assert a wall-clock figure
     # the host decides, so they run in CI like every other test.
     os.execv(sys.executable, [sys.executable, str(PACKAGE / 'adreno830/tests/run-host-tests.py'),
