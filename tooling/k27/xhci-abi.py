@@ -345,14 +345,15 @@ def ir_sites(collection, entry, base, text, functions):
 
 
 def ir_rewrites(text, candidates, reviewed=None):
-    """Verify the discovered instructions against the disassembly review before editing any word."""
+    """Apply only the instruction changes verified in the disassembly review."""
     result = bytearray(text)
     for name, offset, at, kind, old in candidates:
         new = ir0_word(old)
         if reviewed is not None:
             expected = reviewed.pop((name, offset), None)
             if expected != (kind, old, new):
-                raise Refused(f'{name}+{offset:#x}: found {kind} {old:08x} -> {new:08x}, expected {expected}; '
+                want = f'{expected[0]} {expected[1]:08x} -> {expected[2]:08x}' if expected else 'no site'
+                raise Refused(f'{name}+{offset:#x}: found {kind} {old:08x} -> {new:08x}, expected {want}; '
                               'review route-ir0 --dry-run')
         if struct.unpack_from('<I', text, at)[0] != old:
             raise Refused(f'{name}+{offset:#x}: instruction changed before rewrite')
@@ -370,9 +371,9 @@ def route_ir0(abi, source, output=None):
         raise Refused(f'{source}: no {IR_FILESET} in the collection')
     entry = collection.macho(IR_FILESET)
     segment = next((seg for seg in entry['segments'] if seg['name'] == '__TEXT_EXEC'), None)
-    if not segment or segment['size'] != segment['filesize'] or segment['size'] % 4:
+    if not segment or not 0 < segment['filesize'] <= segment['size'] or segment['filesize'] % 4:
         raise Refused('AppleUSBXHCI has no word-aligned, file-backed __TEXT_EXEC')
-    base, size = segment['va'], segment['size']
+    base, size = segment['va'], segment['filesize']
     start = collection.file_offset(base, size)
     text = data[start:start + size]
     routing = abi.get('interrupter_routing', {})
@@ -391,13 +392,15 @@ def route_ir0(abi, source, output=None):
                 for name, rows in sites.items() for offset, kind, old, new, _role in rows}
     roles = {(name, int(offset, 16)): role
              for name, rows in sites.items() for offset, _kind, _old, _new, role in rows}
-    routed = ir_rewrites(text, candidates, reviewed if output is not None else None)
+    routed = ir_rewrites(text, candidates, reviewed.copy() if output is not None else None)
     new_hash = hashlib.sha256(routed).hexdigest()
     if output is not None and new_hash != expected:
         raise Refused(f'AppleUSBXHCI routed __TEXT_EXEC SHA-256 {new_hash}, expected {expected}; review the donor text')
     for name, offset, at, kind, old in candidates:
-        print(f'  {base + at:#x} {name}+{offset:#x} {kind}: {old:08x} -> {ir0_word(old):08x}'
-              f'  {roles.get((name, offset), "unreviewed")}')
+        new = ir0_word(old)
+        key = name, offset
+        role = roles[key] if reviewed.get(key) == (kind, old, new) else 'unreviewed'
+        print(f'  {base + at:#x} {name}+{offset:#x} {kind}: {old:08x} -> {new:08x}  {role}')
         if output is None:
             first, end = max(0, at - 32), min(len(text), at + 36)
             words = struct.iter_unpack('<I', text[first:end])
@@ -830,6 +833,8 @@ def main():
     parser.add_argument('--sha256', help='derive: verified SHA-256 of the target collection')
     parser.add_argument('--thunks', type=Path, help='check-object: the assembled xhci-thunks.o that binds the inherited slots')
     args = parser.parse_args()
+    if args.dry_run and args.command != 'route-ir0':
+        parser.error('--dry-run is only for route-ir0')
     try:
         abi = load_abi(args.abi)
         if args.command == 'header':
