@@ -789,7 +789,7 @@ time for the four guarded up-steps and at least 600 seconds of acknowledged leve
   untimed invalid early slow jumps pending mach-per-tick`; `submit-to-start` = the host's stamp (before the WPTR write) to `start`;
   `cp-exec` = `start` -> `end`; `fence-drain` = `end` -> `done` (the user words' residual work, the BV `CACHE_CLEAN`, the BR wait,
   the BR `CACHE_CLEAN`); `signal` = `done` -> the interrupt noticing the fence. The counter is 19.2 MHz with 48 significant bits;
-  mach time is this boot's scaled timebase (`mach-per-tick` = 5/4 on the k27 line, 1/1 with `piano-native-timebase=1`), taken from
+  mach time is this boot's scaled timebase (`mach-per-tick` = 5/4 on the installed k27 line), taken from
   `nanoseconds_to_absolutetime` of one second. The relation `mach = counter + offset` is checked on every completion: the offset
   is the quickest notice seen, so **`submit-to-start` carries that latency and `signal` is what a notice took beyond it** (their
   sum, and `cp-exec` / `fence-drain`, are exact); a completion more than 2 ms from the relation is decided by the next one: `slow`

@@ -65,7 +65,7 @@ class KernelTests(unittest.TestCase):
                             self.assertNotIn(batch, plan['held'])
                             recycle = 'k27/0159-k27-piano-mthp64k-recycle-preflight.patch'
                             occupancy = 'k27/0160-k27-piano-mthp64k-occupancy-rangetlbi-timebase.patch'
-                            hotpath = 'k27/0161-k27-piano-hotpath-strip-and-native-el0-timebase.patch'
+                            hotpath = 'k27/0161-k27-piano-hotpath-strip.patch'
                             self.assertEqual(paths[desktop + 3:desktop + 6], [recycle, occupancy, hotpath])
                             self.assertNotIn(recycle, plan['held'])
                             self.assertNotIn(occupancy, plan['held'])

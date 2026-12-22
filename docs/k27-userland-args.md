@@ -43,14 +43,6 @@ on change, but cannot apply a rate correction. Advertising it with scaled kernel
 the user/kernel boundary. Raw counter access remains useful for local measurements with its own frequency.
 Keep Mach timestamps and deadlines in their original domain across sleep and use timebase-aware conversions.
 
-For a controlled RAM experiment with [0161](../patches/k27/0161-k27-piano-hotpath-strip-and-native-el0-timebase.patch),
-append `piano-native-timebase=1` to the ADT arguments. Leave the loader's 24 MHz target in place.
-If the ADT and CNTFRQ_EL0 both report 19,200,000 Hz, this selects unscaled Mach ticks (625/12 ns).
-The commpage selects CNTVCTSS_EL0 on ECV CPUs, ISB plus CNTVCT_EL0 without ECV, or the syscall
-if virtual counter access fails readback. Both user paths add the kernel's sleep-adjusted base.
-The fixed-rate client problems above still apply. Keep this experiment out of daily profiles.
-Omitting the override or setting it to zero restores the loader's policy on the next boot.
-
 ## The k27 kernel's arguments
 
 The USB shell, USB network address, rotation and brightness helpers on k27 0076 can use `kern.piano_bootargs` for the whole merged

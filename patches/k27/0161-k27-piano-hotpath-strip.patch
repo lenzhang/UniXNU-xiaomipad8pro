@@ -1,12 +1,10 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: UniXNU-piano <noreply@unixnu-piano.invalid>
 Date: Sun, 13 Dec 2026 08:20:00 +0800
-Subject: [PATCH] k27 0161: trim BCM2837 development instrumentation and opt in to native Mach time
+Subject: [PATCH] k27 0161: trim BCM2837 development instrumentation
 
 Keep the development KPI, dynamic signing and precise accounting. Disable
-both the minimal sanitizer runtime and compiler instrumentation. Keep
-the legacy clock policy by default. Only opt in on a matching 19.2 MHz
-counter. Stock CoreAudio and some Swift deadlines still assume 24 MHz.
+both the minimal sanitizer runtime and compiler instrumentation.
 
 SPDX-License-Identifier: APSL-2.0
 
@@ -119,108 +117,6 @@ index 21cfcf0..320e932 100644
  ifneq ($(filter $(CURRENT_KERNEL_CONFIG), $(UBSAN_MINIMAL_RUNTIME)),)
 
  # This is (unfortunately) intentional. Currently the "kasan" denylist, which folds both
-diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
-index 5a34a31..a1c0cf5 100644
---- a/osfmk/arm/commpage/commpage.c
-+++ b/osfmk/arm/commpage/commpage.c
-@@ -1001,6 +1001,15 @@ commpage_update_active_cpus(void)
-
- }
-
-+/* Secondary start and warm reset can follow initial publication. */
-+void
-+commpage_limit_user_timebase(uint8_t type)
-+{
-+	if (commPagePtr) {
-+		os_atomic_min((uint8_t *)(_COMM_PAGE_USER_TIMEBASE + _COMM_PAGE_RW_OFFSET), type, relaxed);
-+	}
-+}
-+
- /*
-  * Update the commpage bits for mach_absolute_time and mach_continuous_time (for userspace)
-  */
-diff --git a/osfmk/arm/commpage/commpage.h b/osfmk/arm/commpage/commpage.h
-index 747baa7..2c21a0c 100644
---- a/osfmk/arm/commpage/commpage.h
-+++ b/osfmk/arm/commpage/commpage.h
-@@ -40,6 +40,7 @@ extern  void    commpage_set_memory_pressure( unsigned int pressure );
- extern  void    commpage_update_active_cpus(void);
- extern  void    commpage_set_spin_count(unsigned int  count);
- extern  void    commpage_update_timebase(void);
-+extern void commpage_limit_user_timebase(uint8_t) __attribute__((visibility("hidden")));
- extern  void    commpage_update_mach_approximate_time(uint64_t);
- extern  void    commpage_update_kdebug_state(void);
- extern  void    commpage_update_atm_diagnostic_config(uint32_t);
-diff --git a/osfmk/arm/machine_routines.h b/osfmk/arm/machine_routines.h
-index d35ec3c..7930aee 100644
---- a/osfmk/arm/machine_routines.h
-+++ b/osfmk/arm/machine_routines.h
-@@ -1458,6 +1458,9 @@ bool ml_feature_supported(uint64_t feature_bit);
- void ml_set_align_checking(void);
- extern void wfe_timeout_configure(void);
- extern void wfe_timeout_init(void);
-+#if defined(XNU_KERNEL_PRIVATE)
-+extern bool piano_native_timebase __attribute__((visibility("hidden")));
-+#endif
- #endif /* __arm64__ */
-
- void ml_timer_evaluate(void);
-diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
-index 0f250a6..8e1e083 100644
---- a/osfmk/arm64/machine_routines.c
-+++ b/osfmk/arm64/machine_routines.c
-@@ -40,6 +40,7 @@
- #include <arm/rtclock.h>
- #include <arm/cpuid_internal.h>
- #include <arm/cpu_capabilities.h>
-+#include <arm/commpage/commpage.h>
- #include <console/serial_protos.h>
- #include <kern/machine.h>
- #include <kern/misc_protos.h>
-@@ -514,6 +515,9 @@ user_cont_hwclock_allowed(void)
-
- extern uint32_t ml_timebase_scale_num, ml_timebase_scale_den;   /* the timebase's scale (below, droidvm-timebase-hz) */
-
-+/* One commpage for every CPU. A weaker CPU can only lower this limit. */
-+static uint8_t piano_user_counter = USER_TIMEBASE_NOSPEC;
-+
- uint8_t
- user_timebase_type(void)
- {
-@@ -523,6 +527,9 @@ user_timebase_type(void)
- 	if (ml_timebase_scale_num != ml_timebase_scale_den) {
- 		return USER_TIMEBASE_NONE;
- 	}
-+	if (piano_native_timebase) {
-+		return os_atomic_load(&piano_user_counter, relaxed);
-+	}
- #if HAS_ACNTVCT
- 	return USER_TIMEBASE_NOSPEC_APPLE;
- #elif HAS_APPLE_GENERIC_TIMER
-@@ -4853,6 +4860,23 @@ _enable_timebase_event_stream(uint32_t bit_index)
-
- 	__builtin_arm_wsr64(KERNEL_CNTKCTL_EL1, cntkctl);
-
-+	if (piano_native_timebase) {
-+		/* Both ELs read the same virtual counter. EL2 owns CNTVOFF and
-+		 * CNTPOFF, neither is an additional commpage correction. */
-+		__builtin_arm_isb(ISB_SY);
-+		uint64_t ctl = __builtin_arm_rsr64(KERNEL_CNTKCTL_EL1);
-+		uint64_t mmfr0 = __builtin_arm_rsr64("ID_AA64MMFR0_EL1");
-+		uint8_t type = (mmfr0 & ID_AA64MMFR0_EL1_ECV_MASK) >= ID_AA64MMFR0_EL1_ECV_EN ?
-+		    USER_TIMEBASE_NOSPEC : USER_TIMEBASE_SPEC;
-+		if (!(ctl & CNTKCTL_EL1_PL0VCTEN)) {
-+			type = USER_TIMEBASE_NONE;
-+		}
-+		if (type < USER_TIMEBASE_NOSPEC) {
-+			os_atomic_min(&piano_user_counter, type, relaxed);
-+			commpage_limit_user_timebase(type);
-+		}
-+	}
-+
- #if HAS_APPLE_GENERIC_TIMER
- 	/* Enable EL0 access to the ARM timebase registers too */
- 	uint64_t arm_cntkctl = __builtin_arm_rsr64("CNTKCTL_EL1");
 diff --git a/osfmk/arm64/piano_dev_abi.c b/osfmk/arm64/piano_dev_abi.c
 new file mode 100644
 index 0000000..ee1c00b
@@ -276,32 +172,6 @@ index 0000000..ee1c00b
 +void uthread_assert_zero_proc_refcount(struct uthread *uth __unused) {}
 +#endif
 +#endif
-diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
-index 958cfeb..145a2b7 100644
---- a/osfmk/arm64/piano_pm.c
-+++ b/osfmk/arm64/piano_pm.c
-@@ -1477,6 +1477,10 @@ piano_park_here(int cpu)
- 			}
- 		}
- 	}
-+	/* Retentive sleep can return without traversing arm_init_cpu. */
-+	if (piano_native_timebase) {
-+		wfe_timeout_init();
-+	}
- 	__builtin_arm_wsr64("CNTV_CTL_EL0", ctl);
- 	__builtin_arm_isb(ISB_SY);
- 	timer_resync_deadlines();
-@@ -2641,6 +2645,10 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
- 	}
-
- 	/* 4. back */
-+	/* Retentive sleep can return without traversing arm_init_cpu. */
-+	if (piano_native_timebase) {
-+		wfe_timeout_init();
-+	}
- 	__builtin_arm_wsr64("CNTV_CTL_EL0", ctl);
- 	__builtin_arm_isb(ISB_SY);
- 	piano_slept_abs = mach_absolute_time() - abs0;
 diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
 index 0a8f828..898afe8 100644
 --- a/osfmk/conf/files.arm64
@@ -392,38 +262,6 @@ index 3f37b4b..86aa5a4 100644
  	/*
  	 * the allocation logs are used when:
  	 *
-diff --git a/pexpert/arm/pe_identify_machine.c b/pexpert/arm/pe_identify_machine.c
-index 0bf0f33..5b81ca3 100644
---- a/pexpert/arm/pe_identify_machine.c
-+++ b/pexpert/arm/pe_identify_machine.c
-@@ -40,12 +40,27 @@ static uint32_t pe_arm_init_timer(void *args);
-  * counter read by target/hardware (machine_routines.c), converts decrementer values back, and reports the target frequency here.
-  */
- extern uint32_t ml_timebase_scale_num, ml_timebase_scale_den;
-+/* This experimental clock is incompatible with fixed 24 MHz clients. */
-+__attribute__((visibility("hidden"))) bool piano_native_timebase;
-+
- static void
- droidvm_virtual_timebase(void)
- {
- 	uint32_t target = 0;
- 	const uint64_t hardware = gPEClockFrequencyInfo.timebase_frequency_hz;
-
-+#if defined(ARM64_BOARD_CONFIG_BCM2837) && !XNU_VM_GUEST
-+	/* PE_boot_args_extend has already appended the ADT tail. A distinct
-+	 * key can override the loader's legacy target without duplicate keys. */
-+	uint32_t native = 0;
-+	if (hardware == 19200000 &&
-+	    PE_parse_boot_argn("piano-native-timebase", &native, sizeof(native)) && native == 1 &&
-+	    __builtin_arm_rsr64("CNTFRQ_EL0") == hardware) {
-+		ml_timebase_scale_num = ml_timebase_scale_den = 1;
-+		piano_native_timebase = true;
-+		return;
-+	}
-+#endif
- 	if (!PE_parse_boot_argn("droidvm-timebase-hz", &target, sizeof(target)) || target == 0 || hardware == 0 || target == hardware) {
- 		return;
- 	}
 diff --git a/pexpert/pexpert/arm64/Makefile b/pexpert/pexpert/arm64/Makefile
 index 2058f58..67bf4c8 100644
 --- a/pexpert/pexpert/arm64/Makefile

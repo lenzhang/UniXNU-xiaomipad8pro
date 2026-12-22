@@ -36,16 +36,8 @@ static struct { uint32_t numer, denom; } rtclock_timebase_const;
 static struct { uint32_t timebase_frequency_hz; } gPEClockFrequencyInfo;
 static uint32_t ml_timebase_scale_num, ml_timebase_scale_den;
 static uint32_t rtclock_sec_divisor, rtclock_usec_divisor, requested;
-static int native_arg = -1;
-static bool piano_native_timebase;
 static bool PE_parse_boot_argn(const char *key, uint32_t *value, size_t n)
 {
-    if (!strcmp(key, "piano-native-timebase")) {
-        assert(n == sizeof(*value));
-        if (native_arg < 0) return false;
-        *value = native_arg;
-        return true;
-    }
     assert(!strcmp(key, "droidvm-timebase-hz") && n == sizeof(*value));
     *value = requested;
     return true;
@@ -83,38 +75,12 @@ static unsigned traces, creds, generic, unix_calls;
 #define get_bsdthreadtask_info(t) ((struct proc *)(void *)(t))
 #define unix_syscall(s,t,p) (++unix_calls)
 #define ARM64_BOARD_CONFIG_BCM2837 1
-#define KERNEL_CNTKCTL_EL1 "CNTKCTL_EL1"
 #define KERNEL_CNTV_TVAL_EL0 "CNTV_TVAL_EL0"
-static uint64_t frequency, mmfr0, control;
-static unsigned barriers;
-static bool deny_virtual;
-static uint64_t read_reg(const char *reg) {
-    if (!strcmp(reg, "CNTFRQ_EL0")) return frequency;
-    if (!strcmp(reg, "ID_AA64MMFR0_EL1")) return mmfr0;
-    assert(!strcmp(reg, KERNEL_CNTKCTL_EL1));
-    return control;
-}
 static void write_reg(const char *reg, uint64_t value) {
-    if (!strcmp(reg, KERNEL_CNTV_TVAL_EL0)) programmed = value;
-    else {
-        assert(!strcmp(reg, KERNEL_CNTKCTL_EL1));
-        control = deny_virtual ? value & ~2ull : value;
-    }
+    assert(!strcmp(reg, KERNEL_CNTV_TVAL_EL0));
+    programmed = value;
 }
-#define __builtin_arm_rsr64 read_reg
 #define __builtin_arm_wsr64 write_reg
-#define __builtin_arm_isb(scope) (++barriers)
-#define os_atomic_min(p,v,order) do { if (*(p) > (v)) *(p) = (v); } while (0)
-#define os_atomic_load(p,order) (*(p))
-#define os_atomic_store_wide(p,v,order) (*(p) = (v))
-static bool commPagePtr;
-static uint8_t page_type;
-static uint64_t rtclock_base_abstime, page_base, page_sleep;
-#define _COMM_PAGE_RW_OFFSET 0
-#define _COMM_PAGE_USER_TIMEBASE ((uintptr_t)&page_type)
-#define _COMM_PAGE_TIMEBASE_OFFSET ((uintptr_t)&page_base)
-#define _COMM_PAGE_CONT_TIMEBASE ((uintptr_t)&page_sleep)
-static uint32_t arm64_eventi = 4;
 """
 
 TEST = r"""
@@ -222,78 +188,6 @@ static void exercise(uint32_t target)
     printf("arg=%u hz=%u swift_deadline_ns=%llu last_usec=%u\n",
            target, hz, (unsigned long long)ns, us);
 }
-static void start(int opt, uint32_t adt, uint32_t cntfrq, uint32_t target, unsigned ecv)
-{
-    requested = target;
-    native_arg = opt;
-    frequency = cntfrq;
-    gPEClockFrequencyInfo.timebase_frequency_hz = adt;
-    ml_timebase_scale_num = ml_timebase_scale_den = 1;
-    piano_native_timebase = commPagePtr = deny_virtual = false;
-    piano_user_counter = initial_counter_type;
-    mmfr0 = (uint64_t)ecv << 60;
-    control = 0x100;
-    barriers = 0;
-    droidvm_virtual_timebase();
-    wfe_timeout_init();
-    assert((control & 0x14e) == 0x14e);
-    commPagePtr = true;
-    publish_type();
-}
-
-static void check_native(void)
-{
-    const uint32_t hz = 19200000, legacy = 24000000;
-    for (int opt = -1; opt <= 2; ++opt) {
-        if (opt == 1) continue;
-        start(opt, hz, hz, legacy, 2);
-        assert(!piano_native_timebase && !barriers && page_type == 0);
-        assert(ml_timebase_scale_num == 5 && ml_timebase_scale_den == 4);
-        start(opt, hz, hz, 0, 2);
-        assert(!piano_native_timebase && page_type == 1);
-    }
-    start(1, hz, legacy, legacy, 2);
-    assert(!piano_native_timebase && page_type == 0);
-    start(1, legacy, legacy, legacy, 2);
-    assert(!piano_native_timebase && page_type == 1);
-    const uint32_t targets[] = {0, hz, legacy};
-    for (unsigned i = 0; i < 3; ++i) {
-        for (unsigned ecv = 0; ecv <= 2; ++ecv) {
-            start(1, hz, hz, targets[i], ecv);
-            assert(piano_native_timebase && barriers == 1 && page_type == (ecv ? 2 : 1));
-            assert(ml_timebase_scale_num == 1 && ml_timebase_scale_den == 1);
-            assert(gPEClockFrequencyInfo.timebase_frequency_hz == hz);
-            struct timebase_freq_t freq = {gPEClockFrequencyInfo.timebase_frequency_hz, 1};
-            timebase_callback(&freq);
-            assert(rtclock_timebase_const.numer == 625 && rtclock_timebase_const.denom == 12);
-            assert((uint64_t)hz * 625 == NSEC_PER_SEC * 12);
-            for (unsigned j = 0; j < 1024; ++j) {
-                /* The same virtual sample in both ELs, including a negative wake base. */
-                uint64_t sample = (j & 1) ? UINT64_MAX - j : j * 19200000ull;
-                cpu.cpu_base_timebase = rtclock_base_abstime = 100ull - j * 357ull;
-                commpage_update_timebase();
-                mach_absolutetime_asleep = j * 987654321ull;
-                commpage_update_mach_continuous_time(mach_absolutetime_asleep);
-                raw_counter = sample;
-                assert(mach_absolute_time() == sample + page_base);
-                raw_counter = sample;
-                assert(mach_continuous_time() == sample + page_base + page_sleep);
-            }
-        }
-    }
-    /* Secondary CPU and wake lose register state. The shared type can only fall. */
-    control = mmfr0 = 0;
-    wfe_timeout_init();
-    assert((control & 2) && page_type == 1 && user_timebase_type() == 1);
-    control = 0;
-    mmfr0 = 2ull << 60;
-    wfe_timeout_init();
-    assert((control & 2) && page_type == 1 && user_timebase_type() == 1);
-    deny_virtual = true;
-    wfe_timeout_init();
-    assert(!(control & 2) && page_type == 0 && user_timebase_type() == 0);
-    puts("Native clock: legacy controls, ECV, readback and 9216 paired epoch samples passed");
-}
 
 int main(void)
 {
@@ -302,7 +196,6 @@ int main(void)
     check_svc();
     exercise(0);
     exercise(19200000);
-    check_native();
 }
 """
 
@@ -310,23 +203,13 @@ int main(void)
 def test_source(xnu):
     traps = (xnu / "osfmk/mach/arm/traps.h").read_text()
     parts = [STUBS, *re.findall(r"^#define MACH_ARM_TRAP_(?:ABS|CONT)TIME\s+.*$", traps, re.M)]
-    regs = (xnu / "osfmk/arm64/proc_reg.h").read_text()
-    parts.extend(re.findall(r"^#define (?:CNTKCTL_EL1_|ID_AA64MMFR0_EL1_ECV_).*$", regs, re.M))
     caps = (xnu / "osfmk/arm/cpu_capabilities.h").read_text()
     parts.extend(re.findall(r"^#define USER_TIMEBASE_.*$", caps, re.M))
-    machine = (xnu / "osfmk/arm64/machine_routines.c").read_text()
-    initial = re.search(r"^static uint8_t piano_user_counter = .*?;", machine, re.M)
-    if not initial:
-        raise ValueError("missing boot CPU counter policy")
-    parts.extend([initial[0], initial[0].replace("piano_user_counter", "initial_counter_type")])
     for path, names in [
         ("pexpert/arm/pe_identify_machine.c", ["droidvm_virtual_timebase"]),
-        ("osfmk/arm/commpage/commpage.c", ["commpage_limit_user_timebase", "commpage_update_timebase",
-                                           "commpage_update_mach_continuous_time"]),
         ("osfmk/arm64/machine_routines.c", ["user_timebase_type", "timebase_scaled",
                                            "timebase_from_counter", "ml_set_decrementer",
-                                           "ml_get_timebase", "_enable_timebase_event_stream",
-                                           "wfe_timeout_init"]),
+                                           "ml_get_timebase"]),
         ("osfmk/arm/rtclock.c", ["mach_absolute_time", "timebase_callback", "absolutetime_to_microtime",
                                 "absolutetime_to_nanoseconds", "nanoseconds_to_absolutetime",
                                 "clock_interval_to_absolutetime_interval"]),
@@ -336,11 +219,6 @@ def test_source(xnu):
     ]:
         source = (xnu / path).read_text()
         parts.extend(function(source, name) for name in names)
-    page = (xnu / "osfmk/arm/commpage/commpage.c").read_text()
-    assignment = re.search(r"^\s*\*.*_COMM_PAGE_USER_TIMEBASE.*? = .*?;", page, re.M)
-    if not assignment:
-        raise ValueError("missing commpage clock publication")
-    parts.append("static void publish_type(void) {" + assignment[0] + "}")
     return "\n".join([*parts, TEST])
 
 
