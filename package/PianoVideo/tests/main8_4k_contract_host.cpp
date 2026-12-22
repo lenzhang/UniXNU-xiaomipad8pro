@@ -16,7 +16,7 @@ constexpr uint32_t Width = 3840, Height = 2160, CodedHeight = 2176, BottomCrop =
 constexpr uint8_t Padding = 0xa5;
 static_assert(session::kInputBytes == 7077888);
 static_assert(vtcontract::kMaxAuBytes == 1048576 && hevc::MaxAu == vtcontract::kMaxAuBytes);
-static_assert(vtcontract::kMaxAuBytesWide == 4194304);   // G16: piano-video-au-4m; the narrow default stays
+static_assert(vtcontract::kMaxAuBytesWide == 4194304);   // Native AU bound, independent of the helper default.
 static_assert(vtcontract::kMaxSurfaceBytes == 134217728);   // 128 MiB: 8K P010 is 94.9 MiB
 
 size_t appendAtom(Bytes &out, uint32_t type, uint32_t size) {

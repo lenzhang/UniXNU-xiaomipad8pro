@@ -22,8 +22,7 @@ constexpr uint32_t kMaxSurfaceBytes = 128u << 20;
 constexpr uint32_t kParameterBytes = 35; // start4+SPS22+start4+PPS5
 constexpr unsigned kMaxSidebandSurfaces = 5;
 
-// G16 (AVC-4K.md section 1.7): piano-video-au-4m (default 0) raises the one-access-unit bound to 4 MiB. Boot-latched in
-// PianoVideo.cpp's readArgs, so a session's staging allocation and its free always agree. Defined in vt/PianoVideoVTHost.cpp.
+// Native session staging, normalization and submit use the same 4 MiB bound.
 constexpr uint32_t auCapBytes() { return kMaxAuBytesWide; }
 
 inline bool sendScalars(const uint64_t *input, unsigned inputs, uint64_t *output, unsigned outputs)
@@ -106,7 +105,7 @@ inline bool unique(const uint8_t *p, uint32_t n, uint32_t type, vtwire::Atom &re
   }
   return found;
 }
-// G16: with piano-video-au-4m a whole AU above 1 MiB already fits this 4 MiB message bound; the sample bound is what gates it.
+// The transport first bounds the whole message. The normalized sample has its own bound.
 inline bool message(const uint8_t *p, uint32_t n) {
   if (!p || n < vtwire::HeaderBytes || n > kMaxMessageBytes || !atoms(p, n)) return false;
   const uint8_t *at = p + vtwire::HeaderBytes, *end = p + n;

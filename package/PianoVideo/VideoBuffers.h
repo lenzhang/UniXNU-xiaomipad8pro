@@ -57,8 +57,8 @@ constexpr unsigned kMaxN = 64, kSlots = stream::Inputs + 1 + 2 * 5 + 2 * kMaxN;
 // an encoder layout's are four) and one per RAW slot a session reads back, so never more than these.
 constexpr unsigned kViews = kMaxN + 4;
 // Size of each native DMA input slot. The VT host separately caps one AU,
-// including the normalized parameter prefix, at auCapBytes() (1 MiB, 4 MiB with
-// piano-video-au-4m); the wide cap must always fit this slot (VideoSession.h).
+// including the normalized parameter prefix, at 4 MiB (vtcontract::auCapBytes()).
+// That bound fits this slot (VideoSession.h).
 constexpr uint32_t kInputBytes = 7077888, kRawBytes = 147456, kDpbBytes = 155648, kUvOffset = 98304;
 // A layout wider than 4096 takes Linux's bitstream slot (iris_buffer.c iris_dec_bitstream_buffer_size, above 4K): the instance MBPF
 // cap x 256 x 3/2 / 4 = 139264 x 96. The AU cap does not move (vtcontract::kMaxAuBytesWide stays inside it); 4096 wide and below keep

@@ -8,7 +8,7 @@
 #include <stdint.h>
 #include <string.h>
 namespace pianovideo { namespace hevc {
-constexpr uint32_t kAuNarrow = 1u << 20, kAuWide = 4u << 20;   // G16: piano-video-au-4m raises the one-AU bound to kAuWide
+constexpr uint32_t kAuNarrow = 1u << 20, kAuWide = 4u << 20;   // Native VT callers use kAuWide.
 constexpr uint32_t MaxAu = kAuNarrow, MaxParameter = 1024, MaxDpb = 10;
 struct Bits {
   const uint8_t *p; uint32_t n, byte = 0, bit = 0, zeros = 0; bool good = true;
