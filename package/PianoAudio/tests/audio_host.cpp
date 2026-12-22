@@ -200,7 +200,9 @@ static void testPins()
   CHECK(resetIo(true) == 2 && resetIo(false) == 0);
   CHECK(resetState(decodePin(resetCtl(0), resetIo(false))) == Reset::held && resetState(decodePin(resetCtl(0), resetIo(true))) == Reset::released);
   // the bus: GPIO with the pull-up, low = output enabled
-  CHECK(i2cCtl(kFunctionHub0 << 2 | 2u << 6, false) == (kCtlPullUp | 2u << 6) && i2cCtl(kFunctionHub0 << 2, true) == (kCtlPullUp | kCtlOe));
+  CHECK(kCtlI2cPull == 0x2000);   // the 2.2 kOhm pull (pinctrl-sm8750.c i2c_pull_bit 13), with the pull-up, driven low or released
+  CHECK(i2cCtl(kFunctionHub0 << 2 | 2u << 6, false) == (kCtlPullUp | kCtlI2cPull | 2u << 6));
+  CHECK(i2cCtl(kFunctionHub0 << 2, true) == (kCtlPullUp | kCtlI2cPull | kCtlOe) && i2cCtl(0, false) == 0x2003);
   CHECK(foreign(kCtlEgpioPresent) && !foreign(kCtlEgpioPresent | kCtlEgpioEnable) && !foreign(0));
   // the amplifier table the C side uses is AudioHw.h's, slot by slot
   const uint8_t addresses[4] = AUDIO_AMP_ADDRESSES;

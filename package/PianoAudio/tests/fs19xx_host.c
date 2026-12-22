@@ -459,6 +459,15 @@ static void testFailures(void)
     m.allow_power = 0;
     CHECK(m.amp[0].reg[FS19XX_REG_PWRCTRL] & FS19XX_PWRCTRL_PWDN);
     CHECK(m.amp[0].reg[FS19XX_REG_DACCTRL] == FS19XX_DACCTRL_MUTE && m.amp[0].reg[FS19XX_REG_SYSCTRL] == 0);
+    // a bus failure while the OTP is unlocked: the shutdown locks it again before the power-down
+    CHECK(configure_all(0) == 0);
+    read_back_all();
+    m.fail_at = (int)m.transfers + 4;   // PLLCTRL2
+    unsigned w = m.writes;
+    CHECK(fs19xx_start(&amps[0], 48000, 6144000, 160, 0) == Fs19xxErrBus && amps[0].state == Fs19xxFailed && !amps[0].otp_open);
+    CHECK(m.amp[0].reg[FS19XX_REG_OTPACC] == 0 && (m.amp[0].reg[FS19XX_REG_PWRCTRL] & FS19XX_PWRCTRL_PWDN) && m.violations == 0);
+    while (m.log[w].reg != FS19XX_REG_DACCTRL) ++w;
+    CHECK(m.log[w + 1].reg == FS19XX_REG_OTPACC && m.log[w + 1].value == 0 && m.log[w + 2].reg == FS19XX_REG_PWRCTRL);
     // a shutdown whose mute write fails still powers down and switches the blocks off
     CHECK(configure_all(0) == 0);
     read_back_all();
@@ -625,7 +634,7 @@ static int left_down(void)   // what a configure leaves: powered down, muted, th
     return (m.amp[0].reg[FS19XX_REG_PWRCTRL] & FS19XX_PWRCTRL_PWDN) && m.amp[0].reg[FS19XX_REG_DACCTRL] == FS19XX_DACCTRL_MUTE &&
            m.amp[0].reg[FS19XX_REG_SYSCTRL] == 0;
 }
-static int nothing_to_start(Fs19xx *a) {return fs19xx_start(a, 48000, 6144000, 160, 0) == Fs19xxErrState && fs19xx_start_prepare(a) == Fs19xxErrState && fs19xx_mute(a, 0) == Fs19xxErrState;}
+static int nothing_to_start(Fs19xx *a) {return fs19xx_start(a, 48000, 6144000, 160, 0) == Fs19xxErrState && fs19xx_start_step(a, 160, 1) == Fs19xxErrState && fs19xx_mute(a, 0) == Fs19xxErrState;}
 // One line per retry, in the order of level 5's own counter lines (writes, then reads): the step, the attempt, and the bus counters with
 // what the step added. Under 200 characters.
 static void retry_line(const Fs19xx *a, struct Counters before, const char *step, unsigned attempt, const char *what)
@@ -895,7 +904,7 @@ static void testRecovery(void)
 }
 
 // ---- no start without the read-back (the review, second finding). A configure leaves the amplifier unchecked until its first
-// fs19xx_read_status. fs19xx_start_prepare used to clear that mark and go on, so a caller that never read the status powered an
+// fs19xx_read_status. The start's first step used to clear that mark and go on, so a caller that never read the status powered an
 // amplifier up that had not been seen down with its configuration. An unchecked amplifier is refused now: nothing of the start is
 // written, it is Failed (as a failed start leaves it: nothing else starts it in this bring-up), and it stays as its configure left it.
 static void testUncheckedStart(void)
@@ -908,19 +917,19 @@ static void testUncheckedStart(void)
     CHECK(fs19xx_configure(a, &preset) == Fs19xxOk);
     struct Counters b = counters(a);
     CHECK(fs19xx_start(a, 48000, 6144000, 160, 0) == Fs19xxErrState && a->state == Fs19xxFailed && a->last_error == Fs19xxErrState);
-    CHECK(moved(a, b, 0, 3, 0, FS19XX_START_WAIT_US + FS19XX_STOP_WAIT_US));
+    CHECK(moved(a, b, 0, 3, 0, FS19XX_STOP_WAIT_US));
     CHECK(left_down() && m.amp[0].reg[FS19XX_REG_I2SCTRL] == 0x0003 && !m.amp[0].reg[FS19XX_REG_PLLCTRL1] && !m.amp[0].reg[FS19XX_REG_TSCTRL]);
     CHECK(m.amp[0].reg[FS19XX_REG_VOLCTRL] == 0xffc0 && m.violations == 0 && nothing_to_start(a));
     // the window is over: a later read is an ordinary one and finds it down
     struct Counters d = counters(a);
     CHECK(fs19xx_read_status(a, &st) == Fs19xxOk && st.ok && fs19xx_status_down(&st) && moved(a, d, 6, 0, 0, 0) && m.resets_n == 0);
 
-    // the stepped start: prepare alone refuses and writes nothing at all
+    // the stepped start: its first step refuses and writes nothing at all
     one_amp();
     CHECK(fs19xx_configure(a, &preset) == Fs19xxOk);
     b = counters(a);
-    CHECK(fs19xx_start_prepare(a) == Fs19xxErrState && a->state == Fs19xxFailed && a->last_error == Fs19xxErrState);
-    CHECK(fs19xx_start_power(a, 160, 1) == Fs19xxErrState && fs19xx_start_finish(a, 160, 1) == Fs19xxErrState);
+    CHECK(fs19xx_start_step(a, 160, 1) == Fs19xxErrState && a->state == Fs19xxFailed && a->last_error == Fs19xxErrState);
+    CHECK(fs19xx_start_step(a, 160, 1) == Fs19xxErrState);
     CHECK(moved(a, b, 0, 0, 0, 0) && left_down() && m.amp[0].reg[FS19XX_REG_I2SCTRL] == 0x0003 && m.violations == 0);
 
     // read back, then started: as before (level 5 reads, level 7 starts)

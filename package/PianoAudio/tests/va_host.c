@@ -49,8 +49,15 @@ static int bring_up(unsigned gain, int route)
 {
     int result = audio_va_on(&io, &transition, gain, route, &rb);
     for (unsigned phase = 0; result == AudioVaPending; ++phase) {
-        CHECK(phase < 4 && transition.ready_us > m.now_us);
+        CHECK(phase < 5);
         const unsigned writes = m.writes;
+        if (!phase) {   /* the caller's page maps and pin claim: a step without a register */
+            CHECK(transition.ready_us == m.now_us);
+            result = audio_va_on(&io, &transition, gain, route, &rb);
+            CHECK(m.writes > writes);
+            continue;
+        }
+        CHECK(transition.ready_us > m.now_us);
         m.now_us = transition.ready_us - 1;
         CHECK(audio_va_on(&io, &transition, gain, route, &rb) == AudioVaPending && m.writes == writes);
         ++m.now_us;
@@ -133,8 +140,14 @@ static void testWarmAndCancel(void)
     CHECK(bring_up(124, 0) == 0 && m.now_us == 8003);
     for (unsigned d = 0; d < 2; ++d) CHECK(find(0, VA_TX_GATE(d), 2, 2) < 0);
 
+    /* Stopped before the first register: nothing is written. */
+    reset_model();
+    CHECK(audio_va_on(&io, &transition, 124, 4, &rb) == AudioVaPending);
+    CHECK(audio_va_off(&io, &transition, &rb) == 0 && !m.writes && !transition.phase && bring_up(124, 0) == 0);
+
     for (unsigned cancel = 0; cancel < 4; ++cancel) {
         reset_model();
+        CHECK(audio_va_on(&io, &transition, 124, 4, &rb) == AudioVaPending && !m.writes);
         CHECK(audio_va_on(&io, &transition, 124, 4, &rb) == AudioVaPending);
         for (unsigned phase = 0; phase < cancel; ++phase) {
             m.now_us = transition.ready_us;

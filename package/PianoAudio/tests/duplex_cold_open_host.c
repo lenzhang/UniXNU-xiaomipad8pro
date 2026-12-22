@@ -110,7 +110,7 @@ static int ab_transfer(void *ctx, uint8_t address, const uint8_t *out, uint32_t 
         ab.nacked++;
     } else {
         rc = transfer(ctx, address, out, out_len, in, in_len);
-        CHECK(w.now_us == at + 300);
+        CHECK(w.now_us == at + bus_us(in_len));
         if (!rc && out_len == 3 && (starting || stopping)) {
             const unsigned slot = (unsigned)(amp_at(address) - w.amp);
             CHECK(slot < AUDIO_AMPS && speaker_clock());
@@ -127,7 +127,7 @@ static int ab_transfer(void *ctx, uint8_t address, const uint8_t *out, uint32_t 
         }
         w.now_us = at;
     }
-    cold_advance(300);
+    cold_advance(bus_us(in_len));
     if (trace) trace->last_us = w.now_us;
     return rc;
 }
@@ -310,7 +310,7 @@ static void check_amp_traces(void)
                 CHECK(next < count && op->reg == regs[next]);
                 if (op->reg == FS19XX_REG_PWRCTRL)
                     CHECK(op->write && op->value == (direction == TraceOn ? 0 : FS19XX_PWRCTRL_PWDN));
-                if (next == count - 3u + (direction == TraceOff)) settled_from = op->at + 300u;
+                if (next == count - 3u + (direction == TraceOff)) settled_from = op->at + BUS_WRITE_US;
                 if (next == count - (direction == TraceOn ? 2u : 1u))
                     CHECK(op->at - settled_from >= (direction == TraceOn ? FS19XX_START_WAIT_US : FS19XX_STOP_WAIT_US));
                 ++next;

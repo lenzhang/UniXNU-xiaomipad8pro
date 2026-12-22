@@ -340,8 +340,8 @@ typedef struct {
     unsigned gain_target, gain_slot;
     int gain_changing, gain_witness;
     AudioAmpsTransition amp_transition;
-    int amp_action, amp_fault_zero;
-    uint32_t unmute_fill, unmute_epoch;   /* the ring and the stream when the unmute began */
+    int amp_action, amp_fault_zero, amp_bus_used;
+    uint32_t unmute_epoch;                /* the stream the unmute began for */
     int amp_reset_unconfirmed;            /* retain the graph clock if neither register shutdown nor reset completed */
     uint32_t amp_epoch;
     uint64_t amp_start_us;

@@ -46,6 +46,13 @@ fi
 "${CXX:-c++}" -std=c++20 "${checks[@]}" -I "$P" -I "$P/tests/gate_stubs" "$P/tests/client_gate_host.cpp" -o "$build_dir/client_gate_host"
 "$build_dir/client_gate_host"
 
+# The live owner waits for no console: its lines go through the queue, so neither it nor its hardware code calls IOLog.
+if grep -n 'IOLog(' "$P/AudioDsp.cpp" "$P/AudioBoard.cpp" "$P/AudioLive.c" "$P/AudioAmps.c" "$P/AudioVa.c"; then
+  echo "FAIL a line above is printed on the audio owner's thread: use piano_audio_log (AudioLogQueue.h)" >&2; exit 1
+fi
+"${CXX:-c++}" -std=c++20 "${checks[@]}" -pthread "$P/tests/log_queue_host.cpp" -o "$build_dir/log_queue_host"
+"$build_dir/log_queue_host"
+
 C=("${CC:-cc}" -std=c11 "${checks[@]}" -I "$P" -I "$build_dir/gen")
 run_test() {
   local test=$1
@@ -90,14 +97,14 @@ run_test txmacro_host "$P/AudioTxMacro.c" "$P/AudioVa.c"
 run_test micpath_host
 run_test tap_host
 
-# The timing and threaded GLINK suites reuse the live simulator against the real transport.
+# The amplifiers' bus bit by bit; the timing and threaded GLINK suites reuse the live simulator against the real transport.
 stress_objects=()
 for source in "$P/AudioLive.c" "${live[@]}" "$P/../PianoPower/QcomGlink.c"; do
   object="$temp_dir/$(basename "$source" .c).o"
   "${C[@]}" -c "$source" -o "$object"
   stress_objects+=("$object")
 done
-for test in duplex_timing_model_host audio_glink_spkprot_stress_host; do
+for test in amp_bus_host duplex_timing_model_host audio_glink_spkprot_stress_host; do
   "${CXX:-c++}" -std=c++20 "${checks[@]}" -pthread "$P/tests/$test.cpp" "${stress_objects[@]}" -lm -o "$build_dir/$test"
   "$build_dir/$test"
 done

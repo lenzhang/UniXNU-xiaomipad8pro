@@ -992,7 +992,8 @@ static int live_amps_off(void *owner);
 
 static void amp_tick(AudioLive *l)
 {
-    if (!l->amp_transition.phase) return;
+    /* A status read or a gain write of this pass was its one transfer. */
+    if (!l->amp_transition.phase || l->amp_bus_used) return;
     if (l->amp_action == AmpPowerOn && (l->held || spk_start_cancelled(l))) {
         cancel_spk_start(l);
         (void)live_amps_off(l);
@@ -1524,6 +1525,7 @@ static void late_recovery_complete_poll(AudioLive *l)
 static void status_sample(AudioLive *l)
 {
     ++l->status_slices;
+    l->amp_bus_used = 1;
     l->monitor_start = l->ops.clock_ms ? l->ops.clock_ms(l->ops.ctx) : l->now;
     l->monitor_field = l->status_poll.next;
     const int complete = audio_amps_poll(l->amps, &l->status_poll);
@@ -1648,10 +1650,13 @@ static void spk_mute_begin(AudioLive *l)
     audio_amps_begin_mute(l->amps, &l->amp_transition);
 }
 
-/* The stream waits for a mute or an unmute (amp_tick runs them, one amplifier per pass). */
-static int spk_amps_pending(const AudioLive *l)
+/* A mute or an unmute (amp_tick runs them, one amplifier per pass) is over and the stream has not acted on it yet. An unmuted
+ * stream with a full queue goes on with the next DONE. */
+static int spk_amps_settled(const AudioLive *l)
 {
-    return l->spk_state == LiveRunning && (l->spk_mode == SpkUnmuting || (l->spk_mode == SpkMuting && l->amp_action == AmpMute));
+    if (l->spk_state != LiveRunning || l->amp_transition.phase) return 0;
+    return l->spk_mode == SpkUnmuting ? l->amp_transition.result || l->pump.in_flight < l->pump.depth :
+                                        l->spk_mode == SpkMuting && l->amp_action == AmpMute;
 }
 
 static void spk_stream_tick(AudioLive *l, uint32_t now)
@@ -1707,11 +1712,6 @@ static void spk_stream_tick(AudioLive *l, uint32_t now)
         /* Silent DONE proves only the transport. Both cold and warm starts
          * need this epoch's accepted PCM and the worst four-slot burst budget. */
         if (!spk_has_prefill(l)) break;
-        const uint32_t primed_fill = audio_ring_fill(&l->sh->out);
-        /* Still quiet: retain the same bounded prefill as silent refills do.
-         * Unmute may admit more PCM; take_period preserves the first burst. */
-        if (primed_fill > spk_prefill(l)) audio_ring_skip(&l->sh->out, primed_fill - spk_prefill(l));
-        l->unmute_fill = primed_fill;
         l->unmute_epoch = l->ledger_epoch;
         l->status_poll_active = 0;   /* discard a snapshot taken before this unmute */
         l->amp_action = AmpUnmute;
@@ -1732,6 +1732,14 @@ static void spk_stream_tick(AudioLive *l, uint32_t now)
             stream_fault(l, AudioGuardAmplifier, now);
             return;
         }
+        /* Begin on a DONE, with the first PCM period in the slot it freed. Behind
+         * a full queue the ring would keep one period more for the whole
+         * stream, and the drift would end in one audible skip. */
+        if (l->pump.in_flight >= l->pump.depth) break;
+        const uint32_t primed_fill = audio_ring_fill(&l->sh->out);
+        /* Nothing has sounded yet: retain the same bounded prefill as silent
+         * refills do, whatever came in during the unmute. */
+        if (primed_fill > spk_prefill(l)) audio_ring_skip(&l->sh->out, primed_fill - spk_prefill(l));
         audio_chain_restart(&l->chain);
         l->unmuted = 1;
         l->gain_witness = 1;
@@ -1740,9 +1748,9 @@ static void spk_stream_tick(AudioLive *l, uint32_t now)
         l->spk_primed = 1;
         l->prime_left = spk_lpi(l) ? AUDIO_LPI_SPK_DEPTH : spk_epoch_lead(l) ? AUDIO_LIVE_DEPTH : 0;
         l->spk_mode = SpkPlaying;
-        ledger(l, AlPrime, l->unmute_fill, audio_ring_fill(&l->sh->out), 0, 0, 0);
+        ledger(l, AlPrime, primed_fill, audio_ring_fill(&l->sh->out), 0, 0, 0);
         LOG(l, "speaker-prime1:epoch-pcm:burst-reserve epoch %u fill %u budget %u burst %u reserve %u",
-            l->ledger_epoch, l->unmute_fill, spk_prefill(l), l->pump.depth - l->pump.in_flight, AUDIO_LIVE_TARGET);
+            l->ledger_epoch, primed_fill, spk_prefill(l), l->pump.depth - l->pump.in_flight, AUDIO_LIVE_TARGET);
         LOG(l, "live: speaker: %u periods returned: the amplifiers unmuted, the sound fades in", l->pump.returned);
         break;
     case SpkPlaying:
@@ -1843,6 +1851,7 @@ static void spk_stream_tick(AudioLive *l, uint32_t now)
             l->status_poll_active = 0;   /* never publish a mixed-gain snapshot */
         }
         if (l->gain_changing) {
+            l->amp_bus_used = 1;
             const int gain_error = audio_amps_try_gain_slot(l->amps, l->gain_slot, l->gain_target, live_gain_cap(l));
             if (gain_error) {
                 stream_fault(l, AudioGuardAmplifier, now);
@@ -2800,7 +2809,7 @@ static uint32_t live_delay(const AudioLive *l)
     uint32_t wait = l->held ? AUDIO_LIVE_QUIET_HEALTH_US : 1000u * AUDIO_LIVE_IDLE_TICK_MS;
     if (l->sleep_failed) return wait;
     if (l->amp_transition.phase) wait = sooner(wait, until_us(now, l->amp_transition.step_us));
-    else if (spk_amps_pending(l)) return 1;   /* done: the stream goes on */
+    else if (spk_amps_settled(l)) return 1;
     /* While sleeping in charger quiet, the PM caller's timeout is the
      * bound. The owner cannot send and only the local amp shutdown runs. */
     if (l->sleeping && l->held) return wait;
@@ -2860,6 +2869,7 @@ uint32_t audio_live_tick(AudioLive *l, const AdgObservation *o, uint32_t now_ms)
             l->cfg.idle_ms, l->ports->name);
     }
     l->now = now_ms;
+    l->amp_bus_used = 0;
     const int old_spk_state = l->spk_state, old_mic_state = l->mic_state;
     const uint32_t epoch = __atomic_load_n(&l->sh->epoch,__ATOMIC_ACQUIRE);
     const uint32_t out = (uint32_t)load(&l->sh->want_out);
