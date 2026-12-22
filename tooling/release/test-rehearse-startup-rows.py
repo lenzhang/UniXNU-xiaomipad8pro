@@ -103,8 +103,12 @@ printf '%s\\n' '--live done: ok' 'startup handoff complete' > "$LIVE_LOG"
             args.resume_log = self.scratch / 'progress.log'
             args.resume_log.write_text(output.getvalue() + 'pad1 apply cut 1: PASS stage publish\n'
                                        'pad1 apply cut 2: FAIL exchange /Applications/PianoMonitor.app\n'
+                                       'pad1 rollback SIGKILL: PASS stage move active\n'
                                        'pad2 apply cut 1: PASS stage publish\n')
-            self.assertEqual(read_completed(args), {'apply': {1: 'stage publish'}, 'rollback': {}})
+            self.assertEqual(read_completed(args), (
+                {'apply': {1: 'stage publish'}, 'rollback': {}},
+                {'apply': set(), 'rollback': {'stage move active'}},
+            ))
             (args.live / 'apply-update.sh').write_text('another release')
             with self.assertRaisesRegex(ValueError, 'release input identity differs'):
                 read_completed(args)

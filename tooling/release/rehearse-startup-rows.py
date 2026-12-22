@@ -425,13 +425,14 @@ def resume_installer(work, env, production, *, forward):
     assert '--live done: ok' in result.stdout, (work, result.stdout[-5000:], result.stderr[-5000:])
 
 
-def exercise_direction(label, forward, seed, production, wanted, prior, retirements, budget, completed):
+def exercise_direction(label, forward, seed, production, wanted, prior, retirements, budget,
+                       completed, completed_kills, kills_only):
     direction = 'apply' if forward else 'rollback'
     options = dict(forward=forward, retirements=retirements, prior=prior)
     base = SCRATCH / direction
     snapshot = base / 'trace'
     wrapper, sums = traced_wrapper(production, wanted, base / 'bundle', forward=forward)
-    env = rig(snapshot, snapshot=seed)
+    kill_events = (f'bootout system/{WIFI if forward else SYSTEM}', 'exchange /' + APP, *PUBLICATION_CUTS)
 
     def on_cut(index, event):
         if index in completed:
@@ -448,13 +449,10 @@ def exercise_direction(label, forward, seed, production, wanted, prior, retireme
             raise
         print(f'{label} {direction} cut {index}: PASS {event}', flush=True)
 
-    events = trace(snapshot, env, wrapper, on_cut)
-    assert not completed, (label, direction, completed)
-    verify(snapshot, wanted, sums=sums, **options)
-    shutil.rmtree(snapshot)
-    kill_events = (f'bootout system/{WIFI if forward else SYSTEM}', 'exchange /' + APP, *PUBLICATION_CUTS)
-    assert all(event in events for event in kill_events), (label, direction, kill_events, events)
     for event in kill_events:
+        if event in completed_kills:
+            print(f'{label} {direction} SIGKILL: PASS {event} [verified in prior run]', flush=True)
+            continue
         try:
             with budget.root(base) as work:
                 env = rig(work, snapshot=seed)
@@ -467,8 +465,16 @@ def exercise_direction(label, forward, seed, production, wanted, prior, retireme
             print(f'{label} {direction} SIGKILL: FAIL {event}', flush=True)
             raise
         print(f'{label} {direction} SIGKILL: PASS {event}', flush=True)
+
+    if not kills_only:
+        env = rig(snapshot, snapshot=seed)
+        events = trace(snapshot, env, wrapper, on_cut)
+        assert not completed, (label, direction, completed)
+        assert all(event in events for event in kill_events), (label, direction, kill_events, events)
+        verify(snapshot, wanted, sums=sums, **options)
+        print(f'{label} {direction}: {len(events)} cut replays and {len(kill_events)} SIGKILL recoveries',
+              flush=True)
     shutil.rmtree(base)
-    print(f'{label} {direction}: {len(events)} cut replays and {len(kill_events)} SIGKILL recoveries', flush=True)
 
 
 def exercise(args, scratch):
@@ -525,11 +531,11 @@ def exercise(args, scratch):
             verify(work, new, forward=True, retirements=retirements, prior=previous, loose=True)
             assert path.read_bytes() == original
         print(f'{args.label}: unmodified apply, rollback and unselected loose owner PASS', flush=True)
-        completed = read_completed(args)
+        completed, completed_kills = read_completed(args)
         exercise_direction(args.label, True, old_seed, apply, new, previous, retirements, budget,
-                           completed['apply'])
+                           completed['apply'], completed_kills['apply'], args.kills_only)
         exercise_direction(args.label, False, new_seed, rollback, previous, new, retirements, budget,
-                           completed['rollback'])
+                           completed['rollback'], completed_kills['rollback'], args.kills_only)
         budget.check(report=True)
     finally:
         startup.StartupJobs.doClassCleanups()
@@ -537,6 +543,7 @@ def exercise(args, scratch):
 
 def read_completed(args):
     completed = {'apply': {}, 'rollback': {}}
+    completed_kills = {'apply': set(), 'rollback': set()}
     artifacts = (args.previous / 'SHA256SUMS', args.live / 'userland-update.tar', args.live / 'apply-update.sh',
                  args.rollback / 'userland-update.tar', args.rollback / 'apply-update.sh',
                  args.rollback / 'install-rollback.sh')
@@ -548,13 +555,17 @@ def read_completed(args):
         if identity not in lines:
             raise ValueError(f'{args.resume_log}: the staged release input identity differs')
         for line in lines:
+            for direction, kills in completed_kills.items():
+                prefix = f'{args.label} {direction} SIGKILL: PASS '
+                if line.startswith(prefix):
+                    kills.add(line.removeprefix(prefix).removesuffix(' [verified in prior run]'))
             fields = line.split(' ', 5)
             if len(fields) != 6 or fields[0] != args.label or fields[1] not in completed:
                 continue
             _, direction, kind, index, result, event = fields
             if kind == 'cut' and result == 'PASS':
                 completed[direction][int(index.removesuffix(':'))] = event.removesuffix(' [verified in prior run]')
-    return completed
+    return completed, completed_kills
 
 
 def group_members(group):
@@ -604,6 +615,8 @@ def main():
     parser.add_argument('--label', required=True)
     parser.add_argument('--resume-log', type=Path,
                         help='reuse verified cuts from an earlier log for these exact kit inputs')
+    parser.add_argument('--kills-only', action='store_true',
+                        help='run the automatic SIGKILL recovery cases for both directions')
     parser.add_argument('previous', type=Path, help='predecessor live/staging directory')
     parser.add_argument('live', type=Path, help='successor live directory')
     parser.add_argument('rollback', type=Path, help='composed rollback-userland/PAD directory')
