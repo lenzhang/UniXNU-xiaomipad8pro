@@ -328,7 +328,7 @@ static uint32_t wptr() {return cp.regs[Wptr];}
 static void later() {gEnv.now+=31ull*1000000000;}   /* outside the "3rd within 60 s" window of the previous recovery */
 /* The framed submission at ring index at: n IBs (the hold first when held), its fence in the scratch write and the BR timestamp, the
  * context entry (reset) waiting for waitFor; returns the index after it. */
-static uint32_t checkFramed(uint32_t at,bool reset,uint32_t n,uint32_t seq,uint32_t waitFor,bool held=false)
+static uint32_t checkFramed(uint32_t at,bool reset,uint32_t n,uint32_t seq,uint32_t waitFor,bool held=false,uint64_t iova=BufferIova)
 {
     if(reset) {
         CHECK((ringmem[at+2]>>16&0x7fu)==0x14 && (ringmem[at+2]&0x3fffu)==4);   /* CP_WAIT_TIMESTAMP on the memptrs fence */
@@ -343,11 +343,49 @@ static uint32_t checkFramed(uint32_t at,bool reset,uint32_t n,uint32_t seq,uint3
         user+=NativeAdrenoSubmitHoldWords;
     }
     for(uint32_t i=0;i<n;++i) {
-        CHECK((ringmem[user+4*i]>>16&0x7fu)==0x3f && ringmem[user+4*i+1]==uint32_t(BufferIova+256u*(i%32)) && ringmem[user+4*i+3]==64);
+        CHECK((ringmem[user+4*i]>>16&0x7fu)==0x3f && ringmem[user+4*i+1]==uint32_t(iova+256u*(i%32)) && ringmem[user+4*i+3]==64);
     }
     const uint32_t fence=user+4*n;
     CHECK(ringmem[fence+1]==seq && ringmem[fence+26]==seq);
     return fence+NativeAdrenoRingFramedFenceWords;
+}
+
+static void testSharedBackingAcrossIssueAndRecovery()
+{
+    boot();
+    constexpr uint64_t readerIova=BufferIova+0x10000;
+    uint64_t readerHandle=0;
+    CHECK(!W->vm.map(&W->object,0,readerIova,3,0,2,&readerHandle));
+    const NativeAdrenoSubmitBuffer reader{readerHandle,readerIova,256};
+    const auto issueReader=[&] {
+        uint32_t fence=0;
+        CHECK(!W->submit.submit(&reader,1,queueOf(WS),&fence,nullptr,contextOf(WS)));
+        return fence;
+    };
+
+    const uint32_t prefix=submitJob(HOG);
+    const uint32_t beforeAt=wptr();
+    const uint32_t before=issueReader();
+    CHECK(before==prefix+1 && wptr()==checkFramed(beforeAt,true,1,before,prefix,false,readerIova));
+    complete(before,wptr());
+    CHECK(!W->submit.retireCompleted());
+
+    const uint32_t writer=submitJob(HOG);
+    const uint32_t readerAt=wptr();
+    const uint32_t after=issueReader();
+    CHECK(writer==before+1 && after==writer+1);
+    CHECK(wptr()==checkFramed(readerAt,true,1,after,writer,false,readerIova));
+    CHECK(W->vm.unmap(W->handle)==kIOReturnBusy && W->vm.unmap(readerHandle)==kIOReturnBusy);
+    CHECK(!gRecovery.recover(A830FaultWatchdog,0));
+    CHECK(gShell.plan.culprit_fence==writer && gShell.plan.first_replay==after && gShell.plan.replay_jobs==1);
+    CHECK(wptr()==checkFramed(0,true,1,after,writer,false,readerIova));
+    CHECK(W->submit.wait(writer,&ringclock,0)==NativeAdrenoAbiFenceDiscarded);
+    CHECK(W->submit.wait(after,&ringclock,0)==kIOReturnTimeout);
+    CHECK(!W->vm.unmap(W->handle) && W->vm.unmap(readerHandle)==kIOReturnBusy);
+    CHECK(W->object.deviceReferences()==2 && W->object.release()==kIOReturnBusy);
+    complete(after,wptr());
+    CHECK(!W->submit.wait(after,&ringclock,0) && !W->vm.unmap(readerHandle));
+    CHECK(!W->object.deviceReferences());
 }
 
 /* The mic-ns3b case, fixed: a hang in the hog's job while WindowServer and the bench have work behind it. */
@@ -1340,6 +1378,7 @@ int main()
     adreno830_profile_value=A830ProfileDesign;
     testCappedWindowCapture();
     testReplay();
+    testSharedBackingAcrossIssueAndRecovery();
     testPageFaultIbOwner();
     testPageFaultIdleIbs();
     testWatchdogAllowsLongJob();

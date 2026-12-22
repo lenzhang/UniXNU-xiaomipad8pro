@@ -214,6 +214,25 @@ static int wireThrough()
     NativeAdrenoAbiBoMapReply mapped{};
     CHECK(!p.client.mapBo(&map, &mapped));
     const uint64_t surfacePage0 = surfaceBase, surfacePage1 = surfaceBase + 2 * 4096;
+    struct Publication {
+        const NativeAdrenoRing &ring;
+        const Table &table;
+        uint32_t before = 0;
+        unsigned observed = 0;
+    } publication{p.ring,table};
+    const NativeAdrenoSubmitLocks locks{&publication,
+        [](void *cookie,NativeAdrenoSubmitLock which) {
+            auto &s = *static_cast<Publication *>(cookie);
+            if(which==NativeAdrenoSubmitLockRing)s.before=s.ring.lastSubmitted();
+        },
+        [](void *cookie,NativeAdrenoSubmitLock which) {
+            auto &s = *static_cast<Publication *>(cookie);
+            if(which==NativeAdrenoSubmitLockRing && s.before!=s.ring.lastSubmitted()) {
+                CHECK(s.table.lastSubmitted()==s.ring.lastSubmitted());
+                ++s.observed;
+            }
+        }};
+    CHECK(!p.execbuf.attachLocks(&locks));
 
     auto submitManifest = [&](uint32_t flags, std::initializer_list<NativeAdrenoAbiSubmitAccessLegacy> accesses, uint64_t wait = 0) {
         static NativeAdrenoAbiSubmitManifest manifest;
@@ -308,6 +327,7 @@ static int wireThrough()
 
     for(uint32_t fence=f1;fence!=f7+1;++fence)retire(fence);
     CHECK(!p.execbuf.outstanding());
+    CHECK(publication.observed==7 && !p.execbuf.attachLocks(nullptr));
     __atomic_store_n(&adreno830_ext_inflight, 0u, __ATOMIC_RELAXED);
     const NativeAdrenoAbiBoFree freeImport{imported.handle};
     CHECK(!p.client.freeBo(&freeImport));
