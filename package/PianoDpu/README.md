@@ -19,8 +19,9 @@ flips, a ladder of four steps (`piano-dpu-flip=1..4`), the last of which serves 
   SMMU bank in place (identity blocks for 2-4 GiB plus four 32 MiB windows below 2 GiB, never moving the stream) and shows a test
   pattern through a window, step 4 maps each IOSurface NativeGopDisplay hands over into a window and flips to it. Any missed latch,
   SMMU fault or underrun puts the boot framebuffer back, the bank as found, and turns flips off for the boot (NativeGopDisplay copies).
-- `piano-dpu-clean-skip=1` opts step 4 into strict clean handling and an acquisition clean for verified write-combined backings.
-  The flip summary and `machdep.piano_dpu_snapshot` report the clean counters. See the [M2 RAM-boot read list](../../docs/drivers/dpu-m2-analysis.md#ram-boot-read-list).
+- Step 4 cleans a backing once for each generation of its pages' cache attributes (`piano_memory_wimg_generation`, k27 0174;
+  `DpuClean.h`), then only what is not write-combined. The flip summary and `machdep.piano_dpu_snapshot` report the clean counters.
+  See [the clean policy](../../docs/drivers/dpu-m2-analysis.md#one-walk-for-each-generation-k27-0174).
 - Writing slices, each inert without its own argument (and all on top of `piano-dpu` >= 1): `piano-dpu-refresh=plan|60|120|auto`
   (B1c: 120 <-> 60 Hz by the vertical front porch, verified, reverted on an anomaly, an idle policy), `piano-dpu-pcc=1|2` (B1d: Night
   Light in the DSPPs' PCC from macOS's colour matrices), `piano-dpu-panel=1` (B1e: the panel's light sleep with display sleep over the

@@ -16,8 +16,51 @@ backing pages' effective cache attributes. A retained, initialized backing
 whose CPU writers remain write-combined can skip repeated pixel cleans.
 CPU-write absence is neither required for that case nor established by M1.
 
-The policy is implemented behind `piano-dpu-clean-skip=1`. The daily default is
-**OFF** (`piano-dpu-clean-skip=0`) on installed **v13.1y12q**.
+The policy was first a choice (`piano-dpu-clean-skip`), installed as the default
+with **v13.1y12u**. Since k27 0174 it is the only one, and it reads the attributes
+once for each generation instead of at each flip: the next section.
+
+## One walk for each generation (k27 0174)
+
+Status: host-tested on 2026-12-23, not yet run on a tablet.
+
+M2 re-read the attribute of every page of the backing at each flip, about 6,700 pages
+for a 27.3 MB surface: 721,749 µs for 2,458 flips in the measured run below, 294 µs per
+flip. The answer changes only when the kernel changes an attribute, so the kernel
+now says when it does.
+
+- *Kernel.* `struct vm_object` has a 64-bit `wimg_generation`. It is 0 until a device
+  wires pages of the object (`vm_object_iopl_request`), so an object no device uses
+  pays one load per change. Every place where the VM changes the attribute of a
+  resident page or moves pages between objects stores 0 before the first change and
+  a new value after the last: `vm_object_change_wimg_mode`, the insert and the
+  remove of a page, the batch of a UPL and `vm_object_transpose`. The values come
+  from one counter and are never used twice, so an object made at the address of a
+  freed one cannot repeat an old value.
+- *KPI.* `piano_memory_wimg_generation(memory)` gives the value for the objects a
+  prepared descriptor holds, without a lock. 0 is no answer: not prepared, no VM
+  object, or being changed.
+- *PianoDpu.* A window keeps the generation it read **before** the walk, and what the
+  walk found (`CleanEpoch`, `DpuClean.h`). Same generation and write-combined: one
+  DSB. Same generation and not write-combined: the rows the DPU fetches are cleaned.
+  Another generation: one walk and one clean of the whole backing. No answer, an
+  unfinished producer or another cache mode: the rows are cleaned and the window
+  forgets what it knew.
+
+A write-combined page that was cacheable before may still have dirty lines: the
+UPL's batch changes attributes without cleaning them. That is why a new generation
+always gets the clean of the whole backing, even when every page is write-combined
+again.
+
+A driver that sets an attribute itself (`pmap_set_cache_attributes`) is not counted.
+Only PianoA830 does so, for its own buffers, never for an imported surface.
+`tooling/k27/test-piano-wimg-generation.py` fails when another writer appears in the
+kernel or in our kexts.
+
+The policy's switches (`piano-dpu-clean`, `piano-dpu-clean-skip`,
+`piano-dpu-clean-threads` and their two sysctls), the read-only cacheable alias and
+the split of a clean over threads are deleted. The sections below are the record of
+the analysis and of the qualification that chose the policy.
 
 ## Baseline and scope
 
@@ -221,6 +264,9 @@ the IOSurface cache-mode accessor in `KC_BASE`. If binding is unavailable,
 M2 treats the cache mode as unknown and cleans every scanout.
 
 ## RAM-boot read list
+
+This is the procedure of the 2026-11-27 qualification. The switch it compares the two
+arms with, and `grade-dpu-m2.py`, no longer exist.
 
 ### Boot and capture
 

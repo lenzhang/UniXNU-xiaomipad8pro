@@ -263,7 +263,8 @@ def display_on(idle_text):
     return (v[0] if isinstance(v, list) else v) == "on"
 
 
-SNAP_CLEAN = re.compile(r"clean: m2 policy -?\d+ writes (\d+) latched (\d+) full (\d+) to-boot (\d+) underruns (\d+)")
+# "m2 policy N writes N": captures from kernels before k27 0174, which could switch the clean policy.
+SNAP_CLEAN = re.compile(r"clean: (?:m2 policy -?\d+ writes \d+ )?latched (\d+) full (\d+) to-boot (\d+) underruns (\d+)")
 SNAP_RECOVERY = re.compile(r"recovery: dropped (\d+) frames \(cursor (\d+)\), underrun (\d+) frames stayed")
 
 
@@ -272,7 +273,7 @@ def parse_dpu_snapshot(text):
     out = {}
     m = SNAP_CLEAN.search(text or "")
     if m:
-        out.update(latched=int(m.group(2)), clean_underruns=int(m.group(5)))
+        out.update(latched=int(m.group(1)), clean_underruns=int(m.group(4)))
     m = SNAP_RECOVERY.search(text or "")
     if m:
         out.update(dropped=int(m.group(1)), cursor_dropped=int(m.group(2)), underrun_frames=int(m.group(3)))

@@ -136,10 +136,11 @@ class TextTests(unittest.TestCase):
         self.assertEqual(w["replay"], 1)
 
     def test_snapshot(self):
-        t = ("clean: m2 policy 1 writes 2 latched 9000 full 10 to-boot 1 underruns 0 pending 00000000 serving 1\n"
-             "recovery: dropped 4 frames (cursor 1), underrun 0 frames stayed, settled 3 unsettled 1; gave up 0, re-armed 0; serving, re-arm tries spent 0")
-        s = P.parse_dpu_snapshot(t)
-        self.assertEqual(s, {"latched": 9000, "clean_underruns": 0, "dropped": 4, "cursor_dropped": 1, "underrun_frames": 0})
+        for policy in ("", "m2 policy 1 writes 2 "):   # the second: a capture from before k27 0174
+            t = (f"clean: {policy}latched 9000 full 10 to-boot 1 underruns 0 pending 00000000 serving 1\n"
+                 "recovery: dropped 4 frames (cursor 1), underrun 0 frames stayed, settled 3 unsettled 1; gave up 0, re-armed 0; serving, re-arm tries spent 0")
+            s = P.parse_dpu_snapshot(t)
+            self.assertEqual(s, {"latched": 9000, "clean_underruns": 0, "dropped": 4, "cursor_dropped": 1, "underrun_frames": 0})
         self.assertEqual(P.parse_dpu_snapshot("absent"), {})
 
     def test_flip_trace(self):
@@ -218,7 +219,7 @@ if __name__ == "__main__":
 
 class DpuLineTests(unittest.TestCase):
     LINE = ("2026-12-14 01:28:59.188 Df kernel.development[0:b8] (PianoDpu) PianoDpu: flips: 291 in the last 61 s (30094 in all: latch "
-            "mean 4381 us max 16007 us; 5 shown again; 55 maps mean 19953 us; 55 cleans mean 2861 us, 0 without; 0 back to the boot "
+            "mean 4381 us max 16007 us; 5 shown again; 55 maps mean 19953 us; 55 cleans mean 2861 us; 0 back to the boot "
             "framebuffer); refused: format 0 planes 0 size 0 stride 0 align 0 memory 0 slots 0 clean 2 off 1; copies avoided 30099, "
             "CPU time saved ~1152710 ms (copies at 39000 us mean minus 21150 ms of flip work); vsync interrupts 185033 (live); state serving")
     REC = ("2026-12-14 01:30:00.000 Df kernel.development[0:b8] (PianoDpu) PianoDpu: recovery: dropped 4 frames (cursor 1), underrun 2 "

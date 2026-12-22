@@ -13,10 +13,9 @@ The installed base is the c17 daily ESP record's line and its k27 0066 ADT tail
 INSTALL17.md), pinned below as BASE_LINE / BASE_TAIL with the ledger-19 clock fix applied: the frozen
 piano-rtc-offset=1794397906 (the counter's 2026-11-11 zero point, stale after the 2026-11-23 full-drain
 re-zero) is dropped and piano-rtc=1 kept, so k27 0060 dates the boot from the PMIC's SDAM offset cell
-(3695 B and 177 tokens after adding the renamed ArmCpu selector). The stage-2 set is the REA's nine tokens
-(piano-sleep-state=3 piano-sleep-rpmh=1 piano-llcc-island-live=1 piano-gpu-suspend=1
-piano-gpu-sleep-ddr=1 piano-wcn-sleep-release=1 piano-sleep-usb=0 piano-dark-idle=15 piano-sleep-sched=1,
-+169 B over the base). The CPU overrides select the 105 C junction trip, enable WALT and arm per-core clock measurement.
+(3695 B and 177 tokens after adding the renamed ArmCpu selector). The stage-2 set adds external supply wake to the REA tokens
+(piano-sleep-state=3 piano-sleep-wake=23 piano-llcc-island-live=1 piano-gpu-suspend=1
+piano-wcn-sleep-release=1 piano-dark-idle=15 piano-sleep-sched=1). The CPU overrides select the 105 C junction trip, enable WALT and arm per-core clock measurement.
 The prune fits the profile below its 3900 B target and the kernel's 4095 B limit (PIANO_BOOT_ARGS_SIZE - 1).
 
 The prune: every token on the base line that tooling/k27/args-governed-defaults.txt governs (its
@@ -31,8 +30,8 @@ Android-curve preset off (ONE given preset argument does that, PianoGpuAndroidPr
 a pruned preset token would then fall back to its off-curve field default (r3b to 0, which makes
 NativeGopDisplay's qualification read and PianoA830's fullopp guard refuse the configuration; dcvs-max
 without its given flag; governor/daily/maxlevel off the Android curve). The multi-reader tokens STAY
-too: piano-dpu-flip's second readers default it to 1 (the installed 4 keeps NativeGopDisplay off the
-frame copies), piano-backlight-android's PianoSensors reader defaults it to 0 (PianoBacklight reads 1;
+too. The profile pins piano-dpu-flip=4 for normal serving.
+The piano-backlight-android PianoSensors reader defaults to 0 (PianoBacklight reads 1;
 0 breaks the curve/revision sync), piano-power-policy's PianoUsbHost readers default it to 0
 (PianoPower reads 1; 0 unhooks the UCSI port manager). The builder recipe in the generated record
 passes the stage-2 tokens, both CPU overrides and the four NPU arguments as explicit --arg edits.
@@ -51,10 +50,11 @@ KEEP (runtime pins that stay on the line):
                                                                and hfi=0 on the line switch the preset off:
                                                                a pruned one falls back off-curve, and r3b=0
                                                                makes the qualification refuse the fullopp line)
-  piano-dpu-flip=4, piano-backlight-android=1,
+  piano-dpu-flip=4                                            the serving profile used by the panel and DP
+  piano-backlight-android=1,
   piano-power-policy=1                                         the audited second-reader tokens (another reader's
-                                                               default differs: NativeGopDisplay's flip 1,
-                                                               PianoSensors' android 0, PianoUsbHost's policy 0)
+                                                               default differs: PianoSensors' android 0,
+                                                               PianoUsbHost's policy 0)
   pstore-console, pstore-console-size                          the console mirror (USB debug access)
   piano-usb-hid=1, piano-usb-net-txflow=1                      the USB gadget debug access (with piano-usb-net/-shell)
   piano-sleep-state (->3 by the stage-2 edit), piano-sleep-max  the sleep depth and the timer pin (0082's net)
@@ -132,9 +132,9 @@ BASE_TAIL = (
 
 # The REA's ONE change: the stage-2 + sched deep-sleep set on the daily line (each replaces its name's
 # token when the base carries it: piano-sleep-state 1 -> 3).
-STAGE2 = ('piano-sleep-state=3', 'piano-sleep-rpmh=1', 'piano-llcc-island-live=1', 'piano-gpu-suspend=1',
-          'piano-gpu-sleep-ddr=1', 'piano-wcn-sleep-release=1', 'piano-sleep-usb=0', 'piano-dark-idle=15',
-          'piano-sleep-sched=1')
+# Keep the installed base snapshot intact. Apply bit 4 to both the builder and the merged line.
+STAGE2 = ('piano-sleep-state=3', 'piano-sleep-wake=23', 'piano-llcc-island-live=1', 'piano-gpu-suspend=1',
+          'piano-wcn-sleep-release=1', 'piano-dark-idle=15', 'piano-sleep-sched=1')
 
 CPU_OVERRIDES = ('piano-cpufreq-walt=1', 'piano-cpufreq-sweep=1')
 
@@ -149,7 +149,22 @@ NPU_ARGS = ('piano-cdsp=1', 'piano-fastrpc=1', 'piano-fastrpc-libdir=/private/va
 # (105 C on AC and battery High Power, 95 C in battery-auto / low-power / battery-low). check-args-defaults.py refuses a
 # row-filling argument on a line that does not mark it intended.
 CPU_DROPS = ('piano-cpufreq-hot',)
-WIFI_DROPS = ('piano-wifi-sleepoff',)  # W-020 always attempts firmware suspend
+# Names whose reader a driver change removed: the choice of the flip's clean policy (W-008: one policy, on the flip's thread);
+# PianoTouch's pointer gestures and native switch (W-174: the native touch screen takes every finger, 2026-12-24); the Ethernet
+# TX reservation (W-019), the choice of en0 (Wi-Fi is it from the boot on, 2026-12-27) and the single audio idle period (W-029).
+DRIVER_DROPS = ('piano-dpu-clean-skip', 'piano-dpu-clean-threads', 'piano-touch-native', 'piano-touch-pinch',
+                'piano-wifi-tx-reserve', 'piano-wifi-en0', 'piano-audio-idle',
+                # a hang is found as in the donor (onepluspad-2pro-macos A830Recovery), on every line alike
+                'piano-gpu-hang-ms',
+                # A cover closed on the charger is macOS's own rule, with or without an external display (2026-12-27).
+                'piano-policy-lid-sleep-ac',
+                # W-031: let the rotation agent and SSC defaults drive daily sampling. Leave bench requests to explicit edits.
+                'piano-sensors-rotate', 'piano-sensors-accel-cover', 'piano-sensors-extra', 'piano-sensors-accel-batch',
+                # k27 0205-0207: the kernel owns the APPS sleep and wake sets, a driver's cancel is always honoured, and the USB
+                # controller is always off in a system sleep.
+                'piano-sleep-cancel', 'piano-sleep-rpmh', 'piano-gpu-sleep-ddr', 'piano-sleep-usb', 'piano-rsc-irq',
+                # UFS always takes part in a system sleep, and it and the GPU cancel one they cannot join
+                'native-ufs-suspend', 'native-ufs-suspend-cancel', 'piano-gpu-suspend-cancel')
 
 # Row-filling knob arguments this profile carries on purpose ({name: '# intended' comment naming the power states it
 # changes}); check-args-defaults.py reads it. None today.
@@ -184,10 +199,9 @@ KEEP = {
     # the audited multi-reader tokens: a second reader's default differs from the installed value, so
     # pruning would change that reader's runtime (all other drop candidates' readers were audited and
     # their absent fallbacks equal the installed value - night-shift 1/1, dpu-modes 120/120,
-    # power-delay 0/0, wifi-apple80211 on/on, wifi-en0 level>=8-derived, gpu-boost 1 (the rest of the
+    # power-delay 0/0, wifi-apple80211 on/on, gpu-boost 1 (the rest of the
     # hits are the platform-function name, not boot-arg reads)).
-    'piano-dpu-flip',           # NativeGopDisplay.cpp dpuFlip=1 and PianoDpDisplay.h streamProfile's 1
-                                # (installed 4: >=4 enables the PianoDpu flip; 1 re-enables frame copies)
+    'piano-dpu-flip',           # The installed profile pins panel and DP serving.
     'piano-backlight-android',  # PianoSensors.cpp reads it defaulting 0 (PianoBacklight.cpp reads 1):
                                 # 0 desyncs the curve/revision (Backlight rejects the ambient snapshots)
     'piano-power-policy',       # PianoUsbHost.cpp's port manager reads it defaulting 0 (PianoPower.cpp
@@ -246,7 +260,7 @@ def pruned_names():
     (prove-args-defaults.py allowed_to_drop) would never remove a retained token and the prune must not
     claim it either."""
     on_line = {name_of(x) for x in base_tokens()}
-    return sorted(droppable_names() & on_line - KEEP - set((*CPU_DROPS, *WIFI_DROPS)))
+    return sorted(droppable_names() & on_line - KEEP - set((*CPU_DROPS, *DRIVER_DROPS)))
 
 
 def build():
@@ -266,7 +280,8 @@ def build():
     if conflicts:
         raise SystemExit(f'the governed prune conflicts with M2 profile edits: {sorted(conflicts)}')
 
-    excluded = edit_names | set(drop) | RETIRED | set((*CPU_DROPS, *WIFI_DROPS)) | {boot_args.PROP}
+    explicit_drops = [*CPU_DROPS, *DRIVER_DROPS]
+    excluded = edit_names | set(drop) | RETIRED | set(explicit_drops) | {boot_args.PROP}
     kept = [x for x in base if name_of(x) not in excluded]
     retired = sorted(RETIRED & set(names))
     cpu_drops = sorted(set(CPU_DROPS) & set(names))
@@ -299,7 +314,7 @@ def build():
         'tokens': len(words),
         'budgets': {'merged_max': boot_args.MERGED_MAX, 'target': 3900,
                     'line_max': boot_args.line_max(kept_loader)},
-        'builder': {'--drop-args-file': 'tooling/k273/m2-sleep-drop.txt', '--drop-arg': [*CPU_DROPS, *WIFI_DROPS], '--arg': edits,
+        'builder': {'--drop-args-file': 'tooling/k273/m2-sleep-drop.txt', '--drop-arg': explicit_drops, '--arg': edits,
                     '--split': True},
     }
     return line, loader, tail_text, record

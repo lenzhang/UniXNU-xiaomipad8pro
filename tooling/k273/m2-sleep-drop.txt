@@ -30,8 +30,6 @@ piano-cpufreq-burst-ms
 piano-cpufreq-gpu-launch-cap-mhz
 piano-cpufreq-perf
 piano-dpu
-piano-dpu-clean-skip
-piano-dpu-clean-threads
 piano-dpu-modes
 piano-gpu
 piano-gpu-boost

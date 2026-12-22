@@ -21,7 +21,7 @@ SNAP = """== clock
 == gpu_recovery
 replay 1 recoveries {rec} replay_recoveries 0
 == dpu_snapshot
-clean: m2 policy 1 writes 2 latched 9000 full 10 to-boot 1 underruns {und} pending 00000000 serving 1
+clean: latched 9000 full 10 to-boot 1 underruns {und} pending 00000000 serving 1
 == flip_trace
 absent
 == video_vt

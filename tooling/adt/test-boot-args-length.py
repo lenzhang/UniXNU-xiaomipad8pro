@@ -216,7 +216,7 @@ def test_daily_combo():
         kc = Path(tmp) / 'kc'
         kc.write_bytes(ba.KC_MARKER + ba.MERGED_SYSCTL_MARKER)
         for hz in (120, 144):
-            delta = ['native-gop-display-night-shift=1', 'piano-dpu-clean-skip=1', f'piano-dpu-modes={hz}', 'data-store-write-back=1']
+            delta = ['native-gop-display-night-shift=1', 'piano-power-ps-fields=1', f'piano-dpu-modes={hz}', 'data-store-write-back=1']
             words = base + delta
             # The previous split kept Night Shift and write-back in the
             # loader, moving USB shell beyond the legacy clip.

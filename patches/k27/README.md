@@ -414,3 +414,29 @@ and full-table refusals, lookup hit and miss, the add racing the lookup across t
 the lock, the pinned console lines and the read-only rendering, and the patch's byte-for-byte
 policy header. The tablet loop (RAM boot, no boot-arg) is
 [docs/building.md](../../docs/building.md#the-dev-trust-cache-without-an-esp-rebuild).
+
+### The generation of a VM object's cache attributes (0174)
+
+[0174](0174-k27-piano-wimg-generation.patch) gives `struct vm_object` a 64-bit `wimg_generation`, so that a driver
+which depends on the cache attributes of the memory it has wired can ask whether the VM changed one since it looked.
+PianoDpu read the attribute of every page of a surface at each flip; now it reads them once for each generation.
+[docs/drivers/dpu-m2-analysis.md](../../docs/drivers/dpu-m2-analysis.md#one-walk-for-each-generation-k27-0174) has the
+driver's side.
+
+- The field is 0 until a device wires pages of the object (the end of `vm_object_iopl_request`). An object no device uses
+  pays one load per change. The kernel object, whose lock is only held shared there, is never armed.
+- Every writer holds the object's lock exclusive and brackets its change: `vm_object_wimg_update_begin` stores 0 before the
+  first attribute changes, `vm_object_wimg_update_end` stores a new value after the last. The writers are
+  `vm_object_change_wimg_mode`, `vm_object_set_pmap_cache_attr` (the batch of a UPL), `vm_page_insert_internal`,
+  `vm_page_remove` and `vm_object_transpose` (both objects).
+- The values come from one counter of the kernel and are never used twice: an object made at the address of a freed one starts
+  at 0 and gets a value no other object had.
+- `piano_memory_wimg_generation(memory)` (`piano_vm_kpi.h`; the drivers' copy is in `package/include/PianoRam.h`) gives the
+  value of a prepared `IOMemoryDescriptor` without a lock. With several objects behind the descriptor it is the largest of
+  theirs. 0 is no answer. `getWimgGeneration` of the descriptor classes is not virtual: no vtable changes.
+- `pmap_set_cache_attributes` called by a driver, and `IOSetProcessorCacheMode`, do not count.
+
+`python3 tooling/k27/test-piano-wimg-generation.py "$XNU"` cuts the patched functions out of a staged tree and runs them over a
+model of the objects, the attribute table and the caches, with PianoDpu's `DpuClean.h` on top (also `--sanitize
+address,undefined` and `--sanitize thread`). It takes each step of the protocol away in turn, and fails when a new writer of a page
+attribute appears in the kernel or in our kexts.

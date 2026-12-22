@@ -39,7 +39,7 @@ class DisplayEvidenceTests(unittest.TestCase):
     def test_format_and_positive_windows(self):
         log = (
             'kernel: PianoDpu: cadence 7: 1000 ms: 120 flips (120.00/s), 3 again, 0 gaps; '
-            'iv n 119 p50 8300 p95 8400 p99 8600 max 8900 mean 8333 us; bands 119/0/0/0/0/0; thr 2\n'
+            'iv n 119 p50 8300 p95 8400 p99 8600 max 8900 mean 8333 us; bands 119/0/0/0/0/0\n'
             'PianoDpu: cadence 8: 1000 ms: 1 flips (1.00/s), 0 again, 0 gaps; '
             'iv n 0 p50 0 p95 0 p99 0 max 0 us\n'
             'PianoDpu: flips: 120 in the last 1 s (1000 in all: latch mean 20 us\n'

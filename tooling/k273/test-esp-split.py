@@ -194,9 +194,11 @@ def test_edit_syntax():
 
 
 # The extra-RAM pools are gone (IMPL-WP3) and with them the builder's --extra-ram and the Round 2 arguments; the GPU cap, the
-# 4K reservation and the compressor pool's pin left with their readers (IMPL-WP4, IMPL-WP5, IMPL-WP8).
+# 4K reservation and the compressor pool's pin left with their readers (IMPL-WP4, IMPL-WP5, IMPL-WP8), the choice of
+# PianoDpu's clean policy with k27 0174.
 RETIRED_ARGS = ['piano-extra-ram', 'piano-gpu-tier', 'piano-video-extra-ram', 'piano-video-extra-ram-hevc',
-                'piano-gpu-mem-cap-mib', 'piano-video-4k', 'piano-gpu-user-vm', 'vm_compression_limit']
+                'piano-gpu-mem-cap-mib', 'piano-video-4k', 'piano-gpu-user-vm', 'vm_compression_limit',
+                'piano-dpu-clean', 'piano-dpu-clean-skip', 'piano-dpu-clean-threads']
 
 
 def entry_words(record):
@@ -228,7 +230,8 @@ def test_no_extra_ram(tmp, out, inputs):
           f'default: no placeholder, no extra_ram in the record ({log.strip()[-80:]})')
     retired = sorted({word for word in entry_words(off) if word.split('=', 1)[0] in RETIRED_ARGS})
     check(not retired, f'no entry carries a retired argument (found {retired})')
-    check('vm_compression_limit' in (off.get('arg_edits') or {}).get('drop', []), 'the compressor pool pin is a recorded drop')
+    check({'vm_compression_limit', 'piano-dpu-clean-skip'} <= set((off.get('arg_edits') or {}).get('drop', [])),
+          "the compressor pool pin and the flip's clean policy are recorded drops")
     rc, log = tk.build(out, 'esp-xr', *kc, '--adt', str(tmp / 'xr-plain.adt'), '--split', '--name', 'xr-off2')
     check(rc == 0 and json.loads((out / 'xr-off2.json').read_text())['sha256'] == off.get('sha256'),
           'default: the same inputs give the same image')
@@ -255,7 +258,9 @@ def test_no_extra_ram(tmp, out, inputs):
     check(rc3 == 0 and 'piano-gpu-delay=20' not in gov_line and 'piano-gpu-delay=20' not in gov_tail
           and 'piano-rtc-offset=1000000' in gov_line + gov_tail
           and 'piano-usb-shell=1' in gov_line + gov_tail
-          and sorted(gov.get('arg_edits', {}).get('drop', [])) == ['piano-gpu-delay', 'vm_compression_limit'],
+          and sorted(gov.get('arg_edits', {}).get('drop', [])) == [
+              'piano-dpu-clean', 'piano-dpu-clean-skip', 'piano-dpu-clean-threads', 'piano-gpu-delay',
+              'vm_compression_limit'],
           f'--drop-args-file: the named args are gone (line and tail), the others stay ({log3.strip()[-70:]})')
     badfile = tmp / 'governed-bad.txt'
     badfile.write_text('piano-gpu-delay=20\n')

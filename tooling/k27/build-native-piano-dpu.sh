@@ -51,7 +51,7 @@ PY
 then
   IOSURFACE_CACHE_MODE=1
 else
-  echo "PianoDpu: IOSurface cache-mode accessor unavailable; M2 will require full cleans" >&2
+  echo "PianoDpu: IOSurface cache-mode accessor unavailable; every flip will clean its rows" >&2
 fi
 python3 "$D/tooling/k27/build-native-kext.py" PianoDpu "$P/PianoDpu.cpp" "$P/DpuFlip.cpp" "$P/DpuSlices.cpp" "$P/DpuSnapshot.cpp" \
   "$P/DpuDpScanout.cpp" "$P/DpuDpKernel.cpp" "$D/tooling/k27/NativeKextGlue.cpp" -I "$P" -I "$G" \

@@ -8,9 +8,8 @@ and the NPU daily set (D1 2026-12-16: piano-cdsp=1 piano-fastrpc=1 piano-fastrpc
   own arithmetic) is < 4095 bytes (the kernel's PIANO_BOOT_ARGS_SIZE - 1) and meets this profile's
   < 3900 target; the loader line is <= 999 bytes and fits its budget; the pinned base is
   still the 3695-byte c17 line with the ledger-19 RTC fix and smp=1;
-- the stage-2 set: all nine tokens (piano-sleep-state=3 piano-sleep-rpmh=1 piano-llcc-island-live=1
-  piano-gpu-suspend=1 piano-gpu-sleep-ddr=1 piano-wcn-sleep-release=1 piano-sleep-usb=0
-  piano-dark-idle=15 piano-sleep-sched=1), each exactly once with the exact value;
+- the stage-2 set: all seven tokens (piano-sleep-state=3 piano-sleep-wake=23 piano-llcc-island-live=1
+  piano-gpu-suspend=1 piano-wcn-sleep-release=1 piano-dark-idle=15 piano-sleep-sched=1), each exactly once with the exact value;
 - the CPU overrides: use the compiled 95 C trip in every power state and carry the profile's WALT
   and clock-verifier settings without duplicating tokens from the historical c17 line;
 - the prune's soundness: every dropped name is a governed row of tooling/k27/args-governed-defaults.txt
@@ -22,14 +21,13 @@ and the NPU daily set (D1 2026-12-16: piano-cdsp=1 piano-fastrpc=1 piano-fastrpc
   presetActive) - so every preset-coupled GPU token the base carries (r3b, daily, governor, profile,
   speedbin, dcvs, maxlevel, dcvs-max, dcvs-min, acd, rails, ddr, ddr-floor) stays verbatim (a pruned
   r3b reads 0 and the qualification refuses the fullopp line; dcvs-max loses its given flag), and the
-  audited multi-reader tokens (piano-dpu-flip: NativeGopDisplay/PianoDpDisplay read it defaulting 1;
-  piano-backlight-android: PianoSensors reads it defaulting 0; piano-power-policy: PianoUsbHost reads
+  explicit panel serving pin and audited multi-reader tokens (piano-backlight-android: PianoSensors reads it defaulting 0; piano-power-policy: PianoUsbHost reads
   it defaulting 0) stay verbatim too - pruning would change that reader's runtime;
 - zero regressions on the mandatory daily defaults: every base token the prune keeps survives verbatim;
   the daily gate's required values (DEFAULTS-0545: fullopp x2, PD buck, skin table; piano-power-hv >= 1;
   no charge-pump / MiPPS token), the USB debug access (piano-usb=2, -net=1, -shell=1, -hid=1,
   -net-txflow=1, the pstore console mirror), the sleep/lid safety pins (piano-sleep=1, -max=0, -poll=100,
-  -cancel=1, -wake=19, lid=1, lid-arm=1, lid-sleep-ac=0, hall-active-low=1, llcc-island=4) and the store
+  -wake=23, lid=1, lid-arm=1, hall-active-low=1, llcc-island=4) and the store
   binding (native-ufs-root=1, data-persist=2, the bound LBA) all hold.
 """
 
@@ -66,7 +64,7 @@ PRESET_COUPLED_GPU = ('piano-gpu-r3b', 'piano-gpu-daily', 'piano-gpu-governor', 
 # The audited multi-reader tokens: a second reader's default differs from the installed value, so the
 # token must stay (the package/* audit checked every other drop candidate's absent fallbacks too).
 SECOND_READER_TOKENS = {
-    'piano-dpu-flip': 'package/NativeGopDisplay/NativeGopDisplay.cpp + PianoDpDisplay.h read it defaulting 1',
+    'piano-dpu-flip': 'the profile pins serving for NativeGopDisplay and PianoDp',
     'piano-backlight-android': 'package/PianoSensors/PianoSensors.cpp reads it defaulting 0',
     'piano-power-policy': 'package/PianoUsbHost/PianoUsbHost.cpp reads it defaulting 0',
 }
@@ -112,9 +110,11 @@ class M2SleepArgs(unittest.TestCase):
             k, _, v = token.partition('=')
             self.assertEqual(self.names.get(k), [v], f'{k} must be exactly {token}')
         self.assertEqual(self.names['piano-sleep-state'], ['3'], 'the daily line must sleep at state 3 (ss3)')
-        for name in ('piano-sleep-rpmh', 'piano-llcc-island-live', 'piano-gpu-suspend', 'piano-gpu-sleep-ddr',
-                     'piano-wcn-sleep-release', 'piano-sleep-usb', 'piano-dark-idle', 'piano-sleep-sched'):
+        for name in ('piano-llcc-island-live', 'piano-gpu-suspend', 'piano-wcn-sleep-release', 'piano-dark-idle',
+                     'piano-sleep-sched'):
             self.assertIn(name, self.names, f'{name} missing from the M2 line')
+        for name in ('piano-sleep-cancel', 'piano-sleep-rpmh', 'piano-gpu-sleep-ddr', 'piano-sleep-usb', 'piano-rsc-irq'):
+            self.assertNotIn(name, self.names, f'{name} has no reader since k27 0205-0207')
 
     def test_npu_daily_set(self):
         # D1 2026-12-16 (docs/drivers/cdsp.md): the CDSP + FastRPC kexts default on (S47+) and the daily
@@ -133,9 +133,10 @@ class M2SleepArgs(unittest.TestCase):
         self.assertNotIn('piano-rtc-offset', self.names, 'the frozen RTC offset must be off the line')
         self.assertEqual(self.names.get('piano-rtc'), ['1'], 'piano-rtc=1 must stay on the line')
 
-    def test_wifi_firmware_suspend_is_default(self):
-        self.assertNotIn('piano-wifi-sleepoff', self.names)
-        self.assertIn('piano-wifi-sleepoff', self.record['builder']['--drop-arg'])
+    def test_wifi_sleep_parks_the_radio(self):
+        self.assertEqual(self.names.get('piano-wifi-sleepoff'), ['2'], 'a system sleep powers the radio down')
+        self.assertNotIn('piano-wifi-tx-reserve', self.names)
+        self.assertIn('piano-wifi-tx-reserve', self.record['builder']['--drop-arg'])
 
     def test_wifi_default_iova_attach(self):
         # The governed prune can omit a token whose compiled default matches
@@ -178,7 +179,16 @@ class M2SleepArgs(unittest.TestCase):
         self.assertEqual(m2.CPU_DROPS, ('piano-cpufreq-hot',))
         self.assertEqual(m2.INTENDED_KNOB_ARGS, {})
         self.assertEqual(self.record['cpu_drops'], ['piano-cpufreq-hot'])
-        self.assertEqual(self.record['builder']['--drop-arg'], ['piano-cpufreq-hot', 'piano-wifi-sleepoff'])
+        self.assertEqual(self.record['builder']['--drop-arg'],
+                         ['piano-cpufreq-hot', 'piano-dpu-clean-skip', 'piano-dpu-clean-threads', 'piano-touch-native',
+                          'piano-touch-pinch', 'piano-wifi-tx-reserve', 'piano-wifi-en0', 'piano-audio-idle',
+                          'piano-gpu-hang-ms', 'piano-policy-lid-sleep-ac',
+                          'piano-sensors-rotate', 'piano-sensors-accel-cover', 'piano-sensors-extra', 'piano-sensors-accel-batch',
+                          'piano-sleep-cancel', 'piano-sleep-rpmh', 'piano-gpu-sleep-ddr', 'piano-sleep-usb', 'piano-rsc-irq',
+                          'native-ufs-suspend', 'native-ufs-suspend-cancel', 'piano-gpu-suspend-cancel'])
+        for key in ('piano-sensors-rotate', 'piano-sensors-accel-cover', 'piano-sensors-extra', 'piano-sensors-accel-batch'):
+            self.assertNotIn(key, self.names)
+        self.assertNotIn('piano-audio-idle', self.names)
         self.assertNotIn('piano-cpufreq-hot', self.drop, 'the CPU override is removed by the profile')
         self.assertEqual(self.names.get('piano-cpufreq-walt'), ['1'])
         self.assertEqual(self.names.get('piano-cpufreq-sweep'), ['1'])
@@ -224,6 +234,10 @@ class M2SleepArgs(unittest.TestCase):
             values = [v for _, v in rows[name]]
             token = next(x for x in self.base if boot_args.name_of(x) == name)
             got = token.partition('=')[2]
+            if name == 'piano-bt-delay':
+                # The compiled default went from 60 to 0 on 2026-12-27: dropping the installed token is what applies it.
+                self.assertEqual((got, values), ('60', ['0']))
+                continue
             if got.isdigit() and all(v.isdigit() for v in values):
                 self.assertIn(int(got), [int(v) for v in values], f'{name}={got} not the governed value {values}')
             elif '-' not in values:
@@ -245,7 +259,7 @@ class M2SleepArgs(unittest.TestCase):
 
     def test_daily_defaults_survive(self):
         edits = {boot_args.name_of(x) for x in (*m2.STAGE2, *m2.CPU_OVERRIDES)}
-        excluded = self.drop | m2.RETIRED | set((*m2.CPU_DROPS, *m2.WIFI_DROPS)) | edits | {boot_args.PROP}
+        excluded = self.drop | m2.RETIRED | set((*m2.CPU_DROPS, *m2.DRIVER_DROPS)) | edits | {boot_args.PROP}
         for token in self.base:
             name = boot_args.name_of(token)
             if name in excluded:
@@ -276,7 +290,7 @@ class M2SleepArgs(unittest.TestCase):
         self.assertGreaterEqual(int(hv[0]), 1, f'piano-power-hv >= 1 (found {hv})')
         for name in ('piano-power-cp', 'piano-power-mipps'):
             nonzero = [v for v in self.names.get(name, []) if v not in ('', '0')]
-            self.assertEqual(nonzero, [], f'the daily gate forbids a {name} enable on the line')
+            self.assertEqual(nonzero, [], f'{name} has no reader: it must not be on the line')
 
     def test_debug_access(self):
         for need in ('piano-usb=2', 'piano-usb-net=1', 'piano-usb-shell=1', 'piano-usb-hid=1',
@@ -285,11 +299,12 @@ class M2SleepArgs(unittest.TestCase):
             self.assertEqual(self.names.get(k), [v], f'USB debug access needs {need}')
 
     def test_sleep_lid_pins(self):
-        for need in ('piano-sleep=1', 'piano-sleep-max=0', 'piano-sleep-poll=100', 'piano-sleep-cancel=1',
-                     'piano-sleep-wake=19', 'piano-policy-lid=1', 'piano-policy-lid-arm=1',
-                     'piano-policy-lid-sleep-ac=0', 'piano-keyboard-hall-active-low=1', 'piano-llcc-island=4'):
+        for need in ('piano-sleep=1', 'piano-sleep-max=0', 'piano-sleep-poll=100',
+                     'piano-sleep-wake=23', 'piano-policy-lid=1', 'piano-policy-lid-arm=1',
+                     'piano-keyboard-hall-active-low=1', 'piano-llcc-island=4'):
             k, _, v = need.partition('=')
             self.assertEqual(self.names.get(k), [v], f'sleep/lid pin {need}')
+        self.assertNotIn('piano-policy-lid-sleep-ac', self.names, 'a closed cover on the charger is macOS\'s own rule')
 
     def test_store_binding(self):
         for need in ('native-ufs-root=1', 'data-persist=2', 'data-store-lba=90734586',

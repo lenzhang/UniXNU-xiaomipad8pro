@@ -114,11 +114,11 @@ the live stream reset the SoC on Linux); the bank itself is reprogrammed in plac
    limit: the splash's 12800 and msm's 128-byte-aligned buffers meet it; anything else is copied). The window: found by (surface,
    memory) or the LRU slot that is neither shown nor pending (its old surface unmapped, TLB synced, then released); the memory
    `prepare()`d, its physical segments listed as 4 KiB pages (inside XNU's RAM, 4 KiB aligned), the PTEs written and cleaned, TLB
-   synced, the first/last/guard page checked through our own tables; the surface and its memory retained while mapped. The clean
-   (`piano-dpu-clean`, default 1): DC CVAC over the rows the DPU fetches through a read-only cacheable alias of the surface made once
-   per window (when XNU refuses the alias, flipped without, counted; 2: refused instead) — the CPU may have drawn the frame
-   (CompositorSW). The optional M2 path uses the DRAM aperture for a whole-backing first clean and skips later pixel cleans only
-   while the wired IOSurface still qualifies as WC. See [the M2 policy and RAM read list](dpu-m2-analysis.md).
+   synced, the first/last/guard page checked through our own tables; the surface and its memory retained while mapped. The clean:
+   the CPU may have drawn the frame (CompositorSW), so what it left in its caches has to reach memory. The kernel gives each VM object
+   a generation of its pages' cache attributes (k27 0174). A window reads the attributes of every page and cleans the whole backing
+   through the DRAM aperture once for each generation. While the generation stays, a write-combined backing needs one DSB per flip and
+   any other gets DC CVAC over the rows the DPU fetches. See [the clean policy](dpu-m2-analysis.md#one-walk-for-each-generation-k27-0174).
    The flip: for each pipe/rect of the survey's path, SRC = window + offset + (rect's splash offset / 12800) × row bytes
    + (offset % 12800) (VIG1 by SRC_XY or by its own address both work; multirect: SRC0 and SRC1, both YSTRIDE0 halves), YSTRIDE0 = the
    surface's row bytes, SRC_FORMAT with SRCC3_EN cleared when the path has per-pixel alpha (restored for the boot framebuffer); DSB,
@@ -399,16 +399,13 @@ All from the IOMobileFramebufferLegacy hooks (the 27.0.1 ABI generated at build 
 | `piano-dpu-irq=0` | 1 | CTL_FLUSH polled every ~1 ms instead of the vsync interrupt (SPI 83); with 0 nothing serves the vsync clients either |
 | `piano-dpu-latch-2stage=1` | 0 | For serving flips with no live vsync IRQ, sleep until 300 µs before the next predicted INTF1 VBLANK when the phase is fresh, then poll every 150 µs. A coarse wake that finds CTL already accepted discards the anchor. Read `piano-dpu-latch-2stage` on the PianoDpu service and coarse/fine/overshoot totals in the optional cadence log |
 | `PianoDpuVblank` (platform function, no boot arg of its own) | — | K11 #6: the vsync as NativeGopDisplay's tick (its `native-gop-display-vblank-irq` decides; docs/drivers/native-gop-display.md). The caller hands its provider-less `IOInterruptEventSource` and the TOP INTR vsync bits it wants (INTF1 27 the panel, INTF0 25 the DP head); while armed this driver keeps those bits on between its flips (a flip's enable-off does not take a client's bit), the SPI 83 handler triggers the source per edge, and the slices' frame waits (`DpuSlices.h` `waitFrameEdge`, `DpuModeSwitch.h` `waitPosition`, the `Io` `waitEdge`) sleep on the same wake instead of their 50/100 us spins. `kIOReturnOffline` when the vsync interrupt is not live (`piano-dpu-irq=0`, a storm, not serving): the caller keeps its timer. Two slots: the panel's and the DP head's instances can be armed at once |
-| `piano-dpu-clean=N` | 1 | a surface's fetched rows cleaned from the CPU caches before each flip: 0 never, 1 through a cacheable alias when XNU makes one, 2 refuse a surface without one |
-| `piano-dpu-clean-skip=1` | 0 | at flip step 4, use strict aperture cleans and the verified-WC backing epoch. This selects the pixel-clean policy independently of `piano-dpu-clean` and `piano-dpu-clean-threads`. Root can select the full-clean control with `machdep.piano_dpu_clean_skip=0` and restore the conditional policy with `=1`. |
 | `piano-dpu-flush=MASK` | 0 | the CTL_FLUSH bits of a flip instead of the pipes' own (0x3 for VIG0+VIG1); e.g. 0x20003 adds the CTL's bit 17 if the pipes' bits alone do not latch |
 | `piano-dpu-underrun=0` | 1 | an underrun neither stops the ladder nor reverts |
 | `piano-dpu-latch=MS` | 50 | the latch timeout (10..500): past it, a revert and flips off for the boot |
-| `piano-dpu-clean-threads=N` | 1 | the clean of a flip split over N threads (1..8; `DpuCadence.h` `cleanBand`: the same DC CVAC over the same lines, each band ending with its own DSB, one more DSB before the flush); a band whose thread does not start is cleaned by the flip's own thread. Ranges under 1 MiB stay on one thread. At `piano-dpu-flip=4` also `machdep.piano_dpu_clean_threads` (root writes 1..8 at run time, so one boot compares) |
 | `piano-dpu-yuv=1` | 0 | Fullscreen `420v` video on the base VIG pair (§ YUV base plane, increment 2). Read by NativeGopDisplay (IOMFB YUV keys, the video slot role, `machdep.piano_dpu_yuv` 0/1 at run time) and by PianoDpu (`PianoDpuVideoRequest`, the MM0 video vote). With 0 every published key, flip register write and vote is that of the image without it. PianoDpu reads only the boot-arg: the sysctl stops or re-enables the NativeGopDisplay side |
 | `piano-dpu-flip-ring=1` | 0 | at `piano-dpu-flip=4`: one record per latched new-surface flip (monotonic time, INTF1 frame and line counters before the flush and after the latch, latch wait) in a ring of 8,192, read through the read-only `machdep.piano_dpu_flip_ring`; `piano-frametime` reads it for the panel-side present cadence ([frame-time probe](../tools/frametime.md#panel-side-series-the-flip-ring)). Off: nothing allocated, no register read added to a flip |
 | `piano-dpu-pipeline=1` | 0 | NativeGopDisplay's side of the flip path: a queued swap waits for the GPU sequence read when it was queued; live off-control `machdep.piano_dpu_pipeline`. PianoDpu itself is unchanged (one flip per latch). See [native-gop-display.md](native-gop-display.md) §3 and [the swap pipeline](m120-throughput.md#swap-pipeline-2026-11-29). |
-| `piano-dpu-cadence=S` | 0 | two lines every S s of flips, each under the console's 256-byte line: `cadence N:` latched-flip interval percentiles and bands (<=9.5, 9.5-12.5, 12.5-18, 18-26, 26-35, >35 ms), new frames per second, the clean-thread count; `cadence N cpu:` the clean, the latch wait, the CPU part (map + clean) and the arrival (request after the previous latch: a late frame vs a slow flip) percentiles; the presented cadence of the 120 Hz contract (`native-gop-display-120`) |
+| `piano-dpu-cadence=S` | 0 | two lines every S s of flips, each under the console's 256-byte line: `cadence N:` latched-flip interval percentiles and bands (<=9.5, 9.5-12.5, 12.5-18, 18-26, 26-35, >35 ms), new frames per second; `cadence N cpu:` the clean, the latch wait, the CPU part (map + clean) and the arrival (request after the previous latch: a late frame vs a slow flip) percentiles; the presented cadence of the 120 Hz contract (`native-gop-display-120`) |
 | `piano-dpu-watch=S` | 10 | the fault/underrun check while a surface is on the panel (0 off; nothing wakes while the boot framebuffer is) |
 | `native-gop-display-flip=0\|1` | 1 with `piano-dpu=2 piano-dpu-flip=4`, else 0 (2026-11-12) | (NativeGopDisplay's) each swap's surface to PianoDpu's flip, the copy (damage copies, native-gop-display.md §5c) when refused. 0 keeps CPU composition. |
 | `native-gop-display-cursor-plane=0\|1` | 1 | DMA4 cursor on the qualified built-in flip route. Root can set `machdep.native-gop-display-cursor-plane` to 0 or 1 while running. |
@@ -643,14 +640,19 @@ NativeGopDisplay: flips through PianoDpu: a 'BGRA' swap is shown by the DPU itse
 PianoDpu: flip 1: 3200x2136 row 12800 -> window 0 iova 0x10000000 (mapped now), clean .... us, ctl0 flush 00000003 latched in .... us
           (1 vsync interrupts)                                                     (the first 8 flips, then:)
 PianoDpu: flips: N in the last 60 s (N in all: latch mean ... us max ... us; ... shown again; ... maps mean ... us; ... cleans mean ...
-          us, 0 without; ... back to the boot framebuffer); refused: format 0 planes 0 size 0 stride 0 align 0 memory 0 slots 0 clean 0
+          us; ... back to the boot framebuffer); refused: format 0 planes 0 size 0 stride 0 align 0 memory 0 slots 0 clean 0
           off 0; copies avoided N, CPU time saved ~... ms (copies at ... us mean minus ... ms of flip work); vsync interrupts N (live);
           state serving                                                            (at most once a minute, when anything happened)
 NativeGopDisplay: flip mode: N swaps flipped (no copy, no refresh copies), M copied (PianoDpu refused them or is not serving)
+PianoDpu: clean: shown N maps N evictions N passes N init N renewed N skip N failed 0
+PianoDpu: clean: fallback handoff N unknown-mode N mode N generation N attrs N backing 0 init-clean 0
+PianoDpu: clean: pixel-us N check-us N
 ```
-Record: the latch mean/max, the clean mean (the CPU cost of a flip: a 27 MB clean by VA), `without` (a cacheable alias refused:
-then the CPU's caches were not cleaned; a stale tile on the panel would say the frame needs it: `piano-dpu-clean=2`), the maps count
-(WindowServer's swap chain length). Failure lines: `NativeGopDisplay: flip refused (...)` (the first 8, with the reason), `revert:
+Record: the latch mean/max, the clean mean (the CPU cost of a clean of up to 27 MB by VA), the maps count (WindowServer's swap chain
+length). In the clean lines `init` counts the first walk of a window, `renewed` the walks after the kernel changed an attribute,
+`skip` the frames that needed one DSB, and `check-us` the time of the walks and of reading the generation. `fallback` counts the frames
+that were cleaned row by row, by reason: the producer still drawing, a cache mode that is unknown or not write-combined, no generation,
+a page that is not write-combined. Failure lines: `NativeGopDisplay: flip refused (...)` (the first 8, with the reason), `revert:
 ...` then `B1b off for the boot: ...` (the copy from then on), `flip: SMMU fault: fsr ... far ...` / `flip: underrun ...` / `watch:
 ...`, `vsync: 3 waits of 10 ms in a row with no interrupt ...: polled from now on`. On a qualified route, the periodic line's
 `plane_swaps` and `plane_moves` grow with the pointer visible and the copied and cursor-forced counts stay flat. See the step-5
@@ -861,8 +863,7 @@ and the SPI 83 handler, which stays attached: ArmCpu has no detach); step 4's fa
 9. Does an SSPP-only CTL_FLUSH latch on DPU 12 (sheng's DPU 9.2 did), or does it need the CTL's own bit 17? → B1b step 1
    (`piano-dpu-flush=0x20003` is the second try).
 10. Does TOP INTR_STATUS latch the vsync and underrun bits with their enables off (msm reads it that way)? → B1b setup line.
-11. Does XNU make a read-only cacheable alias of WindowServer's surfaces (the clean), and what does a 27 MB clean by VA cost? → step 4
-    summary (`cleans mean`, `without`).
+11. What does a 27 MB clean by VA cost? → step 4 summary (`cleans mean`).
 12. Does WindowServer keep up when a swap completes only at the latch (a real display's pace) instead of at once, and does it never
     draw into the surface on the panel (the family's in-use count, not NativeGopDisplay's `swap_wait` answer, guards that)? → step 4:
     frames per second in NativeGopDisplay's line, no tearing.

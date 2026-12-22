@@ -132,6 +132,7 @@ tooling/k27/test-piano-mthp64k.py                      # INPUT: extracts K-0169 
 tooling/k27/test-piano-timebase.py                      # INPUT: extracts clock routines from a local staged XNU tree
 tooling/k27/test-piano-rpmh-sleep.py                    # INPUT: takes a local read-only XNU tree argument
 tooling/k27/test-piano-sleep-next.py                    # INPUT: takes a local read-only XNU tree argument
+tooling/k27/test-piano-wimg-generation.py               # INPUT: takes a local read-only XNU tree argument
 tooling/k27/test-piano-sleep-sched.py                   # INPUT: takes a local read-only XNU tree argument
 tooling/k27/test-vm-core.py                             # INPUT: takes a local read-only XNU tree (--xnu)
 tooling/ir/test-build-irlib.py                          # INPUT: the mini build reads the local irext fixture backups the public repo does not carry

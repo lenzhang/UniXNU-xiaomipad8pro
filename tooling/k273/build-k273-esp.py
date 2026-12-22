@@ -462,8 +462,10 @@ def build(a, base_json, base, base_img, image):
                 a.drop_arg.append(name)
         # The compressor pool's pin leaves every entry (IMPL-WP8): k27 0137 sizes the pool from the memory the kernel
         # manages when no vm_compression_limit argument is present, so one line serves every capacity. A --arg
-        # vm_compression_limit=N still pins it (an edit replaces the dropped occurrence).
-        a.drop_arg = sorted(set(a.drop_arg) | {'vm_compression_limit'})
+        # vm_compression_limit=N still pins it (an edit replaces the dropped occurrence). The others leave with their
+        # readers: PianoDpu has one clean policy since k27 0174.
+        a.drop_arg = sorted(set(a.drop_arg) | {'vm_compression_limit', 'piano-dpu-clean', 'piano-dpu-clean-skip',
+                                               'piano-dpu-clean-threads'})
         edits = list(a.arg)
         # No GPU memory-cap argument is added: the kext reads none since the on-demand pool (IMPL-WP5, IMPL-WP8).
         requested_pool = common.pool_only_args(edits) or (common.pool_only_args(base_args) and
