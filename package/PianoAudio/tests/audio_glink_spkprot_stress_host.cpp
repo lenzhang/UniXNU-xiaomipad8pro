@@ -521,8 +521,14 @@ void fault_during_playback(uint32_t t)
         check_unmapped();
         CHECK(live.spk_reason == AudioGuardAmplifier && !live.unmuted && !sh.accepting);
         for (const auto &amp : w.amp) CHECK(!amp.released);
-        for (unsigned amp = 0; amp < 4; ++amp)
-            CHECK((live.amps->amp[amp].bus_errors > bus_errors_before[amp]) == bool(amp_fault_mask & (1u << amp)));
+        // The first absent amplifier's unacknowledged mute puts the group in reset: the ones after it need no transfer,
+        // so they may show no error. An amplifier that is there never shows one.
+        const unsigned first_absent = amp_fault_mask & (0u - amp_fault_mask);
+        for (unsigned amp = 0; amp < 4; ++amp) {
+            const bool failed = live.amps->amp[amp].bus_errors > bus_errors_before[amp];
+            if (first_absent >> amp & 1u) CHECK(failed);
+            if (!(amp_fault_mask >> amp & 1u)) CHECK(!failed);
+        }
         CHECK(live.amps->off_errors == (amp_fault_mask ? 1u : 0u));
         if (temperature_mask) CHECK((live.amp_bad & temperature_mask) == temperature_mask);
         CHECK(!count_cmd("OPEN 0x4005", live_from()) && !live.prot_fallbacks && !live.mip_fallbacks);
