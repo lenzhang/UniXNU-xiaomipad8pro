@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
 
+#include "MappedCopy.hpp"
 #include <libkern/OSCacheControl.h>
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
 #include <memory>
 #include <stdexcept>
 
@@ -48,13 +48,13 @@ struct HostImport {
     {
         auto* gpu = reinterpret_cast<std::byte*>(base + head);
         if (staging && !acquire)
-            std::memcpy(gpu, logical, bytes);
+            copy_mapped(gpu, logical, bytes);
         if (coherent)
             __asm__ volatile("dmb osh" ::: "memory");
         else
             sys_dcache_flush(gpu, bytes);
         if (staging && acquire)
-            std::memcpy(logical, gpu, bytes);
+            copy_mapped(logical, gpu, bytes);
     }
 
     // The GPU's bytes reach the caller's pages only in sync(true), after retirement: a kernel
