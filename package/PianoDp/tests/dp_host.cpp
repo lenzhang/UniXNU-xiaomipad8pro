@@ -14,6 +14,7 @@
 #include "DpPort.h"
 #include "DpFake.h"
 #include "DpSleepGate.h"
+#include "DpuDpScanout.h"
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -562,6 +563,9 @@ int main()
   testFake();
   testSleepGate();
   testSleepRule();
+  // This binary links no PianoDpu objects, matching PianoDp's kext boundary.
+  const pianodpu::dp::Connection connection{{}, kTest1080p60, {kDpHbr2Khz, 4}};
+  CHECK(!pianodpu::dp::timingRefusal(connection));
   std::printf("PianoDp host tests: %s\n", failures ? "FAILED" : "passed");
   return failures ? 1 : 0;
 }
