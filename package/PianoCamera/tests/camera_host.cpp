@@ -792,6 +792,46 @@ struct Board {
     pixArmed = pixRupPending = false;
     pixNextFrameAt = 0;
   }
+  // ------------------------------------------------------------------------------------------- the CSIDs' interrupt lines
+  // Edge triggered, as the device tree says: a status raised under its mask drives the line, and only its rise is an interrupt. The
+  // CLEAR words are staged; IRQ_CMD applies them. A line nobody cleared stays high and never interrupts again.
+  std::function<void(unsigned)> interrupt;   // the GIC: the line's handler
+  bool lineHigh[kCsidIrqCount] = {};
+  unsigned irqLose = 0, irqEdges[kCsidIrqCount] = {};   // (an injection: this many edges are not delivered)
+  bool irqDead = false;                                 // (an injection: none is)
+  void irqLevel(unsigned n)
+  {
+    const CsidIrqRegs &q = kCsidIrqs[n];
+    const bool high = v(q.pa + q.topStatus) & v(q.pa + q.topMask);
+    const bool rise = high && !lineHigh[n];
+    lineHigh[n] = high;
+    if (!rise) return;
+    ++irqEdges[n];
+    if (irqLose) --irqLose;
+    else if (!irqDead && interrupt) interrupt(n);
+  }
+  // Status bits set by the hardware. TOP's bit for a sub-block follows that block's mask; without `line` it stays out of TOP.
+  void irqRaise(unsigned n, uint32_t top, uint32_t buf, uint32_t path, bool line = true)
+  {
+    const CsidIrqRegs &q = kCsidIrqs[n];
+    r[q.pa + q.topStatus] |= top;
+    r[q.pa + q.bufStatus] |= buf;
+    r[q.pa + q.pathStatus] |= path;
+    if (line && (buf & v(q.pa + q.bufMask))) r[q.pa + q.topStatus] |= q.topBufDone;
+    if (line && q.sofIrq && (path & v(q.pa + pix::kCsidIppMask))) r[q.pa + q.topStatus] |= pix::kCsidTopIpp;
+    irqLevel(n);
+  }
+  void irqClear(unsigned n)
+  {
+    const CsidIrqRegs &q = kCsidIrqs[n];
+    r[q.pa + q.topStatus] &= ~v(q.pa + q.topClear);
+    r[q.pa + q.bufStatus] &= ~v(q.pa + q.bufClear);
+    r[q.pa + q.pathStatus] &= ~v(q.pa + q.pathClear);
+    irqLevel(n);
+  }
+  uint32_t errorBits = 0;       // (an injection: path error bits in the frame number errorAt, counted from 1)
+  unsigned errorAt = 0;
+
   // ------------------------------------------------------------------------------------------- the pixel path's blocks
   void pixCsidWrite(unsigned n, uint32_t off, uint32_t value)
   {
@@ -800,14 +840,10 @@ struct Board {
     switch (off) {
     case pix::kCsidRstCmd:
       events.push_back("pix csid reset");
-      if (!pixCsidResetStuck) r[c + pix::kCsidTopStatus] |= pix::kCsidTopRstDone;
+      if (!pixCsidResetStuck) irqRaise(n, pix::kCsidTopRstDone, 0, 0);
       pixArmed = pixRupPending = false;
       return;
-    case pix::kCsidTopClear: r[c + pix::kCsidTopStatus] &= ~value; return;
-    case pix::kCsidBufClear: r[c + pix::kCsidBufStatus] &= ~value; return;
-    case pix::kCsidRxClear: r[c + pix::kCsidRxStatus] &= ~value; return;
-    case pix::kCsidIppClear: r[c + pix::kCsidIppStatus] &= ~value; return;
-    case pix::kCsidIrqCmd: return;
+    case pix::kCsidIrqCmd: return irqClear(n);
     case pix::kCsidRupAupSet:
       if (!(value & 1u)) return;
       if (v(c + pix::kCsidAupCmd) & pix::kCsidRupAupIpp) {   // the write masters' addresses become the next frame's
@@ -906,12 +942,10 @@ struct Board {
   void pixProduce(unsigned n)
   {
     const pix::TfeFacts &t = pix::kTfe[n];
-    const uint64_t c = t.csid;
     const bool rear = n == 0;
-    r[c + pix::kCsidIppStatus] |= pix::kIppSof;
-    r[c + pix::kCsidTopStatus] |= pix::kCsidTopIpp;
+    uint32_t path = 0;
     if (pixRupPending) {
-      r[c + pix::kCsidIppStatus] |= pix::kIppRupDone;
+      path |= pix::kIppRupDone;
       pixRupPending = false;
       pixActiveGain[0] = v(t.tfe + pix::kWbGainG);
       pixActiveGain[1] = v(t.tfe + pix::kWbGainB);
@@ -923,6 +957,7 @@ struct Board {
     sceneEgSet[si] = 1;
     if (!pixArmed) {
       ++pixFramesDropped;
+      irqRaise(n, 0, 0, path | pix::kIppEof);
       return;
     }
     pixArmed = false;
@@ -949,26 +984,20 @@ struct Board {
       dmaFill(uint64_t(pixArmedY) << 8, uint64_t(stride) * height, pixLast[0], pixLast[0]);
     dmaFill(uint64_t(pixArmedC) << 8, uint64_t(stride) * (height / 2), pixLast[1], pixLast[2]);
     pixTargets.push_back(pixArmedY);
-    r[c + pix::kCsidIppStatus] |= pix::kIppEof;
-    if (!pixNoBufDone) {
-      r[c + pix::kCsidBufStatus] |= pix::kCsidBufIppFd;
-      r[c + pix::kCsidTopStatus] |= pix::kCsidTopBufDone;
-    }
     ++pixFramesWritten;
+    if (errorAt && pixFramesWritten == errorAt) path |= errorBits;
+    irqRaise(n, 0, 0, path | pix::kIppEof);
+    if (!pixNoBufDone) irqRaise(n, 0, pix::kCsidBufIppFd, 0);
   }
   void csidWrite(uint32_t off, uint32_t value)
   {
     const uint64_t c = kCsidLite0;
     switch (off) {
     case kCsidRstCmd:
-      if (!csidResetStuck) r[c + kCsidTopStatus] |= kCsidRstDone;
       aupFifo.clear();
+      if (!csidResetStuck) irqRaise(kCsidIrqLite, kCsidRstDone, 0, 0);
       return;
-    case kCsidTopClear: r[c + kCsidTopStatus] &= ~value; return;
-    case kCsidBufClear: r[c + kCsidBufStatus] &= ~value; return;
-    case kCsidRxClear: r[c + kCsidRxStatus] &= ~value; return;
-    case kCsidRdiClear: r[c + kCsidRdiStatus] &= ~value; return;
-    case kCsidIrqCmd: return;
+    case kCsidIrqCmd: return irqClear(kCsidIrqLite);
     case kCsidRdiCtrl:   // (an injection: a BUF_DONE left set when RDI0 starts, before any frame)
       if ((value & 1u) && bufDoneAtRdiStart) r[c + kCsidBufStatus] |= kCsidBufRdi0;
       r[c + off] = value;
@@ -1069,18 +1098,13 @@ struct Board {
   // 16 bytes with framePadded), written through the SMMU at the latched address; SOF/EOF, BUF_DONE, RUP_DONE.
   void produceFrame()
   {
-    const uint64_t c = kCsidLite0;
     const bool rear = phyOf() == 1;
     const unsigned width = rear ? kRearL3Width : kFrontL3Width, height = (rear ? kRearL3Height : kFrontL3Height) + extraLines;
-    r[c + kCsidRdiStatus] |= kRdiInputSof | kRdiCamifSof;
-    if (rupPending) {
-      r[c + kCsidRdiStatus] |= kRdiRupDone;
-      rupPending = false;
-    }
+    irqRaise(kCsidIrqLite, 0, 0, kRdiInputSof | kRdiCamifSof | (rupPending ? kRdiRupDone : 0));
+    rupPending = false;
     cachedPage = ~0ull;   // the SMMU may have changed since the last frame
     if (aupFifo.empty()) {
       ++framesDropped;
-      r[c + kCsidRdiStatus] |= 1u << 18;
       return;
     }
     const uint64_t base = uint64_t(aupFifo.front()) << 8;
@@ -1106,36 +1130,55 @@ struct Board {
         }
         for (unsigned k = 0; k < 5; ++k) dmaWrite(base + uint64_t(y) * stride + x / 4 * 5 + k, g[k]);
       }
-    r[c + kCsidRdiStatus] |= kRdiInputEof | kRdiCamifEof;
-    r[c + kCsidBufStatus] |= kCsidBufRdi0;
-    r[c + kCsidTopStatus] |= kCsidTopBufDone;
     ++framesWritten;
+    irqRaise(kCsidIrqLite, 0, kCsidBufRdi0, kRdiInputEof | kRdiCamifEof | (errorAt && framesWritten == errorAt ? errorBits : 0));
   }
+  static constexpr uint64_t kFrameUs = 33333, kReadoutUs = 24000;
+  // What happened since the last call, each thing at its own time (an interrupt's time stamp is that of its cause).
   void tick()
   {
+    if (ticking) return;   // (the handler's own accesses)
+    ticking = true;
+    const uint64_t end = now;
     const int pixStream = pixStreamReady(0) ? 0 : pixStreamReady(1) ? 1 : -1;
     if (pixStream < 0) {
       pixNextFrameAt = 0;
-    } else {
-      if (!pixNextFrameAt) pixNextFrameAt = now + 33333;
-      while (now >= pixNextFrameAt) {
-        pixProduce(unsigned(pixStream));
-        pixNextFrameAt += 33333;
-      }
+      pixStarted = false;
+    } else if (!pixNextFrameAt) {
+      pixNextFrameAt = now + kFrameUs;
+      pixStarted = false;
     }
     if (!streamReady()) {
       nextFrameAt = 0;
-      return;
+    } else {
+      if (staleBufDoneAtStart && !staleSeen) {   // a BUF_DONE at once, no frame behind it
+        staleSeen = true;
+        irqRaise(kCsidIrqLite, 0, kCsidBufRdi0, 0);
+      }
+      if (!nextFrameAt) nextFrameAt = now + kFrameUs;
     }
-    if (staleBufDoneAtStart && !staleSeen) {   // a BUF_DONE at once, no frame behind it
-      staleSeen = true;
-      r[kCsidLite0 + kCsidBufStatus] |= kCsidBufRdi0;
+    for (uint64_t at; (at = nextEvent()) && at <= end;) {
+      now = at;
+      if (pixNextFrameAt && !pixStarted && at == pixNextFrameAt - kReadoutUs) {
+        pixStarted = true;
+        irqRaise(unsigned(pixStream), 0, 0, pix::kIppSof);
+      } else if (at == pixNextFrameAt) {
+        pixProduce(unsigned(pixStream));
+        pixNextFrameAt += kFrameUs;
+        pixStarted = false;
+      } else {
+        produceFrame();
+        nextFrameAt += kFrameUs;
+      }
     }
-    if (!nextFrameAt) nextFrameAt = now + 33333;
-    while (now >= nextFrameAt) {
-      produceFrame();
-      nextFrameAt += 33333;
-    }
+    now = end;
+    ticking = false;
+  }
+  bool ticking = false, pixStarted = false;
+  uint64_t nextEvent() const   // 0: no sensor streams
+  {
+    const uint64_t p = pixNextFrameAt ? pixNextFrameAt - (pixStarted ? 0 : kReadoutUs) : 0;
+    return !p || (nextFrameAt && nextFrameAt < p) ? nextFrameAt : p;
   }
 
   // --------------------------------------------------------------------------------------------------------------- CCI
@@ -1355,7 +1398,68 @@ static bool same(const std::map<uint64_t, uint32_t> &a, const std::map<uint64_t,
 
 // ---------------------------------------------------------------------------------------------------------- the ops
 struct TestOps {
-  explicit TestOps(Board &board) : b(board) {}
+  explicit TestOps(Board &board) : b(board)
+  {
+    b.interrupt = [this](unsigned n) { deliver(n); };
+  }
+  // The interrupt: the production handler (CameraIrq.h) over the board's registers, and a work loop in the model's own time.
+  CsidIrq irq;
+  unsigned irqMasked = 7;       // the distributor's mask, one bit a line
+  bool irqWake = false, irqRefuse = false;
+  unsigned loopRuns = 0, sleeps = 0;
+  void deliver(unsigned n)
+  {
+    if (!(irqMasked & (1u << n))) fire(n);
+  }
+  void fire(unsigned n)   // the handler, whatever the distributor says (an interrupt already on its way)
+  {
+    const CsidIrqRegs &q = kCsidIrqs[n];
+    if (irq.handle(q, b.now, [&](uint32_t off) { return b.rd(q.pa + off); }, [&](uint32_t off, uint32_t v) { b.wr(q.pa + off, v); }))
+      irqWake = true;
+  }
+  bool irqOn(const CsidIrqRegs &q)
+  {
+    if (irqRefuse) return false;
+    CHECK(!irq.armed());
+    irq.arm(q);
+    irqMasked &= ~(1u << (&q - kCsidIrqs));
+    return true;
+  }
+  CsidIrqCounts irqOff()
+  {
+    irqMasked = 7;
+    irq.disarm([] {});
+    return irq.counts();
+  }
+  bool irqNext(CsidEvent &e) { return irq.next(e); }
+  // Sleep until the handler (or a cancel) wakes, or until then: the board's next event is stepped to, not polled for.
+  void irqWait(uint64_t until)
+  {
+    ++sleeps;
+    const bool cancelled = liveCancelled();
+    while (!irqWake && b.now < until && liveCancelled() == cancelled) {
+      uint64_t to = b.nextEvent() > b.now ? b.nextEvent() : b.now + 500;
+      if (cancelAtUs > b.now && cancelAtUs < to) to = cancelAtUs;
+      if (until < to) to = until;
+      udelay(unsigned(to - b.now));
+    }
+    irqWake = false;
+  }
+  uint64_t ticksUs(uint64_t ticks) { return ticks; }
+  uint64_t usTicks(uint64_t us) { return us; }
+  std::function<void()> loopHook;
+  template <class S>
+  void frames(S &stream)
+  {
+    for (;;) {
+      ++loopRuns;
+      if (loopHook) loopHook();
+      const uint64_t at = stream.onLoop();
+      if (!at) return;
+      CHECK(at > b.now);
+      irqWait(at);
+    }
+  }
   Board &b;
   std::vector<std::string> notes;
   std::vector<int> steps;
@@ -4602,83 +4706,48 @@ static void testPlan()
   CHECK(haveFirst && asFound(before, first, r.plan, r.b));
 }
 
-int main()
+// Every test, in order. camera_host runs them all; `camera_host --part I/N` every N-th from the I-th (0..N-1) and leaves the rest to
+// the other parts, `camera_host NAME...` those whose names contain one of the words (at least one test must match).
+int main(int argc, char **argv)
 {
-  if (std::getenv("PIANO_CAMERA_HOST_PIX_ONLY")) {   // the pixel path's stream tests alone (a quick loop while working on it)
-    testPixRingGeometry();
-    testPixDirectRing();
-    testPixRingCopyFallback();
-    testPixStream();
-    testPixAf();
-    testPixCaf();
-    testPixNotApplied();
-    testPixFallback();
-    testFaststart();
-    std::printf(failures ? "camera_host (pix only): %d check(s) FAILED\n" : "camera_host (pix only): all checks passed\n", failures);
-    return failures ? 1 : 0;
+  struct Test {
+    const char *name;
+    void (*run)();
+  };
+#define T(name) {#name, name}
+  static const Test tests[] = {
+  T(testInvalidWindow), T(testUnsafeDiagnosticStop), T(testRpmh), T(testModeLayouts), T(testStartUnwind), T(testSurvey),
+  T(testRearCci), T(testRearGpio), T(testRearMclk24), T(testFront), T(testFrontCamss), T(testFailures), T(testTabletC1),
+  T(testAllowlist), T(testCci), T(testCciAuxDeadline), T(testTables), T(testFrameStats), T(testL3Allowlist), T(testL3Rear),
+  T(testL3Variants), T(testL3Failures), T(testL3Stops), T(testSmmuRules), T(testSmmuOasGate), T(testL3Teardown),
+  T(testL3Diagnostics), T(testExposureLoop), T(testAeHighlightBoundary), T(testAeV2Highlights), T(testAeV2Damping),
+  T(testAeV2Bounds), T(testAeV2Stream), T(testLiveShutterGrid), T(testLiveHighlightMeter), T(testExposureSwitchReset),
+  T(testLiveExposureSteps), T(testFocusSweep), T(testLiveFocus), T(testFocusFailSoft), T(testFocusGuards), T(testIsp),
+  T(testLiveStream), T(testBoundedLiveStream), T(testCameraSmmuFaultModeReadback), T(testReservedLiveDma),
+  T(testLiveReleaseTimeout), T(testLiveDmaFence), T(testPixRingGeometry), T(testPixDirectRing), T(testPixRingCopyFallback),
+  T(testPixStream), T(testPixAf), T(testPixCaf), T(testPixNotApplied), T(testPixFallback), T(testFaststart), T(testPlan),
+  };
+#undef T
+  constexpr unsigned count = sizeof tests / sizeof tests[0];
+  unsigned part = 0, parts = 1, ran = 0;
+  const bool split = argc == 3 && !std::strcmp(argv[1], "--part");
+  if (split && (std::sscanf(argv[2], "%u/%u", &part, &parts) != 2 || !parts || part >= parts)) {
+    std::fprintf(stderr, "usage: camera_host [--part I/N | NAME...]\n");
+    return 2;
   }
-  testInvalidWindow();
-  testUnsafeDiagnosticStop();
-  testRpmh();
-  testModeLayouts();
-  testStartUnwind();
-  testSurvey();
-  testRearCci();
-  testRearGpio();
-  testRearMclk24();
-  testFront();
-  testFrontCamss();
-  testFailures();
-  testTabletC1();
-  testAllowlist();
-  testCci();
-  testCciAuxDeadline();
-  testTables();
-  testFrameStats();
-  testL3Allowlist();
-  testL3Rear();
-  testL3Variants();
-  testL3Failures();
-  testL3Stops();
-  testSmmuRules();
-  testSmmuOasGate();
-  testL3Teardown();
-  testL3Diagnostics();
-  testExposureLoop();
-  testAeHighlightBoundary();
-  testAeV2Highlights();
-  testAeV2Damping();
-  testAeV2Bounds();
-  testAeV2Stream();
-  testLiveShutterGrid();
-  testLiveHighlightMeter();
-  testExposureSwitchReset();
-  testLiveExposureSteps();
-  testFocusSweep();
-  testLiveFocus();
-  testFocusFailSoft();
-  testFocusGuards();
-  testIsp();
-  testLiveStream();
-  testBoundedLiveStream();
-  testCameraSmmuFaultModeReadback();
-  testReservedLiveDma();
-  testLiveReleaseTimeout();
-  testLiveDmaFence();
-  testPixRingGeometry();
-  testPixDirectRing();
-  testPixRingCopyFallback();
-  testPixStream();
-  testPixAf();
-  testPixCaf();
-  testPixNotApplied();
-  testPixFallback();
-  testFaststart();
-  testPlan();
-  if (failures) {
-    std::printf("camera_host: %d check(s) FAILED\n", failures);
+  for (unsigned i = 0; i < count; ++i) {
+    bool wanted = split ? i % parts == part : argc < 2;
+    for (int a = 1; !split && a < argc; ++a) wanted = wanted || std::strstr(tests[i].name, argv[a]);
+    if (!wanted) continue;
+    const int before = failures;
+    tests[i].run();
+    ++ran;
+    if (failures != before) std::printf("  %s: %d check(s) failed\n", tests[i].name, failures - before);
+  }
+  if (failures || !ran) {
+    std::printf("camera_host: %u of %u tests, %d check(s) FAILED\n", ran, count, failures);
     return 1;
   }
-  std::printf("camera_host: all checks passed\n");
+  std::printf("camera_host: %u of %u tests, all checks passed\n", ran, count);
   return 0;
 }

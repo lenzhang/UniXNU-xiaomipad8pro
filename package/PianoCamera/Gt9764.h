@@ -7,7 +7,7 @@ namespace pianocamera {
 
 class Gt9764 {
  public:
-  static constexpr unsigned kParkLimitUs = 750000;
+  static constexpr unsigned kParkLimitUs = 750000, kTransferPollUs = 200;   // (a transfer takes about 0.1 ms at 400 kHz)
 
   uint32_t state = kPianoCameraFocusOff;
   uint32_t position = kPianoCameraFocusUnknown;
@@ -61,6 +61,17 @@ class Gt9764 {
   // park from the last acknowledged code in steps of at most 16.
   void stop(bool park) { stopping_ = true; park_ = park; }
   bool stopped() const { return stopped_; }
+
+  // When service() has something to do without a new frame: a submitted transfer's report, the next step of the initialisation or a
+  // move. UINT64_MAX: only a frame, a request or a score moves it on.
+  uint64_t dueUs(uint64_t now) const
+  {
+    if (failed() || state == kPianoCameraFocusUnavailable || state == kPianoCameraFocusOff) return UINT64_MAX;
+    if (pending_) return now + kTransferPollUs;
+    if (state == kPianoCameraFocusInitializing) return nextUs_;
+    if (state != kPianoCameraFocusMoving && !scanning()) return UINT64_MAX;
+    return target_ != position ? now : nextUs_ > now ? nextUs_ : UINT64_MAX;
+  }
 
   template<class Bus>
   void service(Bus &bus, uint64_t now, unsigned frame)

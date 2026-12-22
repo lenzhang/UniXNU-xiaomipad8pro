@@ -399,6 +399,8 @@ class Slots {
     held_[slot] = true;
     return slot;
   }
+  // The armed slot will not be written (the write masters and the receiver are confirmed stopped): free again. Held slots stay held.
+  void disarm() { armed_ = kNone; }
   void release(unsigned slot)
   {
     if (slot < count_) held_[slot] = false;
