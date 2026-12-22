@@ -307,7 +307,7 @@ struct OSMetaClass {
 // The sysctl_oid the registration writes. Only the fields it touches, and only the
 // pieces the host needs of the handlers: registerService/sysctl never run in the tests.
 #include <cerrno>
-constexpr int CTLTYPE_INT=1,CTLFLAG_RW=(1<<30),CTLFLAG_LOCKED=0x20000000,CTLFLAG_OID2=(1<<26),OID_AUTO=-1;
+constexpr int CTLTYPE_INT=1,CTLFLAG_RD=int(1u<<31),CTLFLAG_RW=(1<<30),CTLFLAG_LOCKED=0x20000000,CTLFLAG_OID2=(1<<26),OID_AUTO=-1;
 constexpr uint32_t SYSCTL_OID_VERSION=1;
 struct sysctl_req { int newptr=0; };
 struct sysctl_oid {
