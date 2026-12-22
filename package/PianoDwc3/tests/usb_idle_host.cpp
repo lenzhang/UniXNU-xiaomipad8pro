@@ -2,6 +2,7 @@
 // Host test of UsbIdle.h: the USB thread's tier and period for every state of the link, and the wake-ups a second each gives.
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -I.. usb_idle_host.cpp -o /tmp/usb_idle_host && /tmp/usb_idle_host
 #include "UsbIdle.h"
+#include "../../common/UsbCompletionIrq.h"
 #include <cstdio>
 #include <initializer_list>
 
@@ -97,14 +98,23 @@ int main()
   CHECK(dwc3IrqAction(4, 0x80001000u) == IrqAction::stray);   // masked and still entered: the mask did not drop the line
   CHECK(dwc3IrqAction(0, 0x1000) == IrqAction::stray);        // nothing pending
   CHECK(dwc3IrqAction(0x10000, 0x1000) == IrqAction::stray);  // only bits 15:0 count
-  CoreIrqGate gate;
-  CHECK(!gate.enter() && !gate.inFlight());
-  gate.enable();
-  CHECK(gate.enter() && gate.inFlight() && !gate.enter());
-  gate.disable();  // release waits for the old handler and refuses another one
-  CHECK(gate.inFlight() && !gate.enter());
-  gate.leave();
-  CHECK(!gate.inFlight() && !gate.enter());
+  CHECK(completionIrqReadback(0xa003) && !completionIrqReadback(0xa001) && !completionIrqReadback(0xa007));
+  CompletionHandler device = [] {};
+  CompletionHandler host = [] {};
+  CompletionIrqRoute route;
+  CHECK(route.bind(device) && !route.select());
+  CHECK(route.arm(device, true) && route.select() == device);
+  CHECK(route.close(device) && !route.select() && !route.bind(host));
+  route.complete();
+  CHECK(route.bind(host) && !route.arm(device, true));   // late device rearm
+  CHECK(route.arm(host, true) && route.select() == host);
+  CHECK(route.close(host) && !route.select() && !route.bind(device));
+  route.complete();
+  CHECK(route.bind(device) && !route.arm(host, true));   // late Apple rearm
+  CHECK(route.arm(device, true) && route.trip(device));
+  CHECK(route.arm(device, true) && !route.select());    // storm remains masked
+  CHECK(!silentCompletionIrq(2, 3, true) && !silentCompletionIrq(2, 2, false));
+  CHECK(silentCompletionIrq(2, 2, true));   // watchdog with an event still pending
   if (failures) {
     std::printf("usb_idle_host: %d failure(s)\n", failures);
     return 1;

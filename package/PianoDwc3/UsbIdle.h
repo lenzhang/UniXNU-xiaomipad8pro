@@ -2,7 +2,7 @@
 // The USB thread's wait between passes (docs/power-irq.md). The loop used to sleep 1 ms after every pass without events, forever:
 // about 1000 wake-ups a second with no cable at all. Now the wait follows the link: 1 ms only while something moves (and 200 ms
 // after), 20 ms with a port open, 50 ms configured without an open port, 250 ms with no host (nothing
-// configured and no event for 3 s, or the link in suspend). With the core's interrupt (piano-usb-irq=1: SPI 133) and the producers'
+// configured and no event for 3 s, or the link in suspend). With the core's interrupt (SPI 133) and the producers'
 // kicks ending a wait early, the periods only bound the bookkeeping (EP0 watchdog, log fallback, DSTS report): 10/250/200/1000 ms.
 // The polled open tier still bounds host-to-device latency when the controller cannot wake the thread.
 // Portable (tests/usb_idle_host.cpp).
@@ -92,7 +92,7 @@ class UsbRecovery {
   bool detached_ = false;
 };
 
-// The core interrupt's primary handler (piano-usb-irq=1): events pending (GEVNTCOUNT) with the interrupt unmasked -> mask it
+// The core interrupt's primary handler: events pending (GEVNTCOUNT) with the interrupt unmasked -> mask it
 // (GEVNTSIZ bit 31: the level line drops) and wake the thread, which unmasks after it has taken the events; anything else is an
 // entry with nothing to deassert, for the storm guard.
 enum class IrqAction : uint8_t { mask, stray };
@@ -100,24 +100,5 @@ constexpr IrqAction dwc3IrqAction(uint32_t gevntcount, uint32_t gevntsiz)
 {
   return (gevntcount & 0xffffu) && !(gevntsiz & (1u << 31)) ? IrqAction::mask : IrqAction::stray;
 }
-
-// The SPI registration survives a role loan. Claim MMIO access before
-// reading the core, and close admission before the USB worker lends it.
-class CoreIrqGate {
-public:
-  void enable() { __atomic_store_n(&state, enabled, __ATOMIC_RELEASE); }
-  bool enter()
-  {
-    uint32_t expected = enabled;
-    return __atomic_compare_exchange_n(&state, &expected, enabled | active, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-  }
-  void leave() { __atomic_fetch_and(&state, ~active, __ATOMIC_RELEASE); }
-  void disable() { __atomic_fetch_and(&state, ~enabled, __ATOMIC_ACQ_REL); }
-  bool inFlight() const { return __atomic_load_n(&state, __ATOMIC_ACQUIRE) & active; }
-
-private:
-  static constexpr uint32_t enabled = 1, active = 2;
-  uint32_t state = 0;
-};
 
 }  // namespace pianousb
