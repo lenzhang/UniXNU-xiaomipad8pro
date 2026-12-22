@@ -169,6 +169,21 @@ class TestKextImports(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('0 unresolved cross-kext imports', result.stdout)
 
+    def test_gated_kext_gets_no_library_exception(self):
+        # P1-1: a kext whose build script runs the per-kext gate accepts only kernel symbols and
+        # --library-prefix matches, so its declared library must not excuse the call.
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.fixture_root = temporary
+        root = Path(temporary.name)
+        a = self.compile_fixture(root, 'fail_consumer.cpp')
+        b = self.compile_fixture(root, 'fail_provider.cpp')
+        result = self.check_manifest([{'name': 'FakeA', 'objects': [str(a)], 'libraries': ['FakeB'], 'gated': True},
+                                      {'name': 'FakeB', 'objects': [str(b)]}])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('FakeA: provider() (__Z8providerv)', result.stdout)
+        self.assertIn('defined in: FakeB (fail_provider.o)', result.stdout)
+
 
 if __name__ == '__main__':
     unittest.main()

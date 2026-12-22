@@ -16,8 +16,9 @@ arm64e objects by reusing its tooling/k27/build-native-*.sh object step (host te
 of one kext's objects is defined in ANOTHER of our kexts' objects and is not allowed as a library import (the kext is declared in
 the descriptor's libraries, or the symbol matches the kext's --library-prefix allow-list parsed from its build script, or the
 kernel defines it). Host suites link several kexts' sources together and cannot see a cross-kext call; the collection import
-check used to catch it only after the whole build. --manifest runs the same rule on prebuilt object lists (the regression
-fixture); the specification is a JSON list of {"name", "objects", "libraries", "allow_prefixes"}.
+check used to catch it only after the whole build. A kext whose build script runs the per-kext gate gets no
+declared-library exception. --manifest runs the same rule on prebuilt object lists (the regression fixture); the
+specification is a JSON list of {"name", "objects", "libraries", "allow_prefixes", "gated"}.
 """
 import argparse
 import hashlib
@@ -408,7 +409,8 @@ def load_manifest(path):
             resolved.append(str(item if item.is_absolute() else path.parent / item))
         prefixes = set(DEFAULT_LIBRARY_PREFIXES) | set(entry.get('allow_prefixes', ()))
         records.append({'name': name, 'objects': resolved,
-                        'libraries': set(entry.get('libraries', ())), 'prefixes': prefixes})
+                        'libraries': set(entry.get('libraries', ())), 'prefixes': prefixes,
+                        'gated': bool(entry.get('gated', False))})
     return records
 
 
@@ -428,7 +430,7 @@ def analyze(records, kernel_syms):
             if not owners:
                 continue
             if (symbol in kernel_syms or any(symbol.startswith(prefix) for prefix in record['prefixes'])
-                    or any(owner in record['libraries'] for owner in owners)):
+                    or (not record.get('gated') and any(owner in record['libraries'] for owner in owners))):
                 allowed += 1
             else:
                 failures.append((name, symbol, sorted(importing), owners))
@@ -487,7 +489,10 @@ def collection_main(args):
             raise SystemExit(f'check-kext-imports: {kext}: no objects.json at {listing}')
         records.append({'name': kext, 'objects': json.loads(listing.read_text()),
                         'libraries': declared_libraries(repo, kext, all_names),
-                        'prefixes': library_prefixes(scripts[kext])})
+                        'prefixes': library_prefixes(scripts[kext]),
+                        # A kext whose build script runs the per-kext gate accepts only kernel symbols and
+                        # --library-prefix matches: a declared library does not count there (P1-1).
+                        'gated': 'check-kext-imports.py' in scripts[kext].read_text()})
     if kernel_path is None and os.environ.get('K27_KERNEL'):
         candidate = Path(os.environ['K27_KERNEL'])
         if candidate.is_file() and candidate.stat().st_size >= 32:
