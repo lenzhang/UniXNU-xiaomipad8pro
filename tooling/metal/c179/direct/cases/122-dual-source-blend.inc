@@ -97,6 +97,28 @@ static void dm122(id<MTLDevice> device, char** argv)
         printf("dm-122: %u samples, %zu draws, the second colour is on for the Source1 pipeline only\n", samples, draws.size());
     }
 
+    // Chrome's and Electron's own Skia Graphite pipeline: one BGRA8 target, 4 samples, depth and stencil.
+    auto graphite = library(device, [[@(argv[2]) stringByDeletingLastPathComponent]
+        stringByAppendingPathComponent:@"GraphiteDualSource.metallib"].UTF8String);
+    for (NSString* version in @[@"chrome", @"electron"]) {
+        auto* d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = [graphite newFunctionWithName:[version stringByAppendingString:@"_vs::dawn_entry_point"]];
+        d.fragmentFunction = [graphite newFunctionWithName:[version stringByAppendingString:@"_fs::dawn_entry_point"]];
+        d.rasterSampleCount = 4;
+        d.depthAttachmentPixelFormat = d.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+        auto* color = d.colorAttachments[0];
+        color.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        color.blendingEnabled = YES;
+        color.destinationRGBBlendFactor = MTLBlendFactorOneMinusSource1Color;
+        color.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSource1Alpha;
+        NSError* error = nil;
+        MTLRenderPipelineReflection* reflection = nil;
+        auto state = [device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionBindingInfo
+                                                       reflection:&reflection error:&error];
+        require(state && reflection, error.localizedDescription.UTF8String ?: "dm122 Graphite's pipeline");
+        printf("dm-122: %s's Graphite pipeline is made\n", version.UTF8String);
+    }
+
     const auto refused = [&](NSString* fragment, unsigned targets, const char* words) {
         NSError* error = nil;
         auto state = make(fragment, 1, targets, true, &error);
