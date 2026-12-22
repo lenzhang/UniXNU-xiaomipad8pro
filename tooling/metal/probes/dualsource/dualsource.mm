@@ -460,6 +460,7 @@ int main(int argc, char** argv)
                 for (const auto& blend : {blends[1], coverage}) {
                     picture(mode, formats[0], 1, blend, @"half_fs", own);
                     picture(mode, formats[0], 1, blend, @"constant_fs", constant);
+                    picture(mode, formats[0], 1, blend, @"other_fs", own); // its [[color(1)]] goes nowhere
                 }
                 two_attachments(mode, over, false);
                 two_attachments(mode, over, true);
