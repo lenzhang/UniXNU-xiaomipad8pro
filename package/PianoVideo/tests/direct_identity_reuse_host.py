@@ -23,6 +23,7 @@ unit.write_text('''
 #include <cstdio>   // snprintf: VideoDirect.h -> VideoArena.h -> VideoSmmu.h's plan() line; declare before it
 #include "VideoDecodeControls.h"
 #include "VideoDirect.h"
+#include "vt/PianoVideoNative.h"
 #include "VideoStreamState.h"
 #include "RamModel.h"
 #include <cassert>
@@ -57,7 +58,8 @@ struct IOMemoryMap {
   uintptr_t getVirtualAddress() { return va; }
   void release() { assert(gMapsLive); --gMapsLive; ++gMapReleases; delete this; }
 };
-struct IOMemoryDescriptor {
+class IOMemoryDescriptor {
+public:
   std::vector<uint64_t> pages;
   uint64_t length=0;
   uint64_t segmentSpan=4096;

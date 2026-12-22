@@ -60,9 +60,7 @@ void loadBootSetting() {
 struct NativeDispatcherStub {
   template <class T> bool attach(unsigned, T &) { return true; }
 } gNativeDispatcher;
-unsigned prepare(unsigned width,unsigned height,[[maybe_unused]] bool webKit) {
-  struct { struct { uint32_t width,height; } s; } config{{width,height}};
-  [[maybe_unused]] const auto *format=&config;
+unsigned prepare() {
   // The owner the extracted prepare latch names: the dispatcher attach (video-multi b/2) needs a tx, the slot and the
   // registry it deletes back out of; the attach always succeeds here, so the refusal path never runs.
   struct { uint32_t directMode; int tx; } session{}, *owner=&session;
@@ -73,9 +71,8 @@ unsigned prepare(unsigned width,unsigned height,[[maybe_unused]] bool webKit) {
     + publish_choice + '''
   return owner->directMode;
 }
-void expectPrepared(unsigned width,unsigned height,bool webKit,unsigned mode,const char *source) {
-  // The parent builds this same probe and fails here for absent + wide.
-  assert(prepare(width,height,webKit)==mode);
+void expectPrepared(unsigned mode,const char *source) {
+  assert(prepare()==mode);
 #ifdef HAS_DIRECT_CHOICE
   DirectChoice last;
   __atomic_load(&gLastDirectChoice,&last,__ATOMIC_ACQUIRE);
@@ -91,13 +88,8 @@ int main() {
   loadBootSetting();
   const auto defaultSetting=piano_video_direct_mode;
   sysctl_req read{};
-  assert(!directHandler(nullptr,nullptr,0,&read)&&read.output==0);
-  expectPrepared(3840,2160,false,2,"default");
-  expectPrepared(4096,1080,false,2,"default");
-  expectPrepared(1920,1080,false,0,"default");
-  expectPrepared(3840,2160,true,0,"default");
-  expectPrepared(1920,1080,true,0,"default");
-  expectPrepared(3840,2160,false,2,"default");
+  assert(!directHandler(nullptr,nullptr,0,&read)&&read.output==2);
+  expectPrepared(2,"default");
 
   int value=0;
   sysctl_req write{&value};
@@ -113,8 +105,7 @@ int main() {
   for(value=0;value<=2;++value){
     assert(!directHandler(nullptr,nullptr,0,&write));
     assert(!directHandler(nullptr,nullptr,0,&read)&&read.output==value);
-    expectPrepared(3840,2160,false,value,"explicit");
-    expectPrepared(1920,1080,true,value,"explicit");
+    expectPrepared(value,"explicit");
   }
   assert(directHandler(nullptr,nullptr,0,&write)==EINVAL&&piano_video_direct_mode==2);
   value=-1;
@@ -122,9 +113,9 @@ int main() {
   hasBootArg=true;
   for(bootMode=0;bootMode<=3;++bootMode){
     loadBootSetting();
-    expectPrepared(3840,2160,false,bootMode>2?2:bootMode,"explicit");
+    expectPrepared(bootMode>2?2:bootMode,"explicit");
   }
-  std::puts("direct mode PASS: absent vs explicit, dimensions, WebKit, boot clamp, root sysctl and next-prepare latch");
+  std::puts("direct mode PASS: absent vs explicit, default capability mode, boot clamp, root sysctl and next-prepare latch");
 }
 ''')
 binary = build / 'direct_mode_host'

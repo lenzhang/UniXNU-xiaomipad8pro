@@ -8,6 +8,7 @@
 // The native layer's slot count for the VT host: stream::kMaxNativeSessions, the firmware's max_session_count. The VT
 // host's holder set and each client's live decoder array are sized to it (video-multi c/4).
 #include "../VideoStreamState.h"
+#include "../VideoDirectMode.h"
 class IOMemoryDescriptor;
 namespace pianovideo { namespace codec { struct Config; } namespace enc { struct Settings; struct DirectInput; } namespace native {
 // A placement or aggregate budget refusal before starting any firmware session.
@@ -53,7 +54,7 @@ unsigned piano_video_native_slot_phase(unsigned slot);
 int piano_video_native_open(uint32_t *session);
 // Metadata-only control path, before a successful VT StartSession reply. Opens
 // HFI and starts input, with no AU or output. Close also handles zero input.
-int piano_video_native_prepare(uint32_t session, const pianovideo::codec::Config *format, bool webKit);
+int piano_video_native_prepare(uint32_t session, const pianovideo::codec::Config *format);
 // Worker-only. First submit requires an IDR and completes PSC/output setup;
 // subsequent submissions return 1 for input back-pressure, without mutation.
 int piano_video_native_submit(uint32_t session, const uint8_t *bytes, uint32_t size, uint64_t token,
@@ -63,15 +64,16 @@ int piano_video_native_submit(uint32_t session, const uint8_t *bytes, uint32_t s
 int piano_video_native_poll(uint32_t session, pianovideo::native::Frame *frame);
 int piano_video_native_frame_release(uint32_t session, pianovideo::native::Frame *frame);
 // Direct output (piano-video-direct, VideoDirect.h). The mode is latched per session at prepare.
-// direct_plan: 0 when a destination with this layout can take the picture in place (*offset = plane 0, *bytes = the whole
-// 4 KiB frames under the RAW slot), 1 when it must be copied. Sizes are the surface's allocation and its two planes.
+// direct_plan: None when the destination can take the picture in place (*offset = plane 0, *bytes = the whole
+// 4 KiB frames under the RAW slot), otherwise the reason to copy. Sizes are the allocation and its two planes.
 // output_arm: worker-only, once after each successful submit. memory (its first byte = plane 0, length = *bytes) is
 // retained, wired and installed under a RAW slot; nullptr or a refused memory arms the arena slot. 0 = the picture will be
 // written in place (Frame::direct), 1 = arena slot (copy or no output), negative = session error.
-bool piano_video_native_direct(uint32_t session);
-int piano_video_native_direct_plan(uint32_t session, uint64_t size, const uint64_t offset[2], const uint64_t stride[2],
-                                   uint64_t *planeOffset, uint64_t *bytes);
-int piano_video_native_output_arm(uint32_t session, uint64_t token, IOMemoryDescriptor *memory, uint32_t surfaceID);
+bool piano_video_native_direct(uint32_t session, pianovideo::CopyReason *reason = nullptr);
+pianovideo::CopyReason piano_video_native_direct_plan(uint32_t session, uint64_t size, const uint64_t offset[2],
+                                                     const uint64_t stride[2], uint64_t *planeOffset, uint64_t *bytes);
+int piano_video_native_output_arm(uint32_t session, uint64_t token, IOMemoryDescriptor *memory, uint32_t surfaceID,
+                                  pianovideo::CopyReason *reason = nullptr);
 void piano_video_native_cancel(uint32_t session);
 int piano_video_native_drain(uint32_t session);
 // 1=ACK+LAST and inputs returned, 0=pending, negative=error. Explicit no-output

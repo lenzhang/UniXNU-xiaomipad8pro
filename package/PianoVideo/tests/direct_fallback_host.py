@@ -24,6 +24,7 @@ unit.write_text('''
 #include <cstdio>   // snprintf: VideoDirect.h -> VideoArena.h -> VideoSmmu.h's plan() line; declare before it
 #include "VideoDecodeControls.h"
 #include "VideoDirect.h"
+#include "vt/PianoVideoNative.h"
 #include "VideoStreamState.h"
 #include "RamModel.h"
 #include <cassert>
@@ -47,7 +48,8 @@ struct IOMemoryMap {
   uintptr_t getVirtualAddress() { return 0; }
   void release() { delete this; }
 };
-struct IOMemoryDescriptor {
+class IOMemoryDescriptor {
+public:
   uint64_t page, length;
   unsigned refs=1, wires=0;
   uint64_t getLength() { return length; }

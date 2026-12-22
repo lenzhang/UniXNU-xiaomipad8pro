@@ -1423,6 +1423,7 @@ struct NativeOwner {
   bool prepared = false, attempted = false;
   // Direct output mode chosen at prepare.
   uint32_t directMode = 0;
+  CopyReason copyOnlyReason = CopyReason::ExplicitCopy;
   session::DirectSlots slots;
   DirectTarget targets[session::DirectSlots::Max];
   // An unconfirmed retarget may leave both the old and new PAs reachable.
@@ -2165,7 +2166,7 @@ extern "C" int piano_video_native_open(uint32_t *sessionId)
   return rc;
 }
 
-extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *format, bool webKit)
+extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *format)
 {
   // All work here depends on the validated format, not an access unit. VT's
   // synchronous StartSession must finish it before item/window eligibility.
@@ -2189,7 +2190,7 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
   // routes by session id from now on, and this owner's own packets reach its state machine whichever worker read them.
   if(!gNativeDispatcher.attach(unsigned(slot),owner->tx)){delete owner;gNative.owner[slot]=nullptr;return kErrNoMemory;}
   const auto setting=__atomic_load_n(&piano_video_direct_mode,__ATOMIC_ACQUIRE);
-  auto choice=chooseDirectMode(setting,format->s.width,format->s.height,webKit);
+  auto choice=chooseDirectMode(setting);
   owner->directMode=choice.mode;
   int rc=0;
   const uint32_t codedWidth=format->isVp9()||format->isAv1()?(format->s.codedWidth+31)&~31u:format->isHevc()?(format->s.codedWidth+31)&~31u:format->s.codedWidth;
@@ -2210,7 +2211,10 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
       owner->directPageCap = (mem.layout.rawBytes() + 4095) / 4096;
       owner->directPages = static_cast<uint64_t *>(IOMallocData(owner->directPageCap * sizeof(uint64_t)));
     }
-    if (!owner->directPages) owner->directMode = 0;
+    if (!owner->directPages) {
+      owner->directMode = 0;
+      owner->copyOnlyReason = CopyReason::PageList;
+    }
   }
   mem.arena.copyOut = !owner->directMode;
   mem.arena.scatterRaw = true;
@@ -2588,22 +2592,23 @@ extern "C" void piano_video_direct_report(char *text, unsigned long size)
            (unsigned long long)__atomic_load_n(&piano_video_direct_missing_destination,__ATOMIC_RELAXED));
 }
 
-extern "C" bool piano_video_native_direct(uint32_t sid)
+extern "C" bool piano_video_native_direct(uint32_t sid, CopyReason *reason)
 {
   NativeOp op;
   NativeOwner *owner=gNative.ownerOf(sid);
-  return owner && owner->directMode != 0;
+  const bool direct = owner && owner->directMode;
+  if (reason) *reason = !owner ? CopyReason::Geometry : direct ? CopyReason::None : owner->copyOnlyReason;
+  return direct;
 }
 
-extern "C" int piano_video_native_direct_plan(uint32_t sid, uint64_t size, const uint64_t offset[2], const uint64_t stride[2],
-                                              uint64_t *planeOffset, uint64_t *bytes)
+extern "C" CopyReason piano_video_native_direct_plan(uint32_t sid, uint64_t size, const uint64_t offset[2], const uint64_t stride[2],
+                                                     uint64_t *planeOffset, uint64_t *bytes)
 {
-  if (!offset || !stride || !planeOffset || !bytes) return -22;
+  if (!offset || !stride || !planeOffset || !bytes) return CopyReason::Geometry;
   NativeOp op;   // reads the session's adopted geometry and crop under the lock the pump writes them with
   NativeOwner *owner=gNative.ownerOf(sid);
-  if (!owner) return -22;
+  if (!owner || !owner->directMode || owner->uncertainMemory) return CopyReason::Geometry;
   NativeOwner &o = *owner;
-  if (!o.directMode || o.uncertainMemory) return 1;
   const auto &l = o.mem.layout;
   const uint32_t want = l.picStride();
   const uint32_t lines = l.picScanlines();
@@ -2612,8 +2617,9 @@ extern "C" int piano_video_native_direct_plan(uint32_t sid, uint64_t size, const
   for (unsigned i = 0; i < 2; ++i) { surface.offset[i] = offset[i]; surface.stride[i] = stride[i]; }
   const session::DirectPlan plan = session::directPlan(surface, want, lines, l.rawBytes());
   // A picture cropped at its left or top starts inside the RAW buffer: only the copy can move it to the surface's origin.
-  const char *refused = o.tx.psc.crop[0] ? "crop-origin" : plan.refused;
-  if (refused) {
+  const CopyReason reason = o.tx.psc.crop[0] ? CopyReason::CropOrigin : plan.reason;
+  if (reason != CopyReason::None) {
+    const char *refused = copyReasonName(reason);
     auto &d = gDirectStats;
     if (!d.refusedLayout++ || d.lastRefusal != refused)
       note("direct output refused (%s): surface size %llu p0 off %llu bpr %llu p1 off %llu bpr %llu; the VPU writes stride %u "
@@ -2622,14 +2628,15 @@ extern "C" int piano_video_native_direct_plan(uint32_t sid, uint64_t size, const
            o.tx.psc.crop[0]);
     d.lastRefusal = refused; d.lastSize = size; d.wantStride = want; d.wantScanlines = lines;
     for (unsigned i = 0; i < 2; ++i) { d.lastOffset[i] = offset[i]; d.lastStride[i] = stride[i]; }
-    return 1;
+    return reason;
   }
   o.plannedStride = want; o.plannedScanlines = lines;
   *planeOffset = plan.offset; *bytes = uint64_t(plan.pages) * 4096;
-  return 0;
+  return CopyReason::None;
 }
 
-extern "C" int piano_video_native_output_arm(uint32_t sid, uint64_t token, IOMemoryDescriptor *memory, uint32_t surfaceID)
+extern "C" int piano_video_native_output_arm(uint32_t sid, uint64_t token, IOMemoryDescriptor *memory, uint32_t surfaceID,
+                                             CopyReason *reason)
 {
   NativeOp op;   // the RAW re-queue, the table leaves and the bank's TLB: one core operation
   NativeOwner *owner=gNative.ownerOf(sid);
@@ -2644,21 +2651,26 @@ extern "C" int piano_video_native_output_arm(uint32_t sid, uint64_t token, IOMem
   const uint64_t picture = uint64_t(stride) * lines + uint64_t(stride) * (lines / 2);
   int slot = int(session::kDirectArenaSlot);
   bool direct = false;
+  CopyReason memoryReason = CopyReason::None;
   const uint64_t startUs = nowUs();
   do {
-    if (o.uncertainMemory) break;
+    if (o.uncertainMemory) { memoryReason = CopyReason::Retarget; break; }
     if (!memory) { ++gDirectStats.noDestination; break; }
     const uint64_t bytes = memory->getLength();
     // The plan was made against the layout of that moment; the first picture's PSC may have adopted another one.
     if (stride != o.plannedStride || lines != o.plannedScanlines || (bytes & 4095) || bytes < picture || bytes > l.rawBytes() ||
-        bytes / 4096 > o.directPageCap || slots > session::DirectSlots::Max) { ++gDirectStats.refusedMemory; break; }
+        bytes / 4096 > o.directPageCap || slots > session::DirectSlots::Max) {
+      ++gDirectStats.refusedMemory; memoryReason = CopyReason::ChangedGeometry; break;
+    }
     bool busy[session::DirectSlots::Max] = {};
     for (unsigned i = 0; i < slots; ++i) {
       const session::Buffer *b = l.find(session::Raw, i);
       busy[i] = !b || b->queued || b->pendingRelease || b->readonly || o.tx.ledger.rawHeld[i] || o.loans[i];
     }
     memory->retain();
-    if (memory->prepare() != kIOReturnSuccess) { memory->release(); ++gDirectStats.refusedMemory; break; }
+    if (memory->prepare() != kIOReturnSuccess) {
+      memory->release(); ++gDirectStats.refusedMemory; memoryReason = CopyReason::Wire; break;
+    }
     const unsigned pages = unsigned(bytes / 4096);
     bool ok = pages != 0;
     for (unsigned i = 0; ok && i < pages; ) {
@@ -2670,13 +2682,13 @@ extern "C" int piano_video_native_output_arm(uint32_t sid, uint64_t token, IOMem
       for (unsigned j = 0; j < run; ++j) o.directPages[i + j] = pa + uint64_t(j) * 4096;
       i += run;
     }
-    if (!ok) { memory->complete(); memory->release(); ++gDirectStats.refusedMemory; break; }
+    if (!ok) { memory->complete(); memory->release(); ++gDirectStats.refusedMemory; memoryReason = CopyReason::Wire; break; }
     uint64_t sample[4];
     const unsigned at[4] = {0, pages / 3, 2 * (pages / 3), pages - 1};
     for (unsigned i = 0; i < 4; ++i) sample[i] = o.directPages[at[i]];
     const uint64_t key = directKey(o.directPages, pages, bytes);
     const int chosen = o.slots.choose(key, slots, busy);
-    if (chosen < 0) { memory->complete(); memory->release(); ++gDirectStats.refusedMemory; break; }
+    if (chosen < 0) { memory->complete(); memory->release(); ++gDirectStats.refusedMemory; memoryReason = CopyReason::BusySlots; break; }
     DirectTarget &t = o.targets[chosen];
     session::Buffer *b = l.find(session::Raw, unsigned(chosen));
     auto &table = directTable(o);
@@ -2710,6 +2722,7 @@ extern "C" int piano_video_native_output_arm(uint32_t sid, uint64_t token, IOMem
         if (map) map->release();
         memory->complete(); memory->release();
         ++gDirectStats.refusedMemory;
+        memoryReason = CopyReason::Mapping;
         break;
       }
       const bool retargeted = session::retargetRaw(table, l, *b, o.mem.arena.arenaPages, o.directPages, pages, &first, &leaves);
@@ -2717,6 +2730,7 @@ extern "C" int piano_video_native_output_arm(uint32_t sid, uint64_t token, IOMem
         // Validation failed before touching the table. The old mapping is still valid.
         map->release(); memory->complete(); memory->release();
         ++gDirectStats.retargetFallbacks;
+        memoryReason = CopyReason::Retarget;
         break;
       }
       if (!t.memory) ++gDirectStats.mappedSlots;
@@ -2740,8 +2754,8 @@ extern "C" int piano_video_native_output_arm(uint32_t sid, uint64_t token, IOMem
       const uint64_t us = nowUs() - startUs;
       if (us > gDirectStats.installMaxUs) gDirectStats.installMaxUs = us;
       if (frameLogging())
-        note("direct output: slot %d now IOSurface %u, %u frames from %#llx (IOVA %08x), install %llu us", chosen, surfaceID, pages,
-           (unsigned long long)sample[0], b->iova(), (unsigned long long)us);
+        note("direct output: slot %d now IOSurface %u, %u pages, install %llu us", chosen, surfaceID, pages,
+             (unsigned long long)us);
     }
     if (fresh || o.directMode == 1) {
       // No CPU line of the destination may be dirty (a zero-filled new surface, a consumer's own writes) or stale when the
@@ -2758,6 +2772,7 @@ extern "C" int piano_video_native_output_arm(uint32_t sid, uint64_t token, IOMem
   const int rc = o.tx.armOutput(unsigned(slot), direct);
   if (rc) return rc < 0 ? rc : o.tx.fail(kErrHfi);
   o.armed = slot; o.armedDirect = direct;
+  if (reason && memoryReason != CopyReason::None) *reason = memoryReason;
   if (frameLogging() && (o.tx.qualificationTrace() || !direct))
     note("direct output: token %llu armed slot %d %s", (unsigned long long)token, slot, direct ? "in place" : "arena (copy or no output)");
   return direct ? 0 : 1;

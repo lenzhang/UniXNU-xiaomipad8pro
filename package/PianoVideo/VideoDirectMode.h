@@ -8,7 +8,7 @@ namespace pianovideo {
 constexpr uint32_t kDirectAuto = 3;
 constexpr uint32_t directSettingValue(uint32_t setting)
 {
-  return setting == kDirectAuto ? 0 : setting;
+  return setting == kDirectAuto ? 2 : setting;
 }
 
 struct alignas(4) DirectChoice {
@@ -21,10 +21,28 @@ struct alignas(4) DirectChoice {
   }
 };
 
-constexpr DirectChoice chooseDirectMode(uint32_t setting, uint32_t width, uint32_t height, bool webKit)
+// Default to offering the Iris layout. Each destination still needs its own
+// geometry, write lease and mapping checked before it can be armed.
+constexpr DirectChoice chooseDirectMode(uint32_t setting)
 {
-  if (setting != kDirectAuto) return {uint16_t(setting), DirectChoice::Source::Explicit};
-  const bool wide = width > 1920 || height > 1080;
-  return {uint16_t(wide && !webKit ? 2 : 0), DirectChoice::Source::Default};
+  return {uint16_t(directSettingValue(setting)),
+          setting == kDirectAuto ? DirectChoice::Source::Default : DirectChoice::Source::Explicit};
+}
+
+enum class CopyReason : uint8_t {
+  None, ExplicitCopy, PageList, Geometry, Stride, PlaneAlignment, UvOffset, Short,
+  PartialPage, CropOrigin, NoWriteLease, UnverifiedTask, WriteLock, Descriptor,
+  ChangedGeometry, Wire, BusySlots, Mapping, Retarget, Count
+};
+
+inline const char *copyReasonName(CopyReason reason)
+{
+  constexpr const char *names[] = {
+    "none", "explicit-copy", "page-list", "geometry", "stride", "plane-0-not-on-4KiB", "uv-offset", "short",
+    "partial-last-frame", "crop-origin", "no-write-lease", "unverified-task", "write-lock", "descriptor",
+    "changed-geometry", "wire", "busy-slots", "mapping", "retarget"
+  };
+  static_assert(sizeof names / sizeof *names == unsigned(CopyReason::Count));
+  return names[unsigned(reason)];
 }
 }

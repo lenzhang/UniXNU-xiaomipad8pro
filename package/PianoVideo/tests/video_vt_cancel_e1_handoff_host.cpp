@@ -254,7 +254,7 @@ unsigned long long piano_video_native_hfi_stale(){return 0;}
 unsigned piano_video_native_slot_count(){return pianovideo::stream::kMaxNativeSessions;}
 unsigned piano_video_native_slot_phase(unsigned){return 0;}
 int piano_video_native_open(uint32_t *sid) { return resident->acquire(sid); }
-int piano_video_native_prepare(uint32_t sid, const codec::Config *cfg,bool) {
+int piano_video_native_prepare(uint32_t sid, const codec::Config *cfg) {
   resident->prepareDecode(sid, *cfg);
   return 0;
 }
@@ -290,9 +290,9 @@ int piano_video_native_frame_release(uint32_t sid, native::Frame *frame) {
   *frame = {};
   return 0;
 }
-bool piano_video_native_direct(uint32_t){return false;}
-int piano_video_native_direct_plan(uint32_t,uint64_t,const uint64_t *,const uint64_t *,uint64_t *,uint64_t *){std::abort();}
-int piano_video_native_output_arm(uint32_t,uint64_t,IOMemoryDescriptor *,uint32_t){std::abort();}
+bool piano_video_native_direct(uint32_t,pianovideo::CopyReason *){return false;}
+pianovideo::CopyReason piano_video_native_direct_plan(uint32_t,uint64_t,const uint64_t *,const uint64_t *,uint64_t *,uint64_t *){std::abort();}
+int piano_video_native_output_arm(uint32_t,uint64_t,IOMemoryDescriptor *,uint32_t,pianovideo::CopyReason *){std::abort();}
 void piano_video_native_cancel(uint32_t sid) {
   std::lock_guard lock(resident->mutex);
   assert(resident->owner.owns(sid));

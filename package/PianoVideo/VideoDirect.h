@@ -15,6 +15,7 @@
 #include <stdint.h>
 #include "VideoArena.h"
 #include "VideoDirectAttributes.h"
+#include "VideoDirectMode.h"
 
 namespace pianovideo
 {
@@ -31,24 +32,25 @@ struct DirectPlan {
   uint64_t offset = 0;                    // of plane 0 in the surface: a 4 KiB multiple
   uint32_t pages = 0;                     // 4 KiB frames of the surface under the slot, from plane 0
   const char *refused = nullptr;
+  CopyReason reason = CopyReason::None;
 };
 // stride/scanlines/rawBytes are the session's adopted VPU geometry (VideoGeometry.h): UV at stride x scanlines, the picture
 // stride x scanlines x 3/2 bytes long, rawBytes its 4 KiB round-up.
 inline DirectPlan directPlan(const DirectSurface &s, uint32_t stride, uint32_t scanlines, uint32_t rawBytes)
 {
   DirectPlan p;
+  const auto refuse = [](CopyReason reason) { return DirectPlan{0, 0, copyReasonName(reason), reason}; };
   const uint64_t uv = uint64_t(stride) * scanlines, picture = uv + uint64_t(stride) * (scanlines / 2);
   if (!stride || !scanlines || (scanlines & 31) || !rawBytes || (rawBytes & 4095) || picture > rawBytes || rawBytes - picture >= 4096) {
-    p.refused = "geometry";
-    return p;
+    return refuse(CopyReason::Geometry);
   }
-  if (s.stride[0] != stride || s.stride[1] != stride) { p.refused = "stride"; return p; }
-  if (s.offset[0] & 4095) { p.refused = "plane-0-not-on-4KiB"; return p; }
-  if (s.offset[1] < s.offset[0] || s.offset[1] - s.offset[0] != uv) { p.refused = "uv-offset"; return p; }
-  if (s.size < s.offset[0] || s.size - s.offset[0] < picture) { p.refused = "short"; return p; }
+  if (s.stride[0] != stride || s.stride[1] != stride) return refuse(CopyReason::Stride);
+  if (s.offset[0] & 4095) return refuse(CopyReason::PlaneAlignment);
+  if (s.offset[1] < s.offset[0] || s.offset[1] - s.offset[0] != uv) return refuse(CopyReason::UvOffset);
+  if (s.size < s.offset[0] || s.size - s.offset[0] < picture) return refuse(CopyReason::Short);
   // Whole frames only: a partial last frame would put the picture's tail on an arena page.
   const uint64_t whole = (s.size - s.offset[0]) / 4096, need = (picture + 4095) / 4096;
-  if (whole < need) { p.refused = "partial-last-frame"; return p; }
+  if (whole < need) return refuse(CopyReason::PartialPage);
   p.offset = s.offset[0];
   p.pages = uint32_t(whole < rawBytes / 4096 ? whole : rawBytes / 4096);
   return p;
