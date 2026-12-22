@@ -152,8 +152,9 @@ static void pipelineCase(const char *scenario){
       if(webkit){
         // A real per-sample envelope refusal occurs while four published
         // pictures plus one held admission are still owed to this GPU client.
-        std::vector<uint8_t> oversized(contract::auCapBytes()+1);
-        assert(h.submitLargeFrame(s->uuid,h.token(8),8,oversized)==kBadState&&s->admissionDecline);
+        const auto format=vtfixture::sampleFormatBody(hevc.hvcc,false,false,cc("hvc1"),8194,240);
+        const auto request=vtfixture::frameRequest(hevcAU,1,1,0,72,&format,3,false,s->uuid);
+        assert(h.ingress(request.data(),uint32_t(request.size()))==kBadState&&s->admissionDecline);
       }
       if(is("throughput")){
         // Fixed-cost model driven by the observed worker dependencies:

@@ -11,9 +11,9 @@ inline void appendAtom(std::vector<uint8_t> &out,uint32_t kind,const void *p,uin
 // tableMask: bit0 appends ssiz, bit1 appends stia (3 is the QuickTime/AVFoundation shape,
 // 0 is FFmpeg/mpv's: 0 size and 0 timing entries, IINA.md). duplicate repeats each emitted
 // sample-table atom; the byte-exact checks must still refuse a duplicate.
-inline std::vector<uint8_t> frameRequest(const std::vector<uint8_t> &sample,uint32_t flags=1,unsigned count=1,unsigned sizeDelta=0,unsigned timingBytes=72,const std::vector<uint8_t> *format=nullptr,unsigned tableMask=3,bool duplicate=false) {
+inline std::vector<uint8_t> frameRequest(const std::vector<uint8_t> &sample,uint32_t flags=1,unsigned count=1,unsigned sizeDelta=0,unsigned timingBytes=72,const std::vector<uint8_t> *format=nullptr,unsigned tableMask=3,bool duplicate=false,const uint8_t *target=nullptr) {
   using namespace vtwire;
-  uint8_t uuid[16]={},head[256]={};Writer w(head,sizeof head);w.header(cc("dfrm"),FlagRequest,uuid,23);w.s64(cc(",frm"),124);w.u32(cc(",dfl"),flags);
+  uint8_t uuid[16]={},head[256]={};Writer w(head,sizeof head);w.header(cc("dfrm"),FlagRequest,target?target:uuid,23);w.s64(cc(",frm"),124);w.u32(cc(",dfl"),flags);
   std::vector<uint8_t> body;uint32_t bytes=uint32_t(sample.size())+sizeDelta;uint8_t timing[80]={};
   uint32_t scale=90000,valid=1;memcpy(timing+24+8,&scale,4);memcpy(timing+24+12,&valid,4);
   const int64_t pts=-45000,dts=-90000,epoch=7;

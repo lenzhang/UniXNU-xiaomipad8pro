@@ -2488,18 +2488,12 @@ BorrowTally borrowedSourceInput(bool compat) {
         paddedRecord = &record;
         ++refused;
         root->detach(coreVideo);
-        {
-          // Out of the registry, the object is still in the table: read through it (a packed allocation at its
-          // descriptor's start: the other place an allocation has).
-          kernel.publish(SurfaceID, input);
-          assert(frame(0) == byObject);
-          kernel.withdraw();
-          assert(kernel.released);
-          ++throughObjects;
-        } else {
-          assert(frame(vtencode::Parameter) == byNothing);
-          ++refused;
-        }
+        // The object is still in the table after the client leaves the registry.
+        kernel.publish(SurfaceID, input);
+        assert(frame(0) == byObject);
+        kernel.withdraw();
+        assert(kernel.released);
+        ++throughObjects;
 
         // Our own client keeping its lease: the copy was made and the frame is still refused; the checkout leaves
         // circulation with the obligation on it, the next frame opens a fresh client, and the transport, never a
