@@ -8,6 +8,8 @@ changed collection or a drifted vtable (docs/drivers/usb-host.md §5.4, path A2)
                                                               carry declarations to a pinned collection with the same ABI
     xhci-abi.py check-object [--abi DATA.json] OBJECT.o         the compiled subclass's vtable: 427 slots, every PAC diversity the
                                                                 collection's, only the three intended slots ours
+    xhci-abi.py route-ir0 KC.bin --out OUT.bin                  route the reviewed AppleUSBXHCI transfer sites to interrupter 0
+    xhci-abi.py route-ir0 KC.bin --dry-run                      discover candidate sites and show their instruction context
     xhci-abi.py self-test                                       the gates refuse a changed collection, a changed diversity, an
                                                                 extra slot, a stolen slot and a missing one
     xhci-abi.py show     [--abi DATA.json]                      the three overridden slots and the data file's provenance
@@ -22,14 +24,15 @@ inherited *targets*, not PAC diversities, not the slot count and not the instanc
 A2 ABI. An override whose fabricated declaration hashes to another discriminator links and then traps on its first virtual call.
 A new macOS seed would silently move the slots, so the collection's SHA-256 is pinned here too.
 
-No Apple code or Apple bytes are read into any output: `check-kc` reads the collection's vtable fixups and the instance size that
-its OSMetaClass constructor passes, and compares them with the data file; nothing of the collection is copied out.
+The routed collection and discovery listings are local build outputs.
 """
 import argparse
+from bisect import bisect_right
 import hashlib
 import json
 import struct
 import sys
+import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -266,6 +269,154 @@ def derive_abi(reference, kc, expected_sha256, output):
                          'checked': f'Inherited declarations verified against {len(slots)} target slots and the instance size.'}
     check_layout(abi, kc, output)
     Path(output).write_text(json.dumps(abi, indent=2) + '\n')
+
+
+# Interrupter routing adapted from yzddmr6/onepluspad-2pro-macos
+# 18f9ec31bdb76686bdfc6f60359461b05c82440a, BSD-2-Clause-Patent.
+# Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+# SM8750 wires interrupter 0 to SPI 133. The target is TRB dword 2 bits 31:22.
+IR_FILESET = 'com.apple.driver.usb.AppleUSBXHCI'
+IR_ADD_TD = '__ZN19AppleUSBXHCIRequest5addTDEP14AppleUSBXHCITDjjj'
+IR_REQUEST_VTABLE = '__ZTV19AppleUSBXHCIRequest'
+IR_CLASSES = ('AppleUSBXHCIRequest', 'AppleUSBXHCIIsochronousRequest', 'AppleUSBXHCISparseRequest')
+IR_PREPARE = tuple(f'__ZN{len(cls)}{cls}7prepareEv' for cls in IR_CLASSES)
+
+
+def ir_field(word):
+    if word & 0xdfe00000 == 0x52a00000:  # MOVZ / MOVK Wd, #imm16, LSL #16
+        return {0x40: 1, 0x80: 2}.get((word >> 5) & 0xffff)
+    if word & 0xffc0fc00 == 0x32000000:  # ORR Wd, Wn, #one bit (N=0, imms=0)
+        return {10: 1, 9: 2}.get((word >> 16) & 0x3f)
+    return None
+
+
+def ir0_word(word):
+    if word & 0xff000000 == 0x32000000:  # ORR Wd, Wn, #imm -> MOV Wd, Wn
+        return 0x2a0003e0 | ((word >> 5) & 31) << 16 | (word & 31)
+    return word & ~(0xffff << 5)  # MOVZ / MOVK: clear imm16
+
+
+def ir_candidates(words, slot_load, discriminator):
+    """Yield (word index, kind, original word) from one prepare method."""
+    for i, word in enumerate(words):
+        if ir_field(word):
+            yield i, 'trb', word
+        if word != discriminator or words[i + 1:i + 2] != (0xd73f0910,):  # BLRAA x8, x16
+            continue
+        # The slot load, address calculation and target load identify this call.
+        before = words[max(0, i - 10):i]
+        load = (slot_load, 0x8b110210, 0xf9400208)
+        if not any(before[j:j + 3] == load for j in range(len(before) - 2)):
+            continue
+        args = [j for j, insn in enumerate(before) if insn & 0xffe0001f == 0x52800003]  # MOVZ W3
+        if len(args) != 1 or before[args[0]] not in (0x52800003, 0x52800023, 0x52800043):
+            raise Refused(f'addTD call at +{4 * i:#x} has no unique literal interrupter argument in W3')
+        arg = before[args[0]]
+        if arg != 0x52800003:
+            yield i - len(before) + args[0], 'addTD', arg
+
+
+def ir_sites(collection, entry, base, text, functions):
+    symbols = {name: va for name, kind, _section, _desc, va in collection.symbols(entry)
+               if kind & 0x0e == 0x0e}
+    if IR_REQUEST_VTABLE not in symbols or IR_ADD_TD not in symbols:
+        raise Refused('AppleUSBXHCI request vtable or addTD symbol is missing')
+    point = symbols[IR_REQUEST_VTABLE] + 8 * VTABLE_PREFIX_WORDS
+    # Use the next symbol to bound the vtable lookup.
+    end = min((va for va in symbols.values() if va > point), default=point)
+    matches = [(site, diversity) for site, _raw, target, auth, diversity, _ad, _key in collection.chained_sites()
+               if point <= site < end and (site - point) % 8 == 0 and target == symbols[IR_ADD_TD] and auth]
+    if len(matches) != 1:
+        raise Refused('AppleUSBXHCI request vtable has no unique authenticated addTD entry')
+    site, diversity = matches[0]
+    starts = sorted({va for va in symbols.values() if base <= va < base + len(text)} | {base + len(text)})
+    for name in functions:
+        va = symbols.get(name, 0)
+        if not base <= va < base + len(text):
+            raise Refused(f'AppleUSBXHCI has no executable symbol {name}')
+        end = starts[bisect_right(starts, va)]
+        words = struct.unpack_from(f'<{(end - va) // 4}I', text, va - base)
+        try:
+            for index, kind, old in sorted(ir_candidates(words, 0xd2800011 | ((site - point) << 5),
+                                                        0xf2e00010 | (diversity << 5))):
+                yield name, 4 * index, va - base + 4 * index, kind, old
+        except Refused as error:
+            raise Refused(f'{name}: {error}') from error
+
+
+def ir_rewrites(text, candidates, reviewed=None):
+    """Verify the discovered instructions against the disassembly review before editing any word."""
+    result = bytearray(text)
+    for name, offset, at, kind, old in candidates:
+        new = ir0_word(old)
+        if reviewed is not None:
+            expected = reviewed.pop((name, offset), None)
+            if expected != (kind, old, new):
+                raise Refused(f'{name}+{offset:#x}: found {kind} {old:08x} -> {new:08x}, expected {expected}; '
+                              'review route-ir0 --dry-run')
+        if struct.unpack_from('<I', text, at)[0] != old:
+            raise Refused(f'{name}+{offset:#x}: instruction changed before rewrite')
+        struct.pack_into('<I', result, at, new)
+    if reviewed:
+        name, offset = next(iter(reviewed))
+        raise Refused(f'{name}+{offset:#x}: reviewed instruction pattern missing; review route-ir0 --dry-run')
+    return result
+
+
+def route_ir0(abi, source, output=None):
+    data = Path(source).read_bytes()
+    collection = Kernelcache(data)
+    if IR_FILESET not in collection.entries:
+        raise Refused(f'{source}: no {IR_FILESET} in the collection')
+    entry = collection.macho(IR_FILESET)
+    segment = next((seg for seg in entry['segments'] if seg['name'] == '__TEXT_EXEC'), None)
+    if not segment or segment['size'] != segment['filesize'] or segment['size'] % 4:
+        raise Refused('AppleUSBXHCI has no word-aligned, file-backed __TEXT_EXEC')
+    base, size = segment['va'], segment['size']
+    start = collection.file_offset(base, size)
+    text = data[start:start + size]
+    routing = abi.get('interrupter_routing', {})
+    expected = routing.get('text_sha256')
+    old_hash = hashlib.sha256(text).hexdigest()
+    if output is not None and not routing:
+        raise Refused('ABI data has no reviewed interrupter routing; use route-ir0 --dry-run to discover sites')
+    sites = routing.get('sites', {})
+    if old_hash == expected:
+        print(f'AppleUSBXHCI __TEXT_EXEC already routed, SHA-256 {old_hash}')
+        if output is not None:
+            write_routed_collection(output, data, start, text)
+        return 0
+    candidates = list(ir_sites(collection, entry, base, text, sites or IR_PREPARE))
+    reviewed = {(name, int(offset, 16)): (kind, int(old, 16), int(new, 16))
+                for name, rows in sites.items() for offset, kind, old, new, _role in rows}
+    roles = {(name, int(offset, 16)): role
+             for name, rows in sites.items() for offset, _kind, _old, _new, role in rows}
+    routed = ir_rewrites(text, candidates, reviewed if output is not None else None)
+    new_hash = hashlib.sha256(routed).hexdigest()
+    if output is not None and new_hash != expected:
+        raise Refused(f'AppleUSBXHCI routed __TEXT_EXEC SHA-256 {new_hash}, expected {expected}; review the donor text')
+    for name, offset, at, kind, old in candidates:
+        print(f'  {base + at:#x} {name}+{offset:#x} {kind}: {old:08x} -> {ir0_word(old):08x}'
+              f'  {roles.get((name, offset), "unreviewed")}')
+        if output is None:
+            first, end = max(0, at - 32), min(len(text), at + 36)
+            words = struct.iter_unpack('<I', text[first:end])
+            print(f'    {base + first:#x}: ' + ' '.join(f'{word:08x}' for (word,) in words))
+    print(f'AppleUSBXHCI __TEXT_EXEC SHA-256 {old_hash} -> {new_hash}')
+    if output is not None:
+        write_routed_collection(output, data, start, routed)
+    return len(candidates)
+
+
+def write_routed_collection(output, data, start, text):
+    with tempfile.TemporaryDirectory(dir=output.parent) as directory:
+        staged = Path(directory) / output.name
+        with staged.open('wb') as stream:
+            image = memoryview(data)
+            stream.write(image[:start])
+            stream.write(text)
+            stream.write(image[start + len(text):])
+        staged.replace(output)
 
 
 # --------------------------------------------------------------------------- gate 2: the compiled subclass's own vtable (pre-link)
@@ -620,7 +771,6 @@ def self_test(abi):
         except Refused:
             pass
     # the collection gate: a file whose SHA-256 is not the pinned one must be refused before anything else is read
-    import tempfile
     with tempfile.NamedTemporaryFile(suffix='.bin') as tmp:
         tmp.write(b'not the pinned collection')
         tmp.flush()
@@ -632,17 +782,51 @@ def self_test(abi):
     if problems:
         raise Refused('xHCI ABI gate self-test FAILED: ' + '; '.join(problems))
     return (f'xHCI ABI gate self-test: a correct {slots}-slot subclass accepted, {len(cases)} drifted vtables and a changed '
-            f'collection refused')
+            f'collection refused; {ir_self_test()}')
+
+
+def ir_self_test():
+    # Five TRB forms, five look-alikes, and an addTD call with the slot resolved to 0x300.
+    fields = (0x72a00808, 0x52a00809, 0x52a0100b, 0x320a0108, 0x32090129)
+    zeroed = (0x72a00008, 0x52a00009, 0x52a0000b, 0x2a0803e8, 0x2a0903e9)
+    lookalikes = (0x52a00a94, 0xd2a00808, 0x12a00808, 0x320a0508, 0x52800808)
+    slot_load, discriminator = 0xd2806011, 0xf2fd3b90
+    call = (slot_load, 0x8b110210, 0xf9400208, 0x52800043, 0x52800004, discriminator, 0xd73f0910)
+    words = fields + lookalikes + call
+    synth = struct.pack(f'<{len(words)}I', *words)
+    expected_words = zeroed + lookalikes + call[:3] + (0x52800003,) + call[4:]
+
+    def candidates(instructions):
+        return [('prepare', 4 * i, 4 * i, kind, word)
+                for i, kind, word in ir_candidates(instructions, slot_load, discriminator)]
+
+    review = {('prepare', 4 * i): ('trb', old, new) for i, (old, new) in enumerate(zip(fields, zeroed))}
+    review['prepare', 4 * (len(fields) + len(lookalikes) + 3)] = ('addTD', 0x52800043, 0x52800003)
+    routed = ir_rewrites(synth, candidates(words), review.copy())
+    if struct.unpack(f'<{len(words)}I', routed) != expected_words:
+        raise Refused('IR0 self-test: incorrect rewrite or modified look-alike')
+    if candidates(expected_words) or ir_rewrites(routed, candidates(expected_words)) != routed:
+        raise Refused('IR0 self-test: repeat rewrite changed the result')
+    mismatches = ((0x72a00809,) + words[1:], (lookalikes[0],) + words[1:])
+    for wrong in mismatches:
+        try:
+            ir_rewrites(synth, candidates(wrong), review.copy())
+        except Refused:
+            continue
+        raise Refused('IR0 self-test: accepted a changed or missing instruction')
+    return '6 rewrites, 5 look-alikes preserved, 2 site mismatches refused, repeat rewrite stable'
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('command', choices=('header', 'thunks', 'check-kc', 'derive', 'check-object', 'check-imports', 'self-test', 'show'))
+    parser.add_argument('command', choices=('header', 'thunks', 'check-kc', 'derive', 'check-object', 'check-imports',
+                                            'route-ir0', 'self-test', 'show'))
     parser.add_argument('path', nargs='?')
     parser.add_argument('--objects', type=Path, nargs='*', default=(), help='check-imports: the kext\'s objects')
     parser.add_argument('--descriptor', type=Path, help='check-imports: tooling/k27/kext/PianoXhciHost.json (its libraries)')
     parser.add_argument('--abi', type=Path, default=DEFAULT_ABI)
     parser.add_argument('--out', type=Path)
+    parser.add_argument('--dry-run', action='store_true', help='route-ir0: list instruction candidates without writing')
     parser.add_argument('--sha256', help='derive: verified SHA-256 of the target collection')
     parser.add_argument('--thunks', type=Path, help='check-object: the assembled xhci-thunks.o that binds the inherited slots')
     args = parser.parse_args()
@@ -678,6 +862,13 @@ def main():
                 sys.exit('check-imports needs KC.bin --objects OBJ... --descriptor KEXT.json')
             libraries = [lib for lib in json.loads(args.descriptor.read_text())['libraries'] if not lib.startswith('com.apple.kpi.')]
             print(f'xHCI ABI: {Path(args.path).name}: {check_imports(abi, args.path, args.objects, libraries)}')
+        elif args.command == 'route-ir0':
+            if not args.path or args.dry_run == bool(args.out):
+                parser.error('route-ir0 needs KC.bin and either --dry-run or --out OUT.bin')
+            if args.out and args.out.resolve() in (Path(args.path).resolve(), args.abi.resolve()):
+                parser.error('route-ir0 needs an output distinct from the input collection and ABI data')
+            count = route_ir0(abi, args.path, args.out)
+            print(f'xHCI ABI: {count} interrupter routing sites {"discovered" if args.dry_run else "rewritten"}')
         elif args.command == 'self-test':
             print(self_test(abi))
         else:

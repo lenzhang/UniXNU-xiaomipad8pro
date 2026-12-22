@@ -12,6 +12,32 @@
   "checked": "every slot target, PAC diversity and the instance size re-derived from the kernel collection above (tooling/k27/xhci-abi.py check-kc, which reads the collection's chained fixups): 427/427 slots equal, instance size 0xf88; the offline analysis is private/host-checks/20261114-xhci/REPORT.md",
   "date": "2026-11-14"
  },
+ "interrupter_routing": {
+  "text_sha256": "770a69e50806242f3f162cf66c255ab794fce6f9fd4457a59b01bc9c5119751d",
+  "sites": {
+   "__ZN19AppleUSBXHCIRequest7prepareEv": [
+    ["0xf5c", "trb", "72a00808", "72a00008", "Setup Stage, dword 2 with length 8"],
+    ["0x14f4", "trb", "320a0108", "2a0803e8", "Data fragment, dword 2 with TD size"],
+    ["0x14fc", "trb", "52a00809", "52a00009", "Alternate input to the same dword 2 store"],
+    ["0x1738", "addTD", "52800023", "52800003", "Request rollover, Link TRB target argument"],
+    ["0x17c4", "trb", "52a00808", "52a00008", "Zero-length Normal TRB, dword 2"],
+    ["0x1878", "addTD", "52800023", "52800003", "Control status segment, Link TRB target argument"],
+    ["0x18e0", "trb", "52a00808", "52a00008", "Status Stage, dword 2"],
+    ["0x199c", "trb", "52a0080a", "52a0000a", "Terminal Link TRB, dword 2"]
+   ],
+   "__ZN30AppleUSBXHCIIsochronousRequest7prepareEv": [
+    ["0xfbc", "addTD", "52800043", "52800003", "Isochronous segment, Link TRB target argument"],
+    ["0x1208", "trb", "52a0100b", "52a0000b", "Zero-length isochronous path, dword 2"],
+    ["0x1418", "addTD", "52800043", "52800003", "Isochronous continuation, Link TRB target argument"],
+    ["0x16b4", "trb", "32090129", "2a0903e9", "Isochronous data fragment, dword 2 with length and TD size"],
+    ["0x2408", "trb", "52a01009", "52a00009", "Terminal Link TRB, dword 2"]
+   ],
+   "__ZN25AppleUSBXHCISparseRequest7prepareEv": [
+    ["0x188", "addTD", "52800023", "52800003", "Sparse request, Link TRB target argument"],
+    ["0x204", "trb", "52a0080b", "52a0000b", "No-Op Transfer TRB, dword 2"]
+   ]
+  }
+ },
  "collection_slide": "0x1f000000000",
  "vtable": "0xfffffe0008a0dc70",
  "instance_size": "0xf88",

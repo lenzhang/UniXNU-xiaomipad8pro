@@ -119,6 +119,7 @@ Every directory with an `UPSTREAM` provenance file:
 | `third_party/irext/` | MIT | github.com/irext/core `471f9688a6639dab16b74c7be26e02a3dbd359b2` (verbatim copy, `LICENSE.txt` included) |
 | `tooling/bootimg/darwinboot/` | BSD-2-Clause-Patent | UniXNU/DarwinBoot `8544957e04bdc43e2aac9243764ac16979f15c42` (`packed_ramdisk.py` verbatim) |
 | `tooling/k27/` | GPL-2.0-or-later | Droid-VM/macOS-DroidVM `11ac316b789d81fc9f734e15645456f536c05141` (`build-native-kext.py`, `NativeKextGlue.cpp`); the kext build recipes and policy headers are our own |
+| `tooling/k27/xhci-abi.py` (interrupter routing) and its collection hook | BSD-2-Clause-Patent upstream portions | yzddmr6/onepluspad-2pro-macos `18f9ec31bdb76686bdfc6f60359461b05c82440a` (routing patterns and pre-link placement adapted for Piano) |
 | `tooling/k273/systemos-shims/` | GPL-2.0-or-later | Droid-VM/macOS-DroidVM `11ac316b789d81fc9f734e15645456f536c05141` (`overlay/systemos-shims/sbin`) |
 | `tooling/kc/` | GPL-2.0-or-later | our own code; Droid-VM/macOS-DroidVM `abcbc18f4791b9cd4a3b2a52c92ef8382435376d` as the behavior reference (the pinned files did not declare licence terms) |
 | `tooling/kernel/` | GPL-2.0-or-later | our own build tooling over XNU `xnu-12377.121.6` (below); recipe follows Droid-VM/UniXNU and Droid-VM/macOS-DroidVM |

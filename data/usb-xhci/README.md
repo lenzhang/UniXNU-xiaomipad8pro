@@ -46,3 +46,19 @@ Use `xhci-abi.py derive TARGET.bin --sha256 PIN --out FILE.json` when the target
 Derivation checks the fileset owner, slot count, every target symbol and PAC setting, and the instance size before writing the target's
 addresses to a generated fixture. Use `PIANO_XHCI_ABI=FILE.json` for the build. The 26C60 collection passes this check against the
 26C5035r declarations with all 427 target addresses relocated. A change in the ABI requires its own reviewed fixture.
+
+## Transfer completion routing
+
+The SM8750 host nub exposes interrupter 0 on SPI 133. The donor's control, bulk, interrupt and sparse requests target interrupter
+1, and its isochronous requests target interrupter 2. The collection build uses `xhci-abi.py route-ir0 KC.bin --out OUT.bin` to
+route their transfer TRBs to interrupter 0 before linking.
+
+`interrupter_routing.sites` records the disassembly review for each prepare method. Each row gives the offset from the method
+entry, instruction pattern kind, original and replacement words in hexadecimal, and the role of the site. The tool discovers
+sites by instruction pattern and checks each result against these rows and the routed `__TEXT_EXEC` SHA-256. The routing check
+uses the driver text and its symbols. Repacking the enclosing collection does not by itself require new routing data.
+
+For a new donor, run `xhci-abi.py route-ir0 KC.bin --dry-run` and disassemble the candidates at the reported addresses. Review
+their stores or call arguments and the other request producers before recording the new rows and routed hash in the selected
+ABI fixture. The dry run shows eight instruction words on either side of each candidate and writes no file. Keep donor files and
+disassembly listings local.
