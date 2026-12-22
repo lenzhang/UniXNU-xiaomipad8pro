@@ -1271,7 +1271,7 @@ void nubPrimary()
 
 // The gate pins the session and mapped registers through the sample and any
 // one-shot call into Apple's filter. The route stays masked through that call.
-void nubServiceWatchdog(uint32_t session, uint32_t epoch, pianousb::CompletionStall &stall)
+void nubServiceWatchdog(uint32_t session, uint32_t epoch, pianousb::CompletionStall &stall, XhciStallLog &log)
 {
   NubIrq &q = gNubIrq;
   if (!q.gate.enter() || __atomic_load_n(&q.session, __ATOMIC_ACQUIRE) != session) {
@@ -1284,7 +1284,6 @@ void nubServiceWatchdog(uint32_t session, uint32_t epoch, pianousb::CompletionSt
   const auto unchanged = [&] { return __atomic_load_n(&q.interruptEpoch, __ATOMIC_ACQUIRE) == epoch; };
   const bool stalled = stall.sample(pending && unchanged());
   if (stalled) {
-    pianoirq::bump(q.stalls);
     if (line) line->trip(nubPrimary);
     if ((!line || line->quiesce(nubPrimary)) && unchanged() && nubPending(q)) {
       const boolean_t was = ml_set_interrupts_enabled(FALSE);
@@ -1298,7 +1297,10 @@ void nubServiceWatchdog(uint32_t session, uint32_t epoch, pianousb::CompletionSt
   nubUpdateLine();
   q.gate.leave();
   if (parked) note("xHCI IRQ: SPI 133 storm, %u trips; using the stall watchdog until the line is quiet", parked);
-  if (stalled) note("xHCI IRQ: enabled events stayed pending for %u watchdog periods", pianousb::CompletionStall::kPeriods);
+  const uint64_t logTotal = stalled ? log.record(nowMs(), q.stalls) : 0;
+  if (logTotal)
+    note("xHCI IRQ: stall %llu; enabled events stayed pending for %u watchdog periods",
+         (unsigned long long)logTotal, pianousb::CompletionStall::kPeriods);
 }
 
 void nubWatchdog(void *, wait_result_t)
@@ -1306,6 +1308,7 @@ void nubWatchdog(void *, wait_result_t)
   thread_set_thread_name(current_thread(), "piano-usbhost-completion");
   NubIrq &q = gNubIrq;
   pianousb::CompletionStall stall;
+  XhciStallLog log;
   uint32_t lastEpoch = 0;
   for (;;) {
     const uint32_t seen = q.watchdogWake.now();
@@ -1322,7 +1325,7 @@ void nubWatchdog(void *, wait_result_t)
     lastEpoch = epoch;
     if (q.watchdogWake.wait(seen, pianousb::CompletionStall::kPeriodMs, false)) continue;
     pianoirq::bump(q.watchdogs);
-    nubServiceWatchdog(session, epoch, stall);
+    nubServiceWatchdog(session, epoch, stall, log);
   }
 }
 

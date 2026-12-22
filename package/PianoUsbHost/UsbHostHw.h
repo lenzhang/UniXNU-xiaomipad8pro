@@ -128,6 +128,22 @@ constexpr bool xhciCompletionPending(uint32_t cmd, uint32_t status, uint32_t ima
          (cmd & kUsbCmdInte) && (status & kUsbStsEint) && (iman & ir) == ir;
 }
 
+// The watchdog is the sole writer. Status readers still see every stall.
+class XhciStallLog {
+ public:
+  static constexpr uint32_t kIntervalMs = 1000;
+  uint64_t record(uint64_t now, volatile uint64_t &stalls)
+  {
+    const uint64_t total = __atomic_add_fetch(&stalls, 1u, __ATOMIC_RELAXED);
+    if (now < next_) return 0;
+    next_ = now + kIntervalMs;
+    return total;
+  }
+
+ private:
+  uint64_t next_ = 0;
+};
+
 // A level source cannot be acknowledged through xHCI while its glue is off.
 template <class Trip> bool xhciPrimaryClocked(bool clocked, Trip trip)
 {

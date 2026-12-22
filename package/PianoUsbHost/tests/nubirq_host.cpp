@@ -256,6 +256,28 @@ static void enableInterleavings()
   CHECK(gate.enable(sync) && lineArmed);
 }
 
+static void stallLogRate()
+{
+  XhciStallLog log;
+  volatile uint64_t stalls = 0;
+  uint64_t loggedAt = 0;
+  unsigned messages = 0;
+  constexpr uint64_t stallPeriod = pianousb::CompletionStall::kPeriodMs * pianousb::CompletionStall::kPeriods;
+  for (uint64_t ms = 0; ms < 10000; ms += stallPeriod) {
+    const auto total = log.record(ms, stalls);
+    CHECK(stalls == ms / stallPeriod + 1);
+    if (total) {
+      CHECK(total == stalls && (!messages || ms - loggedAt >= 1000));
+      loggedAt = ms;
+      ++messages;
+    }
+  }
+  CHECK(messages == 10);
+  CHECK(log.record(loggedAt + 999, stalls) == 0);
+  const auto total = log.record(loggedAt + 1000, stalls);
+  CHECK(total && total == stalls);
+}
+
 int main()
 {
   sharedCompletion();
@@ -263,6 +285,7 @@ int main()
   primaryClockLossAndSleep();
   persistentCompletionStorm();
   enableInterleavings();
+  stallLogRate();
   // Apple's start sequence: a source is built and freed, then built again and enabled.
   {
     Nub n;
