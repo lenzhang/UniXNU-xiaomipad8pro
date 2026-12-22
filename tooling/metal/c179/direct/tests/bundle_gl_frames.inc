@@ -44,9 +44,9 @@ static void dm97GLFrames(id<MTLDevice> device)
         require(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "dm97 complete framebuffer");
         glGenTextures(1, &texture);
         glBindTexture(GL_TEXTURE_2D, texture);
-        GLubyte pixels[16][4];
-        for (unsigned i = 0; i < 16; ++i) {
-            pixels[i][0] = (GLubyte)(i * 16);
+        GLubyte pixels[64][4];
+        for (unsigned i = 0; i < 64; ++i) {
+            pixels[i][0] = (GLubyte)((i % 16) * 16);
             pixels[i][1] = 200;
             pixels[i][2] = 64;
             pixels[i][3] = 255;
@@ -75,7 +75,7 @@ static void dm97GLFrames(id<MTLDevice> device)
         for (GLuint slot = 0; slot < 2; ++slot) {
             glEnableVertexAttribArray(slot);
             glVertexAttribPointer(slot, slot == 0 ? 3 : 4, GL_FLOAT, GL_FALSE, 7 * sizeof(GLfloat),
-                                  (const GLubyte*)nullptr + slot * 3 * sizeof(GLfloat));
+                                  reinterpret_cast<const void*>(uintptr_t(slot) * 3 * sizeof(GLfloat)));
         }
         // Four draws in two frames: the first makes the renderer's shader records and pipelines, the second
         // reuses them through another pipeline state; then two more through generated mipmaps.
