@@ -204,7 +204,7 @@ public:
                   vtclient::GrantList);
         }
         IOLog("PianoVideo: vt guest property published: gate=IOServiceMatching(AppleVideoToolboxParavirtualizationDriver)+IOServiceOpen(type=0), kern.hv_vmm_present untouched\n");
-        // Synchronously: a process that writes kern.piano_video_vt finds the service as soon as the write returns.
+        // The boot attachment returns after the service is available to clients.
         registerService(kIOServiceSynchronous);
         IOLog("PianoVideo: vt service started: AppleVideoToolboxParavirtualizationDriver user-client AppleVideoToolboxParavirtualizationUserClient\n");
         return true;
@@ -531,7 +531,6 @@ PIANO_VIDEO_LATE_INIT(PianoVideoVTParavirt)
 
 // Publishes the service on IOResources, once.
 static int publish(void) {
-    if (droidvm_vtpv_stage != 1) return droidvm_vtpv_stage == 2 ? 0 : -1;
     if (!droidvm_vthost_available()) return -1;   // no codec to stand for: VideoToolbox keeps its own
     capture = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, IOOptionBits(kIODirectionInOut) |
                                                                IOOptionBits(kIOMemoryPhysicallyContiguous),
@@ -557,17 +556,9 @@ static int publish(void) {
     return 0;
 }
 
-static IOLock *publishLock;
-
 static int droidvm_vtpv_sysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
     int value = int(droidvm_vtpv_stage);
-    const int error = sysctl_handle_int(oidp, &value, 0, req);
-    if (error || !req->newptr) return error;
-    if (value != 1) return EINVAL;
-    IOLockLock(publishLock);
-    const int published = publish();
-    IOLockUnlock(publishLock);
-    return published ? EIO : 0;
+    return sysctl_handle_int(oidp, &value, 0, req);
 }
 
 static struct sysctl_oid droidvm_vtpv_oid;
@@ -581,18 +572,17 @@ int piano_video_vt_attach(void) {
     piano_video_late_init_PianoVideoVTParavirt();
     if (OSMetaClass::postModLoad(module)) return -1;
     droidvm_vtpv_stage = 1;
-    if (!(publishLock = IOLockAlloc())) return -1;
     // The refused-note ledger is shared by every user client: its lock has to exist before publish()
     // below can open the service, so no client can reach refusedNote() without it.
-    if (!(refusedNoteLock = IOLockAlloc())) { IOLockFree(publishLock); publishLock = nullptr; return -1; }
+    if (!(refusedNoteLock = IOLockAlloc())) return -1;
     droidvm_vtpv_oid.oid_parent = &sysctl__kern_children;
     droidvm_vtpv_oid.oid_number = OID_AUTO;
     // CTLFLAG_OID2: the structure carries oid_descr and oid_version (SYSCTL_OID sets it; arm64 panics without it).
-    droidvm_vtpv_oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    droidvm_vtpv_oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
     droidvm_vtpv_oid.oid_name = "piano_video_vt";
     droidvm_vtpv_oid.oid_handler = droidvm_vtpv_sysctl;
     droidvm_vtpv_oid.oid_fmt = "I";
-    droidvm_vtpv_oid.oid_descr = "VideoToolbox paravirtualization: 1 classes registered, 2 service published; write 1 to publish";
+    droidvm_vtpv_oid.oid_descr = "VideoToolbox paravirtualization: 1 classes registered, 2 service published";
     droidvm_vtpv_oid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&droidvm_vtpv_oid);
     return publish();

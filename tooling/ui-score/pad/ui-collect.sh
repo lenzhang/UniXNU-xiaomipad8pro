@@ -41,7 +41,6 @@ snap)
   echo "== flip_trace"; opt machdep.native_gop_flip_trace
   echo "== flip_lossless"; opt machdep.native_gop_flip_lossless
   echo "== frame_info_send"; opt machdep.native_gop_frame_info_send
-  echo "== video_vt"; opt machdep.piano_video_vt
   echo "== audio"; /usr/sbin/sysctl -a 2>/dev/null | /usr/bin/grep -E '^machdep\.piano_audio' | /usr/bin/cut -c1-600
   echo "== ps"; /bin/ps -axo pid=,ppid=,time=,etime=,comm= | /usr/bin/grep -E 'WindowServer|loginwindow|Dock$|Finder$|WallpaperAgent|WallpaperAerials|VTDecoderXPC|Safari$|TextEdit$|Preview$|Photos$|Music$|QuickTime|Maps$|Calendar$|Reminders$|Mail$|Terminal$|System Settings$|App Store$|Photo Booth$|FaceTime$|Notes$'
   echo "== end"

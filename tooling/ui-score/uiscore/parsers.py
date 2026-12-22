@@ -304,7 +304,7 @@ VT_HEVC = re.compile(r"(\S+) hw_decode_frames (\d+) zero_copy_frames (\d+) cpu_c
 
 
 def parse_video_vt(text):
-    """machdep.piano_video_vt -> {codec-size: (hw, zero_copy, cpu_copy)}."""
+    """Read per-codec frame counters from archived UI score captures."""
     return {m.group(1): (int(m.group(2)), int(m.group(3)), int(m.group(4))) for m in VT_HEVC.finditer(text or "")}
 
 
