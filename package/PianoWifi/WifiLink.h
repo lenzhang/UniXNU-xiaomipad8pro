@@ -28,7 +28,7 @@
 #include "WifiHtc.h"
 #include "WifiHtt.h"
 #include "WifiRegulatory.h"
-#include "WifiWmi.h"
+#include "WifiWow.h"
 
 namespace pianowifi {
 
@@ -222,6 +222,7 @@ struct Link {
   Ce *ce = nullptr;
   ChipIo io;
   Htc htc;
+  WowReply wow;
   LinkOptions options;
   WmiServiceReady caps;
   WmiServiceAvailable services;
@@ -762,6 +763,11 @@ inline void wakeScanFallback(Link &link, uint64_t nowMs)
 inline void onControl(Link &link, const HtcRx &rx, uint64_t nowMs)
 {
   switch (rx.message) {
+  case kHtcMsgSuspendComplete:
+  case kHtcMsgNackSuspend:
+    if (link.wow.suspend == WowReply::Waiting)
+      link.wow.suspend = rx.message == kHtcMsgSuspendComplete ? WowReply::Complete : WowReply::Nack;
+    return;
   case kHtcMsgReady: {
     if (link.step != kLinkTransport) {
       ++link.unexpected;
@@ -1209,6 +1215,18 @@ inline void linkReceive(Link &link, const uint8_t *data, uint32_t length, uint64
     }
     if (int(rx.endpoint) != link.endpoint || rx.length < kWmiCmdHeaderBytes) {
       ++link.unexpected;
+      return;
+    }
+    if (wmiEventId(rx.payload, rx.length) == kWowHostWakeEvent) {
+      if (link.wow.waitingForWake) {
+        const auto header = kWmiCmdHeaderBytes;
+        if (wowParseWake(rx.payload + header, rx.length - header, link.wow.reason)) {
+          link.wow.woke = true;
+          link.wow.waitingForWake = false;
+        } else {
+          ++link.badMessages;
+        }
+      }
       return;
     }
     onEvent(link, rx.payload, rx.length, nowMs);
