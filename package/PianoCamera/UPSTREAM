@@ -74,7 +74,7 @@ Specifications only (no code, comment or table copied; facts in CameraHw.h with 
     (register facts and order only; no code taken): camss-csid-980.c (as above: csid_isr's read/clear order, csid_reset, the IPP and
     TOP masks, the fatal and non-fatal path errors), camss-csid.c (fc8b81aa01319737d77b09d4595d76285bb6a84ef13b7ee55312b26073234f3d:
     the line requested as a rising edge and disabled, enabled after the clocks and before the reset, disabled before the clocks go),
-    camss-vfe.c (as above: a frame with a path error returned as an error), camss-csid-680.c
+    camss-vfe.c (as above: frames returned as errors after a path error), camss-csid-680.c
     (7e5c8bbd6fe7ff9bfcb6bfbf6cba9ae07445f9f340a2477b3558de2001e540db: the lite's RDI bit names), arch/arm64/boot/dts/qcom/sm8750.dtsi
     (0e2b82f0de6274b48ad03aea99f3558f43eb05da2de5cb3f62203a3404528be4: the CSIDs' SPIs and triggers).
   the Ubuntu device repository at 245995e0b19ebeb3ab0b063c4326ff36a543c5db (MIT): device/camera/piano-camerad.c

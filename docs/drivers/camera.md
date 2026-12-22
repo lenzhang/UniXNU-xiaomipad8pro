@@ -499,8 +499,9 @@ handler does nothing on this chip.
   SMMU fault word once, then publishes. The `piano-camera` thread sets the stream up, hands it over, sleeps, and takes it back when
   it ends or stalls. Only one of the two owns the stream at a time.
 - **Frame numbers follow the clock.** A start of frame that was lost, or a restart, shows to the client as missing frames.
-- **Errors.** A frame whose IPP status had one of the fatal bits (0x241c6001) is not delivered and its buffer is used again, as
-  Linux returns it with an error. The other error bits, and all of the lite CSID's, are counted only.
+- **Errors.** A frame whose IPP status had one of the fatal bits (0x241c6001) is not delivered and its buffer is used again.
+  The other error bits, and all of the lite CSID's, are counted only. Linux is stricter: after any IPP error bit it returns every
+  frame with an error until the stream restarts.
 - **Stall detector.** No first frame within 1 s, or no next one within 200 ms: one `stream stall` line with the status words;
   `irq-lost=1` means that the hardware had finished a frame whose interrupt never came. A live stream is then stopped in the usual
   order and started again. It fails when no frame ever came, or at the third stall without 30 good frames in between.

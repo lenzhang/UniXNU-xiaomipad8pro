@@ -2657,7 +2657,7 @@ class Stream {
       return true;
     }
     if (!checkLiveDma(kStepL3Stream) || ops.liveCancelled()) return false;
-    if (frameBad_) {   // as the reference: a frame with a fatal path error goes back unused, its number shows as a missing frame
+    if (frameBad_) {   // a frame with a fatal path error goes back unused, its number shows as a missing frame
       sofTicks_ = 0;
       slots_.release(done);
       return true;
