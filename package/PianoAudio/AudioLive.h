@@ -112,7 +112,6 @@ typedef struct {
     int capturing;                       /* the Mic's ring is fed now */
     int sound;                           /* a period with a non-zero sample came while the speaker path was down */
     uint32_t sound_at;                   /* the time of the last such period (ms) */
-    int age_signed;                      /* duplex-age1 (private DUPLEX-R3.md): 1 the sound age is signed (the fix), 0 the old unsigned test */
     int have_sound;
     uint32_t play_wake_frames;           /* wake on nonzero PCM and prefill while the DACs are muted */
     int have_pcm;                        /* nonzero PCM actually accepted in this output epoch */
@@ -181,7 +180,6 @@ int audio_live_miplay_rotation_request(int current, int rotation, int *request);
  * audio_live_miplay_select (a new request also clears a MIPLAY fallback of this boot). Same returns as _request. */
 int audio_live_miplay_rotation_select(AudioLiveShared *sh, int rotation);
 /* duplex-age1: 1 the signed sound age (default), 0 the old unsigned test (A/B control); applies from the next worker tick. */
-int audio_live_age_select(AudioLiveShared *sh, int signed_age);
 /* mic-dual1 (the Ubuntu pair DEC0<-DMIC0 + DEC1<-DMIC2, 2 ch 48 kHz): 1 the Mic's ring carries both decimators and the HAL
  * device publishes a 2-channel input stream (it latches at the next Mic reconnect), 0 the mono mix twice (default, today
  * exactly); applies to the next capture period; the tap and the mic window stay as they are. -1 for another value. */
@@ -254,7 +252,6 @@ typedef struct {
     AudioLiveSpk *spk_state;             /* its state, the owner's (zeroed, kept for the boot); null: passthrough only */
     int duplex_hold;                     /* piano-audio-duplex-hold: audio_live_hold_select's mask from the first start (0 off) */
     int lpi_playback;                    /* piano-audio-lpi=1: use the deeper speaker region */
-    int age_old;                         /* piano-audio-age=0: the old unsigned sound-age test (A/B control); default the signed one */
     int miplay;                          /* piano-audio-miplay: audio_live_miplay_select's request from the first start (0 off) */
     int spk_probe;                       /* piano-audio-spk-probe=1: audio_live_spk_probe's requests are taken (0: ignored) */
     int mic_late_recovery;               /* piano-audio-mic-late-recovery=1: old Mic late stops expire after clean capture (0: kept) */

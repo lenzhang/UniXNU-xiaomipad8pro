@@ -404,13 +404,6 @@ int audio_live_gain_select(AudioLiveShared *sh, unsigned gain)
     return 0;
 }
 
-int audio_live_age_select(AudioLiveShared *sh, int signed_age)
-{
-    if (signed_age != 0 && signed_age != 1) return -1;
-    __atomic_store_n(&sh->age_signed, signed_age, __ATOMIC_RELEASE);
-    return 0;
-}
-
 int audio_live_mic_dual_select(AudioLiveShared *sh, int on)
 {
     if (on != 0 && on != 1) return -1;
@@ -1249,13 +1242,10 @@ static void mon_tick(AudioLive *l, uint32_t now)
 }
 
 /* The speaker wants to play if sound came within idle_ms. */
-/* duplex-age1 (private DUPLEX-R3.md): the engine thread stamps sound_at with its own clock, so it can be a millisecond AFTER the now
- * this tick read (the inbox drain between them grows with the Mic's READ_DONEs). The old unsigned now - at then wrapped to about
- * 4.29e9: a playing speaker counted as silent and faded out and back in (20 ms dips while the Mic ran). Signed age; the old test
- * stays selectable (machdep.piano_audio_age=0) as the A/B control. */
+/* A producer can stamp sound_at after the worker reads now. Signed modular
+ * subtraction handles the newer stamp and the wrap of the millisecond clock. */
 static int sound_old(const AudioLive *l, uint32_t now, uint32_t from)
 {
-    if (!__atomic_load_n(&l->sh->age_signed, __ATOMIC_ACQUIRE)) return now - from >= l->cfg.idle_ms;
     return (int32_t)(now - from) >= (int32_t)l->cfg.idle_ms;
 }
 
@@ -1623,9 +1613,9 @@ static void dx_report(AudioLive *l, uint32_t now, const char *why)
 {
     if (l->dx_ticks)
         LOG(l, "duplex-obs1: %s: %u ms, %u refill ticks (%u with the Mic up), DSP queue depth min %u, %u ticks at 0, %u at <= 1, "
-            "largest gap between WRITE sends %u ms, %u queue-full; duplex-age1 %s: sound stamped ahead %u, fades %u (%u as silent)", why,
+            "largest gap between WRITE sends %u ms, %u queue-full; duplex-age1 signed: sound stamped ahead %u, fades %u (%u as silent)", why,
             now - l->dx_last_log, l->dx_ticks, l->dx_mic_ticks, l->dx_depth_min, l->dx_starved, l->dx_low, l->dx_gap_max,
-            l->queue_full - l->dx_qfull_base, __atomic_load_n(&l->sh->age_signed, __ATOMIC_ACQUIRE) ? "signed" : "OLD unsigned",
+            l->queue_full - l->dx_qfull_base,
             l->dx_ahead, l->dx_fades, l->dx_fades_silent);
     l->dx_ticks = l->dx_starved = l->dx_low = l->dx_gap_max = l->dx_mic_ticks = 0;
     l->dx_ahead = l->dx_fades = l->dx_fades_silent = 0;
@@ -1918,7 +1908,7 @@ static void spk_tick(AudioLive *l, uint32_t now)
         if (!active && playback && __atomic_exchange_n(&l->sh->sound, 0, __ATOMIC_ACQ_REL)) {
             /* A wake can remain pending through a long mute. Check the PCM
              * timestamp again after taking it, including a racing producer. */
-            active = spk_active(l, now, &silent) || !load(&l->sh->age_signed);
+            active = spk_active(l, now, &silent);
         }
         if (!active && !probe) return;
         if (!hold_gate(l, "speaker")) return;   /* duplex-hold1: the held clocks first (the sound flag stays for the next tick) */
@@ -2709,7 +2699,6 @@ int audio_live_init(AudioLive *l, const AudioLiveConfig *c, const AudioSession *
             load(&sh->mic_ns) ? "on" : "off");
     else if (c->mic_ns)
         LOG(l, NS ": OFF: %s; the capture plan runs as the direct passthrough", l->ns_why);
-    __atomic_store_n(&sh->age_signed, c->age_old ? 0 : 1, __ATOMIC_RELEASE);   /* duplex-age1: signed unless piano-audio-age=0 */
     l->prot_gen = __atomic_load_n(&sh->spk_prot_gen, __ATOMIC_ACQUIRE);
     store(&sh->duplex_hold, ar_hold_valid(c->duplex_hold) ? c->duplex_hold : 0);
     l->hold_gen = __atomic_load_n(&sh->duplex_hold_gen, __ATOMIC_ACQUIRE);

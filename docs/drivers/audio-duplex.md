@@ -469,12 +469,9 @@ The worker snapshots `now` **before** draining the inbox. Concurrently,
 `A/AudioLive.c:audio_live_play` publishes a newer `sound_at`. With `now=1000`
 and `sound_at=1001`, unsigned subtraction wraps to 4294967295 ms and can
 classify valid output as idle, starting our own 20 ms fade. Capture completion
-processing widens that race window. `sound_old` now uses signed age by default
-(`audio_live_init`); `machdep.piano_audio_age=0` explicitly selects the old
-control. Ahead stamps are harmless under the signed policy for these bounded
-idle intervals. Healthy PCM counters cannot exclude a fade created after FIFO
-read. Check `duplex-obs1` ahead/fades/as-silent alongside actual age policy;
-do not re-propose an already present signed-age fix as missing.
+processing widens that race window. The signed modular age check handles a
+newer stamp and the clock's wrap. Check the `duplex-obs1` counters for ahead
+stamps, fades and fades recorded as silent alongside the PCM counters.
 
 `A/AudioLive.c:spk_epoch_lead`, `spk_prefill`, `take_period` distinguish the
 two host batching modes. Default 240-frame mode retains pending refill burst
@@ -595,7 +592,7 @@ behavior. Shared ownership is explicit instead of being a fourth status.
 | Engine wait/lock/body latency separation | `ours-missing` | `PianoAudioDevice::run` samples wake after lock; `HAL wake` has only totals/max. No exported per-boundary timeline. |
 | HAL write lead at an audible dip | `unknown` | `PianoAudioDevice::run`; `A/AudioDsp.cpp:piano_audio_producer_trace`: `writeEnd` snapshots exist, but no continuous upstream PCM/timestamp trace here. |
 | Stereo output FIFO publication | `ours-OK` | `A/AudioLive.c:audio_live_play`; `A/AudioSafety.c:audio_ring_write`, `audio_ring_read`: SPSC publication, drops/short reads counted. |
-| Signed sound age by default | `ours-OK` | `A/AudioLive.c:sound_old`, `spk_active`, `audio_live_init`; `A/AudioDsp.cpp:ageControl`: old policy explicit; actual runtime choice must be read. |
+| Signed sound age | `ours-OK` | `A/AudioLive.c:sound_old` and `spk_active` use signed modular age. |
 | Cold/warm period240 epoch PCM and burst reserve | `ours-OK` | `A/AudioLive.c:spk_prefill`, `spk_has_prefill`, `take_period`, `spk_stream_tick`: 2880-frame arm and burst + 960 retain. |
 | Equivalent reserve for optional batch480 | `ours-missing` | Same functions, gated by `spk_epoch_lead`; `A/tests/duplex_schedule_host.c:main`: four-slot trim counterexample. |
 | Safety conversion, ceiling and fades | `ours-OK` | `A/AudioLive.c:fill_period`; `A/AudioSafety.c:audio_stereo_to_quad`, `audio_chain_run`, `audio_chain_fade`: intentional fades can coexist with healthy transport counts. |
@@ -665,7 +662,7 @@ Exact read-only commands for the future operator in the test boot:
 ```sh
 /usr/bin/sw_vers
 /usr/sbin/sysctl kern.boottime kern.osrelease
-/usr/sbin/sysctl machdep.piano_audio_timing machdep.piano_audio_age \
+/usr/sbin/sysctl machdep.piano_audio_timing \
   machdep.piano_audio_duplex_hold machdep.piano_audio_spk \
   machdep.piano_audio_miplay machdep.piano_audio_gain
 /usr/sbin/sysctl machdep.piano_audio_spk_state \

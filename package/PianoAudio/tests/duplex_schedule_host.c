@@ -180,10 +180,23 @@ static void four_slot_refill(void)
     }
 }
 
+static void sound_age_boundaries(void)
+{
+    static AudioLive live;
+    live.cfg.idle_ms = 20;
+    CHECK(!sound_old(&live, 1000, 1001));
+    CHECK(!sound_old(&live, 1019, 1000));
+    CHECK(sound_old(&live, 1020, 1000));
+    CHECK(!sound_old(&live, UINT32_MAX, 0));
+    CHECK(!sound_old(&live, 14, UINT32_MAX - 4));
+    CHECK(sound_old(&live, 15, UINT32_MAX - 4));
+}
+
 int main(void)
 {
     metric_ambiguity();
     boundaries();
+    sound_age_boundaries();
     four_slot_refill();
     printf("duplex_schedule_host: %u checks passed (synthetic timing, real capture FIFO)\n", checks);
     return 0;

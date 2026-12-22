@@ -23,7 +23,6 @@ struct PianoAudioLevelArgs {
   int micQuad;                        // piano-audio-mic-quad: mic-quad1, the TX macro's quad DEC0..3 <- DMIC0/2/4/6 (opt in)
   uint32_t liveGain, liveCeilingDb, micGain;   // levels 8-10 (0: the level's default)
   uint32_t spk;                       // piano-audio-spk: speaker protection from the first start (odd: 1 + SPK_VAR_* bits, AudioSpkProt.h); 0 passthrough
-  uint32_t ageOld;                    // piano-audio-age=0: duplex-age1's A/B control (the old unsigned sound-age test)
   uint32_t duplexHold;                // piano-audio-duplex-hold: duplex-hold1's mask (AudioLive.h audio_live_hold_select: 0 off, 1, 3)
   bool lpiPlayback;                   // piano-audio-lpi=1: opt in to buffered speaker playback
   uint32_t miplay;                    // piano-audio-miplay: MIPLAY inside the protection plan (AudioSpkProt.h spk_miplay_valid; 0 off)

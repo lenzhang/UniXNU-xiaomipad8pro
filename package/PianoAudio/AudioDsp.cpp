@@ -553,30 +553,6 @@ void registerHold()
     gHoldOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gHoldOid);
 }
-// duplex-age1 (A/B switch, private DUPLEX-R3.md): machdep.piano_audio_age 1 the signed sound age (the fix, default), 0 the old unsigned
-// test that faded a playing speaker out and in whenever the engine stamped its sound a millisecond after the worker's tick.
-struct sysctl_oid gAgeOid;
-int ageControl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
-{
-    if (!gLive || !gShared) return ENXIO;
-    int value = __atomic_load_n(&gShared->age_signed, __ATOMIC_ACQUIRE);
-    const int err = sysctl_handle_int(oidp, &value, 0, req);
-    if (err || !req->newptr) return err;
-    if (audio_live_age_select(gShared, value)) return EINVAL;
-    piano_audio_log("duplex-age1: request %d (%s sound age from the next tick)", value, value ? "signed" : "the OLD unsigned");
-    return 0;
-}
-void registerAge()
-{
-    bzero(&gAgeOid, sizeof gAgeOid);
-    gAgeOid.oid_parent = &sysctl__machdep_children; gAgeOid.oid_number = OID_AUTO;
-    gAgeOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
-    gAgeOid.oid_name = "piano_audio_age"; gAgeOid.oid_handler = ageControl;
-    gAgeOid.oid_fmt = "I";
-    gAgeOid.oid_descr = "duplex-age1 A/B: 1 signed sound age (default), 0 the old unsigned test";
-    gAgeOid.oid_version = SYSCTL_OID_VERSION;
-    sysctl_register_oid(&gAgeOid);
-}
 // mic-dual1 (the gap-audio-mic study's feature 1, the Ubuntu UCM "Mic" pair; default on since mic-array1, 2026-12-02 —
 // piano-audio-mic-dual=0 is the rollback): machdep.piano_audio_mic_dual 1 = the capture ring carries VA DEC0 (DMIC0,
 // side-top) and DEC1 (DMIC2, side-bottom) as two channels and the Mic device publishes a 2-channel input stream (latched at
@@ -928,7 +904,6 @@ __attribute__((noinline)) void liveRun(const PianoAudioLevelArgs *a)
     lc.mic_ns = int(a->micNs);   // mic-ns1: 0 keeps the capture plan the direct passthrough (AudioMicNs.h; machdep.piano_audio_mic_ns)
     lc.mic_route_apply = pianoaudio::boardSetMicRoute;
     lc.spk_prot = int(a->spk);   // 0, or the round-2 mask (AudioSpkProt.h SPK_VAR_*), checked by PianoAudio.cpp and AudioLive
-    lc.age_old = int(a->ageOld);   // duplex-age1 A/B control
     lc.miplay = int(a->miplay);   // MIPLAY: 0, or AudioSpkProt.h's request (checked by PianoAudio.cpp and AudioLive)
     lc.spk_probe = int(a->spkProbe);   // spk-probe1: 0 ignores machdep.piano_audio_spk_probe, 1 takes it
     lc.duplex_hold = int(a->duplexHold);   // duplex-hold1: 0, 1 or 3 (checked by PianoAudio.cpp and AudioLive)
@@ -956,7 +931,6 @@ __attribute__((noinline)) void liveRun(const PianoAudioLevelArgs *a)
     registerOwnerStats();
     registerFloor();
     registerSpk();
-    registerAge();
     if (lc.mic && lc.mic_ns == MicNsFluence && gLive->ns_ready) pianoaudio::boardRequestFluence();
     if (lc.mic) {registerMicRoute(); registerHold(); registerMicDual(); registerMicNs(); registerMicQuad();}
     if (lc.mic && a->micGainRt) {registerMicGain(); piano_audio_log("mic-gain1: machdep.piano_audio_mic_gain registered (piano-audio-mic-gain-rt=1)");}
