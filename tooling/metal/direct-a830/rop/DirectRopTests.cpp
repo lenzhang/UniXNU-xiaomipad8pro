@@ -1705,9 +1705,6 @@ void test_blend_options()
                            metal_stored(want[component], PixelFormat::RGBA16Float, component),
                            PixelFormat::RGBA16Float, item.name);
     }
-    s.blend.attachments[0] = special[0].attachment;
-    s.caps.dual_source_blend = false;
-    REQUIRE(contains(refused_state(s), "dual-source blend factor the device does not support"));
 
     // Without independent blending the operations and factors are shared,
     // the write masks are not.
@@ -1905,8 +1902,6 @@ void test_refusals()
         {"SourceAlphaSaturated as the RGB destination", "SourceAlphaSaturated outside the source RGB factor", [](RopState& s) { s.blend.attachments[0].destination_rgb_blend_factor = BlendFactor::SourceAlphaSaturated; }},
         {"SourceAlphaSaturated as the alpha source", "SourceAlphaSaturated outside the source RGB factor", [](RopState& s) { s.blend.attachments[0].source_alpha_blend_factor = BlendFactor::SourceAlphaSaturated; }},
         {"SourceAlphaSaturated as the alpha destination", "SourceAlphaSaturated outside the source RGB factor", [](RopState& s) { s.blend.attachments[0].destination_alpha_blend_factor = BlendFactor::SourceAlphaSaturated; }},
-        {"Source1Color without the device", "dual-source blend factor the device does not support", [](RopState& s) { s.caps.dual_source_blend = false; s.blend.attachments[0].source_rgb_blend_factor = BlendFactor::Source1Color; }},
-        {"OneMinusSource1Alpha without the device", "dual-source blend factor the device does not support", [](RopState& s) { s.caps.dual_source_blend = false; s.blend.attachments[0].destination_alpha_blend_factor = BlendFactor::OneMinusSource1Alpha; }},
         {"another operation without independent blending", "without independent blending", [](RopState& s) { s.caps.independent_blend = false; s.blend.attachments[1].alpha_blend_operation = BlendOperation::Max; }},
         {"another factor without independent blending", "without independent blending", [](RopState& s) { s.caps.independent_blend = false; s.blend.attachments[1].source_rgb_blend_factor = BlendFactor::One; }},
         {"forced early depth plane with a discard and depth writes", "early depth plane is unsafe", [](RopState& s) { s.rasterizer.depth_plane = DepthPlaneMode::ForceEarlyZ; s.shader.kills_fragments = true; s.shader.writes_depth = false; s.shader.per_sample_shading = false; s.shader.reads_depth_stencil = false; }},

@@ -20,7 +20,8 @@ namespace {
 
 // 4: a stage carries its vertex amplification (amplified pipelines, 2026-12-19).
 // 5: and whether its function stores no memory (read-only root tables, 2026-12-20).
-constexpr uint32_t artifact_version = 5;
+// 6: and whether its blend may read a second colour output (dual-source blending, 2026-12-23).
+constexpr uint32_t artifact_version = 6;
 using namespace piano::a830::artifact;
 thread_local RenderCacheScope* active_cache = nullptr;
 
@@ -34,7 +35,7 @@ void pack_stage(std::vector<std::byte>& bytes, const gfx_air_stage& stage)
     append(bytes, std::span(stage.spec, stage.spec_count));
     append(bytes, std::span(stage.blob, stage.blob_bytes));
     const std::array info{stage.bindings, stage.writes, stage.heap_slots, stage.force_sample_shading,
-                          stage.amplification, stage.no_memory_writes};
+                          stage.amplification, stage.no_memory_writes, stage.second_output};
     append(bytes, std::span<const uint32_t>(info));
     append(bytes, std::span<const uint32_t>(stage.attributes));
 }
@@ -46,12 +47,12 @@ struct Stage {
           arguments(reader.read<gfx_air_word>()), specs(reader.read<gfx_air_spec>()),
           blob(reader.read<uint8_t>()), info(reader.read<uint32_t>()), attributes(reader.read<uint32_t>())
     {
-        if (words.empty() || entry.empty() || entry.back() != '\0' || info.size() != 6 ||
+        if (words.empty() || entry.empty() || entry.back() != '\0' || info.size() != 7 ||
             attributes.size() != std::size(stage.attributes))
             throw std::runtime_error("invalid linked shader cache metadata");
         stage = {words.data(), words.size(), entry.data(), resources.data(), resources.size(),
                  push.data(), push.size(), arguments.data(), arguments.size(), specs.data(), specs.size(),
-                 blob.data(), blob.size(), info[0], info[1], info[2], info[3], {}, info[4], info[5]};
+                 blob.data(), blob.size(), info[0], info[1], info[2], info[3], {}, info[4], info[5], info[6]};
         std::ranges::copy(attributes, stage.attributes);
     }
 

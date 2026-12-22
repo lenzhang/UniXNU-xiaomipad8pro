@@ -48,7 +48,7 @@ struct Stage {
                 .resources = resources.data(), .resource_count = resources.size(),
                 .spec = specs.data(), .spec_count = specs.size(), .writes = writes,
                 .force_sample_shading = force_sample_shading, .amplification = amplification,
-                .no_memory_writes = no_memory_writes};
+                .no_memory_writes = no_memory_writes, .second_output = second_output};
     }
 
     std::vector<gfx_air_resource> resources;
@@ -59,6 +59,7 @@ struct Stage {
     // Above 1: an amplified pipeline; each amplification is a draw of its own.
     uint32_t amplification = 1;
     uint32_t no_memory_writes = 0;
+    uint32_t second_output = 0;
 };
 
 std::vector<render::TraceConstant> trace_constants(std::span<const FunctionConstant> input)
@@ -180,7 +181,7 @@ void validate_variant(const ir3_shader_variant& shader, const struct fd_dev_info
     if (cs.num_driver_params || cs.driver_params_ubo.size ||
         shader.bindless_ubo || shader.bindless_ibo || ir3_shader_num_uavs(&shader) ||
         unsigned(shader.num_samp) > input_count || shader.stream_output.num_outputs ||
-        shader.multi_pos_output || shader.dual_src_blend || shader.color0_mrt ||
+        shader.multi_pos_output || shader.color0_mrt ||
         (shader.type == MESA_SHADER_FRAGMENT && shader.fs.uses_fbfetch_output && !input_count) ||
         (shader.type == MESA_SHADER_VERTEX && shader.attr_in > 16))
         throw std::runtime_error("ir3 requires state outside the direct VS/FS interface");
@@ -538,14 +539,17 @@ uint32_t fragment_outputs(Writer* w, const ir3_shader_variant& fs)
     }
     if (!w)
         return enabled;
-    w->reg(A6XX_SP_PS_OUTPUT_CNTL(.depth_regid = ir3_find_output_regid(&fs, FRAG_RESULT_DEPTH),
+    // As Turnip's tu6_emit_fs_outputs: output 1 is the second colour of attachment 0.
+    w->reg(A6XX_SP_PS_OUTPUT_CNTL(.dual_color_in_enable = fs.dual_src_blend,
+            .depth_regid = ir3_find_output_regid(&fs, FRAG_RESULT_DEPTH),
             .sampmask_regid = ir3_find_output_regid(&fs, FRAG_RESULT_SAMPLE_MASK),
             .stencilref_regid = ir3_find_output_regid(&fs, FRAG_RESULT_STENCIL)));
     w->registers(REG_A6XX_SP_PS_OUTPUT_REG(0), regs);
     w->reg(A6XX_SP_PS_OUTPUT_MASK(.dword = enabled));
     w->reg(SP_PS_OUTPUT_CONST_CNTL(A8XX, .enabled = aliased != 0));
     w->reg(SP_PS_OUTPUT_CONST_MASK(A8XX, .dword = aliased));
-    w->reg(A6XX_RB_PS_OUTPUT_CNTL(.frag_writes_z = fs.writes_pos, .frag_writes_sampmask = fs.writes_smask,
+    w->reg(A6XX_RB_PS_OUTPUT_CNTL(.dual_color_in_enable = fs.dual_src_blend, .frag_writes_z = fs.writes_pos,
+                                  .frag_writes_sampmask = fs.writes_smask,
                                   .frag_writes_stencilref = fs.writes_stencilref));
     w->reg(A6XX_RB_PS_OUTPUT_MASK(.dword = enabled));
     return enabled;
@@ -623,6 +627,7 @@ struct DirectGraphicsPipeline::Impl {
                 stage.descriptors = air.heap_slots;
                 stage.amplification = air.amplification;
                 stage.no_memory_writes = air.no_memory_writes;
+                stage.second_output = air.second_output;
                 for (const auto& r : stage.resources) {
                     if ((r.kind == GFX_TEXTURE || r.kind == GFX_COMBINED) && r.texture < GFX_TEXTURE_SLOTS)
                         self.mask[i] |= 3u << (2 * r.texture);
@@ -775,6 +780,7 @@ ProgramInfo DirectGraphicsPipeline::program(Program program) const
         .discard = v.has_kill,
         .depth_export = v.writes_pos && program == Program::Fragment,
         .per_sample = v.sample_shading,
+        .second_output = program == Program::Fragment && v.dual_src_blend,
     };
     if (program == Program::Fragment) {
         const uint32_t outputs = fragment_outputs(nullptr, v);

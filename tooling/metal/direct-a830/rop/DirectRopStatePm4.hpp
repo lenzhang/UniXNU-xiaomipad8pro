@@ -122,11 +122,10 @@ constexpr uint32_t to_metal(PixelFormat format)
 
 enum class FormatClass : uint8_t { None = 0, Unorm, Srgb, Float, Uint, Sint, Snorm };
 
-// What the device answers about blending. The A830 supports both: Turnip
-// answers independentBlend and dualSrcBlend true for it (tu_device.cc).
+// What the device answers about blending: Turnip answers independentBlend true
+// for the A830 (tu_device.cc). Dual-source blending is always there.
 struct DeviceCaps {
     bool independent_blend = true;
-    bool dual_source_blend = true;
 };
 
 // MTLViewport. Pixels, top-left origin; width and height are never negative.
@@ -181,6 +180,10 @@ struct BlendAttachment {
     BlendFactor destination_alpha_blend_factor = BlendFactor::Zero;
     uint8_t write_mask = 0xf;                         // MTLColorWriteMask bits
 };
+
+// The blend reads the fragment function's [[color(0), index(1)]]: it is enabled
+// and one of its four factors is a Source1 one.
+bool reads_second_source(const BlendAttachment& attachment);
 
 // MTLRenderPipelineDescriptor blend state plus setBlendColor: and the sample
 // mask the pipeline carries (all samples enabled by default).

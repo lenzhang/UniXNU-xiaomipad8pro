@@ -69,6 +69,10 @@ struct gfx_air_stage {
      * texture or atomic write; the ExecutionStatus words its resident checks update are the
      * driver's). 0: it may write, the safe reading of a stage restored without the field. */
     uint32_t no_memory_writes;
+    /* 1: colour attachment 0 is the pipeline's only one, so its blend may read the fragment
+     * function's [[color(0), index(1)]]. 0: nothing reads that output, and the compiler drops it:
+     * the hardware takes it through output 1, which is attachment 1's. */
+    uint32_t second_output;
 };
 
 typedef int (*gfx_air_consumer)(void *, const struct gfx_air_stage *, const struct gfx_air_stage *);

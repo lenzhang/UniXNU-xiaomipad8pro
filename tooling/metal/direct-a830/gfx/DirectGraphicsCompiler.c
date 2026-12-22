@@ -390,6 +390,32 @@ add_layer_offset(nir_builder *b, nir_instr *instr, void *state)
     return true;
 }
 
+/* ir3 exports [[color(0), index(1)]] as output 1, the output of colour attachment 1. A pipeline
+ * whose blend cannot read it (gfx_air_stage.second_output is 0) keeps it as a private variable, so
+ * attachment 1 gets the function's own [[color(1)]] or keeps its contents, as on Apple's GPUs.
+ * Where the blend may read it, a function that declares it and leaves it unassigned (Metal makes
+ * that pipeline, with an undefined picture) exports zero: the blender always gets its input. */
+static void
+place_second_output(nir_shader *nir, bool readable)
+{
+    bool found = false;
+    nir_foreach_variable_with_modes(var, nir, nir_var_shader_out) {
+        if (!var->data.index)
+            continue;
+        found = true;
+        if (readable) {
+            var->constant_initializer = rzalloc(var, nir_constant);
+            var->constant_initializer->is_null_constant = true;
+        } else {
+            var->data.mode = nir_var_shader_temp;
+        }
+    }
+    if (found && readable)
+        NIR_PASS(_, nir, nir_lower_undef_to_zero, NULL);
+    else if (found)
+        nir_fixup_deref_modes(nir);
+}
+
 static nir_shader *
 import_stage(struct gfx_native *native, enum gfx_stage stage,
              const struct gfx_air_stage *air, uint64_t xr, const char **error)
@@ -436,6 +462,8 @@ import_stage(struct gfx_native *native, enum gfx_stage stage,
     NIR_PASS(_, nir, nir_opt_constant_folding);
     NIR_PASS(_, nir, nir_opt_deref);
     nir_remove_non_cmat_call_entrypoints(nir);
+    if (stage == GFX_FRAGMENT)
+        place_second_output(nir, air->second_output);
     NIR_PASS(_, nir, nir_lower_variable_initializers, nir_var_all);
     NIR_PASS(_, nir, nir_lower_global_vars_to_local);
     NIR_PASS(_, nir, nir_split_var_copies);

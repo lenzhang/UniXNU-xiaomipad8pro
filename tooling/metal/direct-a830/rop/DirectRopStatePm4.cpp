@@ -249,11 +249,6 @@ constexpr double kGuardbandMin = -32768.0;
 constexpr double kGuardbandMax = 32767.0;
 constexpr uint32_t kMaxGuardbandAdjust = 0x1ff;
 
-bool is_dual_source(BlendFactor factor)
-{
-    return factor >= BlendFactor::Source1Color && factor <= BlendFactor::OneMinusSource1Alpha;
-}
-
 void check_viewport(const Viewport& v)
 {
     const double fields[6] = {v.origin_x, v.origin_y, v.width, v.height, v.znear, v.zfar};
@@ -341,9 +336,6 @@ void check_blend_attachment(const RopState& s, uint32_t i)
     for (int slot = 1; slot < 4; ++slot)
         if (factors[slot] == BlendFactor::SourceAlphaSaturated)
             refuse(where + " uses SourceAlphaSaturated outside the source RGB factor");
-    for (BlendFactor factor : factors)
-        if (is_dual_source(factor) && !s.caps.dual_source_blend)
-            refuse(where + " uses a dual-source blend factor the device does not support");
     // Without independent blending every attachment shares attachment 0's
     // operations and factors; write masks stay their own.
     if (!s.caps.independent_blend && i > 0 && !same_blend(a, s.blend.attachments[0]))
@@ -625,10 +617,7 @@ Plan make_plan(const RopState& s)
         m.alpha_destination = blend_factor_code(a.destination_alpha_blend_factor);
         m.alpha_operation = blend_operation_code(a.alpha_blend_operation);
         p.blend_enable_mask |= uint8_t(1u << i);
-        p.dual_color_in = p.dual_color_in || is_dual_source(a.source_rgb_blend_factor) ||
-                          is_dual_source(a.destination_rgb_blend_factor) ||
-                          is_dual_source(a.source_alpha_blend_factor) ||
-                          is_dual_source(a.destination_alpha_blend_factor);
+        p.dual_color_in = p.dual_color_in || reads_second_source(a);
     }
     p.alpha_to_coverage = s.blend.alpha_to_coverage;
     p.alpha_to_one = s.blend.alpha_to_one;
@@ -680,6 +669,16 @@ Plan make_plan(const RopState& s)
 }
 
 } // namespace
+
+bool reads_second_source(const BlendAttachment& attachment)
+{
+    const auto second = [](BlendFactor factor) {
+        return factor >= BlendFactor::Source1Color && factor <= BlendFactor::OneMinusSource1Alpha;
+    };
+    return attachment.blending_enabled &&
+           (second(attachment.source_rgb_blend_factor) || second(attachment.destination_rgb_blend_factor) ||
+            second(attachment.source_alpha_blend_factor) || second(attachment.destination_alpha_blend_factor));
+}
 
 FormatInfo format_info(PixelFormat format)
 {

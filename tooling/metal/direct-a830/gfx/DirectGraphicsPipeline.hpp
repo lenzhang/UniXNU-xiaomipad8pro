@@ -72,6 +72,9 @@ struct ProgramInfo {
     bool discard = false;
     bool depth_export = false;
     bool per_sample = false;
+    // The fragment function exports [[color(0), index(1)]] (as output 1 of mrt_mask) and
+    // attachment 0 is the pipeline's only one, so the Source1 blend factors may read it.
+    bool second_output = false;
     uint8_t mrt_mask = 0;
 };
 
