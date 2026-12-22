@@ -439,8 +439,9 @@ inline kern_return_t piano_vm_pressure_unregister_bytes(piano_vm_pressure_bytes_
 uint64_t piano_vm_pressure_reclaim(uint32_t below_class, uint64_t want_bytes);
 /* k27 0174: the generation of the cache attributes of the memory the descriptor has prepared. Two equal values other than 0, read
  * under one prepare(), mean that the VM changed the attribute of none of its pages in between; 0 is no answer (not prepared, no VM
- * object's memory, or being changed). Read it before the pages' attributes, and keep what they were with the value read before. It takes no
- * lock. A page whose attribute a driver sets itself (pmap_set_cache_attributes) is not counted. */
+ * object's own memory, exchanged with another object's, or being changed). Read it before the pages' attributes, and keep what they were
+ * with the value read before. It takes no lock. Not counted: the attribute of a page a driver sets itself (pmap_set_cache_attributes) or
+ * changes by mapping its physical address. */
 uint64_t piano_memory_wimg_generation(IOMemoryDescriptor *memory);
 #endif
 }

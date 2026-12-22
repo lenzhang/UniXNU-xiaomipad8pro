@@ -427,16 +427,21 @@ driver's side.
   pays one load per change. The kernel object, whose lock is only held shared there, is never armed.
 - Every writer holds the object's lock exclusive and brackets its change: `vm_object_wimg_update_begin` stores 0 before the
   first attribute changes, `vm_object_wimg_update_end` stores a new value after the last. The writers are
-  `vm_object_change_wimg_mode`, `vm_object_set_pmap_cache_attr` (the batch of a UPL), `vm_page_insert_internal`,
-  `vm_page_remove` and `vm_object_transpose` (both objects).
+  `vm_object_change_wimg_mode`, `vm_object_set_pmap_cache_attr` (the batch of a UPL), `vm_page_insert_internal` and
+  `vm_page_remove`.
+- The value speaks for the pages of a UPL only while they are in the UPL's object and in no other. Two kinds of object
+  therefore never have one. `vm_object_transpose` moves the wired pages of two objects, and `upl_transpose` repoints only the
+  two UPLs it is given: both objects go back to 0 and are not armed again. The private pages of a device pager's object are
+  another object's. Nothing else moves a wired page; the test below checks it in the source.
 - The values come from one counter of the kernel and are never used twice: an object made at the address of a freed one starts
   at 0 and gets a value no other object had.
 - `piano_memory_wimg_generation(memory)` (`piano_vm_kpi.h`; the drivers' copy is in `package/include/PianoRam.h`) gives the
   value of a prepared `IOMemoryDescriptor` without a lock. With several objects behind the descriptor it is the largest of
   theirs. 0 is no answer. `getWimgGeneration` of the descriptor classes is not virtual: no vtable changes.
-- `pmap_set_cache_attributes` called by a driver, and `IOSetProcessorCacheMode`, do not count.
+- `pmap_set_cache_attributes` called by a driver, and `IOSetProcessorCacheMode`, do not count. Neither does a change made by
+  mapping the pages' physical addresses through a descriptor of several physical ranges, which gives them a second object.
 
 `python3 tooling/k27/test-piano-wimg-generation.py "$XNU"` cuts the patched functions out of a staged tree and runs them over a
 model of the objects, the attribute table and the caches, with PianoDpu's `DpuClean.h` on top (also `--sanitize
 address,undefined` and `--sanitize thread`). It takes each step of the protocol away in turn, and fails when a new writer of a page
-attribute appears in the kernel or in our kexts.
+attribute, a new way to move a wired page or a new second name for a page appears in the kernel or in our kexts.

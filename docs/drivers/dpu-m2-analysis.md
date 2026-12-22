@@ -32,14 +32,19 @@ now says when it does.
 - *Kernel.* `struct vm_object` has a 64-bit `wimg_generation`. It is 0 until a device
   wires pages of the object (`vm_object_iopl_request`), so an object no device uses
   pays one load per change. Every place where the VM changes the attribute of a
-  resident page or moves pages between objects stores 0 before the first change and
-  a new value after the last: `vm_object_change_wimg_mode`, the insert and the
-  remove of a page, the batch of a UPL and `vm_object_transpose`. The values come
-  from one counter and are never used twice, so an object made at the address of a
-  freed one cannot repeat an old value.
+  resident page stores 0 before the first change and a new value after the last:
+  `vm_object_change_wimg_mode`, the insert and the remove of a page and the batch of
+  a UPL. The values come from one counter and are never used twice, so an object
+  made at the address of a freed one cannot repeat an old value.
+- *Objects without a value.* The value is good only while the wired pages are in the
+  object it belongs to. `IOMemoryMap::redirect` to another memory exchanges the pages
+  of two objects behind every other prepared descriptor, and the pages of a device
+  pager are another object's. Such objects stay at 0, and their rows are cleaned at
+  each flip. No kext of the current collection calls that function, so no surface is
+  exchanged in practice.
 - *KPI.* `piano_memory_wimg_generation(memory)` gives the value for the objects a
   prepared descriptor holds, without a lock. 0 is no answer: not prepared, no VM
-  object, or being changed.
+  object, an object without a value, or being changed.
 - *PianoDpu.* A window keeps the generation it read **before** the walk, and what the
   walk found (`CleanEpoch`, `DpuClean.h`). Same generation and write-combined: one
   DSB. Same generation and not write-combined: the rows the DPU fetches are cleaned.
