@@ -627,6 +627,7 @@ static void vp9RefusalTests() {
   CHECK(tx.nativeInput(0x5639abce, p.expectedInput.data(), uint32_t(p.expectedInput.size()), kTimestamp));
   CHECK(tx.transaction() == kErrHfi && tx.r.errorType == 0x0100000cu && tx.sessionRefusal() && !tx.r.decoded);
   CHECK(tx.closeRejectedStage() == 0 && tx.r.closed && tx.r.error == kErrHfi);
+  for (const auto &v : p.properties) CHECK(v[0] != 0x03000189 && v[0] != 0x03000182);   // AV1-only caps stay AV1's
 }
 // REA-av1-start-refused B (pad2 r5u9x): the AV1 START on port 1 answered with a SESSION_ERROR flag word (4, payload 0, plus the
 // second 0x00001009 sub-packet of the capture) is the session's refusal: recorded as the command echo, sessionRefusal() true,
@@ -705,6 +706,13 @@ static void av1StartRefusalStopTests() {
     // The refusal shape of the capture: START port 1 echoed with SESSION_ERROR, plus the 0x00001009 sub-packet.
     CHECK(rc == kErrHfi && tx.r.errorType == 0x01000005u && tx.r.errorFlags == kHfiFwSessionError && tx.r.errorPort == 1);
     CHECK(tx.sessionRefusal() && tx.inputStarted && !tx.rawStarted);
+    // The refused START followed the references' DRAP_CONFIG and OP_POINT writes (one each, port 1, value 0).
+    unsigned drap = 0, opPoint = 0;
+    for (const auto &v : p.properties) {
+      drap += v[0] == 0x03000189 && v[1] == 1 && v[3] == 0;
+      opPoint += v[0] == 0x03000182 && v[1] == 1 && v[3] == 0;
+    }
+    CHECK(drap == 1 && opPoint == 1);
     const int close = tx.closeRejectedStage();
     const bool ok = c.want == 0 ? close == 0 : c.want < 0 ? close != 0 : close == c.want;
     if (!ok || p.stops != 1 || p.closes != c.closes)
@@ -821,7 +829,7 @@ static void av1ProtocolTests(uint32_t width, uint32_t height, unsigned firmwareM
   CHECK(p.comvSizes == std::vector<uint32_t>({comvUnit * 11, comvUnit * firmwareMinimum}));
   CHECK(p.partialSizes == std::vector<uint32_t>({partialBytes, partialBytes}));
   bool codec7 = false, format8 = false, stride = false, profile = false, level = false, minimum = false,
-       tier = false, color = false, grain = false, sblock = false, ubwc = false;
+       tier = false, color = false, grain = false, sblock = false, ubwc = false, drap = false, opPoint = false;
   uint32_t ubwcQuad[4] = {};
   const uint32_t uvScanlines = Av1Geometry::align(Av1Geometry::ceilDiv(p.ag.height, 2), 32);
   const uint32_t metaY0 = Av1Geometry::align(Av1Geometry::ceilDiv(p.ag.width, 32), 64);
@@ -839,6 +847,9 @@ static void av1ProtocolTests(uint32_t width, uint32_t height, unsigned firmwareM
     if (v[0] == 0x03000155 && v[1] == 1) color = v[3] == 0x14000003 && v[2] == 10;
     if (v[0] == 0x03000180) grain = v[3] == 0 && v[2] == 9;                        // the seeded volatile cap
     if (v[0] == 0x03000181) sblock = v[3] == 0 && v[2] == 9;
+    // The references' two AV1 input-port caps (iris_set_u32): DRAP_CONFIG and OP_POINT, port 1, U32 payload, value 0.
+    if (v[0] == 0x03000189) drap = v[1] == 1 && v[2] == 1 && v[3] == 0;
+    if (v[0] == 0x03000182) opPoint = v[1] == 1 && v[2] == 1 && v[3] == 0;
     if (v[0] == 0x03000190 && v[1] == 2 && v[2] == 11) {                           // the RAW-port UBWC quad
       ubwc = v[3] == ((p.ag.stride << 16) | p.ag.scanlines) && v[4] == ((p.ag.stride << 16) | uvScanlines) &&
         v[5] == ((metaY0 << 16) | metaY1) && v[6] == ((metaUv0 << 16) | metaUv1);
@@ -846,10 +857,10 @@ static void av1ProtocolTests(uint32_t width, uint32_t height, unsigned firmwareM
     }
     CHECK(v[0] != 0x03000120 && v[0] != 0x03000128);   // no CODED_FRAMES, no POC
   }
-  if (!(codec7 && format8 && stride && profile && level && minimum && tier && color && grain && sblock && ubwc))
-    std::printf("AV1 props: codec7 %d format8 %d stride %d profile %d level %d minimum %d tier %d color %d grain %d sblock %d ubwc %d\n",
-      codec7,format8,stride,profile,level,minimum,tier,color,grain,sblock,ubwc);
-  CHECK(codec7 && format8 && stride && profile && level && minimum && tier && color && grain && sblock && ubwc);
+  if (!(codec7 && format8 && stride && profile && level && minimum && tier && color && grain && sblock && ubwc && drap && opPoint))
+    std::printf("AV1 props: codec7 %d format8 %d stride %d profile %d level %d minimum %d tier %d color %d grain %d sblock %d ubwc %d"
+      " drap %d op-point %d\n", codec7,format8,stride,profile,level,minimum,tier,color,grain,sblock,ubwc,drap,opPoint);
+  CHECK(codec7 && format8 && stride && profile && level && minimum && tier && color && grain && sblock && ubwc && drap && opPoint);
   CHECK(ubwcQuad[0] == ((p.ag.stride << 16) | p.ag.scanlines));
   bool pictureWorst = false, inputProps = false;
   for (const auto &v : p.subscriptions) {

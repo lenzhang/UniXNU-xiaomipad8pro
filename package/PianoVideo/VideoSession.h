@@ -138,6 +138,10 @@ constexpr uint32_t kHevcTier = 0x03000109;
 constexpr uint32_t kAv1FilmGrain = 0x03000180, kAv1SuperBlock = 0x03000181;
 constexpr uint32_t kAv1WorstCompression = 0x03000174, kAv1WorstComplexity = 0x03000175;
 constexpr uint32_t kAv1UbwcStride = 0x03000190;   // the RAW-port UBWC stride/scanline quad, AV1-only
+// The two AV1 input-port caps both references write before START with iris_set_u32 (U32 payload, value 0): DRAP
+// (HFI_PROP_AV1_DRAP_CONFIG, sizes the persist buffer only when set) and ENH_LAYER_COUNT (HFI_PROP_AV1_OP_POINT): Linux
+// iris_hfi_gen2.c inst_fw_cap_sm8550_dec DRAP/ENH_LAYER_COUNT, the reference port's QcomIris IrisSession.c caps table.
+constexpr uint32_t kAv1DrapConfig = 0x03000189, kAv1OpPoint = 0x03000182;
 constexpr uint32_t kComvBufferCount = 0x03000193; // sent before every COMV queue (scratch())
 struct Psc {
   uint32_t resolution = 0x014000f0, crop[2] = {0, 0}, depth = 0x00080008, coded = 1, n = 4, poc = 0, profile = 4, level = 18,
@@ -1307,7 +1311,11 @@ public:
       return r.error;   // the volatile caps seed 0 (the platform defaults) and ride the SETTINGS_CHANGE replay
     // Before the first SETTINGS_CHANGE, Iris sizes AV1 COMV to the advertised output minimum.
     const unsigned initialComvCount = layout.av1 ? psc.n : 4;
-    if (property(0x03000107, streaming ? expectedProfile : 4, 2, 9) || property(0x03000108, streaming ? expectedLevel : 18, 2, 9) || property(0x03000169, 1, 1) || property(0x03000123, 64, 1) ||
+    // AV1: DRAP and OP_POINT follow the RAW-port profile/level, as in the reference's cap order (TIER_AV1, DRAP, ...,
+    // ENH_LAYER_COUNT, then HOST_MAX/STAGE/PIPE/RAP). ANALYSIS-video-av1-start-quarantine-1222: reference parity; the
+    // firmware's START refusal (00001009) is not yet tied to them.
+    if (property(0x03000107, streaming ? expectedProfile : 4, 2, 9) || property(0x03000108, streaming ? expectedLevel : 18, 2, 9) ||
+        (layout.av1 && (property(kAv1DrapConfig, 0, 1) || property(kAv1OpPoint, 0, 1))) || property(0x03000169, 1, 1) || property(0x03000123, 64, 1) ||
         setDecoderStage() || property(0x0300010b, 4, 0) || buffer(*layout.find(Persist, 0)) || scratch(0, initialComvCount) ||
         subscribe(1, false) || subscribe(1, true))
       return r.error;
