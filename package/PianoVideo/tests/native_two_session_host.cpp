@@ -91,6 +91,7 @@ struct SessionState {
   volatile uint8_t *arena = nullptr;           // its real CPU alias (the AU copy is read back here)
   uint32_t depth = 10, firmwareMinimum = 6, hevcPicture = 1;
   uint32_t startRefusal = 0;                   // the firmware flag word START port 1 is answered with (0: accepted)
+  std::vector<uint32_t> refuseProperties;      // property writes answered with a payload-less SESSION_ERROR echo (no 0x0400000x)
   uint32_t fbdIovaSkew = 0;                    // added to the iova every FBD of this session echoes (0: the registered one)
   HevcGeometry hg;                             // the geometry the session's PSC adopts: the FBD/DPB sizes it proves
   std::vector<uint8_t> expectedInput = std::vector<uint8_t>(kAccessUnit, kAccessUnit + sizeof kAccessUnit);
@@ -300,6 +301,12 @@ struct DualPeer {
         ack[5] = p[5];
         reply({ack}, st->sid);
       } else CHECK(flags == 0);
+      for (const uint32_t refused : st->refuseProperties)
+        if (refused == type) {
+          auto echo = packet(type, kHfiFwSessionError, port, 0);
+          echo[5] = p[5];
+          reply({echo}, st->sid);
+        }
       st->properties.push_back({type, port, payload, p[8], p[0] >= 40 ? p[9] : 0, p[0] >= 44 ? p[10] : 0, p[0] >= 48 ? p[11] : 0});
     }
     return 0;
@@ -741,6 +748,60 @@ static void startRefusalTests()
     uint32_t sidC = 0;
     CHECK(slots.acquire(&sidC, &phase) == 0 && sidC != sidB && sidC != sidA);
     // A decodes on: its first picture goes through the ordinary open/start/PSC path.
+    CHECK(txA.nativeInput(sidA, kAccessUnit, sizeof kAccessUnit, kTimestamp));
+    CHECK(txA.transaction() == 0 && txA.pump() == 0 && txA.r.decoded == 1 && txA.r.error == 0);
+    CHECK(txA.shutdown(true) == 0 && txA.r.closed);
+    dispatcher.detach(txA);
+  }
+}
+// SOL-review-video-av1-quarantine-1222 P1 on the shared core: B's property write is refused by a payload-less echo flagged
+// SESSION_ERROR (no 0x0400000x packet). The protocol's error scope, not an id list: here B's DEC_START_FROM_RAP and
+// HOST_MAX writes (any property behaves the same; the AV1 DRAP/OP_POINT cases are in session_host). It is B's refusal alone:
+// the fence close sends CLOSE only (START never went out), B's arena retires, the lease is Idle, the core is not latched,
+// a fresh id acquires, and A, live on the same core, decodes its first picture.
+static void propertyRefusalTests()
+{
+  const std::vector<uint32_t> refusals[] = {{0x03000169}, {0x03000169, 0x03000123}};
+  for (const std::vector<uint32_t> &refuse : refusals) {
+    Core core;
+    Session A(3840, 2176, true, 10), B(3840, 2176, true, 10);
+    CHECK(core.core.prepareResidentSession(A.mem) == kOk && core.core.prepareResidentSession(B.mem) == kOk);
+    Slots slots;
+    unsigned phase = 0;
+    uint32_t sidA = 0, sidB = 0;
+    CHECK(slots.acquire(&sidA, &phase) == 0 && slots.acquire(&sidB, &phase) == 0);
+    const int slotA = slots.find(sidA), slotB = slots.find(sidB);
+    slots.owner[slotA] = &A;
+    slots.owner[slotB] = &B;
+    DualPeer peer(core.core.mem, core.core.plan);
+    peer.bind(peer.a, sidA, A.mem);
+    peer.bind(peer.b, sidB, B.mem);
+    peer.b.refuseProperties = refuse;
+    SelfTest<DualPeer> txA(peer, A.mem.layout), txB(peer, B.mem.layout);
+    configure4K(txA, sidA, A);
+    configure4K(txB, sidB, B);
+    CHECK(slots.lease[slotA].start(sidA) && slots.lease[slotB].start(sidB));
+    ResponseDispatcher<DualPeer> dispatcher;
+    unsigned wakes = 0;
+    dispatcher.wake = [](void *c) { ++*static_cast<unsigned *>(c); };
+    dispatcher.wakeContext = &wakes;
+    CHECK(dispatcher.attach(slotA, txA) && dispatcher.attach(slotB, txB));
+    CHECK(txA.prepareInput() == 0);
+    const int rcB = txB.prepareInput();
+    CHECK(txA.pump() == 0 && txA.r.error == 0);   // A untouched
+    CHECK(rcB == kErrHfi && txB.r.errorType == refuse[0] && txB.r.errorFlags == kHfiFwSessionError && txB.r.errorPort == 1);
+    CHECK(txB.sessionRefusal() && !txB.inputStarted && !peer.b.input);
+    CHECK(!core.core.watchdogSeen && !core.core.rep.fsr && !core.core.rep.error && core.core.coreFault == kOk);
+    CHECK(slots.closing(sidB, false) == 0);
+    const int rc = txB.closeRejectedStage();
+    CHECK(rc == 0 && txB.r.closed && peer.b.stops == 0 && peer.b.closes == 1 && txB.r.errorType == refuse[0]);
+    dispatcher.detach(txB);
+    CHECK(core.core.retireArena(B.mem) == kOk);
+    slots.closed(slotB, rc != 0, rc);
+    CHECK(slots.lease[slotB].phase == Phase::Idle && !slots.quarantined() && slots.sessionLimit() > 0 && slots.live() == 1);
+    CHECK(!core.core.quarantineReason && core.core.coreFault == kOk);
+    uint32_t sidC = 0;
+    CHECK(slots.acquire(&sidC, &phase) == 0 && sidC != sidB && sidC != sidA);
     CHECK(txA.nativeInput(sidA, kAccessUnit, sizeof kAccessUnit, kTimestamp));
     CHECK(txA.transaction() == 0 && txA.pump() == 0 && txA.r.decoded == 1 && txA.r.error == 0);
     CHECK(txA.shutdown(true) == 0 && txA.r.closed);
@@ -1233,6 +1294,7 @@ int main()
   twoSessionTests();
   sessionRefusalTests();
   startRefusalTests();
+  propertyRefusalTests();
   bufferRefusalTests();
   systemErrorTests();
   mixedTransactions();

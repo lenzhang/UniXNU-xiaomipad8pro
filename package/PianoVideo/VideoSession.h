@@ -1519,11 +1519,18 @@ public:
   // recorded as another code (kErrSysError/kErrWatchdog/kErrFault) and never matches here.
   bool sessionRefusal() const
   {
-    const bool commandRefused = (r.errorFlags & kHfiFwSessionError) && !(r.errorFlags & kHfiFwSystemError) &&
-                                r.errorType > 0x01000000u && r.errorType < 0x01ffffffu;
+    const bool sessionFlagged = (r.errorFlags & kHfiFwSessionError) && !(r.errorFlags & kHfiFwSystemError);
+    const bool commandRefused = sessionFlagged && r.errorType > 0x01000000u && r.errorType < 0x01ffffffu;
+    // A refused session PROPERTY: its echo flagged SESSION_ERROR without SYSTEM_ERROR, with or without a 0x0400000x packet
+    // (Linux iris_hfi_gen2_response.c handles SESSION_ERROR on every packet type as that instance's error), e.g. an AV1
+    // DRAP_CONFIG/OP_POINT write this firmware does not take (ANALYSIS-video-av1-start-quarantine-1222). The protocol's error
+    // scope, not a list of ids. Property writes carry host flags 0, so a local send failure never matches. STAGE keeps its
+    // own answered-write handling (retry, kErrStageRejected); a kErrHfi on STAGE is a protocol mismatch and stays fatal.
+    const bool propertyRefused = sessionFlagged && r.errorType > 0x03000000u && r.errorType < 0x03ffffffu &&
+                                 r.errorType != kStageProperty;
     // A refused BUFFER answer (0x01000009: the firmware's registration check failed for one buffer of this session) is the same
     // session-scoped refusal on a healthy core (REA-vp9-two-session-buffer; Linux fails that instance only), whatever the flags.
-    return r.error == kErrHfi && (r.errorType == Settings || r.errorType == Buffers || commandRefused ||
+    return r.error == kErrHfi && (r.errorType == Settings || r.errorType == Buffers || commandRefused || propertyRefused ||
                                   (r.errorType > 0x04000000u && r.errorType <= 0x0400000fu));
   }
   // The fence close of a session the firmware refused (a rejected stage, or a session refusal above): STOP and CLOSE in their

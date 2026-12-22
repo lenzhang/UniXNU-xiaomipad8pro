@@ -112,6 +112,12 @@ struct Peer {
   // watchdog sign as that answer is posted.
   uint32_t stopRefusal = 0;
   bool stopRefusalEcho = false, stopRefusalWatchdog = false;
+  // SOL-review-video-av1-quarantine-1222 P1: these property ids are answered with a payload-less echo of the write carrying
+  // propertyRefusal (default SESSION_ERROR) and the write's packet id, with no separate 0x0400000x packet;
+  // propertyRefusalWatchdog raises the core's watchdog sign as that answer is posted.
+  std::vector<uint32_t> refuseProperties;
+  uint32_t propertyRefusal = 4;
+  bool propertyRefusalWatchdog = false;
   uint32_t depth = 8, firmwareMinimum = 4, hevcPicture = 1;
   uint32_t vp9Level = 3, av1Level = 0, av1CropBottom = 16, filmGrain = 0, superBlock = 0, drcResumes = 0;
   HevcGeometry hg;
@@ -372,6 +378,12 @@ struct Peer {
         ack[5] = p[5];
         reply({ack});
       } else CHECK(flags == 0);
+      if (std::find(refuseProperties.begin(), refuseProperties.end(), type) != refuseProperties.end()) {
+        ops.watchdog = ops.watchdog || propertyRefusalWatchdog;
+        auto echo = packet(type, propertyRefusal, port, 0);
+        echo[5] = p[5];
+        reply({echo});
+      }
       properties.push_back({type,port,payload,p[8],p[0]>=40?p[9]:0,p[0]>=44?p[10]:0,p[0]>=48?p[11]:0});
     }
     return 0;

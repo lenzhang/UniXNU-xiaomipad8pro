@@ -732,6 +732,137 @@ static void av1StartRefusalStopTests() {
     }
   }
 }
+// SOL-review-video-av1-quarantine-1222 P1: the firmware refusing one of the two AV1 caps (DRAP_CONFIG 0x189, OP_POINT 0x182)
+// or both, each answered by a payload-less echo of the write flagged SESSION_ERROR and no 0x0400000x packet, is this
+// session's refusal: the fence close sends CLOSE (no STOP: START never went out), the lease returns to Idle with a fresh id
+// (the core is not latched), and an H.264 and a VP9 session then decode on the same modelled core. Fail-closed cases: the
+// CLOSE unanswered (lease Poisoned: the quarantine), the echo flagged SYSTEM_ERROR (kErrSysError, never a refusal), a watchdog
+// raised with the echo (recorded; the close chain's core-sign check declines the fence branch), a property send that failed
+// locally (host flags 0, never a refusal) and a kErrHfi on STAGE (still fatal).
+static void av1PropertyRefusalTests() {
+  struct Case { const char *name; std::vector<uint32_t> refuse; uint32_t flags; bool dropClose, watchdog; };
+  const Case cases[] = {
+    {"DRAP_CONFIG refused", {0x03000189}, kHfiFwSessionError, false, false},
+    {"OP_POINT refused", {0x03000182}, kHfiFwSessionError, false, false},
+    {"both refused", {0x03000189, 0x03000182}, kHfiFwSessionError, false, false},
+    {"DRAP_CONFIG refused, CLOSE unanswered", {0x03000189}, kHfiFwSessionError, true, false},
+    {"OP_POINT echo SYSTEM_ERROR", {0x03000182}, kHfiFwSessionError | kHfiFwSystemError, false, false},
+    {"DRAP_CONFIG refused with a watchdog", {0x03000189}, kHfiFwSessionError, false, true},
+  };
+  for (const Case &c : cases) {
+    Peer p;
+    p.av1 = true; p.depth = 8; p.firmwareMinimum = 11; p.av1Level = 8;
+    p.refuseProperties = c.refuse; p.propertyRefusal = c.flags; p.propertyRefusalWatchdog = c.watchdog;
+    p.dropClose = c.dropClose;
+    CHECK(p.ag.configure(1920, 1088, 8));
+    Layout layout;
+    CHECK(layout.initAv1(1920, 1088, 8));
+    p.arena.resize(layout.arenaBytes()); p.dma.arena = p.arena.data();
+    SelfTest<Peer> tx(p, layout);
+    tx.streaming = true;
+    tx.activeWidth = 1920; tx.activeHeight = 1080;
+    tx.expectedProfile = 0; tx.expectedLevel = 8; tx.expectedDepth = 8; tx.expectedTier = 0;
+    tx.psc.resolution = (1920u << 16) | 1088; tx.psc.crop[0] = 0; tx.psc.crop[1] = 8; tx.psc.depth = 0x00080008;
+    tx.psc.profile = 0; tx.psc.level = 8; tx.psc.tier = 0; tx.psc.n = 11; tx.initialPsc = tx.psc;
+    tx.checkGolden = false; tx.accessUnit = nullptr; tx.accessUnitBytes = 0;
+    stream::NativeSlots<int> slots; uint32_t sid = 0, next = 0; unsigned phase = 0;
+    CHECK(slots.acquire(&sid, &phase) == 0);
+    const int slot = slots.find(sid);
+    CHECK(slot >= 0 && slots.lease[slot].start(sid));
+    tx.sessionId = sid;
+    const int rc = tx.prepareInput();
+    const bool system = c.flags & kHfiFwSystemError;
+    if (!(rc != 0 && rc == tx.r.error && !tx.r.psc && !tx.r.decoded))
+      std::fprintf(stderr, "av1 property case '%s': prepare %d error %d type %08x flags %08x port %u input %u\n", c.name, rc,
+                   tx.r.error, tx.r.errorType, tx.r.errorFlags, tx.r.errorPort, unsigned(tx.inputStarted));
+    CHECK(rc != 0 && rc == tx.r.error && !tx.r.psc && !tx.r.decoded);
+    if (system) {
+      CHECK(rc == kErrSysError && !tx.sessionRefusal() && tx.closeRejectedStage() == kErrArgument && p.closes == 0);
+      continue;   // a core failure: the quarantine path
+    }
+    CHECK(rc == kErrHfi && tx.r.errorType == c.refuse[0] && tx.r.errorFlags == kHfiFwSessionError && tx.r.errorPort == 1);
+    CHECK(tx.sessionRefusal() && !tx.inputStarted && !tx.rawStarted && !p.input);   // START never reached the firmware
+    if (c.watchdog) {
+      // Recorded with the refusal; PianoVideo.cpp's fence branch requires !watchdogSeen, so the core still quarantines.
+      CHECK(p.ops.watchdog);
+      continue;
+    }
+    CHECK(slots.closing(sid, false) == 0);
+    const int close = tx.closeRejectedStage();
+    slots.closed(slot, close != 0, close);
+    if (c.dropClose) {
+      CHECK(close == kErrHfiTimeout && !tx.r.closed && p.closes == 1 && p.stops == 0);
+      // The lease is Poisoned: the quarantine (no session limit, no further session this boot).
+      CHECK(slots.quarantined() && slots.sessionLimit() == 0 && slots.acquire(&next, &phase) == -45);
+      continue;
+    }
+    CHECK(close == 0 && tx.r.closed && p.stops == 0 && p.closes == 1 && tx.stopsRefused == 0);
+    CHECK(tx.r.error == kErrHfi && tx.r.errorType == c.refuse[0]);   // the report names the refused property
+    CHECK(!p.ops.watchdog && !p.ops.fault && !p.rep.fsr && !p.watchdogSeen);
+    // The core is kept: no slot poisoned, the full session limit, a fresh session id follows.
+    CHECK(!slots.quarantined() && slots.sessionLimit() == stream::kNativeSessionLimit && slots.live() == 0);
+    CHECK(slots.acquire(&next, &phase) == 0 && next != sid);
+    // An H.264 session then decodes on the same modelled core (its own layout and arena). Only the scripted firmware's
+    // per-session bookkeeping starts over for the new id; its queues, ids and core signs are the ones the refusal left.
+    auto freshSession = [](Peer &q) {
+      q.input = q.raw = q.resumed = false;
+      q.inputCount = q.dpbs = q.partial = q.releaseCount = 0;
+      q.raws.clear(); q.pendingReleases.clear(); q.partialSizes.clear(); q.comvSizes.clear(); q.comvCounts.clear();
+    };
+    p.av1 = false; p.refuseProperties.clear();
+    freshSession(p);
+    {
+      Layout avc;
+      CHECK(avc.init());
+      p.arena.assign(avc.arenaBytes(), 0); p.dma.arena = p.arena.data();
+      const unsigned closes = p.closes;
+      SelfTest<Peer> s(p, avc);
+      CHECK(s.run() == 0 && !s.r.error && s.r.decoded == 1 && s.r.closed && p.closes == closes + 1);
+    }
+    // And a VP9 session (the codec WebKit lost on the tablet) opens, starts and decodes its key frame.
+    p.vp9 = true; p.firmwareMinimum = 11; p.vp9Level = 3;
+    freshSession(p);
+    {
+      CHECK(p.vg.configure(1280, 736, 8));
+      Layout vp9;
+      CHECK(vp9.initVp9(1280, 736, 8));
+      p.arena.assign(vp9.arenaBytes(), 0); p.dma.arena = p.arena.data();
+      SelfTest<Peer> s(p, vp9);
+      s.streaming = true;
+      s.activeWidth = 1280; s.activeHeight = 720;
+      s.expectedProfile = 0; s.expectedLevel = 3; s.expectedDepth = 8; s.expectedTier = 0;
+      s.psc.resolution = (1280u << 16) | 736; s.psc.crop[0] = 0; s.psc.crop[1] = 16; s.psc.depth = 0x00080008;
+      s.psc.profile = 0; s.psc.level = 3; s.psc.tier = 0; s.initialPsc = s.psc;
+      s.sessionId = next; s.checkGolden = false; s.accessUnit = nullptr; s.accessUnitBytes = 0;
+      CHECK(s.prepareInput() == 0);
+      p.hw.clock += 10000000;
+      CHECK(s.pump() == 0);
+      const uint8_t key[16] = {0x80, 0x9a, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
+      p.expectedInput.assign(key, key + sizeof key);
+      CHECK(s.nativeInput(next, p.expectedInput.data(), uint32_t(p.expectedInput.size()), kTimestamp));
+      CHECK(s.transaction() == 0 && s.pump() == 0 && s.r.decoded == 1 && !s.r.error);
+      s.ledger.cancel();
+      CHECK(s.shutdown(true) == 0 && s.r.closed);
+    }
+  }
+  { // Not a property refusal: a property send that failed locally (host flags 0) and a kErrHfi on STAGE stay fatal.
+    Peer p;
+    Layout l;
+    CHECK(l.init());
+    SelfTest<Peer> tx(p, l);
+    tx.r.error = kErrHfi; tx.r.errorType = 0x03000189u; tx.r.errorFlags = 0;
+    CHECK(!tx.sessionRefusal());
+    tx.r.errorType = kStageProperty; tx.r.errorFlags = kHfiFwSessionError;
+    CHECK(!tx.sessionRefusal());
+    tx.r.errorType = 0x03000182u; tx.r.errorFlags = kHfiFwSessionError | kHfiFwSystemError;
+    CHECK(!tx.sessionRefusal());
+    tx.r.errorFlags = kHfiFwSessionError;
+    CHECK(tx.sessionRefusal());
+    tx.r.error = kErrHfiTimeout;
+    CHECK(!tx.sessionRefusal());
+    tx.r.error = 0; tx.r.errorType = 0; tx.r.errorFlags = 0;
+  }
+}
 // The VP9 PSC gate: every mandatory field returned and agreeing with the vpcC-configured session; anything
 // missing or disagreeing refuses before adoption, and adoption may only shrink payloads inside the capacities.
 static void vp9GeometryTests() {
@@ -1106,6 +1237,7 @@ int main()
   vp9RefusalTests();
   av1StartRefusalTests();
   av1StartRefusalStopTests();
+  av1PropertyRefusalTests();
   // Fixed Iris COMV-per-picture and IBC sizes at the two coded resolutions.
   av1ProtocolTests(1280, 720, 11, 337920, 1998848);
   av1ProtocolTests(1920, 1080, 11, 760320, 4628480);
