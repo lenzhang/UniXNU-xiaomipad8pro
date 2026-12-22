@@ -136,7 +136,6 @@ void readArgs()
   l.lpiPlayback = piano_audio_boot_enabled(PE_boot_args(), "piano-audio-lpi");
   l.spkProbe = l.level >= 9 && piano_audio_spk_probe_enabled(PE_boot_args());
   l.micLateRecovery = piano_audio_boot_enabled(PE_boot_args(), "piano-audio-mic-late-recovery", true);   // mic-late1 (governed default on; =0/bare token off)
-  l.micGainRt = piano_audio_boot_enabled(PE_boot_args(), "piano-audio-mic-gain-rt", true);   // mic-gain1 (governed default on: sysctl; =0/bare token off)
   l.tap = bootArg("piano-audio-tap", 1) ? 1 : 0;   // level 10: the microphone tap of "Mic (noise reduced)" (AudioTap.h); 0 none
   l.micRoute = 0;   // governed default (mic-array1, 2026-12-02): absent = 0, the Ubuntu/stock endfire pair DMIC0 + DMIC2 (AudioVa.h); an explicit valid spelling wins, an invalid one falls back to legacy (4 was the old default)
   l.micDual = piano_audio_boot_enabled(PE_boot_args(), "piano-audio-mic-dual", true);   // mic-array1 (governed default on: the DEC0/DEC1 pair; =0/bare token off)

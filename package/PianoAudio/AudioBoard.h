@@ -25,7 +25,7 @@ void boardRequestFluence();
 void boardFluenceState(char *line, size_t size);
 // Live owner, at a released input boundary. This sets policy only, with no MMIO.
 void boardSetMicRoute(int route, uint32_t generation);
-// mic-gain1 (piano-audio-mic-gain-rt=1, machdep.piano_audio_mic_gain): the VA decimators' gain for the NEXT Mic start (1..124 on
+// mic-gain1 (machdep.piano_audio_mic_gain): the VA decimators' gain for the NEXT Mic start (1..124 on
 // the UCM scale, 84 = 0 dB); 0 returns to the boot's gain. A running capture keeps its gain. Policy only, no MMIO.
 int boardSetMicGain(uint32_t gain);
 uint32_t boardMicGainRequest();

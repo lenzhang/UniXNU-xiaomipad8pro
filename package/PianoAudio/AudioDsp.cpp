@@ -708,7 +708,7 @@ void registerFloor()
     gVolFloorOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gVolFloorOid);
 }
-// mic-gain1 (piano-audio-mic-gain-rt=1 only; without it neither oid exists): machdep.piano_audio_mic_gain = G (1..124 on the
+// mic-gain1: machdep.piano_audio_mic_gain = G (1..124 on the
 // UCM scale, 84 = 0 dB, 124 = +40 dB; 0 = the boot's piano-audio-mic-gain) for the NEXT Mic start (the VA bring-up), so one boot
 // can compare the decimators' headroom against the speakers' echo; machdep.piano_audio_mic_gain_state reads what was applied.
 struct sysctl_oid gMicGainOid, gMicGainStateOid;
@@ -932,8 +932,15 @@ __attribute__((noinline)) void liveRun(const PianoAudioLevelArgs *a)
     registerFloor();
     registerSpk();
     if (lc.mic && lc.mic_ns == MicNsFluence && gLive->ns_ready) pianoaudio::boardRequestFluence();
-    if (lc.mic) {registerMicRoute(); registerHold(); registerMicDual(); registerMicNs(); registerMicQuad();}
-    if (lc.mic && a->micGainRt) {registerMicGain(); piano_audio_log("mic-gain1: machdep.piano_audio_mic_gain registered (piano-audio-mic-gain-rt=1)");}
+    if (lc.mic) {
+        registerMicRoute();
+        registerHold();
+        registerMicDual();
+        registerMicNs();
+        registerMicQuad();
+        registerMicGain();
+        piano_audio_log("mic-gain1: machdep.piano_audio_mic_gain registered");
+    }
     // The microphone tap for "Mic (noise reduced)" (AudioTap.h, MIC-NS section 8): published once the capture path can run.
     if (lc.mic && a->tap) {
         const int tap = piano_audio_tap_publish(gShared, liveWake);
