@@ -122,12 +122,53 @@ static void completionWatchdog()
   CHECK(route.recover(host) && route.arm(host, nub.gate.enabled()) && route.select() == host);
   route.complete();
   CHECK(route.close(host) && route.idle());
+
+  // An unavailable route allows one watchdog delivery and a fresh bind.
+  miss.sample(false);
+  CHECK(!miss.sample(true) && !miss.sample(true) && !route.select());
+  CHECK(miss.sample(true) && nub.interrupt() && handled == oldHandled + 2);
+  CHECK(route.bind(host) && route.arm(host, nub.gate.enabled()) && route.select() == host);
+  route.complete();
+}
+
+static void primaryClockLossAndSleep()
+{
+  using namespace pianousb;
+  const CompletionHandler host = +[] {};
+  CompletionIrqRoute route;
+  Nub nub;
+  unsigned trips = 0, coreReads = 0;
+  const auto trip = [&] { ++trips; CHECK(route.trip(host)); };
+  CHECK(nub.registerIrq(handler) && nub.enableIrq());
+  CHECK(route.bind(host) && route.arm(host, true) && route.select() == host);
+  if (xhciPrimaryClocked(false, trip)) ++coreReads;
+  CHECK(trips == 1 && coreReads == 0 && !route.select());
+  CHECK(!route.recover(host));
+  route.complete();
+  CHECK(route.recover(host));
+  const auto sync = [&] { CHECK(route.arm(host, nub.gate.enabled())); };
+  sync();
+  CHECK(route.select() == host && nub.gate.enter());
+  if (xhciPrimaryClocked(true, trip)) ++coreReads;
+  CHECK(trips == 1 && coreReads == 1);
+
+  nub.gate.suspend(sync);
+  CHECK(!route.armed && !route.select() && !route.quiesce(host) && !nub.gate.drained());
+  CHECK(nub.gate.enable(sync) && !nub.gate.enabled() && !route.armed);
+  nub.gate.leave();
+  route.complete();
+  CHECK(route.quiesce(host) && nub.gate.drained() && !route.armed);
+  nub.gate.resume(sync);
+  CHECK(nub.gate.enabled() && route.armed && route.select() == host);
+  route.complete();
+  CHECK(nub.gate.teardownDrained(sync) && route.close(host) && route.idle());
 }
 
 int main()
 {
   sharedCompletion();
   completionWatchdog();
+  primaryClockLossAndSleep();
   // Apple's start sequence: a source is built and freed, then built again and enabled.
   {
     Nub n;

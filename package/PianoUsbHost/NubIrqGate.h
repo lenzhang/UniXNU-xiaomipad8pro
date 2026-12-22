@@ -13,7 +13,7 @@ namespace pianousbhost {
 
 enum class AppleDownResult : uint8_t { stopped, drainUnconfirmed, terminationUnconfirmed };
 
-// Terminate waits for the subtree to finalize. The independent interrupt poll can still
+// Terminate waits for the subtree to finalize. The interrupt can still
 // deliver command completions during that wait in v2. If termination is still
 // pending, keep servicing it with the controller and DMA pinned.
 template <class Drain, class Terminate>
@@ -53,6 +53,20 @@ struct NubIrqGate {
     mask();
   }
 
+  // Keep Apple's logical enable across system sleep while preventing entry
+  // by both the primary callback and the watchdog.
+  template <class Mask> void suspend(Mask mask)
+  {
+    __atomic_fetch_or(&state_, kSuspended, __ATOMIC_SEQ_CST);
+    mask();
+  }
+  template <class Sync> void resume(Sync sync)
+  {
+    __atomic_fetch_and(&state_, ~kSuspended, __ATOMIC_SEQ_CST);
+    sync();
+  }
+  bool drained() const { return __atomic_load_n(&inFlight, __ATOMIC_SEQ_CST) == 0; }
+
   // Block work-loop re-enable while waiting for in-flight calls and
   // until the next registration. A timeout also leaves the source blocked.
   template <class Mask, class Now, class Sleep> bool unregisterDrain(Mask mask, Now nowMs, Sleep sleepMs, uint64_t timeoutMs = 1000)
@@ -71,7 +85,7 @@ struct NubIrqGate {
   {
     __atomic_fetch_or(&state_, kTeardown, __ATOMIC_SEQ_CST);
     disable(mask);
-    return __atomic_load_n(&inFlight, __ATOMIC_SEQ_CST) == 0;
+    return drained();
   }
   template <class Mask, class Now, class Sleep> bool teardownDrain(Mask mask, Now nowMs, Sleep sleepMs, uint64_t timeoutMs = 1000)
   {
@@ -81,15 +95,15 @@ struct NubIrqGate {
   void reopen() { __atomic_fetch_and(&state_, ~kTeardown, __ATOMIC_SEQ_CST); }
 
  private:
-  static constexpr uint32_t kEnabled = 1, kUnregistered = 2, kTeardown = 4, kMode = 7, kNextRegistration = 8;
+  static constexpr uint32_t kEnabled = 1, kUnregistered = 2, kTeardown = 4, kSuspended = 8, kMode = 15, kNextRegistration = 16;
   uint32_t state_ = 0;
 
   template <class Mask, class Now, class Sleep> bool drain(Mask mask, Now nowMs, Sleep sleepMs, uint64_t timeoutMs)
   {
     disable(mask);
     const uint64_t end = nowMs() + timeoutMs;
-    while (__atomic_load_n(&inFlight, __ATOMIC_SEQ_CST) && nowMs() < end) sleepMs();
-    return __atomic_load_n(&inFlight, __ATOMIC_SEQ_CST) == 0;
+    while (!drained() && nowMs() < end) sleepMs();
+    return drained();
   }
 };
 

@@ -1151,12 +1151,22 @@ void configureNubCompletion(const Xhci &x, bool shared)
   if (!nubLine()) note("xHCI IRQ: SPI 133 host unavailable; watchdog will check pending interrupts");
 }
 
-// Both IOKit enable and disable reconcile the current gate state under the
-// line lock. An older call cannot write a stale GIC mask after a newer call.
+bool nubMayArm()
+{
+  return gNubIrq.gate.enabled() && nubClocked(gNubIrq);
+}
+
+// Reconcile the current state under the line lock, including when the
+// watchdog sees the glue clocks come back after a wake.
+void nubUpdateLine()
+{
+  if (auto *line = nubLine()) line->update(nubPrimary, nubMayArm);
+}
+
 void nubSyncLine()
 {
   __atomic_add_fetch(&gNubIrq.interruptEpoch, 1u, __ATOMIC_RELEASE);
-  if (auto *line = nubLine()) line->update(nubPrimary, [] { return gNubIrq.gate.enabled(); });
+  nubUpdateLine();
 }
 
 void nubSamplePorts(NubIrq &q, bool portEvent)
@@ -1214,7 +1224,13 @@ bool nubPending(const NubIrq &q)
 
 bool nubUnregisterDrain()
 {
-  return gNubIrq.gate.unregisterDrain(nubSyncLine, [] { return nowMs(); }, [] { IOSleep(1); });
+  const auto now = [] { return nowMs(); };
+  const auto sleep = [] { IOSleep(1); };
+  if (!gNubIrq.gate.unregisterDrain(nubSyncLine, now, sleep)) return false;
+  return pianousb::waitForCompletionDrain([] {
+    auto *line = nubLine();
+    return !line || line->quiesce(nubPrimary);
+  }, now, sleep, 1000);
 }
 
 bool nubRouteDrained()
@@ -1228,6 +1244,12 @@ bool nubRouteDrained()
 
 // Primary context: Apple's filter can mask source 0 until its work loop
 // runs. The router drops its lock before invoking this callback.
+void nubTrip()
+{
+  if (auto *line = nubLine()) line->trip(nubPrimary);
+  gNubIrq.watchdogWake.kick();
+}
+
 void nubPrimary()
 {
   NubIrq &q = gNubIrq;
@@ -1237,13 +1259,11 @@ void nubPrimary()
     nubSyncLine();
     return;
   }
-  nubDeliver(true);
+  if (!xhciPrimaryClocked(nubClocked(q), nubTrip)) return;
+  if (!nubDeliver(true) && !xhciPrimaryClocked(nubClocked(q), nubTrip)) return;
   if (!q.gate.enabled()) {
     q.storm.count = 0;   // the filter deasserted the route for its work loop
-  } else if (q.storm.stray(mach_absolute_time())) {
-    if (auto *line = nubLine()) line->trip(nubPrimary);
-    q.watchdogWake.kick();
-  }
+  } else if (q.storm.stray(mach_absolute_time())) nubTrip();
 }
 
 // The gate pins the session and mapped registers through the sample and any
@@ -1268,13 +1288,11 @@ void nubServiceWatchdog(uint32_t session, uint32_t epoch, pianousb::CompletionSt
       if (nubDeliver(false)) pianoirq::bump(q.rescues);
       ml_set_interrupts_enabled(was);
     }
-    if (!line) {
-      nubBindCompletion();
-      nubSyncLine();
-    }
+    if (!line) nubBindCompletion();
   }
   if (line && nubClocked(q))
-    line->recover(nubPrimary, [&] { return q.gate.enabled(); }, [&] { q.storm.count = 0; q.storm.tripped = false; });
+    line->recover(nubPrimary, nubMayArm, [&] { q.storm.count = 0; q.storm.tripped = false; });
+  nubUpdateLine();
   q.gate.leave();
   if (stalled) note("xHCI IRQ: enabled events stayed pending for %u watchdog periods", pianousb::CompletionStall::kPeriods);
 }
@@ -3730,6 +3748,9 @@ bool PianoUsbHost::start(IOService *provider)
       note("smmu: stream %#x left as the firmware left it (piano-usbhost-smmu=0)", pianohw::kUsbStream);
     }
   }
+  if (gArgs.level == 6 || (gArgs.level == 4 && gArgs.handoff == 6 && gArgs.testLoan)) {
+    if (pianopower::join(this) != kIOReturnSuccess) note("USB host: power tree registration failed");
+  }
   if (gArgs.level == 4 && gArgs.handoff == 6 && !gArgs.testLoan) {
     const bool sleepCancel = !bootArg("piano-sleep", 0) || bootArg("piano-sleep-cancel", 0) == 1;
     if (sleepCancel)
@@ -3757,10 +3778,20 @@ bool PianoUsbHost::start(IOService *provider)
 
 IOReturn PianoUsbHost::setPowerState(unsigned long state, IOService *)
 {
-  if (state == pianopower::kOff && (__atomic_load_n(&gSleepUnsafe, __ATOMIC_ACQUIRE) ||
-                                    __atomic_load_n(&gSleepWork, __ATOMIC_ACQUIRE))) {
-    const auto result = pianopower::cancelSystemSleep("PianoUsbHost", "USB storage or controller retirement pending");
-    if (result != kIOReturnSuccess) note("USB host sleep cancellation refused (%#x)", result);
+  if (state == pianopower::kOff) {
+    gNubIrq.gate.suspend(nubSyncLine);
+    const bool drained = pianousb::waitForCompletionDrain([] {
+      auto *line = nubLine();
+      const bool routeDrained = !line || line->quiesce(nubPrimary);
+      return routeDrained && gNubIrq.gate.drained();
+    }, [] { return nowMs(); }, [] { IOSleep(1); }, 500);
+    if (!drained || __atomic_load_n(&gSleepUnsafe, __ATOMIC_ACQUIRE) || __atomic_load_n(&gSleepWork, __ATOMIC_ACQUIRE)) {
+      const auto result = pianopower::cancelSystemSleep("PianoUsbHost", "USB storage, IRQ drain or controller retirement pending");
+      if (result != kIOReturnSuccess) note("USB host sleep cancellation refused (%#x)", result);
+    }
+  } else {
+    gNubIrq.gate.resume(nubSyncLine);
+    gNubIrq.watchdogWake.kick();
   }
   return kIOPMAckImplied;
 }

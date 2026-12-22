@@ -127,6 +127,13 @@ constexpr bool xhciCompletionPending(uint32_t cmd, uint32_t status, uint32_t ima
   return cmd != UINT32_MAX && status != UINT32_MAX && iman != UINT32_MAX &&
          (cmd & kUsbCmdInte) && (status & kUsbStsEint) && (iman & ir) == ir;
 }
+
+// A level source cannot be acknowledged through xHCI while its glue is off.
+template <class Trip> bool xhciPrimaryClocked(bool clocked, Trip trip)
+{
+  if (!clocked) trip();
+  return clocked;
+}
 // HCSPARAMS2: the scratchpad buffers the controller asks for (Hi 25:21, Lo 31:27), ERST Max 7:4 (2^n entries).
 constexpr uint32_t hcsScratchpads(uint32_t hcs2) { return ((hcs2 >> 27) & 0x1fu) | (((hcs2 >> 21) & 0x1fu) << 5); }
 constexpr uint32_t hcsErstMax(uint32_t hcs2) { return 1u << ((hcs2 >> 4) & 0xfu); }

@@ -553,12 +553,11 @@ the linked set) for `log stream` and ssh. NCM over device mode (`piano-usb-net=1
 - **Gate**: `publishResource("PianoUsbHostStack")` → IOUSBHostFamily's AppleUSBHostResources(TypeC) and the mass-storage resource
   match and load the stack (≤ 11 s waited); `AppleUSBXHCI`'s kext loaded by identifier and its metaclass looked up (logged).
 - **Nub** (QcomDwc3's `QcomDwc3Nub` facts, written anew): `PianoUsbHostNub : IOService`, device memory 0 = `0xa600000 + 0x8000`,
-  name `usb-host0`, `bus-number` = 4 zero bytes, attached to the platform expert. Interrupt source 0 (level): `registerInterrupt`
-  attaches SPI 133 through `PianoIrq.h`'s `SpiLine` (ArmCpu's `armcpu_spi_attach`: one handler per INTID, no detach, no mask), then
-  masks it; `enableInterrupt`/`disableInterrupt` write the distributor's ISENABLER/ICENABLER bit (write-one, no read-modify-write:
-  our kernel has no `armcpu_spi_mask`); the handler calls the registered action (IOFilterInterruptEventSource's) in primary context;
-  a storm (20000 entries in 100 ms) disables the line for good. `-irq=0`, or an attach that fails (PianoDwc3's `piano-usb-irq=1` owns
-  the INTID), polls: a thread calls the action every 1 ms while it is enabled, interrupts off around it.
+  name `usb-host0`, `bus-number` = 4 zero bytes, attached to the platform expert. Interrupt source 0 uses SPI 133. A host loan
+  binds its callback to PianoDwc3's shared route after the gadget releases it. Standalone level 6 attaches the route itself.
+  IOKit enable and disable control the GIC distributor mask. The primary handler calls Apple's filter, and masks the route
+  immediately if the glue clocks are off. The watchdog requires three 20 ms observations of enabled xHCI interrupts pending
+  without delivery before calling the filter once and retrying SPI 133. Apple owns the event ring.
 - **Attach**: `-attach=1` registers the nub and waits ≤ 10 s for a client (the codeless personality of §5.2a); `-attach=2` allocates
   `AppleUSBXHCI` by name and calls init (IOClass/IOProviderClass/CFBundleIdentifier table), attach and start itself (QcomDwc3's
   start of its subclass, without one), logging the allocation and start results; `-attach=0` makes the nub only.
@@ -666,7 +665,6 @@ real Apple loans require `piano-sleep-cancel=1`.
 | `piano-usbhost-slots=N` | 8 | MaxSlotsEn of our probe |
 | `piano-usbhost-attach=0/1/2/3` | 1 | level 6: the nub only, the personality, an allocation by name, **3** the personality and then the allocation if nothing matched within 10 s (one boot answers both) |
 | `piano-usbhost-a2=0/1` | 1 | level 6: 0 Apple's `AppleUSBXHCI` itself (path A1); 1 our `PianoXhciHost` subclass (path A2, §5.4), which needs a `PIANO_USBHOST_A2=1` collection |
-| `piano-usbhost-irq=0/1` | 1 | level 6: polled every 1 ms, SPI 133 (polled anyway when the INTID is taken) |
 | `piano-usbhost-probe=0/1` | 1 | level 6: our No-Op probe before Apple's driver (and in `-handoff=6`'s host sessions) |
 | `piano-usbhost-handoff=0/5/6` | 0 | levels 3/4: **the role switch**: 0 the decision published only ("would switch"); 5 host sessions with our probe; 6 with Apple's xHCI on the nub (`PIANO_USBHOST_STACK=1`). With `piano-usb>=2` it also needs PianoDwc3's `piano-usb-handoff=1`, else refused at start |
 | `piano-usbhost-debounce=MS` | 1000 | levels 3/4: how long the decision must read host before the switch (at most 10000); device is at once |
@@ -822,10 +820,9 @@ should be below 4 GiB), a code other than 1 (a TRB the controller rejects).
 |---|---|---|
 | H6a `out/ram-usbhost6` | `PIANO_USBHOST_STACK=1 PIANO_RESET_AFTER=420 PIANO_EXTRA_ARGS="piano-usb=0 piano-usbhost=6 piano-usbhost-delay=30 piano-usbhost-watch=300" tooling/k27/build-native-image.sh && rm -rf out/ram-usbhost6 && cp -R out/ram out/ram-usbhost6` | the probe PASS, the stack loading through the gate, the nub, whether `AppleUSBXHCI` attaches through the codeless personality and what it does to the controller |
 | H6b `out/ram-usbhost6d` | as H6a with `piano-usbhost-attach=2` | the class allocated by name: an abstract class, or `start` refusing our provider, shows here (the A2 decision point) |
-| H6c `out/ram-usbhost6p` | as H6a with `piano-usbhost-irq=0` | the same with the interrupt polled (separates an interrupt problem from the rest) |
 | H6d `out/ram-usbhost6b` | as H6a with `piano-usbhost-smmu=1` | Apple's xHCI on the non-coherent bypass bank (expected to fail after the first commands: the coherency evidence) |
 
-Expected H6a lines after the survey and the switch (as H5a's, with `smmu=2` and `level 6: attach=1 irq=1 probe=1`):
+Expected H6a lines after the survey and the switch (as H5a's, with `smmu=2` and `level 6: attach=1 probe=1`):
 
 ```
 PianoUsbHost: smmu: stream 0x40: identity map of DRAM from 2 GiB, write-back inner shareable (coherent) (groups G banks 83; slot S bank 81; table 0x…; sctlr 00001027 fsr 00000000)
@@ -990,7 +987,7 @@ and do not read that as a touch regression. The 900 s reset timer returns the pr
 |---:|---|---|
 | 1 | Is the A2 subclass in the collection, and is its instance size the original's? | `PianoXhciHost: linked (AppleUSBXHCI subclass, 3 overrides: …; instance size 3976 bytes, the original's)` at boot. 3976 = `0xf88`. No line → the image was not built with `PIANO_USBHOST_A2=1` |
 | 2 | Does the kernel start the A2 kext at all (the collection links AppleUSBXHCI and IOUSBHostFamily at boot for it)? | the same line, before any `PianoUsbHost:` stage; a panic in `OSKext::load` instead would name the kext |
-| 3 | Does level 6 pick our class? | `PianoUsbHost: level 6: attach=3 irq=1 probe=1 a2=1 (our own subclass: slot 292 power on, slot 419 read64 low-high, slot 421 write64 high-low)` and `PianoXhciHost: kext load 0x0, class registered (instance size 3976) (path A2: …)` |
+| 3 | Does level 6 pick our class? | `PianoUsbHost: level 6: attach=3 probe=1 a2=1 (our own subclass: slot 292 power on, slot 419 read64 low-high, slot 421 write64 high-low)` and `PianoXhciHost: kext load 0x0, class registered (instance size 3976) (path A2: …)` |
 | 4 | Does the hardware path still pass before Apple's code runs (the H5 gate: the switch, HCRST, the rings, the No-Op)? | `PianoUsbHost: No-Op: event …: type 33 code 1 for TRB 0x… …: PASS`, then `xHCI stop before our subclass of Apple's driver: halted and reset: … ok`. A failure here is an H5 regression, not an A2 result: read §8.1's failure table |
 | 5 | Does the identity-mapped SMMU bank still come up? | `PianoUsbHost: smmu: stream 0x40: identity map of DRAM from 2 GiB, write-back inner shareable (coherent) …` |
 | 6 | Does IOKit matching find our personality on the nub? | `PianoUsbHost: attach: a client on the nub` then `attach: client PianoXhciHost, power state N`. If not: `no client within 10 s …: allocating the class by name now (piano-usbhost-attach=3)` followed by `attach: PianoXhciHost allocated (3976 bytes), init 1, start true|FALSE` — the same boot then also answers whether `start()` accepts this nub |
@@ -998,7 +995,7 @@ and do not read that as a touch regression. The 900 s reset timer returns the pr
 | 8 | **Does the 64-bit write override get used, and in the right order?** (the A2 reason) | `PianoXhciHost: write64 #1 base 0x… +0x30 = 0x… (high 0x… first, then low 0x…)` … up to #8, and `read64 #…` lines. The offsets should be the ring registers (DCBAAP `+0x30`, CRCR `+0x38`, ERSTBA `+0x30` of the interrupter, ERDP `+0x38`); **no `write64` line at all** means Apple's driver never used the 64-bit accessor (then the DCBAAP/ERSTBA values of question 9 say whether it wrote the halves itself). The `base` value is the second thing to read here: that the accessor's base argument is the mapped register window is **inferred** from QcomDwc3; an implausible value, or a fault at the first 64-bit access, means it is something else |
 | 9 | Are Apple's structures where we can see them, and does the controller run? | `PianoUsbHost: Apple xHCI +0 s: USBCMD 0000000… USBSTS … PORTSC … DCBAAP 0x… ERSTBA 0x… ERDP 0x…; power state N; USB devices 0 …`. Read USBCMD bit 0 (RS) and USBSTS bit 0 (HCH). Require running with HCH clear. Rings above 4 GiB with correct high halves are the strongest evidence the override works |
 | 10 | Does the power override hold (A1's third risk)? | `power state 3` in every `Apple xHCI +…` line for the whole watch, and `USBCMD` keeping RS 1 (A1 was expected to idle to off) |
-| 11 | Does the interrupt line work or does it have to be polled? | The `xHCI IRQ +…` lines show `interrupt SPI 133: N entries …` growing. `0 entries` with events arriving means the poll fallback is doing the work (`piano-usbhost-irq=0` isolates it) |
+| 11 | Does SPI 133 deliver completions? | The `xHCI IRQ +…` entry count grows during I/O. Stall and rescue counts stay at zero on a healthy route. |
 | 12 | Did anything of Apple's stack load that should not have? | `PianoUsbHost: stack: AppleUSBHostResources up (IOUSBHostFamily loaded through the gate)` is expected; no `IOUSBMassStorageDriver`/hub/HID matching lines before a device is attached |
 | 13 | The summary, for the result table | `PianoUsbHost: host summary: switch ok \| probe PASS \| nub up \| PianoXhciHost attached \| USB devices 0 (last 0000:0000) \| interrupt SPI 133 \| host kept` |
 | 14 | Did the RAM boot reach userspace and return to fastboot? | `piano-boot-guard: piano-reset-after=900 owns the watchdog and the restart reason: the guard stays off` (if the profile enables the guard), `NativeRamBlock: Data store state` 1/3 (volatile, **never** 2), the Wi-Fi and charging lines, and the return to fastboot at 900 s |
@@ -1032,9 +1029,8 @@ controller for its own device mode). Later, the role manager (H8) returns the co
    it take its provider's IOMapper? → H6a/H6b (`attach:` lines; DCBAAP/ERSTBA read from our side; no mapper is offered yet).
 6. The `gAppleARMUSBCable*` values IOAccessoryManager and IOUSBHostFamily expect → H6 (`stack: resource AppleUSBCableType`); the
    names are known (link report), the type and values in `UsbCableKeys.cpp` are inferred.
-7. One SPI 133 for both roles with no detach/mask in our ArmCpu → **prepared**: the nub attaches it only when PianoDwc3 did not
-   (`piano-usb-irq=1`), masks it at the distributor between enables, and polls otherwise; a shared dispatcher (H8) or
-   `armcpu_spi_mask` in the kernel (UniXNU's newer ArmCpu) when both roles live in one boot.
+7. SPI 133 is shared between both roles. A controller reset or role change waits for the previous callback to drain. Host return
+   keeps completion IRQs available during normal Apple termination and masks and drains them before stopping xHCI.
 8. The OTG re-plug quirk: reproduce at H8 with the DSP's own state (0x21020) logged.
 9. Does the identity-mapped stage 1 bank work under Gunyah on piano (only bypass banks are proven natively: NativeUfs, PianoDwc3),
    and does our level 5 probe still pass with the master coherent and our rings non-cacheable (mixed attributes)? → H6a's `smmu:`
@@ -1145,7 +1141,7 @@ piano-power-otg=0 piano-power-cp=0 piano-power-mipps=0
    ```text
    piano-usb=2 piano-usb-net=1 piano-usb-handoff=1 piano-usb-smmu=2
    piano-usbhost=4 piano-usbhost-delay=0 piano-usbhost-handoff=6 piano-usbhost-a2=1
-   piano-usbhost-smmu=2 piano-usbhost-attach=1 piano-usbhost-probe=1 piano-usbhost-irq=0
+   piano-usbhost-smmu=2 piano-usbhost-attach=1 piano-usbhost-probe=1
    piano-usbhost-debounce=1000 piano-usbhost-back=30 piano-usbhost-period=1000
    piano-usbhost-sinkhost=0 piano-usbhost-test-loan=0 piano-usbhost-uor=0
    ```
@@ -1160,7 +1156,7 @@ piano-power-otg=0 piano-power-cp=0 piano-power-mipps=0
    ```text
    piano-usb=0 piano-usb-handoff=0
    piano-usbhost=6 piano-usbhost-a2=1 piano-usbhost-delay=30 piano-usbhost-attach=1
-   piano-usbhost-probe=1 piano-usbhost-smmu=2 piano-usbhost-utmi=1 piano-usbhost-irq=0 piano-usbhost-reset=0
+   piano-usbhost-probe=1 piano-usbhost-smmu=2 piano-usbhost-utmi=1 piano-usbhost-reset=0
    piano-usbhost-handoff=0 piano-usbhost-test-loan=0 piano-usbhost-uor=0
    piano-usbhost-watch=60 piano-usbhost-period=1000 piano-usbhost-back=60
    ```
