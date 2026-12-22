@@ -125,14 +125,11 @@ if [ "$KC_ONLY" != 1 ]; then
 # takes (out/adt/piano-k27.adt) never has it (build-esp.py refuses one that does).
 ADT_OUT=out/adt/piano-k27.adt
 if [ -n "${PIANO_SENSOR_PACK:-}" ]; then ADT_OUT=out/adt/piano-k27-addon.adt; export PIANO_SENSOR_PACK; fi
-# No RAM profile input (IMPL-WP8): one image line for 8, 12, 16 and 24 GB. A 0006 DarwinBoot probes the unit's own memory at
+# One image line serves 8, 12, 16 and 24 GB. A 0006 DarwinBoot probes the unit's own memory at
 # boot (firmware/patches/darwinboot/0006), the kernel sizes its budgets from the memory it manages (k27 0137) and the kexts
 # are clients of the VM, so out/adt/piano-k27.adt is the universal ADT on every unit (the old-FD fallback's static line plus the
 # memory-plan placeholders, tooling/adt/make-piano-adt.py). The capacities are fixtures (tooling/adt/fixtures/*.json), never an
-# image's source. PIANO_RAM_PROFILE is refused, not ignored: a value left in a shell must not pass as if it still selected an image.
-if [ -n "${PIANO_RAM_PROFILE:-}" ]; then
-  echo "PIANO_RAM_PROFILE=$PIANO_RAM_PROFILE: no longer an input (IMPL-WP8: one image for every capacity, the FD probes the unit). Unset it." >&2; exit 1
-fi
+# image's source.
 # PIANO_RAM_WINDOW=BYTES: XNU's RAM window request of this build's ADT (else the universal ADT's old-FD fallback request,
 # tooling/adt/ram_profiles.py OldFdFallback: 5114 MiB, the one line an FD before 0006 serves on every capacity). It moves the
 # request only: the DRAM range and /pram stay the ADT's, and a 0006 FD replaces all of it from the live probe.

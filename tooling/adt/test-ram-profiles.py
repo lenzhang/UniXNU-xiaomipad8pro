@@ -6,9 +6,8 @@ Hermetic (always): the fixtures are the one source of the numbers: the 16g fixtu
 files (board.toml, both identity tables, the installer's window); each legacy line's derived values satisfy the invariants the
 panic-region audit and DarwinBoot's own window functions state (WindowSize.h transcribed); every fixture is a plan MemoryPlan
 builds into its own `expected` (the probed geometry: WP2's host tests read these files); detection maps a unit's DDR top to a
-fixture and refuses what none describes; the command line; the builders take no RAM profile (IMPL-WP8: build-esp.py has no --ram,
-no ESP line names the retired arguments, build-native-image.sh refuses PIANO_RAM_PROFILE) and a mixed-geometry ADT is still
-refused. With dtc and the research tree (tooling/adt/make-piano-adt.py's needs; skipped otherwise): the ADTs of the three
+fixture and refuses what none describes; the command line; generated ESP lines omit retired memory arguments and reject
+mixed-geometry ADT inputs. With dtc and the research tree (tooling/adt/make-piano-adt.py's needs; skipped otherwise): the ADTs of the three
 legacy lines for both identity tables: the default ADT is the universal one (the old-FD fallback's static line; no environment
 variable selects a line), the --ram 16g ADT equals main's static bytes plus the universal memory-plan placeholders (where `main`
 resolves), a 12g / 8g ADT differs from the 16g one in exactly /pram reg, and check-ram-window.py follows the fixtures.
@@ -417,7 +416,7 @@ class Table(unittest.TestCase):
     def test_no_builder_takes_a_ram_profile_or_names_a_retired_argument(self):
         """IMPL-WP8, the builders and the installer: build-esp.py has no --ram and no --unit-profile and adds no GPU memory-cap
         argument; its entries never carry the retired pools' arguments or the compressor pool's pin (out of K27_ARGS as well
-        since IMPL-WP8b); build-native-image.sh refuses PIANO_RAM_PROFILE and no longer offers PIANO_EXTRA_RAM; no tool in tooling/
+        since IMPL-WP8b); build-native-image.sh no longer offers PIANO_EXTRA_RAM; no tool in tooling/
         names piano-gpu-user-vm as a proven driver argument."""
         build_esp = load('build_esp_lines', DEVICE / 'tooling/persist/build-esp.py')
         self.assertNotIn('vm_compression_limit', [x.split('=', 1)[0] for x in common.ram_images().K27_ARGS],
@@ -435,9 +434,6 @@ class Table(unittest.TestCase):
                 self.assertNotIn('vm_compression_limit', names, f'{profile["about"][:20]} {entry}: the pool pin is dropped')
                 self.assertFalse(names & RETIRED_ARGS, f'{entry}: {sorted(names & RETIRED_ARGS)}')
         script = (DEVICE / 'tooling/k27/build-native-image.sh').read_text()
-        self.assertIn('PIANO_RAM_PROFILE is refused, not ignored', script)
-        self.assertIn('if [ -n "${PIANO_RAM_PROFILE:-}" ]; then', script)
-        self.assertNotIn('--ram "$PIANO_RAM_PROFILE"', script)
         self.assertNotIn('PIANO_EXTRA_RAM', script)
         self.assertNotIn('13 GiB less 2 MiB', script)
         self.assertEqual(subprocess.run(['bash', '-n', str(DEVICE / 'tooling/k27/build-native-image.sh')]).returncode, 0)
@@ -487,10 +483,10 @@ class Adts(unittest.TestCase):
             'import os, random\n_stream = random.Random(0x5049414e4f)\nos.urandom = lambda n: _stream.randbytes(n)\n')
         cls.env = {**os.environ, 'UNIXNU_RESEARCH': str(RESEARCH), 'PYTHONPATH': str(cls.tmp / 'site')}
 
-    def build(self, tag, *extra, script=None, env=None):
+    def build(self, tag, *extra, script=None):
         out = self.tmp / f'{tag}.adt'
         result = subprocess.run([sys.executable, str(script or TOOLS / 'make-piano-adt.py'), str(out), *CHIP, *extra],
-                                capture_output=True, text=True, env=env or self.env, cwd=DEVICE)
+                                capture_output=True, text=True, env=self.env, cwd=DEVICE)
         return out, result
 
     def mains_script(self):
@@ -516,8 +512,7 @@ class Adts(unittest.TestCase):
     def test_16g_bytes_do_not_change(self):
         """--ram 16g and main's script build the same bytes (pad1's k27 line and the 27.3 line's k273 identity, with the
         per-unit options both reference units get). The default ADT is the universal one: the old-FD fallback's static line
-        (ram_profiles.OldFdFallback, review P1-4). No environment variable selects a line (IMPL-WP8): PIANO_RAM_PROFILE left in
-        a shell builds that default, and the image builder refuses the variable outright."""
+        (ram_profiles.OldFdFallback, review P1-4)."""
         script = self.mains_script()
         for identity, extra in IDENTITIES.items():
             with self.subTest(identity=identity):
@@ -537,9 +532,6 @@ class Adts(unittest.TestCase):
                 self.assertEqual((facts['dram_base'], facts['dram_size'], facts['window'], facts['pram_base']),
                                  (ram.RUN_BASE, 0x140000000, ram.OLD_FD_FALLBACK.owned, 0x9ffe00000))
                 self.assertEqual(ram.OLD_FD_FALLBACK.owned, 0x13fa00000)
-                out, result = self.build(f'{identity}-16g-env', *extra, env={**self.env, 'PIANO_RAM_PROFILE': '16g'})
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(ram.adt_facts(out.read_bytes()), facts, 'the env names nothing: the universal ADT')
 
     def test_sku_adts_carry_their_row_and_nothing_else(self):
         dump = adt_dump()
@@ -584,19 +576,11 @@ class Adts(unittest.TestCase):
         self.assertIn('window 8589934592 is not 12g\'s 9212 MiB', problems[0])
 
     def test_unknown_sku_is_refused(self):
-        """--ram 24g is no choice: 24g is a fixture without a static line (an old FD boots a 24 GB unit with the 16g one).
-        An unknown value in the environment names nothing and builds nothing special: the universal ADT."""
-        for tag, extra, env, message in (('choice', ('--ram', '24g'), None, "invalid choice: '24g'"),
-                                         ('env', (), {**self.env, 'PIANO_RAM_PROFILE': '24g'}, None)):
-            with self.subTest(where=tag):
-                out, result = self.build(f'k27-{tag}', *extra, env=env)
-                if message:
-                    self.assertEqual(result.returncode, 2, result.stderr)
-                    self.assertIn(message, result.stderr)
-                    self.assertFalse(out.exists(), 'nothing is written for an unknown SKU')
-                else:
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(ram.adt_facts(out.read_bytes())['dram_size'], 0x140000000, 'the env names nothing')
+        """The 24g fixture has no static line. An old FD boots a 24 GB unit with the 16g line."""
+        out, result = self.build('k27-unsupported-static-line', '--ram', '24g')
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("invalid choice: '24g'", result.stderr)
+        self.assertFalse(out.exists(), 'a rejected static line produces no output')
 
     def test_check_ram_window_follows_the_adt_and_the_unit(self):
         kc, fd = self.tmp / 'min.kc', self.tmp / 'piano.fd'

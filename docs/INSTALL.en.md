@@ -50,9 +50,8 @@ probe's input and the plan it must give; the MemoryPlan host tests build from th
 | `12g-inferred` | `0xb00000000` | 10 GiB | `0xaffe00000` | 9212 MiB | **not verified on a real unit**: inferred from the SM8750 12 GB maps on disk |
 | `8g-inferred` | `0xa00000000` | 6 GiB | `0x9ffe00000` | 5116 MiB | **not verified on a real unit**: inferred by address arithmetic only |
 
-- **Build:** no RAM input is needed. `PIANO_RAM_PROFILE` is no longer an input: left in a shell it stops
-  `tooling/k27/build-native-image.sh` with the reason instead of quietly selecting another image, and `build-esp.py` has no `--ram`.
-  `make-piano-adt.py --ram 8g|12g|16g` only makes a static line for fixtures and an FD before 0006.
+- **Build:** the native image uses the universal ADT and DarwinBoot probes RAM at boot.
+  `make-piano-adt.py --ram 8g|12g|16g` makes a static line for fixtures and an FD before 0006.
 - **The capacity is decided by the tablet's own device tree** (XBL trains the DDR, ABL writes `/memory` from it), never by
   `hw.memsize` and never by a guess. On Android, no root needed:
 

@@ -39,8 +39,8 @@ what a builder, an installer and a user meet. The pages from [History](#history)
 
 ## What a builder meets
 
-- **No RAM input.** `tooling/k27/build-native-image.sh` builds the universal ADT (`out/adt/piano-k27.adt`) and refuses
-  `PIANO_RAM_PROFILE`; `tooling/persist/build-esp.py` has no `--ram` and no unit profile. `tooling/adt/make-piano-adt.py --ram
+- **Universal ADT.** `tooling/k27/build-native-image.sh` builds `out/adt/piano-k27.adt` for the FD's live memory probe.
+  `tooling/adt/make-piano-adt.py --ram
   8g|12g|16g` only writes a static legacy line for a fixture or an FD before 0006.
 - **The capacities are fixtures.** `tooling/adt/fixtures/*.json`: the probe's input and the plan it must give, for 16 GB
   (measured) and 24, 12 and 8 GB (inferred; no unit gave those maps). MemoryPlan's host tests build from them.

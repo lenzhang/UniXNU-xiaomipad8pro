@@ -193,8 +193,7 @@ def main():
     # or ESP booted by an FD whose DarwinBoot lacks firmware/patches/darwinboot/0001 (it refuses more than 8 GiB).
     p.add_argument('--ram-window', type=lambda v: int(v, 0), help='bytes, 2 MiB steps, 256 MiB to 13 GiB')
     # The legacy static line of one capacity (tooling/adt/fixtures/*.json: 8g, 12g, 16g): a fixture ADT, or the static values an
-    # FD before 0006 uses as they are. Never an image's selector (IMPL-WP8): build-native-image.sh, build-esp.py and the
-    # installer take no --ram and no PIANO_RAM_PROFILE. 24g has no static line (an old FD boots a 24 GB unit with the 16g line).
+    # FD before 0006 uses as they are. The image builders use the universal ADT. An old FD boots a 24 GB unit with the 16g line.
     p.add_argument('--ram', choices=ram_profiles.legacy_names(),
                    help='that capacity\'s legacy static line instead of the universal ADT\'s old-FD fallback: fixtures and an FD '
                         'before 0006, never an image selector; 12g and 8g are not verified on a real unit')

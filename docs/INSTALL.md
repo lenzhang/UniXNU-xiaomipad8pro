@@ -45,8 +45,8 @@
 | `12g-inferred` | `0xb00000000` | 10 GiB | `0xaffe00000` | 9212 MiB | **未在真机上验证**：按磁盘上 SM8750 12 GB 机型的内存图推断 |
 | `8g-inferred` | `0xa00000000` | 6 GiB | `0x9ffe00000` | 5116 MiB | **未在真机上验证**：只按地址算术推断 |
 
-- **构建：** 不需要任何 RAM 输入。`PIANO_RAM_PROFILE` 不再是输入：留在 shell 里会让 `tooling/k27/build-native-image.sh` 报错退出，
-  而不是悄悄选出另一个镜像；`build-esp.py` 没有 `--ram`。`make-piano-adt.py --ram 8g|12g|16g` 只为夹具和旧 FD 生成一条静态线。
+- **构建：** 原生镜像使用通用 ADT，由 DarwinBoot 在启动时探测 RAM。
+  `make-piano-adt.py --ram 8g|12g|16g` 只为夹具和旧 FD 生成一条静态线。
 - **设备的容量**由它自己的设备树决定（XBL 训练 DDR，ABL 据此写入 `/memory`），不看 `hw.memsize`，也不猜。Android 下无需 root：
 
   ```sh
