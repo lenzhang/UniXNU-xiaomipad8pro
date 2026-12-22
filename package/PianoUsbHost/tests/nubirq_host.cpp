@@ -4,6 +4,7 @@
 // appleDown()'s teardown drain still latches and refuses a late enable until appleUp() reopens.
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. nubirq_host.cpp -o /tmp/nubirq_host && /tmp/nubirq_host
 #include "NubIrqGate.h"
+#include "../../common/UsbCompletionIrq.h"
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -50,8 +51,75 @@ struct Nub {
 static int handled;
 static void handler(Nub *) { ++handled; }
 
+// The router lock serializes these operations, but a selected callback runs
+// unlocked. Interleave close, an arriving level, and the next owner's enable
+// at the same boundaries used by the two drivers.
+static void sharedCompletion()
+{
+  using namespace pianousb;
+  CompletionHandler gadget = [] {};
+  CompletionHandler host = [] {};
+  CompletionIrqRoute route;
+  Nub nub;
+  CHECK(nub.registerIrq(handler));
+  CHECK(route.bind(gadget) && route.arm(gadget, true));
+  CHECK(route.select() == gadget);
+  CHECK(route.close(gadget) && !route.bind(host));
+  CHECK(!route.select());   // the host's level arrives during the drain
+  route.complete();
+  CHECK(route.bind(host) && !route.select());   // still masked until Apple enables the source
+  CHECK(nub.gate.enable([&] { CHECK(route.arm(host, true)); }));
+  auto pending = route.select();
+  CHECK(pending == host);
+  handled = 0;
+  if (pending == host && nub.gate.enter()) {
+    nub.action(&nub);
+    nub.gate.leave();
+  }
+  CHECK(handled == 1 && nub.polls == 0);   // interrupt completes before the watchdog
+  CHECK(nub.gate.teardownDrained([&] { CHECK(route.arm(host, false)); }));
+  CHECK(route.close(host) && !route.bind(gadget));   // the outer SPI dispatch still has to leave
+  CHECK(!nub.enableIrq() && !route.select());
+  route.complete();
+  CHECK(route.bind(gadget) && route.arm(gadget, true) && route.select() == gadget);
+  route.complete();
+  CHECK(route.close(gadget) && route.idle());
+}
+
+static void completionFallback()
+{
+  using namespace pianousb;
+  CompletionHandler host = [] {};
+  for (unsigned failure = 0; failure != 4; ++failure) {
+    CompletionIrqRoute route;
+    Nub nub;
+    CHECK(nub.registerIrq(handler) && nub.enableIrq());
+    const bool attached = failure != 0;
+    const uint32_t readback = failure == 1 ? 1u : 3u;
+    const bool irq = attached && completionIrqReadback(readback);
+    if (irq) {
+      CHECK(route.bind(host) && route.arm(host, true));
+      if (failure == 2) {
+        CHECK(!silentCompletionIrq(4, 5, true));   // in-flight IRQ beats the watchdog
+        CHECK(!silentCompletionIrq(4, 4, false));  // an idle controller stays in IRQ mode
+        CHECK(silentCompletionIrq(4, 4, true));
+      } else {
+        auto storm = pianoirq::stormGuard(100, 3);
+        CHECK(!storm.stray(1) && !storm.stray(2) && !storm.stray(3) && storm.stray(4));
+      }
+      CHECK(route.trip(host) && route.arm(host, true) && !route.select());
+    } else {
+      CHECK(!route.select());   // no qualified line
+    }
+    const int before = handled;
+    CHECK(nub.poll() && nub.polls == 1 && handled == before + 1);
+  }
+}
+
 int main()
 {
+  sharedCompletion();
+  completionFallback();
   // Apple's start sequence: a source is built and freed, then built again and enabled.
   {
     Nub n;
