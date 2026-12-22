@@ -21,6 +21,7 @@
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -I.. usb_cold_host.cpp ../UsbIdentity.cpp -o /tmp/usb_cold_host && /tmp/usb_cold_host [v]
 #include "UsbCold.h"
 #include "Dwc3Gadget.h"
+#include "../../common/UsbCompletionIrq.h"
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -1011,6 +1012,31 @@ static void testWatch()
   CHECK(cap.step(200000, false) == WatchDo::coldStart && cap.waitMs == kWatchMaxMs);
 }
 
+static void testRestartDrain()
+{
+  CompletionIrqRoute line;
+  const auto handler = +[] {};
+  CHECK(line.bind(handler) && line.arm(handler, true) && line.select() == handler);
+  uint64_t ms = 0;
+  uint64_t completesAt = 2000;
+  const auto drain = [&] {
+    return waitForCompletionDrain([&] { return line.quiesce(handler); }, [&] { return ms; }, [&] {
+      if (++ms == completesAt) line.complete();
+    }, 1000);
+  };
+  unsigned resets = 0;
+  const auto restart = [&] { ++resets; return true; };
+  CHECK(restartAfterIrqDrain(drain, restart) == RestartResult::deferred);
+  CHECK(ms == 1000 && !resets && line.owner == handler && !line.armed && line.inFlight == 1);
+  // The original gadget keeps its owner and can service the next transfer.
+  line.complete();
+  CHECK(line.arm(handler, true) && line.select() == handler);
+  completesAt = ms + 2;   // delayed past the old 1 ms bound
+  CHECK(restartAfterIrqDrain(drain, restart) == RestartResult::restarted);
+  CHECK(resets == 1 && !line.armed && !line.inFlight);
+  CHECK(restartAfterIrqDrain(drain, [] { return false; }) == RestartResult::takeoverFailed);
+}
+
 static void testWhyText()
 {
   char buf[480];
@@ -1043,6 +1069,7 @@ int main(int argc, char **argv)
   testArguments();
   testSharedIdentityBoot();
   testWatch();
+  testRestartDrain();
   testWhyText();
   if (failures) {
     std::printf("usb_cold_host: %d FAILED\n", failures);

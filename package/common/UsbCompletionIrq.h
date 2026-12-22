@@ -60,7 +60,22 @@ struct CompletionIrqRoute {
     owner = nullptr;
     return true;
   }
+  bool quiesce(CompletionHandler handler)
+  {
+    return idle() || (arm(handler, false) && !inFlight);
+  }
 };
+
+template <class Quiesce, class Now, class Sleep>
+bool waitForCompletionDrain(Quiesce quiesce, Now now, Sleep sleep, uint32_t timeoutMs)
+{
+  const uint64_t deadline = now() + timeoutMs;
+  while (!quiesce()) {
+    if (now() >= deadline) return false;
+    sleep();
+  }
+  return true;
+}
 
 #ifdef KERNEL
 inline constexpr char kUsbCompletionIrqFunction[] = "PianoUsbCompletionIrq";
@@ -125,6 +140,15 @@ class UsbCompletionLine {
     Held held(lock_);
     if (route_.close(handler)) setEnabled(false);
     return route_.idle();
+  }
+  bool quiesce(CompletionHandler handler)
+  {
+    if (!lock_) return true;
+    Held held(lock_);
+    const bool before = route_.armed;
+    const bool drained = route_.quiesce(handler);
+    if (before && !route_.armed) setEnabled(false);
+    return drained;
   }
   bool idle()
   {

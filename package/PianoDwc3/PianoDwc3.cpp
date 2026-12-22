@@ -2436,6 +2436,14 @@ bool drainDeviceIrq()
   return gCompletionLine.drain(coreInterrupt);
 }
 
+bool quiesceDeviceIrq(uint32_t timeoutMs)
+{
+  const auto quiesce = [] { return gCompletionLine.quiesce(coreInterrupt); };
+  quiesce();
+  maskDeviceEvents();
+  return waitForCompletionDrain(quiesce, [] { return nowNs() / 1000000; }, [] { IOSleep(1); }, timeoutMs);
+}
+
 void irqOff(const char *why)
 {
   setIrqMode(false);
@@ -2678,23 +2686,22 @@ bool takeoverRetry(bool coldStart, bool prepared = false)
 }
 
 // The link watch's or the monitor's cold start, on the USB thread between passes (awake, not lent): the device controller stopped (a
-// host sees a detach), the test hook if asked, the state read and reported, the cold start and the takeover. False: no takeover went
-// through (the caller stops touching the core).
-bool coldRestart(uint32_t sim, const char *why)
+// host sees a detach), the test hook if asked, the state read and reported, the cold start and the takeover.
+cold::RestartResult coldRestart(uint32_t sim, const char *why)
 {
-  note("cold restart (%s): the device controller stopped, then%s the cold start and the takeover", why, sim ? " the test hook," : "");
-  if (!drainDeviceIrq()) return false;
-  if (glueClocked()) {
-    gGadget.halt(100);
-    gHal.wr(dwc3::GEVNTSIZ, dwc3::GEVNTSIZ_INTMASK | Layout::kEventBytes);
-    gHal.barrier();
-  }
-  gGadget.abandonSession();
-  (void)coldDecide(sim);
-  const bool ok = takeoverRetry(true);
-  if (ok) startDeviceIrq();
+  const auto result = cold::restartAfterIrqDrain([] { return quiesceDeviceIrq(1000); }, [&] {
+    note("cold restart (%s): stopping the device, then%s the cold start and the takeover", why, sim ? " the test hook," : "");
+    if (glueClocked()) gGadget.halt(100);
+    gGadget.abandonSession();
+    (void)coldDecide(sim);
+    if (takeoverRetry(true)) return true;
+    drainDeviceIrq();
+    return false;
+  });
+  if (result == cold::RestartResult::deferred)
+    note("cold restart (%s) deferred: interrupt still in flight; keeping the gadget running", why);
   gWatch.restarted(nowNs() / 1000000);
-  return ok;
+  return result;
 }
 
 // A single attempt, with the glue clocked and the USB thread awake.
@@ -2789,12 +2796,13 @@ void usbThread(void *prepared, wait_result_t)
           gHal.note("cold: link watch: a host reset the device: the watch ends (%u cold starts this boot)", gWatch.colds);
       }
       if (why) {
-        const bool ok = coldRestart(sim, why);
+        const auto result = coldRestart(sim, why);
+        if (result == cold::RestartResult::deferred) continue;
         gRecovery.clear();
         faultParked = false;
         lastReport = nowNs();
         lastActivity = lastEvent = lastReport / 1000000;
-        if (!ok) {
+        if (result == cold::RestartResult::takeoverFailed) {
           parkPowerState();
           if (!gArgs.handoff) {
             note("cold restart: no takeover went through; the controller is left as it is for the rest of the boot");

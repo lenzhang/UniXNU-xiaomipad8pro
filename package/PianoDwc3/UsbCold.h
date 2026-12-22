@@ -70,6 +70,15 @@
 namespace pianousb {
 namespace cold {
 
+enum class RestartResult : uint8_t { deferred, restarted, takeoverFailed };
+
+template <class Drain, class Restart>
+RestartResult restartAfterIrqDrain(Drain drain, Restart restart)
+{
+  if (!drain()) return RestartResult::deferred;
+  return restart() ? RestartResult::restarted : RestartResult::takeoverFailed;
+}
+
 // --------------------------------------------------------------------------------------------------------- the boot arguments
 // piano-usb-cold: 0 the inherited state only (the takeover of before, no cold start, no link watch), 1 always the cold start, auto
 // (the default) the cold start when inspect() finds the inherited state is not a running device controller, plus the link watch.
