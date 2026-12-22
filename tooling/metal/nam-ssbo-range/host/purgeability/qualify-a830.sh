@@ -19,8 +19,9 @@ out=$(cd "$3" && pwd -P)
 
 gpu_layout() {
     ioreg -r -n NativeAdrenoGpu -l | awk '/"NativeAdrenoClient(VaEndMiB|InputBits)" = /' > "$out/gpu-va.txt"
-    grep -Eq '"NativeAdrenoClientVaEndMiB" = 52428[78]$' "$out/gpu-va.txt" &&
-        grep -Eq '"NativeAdrenoClientInputBits" = 39$' "$out/gpu-va.txt" || fail '512 GiB client aperture readback'
+    # The SMMU's whole 48-bit input: 26213 places, the last window ends at 262142 GiB.
+    grep -Eq '"NativeAdrenoClientVaEndMiB" = 268433408$' "$out/gpu-va.txt" &&
+        grep -Eq '"NativeAdrenoClientInputBits" = 48$' "$out/gpu-va.txt" || fail '256 TiB client aperture readback'
 }
 
 boot_log() {

@@ -18,8 +18,8 @@ upstream docs/inputs/regs (not published)); it is not a failure to report as kno
 
 test_userclient runs whole in both passes since 2026-11-12: its iPadOS client lists and upstream's 16 GiB window layout are left out of
 the ADRENO830_MACOS pass (the macOS lists have their structural check, macos_lists below: every entry matches as proc_selfname gives
-it, at 16 and 19 characters; the large list is part of the grant list; WindowServer is granted and is not a large client; iPadOS's
-names are absent; macOS's window table has tests/test_vamap.cpp).
+it, at 16 and 19 characters; WindowServer is granted; iPadOS's names are absent; macOS's places have tests/test_vamap.cpp and
+tests/test_places.cpp).
 Then the board's own portable tests (package/PianoA830/board/tests: the LLCC island slice, the GPU ceiling slots).
 Exit 1 on any other failure.
 """
@@ -62,22 +62,13 @@ int main()
         check(NativeAdrenoListNamesProcess(NativeAdrenoSandboxGrantList, full, 20), "entry at 19 characters");
         at += length + (at[length] == ',' ? 1 : 0);
     }
-    for (const char *at = NativeAdrenoLargeClientList; *at;) {
-        size_t length = 0;
-        while (at[length] && at[length] != ',') ++length;
-        char full[20] = {};
-        std::memcpy(full, at, length < 19 ? length : 19);
-        check(NativeAdrenoListNamesProcess(NativeAdrenoSandboxGrantList, full, 20), "large client also granted");
-        at += length + (at[length] == ',' ? 1 : 0);
-    }
     check(NativeAdrenoListNamesProcess(NativeAdrenoSandboxGrantList, "WindowServer", 20), "WindowServer granted");
-    check(!NativeAdrenoListNamesProcess(NativeAdrenoLargeClientList, "WindowServer", 20), "WindowServer not large");
-    check(NativeAdrenoListNamesProcess(NativeAdrenoLargeClientList, "Dock", 20), "Dock large");
+    check(NativeAdrenoListNamesProcess(NativeAdrenoSandboxGrantList, "Dock", 20), "Dock granted");
     check(NativeAdrenoListNamesProcess(NativeAdrenoSandboxGrantList, "com.apple.WebKit", 17), "WebKit GPU process at 16");
     for (const char *ios : {"backboardd", "SpringBoard", "PosterBoard", "WidgetRenderer_Defa"})
         check(!NativeAdrenoListNamesProcess(NativeAdrenoSandboxGrantList, ios, 20), "no iPadOS name");
     check(!NativeAdrenoListNamesProcess(NativeAdrenoSandboxGrantList, "Docker", 20), "a longer name is not Dock");
-    if (!bad) std::printf("PASS: macOS client lists: %u entries, grant/large structure, WindowServer the render server only\n", entries);
+    if (!bad) std::printf("PASS: macOS client list: %u entries granted by name, no iPadOS one\n", entries);
     return bad ? 1 : 0;
 }
 """

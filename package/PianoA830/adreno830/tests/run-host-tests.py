@@ -52,7 +52,7 @@ KNOWN = {
         'PASS: 24 user-client blocks over software SMMU/CP peers: transaction with wait_fence validated against the ring (no '
         'CPU wait), per-connection faults with FAR attribution, 32 slots with 4 GiB (1+3 large+8 small)/16 GiB (1+3 large+28 '
         'small)/2 GiB windows, slot classes (apps leave 3/4 small slots to the listed processes, which may borrow a large one; an '
-        'app never takes a large one), terms per process (the render server\'s in any slot), per-name rows (an idle row without '
+        'app never takes a large one), per-name rows (an idle row without '
         'hangs given up), the grant and large-client lists and the open policy with the hang refusal, capacity 256..16384, '
         'imports with direction-split maintenance, M9 scanout '
         'import, FIFO handle quarantine (4096) and slot encoding, ring-full retry vs Busy, M10 lock use (no Memory lock on owned BO allocation or release), dispatch sizes, refusals, teardown, device info, two clients, late scope, retire, contiguous '

@@ -269,8 +269,8 @@ static inline NativeAdrenoFaultVerdict NativeAdrenoFaultVerdictFor(unsigned far_
  * one charged, as before M14; the verdict above, from the submit object's fence history (null: no answer), goes to
  * counts[NativeAdrenoFaultVerdicts]. Returns that place, NativeAdrenoNoPlace for nobody. Thread context (the history takes the Ring
  * lock). */
-template<class Submit>
-static inline unsigned NativeAdrenoFaultNote(const NativeAdrenoPlaceMap &places,const Submit *submit,uint64_t far,uint32_t completed,
+template<class Places,class Submit>
+static inline unsigned NativeAdrenoFaultNote(const Places &places,const Submit *submit,uint64_t far,uint32_t completed,
     uint32_t issued,bool sampled,volatile uint32_t *counts)
 {
     const unsigned slot=places.at(far);

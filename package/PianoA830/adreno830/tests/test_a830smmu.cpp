@@ -38,14 +38,15 @@ static unsigned cases;
 /* The context values each profile writes and the SMMU reads back (ASIDPNE is not kept). */
 static uint32_t sctlrRead(unsigned cb) {return annibale()?(cb?0x27u:0x127u):0x167u;}
 static uint32_t tcrOf(unsigned cb) {return annibale()?0x00803519u:cb==0?0xB5A03520u:0x80803520u;}   /* CB0 with its guard */
-/* CB0's TCR for an aperture: the design's T0SZ (and the guard's T1SZ) follow the input size, 34 bits for 16 GiB (T0SZ 30). */
-static uint32_t tcrOf0(uint32_t aperture_gib)
+/* CB0's TCR for an input size: the design's T0SZ (and the guard's T1SZ) follow it, 34 bits for 16 GiB (T0SZ 30); the annibale value is
+ * the same up to 39 bits (T0SZ 25) and takes the input's own past that. */
+static uint32_t tcrOfInput(unsigned bits)
 {
-    if(annibale())return tcrOf(0);
-    if(aperture_gib==64)return (0xB5A03520u&~0x003F003Fu)|0x001C001Cu;   /* UniXNU-piano: T0SZ = T1SZ = 28, the 36-bit input */
-    if(aperture_gib==256)return (0xB5A03520u&~0x003F003Fu)|0x001A001Au;  /* gpu/slots2: T0SZ = T1SZ = 26, the 38-bit input */
-    return aperture_gib!=16?tcrOf(0):(0xB5A03520u&~0x003F003Fu)|0x001E001Eu;
+    const uint32_t size=64-bits;
+    if(annibale())return (tcrOf(0)&~0x3Fu)|(size<25?size:25);
+    return (tcrOf(0)&~0x003F003Fu)|size<<16|size;
 }
+static uint32_t tcrOf0(uint32_t aperture_gib) {return tcrOfInput(aperture_gib==16?34:32);}
 static uint32_t mair0() {return annibale()?0xF404FF44u:0xFF44u;}
 
 /* Every store the model receives through the recording I/O, in order. */
@@ -294,8 +295,8 @@ static void takeOverCases(uint32_t aperture_gib)
     NativeAdrenoGpuContextConfig gpuConfig{programmer,0,1,smmu.gpuStream().slot,smmu.lpacStream().slot,0,1,0,aperture_gib,false};
     const unsigned wcBefore=wcPages;
     CHECK(gpu.bringUp(gpuConfig,nullptr,&gpuReport)==kIOReturnSuccess && gpu.ready());
-    CHECK(gpuReport.streams==2 && gpuReport.table_pages==(aperture_gib==64?32833u:aperture_gib==16?8209u:aperture_gib==4?2053u:1027u));
-    CHECK(gpu.apertureBytes()==(uint64_t(aperture_gib)<<30) && gpu.inputBits()==(aperture_gib==64?36u:aperture_gib==16?34u:32u));
+    CHECK(gpuReport.streams==2 && gpuReport.table_pages==(aperture_gib==16?8209u:aperture_gib==4?2053u:1027u));
+    CHECK(gpu.apertureBytes()==(uint64_t(aperture_gib)<<30) && gpu.inputBits()==(aperture_gib==16?34u:32u));
     CHECK(gpu.smmu().arena()->bytes==gpu.apertureBytes() && gpu.smmu().stateHandle()->tables.table_pages==gpuReport.table_pages);
     CHECK(wcPages-wcBefore==(0x1C000+0x7000+0x8000+3*0x1000)/4096);   /* every kernel buffer write-combined */
     CHECK(model.at(0x800)==0x80000000 && model.at(0xC00)==0x300 && model.at(0x800+12)==0x80000001 && model.at(0xC00+12)==0x300);
@@ -787,11 +788,12 @@ static void mmioCases()
 /* pagani-gpu-va=16 and the SMMU's stage-1 input size, IDR2.UBS (bits 11:8; what the kit's encoder checks a context's input bits
  * against), not IDR2.IAS (bits 3:0, the stage-2 input size): with a 32-bit UBS and a 36-bit IAS the GPU context takes the 4 GiB
  * aperture (2053 pages, a 32-bit input, the 4 GiB client windows) instead of failing in the encoder; with a 48-bit UBS and a 32-bit
- * IAS it builds the 16 GiB one (8209 pages, 34 bits). SM8750's 0x5511 is UBS 48, IAS 36 (takeOverCases(16)). */
+ * IAS it builds the 16 GiB one (8209 pages, 34 bits), and without the 32 MiB of contiguous tables the 4 GiB one again. SM8750's 0x5511
+ * is UBS 48, IAS 36 (takeOverCases(16)). */
 static void wideFallbackCases()
 {
-    struct Case {uint32_t idr2;uint64_t aperture;uint32_t pages;unsigned input_bits;};
-    const Case table[]={{0x1011,0x100000000ull,2053,32},{0x5510,0x400000000ull,8209,34}};
+    struct Case {uint32_t idr2;size_t limit;uint64_t aperture;uint32_t pages;unsigned input_bits;};
+    const Case table[]={{0x1011,0,0x100000000ull,2053,32},{0x5510,0,0x400000000ull,8209,34},{0x5511,size_t(16)<<20,0x100000000ull,2053,32}};
     for(const Case &c:table) {
         Adreno830Status status{};
         A830SmmuHostPlatform host;
@@ -806,48 +808,18 @@ static void wideFallbackCases()
         NativeAdrenoGpuContext gpu;
         NativeAdrenoGmuContextReport report;
         NativeAdrenoGpuContextConfig config{programmer,0,1,smmu.gpuStream().slot,smmu.lpacStream().slot,0,1,0,16,false};
-        CHECK(gpu.bringUp(config,nullptr,&report)==kIOReturnSuccess && gpu.ready());
-        CHECK(report.table_pages==c.pages && gpu.apertureBytes()==c.aperture && gpu.inputBits()==c.input_bits);
-        CHECK(model.at(A830SmmuModel::cb(0)+0x30)==(c.input_bits==34?tcrOf0(16):tcrOf(0)) && model.aborts==0 && model.violations==0);
-        CHECK(smmu.releaseAll()==kIOReturnSuccess);
-    }
-#ifdef ADRENO830_MACOS
-    /* UniXNU-piano (GPU-SLOTS): pagani-gpu-va=64 builds the 64 GiB aperture (32833 pages, 36 bits) on SM8750's UBS 48; with a 32-bit
-     * UBS it is 4 GiB; when its 128 MiB of tables cannot be had (a contiguous request above 64 MiB refused) it is the 16 GiB aperture,
-     * and above 16 MiB refused the 4 GiB one. */
-    struct Case64 {uint32_t idr2;size_t limit;uint64_t aperture;uint32_t pages;unsigned input_bits;};
-    const Case64 table64[]={{0x5511,0,0x1000000000ull,32833,36},{0x1011,0,0x100000000ull,2053,32},
-                            {0x5511,size_t(64)<<20,0x400000000ull,8209,34},{0x5511,size_t(16)<<20,0x100000000ull,2053,32}};
-    for(const Case64 &c:table64) {
-        Adreno830Status status{};
-        A830SmmuHostPlatform host;
-        model.boot(78,0x2,!annibale());
-        model.at(0x28)=c.idr2;
-        A830Smmu smmu;
-        CHECK(smmu.init(recordedConfig(host,&status))==kIOReturnSuccess);
-        CHECK(smmu.survey(nullptr)==kIOReturnSuccess && smmu.releaseCacheLock()==kIOReturnSuccess);
-        CHECK(smmu.clearGlobalFault()==kIOReturnSuccess && smmu.resetBank(0)==kIOReturnSuccess);
-        const NativeAdrenoSmmuProgrammer *programmer=smmu.programmer();
-        NativeAdrenoGpuContext gpu;
-        NativeAdrenoGmuContextReport report;
-        NativeAdrenoGpuContextConfig config{programmer,0,1,smmu.gpuStream().slot,smmu.lpacStream().slot,0,1,0,64,false};
         fixture.contiguous_limit=c.limit;
         CHECK(gpu.bringUp(config,nullptr,&report)==kIOReturnSuccess && gpu.ready());
         fixture.contiguous_limit=0;
         CHECK(report.table_pages==c.pages && gpu.apertureBytes()==c.aperture && gpu.inputBits()==c.input_bits);
-        CHECK(model.at(A830SmmuModel::cb(0)+0x30)==(c.input_bits==36?tcrOf0(64):c.input_bits==34?tcrOf0(16):tcrOf(0)) &&
-              model.aborts==0 && model.violations==0);
+        CHECK(model.at(A830SmmuModel::cb(0)+0x30)==tcrOfInput(c.input_bits) && model.aborts==0 && model.violations==0);
         CHECK(smmu.releaseAll()==kIOReturnSuccess);
     }
-    /* gpu/slots2: pagani-gpu-va=256 in paged mode builds the 256 GiB aperture with a 38-bit input on SM8750's UBS 48 (and on a 40-bit
-     * UBS), tables on demand (a few pages, not a pool); on a 36-bit UBS it is the 64 GiB one, on a 32-bit UBS 4 GiB; paged 64 stays 64
-     * GiB (the A/B switch); without paged mode 256 is the 64 GiB request with its preallocated 32833 pages. A BO maps at the top of
-     * the last ordinary 4 GiB window (slot 62, below 244 GiB) and in the decoder window under the 8 KiB guard, through the root's
-     * level-1 slots 243 and 255 (the annibale T0SZ 25 walks the same root: slots 256-511 stay invalid); 256 GiB itself is refused. */
-    struct CaseP {uint32_t idr2,gib;bool paged;uint64_t aperture;unsigned input_bits;};
-    const CaseP tableP[]={{0x5511,256,true,0x4000000000ull,38},{0x5211,256,true,0x4000000000ull,38},{0x5111,256,true,0x1000000000ull,36},
-                          {0x1011,256,true,0x100000000ull,32},{0x5511,64,true,0x1000000000ull,36},{0x5511,256,false,0x1000000000ull,36}};
-    for(const CaseP &c:tableP) {
+    /* UniXNU-piano (2026-12-23, W-091): in paged mode the context opens the whole input IDR2.UBS reports, tables on demand (a few pages,
+     * not a pool): 48 bits on SM8750. A BO maps below 2^39 and at the top of the space, through the level-0 root; the end itself is
+     * refused. */
+    struct Paged {uint32_t idr2;unsigned bits;};
+    for(const Paged &c:{Paged{0x5511,48},Paged{0x5211,40},Paged{0x5111,36},Paged{0x1011,32}}) {
         Adreno830Status status{};
         A830SmmuHostPlatform host;
         model.boot(79,0x2,!annibale());
@@ -859,32 +831,28 @@ static void wideFallbackCases()
         const NativeAdrenoSmmuProgrammer *programmer=smmu.programmer();
         NativeAdrenoGpuContext gpu;
         NativeAdrenoGmuContextReport report;
-        NativeAdrenoGpuContextConfig config{programmer,0,1,smmu.gpuStream().slot,smmu.lpacStream().slot,0,1,0,c.gib,c.paged};
-        CHECK(gpu.bringUp(config,nullptr,&report)==kIOReturnSuccess && gpu.ready() && gpu.paged()==c.paged);
-        CHECK(gpu.apertureBytes()==c.aperture && gpu.inputBits()==c.input_bits &&
-              (c.paged?report.table_pages>0 && report.table_pages<16:report.table_pages==32833u));
-        CHECK(model.at(A830SmmuModel::cb(0)+0x30)==(c.input_bits==38?tcrOf0(256):c.input_bits==36?tcrOf0(64):tcrOf(0)) &&
-              model.aborts==0 && model.violations==0);
-        if(c.paged && c.aperture==0x4000000000ull) {
-            NativeAdrenoVm *vm=gpu.vm();
-            CHECK(vm && vm->paged());
-            NativeAdrenoMemory high,dec,past;
-            CHECK(!high.allocate(0x4000,36,false,0x4000) && !high.makeWriteCombined());
-            CHECK(!dec.allocate(0x4000,36,false,0x4000) && !dec.makeWriteCombined() && !past.allocate(0x1000,36,false,0x1000));
-            uint64_t h1=0,h2=0,refused=0;
-            const uint64_t top62=0x3D00000000ull-0x4000,topDecoder=0x3FFFFFE000ull-0x4000;
-            CHECK(vm->mapClient(&high,top62,ArmSmmu4KRead|ArmSmmu4KWrite,1,3,&h1)==kIOReturnSuccess && h1);
-            CHECK(vm->mapClient(&dec,topDecoder,ArmSmmu4KRead|ArmSmmu4KWrite,1,3,&h2)==kIOReturnSuccess && h2);
-            CHECK((vm->pagedLeaf(top62)&~0x0000fffffffff000ull)==0x0060000000000E43ull &&
-                  (vm->pagedLeaf(top62)&0x0000fffffffff000ull)==high.spans()[0].physical);
-            CHECK((vm->pagedLeaf(topDecoder+0x3000)&0x0000fffffffff000ull)==dec.spans()[0].physical+0x3000);
-            CHECK(!vm->pagedLeaf(top62+0x4000) && !vm->pagedLeaf(0x3FFFFFE000ull));
-            CHECK(vm->map(&past,0,0x4000000000ull,3,0,2,&refused)!=kIOReturnSuccess && !refused);   /* past the aperture */
-            CHECK(vm->unmap(h1)==kIOReturnSuccess && vm->unmap(h2)==kIOReturnSuccess && !vm->pagedLeaf(top62));
-        }
+        NativeAdrenoGpuContextConfig config{programmer,0,1,smmu.gpuStream().slot,smmu.lpacStream().slot,0,1,0,16,true};
+        CHECK(gpu.bringUp(config,nullptr,&report)==kIOReturnSuccess && gpu.ready() && gpu.paged());
+        const uint64_t end=UINT64_C(1)<<c.bits;
+        CHECK(gpu.apertureBytes()==end && gpu.inputBits()==c.bits && report.table_pages>0 && report.table_pages<16);
+        CHECK(model.at(A830SmmuModel::cb(0)+0x30)==tcrOfInput(c.bits) && model.aborts==0 && model.violations==0);
+        NativeAdrenoVm *vm=gpu.vm();
+        CHECK(vm && vm->paged());
+        NativeAdrenoMemory low,high,past;
+        CHECK(!low.allocate(0x4000,36,false,0x4000) && !low.makeWriteCombined());
+        CHECK(!high.allocate(0x4000,36,false,0x4000) && !high.makeWriteCombined() && !past.allocate(0x1000,36,false,0x1000));
+        uint64_t h1=0,h2=0,refused=0;
+        const uint64_t below=end/2-0x4000,top=end-0x2000-0x4000;   /* 48 bits: the last page below 2^47, and under the 8 KiB guard */
+        CHECK(vm->mapClient(&low,below,ArmSmmu4KRead|ArmSmmu4KWrite,1,3,&h1)==kIOReturnSuccess && h1);
+        CHECK(vm->mapClient(&high,top,ArmSmmu4KRead|ArmSmmu4KWrite,1,3,&h2)==kIOReturnSuccess && h2);
+        CHECK((vm->pagedLeaf(below)&~0x0000fffffffff000ull)==0x0060000000000E43ull &&
+              (vm->pagedLeaf(below)&0x0000fffffffff000ull)==low.spans()[0].physical);
+        CHECK((vm->pagedLeaf(top+0x3000)&0x0000fffffffff000ull)==high.spans()[0].physical+0x3000);
+        CHECK(!vm->pagedLeaf(below+0x4000) && !vm->pagedLeaf(end-0x2000));
+        CHECK(vm->map(&past,0,end,3,0,2,&refused)!=kIOReturnSuccess && !refused);   /* past the aperture */
+        CHECK(vm->unmap(h1)==kIOReturnSuccess && vm->unmap(h2)==kIOReturnSuccess && !vm->pagedLeaf(below) && !vm->pagedLeaf(top));
         CHECK(smmu.releaseAll()==kIOReturnSuccess);
     }
-#endif
     ++cases;
 }
 
@@ -900,9 +868,6 @@ int main()
         takeOverCases(4);
         takeOverCases(2);
         takeOverCases(16);
-#ifdef ADRENO830_MACOS
-        takeOverCases(64);   /* UniXNU-piano (GPU-SLOTS): the 64 GiB aperture */
-#endif
         wideFallbackCases();
         vmSyncBudget();
         vmMapSyncCases();
@@ -917,7 +882,7 @@ int main()
     std::printf("PASS: A830Smmu over the hypervisor-emulated SMMU model: %u cases, %u per profile (design, annibale) and the MMIO "
         "binding (survey and slot choice, sACR/sGFSR record-only vs never stored, bank reset before 710/712 vs not attached, "
         "CB2/CB0/LPAC take-over at 4, 2 and 16 GiB with each profile's exact context stores, 16 GiB on a 32-bit UBS falls back to "
-        "4 GiB (a 32-bit IAS does not), VM TLB stores as 64-bit TLBIVAL/32-bit "
+        "4 GiB (a 32-bit IAS does not), a paged context opens the whole input (48/40/36/32 bits), VM TLB stores as 64-bit TLBIVAL/32-bit "
         "TLBIASID vs TLBIASID+TLBSYNC only, a VM map with no TLB store vs TLBIASID+TLBSYNC (sync_after_map), faults never "
         "poison the VM, the ring's fences on an interrupt's fault (none on a polled one), the aperture outcome on the S3 page, storm "
         "guard vs polling, TLB sync budget, restore after CX collapse)\n",cases,perProfile[A830ProfileDesign]);
