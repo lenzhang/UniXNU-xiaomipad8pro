@@ -84,8 +84,8 @@
       "__text"
     ],
     "symbols": [
-      "__ZN16NativeGopDisplay12runDirectJobERKN10gopcompose3JobEbbRbPb",
-      "__ZN16NativeGopDisplay12runCursorJobERKN10gopcompose3JobEP9IOSurfaceS5_RKNS0_7OverlayERKNS0_4RectEbRbb"
+      "__ZN16NativeGopDisplay12runDirectJobERKN10gopcompose3JobEbbRbPbb",
+      "__ZN16NativeGopDisplay12runCursorJobERKN10gopcompose3JobEP9IOSurfaceS5_RKNS0_7OverlayERKNS0_4RectEbRbbPb"
     ]
   },
   "DpResumeFence requires a fresh UCSI status after wake": {
@@ -94,7 +94,7 @@
     ],
     "entry": "com.unixnu.driver.PianoPower",
     "hex": [
-      "696a45f96a7245f93f010aeb8900005416008052"
+      "698645f96a8e45f93f010aeb8900005416008052"
     ],
     "section": [
       "__TEXT_EXEC",

@@ -39,6 +39,8 @@ ALLOWED = (
     'tooling/k27/args-governed-defaults.txt', 'tooling/k273/tests/', 'tooling/k273/test-',
     # Step 83: the stock 95 C die trips (3d6f9e4d8) also change the host checker of the governed defaults (no KC build step reads it)
     'tooling/k27/check-args-defaults.py',
+    # Host test runner only (f55fe87b9, 9e3d7d215): no KC build step reads it.
+    'tooling/k27/run-a830-host-tests.py',
     # Step 84x (RAM proof variant): sol-perf-idle-threads df08eff1c (touch pacing, the shared IRQ helper, the buttons host test)
     'package/PianoTouch/', 'package/common/PianoIrq.h', 'package/PianoInput/tests/',
     # Step 85k (RAM proof): sol-fix-idle-wakeups 54a39aac6 documents the PianoInput PMIC summary IRQ default (comments + README)
@@ -111,7 +113,7 @@ def transformed(text, work_name=NEW_WORK, template_name=str(Path.home() / 'scrat
            'package/PianoA830/*|package/PianoThermal/*|package/PianoVideo/*|package/PianoCdsp/*|tooling/k27/build-native-piano-thermal.sh|'
            'package/NativeRamBlock/*|package/PianoBluetooth/*|package/PianoDwc3/*|package/PianoTorch/*|package/PianoUsbHost/*|'
            'package/PianoWifi/*|tooling/k27/build-native-piano-wifi-ethernet.sh|tooling/k27/build-native-piano-bluetooth.sh|'
-           'tooling/k27/args-governed-defaults.txt|tooling/k27/check-args-defaults.py|'
+           'tooling/k27/args-governed-defaults.txt|tooling/k27/check-args-defaults.py|tooling/k27/run-a830-host-tests.py|'
            'package/PianoTouch/*|package/common/PianoIrq.h|package/PianoInput/*|package/PianoDp/*|'
            'tooling/k27/run-a830-host-tests.py|tooling/k273/m2-sleep-args.py|tooling/k27/build-pm-test-images.sh|'
            'tooling/k27/build-native-piano-a830.sh|tooling/k27/build-native-piano-video.sh|tooling/k27/check-a830-abi-host.py|tooling/k27/kext/PianoVideo.json|tooling/k27/check-gpu-abi-match.py|'
@@ -169,6 +171,18 @@ def main():
         dest = work / ('tools' if source.parent.name == 'tools' else '') / source.name
         dest.write_text(text)
         dest.chmod(source.stat().st_mode & 0o777)
+    # The tracked audit-kc.py carries the per-set feature audit rows; prefer it over the template copy.
+    tracked_audit = Path(__file__).resolve().parent / 'audit-kc.py'
+    if tracked_audit.is_file():
+        source_text = tracked_audit.read_text().replace(
+            "Path(os.environ.get('KC_AUDIT_WORK') or Path.home() / 'scratch' / 'kc-cursor-1217')",
+            f"Path(os.environ.get('KC_AUDIT_WORK') or {str(work)!r})")
+        text = transformed(source_text, str(work), str(template), str(args.kit))
+        if 'kc-cursor-1217' in text or 's36p65' in text:
+            raise SystemExit(f'stale Step 65 path in generated {tracked_audit.name}')
+        dest = work / 'tools' / tracked_audit.name
+        dest.write_text(text)
+        dest.chmod(tracked_audit.stat().st_mode & 0o777)
     for name in ('K-beta1.macho', 'K-beta1.origin', 'K-beta1.macho.sha256', 'private-expected.sha256'):
         shutil.copy2(template / name, work / name)
     if kernel is not None:
