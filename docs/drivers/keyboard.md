@@ -84,9 +84,8 @@ which are unchanged.
 
 | Argument | Default | Meaning |
 |---|---|---|
-| `piano-keyboard` | 0 | 1: steps 1-6, reports logged raw and decoded, nothing to macOS; 2: also the HID devices (key contents not logged) |
+| `piano-keyboard` | 2 | Native HID devices and bounded status logs. Set 0 to disable. |
 | `piano-keyboard-stop=N` | 0 | stop before step N (2: the read-only survey; the hall sensor is still polled) |
-| `piano-keyboard-trace=1` | 0 | level 2 logs contents too (types the password into the log: never at the login) |
 | `piano-keyboard-auth=1` | 0 | answer the authentication as Linux with its helper (init, s3t1); UID and challenge never logged |
 | `piano-keyboard-fnrow=1` | 0 | Right Ctrl + 1..0 - = are F1..F12 |
 | `piano-keyboard-hall=0` | 1 | do not read gpio80 |
@@ -115,7 +114,7 @@ which are unchanged.
 | `piano-keyboard-lid-drop=1` | 0 | key and touchpad reports dropped while the hall reads closed (§6d); only after the hall polarity is verified (§10.3) |
 | `piano-keyboard-blank=1` | 0 | the MCU's power follows the display and a system sleep (0x25 = 0 + the sleep line; §6d) |
 | `piano-backlight-keys=1` | 0 | (PianoBacklight's) the cover's 0x6F/0x70 and Right Ctrl + 1 / 2 also step the panel backlight |
-| `piano-keyboard-raw=0`, `-invert=B`, `-mouse=0`, `-halfbit=US`, `-rails=0` | | see `PianoKeyboard.cpp` |
+| `-invert=B`, `-mouse=0`, `-halfbit=US`, `-rails=0` | | see `PianoKeyboard.cpp` |
 
 ### 6a. The touchpad on macOS (2026-11-12)
 
@@ -262,14 +261,10 @@ hands-on checks. Daily boot defaults are unchanged.
 
 ### 8. Hardware test plan (tonight, owner present, cable to the Mac, RAM boots only)
 
-Build all three images first (each `build-native-image.sh` rewrites `out/ram` and `out/ram-dump`, so copy each away):
+Build the three native HID images first (each `build-native-image.sh` rewrites `out/ram` and `out/ram-dump`, so copy each away):
 
 ```sh
 KB=$(tooling/k27/build-native-piano-keyboard.sh | tail -1)
-# (a) level 1: keys and swipes logged raw, nothing to macOS
-PIANO_EXTRA_KEXTS=$KB PIANO_RESET_AFTER=600 PIANO_EXTRA_ARGS="panic_on_crash_disabled=1 piano-usb=2 piano-keyboard=1" \
-  tooling/k27/build-native-image.sh && python3 tooling/bootimg/verify-ram-images.py out/ram/build-A-bundled.json
-rm -rf out/ram-kbd-raw && cp -R out/ram out/ram-kbd-raw
 # (b) the login: GPU, Mac HID, PianoPower level 1, the cover as macOS keyboard and pointer
 PIANO_EXTRA_KEXTS=$KB PIANO_GPU=2 PIANO_VMM_PRESENT=0 PIANO_RESET_AFTER=1200 \
   PIANO_EXTRA_ARGS="panic_on_crash_disabled=1 piano-usb=2 piano-usb-hid=1 piano-power=1 piano-keyboard=2" \
@@ -288,21 +283,10 @@ rm -rf out/ram-kbd-touchpad && cp -R out/ram out/ram-kbd-touchpad
 ```
 
 Each run: terminal 1 `python3 tooling/native/usb-console.py --capture 1500` (live log, saved in `logs/usb-console/`);
-terminal 2 `tooling/native/native-loop.sh out/ram-kbd-raw/boot-piano-macos-ram-A-bundled.img` (then `ram-kbd-login`,
+terminal 2 `tooling/native/native-loop.sh out/ram-kbd-login/boot-piano-macos-ram-A-bundled.img` (then
 `ram-kbd-auth`, `ram-kbd-touchpad`). Afterwards `grep -a PianoKeyboard logs/usb-console/<newest>-port0.txt`.
 
-**(a) level 1.** After "cover ATTACHED" (~10 s after the kext starts): type `a`, Shift+`a`, `1`, Caps Lock, a volume/brightness
-key, Right Ctrl+`1`; then one-finger swipes left/right/up/down, a tap, a two-finger tap, a two-finger scroll, a press; close the
-folio and open it again; detach the cover and attach it again. Proof:
-- keys: `key 1: 05 00 00 04 00 00 00 00 00 -> mods 00 keys 04`, then `key 2: ... -> mods 00 keys none`; Shift `mods 02`;
-  a media key `consumer N: 06 e9 00 ... (usage 0xe9)`.
-- touchpad: `touchpad detected (first report 0x19)`, `touch N: 19 00 07 ...` lines (flags 07, byte 26 the count), and per
-  touch `touch gesture N: 1 finger, 400 ms, (x0,y0) -> (x1,y1), travel T, M moves, 0 scrolls`; a tap ends `, TAP (left click)`,
-  a two-finger tap `, TAP (right click)`, a scroll `2 fingers ... 0 moves, S scrolls`.
-- `command ack N: command 0x21 status 0` and `command state N: command 0x21 = 01` (touchpad on taken).
-- hall: `hall: gpio80 ...: cover open at start`, then `hall: cover closed (gpio80 0, ...)` and `hall: cover open (...)`.
-- detach: `attach message: state byte 0x.. (bit 0 0 ...)`, `cover detached (attach message)`; re-attach: `cover ATTACHED`
-  and the five commands again.
+Native HID qualification uses the login, attachment, hall and report-status receipts below.
 
 **(b) login.** At the login window type the password on the cover and Return; move the pointer, click. Proof:
 `HID device Piano Keyboard Cover: vendor 0x1af4 product 0x504b ...` and `... Touchpad ...`, `event service IOHIDEventDriver

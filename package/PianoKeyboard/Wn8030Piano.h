@@ -334,14 +334,6 @@ inline Vendor vendorKind(const Report &r, int *attached)
   default: return Vendor::other;
   }
 }
-// Whether a vendor message carries authentication material (the cover's UID, a challenge): never logged in full.
-inline bool authPayload(const Report &r)
-{
-  int attached;
-  const Vendor v = vendorKind(r, &attached);
-  return v == Vendor::authInit || v == Vendor::authChallenge;
-}
-
 // piano-keyboard-auth=1: the answer to an authentication message, as the Linux driver gives it with its helper open. A request
 // (0x24, any value) gets the init; the cover's init reply (0x31, its UID at +8: at least 24 bytes) gets the offline s3t1; the
 // cover's challenge (0x32, 16 bytes at +22: at least 38) would need the helper's token, which is not sent.

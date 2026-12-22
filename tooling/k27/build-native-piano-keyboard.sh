@@ -3,7 +3,7 @@
 # pointer) as a k27 native kext: the host tests first (tests/keyboard_host.cpp: the WN8030 codec, the I2C engine on a bus model, the
 # pointer, the descriptors), then the MCU image staged and embedded, then the objects in out/native-kexts/PianoKeyboard for
 # tooling/k27/kext/PianoKeyboard.json. Prints out/k27/kext/PianoKeyboard.json (resolved) last, for a test KC:
-#   PIANO_EXTRA_KEXTS=$(tooling/k27/build-native-piano-keyboard.sh | tail -1) PIANO_EXTRA_ARGS="piano-keyboard=1" tooling/k27/build-native-image.sh
+#   PIANO_EXTRA_KEXTS=$(tooling/k27/build-native-piano-keyboard.sh | tail -1) PIANO_EXTRA_ARGS="piano-keyboard=2" tooling/k27/build-native-image.sh
 # Inert without the boot argument piano-keyboard (package/PianoKeyboard/PianoKeyboard.cpp).
 #   environment: PIANO_K27_SDK (or legacy PIANO_K27_TREE), K27_OBJ (default k27-native-obj),
 #                CXX (host compiler for the tests), PIANO_KEYBOARD_FW (MCU_Upgrade.bin; default ../xiaomipad-8pro-mainline's

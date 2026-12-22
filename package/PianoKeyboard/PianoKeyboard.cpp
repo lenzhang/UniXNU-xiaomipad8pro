@@ -28,19 +28,16 @@
 // the serving loop consumes that latch and the level, so a close/open shorter than the 500 ms poll cannot disappear. macOS is told
 // nothing unless piano-keyboard-lid=1.
 //
-// Boot arguments (default: inert, the service does not even probe):
-//   piano-keyboard=1            steps 1-6; every report is logged raw ("frame"/"key"/"touch" lines), nothing goes to macOS
-//   piano-keyboard=2            the same, and two HID devices (HidDescriptors.h): the keyboard (+ consumer keys) and the touchpad as
-//                               a relative pointer; key contents are then NOT logged (the login password), only counted
+// Boot arguments (default: native HID devices):
+//   piano-keyboard=0            disable the driver
+//   piano-keyboard=2            keyboard, consumer control and touchpad HID devices
 //   piano-keyboard-stop=N       stop before step N (2: the read-only survey alone)
-//   piano-keyboard-trace=1      level 2 logs report contents too
 //   piano-keyboard-halfbit=US   I2C half-bit time (default 2 us; 1..50)        piano-keyboard-poll=MS  edge polling (default 4)
 //   piano-keyboard-rails=0      no RPMh votes (the rails as the boot stages left them)
 //   piano-keyboard-touchpad=V   the touchpad command's value on attach (default 1; 2: not sent)
 //   piano-keyboard-backlight=P  backlight 0..100 sent on attach (default 50: a visible sign that commands reach the cover; >100 none)
 //   piano-keyboard-auth=1       answer the cover's authentication as Linux does with its helper open (init, offline s3t1; the
 //                               final token needs the helper's secret: not sent). Default 0, as piano's Ubuntu runs
-//   piano-keyboard-raw=0        level 1 without the raw dump of every frame that is not an accelerometer sample
 //   piano-keyboard-mouse=0      ignore the MCU's own mouse reports (ID 2; used only while no touchpad report has been seen)
 // The touchpad (Wn8030Piano.h Pointer, HidDescriptors.h makeTouchpadDescriptor):
 //   piano-keyboard-dpi=N        the pointer resolution declared to macOS, counts per inch (default 400; the pad sends 865 per inch of
@@ -152,7 +149,7 @@ extern const uint64_t piano_keyboard_firmware_size;
 namespace {
 
 struct Args {
-  uint32_t level, stop, trace, halfUs, pollMs, rails, touchpad, backlight, tap, invert, divide, mouse, auth, raw, fnrow, hall, lid;
+  uint32_t level, stop, halfUs, pollMs, rails, touchpad, backlight, tap, invert, divide, mouse, auth, fnrow, hall, lid;
   uint32_t hallPull, hallActiveLow, hallTrace, hallSim;
   uint32_t dpi, scrollRes, scroll, scrollInvert, gestures, mt, typing, backlightIdle, idlePoll, slowPoll, irq;
   uint32_t blank, lidDrop, resting, tapMs, tapTravel, tapVeto;
@@ -187,7 +184,6 @@ void readArgs()
 {
   gArgs.level = bootArg("piano-keyboard", pianoboot::kDefaultKeyboardLevel);
   gArgs.stop = bootArg("piano-keyboard-stop", 0);
-  gArgs.trace = bootArg("piano-keyboard-trace", 0);
   gArgs.halfUs = clampArg(bootArg("piano-keyboard-halfbit", 2), 1, 50);
   gArgs.pollMs = clampArg(bootArg("piano-keyboard-poll", 4), 1, 50);
   gArgs.rails = bootArg("piano-keyboard-rails", 1);
@@ -198,7 +194,6 @@ void readArgs()
   gArgs.divide = clampArg(bootArg("piano-keyboard-divide", 1), 1, 16);
   gArgs.mouse = bootArg("piano-keyboard-mouse", 1);
   gArgs.auth = bootArg("piano-keyboard-auth", coverAuthFromDeviceTree()) == 1;
-  gArgs.raw = bootArg("piano-keyboard-raw", 1);
   gArgs.fnrow = bootArg("piano-keyboard-fnrow", 0);
   gArgs.hall = bootArg("piano-keyboard-hall", 1);
   gArgs.lid = bootArg("piano-keyboard-lid", 0);
@@ -725,7 +720,7 @@ class PianoKeyboard : public IOService {
   uint32_t fReads = 0, fFrames = 0, fEmpty = 0, fReadErrors = 0, fBadFrames = 0, fEdges = 0, fCommands = 0, fCommandErrors = 0;
   uint32_t fKeys = 0, fConsumer = 0, fTouch = 0, fMouse = 0, fVendor = 0, fAccel = 0, fAuth = 0, fAttaches = 0, fSent = 0, fSendErrors = 0;
   uint32_t fKeyReports = 0;
-  uint32_t fConsecutiveErrors = 0, fRawLogged = 0, fEmptyLogged = 0, fLevelReads = 0, fIrqHigh = 0, fPolls = 0;
+  uint32_t fConsecutiveErrors = 0, fLevelReads = 0, fIrqHigh = 0, fPolls = 0;
   uint32_t fAcks = 0, fStates = 0, fPointerSent = 0, fSumBad = 0;
   bool fIrqWasLow = false;   // gpio97 low at the last wakeup
   // The hall sensor (gpio80): accepted level (1 open, 0 closed; -1 not read) and pending confirmation.
@@ -814,17 +809,17 @@ OSDefineMetaClassAndStructors(PianoKeyboard, IOService)
 IOService *PianoKeyboard::probe(IOService *provider, SInt32 *score)
 {
   readArgs();
-  if (!gArgs.level || !OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
+  if (gArgs.level < 2 || !OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
   return IOService::probe(provider, score);
 }
 
 bool PianoKeyboard::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
-  note("start: piano-keyboard=%u (%s), stop %u, I2C half-bit %u us, poll %u ms, rails %u, touchpad cmd %u, backlight %u, auth %u, "
-       "raw %u, fnrow %u, hall %u (pull %u, %s, trace %u), table hall %u, lid %u, firmware %llu bytes",
-       gArgs.level, gArgs.level >= 2 ? "HID devices for macOS" : "raw reports logged, nothing for macOS", gArgs.stop, gArgs.halfUs,
-       gArgs.pollMs, gArgs.rails, gArgs.touchpad, gArgs.backlight, gArgs.auth, gArgs.raw, gArgs.fnrow, gArgs.hall, gArgs.hallPull,
+  note("start: piano-keyboard=%u, stop %u, I2C half-bit %u us, poll %u ms, rails %u, touchpad cmd %u, backlight %u, auth %u, "
+       "fnrow %u, hall %u (pull %u, %s, trace %u), table hall %u, lid %u, firmware %llu bytes",
+       gArgs.level, gArgs.stop, gArgs.halfUs,
+       gArgs.pollMs, gArgs.rails, gArgs.touchpad, gArgs.backlight, gArgs.auth, gArgs.fnrow, gArgs.hall, gArgs.hallPull,
        gArgs.hallActiveLow ? "active-low" : "active-high", gArgs.hallTrace, gArgs.hall2, gArgs.lid,
        (unsigned long long)piano_keyboard_firmware_size);
   setProperty("piano-keyboard", gArgs.level, 32);
@@ -924,7 +919,7 @@ void PianoKeyboard::run()
   armIrq();
   armHallEdge();
   armHallEdge2();
-  if (gArgs.level >= 2 && !publish()) {
+  if (!publish()) {
     hallOnly();
     return;
   }
@@ -1615,26 +1610,9 @@ bool PianoKeyboard::readFrame()
   Report reports[24];
   unsigned count = 0;
   const Frame f = unpackFrame(fFrame, reports, 24, &count);
-  // Raw bytes may hold keys: at level 2 (the login password) only with piano-keyboard-trace=1. Authentication material (the
-  // cover's UID, a challenge) never.
-  const bool show = gArgs.level < 2 || gArgs.trace;
-  char line[220];
   if (f == Frame::empty) {
     ++fEmpty;
-    if (show && gArgs.raw && fEmptyLogged < 3)
-      note("empty frame %u (read %u), raw: %s", ++fEmptyLogged, fReads, hex(fFrame, 24, line, sizeof line));
     return false;
-  }
-  // Every frame that is more than an accelerometer sample, raw (the first 300, then every 50th): what the MCU sends is not all known.
-  bool onlyAccel = f == Frame::reports, secret = false;
-  for (unsigned i = 0; i < count; ++i) {
-    int attached = -1;
-    onlyAccel = onlyAccel && vendorKind(reports[i], &attached) == Vendor::accel;
-    secret = secret || authPayload(reports[i]);
-  }
-  if (show && gArgs.raw && !onlyAccel && (++fRawLogged <= 300 || fRawLogged % 50 == 0)) {
-    if (secret) note("frame %u (read %u, %u reports): authentication material, raw not logged", fFrames + 1, fReads, count);
-    else note("frame %u (read %u, %u reports), raw: %s", fFrames + 1, fReads, count, hex(fFrame, kFrameBytes, line, sizeof line));
   }
   // The trailer checksum is not a condition (Linux checks none): a mismatch is counted, the first ones logged.
   if (!frameSumOk(fFrame) && (++fSumBad <= 5 || fSumBad % 100 == 0))
@@ -1642,31 +1620,16 @@ bool PianoKeyboard::readFrame()
          sum8(fFrame + 2, kFrameBytes - 3), fSumBad);
   if (f != Frame::reports) {
     if (++fBadFrames <= 20 || fBadFrames % 100 == 0)
-      note("frame %u: %s (%u reports before it): %s", fReads, frameName(f), count, hex(fFrame, show && !secret ? 24 : 3, line, sizeof line));
+      note("frame %u: %s (%u reports before it)", fReads, frameName(f), count);
   }
   ++fFrames;
   for (unsigned i = 0; i < count; ++i) dispatch(reports[i]);
   return f == Frame::reports;
 }
 
-// "mods 02 keys 04 05" of a 9-byte keyboard report (hex).
-static const char *keyList(const uint8_t *k, char *out, size_t size)
-{
-  size_t used = size_t(snprintf(out, size, "mods %02x keys", k[1]));
-  bool any = false;
-  for (unsigned i = 3; i < kKeyboardBytes && used + 4 < size; ++i)
-    if (k[i]) {
-      used += size_t(snprintf(out + used, size - used, " %02x", k[i]));
-      any = true;
-    }
-  if (!any && used + 6 < size) snprintf(out + used, size - used, " none");
-  return out;
-}
-
 void PianoKeyboard::dispatch(const Report &r)
 {
-  char line[220], decoded[80];
-  const bool show = gArgs.level < 2 || gArgs.trace;
+  char line[220];
   switch (r.id) {
   case kIdKeyboard: {
     ++fKeys;
@@ -1680,13 +1643,9 @@ void PianoKeyboard::dispatch(const Report &r)
       memcpy(fLastKeys, r.bytes, kKeyboardBytes);
     }
     backlight(fBacklight.input(now), "backlight (a key after idle)");
-    const bool changed = memcmp(out, r.bytes, kKeyboardBytes) != 0;
     const IOReturn rc = send(Kind::keyboard, out, kKeyboardBytes);
-    if (show)
-      note("key %u: %s -> %s%s%s", fKeys, hex(r.bytes, r.length, line, sizeof line), keyList(out, decoded, sizeof decoded),
-           rollover ? " (rollover: the previous keys kept)" : changed ? " (Fn row)" : "", fHid[0] ? (rc ? " (macOS refused)" : "") : "");
-    else if (!fAndroidAttachTrace && (fKeys <= 3 || fKeys % 100 == 0))
-      note("key report %u to macOS: %s (contents not logged at level 2)", fKeys, rc ? "handleReport FAILED" : "handleReport ok");
+    if (!fAndroidAttachTrace && (fKeys <= 3 || fKeys % 100 == 0))
+      note("key report %u to macOS: %s", fKeys, rc ? "handleReport FAILED" : "handleReport ok");
     if (fAndroidAttachTrace && fHid[0])
       note("key report to macOS %u: %s (%#x)", ++fKeyReports, rc ? "handleReport FAILED" : "handleReport ok", rc);
     return;
@@ -1697,9 +1656,8 @@ void PianoKeyboard::dispatch(const Report &r)
     const IOReturn rc = send(Kind::keyboard, r.bytes, kConsumerBytes);
     backlight(fBacklight.consumer(le16(r.bytes + 1), nowMs()), "backlight (keyboard-brightness key)");
     if (pianobacklight::keysEnabled()) pianobacklight::step(fBrightness.consumer(le16(r.bytes + 1)), "the cover");
-    if (show || fConsumer <= 20)
-      note("consumer %u: %s (usage %#x)%s", fConsumer, hex(r.bytes, r.length, line, sizeof line), le16(r.bytes + 1),
-           fHid[0] ? (rc ? ", macOS refused" : ", to macOS") : "");
+    if (fConsumer <= 20)
+      note("consumer %u: %s", fConsumer, rc ? "handleReport FAILED" : "handleReport ok");
     return;
   }
   case kIdTouchpad: {
@@ -1707,7 +1665,6 @@ void PianoKeyboard::dispatch(const Report &r)
     if (!fGate.pass()) return;
     if (!fTouchSeen) note("touchpad detected (first report 0x19): a cover with a touchpad");
     fTouchSeen = true;
-    if (show && (fTouch <= 120 || fTouch % 25 == 0)) note("touch %u: %s", fTouch, hex(r.bytes, r.length, line, sizeof line));
     uint8_t out[2][kPointerBytes];
     CoverMtOut mo;
     const uint64_t now = nowMs();
@@ -1730,7 +1687,7 @@ void PianoKeyboard::dispatch(const Report &r)
         if (one != kIOReturnSuccess) rc = one;
       }
       if (++fSwipesSent <= 50 || fSwipesSent % 20 == 0)
-        note("gesture %u: three-finger swipe %s: %s", fSwipesSent, swipeName(swipe), fHid[0] ? (rc ? "handleReport FAILED" : "sent") : "level 1: not sent");
+        note("gesture %u: three-finger swipe %s: %s", fSwipesSent, swipeName(swipe), rc ? "handleReport FAILED" : "sent");
     }
     Gesture g;
     if (fPointer.takeGesture(&g) && (fPointer.gestures() <= 100 || fPointer.gestures() % 20 == 0))
@@ -1746,7 +1703,6 @@ void PianoKeyboard::dispatch(const Report &r)
   case kIdMouse: {
     ++fMouse;
     if (!fGate.pass()) return;
-    if (show && (fMouse <= 40 || fMouse % 50 == 0)) note("mouse %u: %s", fMouse, hex(r.bytes, r.length, line, sizeof line));
     if (!gArgs.mouse || fTouchSeen) return;
     uint8_t out[kPointerBytes];
     Pointer::mouse(r.bytes, out);
@@ -1845,7 +1801,7 @@ void PianoKeyboard::serve()
   fStartMs = nowMs();
   fLastReadMs = fStartMs;
   uint64_t nextDescribe = 15000;
-  note("serving: %s", gArgs.level >= 2 ? "reports go to macOS" : "reports are logged only (piano-keyboard=2 gives them to macOS)");
+  note("serving: reports go to macOS");
   lidNotify(!fHall);
   if (fGate.hall(fHall)) note("hall: the cover is closed at start: key and touchpad input dropped until it opens (piano-keyboard-lid-drop=1)");
   __atomic_store_n(&fServing, true, __ATOMIC_RELEASE);
