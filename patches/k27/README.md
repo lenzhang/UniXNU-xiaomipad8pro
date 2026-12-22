@@ -395,3 +395,22 @@ and full-table refusals, lookup hit and miss, the add racing the lookup across t
 the lock, the pinned console lines and the read-only rendering, and the patch's byte-for-byte
 policy header. The tablet loop (RAM boot, no boot-arg) is
 [docs/building.md](../../docs/building.md#the-dev-trust-cache-without-an-esp-rebuild).
+
+### Real-time memory (0176)
+
+[0176](0176-k27-piano-rt-normal-non-cacheable.patch) maps real-time DRAM (`VM_WIMG_RT`, IOSurface
+cache mode `0x700`: every `CAMetalLayer` drawable) as Normal non-cacheable memory, MAIR byte 0x44,
+the attribute of write-combining memory. It was Device-GRE, where any unaligned access is an
+alignment fault, so an app could die in an ordinary `memcpy` over its own drawable. Apple's 27.3
+kernel gives both modes one path too. Memory outside DRAM, `VM_WIMG_IO` and the posted modes keep
+their Device types.
+
+The board still defines neither `HAS_UCNORMAL_MEM` nor `HAS_FEAT_XS`. The first also sets
+`hw.optional.ucnormal_mem`, which switches WindowServer's surfaces from `0x400` to `0x700`; PianoDpu
+cleans every flip of a surface that is not `0x400`. The second selects MAIR encodings that are
+reserved on SM8750 (`ID_AA64ISAR1_EL1.XS` is 0). The patch asserts the resulting byte.
+
+```sh
+python3 tooling/k27/test-piano-rt-cache-attr.py                  # the staged source, on the host
+python3 tooling/k27/test-piano-rt-cache-attr.py --kernel KERNEL  # a linked kernel: MAIR_EL1 and wimg_to_pte
+```

@@ -57,7 +57,9 @@ ALLOWED = (
 )
 # Step 85k U1 (sol-fix-usb-log-pump): k27 0171 adds the kernel's USB log-wake producer. A KC that takes it must link a kernel built
 # with it: these paths pass only with KC84_KERNEL (a daily-kernel.sh build of the same TIP, strip -S), which replaces K-beta1.
-KERNEL_PATHS = ('patches/k27/0171-k27-piano-usb-console-log-wake.patch', 'tooling/k27/build-native-piano-dwc3.sh')
+KERNEL_PATHS = ('patches/k27/0171-k27-piano-usb-console-log-wake.patch', 'tooling/k27/build-native-piano-dwc3.sh',
+                # W-119: 0176 (real-time DRAM is Normal non-cacheable), kernel only
+                'patches/k27/0176-k27-piano-rt-normal-non-cacheable.patch', 'patches/k27/README.md')
 BETA1_SHA = '1140cdb505f24fb1c130fbd8f07bceb05d5da3122245e8aa38055c7bf3031b97'
 
 
