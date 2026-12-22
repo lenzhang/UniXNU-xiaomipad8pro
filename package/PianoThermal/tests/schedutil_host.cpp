@@ -17,6 +17,7 @@ unsigned checks;
 
 constexpr unsigned kMaxCpus = 8, kDomains = 2;
 constexpr unsigned PERFCONTROL_CLASS_IDLE = 1, PERFCONTROL_CLASS_BACKGROUND = 4, PERFCONTROL_CLASS_UTILITY = 5;
+constexpr unsigned PERFCONTROL_CLASS_USER_INITIATED = 7;
 constexpr unsigned SCHED_PERFCONTROL_CALLBACKS_VERSION_5 = 5;
 enum perfcontrol_event { CONTEXT_SWITCH, QUANTUM_EXPIRY, OTHER };
 struct perfcontrol_thread_data {
@@ -247,6 +248,34 @@ void testEvents()
   CHECK(schedTarget(scheduler, prime, normal, nowUs) == 0);
   core.running = false;
   CHECK(ds.policy.target(0, 1, true) == 1 && ds.policy.target(0, 1, false) == 0);
+}
+
+void testInteractiveClasses()
+{
+  using namespace schedutil;
+  CHECK(!interactiveFloorEligible(nullptr) && !interactiveFloorEligible(&idle));
+  for (unsigned cpu : {5u, 7u}) {
+    ThreadLoad a{1, 0, 0, 0}, b{1, 0, 0, 0}, c{1, 0, 0, 0}, d{1, 0, 0, 0};
+    perfcontrol_thread_data user{PERFCONTROL_CLASS_USER_INITIATED, &a};
+    perfcontrol_thread_data utility{PERFCONTROL_CLASS_UTILITY, &b};
+    perfcontrol_thread_data background{PERFCONTROL_CLASS_BACKGROUND, &c};
+    perfcontrol_thread_data worker{PERFCONTROL_CLASS_USER_INITIATED, &d};
+    auto &core = scheduler.cores[cpu];
+    switchAt(cpu, 1000000, idle, utility);
+    switchAt(cpu, 1000100, utility, background);
+    switchAt(cpu, 1000200, background, utility);
+    CHECK(core.running && core.wall && core.burst == 0 && !core.interactiveFloor(1000200, halfLife));
+    CHECK(core.saturationKhz(1032000, halfLife, 4320000) == 4320000);
+    switchAt(cpu, 1000300, utility, user);
+    switchAt(cpu, 1000400, user, worker);
+    CHECK(core.interactiveFloor(1000400, halfLife) == kInteractiveFloorKhz);
+    switchAt(cpu, 1000500, worker, background);
+    CHECK(core.burst >= kInteractiveThreshold && !core.interactiveFloor(1000500, halfLife));
+    quantum(cpu, 1000600, background);
+    CHECK(!core.interactiveFloor(1000600, halfLife));
+    switchAt(cpu, 1000700, background, idle);
+    CHECK(!core.running && !core.interactiveFloor(1000700, halfLife));
+  }
 }
 
 // The saturation curve (Schedutil.h saturationFloorKhz, 12-20; replaced the 12-13 snap at 85 % wall busy): an unbroken run of a
@@ -626,6 +655,7 @@ int main()
   testEvents();
   testSaturationCurve();
   testCurveReplays();
+  testInteractiveClasses();
   testDrain();
   std::printf("schedutil_host: %u checks passed\n", checks);
 }

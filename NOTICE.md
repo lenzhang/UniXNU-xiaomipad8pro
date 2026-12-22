@@ -102,6 +102,8 @@ Every directory with an `UPSTREAM` provenance file:
 | `package/PianoPower/` | BSD-2-Clause-Patent | UniXNU-sheng `00ba90984e831e4c6ce30ec3d8a56e6434e9f1af` (SM8550 `Qcom*` files, unchanged copies) + Adreno830 SCM client |
 | `package/PianoSensors/` | BSD-2-Clause-Patent | Shad0w23333/UniXNU-Pagani-Drivers `3d570b7653bf9831def8fe49b339b42990508d83` (portable protocol code) |
 | `package/PianoThermal/` | GPL-2.0-or-later | our own code over Adreno830 `1a1321056ffc5428ae925f4680093718b46ca7c2` tsens facts/files |
+
+PianoThermal's interactive floor eligibility adapts snwct's [yzddmr6/onepluspad-2pro-macos `f49481a2`](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/f49481a21cc63120550788cf693087de665a4d1b) in `drivers/soc/thermal/Governor.h` and `SchedulerCallbacks.inc` (BSD-2-Clause-Patent).
 | `package/PianoTorch/` | GPL-2.0-or-later | our own code |
 | `package/PianoTouch/` | BSD-2-Clause-Patent | Droid-VM/UniXNU `b5399b5646c4d7415deec6d887fd51715a97a024` (NativeGeniSpi copied) + macOS-DroidVM DroidVMInput + Project-SunUEFI; `TouchMatrix.h` follows piano-thp `nvt_touch_core.cpp` (Apache-2.0, facts only) |
 | `package/PianoUsbHost/` | GPL-2.0-or-later | our own code |

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
-// Adapted from onepluspad-2pro-macos e96b233, drivers/soc/thermal/Governor.h.
+// Adapted from onepluspad-2pro-macos e96b233 and f49481a2, drivers/soc/thermal/Governor.h.
 // CPU demand of an SCMI performance domain.
 //
 // The cores of a domain share one clock, so the domain must run fast enough
@@ -142,8 +142,10 @@ struct CoreLoad {
   uint32_t rqUtil = 0, rqFiUtil = 0;
   uint32_t wall = 0, fi = 0, burst = 0;
   bool running = false;
+  bool floorEligible = false;
 
-  void contextSwitch(uint64_t now, uint64_t halfLife, ThreadLoad *off, ThreadLoad *on, uint32_t scale)
+  void contextSwitch(uint64_t now, uint64_t halfLife, ThreadLoad *off, ThreadLoad *on, uint32_t scale,
+                     bool incomingFloorEligible = true)
   {
     const uint64_t elapsed = stamp && now > stamp ? now - stamp : 0;
     const uint64_t f = remains(elapsed, halfLife);
@@ -163,8 +165,9 @@ struct CoreLoad {
     }
 
     burst = fade(burst, remains(elapsed, halfLife / 4));
-    if (on && off) burst += kHandoffBoost;
-    else if (on && stamp) {
+    floorEligible = on && incomingFloorEligible;
+    if (floorEligible && off) burst += kHandoffBoost;
+    else if (floorEligible && stamp) {
       if (elapsed >= halfLife / 16) burst = 0;  // >= 2 ms idle
       else if (elapsed < halfLife / 32) burst += kRapidWakeBoost;
     }
@@ -189,7 +192,7 @@ struct CoreLoad {
 
   uint32_t interactiveFloor(uint64_t now, uint64_t halfLife) const
   {
-    if (!running || burst < kInteractiveThreshold) return 0;
+    if (!floorEligible || burst < kInteractiveThreshold) return 0;
     const uint64_t elapsed = now > stamp ? now - stamp : 0;
     return fade(burst, remains(elapsed, halfLife / 4)) >= kInteractiveThreshold ? kInteractiveFloorKhz : 0;
   }

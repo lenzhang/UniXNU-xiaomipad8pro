@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
-// Adapted from onepluspad-2pro-macos e96b233, drivers/soc/thermal/SchedulerCallbacks.inc.
+// Adapted from onepluspad-2pro-macos e96b233 and f49481a2, drivers/soc/thermal/SchedulerCallbacks.inc.
 // Included in PianoThermal.cpp's anonymous namespace after topology and lease state.
 using schedutil::FastRequest;
 using schedutil::ThreadLoad;
@@ -48,6 +48,13 @@ ThreadLoad *threadLoad(struct perfcontrol_thread_data *thread)
       static_cast<ThreadLoad *>(thread->perfctl_state) : nullptr;
 }
 
+bool interactiveFloorEligible(const struct perfcontrol_thread_data *thread)
+{
+  return thread && thread->perfctl_class != PERFCONTROL_CLASS_IDLE &&
+      thread->perfctl_class != PERFCONTROL_CLASS_BACKGROUND &&
+      thread->perfctl_class != PERFCONTROL_CLASS_UTILITY;
+}
+
 // The poll refresh and both callbacks make the same sugov_hold_freq decision.
 // A fully idle domain can immediately release a boost or a stale floor.
 // Each core's demand carries its saturation floor (Schedutil.h saturationFloorKhz); topRung: a core of the domain is on the
@@ -69,7 +76,8 @@ unsigned schedTarget(const Scheduler &sched, const SchedDomain &ds, const schedu
   return policy.target(demand, ds.current, active && !ds.idleSinceUpdate);
 }
 
-void schedulerEvent(FastRequest request, uint32_t cpu, uint64_t stamp, ThreadLoad *off, ThreadLoad *on)
+void schedulerEvent(FastRequest request, uint32_t cpu, uint64_t stamp, ThreadLoad *off, ThreadLoad *on,
+                    bool floorEligible)
 {
   CallbackScope scope(gGate);
   if (!scope.admitted || cpu >= kMaxCpus || stamp <= gScheduler->base) return;
@@ -80,7 +88,7 @@ void schedulerEvent(FastRequest request, uint32_t cpu, uint64_t stamp, ThreadLoa
     schedutil::withWriter(ds.lock, request, [&] {
       if (request == FastRequest::Demand) {
         const uint32_t scale = uint32_t(uint64_t(ds.currentKhz()) * schedutil::kUtilOne / ds.maxKhz());
-        sched.cores[cpu].contextSwitch(stamp, sched.halfLife, off, on, scale);
+        sched.cores[cpu].contextSwitch(stamp, sched.halfLife, off, on, scale, floorEligible);
         if (!on) ds.idleSinceUpdate = true;
         __atomic_fetch_add(&gCswUpdates, 1ull, __ATOMIC_RELAXED);
       } else {
@@ -110,14 +118,14 @@ void contextSwitch(perfcontrol_event, uint32_t cpu, uint64_t stamp, uint32_t,
                    struct perfcontrol_thread_data *off, struct perfcontrol_thread_data *on,
                    struct perfcontrol_cpu_counters *, uint64_t *)
 {
-  schedulerEvent(FastRequest::Demand, cpu, stamp, threadLoad(off), threadLoad(on));
+  schedulerEvent(FastRequest::Demand, cpu, stamp, threadLoad(off), threadLoad(on), interactiveFloorEligible(on));
 }
 
 void stateUpdate(perfcontrol_event event, uint32_t cpu, uint64_t stamp, uint32_t,
                  struct perfcontrol_thread_data *thread, uint64_t *)
 {
   if (event == QUANTUM_EXPIRY && threadLoad(thread))
-    schedulerEvent(FastRequest::RiseOnly, cpu, stamp, nullptr, nullptr);
+    schedulerEvent(FastRequest::RiseOnly, cpu, stamp, nullptr, nullptr, false);
 }
 
 void inheritRecommendation(bool inherit)
