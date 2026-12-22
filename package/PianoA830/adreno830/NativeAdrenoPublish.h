@@ -846,6 +846,8 @@ IOService *native_adreno_published_service(void);
  * granted per process name). */
 IOReturn native_adreno_new_user_client(IOService *provider,task_t owningTask,void *securityID,uint32_t type,OSDictionary *properties,
     IOUserClient **handler,unsigned limit);
+/* AGXAccelerator::start (macOS), before the service is registered; imports that name an IOSurface are refused until then. */
+IOReturn native_adreno_accelerator_start(IOService *accelerator);
 void native_adreno_note_property_read(const char *key);
 /* Weak defaults for boards without the provider (the statically linked kernel refuses undefined weak references): the display
  * hand-off (PD NativeGOPPresenter) answers kIOReturnUnsupported and has no scanout; the UFS log export refuses (-1). */

@@ -108,7 +108,7 @@ IOReturn install(IOSurfaceDeviceCache *cache,IOSurface *surface,uint32_t surface
 IOReturn attach(uint32_t surface_id,void *task_,void **out)
 {
     *out=nullptr;
-    if(!gLock)return kIOReturnNotReady;
+    if(!__atomic_load_n(&gLock,__ATOMIC_ACQUIRE))return kIOReturnNotReady;
     IOLockLock(gLock);
     if(!gRoot && (gRoot=gFindRoot()))gAcceleratorId=gRoot->generateUniqueAcceleratorID(gAccelerator);
     IOSurface *surface=gRoot?gRoot->lookupSurface(surface_id,static_cast<task *>(task_)):nullptr;
@@ -148,10 +148,11 @@ const NativeAdrenoSurfaceOps native_adreno_surface_ops={attach,submitted,detach}
 IOReturn NativeAdrenoSurfaceSyncStart(void *accelerator,IOSurfaceRoot *(*root)(void),const NativeAdrenoSurfaceWaiter *waiter)
 {
     if(!accelerator || !root || !waiter)return kIOReturnBadArgument;
-    IOLock *lock=gLock?gLock:IOLockAlloc();
+    if(gLock)return kIOReturnBusy;
+    IOLock *lock=IOLockAlloc();
     if(!lock)return kIOReturnNoMemory;
     gAccelerator=accelerator;gFindRoot=root;gWaiter=waiter;
-    gLock=lock;
+    __atomic_store_n(&gLock,lock,__ATOMIC_RELEASE);
     return kIOReturnSuccess;
 }
 

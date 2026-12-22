@@ -127,8 +127,8 @@ struct NativeAdrenoSurfaceSyncStats {
     uint64_t locks,waits,waited_us,longest_us,stalls,released;
 };
 
-/* NativeAdrenoSurfaceSync.cpp. root: IOSurfaceRoot, looked up at the first import. accelerator: the IOService that names this GPU to
- * IOSurface; it and the waiter live as long as the system. */
+/* NativeAdrenoSurfaceSync.cpp. Once. root: IOSurfaceRoot, looked up at the first import. accelerator: the IORegistryEntry that names
+ * this GPU to IOSurface, the one MTLDevice.registryID identifies; it and the waiter live as long as the system. */
 class IOSurfaceRoot;
 IOReturn NativeAdrenoSurfaceSyncStart(void *accelerator,IOSurfaceRoot *(*root)(void),const NativeAdrenoSurfaceWaiter *waiter);
 extern const NativeAdrenoSurfaceOps native_adreno_surface_ops;

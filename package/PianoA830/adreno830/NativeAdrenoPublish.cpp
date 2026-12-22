@@ -3164,6 +3164,18 @@ static IOSurfaceRoot *surfaceRoot()
     OSSafeReleaseNULL(matching);
     return reinterpret_cast<IOSurfaceRoot *>(root);
 }
+/* The accelerator, not the service it matched on: the registry ID a surface reports after a GPU write (IOSurfaceGetRegistryID) is that
+ * of the device caches' key, and frameworks compare it with MTLDevice.registryID, which is the accelerator's. */
+extern "C" IOReturn native_adreno_accelerator_start(IOService *accelerator)
+{
+    accelerator->retain();   /* for good: the device caches keep the pointer */
+    const IOReturn status=NativeAdrenoSurfaceSyncStart(accelerator,surfaceRoot,&surfaceWaiter);
+    if(status) {
+        accelerator->release();
+        boot_progress_gpu_event("no lock for IOSurface imports: they will be refused");
+    }
+    return status;
+}
 #endif
 /* ---- Publication ------------------------------------------------------------------------------------------------------------- */
 /* Publishes the service once. Everything passed in must outlive the system (the orchestrator keeps them in statics) and the VM, submit
@@ -3208,10 +3220,6 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
     }
     g.vm=vm;g.submit=submit;g.ring=ring;g.clock=*clock;g.timer=timer;g.info=info;g.windows=windows;
     g.input_bits=input_bits;g.output_bits=output_bits;g.service=service;
-#ifdef ADRENO830_MACOS
-    if(NativeAdrenoSurfaceSyncStart(service,surfaceRoot,&surfaceWaiter)!=kIOReturnSuccess)
-        boot_progress_gpu_event("no lock for IOSurface imports: they will be refused");
-#endif
     submit->enableSurfaceGeneration();
     /* The VM's phase and kind counters count from here on (pagani-gpu-kopt bit 5): the clients' mappings, which is what they are for. */
     native_adreno_vm_now_us=NativeAdrenoKoptOn(NativeAdrenoKoptVmClock)?nowUs:nullptr;

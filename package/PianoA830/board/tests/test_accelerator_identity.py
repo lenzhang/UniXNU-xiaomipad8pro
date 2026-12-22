@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""A surface the GPU wrote reports the accelerator as its device: IOSurfaceGetRegistryID(surface) == MTLDevice.registryID.
+
+Metal hands our plugin the IOAccelerator service (AGXAccelerator), and the plugin answers registryID with that service's registry
+entry ID (pinned by the bundle test: "Direct registration changed the accelerator identity"). IOSurface reports the entry ID of the
+device cache's key. This runs the production AGXAccelerator::start and the publish shell's function behind it against the IOSurface
+model: the key must be the accelerator itself, not the service it matched on, and must be set before a client can open it."""
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+A830 = Path(__file__).resolve().parents[2]
+CORE = A830 / 'adreno830'
+IOLIB = r'''
+#pragma once
+#include <IOKit/IOTypes.h>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+struct IOLock {std::mutex mutex;};
+inline IOLock *IOLockAlloc() {return new IOLock;}
+inline void IOLockLock(IOLock *lock) {lock->mutex.lock();}
+inline void IOLockUnlock(IOLock *lock) {lock->mutex.unlock();}
+inline void IOLog(const char *,...) {}
+#define IONew(type,count) static_cast<type *>(std::calloc(count,sizeof(type)))
+#define IODelete(pointer,type,count) do {std::free(pointer);pointer=nullptr;} while(0)
+'''
+IOTYPES = r'''
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+typedef int IOReturn;
+enum : IOReturn {kIOReturnSuccess,kIOReturnNoMemory,kIOReturnBadArgument,kIOReturnBusy,kIOReturnUnsupported,kIOReturnNotReady,kIOReturnNotFound};
+'''
+FIXTURE = r'''
+#include "NativeAdrenoSurfaceSync.cpp"
+#include "HostIOSurface.h"
+#include <cstdio>
+#define EXPECT(x) do {if(!(x)) {std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}} while(0)
+struct IOService : HostRegistryEntry {
+    int retained=0;
+    bool registered=false;
+    void (*on_register)(IOService *)=nullptr;
+    void retain() {++retained;}
+    void release() {--retained;}
+    void setProperty(const char *,const char *) {}
+    void removeProperty(const char *) {}
+    const char *getName() {return "NativeAdrenoGpu";}
+    void registerService() {registered=true;on_register(this);}
+};
+struct IOAccelerator : IOService {bool start(IOService *) {return true;}};
+struct AGXAccelerator : IOAccelerator {bool start(IOService *provider);};
+static const char NativeAdrenoSandboxGrantList[]="";
+static int bootArg(const char *,int value) {return value;}
+static void piano_a830_note(const char *,...) {}
+static void boot_progress_gpu_event(const char *) {std::exit(2);}
+static const NativeAdrenoSurfaceWaiter surfaceWaiter={};
+static IOSurfaceRoot *surfaceRoot() {return hostSurfaces.asRoot();}
+@SHELL@
+@START@
+static void *import()
+{
+    void *cache=nullptr;
+    const IOReturn status=native_adreno_surface_ops.attach(7,&hostSurfaces,&cache);
+    EXPECT(status==(cache?kIOReturnSuccess:kIOReturnNotReady));
+    return cache;
+}
+static void *imported;
+int main()
+{
+    IOService published{{0x100000a10}};
+    AGXAccelerator accelerator;
+    accelerator.id=0x100000a11;                       /* MTLDevice.registryID */
+    accelerator.on_register=[](IOService *) {imported=import();};
+    HostSurface *surface=hostSurfaces.create(7,{&hostSurfaces});
+    EXPECT(!import());                                /* nothing names the GPU yet: refused, not keyed to something else */
+    EXPECT(accelerator.start(&published) && accelerator.registered && accelerator.retained==1);
+    EXPECT(imported);                                 /* ready for the first client that finds the service */
+    native_adreno_surface_ops.submitted(imported,1,true);
+    EXPECT(surface->registry_id==accelerator.id);
+    EXPECT(NativeAdrenoSurfaceSyncStart(&published,surfaceRoot,&surfaceWaiter)==kIOReturnBusy);
+    native_adreno_surface_ops.detach(imported);
+    surface->asSurface()->release();
+    std::puts("PASS: a surface the GPU wrote reports the accelerator's registry ID");
+}
+'''
+
+
+def body(path, signature):
+    text = path.read_text()
+    begin = text.index('\n' + signature) + 1
+    return text[begin:text.index('\n}', begin) + 2]
+
+
+def main():
+    shell, board = CORE / 'NativeAdrenoPublish.cpp', A830 / 'board/PianoA830.cpp'
+    fixture = FIXTURE.replace('@SHELL@', body(shell, 'extern "C" IOReturn native_adreno_accelerator_start(')
+                              ).replace('@START@', body(board, 'bool AGXAccelerator::start('))
+    starts = [path.name for path in (*CORE.glob('*.cpp'), *board.parent.glob('*.cpp'))
+              for _ in re.finditer(r'[=(!]\s*NativeAdrenoSurfaceSyncStart\(', path.read_text())]
+    if starts != [shell.name]:
+        sys.exit(f'the surface sync is started from {starts}, not once from {shell.name}')
+    with tempfile.TemporaryDirectory() as temp:
+        temp = Path(temp)
+        (temp / 'IOKit').mkdir()
+        (temp / 'IOKit/IOLib.h').write_text(IOLIB)
+        (temp / 'IOKit/IOTypes.h').write_text(IOTYPES)
+        (temp / 'identity.cpp').write_text(fixture)
+        subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-g', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+                        '-fno-sanitize-recover=all', '-I', temp, '-I', CORE, '-I', CORE / 'tests', temp / 'identity.cpp',
+                        '-o', temp / 'identity'], check=True)
+        return subprocess.run([temp / 'identity']).returncode
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

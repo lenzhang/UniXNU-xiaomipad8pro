@@ -92,7 +92,7 @@ const NativeAdrenoSurfaceWaiter waiter={
     },
     waiterNow,
     [](uint32_t,uint32_t,uint64_t,bool released) {++(released?stallReleases:stallLines);}};
-int accelerator;
+HostRegistryEntry accelerator{0x100000a11};
 
 void boot()
 {
@@ -282,10 +282,12 @@ void lastWriter()
 {
     auto *surface=hostSurfaces.create(10,{TaskA});
     EXPECT(returnsAtOnce(surface) && returnsAtOnce(surface,false));   /* no cache yet */
+    EXPECT(!surface->registry_id);
     Process a(TaskA,0);
     const uint64_t bo=a.surface(10);
     EXPECT(hostSurfaces.live_caches==1 && !surface->current && returnsAtOnce(surface));
     const uint32_t first=a.submit({{bo,true}}),last=a.submit({{bo,true}});
+    EXPECT(surface->registry_id==accelerator.id);
     EXPECT(surface->current && surface->seed==1 && surface->volatileKeepsPixels());   /* the seed moved once for two jobs */
     {
         Locker reader(surface);

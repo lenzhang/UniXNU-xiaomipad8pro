@@ -14,6 +14,9 @@
 #include <set>
 #include <vector>
 
+/* A device cache's key is an IORegistryEntry; its entry ID is what surfaces report as their device. */
+struct HostRegistryEntry {uint64_t id;};
+
 struct HostSurface;
 struct HostCache {
     void *vtable=nullptr;
@@ -36,6 +39,7 @@ struct HostSurface {
     std::vector<HostCache *> caches;
     std::atomic<HostCache *> current{nullptr};
     unsigned syncing=0,references=1,seed=0;
+    uint64_t registry_id=0;                    /* IOSurfaceGetRegistryID */
     bool system_memory_valid=true;             /* flag bit 3: a volatile surface keeps its pixels */
     IOSurface *asSurface() {return reinterpret_cast<IOSurface *>(this);}
 
@@ -141,6 +145,7 @@ unsigned int IOSurfaceDeviceCache::setCurrent()
     std::lock_guard<std::mutex> held(s.lock);
     if(s.current && s.current!=cache)return s.seed;
     s.current=cache;
+    s.registry_id=static_cast<const HostRegistryEntry *>(cache->accelerator)->id;
     s.system_memory_valid=false;
     return ++s.seed;
 }
