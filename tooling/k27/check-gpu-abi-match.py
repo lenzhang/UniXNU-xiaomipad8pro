@@ -18,6 +18,9 @@ What it reads
            Metal runtime keeps its existing purgeable fallback; an export for another ABI is a real mismatch. --allow-old-bridge remains
            accepted for command-line compatibility but no longer changes the verdict.
   header   --header: NativeAdrenoABI.h's NativeAdrenoAbiVersion enum against its marker string (the source of truth of both).
+  Direct   a pure Direct bundle (no Turnip ICD; owner 12-15 Direct-first): libpiano_a830_direct.dylib and the plugin
+           executable carry the userland's own `piano-a830-uc-abi=N` (the same NativeAdrenoABI.h marker the open sends); every
+           marker found must be the one version the KC answers.
 
 usage: check-gpu-abi-match.py --kc KC.bin --nam NativeAdrenoMetal.bundle [--header NativeAdrenoABI.h] [--allow-old-bridge] [--quiet]
        check-gpu-abi-match.py --kc KC.bin --dylib libvulkan_freedreno.dylib [--exe NativeAdrenoMetal]
@@ -129,15 +132,47 @@ def check(kc, dylib, exe=None, header=None, log=None, allow_old_bridge=False):
     return kc_v
 
 
+def check_direct(kc, direct, exe=None, header=None, log=None):
+    """The pure Direct bundle: the Direct dylib's marker (and the plugin's, when it carries one) against the KC. Returns the version."""
+    log = log or (lambda line: None)
+    kc_v, kc_how = kc_version(kc)
+    log(f'KC     {kc}: A830 user-client ABI v{kc_v} ({kc_how})')
+    d_marks = markers(read(direct))
+    log(f'Direct {direct}: marker v{",".join(map(str, d_marks)) or "?"}')
+    e_marks = markers(read(exe)) if exe else []
+    if exe:
+        log(f'plugin {exe}: marker ' + (f'v{",".join(map(str, e_marks))}' if e_marks else 'none'))
+    if header:
+        enum, mark = header_versions(header)
+        log(f'header {header}: NativeAdrenoAbiVersion {enum}, marker {mark}')
+        if enum != mark:
+            raise Refused(f'{header}: NativeAdrenoAbiVersion is {enum} but its marker says {mark}')
+    if not d_marks:
+        raise Unreadable(f'{direct}: no piano-a830-uc-abi marker: not a Direct userland this check knows')
+    if len(d_marks) > 1 or (e_marks and e_marks != d_marks):
+        raise Refused(f'the Direct userland carries more than one A830 ABI marker: dylib {d_marks}, plugin {e_marks}')
+    if d_marks[0] != kc_v:
+        raise Refused(f'A830 ABI MISMATCH: the kernel collection answers user-client ABI v{kc_v} ({kc}) but the Direct userland '
+                      f'speaks v{d_marks[0]} ({direct}): every Metal open would be refused and WindowServer would have no device. '
+                      f'Rebuild the NativeAdrenoMetal bundle and the KC from one head.')
+    return kc_v
+
+
 def bundle_files(bundle):
     macos = Path(bundle) / 'Contents/MacOS'
     return macos / 'libvulkan_freedreno.dylib', macos / 'NativeAdrenoMetal'
 
 
 def run(kc, bundle=None, dylib=None, exe=None, header=None, quiet=False, allow_old_bridge=False):
+    lines = []
     if bundle:
         dylib, exe = bundle_files(bundle)
-    lines = []
+        direct = Path(bundle) / 'Contents/MacOS/libpiano_a830_direct.dylib'
+        if not dylib.exists() and direct.exists():
+            version = check_direct(kc, direct, exe, header, lines.append)
+            if not quiet:
+                print('\n'.join(lines))
+            return version, lines
     version = check(kc, dylib, exe, header, lines.append, allow_old_bridge)
     if not quiet:
         print('\n'.join(lines))
@@ -195,6 +230,19 @@ def self_test(legacy_kc=None, legacy_nam=None):
         hdr.write_text('enum { NativeAdrenoAbiVersion = 3, };\nstatic const char m[] = "piano-a830-uc-abi=2";\n')
         kc, dylib, exe = synthetic(tmp, kc_marker=3, dylib_imm=3, bridge=3)
         expect('header enum and marker differ', 'REFUSE', lambda: check(kc, dylib, exe, hdr))
+        d = Path(tmp) / 'direct'
+        (d / 'Contents/MacOS').mkdir(parents=True)
+        (Path(tmp) / 'kc.bin').write_bytes(b'\0' * 64 + b'piano-a830-uc-abi=5\0')
+        (d / 'Contents/MacOS/libpiano_a830_direct.dylib').write_bytes(b'\0' * 16 + b'piano-a830-uc-abi=5\0')
+        (d / 'Contents/MacOS/NativeAdrenoMetal').write_bytes(b'\0' * 16 + b'piano-a830-uc-abi=5\0')
+        expect('pure Direct bundle v5 vs a v5 KC', 'PASS', lambda: run(Path(tmp) / 'kc.bin', d, quiet=True))
+        (Path(tmp) / 'kc.bin').write_bytes(b'\0' * 64 + b'piano-a830-uc-abi=3\0')
+        expect('pure Direct bundle v5 vs a v3 KC', 'REFUSE', lambda: run(Path(tmp) / 'kc.bin', d, quiet=True))
+        (Path(tmp) / 'kc.bin').write_bytes(b'\0' * 64 + b'piano-a830-uc-abi=5\0')
+        (d / 'Contents/MacOS/NativeAdrenoMetal').write_bytes(b'\0' * 16 + b'piano-a830-uc-abi=3\0')
+        expect('pure Direct bundle whose plugin marker disagrees', 'REFUSE', lambda: run(Path(tmp) / 'kc.bin', d, quiet=True))
+        (d / 'Contents/MacOS/libpiano_a830_direct.dylib').write_bytes(b'\0' * 64)
+        expect('pure Direct dylib with no marker', 'UNREADABLE', lambda: run(Path(tmp) / 'kc.bin', d, quiet=True))
     if legacy_kc and legacy_nam:
         kc_v, _ = kc_version(legacy_kc)
         dylib, exe = bundle_files(legacy_nam)

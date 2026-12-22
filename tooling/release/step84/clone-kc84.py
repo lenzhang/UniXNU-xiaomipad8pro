@@ -52,6 +52,8 @@ ALLOWED = (
     # builders and descriptor) and move the A830 ABI host check to interface 5
     'tooling/k27/build-native-piano-a830.sh', 'tooling/k27/build-native-piano-video.sh', 'tooling/k27/check-a830-abi-host.py',
     'tooling/k27/kext/PianoVideo.json',
+    # the audit's A830 ABI row reads pure Direct bundles (no Turnip ICD): KC84_ABI_NAM names the line's own bundle
+    'tooling/k27/check-gpu-abi-match.py',
 )
 # Step 85k U1 (sol-fix-usb-log-pump): k27 0171 adds the kernel's USB log-wake producer. A KC that takes it must link a kernel built
 # with it: these paths pass only with KC84_KERNEL (a daily-kernel.sh build of the same TIP, strip -S), which replaces K-beta1.
@@ -94,6 +96,9 @@ def sha(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+ABI_NAM_DEFAULT = '/Volumes/extssd2tb/scratch/s36p29-staging/direct-metal-m207-gmem/hybrid/NativeAdrenoMetal.bundle'
+
+
 def transformed(text, work_name=NEW_WORK, template_name=str(Path.home() / 'scratch' / OLD_WORK), kit=KIT_DEFAULT):
     text = text.replace(template_name, work_name).replace(OLD_WORK, NEW_WORK)
     text = text.replace('s36p65', 's36p78').replace('Step 3.6.65', 'Step 3.6.78')
@@ -107,13 +112,16 @@ def transformed(text, work_name=NEW_WORK, template_name=str(Path.home() / 'scrat
            'tooling/k27/args-governed-defaults.txt|tooling/k27/check-args-defaults.py|'
            'package/PianoTouch/*|package/common/PianoIrq.h|package/PianoInput/*|package/PianoDp/*|'
            'tooling/k27/run-a830-host-tests.py|tooling/k273/m2-sleep-args.py|tooling/k27/build-pm-test-images.sh|'
-           'tooling/k27/build-native-piano-a830.sh|tooling/k27/build-native-piano-video.sh|tooling/k27/check-a830-abi-host.py|tooling/k27/kext/PianoVideo.json|'
+           'tooling/k27/build-native-piano-a830.sh|tooling/k27/build-native-piano-video.sh|tooling/k27/check-a830-abi-host.py|tooling/k27/kext/PianoVideo.json|tooling/k27/check-gpu-abi-match.py|'
            + (''.join(path + '|' for path in KERNEL_PATHS) if os.environ.get('KC84_KERNEL') else '') + '\\')
     if old in text:
         text = text.replace(old, new)
     kernel_sha = os.environ.get('KC84_KERNEL_SHA256')
     if kernel_sha:
         text = text.replace(BETA1_SHA, kernel_sha)
+    abi_nam = os.environ.get('KC84_ABI_NAM')
+    if abi_nam:   # the line's own NativeAdrenoMetal bundle as the audit's A830 ABI reference (an ABI change: v5 since the Maps line)
+        text = text.replace(ABI_NAM_DEFAULT, abi_nam)
     return text.replace(KIT_DEFAULT, kit)
 
 
