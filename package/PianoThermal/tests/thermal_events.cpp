@@ -379,6 +379,7 @@ struct World {
   uint64_t switches = 0, quanta = 0;
   std::function<void(uint64_t)> die;         // moves the temperatures, every ms
   std::function<void(uint64_t)> script;      // anything else, every ms
+  bool masked = false;
   std::function<void()> asleep;              // at a system sleep, once
   double lateness = -1;                      // where in the timer's leeway it fires: -1 random, else 0..1
 
@@ -655,9 +656,10 @@ bool PianoThermal::park(bool &stop)
   stop = nowNs() >= w.end;
   if (!sleepWanted_ || stop) return false;
   sleepWanted_ = false;
-  CHECK(gMachine->suspendPrepare(kEnv) == int(kControllers) || !gMachine->live());
+  w.masked = w.rng() % 4 != 0;                             // else a sleep that ends before the platform masks anything
+  if (w.masked) CHECK(gMachine->suspendPrepare(kEnv) == int(kControllers) || !gMachine->live());
   if (w.asleep) w.asleep();
-  gMachine->suspendFinish(kEnv);
+  if (w.masked) gMachine->suspendFinish(kEnv);
   return true;
 }
 
@@ -863,7 +865,7 @@ struct Step89Vote {
 // 89's 20 ms check gave it; the step itself reads no sensor.
 static void testLoadStep()
 {
-  uint64_t raise = 0, top = 0, vote[2] = {}, old[2] = {}, sumNew = 0, sumOld = 0;
+  uint64_t raise = 0, top = 0, vote[2] = {}, old[2] = {}, sumNew = 0, sumOld = 0, dropped = 0;
   for (unsigned phase = 0; phase < 24; ++phase) {
     World w(100 + phase);
     const unsigned cpu = phase % 2 ? 6 : 2, d = cpu >= 6;
@@ -889,7 +891,7 @@ static void testLoadStep()
       if (!topAt && gPd[d].set == 15) topAt = at;
       if (at < from + 50 * kMs) early |= w.sweeps != sweepsBefore && swept(Sweep::guard);
     };
-    w.go(7 * kSec + 400 * kMs);
+    w.go(9 * kSec);
     CHECK(raisedAt && topAt && !early && gVotes.size() >= 1 && before->firstAt);
     raise = std::max(raise, raisedAt - from);
     top = std::max(top, topAt - from);
@@ -898,7 +900,8 @@ static void testLoadStep()
       if (v.peak > floor && !first) first = v.at - from;
       if (v.peak >= cpuicc::kPeakKBps[2] && !second) second = v.at - from;
     }
-    CHECK(first && second);
+    CHECK(first && second && gVotes.back().peak == floor);
+    dropped = std::max(dropped, gVotes.back().at - from - 500 * kMs);
     vote[0] = std::max(vote[0], first);
     vote[1] = std::max(vote[1], second);
     old[0] = std::max(old[0], before->firstAt - from);
@@ -907,8 +910,9 @@ static void testLoadStep()
     sumOld += before->topAt - from;
   }
   std::printf("  a load step from rest: clock past the middle in %.1f ms, at the top in %.1f ms; DDR vote %.1f / %.1f ms (Step 89: %.1f / %.1f; "
-              "means of the top vote %.1f and %.1f)\n", raise / 1e6, top / 1e6, vote[0] / 1e6, vote[1] / 1e6, old[0] / 1e6, old[1] / 1e6,
-              sumNew / 24e6, sumOld / 24e6);
+              "means of the top vote %.1f and %.1f), back %.0f ms after the load\n", raise / 1e6, top / 1e6, vote[0] / 1e6, vote[1] / 1e6, old[0] / 1e6, old[1] / 1e6,
+              sumNew / 24e6, sumOld / 24e6, dropped / 1e6);
+  CHECK(dropped <= 1250 * kMs);                             // its hold of a second, from the guard pass that sees the core idle
   CHECK(raise <= 21 * kMs && top <= 42 * kMs);
   CHECK(vote[0] <= old[0] + kMs && vote[1] <= old[1] + kMs && sumNew <= sumOld);
 }
@@ -1301,7 +1305,7 @@ static void testSleep()
       ++naps;
       asleepAt = 400 + int32_t(w.rng() % 700);             // it wakes with this zone at 40 .. 110 C
       w.model.ctl[1].temp[2] = asleepAt;
-      for (unsigned c = 0; c < kControllers; ++c) CHECK((w.model.ctl[c].mask & lowerIntBits(kMap[c].count)) == lowerIntBits(kMap[c].count));
+      for (unsigned c = 0; c < kControllers && w.masked; ++c) CHECK((w.model.ctl[c].mask & lowerIntBits(kMap[c].count)) == lowerIntBits(kMap[c].count));
       w.run(nowNs() + (100 + w.rng() % (naps % 4 ? 3000 : 60000)) * kMs, nullptr);
       sweepsAtSleep = w.sweeps;
       beats = w.machine.beats();
@@ -1495,12 +1499,13 @@ static void testLostReadings()
 {
   World w(20);
   const uint64_t t0 = nowNs();
-  bool guard = false, limited = false;
+  bool guard = false, limited = false, other = false;
   uint64_t resetAt = 0;
   w.script = [&](uint64_t at) {
     const uint64_t ms = (at - t0) / kMs;
     w.model.ctl[0].valid[3] = ms < 8000 || ms > 12000;     // a CPU zone
     for (int32_t &d : w.model.ctl[0].temp) d = 400 + int32_t(w.rng() % 5);   // a reading that never falls would hold the ladder
+    w.model.ctl[3].valid[2] = ms < 38000 || ms > 46000;    // one that only Policy reads
     if (ms > 8000 + 5700 && !resetAt) {
       resetAt = at;
       w.model.reset(2);
@@ -1508,11 +1513,13 @@ static void testLostReadings()
   };
   w.onPass = [&] {
     const uint64_t ms = (nowNs() - t0) / kMs;
+    if (ms > 43700 && ms < 46000) other |= gSensorPeriodMs == 100;
     if (ms > 13650 || ms < 8000) return;
     guard |= gSensorPeriodMs <= 100;
     limited |= w.thermal->governor_[0].limit() == 0;
   };
-  w.go(30 * kSec);
+  w.go(60 * kSec);
+  CHECK(other && gSensorPeriodMs == 5000);
   CHECK(guard && limited && w.thermal->governor_[0].limit() == 15);
   CHECK(w.machine.resets() == 1 && w.machine.trusted() && w.machine.live());
   CHECK((w.model.ctl[2].mask & ourBits(16)) == 0 && w.model.ctl[2].intEn == 7);

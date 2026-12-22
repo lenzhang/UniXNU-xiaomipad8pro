@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -35,6 +36,70 @@ DELETED = ['restProbe', 'restLoadWaitMs', 'restLoadWithSweep', 'pollDelayMs', 'k
            'piano-thermal-poll-ms', 'piano-thermal-warm-ms', 'piano-thermal-warm-poll', 'piano-thermal-fast-mhz', 'piano-thermal-fast-temp',
            'piano-thermal-clock-ms', 'piano-thermal-irq-up', 'piano-thermal-irq-down', 'piano-thermal-irq-hold-ms',
            'piano-thermal-irq-idle-sweep']
+
+
+# One fault each: the file, its text, the faulty text, and what must notice: scenes of thermal_events.cpp, or a host test.
+D, C, Q, S, I, T = 'PianoThermal.cpp', 'Cadence.h', 'TsensIrq.h', 'Schedutil.h', 'SchedulerCallbacks.inc', 'Trips.h'
+DUE = 'sweeps_.due(before, anew, irq::hookPending(), guardHolds())'
+MUTANTS = {
+    # W-016: scheduler events that bring a sweep
+    'a load event sweeps': (D, DUE, DUE.replace('hookPending()', 'hookPending() || (pass.armed && !gLoadArm.armed())'), 'desktop app'),
+    'every wake-up sweeps': (D, DUE, DUE.replace('irq::hookPending()', 'true'), 'stream desktop'),
+    'FastChannel writes sweep': (D, DUE, DUE.replace('hookPending()', 'hookPending() || gFcChanges > 0'), 'stream'),
+    'every callback wakes the thread': (S, 'return level && busy >= level && __atomic_compare', 'return true || __atomic_compare', 'stream'),
+    # the guard and what holds it
+    'no guard': (C, 'const bool guard = need.guard || need.warm;', 'const bool guard = false;', 'lost'),
+    'a guard at 200 ms': (C, 'kGuardMs = 100', 'kGuardMs = 200', 'lost off'),
+    'a warm guard at 100 ms': (C, 'kWarmGuardMs = 50', 'kWarmGuardMs = 100', 'lost off'),
+    'the guard starts over at every pass': (C, '} else if (!guardAt_ || (need.warm && !need_.warm)) {\n'
+                                            '      // The guard runs on from the last sweep when that one was its own; it starts anew when its '
+                                            'reason has just appeared.\n', '} else {\n      guardAt_ = 0, last_ = now;\n', 'off'),
+    'a guard at 50 ms': (C, 'running ? last_ + period : now', 'false ? last_ + period : now', 'app'),
+    'a reached trip is not polled': (C, 'if (need_.trip && last_ + tripNs_ < at)', 'if (false && last_ + tripNs_ < at)', 'lost works'),
+    'no guard for a core at work': (D, '(!loadEvents_ || atWork_.on())', '(!loadEvents_)', 'lost'),
+    'no guard for an unproven path': (D, 'return !irq::hookView().trusted || ', 'return ', 'off rest'),
+    'no guard for a sensor without a reading': (D, '|| !monitor_.allFresh() ||', '||', 'readings'),
+    'no guard for a reached trip': (D, 'reached_.any() || path.crossed}', 'false}', 'lost off'),
+    'a load event that wakes nobody': (I, '    if (loaded) {\n', '    if (loaded && !gLoadKicks) {\n', 'step lost'),
+    'a wake-up under the domain lock': (I, 'gLoadArm.fire(core.busyPermille(stamp, sched.halfLife));',
+                                        'gLoadArm.fire(core.busyPermille(stamp, sched.halfLife));\n      if (loaded) irq::hookKick();', 'desktop'),
+    'the thread sleeps past the next sweep': (D, 'wake.at(sweeps_.next());', 'wake.at(sweeps_.next() + 40000000ull);', 'lost off'),
+    # what a pass owes
+    'Policy is not run': (D, '  updatePolicy(now);\n  if (gArgs', '  if (gArgs', 'critical rest'),
+    'the limits move without the windows': (D, '    refreshTrips();\n    if (pass.darkEntered', '    if (pass.darkEntered', 'limit boost'),
+    'no sweep after a wake': (D, 'const bool anew = passRebase(woke, before) || pass.first;',
+                              'const bool anew = (passRebase(woke, before), pass.first);', 'sleep'),
+    'no heartbeats after a wake': (D, '  irq::hookWoke();\n', '', 'sleep'),
+    'a young change waits for the next sweep': (D, '  wake.at(publishAtNs_);\n', '', 'publish'),
+    'temperatures only with the report': (D, 'why != Sweep::none || (publishAtNs_', 'false || (publishAtNs_', 'publish'),
+    'the vote is not dropped in time': (D, 'if (cpuIccEnabled()) wake.at(cpuIccDemand_.dropAt());', '', 'step'),
+    'a warm battery is read with the sweeps': (D, 'wake.at(battAtNs_ + 1000 * kMs);', '{}', 'board'),
+    # the interrupt machine
+    'a window that stays after its crossing': (Q, '        k.reached[s] = next;\n        program(env, c, s, trips::window(l, next));\n        if (logged_',
+                                               '        k.reached[s] = next;\n        if (logged_', 'uplow_host'),
+    'new limits are not written': (Q, '        program(env, c, s, trips::window(l, k.reached[s]));\n      }\n    }\n    summarize(table);\n    apply',
+                                   '      }\n    }\n    summarize(table);\n    apply', 'uplow_host'),
+    'an interrupt inside a step is unmasked unread': (Q, 'want = desired(c) | (k.inbox & ours);', 'want = desired(c);', 'uplow_host'),
+    'no clear before an unmask': (Q, 'if (unmasking) pulseClear(env, c, unmasking);', '(void)unmasking;', 'uplow_host'),
+    'the lower side stays masked after a wake': (Q, '    suspended_ = false;\n    prepared_ = false;', '    prepared_ = false;', 'uplow_host'),
+    'the upper side is masked across a sleep': (Q, 'want = found | lowerIntBits(n);', 'want = found | ourBits(n);', 'uplow_host'),
+    'no heartbeat': (Q, '(beatAll_ || nowMs >= beatAt_)', 'beatAll_', 'uplow_host'),
+    'a silent heartbeat is trusted': (Q, '    miss_.miss();\n    distrusted_ |= uint8_t(1u << c);\n    env.note(env.context, "[%llus] uplow: NO',
+                                      '    miss_.miss();\n    env.note(env.context, "[%llus] uplow: NO', 'uplow_host'),
+    'a missed interrupt is trusted': (Q, '        miss_.miss();\n        distrusted_ |= uint8_t(1u << c);\n', '        miss_.miss();\n', 'uplow_host'),
+    'a reset controller is not set up': (Q, 'if (nowMs - verifiedMs_ >= cfg_.graceMs) verify(env, nowMs);', '', 'uplow_host'),
+    'a dead line keeps the path': (Q, '    if (miss_.dead) {', '    if (false) {', 'uplow_host'),
+    'a line that storms keeps the path': (Q, '    if (storm_.tripped) {', '    if (false) {', 'uplow_host'),
+    # the windows
+    'a window that opens at the trip': (T, 'if (l.trip[i].release - 1 > w.low) w.low = l.trip[i].release - 1;',
+                                        'if (l.trip[i].deci - 1 > w.low) w.low = l.trip[i].deci - 1;', 'uplow_host'),
+    'the furthest trip bounds the window': (T, '} else if (l.trip[i].deci < w.high) {', '} else if (l.trip[i].deci > w.high || w.high == kMaxDeci) {',
+                                            'uplow_host'),
+    'a trip without hysteresis': (T, '(was & trip.bit() ? trip.release : trip.deci)', '(was && false ? trip.release : trip.deci)', 'uplow_host'),
+    'no window at the passive trip': (T, '    out.add(Role::limit, passive, passive - passiveHystOf(sn), true);\n', '    (void)passive;\n', 'uplow_host'),
+    'no window at the junction': (T, '    out.add(Role::limit, sensorHot(sn, in.junction), sensorRelease(sn, in.junction), true);\n', '', 'uplow_host'),
+    'the junction is not polled': (T, 'sensorRelease(sn, in.junction), true);', 'sensorRelease(sn, in.junction), false);', 'junction_host'),
+}
 
 
 def definition(source, signature):
@@ -85,6 +150,54 @@ def run_scenes(binary, scenes):
     return 1 if failed else 0
 
 
+def run_mutant(name):
+    """The first thing that notices the fault, or None."""
+    file, old, new, by = MUTANTS[name]
+    with tempfile.TemporaryDirectory(prefix='thermal-mutant-') as temp:
+        package = Path(temp) / 'package'
+        package.mkdir()
+        for entry in PACKAGE.iterdir():
+            if entry != THERMAL:
+                (package / entry.name).symlink_to(entry)
+        shutil.copytree(THERMAL, package / 'PianoThermal')
+        path = package / 'PianoThermal' / file
+        text = path.read_text()
+        if text.count(old) != 1:
+            return f'MUTANT DOES NOT APPLY ({text.count(old)} places)'
+        path.write_text(text.replace(old, new))
+        if by.endswith('_host'):
+            command = shlex.split(os.environ.get('CXX', 'c++')) + ['-std=c++20', '-O1', '-I', package / 'PianoThermal', '-I', package / 'include',
+                                                                   package / 'PianoThermal/tests' / (by + '.cpp'), '-o', Path(temp) / by]
+            built = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            commands = [[Path(temp) / by]]
+        else:
+            built = build(package, Path(temp), ['-Wno-error', '-w', '-O1'])
+            commands = [[Path(temp) / 'thermal_events', scene] for scene in by.split()]
+        if built.returncode:
+            return 'MUTANT DOES NOT BUILD\n' + built.stdout
+        for command in commands:
+            try:
+                run = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+            except subprocess.TimeoutExpired:
+                return f'{command[-1]} (does not end)'
+            if run.returncode:
+                return command[-1] if len(command) > 1 else by
+        return None
+
+
+def run_mutants(names):
+    names = names or list(MUTANTS)
+    with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
+        results = list(pool.map(run_mutant, names))
+    bad = 0
+    for name, result in zip(names, results):
+        good = result is not None and not str(result).startswith('MUTANT')
+        bad += not good
+        print(f'  {name}: ' + (f'found by {result}' if good else str(result or 'SURVIVES')))
+    print(f'thermal_events: {len(names) - bad} of {len(names)} faults found')
+    return 1 if bad else 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--threads', action='store_true')
@@ -96,6 +209,8 @@ def main():
         for name in DELETED:
             if re.search(r'(?<![\w-])' + re.escape(name) + r'(?![\w-])', text):
                 sys.exit(f'{path.name}: {name} is back')
+    if args.mutants:
+        return run_mutants(args.scenes)
     sanitize = []
     if args.threads:
         sanitize = ['-g', '-fsanitize=thread']
