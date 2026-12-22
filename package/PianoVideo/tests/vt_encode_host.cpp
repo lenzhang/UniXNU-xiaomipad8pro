@@ -327,11 +327,15 @@ class KernelSurface {
   OSObject *table[Capacity] = {};
   uint64_t planes[21] = {};
   Bytes pool;   // a pool-backed surface's whole descriptor: other members, then this allocation
+  Bytes drawn;  // its pixels, which the producer's GPU job writes no later than the surface's CPU lock returns
+  uint64_t place = 0;
   IOLock tableLock;
 public:
   SurfaceDescriptor *memory = nullptr;
   std::atomic<bool> released{false};
   unsigned refusals = 0;   // read-only mappings asked of the surface's descriptor, this fixture's lifetime
+  unsigned locks = 0, held = 0;
+  bool refuseLock = false;
   unsigned mappings() const { return memory ? memory->mappings : 0; }
   // The fixture's pixels stand in the table under `surface`, backed by their own descriptor. `allocOffset`: the
   // allocation's place inside a larger pool descriptor (the pixels are copied there, into `pool`). Every plane
@@ -343,9 +347,22 @@ public:
     const uint8_t *allocation = pixels.bytes.data();
     if (allocOffset) {   // what lies before the allocation is another member's
       pool.assign(size_t(allocOffset) + pixels.bytes.size(), 0x5a);
-      memcpy(pool.data() + allocOffset, pixels.bytes.data(), pixels.bytes.size());
+      drawn.assign(pixels.bytes.begin(), pixels.bytes.end());
+      place = allocOffset;
       allocation = pool.data();
     }
+    kernelSurfaceLockHook = [this](OSObject *which, bool lock, uint32_t options) -> IOReturn {
+      assert(which == object && options == 1);   // kIOSurfaceLockReadOnly
+      if (!lock) {
+        assert(held--);
+        return kIOReturnSuccess;
+      }
+      if (refuseLock) return kIOReturnBadArgument;
+      ++locks;
+      ++held;
+      if (!drawn.empty()) memcpy(pool.data() + place, drawn.data(), drawn.size());
+      return kIOReturnSuccess;
+    };
     memory = new SurfaceDescriptor(uintptr_t(allocation), allocOffset + pixels.bytes.size());
     put(0x10, surface);
     put(0x30, static_cast<IOMemoryDescriptor *>(memory));
@@ -387,6 +404,9 @@ public:
     root->pin(0xd0, noTable);
     root->pin(0xd8, uint32_t(0));
     root->pin(0x140, noLock);
+    assert(!held);
+    kernelSurfaceLockHook = nullptr;
+    drawn.clear();
     object->release();   // the registry's own reference
     object = nullptr;
     refusals += memory->refusals;
@@ -2624,9 +2644,14 @@ void siliconMissSourceInput() {
         assert(coreVideo->knownMisses == 4 && !coreVideo->lookups && !coreVideo->closes && root->walks == walks0 + 4);
         assert(!foreignProcess.touched && leases == leases0 && locks == locks0 && maps == maps0);
         assert(iris.preparedGeometry.height == height && iris.preparedGeometry.scanlines == ((height + 31) & ~31u));
-        assert(v9k(log, "refused by every client, read through the kernel surface object without a lock") == 1 &&
+        assert(v9k(log, "refused by every client, read through the kernel surface object") == 1 &&
                v9k(log, "refused by every client and the kernel surface object") == 1);
-        assert(kernel.mappings() == 3 && !kernel.refusals);
+        assert(kernel.mappings() == 3 && !kernel.refusals && kernel.locks == 3);   // checkRaw saw the pixels the lock waited for
+        // A surface that cannot be locked is not read.
+        kernel.refuseLock = true;
+        assert(frame(vtencode::Parameter) == byNothing);
+        ++refused;
+        kernel.refuseLock = false;
         kernel.withdraw();
         assert(kernel.released);
 
@@ -2636,7 +2661,7 @@ void siliconMissSourceInput() {
         kernel.put(0x80, cc("y420"));   // a format the encoder has not
         assert(frame(vtencode::Parameter) == byNothing);
         ++refused;
-        assert(v9k(log, "not an encoder source: record refused") == 1 && coreVideo->knownMisses == 5);
+        assert(v9k(log, "not an encoder source: record refused") == 1 && coreVideo->knownMisses == 6);
         kernel.withdraw();
         assert(kernel.released && !kernel.mappings() && !kernel.refusals);
 

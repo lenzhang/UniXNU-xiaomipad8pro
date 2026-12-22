@@ -330,7 +330,8 @@ struct EncoderSession {
   }
 
   // piano-video-vt-borrow=3, the decoder's copyFrameKernel: the surface object itself stands in for every refused
-  // lookup. The retained object and prepared descriptor provide the backing lifetime on this rung.
+  // lookup. The retained object and prepared descriptor provide the backing lifetime on this rung. Its read lock is
+  // taken for the read, as a client's is: the producer's GPU job may still be writing the frame.
   // Refused: no object of that id is in the table, or its bytes were not mapped and staged. Rejected: the object is
   // there, and its record is not an encoder source.
   __attribute__((noinline)) Read readKernelSource(uint32_t id) {
@@ -342,7 +343,11 @@ struct EncoderSession {
       const uint8_t *b = reinterpret_cast<const uint8_t *>(surface);
       IOMemoryDescriptor *mem = *reinterpret_cast<IOMemoryDescriptor *const *>(b + 0x30);
       const uint64_t offset = *reinterpret_cast<const uint64_t *>(b + 0x88);
-      if (readMappedSource(view, mem, offset)) {
+      uint32_t seed = 0;
+      const bool locked = !ioSurfaceLock(surface, vtsurface::LockReadOnly, &seed);
+      const bool ready = locked && readMappedSource(view, mem, offset);
+      if (locked) ioSurfaceUnlock(surface, vtsurface::LockReadOnly, &seed);
+      if (ready) {
         if (input.pin) {
           input.pin->surface = surface;
           return Read::Ready;
@@ -401,7 +406,7 @@ struct EncoderSession {
     if (bit && !(borrowNote & bit)) {
       borrowNote |= bit;
       const char *outcome = bit == 1 ? "refused by the service client, read through a client of its own task"
-                        : bit == 2 ? "refused by every client, read through the kernel surface object without a lock"
+                        : bit == 2 ? "refused by every client, read through the kernel surface object"
                         : bit == 8 ? "not an encoder source: record refused"
                         : bit == 16 ? "its client kept a lock or a lease" : "refused by every client and the kernel surface object";
       IOLog("PianoVideoVT V9k: encoder surface %u %s (lookup %08x, piano-video-vt-borrow %d)\n",

@@ -377,3 +377,15 @@ public:
   void setNotificationPort(mach_port_t){}
   bool enqueue(void *bytes,uint32_t size){(void)bytes;(void)size;return true;}
 };
+
+// com.apple.iokit.IOSurface's lock of a surface object (PianoVideoVTHost.cpp calls it by this symbol). A test that has such an
+// object watches both calls; elsewhere they succeed.
+inline std::function<IOReturn(OSObject *surface,bool lock,uint32_t options)> kernelSurfaceLockHook;
+IOReturn ioSurfaceLock(OSObject *,uint32_t options,uint32_t *seed) __asm("__ZN9IOSurface11lockSurfaceEjPj");
+IOReturn ioSurfaceUnlock(OSObject *,uint32_t options,uint32_t *seed) __asm("__ZN9IOSurface13unlockSurfaceEjPj");
+IOReturn ioSurfaceLock(OSObject *surface,uint32_t options,uint32_t *){
+  return kernelSurfaceLockHook?kernelSurfaceLockHook(surface,true,options):kIOReturnSuccess;
+}
+IOReturn ioSurfaceUnlock(OSObject *surface,uint32_t options,uint32_t *){
+  return kernelSurfaceLockHook?kernelSurfaceLockHook(surface,false,options):kIOReturnSuccess;
+}
