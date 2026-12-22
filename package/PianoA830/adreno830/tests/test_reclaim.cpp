@@ -106,20 +106,21 @@ int main()
         CHECK(same(one,reference({{9,90,1,false}})) && same(alone,reference({{0,1,900,true}})));
         checks+=6;
     }
-    /* Every random list, up to the shell's client count and with many equal activities: the header's order is the reference's; and
+    /* Every random list, up to 512 connections (the kernel's list grows with the places) and with many equal activities: the header's order is the reference's; and
      * the kernel's two park calls (the background class, then the render-server class) park exactly the connections the whole pass
      * parks, in its order (the render server after every other connection, whichever class call parks it). */
+    constexpr unsigned MostClients=512;
     for(unsigned round=0;round<20000;++round) {
-        const unsigned count=1+unsigned(next()%(2*nativereclaim::MaxClients+1));
+        const unsigned count=1+unsigned(next()%(MostClients));
         std::vector<Client> clients;
         for(unsigned i=0;i<count;++i)
             clients.push_back({i,100u+i,next()%(count>8?4:1000)*s,(i==0 && (round&1)) || (!(round&3) && !(next()%count))});
-        Client ordered[2*nativereclaim::MaxClients+1];
+        Client ordered[MostClients];
         for(unsigned i=0;i<count;++i)ordered[i]=clients[i];
         nativereclaim::order(ordered,count);
         CHECK(same(ordered,reference(clients)));
         const uint64_t soon=nativereclaim::quietBefore(now,false,nativereclaim::LevelWarning);
-        unsigned whole[2*nativereclaim::MaxClients+1],split[2*nativereclaim::MaxClients+1],parked=0,by_class=0;
+        unsigned whole[MostClients],split[MostClients],parked=0,by_class=0;
         for(unsigned i=0;i<count;++i)if(nativereclaim::parks(ordered[i],soon,nativereclaim::StepAll))whole[parked++]=ordered[i].slot;
         for(unsigned i=0;i<count;++i)if(nativereclaim::parks(ordered[i],soon,nativereclaim::StepBackground))split[by_class++]=ordered[i].slot;
         for(unsigned i=0;i<count;++i)if(nativereclaim::parks(ordered[i],soon,nativereclaim::StepRenderServer))split[by_class++]=ordered[i].slot;

@@ -130,39 +130,6 @@ static inline unsigned NativeAdrenoClientSlotAt(const NativeAdrenoClientWindow *
     return NativeAdrenoMaxClients;
 }
 #endif
-/* What the jobs in flight at a CB0 page fault say next to its FAR window (M14 P0, ARCHITECTURE 4.12.3): a verdict that is counted
- * (native_adreno_fault_attribution, the meter line's pf), never charged. ranges: the client ranges of the fences in (completed, issued]
- * the interrupt's top half read (NativeAdrenoSubmit::rangesInFlight; known: that answer exists). Every client switch drains the ring, so
- * one connection alone in flight is normally the one whose job made the access: alike, it is the connection whose window holds FAR
- * (far_slot); apart, it is another one, or FAR lies in no window (far_slot NativeAdrenoNoPlace: the kernel range, a free window);
- * undecided, nothing or several connections were in flight or the history cannot say; polled, the poll found the fault (no fences at
- * the fault: the annibale profile without 710). Apart is no proof against anybody: the faulting job may complete in the microseconds
- * before the top half reads the fences (terminate mode with HUPCF runs it to its end) and leave another connection's job alone in
- * flight, an SQE prefetch into the kernel range is nobody's (R2 cp-zap), and the kernel's own client shares range 0 with slot 0. */
-enum NativeAdrenoFaultVerdict : uint32_t {NativeAdrenoFaultAlike,NativeAdrenoFaultApart,NativeAdrenoFaultUndecided,NativeAdrenoFaultPolled,
-                                          NativeAdrenoFaultVerdicts};
-static inline NativeAdrenoFaultVerdict NativeAdrenoFaultVerdictFor(unsigned far_slot,bool sampled,bool known,const NativeAdrenoRanges &ranges)
-{
-    if(!sampled)return NativeAdrenoFaultPolled;
-    const uint32_t only=known?ranges.only():UINT32_MAX;
-    if(only==UINT32_MAX)return NativeAdrenoFaultUndecided;
-    return only==far_slot?NativeAdrenoFaultAlike:NativeAdrenoFaultApart;
-}
-/* native_adreno_note_page_fault's attribution: the place whose window holds far (none before the shell published: an empty map) is the
- * one charged, as before M14; the verdict above, from the submit object's fence history (null: no answer), goes to
- * counts[NativeAdrenoFaultVerdicts]. Returns that place, NativeAdrenoNoPlace for nobody. Thread context (the history takes the Ring
- * lock). */
-template<class Submit>
-static inline unsigned NativeAdrenoFaultNote(const NativeAdrenoPlaceMap &places,const Submit *submit,uint64_t far,uint32_t completed,
-    uint32_t issued,bool sampled,volatile uint32_t *counts)
-{
-    const unsigned slot=places.at(far);
-    NativeAdrenoRanges ranges;
-    const bool known=sampled && submit && submit->rangesInFlight(completed,issued,&ranges)==kIOReturnSuccess;
-    const NativeAdrenoFaultVerdict verdict=NativeAdrenoFaultVerdictFor(slot,sampled,known,ranges);
-    counts[verdict]=counts[verdict]+1;
-    return slot;
-}
 /* Process lists, comma separated. NativeAdrenoSandboxGrantList is the accelerator's NativeSandboxGrantProcess (Adreno830Start.cpp
  * kMetalPrepare): the processes whose open of the accelerator the kernel (zzw-native-adreno-sandbox-grant.patch) grants in place of the
  * sandbox's verdict, i.e. every process the seed's NativeAdrenoMetal.clients lists besides the render server; a listed process the grant
@@ -267,6 +234,52 @@ public:
     }
 };
 #endif
+/* An out-of-window fault may be attributed to the single window named by the active BR/BV IB bases. */
+static inline unsigned NativeAdrenoFaultIbSlot(const NativeAdrenoPlaceMap &places,unsigned farSlot,const uint64_t (&ibs)[4])
+{
+    if(farSlot!=NativeAdrenoNoPlace)return NativeAdrenoNoPlace;
+    unsigned owner=NativeAdrenoNoPlace;
+    for(uint64_t base:ibs) {
+        const unsigned slot=base?places.at(base):unsigned(NativeAdrenoNoPlace);
+        if(slot==NativeAdrenoNoPlace)continue;
+        if(owner!=NativeAdrenoNoPlace && owner!=slot)return NativeAdrenoNoPlace;
+        owner=slot;
+    }
+    return owner;
+}
+/* What the jobs in flight at a CB0 page fault say next to its FAR window (M14 P0, ARCHITECTURE 4.12.3): a verdict that is counted
+ * (native_adreno_fault_attribution, the meter line's pf), never charged. ranges: the client ranges of the fences in (completed, issued]
+ * the interrupt's top half read (NativeAdrenoSubmit::rangesInFlight; known: that answer exists). Every client switch drains the ring, so
+ * one connection alone in flight is normally the one whose job made the access: alike, it is the connection whose window holds FAR
+ * (far_slot); apart, it is another one, or FAR lies in no window (far_slot NativeAdrenoNoPlace: the kernel range, a free window);
+ * undecided, nothing or several connections were in flight or the history cannot say; polled, the poll found the fault (no fences at
+ * the fault: the annibale profile without 710). Apart is no proof against anybody: the faulting job may complete in the microseconds
+ * before the top half reads the fences (terminate mode with HUPCF runs it to its end) and leave another connection's job alone in
+ * flight, an SQE prefetch into the kernel range is nobody's (R2 cp-zap), and the kernel's own client shares range 0 with slot 0. */
+enum NativeAdrenoFaultVerdict : uint32_t {NativeAdrenoFaultAlike,NativeAdrenoFaultApart,NativeAdrenoFaultUndecided,NativeAdrenoFaultPolled,
+                                          NativeAdrenoFaultVerdicts};
+static inline NativeAdrenoFaultVerdict NativeAdrenoFaultVerdictFor(unsigned far_slot,bool sampled,bool known,const NativeAdrenoRanges &ranges)
+{
+    if(!sampled)return NativeAdrenoFaultPolled;
+    const uint32_t only=known?ranges.only():UINT32_MAX;
+    if(only==UINT32_MAX)return NativeAdrenoFaultUndecided;
+    return only==far_slot?NativeAdrenoFaultAlike:NativeAdrenoFaultApart;
+}
+/* native_adreno_note_page_fault's attribution: the place whose window holds far (none before the shell published: an empty map) is the
+ * one charged, as before M14; the verdict above, from the submit object's fence history (null: no answer), goes to
+ * counts[NativeAdrenoFaultVerdicts]. Returns that place, NativeAdrenoNoPlace for nobody. Thread context (the history takes the Ring
+ * lock). */
+template<class Submit>
+static inline unsigned NativeAdrenoFaultNote(const NativeAdrenoPlaceMap &places,const Submit *submit,uint64_t far,uint32_t completed,
+    uint32_t issued,bool sampled,volatile uint32_t *counts)
+{
+    const unsigned slot=places.at(far);
+    NativeAdrenoRanges ranges;
+    const bool known=sampled && submit && submit->rangesInFlight(completed,issued,&ranges)==kIOReturnSuccess;
+    const NativeAdrenoFaultVerdict verdict=NativeAdrenoFaultVerdictFor(slot,sampled,known,ranges);
+    counts[verdict]=counts[verdict]+1;
+    return slot;
+}
 /* Why an open found no place, in one log line (adreno830_status_diag_lines, ARCHITECTURE 6.2): the process, the places held by live
  * connections and by orphans (closed, their jobs or mappings still draining) and the places there are. "+<n>" counts the lines the rate
  * limit dropped since the last one. NativeAdrenoSlotLogDue is the rate limit: one line per 5 s, 40 a boot, so a crash loop's opens

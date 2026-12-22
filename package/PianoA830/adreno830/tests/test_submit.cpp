@@ -12,6 +12,13 @@
 #include <thread>
 #include <vector>
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
+/* The set of the ranges below 64 a mask names. */
+[[maybe_unused]] static NativeAdrenoRanges rangeSet(uint64_t bits)
+{
+    NativeAdrenoRanges set;
+    for(uint32_t range=0;range<64;++range)if(bits>>range&1)(void)set.add(range);
+    return set;
+}
 #define SMMU_BYTES 0x40000
 #define CB 0x22000
 IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out)
@@ -201,7 +208,7 @@ static unsigned extInflightCases()
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
         extSetting(6);
-        const uint32_t ranges[]={1,2,3,5,NativeAdrenoSubmitRanges-1};
+        const uint32_t ranges[]={1,2,3,5,40000};
         uint32_t got[5]={},fence=0,last=0;
         for(uint32_t round=0;round<8;++round)
             for(uint32_t r=0;r<5;++r)
@@ -240,7 +247,7 @@ static unsigned extInflightCases()
             CHECK(extSubmit(p,5,0,9,&fence)==kIOReturnSuccess && fence==limit+2);
             CHECK(extSubmit(p,0,1,5,&fence)==kIOReturnSuccess && fence==limit+3);
             complete(2,0);   /* range 0's first and range 3's reserved job passed; the CP stands in fence 3 */
-            NativeAdrenoRangeMask ranges=0;uint32_t oldest=0;
+            NativeAdrenoRanges ranges;uint32_t oldest=0;
             CHECK(p.submit.halt(&ranges,&oldest)==kIOReturnSuccess);
             CHECK(ranges==(NativeAdrenoRangeBit(0)|NativeAdrenoRangeBit(3)|NativeAdrenoRangeBit(5)) && oldest==3);
             CHECK(p.submit.outstanding()==(limit-1)+2);
@@ -248,8 +255,8 @@ static unsigned extInflightCases()
             CHECK(p.submit.plan(true,&plan)==kIOReturnSuccess && plan.mode==NativeAdrenoSubmitPlanReplay && !plan.fallback);
             CHECK(plan.done==2 && plan.issued==limit+3 && plan.culprit_range==3 && plan.culprit_fence==3 && plan.culprit_context==8);
             CHECK(plan.restart==3 && plan.failed==limit-1 && plan.replay_jobs==2 && plan.fault_ranges==NativeAdrenoRangeBit(3));
-            CHECK(plan.replay_ranges==(NativeAdrenoRangeBit(0)|NativeAdrenoRangeBit(5)) && plan.replay_count[3]==0 &&
-                  plan.replay_count[5]==1 && plan.replay_count[0]==1 && plan.first_replay==limit+2 && plan.last_replay==limit+3);
+            CHECK(plan.replay_ranges==(NativeAdrenoRangeBit(0)|NativeAdrenoRangeBit(5)) && plan.replay_ranges.jobs(3)==0 &&
+                  plan.replay_ranges.jobs(5)==1 && plan.replay_ranges.jobs(0)==1 && plan.first_replay==limit+2 && plan.last_replay==limit+3);
             uint32_t last=0,replayed=0;
             CHECK(p.ring.recover(&last,&plan.restart)==kIOReturnSuccess && last==limit+3);
             const NativeAdrenoSubmitStats before=p.submit.stats();
@@ -278,12 +285,12 @@ static unsigned extInflightCases()
             CHECK(extSubmit(p,0,0,5,&fence)==kIOReturnSuccess && fence==1);   /* the culprit */
             for(uint32_t n=0;n<limit;++n)CHECK(extSubmit(p,3,n,8,&fence)==kIOReturnSuccess && fence==2+n);
             CHECK(extSubmit(p,5,0,9,&fence)==kIOReturnSuccess && fence==limit+2);
-            NativeAdrenoRangeMask ranges=0;uint32_t oldest=0;
+            NativeAdrenoRanges ranges;uint32_t oldest=0;
             CHECK(p.submit.halt(&ranges,&oldest)==kIOReturnSuccess && oldest==0);
             NativeAdrenoSubmitPlan plan{};
             CHECK(p.submit.plan(true,&plan)==kIOReturnSuccess && plan.mode==NativeAdrenoSubmitPlanReplay && !plan.fallback);
             CHECK(plan.culprit_range==0 && plan.culprit_fence==1 && plan.culprit_context==5 && plan.restart==1 && plan.failed==1);
-            CHECK(plan.replay_jobs==limit+1 && plan.replay_count[3]==limit && plan.replay_count[5]==1 && plan.replay_count[0]==0);
+            CHECK(plan.replay_jobs==limit+1 && plan.replay_ranges.jobs(3)==limit && plan.replay_ranges.jobs(5)==1 && plan.replay_ranges.jobs(0)==0);
             CHECK(plan.fault_ranges==NativeAdrenoRangeBit(0) && plan.first_replay==2 && plan.last_replay==limit+2);
             uint32_t last=0,replayed=0;
             CHECK(p.ring.recover(&last,&plan.restart)==kIOReturnSuccess && last==limit+2);
@@ -485,7 +492,7 @@ int main()
         NativeAdrenoSubmitBuffer unknown[1]={{p.handle+7,0x800000,4096}};
         CHECK(p.submit.submit(unknown,1,0,&fence)==kIOReturnBadArgument);
         NativeAdrenoSubmitBuffer good[1]={{p.handle,0x800000,4096}};
-        CHECK(p.submit.submit(good,1,NativeAdrenoSubmitRanges*NativeAdrenoSubmitRangeQueues,&fence)==kIOReturnBadArgument);
+        CHECK(p.submit.submit(good,1,NativeAdrenoSubmitRangeLimit*NativeAdrenoSubmitRangeQueues,&fence)==kIOReturnBadArgument);
         for(auto &b:many)b={p.handle,0x800000,4096};
         CHECK(p.submit.submit(many,NativeAdrenoSubmitMaxBuffers+1,0,&fence)==kIOReturnBadArgument);
         CHECK(p.submit.submit(good,1,0,nullptr)==kIOReturnBadArgument);
@@ -499,15 +506,16 @@ int main()
         CHECK(p.submit.detach()==kIOReturnSuccess);
         ++cases;
     }
-    /* Job slots (ARCHITECTURE 5.4): 44, one reserved per client range (thirty-two, the publish shell's connection slots); the render
-     * server's range 0 also takes the 12 shared ones; any other range has at most one job in flight; a range with nothing in flight
-     * always finds its slot. Completed jobs free their slots on demand, without a wait. */
+    /* Job slots (ARCHITECTURE 5.4): a pool (slot 0 is range 0's, the others hold any other range's first job) and 12 shared ones, which
+     * range 0 also takes; any other range has at most one job in flight. There are more ranges than pool slots (UniXNU-piano, W-091):
+     * with the pool full a range with nothing in flight is told to sleep on the next fence, never Busy. Completed jobs free their
+     * slots on demand, without a wait. */
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
-#ifdef ADRENO830_MACOS   /* UniXNU-piano (GPU-SLOTS): 64 ranges, 64 + 12 jobs */
-        CHECK(NativeAdrenoSubmitRanges==64 && NativeAdrenoSubmitSharedJobs==12 && NativeAdrenoSubmitJobs==76);
+#ifdef ADRENO830_MACOS
+        CHECK(NativeAdrenoSubmitPoolJobs==64 && NativeAdrenoSubmitSharedJobs==12 && NativeAdrenoSubmitJobs==76);
 #else
-        CHECK(NativeAdrenoSubmitRanges==32 && NativeAdrenoSubmitSharedJobs==12 && NativeAdrenoSubmitJobs==44);
+        CHECK(NativeAdrenoSubmitPoolJobs==32 && NativeAdrenoSubmitSharedJobs==12 && NativeAdrenoSubmitJobs==44);
 #endif
         NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,256};
         uint32_t fence=0,last=0;
@@ -518,19 +526,28 @@ int main()
         const uint32_t busy=p.submit.stats().busy;
         CHECK(p.submit.submit(&buffer,1,0,&fence)==kIOReturnBusy && !fence && p.submit.stats().busy==busy+1);
         CHECK(p.submit.rangeOutstanding(0,8) && p.submit.queueOutstanding(3) && !p.submit.queueOutstanding(0));
-        /* Every other range still has its reserved slot, while range 0 holds all the shared ones (any queue of the range). */
-        for(uint32_t range=1;range<NativeAdrenoSubmitRanges;++range)
-            CHECK(p.submit.submit(&buffer,1,range*NativeAdrenoSubmitRangeQueues+range%NativeAdrenoSubmitRangeQueues,&fence,nullptr,5+range)==
-                  kIOReturnSuccess && fence==last+range);
+        /* Other ranges, far apart in number and more of them than any table ever had, take the pool while range 0 holds the shared
+         * slots (any queue of the range). */
+        const auto far=[](uint32_t n) {return n*433+n%7;};
+        const auto queueOf=[&](uint32_t n) {return far(n)*NativeAdrenoSubmitRangeQueues+n%NativeAdrenoSubmitRangeQueues;};
+        for(uint32_t n=1;n<NativeAdrenoSubmitPoolJobs;++n)
+            CHECK(p.submit.submit(&buffer,1,queueOf(n),&fence,nullptr,5+n)==kIOReturnSuccess && fence==last+n);
         CHECK(p.submit.outstanding()==NativeAdrenoSubmitJobs);
-        CHECK(p.submit.rangeOutstanding((NativeAdrenoSubmitRanges-1)*NativeAdrenoSubmitRangeQueues,NativeAdrenoSubmitRangeQueues));
-        /* A range other than 0 never has two in flight. */
-        CHECK(p.submit.submit(&buffer,1,8,&fence,nullptr,6)==kIOReturnBusy);
-        /* The CP passes the first two fences: their slots come back at the next submission without any wait() (one sweep). */
-        complete(2,0);
+        CHECK(p.submit.rangeOutstanding(far(NativeAdrenoSubmitPoolJobs-1)*NativeAdrenoSubmitRangeQueues,NativeAdrenoSubmitRangeQueues));
+        /* A range other than 0 never has two in flight; one with none waits for the next fence. */
+        CHECK(p.submit.submit(&buffer,1,queueOf(1),&fence,nullptr,6)==kIOReturnBusy);
+        uint32_t retry=0;
+        CHECK(p.submit.submit(&buffer,1,65535*NativeAdrenoSubmitRangeQueues,&fence,&retry,99)==NativeAdrenoSubmitRetry && !fence && retry==1);
+        complete(1,0);   /* a shared slot's job: the pool is still full */
+        CHECK(p.submit.submit(&buffer,1,65535*NativeAdrenoSubmitRangeQueues,&fence,&retry,99)==NativeAdrenoSubmitRetry && retry==2);
+        CHECK(p.submit.outstanding()==NativeAdrenoSubmitJobs-1);
+        CHECK(p.submit.submit(&buffer,1,3,&fence,nullptr,5)==kIOReturnSuccess);   /* range 0 takes it back */
+        /* The CP passes the pool's first job too: its slot comes back at the next submission without any wait() (one sweep). */
+        complete(last+1,0);
         const uint32_t sweeps=p.submit.stats().sweeps;
-        CHECK(p.submit.submit(&buffer,1,0,&fence,nullptr,5)==kIOReturnSuccess && p.submit.stats().sweeps==sweeps+1);
-        CHECK(p.submit.outstanding()==NativeAdrenoSubmitJobs-1 && p.object.deviceReferences()==1+NativeAdrenoSubmitJobs-1);
+        CHECK(p.submit.submit(&buffer,1,65535*NativeAdrenoSubmitRangeQueues,&fence,nullptr,99)==kIOReturnSuccess &&
+              p.submit.stats().sweeps==sweeps+1);
+        CHECK(p.submit.outstanding()==NativeAdrenoSubmitPoolJobs && p.object.deviceReferences()==1+NativeAdrenoSubmitPoolJobs);
         complete(fence,cp.regs[0x0807]);
         CHECK(p.submit.waitAll(&ringclock,1000)==kIOReturnSuccess && p.submit.outstanding()==0 && p.object.deviceReferences()==1);
         CHECK(p.submit.detach()==kIOReturnSuccess);
@@ -604,18 +621,18 @@ int main()
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
         NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,256};
-        uint32_t fence=0,retry=9;NativeAdrenoRangeMask ranges=0;
+        uint32_t fence=0,retry=9;NativeAdrenoRanges ranges;
         CHECK(p.submit.submit(&buffer,1,0,&fence,nullptr,5)==kIOReturnSuccess);
         CHECK(p.submit.submit(&buffer,1,24,&fence,nullptr,8)==kIOReturnSuccess && fence==2);
         complete(1,0);   /* fence 1 passed before the hang: not lost */
-        CHECK(p.submit.halt(&ranges)==kIOReturnSuccess && ranges==(1u<<3) && p.submit.halted());
+        CHECK(p.submit.halt(&ranges)==kIOReturnSuccess && ranges==rangeSet(1u<<3) && p.submit.halted());
         CHECK(p.submit.submit(&buffer,1,24,&fence,&retry)==kIOReturnBusy);
         CHECK(p.submit.submit(&buffer,1,8,&fence,&retry)==NativeAdrenoSubmitRetry && retry==0);
         const unsigned locks_before=cp.barriers;(void)locks_before;
         CHECK(p.object.deviceReferences()==2);
         uint32_t last=0;
         CHECK(p.ring.recover(&last)==kIOReturnSuccess && last==2);
-        CHECK(p.submit.recover(&ranges)==kIOReturnSuccess && ranges==(1u<<3) && p.submit.stats().abandoned==1);
+        CHECK(p.submit.recover(&ranges)==kIOReturnSuccess && ranges==rangeSet(1u<<3) && p.submit.stats().abandoned==1);
         CHECK(p.object.deviceReferences()==1 && p.submit.outstanding()==0);
         p.submit.resume();
         CHECK(!p.submit.halted() && p.submit.submit(&buffer,1,8,&fence,nullptr,6)==kIOReturnSuccess && fence==3);
@@ -629,17 +646,17 @@ int main()
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
         NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,256};
-        uint32_t fence=0,oldest=0;NativeAdrenoRangeMask ranges=0;
+        uint32_t fence=0,oldest=0;NativeAdrenoRanges ranges;
         CHECK(p.submit.submit(&buffer,1,0,&fence,nullptr,5)==kIOReturnSuccess && fence==1);      /* range 0, passed below */
         CHECK(p.submit.submit(&buffer,1,31*8+2,&fence,nullptr,9)==kIOReturnSuccess && fence==2); /* range 31: where the CP stands */
         CHECK(p.submit.submit(&buffer,1,5*8,&fence,nullptr,6)==kIOReturnSuccess && fence==3);    /* range 5, behind it */
         CHECK(p.submit.submit(&buffer,1,1,&fence,nullptr,5)==kIOReturnSuccess && fence==4);      /* range 0 again, a shared slot */
         complete(1,0);
-        CHECK(p.submit.halt(&ranges,&oldest)==kIOReturnSuccess && ranges==(1u<<31|1u<<5|1u) && oldest==31);
+        CHECK(p.submit.halt(&ranges,&oldest)==kIOReturnSuccess && ranges==rangeSet(1u<<31|1u<<5|1u) && oldest==31);
         uint32_t last=0;
         CHECK(p.ring.recover(&last)==kIOReturnSuccess && p.submit.recover(&ranges)==kIOReturnSuccess && p.submit.outstanding()==0);
         p.submit.resume();
-        CHECK(p.submit.halt(&ranges,&oldest)==kIOReturnSuccess && ranges==0 && oldest==UINT32_MAX);
+        CHECK(p.submit.halt(&ranges,&oldest)==kIOReturnSuccess && !ranges && oldest==UINT32_MAX);
         p.submit.resume();
         CHECK(p.submit.detach()==kIOReturnSuccess);
         ++cases;
@@ -650,14 +667,14 @@ int main()
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
         NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,256};
-        uint32_t fence=0,oldest=0,last=0;NativeAdrenoRangeMask ranges=0;
+        uint32_t fence=0,oldest=0,last=0;NativeAdrenoRanges ranges;
         CHECK(p.submit.submit(&buffer,1,2*8,&fence,nullptr,5)==kIOReturnSuccess && fence==1);
         CHECK(p.submit.submit(&buffer,1,3*8,&fence,nullptr,6)==kIOReturnSuccess && fence==2);
         complete(2,cp.regs[0x0807]);   /* passed, not retired */
         cp.fail_publish=cp.publish+1;
         CHECK(p.submit.submit(&buffer,1,4*8,&fence,nullptr,7)==kIOReturnIOError && !fence && p.submit.poisoned());
-        CHECK(p.submit.halt(&ranges,&oldest)==kIOReturnSuccess && ranges==(1u<<4|1u<<3|1u<<2) && oldest==UINT32_MAX);
-        CHECK(p.ring.recover(&last)==kIOReturnSuccess && p.submit.recover(&ranges)==kIOReturnSuccess && ranges==(1u<<4|1u<<3|1u<<2));
+        CHECK(p.submit.halt(&ranges,&oldest)==kIOReturnSuccess && ranges==rangeSet(1u<<4|1u<<3|1u<<2) && oldest==UINT32_MAX);
+        CHECK(p.ring.recover(&last)==kIOReturnSuccess && p.submit.recover(&ranges)==kIOReturnSuccess && ranges==rangeSet(1u<<4|1u<<3|1u<<2));
         p.submit.resume();
         CHECK(p.submit.detach()==kIOReturnSuccess);
         ++cases;
@@ -666,36 +683,36 @@ int main()
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
         NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,256};
-        uint32_t fence=0,oldest=0,last=0;NativeAdrenoRangeMask ranges=0;
+        uint32_t fence=0,oldest=0,last=0;NativeAdrenoRanges ranges;
         CHECK(p.submit.submit(&buffer,1,2*8,&fence,nullptr,5)==kIOReturnSuccess && fence==1);
         CHECK(p.submit.submit(&buffer,1,3*8,&fence,nullptr,6)==kIOReturnSuccess && fence==2);
         CHECK(p.submit.submit(&buffer,1,5*8,&fence,nullptr,8)==kIOReturnSuccess && fence==3);
         complete(2,cp.regs[0x0807]);
         cp.fail_publish=cp.publish+1;
         CHECK(p.submit.submit(&buffer,1,4*8,&fence,nullptr,7)==kIOReturnIOError && p.submit.poisoned());
-        CHECK(p.submit.halt(&ranges,&oldest)==kIOReturnSuccess && ranges==(1u<<5|1u<<4|1u<<3|1u<<2) && oldest==5);
+        CHECK(p.submit.halt(&ranges,&oldest)==kIOReturnSuccess && ranges==rangeSet(1u<<5|1u<<4|1u<<3|1u<<2) && oldest==5);
         CHECK(p.ring.recover(&last)==kIOReturnSuccess && p.submit.recover(&ranges)==kIOReturnSuccess);
         p.submit.resume();
         CHECK(p.submit.detach()==kIOReturnSuccess);
         ++cases;
     }
-#ifdef ADRENO830_MACOS
     {
-        /* UniXNU-piano (GPU-SLOTS): range 63, the last of 64, is bit 63 of the 64-bit masks (halt, recover, the fence history). */
-        uint32_t fence=0,oldest=0,last=0;NativeAdrenoRangeMask ranges=0;
+        /* UniXNU-piano (W-091): the last place of the 48-bit address space (range 26212) and the last range there is, in every set
+         * (halt, recover, the fence history). Not counted in the cases. */
+        uint32_t fence=0,oldest=0,last=0;NativeAdrenoRanges ranges;
         Path q;CHECK(exposed(q)==kIOReturnSuccess);
+        const NativeAdrenoRanges both=NativeAdrenoRangeBit(26212)|NativeAdrenoRangeBit(65535);
         NativeAdrenoSubmitBuffer top{q.handle,0x800000,256};
-        CHECK(q.submit.submit(&top,1,63*8+7,&fence,nullptr,9)==kIOReturnSuccess && fence==1);
-        CHECK(q.submit.submit(&top,1,32*8,&fence,nullptr,7)==kIOReturnSuccess && fence==2);
-        CHECK(q.submit.submit(&top,1,64*8,&fence,nullptr,7)==kIOReturnBadArgument);   /* past the last range */
-        CHECK(q.submit.rangesInFlight(0,2,&ranges)==kIOReturnSuccess && ranges==(NativeAdrenoRangeBit(63)|NativeAdrenoRangeBit(32)));
-        CHECK(q.submit.halt(&ranges,&oldest)==kIOReturnSuccess && ranges==(NativeAdrenoRangeBit(63)|NativeAdrenoRangeBit(32)) && oldest==63);
-        CHECK(q.ring.recover(&last)==kIOReturnSuccess && q.submit.recover(&ranges)==kIOReturnSuccess &&
-              ranges==(NativeAdrenoRangeBit(63)|NativeAdrenoRangeBit(32)) && q.submit.outstanding()==0);
+        CHECK(q.submit.submit(&top,1,26212*8+7,&fence,nullptr,9)==kIOReturnSuccess && fence==1);
+        CHECK(q.submit.submit(&top,1,65535*8,&fence,nullptr,7)==kIOReturnSuccess && fence==2);
+        CHECK(q.submit.submit(&top,1,65536*8,&fence,nullptr,7)==kIOReturnBadArgument);   /* past the last range */
+        CHECK(q.submit.rangesInFlight(0,2,&ranges)==kIOReturnSuccess && ranges==both && ranges.only()==UINT32_MAX);
+        CHECK(q.submit.rangesInFlight(1,2,&ranges)==kIOReturnSuccess && ranges.only()==65535);
+        CHECK(q.submit.halt(&ranges,&oldest)==kIOReturnSuccess && ranges==both && oldest==26212);
+        CHECK(q.ring.recover(&last)==kIOReturnSuccess && q.submit.recover(&ranges)==kIOReturnSuccess && ranges==both && q.submit.outstanding()==0);
         q.submit.resume();
-        CHECK(q.submit.detach()==kIOReturnSuccess);   /* not counted: the PASS line is the upstream pass's too */
+        CHECK(q.submit.detach()==kIOReturnSuccess);
     }
-#endif
     /* A commit that poisons the ring retains every reference and disables execbuf until recover(). */
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
@@ -710,9 +727,9 @@ int main()
         CHECK(p.submit.submit(&buffer,1,0,&fence)==kIOReturnNotReady && p.submit.retireCompleted()==kIOReturnNotReady);
         CHECK(p.ring.detach()==kIOReturnBusy && p.vm.detach()==kIOReturnBusy);
         CHECK(p.object.release()==kIOReturnBusy);
-        NativeAdrenoRangeMask ranges=0;uint32_t last=0;
+        NativeAdrenoRanges ranges;uint32_t last=0;
         CHECK(p.ring.recover(&last)==kIOReturnSuccess && !p.ring.poisoned());
-        CHECK(p.submit.recover(&ranges)==kIOReturnSuccess && ranges==1u && !p.submit.poisoned() && p.object.deviceReferences()==1);
+        CHECK(p.submit.recover(&ranges)==kIOReturnSuccess && ranges==rangeSet(1u) && !p.submit.poisoned() && p.object.deviceReferences()==1);
         CHECK(p.submit.submit(&buffer,1,0,&fence)==kIOReturnSuccess && fence==1);
         complete(1,cp.regs[0x0807]);
         CHECK(p.submit.waitAll(&ringclock,1000)==kIOReturnSuccess && p.submit.detach()==kIOReturnSuccess);
@@ -770,43 +787,43 @@ int main()
         p.ring.setWaiter(&waiter);
         constexpr uint32_t R=NativeAdrenoRingSourceRender,E=NativeAdrenoRingSourceExternal,C=NativeAdrenoRingStampContext;
         NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,256};
-        uint32_t fence=0;NativeAdrenoRangeMask ranges=7;
+        uint32_t fence=0;NativeAdrenoRanges ranges;
         CHECK(p.submit.submit(&buffer,1,0,&fence,nullptr,5,R)==kIOReturnSuccess && fence==1);       /* range 0, the render server */
         CHECK(p.submit.submit(&buffer,1,3*8+1,&fence,nullptr,6)==kIOReturnSuccess && fence==2);     /* range 3 */
         CHECK(p.submit.submit(&buffer,1,1,&fence,nullptr,5,R)==kIOReturnSuccess && fence==3);       /* range 0 again */
         CHECK(p.submit.submit(&buffer,1,5*8,&fence,nullptr,7,E)==kIOReturnSuccess && fence==4);     /* range 5 */
         CHECK(flags==(std::vector<uint32_t>{R|C,E|C,R|C,E|C}));   /* every one a client switch */
-        CHECK(p.submit.rangesInFlight(0,4,&ranges)==kIOReturnSuccess && ranges==(1u|1u<<3|1u<<5));
-        CHECK(p.submit.rangesInFlight(1,2,&ranges)==kIOReturnSuccess && ranges==(1u<<3));   /* only fence 2 in flight */
-        CHECK(p.submit.rangesInFlight(3,4,&ranges)==kIOReturnSuccess && ranges==(1u<<5));
-        CHECK(p.submit.rangesInFlight(4,4,&ranges)==kIOReturnSuccess && ranges==0);         /* nothing in flight */
-        CHECK(p.submit.rangesInFlight(4,3,&ranges)==kIOReturnUnsupported && ranges==0);    /* a fence past the issued one */
+        CHECK(p.submit.rangesInFlight(0,4,&ranges)==kIOReturnSuccess && ranges==rangeSet(1u|1u<<3|1u<<5));
+        CHECK(p.submit.rangesInFlight(1,2,&ranges)==kIOReturnSuccess && ranges==rangeSet(1u<<3));   /* only fence 2 in flight */
+        CHECK(p.submit.rangesInFlight(3,4,&ranges)==kIOReturnSuccess && ranges==rangeSet(1u<<5));
+        CHECK(p.submit.rangesInFlight(4,4,&ranges)==kIOReturnSuccess && !ranges);         /* nothing in flight */
+        CHECK(p.submit.rangesInFlight(4,3,&ranges)==kIOReturnUnsupported && !ranges);    /* a fence past the issued one */
         CHECK(p.submit.rangesInFlight(0,4,nullptr)==kIOReturnBadArgument);
         /* The kernel's own submission straight into the ring: its fence is not this object's. */
         const uint32_t nop[1]={0};
         uint32_t own=0;
         CHECK(p.ring.submit(nop,1,&own)==kIOReturnSuccess && own==5 && flags.back()==NativeAdrenoRingSourceKernel);
-        CHECK(p.submit.rangesInFlight(3,5,&ranges)==kIOReturnUnsupported && ranges==0);
+        CHECK(p.submit.rangesInFlight(3,5,&ranges)==kIOReturnUnsupported && !ranges);
         /* Retired jobs keep their entry; 64 later fences push the old ones out. */
         complete(5,cp.regs[0x0807]);
         CHECK(p.submit.retireCompleted()==kIOReturnSuccess && p.submit.outstanding()==0);
-        CHECK(p.submit.rangesInFlight(1,2,&ranges)==kIOReturnSuccess && ranges==(1u<<3));
+        CHECK(p.submit.rangesInFlight(1,2,&ranges)==kIOReturnSuccess && ranges==rangeSet(1u<<3));
         for(uint32_t n=0;n<64;++n) {
             CHECK(p.submit.submit(&buffer,1,2*8,&fence,nullptr,9)==kIOReturnSuccess);
             complete(fence,cp.regs[0x0807]);
             CHECK(p.submit.retireCompleted()==kIOReturnSuccess);
         }
-        CHECK(fence==69 && p.submit.rangesInFlight(5,69,&ranges)==kIOReturnSuccess && ranges==(1u<<2));   /* 64 fences of range 2 */
+        CHECK(fence==69 && p.submit.rangesInFlight(5,69,&ranges)==kIOReturnSuccess && ranges==rangeSet(1u<<2));   /* 64 fences of range 2 */
         CHECK(p.submit.rangesInFlight(1,2,&ranges)==kIOReturnUnsupported);   /* forgotten: its entry holds fence 66 */
         CHECK(p.submit.rangesInFlight(4,69,&ranges)==kIOReturnUnsupported);  /* 65 fences */
         p.ring.setWaiter(nullptr);
         CHECK(p.submit.detach()==kIOReturnSuccess);
         /* A new attachment forgets the old one's fences (the ring it gets may number them anew). */
         CHECK(p.submit.attach(&p.vm,&p.ring)==kIOReturnSuccess);
-        CHECK(p.submit.rangesInFlight(68,69,&ranges)==kIOReturnUnsupported && ranges==0);
+        CHECK(p.submit.rangesInFlight(68,69,&ranges)==kIOReturnUnsupported && !ranges);
         CHECK(p.submit.detach()==kIOReturnSuccess);
         NativeAdrenoSubmit idle;
-        CHECK(idle.rangesInFlight(0,1,&ranges)==kIOReturnNotReady && ranges==0);
+        CHECK(idle.rangesInFlight(0,1,&ranges)==kIOReturnNotReady && !ranges);
         ++historyCases;
     }
     const unsigned extCases=extInflightCases();
@@ -818,7 +835,7 @@ int main()
         "intervals, empty, past the issued fence, a kernel fence unknown, kept after retirement, forgotten after 64 and by a new "
         "attachment, more than 64 refused) and the stamp source passed through\n",historyCases);
     std::printf("PASS: %u execbuf cases over software SMMU/CP peers: exact framed IB packet and fence with no SMMU access, cache "
-        "maintenance or TLBI on submit; 9 pre-reference refusals; 44 job slots with one reserved per range (32) and Busy only with work in "
+        "maintenance or TLBI on submit; 9 pre-reference refusals; 44 job slots (a pool of 32 for any range) and Busy only with work in "
         "flight; ring-full retry within 200 ms; teardown waits; halt/recover/resume; the hang's culprit range by fence (never a passed "
         "or poisoned job); poisoned-commit retention; lock hooks\n",cases);
 }

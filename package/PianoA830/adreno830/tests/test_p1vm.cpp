@@ -18,6 +18,7 @@
 #undef task_t
 #undef VM_LEDGER_FLAG_FROM_KERNEL
 #include "XnuMemoryFixture.h"
+#include "JobsDone.h"
 #include "A830SmmuModel.h"
 #include "NativeAdrenoVm.h"
 #include "NativeAdrenoUserClient.h"
@@ -29,6 +30,7 @@
 #include "NativeAdrenoPublish.h"
 #endif
 #include <algorithm>
+#include <functional>
 #include <chrono>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -38,6 +40,7 @@
 #include <thread>
 extern "C" {extern uint64_t (*native_adreno_vm_now_us)(void);}
 #include <vector>
+#undef CHECK
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
 IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out)
 {CHECK(out);*out={};return kIOReturnSuccess;}
@@ -85,31 +88,33 @@ static unsigned checks;
 #define WHY(got,want) ((void)(got),true)
 #endif
 
-static void smmuReset(bool sync_after_map)
+static void smmuReset()
 {
     model.boot(91);prog=Programmer{};
     tableIo=model.io;tableIo.read32=tableRead32;
-    programmer={&prog,&tableIo,0x4C017E18,0x40000015,0x5511,unused,unusedProgram,unused,verify,faultStreams,unusedDisable,sync_after_map};
+    programmer={&prog,&tableIo,0x4C017E18,0x40000015,0x5511,unused,unusedProgram,unused,verify,faultStreams,unusedDisable};
 }
 /* The board's bring-up order for paged mode: preparePaged (root), the context's image on it, then attachPaged. */
 struct Paged {
     NativeAdrenoVm vm;
     NativeAdrenoSmmuContext smmu;
     uint64_t root=0;
-    std::vector<uint32_t> scratch=std::vector<uint32_t>(size_t(1)<<16);
 };
-static NativeAdrenoVmPagedConfig config(uint64_t aperture=UINT64_C(64)<<30,size_t table_cap=0,
-    Paged *p=nullptr)
+#ifdef ADRENO830_MACOS
+static constexpr unsigned InputBits=48;   /* the SMMU's whole input, as the kext opens it */
+#else
+static constexpr unsigned InputBits=39;
+#endif
+static NativeAdrenoVmPagedConfig config(uint64_t aperture=UINT64_C(64)<<30,size_t table_cap=0)
 {
     NativeAdrenoVmPagedConfig c;
     c.input_bits=36;c.output_bits=36;   /* SM8750: IDR2 0x5511, OAS 36 */c.aperture=aperture;
     if(table_cap)c.table_cap_pages=table_cap;
-    if(p) {c.alias_scratch=p->scratch.data();c.alias_scratch_entries=p->scratch.size();}
     return c;
 }
-static IOReturn up(Paged &p,const NativeAdrenoVmPagedConfig &c,bool sync_after_map=false)
+static IOReturn up(Paged &p,const NativeAdrenoVmPagedConfig &c)
 {
-    smmuReset(sync_after_map);
+    smmuReset();
     IOReturn status=p.vm.preparePaged(c,&p.root);
     if(status)return status;
     const size_t leaves=std::min(size_t(c.aperture/4096),size_t(NativeAdrenoSmmuContext::MaxLeaves));
@@ -206,20 +211,24 @@ static void importPreflight()
         CHECK(!alias.importTask(task,0x40010000,4096,36,4096) && alias.spans()[0].physical==first.spans()[0].physical);
         CHECK(!other.importTask(task,0x40020000,4096,36,4096) && other.spans()[0].physical!=first.spans()[0].physical);
         uint64_t a=0,b=0,c=0;
-        if(oom)fixture.metadata_fail=true;
+        if(oom) {
+            /* No index node, no mapping: refused with nothing committed, and the next attempt succeeds. */
+            fixture.metadata_fail=true;
+            CHECK(p.vm.mapClient(&first,base,3,0,2,&a)==kIOReturnNoMemory && !a && !p.vm.objectCount() && !p.vm.poisoned());
+            fixture.metadata_fail=false;
+        }
         CHECK(!p.vm.mapClient(&first,base,3,0,2,&a));
-        fixture.metadata_fail=false;
         CHECK(!p.vm.mapClient(&alias,base+4096,3,0,2,&b));
         CHECK(!p.vm.mapClient(&other,base+8192,1,1,3,&c));
-        CHECK(native_adreno_import_preflight.indexed==before.indexed+(enabled && !oom));
-        CHECK(native_adreno_import_preflight.degraded==before.degraded+oom);
+        CHECK(native_adreno_import_preflight.indexed==before.indexed+enabled);
+        CHECK(native_adreno_import_preflight.degraded==before.degraded);
         uint64_t rejected=0;
         CHECK(p.vm.mapClient(&alias,base+12288,1,1,3,&rejected)==kIOReturnBadArgument && !rejected);
         /* Unmap the slot the PFN named, then reuse it for a different PFN. The alias still exists. */
         CHECK(!p.vm.unmap(a) && !p.vm.mapClient(&other,base,1,1,3,&a));
         CHECK(p.vm.mapClient(&alias,base+12288,1,1,3,&rejected)==kIOReturnBadArgument && !rejected);
         CHECK(!p.vm.unmap(b) && !p.vm.mapClient(&alias,base+12288,1,1,3,&b));
-        CHECK(native_adreno_import_preflight.fallback==before.fallback+(oom?4:enabled?2:0));
+        CHECK(native_adreno_import_preflight.fallback==before.fallback+(enabled?2:0));
         char line[NativeAdrenoP0bLineBytes];
         constexpr unsigned preflightRow=NativeAdrenoPaths+5+NativeAdrenoP0bMapKinds;
         CHECK((NativeAdrenoBackingLine(preflightRow,line,sizeof line)>0)==enabled);
@@ -239,7 +248,7 @@ static void importPreflight()
     }
     NativeAdrenoMemory::setKopt(NativeAdrenoKoptAll);
     NativeAdrenoVm::setCoherence(coherence);
-    std::puts("PASS: paged import preflight: default buckets, indexed accept, duplicate and removed owner, slot reuse, index OOM fallback");
+    std::puts("PASS: paged import preflight: default buckets, indexed accept, duplicate and removed owner, slot reuse, index OOM refusal");
 }
 /* A poisoned VM keeps every page and reference by design; the host frees the doubles' storage by hand. */
 static void scrap()
@@ -251,23 +260,28 @@ static void scrap()
 }
 
 #ifdef ADRENO830_MACOS
-static void windowServerVa()
+/* The windows' edges through the VM: WindowServer's, the first one above 2^39 (the input size before 2026-12-23) and the last one below
+ * 2^48, with the level-0 root and the whole address in every TLB invalidation. */
+static void windowEdges()
 {
     constexpr uint64_t gib=UINT64_C(1)<<30, page=4096;
-    const auto &window=NativeAdrenoClientWindows256G[0];
+    const NativeAdrenoPlaceMap places(UINT64_C(1)<<48);
     Paged p;
-    auto cfg=config(256*gib);
-    cfg.input_bits=38;
+    auto cfg=config(UINT64_C(1)<<48);
+    cfg.input_bits=48;
     OK(!up(p,cfg));
     ArmSmmu4KContextConfig context=*p.smmu.configuration();
     context.id0=programmer.id0;context.id2=programmer.id2;
     ArmSmmu4KContextImage image{};
-    OK(!ArmSmmu4KEncodeContext(&context,&image) && (image.tcr&63)==26 && context.lower_tables->start_level==1);
+    OK(!ArmSmmu4KEncodeContext(&context,&image) && (image.tcr&63)==16 && context.lower_tables->start_level==0);
     NativeAdrenoMemory bo;
     OK(!bo.allocateUser(2*page,36,2*page,true) && bo.spanCount()==1);
     const ArmSmmu4KPagedAttrs attrs{ArmSmmu4KRead|ArmSmmu4KWrite,0,2};
     const uint64_t physical=bo.spans()[0].physical;
-    const uint64_t addresses[]={window.start,248*gib-page,252*gib-page,window.start+window.bytes-2*page};
+    const NativeAdrenoClientWindow server=places.window(0),wide=places.window(45),last=places.window(places.count()-1);
+    OK(wide.start==UINT64_C(1)<<39 && last.start+last.bytes==places.windowsEnd() && places.windowsEnd()>(UINT64_C(1)<<48)-10*gib);
+    const uint64_t addresses[]={server.start,504*gib-page,server.start+server.bytes-2*page,wide.start,wide.start+wide.bytes-2*page,
+        last.start,last.start+last.bytes-2*page};
     for(uint64_t address:addresses) {
         uint64_t handle=0;
         OK(!clientMap(p.vm,&bo,address,3,&handle,true) && handle);
@@ -282,7 +296,7 @@ static void windowServerVa()
     }
     OK(!bo.release());
     down(p);
-    std::puts("PASS: WindowServer VA edges, 248 and 252 GiB crossings, and full-width TLB invalidation");
+    std::puts("PASS: the windows' edges (WindowServer's, the first above 2^39, the last below 2^48), the level-0 root and full-width TLB invalidation");
 }
 #endif
 
@@ -315,7 +329,7 @@ static void transactions()
 {
     Paged p;
     fixture.mode=ScatterUnlessContiguous;
-    CHECK(up(p,config(UINT64_C(64)<<30,0,&p))==kIOReturnSuccess);
+    CHECK(up(p,config())==kIOReturnSuccess);
     /* a kernel buffer as the GPU context maps them: privileged read/write at 0x300000, contiguous */
     NativeAdrenoMemory memptrs;
     CHECK(!memptrs.allocate(4096,40,true,4096));
@@ -328,11 +342,12 @@ static void transactions()
     CHECK(!bo.allocateUser(300*4096,40,300*4096,true) && bo.spanCount()==300);
     uint64_t iova=0,h=0;
     OK(!p.vm.findAddress(0,300*4096,4096,&iova) && iova==0x100000);   /* above the null guard, below the memptrs page */
-    OK(!p.vm.findAddress(0,600*4096,4096,&iova) && iova==0x301000);   /* past the memptrs page: 2 MiB below it are too few */
+    OK(!p.vm.findAddress(0,600*4096,4096,&iova) && iova==0x400000);   /* first block boundary past memptrs */
+    OK(!p.vm.findAddress(0,2*1024*1024,1<<23,&iova) && iova==0x800000);   /* keep stronger alignment */
     iova=UINT64_C(0x100000000);
     const unsigned reads=model.reads,writes=model.writes;
     OK(clientMap(p.vm,&bo,iova,ArmSmmu4KRead|ArmSmmu4KWrite,&h,true)==kIOReturnSuccess && h);
-    OK(model.reads==reads && model.writes==writes);   /* no register touched by a map (no sync_after_map here) */
+    OK(model.reads==reads && model.writes==writes);   /* no register touched by a map (W-025) */
     OK(p.vm.objectCount()==2 && p.vm.spanCount()==2 && bo.deviceReferences()==1);
     const ArmSmmu4KPagedAttrs attrs={ArmSmmu4KRead|ArmSmmu4KWrite,0,2};
     bool leaves=true;
@@ -391,28 +406,37 @@ static void transactions()
     /* row 4 (perf lane B2b): the hint runs and the chunked backing, only for machdep.piano_gpu_pt (the tick stops at row 3) */
     OK(NativeAdrenoPagedLine(3,s,line,150)>0 && strstr(line,"pt3: records "));
     OK(NativeAdrenoPagedLine(4,s,line,sizeof line)>0 && strstr(line,"pt4: hint runs ") && strlen(line)<150);
-    OK(NativeAdrenoPagedLine(5,s,line,sizeof line)==0);
+    /* W-324 row 5: the 2 MiB block and 64 KiB contiguous-group counters. */
+    OK(NativeAdrenoPagedLine(5,s,line,sizeof line)>0 && strstr(line,"pt5: blocks_2m ") && strstr(line,"contig_64k ") &&
+       strstr(line,"splits_2m ") && strstr(line,"uncontig_64k ") && strlen(line)<150);
+    OK(NativeAdrenoPagedLine(6,s,line,sizeof line)==0);
     CHECK(!p.vm.unmap(h) && !p.vm.unmap(hi) && !p.vm.unmap(kh));
     CHECK(!p.vm.trimTables(&retired));
     CHECK(!bo.release() && !two.release() && !big.release() && !imp.release() && !memptrs.release());
     down(p);
     fixture.mode=Contiguous;
 }
-/* The annibale programmer's sync_after_map: one TLBIASID + TLBSYNC after each map, none for a refused one. */
-static void syncAfterMap()
+/* W-025: a map, a refused map and a map of a recycled IOVA write no SMMU register; the unmap between them is the one sync (its
+ * pages' TLBIVAL, or TLBIASID past the page limit, then TLBSYNC), so a recycled IOVA never meets a stale translation. */
+static void mapNoTlb()
 {
     Paged p;
-    CHECK(up(p,config(),true)==kIOReturnSuccess);
+    CHECK(up(p,config())==kIOReturnSuccess);
     NativeAdrenoMemory bo;
     CHECK(!bo.allocateUser(4*4096,40,4*4096,true));
     uint64_t h=0;
-    const unsigned asids=model.tlbiasid,syncs=model.tlbsync;
-    OK(clientMap(p.vm,&bo,UINT64_C(0x100000000),3,&h,true)==kIOReturnSuccess && model.tlbiasid==asids+1 && model.tlbsync==syncs+1);
+    unsigned asids=model.tlbiasid,syncs=model.tlbsync,writes=model.writes;
+    OK(clientMap(p.vm,&bo,UINT64_C(0x100000000),3,&h,true)==kIOReturnSuccess && model.tlbiasid==asids && model.tlbsync==syncs &&
+       model.writes==writes);
     NativeAdrenoMemory other;
     CHECK(!other.allocateUser(4096,40,4096,true));
     uint64_t ho=0;
-    OK(clientMap(p.vm,&other,UINT64_C(0x100000000),3,&ho,true)==kIOReturnBusy && model.tlbiasid==asids+1 && !ho);   /* an overlap */
-    CHECK(!p.vm.unmap(h) && !bo.release() && !other.release());
+    OK(clientMap(p.vm,&other,UINT64_C(0x100000000),3,&ho,true)==kIOReturnBusy && model.writes==writes && !ho);   /* an overlap */
+    OK(!p.vm.unmap(h) && model.tlbsync==syncs+1);   /* the unmap syncs before it returns */
+    writes=model.writes;syncs=model.tlbsync;asids=model.tlbiasid;
+    OK(clientMap(p.vm,&other,UINT64_C(0x100000000),3,&ho,true)==kIOReturnSuccess && ho && model.writes==writes &&
+       model.tlbsync==syncs && model.tlbiasid==asids);   /* the recycled IOVA: nothing pending, nothing sent */
+    CHECK(!p.vm.unmap(ho) && !bo.release() && !other.release());
     down(p);
 }
 /* Reserve, then commit: the table cap and an empty free list whose growth fails are clean NoResources: no leaf, no reference, no
@@ -495,21 +519,14 @@ static void connectionResidency()
     CHECK(!up(p,aperture));
     NativeAdrenoUserClient client;
     NativeAdrenoUserClient peer;
-    NativeAdrenoRing ring;
+    FakeCp gpu;
     NativeAdrenoSubmit submit;
-    uint32_t regs[0x1000]{},ringmem[8192]{},fences[1024]{};
-    const NativeAdrenoRingIo io{regs,
-        [](void *cookie,uint32_t reg,uint32_t value) {static_cast<uint32_t *>(cookie)[reg]=value;return 0;},
-        [](void *cookie,uint32_t reg,uint32_t *value) {*value=static_cast<uint32_t *>(cookie)[reg];return 0;},
-        [](void *) {return 0;},nullptr,nullptr,nullptr};
-    const NativeAdrenoRingCache cache{nullptr,[](void *,const volatile uint32_t *,size_t) {return 0;},
-        [](void *,volatile uint32_t *,size_t) {return 0;}};
+    std::vector<uint32_t> packets(NativeAdrenoSubmitReplayStoreWords);
     const NativeAdrenoRingClock clock{nullptr,[](void *) {return uint64_t(0);},[](void *) {return 0;}};
-    CHECK(!ring.attach(&io,&cache,ringmem,sizeof ringmem,0x100000,fences,sizeof fences,0x108000));
-    p.vm.setFenceSource(&fences[1]);
-    CHECK(!submit.attach(&p.vm,&ring));
-    CHECK(!client.open(NativeAdrenoAbiVersion,&p.vm,&submit,&ring,39,36,NativeAdrenoClientMinObjects));
-    CHECK(!peer.open(NativeAdrenoAbiVersion,&p.vm,&submit,&ring,39,36,NativeAdrenoClientMinObjects));
+    p.vm.setFenceSource(&submit.line());
+    CHECK(!submit.attach(&p.vm,&gpu.rings) && !submit.attachReplayStore(packets.data(),packets.size()));
+    CHECK(!client.open(NativeAdrenoAbiVersion,&p.vm,&submit,InputBits,36,NativeAdrenoClientMinObjects));
+    CHECK(!peer.open(NativeAdrenoAbiVersion,&p.vm,&submit,InputBits,36,NativeAdrenoClientMinObjects));
     constexpr uint64_t base=UINT64_C(0x7d00000000),page=4096;
     CHECK(!client.setScope(0,base,16*page));
     constexpr uint64_t peerBase=base+16*page;
@@ -523,10 +540,10 @@ static void connectionResidency()
         CHECK(!owner.mapBo(&map,&result) && result.iova==iova);
         return reply.handle;
     };
-    const uint64_t gpu=make(client,base),cpu=make(client,base+page);
+    const uint64_t used=make(client,base),cpu=make(client,base+page);
     const uint64_t display=make(client,base+2*page),idle=make(client,base+3*page);
     const uint64_t peerBo=make(peer,peerBase);
-    auto *gpuMemory=client.memoryOf(gpu);
+    auto *gpuMemory=client.memoryOf(used);
     auto *gpuDescriptor=gpuMemory->retainVmCpuDescriptor();
     CHECK(gpuDescriptor);
     gpuDescriptor->release();
@@ -547,9 +564,9 @@ static void connectionResidency()
         &refused,sizeof refused,&clock)==kIOReturnBusy && !refused.previous_state);
     OK(client.freeBo(&freeInFlight)==kIOReturnBusy && p.vm.pagedLeaf(base+3*page) && model.tlbsync==retrySyncs);
     client.submitEnd();
-    NativeAdrenoAbiSubmit job{};
+    NativeAdrenoSubmitCommands job{};
     job.buffer_count=1;
-    job.buffers[0]={gpu,base,16}; // idle is an unlisted BO of the same connection.
+    job.buffers[0]={used,base,16}; // idle is an unlisted BO of the same connection.
     NativeAdrenoAbiSubmitReply jr{};
     CHECK(!client.submit(&job,&jr,&clock));
     const unsigned before=fixture.completed,syncs=model.tlbsync,asids=model.tlbiasid;
@@ -571,8 +588,7 @@ static void connectionResidency()
     OK(!peer.freeBo(&peerFree) && !p.vm.pagedLeaf(peerBase) && p.vm.pagedLeaf(base+3*page));
     const unsigned afterRollback=fixture.completed;
     const unsigned afterPeerSyncs=model.tlbsync;
-    fences[1]=jr.fence;
-    fences[0]=ring.writeIndex();
+    CHECK(jobsDone(gpu,submit,uint32_t(jr.fence)));
     client.reclaim(false);
     OK(fixture.completed==afterRollback+2 && model.tlbsync==afterPeerSyncs+1 && model.tlbiasid==asids+1);
     OK(!p.vm.pagedLeaf(base) && !p.vm.pagedLeaf(base+3*page));
@@ -587,8 +603,7 @@ static void connectionResidency()
     OK(!client.submit(&job,&jr,&clock) && fixture.prepared==prepared+3);
     OK((p.vm.pagedLeaf(base)&UINT64_C(0x0000fffffffff000))==gpuDescriptor->physical_base &&
         static_cast<uint8_t *>(gpuDescriptor->raw)[32]==0x93 && p.vm.pagedLeaf(base+3*page));
-    fences[1]=jr.fence;
-    fences[0]=ring.writeIndex();
+    CHECK(jobsDone(gpu,submit,uint32_t(jr.fence)));
 
     auto setPurge=[&](uint64_t handle,uint32_t state,NativeAdrenoAbiBoSetPurgeableReply &result) {
         NativeAdrenoAbiBoSetPurgeable change{handle,state,0};
@@ -673,7 +688,8 @@ static void chunkedHintRuns()
     uint64_t h=0;
     CHECK(clientMap(p.vm,&bo,iova,3,&h,true)==kIOReturnSuccess && h);
     const NativeAdrenoVmPagedStats after=stats(p.vm);
-    OK(after.hint_runs==before.hint_runs+2 && after.hint_fallbacks==before.hint_fallbacks && after.leaves==before.leaves+32);
+    OK(after.hint_runs==before.hint_runs+2 && after.hint_fallbacks==before.hint_fallbacks && after.leaves==before.leaves+32 &&
+       after.contig_64k==before.contig_64k+2);
     const ArmSmmu4KPagedAttrs attrs={3,0,2};
     bool hinted=true;
     for(size_t i=0;i<32;++i) {
@@ -699,6 +715,63 @@ static void chunkedHintRuns()
        !(p.vm.pagedLeaf(iova)&ArmSmmu4KContiguous));
     OK(!p.vm.unmap(hs) && !small.release());
     down(p);
+}
+
+/* W-324: a 2 MiB aligned, physically contiguous BO maps as one level-2 block descriptor; unmap removes it with all-levels TLBIVA
+ * (512 pages, ASID 1) because TLBIVAL is leaf-only; blocks, leaves and TLBIVA counts are readable in pagedStats/pt5; the same
+ * BO mapped at two IOVAs keeps two device references and one block survives the other's unmap; another attribute class after
+ * unmap makes a block with that class's bits. */
+static void blockMapping()
+{
+    Paged p;
+    fixture.mode=Contiguous;
+    CHECK(up(p,config())==kIOReturnSuccess);
+    const uint64_t block=ArmSmmu4KBlockBytes;
+    fixture.next_physical=(fixture.next_physical+block-1)&~(block-1);
+    NativeAdrenoMemory bo;
+    CHECK(!bo.allocateUser(block,40,block,true));
+    OK(bo.spanCount()==1 && bo.spans()[0].bytes==block && !(bo.spans()[0].physical&(block-1)));
+    const uint64_t iova=UINT64_C(0x200000000);   /* 8 GiB, 2 MiB aligned */
+    const NativeAdrenoVmPagedStats before=stats(p.vm);
+    uint64_t h=0;
+    CHECK(clientMap(p.vm,&bo,iova,3,&h,true)==kIOReturnSuccess && h);
+    const NativeAdrenoVmPagedStats after=stats(p.vm);
+    const ArmSmmu4KPagedAttrs rw={3,0,2};
+    const uint64_t blockDesc=ArmSmmu4KPagedBlock(&rw,bo.spans()[0].physical);
+    OK((blockDesc&3u)==1u && after.blocks_2m==before.blocks_2m+1 && after.leaves==before.leaves+512 &&
+       after.splits_2m==before.splits_2m && after.uncontig_64k==before.uncontig_64k &&
+       p.vm.pagedLeaf(iova)==blockDesc && p.vm.pagedLeaf(iova+block-4096)==blockDesc);
+    ArmSmmu4KPagedAuditResult audit{};
+    OK(!p.vm.auditTables(&audit) && audit.why==ArmSmmu4KPagedAuditOk && audit.leaves==512);
+    model.tlbival.clear();model.tlbiva.clear();
+    const unsigned syncs=model.tlbsync,asids=model.tlbiasid;
+    OK(!p.vm.unmap(h) && !p.vm.pagedLeaf(iova) && model.tlbival.empty() && model.tlbiva.size()==512 &&
+       model.tlbiva[0]==((UINT64_C(1)<<48)|(iova>>12)) &&
+       model.tlbiva[511]==((UINT64_C(1)<<48)|((iova>>12)+511)) &&
+       model.tlbsync==syncs+1 && model.tlbiasid==asids && model.violations==0 && model.aborts==0);
+    size_t retired=0;
+    OK(!p.vm.trimTables(&retired) && retired==1);
+    /* Two mappings of the same BO: two device references; unmapping one leaves the other block and one reference. */
+    uint64_t h1=0,h2=0;
+    OK(clientMap(p.vm,&bo,iova+2*block,3,&h1,true)==kIOReturnSuccess && h1);
+    OK(clientMap(p.vm,&bo,iova+4*block,3,&h2,true)==kIOReturnSuccess && h2);
+    OK(bo.deviceReferences()==2 && p.vm.pagedLeaf(iova+2*block)==blockDesc && p.vm.pagedLeaf(iova+4*block)==blockDesc);
+    OK(!p.vm.unmap(h1) && bo.deviceReferences()==1 && !p.vm.pagedLeaf(iova+2*block) &&
+       p.vm.pagedLeaf(iova+4*block)==blockDesc);
+    OK(!p.vm.unmap(h2) && bo.deviceReferences()==0 && !p.vm.trimTables(&retired) && retired==1);
+    /* Another attribute class: read-only leaves a block descriptor with the read-only class bits. */
+    const ArmSmmu4KPagedAttrs ro={ArmSmmu4KRead,0,2};
+    uint64_t h3=0;
+    OK(clientMap(p.vm,&bo,iova+6*block,ArmSmmu4KRead,&h3,true)==kIOReturnSuccess && h3);
+    OK(p.vm.pagedLeaf(iova+6*block)==ArmSmmu4KPagedBlock(&ro,bo.spans()[0].physical) &&
+       stats(p.vm).blocks_2m==after.blocks_2m+3);
+    OK(!p.vm.unmap(h3) && bo.deviceReferences()==0 && !p.vm.trimTables(&retired));
+    char line[200];
+    OK(NativeAdrenoPagedLine(5,stats(p.vm),line,sizeof line)>0 && strstr(line,"pt5: blocks_2m 4 "));
+    const unsigned completed=fixture.completed,released=fixture.released;
+    OK(!bo.release() && fixture.completed==completed+1 && fixture.released==released+1);
+    down(p);
+    fixture.mode=Contiguous;
 }
 
 /* The tick's trim releases only after its TLBSYNC: a sync that fails poisons the VM and keeps every unlinked page; the streams fault. */
@@ -754,40 +827,36 @@ static void trimBudget()
     while(!p.vm.trimTables(&r) && (r || stats(p.vm).trim_pending)) {++ticks;total+=r;CHECK(ticks<10000);}
     native_adreno_vm_now_us=nullptr;
     s=stats(p.vm);
-    /* 64 GiB in 128 MiB slices, at most 5 slices a tick (100 us a reading, 500 us budget) */
-    OK(ticks>=512/5 && total>=n && s.table_pages==1 && s.trim_us_max<=600 && !s.trim_pending);
+    /* Up to the end of the highest BO ever mapped, in 128 MiB slices, at most 5 slices a tick (100 us a reading, 500 us budget): the
+     * empty address space above it costs nothing (64 GiB here, 256 TiB on macOS). Every table is back: only the root is left. */
+    const size_t slices=((UINT64_C(4)<<30)+(n-1)*(UINT64_C(64)<<20)+4096+NativeAdrenoVmPagedTrimSlice-1)/NativeAdrenoVmPagedTrimSlice;
+    OK(ticks>=slices/5 && ticks<=slices && total>=n && s.table_pages==1 && s.trim_us_max<=600 && !s.trim_pending);
     down(p);
 }
 /* UniXNU-piano (2026-12-11, bounded indirect retirement; the adversarial review's P1.1). The rig of connectionResidency with the
- * CP driven by hand: fences[1] is the CP's completed fence, fences[0] what it consumed. Two connections of range 0 (the render
+ * CP driven by hand. Two connections of range 0 (the render
  * server's), each in a window of its own inside one 16 MiB span. */
 struct Pipeline {
     static constexpr uint64_t page=4096,span=UINT64_C(1)<<24;
     Paged p;
     NativeAdrenoUserClient client,peer;
-    NativeAdrenoRing ring;
+    FakeCp gpu;
     NativeAdrenoSubmit submit;
-    uint32_t regs[0x1000]{},ringmem[8192]{},fences[1024]{};
+    std::vector<uint32_t> packets=std::vector<uint32_t>(NativeAdrenoSubmitReplayStoreWords);
     const NativeAdrenoRingClock clock{nullptr,[](void *) {return uint64_t(0);},[](void *) {return 0;}};
-    uint32_t done=0;   /* the CP's completed fence */
     unsigned pending=0;   /* jobs submitted and not completed: those executing */
-    struct Job {uint32_t fence,end;};
+    struct Job {uint32_t fence;};
+    /* What the rings hold: it moves with every word written to one of them. */
+    uint32_t written() const {uint32_t all=0;for(unsigned ring=0;ring<A830Rings::Count;++ring)all+=gpu.rings[ring].writeIndex();return all;}
     explicit Pipeline(uint64_t base,uint64_t window,size_t objects=NativeAdrenoClientMinObjects,
                       size_t peerObjects=NativeAdrenoClientMinObjects,uint64_t peerBytes=page) {
-        auto aperture=config(UINT64_C(512)<<30);
-        aperture.input_bits=39;
+        auto aperture=config(UINT64_C(1)<<InputBits);
+        aperture.input_bits=InputBits;
         CHECK(!up(p,aperture));
-        const NativeAdrenoRingIo io{regs,
-            [](void *cookie,uint32_t reg,uint32_t value) {static_cast<uint32_t *>(cookie)[reg]=value;return 0;},
-            [](void *cookie,uint32_t reg,uint32_t *value) {*value=static_cast<uint32_t *>(cookie)[reg];return 0;},
-            [](void *) {return 0;},nullptr,nullptr,nullptr};
-        const NativeAdrenoRingCache cache{nullptr,[](void *,const volatile uint32_t *,size_t) {return 0;},
-            [](void *,volatile uint32_t *,size_t) {return 0;}};
-        CHECK(!ring.attach(&io,&cache,ringmem,sizeof ringmem,0x100000,fences,sizeof fences,0x108000));
-        p.vm.setFenceSource(&fences[1]);
-        CHECK(!submit.attach(&p.vm,&ring));
-        CHECK(!client.open(NativeAdrenoAbiVersion,&p.vm,&submit,&ring,39,36,objects));
-        CHECK(!peer.open(NativeAdrenoAbiVersion,&p.vm,&submit,&ring,39,36,peerObjects));
+        p.vm.setFenceSource(&submit.line());
+        CHECK(!submit.attach(&p.vm,&gpu.rings) && !submit.attachReplayStore(packets.data(),packets.size()));
+        CHECK(!client.open(NativeAdrenoAbiVersion,&p.vm,&submit,InputBits,36,objects));
+        CHECK(!peer.open(NativeAdrenoAbiVersion,&p.vm,&submit,InputBits,36,peerObjects));
         CHECK(!client.setScope(0,base,window) && !peer.setScope(0,base+std::max(span-page,window),peerBytes));
     }
     uint64_t make(NativeAdrenoUserClient &who,uint64_t iova) {
@@ -800,15 +869,15 @@ struct Pipeline {
         return reply.handle;
     }
     Job job(NativeAdrenoUserClient &who,uint64_t ib,uint64_t at) {
-        NativeAdrenoAbiSubmit request{};
+        NativeAdrenoSubmitCommands request{};
         request.buffer_count=1;
         request.buffers[0]={ib,at,16};
         NativeAdrenoAbiSubmitReply reply{};
         CHECK(!who.submit(&request,&reply,&clock) && reply.fence);
         ++pending;
-        return {uint32_t(reply.fence),ring.writeIndex()};
+        return {uint32_t(reply.fence)};
     }
-    void complete(const Job &j) {fences[1]=j.fence;fences[0]=j.end;done=j.fence;--pending;}
+    void complete(const Job &j) {CHECK(jobsDone(gpu,submit,j.fence));--pending;}
     IOReturn free(NativeAdrenoUserClient &who,uint64_t handle) {NativeAdrenoAbiBoFree request{handle};return who.freeBo(&request);}
     IOReturn purge(uint64_t handle,uint32_t state,uint32_t *previous) {
         NativeAdrenoAbiBoSetPurgeable change{handle,state,0};
@@ -819,13 +888,202 @@ struct Pipeline {
     }
 };
 
-static unsigned pinCopies;
-static bool copyPins(uint64_t address,void *target,size_t bytes)
+/* W-356: use the real client and inspect both ends of every block and every
+ * fallback leaf. No adjacent descriptors in this fixture happen to form a run. */
+static void largeClientBuffers()
 {
-    ++pinCopies;
-    mach_vm_size_t copied=0;
-    return mach_vm_read_overwrite(mach_task_self(),address,bytes,reinterpret_cast<mach_vm_address_t>(target),&copied)==KERN_SUCCESS &&
-        copied==bytes;
+    constexpr size_t block=ArmSmmu4KBlockBytes,group=ArmSmmu4KHintBytes;
+    enum Mode {Blocks,Groups,Pages,Mixed};
+    const auto exercise=[](size_t bytes,Mode mode,size_t blocks,size_t hints) {
+        fixture.mode=ScatterUnlessContiguous;
+        fixture.next_physical=0x30001000;  // requests must supply the physical alignment
+        Pipeline q(0x100000,UINT64_C(2)<<30);
+        auto &vm=q.p.vm;
+        const auto before=stats(vm);
+        const auto live=native_adreno_chunk_live;
+        const unsigned views=fixture.multi_live,created=fixture.created,released=fixture.released,
+                       prepared=fixture.prepared,completed=fixture.completed;
+        uint64_t address=0;
+        CHECK(!vm.findAddress(0,bytes,4096,&address) && !(address&(block-1)));
+        static unsigned big,small;
+        static bool mixed;
+        big=small=0;mixed=mode==Mixed;
+        fixture.contiguous_limit=mode==Groups?group:mode==Pages?4096:0;
+        fixture.allocation_hook=[](unsigned options,size_t n) {
+            if(!(options&kIOMemoryPhysicallyContiguous))return;
+            CHECK(n==block || n==group);
+            const unsigned attempt=n==block?++big:++small;
+            if(mixed && attempt==(n==block?2u:4u))fixture.allocation_fail_count=1;
+        };
+        NativeAdrenoAbiBoAlloc request{bytes,12,0};
+        NativeAdrenoAbiBoAllocReply reply{};
+        CHECK(!q.client.allocBo(&request,&reply,&q.clock) && reply.handle);
+        fixture.allocation_hook=nullptr;fixture.contiguous_limit=0;
+        const auto *bo=q.client.memoryOf(reply.handle);
+        OK(bo && bo->bytes()==bytes && bo->chunked()==(mode!=Pages) && big==bytes/block);
+        if(mode==Pages) {
+            OK(bo->spanCount()==bytes/4096 && bo->parkable() && native_adreno_chunk_live==live);
+        } else {
+            const auto *view=bo->partsView();
+            OK(view && view->getLength()==bytes && view->parts.size()==blocks+hints+(mode==Mixed) &&
+               bo->chunkCount()==view->parts.size() && native_adreno_chunk_live==live+bytes);
+            for(auto *part:view->parts) {
+                CHECK(part->references==2 && !static_cast<uint8_t *>(part->raw)[0] &&
+                      !static_cast<uint8_t *>(part->raw)[part->bytes-1]);
+                if(part->contiguous)CHECK(part->mask==((UINT64_C(1)<<36)-part->bytes));
+            }
+        }
+        const unsigned allocated=fixture.created-created, wired=fixture.prepared-prepared;
+        const unsigned discarded=fixture.released-released, unwired=fixture.completed-completed;
+        NativeAdrenoAbiBoMap map{reply.handle,address,3,0,2,0};
+        NativeAdrenoAbiBoMapReply mapped{};
+        CHECK(!q.client.mapBo(&map,&mapped) && mapped.iova==address);
+        const auto after=stats(vm);
+        OK(after.blocks_2m-before.blocks_2m==blocks && after.contig_64k-before.contig_64k==hints &&
+           after.leaves-before.leaves==bytes/4096 && !vm.auditTables());
+        for(size_t off=0;off<bytes;) {
+            const auto entry=vm.pagedLeaf(address+off);
+            if(mode==Blocks || (mode==Mixed && off/block!=1)) {
+                CHECK((entry&3)==1 && vm.pagedLeaf(address+off+block-4096)==entry);
+                off+=block;
+            } else {
+                const bool hinted=mode==Groups || (mode==Mixed && (off%block)/group!=3);
+                CHECK((entry&3)==3 && bool(entry&ArmSmmu4KContiguous)==hinted);
+                off+=4096;
+            }
+        }
+        if(mode==Mixed) {
+            NativeAdrenoAbiBoCpuMap cpu{reply.handle};
+            NativeAdrenoAbiBoCpuMapReply lease{};
+            CHECK(!q.client.cpuMap(&cpu,&lease) && lease.bytes==bytes);
+            const auto *view=bo->partsView();
+            auto *ptr=static_cast<uint8_t *>(view->mapWiredParts());
+            CHECK(ptr && q.free(q.client,reply.handle)==kIOReturnBusy);
+            ptr[block-1]=42;ptr[block]=37;
+            OK(static_cast<uint8_t *>(view->parts[0]->raw)[block-1]==42 &&
+               static_cast<uint8_t *>(view->parts[1]->raw)[0]==37 && view->mapWiredParts()==ptr);
+            NativeAdrenoAbiBoCpuUnmap unmap{reply.handle,lease.token,0};
+            CHECK(!q.client.cpuUnmap(&unmap));
+        }
+        const unsigned freeing=fixture.released,completing=fixture.completed;
+        OK(!q.free(q.client,reply.handle) && !vm.pagedLeaf(address) && !vm.pagedLeaf(address+bytes-4096) &&
+           !vm.objectCount() && !vm.auditTables() && fixture.multi_live==views && native_adreno_chunk_live==live &&
+           fixture.released-freeing==allocated-discarded && fixture.completed-completing==wired-unwired);
+        CHECK(!q.client.releaseAll(&q.clock,0) && !q.peer.releaseAll(&q.clock,0) && !q.submit.detach());
+        down(q.p);
+        std::printf("PASS: BoAlloc %zu MiB, %zu L2 blocks, %zu hinted groups, balanced BoFree\n",bytes>>20,blocks,hints);
+    };
+    exercise(64u<<20,Blocks,32,0);
+#ifdef ADRENO830_MACOS
+    exercise(1u<<30,Blocks,512,0);   /* the upstream ABI stops at 256 MiB */
+#endif
+    exercise(64u<<20,Groups,0,1024);
+    exercise(64u<<20,Pages,0,0);
+    exercise(3*block,Mixed,2,31);
+}
+
+/* Exercise the same level and pending-shortage state as the publish callback.
+ * Also interrupt a reservation after a successful run and just before scattered wiring. */
+static void pressureFallback()
+{
+    constexpr size_t block=NativeAdrenoBlockBytes;
+    fixture.mode=ScatterUnlessContiguous;
+    Pipeline q(0x100000,UINT64_C(2)<<30);
+    NativeAdrenoGpuBudget budget{};
+    budget.init(UINT64_C(16)<<30);
+    q.client.setGpuBudget(&budget,false);
+    q.client.setOwnerTask(&q);
+    const auto live=native_adreno_chunk_live,owned=native_adreno_ownership[0];
+    const unsigned refs=fixture.task_references,puts=fixture.task_deallocates,views=fixture.multi_live;
+    enum Mode {Warning,Urgent,Critical,Shortage,DuringBlocks,BeforeScatter};
+    static Mode mode;
+    static unsigned attempts;
+    for(Mode test:{Warning,Urgent,Critical,Shortage,DuringBlocks,BeforeScatter}) {
+        mode=test;attempts=0;
+        const size_t bytes=test==Warning?64u<<20:2*block;
+        const unsigned created=fixture.created,released=fixture.released,prepared=fixture.prepared,completed=fixture.completed;
+        native_adreno_pressure.note(test==Warning?NativeAdrenoPressureWarning:test==Urgent?NativeAdrenoPressureUrgent:
+            test==Critical?NativeAdrenoPressureCritical:NativeAdrenoPressureNormal,test==Shortage);
+        fixture.allocation_hook=[](unsigned options,size_t) {
+            if(options&kIOMemoryPageable)return;
+            ++attempts;
+            if(mode==DuringBlocks)native_adreno_pressure.note(NativeAdrenoPressureWarning,false);
+            if(mode==BeforeScatter && attempts>1) {
+                fixture.allocation_fail_count=1;   /* second block and two 64 KiB retries */
+                if(attempts==4)native_adreno_pressure.note(NativeAdrenoPressureNormal,true);
+            }
+        };
+        NativeAdrenoAbiBoAlloc request{bytes,12,test==Critical?uint32_t(NativeAdrenoBoAllocGpuPrivate):0u};
+        NativeAdrenoAbiBoAllocReply reply{};
+        CHECK(!q.client.allocBo(&request,&reply,&q.clock) && reply.handle);
+        fixture.allocation_hook=nullptr;
+        CHECK(attempts==(test==DuringBlocks?1u:test==BeforeScatter?4u:0u));
+        auto *bo=q.client.memoryOf(reply.handle);
+        CHECK(bo && !bo->chunked() && bo->parkable() && bo->purgeable() && bo->spanCount()==bytes/4096 &&
+              native_adreno_chunk_live==live && native_adreno_ownership[0]==owned+bytes && budget.inUse()==bytes);
+        q.client.reclaim(false);
+        CHECK(bo->parked() && !budget.inUse() && native_adreno_ownership[0]==owned+bytes);
+        NativeAdrenoAbiBoMap map{reply.handle,0x10000000,3,0,2,0};
+        NativeAdrenoAbiBoMapReply mapped{};
+        CHECK(!q.client.mapBo(&map,&mapped) && mapped.iova==map.iova && bo->parkable() && budget.inUse()==bytes &&
+              !q.p.vm.auditTables() && native_adreno_chunk_live==live);
+        CHECK(!q.free(q.client,reply.handle) && !budget.inUse() && !q.p.vm.objectCount() && !q.p.vm.auditTables() &&
+              native_adreno_chunk_live==live && native_adreno_ownership[0]==owned && fixture.multi_live==views &&
+              fixture.created-created==fixture.released-released && fixture.prepared-prepared==fixture.completed-completed &&
+              fixture.task_references-refs==fixture.task_deallocates-puts);
+        native_adreno_pressure.note(NativeAdrenoPressureNormal,false);
+        native_adreno_pressure.tick([&](uint32_t level,bool shortage) {
+            CHECK(level==NativeAdrenoPressureNormal && shortage==(test==Shortage || test==BeforeScatter));
+            return kIOReturnSuccess;
+        });
+        CHECK(native_adreno_pressure.allowChunks());
+    }
+    CHECK(!q.client.releaseAll(&q.clock,0) && !q.peer.releaseAll(&q.clock,0) && !q.submit.detach());
+    down(q.p);
+    std::puts("PASS: pressure and wired shortage, mid-BO rollback, charged scattered park/resume and balanced BoFree");
+}
+
+/* The wrapper's reader stand-in: the record's bytes, every read counted (ABI 6 reads each byte of a SubmitJob record once). A read at or
+ * past recordFailAt fails, as a descriptor read of unmapped caller pages does. */
+static unsigned recordReads;
+static uint64_t recordBytes,recordFailAt=UINT64_MAX;
+static bool readRecord(void *context,uint64_t offset,void *target,size_t bytes)
+{
+    const auto &record=*static_cast<const std::vector<uint8_t> *>(context);
+    ++recordReads;recordBytes+=bytes;
+    if(offset+bytes>recordFailAt || offset>record.size() || bytes>record.size()-offset)return false;
+    memcpy(target,record.data()+offset,bytes);
+    return true;
+}
+static IOReturn prepareRecord(NativeAdrenoPinTable &table,const std::vector<uint8_t> &record,NativeAdrenoSubmit &submit,size_t limit)
+{
+    return table.prepare(record.size(),readRecord,const_cast<std::vector<uint8_t> *>(&record),submit,limit);
+}
+/* W-133: a caller that rewrites its pages while the kernel copies them (the descriptor names live user memory). after(n, record) runs
+ * after the n-th read returned; every read's range is logged, so a test can prove each byte was read exactly once. */
+struct RewrittenRecord {
+    std::vector<uint8_t> *record;
+    std::function<void(unsigned,std::vector<uint8_t> &)> after;
+    std::vector<std::pair<uint64_t,size_t>> reads;
+};
+static bool readRewritten(void *context,uint64_t offset,void *target,size_t bytes)
+{
+    auto &source=*static_cast<RewrittenRecord *>(context);
+    auto &record=*source.record;
+    if(offset>record.size() || bytes>record.size()-offset)return false;
+    memcpy(target,record.data()+offset,bytes);
+    source.reads.emplace_back(offset,bytes);
+    if(source.after)source.after(unsigned(source.reads.size()),record);
+    return true;
+}
+static bool readEachByteOnce(const RewrittenRecord &source,uint64_t size)
+{
+    uint64_t at=0;
+    for(const auto &[offset,bytes]:source.reads) {
+        if(offset!=at)return false;
+        at+=bytes;
+    }
+    return at==size;
 }
 
 static int pinTable()
@@ -862,92 +1120,204 @@ static int pinTable()
     for(size_t i=1;i<NativeAdrenoClientMaxObjects;++i)pins.push_back(q.make(client,base+i*page));
     pins.push_back(ib);   /* at the ceiling, the executable BO is also explicitly listed */
     auto makeWire=[](uint64_t command,uint64_t iova,const uint64_t *handles,size_t count) {
-        NativeAdrenoAbiSubmitPins wire{};
-        wire.commands.base.buffer_count=1;
-        wire.commands.base.buffers[0]={command,iova,16};
-        wire.commands.base.pin_count=uint32_t(count);
-        wire.pin_handles=reinterpret_cast<uint64_t>(handles);
+        NativeAdrenoSubmitCommands commands{};
+        commands.buffer_count=1;
+        commands.buffers[0]={command,iova,16};
+        std::vector<uint8_t> wire(NativeAdrenoAbiSubmitJobBytes(1,0,uint32_t(count)));
+        CHECK(NativeAdrenoEncodeSubmitJob(commands,handles,uint32_t(count),0,wire.data(),wire.size())==wire.size());
         return wire;
     };
-    auto send=[&](NativeAdrenoUserClient &who,const NativeAdrenoAbiSubmitPins &wire,NativeAdrenoPinTable &table,
-                  NativeAdrenoAbiSubmitReply &reply) {
-        return who.dispatch(NativeAdrenoMethodSubmitPins,&wire,sizeof wire,&reply,sizeof reply,&q.clock,&table);
+    /* A header that claims count pins, the record carrying bytes of them (no encoder check). */
+    auto claimWire=[](uint64_t command,uint64_t iova,uint32_t count,size_t bytes) {
+        std::vector<uint8_t> wire(bytes);
+        const NativeAdrenoAbiSubmitJob head{1,0,count,0,0,0,0,0};
+        const NativeAdrenoAbiSubmitBuffer buffer{command,iova,16};
+        memcpy(wire.data(),&head,sizeof head);
+        if(bytes>=sizeof head+sizeof buffer)memcpy(wire.data()+sizeof head,&buffer,sizeof buffer);
+        return wire;
     };
-    auto submitPins=[&](NativeAdrenoUserClient &who,const NativeAdrenoAbiSubmitPins &wire) {
+    auto send=[&](NativeAdrenoUserClient &who,const std::vector<uint8_t> &wire,NativeAdrenoPinTable &table,
+                  NativeAdrenoAbiSubmitReply &reply) {
+        return who.dispatch(NativeAdrenoMethodSubmitJob,wire.data(),wire.size(),&reply,sizeof reply,&q.clock,&table);
+    };
+    auto submitJob=[&](NativeAdrenoUserClient &who,const std::vector<uint8_t> &wire) {
         NativeAdrenoPinTable table;
         NativeAdrenoAbiSubmitReply reply{};
-        CHECK(!table.prepare(&wire,sizeof wire,copyPins,q.submit,who.capacity()) && !send(who,wire,table,reply) && reply.fence);
+        CHECK(!prepareRecord(table,wire,q.submit,who.capacity()) && !send(who,wire,table,reply) && reply.fence);
         ++q.pending;
-        return Pipeline::Job{uint32_t(reply.fence),q.ring.writeIndex()};
+        return Pipeline::Job{uint32_t(reply.fence)};
     };
     const auto finish=[&](const Pipeline::Job &job) {
         q.complete(job);
         CHECK(!q.submit.retireCompleted());
     };
-    const auto countZero=makeWire(ib,base,reinterpret_cast<const uint64_t *>(1),0);
-    const auto beforeZero=pinCopies;
-    finish(submitPins(client,countZero));
-    OK(pinCopies==beforeZero);
+    /* Zero pins: the header and the IB array, two reads, each byte once. */
+    const auto countZero=makeWire(ib,base,nullptr,0);
+    const auto beforeZero=recordReads;
+    const auto beforeZeroBytes=recordBytes;
+    finish(submitJob(client,countZero));
+    OK(recordReads==beforeZero+2 && recordBytes-beforeZeroBytes==countZero.size());
 
-    const auto refused=[&](uint64_t address,uint32_t count,IOReturn status) {
-        auto wire=makeWire(ib,base,reinterpret_cast<const uint64_t *>(address),count);
+    const auto refusedWire=[&](const std::vector<uint8_t> &wire,IOReturn status) {
         NativeAdrenoPinTable table;
-        const auto wptr=q.ring.writeIndex();
-        OK(table.prepare(&wire,sizeof wire,copyPins,q.submit,client.capacity())==status && q.ring.writeIndex()==wptr);
+        const auto wptr=q.written();
+        OK(prepareRecord(table,wire,q.submit,client.capacity())==status && q.written()==wptr);
     };
-    const auto beforeCount=pinCopies;
-    refused(1,UINT32_MAX,kIOReturnBadArgument);
-    refused(1,NativeAdrenoAbiMaxPins+1,kIOReturnBadArgument);
-    OK(pinCopies==beforeCount);
-    refused(1,1,kIOReturnBadArgument);
-    refused(UINT64_MAX,1,kIOReturnBadArgument);
-    const size_t hostPage=size_t(getpagesize());
-    auto *region=static_cast<uint8_t *>(mmap(nullptr,hostPage*2,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0));
-    CHECK(region!=MAP_FAILED && !munmap(region+hostPage,hostPage));
-    const auto tail=reinterpret_cast<uint64_t>(region+hostPage-sizeof(uint64_t));
-    *reinterpret_cast<uint64_t *>(tail)=pins[0];
-    refused(tail,2,kIOReturnBadArgument);
-    CHECK(!munmap(region,hostPage));
+    /* Counts the bytes do not match, or above the bounds, are refused on the header alone: one read. */
+    const auto beforeCount=recordReads;
+    refusedWire(claimWire(ib,base,UINT32_MAX,NativeAdrenoAbiSubmitJobBytes(1,0,0)),kIOReturnBadArgument);
+    refusedWire(claimWire(ib,base,NativeAdrenoAbiMaxPins+1,NativeAdrenoAbiSubmitJobBytes(1,0,NativeAdrenoAbiMaxPins+1)),
+        kIOReturnBadArgument);
+    refusedWire(claimWire(ib,base,1,NativeAdrenoAbiSubmitJobBytes(1,0,0)),kIOReturnBadArgument);
+    refusedWire(claimWire(ib,base,0,NativeAdrenoAbiSubmitJobBytes(1,0,1)),kIOReturnBadArgument);
+    OK(recordReads==beforeCount+4);
+    /* A record whose pin bytes cannot be read (the caller's pages gone under the descriptor) submits nothing. */
+    {
+        const auto wire=makeWire(ib,base,pins.data(),2);
+        recordFailAt=wire.size()-1;
+        refusedWire(wire,kIOReturnBadArgument);
+        recordFailAt=UINT64_MAX;
+    }
     for(unsigned fail:{1u,2u}) {
         io_data_fail_on_alloc=fail;
-        refused(reinterpret_cast<uint64_t>(pins.data()),450,kIOReturnNoMemory);
+        refusedWire(makeWire(ib,base,pins.data(),450),kIOReturnNoMemory);
     }
     {
         uint64_t invalid=UINT64_MAX;
         const auto wire=makeWire(ib,base,&invalid,1);
         NativeAdrenoPinTable table;
         NativeAdrenoAbiSubmitReply reply{UINT64_MAX};
-        const auto wptr=q.ring.writeIndex();
-        OK(!table.prepare(&wire,sizeof wire,copyPins,q.submit,client.capacity()) && send(client,wire,table,reply)==kIOReturnBadArgument &&
-           reply.fence==UINT64_MAX && q.ring.writeIndex()==wptr);
+        const auto wptr=q.written();
+        OK(!prepareRecord(table,wire,q.submit,client.capacity()) && send(client,wire,table,reply)==kIOReturnBadArgument &&
+           reply.fence==UINT64_MAX && q.written()==wptr);
         /* During a free/remap race the snapshot can retain an old identity.
          * A freed handle stays invalid when its former backing is gone. */
         const uint64_t dead=pins[pins.size()-2];
         CHECK(!q.free(client,dead));
         const auto stale=makeWire(ib,base,&dead,1);
         NativeAdrenoPinTable staleTable;
-        OK(!staleTable.prepare(&stale,sizeof stale,copyPins,q.submit,client.capacity()) && send(client,stale,staleTable,reply)==kIOReturnBadArgument);
+        OK(!prepareRecord(staleTable,stale,q.submit,client.capacity()) && send(client,stale,staleTable,reply)==kIOReturnBadArgument);
         pins[pins.size()-2]=q.make(client,base+(pins.size()-1)*page);
     }
     /* Each live mapping already holds one device reference before any jobs. */
     const auto refs=[&](uint64_t handle) {return client.memoryOf(handle)->deviceReferences()-1;};
+    /* W-133 (B), the transient charge's bound (NativeAdrenoABI.h: at most the distinct bytes of the BOs the job holds, IBs and pins):
+     * Direct charges a pooled primary IB it leaves out of the pins (DirectRenderTransport.cpp finish_chunk), so a job whose only
+     * transient is its IB must submit; one byte above what it holds, or a BO counted twice, is refused before the ring. */
     {
-        uint64_t source=pins[0];
-        const auto wire=makeWire(ib,base,&source,1);
+        const uint64_t ibBytes=client.memoryOf(ib)->bytes(),pinBytes=client.memoryOf(pins[0])->bytes();
+        auto charged=[](uint64_t command,uint64_t iova,const uint64_t *handles,size_t count,uint64_t transient) {
+            NativeAdrenoSubmitCommands commands{};
+            commands.buffer_count=1;
+            commands.buffers[0]={command,iova,16};
+            std::vector<uint8_t> wire(NativeAdrenoAbiSubmitJobBytes(1,0,uint32_t(count)));
+            CHECK(NativeAdrenoEncodeSubmitJob(commands,handles,uint32_t(count),transient,wire.data(),wire.size())==wire.size());
+            return wire;
+        };
+        const auto refusedCharge=[&](const std::vector<uint8_t> &wire) {
+            NativeAdrenoPinTable table;
+            NativeAdrenoAbiSubmitReply reply{UINT64_MAX};
+            const auto wptr=q.written();
+            OK(!prepareRecord(table,wire,q.submit,client.capacity()) && send(client,wire,table,reply)==kIOReturnBadArgument &&
+               reply.fence==UINT64_MAX && q.written()==wptr);
+        };
+        finish(submitJob(client,charged(ib,base,nullptr,0,ibBytes)));             /* the pooled IB is the whole charge */
+        refusedCharge(charged(ib,base,nullptr,0,ibBytes+1));
+        finish(submitJob(client,charged(ib,base,pins.data(),1,ibBytes+pinBytes)));  /* IB and one pin */
+        refusedCharge(charged(ib,base,pins.data(),1,ibBytes+pinBytes+1));
+        const uint64_t self[1]={ib};
+        finish(submitJob(client,charged(ib,base,self,1,ibBytes)));                 /* the IB pinned as well: held once */
+        refusedCharge(charged(ib,base,self,1,2*ibBytes));
+    }
+    /* W-133, the out-of-line sizes (a record of 4096 B and more travels out of line behind its 8-byte header): 4096 B (503 pins) and
+     * 64 KiB (8183 pins) submit, each byte read once; 4097 B (a byte past what the counts say) and a length that claims fewer bytes
+     * than the counts are refused on the header; the largest record the format describes (128 IBs, 60 accesses, 16384 pins:
+     * 135632 B) is copied whole, each byte once. */
+    {
+        const auto at4096=makeWire(ib,base,pins.data(),503),at64k=makeWire(ib,base,pins.data(),8183);
+        OK(at4096.size()==4096 && at64k.size()==65536);
+        for(const auto *wire:{&at4096,&at64k}) {
+            const auto before=recordBytes;
+            finish(submitJob(client,*wire));
+            OK(recordBytes-before==wire->size());
+        }
+        auto plusOne=at4096;
+        plusOne.push_back(0);
+        const auto reads=recordReads;
+        refusedWire(plusOne,kIOReturnBadArgument);
+        auto shortened=at64k;
+        shortened.resize(shortened.size()-8);
+        refusedWire(shortened,kIOReturnBadArgument);
+        OK(recordReads==reads+2);
+        NativeAdrenoSubmitCommands commands{};
+        commands.buffer_count=NativeAdrenoAbiMaxBuffers;commands.access_count=NativeAdrenoAbiMaxAccesses;
+        for(auto &buffer:commands.buffers)buffer={ib,base,16};
+        for(unsigned i=0;i<NativeAdrenoAbiMaxAccesses;++i)commands.accesses[i]={pins[i],0,1u|NativeAdrenoAccessFlagRead,i};
+        std::vector<uint8_t> largest(NativeAdrenoAbiMaxSubmitJobBytes);
+        OK(NativeAdrenoEncodeSubmitJob(commands,pins.data(),NativeAdrenoAbiMaxPins,0,largest.data(),largest.size())==largest.size());
+        RewrittenRecord source{&largest,{},{}};
+        NativeAdrenoPinTable table;
+        OK(!table.prepare(largest.size(),readRewritten,&source,q.submit,client.capacity()) && source.reads.size()==4 &&
+           readEachByteOnce(source,largest.size()));
+    }
+    /* W-133, pages rewritten during the copy. (a) After the header was read, the caller raises its counts and poisons its pins: the copy
+     * keeps the header it read (the size it fixed) and the pins as they were when each byte was read once, so the job holds the BOs of
+     * the copy. (b) The pins are rewritten between the header read and the pin read: the copy holds the new handles, which are
+     * validated as such (an unknown handle refuses the job with nothing on the ring). */
+    {
+        const uint64_t named[2]={pins[0],pins[1]};
+        auto wire=makeWire(ib,base,named,2);
+        const auto size=wire.size();
+        RewrittenRecord source{&wire,[&](unsigned read,std::vector<uint8_t> &record) {
+            if(read!=3)return;   /* after the header, the IB array and the pins */
+            NativeAdrenoAbiSubmitJob head{};
+            memcpy(&head,record.data(),sizeof head);
+            head.pin_count=NativeAdrenoAbiMaxPins;
+            memcpy(record.data(),&head,sizeof head);
+            const uint64_t poison=UINT64_MAX;
+            for(unsigned i=0;i<2;++i)memcpy(record.data()+size-16+8*i,&poison,sizeof poison);
+        },{}};
         NativeAdrenoPinTable table;
         NativeAdrenoAbiSubmitReply reply{};
-        const unsigned copies=pinCopies;
-        OK(!table.prepare(&wire,sizeof wire,copyPins,q.submit,client.capacity()));
-        CHECK(!q.submit.halt(nullptr));
+        OK(!table.prepare(size,readRewritten,&source,q.submit,client.capacity()) && readEachByteOnce(source,size));
+        OK(!send(client,wire,table,reply) && reply.fence);
+        ++q.pending;
+        const Pipeline::Job job{uint32_t(reply.fence)};
+        OK(refs(pins[0])==1 && refs(pins[1])==1);
+        finish(job);
+        OK(!refs(pins[0]) && !refs(pins[1]));
+
+        auto rewired=makeWire(ib,base,named,2);
+        RewrittenRecord between{&rewired,[&](unsigned read,std::vector<uint8_t> &record) {
+            if(read!=1)return;   /* the header is in; the pins are not yet */
+            const uint64_t unknown=UINT64_MAX-1;
+            memcpy(record.data()+record.size()-8,&unknown,sizeof unknown);
+        },{}};
+        NativeAdrenoPinTable rewiredTable;
+        reply={UINT64_MAX};
+        const auto wptr=q.written();
+        OK(!rewiredTable.prepare(rewired.size(),readRewritten,&between,q.submit,client.capacity()) &&
+           send(client,rewired,rewiredTable,reply)==kIOReturnBadArgument && reply.fence==UINT64_MAX && q.written()==wptr);
+    }
+    {
+        /* The snapshot, not the caller's bytes: a rewrite of the record between the retries changes nothing and nothing is read again. */
+        const uint64_t source=pins[0];
+        auto wire=makeWire(ib,base,&source,1);
+        NativeAdrenoPinTable table;
+        NativeAdrenoAbiSubmitReply reply{};
+        const unsigned copies=recordReads;
+        OK(!prepareRecord(table,wire,q.submit,client.capacity()) && recordReads==copies+3);
+        CHECK(!q.submit.halt());
         OK(send(client,wire,table,reply)==NativeAdrenoSubmitRetry);
-        std::thread writer([&] {source=UINT64_MAX;});
+        const uint64_t poison=UINT64_MAX;
+        std::thread writer([&] {memcpy(wire.data()+wire.size()-sizeof poison,&poison,sizeof poison);});
         writer.join();
         q.submit.resume();
-        OK(!send(client,wire,table,reply) && reply.fence && pinCopies==copies+1);
-        std::thread afterSubmit([&] {source=pins[1];});
+        OK(!send(client,wire,table,reply) && reply.fence && recordReads==copies+3);
+        std::thread afterSubmit([&] {memcpy(wire.data()+wire.size()-sizeof poison,&pins[1],sizeof poison);});
         afterSubmit.join();
         ++q.pending;
-        const Pipeline::Job job{uint32_t(reply.fence),q.ring.writeIndex()};
+        const Pipeline::Job job{uint32_t(reply.fence)};
         OK(refs(pins[0])==1 && refs(pins[1])==0 && refs(ib)==1 && q.free(client,pins[0])==kIOReturnBusy);
         finish(job);
         OK(!refs(pins[0]) && !refs(ib));
@@ -955,7 +1325,7 @@ static int pinTable()
     {
         const uint64_t repeated[]={pins[0],pins[0],ib,pins[0]};
         const auto prior=q.submit.stats();
-        const auto job=submitPins(client,makeWire(ib,base,repeated,4));
+        const auto job=submitJob(client,makeWire(ib,base,repeated,4));
         OK(refs(pins[0])==1 && refs(ib)==1 && q.submit.stats().references_held-prior.references_held==2);
         finish(job);
         OK(q.submit.stats().references_retired-prior.references_retired==2);
@@ -966,16 +1336,16 @@ static int pinTable()
         const auto wire=makeWire(ib,base,pins.data(),450);
         NativeAdrenoPinTable table;
         NativeAdrenoAbiSubmitReply reply{};
-        CHECK(!table.prepare(&wire,sizeof wire,copyPins,q.submit,client.capacity()));
+        CHECK(!prepareRecord(table,wire,q.submit,client.capacity()));
         CHECK(!send(client,wire,table,reply));
         ++q.pending;
-        finish({uint32_t(reply.fence),q.ring.writeIndex()});
+        finish({uint32_t(reply.fence)});
         io_data_fail_on_alloc=1;
-        OK(!table.prepare(&wire,sizeof wire,copyPins,q.submit,client.capacity()) &&
+        OK(!prepareRecord(table,wire,q.submit,client.capacity()) &&
            !send(client,wire,table,reply) && io_data_fail_on_alloc==1);
         io_data_fail_on_alloc=0;
         ++q.pending;
-        finish({uint32_t(reply.fence),q.ring.writeIndex()});
+        finish({uint32_t(reply.fence)});
     }
     // The executable BO participates in every size below. Neither publishing
     // the job nor sweeping its fence should change its VM holds under Ring.
@@ -986,11 +1356,11 @@ static int pinTable()
         std::vector<uint64_t> times,ringTimes;
         for(unsigned run=0;run<51;++run) {
             const auto start=std::chrono::steady_clock::now();
-            const auto at=q.ring.writeIndex();
+            const auto at=q.written();
             ringTiming.max_ns=0;
-            const auto job=submitPins(client,wire);
+            const auto job=submitJob(client,wire);
             const auto end=std::chrono::steady_clock::now();
-            const uint32_t words=(job.end-at)&(sizeof(q.ringmem)/sizeof(*q.ringmem)-1);
+            const uint32_t words=(q.written()-at)&(GpuRingBytes/4-1);
             if(!ringWords)ringWords=words;
             OK(words==ringWords && refs(pins[0])==1 && refs(ib)==1);
             if(run) {
@@ -1011,22 +1381,20 @@ static int pinTable()
     const auto peerIb=q.make(q.peer,peerBase);
     std::vector<uint64_t> peerPins;
     for(size_t i=1;i<=450;++i)peerPins.push_back(q.make(q.peer,peerBase+i*page));
-    std::vector<uint32_t> replayStore(NativeAdrenoSubmitReplayStoreWords);
-    CHECK(!q.submit.attachReplayStore(replayStore.data(),replayStore.size()));
     const auto prior=q.submit.stats();
-    const auto culprit=submitPins(client,makeWire(ib,base,pins.data(),5000));
-    const auto survivor=submitPins(q.peer,makeWire(peerIb,peerBase,peerPins.data(),peerPins.size()));
-    NativeAdrenoSubmitPlan plan{};
-    CHECK(!q.submit.halt(nullptr) && !q.submit.plan(true,&plan));
-    OK(plan.mode==NativeAdrenoSubmitPlanReplay && plan.replay_jobs==1 && plan.culprit_fence==culprit.fence &&
-       plan.culprit_context==client.context() && plan.first_replay==survivor.fence);
-    uint32_t issued=0,replayed=0;
-    CHECK(!q.ring.recover(&issued,&plan.restart) && !q.submit.replay(&replayed));
+    const auto culprit=submitJob(client,makeWire(ib,base,pins.data(),5000));
+    const auto survivor=submitJob(q.peer,makeWire(peerIb,peerBase,peerPins.data(),peerPins.size()));
+    q.gpu.hang_at=uint32_t(base>>8);
+    q.gpu.run();
+    NativeAdrenoSubmitRewind out;
+    CHECK(!q.submit.halt() && !q.submit.rewind(true,&out));
+    OK(out.culprit_fence==culprit.fence && out.culprit_context==client.context() && out.others==1 && !out.siblings);
+    q.gpu.hang_at=0;
+    q.gpu.recover();
     q.submit.resume();
     --q.pending;
-    OK(issued==survivor.fence && replayed==1 && q.ring.writeIndex()==plan.replay_words &&
-       refs(pins[0])==0 && q.peer.memoryOf(peerPins[0])->deviceReferences()==2);
-    finish({survivor.fence,q.ring.writeIndex()});
+    OK(refs(pins[0])==0 && q.peer.memoryOf(peerPins[0])->deviceReferences()==2);
+    finish(survivor);
     OK(!q.submit.outstanding() && q.submit.stats().references_held-prior.references_held==5452 &&
        q.submit.stats().references_retired-prior.references_retired==5452);
     CHECK(!q.free(client,pins[0]) && !client.releaseAll(&q.clock,0) && !q.peer.releaseAll(&q.clock,0));
@@ -1039,13 +1407,13 @@ static int pinTable()
 #ifdef ADRENO830_MACOS
 static void wideClientCapacity()
 {
-    constexpr unsigned slot=20;
-    const auto *windows=NativeAdrenoClientWindows512G;
-    const auto &window=windows[slot];
-    const auto terms=NativeAdrenoClientTermsFor(false,false,false,slot,windows,true);
-    Pipeline q(window.start,window.bytes,terms.objects);
-    const auto peerBase=windows[slot+1].start;
-    CHECK(!q.peer.setScope((slot+1)*NativeAdrenoAbiMaxQueues,peerBase,windows[slot+1].bytes));
+    const NativeAdrenoPlaceMap places(UINT64_C(1)<<48);
+    const unsigned place=places.count()-1;   /* the last place there is; its peer in the first one above 2^39 */
+    const NativeAdrenoClientWindow window=places.window(place),peerWindow=places.window(50);
+    Pipeline q(window.start,window.bytes,NativeAdrenoClientMaxObjects);
+    const uint64_t peerBase=peerWindow.start;
+    CHECK(!q.client.setScope(place*NativeAdrenoAbiMaxQueues,window.start,window.bytes));
+    CHECK(!q.peer.setScope(50*NativeAdrenoAbiMaxQueues,peerBase,peerWindow.bytes));
     CHECK(q.make(q.peer,peerBase));
     CHECK(q.client.capacity()==NativeAdrenoClientMaxObjects);
     for(size_t i=0;i<q.client.capacity();++i)
@@ -1057,7 +1425,7 @@ static void wideClientCapacity()
        q.client.lastAllocRefusal().why==NativeAdrenoAllocWhyObjects);
     CHECK(!q.client.releaseAll(&q.clock,0) && !q.peer.releaseAll(&q.clock,0) && !q.submit.detach());
     down(q.p);
-    std::puts("PASS: 512 GiB paged VM maps 16,384 BOs in one 10 GiB client's window alongside a peer");
+    std::puts("PASS: the 256 TiB paged VM maps 16,384 BOs in the last place's 10 GiB window alongside a peer above 2^39");
 }
 #endif
 
@@ -1070,7 +1438,7 @@ static void retireSnapshot()
     const uint64_t own=q.make(q.client,base),other=q.make(q.peer,peerBase);
     const Pipeline::Job j1=q.job(q.client,own,base),p1=q.job(q.peer,other,peerBase),j2=q.job(q.client,own,base);
     const uint32_t range=NativeAdrenoAbiMaxQueues;
-    bool blocked=true;uint32_t newest=1;
+    bool blocked=true;uint64_t newest=1;
     OK(!q.submit.retireRangeSince(0,range,q.client.context(),0,&blocked,&newest) && blocked && newest==j2.fence);
     OK(!q.submit.retireRangeSince(0,range,q.client.context(),j2.fence,&blocked,&newest) && blocked);   /* a job at the snapshot */
     OK(!q.submit.retireRangeSince(0,range,q.client.context(),j1.fence,&blocked,&newest) && blocked);   /* and one before it */
@@ -1167,16 +1535,9 @@ static void freeDuringASubmission()
 }
 
 static unsigned refusals,released;   /* of the three pipelines: Busy answers, BOs let go one snapshot later */
-/* A scoped connection that never goes idle. Two of its jobs are executing at every turn's first request, each submitted before
- * the older completed, and every turn asks to release or to park a BO no job lists (an indirect reference, a descriptor or a
- * device address, could name it). Before, freeBo needed the window idle: under back-to-back submissions every attempt answered
- * Busy, each retired BO kept its backing and its IOVA and Turnip's deferred queue grew without bound. Now the first refused free
- * remembers the newest job in flight and the free goes through once the CP passed it, while a job submitted after the request is
- * already executing: the jobs in flight when the user asked keep the BO (an indirect access of theirs can still reach it), the
- * later ones never hold it back. Three kinds of request, 1000 turns each: freeBo; BoSetPurgeable(Volatile), which keeps the idle
- * rule (refused while any job executes), its BO going through the free; and the reclaim sweep, the same. Every BO goes away one
- * snapshot after its free began with a job executing (no idle gap), none goes while a job of its snapshot executes, and the
- * connection's live objects and mappings stay at two (the command BO and the BO of the turn) through all 3000 turns. */
+/* With a reply, the handle disappears immediately and reclaim can make
+ * bounded progress under continuous load. A refused park, sweep or no-reply
+ * free instead leaves a live handle and must include every intervening job. */
 static void pipelinedRetirement()
 {
     constexpr unsigned turns=1000;
@@ -1187,58 +1548,152 @@ static void pipelinedRetirement()
         const uint64_t cmd=q.make(q.client,base);
         /* One request of the turn's kind for the BO at iova: the answer the BO saw (a sweep: Busy while its mapping is still
          * there) and whether its mapping is still there. */
-        const auto ask=[&](uint64_t handle,uint64_t iova,bool &mapped,uint32_t *previous) -> IOReturn {
-            IOReturn status=kIOReturnSuccess;
-            if(kind==0)status=q.free(q.client,handle);
-            else if(kind==1)status=q.purge(handle,NativeAdrenoPurgeableVolatile,previous);
-            else q.client.reclaim(false);
-            mapped=bool(q.p.vm.pagedLeaf(iova));
-            return kind==2 && mapped?kIOReturnBusy:status;
+        const auto ask=[&](uint64_t handle,uint64_t iova,uint32_t *previous) -> IOReturn {
+            if(kind==0)return q.free(q.client,handle);
+            if(kind==1)return q.purge(handle,NativeAdrenoPurgeableVolatile,previous);
+            q.client.reclaim(false);
+            return q.p.vm.pagedLeaf(iova)?kIOReturnBusy:kIOReturnSuccess;
         };
         Pipeline::Job older=q.job(q.client,cmd,base);
         uint64_t victimAt=base+page,victim=q.make(q.client,victimAt);
         for(unsigned turn=0;turn<turns;++turn) {
-            /* The next job goes in before the older completed: two of this client's jobs are executing. */
             const Pipeline::Job newer=q.job(q.client,cmd,base);
-            const uint32_t snapshot=newer.fence;   /* the newest job in flight when the request comes */
-            bool mapped=false;uint32_t previous=0;
-            OK(q.pending==2 && ask(victim,victimAt,mapped,&previous)==kIOReturnBusy && mapped);   /* the window has work */
+            uint32_t previous=0;
+            OK(q.pending==2 && ask(victim,victimAt,&previous)==kIOReturnBusy && q.p.vm.pagedLeaf(victimAt));
             q.complete(older);
-            OK(q.done<snapshot && q.pending==1 && ask(victim,victimAt,mapped,&previous)==kIOReturnBusy && mapped);
-            refusals+=2;
-            Pipeline::Job third=q.job(q.client,cmd,base);   /* submitted after the request: never this BO's concern */
+            OK(ask(victim,victimAt,&previous)==kIOReturnBusy && q.p.vm.pagedLeaf(victimAt));
+            const Pipeline::Job third=q.job(q.client,cmd,base);
             q.complete(newer);
-            OK(q.done>=snapshot && q.pending==1);
-            if(!kind) {
-                OK(ask(victim,victimAt,mapped,&previous)==kIOReturnSuccess && !mapped);   /* the free, one snapshot later */
-            } else {
-                /* The purge and the sweep keep the idle rule: still refused while the later job executes. The free is a request
-                 * of its own and waits for the jobs in flight at it; a job submitted after it does not hold the BO. */
-                OK(ask(victim,victimAt,mapped,&previous)==kIOReturnBusy && mapped);
-                OK(q.free(q.client,victim)==kIOReturnBusy && q.p.vm.pagedLeaf(victimAt));
-                refusals+=2;
-                const Pipeline::Job fourth=q.job(q.client,cmd,base);
-                q.complete(third);
-                OK(q.pending==1 && q.free(q.client,victim)==kIOReturnSuccess && !q.p.vm.pagedLeaf(victimAt));
-                third=fourth;
-            }
+            OK(q.pending==1 && ask(victim,victimAt,&previous)==kIOReturnBusy && q.p.vm.pagedLeaf(victimAt));
+            refusals+=3;
+            const NativeAdrenoAbiBoFree request{victim};
+            NativeAdrenoAbiBoFreeReply reply{};
+            OK(!q.client.freeBo(&request,&reply) && reply.sequence && !q.client.mapped(victim));
+            const Pipeline::Job fourth=q.job(q.client,cmd,base);
+            q.client.reclaimRetired();
+            OK(q.p.vm.pagedLeaf(victimAt));
+            q.complete(third);
+            q.client.reclaimRetired();
+            OK(q.pending==1 && !q.p.vm.pagedLeaf(victimAt));
             ++released;
-            older=third;
+            older=fourth;
             /* The next turn's BO, made after this turn's requests: the sweep of this turn never saw it. */
             victimAt=base+(2*turn+3)*page;
             victim=q.make(q.client,victimAt);
             OK(q.pending>=1 && q.client.liveObjects()==2 && q.p.vm.objectCount()<=2 && q.p.vm.mappedBytes()<=2*page);
         }
         q.complete(older);
-        bool mapped=false;
-        OK(ask(victim,victimAt,mapped,nullptr)==kIOReturnSuccess && !mapped);   /* nothing executing: at once, as before */
+        OK(ask(victim,victimAt,nullptr)==kIOReturnSuccess && !q.p.vm.pagedLeaf(victimAt));   /* nothing executing: at once, as before */
         if(kind)OK(q.free(q.client,victim)==kIOReturnSuccess);
         ++released;
         OK(q.pending==0 && q.client.liveObjects()==1);
         CHECK(!q.client.releaseAll(&q.clock,0) && !q.peer.releaseAll(&q.clock,0) && !q.submit.detach());
         down(q.p);
     }
-    OK(refusals==10*turns && released==3*turns+3);
+    OK(refusals==9*turns && released==3*turns+3);
+}
+
+/* The desktop on the panel, from its own memory (native-adreno-display-lease), while its owner goes on drawing. One connection holds a
+ * swapchain of three imported surfaces, an IB and the display's compressed copy (staging and product) in one window, as WindowServer
+ * does. Every SubmitJob goes through the shell's retry loop on a clock its 1 ms sleeps advance; nothing ends the lease in that loop,
+ * because the display worker holds it over the copy and until the next frame is on the panel. */
+static unsigned leasedJobs;
+static void panelKeepsWritersOnly()
+{
+    constexpr uint64_t base=UINT64_C(0x7e00000000),page=Pipeline::page,bytes=2*page;
+    Pipeline q(base,64*page);
+    auto &client=q.client;auto &vm=q.p.vm;
+    void *task=reinterpret_cast<void *>(0x57);
+    const uint64_t ib=q.make(client,base),staging=q.make(client,base+page),product=q.make(client,base+2*page);
+    uint64_t desktop[3]{};
+    IOMemoryDescriptor *surface[3]{};
+    for(unsigned i=0;i<3;++i) {
+        const uint64_t user=0x20000000+i*0x100000;
+        NativeAdrenoAbiBoImport import{user,bytes,0};
+        NativeAdrenoAbiBoAllocReply imported{};
+        CHECK(!client.importBo(&import,task,&imported));
+        NativeAdrenoAbiBoMap map{imported.handle,base+(8+4*i)*page,3,0,2,0};
+        NativeAdrenoAbiBoMapReply mapped{};
+        CHECK(!client.mapBo(&map,&mapped));
+        desktop[i]=imported.handle;
+        surface[i]=IOMemoryDescriptor::withAddressRange(user,bytes,kIODirectionInOut|kIOMemoryMapperNone,task);
+        CHECK(surface[i] && !surface[i]->prepare());
+        surface[i]->physical_base=client.memoryOf(desktop[i])->spans()[0].physical;
+    }
+    /* One job: what it reads and writes, each named in the pin table and, with a complete manifest, in the access list. */
+    struct Use {uint64_t handle;uint32_t flags;};
+    constexpr uint32_t reads=NativeAdrenoAccessFlagRead,writes=NativeAdrenoAccessFlagWrite;
+    constexpr uint32_t complete=NativeAdrenoManifestFlagHasManifest|NativeAdrenoManifestFlagComplete;
+    uint64_t us=0;
+    const auto submit=[&](std::initializer_list<Use> uses,uint32_t manifest=complete) {
+        NativeAdrenoSubmitCommands commands{};
+        commands.buffer_count=1;commands.buffers[0]={ib,base,16};
+        commands.manifest_flags=manifest;
+        std::vector<uint64_t> pins;
+        for(const Use &use:uses) {
+            pins.push_back(use.handle);
+            const auto pages=uint32_t(client.memoryOf(use.handle)->bytes()/page);
+            commands.accesses[commands.access_count++]={use.handle,0,pages|use.flags,0};
+        }
+        std::vector<uint8_t> wire(NativeAdrenoAbiSubmitJobBytes(1,commands.access_count,uint32_t(pins.size())));
+        CHECK(NativeAdrenoEncodeSubmitJob(commands,pins.data(),uint32_t(pins.size()),0,wire.data(),wire.size())==wire.size());
+        NativeAdrenoPinTable table;
+        CHECK(!prepareRecord(table,wire,q.submit,client.capacity()));
+        ++leasedJobs;
+        const IOReturn status=NativeAdrenoSubmitWithRetry([&](uint32_t *retry) {
+            NativeAdrenoAbiSubmitReply reply{};
+            const IOReturn tried=client.dispatch(NativeAdrenoMethodSubmitJob,wire.data(),wire.size(),&reply,sizeof reply,&q.clock,&table);
+            *retry=client.retryFence();
+            return tried;
+        },[&](uint32_t,uint64_t) {us+=1000;},[&] {return us;});
+        if(!status) {
+            ++q.pending;
+            q.complete({q.submit.line().lastSubmitted()});
+            CHECK(!q.submit.retireCompleted());
+        }
+        return status;
+    };
+    const auto leaseRetries=[&] {
+        NativeAdrenoSubmitRetryInfo info;q.submit.retryInfo(info);
+        return info.reasons[NativeAdrenoRetryLease];
+    };
+    const auto show=[&](unsigned i) {
+        NativeAdrenoMemory *memory=vm.beginDisplayLease(surface[i]);
+        CHECK(memory==client.memoryOf(desktop[i]));
+        return memory;
+    };
+    CHECK(!submit({{desktop[0],writes}}));
+    NativeAdrenoMemory *shown=show(0);
+    unsigned busy=0;
+    for(unsigned frame=0;frame<120;++frame) {
+        const unsigned next=(frame+1)%3;
+        busy+=submit({{staging,reads},{product,writes}})==kIOReturnBusy;   /* the copy of the shown frame its lease is held for */
+        busy+=submit({{desktop[frame%3],reads},{desktop[next],writes}})==kIOReturnBusy;   /* the next frame, over the shown one */
+        busy+=!shown->displayLease().effective();   /* neither sent the panel back to an older picture */
+        NativeAdrenoMemory *flipped=show(next);
+        vm.endDisplayLease(shown);   /* off the panel at the next one's latch */
+        shown=flipped;
+    }
+    if(busy || leaseRetries())
+        std::fprintf(stderr,"a window with its frame on the panel: %u Busy or retired of 120 frames, %llu lease retries\n",busy,
+                     (unsigned long long)leaseRetries());
+    OK(!busy && !leaseRetries());
+    /* A writer of the shown buffer still waits, whether its manifest says so or cannot tell, and goes once the display let go. */
+    for(const uint32_t manifest:{complete,uint32_t(NativeAdrenoManifestFlagHasManifest)}) {
+        const auto before=leaseRetries();
+        const auto written=q.written();
+        const uint32_t use=manifest==complete?writes:reads;
+        OK(shown->displayLease().effective() && submit({{desktop[0],use}},manifest)==kIOReturnBusy);
+        OK(leaseRetries()>before && q.written()==written && !shown->displayLease().effective());
+        OK(shown->deviceReferences()==1);   /* the mapping's: a refused job leaves no hold */
+        vm.endDisplayLease(shown);
+        OK(!submit({{desktop[0],use}},manifest));
+        shown=show(0);
+    }
+    vm.endDisplayLease(shown);
+    for(auto *memory:surface) {CHECK(!memory->complete());memory->release();}
+    CHECK(!client.releaseAll(&q.clock,0) && !q.peer.releaseAll(&q.clock,0) && !q.submit.detach());
+    down(q.p);
 }
 
 /* A table page whose publication fails poisons the VM (no later map, every reference kept). */
@@ -1315,7 +1770,7 @@ static unsigned replay(bool full)
     }
     Paged p;
     fixture.mode=ScatterUnlessContiguous;
-    CHECK(up(p,config(UINT64_C(64)<<30,0,&p),true)==kIOReturnSuccess);   /* the annibale programmer: sync_after_map */
+    CHECK(up(p,config())==kIOReturnSuccess);
     /* the six kernel buffers (contiguous) */
     static const uint64_t kIova[6]={0x100000,0x180000,0x200000,0x300000,0x301000,0x302000};
     static const size_t kBytes[6]={0x1C000,0x7000,0x8000,0x1000,0x1000,0x1000};
@@ -1406,19 +1861,22 @@ int main(int argc,char **argv)
     const bool full=argc>1 && !strcmp(argv[1],"--replay");
     if(full) {replay(true);return 0;}
 #ifdef ADRENO830_MACOS
-    windowServerVa();
+    windowEdges();
     wideClientCapacity();
 #endif
     image();
     importPreflight();
     multiAliasBucket();
     transactions();
-    syncAfterMap();
+    mapNoTlb();
     reserveCommit();
     capFreeAdmission();
     connectionResidency();
     parkSyncFailure();
     chunkedHintRuns();
+    blockMapping();
+    pressureFallback();
+    largeClientBuffers();
     trimBudget();
     trimOrder();
     publishFailure();
@@ -1426,6 +1884,7 @@ int main(int argc,char **argv)
     purgeNeedsTheWindowIdle();
     freeDuringASubmission();
     pipelinedRetirement();
+    panelKeepsWritersOnly();
     const unsigned replayed=replay(false);
     std::printf("PASS: paged GPU VM (GPU-PAGED P1): %u checks: the paged root encodes the live pool's image but TTBR0; leaves from each BO's "
         "spans, no SMMU register per map, one record per mapping (findAddress, handleAt, locate, holes); unmaps never unlink a table "
@@ -1435,8 +1894,9 @@ int main(int argc,char **argv)
         "no snapshot (a Volatile request still needs the window idle, its BO going through the free), no snapshot while a Submit of the "
         "connection is in progress either (the job it lands began before the free), then a connection "
         "that never goes idle frees an unlisted BO one snapshot later 1000 turns each as a free, as a purge and as a reclaim sweep "
-        "(%u refusals, %u released, 2 live objects, never a release while a job of the snapshot was in flight); replay of the "
+        "(%u refusals, %u released, 2 live objects, never a release while a job of the snapshot was in flight); a scanned-out "
+        "buffer holds back the jobs that may write it and no other of its window (%u jobs); replay of the "
         "gpu-paged0c H-on peak at 1/16 bytes: %u objects, 0 refused\n",
-        checks,refusals,released,replayed);
+        checks,refusals,released,leasedJobs,replayed);
     return 0;
 }

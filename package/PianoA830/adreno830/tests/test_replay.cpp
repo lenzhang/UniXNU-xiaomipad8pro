@@ -153,13 +153,14 @@ enum : uint32_t {WS=0,HOG=3,BENCH=7};
 static uint32_t queueOf(uint32_t range) {return range*NativeAdrenoSubmitRangeQueues;}
 static uint32_t contextOf(uint32_t range) {return range==WS?5:range==HOG?8:range==BENCH?9:20+range;}
 constexpr uint32_t KernelContext=99;
+constexpr uint32_t ShellRanges=32;   /* the places this shell can fill */
 struct Shell {
     NativeAdrenoStatus kernel;
-    NativeAdrenoStatus status[NativeAdrenoSubmitRanges];
-    const char *names[NativeAdrenoSubmitRanges]{};
+    NativeAdrenoStatus status[ShellRanges];
+    const char *names[ShellRanges]{};
     NativeAdrenoClientRecord records[8]{};
     NativeAdrenoSubmitPlan plan{};
-    NativeAdrenoRangeMask orphans=0;
+    NativeAdrenoRanges orphans;
     bool replaying=false,lost=false;
     unsigned begins=0,beginsReplay=0,plans=0,replays=0;
     NativeAdrenoClientRecord *record(const char *name)
@@ -171,12 +172,12 @@ struct Shell {
     /* NativeAdrenoPublish.cpp chargeCulpritLocked: a client other than the render server gets one hang against its name. */
     void charge(bool chargeCulprit,uint32_t culprit)
     {
-        if(!chargeCulprit || culprit>=NativeAdrenoSubmitRanges || !names[culprit] || !std::strcmp(names[culprit],kRenderServer))return;
+        if(!chargeCulprit || culprit>=ShellRanges || !names[culprit] || !std::strcmp(names[culprit],kRenderServer))return;
         if(NativeAdrenoClientRecord *r=record(names[culprit]))++r->hangs;
     }
-    void fault(NativeAdrenoRangeMask ranges)
+    void fault(const NativeAdrenoRanges &ranges)
     {
-        for(uint32_t s=0;s<NativeAdrenoSubmitRanges;++s)if(ranges&NativeAdrenoRangeBit(s))status[s].pauseForRecovery();
+        ranges.each([&](uint32_t s) {status[s].pauseForRecovery();});
     }
     /* native_adreno_new_user_client's policy for a name (no cap, no loss here unless lost). */
     IOReturn open(const char *name)
@@ -191,7 +192,7 @@ static void opGateW(void *,uint8_t gate,uint8_t cause)
 {
     gOps.gates.push_back(gate);gOps.gateCauses.push_back(cause);gOps.hit("gate:"+std::to_string(gate));
     if(gate==A830GateRecovering) {
-        NativeAdrenoRangeMask ranges=0;uint32_t oldest=UINT32_MAX;
+        NativeAdrenoRanges ranges;uint32_t oldest=UINT32_MAX;
         CHECK(W->submit.halt(&ranges,&oldest)==kIOReturnSuccess);
         gShell.replaying=gRecovery.replaying();
         if(gShell.replaying)++gShell.beginsReplay;
@@ -202,18 +203,18 @@ static void opGateW(void *,uint8_t gate,uint8_t cause)
             gShell.fault(ranges);
         }
     } else if(gate==A830GateOpen) {
-        if(!gShell.replaying) {NativeAdrenoRangeMask abandoned=0;CHECK(W->submit.recover(&abandoned)==kIOReturnSuccess);}
-        for(uint32_t range=0;range<NativeAdrenoSubmitRanges;++range) {
+        if(!gShell.replaying) {NativeAdrenoRanges abandoned;CHECK(W->submit.recover(&abandoned)==kIOReturnSuccess);}
+        for(uint32_t range=0;range<ShellRanges;++range) {
             auto &s=gShell.status[range];
             s.noteSuspend();
-            if(!(gShell.orphans&NativeAdrenoRangeBit(range)))s.revive();
+            if(!gShell.orphans.has(range))s.revive();
         }
         gShell.kernel.revive();
         W->submit.resume();
         gShell.lost=false;
         gShell.replaying=false;
     } else {
-        for(uint32_t range=0;range<NativeAdrenoSubmitRanges;++range) {
+        for(uint32_t range=0;range<ShellRanges;++range) {
             gShell.status[range].loseContext();
             W->submit.cancelContext(contextOf(range));
         }   /* native_adreno_device_lost */
@@ -409,7 +410,7 @@ static void testReplay()
     CHECK(W->submit.armHold(NativeAdrenoRangeBit(HOG))==kIOReturnSuccess && W->submit.holdArmed()==NativeAdrenoRangeBit(HOG));
     const uint32_t hogAt=wptr();
     const uint32_t f2=submitJob(HOG,2);                               /* 2: the CP stops in it */
-    CHECK(W->submit.holdArmed()==0 && W->submit.heldFence()==f2 && W->submit.stats().holds==1);
+    CHECK(!W->submit.holdArmed() && W->submit.heldFence()==f2 && W->submit.stats().holds==1);
     checkFramed(hogAt,true,2,f2,f1,true);
     const uint32_t f3=submitJob(WS,3),f4=submitJob(BENCH),f5=submitJob(WS);   /* 3, 4, 5 behind it */
     CHECK(f1==1 && f2==2 && f3==3 && f4==4 && f5==5 && W->object.deviceReferences()==6);
@@ -428,8 +429,8 @@ static void testReplay()
     const NativeAdrenoSubmitPlan &p=gShell.plan;
     CHECK(p.mode==NativeAdrenoSubmitPlanReplay && p.done==f1 && p.issued==f5 && p.restart==f2 && p.culprit_range==HOG &&
           p.culprit_fence==f2 && p.fault_ranges==NativeAdrenoRangeBit(HOG) && p.failed==1);
-    CHECK(p.replay_jobs==3 && p.replay_ranges==(NativeAdrenoRangeBit(WS)|NativeAdrenoRangeBit(BENCH)) && p.replay_count[WS]==2 &&
-          p.replay_count[BENCH]==1 && p.first_replay==f3 && p.last_replay==f5);
+    CHECK(p.replay_jobs==3 && p.replay_ranges==(NativeAdrenoRangeBit(WS)|NativeAdrenoRangeBit(BENCH)) && p.replay_ranges.jobs(WS)==2 &&
+          p.replay_ranges.jobs(BENCH)==1 && p.first_replay==f3 && p.last_replay==f5);
     CHECK(gShell.faults(HOG)==1 && gShell.faults(WS)==wsBefore && gShell.faults(BENCH)==0);
     CHECK(gShell.records[0].hangs==1 && NativeAdrenoClientRecordIs(gShell.records[0],"PianoGpuHog"));
     /* Ring: the numbering did not move; each replayed job at its place with its own fence, a context entry for the first and at each
@@ -461,23 +462,31 @@ static void testReplay()
     CHECK(gShell.faults(WS)==wsBefore && gShell.status[WS].suspends()==1);
 }
 
-static bool containPageFault(const NativeAdrenoClientWindow *windows,const A830SmmuFault &sample)
+/* The places of the aperture each build runs with. */
+#ifdef ADRENO830_MACOS
+static const NativeAdrenoPlaceMap places(UINT64_C(1)<<48);
+#else
+static const NativeAdrenoPlaceMap places(UINT64_C(16)<<30);
+#endif
+static uint64_t windowOf(unsigned place) {return places.window(place).start;}
+constexpr uint64_t Outside=0x7c90000000;   /* in no place's window in either build */
+static bool containPageFault(const A830SmmuFault &sample)
 {
     uint32_t counts[NativeAdrenoFaultVerdicts]{};
-    const unsigned farSlot=NativeAdrenoFaultNote(windows,&W->submit,sample.far,sample.completed,sample.issued,
+    const unsigned farSlot=NativeAdrenoFaultNote(places,&W->submit,sample.far,sample.completed,sample.issued,
         sample.sampled && !sample.polled,counts);
-    if(farSlot<NativeAdrenoMaxClients) {
+    if(farSlot!=NativeAdrenoNoPlace) {
         gShell.status[farSlot].noteFault();
         return false;
     }
     if(!sample.sampled || sample.completed==sample.issued)return false;
-    struct Fault {const NativeAdrenoClientWindow *windows;const A830SmmuFault &sample;unsigned farSlot;};
-    Fault fault{windows,sample,farSlot};
+    struct Fault {const A830SmmuFault &sample;unsigned farSlot;};
+    Fault fault{sample,farSlot};
     return gRecovery.recoverPageFault(sample.far,sample.recoveries,&fault,[](void *context,const uint64_t (&ibs)[4],bool idleIbs) {
         const auto &fault=*static_cast<Fault *>(context);
-        unsigned owner=NativeAdrenoFaultIbSlot(fault.windows,fault.farSlot,ibs);
+        unsigned owner=NativeAdrenoFaultIbSlot(places,fault.farSlot,ibs);
         const uint32_t single=idleIbs?W->submit.singleInFlightContext(fault.sample.completed,fault.sample.issued,owner):0;
-        return owner<NativeAdrenoMaxClients && (!idleIbs || single==contextOf(owner)) &&
+        return owner!=NativeAdrenoNoPlace && (!idleIbs || single==contextOf(owner)) &&
             W->submit.cancelFaultedContext(contextOf(owner),fault.sample.completed,fault.sample.issued,gShell.status[owner]);
     });
 }
@@ -485,11 +494,8 @@ static bool containPageFault(const NativeAdrenoClientWindow *windows,const A830S
 static void testPageFaultIbOwner()
 {
     constexpr unsigned FaultSlot=12;
-    NativeAdrenoClientWindow windows[NativeAdrenoMaxClients]{};
-    windows[WS]={0x20000000,0x10000000};
-    windows[FaultSlot]={0xa00000000,0x100000000};
-    windows[BENCH]={0xb00000000,0x100000000};
-    constexpr uint64_t outside=0x8dd00000000;
+    constexpr uint64_t outside=Outside;
+    CHECK(places.at(outside)==NativeAdrenoNoPlace);
     const auto writeBrIbs=[](uint64_t ib1,uint64_t ib2) {
         gPipeRegs[A8XX_CP_IB1_BASE]=uint32_t(ib1);
         gPipeRegs[A8XX_CP_IB1_BASE_HI]=uint32_t(ib1>>32);
@@ -502,13 +508,13 @@ static void testPageFaultIbOwner()
         A830SmmuFault sample{};
         sample.far=far;sample.completed=completed;sample.issued=issued;sample.recoveries=recoveries;
         sample.sampled=sample.polled=1;
-        return containPageFault(windows,sample);
+        return containPageFault(sample);
     };
 
     boot(false);
     const uint32_t render=submitJob(WS),owner=submitJob(FaultSlot),peer=submitJob(BENCH);
-    writeBrIbs(0xa92c40000,0xa1091393c);
-    bvIbs={windows[WS].start,0,0,0}; // BV left an inactive IB base from an earlier job.
+    writeBrIbs(windowOf(FaultSlot)+0x2c40000,windowOf(FaultSlot)+0x91393c);
+    bvIbs={windowOf(WS),0,0,0}; // BV left an inactive IB base from an earlier job.
     CHECK(!pageFault(outside,0,render)); // The candidate had yet to submit at the sampled fence.
     gRecovery.report(A830FaultWatchdog,0);
     CHECK(pageFault(outside,0,peer));
@@ -518,7 +524,7 @@ static void testPageFaultIbOwner()
     CHECK(!gShell.faults(WS) && !gShell.faults(BENCH) && gShell.plan.failed==1 && gShell.plan.replay_jobs==2);
     CHECK(W->submit.wait(owner,&ringclock,0,&gShell.status[FaultSlot])==NativeAdrenoAbiFenceDiscarded);
     CHECK(W->submit.wait(render,&ringclock,0,&gShell.status[WS])==kIOReturnTimeout);
-    writeBrIbs(windows[WS].start,0);
+    writeBrIbs(windowOf(WS),0);
     CHECK(!pageFault(outside,0,peer)); // A queued record predating the reset cannot charge the replayed owner.
     complete(peer,wptr());
     CHECK(!W->submit.wait(render,&ringclock,0,&gShell.status[WS]));
@@ -528,8 +534,8 @@ static void testPageFaultIbOwner()
     boot();
     submitJob(FaultSlot);
     const uint32_t issued=submitJob(WS);
-    writeBrIbs(windows[FaultSlot].start,0);
-    bvIbs={0,windows[WS].start,0,1};
+    writeBrIbs(windowOf(FaultSlot),0);
+    bvIbs={0,windowOf(WS),0,1};
     CHECK(!pageFault(outside,0,issued) && !gRecovery.pending() && !W->submit.hasCancelledJobs());
     writeBrIbs(0,0);
     bvIbs={};
@@ -542,8 +548,8 @@ static void testPageFaultIbOwner()
     boot();
     const uint32_t renderDone=submitJob(WS);
     const uint32_t faultIssued=submitJob(FaultSlot);
-    writeBrIbs(windows[FaultSlot].start,0);
-    CHECK(!pageFault(windows[WS].start,0,faultIssued));
+    writeBrIbs(windowOf(FaultSlot),0);
+    CHECK(!pageFault(windowOf(WS),0,faultIssued));
     CHECK(gShell.faults(WS)==1 && !gShell.status[WS].contextLost() && !gShell.faults(FaultSlot));
     complete(renderDone,0);
     CHECK(!pageFault(outside,0,faultIssued)); // A completed fence advanced since discovery.
@@ -552,10 +558,7 @@ static void testPageFaultIbOwner()
 
 static void testPageFaultIdleIbs()
 {
-    NativeAdrenoClientWindow windows[NativeAdrenoMaxClients]{};
-    constexpr uint64_t wsBase=0x7d08000000;
-    windows[WS]={wsBase,0x10000000};
-    windows[BENCH]={wsBase+0x10000000,0x10000000};
+    const uint64_t wsBase=windowOf(WS)+0x8000000;
     for(bool twoClients:{false,true}) {
         boot();
         const uint32_t done=submitJob(BENCH);
@@ -563,7 +566,7 @@ static void testPageFaultIdleIbs()
         const uint32_t frame=submitJob(WS);
         const uint32_t issued=twoClients?submitJob(BENCH):frame;
         A830SmmuFault sample{};
-        sample.far=0x100012340000ull;sample.fsr=0x402;sample.fsynr0=0xa0000;sample.fsynr1=3;
+        sample.far=Outside+0x2340000;sample.fsr=0x402;sample.fsynr0=0xa0000;sample.fsynr1=3;
         sample.sampled=sample.polled=1;sample.completed=done;sample.issued=issued;
         gpuFaultStatus=sample.fsr;
         gHw.at(A830PowerWinGpu,G(A8XX_UCHE_CLIENT_PF))=0x81;   // BR_SP
@@ -574,12 +577,12 @@ static void testPageFaultIdleIbs()
         gPipeRegs[A8XX_CP_IB2_BASE]=uint32_t(wsBase+0xeb000);
         gPipeRegs[A8XX_CP_IB2_BASE_HI]=uint32_t(wsBase>>32);
         gPipeRegs[A8XX_CP_IB2_REM_SIZE]=0;
-        bvIbs={windows[BENCH].start+0xebff8,0,0,0};
+        bvIbs={windowOf(BENCH)+0xebff8,0,0,0};
         const uint64_t begin=gEnv.now;
         CHECK(!gRecovery.watchdogTick(begin));
 
         if(twoClients) {
-            CHECK(!containPageFault(windows,sample) && gStatus.recovering.empty() && !gRecovery.pending());
+            CHECK(!containPageFault(sample) && gStatus.recovering.empty() && !gRecovery.pending());
             CHECK(!gShell.faults(WS) && !gShell.faults(BENCH) && !W->submit.hasCancelledJobs());
             CHECK(gRecovery.recoverEvents()==0 && gRecovery.pageFaultChargedSingle()==0);
             for(uint64_t ms=500;ms<2000;ms+=500)
@@ -592,9 +595,9 @@ static void testPageFaultIdleIbs()
 
         // A live IB with no usable base still rules out the idle-IB fallback.
         bvIbs.ib2Rem=1;
-        CHECK(!containPageFault(windows,sample) && !W->submit.hasCancelledJobs());
+        CHECK(!containPageFault(sample) && !W->submit.hasCancelledJobs());
         bvIbs.ib2Rem=0;
-        CHECK(containPageFault(windows,sample));
+        CHECK(containPageFault(sample));
         CHECK(gEnv.now-begin<100000000ull && !gStatus.recovering.empty() && !gRecovery.pending());
         CHECK(gRecovery.stats().lastCause==A830FaultPageFault && gRecovery.snapshot().detail==sample.far);
         CHECK(!gRecovery.lost() && gRecovery.stats().watchdogHangs==0);
@@ -636,7 +639,7 @@ static void testSharedRangeContextLoss()
     };
     uint32_t innocent=0,tail=0;
     CHECK(!put(KernelContext,kernel,&innocent) && !put(contextOf(WS),renderer,&tail));
-    unsigned range=NativeAdrenoMaxClients;
+    unsigned range=NativeAdrenoNoPlace;
     CHECK(W->submit.singleInFlightContext(0,first,range)==contextOf(WS) && range==WS);
     CHECK(!W->submit.singleInFlightContext(0,tail,range));
     CHECK(!gRecovery.recover(A830FaultWatchdog,0));
@@ -997,7 +1000,7 @@ static void testClientExitRecovery()
     CHECK(faults && renderer.contextLost() &&
           W->submit.wait(lostFrame,&ringclock,0,&renderer)==NativeAdrenoReturnNotResponding);
     CHECK(submitJob(WS,1,NativeAdrenoReturnNotResponding)==0);
-    gShell.orphans|=NativeAdrenoRangeBit(BENCH);
+    gShell.orphans=gShell.orphans|NativeAdrenoRangeBit(BENCH);
     CHECK(W->submit.cancelContext(contextOf(BENCH)) && gRecovery.recoverClientExit()==kIOReturnSuccess);
     CHECK(!gRecovery.lost() && !renderer.contextLost() && renderer.faults()==faults);
     CHECK(!W->submit.outstanding() && W->object.deviceReferences()==1 && gRecovery.stats().revives==1);
@@ -1068,8 +1071,8 @@ static void testRingReplay()
     static NativeAdrenoSubmit s2;
     CHECK(r2.attach(&ringio,&ringcache,ring2,sizeof ring2,0x200000,fence2,sizeof fence2,0x208000)==kIOReturnSuccess);
     CHECK(s2.attach(&W->vm,&r2)==kIOReturnSuccess);
-    CHECK(s2.armHold(NativeAdrenoRangeBit(HOG))==kIOReturnUnsupported && s2.armHold(0)==kIOReturnSuccess && !s2.holdArmed());
-    CHECK(W->submit.armHold(NativeAdrenoRangeBit(HOG))==kIOReturnSuccess && W->submit.armHold(0)==kIOReturnSuccess &&
+    CHECK(s2.armHold(NativeAdrenoRangeBit(HOG))==kIOReturnUnsupported && s2.armHold({})==kIOReturnSuccess && !s2.holdArmed());
+    CHECK(W->submit.armHold(NativeAdrenoRangeBit(HOG))==kIOReturnSuccess && W->submit.armHold({})==kIOReturnSuccess &&
           !W->submit.holdArmed());
 }
 
@@ -1238,7 +1241,7 @@ static void testTerminateThenRecover()
         CHECK(!gRecovery.pending() && !gRecovery.recoverEvents() && !gShell.lost);
         complete(frame,wptr());
         CHECK(!W->submit.wait(frame,&ringclock,0,&gShell.status[WS]));
-        unsigned range=NativeAdrenoMaxClients;
+        unsigned range=NativeAdrenoNoPlace;
         CHECK(W->submit.singleInFlightContext(fault.completed,fault.issued,range)==contextOf(WS) && range==WS);
         CHECK(!gShell.faults(WS) && !gRecovery.watchdogTick(gEnv.now=begin+2000000000ull));
         host.runPoll(smmu,true);
@@ -1333,7 +1336,7 @@ static void testWatchdogRollover()
         const uint32_t browser=submitJob(BENCH);
         CHECK(culprit==(done==UINT32_MAX?1:UINT32_MAX));
         CHECK(renderer==(done==UINT32_MAX?2:1) && browser==renderer+1);
-        NativeAdrenoRangeMask ranges=0;
+        NativeAdrenoRanges ranges;
         CHECK(W->submit.rangesInFlight(done,browser,&ranges)==kIOReturnSuccess &&
             ranges==(NativeAdrenoRangeBit(HOG)|NativeAdrenoRangeBit(WS)|NativeAdrenoRangeBit(BENCH)));
         const uint64_t begin=gEnv.now;
