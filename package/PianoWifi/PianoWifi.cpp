@@ -1858,7 +1858,7 @@ bool iovaWindow()
          "tcr2 %08x fsr %08x",
          gIovaPlan.bank, smmuRead(cb + iova::kCbSctlr), iova::kSctlrWindow, smmuRead(iova::cba2rOffset(gIovaPlan.bank)),
          smmuRead(iova::cbarOffset(gIovaPlan.bank)), iova::kCbarStage1, smmuRead(cb + iova::kCbTtbr0Hi),
-         smmuRead(cb + iova::kCbTtbr0Lo), iova::ttbr0Hi(tablePa, gIovaPlan.bank), uint32_t(tablePa), smmuRead(cb + iova::kCbTcr), iova::kTcrWindow,
+         smmuRead(cb + iova::kCbTtbr0Lo), pianosmmu::ttbrHigh(tablePa, gIovaPlan.bank), uint32_t(tablePa), smmuRead(cb + iova::kCbTcr), iova::kTcrWindow,
          smmuRead(cb + iova::kCbTcr2), smmuRead(cb + iova::kCbFsr));
     // apply() may have published the route before a readback or synchronization failed.
     // The power-down path still has to fence it.

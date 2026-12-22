@@ -2084,7 +2084,7 @@ static void testWindow()
   CHECK(iova::translate(w, kIovaWindowBase + w.bytes) == 0);                   // just above it
   CHECK(iova::translate(w, 0x40000000) == 0);                                  // another gigabyte: nothing is mapped
   CHECK(iova::busOf(w, w.bytes) == 0);
-  CHECK(iova::pageDesc(0x880001000ull) == (0x880001000ull | iova::kLeafRw | iova::kDescPage));
+  CHECK(iova::pageDesc(0x880001000ull) == 0x60000880001c43ull);   // never executable, not-global, accessed, read-write
   // A broken descriptor on the walk is not translated: the walk checks L1, L2 and the leaf.
   {
     std::vector<uint64_t> broken = table;

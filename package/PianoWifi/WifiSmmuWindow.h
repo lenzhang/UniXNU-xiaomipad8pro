@@ -23,6 +23,7 @@
 // every window address, the apply order and its read-backs).
 #pragma once
 #include <stdint.h>
+#include "../include/PianoSmmuLeaf.h"
 #include "../include/PianoRam.h"   // the PA domain: the probed top as a PaGate (IMPL-WP3)
 #include "WifiHw.h"
 
@@ -75,7 +76,6 @@ constexpr uint32_t kSctlrM = 1u << 0;
 constexpr uint32_t kSctlrAsidpne = 1u << 12;
 constexpr uint32_t kSctlrWindow = 1u << 0 | 1u << 1 | 1u << 2 | 1u << 5 | kSctlrAsidpne;
 constexpr uint32_t kSctlrRequired = kSctlrWindow & ~kSctlrAsidpne;
-constexpr uint32_t ttbr0Hi(uint64_t tablePa, unsigned bank) { return uint32_t(tablePa >> 32) | (bank & 0xffu) << 16; }   // ASID 55:48
 constexpr uint32_t kCbarStage1 = 1u << 16 | 0xfu << 12 | 3u << 8;   // stage 1 with stage 2 bypass; MemAttr, BPSHCFG
 constexpr uint32_t kFsrFaults = 0xc00001feu;
 // TCR (VA64): T0SZ 5:0, IRGN0 9:8, ORGN0 11:10, SH0 13:12, TG0 15:14 (0 = 4 KiB), EPD1 23. Non-cacheable non-shareable walks.
@@ -89,11 +89,10 @@ constexpr unsigned kPaBits[6] = {32, 36, 40, 42, 44, 48};
 // ---- the descriptors ----
 constexpr uint64_t kOutMask = 0x0000fffffffff000ull;
 constexpr uint64_t kDescTable = 3, kDescPage = 3;
-constexpr uint64_t kAf = 1ull << 10, kXn = 1ull << 54, kPxn = 1ull << 53;
-// Stage 1, attribute index 0, read-write at any privilege level, accessed, never executable.
-constexpr uint64_t kLeafRw = kAf | 1ull << 6 | kXn | kPxn;
-constexpr uint64_t pageDesc(uint64_t pa) { return (pa & kOutMask) | kLeafRw | kDescPage; }
-constexpr uint64_t readOnlyPageDesc(uint64_t pa) { return pageDesc(pa) | 1ull << 7; }
+// Stage 1, attribute index 0, read-write at any privilege level, never executable. Not-global (PianoSmmuLeaf.h): the camera's and
+// Wi-Fi's windows start at the same input address. The read-only form (AP[2:1] = 3) maps the TX packet pages the device only reads.
+constexpr uint64_t pageDesc(uint64_t pa) { return pianosmmu::stage1Page(pa, pianosmmu::kLeafReadWrite | pianosmmu::kLeafNoExecute); }
+constexpr uint64_t readOnlyPageDesc(uint64_t pa) { return pianosmmu::stage1Page(pa, pianosmmu::kLeafReadOnly | pianosmmu::kLeafNoExecute); }
 constexpr uint64_t tableDesc(uint64_t pa) { return (pa & kOutMask) | kDescTable; }
 
 // ---- the table (the camera's form, PianoCamera/CameraSmmuWindow.h): one level-1 page (4 entries of 1 GiB for a 32-bit input
@@ -304,7 +303,7 @@ inline const char *apply(const Plan &p, uint16_t stream, uint64_t tablePa, Read 
   wr(cb + kCbTcr2, tcr2Window(p.pasize));
   wr(cb + kCbTcr, kTcrWindow);
   wr(cb + kCbTtbr0Lo, uint32_t(tablePa));
-  wr(cb + kCbTtbr0Hi, ttbr0Hi(tablePa, p.bank));
+  wr(cb + kCbTtbr0Hi, pianosmmu::ttbrHigh(tablePa, p.bank));
   wr(cb + kCbTtbr1Lo, 0);
   wr(cb + kCbTtbr1Lo + 4, 0);
   wr(cb + kCbContextIdr, 0);
@@ -319,7 +318,7 @@ inline const char *apply(const Plan &p, uint16_t stream, uint64_t tablePa, Read 
   wr(cb + kCbSctlr, kSctlrWindow);
   if ((rd(cb + kCbSctlr) & kSctlrRequired) != kSctlrRequired || rd(cba2rOffset(p.bank)) != 1 ||
       rd(cbarOffset(p.bank)) != kCbarStage1 || rd(cb + kCbTtbr0Lo) != uint32_t(tablePa) ||
-      rd(cb + kCbTtbr0Hi) != ttbr0Hi(tablePa, p.bank) || rd(cb + kCbTcr) != kTcrWindow)
+      rd(cb + kCbTtbr0Hi) != pianosmmu::ttbrHigh(tablePa, p.bank) || rd(cb + kCbTcr) != kTcrWindow)
     return "context bank readback";
   wr(s2crOffset(p.slot), p.bank);            // translate through the bank
   if ((rd(s2crOffset(p.slot)) & 0x300ffu) != p.bank) return "stream context readback";
