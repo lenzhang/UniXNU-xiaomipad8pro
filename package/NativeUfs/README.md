@@ -109,7 +109,7 @@ ShengUfs b11de87 (`UPSTREAM`) with the piano/SM8750 deltas, built as a k27 nativ
   [docs/drivers/ufs.md](../../docs/drivers/ufs.md) §18.
 - Read path controls include `native-ufs-perf=1` (per-second timing with `native-ufs-iolog`),
   `native-ufs-async=N` (read workers), `native-ufs-bounce=KiB` (up to 4 MiB per command), `native-ufs-maxio=KiB`
-  (read limit, 4096 by default), `native-ufs-nap=US`, `native-ufs-direct=1` (DMA into the client's pages), and
+  (read limit, 4096 by default), `native-ufs-nap=US`, `native-ufs-direct-read=1` (segmented DMA into the client's pages), and
   `native-ufs-fast=1`.
 - Device state (every boot: `ufs-state:`, `ufs-clocks:`, `perf link:` lines) and `native-ufs-wb=1` (WriteBooster on as Linux
   `ufshcd_configure_wb`): [docs/drivers/ufs.md](../../docs/drivers/ufs.md) §14.

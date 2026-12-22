@@ -478,8 +478,7 @@ readable from the code: `native-ufs-perf=1` measures it.
 | `native-ufs-bounce=KiB` | 128-1024: the windows' bounces that big, physically contiguous and DMA-reachable (else 128 KiB from `IOMalloc` as before), so one zero-copy command fills one: up to 1 MiB per READ(10) instead of 128 KiB. |
 | `native-ufs-maxio=KiB` | 64-16384: `IOMaximumByteCountRead` and `IOMaximumBlockCountRead` on each window (what IOBlockStorageDriver and the BSD client's `DKIOCGETMAXBYTECOUNTREAD` give the file systems). The write keys stay absent. |
 | `native-ufs-nap=US` | 1-1000, with async: a read worker whose command has run longer than `native-ufs-nap-spin=US` (default 30) sleeps US microseconds between doorbell polls (a timed wait without leeway) instead of spinning. Every other caller spins as before. |
-| `native-ufs-direct=1` | Reads of whole device blocks into whole, page-aligned, reachable pages are DMA'd straight into the client's pages (`hostPrdsFromSegments`, `hostReadPrd`; one command per MiB, at most 64 entries), the pages cleaned and invalidated by physical address before and after (`dcache_incoherent_io_flush64`, `remaining` 0: never a set/way flush). No bounce, no copy. The whole request is checked before the first command; anything else goes through a bounce. Development (unverified) builds only. |
-| `native-ufs-direct-read=1` | Development (unverified) builds only, default 0. Uses the same DMA and cache synchronization as `native-ufs-direct`. Walks the prepared descriptor once per command and takes precedence over the older switch. Mapping or pre-doorbell refusals send the unread suffix through the bounce. A failed issued command reports the completed prefix and its error. If DMA may still be live, the request stays held and its pages stay wired. |
+| `native-ufs-direct-read=1` | Enabled by default in development (unverified) builds. Maps the prepared client descriptor once per command and synchronizes the pages by physical address. Mapping or pre-doorbell refusals send the unread suffix through the bounce. A failed issued command reports the completed prefix and its error. If DMA may still be live, the request stays held and its pages stay wired. Set to 0 to stage the whole read. |
 | `native-ufs-fast=1` | async 8, bounce 1024, maxio 1024, nap 25 (explicit arguments win; not direct). |
 
 Host tests: `tests/RootWindowRead.cpp` (bounces of 4 KiB to 1 MiB hand up the same bytes and verified blocks as 128 KiB, one device
@@ -499,7 +498,7 @@ iolog 36 instead of 39, `Early boot complete` T 38.7 instead of 41.8 s), nothing
 every `IODelay(2)` of the old completion poll is a timed sleep (`osfmk/kern/clock.c:1593-1610`): the 2026-11-12 profile counted
 211,821 such waits from launchd's reads in 30 s.
 
-**Review fixes, 2026-11-14 (`native-ufs-direct`, `review-ufs-xhci` N1-N3).** N1: a direct read whose piece fails now ends with that
+**Review fixes, 2026-11-14 (direct reads, `review-ufs-xhci` N1-N3).** N1: a direct read whose piece fails now ends with that
 error and the bytes of the pieces before it (`ufsReadWindow`'s shape); before, a quarantine by another command could end it with
 `kIOReturnSuccess` and a short count. N2: when the piece's own command quarantined the transport (it failed and the host was not
 quarantined before it: a timeout or a fatal status, the controller may still write the pages), the buffer stays prepared, an extra

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// UniXNU-piano (2026-11-14): native-ufs-direct's command path against the model (UfsModel.h): the PRDT built from a client buffer's
+// UniXNU-piano (2026-11-14): direct window reads against the model (UfsModel.h): the PRDT built from a client buffer's
 // physical segments (hostPrdsFromSegments: what qualifies, merging, the 256 KiB entry limit, the 1024-entry table, the stream's reach)
 // and the READ(10) that DMAs into them (hostReadPrd: the table in the command descriptor, no cache maintenance of the data by the
 // command path, busy retries, bad arguments refused before anything reaches the controller).

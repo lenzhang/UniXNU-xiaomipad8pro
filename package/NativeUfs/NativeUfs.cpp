@@ -597,9 +597,9 @@ static bool hostIrqIssue (uint32_t bit)
 //   native-ufs-maxio=KiB     window read byte/block limits (64..16384 KiB, default 4096; 0 omits the read byte/block limits).
 //   native-ufs-nap=US        a read worker whose command has run longer than native-ufs-nap-spin=US (default 30) sleeps US
 //                            microseconds between polls (1..1000) instead of spinning. Only the workers; every other caller spins.
-//   native-ufs-direct=1      a window read whose start and length are whole device blocks and whose buffer is whole, reachable pages is
-//                            read by DMA straight into those pages (one command per 4 MiB, the pages cleaned before and invalidated
-//                            after by physical address), no bounce and no copy; any other read goes through a bounce as before.
+//   native-ufs-direct-read=1 DMA into reachable client pages for whole device blocks, with a bounce for any unread suffix whose
+//                            mapping or command is refused before the doorbell. Each command maps up to 4 MiB and synchronizes
+//                            the pages by physical address before and after DMA. =0 stages the whole read.
 //                            Development (unverified) builds only: a verified window must check a snapshot the client cannot touch.
 //   native-ufs-fast=1        async 8, bounce 1024, nap 25 (each explicit switch above wins; not direct).
 static bool gPerf = false;
@@ -836,7 +836,7 @@ static uint64_t hostDmaAddress (const void *va)
   const uint64_t address = ml_vtophys (reinterpret_cast<vm_offset_t> (va));
   return address && address < gDmaLimit && gDmaLimit - address >= 4096 ? address : 0;
 }
-// native-ufs-direct: clean and invalidate physical pages to the point of coherency (the kernel's own routine for incoherent I/O, by the
+// Direct window reads: clean and invalidate physical pages to the point of coherency (the kernel's own routine for incoherent I/O, by the
 // physical aperture or a CPU window per page). `remaining` 0 always: a larger one would let it flush the whole cache by set/way.
 extern "C" void dcache_incoherent_io_flush64 (addr64_t pa, unsigned int count, unsigned int remaining, unsigned int *res);
 static void hostFlushPhys (const UfsPrd *prd, unsigned prds)
@@ -3797,7 +3797,7 @@ bool NativeUfs::start (IOService *provider)
   // preset: async 8, bounce 1024 KiB, nap 25), an explicit =0 keeps the plain read path; every explicit switch
   // above still wins; see "Read path switches" above.
   {
-    uint32_t fast = 1, perf = 0, workers = 0, bounceKiB = 0, maxioKiB = kXferMax / 1024, nap = 0, napSpin = 30, direct = 0, directRead = 1;
+    uint32_t fast = 1, perf = 0, workers = 0, bounceKiB = 0, maxioKiB = kXferMax / 1024, nap = 0, napSpin = 30, directRead = 1;
     PE_parse_boot_argn ("native-ufs-fast", &fast, sizeof (fast));
     fast = fast == 1;
     if (fast) { workers = 8; bounceKiB = 1024; nap = 25; }
@@ -3807,11 +3807,9 @@ bool NativeUfs::start (IOService *provider)
     PE_parse_boot_argn ("native-ufs-maxio", &maxioKiB, sizeof (maxioKiB));
     PE_parse_boot_argn ("native-ufs-nap", &nap, sizeof (nap));
     PE_parse_boot_argn ("native-ufs-nap-spin", &napSpin, sizeof (napSpin));
-    PE_parse_boot_argn ("native-ufs-direct", &direct, sizeof (direct));
     PE_parse_boot_argn ("native-ufs-direct-read", &directRead, sizeof (directRead));
 #if !(defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK)
-    if (directRead == 1) gDirectReadMode = UfsDirectReadMode::Fallback;
-    else gDirectReadMode = direct == 1 ? UfsDirectReadMode::Legacy : UfsDirectReadMode::Off;
+    gDirectReadMode = directRead == 1 ? UfsDirectReadMode::Fallback : UfsDirectReadMode::Off;
 #endif
     gPerf = perf == 1;
     if (gPerf && !(gPerfLock = IOSimpleLockAlloc ())) gPerf = false;

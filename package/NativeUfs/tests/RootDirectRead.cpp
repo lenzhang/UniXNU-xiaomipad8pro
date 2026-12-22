@@ -104,7 +104,7 @@ void expectBytes (const Window &window, UfsWindowResult result, uint64_t offset,
 void testWindow ()
 {
   constexpr uint64_t length = 2 * kXferMax + 4096, sectors = length / 512, block = 8;
-  constexpr UfsDirectReadMode on = UfsDirectReadMode::Fallback, off = UfsDirectReadMode::Off, legacy = UfsDirectReadMode::Legacy;
+  constexpr UfsDirectReadMode on = UfsDirectReadMode::Fallback, off = UfsDirectReadMode::Off;
   Window baseline (length + 4096);
   expectBytes (baseline, baseline.run (off, block, sectors), 4096, length);
   assert (!baseline.prepares && !baseline.maps && !baseline.commands && baseline.copied == length && baseline.bounces == 3);
@@ -121,11 +121,6 @@ void testWindow ()
   expectBytes (hole, hole.run (on, block, sectors), 4096, length);
   assert (hole.prepares == 1 && hole.completes == 1 && hole.commands == 1 && hole.bounces == 2);
   assert (hole.direct == kXferMax && hole.copied == length - kXferMax && hole.verified == (length - kXferMax) / 4096);
-  // The older switch still preflights the entire mapping.
-  Window old (length + 4096);
-  old.holeAt = kXferMax;
-  expectBytes (old, old.run (legacy, block, sectors), 4096, length);
-  assert (old.prepares == 1 && old.completes == 1 && !old.commands && old.copied == length);
 
   Window refused (length + 4096);
   refused.failCommand = 2;

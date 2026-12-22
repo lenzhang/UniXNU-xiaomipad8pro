@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 
-enum class UfsDirectReadMode { Off, Legacy, Fallback };
+enum class UfsDirectReadMode { Off, Fallback };
 
 // The descriptor stays prepared across commands. A refusal returns false with the completed prefix for the bounce reader.
 // A command that may still own pages returns true with held set. The caller must keep the descriptor and withhold completion.
@@ -18,23 +18,12 @@ static bool ufsReadDirect (Ops &ops, Segments &segments, UfsDirectReadMode mode,
   if (((start | length) & 4095) || !dmaLimit || !ops.prepare ()) return false;
 
   const auto pieceBytes = [length] (uint64_t at) { return length - at < kXferMax ? length - at : kXferMax; };
-  const bool legacy = mode == UfsDirectReadMode::Legacy;
-  if (legacy) {
-    // native-ufs-direct checks the whole request before issuing the first command.
-    for (uint64_t at = 0; at < length; at += kXferMax) {
-      if (!hostPrdsFromSegments (segments, at, pieceBytes (at), prd, dmaLimit, capacity)) {
-        ops.complete ();
-        return false;
-      }
-    }
-  }
-
   bool fallback = false;
   while (result.done < length) {
     const uint64_t piece = pieceBytes (result.done);
     const unsigned prds = hostPrdsFromSegments (segments, result.done, piece, prd, dmaLimit, capacity);
     if (!prds) {
-      fallback = !legacy;
+      fallback = true;
       result.status = kIOReturnIOError;
       break;
     }
@@ -45,9 +34,9 @@ static bool ufsReadDirect (Ops &ops, Segments &segments, UfsDirectReadMode mode,
       held = true;
       return true;
     }
-    if (issued || legacy) ops.flush (prd, prds);
+    if (issued) ops.flush (prd, prds);
     if (result.status != kIOReturnSuccess) {
-      fallback = !legacy && !issued;
+      fallback = !issued;
       break;
     }
     result.done += piece;

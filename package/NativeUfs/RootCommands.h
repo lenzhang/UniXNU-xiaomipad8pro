@@ -11,7 +11,7 @@ enum : unsigned {
   kUfsPerfSlotCopy,    // memcpy out of the slot's data area (a read that did not qualify for zero copy)
   kUfsPerfCommand,     // one hostRead4k command through the slot's data area, retries included
   kUfsPerfCommandZc,   // one hostRead4k command straight into the caller's buffer (zero copy)
-  kUfsPerfCommandDirect,   // one hostReadPrd command into a window client's physical pages (native-ufs-direct)
+  kUfsPerfCommandDirect,   // one hostReadPrd command into a window client's physical pages
   kUfsPerfCommandKinds
 };
 // One command slot (RootTransportLayout.h): its request list entry, command descriptor and data area.
@@ -216,7 +216,7 @@ static void hostRing (const UfsSlot &slot, bool announced, uint32_t timeoutUs, u
   }
 }
 
-// UniXNU-piano: dataSynced (native-ufs-direct's reads, hostReadPrd only): the PRDT names physical pages the caller cleans before and
+// UniXNU-piano: dataSynced (direct window reads, hostReadPrd only): the PRDT names physical pages the caller cleans before and
 // invalidates after the command itself (they have no single kernel address), so the data's cache maintenance here is skipped.
 static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dataBytes, uint32_t timeoutUs, uint64_t *deadline,
                            uint32_t *ocs, const UfsPrd *prd = nullptr, unsigned prds = 0, const void *buffer = nullptr,
@@ -926,7 +926,7 @@ static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *ds
   return hostTransfer4k (lun, lba, blocks, dst, nullptr, false, live, preferRead);
 }
 
-// UniXNU-piano, native-ufs-direct=1: a window read DMAs straight into the client's pages. hostPrdsFromSegments builds the PRDT of
+// UniXNU-piano: direct window reads DMA straight into the client's pages. hostPrdsFromSegments builds the PRDT of
 // `bytes` at `offset` of a client buffer from its physical segments (segments(at, &length): the address of byte `at` and how many bytes
 // follow contiguously; 0: none). It qualifies only when every segment starts on a page and every piece is whole pages (so the caller's
 // cache maintenance never shares a line with other data), every address is below `limit` (the stream's reach) and the table fits
