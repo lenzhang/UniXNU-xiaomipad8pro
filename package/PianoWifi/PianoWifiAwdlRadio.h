@@ -273,8 +273,9 @@ __attribute__((noinline)) void awdlPollMo(AwdlPass &pass, bool active, const pw_
                  ++reinjectedNow;
                  level8Deliver(kind, frame, length, ms);
                });
+  const bool hadLoans = gRxPool.retiredCount != 0;
   rxFlushLoans();
-  if (reinjectedNow && gNetRxBatchTurn) level8FinishRxBatch(true);
+  if (reinjectedNow || hadLoans) level8FinishRxBatch();
 }
 
 void awdlAcknowledge(AwdlControl &c)

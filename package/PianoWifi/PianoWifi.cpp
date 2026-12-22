@@ -4684,15 +4684,15 @@ int sysctlRxba(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 }
 struct sysctl_oid gOidRxba;
 
-uint32_t gNetRxBatchWanted;
-struct sysctl_oid gOidNetRxBatch;
-int sysctlNetRxBatch(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+uint32_t gNetQualityWanted;
+struct sysctl_oid gOidNetQuality;
+int sysctlNetQuality(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
 {
-  int value = int(__atomic_load_n(&gNetRxBatchWanted, __ATOMIC_ACQUIRE));
+  int value = int(__atomic_load_n(&gNetQualityWanted, __ATOMIC_ACQUIRE));
   const int err = sysctl_handle_int(oid, &value, 0, req);
   if (err || !req->newptr) return err;
   if (value != 0 && value != 1) return EINVAL;
-  __atomic_store_n(&gNetRxBatchWanted, uint32_t(value), __ATOMIC_RELEASE);
+  __atomic_store_n(&gNetQualityWanted, uint32_t(value), __ATOMIC_RELEASE);
   return 0;
 }
 
@@ -4929,18 +4929,18 @@ extern "C" int piano_wifi_user_control(uint32_t operation)
 SYSCTL_DECL(_machdep);
 
 namespace {
-void registerNetRxBatchSysctl()
+void registerNetQualitySysctl()
 {
-  __atomic_store_n(&gNetRxBatchWanted, uint32_t(bootArg("wifi-link-quality", 1) == 1), __ATOMIC_RELEASE);
-  gOidNetRxBatch.oid_parent = &sysctl__machdep_children;
-  gOidNetRxBatch.oid_number = OID_AUTO;
-  gOidNetRxBatch.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
-  gOidNetRxBatch.oid_name = "piano_wifi_link_quality";
-  gOidNetRxBatch.oid_handler = sysctlNetRxBatch;
-  gOidNetRxBatch.oid_fmt = "I";
-  gOidNetRxBatch.oid_descr = "Publish Wi-Fi link quality and batch Ethernet input (0 or 1)";
-  gOidNetRxBatch.oid_version = SYSCTL_OID_VERSION;
-  sysctl_register_oid(&gOidNetRxBatch);
+  __atomic_store_n(&gNetQualityWanted, uint32_t(bootArg("wifi-link-quality", 1) == 1), __ATOMIC_RELEASE);
+  gOidNetQuality.oid_parent = &sysctl__machdep_children;
+  gOidNetQuality.oid_number = OID_AUTO;
+  gOidNetQuality.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gOidNetQuality.oid_name = "piano_wifi_link_quality";
+  gOidNetQuality.oid_handler = sysctlNetQuality;
+  gOidNetQuality.oid_fmt = "I";
+  gOidNetQuality.oid_descr = "Publish Wi-Fi link quality (0 or 1)";
+  gOidNetQuality.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&gOidNetQuality);
 }
 
 void registerPhySysctls()
@@ -5999,10 +5999,7 @@ void wifiDarkChanged(void *)
 void wifiDarkStart() { gWifiDarkIdle.start(pianodark::kSlotWifi, wifiDarkChanged, nullptr); }
 IOLock *gPortLock;       // the 802.1X port: its client's unit, its requests, the keys
 piano_wifi_net_client gNetClient;
-piano_wifi_net_rx_batch gNetRxBatch;   // protected by gNetCallLock
-piano_wifi_net_packet_input gNetPacketInput;
 uint64_t gNetAttachment;
-bool gNetRxBatchTurn;                  // pinned for one dpPoll on the radio thread
 bool gNetAttached, gNetToldUp, gNetToldAny;
 uint32_t gNetSendDown, gNetSendFull, gNetSendSize, gNetSendOk;   // piano_wifi_net_send's answers (atomics)
 uint64_t gNetTxTicket;   // allocated under gNetLock, across transport lifetimes
@@ -6744,10 +6741,7 @@ void netTellLink(bool up)
   if (attached && client.link) client.link(client.ctx, up ? 1 : 0, mac);
   // The link quality goes with the link itself: the signal's tier as the port opens, off as the association ends (not first at
   // the end of a receive poll). While associated it follows the signal there (level8FinishRxBatch).
-  if (attached && gNetRxBatch.finish) {
-    const bool enabled = __atomic_load_n(&gNetRxBatchWanted, __ATOMIC_ACQUIRE) != 0;
-    if (enabled || gNetRxBatchTurn) gNetRxBatch.finish(client.ctx, enabled, up ? linkRssi() : 0);
-  }
+  if (attached) client.finish(client.ctx, __atomic_load_n(&gNetQualityWanted, __ATOMIC_ACQUIRE), up ? linkRssi() : 0);
   gNetToldUp = up;
   gNetToldAny = true;
   IOLockUnlock(gNetCallLock);
@@ -6767,11 +6761,10 @@ void netTellSent()
 
 }  // namespace
 
-extern "C" int piano_wifi_net_attach_packets(const struct piano_wifi_net_client *client,
-                                              const struct piano_wifi_net_rx_batch *rx, piano_wifi_net_packet_input input)
+extern "C" int piano_wifi_net_attach_packets(const struct piano_wifi_net_client *client)
 {
-  if (!client || client->version != PIANO_WIFI_NET_VERSION || !client->input || !client->link) return EINVAL;
-  if (rx && (!rx->input || !rx->finish)) return EINVAL;
+  if (!client || client->version != PIANO_WIFI_NET_VERSION || !client->packet_input || !client->finish || !client->link)
+    return EINVAL;
   IOLock *net = __atomic_load_n(&gNetLock, __ATOMIC_ACQUIRE);
   if (!net) return ENODEV;
   IOLockLock(gNetCallLock);
@@ -6787,8 +6780,6 @@ extern "C" int piano_wifi_net_attach_packets(const struct piano_wifi_net_client 
     return EBUSY;
   }
   gNetClient = *client;
-  gNetRxBatch = rx ? *rx : piano_wifi_net_rx_batch{};
-  gNetPacketInput = input;
   ++gNetAttachment;
   gNetAttached = true;
   const bool up = gNetLink.txData;
@@ -6800,17 +6791,6 @@ extern "C" int piano_wifi_net_attach_packets(const struct piano_wifi_net_client 
   return 0;
 }
 
-extern "C" int piano_wifi_net_attach_rx_batch(const struct piano_wifi_net_client *client,
-                                               const struct piano_wifi_net_rx_batch *rx)
-{
-  return piano_wifi_net_attach_packets(client, rx, nullptr);
-}
-
-extern "C" int piano_wifi_net_attach(const struct piano_wifi_net_client *client)
-{
-  return piano_wifi_net_attach_rx_batch(client, nullptr);
-}
-
 extern "C" void piano_wifi_net_detach(void *ctx)
 {
   IOLock *net = __atomic_load_n(&gNetLock, __ATOMIC_ACQUIRE);
@@ -6820,8 +6800,6 @@ extern "C" void piano_wifi_net_detach(void *ctx)
   if (gNetAttached && gNetClient.ctx == ctx) {
     gNetAttached = false;
     gNetClient = piano_wifi_net_client{};
-    gNetRxBatch = piano_wifi_net_rx_batch{};
-    gNetPacketInput = nullptr;
     if (gTransport) {
       IOLockLock(gTxLock);
       netQueueRelease(gTransport->txQueue, gTransport->txQueue.reservation);
@@ -7394,9 +7372,9 @@ __attribute__((noinline)) void rxFlushLoans()
   IOLockLock(gNetCallLock);
   gRxPool.drainRetired([&](const RxPacketLoan &loan) {
     mbuf_t packet = static_cast<mbuf_t>(loan.packet);
-    if (gNetAttached && gNetPacketInput && loan.attachment == gNetAttachment && !radioStopping()) {
+    if (gNetAttached && loan.attachment == gNetAttachment && !radioStopping()) {
       const auto *frame = static_cast<const uint8_t *>(mbuf_data(packet));
-      if (gNetPacketInput(gNetClient.ctx, frame, loan.length, packet, gNetRxBatchTurn)) {
+      if (gNetClient.packet_input(gNetClient.ctx, frame, loan.length, packet)) {
         DpPacketCounters::add(gDpPacketCounters.rxLoans);
         ++gL8.toEn0;
       } else ++gL8.en0Dropped;
@@ -7463,31 +7441,27 @@ void level8Deliver(uint32_t kind, const uint8_t *frame, uint32_t length, uint64_
   // copy. packetIovaSync owns the retry deadline for every poller.
   if (gPacketSyncFailed || gRxPool.retiredCount == kRxLoanBatch) rxFlushLoans();
   IOLockLock(gNetCallLock);
-  const bool staged = gNetAttached && gNetPacketInput && rxStageLoan(frame, length);
+  const bool staged = gNetAttached && rxStageLoan(frame, length);
   IOLockUnlock(gNetCallLock);
   if (staged) return;
   // Deliver any earlier loans before a copy from the same receive stream.
   rxFlushLoans();
   IOLockLock(gNetCallLock);
-  if (gNetAttached && gNetPacketInput) {
-    if (gNetPacketInput(gNetClient.ctx, frame, length, nullptr, gNetRxBatchTurn)) {
+  if (gNetAttached) {
+    if (gNetClient.packet_input(gNetClient.ctx, frame, length, nullptr)) {
       DpPacketCounters::add(gDpPacketCounters.rxCopies);
       ++gL8.toEn0;
     } else ++gL8.en0Dropped;
-  } else if (gNetAttached && gNetClient.input) {
-    if (gNetRxBatchTurn && gNetRxBatch.input) gNetRxBatch.input(gNetClient.ctx, frame, length);
-    else gNetClient.input(gNetClient.ctx, frame, length);
-    ++gL8.toEn0;
   } else {
     ++gL8.en0Dropped;
   }
   IOLockUnlock(gNetCallLock);
 }
 
-void level8FinishRxBatch(bool enabled)
+void level8FinishRxBatch()
 {
   IOLockLock(gNetCallLock);
-  if (gNetAttached && gNetRxBatch.finish) gNetRxBatch.finish(gNetClient.ctx, enabled, linkRssi());
+  if (gNetAttached) gNetClient.finish(gNetClient.ctx, __atomic_load_n(&gNetQualityWanted, __ATOMIC_ACQUIRE), linkRssi());
   IOLockUnlock(gNetCallLock);
 }
 
@@ -8004,13 +7978,11 @@ bool level8Turn(uint64_t now, bool stopping = false)
   // period, so the tier follows the signal and not the join's scan. Only while the publish switch is on: off, nothing is
   // asked beyond what the status lines ask for.
   if (gArgs.l8stats && gL8.linkUpTold && now >= gL8.nextLinkStats &&
-      __atomic_load_n(&gNetRxBatchWanted, __ATOMIC_ACQUIRE)) {
+      __atomic_load_n(&gNetQualityWanted, __ATOMIC_ACQUIRE)) {
     gL8.nextLinkStats = now + kLinkQualityPeriodMs;
     requestVdevStats();
   }
   const uint32_t acked = gDp.st.txUnicastAcked;
-  const bool wasBatching = gNetRxBatchTurn;
-  gNetRxBatchTurn = __atomic_load_n(&gNetRxBatchWanted, __ATOMIC_ACQUIRE) != 0;
   const bool rxDiagnostics = __atomic_load_n(&gRxMetaHeapWanted, __ATOMIC_ACQUIRE) != 0;
   auto deliver = [&](uint32_t kind, const uint8_t *frame, uint32_t length) { level8Deliver(kind, frame, length, now); };
   auto observe = [&](const uint8_t *transmitter, uint16_t peerId, const uint8_t *frame, uint32_t length) {
@@ -8026,7 +7998,7 @@ bool level8Turn(uint64_t now, bool stopping = false)
     else if (seen && gDp.rx && gDp.rx->refillDeferred) rxRefillPacketPool();
     return seen;
   }, [&] { return stopping || radioStopping(); });
-  if (gNetRxBatchTurn || wasBatching) level8FinishRxBatch(gNetRxBatchTurn);
+  level8FinishRxBatch();
   if (gDp.st.txUnicastAcked != acked) connRecovered(gConnMonitor.receiveLiveness(now));
   level8Follow(now);
   level8Requests(now);
@@ -9931,7 +9903,7 @@ bool PianoWifi::start(IOService *provider)
   // The 802.1X port exists only with level 8.
   if (gArgs.level >= 8) portRegister();
   if (gArgs.level >= 8) registerPsSysctl();
-  if (gArgs.level >= 8) registerNetRxBatchSysctl();
+  if (gArgs.level >= 8) registerNetQualitySysctl();
   if (gArgs.level >= 6) registerPhySysctls();
   // From level 2 on something is powered, so the driver joins the power tree: its kOff stops the radio (the power contract,
   // package/include/PianoPowerContract.h). Below level 2 nothing of the chip is on and there is nothing to do.

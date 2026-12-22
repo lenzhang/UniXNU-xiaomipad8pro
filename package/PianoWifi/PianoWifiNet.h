@@ -30,7 +30,8 @@ extern "C" {
  * address PianoWifi publishes as the registry property piano-wifi-mac, and the link callback passes it again.
  *
  * Received frames: every frame of the associated access point except EAPOL (type 0x888e, which goes to the 802.1X port) is
- * given to `input`, on PianoWifi's own thread, only while the link is up. The frame lives only during the call (copy it).
+ * given to `packet_input` on PianoWifi's thread. It consumes a supplied mbuf even on drop. With no mbuf, the frame is
+ * borrowed for a synchronous copy. A nonzero return means accepted. `finish` flushes queued input and publishes link quality.
  * Sent frames: piano_wifi_net_send_packet queues the mbuf for PianoWifi's thread. Only while the link is up (after
  * authorization): ENETDOWN otherwise.
  * The link: `link(ctx, 1, mac)` when the port is authorized (open networks: right after the association; WPA2: when the
@@ -38,13 +39,14 @@ extern "C" {
  * The completions: `sent(ctx, 1)` on PianoWifi's thread at most once per transmit turn that freed at least one slot of the
  * TX ring (never once per frame), so the client's output (PianoWifiEthernet's pull model, piano-wifi-tx-pull) can go on.
  * `sent` may be null. `ifindex` returns the BSD interface's index for a scoped route lookup, or zero before registration. */
-#define PIANO_WIFI_NET_VERSION 3u
+#define PIANO_WIFI_NET_VERSION 4u
 #define PIANO_WIFI_NET_FRAME_MAX 1600u
 
 struct piano_wifi_net_client {
   uint32_t version;                                                   /* PIANO_WIFI_NET_VERSION */
   void *ctx;                                                          /* given back to every callback */
-  void (*input)(void *ctx, const uint8_t *frame, uint32_t length);   /* a received frame */
+  int (*packet_input)(void *ctx, const uint8_t *frame, uint32_t length, void *packet);
+  void (*finish)(void *ctx, int publish_quality, int rssi_dbm);
   void (*link)(void *ctx, int up, const uint8_t *mac);               /* the link's state and the station's address (6 bytes) */
   void (*sent)(void *ctx, int drained);                              /* optional: TX ring slots were freed (see above) */
   uint32_t (*ifindex)(void *ctx);                                    /* optional: the BSD interface index */
@@ -52,21 +54,7 @@ struct piano_wifi_net_client {
 
 /* 0, or EBUSY (a client is attached already), EINVAL (a field missing, another version). The client is called as soon as
  * this returns (the link callback first, with the state at that moment). */
-int piano_wifi_net_attach(const struct piano_wifi_net_client *client);
-/* Optional receive path. `input` replaces the immediate callback for one radio poll.
- * `finish` closes that poll and reports the signal, or retracts quality when disabled.
- * Callbacks follow the same lifetime and serialization as the client's link callback. */
-struct piano_wifi_net_rx_batch {
-  void (*input)(void *ctx, const uint8_t *frame, uint32_t length);
-  void (*finish)(void *ctx, int enabled, int rssi_dbm);
-};
-int piano_wifi_net_attach_rx_batch(const struct piano_wifi_net_client *client,
-                                  const struct piano_wifi_net_rx_batch *rx);
-/* Consumes the packet if supplied, including on drop. Otherwise frame is
- * borrowed for a synchronous copy. Returns nonzero for an accepted input. */
-typedef int (*piano_wifi_net_packet_input)(void *ctx, const uint8_t *frame, uint32_t length, void *packet, int batch);
-int piano_wifi_net_attach_packets(const struct piano_wifi_net_client *client,
-                                 const struct piano_wifi_net_rx_batch *rx, piano_wifi_net_packet_input input);
+int piano_wifi_net_attach_packets(const struct piano_wifi_net_client *client);
 /* Returns when no callback of the client runs and none will start. Never call it from inside a callback. */
 void piano_wifi_net_detach(void *ctx);
 /* How many slots of the TX ring are free this instant: 0 when the ring is full, the link is down, or no client is attached

@@ -160,7 +160,7 @@ class PianoWifiEthernet : public IOEthernetController {
   // dropped, whether the stack brought the interface up at all, and the first frames each way (length, type, group bit)
   UInt64 fTxDown = 0, fTxSize = 0, fTxRefused = 0, fEnables = 0, fDisables = 0;
   int fLastRefusal = 0;
-  unsigned fTxLogged = 0, fRxLogged = 0;
+  unsigned fTxLogged = 0;
   void counters(const char *why);
   // Skywalk's interface counters (WifiLinkQuality.h skywalkAccount): the packets and bytes handed up, the packets sent.
   void skywalkIn(uint32_t packets, uint64_t bytes);
@@ -168,11 +168,9 @@ class PianoWifiEthernet : public IOEthernetController {
   void takeScanList(IOService *wifi);
   // Both output models consume the packet. Success transfers the chain to the radio.
   int sendOutput(mbuf_t packet, uint64_t ticket = 0, bool deferKick = false);
-  bool receiveFrame(const uint8_t *frame, uint32_t length, bool batch, mbuf_t packet = nullptr);
-  static int netPacketInput(void *ctx, const uint8_t *frame, uint32_t length, void *packet, int batch);
+  bool receiveFrame(const uint8_t *frame, uint32_t length, mbuf_t packet);
+  static int netPacketInput(void *ctx, const uint8_t *frame, uint32_t length, void *packet);
   void flushRxBatch();
-  static void netInput(void *ctx, const uint8_t *frame, uint32_t length);
-  static void netBatchInput(void *ctx, const uint8_t *frame, uint32_t length);
   static void netBatchFinish(void *ctx, int enabled, int rssi);
   static void netLink(void *ctx, int up, const uint8_t *mac);
   static void netSent(void *ctx, int drained);   // the boundary's completions callback (PianoWifiNet.h v2)
@@ -295,29 +293,18 @@ void PianoWifiEthernet::skywalkOut()
   });
 }
 
-// A received frame, on PianoWifi's thread (one at a time): into an mbuf of the family's and up the stack.
-void PianoWifiEthernet::netInput(void *ctx, const uint8_t *frame, uint32_t length)
+int PianoWifiEthernet::netPacketInput(void *ctx, const uint8_t *frame, uint32_t length, void *packet)
 {
-  if (ctx) static_cast<PianoWifiEthernet *>(ctx)->receiveFrame(frame, length, false);
+  return static_cast<PianoWifiEthernet *>(ctx)->receiveFrame(frame, length, static_cast<mbuf_t>(packet));
 }
 
-void PianoWifiEthernet::netBatchInput(void *ctx, const uint8_t *frame, uint32_t length)
-{
-  static_cast<PianoWifiEthernet *>(ctx)->receiveFrame(frame, length, true);
-}
-
-int PianoWifiEthernet::netPacketInput(void *ctx, const uint8_t *frame, uint32_t length, void *packet, int batch)
-{
-  return static_cast<PianoWifiEthernet *>(ctx)->receiveFrame(frame, length, batch != 0, static_cast<mbuf_t>(packet));
-}
-
-bool PianoWifiEthernet::receiveFrame(const uint8_t *frame, uint32_t length, bool batch, mbuf_t m)
+bool PianoWifiEthernet::receiveFrame(const uint8_t *frame, uint32_t length, mbuf_t m)
 {
   if (!fInterface || !frame || length < 14 || length > PIANO_WIFI_NET_FRAME_MAX) {
     if (m) freePacket(m);
     return false;
   }
-  if (batch && !fInterface->getIfnet()) {
+  if (!fInterface->getIfnet()) {
     if (m) freePacket(m);
     m = nullptr;
   } else if (!m) {
@@ -328,29 +315,10 @@ bool PianoWifiEthernet::receiveFrame(const uint8_t *frame, uint32_t length, bool
       m = nullptr;
     }
   }
-  if (batch) {
-    const bool queued = m != nullptr;
-    if (m) fInterface->inputPacket(m, length, IONetworkInterface::kInputOptionQueuePacket);
-    if (fRxBatch.add(queued, length)) flushRxBatch();
-    return queued;
-  }
-  if (!m) {
-    ++fRxDrops;
-    return false;
-  }
-  const unsigned type = unsigned(frame[12] << 8 | frame[13]);
-  const bool group = frame[0] & 1;
-  fInterface->inputPacket(m, length);
-  skywalkIn(1, length);
-  ++fRxFrames;
-  if (fRxLogged < 6) {
-    ++fRxLogged;
-    note("in: frame %llu, %u bytes, type %#06x, %s", fRxFrames, length, type, group ? "group addressed" : "to us");
-  }
-  // every 256 frames while the transfer warms up (the first 1024), every 65536 after: on pad1 (2026-12-12) the 256-frame
-  // cadence put 3080 synchronous IOLog lines on the radio worker inside 70 s of bulk HE160 traffic.
-  if (fRxFrames <= 1024 ? (fRxFrames & 255) == 0 : (fRxFrames & 65535) == 0) counters("frames in");
-  return true;
+  const bool queued = m != nullptr;
+  if (m) fInterface->inputPacket(m, length, IONetworkInterface::kInputOptionQueuePacket);
+  if (fRxBatch.add(queued, length)) flushRxBatch();
+  return queued;
 }
 
 void PianoWifiEthernet::flushRxBatch()
@@ -817,7 +785,8 @@ bool PianoWifiEthernet::start(IOService *provider)
   bzero(&client, sizeof client);
   client.version = PIANO_WIFI_NET_VERSION;
   client.ctx = this;
-  client.input = &PianoWifiEthernet::netInput;
+  client.packet_input = &PianoWifiEthernet::netPacketInput;
+  client.finish = &PianoWifiEthernet::netBatchFinish;
   client.link = &PianoWifiEthernet::netLink;
   client.sent = &PianoWifiEthernet::netSent;
   client.ifindex = [](void *ctx) -> uint32_t {
@@ -825,8 +794,7 @@ bool PianoWifiEthernet::start(IOService *provider)
     ifnet_t ifp = self->fInterface ? self->fInterface->getIfnet() : nullptr;
     return ifp ? ifnet_index(ifp) : 0;
   };
-  const piano_wifi_net_rx_batch rx{&PianoWifiEthernet::netBatchInput, &PianoWifiEthernet::netBatchFinish};
-  const int rc = piano_wifi_net_attach_packets(&client, &rx, &PianoWifiEthernet::netPacketInput);
+  const int rc = piano_wifi_net_attach_packets(&client);
   fAttached = rc == 0;
   // Without the preassignment bit the BSD name comes later, from configd (the counters' lines carry it): getUnitNumber() is 0
   // until then, which is why boot 10a's "en0 published" was taken for the BSD name it never had.

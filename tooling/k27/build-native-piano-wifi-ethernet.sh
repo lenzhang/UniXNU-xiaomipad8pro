@@ -51,7 +51,7 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoWifiEthernet "$D/package/Pian
 # (20261130-gap-wifi-bands) widened RegulatorySnapshot::Channel with maxBwMhz (58 channels, +6 B each): the ioctl path's
 # local snapshot copies grew filterIoctl's worst chain 3056 -> 3744 (zz-c17-merge merge bisect, commit 225c6040), still
 # 12.3 KiB free above on the 16 KiB stack.
-for entry in filterIoctl attachTick scanDoneTick associationTick __ZN14PianoWifi802116reportEPKc sysctlAccept netBatchInput netBatchFinish \
+for entry in filterIoctl attachTick scanDoneTick associationTick __ZN14PianoWifi802116reportEPKc sysctlAccept netPacketInput netBatchFinish \
     PianoWifiAwdl7request PianoWifiAwdlUc14externalMethod PianoWifiAwdlInterface14performCommand PianoWifiAwdl15drainNodeEvents \
     PianoWifiAwdl5start PianoWifiAwdl8actionRx PianoWifiAwdl6dataRx PianoWifiAwdl12outputPacket PianoWifiAwdl12stateChanged \
     PianoWifiAwdl15sequenceChanged PianoWifiAwdl4stop; do
