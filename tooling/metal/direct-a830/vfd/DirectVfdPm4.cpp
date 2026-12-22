@@ -321,6 +321,8 @@ Bounds check_draw(const VertexState& state, const Draw& draw, size_t at)
         refuse_indexed("has no instances", at);
 
     const bool indexed = draw.index_type != IndexType::None;
+    if (draw.runtime_index_bounds && (!indexed || draw.indirect))
+        refuse_indexed("live index bounds require a direct indexed draw", at);
     uint32_t max_indices = 0;
     if (indexed) {
         const uint32_t size = index_size(draw.index_type);
@@ -329,7 +331,7 @@ Bounds check_draw(const VertexState& state, const Draw& draw, size_t at)
         if (state.index_buffer.byte_size / size > 0xffffffffull)
             refuse_indexed("index buffer holds more indices than MAX_INDICES", at);
         max_indices = uint32_t(state.index_buffer.byte_size / size);
-        if (draw.max_index > restart_index(draw.index_type))
+        if (!draw.runtime_index_bounds && draw.max_index > restart_index(draw.index_type))
             refuse_indexed("max_index is larger than the index type holds", at);
     }
 
@@ -375,7 +377,8 @@ Bounds check_draw(const VertexState& state, const Draw& draw, size_t at)
         } else {
             if (uint64_t(draw.first_index) + draw.vertex_count > max_indices)
                 refuse_indexed("index count runs past the index buffer", at);
-            bounds.fetch_max = uint64_t(draw.max_index) + draw.base_vertex;
+            if (!draw.runtime_index_bounds)
+                bounds.fetch_max = uint64_t(draw.max_index) + draw.base_vertex;
         }
         bounds.instance_max = uint64_t(draw.base_instance) + draw.instance_count - 1;
     }
@@ -469,7 +472,10 @@ Plan plan_state(const VertexState& state)
                 continue;
             const VertexBuffer& buffer = state.buffers[i];
             uint64_t need = attrib_end[i];
-            if (buffer.step_function == StepFunction::PerVertex)
+            // For live indices only the VFD knows the effective vertex number,
+            // including the base vertex. Its binding carries the mapped byte
+            // range. The instance range is still known on the CPU.
+            if (buffer.step_function == StepFunction::PerVertex && !draw.runtime_index_bounds)
                 need += bounds.fetch_max * buffer.stride;
             else if (buffer.step_function == StepFunction::PerInstance)
                 need += (bounds.instance_max / buffer.step_rate) * buffer.stride;

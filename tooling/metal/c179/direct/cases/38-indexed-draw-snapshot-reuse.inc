@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: MIT */
-// dm-38: RCA-ws-drag-lag regression — drawIndexedPrimitives must reuse a
-// serial-worker index-snapshot slab instead of calling allocateMetal() (4 IOKit
-// alloc/map traps + 3 unmap/free traps) on every indexed draw call.
+// dm-38: indexed draws bind caller storage and keep the uncommon DMA-alignment
+// fallback in the command buffer's snapshot arena.
 
 static void dm38(id<MTLDevice> device, char** argv)
 {
@@ -65,12 +64,10 @@ static void dm38(id<MTLDevice> device, char** argv)
         }
     };
 
-    // 1. Warm up pipeline and initialize the reusable index-snapshot slab.
+    // 1. Warm up the pipeline and transient command BOs.
     runIndexedBatch(1, 2);
 
     // 2. Hot desktop-drag-shaped burst: 20 passes x 24 indexed draws = 480 indexed draws.
-    //    Without snapshot slab reuse, boMaps grows by >= 480 + 20*3 = 540 (~1 BO per draw).
-    //    With reuse, only the per-pass chunk BOs (~3/pass) map (<= 80 total).
     constexpr unsigned kPasses = 20;
     constexpr unsigned kDrawsPerPass = 24;
     const auto before = readStats();
@@ -79,10 +76,9 @@ static void dm38(id<MTLDevice> device, char** argv)
     const unsigned deltaMaps = after.boMaps - before.boMaps;
     const unsigned deltaDraws = after.draws - before.draws;
     require(deltaDraws == kPasses * kDrawsPerPass, "dm38 hot indexed draws did not all reach engine");
-    require(deltaMaps <= kPasses * 4u, "dm38 per-draw indexed snapshot BO churn exceeded pass-chunk budget");
+    require(deltaMaps <= kPasses * 4u, "dm38 index draws exceeded the transient command BO budget");
 
-    // 3. Ordering / TOCTOU safety: snapshot must run on the worker AFTER earlier encoders retire.
-    //    Fill stagedIdx16 with out-of-range index 9999; a prior blit encoder overwrites it with {0,1,2}.
+    // 3. A prior GPU blit overwrites the live index range in ring order.
     std::array<uint16_t, 6> bad16{9999, 9999, 9999, 9999, 9999, 9999};
     auto stagedIdx16 = [device newBufferWithBytes:bad16.data() length:sizeof(bad16) options:shared];
     require(stagedIdx16 != nil, "dm38 staged index buffer");
@@ -100,7 +96,7 @@ static void dm38(id<MTLDevice> device, char** argv)
         finish(cb);
     }
 
-    // 4. Oversized indexed draw (> 64 KiB slab cap) falls back cleanly without breaking slab reuse.
+    // 4. A large valid range can also be read directly.
     @autoreleasepool {
         auto cb = [queue commandBuffer];
         auto enc = [cb renderCommandEncoderWithDescriptor:makePass()];
@@ -116,15 +112,14 @@ static void dm38(id<MTLDevice> device, char** argv)
     const auto afterBig = readStats();
     require(afterBig.draws - beforeAfterBig.draws == 5u * kDrawsPerPass, "dm38 post-big draws missing");
     require(afterBig.boMaps - beforeAfterBig.boMaps <= 5u * 4u,
-            "dm38 oversized indexed draw broke persistent slab reuse");
+            "dm38 large direct draw caused later BO churn");
 
-    // 5. Failed encoder discards slab safely and subsequent valid pass recovers cleanly.
+    // 5. An invalid index-buffer range still fails the command buffer.
     @autoreleasepool {
         auto cb = [queue commandBuffer];
         auto enc = [cb renderCommandEncoderWithDescriptor:makePass()];
         [enc setRenderPipelineState:pipeline];
         [enc setVertexBuffer:vertex offset:0 atIndex:0];
-        // First draw writes into slab, second draw throws out-of-range before submit.
         [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3
                          indexType:MTLIndexTypeUInt16 indexBuffer:idx16 indexBufferOffset:0];
         [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3
@@ -140,6 +135,34 @@ static void dm38(id<MTLDevice> device, char** argv)
     require(afterRecover.draws - beforeRecover.draws == 2u * kDrawsPerPass,
             "dm38 indexed draws after failed encoder did not recover");
 
-    printf("dm-38: indexed snapshot reuse OK (hot %u draws in %u passes -> %u boMaps)\n",
+    // A valid Metal offset can land at an odd IOVA in a byte-addressable import.
+    // Release both caller references immediately after recording their draws.
+    @autoreleasepool {
+        constexpr std::array<uint16_t, 3> triangle{0, 1, 2};
+        void* imported = nullptr;
+        require(posix_memalign(&imported, 4096, 4096) == 0, "dm38 imported index allocation");
+        auto misaligned = [device newBufferWithBytesNoCopy:static_cast<std::byte*>(imported) + 1
+                                                   length:sizeof(triangle) options:shared
+                                              deallocator:^(void*, NSUInteger) { std::free(imported); }];
+        auto live = [device newBufferWithBytes:triangle.data() length:sizeof(triangle) options:shared];
+        require(misaligned && (misaligned.gpuAddress & 1) && live, "dm38 index DMA alignment fixture");
+        std::memcpy(misaligned.contents, triangle.data(), sizeof(triangle));
+        __weak id<MTLBuffer> lifetime = live;
+        auto cb = [queue commandBuffer];
+        auto enc = [cb renderCommandEncoderWithDescriptor:makePass()];
+        [enc setRenderPipelineState:pipeline];
+        [enc setVertexBuffer:vertex offset:0 atIndex:0];
+        [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3
+                         indexType:MTLIndexTypeUInt16 indexBuffer:live indexBufferOffset:0];
+        [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3
+                         indexType:MTLIndexTypeUInt16 indexBuffer:misaligned indexBufferOffset:0];
+        live = nil;
+        misaligned = nil;
+        require(lifetime != nil, "dm38 command buffer retains the app's released index buffer");
+        [enc endEncoding];
+        finish(cb);
+    }
+
+    printf("dm-38: direct indices OK (hot %u draws in %u passes -> %u boMaps)\n",
            deltaDraws, kPasses, deltaMaps);
 }

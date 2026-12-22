@@ -35,8 +35,8 @@
 //
 // Nothing is encoded before the whole state is proved: IOVAs are non-zero and
 // below 2^48, and index buffers are aligned to their index size. Draws with
-// CPU-known bounds prove their vertex fetches; native Metal indirect draws
-// are bounded by MAX_INDICES and VFD_FETCH_SIZE at execution.
+// CPU-known bounds prove their vertex fetches. Metal draws with GPU-read
+// indices or indirect arguments use MAX_INDICES and VFD_FETCH_SIZE at execution.
 
 #include <array>
 #include <cstdint>
@@ -190,6 +190,7 @@ struct Draw {
     uint32_t max_index = 0;
     uint32_t args_offset = 0;                // indirect: byte offset of the arguments
     bool indirect_multi = false;            // single full Metal record, including baseInstance
+    bool runtime_index_bounds = false;      // direct draw with GPU-read index values
 };
 
 struct VertexState {
