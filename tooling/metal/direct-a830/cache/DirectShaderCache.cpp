@@ -724,6 +724,16 @@ std::optional<DirectShaderKey> make_direct_shader_key(const DirectShaderKeyInput
     return key;
 }
 
+std::array<uint8_t, 32> direct_library_hash(std::span<const std::byte> bytes)
+{
+    key_stream out;
+    CC_SHA256_Init(&out.context);
+    out.update(bytes);
+    std::array<uint8_t, 32> digest;
+    CC_SHA256_Final(digest.data(), &out.context);
+    return digest;
+}
+
 DirectShaderKeyStats direct_shader_key_stats()
 {
     return {shader_key_calls.load(std::memory_order_relaxed),

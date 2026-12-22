@@ -63,7 +63,8 @@ static void directAppendLibraries(std::vector<native::LinkedAirFunction>& links,
     for (NAMDirectDynamicLibrary* library in libraries) {
         auto* bytes = library.bytes;
         links.push_back({{static_cast<const std::byte*>(bytes.bytes), bytes.length},
-                         library.installName.UTF8String, {}, {}, native::LinkedAirVisibility::dynamic_library});
+                         library.installName.UTF8String, {}, {}, native::LinkedAirVisibility::dynamic_library,
+                         directContentHash(library.parsedAIR)});
     }
 }
 

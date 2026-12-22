@@ -25,6 +25,8 @@ struct ShaderSource {
     // Caller-owned; only read while compile() runs. These are the original
     // Metal values, including constants already folded out of the SPIR-V.
     std::span<const FunctionConstant> constants;
+    // SHA-256 of bytes, borrowed from the parsed library that owns them, or null.
+    const uint8_t* content_hash = nullptr;
 };
 
 struct Options {

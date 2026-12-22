@@ -136,9 +136,14 @@ bool compute_direct_shader_key_seed(std::string_view build_tag, DirectSourceKind
 // make_direct_shader_key against the key input.
 std::optional<DirectShaderKeySeed> parse_direct_shader_key_seed(std::span<const unsigned char> bytes);
 
+// The SHA-256 of one library's bytes, read in place. An object that keeps a
+// parsed library already holds this value (piano_nam_air_library_hash).
+std::array<uint8_t, 32> direct_library_hash(std::span<const std::byte> bytes);
+
 // Counters for the key path: make_direct_shader_key calls, and the bytes
-// those calls fed to SHA-256 (the full prefix and source on a cold path, the
-// stored prefix once on a warm one, plus the per-call tail).
+// hashed for keys (the full prefix and source on a cold path, the stored
+// prefix once on a warm one, plus the per-call tail; and the libraries
+// direct_library_hash reads).
 struct DirectShaderKeyStats {
     uint64_t calls = 0;
     uint64_t bytes_hashed = 0;
