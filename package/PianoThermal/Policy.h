@@ -14,7 +14,7 @@
 //   unknown   (a flag next to the state) no fresh sensor at all for unknownMs (5 s) and two updates: logged loudly; the state is
 //             kept.
 //   gpuss0..7 use the GPU guard's own passive control. Their shared monitor threshold is the stock 125 C.
-// Time-based, so the update rate may change (PianoThermal.cpp updates every 1 s, every 20 ms while a sensor is near its trip).
+// Time-based, so the update rate may change (PianoThermal.cpp updates after every sweep: Cadence.h).
 #ifndef PIANO_THERMAL_POLICY_H
 #define PIANO_THERMAL_POLICY_H
 #include "Tsens.h"
