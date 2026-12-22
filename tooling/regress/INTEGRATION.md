@@ -40,8 +40,8 @@ What the lead should know before applying it:
 * Time: about two minutes when the panel is lit. `ws-mem-flat-idle` waits its ten minutes once HID has been idle for two
   (the usual state after the gates), so budget a quarter of an hour; `PAD_INSTALL_REGRESS_TIMEOUT` bounds it and `--quick`
   in the command leaves the slow row out.
-* Rows that an install flow cannot judge SKIP, never pass: the two sleep rows (`slept`), `vp9-first-psc-no-quarantine`
-  (`vp09`), `clock-early-boot` (first 60 s only).
+* `sleep-no-selfwake` needs a completed suspend and `vp9-first-psc-no-quarantine` needs a VP9 request. A missing
+  prerequisite yields SKIP. The clock rows check the boot RTC record and wall time after synchronization.
 * `wifi-menu-join-600-ping` (ledger 18) never SKIPs and adds about two minutes (600 pings) to every read-back. It judges the
   final boot's menu join by the `h0c` word of its accepted SET 20 line, so a pad whose final boot did not join its network
   FAILs it (`menu-join none this boot`) and the install ends `FAIL read-back`: install where the pad reaches its network.

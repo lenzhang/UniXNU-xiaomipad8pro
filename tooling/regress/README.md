@@ -84,8 +84,7 @@ until a run prints it. Keep captures clean: no address, serial, SSID, MAC or acc
 
 * Boot-time kernel lines are read with `log show --last boot`, not `dmesg`: the pad's message buffer wraps within a boot,
   and a line of the first second is gone from it by the time the desktop is up.
-* `clock-early-boot` is judged in the first 60 s of a boot only (timed's step moves `kern.boottime` after that); after an
-  install's gates it SKIPs and `clock-boot-calendar` (the first report's own RTC line) is the row that still holds.
+* `clock-boot-calendar` checks the early RTC record. `clock-wall-after-sync` checks wall time from 180 s after boot.
 * `clock-boot-calendar` reads a mismatch stamped with one digit of seconds (`[0s]` to `[9s]`): the first report printed
   `[0s]` on every boot captured so far. A later line is timed's step and is not a FAIL.
 * `ws-mem-flat-idle` is `UNVERIFIED` on the pad: its format was read on the host's tools.

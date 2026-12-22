@@ -393,9 +393,9 @@ class RunnerTests(unittest.TestCase):
     def test_a_healthy_boot_passes_and_skips_only_what_this_boot_cannot_show(self):
         result = self.rig.run()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("RESULT PASS (PASS=34 FAIL=0 SKIP=4 TIMEOUT=0 ERROR=0; 4 attended rows not run", result.stdout)
+        self.assertIn("RESULT PASS (PASS=34 FAIL=0 SKIP=2 TIMEOUT=0 ERROR=0; 4 attended rows not run", result.stdout)
         self.assertEqual({name for name, (status, _) in self.rig.rows.items() if status == "SKIP"},
-                         {"clock-early-boot", "vp9-first-psc-no-quarantine", "sleep-no-selfwake", "sleep-no-spurious-keyboard-wake"})
+                         {"vp9-first-psc-no-quarantine", "sleep-no-selfwake"})
         self.assertEqual(self.rig.rows["boot-same"], ("PASS", "the same boot session answered at the end"))
         self.assertIn("# uuid=6E074656-5B57-37ED-8892-1C08960E047B", (self.rig.out / "regress.tsv").read_text())
 
@@ -425,7 +425,7 @@ class RunnerTests(unittest.TestCase):
                                             "pon-history-snapshot", "npu-cdsp-fastrpc-serving"})
         self.assertEqual(self.rig.rows["clock-rtc-cell-at-boot"][0], "PASS")   # row 19 holds while row 24's line is there
         self.assertEqual(self.rig.rows["aerial-hw-decode"][0], "PASS")
-        self.assertIn("RESULT FAIL (PASS=3 FAIL=31 SKIP=4", result.stdout)
+        self.assertIn("RESULT FAIL (PASS=3 FAIL=31 SKIP=2", result.stdout)
         self.assertIn("menu-join none this boot", self.rig.rows["wifi-menu-join-600-ping"][1])
         self.assertIn("is not count", self.rig.rows["clock-boot-calendar"][1])
         self.assertIn("no line matches 'PianoDpu: smmu: translation on in place", self.rig.rows["smmu-translation-on"][1])
@@ -438,19 +438,17 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("lw-quiet=active", self.rig.rows["lw-quiet-active-resumed-at-login"][1])
 
     def test_the_rows_a_need_holds_back_run_once_the_boot_shows_it(self):
-        # 45 s into a boot whose kernel clock is 60330 s behind, a VP9 clip asked and answered with -19, a spurious wake
-        entries = swap(HEALTHY, "uuid=$(", probe(boot="{ago:60375}", now="{ago:60330}", suspends=1, asked=3))
-        entries = swap(entries, "kern.boottime; /bin/date +%s", "{ sec = {ago:60375}, usec = 621429 } Tue Dec  9 06:46:40 2026\n{ago:60330}")
+        # At 45 s the late clock row still skips. The VP9 error and short keyboard wake are judged.
+        entries = swap(HEALTHY, "uuid=$(", probe(boot="{ago:45}", suspends=1, asked=3))
         entries = swap(entries, "last-error|^mode ", VT.format(errors="errors 1 last-error stage 70 value -19") + "\n" + DIRECT.format(wide=1))
         entries = swap(entries, "machdep.piano_sleep", SLEEP.format(suspends=1, last=0, who="keyboard"))
         self.assertEqual(self.rig.run(entries).returncode, 1)
-        self.assertEqual(self.rig.failed(), {"clock-early-boot", "vp9-first-psc-no-quarantine",
-                                            "sleep-no-selfwake", "sleep-no-spurious-keyboard-wake"})
+        self.assertEqual(self.rig.failed(), {"vp9-first-psc-no-quarantine", "sleep-no-selfwake"})
         self.assertEqual({name for name, (status, _) in self.rig.rows.items() if status == "SKIP"},
                          {"video-core-not-quarantined", "video-bring-up-no-quarantine", "backlight-auto",
                           "clock-wall-after-sync", "npu-cdsp-fastrpc-serving"})   # bound to a later uptime
         self.assertIn("value=-19", self.rig.rows["vp9-first-psc-no-quarantine"][1])
-        self.assertIn("who='keyboard'", self.rig.rows["sleep-no-spurious-keyboard-wake"][1])
+        self.assertIn("who='keyboard'", self.rig.rows["sleep-no-selfwake"][1])
         # the same uptime, every fix in place: the rows it held back pass
         entries = swap(HEALTHY, "uuid=$(", probe(boot="{ago:45}", suspends=1, asked=1))
         result = self.rig.run(entries)
@@ -463,8 +461,8 @@ class RunnerTests(unittest.TestCase):
         result = self.rig.run(entries)
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual({name for name, (status, _) in self.rig.rows.items() if status == "SKIP"},
-                         {"flips-over-copies-while-lit", "backlight-auto", "ncm-no-ntb-in-timeouts", "clock-early-boot",
-                          "vp9-first-psc-no-quarantine", "sleep-no-selfwake", "sleep-no-spurious-keyboard-wake"})
+                         {"flips-over-copies-while-lit", "backlight-auto", "ncm-no-ntb-in-timeouts",
+                          "vp9-first-psc-no-quarantine", "sleep-no-selfwake"})
         lit = swap(entries, "piano-backlight-lit", "display=off\n" + '    | | |   "piano-backlight-lit" = Yes')   # pad2's row 22
         self.assertEqual(self.rig.run(lit).returncode, 1)
         self.assertEqual(self.rig.failed(), {"display-state-consistent"})
@@ -531,22 +529,6 @@ class RunnerTests(unittest.TestCase):
         self.assertIn(f"host_now={now + 15}", self.rig.rows["clock-wall-after-sync"][1])
         self.assertEqual(clock.elapsed, 15)
         self.assertIn("ssh-retry clock-wall-after-sync: answered on try 2", result.stdout)
-
-    def test_clock_early_boot_retry_cannot_use_a_sample_after_sixty_seconds(self):
-        key = "kern.boottime; /bin/date +%s"
-        boot = 1_800_000_000
-        for uptime, expected in ((60, "PASS"), (65, "SKIP")):
-            with self.subTest(uptime=uptime):
-                clock = SettleClock(boot + 50)
-                entries = swap(HEALTHY, "uuid=$(", probe(boot=str(boot), now=str(boot + uptime)))
-                entries = before(entries, "uuid=$(", ["uuid=$(", probe(boot=str(boot), now=str(boot + 50)), 0, 0, 2])
-                entries = swap(entries, key, f"{{ sec = {boot}, usec = 0 }}\n{boot + uptime}")
-                entries = before(entries, key, [key, "Connection timed out during banner exchange", 255, 0, 1])
-                result = self.rig.run(entries, "--only", "clock-early-boot", clock=clock,
-                                      extra={"REGRESS_SSH_SETTLE_S": str(uptime - 50)})
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(self.rig.rows["clock-early-boot"][0], expected)
-                self.assertIn("ssh-retry clock-early-boot: answered on try 2", result.stdout)
 
     def test_an_answer_is_never_tried_again_and_a_gone_pad_gets_one_try_per_read(self):
         # a failing command (its shell answered) and a sudo refusal are answers, not transport: one call each
@@ -624,18 +606,18 @@ class RunnerTests(unittest.TestCase):
         entries = before(entries, "machdep.piano_sleep", [SLEEP_PROBE, answer, 0, 0, None])
         return before(entries, SLEEP_PROBE, ["pmset relative wake 90", "", 255, 0, None])
 
-    def test_sleep_once_judges_the_sleep_rows_and_needs_the_same_boot(self):
+    def test_sleep_once_judges_selfwake_and_needs_the_same_boot(self):
         entries = self.sleeping(probe(suspends=1), f"{SESSION} 1\n")
         result = self.rig.run(entries, "--sleep-once")
         self.assertEqual((result.returncode, self.rig.failed()), (0, set()), result.stdout)
-        self.assertEqual({self.rig.rows[name][0] for name in ("sleep-no-selfwake", "sleep-no-spurious-keyboard-wake")}, {"PASS"})
+        self.assertEqual(self.rig.rows["sleep-no-selfwake"][0], "PASS")
         self.assertIn("sleep-once: slept and came back in the same boot", result.stdout)
         self.assertTrue(any(call["command"] == "/usr/bin/sudo -S -p '' sh -c " + shlex.quote("pmset relative wake 90 && pmset sleepnow")
                             and call["stdin"] == CREDENTIAL + "\n" for call in self.rig.calls), self.rig.calls)
-        # the pad reboots instead of waking: a failed sleep, said on the sleep rows and on the run's own row
+        # The pad reboots instead of waking. Both the sleep check and the boot check fail.
         result = self.rig.run(self.sleeping(probe().replace(SESSION, OTHER), f"{OTHER} 0\n"), "--sleep-once")
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(self.rig.failed(), {"sleep-no-selfwake", "sleep-no-spurious-keyboard-wake", "boot-same"})
+        self.assertEqual(self.rig.failed(), {"sleep-no-selfwake", "boot-same"})
         self.assertIn("another boot", self.rig.rows["sleep-no-selfwake"][1])
         # a sleep assertion holds the pad: nothing is judged
         result = self.rig.run(self.sleeping(probe(), f"{SESSION} 0\n"), "--sleep-once")
@@ -781,8 +763,8 @@ class ChecksFileTests(unittest.TestCase):
     def test_the_rows_the_briefs_asked_for_are_here(self):
         ids = {check.id for check in self.checks}
         for wanted in ("cpus-8-online", "cpuidle-8-cpus-idle", "clock-rtc-cell-at-boot", "clock-boot-calendar",
-                       "clock-wall-after-sync", "clock-early-boot", "backlight-auto", "flips-over-copies-while-lit",
-                       "ncm-no-ntb-in-timeouts", "sleep-no-selfwake", "sleep-no-spurious-keyboard-wake", "smmu-translation-on",
+                       "clock-wall-after-sync", "backlight-auto", "flips-over-copies-while-lit",
+                       "ncm-no-ntb-in-timeouts", "sleep-no-selfwake", "smmu-translation-on",
                        "ws-mem-flat-idle", "hid-login-console-session", "video-core-not-quarantined", "vp9-first-psc-no-quarantine",
                        "aerial-hw-decode", "aerial-one-session", "boot-quiet-r1-not-disabled", "video-arena-kva",
                        "video-bring-up-no-quarantine",
