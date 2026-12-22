@@ -455,7 +455,8 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
     };
     // A display lease is acquired under Ring, including for BOs reachable
     // through a scoped IB but omitted from its explicit access declarations.
-    const bool lease=vm_->requestDisplayRetire(scope.start,scope.bytes);
+    // Preparation itself is Busy only for a lease, which may have ended since.
+    const bool lease=vm_->requestDisplayRetire(scope.start,scope.bytes) || status==kIOReturnBusy;
     if(lease && (!status || status==kIOReturnBusy)) {
         ++stats_.retries;
         return SUBMIT_REFUSE(QueueFull,rollback(NativeAdrenoSubmitRetry));

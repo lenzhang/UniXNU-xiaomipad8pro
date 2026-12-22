@@ -356,10 +356,13 @@ static void displayLeaseBlocksIssue()
     struct IssueLock {
         std::mutex locks[3];
         std::atomic<unsigned> attempts{0};
+        NativeAdrenoVm *vm=nullptr;
+        NativeAdrenoMemory *ending=nullptr;   /* its lease ends just before the Ring lock's attempt number endAt */
+        unsigned endAt=0;
     } issue;
     const NativeAdrenoSubmitLocks locks{&issue,[](void *cookie,NativeAdrenoSubmitLock which) {
         auto &lock=*static_cast<IssueLock *>(cookie);
-        if(which==NativeAdrenoSubmitLockRing)++lock.attempts;
+        if(which==NativeAdrenoSubmitLockRing && ++lock.attempts==lock.endAt)lock.vm->endDisplayLease(lock.ending);
         lock.locks[which].lock();
     },[](void *cookie,NativeAdrenoSubmitLock which) {
         static_cast<IssueLock *>(cookie)->locks[which].unlock();
@@ -397,6 +400,16 @@ static void displayLeaseBlocksIssue()
     p.vm.endDisplayLease(&backing);
     p.vm.endDisplayLease(&backing);
     CHECK(!backing.displayLease().held());
+    /* The display can end its lease after holdJob() refused the BO and before submit() is back under Ring. That is still a lease in
+     * the way: a retry, never the Busy that names a fence of the caller's own. */
+    CHECK(p.vm.beginDisplayLease(surface)==&backing);
+    issue.vm=&p.vm;issue.ending=&backing;issue.endAt=issue.attempts+2;
+    const NativeAdrenoSubmitBuffer leased{handle,iova,4096};
+    const auto stats=p.submit.stats();
+    CHECK(p.submit.submit(&leased,1,0,&fence,&retry)==NativeAdrenoSubmitRetry && !fence && !retry);
+    CHECK(!backing.displayLease().held() && p.submit.stats().retries==stats.retries+1 && p.submit.stats().busy==stats.busy);
+    CHECK(backing.deviceReferences()==1 && p.submit.stats().submissions==stats.submissions);
+    issue.endAt=0;
     CHECK(p.submit.submit(&ib,1,0,&fence)==kIOReturnSuccess && fence==3);
     complete(3,cp.regs[0x0807]);
     CHECK(p.submit.retireCompleted()==kIOReturnSuccess && p.submit.detach()==kIOReturnSuccess);
