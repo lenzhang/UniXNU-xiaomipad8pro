@@ -1628,13 +1628,15 @@ static ClockLoad coreLoad()
 //             PianoA830's two skin sysctls by name (the profile: docked unless root's handheld override 1; the keyboard cover is
 //             not read, as PianoA830 does not since 91be26554): SkinGuard's verdict over all of that.
 // No service (PianoThermal not loaded): no cap, as before there was one.
-// Re-evaluated on PianoThermal's property messages and every 5 s while there is a point to lower or a cap to lift (the triggers
+// With live sessions, re-evaluated on property messages and every 5 s while there is a point to lower or a cap to lift (the triggers
 // and the call are below the evaluation): both only schedule the thread call, which takes the core-operation lock and runs
 // videoClockEvaluate. The message handler itself touches nothing of the core. Ships on: no boot argument.
 IOService *gThermalService;            // retained from its publication to the stop
 IONotifier *gThermalPublished;         // the publication; removed at the stop
 IONotifier *gThermalInterest;          // its property messages; removed at the stop
 thread_call_t gVideoClockThermalCall;  // both triggers' one call
+IOLock *gVideoClockScheduleLock;       // notification entry never acquires the core-operation lock
+ThermalSchedule gVideoClockSchedule;
 SkinGuard gSkinGuard;                  // under the core-operation lock only
 uint64_t gThermalSeenSensors;          // the TSENS slots that carried a reading this boot (under the core-operation lock)
 unsigned long long gVideoClockThermalEvals;   // the thermal path's evaluations (machdep.piano_video_vt_state)
@@ -1674,7 +1676,7 @@ static uint32_t gpuSkinSysctl(const char *name, uint32_t fallback)
 static ThermalCap thermalCapNow()
 {
   ThermalCap t;
-  IOService *thermal = gThermalService;
+  IOService *thermal = __atomic_load_n(&gThermalService, __ATOMIC_ACQUIRE);
   if (!thermal) return t;   // no PianoThermal service: no cap
   OSObject *property = thermal->copyProperty("ThermalState");
   const OSString *state = OSDynamicCast(OSString, property);
@@ -1729,6 +1731,35 @@ bool videoDdrEvaluate(uint32_t kbps)
   return true;
 }
 
+// Session transitions hold NativeOp. The short scheduling lock serializes
+// a last close's cancel with a notification, without taking NativeOp from IOKit.
+static void videoClockThermalActive(bool active)
+{
+  if (!gVideoClockScheduleLock) return;
+  IOLockLock(gVideoClockScheduleLock);
+  gVideoClockSchedule.setActive(active, [] {
+    if (gVideoClockThermalCall) thread_call_cancel(gVideoClockThermalCall);
+  });
+  IOLockUnlock(gVideoClockScheduleLock);
+}
+
+static void videoClockThermalKick(bool delayed = false)
+{
+  if (!gVideoClockScheduleLock) return;
+  IOLockLock(gVideoClockScheduleLock);
+  gVideoClockSchedule.requestEvaluation([delayed] {
+    if (!gVideoClockThermalCall) return;
+    if (delayed) {
+      uint64_t deadline = 0;
+      clock_interval_to_deadline(kVideoClockThermalMs, kMillisecondScale, &deadline);
+      thread_call_enter_delayed(gVideoClockThermalCall, deadline);
+    } else {
+      thread_call_enter(gVideoClockThermalCall);
+    }
+  });
+  IOLockUnlock(gVideoClockScheduleLock);
+}
+
 // One evaluation (the thread call's body below and the open/close paths call it): the core must be up with its firmware and not
 // quarantined (a failed core is not touched). A change that fails (a corner vote, a latch) is counted and noted by setOpp; the
 // sessions run on at the operating point the core keeps. On top of the load, the thermal cap (thermalCapNow above). `thermal`
@@ -1736,20 +1767,21 @@ bool videoDdrEvaluate(uint32_t kbps)
 static void videoClockEvaluate(bool thermal = false)
 {
   auto &core = gBringup;
-  if (!core.firstHfi || core.quarantineReason || !core.domainPowerReady()) return;
+  if (!core.firstHfi || core.quarantineReason || !core.domainPowerReady()) {
+    videoClockThermalActive(false);
+    return;
+  }
   const ClockLoad l = coreLoad();
+  videoClockThermalActive(l.sessions != 0);
+  if (thermal && !l.sessions) return;    // an already-running call can arrive after the last close
   __atomic_store_n(&gVideoMemKbps, uint64_t(l.kbps), __ATOMIC_RELAXED);
   const bool ddrReady = videoDdrEvaluate(l.kbps);
   if (thermal) __atomic_add_fetch(&gVideoClockThermalEvals, 1ull, __ATOMIC_RELAXED);
   gVideoClockWanted = oppForLoad(l.hz);
-  (void)core.power.setOpp(gVideoClockWanted, l.sessions, l.hz, thermalCapNow());
-  // The 5 s tick: the evaluation that ran last arms it while a point could come down or a cap could lift (VideoSurvey.h
-  // thermalTickAgain); at OPP 0 with no cap nothing arms it and it dies out.
-  if (gVideoClockThermalCall && (!ddrReady || thermalTickAgain(core.pst.opp, core.pst.thermalCap))) {
-    uint64_t deadline = 0;
-    clock_interval_to_deadline(kVideoClockThermalMs, kMillisecondScale, &deadline);
-    thread_call_enter_delayed(gVideoClockThermalCall, deadline);
-  }
+  // Last close drops clock and DDR demand synchronously. Failed DDR updates
+  // stay pending for the next session's evaluation.
+  (void)core.power.setOpp(gVideoClockWanted, l.sessions, l.hz, l.sessions ? thermalCapNow() : ThermalCap{});
+  if (l.sessions && (!ddrReady || thermalTickAgain(core.pst.opp, core.pst.thermalCap))) videoClockThermalKick(true);
 }
 // The last line of machdep.piano_video_vt_state (PianoVideoSysctl.cpp appends it to the VT host's text, so the existing fields
 // keep their places): the operating point the core runs, the changes counted, the last load and the video-mem bandwidth needed;
@@ -1775,7 +1807,7 @@ extern "C" void piano_video_clock_report(char *text, unsigned long size)
 static IOReturn thermalInterest(void *, void *, UInt32 messageType, IOService *, void *, vm_size_t)
 {
   if (messageType != kIOMessageServicePropertyChange) return kIOReturnUnsupported;
-  if (gVideoClockThermalCall) (void)thread_call_enter(gVideoClockThermalCall);
+  videoClockThermalKick();
   return kIOReturnSuccess;
 }
 static void videoClockThermalFire(thread_call_param_t, thread_call_param_t)
@@ -1787,16 +1819,20 @@ static void videoClockThermalFire(thread_call_param_t, thread_call_param_t)
 static bool thermalPublished(void *, void *, IOService *service, IONotifier *)
 {
   IOService *empty = nullptr;
-  if (!__atomic_compare_exchange_n(&gThermalService, &empty, service, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return true;
   service->retain();
+  if (!__atomic_compare_exchange_n(&gThermalService, &empty, service, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    service->release();
+    return true;
+  }
   gThermalInterest = service->registerInterest(gIOGeneralInterest, &thermalInterest, nullptr, nullptr);
   note("video clock: watching PianoThermal (its state and report messages re-evaluate the thermal cap)");
-  if (gVideoClockThermalCall) (void)thread_call_enter(gVideoClockThermalCall);
+  videoClockThermalKick();
   return true;
 }
 void videoClockThermalStart()
 {
-  if (!gVideoClockThermalCall)
+  gVideoClockScheduleLock = IOLockAlloc();
+  if (gVideoClockScheduleLock)
     gVideoClockThermalCall = thread_call_allocate_with_options(videoClockThermalFire, nullptr, THREAD_CALL_PRIORITY_KERNEL,
                                                                THREAD_CALL_OPTIONS_ONCE);
   OSDictionary *match = IOService::serviceMatching("PianoThermal");
@@ -1808,24 +1844,29 @@ void videoClockThermalStart()
 // evaluation), then the service.
 void videoClockThermalStop()
 {
-  if (gThermalInterest) {
-    gThermalInterest->remove();
-    gThermalInterest = nullptr;
-  }
   if (gThermalPublished) {
     gThermalPublished->remove();
     gThermalPublished = nullptr;
   }
-  thread_call_t call = gVideoClockThermalCall;
-  gVideoClockThermalCall = nullptr;
+  if (gThermalInterest) {
+    gThermalInterest->remove();
+    gThermalInterest = nullptr;
+  }
+  thread_call_t call;
+  {
+    NativeOp op;
+    videoClockThermalActive(false);
+    call = gVideoClockThermalCall;
+    gVideoClockThermalCall = nullptr;
+    if (gVideoClockScheduleLock) IOLockFree(gVideoClockScheduleLock);
+    gVideoClockScheduleLock = nullptr;
+  }
   if (call) {
     thread_call_cancel_wait(call);
     thread_call_free(call);
   }
-  if (gThermalService) {
-    gThermalService->release();
-    gThermalService = nullptr;
-  }
+  NativeOp op;
+  if (auto *service = __atomic_exchange_n(&gThermalService, nullptr, __ATOMIC_ACQ_REL)) service->release();
 }
 
 // The caller holds the core-op lock from reservation lookup to OPEN; queued HFI waits may yield it.
@@ -2140,6 +2181,7 @@ static int closeNativeEncoder(uint32_t sid, enc::RetiredInputs &retired)
     }
   } else slot = {};
   gNative.closed(index, rc && core.dmaHeld, rc);
+  if (core.quarantineReason) videoClockThermalActive(false);
   piano_video_native_wake();
   return rc;
 }
@@ -2905,6 +2947,7 @@ extern "C" int piano_video_native_close(uint32_t sid, bool *dmaStopped)
   } else note("V5 native close session %08x result 0 no-input 1 firmware-open %u DMA 0", sid,unsigned(gBringup.firstHfi));
   // Allocation refusal left no owner and never reached firmware.
   gNative.closed(slot,rc && held,rc);
+  if (gBringup.quarantineReason) videoClockThermalActive(false);
   if (dmaStopped) *dmaStopped = closed;
   return rc;
 }

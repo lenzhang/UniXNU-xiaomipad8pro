@@ -284,6 +284,23 @@ constexpr uint32_t kVideoClockThermalMs = 5000;   // the re-evaluation's period
 // The re-evaluation runs every kVideoClockThermalMs while an operating point could come down or a cap could lift: a core above
 // OPP 0, or a cap in force. At OPP 0 with no cap the tick stops (an open, a close or a PianoThermal message starts it again).
 inline bool thermalTickAgain(int opp, int thermalCap) { return opp > 0 || thermalCap >= 0; }
+
+// The driver serializes notification entry, timer entry and cancellation.
+// Changing the session count to zero closes both ways of queueing work.
+struct ThermalSchedule {
+  bool active = false;
+
+  template<class Cancel> void setActive(bool hasSessions, Cancel cancel)
+  {
+    if (active && !hasSessions) cancel();
+    active = hasSessions;
+  }
+
+  template<class Queue> void requestEvaluation(Queue queue) const
+  {
+    if (active) queue();
+  }
+};
 inline const char *thermalDieName(ThermalDie d)
 {
   switch (d) {

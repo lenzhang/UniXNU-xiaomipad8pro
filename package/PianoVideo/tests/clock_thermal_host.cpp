@@ -11,7 +11,7 @@
 //     corners) and back to 533 when the state is normal; critical and an incomplete poll likewise; warm changes nothing; one
 //     stream writes nothing; a latch not acknowledged is no thermal lower; a not powered core is not touched; without PianoThermal
 //     the ladder is the load's own.
-// The 5 s tick's rule (thermalTickAgain) is pinned; the message handler that schedules it is IOKit's and is not on the host.
+// The scheduling gate is exercised with a modeled thread call.
 // c++ -std=c++20 -Wall -Wextra -Werror -I.. -I../../include clock_thermal_host.cpp -o /tmp/clock_thermal_host && /tmp/clock_thermal_host
 #include "ClockModel.h"
 
@@ -452,15 +452,44 @@ static void sequenceTests()
   }
 }
 
+static void schedulingTests()
+{
+  ThermalSchedule work;
+  bool pending = false;
+  unsigned calls = 0, cancels = 0;
+  const auto queue = [&] { pending = true; ++calls; };
+  const auto cancel = [&] { pending = false; ++cancels; };
+
+  // Publication and temperature notifications at boot or on an idle core.
+  work.requestEvaluation(queue);
+  CHECK(!pending && calls == 0);
+  work.setActive(true, cancel);
+  work.requestEvaluation(queue);   // active session's thermal notification
+  CHECK(pending && calls == 1);
+  work.setActive(true, cancel);    // another session stays open
+  CHECK(pending && cancels == 0);
+  work.setActive(false, cancel);   // last close cancels a pending notification
+  work.requestEvaluation(queue);
+  CHECK(!pending && calls == 1 && cancels == 1);
+
+  work.setActive(true, cancel);    // reopen while the live cap calls for a tick
+  if (thermalTickAgain(0, 0)) work.requestEvaluation(queue);
+  CHECK(pending && calls == 2);
+  work.setActive(false, cancel);   // cancel the delayed tick, too
+  if (thermalTickAgain(0, 0)) work.requestEvaluation(queue);  // stale cap cannot rearm
+  CHECK(!pending && calls == 2 && cancels == 2);
+}
+
 int main()
 {
   capTests();
   bandTests();
   sequenceTests();
+  schedulingTests();
   if (!failures)
     std::puts("video clock thermal cap PASS: capped on passive, critical, an incomplete poll or the GPU's skin band, else the "
               "load's point; the band with PianoA830's tables and hysteresis, an unknown reading keeps a cap and never lifts one; "
               "8x AVC 4K30 at 533 goes to 240 under a passive die (PLL0, then the corners) and back; warm and no service change "
-              "nothing");
+              "nothing. Zero sessions cancel thermal work and do not rearm a timer");
   return failures ? 1 : 0;
 }
