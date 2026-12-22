@@ -2814,6 +2814,46 @@ count_instructions(nir_shader *shader)
    return count;
 }
 
+/* Word s.comp of a ballot over wave lanes. The span is at most 64 bits, so
+ * words 2 and 3 are zero even though the 64-bit shift would be undefined. */
+static void
+check_coop_ballot_words(void)
+{
+   nir_builder b = fixture();
+   b.shader->info.workgroup_size[0] = 64;
+   nir_def *ballot = nir_ballot(&b, 4, 32, nir_imm_true(&b));
+
+   const struct {
+      unsigned wave, word1;
+      uint64_t expected[4];
+   } cases[] = {
+      {1, 0, {1, 0, 0, 0}},
+      {32, 0, {3, 0, 0, 0}},
+      {63, 1u << 30, {3, 1u << 30, 0, 0}},
+      {64, 1u << 31, {3, 1u << 31, 0, 0}},
+   };
+   for (unsigned c = 0; c < ARRAY_SIZE(cases); ++c) {
+      struct coop_lanes lanes = {0};
+      lanes.words[0] = 3u; /* bits 0 and 1 */
+      lanes.words[1] = cases[c].word1;
+      for (unsigned comp = 0; comp < 4; ++comp) {
+         unsigned budget = 16;
+         uint64_t value = 0;
+         CHECK(coop_value(nir_get_scalar(ballot, comp), 0, cases[c].wave, &lanes,
+                          &budget, &value));
+         CHECK(value == cases[c].expected[comp]);
+      }
+   }
+
+   struct coop_lanes all = {.words = {~0u, ~0u, 0, 0}};
+   uint64_t bits;
+   CHECK(coop_ballot_bits(&all, 64, 0, 0, 0, &bits) && bits == 0);
+   CHECK(coop_ballot_bits(&all, 64, 0, 0, 1, &bits) && bits == 1);
+   CHECK(coop_ballot_bits(&all, 64, 0, 0, 63, &bits) && bits == 0x7fffffffffffffffull);
+   CHECK(coop_ballot_bits(&all, 64, 0, 0, 64, &bits) && bits == ~0ull);
+   ralloc_free(b.shader);
+}
+
 /* Word lane >> 5 of the ballot, as the translator selects it. */
 static nir_def *
 coop_word(nir_builder *b, nir_def *ballot, nir_def *lane)
@@ -3248,6 +3288,7 @@ int main(void)
    check_modular(16, 2, 65535, false);
    check_modular(3, 16, 65535, false);
    check_modular(3, 2, 255, false);
+   check_coop_ballot_words();
    /* rows A, rows B, 64-bit counters, ballot rank, hoisted guard, tail barrier */
    const struct coop_shape coop_shapes[] = {
       {16, 16, false, false, true, true},

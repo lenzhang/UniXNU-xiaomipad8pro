@@ -505,7 +505,8 @@ coop_value(nir_scalar s, unsigned x, unsigned wave, const struct coop_lanes *lan
          uint64_t bits;
          if (s.comp >= 4 || !coop_ballot_bits(lanes, wave, x, 0, wave, &bits))
             return false;
-         *out = (bits >> (32 * s.comp)) & 0xffffffffu;
+         /* A subgroup ballot spans at most 64 bits: words 2 and 3 are zero. */
+         *out = s.comp < 2 ? (bits >> (32 * s.comp)) & 0xffffffffu : 0;
          return true;
       }
       case nir_intrinsic_reduce: {
