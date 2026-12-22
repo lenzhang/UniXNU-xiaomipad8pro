@@ -5685,10 +5685,10 @@ void reg11dEvent(const uint8_t *payload, uint32_t length)
 
 // One ladder turn: the outstanding transaction's outcome, then the association's edges. `stopping` keeps a teardown's
 // edge from waiting for the next turn (the stop goes out while the vdev can still take it).
-bool reg11dTurn(bool stopping)
+void reg11dTurn(bool stopping)
 {
   Reg11d *s = gReg11d;
-  if (!s || !gArgs.reg11d) return true;
+  if (!s || !gArgs.reg11d) return;
   const bool service = gLink.caps.bitmapSeen && wmiServiceSeen(gLink.caps.serviceBitmap, kWmiService11dOffload);
   if (gArgs.reg11d == kReg11dModeOn) {   // mode 2 decides from the scan itself; the firmware's service bit plays no part
     if (service && !s->service) {
@@ -5731,9 +5731,7 @@ bool reg11dTurn(bool stopping)
     const uint32_t n = wmiBuild11dScanStop(w, command, sizeof command, gSta.options.vdevId);
     const int rc = n ? linkSendWmi(gLink, command, n) : -1;
     note("wifi-11d: the association ended: the 11d scan %s", rc == 1 ? "is off" : "stop was lost (not repeated)");
-    return rc == 1;
   }
-  return true;
 }
 
 void portEnqueue(const uint8_t *message, uint32_t length);   // the port's outbox (level 8's threads); defined below
@@ -10023,11 +10021,12 @@ IOReturn PianoWifi::setPowerState(unsigned long state, IOService *)
 {
   if (gArgs.level >= 8 && gScanLock) {
     IOLockLock(gScanLock);
-    if (wowTerminal()) {
+    if (wowTerminal() || (__atomic_load_n(&gLadderState, __ATOMIC_ACQUIRE) == kLadderFinished && !chipCleanupNeeded())) {
       IOLockUnlock(gScanLock);
       return pianopower::kAckNow;
     }
     if (state == pianopower::kOff) {
+      gStopWhy = "suspend";
       gSleepRequestedAt = nowMs();
       const uint64_t deadline = gSleepRequestedAt + 3500;
       const uint32_t n = __atomic_add_fetch(&gSleeps, 1u, __ATOMIC_RELEASE);

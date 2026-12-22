@@ -170,7 +170,13 @@ bool wowMhiTxIdle()
 
 __attribute__((noinline)) bool wowQuiesceScan(uint64_t until)
 {
-  if (!reg11dTurn(true)) return false;
+  if (gReg11d && gReg11d->scan) {
+    WmiWriter w;
+    auto &command = gWowCommand;
+    const auto bytes = wmiBuild11dScanStop(w, command, sizeof command, gSta.options.vdevId);
+    if (!wowSend(command, bytes, until)) return false;
+  }
+  if (gReg11d) gReg11d->association(false);
   return wowWait(until, [] {
     const uint64_t now = nowMs();
     cancelBgScan(now);
