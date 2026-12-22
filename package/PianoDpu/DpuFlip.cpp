@@ -41,7 +41,7 @@
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 #include <vm/memory_types.h>
-#include "../include/PianoRam.h"   // the PA domain: piano_ram_page_managed (IMPL-WP3); after the mach headers (ppnum_t)
+#include "../include/PianoRam.h"   // piano_ram_page_managed (IMPL-WP3), piano_memory_wimg_generation; after the mach headers (ppnum_t)
 #include "DpuFlip.h"
 #include "DpuFlipKernel.h"
 #include "DpuDpKernel.h"
@@ -52,7 +52,6 @@ extern "C" task_t kernel_task;
 extern "C" volatile int32_t piano_dpu_stage;
 extern "C" vm_offset_t phystokv_range(uint64_t pa, vm_size_t *length);
 extern "C" unsigned pmap_cache_attributes(ppnum_t pn);
-extern "C" uint64_t piano_memory_wimg_generation(IOMemoryDescriptor *memory);   // k27 0174 (piano_vm_kpi.h)
 
 class IOSurface;
 #if PIANO_DPU_IOSURFACE_CACHE_MODE

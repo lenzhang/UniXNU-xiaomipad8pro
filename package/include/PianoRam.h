@@ -27,6 +27,8 @@
 //                                      thread and retries once; it replaces a call into another driver (PianoVideo used to ask
 //                                      PianoA830 through "piano-gpu-reclaim-memory").
 //   piano_mem_ledger_register(row)        the driver's row of machdep.piano_mem (PianoMem.h), filled from its counters.
+// and 0174:
+//   piano_memory_wimg_generation(memory)  a value that changes when the VM changes the cache attribute of a page of prepared memory.
 //
 // Three questions, three answers:
 //   managed      may this page be given to hardware (scanout, a DMA arena, an SMMU leaf)?   pageManaged()
@@ -404,8 +406,11 @@ extern int arm_is_dram_address(uint64_t addr);               /* the PA is inside
 #define is_dram_addr(addr) arm_is_dram_address((uint64_t)(addr))
 #endif
 
-/* ---- the KPI, as the kernel exports it (k27 0136 and 0139, osfmk/arm64/piano_vm_kpi.h). A kext links these symbols;
+/* ---- the KPI, as the kernel exports it (k27 0136, 0139 and 0174, osfmk/arm64/piano_vm_kpi.h). A kext links these symbols;
  * check-kext-imports.py proves it. ---- */
+#if defined(KERNEL)
+class IOMemoryDescriptor;
+#endif
 extern "C" {
 bool piano_ram_page_managed(ppnum_t pn);
 #if defined(KERNEL)
@@ -432,6 +437,11 @@ inline kern_return_t piano_vm_pressure_unregister_bytes(piano_vm_pressure_bytes_
  * the pass holds no lock across a call and the handlers take their own locks by try-lock only. The caller retries once and counts
  * its ledger row's refused-memory= when that fails too. */
 uint64_t piano_vm_pressure_reclaim(uint32_t below_class, uint64_t want_bytes);
+/* k27 0174: the generation of the cache attributes of the memory the descriptor has prepared. Two equal values other than 0, read
+ * under one prepare(), mean that the VM changed the attribute of none of its pages in between; 0 is no answer (not prepared, no VM
+ * object's memory, or being changed). Read it before the pages' attributes, and keep what they were with the value read before. It takes no
+ * lock. A page whose attribute a driver sets itself (pmap_set_cache_attributes) is not counted. */
+uint64_t piano_memory_wimg_generation(IOMemoryDescriptor *memory);
 #endif
 }
 
