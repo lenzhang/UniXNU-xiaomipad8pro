@@ -12,10 +12,10 @@ constexpr const char* directScheduleNames[] = {
     "retire_poll_late_us", "retire_group_tail_lag_us", "wait_until_scheduled_us"
 };
 enum class DirectScheduleReason : unsigned {
-    unknown, existingIssue, declaredIssue, undeclaredWrites, sideCompute, staging, cpuAcquire, count
+    unknown, existingIssue, sideCompute, staging, count
 };
 constexpr const char* directScheduleReasonNames[] = {
-    "unknown", "existing_issue", "declared_issue", "undeclared_writes", "side_compute", "staging", "cpu_acquire"
+    "unknown", "existing_issue", "side_compute", "staging"
 };
 static_assert(std::size(directScheduleReasonNames) == unsigned(DirectScheduleReason::count));
 constexpr std::array<uint64_t, 9> directScheduleLimits = {

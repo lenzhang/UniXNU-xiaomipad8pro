@@ -57,6 +57,10 @@ struct HostImport {
             std::memcpy(logical, gpu, bytes);
     }
 
+    // The GPU's bytes reach the caller's pages only in sync(true), after retirement: a kernel
+    // fence on the job does not make them visible to another CPU reader.
+    bool needs_acquire() const { return staging || !coherent; }
+
     std::byte* logical;
     size_t bytes;
     bool coherent;

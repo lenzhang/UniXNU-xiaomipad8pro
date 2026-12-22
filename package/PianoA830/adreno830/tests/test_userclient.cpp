@@ -1487,7 +1487,7 @@ int main(int argc,char **argv)
         NativeAdrenoAbiBoAllocReply imported{};
         NativeAdrenoAbiBoImport bad{0x10000001,8192,0};
         CHECK(p.client.importBo(&bad,task,&imported)==kIOReturnBadArgument && !imported.handle);
-        bad={0x10000000,0};CHECK(p.client.importBo(&bad,task,&imported)==kIOReturnBadArgument);
+        bad={0x10000000,0,0};CHECK(p.client.importBo(&bad,task,&imported)==kIOReturnBadArgument);
         NativeAdrenoAbiBoImport request_{0x10000000,4*4096,0};
         CHECK(p.client.importBo(&request_,nullptr,&imported)==kIOReturnBadArgument);
         const unsigned before=fixture.imports_live;
