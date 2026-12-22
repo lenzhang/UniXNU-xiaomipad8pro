@@ -161,6 +161,16 @@ struct LayerRoles {
       if (role(i) == SlotKind::cursor) pick = i;
     return pick;
   }
+
+  // The one changed slot keeps its existing role and references. ResolveInto
+  // also writes the pass-through slot (or the pending low-slot desktop).
+  bool keepsCursorImage(uint32_t mask, unsigned slot, const void *glyph, const LayerState &layers) const
+  {
+    if (slot == kNoSlot || mask != (1u << slot) || !glyph || glyph != layers.surface[1])
+      return false;
+    return slot >= kFirstPassThroughSlot ? glyph == layers.surface[slot] :
+           role(kFirstPassThroughSlot) != SlotKind::none || !layers.surface[kFirstPassThroughSlot];
+  }
   uint32_t readyRoles() const
   {
     uint32_t ready = 0;
@@ -242,6 +252,21 @@ struct LayerRoles {
     SwapLayers out;
     resolveInto(out, in, kinds, retained, ready);
     return out;
+  }
+};
+
+struct CursorHoldImage {
+  const void *surface = nullptr, *memory = nullptr;
+  uint32_t seed = 0;
+  Rect glyph;
+
+  bool permitsMove(const void *image, const void *backing, uint32_t unlockSeed, int32_t x, int32_t y, uint32_t width,
+                   uint32_t height) const
+  {
+    // A clipped glyph can require source register writes or a mixer update.
+    const int64_t left = int64_t(x) + glyph.x, top = int64_t(y) + glyph.y;
+    return image && image == surface && backing && backing == memory && seed == unlockSeed &&
+           !glyph.empty() && left >= 0 && top >= 0 && left + glyph.w <= width && top + glyph.h <= height;
   }
 };
 // NativeGopDisplay keeps one in the padding before its pointer-aligned members (the class is at the 16 KiB kalloc_type limit).

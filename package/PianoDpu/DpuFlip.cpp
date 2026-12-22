@@ -1159,8 +1159,10 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, void *dire
   const auto kind = reinterpret_cast<uintptr_t>(handoff);
   const bool direct = kind == kPianoDpuFlipDirect;
   const bool scale = kind == kPianoDpuScalePrepare || kind == kPianoDpuScalePresent;
-  if (kind == kPianoDpuFlipCursor) {
-    if (!r || r->size < sizeof(PianoDpuCursorRequest) || r->version != kPianoDpuCursorVersion) {
+  const bool cursorMove = kind == kPianoDpuFlipCursorMove;
+  if (kind == kPianoDpuFlipCursor || cursorMove) {
+    const uint32_t version = cursorMove ? kPianoDpuCursorMoveVersion : kPianoDpuCursorVersion;
+    if (!r || r->size < sizeof(PianoDpuCursorRequest) || r->version != version) {
       *result = kIOReturnBadArgument;
       return true;
     }
@@ -1171,7 +1173,7 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, void *dire
     if (cursor.op == PianoDpuCursorOp::update && gPanelPaused)
       cursor.result = PianoDpuCursorResult::paused;
     else if (cursor.op != PianoDpuCursorOp::update || __atomic_load_n(&gServing, __ATOMIC_ACQUIRE))
-      gFlipper.requestCursor(cursor);
+      gFlipper.requestCursor(cursor, cursorMove);
     else
       flip::Flipper<KernelHw>::cursorNotServing(cursor);   // not serving: "off" (copy fallback), never the zero result "shown"
     if (dp::dpScanoutBlocksDirect() && !cursorYieldRequested()) IOLockWakeup(lock, &gFlipper, false);

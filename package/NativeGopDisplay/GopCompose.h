@@ -463,9 +463,16 @@ struct Job {
   uint8_t scanoutActive = 0, scanoutChanged = 0;  // raw IOMFB slot masks before the cursor policy
   bool scanoutFullscreen = false, scanoutFamilyReady = false;
   bool gpuRepair = false; // rebuild the firmware framebuffer after an expired writer retires
+  bool cursorPositionOnly = false;   // the overlay change only moves an already mapped DMA4 image
   ScanoutSource scanout[2];  // both supported layers, including unchanged layers
   uint32_t scaledWidth = 0, scaledHeight = 0;
+
+  bool onlyCursorPosition() const { return kind == kCursor && cursorPositionOnly; }
 };
+inline bool intermediateRefresh(const Job &job)
+{
+  return job.refresh && !job.last && !job.frameAll && !job.gpuRepair;
+}
 // A waiting job and a newer one: the newer state, the larger kind, a refresh only if both were, the fence of whichever has one, the
 // union of what both had to compose of layer 0 (the frames merged were never drawn, so each one's change is still to show).
 inline Job mergeJobs(const Job &older, const Job &newer)
@@ -474,16 +481,18 @@ inline Job mergeJobs(const Job &older, const Job &newer)
   // An intermediate countdown refresh (not tick 30 / forced / gpuRepair) carries no new base frame;
   // merging a cursor move over it keeps the job cursor-only so it neither forces a full-panel copy
   // nor turns a flip-mode cursor move into a base reshow.
-  const bool intermediateRefresh = older.refresh && !older.last && !older.frameAll && !older.gpuRepair;
-  if (older.kind > j.kind && !(intermediateRefresh && newer.kind == Job::kCursor)) j.kind = older.kind;
+  if (older.kind > j.kind && !(intermediateRefresh(older) && newer.kind == Job::kCursor)) j.kind = older.kind;
   j.refresh = older.refresh && newer.refresh;
   j.last = j.refresh && (older.last || newer.last);
   j.gpuRepair = j.refresh && (older.gpuRepair || newer.gpuRepair);
-  if (!newer.fenced && older.fenced) {
+  j.overlayChanged = older.overlayChanged || newer.overlayChanged;
+  j.cursorPositionOnly = j.overlayChanged && (!older.overlayChanged || older.cursorPositionOnly) &&
+                         (!newer.overlayChanged || newer.cursorPositionOnly);
+  if (!newer.fenced && older.fenced && !j.onlyCursorPosition()) {
     j.fenced = true;
     j.fence = older.fence;
+    if (newer.cursorPositionOnly) j.surfaceFenceGlobal = older.surfaceFenceGlobal;
   }
-  j.overlayChanged = older.overlayChanged || newer.overlayChanged;
   // A cursor-only update can overtake a desktop swap waiting for the worker.
   // Carry the base change and its rectangle proof into the combined job.
   j.scanoutChanged |= older.scanoutChanged;

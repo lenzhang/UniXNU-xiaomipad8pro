@@ -1017,8 +1017,9 @@ class Flipper {
     }
   }
 
+  enum class CursorUpdate { sync, async, position };
   Latch present(const Target *frame, uint32_t flush, bool requireFrame, const overlay::CursorTarget *cursor,
-                PianoDpuCursorResult *result, bool flushCursor = false, bool asyncCursor = false)
+                PianoDpuCursorResult *result, bool flushCursor = false, CursorUpdate update = CursorUpdate::sync)
   {
     using Result = PianoDpuCursorResult;
     refreshCursorAsync();
@@ -1038,8 +1039,12 @@ class Flipper {
     // Same-slot visible cursor-only update: write the cursor SSPP shadow registers and set CTL_FLUSH bit 13
     // asynchronously without waiting for VBlank (matching drm/msm legacy cursor plane updates). Show, hide,
     // glyph-slot switch, base flips, and a stuck prior async flush stay synchronous.
-    const bool doAsync = asyncCursor && !frame && !flush && !requireFrame && !retire && !cursorStaged &&
+    const bool doAsync = update != CursorUpdate::sync && !frame && !flush && !requireFrame && !retire && !cursorStaged &&
                          cursorMask == overlay::kCursorFlush && cursor && cursor->visible() && !asyncStuck;
+    if (update == CursorUpdate::position && !doAsync) {
+      if (result) *result = Result::latch;
+      return {.ok = false};
+    }
     // A pending flush can latch between any two shadow writes. Drain it before replacing a source word: a clipped mix of
     // old SRC_XY and new SRC_SIZE (or a new address/stride) can fetch beyond the glyph and its four guard pages.
     const bool rewritesCursorSource = cursorMask && cursor->visible() &&
@@ -1567,7 +1572,7 @@ class Flipper {
     if (s == slots.shown && !bootPending && current.video.scaled() == t.video.scaled() && current.ubwc == t.ubwc &&
         (!(cfg.cleanSkip || cursor || t.ubwc) || sameTarget(current, t))) {
       Latch c{};
-      if (cursor) c = present(nullptr, 0, false, cursor, cursorResult, false, true);
+      if (cursor) c = present(nullptr, 0, false, cursor, cursorResult, false, CursorUpdate::async);
       r.flushMask = c.mask;   // a reshow flushes the cursor's bits alone (none without a cursor update)
       r.latchFrame = c.frame;
       if (cursor && !c.ok) {
@@ -1914,7 +1919,7 @@ class Flipper {
     hw.note("DMA4 cursor route refused: %s: read %08x expected %08x", name, why.read, why.expected);
   }
 
-  CursorResult mapCursor(PianoDpuCursorRequest &r, overlay::CursorTarget &next)
+  CursorResult mapCursor(PianoDpuCursorRequest &r, overlay::CursorTarget &next, bool positionOnly = false)
   {
     auto &g = r.glyph;
     if (g.format != kFourccBgra || g.planes > 1) return CursorResult::format;
@@ -1923,7 +1928,7 @@ class Flipper {
         g.rowBytes < g.width * 4 || g.rowBytes > 0xffff || g.rowBytes % kRowAlign || g.offset % kRowAlign ||
         !overlay::inside(glyph, uint32_t(g.width), uint32_t(g.height))) return CursorResult::size;
     next.rect = overlay::cursorRect(glyph, r.x, r.y);
-    if (!next.visible()) return CursorResult::shown;
+    if (!next.visible()) return positionOnly ? CursorResult::size : CursorResult::shown;
     constexpr unsigned maxPages = smmu::kCursorPages - smmu::kGuardPages;
     const uint64_t length = hw.surfaceLength(g), bytes = (g.height - 1) * g.rowBytes + g.width * 4;
     if (!g.memory) return CursorResult::mapping;
@@ -1939,6 +1944,7 @@ class Flipper {
       }
     }
     if (s == end) {
+      if (positionOnly) return CursorResult::mapping;
       for (unsigned i = first; i < end; ++i)
         if (!window(i).quarantined && int(i) != cursorShown.slot && int(i) != rec.cursorHeld) {
           s = i;
@@ -1972,6 +1978,15 @@ class Flipper {
     next.stride = uint32_t(g.rowBytes);
     next.slot = int(s);
     next.seed = r.glyphSeed;
+    if (positionOnly) {
+      // This request did not wait for a producer. It may touch OUT_XY only.
+      // The already installed window owns the glyph and backing reference.
+      if (!cursorShown.visible() || cursorShown.slot != next.slot || cursorShown.addr != next.addr ||
+          cursorShown.stride != next.stride || cursorShown.seed != next.seed || cursorShown.rect.src != next.rect.src)
+        return CursorResult::mapping;
+      r.cacheMode = hw.surfaceCacheMode(w.cookie);
+      return CursorResult::shown;
+    }
     next.pixelsChanged = r.imageChanged || cursorShown.slot != next.slot || cursorShown.addr != next.addr ||
                          cursorShown.stride != next.stride || cursorShown.seed != next.seed;
     if (next.pixelsChanged && !hw.surfaceDirectClean(tables.windowL3(s), w.pages, bytes, g.offset)) return CursorResult::clean;
@@ -1997,7 +2012,7 @@ class Flipper {
     return r.result = CursorResult::off;
   }
 
-  CursorResult prepareCursor(PianoDpuCursorRequest &r, overlay::CursorTarget &next)
+  CursorResult prepareCursor(PianoDpuCursorRequest &r, overlay::CursorTarget &next, bool positionOnly = false)
   {
     using R = CursorResult;
     if (!cursorDisplayOn || quarantined() || needsNativeCopy()) return R::paused;
@@ -2013,18 +2028,20 @@ class Flipper {
       r.routeReason = route.reason();
       return R::route;
     }
-    return r.glyph.surface ? mapCursor(r, next) : R::shown;
+    return r.glyph.surface ? mapCursor(r, next, positionOnly) : R::shown;
   }
 
-  CursorResult requestCursor(PianoDpuCursorRequest &r)
+  CursorResult requestCursor(PianoDpuCursorRequest &r, bool positionOnly = false)
   {
     using R = CursorResult;
     resetCursorOutcome(r);
     const bool leased = directBusy();
     const auto refuseCursor = [&](R reason) {
-      if (!leased) clearCursor();
+      if (!leased && !positionOnly) clearCursor();
       return r.result = reason;
     };
+    if (positionOnly && (r.op != PianoDpuCursorOp::update || r.flipFrame || !r.glyph.surface))
+      return r.result = R::mapping;
     if (r.op != PianoDpuCursorOp::update) {
       const bool ok = r.op == PianoDpuCursorOp::clear ? clearCursor() : cursorDisplay(r.op == PianoDpuCursorOp::displayOn);
       r.frame.flushMask = lastLatch.mask;   // the removal's flush (a display op without a visible cursor: none)
@@ -2035,7 +2052,7 @@ class Flipper {
         (leased && (r.flipFrame || directUncertain || (cfg.dpHoldsScanout && cfg.dpHoldsScanout()))))
       return r.result = R::direct;
     overlay::CursorTarget next;
-    const R prepared = prepareCursor(r, next);
+    const R prepared = prepareCursor(r, next, positionOnly);
     if (prepared != R::shown) return refuseCursor(prepared);
     const uint32_t mask = overlay::cursorFlush(cursorShown, next);
     const bool moved = overlay::cursorMoved(cursorShown, next, mask);
@@ -2049,10 +2066,12 @@ class Flipper {
         return refuseCursor(reason);
       }
     } else {
-      const Latch l = present(nullptr, 0, false, &next, &r.result, false, true);
+      const Latch l = present(nullptr, 0, false, &next, &r.result, false,
+                              positionOnly ? CursorUpdate::position : CursorUpdate::async);
       r.frame.flushMask = l.mask;   // the cursor's own flush: its pipe's bit, or the mixer stage's with a show or a hide
       r.frame.latchFrame = l.frame;
       if (!l.ok) {
+        if (positionOnly && !l.mask) return r.result;
         if (leased) directUncertain = directFailed = true;
         else if (!l.readback) {
           // A latch that did not come: this update is dropped (refused; the plane goes off below and the caller composes the

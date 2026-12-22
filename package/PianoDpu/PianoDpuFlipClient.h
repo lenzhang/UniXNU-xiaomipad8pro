@@ -69,6 +69,10 @@ constexpr uintptr_t kPianoDpuFlipDirect = 2;
 // composed RGB pixels at the start of the inherited splash region.
 constexpr uintptr_t kPianoDpuScalePrepare = 3, kPianoDpuScalePresent = 4;
 constexpr uintptr_t kPianoDpuFlipCursor = 5;
+// Reposition the existing cursor mapping only. The separate version also
+// prevents an older provider from interpreting this selector as a base flip.
+constexpr uintptr_t kPianoDpuFlipCursorMove = 8;
+constexpr uint32_t kPianoDpuCursorMoveVersion = 2;
 // The fullscreen-video flip (docs/drivers/dpu.md, "YUV base plane, increment 2"): a PianoDpuVideoRequest. Inert unless piano-dpu-yuv=1
 // (both kexts read the boot-arg; NativeGopDisplay also mirrors it in machdep.piano_dpu_yuv). PianoDpu answers kPianoDpuFlipOff
 // without it, so a caller that asks anyway changes nothing. Default stays 0 until two-plane windowed 420v underlay exists: QuartzCore
