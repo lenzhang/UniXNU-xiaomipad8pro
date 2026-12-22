@@ -1559,7 +1559,7 @@ static void testThreads()
         }
         std::this_thread::sleep_for(std::chrono::microseconds(rng() % 200));
         contextSwitch(CONTEXT_SWITCH, cpu, mach_absolute_time(), 0, &t.data, &idle, nullptr, nullptr);
-        std::this_thread::sleep_for(std::chrono::microseconds(rng() % 1500));
+        std::this_thread::sleep_for(std::chrono::microseconds(rng() % (rng() % 4 ? 1500 : 20000)));
         calls += 2 + quanta;
       }
     });
@@ -1585,7 +1585,7 @@ static void testThreads()
   worker.join();
   std::printf("  threads: %llu callbacks, %u load events, %u load samples, %u sweeps\n", (unsigned long long)calls.load(), gLoadKicks, thermal->loadSamples_,
               gSensorPolls);
-  CHECK(calls > 1000 && gLoadKicks > 3 && thermal->loadSamples_ > 200 && gSensorPolls >= 1);
+  CHECK(calls > 200 && gLoadKicks && thermal->loadSamples_ > 50 && gSensorPolls >= 1);
   unregisterPerfcontrol(thermal->sched_);
   gThreads = false;
 }

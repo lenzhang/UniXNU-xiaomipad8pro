@@ -3,7 +3,8 @@
 """Build and run thermal_events.cpp around the shipped text of the thermal thread's functions.
 
   test_thermal_events.py              the virtual-clock scenes (PIANO_THERMAL_HOST_SANITIZE=1: with ASan and UBSan)
-  test_thermal_events.py --threads    callbacks, thread, kicks and the sysctl's reader as real threads under ThreadSanitizer
+  test_thermal_events.py --threads    callbacks, thread, kicks and the sysctl's reader as real threads under ThreadSanitizer, then
+                                      uplow_host --threads (the interrupt's handler and the thread) in the same way
   test_thermal_events.py --mutants    one fault at a time in copies of the sources; every one must fail the scenes
 """
 import argparse
@@ -222,7 +223,10 @@ def main():
         if built.returncode:
             sys.exit(built.stdout)
         if args.threads:
-            return subprocess.run([out / 'thermal_events', '--threads'], timeout=600).returncode
+            uplow = shlex.split(os.environ.get('CXX', 'c++')) + ['-std=c++20', '-O2', *sanitize, '-I', THERMAL, '-I', PACKAGE / 'include',
+                                                                 TESTS / 'uplow_host.cpp', '-o', out / 'uplow_host']
+            subprocess.run(uplow, check=True)
+            return max(subprocess.run([out / name, '--threads'], timeout=600).returncode for name in ('thermal_events', 'uplow_host'))
         return run_scenes(out / 'thermal_events', args.scenes)
 
 

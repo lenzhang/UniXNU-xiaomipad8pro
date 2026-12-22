@@ -10,10 +10,12 @@
 # API), and with the DT AdcChannels.h's map against the ADC node (tooling/k27/check-adc-map.py); PianoThermalAdc.cpp is the kext's
 # second object. The uplow interrupt (piano-thermal-irq, docs/drivers/thermal.md section 13): package/common's PianoIrq.h tests,
 # tests/uplow_host.cpp (TsensIrq.h against a model of the controllers and a level line), with the DT TsensIrq.h's SPI table against
-# the TSENS nodes (tooling/k27/check-tsens-irq.py); PianoThermalIrq.cpp is the third object.
+# the TSENS nodes (tooling/k27/check-tsens-irq.py); PianoThermalIrq.cpp is the third object. tests/test_thermal_events.py runs the
+# thermal thread's own functions, cut out of PianoThermal.cpp, against a virtual clock and the scheduler's event rates.
 #   environment: PIANO_K27_SDK (or legacy PIANO_K27_TREE), K27_OBJ (default k27-native-obj), CXX (host compiler
 #                for the tests, default c++), K27_KERNEL (for the import check; skipped when absent),
-#                PIANO_THERMAL_HOST_SANITIZE=1 (ASan + UBSan for the host fixtures)
+#                PIANO_THERMAL_HOST_SANITIZE=1 (ASan + UBSan for the host fixtures; then also the threads under TSan and
+#                the list of faults the event fixture must find)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 . "$D/tooling/k27/k27-sdk-env.sh"
@@ -39,6 +41,11 @@ for fixture in "$P"/tests/*_host.cpp; do
     -I "$P" -I "$D/package/include" -I "$RPMH_DIR" "${inputs[@]}" -o "$O/host-tests/$test_name"
   "$O/host-tests/$test_name"
 done
+python3 "$P/tests/test_thermal_events.py"
+if [[ ${PIANO_THERMAL_HOST_SANITIZE:-0} == 1 ]]; then
+  python3 "$P/tests/test_thermal_events.py" --threads
+  python3 "$P/tests/test_thermal_events.py" --mutants
+fi
 DTB=${PIANO_DTB:-$D/out/inputs/piano-boot.dtb}
 if [ -f "$DTB" ] && command -v dtc > /dev/null; then
   "$O/host-tests/thermal_host" --map > "$O/host-tests/map.txt"

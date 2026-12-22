@@ -132,8 +132,10 @@ PMIC board thermistors (battery, charger, connectors, skin, ...) and `piano_ther
 `"piano-thermal-profile"` (§5, `docs/policy.md` §5.2) and the power-tree join for system sleep (§5, `docs/power.md` §4).
 2026-11-11 (host-tested, linked, not run): the TSENS upper/lower threshold interrupts behind `piano-thermal-irq=1` (§13; default
 off; native SPI delivery under Gunyah unproven, the batched test §13.8 settles it). 2026-12-01 (K11 audit rank 8): the path is
-**default on** — on unless `piano-thermal-irq=0` (§13): the interrupts, a 5 s base poll at rest (`piano-thermal-irq-poll-ms`),
-every failure, missed or stormy interrupt still today's polling for the rest of the boot; `piano-thermal-irq=0` is the A/B.
+**default on** — on unless `piano-thermal-irq=0` (§13); it ran on the tablets with a fixed window (85 / 70 C). 2026-12-23: a window
+per sensor from its own consumers' trips, no thermal timer at rest but a 5 s sweep, the load as an event of the scheduler (§13; host
+tests only so far).
+
 
 ### 1. Purpose and gate
 
@@ -212,14 +214,8 @@ takes precedence for a sustained heavy burst. With 10 ms ticks, a pair of USER a
 to the short window and 400 permille to the 50 ms average. The aggregate lets the 100 ms down hold accumulate through paired ticks at
 light load. The launch / input boost floors apply on every 5 ms poll, including one with no load decision (`thermal_host.cpp`
 `testQuantized5msPolling` and `testIndependentActiveTicks`).
-Power source: the `IOPMPowerSource`'s `ExternalConnected` (PianoPower with `piano-power-ps=1`), unknown = battery caps. Polling
-tiers (`Cluster.h` pollTier): base 1 s (the governor's 100 ms tick when it runs); 250 ms once the hottest sensor reaches 70 C;
-10 ms (Linux's passive polling) while any sensor is within 10 C of its trip (cpu-* zones: of the 90 C ceiling, so from 80 C), a
-cluster is thermally limited, or a cluster runs above 2.5 GHz (where a prime-core load heats at ~200 C/s) while the hottest sensor
-is at 70 C or more; above 2.5 GHz and cooler, every 100 ms (the `clock` tier: the governor's own tick, so no wakeup of its own;
-one such period adds at most ~22 C at that rate, under 92 C from under 70 C). Before 2026-11-12 the fast-clock rule was 10 ms at any
-temperature: 100 wakeups a second whenever the governor sat above 2.5 GHz. With `piano-thermal-irq=1` the upper-threshold interrupt
-stands in for the warm tier and the fast-clock rules while every sensor is under 85 C, and the base relaxes to 5 s (§13.4). The idle states (PSCI cpuidle) are another driver's: not touched.
+Power source: the `IOPMPowerSource`'s `ExternalConnected` (PianoPower with `piano-power-ps=1`), unknown = battery caps. When the
+sensors are read, and what wakes the thread: §13.3 and §13.4. The idle states (PSCI cpuidle) are another driver's: not touched.
 **Suspend hooks** (for the suspend driver; docs/power.md's contract when it lands): `int piano_thermal_suspend_prepare(void)` masks
 every sensor's lower-threshold interrupt (`TM_UPPER_LOWER_INT_MASK` 0x10 bits 0..n-1, clears pulsed 1→0 at 0x0c; Linux
 08e750858038) and, while PianoThermal does not service the uplow interrupt itself, the upper ones (bits 16..) too; critical
@@ -259,10 +255,8 @@ once); the fixed level (mode 2) has no power caps and ignores it. One line per c
 | `piano-thermal=N` | 0 | 0 off (probe declines, nothing mapped); 1 readout: loads only; 2 readout + protection |
 | `piano-thermal-shutdown=1` | 0 | at level 2's critical state: halt (`reboot_kernel(RB_HALT)`); 0 logs only |
 | `piano-thermal-warm=<C>` / `-margin=<C>` | 85 / 10 | warm (a log line); the margin drives the CPU ladder's cut (125 - margin, `-cut` below); the policy halts at the stock critical (125, margin 0 since 2026-12-16), held 1 s |
-| `piano-thermal-poll-ms` / `-log-s` / `-delay` | 1000 / 30 / 0 | base poll and policy period; report period; start delay (s) |
-| `piano-thermal-warm-poll=<C>` / `-warm-ms` | 70 / 250 | the warm tier: from this hottest reading, poll this often |
-| `piano-thermal-fast-ms` / `-fast-mhz` | 10 / 2500 | the fast tier (near a trip or the ceiling, limited, or a cluster above this clock from `-fast-temp` up); also the thermal limit's step |
-| `piano-thermal-fast-temp=<C>` / `-clock-ms` | 70 / 100 | 2026-11-12: a cluster above `-fast-mhz` polls at the fast tier only from this hottest reading up, else every `-clock-ms` (5..100) |
+| `piano-thermal-log-s` / `-delay` | 30 / 0 | report period; start delay (s) |
+| `piano-thermal-fast-ms` | 5 | the sweep while a polled trip is reached or a cluster is thermally limited (§13.4); also the thermal limit's step |
 | `piano-thermal-gpu-mhz` | 160 | the reversible GPU ceiling at passive (when PianoA830 offers it) |
 | `piano-thermal-clock=N` / `-srot=0` | 0 / 1 | Clock measurement is available on request via `machdep.piano_cpufreq_measure`. Explicit `piano-thermal-clock=1` adds a per-core sweep to lit reports and `=2` includes dark reports. `-srot=0` skips SROT reads. |
 | `piano-cpufreq=N` | 0 | 1 report (SCMI messages, nothing set); 2 fixed level; 3 governor. Implies `piano-thermal=1` |
@@ -277,10 +271,8 @@ once); the fixed level (mode 2) has no power caps and ignores it. One line per c
 | `piano-thermal-adc=N` | 0 | B6 (§12): 0 off (no SPMI access); 1 the eleven board thermistors on the PMIC ADC (writes: the ADC SDAM's conversion bytes); 2 the same with each round's raw codes. Implies `piano-thermal=1` |
 | `piano-thermal-adc-s` | `-log-s` (30) | the ADC round period, 5..3600 s (the first round right after the start survey, after `-delay`) |
 | `piano-thermal-sleep-mask=1` | 0 | a system sleep also masks the threshold interrupts (the suspend hooks, §5); 0: the thread is parked only |
-| `piano-thermal-irq=0` | 1 (the interrupts; 0: today's polling) | §13: the TSENS upper/lower threshold interrupts (SPI 771-774), default on since 2026-12-01 (K11 rank 8): a proof on each controller at the first poll, then the interrupts; any failure, missed or stormy interrupt: today's polling for the boot. Needs `piano-thermal` ≥ 1 (or an argument that implies it); a system sleep then masks as with `-sleep-mask=1` |
-| `piano-thermal-irq-up=<C>` / `-down=<C>` | 85 / 70 | the window of every sensor: up 50..104, down 30..up - 5 |
-| `piano-thermal-irq-poll-ms` | 5000 | the base poll at rest (1000..60000); 0: only the report's polls (`-log-s`); never the governor's tick |
-| `piano-thermal-irq-hold-ms` | 1000 | the fast tier after an upper interrupt (100..10000) |
+| `piano-thermal-irq=0` | 1 (the interrupts; 0: a guard sweep every 100 ms) | §13: the TSENS upper/lower threshold interrupts (SPI 771-774): a proof on each controller at the first poll, then a window per sensor; any failure, repeated misses or a stormy interrupt: off for the boot, the guard sweeps run on. Needs `piano-thermal` ≥ 1 (or an argument that implies it); a system sleep then masks as with `-sleep-mask=1` |
+| `piano-thermal-irq-poll-ms` | 5000 | the sweep at rest (1000..60000); 0: only the report's (`-log-s`) |
 | `piano-thermal-irq-test=N` / `-test-s` | 0 / 120 | the synthetic test (§13.8): per controller the hottest sensor's upper threshold N tenths of a degree above its reading (1..200), for that many seconds (10..600), then its window back |
 
 ### 7. Kernel archive / component
@@ -301,13 +293,13 @@ All RAM boots with the cable, owner present. Every level is off by default, so a
    `PIANO_GPU=2 PIANO_VMM_PRESENT=0 PIANO_RESET_AFTER=300 PIANO_EXTRA_ARGS="panic_on_crash_disabled=1 piano-usb=2 piano-thermal=1" tooling/k27/build-native-image.sh`
    then `tooling/native/native-loop.sh out/ram/boot-piano-macos-ram-A-bundled.img`. Expected (numbers are examples):
    ```
-   PianoThermal: start: piano-thermal=1 piano-cpufreq=0 shutdown=0 poll 1000 ms, log every 30 s, warm 85 C, ladder margin 10 C, ...
+   PianoThermal: start: piano-thermal=1 piano-cpufreq=0 shutdown=0 log every 30 s, warm 85 C, ladder margin 10 C, ...
    PianoThermal: level 1: readout only: loads, nothing written
    PianoThermal: halt thresholds: cpu0 125.0 C cpu1 125.0 C gpu 125.0 C nsp 125.0 C (stock critical, margin 0); shutdown=0
    PianoThermal: tsens0 cpu0 @0xc228000: version 2.x.y (0x...), ctrl 0x...: enabled, 15 sensors enabled (DT 15, matches), result temperature
    PianoThermal: tsens0 cpu0: TM int-en 0x..., up/low status 0x0, critical status 0x0, trdy 0x1; hardware thresholds: critical ..., upper ...
    PianoThermal: scmi: tx channel @0x17b4e000 (read only): status 0x1 (free), flags 0x0, length ..., last header 0x...
-   PianoThermal: running: the sensors every 1000 ms (every 20 ms near a trip), the policy every 1000 ms, a report every 30 s
+   PianoThermal: running: the sensors at each threshold interrupt, every 5 ms while a polled trip is reached, 100 ms while a core works or an interrupt path is not proven (50 ms while any trip is reached), else every 5000 ms; a report every 30 s
    PianoThermal: [0s] cpu0 41.2 C (s7 cpu-0-3-0), cpu1 43.0 C (s3 cpu-1-1-0), gpu 45.1 C (s4 gpuss3), nsp 39.8 C (s8 ddr); peak 43.0 C (cpu1 s3); state normal
    PianoThermal: [0s] reads: 1 polls, 47 loads, 0 without VALID, 0 implausible, 0 stale stand-ins
    PianoThermal: [0s] clock (dependent adds, MHz): cpu0/0 1017 ... cpu6/1 4320 cpu7/1 4320
@@ -333,7 +325,7 @@ All RAM boots with the cable, owner present. Every level is off by default, so a
    `power unknown (battery caps)`), residency mostly at the slowest level when idle (`384 MHz 9x%`). Compare the mean battery
    current of the three sessions; a lower cap (`piano-cpufreq-cap=1000`) is a fourth point.
 4. **Level 2** (protection) once level 1 shows sane readings: `piano-thermal=2`. Nothing visible below 85 C. Lines: `state normal ->
-   warm: ...`, `polling every 10 ms: a sensor is within 10 C of its trip`, `[30s] polling: base ... ms, warm ... ms, fast ... ms`,
+   warm: ...`, `[30s] sweeps: N at an interrupt, N on a reached trip, N guard, N at rest; ...`,
    `PASSIVE: ...` (the GPU capped at 160 MHz only on an incomplete poll or a trip of a zone that is neither cpu-* nor gpuss-*;
    a CPU-zone or gpuss trip logs no ceiling line), `critical threshold met ...`,
    `CRITICAL: ... NOT shutting down (log only)`. `piano-thermal-shutdown=1` only after a session showed no wild readings.
@@ -386,10 +378,8 @@ clusters stay at the level the boot stages left (open question 1).
 1. Which levels did the boot stages leave? (`piano-cpufreq=1`; NCC1 at 4.32 GHz would be a battery drain modes 2/3 remove.)
 2. Does the CPUCP serve SCMI natively under Gunyah at EL1 as on K90? (`piano-cpufreq=1`.)
 3. Are the TSENS hardware thresholds (critical / upper) programmed by the boot stages? (level 1's threshold line.)
-4. **The upper-threshold interrupt**: implemented 2026-11-11 behind `piano-thermal-irq=1` (§13), as proposed here (lower 70 C /
-   upper 85 C on every sensor, the handler masking and waking the thread, today's tiers until every sensor is under 70 C, a 5 s
-   base at rest, the suspend hook keeping upper armed), with the lower interrupt ending the hot phase, a proof at the start, and
-   a fallback to polling. Open: does Gunyah deliver SPI 771-774 natively (§13.8)?
+4. **The upper-threshold interrupt**: implemented 2026-11-11 (§13); Gunyah delivers SPI 771-774 (measured on the tablet, 2026-12-23:
+   47 sensors armed on 4 controllers, 0 misses).
 5. **PianoA830: a reversible DCVS ceiling** (implemented 2026-11-11 as proposed, host-tested in `test_a830idle`; the board logs
    `PianoA830: gpu ceiling N MHz (...)` and `gpu ceiling cleared`, the first 8 changes then every 10th, 100th, ...; a ceiling set
    before S10 applies when the DCVS starts). Behaviour without a caller:
@@ -667,22 +657,20 @@ is what keeps the rule off it; report the pin line and the raw codes).
 
 ### 13. The uplow interrupt: on unless `piano-thermal-irq=0`
 
-Status: code, 2026-11-11; default on since 2026-12-01 (K11 audit rank 8). `TsensIrq.h` (portable: the facts, the threshold encoders,
-the handler's decision, the state machine), `PianoThermalIrq.cpp` (the kernel side, the kext's third object) and a hook of a few
-lines in `PianoThermal.cpp`; host-tested (`uplow_host: all passed`, every scene under three models of the controller's status latch),
-the interrupt table checked against the DT at every build (`check-tsens-irq: 4 controllers: uplow/critical SPIs, level high, GIC
-parent match the DT`), linked into the native KC (kernel 0059: `com.unixnu.driver.PianoThermal: linked, ... 490 pointers`; `native
-kext rule: 21 native kexts linked, none from outside this repository`); **not yet run on the tablet**: native SPI delivery under
-Gunyah is unproven, and the batched test (§13.8) is built to settle it at the first boot — until then every failure, missed or
-stormy interrupt falls back to today's polling for the rest of the boot, and `piano-thermal-irq=0` restores it from the start.
+Status: code, 2026-11-11; default on since 2026-12-01; since 2026-12-23 every sensor has a window between the trips of its own
+consumers, and no timer reads the sensors at rest but a 5 s sweep. `Trips.h` (the trips, their hysteresis, the window), `TsensIrq.h`
+(the facts, the threshold encoders, the handler's decision, the state machine), `Cadence.h` (when the sensors are read),
+`PianoThermalIrq.cpp` (the kernel side), the pass functions at the end of `PianoThermal.cpp`. Measured on the tablet with the
+fixed window before: delivery under Gunyah, 47 sensors armed, 0 misses. The windows, the sweep clock and the load events: **host
+tests only so far**.
 
 #### 13.1 Purpose
 
-Battery. The thread polls every TSENS sensor every 1 s at rest, every 250 ms once the hottest reaches 70 C, and every 10 ms near a
-trip or while a cluster runs above 2.5 GHz (§5); the last alone is 100 wake-ups/s for as long as the boot stages leave the prime
-cores fast (`piano-cpufreq=1` reports, sets nothing). Those tiers exist because a 1 s poll can step over a whole heating ramp
-(~200 C/s). The upper-threshold interrupt says at once when any sensor crosses 85 C, so while every sensor is under it the warm tier
-and the fast-clock rule are not needed and the base poll can be 5 s; the lower-threshold interrupt says when the hot phase is over.
+Linux runs no thermal timer on this tablet while it is cool: the thermal core gives each zone a window between the trip under and
+the trip over its temperature (`set_trips`), the TSENS threshold interrupt says when the zone leaves it, and passive polling runs
+only while a passive trip is reached. The thread here used to sweep all 47 sensors every 100 ms or faster and to sample the cores'
+load every 20 ms: 176.8 load samples and 21.7 sweeps a second with one chat app open, 54 and 10.8 in a quiet RAM boot (measured,
+2026-12-23). Both timers are gone.
 
 #### 13.2 Facts
 
@@ -696,223 +684,162 @@ specification only); PI = `docs/power-irq.md` §2.1.
 | Interrupt registers | TM_INT_EN 0x04 [2:0]: v2's separate critical, upper and lower enables (which bit is which is not stated; Linux writes 7); TM_UPPER_LOWER_INT_STATUS 0x08, _CLEAR 0x0c, _MASK 0x10: sensor n's lower interrupt at bit n, its upper at bit 16 + n | TSV2 | spec |
 | Thresholds | TM_Sn_UPPER_LOWER_THRESHOLD 0x20 + 4n: lower [11:0], upper [23:12], signed deci-C; v2 clamps trips to -40..120 C | TSV2 | spec; the readout's decode is verified on SM8750 (§2) |
 | Semantics | a threshold is violated while TM_Sn_STATUS bit 17 (LOWER) / 18 (UPPER) is set (Linux reads those, not 0x08); enable = mask bit 0; disable = mask bit 1, then the clear bit 1 and 0; set_trips writes the window, then unmasks; before system suspend every lower interrupt masked, the upper ones armed (08e750858038) | TSV2 | spec |
-| Delivery | ArmCpu's `armcpu_spi_attach` (INTID = SPI + 32: 803-806), level, routed to the boot CPU, priority 0xa0, one handler per INTID, no detach and no mask (a storm is stopped with GICD_ICENABLER) | PI | the attach verified (kernel symbols); delivery **needs-boot** |
+| Delivery | ArmCpu's `armcpu_spi_attach` (INTID = SPI + 32: 803-806), level, routed to the boot CPU, priority 0xa0, one handler per INTID, no detach and no mask (a storm is stopped with GICD_ICENABLER) | PI | verified on the tablet (47 sensors armed, interrupts delivered, 0 misses, 2026-12-23) |
 
 #### 13.3 Design
 
-- **The window.** Every sensor that has a reading at the first poll gets lower 70 C / upper 85 C (one TM_Sn_UPPER_LOWER_THRESHOLD
-  write each, bits [31:24] as found). An armed sensor is *low* (upper unmasked, lower masked) or *high* (the reverse): an upper
-  interrupt makes it high, a lower one low again; after the arming only the masks change. A sensor without a reading at the start
-  stays masked and is polled as today.
+- **The trips** (`Trips.h`) are the limits that exist anyway, per sensor: warm (85 C, all), the silicon gate of bursts (90 C, CPU
+  zones), the boot boost's back-off (88 / 90 C, while it lasts), the cluster junction limit in force (`piano-cpufreq-hot` with its
+  release; the proportional loop's Fair entry while that loop is on), the ladder's cut, Policy's passive trip (the DT's; the GPU
+  dies' 95 and 105 C) and the stock critical. Each has the hysteresis its consumer has. A change of a limit (the power state's row,
+  a knob, the skin's junction rungs, the end of the boost) rebuilds the lists and rewrites the windows in the same pass.
+- **The window** of a sensor (Linux's `thermal_zone_set_trips`): lower = 0.1 C under the highest release among the trips that are
+  reached, upper = the lowest trip that is not. Both interrupts of every armed sensor are unmasked. A word is written only when it
+  changes.
 - **The proof**, per controller, before anything relies on the line: every up/low interrupt masked and cleared, the SPI attached,
   TM_INT_EN set to 7 when found otherwise, then the controller's hottest sensor gets an upper threshold 5 C under its reading and
-  must interrupt within 250 ms, then a lower threshold 5 C above it, the same; then its window. Any failure: off for the boot. The
-  proof costs two interrupts per controller at the start and shows, in the log, that the hardware compares, masks and clears as
-  read, and that the hypervisor delivers each line.
+  must interrupt within 250 ms, then a lower threshold 5 C above it, the same; then its window. Any failure: off for the boot.
 - **The handler** (primary interrupt context, the boot CPU, under a spin lock the thread takes with interrupts off): every
   interrupt that is up and unmasked (its TM_Sn_STATUS bit, or latched in 0x08) is masked and its clear pulsed, which drops the
-  level line; a latched status of an interrupt already masked is cleared; the bits are recorded and the thread woken. Nothing of
-  ours up: a stray for PianoIrq.h's storm guard (more than 2000 in 100 ms disable the line at the GIC).
-- **The thread**, each poll: takes the records; an upper interrupt on a low sensor makes it high and holds the fast tier (10 ms)
-  for 1 s, after which today's tiers apply until it is low again; a lower interrupt on a high sensor makes it low. An interrupt
-  against the reading (upper with the sensor under 70 C, lower with it over 85 C) is spurious and re-armed. Masks are written
-  against the register (the handler changes it on its own); a bit about to be unmasked has its clear pulsed first (a stale latch);
-  a bit recorded but not yet processed stays masked.
-- **Rest** = every armed sensor low, no unarmed sensor at 70 C or more, no fast hold, no test, nothing suspect. Safety: under 85 C
-  nothing in the policy acts (warm is 85, passive 105/118, critical 125 C - the stock critical, margin 0); 85 C is 20 C under the
-  lowest passive trip, and at 200 C/s the fast hold reaches the near-trip tier (95 C) within ~50 ms of the interrupt.
-- **Misses**: an armed sensor 2 C past its threshold with no interrupt is suspect: the fast tier at once (when it is a rise), 50 ms
-  of grace, then a miss, and the poll changes its state itself. Three misses in a row (an interrupt in between resets the run).
-- **The fallback** triggers on three misses in a row, more than 40 late or spurious threshold interrupts in 10 s ("stormy"), a
-  line's stray guard, or a failed proof or attach. It logs once, masks every up/low interrupt, restores the thresholds and
-  TM_INT_EN, and disables the lines at the GIC. Polling resumes for the rest of the boot and `UplowIrq` says `off: <why>`.
+  level line; the bits are recorded and the thread woken. Nothing of ours up: a stray for PianoIrq.h's storm guard (more than 2000
+  in 100 ms disable the line at the GIC).
+- **The thread** reads the sensors at once, moves the windows of those that crossed and unmasks them. An interrupt counts as its
+  crossing also when the reading is already back inside the trip's hysteresis. A bit about to be unmasked has its clear pulsed
+  first; a bit recorded but not yet processed stays masked. The comparison is live and the line is level: a temperature that is
+  past its window when the bit is unmasked interrupts again, so no crossing is lost while masked.
+- **The stall detector**. The hardware can lose an interrupt (a dead line, a controller that was reset). Found by:
+  a reading past its window for 50 ms without its interrupt (a miss; the sweep moves the window); the thresholds and TM_INT_EN read
+  back against what was written (written again); and a heartbeat: at rest, every 5 s, one controller in turn gets a cool sensor's
+  upper threshold under its reading and must interrupt within 10 ms (all four after a system wake). A controller that failed one of
+  these is not trusted until an interrupt of it arrives, and the guard sweeps run. Three failures in a row, more than 40 late or
+  spurious interrupts in 10 s, or a line's stray guard end the path for the boot: logged once, every up/low interrupt masked, the
+  thresholds and TM_INT_EN back as found, the lines disabled at the GIC, `UplowIrq` says `off: <why>`, the guard sweeps go on.
 - **Never written**: the critical thresholds (0x60 + 4n), the critical interrupt registers (0x14-0x1c), SROT, the PDC. The hardware's
   own protection stays as the boot stages left it.
 
-#### 13.4 The tiers
+#### 13.4 When the sensors are read, and what wakes the thread
 
-| Uplow state | Poll tier | Base |
+| Reason (`Cadence.h` `Sweep`) | Period | While |
 |---|---|---|
-| off (`piano-thermal-irq=0`), starting, fallen back | today's (§5) | today's (1 s, or the governor's 100 ms tick) |
-| at rest | fast only for a thermally limited cluster; the warm tier and the fast-clock rule stand down | 5 s (`-poll-ms`; 0: the report period), never the governor's tick |
-| an upper interrupt (or a suspect rise) | fast (10 ms) for `-hold-ms` (1 s) | today's |
-| a sensor high, a test running, a sensor suspect, an unarmed sensor at 70 C or more | today's | today's |
+| `start` | - | the first pass, and the first after a system wake |
+| `irq` | at once | a threshold interrupt |
+| `trip` | `piano-thermal-fast-ms` (5 ms; Linux's passive polling) | a polled trip is reached, a cluster is thermally limited, or a reading is past its window and its interrupt has not come |
+| `guard` | 100 ms; 50 ms while any trip is reached | a core works (busiest core from 200 ‰ until under 150 ‰), the interrupt path is not proven (off, starting, a controller not trusted), a sensor has no reading, the boot boost, or the polled governor |
+| `rest` | 5 s (`piano-thermal-irq-poll-ms`) | none of the above |
 
-The thread's wait at rest is the uplow path's (`PianoThermal::pollWait` hands over to it): an interrupt ends it at once, and so does
-the system-sleep park request (it also kicks that wait). The 30 s report and the policy run as before, on the iterations there are.
+A scheduler event is an input of the clock and of the DDR vote, never a reason to read the sensors: a sweep is due at an interrupt
+or at a time of this table only. The guard is there for an interrupt that never comes while the die heats: with every interrupt lost
+the limits still act within what the 100 ms sweep gave before (§13.7).
 
-The governing worker's load sample at a settled idle desktop (2026-12-20, revised 2026-12-21): High Power keeps its 20 ms rest
-check (for bursts nothing signalled) also with the scheduler's event-driven requests on. The context-switch callbacks do not
-raise the clock for a new busy thread before its utilisation builds. The pad2 K1 RAM proof (2026-12-21) measured this with the
-check dropped: a load step's first rung came 43-47 ms after the step (4 of 5 trials; control 7-17 ms) and the top rung
-120-132 ms after it (control 31-38 ms). That cost bought 53.6 -> 14.1 load samples/s and 254 -> 212 kernel idle wakeups/s
-(kernel_task 4.1 -> 3.9 %).
+The thread has no load timer. The scheduler's callbacks set the clock (below), and they also wake the thread when a core's load
+passes the armed level (200, 500, 900 ‰; one wake-up per arming, `Schedutil.h` `LoadArm`), which is what the DDR vote's tiers, the
+bursts and the guard need to know. Other wake-ups: input, a launch, a knob, a finished board-temperature round, and one-shot
+deadlines (the end of a boost or burst, a DDR vote that may drop, PianoPower's battery reading every second from 45 C up, a
+publication, the report). Where the callbacks do not set the clock (`machdep.piano_cpufreq_schedutil=0`, PerfMax, a sweep pin, the
+boot boost, an SCMI request in doubt) the governor samples the load itself: every 5 ms while a core works or a boost lasts, else
+every 100 ms.
 
-Balanced and Low Power rest at 100 ms. Input, a launch, recent busy (>= 35 % in a window, held 200 ms) or an unknown sample still
-give the active 5 ms period. At a 100 ms rest the load sample also rides the TSENS sweep (one wake instead of two;
-`restLoadWaitMs` / `restLoadWithSweep` in `Governor.h`): its interval stays within 50..150 ms and the sweep's timing is
-unchanged. Host model: <= 10.1 worker wakes/s with 100 ms sweeps (two phases: up to 20/s), <= 8.1/s with the 250 ms guard.
-`machdep.piano_cpufreq_state`: `load_period_ms`, `load_samples`, `sensor_polls`.
+The registry's temperatures follow within 100 ms when a trip is reached or left, and within a second of the sweep that saw a
+controller's hottest sensor move by 1 C. The messages to the registry's readers come per state change and per report, as before.
+
+`machdep.piano_cpufreq_state`: `irq_trusted`, `sensor_period_ms` (the period in force), `sensor_polls`, `sweep_start`, `sweep_irq`,
+`sweep_trip`, `sweep_guard`, `sweep_rest`, `load_kicks` (load events), `load_period_ms` (0: no load timer), `load_samples`.
 
 #### 13.5 Boot arguments
 
 `piano-thermal-irq=0` turns the path off for the boot (without the argument it is on: needs PianoThermal running: `piano-thermal`
-≥ 1, or `piano-cpufreq` / `piano-thermal-adc`, which imply it), `-up` / `-down` (85 / 70 C), `-poll-ms` (5000), `-hold-ms` (1000),
-`-test` / `-test-s` (0 / 120): §6.
+≥ 1, or `piano-cpufreq` / `piano-thermal-adc`, which imply it), `-poll-ms` (5000), `-test` / `-test-s` (0 / 120): §6. The windows
+have no argument: they are the limits'.
 
 #### 13.6 System sleep and the suspend hooks
 
-With the path live (the default; `piano-thermal-irq=0` off) the power-tree sleep (§5) masks as with `piano-thermal-sleep-mask=1` (the contract's rule: masked when
-interrupts are used). While the path is live, `piano_thermal_suspend_prepare()` is the path's own: every lower interrupt masked and
-its clear pulsed, the upper ones left as the states have them (armed for every low sensor: overheating still interrupts), no lower
-interrupt unmasked until finish; a high sensor that cools meanwhile goes low by the poll, without a miss; `finish` writes the path's
-masks again. Not live (off, starting, fallen back): the hooks' own path as before (lower and upper masked, the masks found put
-back). A suspend that began while the path was starting keeps every lower interrupt masked through an arming that happens meanwhile,
-and its finish writes the path's masks instead of the older ones found. Lines: `system sleep: in the power tree (0): the thread
-parks while suspended, the threshold interrupts masked (piano-thermal-irq=1: the lower ones while it is live)`, then per sleep
-`suspend prepare: lower threshold interrupts masked on 4 controllers, the upper ones kept armed (the uplow interrupt is serviced):
-tsens0 0x7fff->0x7fff ...` and `suspend finish: the uplow interrupt masks are back (lower armed for the sensors above 85.0 C)`.
+With the path live the power-tree sleep (§5) masks as with `piano-thermal-sleep-mask=1`. `piano_thermal_suspend_prepare()` is then the
+path's own: every lower interrupt masked and its clear pulsed, the upper ones left armed (overheating still interrupts), no lower
+interrupt unmasked until `finish`, which writes the path's masks again. A temperature that left its window meanwhile interrupts at
+that unmask, and the first pass after the wake reads every sensor and asks every controller for a heartbeat. Not live (off,
+starting, ended): the hooks' own path (lower and upper masked, the masks found put back). A suspend that began while the path was
+starting keeps every lower interrupt masked through an arming that happens meanwhile, and its finish writes the path's masks instead
+of the older ones found. CPU idle and cluster power collapse do not touch the TSENS controllers; the SPI wakes the boot CPU.
 
 #### 13.7 Build and host tests
 
-`tooling/k27/build-native-piano-thermal.sh` runs `package/common/tests/run.sh` (PianoIrq.h), then `tests/uplow_host.cpp` against a
-model of the four controllers (thresholds compared with each sensor's temperature, the status bits, mask, clear, TM_INT_EN, a status
-latch that is absent, of the unmasked interrupts, or of every violated threshold) and of a level line that calls the handler while
-it is up, attached, enabled at the GIC and delivered, and never while the thread holds the lock:
+`tooling/k27/build-native-piano-thermal.sh` runs `package/common/tests/run.sh` (PianoIrq.h) and every fixture in `tests/`; with
+`PIANO_THERMAL_HOST_SANITIZE=1` under ASan and UBSan, then the threads under ThreadSanitizer and the list of faults.
 
-- the encoders (window word, clamp, the bits), the handler (masks exactly what is up and unmasked, pulses its clear; a stray; a
-  latched masked status cleared);
-- the start: the quiet masks, TM_INT_EN 0 → 7 (found 7: untouched), the proof on each controller, the windows (bits above kept,
-  an unusable sensor untouched), a hot sensor armed high, the masks; a second start refused;
-- the tiers on interrupts: rest (warm → base, the fast-clock rule gone, a limited cluster still fast, base 5000), nothing inside
-  the hysteresis, the upper interrupt (high, the fast hold, base back to 1000), today's tiers after the hold, the lower interrupt
-  (rest again); an unarmed sensor at 72 C keeps the warm tier; the governor's tick never relaxed;
-- misses: 1 C past is not suspect, 3 C past is (fast at once), the miss after the grace, a delivered interrupt resetting the run,
-  three in a row → `OFF (3 missed interrupts in a row)` once, all masked, the windows and TM_INT_EN back, lines disabled, today's
-  tiers, nothing more logged; the hooks then -1;
-- proofs that fail (a line never delivered; an attach refused; nothing mapped: no write at all);
-- interrupt bursts: 132 accepted crossings in 7.2 s keep the path live through cooldown. A stuck line trips the stray guard
-  (including at attach), and stuck status or repeated late records trip the machine's storm guard;
-- suspend: lower masked with upper armed, a cool-down while suspended (no interrupt, no miss), an overheat while suspended (the
-  upper interrupt, lower kept masked), finish, a fallback while suspended, the caller's own suspend around a start;
-- the synthetic test: PASS, a missed one, no crossing in time, the summary, the windows back, rest afterwards;
-- a record that lands between the step's take and its mask write stays masked and is processed next step; and in every scene
-  the model refuses any write outside TM_INT_EN, the up/low clear and mask, and the thresholds 0x20 + 4n.
+- `uplow_host.cpp`: the trips and windows against a reference model written after the thermal core, the machine against a model of
+  the four controllers and their level lines (`TsensModel.h`) under three models of the status latch: start and proof, crossings,
+  dither, new limits, lost, late, repeated and spurious interrupts, resets, heartbeats, storms, suspend, the synthetic test, random
+  faults. `--threads`: the handler, the thread and the temperatures as real threads.
+- `cadence_host.cpp`: the sweep clock, the guard's load reason, the wait, the one-shot deadlines.
+- `test_thermal_events.py` with `thermal_events.cpp`: the thermal thread's own functions, cut out of `PianoThermal.cpp`, on a virtual
+  clock, with the scheduler at the rates measured on the tablet (about 10,700 context switches and 2,200 FastChannel writes a
+  second). Sweeps, passes and wake-ups are asserted. Results (host test, virtual clock):
+
+| Scene | Result |
+|---|---|
+| the event stream at rest | 0.20 sweeps/s, 0.57 passes/s, 0.37 wake-ups/s |
+| a quiet desktop (0.46 short loads a second) | 0.91 sweeps/s, 3.45 passes/s |
+| an app at work all the time | 9.5 sweeps/s, 16.2 passes/s |
+| a limit's reaction, interrupts that work | 0.1 ms after the crossing |
+| every interrupt lost, random temperatures and load | 5.1 ms with a polled trip reached, 52 with any trip reached, 106 under load; before (100 ms sweep and its 12.5 ms leeway): 112.5 |
+| every interrupt lost, 95 C reached at 220 C/s | acted on within 62.7 ms (before: 66.0) |
+| every interrupt lost, no core at work | up to 3.7 s for a zone heated by something other than the CPUs; 95 ms once the heartbeat has found the line dead (at most 12.5 s in the test, 4 x 5.6 s by construction) |
+
+  The last row is the price of a rest without a timer, and the one case that is slower than before: it takes a dead line, every core
+  under 20 % busy, and another heater. The ladder's cut and the critical halt then come from the rest sweep or from the heartbeat's
+  finding, not from the 100 ms sweep. The hardware's own critical reset is untouched by it.
+- `test_thermal_events.py --mutants`: one fault at a time (a scheduler event that brings a sweep, no guard, a window that does not
+  move, no heartbeat, ...); each must be found.
 
 With the DT, `tooling/k27/check-tsens-irq.py` compares the SPI table (`uplow_host --map`) with every TSENS node (names, cells,
-trigger, inherited parent) and prints which PDC pin feeds each line. The kext's objects link with 0 unresolved imports
-(`armcpu_spi_attach`, `armcpu_spi_count`, the spin lock and wait primitives from the kernel).
+trigger, inherited parent) and prints which PDC pin feeds each line.
 
-#### 13.8 The batched tablet test (synthetic, nothing heated)
+#### 13.8 The synthetic test on the tablet (nothing heated)
 
-Heating the SoC to 85 C is not needed and not wanted. The proof at the start already makes each line fire twice by moving a
-threshold across the reading; the synthetic test then waits for the *temperature itself* to cross a threshold set just above it:
-`piano-thermal-irq-test=N` puts, per controller, the hottest low sensor's upper threshold N tenths of a degree above its reading
-for `-test-s` seconds and then restores 85 C. The test starts at PianoThermal's first poll, early in the boot, and the rest of the
-boot (WindowServer, the GPU from `piano-gpu-delay`) is expected to warm the hottest sensors by a degree or more, so N = 10 (1.0 C)
-should cross without any load (if not, a few seconds of use at the login window will); nothing ever gets hot.
-
-Images (RAM boot only; the GPU profile's seed and trust cache as in §8.3; images are never committed):
-
-```sh
-PIANO_GPU=2 PIANO_VMM_PRESENT=0 PIANO_RESET_AFTER=420 PIANO_EXTRA_ARGS="panic_on_crash_disabled=1 piano-usb=2" tooling/k27/build-native-image.sh
-for m in "uplow-test:piano-thermal=2 piano-thermal-irq=1 piano-thermal-irq-test=10 piano-thermal-irq-test-s=240" \
-         "uplow-report:piano-thermal=2 piano-cpufreq=1 piano-thermal-irq=1" \
-         "uplow-report-A:piano-thermal=2 piano-cpufreq=1"; do
-  PIANO_RESET_AFTER=420 PIANO_EXTRA_ARGS="piano-gpu=2 piano-gpu-delay=20 panic_on_crash_disabled=1 piano-usb=2 piano-power=1 ${m#*:}" \
-    python3 tooling/bootimg/build-ram-images.py --fd out/fd/piano-uefi-A-bundled.fd --fd-name A-bundled --kc out/k27/kc-k27-native.bin \
-    --trust out/turnip-a830/stage/kernel.macho.trustcache --seed out/turnip-a830/stage/scratch-data.img --adt out/adt/piano-k27.adt \
-    --utc "$(date +%s)" --out "out/ram-${m%%:*}"
-done
-tooling/native/native-loop.sh out/ram-uplow-test/boot-piano-macos-ram-A-bundled.img out/ram-dump/boot-piano-macos-ram-A-bundled.img
-```
-
-Then `ram-uplow-report` and its A side `ram-uplow-report-A` (today's polling) the same way, on battery, screen on at the login
-window, no input. From `logs/native-runs/*-loop/xnu-console.txt`: `grep -E 'PianoThermal: .*(uplow|idle:|polling)|battery:'`.
-
-Built 2026-11-12 from this change on main fc86525 (KC sha256 `1fe9043ee41df7fc`, kernel `kernel-k27-0059-native` `d475f824a4f234af`;
-the GPU profile's seed and trust cache; `PIANO_VMM_PRESENT=0`; all with `panic_on_crash_disabled=1 piano-usb=2 piano-power=1
-piano-gpu=2 piano-gpu-delay=20`, reset after 420 s); the macOS RAM image of each is `boot-piano-macos-ram-A-bundled.img`:
-
-| Dir (`out/`) | Arguments added | sha256 (16) |
-|---|---|---|
-| `ram-uplow-test` | `piano-thermal=2 piano-thermal-irq=1 piano-thermal-irq-test=10 piano-thermal-irq-test-s=240` | `8b91737ed685e152` |
-| `ram-uplow-report` | `piano-thermal=2 piano-cpufreq=1 piano-thermal-irq=1` | `2bdbe89fd90f9db1` |
-| `ram-uplow-report-A` | `piano-thermal=2 piano-cpufreq=1` (today's polling) | `c706829ed03d29d6` |
-| `ram-dump` | the dump image (reset after 1 s, `data-persist=0`) for all three | `717043802bb7d69a` |
-
-Expected in `ram-uplow-test` (numbers are examples):
+`piano-thermal-irq-test=N` puts, per controller, the hottest cool sensor's upper threshold N tenths of a degree above its reading
+for `-test-s` seconds and then restores its window. The test starts at PianoThermal's first poll; the rest of the boot warms the
+hottest sensors by a degree or more, so N = 10 (1.0 C) crosses without any load. Expected lines (numbers are examples):
 
 ```
-PianoThermal: system sleep: in the power tree (0): the thread parks while suspended, the threshold interrupts masked (piano-thermal-irq=1: the lower ones while it is live)
-PianoThermal: uplow: the TSENS upper/lower threshold interrupts (piano-thermal-irq; SPI 771-774, level), upper 85 C / lower 70 C on every sensor; at rest the base poll is 5000 ms (piano-thermal-irq-poll-ms), the warm tier and the fast-clock rule stand down; an upper interrupt polls every 10 ms for 1000 ms; a proof on each controller first, then the synthetic test (piano-thermal-irq-test)
 PianoThermal: uplow: tsens0 cpu0: SPI 771 (INTID 803, level) attached (0): readback 0xa003 (group 1 1, enabled 1, edge 0, priority 0xa0), router 0x...
 PianoThermal: uplow: tsens0 cpu0: proof on s7 cpu-0-3-0 at 41.2 C: upper 36.2 C -> interrupt in 0 ms, lower 46.2 C -> interrupt in 0 ms (found: mask 0x..., int-en 0x...)
-   ... the same for tsens1 (SPI 772), tsens2 (SPI 773), tsens3 (SPI 774)
-PianoThermal: uplow: live: 47 sensors armed on 4 controllers (upper 85.0 C, lower 70.0 C; 0 above the upper threshold); masks tsens0 0x7fff tsens1 0x7f tsens2 0xffff tsens3 0x1ff; at rest the base poll is 5000 ms, an upper interrupt polls fast for 1000 ms
-PianoThermal: uplow: test: tsens0 s7 cpu-0-3-0 at 41.2 C: upper threshold 42.2 C (piano-thermal-irq-test=10) for up to 240 s; warm the SoC a little (a short CPU load) to cross it
-   ... one per controller
+PianoThermal: uplow: live: 47 sensors armed on 4 controllers, each at the next trip of its own consumers (tsens0 s1: -204.0..85.0 C); masks tsens0 0x0 tsens1 0x0 tsens2 0x0 tsens3 0x0; a heartbeat every 5000 ms
 PianoThermal: [23s] uplow: test: tsens0 s7 cpu-0-3-0: upper interrupt at 42.3 C after 17.6 s (threshold 42.2 C, from 41.2 C; SPI 771 count 3): PASS; threshold back to 85.0 C
-   ... one per controller (PASS, or "no crossing in 240 s (highest ...)")
 PianoThermal: [61s] uplow: test: done: 4 passed, 0 missed, 0 without a crossing
-PianoThermal: [61s] uplow: at rest again (every sensor under 85.0 C, or back under 70.0 C after a crossing): the base poll is 5000 ms
-PianoThermal: idle: 13 wakeups in 60 s, irq 0 (timer 13, kick 0; uplow live at rest, at rest 59 s; SPI 771-774 counts 3 3 3 3; 4 interrupts, 0 misses)
 ```
-
-Pass: four `attached (0)` lines with readback group 1, enabled 1, edge 0, priority 0xa0; four proof lines with interrupts in a
-few ms; `live: 47 sensors armed on 4 controllers`; at least one test PASS (a "no crossing" is the temperature's, not the path's:
-repeat with `piano-thermal-irq-test=5`); after the test `idle:` lines of about 12-13 wake-ups a minute with `at rest` near 60 s
-and 0 misses; no `uplow: OFF`; the 30 s reports as before.
-
-In `ram-uplow-report` (the boot stages' clocks kept, `piano-cpufreq=1`): if `cpufreq d1 ...: now 4320 MHz` (above 2.5 GHz), the A
-side `ram-uplow-report-A` logs `polling every 10 ms: a cluster runs above the fast-poll clock` and `[30s] polling: ... fast 30000
-ms`, the uplow side none of that (`idle:` ~12 a minute at rest); the battery current of the two (PianoPower's 30 s lines) is the
-measure of what the interrupt saves.
 
 Failure meanings:
 
 - `uplow: OFF (proof: tsensN sS ...: upper threshold ... and no interrupt in 250 ms (status 0x..., int status 0x..., mask 0x...,
-  SPI 77x count 0)) at the start`: the line was not delivered. Status bit 18 (0x40000) set means the hardware saw the crossing (the
-  write took, the comparison works) and the interrupt did not arrive: Gunyah does not forward SPI 771-774, the PDC pin is not
-  passing it, or TM_INT_EN 7 does not enable it; bit 18 clear means the threshold write did not take (compare the `found` values).
-  The int status shows whether 0x08 latches (bit 16 + S). Polled from then on: nothing else changes.
-- `NOT attached (0x...)`: no ArmCpu slot or the INTID taken (another kext); polled.
-- `uplow: OFF (storm: SPI 77x stayed up ...)`: masking does not drop the line (its level comes from elsewhere); the GIC line is off
-  and the sensors are polled.
-- `uplow: OFF (stormy: ...)` identifies a burst of late or spurious threshold events. `spurious (re-armed)` means the status
-  conflicts with the reading. Late events conflict with the armed state and can include opposite crossings for one sensor in
-  the same poll batch.
-- `MISSED` lines, then `OFF (3 missed interrupts in a row)`: the line stopped arriving after the proof.
-- A hang or reset right after an `attached` line: a storm the guard did not stop; drop `piano-thermal-irq`.
-- A data abort at the first proof write: the TM range is read-only to this EL1 (Linux writes these registers under the same
-  hypervisor, so not expected); drop `piano-thermal-irq`.
+  SPI 77x count 0)) at the start`: the line was not delivered. Status bit 18 (0x40000) set means the hardware saw the crossing and
+  the interrupt did not arrive; bit 18 clear means the threshold write did not take (compare the `found` values).
+- `NOT attached (0x...)`: no ArmCpu slot or the INTID taken (another kext).
+- `uplow: OFF (storm: SPI 77x stayed up ...)`: masking does not drop the line (its level comes from elsewhere).
+- `uplow: OFF (stormy: ...)`: a burst of late or spurious threshold events.
+- `MISSED` or `NO HEARTBEAT` lines: a crossing or a heartbeat without its interrupt; three in a row end the path.
+- `tsensN lost its setup`: the controller was reset by someone else; its thresholds and enables were written again.
 
 #### 13.9 Risks and open questions
 
-1. Delivery under Gunyah (SPI 771-774 are PDC outputs; the HLOS DT names them; Linux takes them): unproven natively. The proof
-   decides at each boot; without delivery the cost is one 250 ms wait at the start (the proof stops at the first failure), then
-   today's polling.
-2. TM_INT_EN's bit order is not in the specification read; the path writes Linux's value (7) only when the boot stages left it
+1. TM_INT_EN's bit order is not in the specification read; the path writes Linux's value (7) only when the boot stages left it
    otherwise, which also sets the critical interrupt's enable: its SPI (484-487) has no handler and stays disabled at the GIC, and
-   the critical *thresholds* and mask are not touched. Restored as found on a fallback.
-3. TM_UPPER_LOWER_INT_STATUS's latch semantics are not documented; the handler masks on the TM_Sn_STATUS violation bits as Linux
+   the critical *thresholds* and mask are not touched. Restored as found when the path ends.
+2. TM_UPPER_LOWER_INT_STATUS's latch semantics are not documented; the handler masks on the TM_Sn_STATUS violation bits as Linux
    does, and the host test runs every scene with no latch, a latch of unmasked interrupts and a raw latch.
-4. The relaxed base trusts the upper interrupt for every rise under 85 C: a sensor without a reading at the start is not armed and
-   keeps today's polling from 70 C; a sensor whose reading stops (VALID lost) keeps its armed interrupt.
-5. The handler runs on the boot CPU with a spin lock the thread holds for a few register accesses with interrupts off; a storm on
+3. A sensor without a reading at the start is armed at its first reading; until then the guard sweeps run.
+4. The handler runs on the boot CPU with a spin lock the thread holds for a few register accesses with interrupts off; a storm on
    CPU 0 is bounded by the guard (2000 entries).
-6. Suspend: the upper interrupts stay armed across a sleep while the path is live (Linux's rule); whether one wakes the SoC from a
+5. Suspend: the upper interrupts stay armed across a sleep while the path is live (Linux's rule); whether one wakes the SoC from a
    deep state depends on the PDC (not programmed here) and the sleep driver.
-7. Not done: per-crossing windows (Linux's set_trips moves the window to the next trip; here the window is fixed and only the masks
-   change), the critical interrupt, and an interrupt-driven near-trip tier (the 10 ms polls above 95 C stay).
+6. Not done: the critical interrupt.
 
 ### Scheduler-driven CPU frequency (k27 0155)
 
 With `piano-cpufreq=3` and both CPU LEVEL_SET FastChannels mapped, the governor uses context switches and
-quantum expirations to request clock changes between polls. Each thread carries a 32 ms half-life load estimate.
+quantum expirations to request clock changes; no timer samples the load. Each thread carries a 32 ms half-life load estimate.
 Each CPU also tracks continuous busy time across handoffs. Only running CPUs contribute to the cluster request.
-The poll thread sets the power and thermal limits, reconciles the last requested level and handles firmware
-readback. Residency counters sample the last transition seen at each poll. PerfMax and sweep pins keep control
+The thermal thread sets the power and thermal limits, reconciles the last requested level and handles firmware
+readback, whenever it runs (§13.4). The residency counters time every level the callbacks set. PerfMax and sweep pins keep control
 of their requests. A quantum can raise the clock only if it can acquire the writer lock immediately.
 
 A saturated core climbs a duration curve (2026-12-20; it replaced the 2026-12-13 snap, which sent a cluster to its
@@ -960,8 +887,7 @@ thermal limits) and of 2026-11-22 (macOS Low Power Mode is the one performance s
   ceiling on this decision and not on the one before), lasts at most `piano-cpufreq-burst-ms` (1500), the next one needs a new onset
   and `piano-cpufreq-burst-gap-ms` (500); none from the skin boost limit (`piano-cpufreq-skin-boost-limit`, 48 C) and none on Power
   Saver. A sustained load stays on the table's cap.
-- The thermal limit (§8 item 8: 90 C ceiling, 10 ms steps) stays on top in every policy. The sensors are still read every 100 ms
-  outside the fast tier when the decisions run every 20 ms.
+- The thermal limit (§8 item 8) stays on top in every policy. When the sensors are read does not depend on the decisions (§13.4).
 - A level above sustained refused by the firmware (policy 2) turns that off for the boot without counting toward SCMI backoff.
 - Lines: `cpufreq: perf policy (machdep.piano_cpufreq_perf, now N): ...` at start, `[Ns] cpufreq: perf policy N (...)` per change,
   `[Ns] perf: policy N (...), tick N ms, ...; skin NN.N C (batt .. quiet .. charger .. wifi .. msm ..); c0 step i cap N MHz, perf cap
