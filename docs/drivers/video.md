@@ -568,8 +568,7 @@ video power/NoC dependencies. If trapped FAULT keeps the already accepted transl
 and completed TLBs. Unsupported CBAR TYPE0 is never restored on this S1-only SMMU; leave accepted CBAR `0x1f300`/CBA2R=1.
 Only a legal as-found VA64 context can be restored. Unknown quiesce, detach or TLB completion retains DMA and available power
 instead of reporting unloaded. FSR raw, Format and `FSR & 0xc00001fe` are recorded separately; only the masked bits are faults.
-`tooling/native/video-v3-verdict.py RUN_FOLDER` checks console evidence or the recovered mailbox when capture failed, and keeps
-the first firmware result (including its exact failing stage) separate from the lifecycle verdict.
+The current regression gate reads the native bring-up and quarantine logs from the tested boot.
 
 **The UC region** (0x302000 bytes, write-combined CPU view, non-cacheable device view: no cache maintenance; barriers before a
 write index and before the doorbell): the 456-byte queue table (version 0, size 456, qhdr0 288, qhdr size 56, three queues, name
@@ -835,7 +834,7 @@ checks exercise the real portable V3 teardown on a nonresponsive session, includ
 the valid `vid-v4a` tablet capture confirms rel0039 session acceptance and pixel DMA with this exact golden.
 QuickTime, Safari, IOSurface and VT selection remain separate consumer work.
 
-### 14. V5a bounded native AVC VT bridge (tablet qualification pending)
+### 14. V5a bounded native AVC VT bridge
 
 The vid-v5a tablet run confirmed PV selection, client mappings and dsta delivery, then our driver returned -12910 before
 native session open. The 27.3 QuickTime ImageDescription serializer includes a zero-u32 after its extension atoms;
@@ -853,7 +852,7 @@ WaitForAsynchronousFrames calls FinishDelayedFrames even after a rejection. Boun
 whose guest error path emits its original frame. Every shared-send event and outbound queue decision is logged, but a refused
 message keeps only its first full line per pid and then one summary line per 60 s carrying the pid and the refusals since the
 previous line (the same leading words, so a grep still finds the family; the frame log too; one lock for the ledger), and its record and received count are written before the transport call (a call that never returns leaves its request): a parked wallpaper that keeps asking cannot storm the log.
-No firmware, pixel format, capability or native decode sequence changes; the same qualification tool and acceptance criteria remain.
+The V5c fix preserved the firmware, pixel format, capability and native decode sequence.
 
 `piano-video=6 piano-video-vt=1` publishes version6 avc1 only, with the explicit qualification name
 `PianoVideo native AVC V5a qualification`. Apple's built-in ParavirtualizedVideoDecoder opens our type0 Apple-named
@@ -877,12 +876,9 @@ fences subsequent sessions.
 Only the proven Baseline SPS/PPS, 320×240 progressive8-bit/no crop, one IDR are accepted. dcan returns true only for the
 same supported configuration; tiles, HEVC, changed format, P/B, malformed/oversized input, a second AU and concurrent native
 sessions are refused. Host checks cover external input/token correlation, descriptor lifetime, parser/layout overflow,
-exactly-once cancellation, and failed-quiesce retention. `tooling/native/build-video-v5a.sh` builds the ordinary VT tool;
-its fresh hardware+PV-required session must return one IOSurface-backed420v callback with the §13 golden, reject unsupported
-inputs, and finish/invalidate safely. Selection, input/frame correlation and native completions are required alongside the
-hardware property. This endpoint is opt-in RAM qualification, not general AVC/HEVC, QuickTime, Safari or wallpaper rollout.
+exactly-once cancellation, and failed-quiesce retention. AVC qualification now uses the installed VT path and its native session checks.
 
-### 15. Bounded persistent AVC qualification (V6; hardware result pending)
+### 15. Bounded persistent AVC qualification (V6 bring-up)
 
 The one-AU bridge is now a persistent exclusive session. The supported input is one complete picture per sample in a real
 avcC configuration: 320×240, 8-bit 4:2:0 progressive, no crop, Baseline/Main, POC0/2 and bounded references/reordering.
@@ -900,16 +896,7 @@ Finish submits one drain barrier after earlier queued AUs, requires ACK plus LAS
 nonterminal. The next input resumes BITSTREAM and RAW with DRAIN cause. Seek qualification invalidates and rebuilds from an
 IDR with a fresh native SID; no old output/reply may enter the next epoch. The V3/V4 PAS/routes/TLB retention contract is kept.
 
-The signed `video-v6` tool and owned fixtures live under `tooling/native/` and `package/PianoVideo/tests/fixtures/v6`.
-Its self-test checks both clips and, where private PV helpers are exported, actual Apple serialization through the production
-contract parser. The decoded 27.3 helpers are internal and absent from its export trie; an unavailable offline audit reports
-SKIP, while qualification exercises the actual serializer through public VT decode. A public-only self-test covers this
-preflight path without a VT session. Named phases stop after the first failed phase and cleanup. Its single target
-qualification run includes original golden/rejection regressions, 60-frame Main IBP with flags1 and flags9, the IP control,
-closed-GOP drain/resume, DoNotOutput on a reference, retained-surface rehash, cancel/recreate and clean close. Every callback
-is compared by token and OutputPTS with independent software hashes; callback order is not assumed to be display order.
-Performance is measured separately and is not called real-time playback merely because all pixels match. In-place DRC,
-synchronous flags0, HEVC, new geometries, protected content and QuickTime/Safari integration need separate qualification.
+Current release qualification exercises sustained AVC playback and observes native session lifecycle and quarantine through the VT and hardware regression checks.
 
 The first V6 hardware session (`vid-v6a2`) passed INIT, persistent OPEN, first PSC and EBD, then returned RAW0 with the
 correct address, extent and token but picture flags `0x81`. Our streaming validator rejected ancillary bit `0x80` before
@@ -928,8 +915,7 @@ with interrupt side effects are excluded. The snapshot changes no waits, timeout
 
 `PianoVideo: V6f snapshot begin/end` bounds the console/IOLog record. `piano-video-first-error` on the PianoVideo IORegistry
 service preserves the same text independently of owner teardown; `V6f snapshot exported IORegistry 1` confirms publication.
-Absent domains are marked unreadable rather than read speculatively. The unchanged V6 tool and fixtures reproduce the
-original phase order. This is diagnostic instrumentation, not a firmware-stall fix or a continuous-decoding qualification.
+Absent domains are marked unreadable. The snapshot isolates the first timeout for diagnosis.
 
 
 ### 16. Stock playback qualification and bounded High AVC (V8)

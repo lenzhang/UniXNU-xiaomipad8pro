@@ -25,7 +25,7 @@ Evidence labels in this section mean the archived **2026-11-27
   reservation ready. This is a real backing control, not a zero-pending run.
 - `run.log:37-40`: unchanged payload pin `252cb0d465e6…`, tool pin
   `b0072c969490…`, twelve AVC phase passes, then the separate HEVC control.
-  The qualification tool is [tooling/native/video-v6.mm](../../tooling/native/video-v6.mm).
+  The capture used the V6 qualification probe.
 - `rx-v6.txt:1`: AVC process **PID 3908**, start **608742734 us** uptime.
   Lines 2-1948 contain exactly twelve phase passes: rejection, manifest,
   two demux, two audit, decoder-spec, single-regression, ibp-async,
