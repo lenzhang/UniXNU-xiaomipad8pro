@@ -323,7 +323,6 @@ static void reset(void)
   gExternal = -1;
   gLoginwindow = 0;
   gPinned = 0;
-  gUserHid = 0;
   gToggles = 0;
   cancelReverify();
   stopTimer(&gPressTimer);
@@ -461,7 +460,7 @@ int main(int argc, const char **argv)
     gKeyboard = gFakeKeyboard;
     setAttached(-1);
     buttonTapped();
-    assert(prefWrites == 0 && activateCalls == 0 && prefValue() == 1 && gPinned == 1 && gUserHid == 0);
+    assert(prefWrites == 0 && activateCalls == 0 && prefValue() == 1 && gPinned == 1);
     assert(gLiveCalls == 1 && gLiveLast == 0 && gReopenTimer);
     assert(gLiveArgs[0] == 0 && gLiveArgs[1] == 1 && gLiveArgs[2] == 0 && gLiveArgs[3] == 0);   // 27.3: four explicit arguments
     buttonTapped();
@@ -479,7 +478,7 @@ int main(int argc, const char **argv)
     // (iv) A tap while closed opens the panel and pins it for the session.
     gPrefObject = @NO;
     buttonTapped();
-    assert(prefWrites == 1 && activateCalls == 1 && prefValue() == 1 && gPinned == 1 && gUserHid == 0);
+    assert(prefWrites == 1 && activateCalls == 1 && prefValue() == 1 && gPinned == 1);
     buttonTapped();   // open again: a reopen (live off/on), no pref write
     assert(prefWrites == 1 && activateCalls == 1 && prefValue() == 1 && gPinned == 1 && gReopenTimer);
     stopTimer(&gReopenTimer);

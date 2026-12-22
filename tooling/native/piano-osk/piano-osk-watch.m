@@ -87,7 +87,6 @@ static int gPrevPhysical = -1;      // the combined presence last acted on, -1 b
 static int gExternal = -1;          // external HID keyboards counted, -1 until the first enumeration
 static int gLoginwindow = -1;       // 1 at the login window / lock screen, 0 in the Aqua session, -1 unresolved
 static int gPinned;                 // a dot tap opened the OSK (logged; cleared by the next keyboard edge, no longer exempts it)
-static int gUserHid;                // set only by an older binary's toggle-off tap; the open-only pill never sets it (kept for the guard)
 static int gDotDismissed;           // the user closed the dot (allowed only while a hardware keyboard is attached)
 static int gDotOnly;                // the last keyboard left with no text field focused: the dot, not the full panel
 static int gConfirmClose;           // the dot shows its "Close" target after a long press
@@ -418,7 +417,6 @@ static void buttonTapped(void)
     return;
   }
   gPinned = 1;
-  gUserHid = 0;
   gDotOnly = 0;
   applyOsk(1, NO);
   os_log(gLog, "button tap: virtualKeyboardOnOff=1 (pinned this session)");
@@ -634,11 +632,11 @@ static BOOL applyOsk(int on, BOOL provision)
 // (virtualKeyboardOnOff=0) ~8 s after LoginWindow launches (including after a WindowServer restart), killing Assistive
 // Control right after our initial applyOsk(1). Aqua (owner spec 2026-12-06): the panel's close button (confirm dialog),
 // the input menu and System Settings all clear the same pref; without a hardware keyboard the OSK must come back.
-// Re-assert when no physical keyboard is attached, the opt-out (oskAutoToggle=false) is unset and no older binary's
-// pill tap hid it. Minimize-to-dot keeps virtualKeyboardOnOff=1, so the guard never fights a collapse.
+// Re-assert when no physical keyboard is attached and auto-toggle is enabled.
+// Minimize-to-dot keeps virtualKeyboardOnOff=1, so the guard never fights a collapse.
 static void guardCheck(const char *why)
 {
-  if (gPrevPhysical != 0 || gUserHid || !autoToggleEnabled()) return;
+  if (gPrevPhysical != 0 || !autoToggleEnabled()) return;
   CFPreferencesAppSynchronize((__bridge CFStringRef)kUADomain);
   const int pref = uaPref();
   if (gDotOnly && pref == 1) gDotOnly = 0;   // the full panel came up (dot tap, text field): from now on it stays
@@ -757,12 +755,10 @@ static void evaluate(void)
     int focus = 1;
     if (action == OSK_SHOW && gPrevPhysical == 1 && gLoginwindow == 0) focus = textFieldFocused();
     if (action == OSK_SHOW && focus == 0) {
-      gUserHid = 0;
       gDotOnly = 1;
       if (gProvisionSession) applyOsk(uaPref() == 1, YES);   // provisioning only: never changes the panel state
       os_log(gLog, "keyboard detached: no text field focused -> the dot (full panel on tap)");
     } else if (action != OSK_NONE) {
-      if (action == OSK_SHOW) gUserHid = 0;
       const BOOL applied = applyOsk(action == OSK_SHOW, gProvisionSession);
       if (applied) ++gToggles;
       else if (first || force) liveApply(action == OSK_SHOW, first ? "agent start" : "session switch");
@@ -777,9 +773,9 @@ static void evaluate(void)
   } else if (force && enabled) {
     // A session switch (login, unlock, switch back) with the presence unchanged: the panel follows the state again.
     if (physical == 1 && !gPinned) liveApply(0, "session switch");
-    else if (physical == 0 && !gDotOnly && !gUserHid) liveApply(1, "session switch");
+    else if (physical == 0 && !gDotOnly) liveApply(1, "session switch");
     if (physical == 0) armReverify();
-  } else if (physical == 0 && !gUserHid && enabled) {
+  } else if (physical == 0 && enabled) {
     guardCheck("evaluate");
   }
   updateButton();
