@@ -59,9 +59,9 @@ kernel or in our kexts.
 
 `python3 tooling/native/dpu-clean-rate.py CONSOLE` prints the cost per shown frame from
 the `clean:` lines of a console capture, of this kernel or an older one. On the kernel
-before this change, 88,008 frames of a desktop session on 2026-12-23 needed 340 µs of
-checking each (220 to 726 µs over its one-minute intervals); not one of them had a
-page that was not write-combined.
+before this change, the 1,268,404 frames a tablet with the installed release showed in
+24 hours (2026-12-23, 16 boots) needed 439 µs of checking each; not one of them had a page
+that was not write-combined.
 
 The policy's switches (`piano-dpu-clean`, `piano-dpu-clean-skip`,
 `piano-dpu-clean-threads` and their two sysctls), the read-only cacheable alias and
