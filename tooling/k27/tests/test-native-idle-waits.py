@@ -44,7 +44,7 @@ def fixture():
     thermal = "PianoThermal/PianoThermal.cpp"
     clock_default = between(thermal, 'gArgs.clock = bootArg("piano-thermal-clock"', "gArgs.srot =")
     clock_report = between(thermal, "if (clock && gArgs.clock", "\n    uint32_t mhz")
-    clock_request = between(thermal, "if (governing && __atomic_exchange_n(&gMeasureReq", "\n    if (slow)")
+    clock_request = between(thermal, "if (governing_ && __atomic_exchange_n(&gMeasureReq", "\n    ++pass.passes;")
     bt_branch = between("PianoBluetooth/PianoBluetooth.cpp", "const IdleWait idle = idleWait(",
                         "\n  }\n}", "void PianoBluetooth::run()")
     gpu_logger = between("PianoA830/board/PianoA830.cpp", "void loggerWait(", "void logger(void")
@@ -205,7 +205,7 @@ void thermalClockReport(bool clock) {{
     }}
 }}
 void thermalClockRequest() {{
-    const bool governing = true;
+    const bool governing_ = true;
     {clock_request}
 }}
 

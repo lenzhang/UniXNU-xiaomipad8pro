@@ -507,7 +507,8 @@ inline uint32_t chargerCapabilityMw(bool contractValid, uint32_t contractMv, uin
 }
 
 // The battery-balance latch (owner 2026-11-29 13:1x, the final AC rule): on external power performance is released (the floor, the
-// launch pin; the GPU floor reads the same verdict, acReleased) as long as the battery is not draining. One reading a second:
+// launch pin; the GPU floor reads the same verdict, acReleased) as long as the battery is not draining. A
+// reading per pass, one a second at most; the window goes by time:
 //   - never released from a source under minSourceMw (5 W: a PC USB port, 2.5 W) or off external power (both reset the latch);
 //   - plugged into a sane source: released at once;
 //   - state of charge >= holdPct (80 %): always released, whatever the current (near full the charge current tapers to ~0 and,
