@@ -832,6 +832,36 @@ static unsigned countAfter(const FakeHal &h, size_t from, uint32_t command, unsi
   for (size_t i = from; i < h.cmds.size(); ++i) n += h.cmds[i].command == command && h.cmds[i].phys == phys;
   return n;
 }
+
+static void silentCompletionRescue()
+{
+  FakeHal h;
+  G g{};
+  g.bind(&h, kPorts, kProduct, 0, true);
+  CHECK(g.init() && g.run(10));
+  DeviceCompletionWatchdog watch;
+  CompletionIrqRoute line;
+  const auto device = +[] {};
+  CHECK(line.bind(device) && line.arm(device, true));
+  h.hostReset();
+  h.devEvent(DEVT_CONNECT_DONE);
+  for (unsigned n = 1; n <= CompletionStall::kPeriods; ++n) {
+    const uint64_t now = (n - 1) * CompletionStall::kPeriodMs;
+    CHECK(watch.waitMs(now, 20, true) == 20);
+    CHECK(watch.due(now + 20));
+    CHECK(line.quiesce(device));
+    if (watch.observe(h.rd(GEVNTCOUNT) != 0)) CHECK(g.poll() == 2);
+    else CHECK(h.rd(GEVNTCOUNT) == 8 && g.stats.connects == 0);
+    CHECK(line.arm(device, true));
+  }
+  CHECK(!h.rd(GEVNTCOUNT) && g.stats.connects == 1);
+  CHECK(line.select() == device);
+  line.complete();
+  controlNoData(h, g, setupBytes(0, 5, 7, 0, 0));
+  controlNoData(h, g, setupBytes(0, 9, 1, 0, 0));
+  CHECK(g.configured() && g.stats.address == 7);
+}
+
 static void wedgeScenarios(bool quiet)
 {
   auto boot = [&](FakeHal &h, G &g, bool net) {
@@ -1956,6 +1986,7 @@ int main(int argc, char **argv)
   hostRoleRefused();
   sleepCycle(false, argc < 2);
   sleepCycle(true, argc < 2);
+  silentCompletionRescue();
   lateHostReturn();
   wedgeScenarios(argc < 2);
   busSuspend(3);

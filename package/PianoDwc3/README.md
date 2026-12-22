@@ -45,8 +45,8 @@ across repeated resets and controller loans. Live throughput and hardware handof
 
 Build: `tooling/k27/build-native-piano-dwc3.sh` (host tests, the objects, the import check, the PianoUsbNet vtable check). PianoDwc3 is in
 `configs/k27-native-kexts.txt` and inert without `piano-usb`. Sources and licences: `UPSTREAM`, `LICENSE` (BSD-2-Clause-Patent).
-Battery: the USB thread's wait adapts to the link (`piano-usb-idle=0`: the old 1 ms loop); `piano-usb-irq=1` adds the core's
-interrupt, SPI 133, through `package/common/PianoIrq.h` (`docs/drivers/usb-device-debug.md` section 15, `docs/power-irq.md`).
+SPI 133 wakes the USB thread for controller completions. The housekeeping deadline follows the link. A watchdog drains once
+after repeated observations of pending events without delivery and retries the interrupt (see the driver guide, section 15).
 Host mode: with `piano-usb-handoff=1` PianoUsbHost (levels 3/4 with `piano-usbhost-handoff=5|6`) may ask this driver to release
 the controller (the device controller stopped, its event interrupt masked, the USB thread parked) and to reclaim it (the clocks
 re-read, the whole takeover again); without it the controller is this driver's for the whole boot. The VBUS/session override store

@@ -107,7 +107,7 @@ clearly safe; otherwise the switch is opt-in and the proposed flip is named.
 | NativeGopDisplay: VBL timer | 16.7 ms after the first swap | **ran** | swaps, the power-on | **fixed**: stops while dark with nothing queued, waiting, refreshed or retried (`vblStops`, host-tested) | `native-gop-display-vbl=0` (1) |
 | NativeGopDisplay: copies | per frame + refresh ticks; ~37/s at the login window, 19.6 ms each | none | zero-copy flips (B1, `drivers/dpu.md`) | display work | - |
 | PianoPolicy: keyboard tick | 5 s while the cover is open and attached | ran | NativeGopDisplay's messages | **fixed**: evented; the tick only for a NativeGopDisplay without messages (logged once) | `piano-policy-display-tick=1` (0) |
-| PianoDwc3: USB thread | 1 ms busy / 20 ms port open / 50 ms configured / 250 ms no host | ignores the display | SPI 133 (`piano-usb-irq=1`: 10/20/200/1000 ms) | proposed: `piano-usb-irq=1` by default after W3 (`power-irq.md` §5 C) | `piano-usb-irq` (0) |
+| PianoDwc3: USB thread | housekeeping at 10/250/200/1000 ms | ignores the display | SPI 133 | one watchdog drain after three observations of pending events without delivery | – |
 | PianoDwc3: HID thread / PianoUsbNet | 60 s idle / 1 s | - | producers already wake them | UsbNet's 1 s could be 60 s (`piano-usb-net=1` only) | - |
 | PianoInput: keys | 10 ms busy, 40 ms idle | ignored the display | the SPMI arbiter's interrupt (`power-irq.md` §2.4) | **added** a dark tier: a press of MS + 42 ms always caught (host-tested), a shorter tap can be missed | `piano-input-dark=MS` (0; proposed 100 after a short-press test) |
 | PianoPower: report (level 1) | 30 s (`piano-power-period`; 10 in tests): bit-banged gauge I2C, SPMI, `updateStatus` (powerd wakes) | runs | none at level 1 | proposed: 120 s while dark on battery | - |
@@ -118,7 +118,7 @@ clearly safe; otherwise the switch is opt-in and the proposed flip is named.
 | PianoKeyboard: serve | 4 / 30 / 200 ms, hall 500 ms, keep-alive 12 s | ignores the display unless `-blank=1` | `piano-keyboard-irq=1`, gpio80/gpio95 on the TLMM summary | proposed (`power-irq.md` §6) | - |
 | PianoBacklight: serve | 250 ms forever, lookups every 2 s for absent services | runs (and through a sleep) | its callouts and NativeGopDisplay's / PianoKeyboard's messages | proposed: event-driven, a publish notification for the lookups | - |
 | PianoSensors: main / RPC | 1 s (levels 1-2), 250 ms (level 3, forever), 250 ms / 1 s dark (level 4); 1 s slices | slows dark at level 4 | its interest messages already wake it | proposed: level 3 at 1 s | - |
-| PianoUsbHost: nub poll (level 6) | 1 ms forever without SPI 133 | runs | SPI 133 | proposed: block while disabled; the interrupt | - |
+| PianoUsbHost: nub completion (level 6) | 20 ms stall detector while enabled | runs | SPI 133 | one filter call after three observations of pending, enabled interrupts without delivery | – |
 | NativeUfs | nothing periodic; completions spin (`NATIVE_UFS_POLL_ONLY=1`: `IODelay(2)` per command) | - | SPI 265 (built, compiled out) | proposed (`power-irq.md` §8.2) | - |
 | NativeRamBlock / PianoTorch / PianoAudio / PianoDpu | 10 s refill (volatile Data) / 60 s off / 5 ms while HAL I/O runs / 10 s flip watch, 600 s alive | - | - | none needed | - |
 

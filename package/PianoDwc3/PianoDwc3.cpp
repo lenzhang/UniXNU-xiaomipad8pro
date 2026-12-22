@@ -15,11 +15,10 @@
 //
 // Default off. piano-usb=1 only reads (power, clocks, core, PHY, SMMU, repeater state into the console log); 2 takes the
 // controller over; 3 also switches on GDSC/branch clocks it finds off. Every step is logged as "PianoDwc3: ...".
-// The USB thread's wait between passes follows the link (UsbIdle.h, docs/power-irq.md): 1 ms only while something moves, up to
-// 250 ms with no host; piano-usb-irq=1 lets the core's interrupt (SPI 133) end a wait; piano-usb-idle=0 is the old 1 ms loop.
+// SPI 133 wakes the worker for completions. Link activity sets the housekeeping deadline (UsbIdle.h).
 // System sleep (docs/power.md 4, UsbSleep.h): at piano-usb=2 the service is in the power tree. With a host that has configured the
 // device and piano-sleep-usb=1 the gadget stays as it is across a suspend (the console survives; the core's interrupt
-// masked, polled until the freeze); otherwise off is a soft disconnect and on, once the glue's clocks read on, connects again (the
+// masked, worker parked until wake); otherwise off is a soft disconnect and on, once the glue's clocks read on, connects again (the
 // Mac enumerates afresh). Every QSCRATCH write (the VBUS/session override, the UTMI clock select, a monitor poke into it) goes to the
 // glue only while awake with its clocks on, else it is recorded and written after the wake (Ubuntu's K:7dffd78b342d: such a write
 // with the glue unclocked never completes and resets the SoC).
@@ -311,9 +310,6 @@ pianoirq::StormGuard gDeviceStorm;   // reset while the device route is closed
 volatile uint64_t gIrqStrays;
 volatile uint32_t gIrqMisses;
 volatile uint32_t gIrqTaken;   // entries that masked events: the thread tells an interrupt from a kick by it
-bool gIrqMode;
-bool irqMode() { return __atomic_load_n(&gIrqMode, __ATOMIC_RELAXED); }
-void setIrqMode(bool on) { __atomic_store_n(&gIrqMode, on, __ATOMIC_RELAXED); }
 UsbTier gTier = UsbTier::busy;
 
 // System sleep (UsbSleep.h): setPowerState asks, the USB thread carries it out (the gadget is the thread's); gSleepLock guards the
@@ -2310,6 +2306,8 @@ bool takeover(bool coldStart, bool prepared = false)
   return true;
 }
 
+void coreInterrupt();
+
 void usbStatus()
 {
   using namespace dwc3;
@@ -2363,9 +2361,8 @@ void usbStatus()
           (unsigned long long)lc.lost, lc.laps, lc.backSteps, gDevNode ? "present" : "absent");
   cprintf("sleep: %s (piano-sleep-usb=%u); %u sleeps, %u wakes; QSCRATCH writes recorded %u (lost %u)\n", sleepStateName(gSleep.state()),
           gArgs.sleepUsb, gSleep.sleeps(), gSleep.wakes(), gSleep.deferred(), gSleep.lost());
-  cprintf("wait: %s, tier %s; SPI 133: %s, %llu handled, %llu strays, %u missed\n",
-          irqMode() ? "interrupt" : "polled, adaptive", tierName(gTier),
-          irqMode() ? "attached" : "inactive", (unsigned long long)__atomic_load_n(&gIrqTaken, __ATOMIC_RELAXED),
+  cprintf("wait: interrupt, tier %s; SPI 133: %s, %llu handled, %llu strays, %u stalls\n",
+          tierName(gTier), gCompletionLine.live(coreInterrupt) ? "attached" : "awaiting recovery", (unsigned long long)__atomic_load_n(&gIrqTaken, __ATOMIC_RELAXED),
           (unsigned long long)__atomic_load_n(&gIrqStrays, __ATOMIC_RELAXED), __atomic_load_n(&gIrqMisses, __ATOMIC_RELAXED));
   if (gArgs.hid)
     cprintf("hid: keyboard %s pointer %s; port 2 DTR %x; %u commands (keyboard %u consumer %u pointer %u), %u releases, %u auto-releases, "
@@ -2400,6 +2397,7 @@ void coreInterrupt()
       trip = gDeviceStorm.stray(mach_absolute_time());
       return;
     }
+    gDeviceStorm.count = 0;
     wr32(gDwc.va + GEVNTSIZ, size | GEVNTSIZ_INTMASK);
     dsb();
     __atomic_add_fetch(&gIrqTaken, 1, __ATOMIC_RELEASE);
@@ -2415,9 +2413,8 @@ void startDeviceIrq()
   nanoseconds_to_absolutetime(100 * NSEC_PER_MSEC, &window);
   gDeviceStorm = pianoirq::stormGuard(window, 2000);
   const bool attached = gCompletionLine.attach() && gCompletionLine.bind(coreInterrupt, [] { return true; });
-  setIrqMode(attached);
   gHal.note("irq: SPI 133 device %s, attach %#x readback %#x",
-            attached ? "attached (level, events wake the USB thread)" : "unavailable; adaptive polling",
+            attached ? "attached (level, events wake the USB thread)" : "unavailable; watchdog will check pending events",
             gCompletionLine.result(), gCompletionLine.readback());
 }
 
@@ -2429,7 +2426,6 @@ void maskDeviceEvents()
 
 bool drainDeviceIrq()
 {
-  setIrqMode(false);
   return gCompletionLine.drain(coreInterrupt);
 }
 
@@ -2441,17 +2437,28 @@ bool quiesceDeviceIrq(uint32_t timeoutMs)
   return waitForCompletionDrain(quiesce, [] { return nowNs() / 1000000; }, [] { IOSleep(1); }, timeoutMs);
 }
 
-void irqOff(const char *why)
+void retryDeviceIrq(bool stalled)
 {
-  setIrqMode(false);
-  gCompletionLine.trip(coreInterrupt);
-  maskDeviceEvents();
-  gHal.note("irq: SPI 133 device fallback: %s; adaptive polling", why);
+  gCompletionLine.recover(coreInterrupt, [] { return false; }, [] {
+    gDeviceStorm.count = 0;
+    gDeviceStorm.tripped = false;
+  });
+  if (stalled && !gCompletionLine.live(coreInterrupt) && gCompletionLine.attach() &&
+      gCompletionLine.bind(coreInterrupt, [] { return true; }))
+    gHal.note("irq: SPI 133 device attached after retry, readback %#x", gCompletionLine.readback());
 }
 
-bool deviceIrqPending()
+// Pair the two masks with the wait. A wake already published by a producer
+// keeps the source closed, even if the waiter has yet to look at the word.
+void armDeviceEvents(uint32_t seen)
 {
-  return glueClocked() && dwc3IrqAction(gHal.rd(dwc3::GEVNTCOUNT), gHal.rd(dwc3::GEVNTSIZ)) == IrqAction::mask;
+  IOLockLock(gSleepLock);
+  if (gWake.now() == seen && gSleepAsk != kAskOff && glueClocked() && gCompletionLine.live(coreInterrupt)) {
+    gHal.wr(dwc3::GEVNTSIZ, Layout::kEventBytes);
+    gHal.barrier();
+    gCompletionLine.update(coreInterrupt, [] { return true; });
+  }
+  IOLockUnlock(gSleepLock);
 }
 
 void clearDomainSession()
@@ -2761,9 +2768,12 @@ void usbThread(void *prepared, wait_result_t)
   pianoirq::WakeStats wakes = pianoirq::wakeStats(pianoirq::wakeLogMs());
   uint32_t passes[4] = {};
   bool kicked = false, faultParked = false;
+  DeviceCompletionWatchdog completionWatch;
+  uint32_t servicedIrqs = __atomic_load_n(&gIrqTaken, __ATOMIC_ACQUIRE);
   for (;;) {
     const uint32_t seen = gWake.now();   // before the pass: a kick during it ends the wait at once
     if (!sleepStep()) {
+      completionWatch.delivered();
       piano_usb_log_select(false, gLog.msgbuf);
       if (gSleepWakePending) gWake.wait(seen, 100);   // only GCC and drain checks while clocks are late
       else gWake.wait(seen);
@@ -2789,6 +2799,7 @@ void usbThread(void *prepared, wait_result_t)
       if (why) {
         const auto result = coldRestart(sim, why);
         if (result == cold::RestartResult::deferred) continue;
+        completionWatch.delivered();
         gRecovery.clear();
         faultParked = false;
         lastReport = nowNs();
@@ -2813,6 +2824,7 @@ void usbThread(void *prepared, wait_result_t)
       const bool released = releasing && handoffRelease();
       handoffReplaceAsk(gHandoffAsk, kReleaseInFlight, kAskState);
       if (released) {
+        completionWatch.delivered();
         gRecovery.clear();
         faultParked = false;
         handoffPark();
@@ -2821,10 +2833,29 @@ void usbThread(void *prepared, wait_result_t)
         continue;
       }
     }
-    if (!clocked) gGadget.markWedged("glue clocks off", 0);
+    // Kicks and housekeeping never consume the ring with the level source open.
+    gCompletionLine.quiesce(coreInterrupt);
+    if (clocked) maskDeviceEvents();
+    else gGadget.markWedged("glue clocks off", 0);
     // A UCSI-confirmed USB-C detach (UsbcPresence.h): before the wedge's early return, so a detach gives the recovery its budget back.
     followPort(clocked && controllerAwake());
-    const unsigned events = clocked ? gGadget.poll() : 0;
+    const uint32_t taken = __atomic_load_n(&gIrqTaken, __ATOMIC_ACQUIRE);
+    const bool completion = taken != servicedIrqs;
+    servicedIrqs = taken;
+    if (completion) completionWatch.delivered();
+    bool rescue = false;
+    if (clocked && !gGadget.wedged() && completionWatch.due(nowNs() / 1000000)) {
+      rescue = completionWatch.observe((gHal.rd(dwc3::GEVNTCOUNT) & 0xffffu) != 0);
+      if (rescue) {
+        const uint32_t stalls = __atomic_add_fetch(&gIrqMisses, 1, __ATOMIC_RELAXED);
+        // Log the first stall and increasing totals if a broken route persists.
+        if (!(stalls & (stalls - 1)))
+          gHal.note("irq: SPI 133 device stall %u; events stayed pending for %u watchdog periods",
+                    stalls, CompletionStall::kPeriods);
+      }
+      retryDeviceIrq(rescue);
+    }
+    const unsigned events = clocked && (completion || rescue) ? gGadget.poll() : 0;
     // A real SET_CONFIGURATION ends the previous run of recovery attempts.
     if (gRecovery.attempts() && !gGadget.wedged() && gGadget.configured()) {
       gHal.note("wedge: the Mac configured the device again after recovery %u (%u this boot): the count starts over", gWedgeTotal,
@@ -2839,6 +2870,7 @@ void usbThread(void *prepared, wait_result_t)
       gGadget.markWedged("simulated: piano-usb-wedge-sim, as a timed-out endpoint command", gArgs.wedgeSim);
     }
     if (gGadget.wedged()) {
+      completionWatch.delivered();
       const bool drained = quiesceDeviceIrq(0);
       if (!faultParked) {
         gGadget.abandonSession();   // drops carrier and flushes the TX/RX queues without touching DMA
@@ -2885,8 +2917,6 @@ void usbThread(void *prepared, wait_result_t)
     if (events) lastEvent = now;
     if (events || log.moved || kicked) lastActivity = now;
     kicked = false;
-    if (events) continue;   // as before: more may have come meanwhile
-    if (irqMode() && !gCompletionLine.live(coreInterrupt)) irqOff("storm or unavailable clocks");
     UsbActivity a{};
     a.configured = gGadget.configured();
     a.netUp = gGadget.netLinkUp();
@@ -2901,39 +2931,24 @@ void usbThread(void *prepared, wait_result_t)
     a.sinceEventMs = now - lastEvent;
     gTier = usbTier(a);
     ++passes[unsigned(gTier)];
-    const bool useIrq = irqMode();
-    const bool logNeedsPoll = gLog.ok && !gLog.eventWake && (gLines[0] & 1) && __atomic_load_n(&gLive, __ATOMIC_ACQUIRE);
-    const uint32_t fallback = usbPeriodMs(gTier, useIrq, !logNeedsPoll);
+    const bool logNeedsSample = gLog.ok && !gLog.eventWake && (gLines[0] & 1) && __atomic_load_n(&gLive, __ATOMIC_ACQUIRE);
+    const uint32_t housekeeping = usbPeriodMs(gTier, !logNeedsSample);
+    uint32_t period = completionWatch.waitMs(now, housekeeping, gCompletionLine.live(coreInterrupt));
+    bool coalesce = true;
     // LogCursor samples a racing writer twice. Follow up once its 1 ms settle window elapses.
-    const bool settle = log.needsSettleWait() && !dwc3::linkSuspended(a.linkState);
-    uint32_t period = settle ? uint32_t(LogCursor::kSettleUs / 1000) : fallback;
-    bool fallbackWait = !settle;
+    if (log.needsSettleWait() && !dwc3::linkSuspended(a.linkState)) {
+      period = uint32_t(LogCursor::kSettleUs / 1000);
+      coalesce = false;
+    }
     // Honor the monitor's scheduled cold restart even when the control transfer has gone quiet.
     if (__atomic_load_n(&gColdAsk, __ATOMIC_ACQUIRE)) {
       const uint64_t due = __atomic_load_n(&gColdAskAtMs, __ATOMIC_RELAXED);
       if (due <= now + period) {
         period = due > now ? uint32_t(due - now) : 1;
-        fallbackWait = false;
+        coalesce = false;
       }
     }
-    const uint32_t taken = __atomic_load_n(&gIrqTaken, __ATOMIC_ACQUIRE);
-    IOLockLock(gSleepLock);
-    if (useIrq && gSleepAsk != kAskOff) {   // pending events assert the level as soon as both masks open
-      gHal.wr(dwc3::GEVNTSIZ, Layout::kEventBytes);
-      gHal.barrier();
-      if (!gCompletionLine.armed(coreInterrupt)) gCompletionLine.update(coreInterrupt, [] { return true; });
-    }
-    IOLockUnlock(gSleepLock);
-    bool woke = gWake.wait(seen, period, fallbackWait);
-    if (useIrq && taken == __atomic_load_n(&gIrqTaken, __ATOMIC_ACQUIRE) && deviceIrqPending()) {
-      const bool interrupted = gWake.wait(gWake.now(), kCompletionIrqGraceMs, false);
-      woke |= interrupted;
-      const bool pending = !interrupted && deviceIrqPending();
-      if (silentCompletionIrq(taken, __atomic_load_n(&gIrqTaken, __ATOMIC_ACQUIRE), pending)) {
-        __atomic_add_fetch(&gIrqMisses, 1, __ATOMIC_RELAXED);
-        irqOff("events stayed pending through the watchdog with no interrupt");
-      }
-    }
+    const bool woke = waitForDeviceWork(gWake, seen, period, coalesce, armDeviceEvents);
     const bool byIrq = __atomic_load_n(&gIrqTaken, __ATOMIC_ACQUIRE) != taken;
     kicked = woke && !byIrq;
     wakes.count(byIrq ? pianoirq::Woke::irq : woke ? pianoirq::Woke::kick : pianoirq::Woke::timeout);
@@ -2941,7 +2956,7 @@ void usbThread(void *prepared, wait_result_t)
     if (wakes.due(nowNs() / 1000000, &w)) {
       gHal.note("idle: %u wakeups in %u s, irq %u (kick %u, timer %u; passes busy %u open %u configured %u no-host %u; %s; link state %u, "
                 "configuration %u; suspended-link reconnects %u failed %u recovered %u; SPI 133 count %llu)", w.wakeups, w.seconds, w.irqs, w.kicks, w.timeouts, passes[0], passes[1], passes[2],
-                passes[3], irqMode() ? "interrupt" : "polled", a.linkState, gGadget.stats.configuration, gGadget.stats.suspReconnects,
+                passes[3], gCompletionLine.live(coreInterrupt) ? "interrupt" : "awaiting IRQ recovery", a.linkState, gGadget.stats.configuration, gGadget.stats.suspReconnects,
                 gGadget.stats.suspReconnectFailed, gGadget.stats.suspRecovered, (unsigned long long)__atomic_load_n(&gIrqTaken, __ATOMIC_RELAXED));
       for (uint32_t &n : passes) n = 0;
     }
@@ -3219,8 +3234,7 @@ IOReturn PianoDwc3::callPlatformFunction(const OSSymbol *functionName, bool wait
     if (!handler || !line || !gArgs.handoff ||
         __atomic_load_n(&gHandoffState, __ATOMIC_ACQUIRE) != kHoReleased) return kIOReturnNotReady;
     if (!gCompletionLine.bind(*handler, [] {
-          return __atomic_load_n(&gHandoffState, __ATOMIC_ACQUIRE) == kHoReleased &&
-                 glueClocked() && dwc3::roleOf(rd32(gDwc.va + dwc3::GCTL)) == dwc3::ROLE_HOST;
+          return __atomic_load_n(&gHandoffState, __ATOMIC_ACQUIRE) == kHoReleased;
         })) return kIOReturnNotReady;
     *line = &gCompletionLine;
     return kIOReturnSuccess;

@@ -69,10 +69,8 @@ The design, boot arguments, test plans and measurements below describe the build
 > ports, which the Mac's own NCM driver shows as an Ethernet interface, and on the tablet `PianoUsbNet`, an IOEthernetController
 > (not built-in; en0 stays PianoNullEthernet's). Built, host-tested, linked; **not run on hardware yet**. §14.
 >
-> **2026-11-11, battery: the USB thread no longer wakes every 1 ms.** Its wait follows the link (1 ms only while something
-> moves, 20 ms with a port open, 50 ms configured, 250 ms with no host); `piano-usb-irq=1` adds the core's interrupt (SPI 133).
-> Default on for the adaptive wait, the interrupt opt-in; `piano-usb-idle=0` is the old loop. Not run yet. §15 and
-> [`../power-irq.md`](../power-irq.md).
+> **Completion interrupts.** SPI 133 drives USB transfers. The USB thread wakes for producer kicks and link-dependent housekeeping.
+> See §15 for the stall watchdog and the expected idle wake rate.
 >
 > **2026-11-11, system sleep** (host-tested, linked, not run): in the power tree at `piano-usb=2`; a configured Mac keeps the
 > console across a suspend (`piano-sleep-usb=1`, default), else a soft disconnect; no QSCRATCH write while asleep or with the glue
@@ -111,7 +109,7 @@ to watching the log and asking the kernel questions while it runs.
 | Item | Value | Source | State |
 |---|---|---|---|
 | Controller | `usb@a600000`, `qcom,sm8750-dwc3` + `qcom,snps-dwc3`, reg `0xa600000` + `0xfc100` (flattened qcom binding: QSCRATCH inside), `dr_mode = "otg"`, `maximum-speed = "super-speed"`, `usb-role-switch`, `dma-coherent`, quirks `snps,dis_u2_susphy_quirk`, `snps,dis_enblslpm_quirk`, `snps,usb2-gadget-lpm-disable`, `snps,dis-u1/u2-entry-quirk` | piano DT (`out/inputs/piano-boot.dtb`) | verified |
-| Interrupts | `dwc_usb3` GIC SPI 133 (INTID 165) level-high; `pwr_event` SPI 130, `hs_phy_irq` SPI 131; dp/dm/ss on the PDC (14/15/17 → SPI 759/760/762) | DT | verified; SPI 133 used with `piano-usb-irq=1` (§15), else polled (`GEVNTSIZ.INTMASK` set) |
+| Interrupts | `dwc_usb3` GIC SPI 133 (INTID 165) level-high; `pwr_event` SPI 130, `hs_phy_irq` SPI 131; dp/dm/ss on the PDC (14/15/17 → SPI 759/760/762) | DT | verified; SPI 133 drives device completions (§15) |
 | SMMU | `iommus = <&apps_smmu 0x40 0x0>`; apps SMMU `0x15000000` + 1 MiB (`qcom,sm8750-smmu-500`); piano's SMMU: IDR1 `0x60000053` (83 banks, 128 pages), NativeUfs puts SID 0x60 on bank 82 | DT; `logs/native-runs/20261111-004859-loop` | verified |
 | Power domains | `USB30_PRIM_GDSC` GCC `0x39004` (DT power-domains gcc 4), `USB3_PHY_GDSC` `0x50018` | gcc-sm8750.c; OnePlus 13 DT | verified (source); state after ExitBootServices: needs-boot |
 | Clocks (GCC base `0x100000`) | master `0x39018` (RCG `0x39030`, 200 MHz assigned), sleep `0x39028`, mock_utmi `0x3902c` (RCG `0x39048`, 19.2 MHz), cfg_noc_usb3_axi `0x3908c` and aggre_usb3_axi `0x39090` (voted), phy aux/com_aux/pipe `0x39064/68/6c` | gcc-sm8750.c (offsets), DT `assigned-clock-rates` | verified (source) |
@@ -173,7 +171,7 @@ From the KC's `__PRELINK_INFO` (the pinned vma2 base the KC linker reads from `K
 
 ```
 IOPlatformExpertDevice ── PianoDwc3 (start, matching thread)   read-only probe -> [SMMU SID 0x40 -> bypass bank]
-        threads:  usb (takeover, then a 1 ms poll loop: events -> EP0/bulk, log tail -> port 0 IN, port OUT -> monitor/pipe)
+        threads:  usb (takeover, then IRQ waits: events -> EP0/bulk, log tail -> port 0 IN, port OUT -> monitor/pipe)
                   monitor (port 0 command lines)   notes (IOLog off the USB thread)   shell (/dev/pianousb after IOBSD)
 ```
 
@@ -228,8 +226,6 @@ IOPlatformExpertDevice ── PianoDwc3 (start, matching thread)   read-only pro
 | `piano-usb-net=1` | 0 | (needs `piano-usb=2`) the CDC-NCM network function after the ports and its Ethernet interface on the tablet (§14); without it the USB device is exactly the ACM-only one |
 | `piano-usb-net-txflow=1` | 0 in the driver, 1 in the v13.1y12q daily profile | (needs `piano-usb-net=1`) retain and retry frames through the family output queue when the TX frame ring fills. [Reset analysis and RAM qualification](usb-net-reset.md) |
 | `piano-usb-net-fifo=0` | 1 | with `piano-usb-net=1`: keep the TX FIFO sizes the core reset left instead of the plan of §14.2 (a first-run experiment) |
-| `piano-usb-idle=0` | 1 | the old USB loop (1 ms after every quiet pass) instead of the adaptive wait of §15 |
-| `piano-usb-irq=1` | 0 | the core's interrupt (SPI 133) ends the USB thread's waits (§15); falls back to polling by itself |
 | `piano-usb-handoff=1` | 0 | PianoUsbHost (levels 3/4 with `piano-usbhost-handoff=5\|6`) may borrow the controller for host mode: on its ask the USB thread stops the device controller, masks its event interrupt and parks; on its reclaim the clocks are re-read and the whole takeover runs again (`UsbHandoff.h`, `usb-host.md` §6.6). The service is registered for it. 0: the controller is PianoDwc3's for the whole boot |
 | `piano-wake-log=S` | 60 | the `idle: N wakeups in S s` line every S seconds (0 none; shared with PianoInput and PianoTouch) |
 | `piano-sleep-usb=0` | 1 | a system sleep disconnects the gadget even with the Mac attached (§16); 1: a configured host keeps it (the console survives) |
@@ -749,30 +745,20 @@ self-assigned 169.254.x.y in its place: H1; the address still there and pf enabl
 `tooling/native/piano-usbnet-address/test_piano_usbnet_address.py` (stub commands: no piano-usb-net, configd's service set Manual,
 a new service when none, a loss logged and repaired, a DHCP lease left alone). Not run on the tablet yet.
 
-### 15. Power: the USB thread's wait (`piano-usb-idle`, `piano-usb-irq`)
+### 15. Completion IRQ and USB thread deadlines
 
-Until 2026-11-11 the USB thread slept 1 ms after every pass without events, forever: about 1000 wake-ups a second even with
-no cable. Now (`UsbIdle.h`, host-tested by `tests/usb_idle_host.cpp`) each pass picks a tier: **busy** 1 ms (an event, log
-bytes moved or a kick within 200 ms, a control transfer past its SETUP, bytes waiting for a free IN endpoint), **open** 20 ms
-(configured with a port's DTR or the NCM link: the kernel-log pump), **configured** 50 ms, **no host** 250 ms (nothing
-configured and no event for 3 s, or the link in suspend / disconnected / early suspend). The console and pipe writers, the
-pipe, HID and network readers and the network output queue kick the thread, so their data never waits for a period. The HID
-thread waits 100 ms only while a key or button is held (the auto-release), 60 s otherwise.
+ArmCpu attaches SPI 133 (INTID 165, level-high) once. In device mode the primary handler masks `GEVNTSIZ.INTMASK` when a
+controller event is pending and wakes the USB thread. The thread masks the source and GIC route during its work and opens both
+when ready to wait. Console, pipe, HID and NCM producers can wake the same thread.
 
-`piano-usb-irq=1`: `armcpu_spi_attach(165, level)`; the handler masks the event buffer's interrupt (GEVNTSIZ bit 31) when
-GEVNTCOUNT is non-zero and kicks the thread; the thread takes the events and unmasks before each wait, so events that came in
-between raise the line at once. The periods become 10 / 20 / 200 / 1000 ms (bookkeeping: EP0 watchdog, log pump, DSTS). A
-storm (more than 2000 entries in 100 ms with nothing to mask) disables the line at the GIC; three timed-out waits in a row
-with events pending and the line unmasked mean it is not delivered; either way the thread masks it for good and polls
-(`irq: off (...)`). Opt-in until a run shows delivery (the first native SPI; [`../power-irq.md`](../power-irq.md) §2).
+Housekeeping periods are 10 ms when busy, 250 ms with an open port or active NCM link, 200 ms when otherwise configured, and
+1 s without a host. Kernel builds without the log-write wake use a 20 ms open-port deadline to sample console logs. Housekeeping
+also checks the EP0 watchdog and link state. A completion stall requires pending events across three spaced observations without
+an IRQ. The USB thread logs and counts the stall, drains the event ring once, and retries the interrupt. A storm or unavailable
+glue clocks mask the GIC route until a clocked watchdog pass can recover it.
 
-Lines: `wait: polled, adaptive (busy 1 ms, port open 20 ms, configured 50 ms, no host 250 ms); piano-usb-irq=1 for the core's
-interrupt` or `irq: SPI 133 (INTID 165, level) attached (0): readback 0xa003 (...), router 0x...; events wake the USB thread`, then
-every minute `idle: N wakeups in 60 s, irq M (kick K, timer T; passes busy b open o configured c no-host n; polled|interrupt;
-link state L, configuration C; SPI 133 count X)`; the monitor's `usb` adds `wait: <mode>, tier <tier>; SPI 133: <state>, N
-handled, S strays, M missed`. Expected at rest: no cable ~240/min (polled) or ~60/min (interrupt); Mac attached with the console
-open ~3000/min (open tier, the log pump). A cable plugged in after more than 3 s without a host may lose the first SETUP in poll
-mode (the Mac re-enumerates within seconds). Test plan and images: [`../power-irq.md`](../power-irq.md) §5.
+The monitor's `usb` command reports the tier, route status, handled IRQs, strays, and stalls. Check that the handled count grows
+during transfers and that quiet periods approach one timer wake per second without a host or four with the NCM link up.
 
 ### 16. System sleep (`piano-sleep-usb`, 2026-11-11)
 
@@ -783,10 +769,10 @@ the top of its next pass (off: `setPowerState` waits for it, at most 500 ms; on:
 
 | Case | off | on |
 |---|---|---|
-| a host has the device configured, `piano-sleep-usb=1` (default) | **kept**: nothing changes on the bus, the console survives (the Mac sees a device that does not answer while frozen, then the backlog); the core's interrupt (with `piano-usb-irq=1`) masked at its source and the thread polls until the freeze, so no USB event ends the suspend | the glue's clocks read; on: the passes as before (the interrupt unmasked by the next wait) |
-| no host configured, or `piano-sleep-usb=0` | **soft disconnect**: RUN_STOP off (the Mac sees a detach; a cable plugged in while suspended is not half-enumerated), the endpoints and the address forgotten, the interrupt masked; the thread does not touch the core | the glue's clocks read; on: the event buffer drained, the device side set up again, RUN_STOP on: the Mac enumerates afresh |
+| a host has the device configured, `piano-sleep-usb=1` (default) | **kept**: nothing changes on the bus, the console survives (the Mac sees a device that does not answer while frozen, then the backlog); the device source and SPI 133 are masked, the IRQ callback drained, and the worker parked | the glue's clocks read; on: the passes as before (the interrupt unmasked by the next wait) |
+| no host configured, or `piano-sleep-usb=0` | **soft disconnect**: RUN_STOP off (the Mac sees a detach; a cable plugged in while suspended is not half-enumerated), the endpoints and the address forgotten after masking and draining SPI 133; the worker parks | the glue's clocks read; on: the event buffer drained, the device side set up again, RUN_STOP on: the Mac enumerates afresh |
 | before the takeover (`piano-usb-delay`) | nothing; the takeover waits for the wake | the takeover runs |
-| the glue not clocked at the wake | – | nothing is touched again this boot (core, QSCRATCH): logged with the four GCC words |
+| the glue not clocked at the wake | – | the worker waits for the glue clocks and IRQ drain before touching the core or replaying QSCRATCH |
 
 **QSCRATCH** (the glue's VBUS/session override, the UTMI-as-PIPE clock select, a monitor `poke` into 0x0a6f8800..+0x100): every
 write goes through one guard and reaches the glue only while awake with the glue's clocks on (GCC: the USB30 GDSC on, the master

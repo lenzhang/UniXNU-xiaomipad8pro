@@ -19,7 +19,7 @@ constexpr uint32_t kQsGeneralCfg = 0x08, kQsHsPhyCtrl = 0x10, kQsSsPhyCtrl = 0x3
 constexpr uint32_t kQsPipeUtmiClkSel = 1u << 0, kQsPipe3PhystatusSw = 1u << 3, kQsPipeUtmiClkDis = 1u << 8;   // GENERAL_CFG
 constexpr uint32_t kQsUtmiOtgVbusValid = 1u << 20, kQsSwSessvldSel = 1u << 28;                              // HS_PHY_CTRL
 constexpr uint32_t kQsLane0PwrPresent = 1u << 24;                                                           // SS_PHY_CTRL
-// Interrupts (DT): dwc_usb3 GIC SPI 133 level-high; not used (PianoDwc3 polls; GEVNTSIZ.INTMASK keeps the line quiet)
+// Interrupts (DT): dwc_usb3 GIC SPI 133 level-high (device events or xHCI interrupter 0, depending on the role)
 constexpr uint32_t kDwc3Spi = 133;
 // SMMU (DT iommus = <&apps_smmu 0x40 0x0>; apps SMMU 0x15000000 + 1 MiB, qcom,sm8750-smmu-500)
 constexpr uint64_t kSmmu = 0x15000000, kSmmuBytes = 0x100000;

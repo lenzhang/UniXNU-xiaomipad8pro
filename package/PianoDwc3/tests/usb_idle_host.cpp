@@ -2,7 +2,6 @@
 // Host test of UsbIdle.h: the USB thread's tier and period for every state of the link, and the wake-ups a second each gives.
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -I.. usb_idle_host.cpp -o /tmp/usb_idle_host && /tmp/usb_idle_host
 #include "UsbIdle.h"
-#include "../../common/UsbCompletionIrq.h"
 #include <cstdio>
 #include <initializer_list>
 
@@ -39,20 +38,73 @@ static void recoveryWaits()
   CHECK(!recovery.attempts() && !recovery.waitMs(now, true));
 }
 
+static void completionDeadlines()
+{
+  DeviceCompletionWatchdog watch;
+  CHECK(watch.waitMs(0, 250, true) == 250);
+  // Kicks make the session busy, but do not extend the absolute sample deadline.
+  for (uint64_t now = 1; now < 21; ++now) {
+    CHECK(!watch.due(now));
+    CHECK(watch.waitMs(now, 10, true) <= 10);
+  }
+  CHECK(watch.due(21) && !watch.observe(true));
+  CHECK(watch.waitMs(21, 10, true) == 10);
+  CHECK(!watch.due(40));
+  CHECK(watch.due(41) && !watch.observe(true));
+  watch.delivered();   // an interrupt between the pending sample and the next wait
+  CHECK(watch.waitMs(41, 10, true) == 10 && !watch.due(42));
+
+  for (const bool live : {false, true}) {
+    uint64_t now = 100;
+    watch.delivered();
+    for (unsigned missed = 1; missed <= CompletionStall::kPeriods; ++missed) {
+      CHECK(watch.waitMs(now, 20, live) == 20);
+      CHECK(!watch.due(now + 19) && watch.due(now + 20));
+      CHECK(watch.observe(true) == (missed == CompletionStall::kPeriods));
+      now += 20;
+    }
+    CHECK(watch.waitMs(now, 20, live) == 20 && watch.due(now + 20));
+    CHECK(!watch.observe(false));   // one drain cleared the work
+  }
+}
+
+static void completionWait()
+{
+  struct Wake {
+    uint32_t gen = 0, waits = 0;
+    uint32_t now() const { return gen; }
+    bool wait(uint32_t seen, uint32_t, bool) { ++waits; return gen != seen; }
+  } wake;
+  unsigned armed = 0;
+  const auto arm = [&](uint32_t) { ++armed; };
+  const uint32_t beforePendingSample = wake.now();
+  ++wake.gen;   // a producer or the primary IRQ woke it after that snapshot
+  CHECK(waitForDeviceWork(wake, beforePendingSample, 20, false, arm) && !wake.waits && !armed);
+  const uint32_t next = wake.now();
+  CHECK(waitForDeviceWork(wake, next, 20, false, [&](uint32_t seen) {
+    CHECK(seen == next);
+    arm(seen);
+    ++wake.gen;    // the level asserted immediately on unmask
+  }));
+  CHECK(wake.waits == 1 && armed == 1);
+  CHECK(!waitForDeviceWork(wake, wake.now(), 20, false, arm));   // actual timeout
+}
+
 int main()
 {
   recoveryWaits();
+  completionDeadlines();
+  completionWait();
   const UsbActivity quiet{false, false, false, false, false, 0, 60000, 60000};
-  // No cable (nothing ever configured, no event): idle, 250 ms polled (4 wake-ups a second instead of ~1000), 1 s with the IRQ.
+  // With no cable, normal housekeeping is once a second.
   CHECK(usbTier(quiet) == UsbTier::idle);
-  CHECK(periodMs(usbTier(quiet), kPolledPeriods) == 250 && periodMs(usbTier(quiet), kIrqPeriods) == 1000);
-  CHECK(1000 / periodMs(UsbTier::idle, kPolledPeriods) == 4);
+  CHECK(usbPeriodMs(usbTier(quiet), true) == 1000);
   {   // enumeration: events within the last 3 s, not configured yet
     UsbActivity a = quiet;
     a.sinceEventMs = 500;
     CHECK(usbTier(a) == UsbTier::attached);
     a.sinceActivityMs = 150;
-    CHECK(usbTier(a) == UsbTier::busy && periodMs(UsbTier::busy, kPolledPeriods) == 1);
+    CHECK(usbTier(a) == UsbTier::busy && usbPeriodMs(UsbTier::busy, true) == 10);
     a.sinceActivityMs = 200;
     CHECK(usbTier(a) == UsbTier::attached);
     a.sinceEventMs = 3000;
@@ -61,11 +113,11 @@ int main()
   {   // configured
     UsbActivity a = quiet;
     a.configured = true;
-    CHECK(usbTier(a) == UsbTier::attached && periodMs(UsbTier::attached, kPolledPeriods) == 50);
+    CHECK(usbTier(a) == UsbTier::attached && usbPeriodMs(UsbTier::attached, true) == 200);
     a.portOpen = true;
-    CHECK(usbTier(a) == UsbTier::open && periodMs(UsbTier::open, kPolledPeriods) == 20 && periodMs(UsbTier::open, kIrqPeriods) == 250);
-    CHECK(usbPeriodMs(UsbTier::open, true, true) == 250 && usbPeriodMs(UsbTier::open, true, false) == 20);
-    CHECK(usbPeriodMs(UsbTier::open, false, true) == 20 && usbPeriodMs(UsbTier::attached, true, false) == 200);
+    CHECK(usbTier(a) == UsbTier::open);
+    CHECK(usbPeriodMs(UsbTier::open, true) == 250 && usbPeriodMs(UsbTier::open, false) == 20);
+    CHECK(usbPeriodMs(UsbTier::attached, false) == 200);
     a.portOpen = false;
     a.netUp = true;
     CHECK(usbTier(a) == UsbTier::open);
@@ -113,8 +165,6 @@ int main()
   CHECK(route.bind(device) && !route.arm(host, true));   // late Apple rearm
   CHECK(route.arm(device, true) && route.trip(device));
   CHECK(route.arm(device, true) && !route.select());    // storm remains masked
-  CHECK(!silentCompletionIrq(2, 3, true) && !silentCompletionIrq(2, 2, false));
-  CHECK(silentCompletionIrq(2, 2, true));   // watchdog with an event still pending
   if (failures) {
     std::printf("usb_idle_host: %d failure(s)\n", failures);
     return 1;

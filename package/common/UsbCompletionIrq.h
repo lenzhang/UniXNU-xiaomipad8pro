@@ -10,14 +10,6 @@ constexpr bool completionIrqReadback(uint32_t bits)
   return (bits & 7u) == 3u;
 }
 
-// A level IRQ may arrive just as the watchdog samples the pending bit.
-// Confirm that the same condition still holds after a short delivery window.
-constexpr uint32_t kCompletionIrqGraceMs = 1;
-constexpr bool silentCompletionIrq(uint32_t before, uint32_t after, bool pending)
-{
-  return pending && before == after;
-}
-
 // Count consecutive full watchdog periods without delivery. After one
 // service attempt the next must prove its own stall.
 struct CompletionStall {
@@ -109,16 +101,23 @@ class UsbCompletionLine {
  public:
   bool attach()
   {
-    if (attempted_) return ready_;
-    attempted_ = true;
-    lock_ = IOSimpleLockAlloc();
-    if (!lock_) return false;
-    gicd_ = pianoirq::mapDevice(pianoirq::kGicd, pianoirq::kGicdBytes);
+    // The owning worker serializes attachment. PM and status readers may
+    // run during a retry, so publish the lock before exposing the route.
+    if (registered_) return ready_;
+    if (result_ == kIOReturnExclusiveAccess) return false;   // ArmCpu has no detach
+    auto *lock = routeLock();
+    if (!lock) {
+      lock = IOSimpleLockAlloc();
+      if (!lock) return false;
+      __atomic_store_n(&lock_, lock, __ATOMIC_RELEASE);
+    }
+    if (!gicd_) gicd_ = pianoirq::mapDevice(pianoirq::kGicd, pianoirq::kGicdBytes);
     if (!gicd_) return false;
     uint64_t router = 0;
     result_ = armcpu_spi_attach(kIntid, false, dispatch, this, &readback_, &router);
     if (result_ != kIOReturnSuccess) return false;   // do not mask another driver's line
-    Held held(lock_);
+    Held held(lock);
+    registered_ = true;
     setEnabled(false);
     ready_ = completionIrqReadback(readback_);
     return ready_;
@@ -129,26 +128,29 @@ class UsbCompletionLine {
 
   template <class Eligible> bool bind(CompletionHandler handler, Eligible eligible)
   {
-    if (!lock_) return false;
-    Held held(lock_);
+    auto *lock = routeLock();
+    if (!lock) return false;
+    Held held(lock);
     return ready_ && eligible() && route_.bind(handler);
   }
 
   template <class Enabled> void update(CompletionHandler handler, Enabled enabled)
   {
-    Held held(lock_);
+    Held held(routeLock());
     const bool before = route_.armed;
     if (route_.arm(handler, enabled()) && before != route_.armed) setEnabled(route_.armed);
   }
 
   void trip(CompletionHandler handler)
   {
-    Held held(lock_);
+    Held held(routeLock());
     if (route_.trip(handler)) setEnabled(false);
   }
   template <class Enabled, class Reset> void recover(CompletionHandler handler, Enabled enabled, Reset reset)
   {
-    Held held(lock_);
+    auto *lock = routeLock();
+    if (!lock) return;
+    Held held(lock);
     if (!route_.recover(handler)) return;
     reset();
     if (enabled()) {
@@ -156,37 +158,35 @@ class UsbCompletionLine {
       setEnabled(true);
     }
   }
-  bool armed(CompletionHandler handler)
-  {
-    Held held(lock_);
-    return route_.owner == handler && route_.armed;
-  }
   // Keep a short primary-context MMIO sequence inside the mask boundary.
   // Quiesce can rule out device accesses even if the callback has yet to return.
   template <class Action> bool whileArmed(CompletionHandler handler, Action action)
   {
-    Held held(lock_);
+    Held held(routeLock());
     if (route_.owner != handler || !route_.armed) return false;
     action();
     return true;
   }
   bool live(CompletionHandler handler)
   {
-    if (!lock_) return false;
-    Held held(lock_);
+    auto *lock = routeLock();
+    if (!lock) return false;
+    Held held(lock);
     return route_.owner == handler && !route_.tripped;
   }
   bool drain(CompletionHandler handler)
   {
-    if (!lock_) return true;
-    Held held(lock_);
+    auto *lock = routeLock();
+    if (!lock) return true;
+    Held held(lock);
     if (route_.close(handler)) setEnabled(false);
     return route_.idle();
   }
   bool quiesce(CompletionHandler handler)
   {
-    if (!lock_) return true;
-    Held held(lock_);
+    auto *lock = routeLock();
+    if (!lock) return true;
+    Held held(lock);
     const bool before = route_.armed;
     const bool drained = route_.quiesce(handler);
     if (before && !route_.armed) setEnabled(false);
@@ -194,12 +194,15 @@ class UsbCompletionLine {
   }
   bool idle()
   {
-    if (!lock_) return true;
-    Held held(lock_);
+    auto *lock = routeLock();
+    if (!lock) return true;
+    Held held(lock);
     return route_.idle();
   }
 
  private:
+  IOSimpleLock *routeLock() const { return __atomic_load_n(&lock_, __ATOMIC_ACQUIRE); }
+
   struct Held {
     explicit Held(IOSimpleLock *l) : lock(l), interrupts(IOSimpleLockLockDisableInterrupt(l)) {}
     ~Held() { IOSimpleLockUnlockEnableInterrupt(lock, interrupts); }
@@ -212,13 +215,13 @@ class UsbCompletionLine {
     auto &line = *static_cast<UsbCompletionLine *>(context);
     CompletionHandler handler;
     {
-      Held held(line.lock_);
+      Held held(line.routeLock());
       handler = line.route_.select();
       if (!handler) line.setEnabled(false);
     }
     if (!handler) return;
     handler();
-    Held held(line.lock_);
+    Held held(line.routeLock());
     line.route_.complete();
   }
 
@@ -235,7 +238,7 @@ class UsbCompletionLine {
   uint32_t readback_ = 0;
   IOReturn result_ = kIOReturnNoMemory;
   CompletionIrqRoute route_{};
-  bool attempted_ = false, ready_ = false;
+  bool registered_ = false, ready_ = false;
 };
 #endif
 } // namespace pianousb

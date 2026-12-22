@@ -5,6 +5,9 @@ life; the native drivers woke the CPUs constantly by polling, which keeps them o
 the shared helper (`package/common/PianoIrq.h`), what each driver does now and by default, how to measure it (wake-ups per
 minute next to PianoPower's battery current), and the change PianoKeyboard should take.
 
+USB now uses SPI 133 for both roles. The former USB polling switches in the historical A/B/C recipes apply to those builds only.
+See the [device](drivers/usb-device-debug.md#15-completion-irq-and-usb-thread-deadlines) and [host](drivers/usb-host.md) driver guides.
+
 Facts are marked **verified** (read from the DT, the kernel binary, a register already used by a running driver),
 **spec** (from Linux's drivers, read as the specification only: GPL, nothing copied), **Ubuntu** (what the piano kernel ran
 and measured: `ubuntu-history/kernel.md`, `ubuntu-history/device.md`), **inferred** or **needs-boot**.
@@ -13,7 +16,7 @@ and measured: `ubuntu-history/kernel.md`, `ubuntu-history/device.md`), **inferre
 
 | Driver | Before | Now (default) | Opt-in | At rest, wake-ups/s (model) |
 |---|---|---|---|---|
-| PianoDwc3 (USB console, HID, net) | 1 ms after every quiet pass, forever | adaptive wait by the link's state (`UsbIdle.h`) | `piano-usb-irq=1`: the core's SPI 133 | ~1000 → 4 (no cable); 20 / 50 attached; with the IRQ 1 / 5 |
+| PianoDwc3 (USB console, HID, net) | 1 ms after every quiet pass | SPI 133 with link-dependent housekeeping | – | 1 (no cable), 4 (open console or NCM) |
 | PianoDwc3's HID thread | 100 ms deadline, forever | 100 ms only while a key/button is held, else 60 s | – | 10 → ~0 |
 | PianoInput (power, vol keys) | 10 ms | 10 ms while a key is busy and 1 s after, else 40 ms | `piano-input-irq=0` by default; `=1` diagnoses the PMIC periph summary SPI 746 (§2.4) | Up to 25/s polled at rest; up to 10/s on the 100 ms IRQ guard |
 | PianoTouch (NT36532E) | latch polled every 1 ms, every frame read (~120/s) | every announced frame at once while busy; at rest the latch looked at once per 50 ms, a frame read only when announced (~0.7/s idling; `TouchPace.h`, 2026-11-12) | `piano-touch-irq=1` **default 2026-12-01**: gpio162 on the TLMM summary SPI | ~1000 → ~20 (one look per idle period, polled or by the IRQ) |
@@ -21,7 +24,7 @@ and measured: `ubuntu-history/kernel.md`, `ubuntu-history/device.md`), **inferre
 | PianoThermal (TSENS) | 1 s; 250 ms from 70 C; 10 ms near a trip or with a cluster above 2.5 GHz | unchanged | `piano-thermal-irq=1`: the four uplow SPIs 771-774, a proof at each start, at rest a 5 s base (`thermal.md` §13) | 1 (100 with a fast cluster) → 0.2 |
 | PianoAdsp (the DSP's GLINK/QRTR/QMP/SMP2P doorbells: charger FW, BATTMGR, UCSI, SSC, audio GPR) | steady 20 ms, dark 200 ms, bring-up 2 ms, reply 1 ms | the IPCC receive doorbell by default (`AdspIpcc.h`, 2026-12-01): the handler drains RECV_ID and wakes the DSP thread; the steady slices stand down to the 1 s bound while the line is live, bring-up keeps its 2 ms | `piano-adsp-irq=0`: the polled ladder exactly as before | 50 (dark 5) → ~1 (the bound); PianoPower's charger/UCSI reaction rides the same edge |
 
-`piano-usb-idle=0`, `piano-input-idle=0`, `piano-touch-idle=0` restore the old loops exactly (the A of the A/B; the touch screen's
+`piano-input-idle=0`, `piano-touch-idle=0` restore the old loops exactly (the A of the A/B; the touch screen's
 reads stay on announced frames, `piano-touch-noedge=50` adds back the reads without one).
 
 ## 2. Interrupt facts
@@ -149,15 +152,12 @@ sleep on the same wake instead of their 50/100 µs spins. Bounded fallbacks: the
 watch poll; the tick stops (`vblStops`/`vblIdleStops`) disarm the client. Details: docs/drivers/dpu.md's `PianoDpuVblank`
 row, docs/drivers/native-gop-display.md's `native-gop-display-vblank-irq` row.
 
-**PianoDwc3** (default: adaptive polling; IRQ opt-in). The wait tiers (busy, open, configured, no host) are 1/20/50/250 ms
-when polled. The 20 ms open tier bounds host-to-device latency on that path. With `piano-usb-irq=1`, as used in installed
-Step 84, the handler masks GEVNTSIZ when events are pending and kicks the thread. The gadget drains and acknowledges the events,
-then the thread unmasks before waiting. The IRQ periods are 10/250/200/1000 ms. A storm or three missed interrupts in a row
-return the controller to polling. Console commands, `/dev/pianousb`, HID and NCM queues kick the thread as they have work.
-With a live console session, k27 0171 batches new pstore or msgbuf writes and kicks the same wait word after 4 ms from idle,
-with at least 16 ms between sustained kicks. The log cursor may take a 1 ms follow-up to settle an idle tail. The k27 reference
-kernel without that producer uses the 20 ms open tier for log polling. The HID thread sleeps 60 s instead of 100 ms when nothing
-is held.
+**PianoDwc3** uses SPI 133 for completions. The primary handler masks GEVNTSIZ and wakes the USB thread to drain events.
+The USB thread opens the source before waiting. Housekeeping periods are 10/250/200/1000 ms. A stall detector requires three
+spaced observations of pending events without delivery and then drains once and retries the route. Console commands,
+`/dev/pianousb`, HID and NCM queues kick the thread. With a live console session, k27 0171 batches new pstore or msgbuf writes
+and kicks the same wait word. The log cursor may take a 1 ms follow-up to settle an idle tail. A kernel without the log producer
+uses the 20 ms open tier for log sampling.
 
 **PianoInput** (default: adaptive, idle 40 ms). 10 ms polls while a key reads down, is held or is being debounced and 1 s after;
 40 ms otherwise. Host-tested at every phase: every press of 82 ms or more is reported and released, at most 82 ms late (a

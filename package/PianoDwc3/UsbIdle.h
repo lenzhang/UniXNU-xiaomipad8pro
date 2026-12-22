@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// The USB thread's wait between passes (docs/power-irq.md). The loop used to sleep 1 ms after every pass without events, forever:
-// about 1000 wake-ups a second with no cable at all. Now the wait follows the link: 1 ms only while something moves (and 200 ms
-// after), 20 ms with a port open, 50 ms configured without an open port, 250 ms with no host (nothing
-// configured and no event for 3 s, or the link in suspend). With the core's interrupt (SPI 133) and the producers'
-// kicks ending a wait early, the periods only bound the bookkeeping (EP0 watchdog, log fallback, DSTS report): 10/250/200/1000 ms.
-// The polled open tier still bounds host-to-device latency when the controller cannot wake the thread.
+// The USB thread's bookkeeping deadlines and completion watchdog. SPI 133 and producer kicks wake the thread between deadlines.
 // Portable (tests/usb_idle_host.cpp).
 #pragma once
 #include "Dwc3Regs.h"
+#include "../common/UsbCompletionIrq.h"
 
 namespace pianousb {
 
@@ -29,11 +25,6 @@ struct UsbActivity {
   uint64_t sinceEventMs;      // since the last pass that saw an event (or the thread's start)
 };
 
-struct UsbPeriods {
-  uint32_t busy, open, attached, idle;
-};
-constexpr UsbPeriods kPolledPeriods{1, 20, 50, 250};
-constexpr UsbPeriods kIrqPeriods{10, 250, 200, 1000};
 constexpr uint32_t kBusyHoldMs = 200, kQuietMs = 3000;
 
 constexpr UsbTier usbTier(const UsbActivity &a)
@@ -46,14 +37,43 @@ constexpr UsbTier usbTier(const UsbActivity &a)
   return UsbTier::attached;
 }
 
-constexpr uint32_t periodMs(UsbTier t, const UsbPeriods &p)
+constexpr uint32_t usbPeriodMs(UsbTier tier, bool logNotifies)
 {
-  return t == UsbTier::busy ? p.busy : t == UsbTier::open ? p.open : t == UsbTier::attached ? p.attached : p.idle;
+  return tier == UsbTier::busy ? 10 : tier == UsbTier::open ? (logNotifies ? 250 : 20) : tier == UsbTier::attached ? 200 : 1000;
 }
 
-constexpr uint32_t usbPeriodMs(UsbTier tier, bool irq, bool logNotifies)
+// A kick can shorten the wait or change its tier. It cannot restart an
+// observation interval or be counted as another period of pending events.
+class DeviceCompletionWatchdog {
+ public:
+  void delivered() { *this = {}; }
+  bool due(uint64_t now) const { return deadline_ && now >= deadline_; }
+  bool observe(bool pending)
+  {
+    deadline_ = 0;
+    return stall_.sample(pending);
+  }
+  uint32_t waitMs(uint64_t now, uint32_t bookkeepingMs, bool live)
+  {
+    uint32_t period = CompletionStall::kPeriodMs;
+    if (live && !stall_.periods && bookkeepingMs > period) period = bookkeepingMs;
+    const uint64_t deadline = now + period;
+    if (!deadline_ || deadline < deadline_) deadline_ = deadline;
+    const uint64_t remaining = deadline_ > now ? deadline_ - now : 1;
+    return remaining < bookkeepingMs ? uint32_t(remaining) : bookkeepingMs;
+  }
+
+ private:
+  CompletionStall stall_;
+  uint64_t deadline_ = 0;
+};
+
+template <class Wake, class Arm>
+bool waitForDeviceWork(Wake &wake, uint32_t seen, uint32_t period, bool coalesce, Arm arm)
 {
-  return periodMs(tier, irq && (tier != UsbTier::open || logNotifies) ? kIrqPeriods : kPolledPeriods);
+  if (wake.now() != seen) return true;
+  arm(seen);
+  return wake.wait(seen, period, coalesce);
 }
 
 // Once the reset budget is spent, a new session rearms it after an observed
