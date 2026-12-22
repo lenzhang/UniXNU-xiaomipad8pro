@@ -890,13 +890,22 @@ static NSUInteger countMatchingWidth(OutputProbe *source, size_t width)
 
 static BOOL waitForCount(OutputProbe *source, NSUInteger target, size_t widthFilter, uint64_t timeoutMs)
 {
-  const uint64_t deadline = monotonicMs() + timeoutMs;
+  // timeoutMs bounds the wait for the next delivered frame, not the whole sequence: every delivered frame is validated
+  // plane by plane on the output queue, which takes longer than the timer interval under ASan and host load. A single
+  // 4 s budget for encoderHold's 26 frames was measured at 3.3-3.9 s on a loaded Mac and expired on small spikes;
+  // a client that starves still makes no progress and times out after timeoutMs.
+  uint64_t deadline = monotonicMs() + timeoutMs;
+  NSUInteger seen = 0;
   for (;;) {
     NSUInteger n = widthFilter ? countMatchingWidth(source, widthFilter) : 0;
     if (!widthFilter) {
       @synchronized (source) { n = source.observations.count; }
     }
     if (n >= target) return YES;
+    if (n != seen) {
+      seen = n;
+      deadline = monotonicMs() + timeoutMs;
+    }
     if (monotonicMs() >= deadline) return NO;
     usleep(10000);
   }
