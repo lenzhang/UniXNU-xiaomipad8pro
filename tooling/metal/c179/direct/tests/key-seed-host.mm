@@ -4,6 +4,7 @@
 // the device state and the pipeline shell are local.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <objc/runtime.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -67,6 +68,7 @@ auto* gDirectDeviceState = &testDeviceState;
 
 #include "key-seed-partC.inc"
 #include "key-seed-partD.inc"
+#include "key-seed-partG.inc"
 
 @implementation NAMDirectComputePipeline
 #include "key-seed-partE.inc"
@@ -249,6 +251,40 @@ int main(int argc, char** argv)
                     "racing queries must compute the seed once, not per call");
             std::printf("PASS %u threads x %u queries hashed the library once (%llu bytes)\n",
                         workers, iterations, (unsigned long long)total);
+
+            // Graphics keys name a library by the owner's hash. Each way a library reaches a render pipeline -
+            // stage function, linked function, preloaded library - hands that hash over, and it is the SHA-256
+            // of exactly the bytes handed over with it.
+            const auto owned = [&](std::span<const std::byte> bytes, const uint8_t* hash, const char* message) {
+                require(hash && hash == piano_nam_air_library_hash(parsedA.get()) &&
+                        bytes.data() == piano_nam_air_library_bytes(parsedA.get()), message);
+                const auto expected = native::direct_library_hash(bytes);
+                require(!std::memcmp(expected.data(), hash, expected.size()), "the owner's hash is of these bytes");
+            };
+            const auto bytesOf = [](const piano_render_shader& stage) {
+                return std::span(static_cast<const std::byte*>(stage.bytes), stage.length);
+            };
+            NAMDirectFunction* stage = functionFor(directAirBytes(parsedA, padded0.length), @"vs", parsedA);
+            for (MTLFunctionType type : {MTLFunctionTypeVertex, MTLFunctionTypeFragment}) {
+                stage.functionType = type;
+                const auto described = shader((id<MTLFunction>)stage, type, nil, true);
+                owned(bytesOf(described), described.content_hash, "the stage function carries its library's hash");
+            }
+            require(!shader(nil, MTLFunctionTypeFragment, nil, false).content_hash, "no fragment function, no hash");
+            const auto link = directAirFunction(stage, {}, native::LinkedAirVisibility::public_function);
+            owned(link.air, link.content_hash, "the linked function carries its library's hash");
+            NAMDirectDynamicLibrary* preloaded = [NAMDirectDynamicLibrary new];
+            preloaded.bytes = directAirBytes(parsedA, padded0.length);
+            preloaded.parsedAIR = parsedA;
+            preloaded.installName = @"preloaded";
+            std::vector<native::LinkedAirFunction> links;
+            directAppendLibraries(links, @[preloaded]);
+            require(links.size() == 1, "one preloaded library, one link");
+            owned(links.front().air, links.front().content_hash, "the preloaded library carries its hash");
+            NAMDirectFunction* bare = functionFor(padded0, @"vs", DirectAirLibrary{});
+            require(!directAirFunction(bare, {}, native::LinkedAirVisibility::public_function).content_hash,
+                    "a function without a parsed library leaves the hash to the engine");
+            std::puts("PASS stage, linked and preloaded libraries hand over their owner's hash");
             std::filesystem::remove_all(std::filesystem::path(directory.data()));
             std::puts("PASS real-path key seed harness");
         }

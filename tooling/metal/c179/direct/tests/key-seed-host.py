@@ -38,6 +38,7 @@ kernel void shared(device uint* out [[buffer(0)]]) {{ out[0] = value + {value}; 
 metal = (direct / "DirectMetal.inc").read_text()
 dynamic = (direct / "DirectDynamicLibrary.inc").read_text()
 commands = (direct / "DirectCommands.inc").read_text()
+render = (direct / "DirectRender.inc").read_text()
 parts = {
     # Owner declarations, parse helper and the function/library interfaces.
     "A": metal[metal.index("struct PianoNamAirLibrary;"):metal.index("@implementation NAMDirectFunction")],
@@ -51,6 +52,10 @@ parts = {
                   commands.index("// END direct shader key seed slot") + len("// END direct shader key seed slot")],
     "D": commands[commands.index("static native::LinkedAirFunction directAirFunction"):
                   commands.index("static bool directIsolatedKernel")],
+    # The render stage descriptor with its object check.
+    "G": commands[commands.index("static void verifyObject("):commands.index("static native::Size nativeSize(")] +
+         render[render.index("static piano_render_shader shader("):
+                render.index("// `amplificationCount` above one")],
     # The real queryInfoWithMaxThreads body, verbatim.
     "E": commands[commands.index("- (void)queryInfoWithMaxThreads:",
                                  commands.index("@implementation NAMDirectComputePipeline")):
