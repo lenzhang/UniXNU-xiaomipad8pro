@@ -110,16 +110,18 @@ static void completionWatchdog()
 
   const CompletionHandler host = +[] {};
   CompletionIrqRoute route;
+  uint32_t parked = 0;
+  const auto recover = [&] { return route.recover(host, 0, [] { return false; }, parked); };
   Nub nub;
   CHECK(nub.registerIrq(handler) && nub.enableIrq());
   CHECK(route.bind(host) && route.arm(host, true) && route.select() == host);
-  CHECK(route.trip(host) && !route.quiesce(host) && !route.recover(host));
+  CHECK(route.trip(host) && !route.quiesce(host) && !recover());
   CHECK(!route.select());
   route.complete();
   CHECK(route.quiesce(host));
   const int oldHandled = handled;
   CHECK(nub.interrupt() && handled == oldHandled + 1);   // one call into the registered filter while masked
-  CHECK(route.recover(host) && route.arm(host, nub.gate.enabled()) && route.select() == host);
+  CHECK(recover() && !parked && route.arm(host, nub.gate.enabled()) && route.select() == host);
   route.complete();
   CHECK(route.close(host) && route.idle());
 
@@ -136,6 +138,8 @@ static void primaryClockLossAndSleep()
   using namespace pianousb;
   const CompletionHandler host = +[] {};
   CompletionIrqRoute route;
+  uint32_t parked = 0;
+  const auto recover = [&] { return route.recover(host, 0, [] { return false; }, parked); };
   Nub nub;
   unsigned trips = 0, coreReads = 0;
   const auto trip = [&] { ++trips; CHECK(route.trip(host)); };
@@ -143,9 +147,9 @@ static void primaryClockLossAndSleep()
   CHECK(route.bind(host) && route.arm(host, true) && route.select() == host);
   if (xhciPrimaryClocked(false, trip)) ++coreReads;
   CHECK(trips == 1 && coreReads == 0 && !route.select());
-  CHECK(!route.recover(host));
+  CHECK(!recover());
   route.complete();
-  CHECK(route.recover(host));
+  CHECK(recover() && !parked);
   const auto sync = [&] { CHECK(route.arm(host, nub.gate.enabled())); };
   sync();
   CHECK(route.select() == host && nub.gate.enter());
@@ -164,11 +168,50 @@ static void primaryClockLossAndSleep()
   CHECK(nub.gate.teardownDrained(sync) && route.close(host) && route.idle());
 }
 
+static void persistentCompletionStorm()
+{
+  using namespace pianousb;
+  CompletionIrqRoute route;
+  for (const CompletionHandler handler : {+[] {}, +[] {}}) {
+    unsigned quietChecks = 0, rescues = 0, parkLogs = 0;
+    bool levelHigh = true;
+    CompletionStall stall;
+    const auto recover = [&](uint64_t ms) {
+      uint32_t parked = 0;
+      const bool recovered = route.recover(handler, ms, [&] { ++quietChecks; return !levelHigh; }, parked);
+      if (parked) {
+        CHECK(parked == 1);
+        ++parkLogs;
+      }
+      return recovered;
+    };
+    CHECK(route.bind(handler) && route.arm(handler, true) && route.select() == handler);
+    CHECK(route.tripStorm(handler, 0) && !recover(1000) && quietChecks == 0);
+    route.complete();
+    for (uint64_t ms = 20; ms <= 60000; ms += CompletionStall::kPeriodMs) {
+      if (stall.sample(true)) {
+        ++rescues;
+        CHECK(route.trip(handler) && route.quiesce(handler));
+      }
+      CHECK(!recover(ms) && route.arm(handler, true) && !route.select());
+      if (ms == 980) CHECK(!quietChecks);
+      if (ms == 5980) CHECK(quietChecks == 1 && !parkLogs);
+      if (ms == 6000) CHECK(quietChecks == 2 && parkLogs == 1);
+    }
+    CHECK(rescues == 1000 && parkLogs == 1);
+    levelHigh = false;
+    CHECK(recover(60020) && route.arm(handler, true) && route.select() == handler);
+    route.complete();
+    CHECK(route.close(handler));
+  }
+}
+
 int main()
 {
   sharedCompletion();
   completionWatchdog();
   primaryClockLossAndSleep();
+  persistentCompletionStorm();
   // Apple's start sequence: a source is built and freed, then built again and enabled.
   {
     Nub n;

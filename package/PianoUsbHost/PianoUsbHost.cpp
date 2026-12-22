@@ -1263,7 +1263,10 @@ void nubPrimary()
   if (!nubDeliver(true) && !xhciPrimaryClocked(nubClocked(q), nubTrip)) return;
   if (!q.gate.enabled()) {
     q.storm.count = 0;   // the filter deasserted the route for its work loop
-  } else if (q.storm.stray(mach_absolute_time())) nubTrip();
+  } else if (q.storm.stray(mach_absolute_time())) {
+    if (auto *line = nubLine()) line->tripStorm(nubPrimary, nowMs());
+    q.watchdogWake.kick();
+  }
 }
 
 // The gate pins the session and mapped registers through the sample and any
@@ -1290,10 +1293,11 @@ void nubServiceWatchdog(uint32_t session, uint32_t epoch, pianousb::CompletionSt
     }
     if (!line) nubBindCompletion();
   }
-  if (line && nubClocked(q))
-    line->recover(nubPrimary, nubMayArm, [&] { q.storm.count = 0; q.storm.tripped = false; });
+  const uint32_t parked = line && nubClocked(q)
+      ? line->recover(nubPrimary, nowMs(), nubMayArm, [&] { q.storm.count = 0; q.storm.tripped = false; }) : 0;
   nubUpdateLine();
   q.gate.leave();
+  if (parked) note("xHCI IRQ: SPI 133 storm, %u trips; using the stall watchdog until the line is quiet", parked);
   if (stalled) note("xHCI IRQ: enabled events stayed pending for %u watchdog periods", pianousb::CompletionStall::kPeriods);
 }
 

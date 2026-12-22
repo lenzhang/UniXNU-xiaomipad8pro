@@ -29,12 +29,56 @@ struct CompletionStall {
 
 using CompletionHandler = void (*)();
 
+// Check a masked level after backoff before reopening it. Keep the longer
+// delay if the level storms again soon after a quiet sample.
+class CompletionStorm {
+ public:
+  void trip(uint64_t now)
+  {
+    if (masked_) return;
+    if (now >= deadline_) stage_ = Stage::first;
+    ++trips_;
+    masked_ = true;
+    deadline_ = now + (stage_ == Stage::first ? 1000 : kRetryMs);
+  }
+
+  template <class Quiet> bool recover(uint64_t now, Quiet quiet, uint32_t &parked)
+  {
+    if (!masked_) return true;
+    if (now < deadline_) return false;
+    if (quiet()) {
+      if (stage_ == Stage::first) stage_ = Stage::second;
+      deadline_ = now + kRetryMs;
+      masked_ = false;
+      return true;
+    }
+    if (stage_ == Stage::first) {
+      stage_ = Stage::second;
+      deadline_ = now + kRetryMs;
+    } else {
+      if (stage_ == Stage::second) parked = trips_;
+      stage_ = Stage::parked;
+      deadline_ = now + CompletionStall::kPeriodMs;
+    }
+    return false;
+  }
+
+ private:
+  enum class Stage : uint8_t { first, second, parked };
+  static constexpr uint32_t kRetryMs = 5000;
+  uint64_t deadline_ = 0;
+  uint32_t trips_ = 0;
+  Stage stage_ = Stage::first;
+  bool masked_ = false;
+};
+
 // All operations run under the line's interrupt-safe lock. The selected
 // handler calls out unlocked, so it can mask its own interrupt.
 struct CompletionIrqRoute {
   CompletionHandler owner = nullptr;
   unsigned inFlight = 0;
   bool armed = false, tripped = false;
+  CompletionStorm storm;
 
   bool idle() const { return !owner && !inFlight; }
   bool bind(CompletionHandler handler)
@@ -42,6 +86,7 @@ struct CompletionIrqRoute {
     if (!handler || !idle()) return false;
     owner = handler;
     tripped = false;
+    storm = {};
     return true;
   }
   CompletionHandler select()
@@ -63,6 +108,12 @@ struct CompletionIrqRoute {
     tripped = true;
     return true;
   }
+  bool tripStorm(CompletionHandler handler, uint64_t now)
+  {
+    if (!trip(handler)) return false;
+    storm.trip(now);
+    return true;
+  }
   bool close(CompletionHandler handler)
   {
     if (!arm(handler, false)) return false;
@@ -73,9 +124,9 @@ struct CompletionIrqRoute {
   {
     return idle() || (arm(handler, false) && !inFlight);
   }
-  bool recover(CompletionHandler handler)
+  template <class Quiet> bool recover(CompletionHandler handler, uint64_t now, Quiet quiet, uint32_t &parked)
   {
-    if (!handler || owner != handler || inFlight || !tripped) return false;
+    if (!handler || owner != handler || inFlight || !tripped || !storm.recover(now, quiet, parked)) return false;
     tripped = false;
     return true;
   }
@@ -146,17 +197,28 @@ class UsbCompletionLine {
     Held held(routeLock());
     if (route_.trip(handler)) setEnabled(false);
   }
-  template <class Enabled, class Reset> void recover(CompletionHandler handler, Enabled enabled, Reset reset)
+  void tripStorm(CompletionHandler handler, uint64_t now)
+  {
+    Held held(routeLock());
+    if (route_.tripStorm(handler, now)) setEnabled(false);
+  }
+  template <class Enabled, class Reset> uint32_t recover(CompletionHandler handler, uint64_t now, Enabled enabled, Reset reset)
   {
     auto *lock = routeLock();
-    if (!lock) return;
+    if (!lock) return 0;
     Held held(lock);
-    if (!route_.recover(handler)) return;
+    const auto quiet = [&] {
+      // GICD_ISPENDR reflects the pending level even while delivery is masked.
+      return !(pianoirq::rd32(gicd_ + 0x200 + 4 * (kIntid / 32)) & pianoirq::gicdBit(kIntid));
+    };
+    uint32_t parked = 0;
+    if (!route_.recover(handler, now, quiet, parked)) return parked;
     reset();
     if (enabled()) {
       route_.arm(handler, true);
       setEnabled(true);
     }
+    return 0;
   }
   // Keep a short primary-context MMIO sequence inside the mask boundary.
   // Quiesce can rule out device accesses even if the callback has yet to return.
