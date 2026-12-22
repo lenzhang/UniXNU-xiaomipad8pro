@@ -485,7 +485,7 @@ void testRejoin()
     CHECK(station.sta.step == kStaTeardown && staAppleAssociateResult(station.sta) == 2);
 
     netKeysReset(keys);
-    netQueueClear(tx);
+    netQueueClear(tx, [&](void *packet) { CHECK(packet == outgoing.data()); });
     CHECK(!keys.pairwiseDone && !keys.inFlight && !keys.groupWaiting && !keys.pairwiseWaiting);
     const auto zero = [](uint8_t byte) { return byte == 0; };
     CHECK(std::all_of(std::begin(keys.group.key), std::end(keys.group.key), zero));

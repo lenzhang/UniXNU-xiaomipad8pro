@@ -3689,6 +3689,7 @@ bool level8Program(const char *where)
   bool linkReady = true;
   const uint32_t before = gArena.used;
   gDpPlanned = dpPlan(gDp, gArena, &gTransport->htt, gArgs.txStats ? &gTxOutcomes : nullptr);
+  gDp.txFreePacket = [](void *packet) { mbuf_freem(static_cast<mbuf_t>(packet)); };
   const bool msix = gMsixLiveWanted();
   const bool splitDp = gDpPlanned && msix && gArgs.msiRings;
   gMsix.setSplitDp(splitDp);
@@ -6427,6 +6428,15 @@ errno_t portDisconnect(kern_ctl_ref, u_int32_t unit, void *)
   return 0;
 }
 
+mbuf_t netPacketFromBytes(const uint8_t *frame, uint32_t length)
+{
+  mbuf_t packet = nullptr;
+  if (!length || mbuf_allocpacket(MBUF_DONTWAIT, length, nullptr, &packet)) return nullptr;
+  if (!mbuf_copyback(packet, 0, length, frame, MBUF_DONTWAIT)) return packet;
+  mbuf_freem(packet);
+  return nullptr;
+}
+
 errno_t portSend(kern_ctl_ref, u_int32_t unit, void *, mbuf_t m, int)
 {
   static uint8_t buffer[PIANO_WIFI_8021X_MSG_MAX];   // one client at a time, and its sends come one at a time (gPortLock)
@@ -6459,10 +6469,12 @@ errno_t portSend(kern_ctl_ref, u_int32_t unit, void *, mbuf_t m, int)
     else {
       static uint8_t frame[14 + PIANO_WIFI_8021X_EAPOL_MAX];   // under gPortLock, as the message buffer
       const uint32_t length = netEapolFrame(frame, sizeof frame, link.own, link.bssid, r.pdu, r.pduLength);
+      mbuf_t packet = netPacketFromBytes(frame, length);
       IOLockLock(gTxLock);
-      const bool queued = length && netQueuePut(gTransport->txQueue, frame, length, true);
+      const bool queued = packet && netQueuePut(gTransport->txQueue, packet, length, true);
       if (queued) pollKickTx();
       IOLockUnlock(gTxLock);
+      if (packet && !queued) mbuf_freem(packet);
       status = queued ? 0 : ENOBUFS;
     }
     break;
@@ -6546,8 +6558,20 @@ void portRegister()
 }
 
 // ---- en0's side (PianoWifiEthernet's threads) ----
+mbuf_t netTakeQueuedPackets(NetQueue &queue)
+{
+  mbuf_t packets = nullptr;
+  netQueueClear(queue, [&](void *value) {
+    mbuf_t packet = static_cast<mbuf_t>(value);
+    mbuf_setnextpkt(packet, packets);
+    packets = packet;
+  });
+  return packets;
+}
+
 void netLinkSnapshot(uint32_t state, bool txEapol, bool txData)
 {
+  mbuf_t discarded = nullptr;
   IOLockLock(gNetLock);
   const bool wasData = gNetLink.txData;
   gNetLink.state = state;
@@ -6557,11 +6581,12 @@ void netLinkSnapshot(uint32_t state, bool txEapol, bool txData)
   // the old association cannot arrive after this purge.
   if (!txData && (!txEapol || wasData)) {
     IOLockLock(gTxLock);
-    if (!txEapol) netQueueClear(gTransport->txQueue);
+    if (!txEapol) discarded = netTakeQueuedPackets(gTransport->txQueue);
     else netQueueRelease(gTransport->txQueue, gTransport->txQueue.reservation);
     IOLockUnlock(gTxLock);
   }
   IOLockUnlock(gNetLock);
+  if (discarded) mbuf_freem_list(discarded);
 }
 
 // The signal the link quality is judged by (WifiLinkQuality.h): the firmware's own beacon RSSI once it answered for this
@@ -6671,13 +6696,17 @@ static bool netDataOpen()
   return gTransport && gNetLink.txData && !radioStopping() && gUserControl.allowed(gUserControl.read());
 }
 
-extern "C" int piano_wifi_net_send_reserved(const uint8_t *frame, uint32_t length, uint64_t ticket)
+static int netSendPacket(mbuf_t packet, uint64_t ticket, bool deferKick)
 {
-  if (!frame || length < 14 || length > PIANO_WIFI_NET_FRAME_MAX) {
-    if (ticket) piano_wifi_net_tx_cancel(ticket);
+  const size_t length = packet ? mbuf_pkthdr_len(packet) : 0;
+  uint8_t prefix[14];
+  const auto *frame = packet ? static_cast<const uint8_t *>(mbuf_data(packet)) : nullptr;
+  if (length < sizeof prefix || length > PIANO_WIFI_NET_FRAME_MAX ||
+      (mbuf_len(packet) < sizeof prefix && mbuf_copydata(packet, 0, sizeof prefix, prefix))) {
     __atomic_add_fetch(&gNetSendSize, 1u, __ATOMIC_RELAXED);
     return EMSGSIZE;
   }
+  if (mbuf_len(packet) < sizeof prefix) frame = prefix;
   IOLock *net = __atomic_load_n(&gNetLock, __ATOMIC_ACQUIRE);
   if (!net) return ENETDOWN;
   IOLockLock(net);
@@ -6688,8 +6717,8 @@ extern "C" int piano_wifi_net_send_reserved(const uint8_t *frame, uint32_t lengt
     NetQueue &queue = gTransport->txQueue;
     if (ticket) open = netQueueConsumeReservation(queue, ticket) && open && gNetAttached;
     if (open) {
-      queued = netQueuePut(queue, frame, length, frame[12] == 0x88 && frame[13] == 0x8e);
-      if (queued) pollKickTx();
+      queued = netQueuePut(queue, packet, uint32_t(length), frame[12] == 0x88 && frame[13] == 0x8e, !(frame[0] & 1));
+      if (queued && !deferKick) pollKickTx();
     }
     IOLockUnlock(gTxLock);
   }
@@ -6700,6 +6729,25 @@ extern "C" int piano_wifi_net_send_reserved(const uint8_t *frame, uint32_t lengt
   }
   __atomic_add_fetch(queued ? &gNetSendOk : &gNetSendFull, 1u, __ATOMIC_RELAXED);
   return queued ? 0 : ENOBUFS;
+}
+
+extern "C" int piano_wifi_net_send_packet(void *packet, uint64_t ticket)
+{
+  return netSendPacket(static_cast<mbuf_t>(packet), ticket, ticket != 0);
+}
+
+extern "C" int piano_wifi_net_send_reserved(const uint8_t *frame, uint32_t length, uint64_t ticket)
+{
+  if (!frame || length < 14 || length > PIANO_WIFI_NET_FRAME_MAX) {
+    if (ticket) piano_wifi_net_tx_cancel(ticket);
+    __atomic_add_fetch(&gNetSendSize, 1u, __ATOMIC_RELAXED);
+    return EMSGSIZE;
+  }
+  mbuf_t packet = netPacketFromBytes(frame, length);
+  if (!packet) return ENOBUFS;
+  const int status = netSendPacket(packet, ticket, false);
+  if (status) mbuf_freem(packet);
+  return status;
 }
 
 extern "C" int piano_wifi_net_send(const uint8_t *frame, uint32_t length)
@@ -6759,6 +6807,7 @@ extern "C" void piano_wifi_net_tx_cancel(uint64_t ticket)
   if (gTransport) {
     IOLockLock(gTxLock);
     netQueueRelease(gTransport->txQueue, ticket);
+    if (netQueueCount(gTransport->txQueue)) pollKickTx();
     IOLockUnlock(gTxLock);
   }
   IOLockUnlock(net);
@@ -7549,37 +7598,73 @@ void level8Requests(uint64_t now)
 }
 
 // The frames waiting to go out: EAPOL ones once associated, the rest once the port is open.
-bool level8Transmit()
+uint64_t txBounce(const NetFrame &frame, const DpTxBuf &slot)
+{
+  const mbuf_t packet = static_cast<mbuf_t>(frame.packet);
+  uint32_t copied = 0;
+  for (mbuf_t m = packet; m && copied < frame.length; m = mbuf_next(m)) {
+    const auto *data = static_cast<const uint8_t *>(mbuf_data(m));
+    const size_t remaining = frame.length - copied;
+    const size_t length = mbuf_len(m);
+    const size_t bytes = length < remaining ? length : remaining;
+    if (!bytes) continue;
+    if (gDp.txCache.line) {
+      memcpy(slot.va + copied, data, bytes);
+    } else {
+      for (size_t i = 0; i < bytes; ++i) slot.va[copied + i] = data[i];
+    }
+    copied += uint32_t(bytes);
+  }
+  if (copied != frame.length) return 0;
+  if (gDp.txCache.line) gDp.txCache.clean(slot.va, copied, gDp.txCache.line);
+  return slot.bus;
+}
+
+__attribute__((noinline)) bool level8Transmit()
 {
   if (radioStopping() || !gUserControl.allowed(gUserControl.read()) || !staLinkLive(gSta)) return false;
   NetQueue &queue = gTransport->txQueue;
-  unsigned freed = 0;
-  uint64_t began = 0;
-  for (; freed < kNetTxTurnBudget; ++freed) {
-    if (dpTxPublishDue(gDp, gDp.txUnpublished ? nowUs() - began : 0)) dpPublishTx(gDp, gChipIo);
+  unsigned freed = 0, sent = 0;
+  while (freed < kNetTxTurnBudget) {
+    NetFrame batch[kDpTxPublishMax];
+    const unsigned left = kNetTxTurnBudget - freed;
+    const unsigned limit = left < kDpTxPublishMax ? left : kDpTxPublishMax;
+    unsigned count = 0, needed = 0, room = 0;
     IOLockLock(gTxLock);
-    const NetFrame *f = netQueuePeek(queue);
-    if (!f) {
-      IOLockUnlock(gTxLock);
-      break;
+    while (count < limit) {
+      const NetFrame *f = netQueuePeek(queue);
+      if (!f || (f->eapol && !gDp.txReady && gL8.live && (gArgs.l8 & kL8Tx))) break;
+      if (gDp.txReady && (f->eapol || gSta.authorized)) {
+        if (!needed) room = dpTxRoom(gDp);
+        if (needed == room) break;
+        ++needed;
+      }
+      batch[count++] = netQueueTake(queue);
     }
-    if (f->eapol && !gDp.txReady && gL8.live && (gArgs.l8 & kL8Tx)) {
-      IOLockUnlock(gTxLock);   // the station is not up yet: the frame waits for it
-      break;
-    }
-    if (!gDp.txReady || (!f->eapol && !gSta.authorized)) {
-      netQueuePop(queue, false);
-      IOLockUnlock(gTxLock);
-      continue;
-    }
-    if (!gDp.txUnpublished) began = nowUs();
-    const bool sent = dpStageTx(gDp, f->bytes, f->length);
-    if (sent) netQueuePop(queue, true);
     IOLockUnlock(gTxLock);
-    if (!sent) break;   // no buffer or no ring entry: the completions of the next turn free them
+    if (!count) break;
+    freed += count;
+    uint64_t began = 0;
+    for (unsigned i = 0; i < count; ++i) {
+      const NetFrame &f = batch[i];
+      if (!gDp.txUnpublished) began = nowUs();
+      const bool posted = gDp.txReady && (f.eapol || gSta.authorized) &&
+          dpStageTxPacket(gDp, f.length, f.eapol, f.unicast, f.packet, [&](const DpTxBuf &b, uint32_t) {
+            return txBounce(f, b);
+          });
+      if (posted) ++sent;
+      if (!posted || dpTxPublishDue(gDp, nowUs() - began)) dpPublishTx(gDp, gChipIo);
+      if (!posted) mbuf_freem(static_cast<mbuf_t>(f.packet));
+    }
+    dpPublishTx(gDp, gChipIo);
   }
-  dpPublishTx(gDp, gChipIo);
-  if (freed) netTellSent();   // the ring gave a slot back (once this turn): en0's pull may go on (piano-wifi-tx-pull)
+  if (freed) {
+    IOLockLock(gTxLock);
+    queue.sent += sent;
+    queue.dropped += freed - sent;
+    IOLockUnlock(gTxLock);
+    netTellSent();
+  }
   return freed == kNetTxTurnBudget;
 }
 
@@ -9487,6 +9572,7 @@ void saveCalibration()
 void releaseDmaWindow()
 {
   if (!gDmaBuffer) return;
+  dpReleaseTxAfterFence(gDp);
   if (!__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE)) saveCalibration();
   gCalDb = {};
   gArena = {};
@@ -9561,8 +9647,12 @@ void PianoWifi::releaseTransport()
   // producers hold gNetLock from checking link state through enqueuing.
   IOLockLock(gNetLock);
   gNetLink.txEapol = gNetLink.txData = false;
+  IOLockLock(gTxLock);
+  mbuf_t discarded = netTakeQueuedPackets(fTransport->txQueue);
   gTransport = nullptr;
+  IOLockUnlock(gTxLock);
   IOLockUnlock(gNetLock);
+  if (discarded) mbuf_freem_list(discarded);
   gLink.options.htt = nullptr;
   gSta.env.htt = nullptr;
   gDp.rx = nullptr;

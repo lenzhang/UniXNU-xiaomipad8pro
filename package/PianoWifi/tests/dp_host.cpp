@@ -903,14 +903,14 @@ int main()
   CHECK(sent == kDpTxBuffers && dp.st.txNoBuffer == 1);
   // the TCL ring full before the buffers run out (the chip has read nothing: its tail stays where it was)
   {
-    for (DpTxBuf &b : dp.tx) b.busy = false;
+    dpReleaseTxAfterFence(dp);
     *dp.tcl.theirs = dp.tcl.ours * dp.tcl.words;   // everything so far read
     uint32_t more = 0;
     for (uint32_t i = 0; i < 2 * kDpTclEntries && more < kDpTclEntries; ++i) {
       const uint32_t noBuffer = dp.st.txNoBuffer;
       if (!dpSend(dp, io, out.data(), uint32_t(out.size()))) {
         if (dp.st.txNoBuffer != noBuffer) {   // the buffers ran out first: the chip "completed" them all
-          for (DpTxBuf &b : dp.tx) b.busy = false;
+          dpReleaseTxAfterFence(dp);
           continue;
         }
         break;

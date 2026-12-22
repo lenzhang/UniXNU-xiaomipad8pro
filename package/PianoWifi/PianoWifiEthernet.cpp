@@ -165,12 +165,8 @@ class PianoWifiEthernet : public IOEthernetController {
   // Skywalk's interface counters (WifiLinkQuality.h skywalkAccount): the packets and bytes handed up, the packets sent.
   void skywalkIn(uint32_t packets, uint64_t bytes);
   void skywalkOut();
-  uint8_t fTxBuffer[PIANO_WIFI_NET_FRAME_MAX];   // one output at a time (the family serializes outputPacket, and its
-                                                 // output thread alone runs outputStart: never the two at once)
-
   void takeScanList(IOService *wifi);
-  // The output both models share (the push path's accounting, kept as it was): copies the frame, hands it to PianoWifi's
-  // ring, counts and consumes the packet. Returns 0 queued, or the errno (ENETDOWN, EMSGSIZE, ENOBUFS).
+  // Both output models consume the packet. Success transfers the chain to the radio.
   int sendOutput(mbuf_t packet, uint64_t ticket = 0);
   void receiveFrame(const uint8_t *frame, uint32_t length, bool batch);
   void flushRxBatch();
@@ -441,25 +437,19 @@ void PianoWifiEthernet::syncRunning(bool authorized, bool force)
   }
 }
 
-// The output both models share: copy the frame into fTxBuffer and hand it to PianoWifi's ring, with the push path's
-// accounting unchanged (queued, dropped by reason, the first frames logged). Consumes the packet.
 int PianoWifiEthernet::sendOutput(mbuf_t packet, uint64_t ticket)
 {
   const size_t length = mbuf_pkthdr_len(packet);
   const bool up = linkUp();
-  const bool copied = up && length >= 14 && length <= sizeof fTxBuffer && mbuf_copydata(packet, 0, length, fTxBuffer) == 0;
-  int rc;
-  if (copied)
-    rc = ticket ? piano_wifi_net_send_reserved(fTxBuffer, uint32_t(length), ticket)
-                : piano_wifi_net_send(fTxBuffer, uint32_t(length));
-  else {
-    rc = up ? EMSGSIZE : ENETDOWN;
-  }
-  freePacket(packet);
-  if (fTxLogged < 6 && copied) {
+  uint8_t header[14];
+  const bool log = up && fTxLogged < 6 && length >= sizeof header && length <= PIANO_WIFI_NET_FRAME_MAX &&
+                   mbuf_copydata(packet, 0, sizeof header, header) == 0;
+  const int rc = up ? piano_wifi_net_send_packet(packet, ticket) : ENETDOWN;
+  if (rc) freePacket(packet);
+  if (log) {
     ++fTxLogged;
     note("out: frame %llu, %zu bytes, type %#06x, %s: %s (%d)", fTxFrames + fTxDrops + 1, length,
-         unsigned(fTxBuffer[12] << 8 | fTxBuffer[13]), (fTxBuffer[0] & 1) ? "group addressed" : "unicast",
+         unsigned(header[12] << 8 | header[13]), (header[0] & 1) ? "group addressed" : "unicast",
          rc ? "dropped" : "handed to PianoWifi", rc);
   }
   if (rc) {

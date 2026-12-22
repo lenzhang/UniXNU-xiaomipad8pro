@@ -338,8 +338,8 @@ inline const char *netEapolMessageName(uint32_t message)
 }
 
 // ---------------------------------------------------------------------------------------------- the frame queue
-// Frames handed in by other threads (en0's output, the 802.1X port's EAPOL_TX) for the ladder's thread to send; a fixed ring
-// of copies. EAPOL frames may go out before the port is open; the others only after.
+// Packet ownership passed from en0 or the EAPOL port to the ladder thread.
+// EAPOL may go out before the port is open; the others only after.
 constexpr uint32_t kNetQueueSlots = 1024;
 // The most frames one transmit turn of the ladder's thread sends (PianoWifi.cpp level8Transmit): half the queue. Behind it are
 // 1024 transmit buffers and 1024 TCL entries (WifiDp.h), four of the access point's 256-MPDU block-ack windows, so a turn
@@ -347,9 +347,9 @@ constexpr uint32_t kNetQueueSlots = 1024;
 // 1.2 ms a turn that held the host's transmit at 79 MB/s (64 frames of 1502 B a turn), a quarter of HE160's wire.
 constexpr uint32_t kNetTxTurnBudget = 512;
 struct NetFrame {
+  void *packet = nullptr;
   uint16_t length = 0;
-  bool eapol = false;
-  uint8_t bytes[PIANO_WIFI_NET_FRAME_MAX];
+  bool eapol = false, unicast = false;
 };
 struct NetQueue {
   NetFrame slot[kNetQueueSlots];
@@ -389,17 +389,14 @@ inline bool netQueueConsumeReservation(NetQueue &q, uint64_t ticket)
   return true;
 }
 
-inline bool netQueuePut(NetQueue &q, const uint8_t *frame, uint32_t length, bool eapol)
+inline bool netQueuePut(NetQueue &q, void *packet, uint32_t length, bool eapol, bool unicast = true)
 {
-  if (!frame || length < 14 || length > PIANO_WIFI_NET_FRAME_MAX) return false;
+  if (!packet || length < 14 || length > PIANO_WIFI_NET_FRAME_MAX) return false;
   if (!netQueueRoom(q)) {
     ++q.full;
     return false;
   }
-  NetFrame &f = q.slot[q.head];
-  __builtin_memcpy(f.bytes, frame, length);
-  f.length = uint16_t(length);
-  f.eapol = eapol;
+  q.slot[q.head] = {packet, uint16_t(length), eapol, unicast};
   q.head = (q.head + 1) % kNetQueueSlots;
   ++q.queued;
   return true;
@@ -407,19 +404,29 @@ inline bool netQueuePut(NetQueue &q, const uint8_t *frame, uint32_t length, bool
 
 inline const NetFrame *netQueuePeek(const NetQueue &q) { return q.head == q.tail ? nullptr : &q.slot[q.tail]; }
 
-inline void netQueuePop(NetQueue &q, bool sent)
+inline NetFrame netQueueTake(NetQueue &q)
 {
-  if (q.head == q.tail) return;
-  q.slot[q.tail].length = 0;
+  if (q.head == q.tail) return {};
+  const NetFrame frame = q.slot[q.tail];
+  q.slot[q.tail] = {};
   q.tail = (q.tail + 1) % kNetQueueSlots;
+  return frame;
+}
+
+inline void netQueueAccount(NetQueue &q, bool sent)
+{
   if (sent) ++q.sent;
   else ++q.dropped;
 }
 
-inline void netQueueClear(NetQueue &q)
+template <class Return>
+inline void netQueueClear(NetQueue &q, Return returnPacket)
 {
   netQueueRelease(q, q.reservation);
-  while (q.head != q.tail) netQueuePop(q, false);
+  while (q.head != q.tail) {
+    returnPacket(netQueueTake(q).packet);
+    netQueueAccount(q, false);
+  }
 }
 
 // ----------------------------------------------------------------------------------------------------- the keys

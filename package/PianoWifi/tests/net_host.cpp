@@ -228,9 +228,10 @@ int main()
     CHECK(put == kNetQueueSlots - 1 && q.full == 1 && netQueueCount(q) == kNetQueueSlots - 1);
     const NetFrame *f = netQueuePeek(q);
     CHECK(f && f->eapol && f->length == 100);
-    netQueuePop(q, true);
+    CHECK(netQueueTake(q).packet == frame);
+    netQueueAccount(q, true);
     CHECK(!netQueuePeek(q)->eapol && q.sent == 1);
-    netQueueClear(q);
+    netQueueClear(q, [&](void *packet) { CHECK(packet == frame); });
     CHECK(!netQueuePeek(q) && q.dropped == kNetQueueSlots - 2 && netQueueCount(q) == 0);
   }
   // ---- the keys' order

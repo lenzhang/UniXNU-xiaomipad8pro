@@ -146,7 +146,7 @@ static void testTx(Model &m, bool cached)
   std::array<uint8_t, 1514> frame;
   for (uint32_t i = 0; i < frame.size(); ++i) frame[i] = uint8_t(i * 37);
   for (uint32_t length = 1; length <= frame.size(); ++length) {
-    const DpTxBuf &tx = m.dp.tx[m.dp.txNext];
+    const DpTxBuf &tx = m.dp.tx[m.dp.txFree[m.dp.txFreeHead]];
     const uint32_t offset = uint32_t(tx.bus - Model::bus);
     m.cleaned.clear();
     const uint32_t doorbells = m.tclDoorbells;
@@ -261,10 +261,10 @@ static void testPoolAndDrain()
       }
       const uint8_t *entry = Model::nextEntry(dp.tcl);
       CHECK(dpSend(dp, m.io, frame, sizeof frame) && dp.tx[i].busy);
-      CHECK(dpdetail::cookieOf(entry) == i && dpdetail::addrOf(entry) == dp.tx[i].bus);
+      CHECK(dpdetail::cookieOf(entry) == (round << kDpTxIndexBits | i) && dpdetail::addrOf(entry) == dp.tx[i].bus);
       const uint32_t comp = (initialComp + i) % dp.txComp.entries;
       uint8_t *e = dp.txComp.va + comp * dp.txComp.words * 4;
-      httdetail::putBuffer(e, dp.tx[i].bus, kDpRbmSw0, i);
+      httdetail::putBuffer(e, dp.tx[i].bus, kDpRbmSw0, dpdetail::cookieOf(entry));
       dpdetail::put32(e + 8, kDpRelSrcTqm);
     }
     *dp.tcl.theirs = dp.tcl.ours * dp.tcl.words;
@@ -275,7 +275,7 @@ static void testPoolAndDrain()
       ++passes;
       return dpPoll(dp, m.io, [](auto...) { CHECK(false); });
     }, [] { return false; }));
-    CHECK(passes == 2 && dp.st.txCompletions == (round + 1) * kDpTxBuffers && dp.st.txBadCookie == 0 && dp.txNext == 0);
+    CHECK(passes == 2 && dp.st.txCompletions == (round + 1) * kDpTxBuffers && dp.st.txBadCookie == 0 && dp.txFreeCount == kDpTxBuffers);
     CHECK(dp.activity(DpMsiRing::tcl).entries == (round + 1) * kDpTxBuffers);
     CHECK(std::none_of(std::begin(dp.tx), std::end(dp.tx), [](DpTxBuf b) { return b.busy; }));
   }
@@ -321,6 +321,37 @@ static void testTxPublish()
   CHECK(dpPublishTx(dp, m.io) == 1 && dp.writes == initial + 3);
 }
 
+static void testTxOwnership()
+{
+  Model m(false);
+  Dp &dp = m.dp;
+  unsigned returned[4] = {};
+  dp.txFreePacket = [](void *owner) { ++*static_cast<unsigned *>(owner); };
+  CHECK(dpTxRoom(dp) >= 4);
+  for (unsigned i = 0; i < 4; ++i)
+    CHECK(dpStageTxPacket(dp, 64, false, true, &returned[i], [](const DpTxBuf &b, uint32_t) { return b.bus; }));
+  CHECK(dpPublishTx(dp, m.io) == 4);
+  auto complete = [&](unsigned index) {
+    uint8_t *entry = Model::nextEntry(dp.txComp);
+    httdetail::putBuffer(entry, dp.tx[index].bus, kDpRbmSw0, index);
+    dpdetail::put32(entry + 8, kDpRelSrcTqm);
+    Model::complete(dp.txComp);
+    CHECK(dpPoll(dp, m.io, [](auto...) { CHECK(false); }) == 1);
+  };
+  complete(2);
+  complete(0);
+  complete(2);
+  CHECK(dp.st.txBadCookie == 1 && returned[0] == 1 && returned[2] == 1);
+  dpTxStop(dp);
+  CHECK(!dpTxRoom(dp) && returned[1] == 0 && returned[3] == 0);
+  complete(3);
+  CHECK(returned[3] == 1 && returned[1] == 0);
+  dpReleaseTxAfterFence(dp);
+  dpReleaseTxAfterFence(dp);
+  for (unsigned times : returned) CHECK(times == 1);
+  CHECK(dp.txFreeCount == kDpTxBuffers);
+}
+
 int main()
 {
   for (bool cached : {false, true}) {
@@ -331,6 +362,7 @@ int main()
   }
   testPoolAndDrain();
   testTxPublish();
+  testTxOwnership();
   Model widerLine(true, 128);
   CHECK(!widerLine.arena.cached && !widerLine.dp.txCache.line && !widerLine.rx.refillCache.line);
   Arena badPayload;

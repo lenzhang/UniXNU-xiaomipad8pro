@@ -38,6 +38,8 @@ namespace pianowifi {
 constexpr uint32_t kDpTclEntries = 1024, kDpTxCompEntries = 2048, kDpReoEntries = 2048, kDpReoExcEntries = 128,
                    kDpRelEntries = 2048, kDpIdleEntries = 2048, kDpReoCmdEntries = 256, kDpReoStatusEntries = 2048;
 constexpr uint32_t kDpTxBuffers = 1024, kDpTxBufferBytes = 2048;
+constexpr uint32_t kDpTxIndexBits = 10, kDpTxCookieMask = (1u << 20) - 1;
+static_assert(kDpTxBuffers == 1u << kDpTxIndexBits);
 constexpr uint32_t kDpTxPublishMax = 16;
 constexpr uint64_t kDpTxPublishUs = 200;
 static_assert(kDpTxBufferBytes % kDpPayloadAlign == 0);
@@ -68,6 +70,9 @@ constexpr uint32_t kL8Default = kL8RbmSw1 | kL8RxSelection | kL8Rings | kL8Tx | 
 struct DpTxBuf {
   uint8_t *va = nullptr;
   uint64_t bus = 0;
+  uint64_t submittedBus = 0;
+  void *owner = nullptr;
+  uint32_t generation = 0;
   bool busy = false, unicast = false;
 };
 
@@ -161,7 +166,9 @@ struct Dp {
   uint32_t linkDescs = 0;
   DpTxBuf tx[kDpTxBuffers];
   DmaCache txCache;
-  uint32_t txNext = 0, txUnpublished = 0, tclReapedSincePoll = 0;
+  void (*txFreePacket)(void *) = nullptr;
+  uint16_t txFree[kDpTxBuffers];
+  uint32_t txFreeHead = 0, txFreeCount = 0, txUnpublished = 0, tclReapedSincePoll = 0;
   HttRx *rx = nullptr;             // the refill ring the receive buffers go back into
   bool planned = false, programmed = false, txReady = false;
   uint32_t vdevId = 0, pdevId = 0, bank = 0, tclMetadata = 0, searchIndex = 0, cacheSet = 0, tid = 0;
@@ -343,6 +350,8 @@ inline bool dpPlan(Dp &dp, Arena &arena, HttRx *rx, DpTxOutcomes *txOutcomes = n
     b.va = arenaAllocDpPayload(arena, kDpTxBufferBytes, &b.bus);
     if (!b.va) return false;
   }
+  for (uint32_t i = 0; i < kDpTxBuffers; ++i) dp.txFree[i] = uint16_t(i);
+  dp.txFreeCount = kDpTxBuffers;
   dp.planned = true;
   return true;
 }
@@ -657,45 +666,67 @@ inline uint32_t dpPublishTx(Dp &dp, const ChipIo &io)
   return count;
 }
 
-// Stage an Ethernet frame in TCL. A burst publishes the initialized entries
-// together; the caller must publish before it waits or returns.
-inline bool dpStageTx(Dp &dp, const uint8_t *frame, uint32_t length)
+inline void dpReturnTx(Dp &dp, uint32_t index)
+{
+  DpTxBuf &b = dp.tx[index];
+  if (b.owner) dp.txFreePacket(b.owner);
+  b.owner = nullptr;
+  b.busy = false;
+  ++b.generation;
+  dp.txFree[(dp.txFreeHead + dp.txFreeCount) % kDpTxBuffers] = uint16_t(index);
+  ++dp.txFreeCount;
+}
+
+// Only after PCIe DMA is fenced. Link loss alone does not return ownership.
+inline void dpReleaseTxAfterFence(Dp &dp)
+{
+  for (uint32_t i = 0; i < kDpTxBuffers; ++i)
+    if (dp.tx[i].busy) dpReturnTx(dp, i);
+  dp.txUnpublished = 0;
+}
+
+inline uint32_t dpTxRoom(Dp &dp)
 {
   using namespace dpdetail;
   if (!dp.txReady) {
     ++dp.st.txNotReady;
-    return false;
+    return 0;
   }
-  if (!frame || length < 14 || length > kDpTxBufferBytes) {
-    ++dp.st.txTooLong;
-    return false;
-  }
-  uint32_t buffer = dp.txNext;
-  while (dp.tx[buffer].busy) {
-    buffer = (buffer + 1) % kDpTxBuffers;
-    if (buffer == dp.txNext) break;
-  }
-  if (dp.tx[buffer].busy) {
+  if (!dp.txFreeCount) {
     ++dp.st.txNoBuffer;
-    return false;
+    return 0;
   }
   CeRing &r = dp.tcl;
   const uint32_t theirs = slotOf(r, load(r.theirs));
   // Record tails seen during submission too. Hardware can consume a full lap between polls now.
   dp.tclReapedSincePoll += dpRingAdvance(r.taken, theirs, r.entries);
   r.taken = theirs;
-  if ((r.ours + 1) % r.entries == theirs) {
-    ++dp.st.txRingFull;
-    return false;
-  }
+  const uint32_t ringRoom = r.entries - 1 - dpRingAdvance(theirs, r.ours, r.entries);
+  if (!ringRoom) ++dp.st.txRingFull;
+  return ringRoom < dp.txFreeCount ? ringRoom : dp.txFreeCount;
+}
+
+// The worker has already checked room. Prepare either a direct bus address or
+// the slot's bounce buffer before changing the head or taking ownership.
+template <class Prepare>
+inline bool dpStageTxPacket(Dp &dp, uint32_t length, bool eapol, bool unicast, void *owner, Prepare prepare)
+{
+  using namespace dpdetail;
+  const uint32_t buffer = dp.txFree[dp.txFreeHead];
   DpTxBuf &b = dp.tx[buffer];
-  copyTxPayload(dp.txCache, b.va, frame, length);
-  b.unicast = !(frame[0] & 1);
+  const uint64_t bus = prepare(b, buffer);
+  if (!bus) return false;
+  b.submittedBus = bus;
+  b.owner = owner;
+  b.unicast = unicast;
   b.busy = true;
-  dp.txNext = (buffer + 1) % kDpTxBuffers;
+  dp.txFreeHead = (dp.txFreeHead + 1) % kDpTxBuffers;
+  --dp.txFreeCount;
+  const uint32_t cookie = ((b.generation << kDpTxIndexBits) | buffer) & kDpTxCookieMask;
+  CeRing &r = dp.tcl;
   uint8_t *e = r.va + r.ours * r.words * 4;
-  put32(e + 0, uint32_t(b.bus & 0xffffffffu));
-  put32(e + 4, uint32_t((b.bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | (uint32_t(buffer) & 0xfffffu) << 12);
+  put32(e + 0, uint32_t(bus));
+  put32(e + 4, uint32_t((bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | cookie << 12);
   put32(e + 8, (dp.bank & 0x3fu) << kDpTclBankShift);                          // a buffer, bank 0
   put32(e + 12, (dp.tclMetadata & 0xffffu) << kDpTclCmdNumShift);
   put32(e + 16, length & 0xffffu);                                              // no offset, not to the firmware
@@ -707,8 +738,22 @@ inline bool dpStageTx(Dp &dp, const uint8_t *frame, uint32_t length)
   ++dp.st.txFrames;
   if (dp.txOutcomes) __atomic_add_fetch(&dp.txOutcomes->submitted, 1ull, __ATOMIC_RELAXED);
   dp.st.txBytes += length;
-  if (length >= 14 && frame[12] == 0x88 && frame[13] == 0x8e) ++dp.st.txEapol;
+  if (eapol) ++dp.st.txEapol;
   return true;
+}
+
+inline bool dpStageTx(Dp &dp, const uint8_t *frame, uint32_t length)
+{
+  if (!frame || length < 14 || length > kDpTxBufferBytes) {
+    ++dp.st.txTooLong;
+    return false;
+  }
+  if (!dpTxRoom(dp)) return false;
+  return dpStageTxPacket(dp, length, frame[12] == 0x88 && frame[13] == 0x8e, !(frame[0] & 1), nullptr,
+                         [&](DpTxBuf &b, uint32_t) {
+    dpdetail::copyTxPayload(dp.txCache, b.va, frame, length);
+    return b.bus;
+  });
 }
 
 inline bool dpSend(Dp &dp, const ChipIo &io, const uint8_t *frame, uint32_t length)
@@ -986,12 +1031,14 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
       } else {
         ++dp.st.txOtherRelease;
       }
-      const bool valid = cookie < kDpTxBuffers && dp.tx[cookie].busy && addrOf(e) == dp.tx[cookie].bus;
+      const uint32_t index = cookie & (kDpTxBuffers - 1);
+      const DpTxBuf &buffer = dp.tx[index];
+      const bool valid = buffer.busy && addrOf(e) == buffer.submittedBus &&
+                         (cookie >> kDpTxIndexBits) == ((buffer.generation << kDpTxIndexBits) & kDpTxCookieMask) >> kDpTxIndexBits;
       if (dp.txOutcomes) dp.txOutcomes->complete(info0, valid);
       if (valid) {
-        DpTxBuf &buffer = dp.tx[cookie];
         if (source == kDpRelSrcTqm && reason == 0 && buffer.unicast) ++dp.st.txUnicastAcked;
-        buffer.busy = false;
+        dpReturnTx(dp, index);
       } else {
         ++dp.st.txBadCookie;
       }
