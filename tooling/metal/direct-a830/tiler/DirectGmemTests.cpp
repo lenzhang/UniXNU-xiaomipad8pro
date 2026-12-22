@@ -59,7 +59,7 @@ Pass fixture()
     };
     pass.colors[6] = Attachment{
         .format = Format::RGBA8, .load = LoadAction::Load, .store = StoreAction::Store,
-        .backing = surface(pass.layers, 3840, 96, base + 0x600000), .allow_visibility_skip = true,
+        .backing = surface(pass.layers, 3840, 96, base + 0x600000), .allow_empty_tile_skip = true,
     };
     pass.depth = Attachment{
         .format = Format::Depth32Float, .load = LoadAction::Clear, .store = StoreAction::MultisampleResolve,

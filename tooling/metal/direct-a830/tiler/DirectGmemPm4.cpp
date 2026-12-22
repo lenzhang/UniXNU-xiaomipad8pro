@@ -572,7 +572,7 @@ void resolve_color(Writer& out, const tex::FormatInfo& f, const Surface& dst,
 enum class TilePhase { Load, Store };
 
 uint32_t transfer_tile(Writer& out, const Pass& pass, const Plan& plan, Rect region, TilePhase phase,
-                       bool binned, uint32_t pipe, uint32_t slot)
+                       bool drawless, bool binned, uint32_t pipe, uint32_t slot)
 {
     uint32_t conditional_transfers = 0;
     for (uint32_t id = 0; id < plan.planes.size(); ++id) {
@@ -581,8 +581,11 @@ uint32_t transfer_tile(Writer& out, const Pass& pass, const Plan& plan, Rect reg
         if (!att || (load ? att->load == LoadAction::DontCare : att->store == StoreAction::DontCare))
             continue;
 
-        const bool gated = binned && att->allow_visibility_skip && att->load == LoadAction::Load &&
-                           att->store == StoreAction::Store;
+        const bool unchanged_if_empty = att->allow_empty_tile_skip &&
+            att->load == LoadAction::Load && att->store == StoreAction::Store;
+        if (drawless && unchanged_if_empty)
+            continue;
+        const bool gated = binned && unchanged_if_empty;
         size_t condition = 0;
         if (gated) {
             test_visibility(out, pipe, slot);
@@ -656,6 +659,7 @@ CommandStream build(const Pass& pass, const Resources& resources)
     out.packet(CP_THREAD_CONTROL, {CP_SET_THREAD_BR | CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE});
     result.thread_select_words = result.words.size();
     begin_pass(out);
+    const bool drawless = !resources.draw_ib.bytes;
     const bool binned = layout->hw_binning;
     if (binned)
         binning_pass(out, pass, *layout, resources, *vsc);
@@ -670,7 +674,7 @@ CommandStream build(const Pass& pass, const Resources& resources)
                 continue;
             uint32_t pipe = 0, slot = 0;
             select_tile(out, *layout, region, x, y, binned ? &*vsc : nullptr, pipe, slot);
-            const auto loads = transfer_tile(out, pass, *layout, region, TilePhase::Load, binned, pipe, slot);
+            const auto loads = transfer_tile(out, pass, *layout, region, TilePhase::Load, drawless, binned, pipe, slot);
             out.event(CCU_RESOLVE_CLEAN);
             out.packet(CP_WAIT_FOR_IDLE);
             out.call(resources.draw_ib);
@@ -680,7 +684,7 @@ CommandStream build(const Pass& pass, const Resources& resources)
                 out.end_visibility_test(valid);
             }
             out.packet(CP_WAIT_FOR_IDLE);
-            const auto stores = transfer_tile(out, pass, *layout, region, TilePhase::Store, binned, pipe, slot);
+            const auto stores = transfer_tile(out, pass, *layout, region, TilePhase::Store, drawless, binned, pipe, slot);
             if (loads || stores) {
                 result.transfer_visibility_masks[pipe] |= uint32_t{1} << slot;
                 result.conditional_transfers_per_tile = loads + stores;

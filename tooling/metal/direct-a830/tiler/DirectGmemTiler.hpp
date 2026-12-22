@@ -76,9 +76,9 @@ struct Attachment {
     // Native RB_RESOLVE_CLEAR_COLOR_DW0..3 in logical RGBA order before
     // COLOR_SWAP. For Depth32Float use the float bits, for Stencil8 use byte 0.
     std::array<uint32_t, 4> clear{};
-    // Caller certifies no draw or clear can affect a bin with zero visibility.
-    // Only a load and its unchanged backing store may use this predicate.
-    bool allow_visibility_skip = false;
+    // Caller certifies that skipping an unchanged load/store pair on an
+    // empty tile is safe with respect to staging and backing aliases.
+    bool allow_empty_tile_skip = false;
     uint8_t clear_mask = 15;
 };
 
