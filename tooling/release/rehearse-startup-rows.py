@@ -113,7 +113,11 @@ SM = r'''
           grep -qxF "gui/$uid/$label" "$L/disabled" && continue
           grep -qxF "gui/$uid/$label" "$L/loaded" && continue
           mkdir -p "$L/paths/gui/$uid"
-          printf '%s\n' "/Applications/PianoMonitor.app/Contents/Library/LaunchAgents/$name" > "$L/paths/gui/$uid/$label"
+          # launchd can name an agent's submitter instead of the bundled plist.
+          # Model both forms in every replay.
+          owner="/Applications/PianoMonitor.app/Contents/Library/LaunchAgents/$name"
+          case "$name" in *-rotated.plist|*-login-front.plist|*-slim-session.plist) owner='(submitted by smd.312)' ;; esac
+          printf '%s\n' "$owner" > "$L/paths/gui/$uid/$label"
           printf '%s\n' "gui/$uid/$label" >> "$L/loaded"
         done
         echo main-disabled ;;
