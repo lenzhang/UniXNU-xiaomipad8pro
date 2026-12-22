@@ -14,7 +14,7 @@
 //       textures after first use, then partial redraws A, B, A.
 //   2B: Same-pass shader pending-write discharge across distinct overlapping
 //       host-span no-copy imports (shares_backing / fad30420c).
-//   3 : Multi-chunk split_pass (>128 scissored draws) with loadAction=Load on
+//   3 : A resource-heavy pass (>128 scissored draws) with loadAction=Load on
 //       swap A plus empty-draw / non-empty-draw damage preservation.
 
 namespace dm119Fixture {
@@ -937,9 +937,8 @@ bool subtest2B_pendingWriteAliasDischarge(id<MTLDevice> device, id<MTLLibrary> s
 
 bool subtest3_splitPassAndDamage(id<MTLDevice> device, id<MTLLibrary> shaders)
 {
-    // Candidate 3: >128 draws in one loadAction=Load pass on swap A triggers split_pass
-    // across multiple chunks (like WindowServer's OSK pass=146). Every chunk must keep
-    // load=Load (zero clears), target A's real IOVA, and drop zero draws.
+    // Each chunk must keep load=Load, target A's real IOVA, and preserve all draws.
+    const bool pinTable = std::getenv("PIANO_PHASE3_HOST_PIN_TABLE") != nullptr;
     constexpr unsigned W = 256, H = 128;
     constexpr Rect R{16, 16, 48, 32};
     constexpr unsigned kDraws = 140;
@@ -962,8 +961,7 @@ bool subtest3_splitPassAndDamage(id<MTLDevice> device, id<MTLLibrary> shaders)
     auto dummyIcon = [device newTextureWithDescriptor:iconDesc];
     const std::array<float, 4> tint{1.f, 1.f, 1.f, 1.f};
     auto tintBuf = [device newBufferWithBytes:tint.data() length:sizeof(tint) options:shared];
-    // Distinct per-draw uniform buffers push chunk.accesses over manifest_capacity (128),
-    // exercising the same split_pass path as WindowServer's 112-draw OSK pass.
+    // Distinct uniforms exceed the v3 anchor budget and fit the v4 pin table.
     NSMutableArray<id<MTLBuffer>>* drawUniforms = [NSMutableArray arrayWithCapacity:kDraws];
     for (unsigned i = 0; i < kDraws; ++i) {
         const std::array<float, 4> shift{float(i % 4) * 0.001f, 0.f, 0.f, 0.f};
@@ -1000,7 +998,8 @@ bool subtest3_splitPassAndDamage(id<MTLDevice> device, id<MTLLibrary> shaders)
         const auto after = readStats();
         const auto trace = dm05Fixture::readTrace();
         const auto audit = auditRenderSlice(trace, t0, iovaA);
-        if (audit.renderSubmits < 2 || audit.clearEvents != 0 || !audit.allMrtMatch ||
+        const bool submitsMatch = pinTable ? audit.renderSubmits == 1 : audit.renderSubmits >= 2;
+        if (!submitsMatch || audit.clearEvents != 0 || !audit.allMrtMatch ||
             after.draws != before.draws + kDraws) {
             fprintf(stderr, "dm119 [3] FAIL: split_pass submits=%u clears=%u mrtMatch=%d draws=%u/%u trace=%zu->%zu lastKind=%u\n",
                     audit.renderSubmits, audit.clearEvents, int(audit.allMrtMatch),
