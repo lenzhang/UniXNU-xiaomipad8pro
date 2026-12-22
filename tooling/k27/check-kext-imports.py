@@ -18,9 +18,10 @@ the descriptor's libraries, or the symbol matches the kext's --library-prefix al
 kernel defines it). Host suites link several kexts' sources together and cannot see a cross-kext call; the collection import
 check used to catch it only after the whole build. A kext whose build script runs the per-kext gate gets no
 declared-library exception. A weak default of a kernel export inside one of our kexts is not a cross-kext
-import when no kernel table is given (with one, the weak owner still counts). --manifest runs the same rule on
-prebuilt object lists (the regression fixture); the specification is a JSON list of {"name", "objects",
-"libraries", "allow_prefixes", "gated"}.
+import when no kernel table is given (with one, the weak owner still counts). --prebuilt analyses the objects
+already in out/native-kexts and never rebuilds. --manifest runs the same rule on prebuilt object lists (the
+regression fixture); the specification is a JSON list of {"name", "objects", "libraries", "allow_prefixes",
+"gated"}.
 """
 import argparse
 import hashlib
@@ -422,6 +423,22 @@ def load_manifest(path):
     return records
 
 
+def prebuilt_records(repo, all_names):
+    """--prebuilt: analyse the objects already in out/native-kexts, never rebuild and never write."""
+    scripts = build_scripts(repo)
+    records = []
+    for listing in sorted((repo / 'out/native-kexts').glob('*/objects.json')):
+        kext = listing.parent.name
+        script = scripts.get(kext)
+        records.append({'name': kext, 'objects': json.loads(listing.read_text()),
+                        'libraries': declared_libraries(repo, kext, all_names),
+                        'prefixes': library_prefixes(script) if script else set(DEFAULT_LIBRARY_PREFIXES),
+                        'gated': bool(script and 'check-kext-imports.py' in script.read_text())})
+    if not records:
+        raise SystemExit('check-kext-imports: --prebuilt: no objects.json under out/native-kexts')
+    return records
+
+
 def analyze(records, kernel_syms):
     names = [record['name'] for record in records]
     defined, undefined, defined_in, weak_in = {}, {}, {}, {}
@@ -484,32 +501,35 @@ def collection_main(args):
     missing = [name for name in names if name not in scripts or not scripts[name].is_file()]
     if missing:
         raise SystemExit('check-kext-imports: no build-native script for ' + ', '.join(missing))
-    common = common_checkout(repo)
-    shared = prepare_shared(repo, common)
-    timeout = int(os.environ.get('K27_IMPORT_BUILD_TIMEOUT', '300'))
-    timings = {}
-    with tempfile.TemporaryDirectory(prefix='check-kext-imports-') as tmp:
-        binp = setup_stubs(tmp)
-        for kext in names:
-            try:
-                seconds = build_kext(repo, common, kext, scripts[kext], binp, shared, timeout)
-            except RuntimeError as error:
-                raise SystemExit(f'check-kext-imports: {error}') from None
-            timings[kext] = seconds
-            print(f'check-kext-imports: {kext}: objects in {seconds:.1f}s', flush=True)
-    print(f'check-kext-imports: built {len(names)} kexts in {sum(timings.values()):.1f}s', flush=True)
     all_names = set(names)
-    records = []
-    for kext in names:
-        listing = repo / 'out/native-kexts' / kext / 'objects.json'
-        if not listing.is_file():
-            raise SystemExit(f'check-kext-imports: {kext}: no objects.json at {listing}')
-        records.append({'name': kext, 'objects': json.loads(listing.read_text()),
-                        'libraries': declared_libraries(repo, kext, all_names),
-                        'prefixes': library_prefixes(scripts[kext]),
-                        # A kext whose build script runs the per-kext gate accepts only kernel symbols and
-                        # --library-prefix matches: a declared library does not count there (P1-1).
-                        'gated': 'check-kext-imports.py' in scripts[kext].read_text()})
+    if args.prebuilt:
+        records = prebuilt_records(repo, all_names)
+    else:
+        common = common_checkout(repo)
+        shared = prepare_shared(repo, common)
+        timeout = int(os.environ.get('K27_IMPORT_BUILD_TIMEOUT', '300'))
+        timings = {}
+        with tempfile.TemporaryDirectory(prefix='check-kext-imports-') as tmp:
+            binp = setup_stubs(tmp)
+            for kext in names:
+                try:
+                    seconds = build_kext(repo, common, kext, scripts[kext], binp, shared, timeout)
+                except RuntimeError as error:
+                    raise SystemExit(f'check-kext-imports: {error}') from None
+                timings[kext] = seconds
+                print(f'check-kext-imports: {kext}: objects in {seconds:.1f}s', flush=True)
+        print(f'check-kext-imports: built {len(names)} kexts in {sum(timings.values()):.1f}s', flush=True)
+        records = []
+        for kext in names:
+            listing = repo / 'out/native-kexts' / kext / 'objects.json'
+            if not listing.is_file():
+                raise SystemExit(f'check-kext-imports: {kext}: no objects.json at {listing}')
+            records.append({'name': kext, 'objects': json.loads(listing.read_text()),
+                            'libraries': declared_libraries(repo, kext, all_names),
+                            'prefixes': library_prefixes(scripts[kext]),
+                            # A kext whose build script runs the per-kext gate accepts only kernel symbols and
+                            # --library-prefix matches: a declared library does not count there (P1-1).
+                            'gated': 'check-kext-imports.py' in scripts[kext].read_text()})
     if kernel_path is None and os.environ.get('K27_KERNEL'):
         candidate = Path(os.environ['K27_KERNEL'])
         if candidate.is_file() and candidate.stat().st_size >= 32:
@@ -523,6 +543,8 @@ def main():
     parser.add_argument('kernel', type=Path, nargs='?')
     parser.add_argument('--library-prefix', action='append', default=list(DEFAULT_LIBRARY_PREFIXES))
     parser.add_argument('--collection', action='store_true', help='build and check every native kext of the collection')
+    parser.add_argument('--prebuilt', action='store_true',
+                        help='with --collection: analyse the objects already in out/native-kexts, never rebuild')
     parser.add_argument('--repo', type=Path, help='repository to check in --collection mode (default: this checkout)')
     parser.add_argument('--manifest', type=Path, help='prebuilt kext object lists: JSON list of {name, objects, libraries, allow_prefixes}')
     parser.add_argument('--kernel', dest='collection_kernel', type=Path, help='the kernel whose symbols are allowed in --collection/--manifest')
