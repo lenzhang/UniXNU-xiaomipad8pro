@@ -1586,7 +1586,6 @@ struct TestOps {
     return (liveLimit && liveFrames >= liveLimit) || (cancelAtUs && b.now >= cancelAtUs) ||
            (cancelStep && !steps.empty() && steps.back() >= cancelStep);
   }
-  uint64_t hostTicks() { return b.now; }
   void livePaced(uint64_t missing) { liveSkips += 1 + missing; }
   void liveFrame(const uint8_t *, const StreamResult &result, uint64_t seq, uint64_t sof, uint64_t missing)
   {

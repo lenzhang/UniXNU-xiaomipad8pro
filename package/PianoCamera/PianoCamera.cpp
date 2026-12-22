@@ -38,6 +38,9 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOUserClient.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOInterruptEventSource.h>
+#include <IOKit/IOTimerEventSource.h>
 #include <libkern/libkern.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -57,6 +60,7 @@
 #include "CameraPix.h"
 #include "PianoCameraABI.h"
 #include "SpmiObserver.h"
+#include "../common/PianoIrq.h"   // the device mapping, the provider-less event source
 
 // The Spectra pixel path (piano-camera-pix=1: Stream replays CameraPix.h's plan). Its contract, checked in every kext build: 1080p
 // NV12 from both daily sensor modes, and five frame slots inside the DMA window.
@@ -86,6 +90,10 @@ extern volatile uint32_t piano_mm_votes_owner;
 extern volatile uint32_t piano_mm_votes[32];
 // XNU's (osfmk/arm64): the bytes left on the current thread's kernel stack (or the interrupt stack it is on).
 vm_offset_t ml_stack_remaining(void);
+// ArmCpu's (UniXNU's GIC driver, in the kernel): a line attached but left disabled, and its enable bit (usable in any context).
+IOReturn armcpu_spi_attach_masked(uint32_t intid, bool edge, void (*handler)(void *), void *context, uint32_t *readback,
+                                  uint64_t *router);
+IOReturn armcpu_spi_mask(uint32_t intid, bool masked);
 }
 #include <PianoMmVotes.h>
 
@@ -200,9 +208,11 @@ int afStateSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 }
 uint32_t gLiveSensor;
 
+void kickFrames();
 void cancelLiveLocked()
 {
   gLiveStop = true;
+  kickFrames();
   gFocusStatus.queued = kPianoCameraFocusUnknown;
   IOLockWakeup(gServeLock, &gLiveStatus, false);
 }
@@ -302,13 +312,14 @@ void applyPlanItem(const PlanItem &p)
 // seen at a log line or before an IOKit mapping is logged at the end of every run, and a mapping with less than kStackWarn left
 // says so first (the line a further overflow would leave in the mailbox).
 constexpr vm_offset_t kStackBytes = 16384, kStackWarn = 6144;
-thread_t gThread;                    // the camera thread (the only one measured)
+thread_t gThread, gLoopThread;       // the camera thread and its work loop's (the only ones measured)
 vm_offset_t gStackStart, gStackLeast = kStackBytes;
 int32_t gStackLeastAt;               // piano_camera_stage when the least was seen
 bool gStackWarned;
 vm_offset_t stackMark()
 {
-  if (!gThread || current_thread() != gThread) return kStackBytes;
+  const thread_t self = current_thread();
+  if (!self || (self != gThread && self != gLoopThread)) return kStackBytes;
   const vm_offset_t left = ml_stack_remaining();
   if (left < gStackLeast) {
     gStackLeast = left;
@@ -830,6 +841,39 @@ void summary(const Survey &s, char *out, unsigned size)
 }
 
 // --------------------------------------------------------------------------------------------------------------- level 2 ops
+// The CSIDs' interrupt and the work loop that completes the frames (CameraIrq.h; CameraStream.h onLoop). The lines are attached at
+// the first stream that uses them and stay attached, masked between streams (ArmCpu has no detach); the loop has boot lifetime.
+// gFrameLock protects gFrameStream and gFrameSignal: a stream belongs to the work loop while gFrameStream names it, else to the
+// camera thread.
+class Ops;
+CsidIrq gCsidIrq;
+const CsidIrqRegs *gCsidLine;
+uintptr_t gCsidVa[kCsidIrqCount];
+bool gCsidAttached[kCsidIrqCount];
+IOWorkLoop *gFrameLoop;
+IOInterruptEventSource *gFrameWake, *gFrameKick;   // from the handler; from threads (one counter each: neither is atomic)
+IOTimerEventSource *gFrameTimer;
+IOLock *gFrameLock;
+Stream<Ops> *gFrameStream;
+bool gFrameSignal;
+
+void csidInterrupt(void *context)   // primary interrupt context
+{
+  const CsidIrqRegs &q = *static_cast<const CsidIrqRegs *>(context);
+  const uintptr_t va = gCsidVa[&q - kCsidIrqs];
+  if (gCsidIrq.handle(q, mach_absolute_time(), [va](uint32_t off) { return pianoirq::rd32(va + off); },
+                      [va](uint32_t off, uint32_t v) { pianoirq::wr32(va + off, v); }))
+    gFrameWake->interruptOccurred(nullptr, nullptr, 0);
+}
+
+void kickFrames()
+{
+  if (!gFrameLock) return;
+  IOLockLock(gFrameLock);
+  if (gFrameKick && gFrameStream) gFrameKick->interruptOccurred(nullptr, nullptr, 0);
+  IOLockUnlock(gFrameLock);
+}
+
 class Ops {
  public:
   uint32_t rd(uint64_t pa) { return load(pa); }
@@ -1067,12 +1111,7 @@ class Ops {
   }
   void cacheClean(const void *p, uint64_t n) { cacheLines(p, n); }        // clean + invalidate to the PoC before the device writes
   void cacheInvalidate(const void *p, uint64_t n) { cacheLines(p, n); }   // and after: the CPU wrote nothing in between
-  uint64_t nowUs()
-  {
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-    return ns / 1000;
-  }
+  uint64_t nowUs() { return ticksUs(mach_absolute_time()); }
   // Level 5: the stream's last frame (the write master stopped, the buffer invalidated by the statistics) into memory type 0.
   // No buffer (the lease has none, or the capture's allocation failed): nothing kept, and the capture's info says so.
   void frameReady(const uint8_t *buf, const StreamResult &r)
@@ -1084,7 +1123,69 @@ class Ops {
     memcpy(gRawBytes, buf, n);
     gKept = n;
   }
-  uint64_t hostTicks() { return mach_absolute_time(); }
+  // ---- the interrupt and the work loop
+  bool irqOn(const CsidIrqRegs &q)
+  {
+    const unsigned i = unsigned(&q - kCsidIrqs);
+    if (!gFrameLoop) return false;
+    stackCheck("the CSID's mapping for its interrupt");
+    if (!gCsidVa[i]) gCsidVa[i] = pianoirq::mapDevice(q.pa, 0x1000);
+    if (!gCsidVa[i]) return false;
+    if (!gCsidAttached[i]) {
+      uint32_t readback = 0;
+      uint64_t router = 0;
+      const IOReturn rc = armcpu_spi_attach_masked(q.intid, true, csidInterrupt, const_cast<CsidIrqRegs *>(&q), &readback, &router);
+      note("irq: %s SPI %u (INTID %u) rising edge: attach %#x, readback %#x (masked, edge, priority 0xa0: 0xa005), router %#llx", q.name,
+           q.intid - 32, q.intid, rc, readback, (unsigned long long)router);
+      if (rc != kIOReturnSuccess) return false;
+      gCsidAttached[i] = true;
+    }
+    gCsidLine = &q;
+    gCsidIrq.arm(q);
+    const IOReturn rc = armcpu_spi_mask(q.intid, false);
+    if (rc == kIOReturnSuccess) return true;
+    note("irq: %s: unmask failed (%#x)", q.name, rc);
+    irqOff();
+    return false;
+  }
+  CsidIrqCounts irqOff()
+  {
+    // The distributor first; an interrupt it already handed to the CPU is waited for by disarm().
+    armcpu_spi_mask(gCsidLine->intid, true);
+    gCsidIrq.disarm([] { IODelay(1); });
+    return gCsidIrq.counts();
+  }
+  bool irqNext(CsidEvent &e) { return gCsidIrq.next(e); }
+  void irqWait(uint64_t untilUs)
+  {
+    uint64_t deadline = 0;
+    nanoseconds_to_absolutetime(untilUs * 1000, &deadline);
+    IOLockLock(gFrameLock);
+    while (!gFrameSignal && IOLockSleepDeadline(gFrameLock, &gFrameSignal, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {
+    }
+    gFrameSignal = false;
+    IOLockUnlock(gFrameLock);
+  }
+  uint64_t ticksUs(uint64_t ticks)
+  {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(ticks, &ns);
+    return ns / 1000;
+  }
+  uint64_t usTicks(uint64_t us)
+  {
+    uint64_t ticks = 0;
+    nanoseconds_to_absolutetime(us * 1000, &ticks);
+    return ticks;
+  }
+  void frames(Stream<Ops> &stream)
+  {
+    IOLockLock(gFrameLock);
+    gFrameStream = &stream;
+    gFrameKick->interruptOccurred(nullptr, nullptr, 0);
+    while (gFrameStream) IOLockSleep(gFrameLock, &gFrameStream, THREAD_UNINT);
+    IOLockUnlock(gFrameLock);
+  }
   bool liveCancelled()
   {
     IOLockLock(gServeLock);
@@ -1221,6 +1322,50 @@ class Ops {
   const Survey *survey = nullptr;
   bool gccHeld = false;
 };
+
+// On the work loop, for each of its three sources: the stream's turn, or the wake-up the camera thread waits for in irqWait.
+void frameLoopRun()
+{
+  if (!gLoopThread) {
+    gLoopThread = current_thread();
+    thread_set_thread_name(gLoopThread, "piano-camera-irq");
+  }
+  IOLockLock(gFrameLock);
+  Stream<Ops> *stream = gFrameStream;
+  if (!stream) {
+    gFrameSignal = true;
+    IOLockWakeup(gFrameLock, &gFrameSignal, true);
+  }
+  IOLockUnlock(gFrameLock);
+  if (!stream) return;
+  if (const uint64_t at = stream->onLoop()) {
+    uint64_t deadline = 0;
+    nanoseconds_to_absolutetime(at * 1000, &deadline);
+    gFrameTimer->wakeAtTime(deadline);
+    return;
+  }
+  gFrameTimer->cancelTimeout();
+  IOLockLock(gFrameLock);
+  gFrameStream = nullptr;
+  IOLockWakeup(gFrameLock, &gFrameStream, true);
+  IOLockUnlock(gFrameLock);
+}
+void frameInterrupt(OSObject *, IOInterruptEventSource *, int) { frameLoopRun(); }
+void frameTimer(OSObject *, IOTimerEventSource *) { frameLoopRun(); }
+
+// Once, at the driver's start. Without it no stream starts (Ops::irqOn).
+void frameLoopStart(OSObject *owner)
+{
+  gFrameLock = IOLockAlloc();
+  IOWorkLoop *loop = gFrameLock ? IOWorkLoop::workLoop() : nullptr;
+  if (loop) {
+    gFrameWake = pianoirq::workLoopSource(owner, loop, frameInterrupt);
+    gFrameKick = pianoirq::workLoopSource(owner, loop, frameInterrupt);
+    gFrameTimer = IOTimerEventSource::timerEventSource(owner, frameTimer);
+  }
+  if (gFrameWake && gFrameKick && gFrameTimer && loop->addEventSource(gFrameTimer) == kIOReturnSuccess) gFrameLoop = loop;
+  else note("irq: no work loop for the frames: the cameras cannot stream");
+}
 
 IOLock *gSequenceLock;   // held while a level 2 sequence runs: a power transition waits for its power-down
 char gResult[2][200];
@@ -1525,6 +1670,7 @@ bool PianoCamera::start(IOService *provider)
          "the mode's longest run read back, single writes on any doubt", gArgs.faststart);
   }
   note("cmio-apps3-device-policy-v1: pattern=%u", gArgs.pattern);
+  if (gArgs.level >= 3 || gPlan.count) frameLoopStart(this);
   gSequenceLock = IOLockAlloc();
   gServeLock = IOLockAlloc();
   thread_t t = nullptr;

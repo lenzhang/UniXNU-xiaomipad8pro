@@ -62,6 +62,9 @@
 
 namespace pianocamera {
 
+template <class O>
+class Stream;
+
 struct StreamOptions {
   unsigned frames = 2;            // BUF_DONEs to collect (piano-camera-frames, 1..8)
   bool live = false;              // one DMA address queued at a time, until the owner cancels
