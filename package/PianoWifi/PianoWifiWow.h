@@ -156,7 +156,7 @@ void wowPollDp(WowTransition &t)
   }, &gMsix);
   // Finish published replacement pages and retire old mappings before the
   // transition. Previously handed-up loans already belong to the stack.
-  rxFlushLoans(true);
+  rxFlushLoans();
 }
 
 bool wowMhiTxIdle()

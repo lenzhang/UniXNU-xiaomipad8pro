@@ -7409,9 +7409,9 @@ __attribute__((noinline)) bool rxStageLoan(const uint8_t *frame, uint32_t length
   });
 }
 
-__attribute__((noinline)) void rxFlushLoans(bool retry = false)
+__attribute__((noinline)) void rxFlushLoans()
 {
-  if (!gRxPool.retiredCount || (gPacketSyncFailed && !retry)) return;
+  if (!gRxPool.retiredCount) return;
   // Flush replacements first. The old pages stay owned by the driver until
   // the SMMU acknowledges retirement, even if the client has detached.
   if (gDp.rx) httRefillFlush(*gDp.rx);
@@ -7484,7 +7484,9 @@ void level8Deliver(uint32_t kind, const uint8_t *frame, uint32_t length, uint64_
     ++gL8.en0Dropped;
     return;
   }
-  if (gRxPool.retiredCount == kRxLoanBatch) rxFlushLoans();
+  // Try retiring an older batch before a new completion falls back to a
+  // copy. packetIovaSync owns the retry deadline for every poller.
+  if (gPacketSyncFailed || gRxPool.retiredCount == kRxLoanBatch) rxFlushLoans();
   IOLockLock(gNetCallLock);
   const bool staged = gNetAttached && gNetPacketInput && rxStageLoan(frame, length);
   IOLockUnlock(gNetCallLock);
@@ -8045,7 +8047,7 @@ bool level8Turn(uint64_t now, bool stopping = false)
   const bool reapAgain = dpDrain([&] {
     const uint32_t seen = dpPoll(gDp, gChipIo, deliver, observe, &gMsix,
                                  rxDiagnostics && gL8.live && gSta.authorized ? &gL8.rxExceptions : nullptr, en0Dedup, now);
-    if (gRxPool.retiredCount) rxFlushLoans(true);
+    if (gRxPool.retiredCount) rxFlushLoans();
     else if (seen && gDp.rx && gDp.rx->refillDeferred) rxRefillPacketPool();
     return seen;
   }, [&] { return stopping || radioStopping(); });
