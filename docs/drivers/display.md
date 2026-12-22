@@ -100,6 +100,25 @@ Cursor-only describes the layers in a request. The request can move an existing 
 backing or seed, or show or hide the plane. Source changes and stage changes still need their existing fence, mapping
 and retirement rules. Even an ordinary Step 88 move can request a glyph cache clean via the overlay-changed flag.
 
+NativeGopDisplay now bypasses the producer hold for a move of the already accepted DMA4 image. PianoDpu verifies
+the active mapping, source rectangle and seed before allowing the asynchronous position update. A ready base and
+cursor in the same queue drain merge before worker dispatch and share one flush. The worker can also dispatch the
+cursor independently if the base is still awaiting its producer. The periodic `display holds` line reports
+`cursor hold bypasses` beside `swaps waited`.
+
+#### Loaded-tablet qualification
+
+1. On tablet 1, compare the installed baseline and candidate with the same background app submitting GPU work and
+   the panel at 120 Hz. Pair 20 seconds of still pointer with 20 seconds of 120 pointer moves/s over the same
+   `caspin 140 blur` scene, followed by a still recovery phase. Repeat with the phase order reversed.
+2. Capture overlapping flip-ring snapshots, the complete per-period driver logs, presenter hold totals, and GPU
+   submission and busy counters. Count shown base latches by hardware frame and compare the `cursor hold bypasses`
+   and `swaps waited` deltas. Check that the producer holds balance after quiescence and that the DPU reports no new
+   mapping, underrun or retirement faults.
+3. Require moving FPS within 1 fps of still and a moving one-refresh share of at least 0.99. Film a common input cue
+   and the panel at 240 fps. Require pointer latency no worse than the baseline and no stale or torn pointer. Include
+   glyph changes, movement at the panel edge, a refresh-rate switch, and the first movement after wake.
+
 ## Display sleep
 
 `piano-gop-swapinfo-hold=1` is the default on IOMFB ABI 1. It holds WindowServer's swap-info notifications while the
