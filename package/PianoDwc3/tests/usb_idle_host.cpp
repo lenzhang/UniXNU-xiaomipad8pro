@@ -90,11 +90,46 @@ static void completionWait()
   CHECK(!waitForDeviceWork(wake, wake.now(), 20, false, arm));   // actual timeout
 }
 
+static void completionsWhileKicksSkipArm()
+{
+  struct Wake {
+    uint32_t gen = 0;
+    uint32_t now() const { return gen; }
+    bool wait(uint32_t seen, uint32_t, bool) { return gen != seen; }
+  } wake;
+  DeviceCompletionWatchdog watch;
+  const auto pending = [] { return true; };
+  const auto wait = [&](uint64_t now, bool kicked, bool live) {
+    const uint32_t seen = wake.now();
+    const uint32_t period = watch.waitMs(now, 20, live);
+    if (kicked) ++wake.gen;
+    watch.armed(false);
+    CHECK(waitForDeviceWork(wake, seen, period, false, [&](uint32_t) { watch.armed(live); }) == kicked);
+  };
+  wait(0, false, true);
+  CHECK(!watch.pollUnarmed(true, pending));
+  CHECK(watch.due(20) && !watch.observe(true));
+  for (uint64_t now = 20; now < 200; now += 20) {
+    wait(now, true, true);
+    CHECK(watch.due(now + 20));
+    CHECK(watch.pollUnarmed(true, pending) && !watch.due(now + 20));
+  }
+  // Once genuinely armed again, a silent line still needs three fresh periods.
+  for (uint64_t now = 200; now < 260; now += 20) {
+    wait(now, false, true);
+    CHECK(!watch.pollUnarmed(true, pending));
+    CHECK(watch.due(now + 20) && watch.observe(true) == (now == 240));
+  }
+  wait(260, true, false);
+  CHECK(!watch.pollUnarmed(false, pending) && watch.due(280));
+}
+
 int main()
 {
   recoveryWaits();
   completionDeadlines();
   completionWait();
+  completionsWhileKicksSkipArm();
   const UsbActivity quiet{false, false, false, false, false, 0, 60000, 60000};
   // With no cable, normal housekeeping is once a second.
   CHECK(usbTier(quiet) == UsbTier::idle);

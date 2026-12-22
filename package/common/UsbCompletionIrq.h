@@ -185,11 +185,13 @@ class UsbCompletionLine {
     return ready_ && eligible() && route_.bind(handler);
   }
 
-  template <class Enabled> void update(CompletionHandler handler, Enabled enabled)
+  template <class Enabled> bool update(CompletionHandler handler, Enabled enabled)
   {
     Held held(routeLock());
     const bool before = route_.armed;
-    if (route_.arm(handler, enabled()) && before != route_.armed) setEnabled(route_.armed);
+    if (!route_.arm(handler, enabled())) return false;
+    if (before != route_.armed) setEnabled(route_.armed);
+    return route_.armed;
   }
 
   void trip(CompletionHandler handler)

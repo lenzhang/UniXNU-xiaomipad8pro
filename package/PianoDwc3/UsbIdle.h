@@ -47,6 +47,15 @@ constexpr uint32_t usbPeriodMs(UsbTier tier, bool logNotifies)
 class DeviceCompletionWatchdog {
  public:
   void delivered() { *this = {}; }
+  void armed(bool value) { armed_ = value; }
+  template <class Pending> bool pollUnarmed(bool live, Pending pending)
+  {
+    if (armed_ || !live) return false;
+    // Producer kicks can keep the masks closed. Pending work on a live
+    // route in that case belongs to this pass, without charging a stall.
+    delivered();
+    return pending();
+  }
   bool due(uint64_t now) const { return deadline_ && now >= deadline_; }
   bool observe(bool pending)
   {
@@ -66,6 +75,7 @@ class DeviceCompletionWatchdog {
  private:
   CompletionStall stall_;
   uint64_t deadline_ = 0;
+  bool armed_ = false;
 };
 
 template <class Wake, class Arm>
