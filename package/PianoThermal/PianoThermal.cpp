@@ -145,7 +145,7 @@ struct Args {
   // the stock-level policy (Perf.h)
   uint32_t perf, perfDownMs, burst[2], burstMax[2], burstMs, burstGapMs, skin, skinLimitC, hpmTop[2];
   // the launch and input boosts (Perf.h; 2026-11-22 01:02) and the silicon gate of bursts and boosts
-  uint32_t boosts, launchAppex, launchMhz[2], launchMs, inputMhz[2], inputMs, gpuLaunchMhz, gpuLaunchCapMhz, gpuInputMhz, launchWatch, gateOpenC, gateEndC, gateQuietMs;
+  uint32_t boosts, launchMhz[2], launchMs, inputMhz[2], inputMs, gpuLaunchMhz, gpuLaunchCapMhz, gpuInputMhz, launchWatch, gateOpenC, gateEndC, gateQuietMs;
   // Full-table release point and rate, temperature gate, WALT demand and the test-only sweep.
   uint32_t walt, riseMs, fullRiseMs, fullReleaseC, fullGate, sweep, fwCheckMs;
   // Power states (Perf.h): the performance floor (machdep.piano_cpufreq_ac_floor: cpu6-7 MHz, 0 off; cpu0-5's), the floor
@@ -295,8 +295,6 @@ void readArgs()
   gArgs.skinLimitC = clampU(bootArg("piano-cpufreq-skin-boost-limit", 48), 30, 60);
   gArgs.boosts = bootArg("piano-cpufreq-boosts", 1) ? 1 : 0;
   // 2026-11-29 (w7-settings-latency): an app extension's exec (a System Settings pane, ".appex/Contents/MacOS/") is a launch too;
-  // piano-cpufreq-launch-appex=0 keeps the ".app"-only rule of 2026-11-22 for an A/B.
-  gArgs.launchAppex = bootArg("piano-cpufreq-launch-appex", 1) ? 1 : 0;
   gArgs.launchMhz[0] = clampU(bootArg("piano-cpufreq-launch0", 2745), 0, 5000);
   gArgs.launchMhz[1] = clampU(bootArg("piano-cpufreq-launch1", 4089), 0, 5000);
   gArgs.launchMs = clampU(bootArg("piano-cpufreq-launch-ms", 1500), 0, 5000);
@@ -1417,7 +1415,7 @@ int launchListener(kauth_cred_t, void *, kauth_action_t action, uintptr_t, uintp
 {
   if (action != KAUTH_FILEOP_EXEC || !arg1) return KAUTH_RESULT_DEFER;
   const char *path = reinterpret_cast<const char *>(arg1);
-  if (!perf::isAppLaunchPath(path, gArgs.launchAppex != 0)) return KAUTH_RESULT_DEFER;
+  if (!perf::isAppLaunchPath(path)) return KAUTH_RESULT_DEFER;
   char name[sizeof gLastApp] = {};
   perf::appName(path, name, sizeof name);
   for (unsigned i = 0; i < sizeof gLastApp; ++i) __atomic_store_n(&gLastApp[i], name[i], __ATOMIC_RELAXED);
@@ -2116,8 +2114,8 @@ bool PianoThermal::start(IOService *provider)
   gKick = &kickThermal;
   if (gArgs.cpufreq == 3 && gArgs.launchWatch) {
     gLaunchListener = kauth_listen_scope(KAUTH_SCOPE_FILEOP, launchListener, nullptr);
-    note("boost: launch events: %s%s", gLaunchListener ? "a KAUTH_SCOPE_FILEOP listener (exec of an app bundle's executable" : "",
-         !gLaunchListener ? "kauth_listen_scope FAILED: no launch boost" : gArgs.launchAppex ? " or an app extension's)" : ", .app only)");
+    note("boost: launch events: %s", gLaunchListener ? "a KAUTH_SCOPE_FILEOP listener (exec of an app or extension bundle)"
+                                                   : "kauth_listen_scope FAILED: no launch boost");
   }
   if (gArgs.androidArmed) registerAndroidCpu();
   else if (gArgs.android)

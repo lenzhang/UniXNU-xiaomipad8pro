@@ -2379,7 +2379,6 @@ static void printMap()
   CHECK(isAppLaunchPath("/System/Applications/Calculator.app/Contents/MacOS/Calculator"));
   CHECK(isAppLaunchPath("/Applications/Safari.app/Contents/MacOS/Safari"));
   CHECK(isAppLaunchPath("/Applications/Bench.app/Contents/Resources/bin/compute"));
-  CHECK(isAppLaunchPath("/Applications/Bench.app/Contents/Resources/compute", false));
   CHECK(!isAppLaunchPath("/Applications/Bench.app/Contents/Resources/XPCServices/X.xpc/compute"));
   CHECK(!isAppLaunchPath("/Applications/Bench.app/Contents/Resources/X.framework/compute"));
   CHECK(!isAppLaunchPath("/usr/bin/open"));
@@ -2389,10 +2388,7 @@ static void printMap()
   // 2026-11-29 (w7): System Settings panes are ExtensionKit .appex launches; a framework's or an XPC service's stay out; appex=false: .app only
   CHECK(isAppLaunchPath("/System/Library/ExtensionKit/Extensions/DesktopSettings.appex/Contents/MacOS/DesktopSettings"));
   CHECK(isAppLaunchPath("/Applications/X.app/Contents/PlugIns/Share.appex/Contents/MacOS/Share"));
-  CHECK(!isAppLaunchPath("/System/Library/ExtensionKit/Extensions/DesktopSettings.appex/Contents/MacOS/DesktopSettings", false));
-  CHECK(isAppLaunchPath("/System/Applications/Calculator.app/Contents/MacOS/Calculator", false));
   CHECK(!isAppLaunchPath("/System/Library/PrivateFrameworks/X.framework/PlugIns/Y.appex/Contents/MacOS/Y"));
-  CHECK(!isAppLaunchPath("/Applications/X.app/Contents/XPCServices/Y.xpc/Contents/MacOS/Y", true));
   CHECK(!isAppLaunchPath("/tmp/x.appexe/Contents/MacOS/y"));
   char n[40];
   appName("/System/Applications/Utilities/Activity Monitor.app/Contents/MacOS/Activity Monitor", n, sizeof n);
@@ -2588,7 +2584,6 @@ struct Opt {
   Heat heat = Heat::none;
   int32_t skinMilli = 40500;   // the c5 band: c1 step 1401.6 (normal scene)
   const char *path = "/System/Applications/Calculator.app/Contents/MacOS/Calculator";
-  bool appex = true;
   uint32_t busy = 1000, acFloorMhz = 0, socKhz = 0;
   bool acCode = true;          // false: the power states' floor and cap skipped (the branch before 2026-11-29)
   // the power states (Perf.h PowerState): the measured source is external above; the battery-balance verdict (BalanceGate, unit-
@@ -2651,7 +2646,7 @@ struct Run {
     const bool strict = strictGate.update(!o.external, o.socAt ? o.socAt(ms) : o.soc, o.strictPct);
     const PowerState ps = powerState(o.external, !o.external, strong, o.lowPower, o.highPower, strict);
     if (ms == kT0) r.stateAtT0 = ps;
-    const uint64_t launchNs = ms >= kT0 && isAppLaunchPath(o.path, o.appex) ? kT0 * 1000000ull : 0;
+    const uint64_t launchNs = ms >= kT0 && isAppLaunchPath(o.path) ? kT0 * 1000000ull : 0;
     const BoostKind bk = boostsAllowed ? boostAt(nowNs, launchNs, 1500, 0, 200) : BoostKind::none;
     const bool gateOk = g.limit() >= g.count() - 1u;
     uint32_t boostFloor = 0, boostCap = 0;
@@ -2870,13 +2865,11 @@ inline bool sameTrace(const Run &a, const Run &b)
     CHECK(a.at(kT0 + 1050) == 4089600 && a.at(kT0 + 1490) == 4089600 && a.windowMsAt[0] == 0 && !a.aboveLimit);
     CHECK(a.pinLimitedMs == 440 && a.cancels == 0);
     CHECK(b.at(kT0 + 500) == 1401600 && b.cancels == 1 && b.windowMsAt[0] >= 400 && b.pinLimitedMs == 0);
-    // the .appex launch (a System Settings pane) the same; appex off or an XPC service: no launch, the skin step
+    // a System Settings extension gets the app launch trace; an XPC service stays at the skin step
     auto xStorage = std::make_unique<Opt>(on);
     auto &x = *xStorage;
     x.path = "/System/Library/ExtensionKit/Extensions/DesktopSettings.appex/Contents/MacOS/DesktopSettings";
     CHECK(launchsim::sameTrace(run(x), a));
-    x.appex = false;
-    CHECK(run(x).at(kT0 + 100) == 1401600);
     x = on;
     x.path = "/Applications/X.app/Contents/XPCServices/Y.xpc/Contents/MacOS/Y";
     CHECK(run(x).at(kT0 + 100) == 1401600);

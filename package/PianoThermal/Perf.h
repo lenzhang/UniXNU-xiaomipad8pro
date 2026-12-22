@@ -171,12 +171,12 @@ inline uint32_t downTicksFor(uint32_t downMs, uint32_t tickMs)
 // app bundle's executable (a kauth file-operation listener) for the launch, and any HID report our input kexts send
 // (PianoPerfInput.h) for the input boost.
 
-// An app bundle executable in Contents/MacOS or Contents/Resources or, with appex, an extension executable in Contents/MacOS, and not
+// An app bundle executable in Contents/MacOS or Contents/Resources or an extension executable in Contents/MacOS, and not
 // an XPC service or a framework's helper. 2026-11-29 (w7-settings-latency): every System Settings pane is an ExtensionKit .appex
 // that ExtensionKit spawns at the click (DesktopSettings.appex: ~1 s of main-thread CPU before didBeginHosting); with ".app" only
 // those launches got no launch boost and ran on the skin step's 1958 MHz P-cluster cap. The boost's own gates (external power,
 // skin under its boost limit, the thermal limit) still hold, so a background extension's exec costs no battery.
-inline bool isAppLaunchPath(const char *p, bool appex = true)
+inline bool isAppLaunchPath(const char *p)
 {
   if (!p) return false;
   auto has = [p](const char *needle) {
@@ -187,7 +187,7 @@ inline bool isAppLaunchPath(const char *p, bool appex = true)
     }
     return false;
   };
-  return (has(".app/Contents/MacOS/") || has(".app/Contents/Resources/") || (appex && has(".appex/Contents/MacOS/"))) &&
+  return (has(".app/Contents/MacOS/") || has(".app/Contents/Resources/") || has(".appex/Contents/MacOS/")) &&
          !has("/XPCServices/") && !has(".framework/");
 }
 
