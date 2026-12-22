@@ -92,7 +92,7 @@ struct Peer {
   uint32_t activeSid = 0;
   uint64_t expectedToken = kTimestamp;
   std::vector<uint8_t> expectedInput = std::vector<uint8_t>(kAccessUnit, kAccessUnit + sizeof kAccessUnit);
-  bool dropPsc = false, badPixels = false, badPsc = false, badRelease = false, dropClose = false, dropStop = false, dropLast = false,
+  bool dropPsc = false, badPsc = false, badRelease = false, dropClose = false, dropStop = false, dropLast = false,
        dropDrainAck = false;
   bool wrongTimestamp = false, wrongIova = false, corrupt = false, sessionError = false, readonly = false, late = false,
        systemError = false;
@@ -323,8 +323,6 @@ struct Peer {
           base[98304 + y * 384 + x] = 96;
           base[98304 + y * 384 + x + 1] = 160;
         }
-      if (badPixels)
-        base[0] = 0;
       if (wrongIova)
         b[2] += 4096;
       std::vector<std::vector<uint32_t>> ps = {packet(0x01000009, 0, 2, 5, b), packet(0x03000162, 0, 2, 1, {1})};

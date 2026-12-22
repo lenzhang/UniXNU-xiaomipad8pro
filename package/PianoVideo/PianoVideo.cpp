@@ -136,7 +136,7 @@ void readArgs()
   // pin check; VideoFirmware.h consults the active set when the pin misses. Unset leaves exactly today's OS3 behaviour.
   char fwset[16] = {};
   if (PE_parse_boot_argn("piano-fwset", fwset, sizeof fwset - 1)) piano_fwset_use(fwset);
-  gArgs.enabled = bootArg("piano-video", pianoboot::kDefaultVideoLevel) != 0;
+  gArgs.enabled = bootArg("piano-video", pianoboot::kDefaultVideoLevel) == pianoboot::kDefaultVideoLevel;
   gArgs.vt = bootArg("piano-video-vt", 1) != 0;
   __atomic_store_n(&decodeWide, bootArg("piano-video-wide-decode", 1) == 1, __ATOMIC_RELAXED);
   __atomic_store_n(&decodeHevcL61, bootArg("piano-video-hevc-l61", 1) == 1, __ATOMIC_RELAXED);

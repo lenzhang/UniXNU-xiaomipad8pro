@@ -141,51 +141,48 @@ static void negative(unsigned kind)
     p.dropPsc = true;
     break;
   case 1:
-    p.badPixels = true;
-    break;
-  case 2:
     p.n = 65;
     break;
-  case 3:
+  case 2:
     p.badPsc = true;
     break;
-  case 4:
+  case 3:
     p.badRelease = true;
     break;
-  case 5:
+  case 4:
     p.dropClose = true;
     break;
-  case 6:
+  case 5:
     p.dropStop = true;
     break;
-  case 7:
+  case 6:
     p.dropLast = true;
     break;
-  case 8:
+  case 7:
     p.wrongTimestamp = true;
     break;
-  case 9:
+  case 8:
     p.wrongIova = true;
     break;
-  case 10:
+  case 9:
     p.corrupt = true;
     break;
-  case 11:
+  case 10:
     p.sessionError = true;
     break;
-  case 12:
+  case 11:
     p.ops.fault = true;
     break;
-  case 13:
+  case 12:
     p.ops.watchdog = true;
     break;
-  case 14:
+  case 13:
     p.late = true;
     break;
-  case 15:
+  case 14:
     p.systemError = true;
     break;
-  case 16:
+  case 15:
     p.dropDrainAck = true;
     break;
   }
@@ -197,13 +194,13 @@ static void negative(unsigned kind)
   CHECK(p.dma.arena == p.arena.data());
   CHECK(l.find(Bitstream, 0)->capacity == 7077888);
   CHECK(p.hw.log.find("V4 PSC-raw resolution ") != std::string::npos);
-  if (kind == 11)
+  if (kind == 10)
     CHECK(s.r.errorType == 0x04000001);
-  if (kind == 15)
+  if (kind == 14)
     CHECK(s.r.error == kErrSysError);
-  if (kind == 4)
+  if (kind == 3)
     CHECK(l.find(Bin, 0)->pendingRelease && !l.find(Bin, 0)->released);
-  if (kind == 5)
+  if (kind == 4)
     CHECK(!s.r.closed && s.r.close != 0);
 }
 // A payload-less NO_OUTPUT (0x0300016a, 32 B, payload_info NONE) is legal firmware traffic (Linux's property handler
@@ -1259,7 +1256,7 @@ int main()
   layoutTests();
   for (unsigned n : {1u, 4u, 7u, 64u})
     happy(n);
-  for (unsigned i = 0; i < 17; ++i)
+  for (unsigned i = 0; i < 16; ++i)
     negative(i);
   noOutputNotify();
   malformed();

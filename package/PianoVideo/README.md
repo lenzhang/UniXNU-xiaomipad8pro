@@ -51,7 +51,7 @@ Register operations use bounded waits, and failed native startup quarantines DMA
 
 Build: `tooling/k27/build-native-piano-video.sh` (the secure-call lock's tests, the shared firmware loader's tests, the copies'
 check, the host protocol/lifetime/layout tests, the pin, the objects with the loader's `package/common` files, the import check). PianoVideo is in
-`configs/k27-native-kexts.txt` after PianoA830 (its lock words) and NativeUfs (the loader's ESP source), Both the driver and VT endpoint are enabled by default. `piano-video=0` disables the driver, and `piano-video-vt=0` disables VT attachment. The firmware (`vpu35_4v.mbn`, the owner's copy, never committed) is pinned as `PianoVideo/vpu35_4v.mbn`
+`configs/k27-native-kexts.txt` after PianoA830 (its lock words) and NativeUfs (the loader's ESP source). Both the driver and VT endpoint are enabled by default. `piano-video=0` disables the driver, and `piano-video-vt=0` disables VT attachment. The firmware (`vpu35_4v.mbn`, the owner's copy, never committed) is pinned as `PianoVideo/vpu35_4v.mbn`
 (docs/kc-space.md §6): the build stages it into the ignored `out/firmware/PianoVideo/`, `build-ram-images.py` puts it into a RAM
 image's addon and `build-esp.py` onto the ESP; the first native session loads it. Sources and
 licences: `UPSTREAM`, `LICENSE` (BSD-2-Clause-Patent; the MIT notice for Sm8750Scm).

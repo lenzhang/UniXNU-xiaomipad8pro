@@ -1238,7 +1238,7 @@ static void firstTimeoutObservationTests() {
     p.ids.header=3;p.ids.packet=10;
     p.mem.st(hfi::qhdr(0)+hfi::kQRead,113);p.mem.st(hfi::qhdr(0)+hfi::kQWrite,113);
     SelfTest<StalledPeer> t(p,l);TimeoutWitness witness;diagnostic::History history;
-    t.streaming=true;t.checkGolden=false;t.expectedPoc=t.psc.poc=0;t.expectedProfile=t.psc.profile=2;t.expectedLevel=t.psc.level=4;
+    t.streaming=true;t.expectedPoc=t.psc.poc=0;t.expectedProfile=t.psc.profile=2;t.expectedLevel=t.psc.level=4;
     if(hooked){t.timeoutObserver=TimeoutWitness::capture;t.observerContext=&witness;t.history=&history;}
     CHECK(t.nativeInput(0x56360002,kAccessUnit,sizeof kAccessUnit,1));
     CHECK(t.transaction()==kErrHfiTimeout&&t.r.failedStage==Output&&p.hw.clock==1000000);
