@@ -38,7 +38,7 @@ Design, hardware facts, the staged plan, the boot arguments and the test plan wi
 | `DpuSmmu.h` | portable (B1b): the DPU's SMMU bank in place: geometry and plan (stage 1 or 2 from the bank), the table and windows, the enable and its exact undo, the TLB sync, the window slots |
 | `DpuFlip.h` | portable (B1b): the flip path from the survey, program and latch, the ladder steps, the `PianoDpuFlip` service, the reverts, the rate-limited log |
 | `DpuFlip.cpp`, `DpuFlipKernel.h` | B1b's kernel side: MMIO and SMMU pages, SPI 83, table and surface memory, cache cleans, the test pattern, the watch, the boot arguments |
-| `DpuClean.h`, `tests/dpu_clean_host.cpp` | effective page-attribute predicate, initialized-backing epoch, strict fallback and host tests |
+| `DpuClean.h`, `tests/dpu_clean_host.cpp` | the page-attribute predicate, the epoch by attribute generation, when a flip cleans only its rows, and host tests |
 | `PianoDpuFlipClient.h` | the `PianoDpuFlip` request NativeGopDisplay sends (header only, no link dependency) |
 | `tests/dpu_host.cpp` | host tests of level 1 against register models (the gate, what is and is never loaded, decoders, verdicts, SMMU, walk) |
 | `tests/dpu_flip_host.cpp` | host tests of B1b against DPU/MDSS/SMMU/RAM models (`dpu_flip_host N` prints step N's lines) |
