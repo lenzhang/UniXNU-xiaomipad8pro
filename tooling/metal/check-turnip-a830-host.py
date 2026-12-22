@@ -47,11 +47,10 @@ Runs, each must pass:
      503, '420v' as 500); with 16 KiB and 4 KiB pages, in a small slot's window (HOSTSIM_SLOT=4), and with the device's connection in
      another slot than the enumeration probe's (HOSTSIM_SLOT_REOPEN=5: Turnip 0006 takes the device's own window; without it every
      BoMap is BadArgument, run attend4). Then the same over the kernel as piano's kext builds it (-DADRENO830_MACOS, 2026-11-12: the
-     per-object limit is the connection's window, the VM's 524288 table ranges) with the 16 GiB aperture (HOSTSIM_VA=16: the render
-     server's 3.5 GiB window): plugin_host-macos (the 16384x16384 textures made: a 1 GiB BO and a 1 GiB import), -macos-scatter
+     per-object limit is the place's, the VM's 524288 table ranges) with its 48-bit input and places (the render server's 10.5 GiB
+     window): plugin_host-macos (the 16384x16384 textures made: a 1 GiB BO and a 1 GiB import), -macos-scatter
      (HOSTSIM_SCATTER=1: every BO one page per span, as outside the BO pool on the tablet: the 1 GiB BO is 262144 table ranges),
-     -macos-slot4 (a small client's
-     320 MiB window: maxBufferLength 320 MiB, the 16384x16384 textures refused before the kernel).
+     -macos-slot4 (an ordinary client's 10 GiB window, 1 GiB an object).
   5. abort_reporter (tooling/metal/turnip-a830/reporter_host.mm): the plugin's abort reporter on abort(), an uncaught exception and a
      bad access: the process dies with the same signal and says why on stderr first.
 Sources are read from this repository's package/PianoA830/adreno830 (or ADRENO830_TREE), ADRENOMETAL_TREE and the kits below, never
@@ -538,8 +537,8 @@ def main():
                              ('plugin_host-slot4', {'HOSTSIM_PAGE_SIZE': '4096', 'HOSTSIM_SLOT': '4'}),
                              ('plugin_host-reslot', {'HOSTSIM_PAGE_SIZE': '4096', 'HOSTSIM_SLOT': '4', 'HOSTSIM_SLOT_REOPEN': '5'})]:
             check(label, [host, executable, library, cache], extra, plugin_host_verdict)
-        # The kernel as piano's kext builds it (2026-11-12): the per-object limit is the window, and the 16 GiB aperture's windows.
-        macos = {'DYLD_INSERT_LIBRARIES': str(macos_shim), 'HOSTSIM_PAGE_SIZE': '4096', 'HOSTSIM_VA': '16'}
+        # The kernel as piano's kext builds it: the 48-bit input and its places (2026-12-23), the per-object limit the place's.
+        macos = {'DYLD_INSERT_LIBRARIES': str(macos_shim), 'HOSTSIM_PAGE_SIZE': '4096'}
         if a.bridge_regressions:
             check('plugin_host-drawable-completion', [host, executable, library, cache],
                   dict(macos, PIANO_TEST_DRAWABLE_COMPLETION='1'), plugin_host_verdict)

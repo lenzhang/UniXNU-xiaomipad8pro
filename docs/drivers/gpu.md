@@ -299,6 +299,28 @@ and a walk through System Settings was refused 29 times (W-091). Now (`NativeAdr
   random steps of apps that make, share, use and free windows while the fence sequence wraps and memory runs out). **Not yet run on the
   tablet**: the four-level walk (T0SZ 16), addresses above 2^39, the memory budget and WindowServer's 63.5 GiB window.
 
+#### Connections: places in the GPU's address space
+
+Every open of the accelerator is a connection, and every connection has a place: its own window of the one GPU address space, and its
+own submit range. Until 2026-12-23 the driver had a table of 64 of them, some kept back for named processes: an idle desktop held 42,
+and a walk through System Settings was refused 29 times (W-091). Now (`NativeAdrenoPlaces.h`, `NativeAdrenoPlaceRegistry.h`):
+
+- **The limit is the hardware's**: the stage-1 input size of the GPU's SMMU, 48 bits on SM8750 (IDR2.UBS; the TCR's T0SZ follows it).
+  That is 26213 places: WindowServer's 10.5 GiB at 500 GiB, and 26212 windows of 10 GiB for everyone else. Place *n* follows from *n*,
+  so no table of windows exists. The first 49 lie below 512 GiB, where a normal session stays.
+- **The lowest free place is taken first**, and no process has a reserve. The registry grows by 64 places when they are all taken, and
+  a connection's object tables grow with its objects (16384 at most, as before; they were allocated whole at every open).
+- **Jobs in flight belong to the ring**, not to a place. A connection's first job takes any free slot of a pool (one of them is
+  WindowServer's); a submit that finds none free waits inside the call.
+- **At the limit** an open answers `kIOReturnNoResources`, and the driver's log gets `open refused: <process>[pid] -> ...: every place
+  of the GPU address space is taken` (the first ones of a process, then every tenfold). Kernel memory normally ends first; that open
+  answers `kIOReturnNoMemory`, logged the same way.
+- **Read it** (any user): `sysctl machdep.piano_gpu_places` answers `live= orphans= peak= refused= limit= backed= input-bits=
+  window-MiB= tables-KiB=`. An orphan is a closed connection whose jobs still drain; it keeps its place until they have.
+- **Host tests**: `test_places` (500 connections in random order, every place and one more, clients that die with a job in the CP,
+  threads under ThreadSanitizer), `test_vamap`, `test_gpuinput48`. **Not yet run on the tablet**: the four-level walk (T0SZ 16) and
+  addresses above 2^39.
+
 ### 7. Kernel archive / component
 
 Native kext `com.unixnu.driver.PianoA830` (`tooling/k27/kext/PianoA830.json`, objects `@OUT@/native-kexts/PianoA830/objects.json`).

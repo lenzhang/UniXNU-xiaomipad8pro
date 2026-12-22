@@ -326,8 +326,7 @@ public:
         return object_limit_ && object_limit_<limit?object_limit_:limit;
     }
     /* UniXNU-piano (2026-11-25, gpu/slots2): a per-object limit below the window (page aligned; 0: the window's, as before), from the
-     * publish shell's table (NativeAdrenoClientObjectLimit: 1 GiB in the 256 GiB table's 4 GiB windows). Only while open with no live
-     * object; close() drops it. */
+     * publish shell's map (NativeAdrenoPlaceMap::objectLimit). Only while open with no live object; close() drops it. */
     IOReturn setObjectLimit(uint64_t bytes);
 #else
     uint64_t maxObjectBytes() const {return UINT64_C(1)<<NativeAdrenoAbiMaxBoBytesShift;}

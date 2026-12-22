@@ -631,8 +631,8 @@ void secondLine(const Adreno830StatusQueue &q,const Adreno830StatusClients *c,co
     for(unsigned i=0;i<Adreno830CallClasses;++i)
         if(c->second_classes[i])r.put(' ').str(classes[i]).dec(clamp(c->second_classes[i],99999999));
 }
-/* "gpu meter ..." (adreno830_status_meter): every count at most 99999 (the fault counts 9999, connections 99, polled periods 99), so
- * the widest line without call figures is 186 characters, one ramoops record, and with them 309 (past 200, a '+' record). */
+/* "gpu meter ..." (adreno830_status_meter): every count at most 99999 (the fault counts 9999, polled periods 99), so
+ * the widest line without call figures is 192 characters, one ramoops record, and with them 315 (past 200, a '+' record). */
 unsigned meterLine(const MeterWindow &w,const Adreno830StatusClients *c,uint32_t aperture,char *line)
 {
     Row r(line,Adreno830StatusMeterBytes-1);
@@ -644,7 +644,7 @@ unsigned meterLine(const MeterWindow &w,const Adreno830StatusClients *c,uint32_t
     tenths(r,w.ext_us,false);
     r.str("ms ctx ").dec(clamp(w.contexts,99999)).put(' ').dec(clamp(w.contexts_max,9999)).str("/s poll ").dec(clamp(w.polled,99));
     if(c)
-        r.str(" conn ").dec(clamp(c->clients,99)).put('/').dec(clamp(c->peak_clients,99)).str(" nos ").dec(clamp(c->slot_refusals,99999))
+        r.str(" conn ").dec(clamp(c->clients,99999)).put('/').dec(clamp(c->peak_clients,99999)).str(" nos ").dec(clamp(c->slot_refusals,99999))
          .str(" ovf ").dec(clamp(c->window_overflows,99999)).str(" vmr ").dec(clamp(c->reserve_objects,99999)).put('/').dec(clamp(c->reserve_spans,99999)).str(" pf ")
          .dec(clamp(c->faults_alike,9999)).put('/').dec(clamp(c->faults_apart,9999)).put('/').dec(clamp(c->faults_undecided,9999))
          .put('/').dec(clamp(c->faults_polled,9999));
