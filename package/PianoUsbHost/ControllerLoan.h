@@ -88,7 +88,7 @@ struct ControllerLoan {
 };
 
 enum class ReturnCheckpoint : uint8_t {
-  appleStart, dp, preDrain, launch, terminate, retired, drain, stop, phy, role, source, reclaim, waitReclaim, lease, complete
+  appleStart, dp, launch, terminate, retired, drain, stop, phy, role, source, reclaim, waitReclaim, lease, complete
 };
 enum class ReturnStep : uint8_t { pending, passed, deferred, held };
 inline constexpr uint32_t kReturnConfirmationMs = 2000;

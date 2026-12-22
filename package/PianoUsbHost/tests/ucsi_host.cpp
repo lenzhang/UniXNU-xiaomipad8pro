@@ -1,13 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Host tests of PianoUsbHost's UCSI client (UcsiClient.h), its codec (Ucsi.h), the port's witnesses and the role switch (PortRole.h)
-// against a simulated PPM: the DSP's UCSI owner 0x800b as the framing of package/include/PianoUsbcContract.h carries it (a read is
-// the header alone and is answered with the 48-byte (1.x) or 528-byte (2.x) mailbox and a return code; a write carries a whole
-// mailbox image and is answered with a return code; a notification says "read the CCI"). The model follows the UCSI specification's
-// PPM: a reset clears the notification enable and latches RESET_COMPLETE, every command completes in CCI (with the MESSAGE_IN length),
-// ACK_CC_CI clears the command completion and, with the connector-change bit, the connector's pending change; a change is shown in the
-// CCI's connector field until it is acknowledged; notifications go out only for enabled events.
-//   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I../../PianoDwc3 ucsi_host.cpp -o /tmp/ucsi_host && /tmp/ucsi_host
-#include "UcsiClient.h"
+// Host tests of the UCSI codec, shared connector observations and role switch.
 #include "PortRole.h"
 #include "ControllerLoan.h"
 #include "UsbHostLog.h"
@@ -55,7 +47,7 @@ struct Ppm {
   uint16_t error = 0;
   unsigned connectorsReported = 1;
   // traffic
-  std::deque<std::vector<uint8_t>> out;   // to the client
+  std::deque<std::vector<uint8_t>> out;   // to PianoPower
   std::vector<uint8_t> commands;          // every command written, in order
   std::vector<uint64_t> controls;
   unsigned reads = 0, writes = 0, resetsSeen = 0, notifies = 0;
@@ -257,60 +249,6 @@ struct Ppm {
   }
 };
 
-// ----------------------------------------------------------------------------------------------------------- the harness
-struct Rig {
-  Ppm ppm;
-  Client c;
-  uint64_t now = 1000;
-  uint32_t events = 0;
-  bool deliverWrites = true;
-
-  // Runs until nothing is due within ms (or ms has passed).
-  void run(uint64_t ms)
-  {
-    const uint64_t end = now + ms;
-    for (unsigned guard = 0; guard < 200000; ++guard) {
-      Request r;
-      if (c.take(r, now)) {
-        c.sent(true, now);
-        now += 1;
-        ppm.receive(r.data, r.length);
-        continue;
-      }
-      if (!ppm.out.empty()) {
-        const std::vector<uint8_t> m = ppm.out.front();
-        ppm.out.pop_front();
-        now += 1;
-        c.receive(m.data(), uint32_t(m.size()), now);
-        events |= c.takeEvents();
-        continue;
-      }
-      const uint64_t d = c.deadline();
-      if (!d || d > end) {
-        if (now < end) now = end;
-        return;
-      }
-      if (d > now) now = d;
-      c.tick(now);
-      events |= c.takeEvents();
-    }
-    std::printf("FAIL: the rig did not settle\n");
-    ++failures;
-  }
-  uint32_t take()
-  {
-    const uint32_t e = events | c.takeEvents();
-    events = 0;
-    return e;
-  }
-};
-
-static std::vector<uint8_t> initSequence()
-{
-  return {kPpmReset, kSetNotificationEnable, kAckCcCi, kGetCapability, kAckCcCi, kGetConnectorCapability, kAckCcCi, kGetConnectorStatus,
-          kAckCcCi, kSetNotificationEnable, kAckCcCi};
-}
-
 static void testCodec()
 {
   // GET_CAPABILITY's layout.
@@ -362,263 +300,6 @@ static void testCodec()
   put32(p + 8, 0x15);
   CHECK(!decodePort(p, 32).ok);
   CHECK(std::strcmp(errorName(1u << 12), "swap rejected") == 0);
-}
-
-// The init against tonight's PPM (1.10, 48 bytes), nothing on the port.
-static void testInit()
-{
-  Rig r;
-  r.c.start(1, r.now);
-  r.run(20000);
-  CHECK(r.c.phase == Phase::ready);
-  CHECK(r.take() & kEvReady);
-  CHECK(r.ppm.commands == initSequence());
-  CHECK(r.c.version == kV1_1 && r.c.buffer == kBufferV1 && r.c.answerBytes == 48);
-  CHECK(r.c.cap.valid && r.c.cap.connectors == 1 && r.c.cap.pdVersion == 0x300);
-  CHECK(r.c.concap.valid && (r.c.concap.bits & kOpDrp) && (r.c.concap.bits & kCapSwapToDfp));
-  CHECK(r.c.status.valid && !r.c.status.connected);
-  CHECK(r.ppm.controls[1] == (kSetNotificationEnable | kNtfyCommandComplete | kNtfyError));
-  CHECK(r.ppm.controls[9] == (kSetNotificationEnable | supportedNotifications(kV1_1, kFeatAltModeDetails)));
-  CHECK(r.c.enabled == supportedNotifications(kV1_1, kFeatAltModeDetails));
-  CHECK(r.ppm.ntfy == r.c.enabled);
-  CHECK(r.ppm.controls[2] == (kAckCcCi | kAckCommandComplete));   // the init's status is acknowledged without the change bit
-  CHECK(r.c.count.byNotify == 5 && r.c.count.byPoll == 0);   // the five commands' completions came with notifications
-  // Ready and idle: nothing scheduled, nothing sent.
-  CHECK(r.c.deadline() == 0);
-  const unsigned reads = r.ppm.reads, writes = r.ppm.writes;
-  r.run(600000);
-  CHECK(r.ppm.reads == reads && r.ppm.writes == writes);
-  // A latched reset completion is cleared first (SET_NOTIFICATION_ENABLE with no bit), then the reset.
-  Rig l;
-  l.ppm.cci = kCciResetComplete;
-  l.c.start(1, l.now);
-  l.run(20000);
-  CHECK(l.c.phase == Phase::ready);
-  CHECK(l.ppm.commands.size() == 12 && l.ppm.commands[0] == kSetNotificationEnable && l.ppm.controls[0] == kSetNotificationEnable &&
-        l.ppm.commands[1] == kPpmReset);
-  // A slow reset (RESET_COMPLETE after 5 reads, 20 ms apart).
-  Rig s;
-  s.ppm.resetReads = 5;
-  s.c.start(1, s.now);
-  s.run(20000);
-  CHECK(s.c.phase == Phase::ready && s.ppm.resetsSeen == 1);
-}
-
-static PortView view(const Client &c, int gpio = -1, const PortNotification *pan = nullptr)
-{
-  PortWitnesses w;
-  w.ucsiReady = c.phase == Phase::ready;
-  w.ucsiVersion = c.version;
-  w.ucsi = c.status;
-  if (gpio >= 0) {
-    w.gpioRead = true;
-    w.gpioHigh = gpio != 0;
-  }
-  if (pan) {
-    w.panSeen = true;
-    w.pan = *pan;
-  }
-  return pianousbhost::portView(w);
-}
-
-static PortNotification panOf(uint8_t orientation, uint8_t mux)
-{
-  uint8_t p[32] = {};
-  put32(p, 0x800c);
-  put32(p + 4, 1);
-  put32(p + 8, 0x16);
-  p[13] = orientation;
-  p[14] = mux;
-  return decodePort(p, 32);
-}
-
-// Plugs: an OTG adapter (a UFP; we source VBUS), the Mac (a DFP; we sink), a dock (DFP first, a UFP after its data-role swap),
-// the unplug. Each change: a notification, GET_CONNECTOR_STATUS, ACK_CC_CI with the change bit; the PPM's change cleared.
-static void testChanges()
-{
-  Rig r;
-  r.c.start(1, r.now);
-  r.run(20000);
-  r.take();
-  const size_t base = r.ppm.commands.size();
-  r.ppm.plug(kPartnerUfp, true);
-  r.run(5000);
-  CHECK(r.take() & kEvStatus);
-  CHECK(r.ppm.commands.size() == base + 2 && r.ppm.commands[base] == kGetConnectorStatus && r.ppm.commands[base + 1] == kAckCcCi);
-  CHECK(r.ppm.controls[base + 1] == (kAckCcCi | kAckCommandComplete | kAckConnectorChange));
-  CHECK(!r.ppm.con.pending && r.ppm.con.change == 0);
-  CHECK(r.c.status.connected && r.c.status.partnerType == kPartnerUfp && r.c.status.provider && (r.c.status.change & kChangeConnect));
-  CHECK(r.c.count.changes == 1);
-  PortNotification pan = panOf(1, kMuxUsb3);
-  PortView v = view(r.c, 1, &pan);
-  CHECK(v.role.role == Role::host && v.connected && v.vbus == 1);
-  CHECK(v.orientation == 2 && v.agree && v.panO == 2 && v.gpioO == 2 && v.ucsiO == 0);   // UCSI 1.x has no orientation
-  v = view(r.c, 0, &pan);
-  CHECK(!v.agree);
-  CHECK(r.c.deadline() == 0);
-  // Unplug: device.
-  r.ppm.unplug();
-  r.run(5000);
-  CHECK((r.take() & kEvStatus) && !r.c.status.connected);
-  v = view(r.c, 1, &pan);
-  CHECK(v.role.role == Role::device && !v.connected && v.vbus == -1 && !v.orientationKnown);   // gpio61 means nothing without a cable
-  // The Mac.
-  r.ppm.plug(kPartnerDfp, false, kModeTypec3_0);
-  r.run(5000);
-  v = view(r.c);
-  CHECK(v.role.role == Role::device && v.vbus == 0 && r.c.status.powerMode == kModeTypec3_0);
-  // A dock after its data-role swap: a partner change (DFP -> UFP), power still from the dock.
-  r.ppm.con.partner = kPartnerUfp;
-  r.ppm.event(kChangePartner);
-  r.run(5000);
-  v = view(r.c);
-  CHECK(v.role.role == Role::host && v.vbus == 0 && (r.c.status.change & kChangePartner));
-  CHECK(r.c.count.changes == 4);
-  // A change for a connector that does not exist: counted, not followed.
-  r.ppm.cci = 5u << 1;
-  r.ppm.notify();
-  const size_t before = r.ppm.commands.size();
-  r.run(5000);
-  CHECK((r.take() & kEvBogus) && r.ppm.commands.size() == before);
-}
-
-// No notification from the PPM at all: the completions are found by reads (250 ms, then every 500 ms), and with nothing to read
-// the client stays idle (a plug is then not seen: the log's counters show it).
-static void testNoNotifications()
-{
-  Rig r;
-  r.ppm.notifyCommands = false;
-  r.c.start(1, r.now);
-  r.run(30000);
-  CHECK(r.c.phase == Phase::ready);
-  CHECK(r.c.count.byNotify == 0 && r.c.count.byPoll == 5);    // the five commands' completions (the acknowledgements' too: polled)
-  CHECK(r.c.deadline() == 0);
-  // BUSY reads are ignored (the CCI is bogus while busy).
-  Rig b;
-  b.c.start(1, b.now);
-  b.run(20000);
-  b.ppm.busyReads = 2;
-  b.ppm.plug(kPartnerUfp, true);
-  b.run(10000);
-  CHECK(b.c.status.connected && b.c.count.busy >= 2 && b.c.phase == Phase::ready);
-}
-
-// A stuck PPM: no answer to a write -> a timeout after 5 s, a new attempt after 10 s; three attempts, then nothing more (nothing
-// polls) until the next generation.
-static void testFailures()
-{
-  Rig r;
-  r.ppm.dropWrites = true;
-  r.c.start(1, r.now);
-  r.run(6000);
-  CHECK(r.c.phase == Phase::failed && (r.take() & kEvFailed) && r.c.failedStep == Step::reset && r.c.count.timeouts == 1);
-  CHECK(r.c.deadline() != 0);
-  r.ppm.dropWrites = false;
-  r.run(20000);
-  CHECK(r.c.phase == Phase::ready && r.c.attempts == 2);
-  Rig g;
-  g.ppm.dropWrites = true;
-  g.c.start(1, g.now);
-  g.run(120000);
-  CHECK(g.c.phase == Phase::failed && (g.take() & kEvGaveUp) && g.c.attempts == kAttempts && g.c.deadline() == 0);
-  const unsigned writes = g.ppm.writes;
-  g.run(600000);
-  CHECK(g.ppm.writes == writes);
-  // A new generation starts over.
-  g.ppm.dropWrites = false;
-  g.c.start(2, g.now);
-  g.run(20000);
-  CHECK(g.c.phase == Phase::ready && g.c.generation == 2 && g.c.attempts == 1);
-  // A refused write (non-zero return code) fails at once.
-  Rig f;
-  f.ppm.refuseWrites = true;
-  f.c.start(1, f.now);
-  f.run(1000);
-  CHECK(f.c.phase == Phase::failed && f.c.count.timeouts == 0);
-  // A generation that ends mid-command: the old answers are stale.
-  Rig m;
-  m.c.start(1, m.now);
-  Request q;
-  CHECK(m.c.take(q, m.now));
-  m.c.sent(true, m.now);
-  m.ppm.receive(q.data, q.length);   // the first read's answer waits in m.ppm.out
-  m.c.stop();
-  m.c.start(2, m.now);
-  m.run(20000);
-  CHECK(m.c.phase == Phase::ready && m.c.count.stale >= 1);
-}
-
-// SET_UOR (a test switch): accepted, not supported, rejected (GET_ERROR_STATUS: swap rejected).
-static void testUserCommands()
-{
-  Rig r;
-  r.c.start(1, r.now);
-  r.run(20000);
-  r.take();
-  CHECK(!r.c.request(kGetCapability));   // only SET_UOR / SET_PDR
-  CHECK(!r.c.request(setUor(2, true, false)));
-  CHECK(r.c.request(setUor(1, true, false)));
-  r.run(5000);
-  CHECK((r.take() & kEvUserDone) && r.c.userResult == 0 && r.c.userCommand == kSetUor);
-  r.ppm.uorUnsupported = true;
-  CHECK(r.c.request(setUor(1, true, false)));
-  r.run(5000);
-  CHECK(r.c.userResult == 2 && (r.take() & kEvError));
-  r.ppm.uorUnsupported = false;
-  r.ppm.uorRejected = true;
-  CHECK(r.c.request(setUor(1, false, true)));
-  r.run(5000);
-  CHECK(r.c.userResult == 1 && r.c.lastError == (1u << 12) && r.c.lastErrorCommand == kSetUor);
-  CHECK(r.c.phase == Phase::ready);
-  CHECK(r.ppm.commands.back() == kAckCcCi);
-  // A plug while a command runs: the change is seen in that command's CCI and followed once it is through.
-  r.ppm.uorRejected = false;
-  CHECK(r.c.request(setUor(1, true, false)));
-  r.c.tick(r.now);
-  Request q;
-  CHECK(r.c.take(q, r.now));
-  r.c.sent(true, r.now);
-  r.ppm.receive(q.data, q.length);   // SET_UOR written; its answer and completion wait in the PPM's queue
-  r.ppm.plug(kPartnerUfp, true);
-  const uint32_t changes = r.c.count.changes;
-  r.run(5000);
-  CHECK(r.c.userResult == 0 && r.c.count.changes == changes + 1 && r.c.status.connected && !r.ppm.con.pending);
-}
-
-// UCSI 2.0 (528-byte mailbox): 544-byte writes, the orientation bit as the first witness.
-static void testV2()
-{
-  Rig r;
-  r.ppm.version = kV2_0;
-  r.ppm.buffer = kBufferV2;
-  r.c.start(1, r.now);
-  r.run(20000);
-  CHECK(r.c.phase == Phase::ready && r.c.buffer == kBufferV2 && r.c.answerBytes == kBufferV2);
-  CHECK(r.c.enabled & kNtfySinkPath);
-  r.ppm.plug(kPartnerUfp, true, kModeDefault, 1);
-  r.run(5000);
-  const PortView v = view(r.c, 1);
-  CHECK(v.ucsiO == 2 && v.orientation == 2 && v.agree);
-}
-
-// A storm: a PPM that keeps reporting changes. More than 10 in 10 s are not followed; a notification after the window resumes.
-static void testStorm()
-{
-  Rig r;
-  r.c.start(1, r.now);
-  r.run(20000);
-  r.take();
-  for (int i = 0; i < 15; ++i) {
-    r.ppm.event(kChangePartner);
-    r.run(50);
-  }
-  CHECK(r.c.count.changes == 10 && r.c.count.storms == 1 && (r.take() & kEvStorm));
-  CHECK(r.c.deadline() == 0);
-  r.run(11000);
-  CHECK(r.c.count.changes == 10);
-  r.ppm.event(kChangePartner);
-  r.run(5000);
-  CHECK(r.c.count.changes == 11);
 }
 
 // The role switch: off by default ("would switch"), the debounce, device at once, bounded retries after a failure, the deferral.
@@ -688,31 +369,6 @@ static void testRoleSwitch()
   CHECK(d.deadline() == 40000);
   CHECK(d.step(Role::host, true, 39000) == SwitchAction::none);
   CHECK(d.step(Role::host, true, 40000) == SwitchAction::toHost);
-}
-
-// The end to end path the kext runs: an OTG adapter plugged, the decision host after the debounce; unplugged, device at once.
-static void testEndToEnd()
-{
-  Rig r;
-  r.c.start(1, r.now);
-  r.run(20000);
-  RoleSwitch s;
-  s.enabled = true;
-  PortView v = view(r.c);
-  CHECK(s.step(v.role.role, v.connected, r.now) == SwitchAction::none);
-  r.ppm.plug(kPartnerUfp, true);
-  r.run(100);
-  v = view(r.c);
-  CHECK(v.role.role == Role::host && s.step(v.role.role, v.connected, r.now) == SwitchAction::none);
-  const uint64_t due = s.deadline();
-  CHECK(due == r.now + 1000);
-  r.now = due;
-  CHECK(s.step(v.role.role, v.connected, r.now) == SwitchAction::toHost);
-  s.done(SwitchAction::toHost, true);
-  r.ppm.unplug();
-  r.run(100);
-  v = view(r.c);
-  CHECK(s.step(v.role.role, v.connected, r.now) == SwitchAction::toDevice);
 }
 
 static void sharedConnector() {
@@ -860,34 +516,6 @@ static void hostGateCases()
 
 static void testIncompleteWitnesses()
 {
-  Rig r;
-  r.c.start(1, r.now);
-  r.run(2000);
-  CHECK(r.c.phase == Phase::ready);
-  r.take();
-  r.ppm.notify();
-  const auto notification = r.ppm.out.front();
-  r.ppm.out.clear();
-  const auto reads = r.ppm.reads;
-  for (uint32_t length = kHeader; length < notification.size(); ++length) {
-    r.c.receive(notification.data(), length, r.now);
-    r.run(0);
-  }
-  CHECK(r.ppm.reads == reads && !(r.take() & kEvNotify));
-  auto otherReceiver = notification;
-  put32(otherReceiver.data() + 16, 1);
-  r.c.receive(otherReceiver.data(), uint32_t(otherReceiver.size()), r.now);
-  r.run(0);
-  CHECK(r.ppm.reads == reads && !(r.take() & kEvNotify));
-
-  r.ppm.plug(kPartnerUfp, true, kModeDefault);
-  r.run(100);
-  CHECK(r.c.status.valid && r.c.status.connected && r.c.status.provider);
-  r.ppm.statusLength = 3;
-  r.ppm.event(kChangePowerDirection);
-  r.run(100);
-  CHECK(!r.c.status.valid && (r.take() & kEvFailed));
-
   RoleSwitch rs;
   rs.enabled = true;
   rs.debounceMs = 0;
@@ -904,7 +532,7 @@ static void testSharedVbusHandoff()
   contract.linked = contract.initialized = contract.status_valid = contract.connected = 1;
   contract.updated_ms = now;
   contract.version = kV1_1;
-  contract.connector = kConnector;
+  contract.connector = 1;
   contract.status_bytes = 9;
   const uint32_t ufp = 1u << 19 | uint32_t(kPartnerUfp) << 29;
   PortWitnesses w;
@@ -1051,19 +679,11 @@ int main()
   hostGateCases();
   sharedConnector();
   testCodec();
-  testInit();
-  testChanges();
-  testNoNotifications();
-  testFailures();
-  testUserCommands();
-  testV2();
-  testStorm();
   testRoleSwitch();
-  testEndToEnd();
   if (failures) {
     std::printf("ucsi_host: %d failure(s)\n", failures);
     return 1;
   }
-  std::printf("ucsi_host: all UCSI client, witness and role switch tests passed\n");
+  std::printf("ucsi_host: all UCSI codec, witness and role switch tests passed\n");
   return 0;
 }

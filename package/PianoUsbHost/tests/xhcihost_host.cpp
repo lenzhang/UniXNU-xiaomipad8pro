@@ -1,20 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Host test of PianoUsbHost's level 5 (XhciHost.h) against a register model of the DWC3 core, its QSCRATCH glue, the GCC gates and
-// an xHCI that executes a command ring and produces events into its event ring in the model's DMA memory:
-//   - the gates: nothing stored with the core unclocked; no QSCRATCH store unless the glue clocks read on right before it (a clock
-//     that drops mid-switch stops the switch before the glue store: K:7dffd78b342d); no xHCI store before PRTCAPDIR reads host;
-//   - the switch order (device halted, glue, DCTL.CSFTRST, GCTL soft reset by the policy, SUSPHY off, PRTCAPDIR host) and the way back
-//     (PRTCAPDIR device, the PHY words and the VBUS/session override as found);
-//   - the xHCI: HCRST only while halted, CNR waited for, every 64-bit register high half first, the rings inside the region and aligned,
-//     scratchpads handed over, no interrupt enabled, a No-Op completing with code 1 and its TRB's address, the command ring's link
-//     after a wrap, event ring wrap and ERDP, a wrong completion code and a silent controller reported;
-//   - the ports: power switched on, a connection seen, a USB 2 port reset to enabled + high speed, PED never stored as 1.
-//   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I../../PianoDwc3 xhcihost_host.cpp -o /tmp/xhcihost_host && /tmp/xhcihost_host
+// Host tests of DWC3 role switching, xHCI retirement and Apple DMA readback.
 #include "XhciHost.h"
 #include "AppleDmaReadback.h"
 #include <cstdio>
 #include <cstring>
-#include <map>
 #include <string>
 #include <vector>
 
@@ -45,132 +34,28 @@ struct Model {
   uint32_t qsGeneral = 0, qsHs = kQsUtmiOtgVbusValid | kQsSwSessvldSel | 0x10, qsSs = kQsLane0PwrPresent;
   // xHCI
   uint32_t cap[8] = {0x01100020, 0x02000140, 0x0, 0x0, 0x0220fe6d, 0x480, 0x440, 0x0};   // 64 slots, 1 intr, 2 ports, PPC 1
-  uint32_t usbcmd = 0, usbsts = kUsbStsHalted | kUsbStsCnr, pagesize = 1, config = 0, dnctrl = 0;
+  uint32_t usbcmd = 0, usbsts = kUsbStsHalted | kUsbStsCnr, config = 0;
   int cnrReads = 3, hcrstReads = 0;
   bool resetCnrStuck = false;
   uint64_t crcr = 0, dcbaap = 0, erstba = 0, erdp = 0;
-  uint32_t iman = 0, imod = 0, erstsz = 0;
-  uint32_t portsc[2] = {0, 0};
-  bool deviceOnPort1 = true;
-  int prReads = 0;
-  unsigned resetSpeed = 3;
-  bool ignorePortReset = false, unplugOnReset = false;
-  uint32_t completionCode = kCcSuccess;
-  bool silent = false;   // the controller never answers a doorbell
-  // command ring consumer and event ring producer
-  uint64_t cmdDeq = 0;
-  bool cmdCcs = true;
-  uint64_t evtBase = 0;
-  uint32_t evtSize = 0, evtEnq = 0;
-  bool evtPcs = true;
-  // the halves of 64-bit registers: the high half must come first
-  std::map<uint64_t, bool> highWritten;
-  // memory
-  std::vector<uint8_t> mem;
-  uint64_t bus = 0x0000000123450000ull;   // above 4 GiB: the high halves matter
+  uint32_t iman = 0, erstsz = 0;
   // records
   std::vector<std::string> violations;
   std::vector<std::pair<uint64_t, uint32_t>> stores;
-  unsigned glueStores = 0, xhciStores = 0, doorbells = 0;
+  unsigned glueStores = 0, xhciStores = 0;
   uint64_t timeUs = 0;
 
-  Model() : mem(0x4000 + 0x1000 * 4, 0) {}
   bool coreOn() const { return gdsc && master && cfgNoc && aggre; }
   bool glueOn() const { return coreOn() && sleep; }
   void violation(const std::string &s) { violations.push_back(s); }
-  bool inMem(uint64_t a, uint64_t n) const { return a >= bus && a + n <= bus + mem.size(); }
-  uint32_t mrd(uint64_t a)
-  {
-    if (!inMem(a, 4)) {
-      violation("controller DMA read outside the region");
-      return 0;
-    }
-    uint32_t v;
-    std::memcpy(&v, &mem[a - bus], 4);
-    return v;
-  }
-  void mwr(uint64_t a, uint32_t v)
-  {
-    if (!inMem(a, 4)) {
-      violation("controller DMA write outside the region");
-      return;
-    }
-    std::memcpy(&mem[a - bus], &v, 4);
-  }
   uint64_t op() const { return kXhci + (cap[0] & 0xff); }
   uint64_t rt() const { return kXhci + (cap[6] & ~0x1fu); }
-  uint64_t db() const { return kXhci + (cap[5] & ~3u); }
   uint32_t gccWord(uint32_t off) const
   {
     if (off == kGccUsb30Gdsc) return gdsc ? kGdscPwrOn : 0;
     const bool on = off == kGccUsb30Master ? master : off == kGccUsb30Sleep ? sleep : off == kGccCfgNocUsb3Axi ? cfgNoc
                     : off == kGccAggreUsb3Axi ? aggre : true;
     return on ? kCbcrClkEnable : kCbcrClkOff;
-  }
-  void postEvent(uint32_t d0, uint32_t d1, uint32_t d2, uint32_t control)
-  {
-    if (!evtSize) {
-      violation("an event with no event ring");
-      return;
-    }
-    const uint64_t at = evtBase + 16ull * evtEnq;
-    mwr(at, d0);
-    mwr(at + 4, d1);
-    mwr(at + 8, d2);
-    mwr(at + 12, (control & ~kTrbCycle) | (evtPcs ? kTrbCycle : 0));
-    if (++evtEnq == evtSize) {
-      evtEnq = 0;
-      evtPcs = !evtPcs;
-    }
-    usbsts |= kUsbStsEint;
-    iman |= kImanIp;
-  }
-  void doorbell()
-  {
-    ++doorbells;
-    if (silent) return;
-    if (usbsts & kUsbStsHalted) {
-      violation("a doorbell while halted");
-      return;
-    }
-    for (unsigned guard = 0; guard < 300; ++guard) {
-      const uint32_t control = mrd(cmdDeq + 12);
-      if (((control & kTrbCycle) != 0) != cmdCcs) return;
-      const uint32_t type = trbType(control);
-      if (type == kTrbLink) {
-        const uint64_t next = uint64_t(mrd(cmdDeq)) | uint64_t(mrd(cmdDeq + 4)) << 32;
-        if (control & kTrbToggle) cmdCcs = !cmdCcs;
-        cmdDeq = next & ~0xfull;
-        continue;
-      }
-      if (type == kTrbNoopCmd) postEvent(uint32_t(cmdDeq), uint32_t(cmdDeq >> 32), completionCode << 24, trbTypeField(kTrbCmdCompletion));
-      else postEvent(uint32_t(cmdDeq), uint32_t(cmdDeq >> 32), uint32_t(kCcTrbError) << 24, trbTypeField(kTrbCmdCompletion));
-      cmdDeq += 16;
-    }
-    violation("the command ring never ends");
-  }
-  void run()
-  {
-    if (!dcbaap || !evtSize || !cmdDeq) {
-      usbsts |= kUsbStsHce;
-      violation("RS with the data structures not set");
-      return;
-    }
-    const uint32_t sp = hcsScratchpads(cap[2]);
-    if (sp) {
-      const uint64_t array = uint64_t(mrd(dcbaap)) | uint64_t(mrd(dcbaap + 4)) << 32;
-      if (!inMem(array, 8ull * sp) || (array & 63)) violation("scratchpad array");
-      for (uint32_t i = 0; i < sp; ++i) {
-        const uint64_t page = uint64_t(mrd(array + 8 * i)) | uint64_t(mrd(array + 8 * i + 4)) << 32;
-        if (!inMem(page, 0x1000) || (page & 0xfff)) violation("scratchpad page");
-      }
-    }
-    usbsts &= ~kUsbStsHalted;
-    // A device on port 1 shows its connection once the controller runs and the port has power.
-    if (deviceOnPort1 && (portsc[0] & kPortPp) && !(portsc[0] & kPortCcs)) {
-      portsc[0] |= kPortCcs | kPortCsc;
-      postEvent(1u << 24, 0, kCcSuccess << 24, trbTypeField(kTrbPortStatusChange));
-    }
   }
   uint32_t stuckErstsz = 0;
   void hcrst()
@@ -181,26 +66,10 @@ struct Model {
     cnrReads = 2;
     usbsts |= kUsbStsCnr;
     crcr = dcbaap = erstba = erdp = 0;
-    evtSize = 0;
-    cmdDeq = 0;
     config = 0;
     iman = 0;
     erstsz = stuckErstsz;
-    portsc[0] = deviceOnPort1 ? 0 : 0;
-    portsc[1] = 0;
   }
-  void write64(uint64_t base, uint64_t pa, uint32_t v, uint64_t &reg)
-  {
-    if (pa == base + 4) {
-      highWritten[base] = true;
-      reg = (reg & 0xffffffffull) | uint64_t(v) << 32;
-      return;
-    }
-    if (!highWritten[base]) violation("a 64-bit register's low half before its high half");
-    highWritten[base] = false;
-    reg = (reg & ~0xffffffffull) | v;
-  }
-
   uint32_t rd(uint64_t pa)
   {
     if (pa >= kGcc && pa < kGcc + 0x100000) return gccWord(uint32_t(pa - kGcc));
@@ -239,24 +108,12 @@ struct Model {
       if ((usbsts & kUsbStsCnr) && !(usbcmd & kUsbCmdHcrst) && !resetCnrStuck && --cnrReads <= 0) usbsts &= ~kUsbStsCnr;
       return usbsts;
     }
-    if (pa == o + kOpPageSize) return pagesize;
     if (pa == o + kOpConfig) return config;
-    if (pa == o + kOpDnCtrl) return dnctrl;
     if (pa == o + kOpCrcr) return uint32_t(crcr & kCrcrCrr);   // the pointer reads as 0
     if (pa == o + kOpCrcr + 4) return 0;
     if (pa == o + kOpDcbaap) return uint32_t(dcbaap);
     if (pa == o + kOpDcbaap + 4) return uint32_t(dcbaap >> 32);
-    for (unsigned i = 0; i < 2; ++i)
-      if (pa == o + kOpPortBase + kOpPortStride * i) {
-        if ((portsc[i] & kPortPr) && --prReads <= 0) {
-          if (unplugOnReset) portsc[i] = kPortPp | kPortCsc;
-          else portsc[i] = (portsc[i] & ~kPortPr & ~kPortSpeedMask) | kPortPrc | kPortPed | resetSpeed << 10;
-          postEvent((i + 1) << 24, 0, kCcSuccess << 24, trbTypeField(kTrbPortStatusChange));
-        }
-        return portsc[i];
-      }
     if (pa == r + kRtIr0 + kIrIman) return iman;
-    if (pa == r + kRtIr0 + kIrImod) return imod;
     if (pa == r + kRtIr0 + kIrErstsz) return erstsz;
     if (pa == r + kRtIr0 + kIrErstba) return uint32_t(erstba);
     if (pa == r + kRtIr0 + kIrErstba + 4) return uint32_t(erstba >> 32);
@@ -308,78 +165,18 @@ struct Model {
     if (pa >= kXhci && pa < kXhci + 0x8000) {
       ++xhciStores;
       if (prtcap(gctl) != kPrtcapHost) violation("an xHCI store with the core not in host mode");
-      const uint64_t o = op(), r = rt();
+      const uint64_t o = op();
       if (pa == o + kOpUsbCmd) {
-        if (v & (kUsbCmdInte | kUsbCmdHsee)) violation("an interrupt enabled");
+        if (v & (kUsbCmdRun | kUsbCmdInte)) violation("xHCI restarted while retiring");
         if (v & kUsbCmdHcrst) {
           hcrst();
           return;
         }
-        const bool start = (v & kUsbCmdRun) && !(usbcmd & kUsbCmdRun);
         usbcmd = v;
-        if (start) run();
         if (!(v & kUsbCmdRun)) usbsts |= kUsbStsHalted;
         return;
       }
-      if (pa == o + kOpConfig) { config = v; return; }
-      if (pa == o + kOpCrcr || pa == o + kOpCrcr + 4) {
-        write64(o + kOpCrcr, pa, v, crcr);
-        if (pa == o + kOpCrcr) {
-          cmdDeq = crcr & ~0x3full;
-          cmdCcs = crcr & kCrcrRcs;
-          if (cmdDeq & 63) violation("command ring not 64-byte aligned");
-        }
-        return;
-      }
-      if (pa == o + kOpDcbaap || pa == o + kOpDcbaap + 4) {
-        write64(o + kOpDcbaap, pa, v, dcbaap);
-        if (pa == o + kOpDcbaap && (dcbaap & 63)) violation("DCBAA not 64-byte aligned");
-        return;
-      }
-      for (unsigned i = 0; i < 2; ++i)
-        if (pa == o + kOpPortBase + kOpPortStride * i) {
-          if (v & kPortPed) violation("PORTSC stored with PED (disables the port)");
-          portsc[i] &= ~(v & kPortChangeBits);
-          if (v & kPortPp) portsc[i] |= kPortPp;
-          if ((v & kPortPr) && !ignorePortReset) {
-            portsc[i] |= kPortPr;
-            prReads = 3;
-          }
-          return;
-        }
-      if (pa == r + kRtIr0 + kIrIman) {
-        if (v & kImanIe) violation("IMAN.IE set");
-        iman &= ~(v & kImanIp);
-        return;
-      }
-      if (pa == r + kRtIr0 + kIrImod) { imod = v; return; }
-      if (pa == r + kRtIr0 + kIrErstsz) { erstsz = v; return; }
-      if (pa == r + kRtIr0 + kIrErstba || pa == r + kRtIr0 + kIrErstba + 4) {
-        write64(r + kRtIr0 + kIrErstba, pa, v, erstba);
-        if (pa == r + kRtIr0 + kIrErstba) {
-          if (erstba & 63) violation("ERST not 64-byte aligned");
-          if (!erstsz) violation("ERSTBA before ERSTSZ");
-          evtBase = uint64_t(mrd(erstba)) | uint64_t(mrd(erstba + 4)) << 32;
-          evtSize = mrd(erstba + 8) & 0xffff;
-          evtEnq = 0;
-          evtPcs = true;
-          if (evtSize < 16 || (evtBase & 63) || !inMem(evtBase, 16ull * evtSize)) violation("event ring segment");
-          if ((evtBase >> 16) != ((evtBase + 16ull * evtSize - 1) >> 16)) violation("event ring crosses 64 KiB");
-        }
-        return;
-      }
-      if (pa == r + kRtIr0 + kIrErdp || pa == r + kRtIr0 + kIrErdp + 4) {
-        const uint64_t before = erdp;
-        write64(r + kRtIr0 + kIrErdp, pa, v, erdp);
-        if (pa == r + kRtIr0 + kIrErdp) erdp &= ~uint64_t(kErdpEhb);
-        (void)before;
-        return;
-      }
-      if (pa == db()) {
-        if (v != 0) violation("doorbell 0 with a target");
-        doorbell();
-        return;
-      }
+      violation("a store outside USBCMD while retiring");
       return;
     }
     violation("a store outside the core, the glue and the xHCI");
@@ -399,26 +196,6 @@ struct TestHal {
     return (g & kGdscPwrOn) && !(m.rd(kGcc + kGccUsb30Master) & kCbcrClkOff) && !(m.rd(kGcc + kGccUsb30Sleep) & kCbcrClkOff) &&
            !(m.rd(kGcc + kGccCfgNocUsb3Axi) & kCbcrClkOff) && !(m.rd(kGcc + kGccAggreUsb3Axi) & kCbcrClkOff);
   }
-  uint32_t memRd(uint32_t off)
-  {
-    if (off + 4 > m.mem.size()) {
-      m.violation("CPU read outside the region");
-      return 0;
-    }
-    uint32_t v;
-    std::memcpy(&v, &m.mem[off], 4);
-    return v;
-  }
-  void memWr(uint32_t off, uint32_t v)
-  {
-    if (off + 4 > m.mem.size()) {
-      m.violation("CPU write outside the region");
-      return;
-    }
-    std::memcpy(&m.mem[off], &v, 4);
-  }
-  void memBarrier() {}
-  uint64_t dmaBus() const { return m.bus; }
 };
 
 bool clean(const Model &m)
@@ -433,40 +210,6 @@ size_t storesTo(const Model &m, uint64_t pa, size_t from = 0)
   size_t n = 0;
   for (size_t i = from; i < m.stores.size(); ++i) n += m.stores[i].first == pa;
   return n;
-}
-
-// The whole level 5 path on a model; returns the pieces for the checks.
-struct Run {
-  SwitchResult sw;
-  Xhci x;
-  RingLayout l;
-  ResetResult reset;
-  InitResult init;
-  RunResult run;
-  NoopResult noop;
-  PortsResult ports;
-};
-Run bringUp(Model &m, const HostPolicy &policy = {})
-{
-  TestHal h{m};
-  Run r;
-  r.sw = hostSwitch(h, policy);
-  if (!r.sw.ok) return r;
-  r.x = readCaps(h);
-  r.l = ringLayout(r.x, 8);
-  Rings rings;
-  rings.l = r.l;
-  rings.bus = m.bus;
-  if (r.l.error || r.l.bytes > m.mem.size()) return r;
-  r.reset = xhciReset(h, r.x);
-  if (!r.reset.ok) return r;
-  r.init = xhciInit(h, r.x, rings);
-  if (!r.init.ok) return r;
-  r.ports = portsUp(h, r.x);
-  r.run = xhciRun(h, r.x);
-  if (!r.run.ok) return r;
-  r.noop = noop(h, r.x, rings);
-  return r;
 }
 
 void testSwitch()
@@ -882,227 +625,97 @@ void testGates()
   CHECK(!backToDevice(hb, sb, HostPolicy{}).ok && b.stores.size() == before);
 }
 
-void testXhci()
+// Model the running controller after Apple sets up its DMA registers.
+Xhci appleRunning(TestHal &h)
 {
-  Model m;
-  const Run r = bringUp(m);
-  CHECK(r.sw.ok && r.x.sane && !r.l.error);
-  CHECK(r.l.slots == 8 && r.l.scratchpads == 0 && r.l.bytes == 0x4000);
-  CHECK(r.reset.ok && r.init.ok && r.run.ok);
-  CHECK(r.init.dcbaap == m.bus && (r.init.config & 0xff) == 8 && r.init.erstba == m.bus + 0x3000);
-  CHECK(r.noop.ok);
-  CHECK(r.noop.trb == m.bus + 0x1000 && r.noop.completion.pointer() == r.noop.trb && r.noop.completion.code() == kCcSuccess);
-  CHECK(r.noop.completion.type() == kTrbCmdCompletion);
-  // The port status change of the device on port 1 came in before the completion.
-  CHECK(r.noop.other == 1 && (r.noop.portEvents & 2));
-  CHECK(r.ports.powered == 2 && (r.ports.after[0] & kPortPp) && (r.ports.after[1] & kPortPp));
-  CHECK(m.erdp == m.bus + 0x2000 + 2 * 16);   // ERDP after the two events
-  CHECK(m.doorbells == 1);
-  CHECK(clean(m));
-
-  // A USB 2 port reset on port 1 (the walk's protocol table: port 1 USB 2, port 2 USB 3).
-  TestHal h{m};
-  Xhci x = r.x;
-  x.protocolCount = 2;
-  x.protocols[0] = {2, 0, 1, 1, 0x20425355, 0, {}};
-  x.protocols[1] = {3, 0x10, 2, 1, 0x20425355, 0, {}};
-  CHECK(m.portsc[0] & kPortCcs);
-  const PortResetResult pr = portReset(h, x, 1);
-  CHECK(pr.ok && (pr.after & kPortPed) && portSpeed(pr.after) == 3);
-  CHECK(!(m.portsc[0] & kPortPrc));   // acknowledged
-  CHECK(!portReset(h, x, 2).ok);      // nothing connected / USB 3
-  CHECK(portMajor(x, 1) == 2 && portMajor(x, 2) == 3 && portMajor(x, 3) == 0);
-  Rings rings;
-  rings.l = r.l;
-  rings.bus = m.bus;
-  rings.evtDeq = 2;
-  uint32_t ports = 0;
-  CHECK(drainEvents(h, x, rings, &ports) == 1 && (ports & 2));   // the reset's port status change
-  CHECK(clean(m));
-  // Stop: halted and reset; then back to device.
-  const StopResult st = xhciStop(h, x);
-  CHECK(st.ok && (st.usbsts & (kUsbStsHalted | kUsbStsCnr)) == kUsbStsHalted && !m.dcbaap);
-  CHECK(backToDevice(h, r.sw, HostPolicy{}).ok && prtcap(m.gctl) == kPrtcapDevice);
-  CHECK(clean(m));
-}
-
-void testXhciEdges()
-{
-  Model liveRings;
-  const Run live = bringUp(liveRings);
-  liveRings.stuckErstsz = 1;
-  TestHal ringsHal{liveRings};
-  CHECK(!xhciStop(ringsHal, live.x).ok);
-  Model clockLoss;
-  const Run powered = bringUp(clockLoss);
-  TestHal clockHal{clockLoss};
-  clockLoss.dropClockAfterStores = int(clockLoss.stores.size()) + 1;
-  CHECK(!xhciStop(clockHal, powered.x).ok && !(clockLoss.usbcmd & kUsbCmdHcrst));
-  CHECK(clean(clockLoss));
-  // Scratchpads: the array and the pages handed over through DCBAA[0].
-  Model s;
-  s.cap[2] = 2u << 27;   // two scratchpad buffers (Lo)
-  const Run rs = bringUp(s);
-  CHECK(rs.l.scratchpads == 2 && rs.l.bytes == 0x6000 && rs.noop.ok);
-  CHECK(clean(s));
-  // Too many scratchpads: refused before anything is allocated.
-  Xhci many = rs.x;
-  many.cap[2] = 0x1fu << 21 | 0x1fu << 27;
-  CHECK(ringLayout(many, 8).error != nullptr);
-  // A wrong completion code, a silent controller.
-  Model c;
-  c.completionCode = kCcTrbError;
-  const Run rc = bringUp(c);
-  CHECK(!rc.noop.ok && rc.noop.completion.code() == kCcTrbError && std::strstr(rc.noop.why, "code") != nullptr);
-  Model q;
-  q.silent = true;
-  const Run rq = bringUp(q);
-  CHECK(!rq.noop.ok && std::strstr(rq.noop.why, "no command completion") != nullptr && rq.noop.waitedUs >= 100000);
-  // A controller running when the probe starts: halted before HCRST (the model flags HCRST while running).
-  Model g;
-  TestHal hg{g};
-  CHECK(hostSwitch(hg, HostPolicy{}).ok);
-  g.usbsts = 0;
-  g.cnrReads = 0;
-  g.usbcmd = kUsbCmdRun;
-  const Xhci xg = readCaps(hg);
-  const ResetResult rg = xhciReset(hg, xg);
-  CHECK(rg.ok && rg.wasRunning);
-  CHECK(clean(g));
-  // CNR that never clears.
-  Model n;
-  TestHal hn{n};
-  CHECK(hostSwitch(hn, HostPolicy{}).ok);
-  n.cnrReads = 1 << 30;
-  const ResetResult rn = xhciReset(hn, readCaps(hn));
-  CHECK(!rn.ok && std::strstr(rn.why, "CNR") != nullptr && n.xhciStores == 0);
-  // A reset command can clear before the controller is safe to hand back.
-  Model stalled;
-  const Run running = bringUp(stalled);
-  CHECK(running.run.ok);
-  TestHal hstalled{stalled};
-  stalled.resetCnrStuck = true;
-  const auto stopped = xhciStop(hstalled, running.x);
-  CHECK(!stopped.ok && (stopped.usbsts & kUsbStsCnr) && !(stalled.usbcmd & kUsbCmdHcrst));
-  // No 4 KiB page size; a region not 64 KiB aligned.
-  Model p;
-  p.pagesize = 2;
-  const Run rp = bringUp(p);
-  CHECK(rp.reset.ok && !rp.init.ok && std::strstr(rp.init.why, "4 KiB") != nullptr);
-  Model a;
-  a.bus += 0x1000;
-  const Run ra = bringUp(a);
-  CHECK(!ra.init.ok && std::strstr(ra.init.why, "aligned") != nullptr);
-  // Insane capability words: no layout, nothing stored in the xHCI.
-  Model z;
-  for (uint32_t &w : z.cap) w = 0xffffffffu;
-  const Run rz = bringUp(z);
-  CHECK(rz.sw.ok && !rz.x.sane && rz.l.error && z.xhciStores == 0);
-}
-
-void testPortResetBoundaries()
-{
-  Model m;
-  TestHal h{m};
-  Xhci x = bringUp(m).x;
-  x.protocolCount = 2;
-  x.protocols[0] = {2, 0, 1, 1, 0x20425355, 0, {}};
-  x.protocols[1] = {3, 0x10, 2, 1, 0x20425355, 0, {}};
-  const size_t before = m.stores.size();
-  for (unsigned port : {0u, 2u, 3u}) CHECK(!portReset(h, x, port).ok);
-  m.portsc[0] = kPortCcs | kPortPp | kPortOca;
-  CHECK(!portReset(h, x, 1).ok && m.stores.size() == before);
-
-  m.portsc[0] = kPortCcs | kPortPp | kPortPed | kPortPrc | kPortCsc | 3u << 10;
-  m.ignorePortReset = true;
-  const auto timeout = portReset(h, x, 1, 17);
-  CHECK(!timeout.ok && timeout.waitedMs == 17);
-  CHECK((m.portsc[0] & kPortCsc) && !(m.portsc[0] & kPortPrc));
-  m.ignorePortReset = false;
-  m.unplugOnReset = true;
-  CHECK(!portReset(h, x, 1).ok && (m.portsc[0] & kPortCsc));
-  m.unplugOnReset = false;
-
-  for (unsigned speed : {0u, 1u, 2u, 3u}) {
-    m.portsc[0] = kPortCcs | kPortPp;
-    m.resetSpeed = speed;
-    const auto r = portReset(h, x, 1);
-    CHECK(r.ok == (speed != 0) && portSpeed(r.after) == speed);
-  }
-  CHECK(clean(m));
-}
-
-void testRings()
-{
-  // 70 No-Ops: the command ring wraps through its link TRB (63 usable entries), the consumer follows; the event ring's dequeue
-  // index and cycle advance.
-  Model m;
-  m.deviceOnPort1 = false;
-  TestHal h{m};
   CHECK(hostSwitch(h, HostPolicy{}).ok);
-  const Xhci x = readCaps(h);
-  Rings r;
-  r.l = ringLayout(x, 8);
-  r.bus = m.bus;
-  CHECK(xhciReset(h, x).ok && xhciInit(h, x, r).ok && xhciRun(h, x).ok);
-  bool all = true;
-  for (unsigned i = 0; i < 70; ++i) all &= noop(h, x, r).ok;
-  CHECK(all);
-  CHECK(r.cmdEnq == 70 - 63 && !r.cmdCycle);
-  CHECK(r.evtDeq == 70 && r.evtCycle);
-  // 300 events wrap the event ring (256 entries): the consumer's cycle toggles.
-  for (unsigned i = 0; i < 230; ++i) all &= noop(h, x, r).ok;
-  CHECK(all && r.evtDeq == 300 - 256 && !r.evtCycle);
-  CHECK(m.erdp == m.bus + 0x2000 + 16ull * r.evtDeq);
-  CHECK(clean(m));
+  h.m.usbcmd = kUsbCmdRun | kUsbCmdInte;
+  h.m.usbsts = 0;
+  h.m.config = 8;
+  h.m.iman = kImanIe;
+  h.m.erstsz = 1;
+  h.m.dcbaap = 5ull << 30;
+  h.m.erdp = h.m.dcbaap + 0x2000;
+  h.m.erstba = h.m.dcbaap + 0x3000;
+  return readCaps(h);
 }
 
-void testNeutral()
+void testXhciStop()
 {
-  // The PORTSC write-back mask: change bits, PED and PR/WPR never carried over.
-  const uint32_t v = kPortCcs | kPortPed | kPortPp | 3u << 10 | 5u << 5 | kPortCsc | kPortPrc | kPortPr | kPortWpr | kPortWce;
-  const uint32_t n = portNeutral(v);
-  CHECK((n & kPortCcs) && (n & kPortPp) && (n & kPortWce) && portSpeed(n) == 3 && portLinkState(n) == 5);
-  CHECK(!(n & (kPortPed | kPortCsc | kPortPrc | kPortPr | kPortWpr)));
-  CHECK(hcsScratchpads(0x1fu << 27) == 31 && hcsScratchpads(1u << 21) == 32 && hcsErstMax(0x20) == 4);
+  Model m;
+  TestHal h{m};
+  const Xhci x = appleRunning(h);
+  CHECK(x.sane && xhciStop(h, x).ok && !m.dcbaap);
+  CHECK(clean(m));
+
+  Model liveRings;
+  TestHal ringsHal{liveRings};
+  const Xhci live = appleRunning(ringsHal);
+  liveRings.stuckErstsz = 1;
+  CHECK(!xhciStop(ringsHal, live).ok);
+
+  Model clockLoss;
+  TestHal clockHal{clockLoss};
+  const Xhci powered = appleRunning(clockHal);
+  clockLoss.dropClockAfterStores = int(clockLoss.stores.size()) + 1;
+  CHECK(!xhciStop(clockHal, powered).ok && !(clockLoss.usbcmd & kUsbCmdHcrst));
+  CHECK(clean(clockLoss));
+
+  // HCRST can clear before the controller is safe to hand back.
+  Model stalled;
+  TestHal hstalled{stalled};
+  const Xhci running = appleRunning(hstalled);
+  stalled.resetCnrStuck = true;
+  const auto stopped = xhciStop(hstalled, running);
+  CHECK(!stopped.ok && (stopped.usbsts & kUsbStsCnr) && !(stalled.usbcmd & kUsbCmdHcrst));
+
+  Model unready;
+  TestHal hunready{unready};
+  const Xhci notReady = appleRunning(hunready);
+  unready.usbsts = kUsbStsCnr;
+  unready.cnrReads = 1 << 30;
+  CHECK(!xhciStop(hunready, notReady).ok && unready.xhciStores == 0);
+
+  Model invalid;
+  TestHal hinvalid{invalid};
+  CHECK(hostSwitch(hinvalid, HostPolicy{}).ok);
+  for (uint32_t &w : invalid.cap) w = UINT32_MAX;
+  const Xhci unavailable = readCaps(hinvalid);
+  CHECK(!unavailable.sane && !xhciStop(hinvalid, unavailable).ok && invalid.xhciStores == 0);
 }
 
 void testAppleDmaReadback()
 {
-  // Regression: a real command executes in this register/DMA model while
-  // CRCR's pointer reads zero (xHCI 5.4.5), just as on usb-a2c. The old
-  // predicate rejects that working controller. Readable DMA pointers still
-  // must be present and in the identity window, including their high halves.
+  // CRCR's pointer reads zero on a running controller. The readable DMA
+  // pointers still must be present and in the identity window.
   Model m;
-  m.deviceOnPort1 = false;
   TestHal h{m};
-  const Run r = bringUp(m);
-  CHECK(r.noop.ok && m.cmdDeq > m.bus && m.doorbells != 0);
-  AppleDmaReadback dma = appleDmaReadback(h, r.x);
+  const Xhci x = appleRunning(h);
+  AppleDmaReadback dma = appleDmaReadback(h, x);
   CHECK(dma.dcbaap == m.dcbaap && dma.erstba == m.erstba && dma.erdp == m.erdp);
   CHECK((dma.crcr & ~0x3full) == 0 && !identityRange(dma.crcr & ~0x3full, 64));
-  CHECK(dma.failure(r.x) == nullptr);
+  CHECK(dma.failure(x) == nullptr);
   m.crcr |= kCrcrCrr;
-  CHECK(appleDmaReadback(h, r.x).crcr == kCrcrCrr);
-  CHECK(appleDmaReadback(h, r.x).failure(r.x) == nullptr);
+  CHECK(appleDmaReadback(h, x).crcr == kCrcrCrr);
+  CHECK(appleDmaReadback(h, x).failure(x) == nullptr);
   const uint64_t good = m.dcbaap;
   for (uint64_t bad : {0ull, (2ull << 30) - 64, 1ull << 36}) {
     m.dcbaap = bad;
-    CHECK(std::strcmp(appleDmaReadback(h, r.x).failure(r.x), "apple-dma-dcbaap") == 0);
+    CHECK(std::strcmp(appleDmaReadback(h, x).failure(x), "apple-dma-dcbaap") == 0);
     m.dcbaap = good;
     m.erstba = bad;
-    CHECK(std::strcmp(appleDmaReadback(h, r.x).failure(r.x), "apple-dma-erstba") == 0);
+    CHECK(std::strcmp(appleDmaReadback(h, x).failure(x), "apple-dma-erstba") == 0);
     m.erstba = dma.erstba;
     m.erdp = bad;
-    CHECK(std::strcmp(appleDmaReadback(h, r.x).failure(r.x), "apple-dma-erdp") == 0);
+    CHECK(std::strcmp(appleDmaReadback(h, x).failure(x), "apple-dma-erdp") == 0);
     m.erdp = dma.erdp;
   }
-  CHECK(appleDmaReadback(h, r.x).failure(r.x) == nullptr && clean(m));
+  CHECK(appleDmaReadback(h, x).failure(x) == nullptr && clean(m));
   // The first 64 bytes fit, but the complete 9-entry DCBAA straddles the aperture.
   m.dcbaap = (1ull << 36) - 64;
-  CHECK(std::strcmp(appleDmaReadback(h, r.x).failure(r.x), "apple-dma-dcbaap") == 0);
+  CHECK(std::strcmp(appleDmaReadback(h, x).failure(x), "apple-dma-dcbaap") == 0);
   m.dcbaap = good;
-  Xhci multiSegment = r.x;
+  Xhci multiSegment = x;
   multiSegment.cap[2] |= 0x30; // eight ERST entries supported
   m.erstba = (1ull << 36) - 64;
   m.erstsz = 4;
@@ -1129,11 +742,7 @@ int main()
   testHostField();
   testClkGating();
   testGates();
-  testXhci();
-  testXhciEdges();
-  testPortResetBoundaries();
-  testRings();
-  testNeutral();
+  testXhciStop();
   testAppleDmaReadback();
   if (failures) {
     std::printf("xhcihost_host: %d failure(s)\n", failures);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // PianoUsbHost levels 3 and 4 (docs/drivers/usb-host.md H3/H4): what the port's witnesses say together, and the role switch between
 // PianoDwc3's device mode and our host mode. Portable, no I/O (host tests in tests/ucsi_host.cpp).
-//   witnesses  UCSI's GET_CONNECTOR_STATUS (UcsiClient.h: connected, partner type, power direction, the 2.x orientation bit), the
+//   witnesses  UCSI's GET_CONNECTOR_STATUS (PianoPower snapshot: connected, partner type, power direction, the 2.x orientation bit), the
 //              DSP's port notification (owner 0x800c: orientation and mux state), gpio61 (pmic-glink's orientation line, read at each
 //              status as ucsi_glink reads it: high = reverse, meaningful only with a cable in), the PMIC's Type-C block when SPMI is
 //              ours (not with PianoPower running: one observer channel serves one reader). The role is decideRole()'s

@@ -3,7 +3,7 @@
 // Build: c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I../../PianoUsbHost -I../../PianoDwc3 xhci_dma_ring_model_host.cpp -o /tmp/xhci_dma_ring_model_host && /tmp/xhci_dma_ring_model_host
 #include "Reg64.h"
 #include "ControllerLoan.h"
-#include "XhciHost.h"
+#include "XhciRingFixture.h"
 
 #include <algorithm>
 #include <array>
@@ -17,6 +17,7 @@
 namespace {
 
 using namespace pianousbhost;
+using namespace xhcitest;
 
 #define CHECK(condition) do { \
   if (!(condition)) { \

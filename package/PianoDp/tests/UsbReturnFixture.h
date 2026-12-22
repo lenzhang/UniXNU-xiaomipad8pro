@@ -58,7 +58,7 @@ struct { bool glueClocked() const { return true; } } gHal;
 struct QmpSession { bool tried = true, locked = true, flipped = false; };
 struct LiveHost {
   QmpSession qmp;
-  int x = 0, pr = 0, sw = 0;
+  int x = 0, sw = 0;
   bool appleStartPending = false, active = true;
 } gLive;
 bool sleeping, sleepAtReclaim;
@@ -73,9 +73,8 @@ bool appleStop(int)
   ++stops;
   return true;
 }
-bool stopProbe(int *) { CHECK(false); return false; }
 void qmpDownLogged(QmpSession &qmp) { CHECK(stops == 1 && !gLive.active); qmp.tried = qmp.locked = false; }
-bool hostEnd(void *, int, bool) { CHECK(!gLive.qmp.tried); return true; }
+bool hostEnd(int) { CHECK(!gLive.qmp.tried); return true; }
 bool liveRestoreRepeater(LiveHost &) { return true; }
 struct SourceLease {
   unsigned ticket = 0;

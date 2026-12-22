@@ -37,9 +37,9 @@ constexpr UsbTier usbTier(const UsbActivity &a)
   return UsbTier::attached;
 }
 
-constexpr uint32_t usbPeriodMs(UsbTier tier, bool logNotifies)
+constexpr uint32_t usbPeriodMs(UsbTier tier)
 {
-  return tier == UsbTier::busy ? 10 : tier == UsbTier::open ? (logNotifies ? 250 : 20) : tier == UsbTier::attached ? 200 : 1000;
+  return tier == UsbTier::busy ? 10 : tier == UsbTier::open ? 250 : tier == UsbTier::attached ? 200 : 1000;
 }
 
 // A kick can shorten the wait or change its tier. It cannot restart an

@@ -14,14 +14,13 @@ namespace pianousbhost {
 enum class AppleDownResult : uint8_t { stopped, drainUnconfirmed, terminationUnconfirmed };
 
 // Terminate waits for the subtree to finalize. The interrupt can still
-// deliver command completions during that wait in v2. If termination is still
+// deliver command completions during that wait. If termination is still
 // pending, keep servicing it with the controller and DMA pinned.
 template <class Drain, class Terminate>
-AppleDownResult appleDownOrder(bool v2, Drain drain, Terminate terminate)
+AppleDownResult appleDownOrder(Drain drain, Terminate terminate)
 {
-  if (!v2 && !drain()) return AppleDownResult::drainUnconfirmed;
-  if (!terminate(v2 ? 2000u : 5000u)) return AppleDownResult::terminationUnconfirmed;
-  if (v2 && !drain()) return AppleDownResult::drainUnconfirmed;
+  if (!terminate(2000u)) return AppleDownResult::terminationUnconfirmed;
+  if (!drain()) return AppleDownResult::drainUnconfirmed;
   return AppleDownResult::stopped;
 }
 

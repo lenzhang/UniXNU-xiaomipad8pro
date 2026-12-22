@@ -25,7 +25,7 @@ SYSCTL_DECL(_machdep);
 namespace {
 UsbcRelay gRelay;                 // zero: no client (usbc_relay_attach sets what a client needs)
 PianoUsbcObservation gObservation;
-void (*gHostWake)(void);          // boot-lifetime consumer, under gLock
+void (*gHostWake)(void);          // boot-lifetime consumer, may register before the relay starts
 PianoUsbcSourceRequest gSource;
 UsbcDpObservation gDpObservation;
 pianousbc::Arbiter gArbiter;      // the connector plan (PianoUsbcArbiter.h), under gLock
@@ -125,9 +125,8 @@ extern "C" void piano_usbc_observation(PianoUsbcObservation *out)
 
 extern "C" int piano_usbc_watch_host(void (*wake)(void))
 {
-  Held h;
-  if (!h.l || !wake) return 0;
-  gHostWake = wake;
+  if (!wake) return 0;
+  __atomic_store_n(&gHostWake, wake, __ATOMIC_RELEASE);
   return 1;
 }
 
@@ -146,7 +145,7 @@ extern "C" void piano_usbc_relay_observe(const PianoUsbcObservation *snapshot)
   {
     Held h;
     if (!h.l || !snapshot) return;
-    if (piano_usbc_host_observation_changed(&gObservation, snapshot)) wake = gHostWake;
+    if (piano_usbc_host_observation_changed(&gObservation, snapshot)) wake = __atomic_load_n(&gHostWake, __ATOMIC_ACQUIRE);
     gObservation = *snapshot;
     usbc_source_observe(&gSource, &gObservation);
     gArbiter.ucsi(*snapshot, now);
@@ -266,7 +265,7 @@ int switchSysctl(struct sysctl_oid *oidp, void *, int arg2, struct sysctl_req *r
     if (!h.l) return ENOMEM;
     if (gPolicy.write(sw, v, now)) return EINVAL;
     gArbiter.refresh(piano_usbc_combo_lease.word(), gPolicy.snapshot(now));
-    wake = gHostWake;
+    wake = __atomic_load_n(&gHostWake, __ATOMIC_ACQUIRE);
   }
   if (wake) wake();
   return 0;
@@ -287,7 +286,7 @@ int controlSysctl(struct sysctl_oid *oidp, void *, int arg2, struct sysctl_req *
     if (arg2) gPolicy.reset(now);
     else gPolicy.renew(now);
     gArbiter.refresh(piano_usbc_combo_lease.word(), gPolicy.snapshot(now));
-    wake = gHostWake;
+    wake = __atomic_load_n(&gHostWake, __ATOMIC_ACQUIRE);
   }
   if (wake) wake();
   return 0;

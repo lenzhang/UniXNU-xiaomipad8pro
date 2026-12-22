@@ -158,7 +158,7 @@ static void publish(char byte)
 }
 static void waitForLog(uint32_t seen)
 {
-  assert(waitFor(&piano_usb_wake_generation, seen, usbPeriodMs(UsbTier::open, true)));
+  assert(waitFor(&piano_usb_wake_generation, seen, usbPeriodMs(UsbTier::open)));
 }
 static void drainAfterSettle()
 {
@@ -237,7 +237,7 @@ static void streamingTailWait()
   const auto streaming = logPump();
   assert(streaming.moved && streaming.settling && !streaming.needsSettleWait());
   const uint32_t next = generation(&piano_usb_wake_generation);
-  assert(!waitFor(&piano_usb_wake_generation, next, usbPeriodMs(UsbTier::busy, true)));
+  assert(!waitFor(&piano_usb_wake_generation, next, usbPeriodMs(UsbTier::busy)));
   assert(logPump().moved && sent == "ab");
 }
 

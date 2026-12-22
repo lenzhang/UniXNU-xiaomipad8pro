@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // The USB Type-C Connector System Software Interface (UCSI) as piano's DSP serves it on PianoPower's PMIC_RTR_ADSP_APPS channel (owner
 // 0x800b, package/include/PianoUsbcContract.h), and the DSP's USB-C port notifications (owner 0x800c): the framing, the mailbox, the
-// commands and the data structures the client (UcsiClient.h) needs for roles, power direction and orientation. Portable, no I/O.
+// commands and the data structures for roles, power direction and orientation. Portable, no I/O.
 // Specification: the UCSI specification (Intel, revisions 1.2 and 2.0: the mailbox layout, CCI, CONTROL, the command codes and the
 // GET_CAPABILITY / GET_CONNECTOR_CAPABILITY / GET_CONNECTOR_STATUS / GET_ERROR_STATUS data structures), and as described behaviour
 // Linux drivers/usb/typec/ucsi/{ucsi.h,ucsi.c,ucsi_glink.c} and drivers/soc/qcom/pmic_glink_altmode.c (GPL-2.0, read, nothing copied);

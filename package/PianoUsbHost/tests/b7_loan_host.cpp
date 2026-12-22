@@ -52,13 +52,13 @@ struct ActiveEndpoints {
     return true;
   }
 
-  AppleDownResult down(bool v2)
+  AppleDownResult down()
   {
     const auto drain = [&] {
       if (drainFailed) irq.enter();
       return irq.teardownDrain([] {}, [&] { return now; }, [&] { ++now; }, 10);
     };
-    const auto result = appleDownOrder(v2, drain, [&](unsigned budget) { return terminate(budget); });
+    const auto result = appleDownOrder(drain, [&](unsigned budget) { return terminate(budget); });
     if (result == AppleDownResult::stopped) {
       assert(terminated && !pending && irq.quiescing() && !irq.inFlight);
       ++resets;
@@ -73,35 +73,27 @@ static void testActiveEndpoints()
 {
   ActiveEndpoints emptyPort;
   emptyPort.commands = 0;
-  assert(emptyPort.down(false) == AppleDownResult::stopped);
-  assert(emptyPort.drainBeforeTerminate && !emptyPort.erdp && emptyPort.reclaims == 1);
+  assert(emptyPort.down() == AppleDownResult::stopped);
+  assert(!emptyPort.drainBeforeTerminate && !emptyPort.erdp && emptyPort.reclaims == 1);
 
-  ActiveEndpoints legacy;
-  assert(legacy.down(false) == AppleDownResult::terminationUnconfirmed);
-  assert(legacy.drainBeforeTerminate && legacy.timeout && legacy.now == 5000 && legacy.pending == 1);
-  assert(!legacy.completed && !legacy.erdp && !legacy.resets && !legacy.reclaims);
-  assert(legacy.irq.quiescing() && !legacy.irq.enable([] {}));
-
-  ActiveEndpoints v2;
-  assert(v2.down(true) == AppleDownResult::stopped);
-  assert(!v2.drainBeforeTerminate && !v2.timeout && !v2.pending && v2.now == 2 && v2.completed == 2 && v2.erdp == 32);
-  assert(v2.resets == 1 && v2.reclaims == 1 && !v2.irq.enable([] {}));
+  ActiveEndpoints live;
+  assert(live.down() == AppleDownResult::stopped);
+  assert(!live.drainBeforeTerminate && !live.timeout && !live.pending && live.now == 2 && live.completed == 2 && live.erdp == 32);
+  assert(live.resets == 1 && live.reclaims == 1 && !live.irq.enable([] {}));
 
   ActiveEndpoints wedged;
   wedged.wedged = true;
-  assert(wedged.down(true) == AppleDownResult::terminationUnconfirmed);
+  assert(wedged.down() == AppleDownResult::terminationUnconfirmed);
   assert(wedged.now == 2000 && wedged.timeout && wedged.pending == 1 && !wedged.irq.quiescing());
   assert(!wedged.resets && !wedged.reclaims);
   assert(wedged.irq.enter());  // late Stop Endpoint can still complete while held
   wedged.irq.leave();
 
-  for (bool v2Mode : {false, true}) {
-    ActiveEndpoints undrained;
-    undrained.drainFailed = true;
-    assert(undrained.down(v2Mode) == AppleDownResult::drainUnconfirmed);
-    assert(undrained.terminated == v2Mode && !undrained.timeout && undrained.irq.quiescing());
-    assert(!undrained.resets && !undrained.reclaims);
-  }
+  ActiveEndpoints undrained;
+  undrained.drainFailed = true;
+  assert(undrained.down() == AppleDownResult::drainUnconfirmed);
+  assert(undrained.terminated && !undrained.timeout && undrained.irq.quiescing());
+  assert(!undrained.resets && !undrained.reclaims);
 }
 
 static std::array<uint8_t, 33> panFrame(uint8_t orientation = 0, uint8_t mux = kMuxUsb3)

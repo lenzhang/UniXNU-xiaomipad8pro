@@ -133,13 +133,13 @@ int main()
   const UsbActivity quiet{false, false, false, false, false, 0, 60000, 60000};
   // With no cable, normal housekeeping is once a second.
   CHECK(usbTier(quiet) == UsbTier::idle);
-  CHECK(usbPeriodMs(usbTier(quiet), true) == 1000);
+  CHECK(usbPeriodMs(usbTier(quiet)) == 1000);
   {   // enumeration: events within the last 3 s, not configured yet
     UsbActivity a = quiet;
     a.sinceEventMs = 500;
     CHECK(usbTier(a) == UsbTier::attached);
     a.sinceActivityMs = 150;
-    CHECK(usbTier(a) == UsbTier::busy && usbPeriodMs(UsbTier::busy, true) == 10);
+    CHECK(usbTier(a) == UsbTier::busy && usbPeriodMs(UsbTier::busy) == 10);
     a.sinceActivityMs = 200;
     CHECK(usbTier(a) == UsbTier::attached);
     a.sinceEventMs = 3000;
@@ -148,11 +148,10 @@ int main()
   {   // configured
     UsbActivity a = quiet;
     a.configured = true;
-    CHECK(usbTier(a) == UsbTier::attached && usbPeriodMs(UsbTier::attached, true) == 200);
+    CHECK(usbTier(a) == UsbTier::attached && usbPeriodMs(UsbTier::attached) == 200);
     a.portOpen = true;
     CHECK(usbTier(a) == UsbTier::open);
-    CHECK(usbPeriodMs(UsbTier::open, true) == 250 && usbPeriodMs(UsbTier::open, false) == 20);
-    CHECK(usbPeriodMs(UsbTier::attached, false) == 200);
+    CHECK(usbPeriodMs(UsbTier::open) == 250);
     a.portOpen = false;
     a.netUp = true;
     CHECK(usbTier(a) == UsbTier::open);
