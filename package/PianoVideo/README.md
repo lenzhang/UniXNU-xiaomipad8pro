@@ -23,10 +23,10 @@ Native sessions replace the boot-time diagnostics and initialize the core on dem
   V9 synchronous flags0/2 retain the original reply until frame completion, with an eight-second bound and no receive-thread wait.
   AVC keeps its256MiB/N16 policy; HEVC backs its complete guarded N10 layout rounded to2MiB, capped at768MiB.
   At1080p this uses188MiB for Main10 or148MiB for Main8, including both scratch generations and invalid guards.
-  The eight software access-unit staging buffers cost 8x1MiB per session today; `piano-video-au-4m=1` makes it 8x4MiB (32MiB per session).
+  The eight software access-unit staging buffers hold 4 MiB each (32 MiB per session).
   In-place format changes, protected content, other profiles/chroma, concurrent sessions and non-IDR starts remain unsupported.
 
-Register operations use bounded waits, and failed native startup quarantines DMA and power. See `docs/drivers/video.md`.
+Register operations use bounded waits, and failed native startup quarantines DMA and power. A core that fails later is stopped, and started again by the next open, only when the stop is proven. See `docs/drivers/video.md`.
 
 | File | What |
 |---|---|
@@ -42,9 +42,12 @@ Register operations use bounded waits, and failed native startup quarantines DMA
 | `VideoFixture.h` | own generated SPS/PPS/IDR; reproduction, SPS inspection and software golden verification in `tests/fixture_host.py` |
 | `tests/session_host.cpp` | asynchronous scripted peer, counts 1/4/7/64, reordered replies, checksum and failure injection (host evidence only) |
 | `VideoBringup.h` | native power, PAS, SMMU, HFI startup and cleanup |
+| `VideoLifecycle.h` | portable: the core's states (safely off, active, draining, quarantined) and generation; fencing every session at a stop |
 | `VideoHw.h` | the facts, each with its source |
 | `FatVolume.c/h`, `QcomMdt.c/h`, `Sm8750Scm.c/h` | copies of PianoPower's (the build checks them byte for byte; Sm8750Scm is MIT); FatVolume serves the shared loader's ESP source |
-| `tests/bringup_host.cpp` | native startup, power sequencing, PAS, SMMU, cleanup and quarantine against a SoC model |
+| `tests/bringup_host.cpp` | native startup, power sequencing, PAS, SMMU, cleanup and quarantine against a SoC model; the controlled stop, each way it can stay unproven, and the restart |
+| `tests/lifecycle_host.cpp` | the state machine over all short sequences; the interrupt gate with real threads |
+| `tests/core_restart_host.py/.cpp` | the kext's own close, release and stop functions over that model: siblings, sleeping workers, two closes at once, wired client pages, late closes after a restart, a stop that is not proven |
 | `vt/` | VideoToolbox paravirtual frontend and wire format from third-party UniXNU-droidvm commit 706338e; bounded native avc1 endpoint, descriptor/WC layout contract, IOSurfaceRoot lookup/copy and asynchronous guest completion |
 | `tests/vt_host.cpp` | protocol6 wire atom round-trip; V5a parsing/layout/cancel contracts in `tests/vt_contract_host.cpp` |
 | `tests/vt_surface_host.cpp` | production lookup-lease policy against the decoded reference-pair contract; repeated IDs, bounded ownership and failed disposal |
@@ -56,6 +59,7 @@ check, the host protocol/lifetime/layout tests, the pin, the objects with the lo
 image's addon and `build-esp.py` onto the ESP; the first native session loads it. Sources and
 licences: `UPSTREAM`, `LICENSE` (BSD-2-Clause-Patent; the MIT notice for Sm8750Scm).
 
+`tests/vt_serializer_host.mm` checks the CoreMedia descriptors on the host.
 Native HEVC admission is limited to1080p/Level4 while the4K cold-reopen stall is investigated. Wider streams are declined
 before a hardware reservation; the full parser and768MiB/N10 layout remain for analysis. Native failure quarantine stays active.
 
