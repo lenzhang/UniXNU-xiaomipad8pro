@@ -1154,7 +1154,8 @@ void nubSyncLine()
 
 void nubSamplePorts(NubIrq &q, bool portEvent)
 {
-  const unsigned faultCount = __atomic_load_n(&q.faultPortCount, __ATOMIC_ACQUIRE);
+  const unsigned faultCount = __atomic_load_n(&q.overcurrent, __ATOMIC_ACQUIRE) ? 0 :
+                              __atomic_load_n(&q.faultPortCount, __ATOMIC_ACQUIRE);
   const unsigned count = portEvent ? q.portCount : faultCount;
   bool changed = false;
   uint32_t overcurrent = 0;
@@ -1168,8 +1169,8 @@ void nubSamplePorts(NubIrq &q, bool portEvent)
     }
   }
   if (overcurrent) {
-    const uint32_t before = __atomic_fetch_or(&q.overcurrent, overcurrent, __ATOMIC_ACQ_REL);
-    changed |= (overcurrent & ~before) != 0;
+    __atomic_store_n(&q.overcurrent, overcurrent, __ATOMIC_RELEASE);
+    changed = true;
   }
   if (changed) {
     __atomic_add_fetch(&q.portChanges, 1u, __ATOMIC_RELEASE);
