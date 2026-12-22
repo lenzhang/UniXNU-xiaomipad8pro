@@ -98,12 +98,14 @@ static void dispatchChangedLocked()
     g.dispatch.changed([](auto *request) {IOLockWakeup(g.dispatch_lock,request,true);});
 }
 
+class NativeAdrenoPinTable;
+
 struct CoreBox {
     struct {
         unsigned submitting=0,begins=0,ends=0,attempts=0;
         void submitBegin() {++begins;++submitting;}
         void submitEnd() {assert(submitting);--submitting;++ends;}
-        IOReturn dispatch(uint32_t,const void *,size_t,void *,size_t,const NativeAdrenoRingClock *)
+        IOReturn dispatch(uint32_t,const void *,size_t,void *,size_t,const NativeAdrenoRingClock *,NativeAdrenoPinTable *)
         {++attempts;return NativeAdrenoSubmitRetry;}
         uint32_t retryFence() const {return 1;}
         NativeAdrenoSubmitRefusal lastSubmitRefusal() const {return {};}
@@ -134,7 +136,8 @@ struct AGXDeviceUserClient {
     void handoffClosed() {}
     void terminate() {}
     IOReturn clientClose();
-    IOReturn submit(uint32_t,const void *,size_t,void *,size_t,NativeAdrenoSubmitRefusal * = nullptr);
+    IOReturn submit(uint32_t,const void *,size_t,void *,size_t,NativeAdrenoSubmitRefusal * = nullptr,
+        NativeAdrenoPinTable * = nullptr);
 };
 static AGXDeviceUserClient *gMailboxOwner;
 static bool gMailboxMapped;

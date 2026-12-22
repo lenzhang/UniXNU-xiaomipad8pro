@@ -156,14 +156,16 @@ int main()
 """
 
 
-def publish_test(root, out, name, text):
+def publish_test(root, out, name, text, plain):
     """Compile the publish code under test over the runner's host doubles."""
     source, binary = out / f'{name}.cpp', out / name
     source.write_text(text)
-    command = ['xcrun', 'clang++', '-std=c++20', '-O1', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', '-DADRENO830_MACOS',
+    command = ['xcrun', 'clang++', '-std=c++20', '-O1', '-Wall', '-Wextra', '-Werror', '-DADRENO830_MACOS',
                '-DADRENO830_HOST_TEST', '-I', str(out / 'macos/host-include'), '-I', str(root / 'tests'), '-I', str(root),
                '-I', str(PACKAGE / 'kits/ArmSmmu4K'), '-I', str(PACKAGE / 'kits/AdrenoPM4'),
                '-I', str(PACKAGE / 'board'), str(source), '-o', str(binary)]
+    if not plain:
+        command.insert(2, '-fsanitize=address,undefined')
     built = subprocess.run(command, capture_output=True, text=True)
     if built.returncode:
         return False, built.stderr[-2000:]
@@ -174,15 +176,16 @@ def publish_test(root, out, name, text):
     return ran.returncode == 0, (ran.stdout + ran.stderr).strip()
 
 
-def submit_close_test(root, out):
+def submit_close_test(root, out, plain):
     source = (root / 'NativeAdrenoPublish.cpp').read_text()
     methods = []
     for name in ('clientClose', 'submit'):
-        start = source.index(f'IOReturn AGXDeviceUserClient::{name}(')
+        signature = source.index(f'AGXDeviceUserClient::{name}(')
+        start = source.rfind('\n', 0, signature) + 1
         end = source.index('\n}\n', start) + 3
         methods.append(source[start:end])
     (out / 'submit_close_methods.inc').write_text('\n'.join(methods))
-    return publish_test(root, out, 'submit_close', (root / 'tests/submit_close_fixture.cpp.in').read_text())
+    return publish_test(root, out, 'submit_close', (root / 'tests/submit_close_fixture.cpp.in').read_text(), plain)
 
 
 def board_tests(out):
@@ -290,13 +293,13 @@ def main():
               f'{len(real)} failed{": " + ", ".join(real) if real else ""}')
         bad += len(real)
         if macos and not args.names:
-            ok, text = publish_test(root, args.out, 'macos_lists', MACOS_LISTS)
+            ok, text = publish_test(root, args.out, 'macos_lists', MACOS_LISTS, args.plain)
             print(f'macos_lists: {text}')
             bad += 0 if ok else 1
-            ok, text = publish_test(root, args.out, 'macos_events', MACOS_EVENTS)
+            ok, text = publish_test(root, args.out, 'macos_events', MACOS_EVENTS, args.plain)
             print(f'macos_events: {text}')
             bad += 0 if ok else 1
-            ok, text = submit_close_test(root, args.out)
+            ok, text = submit_close_test(root, args.out, args.plain)
             print(f'submit_close: {text}')
             bad += 0 if ok else 1
     if not args.names and not board_tests(args.out):
