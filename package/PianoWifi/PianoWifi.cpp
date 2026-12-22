@@ -6880,31 +6880,12 @@ extern "C" int piano_wifi_net_send_packet(void *packet, uint64_t ticket, int def
   return netSendPacket(static_cast<mbuf_t>(packet), ticket, ticket && deferKick);
 }
 
-extern "C" int piano_wifi_net_send_reserved(const uint8_t *frame, uint32_t length, uint64_t ticket)
-{
-  if (!frame || length < 14 || length > PIANO_WIFI_NET_FRAME_MAX) {
-    if (ticket) piano_wifi_net_tx_cancel(ticket);
-    __atomic_add_fetch(&gNetSendSize, 1u, __ATOMIC_RELAXED);
-    return EMSGSIZE;
-  }
-  mbuf_t packet = netPacketFromBytes(frame, length);
-  if (!packet) return ENOBUFS;
-  const int status = netSendPacket(packet, ticket, false);
-  if (status) mbuf_freem(packet);
-  return status;
-}
-
-extern "C" int piano_wifi_net_send(const uint8_t *frame, uint32_t length)
-{
-  return piano_wifi_net_send_reserved(frame, length, 0);
-}
-
 extern "C" uint32_t piano_wifi_net_tx_room(void)
 {
   IOLock *net = __atomic_load_n(&gNetLock, __ATOMIC_ACQUIRE);
   if (!net) return 0;
   IOLockLock(net);
-  // The gate piano_wifi_net_send answers ENETDOWN through, plus the client: outside them no frame goes out, so the room is 0
+  // The gate piano_wifi_net_send_packet answers ENETDOWN through, plus the client: outside them no frame goes out, so the room is 0
   // (en0's pull model must never dequeue a frame that would be refused). gNetAttached's writers hold this lock too.
   const bool open = gNetAttached && netDataOpen();
   uint32_t room = 0;
@@ -6935,12 +6916,6 @@ extern "C" uint64_t piano_wifi_net_tx_reserve_batch(uint32_t *count)
   }
   IOLockUnlock(net);
   return ticket;
-}
-
-extern "C" uint64_t piano_wifi_net_tx_reserve(void)
-{
-  uint32_t count = 1;
-  return piano_wifi_net_tx_reserve_batch(&count);
 }
 
 extern "C" void piano_wifi_net_tx_cancel(uint64_t ticket)

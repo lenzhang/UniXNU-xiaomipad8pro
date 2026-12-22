@@ -4,7 +4,7 @@
  * <stdint.h>, so that user space includes the same file the kexts do.
  *
  *   1. In the kernel, PianoWifi <-> PianoWifiEthernet (en0): 802.3 frames both ways and the link's state. PianoWifiEthernet
- *      links against PianoWifi (a library dependency) and calls the three functions below.
+ *      links against PianoWifi (a library dependency).
  *   2. Kernel <-> user space, the 802.1X port: a kernel control socket (PF_SYSTEM / SYSPROTO_CONTROL, root only, one client at
  *      a time) over which the four-way handshake runs in user space. EAPOL frames come up on it (never on en0), EAPOL frames go
  *      down on it, and the keys the handshake derives are installed and the port opened (authorized) through it.
@@ -31,8 +31,8 @@ extern "C" {
  *
  * Received frames: every frame of the associated access point except EAPOL (type 0x888e, which goes to the 802.1X port) is
  * given to `input`, on PianoWifi's own thread, only while the link is up. The frame lives only during the call (copy it).
- * Sent frames: piano_wifi_net_send copies the frame into PianoWifi's queue and returns at once; the queue is drained by
- * PianoWifi's thread. Only while the link is up (after the authorization): ENETDOWN otherwise.
+ * Sent frames: piano_wifi_net_send_packet queues the mbuf for PianoWifi's thread. Only while the link is up (after
+ * authorization): ENETDOWN otherwise.
  * The link: `link(ctx, 1, mac)` when the port is authorized (open networks: right after the association; WPA2: when the
  * 802.1X client sends PIANO_WIFI_8021X_AUTHORIZE), `link(ctx, 0, mac)` when the association ends.
  * The completions: `sent(ctx, 1)` on PianoWifi's thread at most once per transmit turn that freed at least one slot of the
@@ -69,19 +69,13 @@ int piano_wifi_net_attach_packets(const struct piano_wifi_net_client *client,
                                  const struct piano_wifi_net_rx_batch *rx, piano_wifi_net_packet_input input);
 /* Returns when no callback of the client runs and none will start. Never call it from inside a callback. */
 void piano_wifi_net_detach(void *ctx);
-/* 0 queued, ENETDOWN (no link), ENOBUFS (the queue is full: the frame is dropped), EMSGSIZE (shorter than 14 bytes or longer
- * than PIANO_WIFI_NET_FRAME_MAX). Any thread, never blocks for long (a short lock). */
-int piano_wifi_net_send(const uint8_t *frame, uint32_t length);
 /* How many slots of the TX ring are free this instant: 0 when the ring is full, the link is down, or no client is attached
- * (the states in which piano_wifi_net_send would refuse). en0's legacy pull loop checks this before each dequeue. */
+ * (the states in which piano_wifi_net_send_packet would refuse). en0's legacy pull loop checks this before each dequeue. */
 uint32_t piano_wifi_net_tx_room(void);
-/* Reserve before one dequeue. Zero stops the pull. A nonzero ticket must be used for the send or cancelled. */
-uint64_t piano_wifi_net_tx_reserve(void);
 /* Reserve up to *count slots. Returns zero and sets *count to zero when stopped. Each send spends one credit and
  * cancel returns any unused credits. */
 uint64_t piano_wifi_net_tx_reserve_batch(uint32_t *count);
 void piano_wifi_net_tx_cancel(uint64_t ticket);
-int piano_wifi_net_send_reserved(const uint8_t *frame, uint32_t length, uint64_t ticket);
 /* packet is a pkthdr mbuf. Success transfers the chain, and failure leaves it
  * with the caller. Deferred sends are kicked together by tx_cancel. */
 int piano_wifi_net_send_packet(void *packet, uint64_t ticket, int defer_kick);
