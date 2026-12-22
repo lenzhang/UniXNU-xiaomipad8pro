@@ -25,6 +25,7 @@ int create_linked_pipeline(piano_render_engine* engine, const piano_render_pipel
 
 void set_indirect_resources(piano_render_encoder* encoder, unsigned stage,
                            std::shared_ptr<const IndirectResources> arguments);
+int draw(piano_render_encoder* encoder, const piano_render_draw_desc* desc, const BufferView* snapshot);
 
 RenderBuffer unwrap(const piano_render_buffer* buffer);
 piano_render_buffer* wrap(RenderBuffer buffer);
