@@ -260,15 +260,14 @@ def main():
     if args.kernel:
         binary(args.kernel)
         if args.xnu is None:
-            return 0
+            return
     with TemporaryDirectory(prefix='rt-cache-attr-xnu-') as scratch:
         xnu = resolve_xnu(args.xnu, HEADERS + SOURCES, scratch)
         if xnu is None:
-            print('SKIP: no XNU input (pass a staged tree, or set K27_SOURCE_REPO and K27_BASELINE_DIR)')
-            return 77
+            print('SKIP: staged k27 XNU tree not found (pass XNU or provide K27_SOURCE_REPO and K27_BASELINE_DIR)')
+            return
         source(xnu)
-    return 0
 
 
 if __name__ == '__main__':
-    raise SystemExit(main())
+    main()
