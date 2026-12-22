@@ -246,8 +246,10 @@ def stage(out, adreno_firmware):
     return src / 'adreno830'
 
 
-def run(root, out, firmware, names, macos):
+def run(root, out, firmware, names, macos, plain):
     command = [sys.executable, str(root / 'tests/run-host-tests.py'), '--unixnu', str(root.parent / 'UniXNU'), '--out', str(out)]
+    if plain:
+        command.append('--plain')
     if firmware:
         command += ['--firmware', str(REPO / 'out/native-kexts/PianoA830/firmware'),
                     '--pins', str(PACKAGE / 'board/piano-gpu-firmware.json')]
@@ -271,6 +273,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, default=REPO / 'out/native-kexts/PianoA830/host-tests')
     parser.add_argument('--no-firmware', action='store_true')
+    parser.add_argument('--plain', action='store_true', help='build without ASan or UBSan')
     parser.add_argument('--adreno-firmware', type=Path, default=os.environ.get('ADRENO_FIRMWARE_KIT'))
     parser.add_argument('names', nargs='*')
     args = parser.parse_args()
@@ -280,7 +283,7 @@ def main():
     root = stage(args.out, kit)
     bad = 0
     for label, macos in (('upstream', False), ('ADRENO830_MACOS', True)):
-        passed, failed = run(root, args.out / ('macos' if macos else 'upstream'), not args.no_firmware, args.names, macos)
+        passed, failed = run(root, args.out / ('macos' if macos else 'upstream'), not args.no_firmware, args.names, macos, args.plain)
         known = [f for f in failed if f in KNOWN]
         real = [f for f in failed if f not in KNOWN]
         print(f'host tests ({label}): {len(passed)} passed, {len(known)} known ({"; ".join(f"{k}: {KNOWN[k]}" for k in known) or "none"}), '

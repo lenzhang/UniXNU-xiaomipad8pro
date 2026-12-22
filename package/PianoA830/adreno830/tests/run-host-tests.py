@@ -147,6 +147,7 @@ def run(command, **kw):
 class Runner:
     def __init__(self, args):
         self.out = args.out
+        self.flags = [flag for flag in FLAGS if not args.plain or not flag.startswith('-fsanitize=')]
         self.out.mkdir(parents=True, exist_ok=True)
         self.kits = args.unixnu / 'kits'
         self.failures, self.passed, self.skipped, self.expected_failures = [], 0, [], []
@@ -195,7 +196,7 @@ class Runner:
 
     def build(self, name, test, sources, kinds):
         binary = self.out / name
-        flags = FLAGS
+        flags = self.flags
         c_sources = [s for s in sources if s.suffix == '.c']
         cpp_sources = [s for s in sources if s.suffix == '.cpp']
         objects = self.host_objects(kinds, flags)
@@ -278,6 +279,7 @@ def main():
     parser.add_argument('--pins', type=Path, help='firmware pins (default: <firmware>/../../../scripts/data/sm8750-gpu-inputs.json)')
     parser.add_argument('--tree', type=Path, help='UniXNU build tree for the kernel-object check (default: found under --unixnu)')
     parser.add_argument('--macos', action='store_true', help='exercise the native macOS conditional paths')
+    parser.add_argument('--plain', action='store_true', help='build without ASan or UBSan')
     parser.add_argument('--out', type=Path, default=ROOT / 'build/host-tests')
     parser.add_argument('--skip', action='append', default=[], metavar='NAME', help='skip an individual test (repeatable)')
     parser.add_argument('names', nargs='*', help='run only these tests (e.g. test_status)')
@@ -318,6 +320,8 @@ def main():
             if name == 'test_userclient':
                 runner.check(name, binary, None, ['--abi-extensions'], label='test_userclient (ABI extensions)')
                 runner.check(name, binary, None, ['--surface-fence'], label='test_userclient (surface fence)')
+            if name == 'test_p1vm':
+                runner.check(name, binary, None, ['--pin-table'], label='test_p1vm (pin table)')
             continue
         runner.check(name, binary, 'PASS: 4 FIPS vectors; no firmware path supplied', label='test_sha256 (vectors)')
         if not args.firmware:

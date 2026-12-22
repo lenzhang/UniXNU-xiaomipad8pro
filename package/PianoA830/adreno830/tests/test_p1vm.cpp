@@ -10,6 +10,13 @@
  * one page per span, as paged mode backs them) plus the Metal image check's 96 + 187 MiB: refusals, table pages, chunks, records, the
  * TLB plans of unmapping it all, the trim. `test_p1vm --replay` runs the peak at full size (about 4.3 GiB of host memory); the suite
  * runs it at 1/16 of the bytes with every object kept. No hardware is touched. */
+// The IOKit doubles use task_t for their opaque fixture objects. Here the Mach
+// SDK is also needed to read a real host userspace range, including an unmapped tail.
+#define task_t host_mach_task_t
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#undef task_t
+#undef VM_LEDGER_FLAG_FROM_KERNEL
 #include "XnuMemoryFixture.h"
 #include "A830SmmuModel.h"
 #include "NativeAdrenoVm.h"
@@ -23,9 +30,12 @@
 #endif
 #include <algorithm>
 #include <chrono>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 extern "C" {extern uint64_t (*native_adreno_vm_now_us)(void);}
 #include <vector>
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
@@ -762,7 +772,8 @@ struct Pipeline {
     uint32_t done=0;   /* the CP's completed fence */
     unsigned pending=0;   /* jobs submitted and not completed: those executing */
     struct Job {uint32_t fence,end;};
-    explicit Pipeline(uint64_t base,uint64_t window,size_t objects=NativeAdrenoClientMinObjects) {
+    explicit Pipeline(uint64_t base,uint64_t window,size_t objects=NativeAdrenoClientMinObjects,
+                      size_t peerObjects=NativeAdrenoClientMinObjects,uint64_t peerBytes=page) {
         auto aperture=config(UINT64_C(512)<<30);
         aperture.input_bits=39;
         CHECK(!up(p,aperture));
@@ -776,8 +787,8 @@ struct Pipeline {
         p.vm.setFenceSource(&fences[1]);
         CHECK(!submit.attach(&p.vm,&ring));
         CHECK(!client.open(NativeAdrenoAbiVersion,&p.vm,&submit,&ring,39,36,objects));
-        CHECK(!peer.open(NativeAdrenoAbiVersion,&p.vm,&submit,&ring,39,36,NativeAdrenoClientMinObjects));
-        CHECK(!client.setScope(0,base,window) && !peer.setScope(0,base+span-page,page));
+        CHECK(!peer.open(NativeAdrenoAbiVersion,&p.vm,&submit,&ring,39,36,peerObjects));
+        CHECK(!client.setScope(0,base,window) && !peer.setScope(0,base+std::max(span-page,window),peerBytes));
     }
     uint64_t make(NativeAdrenoUserClient &who,uint64_t iova) {
         NativeAdrenoAbiBoAlloc request{page,12,0};
@@ -807,6 +818,202 @@ struct Pipeline {
         return status;
     }
 };
+
+static unsigned pinCopies;
+static bool copyPins(uint64_t address,void *target,size_t bytes)
+{
+    ++pinCopies;
+    mach_vm_size_t copied=0;
+    return mach_vm_read_overwrite(mach_task_self(),address,bytes,reinterpret_cast<mach_vm_address_t>(target),&copied)==KERN_SUCCESS &&
+        copied==bytes;
+}
+
+static int pinTable()
+{
+    constexpr uint64_t base=UINT64_C(0x7d00000000), window=64*1024*1024, page=Pipeline::page;
+    Pipeline q(base,window,NativeAdrenoClientMaxObjects,1024,1024*page);
+    auto &client=q.client;
+    client.enableAbiExtensions(true);
+    q.peer.enableAbiExtensions(true);
+    struct RingTiming {
+        std::chrono::steady_clock::time_point acquired;
+        uint64_t max_ns=0;
+    } ringTiming;
+    const NativeAdrenoSubmitLocks locks{&ringTiming,
+        [](void *cookie,NativeAdrenoSubmitLock which) {
+            if(which==NativeAdrenoSubmitLockRing)
+                static_cast<RingTiming *>(cookie)->acquired=std::chrono::steady_clock::now();
+        },
+        [](void *cookie,NativeAdrenoSubmitLock which) {
+            if(which!=NativeAdrenoSubmitLockRing)return;
+            auto &timing=*static_cast<RingTiming *>(cookie);
+            const auto held=std::chrono::steady_clock::now()-timing.acquired;
+            timing.max_ns=std::max(timing.max_ns,uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(held).count()));
+        }};
+    CHECK(!q.submit.attachLocks(&locks));
+    NativeAdrenoAbiParams params{};
+    OK(!client.query(&params) && params.abi_version==3 && (params.flags&NativeAdrenoParamsSubmitPins) &&
+       (params.flags>>NativeAdrenoParamsPinLimitShift)==NativeAdrenoAbiMaxPins);
+    const uint64_t ib=q.make(client,base);
+    std::vector<uint64_t> pins;
+    for(size_t i=1;i<NativeAdrenoClientMaxObjects;++i)pins.push_back(q.make(client,base+i*page));
+    pins.push_back(ib);   /* at the ceiling, the executable BO is also explicitly listed */
+    auto makeWire=[](uint64_t command,uint64_t iova,const uint64_t *handles,size_t count) {
+        NativeAdrenoAbiSubmitPins wire{};
+        wire.commands.base.buffer_count=1;
+        wire.commands.base.buffers[0]={command,iova,16};
+        wire.commands.base.reserved=uint32_t(count);
+        wire.pin_handles=reinterpret_cast<uint64_t>(handles);
+        return wire;
+    };
+    auto send=[&](NativeAdrenoUserClient &who,const NativeAdrenoAbiSubmitPins &wire,NativeAdrenoPinTable &table,
+                  NativeAdrenoAbiSubmitReply &reply) {
+        return who.dispatch(NativeAdrenoMethodSubmitPins,&wire,sizeof wire,&reply,sizeof reply,&q.clock,&table);
+    };
+    auto submitPins=[&](NativeAdrenoUserClient &who,const NativeAdrenoAbiSubmitPins &wire) {
+        NativeAdrenoPinTable table;
+        NativeAdrenoAbiSubmitReply reply{};
+        CHECK(!table.prepare(&wire,sizeof wire,copyPins) && !send(who,wire,table,reply) && reply.fence);
+        ++q.pending;
+        return Pipeline::Job{uint32_t(reply.fence),q.ring.writeIndex()};
+    };
+    const auto finish=[&](const Pipeline::Job &job) {
+        q.complete(job);
+        CHECK(!q.submit.retireCompleted());
+        q.submit.freeRetiredHandles();
+    };
+    const auto legacy=q.job(client,ib,base);
+    finish(legacy);
+    const auto countZero=makeWire(ib,base,reinterpret_cast<const uint64_t *>(1),0);
+    const auto beforeZero=pinCopies;
+    finish(submitPins(client,countZero));
+    OK(pinCopies==beforeZero);
+
+    const auto refused=[&](uint64_t address,uint32_t count,IOReturn status) {
+        auto wire=makeWire(ib,base,reinterpret_cast<const uint64_t *>(address),count);
+        NativeAdrenoPinTable table;
+        const auto wptr=q.ring.writeIndex();
+        OK(table.prepare(&wire,sizeof wire,copyPins)==status && q.ring.writeIndex()==wptr);
+    };
+    const auto beforeCount=pinCopies;
+    refused(1,UINT32_MAX,kIOReturnBadArgument);
+    refused(1,NativeAdrenoAbiMaxPins+1,kIOReturnBadArgument);
+    OK(pinCopies==beforeCount);
+    refused(1,1,kIOReturnBadArgument);
+    refused(UINT64_MAX,1,kIOReturnBadArgument);
+    const size_t hostPage=size_t(getpagesize());
+    auto *region=static_cast<uint8_t *>(mmap(nullptr,hostPage*2,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0));
+    CHECK(region!=MAP_FAILED && !munmap(region+hostPage,hostPage));
+    const auto tail=reinterpret_cast<uint64_t>(region+hostPage-sizeof(uint64_t));
+    *reinterpret_cast<uint64_t *>(tail)=pins[0];
+    refused(tail,2,kIOReturnBadArgument);
+    CHECK(!munmap(region,hostPage));
+    for(unsigned fail:{1u,2u}) {
+        io_data_fail_on_alloc=fail;
+        refused(reinterpret_cast<uint64_t>(pins.data()),450,kIOReturnNoMemory);
+    }
+    {
+        uint64_t invalid=UINT64_MAX;
+        const auto wire=makeWire(ib,base,&invalid,1);
+        NativeAdrenoPinTable table;
+        NativeAdrenoAbiSubmitReply reply{UINT64_MAX};
+        const auto wptr=q.ring.writeIndex();
+        OK(!table.prepare(&wire,sizeof wire,copyPins) && send(client,wire,table,reply)==kIOReturnBadArgument &&
+           reply.fence==UINT64_MAX && q.ring.writeIndex()==wptr);
+        /* During a free/remap race the snapshot can retain an old identity.
+         * A freed handle stays invalid when its former backing is gone. */
+        const uint64_t dead=pins[pins.size()-2];
+        CHECK(!q.free(client,dead));
+        const auto stale=makeWire(ib,base,&dead,1);
+        NativeAdrenoPinTable staleTable;
+        OK(!staleTable.prepare(&stale,sizeof stale,copyPins) && send(client,stale,staleTable,reply)==kIOReturnBadArgument);
+        pins[pins.size()-2]=q.make(client,base+(pins.size()-1)*page);
+    }
+    /* Each live mapping already holds one device reference before any jobs. */
+    const auto refs=[&](uint64_t handle) {return client.memoryOf(handle)->deviceReferences()-1;};
+    {
+        uint64_t source=pins[0];
+        const auto wire=makeWire(ib,base,&source,1);
+        NativeAdrenoPinTable table;
+        NativeAdrenoAbiSubmitReply reply{};
+        const unsigned copies=pinCopies;
+        OK(!table.prepare(&wire,sizeof wire,copyPins));
+        CHECK(!q.submit.halt(nullptr));
+        OK(send(client,wire,table,reply)==NativeAdrenoSubmitRetry);
+        std::thread writer([&] {source=UINT64_MAX;});
+        writer.join();
+        q.submit.resume();
+        OK(!send(client,wire,table,reply) && reply.fence && pinCopies==copies+1);
+        std::thread afterSubmit([&] {source=pins[1];});
+        afterSubmit.join();
+        ++q.pending;
+        const Pipeline::Job job{uint32_t(reply.fence),q.ring.writeIndex()};
+        OK(refs(pins[0])==1 && refs(pins[1])==0 && refs(ib)==1 && q.free(client,pins[0])==kIOReturnBusy);
+        finish(job);
+        OK(!refs(pins[0]) && !refs(ib));
+    }
+    {
+        const uint64_t repeated[]={pins[0],pins[0],ib,pins[0]};
+        const auto prior=q.submit.stats();
+        const auto job=submitPins(client,makeWire(ib,base,repeated,4));
+        OK(refs(pins[0])==1 && refs(ib)==1 && q.submit.stats().references_held-prior.references_held==2);
+        finish(job);
+        OK(q.submit.stats().references_retired-prior.references_retired==2);
+    }
+    uint32_t ringWords=0;
+    for(uint32_t count:{10u,450u,500u,5000u,uint32_t(NativeAdrenoAbiMaxPins)}) {
+        const auto wire=makeWire(ib,base,pins.data(),count);
+        std::vector<uint64_t> times,ringTimes;
+        for(unsigned run=0;run<51;++run) {
+            const auto start=std::chrono::steady_clock::now();
+            const auto at=q.ring.writeIndex();
+            ringTiming.max_ns=0;
+            const auto job=submitPins(client,wire);
+            const auto end=std::chrono::steady_clock::now();
+            const uint32_t words=(job.end-at)&(sizeof(q.ringmem)/sizeof(*q.ringmem)-1);
+            if(!ringWords)ringWords=words;
+            OK(words==ringWords && refs(pins[0])==1 && refs(ib)==1);
+            if(run) {
+                times.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(end-start).count());
+                ringTimes.push_back(ringTiming.max_ns);
+            }
+            finish(job);
+        }
+        std::sort(times.begin(),times.end());
+        std::sort(ringTimes.begin(),ringTimes.end());
+        std::printf("pin-table %u entries: ring_words=%u host_submit_median_ns=%llu max_ns=%llu "
+            "ring_lock_median_ns=%llu max_ns=%llu (50 samples)\n",
+            count,ringWords,(unsigned long long)times[times.size()/2],(unsigned long long)times.back(),
+            (unsigned long long)ringTimes[ringTimes.size()/2],(unsigned long long)ringTimes.back());
+    }
+    const auto peerBase=base+window;
+    const auto peerIb=q.make(q.peer,peerBase);
+    std::vector<uint64_t> peerPins;
+    for(size_t i=1;i<=450;++i)peerPins.push_back(q.make(q.peer,peerBase+i*page));
+    std::vector<uint32_t> replayStore(NativeAdrenoSubmitReplayStoreWords);
+    CHECK(!q.submit.attachReplayStore(replayStore.data(),replayStore.size()));
+    const auto prior=q.submit.stats();
+    const auto culprit=submitPins(client,makeWire(ib,base,pins.data(),5000));
+    const auto survivor=submitPins(q.peer,makeWire(peerIb,peerBase,peerPins.data(),peerPins.size()));
+    NativeAdrenoSubmitPlan plan{};
+    CHECK(!q.submit.halt(nullptr) && !q.submit.plan(true,&plan));
+    OK(plan.mode==NativeAdrenoSubmitPlanReplay && plan.replay_jobs==1 && plan.culprit_fence==culprit.fence &&
+       plan.culprit_context==client.context() && plan.first_replay==survivor.fence);
+    uint32_t issued=0,replayed=0;
+    CHECK(!q.ring.recover(&issued,&plan.restart) && !q.submit.replay(&replayed));
+    q.submit.resume();
+    --q.pending;
+    OK(issued==survivor.fence && replayed==1 && q.ring.writeIndex()==plan.replay_words &&
+       refs(pins[0])==0 && q.peer.memoryOf(peerPins[0])->deviceReferences()==2);
+    finish({survivor.fence,q.ring.writeIndex()});
+    OK(!q.submit.outstanding() && q.submit.stats().references_held-prior.references_held==5452 &&
+       q.submit.stats().references_retired-prior.references_retired==5452);
+    CHECK(!q.free(client,pins[0]) && !client.releaseAll(&q.clock,0) && !q.peer.releaseAll(&q.clock,0));
+    CHECK(!q.submit.attachLocks(nullptr));
+    down(q.p);
+    std::printf("PASS: v4 pin table, %u checks including copy boundaries, v3, replay, and exact retirement\n",checks);
+    return 0;
+}
 
 #ifdef ADRENO830_MACOS
 static void wideClientCapacity()
@@ -1174,6 +1381,7 @@ static unsigned replay(bool full)
 
 int main(int argc,char **argv)
 {
+    if(argc==2 && !strcmp(argv[1],"--pin-table"))return pinTable();
     const bool full=argc>1 && !strcmp(argv[1],"--replay");
     if(full) {replay(true);return 0;}
 #ifdef ADRENO830_MACOS
