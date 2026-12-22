@@ -93,6 +93,7 @@ constexpr uint64_t kAf = 1ull << 10, kXn = 1ull << 54, kPxn = 1ull << 53;
 // Stage 1, attribute index 0, read-write at any privilege level, accessed, never executable.
 constexpr uint64_t kLeafRw = kAf | 1ull << 6 | kXn | kPxn;
 constexpr uint64_t pageDesc(uint64_t pa) { return (pa & kOutMask) | kLeafRw | kDescPage; }
+constexpr uint64_t readOnlyPageDesc(uint64_t pa) { return pageDesc(pa) | 1ull << 7; }
 constexpr uint64_t tableDesc(uint64_t pa) { return (pa & kOutMask) | kDescTable; }
 
 // ---- the table (the camera's form, PianoCamera/CameraSmmuWindow.h): one level-1 page (4 entries of 1 GiB for a 32-bit input
@@ -115,19 +116,45 @@ struct Window {
   uint32_t base = 0, bytes = 0;
 };
 
+// A TCL buffer descriptor consumes one linear byte range. Join segments that
+// are adjacent inside a page or switch physical page at an IOVA page boundary.
+struct PacketRun {
+  uint64_t page[2] = {};
+  uint32_t offset = 0, bytes = 0;
+
+  bool append(uint64_t pa, uint32_t length, uint64_t limit)
+  {
+    const uint32_t inPage = uint32_t(pa) & (kPageBytes - 1);
+    if (!bytes) offset = inPage;
+    const uint32_t at = offset + bytes;
+    const uint32_t slot = at / kPageBytes;
+    const uint64_t base = pa - inPage;
+    if (!length || slot >= 2 || inPage != at % kPageBytes || length > kPageBytes - inPage ||
+        !fitsPhysical(base, kPageBytes, limit) || (page[slot] && page[slot] != base))
+      return false;
+    page[slot] = base;
+    bytes += length;
+    return true;
+  }
+
+  bool physicallyContiguous() const { return !page[1] || page[1] == page[0] + kPageBytes; }
+};
+
 // The window's leaves over the arena's pages: pageAt(offset) is the physical page behind each 4 KiB offset of the arena, or zero
 // when it is unusable. False when the table, the window or any page does not fit the rule: the window inside the first gigabyte
 // of the input space, 2 MiB aligned, a whole number of pages, and the table and every page inside the bank's output size.
 template <class PageAt>
 inline bool buildWindow(Window &w, uint64_t *tables, uint64_t tablePa, uint32_t bytes, uint32_t base, uint64_t outputLimit,
-                        PageAt pageAt)
+                        PageAt pageAt, uint32_t extraBytes = 0)
 {
   w = {};
   if (outputLimit > kDescriptorPaLimit || !tables || !pianoram::pageAligned(tablePa) || (base & (kIovaBlockBytes - 1)) ||
-      base >= kWindowEnd || !bytes || bytes > kWindowEnd - base || !pianoram::pageAligned(bytes) ||
-      !fitsPhysical(tablePa, tableBytes(bytes), outputLimit))
+      base >= kWindowEnd || !bytes || bytes > kWindowEnd - base || extraBytes > kWindowEnd - base - bytes ||
+      !pianoram::pageAligned(bytes) || !pianoram::pageAligned(extraBytes) ||
+      !fitsPhysical(tablePa, tableBytes(bytes + extraBytes), outputLimit))
     return false;
-  const uint64_t words = tableBytes(bytes) / sizeof(*tables);
+  const uint32_t total = bytes + extraBytes;
+  const uint64_t words = tableBytes(total) / sizeof(*tables);
   for (uint64_t i = 0; i < words; ++i) tables[i] = 0;
   const uint32_t first = base / kIovaBlockBytes;
   uint64_t *const leaves = tables + 2 * kTableEntries;
@@ -136,10 +163,10 @@ inline bool buildWindow(Window &w, uint64_t *tables, uint64_t tablePa, uint32_t 
     if (!pianoram::pageAligned(pa) || !fitsPhysical(pa, kPageBytes, outputLimit)) return false;
     leaves[off / kPageBytes] = pageDesc(pa);
   }
-  for (uint32_t i = 0; uint64_t(i) * kIovaBlockBytes < bytes; ++i)
+  for (uint32_t i = 0; uint64_t(i) * kIovaBlockBytes < total; ++i)
     tables[kTableEntries + first + i] = tableDesc(tablePa + uint64_t(2 + i) * kPageBytes);
   tables[0] = tableDesc(tablePa + kPageBytes);
-  w = {tables, tablePa, base, bytes};
+  w = {tables, tablePa, base, total};
   return true;
 }
 

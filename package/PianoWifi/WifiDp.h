@@ -73,7 +73,17 @@ struct DpTxBuf {
   uint64_t submittedBus = 0;
   void *owner = nullptr;
   uint32_t generation = 0;
-  bool busy = false, unicast = false;
+  uint16_t nextRetired = kDpTxBuffers;
+  bool busy = false, unicast = false, mapped = false, retiring = false;
+};
+
+struct DpPacketCounters {
+  uint64_t txPackets = 0, txCopies = 0, txBounceBytes = 0, txDirect = 0;
+  uint64_t txDescriptors = 0, txDoorbells = 0, packetSyncFailures = 0;
+  uint64_t rxLoans = 0, rxCopies = 0, rxLowWater = 0;
+
+  static void add(uint64_t &counter, uint64_t n = 1) { __atomic_add_fetch(&counter, n, __ATOMIC_RELAXED); }
+  static uint64_t read(const uint64_t &counter) { return __atomic_load_n(&counter, __ATOMIC_RELAXED); }
 };
 
 // One released receive buffer as the release ring and the buffer itself describe it (boot 10f-c: 1891 releases after the
@@ -167,8 +177,12 @@ struct Dp {
   DpTxBuf tx[kDpTxBuffers];
   DmaCache txCache;
   void (*txFreePacket)(void *) = nullptr;
+  void (*txUnmap)(uint32_t) = nullptr;
+  bool (*txSync)() = nullptr;
   uint16_t txFree[kDpTxBuffers];
+  uint16_t txRetired = kDpTxBuffers;
   uint32_t txFreeHead = 0, txFreeCount = 0, txUnpublished = 0, tclReapedSincePoll = 0;
+  bool txNeedsCacheBarrier = false;
   HttRx *rx = nullptr;             // the refill ring the receive buffers go back into
   bool planned = false, programmed = false, txReady = false;
   uint32_t vdevId = 0, pdevId = 0, bank = 0, tclMetadata = 0, searchIndex = 0, cacheSet = 0, tid = 0;
@@ -178,6 +192,7 @@ struct Dp {
   uint32_t blocksDone = 0;                           // how many of dpProgramBlocks' blocks ran
   DpStats st;
   DpTxOutcomes *txOutcomes = nullptr;
+  DpPacketCounters *packetCounters = nullptr;
   DpRingActivity ringActivity[kDpMsiRingCount];
   uint64_t lastDpIrqs = 0;
   volatile uint64_t emptyInterruptTurns = 0;
@@ -659,9 +674,15 @@ inline uint32_t dpPublishTx(Dp &dp, const ChipIo &io)
 {
   const uint32_t count = dp.txUnpublished;
   if (count) {
-    dpdetail::publishBarrier();
+    if (dp.txNeedsCacheBarrier) dmaCacheBarrier();
+    else dpdetail::publishBarrier();
     dpdetail::write(dp, io, dp.tcl.r2, dp.tcl.ours * dp.tcl.words);
     dp.txUnpublished = 0;
+    dp.txNeedsCacheBarrier = false;
+    if (auto *c = dp.packetCounters) {
+      c->add(c->txDescriptors, count);
+      c->add(c->txDoorbells);
+    }
   }
   return count;
 }
@@ -671,7 +692,8 @@ inline void dpReturnTx(Dp &dp, uint32_t index)
   DpTxBuf &b = dp.tx[index];
   if (b.owner) dp.txFreePacket(b.owner);
   b.owner = nullptr;
-  b.busy = false;
+  b.busy = b.mapped = b.retiring = false;
+  b.nextRetired = kDpTxBuffers;
   ++b.generation;
   dp.txFree[(dp.txFreeHead + dp.txFreeCount) % kDpTxBuffers] = uint16_t(index);
   ++dp.txFreeCount;
@@ -682,7 +704,9 @@ inline void dpReleaseTxAfterFence(Dp &dp)
 {
   for (uint32_t i = 0; i < kDpTxBuffers; ++i)
     if (dp.tx[i].busy) dpReturnTx(dp, i);
+  dp.txRetired = kDpTxBuffers;
   dp.txUnpublished = 0;
+  dp.txNeedsCacheBarrier = false;
 }
 
 inline uint32_t dpTxRoom(Dp &dp)
@@ -717,6 +741,7 @@ inline bool dpStageTxPacket(Dp &dp, uint32_t length, bool eapol, bool unicast, v
   const uint64_t bus = prepare(b, buffer);
   if (!bus) return false;
   b.submittedBus = bus;
+  dp.txNeedsCacheBarrier = dp.txNeedsCacheBarrier || bus != b.bus;
   b.owner = owner;
   b.unicast = unicast;
   b.busy = true;
@@ -736,6 +761,13 @@ inline bool dpStageTxPacket(Dp &dp, uint32_t length, bool eapol, bool unicast, v
   r.ours = (r.ours + 1) % r.entries;
   ++dp.txUnpublished;
   ++dp.st.txFrames;
+  if (auto *c = dp.packetCounters) {
+    c->add(c->txPackets);
+    if (b.submittedBus == b.bus) {
+      c->add(c->txCopies);
+      c->add(c->txBounceBytes, length);
+    } else c->add(c->txDirect);
+  }
   if (dp.txOutcomes) __atomic_add_fetch(&dp.txOutcomes->submitted, 1ull, __ATOMIC_RELAXED);
   dp.st.txBytes += length;
   if (eapol) ++dp.st.txEapol;
@@ -1033,12 +1065,19 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
       }
       const uint32_t index = cookie & (kDpTxBuffers - 1);
       const DpTxBuf &buffer = dp.tx[index];
-      const bool valid = buffer.busy && addrOf(e) == buffer.submittedBus &&
-                         (cookie >> kDpTxIndexBits) == ((buffer.generation << kDpTxIndexBits) & kDpTxCookieMask) >> kDpTxIndexBits;
+      const uint32_t expected = ((buffer.generation << kDpTxIndexBits) | index) & kDpTxCookieMask;
+      const bool valid = buffer.busy && !buffer.retiring && addrOf(e) == buffer.submittedBus && cookie == expected;
       if (dp.txOutcomes) dp.txOutcomes->complete(info0, valid);
       if (valid) {
         if (source == kDpRelSrcTqm && reason == 0 && buffer.unicast) ++dp.st.txUnicastAcked;
-        dpReturnTx(dp, index);
+        if (buffer.mapped) {
+          dp.txUnmap(index);
+          dp.tx[index].retiring = true;
+          dp.tx[index].nextRetired = dp.txRetired;
+          dp.txRetired = uint16_t(index);
+        } else {
+          dpReturnTx(dp, index);
+        }
       } else {
         ++dp.st.txBadCookie;
       }
@@ -1047,6 +1086,13 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
       ++seen;
     }
     if (moved) write(dp, io, r.r2 + 4, r.ours * r.words);
+    if (dp.txRetired != kDpTxBuffers && dp.txSync()) {
+      while (dp.txRetired != kDpTxBuffers) {
+        const uint32_t index = dp.txRetired;
+        dp.txRetired = dp.tx[index].nextRetired;
+        dpReturnTx(dp, index);
+      }
+    }
     record(DpMsiRing::txComp, head, tail, dpRingAdvance(tail, r.ours, r.entries));
   }
   // ---- received MSDUs

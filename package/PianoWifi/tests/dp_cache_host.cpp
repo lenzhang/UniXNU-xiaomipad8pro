@@ -2,6 +2,7 @@
 // c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all dp_cache_host.cpp -o /tmp/dp_cache_host && /tmp/dp_cache_host
 #include "../WifiBa.h"
 #include "../WifiDp.h"
+#include "../WifiSmmuWindow.h"
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -352,6 +353,56 @@ static void testTxOwnership()
   CHECK(dp.txFreeCount == kDpTxBuffers);
 }
 
+static void testMappedTx()
+{
+  constexpr uint64_t limit = 1ull << 36;
+  iova::PacketRun single;
+  CHECK(single.append(0x120082, 1514, limit));
+  CHECK(single.page[0] == 0x120000 && single.offset == 0x82 && single.bytes == 1514 && single.physicallyContiguous());
+  iova::PacketRun chain;
+  CHECK(chain.append(0x123fc0, 14, limit) && chain.append(0x123fce, 50, limit));
+  CHECK(chain.append(0x923000, 1450, limit));
+  CHECK(chain.page[0] == 0x123000 && chain.page[1] == 0x923000 && chain.bytes == 1514 && !chain.physicallyContiguous());
+  iova::PacketRun bounce;
+  CHECK(bounce.append(0x120080, 14, limit) && !bounce.append(0x250080, 1500, limit));
+  CHECK(!bounce.append(limit + 0x8e, 1, limit));
+  CHECK((iova::readOnlyPageDesc(chain.page[0]) & (1ull << 7)) != 0);
+
+  Model m(false);
+  Dp &dp = m.dp;
+  DpPacketCounters counters;
+  dp.packetCounters = &counters;
+  static unsigned unmapped = 0, calls = 0;
+  unsigned returned[2] = {};
+  dp.txFreePacket = [](void *owner) { ++*static_cast<unsigned *>(owner); };
+  dp.txUnmap = [](uint32_t index) { CHECK(index == 0); ++unmapped; };
+  dp.txSync = [] { ++calls; return false; };
+  auto stage = [&](unsigned i, bool direct) {
+    CHECK(dpStageTxPacket(dp, 1514, false, true, &returned[i], [&](DpTxBuf &b, uint32_t) {
+      b.mapped = direct;
+      return direct ? b.bus + (8u << 20) : b.bus;
+    }));
+  };
+  CHECK(dpTxRoom(dp) >= 2);
+  stage(0, true);
+  stage(1, false);
+  CHECK(dpPublishTx(dp, m.io) == 2 && counters.txDoorbells == 1 && counters.txDescriptors == 2);
+  CHECK(counters.txDirect == 1 && counters.txCopies == 1 && counters.txBounceBytes == 1514);
+  unsigned slot = 0;
+  for (unsigned i : {1u, 0u, 0u}) {
+    uint8_t *entry = dp.txComp.va + slot++ * dp.txComp.words * 4;
+    httdetail::putBuffer(entry, dp.tx[i].submittedBus, kDpRbmSw0, i);
+    dpdetail::put32(entry + 8, kDpRelSrcTqm);
+  }
+  *dp.txComp.theirs = slot * dp.txComp.words;
+  CHECK(dpPoll(dp, m.io, [](auto...) { CHECK(false); }) == 3);
+  CHECK(dp.st.txBadCookie == 1 && unmapped == 1 && calls == 1 && returned[1] == 1 && returned[0] == 0);
+  dpTxStop(dp);
+  CHECK(dp.txFreeCount == kDpTxBuffers - 1);
+  dpReleaseTxAfterFence(dp);
+  CHECK(returned[0] == 1 && returned[1] == 1 && dp.txFreeCount == kDpTxBuffers);
+}
+
 int main()
 {
   for (bool cached : {false, true}) {
@@ -363,6 +414,7 @@ int main()
   testPoolAndDrain();
   testTxPublish();
   testTxOwnership();
+  testMappedTx();
   Model widerLine(true, 128);
   CHECK(!widerLine.arena.cached && !widerLine.dp.txCache.line && !widerLine.rx.refillCache.line);
   Arena badPayload;

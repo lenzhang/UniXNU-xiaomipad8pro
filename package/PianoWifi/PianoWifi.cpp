@@ -1761,6 +1761,40 @@ bool dmaWindow(uint32_t bytes)
 IOBufferMemoryDescriptor *gIovaTable;
 iova::Plan gIovaPlan;
 bool gIovaFenced;
+DpPacketCounters gDpPacketCounters;
+constexpr uint32_t kTxIovaPages = 2 * kDpTxBuffers;
+uint64_t *gPacketLeaves;
+uint32_t gPacketIova;
+uint64_t gPacketPaLimit;
+bool gPacketSyncFailed;
+
+void packetPtes(uint32_t index, uint64_t first, uint64_t second)
+{
+  uint64_t *pte = gPacketLeaves + index;
+  pte[0] = first;
+  pte[1] = second;
+  writeDmaCacheLines<false>(pte, 2 * sizeof(*pte), dmaCacheLineBytes());
+}
+
+bool packetIovaSync()
+{
+  if (gPacketSyncFailed) return false;
+  dsb();  // page-table cleans precede invalidation at the non-coherent walker
+  const uint32_t cb = gIovaPlan.cb;
+  wr32(gSmmuVa + cb + iova::kCbTlbiAll, 0xffffffffu);
+  dsb();
+  wr32(gSmmuVa + cb + iova::kCbTlbSync, 0xffffffffu);
+  dsb();
+  const uint64_t deadline = nowUs() + 100;
+  while (smmuRead(cb + iova::kCbTlbStatus) & 1u) {
+    if (nowUs() < deadline) continue;
+    gPacketSyncFailed = true;
+    DpPacketCounters::add(gDpPacketCounters.packetSyncFailures);
+    note("dma: packet TLB sync timed out, retaining retired packets until the DMA fence");
+    return false;
+  }
+  return true;
+}
 
 bool iovaWindow()
 {
@@ -1772,7 +1806,10 @@ bool iovaWindow()
   }
   const unsigned outputBits = iova::kPaBits[gIovaPlan.pasize];
   const uint32_t bytes = gArena.bytes;
-  const uint64_t tableBytes = (iova::tableBytes(bytes) + PAGE_SIZE - 1) & ~uint64_t(PAGE_SIZE - 1);
+  const uint32_t available = iova::kWindowEnd - kIovaWindowBase;
+  const uint32_t desired = kTxIovaPages * iova::kPageBytes;
+  const uint32_t extra = bytes <= available - desired && gArgs.level >= 8 && (gArgs.l8 & kL8Rings) ? desired : 0;
+  const uint64_t tableBytes = (iova::tableBytes(bytes + extra) + PAGE_SIZE - 1) & ~uint64_t(PAGE_SIZE - 1);
   // PIANOMEM-CONTIG: the SMMU walks the table by physical address: the level-2 and level-3 pages sit at tablePa + page * 4 KiB.
   IOBufferMemoryDescriptor *table = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
       kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), tableBytes,
@@ -1795,7 +1832,7 @@ bool iovaWindow()
   iova::Window window;
   IOBufferMemoryDescriptor *lease = gDmaBuffer;
   if (!lease || !iova::buildWindow(window, words, tablePa, bytes, kIovaWindowBase, uint64_t(1) << outputBits,
-                                   [lease](uint32_t off) { return dmaPage(lease, off); })) {
+                                   [lease](uint32_t off) { return dmaPage(lease, off); }, extra)) {
     table->complete();
     table->release();
     note("iova: the window (%#x + %u MiB over %u leased pages) does not fit the rule", kIovaWindowBase, bytes >> 20,
@@ -1838,6 +1875,12 @@ bool iovaWindow()
     // apply() may have published the route before a readback or synchronization failed.
     // The power-down path still has to fence it.
     return false;
+  }
+  if (extra) {
+    gPacketLeaves = words + 2 * iova::kTableEntries + bytes / iova::kPageBytes;
+    gPacketIova = kIovaWindowBase + bytes;
+    gPacketPaLimit = 1ull << outputBits;
+    gPacketSyncFailed = false;
   }
   note("iova: stream %#x translates through bank %u (smr %08x s2cr %08x sctlr %08x)", kStreamEndpoint, gIovaPlan.bank,
        smmuRead(0x800 + 4 * gIovaPlan.slot), smmuRead(0xc00 + 4 * gIovaPlan.slot),
@@ -3689,7 +3732,10 @@ bool level8Program(const char *where)
   bool linkReady = true;
   const uint32_t before = gArena.used;
   gDpPlanned = dpPlan(gDp, gArena, &gTransport->htt, gArgs.txStats ? &gTxOutcomes : nullptr);
+  gDp.packetCounters = &gDpPacketCounters;
   gDp.txFreePacket = [](void *packet) { mbuf_freem(static_cast<mbuf_t>(packet)); };
+  gDp.txUnmap = [](uint32_t index) { packetPtes(2 * index, 0, 0); };
+  gDp.txSync = packetIovaSync;
   const bool msix = gMsixLiveWanted();
   const bool splitDp = gDpPlanned && msix && gArgs.msiRings;
   gMsix.setSplitDp(splitDp);
@@ -7598,6 +7644,36 @@ void level8Requests(uint64_t now)
 }
 
 // The frames waiting to go out: EAPOL ones once associated, the rest once the port is open.
+__attribute__((noinline)) uint64_t txMapPacket(const NetFrame &frame, DpTxBuf &slot, uint32_t index)
+{
+  const bool translated = gIovaTable != nullptr;
+  if (translated && (!gPacketLeaves || gPacketSyncFailed)) return 0;
+  const uint64_t limit = translated ? gPacketPaLimit : 1ull << 36;
+  iova::PacketRun run;
+  for (mbuf_t m = static_cast<mbuf_t>(frame.packet); m && run.bytes < frame.length; m = mbuf_next(m)) {
+    auto *data = static_cast<uint8_t *>(mbuf_data(m));
+    const size_t remaining = frame.length - run.bytes;
+    const size_t length = mbuf_len(m);
+    const size_t bytes = length < remaining ? length : remaining;
+    for (size_t done = 0; done < bytes;) {
+      uint8_t *at = data + done;
+      const uint32_t inPage = uint32_t(uintptr_t(at) % iova::kPageBytes);
+      const size_t toBoundary = iova::kPageBytes - inPage;
+      const uint32_t span = uint32_t(bytes - done < toBoundary ? bytes - done : toBoundary);
+      const uint64_t pa = mbuf_data_to_physical(at);
+      if (pa % iova::kPageBytes != inPage || !pianoram::pageManaged(pa - inPage) || !run.append(pa, span, limit)) return 0;
+      done += span;
+    }
+    writeDmaCacheLines<false>(data, bytes, dmaCacheLineBytes());
+  }
+  if (run.bytes != frame.length) return 0;
+  if (!translated) return run.physicallyContiguous() ? run.page[0] + run.offset : 0;
+  const uint32_t leaf = 2 * index;
+  packetPtes(leaf, iova::readOnlyPageDesc(run.page[0]), run.page[1] ? iova::readOnlyPageDesc(run.page[1]) : 0);
+  slot.mapped = true;
+  return gPacketIova + uint64_t(leaf) * iova::kPageBytes + run.offset;
+}
+
 uint64_t txBounce(const NetFrame &frame, const DpTxBuf &slot)
 {
   const mbuf_t packet = static_cast<mbuf_t>(frame.packet);
@@ -7649,8 +7725,9 @@ __attribute__((noinline)) bool level8Transmit()
       const NetFrame &f = batch[i];
       if (!gDp.txUnpublished) began = nowUs();
       const bool posted = gDp.txReady && (f.eapol || gSta.authorized) &&
-          dpStageTxPacket(gDp, f.length, f.eapol, f.unicast, f.packet, [&](const DpTxBuf &b, uint32_t) {
-            return txBounce(f, b);
+          dpStageTxPacket(gDp, f.length, f.eapol, f.unicast, f.packet, [&](DpTxBuf &b, uint32_t index) {
+            const uint64_t bus = txMapPacket(f, b, index);
+            return bus ? bus : txBounce(f, b);
           });
       if (posted) ++sent;
       if (!posted || dpTxPublishDue(gDp, nowUs() - began)) dpPublishTx(gDp, gChipIo);
@@ -9573,6 +9650,10 @@ void releaseDmaWindow()
 {
   if (!gDmaBuffer) return;
   dpReleaseTxAfterFence(gDp);
+  gPacketLeaves = nullptr;
+  gPacketIova = 0;
+  gPacketPaLimit = 0;
+  gPacketSyncFailed = false;
   if (!__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE)) saveCalibration();
   gCalDb = {};
   gArena = {};

@@ -28,20 +28,34 @@ inline void forEachDmaCacheLine(const void *start, size_t length, uintptr_t line
 }
 
 template <bool Invalidate>
-inline void maintainDmaCache(const void *start, size_t length, uintptr_t line)
+inline void writeDmaCacheLines(const void *start, size_t length, uintptr_t line)
 {
 #if defined(__aarch64__)
   forEachDmaCacheLine(start, length, line, [](uintptr_t at) {
     if constexpr (Invalidate) __asm__ volatile("dc civac, %0" :: "r"(at) : "memory");
     else __asm__ volatile("dc cvac, %0" :: "r"(at) : "memory");
   });
-  __asm__ volatile("dsb sy" ::: "memory");
 #else
   (void)start;
   (void)length;
   (void)line;
+#endif
+}
+
+inline void dmaCacheBarrier()
+{
+#if defined(__aarch64__)
+  __asm__ volatile("dsb sy" ::: "memory");
+#else
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
 #endif
+}
+
+template <bool Invalidate>
+inline void maintainDmaCache(const void *start, size_t length, uintptr_t line)
+{
+  writeDmaCacheLines<Invalidate>(start, length, line);
+  dmaCacheBarrier();
 }
 
 struct DmaCache {
