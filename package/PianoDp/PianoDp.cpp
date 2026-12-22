@@ -465,7 +465,7 @@ class PianoDp : public IOService {
   bool fPowerJoined = false;
   PortEvent fLastRoute{};
   DpTrainingTicket fLastTicket;
-  uint64_t fRouteRetryDue = 0;
+  uint64_t fRouteRetryDue = 0, fIrqRetryDue = 0;
   unsigned fRouteRetries = 0;
   uint32_t fHostReturnsSeen = 0;
   bool fWaitingForUsb3 = false;
@@ -1312,6 +1312,22 @@ void PianoDp::run()
       restoreRetries = aux.close() ? 0 : kRestoreRetries;
       restoreDue = restoreRetries ? nowMs() + kRestoreRetryMs : 0;
     }
+    if (!aux.irqRetryPending() || !fHaveLast || fSleep.blockLive()) {
+      fIrqRetryDue = 0;
+    } else {
+      const uint64_t now = nowMs();
+      if (fIrqRetryDue && now >= fIrqRetryDue) {
+        fIrqRetryDue = 0;
+        if (lastRouteCurrent()) {
+          auto retry = fLastRoute;
+          retry.irq = true;
+          restoreRetries = trainLink(retry, aux, fLastTicket) ? kRestoreRetries : 0;
+          restoreDue = restoreRetries ? nowMs() + kRestoreRetryMs : 0;
+        }
+      }
+      // Coalesce unavailable status samples into one sleepable retry per interval.
+      if (!fIrqRetryDue && aux.irqRetryPending()) fIrqRetryDue = nowMs() + 100;
+    }
     // A completed return can release the shared route after the retry budget has ended.
     const uint32_t hostReturns = piano_usbc_combo_lease.hostReturns();
     const bool hostReturned = hostReturns != fHostReturnsSeen && !fSleep.blockLive() && !aux.restorePending() &&
@@ -1383,6 +1399,7 @@ void PianoDp::run()
     }
     uint64_t wakeDue = restoreDue && (!statusDue || restoreDue < statusDue) ? restoreDue : statusDue;
     if (fRouteRetryDue && !aux.active() && (!wakeDue || fRouteRetryDue < wakeDue)) wakeDue = fRouteRetryDue;
+    if (fIrqRetryDue && (!wakeDue || fIrqRetryDue < wakeDue)) wakeDue = fIrqRetryDue;
     if (fNextConnect && (!wakeDue || fNextConnect < wakeDue)) wakeDue = fNextConnect;
     if (fSleep.awaitingAck() && cancelDue && (!wakeDue || cancelDue < wakeDue)) wakeDue = cancelDue;
     if ((needSample && !fSleep.blockLive()) || streamPolling) {

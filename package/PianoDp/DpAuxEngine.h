@@ -66,6 +66,7 @@ class DpAuxEngine {
   // The engine holds the shared route (from a route's acquisition to its verified restoration).
   bool active() const { return owns_; }
   bool trained() const { return trained_; }
+  bool irqRetryPending() const { return irqRetry_ && trained_ && !closing_ && connected(); }
   // After a policy close: the next event of the same generation is discovered afresh, not taken as a repeat.
   void forget()
   {
@@ -120,7 +121,7 @@ class DpAuxEngine {
   bool owns_ = false, auxOn_ = false, mainlinkOn_ = false, trained_ = false, videoOn_ = false;
   bool (*drain_)(void *) = nullptr;
   void *drainContext_ = nullptr;
-  bool attempted_ = false, closing_ = false;
+  bool attempted_ = false, closing_ = false, irqRetry_ = false;
   uint32_t generation_ = 0;
   const DpTrainingTicket *ticket_ = nullptr;
   DpTrainingTicket activeTicket_{};

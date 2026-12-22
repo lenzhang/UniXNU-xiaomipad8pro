@@ -3075,7 +3075,7 @@ void testObservationIrq()
     checkUsbRestored(f, combo);
   }
   {
-    // A failing IRQ AUX read is logged and the bring-up outcome is unchanged: today's close+retrain still runs.
+    // A missing IRQ status sample leaves a healthy stream running. The retry sees health without closing.
     Fake f;
     prepareEdid(f, 1);
     ObsCapture obs;
@@ -3095,11 +3095,17 @@ void testObservationIrq()
     f.addressFaults[0x200] = Fault::Nack;
     auto irq = plug;
     irq.irq = true;
-    const unsigned claims = f.claimCount;
-    CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Trained);
-    CHECK(f.claimCount == claims + 1 && f.addressFaults.empty());
+    const unsigned claims = f.claimCount, unclaims = f.unclaimCount;
+    const size_t before = f.requests.size();
+    CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Ignored);
+    CHECK(f.claimCount == claims && f.unclaimCount == unclaims && f.addressFaults.empty());
+    CHECK(engine.irqRetryPending());
+    CHECK(engine.trained() && f.regs[kState] == 0x80 && f.requests.size() == before + 1);
     const auto *failed = obs.find("irq_hpd: DPCD 0x200-0x207 read failed (aux Nack)");
-    CHECK(failed && failed->find("action: close+retrain (AUX read failed; same as before)") != std::string::npos);
+    CHECK(failed && failed->find("action: retry") != std::string::npos);
+    CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Ignored);
+    CHECK(f.requests.size() == before + 2 && f.claimCount == claims && f.regs[kState] == 0x80);
+    CHECK(!engine.irqRetryPending());
     CHECK(engine.close());
     checkUsbRestored(f, combo);
   }

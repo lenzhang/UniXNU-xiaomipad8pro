@@ -71,6 +71,7 @@ bool DpAuxEngine::hpd(const PortEvent &event)
 
 bool DpAuxEngine::close()
 {
+  irqRetry_ = false;
   if (!owns_) return true;
   closing_ = true;
   if (drain_ && !drain_(drainContext_)) return false;
@@ -576,16 +577,7 @@ void DpAuxEngine::serviceLinkIrq(LinkIrqService &out)
   o.aux = auxRead(kDpSinkCount, o.bytes, sizeof o.bytes);
   o.readOk = o.aux == DpAuxStatus::Ack;
   o.parsed = o.readOk && parseDpHpdIrq(o.bytes, o.length, caps_.revision, link_.lanes, o.irq);
-  if (!o.readOk) {
-    out.retrain = true;
-    out.reason = "AUX read failed";
-    return;
-  }
-  if (!o.parsed) {
-    out.retrain = true;
-    out.reason = "link status not parsed";
-    return;
-  }
+  if (!o.parsed) return;
   if (o.irq.serviceVector & kDpAutomatedTestRequest) {
     uint8_t request = 0;
     if (auxRead(kDpTestRequest, &request, 1) == DpAuxStatus::Ack) {
@@ -651,12 +643,14 @@ DpDiscoveryStatus DpAuxEngine::trainingEvent(unsigned flag, const PortEvent &eve
     LinkIrqService svc;
     serviceLinkIrq(svc);
     DpIrqObs &sample = svc.sample;
-    const bool healthy = sample.readOk && sample.parsed && !svc.reprobe && !svc.retrain;
     const bool conn = connected();
-    if (healthy && conn) {
+    irqRetry_ = conn && !sample.parsed;
+    if (conn && (!sample.parsed || (!svc.reprobe && !svc.retrain))) {
       if (irqEvent && obs_.line) {
         DpObsLine action;
-        if (svc.responseWritten)
+        if (!sample.parsed)
+          action.add("retry (link status unavailable)");
+        else if (svc.responseWritten)
           action.addf("none (link healthy; request 0x218 0x%02x answered 0x260 0x%02x; ignored)", svc.testRequest,
                       svc.response);
         else
@@ -670,13 +664,11 @@ DpDiscoveryStatus DpAuxEngine::trainingEvent(unsigned flag, const PortEvent &eve
     }
     if (irqEvent && obs_.line) {
       DpObsLine action;
-      if (!sample.readOk) action.add("close+retrain (AUX read failed; same as before)");
-      else if (!sample.parsed) action.add("close+retrain (link status not parsed)");
+      if (!conn) action.add("close (route lost during IRQ service)");
       else if (svc.reprobe && sample.irq.downstreamChanged) action.add("close+reprobe (downstream changed)");
       else if (svc.reprobe && caps_.hasSinkCount() && sample.irq.sinkCount != 1)
         action.add("close+reprobe (sink count changed)");
       else if (svc.retrain) action.addf("close+retrain (%s)", svc.reason);
-      else action.add("close+retrain (route lost during IRQ read)");
       if (svc.responseWritten)
         action.addf("; request 0x218 0x%02x answered 0x260 0x%02x", svc.testRequest, svc.response);
       emitIrq(irqCtx, sample, action.text);
