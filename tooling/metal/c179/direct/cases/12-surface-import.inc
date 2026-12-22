@@ -215,8 +215,9 @@ static void dm12(id<MTLDevice> device, char** argv)
         // Write a distinguishable pattern into the plane rows, then run a
         // clearing pass that stores. The engine copies the staged rows back at
         // execution, so the pattern is replaced and the sentinel is not.
-        const uint32_t pattern = 0xa5a5a5a5;
-        [target replaceRegion:MTLRegionMake2D(0, 0, 16, 5) mipmapLevel:0 withBytes:&pattern bytesPerRow:64];
+        std::array<uint32_t, 16 * 5> pattern;
+        pattern.fill(0xa5a5a5a5);
+        [target replaceRegion:MTLRegionMake2D(0, 0, 16, 5) mipmapLevel:0 withBytes:pattern.data() bytesPerRow:64];
         auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = target;
         pass.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -283,8 +284,10 @@ static void dm12(id<MTLDevice> device, char** argv)
         const uint32_t hostEdit = 0x55667788;
         std::memcpy(base + 2 * 128, &hostEdit, sizeof(hostEdit));
         const uint32_t dirty = 0x11223344;
-        [first replaceRegion:MTLRegionMake2D(0, 1, 32, 1) mipmapLevel:0 withBytes:&dirty bytesPerRow:128];
-        [first replaceRegion:MTLRegionMake2D(0, 3, 32, 1) mipmapLevel:0 withBytes:&dirty bytesPerRow:128];
+        std::array<uint32_t, 32> dirtyRow;
+        dirtyRow.fill(dirty);
+        [first replaceRegion:MTLRegionMake2D(0, 1, 32, 1) mipmapLevel:0 withBytes:dirtyRow.data() bytesPerRow:128];
+        [first replaceRegion:MTLRegionMake2D(0, 3, 32, 1) mipmapLevel:0 withBytes:dirtyRow.data() bytesPerRow:128];
         auto second = [first newTextureViewWithPixelFormat:desc.pixelFormat];
         require(second, "dm12(g) second view of the imported plane");
         uint32_t row[4]{};
