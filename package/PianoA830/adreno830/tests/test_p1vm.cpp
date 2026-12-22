@@ -1032,7 +1032,7 @@ static int pinTable()
     CHECK(!q.free(client,pins[0]) && !client.releaseAll(&q.clock,0) && !q.peer.releaseAll(&q.clock,0));
     CHECK(!q.submit.attachLocks(nullptr));
     down(q.p);
-    std::printf("PASS: v4 pin table, %u checks including buffer reuse, copy boundaries, replay, and exact retirement\n",checks);
+    std::printf("PASS: pin table, %u checks including buffer reuse, copy boundaries, replay, and exact retirement\n",checks);
     return 0;
 }
 

@@ -11,7 +11,7 @@
 #include <thread>
 
 static constexpr IOReturn kIOReturnNotPrivileged = 101, kIOReturnNotOpen = 102,
-    kIOReturnNotFound = 103, kIOReturnError = 104, kIOReturnIPCError = 105;
+    kIOReturnError = 104, kIOReturnIPCError = 105;
 using mach_port_name_t = uint32_t;
 static constexpr mach_port_name_t MACH_PORT_DEAD = UINT32_MAX;
 

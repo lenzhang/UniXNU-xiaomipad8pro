@@ -32,7 +32,7 @@ enum {NativeAdrenoMethodBoAlloc=1, NativeAdrenoMethodBoImport=2, NativeAdrenoMet
       NativeAdrenoMethodBoFree=4, NativeAdrenoParamsHostImport=1,
       NativeAdrenoParamsGpuPrivate=4, NativeAdrenoBoAllocGpuPrivate=4};
 struct NativeAdrenoAbiBoAlloc {uint64_t bytes; unsigned align_log2,contiguous;};
-struct NativeAdrenoAbiBoImport {uint64_t address,bytes;};
+struct NativeAdrenoAbiBoImport {uint64_t address,bytes,surface_id;};
 struct NativeAdrenoAbiBoAllocReply {uint64_t handle;};
 struct NativeAdrenoAbiBoMap {uint64_t handle,iova; unsigned permissions,writeback,shareability;};
 struct NativeAdrenoAbiBoMapReply {};
@@ -262,7 +262,7 @@ int main(){
    assert(tu_add_to_heap(&device,bo)==VK_SUCCESS && physical.heap.used==8192 && waitUs==0);
    assert(native.size()==1 && vaUsed==4096 && stages.empty());
    tu_bo_finish(&device,bo);purgeable_capable=false;
-   std::puts("PASS native ABI v4 admits kernel-backed BOs past the advisory heap size");
+   std::puts("PASS native ABI v5 admits kernel-backed BOs past the advisory heap size");
 #endif
    reset();failures[NativeAdrenoMethodBoMap]=1;cleanupFails=true;
    assert(make(true,&bo)==VK_ERROR_DEVICE_LOST && retire.failure==VK_ERROR_DEVICE_LOST);

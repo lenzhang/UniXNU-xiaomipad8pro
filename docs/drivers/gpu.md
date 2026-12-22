@@ -161,7 +161,7 @@ macOS-27 deltas (compiled only with `-DADRENO830_MACOS`; host tests build both w
 ### 5. IOKit family / ABI
 
 `PianoA830 : IOService` publishes the AGXAccelerator user client with open type
-`0x44147` and **ABI v4**. Direct selectors and the NTNL tunnel use the same records
+`0x54147` and **ABI v5**. Direct selectors and the NTNL tunnel use the same records
 from `package/PianoA830/adreno830/NativeAdrenoABI.h`. The driver logs an ABI
 mismatch when a GPU client opens with the obsolete type. Turnip and the kernel
 are built and staged as a pair. The offline handshake runs in

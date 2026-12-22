@@ -477,7 +477,7 @@ system. A test system can use its existing
 ```
 
 Automatic selection uses the local `NativeAdrenoGpu` service, open type
-`0x44147` (ABI v4), when it exists and the mock when it is absent. `--native` requires
+`0x54147` (ABI v5), when it exists and the mock when it is absent. `--native` requires
 the service. The native verification requires all four CPU comparisons and
 unchanged client fault/suspend counters and global recovery count across the
 run. Mock output reports PM4 and fence verification. Quantitative GPU

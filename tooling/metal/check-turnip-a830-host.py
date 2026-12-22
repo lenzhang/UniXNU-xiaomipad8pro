@@ -340,7 +340,7 @@ def main():
     def compile_deferred(name, *flags):
         binary = out / name
         source = SIM / 'deferred_bo.cpp'
-        if stale(binary, source, abi / 'NativeAdrenoABI.v4.h'):
+        if stale(binary, source, abi / 'NativeAdrenoABI.v5.h'):
             run(['xcrun', 'clang++', *ARCH, '-std=c++23', '-O1', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
                  *flags, '-I', vulkan, '-I', abi, source, '-o', binary])
         return binary
@@ -574,7 +574,7 @@ def main():
         print('\n' + failure, file=sys.stderr)
     if failures:
         raise SystemExit(f'{len(failures)} check(s) failed')
-    print(f'PASS: Turnip ({library.name}, arm64e) on Adreno830 ABI v4 over the host kernel stack: AGXAccelerator, versioned plugin open, '
+    print(f'PASS: Turnip ({library.name}, arm64e) on Adreno830 ABI v5 over the host kernel stack: AGXAccelerator, versioned plugin open, '
           'NTNL tunnel; no GPU')
 
 

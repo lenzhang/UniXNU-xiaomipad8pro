@@ -164,6 +164,11 @@ bool copyPins(uint64_t address,void *target,size_t bytes)
     return mach_vm_read_overwrite(mach_task_self(),address,bytes,reinterpret_cast<mach_vm_address_t>(target),&copied)==KERN_SUCCESS &&
         copied==bytes;
 }
+/* The plugin's checks import the host's own IOSurfaces. There is no kernel IOSurface here to hold a locker: any id is accepted. The
+ * wait itself is tested in test_surfacesync.cpp. */
+const NativeAdrenoSurfaceOps surface_ops{
+    [](uint32_t,void *,void **surface) {static char any;*surface=&any;return IOReturn(kIOReturnSuccess);},
+    [](void *,uint32_t,bool) {},[](void *) {}};
 NativeAdrenoTimer timer;
 bool built=false,opened=false;
 unsigned opens=0;
@@ -232,6 +237,7 @@ int host_gpu_open() {
     if(st) {std::fprintf(stderr,"host gpu: client open failed %d\n",st);return kIOReturnNotReady;}
     std::setvbuf(stderr,nullptr,_IONBF,0);
     client.attachTimer(&timer);
+    client.setSurfaceOps(&surface_ops);
     if(a830()) {
         /* The render server's slot of the kernel (ARCHITECTURE 6.2): its window is the VA GetDeviceInfo reports. */
         client.attachDeviceInfo(&info);
