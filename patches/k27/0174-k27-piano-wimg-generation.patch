@@ -10,7 +10,8 @@ does no cache maintenance), vm_page_insert_internal, vm_page_remove and vm_objec
 it leaves wired pages in the object, and an object with an I/O-wired UPL is not terminated.
 
 upl_get_wimg_generation and piano_memory_wimg_generation(IOMemoryDescriptor *) (piano_vm_kpi.h) read it for prepared
-memory without a lock. The descriptor's accessors are not virtual: no vtable changes.
+memory without a lock. The descriptor's accessors are not virtual: no vtable changes. The header is exported to
+IOKit, which defines the function.
 
 Host test: UniXNU-piano tooling/k27/test-piano-wimg-generation.py, which compiles these functions from the patched tree.
 
@@ -176,6 +177,17 @@ diff --git a/iokit/Kernel/IOSubMemoryDescriptor.cpp b/iokit/Kernel/IOSubMemoryDe
  IOReturn
  IOSubMemoryDescriptor::getPageCounts(IOByteCount * residentPageCount,
      IOByteCount * dirtyPageCount)
+diff --git a/osfmk/arm64/Makefile b/osfmk/arm64/Makefile
+--- a/osfmk/arm64/Makefile
++++ b/osfmk/arm64/Makefile
+@@ -64,6 +64,7 @@ EXPORT_MD_LIST = \
+ 	sop.h \
+ 	piano_halt_trace.h \
+ 	piano_perflevel_policy.h \
++	piano_vm_kpi.h \
+ 
+ # These headers will be available with #include <arm64/header_file.h>
+ EXPORT_MD_DIR = arm64
 diff --git a/osfmk/arm64/piano_vm_kpi.h b/osfmk/arm64/piano_vm_kpi.h
 --- a/osfmk/arm64/piano_vm_kpi.h
 +++ b/osfmk/arm64/piano_vm_kpi.h
