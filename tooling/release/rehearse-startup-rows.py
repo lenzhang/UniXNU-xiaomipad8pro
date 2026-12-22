@@ -542,10 +542,12 @@ def exercise(args, scratch):
             assert path.read_bytes() == original
         print(f'{args.label}: unmodified apply, rollback and unselected loose owner PASS', flush=True)
         completed, completed_kills = read_completed(args)
-        exercise_direction(args.label, True, old_seed, apply, new, previous, retirements, budget,
-                           completed['apply'], completed_kills['apply'], args.kills_only)
-        exercise_direction(args.label, False, new_seed, rollback, previous, new, retirements, budget,
-                           completed['rollback'], completed_kills['rollback'], args.kills_only)
+        if args.direction != 'rollback':
+            exercise_direction(args.label, True, old_seed, apply, new, previous, retirements, budget,
+                               completed['apply'], completed_kills['apply'], args.kills_only)
+        if args.direction != 'apply':
+            exercise_direction(args.label, False, new_seed, rollback, previous, new, retirements, budget,
+                               completed['rollback'], completed_kills['rollback'], args.kills_only)
         budget.check(report=True)
     finally:
         startup.StartupJobs.doClassCleanups()
@@ -623,6 +625,8 @@ def main():
     parser.add_argument('--startup-tests', type=Path, default=Path(__file__).resolve().parents[1] /
                         'userland/test-startup-jobs.py')
     parser.add_argument('--label', required=True)
+    parser.add_argument('--direction', choices=('apply', 'rollback'),
+                        help='limit the replay matrix to one direction')
     parser.add_argument('--resume-log', type=Path,
                         help='reuse verified cuts from an earlier log for these exact kit inputs')
     parser.add_argument('--kills-only', action='store_true',
