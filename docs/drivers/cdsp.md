@@ -39,6 +39,8 @@ request with the camera and video requests through the shared regulator helper.
 It releases its MXC and NSP proxy requests at handover and sends a zero
 bandwidth vote to CO0 on stop.
 
+FastRPC uses the mainline eight-bit context ID and derives each invoke TID from that ID.
+
 FastRPC uses compute-cb@1 with 32-bit physical DMA addresses. The VM provides
 wired contiguous memory for the internal pool and for each client buffer.
 If low DMA memory is unavailable, the relevant stage or allocation fails.

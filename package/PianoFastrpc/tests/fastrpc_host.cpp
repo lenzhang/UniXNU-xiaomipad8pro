@@ -2072,11 +2072,9 @@ static void unmap_outcome()
 // handful of tids, and the same id must give the same tid whatever its sequence.
 static void wire_tids()
 {
-    CHECK_EQ(pf_wire_tid(1, 2, 0), 1003u);
-    CHECK_EQ(pf_wire_tid(1, 2, 1), 1003u);
-    CHECK_EQ(pf_wire_tid(1, 2, 2), 1u);                // frame 2: the bare client id
-    CHECK_EQ(pf_wire_tid(1, 0x1ff, 0), 1u + 1000u + 0xffu);
-    CHECK(pf_wire_tid(1, 1, 0) != pf_wire_tid(1, 2, 0));   // the parked NEXT2 and a user call: two threads
+    CHECK_EQ(pf_wire_tid(1, 2), 1003u);
+    CHECK_EQ(pf_wire_tid(1, 0x1ff), 1u + 1000u + 0xffu);
+    CHECK(pf_wire_tid(1, 1) != pf_wire_tid(1, 2));   // the parked NEXT2 and a user call: two threads
     uint8_t owner[256];
     memset(owner, 0xff, sizeof owner);
     auto take = [&](uint8_t session) -> uint32_t {
@@ -2087,16 +2085,16 @@ static void wire_tids()
     std::map<uint32_t, unsigned> tids;
     const uint32_t client = 1;
     uint32_t next2 = take(0);                            // the listener parks first
-    tids[pf_wire_tid(client, next2, 0)]++;
+    tids[pf_wire_tid(client, next2)]++;
     for (unsigned loop = 0; loop < 100; ++loop) {
         for (unsigned call = 0; call < 3; ++call) {      // open, add, close
             const uint32_t id = take(1);
             CHECK(id != 0);
-            tids[pf_wire_tid(client, id, 0)]++;
+            tids[pf_wire_tid(client, id)]++;
             for (unsigned reverse = 0; reverse < 3; ++reverse) {   // each reverse call: NEXT2 answers, pulls again
                 owner[next2] = 0xff;
                 next2 = take(0);
-                tids[pf_wire_tid(client, next2, 0)]++;
+                tids[pf_wire_tid(client, next2)]++;
             }
             owner[id] = 0xff;
         }

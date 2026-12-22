@@ -157,10 +157,10 @@ static inline uint32_t pf_ctx_pd(uint64_t ctx) {return (uint32_t)ctx & 0xff;}
  * every client, so the tid is the context id's: an invoke in flight owns its id, concurrent invokes get
  * distinct tids, and a sequential caller reuses its tid. A per-invoke tid (the old seq offset) cost one DSP
  * thread per call, and the unsigned shell stopped dispatching at the twelfth (pad1 m180: NEXT2 d0101 never
- * delivered the reply of reverse call 4). Frame 2 keeps the session's bare client id. */
+ * delivered the reply of reverse call 4). */
 #define PF_TID_BASE 1000u
-static inline uint32_t pf_wire_tid(uint32_t client_id, uint32_t id, uint32_t frame) {
-    return frame == 2 ? client_id : client_id + PF_TID_BASE + (id & 0xffu);
+static inline uint32_t pf_wire_tid(uint32_t client_id, uint32_t id) {
+    return client_id + PF_TID_BASE + (id & 0xffu);
 }
 
 /* DSP address arithmetic: the bank in bits 63:32 over a sub-4 GiB address. */
