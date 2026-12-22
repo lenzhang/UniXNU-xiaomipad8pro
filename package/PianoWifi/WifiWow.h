@@ -74,6 +74,7 @@ inline bool wowWakeLostLink(uint32_t reason)
   case 1:   // AP association lost (includes beacon miss)
   case 3:   // deauth
   case 4:   // disassoc
+  case 24:  // firmware roamed away from the retained peer
   case 27:  // station kickout
     return true;
   default:

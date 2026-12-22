@@ -348,6 +348,7 @@ __attribute__((noinline)) WowStep wowRunStage(WowTransition &t, WowStep step, bo
       ok = wowConfigure(t, false, until);
       break;
     case WowStep::Validate:
+      if (!wowKeys(t, true)) { failure = WowStep::Keys; break; }
       ok = wowValidate(t, until);
       if (!wowKeys(t, true)) { failure = WowStep::Keys; ok = false; }
       if (!wowStationLive(t.generation)) { failure = WowStep::AccessPoint; ok = false; }

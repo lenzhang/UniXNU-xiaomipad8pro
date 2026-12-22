@@ -97,6 +97,7 @@ void testReply()
   assert(!link->wow.woke && link->badMessages == 1);
   wakeEvent(*link, 3);
   assert(link->wow.woke && wowWakeLostLink(link->wow.reason));
+  assert(wowWakeLostLink(24));
   assert(wowWakeNeedsKeys(5) && !wowWakeNeedsKeys(999) && !wowWakeLostLink(999));
 }
 
