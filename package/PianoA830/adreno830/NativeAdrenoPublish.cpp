@@ -3131,6 +3131,7 @@ extern "C" unsigned native_adreno_client_tick(Adreno830StatusClients *out)
 
 #ifdef ADRENO830_MACOS
 /* ---- CPU locks of imported IOSurfaces (NativeAdrenoSurfaceSync.h) -------------------------------------------------------------- */
+extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired);   /* below */
 static NativeAdrenoSurfaceJob lookAtSurfaceJob(uint32_t fence)
 {
     return NativeAdrenoSurfaceLook(fence,g.displayEpoch,recovering,lost,native_adreno_fences);
