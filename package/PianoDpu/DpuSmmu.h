@@ -25,6 +25,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "DpuSurvey.h"
+#include "../include/PianoSmmuLeaf.h"
 #include "../include/PianoRam.h"   // the PA domain: the probed top for the output-size gate (IMPL-WP3)
 
 namespace pianodpu {
@@ -60,25 +61,31 @@ constexpr uint32_t kT0sz = 32;                                   // 32-bit IOVA:
 constexpr uint32_t kTcrS1 = kT0sz | 1u << 23;                    // non-cacheable non-shareable walks, 4 KiB, no TTBR1
 constexpr uint32_t tcrS2(unsigned ps) { return kT0sz | 1u << 6 /* SL0: level 1 */ | uint32_t(ps) << 16; }
 constexpr uint32_t tcr2S1(unsigned pasize) { return uint32_t(pasize) | 7u << 15; }
-// tcr2S1 leaves AS clear. The upper byte of the retained TTBR ASID is
-// ignored on lookup and reserved in a TLBIVAL operand.
-constexpr uint8_t installedAsid(uint32_t ttbr0hi) { return uint8_t(ttbr0hi >> 16); }
 constexpr uint32_t kMair0Nc = 0x44;                              // attribute 0: Normal, inner and outer non-cacheable
 
 // ------------------------------------------------------------------------------------------------------- the descriptors
 enum class Stage : uint8_t { s1, s2 };
 constexpr uint64_t kOutMask = 0x0000fffffffff000ull;
 constexpr uint64_t kDescValid = 1, kDescTable = 3, kDescBlock = 1, kDescPage = 3;
-constexpr uint64_t kAf = 1ull << 10, kXn = 1ull << 54, kPxn = 1ull << 53;
-// Stage 1: AttrIndx 0 (MAIR0 attribute 0), AP[2:1] 01 read-write at any privilege / 11 read-only at any privilege, AF, never
-// executable. Stage 2: MemAttr 0101 (Normal outer and inner non-cacheable), S2AP 11 read-write / 01 read-only, AF, XN.
+constexpr uint64_t kAf = 1ull << 10, kXn = 1ull << 54;
+// Stage 1 (PianoSmmuLeaf.h: not-global, accessed): AttrIndx 0 (MAIR0 attribute 0), read-write or read-only, never executable. The
+// DP path invalidates by address (invalidateLeaves), which MMU-500 does not apply to a global entry (erratum 752357). Stage 2:
+// MemAttr 0101 (Normal outer and inner non-cacheable), S2AP 11 read-write / 01 read-only, AF, XN.
 constexpr uint64_t leafAttrs(Stage stage, bool writable)
 {
-  return stage == Stage::s1 ? (kAf | (writable ? 1ull << 6 : 3ull << 6) | kXn | kPxn)
+  return stage == Stage::s1 ? (writable ? pianosmmu::kLeafReadWrite : pianosmmu::kLeafReadOnly) | pianosmmu::kLeafNoExecute
                             : (kAf | 5ull << 2 | (writable ? 3ull << 6 : 1ull << 6) | kXn);
 }
-constexpr uint64_t blockDesc(Stage stage, uint64_t pa, bool writable) { return (pa & kOutMask) | leafAttrs(stage, writable) | kDescBlock; }
-constexpr uint64_t pageDesc(Stage stage, uint64_t pa, bool writable) { return (pa & kOutMask) | leafAttrs(stage, writable) | kDescPage; }
+constexpr uint64_t blockDesc(Stage stage, uint64_t pa, bool writable)
+{
+  const uint64_t attrs = leafAttrs(stage, writable);
+  return stage == Stage::s1 ? pianosmmu::stage1Block(pa, attrs) : (pa & kOutMask) | attrs | kDescBlock;
+}
+constexpr uint64_t pageDesc(Stage stage, uint64_t pa, bool writable)
+{
+  const uint64_t attrs = leafAttrs(stage, writable);
+  return stage == Stage::s1 ? pianosmmu::stage1Page(pa, attrs) : (pa & kOutMask) | attrs | kDescPage;
+}
 constexpr uint64_t tableDesc(uint64_t pa) { return (pa & kOutMask) | kDescTable; }
 constexpr bool descWritable(Stage stage, uint64_t d) { return stage == Stage::s1 ? ((d >> 7) & 1u) == 0 : ((d >> 7) & 1u) == 1; }
 
@@ -271,7 +278,8 @@ inline BankRegs wantRegs(const BankPlan &p, const BankRegs &found, uint64_t tabl
 {
   BankRegs w = found;
   w.ttbr0lo = uint32_t(tablePa);
-  w.ttbr0hi = uint32_t(tablePa >> 32) | (p.stage == Stage::s1 ? found.ttbr0hi & 0xffff0000u : 0);   // stage 1 keeps its ASID
+  // The pads' bank is found with ASID 0, which another bank the firmware left may carry too: ours is the bank's number.
+  w.ttbr0hi = p.stage == Stage::s1 ? pianosmmu::ttbrHigh(tablePa, p.bank) : uint32_t(tablePa >> 32);
   if (p.stage == Stage::s1) {
     w.tcr = kTcrS1;
     w.tcr2 = tcr2S1(p.pasize) | (found.tcr2 & kTcr2Tbi);
@@ -314,12 +322,12 @@ bool tlbSync(Io &io, uint32_t cb)
 // IHI 0062D.c: last-level invalidation of a 4 KiB VA or IPA. Upper
 // descriptors must remain linked. AArch64 commands are single 64-bit stores.
 template <class Io>
-bool invalidateLeaves(Io &io, const BankPlan &p, uint16_t asid, uint32_t iova, unsigned pages)
+bool invalidateLeaves(Io &io, const BankPlan &p, uint32_t iova, unsigned pages)
 {
   const bool s1 = p.stage == Stage::s1;
-  const uint64_t tag = s1 ? uint64_t(asid) << 48 : 0;
+  const uint64_t first = s1 ? pianosmmu::tlbiVa(iova, p.bank) : iova >> 12;
   const uint32_t reg = p.cb + (s1 ? kTlbival : kTlbiipas2l);
-  for (unsigned i = 0; i < pages; ++i) io.wr64(reg, tag | ((iova >> 12) + i));
+  for (unsigned i = 0; i < pages; ++i) io.wr64(reg, first + i);
   io.barrier();
   return waitTlb(io, p.cb, 5000);
 }

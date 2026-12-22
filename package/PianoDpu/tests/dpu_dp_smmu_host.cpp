@@ -13,7 +13,7 @@ constexpr uint64_t leavesPa = testram::kWindowStretch + 0x200000;
 constexpr uint64_t guardPa = testram::kWindowStretch + 0x300000;
 constexpr uint64_t framePa = testram::kWindowStretch + 0x400000;
 constexpr uint32_t cb = 0x23000;
-constexpr uint16_t asid = 0xa420;
+constexpr unsigned bankNumber = 2;
 unsigned checks;
 #define CHECK(expr) do { ++checks; if (!(expr)) { std::fprintf(stderr, "%d: %s\n", __LINE__, #expr); std::abort(); } } while (0)
 
@@ -32,6 +32,7 @@ struct Fixture {
   explicit Fixture(smmu::Stage stage)
   {
     bank.stage = stage;
+    bank.bank = bankNumber;
     bank.cb = cb;
     primary = {root.data(), rootPa, stage};
     auto clean = [](const void *, size_t) {};
@@ -101,7 +102,7 @@ struct Fixture {
   {
     const bool s1 = bank.stage == smmu::Stage::s1;
     CHECK(reg == cb + (s1 ? smmu::kTlbival : smmu::kTlbiipas2l));
-    CHECK(value == ((s1 ? uint64_t(asid) << 48 : 0) | ((tlbiBase >> 12) + pending)));
+    CHECK(value == ((s1 ? uint64_t(bankNumber) << 48 : 0) | ((tlbiBase >> 12) + pending)));
     CHECK(!barrierSeen && pending++ < tlbiPages);
     ++writes;
   }
@@ -129,18 +130,18 @@ void boundaries(smmu::Stage stage)
 {
   Fixture f(stage);
   std::vector<uint64_t> pages(kMaxPages, framePa);
-  CHECK(!f.arena.map(kSlotCount, pages.data(), 1, f.bank, asid, f));
-  CHECK(!f.arena.map(0, nullptr, 1, f.bank, asid, f));
-  CHECK(!f.arena.map(0, pages.data(), 0, f.bank, asid, f));
-  CHECK(!f.arena.map(0, pages.data(), kMaxPages + 1, f.bank, asid, f));
+  CHECK(!f.arena.map(kSlotCount, pages.data(), 1, f.bank, f));
+  CHECK(!f.arena.map(0, nullptr, 1, f.bank, f));
+  CHECK(!f.arena.map(0, pages.data(), 0, f.bank, f));
+  CHECK(!f.arena.map(0, pages.data(), kMaxPages + 1, f.bank, f));
   // Unaligned, below the window (a region1 hole) and at the probed top are refused; so is every firmware address.
   for (const uint64_t bad : {framePa + 1, uint64_t(testram::kWindowStretch - 4096), uint64_t(testram::kWindowEnd)}) {
     pages.back() = bad;
-    CHECK(!f.arena.map(0, pages.data(), kMaxPages, f.bank, asid, f));
+    CHECK(!f.arena.map(0, pages.data(), kMaxPages, f.bank, f));
   }
   for (const uint64_t fw : testram::kFirmwarePages) {
     pages.back() = fw;
-    CHECK(!f.arena.map(0, pages.data(), kMaxPages, f.bank, asid, f));
+    CHECK(!f.arena.map(0, pages.data(), kMaxPages, f.bank, f));
   }
   // The fixture pages of the WP3 row: adopted region0, region1 below the old window base, and the 24 GB top are accepted.
   pages[0] = testram::kRegion0Page;
@@ -148,8 +149,10 @@ void boundaries(smmu::Stage stage)
   pages.back() = testram::kTopPage;
   CHECK(!f.arena.owns(0) && !f.cleans && !f.writes && !f.syncs);
   f.expect(0, kMaxPages);
-  CHECK(f.arena.map(0, pages.data(), unsigned(pages.size()), f.bank, asid, f));
-  CHECK(!f.arena.map(0, pages.data(), 1, f.bank, asid, f));
+  CHECK(f.arena.map(0, pages.data(), unsigned(pages.size()), f.bank, f));
+  CHECK(!f.arena.map(0, pages.data(), 1, f.bank, f));
+  // MMU-500 leaves a global entry alive on TLBIVAL (erratum 752357): every stage-1 leaf here is not-global. Stage 2 has no such bit.
+  for (unsigned i = 1; i <= kMaxPages; ++i) CHECK(bool(f.leaves[i] >> 11 & 1) == (stage == smmu::Stage::s1));
   CHECK(!f.lookup(slotIova(0) - 1).ok);
   CHECK(f.lookup(slotIova(0)).pa == pages[0]);
   CHECK(f.lookup(slotIova(0) + kDmaPage).pa == pages[1]);
@@ -157,14 +160,14 @@ void boundaries(smmu::Stage stage)
   CHECK(!f.lookup(slotIova(0) + kMaxPages * kDmaPage).ok);
   CHECK(!f.lookup(slotIova(1) - 1).ok);
   const auto ptes = f.leaves;
-  CHECK(!f.arena.retire(false, f.bank, asid, f) && f.arena.owns(0));
+  CHECK(!f.arena.retire(false, f.bank, f) && f.arena.owns(0));
   CHECK(f.leaves == ptes && f.syncs == 1);
   f.timeout = true;
-  CHECK(!f.arena.retire(true, f.bank, asid, f) && f.arena.owns(0));
+  CHECK(!f.arena.retire(true, f.bank, f) && f.arena.owns(0));
   CHECK(!f.lookup(slotIova(0)).ok && f.delayed == 5000 && f.cleans == 2);
-  CHECK(!f.arena.map(0, pages.data(), 1, f.bank, asid, f));
+  CHECK(!f.arena.map(0, pages.data(), 1, f.bank, f));
   f.timeout = false;
-  CHECK(f.arena.retire(true, f.bank, asid, f) && !f.arena.owns(0));
+  CHECK(f.arena.retire(true, f.bank, f) && !f.arena.owns(0));
   CHECK(f.cleans == 2 && f.syncs == 3 && f.root == f.primarySnapshot);
   CHECK(f.lookup(kSplash).pa == kSplash);
   for (unsigned i = 0; i < smmu::kSlots; ++i) {
@@ -176,12 +179,12 @@ void boundaries(smmu::Stage stage)
   // when the attempt never reached any fetch pipe.
   f.expect(1, 1);
   f.timeout = true;
-  CHECK(!f.arena.map(1, pages.data(), 1, f.bank, asid, f) && f.arena.owns(1));
+  CHECK(!f.arena.map(1, pages.data(), 1, f.bank, f) && f.arena.owns(1));
   CHECK(f.lookup(slotIova(1)).pa == pages[0]);
   CHECK(!smmu::descWritable(stage, f.leaves[kSlotPages + 1]));
   CHECK(!f.lookup(slotIova(1) + kDmaPage).ok);
   f.timeout = false;
-  CHECK(f.arena.retire(true, f.bank, asid, f) && !f.arena.owns(1));
+  CHECK(f.arena.retire(true, f.bank, f) && !f.arena.owns(1));
   CHECK(!f.lookup(slotIova(1)).ok && f.root == f.primarySnapshot);
 }
 }  // namespace

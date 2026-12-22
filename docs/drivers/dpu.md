@@ -101,7 +101,7 @@ the live stream reset the SoC on Linux); the bank itself is reprogrammed in plac
    format is decided at run time from the survey: CBAR type 1 (stage 1, stage 2 bypass) → stage-1 descriptors and TCR/TCR2/MAIR0;
    type 0 (stage 2 only, translation off) → stage-2 descriptors (MemAttr normal NC, S2AP) and a VTCR-format TCR (SL0 level 1, PS);
    types 2/3, an AArch32 bank (CBA2R VA64 0), IDR0 without the stage, IDR2 without 4 KiB AArch64 tables: refused (copies).
-2. *Bank off* (SCTLR.M = 0, sheng's case): TTBR0 (the found ASID kept), TCR2, MAIR0, TCR; TTBR0/TCR read back (else: "the bank
+2. *Bank off* (SCTLR.M = 0, sheng's case): TTBR0 (its ASID = the bank's number, every leaf not-global: `package/include/PianoSmmuLeaf.h`), TCR2, MAIR0, TCR; TTBR0/TCR read back (else: "the bank
    ignores our writes", undone); FSR cleared (RESUME when stalled); TLBIALL + TLBSYNC + TLBSTATUS (bounded, never a zero store); then
    SCTLR = found − CFCFG + M + CFRE + CFIE (0xe0 → 0x61: a fault terminates, never stalls the display); M read back; FSR watched for
    50 ms of the display's own fetches; a fault (with FAR/FSYNR0 logged) undoes it all to the found values. *Bank on* (ABL's tables

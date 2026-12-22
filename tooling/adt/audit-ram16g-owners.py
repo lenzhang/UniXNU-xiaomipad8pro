@@ -74,7 +74,9 @@ SOURCES = {
                    'the running DT\'s IOMMU stream declarations; a declaration is not a live mapping'),
     # The optional DP arena uses L1[0] in the existing MDSS bank. The identity blocks use L1[2:4].
     'dpu-identity': ('package/PianoDpu/DpuSmmu.h',
-                     '4a449d5dcc30be0fab881bee444b91fc393e275d02be74ecf019ee921d2b3071',
+                     '9bd447adfbbe616fa7c2e76466c5f54df1b3be3451d4f9ab3fd85273c6e5871f',
+                     'reviewed 2026-12-22: the leaves are not-global and the bank takes its own number as ASID (PianoSmmuLeaf.h); '
+                     'the identity blocks\' addresses, sizes and access are unchanged. '
                      'reviewed 2026-12-17: fb7e74769 only adds an avoid bitmask to Slots::victim() for held recovery slots; identity recipe unchanged. '
                      'reviewed 2026-12-09: 2e18d2bfb only preserves the bank\'s TCR2 TBI bits and checks readback; identity recipe unchanged. '
                      'reviewed 2026-12-08 (IMPL-WP8): IMPL-WP3 replaced the fixed window constants with the kernel\'s PA domain '

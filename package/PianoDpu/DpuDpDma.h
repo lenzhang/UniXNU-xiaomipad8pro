@@ -48,7 +48,7 @@ class DmaArena {
   }
 
   template <class Io>
-  bool map(unsigned slot, const uint64_t *pages, unsigned count, const smmu::BankPlan &bank, uint16_t asid, Io &io)
+  bool map(unsigned slot, const uint64_t *pages, unsigned count, const smmu::BankPlan &bank, Io &io)
   {
     if (!ready() || slot >= kSlotCount || owns(slot) || !pages || !count || count > kMaxPages) return false;
     for (unsigned i = 0; i < count; ++i)
@@ -60,11 +60,11 @@ class DmaArena {
     for (unsigned i = 0; i < count; ++i) pte[i] = smmu::pageDesc(bank.stage, pages[i], false);
     io.clean(pte, count * sizeof(*pte));
     // On timeout the slot still owns the pin until a synchronized detach.
-    return smmu::invalidateLeaves(io, bank, asid, slotIova(slot), count);
+    return smmu::invalidateLeaves(io, bank, slotIova(slot), count);
   }
 
   template <class Io>
-  bool retire(bool fetchRetired, const smmu::BankPlan &bank, uint16_t asid, Io &io)
+  bool retire(bool fetchRetired, const smmu::BankPlan &bank, Io &io)
   {
     if (!fetchRetired) return false;
     for (unsigned slot = 0; slot < kSlotCount; ++slot) {
@@ -76,7 +76,7 @@ class DmaArena {
         io.clean(pte, span.pages * sizeof(*pte));
         span.cleared = true;
       }
-      if (!smmu::invalidateLeaves(io, bank, asid, slotIova(slot), span.pages)) return false;
+      if (!smmu::invalidateLeaves(io, bank, slotIova(slot), span.pages)) return false;
       span = {};
     }
     return true;

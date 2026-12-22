@@ -3057,8 +3057,7 @@ class Flipper {
   bool syncPrimarySlot(SmmuIo &io, unsigned slot, unsigned count)
   {
     if (!sharedContext) return smmu::tlbSync(io, plan.cb);
-    return smmu::invalidateLeaves(io, plan, smmu::installedAsid(found.ttbr0hi), smmu::windowIova(slot),
-                                  count + smmu::kGuardPages);
+    return smmu::invalidateLeaves(io, plan, smmu::windowIova(slot), count + smmu::kGuardPages);
   }
   static const char *routeName(Route r)
   {

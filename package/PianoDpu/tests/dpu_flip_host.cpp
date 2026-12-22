@@ -103,7 +103,7 @@ struct SmmuModel {
     regs[cb() + sm::kTcr] = 0x80000000;    // whatever the boot loader left
     regs[cb() + sm::kTcr2] = 0x00000000;
     regs[cb() + sm::kTtbr0Lo] = 0x12345000;
-    regs[cb() + sm::kTtbr0Hi] = 0x00030000;   // ASID 3
+    regs[cb() + sm::kTtbr0Hi] = 0x00030000;   // ASID 3: another bank's
     regs[cb() + sm::kMair0] = 0x0000ff44;
   }
   uint32_t rd(uint32_t off)
@@ -520,7 +520,7 @@ struct HostHw {
   void smmuWr64(uint32_t off, uint64_t value)
   {
     const uint64_t page = value & ((1ull << 44) - 1);
-    CHECK(sharedSmmu && off == smmu.cb() + sm::kTlbival && (value >> 48) == 3);
+    CHECK(sharedSmmu && off == smmu.cb() + sm::kTlbival && (value >> 48) == smmu.bank);
     CHECK(page >= (sm::kWindowBase >> 12) && page < (sm::windowIova(sm::kSlots + sm::kCursorSlots) >> 12));
     smmu.tlb.erase(page);
     ++leafInvalidations;
@@ -779,6 +779,7 @@ static void testTables()
     CHECK(!sm::lookup(t, 0x40000000).ok);                 // 1-2 GiB unmapped
     const uint64_t l1_3 = t.page(sm::kL1Page)[3];
     CHECK((l1_3 & sm::kAf) && sm::descWritable(stage, l1_3) && (l1_3 & 3u) == 1u && (l1_3 & sm::kXn));
+    for (unsigned i : {2u, 3u}) CHECK(bool(t.page(sm::kL1Page)[i] >> 11 & 1) == (stage == sm::Stage::s1));   // not-global
     if (stage == sm::Stage::s1) CHECK(((l1_3 >> 2) & 7u) == 0 && ((l1_3 >> 6) & 3u) == 1);   // AttrIndx 0, AP 01
     else CHECK(((l1_3 >> 2) & 0xfu) == 5 && ((l1_3 >> 6) & 3u) == 3);                    // MemAttr NC, S2AP RW
     // A surface in slot 1: 16 KiB pages, not contiguous.
@@ -789,7 +790,7 @@ static void testTables()
     bool all = true;
     for (size_t i = 0; i < a.pages.size(); i += 97) {
       const Walk p = sm::lookup(t, sm::slotIova(1) + uint32_t(i) * 4096 + 8);
-      all &= p.ok && p.pa == a.pages[i] + 8 && p.level == 3 && !sm::descWritable(stage, p.desc[2]);
+      all &= p.ok && p.pa == a.pages[i] + 8 && p.level == 3 && !sm::descWritable(stage, p.desc[2]) && bool(p.desc[2] >> 11 & 1) == (stage == sm::Stage::s1);
     }
     CHECK(all);
     const uint32_t end = sm::slotIova(1) + uint32_t(a.pages.size()) * 4096;
@@ -822,7 +823,7 @@ static void testTables()
       CHECK(sm::mapSlot(t, slot, many.data(), 16, 0x8c2000000ull, [&](const void *p, size_t n) { ram.clean(p, n); }, &why));
       const uint32_t iova = sm::windowIova(slot);
       const auto glyph = sm::lookup(t, iova);
-      CHECK(glyph.ok && glyph.pa == many.front() && !sm::descWritable(stage, glyph.desc[2]));
+      CHECK(glyph.ok && glyph.pa == many.front() && !sm::descWritable(stage, glyph.desc[2]) && bool(glyph.desc[2] >> 11 & 1) == (stage == sm::Stage::s1));
       CHECK(sm::lookup(t, iova + 19 * 4096).pa == 0x8c2003000ull && !sm::lookup(t, iova + 20 * 4096).ok);
     }
     sm::unmapSlot(t, sm::kSlots, [&](const void *p, size_t n) { ram.clean(p, n); });
@@ -862,7 +863,7 @@ static void testPlan()
     CHECK(!sm::planBank(m, 0x2000007f, smmu.rd(0x28), false).ok);            // no stage 1
     const sm::BankRegs found{0xe0, 0, 0x12345000, 0x00030000, 0x80000000, 0xff44, 0};
     const sm::BankRegs w = sm::wantRegs(p, found, 0x8c1000000ull);
-    CHECK(w.ttbr0lo == 0xc1000000u && w.ttbr0hi == 0x00030008u && w.tcr == 0x00800020u && w.tcr2 == 0x00038005u && w.mair0 == 0x44);
+    CHECK(w.ttbr0lo == 0xc1000000u && w.ttbr0hi == 0x00020008u && w.tcr == 0x00800020u && w.tcr2 == 0x00038005u && w.mair0 == 0x44);
     CHECK(w.sctlr == 0x61);   // 0xe0 without CFCFG, with M, CFRE, CFIE: sheng's 0x61
   }
   {   // translation on: only with the boot loader's tables verified
@@ -1032,8 +1033,9 @@ static void testBankOn()
   q.m = surveySmmu(2, [&](uint32_t off) { return q.smmu.rd(off); });
   CHECK(q.ready(true));
   CHECK(q.smmu.writes.size() > 3 && q.smmu.writes[0].first == q.smmu.cb() && q.smmu.writes[0].second == (0x1e5u & ~1u));   // off first
-  CHECK(q.smmu.rd(q.smmu.cb() + sm::kTtbr0Lo) == uint32_t(q.ram.pa) && (q.smmu.rd(q.smmu.cb() + sm::kTtbr0Hi) >> 16) == 5);   // ASID kept
-  CHECK(q.f.smmuStop("test") && q.smmu.rd(q.smmu.cb()) == 0x1e5 && q.smmu.rd(q.smmu.cb() + sm::kTtbr0Lo) == 0x9e000000);
+  CHECK(q.smmu.rd(q.smmu.cb() + sm::kTtbr0Lo) == uint32_t(q.ram.pa) && (q.smmu.rd(q.smmu.cb() + sm::kTtbr0Hi) >> 16) == q.smmu.bank);   // our ASID
+  CHECK(q.f.smmuStop("test") && q.smmu.rd(q.smmu.cb()) == 0x1e5 && q.smmu.rd(q.smmu.cb() + sm::kTtbr0Lo) == 0x9e000000 &&
+        q.smmu.rd(q.smmu.cb() + sm::kTtbr0Hi) == 0x00050000);   // and back as found
   q.hw.advance(9000);
   CHECK(q.dpu.lastFetch[0] == kSplash && q.smmu.onlyBankWrites());
 }
@@ -2952,8 +2954,6 @@ static void testSharedBankPrimaryRecovery()
   CHECK(r.ready());
   r.f.sharedContext = r.hw.sharedSmmu = true;
   const auto cb = r.smmu.cb();
-  // AS=0 ignores the upper byte of TTBR0.ASID. It must not be written to TLBIVAL.
-  r.f.found.ttbr0hi |= 0xa5000000u;
   const uint64_t dpPage = dp::slotIova(0) >> 12;
   r.smmu.tlb[dpPage] = 0x8c1000;
   r.smmu.writes.clear();
@@ -3533,7 +3533,7 @@ static void testTcr2Tbi()
     CHECK(readyCursor(r, true));
     const uint32_t cb = r.smmu.cb();
     CHECK(r.f.smmuOn && r.f.plan.pasize == 1 && r.smmu.rd(cb + sm::kTcr2) == 0x38061);
-    CHECK(r.hw.said("as found: sctlr 000000e0 tcr 80000000 tcr2 00000060") && r.hw.said("tcr2 00038061 ttbr0 00030008"));
+    CHECK(r.hw.said("as found: sctlr 000000e0 tcr 80000000 tcr2 00000060") && r.hw.said("tcr2 00038061 ttbr0 00020008"));
     overlay::RouteRefusal why;
     CHECK(r.f.cursorRoute(&why) && why.check == C::none && r.f.routeRefused[unsigned(C::smmuTcr2)].count == 0);
     Io io{r.smmu, &r.hw};

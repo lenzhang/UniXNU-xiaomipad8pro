@@ -960,8 +960,7 @@ bool mapDpDma(unsigned slot, uint32_t bytes, void *&pixels)
     if (!gDpFrames[slot]) {
       gDpFrames[slot] = memory;
       memory = nullptr;
-      const auto asid = smmu::installedAsid(gFlipper.found.ttbr0hi);
-      mapped = listed && count == pages && dpBankHealthy(io) && gDpArena.map(slot, list, count, gFlipper.plan, asid, io);
+      mapped = listed && count == pages && dpBankHealthy(io) && gDpArena.map(slot, list, count, gFlipper.plan, io);
       if (!mapped && !gDpArena.owns(slot)) completeDpFrame(slot);
     }
     const uint32_t frameAfter = gHw.rd(kMdp + kIntfBase + kIntfStride + kIntfFrameCount);
@@ -991,8 +990,7 @@ bool retireDpDma(bool fetchRetired)
   DpSmmuIo io;
   bool mapped = false;
   for (unsigned slot = 0; slot < kSlotCount; ++slot) mapped |= gDpArena.owns(slot);
-  const auto asid = smmu::installedAsid(gFlipper.found.ttbr0hi);
-  bool ok = !mapped || (dpBankOwned(io) && gDpArena.retire(fetchRetired, gFlipper.plan, asid, io));
+  bool ok = !mapped || (dpBankOwned(io) && gDpArena.retire(fetchRetired, gFlipper.plan, io));
   if (ok)
     for (unsigned slot = 0; slot < kSlotCount; ++slot)
       ok &= completeDpFrame(slot);
