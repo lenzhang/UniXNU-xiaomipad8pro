@@ -9,6 +9,7 @@
 #   KC_BASE    the Apple fileset KC (defaults to the selected line's pinned input, K27_KC or K273_KC)
 #   KC_LINE    k27 (default, vma2) or k273 (mac17j)
 #   KC_BUILDER explicit Python builder override. Legacy wrappers use an explicit PIANO_K27_TREE.
+#   PIANO_XHCI_ABI  reviewed AppleUSBXHCI fixture for the k273 donor (same fixture as PianoXhciHost)
 #   NATIVE     whitespace-separated native descriptors when none are given on the command line
 #   KC_NATIVE_PLACEMENT  best-fit (default) or first-fit. KC_NATIVE_CONST_TO_TEXT=1 moves
 #              relocation-free constants to __TEXT (docs/kc-space.md).
@@ -75,11 +76,18 @@ python3 "$PIANO_REPO/tooling/k27/check-native-kexts.py" --self-test >&2
 python3 "$PIANO_REPO/tooling/k27/check-native-kexts.py" "$PIANO_REPO" "$@" >&2
 export KC_NATIVE_PLACEMENT=${KC_NATIVE_PLACEMENT:-best-fit}
 KC_LINK_INPUT=$KC_BASE
-if [ -n "$LEGACY" ]; then
+if [ "$KC_LINE" = k273 ] || [ -n "$LEGACY" ]; then
   scratch=$(mktemp -d)
+  trap 'rm -f "$scratch/routed.bin" "$scratch/base.bin" "$scratch/base.bin.new"; rmdir "$scratch"' EXIT
+fi
+if [ "$KC_LINE" = k273 ]; then
+  KC_LINK_INPUT=$scratch/routed.bin
+  python3 "$PIANO_REPO/tooling/k27/xhci-abi.py" route-ir0 "$KC_BASE" --out "$KC_LINK_INPUT" \
+    --abi "${PIANO_XHCI_ABI:-$PIANO_REPO/data/usb-xhci/abi-26C5035r-mac17j.json}"
+fi
+if [ -n "$LEGACY" ]; then
+  python3 "$PIANO_REPO/tooling/k27/normalize-bluetooth-codeless.py" "$KC_LINK_INPUT" "$scratch/base.bin"
   KC_LINK_INPUT=$scratch/base.bin
-  trap 'for f in "$KC_LINK_INPUT" "$KC_LINK_INPUT.new"; do if [ -f "$f" ]; then unlink "$f"; fi; done; rmdir "$scratch"' EXIT
-  python3 "$PIANO_REPO/tooling/k27/normalize-bluetooth-codeless.py" "$KC_BASE" "$KC_LINK_INPUT"
 fi
 python3 "$BUILDER" "$KC_LINK_INPUT" "$KERNEL" "$OUT" --keep ${roots[@]+"${roots[@]}"} "${DI[@]}" --native "$@" > "${OUT%.bin}.log" 2>&1 \
   || { tail -20 "${OUT%.bin}.log"; exit 1; }

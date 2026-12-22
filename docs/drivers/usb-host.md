@@ -840,7 +840,7 @@ PianoUsbHost: attach: a client on the nub
 PianoUsbHost: attach: client AppleUSBXHCI, power state N
 PianoUsbHost: stage 33: watch of Apple's xHCI (registers from our side, interrupt counts, IOUSBHostDevice services)
 PianoUsbHost: Apple xHCI +0 s: USBCMD 0000000… USBSTS 0000000… PORTSC … … DCBAAP 0x… ERSTBA 0x… ERDP 0x…; power state N; USB devices 0 (last 0000:0000)
-PianoUsbHost: xHCI IRQ +0 s: below 4 GiB; interrupt SPI 133: N entries 0 strays 0 polls, N enables N disables
+PianoUsbHost: xHCI IRQ +0 s: below 4 GiB; interrupt SPI 133: N entries 0 strays 0 stalls 0 rescues, N watchdogs, N enables N disables
 PianoUsbHost: host summary: switch ok | probe PASS | nub up | AppleUSBXHCI attached | USB devices 0 (last 0000:0000) | interrupt SPI 133 | host kept
 ```
 
@@ -1083,8 +1083,10 @@ with active debug traffic. [Peripheral audit and gate](usb-device-debug.md#fix-i
 
 **Path** — PianoPower owns GLINK UCSI and reports connector 1 status plus current-generation board ACKs and own-bus guard
 configuration. The bounded level-4 handoff borrows the released DWC3 controller and its pinned SID `0x40` S1 domain. On A2,
-`PianoUsbHostNub` gives `PianoXhciHost` the register window and polled interrupt. Apple drives reset, addressing, hub routing
-and endpoint scheduling. After child and controller teardown, PianoDwc3 restores CDC/NCM on the same domain.
+`PianoUsbHostNub` gives `PianoXhciHost` the register window and interrupt source 0 on SPI 133. The 27.3 collection build routes
+Apple's transfer events to that interrupter, and the host watchdog services only a qualified completion stall. Apple drives
+reset, addressing, hub routing and endpoint scheduling. After child and controller teardown, PianoDwc3 restores CDC/NCM on
+the same domain.
 
 **Root cause / readiness** — An empty port leaves device contexts and active-endpoint shutdown unexercised. Real loans now
 require shared owner, own-bus and board ACK evidence, and keep event delivery running through Apple termination. A late
