@@ -572,7 +572,7 @@ void resolve_color(Writer& out, const tex::FormatInfo& f, const Surface& dst,
 enum class TilePhase { Load, Store };
 
 uint32_t transfer_tile(Writer& out, const Pass& pass, const Plan& plan, Rect region, TilePhase phase,
-                       bool drawless, bool binned, uint32_t pipe, uint32_t slot)
+                       bool drawless, bool binned, uint32_t pipe, uint32_t slot, CommandStream& stats)
 {
     uint32_t conditional_transfers = 0;
     for (uint32_t id = 0; id < plan.planes.size(); ++id) {
@@ -592,13 +592,20 @@ uint32_t transfer_tile(Writer& out, const Pass& pass, const Plan& plan, Rect reg
             condition = out.begin_visibility_test();
         }
         blit_window(out, region, !load || att->load == LoadAction::Load);
+        const uint64_t pixels = uint64_t(region.width) * region.height;
         for (uint32_t layer = 0; layer < pass.layers; ++layer) {
             const auto& plane = plan.planes[id];
+            const uint64_t multisample_bytes = pixels * plane.bytes_per_pixel;
+            const auto count_transfer = [&](uint64_t bytes) {
+                ++stats.transfer_events;
+                stats.transfer_bytes += bytes;
+            };
             if (load) {
                 const bool clear = att->load == LoadAction::Clear;
                 if (preserve_aspect(*att)) {
                     blit_window(out, region, true);
                     transfer(out, *att, id, plane, layer, pass.samples, BLIT_EVENT_LOAD, att->backing, pass.samples);
+                    count_transfer(multisample_bytes);
                     blit_window(out, region, false);
                 }
                 Surface clear_surface{};
@@ -606,15 +613,20 @@ uint32_t transfer_tile(Writer& out, const Pass& pass, const Plan& plan, Rect reg
                 transfer(out, *att, id, plane, layer, pass.samples,
                          clear ? BLIT_EVENT_CLEAR : BLIT_EVENT_LOAD,
                          clear ? clear_surface : att->backing, pass.samples);
+                if (!clear)
+                    count_transfer(multisample_bytes);
             } else {
                 if (resolves(att->store)) {
                     if (const auto* format = resolve_2d(att->format))
                         resolve_color(out, *format, att->resolve, pass, plan, plane, layer);
                     else
                         transfer(out, *att, id, plane, layer, pass.samples, BLIT_EVENT_STORE, att->resolve, 1);
+                    count_transfer(multisample_bytes / pass.samples);
                 }
-                if (stores(att->store))
+                if (stores(att->store)) {
                     transfer(out, *att, id, plane, layer, pass.samples, BLIT_EVENT_STORE, att->backing, pass.samples);
+                    count_transfer(multisample_bytes);
+                }
             }
         }
         if (gated) {
@@ -674,7 +686,7 @@ CommandStream build(const Pass& pass, const Resources& resources)
                 continue;
             uint32_t pipe = 0, slot = 0;
             select_tile(out, *layout, region, x, y, binned ? &*vsc : nullptr, pipe, slot);
-            const auto loads = transfer_tile(out, pass, *layout, region, TilePhase::Load, drawless, binned, pipe, slot);
+            const auto loads = transfer_tile(out, pass, *layout, region, TilePhase::Load, drawless, binned, pipe, slot, result);
             out.event(CCU_RESOLVE_CLEAN);
             out.packet(CP_WAIT_FOR_IDLE);
             out.call(resources.draw_ib);
@@ -684,7 +696,7 @@ CommandStream build(const Pass& pass, const Resources& resources)
                 out.end_visibility_test(valid);
             }
             out.packet(CP_WAIT_FOR_IDLE);
-            const auto stores = transfer_tile(out, pass, *layout, region, TilePhase::Store, drawless, binned, pipe, slot);
+            const auto stores = transfer_tile(out, pass, *layout, region, TilePhase::Store, drawless, binned, pipe, slot, result);
             if (loads || stores) {
                 result.transfer_visibility_masks[pipe] |= uint32_t{1} << slot;
                 result.conditional_transfers_per_tile = loads + stores;

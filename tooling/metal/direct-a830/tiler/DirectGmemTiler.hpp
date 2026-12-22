@@ -183,6 +183,7 @@ struct CommandStream {
     size_t thread_select_words = 0;
     std::array<uint32_t, num_vsc_pipes> transfer_visibility_masks{};
     uint32_t conditional_transfers_per_tile = 0;
+    uint64_t transfer_events = 0, transfer_bytes = 0;  // Encoded transfers and logical texel bytes.
 };
 
 // Emits an IB1 body for the initialized A830 graphics context. The caller owns
