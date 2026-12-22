@@ -103,15 +103,12 @@ those of its newest submit, never of another process's work.
     tu_dump_bo_init(dev, bo);
     TU_RMV(bo_allocate, dev, bo);
     *out_bo = bo;
-@@ -1521,6 +1576,8 @@
+@@ -1521,3 +1576,5 @@
     if (bo->map && bo->darwin_token)
        TU_RMV(bo_unmap, dev, bo);
     TU_RMV(bo_destroy, dev, bo);
 +   if (bo->never_unmap && !bo->darwin_token)
 +      darwin_writes_remove(bo->darwin_handle);
- 
-    struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
-    pthread_mutex_lock(&retire->lock);
 @@ -1774,6 +1831,46 @@
     }
     dw.inflight[dw.inflight_count++] = fence;
@@ -159,12 +156,10 @@ those of its newest submit, never of another process's work.
  }
  
  /* One kernel submission of up to NativeAdrenoAbiMaxBuffers indirect buffers; while the kernel's ring has no room (kIOReturnBusy, as msm
-@@ -1797,7 +1894,7 @@
+@@ -1797,5 +1894,5 @@
  #endif
     for (;;) {
        NativeAdrenoAbiSubmitReply reply = {};
 -      kern_return_t kr = dw_call(NativeAdrenoMethodSubmit, &req, sizeof(req), &reply, sizeof(reply));
 +      kern_return_t kr = darwin_submit_call(&req, &reply);
        if (kr == KERN_SUCCESS) {
-          *fence = (uint32_t)reply.fence;
-          return VK_SUCCESS;
