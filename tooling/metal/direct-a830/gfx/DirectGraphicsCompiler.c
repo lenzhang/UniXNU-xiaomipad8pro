@@ -393,8 +393,9 @@ add_layer_offset(nir_builder *b, nir_instr *instr, void *state)
 /* ir3 exports [[color(0), index(1)]] as output 1, the output of colour attachment 1. A pipeline
  * whose blend cannot read it (gfx_air_stage.second_output is 0) keeps it as a private variable, so
  * attachment 1 gets the function's own [[color(1)]] or keeps its contents, as on Apple's GPUs.
- * Where the blend may read it, a function that declares it and leaves it unassigned (Metal makes
- * that pipeline, with an undefined picture) exports zero: the blender always gets its input. */
+ * Where the blend may read it, a function that leaves it unassigned (Metal makes that pipeline,
+ * with an undefined picture) exports zero: NIR would drop the store of an undefined value, and
+ * the blender must always get its input. */
 static void
 place_second_output(nir_shader *nir, bool readable)
 {
@@ -403,12 +404,8 @@ place_second_output(nir_shader *nir, bool readable)
         if (!var->data.index)
             continue;
         found = true;
-        if (readable) {
-            var->constant_initializer = rzalloc(var, nir_constant);
-            var->constant_initializer->is_null_constant = true;
-        } else {
+        if (!readable)
             var->data.mode = nir_var_shader_temp;
-        }
     }
     if (found && readable)
         NIR_PASS(_, nir, nir_lower_undef_to_zero, NULL);
