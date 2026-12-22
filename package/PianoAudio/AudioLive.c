@@ -2777,6 +2777,9 @@ static uint32_t live_delay(const AudioLive *l)
     /* While sleeping in charger quiet, the PM caller's timeout is the
      * bound. The owner cannot send and only the local amp shutdown runs. */
     if (l->sleeping && l->held) return wait;
+    /* A clean Endfire fallback can retire the plan before the Mic releases
+     * its control gate. Run that local stop step without waiting for RX. */
+    if (l->mic_state == LiveStopping && !l->mplan.active) return 1;
     wait = plan_delay(l, &l->splan, now, wait);
     wait = plan_delay(l, &l->mplan, now, wait);
     wait = plan_delay(l, &l->xplan, now, wait);
