@@ -508,6 +508,11 @@ handler does nothing on this chip.
 - **Teardown.** The line is masked at the distributor, a handler that is already running is waited for, and only then do the
   clocks go. A handler that comes later touches no register (counted as `off-clock`).
 
+- **Kernel.** The driver needs `armcpu_spi_attach_masked` (`patches/armcpu/0007`) and `armcpu_spi_mask` from the kernel. The second is
+  not in any of our patches: it is part of the pinned ArmCpu source (`unixnu.lock`, `16040839b17e`). The older k27 kernels (0053 to
+  0065) export neither. The build checks the imports against the kernel in `K27_KERNEL` and stops
+  without one.
+
 One line per stream sums it up. In a good run `frame-done` = `frames` + `ae-frames` + `stale` + `late`, and everything from `stalls`
 on is 0: `irq sensor=1 line=csid0 interrupts= frame-done= frames= ae-frames= stale= late= stalls= restarts= lost= error-frames= bad=
 empty= off-clock= dropped=`. The attach line must read back 0xa005 (masked, edge, priority 0xa0).

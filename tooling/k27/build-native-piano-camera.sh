@@ -7,10 +7,12 @@
 # the import check. Inert without the boot argument piano-camera. PianoPower's SPMI observer and PianoKeyboard's cmd-db header are
 # included, not copied.
 #   environment: PIANO_K27_SDK (or legacy PIANO_K27_TREE), K27_OBJ (default k27-native-obj), CXX (host compiler, default c++),
-#                K27_KERNEL (for the import check; skipped when absent)
+#                K27_KERNEL (required: the very kernel the KC links, for the import check)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 . "$D/tooling/k27/k27-sdk-env.sh"
+# No kernel, no build: a skipped import check reads like a passed one. The log names the kernel that was checked.
+[ -f "$KERNEL" ] || { echo "Error: PianoCamera's import check needs the kernel the KC links: K27_KERNEL (now '$KERNEL')" >&2; exit 1; }
 P=$D/package/PianoCamera; O=$D/out/native-kexts/PianoCamera; G=$O/gen
 INC=(-I "$P" -I "$D/package/PianoPower" -I "$D/package/PianoKeyboard")
 mkdir -p "$O/host-tests" "$G"
@@ -59,5 +61,7 @@ done
 python3 "$D/tooling/k27/check-kext-stack.py" "$O/PianoCamera.o" csidInterrupt --max 256 --brief >&2
 # PianoA830's lock words (DRV-2, GCC votes) and the shared multimedia votes' words come from that kext (a library in
 # PianoCamera.json, linked before PianoCamera in configs/k27-native-kexts.txt), resolved by the KC link.
-[ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _sm8750_rpmh_drv2_owner --library-prefix _piano_rsc_irq_ \
-  --library-prefix _sm8750_gcc_vote_owner --library-prefix _piano_mm_votes --library-prefix _piano_spmi_words | cut -c1-160 >&2
+# From the kernel itself: ArmCpu's armcpu_spi_attach_masked (patches/armcpu/0007) and armcpu_spi_mask (in the pinned ArmCpu source).
+echo "PianoCamera: imports checked against $KERNEL (sha256 $(shasum -a 256 "$KERNEL" | cut -d' ' -f1))" >&2
+python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _sm8750_rpmh_drv2_owner --library-prefix _piano_rsc_irq_ \
+  --library-prefix _sm8750_gcc_vote_owner --library-prefix _piano_mm_votes --library-prefix _piano_spmi_words >&2
