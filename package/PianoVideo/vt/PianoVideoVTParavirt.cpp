@@ -28,6 +28,7 @@
 #endif
 #include "PianoVideoVTContract.h"
 #include "PianoVideoVTEncodeWire.h"
+#include "PianoVideoVTSamplePool.h"
 
 #include "PianoVideoVTClient.h"
 #include "../VideoDecodeControls.h"
@@ -369,29 +370,29 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length,
     }
     // The caller controls this shared mapping. Snapshot once and parse only the
     // private copy; a concurrent userspace mutation cannot change checked lengths.
-    uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(length));
+    auto snapshot = droidvm_vthost_sample_pool(host)->snapshot(uint32_t(length));
+    uint8_t *bytes = snapshot.data();
     if (!bytes) { IOLog("PianoVideoVT V5c: send-event decision snapshot-no-memory status %08x\n",kIOReturnNoMemory);return kIOReturnNoMemory; }
     memcpy(bytes, send->getBytesNoCopy(), length);
     vtwire::Header checked;
     if (!vtwire::header(bytes, uint32_t(length), checked)) {
         IOLog("PianoVideoVT V5c: send-event decision header-rejected status %08x\n",kIOReturnBadArgument);
-        IOFree(bytes, length); return kIOReturnBadArgument;
+        return kIOReturnBadArgument;
     }
     const bool trace = frameLogging();
     if (trace)
         IOLog("PianoVideoVT V5c: send-event type %08x flags %u request %llu bytes %llu decision snapshot\n",checked.type,checked.flags,checked.request,length);
     if (!contract::message(bytes, uint32_t(length))) {
         IOLog("PianoVideoVT V5c: send-event request %llu decision atom-layout-rejected status %08x\n",checked.request,kIOReturnBadArgument);
-        IOFree(bytes, length); return kIOReturnBadArgument;
+        return kIOReturnBadArgument;
     }
     bool owned = checked.type == vtwire::cc("decs") || checked.type == vtwire::cc("encs");
     for (unsigned i = 0; i < uuidCount; ++i) if (!memcmp(uuids[i], checked.uuid, 16)) owned = true;
-    if (!owned) { IOLog("PianoVideoVT V5c: send-event request %llu decision uuid-rejected status %08x\n",checked.request,kIOReturnNotPermitted);IOFree(bytes, length); return kIOReturnNotPermitted; }
+    if (!owned) { IOLog("PianoVideoVT V5c: send-event request %llu decision uuid-rejected status %08x\n",checked.request,kIOReturnNotPermitted); return kIOReturnNotPermitted; }
     uint32_t ids[MaxSurfaces];
     unsigned surfaceCount = 0;
     const bool strictPadding = pianovideo::vtencode::operation(checked.type) && piano_video_native_encoder_enabled();
     if (!contract::sidebandSurfaces(surfaces, count, strictPadding, ids, surfaceCount)) {
-        IOFree(bytes, length);
         return kIOReturnBadArgument;
     }
     const uint32_t seq = droidvm_vtpv_messages;
@@ -423,7 +424,6 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length,
         IOLog("PianoVideoVT V5c: send-event request %llu flags %u decision host-transport-rejected status %d summary pid %d refusals %u\n",checked.request,checked.flags,rc,ownerPid,since);
     else if (trace && !rc)   // a quiet refusal is not logged again under the frame log: its note was the first line or will be a summary
         IOLog("PianoVideoVT V5c: send-event request %llu flags %u decision %s status %d\n",checked.request,checked.flags,host?(rc?"host-transport-rejected":"host-dispatched"):"host-closed",rc);
-    IOFree(bytes, length);
     *status = uint64_t(int64_t(rc));
     if (rc) droidvm_vtpv_refused = droidvm_vtpv_refused + 1;
     return kIOReturnSuccess;

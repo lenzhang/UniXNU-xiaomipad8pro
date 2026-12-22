@@ -501,7 +501,7 @@ struct Transport {
     assert(!s->workerRunning && !s->native && !s->invalidateRequest && !s->guest.type);
     assert(s->frames.accepted == accepted && !s->frames.pending);
     assert(s->frames.retired == retired && s->frames.cancelled == accepted - retired);
-    for (const auto &in : s->inputs) assert(!in.bytes && !in.reply && !in.deadline);
+    for (const auto &in : s->inputs) assert(!in.storage.data() && !in.reply && !in.deadline);
     IOLockUnlock(s->lock);
     assert(ack(last) == -1);
     request(cc("-dec"), 93);

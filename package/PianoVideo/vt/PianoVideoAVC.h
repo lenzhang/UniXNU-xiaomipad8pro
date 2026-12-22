@@ -243,10 +243,12 @@ inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *p
   if (have && picture) *picture = first;
   return have;
 }
-inline uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t cap, const Config &c, bool prepend) {
-  if (!out || !accessUnit(p, n, c, nullptr, cap)) return 0;   // the staging cap is the AU bound in force
+// For a private AU already checked by accessUnit. Here cap bounds only the
+// destination, so subsequent AUs need no spare space for the parameter sets.
+inline uint32_t writeAnnexB(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t cap, const Config &c, bool prepend) {
+  if (!p || !out || !c.valid() || n < 6 || n > cap) return 0;
   const uint32_t prefix = prepend ? c.parameterBytes() : 0;
-  if (n > cap || prefix > cap - n || prefix + n > cap) return 0;
+  if (prefix > cap - n || (prepend && (c.spsBytes > sizeof c.sps || c.ppsBytes > sizeof c.pps))) return 0;
   uint32_t at = 0;
   const uint8_t start[4] = {0,0,0,1};
   if (prepend) {
@@ -255,10 +257,16 @@ inline uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t c
   }
   uint32_t in = 0;
   while (in < n) {
+    if (n - in < 5) return 0;
     const uint32_t len = uint32_t(p[in]) << 24 | uint32_t(p[in+1]) << 16 | uint32_t(p[in+2]) << 8 | p[in+3];
+    if (!len || len > n - in - 4) return 0;
     memcpy(out + at, start, 4); memcpy(out + at + 4, p + in + 4, len); in += len + 4; at += len + 4;
   }
   return at;
+}
+inline uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t cap, const Config &c, bool prepend) {
+  if (!out || !accessUnit(p, n, c, nullptr, cap)) return 0;
+  return writeAnnexB(p, n, out, cap, c, prepend);
 }
 inline bool normalized(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr, uint32_t cap = MaxAu) {
   if (!p || !c.valid() || n < 6 || n > cap) return false;

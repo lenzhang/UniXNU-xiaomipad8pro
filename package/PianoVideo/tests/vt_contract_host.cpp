@@ -459,8 +459,11 @@ struct TransportScript { virtual ~TransportScript() = default; virtual int answe
 static std::atomic<TransportScript *> transportScript{nullptr};
 extern "C" {
 bool droidvm_vthost_available() {return true;}
-void *droidvm_vthost_client_open(void *, bool (*)(void *, const uint8_t *, uint32_t), void *, int, vtclient::Identity) {return (void *)1;}
-void droidvm_vthost_client_close(void *) {}
+void *droidvm_vthost_client_open(void *, bool (*)(void *, const uint8_t *, uint32_t), void *, int, vtclient::Identity) {
+  return new pianovideo::SamplePool;
+}
+void droidvm_vthost_client_close(void *host) {delete static_cast<pianovideo::SamplePool *>(host);}
+pianovideo::SamplePool *droidvm_vthost_sample_pool(void *host) {return static_cast<pianovideo::SamplePool *>(host);}
 void droidvm_vthost_uuid_removed(void *, const uint8_t *) {}
 int droidvm_vthost_message(void *, const uint8_t *, uint32_t, const uint32_t *, unsigned) {
   if (TransportScript *script = transportScript.load()) return script->answer();
