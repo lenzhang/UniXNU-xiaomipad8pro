@@ -359,11 +359,19 @@ class ProbeBinaryTests(unittest.TestCase):
         fields = dict(f.split('=', 1) for f in lines[-1].split(': ', 1)[1].split())
         self.assertEqual(fields['text'], '')
         self.assertGreaterEqual(float(fields['idle_start_ms']), 0)  # IOHIDSystem's HIDIdleTime is readable here
-        self.assertEqual(fields['fallback'], '0')                    # ad hoc, no Bluetooth grant: never a Product fallback
+        self.assertEqual(fields['fallback'], '0')                    # the target names no IOHIDDevice: no Product fallback
         self.assertTrue(lines[-1].endswith(' fallback=0 bt_hid_seen=%s' % fields['bt_hid_seen']), lines[-1])
         fb = [l for l in lines if l.startswith('piano-bt-path1 hid-watch: fallback=0 ')]
         self.assertEqual(len(fb), 1, lines)
-        self.assertRegex(fb[0], r'name_source=(skipped|unauthorized) ')
+        # The fallback's name source depends on this Mac, not on the probe: skipped when no Bluetooth HID device exists;
+        # unauthorized when the responsible process has no Bluetooth TCC grant; bluetooth-unnamed when the ad hoc binary
+        # inherits a grant but IOBluetooth has no cached name for the target address (still no candidate). All keep
+        # fallback=0 with zero matching candidates.
+        fallback = dict(f.split('=', 1) for f in fb[0].split(': ', 1)[1].split())
+        self.assertRegex(fb[0], r'name_source=(skipped|unauthorized|bluetooth-unnamed) ')
+        self.assertEqual(fallback.get('candidates'), '0', fb[0])
+        if fallback['name_source'] != 'skipped':
+            self.assertEqual(fallback.get('name'), 'none', fb[0])
         for other in (l for l in lines if 'bt_hid_other=1' in l):   # a Mac with Bluetooth HID devices lists them, no address
             self.assertRegex(other, r' name=\S+ serial_form=\S+ serial_tail=\S+$')
 
