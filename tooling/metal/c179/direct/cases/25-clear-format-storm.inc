@@ -4,6 +4,9 @@
 } // namespace
 #include "tex/FormatCaps.hpp"
 #include <malloc/malloc.h>
+#if __has_feature(address_sanitizer)
+#include <sanitizer/allocator_interface.h>
+#endif
 namespace {
 
 namespace dm25Fixture {
@@ -157,9 +160,14 @@ Words submittedClear(size_t firstRecord)
 
 size_t mallocInUse()
 {
+#if __has_feature(address_sanitizer)
+    // Count live allocations without the sanitizer's allocator overhead.
+    return __sanitizer_get_current_allocated_bytes();
+#else
     malloc_statistics_t stats{};
     malloc_zone_statistics(nullptr, &stats);
     return stats.size_in_use;
+#endif
 }
 
 class StderrCapture {
@@ -305,9 +313,9 @@ static void dm25(id<MTLDevice> device, char** argv)
             "1000 clear refusals exceeded their time or diagnostic bound");
     require(after.boAllocatedBytes == before.boAllocatedBytes && after.boMaps == before.boMaps &&
             after.boImports == before.boImports && after.liveBOs == before.liveBOs &&
-            after.liveImports == before.liveImports && after.renders == before.renders &&
-            mallocDelta <= 8 * 1024 * 1024,
-            "clear refusal performed GPU work or leaked resources/allocations");
+            after.liveImports == before.liveImports && after.renders == before.renders,
+            "clear refusal changed GPU allocation, residency, or submit counts");
+    require(mallocDelta <= 8 * 1024 * 1024, "clear refusal leaked heap allocations");
 
     // The same queue and device remain usable after the refusal run.
     auto* validPass = [MTLRenderPassDescriptor renderPassDescriptor];
