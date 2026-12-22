@@ -23,7 +23,7 @@ struct PlanItem {
   uint16_t stop;     // piano-camera-stop (0: none)
 };
 
-// The images' arguments (tooling/k27/build-camera-test-images.sh), with the defaults readArgs gives the rest.
+// Named diagnostic steps override these fields and inherit the remaining defaults from readArgs.
 // (c2fx, the front on the minimal path, is gone: answered on 2026-11-13, camera.md 4.2 "After c2fx".)
 constexpr PlanItem kPlanItems[] = {
     {"c1b", 2, 1, 0, 0, 1, 2, 203},  {"c2f", 2, 2, 0, 0, 1, 2, 0},  {"c2r", 2, 1, 0, 0, 1, 2, 0},    {"c2rg", 2, 1, 1, 0, 1, 2, 0},

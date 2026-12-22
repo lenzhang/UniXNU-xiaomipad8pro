@@ -122,7 +122,7 @@ refusal), the arm64e objects of both kexts and their import checks against the p
    once with `machdep.piano_usbc.dp=0` (the ladder closes the route), by a boot with `piano-dp=0`, or the previous ESP. Keep the control
    and candidate hashes, merged arguments and boot identities with locally retained evidence. Share only sanitized diagnostics.
 
-[DP diagnostic image builder](../../tooling/k27/build-dp-test-images.sh) · [DP native build](../../tooling/k27/build-native-piano-dp.sh)
+[DP native build](../../tooling/k27/build-native-piano-dp.sh)
 
 ## Original DisplayPort design and bring-up plan (2026-11-11 to 2026-11-12)
 
@@ -438,26 +438,7 @@ a panic. `PianoDp: D6 fake display (...)` repeats the configuration in PianoDp's
 
 #### 8.2 The batched tablet test list
 
-Unattended boots first, then one attended session. RAM boots only, each from `fastboot boot` with `piano-reset-after` as the backstop
-(Ubuntu and ABL return on the next boot), the USB console capturing (`tooling/native/usb-console.py --capture SECS`) and the pstore
-mailbox read by the dump image (`tooling/native/native-loop.sh IMAGE out/ram-dp-dump/boot-piano-macos-ram-A-bundled.img`). Build
-(main checkout, after the merge): `PIANO_GPU=2 PIANO_VMM_PRESENT=0 tooling/k27/build-native-image.sh` (the KC with PianoDp and
-PianoA830, the Turnip stage, the vmm-present 0 ADT), then `tooling/k27/build-dp-test-images.sh` → `out/ram-dp-<name>/` and
-`out/ram-dp-dump/`. Every image carries the GPU profile (`piano-gpu=2 piano-gpu-delay=20 panic_on_crash_disabled=1`), `piano-usb=2`
-and `PIANO_FAST_BOOT=1`. The D6 images use `piano-dp-survey=0`, so they touch no DP hardware at all.
-
-| # | Image | Boot args (beyond the profile) | Owner | What the log must show | If it fails |
-|---|---|---|---|---|---|
-| 1 | `d1` (300 s) | `piano-power=1 piano-dp=1` | unattended | §8.1's D1 lines through `survey done: ... 0 stores`, then `stage 2` and the 3-minute status line; the login screen as without it | a stall after `gate:` or `qmp`: the last line names the block; boot 2–5 do not depend on it (they skip the survey) |
-| 2 | `d6a` (480 s) | `piano-power=1 piano-dp=1 piano-dp-survey=0 piano-dp-fake=180` + thumbnails | unattended | the nub's `2 display ports`; the `-ext` start lines; `hot plug 1, 180 s after the start`; then the verdict of §8.1 (extended / ignored / broken) and the `-ext` thumbnails | ignored → boot 3; broken → boot 3 too, then stop (the hot-plug path itself is the problem) |
-| 3 | `d6b` (420 s) | `... piano-dp-fake-boot=1` + thumbnails | unattended | two displays from WindowServer's start: `-ext` `display on` and swaps; extended or mirrored on the thumbnails | ignored here too → boot 4 (`primary`); works here but not in 2 → hot-plug needs more than `hotPlug_notify` (the fallback of §4.5: two displays fixed from boot) |
-| 4 | `d6c` (480 s) | `... piano-dp-fake=180 piano-dp-fake-primary=1` + thumbnails | unattended | as boot 2, with `primary 1` in the `-ext` D6 line | still ignored: the paravirt-type IOMFB may not extend at all → the hardware mirror (D5b) is the plan, §10.1 answered "no" |
-| 5 | `d6d` (660 s) | `... piano-dp-fake=180 piano-dp-fake-unplug=30 piano-dp-fake-cycles=5` + thumbnails | unattended, only after 2 or 3 passed | five `hot plug 1` and four `hot plug 0`, the `-ext` swaps stopping and resuming, the panel's swaps throughout, no WindowServer restart | the cycle that broke and what the panel did (D7's robustness question, early) |
-| 6 | `d2` (1200 s) | `piano-power=2 piano-power-write=0 piano-dp=1` | **attended**: the owner, a USB-C monitor (pin C/E), a USB-C dock with power (pin D) or a USB-C-to-DP adapter | booted on the Mac's cable (`mca: USB-C port notifications enabled`, perhaps a first USB-only event), then within the 20 minutes: Mac cable out; monitor in, out; monitor in turned over; dock in (charging through it), out; adapter in, out; Mac cable back before the reset so the loop reads the dump. Per plug: attach, `DisplayPort alt mode entered: pin X`, `HPD high`, the orientation; per unplug: `HPD low`, detach. Compare with Ubuntu's `pmic_glink_altmode` view of the same plugs (orientation, pin, HPD) | `port notifications NO ANSWER` → the owner is not served (charging.md §5e); no `PianoDp: event` while PianoPower logs notifications → the fan-out; `not decoded: not 32 bytes` → record the bytes (the firmware's layout differs from Linux's) |
-
-D1 and the D6 boots are independent: D6 needs neither D1 nor any DP code, and runs first if the session is short. With a monitor on
-the port there is no USB console: boot 6 is read from the dump image (the pstore mailbox), and the tablet runs from its battery except
-on the dock (`piano-power-write=0`: the DSP keeps its own input limit, as image G2 showed about 400 mA drawn, so a dock barely charges).
+The release proof checks the installed DisplayPort path and USB return during an attended dock and sink session.
 
 ### 9. Fallback
 

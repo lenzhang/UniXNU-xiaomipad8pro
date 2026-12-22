@@ -425,8 +425,7 @@ Run 2026-11-11 (on the owner's sources, offline): `ROM configuration: 66 files o
 invented; level 2's log shows whether the PD asks for `/sys/devices/soc0` (then a `--soc0` file from the SoC's identity).
 
 **A RAM test image that carries the pack** (built 2026-11-11, host-tested; no ESP write, nothing committed): `PIANO_SENSOR_PACK=PACK`
-for `tooling/bootimg/build-ram-images.py` (also through `build-native-image.sh`, which then makes the images' ADT with the GpuAddon slot
-as `out/adt/piano-k27-addon.adt`, and `tooling/k27/build-sensor-test-images.sh`, §8.1) puts the pack, zlib-compressed, as the one entry
+for `tooling/bootimg/build-ram-images.py` or `build-native-image.sh` puts the pack, zlib-compressed, as the one entry
 `sensors/piano-sensors.pack` of UniXNU's boot addon container (`package/PianoSensors/tools/sensor_addon.py`; the layout of UniXNU's
 `scripts/make-gpu-addon.py`) into the payload as `Payloads/kernel.macho.gpuaddon`. DarwinBoot copies that file into the kernel's memory
 and fills the ADT's `/chosen/memory-map` `GpuAddon` {address, size} (the k27 kernel has no GPU addon of its own: the slot is free
@@ -732,31 +731,7 @@ Fails safe: everything stops at the first guard event; a reboot returns to the t
 
 #### 8.1 The batched tablet test (S1-S4 in one attended session)
 
-Prerequisites: PianoPower level 2 healthy on this kernel (the DSP up, `charger_pd 0x1fffffff`, no fatal), the cable to the Mac, a
-charged battery, the cover, a lamp. The pack is made on the Mac from the owner's sources (§5b) and either carried by every test image
-(the default: `PIANO_SENSOR_PACK`, §5b) or put on the installed ESP by the owner's maintenance session (`SENSOR_PACK=esp`).
-
-```sh
-python3 package/PianoSensors/tools/make-sensor-pack.py --registry-tar ... --rom-config ... --out out/sensors/pack.bin   # §5b
-KB=$(tooling/k27/build-native-piano-keyboard.sh | tail -1)       # the cover's kext: piano-keyboard-attached, -hall
-PIANO_EXTRA_KEXTS=$KB PIANO_GPU=2 PIANO_VMM_PRESENT=0 K27_KERNEL=$PIANO_K27_TREE/out/k27/kernel-k27-0063-native.macho \
-  tooling/k27/build-native-image.sh
-tooling/k27/build-sensor-test-images.sh           # out/ram-sensors-<step>/ (SENSOR_PACK=out/sensors/pack.bin, or =esp)
-```
-
-Each step is `fastboot boot out/ram-sensors-<step>/boot-piano-macos-ram-A-bundled.img`; its timed reset lands in ABL fastboot, and
-`out/ram-sensors-dump/` reads the run's log before the next. Every image: `piano-power=2`, the GPU profile, the USB console and root
-shell, the buttons, Data volatile. Run in this order and stop at the first guard strike (`piano-sensors-guard off`), DSP fatal,
-charger generation change or failed pass; the tablet's normal boot is a reboot away.
-
-| Step | Image | Do (root shell: `ioreg -rc PianoSensors -l \| grep piano-sensors`) | Pass |
-|---|---|---|---|
-| S1 | `s1` | wait 10 min | §8's S1 row; `-pack` `ok: ... registry ...; from the RAM image` (or `from the ESP`) |
-| S2 | `s2` (`s2b4` only if the attach was refused) | wait 15 min | §8's S2 row |
-| S3 | `s3` | wait 10 min | §8's S3 row; `-types` ambient_light `found 1: ... on change`, accel `found 1: ... streaming` |
-| S4 | `s4` (`-als=2 -rotate=2`: no consumer needed) | a lamp off and on; off the stand: each edge up in turn, then flat; the cover attached and detached; `pmset displaysleepnow` and a key, 20 times | `-lux` follows the lamp within 2 s; `-edge` names the four edges right (else `piano-sensors-axes`, Ubuntu's table) and `none` flat; `accel: off (cover attached)` and on again; a `first sample` line after every wake; `-streams` 0 unanswered, 0 errors; no strike, the charger generation unchanged after 20 min |
-| S4c | `s4c` (the consumers decide) | the lamp again; `piano-backlight-percent` (manual), then `piano-backlight-auto` 1 (setProperties, backlight.md §5) | the backlight follows the lamp within 2 s; manual: `light: off`, `-streams` `consumer: PianoBacklight is in manual mode`; automatic again: a first sample at once |
-| S4z | `s4z` (k27 0062: three test sleeps) | nothing: the sleeps come every 120 s | before each sleep `streams: ready for the sleep after N ms` with N below 800 and no `ports closed`; after each wake `streams: awake` and fresh sessions; the room's level at once |
+Installed-profile sensor checks exercise ambient light, orientation and cover-aware suspend and wake with the calibrated pack.
 
 #### 8.2 The first S2 (2026-11-14) and the s1b probe
 

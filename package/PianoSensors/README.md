@@ -40,7 +40,7 @@ facts, the ladder, the properties and the pack's commands: `docs/drivers/sensors
 Build: `tooling/k27/build-native-piano-sensors.sh` (host tests, copy checks, objects, import check). Tests alone:
 `python3 package/PianoSensors/tests/run-host-tests.py` (ASan/UBSan, synthetic inputs only; the loader test needs mtools). The pack holds a unit's calibration:
 build it only from the owner's own tablet, under the ignored `out/` or `private/`; it is never committed. A RAM test image may carry
-it (`PIANO_SENSOR_PACK`, `tooling/k27/build-sensor-test-images.sh`); such an image is as private as the pack. Sources and licences: `UPSTREAM`,
+it via the shared image packer's `PIANO_SENSOR_PACK` setting; such an image is as private as the pack. Sources and licences: `UPSTREAM`,
 `LICENSE` (BSD-2-Clause-Patent).
 
 ## B3 offline sensor model

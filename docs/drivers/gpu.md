@@ -252,8 +252,7 @@ the 13T's header: only digests, SoC 639 and bin 1's length differ); (2) `stage-p
 ignored `out/native-kexts/PianoA830/firmware`, `.incbin` from there; firmware is never committed); (3) `run-a830-host-tests.py`
 (45 upstream and 44 macOS pass with `test_a830idle` and `test_a830suspend`, then the board's `test_llcc_island` and `test_gpu_ceiling`; known: `test_sha256` SQE/AQE/ZAP against the 13T's built-in pin table, `test_a830regs` needs upstream's unpublished
 `docs/inputs`, `test_userclient` asserts iPadOS names in the macOS pass, which has its own list check); (4) objects, coalescing,
-import check. Image: `PIANO_EXTRA_KEXTS=$(tooling/k27/build-native-piano-a830.sh | tail -1) PIANO_EXTRA_ARGS="piano-gpu=1" tooling/k27/build-native-image.sh`;
-ladder: `tooling/k27/build-gpu-ladder.sh` (out/ram-gpu/s1..s9, full).
+import check. The installed-profile release proof covers GPU fault and performance checks.
 
 ### 8. Hardware test plan and results
 

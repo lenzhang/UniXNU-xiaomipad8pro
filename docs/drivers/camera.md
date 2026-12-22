@@ -781,45 +781,7 @@ Write), the objects (with the generated tables' header), the import check (Piano
 
 #### 8.1 The images
 
-`tooling/k27/build-camera-test-images.sh` (the GPU profile of the other test images: PianoA830, the Turnip stage, `vmm-present 0`,
-the USB console, `piano-reset-after` as the backstop, the Gunyah watchdog behind it; `CAM_PROFILE=plain` for a KC built without the
-GPU path):
-
-```sh
-PIANO_GPU=2 PIANO_VMM_PRESENT=0 tooling/k27/build-native-image.sh   # the KC with PianoCamera
-tooling/k27/build-camera-test-images.sh                              # out/ram-cam-<name>/ for c1 c1x c1b c2f c2r c2rg c2r24 c3rp c3r c3rs c3f cplan cae
-# (or: PIANO_A830_METAL=0 PIANO_VMM_PRESENT=0 tooling/k27/build-native-image.sh, then CAM_PROFILE=plain tooling/k27/build-camera-test-images.sh)
-python3 tooling/native/usb-console.py --capture 1000 &               # then each image: tooling/native/native-loop.sh out/ram-cam-c1/boot-piano-macos-ram-A-bundled.img
-grep -a "PianoCamera" logs/usb-console/<newest>-port0.txt
-```
-
-| Image | Arguments (besides the profile's) | Unattended | What it settles |
-|---|---|---|---|
-| `c1` | `piano-camera=1 piano-camera-delay=20` | **yes** | the survey: CAMCC/MCLK readable at the boot rails, the rails' PPIDs, the pins, the SMMU (**passed**, §8.4) |
-| `c1x` | `piano-camera=1 piano-camera-cc=0 piano-camera-mclkcc=0 piano-camera-delay=20` | **yes** | only if `c1` hangs after its `gcc:` line: the rest of the survey without the clock controllers |
-| `c1b` | `piano-camera=2 piano-camera-sensor=1 piano-camera-stop=203 piano-camera-delay=20` | **yes** (c1 passed) | c1's re-test: level 2's steps 201-203 only (CAMCC's domains voted, GCC's three camera branches enabled), the `step 202: the controllers ...` lines (CAMCC's GDSCs, branches, sources, PLLs; the MCLK controller; TITAN_TOP's state) that c1 could not read, then everything as found: no rail, pin, CAMCC or CCI store |
-| `c2f` | `piano-camera=2 piano-camera-sensor=2 piano-camera-delay=20` | **yes**, after `c1` passed | the front: rails, software I2C, 0x5632; since c2f with GCC's camera XO and TITAN_TOP (its DT power domain; CAMCC's domains voted, the camera AHB): the rear's c2r path minus CCI0 (failed 11-12 before that: MCLK4, §8.4) |
-| `c2r` | `piano-camera=2 piano-camera-sensor=1 piano-camera-delay=20` | **yes**, after `c1` passed | the rear over CCI0 (TITAN_TOP, XO clocks), 0x38e1 (**passed**, §8.4) |
-| `c2rg` | `piano-camera=2 piano-camera-sensor=1 piano-camera-rear-bus=1 piano-camera-delay=20` | **yes** | the rear over software I2C (separates CCI0 from the sensor when `c2r` fails) |
-| `c2r24` | `piano-camera=2 piano-camera-sensor=1 piano-camera-mclk24=1 piano-camera-delay=20` | **yes** | the rear with Linux's 24 MHz MCLK (the MCLK PLL) (**passed**, §8.4) |
-| (later) | `piano-camera=2 piano-camera-cycles=20` | yes | 20 power cycles of both, no leak |
-| `c3rp` | `piano-camera=3 piano-camera-sensor=1 piano-camera-stop=312 piano-camera-delay=20` | **yes**, after `c2r24` passed | level 3 prepared to the sensor's tables and controls, stopped before the stream-on table: PLL0's lock, the clocks, the SMMU window, CSID-lite0's reset, the versions, the CSIPHY; then the full power-down: **the test of the fixed power-down** (11-12 before it: the abort, §8.4); look for `smmu: group 5's S2CR left at fault`, `power down complete`, `done: level 3` |
-| `c3r` | `piano-camera=3 piano-camera-sensor=1 piano-camera-delay=20` | **yes**, after `c3rp` passed | the rear's colour bars: two frames with their times, the band pattern, the stride, the rows, the guard |
-| `c3rs` | `piano-camera=3 piano-camera-sensor=1 piano-camera-pattern=0 piano-camera-frames=4 piano-camera-delay=20` | **yes**, after `c3r` | the rear's scene: four frames, the means with the room light |
-| `c3f` | `piano-camera=3 piano-camera-sensor=2 piano-camera-delay=20` | **yes**, after `c2f` and `c3r` | the front's scene over CSIPHY4 |
-| `cplan` | `piano-camera=3 piano-camera-plan=c3rp,c2f,c3r,c3rs,c3f piano-camera-delay=20` | **yes** | the ladder on one boot in its gated order, each with its image's arguments, the next only after a complete power-down (`CameraPlan.h`; host-tested on c1's board model: five runs, the same free SMMU group and bank each time, everything as found after the last). Ran 2026-11-13 with c2fx in c2f's place (§8.4) |
-| `c5` | `piano-camera=5 piano-camera-plan=c3r,c3rs,c3f piano-camera-grab=1 piano-camera-delay=20 piano-usb-shell=1` (the root shell on USB port 1 for the PPMs), the userland's seed (`CAM_SEED=out/userland/stage/scratch-data.img CAM_TRUST=out/userland/stage/kernel.macho.trustcache`) | **yes** | **cae's plan first** (its whole report before anything new runs), then level 5's first version (§4.5.1): `piano-camera-grab`'s boot job captures the front, then the rear, through the user client; its lines and thumbnails on the console (`tooling/camera/console-thumb.py`), the PPMs in /private/var/tmp. One boot answers cae and c5; cae alone is the fallback when c5's userland or user client fails |
-| `cae` | `piano-camera=3 piano-camera-plan=c3r,c3rs,c3f piano-camera-delay=20` | **yes** | the exposure loop on both scenes: the rear's colour bars first (the stream's regression check after the loop's rework), then the rear's and the front's scenes, each from its driver's defaults to 160 above black, a non-flat histogram where light reaches the sensor (§8.2 "cae") |
-
-Each runs `piano-reset-after=300`. The order is `c1` → (`c1x`) → `c1b` → `c2f` → `c2r` → `c2rg`/`c2r24` as needed → `c3rp` → `c3r` →
-`c3rs` → `c3f`. **Rebuild the c2 images from this commit on**: images built before it wait at step 201 for CLK_OFF on the
-hardware-gated AHB branches c1 found and stop there (harmlessly: `FAILED at step 201: a GCC branch did not run`, power down
-complete). **The next queue (from the c2f/c3 fixes on, 2026-11-12 evening)**: `c3rp` → `c3r` → `c2f` → `c2fx` → `c3rs` → `c3f`
-(c3rs after c3r showed frames; c3f after c2f passed). Images built before these fixes abort in level 3's power-down (c3rp/c3r) and
-fail the front at MCLK4 (c2f): rebuild them. **Images built between those fixes and the stack fix of 2026-11-13** (§4.3 "After the
-c3rp of 2026-11-13") overflow the camera thread's kernel stack at step 201 (c3rp 5ca512344610b166): rebuild them too. Since the
-stack fix the five of that queue also run on one boot, `cplan`: run it first; when it stops early (its `plan: stopped after` line,
-or a reset), the separate image of the first item it did not finish takes the next boot.
+Camera qualification uses the installed-profile camera path and the current camera capability checks.
 
 **Why level 2 is safe unattended** (and what could go wrong). What it changes: five LDO votes that, in the boot DT, supply nothing
 but the cameras (L6B/L7B also the disabled VCM), at the DT's exact voltages, each read back (any other voltage: off at once); ten

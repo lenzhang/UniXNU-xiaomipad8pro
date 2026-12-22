@@ -78,8 +78,7 @@ level 6 the speaker graphs with a silent stream and the microphone graphs opened
 `piano-audio-tone=1`. New on 11-12 (§8.9): **level 8** the macOS Speaker on the DSP (the speaker plan comes up with the first sound and
 goes down after 3 s without one; gain 160 and full scale at -20 dBFS), **level 9** the daily level (gain up to 231, full scale up to
 -1 dBFS, the kernel's master volume and mute), **level 10** the Mic (the capture plan with the VA macro's DMIC path); and the preset is
-now a pin of the shared firmware loader, so a RAM image carries it in its addon and no ESP write is needed (§10.3). The batched
-tablet test list: §8.8; the images: `tooling/k27/build-audio-test-images.sh`. Template: `README.md`.
+now a pin of the shared firmware loader, so a RAM image carries it in its addon and no ESP write is needed (§10.3). See §8.8 for the release coverage.
 
 ### 1. Purpose and gate
 
@@ -271,8 +270,7 @@ Descriptor `tooling/k27/kext/PianoAudio.json` (`com.unixnu.driver.PianoAudio`), 
 functions by name; `tooling/k27/build-native-image.sh` links it into every native KC (inert). Measured 2026-11-12 with levels
 8-10 and the pin: `PIANO_A830_METAL=0 tooling/k27/build-native-image.sh` links 23 native kexts, none from outside this repository
 (`check-native-kexts.py`: the self-test, the descriptors, the KC log), PianoAudio 1343 pointers, the collection's pins
-`PianoAudio/fs19xx.fsm` and `PianoVideo/vpu35_4v.mbn`; `verify-ram-images.py` PASS; `build-audio-test-images.sh amp graphs`
-built both images with `firmware: 2 of 2 pinned file(s) in the addon` and verified them (PASS).
+`PianoAudio/fs19xx.fsm` and `PianoVideo/vpu35_4v.mbn`. Both the amp and graphs images verified two pinned firmware files in their addons.
 `tooling/persist/build-esp.py` places the pinned preset at `EFI/UniXNU/firmware/PianoAudio/fs19xx.fsm` by itself (it stops when it
 is not staged, unless `--allow-missing-firmware`); `--audio-preset FILE` still stages a copy at the older path (§10.3).
 
@@ -450,12 +448,7 @@ with the stock size of 4348 bytes and SHA-256, and
 `tooling/k27/build-native-piano-audio.sh` stages it by itself into the ignored `out/firmware/PianoAudio/fs19xx.fsm` for the kext's
 pin (`PIANO_AUDIO_PRESET=FILE` names another copy, and the build stops if the file fails the stock identity check).
 A RAM image built with `PIANO_FW_ADDON=1` then carries it in its addon (the loader takes it from there before the ESP), so no ESP
-write is needed; `tooling/k27/build-audio-test-images.sh` builds the images of §8.8 that way. Without any copy level 5 still probes,
-then fails with `preset: none: ...` and holds the four in reset. Level 5 needs no DSP, so its first run is without one:
-
-```sh
-tooling/k27/build-audio-test-images.sh amp    # piano-audio=5 piano-audio-dsp=0, 300 s, the preset in the addon: out/ram-au-amp/
-```
+write is needed. Without a preset, level 5 reports `preset: none: ...` and holds the four amplifiers in reset.
 
 Expected (the level 1 lines first; then):
 
@@ -487,10 +480,6 @@ either way: the reset lines (the `reset ...` lines' "as found" and the level-1 v
 idle` word).
 
 #### 8.6 Level 6: the graphs with silence, the microphone graphs opened and closed
-
-```sh
-tooling/k27/build-audio-test-images.sh graphs   # piano-power=2 piano-power-write=0 piano-audio=6, 600 s, the preset in the addon
-```
 
 Expected after levels 4 and 5 (as above, now on the DSP link):
 
@@ -533,15 +522,7 @@ the DT's masked entry: level 6 fails with no SMMU write; `piano-audio-smmu=0` th
 
 #### 8.7 Level 7: the tone walk (attended: someone listens)
 
-Charged battery, cable attached, the tablet flat on a table, someone listening within a metre; nothing plays without
-`piano-audio-tone=1`:
-
-```sh
-tooling/k27/build-audio-test-images.sh tone     # ... piano-audio=8 piano-audio-tone=1, 1800 s: the walk, then level 8 (§8.9)
-```
-
-(`piano-audio=7 piano-audio-tone=1` stops after the walk; the `tone` image goes on into level 8, so the same attended boot also
-checks the desktop's sound.)
+The tone walk requires an attended run on a charged tablet with the cable attached and `piano-audio-tone=1`.
 
 Expected after levels 4-6:
 
@@ -567,29 +548,7 @@ and powered down at that moment. Only one speaker: `piano-audio-tone-mask=1` (TL
 
 #### 8.8 The batched tablet test list (levels 1-10)
 
-One boot each, in this order; read each run's log before the next (`tooling/native/usb-console.py`, or `grep PianoAudio` in the run's
-`xnu-console.txt`), stop at the first failure and keep its log. RAM boots, cable attached, charged battery, `PIANO_RESET_AFTER` as the
-backstop. Runs 1-3 were built as `PIANO_EXTRA_ARGS="..." PIANO_RESET_AFTER=S tooling/k27/build-native-image.sh`; from run 4 on
-`tooling/k27/build-audio-test-images.sh NAME` builds them (`out/ram-au-NAME/`, the preset in the image's addon, verified), from a KC
-of `PIANO_A830_METAL=0 tooling/k27/build-native-image.sh` (the build that also stages the preset). No ESP write is needed (the old
-run 0, `build-esp.py --audio-preset`, is not: the pin and the addon replace it).
-
-| # | Image / arguments | S | Attended | What it shows | Pass (expected lines) | Result |
-|---|---|---|---|---|---|---|
-| 1 | `piano-usb=2 piano-audio=1` | 300 | no | level 1 (§8.1): the hand-over state of the pins and SMMU | the survey lines; `verdict: ...` | **passed 11-12 (audio1)**: the four reset lines not driven by the SoC (read 0), the interrupts 1, the hub pins on GPIO without pulls (read 0), the TDM pins on GPIO, no SMMU entry for 0x1001/0x1041 |
-| 2 | `piano-usb=2 piano-power=2 piano-power-write=0 piano-audio=3` | 600 | no | levels 2-3 (§8.2-8.3) | `dsp: APM ready (status 1) after N queries from port 0x1 (set 0, Ubuntu)`; `devices: Speaker and Mic as IOAudio2Devices ...` | **passed 11-12 (au2)**: APM ready after 1 query from port 0x1, 22 ms; inbox dropped 0; PianoPower: 0 fatal, link generation 0, quiet raised for the charger and released; the devices published (also audio3 without the DSP) |
-| 2b | only if 2 gave `no answer within 300 s`: `... piano-audio=2 piano-audio-ports-try=1` | 600 | no | which GPR port set the DSP serves (§10.10) | `APM ready ... from port ...` | not needed: set 0 (Ubuntu's) answers |
-| 3 | `piano-usb=2 piano-power=2 piano-power-write=0 piano-audio=4` | 600 | no | level 4 (§8.4): the clocks are granted and released | `level 4: passed`; the CORE_ID line with "a VA macro"; PianoPower's lines unchanged | queued (au3) |
-| 4 | `amp`: `piano-audio=5 piano-audio-dsp=0` | 300 | no | level 5 alone (§8.5): the bus, the four, the preset from the addon, no DSP | `preset: ... from the boot's addon ... the stock file`; DEVID 0x2900 x 4; `level 5: passed`; `held in reset` | |
-| 5 | `graphs`: `piano-power=2 piano-power-write=0 piano-audio=6` | 600 | no (nothing is powered up) | levels 4-6 (§8.4-8.6): the clocks, the amplifiers configured, the graphs, the bypass, the slice, silence, the mic graphs | `level 6: passed`; every period returned; CLKS in the amplifiers' STATUS | |
-| 6 | `tone`: `... piano-audio=8 piano-audio-tone=1` (and the desktop drivers) | 1800 | **yes: someone listens** | level 7 (§8.7): the walk; then level 8 (§8.9) in the desktop | four tones TL, TR, BL, BR (by ear); `level 7: passed`; then `say hello` heard quietly from all four; `live: speaker: ... down` 3 s after | |
-| 7 | `desktop`: `... piano-audio=9 piano-audio-gain=176 piano-audio-ceiling=6` | 3600 | yes, first time | level 9 (§8.9): the daily level, the HAL's volume | music at a normal level; the volume slider and keys change it; no click at start or stop | |
-| 8 | `mic`: as 7 with `piano-audio=10` | 3600 | yes | level 10 (§8.9): the Mic | a Voice Memos recording of speech plays back; `tools/mic-capture-check.py` on a recording | |
-
-Add `AU_PORTS=N` (`piano-audio-ports=N`) when run 2b chose a set and `AU_SWAP=1` (`piano-audio-i2c-swap=1`) when level 5 swapped the
-lines. The builder keeps the other DSP clients and SMMU users out of these boots (no `piano-sensors>=2`, no `piano-wifi>=3`: §10.13).
-Afterwards, with `piano-power-write=1` (PianoPower's normal writes) once, run 5 again: the graphs with the charger configured as in
-daily use; and run 7 for an hour unattended with a playlist (the clocks' slips, the amplifiers' group check over time).
+The installed-profile release proof exercises speaker playback and microphone capture with the staged firmware.
 
 #### 8.9 Levels 8-10: the macOS devices on the DSP
 

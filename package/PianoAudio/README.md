@@ -30,8 +30,7 @@ client of it (`package/include/PianoAdspContract.h`) and never starts, stops or 
 
 Every DSP command goes out one at a time with its answer checked, the first error undoes what was done in reverse, and any change in
 PianoPower's health stops everything without another DSP command, the amplifiers muted, powered down and held in reset at once.
-On the tablet so far (11-12): levels 1-3. Design, hardware facts, the ladder, the macOS side and the test plan (§8.8 the batched
-tablet test list, `tooling/k27/build-audio-test-images.sh` its images): `docs/drivers/audio.md`.
+See [the driver guide](../../docs/drivers/audio.md) for hardware details, bring-up results and installed-profile release coverage.
 
 | File | What |
 |---|---|
