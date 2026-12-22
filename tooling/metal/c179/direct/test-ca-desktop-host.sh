@@ -114,6 +114,13 @@ flags=(-target "$arch-apple-macos14.0" -O2 -std=c++20 -DHAVE_PTHREAD -DHAVE_STRU
     -I "$root/package/NativeGopDisplay"
     -I "$source/include" -I "$source/src" -I "$source/src/freedreno/common"
     -I "$build/src/freedreno/registers/adreno" -I "$root/tooling/metal/turnip-a830/frontend")
+sanitizer_flags=()
+if [ "${PIANO_BUNDLE_SANITIZE:-none}" != none ]; then
+    sanitizer_flags=(-fsanitize="$PIANO_BUNDLE_SANITIZE" -fno-omit-frame-pointer)
+    flags+=("${sanitizer_flags[@]}")
+    export ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=0:halt_on_error=1}
+    export UBSAN_OPTIONS=${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}
+fi
 mkdir -p "$out/home/Library/Preferences" "$out/tmp"
 # The interposer includes <Metal/Metal.h> since 28cf69817 (GL renderer SPI): build it as Objective-C++ like test-bundle-host.sh does.
 xcrun clang++ "${flags[@]}" -dynamiclib -Wl,-headerpad_max_install_names -x objective-c++ -Wno-deprecated-declarations \
@@ -122,7 +129,8 @@ xcrun clang++ "${flags[@]}" -dynamiclib -Wl,-headerpad_max_install_names -x obje
     -o "$out/phase3-iokit.dylib" || { echo "CA-DESKTOP FAIL build: interposer"; exit 1; }
 xcrun install_name_tool -change @loader_path/libpiano_a830_direct.dylib "$library" "$out/phase3-iokit.dylib"
 codesign --force --sign - --timestamp=none "$out/phase3-iokit.dylib" 2>/dev/null
-xcrun clang++ -target "$arch-apple-macos14.0" -O2 -std=c++17 -fobjc-arc "$here/CADesktopHost.mm" -framework Foundation -framework Metal \
+xcrun clang++ -target "$arch-apple-macos14.0" -O2 -std=c++17 -fobjc-arc ${sanitizer_flags[@]+"${sanitizer_flags[@]}"} \
+    "$here/CADesktopHost.mm" -framework Foundation -framework Metal \
     -framework QuartzCore -framework CoreGraphics -framework IOSurface -framework CoreText -framework ImageIO -o "$out/ca-desktop-host" ||
     { echo "CA-DESKTOP FAIL build: CADesktopHost"; exit 1; }
 codesign --force --sign - --timestamp=none "$out/ca-desktop-host" 2>/dev/null
