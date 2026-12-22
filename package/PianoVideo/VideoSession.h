@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 // Copyright (c) 2026 Leo Zhang.
 // V4/V5: one bounded AVC transaction over the verified V3 owner.
 // The caller supplies bytes, session ID and token. RAW stays leased until the consumer finishes.
@@ -12,10 +13,11 @@
 #include "VideoHfi.h"
 #include "VideoBuffers.h"
 #include "VideoFixture.h"
-#include "VideoStreamState.h"
+#include "VideoCompletionTrace.h"
 #include "VideoDiagnostics.h"
 #include "VideoIrq.h"
-#include "vt/PianoVideoVTContract.h"   // auCapBytes: the stream submit's one-AU bound moves with piano-video-au-4m
+#include "VideoLifecycle.h"
+#include "vt/PianoVideoVTContract.h"   // auCapBytes: the native submit's one-AU bound
 namespace pianovideo
 {
 namespace enc { struct Geometry; }
@@ -54,11 +56,14 @@ struct SessionMemory {
     bool hevc = false, vp9 = false, av1 = false;
     uint32_t bitdepth = 8;
     unsigned inputs = stream::DefaultInputs;
+    unsigned minDpb = 0;
+    unsigned rawSlots = 0;   // direct output: the RAW slot pool (Layout::rawSlots); 0 keeps the copy layout's four
   } selection;
   const enc::Geometry *encoding = nullptr;
   uint32_t encoderId = 0;   // retained with the arena's diagnostic ranges
   session::Layout layout;
   SessionArena arena;
+  uint32_t generation = 0;   // the core generation whose tables map the arena (VideoLifecycle.h)
 };
 namespace session
 {
@@ -79,7 +84,7 @@ inline void copyToArena(volatile uint8_t *dst, const uint8_t *src, uint32_t byte
 }
 
 // The stream submit copies a whole AU into one Bitstream slot; both AU caps must always fit the slot size.
-static_assert(vtcontract::kMaxAuBytesWide <= kInputBytes, "wide AU cap must fit a Bitstream slot");
+static_assert(vtcontract::kMaxAuBytes <= kStreamInputBytes, "wide AU cap must fit a Bitstream slot");
 constexpr uint32_t Open = 0x01000003, Close = 0x01000004, Start = 0x01000005, Stop = 0x01000006, Drain = 0x01000007, Resume = 0x01000008,
                    Buffers = 0x01000009, Subscribe = 0x0100000b, Settings = 0x0100000c;
 template <class Core>
@@ -125,6 +130,7 @@ constexpr uint32_t kSessionId = 0x56340001, kTimestamp = 1000000;
 constexpr uint32_t kPscIds[10] = {0x0300015b, 0x03000103, 0x03000105, 0x0300010f, 0x03000120,
                                   0x03000124, 0x03000128, 0x03000107, 0x03000108, 0x03000155};
 constexpr uint32_t kStageProperty = 0x0300010a;
+constexpr uint32_t kNoOutputProperty = 0x0300016a;
 // iris_ctrls.c:562-570 and iris_utils.c:12-23 use the coded input format.
 inline uint32_t decoderStage(uint32_t width, uint32_t height)
 {
@@ -137,7 +143,6 @@ constexpr uint32_t kHevcTier = 0x03000109;
 // SETTINGS_CHANGE; the output-port subscribe adds the two WORST_* properties.
 constexpr uint32_t kAv1FilmGrain = 0x03000180, kAv1SuperBlock = 0x03000181;
 constexpr uint32_t kAv1WorstCompression = 0x03000174, kAv1WorstComplexity = 0x03000175;
-constexpr uint32_t kAv1UbwcStride = 0x03000190;   // the RAW-port UBWC stride/scanline quad, AV1-only
 // The two AV1 input-port caps both references write before START with iris_set_u32 (U32 payload, value 0): DRAP
 // (HFI_PROP_AV1_DRAP_CONFIG, sizes the persist buffer only when set) and ENH_LAYER_COUNT (HFI_PROP_AV1_OP_POINT): Linux
 // iris_hfi_gen2.c inst_fw_cap_sm8550_dec DRAP/ENH_LAYER_COUNT, the reference port's QcomIris IrisSession.c caps table.
@@ -162,10 +167,10 @@ struct Psc {
                     : 0;
   }
   // The SETTINGS_CHANGE replay's fail-closed rule: the volatile caps may move,
-  // the geometry (resolution, crop, depth, count, profile, level, tier) may not.
+  // the geometry (resolution, crop, depth, count) may not.
   bool sameGeometry(const Psc &p) const {
     return resolution == p.resolution && crop[0] == p.crop[0] && crop[1] == p.crop[1] &&
-      depth == p.depth && n == p.n && profile == p.profile && level == p.level && tier == p.tier;
+      depth == p.depth && n == p.n;
   }
   bool supported() const
   {
@@ -259,6 +264,7 @@ public:
   uint64_t token = kTimestamp;
   const uint8_t *accessUnit = nullptr;
   uint32_t accessUnitBytes = 0;
+  stream::Visibility firstVisibility = stream::Visibility::Unknown;
   bool streaming = false;
   // The original single-picture ladder verifies a sentinel and dumps packets.
   // Keep setup, teardown and fault receipts. Binary per-packet capture during
@@ -269,6 +275,7 @@ public:
   uint32_t expectedDepth = 8, expectedTier = 0;
   uint32_t activeWidth = 320, activeHeight = 240;
   Psc initialPsc;
+  Psc activeAv1Psc;
   unsigned pscCount() const { return layout.hevc || layout.av1 ? 11 : 10; }   // 11: HEVC and AV1 send TIER (field 10)
   // VP9 omits CODED_FRAMES (4), POC (6), SIGNAL_COLOR_INFO (9) and the HEVC TIER (10):
   // its input-config is exactly the seven generic properties. AV1 keeps CODED_FRAMES and
@@ -282,13 +289,19 @@ public:
   uint32_t rawStride() const { return layout.av1 ? layout.av1Geometry.stride : layout.vp9 ? layout.vp9Geometry.stride : layout.hevc ? layout.hevcGeometry.stride : layout.general ? layout.geometry.stride : 384; }
   uint32_t rawScanlines() const { return layout.av1 ? layout.av1Geometry.scanlines : layout.vp9 ? layout.vp9Geometry.scanlines : layout.hevc ? layout.hevcGeometry.scanlines : layout.general ? layout.geometry.scanlines : 256; }
   uint32_t rawPixelStride() const { return rawStride() / (expectedDepth == 10 ? 2 : 1); }
+  unsigned copyRawCount() const {
+    const unsigned n = psc.n < 2 ? 2 : psc.n;
+    return layout.general && n > layout.rawCount ? layout.rawCount : n;
+  }
   // An alternate firmware coded/crop representation is allowed only when it
   // describes the same active picture and fits every already reserved buffer.
   bool pscGeometry() const {
     const uint32_t w=psc.resolution>>16,h=psc.resolution&65535;
     const uint32_t left=psc.crop[0]>>16,top=psc.crop[0]&65535,right=psc.crop[1]>>16,bottom=psc.crop[1]&65535;
     if (!w || !h || ((w|h|left|top|right|bottom)&1) || left+right>=w || top+bottom>=h ||
-        w-left-right!=activeWidth || h-top-bottom!=activeHeight) return false;
+        w-left-right<activeWidth || h-top-bottom<activeHeight) return false;
+    // Only AVC may show less than the SPS's picture (a container that crops what the SPS did not); the rows are all there.
+    if ((!layout.general || layout.av1 || layout.vp9 || layout.hevc) && (w-left-right!=activeWidth || h-top-bottom!=activeHeight)) return false;
     if (!layout.general) return psc.resolution==0x014000f0 && !psc.crop[0] && !psc.crop[1];
     if ((psc.returned & 0x2a) != 0x2a) return false; // coded resolution, bit depth and firmware minimum are mandatory
     if (layout.av1) {
@@ -336,7 +349,7 @@ public:
       for (unsigned i = 0; i < layout.used; ++i) {
         auto &b = layout.buf[i]; if (b.type == Raw) b.size = g.raw; else if (b.type == Dpb) b.size = g.dpb;
       }
-      o.hw.note("V9 AV1 PSC active %ux%u coded %ux%u crop %08x/%08x depth %u byte-stride %u pixel-stride %u scanlines %u UV %u RAW %u DPB %u N %u cap %u returned %08x",
+      if (qualificationTrace()) o.hw.note("V9 AV1 PSC active %ux%u coded %ux%u crop %08x/%08x depth %u byte-stride %u pixel-stride %u scanlines %u UV %u RAW %u DPB %u N %u cap %u returned %08x",
         activeWidth, activeHeight, g.width, g.height, psc.crop[0], psc.crop[1], expectedDepth, g.stride, rawPixelStride(), g.scanlines,
         g.uvOffset, g.raw, g.dpb, psc.n, layout.maxN(), psc.returned);
       return true;
@@ -353,7 +366,7 @@ public:
       for (unsigned i = 0; i < layout.used; ++i) {
         auto &b = layout.buf[i]; if (b.type == Raw) b.size = g.raw; else if (b.type == Dpb) b.size = g.dpb;
       }
-      o.hw.note("V9f VP9 PSC active %ux%u coded %ux%u crop %08x/%08x depth %u byte-stride %u pixel-stride %u scanlines %u UV %u RAW %u DPB %u N %u cap %u returned %08x",
+      if (qualificationTrace()) o.hw.note("V9f VP9 PSC active %ux%u coded %ux%u crop %08x/%08x depth %u byte-stride %u pixel-stride %u scanlines %u UV %u RAW %u DPB %u N %u cap %u returned %08x",
         activeWidth, activeHeight, g.width, g.height, psc.crop[0], psc.crop[1], expectedDepth, g.stride, rawPixelStride(), g.scanlines,
         g.uvOffset, g.raw, g.dpb, psc.n, layout.maxN(), psc.returned);
       return true;
@@ -368,7 +381,7 @@ public:
       for(unsigned i=0;i<layout.used;++i) {
         auto &b=layout.buf[i];if(b.type==Raw)b.size=g.raw;else if(b.type==Dpb)b.size=g.dpb;
       }
-      o.hw.note("V9 HEVC PSC active %ux%u coded %ux%u crop %08x/%08x depth %u byte-stride %u pixel-stride %u scanlines %u UV %u RAW %u DPB %u N %u cap %u returned %08x",
+      if (qualificationTrace()) o.hw.note("V9 HEVC PSC active %ux%u coded %ux%u crop %08x/%08x depth %u byte-stride %u pixel-stride %u scanlines %u UV %u RAW %u DPB %u N %u cap %u returned %08x",
         activeWidth,activeHeight,g.width,g.height,psc.crop[0],psc.crop[1],expectedDepth,g.stride,rawPixelStride(),g.scanlines,g.uvOffset,g.raw,g.dpb,psc.n,layout.maxN(),psc.returned);
       return true;
     }
@@ -382,7 +395,7 @@ public:
     for(unsigned i=0;i<layout.used;++i) {
       auto &b=layout.buf[i];if(b.type==Raw)b.size=g.raw;else if(b.type==Dpb)b.size=g.dpb;
     }
-    o.hw.note("V8 PSC geometry active %ux%u coded %ux%u crop %08x/%08x stride %u scanlines %u UV %u RAW %u DPB %u N %u cap %u",
+    if (qualificationTrace()) o.hw.note("V8 PSC geometry active %ux%u coded %ux%u crop %08x/%08x stride %u scanlines %u UV %u RAW %u DPB %u N %u cap %u",
       activeWidth,activeHeight,g.width,g.height,psc.crop[0],psc.crop[1],g.stride,g.scanlines,g.uvOffset,g.raw,g.dpb,psc.n,layout.maxN());
     return true;
   }
@@ -411,14 +424,20 @@ public:
   // upstream way and leaves one completion owed. The info packet carries no token, so the drop is
   // attributed only when exactly one Submitted AU could own it; the identity of the last owed event
   // is kept for the fail-closed path (nothing in flight) and the drop log.
-  unsigned corruptOwed = 0, droppedHead = 0;
+  unsigned corruptOwed = 0, returnedHead = 0, returnedCount = 0;
+  bool batchNoOutput = false, picturePresent = false;
   uint32_t corruptType = 0, corruptFlags = 0, corruptPort = 0, corruptId = 0, corruptHeader = 0;
-  uint64_t droppedTokens[stream::Credits] = {};
-  void noteDropped(uint64_t t) { droppedTokens[droppedHead] = t; droppedHead = (droppedHead + 1) % stream::Credits; }
-  bool wasDropped(uint64_t t) const {
-    for (const auto d : droppedTokens) if (d == t) return true;
+  uint64_t returnedTokens[stream::Credits] = {};
+  void noteRetired(uint64_t t) {
+    returnedTokens[returnedHead] = t;
+    returnedHead = (returnedHead + 1) % stream::Credits;
+    if (returnedCount < stream::Credits) ++returnedCount;
+  }
+  bool wasRetired(uint64_t t) const {
+    for (unsigned i = 0; i < returnedCount; ++i) if (returnedTokens[i] == t) return true;
     return false;
   }
+  CompletionTrace *completionTrace = nullptr;
   diagnostic::History *history = nullptr; // storage belongs to the native owner, never the kernel stack
   void (*timeoutObserver)(void *, const SelfTest &) = nullptr;
   void *observerContext = nullptr;
@@ -450,64 +469,65 @@ public:
   bool sessionMixedArena() const { return backing ? backing->mixed : peerMixed(o); }
   // The owner of a fault address, as the core (Bringup) can tell it from its live arenas; a peer without the word logs none.
   // A pointer, never the object: a host peer takes the trivial fallback, no non-trivial class through a variadic call.
-  explicit SelfTest(Owner &owner, Layout &l) : o(owner), layout(l) {}
-  Observation observation() const {
-    Observation s; s.r=r;s.psc=psc;s.ledger=ledger;s.sid=sessionId;s.token=token;s.deadline=deadline;s.outputCount=outputCount;
+  explicit SelfTest(Owner &owner, Layout &l) : o(owner), layout(l), generation(coreGeneration(owner)) {}
+  // The core generation this session was made in (VideoLifecycle.h). Once that one no longer serves, the queues, the
+  // registers and the tables behind `o` are off, held, or a newer session's: every path to them asks here first, and again
+  // after each wait, because a wait gives up the core-operation lock.
+  uint32_t generation;
+  bool coreGone() const { return !coreServes(o, generation); }
+  // The one error of a session whose core was stopped under it. The first-error snapshot is not taken: it reads the core.
+  int coreStopped(int cause = kErrHfi)
+  {
+    if (!r.error) {
+      ++errorSerial;
+      r.error = cause;
+      r.failedStage = r.stage;
+      o.hw.note("V4 core stopped under session %08x stage %u cause %d", sessionId, r.stage, cause);
+    }
+    return r.error;
+  }
+  void writeObservation(Observation &s) const {
+    s.r=r;s.psc=psc;s.ledger=ledger;s.sid=sessionId;s.token=token;s.deadline=deadline;s.outputCount=outputCount;
     s.flags=unsigned(openSent)|(unsigned(inputStarted)<<1)|(unsigned(rawStarted)<<2)|(unsigned(drainSent)<<3)|
       (unsigned(closeSent)<<4)|(unsigned(cleanup)<<5);
+    s.queued=s.releasing=s.readonly=0;s.closeRc=s.teardownRc=0;s.dmaHeld=false;
     for(unsigned i=0;i<layout.used;++i){const auto &b=layout.buf[i];s.queued+=b.queued;s.releasing+=b.pendingRelease;s.readonly+=b.readonly;}
+  }
+  Observation observation() const {
+    Observation s;
+    writeObservation(s);
     return s;
   }
   bool pscSupported() const {
     if (!streaming) return psc.supported();
-    if (layout.av1) {
-      // AV1's mandatory fields add the TIER (main tier 0, like HEVC's) on top of VP9's set:
-      // BITSTREAM_RESOLUTION, CROP_OFFSETS, LUMA_CHROMA_BIT_DEPTH, BUFFER_FW_MIN_OUTPUT_COUNT,
-      // PROFILE and LEVEL all returned and agreeing with the av1C-configured session.
-      constexpr uint32_t required = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 5) | (1u << 7) | (1u << 8) | (1u << 10);
-      return (psc.returned & required) == required && pscGeometry() && psc.n && psc.n <= layout.maxN() &&
-        psc.depth == ((expectedDepth << 16) | expectedDepth) && psc.profile == expectedProfile &&
-        psc.level == expectedLevel && psc.tier == expectedTier;
-    }
-    if (layout.vp9) {
-      // BITSTREAM_RESOLUTION, CROP_OFFSETS, LUMA_CHROMA_BIT_DEPTH, BUFFER_FW_MIN_OUTPUT_COUNT,
-      // PROFILE and LEVEL are all mandatory for the first VP9 PSC; every returned payload
-      // must agree with the vpcC-configured session.
-      constexpr uint32_t required = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 5) | (1u << 7) | (1u << 8);
-      return (psc.returned & required) == required && pscGeometry() && psc.n && psc.n <= layout.maxN() &&
-        psc.depth == ((expectedDepth << 16) | expectedDepth) && psc.profile == expectedProfile &&
-        psc.level == expectedLevel;
-    }
-    if (layout.hevc) {
-      // HEVC has no CODED_FRAMES/AVC POC subscription. Never promote seeded
-      // profile/tier/level or buffer minimum to firmware-confirmed values.
-      constexpr uint32_t required = (1u<<1)|(1u<<2)|(1u<<3)|(1u<<5)|(1u<<7)|(1u<<8)|(1u<<10);
-      // Iris can report its Main10 profile for validated Main input. The
-      // returned luma/chroma depth still has to match the allocated format.
-      const bool profile = psc.profile == expectedProfile ||
-        (expectedDepth == 8 && expectedProfile == 0 && psc.profile == 2);
-      return (psc.returned & required) == required && pscGeometry() && psc.n && psc.n <= layout.maxN() &&
-        psc.depth == ((expectedDepth<<16)|expectedDepth) && profile &&
-        psc.level == expectedLevel && psc.tier == expectedTier;
-    }
+    // Firmware owns profile, tier, level and POC. Require the properties
+    // that determine how much storage it will write and its pixel layout.
+    if (layout.general)
+      return pscGeometry() && psc.n && psc.n <= layout.maxN() &&
+        psc.depth == ((expectedDepth << 16) | expectedDepth) &&
+        (!(psc.returned & (1u << 4)) || psc.coded == 1);
+    // Legacy fixed qualification fixture.
+    // 0/1 are Baseline and Constrained Baseline, 4/17 High and Constrained High: names of one stream, by its constraint bits.
     return pscGeometry() && psc.depth == 0x00080008 && psc.coded == 1 &&
       psc.n && psc.n <= layout.maxN() && (!(psc.returned & (1u << 6)) || psc.poc == expectedPoc) &&
-      (!(psc.returned & (1u << 7)) || (expectedProfile == 0 ? psc.profile <= 1 : psc.profile == expectedProfile)) && (!(psc.returned & (1u << 8)) || psc.level == expectedLevel);
+      (!(psc.returned & (1u << 7)) || (expectedProfile == 0 ? psc.profile <= 1 : psc.profile == expectedProfile || (expectedProfile == 4 && psc.profile == 17))) && (!(psc.returned & (1u << 8)) || psc.level == expectedLevel);
   }
   // The first AU may arrive after metadata-only input preparation. It cannot
   // change an opened session's identity or replace already submitted input.
-  bool nativeInput(uint32_t sid, const uint8_t *bytes, uint32_t size, uint64_t callerToken)
+  bool nativeInput(uint32_t sid, const uint8_t *bytes, uint32_t size, uint64_t callerToken,
+                   stream::Visibility visibility = stream::Visibility::Unknown)
   {
-    if (r.error || cleanup || r.etb || !sid || !bytes || !size || size > kInputBytes ||
+    if (r.error || cleanup || r.etb || !sid || !bytes || !size || size > layout.inputBytes() || size > vtcontract::auCapBytes() ||
         (openSent && (sid != sessionId || !inputStarted || r.stage != Input))) return false;
     sessionId = sid; token = callerToken; accessUnit = bytes; accessUnitBytes = size;
+    firstVisibility = visibility;
     return true;
   }
   void stage(Stage s)
   {
     r.stage = s;
     o.hw.stage(60 + int(s), "V4 single-frame transaction");
-    o.hw.note("V4 phase %u", unsigned(s));
+    if (qualificationTrace()) o.hw.note("V4 phase %u", unsigned(s));
   }
   int fail(int code, uint32_t type = 0, uint32_t flags = 0, uint32_t port = 0, uint32_t id = 0, uint32_t header = 0)
   {
@@ -531,13 +551,12 @@ public:
   int tx(uint32_t type, uint32_t flags, uint32_t port, uint32_t payload, const uint32_t *data = nullptr, unsigned words = 0,
          bool systemOpen = false)
   {
+    if (coreGone()) return coreStopped();
     if (words > hfi::kBufferWords - 16 || o.ids.header == 0xffffffffu || o.ids.packet == 0xffffffffu)
       return fail(kErrHfi);
     hfi::begin(o.tx, systemOpen ? 0 : sessionId, o.ids);
     hfi::add(o.tx, type, flags, payload, data, words, o.ids, port);
-    // Keep the reviewed OPB/output-START proof without formatting every command
-    // twice (property and packet).
-    if (qualificationTrace() || type == 0x03000184 || (type == Start && port == 2))
+    if (qualificationTrace())
       o.hw.note("V4 TX stage %u session %08x header %u packet %u type %08x port %u flags %08x payload %u words %u", r.stage, o.tx[1], o.tx[2],
               o.tx[13], type, port, flags, payload, words);
     if(streaming&&history&&tracePacketHistory())history->commands.add(o.tx,o.tx[0],o.hw.nowUs());
@@ -569,7 +588,7 @@ public:
       height = (activeHeight + 15) & ~15u;
     }
     const uint32_t stage = stageFallback ? 1 : decoderStage(width, height);
-    o.hw.note("decoder STAGE session %08x phase %u coded %ux%u value %u",
+    if (qualificationTrace()) o.hw.note("decoder STAGE session %08x phase %u coded %ux%u value %u",
               sessionId, r.stage, width, height, stage);
     const bool confirm = stage == 2 || stageFallback;
     const unsigned index = stageCount;
@@ -577,7 +596,7 @@ public:
     if (confirm) {
       if (wait([this, index] { return stageWrites[index].answered; })) return r.error;
       const unsigned applied = stageFallback ? 1 : stage;
-      o.hw.note("decoder STAGE confirmed session %08x phase %u value %u packet %u",
+      if (qualificationTrace()) o.hw.note("decoder STAGE confirmed session %08x phase %u value %u packet %u",
                 sessionId, r.stage, applied, stageWrites[stageCount - 1].id);
     }
     return 0;
@@ -598,7 +617,7 @@ public:
       else overflow = true;
     };
     if (properties) {
-      push(port == 1 ? 0x0300016a : 0x03000162);
+      push(port == 1 ? kNoOutputProperty : 0x03000162);
       if (port == 2 && layout.av1) {   // AV1 subscribes PICTURE_TYPE and the two WORST_* properties
         push(kAv1WorstCompression);
         push(kAv1WorstComplexity);
@@ -606,23 +625,17 @@ public:
         push(0x03000121);
     } else {
       for (unsigned i = 0; i < pscCount(); ++i)
-        if(pscField(i))push(pscId(i));
-      // AV1 port 1: the reference's eleven input-config ids end with the two volatile caps FILM_GRAIN_PRESENT and
-      // SUPER_BLOCK_ENABLED (iris_hfi_gen2_defines.h:151-152; the AV1 input-config list of the Iris gen2 platform data);
-      // the firmware validates this subscription at START (REA-av1-start-refused). Port 2 and every other codec: unchanged.
-      if (layout.av1 && port == 1) {
+        if (pscField(i) && !(layout.av1 && port == 2 && i == 9)) push(pscId(i));
+      if (layout.av1) {
         push(kAv1FilmGrain);
         push(kAv1SuperBlock);
+        // The capture port uses the order of the Gen2 AV1 change list.
+        if (port == 2) push(pscId(9));
       }
     }
     // Fail closed: a future id list longer than the array is refused before anything reaches the ring.
     if (overflow) return kErrArgument;
     return tx(Subscribe, 3, port, 11, v, count);
-  }
-  int quad(uint32_t id, const uint32_t *v, uint32_t port)
-  {
-    if (qualificationTrace()) o.hw.note("V4 property %08x port %u payload 11 values %08x/%08x/%08x/%08x", id, port, v[0], v[1], v[2], v[3]);
-    return tx(id, 0, port, 11, v, 4);
   }
   int buffer(Buffer &b, bool release = false, uint32_t dataSize = 0, bool surfaceMapped = false)
   {
@@ -735,7 +748,7 @@ public:
       return fail(kErrHfi, 0, b[1], 0, 0, b[2]);
     bool hasPsc = false;
     for (unsigned at = 32; at < bytes; at += b[at / 4])
-      if (b[at / 4 + 1] == Settings && b[at / 4 + 4] == 1)
+      if (!cleanup && b[at / 4 + 1] == Settings && b[at / 4 + 4] == 1)
         hasPsc = true;
     if (hasPsc) {
       // A running AV1 session owns the SETTINGS_CHANGE replay below; every other
@@ -743,11 +756,13 @@ public:
       const bool replay = streaming && layout.av1 && r.psc != 0;
       if ((r.psc && !replay) || (!r.psc && r.stage != FirstPsc))
         return fail(kErrHfi, Settings);
-      psc = streaming ? initialPsc : Psc{};
-      if(streaming){psc.poc=expectedPoc;psc.profile=expectedProfile;psc.level=expectedLevel;}
+      psc = replay ? activeAv1Psc : streaming ? initialPsc : Psc{};
+      if (streaming && !replay) { psc.poc=expectedPoc; psc.profile=expectedProfile; psc.level=expectedLevel; }
     }
     picture = 0;
+    picturePresent = false;
     frameError = false;
+    batchNoOutput = false;
     // Prefer the firmware's specific error code to the generic command carrying SESSION_ERROR.
     for (unsigned at = 32; at < bytes; at += b[at / 4]) {
       const uint32_t *p = b + at / 4;
@@ -790,6 +805,7 @@ public:
         if (pass == 1) {
           if (type == 0x06000001 || type == 0x06000002 || type == 0x06000004) {
             frameError = true;
+            corruptType = type;
             // Upstream (iris_hfi_gen2_response.c) logs UNSUPPORTED/DATA_CORRUPT/BUFFER_OVERFLOW as per-picture
             // info, marks the frame data_corrupt and keeps decoding; only the single-frame qualification
             // ladder keeps the session-fatal reaction. A FBD in this same packet consumes the flag as a
@@ -797,22 +813,23 @@ public:
             if (!streaming)
               fail(kErrHfi, type, flags, port, p[5], b[2]);
             else {
-              corruptType = type; corruptFlags = flags; corruptPort = port; corruptId = p[5]; corruptHeader = b[2];
+              corruptFlags = flags; corruptPort = port; corruptId = p[5]; corruptHeader = b[2];
               o.hw.note("V6 corrupt-info session %08x header %u type %08x flags %08x port %u packet %u per-picture 1",
                         sessionId, b[2], type, flags, port, p[5]);
             }
           }
-          if (type == 0x06000006) {
+          if (type == 0x06000006 && !cleanup) {
             if (!drainSent)
               fail(kErrHfi, type);
             else {
               r.last = true;
-              o.hw.note("V4 drain LAST info");
+              if (qualificationTrace()) o.hw.note("V4 drain LAST info");
             }
           }
-          if (type == 0x06000007)
-            fail(kErrHfi, type); // FIRST_IPSC must not enter running DRC
+          if (type == 0x06000007 && !cleanup && !(streaming && layout.av1 && rawStarted))
+            fail(kErrHfi, type);
         } else if (pass == 2) {
+          if (type == kNoOutputProperty && port == 1) batchNoOutput = true;
           if (flags & 2)
             continue;
           if (p[0] < 36) {
@@ -822,7 +839,7 @@ public:
             // handler below reads p[8]; only a short packet that claims a payload still fails.
             if (p[3])
               fail(kErrHfi, type);
-            else if (!payloadlessSkipped++)
+            else if (!payloadlessSkipped++ && qualificationTrace())
               o.hw.note("V4 payload-less notification type %08x port %u skipped (further ones are silent)", type, port);
             continue;
           }
@@ -869,8 +886,10 @@ public:
                 }
               }
           }
-          if (type == 0x03000162 && port == 2)
+          if (type == 0x03000162 && port == 2) {
             picture = p[8];
+            picturePresent = true;
+          }
           if (layout.av1 && port == 1 && p[0] >= 36) {
             // The volatile AV1 caps ride the input-config subscription; a SETTINGS_CHANGE packet
             // delivers their new values before the command itself is handled below.
@@ -880,16 +899,22 @@ public:
               psc.superBlock = p[8];
           }
         } else {
+          if (type == Buffers) {
+            completion(p, b[2]);
+            continue;
+          }
           if (r.error && !cleanup)
             continue;
           if (type == Settings) {
+            if (cleanup) continue;
             // First HEVC qualification must retain the complete firmware
             // response even when admission rejects it. RX payload0 alone
             // cannot preserve the second crop word or the returned mask.
-            if(layout.hevc)o.hw.note("V9 HEVC PSC observed port %u returned %08x res %08x crop %08x/%08x depth %08x N %u profile %u level %u tier %u expected %u/%u/%u/%u",
+            const bool supported = port == 1 && pscSupported();
+            if (layout.hevc && (!supported || qualificationTrace())) o.hw.note("V9 HEVC PSC observed port %u returned %08x res %08x crop %08x/%08x depth %08x N %u profile %u level %u tier %u expected %u/%u/%u/%u",
               port,psc.returned,psc.resolution,psc.crop[0],psc.crop[1],psc.depth,psc.n,psc.profile,psc.level,psc.tier,
               expectedDepth,expectedProfile,expectedLevel,expectedTier);
-            if (port != 1 || !pscSupported()) {
+            if (!supported) {
               fail(kErrHfi, type, flags, port, p[5], b[2]);
               continue;
             }
@@ -898,7 +923,7 @@ public:
               // configuration, carrying the harvested film-grain/super-block values, then
               // resumes input (the volatile-cap replay of iris_hfi_gen2_command.c). A
               // geometry change inside it is refused fail-closed, as every other codec.
-              if (!streaming || !layout.av1 || cleanup || !initialPsc.sameGeometry(psc)) {
+              if (!streaming || !layout.av1 || !activeAv1Psc.sameGeometry(psc)) {
                 fail(kErrHfi, type, flags, port, p[5], b[2]);
                 continue;
               }
@@ -917,24 +942,32 @@ public:
               const uint32_t cause = Settings;
               if (tx(Resume, 3, 1, 1, &cause, 1))
                 return r.error;
-              o.hw.note("V9 AV1 SETTINGS_CHANGE replay film-grain %u super-block %u input-config replayed 1 resume 1",
+              activeAv1Psc = psc;
+              if (qualificationTrace()) o.hw.note("V9 AV1 SETTINGS_CHANGE replay film-grain %u super-block %u input-config replayed 1 resume 1",
                         psc.filmGrain, psc.superBlock);
               continue;
             }
+            if (streaming) {
+              expectedPoc = psc.poc;
+              expectedProfile = psc.profile;
+              expectedLevel = psc.level;
+              expectedTier = psc.tier;
+            }
             ++r.psc;
-            o.hw.note("V4 PSC FIRST_IPSC 1 input-pause 1 returned %08x N %u", psc.returned, psc.n);
-            for (unsigned i = 1; i < pscCount(); ++i)
-              if(pscField(i))o.hw.note("V4 PSC property %08x value %08x source %s", pscId(i), psc.value(i),
-                        (psc.returned & (1u << i)) ? "returned" : "seeded");
-            o.hw.note("V4 PSC crop %08x/%08x supported 1", psc.crop[0], psc.crop[1]);
-          } else if (type == Buffers)
-            completion(p, b[2]);
-          else if (type == Drain) {
+            if (layout.av1) activeAv1Psc = psc;
+            if (qualificationTrace()) {
+              o.hw.note("V4 PSC FIRST_IPSC 1 input-pause 1 returned %08x N %u", psc.returned, psc.n);
+              for (unsigned i = 1; i < pscCount(); ++i)
+                if(pscField(i))o.hw.note("V4 PSC property %08x value %08x source %s", pscId(i), psc.value(i),
+                          (psc.returned & (1u << i)) ? "returned" : "seeded");
+              o.hw.note("V4 PSC crop %08x/%08x supported 1", psc.crop[0], psc.crop[1]);
+            }
+          } else if (type == Drain) {
             if (!drainSent || port != 1 || !(flags & 1))
               fail(kErrHfi, type, flags, port, p[5], b[2]);
             else {
               r.drainAck = true;
-              o.hw.note("V4 drain ACK success 1");
+              if (qualificationTrace()) o.hw.note("V4 drain ACK success 1");
             }
           } else if (type == Stop) {
             if (stopPending != port || !port || !(flags & 1))
@@ -945,14 +978,14 @@ public:
               else
                 r.stopInput = true;
               stopPending = 0;
-              o.hw.note("V4 STOP port %u success 1", port);
+              if (qualificationTrace()) o.hw.note("V4 STOP port %u success 1", port);
             }
           } else if (type == Close) {
             if (!closeSent || port || !(flags & 1))
               fail(kErrHfi, type, flags, port, p[5], b[2]);
             else {
               r.closed = true;
-              o.hw.note("V4 CLOSE success 1 session %08x", sessionId);
+              if (qualificationTrace()) o.hw.note("V4 CLOSE success 1 session %08x", sessionId);
             }
           }
           // OPEN/START/RESUME and subscriptions have no mandatory standalone ACK in the reference protocol.
@@ -965,147 +998,232 @@ public:
       ++corruptOwed;
     return errorSerial != before ? r.error : 0;
   }
+  stream::Phase completionPhase(uint64_t t)
+  {
+    const auto *f = ledger.find(t);
+    return f ? f->phase : stream::Phase::Free;
+  }
+  uint8_t completionOwnership(const Buffer *b) const
+  {
+    if (!b) return 0;
+    unsigned state = unsigned(b->queued) | (unsigned(b->pendingRelease) << 1) | (unsigned(b->readonly) << 2);
+    if (b->type == Bitstream && b->index < stream::Inputs && ledger.inputOwned[b->index]) state |= 8;
+    if (b->type == Raw && b->index < stream::Raws && ledger.rawHeld[b->index]) state |= 16;
+    return uint8_t(state);
+  }
+  void completionError(CompletionEvent &event, const char *reason, int code = kErrHfi)
+  {
+    event.reason = reason;
+    event.verdict = CompletionVerdict::Error;
+    event.error = code;
+    fail(code, Buffers, event.flags, event.port, event.packet, event.header);
+  }
+  void completionPayloadError(CompletionEvent &event, const char *reason)
+  {
+    o.hw.note("V4 completion payload invariant violated session %08x type %u index %u port %u reason %s",
+              sessionId, event.type, event.index, event.port, reason);
+    completionError(event, reason);
+  }
   void completion(const uint32_t *p, uint32_t header)
   {
-    const uint32_t *v = p + 8;
-    if (!streaming || frameError || frameLogging())
-      o.hw.note("V4 completion type %u index %u iova %08x size %u addr-offset %u data-offset %u data-size %u timestamp %08x%08x flags %08x "
-              "picture %08x error %u",
-              v[0], v[1], v[2], v[5], v[4], v[6], v[7], v[9], v[8], v[10], picture, unsigned(frameError));
-    Buffer *b = layout.find(v[0], v[1]);
-    if (!b || !b->queued || b->port != p[4] || v[2] != b->iova() || v[3] || v[4] || v[5] > b->size || v[6] > v[5] ||
-        v[7] > v[5] - v[6]) {
-      // Failure path only: name the violated field (the buffer answer is a session refusal, REA-vp9-two-session-buffer).
-      o.hw.note("V4 completion payload invariant violated session %08x type %u index %u port %u v2 %08x v3 %08x v4 %08x v5 %08x v6 %08x v7 %08x "
-                "registered %d iova %08x size %u queued %d buffer-port %u",
-                sessionId, v[0], v[1], p[4], v[2], v[3], v[4], v[5], v[6], v[7], b ? 1 : 0, b ? b->iova() : 0u, b ? b->size : 0u,
-                b ? int(b->queued) : 0, b ? b->port : 0u);
-      fail(kErrHfi, Buffers, p[2], p[4], p[5], header);
+    CompletionEvent event = CompletionEvent::from(sessionId, header, p, picture, frameError ? corruptType : 0, batchNoOutput);
+    event.picturePresent = picturePresent;
+    Buffer *b = layout.find(event.type, event.index);
+    if (event.type == Bitstream) {
+      if (streaming && event.index < stream::Inputs && ledger.inputOwned[event.index])
+        event.token = ledger.inputToken[event.index];
+      else if (!streaming)
+        event.token = token;
+    }
+    event.before = completionPhase(event.token);
+    event.ownedBefore = completionOwnership(b);
+    completeBuffer(p + 8, b, event);
+    event.after = completionPhase(event.token);
+    event.ownedAfter = completionOwnership(b);
+    if (completionTrace) completionTrace->add(event, layout.av1);
+    if (event.error)
+      o.hw.note("V6 completion error %d reason %s session %08x header %u packet %u port %u type %u index %u "
+                "token %llu timestamp %llu phase %u/%u owned %02x/%02x",
+                event.error, event.reason, sessionId, header, event.packet, event.port, event.type, event.index,
+                (unsigned long long)event.token, (unsigned long long)event.timestamp,
+                unsigned(event.before), unsigned(event.after), event.ownedBefore, event.ownedAfter);
+  }
+  void recycleRaw(Buffer &b, CompletionEvent &event, const char *reason)
+  {
+    event.reason = reason;
+    if (b.readonly || r.last) return;
+    // A surface-only RAW still has the same wired destination it had when
+    // this completion matched its queue entry. The consumer has no loan yet.
+    if (const int rc = buffer(b, false, 0, b.surfaceOnly)) return completionError(event, "raw-requeue", rc);
+    event.verdict = CompletionVerdict::Requeued;
+    deadline = o.hw.nowUs() + 5000000;
+  }
+  void completeBuffer(const uint32_t *v, Buffer *b, CompletionEvent &event)
+  {
+    if (event.flags & kHfiFwSessionError) return completionError(event, "firmware-session-error");
+    if (!b) return completionPayloadError(event, "buffer-unregistered");
+    const bool multiPicture = layout.av1 || layout.vp9;
+    const bool internal = b->type != Bitstream && b->type != Raw;
+    const bool releaseDone = (v[10] & 1) != 0;
+    const bool returnsInternalReference = multiPicture && internal && streaming &&
+                                          (b->pendingRelease || (b->readonly && releaseDone));
+    if (!b->queued && !returnsInternalReference) return completionPayloadError(event, "buffer-not-queued");
+    if (b->port != event.port) return completionPayloadError(event, "buffer-port");
+    if (v[2] != b->iova() || v[3] || v[4]) return completionPayloadError(event, "buffer-address");
+
+    // Once the completion identifies an owned buffer, it is back even if its contents are rejected.
+    b->queued = false;
+    b->readonly = (v[10] & 0x10) != 0;
+    if (streaming && multiPicture && internal) {
+      // Iris detaches the returned internal buffer from its pool. This
+      // driver's internal buffers share a mapped arena, so backing remains
+      // resident through the CLOSE fence.
+      if (b->pendingRelease && !b->readonly) ++r.releases;
+      b->pendingRelease = b->readonly && b->pendingRelease;
+      b->released = !b->readonly;
+      event.reason = b->readonly ? "internal-readonly" : "internal-return";
+      return;
+    }
+    if (b->pendingRelease) {
+      if (!(v[10] & 1)) return completionError(event, "release-ack-missing");
+      if (b->readonly) return completionError(event, "release-readonly");
+      b->pendingRelease = false;
+      b->released = true;
+      ++r.releases;
+      event.reason = "release-done";
+      if (qualificationTrace()) o.hw.note("V4 RELEASE_DONE type %u index %u matched-pending 1", b->type, b->index);
+      return;
+    }
+    if (b->type == Bitstream && streaming) {
+      if (b->readonly) return completionError(event, "input-readonly");
+      if (b->index >= ledger.inputLimit) return completionError(event, "ledger-input-index");
+      if (!ledger.ebd(b->index)) return completionError(event, "ledger-input-not-owned");
+    }
+    if (v[10] & 1) return completionError(event, "release-unsolicited");
+    if (v[5] > b->size) return completionPayloadError(event, "buffer-size");
+    if (v[6] > v[5]) return completionPayloadError(event, "data-offset");
+    if (v[7] > v[5] - v[6]) return completionPayloadError(event, "data-size");
+    if (r.error && !cleanup) {
+      event.reason = "session-error";
       return;
     }
 
-    if (b->pendingRelease) {
-      if (!(v[10] & 1) || (v[10] & 0x10)) {
-        fail(kErrHfi, Buffers);
-        return;
-      }
-      b->pendingRelease = false;
-      b->queued = false;
-      b->released = true;
-      b->readonly = false;
-      ++r.releases;
-      o.hw.note("V4 RELEASE_DONE type %u index %u iova %08x matched-pending 1", b->type, b->index, b->iova());
-      return;
-    }
-    if (v[10] & 1) {
-      fail(kErrHfi, Buffers);
-      return;
-    }
-    b->readonly = (v[10] & 0x10) != 0;
     if (b->type == Bitstream) {
       if (streaming) {
-        if (b->readonly || !ledger.ebd(b->index)) { fail(kErrHfi, Buffers); return; }
-        b->queued = false; ++r.ebd;
+        ++r.ebd;
         const uint64_t ebdUs = o.hw.nowUs();
         deadline = ebdUs + 5000000;
         if (submission.histogram) submission.histogram->add(timing::SubmitEbd, inputSubmitUs[b->index], ebdUs);
         if (frameLogging())
-          o.hw.note("V6 EBD session %08x index %u token %llu count %u", sessionId,b->index,
-                  (unsigned long long)ledger.inputToken[b->index],r.ebd);
+          o.hw.note("V6 EBD session %08x index %u token %llu count %u", sessionId, b->index,
+                    (unsigned long long)event.token, r.ebd);
         return;
       }
-      if (++r.ebd != 1) {
-        fail(kErrHfi, Buffers);
-        return;
-      }
-      b->queued = false;
+      if (++r.ebd != 1) return completionError(event, "qualification-ebd-count");
       o.hw.note("V4 EBD count %u", r.ebd);
       o.hw.note("V5 native EBD session %08x token %llu owned-input 1 count %u", sessionId,
                 (unsigned long long)token, r.ebd);
       return;
     }
-    if (b->type != Raw) {
-      // Running firmware must keep split DPB/internal allocations. A return is
-      // not permission to overwrite a reference; unsupported return fails closed.
-      if (streaming && !cleanup) fail(kErrHfi, Buffers, p[2], p[4], p[5], header);
+    if (internal) {
+      if (streaming && !cleanup) return completionError(event, "unexpected-internal-return");
       return;
     }
-    b->queued = false;
     ++r.rawReturns;
-    if (v[10] & 0x20000000) {
-      fail(kErrHfi, Buffers);
-      return;
-    }
-    const bool last = (v[10] & 0x10000000) != 0;
-    if (last) {
-      if (!drainSent) {
-        fail(kErrHfi, Buffers);
-        return;
-      }
-      r.last = true;
-      o.hw.note("V4 drain LAST raw index %u empty %u", b->index, unsigned(!v[7]));
-    }
-    // HEVC, VP9 and AV1 carry explicit non-display pictures (CRA/BLA; VP9 alt-refs and
-    // show-existing re-shows; AV1 frames with show_frame 0) on PICTURE_TYPE's bit 6.
-    const bool noShow = streaming && (layout.hevc || layout.vp9 || layout.av1) && (picture & 0x40);
-    const bool empty = !v[7] && !noShow;
-    const uint64_t returnedToken = uint64_t(v[8]) | (uint64_t(v[9]) << 32);
-    // Corrupt-info may accompany a zero-byte RAW return with a valid picture token and no NOSHOW bit.
-    // Retire it through the existing no-output callback and RAW release, before checking for a pixel
-    // payload. An empty LAST still acts as a drain marker.
-    if (streaming && !cleanup && frameError && (!empty || !last) && rawStarted && !b->readonly &&
-        outputCount < stream::Credits && ledger.picture(returnedToken,b->index)) {
-      ++r.corrupt;
-      o.hw.note("V6 corrupt-drop session %08x token %llu index %u picture %08x count %u bundled-FBD 1 no-output 1",sessionId,
-                (unsigned long long)returnedToken,b->index,picture,r.corrupt);
-      frameError = false;
-      publishOutput(returnedToken,b->index,0);
-      deadline = o.hw.nowUs()+5000000;
-      return;
-    }
-    if (empty) {
-      if (!last && !cleanup)
-        fail(kErrHfi, Buffers);
+    if (streaming && (cleanup || r.stopRaw || ledger.paused || (ledger.ack && ledger.last))) {
+      event.reason = cleanup || r.stopRaw ? "closing" : "late-after-drain";
       return;
     }
     if (streaming) {
-      if (cleanup) return; // cancellation never delivers a late success
-      // Non-display pictures still own a token and a RAW return; pass a
-      // NULL image disposition to the consumer.
-      const bool kind = (picture & ((layout.hevc || layout.vp9 || layout.av1) ? 0x3fu : 15u)) || noShow;
-      // A FBD for a token already retired as an attributed corrupt drop: the firmware returned the slot
-      // late. Re-queue the RAW and keep decoding; publishing again would double-complete the token.
-      // Anything else the ledger does not hold (a duplicate for a decoded-and-released AU) stays fatal.
-      if (!ledger.find(returnedToken) && wasDropped(returnedToken)) {
-        if (ledger.rawHeld[b->index] || b->readonly) {
-          fail(kErrHfi, Buffers, p[2], p[4], p[5], header);
-          return;
-        }
-        o.hw.note("V6 late-FBD session %08x token %llu index %u retired-drop 1",sessionId,
-                  (unsigned long long)returnedToken,b->index);
-        if (!directOutput && !cleanup && !r.error && !(r.drainAck&&r.last)) buffer(*b);
+      if (b->index >= stream::Raws) return completionError(event, "ledger-raw-index");
+      if (ledger.rawHeld[b->index]) return completionError(event, "ledger-raw-held");
+    }
+    const bool pscLast = (v[10] & 0x20000000) != 0;
+    if (pscLast && !(streaming && layout.av1)) return completionError(event, "psc-last");
+    const bool last = (v[10] & 0x10000000) != 0;
+    if (last) {
+      if (!drainSent) {
+        if (streaming && ledger.barrier) return recycleRaw(*b, event, "late-drain-last");
+        return completionError(event, "last-without-drain");
+      }
+      r.last = true;
+      if (qualificationTrace()) o.hw.note("V4 drain LAST raw index %u empty %u", b->index, unsigned(!v[7]));
+    }
+    const bool noShow = (picture & 0x40) != 0;
+    const uint64_t returnedToken = event.token;
+    if (streaming) {
+      const auto *frame = ledger.find(returnedToken);
+      if (last && !v[7]) {
+        event.reason = "drain-last";
         return;
       }
-      if (!rawStarted || v[6] || (!noShow && v[7] < layout.rawBytes()) || b->readonly || frameError || !kind ||
-          (!(layout.hevc || layout.vp9 || layout.av1) && (picture & 0x40)) ||
-          outputCount == stream::Credits || !ledger.picture(returnedToken,b->index)) {
-        fail(kErrHfi, Buffers, p[2], p[4], p[5], header); return;
+      if (pscLast && !v[7]) return recycleRaw(*b, event, "psc-last");
+      if ((!frame && wasRetired(returnedToken)) ||
+          (multiPicture && frame && frame->phase == stream::Phase::Picture)) {
+        if (!multiPicture) {
+          event.reason = "late-picture-return";
+          o.hw.note("V6 late-FBD session %08x token %llu index %u retired-drop 1", sessionId,
+                    (unsigned long long)returnedToken, b->index);
+          if (b->readonly) return completionError(event, "raw-readonly");
+          if (directOutput) return;
+        }
+        if (frameError) frameError = false;
+        return recycleRaw(*b, event, "late-picture-return");
       }
-      publishOutput(returnedToken,b->index,noShow?0:v[7]);++r.decoded;
-      deadline = o.hw.nowUs()+5000000;
+      const auto visibility = frame ? frame->visibility : stream::Visibility::Unknown;
+      const bool hiddenOnly = visibility == stream::Visibility::HiddenOnly;
+      const bool intermediate = multiPicture && (noShow || (!v[7] && visibility == stream::Visibility::Mixed));
+      const bool corrupt = frameError && !intermediate;
+      const bool noPixels = noShow || !v[7];
+      if (!multiPicture && !corrupt) {
+        if (!layout.hevc && noShow) return completionError(event, "picture-noshow");
+        if (!v[7] && !noShow) return completionError(event, "empty-raw");
+        if (!noShow && !(picture & (layout.hevc ? 0x3f : 15u))) return completionError(event, "picture-type");
+      }
+      // Linux returns each non-displayable capture slot with a per-buffer error.
+      // VT keeps one callback per input. Only a known hidden-only unit needs a NULL callback here.
+      if (multiPicture && noPixels && !corrupt && !hiddenOnly) {
+        if (frameError) frameError = false;
+        return recycleRaw(*b, event, noShow ? "noshow-raw" : "empty-raw");
+      }
+      if (!rawStarted) return completionError(event, "capture-not-started");
+      if (b->readonly) return completionError(event, "raw-readonly");
+      if (!noPixels && !corrupt) {
+        if (v[6]) return completionError(event, "raw-data-offset");
+        if (v[7] < layout.rawBytes()) return completionError(event, "raw-pixel-size");
+      }
+      if (outputCount == stream::Credits) return completionError(event, "output-queue-full");
+      if (const char *reason = ledger.claimPicture(returnedToken, b->index)) return completionError(event, reason);
+      if (corrupt) ++r.corrupt;
+      else ++r.decoded;
+      frameError = false;
+      publishOutput(returnedToken, b->index, (noPixels || corrupt) ? 0 : v[7]);
+      event.verdict = CompletionVerdict::Delivered;
+      event.reason = corrupt ? "corrupt-no-output" : noPixels ? "noshow-no-output" : "picture";
+      deadline = o.hw.nowUs() + 5000000;
+      if (corrupt)
+        o.hw.note("V6 corrupt-drop session %08x token %llu index %u picture %08x count %u bundled-FBD 1 no-output 1",
+                  sessionId, (unsigned long long)returnedToken, b->index, picture, r.corrupt);
       if (frameLogging())
-        o.hw.note("V6 FBD session %08x token %llu index %u picture %u count %u",sessionId,
-                (unsigned long long)returnedToken,b->index,picture,r.decoded);
+        o.hw.note("V6 FBD session %08x token %llu index %u picture %u count %u", sessionId,
+                  (unsigned long long)returnedToken, b->index, picture, r.decoded);
       return;
     }
-    if (cleanup || !rawStarted || v[6] || v[8] != uint32_t(token) || v[9] != uint32_t(token >> 32) || frameError || !(picture & 1) || (picture & 0x40) ||
-        ++r.decoded != 1) {
-      fail(kErrHfi, Buffers, p[2], p[4], p[5], header);
+    if (!v[7]) {
+      if (!last && !cleanup) return completionError(event, "empty-raw");
+      event.reason = last ? "drain-last" : "closing";
       return;
     }
+    if (cleanup) return;
+    if (!rawStarted) return completionError(event, "capture-not-started");
+    if (v[6]) return completionError(event, "raw-data-offset");
+    if (returnedToken != token) return completionError(event, "qualification-token");
+    if (frameError) return completionError(event, "qualification-corrupt");
+    if (!(picture & 1) || (picture & 0x40)) return completionError(event, "qualification-picture-type");
+    if (++r.decoded != 1) return completionError(event, "qualification-fbd-count");
     o.hw.barrier();
     volatile uint8_t *raw = sessionCpu(*b);
-    if (!raw) { fail(kErrNoMemory, Buffers); return; }
+    if (!raw) return completionError(event, "qualification-raw-mapping", kErrNoMemory);
     if (sessionMixedArena())
       o.hw.invalidateFromPoc(const_cast<const uint8_t *>(raw), v[7]);
     char hash[65];
@@ -1113,8 +1231,10 @@ public:
     o.hw.note("V4 active SHA256 %s", hash);
     r.rawIndex = b->index;
     r.rawBytes = v[7];
-    o.hw.note("V5 native FBD session %08x token %llu index %u iova %08x bytes %u active 115200 SHA256 %s", sessionId,
-              (unsigned long long)token, b->index, b->iova(), v[7], hash);
+    o.hw.note("V5 native FBD session %08x token %llu index %u bytes %u active 115200 SHA256 %s", sessionId,
+              (unsigned long long)token, b->index, v[7], hash);
+    event.verdict = CompletionVerdict::Delivered;
+    event.reason = "qualification-picture";
   }
   // Complete one owed corrupt drop once it is safely attributable. The info packet carries no token, so:
   // exactly one Submitted AU owns it (the Aerial pass-tail shape ends every pass with pending==1) — retire
@@ -1135,7 +1255,7 @@ public:
     if (!ledger.retire(drop->token)) return -1;
     ++r.corrupt;
     corruptOwed = 0;
-    noteDropped(drop->token);
+    noteRetired(drop->token);
     // The dropped picture never returns its slot. Direct output keeps exactly one RAW queued (the armed
     // slot): consume it so the next armOutput proceeds. A wrongly consumed slot self-heals — its own late
     // FBD re-queues it through the normal completion path.
@@ -1164,6 +1284,7 @@ public:
   }
   int pump()
   {
+    if (coreGone()) return coreStopped();
     if (const int fault = latchedCoreFault(o)) return fault;
     int rc = 0;
     for (unsigned n = 0; n < 64; ++n) {
@@ -1228,6 +1349,7 @@ public:
     uint32_t wake = vidirq::gen(o.hw);   // armed before the first pump: a kick during it ends the next wait
     for (;;) {
       const int rc = pump();
+      if (coreGone()) return coreStopped();
       if (rc && (!cleanup || failClosedCleanup))
         return rc;
       // A packet another worker read may have recorded this session's error (a routed session-local HFI error): the
@@ -1266,7 +1388,7 @@ public:
       if (buffer(b))
         return r.error;
     }
-    o.hw.note("V8 scratch set %u N %u COMV %u count %u general %u",set,n,layout.scratchSize(1,n),layout.scratchCount(),unsigned(layout.general));
+    if (qualificationTrace()) o.hw.note("V8 scratch set %u N %u COMV %u count %u general %u",set,n,layout.scratchSize(1,n),layout.scratchCount(),unsigned(layout.general));
     return 0;
   }
   // Format/layout-only control path. No AU, frame credit or output port is
@@ -1320,7 +1442,7 @@ public:
   {
     if (r.error) return r.error;
     if (cleanup || r.etb || rawStarted || !accessUnit || !accessUnitBytes) return kErrArgument;
-    o.hw.note("V5 transaction caller-input session %08x token %llu bytes %u embedded-fixture 0", sessionId,
+    if (qualificationTrace()) o.hw.note("V5 transaction caller-input session %08x token %llu bytes %u embedded-fixture 0", sessionId,
               (unsigned long long)token, accessUnitBytes);
     if (!inputStarted) {
       if (const int rc = prepareInput()) return rc;
@@ -1333,26 +1455,21 @@ public:
     copyToArena(dst, accessUnit, accessUnitBytes);
     if (sessionMixedArena()) o.hw.cleanToPoc(const_cast<const uint8_t *>(dst), accessUnitBytes);
     else o.hw.barrier();
-    if (streaming && (!ledger.accept(token) || !ledger.submit(token,0))) return fail(kErrHfi);
+    if (streaming) {
+      auto *frame = ledger.accept(token);
+      if (!frame || !ledger.submit(token, 0)) return fail(kErrHfi);
+      frame->visibility = firstVisibility;
+    }
     ++r.etb;
     stage(FirstPsc); // RX may arrive immediately after ETB; the next pump sees this phase
     if (buffer(input, false, accessUnitBytes) || wait([this] { return r.psc == 1; }))
       return r.error;
-    o.hw.note("V4 acceptance OPEN CONFIG START BITSTREAM downstream-PSC 1");
+    if (qualificationTrace()) o.hw.note("V4 acceptance OPEN CONFIG START BITSTREAM downstream-PSC 1");
     stage(Reconfigure);
     if (!adoptPscGeometry()) return fail(kErrHfi,Settings);
     if (property(0x03000184, 1, 2) || property(0x03000101, expectedDepth == 10 ? 3 : 1, 2, 9) ||
         pair(0x03000104, (rawPixelStride()<<16)|rawScanlines(), (rawPixelStride()<<16)|((rawScanlines()/2+15)&~15u), 2))
       return r.error;
-    if (layout.av1) {
-      // The AV1-only RAW-port UBWC stride/scanline quad (iris_hfi_gen2_command.c
-      // set_ubwc_stride_scanline): QC08C at depth 8, QC10C/TP10 at depth 10. The DPB
-      // reference pictures are the session's one UBWC surface (the CPU-visible output is linear).
-      uint32_t ubwc[4] = {};
-      layout.av1Geometry.ubwcShape(expectedDepth).pack(ubwc);
-      if (quad(kAv1UbwcStride, ubwc, 2))
-        return r.error;
-    }
     for (unsigned i = 0; i < layout.scratchCount(); ++i)
       if (buffer(*layout.find(layout.scratchBufType(i), 0), true))
         return r.error;
@@ -1362,21 +1479,26 @@ public:
     if (tx(Resume, 3, 1, 1, &cause, 1) || subscribe(2, false))
       return r.error;
     for (unsigned i = 1; i < pscCount(); ++i) {
-      if(!pscField(i))continue;
+      if (!pscField(i) || (layout.av1 && i == 9)) continue;
       if (i == 2) {
         if (pair(pscId(i), psc.crop[0], psc.crop[1], 2))
           return r.error;
       } else if (property(pscId(i), psc.value(i), 2))
         return r.error;
     }
+    if (layout.av1 && (property(kAv1FilmGrain, psc.filmGrain, 2) ||
+                       property(kAv1SuperBlock, psc.superBlock, 2) ||
+                       property(pscId(9), psc.color, 2)))
+      return r.error;
     if (subscribe(2, true))
       return r.error;
     stage(Output);
     rawStarted = true;
     if (tx(Start, 3, 2, 0) || consumed())
       return r.error;
-    const unsigned count = directOutput ? 0 : psc.n < 2 ? 2 : psc.n;
-    for (unsigned i = 0; i < psc.n; ++i)
+    const unsigned count = directOutput ? 0 : copyRawCount();
+    const unsigned dpbCount = layout.av1 ? Av1Geometry::MaxN : psc.n;
+    for (unsigned i = 0; i < dpbCount; ++i)
       if (buffer(*layout.find(Dpb, i)))
         return r.error;
     for (unsigned i = 0; i < count; ++i) {
@@ -1403,7 +1525,7 @@ public:
     }
     if (streaming) {
       accessUnit = nullptr; accessUnitBytes = 0;
-      o.hw.note("V6 persistent OPEN ready session %08x PSC %u N %u decode-order 1 aperture %u entries %u",sessionId,r.psc,psc.n,layout.bytes,layout.used);
+      if (qualificationTrace()) o.hw.note("V6 persistent OPEN ready session %08x PSC %u N %u decode-order 1 aperture %u entries %u",sessionId,r.psc,psc.n,layout.bytes,layout.used);
       return 0;
     }
     stage(Draining);
@@ -1415,20 +1537,26 @@ public:
               unsigned(r.drainAck), unsigned(r.last), psc.n);
     return 0;
   }
-  int streamSubmit(const uint8_t *bytes, uint32_t size, uint64_t t) {
+  int streamSubmit(const uint8_t *bytes, uint32_t size, uint64_t t,
+                   stream::Visibility visibility = stream::Visibility::Unknown) {
     // The boot cap (auCapBytes), not the narrow constant: the c14t clip's second 1394590 B IDR arrived after the
     // finish barrier and died here at stage 70 (-22) while the first went through nativeInput's 7 MiB bound.
-    if (!streaming || !rawStarted || cleanup || r.error || !bytes || !size || size > vtcontract::auCapBytes()) return -22;
+    if (!streaming || !rawStarted || cleanup || r.error || !bytes || !size || size > layout.inputBytes() || size > vtcontract::auCapBytes()) return -22;
     if (ledger.paused) {
       const uint32_t cause=Drain;
       if(tx(Resume,3,1,1,&cause,1)||tx(Resume,3,2,1,&cause,1)||!ledger.resume())return fail(kErrHfi);
       drainSent=r.drainAck=r.last=false;stage(Output);
-      for(unsigned i=0;!directOutput&&i<(psc.n<2?2:psc.n);++i){auto &b=*layout.find(Raw,i);if(!b.queued&&!ledger.rawHeld[i]&&buffer(b))return r.error;}
-      o.hw.note("V6 resume session %08x BITSTREAM RAW cause DRAIN",sessionId);
+      for (unsigned i = 0; !directOutput && i < copyRawCount(); ++i) {
+        auto &b = *layout.find(Raw, i);
+        if (!b.queued && !b.pendingRelease && !b.readonly && !ledger.rawHeld[i] && buffer(b)) return r.error;
+      }
+      if (qualificationTrace()) o.hw.note("V6 resume session %08x BITSTREAM RAW cause DRAIN",sessionId);
     }
     const int index=ledger.freeInput();
     if(index<0 || ledger.pending==stream::Credits)return 1; // back-pressure, no mutation
-    if(!ledger.accept(t)||!ledger.submit(t,unsigned(index)))return fail(kErrHfi);
+    auto *frame = ledger.accept(t);
+    if (!frame || !ledger.submit(t, unsigned(index))) return fail(kErrHfi);
+    frame->visibility = visibility;
     Buffer &b=*layout.find(Bitstream,unsigned(index));
     if(b.queued||b.readonly||b.pendingRelease)return fail(kErrHfi);
     volatile uint8_t *dst=sessionCpu(b);
@@ -1451,6 +1579,7 @@ public:
   }
   int releaseOutput(unsigned index,uint64_t t) {
     if(!streaming||!ledger.release(index,t)||!ledger.retire(t))return fail(kErrHfi);
+    if (layout.av1 || layout.vp9) noteRetired(t);
     Buffer *b=layout.find(Raw,index);
     if(!b||b->queued||b->readonly||b->pendingRelease)return fail(kErrHfi);
     if (frameLogging())
@@ -1492,7 +1621,7 @@ public:
     // the same breath, or the drain would retire a ledger entry behind the VT consumer's back.
     if(outputCount==stream::Credits)return -22;
     if(!ledger.retire(t))return -22;
-    noteDropped(t);
+    noteRetired(t);
     publishOutput(t,~0u,0);
     if (frameLogging()) o.hw.note("V6 retire-no-output session %08x token %llu no-output 1",sessionId,(unsigned long long)t);
     return 0;
@@ -1526,6 +1655,12 @@ public:
   int closeRejectedStage()
   {
     if (r.error != kErrStageRejected && !sessionRefusal()) return kErrArgument;
+    return fenceClose();
+  }
+  // The same close for any session-local error on a healthy core (a broken protocol step, a missing answer, no memory): a
+  // CLOSE the firmware confirms ends this session's DMA and its siblings go on. Only without one must the core be stopped.
+  int fenceClose()
+  {
     const int was = r.error;
     // The whole first-error record, not only its code: a STOP refusal the fence close went past (shutdown) records its own
     // type/flags/port while r.error is clear, and the report must still name the refusal that ended the session.
@@ -1544,6 +1679,7 @@ public:
   }
   int shutdown(bool failClosed = false)
   {
+    if (coreGone()) return r.close = coreStopped();
     if (const int fault = latchedCoreFault(o)) return r.close = fault;
     cleanup = true;
     failClosedCleanup = failClosed;
@@ -1566,7 +1702,7 @@ public:
       const bool refusal = !(r.errorFlags & kHfiFwSystemError) &&
                            ((r.errorType == Stop && (r.errorFlags & kHfiFwSessionError)) ||
                             (r.errorType > 0x04000000u && r.errorType <= 0x0400000fu));
-      if (e != kErrHfi || r.error != kErrHfi || !refusal || latchedCoreFault(o)) return false;
+      if (e != kErrHfi || r.error != kErrHfi || !refusal || coreGone() || latchedCoreFault(o)) return false;
       // The pump that read the refusal returned before its watchdog/fault sampling (failClosedCleanup): sample both here,
       // the same reads as pump(), so no CLOSE goes to a core that raised a sign with that answer.
       o.watchdogSeen |= o.ops.rd(kIris + kWrapperIntrStatus) & (1u << 3);
@@ -1626,8 +1762,7 @@ public:
     if (released && streaming) {
       ledger.closed();
       outputHead = outputCount = 0;
-      corruptOwed = droppedHead = 0;
-      for (auto &d : droppedTokens) d = 0;
+      corruptOwed = returnedHead = returnedCount = 0;
     }
     unsigned queued = 0, refs = 0, pending = 0;
     for (unsigned i = 0; i < layout.used; ++i) {
@@ -1635,13 +1770,13 @@ public:
       queued += b.queued;
       refs += b.readonly;
       pending += b.pendingRelease;
-      if (b.queued || b.readonly || b.pendingRelease)
+      if ((b.queued || b.readonly || b.pendingRelease) && (qualificationTrace() || r.error || !r.closed || r.close))
         o.hw.note("V4 ledger type %u index %u iova %08x queued %u readonly %u pending-release %u %s", b.type, b.index,
                   b.iova(), unsigned(b.queued), unsigned(b.readonly), unsigned(b.pendingRelease),
                   released ? "released-on-close 1" : "retained-until-PAS 1");
       if (released) b.queued = b.readonly = b.pendingRelease = false;
     }
-    o.hw.note("V4 session end closed %u close-error %d queued %u readonly %u pending %u arena-retained 1", unsigned(r.closed), r.close,
+    if (qualificationTrace() || r.error || !r.closed || r.close) o.hw.note("V4 session end closed %u close-error %d queued %u readonly %u pending %u arena-retained 1", unsigned(r.closed), r.close,
               queued, refs, pending);
     stage(Finished);
     return rc;
@@ -1665,13 +1800,14 @@ template <class Owner> class ResponseDispatcher {
     void *tx = nullptr;
     const uint32_t *id = nullptr;
     const bool *closed = nullptr;
+    uint32_t generation = 0;
     int (*receive)(void *, const uint32_t *, uint32_t) = nullptr;
   } slots[stream::kMaxNativeSessions] = {};
   static int route(void *context, Owner &core, const uint32_t *b, uint32_t bytes) {
     auto &d = *static_cast<ResponseDispatcher *>(context);
     if (!b || bytes < 8 || !b[1]) return 1;
     for (const auto &slot : d.slots) {
-      if (!slot.tx || *slot.id != b[1] || *slot.closed) continue;
+      if (!slot.tx || *slot.id != b[1] || *slot.closed || !coreServes(core, slot.generation)) continue;
       const int rc = slot.receive(slot.tx, b, bytes);
       if (d.wake) d.wake(d.wakeContext);
       return rc == kErrSysError ? rc : 0;
@@ -1682,6 +1818,27 @@ template <class Owner> class ResponseDispatcher {
       const uint32_t *p = b + at / 4;
       if ((p[2] & kHfiFwSystemError) || (p[1] > 0x05000000 && p[1] < 0x05ffffff)) return 1;
     }
+    if (d.completionTrace) {
+      uint32_t picture = 0, corrupt = 0;
+      bool noOutput = false, picturePresent = false;
+      for (unsigned at = 32; at < bytes; at += b[at / 4]) {
+        const uint32_t *p = b + at / 4;
+        if (p[1] == 0x03000162 && p[4] == 2 && p[0] >= 36) {
+          picture = p[8];
+          picturePresent = true;
+        }
+        if (p[1] == kNoOutputProperty && p[4] == 1) noOutput = true;
+        if (p[1] == 0x06000001 || p[1] == 0x06000002 || p[1] == 0x06000004) corrupt = p[1];
+      }
+      for (unsigned at = 32; at < bytes; at += b[at / 4]) {
+        const uint32_t *p = b + at / 4;
+        if (p[1] != Buffers || p[3] != 5 || p[0] < 96) continue;
+        auto event = CompletionEvent::from(b[1], b[2], p, picture, corrupt, noOutput);
+        event.picturePresent = picturePresent;
+        event.reason = "closed-or-detached";
+        d.completionTrace->add(event, false);
+      }
+    }
     const auto stale = __atomic_add_fetch(&d.stale, 1u, __ATOMIC_RELAXED);
     core.hw.note("V6 HFI stale response session %08x header %u dropped closed-or-detached 1 stale %llu",
                  b[1], b[2], (unsigned long long)stale);
@@ -1689,15 +1846,17 @@ template <class Owner> class ResponseDispatcher {
   }
 public:
   uint64_t stale = 0;
+  CompletionTrace *completionTrace = nullptr;
   void (*wake)(void *) = nullptr;
   void *wakeContext = nullptr;
   template <class Tx> bool attach(unsigned slot, Tx &tx) {
     if (slot >= stream::kMaxNativeSessions || slots[slot].tx || tx.routeContext) return false;
-    slots[slot] = {&tx, &tx.sessionId, &tx.r.closed, [](void *target, const uint32_t *b, uint32_t bytes) {
+    slots[slot] = {&tx, &tx.sessionId, &tx.r.closed, tx.generation, [](void *target, const uint32_t *b, uint32_t bytes) {
       return static_cast<Tx *>(target)->receiveRouted(b, bytes);
     }};
     tx.routeResponse = route;
     tx.routeContext = this;
+    if constexpr (requires { tx.completionTrace; }) tx.completionTrace = completionTrace;
     return true;
   }
   template <class Tx> void detach(Tx &tx) {

@@ -7,6 +7,8 @@
 #include <sys/sysctl.h>
 #include <sys/kauth.h>
 #include <sys/errno.h>
+#include <IOKit/IOLib.h>
+#include "VideoCompletionTrace.h"
 #include "VideoDirectMode.h"
 #include "VideoDecodeControls.h"
 
@@ -173,13 +175,21 @@ int latencyHandler(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   piano_video_latency_report(text, sizeof text);
   return SYSCTL_OUT(req, text, strnlen(text, sizeof text) + 1);
 }
+extern "C" void piano_video_completion_report(char *, unsigned long);
 int vtStateHandler(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   if (req->newptr) return EPERM;
-  char text[4096];   // codec, client, output and encoder counts, followed by the video clock
-  piano_video_vt_report(text, sizeof text);
-  piano_video_clock_report(text, sizeof text);   // appended (PianoVideo.cpp): the fields above keep their order
-  return SYSCTL_OUT(req, text, strnlen(text, sizeof text) + 1);
+  using Trace = pianovideo::session::CompletionTrace;
+  constexpr size_t size = 4096 + (Trace::Recent + Trace::Opening) * 320;
+  if (!req->oldptr) return SYSCTL_OUT(req, nullptr, size);
+  auto *text = static_cast<char *>(IOMallocData(size));
+  if (!text) return ENOMEM;
+  piano_video_vt_report(text, 4096);
+  piano_video_clock_report(text, 4096);
+  piano_video_completion_report(text, size);
+  const int rc = SYSCTL_OUT(req, text, strnlen(text, size) + 1);
+  IOFreeData(text, size);
+  return rc;
 }
 // machdep.piano_video_enc_10bit enables explicit HEVC Main10 / P010 capability for new sessions.
 // It defaults to 1. Device qualification of the firmware's 10-bit raw configuration is pending.

@@ -104,10 +104,16 @@ struct Ledger {
     inputOwned[i]=true;inputToken[i]=t;if(inputUses[i]++)++inputReuse;f->phase=Phase::Submitted;return true;
   }
   bool ebd(unsigned i) {if(i>=inputLimit||!inputOwned[i])return false;inputOwned[i]=false;return true;}
-  bool picture(uint64_t t,unsigned i) {
-    Record *f=find(t);if(!f||f->phase!=Phase::Submitted||i>=Raws||rawHeld[i])return false;
-    f->phase=Phase::Picture;rawHeld[i]=true;rawToken[i]=t;if(rawUses[i]++)++rawReuse;return true;
+  const char *claimPicture(uint64_t t,unsigned i) {
+    Record *f = find(t);
+    if (!f) return "ledger-token-missing";
+    if (f->phase != Phase::Submitted) return "ledger-token-not-submitted";
+    if (i >= Raws) return "ledger-raw-index";
+    if (rawHeld[i]) return "ledger-raw-held";
+    f->phase=Phase::Picture;rawHeld[i]=true;rawToken[i]=t;if(rawUses[i]++)++rawReuse;
+    return nullptr;
   }
+  bool picture(uint64_t t,unsigned i) { return !claimPicture(t,i); }
   bool ownsRaw(unsigned i,uint64_t t) const {return i<Raws&&rawHeld[i]&&rawToken[i]==t;}
   bool release(unsigned i,uint64_t t) {
     if(!ownsRaw(i,t))return false;
