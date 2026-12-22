@@ -6,6 +6,7 @@
 #include <string.h>
 #include <IOKit/IOLib.h>
 #include "NativeAdrenoMemory.h"   /* NativeAdrenoNewMeta: the GPU metadata heap (UniXNU-piano, GPU-PAGED P1c) */
+#include "NativeAdrenoTableBudget.h"
 /* Handle -> slot of a fixed table whose handles are never 0: open addressing over twice the slots with linear probing, deletion by
  * backward shift (no tombstones), so a lookup is a few probes instead of a walk over every slot. i567: the submit path looked each IB's
  * handle up three times by walking a 4096-entry table, and the table had to grow to 16384 entries. */
@@ -15,16 +16,27 @@ template<size_t Slots> class NativeAdrenoHandleIndex {
     Cell *cells_=nullptr;
     /* Twice the slots of the last allocate() or reserve() (Slots is only the bound): a connection's index grows with its objects. */
     size_t size_=0,mask_=0;
+    /* UniXNU-piano (W-091 review P1): with a budget (chargeTo, while released) the cells are charged before they are allocated and
+     * given back when freed; a reserve() holds the old and the new cells for a moment, and both are charged then. */
+    NativeAdrenoTableBudget *budget_=nullptr;
+    bool over_budget_=false;
+    bool charge(size_t bytes) {if(!budget_ || budget_->charge(bytes))return true;over_budget_=true;return false;}
+    void give(size_t bytes) {if(budget_)budget_->give(bytes);}
     size_t home(uint64_t key) const {return (size_t)((key*UINT64_C(0x9e3779b97f4a7c15))>>40)&mask_;}
 public:
+    bool chargeTo(NativeAdrenoTableBudget *budget) {if(cells_)return false;budget_=budget;return true;}
+    /* The last allocate() or reserve() was refused by the budget. */
+    bool overBudget() const {return over_budget_;}
     /* slots: a power of two up to Slots, the most keys present at a time. */
     bool allocate(size_t slots=Slots)
     {
+        over_budget_=false;
         if(!slots || slots>Slots || (slots&(slots-1)))return false;
         if(cells_ && size_!=slots*2)release();
         if(!cells_) {
+            if(!charge(sizeof(Cell)*slots*2))return false;
             cells_=NativeAdrenoNewMeta(Cell,slots*2);   /* UniXNU-piano (GPU-PAGED P1c): the shared data range */
-            if(!cells_)return false;
+            if(!cells_) {give(sizeof(Cell)*slots*2);return false;}
             size_=slots*2;mask_=size_-1;
         }
         memset(cells_,0,sizeof(Cell)*size_);
@@ -35,20 +47,22 @@ public:
     template<size_t First> bool reserve(size_t keys)
     {
         static_assert(First && !(First&(First-1)) && First<=Slots,"a power of two");
+        over_budget_=false;
         if(keys<=size_/2)return true;
         if(keys>Slots)return false;
         size_t slots=size_?size_/2:First;
         while(slots<keys)slots*=2;
+        if(!charge(sizeof(Cell)*slots*2))return false;
         Cell *old=cells_,*cells=NativeAdrenoNewMeta(Cell,slots*2);
-        if(!cells)return false;
+        if(!cells) {give(sizeof(Cell)*slots*2);return false;}
         const size_t before=size_;
         memset(cells,0,sizeof(Cell)*slots*2);
         cells_=cells;size_=slots*2;mask_=size_-1;
         for(size_t i=0;i<before;++i)if(old[i].key)insert(old[i].key,old[i].value);
-        if(old)NativeAdrenoDeleteMeta(old,Cell,before);
+        if(old) {NativeAdrenoDeleteMeta(old,Cell,before);give(sizeof(Cell)*before);}
         return true;
     }
-    void release() {if(cells_)NativeAdrenoDeleteMeta(cells_,Cell,size_);cells_=nullptr;size_=mask_=0;}
+    void release() {if(cells_) {NativeAdrenoDeleteMeta(cells_,Cell,size_);give(bytes());}cells_=nullptr;size_=mask_=0;}
     size_t bytes() const {return sizeof(Cell)*size_;}
     /* The slots of the last allocate() or reserve() (0 while released). */
     size_t capacity() const {return size_/2;}

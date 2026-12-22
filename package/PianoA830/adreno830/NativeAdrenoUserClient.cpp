@@ -203,19 +203,27 @@ const NativeAdrenoUserClient::Entry *NativeAdrenoUserClient::find(uint64_t handl
     return const_cast<NativeAdrenoUserClient *>(this)->find(handle);
 }
 /* A slot for a new object (ARCHITECTURE 6.5 step 2): the oldest freed slot once NativeAdrenoClientSlotQuarantine allocations passed
- * since it was freed, else a slot never handed out, else (no fresh slot left, or no memory for one) the oldest freed one anyway.
- * Null with every slot in use or without memory for the tables; nothing changed then. */
-NativeAdrenoUserClient::Entry *NativeAdrenoUserClient::free()
+ * since it was freed, else a slot never handed out, else (no fresh slot left, or no memory or budget for one) the oldest freed one
+ * anyway. Null with every slot in use or without memory or budget for the tables (*why says which); nothing changed then. */
+NativeAdrenoUserClient::Entry *NativeAdrenoUserClient::free(IOReturn *why)
 {
-    if(!open_ || !index_.reserve<NativeAdrenoClientMinObjects>(live_+1))return nullptr;
+    *why=kIOReturnNoResources;
+    if(!open_)return nullptr;
+    if(!index_.reserve<NativeAdrenoClientMinObjects>(live_+1)) {
+        if(live_<entry_count_ && !index_.overBudget())*why=kIOReturnNoMemory;
+        return nullptr;
+    }
     const bool quarantined=free_oldest_ && allocations_-entries_[free_oldest_-1].freed_at<NativeAdrenoClientSlotQuarantine;
     if(!free_oldest_ || quarantined) {
         if(fresh_<entry_count_ && entries_.reach(uint32_t(fresh_+1))) {
             Entry &entry=entries_[fresh_];
-            entry.index=uint32_t(fresh_++);
+            entry.index=uint32_t(fresh_++);entry.fresh=true;
             return &entry;
         }
-        if(!free_oldest_)return nullptr;
+        if(!free_oldest_) {
+            if(fresh_<entry_count_ && !entries_.overBudget())*why=kIOReturnNoMemory;
+            return nullptr;
+        }
         ++early_reuses_;
     }
     Entry &entry=entries_[free_oldest_-1];
@@ -227,7 +235,7 @@ NativeAdrenoUserClient::Entry *NativeAdrenoUserClient::free()
 void NativeAdrenoUserClient::publish(Entry &entry)
 {
     const uint32_t index=entry.index;
-    ++allocations_;
+    ++allocations_;entry.fresh=false;
     if(!++entry.generation)entry.generation=1;
     entry.used=true;
     entry.handle=native_adreno_slot_handles?(uint64_t)entry.generation<<32|(index+1):next_handle_++;
@@ -313,15 +321,23 @@ void NativeAdrenoUserClient::clear(Entry &entry)
     if(free_newest_)entries_[free_newest_-1].next_free=entry.index+1;else free_oldest_=entry.index+1;
     free_newest_=entry.index+1;
 }
-/* A slot whose allocation or import failed (never published): released, or kept out of circulation for good when even that fails. */
+/* A slot whose allocation or import failed (never published): released, or kept out of circulation for good when even that fails.
+ * Released, it goes back where free() took it: no handle, token or generation of it was ever seen, so it needs no quarantine, and the
+ * next call takes it again. W-091 review P1: it went to the tail of the freed slots, still quarantined at the next call because only
+ * a publish counts as an allocation, so every failed BoImport took a fresh slot, up to the whole 5 MiB table of a connection. */
 void NativeAdrenoUserClient::releaseEntry(Entry &entry)
 {
+    const bool fresh=entry.fresh;
+    entry.fresh=false;
     if(entry.memory.release()!=kIOReturnSuccess) {
         entry.used=true;entry.unreleasable=true;entry.handle=0;++live_;
         return;
     }
     entry.used=false;
-    clear(entry);
+    if(fresh && entry.index+1==fresh_) {--fresh_;return;}   /* the newest of the slots never used: it is one of them again */
+    /* From the freed slots (free() took their oldest): first again, with the time it was freed. */
+    entry.next_free=free_oldest_;free_oldest_=entry.index+1;
+    if(!free_newest_)free_newest_=free_oldest_;
 }
 size_t NativeAdrenoUserClient::liveObjects() const
 {
@@ -348,7 +364,7 @@ IOReturn NativeAdrenoUserClient::open(uint32_t abi_version,NativeAdrenoVm *vm,
      * (NativeAdrenoNewMeta), as the GPU's other metadata since gpu/daily3c: on RAM boots the private range also carries the volatile
      * Data disk, and gpu-p1b's holders' opens failed with NoMemory once its chunks had taken the range (NativeRamBlock: 65 chunk
      * failures before the first refused open). */
-    if(!entries_.prepare(uint32_t(objects)))return kIOReturnNoMemory;
+    if(!entries_.prepare(uint32_t(objects)))return entries_.overBudget()?kIOReturnNoResources:kIOReturnNoMemory;
     entry_count_=objects;free_oldest_=free_newest_=0;fresh_=live_=0;allocations_=early_reuses_=0;
     __atomic_store_n(&pool_bytes_,uint64_t(0),__ATOMIC_RELAXED);__atomic_store_n(&other_bytes_,uint64_t(0),__ATOMIC_RELAXED);
     __atomic_store_n(&import_bytes_,uint64_t(0),__ATOMIC_RELAXED);
@@ -495,8 +511,9 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
         (request->contiguous>1 && !gpuPrivate))
         return ALLOC_REFUSE(Request,BoAlloc,kIOReturnBadArgument,request->bytes,request->align_log2,request->contiguous);
     if(request->bytes>limit)return ALLOC_REFUSE(Limit,BoAlloc,kIOReturnBadArgument,request->bytes,limit,window_bytes_);
-    Entry *entry=free();
-    if(!entry)return ALLOC_REFUSE(Objects,BoAlloc,live_<entry_count_?kIOReturnNoMemory:kIOReturnNoResources,live_,entry_count_,0);
+    IOReturn none;
+    Entry *entry=free(&none);
+    if(!entry)return ALLOC_REFUSE(Objects,BoAlloc,none,live_,entry_count_,0);
     const uint64_t p0b_began=NativeAdrenoP0bNow();
     unsigned p0b_path=NativeAdrenoPathMapped;
     IOReturn status=kIOReturnUnsupported;
@@ -598,9 +615,9 @@ IOReturn NativeAdrenoUserClient::importBo(const NativeAdrenoAbiBoImport *request
      * physical range (ARCHITECTURE 5.3.2). */
     uint64_t offset=0;
     const bool scanout=isScanoutAddress(task,request->address,request->bytes,&offset);
-    Entry *entry=free();
+    IOReturn refused;
+    Entry *entry=free(&refused);
     if(!entry) {
-        const IOReturn refused=live_<entry_count_?kIOReturnNoMemory:kIOReturnNoResources;
         noteImport(refused,2,request->bytes,request->address);
         return ALLOC_REFUSE(Objects,BoImport,refused,live_,entry_count_,0);
     }

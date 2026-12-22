@@ -2,8 +2,8 @@
 #ifndef NATIVE_ADRENO_USERCLIENT_H
 #define NATIVE_ADRENO_USERCLIENT_H
 #include "NativeAdrenoABI.h"
+#include "NativeAdrenoGpuBudget.h"
 #include "NativeAdrenoSubmit.h"
-#include "NativeAdrenoTimer.h"
 #include "NativeAdrenoStatus.h"
 #include "NativeAdrenoBlocks.h"
 #include "NativeAdrenoHandleIndex.h"
@@ -11,7 +11,8 @@
 #include "NativeAdrenoSurfaceSync.h"
 class IOMemoryDescriptor;
 
-/* Connection-owned kernel snapshot. One preparer owns it through all retries. */
+/* Connection-owned kernel snapshot of one SubmitJob record: its commands decoded and its pin table (the pins and the IBs' handles, sorted
+ * and distinct). One preparer owns it through all retries. */
 class NativeAdrenoPinTable {
     friend class NativeAdrenoUserClient;
     uint64_t inline_[16];
@@ -20,14 +21,26 @@ class NativeAdrenoPinTable {
     NativeAdrenoSubmitHandles *job_=nullptr;
     NativeAdrenoSubmit *pool_=nullptr;
     bool ready_=false;
+    uint64_t transient_bytes_=0;
+    NativeAdrenoSubmitCommands commands_;   /* 4.5 KiB: the kernel stack never holds it */
 public:
-    const NativeAdrenoSubmit::CommitGate *commit_gate=nullptr;
-    using CopyIn=bool (*)(uint64_t address,void *target,size_t bytes);
+    /* Copies bytes [offset, offset + bytes) of the record to target; false refuses the submit. */
+    using Read=bool (*)(void *context,uint64_t offset,void *target,size_t bytes);
     NativeAdrenoPinTable()=default;
     ~NativeAdrenoPinTable();
     NativeAdrenoPinTable(const NativeAdrenoPinTable &)=delete;
     NativeAdrenoPinTable &operator=(const NativeAdrenoPinTable &)=delete;
-    IOReturn prepare(const void *input,size_t input_size,CopyIn copy,NativeAdrenoSubmit &,size_t limit);
+    /* Reads a size-byte record through read (each byte once) and checks it; limit is the connection's pin limit. */
+    IOReturn prepare(uint64_t size,Read read,void *context,NativeAdrenoSubmit &,size_t limit);
+    /* A record already in kernel memory (an in-band structure input, a host test's buffer). */
+    IOReturn prepare(const void *record,size_t size,NativeAdrenoSubmit &pool,size_t limit)
+    {
+        return prepare(size,[](void *context,uint64_t offset,void *target,size_t bytes) {
+            __builtin_memcpy(target,static_cast<const uint8_t *>(context)+offset,bytes);return true;
+        },const_cast<void *>(record),pool,limit);
+    }
+    const NativeAdrenoSubmitCommands &commands() const {return commands_;}
+    uint64_t transientBytes() const {return transient_bytes_;}
     void reset();
 };
 
@@ -42,9 +55,9 @@ public:
 /* open() takes the bound, a power of two; the tables grow to it by NativeAdrenoClientMinObjects objects at a time (UniXNU-piano 2026-12-23,
  * W-091: a connection held 5 MiB of wired tables for its 16384 objects from its open on, and most hold a few). */
 enum : size_t {NativeAdrenoClientMinObjects=256,NativeAdrenoClientContiguousFirstBytes=65536};
-/* A BO outside the pool asks for one contiguous run from NativeAdrenoClientContiguousFirstBytes (scattered pages cost a span each) up to
+/* With chunking disabled a mapped BO asks for one contiguous run from NativeAdrenoClientContiguousFirstBytes (scattered pages cost a span each) up to
  * NativeAdrenoClientContiguousMaxBytes, and after a failure no request of that size or larger asks for NativeAdrenoClientContiguousBackoffUs,
- * whichever connection failed (pagani-gpu-kopt bit 1; allocBoInner). Without the bit every size asks, every time. */
+ * whichever connection failed (pagani-gpu-kopt bit 1; allocBoInner). Without the bit, 64 KiB through 2 MiB ask every time. */
 enum : uint64_t {NativeAdrenoClientContiguousMaxBytes=131072,NativeAdrenoClientContiguousBackoffUs=5000000};
 /* The backoff: [0] the smallest size that failed (0: none), [1] when, in the clock's microseconds. */
 extern "C" volatile uint64_t native_adreno_contig_backoff[2];
@@ -60,8 +73,13 @@ extern "C" volatile uint32_t native_adreno_slot_handles;
 extern "C" volatile uint32_t native_adreno_wc_enabled;
 /* {count, last size KiB, last end MiB} of the BoMaps refused for falling outside a client's window, for the ramoops meter line (M14 P0). */
 extern "C" volatile uint32_t native_adreno_window_overflow[3];
-/* Per-surface GPU fence (NativeAdrenoSurfaceFence.h): the write sets of every client's submits; PianoA830's "native-adreno-surface-fences" reads it. */
+/* Per-surface GPU fence (NativeAdrenoSurfaceFence.h): the write sets of every client's submits; PianoA830's "native-adreno-surface-fences-v2" reads it. */
 extern "C" NativeAdrenoSurfaceFenceTable native_adreno_surface_fence_table;
+/* GetTimestamp's source: the counter that jobs write (CP_REG_TO_MEM of CP_ALWAYS_ON_COUNTER), at the time of the call (A830Clock.h). */
+struct NativeAdrenoTimestamp {
+    const void *cookie;
+    IOReturn (*read)(const void *cookie,uint64_t *ticks);
+};
 /* The display hand-off scanout (memory type 0x5343) as one task maps it (M9, ARCHITECTURE 5.3.2): [start, start + bytes) in task,
  * backed by memory (the presenter's IODeviceMemory; outside the XNU memory window, so its pages cannot be wired as user pages). */
 struct NativeAdrenoScanoutMapping {
@@ -111,6 +129,7 @@ enum NativeAdrenoAllocWhy : uint8_t {
     NativeAdrenoAllocWhyWriteCombine,  /* a bytes, b status: the pages' write-combined attribute */
     NativeAdrenoAllocWhyImport,        /* a bytes, b status, c the import's stage (native_adreno_import_stage), d the address */
     NativeAdrenoAllocWhySurface,       /* a bytes, b status, c the IOSurfaceID the import named */
+    NativeAdrenoAllocWhyBudget,        /* a bytes, b in use, c the limit, d kept for the render server (NativeAdrenoGpuBudget) */
 };
 struct NativeAdrenoAllocRefusal {uint8_t why;uint32_t method;uint64_t a,b,c,d,e;NativeAdrenoMemoryFailure failure{};};
 struct NativeAdrenoResidencyUsage {
@@ -119,7 +138,6 @@ struct NativeAdrenoResidencyUsage {
 };
 #endif
 class NativeAdrenoUserClient final {
-    struct Queue {uint32_t id=0;bool active=false;};
     struct Entry {
         NativeAdrenoMemory memory;
         uint64_t handle=0;
@@ -131,18 +149,22 @@ class NativeAdrenoUserClient final {
         bool mapped_state=false;
         bool unreleasable=false;
         bool imported=false;
+        bool orphan=false;            /* freed and off the GPU, kept only by the sparse objects that have its pages (releaseOrphans) */
         bool scanout=false;           /* imported from the hand-off scanout (GPU writes it non-cacheable, never coherent) */
+        uint64_t charged=0;           /* its bytes in the GPU memory budget now: 0 while parked */
+        NativeAdrenoGpuBudget::For payer=NativeAdrenoGpuBudget::For::App;
         void *surface=nullptr;        /* the IOSurface the import named (NativeAdrenoSurfaceOps::attach), held until the free */
         Entry *next_surface=nullptr;  /* the next pinned surface of the job being submitted */
+        bool fresh=false;             /* handed out by free() from the slots never used, and not published yet */
         uint32_t metadata_bytes=0;
         uint32_t token=0;
         uint32_t mapping_leases=0;
-        /* UniXNU-piano (2026-12-11, bounded indirect retirement): while a free of this mapped object waits for the jobs that were
+        /* UniXNU-piano (2026-12-11, bounded indirect retirement): while an accepted free waits for the jobs that were
          * in flight when the user asked, the newest fence among them (NativeAdrenoSubmit::retireRangeSince). Once the CP passed it
          * the free goes through although later jobs are outstanding. 0: no free waiting. A refused park keeps none: the object
          * stays its user's (parkEntries). */
-        uint32_t retire_fence=0;
-        uint32_t index=0,next_free=0;   /* this entry's place in entries_; the next freed slot's index + 1 (0: the newest) */
+        uint64_t retire_fence=0;
+        uint32_t index=0,next_free=0;   /* this entry's place in entries_; the next freed (or retiring) slot's index + 1 (0: the newest) */
         unsigned permissions=0,writeback=0,shareability=0;
         char metadata[NativeAdrenoAbiMetadataBytes]{};
     };
@@ -152,6 +174,17 @@ class NativeAdrenoUserClient final {
     NativeAdrenoHandleIndex<NativeAdrenoClientMaxObjects> index_;   /* live handle -> its entries_ index */
     /* FIFO of freed slots, linked through the entries (index + 1, 0: none), and the slots never handed out yet: fresh_ is the first. */
     uint32_t free_oldest_=0,free_newest_=0;
+    /* Accepted frees (freeBo with a reply): the client gave the object up while a job could still reach it, and reclaimRetired
+     * finishes it. FIFO linked like the freed slots; no handle finds these entries. accepted_-reclaimed_ of them wait. */
+    uint32_t retiring_oldest_=0,retiring_newest_=0;
+    uint64_t accepted_=0,reclaimed_=0;
+    IOReturn unmapBo(Entry &);
+    IOReturn releaseBo(Entry &);
+    IOReturn releaseBacking(Entry &);
+    uint32_t orphans_=0;
+    void orphan(Entry &);
+    void releaseOrphans();
+    IOReturn bindBo(const NativeAdrenoAbiBoBind *);
     size_t fresh_=0,live_=0;
     uint64_t allocations_=0,early_reuses_=0;
     /* Bytes of the live objects by kind (ARCHITECTURE 8.4, the MEM row's client figures): own BOs from the BO pool, own BOs outside it
@@ -185,13 +218,14 @@ class NativeAdrenoUserClient final {
         return status;
     }
 #endif
-    Queue queues_[NativeAdrenoAbiMaxQueues]{};
+    uint64_t queues_[(NativeAdrenoAbiMaxQueues+63)/64]{};   /* the open ones */
+    bool queueOpen(uint64_t queue) const {return queue<NativeAdrenoAbiMaxQueues && queues_[queue/64]>>queue%64&1;}
     NativeAdrenoVm *vm_=nullptr;
     NativeAdrenoSubmit *submit_=nullptr;
-    NativeAdrenoRing *ring_=nullptr;
-    const NativeAdrenoTimer *timer_=nullptr;
+    NativeAdrenoTimestamp timestamp_{};
     const NativeAdrenoStatus *status_=nullptr;
     const NativeAdrenoAbiDeviceInfo *info_=nullptr;
+    bool desktop_tiles_=false;
     NativeAdrenoScanoutMapping scanout_{};
     uint32_t input_bits_=0,output_bits_=0;
     /* Scope on the shared ring and GPU space: this client's queues are the submit object's queues [queue_base_, +MaxQueues), and with a
@@ -199,30 +233,32 @@ class NativeAdrenoUserClient final {
      * VA and the publish shell uses to attribute a GPU page fault to this connection. */
     uint32_t queue_base_=0;
     uint32_t context_=0;   /* this client's GPU context for NativeAdrenoRing::useContext */
-    uint32_t source_=NativeAdrenoRingSourceExternal;   /* whose jobs the queue meter counts them as (setRenderServer) */
+    uint32_t source_=NativeAdrenoRingSourceExternal;   /* whose jobs the queue meter counts them as (setRenderServer, setFrameRow) */
+    uint32_t reader_=0;   /* the same for the render server, else 0: the surfaces its jobs only hold are read by it */
+    void setSource(uint32_t source)
+    {source_=source;reader_=(source&NativeAdrenoRingSourceMask)==NativeAdrenoRingSourceRender?source:0;}
     /* A client owns a queue range once setScope() gave it one or it has submitted into the default one (a single client that never scopes
      * owns range 0). Before either, queue_base_ is only the default 0, which a scoped client may own, so a check of "this client's own
      * range" would test someone else's jobs. */
     bool scoped_=false,used_=false;
     NativeAdrenoAbiPriority priority_{1,3};
     NativeAdrenoSubmitBuffer submit_buffers_[NativeAdrenoAbiMaxBuffers]{};   /* submit()'s list: too large for the kernel stack */
-    NativeAdrenoAbiSubmit submit_request_{};   /* the submit request as copied in, for the same reason */
-    uint64_t submit_pin_handles_[NativeAdrenoAbiMaxBuffers];   /* VM handles for an inline v4 job */
-    /* The write set of the manifest being submitted (submitManifest fills it, submit() records it with the fence and clears it).
-     * surface_manifest_ false: a plain method-5 submit, recorded as unmanifested. */
+    uint64_t submit_pin_handles_[NativeAdrenoAbiMaxBuffers];   /* VM handles of a job of up to that many distinct BOs */
+    /* The write set of the manifest being submitted (submitJob fills it, submit() records it with the fence and clears it).
+     * surface_manifest_ false: a direct submit() (host tests), recorded as unmanifested. */
     uint64_t surface_pas_[NativeAdrenoSurfaceFenceMaxWrites]{};
     uint32_t surface_count_=0;
     bool surface_manifest_=false,surface_complete_=false;
     /* CPU locks of imported IOSurfaces (NativeAdrenoSurfaceSync.h): the surfaces the manifest being submitted names as written. */
     const NativeAdrenoSurfaceOps *surface_ops_=nullptr;
-    void *surface_writes_[NativeAdrenoAbiMaxManifestLegacyAccesses]{};
+    void *surface_writes_[NativeAdrenoAbiMaxAccesses]{};
     uint32_t surface_write_count_=0;
     void noteSurfaces(const Entry *pinned,uint32_t fence);
     static bool pageAddress(const NativeAdrenoMemory &memory,uint64_t offset,uint64_t *physical);
-    IOReturn submitManifest(const void *,NativeAdrenoAbiSubmitReply *,const NativeAdrenoRingClock *,NativeAdrenoPinTable *pins=nullptr);
+    IOReturn submitJob(NativeAdrenoAbiSubmitReply *,const NativeAdrenoRingClock *,NativeAdrenoPinTable &pins);
+    uint32_t after_[NativeAdrenoFenceLine::Entries]{};   /* the unfinished jobs the one being submitted follows */
     uint32_t retry_fence_=0;   /* after a submit answered NativeAdrenoSubmitRetry: the fence to sleep on */
     uint64_t window_start_=0,window_bytes_=0,window_peak_=0;
-    uint64_t object_limit_=0;   /* UniXNU-piano (gpu/slots2): setObjectLimit's per-object cap below the window (0: none) */
     uint64_t next_handle_=1;
     bool open_=false;
     size_t suspended_maps_=0,resume_maps_=0;
@@ -239,17 +275,30 @@ class NativeAdrenoUserClient final {
     IOReturn boSetPurgeable(const NativeAdrenoAbiBoSetPurgeable &,NativeAdrenoAbiBoSetPurgeableReply &);
     Entry *find(uint64_t);
     const Entry *find(uint64_t) const;
-    Entry *free();
+    /* why (when null): kIOReturnNoResources with every slot in use or the table budget spent, kIOReturnNoMemory without memory. */
+    Entry *free(IOReturn *why);
     void clear(Entry &);
     void publish(Entry &);
     const uint32_t *allocation_cancel_=nullptr;
     /* UniXNU-piano (2026-12-08, memory policy A1): the task that opened this connection, which its client BOs are charged to
      * (setOwnerTask). Borrowed: the IOKit wrapper holds the reference for the connection's life, and each charged BO takes its own. */
     void *owner_task_=nullptr;
-    bool (*vm_access_begin_)()=nullptr;
-    void (*vm_access_end_)()=nullptr;
+    bool (*device_ready_)()=nullptr;
+    bool deviceReady() const {return !device_ready_ || device_ready_();}
+    NativeAdrenoGpuBudget *gpu_budget_=nullptr;
+    bool budget_render_=false;
+    /* Before its pages are wired. A surface's go through surface_ops_: other connections may hold them already. */
+    bool chargeEntry(Entry &,uint64_t bytes,bool own);
+    void giveEntry(Entry &);
+    IOReturn refuseBudget(uint32_t method,uint64_t bytes);
+    IOReturn resumeMemory(Entry &);
+    NativeAdrenoGpuBudget::For payer(bool own) const
+    {
+        return !budget_render_?NativeAdrenoGpuBudget::For::App:own?NativeAdrenoGpuBudget::For::RenderOwn:NativeAdrenoGpuBudget::For::Render;
+    }
+    IOReturn submitResumed(const NativeAdrenoSubmitCommands *,NativeAdrenoAbiSubmitReply *,NativeAdrenoPinTable *,uint64_t);
     IOReturn allocBoInner(const NativeAdrenoAbiBoAlloc *,NativeAdrenoAbiBoAllocReply *,const NativeAdrenoRingClock *);
-    void releaseEntry(Entry &);   /* a failed allocation/import: release what it left, quarantine the slot if that fails */
+    void releaseEntry(Entry &);   /* a failed allocation/import: release what it left, and the slot is free() 's again at once */
 public:
     NativeAdrenoUserClient()=default;
     ~NativeAdrenoUserClient()=default;
@@ -259,7 +308,7 @@ public:
      * on SM8750) and are reported, never guessed; output_bits also bounds every BO's physical address. objects: the most live objects
      * (a power of two from NativeAdrenoClientMinObjects to NativeAdrenoClientMaxObjects; the tables grow to it as objects come). */
     IOReturn open(uint32_t abi_version,NativeAdrenoVm *,NativeAdrenoSubmit *,
-        NativeAdrenoRing *,uint32_t input_bits,uint32_t output_bits,size_t objects=NativeAdrenoClientMaxObjects);
+        uint32_t input_bits,uint32_t output_bits,size_t objects=NativeAdrenoClientMaxObjects);
     /* The objects this connection can hold (0 while closed). */
     size_t capacity() const {return entry_count_;}
     /* Bytes of the object table and the handle index now. */
@@ -271,7 +320,15 @@ public:
      * render server's, every other client's as an external process's (the queue meter's attribution, ARCHITECTURE 4.13.5; nothing
      * else changes). Only while open; open() starts every connection as external. */
     void setRenderServer(bool render_server)
-    {if(open_)source_=render_server?NativeAdrenoRingSourceRender:NativeAdrenoRingSourceExternal;}
+    {if(open_)setSource(render_server?NativeAdrenoRingSourceRender:NativeAdrenoRingSourceExternal);}
+    /* Who the process is in the frame ledger (NativeAdrenoFrameLedger::open()); goes with the source, its row also to the ring's stamp.
+     * The applications share the GPU by process. */
+    void setFrameRow(uint64_t who)
+    {
+        if(!open_)return;
+        setSource((source_&NativeAdrenoRingSourceMask)|(uint32_t(who)&0xff)<<NativeAdrenoRingRowShift);
+        if(status_)status_->setProcess(NativeAdrenoFrameRowOf(who)>=NativeAdrenoFrameFirst?who:0);
+    }
     uint32_t source() const {return source_;}
     /* Highest end address (exclusive) any mapping of this client has reached, 0 before the first. */
     uint64_t windowPeak() const {return window_peak_;}
@@ -322,26 +379,30 @@ public:
      * (NativeAdrenoAbiMaxBoBytesShift) whatever the window. */
     uint64_t maxObjectBytes() const
     {
-        const uint64_t w=window_bytes_&~UINT64_C(4095),limit=w && w<NativeAdrenoMemoryMaxBytes?w:uint64_t(NativeAdrenoMemoryMaxBytes);
-        return object_limit_ && object_limit_<limit?object_limit_:limit;
+        const uint64_t w=window_bytes_&~UINT64_C(4095);
+        return w && w<NativeAdrenoMemoryMaxBytes?w:uint64_t(NativeAdrenoMemoryMaxBytes);
     }
-    /* UniXNU-piano (2026-11-25, gpu/slots2): a per-object limit below the window (page aligned; 0: the window's, as before), from the
-     * publish shell's map (NativeAdrenoPlaceMap::objectLimit). Only while open with no live object; close() drops it. */
-    IOReturn setObjectLimit(uint64_t bytes);
 #else
     uint64_t maxObjectBytes() const {return UINT64_C(1)<<NativeAdrenoAbiMaxBoBytesShift;}
 #endif
-    static bool isSubmit(uint32_t method) {return method==NativeAdrenoMethodSubmitPins;}
+    static bool isSubmit(uint32_t method) {return method==NativeAdrenoMethodSubmitJob;}
     NativeAdrenoAbiPriority priority() const {return priority_;}
     IOReturn query(NativeAdrenoAbiParams *);
     /* clock (dispatch's; optional): the contiguous backoff's time and the zero fill's. Without one nothing is remembered or timed. */
     IOReturn allocBo(const NativeAdrenoAbiBoAlloc *,NativeAdrenoAbiBoAllocReply *,const NativeAdrenoRingClock *clock=nullptr);
     void setAllocationCancel(const uint32_t *cancel) {allocation_cancel_=cancel;}
+    /* UniXNU-piano (W-091 review P1): the budget this connection's object table and handle index are charged to (NativeAdrenoTableBudget.h;
+     * null: none). Only while closed; it stays for later opens. close() gives back everything they hold. */
+    IOReturn setTableBudget(NativeAdrenoTableBudget *budget)
+    {return !open_ && entries_.chargeTo(budget) && index_.chargeTo(budget)?kIOReturnSuccess:kIOReturnBusy;}
     /* Memory policy A1: the task this connection's client BOs are charged to (their named entries, kIOMemoryLedgerTagGraphics), set by
      * the IOKit wrapper at mount from the opening task; null (the kernel's own client): no BO is charged. The kernel's own objects
      * (page tables, rings, firmware) are never charged, whoever allocates them. */
     void setOwnerTask(void *task) {owner_task_=task;}
-    void setVmAccess(bool (*begin)(),void (*end)()) {vm_access_begin_=begin;vm_access_end_=end;}
+    /* False while the device is lost: a loss does not prove that DMA stopped, so no mapping changes until a reset. */
+    void setDeviceReady(bool (*ready)()) {device_ready_=ready;}
+    /* The budget its buffers and imports are charged to, set at mount. None (the kernel's own client): not charged. */
+    void setGpuBudget(NativeAdrenoGpuBudget *budget,bool render_server) {gpu_budget_=budget;budget_render_=render_server;}
     /* The IOSurface side of imports, set at mount. Without it an import that names a surface is refused. */
     void setSurfaceOps(const NativeAdrenoSurfaceOps *ops) {surface_ops_=ops;}
     void reclaim(bool discard_volatile);
@@ -356,12 +417,19 @@ public:
     /* Whether [address, address + bytes) of task lies inside its scanout mapping; *offset is then its offset in the scanout. */
     bool isScanoutAddress(void *task,uint64_t address,uint64_t bytes,uint64_t *offset) const;
     /* Unmaps if still mapped, then releases the backing object. A failure at
-     * either step keeps the entry live and unmapped where possible. */
-    IOReturn freeBo(const NativeAdrenoAbiBoFree *);
+     * either step keeps the entry live and unmapped where possible. With a reply, an object that jobs in flight may reach is not
+     * refused: the handle is gone at once and the kernel owns the rest (NativeAdrenoAbiBoFreeReply). */
+    IOReturn freeBo(const NativeAdrenoAbiBoFree *,NativeAdrenoAbiBoFreeReply *reply=nullptr);
+    /* Accepted frees not finished yet. Any thread. */
+    uint64_t retiring() const {return __atomic_load_n(&accepted_,__ATOMIC_RELAXED)-__atomic_load_n(&reclaimed_,__ATOMIC_RELAXED);}
+    /* Finishes the accepted frees whose jobs are done, oldest first, and publishes how many. Under the connection's lock; the GPU may
+     * sleep (NativeAdrenoVm::settle). */
+    void reclaimRetired();
     /* A submission. wait_fence is only validated (validateWaitFence): the ring orders it, there is no CPU wait. Besides the ABI's
      * answers it can return NativeAdrenoSubmitRetry (the caller has nothing in flight and the ring is full): the IOKit wrapper sleeps
      * on retryFence() without any lock and submits again (NativeAdrenoSubmitWithRetry); that status never reaches user space. */
-    IOReturn submit(const NativeAdrenoAbiSubmit *,NativeAdrenoAbiSubmitReply *,const NativeAdrenoRingClock *,NativeAdrenoPinTable *pins=nullptr);
+    IOReturn submit(const NativeAdrenoSubmitCommands *,NativeAdrenoAbiSubmitReply *,const NativeAdrenoRingClock *,
+        NativeAdrenoPinTable *pins=nullptr,uint64_t transient_bytes=0);
     uint32_t retryFence() const {return retry_fence_;}
     /* A submission's wait_fence: zero, or a fence the ring already issued (at most the newest handed out); anything else is refused. */
     IOReturn validateWaitFence(uint64_t fence) const;
@@ -386,13 +454,15 @@ public:
     uint64_t allocations() const {return allocations_;}
     uint64_t earlyReuses() const {return early_reuses_;}
     /* Optional GPU timestamp source; absent means the method stays unsupported. */
-    IOReturn attachTimer(const NativeAdrenoTimer *);
+    IOReturn attachTimestamp(const NativeAdrenoTimestamp &);
     IOReturn timestamp(NativeAdrenoAbiTimestamp *);
     /* This connection's fault/suspend counters (the wrapper mounts one per connection); absent means the status method stays unsupported. */
     IOReturn attachStatus(const NativeAdrenoStatus *);
     IOReturn status(NativeAdrenoAbiStatus *);
     /* Optional constant device facts; absent means the method stays unsupported. */
     IOReturn attachDeviceInfo(const NativeAdrenoAbiDeviceInfo *);
+    /* What the display said of the desktop's surfaces when this connection opened (NativeAdrenoDeviceDesktopTiles). Only while open. */
+    void setDesktopTiles(bool tiles) {if(open_)desktop_tiles_=tiles;}
     IOReturn deviceInfo(NativeAdrenoAbiDeviceInfo *);
     bool mapped(uint64_t handle);
     /* Backing object of a live handle, for the IOKit wrapper's clientMemoryForType and for kernel self-tests;

@@ -17,10 +17,11 @@ private:
     NativeAdrenoBlocks<Place,64,false> places_;
     uint32_t live_=0,orphans_=0,peak_=0,refused_=0;
 public:
-    /* The map's directory and the first block. False without memory, or for a map without a place. */
-    bool prepare(const NativeAdrenoPlaceMap &map)
+    /* The map's directory and the first block, charged to budget (null: none). False without memory or budget, or for a map without
+     * a place. */
+    bool prepare(const NativeAdrenoPlaceMap &map,NativeAdrenoTableBudget *budget=nullptr)
     {
-        if(!places_.prepare(map.count()))return false;
+        if(!places_.chargeTo(budget) || !places_.prepare(map.count()))return false;
         if(!places_.reach(1)) {places_.release();return false;}
         map_=map;
         return true;
@@ -39,8 +40,9 @@ public:
     {
         return map_.pick(render_server,name,[this](unsigned place) {return !connection(place) && !orphan(place);});
     }
-    /* Memory up to the picked place. False: none; what exists stays. */
+    /* Memory up to the picked place. False: none, or the budget refused (overBudget); what exists stays. */
     bool reach(unsigned place) {return place<map_.count() && places_.reach(place+1);}
+    bool overBudget() const {return places_.overBudget();}
     void connect(unsigned place,Connection *connection)
     {
         places_[place].connection=connection;
