@@ -582,10 +582,12 @@ passing the view layout through the render binding.
 
 CPU copies into or out of memory that the client chose (an IOSurface, a no-copy
 buffer, an app pointer) use `copy_mapped` and `fill_mapped` from `MappedCopy.hpp`,
-not `memcpy`. CoreAnimation asks for real-time drawables, which this CPU maps as
-Device memory, and there an unaligned access faults. The `mapped-copy` and
-`direct-render-mapped-surface` tests use a cache-inhibited IOSurface, which is
-Device memory on the host as well.
+not `memcpy`. A single struct is read with `load_mapped`, and `copy_mapped_data`
+replaces `[NSData dataWithBytes:length:]`. That includes the bytes and arrays an
+app passes to an encoder or the device. CoreAnimation asks for real-time
+drawables, which this CPU maps as Device memory, and there an unaligned access
+faults. The `mapped-copy`, `direct-render-mapped-surface` and `client-bytes` tests
+use a cache-inhibited IOSurface, which is Device memory on the host as well.
 
 An encoder snapshots bindings when it records a dispatch. Commit emits one
 Gen8 indirect buffer for the recorded commands. The preamble waits for the

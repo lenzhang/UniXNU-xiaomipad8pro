@@ -364,7 +364,7 @@
 - if(bytes && length)copy.assign((const uint8_t *)bytes,(const uint8_t *)bytes+length);
 - ENCODE(bind(copy.empty()?nullptr:copy.data()));
 + if(!gEncodeThread && !tParallelRecording && !(stage==0 && directComputeOrRtRequested())){bind(bytes);return;}
-+ NSData *copy=bytes?[NSData dataWithBytes:bytes length:length]:nil;
++ NSData *copy=bytes?piano::a830::copy_mapped_data(bytes,length):nil;
 + ENCODE(if(stage==0 && index<direct::buffer_slots)if(auto *d=[self nativeCompute])
 +         d->buffers[index]={nil,copy,0,{}};
 +        bind(copy.bytes));

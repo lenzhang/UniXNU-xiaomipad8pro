@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: MIT */
 #include "NBDirectComputeEngine.hpp"
+#include "MappedCopy.hpp"
 #include "NativeAdrenoDirectShared.h"
 
 #include "compiler.h"
 
-#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -178,7 +178,7 @@ void NBDirectComputeCommandEncoder::set_bytes(unsigned index, const void* bytes,
         return;
     }
     auto buffer = engine_->allocate(length);
-    std::memcpy(buffer.contents().data(), bytes, length);
+    copy_mapped(buffer.contents().data(), bytes, length);
     set_buffer(index, std::move(buffer), 0, length);
 }
 

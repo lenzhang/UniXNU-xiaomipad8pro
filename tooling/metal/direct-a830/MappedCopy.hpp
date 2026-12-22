@@ -5,6 +5,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#ifdef __OBJC__
+#import <Foundation/Foundation.h>
+#endif
 
 namespace piano::a830 {
 
@@ -98,6 +101,14 @@ inline void copy_mapped(void* destination, const void* source, size_t bytes)
     }
 }
 
+// *source for memory of any type: a struct copy can use one access for several fields.
+template <class T> inline T load_mapped(const T* source)
+{
+    T value;
+    copy_mapped(&value, source, sizeof(value));
+    return value;
+}
+
 // Repeats the four bytes of `pattern` over memory of any type.
 inline void fill_mapped(void* destination, uint32_t pattern, size_t bytes)
 {
@@ -110,5 +121,15 @@ inline void fill_mapped(void* destination, uint32_t pattern, size_t bytes)
         bytes -= part;
     }
 }
+
+#ifdef __OBJC__
+// [NSData dataWithBytes:length:] for memory of any type.
+inline NSData* copy_mapped_data(const void* source, size_t bytes)
+{
+    auto* data = [NSMutableData dataWithLength:bytes];
+    copy_mapped(data.mutableBytes, source, bytes);
+    return data;
+}
+#endif
 
 } // namespace piano::a830

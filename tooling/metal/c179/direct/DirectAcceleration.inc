@@ -207,7 +207,7 @@ static bvh::GpuBvhBuilder& directBvhBuilder()
                auto *data = (std::byte *)buffer.contents;
                if (!data || !size)
                    return false;
-               memcpy(data + offset, &size, bytes);
+               piano::a830::copy_mapped(data + offset, &size, bytes);
                sys_dcache_flush(data + offset, bytes);
                return true;
            });

@@ -367,7 +367,7 @@
 - const std::vector<uint8_t> copy((const uint8_t *)bytes,(const uint8_t *)bytes+(bytes?length:0));   // the caller's bytes are its own again
 - ENCODE([self check:nmb_encoder_set_bytes(self->_handle,stage,copy.empty()?nullptr:copy.data(),length,(uint32_t)index) what:"setBytes"]);
 + if(!gEncodeThread && !(stage==0 && directComputeOrRtRequested())){[self check:nmb_encoder_set_bytes(_handle,stage,bytes,length,(uint32_t)index) what:"setBytes"];return;}
-+ NSData *copy=bytes?[NSData dataWithBytes:bytes length:length]:nil;
++ NSData *copy=bytes?piano::a830::copy_mapped_data(bytes,length):nil;
 + ENCODE(if(stage==0 && index<direct::buffer_slots)if(auto *d=[self nativeCompute])d->buffers[index]={nil,copy,0,{}};
 +        [self check:nmb_encoder_set_bytes(self->_handle,stage,copy.bytes,length,(uint32_t)index) what:"setBytes"]);
  }
