@@ -141,7 +141,7 @@ struct Args {
   uint32_t cap[2], bat[2], ac[2], minMhz[2], hispeed[2], tickMs, fastMs, warmMs, warmPollC, fastMhz, fastTempC, clockMs, gpuMhz, hotC,
       releaseC, cutC;
   bool capGiven[2], hispeed0Given;
-  bool android, androidArmed, scmiSleep, adaptive, sensorIrqIdle, cpuIcc;
+  bool scmiSleep, adaptive, sensorIrqIdle, cpuIcc;
   // the stock-level policy (Perf.h)
   uint32_t perf, perfDownMs, burst[2], burstMax[2], burstMs, burstGapMs, skin, skinLimitC, hpmTop[2];
   // the launch and input boosts (Perf.h; 2026-11-22 01:02) and the silicon gate of bursts and boosts
@@ -201,10 +201,10 @@ void readCpuKnobs()
   for (unsigned i = 0; i < knobs::cpuKnobCount; ++i)
     if (!pianoknobctl::readBootRow(gCpuKnobs, i, args[i])) note("knob table: malformed %s", args[i]);
 }
-bool adaptiveGovernor() { return gArgs.adaptive && gArgs.cpufreq == 3 && !gArgs.androidArmed; }
+bool adaptiveGovernor() { return gArgs.adaptive && gArgs.cpufreq == 3; }
 bool releaseCpuFloor() { return cpuDark() || adaptiveGovernor(); }
-bool sensorIrqIdle() { return gArgs.sensorIrqIdle && gArgs.cpufreq == 3 && !gArgs.androidArmed; }
-bool cpuIccEnabled() { return gArgs.cpuIcc && gArgs.level >= 1 && gArgs.cpufreq == 3 && !gArgs.androidArmed; }
+bool sensorIrqIdle() { return gArgs.sensorIrqIdle && gArgs.cpufreq == 3; }
+bool cpuIccEnabled() { return gArgs.cpuIcc && gArgs.level >= 1 && gArgs.cpufreq == 3; }
 // the hardware safety envelope (Envelope.h, owner 2026-11-29 13:3x): the boot defaults of machdep.piano_cpufreq_skin_policy and
 // machdep.piano_cpufreq_battery_guard (piano-cpufreq-skin-policy, piano-cpufreq-battery-guard: 1 each)
 struct EnvArgs {
@@ -265,9 +265,6 @@ void readArgs()
     gArgs.cap[d] = clampU(v, 300, 5000);
     gArgs.capGiven[d] = given || bothGiven;
   }
-  gArgs.android = bootArg("piano-cpufreq-android", 0) == 1;
-  gArgs.androidArmed = gArgs.android && gArgs.capGiven[0] && gArgs.capGiven[1] &&
-      androidCpuArmed(CpuMode(gArgs.cpufreq), gArgs.cap[0], gArgs.cap[1]);
   gArgs.bat[0] = bootArg("piano-cpufreq-bat0", kSaver[0]);
   gArgs.bat[1] = bootArg("piano-cpufreq-bat1", kSaver[1]);
   gArgs.ac[0] = bootArg("piano-cpufreq-ac0", kBalanced[0]);
@@ -696,37 +693,9 @@ int32_t batterySoc(IOService *service)
   return value <= 100 ? int32_t(value) : -1;
 }
 
-uint32_t gAndroidRequested;
-struct sysctl_oid gAndroidOid;
-
-int sysctlAndroidCpu(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
-{
-  if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
-  if (req->newptr && req->newlen != sizeof(int)) return EINVAL;
-  int value = int(__atomic_load_n(&gAndroidRequested, __ATOMIC_ACQUIRE));
-  const int status = sysctl_handle_int(oid, &value, 0, req);
-  if (status || !req->newptr) return status;
-  if (!androidCpuRequestValid(value)) return EINVAL;
-  __atomic_store_n(&gAndroidRequested, uint32_t(value), __ATOMIC_RELEASE);
-  return 0;
-}
-
-void registerAndroidCpu()
-{
-  gAndroidOid.oid_parent = &sysctl__machdep_children;
-  gAndroidOid.oid_number = OID_AUTO;
-  gAndroidOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
-  gAndroidOid.oid_name = "piano_cpufreq_android";
-  gAndroidOid.oid_handler = sysctlAndroidCpu;
-  gAndroidOid.oid_fmt = "I";
-  gAndroidOid.oid_descr = "Root-only opt-in CPU ceiling step on external power";
-  gAndroidOid.oid_version = SYSCTL_OID_VERSION;
-  sysctl_register_oid(&gAndroidOid);
-}
-
 // ------------------------------------------------------------------------------------------------------------- perf (Perf.h)
-// machdep.piano_cpufreq_perf (0 the policy before 2026-11-22, 1 the stock-level one), machdep.piano_cpufreq_perf_tick_ms (the load
-// decision period in mode 1), machdep.piano_cpufreq_state (read only). The writes are root-only; the thread reads them each poll.
+// machdep.piano_cpufreq_perf (1 stock-level, 2 beyond stock), machdep.piano_cpufreq_perf_tick_ms (load decision period),
+// machdep.piano_cpufreq_state (read only). The writes are root-only; the thread reads them each poll.
 uint32_t gPerf;
 uint32_t gHispeedMhz[kDomains];
 PerfMaxLease gPerfMax;
@@ -1712,10 +1681,9 @@ class PianoThermal : public IOService {
   void cpuWiden(unsigned d, const CpuRequest &req, const CpuDomainPolicy &config);
   void cpuThermalLimits(CpuDomainPolicy &config, const CpuControlInputs &inputs);
   CpuRequest cpuPlanDomain(unsigned d, const CpuDomainPolicy &config, const CpuControlInputs &inputs);
-  void cpuControl(const Monitor &m, CpuDomainPolicy &config, const AndroidCpuInput &in,
-                  const AndroidCpuSelection &selection, const CpuControlInputs &inputs);
+  void cpuControl(const Monitor &m, CpuDomainPolicy &config, bool bootBoost, const CpuControlInputs &inputs);
   bool cpuSample(const Monitor &m, uint64_t now, bool fullBefore, bool loadTick, bool sensorsDue, int32_t (&busy)[kDomains]);
-  void cpuSampleSoc(IOService *source, bool fullOpp);
+  void cpuSampleSoc(IOService *source);
   void cpuUpdateSocLimit();
   void cpuUpdateBalance(uint64_t now);
   void cpuUpdateBattery(uint64_t now);
@@ -1733,9 +1701,6 @@ class PianoThermal : public IOService {
   void cpuRecordLevel(unsigned d, unsigned level, uint64_t now);
   void cpuReport(uint64_t spanNs);
   void cpuReportDomain(unsigned d, uint64_t now, uint64_t spanNs, PowerSource power, Profile profile);
-  void cpuAndroidInputs(uint64_t now);
-  void cpuAndroidReport(const AndroidCpuInput &in, const AndroidCpuSelection &selection, bool slow);
-  void cpuAndroidSuspend();
 
   // Scratch used only by the poll thread, including its startup and reporting calls.
   char logLine_[480], transitionLine_[192];
@@ -1782,14 +1747,7 @@ class PianoThermal : public IOService {
   PowerSource power_ = PowerSource::unknown;
   uint64_t powerAtNs_ = 0;
   bool cpuOk_ = false;
-  IOService *androidPolicy_ = nullptr, *androidPower_ = nullptr;
-  uint64_t androidPolicyLookup_ = 0, androidPowerLookup_ = 0, androidInputsAt_ = 0;
-  int androidLpm_ = -1;
-  bool androidActive_ = false, androidDomains_ = false;
-  int androidPhase_ = -1;
-  uint32_t androidRequestKey_[kDomains] = {};
-  int32_t androidRequestStatus_[kDomains] = {};
-  bool androidRequestedLevel_[kDomains] = {};
+
   // piano-cpufreq-boost: its end (uptime ns, 0 off) and, per domain, whether it has ended / its level was reached (one line each)
   uint64_t boostEndNs_ = 0;
   // The boost's own thermal back-off and its sticky cap level per domain.
@@ -1808,7 +1766,6 @@ class PianoThermal : public IOService {
   void cpuPerfReport();
   // The full table (Perf.h fullopp): the battery limit, firmware level checks and last reported settings.
   perf::SocLimit socLimit_;
-  bool socSampled_ = false;
   int32_t sampledSoc_ = -1;
   uint64_t fwAtNs_[kDomains] = {};
   uint32_t fullSeen_ = 9, waltSeen_ = 9, sweepSeen_[kDomains] = {};
@@ -1979,11 +1936,6 @@ void PianoThermal::pollWait(uint32_t ms)
 bool PianoThermal::park(bool &stop)
 {
   IOLockLock(sleepLock_);
-  if (sleepWanted_ && androidActive_) {
-    IOLockUnlock(sleepLock_);
-    cpuAndroidSuspend();
-    IOLockLock(sleepLock_);
-  }
   const bool parking = sleepWanted_;
   if (parking) {
     cpuPauseScheduler(nowNs());
@@ -2117,10 +2069,6 @@ bool PianoThermal::start(IOService *provider)
     note("boost: launch events: %s", gLaunchListener ? "a KAUTH_SCOPE_FILEOP listener (exec of an app or extension bundle)"
                                                    : "kauth_listen_scope FAILED: no launch boost");
   }
-  if (gArgs.androidArmed) registerAndroidCpu();
-  else if (gArgs.android)
-    note("PianoCpuAndroidV1 refused arm: mode=%u configured_cap_mhz=%u,%u explicit=%u,%u",
-         gArgs.cpufreq, gArgs.cap[0], gArgs.cap[1], gArgs.capGiven[0], gArgs.capGiven[1]);
   if (gArgs.cpufreq == 3) gPerfMax.permit(PerfMaxLease::awake, true);
   if (gArgs.clock == 1) {
     gDisplay.start(nullptr, nullptr);   // the clock line waits while the display is off
@@ -2625,7 +2573,7 @@ void PianoThermal::cpuStart()
          "), 0 = the stock comfort scenes (the GPU: machdep.piano_gpu_skin_table); "
          "machdep.piano_cpufreq_battery_guard now %u: battery 45 C no release (CPU and GPU floors), 48 C CPU Low Power cap, "
          "55 C slowest CPU; GPU steps at 50/52/54/56/58 C", gEnvArgs.skinPolicy, gEnvArgs.batteryGuard);
-    if (!gArgs.androidArmed) cpuStartScheduler();
+    cpuStartScheduler();
     registerPerf();
     __atomic_store_n(&gBoost, gArgs.boosts, __ATOMIC_RELEASE);
     registerBoost();
@@ -2674,20 +2622,9 @@ void PianoThermal::cpuStart()
          "current / top) is at or above 85 %% over 100 ms, released after 500 ms below, closed at the silicon gate's end; never in "
          "Low Power or battery-low; under every ceiling; machdep.piano_cpufreq_gpu_floor shows the state and counters",
          kGpuFloorMhz[0], kGpuFloorMhz[1]);
-  if (gArgs.androidArmed) {
-    androidDomains_ = true;
-    for (unsigned d = 0; d < kDomains; ++d) {
-      const Governor &g = governor_[d];
-      const bool known = domainOk_[d] && domain_[d].canSet &&
-          g.khz(g.fastestAtMost(kAndroidBaseKhz[d])) == kAndroidBaseKhz[d] &&
-          g.khz(g.fastestAtMost(kAndroidNextKhz[d])) == kAndroidNextKhz[d];
-      androidDomains_ &= known;
-      if (!known) note("PianoCpuAndroidV1 refused domain=%u required_khz=%u,%u", d, kAndroidBaseKhz[d], kAndroidNextKhz[d]);
-    }
-  }
   IOService *source = copyService("IOPMPowerSource");
   power_ = powerSource(source);
-  cpuSampleSoc(source, false);
+  cpuSampleSoc(source);
   OSSafeReleaseNULL(source);
   powerAtNs_ = nowNs();
   if (mode >= CpuMode::fixed) note("cpufreq: power source: %s", powerName(power_));
@@ -2743,7 +2680,7 @@ void PianoThermal::cpuStart()
     fc.lastWriteUs = scmiNowUs(nullptr);
     __atomic_fetch_add(&gFcChanges, 1ull, __ATOMIC_RELAXED);
   } else {
-    r = scmi::requestLevel(channel_, allowFast && !gArgs.androidArmed ? &fcSet_[d] : nullptr, domain_[d], d, want, maySleep);
+    r = scmi::requestLevel(channel_, allowFast ? &fcSet_[d] : nullptr, domain_[d], d, want, maySleep);
   }
   __atomic_store_n(&gScmiSetSpinUs, channel_.levelSetSpinUs, __ATOMIC_RELAXED);
   __atomic_store_n(&gScmiSetSleeps, channel_.levelSetSleeps, __ATOMIC_RELAXED);
@@ -2755,11 +2692,6 @@ void PianoThermal::cpuStart()
          domain_[d].levels[want].khz / 1000, r, scmi::statusName(r));
     g.setLevel(current);
     return;
-  }
-  if (gArgs.androidArmed) {
-    androidRequestedLevel_[d] = true;
-    androidRequestKey_[d] = domain_[d].levels[want].key;
-    androidRequestStatus_[d] = r;
   }
   if (r) {
     if (++refusals_[d] <= 3 || refusals_[d] % 100 == 0)
@@ -2790,73 +2722,6 @@ void PianoThermal::cpuRecordLevel(unsigned d, unsigned level, uint64_t now)
   ++changes_[d];
 }
 
-void PianoThermal::cpuAndroidInputs(uint64_t now)
-{
-  androidInputsAt_ = now;
-  refreshService(androidPower_, "IOPMPowerSource", now, androidPowerLookup_);
-  const PowerSource source = powerSource(androidPower_);
-  if (source != power_) {
-    note("[%us] cpufreq: power source: %s -> %s", upS(), powerName(power_), powerName(source));
-    powerAtNs_ = 0;
-  }
-  power_ = source;
-
-  refreshService(androidPolicy_, "PianoPolicy", now, androidPolicyLookup_);
-  OSObject *lpm = androidPolicy_ ? androidPolicy_->copyProperty("piano-policy-lpm") : nullptr;
-  OSNumber *number = OSDynamicCast(OSNumber, lpm);
-  androidLpm_ = number ? androidCpuLpmValue(number->numberOfBits(), number->unsigned64BitValue()) : -1;
-  OSSafeReleaseNULL(lpm);
-}
-
-[[clang::noinline]] void PianoThermal::cpuAndroidReport(const AndroidCpuInput &in, const AndroidCpuSelection &selection, bool slow)
-{
-  const int phase = int(in.requested) | int(selection.enabled) << 1 | int(in.source) << 2 | int(in.profile) << 4 |
-      (in.lpm + 1) << 6 | int(in.boost) << 8 | int(in.valid) << 9 | int(in.domains) << 10 | int(in.sleeping) << 11;
-  if (!slow && phase == androidPhase_) return;
-  androidPhase_ = phase;
-  uint32_t selected[kDomains] = {}, sustained[kDomains] = {}, thermal[kDomains] = {};
-  for (unsigned d = 0; d < kDomains; ++d) {
-    if (boot_[d] < 0) continue;
-    const Governor &g = governor_[d];
-    const unsigned limit = in.boost ? g.boostLevel(capKhz(gArgs.boostCap), boostCapLevel_[d]) : g.ceiling(selection.power);
-    selected[d] = g.khz(limit);
-    sustained[d] = g.khz(g.sustained());
-    thermal[d] = g.khz(g.limit());
-  }
-  note("PianoCpuAndroidV1 enabled=%u requested=%u source=%s profile=%u lpm=%u lpm_valid=%u boost=%u valid=%u base_khz=2400000,2438400 "
-       "selected_khz=%u,%u sustained_khz=%u,%u thermal_limit=%u,%u",
-       selection.enabled, in.requested, in.source == PowerSource::external ? "external" : in.source == PowerSource::battery ? "battery" : "unknown",
-       unsigned(in.profile), unsigned(in.lpm == 1), in.lpm >= 0, in.boost, in.valid,
-       selected[0], selected[1], sustained[0], sustained[1], thermal[0], thermal[1]);
-  for (unsigned d = 0; d < kDomains && !channel_.lastError; ++d) {
-    if (!domainOk_[d]) continue;
-    int actual = -1;
-    const int32_t status = scmi::levelGet(channel_, domain_[d], d, actual);
-    const bool known = !status && actual >= 0;
-    note("PianoCpuAndroidV1 scmi domain=%u get_key=%u get_known=%u get_status=%d actual_khz=%u "
-         "request_key=%u request_valid=%u request_status=%d changes=%u refusals=%u",
-         d, known ? domain_[d].levels[actual].key : 0u, known, status, known ? domain_[d].levels[actual].khz : 0u,
-         androidRequestKey_[d], androidRequestedLevel_[d], androidRequestStatus_[d], changes_[d], refusals_[d]);
-  }
-}
-
-void PianoThermal::cpuAndroidSuspend()
-{
-  androidActive_ = false;
-  const Profile profile = Profile(__atomic_load_n(&profile_, __ATOMIC_ACQUIRE));
-  const AndroidCpuInput in{true, __atomic_load_n(&gAndroidRequested, __ATOMIC_ACQUIRE) == 1,
-      domainOk_[0] && domainOk_[1], false, false, true, PowerSource::unknown, profile, androidLpm_};
-  const auto selection = androidCpuSelection(in);
-  const uint64_t now = nowNs();
-  for (unsigned d = 0; d < kDomains; ++d) {
-    if (!domainOk_[d]) continue;
-    Governor &g = governor_[d];
-    g.selectAndroidCap(kAndroidBaseKhz[d]);
-    cpuApply(d, g.enforce(selection.power), now, g.ceiling(selection.power));
-  }
-  cpuAndroidReport(in, selection, false);
-}
-
 // Every sensor poll: the thermal limit (fixed and governor modes) and, at most once per piano-cpufreq-tick-ms (governor) or at
 // once (fixed), the level; report mode asks LEVEL_GET at the log cadence only (slow).
 uint32_t PianoThermal::loadPeriodMs(uint64_t now, uint32_t base, bool responsive) const
@@ -2870,20 +2735,15 @@ uint32_t PianoThermal::loadPeriodMs(uint64_t now, uint32_t base, bool responsive
 [[clang::noinline]] bool PianoThermal::cpuSample(const Monitor &m, uint64_t now, bool fullBefore, bool loadTick,
                                                  bool sensorsDue, int32_t (&busy)[kDomains])
 {
-  if (gArgs.androidArmed) {
-    if (loadTick || !androidInputsAt_) cpuAndroidInputs(now);
-  }
-  const bool sourceDue = !powerAtNs_ || (fullBefore && (fullSeen_ != 1 || (!socSampled_ && gArgs.androidArmed && loadTick))) ||
+  const bool sourceDue = !powerAtNs_ || (fullBefore && fullSeen_ != 1) ||
       now < powerAtNs_ || now - powerAtNs_ >= 10000000000ull;
   if (sourceDue) {
-    IOService *source = gArgs.androidArmed ? androidPower_ : copyService("IOPMPowerSource");
-    if (!gArgs.androidArmed) {
-      const PowerSource p = powerSource(source);
-      if (p != power_ && gArgs.cpufreq == 3) note("[%us] cpufreq: power source: %s -> %s", upS(), powerName(power_), powerName(p));
-      power_ = p;
-    }
-    cpuSampleSoc(source, fullBefore);
-    if (!gArgs.androidArmed) OSSafeReleaseNULL(source);
+    IOService *source = copyService("IOPMPowerSource");
+    const PowerSource p = powerSource(source);
+    if (p != power_ && gArgs.cpufreq == 3) note("[%us] cpufreq: power source: %s -> %s", upS(), powerName(power_), powerName(p));
+    power_ = p;
+    cpuSampleSoc(source);
+    OSSafeReleaseNULL(source);
     powerAtNs_ = now;
   }
   // The boost's own thermal back-off (2026-11-15, ufs5r3): one decision per poll on the hottest CPU reading, before the
@@ -2916,11 +2776,10 @@ uint32_t PianoThermal::loadPeriodMs(uint64_t now, uint32_t base, bool responsive
   return sourceDue;
 }
 
-void PianoThermal::cpuSampleSoc(IOService *source, bool fullOpp)
+void PianoThermal::cpuSampleSoc(IOService *source)
 {
   // The full table's battery limit, BatteryStrict and PianoA830's battery-strict rule share this reading.
   sampledSoc_ = batterySoc(source);
-  socSampled_ = fullOpp && sampledSoc_ >= 0;
   if (sampledSoc_ >= 0) __atomic_store_n(&gSocPct, sampledSoc_, __ATOMIC_RELEASE);
 }
 
@@ -3156,13 +3015,7 @@ void PianoThermal::cpuUpdateSocLimit()
 
 void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sensorsDue, uint64_t loadWindowNs)
 {
-  if (!cpuOk_) {
-    if (gArgs.androidArmed && androidPhase_ < 0) {
-      const AndroidCpuInput in{true, false, false, false, false, false, PowerSource::unknown, Profile::bySource, -1};
-      cpuAndroidReport(in, androidCpuSelection(in), false);
-    }
-    return;
-  }
+  if (!cpuOk_) return;
   const uint64_t now = nowNs();
   const uint64_t nowMs = now / 1000000ull;
   const bool critical = gArgs.level >= 2 && policy_.state() == State::critical;
@@ -3190,14 +3043,8 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   config.busy[0] = config.busy[1] = -1;
   const bool socRead = cpuSample(m, now, fullBefore, loadTick, sensorsDue, config.busy);
   const Profile profile = Profile(__atomic_load_n(&profile_, __ATOMIC_ACQUIRE));
-  AndroidCpuInput in{
-    gArgs.androidArmed, gArgs.androidArmed && __atomic_load_n(&gAndroidRequested, __ATOMIC_ACQUIRE) == 1,
-    androidDomains_ && domainOk_[0] && domainOk_[1], false,
-    boostEndNs_ && !(boostEnded_[0] && boostEnded_[1]), false, power_, profile, androidLpm_,
-  };
-  // Selection's High Power verdict depends on the measured source and profile.
-  // Android admission additionally uses both junction samples below.
-  const bool highNow = androidCpuSelection(in, perfMode).highPower;
+  const bool bootBoost = boostEndNs_ && !(boostEnded_[0] && boostEnded_[1]);
+  const bool highNow = profile == Profile::performance;
   if (perfMode) cpuSampleSkin();
   // the power states (Perf.h PowerState): the MEASURED source (power_), not the profile's power. Once a second (in every perf policy:
   // the GPU side reads the same verdict) PianoPower's PianoCharge, fresh within 10 s of its UptimeMs: the charger's capability (the
@@ -3245,30 +3092,19 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   if (fullNow && (socRead || fullSeen_ != 1)) {
     // Column selection can enable full OPP after the regular sample was skipped.
     if (!socRead) {
-      IOService *source = gArgs.androidArmed ? androidPower_ : copyService("IOPMPowerSource");
-      cpuSampleSoc(source, true);
-      if (!gArgs.androidArmed) OSSafeReleaseNULL(source);
+      IOService *source = copyService("IOPMPowerSource");
+      cpuSampleSoc(source);
+      OSSafeReleaseNULL(source);
     }
     cpuUpdateSocLimit();
   }
-  if (gArgs.androidArmed) {
-    const ClusterTrips trips = liveJunctionTrips(fullNow, knobsNow.hot);
-    const auto validForAndroid = [&](unsigned domain) {
-      const ThermalInput sample = clusterThermal(m, domain, trips, critical);
-      return sample.valid && !sample.cut;
-    };
-    in.valid = validForAndroid(0) && validForAndroid(1);
-  }
-  const auto selection = androidCpuSelection(in, perfMode);
-  // The stock-level policy (Perf.h, machdep.piano_cpufreq_perf): its power is PianoPolicy's profile whatever the source (Low Power
-  // Mode = Power Saver = the battery caps, else Balanced = the power caps); mode 0 keeps the measured source as before 2026-11-22
-  // (the v13.1x line never had a profile: piano-policy-profile=0).
-  if (perfNow != perfSeen_) {
+  // The governor takes its caps from PianoPolicy's Energy Mode profile.
+  if (perfMode && perfNow != perfSeen_) {
     if (perfSeen_ != 9) ++perfChanges_;
     perfSeen_ = perfNow;
     note("[%us] cpufreq: perf policy %u (%s), tick %u ms", upS(), perfNow,
          perfNow == 2 ? "beyond stock: profile caps, no skin table, onset burst to the burst maximum"
-         : perfNow ? "stock-level: profile caps, skin steps, onset burst" : "before 2026-11-22: source caps, hard caps", curTickMs());
+         : "stock-level: profile caps, skin steps, onset burst", curTickMs());
   }
   if (gArgs.cpufreq == 3 && (uint32_t(fullNow) != fullSeen_ || uint32_t(waltNow) != waltSeen_)) {
     fullSeen_ = fullNow;
@@ -3281,7 +3117,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   const bool envOn = perfMode && gArgs.skin && __atomic_load_n(&gSkinPolicy, __ATOMIC_ACQUIRE) == 1;
   const int32_t boostLimitMilli = envOn ? perf::kEnvelopeBoostLimitMilli
                                   : fullNow ? perf::sceneTable(scene).boostLimitMilli : int32_t(gArgs.skinLimitC) * 1000;
-  const PowerSource power = selection.power;
+  const PowerSource power = perfMode ? profilePower(power_, profile) : power_;
   const uint64_t launchNs = __atomic_load_n(&gLaunchNs, __ATOMIC_ACQUIRE), inputNs = __atomic_load_n(&gInputNs, __ATOMIC_ACQUIRE);
   const bool clampNow = fullNow && knobsNow.launchClamp;
   cpuUpdateSkin(perfMode, fullNow, envOn, clampNow, scene);
@@ -3306,7 +3142,6 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
       boostSkin.valid && !perf::skinHoldsBoosts(clampNow, boostLatch_.latched(), boostSkin.milliC, boostLimitMilli) &&
       !perf::batteryHoldsBoosts(battHeat);
   const perf::BoostKind bk = boostsAllowed ? perf::boostAt(nowNs(), launchNs, gArgs.launchMs, inputNs, gArgs.inputMs) : perf::BoostKind::none;
-  androidActive_ = selection.enabled;
   config.launchNs = launchNs;
   config.power = power;
   config.scene = scene;
@@ -3318,7 +3153,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   config.clampNow = clampNow;
   config.latchHolds = latchHolds;
   config.loadTick = loadTick;
-  cpuControl(m, config, in, selection, {inputNs, loadWindowNs, knobsNow.revision, slow, sensorsDue, critical, waltNow});
+  cpuControl(m, config, bootBoost, {inputNs, loadWindowNs, knobsNow.revision, slow, sensorsDue, critical, waltNow});
 }
 
 [[clang::noinline]] void PianoThermal::cpuUpdatePerfMax(CpuDomainPolicy &config, uint64_t nowMs, const CpuControlInputs &inputs)
@@ -3476,8 +3311,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   note("cpufreq: domain %u ceiling %u MHz,%s", d, governor_[d].khz(req.ceiling) / 1000, gLimitLine[d]);
 }
 
-[[clang::noinline]] void PianoThermal::cpuControl(const Monitor &m, CpuDomainPolicy &config, const AndroidCpuInput &in,
-                                                const AndroidCpuSelection &selection, const CpuControlInputs &inputs)
+[[clang::noinline]] void PianoThermal::cpuControl(const Monitor &m, CpuDomainPolicy &config, bool bootBoost, const CpuControlInputs &inputs)
 {
   const auto inputNs = inputs.inputNs;
   const bool slow = inputs.slow, critical = inputs.critical;
@@ -3495,7 +3329,6 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   const auto launchNs = config.launchNs;
   CpuRequest requests[kDomains];
   for (unsigned d = 0; d < kDomains; ++d) {
-    if (gArgs.androidArmed) governor_[d].selectAndroidCap(selection.enabled ? kAndroidNextKhz[d] : kAndroidBaseKhz[d]);
     if (domainOk_[d]) requests[d] = cpuPlanDomain(d, config, inputs);
   }
   // A ceiling request in either cluster precedes any ordinary transaction on the shared channel.
@@ -3516,7 +3349,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     }
   }
   // A readback can discover a new ceiling violation. Correct it before the CPU bus vote.
-  if ((fullNow || gArgs.sweep) && !in.boost && !critical) {
+  if ((fullNow || gArgs.sweep) && !bootBoost && !critical) {
     // A failed optional GET must not permanently silence LEVEL_GET when the
     // target is steady. The next scheduled verification still waits for FREE.
     for (unsigned d = 0; d < kDomains && !unresolved; ++d) {
@@ -3525,7 +3358,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     }
     if (!unresolved && !channel_.lastError) cpuRefreshLimits(now);
   }
-  cpuResumeScheduler(unresolved, in.boost);
+  cpuResumeScheduler(unresolved, bootBoost);
   if (cpuIccEnabled()) {
     const bool allowed = cpuicc::voteAllowed(critical, unresolved, battHeat >= perf::BatteryHeat::hot, thermal[0].valid,
                                              thermal[1].valid, thermal[0].cut, thermal[1].cut, domainOk_[0], domainOk_[1]);
@@ -3591,11 +3424,6 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     // No cancel: PianoA830's ceilings (Power Saver's 342 MHz slot, its thermal guard) always win over a boost floor, and its
     // param1 0 means "the input boost", not "stop" (gpu/boost342's PianoGpuBoost.h).
   }
-  if (gArgs.androidArmed && !in.boost) {
-    for (unsigned d = 0; d < kDomains; ++d)
-      androidActive_ |= boot_[d] >= 0 && governor_[d].khz(set_[d]) > kAndroidBaseKhz[d];
-  }
-  if (gArgs.androidArmed && !critical && !unresolved) cpuAndroidReport(in, selection, slow);
 }
 
 [[clang::noinline]] void PianoThermal::cpuConfigureDomain(unsigned d, const CpuDomainPolicy &config)
@@ -3849,9 +3677,8 @@ void PianoThermal::cpuReport(uint64_t spanNs)
   if (!cpuOk_ && !channel_.messages) return;
   const uint64_t now = nowNs();
   const Profile profile = Profile(__atomic_load_n(&profile_, __ATOMIC_ACQUIRE));
-  const AndroidCpuInput in{gArgs.androidArmed, false, false, false, false, false, power_, profile, androidLpm_};
   const bool perfMode = gArgs.cpufreq == 3 && __atomic_load_n(&gPerf, __ATOMIC_ACQUIRE) != 0;
-  const PowerSource power = androidCpuSelection(in, perfMode).power;
+  const PowerSource power = perfMode ? profilePower(power_, profile) : power_;
   for (unsigned d = 0; d < kDomains; ++d)
     if (boot_[d] >= 0) cpuReportDomain(d, now, spanNs, power, profile);
   note("[%us] scmi: %u messages, %u failed, %llu us each on average, %u us at most; own work %llu us/s (left out of busy)", upS(),
@@ -3922,8 +3749,7 @@ void PianoThermal::cpuPerfReport()
     const bool full = perfNow && __atomic_load_n(&gFullopp, __ATOMIC_ACQUIRE);
     at = snprintf(line, sizeof line, "[%us] fullopp: %s, scene %s, walt %s, battery %d %% (limit level %u), launch clamp %s, boost "
                   "limit latch %s", upS(), full ? "on" : "off",
-                  full ? perf::sceneTable(perf::sceneFor(androidCpuSelection(
-                      {gArgs.androidArmed, false, false, false, false, false, power_, profile, androidLpm_}).highPower)).name : "-",
+                  full ? perf::sceneTable(perf::sceneFor(profile == Profile::performance)).name : "-",
                   perfNow && __atomic_load_n(&gWalt, __ATOMIC_ACQUIRE) ? "on" : "off", gSoc, gSocLevel,
                   __atomic_load_n(&gLaunchClamp, __ATOMIC_ACQUIRE) ? "on" : "off", __atomic_load_n(&gBoostLatch, __ATOMIC_ACQUIRE) ? "set" : "clear");
     for (unsigned d = 0; d < kDomains; ++d) {
@@ -4143,14 +3969,12 @@ void PianoThermal::cpuPerfReport()
       boostClockReset_ = true;
       __atomic_store_n(&gLaunchNs, 0, __ATOMIC_RELEASE);
       __atomic_store_n(&gInputNs, 0, __ATOMIC_RELEASE);
-      androidPowerLookup_ = androidPolicyLookup_ = 0;
       for (auto &retry : retry_) retry.rebase(before);
     }
     const bool rebase = woke || clockReset;
     if (rebase) {
       gPerfMax.permit(PerfMaxLease::guarded, false);
       powerAtNs_ = 0;
-      androidInputsAt_ = 0;
       policy_.resetCriticalStreak();
       gRebase = true;
       loadCadence_.reset();
@@ -4262,7 +4086,7 @@ void PianoThermal::cpuPerfReport()
       __atomic_store_n(&gLoadPeriodMs, loadPeriod, __ATOMIC_RELAXED);
       __atomic_store_n(&gSensorPeriodMs, sensorPeriod(now, false), __ATOMIC_RELAXED);
       const uint32_t wait = pollPeriodMs(tier, irq::hookBase(base), gArgs.warmMs, gArgs.fastMs, gArgs.clockMs);
-      pollWait(gArgs.androidArmed && wait > gArgs.tickMs ? gArgs.tickMs : wait);
+      pollWait(wait);
     }
   }
 }

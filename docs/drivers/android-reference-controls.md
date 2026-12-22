@@ -26,9 +26,8 @@ The native API probe is versioned to macOS 27.3 build `26C5035r`. Exit codes are
 
 ## CPU
 
-`piano-cpufreq-android=1` arms root-only `machdep.piano_cpufreq_android` when governor mode and the explicit 2400/2438 MHz cap pair are present. The switch starts at 0. When set to 1, the governor can choose at most 2745.6 MHz for cpu0–5 and 2649.6 MHz for cpu6–7. Both SCMI domains must enumerate the expected base and next levels. The boost must have ended and both clusters must have usable temperature input with fresh CPU samples.
-
-The driver reads the actual `IOPMPowerSource.ExternalConnected` state and the published 32-bit `PianoPolicy.piano-policy-lpm` value at governor ticks. When armed, battery power, unknown power, Low Power Mode, or an unavailable LPM value selects the battery caps and normal skin scene. The applicable skin, low-battery SOC, firmware sustained, and die temperature caps constrain the result. The thread requests the lower ceiling before parking for system sleep. Setting the switch to 0 reinstates the base pair, subject to stricter limits, by the next governor tick. SCMI receives the firmware level keys and owns clock and voltage coordination.
+The v131b and v131b2 image recipes were the historical exact-cap CPU trial. The daily governor uses the
+[Energy Mode policy and thermal limits](thermal.md).
 
 ## Console witnesses
 
@@ -39,8 +38,6 @@ PianoBacklightAndroidV1 source=native|ambient revision=R requested_millinits=N d
 PianoBacklightAndroidV1 source=native|ambient revision=R requested_millinits=N dbv=N target_code=N primary=N secondary=N result=pending|failed errors=N
 PianoALSAndroidV1 curve=reference|legacy revision=R session=S lux=L target_millinits=N target_permille=P valid=V fault=F
 PianoALSAndroidV1 session=S suid=HIGH:LOW name=NAME location=front type=ambient_light rigid_body=N
-PianoCpuAndroidV1 enabled=E requested=R source=external|battery|unknown profile=P lpm=L lpm_valid=V boost=B valid=V base_khz=2400000,2438400 selected_khz=N,N sustained_khz=N,N thermal_limit=N,N
-PianoCpuAndroidV1 scmi domain=D get_key=K get_known=V get_status=S actual_khz=N request_key=K request_valid=V request_status=S changes=N refusals=N
 ```
 
-The DBV in a bounded linear transaction is the loaded Android map's equivalent DBV for the declared request. The linear transfer sends a KTZ code directly. The CPU phase report includes the effective ceiling and a separate SCMI GET observation. Use the existing clock and residency reports with those phase lines.
+The DBV in a bounded linear transaction is the loaded Android map's equivalent DBV for the declared request. The linear transfer sends a KTZ code directly.
