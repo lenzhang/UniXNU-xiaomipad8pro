@@ -9,12 +9,11 @@
 /* Versioned kernel/user-client wire ABI for the native Adreno driver. This is
  * NOT the Metal, IOKit or Turnip ABI and it does not describe an ioctl. The
  * IOKit service will copy exactly these fixed-size records across its external
- * methods. All fields are little endian; both participants are ARM64. Every
- * array is inside one fixed record so a caller cannot pass a length that
- * disagrees with the storage. Unknown versions, methods and flags are refused
- * rather than ignored. */
+ * methods. All fields are little endian; both participants are ARM64.
+ * Submit v4 adds a separately copied table of BO handles. */
 enum {
-    NativeAdrenoAbiVersion = 3,
+    NativeAdrenoAbiVersion = 3,        /* Query handshake shared with v3 clients */
+    NativeAdrenoAbiSubmitPinVersion = 4,
     NativeAdrenoAbiMaxBuffers = 128,   /* a frame's IBs in one submission (Turnip splits a larger one) */
     NativeAdrenoAbiMaxBoBytesShift = 28, /* 256MiB per object */
     NativeAdrenoMethodQuery = 1,
@@ -38,6 +37,8 @@ enum {
     NativeAdrenoMethodSubmitManifest = 19,
     NativeAdrenoMethodGetSurfaceGen = 20,
     NativeAdrenoMethodBoSetPurgeable = 21,
+    NativeAdrenoMethodSubmitPins = 22,
+    NativeAdrenoAbiMaxPins = 16384,    /* 128 KiB snapshot, plus at most 128 executable BOs */
     NativeAdrenoAbiMaxManifestAccesses = 40,
     NativeAdrenoAbiMaxManifestLegacyAccesses = 60,
     NativeAdrenoAbiMetadataBytes = 64,
@@ -59,7 +60,9 @@ enum {
     NativeAdrenoParamsGpuPrivate = 4, /* retired (IMPL-WP3: no GPU tier): never advertised; a GPU-private BoAlloc request is served like an ordinary BO */
     NativeAdrenoParamsSubmitManifest = 8,      /* fixed Method 19 */
     NativeAdrenoParamsSubmitManifestSeed = 16, /* tagged Method 19 entries and Method 20 */
-    NativeAdrenoParamsPurgeable = 32          /* pageable owned BOs and Method 21 */
+    NativeAdrenoParamsPurgeable = 32,         /* pageable owned BOs and Method 21 */
+    NativeAdrenoParamsSubmitPins = 64,        /* v4 Method 22, with the limit in flags[31:16] */
+    NativeAdrenoParamsPinLimitShift = 16
 };
 enum { NativeAdrenoBoAllocGpuPrivate = 4 };
 struct NativeAdrenoAbiBoAlloc {
@@ -158,6 +161,15 @@ struct NativeAdrenoAbiSubmitManifest {
     /* With HasCpuTags clear, these same 960 bytes contain up to 60 legacy entries. */
     struct NativeAdrenoAbiSubmitAccess accesses[NativeAdrenoAbiMaxManifestAccesses];
 };
+/* v4 uses the v3 manifest layout, with base.reserved replaced by pin_count.
+ * pin_handles addresses pin_count uint64_t BO handles in the calling task.
+ * Every handle must identify a mapped BO of this connection. Repeats and
+ * executable BOs in the table are allowed. A zero count ignores the pointer.
+ * A zeroed manifest requests conservative surface tracking, as in method 5. */
+struct NativeAdrenoAbiSubmitPins {
+    struct NativeAdrenoAbiSubmitManifest commands;
+    uint64_t pin_handles;
+};
 struct NativeAdrenoAbiSurfaceGenQuery {
     uint64_t handle;
 };
@@ -250,6 +262,9 @@ static_assert(sizeof(NativeAdrenoAbiSubmitAccessLegacy) * NativeAdrenoAbiMaxMani
 static_assert(sizeof(NativeAdrenoAbiSubmitManifest) == 4080 &&
               __builtin_offsetof(NativeAdrenoAbiSubmitManifest, manifest_flags) == 3104 &&
               __builtin_offsetof(NativeAdrenoAbiSubmitManifest, accesses) == 3120, "ABI submit manifest layout");
+static_assert(sizeof(NativeAdrenoAbiSubmitPins) == 4088 &&
+              __builtin_offsetof(NativeAdrenoAbiSubmitPins, pin_handles) == 4080, "ABI v4 submit layout");
+static_assert(NativeAdrenoAbiMaxPins <= UINT16_MAX, "Query pin limit fits flags");
 static_assert(sizeof(NativeAdrenoAbiSurfaceGenQuery) == 8 && sizeof(NativeAdrenoAbiSurfaceGenReply) == 8,
               "ABI surface generation layout");
 static_assert(sizeof(NativeAdrenoAbiDeviceInfo) == 64, "ABI device info layout");
