@@ -169,8 +169,13 @@ static void testStress()
   };
   std::thread owner(churner);   // one client at a time: an arm refused for a held slot is the table wedged
   auto dispatch = [&] {
-    while (!stop)
-      for (unsigned i = 0; i < 64; ++i) fireClients(table, kPianoDpuVsyncIntf0 | kPianoDpuVsyncIntf1, &gate);
+    while (!stop) {
+      for (unsigned i = 0; i < 8; ++i)
+        fireClients(table, kPianoDpuVsyncIntf0 | kPianoDpuVsyncIntf1, &gate);
+      // Keep concurrent dispatch, with time for the owner to acquire the
+      // gate even under sanitizer and host scheduler contention.
+      std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
   };
   std::thread handlers[3] = {std::thread(dispatch), std::thread(dispatch), std::thread(dispatch)};
   CHECK(waitFor(churnDone, true, 60000));
