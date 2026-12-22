@@ -393,20 +393,34 @@ bool waitPosition(Io &io, const LinkWords &mode, uint64_t linePs, uint32_t timeo
   }
 }
 template <class Io>
-Rate measureRuntimePeriod(Io &io, const LinkWords &mode, Frames (&edges)[2])
+Rate measureRuntimePeriod(Io &io, const LinkWords &mode, Frames (&edges)[2], uint64_t deadlineUs = UINT64_MAX)
 {
   if (!mode.vtotal || !mode.htotal || !mode.hz) return {};
   const uint64_t linePs = 1000000000000ull * mode.htotal / kPixelClockHz;
   const uint32_t budget = 3 * frameBudgetUs(mode.hz);   // per position: a late wake costs at most another frame
+  const auto timeLeft = [&] {
+    const uint64_t now = io.nowUs();
+    return now < deadlineUs ? deadlineUs - now : 0;
+  };
+  const auto wait = [&](Position &p) {
+    const uint64_t left = timeLeft();
+    return left && waitPosition(io, mode, linePs, left < budget ? uint32_t(left) : budget, p);
+  };
   Position a, b;
-  if (!waitPosition(io, mode, linePs, budget, a)) return {};
+  if (!wait(a)) return {};
   // Sleep to just before the next frame's position window, then take the second position there (or in a later frame).
   const uint64_t toNextUs = (uint64_t(mode.vtotal - a.line[0]) + kPositionLo) * linePs / 1000000;
-  if (toNextUs > 2500) io.sleepMs(uint32_t((toNextUs - 1500) / 1000));
+  if (toNextUs > 2500) {
+    const uint32_t sleepMs = uint32_t((toNextUs - 1500) / 1000);
+    if (sleepMs * 1000ull >= timeLeft()) return {};
+    io.sleepMs(sleepMs);
+  }
   for (unsigned k = 0; k < 4; ++k) {
-    if (!waitPosition(io, mode, linePs, budget, b)) return {};
+    if (!wait(b)) return {};
     if (b.frame[0] != a.frame[0] || b.frame[1] != a.frame[1]) break;
-    io.delayUs(uint32_t((kPositionHi - b.line[0] + 20) * linePs / 1000000));   // still a's frame: past its window
+    const uint32_t skipUs = uint32_t((kPositionHi - b.line[0] + 20) * linePs / 1000000);
+    if (skipUs >= timeLeft()) return {};
+    io.delayUs(skipUs);   // still a's frame: past its window
   }
   Rate r;
   r.frames[0] = b.frame[0] - a.frame[0];
@@ -513,11 +527,10 @@ const char *verifyScanHealth(Io &io, const LinkWords &mode, uint32_t *underruns)
   return nullptr;
 }
 
-// One settle re-measurement for the runtime path (2026-12-12, Step 3.6.21 pad1 Boot 2): the first 120 Hz measurement of the boot,
-// taken within the first frames after a VFP-family latch, refused on !lockstep while the rate itself was in tolerance — the two
-// bonded DSI halves' line-anchored frame-start estimates disagreed by more than a line of the family's line time while their
-// inter-link vsync phase was still re-locking. The frame counters settle by the next frame; measure once more before refusing.
-// Never accept a second measurement that is itself unlocked, drifting or out of tolerance; the refuse keeps reporting the first.
+// After a runtime latch the two line-anchored frame-start estimates can disagree while their phase settles.
+// Step 88 refused cadence after one settle re-measurement despite an in-range first rate and equal frame counts.
+// Preserve that re-measurement's budget. Allow two more within two frame budgets so lost positions cannot
+// hold the flip lock for two full measurements. On refusal the caller still gets the first observation.
 template <class Io>
 const char *verifyRate(Io &io, const LinkWords &mode, Rate &rate, Frames (*runtimeEdges)[2], uint32_t *underruns = nullptr,
                        unsigned *initialAttempts = nullptr, bool *bondedMotion = nullptr)
@@ -525,13 +538,18 @@ const char *verifyRate(Io &io, const LinkWords &mode, Rate &rate, Frames (*runti
   rate = initialAttempts ? measureInitialCadence(io, mode, *initialAttempts, bondedMotion) :
          runtimeEdges ? measureRuntimePeriod(io, mode, *runtimeEdges) : measureRate(io, 38);
   const uint64_t expected = mode.hz * 1000ull, tolerance = expected / 50;
-  const bool rateFits = initialAttempts || (rate.milliHz + tolerance >= expected && rate.milliHz <= expected + tolerance);
-  if (rate.lockstep && rateFits) return verifyScanHealth(io, mode, underruns);
-  if (runtimeEdges && !initialAttempts && !rate.lockstep && rateFits) {
+  const auto rateFits = [&](const Rate &sample) {
+    return sample.milliHz + tolerance >= expected && sample.milliHz <= expected + tolerance;
+  };
+  if (rate.lockstep && (initialAttempts || rateFits(rate))) return verifyScanHealth(io, mode, underruns);
+  if (runtimeEdges && !initialAttempts && rateFits(rate)) {
     Frames settled[2];
-    const Rate second = measureRuntimePeriod(io, mode, settled);
-    if (second.lockstep && second.milliHz + tolerance >= expected && second.milliHz <= expected + tolerance) {
-      rate = second;
+    uint64_t deadlineUs = UINT64_MAX;
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+      if (attempt == 1) deadlineUs = io.nowUs() + 2 * frameBudgetUs(mode.hz);
+      const Rate sample = measureRuntimePeriod(io, mode, settled, deadlineUs);
+      if (!sample.lockstep || !rateFits(sample)) continue;
+      rate = sample;
       (*runtimeEdges)[0] = settled[0];
       (*runtimeEdges)[1] = settled[1];
       return verifyScanHealth(io, mode, underruns);

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of PianoDpu's idle refresh (DpuIdle.h): the decision engine (idle -> low -> frame/burst -> 120, input wake, display
 // off -> dark -> on before the backlight, live setting changes mid-state, deep idle, failure), the rate clock, M3's runtime
-// transaction over the 120 Hz VFP family on the timed register model (DpuModeSwitch.h vfpFamily), the 1-frame post-latch lockstep
-// settle (DpuModeSwitch.h verifyRate; 2026-12-12 pad1 Boot 2), and the flip latch timeout.
+// transaction over the 120 Hz VFP family on the timed register model (DpuModeSwitch.h vfpFamily), post-latch lockstep settle
+// (DpuModeSwitch.h verifyRate), and the flip latch timeout.
 //   c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. dpu_idle_host.cpp -o /tmp/dpu_idle_host && /tmp/dpu_idle_host
 #include "DpuIdle.h"
 #include "DpuModeSwitch.h"
@@ -514,13 +514,14 @@ void lateWakeups()
 // cadence" on frame 1/1 while the rate itself was in tolerance (120.127 mHz over 8325 us — the target period): right after the
 // VFP-family latch the two bonded DSI halves are still re-locking their inter-link vsync phase, so their line-anchored frame-start
 // estimates disagree by more than one line of the family's line time between the two runtime positions (verifyRate's lockstep
-// clause, DpuModeSwitch.h). Model: while the phase settles, INTF2's line counter reads driftLines lines ahead of INTF1's — the
-// estimate moves once per frame of the new timing — and after settleFrames frames it re-locks (the offset returns to 0).
+// clause, DpuModeSwitch.h). The Step 88 first sleep showed the same first-sample signature at 30 Hz. Keep the modeled phase
+// within the scan-health limit while it changes in each of the first settleFrames frames.
 struct SettleIo : RuntimeIo {
-  int64_t offsetLines = 0, driftLines = 2;
+  int offsetLines = 0;
   unsigned settleFrames = 1, targetVtotal = 0, latchedFrame = 0;
-  unsigned line2Reads = 0;   // INTF2 line-counter reads: every position read is one (proves the settle re-measurement ran)
-  bool latched = false;
+  unsigned targetPositions = 0, stallAfterPositions = UINT32_MAX, lastPositionFrame = 0, extraFrames = 0;
+  uint64_t previousReg = 0, stallAtUs = 0;
+  bool latched = false, wrongCadence = false;
   void arm(unsigned hz)
   {
     latched = false;
@@ -529,7 +530,7 @@ struct SettleIo : RuntimeIo {
     targetVtotal = m::familyVtotal(hz);
   }
   // The family latch (INTF1's active timing reaches the target vtotal) and every frame after it move INTF2's estimated frame
-  // start by driftLines lines, until it re-locks settleFrames frames later. The model advances INTF1 inside the base reads
+  // start by alternating the line offset until it settles. The model advances INTF1 inside the base reads
   // (Dpu's own tick/delay are not virtual), so the counter is tracked around every read.
   void track()
   {
@@ -540,17 +541,24 @@ struct SettleIo : RuntimeIo {
     }
     if (intf[1].cur != targetVtotal * 576) return;   // the family timing is gone (the rollback re-latched): the offset freezes
     const unsigned frame = f - latchedFrame + 1u;    // the frame of the new timing (the latch edge starts frame 1)
-    offsetLines = frame > settleFrames ? 0 : int64_t(frame) * driftLines;
+    offsetLines = frame > settleFrames ? 0 : (frame % 2 ? 2 : -2);
+    if (wrongCadence && frame > 2) extraFrames = frame - 2;
   }
   uint32_t rd(uint64_t pa)
   {
     const uint32_t v = RuntimeIo::rd(pa);   // advances model time (and INTF1's frames) inside
     track();
-    if (pa == intfReg(2, kIntfLineCount))
-    {
-      ++line2Reads;
-      if (offsetLines) return uint32_t(int64_t(v) + offsetLines);
+    const bool position = previousReg == intfReg(2, kIntfFrameCount) && pa == intfReg(2, kIntfLineCount);
+    previousReg = pa;   // readPosition sandwiches the line read between two reads of the same frame counter
+    if (position && intf[1].cur == targetVtotal * 576) {
+      lastPositionFrame = intf[1].frames;
+      if (++targetPositions > stallAfterPositions) {
+        if (!stallAtUs) stallAtUs = nowUs();
+        return 0;
+      }
     }
+    if (pa == intfReg(2, kIntfLineCount)) return uint32_t(int(v) + offsetLines);
+    if (pa == intfReg(1, kIntfFrameCount) || pa == intfReg(2, kIntfFrameCount)) return v + extraFrames;
     return v;
   }
 };
@@ -569,34 +577,64 @@ void lockstepSettle()
     CHECK(!r.why && !r.reverted && r.timingTouched && r.from == 30);
     CHECK(r.rate.lockstep && r.rate.milliHz > 120 * 980 && r.rate.milliHz < 120 * 1020);
     CHECK(atRate(io, 120, 67) && io.glitches == 0 && io.refused.empty());
-    CHECK(io.line2Reads >= 5);   // the refuse and the settle re-measurement both read their two positions
+    CHECK(r.runtimeEdges[0].f[0] == io.latchedFrame + 1 && r.runtimeEdges[1].f[0] == io.latchedFrame + 2);
     std::printf("lockstep settle: 30 -> 120 Hz committed through a 1-frame post-latch disagreement (%llu mHz, %u/%u frames)\n",
                 (unsigned long long)r.rate.milliHz, r.rate.frames[0], r.rate.frames[1]);
   }
-  // Persistent disagreement: the settle re-measurement confirms it (never accepts a second unlocked measurement) and the
-  // transaction refuses as kCadenceRefused, reporting the first measurement — rate clause in tolerance, lockstep clause failed,
-  // which DpuSlices.cpp records as fail_lockstep=0 on machdep.piano_dpu_idle_state. The rollback's own measure no longer drifts
-  // (INTF2's offset froze when the 30 Hz timing re-latched), so it verifies: rolled back to 30 Hz, not UNVERIFIED.
+  for (unsigned settles : {2u, 3u}) {
+    SettleIo io;
+    unsigned replays = 0, invalidations = 0;
+    io.settleFrames = settles;
+    io.arm(30);
+    const auto start = io.nowUs();
+    const auto r = familySwitch(io, 120, 30, replays, invalidations);
+    CHECK(m::outcome(r) == m::ModeOutcome::committed && r.timingTouched && !r.reverted);
+    CHECK(r.rate.lockstep && r.rate.frames[0] == 1 && r.rate.frames[1] == 1);
+    CHECK(r.rate.milliHz >= 29400 && r.rate.milliHz <= 30600);
+    CHECK(r.runtimeEdges[0].f[0] == io.latchedFrame + settles && r.runtimeEdges[1].f[0] == io.latchedFrame + settles + 1);
+    CHECK(atRate(io, 30, 67) && !io.ctlFlush && !io.glitches && replays == 1 && invalidations == 1);
+    const auto downUs = io.nowUs() - start;
+    CHECK(!familySwitch(io, 30, 120, replays, invalidations).why && atRate(io, 120, 67));
+    const auto roundTripUs = io.nowUs() - start;
+    CHECK(roundTripUs <= 2 * idle::displayOnWaitMs(30) * 1000);
+    std::printf("lockstep settle: 120 -> 30 with %u settles took %llu us, then 120 Hz at %llu us\n",
+                settles, (unsigned long long)downUs, (unsigned long long)roundTripUs);
+  }
+  for (bool wrongCadence : {false, true}) {
+    SettleIo io;
+    unsigned replays = 0, invalidations = 0;
+    io.settleFrames = wrongCadence ? 1 : UINT32_MAX;
+    io.wrongCadence = wrongCadence;
+    io.arm(30);
+    const auto r = familySwitch(io, 120, 30, replays, invalidations);
+    CHECK(r.why == m::kCadenceRefused);
+    // The stats get the first observation even if a later sample had equal but out-of-rate counters.
+    CHECK(!r.rate.lockstep && r.rate.frames[0] == 1 && r.rate.frames[1] == 1);
+    CHECK(r.rate.milliHz >= 29400 && r.rate.milliHz <= 30600);
+    CHECK(io.lastPositionFrame == io.latchedFrame + 4);   // all four measurement intervals at the target
+    CHECK(r.runtimeEdges[0].f[0] == io.latchedFrame && r.runtimeEdges[1].f[0] == io.latchedFrame + 1);
+    CHECK(m::outcome(r) == m::ModeOutcome::rolledBack && !r.restoreWhy);
+    CHECK(atRate(io, 120, 67) && !io.ctlFlush && !io.glitches && replays == 1 && invalidations == 1);
+    CHECK(io.nowUs() <= 2 * idle::displayOnWaitMs(30) * 1000);
+    std::printf("lockstep settle: %s refused and rolled back in %llu us\n",
+                wrongCadence ? "wrong cadence" : "persistent disagreement", (unsigned long long)io.nowUs());
+  }
+  // A line position that disappears during extra settle must not consume a full per-position timeout.
   {
     SettleIo io;
     unsigned replays = 0, invalidations = 0;
     CHECK(!familySwitch(io, 120, 30, replays, invalidations).why);
-    io.settleFrames = 1u << 20;   // never re-locks
-    io.arm(120);
-    io.delayUs(15000);
-    const auto r = familySwitch(io, 30, 120, replays, invalidations);
-    CHECK(r.why == m::kCadenceRefused);
-    CHECK(!r.rate.lockstep && r.rate.frames[0] >= 1 && r.rate.milliHz > 120 * 980 && r.rate.milliHz < 120 * 1020);
-    CHECK(io.line2Reads >= 5);   // the settle re-measurement ran and confirmed the disagreement (never accepted)
-    CHECK(m::outcome(r) == m::ModeOutcome::rolledBack && !r.restoreWhy);
-    CHECK(atRate(io, 30, 67) && io.glitches == 0 && io.refused.empty());
-    idle::Failure f;   // what DpuSlices.cpp records from the result
-    f.lockstep = r.rate.lockstep ? 1u : 0u;
-    idle::Stats st;
-    st.failed(f);
-    CHECK(st.fail.lockstep == 0);
-    std::printf("lockstep settle: persistent disagreement refused (%llu mHz in tolerance, fail_lockstep=0), rolled back to 30 Hz\n",
-                (unsigned long long)r.rate.milliHz);
+    const auto mode = m::plan(m::geometry(m::readTiming(io, readPath(io).link[0], 0)), m::familyMode(30));
+    io.settleFrames = UINT32_MAX;
+    io.arm(30);
+    io.stallAfterPositions = 4;   // after the first measurement and its first settle re-measurement
+    Rate rate;
+    Frames edges[2];
+    CHECK(m::verifyRate(io, mode, rate, &edges) == m::kCadenceRefused);
+    CHECK(!rate.lockstep && rate.frames[0] == 1 && rate.frames[1] == 1);
+    CHECK(io.stallAtUs && io.nowUs() - io.stallAtUs <= 2 * m::frameBudgetUs(30) + 100);
+    if (io.stallAtUs) std::printf("lockstep settle: missing position waited %llu us\n",
+                                 (unsigned long long)(io.nowUs() - io.stallAtUs));
   }
 }
 
