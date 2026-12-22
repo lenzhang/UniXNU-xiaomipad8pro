@@ -294,6 +294,19 @@ Default `piano-power-policy=0`: none of this runs, PianoMca.c's built-in policy 
    ...`, then `policy: reports again ...` and the overdue report at once; host-tested `testSleepReports`). Not done, on purpose: the
    codec's DSP traffic keeps running until the freeze (Ubuntu blocks every MCA transaction until resume; here the DSP stays as it is:
    GLINK is polled, an answer that arrives while suspended waits in its FIFO and every codec timeout counts awake time only).
+   **The pack sample every 5 s (W-033 A5, 2026-12-23):** the reference refreshes its gauge cache when older than 5 s
+   (`bq27xxx_battery.c:2149-2150`) and notifies on change; PianoPower sampled the packs only in the 30 s report, so the
+   pack-derived fields macOS shows (IsCharging, SOC, current, voltage, temperature, time) lagged behind a plug or a charge
+   start/stop. `ChargeLink.h` `GaugeCadence` is asked once per pass of the worker loop while the gauges, the policy and the
+   worker are live and the reports are not paused for a sleep, and calls `sampleGauges(gArgs.psFields)` at most once per 5 s.
+   It adds no deadline to the loop's `next`: the pass already runs every 200 ms lit and 1 s dark (`piano-dark-idle` bit 3), so
+   no wakeup is added, the sample lands within 1 s of the 5 s mark, and none runs between the sleep handover's acknowledgement
+   and the wake. A report or a fix-judge sample restarts the 5 s (`fGaugeCadence.sampled`). All samples are on the one worker
+   thread, so the pack readings need no lock. The sample only refreshes `fPack`/`fBattery`/`fPackMs`; publication stays per
+   decision (`publishBattery`), and the report, logs, RTC and `PianoCharger` stay at `piano-power-period` (30 s). Host-tested
+   in `testGaugeCadence` (power_host.cpp). One sample is 20 I2C read transactions (24 with the time registers, `psFields`),
+   about 12-15 ms of busy-wait (IODelay), no sleep; a stretch timeout at worst ~0.2 s. ChargePolicy, limits, thresholds,
+   timers and the pump are unchanged.
 6. **The charging hold**: created on first use (`createPMAssertion(kIOPMDriverAssertionPreventSystemIdleSleepBit, Off, this,
    "com.unixnu.driver.PianoPower.charging-hold")`), set to `plan.hold_awake` after each decision (off during a handover), released at
    shutdown; on only with battery health on.

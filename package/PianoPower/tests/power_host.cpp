@@ -3262,6 +3262,70 @@ static void testSleepReports()
   CHECK(off.update(false, true, true) == 0 && !off.quiet);        // without the policy PianoPower is not in the power tree
 }
 
+// W-033 A5: the 5 s pack sample cadence on the policy worker (ChargeLink.h GaugeCadence): one sample per 5 s, checked on the
+// worker's own passes (no deadline of its own, so no new wakeup), none while the worker is stopped or asleep (SleepReports::quiet),
+// and a report or fix-judge sample restarts the interval. Source audit: the kext wires it that way and publishes per decision.
+static void testGaugeCadence()
+{
+  CHECK(GaugeCadence::kIntervalMs == 5000);
+  GaugeCadence c;
+  CHECK(c.due(0, true, false));                    // first pass after start: due
+  CHECK(c.due(4000, true, false));                 // still due until it is sampled
+  c.sampled(4000);
+  CHECK(!c.due(8999, true, false) && c.due(9000, true, false));
+  CHECK(c.due(9000, true, false) && c.due(14000, true, false));   // repeated checks do not move the due time
+  c.sampled(9000);
+  CHECK(!c.due(13999, true, false) && c.due(14000, true, false));
+  // a report's (or a fix judge's) sample inside the interval restarts it: no second sample within 5 s of it
+  c.sampled(16000);
+  CHECK(!c.due(20999, true, false) && c.due(21000, true, false));
+  // stopped (gauges off, policy off, or the worker ended): never due, whatever the clock says, and the schedule is held; when
+  // it runs again the overdue sample is taken on the first pass.
+  const uint64_t held = c.nextMs;
+  for (uint64_t t = 21000; t <= 120000; t += 250) CHECK(!c.due(t, false, false));
+  CHECK(c.nextMs == held);
+  CHECK(c.due(120000, true, false));
+  c.sampled(120000);
+  CHECK(!c.due(124999, true, false));
+  // asleep: the reports' pause (SleepReports::quiet, from the handover's acknowledgement to the wake) suppresses the sample,
+  // so no gauge I2C runs on the way to the freeze; the overdue sample runs on the first pass after the wake.
+  SleepReports reports;
+  CHECK(reports.update(true, true, true) == 1 && reports.quiet);
+  const uint64_t asleepHeld = c.nextMs;
+  for (uint64_t t = 124999; t <= 180000; t += 1000) CHECK(!c.due(t, true, reports.quiet));
+  CHECK(c.nextMs == asleepHeld);                   // quiet never advances the schedule by itself
+  CHECK(reports.update(true, false, false) == -1 && !reports.quiet);
+  CHECK(c.due(180000, true, reports.quiet));
+  CHECK(!c.due(180000, false, false));             // not running either: still no sample
+  // a sleep pause that begins and ends inside one interval keeps the remaining interval (awake time only)
+  c.sampled(200000);
+  CHECK(reports.update(true, true, true) == 1 && !c.due(203000, true, reports.quiet));
+  CHECK(reports.update(true, false, false) == -1 && !c.due(203000, true, reports.quiet) && !c.due(204999, true, false) &&
+        c.due(205000, true, false));
+
+  // Source audit of the real kext: the worker loop asks the cadence on its own pass, gated on the gauges, the policy, the end
+  // and the sleep pause; it only samples the packs (publication stays per decision in publishBattery, the report at 30 s); the
+  // report and the fix judge reset the cadence; and no gauge deadline enters `next` (the tick is 200 ms lit / 1 s dark, so the
+  // 5 s sample adds no wakeup).
+  {
+    const std::string code = readKextFile("PianoPower.cpp");
+    CHECK(!code.empty());
+    CHECK(code.find("if (fGaugeCadence.due(now, fGauges && fPolicyOn && !fPolicyEnded, fSleepReports.quiet)) {\n"
+                    "      sampleGauges(gArgs.psFields);\n      fGaugeCadence.sampled(nowMs());\n    }") != std::string::npos);
+    const size_t cadence = code.find("if (fGaugeCadence.due(");
+    const size_t recheck = code.find("if (fAcRecheckDue && now >= fAcRecheckDue && gArgs.ps && !fSleepReports.quiet)", cadence);
+    CHECK(cadence != std::string::npos && recheck != std::string::npos);
+    CHECK(code.substr(cadence, recheck - cadence).find("publishBattery") == std::string::npos);
+    CHECK(countIn(code, "fGaugeCadence.sampled(") == 3);   // fix judge, report, loop cadence (all on the worker thread)
+    const size_t reportSample = code.find("sampleGauges(gArgs.psFields);\n  fGaugeCadence.sampled(nowMs());");
+    CHECK(reportSample != std::string::npos);
+    const size_t nextPos = code.find("uint64_t next = fSleepReports.quiet ? now + 60000 : reportDue;");
+    const size_t nextEnd = code.find("const uint32_t wait =", nextPos);
+    CHECK(nextPos != std::string::npos && nextEnd != std::string::npos);
+    CHECK(code.substr(nextPos, nextEnd - nextPos).find("Gauge") == std::string::npos);
+  }
+}
+
 static void testSleepChargerWatchDeadline()
 {
   SleepReports reports;
@@ -3772,6 +3836,7 @@ int main()
   testLinkHealth();
   testLinkSleepShutdown();
   testSleepReports();
+  testGaugeCadence();
   testSleepChargerWatchDeadline();
   testSleepHandoverCycles();
   testLinkThermal();

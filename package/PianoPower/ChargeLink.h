@@ -182,6 +182,23 @@ struct SleepReports {
   }
 };
 
+// W-033 A5 (analysis 2026-12-23): the gauge sample cadence on the policy worker. The reference refreshes its gauge cache when
+// older than 5 s and notifies on change (bq27xxx_battery.c:2149-2150, 1952-1956); ours sampled the packs only in the 30 s report,
+// so the pack-derived fields macOS shows (IsCharging, SOC, current, voltage, temperature, time) lagged up to 30 s behind a plug
+// or a charge start/stop. The worker asks due() on its own passes (its existing tick: 200 ms lit, 1 s dark; no deadline of its
+// own, so no wakeup is added) and takes one sample per kIntervalMs. Every sample the thread takes (the report, a fix judge, this
+// cadence) records sampled(now), so two never run back to back. While the reports are paused for a system sleep
+// (SleepReports::quiet) nothing is due: no gauge I2C between the handover's acknowledgement and the wake; the first pass after
+// the wake samples at once if the 5 s has passed. A sample only refreshes the packs; publication stays with the policy's
+// decisions (publishBattery) and the report stays at piano-power-period.
+struct GaugeCadence {
+  static constexpr uint64_t kIntervalMs = 5000;
+  uint64_t nextMs = 0;   // earliest next sample; 0 at start (the first pass samples) and set by sampled()
+  // running: gauges on, policy on, the worker not ended; quiet: the sleep pause (SleepReports::quiet)
+  bool due(uint64_t now, bool running, bool quiet) const { return running && !quiet && now >= nextMs; }
+  void sampled(uint64_t now) { nextMs = now + kIntervalMs; }
+};
+
 class ChargeLink {
  public:
   PianoChargeConfig cfg{};

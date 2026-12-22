@@ -947,6 +947,7 @@ class PianoPower : public IOService {
   bool fShutdownSeen = false;
   SleepHandover fHandover;
   SleepReports fSleepReports;   // no report between the sleep handover's acknowledgement and the wake (ChargeLink.h)
+  pianopower::GaugeCadence fGaugeCadence;   // the 5 s pack sample on this thread (ChargeLink.h; W-033 A5), no timer of its own
   uint64_t fShutdownUntil = 0;
   void stepPolicy(uint64_t now);
   // wake-on-plug (owner UX 2026-12-01, WakeOnPlug.h): plugging an external source with the display dark requests a display wake.
@@ -1817,7 +1818,10 @@ void PianoPower::fixEventLine(uint64_t now, const FixEvent &ev)
 void PianoPower::fixPoll(uint64_t now)
 {
   if (fFix.mode == FixMode::off || fFix.why[0] || gSourcePower.gate.ownsHardware()) return;
-  if (fFix.judgeDue(now)) sampleGauges();
+  if (fFix.judgeDue(now)) {
+    sampleGauges();
+    fGaugeCadence.sampled(now);
+  }
   const PortState p = readPort(gIo, fCharger);
   const ChgEnInputs in = chgenInputs(&p);
   const FixEvent ev = fFix.poll(gIo, gWriter, fChgEn, in, gArgs.level == 1, fBattery.ok ? fBattery.currentMa : 0, now);
@@ -3093,6 +3097,7 @@ void PianoPower::report()
 {
   const uint64_t t = (nowMs() - fStartMs) / 1000;
   sampleGauges(gArgs.psFields);
+  fGaugeCadence.sampled(nowMs());   // the 5 s cadence counts from the report's own sample too
   if (fGauges) {
     const PackReading &b = fBattery;
     if (b.ok)
@@ -4740,6 +4745,16 @@ void PianoPower::run()
     if (now >= reportDue && !fSleepReports.quiet) {
       report();
       reportDue = now + uint64_t(gArgs.period) * 1000;
+    }
+    // W-033 A5: the pack gauges every 5 s on this thread (the reference refreshes its cache when older than 5 s), so the
+    // pack-derived fields a decision publishes follow a plug or a charge start/stop within one sample and one decision. The
+    // check rides this loop's existing passes (200 ms lit, 1 s dark; no deadline added to `next`, so no new wakeup), is quiet
+    // while the reports are paused for a sleep (SleepReports::quiet: no gauge I2C on the way to the freeze), and stops when
+    // the policy has ended. Publication stays per decision (publishBattery) and the report stays at piano-power-period. All
+    // gauge samples (report, fix judge, here) are on this one thread, so fPack/fBattery/fPackMs need no lock.
+    if (fGaugeCadence.due(now, fGauges && fPolicyOn && !fPolicyEnded, fSleepReports.quiet)) {
+      sampleGauges(gArgs.psFields);
+      fGaugeCadence.sampled(nowMs());
     }
     if (fAcRecheckDue && now >= fAcRecheckDue && gArgs.ps && !fSleepReports.quiet) {
       // piano-power-ps-acdebounce: a pending drop's next observation (the port read afresh, as a report does)
