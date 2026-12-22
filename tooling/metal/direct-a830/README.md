@@ -92,6 +92,13 @@ gives the restored files a new mtime so Ninja rebuilds their objects when a
 patch is removed. The patch identity and the patched `src/freedreno/ir3`
 sources are part of `PIANO_DIRECT_BUILD_TAG` and hence the shader cache key.
 
+A render pipeline key names each library (one per stage and per linked function) by
+length and SHA-256. The Metal layer passes the digest that the parsed library already
+holds (`content_hash`), so a key reads and copies no library byte. A caller of
+the C interface without a parsed library leaves the field null, and the engine hashes the bytes
+in place; the key is the same. `direct-render-pipeline-key-library` bounds memory and time
+against a 9 MB library.
+
 `piano-direct-ir3-tests` compiles the `kernels/ir3-*.comp` fixtures and checks
 the decoded program. Four checks fail without the series: a barrier before a
 loop or at a loop latch must keep `(ss)(sy)` up to the first non-NOP. A
