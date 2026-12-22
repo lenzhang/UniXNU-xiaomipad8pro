@@ -3,7 +3,7 @@
  *
  * The display copy worker used to wait for the newest fence the ring had handed out when a swap was programmed: every client's
  * work, not the work that wrote the scanout surface. This table remembers, per physical page, the newest fence of a submit
- * that declared a write to it (the manifest of ABI method 19), so the display can ask for the fence of ITS surface only.
+ * that declared a write to it (the SubmitPins access manifest), so the display can ask for the fence of ITS surface only.
  *
  * Rules (the host test pins each):
  *  - A submit records its write set: every page address of a Write access, with the submit's fence. The newest fence per page

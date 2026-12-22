@@ -258,10 +258,10 @@ void sparseLayoutAndTrace()
         NativeAdrenoAbiSubmitReply compute{};
         const auto computed = wire(NativeAdrenoMethodSubmitPins, pins, &compute, sizeof(compute));
         if (computed != kIOReturnSuccess)
-            throw std::runtime_error("Method 19 compute returned " + std::to_string(computed));
+            throw std::runtime_error("SubmitPins compute returned " + std::to_string(computed));
         require(compute.fence && wire(NativeAdrenoMethodWaitFence, NativeAdrenoAbiWaitFence{compute.fence, 1'000'000}) ==
                 kIOReturnSuccess && *buffer.at<uint32_t>(writebackOffset) == computeTag,
-                "retire Method 19 through the compute mock and verify its writeback tag");
+                "retire SubmitPins through the compute mock and verify its writeback tag");
         dmSetSingleLayout(0, computeKinds.size(), computeKinds.data());
         wireSubmit.manifest_seq = firstLogicalID + 8;
         slots[7][15] = 1;
@@ -377,7 +377,7 @@ void sparseLayoutAndTrace()
             compute.meta.tag == computeTag && compute.payload.logicalID == firstLogicalID + 7 &&
             computeTexture.payload.root == 0 && computeTexture.payload.bind == 0 &&
             computeTexture.payload.stage == 1 && computeTexture.payload.flagOffset == texture.payload.flagOffset &&
-            matches(computeTexture, descriptor), "Method 19 compute routing or indexed layout disagrees with the graphics mock");
+            matches(computeTexture, descriptor), "SubmitPins compute routing or indexed layout disagrees with the graphics mock");
     puts("Sparse roots, trilinear sampler, UBWC offsets, copied IBs, cycle/depth limits and negative controls passed");
 }
 

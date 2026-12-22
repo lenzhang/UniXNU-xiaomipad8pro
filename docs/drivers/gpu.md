@@ -160,32 +160,26 @@ macOS-27 deltas (compiled only with `-DADRENO830_MACOS`; host tests build both w
 
 ### 5. IOKit family / ABI
 
-`PianoA830 : IOService` on `IOPlatformExpertDevice` (probe declines without `piano-gpu`); `NativeAdrenoGpuPublished` (S9);
-`AGXAccelerator : IOAccelerator` (IOGraphicsFamily, vtable check 272 slots: 0 problems); user client `AGXDeviceUserClient`, open type
-`0x4147` only, **ABI v2** over direct selectors or the NTNL tunnel (`package/PianoA830/adreno830/NativeAdrenoABI.h`).
-Turnip builds against `package/PianoA830/abi` (v2 + the one v1 name the darwin KMD uses). A Turnip built against the VM's v1 ABI
-cannot talk to it (version 1 vs 2, Submit 416 vs 3104 bytes). Offline handshake: `tooling/k27/check-a830-abi-host.py` (PASS).
-
-Selectors 1–16 are the base ABI. Boot with `piano-gpu-abi-ext=1` to enable the following selectors and advertise Query bits
-`0x08` (SubmitManifest) and `0x10` (tagged access records and GetSurfaceGen). DeviceInfo keeps its existing fields and flags.
+`PianoA830 : IOService` publishes the AGXAccelerator user client with open type
+`0x44147` and **ABI v4**. Direct selectors and the NTNL tunnel use the same records
+from `package/PianoA830/adreno830/NativeAdrenoABI.h`. The driver logs an ABI
+mismatch when a GPU client opens with the obsolete type. Turnip and the kernel
+are built and staged as a pair. The offline handshake runs in
+`tooling/k27/check-a830-abi-host.py`.
 
 | Selector | Request and behavior |
 |---|---|
-| 17 SetPriority | An 8-byte foreground/background pair. The connection records the requested values. The single ring continues to execute jobs in order. |
-| 18 Note | A 128-byte pass or pipeline record, with up to 30 words. Each kind has a 512-row kernel log allocated on first use. Rows contain the count, caller PID and payload. |
-| 19 SubmitManifest | A fixed 4,080-byte record carrying up to 128 IBs and either 40 tagged or 60 legacy accesses. The kernel validates the declared BO ranges and then uses Method 5's admission, fence, cache maintenance, watchdog and recovery path. |
-| 20 GetSurfaceGen | An 8-byte BO handle and 8-byte reply. A mapped import gets a conservative write epoch shared across physical ranges. Any submitted work, newly mapped import or recovery can invalidate the epoch. A missing, unmapped or owned BO, an unfinished fence or active recovery returns zero. |
-
-The userspace half is built: the VM's `NativeAdrenoMetal.bundle` with Turnip on ABI v2, checked offline against Adreno830's host
-kernel stack and staged by `build-native-image.sh` when PianoA830 is linked. [gpu-userspace.md](gpu-userspace.md) §4 lists what the
-kernel side must provide (2026-11-11).
+| 17 SetPriority | An 8-byte foreground/background pair. The ring executes jobs in order. |
+| 18 Note | A 128-byte pass or pipeline record with up to 30 words. |
+| 20 GetSurfaceGen | An 8-byte BO handle and 8-byte reply with the conservative write epoch for a mapped import. |
+| 21 BoSetPurgeable | Sets the purgeable state of an eligible owned BO. |
+| 22 SubmitPins | A 4,088-byte request with up to 128 executable IBs and an out-of-line table of 64-bit BO handles. Query advertises the connection's pin ceiling, up to 16,384. The access manifest carries up to 40 tagged or 60 untagged entries for surface-write fences. |
 
 ### 6. Boot args
 
 | Argument | Default | Effect |
 |---|---|---|
 | `piano-gpu=N` | 0 | 0 off (nothing mapped or published); 1 read-only survey around the driver's S0; 2 staged bring-up S1..S10, polled |
-| `piano-gpu-abi-ext=1` | 0 | Expose plug-in selectors 17–20 and their Query capability bits. At the default, all four selectors return `kIOReturnUnsupported`. |
 | `piano-gpu-survey=<bits>` | 0x7f at N=1, 0 at N=2 | 1 inputs/firmware, 2 GCC, 4 GPU_CC, 8 SMMU, 0x10 GMU/RSCC/CX_MISC, 0x20 DRV-2, 0x40 ZAP region, 0x80 GX GDSC (opt-in) |
 | `piano-gpu-delay=<s>` | 0 | the survey/bring-up thread starts that late (ladder images: 20, after the root) |
 | `piano-gpu-stop=N` | none | stop after S_N (N=1 forces 0) |

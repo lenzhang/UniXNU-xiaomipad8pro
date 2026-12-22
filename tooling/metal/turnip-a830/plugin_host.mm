@@ -714,7 +714,7 @@ int main(int argc, char **argv)
             printf("FAILED %u checks\n", gFailures);
             return 1;
         }
-        printf("PASS: the plugin's frontend and bridge on Turnip (ABI v3): AIR compute and render pipelines, compute, render into an "
+        printf("PASS: the plugin's frontend and bridge on Turnip (ABI v4): AIR compute and render pipelines, compute, render into an "
                "IOSurface, blit; heap, 4x MSAA, concurrent compute, shared event, %u panel-sized IOSurfaces churned; %u kernel submissions, "
                "%u IOSurface import(s) before the desktop part; per-object limit %llu MiB; %u 4096x2160 video frame(s) sampled; nothing "
                "executed (software CP)\n", churnImports, submitted, imported, (unsigned long long)(perObject >> 20), framesDrawn);

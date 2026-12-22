@@ -36,7 +36,6 @@ private:
     uint64_t* previous_;
 };
 
-uint32_t anchor_header();
 
 // Appends one Gen8 SP base register pair. Set indices are shared by the
 // shader and the caller's descriptor tables.

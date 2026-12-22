@@ -199,7 +199,7 @@ struct TraceFixture {
         const auto fence = engine.submit(commands);
         const auto now = transport->stats();
         require(fence != 0 && now.submitted - old.submitted == commands.streams().size() &&
-                now.retired == now.submitted, "ABI v3 manifest submitted and retired");
+                now.retired == now.submitted, "SubmitPins job submitted and retired");
     }
 
     // One frame's pass: clear-store BGRA output, one draw with an offset

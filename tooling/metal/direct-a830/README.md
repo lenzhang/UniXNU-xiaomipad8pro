@@ -477,7 +477,7 @@ system. A test system can use its existing
 ```
 
 Automatic selection uses the local `NativeAdrenoGpu` service, open type
-`0x4147`, when it exists and the mock when it is absent. `--native` requires
+`0x44147` (ABI v4), when it exists and the mock when it is absent. `--native` requires
 the service. The native verification requires all four CPU comparisons and
 unchanged client fault/suspend counters and global recovery count across the
 run. Mock output reports PM4 and fence verification. Quantitative GPU
@@ -584,22 +584,17 @@ table address can refer to different descriptors on the next submission.
 By default overlapping ranges with a writer also get a UCHE clean/invalidate.
 A single dispatch uses the preallocated ring slot and one Submit.
 
-A render chunk names every buffer object it touches in the access record of
-ABI method 19, and a pass is split into chunks while that keeps each record
-inside the kext's fixed 40 entries (60 legacy). The kext reads the record for
-one thing, the write set of its per-surface fence
-(`NativeAdrenoUserClient::submitManifest`): a read entry is validated and
-dropped, and `NativeAdrenoManifestFlagComplete` is this driver's verdict that
-the list names every write. A draw that binds more buffer objects than the
-record holds is therefore submitted, not refused (Apple's reflection of VFX
-233.40.3 counts 18 and 16 buffer arguments for Weather's `particle_quad_vert`
-and `particle_quad_frag`). Its record names every
-write first and then the reads that fit; `Complete` clears only when a write
-itself did not fit, and the kext then applies its ring-wide rule to that fence.
-A single draw still fails only on the kernel interface's own two bounds: a PM4
-stream past an indirect buffer's 20-bit size (`one draw exceeds the PianoA830
-render IB capacity`), or more buffer objects than the 128 slots of the submit's
-buffer list (`too many BOs in one render submission`).
+Each render chunk submits its executable indirect buffers and names the buffer
+objects they can reach in the out-of-line pin table of ABI v4 Method 22
+(`SubmitPins`). Chunking follows the queried connection pin ceiling, up to
+16,384 objects, and the executable IB limits. One submit can carry up to 128
+executable IBs. Each IB must fit the 20-bit PM4 length and its backing buffer.
+
+The Method 22 access manifest tracks surface writes for display fences. It
+holds 40 tagged or 60 untagged entries. The renderer records writes first and
+fills any remaining entries with reads. `NativeAdrenoManifestFlagComplete`
+clears if a write does not fit, and the kernel then applies ring-wide surface
+accounting for that fence. Manifest capacity leaves the render chunk intact.
 
 With `submits=1` armed, each `submit` line of the runtime trace carries
 `manifest=<entries>/<accesses>` for that record, and `manifest_complete=0` when

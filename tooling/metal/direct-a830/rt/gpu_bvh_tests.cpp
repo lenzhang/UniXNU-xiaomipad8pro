@@ -195,7 +195,7 @@ void check_mock(const char* file)
     REQUIRE(trace.copy_grid == (Grid{3, 1, 1}));
     REQUIRE(blas.buffer.gpu_address() > UINT32_MAX && copy.buffer.gpu_address() > UINT32_MAX);
     REQUIRE(engine->device_status().faults == 0);
-    std::cout << "ABI v3 mock dispatches=" << trace.dispatches << " submissions=" << stats.submitted
+    std::cout << "ABI v4 mock dispatches=" << trace.dispatches << " submissions=" << stats.submitted
               << " kernels=" << unsigned(GpuBvhKernel::count)
               << " peak_in_flight=" << stats.peak_in_flight << '\n';
 }

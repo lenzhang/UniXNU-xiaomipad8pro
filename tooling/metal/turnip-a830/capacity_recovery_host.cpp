@@ -262,7 +262,7 @@ int main(){
    assert(tu_add_to_heap(&device,bo)==VK_SUCCESS && physical.heap.used==8192 && waitUs==0);
    assert(native.size()==1 && vaUsed==4096 && stages.empty());
    tu_bo_finish(&device,bo);purgeable_capable=false;
-   std::puts("PASS native ABI v3 admits kernel-backed BOs past the advisory heap size");
+   std::puts("PASS native ABI v4 admits kernel-backed BOs past the advisory heap size");
 #endif
    reset();failures[NativeAdrenoMethodBoMap]=1;cleanupFails=true;
    assert(make(true,&bo)==VK_ERROR_DEVICE_LOST && retire.failure==VK_ERROR_DEVICE_LOST);

@@ -18,6 +18,12 @@ The executable IB capacity still bounds each GEM/NativeAdreno job.
      * method travels as {magic, method, payload} through one admitted selector (the same tunnel the plugin's own test uses). Direct
      * selectors (selector = ABI method) stay available for an unrestricted process that opens NativeAdrenoGpuPublished. */
     bool tunnel;
+@@ -133,4 +133,4 @@
+-/* ABI v3 only. The virtgpu path uses its own kernel transport. */
++/* Native connections advertise purgeable BOs. The virtgpu path uses its own transport. */
+ bool
+ tu_darwin_purgeable_available()
+ {
 @@ -353,7 +353,7 @@
     case NativeAdrenoMethodBoAlloc: return "BoAlloc";
     case NativeAdrenoMethodBoMap: return "BoMap";

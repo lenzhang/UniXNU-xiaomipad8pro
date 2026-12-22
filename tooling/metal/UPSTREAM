@@ -7,7 +7,7 @@ the first three paths in an independent UniXNU-turnip checkout.
 build-turnip-a830.sh --check-inputs verifies the inputs without producing a bundle.
 build-turnip-a830.sh --icd-only builds the signed Mesa driver without frontend or bridge inputs.
 Use its libvulkan_freedreno.dylib when staging either the public or installed-lineage NativeAdrenoMetal bundle.
-ABI v3 uses the c179 bridge inputs reconstructed by c179/prepare-bridge.sh.
+ABI v4 uses the c179 bridge inputs reconstructed by c179/prepare-bridge.sh.
 Build its archive with build-metal-bridge.py --piano-purgeable and pass the
 archive and its reported SHA-256 as PIANO_METAL_BRIDGE and PIANO_METAL_BRIDGE_SHA256.
 

@@ -499,11 +499,6 @@ bool read_packet(std::span<const uint32_t>& words, Packet& packet)
     return true;
 }
 
-uint32_t anchor_header()
-{
-    // Retention IB, one payload dword. The kernel pins every Submit IB BO.
-    return pm4_pkt7_hdr(CP_NOP, 1);
-}
 
 std::vector<uint32_t> build_preamble()
 {
