@@ -52,10 +52,10 @@ T &at(Object *obj, size_t offset)
   return *reinterpret_cast<T *>(reinterpret_cast<unsigned char *>(obj) + offset);
 }
 
-struct IOLock { bool held = false; };
+struct IOLock { bool held = false; unsigned wakes = 0; };
 static void IOLockLock(IOLock *l) { assert(!l->held); l->held = true; }
 static void IOLockUnlock(IOLock *l) { assert(l->held); l->held = false; }
-static void IOLockWakeup(IOLock *l, void *, bool) { assert(l->held); }
+static void IOLockWakeup(IOLock *l, void *, bool) { assert(l->held); ++l->wakes; }
 
 static gophold::Table holdTable;
 static gophold::Time now{0};
@@ -100,6 +100,10 @@ struct NativeGopDisplay {
   uint64_t workerFreeAt = 0, fenceReadyAt = 0;
   uint32_t producerFence = 0;
   bool eagerWorker = true, fScaleTerminal = false, fShotEnabled = false;
+  bool pendingRetry = false, retried = false, batchSleeping = false;
+  unsigned sleepWake = 0;
+  uint32_t lastCursorID = 0;
+  bool hasCursorID = false;
   struct { void beginWrite() {} void finishWrite() {} } fCapture;
 
   bool cursorHoldIndependent(IOMFBSwapIORequest *);
@@ -161,7 +165,21 @@ constexpr auto kSwapQueueLast = offsetof(NativeGopDisplay, last);
 
 inline void NativeGopDisplay::worker()
 {
-  if (state.cursorBatches || busy.serial)
+  if (state.cursorBatches) {
+    if (!batchSleeping) {
+      batchSleeping = true;
+      sleepWake = lock.wakes;
+    }
+    return;
+  }
+  if (batchSleeping && lock.wakes == sleepWake)
+    return;
+  batchSleeping = false;
+  if (pendingRetry) {
+    pendingRetry = false;
+    retried = true;
+  }
+  if (busy.serial)
     return;
   Job job;
   if (!takeJob(fSlot, busy, &job))
@@ -197,7 +215,9 @@ inline void NativeGopDisplay::program_hardware_gated(bool cursorPositionOnly)
     if (s)
       kinds[i] = slotKind(i, ioSurfacePixelFormat(s), s->width, s->height, fVideo.v_width, fVideo.v_height);
   }
-  const auto layers = fMaxLayers > 1 ? fRoles.resolve(raw, kinds, &fPipe.layers) : raw;
+  auto layers = fMaxLayers > 1 ? fRoles.resolve(raw, kinds, &fPipe.layers) : raw;
+  auto scanout = layers;
+  dropStaleCursorMove(layers, scanout, fPipe.layers, current->id, lastCursorID, hasCursorID);
   LayerChange change;
   auto job = fPipe.swapJob(layers, !cursorPositionOnly, producerFence, fFlipMode, &change);
   job.cursorPositionOnly = cursorPositionOnly && job.kind == Job::kCursor;
@@ -351,6 +371,29 @@ static void moveBeforeFence(bool eagerWorker, bool familyReady)
   s.balanced(1);
 }
 
+static void emptyBatchWakesRetry()
+{
+  Scene s;
+  auto base = s.base(1);
+  auto stale = s.move(2);
+  s.d.lastCursorID = 3;
+  s.d.hasCursorID = true;
+  s.d.pendingRetry = true;
+  now = 1000;
+  const auto hold = s.take();
+  now = 2000;
+  s.d.submit(base, false);
+  s.d.submit(stale, true);
+  assert(s.d.drainSwaps_gated(0).waitingForHold);
+  assert(s.d.batchSleeping && s.d.pendingRetry && !s.d.fSlot.busy && s.d.presents.empty());
+  s.d.worker();
+  assert(s.d.retried && !s.d.batchSleeping && s.d.presents.empty());
+  s.end(hold);
+  assert(!s.d.drainSwaps_gated(0).waitingForHold);
+  s.d.edge(8333);
+  s.balanced(1);
+}
+
 static void orderedCases()
 {
   for (unsigned test = 0; test < 9; ++test) {
@@ -411,6 +454,7 @@ int main()
   moveBeforeFence(true, false);
   moveBeforeFence(false, false);
   moveBeforeFence(true, true);
+  emptyBatchWakesRetry();
   orderedCases();
-  std::puts("cursor holds: two 120-frame streams, independent move, three late-fence schedules, and nine guarded cases passed");
+  std::puts("cursor holds: two 120-frame streams, independent move, three late-fence schedules, empty batch wake, and nine guarded cases passed");
 }

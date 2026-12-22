@@ -3438,7 +3438,7 @@ NativeGopDisplay::SwapDrain __attribute__((noinline)) NativeGopDisplay::drainSwa
     }
     if (cursorBatch) {
         IOLockLock(fCopyLock);
-        if (!--fSwapTimeline->cursorBatches && fSlot.busy)
+        if (!--fSwapTimeline->cursorBatches)
             IOLockWakeup(fCopyLock, &fSlot, true);
         IOLockUnlock(fCopyLock);
     }
