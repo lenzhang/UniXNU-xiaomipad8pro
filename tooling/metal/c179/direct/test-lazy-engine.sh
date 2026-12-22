@@ -111,6 +111,12 @@ encoder += section('- (void)dispatch:(MTLSize)size ', '- (void)useResource:', '@
 (out / 'TestComputeEncoder.inc').write_text(encoder)
 (out / 'TestCommandBuffer.inc').write_text(section('- (void)refuse:(NSString *)what {',
     '- (void)debugMarker:', '@implementation NBCommandBuffer\n'))
+inline = section('- (void)bytes:(const void *)bytes length:(NSUInteger)length index:(NSUInteger)index stage:(uint32_t)stage {',
+    '- (void)setIndirectCommandBuffer:', '@implementation NBEncoder {')
+(out / 'TestInlineBytes.inc').write_text(inline)
+acceleration = (here / 'DirectAcceleration.inc').read_text()
+start = acceleration.index('- (void)writeCompactedAccelerationStructureSize:')
+(out / 'TestCompactedSize.inc').write_text(acceleration[start:acceleration.index('@end', start)])
 (out / 'TestMissing.inc').write_text(section('static void logMissing(id self,SEL selector) {',
     'static void answerMissing(id self,NSInvocation *invocation)'))
 # Both overlays must route the two dispatch entry points identically.
@@ -118,6 +124,8 @@ for name in ('frontend.patch', 'frontend-installed.patch'):
     additions = [line[1:] for line in (here / name).read_text().splitlines() if line.startswith('+')]
     if any(method.strip() not in '\n'.join(additions) for method in (native, dispatch)):
         raise SystemExit(name + ' native dispatch differs from the tested frontend')
+    if not all(line in additions for line in inline.splitlines() if 'NSData *copy=' in line):
+        raise SystemExit(name + ' copies inline bytes in another way than the tested frontend')
     calls = [line for line in additions if '[self dispatchNative:' in line or 'nmb_compute_dispatch' in line]
     if calls != [line for line in encoder.splitlines() if '[self dispatchNative:' in line or 'nmb_compute_dispatch' in line]:
         raise SystemExit(name + ' dispatch routing differs from the tested frontend')
@@ -187,7 +195,7 @@ for mode in $modes; do
         -x objective-c++ -fobjc-arc "$here/failure_accounting_tests.mm" -x none \
         "$mode_dir/direct-failure-accounting.o" \
         "$lib_for_mode" "-Wl,-rpath,$(dirname "$lib_for_mode")" \
-        -framework Foundation -framework Metal -framework IOKit -framework CoreFoundation \
+        -framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation \
         -o "$mode_dir/failure-accounting-tests"
     "${run_env[@]}" "$mode_dir/failure-accounting-tests" \
         "$metallib" "$textures_metallib" "$rt_metallib"

@@ -2,9 +2,8 @@
 // copy_mapped and fill_mapped on a cache-inhibited IOSurface: the Device mapping on which memcpy's unaligned
 // accesses fault, as real-time CAMetalLayer drawables do on the tablet.
 #include "MappedCopy.hpp"
+#include "device_memory_fixture.hpp"
 
-#include <CoreFoundation/CoreFoundation.h>
-#include <IOSurface/IOSurfaceRef.h>
 #include <csetjmp>
 #include <csignal>
 #include <cstdio>
@@ -19,21 +18,6 @@ static void require(bool condition, const char* what)
     if (condition) return;
     std::fprintf(stderr, "FAIL: %s\n", what);
     std::exit(1);
-}
-
-static IOSurfaceRef device_surface(int32_t bytes)
-{
-    const int32_t one = 1, mode = kIOSurfaceMapInhibitCache;
-    const void* keys[]{kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement, kIOSurfaceBytesPerRow, kIOSurfaceCacheMode};
-    const int32_t* numbers[]{&bytes, &one, &one, &bytes, &mode};
-    const void* values[5];
-    for (int i = 0; i < 5; ++i) values[i] = CFNumberCreate(nullptr, kCFNumberSInt32Type, numbers[i]);
-    auto properties = CFDictionaryCreate(nullptr, keys, values, 5, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    for (auto value : values) CFRelease(value);
-    auto surface = IOSurfaceCreate(properties);
-    CFRelease(properties);
-    require(surface && IOSurfaceGetBaseAddress(surface), "allocate a cache-inhibited IOSurface");
-    return surface;
 }
 
 static sigjmp_buf after_fault;
@@ -51,14 +35,15 @@ template <class F> static bool faults(F access)
 
 int main()
 {
-    constexpr size_t room = 16384; // One page, and more than a crashing row.
-    auto surface = device_surface(room);
-    auto* mapped = static_cast<std::byte*>(IOSurfaceGetBaseAddress(surface));
+    constexpr size_t room = 16384; // More than a crashing row.
+    GuardedDeviceMemory memory(2), other(1);
+    auto* mapped = memory.begin();
     std::vector<std::byte> source(room), result(room);
     for (size_t i = 0; i < room; ++i) source[i] = std::byte((i * 131 + (i >> 8)) & 0xff);
 
     require(faults([&] { __asm__ volatile("str q0, [%0]" :: "r"(mapped + 8) : "memory"); }),
             "the host must map a cache-inhibited surface as Device memory, or this test proves nothing");
+    require(faults([&] { *reinterpret_cast<volatile uint8_t*>(memory.end()); }), "the page behind the surface is not mapped");
 #if !__has_feature(address_sanitizer) // Its memcpy ends in other accesses.
     void* (*volatile plain)(void*, const void*, size_t) = std::memcpy;
     require(faults([&] { plain(mapped, source.data(), 9576); }), "a plain memcpy of a 2394-pixel BGRA8 row faults");
@@ -107,12 +92,25 @@ int main()
             for (size_t i = 0; i < to + n + 33; ++i)
                 require(at(i) == (i >= to && i < to + n ? std::byte(pattern >> (8 * ((i - to) % 4))) : std::byte{0xee}), "pattern fill");
         }
+    // The last byte of either side is the last one before an unmapped page.
+    for (size_t n = 1; n < 2100; n += n < 100 ? 1 : 97)
+        for (size_t shift = 0; shift < 16; ++shift) {
+            const std::span bytes(source.data() + shift, n);
+            std::fill(result.begin(), result.end(), std::byte{0xdd});
+            copy_mapped(result.data() + shift, memory.put_last(bytes), n);
+            require(!std::memcmp(result.data() + shift, bytes.data(), n) && result[shift + n] == std::byte{0xdd}, "read up to the guard page");
+            copy_mapped(other.end() - n, bytes.data(), n);
+            require(!std::memcmp(other.get(other.end() - n, n).data(), bytes.data(), n), "write up to the guard page");
+            copy_mapped(other.end() - n - shift, memory.end() - n, n);
+            require(!std::memcmp(other.get(other.end() - n - shift, n).data(), bytes.data(), n), "copy between guarded ranges");
+            fill_mapped(other.end() - n, 0x5a5a5a5a, n);
+            for (auto byte : other.get(other.end() - n, n)) require(byte == std::byte{0x5a}, "fill up to the guard page");
+        }
     // Exactly sized heap ranges: the sanitizer sees any access outside them.
     for (size_t n = 1; n < 100; ++n) {
         std::vector<std::byte> in(source.begin(), source.begin() + n), out(n);
         copy_mapped(out.data(), in.data(), n);
         copy_mapped(out.data() + n / 2, in.data() + n / 3, n - n / 2 < n - n / 3 ? n - n / 2 : n - n / 3);
     }
-    CFRelease(surface);
     std::printf("mapped copy: %zu alignment and size cases in both directions\n", cases);
 }
