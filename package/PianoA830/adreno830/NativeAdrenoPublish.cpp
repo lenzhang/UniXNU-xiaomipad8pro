@@ -1886,18 +1886,21 @@ IOReturn __attribute__((noinline)) AGXDeviceUserClient::submitPins(const void *i
     if(!output || output_size!=sizeof(NativeAdrenoAbiSubmitReply))return kIOReturnBadArgument;
     if(!lock_)return kIOReturnNotReady;
     IOLockLock(lock_);
+    ++active_submits_;   /* pins the box, for a waiter too */
+    /* One preparer owns the table through its retries (200 ms at most). Another thread's Submit waits its turn, as it would for lock_:
+     * Busy sends the caller to its oldest fence, and it may have none in flight. */
+    while(!closing() && live_ && box_ && box_->preparing_pins)IOLockSleep(lock_,&box_->preparing_pins,THREAD_UNINT);
     IOReturn status=kIOReturnSuccess;
     if(closing())status=NativeAdrenoReturnAborted;
     else if(!live_ || !box_)status=kIOReturnNotReady;
     else if(lost() || box_->status.contextLost())status=NativeAdrenoReturnNotResponding;
-    else if(box_->preparing_pins)status=kIOReturnBusy;
     if(status) {
+        if(!--active_submits_ && closing())IOLockWakeup(lock_,&active_submits_,false);
         IOLockUnlock(lock_);
         return status;
     }
     auto &box=*box_;
     box.preparing_pins=true;
-    ++active_submits_;
     const size_t capacity=box.core.capacity();
     IOLockUnlock(lock_);
 
@@ -1908,6 +1911,7 @@ IOReturn __attribute__((noinline)) AGXDeviceUserClient::submitPins(const void *i
     box.pin_table.reset();
     IOLockLock(lock_);
     box.preparing_pins=false;
+    IOLockWakeup(lock_,&box.preparing_pins,false);
     if(!--active_submits_ && closing())IOLockWakeup(lock_,&active_submits_,false);
     IOLockUnlock(lock_);
     return status;

@@ -3,10 +3,14 @@
 #include "NativeAdrenoABI.h"
 #include "NativeAdrenoDispatch.h"
 #include "NativeAdrenoSubmit.h"
+#include <atomic>
 #include <cassert>
+#include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <future>
 #include <mutex>
 #include <thread>
@@ -64,7 +68,7 @@ struct A830Fence {
     static A830Fence *instance() {static A830Fence fence;return &fence;}
     bool woken=false;
     void wakeAll() {woken=true;}
-    void submitted(uint32_t) {assert(false);}
+    void submitted(uint32_t) {}
     IOReturn waitNs(uint32_t,uint64_t,void *,const volatile uint32_t *,const volatile uint32_t *)
     {assert(false);return kIOReturnTimeout;}
 };
@@ -82,7 +86,8 @@ static void adreno830_recovery_report(int,unsigned) {assert(false);}
 static uint64_t native_adreno_submit_outer[6];
 static struct {uint64_t submits=0;} adreno830_status;
 static void adreno830_status_add64(uint64_t *n,unsigned count) {*n+=count;}
-static void adreno830_dcvs_submit() {assert(false);}
+static void adreno830_dcvs_submit() {}
+static int copyin(uint64_t,void *,size_t) {return 0;}
 static constexpr unsigned NativeAdrenoClientCloseTimeoutUs=200000;
 static struct {
     IOLock *lock;
@@ -90,6 +95,7 @@ static struct {
     NativeAdrenoDispatch dispatch;
     struct {uint32_t recovering=0;} gate;
     Ring *ring;
+    NativeAdrenoSubmit *submit;
     NativeAdrenoRingClock clock{};
     struct {void change(bool,uint32_t) {}} displayProducer;
 } g;
@@ -98,7 +104,20 @@ static void dispatchChangedLocked()
     g.dispatch.changed([](auto *request) {IOLockWakeup(g.dispatch_lock,request,true);});
 }
 
-struct NativeAdrenoPinTable {const NativeAdrenoSubmit::CommitGate *commit_gate;};
+struct NativeAdrenoPinTable {
+    const NativeAdrenoSubmit::CommitGate *commit_gate=nullptr;
+    std::function<void()> preparing;   // runs with no driver lock held, as the real copyin does
+    std::atomic<unsigned> owners{0};
+    unsigned prepared=0;
+    IOReturn prepare(const void *,size_t,bool (*)(uint64_t,void *,size_t),NativeAdrenoSubmit &,size_t)
+    {
+        assert(!owners++);
+        ++prepared;
+        if(preparing)preparing();
+        return kIOReturnSuccess;
+    }
+    void reset() {--owners;}
+};
 
 struct CoreBox {
     struct {
@@ -106,10 +125,15 @@ struct CoreBox {
         void submitBegin() {++begins;++submitting;}
         void submitEnd() {assert(submitting);--submitting;++ends;}
         IOReturn dispatch(uint32_t,const void *,size_t,void *,size_t,const NativeAdrenoRingClock *,NativeAdrenoPinTable *)
-        {++attempts;return NativeAdrenoSubmitRetry;}
+        {++attempts;return answer;}
+        IOReturn answer=NativeAdrenoSubmitRetry;
+        size_t capacity() const {return NativeAdrenoAbiMaxPins;}
         uint32_t retryFence() const {return 1;}
         NativeAdrenoSubmitRefusal lastSubmitRefusal() const {return {};}
     } core;
+    struct {bool contextLost() const {return false;}} status;
+    NativeAdrenoPinTable pin_table;
+    bool preparing_pins=false;
 };
 struct AGXDeviceUserClient {
     IOLock *lock_=nullptr;
@@ -127,7 +151,7 @@ struct AGXDeviceUserClient {
     }
     void closeCore(uint32_t)
     {
-        assert(dropped && box_ && !box_->core.submitting);
+        assert(dropped && box_ && !box_->core.submitting && !box_->preparing_pins);
         ++releases;
         live_=false;
         box_=nullptr;
@@ -138,6 +162,7 @@ struct AGXDeviceUserClient {
     IOReturn clientClose();
     IOReturn submit(uint32_t,const void *,size_t,void *,size_t,NativeAdrenoSubmitRefusal * = nullptr,
         NativeAdrenoPinTable * = nullptr);
+    IOReturn submitPins(const void *,size_t,void *,size_t,NativeAdrenoSubmitRefusal *);
 };
 static AGXDeviceUserClient *gMailboxOwner;
 static bool gMailboxMapped;
@@ -201,4 +226,45 @@ int main()
     g.dispatch.finish(0,false);
     assert(!g.dispatch.pending());
     std::puts("PASS submit/close: queued Submit wakes and unlinks before core release");
+
+    // The pin table has one owner per connection. A second thread waits for
+    // it: Busy would send a caller with no fence in flight to wait for one.
+    alignas(NativeAdrenoSubmit) static std::byte pool[sizeof(NativeAdrenoSubmit)];   // passed through, never used
+    g.submit=reinterpret_cast<NativeAdrenoSubmit *>(pool);
+    for(const bool close:{false,true}) {
+        IOLock pinLock;
+        CoreBox pinBox;
+        AGXDeviceUserClient pinned;
+        pinned.lock_=&pinLock;pinned.box_=&pinBox;pinned.live_=true;
+        pinBox.core.answer=kIOReturnSuccess;
+        std::promise<void> entered,proceed;
+        auto go=proceed.get_future().share();
+        std::atomic<bool> first{true};
+        pinBox.pin_table.preparing=[&] {
+            if(first.exchange(false)) {entered.set_value();go.wait();}
+        };
+        const auto submitPins=[&] {
+            NativeAdrenoAbiSubmitReply reply{};
+            return pinned.submitPins(nullptr,0,&reply,sizeof(reply),nullptr);
+        };
+        auto waiting=pinLock.sleeping.get_future();
+        auto owner=std::async(std::launch::async,submitPins);
+        entered.get_future().wait();
+        auto second=std::async(std::launch::async,submitPins);
+        while(waiting.wait_for(std::chrono::milliseconds(1))!=std::future_status::ready)
+            assert(second.wait_for(std::chrono::seconds(0))!=std::future_status::ready);
+        std::future<IOReturn> closing;
+        if(close) {
+            closing=std::async(std::launch::async,[&]{return pinned.clientClose();});
+            while(!pinned.closing())std::this_thread::yield();
+        }
+        proceed.set_value();
+        assert(owner.get()==(close?NativeAdrenoReturnAborted:kIOReturnSuccess));
+        assert(second.get()==(close?NativeAdrenoReturnAborted:kIOReturnSuccess));
+        assert(!pinned.active_submits_ && !pinBox.preparing_pins && !pinBox.pin_table.owners);
+        assert(pinBox.pin_table.prepared==(close?1u:2u) && pinBox.core.attempts==(close?0u:2u));
+        if(close)assert(closing.get()==kIOReturnSuccess && pinned.releases==1 && !pinned.box_);
+        assert(!g.dispatch.pending());
+    }
+    std::puts("PASS submit/close: a second Submit waits for the pin table and leaves before core release");
 }
