@@ -10,7 +10,7 @@ enum class CompletionVerdict : uint8_t { Returned, Requeued, Delivered, Error };
 struct CompletionEvent {
   uint64_t sequence = 0, timestamp = 0, token = 0;
   uint32_t session = 0, header = 0, packet = 0, port = 0, type = 0, index = 0;
-  uint32_t flags = 0, bufferFlags = 0, picture = 0, bytes = 0;
+  uint32_t flags = 0, bufferFlags = 0, picture = 0, bytes = 0, dataOffset = 0;
   uint32_t corrupt = 0;
   stream::Phase before = stream::Phase::Free, after = stream::Phase::Free;
   uint8_t ownedBefore = 0, ownedAfter = 0;
@@ -25,6 +25,7 @@ struct CompletionEvent {
     const uint32_t *v = p + 8;
     event.session = sid; event.header = header; event.packet = p[5]; event.port = p[4];
     event.type = v[0]; event.index = v[1]; event.bytes = v[7];
+    event.dataOffset = v[6];
     event.flags = p[2]; event.bufferFlags = v[10]; event.picture = picture; event.corrupt = corrupt;
     event.noOutput = noOutput; event.reason = "buffer-returned";
     event.token = event.timestamp = uint64_t(v[8]) | (uint64_t(v[9]) << 32);
