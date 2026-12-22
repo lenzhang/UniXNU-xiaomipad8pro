@@ -1079,7 +1079,7 @@ class KernelImportTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location('check_kext_imports', REPO / 'tooling/k27/check-kext-imports.py')
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        defined = {name for name, kind, _ in module.symbols(self.kernel.read_bytes())
+        defined = {name for name, kind, *_ in module.symbols(self.kernel.read_bytes())
                    if not kind & module.N_STAB and kind & module.N_TYPE == module.N_SECT}
         for symbol in KPI_SYMBOLS:
             self.assertIn(symbol, defined)

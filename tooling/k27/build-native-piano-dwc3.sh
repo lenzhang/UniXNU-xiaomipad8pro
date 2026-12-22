@@ -19,20 +19,22 @@ HID=$K27_HEADER_ROOT/inc-hid NET=$K27_HEADER_ROOT/inc-net-piano
 "$D/package/include/tests/run-hid-activity-host.sh" >&2   # the user-activity tickle after a report macOS took (ledger 25): hidSend, compiled out of this source
 log_wake_source=
 # CI also builds against a k27 reference kernel. Use its actual symbols, including when the kernel is an embedded fileset.
-if [ -f "$KERNEL" ] && ! python3 -B - "$D" "$KERNEL" <<'PY'
+# The probe prints its answer: a probe that fails stops the build, it does not choose the driver's own wait word.
+if [ -f "$KERNEL" ]; then
+  log_wake=$(python3 -B - "$D" "$KERNEL" <<'PY'
 from pathlib import Path
 import runpy
 import sys
 
 macho = runpy.run_path(str(Path(sys.argv[1]) / 'tooling/k27/check-kext-imports.py'))
 needed = {'_piano_usb_log_select', '_piano_usb_wake_generation'}
-for name, kind, _ in macho['symbols'](Path(sys.argv[2]).read_bytes()):
+for name, kind, *_ in macho['symbols'](Path(sys.argv[2]).read_bytes()):
     if not kind & macho['N_STAB'] and kind & macho['N_TYPE'] == macho['N_SECT']:
         needed.discard(name)
-sys.exit(bool(needed))
+print('driver' if needed else 'kernel')
 PY
-then
-  log_wake_source=$D/package/PianoDwc3/LogWakeFallback.cpp
+  )
+  [ "$log_wake" = kernel ] || log_wake_source=$D/package/PianoDwc3/LogWakeFallback.cpp
 fi
 python3 "$D/tooling/k27/build-native-kext.py" PianoDwc3 "$D/package/PianoDwc3/PianoDwc3.cpp" "$D/package/PianoDwc3/PianoUsbNet.cpp" \
   "$D/package/PianoDwc3/UsbIdentity.cpp" \
