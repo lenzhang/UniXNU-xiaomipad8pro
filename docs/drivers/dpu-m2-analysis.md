@@ -24,8 +24,8 @@ once for each generation instead of at each flip: the next section.
 
 Status: host-tested on 2026-12-23, not yet run on a tablet.
 
-M2 re-read the attribute of every page of the backing at each flip, about 6,700 pages
-for a 27.3 MB surface: 721,749 µs for 2,458 flips in the measured run below, 294 µs per
+M2 re-read the attribute of every page of the backing at each flip, 6,832 pages for a
+3200x2136 surface: 721,749 µs for 2,458 flips in the measured run below, 294 µs per
 flip. The answer changes only when the kernel changes an attribute, so the kernel
 now says when it does.
 
