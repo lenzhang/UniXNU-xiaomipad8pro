@@ -458,6 +458,33 @@ void processDeath()
     EXPECT(!hostSurfaces.live_surfaces);
 }
 
+/* The last import goes while a locker leaves its wait and an event is signalled: whoever is last frees the record, none uses it after. */
+void lastImportUnderLockers()
+{
+    enum : unsigned {Rounds=300};
+    HostEvent event;
+    Process a(TaskA,0);
+    for(unsigned round=1;round<=Rounds;++round) {
+        auto *surface=hostSurfaces.create(55,{TaskA});
+        const uint64_t bo=a.surface(55);
+        const uint32_t f=a.submit({{bo,true}});
+        EXPECT(!surface->signalEvent(&event,round));
+        {
+            Locker reader(surface),writer(surface,false);
+            if(round%3)std::this_thread::yield();
+            gpu->complete(f);
+            a.reap(f);
+            EXPECT(!a.free(bo));
+            EXPECT(reader.returns() && writer.returns());
+        }
+        EXPECT(surface->caches.empty() && !surface->current && surface->references==1);
+        surface->asSurface()->release();
+    }
+    EXPECT(eventually([&] {return event.value==Rounds && event.references==1;}));
+    a.exit();
+    EXPECT(!hostSurfaces.live_surfaces && !hostSurfaces.live_caches);
+}
+
 /* An import that names a surface gets its cache or is refused whole. */
 void imports()
 {
@@ -771,6 +798,7 @@ int main()
     consecutiveWriters();
     recovery();
     processDeath();
+    lastImportUnderLockers();
     imports();
     stall();
     slowProgress();
@@ -782,6 +810,6 @@ int main()
     gpu->fence.stopWatchdog();
     a830HostShutdown();
     std::printf("PASS: CPU locks of imported IOSurfaces: %u checks: held until the last writer retired, by signal neither, several "
-        "surfaces per job, undeclared jobs, consecutive writers of two processes, replay, discard and loss, a dead writer, refused "
+        "surfaces per job, undeclared jobs, consecutive writers of two processes, replay, discard and loss, a dead writer, the last import freed under lockers, refused "
         "imports, a stall reported and released, slow work never, events signalled on finish, reference balance, and %u jobs against three readers with resets\n",checks>4000?4000:checks,1500u);
 }
