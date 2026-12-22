@@ -106,7 +106,7 @@ meanings: `docs/drivers/wifi.md`.
 | `WifiProfile.h` | the join profile's structure and rules, shared with `tooling/native/piano-wifi-join` |
 | `WifiReg11d.h` | portable: the 802.11d country offload (`piano-wifi-reg-11d`, default 0) — the firmware's 11d scan started with the association and stopped at its end, the new-country event parsed, and the decision that hands a code to the SET51 transaction: no unknown code, no repeat of the carried one, one change per association, the board default stands until one applies |
 | `PianoWifiEthernet.cpp` | the macOS side: `en0` on the 27.3 line (built in) with the scan list, and with level 8 the station's 802.3 frames and link through PianoWifi's boundary; its own kext, gated on the resource `PianoWifiLink`, linked against PianoWifi |
-| `WifiTxPull.h` | en0's TX pull model (`piano-wifi-tx-pull`, docs §5.2 B). `outputStart` reserves up to 32 credits before asking the family's classq for a packet list. No room answers `kIOReturnNoResources`. A transmit turn that freed slots signals the output thread once. `machdep.piano_wifi_tx_pull_state` reports the counts. |
+| `WifiTxPull.h` | en0's TX pull model (docs §5.2 B). `outputStart` reserves up to 64 credits before asking the family's classq for a packet list. No room answers `kIOReturnNoResources`. A transmit turn that freed slots signals the output thread once. `machdep.piano_wifi_tx_pull_state` reports the counts. |
 | `WifiHw.h` | the register facts, each with its source |
 | `SpmiObserver.h`, `SmmuStream.h`, `FatVolume.c/.h` | copies of PianoPower's and PianoDwc3's (`UPSTREAM`; those packages are not modified) |
 | `tests/wifi_host.cpp` | host tests of level 1 against register models (gates, decoders, SMMU, cmd-db, PMIC) |

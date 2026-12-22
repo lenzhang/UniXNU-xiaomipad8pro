@@ -37,7 +37,7 @@ extern "C" {
  * The link: `link(ctx, 1, mac)` when the port is authorized (open networks: right after the association; WPA2: when the
  * 802.1X client sends PIANO_WIFI_8021X_AUTHORIZE), `link(ctx, 0, mac)` when the association ends.
  * The completions: `sent(ctx, 1)` on PianoWifi's thread at most once per transmit turn that freed at least one slot of the
- * TX ring (never once per frame), so the client's output (PianoWifiEthernet's pull model, piano-wifi-tx-pull) can go on.
+ * TX ring (never once per frame), so PianoWifiEthernet can resume pulling from the classq.
  * `sent` may be null. `ifindex` returns the BSD interface's index for a scoped route lookup, or zero before registration. */
 #define PIANO_WIFI_NET_VERSION 4u
 #define PIANO_WIFI_NET_FRAME_MAX 1600u
@@ -57,14 +57,11 @@ struct piano_wifi_net_client {
 int piano_wifi_net_attach_packets(const struct piano_wifi_net_client *client);
 /* Returns when no callback of the client runs and none will start. Never call it from inside a callback. */
 void piano_wifi_net_detach(void *ctx);
-/* How many slots of the TX ring are free this instant: 0 when the ring is full, the link is down, or no client is attached
- * (the states in which piano_wifi_net_send_packet would refuse). en0's legacy pull loop checks this before each dequeue. */
-uint32_t piano_wifi_net_tx_room(void);
 /* Reserve up to *count slots. Returns zero and sets *count to zero when stopped. Each send spends one credit and
  * cancel returns any unused credits. */
 uint64_t piano_wifi_net_tx_reserve_batch(uint32_t *count);
 void piano_wifi_net_tx_cancel(uint64_t ticket);
-/* packet is a pkthdr mbuf. Success transfers the chain, and failure leaves it
+/* packet is a pkthdr mbuf and ticket is a live batch reservation. Success transfers the chain, and failure leaves it
  * with the caller. Deferred sends are kicked together by tx_cancel. */
 int piano_wifi_net_send_packet(void *packet, uint64_t ticket, int defer_kick);
 

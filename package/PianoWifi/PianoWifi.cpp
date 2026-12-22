@@ -6757,7 +6757,7 @@ void netTellLink(bool up)
 }
 
 // A transmit turn freed at least one slot of the TX ring (level8Transmit, once per turn: never per frame). en0's pull
-// model (PianoWifiEthernet, piano-wifi-tx-pull) needs it to go on after a full-ring stop; everything else ignores it.
+// model uses it to resume after a full-queue stop.
 void netTellSent()
 {
   if (!gNetCallLock) return;
@@ -6824,8 +6824,9 @@ static bool netDataOpen()
   return gTransport && gNetLink.txData && !radioStopping() && gUserControl.allowed(gUserControl.read());
 }
 
-static int netSendPacket(mbuf_t packet, uint64_t ticket, bool deferKick)
+extern "C" int piano_wifi_net_send_packet(void *value, uint64_t ticket, int deferKick)
 {
+  mbuf_t packet = static_cast<mbuf_t>(value);
   const size_t length = packet ? mbuf_pkthdr_len(packet) : 0;
   uint8_t prefix[14];
   const auto *frame = packet ? static_cast<const uint8_t *>(mbuf_data(packet)) : nullptr;
@@ -6840,10 +6841,10 @@ static int netSendPacket(mbuf_t packet, uint64_t ticket, bool deferKick)
   IOLockLock(net);
   bool open = netDataOpen();
   bool queued = false;
-  if (gTransport && (open || ticket)) {
+  if (gTransport) {
     IOLockLock(gTxLock);
     NetQueue &queue = gTransport->txQueue;
-    if (ticket) open = netQueueConsumeReservation(queue, ticket) && open && gNetAttached;
+    open = netQueueConsumeReservation(queue, ticket) && open && gNetAttached;
     if (open) {
       queued = netQueuePut(queue, packet, uint32_t(length), frame[12] == 0x88 && frame[13] == 0x8e, !(frame[0] & 1));
       if (queued) {
@@ -6860,29 +6861,6 @@ static int netSendPacket(mbuf_t packet, uint64_t ticket, bool deferKick)
   }
   __atomic_add_fetch(queued ? &gNetSendOk : &gNetSendFull, 1u, __ATOMIC_RELAXED);
   return queued ? 0 : ENOBUFS;
-}
-
-extern "C" int piano_wifi_net_send_packet(void *packet, uint64_t ticket, int deferKick)
-{
-  return netSendPacket(static_cast<mbuf_t>(packet), ticket, ticket && deferKick);
-}
-
-extern "C" uint32_t piano_wifi_net_tx_room(void)
-{
-  IOLock *net = __atomic_load_n(&gNetLock, __ATOMIC_ACQUIRE);
-  if (!net) return 0;
-  IOLockLock(net);
-  // The gate piano_wifi_net_send_packet answers ENETDOWN through, plus the client: outside them no frame goes out, so the room is 0
-  // (en0's pull model must never dequeue a frame that would be refused). gNetAttached's writers hold this lock too.
-  const bool open = gNetAttached && netDataOpen();
-  uint32_t room = 0;
-  if (open) {
-    IOLockLock(gTxLock);
-    room = netQueueRoom(gTransport->txQueue);
-    IOLockUnlock(gTxLock);
-  }
-  IOLockUnlock(net);
-  return room;
 }
 
 extern "C" uint64_t piano_wifi_net_tx_reserve_batch(uint32_t *count)
