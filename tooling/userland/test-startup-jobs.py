@@ -656,6 +656,16 @@ static const struct Task tasks[] = {{
         rig = fixtures.Rig(self.tmp / 'transition', '/bin/sh')
         old_units = self.old_units()
         old = rig.files(old_units)
+        # As launchd does, print each job's definition path.
+        launchctl = rig.tmp / 'bin/launchctl'
+        ctl = launchctl.read_text().replace('  print) grep -qxF "$2" "$L/loaded" || exit 113 ;;', '''
+  print) grep -qxF "$2" "$L/loaded" || exit 113
+    if [ -f "$L/paths/$2" ]; then printf '\\tpath = %s\\n' "$(cat "$L/paths/$2")"; fi ;;''')
+        ctl = ctl.replace('    echo "$2/$label" >> "$L/loaded" ;;', '''
+    mkdir -p "$L/paths/$2"
+    printf '%s\\n' "${3#"$PIANO_USERLAND_ROOT"}" > "$L/paths/$2/$label"
+    echo "$2/$label" >> "$L/loaded" ;;''')
+        launchctl.write_text(ctl)
         loaded_domain = rig.tmp / 'launchd/loaded'
         loaded_domain.write_text('gui/0\n')
         rc, log = rig.run()
@@ -669,6 +679,8 @@ static const struct Task tasks[] = {{
             print(f'gui/{rig.uid}/{old_loose}', file=stream)
             print('system/com.unixnu.piano-camera-grab', file=stream)
         old_camera = '/Library/LaunchDaemons/com.unixnu.piano-camera-grab.plist'
+        for job, path in ((f'gui/{rig.uid}/{old_loose}', loose), ('system/com.unixnu.piano-camera-grab', old_camera)):
+            fixtures.write(rig.tmp / 'launchd/paths' / job, path + '\n')
         fixtures.write(rig.root(old_camera), base_file('tooling/native/piano-camera-grab/' + Path(old_camera).name))
 
         rig.files(self.new_units())

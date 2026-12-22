@@ -204,6 +204,25 @@ if mkdir "$LAUNCHD/publisher-killed" 2>/dev/null; then kill -KILL "$$"; fi'''))
         self.assertNotIn(f'gui/501/{retired}', self.rig.loaded())
         self.assertFalse(self.rig.root(loaded[f'gui/501/{retired}']).exists())
 
+    def test_app_registered_agent_stops_for_its_bundle_path_only(self):
+        retired, retained = 'com.unixnu.piano-aerial-idle-still', 'com.unixnu.piano-camera-default'
+        self.rig.files([self.monitor('1', (retired, retained))])
+        self.install()
+        jobs = [f'gui/501/{label}' for label in (retired, retained)]
+        for job in jobs:
+            fixtures.write(self.launchd / 'paths' / job, '(submitted by smd.123)\n')
+        with (self.launchd / 'loaded').open('a') as stream:
+            stream.writelines(job + '\n' for job in jobs)
+        (self.launchd / 'status.501').write_text(f'{retired}.plist status=1\n{retained}.plist status=1\n')
+        self.successor([self.monitor('2')], [
+            ('aqua', retired, f'{AGENTS}/{retired}.plist'),
+            ('aqua', retained, f'/Library/LaunchAgents/{retained}.plist'),
+        ])
+        self.install()
+
+        self.assertNotIn(jobs[0], self.rig.loaded())
+        self.assertIn(jobs[1], self.rig.loaded())
+
     def test_apply_recovers_after_installer_is_killed_at_legacy_bootout(self):
         _, apply = self.handoff_fixture()
         old_sums = (self.rig.root(STAGING) / 'SHA256SUMS').read_bytes()
