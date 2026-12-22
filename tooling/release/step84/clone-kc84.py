@@ -102,6 +102,7 @@ def transformed(text, work_name=NEW_WORK, template_name=str(Path.home() / 'scrat
            'package/PianoWifi/*|tooling/k27/build-native-piano-wifi-ethernet.sh|tooling/k27/build-native-piano-bluetooth.sh|'
            'tooling/k27/args-governed-defaults.txt|tooling/k27/check-args-defaults.py|'
            'package/PianoTouch/*|package/common/PianoIrq.h|package/PianoInput/*|package/PianoDp/*|'
+           'tooling/k27/run-a830-host-tests.py|tooling/k273/m2-sleep-args.py|tooling/k27/build-pm-test-images.sh|'
            + (''.join(path + '|' for path in KERNEL_PATHS) if os.environ.get('KC84_KERNEL') else '') + '\\')
     if old in text:
         text = text.replace(old, new)
