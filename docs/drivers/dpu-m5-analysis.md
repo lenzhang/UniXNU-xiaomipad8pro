@@ -281,7 +281,7 @@ and `pll0` 1725 MHz. Both INTF counters advanced (`65789 -> 70649`) across the c
 This first hardware validation of `grade_m5_dsi.py` established that live SM8750 `lp-timer=ffffffff` is valid.
 Commit `353b397e6` added the register-specific exception. The active-video and vertical front porch (VFP)
 samples (`line 2231/2310`) showed normal scan-phase changes in the live host words.
-[Snapshot grader](../../tooling/native/m5-dsi-diff/grade_m5_dsi.py)
+The archived snapshots were evaluated with `grade_m5_dsi.py`.
 
 | Live word | Active video | VFP |
 | --- | --- | --- |

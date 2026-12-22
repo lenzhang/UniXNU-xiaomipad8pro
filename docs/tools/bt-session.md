@@ -18,7 +18,6 @@ running tablet from the Mac over the existing root SSH harness. Capture files be
 export BT_SESSION_SSH="$HOME/piano-harness/bin/tsudo"
 export REDACT_WIFI="$HOME/piano-harness/bin/redact-wifi.py"
 CAP=tooling/native/bt-session-capture.sh
-GRADE=tooling/native/bt-preflight-grade.py
 
 btroot() (set -o pipefail; "$BT_SESSION_SSH" --raw "$1" 2>&1 | python3 "$REDACT_WIFI")
 ```
@@ -37,14 +36,9 @@ BT_RESULTS="$PWD/private/bt-results"
 mkdir -p "$BT_RESULTS"
 PREFLIGHT=$(mktemp -d "$BT_RESULTS/preflight.XXXXXXXX")
 "$CAP" preflight "$PREFLIGHT"
-python3 "$GRADE" "$PREFLIGHT/preflight.txt"
 ```
 
-If the LE mask line is missing from the unified log, pass the saved console log from the same boot as the grader's second
-argument. For example, use `python3 "$GRADE" "$PREFLIGHT/preflight.txt" "$BOOT_CONSOLE"` with `BOOT_CONSOLE`
-set to that log. The grader exits 0 for `READY`, 1 for `NOT-READY` (a failed check or settle timeout) and 2 for
-`VOID` (incomplete capture or unreadable input). Confirm the boot UUID identifies the intended installed boot and
-perform the UI check below.
+Use the readiness table below on the saved preflight and verify the boot UUID before pairing.
 
 | Check | Required result |
 |---|---|
@@ -75,7 +69,7 @@ TABLET
 )")
 ```
 
-If you enabled tracing, rerun preflight and the grader, then check for a growing trace. Preserve `preflight.txt` and
+If you enabled tracing, repeat the preflight and verify that the trace grows. Preserve `preflight.txt` and
 defer the owner session if a readiness gate fails. If only the trace is missing, proceed with the UI and counter observations.
 The log and registry can still locate several failure boundaries.
 

@@ -46,7 +46,7 @@ The linked `PianoBluetooth` vtable matched the 272 `IOService` slots with eight 
 
 Before the owner arrives, use the Mac capture harness over USB debug networking. Run from the checkout root. The full
 checklist covers the harness environment, optional trace preparation and restoration, and the saved same-boot console
-fallback for grading the mask. Keep the capture under the ignored `private/` directory. [Owner session checklist](../tools/bt-session.md)
+fallback for checking the mask. Keep the capture under the ignored `private/` directory. [Owner session checklist](../tools/bt-session.md)
 
 ```bash
 CAP=tooling/native/bt-session-capture.sh
@@ -54,16 +54,15 @@ BT_RESULTS="$PWD/private/bt-results"
 mkdir -p "$BT_RESULTS"
 PREFLIGHT=$(mktemp -d "$BT_RESULTS/preflight.XXXXXXXX")
 "$CAP" preflight "$PREFLIGHT"
-python3 tooling/native/bt-preflight-grade.py "$PREFLIGHT/preflight.txt"
 ```
 
-Require `BT_PREFLIGHT READY` on the intended boot UUID and build `26C5035r`. Check `piano-bt=5` in `kern.piano_bootargs`,
+Use the checklist’s readiness table on the intended boot UUID. Check `piano-bt=5` in `kern.piano_bootargs`,
 `machdep.piano_bt_boot=0`, a nonempty firmware build, `piano-bt-host-ready=Yes`, `/dev/cu.BLTH`, the `bluetooth` ADT
 service settings (encoding 1, baud 3200000), and `IOBluetoothHCIController`. Verify the four runtime hashes and read-only
 mounts, running `bluetoothd` PID, controller `power=1` and Bluetooth On in System Profiler. Require
 `machdep.piano_bt_lemask=1`, a positive patch counter and kernel mask bits 6/11 set (normally `0x101f → 0x185f`), with
 `machdep.piano_bt_lerdy=0`. Check for a growing HCI trace. If it is missing, label trace-dependent findings unknown and
-use UI and registry evidence. A failed readiness grade defers pairing.
+use UI and registry evidence. A failed readiness check defers pairing.
 
 ```bash
 RUN=$("$CAP" start "$BT_RESULTS")

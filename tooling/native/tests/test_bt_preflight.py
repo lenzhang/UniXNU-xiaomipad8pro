@@ -14,7 +14,6 @@ from pathlib import Path
 
 NATIVE = Path(__file__).resolve().parents[1]
 CAPTURE = NATIVE / "bt-session-capture.sh"
-GRADER = NATIVE / "bt-preflight-grade.py"
 MAC = bytes.fromhex("02 12 34 56 78 9a")
 MASK_LINE = "bt-lemask1: LE event mask 000000000000101f -> 000000000000185f"
 STAGED = "/private/var/piano/bluetooth-path1"
@@ -164,13 +163,6 @@ class PreflightTests(unittest.TestCase):
     def calls(self):
         return (self.directory / "calls").read_text().splitlines()
 
-    def grade(self, code, *extra):
-        grade = subprocess.run([sys.executable, str(GRADER), str(self.artifact), *extra],
-                               capture_output=True, text=True, timeout=5)
-        self.assertEqual(grade.returncode, code, grade.stdout + grade.stderr)
-        self.assertIn(f"BT_PREFLIGHT {('READY', 'NOT-READY', 'VOID')[code]}", grade.stdout)
-        return grade.stdout
-
     def test_bash_syntax(self):
         subprocess.run(["bash", "-n", str(CAPTURE)], check=True)
 
@@ -186,7 +178,6 @@ class PreflightTests(unittest.TestCase):
         self.assertIn("Network: <ssid>", data)
         for raw in (MAC.hex(), MAC.hex(":"), "synthetic-network"):
             self.assertNotIn(raw, data)
-        self.grade(0)
 
     def test_waits_through_daemon_restart(self):
         result = self.capture("transition", "--wait-seconds", "08")
@@ -196,38 +187,48 @@ class PreflightTests(unittest.TestCase):
         self.assertRegex(data, r"^BT_PREFLIGHT_SETTLE status=ready elapsed_seconds=[1-8] wait_seconds=8\n")
         self.assertNotIn("spawn scheduled", data)
         self.assertIn('"piano-bt-h4-le-masks-patched" = 2', data)
-        self.grade(0)
 
     def test_wait_timeout_still_captures(self):
         result = self.capture("stuck", "--wait-seconds", "1")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls(), ["poll", "snapshot"])
-        grade = self.grade(1)
-        for gate in ("settle", "mask-counter", "bluetoothd"):
-            self.assertIn(f"FAIL BT-{gate} ", grade)
+        data = self.artifact.read_text()
+        self.assertRegex(data, r"^BT_PREFLIGHT_SETTLE status=timeout elapsed_seconds=\d+ wait_seconds=1\n")
+        self.assertIn('"piano-bt-h4-le-masks-patched" = 0', data)
+        self.assertIn("\tstate = spawn scheduled", data)
 
     def test_nested_launchd_pid_does_not_count(self):
         result = self.capture("nested", "--wait-seconds", "1")
         self.assertEqual(result.returncode, 0, result.stderr)
-        grade = self.grade(1)
-        self.assertIn("FAIL BT-settle ", grade)
-        self.assertIn("FAIL BT-bluetoothd ", grade)
+        data = self.artifact.read_text()
+        self.assertRegex(data, r"^BT_PREFLIGHT_SETTLE status=timeout elapsed_seconds=\d+ wait_seconds=1\n")
+        self.assertNotIn("pid = 999", data)
 
     def test_hung_poll_is_bounded(self):
         result = self.capture("hung-poll", "--wait-seconds", "1")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls(), ["poll", "snapshot"])
-        grade = self.grade(1)
-        self.assertIn("FAIL BT-settle ", grade)
-        self.assertIn("PASS BT-bluetoothd ", grade)
+        data = self.artifact.read_text()
+        self.assertRegex(data, r"^BT_PREFLIGHT_SETTLE status=timeout elapsed_seconds=\d+ wait_seconds=1\n")
+        self.assertIn("\tpid = 123", data)
 
-    def test_incomplete_and_failed_captures_are_void(self):
-        for mode, exit_code in (("incomplete", 0), ("ssh-error", 1), ("redactor-error", 1)):
-            with self.subTest(mode=mode):
-                result = self.capture(mode, "--wait-seconds", "0")
-                self.assertEqual(result.returncode, exit_code, result.stderr)
-                self.grade(2)
-                self.assertNotIn(MAC.hex(":"), self.artifact.read_text())
+    def test_incomplete_capture_lacks_a_completion_marker(self):
+        result = self.capture("incomplete", "--wait-seconds", "0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = self.artifact.read_text()
+        self.assertNotIn("BT_PREFLIGHT_DONE", data)
+        self.assertNotIn(MAC.hex(":"), data)
+
+    def test_failed_captures_preserve_only_redacted_evidence(self):
+        result = self.capture("ssh-error", "--wait-seconds", "0")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        data = self.artifact.read_text()
+        self.assertIn("BT_PREFLIGHT_CAPTURE_ERROR remote_exit=7", data)
+        self.assertNotIn(MAC.hex(":"), data)
+
+        result = self.capture("redactor-error", "--wait-seconds", "0")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.artifact.read_text(), "BT_PREFLIGHT_CAPTURE_ERROR redactor_exit=7\n")
 
     def test_zero_skips_polling_and_invalid_wait_is_rejected(self):
         result = self.capture("ready", "--wait-seconds", "-1")
@@ -236,44 +237,10 @@ class PreflightTests(unittest.TestCase):
         result = self.capture("no-trace", "--wait-seconds", "0")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls(), ["snapshot"])
-        grade = self.grade(0)
-        self.assertIn("INFO BT-settle status=skipped", grade)
-        self.assertIn("INFO BT-trace HCI trace preference armed=0, pklg files=0", grade)
-
-    def test_console_fallback_and_legacy_capture(self):
-        result = self.capture("ready", "--wait-seconds", "0")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        legacy = self.artifact.read_text().split("\n", 1)[1]
-        missing_bits = MASK_LINE.replace("185f", "181f")
-        self.artifact.write_text(legacy.replace(MASK_LINE, missing_bits))
-        self.assertIn("FAIL BT-mask-line ", self.grade(1))
-        console = self.directory / "boot-console"
-        console.write_text(f"{missing_bits}\n{MASK_LINE}\n")
-        self.assertIn("PASS BT-mask-line LE event mask bits 6 and 11 set (boot console)", self.grade(0, str(console)))
-
-    def test_grader_checks_full_snapshot_even_after_ready(self):
-        result = self.capture("ready")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        ready = self.artifact.read_text()
-        for before, after, gate in (
-            ("26C5035r", "unexpected", "build"),
-            ("piano-bt=5\n", "piano-bt=5\npiano-bt=4\n", "arg-bt"),
-            ("piano-bt=5\n", "piano-bt=4\tpiano-bt=5\n", "arg-bt"),
-            ("piano-bt=5\n", "piano-bt=5\npiano-bt-ibs=1\n", "arg-ibs"),
-            ('"piano-bt-host-ready" = Yes', '"piano-bt-host-ready" = No', "host-ready"),
-            ("bin/BlueTool: OK\n", "", "runtime"),
-            ("(bindfs, local, read-only, union)", "(bindfs, local, union)", "mount"),
-            ("\tpid = 123", "\t\tpid = 123", "bluetoothd"),
-            ("power=1", "power=10", "power"),
-            ("State: On", "State: Off", "profiler"),
-        ):
-            with self.subTest(gate=gate):
-                self.artifact.write_text(ready.replace(before, after, 1))
-                self.assertIn(f"FAIL BT-{gate} ", self.grade(1))
-        self.artifact.write_text(ready.replace("piano-bt=5\n", "piano-bt=5\tpiano-bt=5\n", 1))
-        self.grade(0)
-        self.artifact.write_text(ready.replace("@@ trace\n", ""))
-        self.grade(2)
+        data = self.artifact.read_text()
+        self.assertRegex(data, r"^BT_PREFLIGHT_SETTLE status=skipped elapsed_seconds=\d+ wait_seconds=0\n")
+        self.assertIn("@@ trace\n", data)
+        self.assertTrue(data.endswith("@@ end\nBT_PREFLIGHT_DONE\n"))
 
 
 if __name__ == "__main__":
