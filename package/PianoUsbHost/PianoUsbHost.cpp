@@ -1097,7 +1097,9 @@ NubIrq gNubIrq;
 pianousb::UsbCompletionLine gStandaloneLine;   // the boot-time Level 6 session has no gadget lender
 constexpr uint32_t kHostCompletionWatchdogMs = 20;
 
+pianoirq::Waiter gPortWake;
 void kickPortWorker();
+void portWait(uint32_t seen, uint64_t deadline);
 void nubPrimary();
 IOService *gDwc3;
 void dwc3Find();
@@ -1111,21 +1113,15 @@ bool nubClocked(const NubIrq &q)
   return page && usbGlueClocked([page](uint32_t offset) { return rd32(page + (offset & 0xfff)); });
 }
 
-bool watchAppleOvercurrent(const Xhci &x)
-{
-  // The caps check limits MaxPorts to 16, so all PORTSC words fit in this mapped page.
-  if (!pageVa(kXhci)) return false;
-  __atomic_store_n(&gNubIrq.faultPortCount, x.maxPorts, __ATOMIC_RELEASE);
-  return true;
-}
-
 void configureNubCompletion(const Xhci &x, bool shared)
 {
   NubIrq &q = gNubIrq;
   const uintptr_t page = pageVa(kXhci);
   q.status = page ? page + x.capLength + kOpUsbSts : 0;
+  // The existing caps check keeps all PORTSC words in this page.
   q.ports = page ? page + x.capLength + kOpPortBase : 0;
   q.portCount = x.maxPorts;
+  __atomic_store_n(&q.faultPortCount, shared && gStrict ? x.maxPorts : 0u, __ATOMIC_RELEASE);
   __atomic_store_n(&q.overcurrent, 0u, __ATOMIC_RELAXED);
   __atomic_add_fetch(&q.session, 1u, __ATOMIC_RELEASE);
   memset(q.lastPort, 0, sizeof q.lastPort);
@@ -1167,8 +1163,7 @@ void nubSamplePorts(NubIrq &q, bool portEvent)
     if (v == ~0u) continue;
     if (i < faultCount) overcurrent |= portOvercurrentBits(v);
     if (portEvent) {
-      const uint32_t last = q.lastPort[i];
-      changed |= ((last ^ v) & ~kPortChangeBits) || (v & ~last & kPortChangeBits);
+      changed |= portStatusChanged(q.lastPort[i], v);
       q.lastPort[i] = v;
     }
   }
@@ -1206,7 +1201,7 @@ bool nubPending()
   bool pending = false;
   if (q.gate.enter() && q.status && nubClocked(q)) {
     const uint32_t status = rd32(q.status);
-    pending = status != ~0u && (status & (kUsbStsEint | kUsbStsPcd));
+    pending = status != ~0u && (status & kUsbStsEint);
   }
   q.gate.leave();
   return pending;
@@ -1232,17 +1227,18 @@ void nubPrimary()
 {
   NubIrq &q = gNubIrq;
   pianoirq::bump(q.entries);
-  if (q.storm.stray(mach_absolute_time())) {
-    if (auto *line = nubLine()) line->trip(nubPrimary);
-    q.pollWake.kick();
-    return;
-  }
   if (!q.gate.enabled()) {
     pianoirq::bump(q.strays);
     nubSyncLine();
     return;
   }
   nubDeliver(false);
+  if (!q.gate.enabled()) {
+    q.storm.count = 0;   // the filter deasserted the route for its work loop
+  } else if (q.storm.stray(mach_absolute_time())) {
+    if (auto *line = nubLine()) line->trip(nubPrimary);
+    q.pollWake.kick();
+  }
 }
 
 void nubFallback(uint32_t session, const char *reason)
@@ -1744,9 +1740,12 @@ int appleUpBounded(uint64_t deadline, bool (*keep)(void *) = nullptr, void *cont
   const uint64_t local = nowMs() + 25000;
   const uint64_t end = deadline < local ? deadline : local;
   AppleStartWait wait{end};
-  while (!__atomic_load_n(&gAppleStarted, __ATOMIC_ACQUIRE) && nowMs() < wait.until) {
-    if (!wait.pending(nowMs(), !hostSleeping() && (!keep || keep(context)))) break;
-    IOSleep(10);
+  for (;;) {
+    const uint32_t seen = gPortWake.now();
+    const uint64_t now = nowMs();
+    if (__atomic_load_n(&gAppleStarted, __ATOMIC_ACQUIRE) || now >= wait.until ||
+        !wait.pending(now, !hostSleeping() && (!keep || keep(context)))) break;
+    portWait(seen, wait.until - now < 10 ? wait.until : now + 10);
   }
   const uint32_t result = __atomic_load_n(&gAppleStarted, __ATOMIC_ACQUIRE);
   return result == 1 ? 1 : result == 2 ? 0 : -1;
@@ -2064,7 +2063,6 @@ struct RelayRx {
   PanWitness pan;
 };
 RelayRx gRx;
-pianoirq::Waiter gPortWake;
 void kickPortWorker() { gPortWake.kick(); }
 
 void rxPush(uint8_t kind, const uint8_t *data, uint32_t length, const PanWitness *pan = nullptr)
@@ -2186,12 +2184,10 @@ void portWait(uint32_t seen, uint64_t deadline)
 {
   if (deadline) {
     const uint64_t now = nowMs();
-    gPortWake.wait(seen, deadline > now ? uint32_t(deadline - now < 600000 ? deadline - now : 600000) : 1);
+    gPortWake.wait(seen, deadline > now ? uint32_t(deadline - now < 600000 ? deadline - now : 600000) : 1, false);
     return;
   }
-  assert_wait((event_t)(uintptr_t)&gPortWake.gen, THREAD_UNINT);
-  if (gPortWake.now() != seen) clear_wait(current_thread(), THREAD_AWAKENED);
-  else thread_block(THREAD_CONTINUE_NULL);
+  gPortWake.wait(seen);
 }
 
 // ---- PianoDwc3 (UsbHandoff.h)
@@ -2205,13 +2201,13 @@ void dwc3Find()
     }
   }
 }
-uint32_t dwc3Ask(uint32_t ask, uint32_t waitMs)
+uint32_t dwc3Ask(uint32_t ask, uint32_t waitMs, pianousb::CompletionHandler wake = nullptr)
 {
   dwc3Find();
   if (!gDwc3) return pianousb::kHoOff;
   uint32_t state = pianousb::kHoOff;
   const IOReturn r = gDwc3->callPlatformFunction(pianousb::kHandoffFunction, false, reinterpret_cast<void *>(uintptr_t(ask)), &state,
-                                                 reinterpret_cast<void *>(uintptr_t(waitMs)), nullptr);
+                                                 reinterpret_cast<void *>(uintptr_t(waitMs)), wake ? &wake : nullptr);
   return r == kIOReturnSuccess ? state : uint32_t(pianousb::kHoOff);
 }
 
@@ -2447,7 +2443,7 @@ struct LiveHost {
   Probe pr;
   Xhci x;
   AppleWatch apple;
-  uint64_t nextPoll = 0, start = 0;
+  uint64_t nextWatch = 0, nextSafety = 0, start = 0;
   uint32_t last[16] = {};
   unsigned changes = 0, sessions = 0;
   Eusb2Repeater repeater;
@@ -2568,7 +2564,7 @@ bool liveUp(LiveHost &h, HostStartWitness &witness)
       }
     }
     gNubIrq.clockPage = pageVa(pianohw::kGcc + pianohw::kGccUsb30Gdsc);
-    if (!gNubIrq.clockPage || (gStrict && !watchAppleOvercurrent(h.x))) {
+    if (!gNubIrq.clockPage || (gStrict && !pageVa(kXhci))) {
       loanFailure("xhci-overcurrent-watch");
       gReturnSafe = liveHostEnd(h);
       return false;
@@ -2642,13 +2638,14 @@ bool liveUp(LiveHost &h, HostStartWitness &witness)
   gLoan.started();
   note("usb-a2b loan HOST deadline-ms %llu root-port-up", (unsigned long long)gLoan.deadline);
   h.start = nowMs();
-  h.nextPoll = h.start + gArgs.period;
+  h.nextWatch = h.start + gArgs.period;
+  h.nextSafety = h.start + 100;
   h.changes = 0;
   return true;
 }
 
-// One pass of the host session's watch (every piano-usbhost-period ms while it lasts): our probe's ports (a line per change, a new
-// USB 2 connection reset with piano-usbhost-reset=1), or one sample of Apple's xHCI.
+// An Apple port-change wake or a diagnostic/watchdog sample. The probe
+// owns its own event ring and still runs its periodic watch.
 void livePoll(LiveHost &h)
 {
   if (gArgs.handoff == 6) {
@@ -2866,7 +2863,7 @@ ReturnStep liveReturnStep(ReturnCheckpoint checkpoint, ControllerReturn &job, Re
   case ReturnCheckpoint::reclaim: {
     if (hostSleeping()) return pending;
     const auto ask = job.faultReclaim ? pianousb::kAskReclaimFault : pianousb::kAskReclaim;
-    const uint32_t state = diag.dwc3State = dwc3Ask(ask, 0);
+    const uint32_t state = diag.dwc3State = dwc3Ask(ask, 0, kickPortWorker);
     return state == pianousb::kHoDevice || state == pianousb::kHoReclaiming ? passed : held;
   }
   case ReturnCheckpoint::waitReclaim: {
@@ -3089,6 +3086,7 @@ void portManager(IOService *self)
     stage(-40, attached == -1 ? "the USB-C relay has another client" : "the USB-C relay refused the client");
     return;
   }
+  const bool connectorWake = shared && piano_usbc_watch_host(kickPortWorker);
   static const PianoPortClient portClient = {portEvent};
   const int portSlot = piano_port_events(&portClient, nullptr);
   note("port: attached to PianoPower's USB-C relay (%s) and its port events (%s, %u seen before); the role switch %s",
@@ -3142,11 +3140,13 @@ void portManager(IOService *self)
   SourceLease source;
   bool slept = false;
   uint64_t panAfter = 0, wakeAt = 0;
+  uint32_t portChangesSeen = 0;
   if (shared && gArgs.uor) note("ucsi: SET_UOR disabled: PianoPower owns the mailbox");
   stage(41, "port manager: running (event-driven)");
   bool first = true;   // the properties from the start ("waiting for PianoPower's DSP channel")
   for (;;) {
     const uint32_t seen = gPortWake.now();
+    const uint32_t portChanges = __atomic_load_n(&gNubIrq.portChanges, __ATOMIC_ACQUIRE);
     const uint64_t now = nowMs();
     const bool sleeping = hostSleeping();
     const LoanPhase oldPhase = gLoan.phase;
@@ -3573,26 +3573,35 @@ void portManager(IOService *self)
       portWait(seen, returnDiag.deadline(job));
       continue;
     }
-    if (gLoan.phase == LoanPhase::host && gLive.active && nowMs() >= gLive.nextPoll) {
-      livePoll(gLive);
-      gLive.nextPoll = nowMs() + gArgs.period;
+    const bool watchingHost = gLoan.phase == LoanPhase::host && gLive.active;
+    if (watchingHost) {
+      const uint64_t checkedAt = nowMs();
+      const uint32_t interval = realAppleLoan && !nubPolled() ? 30000 : gArgs.period;
+      if (portChanges != portChangesSeen || checkedAt >= gLive.nextWatch) {
+        livePoll(gLive);
+        gLive.nextWatch = nowMs() + interval;
+      }
+      // Keep the SMMU/clock/power safety bound even when firmware or xHCI
+      // reports no change. An early event does not move this watchdog.
+      if (checkedAt >= gLive.nextSafety) gLive.nextSafety = checkedAt + 100;
     }
+    portChangesSeen = portChanges;
     // Sleep until woken or the next deadline (none: no timer at all).
-    uint64_t deadline = shared ? nowMs() + 1000 : ucsiOn ? c.deadline() : 0;
+    uint64_t deadline = shared ? (connectorWake ? 0 : nowMs() + 1000) : ucsiOn ? c.deadline() : 0;
     const auto earliest = [&deadline](uint64_t t) { if (t && (!deadline || t < deadline)) deadline = t; };
     if (gLoan.canBegin() && !testLoan && !holdingStatus) earliest(rs.deadline());
+    if (shared && ready && previous.expires_ms < UINT64_MAX) earliest(previous.expires_ms + 1);
+    if (source.ticket && gLoan.canBegin()) earliest(source.until);
     if (ucsiOn) earliest(presence.deadline(nowMs()));   // a detach's confirmation, the empty port's refresh
     if (job.pending()) {
       const uint64_t checkedAt = nowMs();
-      const uint64_t interval = checkedAt < job.began + kReturnConfirmationMs ? 10 :
-                                checkedAt < job.began + kReturnMilestonesMs[2] ? 100 : 1000;
-      earliest(checkedAt + interval);
+      earliest(checkedAt + returnWatchdogMs(job.checkpoint, checkedAt - job.began));
       earliest(returnDiag.deadline(job));
     }
-    if (gLoan.phase == LoanPhase::host && gLive.active) {
-      earliest(gLive.nextPoll);
+    if (watchingHost) {
+      earliest(gLive.nextWatch);
       if (gLoan.deadline > nowMs()) earliest(gLoan.deadline);
-      if (gSw.strict || realAppleLoan) earliest(nowMs() + 100);
+      if (gSw.strict || realAppleLoan) earliest(gLive.nextSafety);
     }
     if (diagnostic && gLoan.phase == LoanPhase::idle) {
       const uint64_t at = __atomic_load_n(&gLoanRequestAt, __ATOMIC_ACQUIRE);

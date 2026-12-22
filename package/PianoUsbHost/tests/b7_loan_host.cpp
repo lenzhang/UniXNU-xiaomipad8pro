@@ -1256,6 +1256,16 @@ static void testHostSession()
 
 int main()
 {
+  assert(portStatusChanged(kPortPp, kPortPp | kPortCcs | kPortCsc));
+  assert(portStatusChanged(kPortPp | kPortCcs, kPortPp | kPortCsc));
+  assert(portStatusChanged(kPortPp, kPortPp | kPortOcc));
+  assert(!portStatusChanged(kPortPp | kPortCsc, kPortPp | kPortCsc));
+  assert(!portStatusChanged(kPortPp | kPortCsc, kPortPp));
+  assert(!portStatusChanged(kPortPp, ~0u));
+  assert(returnWatchdogMs(ReturnCheckpoint::terminate, 10) == 100);
+  assert(returnWatchdogMs(ReturnCheckpoint::retired, 1999) == 10);
+  assert(returnWatchdogMs(ReturnCheckpoint::drain, 2000) == 100);
+  assert(returnWatchdogMs(ReturnCheckpoint::waitReclaim, 60000) == 1000);
   testActiveEndpoints();
   testStorageAndSleep();
   testStrictGate();

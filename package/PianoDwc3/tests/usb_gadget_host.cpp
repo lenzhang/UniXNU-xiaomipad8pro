@@ -11,6 +11,7 @@
 #include "UsbHandoff.h"
 #include "UsbIdle.h"
 #include "UsbcPresence.h"
+#include "../../common/UsbCompletionIrq.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -289,9 +290,26 @@ static void netScenario(FakeHal &h, G &g, unsigned P)
   }
   // From the host: an NTB of three frames; the OUT transfer is a whole NTB (64 KiB) and is queued again.
   CHECK(h.eps[kNetOutPhys].active && trbResidual(h.trb(kNetOutPhys)[2]) == ncm::kNtbMax);
+  CompletionIrqRoute irq;
+  CompletionHandler device = [] {};
+  CHECK(irq.bind(device) && irq.arm(device, true));
+  h.wr(GEVNTSIZ, Layout::kEventBytes);
+  const auto serviceIrq = [&] {
+    const uint32_t size = h.rd(GEVNTSIZ);
+    CHECK(dwc3IrqAction(h.rd(GEVNTCOUNT), size) == IrqAction::mask);
+    const auto handler = irq.select();
+    CHECK(handler == device);
+    if (!handler) return;
+    h.wr(GEVNTSIZ, size | GEVNTSIZ_INTMASK);
+    irq.complete();
+    step(g);
+    CHECK(h.rd(GEVNTCOUNT) == 0);
+    h.wr(GEVNTSIZ, size);
+  };
   const std::vector<std::string> in = {bytes(98, 1), bytes(1514, 2), bytes(42, 3)};
   h.complete(kNetOutPhys, hostNtb(in, 0));
-  step(g);
+  CHECK(h.netRx.empty());
+  serviceIrq();
   CHECK(h.netRx == in && h.netDone == 1 && g.netStats.rxFrames == 3 && g.netStats.rxNtbs == 1 && h.eps[kNetOutPhys].active);
   h.complete(kNetOutPhys, std::string("NCMX") + std::string(60, '\0'));   // not an NTB: counted, nothing delivered
   step(g);
@@ -331,7 +349,7 @@ static void netScenario(FakeHal &h, G &g, unsigned P)
   CHECK(h.eps[kNetInPhys].active);
   bool zlp = true;
   std::string block = h.complete(kNetInPhys, std::string(), &zlp);
-  step(g);
+  serviceIrq();
   std::vector<std::string> frames;
   unsigned sequence = 99;
   CHECK(deviceNtb(block, frames, &sequence) && frames == out && sequence == 0 && !zlp && h.netTx.empty());

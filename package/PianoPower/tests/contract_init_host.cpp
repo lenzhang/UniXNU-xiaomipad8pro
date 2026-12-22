@@ -331,6 +331,22 @@ static void emptyPortObservation() {
     }
 }
 int main() {
+    PianoUsbcObservation last{}, published{};
+    CHECK(!piano_usbc_host_observation_changed(&last, &published));
+    published.ready = published.valid = 1;
+    CHECK(piano_usbc_host_observation_changed(&last, &published));
+    last = published;
+    ++published.seq;  // a committed connector update, even at the same clock tick
+    CHECK(piano_usbc_host_observation_changed(&last, &published));
+    last = published;
+    published.host_flags = PIANO_USBC_HOST_STATUS_HELD;
+    CHECK(piano_usbc_host_observation_changed(&last, &published));
+    last = published;
+    published.source_retired = 1;
+    CHECK(piano_usbc_host_observation_changed(&last, &published));
+    last = published;
+    ++published.source_expires_ms;
+    CHECK(!piano_usbc_host_observation_changed(&last, &published));
     emptyPortObservation();
     sharedObservation();
     sharedNotifyGrace();

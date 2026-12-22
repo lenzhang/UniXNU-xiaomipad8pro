@@ -25,6 +25,7 @@ SYSCTL_DECL(_machdep);
 namespace {
 UsbcRelay gRelay;                 // zero: no client (usbc_relay_attach sets what a client needs)
 PianoUsbcObservation gObservation;
+void (*gHostWake)(void);          // boot-lifetime consumer, under gLock
 PianoUsbcSourceRequest gSource;
 UsbcDpObservation gDpObservation;
 pianousbc::Arbiter gArbiter;      // the connector plan (PianoUsbcArbiter.h), under gLock
@@ -122,6 +123,14 @@ extern "C" void piano_usbc_observation(PianoUsbcObservation *out)
   else memset(out, 0, sizeof *out);
 }
 
+extern "C" int piano_usbc_watch_host(void (*wake)(void))
+{
+  Held h;
+  if (!h.l || !wake) return 0;
+  gHostWake = wake;
+  return 1;
+}
+
 static uint64_t relayNowMs()
 {
   uint64_t ticks, ns;
@@ -133,12 +142,17 @@ static uint64_t relayNowMs()
 extern "C" void piano_usbc_relay_observe(const PianoUsbcObservation *snapshot)
 {
   const uint64_t now = relayNowMs();
-  Held h;
-  if (!h.l || !snapshot) return;
-  gObservation = *snapshot;
-  usbc_source_observe(&gSource, &gObservation);
-  gArbiter.ucsi(*snapshot, now);
-  gArbiter.refresh(piano_usbc_combo_lease.word(), gPolicy.snapshot(now));
+  void (*wake)(void) = nullptr;
+  {
+    Held h;
+    if (!h.l || !snapshot) return;
+    if (piano_usbc_host_observation_changed(&gObservation, snapshot)) wake = gHostWake;
+    gObservation = *snapshot;
+    usbc_source_observe(&gSource, &gObservation);
+    gArbiter.ucsi(*snapshot, now);
+    gArbiter.refresh(piano_usbc_combo_lease.word(), gPolicy.snapshot(now));
+  }
+  if (wake) wake();
 }
 
 extern "C" int piano_usbc_source_request(uint32_t generation, uint32_t ticket, uint64_t expires_ms)
@@ -246,10 +260,15 @@ int switchSysctl(struct sysctl_oid *oidp, void *, int arg2, struct sysctl_req *r
   const int err = sysctl_handle_int(oidp, &v, 0, req);
   if (err || !req->newptr) return err;
   const uint64_t now = relayNowMs();
-  Held h;
-  if (!h.l) return ENOMEM;
-  if (gPolicy.write(sw, v, now)) return EINVAL;
-  gArbiter.refresh(piano_usbc_combo_lease.word(), gPolicy.snapshot(now));
+  void (*wake)(void);
+  {
+    Held h;
+    if (!h.l) return ENOMEM;
+    if (gPolicy.write(sw, v, now)) return EINVAL;
+    gArbiter.refresh(piano_usbc_combo_lease.word(), gPolicy.snapshot(now));
+    wake = gHostWake;
+  }
+  if (wake) wake();
   return 0;
 }
 
@@ -261,11 +280,16 @@ int controlSysctl(struct sysctl_oid *oidp, void *, int arg2, struct sysctl_req *
   if (err || !req->newptr) return err;
   if (v != 1) return EINVAL;
   const uint64_t now = relayNowMs();
-  Held h;
-  if (!h.l) return ENOMEM;
-  if (arg2) gPolicy.reset(now);
-  else gPolicy.renew(now);
-  gArbiter.refresh(piano_usbc_combo_lease.word(), gPolicy.snapshot(now));
+  void (*wake)(void);
+  {
+    Held h;
+    if (!h.l) return ENOMEM;
+    if (arg2) gPolicy.reset(now);
+    else gPolicy.renew(now);
+    gArbiter.refresh(piano_usbc_combo_lease.word(), gPolicy.snapshot(now));
+    wake = gHostWake;
+  }
+  if (wake) wake();
   return 0;
 }
 

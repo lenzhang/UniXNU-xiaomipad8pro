@@ -2579,11 +2579,20 @@ bool controllerAwake()
 // device mode first). Without piano-usb-handoff nothing of this runs and the platform function answers unsupported.
 volatile uint32_t gHandoffState = kHoOff, gHandoffAsk = kAskState;
 uint32_t gHandoffReleases, gHandoffReclaims;
+CompletionHandler gReclaimWake;   // passed by value through param4 before publishing a reclaim request
 
 void handoffSet(uint32_t state)
 {
   __atomic_store_n(&gHandoffState, state, __ATOMIC_RELEASE);
   thread_wakeup((event_t)&gHandoffState);
+}
+
+void handoffReclaimed(uint32_t state)
+{
+  const auto wake = gReclaimWake;
+  gReclaimWake = nullptr;
+  handoffSet(state);
+  if (wake) wake();
 }
 uint32_t handoffTake() { return __atomic_exchange_n(&gHandoffAsk, uint32_t(kAskState), __ATOMIC_ACQ_REL); }
 
@@ -2621,13 +2630,13 @@ void handoffPark()
       if (!glueClocked() || !gCompletionLine.idle()) {
         note("hand-off: reclaim %u: clocks or interrupt drain unconfirmed: no takeover (idle until asked again)", gHandoffReclaims);
         parkPowerState();
-        handoffSet(kHoFailed);
+        handoffReclaimed(kHoFailed);
         continue;
       }
       if (!gDwc.va || dwc3::roleOf(gHal.rd(dwc3::GCTL)) != dwc3::ROLE_DEVICE) {
         note("hand-off: reclaim %u: the core has yet to return to the device role", gHandoffReclaims);
         parkPowerState();
-        handoffSet(kHoFailed);
+        handoffReclaimed(kHoFailed);
         continue;
       }
       note("hand-off: reclaim %u: the core is back from PianoUsbHost: the takeover again", gHandoffReclaims);
@@ -2642,12 +2651,12 @@ void handoffPark()
                     gHal.rd(GEVNTADRHI), gHal.rd(GEVNTADRLO), gHal.rd(GEVNTSIZ), gHal.rd(GEVNTCOUNT));
         }
         startDeviceIrq();
-        handoffSet(kHoDevice);
+        handoffReclaimed(kHoDevice);
         return;
       }
       note("hand-off: the takeover after the reclaim failed: idle until asked again");
       parkPowerState();
-      handoffSet(kHoFailed);
+      handoffReclaimed(kHoFailed);
       continue;
     }
     gWake.wait(seen);   // the reclaim request kicks this generation
@@ -2917,10 +2926,10 @@ void usbThread(void *prepared, wait_result_t)
       if (!gCompletionLine.armed(coreInterrupt)) gCompletionLine.update(coreInterrupt, [] { return true; });
     }
     bool woke = gWake.wait(seen, period, fallbackWait);
-    if (useIrq && !woke && fallbackWait &&
-        silentCompletionIrq(taken, __atomic_load_n(&gIrqTaken, __ATOMIC_ACQUIRE), deviceIrqPending())) {
-      woke = gWake.wait(seen, kCompletionIrqGraceMs, false);
-      const bool pending = deviceIrqPending();
+    if (useIrq && taken == __atomic_load_n(&gIrqTaken, __ATOMIC_ACQUIRE) && deviceIrqPending()) {
+      const bool interrupted = gWake.wait(gWake.now(), kCompletionIrqGraceMs, false);
+      woke |= interrupted;
+      const bool pending = !interrupted && deviceIrqPending();
       if (silentCompletionIrq(taken, __atomic_load_n(&gIrqTaken, __ATOMIC_ACQUIRE), pending)) {
         __atomic_add_fetch(&gIrqMisses, 1, __ATOMIC_RELAXED);
         irqOff("events stayed pending through the watchdog with no interrupt");
@@ -3200,6 +3209,7 @@ public:
 OSDefineMetaClassAndStructors(PianoDwc3, IOService)
 
 // "piano-usb-handoff" (UsbHandoff.h): param1 the ask, param2 uint32_t * for the state after, param3 the wait in ms (at most 5000).
+// A reclaim can pass a boot-lifetime wake function by pointer in param4.
 // Unsupported without piano-usb-handoff=1 (the controller stays PianoDwc3's).
 IOReturn PianoDwc3::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3,
                                          void *param4)
@@ -3250,6 +3260,7 @@ IOReturn PianoDwc3::callPlatformFunction(const OSSymbol *functionName, bool wait
       handoffReplaceAsk(gHandoffAsk, kAskState, kAskRelease)) {
     gWake.kick();
   } else if (handoffClaimReclaim(gHandoffState, current, ask)) {
+    if (param4) gReclaimWake = *static_cast<CompletionHandler *>(param4);
     __atomic_store_n(&gHandoffAsk, ask, __ATOMIC_RELEASE);
     gWake.kick();
   } else if (!(current == kHoReclaiming && handoffIsReclaim(ask))) {

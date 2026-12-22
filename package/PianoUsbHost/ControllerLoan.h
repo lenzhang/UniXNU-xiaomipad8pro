@@ -95,6 +95,24 @@ inline constexpr uint32_t kReturnConfirmationMs = 2000;
 inline constexpr uint32_t kReturnMilestonesMs[] = {kReturnConfirmationMs, 10000, 60000};
 inline constexpr uint32_t kTerminateMilestonesMs[] = {100, 1000, kReturnConfirmationMs};
 
+// Apple start, terminate, source retirement and gadget reclaim have wake
+// publishers. IOKit retirement, the MMIO checks and PHY release can still
+// finish without a publisher, so keep their quick confirmation watchdog.
+constexpr uint32_t returnWatchdogMs(ReturnCheckpoint checkpoint, uint64_t elapsed)
+{
+  if (elapsed >= kReturnMilestonesMs[2]) return 1000;
+  if (elapsed >= kReturnConfirmationMs) return 100;
+  switch (checkpoint) {
+  case ReturnCheckpoint::appleStart:
+  case ReturnCheckpoint::terminate:
+  case ReturnCheckpoint::source:
+  case ReturnCheckpoint::waitReclaim:
+    return 100;
+  default:
+    return 10;
+  }
+}
+
 struct ReturnMilestones {
   unsigned next = 0;
 

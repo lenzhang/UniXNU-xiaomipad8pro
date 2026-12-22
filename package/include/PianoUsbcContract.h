@@ -100,6 +100,17 @@ static inline int piano_usbc_observation_fresh(const PianoUsbcObservation *s, ui
 }
 void piano_usbc_observation(PianoUsbcObservation *out);
 
+/* The boot-lifetime host worker's wake callback. It runs with the relay lock
+ * dropped after a relevant publication. The worker rereads the snapshot. */
+int piano_usbc_watch_host(void (*wake)(void));
+static inline int piano_usbc_host_observation_changed(const PianoUsbcObservation *a, const PianoUsbcObservation *b)
+{
+    return a->version != b->version || a->owned != b->owned || a->ready != b->ready ||
+           a->valid != b->valid || a->generation != b->generation || a->seq != b->seq ||
+           a->host_flags != b->host_flags || a->source_ticket != b->source_ticket ||
+           a->source_retired != b->source_retired;
+}
+
 /* The strict USB2 host worker is the sole requester. A nonzero ticket is
  * unique for the boot. Renew the same ticket or revoke it with expires_ms=0.
  * The power worker alone can commit a permit or verify retirement. */
