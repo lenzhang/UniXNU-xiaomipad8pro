@@ -1074,7 +1074,7 @@ struct Board {
       const uint64_t l3pa = l2 & iova::kOutMask;
       if (l3pa < tablePa || l3pa + 4096 > tablePa + tableMem.size() * 8) return 0;
       const uint64_t leaf = tableMem[(l3pa - tablePa) / 8 + ((bus >> 12) & 511)];
-      return (leaf & 3) == 3 ? (leaf & iova::kOutMask) | (bus & 0xfff) : 0;
+      return (leaf & 3) == 3 && (leaf >> 11 & 1) ? (leaf & iova::kOutMask) | (bus & 0xfff) : 0;   // Wi-Fi's window shares these addresses: a global leaf is no route
     }
     return 0;   // unmatched: USFCFG faults it
   }
@@ -2462,7 +2462,7 @@ static void testL3Rear()
   unsigned linked = 0;
   for (unsigned i = 0; i < 512; ++i) linked += (r.b.tableMem[512 + i] & 3) == 3;
   CHECK(linked == 8 && (r.b.tableMem[0] & 3) == 3);
-  CHECK(r.b.tableMem[1024] == iova::pageDesc(r.b.memPa));
+  CHECK(r.b.tableMem[1024] == (r.b.memPa | 0x60000000000c43ull));   // never executable, not-global, accessed, read-write
   // The CSIPHY's version needs no store besides SHOW_REV_ID; the PLL0 configuration stays (standby, RESET_N).
   CHECK((r.b.v(kCamCc + kCcPll0) & kPllResetN) && !(r.b.v(kCamCc + kCcPll0) & kPllOutctrl) && r.b.v(kCamCc + kCcPll0 + kPllOpmode) == 0);
 }
