@@ -27,6 +27,9 @@ from ptrauth_disc import discriminator, siphash24
 
 STOCK = 0xfffffe0007004000
 AMFI = 'com.apple.driver.AppleMobileFileIntegrity'
+# Where kc_layout plans the fixture's __KLDDATA: below __BOOTDATA (0x234000, one page + GROWTH), __DATA (one page +
+# GROWTH_BY_SEGMENT['__DATA'] = 0x20000) and its one page.
+PLANNED_DATA = 0x20c000
 KERNEL = 'com.apple.kernel'
 IMPORT, SHIFT, REPLACEMENT = '_fixture_import', '_PAGE_SHIFT_CONST', '_k27_amfi_page_shift'
 # kc-build.py links the collection at the base of the kernel it is given (its __TEXT less a page): a kernel linked at the
@@ -121,12 +124,12 @@ def collection(two_pages=False, overlap=False):
     return data
 
 
-def replacement_kernel(text=(0xe0000, PAGE), base=BASE):
+def replacement_kernel(text=(0xe0000, PAGE), base=BASE, data_start=0x21c000):
     data = bytearray(0x40000)
     layout = [
         ('__TEXT', 0x4000, PAGE), ('__DATA_CONST', 0x40000, PAGE), ('__LASTDATA_CONST', 0x54000, PAGE),
         ('__TEXT_EXEC', *text), ('__KLD', 0xf4000, PAGE), ('__LAST', 0xf8000, PAGE),
-        ('__KLDDATA', 0x21c000, PAGE), ('__DATA', 0x220000, PAGE), ('__BOOTDATA', 0x234000, PAGE),
+        ('__KLDDATA', data_start, PAGE), ('__DATA', data_start + PAGE, PAGE), ('__BOOTDATA', 0x234000, PAGE),
         ('__PRELINK_DATA', 0x248000, 0), ('__LINKINFO', 0x280000, PAGE), ('__LINKEDIT', 0x284000, PAGE),
     ]
     commands = []
@@ -199,10 +202,10 @@ class OwnedKCTests(unittest.TestCase):
         self.assertEqual(layout['base_kc_sha256'], hashlib.sha256(self.base.read_bytes()).hexdigest())
         self.assertEqual(layout['layout_reference_kernel_sha256'], hashlib.sha256(self.kernel.read_bytes()).hexdigest())
         self.assertEqual(layout['DATA_CONST_START'], 0x40000)
-        self.assertEqual(layout['DATA_START'], 0x21c000)
+        self.assertEqual(layout['DATA_START'], PLANNED_DATA)
         flags = subprocess.check_output(['bash', shell], text=True)
         self.assertIn(f'-Wl,-segaddr,__TEXT,{BASE + PAGE:#x}', flags)
-        self.assertIn(f'-Wl,-segaddr,__KLDDATA,{BASE + 0x21c000:#x}', flags)
+        self.assertIn(f'-Wl,-segaddr,__KLDDATA,{BASE + PLANNED_DATA:#x}', flags)
 
     def test_kernel_text_takes_the_pages_the_kept_kexts_leave_below_kld(self):
         self.base.write_bytes(collection())  # AMFI's text ends at 0xb0000; __KLD is at 0xf4000
@@ -213,7 +216,7 @@ class OwnedKCTests(unittest.TestCase):
         # One page of reference text plus the margin plans 0xe0000; the pages below it were left unused.
         self.assertIn(f'-Wl,-segaddr,__TEXT_EXEC,{BASE + 0xb0000:#x}', flags)
         self.assertIn(f'-Wl,-segaddr,__KLD,{BASE + 0xf4000:#x}', flags)
-        self.assertEqual(json.loads(shell.with_suffix('.json').read_text())['DATA_START'], 0x21c000)
+        self.assertEqual(json.loads(shell.with_suffix('.json').read_text())['DATA_START'], PLANNED_DATA)
         # 0x18000 of text outgrows reference + margin (0x14000): it overlaps __KLD from 0xe0000 and
         # fits from 0xb0000. Nothing else about the linked kernel changes.
         for start, fits in ((0xe0000, False), (0xb0000, True)):
@@ -333,6 +336,7 @@ class OwnedKCTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         output = self.root / 'owned.bin'
         layout = str(shell.with_suffix('.json'))
+        self.kernel.write_bytes(replacement_kernel(data_start=PLANNED_DATA))  # linked where the plan puts it
         result = self.run_tool('kc-build.py', self.base, self.kernel, output, '--keep', AMFI, KC_SEGADDRS_JSON=layout)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.base.write_bytes(collection(two_pages=True))

@@ -25,6 +25,9 @@ LEGACY_LINK_BASE = 0xfffffff007004000
 # The collection base of the current run: LINK_BASE until use_kernel_base() reads a kernel's.
 BASE = LINK_BASE
 GROWTH = 0x10000
+# The kernel's __DATA gets twice that (2026-12-23, W-084): with 0x10000 it had about 11-16 KB left after k27 0175, and an
+# overflow is a link failure. Only the data parts below __BOOTDATA move down; the other segments keep their places.
+GROWTH_BY_SEGMENT = {'__DATA': 0x20000}
 GROWABLE = ('__TEXT', '__TEXT_EXEC', '__DATA_CONST', '__DATA', '__BOOTDATA')
 DATA_PARTS = ('__KLDDATA', '__DATA', '__BOOTDATA')
 MARKERS = ('__PRELINK_DATA', '__PRELINK_INFO', '__PLK_TEXT_EXEC', '__PLK_DATA_CONST', '__PLK_LLVM_COV', '__PLK_LINKEDIT')
@@ -102,7 +105,8 @@ class Layout:
         if cstring:
             sizes['__TEXT'] = round_page(sizes['__TEXT'] - cstring)
             sizes['__TEXT_EXEC'] = round_page(sizes['__TEXT_EXEC'] + cstring)
-        reserved = {name: round_page(size + (GROWTH if name in GROWABLE else 0)) for name, size in sizes.items()}
+        reserved = {name: round_page(size + (GROWTH_BY_SEGMENT.get(name, GROWTH) if name in GROWABLE else 0))
+                    for name, size in sizes.items()}
         starts = {name: self.apple[name][0] for name in ('__DATA_CONST', '__LASTDATA_CONST', '__KLD', '__LAST', '__LINKINFO')}
         starts['__TEXT'] = PAGE
         starts['__PRELINK_TEXT'] = self.top['__PRELINK_INFO'][0]
