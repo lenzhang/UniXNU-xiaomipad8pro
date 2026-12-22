@@ -936,7 +936,8 @@ IOReturn NativeAdrenoUserClient::submitManifest(const void *input,NativeAdrenoAb
     memcpy(&flags,wire+offsetof(NativeAdrenoAbiSubmitManifest,manifest_flags),sizeof(flags));
     memcpy(&count,wire+offsetof(NativeAdrenoAbiSubmitManifest,access_count),sizeof(count));
     const bool tagged=(flags&NativeAdrenoManifestFlagHasCpuTags)!=0;
-    if((flags&~NativeAdrenoManifestFlagKnownMask) ||
+    const bool unknown=(flags&~NativeAdrenoManifestFlagKnownMask)!=0;
+    if((!pins && unknown) ||
        count>uint32_t(tagged?NativeAdrenoAbiMaxManifestAccesses:NativeAdrenoAbiMaxManifestLegacyAccesses))
         return kIOReturnBadArgument;
     const size_t stride=tagged?sizeof(NativeAdrenoAbiSubmitAccess):sizeof(NativeAdrenoAbiSubmitAccessLegacy);
@@ -970,7 +971,7 @@ IOReturn NativeAdrenoUserClient::submitManifest(const void *input,NativeAdrenoAb
      * recorded with the fence once the ring issued it (submit()). */
     memcpy(&submit_request_,wire,sizeof(submit_request_));
     if(pins)submit_request_.reserved=0;   /* v4's pin count was consumed by prepare() */
-    surface_complete_=resolved && (flags&NativeAdrenoManifestFlagHasManifest) && (flags&NativeAdrenoManifestFlagComplete);
+    surface_complete_=resolved && !unknown && (flags&NativeAdrenoManifestFlagHasManifest) && (flags&NativeAdrenoManifestFlagComplete);
     surface_manifest_=true;
     const IOReturn status=submit(&submit_request_,reply,clock,pins);
     surface_manifest_=false;surface_count_=0;

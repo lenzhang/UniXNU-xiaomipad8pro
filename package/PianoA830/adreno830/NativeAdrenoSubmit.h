@@ -210,7 +210,6 @@ class NativeAdrenoSubmit final {
     IOReturn retireCompletedLocked();
     bool cancelContextLocked(uint32_t context);
     IOReturn poison();
-    void dropReferences(const uint64_t *handles,size_t count);
     /* The CP's completed fence (memptrs + 4) and a fence's state without waiting: Complete, Timeout (not yet) or Argument (never
      * issued). Lock-free reads: the ring publishes its issued count atomically. */
     uint32_t completedValue() const;
@@ -238,7 +237,7 @@ public:
         bool complete;
     };
     struct Pins {
-        const uint64_t *handles;     /* distinct live VM handles, including executable BOs */
+        uint64_t *handles;           /* distinct live VM handles, including executable BOs */
         size_t count;
         NativeAdrenoSubmitHandles *&storage;   /* transferred only when a job owns the references */
     };

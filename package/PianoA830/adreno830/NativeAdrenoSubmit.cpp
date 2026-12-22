@@ -112,10 +112,6 @@ size_t NativeAdrenoSubmit::outstandingLocked() const
 {
     size_t count=0;for(const auto &job:jobs_)if(job.active)++count;return count;
 }
-void NativeAdrenoSubmit::dropReferences(const uint64_t *handles,size_t count)
-{
-    while(count) {vm_->retireJobAfterCompletion(handles[--count]);++stats_.references_retired;}
-}
 NativeAdrenoSubmitHandles *NativeAdrenoSubmitHandles::allocate(size_t count)
 {
     size_t bytes=0;
@@ -333,7 +329,7 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
         return SUBMIT_REFUSE(QueueFull,NativeAdrenoSubmitRetry);
     }
     /* Every buffer is validated against the live VM before any reference: the IB check is the one thing the submit path keeps. */
-    const uint64_t *handles=pins?pins->handles:scratch_handles_;
+    uint64_t *handles=pins?pins->handles:scratch_handles_;
     size_t handle_count=pins?pins->count:0;
     uint32_t *words=scratch_words_;size_t word_count=0;
     static_assert(sizeof(scratch_words_)/sizeof(scratch_words_[0])>=SubmitMaxBuffers*(1+SubmitIbWords)+NativeAdrenoSubmitHoldWords,
@@ -381,11 +377,32 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
         ++stats_.busy;
         return SUBMIT_REFUSE(QueueFull,kIOReturnBusy);
     }
+    const auto keepHandles=[&](size_t held,uint32_t value) {
+        job->fence=value;job->queue=queue;job->count=uint32_t(held);job->active=true;
+        job->context=context;job->source=source;
+        if(pins && pins->storage) {
+            job->extended=pins->storage;
+            pins->storage=nullptr;
+        } else {
+            for(size_t i=0;i<held;++i)job->handles[i]=handles[i];
+        }
+    };
+    const auto rollback=[&](size_t held) {
+        size_t remaining=0;
+        for(size_t i=0;i<held;++i) {
+            if(vm_->retireJobAfterCompletion(handles[i]))handles[remaining++]=handles[i];
+            else ++stats_.references_retired;
+        }
+        if(!remaining)return false;
+        /* As with a poisoned commit, recovery owns any refs we could not drop. */
+        keepHandles(remaining,0);
+        ++stats_.poisoned_jobs;
+        return true;
+    };
     for(size_t i=0;i<handle_count;++i) {
         const IOReturn status=vm_->holdJob(handles[i]);
         if(status) {
-            dropReferences(handles,i);
-            return SUBMIT_REFUSE(Other,status);
+            return SUBMIT_REFUSE(Other,rollback(i)?poison():status);
         }
         ++stats_.references_held;
     }
@@ -393,24 +410,14 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
     bool maintained=false;
     IOReturn status=vm_->cleanForSubmission(&maintained);
     if(status) {
-        dropReferences(handles,handle_count);
-        return SUBMIT_REFUSE(Other,status);
+        return SUBMIT_REFUSE(Other,rollback(handle_count)?poison():status);
     }
     ring_->useContext(context);
-    const auto keepHandles=[&] {
-        job->count=uint32_t(handle_count);
-        if(pins && pins->storage) {
-            job->extended=pins->storage;
-            pins->storage=nullptr;
-        } else {
-            for(size_t i=0;i<handle_count;++i)job->handles[i]=handles[i];
-        }
-    };
     uint32_t value=0;
     status=ring_->submitFramed(words,word_count,&value,source,maintained);
     if(status==kIOReturnBusy) {
         /* No room in the ring now. Room comes back as the CP consumes: the oldest outstanding submission's fence is the event. */
-        dropReferences(handles,handle_count);
+        if(rollback(handle_count))return SUBMIT_REFUSE(Other,poison());
         if(rangeOutstandingLocked(range*NativeAdrenoSubmitRangeQueues,NativeAdrenoSubmitRangeQueues)) {
             ++stats_.busy;return SUBMIT_REFUSE(QueueFull,kIOReturnBusy);
         }
@@ -424,18 +431,14 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
         /* A poisoned ring may already have consumed the WPTR write, so the referenced buffers cannot be retired here: the job is
          * kept (with no fence) until recover() after a GPU reset. */
         if(ring_->poisoned()) {
-            job->fence=0;job->queue=queue;job->active=true;
-            job->word_count=0;job->context=context;job->source=source;job->kept=false;   /* never replayed: it has no fence */
-            keepHandles();
+            keepHandles(handle_count,0);   /* never replayed: it has no fence */
             ++stats_.poisoned_jobs;
             return SUBMIT_REFUSE(Other,poison());
         }
         /* kIOReturnNoResources: not even the drained ring takes it (only a larger submission than this object builds). */
-        dropReferences(handles,handle_count);
-        return SUBMIT_REFUSE(Other,status);
+        return SUBMIT_REFUSE(Other,rollback(handle_count)?poison():status);
     }
-    job->fence=value;job->queue=queue;job->active=true;
-    keepHandles();
+    keepHandles(handle_count,value);
     /* The packets as the ring got them, for a recovery's replay (2 KiB at most, into the replay store; the ring copied them already). */
     job->word_count=(uint32_t)word_count;job->context=context;job->source=source;job->kept=store_!=nullptr;job->cache_barrier=maintained;
     if(store_) {uint32_t *kept=keptWords(*job);for(size_t i=0;i<word_count;++i)kept[i]=words[i];}

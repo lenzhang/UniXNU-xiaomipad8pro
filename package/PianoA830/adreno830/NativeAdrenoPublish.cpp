@@ -899,12 +899,14 @@ class AGXDeviceUserClient : public IOUserClient {
     void dropView(IOMemoryDescriptor *);
     void dropViews();
     IOReturn dispatchLocked(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size);
+    IOReturn submitPins(const void *input,size_t input_size,void *output,size_t output_size,NativeAdrenoSubmitRefusal *);
     static IOReturn action(OSObject *target,void *reference,IOExternalMethodArguments *arguments);
     IOReturn run(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size);
     IOReturn locked(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size,NativeAdrenoFailureSnapshot *failure=nullptr);
     IOReturn waitFence(const void *input,size_t input_size,void *output,size_t output_size);
     /* refusal (optional, UniXNU-piano): why the core refused the last try (lastSubmitRefusal, copied under the connection lock). */
-    IOReturn submit(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size,NativeAdrenoSubmitRefusal *refusal=nullptr);
+    IOReturn submit(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size,
+        NativeAdrenoSubmitRefusal *refusal=nullptr,NativeAdrenoPinTable *pins=nullptr);
     IOReturn importBo(const void *input,size_t input_size,void *output,size_t output_size,NativeAdrenoFailureSnapshot *failure=nullptr);
 public:
 #ifdef ADRENO830_MACOS
@@ -1875,20 +1877,21 @@ IOReturn AGXDeviceUserClient::waitFence(const void *input,size_t input_size,void
 /* Submit (ARCHITECTURE 5.4): the core's submission under the connection lock; a caller with nothing in flight whose submission finds the
  * ring full (or the ring halted by a recovery) is never told Busy at once: the connection lock is dropped, the thread sleeps on the
  * fence that frees room (in the ring's completion wait), and the submission is made again, for at most 200 ms. */
-IOReturn AGXDeviceUserClient::submit(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size,
+IOReturn __attribute__((noinline)) AGXDeviceUserClient::submitPins(const void *input,size_t input_size,void *output,size_t output_size,
     NativeAdrenoSubmitRefusal *refusal)
 {
-    if(!lock_)return kIOReturnNotReady;
+    if(!g.pin_free_call)return kIOReturnUnsupported;
     NativeAdrenoPinTable pin_table;
-    NativeAdrenoPinTable *pins=nullptr;
-    if(method==NativeAdrenoMethodSubmitPins) {
-        if(!g.pin_free_call)return kIOReturnUnsupported;
-        const IOReturn prepared=pin_table.prepare(input,input_size,[](uint64_t address,void *target,size_t bytes) {
-            return copyin(address,target,bytes)==0;
-        });
-        if(prepared)return prepared;
-        pins=&pin_table;
-    }
+    const IOReturn prepared=pin_table.prepare(input,input_size,[](uint64_t address,void *target,size_t bytes) {
+        return copyin(address,target,bytes)==0;
+    });
+    if(prepared)return prepared;
+    return submit(NativeAdrenoMethodSubmitPins,input,input_size,output,output_size,refusal,&pin_table);
+}
+IOReturn __attribute__((noinline)) AGXDeviceUserClient::submit(uint32_t method,const void *input,size_t input_size,void *output,
+    size_t output_size,NativeAdrenoSubmitRefusal *refusal,NativeAdrenoPinTable *pins)
+{
+    if(!lock_)return kIOReturnNotReady;
 #ifndef ADRENO830_MACOS
     (void)refusal;
 #endif
@@ -2131,6 +2134,7 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
     native_adreno_metal_diag.inflight_since_calls=native_adreno_metal_diag.calls;
     IOReturn status;
     if(method==NativeAdrenoMethodWaitFence)status=connection->waitFence(input,input_size,output,output_size);
+    else if(method==NativeAdrenoMethodSubmitPins)status=connection->submitPins(input,input_size,output,output_size,refusal);
     else if(NativeAdrenoUserClient::isSubmit(method))status=connection->submit(method,input,input_size,output,output_size,refusal);
     else {
         status=connection->locked(method,input,input_size,output,output_size,snapshot);
