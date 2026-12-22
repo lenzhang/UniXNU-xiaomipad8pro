@@ -132,6 +132,7 @@ class NativeAdrenoUserClient final {
         bool imported=false;
         bool scanout=false;           /* imported from the hand-off scanout (GPU writes it non-cacheable, never coherent) */
         void *surface=nullptr;        /* the IOSurface the import named (NativeAdrenoSurfaceOps::attach), held until the free */
+        Entry *next_surface=nullptr;  /* the next pinned surface of the job being submitted */
         uint32_t metadata_bytes=0;
         uint32_t token=0;
         uint32_t mapping_leases=0;
@@ -214,7 +215,7 @@ class NativeAdrenoUserClient final {
     const NativeAdrenoSurfaceOps *surface_ops_=nullptr;
     void *surface_writes_[NativeAdrenoAbiMaxManifestLegacyAccesses]{};
     uint32_t surface_write_count_=0;
-    void noteSurfaces(const NativeAdrenoPinTable *pins,uint32_t fence);
+    void noteSurfaces(const Entry *pinned,uint32_t fence);
     static bool pageAddress(const NativeAdrenoMemory &memory,uint64_t offset,uint64_t *physical);
     IOReturn submitManifest(const void *,NativeAdrenoAbiSubmitReply *,const NativeAdrenoRingClock *,NativeAdrenoPinTable *pins=nullptr);
     uint32_t retry_fence_=0;   /* after a submit answered NativeAdrenoSubmitRetry: the fence to sleep on */

@@ -1046,17 +1046,19 @@ IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
     }
     NativeAdrenoSubmitHandles *unused=nullptr;
     NativeAdrenoSubmit::Pins resolved{nullptr,0,pins?pins->job_:unused,pins?pins->commit_gate:nullptr};
+    Entry *surfaces=nullptr;
     if(pins) {
         uint64_t *handles=pins->job_?pins->job_->data():submit_pin_handles_;
         for(size_t i=0;i<pins->count_;++i) {
             const uint64_t handle=pins->handles_[i];
-            const Entry *entry=find(handle);
+            Entry *entry=find(handle);
 #ifdef ADRENO830_MACOS
             const NativeAdrenoAbiSubmitBuffer wire{handle,0,0};
 #endif
             if(!entry || !entry->mapped || entry->unreleasable)
                 return SUBMIT_REFUSE_ENTRY(Handle,kIOReturnBadArgument,UINT32_MAX,wire,0,0,handle);
             handles[i]=entry->mapped;
+            if(entry->surface) {entry->next_surface=surfaces;surfaces=entry;}   /* every pin is in the table once */
         }
         resolved.handles=handles;
         resolved.count=pins->count_;
@@ -1086,22 +1088,18 @@ IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
     }
 #endif
     if(status)return status;
-    noteSurfaces(pins,fence);
+    noteSurfaces(surfaces,fence);
     reply->fence=fence;
     return kIOReturnSuccess;
 }
 /* The job is in the ring; its caller may tell another process so as soon as this Submit returned. The writes are the complete
  * manifest's, else every surface the job may write. The connection's lock keeps the entries from the pin check until here. */
-void NativeAdrenoUserClient::noteSurfaces(const NativeAdrenoPinTable *pins,uint32_t fence)
+void NativeAdrenoUserClient::noteSurfaces(const Entry *pinned,uint32_t fence)
 {
-    if(!surface_ops_)return;
     const bool complete=surface_manifest_ && surface_complete_;
     if(complete)for(uint32_t i=0;i<surface_write_count_;++i)surface_ops_->submitted(surface_writes_[i],fence,true);
-    if(!pins)return;
-    for(size_t i=0;i<pins->count_;++i) {
-        const Entry *entry=find(pins->handles_[i]);
-        if(entry->surface)surface_ops_->submitted(entry->surface,fence,!complete && (entry->permissions&2u));
-    }
+    for(;pinned;pinned=pinned->next_surface)
+        surface_ops_->submitted(pinned->surface,fence,!complete && (pinned->permissions&2u));
 }
 IOReturn NativeAdrenoUserClient::attachTimer(const NativeAdrenoTimer *timer)
 {
