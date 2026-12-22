@@ -115,6 +115,7 @@ int main()
           "with every key used, the overflow is one key");
     check(NativeAdrenoCallRoutine(NativeAdrenoMethodWaitFence, code(0xe00002d6u)) &&
           NativeAdrenoCallRoutine(NativeAdrenoMethodSubmit, code(0xe00002d5u)) &&
+          NativeAdrenoCallRoutine(NativeAdrenoMethodSubmitPins, code(0xe00002d5u)) &&
           NativeAdrenoCallRoutine(NativeAdrenoMethodBoFree, code(0xe00002d5u)) &&
           NativeAdrenoCallRoutine(NativeAdrenoMethodGetStatus, code(0xe00002c7u)) && NativeAdrenoCallRoutine(NativeAdrenoMethodBoAlloc, 0),
           "the answers Turnip expects are routine");
@@ -129,10 +130,11 @@ int main()
         {NativeAdrenoMethodSetMetadata, "SetMetadata"}, {NativeAdrenoMethodGetMetadata, "GetMetadata"},
         {NativeAdrenoMethodCreateQueue, "CreateQueue"}, {NativeAdrenoMethodCloseQueue, "CloseQueue"},
         {NativeAdrenoMethodBoCpuMap, "BoCpuMap"}, {NativeAdrenoMethodBoCpuUnmap, "BoCpuUnmap"},
-        {NativeAdrenoMethodGetDeviceInfo, "GetDeviceInfo"}, {NativeAdrenoMethodBoImport, "BoImport"}};
+        {NativeAdrenoMethodGetDeviceInfo, "GetDeviceInfo"}, {NativeAdrenoMethodBoImport, "BoImport"},
+        {NativeAdrenoMethodSubmitPins, "SubmitPins"}};
     for (const auto &m : methods)
         check(NativeAdrenoMethodName(m.method) && !std::strcmp(NativeAdrenoMethodName(m.method), m.name), m.name);
-    check(!NativeAdrenoMethodName(0) && !NativeAdrenoMethodName(17) && !NativeAdrenoMethodName(0x7000), "no name for another number");
+    check(!NativeAdrenoMethodName(0) && !NativeAdrenoMethodName(23) && !NativeAdrenoMethodName(0x7000), "no name for another number");
     check(!std::strcmp(NativeAdrenoReturnName(code(0xe00002edu)), "NotResponding") && !NativeAdrenoReturnName(0), "IOReturn names");
     const char run1[] = "GPU RUN 160M b0 g1/b2 s1606 f0 h0 r23 p1 47C", run2[] = "GPU RUN 342M b57 g1/b3 s1700 f0 h0 r23 p1 56C",
                fault[] = "GPU RUN 342M b57 g1/b3 s1700 f1 h0 r23 p1 56C", hang[] = "GPU RUN 342M b57 g1/b3 s1700 f1 h1 r23 p1 56C",

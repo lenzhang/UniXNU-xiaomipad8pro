@@ -89,8 +89,8 @@ extern "C" {volatile uint64_t native_adreno_import_diag[10];}
  * alive, [1] frees of an import refused, [2] last refusal status; then the 8 newest imports as {address, pid<<40|bytes, handle, state}, state
  * 1 alive, 2 released, 3 free refused, 4 scanout. */
 extern "C" {volatile uint64_t native_adreno_import_live[3+8*4];}
-/* Per ABI method (1..20): [0] calls, [1] calls that returned non-zero, [2] last status. */
-extern "C" {volatile uint32_t native_adreno_method_stats[NativeAdrenoMethodGetSurfaceGen+1][3];}
+/* Per ABI method: [0] calls, [1] calls that returned non-zero, [2] last status. */
+extern "C" {volatile uint32_t native_adreno_method_stats[NativeAdrenoMethodSubmitPins+1][3];}
 /* Why BoMap fails: up to five distinct statuses with their counts, then the last failed request's iova page and handle. */
 extern "C" {volatile uint32_t native_adreno_map_fail[6][2];}
 /* {count, last size KiB, last end MiB} of the mappings that fell outside each client window (one row per submit range, which is the
@@ -1350,7 +1350,7 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
     }
     default:return kIOReturnUnsupported;
     }
-    if(method<=NativeAdrenoMethodGetSurfaceGen) {
+    if(method<=NativeAdrenoMethodSubmitPins) {
         native_adreno_method_stats[method][0]=native_adreno_method_stats[method][0]+1;
         if(status)native_adreno_method_stats[method][1]=native_adreno_method_stats[method][1]+1;
         native_adreno_method_stats[method][2]=(uint32_t)status;

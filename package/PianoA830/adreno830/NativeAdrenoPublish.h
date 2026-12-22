@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "NativeAdrenoStatus.h"
+#include "NativeAdrenoABI.h"
+
 #include "NativeAdrenoSurfaceFence.h"
 
 /* The C entry points of the ABI shell (NativeAdrenoPublish.cpp, NativeAdrenoAccelerator.cpp), ARCHITECTURE 2.2, 3.3, 6. The
@@ -701,7 +703,8 @@ static inline const char *NativeAdrenoMethodName(uint32_t method)
 {
     static const char *const names[]={nullptr,"Query","BoAlloc","BoMap","BoFree","Submit","WaitFence","GetTimestamp","GetStatus",
                                       "SetMetadata","GetMetadata","CreateQueue","CloseQueue","BoCpuMap","BoCpuUnmap","GetDeviceInfo",
-                                      "BoImport"};
+                                      "BoImport","SetPriority","Note","SubmitManifest","GetSurfaceGen","BoSetPurgeable",
+                                      "SubmitPins"};
     return method<sizeof names/sizeof names[0]?names[method]:nullptr;
 }
 /* IOReturn.h's name of the codes the shell and its core answer, null for another. */
@@ -733,7 +736,8 @@ static inline const char *NativeAdrenoReturnName(IOReturn status)
 static inline bool NativeAdrenoCallRoutine(uint32_t method,IOReturn status)
 {
     return !status || (method==6 /* WaitFence */ && uint32_t(status)==0xe00002d6u) ||
-           ((method==5 /* Submit */ || method==4 /* BoFree */) && uint32_t(status)==0xe00002d5u) ||
+           ((method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest ||
+             method==NativeAdrenoMethodSubmitPins || method==NativeAdrenoMethodBoFree) && uint32_t(status)==0xe00002d5u) ||
            (method==8 /* GetStatus */ && uint32_t(status)==0xe00002c7u);
 }
 /* How often a repeated event is written: its first time, then at its 10th, 100th, 1000th, ... occurrence with the count, so a failure
