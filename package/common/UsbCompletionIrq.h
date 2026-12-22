@@ -128,6 +128,15 @@ class UsbCompletionLine {
     Held held(lock_);
     return route_.owner == handler && route_.armed;
   }
+  // Keep a short primary-context MMIO sequence inside the mask boundary.
+  // Quiesce can rule out device accesses even if the callback has yet to return.
+  template <class Action> bool whileArmed(CompletionHandler handler, Action action)
+  {
+    Held held(lock_);
+    if (route_.owner != handler || !route_.armed) return false;
+    action();
+    return true;
+  }
   bool live(CompletionHandler handler)
   {
     if (!lock_) return false;

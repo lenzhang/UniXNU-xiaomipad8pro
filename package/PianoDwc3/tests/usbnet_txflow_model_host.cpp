@@ -552,8 +552,8 @@ static void sleepWake(bool keep)
   Session s;
   prime(s);
   UsbSleep sleep(keep);
-  const auto off = sleep.off(true, s.g.configured(), true);
-  CHECK(off.maskIrq && off.keepPolling == keep && off.halt == !keep);
+  const auto off = sleep.off(true, s.g.configured());
+  CHECK(off.kept == keep && off.halt == !keep);
   s.h.wr(GEVNTSIZ, GEVNTSIZ_INTMASK | Layout::kEventBytes);
   if (off.halt) {
     CHECK(s.g.sleepDisconnect());
@@ -562,7 +562,7 @@ static void sleepWake(bool keep)
     for (auto phys : kNetEndpoints) CHECK(s.h.count(CMD_ENDTRANSFER, phys) == 1);
     postStaleCompletions(s.h);   // wake discards events from the old endpoints
   } else {
-    CHECK(sleep.coreUsable() && s.h.stalled && !s.h.gate.needsService());
+    CHECK(!sleep.coreUsable() && s.h.stalled && !s.h.gate.needsService());
     s.h.devEvent(DEVT_LINK_CHANGE, 3);   // U3 while the system is frozen
   }
 
@@ -612,7 +612,7 @@ static void controllerLoan()
   CHECK(!s.g.softReset(true, &waited) && h.cmds.size() == commands && h.softResets == 1);
   CHECK(handoffDecide(kHoReleased, kAskReclaim) == HandoffDo::reclaim);
   UsbSleep sleep;
-  sleep.off(false, false, false);
+  sleep.off(false, false);
   CHECK(!sleep.takeoverMayRun());
   CHECK(sleep.on(true).touch && sleep.takeoverMayRun());
   h.regs[GCTL] = (h.rd(GCTL) & ~GCTL_PRTCAPDIR_MASK) | GCTL_PRTCAP_DEVICE;

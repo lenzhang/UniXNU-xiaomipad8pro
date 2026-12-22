@@ -465,8 +465,8 @@ struct Session {
     const Batch b{++serial};
     stage(b);
     UsbSleep sleep(keep);
-    const auto off = sleep.off(true, g.configured(), true);
-    CHECK(off.maskIrq && off.halt == !keep && off.keepPolling == keep);
+    const auto off = sleep.off(true, g.configured());
+    CHECK(off.halt == !keep && off.kept == keep);
     h.wr(GEVNTSIZ, GEVNTSIZ_INTMASK | Layout::kEventBytes);
     const auto commands = h.cmds.size();
     if (keep) h.devEvent(DEVT_LINK_CHANGE, 3);

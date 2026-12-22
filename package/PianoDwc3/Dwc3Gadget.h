@@ -326,7 +326,9 @@ public:
   //
   // reconnectOk false: the controller is not the gadget's to touch now (system sleep kept, a hand-off), so the suspended-link
   // reconnect below does not run. A halted core (RUN_STOP off) never gets one either.
-  void tick(bool reconnectOk = true)
+  void tick(bool reconnectOk = true) { tick(reconnectOk, [] { return true; }); }
+
+  template <class BeforeReconnect> void tick(bool reconnectOk, BeforeReconnect beforeReconnect)
   {
     if (!stats.connects || wedged_ || phase == kIdle) return;
     const uint64_t now = h->nowUs();
@@ -339,7 +341,7 @@ public:
     }
     if (busSuspended()) {
       ep0Paused = true;
-      suspendedReconnect(now, reconnectOk);
+      suspendedReconnect(now, reconnectOk, beforeReconnect);
       return;
     }
     suspNotConfigured = false;
@@ -365,7 +367,8 @@ public:
     }
     // A host that asked for something, then nothing for 10 s, and never configured us: disconnect and connect again (at
     // most 3 times), so it enumerates once more and the trace shows whether it stops at the same request.
-    if (stats.setups && !configured() && phase == kSetup && ep[0].busy && now - lastSetupUs > 10000000 && reconnects < 3) {
+    if (reconnectOk && stats.setups && !configured() && phase == kSetup && ep[0].busy && now - lastSetupUs > 10000000 &&
+        reconnects < 3 && beforeReconnect()) {
       ++reconnects;
       stats.reconnects = reconnects;
       snapshot("no request for 10 s and not configured: soft disconnect, connect again");
@@ -410,7 +413,7 @@ public:
   static constexpr uint64_t kSuspNotConfiguredUs = 10000000, kSuspBackoffBaseUs = 10000000, kSuspBackoffMaxUs = 60000000,
                             kSuspWindowUs = 60000000;
   static constexpr unsigned kSuspMaxPerMinute = 3;
-  void suspendedReconnect(uint64_t now, bool reconnectOk)
+  template <class BeforeReconnect> void suspendedReconnect(uint64_t now, bool reconnectOk, BeforeReconnect beforeReconnect)
   {
     using namespace dwc3;
     if (configured() || !reconnectOk || (h->rd(DSTS) & DSTS_DEVCTRLHLT)) {
@@ -424,6 +427,7 @@ public:
     if (now - suspNotConfiguredSince < kSuspNotConfiguredUs || now < suspNextUs) return;
     // Once N attempts are on record, the oldest of them is the slot the next one replaces.
     if (suspTimes >= kSuspMaxPerMinute && now - suspTime[suspTimePos] < kSuspWindowUs) return;
+    if (!beforeReconnect()) return;
     suspTime[suspTimePos] = now;
     suspTimePos = (suspTimePos + 1) % kSuspMaxPerMinute;
     if (suspTimes < kSuspMaxPerMinute) ++suspTimes;

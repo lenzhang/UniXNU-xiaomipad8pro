@@ -788,7 +788,12 @@ static void sleepCycle(bool net, bool quiet)
   h.tx[0] = std::string(300, 'x');   // console bytes in a bulk IN the host has not taken yet
   g.pump();
   CHECK(g.inBusy(0) && g.takeInUnconfirmed(0) == 300 && g.takeInUnconfirmed(0) == 300);   // in flight: counted while it is
-  CHECK(g.sleepDisconnect());
+  CompletionIrqRoute line;
+  const auto device = +[] {};
+  CHECK(line.bind(device) && line.arm(device, true) && line.select() == device);
+  CHECK(!line.quiesce(device) && (h.regs[DCTL] & DCTL_RUN_STOP));
+  line.complete();
+  CHECK(line.quiesce(device) && g.sleepDisconnect() && !line.armed);
   CHECK(g.takeInUnconfirmed(0) == 300 && g.takeInUnconfirmed(0) == 0);   // ended unfinished by the disconnect: counted once
   CHECK(!(h.regs[DCTL] & DCTL_RUN_STOP) && (h.regs[DSTS] & DSTS_DEVCTRLHLT));
   CHECK(!g.configured() && g.stats.address == 0 && ((h.regs[DCFG] >> 3) & 0x7f) == 0);
@@ -801,7 +806,8 @@ static void sleepCycle(bool net, bool quiet)
   h.devEvent(DEVT_DISCONNECT);
   const unsigned startcfg = h.count(CMD_DEPSTARTCFG, 0);
   const unsigned setupStarts = h.count(CMD_STARTTRANSFER, 0);
-  CHECK(g.sleepConnect());
+  CHECK(line.quiesce(device) && g.sleepConnect() && !line.armed);
+  CHECK(line.arm(device, true));
   CHECK(h.regs[GEVNTCOUNT] == 0 && h.count(CMD_STARTTRANSFER, 0) == setupStarts + 1);
   CHECK((h.regs[DCTL] & DCTL_RUN_STOP) && !(h.regs[DSTS] & DSTS_DEVCTRLHLT));
   CHECK(h.count(CMD_DEPSTARTCFG, 0) == startcfg + 1 && h.eps[0].active && h.trbType(0) == TRBCTL_CONTROL_SETUP);
@@ -1188,13 +1194,20 @@ static void pauseRecoveryForSleep(unsigned pauseAt)
   attachComposite(h, g);
   h.devEvent(DEVT_OVERFLOW);
   CHECK(!g.poll() && g.wedged());
+  CompletionIrqRoute line;
+  const auto device = +[] {};
+  CHECK(line.bind(device) && line.arm(device, true) && line.select() == device);
+  CHECK(!line.quiesce(device) && !h.softResets);
+  line.complete();
+  CHECK(line.quiesce(device));
   unsigned checkpoints = 0;
   uint32_t waited = 0;
-  CHECK(!g.recover(true, &waited, [&] { return ++checkpoints == pauseAt; }));
+  CHECK(!g.recover(true, &waited, [&] { CHECK(!line.armed && !line.inFlight); return ++checkpoints == pauseAt; }));
   CHECK(checkpoints == pauseAt && h.softResets == unsigned(pauseAt > 1));
   CHECK(g.wedged() && !h.linkUp && !(h.rd(DCTL) & DCTL_RUN_STOP));
   CHECK(!g.sleepDisconnect() && !g.sleepConnect());
   CHECK(g.recover(true, &waited) && !g.wedged());
+  CHECK(line.arm(device, true));
   attachComposite(h, g);
 }
 
@@ -1402,6 +1415,23 @@ static void suspendedNotConfigured(unsigned state)
     controlNoData(h, g, setupBytes(0, 5, 7, 0, 0));   // addressed, not configured
     CHECK(!g.configured() && g.stats.connects);
   };
+  {   // SETUP went quiet on an active link: the other tick() reconnect path.
+    FakeHal h;
+    G g{};
+    fresh(h, g);
+    h.regs[DSTS] &= ~(0xfu << 18);
+    h.now += 10001000;
+    CompletionIrqRoute line;
+    const auto device = +[] {};
+    CHECK(line.bind(device) && line.arm(device, true) && line.select() == device);
+    const auto drain = [&] { return line.quiesce(device); };
+    g.tick(true, drain);
+    CHECK(!g.stats.reconnects && !line.armed && (h.regs[DCTL] & DCTL_RUN_STOP));
+    line.complete();
+    g.tick(true, drain);
+    CHECK(g.stats.reconnects == 1 && !g.wedged() && !line.armed);
+    CHECK(line.arm(device, true));
+  }
   // (a) threshold, one attempt, counters kept.
   {
     FakeHal h;
@@ -1414,8 +1444,16 @@ static void suspendedNotConfigured(unsigned state)
     step(g);
     CHECK(g.stats.suspReconnects == 0 && h.count(CMD_DEPSTARTCFG, 0) == startcfg);   // not for the first seconds
     h.now += kThreshold / 2 + 1000;
-    step(g);
+    CompletionIrqRoute line;
+    const auto device = +[] {};
+    CHECK(line.bind(device) && line.arm(device, true) && line.select() == device);
+    const auto drain = [&] { return line.quiesce(device); };
+    g.tick(true, drain);
+    CHECK(!g.stats.suspReconnects && !line.armed && (h.regs[DCTL] & DCTL_RUN_STOP));
+    line.complete();
+    g.tick(true, drain);
     CHECK(g.stats.suspReconnects == 1 && h.count(CMD_DEPSTARTCFG, 0) == startcfg + 1 && g.stats.suspReconnectFailed == 0);
+    CHECK(!line.armed && line.arm(device, true));
     CHECK((h.regs[DCTL] & DCTL_RUN_STOP) && h.eps[0].active && h.trbType(0) == TRBCTL_CONTROL_SETUP && g.stats.address == 0);
     CHECK(g.stats.connects == connects && g.stats.setups == setups);   // the counters were kept
     step(g);

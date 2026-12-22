@@ -8,13 +8,12 @@
 //   off, the takeover done:
 //     keep     piano-sleep-usb=1 and a host has configured the device: the gadget stays as it is, so the console
 //              survives (the Mac sees a device that does not answer while frozen and gets the backlog after the wake). The core's
-//              interrupt is masked at its source (GEVNTSIZ) and the thread goes on polling until the freeze: no USB event can end a
-//              suspend.
+//              interrupt is masked at the distributor and at GEVNTSIZ. The thread parks until wake.
 //     quiesce  otherwise (no host, or piano-sleep-usb=0): mask events, retire active transfers and clear RUN_STOP. The Mac sees a
 //              detach. The thread acknowledges pending events and parks until wake.
 //   off before the takeover finished (piano-usb-delay): nothing to do; the takeover waits for the wake.
 //   on: the glue's clocks are read first (GCC: the GDSC on, the master and AXI branches running). Off: the core is not touched
-//     again this boot (stuck; logged). On: keep -> the passes as before (the interrupt unmasked by the next wait); quiesce -> the
+//     until the clocks come back. On: keep -> the passes as before (the interrupt unmasked by the next wait); quiesce -> the
 //     device side set up again (with a DWC_usb31/32 soft reset), RUN_STOP on (the Mac enumerates afresh), and QSCRATCH writes recorded
 //     while asleep are applied, the last value per register, in the order first asked.
 //   QSCRATCH: a write goes to the glue only while awake with the glue clocked; otherwise it is recorded.
@@ -23,17 +22,16 @@
 
 namespace pianousb {
 
-enum class SleepState : uint8_t { awake, early, kept, quiesced, stuck };
+enum class SleepState : uint8_t { awake, early, kept, quiesced };
 constexpr const char *sleepStateName(SleepState s)
 {
   return s == SleepState::awake ? "awake" : s == SleepState::early ? "asleep before the takeover" : s == SleepState::kept ? "asleep, kept"
-         : s == SleepState::quiesced ? "asleep, disconnected" : "stuck (the glue was unclocked at the wake)";
+         : "asleep, disconnected";
 }
 
 struct SleepOff {
   bool halt = false;          // soft disconnect: RUN_STOP off, the endpoints and the address forgotten
-  bool maskIrq = false;       // GEVNTSIZ.INTMASK set (only when the core's interrupt is attached)
-  bool keepPolling = false;   // the thread goes on with its passes, polled, until the freeze
+  bool kept = false;          // park with the session intact
 };
 struct SleepOn {
   bool touch = false;       // the core may be touched again
@@ -46,9 +44,8 @@ class UsbSleep {
   static constexpr unsigned kRecorded = 4;
   explicit UsbSleep(bool keep = true) : keep_(keep) {}
 
-  // setPowerState(off). running: the takeover is done; configured: a host has configured the device; irq: the core's interrupt is
-  // attached (piano-usb-irq=1). A second off before an on does nothing.
-  SleepOff off(bool running, bool configured, bool irq)
+  // A second off before an on does nothing.
+  SleepOff off(bool running, bool configured)
   {
     SleepOff o;
     if (state_ != SleepState::awake) return o;
@@ -57,10 +54,9 @@ class UsbSleep {
       state_ = SleepState::early;
       return o;
     }
-    o.maskIrq = irq;
     if (keep_ && configured) {
       state_ = SleepState::kept;
-      o.keepPolling = true;
+      o.kept = true;
     } else {
       state_ = SleepState::quiesced;
       o.halt = true;
@@ -68,16 +64,15 @@ class UsbSleep {
     return o;
   }
 
+  // The IRQ drain did not finish, so the running device was left intact.
+  void deferDisconnect() { if (state_ == SleepState::quiesced) state_ = SleepState::kept; }
+
   // setPowerState(on). clocked: the glue's clocks read on just now. An on without an off (the power tree's first) does nothing.
   SleepOn on(bool clocked)
   {
     SleepOn o;
-    if (state_ == SleepState::awake || state_ == SleepState::stuck) return o;
+    if (state_ == SleepState::awake || (!clocked && state_ != SleepState::early)) return o;
     ++wakes_;
-    if (!clocked && state_ != SleepState::early) {
-      state_ = SleepState::stuck;
-      return o;
-    }
     const bool quiesced = state_ == SleepState::quiesced;
     state_ = SleepState::awake;
     o.touch = true;
@@ -112,8 +107,7 @@ class UsbSleep {
   void replayed() { count_ = 0; }
 
   SleepState state() const { return state_; }
-  // The USB thread may touch the core (awake, or kept: polling on until the freeze).
-  bool coreUsable() const { return state_ == SleepState::awake || state_ == SleepState::kept; }
+  bool coreUsable() const { return state_ == SleepState::awake; }
   // The takeover may start (not asleep).
   bool takeoverMayRun() const { return state_ == SleepState::awake; }
   bool keep() const { return keep_; }

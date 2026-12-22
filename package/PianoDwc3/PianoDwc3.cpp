@@ -325,6 +325,7 @@ uint32_t gSleepAsk = kAskNone, gSleepSeq, gSleepDone;
 // 2026-11-29 (L2 stage 2): the last off's soft disconnect halted the core (RUN_STOP off within 100 ms): the gadget does no DMA until
 // the wake. setPowerState(off) publishes it as piano-usb-quiesced for PianoA830's DDR sleep-set check (A830Suspend.h).
 bool gSleepHalted;
+bool gSleepWakePending;   // USB thread only: wake arrived before the glue clocks or drain
 bool qsWrite(uint32_t offset, uint32_t value);
 // The monitor's `usb cold [sim MASK]` for the USB thread (UsbCold.h): bit 31 pending, bits 4:0 the test hook's mask; due at gColdAskAtMs.
 volatile uint32_t gColdAsk;
@@ -2387,24 +2388,25 @@ void usbStatus()
 void coreInterrupt()
 {
   using namespace dwc3;
-  if (!glueClocked()) {
-    gCompletionLine.trip(coreInterrupt);
-    gWake.kick();
-    return;
-  }
-  const uint32_t size = rd32(gDwc.va + GEVNTSIZ), count = rd32(gDwc.va + GEVNTCOUNT);
-  if (dwc3IrqAction(count, size) == IrqAction::stray) {
-    pianoirq::bump(gIrqStrays);
-    if (gDeviceStorm.stray(mach_absolute_time())) {
-      gCompletionLine.trip(coreInterrupt);
-      gWake.kick();
+  bool trip = false, events = false;
+  gCompletionLine.whileArmed(coreInterrupt, [&] {
+    if (!glueClocked()) {
+      trip = true;
+      return;
     }
-    return;
-  }
-  wr32(gDwc.va + GEVNTSIZ, size | GEVNTSIZ_INTMASK);
-  dsb();
-  __atomic_add_fetch(&gIrqTaken, 1, __ATOMIC_RELEASE);
-  gWake.kick();
+    const uint32_t count = rd32(gDwc.va + GEVNTCOUNT), size = rd32(gDwc.va + GEVNTSIZ);
+    if (dwc3IrqAction(count, size) == IrqAction::stray) {
+      pianoirq::bump(gIrqStrays);
+      trip = gDeviceStorm.stray(mach_absolute_time());
+      return;
+    }
+    wr32(gDwc.va + GEVNTSIZ, size | GEVNTSIZ_INTMASK);
+    dsb();
+    __atomic_add_fetch(&gIrqTaken, 1, __ATOMIC_RELEASE);
+    events = true;
+  });
+  if (trip) gCompletionLine.trip(coreInterrupt);
+  if (events || trip) gWake.kick();
 }
 
 void startDeviceIrq()
@@ -2428,11 +2430,6 @@ void maskDeviceEvents()
 bool drainDeviceIrq()
 {
   setIrqMode(false);
-  maskDeviceEvents();
-  for (unsigned i = 0; i < 100; ++i) {
-    if (gCompletionLine.drain(coreInterrupt)) return true;
-    IODelay(10);
-  }
   return gCompletionLine.drain(coreInterrupt);
 }
 
@@ -2473,55 +2470,50 @@ bool sleepStep()
   gSleepAsk = kAskNone;
   if (ask == kAskOff) {
     gSleepHalted = false;
-    const bool clocked = gSleep.coreUsable() && glueClocked();
-    const SleepOff o = gSleep.off(true, clocked && !gGadget.wedged() && gGadget.configured(), irqMode());
+    gSleepWakePending = false;
+    const SleepOff o = gSleep.off(true, glueClocked() && !gGadget.wedged() && gGadget.configured());
     const uint32_t n = gSleep.sleeps();
     IOLockUnlock(gSleepLock);
-    if (o.maskIrq && clocked) {
-      gHal.wr(GEVNTSIZ, GEVNTSIZ_INTMASK | Layout::kEventBytes);
-      gHal.barrier();
-    }
-    if (o.halt) {
+    const bool drained = quiesceDeviceIrq(250);
+    bool halted = false;
+    if (drained && o.halt) {
       gRecovery.clear();
+      const bool clocked = glueClocked();
       if (!clocked) {
-        if (irqMode()) irqOff("the glue is unclocked at sleep");
         gGadget.markWedged("glue unclocked at sleep", 0);
         gGadget.abandonSession();
       }
-      const bool halted = clocked && gGadget.sleepDisconnect();
-      gSleepHalted = halted;
+      halted = clocked && gGadget.sleepDisconnect();
       clearDomainSession();
       gHal.note("sleep %u: soft disconnect (%s): RUN_STOP off (%s), the endpoints and the address forgotten; the core is left alone "
                 "until the wake", n, gArgs.sleepUsb ? "no host has the device configured" : "piano-sleep-usb=0",
                 halted ? "halted" : "NOT halted within 100 ms");
-    } else if (o.keepPolling) {
-      gHal.note("sleep %u: the Mac has the device configured: kept (the console survives the suspend; piano-sleep-usb=0 disconnects "
-                "instead)%s", n, o.maskIrq ? "; the core's interrupt masked, polled until the freeze" : "");
+    } else if (drained && o.kept) {
+      gHal.note("sleep %u: keeping the configured gadget with SPI 133 and device events masked", n);
     }
     IOLockLock(gSleepLock);
-    gSleepDone = seq;
-    IOLockWakeup(gSleepLock, &gSleepDone, false);
-  } else if (ask == kAskOn) {
-    const bool clocked = glueClocked();
-    const SleepOn o = gSleep.on(clocked);
+    if (drained) {
+      gSleepHalted = halted;
+      gSleepDone = seq;
+      IOLockWakeup(gSleepLock, &gSleepDone, false);
+    } else {
+      gSleep.deferDisconnect();
+    }
+  } else if (ask == kAskOn || gSleepWakePending) {
+    const bool ready = glueClocked() && gCompletionLine.quiesce(coreInterrupt);
+    const SleepOn o = gSleep.on(ready);
     const uint32_t n = gSleep.wakes();
-    const bool stuck = gSleep.state() == SleepState::stuck;
+    gSleepWakePending = !gSleep.coreUsable();
     IOLockUnlock(gSleepLock);
-    if (stuck) {
-      using namespace pianohw;
-      if (irqMode()) irqOff("glue clocks unavailable at wake");
-      gGadget.abandonSession();
-      clearDomainSession();
-      gHal.note("wake %u: the glue is NOT clocked (GDSC %08x, master %08x, cfg_noc %08x, aggre %08x): the core and QSCRATCH are left "
-                "alone for the rest of the boot", n, gcc(kGccUsb30Gdsc), gcc(kGccUsb30Master), gcc(kGccCfgNocUsb3Axi),
-                gcc(kGccAggreUsb3Axi));
+    if (gSleepWakePending && ask == kAskOn) {
+      gHal.note("wake: waiting for glue clocks and the device IRQ drain before USB resumes");
     } else if (o.reconnect) {
       const bool ok = gGadget.sleepConnect();
       gHal.note("wake %u: the glue clocked: %s", n, ok ? "connected again (RUN_STOP on): the Mac enumerates afresh"
                                                        : "the core did not restart; controller recovery pending");
       if (!ok) gHal.note("DSTS %08x DCTL %08x", gHal.rd(DSTS), gHal.rd(DCTL));
     } else if (o.touch) {
-      gHal.note("wake %u: the glue clocked; %s", n, gGadget.configured() ? "kept: the console goes on" : "polling again");
+      gHal.note("wake %u: the glue clocked; %s", n, gGadget.configured() ? "kept: the console goes on" : "device service resumed");
       gGadget.traceMore(32, 16);   // the requests the Mac sent while frozen (answered now) and their EP0 recovery in the log
       if (gArgs.wedgeSim == n) {
         gWedgeSimAtMs = nowNs() / 1000000 + 5000;
@@ -2565,7 +2557,7 @@ void parkPowerState()
 {
   IOLockLock(gSleepLock);
   gRunning = false;
-  if (gSleepAsk == kAskOff) gSleep.off(false, false, false);
+  if (gSleepAsk == kAskOff) gSleep.off(false, false);
   gSleepAsk = kAskNone;
   gSleepDone = gSleepSeq;
   IOLockWakeup(gSleepLock, &gSleepDone, false);
@@ -2607,14 +2599,12 @@ uint32_t handoffTake() { return __atomic_exchange_n(&gHandoffAsk, uint32_t(kAskS
 bool handoffRelease()
 {
   using namespace dwc3;
-  clearDomainSession();
-  if (!drainDeviceIrq() || !glueClocked() || !gGadget.quiesceForHandoff()) {
-    gGadget.abandonSession();
-    parkPowerState();
-    note("usb-a2b release REFUSED: device quiescence unconfirmed; host cannot borrow");
-    handoffSet(kHoUnsafe);
+  if (!quiesceDeviceIrq(250) || !controllerAwake() || !glueClocked() || !gGadget.quiesceForHandoff()) {
+    note("usb-a2b release deferred: device quiescence unconfirmed; continuing device service");
     return false;
   }
+  clearDomainSession();
+  drainDeviceIrq();   // quiesced above, with no new selector able to enter
   gHandoffReleases++;
   gHal.note("hand-off: released to PianoUsbHost (%u): DCTL %08x DSTS %08x (halted); the console keeps its log for the replay",
             gHandoffReleases, gHal.rd(DCTL), gHal.rd(DSTS));
@@ -2689,7 +2679,7 @@ bool takeoverRetry(bool coldStart, bool prepared = false)
 // host sees a detach), the test hook if asked, the state read and reported, the cold start and the takeover.
 cold::RestartResult coldRestart(uint32_t sim, const char *why)
 {
-  const auto result = cold::restartAfterIrqDrain([] { return quiesceDeviceIrq(1000); }, [&] {
+  const auto result = cold::restartAfterIrqDrain([] { return quiesceDeviceIrq(1000) && controllerAwake(); }, [&] {
     note("cold restart (%s): stopping the device, then%s the cold start and the takeover", why, sim ? " the test hook," : "");
     if (glueClocked()) gGadget.halt(100);
     gGadget.abandonSession();
@@ -2699,7 +2689,7 @@ cold::RestartResult coldRestart(uint32_t sim, const char *why)
     return false;
   });
   if (result == cold::RestartResult::deferred)
-    note("cold restart (%s) deferred: interrupt still in flight; keeping the gadget running", why);
+    note("cold restart (%s) deferred: IRQ drain or awake state unconfirmed; keeping the gadget intact", why);
   gWatch.restarted(nowNs() / 1000000);
   return result;
 }
@@ -2773,9 +2763,10 @@ void usbThread(void *prepared, wait_result_t)
   bool kicked = false, faultParked = false;
   for (;;) {
     const uint32_t seen = gWake.now();   // before the pass: a kick during it ends the wait at once
-    if (!sleepStep()) {   // a system sleep without a host kept, or the glue unclocked at the wake: the core is not touched
+    if (!sleepStep()) {
       piano_usb_log_select(false, gLog.msgbuf);
-      gWake.wait(seen);   // setPowerState(kOn) kicks this generation
+      if (gSleepWakePending) gWake.wait(seen, 100);   // only GCC and drain checks while clocks are late
+      else gWake.wait(seen);
       continue;
     }
     const bool clocked = glueClocked();
@@ -2821,20 +2812,18 @@ void usbThread(void *prepared, wait_result_t)
           handoffDecide(__atomic_load_n(&gHandoffState, __ATOMIC_ACQUIRE), kAskRelease) == HandoffDo::release;
       const bool released = releasing && handoffRelease();
       handoffReplaceAsk(gHandoffAsk, kReleaseInFlight, kAskState);
-      if (releasing) {
+      if (released) {
         gRecovery.clear();
         faultParked = false;
-        if (!released) { handoffPark(); continue; }
         handoffPark();
         lastReport = nowNs();
         lastActivity = lastEvent = lastReport / 1000000;
         continue;
       }
     }
-    const bool kept = gSleep.state() == SleepState::kept;   // until the freeze: polled, the interrupt left masked
     if (!clocked) gGadget.markWedged("glue clocks off", 0);
     // A UCSI-confirmed USB-C detach (UsbcPresence.h): before the wedge's early return, so a detach gives the recovery its budget back.
-    followPort(!kept && clocked && gSleep.state() == SleepState::awake && controllerAwake());
+    followPort(clocked && controllerAwake());
     const unsigned events = clocked ? gGadget.poll() : 0;
     // A real SET_CONFIGURATION ends the previous run of recovery attempts.
     if (gRecovery.attempts() && !gGadget.wedged() && gGadget.configured()) {
@@ -2844,21 +2833,21 @@ void usbThread(void *prepared, wait_result_t)
     }
     const LogPumpResult log = gGadget.wedged() ? LogPumpResult{} : logPump();
     gGadget.pump();
-    gGadget.tick(!kept && clocked && controllerAwake());   // the suspended-link reconnect never runs in a sleep's kept state
-    if (!kept && gWedgeSimAtMs && nowNs() / 1000000 >= gWedgeSimAtMs) {
+    gGadget.tick(clocked && controllerAwake(), [] { return quiesceDeviceIrq(0) && controllerAwake() && glueClocked(); });
+    if (gWedgeSimAtMs && nowNs() / 1000000 >= gWedgeSimAtMs) {
       gWedgeSimAtMs = 0;
       gGadget.markWedged("simulated: piano-usb-wedge-sim, as a timed-out endpoint command", gArgs.wedgeSim);
     }
     if (gGadget.wedged()) {
-      if (irqMode()) irqOff("controller fault");
+      const bool drained = quiesceDeviceIrq(0);
       if (!faultParked) {
         gGadget.abandonSession();   // drops carrier and flushes the TX/RX queues without touching DMA
         clearDomainSession();
         faultParked = true;
       }
       gTier = UsbTier::idle;
-      if (kept) {
-        gWake.wait(seen);   // PM ON restarts the pass; no controller recovery while asleep
+      if (!drained) {
+        gWake.wait(seen, 20);
         continue;
       }
       if (clocked && gRecovery.exhausted() && gGadget.deviceRole())
@@ -2912,7 +2901,7 @@ void usbThread(void *prepared, wait_result_t)
     a.sinceEventMs = now - lastEvent;
     gTier = usbTier(a);
     ++passes[unsigned(gTier)];
-    const bool useIrq = irqMode() && !kept;
+    const bool useIrq = irqMode();
     const bool logNeedsPoll = gLog.ok && !gLog.eventWake && (gLines[0] & 1) && __atomic_load_n(&gLive, __ATOMIC_ACQUIRE);
     const uint32_t fallback = usbPeriodMs(gTier, useIrq, !logNeedsPoll);
     // LogCursor samples a racing writer twice. Follow up once its 1 ms settle window elapses.
@@ -2920,7 +2909,7 @@ void usbThread(void *prepared, wait_result_t)
     uint32_t period = settle ? uint32_t(LogCursor::kSettleUs / 1000) : fallback;
     bool fallbackWait = !settle;
     // Honor the monitor's scheduled cold restart even when the control transfer has gone quiet.
-    if (!kept && __atomic_load_n(&gColdAsk, __ATOMIC_ACQUIRE)) {
+    if (__atomic_load_n(&gColdAsk, __ATOMIC_ACQUIRE)) {
       const uint64_t due = __atomic_load_n(&gColdAskAtMs, __ATOMIC_RELAXED);
       if (due <= now + period) {
         period = due > now ? uint32_t(due - now) : 1;
@@ -2928,11 +2917,13 @@ void usbThread(void *prepared, wait_result_t)
       }
     }
     const uint32_t taken = __atomic_load_n(&gIrqTaken, __ATOMIC_ACQUIRE);
-    if (useIrq) {   // pending events assert the level as soon as both masks open
+    IOLockLock(gSleepLock);
+    if (useIrq && gSleepAsk != kAskOff) {   // pending events assert the level as soon as both masks open
       gHal.wr(dwc3::GEVNTSIZ, Layout::kEventBytes);
       gHal.barrier();
       if (!gCompletionLine.armed(coreInterrupt)) gCompletionLine.update(coreInterrupt, [] { return true; });
     }
+    IOLockUnlock(gSleepLock);
     bool woke = gWake.wait(seen, period, fallbackWait);
     if (useIrq && taken == __atomic_load_n(&gIrqTaken, __ATOMIC_ACQUIRE) && deviceIrqPending()) {
       const bool interrupted = gWake.wait(gWake.now(), kCompletionIrqGraceMs, false);
@@ -3458,13 +3449,14 @@ IOReturn PianoDwc3::setPowerState(unsigned long state, IOService *)
   IOLockLock(gSleepLock);
   if (state == pianopower::kOff) {
     if (!gRunning) {
-      gSleep.off(false, false, false);
+      gSleep.off(false, false);
       IOLockUnlock(gSleepLock);
       note("sleep: before the takeover: it runs after the wake");
       return pianopower::kAckNow;
     }
     gSleepAsk = kAskOff;
     const uint32_t seq = ++gSleepSeq;
+    gCompletionLine.quiesce(coreInterrupt);
     IOLockUnlock(gSleepLock);
     usbKick();
     IOLockLock(gSleepLock);
@@ -3478,7 +3470,10 @@ IOReturn PianoDwc3::setPowerState(unsigned long state, IOService *)
     const bool quiesced = done && gSleep.state() == SleepState::quiesced && gSleepHalted;
     IOLockUnlock(gSleepLock);
     setProperty("piano-usb-quiesced", quiesced);
-    if (!done) note("sleep: the USB thread did not answer within 500 ms (it acts at its next pass)");
+    if (!done) {
+      note("sleep: USB quiescence unconfirmed after 500 ms; SPI 133 is masked");
+      pianopower::cancelSystemSleep("PianoDwc3", "USB interrupt or controller quiescence unconfirmed");
+    }
     return pianopower::kAckNow;
   }
   setProperty("piano-usb-quiesced", false);
