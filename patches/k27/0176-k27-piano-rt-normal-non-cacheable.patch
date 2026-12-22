@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Wed, 23 Dec 2026 07:00:00 +0800
+Subject: [PATCH] k27 0176: map real-time DRAM as Normal non-cacheable
+
+VM_WIMG_RT (kIOMapRealTimeCache, IOSurface cache mode 0x700: every
+CAMetalLayer drawable) became Device-GRE memory here, where an unaligned
+access or DC ZVA is an alignment fault whatever SCTLR_EL1.A says. An app
+or a framework that ran an ordinary memcpy over its drawable died with
+EXC_ARM_DA_ALIGN.
+
+XNU uses Device memory for this mode only on Apple cores before
+HAS_UCNORMAL_MEM, whose L1/L2 can hold write-combined lines. Apple's
+27.3 kernel has one path for VM_WIMG_RT and VM_WIMG_WCOMB, Normal
+non-cacheable for DRAM. Oryon does not cache Normal non-cacheable
+memory, so take the same definition: VM_WIMG_RT is 0x16, its MAIR index
+is the write-combining one (0x44), and bzero_phys may use DC ZVA on it.
+
+HAS_UCNORMAL_MEM itself stays undefined. It also publishes the commpage
+capability that makes WindowServer allocate its surfaces in this mode,
+drops the panic buffer's clean and changes the console mapping.
+HAS_FEAT_XS stays undefined too: the CPUs report XS = 0, where its MAIR
+encodings are reserved; the asserts pin the byte.
+
+An address outside DRAM keeps Device-GRE, and VM_WIMG_IO and the posted
+modes do not change.
+
+SPDX-License-Identifier: APSL-2.0
+
+---
+diff --git a/osfmk/arm/memory_types.h b/osfmk/arm/memory_types.h
+--- a/osfmk/arm/memory_types.h
++++ b/osfmk/arm/memory_types.h
+@@ -41,7 +41,7 @@
+ #define VM_WIMG_POSTED                    (VM_MEM_COHERENT | VM_MEM_NOT_CACHEABLE | VM_MEM_GUARDED | VM_MEM_EARLY_ACK) // 0x27
+ #define VM_WIMG_WTHRU                     (VM_MEM_WRITE_THROUGH | VM_MEM_COHERENT | VM_MEM_GUARDED) // 0xb
+ #define VM_WIMG_WCOMB                     (VM_MEM_NOT_CACHEABLE | VM_MEM_COHERENT) // 0x6
+-#if HAS_UCNORMAL_MEM || APPLEVIRTUALPLATFORM
++#if HAS_UCNORMAL_MEM || APPLEVIRTUALPLATFORM || defined(BCM2837) /* k27 0176: see CACHE_ATTRINDX_RT */
+ #define VM_WIMG_RT                        (VM_WIMG_WCOMB | VM_MEM_RT) // 0x16
+ #else
+ #define VM_WIMG_RT                        (VM_WIMG_IO | VM_MEM_RT) // 0x17
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -6362,6 +6362,14 @@
+ 	return success;
+ }
+ 
++#if defined(BCM2837)
++/* k27 0176: real-time DRAM is write-combining memory plus the RT bit, and its MAIR byte is Normal non-cacheable. The byte also
++ * refuses HAS_FEAT_XS, whose encodings (0x40 here) are reserved on SM8750: ID_AA64ISAR1_EL1.XS is 0 on all eight CPUs. */
++_Static_assert(VM_WIMG_RT == (VM_WIMG_WCOMB | VM_MEM_RT), "k27 0176: VM_WIMG_RT is write-combining plus RT");
++_Static_assert(CACHE_ATTRINDX_RT == CACHE_ATTRINDX_WRITECOMB, "k27 0176: the real-time index is the write-combining one");
++_Static_assert(MAIR_WRITECOMB == 0x44, "k27 0176: write-combining is Normal non-cacheable without FEAT_XS");
++#endif
++
+ MARK_AS_PMAP_TEXT static pt_entry_t
+ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
+ {
+diff --git a/osfmk/arm64/loose_ends.c b/osfmk/arm64/loose_ends.c
+--- a/osfmk/arm64/loose_ends.c
++++ b/osfmk/arm64/loose_ends.c
+@@ -377,7 +377,7 @@
+ 		case VM_WIMG_WCOMB:
+ 		case VM_WIMG_INNERWBACK:
+ 		case VM_WIMG_WTHRU:
+-#if HAS_UCNORMAL_MEM || APPLEVIRTUALPLATFORM
++#if HAS_UCNORMAL_MEM || APPLEVIRTUALPLATFORM || defined(BCM2837)
+ 		case VM_WIMG_RT:
+ #endif
+ #if HAS_MTE
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -1834,11 +1834,17 @@
+ 
+ #endif /* HAS_FEAT_XS */
+ 
+-#if HAS_UCNORMAL_MEM || APPLEVIRTUALPLATFORM
++/*
++ * k27 0176: the real-time mode of DRAM is Normal non-cacheable on SM8750, as in Apple's 27.3 kernel. The Device-GRE case is
++ * for Apple cores whose L1/L2 can hold write-combined lines; Oryon follows the architecture, so the write-combining
++ * attribute is already uncached, and Device memory faults on every unaligned access an app makes to its drawable.
++ * HAS_UCNORMAL_MEM stays undefined: it also sets the commpage capability that switches WindowServer's surfaces to this mode.
++ */
++#if HAS_UCNORMAL_MEM || APPLEVIRTUALPLATFORM || defined(BCM2837)
+ #define CACHE_ATTRINDX_RT CACHE_ATTRINDX_WRITECOMB
+ #else
+ #define CACHE_ATTRINDX_RT CACHE_ATTRINDX_POSTED_COMBINED_REORDERED
+-#endif /* HAS_UCNORMAL_MEM || APPLEVIRTUALPLATFORM */
++#endif /* HAS_UCNORMAL_MEM || APPLEVIRTUALPLATFORM || defined(BCM2837) */
+ 
+ #if HAS_MTE
+ #define CACHE_ATTRINDX_MTE                       CACHE_ATTRINDX_RESERVED
