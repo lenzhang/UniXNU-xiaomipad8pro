@@ -5,12 +5,19 @@
 namespace {
 
 enum DirectScheduleMetric {
-    scheduleWait, readyToScheduled, pollLate, groupTailLag, scheduleMetricCount
+    scheduleWait, readyToScheduled, pollLate, groupTailLag, scheduleApiWait, scheduleMetricCount
 };
 constexpr const char* directScheduleNames[] = {
     "surface_schedule_wait_us", "surface_ready_to_scheduled_us",
-    "retire_poll_late_us", "retire_group_tail_lag_us"
+    "retire_poll_late_us", "retire_group_tail_lag_us", "wait_until_scheduled_us"
 };
+enum class DirectScheduleReason : unsigned {
+    unknown, existingIssue, declaredIssue, undeclaredWrites, sideCompute, staging, cpuAcquire, count
+};
+constexpr const char* directScheduleReasonNames[] = {
+    "unknown", "existing_issue", "declared_issue", "undeclared_writes", "side_compute", "staging", "cpu_acquire"
+};
+static_assert(std::size(directScheduleReasonNames) == unsigned(DirectScheduleReason::count));
 constexpr std::array<uint64_t, 9> directScheduleLimits = {
     250, 500, 1000, 2000, 4000, 8000, 16000, 33000, 100000
 };
@@ -41,6 +48,7 @@ struct DirectScheduleHistogram {
 struct DirectScheduleStats {
     DirectScheduleHistogram hist[scheduleMetricCount];
     std::atomic<uint64_t> atEntry{0}, atIssue{0}, failed{0}, atRetire{0}, missingEndpoint{0};
+    std::atomic<uint64_t> reasons[unsigned(DirectScheduleReason::count)]{};
 };
 
 DirectScheduleStats directScheduleStats[directScheduleClasses];
@@ -108,6 +116,8 @@ extern "C" int piano_direct_schedule_stats(unsigned cohort, char* out, size_t si
            U(stats.atEntry.load(std::memory_order_relaxed)), U(stats.atIssue.load(std::memory_order_relaxed)),
            U(stats.failed.load(std::memory_order_relaxed)), U(stats.atRetire.load(std::memory_order_relaxed)),
            U(stats.missingEndpoint.load(std::memory_order_relaxed)));
+    for (unsigned i = 0; i < std::size(directScheduleReasonNames); ++i)
+        append(" %s=%llu", directScheduleReasonNames[i], U(stats.reasons[i].load(std::memory_order_relaxed)));
     for (unsigned metric = 0; metric < scheduleMetricCount; ++metric) {
         const auto& h = stats.hist[metric];
         std::array<uint64_t, directScheduleLimits.size() + 1> buckets;

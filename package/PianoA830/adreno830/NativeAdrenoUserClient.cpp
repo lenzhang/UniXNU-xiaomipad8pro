@@ -944,8 +944,8 @@ IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
         request->reserved)return SUBMIT_REFUSE(Count,kIOReturnBadArgument,request->reserved);
     if(request->queue>=NativeAdrenoAbiMaxQueues || !queues_[request->queue].active)
         return SUBMIT_REFUSE(Queue,kIOReturnBadArgument,request->queue);
-    /* No CPU wait for an earlier fence (ARCHITECTURE 4.13.3): the one ring completes in order and every framed submission starts with
-     * the BR/BV sync and a cache flush, so an issued fence is already satisfied by ring order. Only a fence never issued is refused. */
+    /* No CPU wait for an earlier fence: the one ring frames work in issue order, with context-entry cache maintenance
+     * and same-context BR/BV ordering. WaitFence on the CPU separately checks exact recovery outcomes. */
     const IOReturn waitable=validateWaitFence(request->wait_fence);
     if(waitable)return SUBMIT_REFUSE(WaitFence,waitable,request->wait_fence);
     if(const IOReturn status=resumeConnection())return status;
@@ -960,6 +960,8 @@ IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
     }
     uint32_t fence=0,retry=0;
     used_=true;
+    const NativeAdrenoSubmit::SurfaceWrites writes{&native_adreno_surface_fence_table,surface_pas_,surface_count_,
+        surface_manifest_ && surface_complete_};
 #ifdef ADRENO830_MACOS
     NativeAdrenoSubmitRefusal refused{};refused.index=UINT32_MAX;
 #endif
@@ -968,7 +970,7 @@ IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
 #ifdef ADRENO830_MACOS
         ,&refused
 #endif
-        ,status_,{window_start_,window_bytes_});
+        ,status_,{window_start_,window_bytes_},&writes);
     if(status==NativeAdrenoSubmitRetry)retry_fence_=retry;
 #ifdef ADRENO830_MACOS
     if(status) {
@@ -982,9 +984,6 @@ IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
 #endif
     if(status)return status;
     reply->fence=fence;
-    /* Per-surface fence: a manifest's write set with this fence; any other submit may have written anywhere. */
-    if(surface_manifest_)native_adreno_surface_fence_table.record(surface_pas_,surface_count_,surface_complete_,fence);
-    else native_adreno_surface_fence_table.record(nullptr,0,false,fence);
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoUserClient::attachTimer(const NativeAdrenoTimer *timer)

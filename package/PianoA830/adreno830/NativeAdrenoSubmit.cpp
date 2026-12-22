@@ -2,6 +2,7 @@
 #include "NativeAdrenoSubmit.h"
 #include "NativeAdrenoABI.h"
 #include "NativeAdrenoFenceSeq.h"
+#include "NativeAdrenoSurfaceFence.h"
 #include "A830Regs.h"
 #include "AdrenoPM4.h"
 #include "Adreno830Status.h"
@@ -263,7 +264,7 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
 #ifdef ADRENO830_MACOS
     ,NativeAdrenoSubmitRefusal *refusal
 #endif
-    ,const NativeAdrenoStatus *owner,NativeAdrenoSubmitScope scope)
+    ,const NativeAdrenoStatus *owner,NativeAdrenoSubmitScope scope,const SurfaceWrites *writes)
 {
     if(!fence)return SUBMIT_REFUSE(Other,kIOReturnBadArgument);
     *fence=0;
@@ -403,6 +404,9 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
         while(value32>seen &&
               !__atomic_compare_exchange_n(&adreno830_gap_jobs_peak,&seen,value32,true,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
     }
+    /* Publish the display write record before another submit or recovery can acquire this ring's lock. The entries are
+     * page keys and fence values only. Their lifetime does not extend the lifetime of any import or VM mapping. */
+    if(writes)writes->table->record(writes->pages,writes->count,writes->complete,value);
     *fence=value;
     return kIOReturnSuccess;
 }

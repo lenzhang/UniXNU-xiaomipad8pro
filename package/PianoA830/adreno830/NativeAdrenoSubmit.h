@@ -5,6 +5,8 @@
 #include "NativeAdrenoVm.h"
 #include "NativeAdrenoStatus.h"
 
+struct NativeAdrenoSurfaceFenceTable;
+
 /* IBs of one submission: a whole frame, so the ring prologue (cache flush, idle wait, thread switch) runs once per frame. */
 enum : size_t {NativeAdrenoSubmitMaxBuffers=128};
 /* Job slots of the one shared ring (ARCHITECTURE 5.4): every client range (queue / NativeAdrenoSubmitRangeQueues = 0..31, the
@@ -217,6 +219,12 @@ public:
     uint64_t querySurfaceGen() const;
     void lock(NativeAdrenoSubmitLock which) const {if(locks_.lock)locks_.lock(locks_.cookie,which);}
     void unlock(NativeAdrenoSubmitLock which) const {if(locks_.unlock)locks_.unlock(locks_.cookie,which);}
+    struct SurfaceWrites {
+        NativeAdrenoSurfaceFenceTable *table;
+        const uint64_t *pages;
+        uint32_t count;
+        bool complete;
+    };
     /* One submission into the ring for client range queue / NativeAdrenoSubmitRangeQueues (0..NativeAdrenoSubmitRanges - 1, i.e. 0..63;
      * queue is bookkeeping, it never reorders). Returns:
      *   kIOReturnSuccess, *fence nonzero;
@@ -235,7 +243,7 @@ public:
 #ifdef ADRENO830_MACOS
         ,NativeAdrenoSubmitRefusal *refusal=nullptr
 #endif
-        ,const NativeAdrenoStatus *owner=nullptr,NativeAdrenoSubmitScope scope={});
+        ,const NativeAdrenoStatus *owner=nullptr,NativeAdrenoSubmitScope scope={},const SurfaceWrites *writes=nullptr);
     bool queueOutstanding(uint32_t queue) const;
     /* Queues [first, first+count): whether any of their jobs is outstanding, and a wait for every one of them (oldest first) that
      * leaves other queues' jobs alone. Each client of the shared ring owns one such range. The waits poll with the clock's idle hook
