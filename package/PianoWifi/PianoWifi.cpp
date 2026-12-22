@@ -7754,7 +7754,8 @@ __attribute__((noinline)) uint64_t txMapPacket(const NetFrame &frame, DpTxBuf &s
       const size_t toBoundary = iova::kPageBytes - inPage;
       const uint32_t span = uint32_t(bytes - done < toBoundary ? bytes - done : toBoundary);
       const uint64_t pa = mbuf_data_to_physical(at);
-      if (pa % iova::kPageBytes != inPage || !pianoram::pageManaged(pa - inPage) || !run.append(pa, span, limit)) return 0;
+      if (!pa || (pa & (iova::kPageBytes - 1)) != inPage || !pianoram::pageManaged(pa - inPage) || !run.append(pa, span, limit))
+        return 0;
       done += span;
     }
     writeDmaCacheLines<false>(data, bytes, dmaCacheLineBytes());
