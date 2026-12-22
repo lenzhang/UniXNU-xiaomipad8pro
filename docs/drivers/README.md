@@ -49,7 +49,8 @@ with Night Shift routing and native panel sleep off. Display, EFI memory, batter
   [144 Hz bandwidth and MM0 vote](dpu-m3-bandwidth.md), [DPU clock and DRV-2 readback](dpu-clkread.md), [120 Hz composition throughput](m120-throughput.md) and
   [drawable presentation feedback](presented-time.md); [27.3 120 Hz swap / frame-info static analysis](m120-swap-frameinfo-analysis.md) (both fix-image gates HOLD).
 - **Direct scanout.** [B1 fullscreen and two-plane design](dpu-direct-scanout-design.md) and the installed `detach-diag` gate.
-- **Display colour and power.** [M4 Night Shift PCC](dpu-m4-pcc-colour.md) and [M5 panel sleep and wake](dpu-m5-analysis.md).
+- **Display colour and power.** [M4 Night Shift PCC](dpu-m4-pcc-colour.md), [internal display DDR vote](display-ddr-vote.md) and
+  [M5 panel sleep and wake](dpu-m5-analysis.md).
 - **Storage and memory.** [Data concurrency and durability](data-store-m4-m5.md), [APFS write-back eligibility](m5-apfs.md),
   [RAM16G GPU memory](ram-extra.md), [GPU tier workload and crash analysis](ram16g-tier-crash.md) and [RAM16G ownership proof](ram16g-owners.md).
 - **Audio and video.** [Audio duplex and input wake](audio-duplex.md), [VideoToolbox cancellation analysis](video-hevc-cancel.md),
