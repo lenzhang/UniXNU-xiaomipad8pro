@@ -402,13 +402,14 @@ static void testAggregateLimit()
     return phyChoose(n, wish, 2, five, n.freq, PhyWish160{}, he);
   };
   auto checkWire = [&](const PhyChoice &c, uint32_t expected) {
-    PeerAssoc a;
-    a.maxMpdu = c.maxMpdu;
-    WmiWriter w;
-    uint8_t buf[1024];
-    const uint32_t len = assocBuildPeerAssoc(w, buf, sizeof buf, a);
+    Sta sta;
+    sta.phy = c;
+    sta.choice.net = n;
+    sta.choice.band5 = n.freq >= 5000;
+    CHECK(stadetail::postPeerAssoc(sta));
     uint32_t size = 0;
-    const uint8_t *cmd = len ? wmiFind(buf + kWmiCmdHeaderBytes, len - kWmiCmdHeaderBytes, kWmiTagPeerAssocCmd, &size) : nullptr;
+    const uint8_t *cmd = sta.outLength ? wmiFind(sta.out + kWmiCmdHeaderBytes, sta.outLength - kWmiCmdHeaderBytes,
+                                                kWmiTagPeerAssocCmd, &size) : nullptr;
     CHECK(cmd && size == kWmiPeerAssocWords * 4 && wmiGet(cmd, 9) == expected);
   };
   const PhyChoice ht = choose(kPhyHt, true);
@@ -423,6 +424,12 @@ static void testAggregateLimit()
     CHECK(c.he && c.maxMpdu == (1u << (20 + ext)) - 1);
     checkWire(c, (1u << (20 + ext)) - 1);
   }
+  n.vhtOpSeen = false;
+  wr32(n.vhtCap, 5u << kDot11VhtCapAmpduShift);
+  n.heCap[3] = 0;
+  const PhyChoice noVhtOperation = choose(kPhyVht, true);
+  CHECK(noVhtOperation.he && noVhtOperation.maxMpdu == 262143);
+  checkWire(noVhtOperation, 262143);
   n.freq = 2412;
   n.vhtCapSeen = n.vhtOpSeen = false;
   for (unsigned ext = 0; ext <= 3; ++ext) {

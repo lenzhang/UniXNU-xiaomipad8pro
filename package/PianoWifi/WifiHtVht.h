@@ -211,6 +211,12 @@ inline WmiHePpe hePpeUnpack(const uint8_t *in, uint32_t bytes)
 }
 }  // namespace phydetail
 
+inline uint32_t vhtAmpduBytes(uint32_t cap)
+{
+  const uint32_t exponent = (cap & kDot11VhtCapAmpduMask) >> kDot11VhtCapAmpduShift;
+  return (1u << (13 + exponent)) - 1;
+}
+
 // The choice: `wish` the most wanted (kPhyLegacy, kPhyHt, kPhyVht), `chains` this radio's (1 or 2), `band5` and `freq` the
 // channel's. HT needs the network's HT capability and operation elements and WMM; VHT needs 5 GHz and its VHT capability and
 // operation elements as well. 40 MHz needs the network's HT operation to name a secondary channel and its HT capability to allow
@@ -296,8 +302,7 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
     c.kind = kPhyVht;
     c.peerFlags |= kWmiPeerFlagVht;
     c.vhtCaps = apVht;
-    const uint32_t vhtAmpdu = (apVht & kDot11VhtCapAmpduMask) >> kDot11VhtCapAmpduShift;
-    const uint32_t vhtMax = (1u << (13 + vhtAmpdu)) - 1;
+    const uint32_t vhtMax = vhtAmpduBytes(apVht);
     if (vhtMax > c.maxMpdu) c.maxMpdu = vhtMax;
     const uint16_t rxLimited = vhtLimit(apRxMap, kOwnVhtMcsMap);
     const unsigned vhtStreams = mapStreams(rxLimited);
@@ -373,11 +378,16 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
   c.kind = kPhyHe;
   c.he = true;
   c.peerFlags |= kWmiPeerFlagHe;
-  // HE MAC capability byte 3, bits 4:3. Zero keeps the earlier HT/VHT limit.
+  // HE MAC capability byte 3, bits 4:3. Zero uses the legacy capability,
+  // including VHT when the HE Operation element supplies the channel width.
   const uint32_t ampduExtension = (net.heCap[3] >> 3) & 3;
+  const bool vhtCap = five && net.vhtCapSeen;
   if (ampduExtension) {
-    const uint32_t base = five && net.vhtCapSeen ? 20 : 16;
+    const uint32_t base = vhtCap ? 20 : 16;
     c.maxMpdu = (1u << (base + ampduExtension)) - 1;
+  } else if (vhtCap) {
+    const uint32_t vhtMax = vhtAmpduBytes(get32(net.vhtCap));
+    if (vhtMax > c.maxMpdu) c.maxMpdu = vhtMax;
   }
   c.phyMode = !five ? (c.bw40 ? kWmiModeHe40G : kWmiModeHe20G)
                     : c.bw160 ? kWmiModeHe160 : c.bw80 ? kWmiModeHe80 : c.bw40 ? kWmiModeHe40 : kWmiModeHe20;
