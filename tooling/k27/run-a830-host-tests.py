@@ -7,12 +7,15 @@ firmware pins, twice: as upstream builds them and with -DADRENO830_MACOS (the ma
 
 The sources are staged into OUT/src/adreno830 next to OUT/src/UniXNU/kits with links to package/PianoA830/kits. For test_a830votes,
 the wrapper stages the AdrenoFirmware kit at the unixnu.lock pin, as CI does. It uses a matching local checkout when available
-or fetches into OUT/kits. Use --adreno-firmware or ADRENO_FIRMWARE_KIT to supply a checkout explicitly. Known differences on piano,
-reported as KNOWN and not as failures:
+or fetches into OUT/kits. Use --adreno-firmware or ADRENO_FIRMWARE_KIT to supply a checkout explicitly.
+
+Known differences on piano, reported as KNOWN and not as failures:
   test_sha256 gen80000_{sqe,aqe,zap}: the test also requires the image to equal Adreno830's built-in pin table
       (NativeAdrenoFirmware.cpp), which is the 13T's; nothing in the driver uses that table (S0 checks the board's pins, which are
       piano's). The GMU image is identical to the 13T's and passes in full.
-  test_a830regs: compares A830Regs.h with upstream's docs/inputs/regs Mesa export, which the published Adreno830 does not carry.
+test_a830regs is the host runner's expected skip (needs upstream docs/inputs/regs (not published)); it is not a failure to
+report as known.
+
 test_userclient runs whole in both passes since 2026-11-12: its iPadOS client lists and upstream's 16 GiB window layout are left out of
 the ADRENO830_MACOS pass (the macOS lists have their structural check, macos_lists below: every entry matches as proc_selfname gives
 it, at 16 and 19 characters; the large list is part of the grant list; WindowServer is granted and is not a large client; iPadOS's
@@ -37,7 +40,6 @@ KNOWN = {
     'test_sha256 gen80000_sqe.fw': "13T's built-in pin table (test only)",
     'test_sha256 gen80000_aqe.fw': "13T's built-in pin table (test only)",
     'test_sha256 gen80000_zap.mbn': "13T's built-in pin table (test only)",
-    'test_a830regs': 'needs upstream docs/inputs/regs (not published)',
 }
 
 

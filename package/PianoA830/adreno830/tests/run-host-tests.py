@@ -138,6 +138,13 @@ EXPECTED_FAIL = {}
 # Tests of code the architecture retired. Their files are gone (test_gmuconfig, test_gmuplatform, test_gpu, test_irq,
 # test_cpinit were deleted with the code); a test listed here would be reported as SKIP.
 RETIRED = {}
+# Tests expected to skip until their comparison input is published: reported as SKIP with the reason instead of
+# running to failure. test_a830regs compares A830Regs.h with upstream's docs/inputs/regs Mesa export, which the
+# published Adreno830 does not carry; a local docs/inputs/regs with both exports still runs it.
+EXPECTED_SKIP = {
+    'test_a830regs': 'needs upstream docs/inputs/regs (not published)',
+}
+EXPECTED_SKIP_FILES = ('a8xx_regs.txt', 'a8xx_gmu_regs.txt')
 
 
 def run(command, **kw):
@@ -295,6 +302,10 @@ def main():
             continue
         if name in args.skip:
             print(f'SKIP {name}: requested by --skip')
+            runner.skipped.append(name)
+            continue
+        if name in EXPECTED_SKIP and not all((ROOT / 'docs/inputs/regs' / file).is_file() for file in EXPECTED_SKIP_FILES):
+            print(f'SKIP {name}: {EXPECTED_SKIP[name]}')
             runner.skipped.append(name)
             continue
         if name in RETIRED:
