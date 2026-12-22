@@ -29,12 +29,12 @@ python3 "$D/tooling/firmware/check-kext-fwsets.py" "$O/gen"
 "$D/package/include/tests/run.sh"   # PianoWcnRails.h: the rails shared with PianoBluetooth (docs/drivers/bluetooth.md section 7)
 # WifiQrtr.c (the copy of PianoPower's QRTR codec) is a C source: the level 5 test links its object.
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -c "$P/WifiQrtr.c" -o "$O/host-tests/WifiQrtr.o"
-for t in user_control_host wifi_host qmi_host assoc_host profile_host sta_host dp_host dp_cache_host dma_layout_host phy_host width_host ba_host aspm_host poll_backoff_wifi_host deaf_join_host reg11d_host rpmh_irq_only_host; do
+for t in user_control_host wifi_host qmi_host assoc_host profile_host sta_host dp_host dp_cache_host dma_layout_host phy_host width_host ba_host aspm_host poll_backoff_wifi_host deaf_join_host reg11d_host rpmh_irq_only_host wow_host; do
   EXTRA=; [ "$t" = qmi_host ] && EXTRA="$O/host-tests/WifiQrtr.o"
   "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$D/package/include" -I "$O/gen" "$P/tests/$t.cpp" $EXTRA -o "$O/host-tests/$t"
   "$O/host-tests/$t" || { echo "Error: PianoWifi host tests failed ($t)" >&2; exit 1; }
 done
-for t in bringup_host msix_host net_host wmi_host he_host sae_host rejoin_regdb_model_host tx_pull_host wifi_reo_wmi_stress_host addba_churn_host wifi_conn_monitor_host dp_host dp_cache_host dma_layout_host; do
+for t in bringup_host msix_host net_host wmi_host he_host sae_host rejoin_regdb_model_host tx_pull_host wifi_reo_wmi_stress_host addba_churn_host wifi_conn_monitor_host dp_host dp_cache_host dma_layout_host wow_host; do
   "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
     -I "$P" -I "$D/package/include" -I "$O/gen" "$P/tests/$t.cpp" -o "$O/host-tests/$t"
   "$O/host-tests/$t" || { echo "Error: PianoWifi host tests failed ($t)" >&2; exit 1; }
