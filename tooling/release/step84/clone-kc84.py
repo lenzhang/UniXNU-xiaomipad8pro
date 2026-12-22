@@ -45,6 +45,9 @@ ALLOWED = (
     'package/PianoInput/',
     # Step 88 (12-22): sol-fix-dp-observe-p1-1222 d46a5e146 (DisplayPort observation) and the usb-return PianoDp hand-off
     'package/PianoDp/',
+    # Proof C1 (12-22): the GPU/display integration and its leftover removal change the A830 host-test runner (it gates the kext
+    # build, adds no KC content), the M2 sleep boot-argument tool (ESP profile, not the KC) and the PM test-image builder
+    'tooling/k27/run-a830-host-tests.py', 'tooling/k273/m2-sleep-args.py', 'tooling/k27/build-pm-test-images.sh',
 )
 # Step 85k U1 (sol-fix-usb-log-pump): k27 0171 adds the kernel's USB log-wake producer. A KC that takes it must link a kernel built
 # with it: these paths pass only with KC84_KERNEL (a daily-kernel.sh build of the same TIP, strip -S), which replaces K-beta1.
