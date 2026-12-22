@@ -971,7 +971,6 @@ struct Board {
     pixLast[0] = uint8_t(Y);
     pixLast[1] = uint8_t(std::clamp(128 + (-173 * R - 339 * G + 512 * B) / 1024, 0, 255));
     pixLast[2] = uint8_t(std::clamp(128 + (512 * R - 429 * G - 83 * B) / 1024, 0, 255));
-    cachedPage = ~0ull;
     (void)width;
     pixLastAmp = 0;
     if (rear && pixLensPeak >= 0 && (focusWriteAt.empty() || now - focusWriteAt.back() >= 25000)) {
@@ -1079,20 +1078,22 @@ struct Board {
     }
     return 0;   // unmatched: USFCFG faults it
   }
-  uint64_t cachedPage = ~0ull, cachedPa = 0;   // one 4 KiB page's translation (a frame's writes walk the pages in order)
-  void dmaWrite(uint64_t bus, uint8_t byte)
+  // A line of a frame through the SMMU, a 4 KiB page at a time.
+  void dmaWrite(uint64_t bus, const uint8_t *from, uint64_t bytes)
   {
-    if ((bus >> 12) != cachedPage) {
-      cachedPage = bus >> 12;
-      cachedPa = smmuTranslate(cachedPage << 12);
+    while (bytes) {
+      const uint64_t n = std::min<uint64_t>(bytes, 4096 - (bus & 0xfff));
+      const uint64_t page = smmuTranslate(bus & ~0xfffull), pa = page + (bus & 0xfff);
+      if (page && pa >= memPa && pa + n <= memPa + mem.size()) {
+        std::memcpy(&mem[pa - memPa], from, n);
+      } else {
+        ++smmuFaults;
+        if (page) violations.push_back("a write master store outside the frame buffer");
+      }
+      bus += n;
+      from += n;
+      bytes -= n;
     }
-    const uint64_t pa = cachedPa ? cachedPa + (bus & 0xfff) : 0;
-    if (!pa || pa < memPa || pa >= memPa + mem.size()) {
-      ++smmuFaults;
-      if (pa && (pa < memPa || pa >= memPa + mem.size())) violations.push_back("a write master store outside the frame buffer");
-      return;
-    }
-    mem[pa - memPa] = byte;
   }
   // One frame: the colour bars (the rear's test pattern) or a flat grey scene, RAW10 MIPI-packed, the lines unpadded (or padded to
   // 16 bytes with framePadded), written through the SMMU at the latched address; SOF/EOF, BUF_DONE, RUP_DONE.
@@ -1102,7 +1103,6 @@ struct Board {
     const unsigned width = rear ? kRearL3Width : kFrontL3Width, height = (rear ? kRearL3Height : kFrontL3Height) + extraLines;
     irqRaise(kCsidIrqLite, 0, 0, kRdiInputSof | kRdiCamifSof | (rupPending ? kRdiRupDone : 0));
     rupPending = false;
-    cachedPage = ~0ull;   // the SMMU may have changed since the last frame
     if (aupFifo.empty()) {
       ++framesDropped;
       return;
@@ -1118,9 +1118,11 @@ struct Board {
     const uint64_t lit = scene[si] * eg / 1000;
     const unsigned sceneValue = sceneBlack ? 64 : scene[si] ? unsigned(64 + (lit > 959 ? 959 : lit)) : 300;
     const unsigned highlightValue = unsigned(64 + std::min<uint64_t>(highlightScene * eg / 1000, 959));
-    for (unsigned y = 0; y < height; ++y)
+    std::vector<uint8_t> rows[2];   // every even line is the same, and every odd one
+    for (unsigned y = 0; y < 2; ++y) {
+      rows[y].resize(bpl);
       for (unsigned x = 0; x < width; x += 4) {
-        uint8_t g[5] = {};
+        uint8_t *g = &rows[y][x / 4 * 5];
         for (unsigned k = 0; k < 4; ++k) {
           const unsigned px = x + k, pos = (y & 1u) * 2 + (px & 1u);
           const unsigned value = px < highlightColumns ? highlightValue : sceneValue;
@@ -1128,8 +1130,9 @@ struct Board {
           g[k] = uint8_t(val >> 2);
           g[4] |= uint8_t((val & 3u) << (2 * k));
         }
-        for (unsigned k = 0; k < 5; ++k) dmaWrite(base + uint64_t(y) * stride + x / 4 * 5 + k, g[k]);
       }
+    }
+    for (unsigned y = 0; y < height; ++y) dmaWrite(base + uint64_t(y) * stride, rows[y & 1].data(), bpl);
     ++framesWritten;
     irqRaise(kCsidIrqLite, 0, kCsidBufRdi0, kRdiInputEof | kRdiCamifEof | (errorAt && framesWritten == errorAt ? errorBits : 0));
   }
@@ -1464,8 +1467,18 @@ struct TestOps {
   std::vector<std::string> notes;
   std::vector<int> steps;
   unsigned gccLocks = 0, gccUnlocks = 0;
+  bool strayIrqs = false;       // (an injection: an interrupt on every line around every access and wait)
+  void strays()
+  {
+    if (strayIrqs)
+      for (unsigned n = 0; n < kCsidIrqCount; ++n) fire(n);
+  }
   uint32_t rd(uint64_t pa) { return b.rd(pa); }
-  void wr(uint64_t pa, uint32_t v, const char *) { b.wr(pa, v); }
+  void wr(uint64_t pa, uint32_t v, const char *)
+  {
+    b.wr(pa, v);
+    strays();
+  }
   void wrQuiet(uint64_t pa, uint32_t v)
   {
     ++b.quietStores;
@@ -1477,6 +1490,7 @@ struct TestOps {
     b.syncSlave(true);
     b.syncSlave(false);
     b.tick();
+    strays();
   }
   // Level 3's additions.
   std::vector<bool> mmBusCalls;
@@ -1559,6 +1573,7 @@ struct TestOps {
   int cancelStep = 0;
   uint64_t cancelAtUs = 0;
   uint64_t liveSequence = 0, liveSOF = 0;
+  bool expectMissing = false;   // (the RAW path loses a frame only when a test makes it)
   std::function<void(const StreamResult &)> liveHook;
   unsigned focusRequest = kPianoCameraFocusUnknown;
   std::vector<std::pair<uint32_t, uint32_t>> focusStates;
@@ -1590,7 +1605,8 @@ struct TestOps {
   void liveFrame(const uint8_t *, const StreamResult &result, uint64_t seq, uint64_t sof, uint64_t missing)
   {
     CHECK(seq > liveSequence && sof > liveSOF);
-    CHECK(missing == 0 && b.aupFifo.empty());
+    CHECK((missing == 0 || expectMissing) && b.aupFifo.empty());
+    pixMissing += missing;
     liveSequence = seq;
     liveSOF = sof;
     ++liveFrames;
@@ -4705,6 +4721,221 @@ static void testPlan()
   CHECK(haveFirst && asFound(before, first, r.plan, r.b));
 }
 
+// ------------------------------------------------------------------------------------------------ the frame interrupt
+// The streams on the CSIDs' interrupt (CameraIrq.h, Stream::onLoop, Stream::recover), for each line: the full CSIDs of both sensors
+// and the lite one with both. The board raises edges only, so a status nobody clears silences the line, as on the hardware.
+struct IrqCase {
+  const char *name;
+  Sensor which;
+  bool pix;
+  unsigned line;
+};
+static const IrqCase kIrqCases[] = {
+  {"rear csid0", Sensor::rear, true, 0},
+  {"front csid1", Sensor::front, true, 1},
+  {"rear csid-lite0", Sensor::rear, false, kCsidIrqLite},
+  {"front csid-lite0", Sensor::front, false, kCsidIrqLite},
+};
+static StreamResult irqRun(L3Rig &r, const IrqCase &k, unsigned frames)
+{
+  if (!r.ops.dmaReserve.ready()) r.ops.reserveDma();
+  r.b.scene[0] = r.b.scene[1] = 20;
+  r.ops.expectMissing = true;   // (the tests that lose none say so)
+  r.ops.liveLimit = frames;
+  StreamOptions o = pixOptions();
+  o.pix = k.pix;
+  const StreamResult res = r.run(k.which, o);
+  for (auto &v : r.b.violations) std::printf("  violation (%s): %s\n", k.name, v.c_str());
+  CHECK(r.b.violations.empty() && r.b.pixRearmed == 0 && r.b.smmuFaults == 0 && !r.ops.irq.armed() && r.ops.irqMasked == 7);
+  return res;
+}
+static bool irqClean(const L3Rig &r, const StreamResult &res)
+{
+  return res.cleanOff && res.bufferFreed && !r.b.wmEnabled() && !r.b.pixWmEnabled() && !r.ops.dmaReserve.busy();
+}
+// Runs `at` once, when the stream has delivered `frame` frames.
+static void atFrame(L3Rig &r, unsigned frame, std::function<void()> at)
+{
+  auto once = [&r, frame, at](const StreamResult &) {
+    if (r.ops.liveFrames == frame) at();
+  };
+  r.ops.liveHook = once;
+  r.ops.pixHook = [once](const uint8_t *, const pix::Geometry &, const StreamResult &res) { once(res); };
+}
+
+static void testIrqFrames()
+{
+  for (const IrqCase &k : kIrqCases) {
+    L3Rig r;
+    const StreamResult res = irqRun(r, k, 40);
+    CHECK(res.ok && irqClean(r, res) && r.ops.liveFrames == 40);
+    // One buffer-done interrupt a frame, all delivered; nothing lost, late or stalled.
+    CHECK(res.irq.done == res.bufDone + res.lateFrames && res.stalls == 0 && res.restarts == 0 && res.irqLost == 0);
+    CHECK(res.irq.empty == 0 && res.irq.offClock == 0 && res.irq.dropped == 0 && res.errorFrames == 0 && res.badFrames == 0);
+    CHECK(r.b.irqEdges[k.line] == res.irq.interrupts);
+    for (unsigned n = 0; n < kCsidIrqCount; ++n) CHECK(n == k.line || r.b.irqEdges[n] == 0);
+    // The work loop sleeps between frames: a few runs a frame (its lens steps included), where polling took 333.
+    CHECK(r.ops.loopRuns <= 4 * res.bufDone);
+    CHECK(r.b.now - r.ops.liveSOF < 400000);
+    if (r.ops.loopRuns > 4 * res.bufDone) std::printf("  %s: %u loop runs for %u frames\n", k.name, r.ops.loopRuns, res.bufDone);
+    CHECK(r.ops.pixMissing == 0);
+    if (k.pix) {
+      CHECK(res.pixNoSlot == 0 && res.pixUnarmed == 0);
+      CHECK(res.sofUs[2] && res.bufUs[2] - res.sofUs[2] == Board::kReadoutUs);   // each stamped when it happened
+    }
+  }
+  // The RAW path's start of frame: its end less the readout (the lite does not report it in time).
+  L3Rig r;
+  std::vector<std::pair<uint64_t, uint64_t>> at;
+  r.ops.liveHook = [&](const StreamResult &) { at.emplace_back(r.ops.liveSOF, r.b.now); };
+  CHECK(irqRun(r, kIrqCases[2], 5).ok && at.size() == 5);
+  for (auto &[sof, now] : at) CHECK(now - sof >= 23000 && now - sof <= 25000);   // measured on the tablet: 24.3 ms (c3r)
+}
+
+// An edge that never arrives: the status stays set, the line high and silent. The stall detector names it, and the restart clears it.
+static void testIrqLost()
+{
+  for (const IrqCase &k : kIrqCases) {
+    L3Rig r;
+    uint64_t lostAt = 0, resumed = 0;
+    atFrame(r, 35, [&] {
+      r.b.irqLose = 1;
+      lostAt = r.b.now;
+    });
+    auto first = k.pix ? r.ops.pixHook : nullptr;
+    const uint64_t seqBefore = 35;
+    std::vector<uint64_t> seqs;
+    const auto note = [&](const StreamResult &) {
+      if (r.ops.liveFrames == 36) {
+        resumed = r.b.now;
+        seqs.push_back(r.ops.liveSequence);
+      }
+    };
+    const auto raw = r.ops.liveHook;
+    r.ops.liveHook = [&](const StreamResult &res) { raw(res), note(res); };
+    if (k.pix) r.ops.pixHook = [&](const uint8_t *p, const pix::Geometry &g, const StreamResult &res) { first(p, g, res), note(res); };
+    const StreamResult res = irqRun(r, k, 45);
+    CHECK(res.ok && irqClean(r, res) && r.ops.liveFrames == 45);
+    CHECK(res.stalls == 1 && res.restarts == 1 && res.irqLost == 1);
+    CHECK(lostAt && resumed > lostAt + 200000 && resumed < lostAt + 1500000);
+    CHECK(r.ops.logIndex("stream stall sensor=") > 0 && r.ops.logIndex("stream restarted sensor=") > r.ops.logIndex("stream stall sensor="));
+    // The gap shows in the numbering: a client sees missing frames, not a frozen sequence.
+    CHECK(seqs.size() == 1 && seqs[0] > seqBefore + 6 && r.ops.pixMissing >= 6);
+  }
+}
+
+// The sensor stops: restarted; one that stops for good fails after two restarts, clean, and the next start works.
+static void testIrqStall()
+{
+  for (const IrqCase &k : kIrqCases) {
+    {
+      L3Rig r;
+      atFrame(r, 10, [&] { r.b.sensorMute = true; });
+      r.ops.stepHook = [&](int step) {
+        if (step == kStepL3Stop) r.b.sensorMute = false;
+      };
+      const StreamResult res = irqRun(r, k, 20);
+      CHECK(res.ok && irqClean(r, res) && res.stalls == 1 && res.restarts == 1 && res.irqLost == 0 && r.ops.liveFrames == 20);
+    }
+    L3Rig r;
+    atFrame(r, 10, [&] { r.b.sensorMute = true; });
+    const StreamResult res = irqRun(r, k, 20);
+    CHECK(!res.ok && res.failure == StreamFailure::frameTimeout && res.failedStep == -kStepL3Stream && irqClean(r, res));
+    CHECK(res.stalls == 3 && res.restarts == 2 && res.irqLost == 0 && !pixelModeFailed(res, r.ops.liveFrames != 0));
+    r.b.sensorMute = false;
+    r.ops.liveHook = {};
+    r.ops.pixHook = {};
+    r.ops.liveFrames = 0;
+    r.ops.liveSequence = r.ops.liveSOF = 0;
+    CHECK(irqRun(r, k, 3).ok);
+    // A guard changed while no frame came is found at the stall, before anything is restarted.
+    L3Rig bad;
+    bad.ops.reserveDma();
+    atFrame(bad, 10, [&] {
+      bad.b.sensorMute = true;
+      std::fill(bad.b.mem.end() - 65536, bad.b.mem.end(), uint8_t(0x19));
+      std::fill(bad.b.mem.begin() + (8 << 20) - 65536, bad.b.mem.begin() + (8 << 20), uint8_t(0x19));
+    });
+    const StreamResult hurt = irqRun(bad, k, 20);
+    CHECK(!hurt.ok && hurt.failure == StreamFailure::guard && hurt.restarts == 0 && !hurt.bufferFreed && bad.ops.dmaReserve.busy());
+  }
+}
+
+// A line that never delivers: found at the reset, before any sensor streams; one that dies in a stream: the restart finds it.
+static void testIrqDead()
+{
+  for (const IrqCase &k : kIrqCases) {
+    L3Rig r;
+    r.b.irqDead = true;
+    const StreamResult res = irqRun(r, k, 5);
+    CHECK(!res.ok && res.failure == StreamFailure::interrupt && res.failedStep == -kStepL3CsidReset && irqClean(r, res));
+    CHECK(res.irqLost >= 1 && r.ops.liveFrames == 0 && r.b.framesWritten + r.b.pixFramesWritten == 0);
+    L3Rig none;
+    none.ops.irqRefuse = true;
+    const StreamResult refused = irqRun(none, k, 5);
+    CHECK(!refused.ok && refused.failure == StreamFailure::interrupt && irqClean(none, refused) && refused.irq.interrupts == 0);
+    L3Rig dies;
+    atFrame(dies, 5, [&] { dies.b.irqDead = true; });
+    const StreamResult late = irqRun(dies, k, 10);
+    CHECK(!late.ok && late.failure == StreamFailure::interrupt && irqClean(dies, late) && late.stalls == 1 && dies.ops.liveFrames == 5);
+  }
+}
+
+// Interrupts at every moment of the teardown and after it, twenty times on one board: the handler touches a register only while the
+// stream holds the block's clocks (the board reports any other access), and nothing is lost for the next start.
+static void testIrqTeardown()
+{
+  for (const IrqCase &k : kIrqCases) {
+    L3Rig r;
+    r.ops.stepHook = [&](int step) { r.ops.strayIrqs = step >= kStepL3Stop || step < kStepL3Bus; };
+    unsigned stray = 0;
+    for (unsigned n = 0; n < 20; ++n) {
+      r.ops.liveFrames = 0;
+      r.ops.liveSequence = r.ops.liveSOF = 0;
+      const StreamResult res = irqRun(r, k, 2);
+      CHECK(res.ok && irqClean(r, res) && res.stalls == 0 && res.irqLost == 0 && res.irq.empty > 0);
+      stray += r.ops.irq.counts().offClock;
+    }
+    CHECK(stray > 1000);   // arrived with the clocks going or gone, and refused
+  }
+}
+
+// Path errors. The full CSID's fatal ones: the frame is not delivered, its slot goes back, the stream goes on (the reference returns
+// such a buffer as an error and re-arms). Its other ones and the lite's are counted, the frame is delivered.
+static void testIrqErrors()
+{
+  for (const IrqCase &k : kIrqCases) {
+    const CsidIrqRegs &q = kCsidIrqs[k.line];
+    for (uint32_t bits = q.errors; bits; bits &= bits - 1) {
+      const uint32_t bit = bits & (0u - bits);
+      const bool fatal = q.fatal & bit;
+      L3Rig r;
+      r.b.errorAt = 5;
+      r.b.errorBits = bit;
+      const StreamResult res = irqRun(r, k, 7);
+      CHECK(res.ok && irqClean(r, res) && r.ops.liveFrames == 7 && res.stalls == 0);
+      CHECK(res.errorFrames == 1 && res.badFrames == unsigned(fatal) && res.rdiErrFirst == bit && res.rdiErrFirstUs);
+      CHECK(res.pixErrFirst == (fatal ? bit : 0));
+      if (k.pix) CHECK(r.ops.pixMissing == unsigned(fatal) && res.bufDone >= 7 + unsigned(fatal) && res.pixNoSlot == 0);
+      if (k.which == Sensor::rear && bits != q.errors) break;   // (the rear's large frames: two bits)
+    }
+  }
+}
+
+// The work loop held up for three seconds: the events queue up, the surplus is counted, and what is left is handled. Not a stall.
+static void testIrqLateLoop()
+{
+  L3Rig r;
+  bool held = false;
+  r.ops.loopHook = [&] {
+    if (held || r.ops.liveFrames != 5) return;
+    held = true;
+    r.ops.udelay(3000000);
+  };
+  const StreamResult res = irqRun(r, kIrqCases[1], 20);
+  CHECK(held && res.ok && irqClean(r, res) && res.stalls == 0 && res.irq.dropped > 0 && r.ops.pixMissing >= 85 && r.ops.liveFrames == 20);
+}
+
 // Every test, in order. camera_host runs them all; `camera_host --part I/N` every N-th from the I-th (0..N-1) and leaves the rest to
 // the other parts, `camera_host NAME...` those whose names contain one of the words (at least one test must match).
 int main(int argc, char **argv)
@@ -4724,7 +4955,8 @@ int main(int argc, char **argv)
   T(testLiveExposureSteps), T(testFocusSweep), T(testLiveFocus), T(testFocusFailSoft), T(testFocusGuards), T(testIsp),
   T(testLiveStream), T(testBoundedLiveStream), T(testCameraSmmuFaultModeReadback), T(testReservedLiveDma),
   T(testLiveReleaseTimeout), T(testLiveDmaFence), T(testPixRingGeometry), T(testPixDirectRing), T(testPixRingCopyFallback),
-  T(testPixStream), T(testPixAf), T(testPixCaf), T(testPixNotApplied), T(testPixFallback), T(testFaststart), T(testPlan),
+  T(testPixStream), T(testPixAf), T(testPixCaf), T(testPixNotApplied), T(testPixFallback), T(testFaststart), T(testPlan), T(testIrqFrames),
+    T(testIrqLost), T(testIrqStall), T(testIrqDead), T(testIrqTeardown), T(testIrqErrors), T(testIrqLateLoop),
   };
 #undef T
   constexpr unsigned count = sizeof tests / sizeof tests[0];

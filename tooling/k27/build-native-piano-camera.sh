@@ -19,10 +19,18 @@ mkdir -p "$O/host-tests" "$G"
 python3 "$D/tooling/camera/sensor-tables.py" --self-test
 python3 "$D/tooling/camera/sensor-tables.py" check "$D/data/camera" || { echo "Error: data/camera does not match its MANIFEST" >&2; exit 1; }
 python3 "$D/tooling/camera/sensor-tables.py" header "$D/data/camera" "$G/CameraTables.h"
-# (-O1: level 3's model writes whole 16 MiB frames)
-"${CXX:-c++}" -std=c++20 -O1 -Wall -Wextra -Werror "${INC[@]}" -I "$D/package/include" -I "$G" "$P/tests/camera_host.cpp" \
-  -o "$O/host-tests/camera_host"
-PIANO_CAMERA_MANIFEST="$D/data/camera/MANIFEST" "$O/host-tests/camera_host" || { echo "Error: PianoCamera host tests failed" >&2; exit 1; }
+# (-O1: level 3's model writes whole 16 MiB frames; camera_irq_host: the interrupt handler and its race with a teardown)
+. "$D/scripts/ci/host-test-jobs.sh"
+build_host() {
+  "${CXX:-c++}" -std=c++20 -O1 -Wall -Wextra -Werror -pthread "${INC[@]}" -I "$D/package/include" -I "$G" "$P/tests/$1.cpp" -o "$O/host-tests/$1"
+}
+run_host() {   # camera_host:I: its part I of 4
+  local part=()
+  [[ $1 != *:* ]] || part=(--part "${1#*:}/4")
+  PIANO_CAMERA_MANIFEST="$D/data/camera/MANIFEST" "$O/host-tests/${1%%:*}" ${part[@]+"${part[@]}"}
+}
+run_host_jobs "$O/host-tests" build_host camera_irq_host camera_host
+run_host_jobs "$O/host-tests" run_host camera_irq_host camera_host:{0..3} || { echo "Error: PianoCamera host tests failed" >&2; exit 1; }
 # The survey headers hold no store: no str instruction and no assignment through a volatile pointer (level 1's only store is the SPMI
 # observer's read command, in PianoCamera.cpp). Level 2 stores only through CameraPower.h's put()/putQuiet() (the allowlist).
 if grep -nE '"str|volatile[^;]*\*[^;]*[^=!<>]=[^=]' "$P/CameraHw.h" "$P/CameraSurvey.h"; then
@@ -33,17 +41,22 @@ for f in CameraPower.h CameraStream.h; do   # level 3 likewise through CameraStr
     echo "Error: $f stores outside put()/putQuiet()" >&2; exit 1
   fi
 done
-# The SMMU route's headers store only through the Write they are given (level 3 routes it through put()).
-if grep -nE 'asm|"str[ \\]|volatile[^;]*\*[^;]*[^=!<>]=[^=]|ops\.' "$P/CameraSmmu.h" "$P/CameraSmmuWindow.h"; then
-  echo "Error: an SMMU header stores other than through its Write" >&2; exit 1
+# The SMMU route's headers store only through the Write they are given (level 3 routes it through put()); the interrupt handler's too
+# (PianoCamera.cpp gives it the armed CSID's page alone).
+if grep -nE 'asm|"str[ \\]|volatile[^;]*\*[^;]*[^=!<>]=[^=]|ops\.' "$P/CameraSmmu.h" "$P/CameraSmmuWindow.h" "$P/CameraIrq.h"; then
+  echo "Error: an SMMU or interrupt header stores other than through its Write" >&2; exit 1
 fi
 python3 "$D/tooling/k27/build-native-kext.py" PianoCamera "$P/PianoCamera.cpp" "$D/tooling/k27/NativeKextGlue.cpp" "${INC[@]}" -I "$G" \
   --obj "${K27_OBJ:-k27-native-obj}"
 # The camera thread's own frames stay well inside its 16 KiB kernel stack (c3rp 2026-11-13 overflowed it with 15 KiB of them; XNU's
 # IOKit mapping path below needs about 4 KiB): at most 6 KiB from its entry, the function-pointer targets of Loader/Pmic/RscIo/
 # PianoMmVotesOps/the SPMI Io included.
-python3 "$D/tooling/k27/check-kext-stack.py" "$O/PianoCamera.o" __ZN11PianoCamera6threadEPvi --max 6144 --brief \
-  --indirect loaderRd,pmicApid,pmicRead,cmdDbLookup,rscRd,rscWr,rscSleep,rscWakeNow,rscWakeWait,rscWakeLive,rscArm,rscDisarm,rscFinish,mmAddress,mmLevel,mmSend,mmSleep,mmReport,ioRd,ioWr,ioDelay >&2
+# The same for the frame work loop's thread; the interrupt handler, on the interrupt stack, takes next to nothing.
+INDIRECT=loaderRd,pmicApid,pmicRead,cmdDbLookup,rscRd,rscWr,rscSleep,rscWakeNow,rscWakeWait,rscWakeLive,rscArm,rscDisarm,rscFinish,mmAddress,mmLevel,mmSend,mmSleep,mmReport,ioRd,ioWr,ioDelay
+for entry in __ZN11PianoCamera6threadEPvi frameLoopRun; do
+  python3 "$D/tooling/k27/check-kext-stack.py" "$O/PianoCamera.o" "$entry" --max 6144 --brief --indirect "$INDIRECT" >&2
+done
+python3 "$D/tooling/k27/check-kext-stack.py" "$O/PianoCamera.o" csidInterrupt --max 256 --brief >&2
 # PianoA830's lock words (DRV-2, GCC votes) and the shared multimedia votes' words come from that kext (a library in
 # PianoCamera.json, linked before PianoCamera in configs/k27-native-kexts.txt), resolved by the KC link.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _sm8750_rpmh_drv2_owner --library-prefix _piano_rsc_irq_ \
