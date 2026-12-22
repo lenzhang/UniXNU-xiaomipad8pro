@@ -1539,19 +1539,15 @@ static void testHbm()
 {
   using pianoauto::HbmGate;
   using pianoauto::HbmConfig;
-  // The tier's nits: strictly increasing 1953..2047, the linear 600..800 round trip, the SDR side untouched.
+  // The tier's nits: strictly increasing 1953..2047, the linear 600..800 span, the SDR side untouched.
   CHECK(pa_hbm_millinits(PA_HBM_MIN_CODE) == 600000 && pa_hbm_millinits(PA_HBM_MAX_CODE) == 800000);
   uint32_t prior = 0;
   for (uint16_t code = uint16_t(PA_HBM_MIN_CODE + 1); code < PA_HBM_MAX_CODE; ++code) {
     const uint32_t milli = pa_hbm_millinits(code);
     CHECK(milli > prior && milli > 600000 && milli < 800000);
-    CHECK(pa_hbm_code_for_fixed(pa_hbm_fixed_for_code(code)) == code);
-    CHECK(pa_hbm_code_for_fixed((uint64_t(milli) * 65536 + 500) / 1000) == code);
     prior = milli;
   }
   CHECK(pa_hbm_fixed_for_code(PA_SDR_MAX_CODE) == 600u << 16 && pa_hbm_fixed_for_code(PA_HBM_MAX_CODE) == 800u << 16);
-  CHECK(pa_hbm_code_for_fixed(600u << 16) == PA_SDR_MAX_CODE && pa_hbm_code_for_fixed(800u << 16) == PA_HBM_MAX_CODE);
-  CHECK(pa_hbm_code_for_fixed((600u << 16) - 1) == PA_SDR_MAX_CODE);
 
   // The gate: fake time, entry by lux with a working guard, the 60 s minimum hold, hysteresis, the 1800 s hold,
   // the 600 s rest and a re-entry, the thermal guard, a lost reading, the auto path left.

@@ -204,16 +204,6 @@ static inline uint32_t pa_hbm_fixed_for_code(uint16_t code)
                        (PA_HBM_MAX_CODE - PA_SDR_MAX_CODE) / 2) / (PA_HBM_MAX_CODE - PA_SDR_MAX_CODE));
 }
 
-static inline uint16_t pa_hbm_code_for_fixed(uint32_t nits_fixed)
-{
-    if (nits_fixed <= PA_SDR_MAX_FIXED) return PA_SDR_MAX_CODE;
-    if (nits_fixed >= PA_HBM_MAX_FIXED) return PA_HBM_MAX_CODE;
-    const uint32_t span = PA_HBM_MAX_FIXED - PA_SDR_MAX_FIXED;
-    return (uint16_t)(PA_SDR_MAX_CODE +
-                      ((uint64_t)(nits_fixed - PA_SDR_MAX_FIXED) * (PA_HBM_MAX_CODE - PA_SDR_MAX_CODE) +
-                       span / 2) / span);
-}
-
 static inline uint32_t pa_hbm_millinits(uint16_t code)
 {
     return pa_sdr_millinits(pa_hbm_fixed_for_code(code));
