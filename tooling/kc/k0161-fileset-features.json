@@ -1,15 +1,4 @@
 {
-  "K-0161 native and compatibility clock selectors": {
-    "entry": "com.apple.kernel",
-    "section": ["__TEXT_EXEC", "__cstring"],
-    "strings": ["piano-native-timebase", "droidvm-timebase-hz"]
-  },
-  "K-0161 synchronized virtual counter permission and ECV readback": {
-    "entry": "com.apple.kernel",
-    "section": ["__TEXT_EXEC", "__text"],
-    "function": "_wfe_timeout_init",
-    "hex": ["?? e1 18 d5", "df 3f 03 d5 ?? e1 38 d5 ?? 07 38 d5"]
-  },
   "K-0161 private callbacks for existing kext SDK objects": {
     "entry": "com.apple.kernel",
     "section": ["__TEXT_EXEC", "__text"],

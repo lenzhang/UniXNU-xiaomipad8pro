@@ -94,7 +94,7 @@ void clockAndRelation()
     const uint64_t before=(uint64_t(1)<<48)-kMs,after=4*kMs;
     CHECK(c.Span(c.ToMach(before),c.ToMach(after))==120000 && c.Us(c.Span(c.ToMach(before),c.ToMach(after)))==5000);
     CHECK(c.Span(c.ToMach(after),c.ToMach(before))==c.Period()-120000);   /* backwards: never a span */
-    c.SetRate(19200000);                                                  /* piano-native-timebase=1 */
+    c.SetRate(19200000);                                                  /* Unscaled hardware rate. */
     CHECK(c.Num()==1 && c.Den()==1 && c.Period()==(uint64_t(1)<<48) && c.ToMach(before)==before);
     c.SetRate(1000000000ull);                                             /* the host double: nanoseconds, 625/12 */
     CHECK(c.Num()==625 && c.Den()==12 && c.ToMach(kMs)==1000000 && c.Us(1000000000ull)==1000000 && c.ToMach(12)==625);

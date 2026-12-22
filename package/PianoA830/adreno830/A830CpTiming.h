@@ -27,7 +27,7 @@
  * submit-to-start carries that latency and signal is what a notice took beyond it: cp-exec and fence-drain are counter against
  * counter (exact), the other two are exact only in their sum.
  * Counter and mach time: the counter is 19.2 MHz with 48 significant bits (it wraps mod 2^48). Mach time is this boot's scaled
- * timebase, 24 MHz on the k27 line (baseline 0042 scales by 5/4; 19.2 MHz with piano-native-timebase=1), so a stamp becomes
+ * timebase, 24 MHz on installed k27 (baseline 0042 scales by 5/4), so a stamp becomes
  * mach units through the reduced ratio of mach ticks per second to 19.2 MHz. The relation mach = counter + offset is checked
  * on every completion: (now - done) is that offset plus the latency of the notice, so the smallest one seen is kept, and one
  * further than the slack (2 ms) from it is decided by the next completion: back on the relation, it was a slow notice; away

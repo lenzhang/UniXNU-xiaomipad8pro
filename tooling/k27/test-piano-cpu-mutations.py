@@ -13,10 +13,8 @@ TIME = importlib.import_module("test-piano-timebase")
 THERMAL = Path(__file__).resolve().parents[2] / "package/PianoThermal"
 NEEDED_XNU_FILES = (
     "osfmk/mach/arm/traps.h",
-    "osfmk/arm64/proc_reg.h",
     "osfmk/arm/cpu_capabilities.h",
     "pexpert/arm/pe_identify_machine.c",
-    "osfmk/arm/commpage/commpage.c",
     "osfmk/arm64/machine_routines.c",
     "osfmk/arm/rtclock.c",
     "osfmk/kern/clock.c",
@@ -32,12 +30,6 @@ CLOCK = [
     ("+ ml_timebase_scale_num - 1", "+ 0"),
     ("return clock + timebase;", "return clock;"),
     ("return absolute + read1;", "return absolute;"),
-    ("native == 1", "native == 0"),
-    ('"CNTFRQ_EL0") == hardware', '"CNTFRQ_EL0") != hardware'),
-    (">= ID_AA64MMFR0_EL1_ECV_EN", "> ID_AA64MMFR0_EL1_ECV_EN"),
-    ("!(ctl & CNTKCTL_EL1_PL0VCTEN)", "!(ctl & CNTKCTL_EL1_PL0PCTEN)"),
-    ("commpage_limit_user_timebase(type);", "commpage_limit_user_timebase(2);"),
-    ("= rtclock_base_abstime;", "= rtclock_base_abstime + 1;"),
 ]
 DELIVERY = [
     ("kRetryTop = 8", "kRetryTop = 4"),
