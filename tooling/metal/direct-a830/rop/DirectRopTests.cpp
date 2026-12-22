@@ -330,13 +330,13 @@ uint32_t factor_code(BlendFactor factor)
     throw std::runtime_error("not a Metal blend factor");
 }
 
-// Metal's Subtract is destination - source, ReverseSubtract is source - destination.
+// Metal's Subtract is source - destination, ReverseSubtract is destination - source.
 uint32_t operation_code(BlendOperation operation)
 {
     switch (operation) {
     case BlendOperation::Add: return 0;
-    case BlendOperation::Subtract: return 2;
-    case BlendOperation::ReverseSubtract: return 1;
+    case BlendOperation::Subtract: return 1;
+    case BlendOperation::ReverseSubtract: return 2;
     case BlendOperation::Min: return 3;
     case BlendOperation::Max: return 4;
     }
@@ -497,8 +497,8 @@ float metal_blend_value(BlendOperation operation, float source, float destinatio
 {
     switch (operation) {
     case BlendOperation::Add: return source + destination;
-    case BlendOperation::Subtract: return destination - source;
-    case BlendOperation::ReverseSubtract: return source - destination;
+    case BlendOperation::Subtract: return source - destination;
+    case BlendOperation::ReverseSubtract: return destination - source;
     case BlendOperation::Min: return std::min(source, destination);
     case BlendOperation::Max: return std::max(source, destination);
     }
@@ -1604,7 +1604,7 @@ void test_blend_options()
     REQUIRE(!c.registers.mrt[3].color_blend);
     same(c.registers.mrt[3].write_mask, 5, "decoded integer write mask");
     REQUIRE(!c.registers.mrt[2].color_blend);
-    same(c.registers.mrt[1].rgb_operation, HwBlendOp::SrcMinusDst, "decoded ReverseSubtract");
+    same(c.registers.mrt[1].rgb_operation, HwBlendOp::DstMinusSrc, "decoded ReverseSubtract");
     same(c.registers.mrt[1].alpha_operation, HwBlendOp::Min, "decoded alpha Min");
     same(c.registers.mrt[1].rgb_source, HwBlendFactor::OneMinusDstColor, "decoded source factor");
     same(c.registers.mrt[1].rgb_destination, HwBlendFactor::ConstantColor, "decoded destination factor");
@@ -2166,8 +2166,8 @@ void print_registers()
     }
     const struct { const char* mesa; BlendOperation operation; } operations[] = {
         {"BLEND_DST_PLUS_SRC", BlendOperation::Add},
-        {"BLEND_SRC_MINUS_DST", BlendOperation::ReverseSubtract},
-        {"BLEND_DST_MINUS_SRC", BlendOperation::Subtract},
+        {"BLEND_SRC_MINUS_DST", BlendOperation::Subtract},
+        {"BLEND_DST_MINUS_SRC", BlendOperation::ReverseSubtract},
         {"BLEND_MIN_DST_SRC", BlendOperation::Min},
         {"BLEND_MAX_DST_SRC", BlendOperation::Max}};
     for (const auto& item : operations)

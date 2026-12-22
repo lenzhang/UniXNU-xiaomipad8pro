@@ -14,12 +14,12 @@ import sys
 
 # name, old, new
 MUTANTS = [
-    ("Subtract is source - destination",
-     "case BlendOperation::Subtract: return HwBlendOp::DstMinusSrc;",
-     "case BlendOperation::Subtract: return HwBlendOp::SrcMinusDst;"),
-    ("ReverseSubtract is destination - source",
-     "case BlendOperation::ReverseSubtract: return HwBlendOp::SrcMinusDst;",
-     "case BlendOperation::ReverseSubtract: return HwBlendOp::DstMinusSrc;"),
+    ("Subtract is destination - source",
+     "case BlendOperation::Subtract: return HwBlendOp::SrcMinusDst;",
+     "case BlendOperation::Subtract: return HwBlendOp::DstMinusSrc;"),
+    ("ReverseSubtract is source - destination",
+     "case BlendOperation::ReverseSubtract: return HwBlendOp::DstMinusSrc;",
+     "case BlendOperation::ReverseSubtract: return HwBlendOp::SrcMinusDst;"),
     ("SourceColor maps to its complement",
      "case BlendFactor::SourceColor: return HwBlendFactor::SrcColor;",
      "case BlendFactor::SourceColor: return HwBlendFactor::OneMinusSrcColor;"),

@@ -153,15 +153,15 @@ HwBlendFactor blend_factor_code(BlendFactor factor)
     refuse("blend factor is not a Metal blend factor (" + std::to_string(uint32_t(factor)) + ")");
 }
 
-// Metal blend operation -> a3xx_rb_blend_opcode. Metal's Subtract is
-// destination - source and ReverseSubtract is source - destination, so the
-// two swap on the way to the hardware opcode.
+// Metal blend operation -> a3xx_rb_blend_opcode. Subtract is source -
+// destination and ReverseSubtract destination - source (measured on Apple's
+// GPU), as Vulkan's and OpenGL's are (fd6_blend.cc blend_func).
 HwBlendOp blend_operation_code(BlendOperation operation)
 {
     switch (operation) {
     case BlendOperation::Add: return HwBlendOp::DstPlusSrc;
-    case BlendOperation::Subtract: return HwBlendOp::DstMinusSrc;
-    case BlendOperation::ReverseSubtract: return HwBlendOp::SrcMinusDst;
+    case BlendOperation::Subtract: return HwBlendOp::SrcMinusDst;
+    case BlendOperation::ReverseSubtract: return HwBlendOp::DstMinusSrc;
     case BlendOperation::Min: return HwBlendOp::Min;
     case BlendOperation::Max: return HwBlendOp::Max;
     }
