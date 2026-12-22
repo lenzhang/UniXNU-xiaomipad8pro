@@ -83,8 +83,8 @@ uint64_t piano_wifi_net_tx_reserve_batch(uint32_t *count);
 void piano_wifi_net_tx_cancel(uint64_t ticket);
 int piano_wifi_net_send_reserved(const uint8_t *frame, uint32_t length, uint64_t ticket);
 /* packet is a pkthdr mbuf. Success transfers the chain, and failure leaves it
- * with the caller. Reserved sends are kicked together by tx_cancel. */
-int piano_wifi_net_send_packet(void *packet, uint64_t ticket);
+ * with the caller. Deferred sends are kicked together by tx_cancel. */
+int piano_wifi_net_send_packet(void *packet, uint64_t ticket, int defer_kick);
 
 /* ============================================================================== 2. the 802.1X port (kernel <-> user space)
  * The socket:  int s = socket(PF_SYSTEM, SOCK_DGRAM, SYSPROTO_CONTROL);

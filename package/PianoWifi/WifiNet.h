@@ -357,6 +357,7 @@ struct NetQueue {
   uint32_t queued = 0, full = 0, sent = 0, dropped = 0;
   uint64_t reservation = 0;     // a batch of credits held by the family's output thread, under the queue lock
   uint32_t reserved = 0;
+  bool kickDue = false;
 };
 
 inline uint32_t netQueueCount(const NetQueue &q) { return (q.head + kNetQueueSlots - q.tail) % kNetQueueSlots; }
@@ -423,6 +424,7 @@ template <class Return>
 inline void netQueueClear(NetQueue &q, Return returnPacket)
 {
   netQueueRelease(q, q.reservation);
+  q.kickDue = false;
   while (q.head != q.tail) {
     returnPacket(netQueueTake(q).packet);
     netQueueAccount(q, false);

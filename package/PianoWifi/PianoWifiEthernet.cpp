@@ -167,7 +167,7 @@ class PianoWifiEthernet : public IOEthernetController {
   void skywalkOut();
   void takeScanList(IOService *wifi);
   // Both output models consume the packet. Success transfers the chain to the radio.
-  int sendOutput(mbuf_t packet, uint64_t ticket = 0);
+  int sendOutput(mbuf_t packet, uint64_t ticket = 0, bool deferKick = false);
   bool receiveFrame(const uint8_t *frame, uint32_t length, bool batch, mbuf_t packet = nullptr);
   static int netPacketInput(void *ctx, const uint8_t *frame, uint32_t length, void *packet, int batch);
   void flushRxBatch();
@@ -453,14 +453,14 @@ void PianoWifiEthernet::syncRunning(bool authorized, bool force)
   }
 }
 
-int PianoWifiEthernet::sendOutput(mbuf_t packet, uint64_t ticket)
+int PianoWifiEthernet::sendOutput(mbuf_t packet, uint64_t ticket, bool deferKick)
 {
   const size_t length = mbuf_pkthdr_len(packet);
   const bool up = linkUp();
   uint8_t header[14];
   const bool log = up && fTxLogged < 6 && length >= sizeof header && length <= PIANO_WIFI_NET_FRAME_MAX &&
                    mbuf_copydata(packet, 0, sizeof header, header) == 0;
-  const int rc = up ? piano_wifi_net_send_packet(packet, ticket) : ENETDOWN;
+  const int rc = up ? piano_wifi_net_send_packet(packet, ticket, deferKick) : ENETDOWN;
   if (rc) freePacket(packet);
   if (log) {
     ++fTxLogged;
@@ -519,7 +519,7 @@ IOReturn PianoWifiEthernet::outputStart(IONetworkInterface *interface, IOOptionB
     for (mbuf_t packet = head; packet;) {
       const mbuf_t next = mbuf_nextpkt(packet);
       mbuf_setnextpkt(packet, nullptr);
-      if (sendOutput(packet, ticket) == pianowifi::kTxPullRingFull) full = true;
+      if (sendOutput(packet, ticket, got > 1) == pianowifi::kTxPullRingFull) full = true;
       packet = next;
     }
     if (ticket) piano_wifi_net_tx_cancel(ticket);

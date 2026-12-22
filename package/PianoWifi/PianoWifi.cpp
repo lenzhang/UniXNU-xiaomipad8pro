@@ -1770,6 +1770,7 @@ uint64_t *gPacketLeaves;
 uint32_t gPacketIova;
 uint64_t gPacketPaLimit;
 bool gPacketSyncFailed;
+uint64_t gPacketSyncRetryAt;
 
 void packetPtes(uint32_t index, uint64_t first, uint64_t second)
 {
@@ -1788,7 +1789,7 @@ void rxPacketPte(uint32_t buffer, bool bank, uint64_t desc)
 
 bool packetIovaSync()
 {
-  if (gPacketSyncFailed) return false;
+  if (gPacketSyncFailed && nowMs() < gPacketSyncRetryAt) return false;
   dsb();  // page-table cleans precede invalidation at the non-coherent walker
   const uint32_t cb = gIovaPlan.cb;
   wr32(gSmmuVa + cb + iova::kCbTlbiAll, 0xffffffffu);
@@ -1798,11 +1799,13 @@ bool packetIovaSync()
   const uint64_t deadline = nowUs() + 100;
   while (smmuRead(cb + iova::kCbTlbStatus) & 1u) {
     if (nowUs() < deadline) continue;
-    gPacketSyncFailed = true;
     DpPacketCounters::add(gDpPacketCounters.packetSyncFailures);
-    note("dma: packet TLB sync timed out, retaining retired packets until the DMA fence");
+    if (!gPacketSyncFailed) note("dma: packet TLB sync timed out, holding DMA packet ownership");
+    gPacketSyncFailed = true;
+    gPacketSyncRetryAt = nowMs() + 50;
     return false;
   }
+  gPacketSyncFailed = false;
   return true;
 }
 
@@ -4409,7 +4412,7 @@ struct sysctl_oid gOidDpPackets;
 
 int sysctlDpPackets(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
-  if (req->newptr || !kauth_cred_issuser(kauth_cred_get())) return EPERM;
+  if (req->newptr) return EPERM;
   char line[448];
   const auto &c = gDpPacketCounters;
   const int n = snprintf(line, sizeof line,
@@ -6618,7 +6621,10 @@ errno_t portSend(kern_ctl_ref, u_int32_t unit, void *, mbuf_t m, int)
       mbuf_t packet = netPacketFromBytes(frame, length);
       IOLockLock(gTxLock);
       const bool queued = packet && netQueuePut(gTransport->txQueue, packet, length, true);
-      if (queued) pollKickTx();
+      if (queued) {
+        gTransport->txQueue.kickDue = false;
+        pollKickTx();
+      }
       IOLockUnlock(gTxLock);
       if (packet && !queued) mbuf_freem(packet);
       status = queued ? 0 : ENOBUFS;
@@ -6873,7 +6879,10 @@ static int netSendPacket(mbuf_t packet, uint64_t ticket, bool deferKick)
     if (ticket) open = netQueueConsumeReservation(queue, ticket) && open && gNetAttached;
     if (open) {
       queued = netQueuePut(queue, packet, uint32_t(length), frame[12] == 0x88 && frame[13] == 0x8e, !(frame[0] & 1));
-      if (queued && !deferKick) pollKickTx();
+      if (queued) {
+        queue.kickDue = deferKick;
+        if (!deferKick) pollKickTx();
+      }
     }
     IOLockUnlock(gTxLock);
   }
@@ -6886,9 +6895,9 @@ static int netSendPacket(mbuf_t packet, uint64_t ticket, bool deferKick)
   return queued ? 0 : ENOBUFS;
 }
 
-extern "C" int piano_wifi_net_send_packet(void *packet, uint64_t ticket)
+extern "C" int piano_wifi_net_send_packet(void *packet, uint64_t ticket, int deferKick)
 {
-  return netSendPacket(static_cast<mbuf_t>(packet), ticket, ticket != 0);
+  return netSendPacket(static_cast<mbuf_t>(packet), ticket, ticket && deferKick);
 }
 
 extern "C" int piano_wifi_net_send_reserved(const uint8_t *frame, uint32_t length, uint64_t ticket)
@@ -6961,8 +6970,12 @@ extern "C" void piano_wifi_net_tx_cancel(uint64_t ticket)
   IOLockLock(net);
   if (gTransport) {
     IOLockLock(gTxLock);
-    netQueueRelease(gTransport->txQueue, ticket);
-    if (netQueueCount(gTransport->txQueue)) pollKickTx();
+    NetQueue &queue = gTransport->txQueue;
+    netQueueRelease(queue, ticket);
+    if (queue.kickDue) {
+      queue.kickDue = false;
+      pollKickTx();
+    }
     IOLockUnlock(gTxLock);
   }
   IOLockUnlock(net);
@@ -7416,9 +7429,9 @@ __attribute__((noinline)) bool rxStageLoan(const uint8_t *frame, uint32_t length
   });
 }
 
-__attribute__((noinline)) void rxFlushLoans()
+__attribute__((noinline)) void rxFlushLoans(bool retry = false)
 {
-  if (!gRxPool.retiredCount || gPacketSyncFailed) return;
+  if (!gRxPool.retiredCount || (gPacketSyncFailed && !retry)) return;
   // Flush replacements first. The old pages stay owned by the driver until
   // the SMMU acknowledges retirement, even if the client has detached.
   if (gDp.rx) httRefillFlush(*gDp.rx);
@@ -7867,7 +7880,7 @@ __attribute__((noinline)) bool level8Transmit()
   if (radioStopping() || !gUserControl.allowed(gUserControl.read()) || !staLinkLive(gSta)) return false;
   NetQueue &queue = gTransport->txQueue;
   unsigned freed = 0, sent = 0;
-  while (freed < kNetTxTurnBudget) {
+  while (freed < kNetTxTurnBudget && !radioStopping()) {
     NetFrame batch[kDpTxPublishMax];
     const unsigned left = kNetTxTurnBudget - freed;
     const unsigned limit = left < kDpTxPublishMax ? left : kDpTxPublishMax;
@@ -8052,7 +8065,7 @@ bool level8Turn(uint64_t now, bool stopping = false)
   const bool reapAgain = dpDrain([&] {
     const uint32_t seen = dpPoll(gDp, gChipIo, deliver, observe, &gMsix,
                                  rxDiagnostics && gL8.live && gSta.authorized ? &gL8.rxExceptions : nullptr, en0Dedup, now);
-    if (gRxPool.retiredCount) rxFlushLoans();
+    if (gRxPool.retiredCount) rxFlushLoans(true);
     else if (seen && gDp.rx && gDp.rx->refillDeferred) rxRefillPacketPool();
     return seen;
   }, [&] { return stopping || radioStopping(); });
