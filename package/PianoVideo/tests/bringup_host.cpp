@@ -644,6 +644,7 @@ struct Model {
       if ((d & 3) != 3) return faultAt(1u << 1);
       if (!(d & vsmmu::kAf)) return faultAt(1u << 2);
       if (((d >> 2) & 7) != 0 || ((d >> 6) & 3) != 1) return faultAt(1u << 3);   // attribute 0, read-write
+      CHECK(d >> 11 & 1);   // not-global: no other bank may hit it, whatever this session maps
       *pa = (d & vsmmu::kOutMask) | (iova & 0xfff);
       return true;
     }
@@ -2494,6 +2495,7 @@ static void testSmmuPieces()
   pages.back() = 0xdfffff000ull;
   constexpr uint64_t scratch = 0xdffffe000ull;
   CHECK(vsmmu::build(t, pages.data(), vsmmu::kUcPages, scratch));
+  for (unsigned i = 0; i < vsmmu::kWindowPages; ++i) CHECK((mem[1024 + i] & 0xfff) == 0xe43);   // Linux's word: not-global, accessed
   CHECK(vsmmu::walk(t, kIovaBase + 0x123) == pages[0] + 0x123 && vsmmu::walk(t, kIovaBase + kUcBytes - 4) == pages.back() + 0xffc);
   CHECK(vsmmu::walk(t, kIovaBase + kUcBytes) == scratch && vsmmu::walk(t, kIovaBase + kUcRegionBytes) == 0);
   CHECK(vsmmu::walk(t, kIovaBase - 4) == 0 && vsmmu::walk(t, 0x10000000) == 0);

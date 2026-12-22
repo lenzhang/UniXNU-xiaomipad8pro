@@ -28,6 +28,7 @@
 // The plan's free-bank line (video-multi 4b) uses snprintf: the kext gets it from libkern/libkern.h, which every native
 // TU includes before this header; host tests declare it themselves (stdio/cstdio in the TU that includes this header).
 #include "VideoBuffers.h"
+#include "../include/PianoSmmuLeaf.h"
 #include "../include/PianoRam.h"
 
 namespace pianovideo {
@@ -47,7 +48,6 @@ constexpr uint32_t kSctlrM = 1u << 0, kSctlrVideo = 1u << 0 | 1u << 1 | 1u << 2 
 constexpr uint32_t kSctlrRequired = kSctlrVideo & ~(1u << 12);
 constexpr uint32_t kTcr2Fields = 0x0003801fu, kTcr2Tbi = 0x60u;
 constexpr uint32_t kS2crFault = 2u << 16, kS2crFields = 0x300ffu, kS2crAttrs = 0x03000c00u;
-constexpr uint32_t ttbrHi(uint64_t pa, unsigned asid) { return uint32_t(pa >> 32) | (asid & 0xffu) << 16; }
 constexpr uint32_t kCbarStage1 = 1u << 16 | 0xfu << 12 | 3u << 8;   // stage 1, stage 2 bypass; MemAttr WB, BPSHCFG NSH (Linux)
 constexpr uint32_t kCba2rVa64 = 1;
 constexpr uint32_t kTcrVideo = 32u | 1u << 23;                      // T0SZ 32, IRGN0/ORGN0/SH0 0 (non-cacheable walks), TG0 4 KiB, EPD1
@@ -82,7 +82,7 @@ inline bool covers(uint32_t smr, uint16_t sid)
 template <class Read>
 void snapshotBank(Plan &p, Read rd)
 {
-  p.asid = p.bank;
+  p.asid = pianosmmu::bankAsid(p.bank);
   p.sctlrFound = rd(p.cb() + kSctlr);
   p.cbarFound = rd(cbarOffset(p.bank));
   p.cba2rFound = rd(cba2rOffset(p.bank));
@@ -218,9 +218,9 @@ static_assert(kArenaTableStart + session::kArenaIovaBytes / session::kArenaGranu
               kLowTableStart + session::kLowIovaBytes / session::kArenaGranule == kMaxSessionTablePages, "one L3 page per 2 MiB block of each range");
 static_assert(kWindowPages == 2 * 512, "two level-3 tables");
 constexpr uint64_t kOutMask = 0x0000fffffffff000ull;
-constexpr uint64_t kDescTable = 3, kDescPage = 3, kAf = 1ull << 10, kShOuter = 2ull << 8, kApRw = 1ull << 6;
+constexpr uint64_t kDescTable = 3, kDescPage = 3, kAf = pianosmmu::kLeafAccessed;
 constexpr uint64_t tableDesc(uint64_t pa) { return (pa & kOutMask) | kDescTable; }
-constexpr uint64_t pageDesc(uint64_t pa) { return (pa & kOutMask) | kAf | kShOuter | kApRw | kDescPage; }   // AttrIndx 0
+constexpr uint64_t pageDesc(uint64_t pa) { return pianosmmu::stage1Page(pa, pianosmmu::kLeafReadWrite | pianosmmu::kLeafOuterShareable); }
 struct Tables {
   uint64_t *cpu = nullptr;   // pageCount x 512 descriptors, cleaned before the SMMU walks
   uint64_t pa = 0;           // of page 0; 4 KiB aligned, all table pages contiguous
@@ -441,9 +441,9 @@ const char *apply(const Plan &p, uint64_t tablePa, O &ops, Routed &done)
   ops.wr(kSmmu + cb + kTcr2, tcr2For(p.pasize), "smmu bank TCR2: PASize, SEP upstream");
   ops.wr(kSmmu + cb + kTcr, kTcrVideo, "smmu bank TCR: T0SZ 32, 4 KiB, non-cacheable walks");
   ops.wr(kSmmu + cb + kTtbr0Lo, uint32_t(tablePa), "smmu bank TTBR0 low: our table");
-  ops.wr(kSmmu + cb + kTtbr0Hi, ttbrHi(tablePa, p.asid), "smmu bank TTBR0 high: PA and own ASID");
+  ops.wr(kSmmu + cb + kTtbr0Hi, pianosmmu::ttbrHigh(tablePa, p.bank), "smmu bank TTBR0 high: PA and own ASID");
   ops.wr(kSmmu + cb + kTtbr1Lo, 0, "smmu bank TTBR1 low: none");
-  ops.wr(kSmmu + cb + kTtbr1Hi, ttbrHi(0, p.asid), "smmu bank TTBR1 high: own ASID, EPD1");
+  ops.wr(kSmmu + cb + kTtbr1Hi, pianosmmu::ttbrHigh(0, p.bank), "smmu bank TTBR1 high: own ASID, EPD1");
   ops.wr(kSmmu + cb + kContextIdr, 0, "smmu bank CONTEXTIDR");
   ops.wr(kSmmu + cb + kMair0, kMair0Video, "smmu bank MAIR0: attribute 0 Normal non-cacheable");
   ops.wr(kSmmu + cb + kMair1, 0, "smmu bank MAIR1");
@@ -467,9 +467,9 @@ const char *apply(const Plan &p, uint64_t tablePa, O &ops, Routed &done)
   ops.hw.note("smmu: TCR2 fields PASize %u SEP %u AS %u TBI %02x tolerated %02x", tcr2 & 7, (tcr2 >> 15) & 7,
               (tcr2 >> 4) & 1, tcr2 & kTcr2Tbi, kTcr2Tbi);
   check("TTBR0-lo", cb + kTtbr0Lo, uint32_t(tablePa));
-  check("TTBR0-hi", cb + kTtbr0Hi, ttbrHi(tablePa, p.asid));
+  check("TTBR0-hi", cb + kTtbr0Hi, pianosmmu::ttbrHigh(tablePa, p.bank));
   check("TTBR1-lo", cb + kTtbr1Lo, 0);
-  check("TTBR1-hi", cb + kTtbr1Hi, ttbrHi(0, p.asid));
+  check("TTBR1-hi", cb + kTtbr1Hi, pianosmmu::ttbrHigh(0, p.bank));
   check("MAIR0", cb + kMair0, kMair0Video);
   check("MAIR1", cb + kMair1, 0);
   if (!ok) return "the S1 bank fields do not read back (see verify FAIL)";
