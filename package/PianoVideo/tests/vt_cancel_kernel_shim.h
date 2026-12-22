@@ -104,23 +104,11 @@ inline bool PE_parse_boot_argn(const char *name,void *value,size_t size){
   return false;
 }
 extern "C" inline int proc_selfpid(){return 1;}
-// The owner-task rung (ownerTaskClient) scans pids for the task that owns a surface. No pid has a name or a process
-// here, so by default the scan finds nothing; a case that models the rung answers these hooks for one pid.
-inline thread_local task_t (*procTaskHook)(proc_t)=nullptr;
-extern "C" inline task_t proc_task(proc_t p){return procTaskHook?procTaskHook(p):nullptr;}
-// libproc declares proc_name (int, void *, uint32_t). For the char buffers the VT host passes, that was the better
-// match than the (int, void *, int) overload this shim used to carry, so the host tests always ran the real function.
-// This one is the better match of the three; with no hook installed it still answers with the real function's result.
-inline thread_local int (*procNameHook)(int,char *,unsigned)=nullptr;
 inline int proc_name(int pid,char *name,unsigned n){
-  if(procNameHook)return procNameHook(pid,name,n);
   using Real=int(*)(int,char*,unsigned);
   static const Real real=reinterpret_cast<Real>(dlsym(RTLD_NEXT,"proc_name"));
   return real?real(pid,name,n):0;
 }
-inline thread_local proc_t (*procFindHook)(int)=nullptr;
-inline proc_t proc_find(int pid){return procFindHook?procFindHook(pid):nullptr;}
-inline void proc_rele(proc_t){}
 // Hashes are diagnostic only. Allow a stub digest when driving wire admission.
 inline thread_local bool stubAdmissionHash=false;
 inline thread_local unsigned admissionHashCalls=0;

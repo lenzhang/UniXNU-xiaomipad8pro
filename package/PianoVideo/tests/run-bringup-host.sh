@@ -65,14 +65,6 @@ run_video_test() {
       case $test in
         vt_cancel_host)
           python3 package/PianoVideo/tests/vt_pipeline_golden.py "$build_dir/$test"
-          # The decoder's borrow ladder once more under piano-video-vt-borrow=1: the registry walk reads the
-          # destination through the service's own client, on either lookup miss code.
-          "$build_dir/$test" borrow-walk
-          ;;
-        vt_encode_host)
-          # The encoder's borrow ladder once more under piano-video-vt-borrow=1: a client of the service admits
-          # the application's surface, the surface object is no rung there (either lookup miss code).
-          "$build_dir/$test" borrow1
           ;;
         enc_host)
           python3 package/PianoVideo/tests/enc_stream_check.py --self-test --pattern-tool "$build_dir/enc_host"

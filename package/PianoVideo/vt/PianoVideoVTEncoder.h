@@ -369,7 +369,7 @@ struct EncoderSession {
     // The walk's retained clients; owners[kept] is the reference the session keeps for its next frames.
     IOUserClient *owners[8] = {};
     unsigned count = 0, kept = 8;
-    if (surfaceLookupMiss(own) && pianoVtBorrow()) {
+    if (surfaceLookupMiss(own) && pianoVtBorrowMode() >= 3) {
       // 27.3 find_surface admits the owner task, a client that already knows the surface, or a global surface. The
       // application's own pixel buffer, imported by the encoder service, is none of them for a client opened here, and
       // the lookup answers kIOReturnBadArgument (surfaceLookupMiss). Read it through one of the service's own clients,

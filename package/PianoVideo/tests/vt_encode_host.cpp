@@ -2311,16 +2311,16 @@ void abortAndQuarantine()
 
 // The application's own pixel buffer: a private IOSurface owned by the application's task and imported by the
 // encoder service. 27.3 find_surface refuses it to the client the encoder opens for the service, so on pad2 (s36p18)
-// every EncodeFrame of every format answered -12902 before the hardware saw a frame. The decoder's borrow ladder
-// reads it instead: through one of the service's own clients (piano-video-vt-borrow >= 1), else through the surface
-// object itself (3, `kernelRung`). A refusal is -12902 with nothing mapped, nothing staged and nothing held.
+// every EncodeFrame of every format answered -12902 before the hardware saw a frame. The encoder reads it
+// through one of the service's own clients or the surface object. A refusal is -12902 with nothing mapped,
+// nothing staged and nothing held.
 // `compat`: our client answers kIOReturnNotPermitted (0xe00002e2), the code the ladder was first written for, where
 // 27.3 answers kIOReturnBadArgument. Both are misses (surfaceLookupMiss): the ladder must come out the same.
 struct BorrowTally {
   unsigned clients = 0, objects = 0, refused = 0;
   bool operator==(const BorrowTally &) const = default;
 };
-BorrowTally borrowedSourceInput(bool kernelRung, bool compat) {
+BorrowTally borrowedSourceInput(bool compat) {
   compatMiss = compat;
   iris.args = HevcEnabled;
   iris.wideHevc = true;
@@ -2390,7 +2390,7 @@ BorrowTally borrowedSourceInput(bool kernelRung, bool compat) {
         assert(coreVideo->lookups == 5 && coreVideo->invalidates == 5 && coreVideo->releases == 5 && coreVideo->locks == 2);
 
         coreVideo->admit = false;   // no client of the service knows this surface any more
-        if (kernelRung && !packed) {
+        if (!packed) {
           // Through the surface object itself: no client, so no lease and no lock; its own descriptor, mapped once
           // per frame; the object back in the table's hands afterwards.
           kernel.publish(SurfaceID, input);
@@ -2420,7 +2420,7 @@ BorrowTally borrowedSourceInput(bool kernelRung, bool compat) {
             assert(kernel.released && !kernel.mappings());
             ++refused;
           }
-        } else if (kernelRung) {
+        } else {
           // Through the surface object, a packed one has no plane record (plane count 0, nothing at +0x180): its
           // picture is the object's main record. Pool-backed, as the probe's surfaces are: the allocation 16 MiB
           // into a larger descriptor, the pixels 512 bytes into the allocation. No client, so no lease and no lock;
@@ -2471,13 +2471,6 @@ BorrowTally borrowedSourceInput(bool kernelRung, bool compat) {
             assert(kernel.released && !kernel.mappings() && !kernel.refusals);
             ++refused;
           }
-        } else {
-          // piano-video-vt-borrow=1: the surface object is not a rung. Valid, in the table, never mapped.
-          kernel.publish(SurfaceID, input);
-          assert(frame(vtencode::Parameter) == byNothing);
-          kernel.withdraw();
-          assert(kernel.released);
-          ++refused;
         }
         // Nothing admits the surface: the frame is refused exactly as before the ladder, and nothing is held.
         assert(frame(vtencode::Parameter) == byNothing);
@@ -2495,7 +2488,7 @@ BorrowTally borrowedSourceInput(bool kernelRung, bool compat) {
         paddedRecord = &record;
         ++refused;
         root->detach(coreVideo);
-        if (kernelRung) {
+        {
           // Out of the registry, the object is still in the table: read through it (a packed allocation at its
           // descriptor's start: the other place an allocation has).
           kernel.publish(SurfaceID, input);
@@ -2555,8 +2548,8 @@ BorrowTally borrowedSourceInput(bool kernelRung, bool compat) {
   }
   iris.wideHevc = false;
   compatMiss = false;
-  printf("VT encoder borrow PASS (piano-video-vt-borrow %s, lookup miss %08x): %u frames through a client of the service, "
-         "%u through the surface object, %u refused with -12902\n", kernelRung ? "3" : "1",
+  printf("VT encoder borrow PASS (piano-video-vt-borrow 3, lookup miss %08x): %u frames through a client of the service, "
+         "%u through the surface object, %u refused with -12902\n",
          unsigned(compat ? kIOReturnNotPermitted : kIOReturnBadArgument), throughClients, throughObjects, refused);
   return tally;
 }
@@ -2733,12 +2726,8 @@ void siliconMissSourceInput() {
 
 int main(int argc, char **argv)
 {
-  // "borrow1": the encoder's borrow ladder under piano-video-vt-borrow=1 on the boot line (the surface object is
-  // not a rung there). Every other run of this test takes the default, 3.
   if (argc == 2 && !strcmp(argv[1], "stage")) { stagingThroughput(); return 0; }
-  const bool borrowOnly = argc == 2 && !strcmp(argv[1], "borrow1");
-  assert(argc == 1 || borrowOnly);
-  bootArguments = borrowOnly ? "piano-video-vt-borrow=1" : nullptr;
+  assert(argc == 1);
   iris.slots.limit = 1;
   root = new SurfaceRoot;
   IOService::matchingService = root;
@@ -2764,17 +2753,6 @@ int main(int argc, char **argv)
       fullRangeSource[UVOffset + row * UVPitch + x + 1] = 255;
     }
   }
-  if (borrowOnly) {
-    // Either miss code: 27.3's kIOReturnBadArgument, and the kIOReturnNotPermitted the ladder was first written for.
-    const auto silicon = borrowedSourceInput(false, false), compat = borrowedSourceInput(false, true);
-    assert(silicon == compat && !compatMiss);
-    assert(unlocks == locks && releases + stranded == leases && !sourceLocked);
-    IOService::matchingService = nullptr;
-    root->release();
-    puts("vt_encode_host borrow1 PASS: a client of the service reads the application's surface, whichever miss code the lookup answers; the surface object is no rung at 1");
-    return 0;
-  }
-
   defaultOff();
   encodeAndFlush();
   appProperties();
@@ -2794,7 +2772,7 @@ int main(int argc, char **argv)
   planarFullRangeInput();
   // Both rungs under either miss code: 27.3's kIOReturnBadArgument and the first ladder's kIOReturnNotPermitted come
   // out the same. Then the s36p21 frames themselves, every client refusing, on the object rung.
-  const auto silicon = borrowedSourceInput(true, false), compat = borrowedSourceInput(true, true);
+  const auto silicon = borrowedSourceInput(false), compat = borrowedSourceInput(true);
   assert(silicon == compat && !compatMiss);
   siliconMissSourceInput();   // before abortAndQuarantine, which leaves the model's Iris slot poisoned
   probePressure(false);
