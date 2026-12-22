@@ -131,7 +131,7 @@ Plan plan(Read rd, Note note = [](const char *) {}, Plan *pixel = nullptr)
       continue;
     }
     if (covers(smr, kStreamFirst) || covers(smr, kStreamSecond)) {
-      p.error = "a video stream already has a stream-match entry (piano-video=1 lists it): not replaced";
+      p.error = "a video stream already has a stream-match entry: not replaced";
       return p;
     }
     const uint32_t s2cr = rd(s2crOffset(i));

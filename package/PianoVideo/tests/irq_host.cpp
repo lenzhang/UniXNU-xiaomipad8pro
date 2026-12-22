@@ -52,7 +52,6 @@ struct Decode {
     t.psc.tier = 0;
     t.initialPsc = t.psc;
     t.sessionId = 0x5635abcd;
-    t.checkGolden = false;
     t.accessUnit = nullptr;
     t.accessUnitBytes = 0;
   }

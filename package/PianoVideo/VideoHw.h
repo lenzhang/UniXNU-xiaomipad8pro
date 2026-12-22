@@ -26,9 +26,8 @@ constexpr uint64_t kCarveout = 0x9c300000, kCarveoutBytes = 0x800000;
 // to the ADSP or to XNU's allocator.
 static_assert(kCarveout == 0x9c300000 && kCarveoutBytes == 0x800000, "video carveout contract changed");
 
-// The video core's SMMU streams: DT iommus = <&apps_smmu 0x1940 0>, <&apps_smmu 0x1947 0> (one Linux domain for both). The survey
-// lists every stream-match group covering 0x1940..0x194f, to see what else the boot stages or the hypervisor keep there.
-constexpr uint16_t kStreamFirst = 0x1940, kStreamSecond = 0x1947, kStreamScanLast = 0x194f;
+// The video core's SMMU streams: DT iommus = <&apps_smmu 0x1940 0>, <&apps_smmu 0x1947 0> (one Linux domain for both). Use an unused context bank.
+constexpr uint16_t kStreamFirst = 0x1940, kStreamSecond = 0x1947;
 
 // --------------------------------------------------------------------------------------------------------------- GCC gate
 // gcc: gcc_video_ahb_clk 0x32004 and gcc_video_xo_clk 0x32038 are among the branches Linux keeps on at probe (critical, never gated
@@ -212,11 +211,9 @@ constexpr uint32_t kCtrlStatusInitDone = 1u << 0, kCtrlStatusErrorMask = 0xfe, k
                    kCtrlStatusPcReady = 0x100, kCtrlStatusIdle = 1u << 30;
 constexpr unsigned kBootPolls = 1000;                               // iris_vpu_boot_firmware: 1000 x usleep_range(50, 100)
 constexpr uint32_t kBootPollUs = 100;
-constexpr uint32_t kPcPollUs = 2500, kPcStepUs = 250;               // iris_vpu_prepare_pc: readl_poll_timeout(.., 250, 2500)
 constexpr uint32_t kUcRegionAlign = 1u << 20, kSfrBytes = 4096, kSfrCoreArch = 1;   // SFR_ADDR = SFR IOVA + VIDEO_ARCH_LX (1)
 constexpr uint32_t kH2xEnable = 1, kSoftIntH2a = 1;                 // HOST2XTENSA_INTR_ENABLE; 1 << CPU_IC_SOFTINT_H2A_SHFT (0)
 constexpr uint32_t kHfiResponseMs = 1000;                           // HW_RESPONSE_TIMEOUT_VALUE
-constexpr uint32_t kIdleCollapseMs = 1500;                          // AUTOSUSPEND_DELAY_VALUE = HW_RESPONSE_TIMEOUT_VALUE + 500
 
 // ------------------------------------------------------------------------------------------------------------- RPMh (V1)
 // The AOP command database (DT aop-cmd-db@81c60000, 0x20000, no-map) and the apps RSC's DRV-2 (DT rsc@16500000 "drv-2" at 0x16520000,
@@ -261,7 +258,7 @@ constexpr uint8_t kFirmwareSha256[32] = {   // xiaomipad-8pro-mainline firmware/
     0xc3, 0x10, 0x48, 0x1e, 0x01, 0x7f, 0xa6, 0xb8, 0x2e, 0x0c, 0xe6, 0xcb, 0xb9, 0xea, 0xe0, 0x1b};
 constexpr uint32_t kScmPilShutdownCmd = 0x06;                       // QCOM_SCM_PIL_PAS_SHUTDOWN
 constexpr uint32_t kScmMpVideoVarArgs = 4;                          // QCOM_SCM_ARGS(4, VAL, VAL, VAL, VAL)
-constexpr uint32_t kRemoteStateSuspend = 0, kRemoteStateResume = 1; // iris_set_hw_state: qcom_scm_set_remote_state(resume, 0)
+constexpr uint32_t kRemoteStateResume = 1; // iris_set_hw_state: qcom_scm_set_remote_state(resume, 0)
 
 // ------------------------------------------------------------------------------------------------------ the SMMU bank (V3)
 // The streams' own stage-1 bank: IOVAs from 0x80000000 (above the content-protection range MP_VIDEO_VAR declares, below the core's

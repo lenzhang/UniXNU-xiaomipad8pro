@@ -1,34 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PianoVideo: piano's video core (SM8750 Iris, VPU 3.5: H.264/HEVC/VP9 decode, H.264/HEVC encode) for macOS 27, native at EL1.
-// Design, the ladder (power, firmware via PAS, HFI, one H.264 frame, VideoToolbox through the VM-era paravirtual decoder, HEVC/VP9,
-// encode) and the test plan: docs/drivers/video.md. Facts and their sources: VideoHw.h.
-//   piano-video=1  a read-only survey, logged as "PianoVideo: ..." lines: GCC's four video branches; VIDEO_CC (only with GCC's
-//                  video AHB on): PLL0, the core clock's RCG and dividers (the rate and the OPP it matches), both GDSCs, every
-//                  branch; the core's controller registers (version, CTRL_INIT/CTRL_STATUS, the queue table and UC region words,
-//                  the interrupt, LPI and power-status words) only with the controller GDSC powered and its clocks on, the codec's
-//                  idle words only with the codec domain on too; the apps SMMU's entries for streams 0x1940..0x194f, the free
-//                  stream-match groups and the banks in use. Nothing is written: every MMIO access is a load (VideoSurvey.h has no
-//                  store), and the two registers whose access acts (A2HSOFTINTCLR, IC_SOFTINT) are never loaded.
-//   piano-video=2  V1: the survey, then the core powered on and off at its lowest operating point (VideoPower.h, VideoRpmh.h):
-//                  MXC/MMCX and BCM MM1 by RPMh under PianoA830's DRV-2 lock, GCC's video branches, VIDEO_CC's PLL0 at 720 MHz,
-//                  the controller then the codec GDSC and clocks at 240 MHz, the readout with the gate open, off in Linux's order;
-//                  piano-video-cycles=N times (default 1; the test plan's 20), piano-video-hold-ms=MS powered (default 50)
-//   piano-video=3  V2: + the firmware (VideoFirmware.h): the owner's vpu35_4v.mbn through the shared firmware loader (the boot's
-//                  addon or the ESP, checked against the pin PianoVideo/vpu35_4v.mbn: 2 409 160 bytes and its SHA-256), PAS 9
-//                  init_image / mem_setup / segments / auth_and_reset and MP_VIDEO_VAR under one hold of the kernel-wide
-//                  secure-call lock (package/include/PianoScmLock.h), then PAS shutdown before the power-off
-//   piano-video=4  V3: + the streams' own SMMU bank and the UC region (VideoSmmu.h), the boot words and the HFI handshake
-//                  (VideoHfi.h: SYS_INIT, IMAGE_VERSION, the version string), the collapse piano-video-idle-ms (1500) after the
-//                  last activity with the firmware kept, piano-video-resumes=N collapse/resume cycles, piano-video-unload=1 to end
-//                  with PAS shutdown and the bank released
-// Levels 2-4 write registers only through VideoBringup.h (each (address, value) pair logged the first time it is written; every
-// wait bounded; any failure powers everything down). Other arguments: piano-video-cc=0 (skip VIDEO_CC and the core in the survey:
-// the fallback if a load there stalls; default 1), piano-video-smmu=N (0 skip the SMMU survey, 1 its global pages only, 2 (default)
-// also the matching banks' registers), piano-video-carveout=1 (also load the first 32 bytes of the firmware carveout 0x9c300000,
-// memory XNU does not own; default 0), piano-video-delay=S (wait S s first, default 0), piano-video-repeat=S with
-// piano-video-samples=N (read the clock words again every S s, N times, default 3), piano-video-stop=STEP (levels 2-4: power
-// everything down after that step), piano-video-mmcx-floor=VLVL (default 0x140: MMCX is never voted or lowered below the boot
-// display's NOM_L1). Without piano-video the driver declines in probe() and maps nothing.
+// Native sessions start the hardware on demand. See docs/drivers/video.md.
 #include "../include/PianoDriverDefaults.h"
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -122,9 +94,8 @@ DramTop dramTopHook = nullptr;
 namespace {
 
 struct Args {
-  uint32_t level, cc, smmu, carveout, delay, repeat, samples;
-  uint32_t cycles, holdMs, idleMs, resumes, unload, stop, mmcxFloor;
-  bool vt;
+  uint32_t mmcxFloor;
+  bool enabled, vt;
 };
 Args gArgs;
 // The PA domain (PianoRam.h): the kernel answers whether a page is memory the VM manages and where the probed DRAM ends; the kext
@@ -165,21 +136,8 @@ void readArgs()
   // pin check; VideoFirmware.h consults the active set when the pin misses. Unset leaves exactly today's OS3 behaviour.
   char fwset[16] = {};
   if (PE_parse_boot_argn("piano-fwset", fwset, sizeof fwset - 1)) piano_fwset_use(fwset);
-  gArgs.level = bootArg("piano-video", pianoboot::kDefaultVideoLevel);
-  gArgs.cc = bootArg("piano-video-cc", 1) ? 1 : 0;
-  gArgs.smmu = clampArg("piano-video-smmu", 2, 2);
-  gArgs.carveout = bootArg("piano-video-carveout", 0) ? 1 : 0;
-  gArgs.delay = clampArg("piano-video-delay", 0, 600);
-  gArgs.repeat = clampArg("piano-video-repeat", 0, 3600);
-  gArgs.samples = clampArg("piano-video-samples", 3, 100);
-  gArgs.cycles = clampArg("piano-video-cycles", 1, 1000);
-  if (!gArgs.cycles) gArgs.cycles = 1;
-  gArgs.holdMs = clampArg("piano-video-hold-ms", 50, 60000);
-  gArgs.idleMs = clampArg("piano-video-idle-ms", kIdleCollapseMs, 600000);
-  gArgs.resumes = clampArg("piano-video-resumes", gArgs.level == 4 ? 10 : 0, 1000);
-  gArgs.vt = bootArg("piano-video-vt", gArgs.level == 6 ? 1 : 0) != 0;
-  gArgs.unload = bootArg("piano-video-unload", (gArgs.level == 4 || gArgs.level == 6) ? 1 : 0) ? 1 : 0;
-  gArgs.stop = clampArg("piano-video-stop", 0, kStepDone);
+  gArgs.enabled = bootArg("piano-video", pianoboot::kDefaultVideoLevel) != 0;
+  gArgs.vt = bootArg("piano-video-vt", 1) != 0;
   __atomic_store_n(&decodeWide, bootArg("piano-video-wide-decode", 1) == 1, __ATOMIC_RELAXED);
   __atomic_store_n(&decodeHevcL61, bootArg("piano-video-hevc-l61", 1) == 1, __ATOMIC_RELAXED);
   __atomic_store_n(&piano_video_direct_mode, directBootSetting(), __ATOMIC_RELEASE);
@@ -191,7 +149,7 @@ void readArgs()
   __atomic_store_n(&piano_video_vp9_native, clampArg("piano-video-vp9-native", kDefaultVp9Native, 1), __ATOMIC_RELEASE);
   __atomic_store_n(&piano_video_av1_native, clampArg("piano-video-av1-native", kDefaultAv1Native, 1), __ATOMIC_RELEASE);
   const uint32_t requestedFloor = clampArg("piano-video-mmcx-floor", kMmcxDisplayFloor, 0x1000);
-  // Until a native display voter exists, V1 must not lower the boot framebuffer's MMCX rail.
+  // The video core must not lower the boot framebuffer's MMCX rail.
   gArgs.mmcxFloor = requestedFloor < kMmcxDisplayFloor ? kMmcxDisplayFloor : requestedFloor;
   gEnc.enabled = bootArg("piano-video-enc", 0) == 1 && enc::bootEnabled(PE_boot_args());
   if (!gEnc.enabled) return;
@@ -228,7 +186,7 @@ void stage(int32_t value, const char *what)
 }
 
 // Explicit ldr/str, as PianoDpu, PianoAudio and PianoWifi do: every store comes from a general register, never wzr (Qualcomm's
-// trapped SMMU registers need that). Level 1 calls only load(); store() is reached only from VideoBringup.h (levels 2-4).
+// trapped SMMU registers need that).
 inline uint32_t rd32(uintptr_t a)
 {
   uint32_t v;
@@ -246,9 +204,7 @@ uint64_t nowUs()
 }
 
 // ------------------------------------------------------------------------------------------------ MMIO pages, mapped on demand
-// PianoDpu's scheme: a page is mapped (device memory, uncached) the first time one of its words is accessed. The survey touches at
-// most 20 pages; levels 2-4 add VIDEO_CC's 0x9000 page, the core's AON page, DRV-2's two TCS pages and, while V3's plan looks for a
-// free bank from the top, one page per bank it reads (a page that cannot be mapped reads as all ones: "in use", never taken).
+// Map each device page on first access. A failed mapping reads as all ones.
 struct Page {
   uint64_t pa;
   IOMemoryMap *map;
@@ -256,8 +212,7 @@ struct Page {
 };
 constexpr unsigned kMaxPages = 160;
 Page gPages[kMaxPages];
-unsigned gPageCount, gMapFailures;
-uint64_t gLoads, gStores;
+unsigned gPageCount;
 
 uintptr_t pageVa(uint64_t pa)
 {
@@ -276,121 +231,16 @@ uintptr_t pageVa(uint64_t pa)
 uint32_t load(uint64_t pa)
 {
   const uintptr_t va = pageVa(pa);
-  if (!va) {
-    ++gMapFailures;
-    return 0xffffffffu;
-  }
-  ++gLoads;
+  if (!va) return 0xffffffffu;
   return rd32(va + uintptr_t(pa & 0xfff));
 }
 
 void store(uint64_t pa, uint32_t v)
 {
   const uintptr_t va = pageVa(pa);
-  if (!va) {
-    ++gMapFailures;
-    return;
-  }
-  ++gStores;
+  if (!va) return;
   wr32(va + uintptr_t(pa & 0xfff), v);
   dsb();
-}
-
-void unmapAll()
-{
-  for (unsigned i = 0; i < gPageCount; ++i) gPages[i].map->release();
-  gPageCount = 0;
-}
-
-const char *onOff(uint32_t cbcr) { return branchOn(cbcr) ? "on" : "off"; }
-
-// ------------------------------------------------------------------------------------------------------------- the report
-void reportGcc(const Clocks &c)
-{
-  note("gcc: video ahb %08x (%s) xo %08x (%s) axi0 %08x (%s) axi1 %08x (%s)", c.gccAhb, onOff(c.gccAhb), c.gccXo, onOff(c.gccXo),
-       c.gccAxi0, onOff(c.gccAxi0), c.gccAxi1, onOff(c.gccAxi1));
-}
-
-void reportVideoCc(const Clocks &c)
-{
-  const uint64_t pll = pllHz(c.pllL, c.pllAlpha), src = mvs0SourceHz(c), core = mvs0Hz(c);
-  const Rcg m = rcg(c.mvs0RcgCmd, c.mvs0RcgCfg), a = rcg(c.ahbRcgCmd, c.ahbRcgCfg);
-  const int opp = oppIndex(core);
-  char oppText[32];
-  if (opp >= 0) snprintf(oppText, sizeof oppText, "OPP %u MHz", kOppMHz[opp]);
-  else snprintf(oppText, sizeof oppText, "no OPP");
-  note("videocc: pll0 mode %08x (%s, %s) opmode %08x state %08x L %u alpha %04x -> %llu MHz%s; mvs0 rcg cmd %08x cfg %08x (root %s, "
-       "source %s, divider %u.%u) div %08x -> source %llu MHz, mvs0 %llu MHz (%s); mvs0c div2 %08x; ahb rcg cmd %08x cfg %08x "
-       "(root %s, source %u)",
-       c.pllMode, pllLocked(c.pllMode) ? "locked" : "not locked", pllRunning(c) ? "running" : "not running", c.pllOpmode, c.pllState,
-       c.pllL & 0xffffu, c.pllAlpha & 0xffffu, (unsigned long long)(pll / 1000000),
-       (c.pllL & 0xffffu) == kPllConfigL && (c.pllAlpha & 0xffffu) == kPllConfigAlpha ? " (Linux's configuration)" : "",
-       c.mvs0RcgCmd, c.mvs0RcgCfg, m.rootOff ? "off" : "on", m.source == 0 ? "xo" : m.source == 1 ? "pll0" : "other",
-       m.halfDivider / 2, m.halfDivider & 1u ? 5 : 0, c.mvs0Div, (unsigned long long)(src / 1000000),
-       (unsigned long long)(core / 1000000), oppText, c.mvs0cDiv2, c.ahbRcgCmd, c.ahbRcgCfg, a.rootOff ? "off" : "on", a.source);
-  note("videocc: gdsc mvs0c %08x (%s) cfg %08x, mvs0 %08x (%s) cfg %08x; branches mvs0c %08x (%s) mvs0c-freerun %08x (%s) mvs0 %08x "
-       "(%s) mvs0-freerun %08x (%s, mem %08x) ahb %08x (%s) xo %08x (%s) sleep %08x (%s) shift %08x/%08x",
-       c.mvs0cGdsc, gdscState(c.mvs0cGdsc), c.mvs0cGdscCfg, c.mvs0Gdsc, gdscState(c.mvs0Gdsc), c.mvs0GdscCfg, c.mvs0c, onOff(c.mvs0c),
-       c.mvs0cFreerun, onOff(c.mvs0cFreerun), c.mvs0, onOff(c.mvs0), c.mvs0Freerun, onOff(c.mvs0Freerun), c.mvs0FreerunMem, c.ahb,
-       onOff(c.ahb), c.xo, onOff(c.xo), c.sleep, onOff(c.sleep), c.mvs0cShift, c.mvs0Shift);
-}
-
-void reportCore(const Clocks &c, const Core &r)
-{
-  if (!r.controllerRead) {
-    note("core: not read (%s)", c.why);
-    return;
-  }
-  const uint32_t v = r.hwVersion;
-  note("core: wrapper version %08x (%u.%u.%u; venus v6 layout, inferred); ctrl init %08x status %08x (init %s, error %u, pc-ready %u, "
-       "idle %u); queue table info %08x addr %08x; sfr %08x; uc region %08x + %08x; scia arg3 %08x h2x-int-en %08x x2rpmh %08x "
-       "bridge-reset %08x",
-       v, (v >> 28) & 7u, (v >> 16) & 0xfffu, v & 0xffffu, r.ctrlInit, r.ctrlStatus, (r.ctrlStatus & 1u) ? "done" : "not done",
-       ctrlError(r.ctrlStatus), (r.ctrlStatus >> 8) & 1u, (r.ctrlStatus >> 30) & 1u, r.qtblInfo, r.qtblAddr, r.sfrAddr, r.ucAddr,
-       r.ucSize, r.sciaArg3, r.h2xIntEn, r.x2rpmh, r.bridgeReset);
-  note("core: wrapper intr status %08x mask %08x; lpi debug %08x/%08x cpu-noc %08x/%08x; spare0 %08x; power status %08x (codec %s) "
-       "clock config %08x; tz cpu status %08x (%s) axi-clock %08x fifo-reset %08x; aon lpi %08x/%08x sw-reset %08x clk %08x spare "
-       "%08x video-ctl lpi %08x/%08x",
-       r.intrStatus, r.intrMask, r.dbgLpiCtl, r.dbgLpiStatus, r.cpuNocLpiCtl, r.cpuNocLpiStatus, r.spare0, r.powerStatus,
-       (r.powerStatus >> 1) & 1u ? "powered" : "collapsed", r.clockConfig, r.tzCpuStatus, (r.tzCpuStatus & 1u) ? "WFI" : "running",
-       r.tzAxiClock, r.tzFifoReset, r.aonLpiCtl, r.aonLpiStatus, r.aonSwReset, r.aonClkCtl, r.aonSpare, r.aonVideoLpiCtl,
-       r.aonVideoLpiStatus);
-  if (r.codecRead)
-    note("codec: idle status %08x %08x %08x %08x (bit 22: idle)", r.idle[0], r.idle[1], r.idle[2], r.idle[3]);
-  else
-    note("codec: not read (the codec domain MVS0 is off or unclocked)");
-}
-
-void reportSmmu(const SmmuSurvey &m)
-{
-  note("SMMU scr0 %08x idr0 %08x idr1 %08x: %u stream-match groups (%u free), %u banks (%u in use by valid groups), %u pages, "
-       "coherent table walks %s%s%s",
-       m.scr0, m.idr0, m.idr1, m.groups, m.freeGroups, m.banks, m.banksReferenced, m.pages, coherentWalks(m) ? "yes" : "no",
-       m.error ? ": " : "", m.error ? m.error : "");
-  if (m.error) return;
-  if (!m.count) note("SMMU streams 0x1940-0x194f: no stream-match entry");
-  for (unsigned i = 0; i < m.count; ++i) {
-    const SmmuEntry &e = m.found[i];
-    note("SMMU group %u smr %08x (id %#x mask %#x) s2cr %08x (%s, bank %u) cbar %08x (%s) cba2r %08x", e.group, e.smr, e.smr & 0x7fffu,
-         (e.smr >> 16) & 0x7fffu, e.s2cr, s2crType(e.s2cr), e.s2cr & 0xffu, e.bank.cbar, cbarType(e.bank.cbar), e.bank.cba2r);
-    if (!e.bank.read) continue;
-    const SmmuBank &b = e.bank;
-    note("SMMU bank %u: sctlr %08x (translation %s) tcr %08x tcr2 %08x ttbr0 %08x%08x mair0 %08x fsr %08x", e.s2cr & 0xffu, b.sctlr,
-         (b.sctlr & 1u) ? "on" : "off", b.tcr, b.tcr2, b.ttbr0hi, b.ttbr0lo, b.mair0, b.fsr);
-  }
-  if (m.more) note("SMMU: %u more matching groups not listed", m.more);
-  note("SMMU route: %s", routeVerdict(m));
-}
-
-void summarize(const Clocks &c, const Core &r, const SmmuSurvey &m, char *out, size_t size)
-{
-  const CoreState s = coreState(c, r);
-  const uint64_t core = c.ccRead ? mvs0Hz(c) : 0;
-  snprintf(out, size, "gcc ahb %s axi0 %s axi1 %s; %s; mvs0c %s mvs0 %s; pll0 %s %llu MHz; core %s; smmu 0x1940 %s 0x1947 %s free %u",
-           onOff(c.gccAhb), onOff(c.gccAxi0), onOff(c.gccAxi1), c.ccRead ? "videocc read" : "videocc not read",
-           c.ccRead ? (gdscOn(c.mvs0cGdsc) ? "on" : "off") : "?", c.ccRead ? (gdscOn(c.mvs0Gdsc) ? "on" : "off") : "?",
-           c.ccRead ? (pllRunning(c) ? "running" : "off") : "?", (unsigned long long)(core / 1000000), coreStateName(s),
-           streamWord(m, kStreamFirst), streamWord(m, kStreamSecond), m.freeGroups);
 }
 
 // ------------------------------------------------------------------------------------------------------ the secure world (V2, V3)
@@ -1130,7 +980,7 @@ struct KernelHw {
       freeArena(idle);
     }
     syncLedger();
-    if (gArgs.level != 6 || !want) return;
+    if (!want) return;
     const uint64_t freed = piano_vm_pressure_reclaim(PIANO_VM_PRESSURE_CLASS_FOREGROUND, want);
     ::note("session arena reclaim: want %u bytes, the classes below gave %llu", want, (unsigned long long)freed);
   }
@@ -1442,9 +1292,6 @@ struct NativeOwner {
     if (directPages) IOFreeData(directPages, directPageCap * sizeof(uint64_t));
   }
 };
-// The bring-up ladder's own level 5 transaction (piano-video=5: the kernel AVC self-test) is a session too: its layout and
-// arena live here for that run, as a native session's live in its NativeOwner.
-SessionMemory gLadderSession;
 // machdep.piano_video_direct_state. Written by the one session worker; read as text.
 struct DirectStats {
   uint64_t sessions = 0, pictures = 0, copied = 0, noDestination = 0, installs = 0, reuses = 0, refusedLayout = 0, refusedMemory = 0;
@@ -1903,10 +1750,7 @@ int prepareEncoderArena(unsigned slot, uint32_t sid, const enc::Settings &settin
   int rc;
   if (core.firstHfi) rc = core.prepareResidentSession(owner->mem);
   else {
-    Options options;
-    options.level = 6;
-    options.mmcxFloor = gArgs.mmcxFloor;
-    rc = core.run(options, &owner->mem);
+    rc = core.run(gArgs.mmcxFloor, owner->mem);
   }
   if (core.sessionRefused) {
     gNativeDispatcher.detach(tx);
@@ -2226,7 +2070,7 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
        sid,gPreviousNative.sid,gPreviousNative.closeRc,gPreviousNative.teardownRc);
   owner->tx.timeoutObserver=nativeTimeoutSnapshot;owner->tx.observerContext=owner;
   owner->tx.history=&owner->history;owner->tx.streaming=true;
-  owner->tx.sessionId=sid;owner->tx.checkGolden=false;
+  owner->tx.sessionId=sid;
   owner->tx.accessUnit=nullptr;owner->tx.accessUnitBytes=0;
   // Its slot in the shared queue's dispatcher from here until the owner is deleted: every pump of every live session
   // routes by session id from now on, and this owner's own packets reach its state machine whichever worker read them.
@@ -2264,8 +2108,7 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
   if (resident) {
     rc=core.prepareResidentSession(mem);
   } else {
-    Options options; options.level=6; options.mmcxFloor=gArgs.mmcxFloor;
-    rc=core.run(options, &mem);
+    rc=core.run(gArgs.mmcxFloor, mem);
   }
   if (core.sessionRefused) {
     if (core.iovaRefused) __atomic_add_fetch(&gNativeRefusedIova, 1ull, __ATOMIC_RELAXED);
@@ -2955,9 +2798,6 @@ extern "C" int piano_video_native_close(uint32_t sid, bool *dmaStopped)
 // ------------------------------------------------------------------------------------------------------------ the service
 class PianoVideo : public IOService {
   OSDeclareDefaultStructors(PianoVideo)
-  void run();
-  void bringup();
-  static void thread(void *self, wait_result_t);
 
  public:
   IOService *probe(IOService *provider, SInt32 *score) override;
@@ -2970,7 +2810,7 @@ OSDefineMetaClassAndStructors(PianoVideo, IOService)
 IOService *PianoVideo::probe(IOService *provider, SInt32 *score)
 {
   readArgs();
-  if ((!gArgs.level && !gArgs.vt) || !OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
+  if (!gArgs.enabled || !OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
   return IOService::probe(provider, score);
 }
 
@@ -2979,39 +2819,35 @@ bool PianoVideo::start(IOService *provider)
   if (!IOService::start(provider)) return false;
   // K11 #7: this driver's RSC polls stay on the 1 ms sleeps (its transactions mask the TCS's IRQ_ENABLE bit, so the
   // shared line never carries them; the KernelHw tcsWake* set answers 0), so no attach of the line here either.
-  // G16: the AU cap in force is boot-latched (readArgs), printed at start whether or not level 6 or the VT endpoint is on.
+  // G16: the AU cap in force is boot-latched (readArgs), printed at start before the VT endpoint attaches.
   note("vid-g16: au cap %u bytes (piano-video-au-4m=%u)", pianovideo::vtcontract::auCapBytes(),
        __atomic_load_n(&piano_video_au_4m, __ATOMIC_ACQUIRE));
-  if (gArgs.level >= 4 && gArgs.level <= 6) {
-    pianovideo::pageManagedHook = pianoram::pageManaged;
-    pianovideo::dramTopHook = videoDramTop;
-    note("memory domain: managed pages by piano_ram_page_managed, DRAM top %#llx (probed)",
-         (unsigned long long)pianovideo::dramTop());
-  }
-  if (gArgs.level == 6) {
-    gNativeOpLock = IOLockAlloc();   // video multi-session (b): the one core-operation lock
-    if (!gNativeOpLock) return false;
-    gVideoService = this;
-    gNativeDispatcher.wake = nativeDispatcherWake;   // a routed packet ends its owner's HFI wait
-    // The driver's row of machdep.piano_mem (k27 0139): the counters start at 0 and follow the arenas and the tables.
-    gHw.ledger.client = "video";
-    gHw.syncLedger();
-    if (piano_mem_ledger_register(&gHw.ledger) != KERN_SUCCESS) note("memory ledger: the video row was not registered");
-    gHw.startArenaCache();
-    videoClockThermalStart();   // the thermal cap's call and its watch on PianoThermal
-    note("native session arenas: layout-sized, IOVA limit %#llx, idle decay %u ms",
-         (unsigned long long)kIovaLimit, gHw.pressureRegistered ? session::kArenaDecayMs : 0);
-    __atomic_store_n(&gNativeEnabled, true, __ATOMIC_RELEASE);
-    pianoVideoDirectSysctl();
-    const auto setting = __atomic_load_n(&piano_video_direct_mode, __ATOMIC_ACQUIRE);
-    note("direct output: setting %u source %s (machdep.piano_video_direct, latched per session)",
-         directSettingValue(setting), setting == kDirectAuto ? "default" : "explicit");
-    note("HEVC wide admission %ux%u level %u", session::kMaxDecodeWidth, session::kMaxDecodeHeight,
-         codec::hevcMaxLevel(true, __atomic_load_n(&decodeHevcL61, __ATOMIC_RELAXED) != 0));
-    note("AVC-4K admission %s: piano-video-avc-wide=%u (machdep.piano_video_avc_wide)",
-         piano_video_native_wide_avc() ? "8192x4352" : "1920x1080",
-         __atomic_load_n(&piano_video_avc_wide, __ATOMIC_ACQUIRE));
-  }
+  pianovideo::pageManagedHook = pianoram::pageManaged;
+  pianovideo::dramTopHook = videoDramTop;
+  note("memory domain: managed pages by piano_ram_page_managed, DRAM top %#llx (probed)",
+       (unsigned long long)pianovideo::dramTop());
+  gNativeOpLock = IOLockAlloc();   // video multi-session (b): the one core-operation lock
+  if (!gNativeOpLock) return false;
+  gVideoService = this;
+  gNativeDispatcher.wake = nativeDispatcherWake;   // a routed packet ends its owner's HFI wait
+  // The driver's row of machdep.piano_mem (k27 0139): the counters start at 0 and follow the arenas and the tables.
+  gHw.ledger.client = "video";
+  gHw.syncLedger();
+  if (piano_mem_ledger_register(&gHw.ledger) != KERN_SUCCESS) note("memory ledger: the video row was not registered");
+  gHw.startArenaCache();
+  videoClockThermalStart();   // the thermal cap's call and its watch on PianoThermal
+  note("native session arenas: layout-sized, IOVA limit %#llx, idle decay %u ms",
+       (unsigned long long)kIovaLimit, gHw.pressureRegistered ? session::kArenaDecayMs : 0);
+  __atomic_store_n(&gNativeEnabled, true, __ATOMIC_RELEASE);
+  pianoVideoDirectSysctl();
+  const auto setting = __atomic_load_n(&piano_video_direct_mode, __ATOMIC_ACQUIRE);
+  note("direct output: setting %u source %s (machdep.piano_video_direct, latched per session)",
+       directSettingValue(setting), setting == kDirectAuto ? "default" : "explicit");
+  note("HEVC wide admission %ux%u level %u", session::kMaxDecodeWidth, session::kMaxDecodeHeight,
+       codec::hevcMaxLevel(true, __atomic_load_n(&decodeHevcL61, __ATOMIC_RELAXED) != 0));
+  note("AVC-4K admission %s: piano-video-avc-wide=%u (machdep.piano_video_avc_wide)",
+       piano_video_native_wide_avc() ? "8192x4352" : "1920x1080",
+       __atomic_load_n(&piano_video_avc_wide, __ATOMIC_ACQUIRE));
   if (gArgs.vt) {
     const int vt = piano_video_vt_attach();
     note("vt attach: piano-video-vt=1 result=%d", vt);
@@ -3032,127 +2868,19 @@ bool PianoVideo::start(IOService *provider)
     if (kr == KERN_SUCCESS) thread_deallocate(et);
     else release();
     note("E1 piano-video-enc=1 thread %d (no VT encoder inventory: encs stays empty)", kr);
-  } else if (gEnc.enabled) {
-    note("E1 piano-video-enc=1 refused: needs piano-video=6 (level %u)", gArgs.level);
   }
-  note("start: piano-video=%u cc=%u smmu=%u carveout=%u delay=%u repeat=%u samples=%u (Iris %#llx, VIDEO_CC %#llx, SPI %u, streams "
-       "%#x/%#x, carveout %#llx)",
-       gArgs.level, gArgs.cc, gArgs.smmu, gArgs.carveout, gArgs.delay, gArgs.repeat, gArgs.samples, (unsigned long long)kIris,
-       (unsigned long long)kVideoCc, kIrisSpi, kStreamFirst, kStreamSecond, (unsigned long long)kCarveout);
-  if (gArgs.level > 6) note("piano-video=%u: the highest level is 6; running the survey only", gArgs.level);
-  if (gArgs.level >= 2 && gArgs.level <= 5)
-    note("levels 2-4: cycles=%u hold-ms=%u idle-ms=%u resumes=%u unload=%u stop=%u mmcx-floor=%#x", gArgs.cycles, gArgs.holdMs,
-         gArgs.idleMs, gArgs.resumes, gArgs.unload, gArgs.stop, gArgs.mmcxFloor);
-  if (gArgs.level != 6) note("level 1: loads only, nothing written");
-  setProperty("piano-video", gArgs.level, 32);
-  if (!gArgs.level || gArgs.level == 6) return true;
-  thread_t t = nullptr;
-  if (kernel_thread_start(&PianoVideo::thread, this, &t) != KERN_SUCCESS) {
-    stage(-1, "no thread");
-    return true;
-  }
-  thread_deallocate(t);
+  note("start: piano-video=%u (Iris %#llx, VIDEO_CC %#llx, SPI %u, streams %#x/%#x, carveout %#llx)",
+       pianoboot::kDefaultVideoLevel, (unsigned long long)kIris, (unsigned long long)kVideoCc,
+       kIrisSpi, kStreamFirst, kStreamSecond, (unsigned long long)kCarveout);
+  setProperty("piano-video", uint32_t(pianoboot::kDefaultVideoLevel), 32);
   return true;
 }
 
 void PianoVideo::stop(IOService *provider)
 {
-  if (gArgs.level == 6) {
-    __atomic_store_n(&gNativeEnabled, false, __ATOMIC_RELEASE);
-    videoClockThermalStop();
-    gHw.stopArenaCache();
-    piano_mem_ledger_unregister(&gHw.ledger);
-  }
+  __atomic_store_n(&gNativeEnabled, false, __ATOMIC_RELEASE);
+  videoClockThermalStop();
+  gHw.stopArenaCache();
+  piano_mem_ledger_unregister(&gHw.ledger);
   IOService::stop(provider);
-}
-
-void PianoVideo::thread(void *self, wait_result_t)
-{
-  thread_set_thread_name(current_thread(), "piano-video");
-  static_cast<PianoVideo *>(self)->run();
-}
-
-void PianoVideo::run()
-{
-  if (gArgs.delay) {
-    note("waiting %u s", gArgs.delay);
-    IOSleep(gArgs.delay * 1000);
-  }
-  if (gArgs.level == 4 || gArgs.level == 5) {
-    note("V3 survey deferred: c5 power precedes Iris MMIO and video TLB maintenance");
-    bringup();
-    unmapAll();
-    return;
-  }
-  unsigned loads = 0;
-  Clocks c;
-  stage(1, "GCC video branches (read only)");
-  surveyGcc(c, load, &loads);
-  reportGcc(c);
-  stage(2, gArgs.cc ? "VIDEO_CC behind GCC's video AHB (read only)" : "VIDEO_CC skipped (piano-video-cc=0)");
-  surveyVideoCc(c, load, gArgs.cc, &loads);
-  if (c.ccRead) reportVideoCc(c);
-  note("gate: %s", c.why);
-  Core r;
-  if (c.controller) {
-    stage(3, "the core's controller registers (and the codec's idle words when its domain is on), read only");
-    r = surveyCore(c, load, &loads);
-  } else {
-    stage(3, "the core skipped: its gate is closed");
-  }
-  reportCore(c, r);
-  const CoreState s = coreState(c, r);
-  note("core: %s: %s", coreStateName(s), coreVerdict(s));
-  SmmuSurvey m;
-  if (gArgs.smmu) {
-    stage(4, gArgs.smmu >= 2 ? "SMMU streams 0x1940-0x194f and their banks (read only)" : "SMMU streams 0x1940-0x194f (global pages, read only)");
-    m = surveySmmu(gArgs.smmu, [](uint32_t off) { return load(kSmmu + off); });
-    reportSmmu(m);
-  }
-  Carveout fw;
-  if (gArgs.carveout) {
-    stage(5, "the firmware carveout's first words (read only; memory XNU does not own)");
-    fw = surveyCarveout(load, &loads);
-    note("carveout %#llx: %08x %08x %08x %08x %08x %08x %08x %08x: %s", (unsigned long long)kCarveout, fw.words[0], fw.words[1],
-         fw.words[2], fw.words[3], fw.words[4], fw.words[5], fw.words[6], fw.words[7], carveoutVerdict(fw));
-  }
-  char summary[240];
-  summarize(c, r, m, summary, sizeof summary);
-  setProperty("piano-video-survey", summary);
-  note("summary: %s", summary);
-  for (uint32_t i = 1; gArgs.repeat && i <= gArgs.samples; ++i) {
-    IOSleep(gArgs.repeat * 1000);
-    unsigned again = 0;
-    const Clocks k = surveyClocks(load, gArgs.cc, &again);
-    note("sample %u (+%u s): gcc ahb %08x axi0 %08x axi1 %08x; mvs0c gdsc %08x mvs0 gdsc %08x pll0 mode %08x mvs0 %08x", i, i * gArgs.repeat,
-         k.gccAhb, k.gccAxi0, k.gccAxi1, k.mvs0cGdsc, k.mvs0Gdsc, k.pllMode, k.mvs0);
-  }
-  stage(6, "done");
-  note("done: %llu MMIO loads, %llu stores; %u pages mapped, %u map failures", (unsigned long long)gLoads, (unsigned long long)gStores,
-       gPageCount, gMapFailures);
-  if (gArgs.level >= 2 && gArgs.level <= 5) bringup();
-  unmapAll();   // the register pages only: V3's steady state keeps its UC region and table (KernelHw), and a later level maps again
-}
-
-void PianoVideo::bringup()
-{
-  Options o;
-  o.level = gArgs.level;
-  o.cycles = gArgs.cycles;
-  o.holdMs = gArgs.holdMs;
-  o.idleMs = gArgs.idleMs;
-  o.resumes = gArgs.resumes;
-  o.unload = gArgs.unload != 0;
-  o.stop = int(gArgs.stop);
-  o.mmcxFloor = gArgs.mmcxFloor;
-  note("level %u: writes start here; every register write is logged the first time it is written", gArgs.level);
-  const uint64_t loads0 = gLoads, stores0 = gStores;
-  // Level 5's own V4 transaction is a session of this core like any other: its layout and arena are the ladder's.
-  const int rc = gBringup.run(o, gArgs.level >= 5 ? &gLadderSession : nullptr);
-  setProperty("piano-video-bringup", gBringup.rep.summary);
-  note("bring-up: %s", gBringup.rep.summary);
-  note("bring-up %s: %llu MMIO loads, %llu stores (%u distinct writes logged, %u repeats); %u pages mapped, %u map failures; DRV-2 "
-       "requests %u",
-       rc ? "FAILED" : "done", (unsigned long long)(gLoads - loads0), (unsigned long long)(gStores - stores0), gBringup.log.logged,
-       gBringup.log.repeats, gPageCount, gMapFailures, gBringup.votes.requests);
 }

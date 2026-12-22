@@ -13,7 +13,7 @@ The installed base is the c17 daily ESP record's line and its k27 0066 ADT tail
 INSTALL17.md), pinned below as BASE_LINE / BASE_TAIL with the ledger-19 clock fix applied: the frozen
 piano-rtc-offset=1794397906 (the counter's 2026-11-11 zero point, stale after the 2026-11-23 full-drain
 re-zero) is dropped and piano-rtc=1 kept, so k27 0060 dates the boot from the PMIC's SDAM offset cell
-(3738 B and 179 tokens after adding the renamed ArmCpu selector). The stage-2 set is the REA's nine tokens
+(3695 B and 177 tokens after adding the renamed ArmCpu selector). The stage-2 set is the REA's nine tokens
 (piano-sleep-state=3 piano-sleep-rpmh=1 piano-llcc-island-live=1 piano-gpu-suspend=1
 piano-gpu-sleep-ddr=1 piano-wcn-sleep-release=1 piano-sleep-usb=0 piano-dark-idle=15 piano-sleep-sched=1,
 +169 B over the base). The CPU overrides select the 105 C junction trip, enable WALT and arm per-core clock measurement.
@@ -83,7 +83,7 @@ GOVERNED = D / 'tooling/k27/args-governed-defaults.txt'
 CHECKER = D / 'tooling/k27/check-args-defaults.py'
 
 # The installed c17 daily entry: DarwinBoot's line (with the k27 0066 selector) and the ADT tail it
-# appends, pinned to the historical values before profile overrides.
+# appends, pinned before profile overrides, with obsolete video diagnostics omitted.
 BASE_LINE = (
     'debug=0x14e kt_fixed_zones=120 -no_slto_panic tlto_us=0 -apfs_shared_datavolume offline-apfs-load=1 '
     'owner-staged-apps=1 mac-amfi-launch-permissive=1 union-hide-lower=1 malloc-ranges-off=1 '
@@ -106,7 +106,7 @@ BASE_TAIL = (
     'piano-audio-sleep=1 piano-sleep=1 piano-sleep-state=1 piano-sleep-poll=100 piano-sleep-wake=19 '
     'piano-sleep-max=0 piano-sleep-cancel=1 piano-policy=2 piano-policy-lid=1 piano-keyboard-lid=0 '
     'piano-keyboard-blank=1 piano-keyboard-hall-active-low=1 piano-wifi-sleepoff=2 piano-video=6 '
-    'piano-video-vt=1 piano-video-resumes=0 piano-video-unload=1 piano-power=2 piano-power-policy=1 '
+    'piano-video-vt=1 piano-power=2 piano-power-policy=1 '
     'piano-power-ucsi=1 piano-power-rp=1 piano-power-ramp=1 piano-power-rp-max=3000 piano-power-ps=1 '
     'piano-power-ps-inject=0 piano-power-write=1 piano-power-board=1 piano-power-period=30 '
     'piano-power-b4pd=0 piano-llcc-island=4 piano-sensors=4 piano-sensors-rotate=2 piano-backlight-auto=1 '

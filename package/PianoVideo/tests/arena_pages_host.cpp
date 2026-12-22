@@ -952,7 +952,8 @@ void sessionViews()
   CHECK(!arena.arena && bool(arena));
   SelfTest<Peer> s(peer, l);
   s.backing = &arena;
-  CHECK(s.run() == 0 && !s.r.error && s.r.checksum && s.r.decoded == 1 && peer.closes == 1 && peer.inputCount == 1);
+  CHECK(s.nativeInput(kSessionId, kAccessUnit, sizeof kAccessUnit, kTimestamp));
+  CHECK(s.run() == 0 && !s.r.error && s.r.decoded == 1 && peer.closes == 1 && peer.inputCount == 1);
   CHECK(!views.asked.empty() && views.asked.front() == std::make_pair(uint32_t(Bitstream), 0u));
   bool sentinel = false;
   for (const auto &[type, index] : views.asked) {
@@ -981,6 +982,7 @@ void sessionViews()
     none.view = Views::give;
     SelfTest<Peer> t(q, fresh);
     t.backing = &none;
+    CHECK(t.nativeInput(kSessionId, kAccessUnit, sizeof kAccessUnit, kTimestamp));
     CHECK(t.run() == kErrNoMemory && t.r.error == kErrNoMemory && !t.r.decoded && q.closes == 1);
     for (const session::Buffer &b : {*(fresh.find(Bitstream, 0)), *(fresh.find(Raw, 0))})
       for (uint64_t i = 0; i < b.capacity; i += 4096) CHECK(q.arena[b.off + i] == 0 && q.arena[b.off + i + 4095] == 0);
@@ -1025,7 +1027,6 @@ void sessionViews()
   tx.psc.n = 11;
   tx.initialPsc = tx.psc;
   tx.sessionId = 0x5632abcd;
-  tx.checkGolden = false;
   tx.accessUnit = nullptr;
   tx.accessUnitBytes = 0;
   CHECK(tx.prepareInput() == 0);

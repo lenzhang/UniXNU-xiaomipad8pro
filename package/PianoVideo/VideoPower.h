@@ -70,7 +70,6 @@ class Power {
   const rpmh::Resources &res;
   rpmh::Votes &votes;
   PowerState &st;
-  int stopAt = 0;   // piano-video-stop: power everything down after this step
   bool traceOff = false;   // V3 only: raw observations, no change to the V2 power contract
 
   bool controllerReadable() const { return st.ctrlGdsc && st.axi1 && st.ctrlFreerun && st.ctrlClk; }
@@ -174,7 +173,6 @@ class Power {
     st.lastWarning = what;
     ops.hw.note("power-off: %s (going on, as Linux does)", what);
   }
-  bool stopHere(int n) const { return stopAt && stopAt == n; }
 
   // clk_branch_wait's kinds: BRANCH_HALT_SKIP, BRANCH_HALT, BRANCH_HALT_VOTED; hwcg: the branch has hardware clock gating at bit 1
   // of its CBCR (then, with that bit set, its halt is not checked).
@@ -392,13 +390,11 @@ class Power {
       st.railsUp = true;
       st.oppRails = 0;   // these are OPP 0's corners
     }
-    if (stopHere(kStepRails)) return fail(kStepRails, kErrStopped, 0);
     step(kStepBus, "bus: BCM MM1 on");
     if (!st.busOn) {
       if (rpmh::bus(ops, res, votes, true)) return fail(kStepBus, kErrRpmh, votes.last.status);
       st.busOn = true;
     }
-    if (stopHere(kStepBus)) return fail(kStepBus, kErrStopped, 0);
     // 12: GCC's video AHB/XO (critical in Linux)
     step(kStepGcc, "GCC video AHB and XO branches");
     const uint32_t gccCritical[] = {kGccVideoAhb, kGccVideoXo};
@@ -409,7 +405,6 @@ class Power {
         return fail(kStepGcc, kErrGcc, last);
       (o == kGccVideoAhb ? st.gccAhbOn : st.gccXoOn) = true;
     }
-    if (stopHere(kStepGcc)) return fail(kStepGcc, kErrStopped, 0);
     // 13: VIDEO_CC as its probe leaves it
     step(kStepCcInit, "VIDEO_CC set-up (PLL0 configuration, critical branches, GDSC wait values)");
     if (!st.ccConfigured) {
@@ -444,14 +439,12 @@ class Power {
       }
       st.ccConfigured = true;
     }
-    if (stopHere(kStepCcInit)) return fail(kStepCcInit, kErrStopped, 0);
     // 14: the controller's GDSC
     step(kStepCtrlGdsc, "controller GDSC MVS0C on");
     if (!st.ctrlGdsc) {
       st.ctrlGdsc = true;   // from the first write on: the off path collapses it again
       if (!gdscEnable(kCcMvs0cGdsc, "mvs0c GDSC: out of collapse", &last)) return fail(kStepCtrlGdsc, kErrGdsc, last);
     }
-    if (stopHere(kStepCtrlGdsc)) return fail(kStepCtrlGdsc, kErrStopped, 0);
     // 15: the controller's clocks (iris_vpu35_vpu4x_power_on_controller: AXI1, CTRL_FREERUN, CTRL), the RCG and PLL0 under them
     step(kStepCtrlClocks, "controller clocks: GCC AXI1, PLL0 720 MHz, mvs0_clk_src, MVS0C free-running, MVS0C");
     if (!st.axi1) {
@@ -510,14 +503,12 @@ class Power {
       if (!branchEnable(kVideoCc + kCcMvs0cClk, kHalt, false, "video_cc_mvs0c_clk: on", &last))
         return fail(kStepCtrlClocks, kErrBranch, last);
     }
-    if (stopHere(kStepCtrlClocks)) return fail(kStepCtrlClocks, kErrStopped, 0);
     // 16: the codec's GDSC
     step(kStepCodecGdsc, "codec GDSC MVS0 on");
     if (!st.codecGdsc) {
       st.codecGdsc = true;
       if (!gdscEnable(kCcMvs0Gdsc, "mvs0 GDSC: out of collapse", &last)) return fail(kStepCodecGdsc, kErrGdsc, last);
     }
-    if (stopHere(kStepCodecGdsc)) return fail(kStepCodecGdsc, kErrStopped, 0);
     // 17: the codec's clocks (iris_vpu35_power_on_hw: AXI (gcc axi0), HW_FREERUN, HW)
     step(kStepCodecClocks, "codec clocks: GCC AXI0, MVS0 free-running, MVS0 (240 MHz)");
     if (!st.axi0) {
@@ -537,11 +528,9 @@ class Power {
       if (!branchEnable(kVideoCc + kCcMvs0Clk, kHaltVoted, true, "video_cc_mvs0_clk: on", &last))
         return fail(kStepCodecClocks, kErrBranch, last);
     }
-    if (stopHere(kStepCodecClocks)) return fail(kStepCodecClocks, kErrStopped, 0);
     // 18: the core's own preset
     step(kStepPreset, "WRAPPER_CORE_CLOCK_CONFIG = 0 (the core clock runs)");
     ops.wr(kIris + kCoreClockConfig, 0, "WRAPPER_CORE_CLOCK_CONFIG: run");
-    if (stopHere(kStepPreset)) return fail(kStepPreset, kErrStopped, 0);
     return kOk;
   }
 
@@ -690,21 +679,5 @@ class Power {
     st.hwMode = true;
   }
 };
-
-// V1's check of a powered core (the level 1 survey's readout with the gate open): both domains read, the codec powered, words that
-// are not all ones (a bus error's pattern), no firmware (CTRL_STATUS 0), PLL0 locked and the core clock at an operating point of the
-// table (the 240 MHz one after a cold power-on; another one when PLL0 was found running there). The version word's layout is only
-// inferred for VPU 3.5 (VideoHw.h), so a 0 there is recorded, not refused.
-inline const char *poweredVerdict(const Clocks &c, const Core &r)
-{
-  if (!c.controller || !r.controllerRead) return "the controller's gate is closed after the power-on";
-  if (!c.codec || !r.codecRead) return "the codec's gate is closed after the power-on";
-  if (!(r.powerStatus & kCorePowered)) return "CORE_POWER_STATUS does not report the codec powered";
-  if (r.hwVersion == 0xffffffffu || r.powerStatus == 0xffffffffu || r.intrMask == 0xffffffffu)
-    return "the core's words read all ones (a bus error?)";
-  if (r.ctrlStatus) return "CTRL_STATUS is not 0 (a firmware runs?)";
-  if (!pllLocked(c.pllMode) || oppIndex(mvs0Hz(c)) < 0) return "PLL0 is not locked or the core clock is not at an operating point";
-  return nullptr;
-}
 
 }  // namespace pianovideo

@@ -1,17 +1,11 @@
 #!/bin/bash
-# Build package/PianoVideo (the video core, SM8750 Iris: level 1 a read-only survey; levels 2-4 the ladder's V1-V3: power on/off at
-# 240 MHz, the firmware through PAS 9, the SMMU bank and the HFI handshake) as a k27 native kext: the host tests first
-# (tests/video_host.cpp: level 1's gate and what is and is never loaded, the decoders, the SMMU scan; tests/bringup_host.cpp:
-# levels 2-4 against one SoC model (VIDEO_CC, the core, DRV-2, cmd-db, the secure world, the SMMU, a firmware reached through our
-# table) with every wait made to fail, every secure call refused and the stop argument at every step; the shared firmware loader's
-# tests), the copies checked against their originals, the firmware's pin, then the objects in out/native-kexts/PianoVideo for
-# tooling/k27/kext/PianoVideo.json. Inert without the boot argument piano-video; nothing is written below piano-video=2
-# (docs/drivers/video.md).
+# Build native PianoVideo for k27. Run the host contracts, stage the firmware pin,
+# compile the arm64e objects and audit their imports against the linked kernel.
 # The firmware (docs/kc-space.md §6-7): tooling/persist/firmware.py stage pins PianoVideo/vpu35_4v.mbn (2409160 bytes, its
 # SHA-256: xiaomipad-8pro-mainline firmware/piano-iris.json) in the kext and, when the owner's copy is on this Mac (PIANO_VIDEO_FW,
 # default ../xiaomipad-8pro-mainline/firmware/qcom/sm8750/vpu35_4v.mbn next to this repository), stages it in the ignored
 # out/firmware/PianoVideo/, from where build-ram-images.py puts it into a RAM image's addon and build-esp.py onto the ESP; never
-# in the kext (no --embed) or in this repository. Level 3 loads it at run time (piano_fw_load). With the copy here the host tests
+# in the kext (no --embed) or in this repository. The first native session loads it (piano_fw_load). With the copy here the host tests
 # also parse its headers (it is only read).
 #   environment: PIANO_K27_SDK (or legacy PIANO_K27_TREE), K27_OBJ (default k27-native-obj), CXX/CC (host
 #                compilers for the tests, default c++/cc), K27_KERNEL (for the import check; skipped when absent), PIANO_VIDEO_FW
@@ -37,8 +31,6 @@ for f in Sm8750Scm.c Sm8750Scm.h; do
   diff <(tail -n +4 "$P/$f") <(tail -n +2 "$D/package/PianoPower/$f") > /dev/null \
     || { echo "Error: package/PianoVideo/$f has drifted from package/PianoPower/$f" >&2; exit 1; }
 done
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/video_host.cpp" -o "$O/host-tests/video_host"
-"$O/host-tests/video_host" || { echo "Error: PianoVideo host tests failed (level 1)" >&2; exit 1; }
 "${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I "$P" "$P/tests/geometry_host.cpp" -o "$O/host-tests/geometry_host"
 "$O/host-tests/geometry_host" || { echo "Error: PianoVideo AVC geometry tests failed" >&2; exit 1; }
 "${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I "$P" "$P/tests/session_host.cpp" -o "$O/host-tests/session_host"
@@ -84,7 +76,7 @@ xcrun clang++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations 
 FW=${PIANO_VIDEO_FW:-$D/../xiaomipad-8pro-mainline/firmware/qcom/sm8750/vpu35_4v.mbn}
 [ -f "$FW" ] || FW=$HOME/Downloads/XiaomiPad8Pro-Ubuntu/xiaomipad-8pro-mainline/firmware/qcom/sm8750/vpu35_4v.mbn   # a worktree
 VIDEO_HOST_FW=$([ -f "$FW" ] && echo "$FW" || true) "$O/host-tests/bringup_host" \
-  || { echo "Error: PianoVideo host tests failed (levels 2-4)" >&2; exit 1; }
+  || { echo "Error: PianoVideo native startup tests failed" >&2; exit 1; }
 # The pin (VideoHw.h kFirmwareBytes/kFirmwareSha256 hold the same two facts; the host tests run the kernel's check with them).
 python3 "$D/tooling/persist/firmware.py" stage --kext PianoVideo --header "$O/gen/PianoVideoFirmwarePins.h" \
   --source "$O/gen/PianoVideoFirmware.c" "$FW=2409160:95c5882f9b66b93ad2635604b7db563cc310481e017fa6b82e0ce6cbb9eae01b"

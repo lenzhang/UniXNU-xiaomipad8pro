@@ -382,7 +382,6 @@ struct Core {
   std::vector<uint32_t> queues;
   Core() : words(vsmmu::kMaxSessionTablePages * 512), queues(kUcBytes / 4) {
     core.dmaHeld = core.firstHfi = core.fst.loaded = true;
-    core.opt.level = 6;
     auto &p = core.pst;
     p.on = p.railsUp = p.busOn = p.axi0 = p.axi1 = true;
     p.ctrlGdsc = p.ctrlFreerun = p.ctrlClk = p.codecGdsc = p.codecFreerun = p.codecClk = true;
@@ -436,7 +435,6 @@ using Slots = stream::NativeSlots<Session>;
 static void configure4K(SelfTest<DualPeer> &tx, uint32_t sid, Session &s)
 {
   tx.streaming = true;
-  tx.checkGolden = false;
   tx.sessionId = sid;
   tx.activeWidth = 3840;
   tx.activeHeight = 2160;

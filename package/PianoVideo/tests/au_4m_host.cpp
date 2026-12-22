@@ -323,7 +323,7 @@ struct StreamPeer {
 struct StreamFixture {
   StreamPeer peer;Layout layout;SelfTest<StreamPeer> tx;
   uint32_t sid=0x56361234;
-  StreamFixture():tx(peer,layout) {CHECK(layout.init());tx.streaming=true;tx.checkGolden=false;tx.expectedPoc=0;tx.expectedProfile=2;tx.expectedLevel=4;tx.psc.poc=0;tx.psc.profile=2;tx.psc.level=4;}
+  StreamFixture():tx(peer,layout) {CHECK(layout.init());tx.streaming=true;tx.expectedPoc=0;tx.expectedProfile=2;tx.expectedLevel=4;tx.psc.poc=0;tx.psc.profile=2;tx.psc.level=4;}
   void pump() {CHECK(tx.pump()==0);}
   void releaseAll() {SelfTest<StreamPeer>::OutputFrame f;while(tx.popOutput(f))CHECK(tx.releaseOutput(f.index,f.token)==0);}
   void drain() {CHECK(tx.beginDrain()==0);pump();CHECK(tx.drainStatus()==1);}

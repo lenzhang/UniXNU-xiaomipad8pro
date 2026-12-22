@@ -193,7 +193,7 @@ struct Peer {
 struct Fixture {
   Peer peer;Layout layout;SelfTest<Peer> tx;
   uint32_t sid=0x56361234;
-  Fixture():tx(peer,layout) {CHECK(layout.init());tx.streaming=true;tx.checkGolden=false;tx.expectedPoc=0;tx.expectedProfile=2;tx.expectedLevel=4;tx.psc.poc=0;tx.psc.profile=2;tx.psc.level=4;}
+  Fixture():tx(peer,layout) {CHECK(layout.init());tx.streaming=true;tx.expectedPoc=0;tx.expectedProfile=2;tx.expectedLevel=4;tx.psc.poc=0;tx.psc.profile=2;tx.psc.level=4;}
   void start(uint64_t token=0x100000001ull) {CHECK(tx.nativeInput(sid,kAccessUnit,sizeof kAccessUnit,token));CHECK(tx.transaction()==0);CHECK(tx.r.psc==1&&peer.opens==1&&peer.drains==0&&peer.decodeOrderProperties==1);}
   void pump() {CHECK(tx.pump()==0);}
   void releaseAll() {SelfTest<Peer>::OutputFrame f;while(tx.popOutput(f))CHECK(tx.releaseOutput(f.index,f.token)==0);}
@@ -358,7 +358,7 @@ static void routedErrorTests()
   // A second live session on the same core queues: its own layout, its own id, nothing submitted.
   Layout second; CHECK(second.init(1280,720));
   SelfTest<Peer> other(f.peer,second);
-  other.streaming=true; other.checkGolden=false;
+  other.streaming=true;
   other.sessionId=0x56369999u;
   CHECK(dispatcher.attach(1,other));
   // A's pump reads B's packet: the session-local error stays with B (routed, not stale); the reader is untouched.

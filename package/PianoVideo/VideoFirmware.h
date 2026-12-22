@@ -110,7 +110,6 @@ class Firmware {
   Firmware(O &ops, FwState &st) : ops(ops), st(st) {}
   O &ops;
   FwState &st;
-  int stopAt = 0;
   // The pin (the kernel never changes it; the host tests point it at their synthetic image's own size and SHA-256).
   uint64_t pinBytes = kFirmwareBytes;
   const uint8_t *pinSha = kFirmwareSha256;
@@ -166,7 +165,6 @@ class Firmware {
               match ? "the pinned vpu35_4v.mbn (OS3.0.303.0)" : "NOT the pinned file (2409160 bytes, sha256 95c5882f...): refused",
               match ? "" : "; not in set ", match ? "" : set->id);
     if (!match && !inSet) return fail(kStepFwPin, kErrFwPin);
-    if (stopAt == kStepFwPin) return fail(kStepFwPin, kErrStopped);
     hw.stage(kStepFwParse, "the image's headers");
     MemFile f = {bytes, size};
     const int parsed = qcom_mdt_parse(&st.mdt, size, pianoVideoMemRead, &f);
@@ -191,7 +189,6 @@ class Firmware {
     if (!meta || !phys || (phys & 0xfff)) return fail(kStepFwMeta, kErrNoMemory);
     if (qcom_mdt_metadata(&st.mdt, pianoVideoMemRead, &f, meta, st.metaBytes)) return fail(kStepFwMeta, kErrFwImage);
     hw.cleanToPoc(meta, st.metaBytes);
-    if (stopAt == kStepFwMeta) return fail(kStepFwMeta, kErrStopped);
     hw.scmHold(true);
     int rc = held(bytes, size, phys);
     if (rc && st.initDone) {
@@ -210,7 +207,6 @@ class Firmware {
     hw.stage(kStepPasInit, "PAS init_image(9)");
     if (hw.scmPasInit(phys)) return fail(kStepPasInit, kErrScm);
     st.initDone = true;
-    if (stopAt == kStepPasInit) return fail(kStepPasInit, kErrStopped);
     uint64_t region = kCarveoutBytes;
     if (st.mdt.relocatable) {
       hw.stage(kStepPasMemSetup, "PAS mem_setup(9, the carveout, the span)");
@@ -234,11 +230,9 @@ class Firmware {
     hw.carveoutUnmap();
     hw.note("firmware: %u segments, %llu bytes stored at %#llx (+ %#llx mapped write-combined), unmapped", st.loadable,
             (unsigned long long)st.stored, (unsigned long long)kCarveout, (unsigned long long)region);
-    if (stopAt == kStepPasSegments) return fail(kStepPasSegments, kErrStopped);
     hw.stage(kStepPasAuth, "PAS auth_and_reset(9)");
     if (hw.scmPasAuth()) return fail(kStepPasAuth, kErrScm);
     st.loaded = true;
-    if (stopAt == kStepPasAuth) return fail(kStepPasAuth, kErrStopped);
     hw.stage(kStepMpVideoVar, "MP_VIDEO_VAR: the content-protection ranges");
     if (hw.scmMpVideoVar(kCpStart, kCpSize, kCpNonPixelStart, kCpNonPixelSize)) return fail(kStepMpVideoVar, kErrScm);
     return kOk;

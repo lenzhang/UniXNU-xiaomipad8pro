@@ -1099,19 +1099,27 @@ struct Run {
   std::unique_ptr<Model> m = std::make_unique<Model>();
   std::unique_ptr<Bringup<Model>> b;
   Pin pin;
-  Options o;
-  SessionMemory mem;   // the session this run opens (levels 5-6): its layout and arena, never the core's
-  Run(unsigned level)
+  SessionMemory mem;
+  Run()
   {
     b = std::make_unique<Bringup<Model>>(*m);
-    o.level = level;
-    o.holdMs = 5;
-    o.idleMs = 1500;
     pin = pinOf(m->image);
     b->firmware.pinBytes = pin.bytes;
     b->firmware.pinSha = pin.sha;
   }
-  int go() { return b->run(o, o.level >= 5 ? &mem : nullptr); }
+  int go(uint32_t floor = kMmcxDisplayFloor) { return b->run(floor, mem); }
+  int powerOn()
+  {
+    uint32_t bytes = 0;
+    const uint8_t *db = m->cmdDb(&bytes);
+    b->res = rpmh::resources(db, bytes);
+    return b->res.error ? kErrRpmh : b->on();
+  }
+  int powerCycle()
+  {
+    const int rc = powerOn();
+    return rc ? rc : b->off();
+  }
 };
 
 static void quiet(const Model &m, const char *what)
@@ -1123,27 +1131,15 @@ static void quiet(const Model &m, const char *what)
 }
 
 // ======================================================================================================================== V1
-static void testInert()
+static void testPowerCycles()
 {
-  for (unsigned level : {0u, 1u, 7u}) {
-    Run x(level);
-    CHECK(x.go() == kErrArgument);
-    CHECK(x.m->reads == 0 && x.m->writes == 0 && x.b->log.writes == 0);
-  }
-}
-
-static void testV1Cycles()
-{
-  Run one(2);
-  CHECK(one.go() == kOk);
+  Run one;
+  CHECK(one.powerCycle() == kOk);
   quiet(*one.m, "V1 one cycle");
-  Run x(2);
-  x.o.cycles = 20;
-  const int rc = x.go();
-  CHECK(rc == kOk);
+  Run x;
+  for (unsigned i = 0; i < 20; ++i) CHECK(x.powerCycle() == kOk);
   quiet(*x.m, "V1 20 cycles");
   Model &m = *x.m;
-  CHECK(x.b->rep.cyclesOk == 20 && x.b->rep.cycles == 20);
   CHECK(m.allOff());
   // The votes: MXC up and down every cycle, MM1 on and off, MMCX sent once at the display's floor and never lowered.
   CHECK(m.count("vote mxc 4") == 20 && m.count("vote mxc 0") == 20);
@@ -1164,9 +1160,8 @@ static void testV1Cycles()
   CHECK(m.R(kVideoCc + kCcMvs0Rcg + 4) == kRcgCfgXo);
   // Every write logged once: twenty cycles log what two cycles log (the second cycle adds exactly the two GDSC words with RETAIN_FF
   // kept from the first, as Linux keeps it); the log has one line per logged pair.
-  Run two(2);
-  two.o.cycles = 2;
-  CHECK(two.go() == kOk);
+  Run two;
+  for (unsigned i = 0; i < 2; ++i) CHECK(two.powerCycle() == kOk);
   std::set<std::string> firstCycle;
   for (const auto &l : one.m->lines)
     if (l.rfind("write ", 0) == 0) firstCycle.insert(l);
@@ -1179,28 +1174,26 @@ static void testV1Cycles()
   unsigned writeLines = 0;
   for (const auto &l : m.lines) writeLines += l.rfind("write ", 0) == 0;
   CHECK(writeLines == x.b->log.logged && x.b->log.overflow == 0);
-  CHECK(m.logged("V1: cycle 20/20 ok"));
   CHECK(m.logged("branch gcc_video_ahb_clk: on raw before 80000002"));
   CHECK(m.logged("branch gcc_video_ahb_clk: on raw after 80000003 (halt check skipped)"));
   CHECK(m.logged("branch gcc_video_xo_clk: on raw after 00000001 (halt check skipped)"));
   CHECK(m.logged("GDSC mvs0c GDSC: out of collapse raw before"));
   CHECK(m.logged("GDSC mvs0c GDSC: out of collapse raw after"));
   CHECK(m.logged("branch video_cc_mvs0c_freerun_clk: on raw after") && m.logged("(running)"));
-  CHECK(std::strstr(x.b->rep.summary, "V1 ok: 20/20 cycles"));
   // The calibration ran once (PCAL_NOT_DONE), PLL0's configuration was written once (the probe's set-up is once per boot).
   CHECK(m.pcalDone);
 }
 
-static void testV1AhbOff()
+static void testPowerAhbOff()
 {
-  Run x(2);
+  Run x;
   x.m->coldAhbOff();
-  CHECK(x.go() == kOk);
+  CHECK(x.powerCycle() == kOk);
   quiet(*x.m, "V1 with GCC's video AHB off at first");
   CHECK(x.b->pst.gccAhbOn && x.m->gccEn(kGccVideoAhb));   // turned on and left on, as Linux does
 }
 
-static void testV1Faults()
+static void testPowerFaults()
 {
   struct Case {
     const char *name;
@@ -1218,29 +1211,28 @@ static void testV1Faults()
       {"codec GDSC stuck", [](Faults &f) { f.codecGdscStuck = true; }, kErrGdsc, kStepCodecGdsc},
   };
   for (const Case &c : cases) {
-    Run x(2);
+    Run x;
     c.set(x.m->f);
     if (x.m->f.gccStuck) x.m->coldAhbOff();
-    const int rc = x.go();
-    if (rc != c.error || x.b->rep.failedStep != c.step)
-      std::printf("  case %s: rc %d (%s) step %d\n", c.name, rc, errorName(rc), x.b->rep.failedStep);
-    CHECK(rc == c.error && x.b->rep.failedStep == c.step);
+    const int rc = x.powerCycle();
+    if (rc != c.error || x.b->pst.failedStep != c.step)
+      std::printf("  case %s: rc %d (%s) step %d\n", c.name, rc, errorName(rc), x.b->pst.failedStep);
+    CHECK(rc == c.error && x.b->pst.failedStep == c.step);
     CHECK(x.m->allOff());
     if (x.m->f.rpmhNoComplete) CHECK(x.b->votes.stuck[0] + x.b->votes.stuck[1] + x.b->votes.stuck[2] == 1 && x.m->mxc == 0);
     quiet(*x.m, c.name);
-    CHECK(std::strstr(x.b->rep.summary, "V1 FAILED"));
   }
 }
 
 // MVS0 found hardware-controlled with SW_COLLAPSE clear (the survey's "off, hardware-controlled"): VIDEO_CC's set-up takes it out of
 // hardware control, as Linux's gdsc_init does, which leaves it requested on; a failure before the codec's own step still collapses it.
-static void testV1FoundRequestedOn()
+static void testPowerFoundRequestedOn()
 {
   for (bool fail : {false, true}) {
-    Run x(2);
+    Run x;
     x.m->R(kVideoCc + kCcMvs0Gdsc) = kGdscHwControl | 0x00222000;
     x.m->f.pllNoLock = fail;
-    CHECK(x.go() == (fail ? kErrPll : kOk));
+    CHECK(x.powerCycle() == (fail ? kErrPll : kOk));
     CHECK(x.m->logged("the codec GDSC was found requested on") && !x.m->mvs0On() && x.m->allOff());
     quiet(*x.m, "V1 MVS0 found requested on");
   }
@@ -1248,9 +1240,9 @@ static void testV1FoundRequestedOn()
 
 // PLL0 found running at a rate outside the operating-point table: its configuration is kept (as Linux does), so the power-on
 // refuses it at step 15 (no corner could be voted for it).
-static void testV1PllFoundRunning()
+static void testPllFoundRunning()
 {
-  Run x(2);
+  Run x;
   const uint64_t p = kVideoCc + kCcPll0;
   x.m->R(p) = kPllOutctrl | kPllResetN;
   x.m->R(p + kPllOpmode) = kPllRun;
@@ -1258,7 +1250,7 @@ static void testV1PllFoundRunning()
   x.m->R(p + kPllL) = 0x30;
   x.m->R(p + kPllAlpha) = 0;
   x.m->pcalDone = true;   // a PLL that runs has calibrated
-  CHECK(x.go() == kErrPll && x.b->rep.failedStep == kStepCtrlClocks);
+  CHECK(x.powerCycle() == kErrPll && x.b->pst.failedStep == kStepCtrlClocks);
   CHECK(x.m->logged("PLL0 already runs (L 0x30)") && x.m->logged("not an operating point of the table"));
   CHECK(!x.m->mvs0cOn() && !x.m->mvs0On() && x.m->mxc == 0 && x.m->mm1 != kBcmMm1On);
 }
@@ -1267,10 +1259,10 @@ static void testV1PllFoundRunning()
 // table rate is taken as the operating point and the cycle completes; the power-off puts PLL0 back to 720 MHz through the latch
 // (Linux's LATCH_INPUT / ACK_LATCH sequence on the running PLL), so the next power-on finds the proven configuration. A latch that
 // is not acknowledged leaves it there and says so.
-static void testV1PllFoundAtOpp()
+static void testPllFoundAtOpp()
 {
   for (bool ack : {true, false}) {
-    Run x(2);
+    Run x;
     const uint64_t p = kVideoCc + kCcPll0;
     x.m->R(p) = kPllOutctrl | kPllResetN;
     x.m->R(p + kPllOpmode) = kPllRun;
@@ -1279,7 +1271,7 @@ static void testV1PllFoundAtOpp()
     x.m->R(p + kPllAlpha) = kPllOppAlpha[1];
     x.m->pcalDone = true;
     x.m->f.latchNoAck = !ack;
-    CHECK(x.go() == kOk);
+    CHECK(x.powerCycle() == kOk);
     CHECK(x.m->logged("PLL0 already runs at 1014 MHz (OPP 1, 338 MHz core): taken as that operating point"));
     // OPP 1's corners are OPP 0's (MXC svs; MMCX at the display floor): nothing was sent for them.
     CHECK(x.m->count("vote mxc 4") == 1 && x.m->mxc == 0 && x.m->allOff());
@@ -1292,7 +1284,7 @@ static void testV1PllFoundAtOpp()
     quiet(*x.m, "V1 PLL0 found at OPP 1");
   }
   for (uint32_t l : {46u, 48u}) {   // 900 MHz (L 46, alpha 0xe000) and 921.6 MHz (L 48): outside the table
-    Run x(2);
+    Run x;
     const uint64_t p = kVideoCc + kCcPll0;
     x.m->R(p) = kPllOutctrl | kPllResetN;
     x.m->R(p + kPllOpmode) = kPllRun;
@@ -1300,32 +1292,19 @@ static void testV1PllFoundAtOpp()
     x.m->R(p + kPllL) = l;
     x.m->R(p + kPllAlpha) = l == 46 ? 0xe000 : 0;
     x.m->pcalDone = true;
-    CHECK(x.go() == kErrPll && x.b->rep.failedStep == kStepCtrlClocks && x.b->pst.opp == 0 && x.m->allOff());
+    CHECK(x.powerCycle() == kErrPll && x.b->pst.failedStep == kStepCtrlClocks && x.b->pst.opp == 0 && x.m->allOff());
   }
   CHECK(pllHz(46, 0xe000) == 900000000u);
 }
 
-static void testV1Stops()
-{
-  for (int s : {int(kStepRails), int(kStepBus), int(kStepGcc), int(kStepCcInit), int(kStepCtrlGdsc), int(kStepCtrlClocks),
-                int(kStepCodecGdsc), int(kStepCodecClocks), int(kStepPreset), int(kStepReadout)}) {
-    Run x(2);
-    x.o.stop = s;
-    const int rc = x.go();
-    CHECK(rc == kErrStopped && x.b->rep.failedStep == s);
-    CHECK(x.m->allOff());
-    quiet(*x.m, "V1 stop");
-  }
-}
-
-static void testV1OffWarnings()
+static void testPowerOffWarnings()
 {
   for (int which = 0; which < 3; ++which) {
-    Run x(2);
+    Run x;
     if (which == 0) x.m->f.lpiDeny = true;
     if (which == 1) x.m->f.notIdle = true;
     if (which == 2) x.m->f.cpuLpiStuck = true;
-    CHECK(x.go() == kOk);   // Linux goes on past these; so do we: the power-off completes
+    CHECK(x.powerCycle() == kOk);   // Linux goes on past these; so do we: the power-off completes
     CHECK(x.b->pst.offWarnings >= 1 && x.m->allOff());
     quiet(*x.m, "V1 off-side warnings");
   }
@@ -1333,10 +1312,9 @@ static void testV1OffWarnings()
 
 static void testMmcxFloor()
 {
-  Run x(2);
-  x.o.mmcxFloor = 0;
+  Run x;
   x.m->allowMmcxDrop = true;
-  CHECK(x.go() == kOk);
+  CHECK(x.go(0) == kOk);
   CHECK(x.m->count("vote mmcx 8") == 1 && x.m->count("vote mmcx 4") == 0 && x.m->count("vote mmcx 0") == 0);
   CHECK(x.b->votes.floorVlvl == kMmcxDisplayFloor);
   CHECK(x.m->logged("boot-display guard"));
@@ -1349,7 +1327,7 @@ static void testMmcxFloor()
 // release (as PianoCamera makes it) takes MXC to 0 and MM1 off.
 static void testSharedVotes()
 {
-  Run x(2);
+  Run x;
   Model &m = *x.m;
   volatile uint32_t *w = m.mmWords();
   w[piano_mm_need_index(PIANO_MM_MXC, PIANO_MM_CAMERA)] = 0x40;
@@ -1362,7 +1340,7 @@ static void testSharedVotes()
   w[PIANO_MM_SENT_VALID] = PIANO_MM_ALL;
   m.mxc = 3;
   m.mm1 = kBcmMm1On;
-  CHECK(x.go() == kOk);
+  CHECK(x.powerCycle() == kOk);
   quiet(m, "V1 with the camera's votes");
   CHECK(m.count("vote mxc 4") == 1 && m.count("vote mxc 3") == 1 && m.count("vote mxc 0") == 0);
   CHECK(m.count("mm1 on") == 0 && m.count("mm1 off") == 0 && m.mm1 == kBcmMm1On && m.mxc == 3);
@@ -1401,26 +1379,29 @@ static void testSharedVotes()
 
 static void testNoCmdDb()
 {
-  Run x(2);
+  Run x;
   x.m->f.noCmdDb = true;
   CHECK(x.go() == kErrRpmh && x.m->writes == 0);
-  Run y(2);
+  Run y;
   y.m->cmddb = makeCmdDb({{"mxc.lvl", kAddrMxc, levelsAux(kMxcLevels, 9, 7)}}, {{"MM1", kAddrMm1, bcmAux(1000, 32, 1)}});
   CHECK(y.go() == kErrRpmh && y.m->writes == 0 && y.b->res.missing && std::strcmp(y.b->res.missing, "mmcx.lvl") == 0);
 }
 
 // ======================================================================================================================== V2
-static void testV2()
+static void testFirmwarePas()
 {
   CHECK(kPasId == 9 && kPasId != 1 && kPasId != 13 && kPasId != 36);
   CHECK(kCarveout == 0x9c300000 && kCarveoutBytes == 0x800000);
-  Run x(3);
-  x.o.cycles = 3;
-  const int rc = x.go();
-  CHECK(rc == kOk);
+  Run x;
+  for (unsigned i = 0; i < 3; ++i) {
+    CHECK(x.powerOn() == kOk);
+    CHECK(x.b->firmware.load() == kOk);
+    CHECK(x.b->firmware.unload() == kOk);
+    CHECK(x.b->off() == kOk);
+  }
   quiet(*x.m, "V2");
   Model &m = *x.m;
-  CHECK(x.b->rep.cyclesOk == 3 && m.allOff() && !m.fw.authed && x.b->votes.requests == 12);
+  CHECK(m.allOff() && !m.fw.authed && x.b->votes.requests == 12);
   // Per cycle: init, mem_setup, auth, MP_VIDEO_VAR under one hold of the secure-call lock; the shutdown a call of its own.
   CHECK(m.calls.size() == 15);
   for (unsigned c = 0; c < 3; ++c) {
@@ -1433,18 +1414,15 @@ static void testV2()
   CHECK(m.releases == 3 && m.metaFrees == 3);
   CHECK(m.logged("the pinned vpu35_4v.mbn"));
   CHECK(m.logged("3 loadable, hash at 4, relocatable, span 0x101000 at 0xf500000"));
-  CHECK(std::strstr(x.b->rep.summary, "V2 ok: 3/3 cycles"));
   CHECK(!m.logged("V3 ") && m.dmaAllocs == 0 && m.fw.boots == 0);
 }
 
-static void testV2CpuLpiTimeoutCleanup()
+static void testCpuLpiTimeoutCleanup()
 {
-  Run x(3);
-  x.o.cycles = 3;
+  Run x;
   x.m->f.cpuLpiStuck = true;
-  CHECK(x.go() == kOk);
+  for (unsigned i = 0; i < 3; ++i) CHECK(x.powerCycle() == kOk);
   quiet(*x.m, "V2 CPU NoC timeout cleanup");
-  CHECK(x.b->rep.cyclesOk == 3);
   CHECK(x.m->count("lpi cpu") == 3);
   CHECK((x.m->R(kIris + kCpuNocLpiCtl) & kLpiReq) == 0);
   CHECK(x.m->logged("CPU NoC LPI: request withdrawn after timeout (cycle-safe)"));
@@ -1454,24 +1432,24 @@ static void testV2CpuLpiTimeoutCleanup()
   CHECK(readbacks == 3);
 }
 
-static void testV2Refusals()
+static void testFirmwareRefusals()
 {
   {   // the pin: another file is refused before any secure call
-    Run x(3);
+    Run x;
     x.b->firmware.pinBytes = kFirmwareBytes;
     x.b->firmware.pinSha = kFirmwareSha256;
-    CHECK(x.go() == kErrFwPin && x.b->rep.failedStep == kStepFwPin);
+    CHECK(x.b->firmware.load() == kErrFwPin && x.b->fst.failedStep == kStepFwPin);
     CHECK(x.m->calls.empty() && x.m->allOff() && x.m->releases == 1);
     CHECK(x.m->logged("NOT the pinned file"));
     quiet(*x.m, "V2 pin");
   }
   {   // one byte changed: refused
-    Run x(3);
+    Run x;
     x.m->image[0x1100] ^= 1;
-    CHECK(x.go() == kErrFwPin && x.m->calls.empty());
+    CHECK(x.b->firmware.load() == kErrFwPin && x.m->calls.empty());
   }
   for (int kind = 0; kind < 3; ++kind) {   // images that do not parse or do not fit
-    Run x(3);
+    Run x;
     ImageSpec s;
     s.noHash = kind == 0;
     s.outside = kind == 1;
@@ -1480,17 +1458,17 @@ static void testV2Refusals()
     x.pin = pinOf(x.m->image);
     x.b->firmware.pinBytes = x.pin.bytes;
     x.b->firmware.pinSha = x.pin.sha;
-    CHECK(x.go() == kErrFwImage && x.b->rep.failedStep == kStepFwParse && x.m->calls.empty() && x.m->allOff());
+    CHECK(x.b->firmware.load() == kErrFwImage && x.b->fst.failedStep == kStepFwParse && x.m->calls.empty() && x.m->allOff());
   }
   {
-    Run x(3);
+    Run x;
     x.m->f.noFile = true;
-    CHECK(x.go() == kErrFwFile && x.b->rep.failedStep == kStepFwFile && x.m->calls.empty() && x.m->allOff());
+    CHECK(x.b->firmware.load() == kErrFwFile && x.b->fst.failedStep == kStepFwFile && x.m->calls.empty() && x.m->allOff());
     CHECK(x.m->logged("PianoVideo/vpu35_4v.mbn not loaded") && x.m->logged("stage the owner's copy"));
   }
 }
 
-static void testV2ScmFailures()
+static void testFirmwareScmFailures()
 {
   struct Case {
     const char *call;
@@ -1499,10 +1477,15 @@ static void testV2ScmFailures()
   } cases[] = {{"init", kStepPasInit, false},   {"memsetup", kStepPasMemSetup, true}, {"auth", kStepPasAuth, true},
                {"mpvideovar", kStepMpVideoVar, true}, {"shutdown", kStepPasShutdown, false}};
   for (const Case &c : cases) {
-    Run x(3);
+    Run x;
     x.m->f.scmFail = c.call;
-    const int rc = x.go();
-    CHECK(rc == kErrScm && x.b->rep.failedStep == c.step);
+    CHECK(x.powerOn() == kOk);
+    const bool unloading = c.step == kStepPasShutdown;
+    if (unloading) CHECK(x.b->firmware.load() == kOk);
+    const int rc = unloading ? x.b->firmware.unload() : x.b->firmware.load();
+    CHECK(rc == kErrScm);
+    if (!unloading) CHECK(x.b->fst.failedStep == c.step);
+    CHECK(x.b->off() == kOk);
     CHECK(x.m->allOff() && x.m->depth == 0);
     const unsigned shutdowns = x.m->count("scm shutdown");
     CHECK(std::strcmp(c.call, "shutdown") == 0 ? shutdowns == 1 : shutdowns == (c.shutdown ? 1u : 0u));
@@ -1528,11 +1511,9 @@ static void released(Model &m, const vsmmu::Plan &p)
   CHECK(m.snapshotSmmu() == want);
 }
 
-static void testV3()
+static void testNativeStartup()
 {
-  Run x(4);
-  x.o.resumes = 10;
-  x.o.unload = true;
+  Run x;
   const int rc = x.go();
   if (rc) std::printf("  V3: %s at %d\n", errorName(rc), x.b->rep.failedStep);
   CHECK(rc == kOk);
@@ -1541,27 +1522,23 @@ static void testV3()
   // The plan: the two highest free groups, the first bank below the top that nobody uses and that does not translate.
   CHECK(x.b->plan.group[0] == 99 && x.b->plan.group[1] == 98 && x.b->plan.bank == 80 && x.b->plan.pasize == 2);
   // The handshake: INIT with the seven UBWC properties of SM8750, IMAGE_VERSION, the version string (NULs as spaces).
-  CHECK(m.fw.inits == 1 && m.fw.versions == 11 && m.fw.ifpcs == 12 && m.fw.pcPreps == 11);
+  CHECK(m.fw.inits == 1 && m.fw.versions == 1 && m.fw.ifpcs == 1 && m.fw.pcPreps == 0);
   const uint32_t ubwc[7] = {8, 32, 16, 0, 1, 1, 1};
   CHECK(std::memcmp(m.fw.ubwc, ubwc, sizeof ubwc) == 0);
   CHECK(x.b->rep.version && std::strcmp(x.b->rep.versionText, "video-firmware.vpu35.model     x") == 0);   // 5 NULs, trailing ones cut
   CHECK(m.logged("hfi: firmware version: video-firmware.vpu35.model     x"));
   for (size_t i = 0; i < m.fw.headerIds.size(); ++i) CHECK(m.fw.headerIds[i] == i);
   for (size_t i = 0; i < m.fw.packetIds.size(); ++i) CHECK(m.fw.packetIds[i] == i);
-  CHECK(m.fw.boots == 12 && x.b->rep.resumesOk == 10 && x.b->rep.collapses == 11);
-  CHECK(m.count("scm remote0") == 11 && m.count("scm remote1") == 11 && m.count("scm init") == 1 && m.count("scm shutdown") == 1);
-  CHECK(x.b->rep.fsr == 0 && x.b->rep.debugLines >= 1 && m.logged("fw: VIDEO: system init"));
+  CHECK(m.fw.boots == 1 && x.b->firstHfi);
+  CHECK(x.b->teardown(&x.mem) == kOk);
+  CHECK(m.count("scm remote0") == 0 && m.count("scm remote1") == 0 && m.count("scm init") == 1 && m.count("scm shutdown") == 1);
+  CHECK(x.b->rep.fsr == 0 && x.b->rep.debugLines >= 1);
   // Unloaded: PAS shut down, everything off, the SMMU exactly as found, the memory freed.
   CHECK(m.allOff() && !m.fw.authed && m.dmaFrees == 1 && m.dmaAllocs == 1);
   released(m, x.b->plan);
   CHECK(m.count("smr valid 6464") == 1 && m.count("smr valid 6471") == 1);
-  CHECK(std::strstr(x.b->rep.summary, "V3 ok: firmware video-firmware.vpu35.model     x;"));
-  CHECK(std::strstr(x.b->rep.summary, "collapse/resume 10/10"));
   CHECK(m.logged("V3 memory: walk 1024/1024 ok"));
   CHECK(m.logged("V3 first-HFI PASS: INIT success version received cmd-consumed 113 doorbells 3"));
-  CHECK(m.logged("V3 TX 1 packet 0 size 36 type 01000001 flags 00000007"));
-  CHECK(m.logged("V3 RX 1 packet 0 size 32 type 01000001 flags 00000001"));
-  CHECK(m.logged("V3 evidence complete: first-HFI PASS resumes 10/10 collapses 11 teardown 0 watchdog 0 fsr 00000000"));
   CHECK(x.b->txEvents == x.b->doorbells && x.b->teardownRc == kOk);
   CHECK(m.first("gdsc mvs0 on") < m.first("smmu bank-on"));
   CHECK(m.last("scm shutdown") < m.first("smmu route-off"));
@@ -1570,21 +1547,21 @@ static void testV3()
   CHECK(m.logged("TBI 60 tolerated 60") && m.logged("FSR raw 00000400 fault-bits 00000000 format 2 valid 0"));
 }
 
-static void testV3EvidenceFailures()
+static void testNativeEvidenceFailures()
 {
   // Do not turn INIT-only into "CPU never started", or discard the partial evidence on a version timeout.
   {
-    Run x(4);
+    Run x;
     x.m->f.fwNoVersion = true;
     CHECK(x.go() == kErrHfiTimeout);
     CHECK(x.m->logged("V3 INIT success elapsed") && x.m->logged("init 1 init-failed 0 version 0"));
     CHECK(x.m->logged("V3 version error -20 stage 48 received 0"));
-    CHECK(x.m->logged("V3 teardown result 0 PAS 0 power 0 smmu 1 dma-held 0"));
+    CHECK(x.m->logged("V9c quarantine reason") && x.b->dmaHeld && x.m->dmaFrees == 0);
     CHECK(!x.b->firstHfi);
   }
   // A failed final shutdown or TLB sync must not produce an unloaded/ok verdict.
   for (unsigned kind = 0; kind < 3; ++kind) {
-    Run x(4);
+    Run x;
     uint32_t dbBytes = 0;
     const uint8_t *db = x.m->cmdDb(&dbBytes);
     x.b->res = rpmh::resources(db, dbBytes);
@@ -1593,14 +1570,12 @@ static void testV3EvidenceFailures()
     if (kind == 1) x.m->f.tlbStuck = true;
     if (kind == 2) x.m->R(kIris + kWrapperIntrStatus) = 8;
     CHECK(x.b->teardown() == (kind == 0 ? kErrScm : kind == 1 ? kErrSmmu : kErrWatchdog));
-    CHECK(x.m->dmaFrees == (kind == 2 ? 1u : 0u));
-    CHECK(x.b->dmaHeld == (kind != 2));
-    CHECK(x.m->allOff() == (kind == 2));
+    CHECK(x.m->dmaFrees == 0 && x.b->dmaHeld && !x.m->allOff());
     quiet(*x.m, "V3 teardown evidence");
   }
   // An intervening group or bank owner is refused before apply's first MMIO write.
   for (unsigned kind = 0; kind < 4; ++kind) {
-    Run x(4);
+    Run x;
     const vsmmu::Plan p = vsmmu::plan([&](uint32_t off) { return x.m->rd(kSmmu + off); });
     CHECK(!p.error);
     if (kind == 0) x.m->R(kSmmu + vsmmu::smrOffset(p.group[0])) = 0x80000abc;
@@ -1617,52 +1592,36 @@ static void testV3EvidenceFailures()
   }
 }
 
-static void testV3PlatformLifecycle()
+static void testNativePlatformLifecycle()
 {
   // An ignored FAULT write is acceptable only with both SMRs invalid, M clear, and completed TLB maintenance.
-  { Run x(4); x.o.unload = true; x.m->f.faultIgnored = true;
-    CHECK(x.go() == kOk); released(*x.m, x.b->plan); quiet(*x.m, "FAULT emulation"); }
-  // Real S1 mismatches still reject before PAS, but finish a legal partial release.
+  {
+    Run x;
+    x.m->f.faultIgnored = true;
+    CHECK(x.go() == kOk && x.b->teardown(&x.mem) == kOk);
+    released(*x.m, x.b->plan);
+    quiet(*x.m, "FAULT emulation");
+  }
+  // Real S1 mismatches still reject before PAS and retain the core's DMA.
   for (unsigned i = 0; i < 2; ++i) {
-    Run x(4); x.m->f.s1BadTcr = i == 0; x.m->f.s1BadSctlr = i == 1;
+    Run x;
+    x.m->f.s1BadTcr = i == 0;
+    x.m->f.s1BadSctlr = i == 1;
     CHECK(x.go() == kErrSmmu && x.b->rep.failedStep == kStepSmmuRoute);
-    CHECK(x.m->count("scm init") == 0 && x.m->dmaFrees == 1 && x.m->allOff());
-    released(*x.m, x.b->plan); quiet(*x.m, "required S1 fields");
+    CHECK(x.m->count("scm init") == 0 && x.m->dmaFrees == 0 && x.b->dmaHeld);
+    quiet(*x.m, "required S1 fields");
   }
   // Independently used ASID in TTBR0 OR TTBR1 refuses the transaction without touching that owner.
   for (unsigned off : {vsmmu::kTtbr0Hi, vsmmu::kTtbr1Hi}) {
-    Run x(4); x.m->R(kSmmu + (128 + 2) * 4096 + off) = 80u << 16;
+    Run x;
+    x.m->R(kSmmu + (128 + 2) * 4096 + off) = 80u << 16;
     CHECK(x.go() == kErrSmmu && !x.b->routed.bank && x.m->count("scm init") == 0);
-    CHECK(x.m->R(kSmmu + (128 + 2) * 4096 + off) == 80u << 16 && x.m->dmaFrees == 1);
+    CHECK(x.m->R(kSmmu + (128 + 2) * 4096 + off) == 80u << 16 && x.m->dmaFrees == 0);
     quiet(*x.m, "ASID collision");
   }
-  // Failure to invalidate a match must retain tables, UC memory, bank ownership and power for safety.
-  { Run x(4); x.o.unload = true; x.m->f.releaseSmrStuck = true;
-    CHECK(x.go() == kErrSmmu && x.b->teardownRc == kErrSmmu);
-    CHECK(x.b->dmaHeld && x.b->routed.bank && x.m->dmaFrees == 0 && !x.m->allOff());
-    quiet(*x.m, "detach failure"); }
-  // Failure while already collapsed still powers/resumes before PAS shutdown, then releases while buses remain on.
-  { Run x(4); CHECK(x.go() == kOk && !x.b->pst.on);
-    CHECK(x.b->teardown() == kOk && !x.b->dmaHeld && x.m->allOff());
-    quiet(*x.m, "collapsed release"); }
 }
 
-static void testV3SteadyState()
-{
-  Run x(4);
-  const uint64_t t0 = x.m->now;
-  CHECK(x.go() == kOk);
-  quiet(*x.m, "V3 steady state");
-  Model &m = *x.m;
-  // Collapsed with the firmware kept: GDSCs off, the votes dropped, the SMMU routes and the memory kept, PAS 9 still holding it.
-  CHECK(m.allOff() && m.fw.authed && m.fw.suspended && m.dmaFrees == 0);
-  CHECK((m.R(kSmmu + vsmmu::smrOffset(99)) & 0x80000000u) && (m.R(kSmmu + (128 + 80) * 4096) & 1));
-  // The collapse came after the idle delay (1.5 s after the handshake), not before.
-  CHECK(m.now - t0 >= 1500 * 1000);
-  CHECK(m.logged("V3: steady state"));
-}
-
-static void testV3Failures()
+static void testNativeStartupFailures()
 {
   struct Case {
     const char *name;
@@ -1679,12 +1638,10 @@ static void testV3Failures()
       {"INIT failed", [](Faults &f) { f.fwInitFail = true; }, kErrHfi, kStepHfiWait},
       {"system error", [](Faults &f) { f.fwSysError = true; }, kErrSysError, kStepHfiWait},
       {"no version", [](Faults &f) { f.fwNoVersion = true; }, kErrHfiTimeout, kStepHfiWait},
-      {"not idle", [](Faults &f) { f.fwNotIdle = true; }, kErrPc, kStepPcPrep},
-      {"remote state", [](Faults &f) { f.scmFail = "remote0"; }, kErrScm, kStepPcPrep},
       {"auth", [](Faults &f) { f.scmFail = "auth"; }, kErrScm, kStepPasAuth},
   };
   for (const Case &c : cases) {
-    Run x(4);
+    Run x;
     c.set(x.m->f);
     if (x.m->f.smmuExisting) {
       x.m->R(kSmmu + vsmmu::smrOffset(5)) = 0x80001940;
@@ -1700,27 +1657,22 @@ static void testV3Failures()
       std::printf("  case %s: rc %d (%s) step %d\n", c.name, rc, errorName(rc), x.b->rep.failedStep);
     CHECK(rc == c.error && x.b->rep.failedStep == c.step);
     Model &m = *x.m;
-    CHECK(m.allOff() == !m.f.tlbStuck && !m.fw.authed);
-    CHECK(m.dmaFrees == (m.f.tlbStuck ? 0u : m.dmaAllocs));
-    CHECK(x.b->dmaHeld == m.f.tlbStuck);
-    if (!m.f.tlbStuck && x.b->plan.bank != ~0u && m.dmaAllocs) released(m, x.b->plan);
-    else if (!m.f.tlbStuck) CHECK(m.snapshotSmmu() == m.groupsFound);
-    if (c.step == kStepSmmuPlan) CHECK(m.writes == writesBefore);   // refused before any write
-    if (c.step >= kStepCtrlStatus) CHECK(m.count("scm shutdown") == 1);
+    CHECK(m.dmaFrees == 0 && x.b->coreFault == (m.f.dmaFail ? kOk : c.error));
+    CHECK(x.b->dmaHeld == (c.step != kStepSmmuPlan && !m.f.dmaFail));
+    if (c.step == kStepSmmuPlan) CHECK(m.writes == writesBefore);
     if (c.step < kStepCtrlStatus) CHECK(m.count("scm init") == 0 || c.step == kStepPasAuth);
     if (!m.f.tlbStuck) quiet(m, c.name);
-    CHECK(std::strstr(x.b->rep.summary, "V3 FAILED"));
   }
 }
 
-static void testV4Lifetime()
+static void testDecodeArenaTeardown()
 {
   // The session peer is tested separately; here an unresponsive peer reaches real V3 teardown with the expanded scatter arena.
   for (unsigned kind=0; kind<3; ++kind) {
-    Run x(5);
+    Run x;
     uint32_t bytes=0;
     const uint8_t *db=x.m->cmdDb(&bytes);
-    x.b->opt=x.o; x.b->res=rpmh::resources(db,bytes);
+    x.b->res = rpmh::resources(db, bytes);
     CHECK(x.b->prepareSession(x.mem) && x.b->smmuSetup(&x.mem)==0 && x.b->on()==0 && x.b->smmuApply()==0 && x.b->firmware.load()==0 && x.b->bootCore()==0);
     CHECK(x.b->tables.pageCount == vsmmu::kMaxSessionTablePages && x.mem.arena.arena);
     for (unsigned i=0;i<x.mem.arena.arenaBytes/4096;++i) if (x.mem.layout.mapped(i)) {
@@ -1730,6 +1682,7 @@ static void testV4Lifetime()
     }
     session::SelfTest<Bringup<Model>> test(*x.b,x.mem.layout);
     test.backing = &x.mem.arena;   // the transaction reads its session's arena
+    CHECK(test.nativeInput(session::kSessionId, session::kAccessUnit, sizeof session::kAccessUnit, session::kTimestamp));
     CHECK(test.run()==kErrHfiTimeout && test.r.stage==session::Finished && test.r.close!=0 && !test.r.closed);
     CHECK(x.b->dmaHeld && x.m->dmaFrees==0 && x.m->fw.authed);
     if (kind==1) x.m->f.scmFail="shutdown";
@@ -1745,11 +1698,11 @@ static void testV4Lifetime()
 static void testV5DemandLifetime()
 {
   for (unsigned kind = 0; kind < 4; ++kind) {
-    Run x(6);
+    Run x;
     CHECK(x.go() == kOk && x.b->firstHfi && x.b->rep.version);
     CHECK(x.b->dmaHeld && x.b->dma.session && x.b->pst.on && x.m->fw.authed);
     CHECK(x.b->tables.pageCount == vsmmu::kMaxSessionTablePages);
-    CHECK(x.m->fw.session == 0 && x.b->v4.etb == 0 && x.b->rep.collapses == 0); // no autonomous session
+    CHECK(x.m->fw.session == 0 && x.m->fw.pcPreps == 0);
     CHECK(!x.mem.layout.find(enc::BufArp, 0) && !x.m->logged("E1 "));
     if (kind == 1) x.m->f.scmFail = "shutdown";
     if (kind == 2) x.m->f.tlbStuck = true;
@@ -1767,7 +1720,7 @@ static void testNativeQuarantine()
   // Real Bringup against the existing register/PAS/DMA model: quarantine must
   // precede every cleanup MMIO, PAS shutdown, domain detach and physical off.
   for (unsigned kind=0;kind<4;++kind) {
-    Run x(6);
+    Run x;
     x.mem.arena.mixed = kind == 2;
     CHECK(x.go()==kOk && x.b->dmaHeld && x.b->pst.on && x.m->fw.authed);
     session::Buffer *arp = nullptr;
@@ -1812,14 +1765,14 @@ static void testNativeQuarantine()
 
   // Cold bring-up errors use v3fail before teardown. A latched SMMU fault
   // must not trigger a second diagnostic read of Iris or its bank.
-  Run fault(6);
+  Run fault;
   CHECK(fault.go()==kOk && fault.b->dmaHeld);
   fault.b->rep.fsr=2;
   const unsigned reads=fault.b->ops.reads,writes=fault.b->log.writes;
   CHECK(fault.b->v3fail(kStepSmmuRoute,kErrFault,&fault.mem)==kErrFault && fault.b->dmaHeld);
   CHECK(fault.b->ops.reads==reads && fault.b->log.writes==writes && fault.m->dmaFrees==0);
 
-  Run watchdog(6);
+  Run watchdog;
   watchdog.m->R(kIris+kWrapperIntrStatus)=8;
   CHECK(watchdog.go()==kErrWatchdog && watchdog.b->dmaHeld);
   CHECK(!watchdog.b->routed.bank && !watchdog.m->fw.authed && watchdog.m->dmaFrees==0);
@@ -1829,7 +1782,7 @@ static void testSessionArenaPressure()
 {
   using stream::Owner;
   for (bool resident : {false, true}) {
-    Run x(6);
+    Run x;
     Owner lease;
     if (resident) {
       CHECK(x.go() == kOk);
@@ -1882,7 +1835,7 @@ static void testIovaRungFallback()
   const uint32_t bytes = wide.arenaBytes(), pages = bytes / 4096;
   const uint32_t bases[4] = {session::kArenaBase, session::kArenaBase + bytes, kIovaLowBase, kIovaLowBase + bytes};
   for (bool refused : {false, true}) {
-    Run x(6);
+    Run x;
     x.m->f.rungTableRefused = refused;
     CHECK(x.go() == kOk && x.b->dmaHeld && x.b->firstHfi);
     const unsigned tablePages = refused ? vsmmu::kHighOnlyTablePages : vsmmu::kMaxSessionTablePages;
@@ -1970,7 +1923,7 @@ static void testEncoderRaw(Run &, SessionMemory &, const enc::Geometry &, uint32
 static void testPixelBank()
 {
   using namespace session;
-  Run x(6);
+  Run x;
   x.m->pixelTableAvailable = true;
   x.m->sparseArena = true;
   x.mem.selection = {3840, 2176, true, false, false, 10};
@@ -2056,7 +2009,7 @@ static void testPixelBank()
   CHECK(core.routed.bank && core.pixelRouted.bank && core.arenaIova.pixelUsedMib() && x.m->writes == writes);
   quiet(*x.m, "pixel bank");
 
-  Run clean(6);
+  Run clean;
   clean.m->pixelTableAvailable = true;
   CHECK(clean.go() == kOk && clean.b->pixelRouted.bank);
   CHECK(clean.b->teardown(&clean.mem) == kOk && !clean.b->dmaHeld && !clean.mem.arena);
@@ -2064,7 +2017,7 @@ static void testPixelBank()
   quiet(*clean.m, "pixel bank teardown");
 
   // A core with just one free bank retains both routes in its original aperture.
-  Run single(6);
+  Run single;
   single.m->pixelTableAvailable = true;
   for (unsigned b = 0; b < 80; ++b) single.m->R(kSmmu + (128 + b) * 4096 + vsmmu::kSctlr) = 1;
   CHECK(single.go() == kOk && !single.b->dma.wantPixel && !single.mem.layout.pixelBank);
@@ -2078,7 +2031,7 @@ static void testPixelBank()
 // Only the primary run needs populating for the two walks of the captured FAR.
 static void testEncoderReconFault()
 {
-  Run x(6);
+  Run x;
   x.m->pixelTableAvailable = x.m->sparseArena = true;
   auto &core = *x.b;
   CHECK(x.go() == kOk && core.retireArena(x.mem) == kOk);
@@ -2194,7 +2147,7 @@ static void testEncoderArenaMatrix()
                         Shape{720, true, true, 0x00ed4000, 8130560}, Shape{1080, true, true, 0x01e0c000, 16879616},
                         Shape{2160, true, true, 0x071c8000, 67407872}}) {
     for (bool split : {true, false}) {
-      Run x(6);
+      Run x;
       x.m->pixelTableAvailable = split;
       x.m->sparseArena = true;
       auto &core = *x.b;
@@ -2295,7 +2248,7 @@ static void testEncoderPixelBank()
   for (const auto mode : {StopReturn::Neutral, StopReturn::WrongIova, StopReturn::Truncated, StopReturn::SessionError}) {
     for (const bool hevc : {false, true}) {
       if (!hevc && mode != StopReturn::Neutral) continue;
-      Run x(6);
+      Run x;
       x.m->pixelTableAvailable = x.m->sparseArena = true;
       auto &layout = x.mem.layout;
       BankPeer peer(x);
@@ -2679,46 +2632,6 @@ static void testTableStorageUnderGap16Top()
   testram::bind();
 }
 
-static void testPoweredVerdict()
-{
-  Clocks c;
-  c.controller = c.codec = true;
-  c.pllMode = kPllLockDet;
-  c.pllL = kPllConfigL;
-  c.pllAlpha = kPllConfigAlpha;
-  c.mvs0RcgCfg = kMvs0Cfg720;
-  c.mvs0Div = kMvs0DivFor240;
-  Core r;
-  r.controllerRead = r.codecRead = true;
-  r.powerStatus = kCorePowered;
-  r.hwVersion = 0;   // only inferred for VPU 3.5: recorded, not refused
-  CHECK(poweredVerdict(c, r) == nullptr);
-  r.hwVersion = 0xffffffffu;
-  CHECK(poweredVerdict(c, r) && std::strstr(poweredVerdict(c, r), "all ones"));
-  r.hwVersion = 0x30050000;
-  r.ctrlStatus = 1;
-  CHECK(poweredVerdict(c, r) && std::strstr(poweredVerdict(c, r), "CTRL_STATUS"));
-  r.ctrlStatus = 0;
-  r.powerStatus = 0;
-  CHECK(poweredVerdict(c, r) && std::strstr(poweredVerdict(c, r), "CORE_POWER_STATUS"));
-  r.powerStatus = kCorePowered;
-  c.mvs0Div = 0;   // 720 MHz: no operating point of the table
-  CHECK(poweredVerdict(c, r) && std::strstr(poweredVerdict(c, r), "operating point"));
-  c.mvs0Div = kMvs0DivFor240;
-  c.codec = false;
-  CHECK(poweredVerdict(c, r) && std::strstr(poweredVerdict(c, r), "codec's gate"));
-}
-
-static void testIdleClock()
-{
-  IdleClock c;
-  c.delayMs = 1500;
-  c.touch(1000);
-  CHECK(c.leftUs(1000) == 1500000 && c.leftUs(1000 + 1499999) == 1 && c.leftUs(1000 + 1500000) == 0 && c.leftUs(9000000) == 0);
-  c.delayMs = 0;
-  CHECK(c.leftUs(1000) == 0);
-}
-
 // The owner's own file when it is on this Mac: the real pin, the real headers.
 static void testRealFirmware()
 {
@@ -2773,7 +2686,7 @@ static void testTwoRunSession()
 {
   using namespace wide8k;
   for (bool refused : {false, true}) {
-    Run x(6);
+    Run x;
     x.m->f.rungTableRefused = refused;
     x.m->sparseArena = true;
     CHECK(x.go() == kOk && x.b->dmaHeld && x.b->firstHfi && x.b->retireArena(x.mem) == kOk && x.m->arenaFrees == 1);
@@ -2848,7 +2761,7 @@ static void testTwoRunSession()
 static void testArenaMapRefusalNotes()
 {
   using namespace wide8k;
-  Run x(6);
+  Run x;
   x.m->sparseArena = true;
   CHECK(x.go() == kOk && x.b->retireArena(x.mem) == kOk);
   CHECK(build(x.mem.layout, kAvc) && x.mem.layout.split && leaseResident(x) == kOk);
@@ -2950,29 +2863,26 @@ static void testArenaMapRefusalNotes()
 int main()
 {
   testram::bind();
-  testInert();
-  testV1Cycles();
-  testV1AhbOff();
-  testV1Faults();
-  testV1FoundRequestedOn();
-  testV1PllFoundRunning();
-  testV1PllFoundAtOpp();
-  testV1Stops();
-  testV1OffWarnings();
+  testPowerCycles();
+  testPowerAhbOff();
+  testPowerFaults();
+  testPowerFoundRequestedOn();
+  testPllFoundRunning();
+  testPllFoundAtOpp();
+  testPowerOffWarnings();
   testMmcxFloor();
   testSharedVotes();
   testNoCmdDb();
-  testV2();
-  testV2CpuLpiTimeoutCleanup();
-  testV2Refusals();
-  testV2ScmFailures();
-  testV3();
-  testV3EvidenceFailures();
-  testV3PlatformLifecycle();
-  testV3SteadyState();
-  testV3Failures();
+  testFirmwarePas();
+  testCpuLpiTimeoutCleanup();
+  testFirmwareRefusals();
+  testFirmwareScmFailures();
+  testNativeStartup();
+  testNativeEvidenceFailures();
+  testNativePlatformLifecycle();
+  testNativeStartupFailures();
   testV3SepFault();
-  testV4Lifetime();
+  testDecodeArenaTeardown();
   testV5DemandLifetime();
   testSessionArenaPressure();
   testIovaRungFallback();
@@ -2989,8 +2899,6 @@ int main()
   testSmmuPieces();
   testTableStorageUnderBankSumTop();
   testTableStorageUnderGap16Top();
-  testPoweredVerdict();
-  testIdleClock();
   testRealFirmware();
   if (failures) {
     std::printf("PianoVideo bring-up host tests: %d failed\n", failures);

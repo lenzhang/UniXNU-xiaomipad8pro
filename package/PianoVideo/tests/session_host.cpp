@@ -115,8 +115,9 @@ static void happy(unsigned n)
   Layout l;
   CHECK(l.init());
   SelfTest<Peer> s(p, l);
+  CHECK(s.nativeInput(kSessionId, kAccessUnit, sizeof kAccessUnit, kTimestamp));
   CHECK(s.run() == 0);
-  CHECK(!s.r.error && !s.r.close && s.r.closed && s.r.checksum && s.r.decoded == 1);
+  CHECK(!s.r.error && !s.r.close && s.r.closed && s.r.decoded == 1);
   CHECK(s.r.etb == 1 && s.r.ebd == 1 && s.r.psc == 1 && s.r.releases == 5 && s.r.last && s.r.drainAck);
   CHECK(p.partial == 2 && p.dpbs == n && p.inputCount == 1 && p.stops == 2 && p.closes == 1 && p.hw.clock < 5000000);
   CHECK(p.comvCounts == std::vector<uint32_t>({4, n}));
@@ -189,9 +190,9 @@ static void negative(unsigned kind)
     break;
   }
   SelfTest<Peer> s(p, l);
+  CHECK(s.nativeInput(kSessionId, kAccessUnit, sizeof kAccessUnit, kTimestamp));
   CHECK(s.run() != 0);
   CHECK(s.r.error && p.hw.clock <= 8000000);
-  CHECK(!s.r.checksum || kind == 5 || kind == 6 || kind == 7 || kind == 14 || kind == 16);
   // Failure never frees a buffer/arena, even after an unacknowledged STOP/CLOSE. Only ownership flags change on RELEASE_DONE.
   CHECK(p.dma.arena == p.arena.data());
   CHECK(l.find(Bitstream, 0)->capacity == 7077888);
@@ -214,6 +215,7 @@ static void noOutputNotify()
   Layout l;
   CHECK(l.init());
   SelfTest<Peer> s(p, l);
+  CHECK(s.nativeInput(kSessionId, kAccessUnit, sizeof kAccessUnit, kTimestamp));
   CHECK(s.run() == 0);
   CHECK(!s.r.error && s.r.closed && !s.r.close);
   CHECK(p.hw.log.find("V4 first-error") == std::string::npos);
@@ -368,7 +370,7 @@ static void hevcProtocolTests() {
     tx.expectedProfile=depth==10?2:0;tx.expectedLevel=4;tx.expectedTier=0;
     tx.psc.resolution=0x01400100;tx.psc.depth=(depth<<16)|depth;tx.psc.profile=tx.expectedProfile;
     tx.psc.level=4;tx.psc.tier=0;tx.initialPsc=tx.psc;
-    tx.sessionId=0x5635abcd;tx.checkGolden=false;tx.accessUnit=nullptr;tx.accessUnitBytes=0;
+    tx.sessionId=0x5635abcd;tx.accessUnit=nullptr;tx.accessUnitBytes=0;
     CHECK(tx.prepareInput()==0 && p.inputCount==0 && !p.raw && tx.ledger.pending==0);
     p.hw.clock+=10000000;
     CHECK(tx.pump()==0 && tx.deadline==UINT64_MAX);
@@ -465,7 +467,7 @@ static void directOutputTests() {
     tx.streaming=true;tx.directOutput=true;tx.activeWidth=320;tx.activeHeight=256;tx.expectedDepth=10;
     tx.expectedProfile=2;tx.expectedLevel=4;tx.expectedTier=0;
     tx.psc.resolution=0x01400100;tx.psc.depth=0x000a000a;tx.psc.profile=2;tx.psc.level=4;tx.psc.tier=0;tx.initialPsc=tx.psc;
-    tx.sessionId=0x5635d1ec;tx.checkGolden=false;tx.accessUnit=nullptr;tx.accessUnitBytes=0;
+    tx.sessionId=0x5635d1ec;tx.accessUnit=nullptr;tx.accessUnitBytes=0;
     (void)layout;
     CHECK(tx.prepareInput()==0);
     CHECK(tx.armOutput(1)==-22);   // no output port yet
@@ -504,7 +506,7 @@ static void directOutputTests() {
     p.hevc=true;p.depth=10;p.firmwareMinimum=6;CHECK(p.hg.configure(320,256,10));
     tx.streaming=true;tx.activeWidth=320;tx.activeHeight=256;tx.expectedDepth=10;tx.expectedProfile=2;tx.expectedLevel=4;
     tx.psc.resolution=0x01400100;tx.psc.depth=0x000a000a;tx.psc.profile=2;tx.psc.level=4;tx.initialPsc=tx.psc;
-    tx.sessionId=0x5635d1ed;tx.checkGolden=false;tx.accessUnit=nullptr;tx.accessUnitBytes=0;
+    tx.sessionId=0x5635d1ed;tx.accessUnit=nullptr;tx.accessUnitBytes=0;
     CHECK(tx.prepareInput()==0 && tx.nativeInput(0x5635d1ed,kAccessUnit,sizeof kAccessUnit,kTimestamp));
     CHECK(tx.transaction()==0 && p.raws.size()==6 && tx.armOutput(1)==-22);
   }
@@ -520,6 +522,7 @@ static void leaseRecovery()
   Layout l;
   CHECK(l.init());
   SelfTest<Peer> s(p, l);
+  CHECK(s.nativeInput(kSessionId, kAccessUnit, sizeof kAccessUnit, kTimestamp));
   const int rc = s.run();
   CHECK(rc == kErrHfi && s.r.error == kErrHfi && s.r.errorType == 0x06000002 && s.r.errorFlags == 2 && s.r.errorPort == 2);
   // The close the recovery path runs: confirmed, with no leftover close error.
@@ -560,7 +563,7 @@ static void vp9ProtocolTests(unsigned w=1280, unsigned h=736, bool hidden=false)
   tx.expectedProfile = 0; tx.expectedLevel = p.vp9Level; tx.expectedDepth = 8; tx.expectedTier = 0;
   tx.psc.resolution = (w << 16) | h; tx.psc.crop[0] = 0; tx.psc.crop[1] = 16; tx.psc.depth = 0x00080008;
   tx.psc.profile = 0; tx.psc.level = p.vp9Level; tx.psc.tier = 0; tx.initialPsc = tx.psc;
-  tx.sessionId = 0x5639abcd; tx.checkGolden = false; tx.accessUnit = nullptr; tx.accessUnitBytes = 0;
+  tx.sessionId = 0x5639abcd; tx.accessUnit = nullptr; tx.accessUnitBytes = 0;
   CHECK(tx.prepareInput() == 0 && p.inputCount == 0 && !p.raw && tx.ledger.pending == 0);
   p.hw.clock += 10000000;
   CHECK(tx.pump() == 0 && tx.deadline == UINT64_MAX);
@@ -618,7 +621,7 @@ static void vp9RefusalTests() {
   tx.expectedProfile = 0; tx.expectedLevel = 3; tx.expectedDepth = 8; tx.expectedTier = 0;
   tx.psc.resolution = (1280u << 16) | 736; tx.psc.crop[0] = 0; tx.psc.crop[1] = 16; tx.psc.depth = 0x00080008;
   tx.psc.profile = 0; tx.psc.level = 3; tx.psc.tier = 0; tx.initialPsc = tx.psc;
-  tx.sessionId = 0x5639abce; tx.checkGolden = false; tx.accessUnit = nullptr; tx.accessUnitBytes = 0;
+  tx.sessionId = 0x5639abce; tx.accessUnit = nullptr; tx.accessUnitBytes = 0;
   CHECK(tx.prepareInput() == 0);
   p.hw.clock += 10000000;
   CHECK(tx.pump() == 0);
@@ -650,7 +653,7 @@ static void av1StartRefusalTests() {
     tx.expectedProfile = 0; tx.expectedLevel = 12; tx.expectedDepth = 8; tx.expectedTier = 0;
     tx.psc.resolution = (1920u << 16) | 1088; tx.psc.crop[0] = 0; tx.psc.crop[1] = 8; tx.psc.depth = 0x00080008;
     tx.psc.profile = 0; tx.psc.level = 12; tx.psc.tier = 0; tx.psc.n = 11; tx.initialPsc = tx.psc;
-    tx.sessionId = 0x5631abcd; tx.checkGolden = false; tx.accessUnit = nullptr; tx.accessUnitBytes = 0;
+    tx.sessionId = 0x5631abcd; tx.accessUnit = nullptr; tx.accessUnitBytes = 0;
     const int rc = tx.prepareInput();
     CHECK(rc != 0 && rc == tx.r.error && !tx.r.psc && !tx.r.decoded);
     CHECK(p.subscriptions.size() >= 1 && p.subscriptions[0] == av1InputConfig());   // the refused START followed the 12-word subscription
@@ -936,7 +939,7 @@ static void av1ProtocolTests(uint32_t width, uint32_t height, unsigned firmwareM
   tx.expectedProfile = 0; tx.expectedLevel = 12; tx.expectedDepth = 8; tx.expectedTier = 0;
   tx.psc.resolution = (width << 16) | codedHeight; tx.psc.crop[0] = 0; tx.psc.crop[1] = p.av1CropBottom; tx.psc.depth = 0x00080008;
   tx.psc.profile = 0; tx.psc.level = 12; tx.psc.tier = 0; tx.psc.n = 11; tx.initialPsc = tx.psc;
-  tx.sessionId = 0x5631abcd; tx.checkGolden = false; tx.accessUnit = nullptr; tx.accessUnitBytes = 0;
+  tx.sessionId = 0x5631abcd; tx.accessUnit = nullptr; tx.accessUnitBytes = 0;
   CHECK(tx.prepareInput() == 0 && p.inputCount == 0 && !p.raw && tx.ledger.pending == 0);
   CHECK(p.comvCounts == std::vector<uint32_t>({11}));   // AV1's minimum before the firmware reports a count
   CHECK(p.comvSizes == std::vector<uint32_t>({comvUnit * 11}));
@@ -1042,7 +1045,7 @@ static void av1TenBitProtocolTests(uint32_t width, uint32_t height, unsigned fir
   tx.psc.resolution = (width << 16) | codedHeight; tx.psc.crop[0] = 0; tx.psc.crop[1] = p.av1CropBottom;
   tx.psc.depth = 0x000a000a; tx.psc.profile = 0; tx.psc.level = 4; tx.psc.tier = 0; tx.psc.n = 11;
   tx.initialPsc = tx.psc;
-  tx.sessionId = 0x5639abcd; tx.checkGolden = false; tx.accessUnit = nullptr; tx.accessUnitBytes = 0;
+  tx.sessionId = 0x5639abcd; tx.accessUnit = nullptr; tx.accessUnitBytes = 0;
   CHECK(tx.prepareInput() == 0 && p.inputCount == 0 && !p.raw && tx.ledger.pending == 0);
   const std::vector<uint8_t> keyTu = av1KeyTu();
   codec::Config av1Cfg;
@@ -1102,7 +1105,7 @@ static void av1DrcTests() {
   tx.expectedProfile = 0; tx.expectedLevel = 12; tx.expectedDepth = 8; tx.expectedTier = 0;
   tx.psc.resolution = (1280u << 16) | 736; tx.psc.crop[0] = 0; tx.psc.crop[1] = 16; tx.psc.depth = 0x00080008;
   tx.psc.profile = 0; tx.psc.level = 12; tx.psc.tier = 0; tx.psc.n = 11; tx.initialPsc = tx.psc;
-  tx.sessionId = 0x5632abcd; tx.checkGolden = false; tx.accessUnit = nullptr; tx.accessUnitBytes = 0;
+  tx.sessionId = 0x5632abcd; tx.accessUnit = nullptr; tx.accessUnitBytes = 0;
   CHECK(tx.prepareInput() == 0);
   p.hw.clock += 10000000;
   CHECK(tx.pump() == 0);

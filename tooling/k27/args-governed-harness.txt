@@ -24,7 +24,6 @@ installed-merged piano-sleep-usb=0
 installed-merged piano-input-sim=1
 installed-merged piano-keyboard-hall-sim=1
 installed-merged piano-dp=2
-installed-merged piano-video-unload=1
 timed-reset piano-reset-after=240
 timed-reset piano-reset-to=bootloader
 fastboot debug=0x14e

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
 // V4/V5: one bounded AVC transaction over the verified V3 owner.
-// V4 supplies the fixture; V5 supplies caller bytes/session/token and retains RAW until the consumer finishes.
+// The caller supplies bytes, session ID and token. RAW stays leased until the consumer finishes.
 // Protocol facts: Linux iris gen2/VPU35 at the pin in UPSTREAM; UniXNU-sheng used as a read-only sequence reference.
 #pragma once
 #include <string.h>
@@ -193,7 +193,7 @@ struct Result {
   unsigned stage = 0, failedStage = 0, psc = 0, etb = 0, ebd = 0, decoded = 0, corrupt = 0, releases = 0, rawReturns = 0;
   uint32_t rawIndex = ~0u, rawBytes = 0;
   uint32_t errorType = 0, errorFlags = 0, errorPort = 0, errorId = 0, errorHeader = 0;
-  bool checksum = false, drainAck = false, last = false, stopRaw = false, stopInput = false, closed = false;
+  bool drainAck = false, last = false, stopRaw = false, stopInput = false, closed = false;
 };
 struct Observation {
   Result r;
@@ -258,9 +258,8 @@ public:
   uint64_t deadline = 0;
   uint32_t sessionId = kSessionId;
   uint64_t token = kTimestamp;
-  const uint8_t *accessUnit = kAccessUnit;
-  uint32_t accessUnitBytes = sizeof kAccessUnit;
-  bool checkGolden = true;
+  const uint8_t *accessUnit = nullptr;
+  uint32_t accessUnitBytes = 0;
   bool streaming = false;
   // The original single-picture ladder verifies a sentinel and dumps packets.
   // Keep setup, teardown and fault receipts. Binary per-packet capture during
@@ -502,7 +501,7 @@ public:
   {
     if (r.error || cleanup || r.etb || !sid || !bytes || !size || size > kInputBytes ||
         (openSent && (sid != sessionId || !inputStarted || r.stage != Input))) return false;
-    sessionId = sid; token = callerToken; accessUnit = bytes; accessUnitBytes = size; checkGolden = false;
+    sessionId = sid; token = callerToken; accessUnit = bytes; accessUnitBytes = size;
     return true;
   }
   void stage(Stage s)
@@ -1022,8 +1021,8 @@ public:
       }
       b->queued = false;
       o.hw.note("V4 EBD count %u", r.ebd);
-      if (!checkGolden) o.hw.note("V5 native EBD session %08x token %llu owned-input 1 count %u", sessionId,
-                                 (unsigned long long)token, r.ebd);
+      o.hw.note("V5 native EBD session %08x token %llu owned-input 1 count %u", sessionId,
+                (unsigned long long)token, r.ebd);
       return;
     }
     if (b->type != Raw) {
@@ -1113,16 +1112,10 @@ public:
     char hash[65];
     o.hw.hashActive(raw, hash);
     o.hw.note("V4 active SHA256 %s", hash);
-    r.checksum = sameText(hash, kGolden);
-    o.hw.note("V4 RAW FBD decoded %u active 115200 checksum %s readonly %u", r.decoded, r.checksum ? "PASS" : "FAIL",
-              unsigned(b->readonly));
     r.rawIndex = b->index;
     r.rawBytes = v[7];
-    if (!checkGolden)
-      o.hw.note("V5 native FBD session %08x token %llu index %u iova %08x bytes %u active 115200 SHA256 %s", sessionId,
-                (unsigned long long)token, b->index, b->iova(), v[7], hash);
-    if (checkGolden && !r.checksum)
-      fail(kErrHfi, Buffers);
+    o.hw.note("V5 native FBD session %08x token %llu index %u iova %08x bytes %u active 115200 SHA256 %s", sessionId,
+              (unsigned long long)token, b->index, b->iova(), v[7], hash);
   }
   // Complete one owed corrupt drop once it is safely attributable. The info packet carries no token, so:
   // exactly one Submitted AU owns it (the Aerial pass-tail shape ends every pass with pending==1) — retire
@@ -1330,10 +1323,8 @@ public:
   {
     if (r.error) return r.error;
     if (cleanup || r.etb || rawStarted || !accessUnit || !accessUnitBytes) return kErrArgument;
-    if (checkGolden) o.hw.note("V4 evidence contract vid-v4a: bounded one-AU kernel AVC no-consumer");
-    if (checkGolden) o.hw.note("V4 fixture bytes %u SHA256 %s", unsigned(sizeof kAccessUnit), kAuSha);
-    else o.hw.note("V5 transaction caller-input session %08x token %llu bytes %u embedded-fixture 0", sessionId,
-                   (unsigned long long)token, accessUnitBytes);
+    o.hw.note("V5 transaction caller-input session %08x token %llu bytes %u embedded-fixture 0", sessionId,
+              (unsigned long long)token, accessUnitBytes);
     if (!inputStarted) {
       if (const int rc = prepareInput()) return rc;
     } else if (!openSent || r.stage != Input) return kErrArgument;
@@ -1421,7 +1412,7 @@ public:
     stage(Draining);
     drainSent = true;
     if (tx(Drain, 7, 1, 0) ||
-        wait([this] { return r.decoded == 1 && (!checkGolden || r.checksum) && r.ebd == 1 && r.drainAck && r.last && r.releases == 5; }, 5000))
+        wait([this] { return r.decoded == 1 && r.ebd == 1 && r.drainAck && r.last && r.releases == 5; }, 5000))
       return r.error;
     o.hw.note("V4 frame gate PASS ETB %u EBD %u PSC %u decoded %u drain-ack %u LAST %u N %u", r.etb, r.ebd, r.psc, r.decoded,
               unsigned(r.drainAck), unsigned(r.last), psc.n);
