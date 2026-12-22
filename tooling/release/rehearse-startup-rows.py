@@ -24,6 +24,7 @@ import time
 
 BUDGET_BYTES = 12_000_000_000
 TIMEOUT = 900
+PUBLICATION_CUTS = ('stage save previous', 'stage move active', 'stage publish')
 STAGING = 'private/var/piano/userland'
 STATE = 'private/var/db/piano-userland'
 APP = 'Applications/PianoMonitor.app'
@@ -299,15 +300,19 @@ class ReplayBudget:
         self.active = False
 
     def check(self, *, report=False):
-        blocks = int(subprocess.check_output(['/usr/bin/du', '-sk', self.scratch],
-                                             timeout=30).split()[0])
-        size = blocks * 1024
+        # Use the dedicated volume's accounting so a disappearing test
+        # file cannot interrupt the budget check. Clones share disk blocks.
+        size = self.used_bytes()
         self.high_water = max(self.high_water, size)
         if report or size > self.limit:
             print(f'budget after {self.count} replays: {size} bytes, highest check {self.high_water} bytes',
                   flush=True)
         if size > self.limit:
             raise RuntimeError(f'{self.scratch} exceeds the {self.limit}-byte budget')
+
+    def used_bytes(self):
+        volume = os.statvfs(self.scratch)
+        return (volume.f_blocks - volume.f_bfree) * volume.f_frsize
 
     @contextmanager
     def root(self, parent):
@@ -383,7 +388,7 @@ def check_boot(root, retirements):
             assert (root / 'usr/local/libexec/PianoSupport').is_file(), (root, label)
 
 
-def replay_cut(work, snapshot, production, wanted, options, budget):
+def replay_cut(work, snapshot, event, production, wanted, options, budget):
     env = rig(work, snapshot=snapshot)
     budget.check()
     root = work / 'root'
@@ -394,11 +399,33 @@ def replay_cut(work, snapshot, production, wanted, options, budget):
         # so the unmodified wrapper can recognize a completed publication.
         shutil.copyfile(wanted / 'install.sh', active / 'install.sh')
         shutil.copyfile(wanted / 'SHA256SUMS', active / 'SHA256SUMS')
-    invoke(work, env, production)
+    if event in PUBLICATION_CUTS:
+        invoke(work, env, production)
+    else:
+        resume_installer(work, env, production, forward=options['forward'])
     verify(work, wanted, **options)
 
 
-def exercise_direction(label, forward, seed, production, wanted, prior, retirements, budget):
+def resume_installer(work, env, production, *, forward):
+    root = work / 'root'
+    active = root / STAGING
+    # At installer cuts, the coordinator has already verified and unpacked
+    # the archive. Retry the same worker against that frozen target, then
+    # run the coordinator's publisher for rollback.
+    if forward:
+        result = cmd(['/bin/sh', active / 'install.sh', '--live'], env=env, capture_output=True, text=True)
+    else:
+        update, = active.parent.glob('.piano-update.*')
+        lock = root / STATE / 'install.lock'
+        result = cmd(['/usr/bin/lockf', '-k', '-t', '0', lock, '/bin/sh', '-ec',
+                      'export PIANO_USERLAND_LOCK_HELD="$1" PIANO_USERLAND_STAGE="$2/new"\n'
+                      '/bin/sh "$3" --live\n/bin/sh "$2/publish.sh" "$4" "$2"',
+                      'replay-rollback', lock, update, production.with_name('install-rollback.sh'), active],
+                     env=env, capture_output=True, text=True)
+    assert '--live done: ok' in result.stdout, (work, result.stdout[-5000:], result.stderr[-5000:])
+
+
+def exercise_direction(label, forward, seed, production, wanted, prior, retirements, budget, completed):
     direction = 'apply' if forward else 'rollback'
     options = dict(forward=forward, retirements=retirements, prior=prior)
     base = SCRATCH / direction
@@ -407,19 +434,25 @@ def exercise_direction(label, forward, seed, production, wanted, prior, retireme
     env = rig(snapshot, snapshot=seed)
 
     def on_cut(index, event):
+        if index in completed:
+            assert event == completed.pop(index), (label, direction, index, event)
+            print(f'{label} {direction} cut {index}: PASS {event} [verified in prior run]', flush=True)
+            return
         try:
             with budget.root(base) as work:
-                replay_cut(work, snapshot, production, wanted, options, budget)
-        except Exception:
+                replay_cut(work, snapshot, event, production, wanted, options, budget)
+        except Exception as error:
             print(f'{label} {direction} cut {index}: FAIL {event}', flush=True)
+            if isinstance(error, subprocess.CalledProcessError):
+                print(error.stdout or '', error.stderr or '', flush=True)
             raise
         print(f'{label} {direction} cut {index}: PASS {event}', flush=True)
 
     events = trace(snapshot, env, wrapper, on_cut)
+    assert not completed, (label, direction, completed)
     verify(snapshot, wanted, sums=sums, **options)
     shutil.rmtree(snapshot)
-    kill_events = (f'bootout system/{WIFI if forward else SYSTEM}', 'exchange /' + APP,
-                   'stage save previous', 'stage move active', 'stage publish')
+    kill_events = (f'bootout system/{WIFI if forward else SYSTEM}', 'exchange /' + APP, *PUBLICATION_CUTS)
     assert all(event in events for event in kill_events), (label, direction, kill_events, events)
     for event in kill_events:
         try:
@@ -492,11 +525,36 @@ def exercise(args, scratch):
             verify(work, new, forward=True, retirements=retirements, prior=previous, loose=True)
             assert path.read_bytes() == original
         print(f'{args.label}: unmodified apply, rollback and unselected loose owner PASS', flush=True)
-        exercise_direction(args.label, True, old_seed, apply, new, previous, retirements, budget)
-        exercise_direction(args.label, False, new_seed, rollback, previous, new, retirements, budget)
+        completed = read_completed(args)
+        exercise_direction(args.label, True, old_seed, apply, new, previous, retirements, budget,
+                           completed['apply'])
+        exercise_direction(args.label, False, new_seed, rollback, previous, new, retirements, budget,
+                           completed['rollback'])
         budget.check(report=True)
     finally:
         startup.StartupJobs.doClassCleanups()
+
+
+def read_completed(args):
+    completed = {'apply': {}, 'rollback': {}}
+    artifacts = (args.previous / 'SHA256SUMS', args.live / 'userland-update.tar', args.live / 'apply-update.sh',
+                 args.rollback / 'userland-update.tar', args.rollback / 'apply-update.sh',
+                 args.rollback / 'install-rollback.sh')
+    identity = 'release input SHA-256 ' + hashlib.sha256(
+        ''.join(map(content_digest, artifacts)).encode()).hexdigest()
+    print(identity, flush=True)
+    if args.resume_log is not None:
+        lines = args.resume_log.read_text().splitlines()
+        if identity not in lines:
+            raise ValueError(f'{args.resume_log}: the staged release input identity differs')
+        for line in lines:
+            fields = line.split(' ', 5)
+            if len(fields) != 6 or fields[0] != args.label or fields[1] not in completed:
+                continue
+            _, direction, kind, index, result, event = fields
+            if kind == 'cut' and result == 'PASS':
+                completed[direction][int(index.removesuffix(':'))] = event.removesuffix(' [verified in prior run]')
+    return completed
 
 
 def group_members(group):
@@ -544,6 +602,8 @@ def main():
     parser.add_argument('--startup-tests', type=Path, default=Path(__file__).resolve().parents[1] /
                         'userland/test-startup-jobs.py')
     parser.add_argument('--label', required=True)
+    parser.add_argument('--resume-log', type=Path,
+                        help='reuse verified cuts from an earlier log for these exact kit inputs')
     parser.add_argument('previous', type=Path, help='predecessor live/staging directory')
     parser.add_argument('live', type=Path, help='successor live directory')
     parser.add_argument('rollback', type=Path, help='composed rollback-userland/PAD directory')

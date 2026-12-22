@@ -8,7 +8,9 @@ from pathlib import Path
 import runpy
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 REHEARSAL = runpy.run_path(str(Path(__file__).with_name('rehearse-startup-rows.py')))
 ReplayBudget = REHEARSAL['ReplayBudget']
@@ -19,6 +21,14 @@ class ReplayControls(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.scratch = Path(temporary.name)
+        # The exercising command uses a dedicated volume. Isolate these
+        # unit-test fixtures from other activity on the unit test's volume.
+        def used_bytes(budget):
+            return sum(path.stat().st_blocks * 512 for path in budget.scratch.rglob('*') if path.is_file())
+
+        mounted_usage = patch.object(ReplayBudget, 'used_bytes', used_bytes)
+        mounted_usage.start()
+        self.addCleanup(mounted_usage.stop)
 
     def test_one_root_and_cleanup_before_every_progress_report(self):
         budget = ReplayBudget(self.scratch)
@@ -76,6 +86,28 @@ printf '%s\\n' '--live done: ok' 'startup handoff complete' > "$LIVE_LOG"
         self.assertEqual(REHEARSAL['trace'](self.scratch, env, wrapper, on_cut), ['one', 'two'])
         self.assertEqual(budget.count, 2)
         self.assertTrue(all(not old.exists() for old in seen_roots))
+
+    def test_resume_requires_the_same_release_inputs(self):
+        args = SimpleNamespace(previous=self.scratch / 'previous', live=self.scratch / 'live',
+                               rollback=self.scratch / 'rollback', label='pad1', resume_log=None)
+        for directory, names in ((args.previous, ['SHA256SUMS']),
+                                 (args.live, ['userland-update.tar', 'apply-update.sh']),
+                                 (args.rollback, ['userland-update.tar', 'apply-update.sh', 'install-rollback.sh'])):
+            directory.mkdir()
+            for name in names:
+                (directory / name).write_text(name)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            read_completed = REHEARSAL['read_completed']
+            read_completed(args)
+            args.resume_log = self.scratch / 'progress.log'
+            args.resume_log.write_text(output.getvalue() + 'pad1 apply cut 1: PASS stage publish\n'
+                                       'pad1 apply cut 2: FAIL exchange /Applications/PianoMonitor.app\n'
+                                       'pad2 apply cut 1: PASS stage publish\n')
+            self.assertEqual(read_completed(args), {'apply': {1: 'stage publish'}, 'rollback': {}})
+            (args.live / 'apply-update.sh').write_text('another release')
+            with self.assertRaisesRegex(ValueError, 'release input identity differs'):
+                read_completed(args)
 
     @unittest.skipUnless(Path('/sbin/sha256sum').is_file(), 'native macOS checksum utility')
     def test_native_checksum_adapter_preserves_release_checks(self):
