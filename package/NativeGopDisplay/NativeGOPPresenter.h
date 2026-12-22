@@ -43,8 +43,8 @@ struct DisplayQueue {
     Drop drop = nullptr;
 };
 
-Verdict check(uint64_t submittedAt, Time now, uint64_t guard);
-Stats snapshot(unsigned *outstanding);
+Verdict check(uint64_t submittedAt, Time now, uint64_t guard, uint32_t swapID = 0);
+Stats snapshot(unsigned *outstanding, Incident (*recent)[kRecentHolds] = nullptr);
 void registerQueue(DisplayQueue &, IOWorkLoop *, OSObject *, IOInterruptEventSource *, DisplayQueue::Drop);
 void unregisterQueue(DisplayQueue &);
 

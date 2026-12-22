@@ -53,6 +53,16 @@ struct Stats {
     uint64_t failed = 0;    // holds ended as failed (their frame never got a covering submission; its swaps dropped)
 };
 
+constexpr unsigned kRecentHolds = 8;
+struct Incident {
+    enum class Kind : uint8_t { empty, expired, stray };
+    uint64_t ticket = 0;
+    Time takenAt{0}, checkedAt{0};
+    uint64_t swapSubmittedAt = 0, guard = 0, endedAbsolute = 0;
+    uint32_t swapID = 0;
+    Kind kind = Kind::empty;
+};
+
 // NGP_METHOD_HOLD's end carries this bit in the ticket when the frame failed before all its writes were submitted (tickets count
 // up from 1 and never reach it). A kernel without it finds no such ticket (a stray) and leaves the hold to its guard.
 constexpr uint64_t kFailedEnd = 1ull << 63;
@@ -68,9 +78,32 @@ class Table {
     Entry fEntries[kSlots] = {};
     uint64_t fNext = 1;
     Failure fFailure;  // published until the display gates have removed every covered queued request
+    Incident fRecent[kRecentHolds] = {};
+    unsigned fNextIncident = 0;
+
+    void record(const Incident &incident)
+    {
+        fRecent[fNextIncident] = incident;
+        fNextIncident = (fNextIncident + 1) % kRecentHolds;
+    }
+
+    void recordEnd(uint64_t ticket, uint64_t endedAbsolute)
+    {
+        for (auto &incident : fRecent)
+            if (incident.ticket == ticket && incident.kind == Incident::Kind::expired) {
+                incident.endedAbsolute = endedAbsolute;
+                break;
+            }
+    }
 
 public:
     Stats stats;
+
+    void recent(Incident (&out)[kRecentHolds]) const
+    {
+        for (unsigned i = 0; i < kRecentHolds; ++i)
+            out[i] = fRecent[(fNextIncident + i) % kRecentHolds];
+    }
 
     uint64_t take(const void *owner, Time now)
     {
@@ -89,7 +122,7 @@ public:
         return 0;
     }
 
-    bool end(const void *owner, uint64_t ticket)
+    bool end(const void *owner, uint64_t ticket, uint64_t endedAbsolute = 0)
     {
         Entry *found = nullptr;
         if (ticket)
@@ -98,11 +131,14 @@ public:
                     found = &entry;
         if (!found) {
             ++stats.strays;
+            record({.ticket = ticket, .endedAbsolute = endedAbsolute, .kind = Incident::Kind::stray});
             return false;
         }
         ++stats.ended;
-        if (found->stale)
+        if (found->stale) {
             ++stats.late;   // the stalled frame reached the ring: its fence covers later checks
+            recordEnd(ticket, endedAbsolute);
+        }
         *found = {};
         return true;
     }
@@ -119,8 +155,11 @@ public:
                     found = &entry;
         if (!found) {
             ++stats.strays;
+            record({.ticket = ticket, .endedAbsolute = now.absolute, .kind = Incident::Kind::stray});
             return false;
         }
+        if (found->stale)
+            recordEnd(ticket, now.absolute);
         const uint64_t takenAt = found->takenAt.continuous;
         uint64_t until = now.continuous > takenAt ? now.continuous + 1 : takenAt + 1;
         if (found->nextTakenAt && found->nextTakenAt < until)
@@ -137,7 +176,7 @@ public:
     // An NGP_METHOD_HOLD end as received: a plain ticket ends the hold, one with kFailedEnd fails it.
     bool finish(const void *owner, uint64_t wire, Time now)
     {
-        return wire & kFailedEnd ? fail(owner, wire & ~kFailedEnd, now) : end(owner, wire);
+        return wire & kFailedEnd ? fail(owner, wire & ~kFailedEnd, now) : end(owner, wire, now.absolute);
     }
 
     unsigned drop(const void *owner)
@@ -161,7 +200,7 @@ public:
     }
 
     // go: program it; wait: keep it queued; expired: drop it (a hold covering it expired before its frame reached the ring).
-    Verdict check(uint64_t submittedAt, Time now, uint64_t guard)
+    Verdict check(uint64_t submittedAt, Time now, uint64_t guard, uint32_t swapID = 0)
     {
         const uint64_t before = submittedAt && submittedAt <= now.continuous ? submittedAt : now.continuous;
         if (fFailure.covers(submittedAt))
@@ -175,6 +214,7 @@ public:
             if (!entry.stale && age >= guard) {
                 entry.stale = true;
                 ++stats.expired;
+                record({entry.ticket, entry.takenAt, now, submittedAt, guard, 0, swapID, Incident::Kind::expired});
             }
             if (entry.stale)
                 expired = true;

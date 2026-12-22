@@ -3189,7 +3189,7 @@ void NativeGopDisplay::observeTickets()
     const gophold::Time now{mach_continuous_time(), mach_absolute_time()};
     for (; swap && count < gopticket::kSlots; swap = at<IOMFBSwapIORequest *>(swap, kSwapNext)) {
         const uint32_t swapID = at<uint32_t>(swap, kSwapID);
-        const bool held = gophold::check(at<uint64_t>(swap, kSwapSubmittedAt), now, guard) != gophold::Verdict::go;
+        const bool held = gophold::check(at<uint64_t>(swap, kSwapSubmittedAt), now, guard, swapID) != gophold::Verdict::go;
         seen[count++] = {swap, swapID, at<uint32_t>(swap, kSwapLayers), at<uint32_t>(swap, kSwapFenceReady), held};
         fSwapTimeline->hold.unticketed += held;
     }
@@ -3254,7 +3254,7 @@ gophold::Verdict NativeGopDisplay::holdDefers(IOMFBSwapIORequest *swap)
     const gophold::Time now{mach_continuous_time(), mach_absolute_time()};
     uint64_t guard = 0;
     nanoseconds_to_absolutetime(uint64_t(fGpuFenceWaitMs ? fGpuFenceWaitMs : 1000) * 1000000ull, &guard);
-    switch (gophold::check(at<uint64_t>(swap, kSwapSubmittedAt), now, guard)) {
+    switch (gophold::check(at<uint64_t>(swap, kSwapSubmittedAt), now, guard, swapID)) {
     case gophold::Verdict::go:
         return gophold::Verdict::go;
     case gophold::Verdict::expired:

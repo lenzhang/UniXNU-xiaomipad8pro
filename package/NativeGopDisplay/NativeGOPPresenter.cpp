@@ -98,15 +98,38 @@ void expire(uint64_t now)
     }
 }
 
-// The display holds' counters (GopDisplayHold.h) after the hand-off's: their own frame, readStats is at the stack limit.
-__attribute__((noinline)) int appendHolds(char *out, size_t size)
+struct StatsOutput {
+    char text[3072];
+    gophold::Incident recent[gophold::kRecentHolds];
+};
+
+// The display holds' counters and incidents get their own frame: readStats is at the stack limit.
+__attribute__((noinline)) int appendHolds(char *out, size_t size, gophold::Incident (&recent)[gophold::kRecentHolds])
 {
     unsigned held = 0;
-    const gophold::Stats holds = gophold::snapshot(&held);
-    return snprintf(out, size, " holds_taken=%llu holds_ended=%llu holds_refused=%llu holds_strays=%llu holds_dropped=%llu "
+    const gophold::Stats holds = gophold::snapshot(&held, &recent);
+    int length = snprintf(out, size, " holds_taken=%llu holds_ended=%llu holds_refused=%llu holds_strays=%llu holds_dropped=%llu "
         "holds_expired=%llu holds_out=%u holds_late=%llu holds_cleared=%llu holds_abandoned=%llu holds_failed=%llu", holds.taken,
         holds.ended, holds.refused, holds.strays, holds.dropped, holds.expired, held, holds.late, holds.cleared, holds.abandoned,
         holds.failed);
+    if (length < 0 || size_t(length) >= size)
+        return -1;
+    for (const auto &incident : recent) {
+        if (incident.kind == gophold::Incident::Kind::empty)
+            continue;
+        const auto age = incident.checkedAt.absolute >= incident.takenAt.absolute
+            ? incident.checkedAt.absolute - incident.takenAt.absolute : 0;
+        // Ticket, swap ID, continuous take/submit/check, awake take/check/age/guard/end, kind.
+        const int n = snprintf(out + length, size - length, " hold_check=%llu,%u,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%s",
+            incident.ticket, incident.swapID, incident.takenAt.continuous, incident.swapSubmittedAt,
+            incident.checkedAt.continuous, incident.takenAt.absolute, incident.checkedAt.absolute,
+            age, incident.guard, incident.endedAbsolute,
+            incident.kind == gophold::Incident::Kind::expired ? "expired" : "stray");
+        if (n < 0 || size_t(n) >= size - size_t(length))
+            return -1;
+        length += n;
+    }
+    return length;
 }
 
 int readStats(struct sysctl_oid *, void *, int, struct sysctl_req *req)
@@ -123,9 +146,10 @@ int readStats(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     const auto count = [&](Result r) { return snapshot.fallbacks[unsigned(r)]; };
     const auto mean = snapshot.completions ? snapshot.totalNs / snapshot.completions : 0;
     const auto median = snapshot.p50();
-    PianoTemporary<char[768]> bufStorage;
-    if(!bufStorage)return ENOMEM;
-    auto &buf=bufStorage.get();
+    PianoTemporary<StatsOutput> output;
+    if (!output)
+        return ENOMEM;
+    auto &buf = output.get().text;
     int length = snprintf(buf, sizeof(buf),
         "offered=%llu gpu_frames=%llu cpu_fallbacks=%llu no_client=%llu incompatible=%llu "
         "map_error=%llu client_error=%llu cpu_timeout=%llu disconnected=%llu quarantined=%llu "
@@ -137,11 +161,10 @@ int readStats(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         median / 1000000ull, median / 1000ull % 1000ull);
     if (length < 0 || size_t(length) >= sizeof(buf))
         return EINVAL;
-    if (appendHolds(buf + length, sizeof(buf) - size_t(length)) < 0)
+    const int holdsLength = appendHolds(buf + length, sizeof(buf) - size_t(length), output.get().recent);
+    if (holdsLength < 0)
         return EINVAL;
-    length = int(strlen(buf));
-    const size_t bytes = static_cast<size_t>(length) + 1;
-    return SYSCTL_OUT(req, buf, bytes < sizeof(buf) ? bytes : sizeof(buf));
+    return SYSCTL_OUT(req, buf, size_t(length + holdsLength) + 1);
 }
 
 void registerStats()
@@ -453,29 +476,34 @@ void dropFailedSwaps(Failure failure, uint64_t through)
 
 } // namespace
 
-Verdict check(uint64_t submittedAt, Time now, uint64_t guard)
+Verdict check(uint64_t submittedAt, Time now, uint64_t guard, uint32_t swapID)
 {
     if (!holdLock)
         return Verdict::go;
     IOLockLock(holdLock);
-    const Verdict verdict = table.check(submittedAt, now, guard);
+    const Verdict verdict = table.check(submittedAt, now, guard, swapID);
     if (verdict == Verdict::wait)
         swapWaits = true;
     IOLockUnlock(holdLock);
     return verdict;
 }
 
-Stats snapshot(unsigned *outstanding)
+Stats snapshot(unsigned *outstanding, Incident (*recent)[kRecentHolds])
 {
     if (!holdLock) {
         if (outstanding)
             *outstanding = 0;
+        if (recent)
+            for (auto &incident : *recent)
+                incident = {};
         return {};
     }
     IOLockLock(holdLock);
     const Stats copy = table.stats;
     if (outstanding)
         *outstanding = table.outstanding();
+    if (recent)
+        table.recent(*recent);
     IOLockUnlock(holdLock);
     return copy;
 }

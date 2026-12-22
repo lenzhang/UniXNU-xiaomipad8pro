@@ -161,9 +161,9 @@ T &at(NativeGopDisplay *display, T NativeGopDisplay::*field)
 
 namespace gophold {
 static Table holds;
-static Verdict check(uint64_t submittedAt, Time now, uint64_t guard)
+static Verdict check(uint64_t submittedAt, Time now, uint64_t guard, uint32_t swapID)
 {
-    return holds.check(submittedAt, now, guard);
+    return holds.check(submittedAt, now, guard, swapID);
 }
 }
 

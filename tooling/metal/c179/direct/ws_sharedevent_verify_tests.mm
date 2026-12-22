@@ -193,6 +193,7 @@ uint64_t gWrapperNotified = 0;
 namespace piano::a830::render {
 
 struct VerifyMockBackend {
+    static inline std::atomic<bool> manualRenderProgress{false};
     std::shared_ptr<test::GraphicsMock> transport;
     std::unique_ptr<piano::a830::Engine> compute;
     piano_render_engine* render = nullptr;
@@ -206,6 +207,7 @@ struct VerifyMockBackend {
             .raytracing = false,
             .window_bytes = vaSize,
             .ledger = &ledger,
+            .execute_endpoints = true,
         });
         NativeAdrenoAbiDeviceInfo info{};
         piano::a830::IovaWindow upper{};
@@ -224,8 +226,10 @@ struct VerifyMockBackend {
             .context = holder,
             .call = +[](void* ctx, uint32_t method, const void* in, size_t in_bytes,
                         void* out, size_t* out_bytes) -> int32_t {
-                return test::callWithRenderProgress(*static_cast<Holder*>(ctx)->io,
-                                                    method, in, in_bytes, out, out_bytes);
+                auto& io = *static_cast<Holder*>(ctx)->io;
+                if (manualRenderProgress.load(std::memory_order_relaxed))
+                    return io.call(method, in, in_bytes, out, out_bytes);
+                return test::callWithRenderProgress(io, method, in, in_bytes, out, out_bytes);
             },
             .map_cpu = +[](void* ctx, uint32_t token, uint8_t coherent, uintptr_t* address,
                            size_t* bytes) -> int32_t {
@@ -338,6 +342,130 @@ void report(const char* what)
     std::printf("PASS %s\n", what);
 }
 
+using Histogram = std::array<uint64_t, 13>;
+
+Histogram readScheduleHistogram(unsigned cohort, const char* name)
+{
+    char row[1536];
+    const int n = piano_direct_schedule_stats(cohort, row, sizeof(row));
+    require(n > 0 && size_t(n) < sizeof(row), "schedule statistics line did not fit");
+    const auto field = std::string(" ") + name + "=";
+    const std::string_view text(row);
+    const auto begin = text.find(field);
+    require(begin != text.npos, "missing histogram %s", name);
+    auto values = text.substr(begin + field.size());
+    Histogram hist{};
+    for (auto& entry : hist) {
+        const auto end = values.find_first_of(", ");
+        entry = std::stoull(std::string(values.substr(0, end)));
+        values.remove_prefix(end == values.npos ? values.size() : end + 1);
+    }
+    uint64_t total = 0;
+    for (unsigned i = 3; i < hist.size(); ++i)
+        total += hist[i];
+    require(hist[0] == total, "bucket count did not match %s count", name);
+    return hist;
+}
+
+void requireScheduleSample(const Histogram& before, const Histogram& after, uint64_t minUs)
+{
+    const auto value = after[1] - before[1];
+    const auto bucket = std::upper_bound(directScheduleLimits.begin(), directScheduleLimits.end(), value);
+    require(after[0] == before[0] + 1 && value >= minUs && after[2] >= value &&
+            after[3 + (bucket - directScheduleLimits.begin())] ==
+                before[3 + (bucket - directScheduleLimits.begin())] + 1,
+            "expected one schedule sample of at least %llu us, observed %llu us",
+            static_cast<unsigned long long>(minUs), static_cast<unsigned long long>(value));
+}
+
+void testScheduleBuckets()
+{
+    DirectScheduleHistogram hist;
+    hist.record(0);
+    uint64_t total = 0;
+    for (const auto edge : directScheduleLimits) {
+        hist.record(edge - 1);
+        hist.record(edge);
+        total += edge * 2 - 1;
+    }
+    for (unsigned i = 0; i < directScheduleLimits.size(); ++i)
+        require(hist.buckets[i] == 2, "incorrect schedule bucket %u", i);
+    require(hist.buckets.back() == 1 && hist.max == 100000 && hist.sum == total,
+            "schedule overflow bucket, max or sum is incorrect");
+}
+
+void testSurfaceScheduleTrace(id<MTLCommandQueue> queue, id<MTLTexture> attachment)
+{
+    constexpr unsigned surfaceWaiter = 3;
+    const auto lateBefore = readScheduleHistogram(surfaceWaiter, "retire_poll_late_us");
+    const auto tailBefore = readScheduleHistogram(surfaceWaiter, "retire_group_tail_lag_us");
+    const auto waitBefore = readScheduleHistogram(surfaceWaiter, "surface_schedule_wait_us");
+    const auto readyBefore = readScheduleHistogram(surfaceWaiter, "surface_ready_to_scheduled_us");
+    auto& state = *gDirectDeviceState;
+    auto& renderer = render::unwrap(state.backend->render);
+    auto& io = *state.backend->transport;
+    const auto before = renderer.batch_stats();
+    const auto drains = state.renderDrains.load();
+    const auto submitWaits = gDirectSubmitWaitStats.waits.load();
+    const auto joined = state.joinedRenderBuffers.load();
+    const auto worker = state.worker;
+    const auto beginWork = dispatch_semaphore_create(0);
+    const auto unblockPoll = dispatch_semaphore_create(0);
+    const auto pollBlocked = dispatch_semaphore_create(0);
+    const auto scheduled = dispatch_semaphore_create(0);
+    const auto completed = dispatch_semaphore_create(0);
+    const auto deadline = dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC);
+    io.set_deferred_retire(8);
+    render::VerifyMockBackend::manualRenderProgress.store(true, std::memory_order_relaxed);
+    dispatch_async(worker, ^{ dispatch_semaphore_wait(beginWork, deadline); });
+
+    // A modeled IOSurface writer reaches its own endpoint 8 ms before the
+    // group's real final render can finish. Use the normal CB milestone,
+    // follower joining, mock fence and timer path.
+    auto* writer = (NAMDirectCommandBuffer*)[queue commandBuffer];
+    require([writer beginEncoder], "could not begin modeled surface writer");
+    [writer trackRange:DirectRange{.length = 1, .surface = 1} write:true];
+    [writer endRenderEncoder:^{
+        const auto end = (gpu_timing::mock_counter_now() - gpu_timing::counter_frequency * 8 / 1000)
+            & (gpu_timing::counter_period - 1);
+        gpu_timing::record({.retired = {{end, end, 0}}});
+    }];
+    [writer __waitUntilScheduledAsync:^(id<MTLCommandBuffer>) { dispatch_semaphore_signal(scheduled); }];
+    auto tail = [queue commandBuffer];
+    MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = attachment;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    [[tail renderCommandEncoderWithDescriptor:pass] endEncoding];
+    [tail addCompletedHandler:^(id<MTLCommandBuffer>) { dispatch_semaphore_signal(completed); }];
+    [writer commit];
+    [tail commit];
+    dispatch_async(worker, ^{
+        dispatch_semaphore_signal(pollBlocked);
+        dispatch_semaphore_wait(unblockPoll, deadline);
+    });
+    dispatch_semaphore_signal(beginWork);
+    require(dispatch_semaphore_wait(pollBlocked, deadline) == 0, "worker did not reach the poll delay");
+    require(state.joinedRenderBuffers.load() == joined + 1 && io.in_flight_count() == 1 &&
+            writer.status < MTLCommandBufferStatusScheduled, "group did not hold its surface writer");
+    require(io.retire_all() == 1, "mock did not retire the group tail");
+    std::this_thread::sleep_for(std::chrono::milliseconds(14));
+    dispatch_semaphore_signal(unblockPoll);
+    require(dispatch_semaphore_wait(scheduled, deadline) == 0 &&
+            dispatch_semaphore_wait(completed, deadline) == 0, "late poll did not publish retirement");
+    require(writer.status == MTLCommandBufferStatusCompleted && tail.status == MTLCommandBufferStatusCompleted,
+            "modeled group failed");
+    io.set_deferred_retire(0);
+    render::VerifyMockBackend::manualRenderProgress.store(false, std::memory_order_relaxed);
+    requireScheduleSample(lateBefore, readScheduleHistogram(surfaceWaiter, "retire_poll_late_us"), 8000);
+    requireScheduleSample(tailBefore, readScheduleHistogram(surfaceWaiter, "retire_group_tail_lag_us"), 7500);
+    requireScheduleSample(readyBefore, readScheduleHistogram(surfaceWaiter, "surface_ready_to_scheduled_us"), 8000);
+    requireScheduleSample(waitBefore, readScheduleHistogram(surfaceWaiter, "surface_schedule_wait_us"), 8000);
+    require(state.renderDrains.load() == drains && renderer.batch_stats().fence_wait_calls == before.fence_wait_calls &&
+            gDirectSubmitWaitStats.waits.load() == submitWaits, "group incurred a blocking wait or drain");
+    report("surface waiter histograms measure a late poll and a later group tail with zero waits and drains");
+}
+
 void testQuietRenderCompletion(id<MTLDevice> device, id<MTLCommandQueue> queue,
                                id<MTLTexture> attachment)
 {
@@ -434,6 +562,8 @@ int main(int argc, char** argv)
                 texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:NO];
             id<MTLTexture> attachment = [device newTextureWithDescriptor:texture];
             require(attachment != nil, "newTextureWithDescriptor returned nil");
+            testScheduleBuckets();
+            testSurfaceScheduleTrace(queue, attachment);
             testQuietRenderCompletion(device, queue, attachment);
 
             // ================================================================

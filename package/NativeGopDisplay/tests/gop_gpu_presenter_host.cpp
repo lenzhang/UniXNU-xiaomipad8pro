@@ -164,6 +164,55 @@ static void testFailedHoldSweep(Fixture &f)
     gophold::unregisterQueue(panelQueue);
 }
 
+static void testHoldIncidents(Fixture &f)
+{
+    using gophold::Incident;
+    using gophold::Verdict;
+    constexpr uint64_t submitted = 160, guard = 100;
+    constexpr uint32_t swapID = 17;
+    constexpr gophold::Time taken{150, 100};
+    const uint64_t ticket = gophold::table.take(&f.owner, taken);
+    CHECK(ticket);
+    // Sleep advances the submission clock. The guard still expires after 100 awake ticks.
+    CHECK(gophold::check(149, {2000, 199}, guard, swapID) == Verdict::go);
+    CHECK(gophold::check(submitted, {2000, 199}, guard, swapID) == Verdict::wait);
+    CHECK(gophold::check(submitted, {2001, 200}, guard, swapID) == Verdict::expired);
+    CHECK(gophold::check(submitted, {2002, 201}, guard, swapID + 1) == Verdict::expired);
+    unsigned outstanding;
+    CHECK(gophold::snapshot(&outstanding).expired == 1 && outstanding == 1);
+    CHECK(hold(&f.owner, ticket, nullptr) == kIOReturnSuccess);
+    CHECK(hold(&f.owner, ticket, nullptr) == kIOReturnNotFound);
+
+    Incident recent[gophold::kRecentHolds];
+    gophold::snapshot(nullptr, &recent);
+    const auto &expired = recent[gophold::kRecentHolds - 2];
+    const auto &stray = recent[gophold::kRecentHolds - 1];
+    CHECK(expired.kind == Incident::Kind::expired && expired.ticket == ticket && expired.swapID == swapID &&
+          expired.takenAt.continuous == 150 && expired.takenAt.absolute == 100 && expired.swapSubmittedAt == submitted &&
+          expired.checkedAt.continuous == 2001 && expired.checkedAt.absolute == 200 && expired.guard == guard &&
+          expired.endedAbsolute >= expired.checkedAt.absolute);
+    CHECK(stray.kind == Incident::Kind::stray && stray.ticket == ticket && !stray.checkedAt.continuous &&
+          stray.endedAbsolute >= expired.endedAbsolute);
+    sysctl_req report;
+    CHECK(registeredOid->oid_handler(registeredOid, nullptr, 0, &report) == 0);
+    CHECK(report.value.find(" hold_check=" + std::to_string(ticket) + ",17,150,160,2001,100,200,100,100," +
+          std::to_string(expired.endedAbsolute) + ",expired") != std::string::npos && report.value.ends_with(",stray"));
+
+    const uint64_t failed = gophold::table.take(&f.owner, taken);
+    CHECK(failed && gophold::check(submitted, {2001, 200}, guard, swapID) == Verdict::expired);
+    CHECK(hold(&f.owner, failed | gophold::kFailedEnd, nullptr) == kIOReturnSuccess);
+    CHECK(gophold::check(submitted, {2002, 201}, guard, swapID) == Verdict::go);
+    gophold::snapshot(nullptr, &recent);
+    CHECK(recent[gophold::kRecentHolds - 1].ticket == failed &&
+          recent[gophold::kRecentHolds - 1].endedAbsolute >= 200);
+
+    for (unsigned i = 0; i <= gophold::kRecentHolds; ++i)
+        CHECK(hold(&f.owner, failed + i + 1, nullptr) == kIOReturnNotFound);
+    gophold::snapshot(nullptr, &recent);
+    for (unsigned i = 0; i < gophold::kRecentHolds; ++i)
+        CHECK(recent[i].ticket == failed + i + 2 && recent[i].kind == Incident::Kind::stray);
+}
+
 int main()
 {
     Fixture f;
@@ -274,6 +323,7 @@ int main()
         latency.completed(i, i % 2 == 0);
     CHECK(latency.completions == 257 && latency.gpuFrames == 128 && latency.totalNs == 33153 &&
           latency.maxNs == 257 && latency.p50() == 129);
+    testHoldIncidents(f);
     CHECK(native_kext_stop(nullptr, nullptr) == KERN_SUCCESS && !registeredOid);
     std::printf("GOP GPU presenter: %u checks passed\n", checks);
 }
