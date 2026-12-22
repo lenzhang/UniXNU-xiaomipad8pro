@@ -6,6 +6,7 @@
 // pinned across gadget/host loans. No restoration of unsupported reset CBAR words.
 #pragma once
 #include <stdint.h>
+#include "../include/PianoSmmuLeaf.h"
 
 namespace pianousbhost {
 constexpr uint32_t kCbSctlr=0, kCbTcr2=0x10, kCbTtbr0=0x20, kCbTtbr1=0x28, kCbTcr=0x30,
@@ -15,7 +16,9 @@ constexpr uint32_t kSctlrIdentity=0x1027, kSctlrRequired=0x27, kCbarStage1=0x1f3
   kTcr2Identity=0x38001, kTcr2Fields=0x3801f, kTcrIdentity=0x80351c,
   kFsrFaults=0xc00001fe, kS2crFields=0x300ff;
 constexpr unsigned kIdentityEntries=64, kIdentityFirstGiB=2;
-constexpr uint64_t identityBlock(uint64_t gib) { return gib<<30 | 0x741ull; }
+constexpr uint64_t identityBlock(uint64_t gib) {
+  return pianosmmu::stage1Block(gib<<30, pianosmmu::kLeafReadWrite|pianosmmu::kLeafInnerShareable);
+}
 constexpr bool identityRange(uint64_t pa, uint64_t bytes) {
   return bytes && pa >= (2ull<<30) && pa < (1ull<<36) && bytes <= (1ull<<36)-pa;
 }
@@ -86,7 +89,7 @@ template<class Read> IdentityPlan planSmmuIdentity(uint16_t stream,uint64_t byte
   // Never reprogram the old route's bank, even when its M bit is off.
   for(unsigned b=p.banks-1;b-->1;) {
     if((used[b/64]>>(b%64))&1 || (rd((p.pages+b)*4096)&1)) continue;
-    p.bank=b;p.asid=b;
+    p.bank=b;p.asid=pianosmmu::bankAsid(b);
     uint64_t stamp=0;
     if(identityOwners(p,rd,stamp)) continue;
     for(unsigned i=0;i<12;++i)p.baseline[i]=rd(identityWord(p,i));
@@ -102,8 +105,8 @@ template<class Read,class Audit> bool verifySmmuIdentity(const IdentityPlan &p,u
   check(p.cb(),kSctlrIdentity,kSctlrRequired);
   check(0x1800+4*p.bank,1,0xffff);check(0x1000+4*p.bank,kCbarStage1,0x3ffff);
   check(p.cb()+0x10,kTcr2Identity,kTcr2Fields);check(p.cb()+0x30,kTcrIdentity,0xffffffff);
-  check(p.cb()+0x20,uint32_t(table),0xffffffff);check(p.cb()+0x24,uint32_t(table>>32)|(p.asid<<16),0xffffffff);
-  check(p.cb()+0x28,0,0xffffffff);check(p.cb()+0x2c,p.asid<<16,0xffffffff);
+  check(p.cb()+0x20,uint32_t(table),0xffffffff);check(p.cb()+0x24,pianosmmu::ttbrHigh(table,p.bank),0xffffffff);
+  check(p.cb()+0x28,0,0xffffffff);check(p.cb()+0x2c,pianosmmu::ttbrHigh(0,p.bank),0xffffffff);
   check(p.cb()+0x34,0,0xffffffff);check(p.cb()+0x38,0xff,0xffffffff);check(p.cb()+0x3c,0,0xffffffff);
   return ok;
 }
@@ -135,8 +138,8 @@ const char *applySmmuIdentity(const IdentityPlan &p,uint16_t stream,uint64_t tab
   wr(cb,0);if(rd(cb)&1)return "bank would not disable";
   wr(0x1800+4*p.bank,1);wr(0x1000+4*p.bank,kCbarStage1);
   wr(cb+0x10,kTcr2Identity);wr(cb+0x30,kTcrIdentity);
-  wr(cb+0x20,uint32_t(table));wr(cb+0x24,uint32_t(table>>32)|(p.asid<<16));
-  wr(cb+0x28,0);wr(cb+0x2c,p.asid<<16);wr(cb+0x34,0);wr(cb+0x38,0xff);wr(cb+0x3c,0);
+  wr(cb+0x20,uint32_t(table));wr(cb+0x24,pianosmmu::ttbrHigh(table,p.bank));
+  wr(cb+0x28,0);wr(cb+0x2c,pianosmmu::ttbrHigh(0,p.bank));wr(cb+0x34,0);wr(cb+0x38,0xff);wr(cb+0x3c,0);
   clearSmmuContextFault(cb, rd(cb + kCbFsr), wr);
   if(!identitySync(cb+kCbTlbiAll,cb+kCbTlbSync,cb+kCbTlbStatus,rd,wr,expired))return "context sync timeout";
   wr(cb,kSctlrIdentity);

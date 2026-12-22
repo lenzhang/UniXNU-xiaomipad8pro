@@ -9,7 +9,7 @@
 # The build scripts of PianoA830, PianoPower, PianoVideo,
 # PianoCamera, PianoBluetooth and PianoWifi run it before their own tests (one full image build runs it several times already).
 # PianoUnitMac.h's sibling PianoUnitIdentity.h (the unit's MLB and ROM into NVRAM from the device tree, docs/identity.md section 11)
-# is unit_identity_host.
+# is unit_identity_host. PianoSmmuLeaf.h (the stage-1 leaf and the ASID of every translating bank) is smmu_leaf_host.
 set -euo pipefail
 P=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
@@ -17,7 +17,7 @@ flags=(-Wall -Wextra -Werror)
 if [[ ${1:-} == --sanitize ]]; then
   flags+=(-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all)
 fi
-for t in scm_lock_host wcn_rails_host mm_votes_host spmi_lock_host gpu_preset_host piano_ram_host piano_mem_host poll_backoff_host dark_idle_host unit_mac_host if_self_name_host unit_identity_host; do
+for t in scm_lock_host wcn_rails_host mm_votes_host spmi_lock_host gpu_preset_host piano_ram_host piano_mem_host poll_backoff_host dark_idle_host unit_mac_host if_self_name_host unit_identity_host smmu_leaf_host; do
   "${CXX:-c++}" -std=c++20 "${flags[@]}" -I "$P" "$P/tests/$t.cpp" -o "$T/$t"
   "$T/$t"
 done
