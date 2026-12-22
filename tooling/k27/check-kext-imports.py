@@ -17,8 +17,10 @@ of one kext's objects is defined in ANOTHER of our kexts' objects and is not all
 the descriptor's libraries, or the symbol matches the kext's --library-prefix allow-list parsed from its build script, or the
 kernel defines it). Host suites link several kexts' sources together and cannot see a cross-kext call; the collection import
 check used to catch it only after the whole build. A kext whose build script runs the per-kext gate gets no
-declared-library exception. --manifest runs the same rule on prebuilt object lists (the regression fixture); the
-specification is a JSON list of {"name", "objects", "libraries", "allow_prefixes", "gated"}.
+declared-library exception. A weak default of a kernel export inside one of our kexts is not a cross-kext
+import when no kernel table is given (with one, the weak owner still counts). --manifest runs the same rule on
+prebuilt object lists (the regression fixture); the specification is a JSON list of {"name", "objects",
+"libraries", "allow_prefixes", "gated"}.
 """
 import argparse
 import hashlib
@@ -55,32 +57,38 @@ def symbols(data, base=0):
             strings = data[stroff:stroff + strsize]
             for i in range(nsyms):
                 strx, n_type, n_sect, n_desc, n_value = struct.unpack_from('<IBBHQ', data, symoff + 16 * i)
-                yield strings[strx:strings.index(b'\0', strx)].decode(errors='replace'), n_type, n_value
+                yield strings[strx:strings.index(b'\0', strx)].decode(errors='replace'), n_type, n_value, n_desc
             return
         offset += size
 
 
+N_WEAK_DEF = 0x0080
+
+
 def load_objects(paths):
-    """(defined external symbols, {undefined symbol: {object names}}, {defined symbol: [object names]}) of a kext."""
-    defined, undefined, defined_in = set(), {}, {}
+    """(defined external symbols, {undefined symbol: {object names}}, {defined symbol: [object names]},
+    {symbol: [object names defining it weak]}) of a kext."""
+    defined, undefined, defined_in, weak_in = set(), {}, {}, {}
     for path in paths:
         path = Path(path)
-        for name, n_type, n_value in symbols(path.read_bytes()):
+        for name, n_type, n_value, n_desc in symbols(path.read_bytes()):
             if n_type & N_STAB:
                 continue
             if n_type & N_TYPE == N_SECT and n_type & N_EXT:
                 defined.add(name)
                 defined_in.setdefault(name, []).append(path.name)
+                if n_desc & N_WEAK_DEF:
+                    weak_in.setdefault(name, []).append(path.name)
             elif n_type & N_TYPE == N_UNDF and n_type & N_EXT and not n_value:
                 undefined.setdefault(name, set()).add(path.name)
-    return defined, undefined, defined_in
+    return defined, undefined, defined_in, weak_in
 
 
 def kernel_symbols(path):
     names = set()
     if not path:
         return names
-    for name, n_type, _ in symbols(Path(path).read_bytes()):
+    for name, n_type, _, _ in symbols(Path(path).read_bytes()):
         if not n_type & N_STAB and n_type & N_TYPE == N_SECT:
             names.add(name)
     return names
@@ -416,9 +424,10 @@ def load_manifest(path):
 
 def analyze(records, kernel_syms):
     names = [record['name'] for record in records]
-    defined, undefined, defined_in = {}, {}, {}
+    defined, undefined, defined_in, weak_in = {}, {}, {}, {}
     for record in records:
-        defined[record['name']], undefined[record['name']], defined_in[record['name']] = load_objects(record['objects'])
+        (defined[record['name']], undefined[record['name']],
+         defined_in[record['name']], weak_in[record['name']]) = load_objects(record['objects'])
     failures, allowed = [], 0
     for record in records:
         name = record['name']
@@ -427,6 +436,14 @@ def analyze(records, kernel_syms):
             if symbol in own:
                 continue
             owners = [other for other in names if other != name and symbol in defined[other]]
+            if not kernel_syms:
+                # Without a kernel table a weak default of a kernel export (PianoA830's armcpu_spi_*,
+                # boot_progress_*) is not a cross-kext import: the KC link resolves it from the kernel.
+                # With a kernel supplied the weak owner still counts, so an extern template instantiated
+                # in another kext is not a false negative.
+                owners = [other for other in owners
+                          if not (weak_in[other].get(symbol)
+                                  and set(weak_in[other][symbol]) == set(defined_in[other][symbol]))]
             if not owners:
                 continue
             if (symbol in kernel_syms or any(symbol.startswith(prefix) for prefix in record['prefixes'])
@@ -517,10 +534,10 @@ def main():
     if args.objects is None or args.kernel is None:
         parser.error('OBJECTS.json and KERNEL.macho are required')
     kernel = set()
-    for name, n_type, _ in symbols(args.kernel.read_bytes()):
+    for name, n_type, _, _ in symbols(args.kernel.read_bytes()):
         if not n_type & N_STAB and n_type & N_TYPE == N_SECT:
             kernel.add(name)
-    defined, undefined, _ = load_objects(json.loads(args.objects.read_text()))
+    defined, undefined, _, _ = load_objects(json.loads(args.objects.read_text()))
     missing = sorted(n for n in undefined if n not in defined and n not in kernel)
     library = [n for n in missing if any(n.startswith(p) for p in args.library_prefix)]
     missing = [n for n in missing if n not in library]

@@ -122,11 +122,13 @@ class TestKextImports(unittest.TestCase):
         self.assertEqual(built.returncode, 0, built.stderr)
         return output
 
-    def check_manifest(self, entries):
+    def check_manifest(self, entries, kernel=None):
         manifest = Path(self.fixture_root.name) / 'manifest.json'
         manifest.write_text(json.dumps(entries))
-        return subprocess.run([sys.executable, str(TOOL), '--manifest', str(manifest)],
-                              capture_output=True, text=True, check=False)
+        command = [sys.executable, str(TOOL), '--manifest', str(manifest)]
+        if kernel is not None:
+            command += ['--kernel', str(kernel)]
+        return subprocess.run(command, capture_output=True, text=True, check=False)
 
     def test_cross_kext_call_fails(self):
         temporary = tempfile.TemporaryDirectory()
@@ -183,6 +185,31 @@ class TestKextImports(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn('FakeA: provider() (__Z8providerv)', result.stdout)
         self.assertIn('defined in: FakeB (fail_provider.o)', result.stdout)
+
+    def test_weak_kernel_export_default_is_not_a_cross_kext_import(self):
+        # P1-2: PianoA830's weak defaults of kernel exports. Without a kernel table the weak owner
+        # is dropped; with a kernel that lacks the symbol the weak owner still fails (no false
+        # negative for an extern template); with a kernel that defines it, the kernel rule allows.
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.fixture_root = temporary
+        root = Path(temporary.name)
+        a = self.compile_fixture(root, 'weak_consumer.cpp')
+        b = self.compile_fixture(root, 'weak_provider.cpp')
+        entries = [{'name': 'FakeA', 'objects': [str(a)]}, {'name': 'FakeB', 'objects': [str(b)]}]
+        result = self.check_manifest(entries)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('0 unresolved cross-kext imports', result.stdout)
+        other = root / 'kernel-other.macho'
+        other.write_bytes(plain_kernel(['_unrelated_kernel_export']))
+        result = self.check_manifest(entries, kernel=other)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('FakeA: _weak_export (_weak_export)', result.stdout)
+        self.assertIn('defined in: FakeB (weak_provider.o)', result.stdout)
+        kernel = root / 'kernel-weak.macho'
+        kernel.write_bytes(plain_kernel(['_weak_export']))
+        result = self.check_manifest(entries, kernel=kernel)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 if __name__ == '__main__':
