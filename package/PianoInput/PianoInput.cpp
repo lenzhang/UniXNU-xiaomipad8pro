@@ -16,9 +16,9 @@
 // it never answered put the poll loop back. The installed default is piano-input-irq=0 after the SPI 746 self-rearm storm.
 // It reads keys every 10 ms while busy and every piano-input-idle ms at rest.
 //
-// Boot arguments (default: inert, the service does not even probe):
-//   piano-input=1        publish the buttons device and poll
-//   piano-input=2        the same, and log every key edge and report
+// Boot arguments:
+//   piano-input=0        disable the driver
+//   piano-input=2        publish the buttons device, with key edge and report logs (default)
 //   piano-input-mask=N   the keys reported to macOS (bit 0 power, bit 1 vol+, bit 2 vol-; default 7); masked keys are still logged
 //   piano-input-idle=MS  the poll period while no key is busy (default 40; 0: every 10 ms always, as before; at most 200)
 //   piano-input-dark=MS  the idle period while the display is off (NativeGopDisplay's piano-display-power, followed through its
@@ -772,9 +772,8 @@ void PianoInput::poll()
     for (uint8_t bit = 1; bit & kKeysAll; bit = uint8_t(bit << 1)) {
       if (!(changed & bit)) continue;
       ++fEdges;
-      if (gArgs.level >= 2)
-        note("key %s %s (PON [10] %02x, GPIO6 [10] %02x)%s%s", keyName(bit), down & bit ? "down" : "up", fPon, fGpio,
-             gArgs.mask & bit ? "" : ", masked: not reported", (down & bit) && (sim & bit) ? ", simulated (machdep.piano_input_sim)" : "");
+      note("key %s %s (PON [10] %02x, GPIO6 [10] %02x)%s%s", keyName(bit), down & bit ? "down" : "up", fPon, fGpio,
+           gArgs.mask & bit ? "" : ", masked: not reported", (down & bit) && (sim & bit) ? ", simulated (machdep.piano_input_sim)" : "");
     }
   }
   // The power key (PowerKey.h): with PianoPolicy there at the press it is held back; a short press is PianoPolicy's to take.
@@ -879,9 +878,8 @@ void PianoInput::send(uint8_t keys)
   ++fReports;
   if (rc == kIOReturnSuccess) fSent = keys;   // else the next sample tries again
   if (rc != kIOReturnSuccess && ++fSendErrors > 5 && fSendErrors % 1000) return;   // a failing report: the first 5, then every 1000th
-  if (gArgs.level >= 2 || rc != kIOReturnSuccess)
-    note("report %u: %02x (power %u, vol+ %u, vol- %u) handleReport %#x", fReports, keys, keys & kKeyPower ? 1 : 0,
-         keys & kKeyVolumeUp ? 1 : 0, keys & kKeyVolumeDown ? 1 : 0, rc);
+  note("report %u: %02x (power %u, vol+ %u, vol- %u) handleReport %#x", fReports, keys, keys & kKeyPower ? 1 : 0,
+       keys & kKeyVolumeUp ? 1 : 0, keys & kKeyVolumeDown ? 1 : 0, rc);
 }
 
 // This kext's one SPMI lock, on the shared words with its tag (PianoSpmi.h declares it: under -fapple-kext the header's `inline`
