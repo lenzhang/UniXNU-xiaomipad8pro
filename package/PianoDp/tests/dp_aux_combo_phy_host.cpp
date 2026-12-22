@@ -74,6 +74,8 @@ struct Fake {
   bool d3Only = false, stuckInD3 = false;
   unsigned powerReadsBeforeNack = UINT32_MAX;
   unsigned wakeWriteFailures = 0;
+  unsigned testResponseNacks = 0;
+  bool clearTestOnResponse = false;
   bool wakeArmed = false;
   uint64_t wakeAt = 0;
   uint32_t d3Mainlink = UINT32_MAX, d3State = UINT32_MAX;
@@ -418,6 +420,10 @@ struct Fake {
         fault = Fault::Nack;
       }
     }
+    if (!req.i2c() && !req.read && req.address == 0x260 && testResponseNacks) {
+      --testResponseNacks;
+      fault = Fault::Nack;
+    }
     if (statusRead && statusReads == dropHpdAt) fault = Fault::NoIrq;
     pendingIrq = kDone;
     irqAt = us + 100;
@@ -473,6 +479,7 @@ struct Fake {
   {
     CHECK(!req.noAddress() && !req.mot());
     if (!req.read) {
+      if (clearTestOnResponse && req.address == 0x260) dpcd[0x201] &= ~kDpAutomatedTestRequest;
       if (d3Only && req.address == 0x600 && req.size == 1) {
         if (stuckInD3) return; // the write is acknowledged but the sink stays in D3
         const uint8_t state = req.payload[0] & 7;
@@ -2870,6 +2877,53 @@ void testIrqService()
     const unsigned claims2 = f.claimCount;
     CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Ignored);
     CHECK(f.claimCount == claims2);
+    CHECK(engine.close());
+    checkUsbRestored(f, combo);
+  }
+  {
+    // Repeated IRQ pulses for one latched request may retry the response. Only the first retires the stream.
+    Fake f;
+    prepareEdid(f, 1);
+    f.clearTestOnResponse = true;
+    f.testResponseNacks = 21;
+    DpComboPhy combo(f.ops());
+    DpAuxEngine engine(2, combo);
+    DpTrainingHpd hpd;
+    const auto plug = event(3, false);
+    const DpTrainingTicket ticket{hpd, hpd.observe(plug)};
+    DpDiscovery result;
+    CHECK(engine.trainingEvent(1, plug, ticket, result) == DpDiscoveryStatus::Trained);
+    CHECK(engine.sendVideo());
+    auto irq = plug;
+    irq.irq = true;
+    f.dpcd[0x201] = kDpAutomatedTestRequest;
+    f.dpcd[0x218] = kDpTestLinkTraining;
+    const auto healthy = [&] {
+      f.dpcd[0x202] = f.dpcd[0x203] = 0x77;
+      f.dpcd[0x204] = 0x01;
+    };
+    const unsigned claims = f.claimCount;
+    healthy();
+    CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Trained);
+    CHECK(engine.sendVideo() && engine.irqRetryPending());
+    for (unsigned i = 0; i < 19; ++i) {
+      healthy();
+      CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Ignored);
+      CHECK(engine.trained() && f.regs[kState] == 0x80 && f.claimCount == claims + 1);
+    }
+    // A genuinely unhealthy sample still retrains while the test response is pending.
+    healthy();
+    f.dpcd[0x204] = 0;
+    CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Trained);
+    CHECK(f.claimCount == claims + 2);
+    healthy();
+    CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Ignored);
+    CHECK(!engine.irqRetryPending());
+    CHECK(!f.dpcd[0x201] && f.dpcd[0x260] == kDpTestAck && f.claimCount == claims + 2);
+    f.dpcd[0x201] = kDpAutomatedTestRequest;
+    healthy();
+    CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Trained);
+    CHECK(!f.dpcd[0x201] && f.claimCount == claims + 3);
     CHECK(engine.close());
     checkUsbRestored(f, combo);
   }

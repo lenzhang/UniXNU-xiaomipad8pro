@@ -112,7 +112,7 @@ class DpAuxEngine {
     uint8_t testRequest = 0;
     uint8_t response = 0;
     bool responseWritten = false, checksumWritten = false;
-    bool reprobe = false, retrain = false;
+    bool reprobe = false, retrain = false, retry = false;
     const char *reason = "";
   };
   const unsigned level_;
@@ -121,7 +121,7 @@ class DpAuxEngine {
   bool owns_ = false, auxOn_ = false, mainlinkOn_ = false, trained_ = false, videoOn_ = false;
   bool (*drain_)(void *) = nullptr;
   void *drainContext_ = nullptr;
-  bool attempted_ = false, closing_ = false, irqRetry_ = false;
+  bool attempted_ = false, closing_ = false, irqRetry_ = false, testTrainingIssued_ = false;
   uint32_t generation_ = 0;
   const DpTrainingTicket *ticket_ = nullptr;
   DpTrainingTicket activeTicket_{};

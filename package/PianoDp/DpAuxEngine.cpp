@@ -71,7 +71,7 @@ bool DpAuxEngine::hpd(const PortEvent &event)
 
 bool DpAuxEngine::close()
 {
-  irqRetry_ = false;
+  irqRetry_ = testTrainingIssued_ = false;
   if (!owns_) return true;
   closing_ = true;
   if (drain_ && !drain_(drainContext_)) return false;
@@ -577,11 +577,16 @@ void DpAuxEngine::serviceLinkIrq(LinkIrqService &out)
   o.aux = auxRead(kDpSinkCount, o.bytes, sizeof o.bytes);
   o.readOk = o.aux == DpAuxStatus::Ack;
   o.parsed = o.readOk && parseDpHpdIrq(o.bytes, o.length, caps_.revision, link_.lanes, o.irq);
+  out.retry = !o.parsed;
   if (!o.parsed) return;
+  bool trainForTest = false;
   if (o.irq.serviceVector & kDpAutomatedTestRequest) {
+    out.retry = true;
     uint8_t request = 0;
     if (auxRead(kDpTestRequest, &request, 1) == DpAuxStatus::Ack) {
       out.testRequest = request;
+      if (request != kDpTestLinkTraining) testTrainingIssued_ = false;
+      trainForTest = request == kDpTestLinkTraining && !testTrainingIssued_;
       uint8_t response = kDpTestAck;
       if (request == kDpTestLinkEdidRead) {
         const uint8_t checksum = edidChecksum_;
@@ -591,8 +596,15 @@ void DpAuxEngine::serviceLinkIrq(LinkIrqService &out)
       if (auxWrite(kDpTestResponse, &response, 1) == DpAuxStatus::Ack) {
         out.responseWritten = true;
         out.response = response;
+        out.retry = false;
+        testTrainingIssued_ = false;
+      } else if (trainForTest) {
+        // A NACK leaves the same request latched. Its retry may answer it but must not retire the stream again.
+        testTrainingIssued_ = true;
       }
     }
+  } else {
+    testTrainingIssued_ = false;
   }
   if (o.irq.downstreamChanged) {
     out.reprobe = true;
@@ -600,7 +612,7 @@ void DpAuxEngine::serviceLinkIrq(LinkIrqService &out)
   } else if (caps_.hasSinkCount() && o.irq.sinkCount != 1) {
     out.reprobe = true;
     out.reason = "sink count changed";
-  } else if (out.testRequest == kDpTestLinkTraining) {
+  } else if (trainForTest) {
     out.retrain = true;
     out.reason = "link training requested";
   } else if (!o.irq.clockRecoveryOk) {
@@ -638,18 +650,21 @@ DpDiscoveryStatus DpAuxEngine::trainingEvent(unsigned flag, const PortEvent &eve
   if (repeat && !event.irq && trained_ && !closing_) return DpDiscoveryStatus::Ignored;
   ticket_ = &ticket;
   bool irqLogged = false;
+  bool retryAfterTraining = false, testIssuedAfterTraining = false;
   // The worker thread is sleepable: the IRQ status/service AUX transactions run here, never in an interrupt callback.
   if (repeat && trained_ && !closing_) {
     LinkIrqService svc;
     serviceLinkIrq(svc);
     DpIrqObs &sample = svc.sample;
     const bool conn = connected();
-    irqRetry_ = conn && !sample.parsed;
+    irqRetry_ = conn && svc.retry;
     if (conn && (!sample.parsed || (!svc.reprobe && !svc.retrain))) {
       if (irqEvent && obs_.line) {
         DpObsLine action;
         if (!sample.parsed)
           action.add("retry (link status unavailable)");
+        else if (svc.retry)
+          action.add("retry (automated test response pending)");
         else if (svc.responseWritten)
           action.addf("none (link healthy; request 0x218 0x%02x answered 0x260 0x%02x; ignored)", svc.testRequest,
                       svc.response);
@@ -674,6 +689,9 @@ DpDiscoveryStatus DpAuxEngine::trainingEvent(unsigned flag, const PortEvent &eve
       emitIrq(irqCtx, sample, action.text);
       irqLogged = true;
     }
+    // Carry the pending transaction across this same-route restart only.
+    retryAfterTraining = irqRetry_;
+    testIssuedAfterTraining = testTrainingIssued_;
   }
   const bool observePendingIrq = irqEvent && obs_.line && !irqLogged;
   if (!close()) {
@@ -694,6 +712,8 @@ DpDiscoveryStatus DpAuxEngine::trainingEvent(unsigned flag, const PortEvent &eve
   if (trained_) {
     caps_ = result.caps;
     activeTicket_ = ticket;
+    irqRetry_ = retryAfterTraining;
+    testTrainingIssued_ = testIssuedAfterTraining;
   }
   else result.restorePending = closing_ || !close();
   if (observePendingIrq) {
