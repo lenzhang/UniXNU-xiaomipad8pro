@@ -530,8 +530,8 @@ build_inputs(unsigned bit_size, enum range_kind r, const int64_t *consts, size_t
          } else {
             uint16_t t0 = (uint16_t)(v << 8);
             uint16_t t1 = (uint16_t)((v << 8) | 0xFFu);
-            PUSH_IN((uint16_t)(t0 * kOddMul16Inv));
-            PUSH_IN((uint16_t)(t1 * kOddMul16Inv));
+            PUSH_IN((uint16_t)((uint32_t)t0 * kOddMul16Inv));
+            PUSH_IN((uint16_t)((uint32_t)t1 * kOddMul16Inv));
          }
       }
       return n;
@@ -599,13 +599,23 @@ struct failure_summary {
    bool printed_nir;
 };
 
+/* The sweep shaders read SSBO 0 and store to SSBO 1 without declaring NIR
+ * variables; nir_lower_amul sizes its SSBO table by shader->info.num_ssbos. */
+static nir_builder
+sweep_builder(struct ir3_compiler *compiler, const char *name)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, ir3_get_compiler_options(compiler), "%s", name);
+   b.shader->info.num_ssbos = 2;
+   return b;
+}
+
 static void
 verify_single_and_maybe_dump(struct ir3_compiler *compiler, enum sweep_op op,
                              unsigned bit_size, enum range_kind r, int64_t c,
                              uint32_t bad_raw, bool dump_nir)
 {
-   nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, ir3_get_compiler_options(compiler), "single");
+   nir_builder b = sweep_builder(compiler, "single");
    nir_def *raw = nir_load_ssbo(&b, 1, bit_size, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
                                 .align_mul = bit_size / 8);
    nir_def *n = apply_range_nir(&b, raw, bit_size, r);
@@ -663,8 +673,7 @@ sweep_air_lowered_wrap(struct ir3_compiler *compiler, unsigned bit_size, bool ve
          c_end = 255;
       uint32_t count = c_end - c_start + 1;
 
-      nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, ir3_get_compiler_options(compiler), "air_wrap");
+      nir_builder b = sweep_builder(compiler, "air_wrap");
       nir_def *raw = nir_load_ssbo(&b, 1, bit_size, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
                                    .align_mul = bit_size / 8);
       nir_def *t = nir_imul_imm(&b, raw, odd);
@@ -692,7 +701,7 @@ sweep_air_lowered_wrap(struct ir3_compiler *compiler, unsigned bit_size, bool ve
 
       for (uint32_t v = 0; v < 256; ++v) {
          uint32_t raw_in = bit_size == 32 ? ((v << 24) * odd_inv)
-                                          : (uint16_t)(((uint16_t)(v << 8)) * (uint16_t)odd_inv);
+                                          : (uint32_t)(uint16_t)(v << 8) * (uint16_t)odd_inv;
          run_nir_interp(&st, raw_in);
          for (uint32_t i = 0; i < count; ++i) {
             uint32_t c = c_start + i;
@@ -775,8 +784,7 @@ main(int argc, char **argv)
                if (batch > MAX_BATCH)
                   batch = MAX_BATCH;
 
-               nir_builder b = nir_builder_init_simple_shader(
-                  MESA_SHADER_COMPUTE, ir3_get_compiler_options(compiler), "sweep");
+               nir_builder b = sweep_builder(compiler, "sweep");
                nir_def *raw = nir_load_ssbo(&b, 1, bit_size, nir_imm_int(&b, 0),
                                             nir_imm_int(&b, 0), .align_mul = bit_size / 8);
                nir_def *n = apply_range_nir(&b, raw, bit_size, r);

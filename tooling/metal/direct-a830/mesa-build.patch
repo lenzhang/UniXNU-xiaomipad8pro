@@ -1265,3 +1265,11 @@ diff --git a/src/compiler/nir/nir_range_analysis.c b/src/compiler/nir/nir_range_
        break;
     }
     case nir_op_iadd:
+diff --git a/src/compiler/nir/nir_opcodes.py b/src/compiler/nir/nir_opcodes.py
+--- a/src/compiler/nir/nir_opcodes.py
++++ b/src/compiler/nir/nir_opcodes.py
+@@ -262,3 +262,3 @@
+ unop("isign", tint, "(src0 == 0) ? 0 : ((src0 > 0) ? 1 : -1)")
+-unop("iabs", tint, "(src0 < 0) ? -src0 : src0")
++unop("iabs", tint, "src0 == u_intN_min(bit_size) ? src0 : ((src0 < 0) ? -src0 : src0)")
+ unop("fabs", tfloat, "fabs(src0)")
