@@ -563,6 +563,7 @@ World *World::gWorld;
 
 static uint64_t coreActiveNs(unsigned cpu)
 {
+  if (gThreads) return nowNs() / 4;
   const Core &k = World::gWorld->cores[cpu];
   return k.active + (k.on >= 0 ? nowNs() - k.since : 0);
 }
@@ -1544,7 +1545,7 @@ static void testThreads()
       while (!gStop) {
         Task &t = tasks[rng() % 3];
         contextSwitch(CONTEXT_SWITCH, cpu, mach_absolute_time(), 0, &idle, &t.data, nullptr, nullptr);
-        const unsigned quanta = rng() % 16 ? 0 : rng() % 6;
+        const unsigned quanta = nowNs() / (250 * kMs) % 2 && cpu % 3 == 0 ? 1 + rng() % 5 : 0;   // a quarter second of load on three cores
         for (unsigned i = 0; i < quanta; ++i) {
           std::this_thread::sleep_for(std::chrono::milliseconds(8));
           stateUpdate(QUANTUM_EXPIRY, cpu, mach_absolute_time(), 0, &t.data, nullptr);

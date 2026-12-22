@@ -12,10 +12,16 @@
 //   - suspend: lower masked with the upper armed, a crossing while masked is seen at the unmask, a heartbeat after the wake;
 //   - the synthetic test (piano-thermal-irq-test); a record that arrives inside a step; the write allowlist; random faults.
 //   uplow_host         run the tests
+//   uplow_host --threads   the handler, the thread and the temperatures as real threads (built with -fsanitize=thread)
 //   uplow_host --map   print the controllers' TM addresses and SPIs for tooling/k27/check-tsens-irq.py
 // Build: c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. uplow_host.cpp -o /tmp/uplow_host && /tmp/uplow_host
 #include "TsensModel.h"
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <random>
+#include <thread>
 
 static int failures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
@@ -869,6 +875,183 @@ static std::unique_ptr<std::mt19937> gRng;   // 2.5 KB: not on a stack
   }
 }
 
+// ------------------------------------------------------------------------------------------------------------- real threads
+// uplow_host --threads (ThreadSanitizer): the handler on a thread of its own (the GIC), temperatures that change on another, the
+// machine on a third, which sleeps until the handler wakes it. Every register access is atomic on the bus, the mask lock is a real one.
+// No crossing may be lost, whatever the interleaving with the arming, a change of the limits, a heartbeat or a suspend.
+namespace threads {
+using Clock = std::chrono::steady_clock;
+std::mutex bus, maskLock, waitLock;
+std::condition_variable woken;
+uint64_t epoch;                                            // waitLock
+std::atomic<uint32_t> events[kControllers], handled[kControllers];
+std::atomic<bool> attached[kControllers], stop;
+std::atomic<int32_t> low[kControllers][kMaxSensors], high[kControllers][kMaxSensors];   // the windows after the last step
+const Clock::time_point begin = Clock::now();
+
+uint32_t read(void *, unsigned c, uint32_t off)
+{
+  std::lock_guard<std::mutex> l(bus);
+  return gModel->read(c, off);
+}
+void write(void *, unsigned c, uint32_t off, uint32_t v)
+{
+  std::lock_guard<std::mutex> l(bus);
+  gModel->write(c, off, v);
+}
+const Regs regs = {nullptr, read, write};
+void kick()
+{
+  { std::lock_guard<std::mutex> l(waitLock); ++epoch; }
+  woken.notify_all();
+}
+uint64_t now() { std::lock_guard<std::mutex> l(waitLock); return epoch; }
+void sleep(uint64_t seen, uint32_t ms)
+{
+  std::unique_lock<std::mutex> l(waitLock);
+  woken.wait_for(l, std::chrono::milliseconds(ms), [&] { return epoch != seen; });
+}
+uint64_t ms(void *) { return 1 + uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - begin).count()); }
+uint32_t take(void *, unsigned c) { return events[c].exchange(0); }
+bool wait(void *, unsigned c, uint32_t bits, uint32_t most)
+{
+  const uint64_t deadline = ms(nullptr) + most;
+  for (;;) {
+    const uint64_t seen = now();
+    if (take(nullptr, c) & bits) return true;
+    const uint64_t at = ms(nullptr);
+    if (at >= deadline) return false;
+    sleep(seen, uint32_t(deadline - at));
+  }
+}
+void quiet(void *, const char *, ...) {}
+const Env env = {nullptr, regs, [](void *, unsigned) { return true; },
+                 [](void *) { maskLock.lock(); return uintptr_t(0); }, [](void *, uintptr_t) { maskLock.unlock(); }, take, wait,
+                 [](void *, unsigned c) { attached[c] = true; return true; }, [](void *, unsigned) { return true; }, [](void *, unsigned) {},
+                 [](void *, unsigned c) { return uint64_t(handled[c]); }, ms, quiet};
+const TsensIo io = {nullptr, read, [](void *, unsigned) { return true; }};
+
+void gic()
+{
+  while (!stop) {
+    bool ran = false;
+    for (unsigned c = 0; c < kControllers; ++c) {
+      if (!attached[c]) continue;
+      { std::lock_guard<std::mutex> l(bus); if (!gModel->asserted(c)) continue; }
+      Serviced sv;
+      { std::lock_guard<std::mutex> l(maskLock); sv = service(regs, c, kMap[c].count); }
+      if (!sv.bits) continue;                              // the thread was first
+      events[c] |= sv.bits;
+      ++handled[c];
+      kick();
+      ran = true;
+    }
+    if (!ran) std::this_thread::sleep_for(std::chrono::microseconds(20));
+  }
+}
+
+void show(const Machine &mc)
+{
+  for (unsigned c = 0; c < kControllers; ++c)
+    for (unsigned s = 0; s < kMap[c].count; ++s) low[c][s] = mc.armedWindow(c, s).low, high[c][s] = mc.armedWindow(c, s).high;
+}
+
+// The thread: a pass per wake-up; without one it would sleep for a minute (at rest until the next heartbeat: a crossing found then is
+// a miss).
+void thread(Machine &mc, unsigned seed)
+{
+  auto rng = std::make_unique<std::mt19937>(seed);
+  auto m = std::make_unique<Monitor>();
+  auto table = std::make_unique<trips::Table>();
+  trips::build(*table, shipped());
+  Config cfg;
+  cfg.stormLimit = cfg.missLimit = 1000000;                // a host thread may be late
+  cfg.beatMs = 30;
+  mc.configure(cfg);
+  m->poll(io);
+  CHECK(mc.start(env, *m, *table, ms(nullptr)));
+  show(mc);
+  while (!stop) {
+    const uint64_t seen = now();
+    m->poll(io);
+    mc.step(env, *m, *table, ms(nullptr));
+    if ((*rng)() % 8 == 0) {
+      trips::Limits in = shipped();
+      in.junction = cpuJunctionTrips({}, 85 + (*rng)() % 21, (*rng)() % 2, 870);
+      trips::build(*table, in);
+      mc.retrip(env, *m, *table);
+    }
+    if ((*rng)() % 32 == 0) {
+      mc.suspendPrepare(env);
+      std::this_thread::sleep_for(std::chrono::microseconds((*rng)() % 300));
+      mc.suspendFinish(env);
+      mc.woke();
+    }
+    show(mc);
+    bool waiting = false;
+    for (auto &e : events) waiting |= e != 0;
+    if (!waiting) sleep(seen, mc.unexplained() ? 5 : mc.rest() ? 35 : 60000);
+  }
+}
+
+[[gnu::noinline]] void run(Model::Latch latch, unsigned seed)
+{
+  auto model = std::make_unique<Model>();
+  auto machine = std::make_unique<Machine>();
+  auto rng = std::make_unique<std::mt19937>(seed + 77);
+  gModel = model.get();
+  model->latchMode = latch;
+  model->locked = true;                                    // the line is the GIC thread's
+  stop = false;
+  for (unsigned c = 0; c < kControllers; ++c) {
+    events[c] = handled[c] = 0;
+    attached[c] = false;
+    for (auto &h : high[c]) h = 0;
+  }
+  std::thread worker(thread, std::ref(*machine), seed), line(gic);
+  const auto end = Clock::now() + std::chrono::milliseconds(1500);
+  unsigned changes = 0, lost = 0;
+  while (!high[3][8]) std::this_thread::yield();           // armed
+  while (Clock::now() < end && !lost) {
+    unsigned c[3], s[3];
+    int32_t t[3];
+    for (unsigned i = 0; i < 3; ++i) {
+      c[i] = (*rng)() % kControllers, s[i] = (*rng)() % kMap[c[i]].count, t[i] = 300 + int32_t((*rng)() % 900);
+      std::lock_guard<std::mutex> l(bus);
+      model->ctl[c[i]].temp[s[i]] = t[i];
+      model->settle();
+    }
+    if (++changes % 256 == 0) {                            // a rest: heartbeats
+      { std::lock_guard<std::mutex> l(bus); model->all(400 + int32_t((*rng)() % 300)); }
+      std::this_thread::sleep_for(std::chrono::milliseconds(120));
+      continue;
+    }
+    if ((*rng)() % 2) std::this_thread::sleep_for(std::chrono::microseconds((*rng)() % 400));
+    else {
+      const auto from = Clock::now();
+      for (unsigned i = 0; i < 3; ++i) {
+        bool again = false;
+        for (unsigned k = i + 1; k < 3; ++k) again |= c[k] == c[i] && s[k] == s[i];
+        if (again) continue;
+        while (t[i] <= low[c[i]][s[i]] || t[i] >= high[c[i]][s[i]]) {
+          if (Clock::now() - from > std::chrono::seconds(5)) { ++lost; break; }
+          std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+      }
+    }
+  }
+  stop = true;
+  kick();
+  worker.join();
+  line.join();
+  uint32_t n = 0;
+  for (auto &h : handled) n += h;
+  std::printf("  latch %u: %u rounds of temperatures, %u interrupts, %llu heartbeats, %u misses, %u lost\n", unsigned(latch), changes, n,
+              (unsigned long long)machine->beats(), machine->misses(), lost);
+  CHECK(!lost && changes > 100 && n > 100 && machine->beats() && !machine->misses() && machine->live() && !model->badWrite);
+}
+}  // namespace threads
+
 static void printMap()
 {
   for (unsigned c = 0; c < kControllers; ++c)
@@ -880,6 +1063,12 @@ int main(int argc, char **argv)
   if (argc > 1 && !strcmp(argv[1], "--map")) {
     printMap();
     return 0;
+  }
+  if (argc > 1 && !strcmp(argv[1], "--threads")) {
+    unsigned seed = 1;
+    for (Model::Latch latch : {Model::Latch::interrupt, Model::Latch::raw, Model::Latch::none}) threads::run(latch, seed++);
+    std::printf(failures ? "uplow_host: threads: %d FAILED\n" : "uplow_host: threads: passed\n", failures);
+    return failures ? 1 : 0;
   }
   testEncoders();
   testWindows();
