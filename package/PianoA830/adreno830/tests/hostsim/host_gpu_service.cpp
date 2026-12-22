@@ -9,6 +9,11 @@
  * gives the render server), IDR2.OAS 36 and the GMU always-on counter; anything else (the default) keeps the A740 facts and the
  * 2 GiB aperture, so the a740 run is unchanged. Submissions take the kernel's path: a caller with nothing in flight whose
  * submission finds the ring full sleeps (here without the service lock) and submits again, never seeing the internal retry. */
+#define task_t host_mach_task_t
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#undef task_t
+#undef VM_LEDGER_FLAG_FROM_KERNEL
 #include "XnuMemoryFixture.h"
 #include "NativeAdrenoGpuContext.h"
 #include "NativeAdrenoFenceSeq.h"
@@ -155,8 +160,18 @@ NativeAdrenoGpuContext *context;
 NativeAdrenoRing ring;
 NativeAdrenoSubmit execbuf;
 NativeAdrenoUserClient client;
+NativeAdrenoPinTable pin_table;
+bool preparing_pins=false;
+
+bool copyPins(uint64_t address,void *target,size_t bytes)
+{
+    mach_vm_size_t copied=0;
+    return mach_vm_read_overwrite(mach_task_self(),address,bytes,reinterpret_cast<mach_vm_address_t>(target),&copied)==KERN_SUCCESS &&
+        copied==bytes;
+}
 NativeAdrenoTimer timer;
 bool built=false,opened=false;
+unsigned opens=0;
 
 bool build() {
     if(built)return true;
@@ -211,7 +226,6 @@ int host_gpu_open() {
     unsigned slot=[] {const char *s=std::getenv("HOSTSIM_SLOT");return s?unsigned(std::strtoul(s,nullptr,0)):0u;}();
     /* UniXNU-piano: HOSTSIM_SLOT_REOPEN=<n>: every open after the first is mounted in slot n instead, as when a process's device
      * connection lands in another slot than its enumeration probe's did (run attend4: BoMap BadArgument outside the window). */
-    static unsigned opens;
     if(const char *s=std::getenv("HOSTSIM_SLOT_REOPEN");s && opens)slot=unsigned(std::strtoul(s,nullptr,0));
     ++opens;
     const bool large=slot>=1 && slot<=NativeAdrenoLargeSlots;
@@ -221,7 +235,7 @@ int host_gpu_open() {
     IOReturn st=client.open(NativeAdrenoAbiVersion,context->vm(),&execbuf,&ring,input_bits,context->outputBits(),
         a830()?terms.objects:NativeAdrenoClientMaxObjects);
     if(st) {std::fprintf(stderr,"host gpu: client open failed %d\n",st);return kIOReturnNotReady;}
-    client.enableAbiExtensions(abiExtensions());
+    client.enableAbiExtensions(abiExtensions(),true);
     std::setvbuf(stderr,nullptr,_IONBF,0);
     client.attachTimer(&timer);
     if(a830()) {
@@ -265,10 +279,21 @@ int host_gpu_call(uint32_t method,const void *in,size_t in_size,void *out,size_t
     }
     IOReturn status;
     if(NativeAdrenoUserClient::isSubmit(method)) {
+        NativeAdrenoPinTable *pins=nullptr;
+        if(method==NativeAdrenoMethodSubmitPins && abiExtensions()) {
+            if(!out || out_size!=sizeof(NativeAdrenoAbiSubmitReply))return kIOReturnBadArgument;
+            if(preparing_pins)return kIOReturnBusy;
+            const IOReturn prepared=pin_table.prepare(in,in_size,copyPins,execbuf,client.capacity());
+            if(prepared)return translate(prepared);
+            preparing_pins=true;
+            pins=&pin_table;
+        }
+        const auto generation=opens;
         /* The kernel's bounded wait (ARCHITECTURE 5.4): the service lock is dropped while the caller sleeps for ring room. */
         status=NativeAdrenoSubmitWithRetry(
             [&](uint32_t *retry_fence) {
-                const IOReturn result=client.dispatch(method,in,in_size,out,out_size,&clock_);
+                if(!opened || opens!=generation)return kIOReturnNotReady;
+                const IOReturn result=client.dispatch(method,in,in_size,out,out_size,&clock_,pins);
                 if(result==NativeAdrenoSubmitRetry)*retry_fence=client.retryFence();
                 return result;
             },
@@ -279,6 +304,10 @@ int host_gpu_call(uint32_t method,const void *in,size_t in_size,void *out,size_t
                 completeIfReleased();
             },
             [] {return cnow(nullptr);});
+        if(pins) {
+            pins->reset();
+            preparing_pins=false;
+        }
     } else status=client.dispatch(method,in,in_size,out,out_size,&clock_);
     if(!status && method<32)++successes[method];
     if(!status && method==NativeAdrenoMethodBoAlloc && in) {   /* UniXNU-piano */

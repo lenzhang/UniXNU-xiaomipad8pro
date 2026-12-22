@@ -322,7 +322,7 @@ public:
     uint64_t maxObjectBytes() const {return UINT64_C(1)<<NativeAdrenoAbiMaxBoBytesShift;}
 #endif
     /* Set at connection mount, before the connection starts serving requests. */
-    void enableAbiExtensions(bool enabled,bool pins=true) {abi_extensions_=enabled;submit_pins_=enabled && pins;}
+    void enableAbiExtensions(bool enabled,bool pins=false) {abi_extensions_=enabled;submit_pins_=enabled && pins;}
     static bool isAbiExtension(uint32_t method) {return (method>=NativeAdrenoMethodSetPriority && method<=NativeAdrenoMethodGetSurfaceGen) ||
         method==NativeAdrenoMethodSubmitPins;}
     static bool isSubmit(uint32_t method) {return method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest ||

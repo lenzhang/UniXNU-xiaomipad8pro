@@ -833,8 +833,8 @@ static int pinTable()
     constexpr uint64_t base=UINT64_C(0x7d00000000), window=64*1024*1024, page=Pipeline::page;
     Pipeline q(base,window,NativeAdrenoClientMaxObjects,1024,1024*page);
     auto &client=q.client;
-    client.enableAbiExtensions(true);
-    q.peer.enableAbiExtensions(true);
+    client.enableAbiExtensions(true,true);
+    q.peer.enableAbiExtensions(true,true);
     struct RingTiming {
         std::chrono::steady_clock::time_point acquired;
         uint64_t max_ns=0;

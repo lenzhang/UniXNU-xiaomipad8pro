@@ -63,11 +63,11 @@ static int abiExtensionsTests()
         CHECK(abiCall(p.client,method,nullptr,99,&reply_bits,0)==kIOReturnUnsupported);
     CHECK(reply_bits==0xfedcba9876543210 && !native_adreno_pass_log && !native_adreno_pipe_log);
 
-    p.client.enableAbiExtensions(true);
+    p.client.enableAbiExtensions(true,true);
     p.execbuf.enableSurfaceGeneration();
     NativeAdrenoAbiParams expected_enabled=expected_params;
     expected_enabled.flags|=8|16|NativeAdrenoParamsSubmitPins|
-        (uint32_t(NativeAdrenoAbiMaxPins)<<NativeAdrenoParamsPinLimitShift);
+        (uint32_t(p.client.capacity())<<NativeAdrenoParamsPinLimitShift);
     CHECK(!abiCall(p.client,1,nullptr,0,&params,sizeof(params)) && !memcmp(&params,&expected_enabled,sizeof(params)));
     CHECK(!abiCall(p.client,15,nullptr,0,&device_reply,sizeof(device_reply)) &&
           !memcmp(&device_reply,&expected_device,sizeof(device_reply)));
@@ -208,6 +208,11 @@ static int abiExtensionsTests()
     map.handle=imported.handle;
     CHECK(!p.client.mapBo(&map,&mapped) && surfaceGen(p.client,imported.handle)>retired_gen);
     CHECK(!culprit.releaseAll(&ringclock,0) && !p.client.releaseAll(&ringclock,0));
+    CHECK(!p.client.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,&p.ring,32,36));
+    CHECK(!p.client.query(&params) && !(params.flags&NativeAdrenoParamsSubmitPins));
+    p.client.enableAbiExtensions(true);
+    CHECK(!p.client.query(&params) && !(params.flags&NativeAdrenoParamsSubmitPins));
+    CHECK(!p.client.close());
     CHECK(!p.vm.objectCount() && !p.tables.retireAfterQuiescence() && !p.tables.release() && fixture.live.empty());
 
     std::puts("PASS: selectors 17–20, default-off wire bytes, bounded Note log, 1/128/300 IBs retired, malformed and cancelled requests, fence wrap, innocent replay, mapped-import generations");

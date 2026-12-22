@@ -417,7 +417,7 @@ IOReturn NativeAdrenoUserClient::close()
     residency_failed_=false;suspended_maps_=resume_maps_=0;   /* every object left through freeBo, which balanced them */
     queue_base_=0;scoped_=used_=false;window_start_=window_bytes_=window_peak_=0;object_limit_=0;scanout_={};retry_fence_=0;
     source_=NativeAdrenoRingSourceExternal;
-    abi_extensions_=false;priority_={1,3};
+    abi_extensions_=submit_pins_=false;priority_={1,3};
     open_=false;for(auto &queue:queues_)queue=Queue{};vm_=nullptr;submit_=nullptr;ring_=nullptr;timer_=nullptr;status_=nullptr;info_=nullptr;
     return kIOReturnSuccess;
 }
