@@ -91,6 +91,15 @@ The fix ships always-on across both kexts:
 Host tests: `gop_drag_backlog_host.cpp`, `gop_swap_timeline_host.cpp` (ASan+UBSan and TSan), `test_gop_swap_wait.py`,
 `gop_host.cpp`, `dpu_flip_host.cpp`, and `dpu_idle_host.cpp`.
 
+### Producer holds and cursor position
+
+In Step 3.6.88, NativeGopDisplay checks producer holds at the pending queue head before it resolves layer roles. An
+outstanding hold can stop a head-inserted cursor request and leave an older base request behind it, even if the hold
+was taken after the base request. The hold protocol orders by submission time and carries no surface identity.
+Cursor-only describes the layers in a request. The request can move an existing DMA4 image, change the glyph or its
+backing or seed, or show or hide the plane. Source changes and stage changes still need their existing fence, mapping
+and retirement rules. Even an ordinary Step 88 move can request a glyph cache clean via the overlay-changed flag.
+
 ## Display sleep
 
 `piano-gop-swapinfo-hold=1` is the default on IOMFB ABI 1. It holds WindowServer's swap-info notifications while the
