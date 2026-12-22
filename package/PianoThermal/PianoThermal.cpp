@@ -30,14 +30,10 @@
 //                    Its own thermal back-off (2026-11-15, ufs5r3): the hottest CPU sensor at -step C (88) steps the boost one
 //                    level down every piano-thermal-fast-ms — never up again in this boot — and at -end C (90) the boost is over
 //                    at once (Governor.h BoostBackoff; the ufs5 rerun peaked at 97.3 C against the 92 C line without it).
-// The thermal limit of modes 2 and 3: by default (piano-cpufreq-prop-junction=0 since 2026-12-14: the loop lost GB7.1 CPU to the
-// ladder on three pad2 images, Step 3.6.30-32; live as root's machdep.piano_cpufreq_prop_junction) the step-wise ladder below; with 1
-// the 4-stage proportional closed loop of ProportionalJunction.h on the hottest cpu-* zone (full speed under 95 C, a linear
-// per-mille ceiling through Fair / Serious / Critical to 104.5 C, the hard-clamp OPP from there; the thresholds move with
-// piano-cpufreq-hot, the Critical ceiling is shared by both clusters). The step-wise ladder (Governor.h) takes at most one step
-// per poll: down on crossing the trip, rising above it, or reaching the +5 C backstop, and up when falling within the tripped band.
+// The thermal limit of modes 2 and 3 is a step-wise ladder (Governor.h). It takes at most one step per poll:
+// down on crossing the trip, rising above it, or reaching the +5 C backstop, and up when falling within the tripped band.
 // A falling sample below release clears the limit. The hot row is 105 C on AC and battery High Power, 95 C otherwise, bounded by
-// each zone's stock passive trip. A boot value of 0 uses the stock trips. The critical cut applies immediately in both controllers.
+// each zone's stock passive trip. A boot value of 0 uses the stock trips. The critical cut applies immediately.
 // piano-cpufreq >= 1 implies the level 1 readout (its thermal input). An opt-in CPU bandwidth vote goes through
 // the shared APPS RPMh voter (PianoCpuIcc.cpp).
 // Suspend hooks (piano_thermal_suspend_prepare/finish, below): the threshold interrupt masks across system suspend, the only TSENS
@@ -155,8 +151,6 @@ struct Args {
   // the battery-balance latch (Perf.h BalanceGate, owner 13:1x): the source's sanity minimum, the deadband, the grace band, the
   // hold / drop percentages (boot defaults of their sysctls), the averaging window and the return hold
   uint32_t acMinMw, acDeadbandMa, acGraceMa, acHoldPct, acDropPct, acWindowMs, acReturnMs;
-  // the junction controller (ProportionalJunction.h): boot default of machdep.piano_cpufreq_prop_junction
-  uint32_t propJunction;
 };
 // The panel's display power, followed through NativeGopDisplay's messages (package/include/PianoDisplayFollow.h): the clock line's rule.
 pianodisplay::Follow gDisplay;
@@ -168,9 +162,6 @@ volatile uint32_t gCpuDark;
 static inline bool cpuDark() { return __atomic_load_n(&gCpuDark, __ATOMIC_ACQUIRE) != 0; }
 Args gArgs;
 uint32_t gCpuHotC;
-uint32_t gPropJunction;   // machdep.piano_cpufreq_prop_junction: 1 the proportional junction loop, 0 the step-wise ladder
-// The proportional loop's hard-clamp OPP per cluster: the stock daily scene's last caps, 748.8 / 1017.6 MHz (Envelope.h's ceiling rung).
-constexpr uint32_t kJunctionClampKhz[2] = {748800, 1017600};
 using knobs::kPerfTickMinMs;
 using knobs::kPerfTickMaxMs;
 knobs::Table gCpuKnobs(knobs::kCpuKnobs);
@@ -365,9 +356,6 @@ void readArgs()
   readCpuKnobs();
   gBootFullopp = gCpuKnobs.effective(knobs::fullopp) != 0;
   gArgs.hotC = gCpuKnobs.effective(knobs::hot);
-  // The junction controller (ProportionalJunction.h): 1 the proportional closed loop, 0 the step-wise ladder (A/B on one boot)
-  gArgs.propJunction = bootArg("piano-cpufreq-prop-junction", 0) ? 1 : 0;   // default the ladder: Step 3.6.30-32 same-boot GB7.1 A/B, loop -4..-6 % SC, -9 % MC
-  __atomic_store_n(&gPropJunction, gArgs.propJunction, __ATOMIC_RELEASE);
   gArgs.releaseC = clampU(bootArg("piano-cpufreq-release", 0), 0, 118);
   gArgs.cutC = clampU(bootArg("piano-cpufreq-cut", 0), 0, 125);
   // The silicon gate of bursts and boosts follows the ceiling unless given (perf-cpu2): open below ceiling - 15 C, end at ceiling - 5 C
@@ -391,14 +379,7 @@ void buildTrips()
   gTrips.releaseDeci = int32_t(gArgs.releaseC) * 10;
   gTrips.cutDeci = int32_t(gArgs.cutC) * 10;
   gTrips.marginDeci = int32_t(gArgs.marginC) * 10;
-  if (gArgs.propJunction) {
-    // the 4-stage loop's thresholds on these trips (both clusters' cpu-* zones pass at 105 C at the lowest: the same table)
-    const junction::Stages st = clusterJunctionStages(1, gTrips);
-    snprintf(gTripsText, sizeof gTripsText, "proportional: full under %d.%d C, 1000 -> 450 permille to %d.%d C, then the clamp OPP "
-             "(prop_junction=0: the ladder at %u C), slowest at %u C", st.fairEnter / 10, st.fairEnter % 10, st.clampEnter / 10,
-             st.clampEnter % 10, gArgs.hotC ? gArgs.hotC : unsigned(perf::kMaxJunctionC),
-             gArgs.cutC ? gArgs.cutC : 125 - gArgs.marginC);
-  } else if (gTrips.hotDeci)
+  if (gTrips.hotDeci)
     snprintf(gTripsText, sizeof gTripsText, "step_wise per poll at %u C (stock 105/118 C if lower): down rising/+5 C, up falling, "
              "clear under %u C, slowest at %u C", gArgs.hotC, gArgs.releaseC ? gArgs.releaseC : gArgs.hotC - 5,
              gArgs.cutC ? gArgs.cutC : 125 - gArgs.marginC);
@@ -722,10 +703,6 @@ struct PerfDomain {
   uint64_t pinLimitedMs;
   uint32_t pinCancels;
   uint64_t totalNs[scmi::kMaxLevels];
-  // the junction controller at the last tick (ProportionalJunction.h): 1 proportional; its stage, coupled ceiling (per mille),
-  // hard clamp, control temperature (0.1 C)
-  uint32_t jnProp, jnStage, jnPermille, jnClamp;
-  int32_t jnControlDeci;
 };
 PerfDomain gPd[kDomains];
 uint32_t gCoolRecovery;
@@ -845,7 +822,7 @@ int32_t gSoc = -1;
 uint32_t gSocLevel, gClkMhz[kMaxCpus];
 bool gClkOn[kMaxCpus];
 uint64_t gClkAtMs;
-struct sysctl_oid gCpuHotOid, gPropJunctionOid, gFulloppOid, gWaltOid, gSweepOid[kDomains], gMeasureOid, gLaunchClampOid, gAcFloorOid, gLpmCapOid, gBatteryStrictOid, gAcHoldOid, gAcDropOid;
+struct sysctl_oid gCpuHotOid, gFulloppOid, gWaltOid, gSweepOid[kDomains], gMeasureOid, gLaunchClampOid, gAcFloorOid, gLpmCapOid, gBatteryStrictOid, gAcHoldOid, gAcDropOid;
 void (*gKick)(void);                // the thread's wake-up (set in start)
 
 #include "SchedulerCallbacks.inc"
@@ -994,19 +971,6 @@ int sysctlSched(struct sysctl_oid *, void *, int, struct sysctl_req *req)
            __atomic_load_n(&gFcChanges, __ATOMIC_RELAXED), __atomic_load_n(&gSaturatedSnaps, __ATOMIC_RELAXED),
            schedutil::kSatLowPermille, schedutil::kSatKneePermille);
   return SYSCTL_OUT(req, line, strlen(line) + 1);
-}
-
-int sysctlPropJunction(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
-{
-  if (req->newptr && !kauth_cred_issuser(kauth_cred_get())) return EPERM;
-  if (req->newptr && req->newlen != sizeof(int)) return EINVAL;
-  int value = int(__atomic_load_n(&gPropJunction, __ATOMIC_ACQUIRE));
-  const int status = sysctl_handle_int(oid, &value, 0, req);
-  if (status || !req->newptr) return status;
-  if (value != 0 && value != 1) return EINVAL;
-  __atomic_store_n(&gPropJunction, uint32_t(value), __ATOMIC_RELEASE);
-  if (gKick) gKick();
-  return 0;
 }
 
 uint32_t effectiveHispeedKhz(unsigned d, bool highPowerFullOpp)
@@ -1219,14 +1183,6 @@ int sysctlPerfState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
               bus.mc0.width, bus.mc0.unit, bus.mc0.peak, bus.sh0.width, bus.sh0.unit, bus.sh0.peak);
   at = catf(buf, size, at, " | cool_recovery=%u junction_trip_dC=%d", __atomic_load_n(&gCoolRecovery, __ATOMIC_RELAXED),
             __atomic_load_n(&gJunctionTripDeci, __ATOMIC_RELAXED));
-  // appended after the junction trip (its parsers keep working): the controller and, per cluster, the loop's state
-  at = catf(buf, size, at, " prop_junction=%u", __atomic_load_n(&gPropJunction, __ATOMIC_ACQUIRE));
-  for (unsigned d = 0; d < kDomains && d < domains && ready; ++d)
-    at = catf(buf, size, at, " c%u_jn_prop=%u c%u_jn_stage=%s c%u_jn_permille=%u c%u_jn_clamp=%u c%u_jn_ctl_dC=%d", d,
-              __atomic_load_n(&gPd[d].jnProp, __ATOMIC_RELAXED), d,
-              junction::stageName(junction::Stage(__atomic_load_n(&gPd[d].jnStage, __ATOMIC_RELAXED) & 3u)), d,
-              __atomic_load_n(&gPd[d].jnPermille, __ATOMIC_RELAXED), d, __atomic_load_n(&gPd[d].jnClamp, __ATOMIC_RELAXED), d,
-              __atomic_load_n(&gPd[d].jnControlDeci, __ATOMIC_RELAXED));
   if (gThermalLogLock) {
     IOLockLock(gThermalLogLock);
     if (gBoardLine[0]) at = catf(buf, size, at, " | %s", gBoardLine);
@@ -2506,7 +2462,6 @@ void PianoThermal::cpuResumeScheduler(bool unresolved, bool boost)
     gc.hispeedKhz = gArgs.hispeed[d] * 1000;
     gc.stepMs = gArgs.fastMs;
     governor_[d].init(dom.canSet ? mode : CpuMode::report, gc, khz, dom.count, dom.sustained, unsigned(idx));
-    governor_[d].setJunctionClampKhz(kJunctionClampKhz[d]);
     levelSinceNs_[d] = nowNs();
     readback_[d].rebase(unsigned(idx), levelSinceNs_[d]);
     gPd[d].count = dom.count < scmi::kMaxLevels ? dom.count : scmi::kMaxLevels;
@@ -2550,13 +2505,6 @@ void PianoThermal::cpuStart()
   if (cpuOk_ && mode >= CpuMode::fixed) {
     fill(gCpuHotOid, "piano_cpufreq_hot", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2, sysctlCpuKnob, knobs::hot, "I",
          "CPU junction passive trip in C (85..105, root writes); per-zone passive and critical trips still apply");
-    fill(gPropJunctionOid, "piano_cpufreq_prop_junction", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2, sysctlPropJunction,
-         0, "I", "CPU junction controller: 1 the 4-stage proportional closed loop (95/98/101/104.5 C at hot 95), 0 the step-wise "
-         "ladder; root writes 0/1");
-    note("cpufreq: junction controller (machdep.piano_cpufreq_prop_junction, piano-cpufreq-prop-junction) now %u: 1 = full speed "
-         "under 95 C, 1000 -> 880 -> 710 -> 450 per mille through 95 / 98 / 101 / 104.5 C (releases 92 / 95 / 98 / 101.5 C), the "
-         "hard-clamp OPP above, Critical shared by both clusters, shifted with piano_cpufreq_hot; 0 = the step-wise ladder",
-         gArgs.propJunction);
   }
   if (cpuOk_ && mode == CpuMode::govern) {
     __atomic_store_n(&gPerf, gArgs.perf, __ATOMIC_RELEASE);
@@ -2874,17 +2822,6 @@ void PianoThermal::cpuUpdateSocLimit()
   }
 }
 
-// machdep.piano_cpufreq_state's junction fields (whole words; the sysctl's reads may be one update old)
-[[clang::noinline]] static void publishJunction(unsigned d, const Governor &g)
-{
-  const junction::Loop &loop = g.junction();
-  __atomic_store_n(&gPd[d].jnProp, g.proportionalJunction() ? 1u : 0u, __ATOMIC_RELAXED);
-  __atomic_store_n(&gPd[d].jnStage, unsigned(loop.stage()), __ATOMIC_RELAXED);
-  __atomic_store_n(&gPd[d].jnPermille, g.proportionalJunction() ? g.junctionPermille() : 0u, __ATOMIC_RELAXED);
-  __atomic_store_n(&gPd[d].jnClamp, loop.clamped() ? 1u : 0u, __ATOMIC_RELAXED);
-  __atomic_store_n(&gPd[d].jnControlDeci, loop.initialized() ? loop.controlDeci() : -9999, __ATOMIC_RELAXED);
-}
-
 [[clang::noinline]] void PianoThermal::cpuJunctionInputs(const Monitor &m, CpuDomainPolicy &config, bool critical)
 {
   const bool highPowerEnvelope = config.fullNow && !config.beyond && config.highNow && config.envOn;
@@ -2902,7 +2839,6 @@ void PianoThermal::cpuUpdateSocLimit()
     config.thermal[d] = clusterThermal(m, d, trips, critical, &zoneReadings_[d]);
     governor_[d].bindZones(&zoneReadings_[d]);
     governor_[d].setBridgeReleaseBand(bridgeReleaseBand);
-    governor_[d].setJunctionStages(clusterJunctionStages(d, trips));
   }
 }
 
@@ -3175,7 +3111,6 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
 [[clang::noinline]] void PianoThermal::cpuThermalLimits(CpuDomainPolicy &config, const CpuControlInputs &inputs)
 {
   const uint64_t nowMs = config.now / 1000000ull;
-  const bool proportional = __atomic_load_n(&gPropJunction, __ATOMIC_ACQUIRE) != 0;
   bool due[kDomains] = {};
   for (unsigned d = 0; d < kDomains; ++d) {
     if (!domainOk_[d]) continue;
@@ -3185,7 +3120,6 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
         : BoostStep::none;
     config.limitBefore[d] = g.limit();
     g.setRiseMs(config.fullNow ? gArgs.fullRiseMs : gArgs.riseMs);
-    g.setProportionalJunction(proportional);
     // A lower trip can require a step even between TSENS sweeps.
     const bool overNewTrip = config.junctionTightened && config.thermal[d].hotExcessDeci >= 0;
     due[d] = (inputs.sensorsDue || inputs.critical || overNewTrip) &&
@@ -3207,7 +3141,6 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   // until its end — its seconds, or the back-off's heat end, whichever is first — then once the mode's own
   const BoostStep step = config.bootStep[d];
   const unsigned limitBefore = config.limitBefore[d];
-  publishJunction(d, g);
   if (step != BoostStep::none) {
     if (step == BoostStep::boost) {
       const unsigned level = g.boostLevel(capKhz(gArgs.boostCap), boostCapLevel_[d]);
@@ -3234,8 +3167,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     const unsigned level = g.boostRestoreLevel(unsigned(boot_[d]));
     return {level, level, true, false};
   }
-  // a cut: the slowest level from the ladder, or from the loop on a lost reading or the critical point (not its clamp OPP)
-  if (g.limit() < limitBefore && g.limit() == 0 && (!g.proportionalJunction() || !thermal[d].valid || thermal[d].cut))
+  if (g.limit() < limitBefore && g.limit() == 0)
     ++cuts_[d];
   if (g.limit() < g.count() - 1u) ++limitedPolls_[d];
   if (maxCoreBusy >= 0) {
@@ -3819,8 +3751,7 @@ void PianoThermal::cpuPerfReport()
     clusterFast |= boot_[k] >= 0 && domain_[k].levels[set_[k]].khz > gArgs.fastMhz * 1000u;
   }
   // with piano-thermal-irq at rest: the same without the warm rule and the fast-clock rule (the upper interrupt stands in for them)
-  const ClusterTrips pollTrips = junctionPollTrips(liveJunctionTrips(false, __atomic_load_n(&gCpuHotC, __ATOMIC_ACQUIRE)),
-                                                __atomic_load_n(&gPropJunction, __ATOMIC_ACQUIRE) != 0);
+  const ClusterTrips pollTrips = liveJunctionTrips(false, __atomic_load_n(&gCpuHotC, __ATOMIC_ACQUIRE));
   polledTier = pollTier(monitor_, pollTrips, limited, clusterFast, int32_t(gArgs.warmPollC) * 10,
                         int32_t(gArgs.fastTempC) * 10);
   return irq::hookTier(polledTier, pollTier(monitor_, pollTrips, limited, false, 0x7fffffff), now / 1000000ull);

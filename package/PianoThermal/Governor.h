@@ -14,9 +14,7 @@
 //   ceiling min(sustained (Linux: boost off), piano-cpufreq-cap0/1 when given, the power cap: Ubuntu's Power Saver caps on battery
 //           or when the power source is unknown (piano-cpufreq-bat0/1), its Balanced caps on external power (-ac0/1: 3532.8 /
 //           4089.6 MHz), the thermal limit); floor piano-cpufreq-min0/1. A ceiling that drops applies at once.
-// thermal limit (both modes; thermal() is called on every sensor poll): with setProportionalJunction(true) (PianoThermal.cpp:
-//   machdep.piano_cpufreq_prop_junction, default 0) the 4-stage proportional closed loop of ProportionalJunction.h; else a
-//   step_wise ladder (thermalLadder) per poll, decided per cpu-* zone on that zone's own trend (Linux: one instance per zone) with
+// thermal limit (both modes): the step_wise ladder runs per poll and per cpu-* zone on the zone's own trend, with
 //   the deepest zone target applied (the cooling device's max over its instances); the rules below are per zone: tripped is set at
 //   hotExcessDeci >= 0 (piano-cpufreq-hot, 95 C in every power state: the stock die trip, Envelope.h kMaxJunctionC;
 //   never above a zone's stock passive trip, 105/118 C; 0 = stock trips)
@@ -29,7 +27,6 @@
 #ifndef PIANO_THERMAL_GOVERNOR_H
 #define PIANO_THERMAL_GOVERNOR_H
 #include <stdint.h>
-#include "ProportionalJunction.h"
 
 namespace pianothermal {
 
@@ -490,50 +487,19 @@ class Governor {
     resetThermal();
   }
 
-  // The thermal limit, from one poll of the sensors at nowMs. Returns true when the limit changed. peer: the other Oryon domain's
-  // proportional loop (package coupling; null: none).
-  bool thermal(const ThermalInput &in, uint64_t nowMs, const junction::Loop *peer = nullptr)
-  {
-    if (proportional_) return thermalProportional(in, nowMs, peer);
-    return thermalLadder(in);
-  }
+  // Apply one poll's thermal limit. Returns true when the limit changed.
+  bool thermal(const ThermalInput &in, uint64_t) { return thermalLadder(in); }
 
   // The cluster's per-zone readings for the step_wise ladder (Cluster.h clusterThermal fills them beside each poll's input; null or
   // count 0: the ladder decides on the input's single hottest series as one zone). Each thermal() call reads them as they are then.
   void bindZones(const ZoneReadings *zones) { zones_ = zones; }
 
-  // The two domains share one TSENS sweep. Update both local loops before either consumes a peer cap.
-  // A skipped domain accrues no cooling time. Faults and the uncoupled ladder keep their single-domain path.
+  // Apply each due domain's limit before either domain can request a level.
   [[gnu::noinline]] static void thermalPair(Governor (&g)[2], const ThermalInput (&in)[2], const bool (&due)[2], uint64_t nowMs)
   {
-    bool couple[2] = {};
-    for (unsigned d = 0; d < 2; ++d) {
-      if (!due[d]) continue;
-      if (g[d].proportional_ && in[d].valid && !in[d].cut) {
-        g[d].junction_.update(in[d].hottestDeci, g[d].stages_, nowMs);
-        couple[d] = true;
-      } else {
-        g[d].thermal(in[d], nowMs);
-      }
-    }
     for (unsigned d = 0; d < 2; ++d)
-      if (couple[d]) g[d].applyJunction(nowMs, &g[1 - d].junction_);
+      if (due[d]) g[d].thermal(in[d], nowMs);
   }
-
-  // machdep.piano_cpufreq_prop_junction: the proportional loop (true) or the step-wise ladder (false). A switch starts the chosen
-  // controller fresh from the current limit: the loop re-seeds on its next reading, the ladder steps from where the loop left it.
-  void setProportionalJunction(bool on)
-  {
-    if (on != proportional_) switchJunction(on);
-  }
-  bool proportionalJunction() const { return proportional_; }
-  // the loop's thresholds (junction::stagesFor: piano-cpufreq-hot and the cluster's lowest stock passive trip)
-  void setJunctionStages(const junction::Stages &stages) { stages_ = stages; }
-  // the loop's hard-clamp OPP: the fastest level at or under khz (0: the slowest)
-  void setJunctionClampKhz(uint32_t khz) { clampKhz_ = khz; }
-  const junction::Stages &junctionStages() const { return stages_; }
-  const junction::Loop &junction() const { return junction_; }
-  uint32_t junctionPermille() const { return junctionPermille_; }   // after package coupling
 
   // One load decision (governor), or the fixed level (fixed); report mode never moves. The level the domain should be at (the caller
   // sends LEVEL_SET only when it differs from what it set last).
@@ -639,7 +605,7 @@ class Governor {
   {
     if (khz && (!perfKhz_ || khz < perfKhz_)) perfKhz_ = khz;
   }
-  // Retained for callers and the proportional path; the step_wise ladder does not use riseMs, bridge band or cooling dwell.
+  // Compatibility hooks for callers that still supply the timing configuration.
   void setRiseMs(uint32_t ms) { config_.riseMs = ms ? ms : 1; }
   void setBridgeReleaseBand(bool) {}
   void resetCooling() {}
@@ -722,37 +688,11 @@ class Governor {
   const ZoneReadings *zones_ = nullptr;   // bindZones: the cluster's per-zone readings (null: the input's single series)
   int32_t zoneLast_[ZoneReadings::kMax] = {};
   int8_t zoneTarget_[ZoneReadings::kMax] = {};   // throttle state (levels under the top) or kNoTarget
-  bool proportional_ = false;
-  junction::Loop junction_;
-  junction::Coupling coupling_;
-  junction::Stages stages_ = junction::stagesFor(junction::kAnchorDeci, 0);
-  uint32_t clampKhz_ = 0;
-  uint32_t junctionPermille_ = junction::kFullPermille;
-
-  // Out of line, as thermalProportional: init() is inlined into callers whose frames are at the 384-byte limit.
-  [[gnu::noinline]] void resetJunction()
-  {
-    junction_.reset();
-    coupling_.reset();
-    junctionPermille_ = junction::kFullPermille;
-  }
-
   [[gnu::noinline]] void resetThermal()
   {
     ladderTripped_ = false;
     ladderDown_ = ladderUp_ = ladderClears_ = 0;
     seedZones(0);
-    resetJunction();
-  }
-
-  [[gnu::noinline]] void switchJunction(bool on)
-  {
-    proportional_ = on;
-    resetJunction();
-    if (!on) {
-      ladderTripped_ = limit_ < count_ - 1u;
-      seedZones(0);
-    }
   }
 
   // The per-zone state for `zones` zones from the cluster's present limit: every zone holds the present throttle while the ladder
@@ -842,27 +782,6 @@ class Governor {
     return limit_ != before;
   }
 
-  // The proportional loop's limit: the slowest level without a reading or at a cut (as the ladder), else the coupled ceiling.
-  // Out of line: the callers' frames stay as they were (the 384-byte limit).
-  [[gnu::noinline]] bool thermalProportional(const ThermalInput &in, uint64_t nowMs, const junction::Loop *peer)
-  {
-    const uint8_t before = limit_;
-    if (!in.valid || in.cut) {
-      limit_ = 0;
-      junction_.force(nowMs);
-      junctionPermille_ = 0;
-      return limit_ != before;
-    }
-    junction_.update(in.hottestDeci, stages_, nowMs);
-    applyJunction(nowMs, peer);
-    return limit_ != before;
-  }
-
-  void applyJunction(uint64_t nowMs, const junction::Loop *peer)
-  {
-    junctionPermille_ = coupling_.apply(junction_, peer, nowMs);
-    limit_ = uint8_t(junction::ceilingLevel(khz_, count_, junctionPermille_, junction_.useClampOpp(), clampKhz_));
-  }
 };
 
 // The boot boost (piano-cpufreq-boost=S) of one domain at a poll at uptime nowMs: boost (send boostLevel) until endMs, then end

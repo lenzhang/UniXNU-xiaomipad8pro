@@ -1245,7 +1245,7 @@ at 0 / -1 / intermediate targets) decides whether a lower target returns in 82.
 
 ### CPU junction ladder = step_wise (2026-12-15)
 
-`Governor::thermal`'s ladder path (both CPU clusters; the default when `machdep.piano_cpufreq_prop_junction=0`, with the proportional loop unchanged) now mirrors Linux/Android `step_wise` per sensor poll instead of trend-blind 50 ms step-downs and `riseMs`/bridge-band cool dwells. Per-domain telemetry appends `lad_dn`, `lad_up`, `lad_clr`, and `lad_trip` right after `hot_dC` in `machdep.piano_cpufreq_state`. Host coverage: [stepwise_host.cpp](../../package/PianoThermal/tests/stepwise_host.cpp).
+`Governor::thermal` uses the step-wise ladder for both CPU clusters and mirrors Linux/Android `step_wise` per sensor poll instead of trend-blind 50 ms step-downs and `riseMs`/bridge-band cool dwells. Per-domain telemetry appends `lad_dn`, `lad_up`, `lad_clr`, and `lad_trip` right after `hot_dC` in `machdep.piano_cpufreq_state`. Host coverage: [stepwise_host.cpp](../../package/PianoThermal/tests/stepwise_host.cpp).
 
 | # | Linux / Android (`drivers/thermal`, behaviour only) | PianoThermal (`package/PianoThermal`) | Before | Decision |
 |---|---|---|---|---|

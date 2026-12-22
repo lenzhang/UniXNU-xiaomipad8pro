@@ -8,9 +8,7 @@
 // passive trip in the mainline board table (105 C or 118 C), with the release point
 // piano-cpufreq-release (default 5 C under the ceiling; with the stock trips each zone's hysteresis, 5 or 8 C), and against the
 // critical threshold (125 C - piano-thermal-margin, or piano-cpufreq-cut). hotDeci 0 is the stock trips (the old behaviour).
-// With the optional proportional junction loop (ProportionalJunction.h) the Governor reads only hottestDeci, valid and cut from
-// this input and its thresholds from clusterJunctionStages(); the step-wise ladder decides per zone on each zone's own reading,
-// trip and release point (Governor.h thermalLadder: Linux step_wise per zone, the deepest zone target applies).
+// The step-wise ladder decides per zone on each zone's own reading, trip and release point. The deepest target applies.
 // Ubuntu's history: one prime-core load heats a zone at ~200 C/s, so Linux polls these zones every 10 ms while passive;
 // PianoThermal's poll tiers are pollTier() below.
 #ifndef PIANO_THERMAL_CLUSTER_H
@@ -104,33 +102,6 @@ inline ThermalInput clusterThermal(const Monitor &m, unsigned cluster, const Clu
     if (d >= cut) in.cut = true;
   }
   return in;
-}
-
-// The lowest stock passive trip of a cluster's cpu-* zones (0: none): the proportional junction loop's clamp never sits above it
-// (105 C on both clusters).
-inline int32_t clusterPassiveDeci(unsigned cluster)
-{
-  int32_t lowest = 0;
-  if (cluster > 1) return lowest;
-  const Controller &k = kMap[cluster];
-  for (unsigned s = k.cpuFirst; s <= k.cpuLast && s < k.count; ++s)
-    if (k.sensors[s].passiveDeci && (!lowest || k.sensors[s].passiveDeci < lowest)) lowest = k.sensors[s].passiveDeci;
-  return lowest;
-}
-// The proportional loop's thresholds for a cluster under the trips T (ProportionalJunction.h stagesFor).
-inline junction::Stages clusterJunctionStages(unsigned cluster, const ClusterTrips &t)
-{
-  return junction::stagesFor(t.hotDeci, clusterPassiveDeci(cluster));
-}
-
-// The trips the poll tiers see. Under the proportional loop the CPU ceiling for nearTrip is never above the loop's Fair entry + 5 C,
-// so the 5 ms poll starts at least 5 C before the loop acts (at piano-cpufreq-hot 95 C and under: unchanged, 85 C).
-inline ClusterTrips junctionPollTrips(ClusterTrips t, bool proportional)
-{
-  if (!proportional) return t;
-  const int32_t ceiling = clusterJunctionStages(1, t).fairEnter + 50;
-  if (!t.hotDeci || t.hotDeci > ceiling) t.hotDeci = ceiling;
-  return t;
 }
 
 // The hottest usable sensor of the CPU zones of BOTH clusters (the same sensor sets clusterThermal walks: cpu-0-*/cpu-1-*),

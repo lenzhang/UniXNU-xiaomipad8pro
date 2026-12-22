@@ -8,9 +8,6 @@ Schedutil.h and SchedulerCallbacks.inc adapt drivers/soc/thermal/Governor.h
 and SchedulerCallbacks.inc from onepluspad-2pro-macos e96b233 (changes
 01c9e00, 6911d48, a9fc5a5, 44818cd). The FastChannel read follows Scmi.h.
 
-ProportionalJunction.h adapts DomainEnvelope::update, lerpDownPermille,
-rawStagePermille and packageCoupledPermille of drivers/soc/thermal/
-ThermalEnvelope.h from onepluspad-2pro-macos e96b233, with its own stage table,
-time-based dynamics and Governor.h integration; tests/junction_host.cpp is new.
+The stepped thermal plant replay is in tests/junction_host.cpp.
 Copyright (c) 2026, Leo Zhang. All rights reserved.
 BSD-2-Clause-Patent, reproduced in LICENSES/BSD-2-Clause-Patent.txt.
