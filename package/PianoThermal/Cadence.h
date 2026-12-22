@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// PianoThermal: when the thermal thread reads the sensors. Portable; host-tested by tests/thermal_events_host.cpp.
+// PianoThermal: when the thermal thread reads the sensors. Portable; host-tested by tests/cadence_host.cpp and tests/thermal_events.cpp.
 // docs/drivers/thermal.md section 13.
 //
 // The TSENS threshold interrupts say when a limit is crossed (TsensIrq.h). The thread reads the sensors on a timer only while a

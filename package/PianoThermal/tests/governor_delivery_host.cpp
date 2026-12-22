@@ -71,8 +71,8 @@ constexpr uint32_t kOpp[2][16] = {
   int firstTopMs = -1, firstIdleMs = -1;
   const bool responsive = responsiveCpuLoad(Profile::performance, false);
   const uint32_t activeMs = pianodark::cpuTickMs(5, true, !responsive);
-  uint32_t period = cadence.period(0, activeMs, 0, 0, 0, 0, responsive);
-  CHECK(period == 20);
+  uint32_t period = cadence.period(0, activeMs, 0, 0, 0, 0);
+  CHECK(period == 100);   // the polled mode at rest
   for (uint64_t now = period; now <= 450; now += period) {
     int32_t busiest = -1;
     int32_t busy[6];
@@ -96,9 +96,9 @@ constexpr uint32_t kOpp[2][16] = {
       if (now > 200 && !level && firstIdleMs < 0) firstIdleMs = int(now);
       if (busiest == 0) CHECK(demand == 0);
     }
-    period = cadence.period(now * ms, activeMs, 0, 0, 0, 0, responsive);
+    period = cadence.period(now * ms, activeMs, 0, 0, 0, 0);
   }
-  CHECK(firstTopMs == 30);
+  CHECK(firstTopMs == 100);
   CHECK(firstIdleMs >= 300 && firstIdleMs <= 350);
   CHECK(g.khz(g.level()) == (cluster ? 1017600u : 384000u));
 }
@@ -138,6 +138,8 @@ constexpr uint32_t kOpp[2][16] = {
   CHECK(lease.set(1, 3602103) && lease.set(0, 3602104) && !lease.active(3602104));
 }
 
+// Without the scheduler's callbacks (schedutil=0): the governor's own tick, 5 ms while a core works, 100 ms at rest, in every
+// profile; the dark display's longer tick keeps High Power and PerfMax at theirs.
 [[gnu::noinline]] static void testDarkCadence()
 {
   constexpr uint64_t ms = 1000000;
@@ -147,16 +149,10 @@ constexpr uint32_t kOpp[2][16] = {
     CHECK(responsive);
     ActivityCadence cadence;
     const uint32_t tick = pianodark::cpuTickMs(5, true, !responsive);
-    CHECK(cadence.period(0, tick, 0, 0, 0, 0, responsive) == 20);
+    CHECK(tick == 5 && cadence.period(0, tick, 0, 0, 0, 0) == 100);
     cadence.observe(20 * ms, 0, 1000);
-    CHECK(cadence.period(20 * ms, tick, 0, 0, 0, 0, responsive) == 5);
-    CHECK(cadence.period(220 * ms, tick, 0, 0, 0, 0, responsive) == 20);
-    for (uint32_t loadMs : {4u, 5u, 20u}) {
-      CHECK(governorSensorPeriodMs(Poll::base, loadMs, 250, 5, 100) == 100);
-      CHECK(governorSensorPeriodMs(Poll::clock, loadMs, 250, 5, 100) == 100);
-      CHECK(governorSensorPeriodMs(Poll::warm, loadMs, 250, 5, 100) == 100);
-      CHECK(governorSensorPeriodMs(Poll::fast, loadMs, 250, 5, 100) == 5);
-    }
+    CHECK(cadence.period(20 * ms, tick, 0, 0, 0, 0) == 5);
+    CHECK(cadence.period(220 * ms, tick, 0, 0, 0, 0) == 100);
   }
   const bool responsive = responsiveCpuLoad(Profile::balanced, false);
   CHECK(!responsive && pianodark::cpuTickMs(5, true, !responsive) == 250);

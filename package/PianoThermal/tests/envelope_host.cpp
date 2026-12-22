@@ -402,7 +402,7 @@ static CycleResult runCoolRecoveryCycle(const ClusterTrips &trips)
 {
   constexpr auto power = PowerSource::external;
   constexpr auto normal = BatteryHeat::normal;
-  constexpr uint64_t tick = ActivityCadence::kHighPowerIdleMs;
+  constexpr uint64_t tick = 20;
   const Skin cool{true, 40499, kSkinMask};
   ClusterTrips trips = junctionEnvelope({1000, 870}, true, cool, normal);
   auto governor = std::make_unique<Governor>();
@@ -417,7 +417,6 @@ static CycleResult runCoolRecoveryCycle(const ClusterTrips &trips)
     governor->thermal({true, junction - sensorHot(zone, trips), junction - sensorRelease(zone, trips), false, junction}, 5 + poll * tick);
     return governor->tick({1000, power, kTop[cluster]});
   };
-  CHECK(tick == 20);
   CHECK(sample(1000, 0) == 14 && sample(1001, 1) == 13 && sample(1001, 2) == 13);   // first, rising, stable hold
   CHECK(sample(1000, 3) == 13 && governor->ladderTripped());                         // falling at trip -> hold (no lift)
   CHECK(sample(880, 4) == 15 && !governor->ladderTripped());                         // falling under 97 C release -> clear
@@ -698,9 +697,6 @@ inline ThermalInput hotEvery(uint64_t ms)   // the junction at its 95 C trip for
   CHECK(perfFloorKhz(1, 1958, 1555, PowerState::acWeak, true, true, false) == 1958000);     // ac-weak + High Power, lit: back
   CHECK(pianodark::cpuTickMs(20, true, true) == pianodark::kCpuTickMs && pianodark::cpuTickMs(20, false, true) == 20);
   CHECK(pianodark::cpuTickMs(100, true, true) == 250 && pianodark::cpuTickMs(1000, true, true) == 1000);
-  // the poll tiers keep theirs under a 250 ms base (Cluster.h pollPeriodMs takes the shorter): fast 10, clock 100, warm 250
-  CHECK(pollPeriodMs(Poll::fast, 250, 250, 10, 100) == 10 && pollPeriodMs(Poll::clock, 250, 250, 10, 100) == 100);
-  CHECK(pollPeriodMs(Poll::warm, 250, 250, 10, 100) == 250 && pollPeriodMs(Poll::base, 250, 250, 10, 100) == 250);
   CHECK(pianodark::cpuFwCheckMs(1000, true) == pianodark::kCpuFwCheckMs && pianodark::cpuFwCheckMs(1000, false) == 1000);
 }
 

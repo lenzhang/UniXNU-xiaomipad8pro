@@ -6,6 +6,7 @@
 #include "../BoardTemps.h"
 #include "../Cluster.h"
 #include "../Policy.h"
+#include "../Trips.h"
 #include "../../PianoPolicy/Policy.h"
 
 #include <memory>
@@ -203,6 +204,19 @@ struct Bench {
   }
 };
 
+[[gnu::noinline]] static bool polledTrip(const Monitor &m)
+{
+  trips::Limits in;
+  in.warmDeci = 850;
+  in.warmHystDeci = in.criticalHystDeci = 50;
+  in.junction = {kHotDeci, kReleaseDeci};
+  const auto table = std::make_unique<trips::Table>();
+  trips::build(*table, in);
+  trips::State state;
+  state.update(*table, m);
+  return state.polled();
+}
+
 [[gnu::noinline]] static void rampAndCooldown()
 {
   auto bStorage = std::make_unique<Bench>();
@@ -217,8 +231,7 @@ struct Bench {
     const unsigned limit = kTopLevel - std::min(kTopLevel, 1 + unsigned(t - kHotDeci));
     CHECK(r.limits == Pair{limit, limit} && r.caps == Pair{kLevels[0][limit], kLevels[1][limit]});
     CHECK(r.protection.after == (t == 1050 ? State::passive : State::warm) && !b.halts);
-    CHECK(pollPeriodMs(pollTier(b.monitor, {kHotDeci, kReleaseDeci}, limit < kTopLevel, false, 700),
-                       1000, 250, kTickMs) == kTickMs);
+    CHECK(polledTrip(b.monitor));                              // the ladder steps on every sweep: 5 ms while its trip is reached
   }
   for (unsigned i = 0; i < 120; ++i) {
     const auto r = b.step(1050);

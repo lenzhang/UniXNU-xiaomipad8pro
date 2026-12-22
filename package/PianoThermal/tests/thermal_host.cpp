@@ -445,9 +445,6 @@ struct Cpucp {
   CHECK(cadence.period(1101 * ms, 20, 0, 0, 0, 0) == 20);
   cadence.reset();
   CHECK(cadence.period(1101 * ms, 20, 0, 0, 0, 0) == 100);
-  CHECK(pollDelayMs(40 * ms + 900000, 20 * ms, 100) == 80);
-  CHECK(pollDelayMs(120 * ms, 20 * ms, 100) == 1);
-  CHECK(pollDelayMs(10 * ms, 20 * ms, 100) == 1);
 
   constexpr uint32_t khz[] = {384000, 960000, 1958000};
   auto gStorage = std::make_unique<Governor>();
@@ -461,89 +458,6 @@ struct Cpucp {
   g.resetLoadHistory();
   CHECK(g.tick({0, PowerSource::external, 0, 20 * ms, 100 * ms}) == 2);
   CHECK(g.tick({0, PowerSource::external, 0, 20 * ms, 0}) == 0);
-}
-
-// The worker's wakes at a settled idle desktop (2026-12-20, pad2 installed 83 in High Power: ~60 load samples/s, 47 of them the
-// 20 ms rest check, plus ~12 sweeps/s on their own phase). A virtual clock runs the loop's wait and due rules (PianoThermal.cpp
-// thermalLoop: sensorsDue on the sweep period, loadTick on the load period or restLoadWithSweep, the wait = the earlier of
-// restLoadWaitMs and the sweep's delay) for 20 s from every initial phase offset.
-namespace idlewake {
-struct Result {
-  uint32_t wakes = 0, loads = 0, sweeps = 0;
-  uint64_t minLoadNs = ~0ull, maxLoadNs = 0;
-};
-[[gnu::noinline]] Result run(uint32_t loadPeriodMs, uint32_t sweepPeriodMs, uint32_t offsetMs, bool rest)
-{
-  constexpr uint64_t ms = 1000000ull;
-  Result r;
-  uint64_t now = 1000 * ms, lastLoad = now, lastSensors = now - uint64_t(offsetMs) * ms;
-  const uint64_t end = now + 20000 * ms;
-  while (now < end) {
-    const uint32_t sensorWait = pollDelayMs(now, lastSensors, sweepPeriodMs);
-    const uint32_t plain = pollDelayMs(now, lastLoad, loadPeriodMs);
-    const uint32_t loadWait = rest ? restLoadWaitMs(plain, sensorWait, loadPeriodMs) : plain;
-    now += uint64_t(loadWait < sensorWait ? loadWait : sensorWait) * ms;
-    ++r.wakes;
-    const bool sensorsDue = now - lastSensors >= uint64_t(sweepPeriodMs) * ms;
-    if (sensorsDue) {
-      lastSensors = now;
-      ++r.sweeps;
-    }
-    const uint64_t window = now - lastLoad;
-    if (window >= uint64_t(loadPeriodMs) * ms || (rest && restLoadWithSweep(sensorsDue, window, loadPeriodMs, sweepPeriodMs))) {
-      if (r.loads > 2) {   // after the first alignment
-        if (window < r.minLoadNs) r.minLoadNs = window;
-        if (window > r.maxLoadNs) r.maxLoadNs = window;
-      }
-      lastLoad = now;
-      ++r.loads;
-    }
-  }
-  return r;
-}
-}  // namespace idlewake
-
-[[gnu::noinline]] static void testIdleWakes()
-{
-  constexpr uint64_t ms = 1000000ull;
-  // the holding condition: High Power's 20 ms rest check, also with event-driven requests (the K1 RAM proof: dropping it there
-  // delayed a load step's first rung by ~35 ms); Balanced/Low Power rest at the ordinary period
-  CHECK(ActivityCadence::restProbe(true, false) && ActivityCadence::restProbe(true, true) && !ActivityCadence::restProbe(false, false) &&
-        !ActivityCadence::restProbe(false, true));
-  ActivityCadence cadence;
-  CHECK(cadence.period(5000 * ms, 5, 0, 0, 0, 0, ActivityCadence::restProbe(true, false)) == 20);    // before: polled, or PerfMax
-  CHECK(cadence.period(5000 * ms, 5, 0, 0, 0, 0, ActivityCadence::restProbe(true, true)) == 20);     // High Power, event-driven too
-  CHECK(cadence.period(5000 * ms, 5, 0, 0, 0, 0, ActivityCadence::restProbe(false, true)) == 100);   // Balanced: ordinary rest
-  CHECK(cadence.period(5000 * ms, 5, 4900 * ms, 200, 0, 0, ActivityCadence::restProbe(true, true)) == 5);   // input still 5 ms
-  CHECK(cadence.period(5000 * ms, 5, 0, 0, 4500 * ms, 600, ActivityCadence::restProbe(true, true)) == 5);   // a launch too
-  cadence.observe(4900 * ms, 400, 0);
-  CHECK(cadence.period(5000 * ms, 5, 0, 0, 0, 0, ActivityCadence::restProbe(true, true)) == 5);   // recent busy: 5 ms
-  CHECK(cadence.period(5100 * ms, 5, 0, 0, 0, 0, ActivityCadence::restProbe(true, true)) == 20);
-  cadence.observe(5100 * ms, -1, 0);
-  CHECK(cadence.period(5101 * ms, 5, 0, 0, 0, 0, ActivityCadence::restProbe(true, true)) == 5);   // an unknown sample: 5 ms
-  // the helpers: active periods and dense sweeps untouched
-  CHECK(restLoadWaitMs(3, 40, 5) == 3 && restLoadWaitMs(30, 70, 100) == 70 && restLoadWaitMs(30, 81, 100) == 30 &&
-        restLoadWaitMs(60, 40, 100) == 60);
-  CHECK(restLoadWithSweep(true, 50 * ms, 100, 100) && !restLoadWithSweep(true, 49 * ms, 100, 100) &&
-        !restLoadWithSweep(false, 90 * ms, 100, 100) && !restLoadWithSweep(true, 90 * ms, 20, 100) &&
-        !restLoadWithSweep(true, 90 * ms, 100, 5));
-  uint32_t worstRest100 = 0, worstBefore100 = 0, worstRest250 = 0, worstHot = 0;
-  for (uint32_t off = 0; off < 100; ++off) {
-    const idlewake::Result r = idlewake::run(100, 100, off, true), b = idlewake::run(100, 100, off, false);
-    worstRest100 = r.wakes > worstRest100 ? r.wakes : worstRest100;
-    worstBefore100 = b.wakes > worstBefore100 ? b.wakes : worstBefore100;
-    CHECK(r.loads >= 195 && r.sweeps >= 199 && r.minLoadNs >= 50 * ms && r.maxLoadNs <= 150 * ms);
-    const idlewake::Result q = idlewake::run(100, 250, off * 5 / 2, true);   // the covered 250 ms guard: never moved
-    worstRest250 = q.wakes > worstRest250 ? q.wakes : worstRest250;
-    CHECK(q.sweeps >= 79 && q.loads >= 133 && q.minLoadNs >= 50 * ms && q.maxLoadNs <= 150 * ms);
-    const idlewake::Result h = idlewake::run(100, 5, off % 5, true);   // hot: 5 ms sweeps, the load on its own 100 ms
-    worstHot = h.wakes > worstHot ? h.wakes : worstHot;
-    CHECK(h.sweeps >= 3990 && h.loads >= 195 && h.loads <= 201 && h.maxLoadNs <= 105 * ms);
-  }
-  // 20 s: <= 10.1 wakes/s with 100 ms sweeps (before: two phases, up to 20/s), <= 14.1/s with the 250 ms guard
-  CHECK(worstRest100 <= 202 && worstBefore100 >= 390 && worstRest250 <= 282 && worstHot <= 4002);
-  std::printf("idle wakes per 20 s: rest 100/100 %u (before %u), 100/250 %u, hot 100/5 %u\n", worstRest100, worstBefore100,
-              worstRest250, worstHot);
 }
 
 [[gnu::noinline]] static void testScmiSleep()
@@ -1842,13 +1756,11 @@ static QuantizedRun runQuantized5ms(QuantizedCounter user, unsigned boot, Quanti
   m.poll(model.io());
   ThermalInput in = clusterThermal(m, 0, trips, false);
   CHECK(in.valid && in.hotExcessDeci == 450 - 1050 && in.releaseExcessDeci == 450 - 1000 && !in.cut);
-  CHECK(!nearTrip(m, trips));
   // cpu-0-0-1 (118 C, hysteresis 8) at 112: under its trip, over its release point (110)
   model.status[0][2] = statusWord(1120, true);
   m.poll(model.io());
   in = clusterThermal(m, 0, trips, false);
   CHECK(in.hotExcessDeci == -60 && in.releaseExcessDeci == 20 && !in.cut);
-  CHECK(nearTrip(m, trips));
   // cpu-0-0-0 (105 C) at 105: at its trip; cpuss-0-0 (sensor 13) does not count for the cluster
   model.all(450);
   model.status[0][1] = statusWord(1050, true);
@@ -1875,15 +1787,7 @@ static QuantizedRun runQuantized5ms(QuantizedCounter user, unsigned boot, Quanti
   model.mapped[1] = false;
   m.poll(model.io());
   CHECK(!clusterThermal(m, 1, trips, false).valid);
-  // near: a GPU sensor 10 C under its 105 C trip
-  model.all(450);
   model.mapped[1] = true;
-  model.status[2][3] = statusWord(949, true);
-  m.poll(model.io());
-  CHECK(!nearTrip(m, trips));
-  model.status[2][3] = statusWord(950, true);
-  m.poll(model.io());
-  CHECK(nearTrip(m, trips));
 
   // The 90 C ceiling (PianoThermal.cpp's default piano-cpufreq-hot since 2026-11-12, P9): one cpu-* sensor at 90 C trips the
   // cluster; the release point 85 C; the cut still 115 C. The stock trips are only the ceiling's upper bound.
@@ -1894,16 +1798,12 @@ static QuantizedRun runQuantized5ms(QuantizedCounter user, unsigned boot, Quanti
   m.poll(model.io());
   in = clusterThermal(m, 0, ceiling, false);
   CHECK(in.hotExcessDeci == -1 && in.releaseExcessDeci == 899 - 850 && !in.cut);
-  CHECK(nearTrip(m, ceiling) && !nearTrip(m, trips));                 // 80 C and up is near the ceiling, not near 105 C
   model.status[0][5] = statusWord(900, true);
   m.poll(model.io());
   CHECK(clusterThermal(m, 0, ceiling, false).hotExcessDeci == 0);
   model.status[0][5] = statusWord(849, true);
   m.poll(model.io());
   CHECK(clusterThermal(m, 0, ceiling, false).releaseExcessDeci < 0);   // under the release point: the limit may rise again
-  model.status[0][5] = statusWord(799, true);
-  m.poll(model.io());
-  CHECK(!nearTrip(m, ceiling));
   // a ceiling above a zone's stock trip is capped at that trip: 110 C asked, the 105 C zones trip at 105 (release 100), the 118 C
   // zone cpu-0-0-1 at 110 (release 105)
   ClusterTrips high;
@@ -1950,8 +1850,8 @@ static QuantizedRun runQuantized5ms(QuantizedCounter user, unsigned boot, Quanti
   CHECK(old.limit() == 15);
 }
 
-// ------------------------------------------------------------------------------------------------------------- interrupts, polling
-[[gnu::noinline]] static void testInterruptsAndPolling()
+// ------------------------------------------------------------------------------------------------------------- interrupts
+[[gnu::noinline]] static void testInterruptEncoding()
 {
   CHECK(lowerIntBits(15) == 0x7fff && lowerIntBits(16) == 0xffff && lowerIntBits(7) == 0x7f && upperIntBits(9) == 0x1ff0000);
   const uint32_t ul = encodeUpperLower(700, 850);
@@ -1965,44 +1865,6 @@ static QuantizedRun runQuantized5ms(QuantizedCounter user, unsigned boot, Quanti
   CHECK(sm.mask == (0x7fu | 0x7f0000u) && sm.clear == (0x7fu | 0x7f0000u));
   sm = suspendMask(0x80000001u, 9, false);
   CHECK(sm.mask == (0x80000000u | 0x1ffu) && sm.clear == 0x1ff);
-  // poll tiers
-  const auto modelStorage = std::unique_ptr<TsensModel>(new TsensModel{});
-  auto &model = *modelStorage;
-  model.all(450);
-  auto mStorage = std::make_unique<Monitor>();
-  auto &m = *mStorage;
-  ClusterTrips trips;
-  m.poll(model.io());
-  CHECK(pollTier(m, trips, false, false, 700) == Poll::base);
-  CHECK(pollTier(m, trips, true, false, 700) == Poll::fast);    // a cluster thermally limited
-  // a cluster above the fast-poll clock: every 100 ms while every sensor is under the fast-poll temperature (P9: before 2026-11-12
-  // this was the 10 ms tier at any temperature), 10 ms from it up
-  CHECK(pollTier(m, trips, false, true, 700) == Poll::clock && pollTier(m, trips, false, true, 700, 700) == Poll::clock);
-  model.status[2][6] = statusWord(700, true);
-  m.poll(model.io());
-  CHECK(pollTier(m, trips, false, false, 700) == Poll::warm);
-  CHECK(pollTier(m, trips, false, true, 700) == Poll::fast && pollTier(m, trips, false, true, 700, 750) == Poll::clock);
-  model.status[1][1] = statusWord(950, true);                   // 10 C under cpu-1-0-0's 105 C trip
-  m.poll(model.io());
-  CHECK(pollTier(m, trips, false, false, 700) == Poll::fast);
-  // the 90 C ceiling: fast from 80 C on a cpu-* sensor
-  ClusterTrips ceiling;
-  ceiling.hotDeci = kCeilingDeci;
-  model.all(450);
-  model.status[0][3] = statusWord(800, true);
-  m.poll(model.io());
-  CHECK(pollTier(m, ceiling, false, false, 900) == Poll::fast && pollTier(m, trips, false, false, 900) == Poll::base);
-  // no reading at all with a fast cluster: fast (blind is not cool)
-  model.all(450);
-  for (unsigned c = 0; c < kControllers; ++c) model.mapped[c] = false;
-  m.poll(model.io());
-  CHECK(pollTier(m, trips, false, true, 700) == Poll::fast);
-  CHECK(pollPeriodMs(Poll::base, 1000, 250, 10) == 1000 && pollPeriodMs(Poll::warm, 1000, 250, 10) == 250);
-  CHECK(pollPeriodMs(Poll::warm, 100, 250, 10) == 100 && pollPeriodMs(Poll::fast, 100, 250, 10) == 10);
-  CHECK(pollPeriodMs(Poll::fast, 5, 250, 10) == 5);
-  CHECK(pollPeriodMs(Poll::clock, 100, 250, 10) == 100 && pollPeriodMs(Poll::clock, 1000, 250, 10) == 100);   // the governor's tick
-  CHECK(pollPeriodMs(Poll::clock, 1000, 250, 10, 50) == 50 && pollPeriodMs(Poll::clock, 20, 250, 10) == 20);
-  CHECK(!strcmp(pollName(Poll::clock), "clock") && !strcmp(pollName(Poll::fast), "fast") && kPollTiers == 4);
 }
 
 [[gnu::noinline]] static void testSensorFaults()
@@ -3494,7 +3356,6 @@ int main(int argc, char **argv)
   testScmiFastChannels();
   testScmiSleep();
   testActivityCadence();
-  testIdleWakes();
   testLoadWindow();
   testActiveTicks();
   testActiveTicksRamp();
@@ -3510,7 +3371,7 @@ int main(int argc, char **argv)
   testProfileAndSleep();
   testCluster();
   testSensorFaults();
-  testInterruptsAndPolling();
+  testInterruptEncoding();
   testPerf();
   testBoosts();
   testFullopp();

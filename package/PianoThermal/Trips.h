@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // PianoThermal: every sensor's trips, derived from the limits its consumers already have, and the threshold window they give.
-// Portable; host-tested by tests/uplow_host.cpp and tests/thermal_events_host.cpp. docs/drivers/thermal.md section 13.
+// Portable; host-tested by tests/uplow_host.cpp and tests/thermal_events.cpp. docs/drivers/thermal.md section 13.
 //
 // The model is Linux's thermal core (drivers/thermal/thermal_core.c thermal_zone_handle_trips, read as the specification only): a
 // trip is reached at its temperature and left under its release point (temperature - hysteresis); the window handed to the sensor is
