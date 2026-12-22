@@ -6781,8 +6781,8 @@ void netTellSent()
   IOLockLock(gNetCallLock);
   const bool attached = gNetAttached;
   const piano_wifi_net_client client = gNetClient;
-  IOLockUnlock(gNetCallLock);
   if (attached && client.sent) client.sent(client.ctx, 1);
+  IOLockUnlock(gNetCallLock);  // detach waits for the wake callback too
 }
 
 }  // namespace
