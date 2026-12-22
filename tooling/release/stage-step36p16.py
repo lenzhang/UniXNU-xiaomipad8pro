@@ -1519,10 +1519,7 @@ def main():
     (live / 'userland-update.tar').write_bytes(archive)
     verify_archive(live, tree, bundles)
     apply = live / 'apply-update.sh'
-    if retirement_pin:
-        apply.write_text(stage.startup_apply(old_record['staging'], stage.sha(archive)))
-    else:
-        apply.write_text(stage.APPLY.format(staging=old_record['staging'], tar_sha=stage.sha(archive)))
+    apply.write_text(stage.APPLY.format(staging=old_record['staging'], tar_sha=stage.sha(archive)))
     apply.chmod(0o755)
     if args.step == 16:
         shutil.copytree(prior / 'qualification', live / 'qualification', dirs_exist_ok=True)
