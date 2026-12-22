@@ -16,6 +16,13 @@ using IOByteCount=size_t;
 using addr64_t=uint64_t;
 inline void *IOMallocZero(size_t bytes) {return std::calloc(1,bytes);}
 inline void IOFree(void *ptr,size_t) {std::free(ptr);}
+inline thread_local unsigned io_data_fail_on_alloc=0;
+inline void *IOMallocData(size_t bytes)
+{
+    if(io_data_fail_on_alloc && !--io_data_fail_on_alloc)return nullptr;
+    return std::malloc(bytes);
+}
+inline void IOFreeData(void *ptr,size_t) {std::free(ptr);}
 constexpr IOReturn kIOReturnSuccess=0,kIOReturnBadArgument=1,kIOReturnBusy=2,
  kIOReturnNoResources=3,kIOReturnNoMemory=4,kIOReturnUnsupported=5,
  kIOReturnNotReady=6,kIOReturnIOError=7,kIOReturnTimeout=8,kIOReturnAborted=static_cast<IOReturn>(0xe00002ebu);

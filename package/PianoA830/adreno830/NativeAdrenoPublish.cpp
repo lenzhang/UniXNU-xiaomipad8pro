@@ -467,6 +467,8 @@ void PianoGLSurfaceClient::noteUnsupported(uint32_t selector)
 #include <kern/clock.h>
 #include <kern/task.h>
 #include <kern/sched_prim.h>
+#include <kern/thread_call.h>
+#include <libkern/copyio.h>
 #include "NativeAdrenoUserClient.h"
 #include "NativeAdrenoPublish.h"
 #ifdef ADRENO830_MACOS
@@ -649,6 +651,7 @@ struct Published {
     const NativeAdrenoClientWindow *windows=nullptr;
     IOLock *lock=nullptr;          /* the slot registry, the mailbox owner and the recovery event */
     IOLock *ring_lock=nullptr;     /* NativeAdrenoSubmitLockRing */
+    thread_call_t pin_free_call=nullptr;
     IOLock *memory_lock=nullptr;   /* NativeAdrenoSubmitLockMemory */
     IOService *service=nullptr;
     Slot slots[NativeAdrenoMaxClients]{};
@@ -1340,7 +1343,7 @@ IOReturn AGXDeviceUserClient::mount(bool kernel,unsigned limit,const char *&why)
         noteSlotRefusal(name_,large,listed,taken);
     }
     if(!status) {
-        box->core.enableAbiExtensions(g.abi_extensions);
+        box->core.enableAbiExtensions(g.abi_extensions,g.pin_free_call!=nullptr);
         if(g.timer)box->core.attachTimer(g.timer);
         if(g.info)box->core.attachDeviceInfo(g.info);
         box->core.attachStatus(&box->status);   /* counted per connection from here on (ARCHITECTURE 4.13.4) */
@@ -1876,6 +1879,16 @@ IOReturn AGXDeviceUserClient::submit(uint32_t method,const void *input,size_t in
     NativeAdrenoSubmitRefusal *refusal)
 {
     if(!lock_)return kIOReturnNotReady;
+    NativeAdrenoPinTable pin_table;
+    NativeAdrenoPinTable *pins=nullptr;
+    if(method==NativeAdrenoMethodSubmitPins) {
+        if(!g.pin_free_call)return kIOReturnUnsupported;
+        const IOReturn prepared=pin_table.prepare(input,input_size,[](uint64_t address,void *target,size_t bytes) {
+            return copyin(address,target,bytes)==0;
+        });
+        if(prepared)return prepared;
+        pins=&pin_table;
+    }
 #ifndef ADRENO830_MACOS
     (void)refusal;
 #endif
@@ -1951,7 +1964,7 @@ IOReturn AGXDeviceUserClient::submit(uint32_t method,const void *input,size_t in
                 return NativeAdrenoSubmitRetry;
             }
 #endif
-            IOReturn result=closed?NativeAdrenoReturnAborted:box_->core.dispatch(method,input,input_size,output,output_size,&g.clock);
+            IOReturn result=closed?NativeAdrenoReturnAborted:box_->core.dispatch(method,input,input_size,output,output_size,&g.clock,pins);
             if(result==NativeAdrenoSubmitRetry)*retry_fence=box_->core.retryFence();
 #ifdef ADRENO830_MACOS
             /* Call-owned, under the lock: another thread's Submit on this connection replaces the core's record. */
@@ -2290,7 +2303,8 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
         {&action,0,sizeof(NativeAdrenoAbiNote),0,0},
         {&action,0,sizeof(NativeAdrenoAbiSubmitManifest),0,sizeof(NativeAdrenoAbiSubmitReply)},
         {&action,0,sizeof(NativeAdrenoAbiSurfaceGenQuery),0,sizeof(NativeAdrenoAbiSurfaceGenReply)},
-        {&action,0,sizeof(NativeAdrenoAbiBoSetPurgeable),0,sizeof(NativeAdrenoAbiBoSetPurgeableReply)}};
+        {&action,0,sizeof(NativeAdrenoAbiBoSetPurgeable),0,sizeof(NativeAdrenoAbiBoSetPurgeableReply)},
+        {&action,0,sizeof(NativeAdrenoAbiSubmitPins),0,sizeof(NativeAdrenoAbiSubmitReply)}};
     native_adreno_metal_diag.ext_entries=native_adreno_metal_diag.ext_entries+1;
     if(selector<256)native_adreno_metal_diag.sel_bits[selector>>5]|=1u<<(selector&31);
     /* Tunnel. The sandbox resolves a filter policy for this class at open time and then admits only the selectors its profile lists,
@@ -3103,6 +3117,9 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
     if(!g.lock)g.lock=IOLockAlloc();
     if(!g.ring_lock)g.ring_lock=IOLockAlloc();
     if(!g.memory_lock)g.memory_lock=IOLockAlloc();
+    if(!g.pin_free_call)g.pin_free_call=thread_call_allocate_with_options(
+        [](thread_call_param_t,thread_call_param_t) {g.submit->freeRetiredHandles();},
+        nullptr,THREAD_CALL_PRIORITY_KERNEL_HIGH,THREAD_CALL_OPTIONS_ONCE);
     if(!g.lock || !g.ring_lock || !g.memory_lock)return kIOReturnNoMemory;
 #ifdef ADRENO830_MACOS
     if(!g.dispatch_lock)g.dispatch_lock=IOLockAlloc();
@@ -3128,6 +3145,7 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
         return kIOReturnNoMemory;
     }
     g.vm=vm;g.submit=submit;g.ring=ring;g.clock=*clock;g.timer=timer;g.info=info;g.windows=windows;
+    if(g.pin_free_call)submit->setHandleFreeScheduler([] {thread_call_enter(g.pin_free_call);});
     g.input_bits=input_bits;g.output_bits=output_bits;g.service=service;
     uint32_t abi_extensions=1;
     PE_parse_boot_argn("piano-gpu-abi-ext",&abi_extensions,sizeof(abi_extensions));

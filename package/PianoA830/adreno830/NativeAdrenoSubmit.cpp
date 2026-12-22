@@ -116,22 +116,64 @@ void NativeAdrenoSubmit::dropReferences(const uint64_t *handles,size_t count)
 {
     while(count) {vm_->retireJobAfterCompletion(handles[--count]);++stats_.references_retired;}
 }
+NativeAdrenoSubmitHandles *NativeAdrenoSubmitHandles::allocate(size_t count)
+{
+    size_t bytes=0;
+    if(__builtin_mul_overflow(count,sizeof(uint64_t),&bytes) ||
+       __builtin_add_overflow(bytes,sizeof(NativeAdrenoSubmitHandles),&bytes))return nullptr;
+    auto *storage=static_cast<NativeAdrenoSubmitHandles *>(IOMallocData(bytes));
+    if(storage) {*storage={nullptr,bytes};}
+    return storage;
+}
+void NativeAdrenoSubmitHandles::free(NativeAdrenoSubmitHandles *storage)
+{
+    if(storage)IOFreeData(storage,storage->bytes);
+}
+void NativeAdrenoSubmit::freeRetiredHandles()
+{
+    NativeAdrenoSubmitHandles *list;
+    {
+        NativeAdrenoSubmitGuard guard(this,NativeAdrenoSubmitLockRing);
+        list=retired_handles_;
+        retired_handles_=nullptr;
+    }
+    while(list) {
+        auto *next=list->next;
+        NativeAdrenoSubmitHandles::free(list);
+        list=next;
+    }
+}
 IOReturn NativeAdrenoSubmit::releaseLocked(Job &job)
 {
     IOReturn status=kIOReturnSuccess;
     uint32_t pending=0;
+    uint64_t *handles=job.extended?job.extended->data():job.handles;
     for(uint32_t i=0;i<job.count;++i) {
-        const IOReturn retired=vm_->retireJobAfterCompletion(job.handles[i],job.fence);
-        if(retired) {status=retired;job.handles[pending++]=job.handles[i];}
+        const IOReturn retired=vm_->retireJobAfterCompletion(handles[i],job.fence);
+        if(retired) {status=retired;handles[pending++]=handles[i];}
         else ++stats_.references_retired;
     }
     job.count=pending;   /* a retry only owns the references that did not retire */
     if(status)return poison();
+    if(job.extended) {
+        job.extended->next=retired_handles_;
+        retired_handles_=job.extended;
+        job.extended=nullptr;
+        if(schedule_handle_free_)schedule_handle_free_();
+    }
     job.active=false;job.count=0;job.fence=0;job.queue=0;job.word_count=0;job.context=0;job.source=0;job.kept=job.cancelled=false;
     return kIOReturnSuccess;
 }
 NativeAdrenoSubmit::~NativeAdrenoSubmit()
 {
+    /* Destruction requires a quiesced device and no concurrent users. The
+     * lock cookie may already have been destroyed by the caller. */
+    while(retired_handles_) {
+        auto *entry=retired_handles_;
+        retired_handles_=entry->next;
+        NativeAdrenoSubmitHandles::free(entry);
+    }
+    for(auto &job:jobs_)NativeAdrenoSubmitHandles::free(job.extended);
     clearDiscardedLocked(UINT64_MAX);
 }
 void NativeAdrenoSubmit::clearDiscardedLocked(uint64_t oldest_valid)
@@ -264,7 +306,7 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
 #ifdef ADRENO830_MACOS
     ,NativeAdrenoSubmitRefusal *refusal
 #endif
-    ,const NativeAdrenoStatus *owner,NativeAdrenoSubmitScope scope,const SurfaceWrites *writes)
+    ,const NativeAdrenoStatus *owner,NativeAdrenoSubmitScope scope,const SurfaceWrites *writes,const Pins *pins)
 {
     if(!fence)return SUBMIT_REFUSE(Other,kIOReturnBadArgument);
     *fence=0;
@@ -291,7 +333,8 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
         return SUBMIT_REFUSE(QueueFull,NativeAdrenoSubmitRetry);
     }
     /* Every buffer is validated against the live VM before any reference: the IB check is the one thing the submit path keeps. */
-    uint64_t *handles=scratch_handles_;size_t handle_count=0;
+    const uint64_t *handles=pins?pins->handles:scratch_handles_;
+    size_t handle_count=pins?pins->count:0;
     uint32_t *words=scratch_words_;size_t word_count=0;
     static_assert(sizeof(scratch_words_)/sizeof(scratch_words_[0])>=SubmitMaxBuffers*(1+SubmitIbWords)+NativeAdrenoSubmitHoldWords,
                   "ring words");
@@ -318,9 +361,11 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
         words[word_count++]=(uint32_t)buffer.iova;
         words[word_count++]=(uint32_t)(buffer.iova>>32);
         words[word_count++]=(uint32_t)(buffer.bytes/4);
-        bool known=false;
-        for(size_t j=0;j<handle_count;++j)if(handles[j]==buffer.handle) {known=true;break;}
-        if(!known)handles[handle_count++]=buffer.handle;
+        if(!pins) {
+            bool known=false;
+            for(size_t j=0;j<handle_count;++j)if(handles[j]==buffer.handle) {known=true;break;}
+            if(!known)scratch_handles_[handle_count++]=buffer.handle;
+        }
     }
     /* A job slot: the range's own one, or (range 0) a shared one. Completed jobs are retired here only when that finds none: the
      * fence interrupt's retire_call keeps the slots clean, the submit path does not walk the jobs (ARCHITECTURE 5.4). */
@@ -352,6 +397,15 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
         return SUBMIT_REFUSE(Other,status);
     }
     ring_->useContext(context);
+    const auto keepHandles=[&] {
+        job->count=uint32_t(handle_count);
+        if(pins && pins->storage) {
+            job->extended=pins->storage;
+            pins->storage=nullptr;
+        } else {
+            for(size_t i=0;i<handle_count;++i)job->handles[i]=handles[i];
+        }
+    };
     uint32_t value=0;
     status=ring_->submitFramed(words,word_count,&value,source,maintained);
     if(status==kIOReturnBusy) {
@@ -370,9 +424,9 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
         /* A poisoned ring may already have consumed the WPTR write, so the referenced buffers cannot be retired here: the job is
          * kept (with no fence) until recover() after a GPU reset. */
         if(ring_->poisoned()) {
-            job->fence=0;job->queue=queue;job->count=(uint32_t)handle_count;job->active=true;
+            job->fence=0;job->queue=queue;job->active=true;
             job->word_count=0;job->context=context;job->source=source;job->kept=false;   /* never replayed: it has no fence */
-            for(size_t i=0;i<handle_count;++i)job->handles[i]=handles[i];
+            keepHandles();
             ++stats_.poisoned_jobs;
             return SUBMIT_REFUSE(Other,poison());
         }
@@ -380,7 +434,8 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
         dropReferences(handles,handle_count);
         return SUBMIT_REFUSE(Other,status);
     }
-    job->fence=value;job->queue=queue;job->count=(uint32_t)handle_count;job->active=true;
+    job->fence=value;job->queue=queue;job->active=true;
+    keepHandles();
     /* The packets as the ring got them, for a recovery's replay (2 KiB at most, into the replay store; the ring copied them already). */
     job->word_count=(uint32_t)word_count;job->context=context;job->source=source;job->kept=store_!=nullptr;job->cache_barrier=maintained;
     if(store_) {uint32_t *kept=keptWords(*job);for(size_t i=0;i<word_count;++i)kept[i]=words[i];}
@@ -389,7 +444,6 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
     history_[value%NativeAdrenoSubmitHistory]=uint64_t(value)|uint64_t(range)<<32|uint64_t(1)<<63;
     history_context_[value%NativeAdrenoSubmitHistory]=context;
     for(size_t i=0;i<handle_count;++i) {
-        job->handles[i]=handles[i];
         /* The fence of the buffer's last use, for the VM's idle check before an unmap (the job's reference covers it until then). */
         (void)vm_->noteUse(handles[i],value);
     }

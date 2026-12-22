@@ -86,6 +86,15 @@ struct NativeAdrenoSubmitBuffer {
     uint64_t iova;
     size_t bytes;      /* Complete indirect-buffer range in bytes. */
 };
+/* Allocated before entering the connection or ring lock. The handle words
+ * follow the header. Retirement queues the header for a thread to free. */
+struct NativeAdrenoSubmitHandles {
+    NativeAdrenoSubmitHandles *next;
+    size_t bytes;
+    uint64_t *data() {return reinterpret_cast<uint64_t *>(this+1);}
+    static NativeAdrenoSubmitHandles *allocate(size_t count);
+    static void free(NativeAdrenoSubmitHandles *);
+};
 struct NativeAdrenoSubmitScope {
     uint64_t start=0,bytes=0;
 };
@@ -147,6 +156,7 @@ class NativeAdrenoSubmit final {
         uint32_t count=0;
         bool active=false;
         uint64_t handles[NativeAdrenoSubmitMaxBuffers]{};
+        NativeAdrenoSubmitHandles *extended=nullptr;
         /* UniXNU-piano (2026-11-22): what the ring got, for a recovery's replay: the packets (in the replay store's slice of this job
          * slot, kept says they are there), the client's GPU context, the source. */
         uint32_t word_count=0,context=0,source=0;
@@ -168,6 +178,8 @@ class NativeAdrenoSubmit final {
     uint32_t held_fence_=0;
     NativeAdrenoSubmitPlan plan_{};
     uint32_t *store_=nullptr;   /* attachReplayStore: NativeAdrenoSubmitJobWords words per job slot */
+    NativeAdrenoSubmitHandles *retired_handles_=nullptr;
+    void (*schedule_handle_free_)()=nullptr;
     uint32_t *keptWords(const Job &job) const {return store_+size_t(&job-jobs_)*NativeAdrenoSubmitJobWords;}
     /* The active jobs in fence order after `from` (sequence numbers), into order[]; returns how many. */
     uint32_t orderLocked(uint32_t from,uint8_t *order) const;
@@ -225,6 +237,15 @@ public:
         uint32_t count;
         bool complete;
     };
+    struct Pins {
+        const uint64_t *handles;     /* distinct live VM handles, including executable BOs */
+        size_t count;
+        NativeAdrenoSubmitHandles *&storage;   /* transferred only when a job owns the references */
+    };
+    /* Set during publication, before submitting. The callback queues thread
+     * work and may run under the ring lock. Drain only in unlocked thread context. */
+    void setHandleFreeScheduler(void (*schedule)()) {schedule_handle_free_=schedule;}
+    void freeRetiredHandles();
     /* One submission into the ring for client range queue / NativeAdrenoSubmitRangeQueues (0..NativeAdrenoSubmitRanges - 1, i.e. 0..63;
      * queue is bookkeeping, it never reorders). Returns:
      *   kIOReturnSuccess, *fence nonzero;
@@ -243,7 +264,8 @@ public:
 #ifdef ADRENO830_MACOS
         ,NativeAdrenoSubmitRefusal *refusal=nullptr
 #endif
-        ,const NativeAdrenoStatus *owner=nullptr,NativeAdrenoSubmitScope scope={},const SurfaceWrites *writes=nullptr);
+        ,const NativeAdrenoStatus *owner=nullptr,NativeAdrenoSubmitScope scope={},const SurfaceWrites *writes=nullptr,
+        const Pins *pins=nullptr);
     bool queueOutstanding(uint32_t queue) const;
     /* Queues [first, first+count): whether any of their jobs is outstanding, and a wait for every one of them (oldest first) that
      * leaves other queues' jobs alone. Each client of the shared ring owns one such range. The waits poll with the clock's idle hook

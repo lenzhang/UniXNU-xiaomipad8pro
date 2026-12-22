@@ -9,6 +9,24 @@
 #include "NativeAdrenoSurfaceFence.h"
 class IOMemoryDescriptor;
 
+/* Call-owned kernel snapshot, reused across the publish wrapper's retries.
+ * prepare() and the destructor run outside the driver locks. */
+class NativeAdrenoPinTable {
+    friend class NativeAdrenoUserClient;
+    uint64_t inline_[16];
+    uint64_t *handles_=inline_;
+    size_t count_=0,allocated_bytes_=0;
+    NativeAdrenoSubmitHandles *job_=nullptr;
+    bool ready_=false;
+public:
+    using CopyIn=bool (*)(uint64_t address,void *target,size_t bytes);
+    NativeAdrenoPinTable()=default;
+    ~NativeAdrenoPinTable();
+    NativeAdrenoPinTable(const NativeAdrenoPinTable &)=delete;
+    NativeAdrenoPinTable &operator=(const NativeAdrenoPinTable &)=delete;
+    IOReturn prepare(const void *input,size_t input_size,CopyIn copy);
+};
+
 /* Kernel-side body of the Adreno user client (one per connection), deliberately free of IOKit so it can be exercised on a host. The
  * IOKit wrapper (NativeAdrenoPublish.cpp) only copies one fixed ABI record in and out and calls these methods under the connection's
  * own lock; it adds no policy. Handles are this object's own identities, never VM, IOVA or pointer values. A mapping is retirable
@@ -179,16 +197,18 @@ class NativeAdrenoUserClient final {
      * range" would test someone else's jobs. */
     bool scoped_=false,used_=false;
     bool abi_extensions_=false;
+    bool submit_pins_=false;
     NativeAdrenoAbiPriority priority_{1,3};
     NativeAdrenoSubmitBuffer submit_buffers_[NativeAdrenoAbiMaxBuffers]{};   /* submit()'s list: too large for the kernel stack */
     NativeAdrenoAbiSubmit submit_request_{};   /* the submit request as copied in, for the same reason */
+    uint64_t submit_pin_handles_[NativeAdrenoAbiMaxBuffers];   /* VM handles for an inline v4 job */
     /* The write set of the manifest being submitted (submitManifest fills it, submit() records it with the fence and clears it).
      * surface_manifest_ false: a plain method-5 submit, recorded as unmanifested. */
     uint64_t surface_pas_[NativeAdrenoSurfaceFenceMaxWrites]{};
     uint32_t surface_count_=0;
     bool surface_manifest_=false,surface_complete_=false;
     static bool pageAddress(const NativeAdrenoMemory &memory,uint64_t offset,uint64_t *physical);
-    IOReturn submitManifest(const void *,NativeAdrenoAbiSubmitReply *,const NativeAdrenoRingClock *);
+    IOReturn submitManifest(const void *,NativeAdrenoAbiSubmitReply *,const NativeAdrenoRingClock *,NativeAdrenoPinTable *pins=nullptr);
     uint32_t retry_fence_=0;   /* after a submit answered NativeAdrenoSubmitRetry: the fence to sleep on */
     uint64_t window_start_=0,window_bytes_=0,window_peak_=0;
     uint64_t object_limit_=0;   /* UniXNU-piano (gpu/slots2): setObjectLimit's per-object cap below the window (0: none) */
@@ -300,9 +320,11 @@ public:
     uint64_t maxObjectBytes() const {return UINT64_C(1)<<NativeAdrenoAbiMaxBoBytesShift;}
 #endif
     /* Set at connection mount, before the connection starts serving requests. */
-    void enableAbiExtensions(bool enabled) {abi_extensions_=enabled;}
-    static bool isAbiExtension(uint32_t method) {return method>=NativeAdrenoMethodSetPriority && method<=NativeAdrenoMethodGetSurfaceGen;}
-    static bool isSubmit(uint32_t method) {return method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest;}
+    void enableAbiExtensions(bool enabled,bool pins=true) {abi_extensions_=enabled;submit_pins_=enabled && pins;}
+    static bool isAbiExtension(uint32_t method) {return (method>=NativeAdrenoMethodSetPriority && method<=NativeAdrenoMethodGetSurfaceGen) ||
+        method==NativeAdrenoMethodSubmitPins;}
+    static bool isSubmit(uint32_t method) {return method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest ||
+        method==NativeAdrenoMethodSubmitPins;}
     NativeAdrenoAbiPriority priority() const {return priority_;}
     IOReturn query(NativeAdrenoAbiParams *);
     /* clock (dispatch's; optional): the contiguous backoff's time and the zero fill's. Without one nothing is remembered or timed. */
@@ -330,7 +352,7 @@ public:
     /* A submission. wait_fence is only validated (validateWaitFence): the ring orders it, there is no CPU wait. Besides the ABI's
      * answers it can return NativeAdrenoSubmitRetry (the caller has nothing in flight and the ring is full): the IOKit wrapper sleeps
      * on retryFence() without any lock and submits again (NativeAdrenoSubmitWithRetry); that status never reaches user space. */
-    IOReturn submit(const NativeAdrenoAbiSubmit *,NativeAdrenoAbiSubmitReply *,const NativeAdrenoRingClock *);
+    IOReturn submit(const NativeAdrenoAbiSubmit *,NativeAdrenoAbiSubmitReply *,const NativeAdrenoRingClock *,NativeAdrenoPinTable *pins=nullptr);
     uint32_t retryFence() const {return retry_fence_;}
     /* A submission's wait_fence: zero, or a fence the ring already issued (at most the newest handed out); anything else is refused. */
     IOReturn validateWaitFence(uint64_t fence) const;
@@ -347,7 +369,7 @@ public:
      * methods are unsupported and no output byte is modified on failure. The
      * IOKit wrapper should only copy these buffers and call this function. */
     IOReturn dispatch(uint32_t method,const void *input,size_t input_size,
-        void *output,size_t output_size,const NativeAdrenoRingClock *);
+        void *output,size_t output_size,const NativeAdrenoRingClock *,NativeAdrenoPinTable *pins=nullptr);
     static size_t inputSize(uint32_t method);
     static size_t outputSize(uint32_t method);
     size_t liveObjects() const;

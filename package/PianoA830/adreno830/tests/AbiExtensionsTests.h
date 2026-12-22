@@ -66,7 +66,8 @@ static int abiExtensionsTests()
     p.client.enableAbiExtensions(true);
     p.execbuf.enableSurfaceGeneration();
     NativeAdrenoAbiParams expected_enabled=expected_params;
-    expected_enabled.flags|=8|16;
+    expected_enabled.flags|=8|16|NativeAdrenoParamsSubmitPins|
+        (uint32_t(NativeAdrenoAbiMaxPins)<<NativeAdrenoParamsPinLimitShift);
     CHECK(!abiCall(p.client,1,nullptr,0,&params,sizeof(params)) && !memcmp(&params,&expected_enabled,sizeof(params)));
     CHECK(!abiCall(p.client,15,nullptr,0,&device_reply,sizeof(device_reply)) &&
           !memcmp(&device_reply,&expected_device,sizeof(device_reply)));
