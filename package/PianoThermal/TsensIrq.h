@@ -509,10 +509,16 @@ class Machine {
                     Deci1(clampTrip(thr)).s, kCheckMs, st, is, mk, kSpiUplow[c], (unsigned long long)env.count(env.context, c));
       }
     }
+    logProof(env, c, s, d, ms[0], ms[1]);
+    return true;
+  }
+
+  [[gnu::noinline]] void logProof(const Env &env, unsigned c, unsigned s, int32_t d, uint32_t upMs, uint32_t downMs)
+  {
+    const Ctl &k = ctl_[c];
     env.note(env.context, "uplow: tsens%u %s: proof on s%u %s at %s C: upper %s C -> interrupt in %u ms, lower %s C -> interrupt in %u ms "
              "(found: mask %#x, int-en %#x%s)", c, kMap[c].name, s, kMap[c].sensors[s].name, Deci1(d).s, Deci1(clampTrip(d - kCheckOffsetDeci)).s,
-             ms[0], Deci1(clampTrip(d + kCheckOffsetDeci)).s, ms[1], k.foundMask, k.foundIntEn, k.intEnWritten ? ", int-en set to 7" : "");
-    return true;
+             upMs, Deci1(clampTrip(d + kCheckOffsetDeci)).s, downMs, k.foundMask, k.foundIntEn, k.intEnWritten ? ", int-en set to 7" : "");
   }
 
   [[gnu::noinline]] void logStart(const Env &env, unsigned controllers, unsigned sensors)
@@ -533,6 +539,16 @@ class Machine {
     env.note(env.context, "[%llus] uplow: tsens%u s%u %s %s interrupt at %s C (threshold %s C, event %llu)%s: window %s..%s C",
              (unsigned long long)(nowMs / 1000), c, s, kMap[c].sensors[s].name, up ? "upper" : "lower", Deci1(d).s,
              Deci1(up ? was.high : was.low).s, (unsigned long long)events_, moved ? "" : ": spurious", Deci1(w.low).s, Deci1(w.high).s);
+  }
+
+  [[gnu::noinline]] void logMiss(const Env &env, unsigned c, unsigned s, uint64_t nowMs, bool test, int32_t d, bool rise, int32_t side,
+                                 uint32_t status)
+  {
+    env.note(env.context, "[%llus] uplow: %sMISSED: tsens%u s%u %s at %s C %s %s C and no interrupt within %u ms (status %#x, mask %#x, "
+             "SPI %u count %llu; miss %u of %u in a row): moved by the sweep, the guard sweeps go on",
+             (unsigned long long)(nowMs / 1000), test ? "test: " : "", c, s, kMap[c].sensors[s].name, Deci1(d).s, rise ? ">=" : "<=",
+             Deci1(side).s, cfg_.graceMs, status, ctl_[c].lastMask, kSpiUplow[c], (unsigned long long)env.count(env.context, c),
+             miss_.run, cfg_.missLimit);
   }
 
   // One controller after a sweep: per sensor the interrupt and the reading give the reached trips, and those the window.
@@ -594,11 +610,7 @@ class Machine {
         if (nowMs - k.suspectMs[s] < cfg_.graceMs || (rise ? d < w.high + cfg_.missMarginDeci : d > w.low - cfg_.missMarginDeci)) continue;
         miss_.miss();
         distrusted_ |= uint8_t(1u << c);
-        env.note(env.context, "[%llus] uplow: %sMISSED: tsens%u s%u %s at %s C %s %s C and no interrupt within %u ms (status %#x, mask %#x, "
-                 "SPI %u count %llu; miss %u of %u in a row): moved by the sweep, the guard sweeps go on",
-                 (unsigned long long)(nowMs / 1000), test ? "test: " : "", c, s, kMap[c].sensors[s].name, Deci1(d).s, rise ? ">=" : "<=",
-                 Deci1(rise ? w.high : w.low).s, cfg_.graceMs, m.raw(c, s), k.lastMask, kSpiUplow[c],
-                 (unsigned long long)env.count(env.context, c), miss_.run, cfg_.missLimit);
+        logMiss(env, c, s, nowMs, test, d, rise, rise ? w.high : w.low, m.raw(c, s));
         if (test) endTest(env, c, nowMs, 2, d);
       }
       k.suspectMs[s] = 0;

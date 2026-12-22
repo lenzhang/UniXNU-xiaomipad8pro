@@ -131,6 +131,8 @@ class Burst {
   }
   bool open() const { return open_; }
   uint32_t windows() const { return windows_; }
+  // When an open burst runs out (0: none open).
+  uint64_t endsAtMs(uint32_t windowMs) const { return open_ ? startMs_ + windowMs : 0; }
   uint64_t openMs(uint64_t nowMs) const { return totalMs_ + (open_ && nowMs >= startMs_ ? nowMs - startMs_ : 0); }
 
  private:
@@ -585,28 +587,33 @@ class BalanceGate {
   bool mean(uint64_t nowMs, uint32_t windowMs, int32_t &out) const
   {
     int64_t sum = 0;
-    unsigned n = 0;
+    uint64_t span = 0;
     for (unsigned i = 0; i < count_; ++i) {
       const Sample &x = ring_[(head_ + kRing - 1 - i) % kRing];
       if (x.ms + windowMs < nowMs || x.ms < windowAtMs_) break;
-      sum += x.ma;
-      ++n;
+      sum += int64_t(x.ma) * x.spanMs;
+      span += x.spanMs;
     }
-    // at least half the window's 1 s readings (a gap in the gauge readings must not decide alone)
-    if (!n || n < windowMs / 2000u) return false;
-    out = int32_t(sum / n);
+    // at least half the window covered (a gap in the gauge readings must not decide alone)
+    if (!span || span < windowMs / 2u) return false;
+    out = int32_t(sum / int64_t(span));
     return true;
   }
 
  private:
   static constexpr unsigned kRing = 128;
+  // The readings come with the thread's passes: every second under load, every few seconds at rest. Each one stands for the time
+  // since the one before it, 5 s at most (PianoPower's own limit for a gauge reading's age).
+  static constexpr uint32_t kFirstSpanMs = 1000, kMaxSpanMs = 5000;
   struct Sample {
     uint64_t ms;
     int32_t ma;
+    uint32_t spanMs;
   };
   void push(uint64_t ms, int32_t ma)
   {
-    ring_[head_] = Sample{ms, ma};
+    const uint64_t last = count_ ? ring_[(head_ + kRing - 1) % kRing].ms : 0, gap = count_ && ms > last ? ms - last : kFirstSpanMs;
+    ring_[head_] = Sample{ms, ma, gap > kMaxSpanMs ? kMaxSpanMs : uint32_t(gap)};
     head_ = (head_ + 1) % kRing;
     if (count_ < kRing) ++count_;
   }

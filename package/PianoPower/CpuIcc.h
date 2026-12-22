@@ -52,6 +52,9 @@ class Demand {
 
   void reset() { *this = {}; }
 
+  // When a pending drop is due (0: none): the next update may be that late and not later.
+  uint64_t dropAt() const { return lowering_ ? downSince_ + kDownHoldNs : 0; }
+
  private:
   unsigned tier_ = 0, measured_ = 0;
   uint64_t downSince_ = 0;

@@ -105,11 +105,11 @@ class SleepPlan {
 
 inline bool responsiveCpuLoad(Profile profile, bool perfMax) { return profile == Profile::performance || perfMax; }
 
-// HID/app events can interrupt the worker's wait. High Power and PerfMax also check for unsignalled
-// bursts every 20 ms at rest with the default active tick, including while the display is dark.
+// The load period where the scheduler's callbacks do not set the clock (machdep.piano_cpufreq_schedutil=0, PerfMax, a sweep pin,
+// the boot boost, an SCMI request in doubt): the governor's tick while a core works or a boost lasts, else 100 ms.
 class ActivityCadence {
  public:
-  static constexpr uint32_t kIdleMs = 100, kHighPowerIdleMs = 20;
+  static constexpr uint32_t kIdleMs = 100;
   static constexpr uint64_t kLoadHoldNs = 200000000ull;
 
   void observe(uint64_t now, int32_t domain0, int32_t domain1)
@@ -118,20 +118,12 @@ class ActivityCadence {
     if (domain0 < 0 || domain1 < 0 || domain0 >= 350 || domain1 >= 350) lastBusyNs_ = now;
   }
   void reset() { lastBusyNs_ = 0; }
-  // High Power's 20 ms rest check finds a burst nothing signalled, also with the scheduler's event-driven requests on: those do
-  // not raise the clock for a new busy thread before its utilisation builds. Measured on pad2 (K1 RAM proof 2026-12-21, a 1.2 s
-  // busy child after 3 s idle, 5 trials): with the check dropped under event-driven requests the first rung came 43-47 ms after
-  // the step in 4 of 5 trials (control 7-17 ms) and the top rung 120-132 ms (control 31-38 ms), for 53.6 -> 14.1 load samples/s
-  // and 254 -> 212 kernel idle wakeups/s at a settled idle desktop. The check stays: responsiveness first.
-  static bool restProbe(bool responsive, bool eventDriven) { (void)eventDriven; return responsive; }
-  uint32_t period(uint64_t now, uint32_t activeMs, uint64_t inputNs, uint32_t inputMs,
-                  uint64_t launchNs, uint32_t launchMs, bool responsive = false) const
+  uint32_t period(uint64_t now, uint32_t activeMs, uint64_t inputNs, uint32_t inputMs, uint64_t launchNs, uint32_t launchMs) const
   {
-    const uint32_t idleMs = responsive ? kHighPowerIdleMs : kIdleMs;
-    if (activeMs >= idleMs || recent(now, lastBusyNs_, kLoadHoldNs) ||
+    if (activeMs >= kIdleMs || recent(now, lastBusyNs_, kLoadHoldNs) ||
         recent(now, inputNs, uint64_t(inputMs) * 1000000ull) || recent(now, launchNs, uint64_t(launchMs) * 1000000ull))
       return activeMs;
-    return idleMs;
+    return kIdleMs;
   }
 
  private:
@@ -141,30 +133,6 @@ class ActivityCadence {
   }
   uint64_t lastBusyNs_ = 0;
 };
-
-inline uint32_t pollDelayMs(uint64_t now, uint64_t last, uint32_t periodMs)
-{
-  if (now < last) return 1;
-  const uint64_t elapsed = (now - last) / 1000000ull;
-  return elapsed >= periodMs ? 1 : periodMs - uint32_t(elapsed);
-}
-
-// At rest the load sample rides the sensor sweep, one worker wake instead of two (2026-12-20). The load period and the sweep
-// period are both 100 ms at a cool idle but keep independent phases, so the worker woke twice per 100 ms. A rest load due up to
-// half its period before the next sweep waits for that sweep (restLoadWaitMs); a sweep at least half a rest period after the last
-// load takes the load with it while sweeps are sparse (restLoadWithSweep). The load interval at rest stays within 50..150 ms.
-// The sweep's own timing is never changed, and an active load period (under ActivityCadence::kIdleMs) is never moved.
-inline uint32_t restLoadWaitMs(uint32_t loadWaitMs, uint32_t sensorWaitMs, uint32_t loadPeriodMs)
-{
-  if (loadPeriodMs < ActivityCadence::kIdleMs || sensorWaitMs <= loadWaitMs || sensorWaitMs - loadWaitMs > loadPeriodMs / 2)
-    return loadWaitMs;
-  return sensorWaitMs;
-}
-inline bool restLoadWithSweep(bool sensorsDue, uint64_t loadWindowNs, uint32_t loadPeriodMs, uint32_t sweepPeriodMs)
-{
-  return sensorsDue && loadPeriodMs >= ActivityCadence::kIdleMs && sweepPeriodMs >= loadPeriodMs / 2 &&
-         loadWindowNs >= uint64_t(loadPeriodMs) * 500000ull;
-}
 
 struct GovernorConfig {
   uint32_t capKhz = 0;          // 0: none (fixed mode needs one; PianoThermal.cpp gives the default)

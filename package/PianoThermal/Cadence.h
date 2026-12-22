@@ -109,6 +109,18 @@ class SweepClock {
   SweepNeed need_;
 };
 
+// The guard's load reason: a core at work. From the DDR vote's first tier (200 per mille, the first level a load event reports;
+// Schedutil.h LoadArm) until every core is under 150, so that a load that sits at the line does not start the guard over and over.
+class CoreAtWork {
+ public:
+  static constexpr uint32_t kOnPermille = 200, kOffPermille = 150;
+  bool update(uint32_t busiest) { return on_ = busiest >= (on_ ? kOffPermille : kOnPermille); }
+  bool on() const { return on_; }
+
+ private:
+  bool on_ = false;
+};
+
 // The thread's wait: the earliest of the sweep and the one-shot deadlines, in whole ms rounded up, at least 1.
 class Wake {
  public:

@@ -19,10 +19,16 @@ struct SchedDomain {
   const scmi::Domain *table = nullptr;
   scmi::FastChannel *set = nullptr;
   uint64_t mask = 0;
+  unsigned index = 0;        // the domain's own, for gPd
   unsigned current = 0;
   bool changed = false;
   bool idleSinceUpdate = true;
   schedutil::Policy policy;
+  // The level as accounted, and the time at each one, while the callbacks move it (since: 0 while the worker does): the worker takes
+  // them over at its next pass, whenever that is, and machdep.piano_cpufreq_state adds them. mach_absolute_time units.
+  uint64_t since = 0, levelTime[scmi::kMaxLevels]{};
+  unsigned accounted = 0;
+  uint32_t moves = 0;
 
   uint32_t currentKhz() const { return table->levels[current].khz; }
   uint32_t maxKhz() const { return table->levels[table->count - 1].khz; }
@@ -41,6 +47,8 @@ schedutil::CallbackGate gGate;
 Scheduler *gScheduler;  // valid only inside an admitted scope
 uint32_t gFcReady, gSchedutil;
 uint64_t gCswUpdates, gQuantumUpdates, gFcChanges, gSaturatedSnaps;   // gSaturatedSnaps: poll decisions on the curve's top rung
+schedutil::LoadArm gLoadArm;
+uint32_t gLoadKicks;
 
 ThreadLoad *threadLoad(struct perfcontrol_thread_data *thread)
 {
@@ -85,6 +93,7 @@ void schedulerEvent(FastRequest request, uint32_t cpu, uint64_t stamp, ThreadLoa
   const uint64_t bit = uint64_t(1) << cpu;
   for (auto &ds : sched.domains) {
     if (!(ds.mask & bit)) continue;
+    bool loaded = false;
     schedutil::withWriter(ds.lock, request, [&] {
       if (request == FastRequest::Demand) {
         const uint32_t scale = uint32_t(uint64_t(ds.currentKhz()) * schedutil::kUtilOne / ds.maxKhz());
@@ -94,6 +103,8 @@ void schedulerEvent(FastRequest request, uint32_t cpu, uint64_t stamp, ThreadLoa
       } else {
         __atomic_fetch_add(&gQuantumUpdates, 1ull, __ATOMIC_RELAXED);
       }
+      const auto &core = sched.cores[cpu];
+      loaded = gLoadArm.armed() && core.running && gLoadArm.fire(core.busyPermille(stamp, sched.halfLife));
       // The poll owns the channel during policy changes and firmware
       // transactions. Continue tracking handoffs while writes are paused.
       if (!ds.policy.enabled || !__atomic_load_n(&gSchedutil, __ATOMIC_ACQUIRE)) return;
@@ -105,13 +116,67 @@ void schedulerEvent(FastRequest request, uint32_t cpu, uint64_t stamp, ThreadLoa
       if (!ds.policy.permits(request, target, ds.current, gPerfMax.pending())) return;
       if (scmi::fastLevelSet(fc, *ds.table, target, us)) {
         fc.lastWriteUs = scmiNowUs(nullptr);  // space from the completed doorbell
-        ds.current = target;
+        if (stamp > ds.since) {
+          ds.levelTime[ds.accounted] += stamp - ds.since;
+          ds.since = stamp;
+        }
+        ds.current = ds.accounted = target;
         ds.changed = true;
+        ++ds.moves;
+        __atomic_store_n(&gPd[ds.index].set, target, __ATOMIC_RELAXED);
         __atomic_fetch_add(&gFcChanges, 1ull, __ATOMIC_RELAXED);
       }
     });
+    // The wake-up takes the scheduler's locks: only here, with the domain's released. Neither callout holds a thread or run queue
+    // lock (thread_dispatch calls the switch callout first; thread_quantum_expire has dropped its own by then).
+    if (loaded) {
+      __atomic_fetch_add(&gLoadKicks, 1u, __ATOMIC_RELAXED);
+      irq::hookKick();
+    }
     return;
   }
+}
+
+// Every core's load now, from the scheduler's own switches: per core into gCpus[].busy, the busiest of each domain and of all.
+// The worker's own short passes are in it.
+[[clang::noinline]] uint32_t schedBusy(const Scheduler &sched, int32_t (&busy)[kDomains])
+{
+  uint32_t busiest = 0;
+  for (unsigned d = 0; d < kDomains; ++d) {
+    busy[d] = 0;
+    auto &ds = const_cast<SchedDomain &>(sched.domains[d]);
+    schedutil::withWriter(ds.lock, FastRequest::Demand, [&] {
+      const uint64_t now = mach_absolute_time();
+      for (unsigned i = 0; i < gCpuCount; ++i) {
+        if (gCpus[i].domain != d || gCpus[i].id >= kMaxCpus) continue;
+        gCpus[i].busy = int32_t(sched.cores[gCpus[i].id].busyPermille(now, sched.halfLife));
+        if (gCpus[i].busy > busy[d]) busy[d] = gCpus[i].busy;
+      }
+    });
+    if (uint32_t(busy[d]) > busiest) busiest = uint32_t(busy[d]);
+  }
+  return busiest;
+}
+
+// For machdep.piano_cpufreq_state: ns at each level since boot, up to now, of a domain whose level the callbacks move. False
+// without them (the worker's own figures are exact then).
+[[clang::noinline]] bool schedResidency(unsigned d, uint64_t *ns)
+{
+  CallbackScope scope(gGate);
+  if (!scope.admitted) return false;
+  auto &ds = gScheduler->domains[d];
+  bool live = false;
+  schedutil::withWriter(ds.lock, FastRequest::Demand, [&] {
+    live = ds.since != 0;
+    if (!live) return;
+    const uint64_t now = mach_absolute_time();
+    for (unsigned i = 0; i < ds.table->count; ++i) {
+      uint64_t extra = 0;
+      absolutetime_to_nanoseconds(ds.levelTime[i] + (i == ds.accounted && now > ds.since ? now - ds.since : 0), &extra);
+      ns[i] = gPd[d].totalNs[i] + extra;
+    }
+  });
+  return live;
 }
 
 void contextSwitch(perfcontrol_event, uint32_t cpu, uint64_t stamp, uint32_t,

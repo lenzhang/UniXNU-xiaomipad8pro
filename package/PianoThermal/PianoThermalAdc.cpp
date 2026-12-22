@@ -29,6 +29,7 @@
 #include "../common/PianoIrq.h"
 #include "BoardTemps.h"
 #include "PianoThermalAdc.h"
+#include "PianoThermalIrq.h"
 #include "ThermalLog.h"
 #include "Perf.h"
 #include "PmicAdc.h"
@@ -431,6 +432,7 @@ void adcThread(void *, wait_result_t)
     s.carriedPeriodMs = previousPeriodMs;
     previousPeriodMs = s.periodMs;
     publishSnapshot(s);
+    pianothermal::irq::hookKick();   // the skin rungs and the battery guard act on this round now, not at the thread's next pass
     reportRound(s, cool);
     // A slow or stuck conversion can use up the round. Keep the original
     // scheduler yield before beginning a second round in that case.

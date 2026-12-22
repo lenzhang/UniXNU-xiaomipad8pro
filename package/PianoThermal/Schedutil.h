@@ -197,6 +197,21 @@ struct CoreLoad {
     return fade(burst, remains(elapsed, halfLife / 4)) >= kInteractiveThreshold ? kInteractiveFloorKhz : 0;
   }
 
+  // How busy the core is now, per mille, for the thread that sets the limits (the DDR vote, the statistics, the sweep guard): the
+  // projected wall-clock utilisation or, while running, the share of 50 ms (25/16 half-lives) that the present run has lasted,
+  // whichever is more: a new load counts as fast as the 30 / 50 ms windows of Governor.h's CoreLoad saw it. The run part
+  // stays within 8/5 of the utilisation, which a true run never needs: a core that only never idles for 1 ms is not busy.
+  uint32_t busyPermille(uint64_t now, uint64_t halfLife) const
+  {
+    const uint64_t f = remains(now > stamp ? now - stamp : 0, halfLife);
+    const uint32_t util = uint32_t(uint64_t(running ? grow(rqUtil, kUtilOne, f) : fade(rqUtil, f)) * 1000 / kUtilOne);
+    if (!running || !runStart || now <= runStart || !halfLife) return util;
+    const uint64_t full = halfLife * 25 / 16, ran = now - runStart;
+    const uint32_t run = ran >= full ? 1000 : uint32_t(ran * 1000 / full), most = util * 8 / 5;
+    const uint32_t share = run < most ? run : most;
+    return share > util ? share : util;
+  }
+
   // The present run's saturation floor (saturationFloorKhz; 0 while idle).
   uint32_t saturationKhz(uint64_t now, uint64_t halfLife, uint32_t maxKhz) const
   {
@@ -244,6 +259,38 @@ struct Policy {
   {
     return enabled && !perfMax && level <= ceiling && level != current &&
            (request != FastRequest::RiseOnly || level > current);
+  }
+};
+
+// Load as an event for the thread that sets the limits: it arms the next level above the busiest core it has just seen; the first
+// scheduler callback that finds a core at or over it wakes the thread, once. The levels are the thread's own decision points: the
+// DDR vote's two tiers (../PianoPower/CpuIcc.h) and the governor's hispeed point.
+class LoadArm {
+  uint32_t armed_ = 0;   // per mille; 0: none
+  uint32_t set(uint32_t level)
+  {
+    __atomic_store_n(&armed_, level, __ATOMIC_RELEASE);
+    return level;
+  }
+
+ public:
+  static constexpr uint32_t kLevels[] = {200, 500, 900};
+
+  // The level armed, 0 when the busiest core is over all of them.
+  uint32_t arm(uint32_t busiest)
+  {
+    uint32_t next = 0;
+    for (const uint32_t level : kLevels)
+      if (!next && level > busiest) next = level;
+    return set(next);
+  }
+  uint32_t disarm() { return set(0); }
+  uint32_t armed() const { return __atomic_load_n(&armed_, __ATOMIC_RELAXED); }
+  // In a callback, on the core's own load: true for one caller per arming.
+  bool fire(uint32_t busy)
+  {
+    uint32_t level = __atomic_load_n(&armed_, __ATOMIC_ACQUIRE);
+    return level && busy >= level && __atomic_compare_exchange_n(&armed_, &level, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
   }
 };
 

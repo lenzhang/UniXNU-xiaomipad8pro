@@ -1,22 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // PianoThermal in the kernel: the TSENS upper/lower threshold ("uplow") interrupts, on unless piano-thermal-irq=0 (2026-12-01, K11
-// rank 8; and PianoThermal runs: piano-thermal >= 1). The design and its state machine are TsensIrq.h's (host-tested by
-// tests/uplow_host.cpp); this file is
-// the kernel's side of it: the four GIC SPIs 771-774 through ArmCpu (package/common/PianoIrq.h's SpiLine: level, the storm guard),
-// the handler (masks what is up and wakes the poll thread), the mask lock shared with it, the wait PianoThermal's pollWait hands
-// over to while the path is live (an interrupt or the system-sleep park request ends it), the wake-up line, the IORegistry
-// property UplowIrq. docs/drivers/thermal.md section 13.
-//   piano-thermal-irq=0            off for the boot: today's polling, nothing attached or written
-//   (default, no argument)         prove each controller at the first poll, then use interrupts. Proof or attach failure, repeated
-//                                  misses, a stray-line storm or too many late or spurious events fall back to polling for the boot.
-//   piano-thermal-irq-up / -down   the window, C (85 / 70; up 50..104, down 30..up-5)
-//   piano-thermal-irq-poll-ms      the base poll at rest (5000; 1000..60000; 0: only the report's polls, piano-thermal-log-s)
-//   piano-thermal-irq-hold-ms      the fast tier after an upper interrupt (1000; 100..10000)
+// rank 8; and PianoThermal runs: piano-thermal >= 1). The state machine is TsensIrq.h's, the windows are Trips.h's (both host-tested
+// by tests/uplow_host.cpp); this file is the kernel's side: the four GIC SPIs 771-774 through ArmCpu (package/common/PianoIrq.h's
+// SpiLine: level, the storm guard), the handler (masks what is up and wakes the poll thread), the mask lock shared with it, the
+// thread's wait, the wake-up line, the IORegistry property UplowIrq. docs/drivers/thermal.md section 13.
+//   piano-thermal-irq=0            off for the boot: nothing attached or written, a guard sweep every 100 ms
+//   (default, no argument)         prove each controller at the first poll, then a window per sensor from its consumers' own limits.
+//                                  Proof or attach failure, repeated misses, a stray-line storm or too many late or spurious events
+//                                  end the path for the boot; the guard sweeps then run on.
+//   piano-thermal-irq-poll-ms      the sweep at rest (5000; 1000..60000; 0: only the report's, piano-thermal-log-s)
 //   piano-thermal-irq-test=N       the synthetic test: per controller one sensor's upper threshold N tenths of a degree above its
 //                                  reading (1..200), for piano-thermal-irq-test-s (120; 10..600), then the window back
 // Writes (TM ranges only): TM_Sn_UPPER_LOWER_THRESHOLD of the armed sensors, TM_UPPER_LOWER_INT_MASK and _CLEAR, TM_INT_EN (to 7,
-// only when found otherwise); with the fallback all of them back as found except the mask (every up/low interrupt masked); and
-// GICD_ICENABLER (SpiLine: a storm, or the fallback). Never: the critical thresholds and interrupts, SROT.
+// only when found otherwise); when the path ends all of them back as found except the mask (every up/low interrupt masked); and
+// GICD_ICENABLER (SpiLine: a storm, or the end). Never: the critical thresholds and interrupts, SROT.
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <libkern/libkern.h>
@@ -79,7 +76,7 @@ IOSimpleLock *gLock;
 pianoirq::Waiter gWake;
 uplow::Machine gMachine;
 IOService *gSvc;
-uint32_t gLevel, gSeen;
+uint32_t gLevel;
 bool gStarted;
 uplow::Phase gPublished = uplow::Phase::off;
 pianoirq::WakeStats gWakes;
@@ -187,8 +184,13 @@ const uplow::Env kEnv = {nullptr, kRegs, envMapped, envLock, envUnlock, envTake,
 // ------------------------------------------------------------------------------------------------------------- the hook
 uint32_t pianothermal::irq::hookLevel() { return arg("piano-thermal-irq", 1) ? 1u : 0u; }
 
-void pianothermal::irq::hookStart(IOService *svc, const uintptr_t tm[kControllers], uint32_t baseMs, bool governing, uint32_t logS,
-                                  uint64_t startNs)
+uint32_t pianothermal::irq::hookRestMs(uint32_t logS)
+{
+  const uint32_t ms = arg("piano-thermal-irq-poll-ms", 5000);
+  return ms ? clampU(ms, 1000, 60000) : logS * 1000;
+}
+
+void pianothermal::irq::hookStart(IOService *svc, const uintptr_t tm[kControllers], uint32_t restMs, uint64_t startNs)
 {
   gLevel = hookLevel();
   if (!gLevel) return;
@@ -205,66 +207,49 @@ void pianothermal::irq::hookStart(IOService *svc, const uintptr_t tm[kController
     return;
   }
   uplow::Config cfg;
-  const uint32_t up = clampU(arg("piano-thermal-irq-up", 85), 50, 104);
-  const uint32_t down = clampU(arg("piano-thermal-irq-down", 70), 30, up - 5);
-  cfg.upperDeci = int32_t(up) * 10;
-  cfg.lowerDeci = int32_t(down) * 10;
-  const uint32_t restMs = arg("piano-thermal-irq-poll-ms", 5000);
-  cfg.restPollMs = restMs ? clampU(restMs, 1000, 60000) : logS * 1000;
-  cfg.holdMs = clampU(arg("piano-thermal-irq-hold-ms", 1000), 100, 10000);
   cfg.testDeci = clampU(arg("piano-thermal-irq-test", 0), 0, 200);
   cfg.testMs = clampU(arg("piano-thermal-irq-test-s", 120), 10, 600) * 1000;
-  cfg.governing = governing;
   gMachine.configure(cfg);
   gWakes = pianoirq::wakeStats(pianoirq::wakeLogMs());
-  note("uplow: the TSENS upper/lower threshold interrupts (piano-thermal-irq; SPI 771-774, level), upper %u C / lower %u C on every "
-       "sensor; at rest the base poll is %u ms (%s), the warm tier and the fast-clock rule stand down; an upper interrupt polls every "
-       "10 ms for %u ms; a proof on each controller first%s",
-       up, down, governing ? baseMs : cfg.restPollMs, governing ? "the governor's tick" : restMs ? "piano-thermal-irq-poll-ms" : "the report period",
-       cfg.holdMs, cfg.testDeci ? ", then the synthetic test (piano-thermal-irq-test)" : "");
+  note("uplow: the TSENS upper/lower threshold interrupts (piano-thermal-irq; SPI 771-774, level): each sensor's window from its own "
+       "consumers' trips; at rest one sweep every %u ms, a proof on each controller first%s", restMs,
+       cfg.testDeci ? ", then the synthetic test (piano-thermal-irq-test)" : "");
   publish();
 }
 
-void pianothermal::irq::hookPolled(const Monitor &m, uint64_t nowMs)
+void pianothermal::irq::hookPolled(const Monitor &m, const trips::Table &table, uint64_t nowMs)
 {
   if (!gLevel) return;
-  gSeen = gWake.now();   // before the records are taken: an interrupt from here on ends the next sleep at once
   const uint64_t now = rel(nowMs);
   if (!gStarted) {
     gStarted = true;
-    gMachine.start(kEnv, m, now);
+    gMachine.start(kEnv, m, table, now);
   } else {
-    gMachine.step(kEnv, m, now);
+    gMachine.step(kEnv, m, table, now);
   }
   publish();
   pianoirq::WakeStats::Window w;
   if (gWakes.due(now, &w)) {
     note("idle: %u wakeups in %u s, irq %u (timer %u, kick %u; uplow %s%s, at rest %llu s; SPI 771-774 counts %llu %llu %llu %llu; %llu "
-         "interrupts, %u misses)", w.wakeups, w.seconds, w.irqs, w.timeouts, w.kicks, uplow::phaseName(gMachine.phase()),
-         gMachine.rest() ? " at rest" : "",
-         (unsigned long long)(gRestMs / 1000), (unsigned long long)gCtl[0].line.count(), (unsigned long long)gCtl[1].line.count(),
+         "interrupts, %u misses, %llu spurious, %llu heartbeats, %llu window writes, %u resets)", w.wakeups, w.seconds, w.irqs, w.timeouts,
+         w.kicks, uplow::phaseName(gMachine.phase()), gMachine.rest() ? " at rest" : "", (unsigned long long)(gRestMs / 1000),
+         (unsigned long long)gCtl[0].line.count(), (unsigned long long)gCtl[1].line.count(),
          (unsigned long long)gCtl[2].line.count(), (unsigned long long)gCtl[3].line.count(), (unsigned long long)gMachine.events(),
-         gMachine.misses());
+         gMachine.misses(), (unsigned long long)gMachine.spurious(), (unsigned long long)gMachine.beats(),
+         (unsigned long long)gMachine.windowWrites(), gMachine.resets());
     gRestMs = 0;
   }
 }
 
-Poll pianothermal::irq::hookTier(Poll polled, Poll atRest, uint64_t nowMs)
+void pianothermal::irq::hookTrips(const Monitor &m, const trips::Table &table)
 {
-  return gLevel ? gMachine.tier(polled, atRest, rel(nowMs)) : polled;
+  if (gLevel) gMachine.retrip(kEnv, m, table);
 }
-uint32_t pianothermal::irq::hookBase(uint32_t baseMs) { return gLevel ? gMachine.baseMs(baseMs) : baseMs; }
-bool pianothermal::irq::hookHolding(uint64_t nowMs) { return gLevel && gMachine.holding(rel(nowMs)); }
+void pianothermal::irq::hookWoke() { gMachine.woke(); }
 
-bool pianothermal::irq::hookSleep(uint32_t ms, const volatile bool *stop)
+pianothermal::irq::View pianothermal::irq::hookView()
 {
-  if (!gLevel) return false;
-  if (!gMachine.live()) {   // fell back: the caller's own wait, counted as a timer wake-up for the line
-    if (gMachine.phase() == uplow::Phase::failed) gWakes.count(pianoirq::Woke::timeout);
-    return false;
-  }
-  hookSleep(ms, stop, gSeen);
-  return true;
+  return {gMachine.trusted(), gMachine.crossed(), gMachine.polled(), gMachine.unexplained()};
 }
 
 uint32_t pianothermal::irq::hookEpoch() { return gWake.now(); }
@@ -275,15 +260,6 @@ bool pianothermal::irq::hookPending()
   for (unsigned c = 0; c < kControllers; ++c)
     if (__atomic_load_n(&gCtl[c].events, __ATOMIC_ACQUIRE) || (gMachine.attached(c) && !gCtl[c].line.live())) return true;
   return false;
-}
-
-bool pianothermal::irq::hookCoversSensors(int32_t maxUpperDeci)
-{
-  if (!gLock) return false;
-  const uintptr_t token = envLock(nullptr);
-  const bool covered = gMachine.fullUpperCoverage(maxUpperDeci);
-  envUnlock(nullptr, token);
-  return covered && !hookPending();
 }
 
 void pianothermal::irq::hookSleep(uint32_t ms, const volatile bool *stop, uint32_t epoch)
