@@ -11,7 +11,7 @@ constexpr char kHeadFunction[] = "NativeGopDisplayDpHead";
 constexpr char kHeadWatchFunction[] = "PianoDpuDpHeadWatch";
 constexpr char kIntfWordsFunction[] = "PianoDpuDpIntfWords"; // observation: staged INTF_0 words for one generation
 constexpr char kSubmitFunction[] = "PianoDpSubmit";
-constexpr uint32_t kVersion = 3;
+constexpr uint32_t kVersion = 4;
 
 constexpr bool enabled(uint32_t arg) { return arg == 1; }
 
@@ -43,8 +43,8 @@ Stream streamProfile(Read arg)
 constexpr unsigned kBufferSlots = 2;
 
 // From the validated sink EDID. Generation is a nonzero, increasing session
-// number, including after retrain on the same attachment. Timing ID is local
-// to this generation; the publisher exposes the admitted RGB8 SST mode list.
+// number, including after retrain on the same attachment. Timing IDs identify
+// EDID timings independently of the trained link.
 struct Sink {
   uint16_t manufacturer = 0, product = 0, widthMm = 0, heightMm = 0;
   uint32_t serial = 0;
@@ -66,14 +66,27 @@ struct Head {
   uint8_t frontSlot = 0; // only the other slot may be written by the producer
 };
 
-// The real supported-mode list behind a head generation and the EDID's true native format. list points at the publisher's
-// table, valid while the generation is live; the consumer copies the timings it publishes. Timing IDs are
-// pianodp::kFirstExternalTimingId + index in list.
+struct HeadMode {
+  pianodp::DpExternalTiming timing{};
+  uint32_t id = 0;
+  constexpr bool operator==(const HeadMode &) const = default;
+};
+
+// Supported timings and the EDID's true native format. The connect caller owns
+// the input list. A query can supply room for kMaxExternalTimingModes records;
+// the DPU copies the reply under its lock and points list at the caller's storage.
 struct HeadModes {
-  const pianodp::DpExternalTiming *list = nullptr;
+  const HeadMode *list = nullptr;
   uint32_t count = 0;
   uint32_t nativeIndex = 0;   // index in list when the EDID preferred/native timing was admitted
   uint16_t nativeWidth = 0, nativeHeight = 0; // EDID preferred DTD, else first native SVD; 0 when none
+
+  constexpr const HeadMode *find(uint32_t id) const
+  {
+    for (uint32_t i = 0; list && i < count; ++i)
+      if (list[i].id == id) return &list[i];
+    return nullptr;
+  }
 };
 
 enum class Action : uint32_t { query, connect, present, disconnect };

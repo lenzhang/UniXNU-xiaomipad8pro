@@ -1003,7 +1003,7 @@ private:
     bool runDpJob(const Job &, bool retired);
     void finishWaitingSwap(bool shown);
     void completeDisplaySwap_gated(IOMFBSwapIORequest *swap);
-    IOReturn queryDpHead(pianodpd::Request &);
+    IOReturn queryDpHead(pianodpd::Request &, pianodpd::HeadMode *out = nullptr);
     uint64_t dpGeneration() const { return __atomic_load_n(&fDpGeneration, __ATOMIC_ACQUIRE); }
     bool fPlugged;                    // its hot-plug state as last notified
     pianodp::FakeConfig fFake;
@@ -1054,8 +1054,9 @@ struct NativeGopDisplay::SwapState : gopswap::SwapChainTimeline {
     bool dpHeadWatching = false;
     // The physical DP head query/confirm requests and the published mode list (heap, so the class stays under 16 KiB).
     pianodpd::Request dpHeadQuery, dpHeadConfirm;
+    pianodpd::HeadMode dpHeadModes[pianodp::kMaxExternalTimingModes]{};
     struct DpModeTable {
-      pianodp::DpExternalTiming list[pianodp::kMaxExternalTimingModes]{};
+      pianodpd::HeadMode list[pianodp::kMaxExternalTimingModes]{};
       uint32_t count = 0, nativeIndex = 0;
       uint16_t nativeWidth = 0, nativeHeight = 0;
     } dpModes;
@@ -2748,9 +2749,9 @@ bool NativeGopDisplay::setupRamSurface()
     return true;
 }
 
-IOReturn NativeGopDisplay::queryDpHead(pianodpd::Request &request)
+IOReturn NativeGopDisplay::queryDpHead(pianodpd::Request &request, pianodpd::HeadMode *out)
 {
-    return getProvider()->callPlatformFunction(pianodpd::kHeadFunction, false, &request, nullptr, nullptr, nullptr);
+    return getProvider()->callPlatformFunction(pianodpd::kHeadFunction, false, &request, out, nullptr, nullptr);
 }
 
 void NativeGopDisplay::finishWaitingSwap(bool shown)
@@ -2888,7 +2889,7 @@ bool NativeGopDisplay::pollDpHead()
         return false;
     auto &request = fSwapTimeline->dpHeadQuery;
     request = pianodpd::Request{};
-    const IOReturn result = queryDpHead(request);
+    const IOReturn result = queryDpHead(request, fSwapTimeline->dpHeadModes);
     if (result != kIOReturnSuccess)
         return false;
     const auto &head = request.head;
@@ -7919,7 +7920,7 @@ bool NativeGopDisplay::createDisplayAttributes()
     uint32_t width = static_cast<uint32_t>(fVideo.v_width), height = static_cast<uint32_t>(fVideo.v_height);
     // The physical DP head publishes the real supported-mode list (each timing's own raster and ID) and keeps the EDID's
     // true native size for NativeFormat*, not the currently driven mode's size.
-    const pianodp::DpExternalTiming *dpList = nullptr;
+    const pianodpd::HeadMode *dpList = nullptr;
     uint32_t dpModeCount = 0;
     if (fPhysical) {
         if (fDpMode.generation && fSwapTimeline && fSwapTimeline->dpModes.count) {
@@ -7956,9 +7957,9 @@ bool NativeGopDisplay::createDisplayAttributes()
         if (fPhysical) {
             if (dpList) {
                 for (uint32_t i = 0; i < dpModeCount; ++i) {
-                    const auto &t = dpList[i];
+                    const auto &t = dpList[i].timing;
                     const unsigned hz = (t.refresh16_16 + 32768) >> 16;
-                    if (!appendTiming(timings, timingColors, pianodp::kFirstExternalTimingId + i, t.horizontal.active,
+                    if (!appendTiming(timings, timingColors, dpList[i].id, t.horizontal.active,
                                       t.vertical.active, hz, nullptr, &t))
                         break;
                 }
@@ -8168,13 +8169,17 @@ IOReturn NativeGopDisplay::publishInitialMode()
 IOReturn NativeGopDisplay::set_digital_out_mode(unsigned int colorID, unsigned int timingID)
 {
     if (fPhysical) {
-        uint32_t count = 1; // pre-connect placeholder (ID 1000); afterwards the published supported list
-        if (fDpMode.generation && fSwapTimeline && fSwapTimeline->dpModes.count)
-            count = fSwapTimeline->dpModes.count < pianodp::kMaxExternalTimingModes
-                ? fSwapTimeline->dpModes.count : pianodp::kMaxExternalTimingModes;
-        return colorID == kColorID && count && timingID >= pianodp::kFirstExternalTimingId &&
-                       timingID < pianodp::kFirstExternalTimingId + count
-                   ? kIOReturnSuccess : kIOReturnBadArgument;
+        if (colorID != kColorID)
+            return kIOReturnBadArgument;
+        if (!fDpMode.generation)
+            return timingID == pianodp::kFirstExternalTimingId ? kIOReturnSuccess : kIOReturnBadArgument;
+        if (fSwapTimeline) {
+            const auto &table = fSwapTimeline->dpModes;
+            const pianodpd::HeadModes modes{table.list, table.count};
+            if (modes.find(timingID))
+                return kIOReturnSuccess;
+        }
+        return kIOReturnBadArgument;
     }
     const auto selection = gopmodes::select(fDynamicRefresh, 0, colorID, timingID, fNativeModes);
     if (selection.action == gopmodes::Action::badColor)
@@ -8862,7 +8867,7 @@ IOReturn AppleParavirtGPU::callPlatformFunction(const OSSymbol *name, bool wait,
     request->result = Result::offline;
     if (!dpu)
         return kIOReturnSuccess;
-    const IOReturn status = dpu->callPlatformFunction(kScanoutFunction, false, request, nullptr, nullptr, nullptr);
+    const IOReturn status = dpu->callPlatformFunction(kScanoutFunction, false, request, p2, nullptr, nullptr);
     if (status == kIOReturnUnsupported)
         return kIOReturnSuccess;
     if (status == kIOReturnSuccess && !gopdp::publishable(request->head)) {

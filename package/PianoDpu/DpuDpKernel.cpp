@@ -471,7 +471,7 @@ IOReturn dpScanoutRequest(void *request, const void *connection, const void *sou
     gLive.querying = true;
     gLive.queryBusy = false;
     r->head = gScanout.head();
-    r->modes = r->head.generation ? gScanout.headModes() : pianodpd::HeadModes{};
+    if (r->head.generation) r->modes = gScanout.headModes(static_cast<HeadMode *>(const_cast<void *>(connection)));
     gLive.querying = false;
     if (gLive.queryBusy) status = kIOReturnBusy;
     else if (!r->head.generation) gScanout.revoke();

@@ -268,7 +268,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
     Event *dpHeadEvent = nullptr;
     pianodpd::Request dpHeadQuery, dpHeadConfirm;
     struct DpModeTable {
-      pianodp::DpExternalTiming list[pianodp::kMaxExternalTimingModes]{};
+      pianodpd::HeadMode list[pianodp::kMaxExternalTimingModes]{};
       uint32_t count = 0, nativeIndex = 0;
       uint16_t nativeWidth = 0, nativeHeight = 0;
     } dpModes;
@@ -815,7 +815,8 @@ void testDpModePublication()
   d.fDpMode.sink.heightMm = 296;
   d.fDpMode.sink.serial = 12345;
   d.fDpMode.mode = {{2200, 1920, 44, 148, 88, true}, {1125, 1080, 5, 36, 4, true}, 148500000, 60u << 16};
-  d.fDpMode.timingId = pianodp::kFirstExternalTimingId + 2;
+  constexpr unsigned hd = 20101, qhd = 614123, uhd = 212310;
+  d.fDpMode.timingId = hd;
   d.fVideo.v_width = 1920;
   d.fVideo.v_height = 1080;
   auto &m = d.fSwapTimeline->dpModes;
@@ -823,26 +824,32 @@ void testDpModePublication()
   m.nativeWidth = 3840;
   m.nativeHeight = 2160;
   m.nativeIndex = 0;
-  m.list[0] = d.fDpMode.mode;
-  m.list[1] = {{2720, 2560, 32, 80, 48, true}, {1481, 1440, 5, 33, 3, false}, 241500000, 60u << 16};
-  m.list[2] = {{4400, 3840, 88, 296, 176, true}, {2250, 2160, 10, 72, 8, true}, 297000000, 30u << 16};
+  m.list[0] = {d.fDpMode.mode, hd};
+  m.list[1] = {{{2720, 2560, 32, 80, 48, true}, {1481, 1440, 5, 33, 3, false}, 241500000, 60u << 16}, qhd};
+  m.list[2] = {{{4400, 3840, 88, 296, 176, true}, {2250, 2160, 10, 72, 8, true}, 297000000, 30u << 16}, uhd};
   elements.clear();
   lastNativeWidth = lastNativeHeight = 0;
   lastAspect = 0;
   assert(d.createDisplayAttributes());
   assert(elements.size() == 3);
   assert(elements[0].width == 1920 && elements[0].height == 1080 && elements[0].hz == 60 &&
-         elements[0].id == pianodp::kFirstExternalTimingId);
+         elements[0].id == hd);
   assert(elements[1].width == 2560 && elements[1].height == 1440 && elements[1].hz == 60 &&
-         elements[1].id == pianodp::kFirstExternalTimingId + 1);
+         elements[1].id == qhd);
   assert(elements[2].width == 3840 && elements[2].height == 2160 && elements[2].hz == 30 &&
-         elements[2].id == pianodp::kFirstExternalTimingId + 2);
+         elements[2].id == uhd);
   assert(lastNativeWidth == 3840 && lastNativeHeight == 2160 && lastAspect == ((uint64_t(3840) << 16) / 2160));
-  assert(d.timing == pianodp::kFirstExternalTimingId + 2);
-  assert(d.set_digital_out_mode(100, pianodp::kFirstExternalTimingId) == kIOReturnSuccess);
-  assert(d.set_digital_out_mode(100, pianodp::kFirstExternalTimingId + 2) == kIOReturnSuccess);
-  assert(d.set_digital_out_mode(100, pianodp::kFirstExternalTimingId + 3) == kIOReturnBadArgument);
-  assert(d.set_digital_out_mode(101, pianodp::kFirstExternalTimingId) == kIOReturnBadArgument);
+  assert(d.timing == hd);
+  assert(d.set_digital_out_mode(100, hd) == kIOReturnSuccess);
+  assert(d.set_digital_out_mode(100, uhd) == kIOReturnSuccess);
+  assert(d.set_digital_out_mode(100, hd + 1) == kIOReturnBadArgument);
+  assert(d.set_digital_out_mode(101, hd) == kIOReturnBadArgument);
+  // Training down compacts the list, while saved IDs retain their meanings.
+  m.count = 1;
+  elements.clear();
+  assert(d.createDisplayAttributes() && elements.size() == 1 && elements[0].id == hd);
+  assert(d.set_digital_out_mode(100, hd) == kIOReturnSuccess);
+  assert(d.set_digital_out_mode(100, uhd) == kIOReturnBadArgument);
 }
 
 void testInternalDisplayOpen()

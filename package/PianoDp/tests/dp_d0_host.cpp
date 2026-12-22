@@ -1005,7 +1005,11 @@ static void testExternalModes()
   constexpr DpLink wide{kDpHbr2Khz, 4}, narrow{kDpHbr2Khz, 2};
   constexpr auto rgb8 = DpPixelFormat::Rgb8;
   const auto full = buildDpExternalModes(edid, wide, rgb8);
-  CHECK(full.count == 5 && full.timingId(0) == 1000 && full.timingId(4) == 1004 && !full.timingId(5));
+  CHECK(full.count == 5 && !full.timingId(5));
+  for (size_t i = 0; i < full.count; ++i) {
+    CHECK(full.timingId(i) && full.timingId(i) != kFirstExternalTimingId);
+    for (size_t j = 0; j < i; ++j) CHECK(full.timingId(i) != full.timingId(j));
+  }
   // Preferred DTD first, then the remaining fitting timings by descending pixel clock.
   CHECK(full.modes[0].pixelHz == 533250000 && full.modes[1].pixelHz == 594000000 && full.modes[2].pixelHz == 297000000 &&
         full.modes[3].pixelHz == 241500000 && full.modes[4].pixelHz == 148500000);
@@ -1017,10 +1021,34 @@ static void testExternalModes()
   CHECK(limited.count == 3 && limited.modes[0] == full.modes[2] && limited.modes[1] == full.modes[3] &&
         limited.modes[2] == full.modes[4]);
   CHECK(limited.nativeWidth == 3840 && limited.nativeHeight == 2160);
+  CHECK(limited.timingId(0) == full.timingId(2) && limited.timingId(1) == full.timingId(3) &&
+        limited.timingId(2) == full.timingId(4));
+  const auto fallbackRate = buildDpExternalModes(edid, {kDpHbrKhz, 2}, rgb8);
+  CHECK(fallbackRate.count == 1 && fallbackRate.modes[0] == full.modes[4] &&
+        fallbackRate.timingId(0) == full.timingId(4));
+  edid.preferredMode = 3;
+  const auto reordered = buildDpExternalModes(edid, wide, rgb8);
+  for (size_t i = 0; i < reordered.count; ++i)
+    for (size_t j = 0; j < full.count; ++j)
+      if (reordered.modes[i] == full.modes[j]) CHECK(reordered.timingId(i) == full.timingId(j));
   CHECK(!buildDpExternalModes(edid, {kDpRbrKhz, 1}, rgb8).count);
   CHECK(!buildDpExternalModes(edid, {kDpHbr2Khz, 3}, rgb8).count);
   for (auto format : {DpPixelFormat::Rgb10, DpPixelFormat::Ycbcr420, DpPixelFormat(255)})
     CHECK(!buildDpExternalModes(edid, wide, format).count);
+
+  // Distinct EDID timings can share the same 29-bit hash, even with the same active raster.
+  EdidInfo collision;
+  collision.modeCount = 2;
+  collision.modes[0].timing = {146829, 1920, 396, 111, 44, 1080, 45, 4, 5, true, true};
+  collision.modes[1].timing = {227395, 1920, 294, 111, 44, 1080, 45, 4, 5, true, true};
+  CHECK(dpTimingIdentity(collision.modes[0].timing).id() == dpTimingIdentity(collision.modes[1].timing).id());
+  const auto sortedCollision = buildDpExternalModes(collision, narrow, rgb8);
+  CHECK(sortedCollision.count == 2 && sortedCollision.timingId(0) != sortedCollision.timingId(1));
+  std::swap(collision.modes[0], collision.modes[1]);
+  collision.preferredMode = 1;
+  const auto preferredCollision = buildDpExternalModes(collision, narrow, rgb8);
+  CHECK(preferredCollision.count == 2 && preferredCollision.timingId(0) == sortedCollision.timingId(1) &&
+        preferredCollision.timingId(1) == sortedCollision.timingId(0));
 
   // VICs can supply the first mode when every DTD falls outside the link budget.
   const auto base = baseBlock(k4k60Rb, 1);

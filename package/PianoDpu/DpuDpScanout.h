@@ -182,7 +182,7 @@ class Scanout {
   pianodpd::Result present(uint64_t generation, unsigned slot);
   pianodpd::Result disconnect(uint64_t generation);
   pianodpd::Head head();
-  pianodpd::HeadModes headModes() const { return state == State::online ? infoModes : pianodpd::HeadModes{}; }
+  pianodpd::HeadModes headModes(pianodpd::HeadMode *out) const;
   // Observation only: the staged INTF_0 words for the online generation (false when not online/stale).
   bool intfWords(uint64_t generation, pianodp::IntfWords &out) const;
   void revoke() { if (state == State::online) state = State::staged; }
@@ -198,7 +198,7 @@ class Scanout {
   Plan active;
   pianodpd::Head info;
   pianodpd::HeadModes infoModes;
-  pianodp::DpExternalTiming modeList[pianodp::kMaxExternalTimingModes]{};
+  pianodpd::HeadMode modeList[pianodp::kMaxExternalTimingModes]{};
   pianodp::IntfWords stagedIntf{};
   // Mixer size, op mode, blending and every source select touched by the lease.
   uint32_t mixer[2][kMixerWords]{};

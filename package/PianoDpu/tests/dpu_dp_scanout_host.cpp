@@ -481,19 +481,20 @@ void hotplug()
   seedUnusedMixers(b);
   const auto panelRegs = b.regs;
   b.regs[kIntfBase + kIntfFrameCount] = UINT32_MAX - 1;
-  const pianodp::DpExternalTiming modes[2] = {hd.mode, uhd.mode};
+  const pianodpd::HeadMode modes[2] = {{hd.mode, 26857}, {uhd.mode, 173263}};
   Connection pub = uhd;
-  pub.timingId = pianodp::kFirstExternalTimingId + 2;
+  pub.timingId = modes[1].id;
   pub.headModes = {modes, 2, 1, 3840, 2160};
   b.connect(pub);
   using E = Board::Event;
   CHECK(b.events == std::vector<E>({E::acquire, E::prepare, E::flush, E::start, E::send}));
   CHECK(b.engine.head().generation == 1 && b.engine.head().frontSlot == 0 && b.engine.head().frame == 0);
+  pianodpd::HeadMode copiedModes[pianodp::kMaxExternalTimingModes]{};
   {
     // The chosen mode's published ID and the supported-mode/native table are kept for the query reply.
-    CHECK(b.engine.head().timingId == pianodp::kFirstExternalTimingId + 2);
-    const auto hm = b.engine.headModes();
-    CHECK(hm.count == 2 && hm.list && hm.list[0] == modes[0] && hm.list[1] == modes[1] &&
+    CHECK(b.engine.head().timingId == modes[1].id);
+    const auto hm = b.engine.headModes(copiedModes);
+    CHECK(hm.count == 2 && hm.list == copiedModes && hm.list[0] == modes[0] && hm.list[1] == modes[1] &&
           hm.nativeIndex == 1 && hm.nativeWidth == 3840 && hm.nativeHeight == 2160);
   }
   {
@@ -523,10 +524,10 @@ void hotplug()
   b.epoch++;
   CHECK(!b.engine.head().generation && b.engine.connect(b.epoch, hd, b.backend()) == Result::busy);
   CHECK(b.engine.disconnect(b.epoch) == Result::stale && b.vote);
-  CHECK(b.engine.headModes().count == 2);
+  CHECK(b.engine.headModes(copiedModes).count == 2);
   b.events.clear();
   CHECK(b.engine.disconnect(1) == Result::ok && !b.vote);
-  CHECK(!b.engine.headModes().count && !b.engine.headModes().list);
+  CHECK(!b.engine.headModes(copiedModes).count && !b.engine.headModes(copiedModes).list);
   CHECK(b.events == std::vector<E>({E::retire, E::idle, E::stop, E::reset, E::release}));
   CHECK(b.engine.disconnect(1) == Result::ok);
   CHECK(b.read(kIntfBase + kIntfMux) == 0x40f && !b.read(ctl1 + kCtlIntfActive));

@@ -11,15 +11,15 @@ enum class DpPixelFormat : uint8_t { Rgb8, Rgb10, Ycbcr420 };
 
 struct DpExternalModes {
   static constexpr size_t kMaxModes = kMaxExternalTimingModes;
-  static constexpr uint32_t kFirstTimingId = kFirstExternalTimingId;
   size_t count = 0;
   DpExternalTiming modes[kMaxModes]{};
+  uint32_t timingIds[kMaxModes]{};
   // The EDID's true native format: preferred detailed timing when present, else the first native CTA SVD; active size
   // (0 when the EDID names none). nativeIndex is its position in modes[] when admitted.
   uint16_t nativeWidth = 0, nativeHeight = 0;
   uint32_t nativeIndex = 0;
 
-  constexpr uint32_t timingId(size_t index) const { return index < count ? kFirstTimingId + uint32_t(index) : 0; }
+  constexpr uint32_t timingId(size_t index) const { return index < count ? timingIds[index] : 0; }
 };
 
 constexpr uint32_t kDpExternalMaxPixelKhz = 594000;  // CTA UHD at 60 Hz
@@ -62,8 +62,52 @@ constexpr const char *dpModeRefusalName(DpModeRefusal refusal, DpStreamRefusal s
   return "?";
 }
 
-// Keep detailed timings (including the base preferred timing) before VICs, in EDID
-// order within each group. Identical rasters, clocks and syncs share an ID.
+// The complete EDID timing determines the ID. Resolve hash collisions against
+// the unfiltered EDID in timing order, so link fallback and preference cannot rename a mode.
+struct DpTimingIdentity {
+  uint32_t words[6];
+
+  constexpr bool operator<(const DpTimingIdentity &other) const
+  {
+    for (unsigned i = 0; i < sizeof words / sizeof words[0]; ++i)
+      if (words[i] != other.words[i]) return words[i] < other.words[i];
+    return false;
+  }
+
+  constexpr uint32_t id() const
+  {
+    uint32_t hash = 2166136261u;
+    for (uint32_t word : words) hash = (hash ^ word) * 16777619u;
+    // Leave the boot placeholder and collision IDs outside the hash range.
+    return 0x40000000u | (hash & 0x1fffffffu);
+  }
+};
+
+constexpr DpTimingIdentity dpTimingIdentity(const DpTiming &t)
+{
+  return {{t.pixelKhz,
+           uint32_t(t.hActive) << 16 | t.hBlank, uint32_t(t.hSyncOffset) << 16 | t.hSyncWidth,
+           uint32_t(t.vActive) << 16 | t.vBlank, uint32_t(t.vSyncOffset) << 16 | t.vSyncWidth,
+           unsigned(t.hSyncPositive) | unsigned(t.vSyncPositive) << 1 |
+           unsigned(t.separateSync) << 2 | unsigned(t.interlaced) << 3}};
+}
+
+inline uint32_t dpEdidTimingId(const EdidInfo &edid, const DpTiming &timing)
+{
+  const auto key = dpTimingIdentity(timing);
+  const uint32_t id = key.id();
+  bool collision = false;
+  uint32_t earlier = 0;
+  for (size_t i = 0; i < edid.modeCount; ++i) {
+    const auto other = dpTimingIdentity(edid.modes[i].timing);
+    if (other < key) {
+      ++earlier;
+      collision |= other.id() == id;
+    }
+  }
+  return collision ? 0x60000000u + earlier : id;
+}
+
 // verdict, when given, receives one entry per parsed EDID mode (indexed like edid.modes).
 inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, DpPixelFormat format,
                                             uint32_t sourceMaxRateKhz = kPianoDpMaxRateKhz,
@@ -165,6 +209,7 @@ inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, D
     if (verdict && i < EdidInfo::kMaxModes) verdict[i] = v;
     if (!v.admitted) continue;
     if (i == nativeSource) table.nativeIndex = uint32_t(table.count);
+    table.timingIds[table.count] = dpEdidTimingId(edid, t);
     table.modes[table.count++] = v.timing;
     if (table.count == DpExternalModes::kMaxModes) return table;
   }
