@@ -3506,7 +3506,9 @@ struct TransportStorage {
   HttRx htt;
   ScanList bgScanList;
   NetQueue txQueue;
-  StaEnv joinEnv;  // ladder-only, off the stack across all nested level 7 and discovery callbacks
+  // Ladder-only station setup kept outside the nested transport callbacks.
+  StaOptions joinOptions;
+  StaEnv joinEnv;
 };
 TransportStorage *gTransport;
 bool gHttPlanned;
@@ -9070,7 +9072,8 @@ int level7(IOService *owner)
     linkTeardown();
     return -1;
   }
-  StaOptions o;
+  auto &o = gTransport->joinOptions;
+  renew(o);
   o.flags = gArgs.l7;
   o.vdevId = gLink.options.vdevId;
   o.chains = linkdetail::chainCountOf(gLink.caps.rfChains);

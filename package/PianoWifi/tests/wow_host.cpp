@@ -115,6 +115,7 @@ struct RadioModel {
   std::array<WowStep, 20> ran = {};
   unsigned stages = 0;
   bool firmwareBusy = false, nackOnce = false, apLost = false, staleKeys = false, joining = false, fenced = false;
+  bool releaseDdrRefused = false;
   bool masked = false, rail = true, ddr = true, associated = true, keys = true, apReceipt = false;
   uint32_t mhiState = kStateM0, writes = 0, naps = 0, retained = 0, cold = 0;
   uint32_t generation = 13, sequence = 0xfefe;
@@ -200,7 +201,7 @@ struct RadioModel {
       break;
     case WowStep::DdrDrop:
       assert(mhiState == kStateM3 && rail);
-      ddr = false;
+      ddr = releaseDdrRefused;
       break;
     case WowStep::DdrRestore:
       assert(mhiState == kStateM3 && rail && masked);
@@ -277,7 +278,11 @@ void testCycles()
   assert(retained->writes == 4 && retained->retained == 2 && !retained->cold && !retained->fenced);
   assert(retained->apReceipt && retained->associated && retained->keys && retained->rail);
   assert(retained->generation == 13 && retained->sequence == 0xfefe && netQueueCount(retained->queued) == 1);
+  auto voteHeld = std::make_unique<RadioModel>();
+  voteHeld->releaseDdrRefused = true;
+  assert(voteHeld->cycle() == WowStep::Count && voteHeld->retained == 1);
   for (auto fail : kWowSuspendSteps) {
+    if (fail == WowStep::DdrDrop) continue; // a failed optional drop keeps the floor
     auto model = std::make_unique<RadioModel>();
     assert(model->cycle(fail) == fail && model->naps == 1 && model->cold == 1 && model->fenced);
     assert(model->ran[model->stages - 1] == fail);
