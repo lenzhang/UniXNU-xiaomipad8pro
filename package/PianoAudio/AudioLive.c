@@ -788,12 +788,11 @@ static void plan_send(AudioLive *l, AudioLivePlan *p, uint32_t now)
     const int forward = p->seq.state == ArSeqIdle || p->seq.state == ArSeqUp || (p->unsent && !p->pending_undo);
     if (forward && l->aborting &&
         ((p == &l->splan && l->spk_state == LiveStopping) || (p == &l->mplan && l->mic_state == LiveStopping))) cancel_start(p);
-    if (l->held || others_busy(l, p)) return;
-    if (forward && p == &l->splan && l->spk_state == LiveStarting && spk_start_cancelled(l)) cancel_spk_start(l);
+    if (forward && p == &l->splan && l->spk_state == LiveStarting && (l->held || spk_start_cancelled(l))) cancel_spk_start(l);
     if (forward && p == &l->mplan && l->mic_state == LiveStarting) {
         /* Never cancel on top of an outstanding MAP/OPEN. The reply above
          * establishes exactly which steps the reverse walk must undo. */
-        const int stop = l->sleeping || !mic_wanted(l->sh);
+        const int stop = l->sleeping || l->held || !mic_wanted(l->sh);
         if (!stop && ns_changed(l))
             l->ns_restart = ns_target(l, load(&l->sh->mic_ns)) != l->ns_running;
         if (stop || l->ns_restart) {
@@ -801,6 +800,10 @@ static void plan_send(AudioLive *l, AudioLivePlan *p, uint32_t now)
             l->mic_state = LiveStopping;
             mic_window_end(l, l->sleeping ? "sleep" : stop ? "input-stop" : "ns-switch", now);
         }
+    }
+    if (l->held || others_busy(l, p)) {
+        if (!p->unsent) ar_seq_next_local(&p->seq);
+        return;
     }
     if (!p->unsent) {
         const uint32_t n = ar_seq_next(&p->seq, p->pkt, sizeof p->pkt);
@@ -2067,9 +2070,10 @@ static void mic_window_end(AudioLive *l, const char *event, uint32_t now)
 static int live_va_on(void *owner)
 {
     AudioLive *l = owner;
-    const int r = l->ops.va_mic ? l->ops.va_mic(l->ops.ctx, 1, l->micplan.device.channels == 4u) : -1;
-    LOG(l, "live: mic: the VA macro's DMIC path %s gen %u", r ? "FAILED" : "on", l->mic_route_generation);
-    if (!r) l->va_on = 1;
+    const int r = l->ops.va_mic ? l->ops.va_mic(l->ops.ctx, AudioMicStart, l->micplan.device.channels == 4u, &l->va_ready_us) : -1;
+    l->va_on = !r || r == ArLocalPending;   /* undo also owns a partially mapped VA path */
+    if (r != ArLocalPending)
+        LOG(l, "live: mic: the VA macro's DMIC path %s gen %u", r ? "FAILED" : "on", l->mic_route_generation);
     return r;
 }
 
@@ -2077,7 +2081,8 @@ static int live_va_off(void *owner)
 {
     AudioLive *l = owner;
     if (!l->va_on) return 0;
-    const int r = l->ops.va_mic ? l->ops.va_mic(l->ops.ctx, 0, 0) : 0;
+    const int r = l->ops.va_mic(l->ops.ctx, AudioMicStop, 0, &l->va_ready_us);
+    if (r == ArLocalPending) return r;
     l->va_on = 0;
     LOG(l, "live: mic: the VA macro's DMIC path off gen %u result %d", l->mic_route_generation, r);
     return r;
@@ -2560,7 +2565,10 @@ static void finish(AudioLive *l, uint32_t now)
     store(&l->sh->accepting, 0);
     capture_down(l);
     live_amps_hold(l);
-    if (l->va_on && l->ops.va_mic) {(void)l->ops.va_mic(l->ops.ctx, 0, 0); l->va_on = 0;}
+    if (l->va_on) {
+        (void)l->ops.va_mic(l->ops.ctx, AudioMicAbandon, 0, &l->va_ready_us);
+        l->va_on = 0;
+    }
     if (!l->sleep_failed) {
         if (!l->mplan.seq.mapping_uncertain) {
             if (!l->splan.seq.mapping_uncertain) dma_zero(l, AUDIO_DMA_SPEAKER, AUDIO_DMA_MIC);
@@ -2595,7 +2603,6 @@ static void go_off(AudioLive *l, uint32_t now)
     store(&l->sh->accepting, 0);
     capture_down(l);
     live_amps_hold(l);
-    l->va_on = 0;   /* the VA macro and the LPI pins are clocked by the DSP's votes: not touched once it may be gone */
     plan_drop(&l->splan);
     plan_drop(&l->mplan);
     plan_drop(&l->xplan);

@@ -422,12 +422,21 @@ void vaWrite(void *, uint32_t off, uint32_t v)
   wr32(gVa.va + off, v);
   dsb();
 }
-void vaSleep(void *, uint32_t us)
+void txSleep(void *, uint32_t us)
 {
   if (us >= 1000) IOSleep(us / 1000);
   if (us % 1000) IODelay(us % 1000);
 }
-const AudioVaIo kVaIo = {nullptr, vaRead, vaWrite, vaSleep};
+uint64_t vaClockUs(void *)
+{
+  uint64_t ns;
+  absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+  return ns / 1000u;
+}
+const AudioVaIo kVaIo = {nullptr, vaRead, vaWrite, vaClockUs};
+AudioVaTransition gVaTransition;
+uint64_t gVaStartUs;
+uint64_t gVaMaxStepUs;
 
 void vaUnmap()
 {
@@ -458,7 +467,7 @@ void txWrite(void *, uint32_t off, uint32_t v)
   wr32(gTxMacro.va + off, v);
   dsb();
 }
-const AudioTxMacroIo kTxIo = {nullptr, txRead, txWrite, vaSleep};
+const AudioTxMacroIo kTxIo = {nullptr, txRead, txWrite, txSleep};
 
 void quadLog(const char *event, const AudioVaReadback &v, const AudioTxReadback &r, int result)
 {
@@ -551,13 +560,16 @@ void lpiLog(const char *event)
 // mic-gain1: written by the sysctl, read at each VA bring-up (the live worker); 32-bit atomics, no lock.
 uint32_t gMicGainRequest, gMicGainApplied, gMicGainStarts;
 
-int vaMicVa(int on)   // the VA decimators' route (mic-route1's decimators, mic-gain1's gain)
+int vaMicVa(int on, uint64_t *ready)
 {
-  const int route = gArgs.micRoute;
   AudioVaReadback rb = {};
   if (!on) {
-    if (!gVaOn) return 0;
-    const int result = audio_va_off(&kVaIo, route, &rb);
+    const int route = gVaTransition.route;
+    const int result = audio_va_off(&kVaIo, &gVaTransition, &rb);
+    if (result == AudioVaPending) {
+      *ready = gVaTransition.ready_us;
+      return ArLocalPending;
+    }
     const unsigned pins = audio_va_pin_restore(&kLpiIo, gLpiState, gLpiCount);
     vaRouteLog("off", route, rb, result);
     lpiLog("restore");
@@ -566,30 +578,43 @@ int vaMicVa(int on)   // the VA decimators' route (mic-route1's decimators, mic-
     gVaOn = false;
     return result || pins ? -1 : 0;
   }
-  gLpiCount = audio_va_pins(route, gLpiPins);
-  if (!gLpiCount || gLpiCount > AUDIO_MIC_LPI_PINS) return -1;
-  if (!mapRegion(gVa, kVaMacro, 0x1000, kIOMapInhibitCache)) {
-    piano_audio_log("mic-route1: map failed gen %u VA macro", gMicRouteGeneration);
-    vaUnmap();
-    return -1;
-  }
-  for (unsigned i = 0; i < gLpiCount; ++i) {
-    if (audio_mic_path_map_tick(&gMicPath, i) ||   // the ledger's budget gate, ahead of the map (the quad's note above)
-        !mapRegion(gLpi[i], lpiPin(gLpiPins[i].gpio), 0x1000, kIOMapInhibitCache)) {
-      piano_audio_log("mic-route1: map failed gen %u gpio%u", gMicRouteGeneration, gLpiPins[i].gpio);
+  const uint64_t start = vaClockUs(nullptr);
+  const int route = gVaTransition.phase ? gVaTransition.route : gArgs.micRoute;
+  unsigned pinErrors = 0, gain = 0;
+  if (!gVaTransition.phase) {
+    gVaStartUs = start;
+    gVaMaxStepUs = 0;
+    gLpiCount = audio_va_pins(route, gLpiPins);
+    if (!gLpiCount || gLpiCount > AUDIO_MIC_LPI_PINS) return -1;
+    if (!mapRegion(gVa, kVaMacro, 0x1000, kIOMapInhibitCache)) {
+      piano_audio_log("mic-route1: map failed gen %u VA macro", gMicRouteGeneration);
       vaUnmap();
       return -1;
     }
+    for (unsigned i = 0; i < gLpiCount; ++i) {
+      if (audio_mic_path_map_tick(&gMicPath, i) ||   // the ledger's budget gate, ahead of the map (the quad's note above)
+          !mapRegion(gLpi[i], lpiPin(gLpiPins[i].gpio), 0x1000, kIOMapInhibitCache)) {
+        piano_audio_log("mic-route1: map failed gen %u gpio%u", gMicRouteGeneration, gLpiPins[i].gpio);
+        vaUnmap();
+        return -1;
+      }
+    }
+    pinErrors = audio_va_pin_apply(&kLpiIo, gLpiPins, gLpiState, gLpiCount);
+    lpiLog("claim");
+    const uint32_t request = __atomic_load_n(&gMicGainRequest, __ATOMIC_ACQUIRE);
+    gain = audio_va_gain_pick(gArgs.micGain, request);
+    __atomic_store_n(&gMicGainApplied, gain, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&gMicGainStarts, 1u, __ATOMIC_ACQ_REL);
+    if (request) piano_audio_log("mic-gain1: VA decimators at %u (%+d dB) gen %u (request %u, boot %u)", gain, int(gain) - 84,
+                                 gMicRouteGeneration, request, gArgs.micGain);
   }
-  const unsigned pinErrors = audio_va_pin_apply(&kLpiIo, gLpiPins, gLpiState, gLpiCount);
-  lpiLog("claim");
-  const uint32_t request = __atomic_load_n(&gMicGainRequest, __ATOMIC_ACQUIRE);
-  const unsigned gain = audio_va_gain_pick(gArgs.micGain, request);
-  __atomic_store_n(&gMicGainApplied, gain, __ATOMIC_RELEASE);
-  __atomic_add_fetch(&gMicGainStarts, 1u, __ATOMIC_ACQ_REL);
-  if (request) piano_audio_log("mic-gain1: VA decimators at %u (%+d dB) gen %u (request %u, boot %u)", gain, int(gain) - 84,
-                               gMicRouteGeneration, request, gArgs.micGain);
-  const int result = pinErrors ? -1 : audio_va_on(&kVaIo, gain, route, &rb);
+  const int result = pinErrors ? -1 : audio_va_on(&kVaIo, &gVaTransition, gain, route, &rb);
+  const uint64_t end = vaClockUs(nullptr);
+  if (end - start > gVaMaxStepUs) gVaMaxStepUs = end - start;
+  if (result == AudioVaPending) {
+    *ready = gVaTransition.ready_us;
+    return ArLocalPending;
+  }
   if (result) {
     if (result < -1) vaRouteLog("failed-readback", route, rb, result);
     const unsigned restoreErrors = audio_va_pin_restore(&kLpiIo, gLpiState, gLpiCount);
@@ -600,22 +625,33 @@ int vaMicVa(int on)   // the VA decimators' route (mic-route1's decimators, mic-
     return -1;
   }
   gVaOn = true;
+  piano_audio_log("audio-va-transition: duration-us %llu max-step-us %llu",
+                  (unsigned long long)(end - gVaStartUs), (unsigned long long)gVaMaxStepUs);
   vaRouteLog("on", route, rb, 0);
   return 0;
 }
 
 // A queued quad request can change while a graph opens or Endfire retries.
 // Start with the graph's geometry and stop with the matching committed mappings.
-int vaMic(void *, int on, int quad)
+int vaMic(void *, int action, int quad, uint64_t *ready)
 {
-  if (!on) {
-    const int active = audio_mic_path_stop(&gMicPath);
-    if (active < 0) return 0;   // nothing running
-    return active ? vaQuadMic(0) : vaMicVa(0);
+  *ready = 0;
+  if (action == AudioMicAbandon) {
+    (void)audio_mic_path_stop(&gMicPath);
+    gVaOn = false;
+    gVaTransition = {};
+    vaUnmap();   // a vanished DSP can no longer guarantee the register clocks
+    return 0;
   }
-  const int mode = audio_mic_path_begin(&gMicPath, quad);
-  if (mode < 0) return 0;   // already running: never a second bring-up over its live mappings
-  const int result = mode ? vaQuadMic(1) : vaMicVa(1);
+  if (action == AudioMicStop) {
+    const int active = audio_mic_path_stop(&gMicPath);
+    if (active == 1) return vaQuadMic(0);
+    if (active == 0 || gVaTransition.phase) return vaMicVa(0, ready);
+    return 0;
+  }
+  const int mode = gVaTransition.phase ? 0 : audio_mic_path_begin(&gMicPath, quad);
+  if (mode < 0) return 0;   // already running: never map over live pages
+  const int result = mode ? vaQuadMic(1) : vaMicVa(1, ready);
   if (!result) audio_mic_path_commit(&gMicPath, mode);
   return result;
 }

@@ -40,13 +40,29 @@ static void wr(void *ctx, uint32_t off, uint32_t v)
     if (m.writes < 512) {m.log_off[m.writes] = off; m.log_val[m.writes] = v; m.log_at[m.writes] = m.now_us;}
     m.writes++;
 }
-static void sl(void *ctx, uint32_t us) {(void)ctx; m.now_us += us;}
-static const AudioVaIo io = {0, rd, wr, sl};
+static uint64_t clock_us(void *ctx) {(void)ctx; return m.now_us;}
+static const AudioVaIo io = {0, rd, wr, clock_us};
 static AudioVaReadback rb;
+static AudioVaTransition transition;
+
+static int bring_up(unsigned gain, int route)
+{
+    int result = audio_va_on(&io, &transition, gain, route, &rb);
+    for (unsigned phase = 0; result == AudioVaPending; ++phase) {
+        CHECK(phase < 4 && transition.ready_us > m.now_us);
+        const unsigned writes = m.writes;
+        m.now_us = transition.ready_us - 1;
+        CHECK(audio_va_on(&io, &transition, gain, route, &rb) == AudioVaPending && m.writes == writes);
+        ++m.now_us;
+        result = audio_va_on(&io, &transition, gain, route, &rb);
+    }
+    return result;
+}
 
 static void reset_model(void)
 {
     memset(&m, 0, sizeof m);
+    memset(&transition, 0, sizeof transition);
     m.reg[VA_DMIC_CFG / 4] = 0x80;
     for (unsigned d = 0; d < 2; ++d) {
         m.reg[VA_TX_CTL(d) / 4] = 0x04;
@@ -72,7 +88,7 @@ static int last_write(uint32_t off)
 static void testOn(void)
 {
     reset_model();
-    CHECK(audio_va_on(&io, AUDIO_VA_GAIN_DEFAULT, -1, &rb) == 0 && !m.bad_offset);
+    CHECK(bring_up(AUDIO_VA_GAIN_DEFAULT, -1) == 0 && !m.bad_offset);
     // the final state
     CHECK((m.reg[VA_MCLK_CONTROL / 4] & 1) && (m.reg[VA_FS_CNT_CONTROL / 4] & 3) == 1 && (m.reg[VA_TOP_CFG0 / 4] & 2));
     CHECK(m.reg[VA_DMIC01_CTL / 4] == 0x05 && m.reg[VA_DMIC23_CTL / 4] == 0x05 && !(m.reg[VA_DMIC_CFG / 4] & 0x80));
@@ -95,7 +111,9 @@ static void testOn(void)
         const int clk = find(0, VA_TX_CTL(d), 0x20, 0x20), gate_on = find(0, VA_TX_GATE(d), 1, 0), gate_off = find((unsigned)gate_on + 1, VA_TX_GATE(d), 1, 1);
         const int req = find(0, VA_TX_GATE(d), 2, 2), req_end = find((unsigned)req + 1, VA_TX_GATE(d), 2, 0);
         CHECK(clk >= 0 && gate_on > clk && req > gate_on && req_end > req && gate_off > req_end && gate_off < dmic);
-        CHECK(m.log_at[req_end] - m.log_at[req] >= 1000 && m.log_at[gate_off] - m.log_at[gate_on] >= 3000);
+        CHECK(m.log_at[req] - m.log_at[gate_on] >= 1000);
+        CHECK(m.log_at[req_end] - m.log_at[req] >= 1000);
+        CHECK(m.log_at[gate_off] - m.log_at[req_end] >= 1000);
         const int vol = last_write(VA_TX_VOL(d));
         CHECK(vol > gate_off && m.log_at[vol] - m.log_at[gate_off] >= 6000 && vol < dmic);
         CHECK(find(0, VA_TX_CFG0(d), 0x80, 0x80) < clk);   // the DMIC select before the decimator runs
@@ -105,15 +123,45 @@ static void testOn(void)
         const int un = last_write(VA_TX_CTL(d));
         CHECK(un > dmic && !(m.log_val[un] & 0x10));
     }
-    CHECK(m.now_us >= 2 * 9000);
+    CHECK(m.now_us == 9004);
+}
+
+static void testWarmAndCancel(void)
+{
+    reset_model();
+    for (unsigned d = 0; d < 2; ++d) m.reg[VA_TX_CFG0(d) / 4] |= VA_HPF_150HZ << 5;
+    CHECK(bring_up(124, 0) == 0 && m.now_us == 8003);
+    for (unsigned d = 0; d < 2; ++d) CHECK(find(0, VA_TX_GATE(d), 2, 2) < 0);
+
+    for (unsigned cancel = 0; cancel < 4; ++cancel) {
+        reset_model();
+        CHECK(audio_va_on(&io, &transition, 124, 4, &rb) == AudioVaPending);
+        for (unsigned phase = 0; phase < cancel; ++phase) {
+            m.now_us = transition.ready_us;
+            CHECK(audio_va_on(&io, &transition, 124, 4, &rb) == AudioVaPending);
+        }
+        int result = audio_va_off(&io, &transition, &rb);
+        if (cancel == 1) {   /* deassert the HPF request after its pulse */
+            CHECK(result == AudioVaPending);
+            m.now_us = transition.ready_us;
+            result = audio_va_off(&io, &transition, &rb);
+        }
+        CHECK(!result && !transition.ready_us && m.reg[VA_MCLK_CONTROL / 4] == 0);
+        for (unsigned d = 0; d < 2; ++d) {
+            CHECK(!(m.reg[VA_TX_GATE(d) / 4] & 2u));
+            CHECK((m.reg[VA_TX_CTL(d) / 4] & 0x30u) == 0x10u);
+        }
+        CHECK(!m.reg[VA_DMIC23_CTL / 4] && !m.reg[VA_DMIC45_CTL / 4]);
+        CHECK(bring_up(124, 0) == 0);  /* the other route can follow the cancellation */
+    }
 }
 
 static void testOff(void)
 {
     reset_model();
-    CHECK(audio_va_on(&io, AUDIO_VA_GAIN_DEFAULT, -1, &rb) == 0);
+    CHECK(bring_up(AUDIO_VA_GAIN_DEFAULT, -1) == 0);
     const unsigned from = m.writes;
-    CHECK(audio_va_off(&io, -1, &rb) == 0);
+    CHECK(audio_va_off(&io, &transition, &rb) == 0);
     CHECK(!m.bad_offset);
     // muted first, the DMIC clocks stopped next, the macro's clock last
     CHECK(m.log_off[from] == VA_TX_CTL(0) && (m.log_val[from] & 0x10) && m.log_off[from + 1] == VA_TX_CTL(1) && (m.log_val[from + 1] & 0x10));
@@ -128,7 +176,7 @@ static void testDeadClock(void)
 {
     reset_model();
     m.dead_clock = 1;
-    CHECK(audio_va_on(&io, AUDIO_VA_GAIN_DEFAULT, -1, &rb) == -1);
+    CHECK(bring_up(AUDIO_VA_GAIN_DEFAULT, -1) == -1);
     // nothing but the clock's enable and its undo
     for (unsigned i = 0; i < m.writes; ++i)
         CHECK(m.log_off[i] == VA_MCLK_CONTROL || m.log_off[i] == VA_FS_CNT_CONTROL || m.log_off[i] == VA_TOP_CFG0);
@@ -144,7 +192,7 @@ static void testGainAndPins(void)
     CHECK(audio_va_gain_pick(104, 0) == 104 && audio_va_gain_pick(104, 125) == 104 && audio_va_gain_pick(0, 96) == 96);
     CHECK(audio_va_gain_pick(124, 84) == 84 && audio_va_gain_pick(124, 1) == 1 && audio_va_gain_pick(124, 124) == 124);
     reset_model();
-    CHECK(audio_va_on(&io, 100, -1, &rb) == 0 && m.reg[VA_TX_VOL(0) / 4] == 0x10 && m.reg[VA_TX_VOL(1) / 4] == 0x10);
+    CHECK(bring_up(100, -1) == 0 && m.reg[VA_TX_VOL(0) / 4] == 0x10 && m.reg[VA_TX_VOL(1) / 4] == 0x10);
 }
 
 static void testRoutes(void)
@@ -178,9 +226,9 @@ static void testRoutes(void)
         }
         for (unsigned pair = 0; pair < 4; ++pair)
             m.reg[(VA_DMIC01_CTL + 4 * pair) / 4] = cases[i].mask & (1u << pair) ? 0x100 : 0x109;
-        CHECK(audio_va_on(&io, 124, cases[i].route, &rb) == 0);
+        CHECK(bring_up(124, cases[i].route) == 0);
         CHECK(rb.mux[0] == cases[i].mux && rb.mux[1] == 0x30);
-        CHECK(audio_va_off(&io, cases[i].route, &rb) == 0);
+        CHECK(audio_va_off(&io, &transition, &rb) == 0);
         CHECK(rb.mux[0] == 0 && rb.mux[1] == 0);
         for (unsigned pair = 0; pair < 4; ++pair) {
             const unsigned ctl = VA_DMIC01_CTL + 4 * pair;
@@ -194,10 +242,10 @@ static void testRoutes(void)
     }
     reset_model();
     AudioVaPin pins[AUDIO_VA_PINS];
-    CHECK(audio_va_pins(3, pins) == 0 && audio_va_on(&io, 124, 3, &rb) == -1);
-    CHECK(audio_va_off(&io, 3, &rb) == -1 && m.writes == 0);
+    CHECK(audio_va_pins(3, pins) == 0 && bring_up(124, 3) == -1);
+    CHECK(m.writes == 0);
     m.bad_mux = 1;
-    CHECK(audio_va_on(&io, 124, 4, &rb) == -2);
+    CHECK(bring_up(124, 4) == -2);
     CHECK(rb.mux[0] == 0 && rb.mux[1] == 0x30 && rb.ctl[2] == 5);
     CHECK(m.reg[VA_DMIC23_CTL / 4] == 0 && m.reg[VA_DMIC45_CTL / 4] == 0 && m.reg[VA_MCLK_CONTROL / 4] == 0);
 }
@@ -236,6 +284,7 @@ static void testRestore(void)
 int main(void)
 {
     testOn();
+    testWarmAndCancel();
     testOff();
     testDeadClock();
     testGainAndPins();

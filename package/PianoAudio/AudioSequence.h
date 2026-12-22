@@ -67,6 +67,8 @@ void ar_seq_init(ArSeq *s, const ArStep *steps, unsigned count, uint32_t port, u
 /* Runs local steps inline and returns the next packet to send (the sequence then waits for its answer), or 0: waiting, local
  * action pending, up, down or failed. Call again after every receive/timeout/abort/stop and while a local action is pending. */
 uint32_t ar_seq_next(ArSeq *s, uint8_t *out, uint32_t capacity);
+/* Advance local work even when another plan owns the wire. */
+uint32_t ar_seq_next_local(ArSeq *s);
 /* A packet from the channel: ArSeqIgnored (not the awaited answer), ArSeqAdvanced, or ArSeqError (the sequence now unwinds). */
 int ar_seq_receive(ArSeq *s, const uint8_t *in, uint32_t length);
 /* The owner's answer timer ran out for the packet in flight. */

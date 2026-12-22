@@ -5,7 +5,6 @@
 static uint32_t rd(const AudioVaIo *io, uint32_t off) {return io->read(io->ctx, off);}
 static void wr(const AudioVaIo *io, uint32_t off, uint32_t v) {io->write(io->ctx, off, v);}
 static void field(const AudioVaIo *io, uint32_t off, uint32_t mask, uint32_t value) {wr(io, off, (rd(io, off) & ~mask) | (value & mask));}
-static void sleep_ms(const AudioVaIo *io, uint32_t ms) {if (io->sleep_us) io->sleep_us(io->ctx, ms * 1000u);}
 
 uint8_t audio_va_gain_register(unsigned gain)
 {
@@ -17,25 +16,6 @@ unsigned audio_va_gain_pick(unsigned boot_gain, unsigned request)
 {
     if (request >= 1u && request <= AUDIO_VA_GAIN_MAX) return request;
     return boot_gain >= 1u && boot_gain <= AUDIO_VA_GAIN_MAX ? boot_gain : AUDIO_VA_GAIN_DEFAULT;
-}
-
-/* A decimator powered up: its clock, the high-pass zero gate on, the 150 Hz cut-off asked for (a change request around it), the
- * gate off again, then its gain written once more (the gain takes effect only on a running decimator). */
-static void decimator_up(const AudioVaIo *io, unsigned d, uint8_t gain)
-{
-    field(io, VA_TX_CTL(d), 1u << 5, 1u << 5);
-    field(io, VA_TX_GATE(d), 1u << 0, 0);
-    sleep_ms(io, 1);
-    if ((rd(io, VA_TX_CFG0(d)) >> 5 & 3u) != VA_HPF_150HZ) {
-        field(io, VA_TX_CFG0(d), 3u << 5, VA_HPF_150HZ << 5);
-        field(io, VA_TX_GATE(d), 1u << 1, 1u << 1);
-        sleep_ms(io, 1);
-        field(io, VA_TX_GATE(d), 1u << 1, 0);
-    }
-    sleep_ms(io, 1);
-    field(io, VA_TX_GATE(d), 1u << 0, 1u << 0);
-    sleep_ms(io, 6);
-    wr(io, VA_TX_VOL(d), gain);
 }
 
 static void clock_off(const AudioVaIo *io)
@@ -68,10 +48,26 @@ static void readback(const AudioVaIo *io, AudioVaReadback *rb)
     for (unsigned p = 0; p < 4; ++p) rb->ctl[p] = rd(io, kPairCtl[p]);
 }
 
-int audio_va_on(const AudioVaIo *io, unsigned gain, int route, AudioVaReadback *rb)
+enum {VaIdle, VaHpfRequest, VaHpfClear, VaUngate, VaFinish};
+
+static int wait_until(const AudioVaIo *io, AudioVaTransition *t, unsigned phase, unsigned delay)
 {
-    const unsigned pairs = audio_va_pair_mask(route);
-    if (!pairs) return -1;
+    t->phase = phase;
+    /* Stamp after the last write in the phase and round up the sampled clock. */
+    t->ready_us = io->clock_us(io->ctx) + 1u + delay;
+    return AudioVaPending;
+}
+
+static void clear_hpf_request(const AudioVaIo *io, AudioVaTransition *t)
+{
+    for (unsigned d = 0; d < 2; ++d)
+        if (t->hpf_mask >> d & 1u) field(io, VA_TX_GATE(d), 1u << 1, 0);
+    t->hpf_mask = 0;
+}
+
+static int begin_on(const AudioVaIo *io, AudioVaTransition *t, unsigned gain, int route)
+{
+    if (!audio_va_pair_mask(route)) return -1;
     const uint32_t mux0 = (audio_mic_dec0(route) + 1u) << 4;
     const uint8_t g = audio_va_gain_register(gain);
     /* MCLK, FS counter (enabled and cleared, then enabled), FS broadcast. */
@@ -90,7 +86,19 @@ int audio_va_on(const AudioVaIo *io, unsigned gain, int route, AudioVaReadback *
         wr(io, VA_TX_VOL(d), g);
         field(io, VA_TX_CFG0(d), 3u << 1, 0);
     }
-    for (unsigned d = 0; d < 2; ++d) decimator_up(io, d, g);
+    for (unsigned d = 0; d < 2; ++d) {
+        field(io, VA_TX_CTL(d), 1u << 5, 1u << 5);
+        field(io, VA_TX_GATE(d), 1u, 0);
+    }
+    *t = (AudioVaTransition){.route = route, .gain = g};
+    return wait_until(io, t, VaHpfRequest, 1000);
+}
+
+static int finish_on(const AudioVaIo *io, AudioVaTransition *t, AudioVaReadback *rb)
+{
+    const unsigned pairs = audio_va_pair_mask(t->route);
+    const uint32_t mux0 = (audio_mic_dec0(t->route) + 1u) << 4;
+    for (unsigned d = 0; d < 2; ++d) wr(io, VA_TX_VOL(d), t->gain);
     field(io, VA_DMIC_CFG, 1u << 7, 0);
     const uint32_t ctl = VA_DMIC_DIV4 << 1 | 1u;
     for (unsigned p = 0; p < 4; ++p)
@@ -104,15 +112,48 @@ int audio_va_on(const AudioVaIo *io, unsigned gain, int route, AudioVaReadback *
               (rb->cfg[d] & 0x80u);
     for (unsigned p = 0; p < 4; ++p)
         if (pairs & (1u << p)) ok &= (rb->ctl[p] & 0xfu) == ctl;
+    t->phase = VaIdle;
+    t->ready_us = 0;
     if (ok) return 0;
     AudioVaReadback stopped;
-    return audio_va_off(io, route, &stopped) ? -3 : -2;
+    return audio_va_off(io, t, &stopped) ? -3 : -2;
 }
 
-int audio_va_off(const AudioVaIo *io, int route, AudioVaReadback *rb)
+int audio_va_on(const AudioVaIo *io, AudioVaTransition *t, unsigned gain, int route, AudioVaReadback *rb)
 {
-    const unsigned pairs = audio_va_pair_mask(route);
+    if (t->phase == VaIdle) return begin_on(io, t, gain, route);
+    if (io->clock_us(io->ctx) < t->ready_us) return AudioVaPending;
+    switch (t->phase) {
+    case VaHpfRequest:
+        for (unsigned d = 0; d < 2; ++d) {
+            if ((rd(io, VA_TX_CFG0(d)) >> 5 & 3u) == VA_HPF_150HZ) continue;
+            field(io, VA_TX_CFG0(d), 3u << 5, VA_HPF_150HZ << 5);
+            field(io, VA_TX_GATE(d), 1u << 1, 1u << 1);
+            t->hpf_mask |= 1u << d;
+        }
+        return wait_until(io, t, t->hpf_mask ? VaHpfClear : VaUngate, 1000);
+    case VaHpfClear:
+        clear_hpf_request(io, t);
+        return wait_until(io, t, VaUngate, 1000);
+    case VaUngate:
+        for (unsigned d = 0; d < 2; ++d) field(io, VA_TX_GATE(d), 1u, 1u);
+        return wait_until(io, t, VaFinish, 6000);
+    case VaFinish:
+        return finish_on(io, t, rb);
+    default:
+        return -1;
+    }
+}
+
+int audio_va_off(const AudioVaIo *io, AudioVaTransition *t, AudioVaReadback *rb)
+{
+    const unsigned pairs = audio_va_pair_mask(t->route);
     if (!pairs) return -1;
+    /* A stop during the change pulse still owes the minimum pulse width. */
+    if (t->hpf_mask && io->clock_us(io->ctx) < t->ready_us) return AudioVaPending;
+    clear_hpf_request(io, t);
+    t->phase = VaIdle;
+    t->ready_us = 0;
     for (unsigned d = 0; d < 2; ++d) field(io, VA_TX_CTL(d), 1u << 4, 1u << 4);
     for (unsigned p = 0; p < 4; ++p) {
         if (!(pairs & (1u << p))) continue;

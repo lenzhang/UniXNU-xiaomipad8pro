@@ -58,7 +58,7 @@ static void tx_wr(void *ctx, uint32_t off, uint32_t v)
     m.writes++;
 }
 static void sl(void *ctx, uint32_t us) {(void)ctx; m.now_us += us;}
-static const AudioVaIo va_io = {0, va_rd, va_wr, sl};
+static const AudioVaIo va_io = {0, va_rd, va_wr, 0};
 static const AudioTxMacroIo tx_io = {0, tx_rd, tx_wr, sl};
 static AudioVaReadback vrb;
 static AudioTxReadback rb;

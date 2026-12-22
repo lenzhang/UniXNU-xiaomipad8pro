@@ -411,6 +411,7 @@ typedef struct {
     int16_t micframe[AUDIO_PERIOD_FRAMES * 2 + 2];   /* one period as the Mic ring takes it: two channels (+ the slip's repeated frame) */
     uint32_t mic_starts, mic_periods, mic_drops, mic_repeats, mic_full;
     int va_on, mic_route;
+    uint64_t va_ready_us;                 /* pending local on or off deadline */
     uint32_t mic_route_generation;
     AudioMicWindow *mic_window;           /* backing, published at the first explicit arm, kept for the boot */
     AudioMicWindow *mic_recording;        /* owner only while capturing into the backing */

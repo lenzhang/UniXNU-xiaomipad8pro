@@ -815,8 +815,11 @@ static void publish(void *ctx)
         w.ns_published = 1;
 }
 static int g_va_fail_off;
-static int va_mic(void *ctx, int on, int quad)
+static int va_mic(void *ctx, int action, int quad, uint64_t *ready)
 {
+    *ready = 0;
+    if (action == AudioMicAbandon) return 0;  // no MMIO
+    const int on = action == AudioMicStart;
     if (on && quad != g_quad) violate("board geometry differs from the graph");
     (void)ctx;
     w.va_calls++;

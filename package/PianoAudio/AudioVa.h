@@ -43,7 +43,7 @@ typedef struct {
     void *ctx;
     uint32_t (*read)(void *ctx, uint32_t offset);
     void (*write)(void *ctx, uint32_t offset, uint32_t value);
-    void (*sleep_us)(void *ctx, uint32_t us);
+    uint64_t (*clock_us)(void *ctx);
 } AudioVaIo;
 #define AUDIO_MIC_ROUTE_LEGACY (-1)
 static inline int audio_mic_route_valid(int route)
@@ -69,10 +69,17 @@ typedef struct {
     uint32_t mclk, fs_count, fs_broadcast;
 } AudioVaReadback;
 unsigned audio_va_pair_mask(int route);
-/* Returns -1 for invalid route or failed MCLK, -2 for failed route readback
- * after cleanup, -3 if cleanup readback also failed. */
-int audio_va_on(const AudioVaIo *io, unsigned gain, int route, AudioVaReadback *rb);
-int audio_va_off(const AudioVaIo *io, int route, AudioVaReadback *rb);
+enum {AudioVaPending = 1};
+typedef struct {
+    uint64_t ready_us;
+    unsigned phase, hpf_mask;
+    int route;
+    uint8_t gain;
+} AudioVaTransition;
+/* Start with zeroed state. Call again on ready_us while pending. Stop can
+ * also be pending while a change request completes its minimum pulse. */
+int audio_va_on(const AudioVaIo *io, AudioVaTransition *t, unsigned gain, int route, AudioVaReadback *rb);
+int audio_va_off(const AudioVaIo *io, AudioVaTransition *t, AudioVaReadback *rb);
 
 /* At most two distinct clock/data pin pairs. The caller maps every selected
  * page before changing pins and retains all mappings through restore. */

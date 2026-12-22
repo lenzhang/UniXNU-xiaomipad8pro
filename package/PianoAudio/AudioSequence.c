@@ -37,7 +37,7 @@ static uint32_t send(ArSeq *s, uint32_t n, uint32_t token, uint32_t opcode, int 
     return n;
 }
 
-uint32_t ar_seq_next(ArSeq *s, uint8_t *out, uint32_t capacity)
+static uint32_t next_step(ArSeq *s, uint8_t *out, uint32_t capacity)
 {
     for (;;) {
         if (s->state == ArSeqIdle) {
@@ -55,6 +55,7 @@ uint32_t ar_seq_next(ArSeq *s, uint8_t *out, uint32_t capacity)
                 s->done++;
                 continue;
             }
+            if (!out) return 0;
             const uint32_t token = s->token_base + s->done;
             const uint32_t n = st->build(s, out, capacity, token);
             if (!n) {fail(s, ArSeqErrBuild); continue;}
@@ -62,8 +63,10 @@ uint32_t ar_seq_next(ArSeq *s, uint8_t *out, uint32_t capacity)
         }
         if (s->state == ArSeqUnwinding) {
             if (!s->undo_next) {s->state = s->error ? ArSeqFailed : ArSeqDown; return 0;}
-            const unsigned i = --s->undo_next;
+            const unsigned i = s->undo_next - 1u;
             const ArStep *st = &s->steps[i];
+            if (!out && !st->undo_local && st->undo && !s->dsp_down) return 0;
+            --s->undo_next;
             if (st->undo_local) {
                 if (!s->local_pending) s->locals++;
                 const int r = st->undo_local(s);
@@ -81,6 +84,9 @@ uint32_t ar_seq_next(ArSeq *s, uint8_t *out, uint32_t capacity)
         return 0;
     }
 }
+
+uint32_t ar_seq_next(ArSeq *s, uint8_t *out, uint32_t capacity) {return next_step(s, out, capacity);}
+uint32_t ar_seq_next_local(ArSeq *s) {return next_step(s, 0, 0);}
 
 int ar_seq_receive(ArSeq *s, const uint8_t *in, uint32_t length)
 {
