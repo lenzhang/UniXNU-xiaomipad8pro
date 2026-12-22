@@ -654,15 +654,16 @@ void nightShiftAndCleanEpochs()
   struct TestFlipHardware {} hw;
   flip::Flipper flipper(hw);
   using Action = flip::CleanEpoch::Action;
-  unsigned cleans = 0, verifications = 0, barriers = 0;
+  unsigned cleans = 0, walks = 0, barriers = 0;
   auto prepare = [&](unsigned slot) {
-    return flipper.cleanEpochs[slot].prepare(flip::CleanReason::eligible, [&](bool whole) {
+    constexpr uint64_t generation = 1;   // the memory's attributes never change here
+    return flipper.cleanEpochs[slot].prepare(flip::CleanReason::eligible, generation, [&] {
+      ++walks;
+      return true;
+    }, [&](bool whole) {
       CHECK(whole);
       ++cleans;
       return true;
-    }, [&] {
-      ++verifications;
-      return flip::CleanReason::eligible;
     }, [&] { ++barriers; }).action;
   };
   for (unsigned i = 0; i < smmu::kSlots; ++i) CHECK(prepare(i) == Action::initialized);
@@ -700,12 +701,12 @@ void nightShiftAndCleanEpochs()
   CHECK(invalidations == 2 && replays == 2);
   checkColor();
   for (unsigned i = 0; i < smmu::kSlots; ++i) CHECK(prepare(i) == Action::initialized);
-  CHECK(cleans == 3 * smmu::kSlots && verifications == cleans && barriers == 2);
+  CHECK(cleans == 3 * smmu::kSlots && walks == cleans && barriers == 2);
 
   io.flushStuck = true;
   const auto unrestored = m::switchTo(io, 90, kAllTimings, invalidate, replay);
   CHECK(unrestored.why && unrestored.restoreWhy);
-  CHECK(invalidations == 3 && replays == 2 && !flipper.cleanEpochs[0].initialized);
+  CHECK(invalidations == 3 && replays == 2 && !flipper.cleanEpochs[0].known());
 }
 
 struct RuntimeIo : model::Dpu {
