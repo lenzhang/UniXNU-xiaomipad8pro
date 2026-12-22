@@ -177,3 +177,8 @@ The format encodings and layout and view rules in
 `cecc0e96d7193c72356a31abb0cc589e4fc0415e` under the MIT license.
 Copyright © 2016, 2018 Rob Clark, © 2018–2019 Google, Inc.,
 © 2016 Red Hat, © 2016 Bas Nieuwenhuizen and © 2021 Valve Corporation.
+
+## Direct A830 degenerate primitives
+
+Direct's `PC_DGEN_RAST_CNTL` hardware setting follows the workaround documented by
+Danylo Piliaiev in Mesa commit `e9532f4a05d0dc39de45772451b53e654d2616a7` (MIT).

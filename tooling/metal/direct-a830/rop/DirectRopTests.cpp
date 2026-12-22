@@ -1263,9 +1263,10 @@ void test_rasterizer()
                     same(c.stream.word(0x8209), control, "GRAS_SU_CNTL");
                     same(c.stream.word(0x8200), clip == DepthClipMode::Clip ? 0xe0u : 0xe6u,
                          "GRAS_CL_CNTL");
-                    for (uint32_t address : {0x8211u, 0x9306u, 0x930eu, 0x9812u})
+                    for (uint32_t address : {0x8211u, 0x9306u, 0x930eu})
                         same(c.stream.word(address), fill == TriangleFillMode::Fill ? 3u : 2u,
                              "polygon mode");
+                    same(c.stream.word(0x9812), 2u, "PC degenerate raster mode");
                     same(c.registers.cull_front, cull == CullMode::Front, "decoded front cull");
                     same(c.registers.cull_back, cull == CullMode::Back, "decoded back cull");
                     same(c.registers.front_cw, winding == Winding::Clockwise, "decoded winding");

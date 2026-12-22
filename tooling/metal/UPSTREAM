@@ -120,6 +120,9 @@ Mesa (MIT): https://github.com/Droid-VM/mesa cecc0e96d7193c72356a31abb0cc589e4fc
   df84ca3e695f, 3fb7bed416d3, d1ceff6dccc9 (icsel_eqz case only), df4ac9017f82, 2790a65528c4, d0a176967a7c, 4c26c74aa490,
   944d5eccf884, fb38354364de, 9fe3d908e7f0, f8f832edda3c and 9e285a37f995, each three-way rebased onto that base with the
   full upstream object ID in its header. The Turnip ICD build does not take this series.
+  Direct's A830 ROP state uses the hardware workaround documented in Mesa
+  e9532f4a05d0dc39de45772451b53e654d2616a7 (QCTDD11454083). Triangle draws use
+  LINES for PC_DGEN_RAST_CNTL so repeated-index triangles reach downstream rasterization.
   Build options: UniXNU-turnip build-turnip-macos-piano.py's, with -Dtu-darwin-abi-dir pointing at the ABI below.
 Kernel ABI (MIT): https://github.com/Shad0w23333/Adreno830 1a1321056ffc5428ae925f4680093718b46ca7c2, NativeAdrenoABI.h
   (sha256 20ac9298bb390d86788c1fc58155e1f9581ffa942e222752efc95c67cb5670d2), superseded by the in-tree

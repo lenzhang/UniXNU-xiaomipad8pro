@@ -750,12 +750,15 @@ void emit_rasterizer(Writer& w, const Plan& p)
                          1u << 5 | 1u << 6 | 1u << 7});
     w.pkt4(kGrasSuPolyOffsetScale, {float_bits(p.offset_scale), float_bits(p.offset_offset),
                                     float_bits(p.offset_clamp)});
-    // a6xx_polygon_mode in the four registers Turnip writes in tu6_emit_rast.
     const uint32_t mode = uint32_t(p.polygon_mode);
     w.pkt4(kGrasRastCntl, {mode});
     w.pkt4(kVpcRastCntl, {mode});
     w.pkt4(kVpcPsRastCntl, {mode});
-    w.pkt4(kPcDgenRastCntl, {mode});
+    // On A830, let downstream rasterization discard repeated-index triangles.
+    // Discarding them in PC can fault without a visibility stream.
+    const auto pc_mode = p.polygon_mode == HwPolygonMode::Triangles
+                             ? HwPolygonMode::Lines : p.polygon_mode;
+    w.pkt4(kPcDgenRastCntl, {uint32_t(pc_mode)});
     // SAMPLES [1:0] in the GRAS and RB pairs; MSAA_DISABLE is set for one
     // sample (tu6_emit_msaa).
     const uint32_t samples = field(uint32_t(p.samples), 0, 2);
@@ -1040,11 +1043,15 @@ bool check_profile(const Image& image, std::string* error)
         if (written(address) && (read(address) == 0 || read(address) > 3))
             return fail("a polygon mode register is not POINTS, LINES or TRIANGLES");
 
-    // The mirrors agree.
-    if (image.together({kGrasRastCntl, kVpcRastCntl, kVpcPsRastCntl, kPcDgenRastCntl}) &&
-        !(read(kGrasRastCntl) == read(kVpcRastCntl) && read(kGrasRastCntl) == read(kVpcPsRastCntl) &&
-          read(kGrasRastCntl) == read(kPcDgenRastCntl)))
-        return fail("the four polygon mode registers disagree");
+    if (image.together({kGrasRastCntl, kVpcRastCntl, kVpcPsRastCntl, kPcDgenRastCntl})) {
+        const uint32_t mode = read(kGrasRastCntl);
+        const uint32_t pc_mode = read(kPcDgenRastCntl);
+        const bool pc_workaround =
+            mode == uint32_t(HwPolygonMode::Triangles) && pc_mode == uint32_t(HwPolygonMode::Lines);
+        if (mode != read(kVpcRastCntl) || mode != read(kVpcPsRastCntl) ||
+            (pc_mode != mode && !pc_workaround))
+            return fail("the polygon mode registers disagree");
+    }
     if (image.together({kRbDepthPlaneCntl, kGrasSuDepthPlaneCntl}) &&
         read(kRbDepthPlaneCntl) != read(kGrasSuDepthPlaneCntl))
         return fail("RB_DEPTH_PLANE_CNTL and GRAS_SU_DEPTH_PLANE_CNTL disagree on the depth plane");

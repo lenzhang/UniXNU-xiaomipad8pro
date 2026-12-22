@@ -25,9 +25,9 @@
 //   RB_STENCILREF          RB_STENCIL_REF_CNTL       0x8887
 //   RB_STENCILMASK         RB_STENCIL_MASK            0x8888
 //   RB_STENCILWRMASK       RB_STENCIL_WRITE_MASK      0x8889
-//   PC_RASTER_CNTL         PC_DGEN_RAST_CNTL 0x9812, with the GRAS_RAST_CNTL,
-//                          VPC_RAST_CNTL and VPC_PS_RAST_CNTL mirrors Turnip
-//                          emits beside it (tu_pipeline.cc tu6_emit_rast)
+//   PC_RASTER_CNTL         PC_DGEN_RAST_CNTL 0x9812 controls degenerate
+//                          primitive handling. GRAS_RAST_CNTL, VPC_RAST_CNTL
+//                          and VPC_PS_RAST_CNTL carry the draw's polygon mode.
 //
 // Conventions, each with its pinned source in the .cpp:
 //  * Metal clip space has y up and z in [0, 1] and the framebuffer origin is
