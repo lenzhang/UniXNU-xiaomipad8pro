@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "../AudioOwnerWake.h"
 #include "../AudioSession.h"
 #include "../PianoGpr.h"
 #include "synthetic_fsm.h"
@@ -912,6 +913,45 @@ static int inBlock(const char *from, const char *to, const char *text)
     return hit && hit < to;
 }
 
+static uint64_t ownerNowUs(void *ctx) {(void)ctx; return w.now_us;}
+
+static void testLiveOwnerReceiveLatency(void)
+{
+    uint32_t events = AudioWakeRx | AudioWakeState;
+    uint64_t rx_at_us = 10000, max_us = 0;
+    w.now_us = 3510000;
+    audio_owner_discard_boot_events(&events, &rx_at_us);
+    audio_owner_service_rx(&rx_at_us, &max_us, ownerNowUs);
+    CHECK(max_us == 0 && audio_owner_take(&events) == 0);
+
+    rx_at_us = w.now_us;
+    w.now_us += 1100;
+    audio_owner_service_rx(&rx_at_us, &max_us, ownerNowUs);
+    CHECK(max_us == 1100 && rx_at_us == 0);
+    rx_at_us = w.now_us;
+    w.now_us += 500;
+    audio_owner_service_rx(&rx_at_us, &max_us, ownerNowUs);
+    CHECK(max_us == 1100 && rx_at_us == 0);
+    rx_at_us = w.now_us;
+    w.now_us += 1400;
+    audio_owner_service_rx(&rx_at_us, &max_us, ownerNowUs);
+    CHECK(max_us == 1400 && rx_at_us == 0);
+
+    // The host links the timing helpers. Check the kernel glue's handoff and exported readout here.
+    const char *dsp = glue("../AudioDsp.cpp");
+    const char *live = strstr(dsp, "void liveRun(");
+    CHECK(live);
+    const char *end = blockEnd(strchr(live, '{'));
+    const char *loop = strstr(live, "while (!gLive->finished)");
+    CHECK(loop && loop < end);
+    CHECK(inBlock(live, loop, "audio_owner_discard_boot_events(&gOwnerEvents, &gRxAtUs);") &&
+          inBlock(loop, end, "audio_owner_service_rx(&gRxAtUs, &gRxMaxUs, nowUs);"));
+    const char *stats = strstr(dsp, "int ownerStats(");
+    CHECK(stats);
+    end = blockEnd(strchr(stats, '{'));
+    CHECK(inBlock(stats, end, "rx_to_service_max_us %llu") && inBlock(stats, end, "__atomic_load_n(&gRxMaxUs, __ATOMIC_RELAXED)"));
+}
+
 static void testSleepGateAfterFailedLevels(void)
 {
     struct Scenario sc = {6, 1, AudioPortsUbuntu, 0, 1, 1, 1000, 60000, amp_trouble};
@@ -980,6 +1020,7 @@ int main(void)
     testKeep();
     testStatusReadRetry();
     testSleepGateAfterFailedLevels();
+    testLiveOwnerReceiveLatency();
     printf("PASS session: %u checks\n", checks);
     return 0;
 }

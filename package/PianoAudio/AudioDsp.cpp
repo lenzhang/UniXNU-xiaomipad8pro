@@ -957,6 +957,9 @@ __attribute__((noinline)) void liveRun(const PianoAudioLevelArgs *a)
     AdgObservation o;
     char line[300] = "", last[300] = "";
     uint32_t lastWord = ~0u, registryAt = 0;
+    // The boot levels already serviced their replies. The first live pass
+    // still drains the inbox and reads current health, PM and device state.
+    audio_owner_discard_boot_events(&gOwnerEvents, &gRxAtUs);
     while (!gLive->finished) {
         ownerCount(audio_owner_take(&gOwnerEvents));
         const uint32_t now = nowMs();
@@ -979,12 +982,7 @@ __attribute__((noinline)) void liveRun(const PianoAudioLevelArgs *a)
                 }
             } else if (!gLive->parked || gLive->guard->state==AdgOff) gLive->sleep_failed=1;
         }
-        const uint64_t rxAt = __atomic_exchange_n(&gRxAtUs, 0u, __ATOMIC_ACQ_REL);
-        if (rxAt) {
-            const uint64_t gap = nowUs(nullptr) - rxAt;
-            if (gap > __atomic_load_n(&gRxMaxUs, __ATOMIC_RELAXED))
-                __atomic_store_n(&gRxMaxUs, gap, __ATOMIC_RELAXED);
-        }
+        audio_owner_service_rx(&gRxAtUs, &gRxMaxUs, nowUs);
         for (unsigned i = 0; i < AUDIO_INBOX_SLOTS; ++i) {
             const uint32_t n = audio_inbox_get(&gInbox, in, sizeof in);
             if (!n) break;

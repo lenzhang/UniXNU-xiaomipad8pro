@@ -16,6 +16,21 @@ static inline uint32_t audio_owner_take(uint32_t *events)
     return __atomic_exchange_n(events, 0u, __ATOMIC_ACQ_REL) & ~(AudioWakeArmed | AudioWakeBatch);
 }
 
+static inline void audio_owner_discard_boot_events(uint32_t *events, uint64_t *rx_at_us)
+{
+    __atomic_store_n(rx_at_us, 0u, __ATOMIC_RELEASE);
+    (void)audio_owner_take(events);
+}
+
+static inline void audio_owner_service_rx(uint64_t *rx_at_us, uint64_t *max_us, uint64_t (*clock_us)(void *))
+{
+    const uint64_t rx_at = __atomic_exchange_n(rx_at_us, 0u, __ATOMIC_ACQ_REL);
+    if (!rx_at) return;
+    const uint64_t gap = clock_us(0) - rx_at;
+    if (gap > __atomic_load_n(max_us, __ATOMIC_RELAXED))
+        __atomic_store_n(max_us, gap, __ATOMIC_RELAXED);
+}
+
 static inline int audio_owner_arm(uint32_t *events, int batch)
 {
     uint32_t expected = 0;
