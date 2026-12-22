@@ -1,0 +1,42 @@
+SPDX-License-Identifier: MIT
+Origin: hardware workaround from Mesa e9532f4a05d0dc39de45772451b53e654d2616a7
+
+turnip: defer indexed degenerate primitive rejection on native Piano A830
+
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -179,6 +179,8 @@
+    struct fd_dev_id dev_id;
+    struct fd_dev_info dev_info;
+    const struct fd_dev_info *info;
++
++   bool a830_pc_dgen_rast_lines;
+
+    int msm_major_version;
+    int msm_minor_version;
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -3611,6 +3611,7 @@
+    device->darwin_dgc = !dw.virtgpu && info->chip_id == 0x44050001 &&
+                         debug_get_bool_option("TU_DARWIN_DGC", false);
+    device->dev_id.chip_id = info->chip_id;
++   device->a830_pc_dgen_rast_lines = !dw.virtgpu && info->chip_id == 0x44050001;
+    device->dev_id.gpu_id = ((info->chip_id >> 24) & 0xff) * 100 +
+                            ((info->chip_id >> 16) & 0xff) * 10 +
+                            ((info->chip_id >> 8) & 0xff);
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -3533,8 +3533,11 @@
+
+    tu_cs_emit_regs(cs, VPC_RAST_CNTL(CHIP, polygon_mode));
+
+-   tu_cs_emit_regs(cs,
+-                   PC_DGEN_RAST_CNTL(CHIP, polygon_mode));
++   /* Native Piano A830 can fault when PC discards repeated-index triangles. */
++   const auto pc_mode = CHIP == A8XX && polygon_mode == POLYMODE6_TRIANGLES &&
++                        cs->device->physical_device->a830_pc_dgen_rast_lines
++                           ? POLYMODE6_LINES : polygon_mode;
++   tu_cs_emit_regs(cs, PC_DGEN_RAST_CNTL(CHIP, pc_mode));
+
+    if (CHIP >= A8XX)
+       tu_cs_emit_regs(cs, GRAS_RAST_CNTL(CHIP, polygon_mode));

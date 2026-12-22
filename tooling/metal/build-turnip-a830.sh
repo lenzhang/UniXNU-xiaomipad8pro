@@ -117,11 +117,12 @@ rm -f "$O/abi/NativeAdrenoABI.h.new"
 # device is NULL refuses to grow), 0024 (native ABI v3 purgeable BOs), 0025 (GMEM autotuning), 0026 (WAIT_ANY fence
 # watching), 0027 (asynchronous BO-cache reclaim), 0028 (native VM readiness and BO retirement), and 0029
 # (progressive sub-stream BO sizing), followed by 0030 (resident BO reuse) 0031 (CS reserve retirement), 0032 (Direct Metal session),
-# 0033 (WindowServer prefers sysmem) and 0034 (the per-surface fence's write manifest, Method 19).
+# 0033 (WindowServer prefers sysmem), 0034 (the per-surface fence's write manifest, Method 19),
+# and 0035 (A830 degenerate-primitive rasterization).
 # 0020 (the CB continuation) stays out. The glob applies them in
 # numeric order; a missing or duplicate number is a staged-series mistake, so check both before applying.
 PATCHES=("$P"/mesa/*.patch)
-[[ ${#PATCHES[@]} -eq 33 ]] || { echo "expected 33 Mesa patches under $P/mesa, got ${#PATCHES[@]}" >&2; exit 1; }
+[[ ${#PATCHES[@]} -eq 34 ]] || { echo "expected 34 Mesa patches under $P/mesa, got ${#PATCHES[@]}" >&2; exit 1; }
 PATCH_NUMBERS=
 for p in "${PATCHES[@]}"; do
   number=${p##*/}; number=${number%%-*}
