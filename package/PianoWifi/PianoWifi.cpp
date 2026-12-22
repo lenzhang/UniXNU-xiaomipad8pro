@@ -1783,7 +1783,7 @@ bool packetIovaSync()
   while (smmuRead(cb + iova::kCbTlbStatus) & 1u) {
     if (nowUs() < deadline) continue;
     DpPacketCounters::add(gDpPacketCounters.packetSyncFailures);
-    if (!gPacketSyncFailed) note("dma: packet TLB sync timed out, holding DMA packet ownership");
+    if (!gPacketSyncFailed) IOLog("PianoWifi: dma: packet TLB sync timed out, holding DMA packet ownership\n");
     gPacketSyncFailed = true;
     gPacketSyncRetryAt = nowMs() + 50;
     return false;

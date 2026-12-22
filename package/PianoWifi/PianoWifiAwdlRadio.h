@@ -253,15 +253,15 @@ bool awdlEvent(uint32_t id, const uint8_t *p, uint32_t n)
   return gAwdlPass && gAwdlPass->engine.event(id, p, n, nowUs());
 }
 
-__attribute__((noinline)) void awdlPollMo(AwdlPass &pass, bool active, const pw_awdl_events &sink)
+__attribute__((noinline)) void awdlPollMo(AwdlPass &pass, bool active, bool radioEnabled, const pw_awdl_events &sink)
 {
   auto &a = pass.engine;
   const uint64_t us = nowUs();
   const uint64_t ms = us / 1000;
   const DpRxAssociation en0{gSta.bssid, gSta.env.ownMac, gSta.peerId, gSta.peerMapped};
-  const bool reinject = a.en0ReinjectActive(ms, gL8.live && staLinkLive(gSta));
+  const bool reinject = radioEnabled && a.en0ReinjectActive(ms, gL8.live && staLinkLive(gSta));
   DpRxDedup *const dedup = pass.dedupActive(ms) ? &pass.en0Dedup : nullptr;
-  uint32_t reinjectedNow = 0;
+  bool reinjectedNow = false;
   dpPollAwdlMo(gDp, gChipIo, a.mo, active && a.ready(), reinject ? &en0 : nullptr, a.roc.target_freq_mhz, us, dedup,
                [&](const uint8_t *p, uint32_t n, bool raw, int8_t rssi, uint32_t freq, uint64_t ts) {
                  return a.receive(p, n, raw, rssi, freq, ts);
@@ -270,12 +270,13 @@ __attribute__((noinline)) void awdlPollMo(AwdlPass &pass, bool active, const pw_
                  return a.receiveData(p, n, raw, ts, sink);
                },
                [&](uint32_t kind, const uint8_t *frame, uint32_t length) {
-                 ++reinjectedNow;
+                 reinjectedNow = true;
                  level8Deliver(kind, frame, length, ms);
                });
-  const bool hadLoans = gRxPool.retiredCount != 0;
-  rxFlushLoans();
-  if (reinjectedNow || hadLoans) level8FinishRxBatch();
+  if (reinjectedNow || gRxPool.retiredCount) {
+    rxFlushLoans();
+    level8FinishRxBatch();
+  }
 }
 
 void awdlAcknowledge(AwdlControl &c)
@@ -322,7 +323,7 @@ __attribute__((noinline)) void awdlTurn(bool safe, bool connected, bool stopping
   const pw_awdl_events sink = c.sink;
   IOLockUnlock(c.lock);
 
-  awdlPollMo(pass, run, sink);
+  awdlPollMo(pass, run, sta.radio_enabled, sink);
   if (run) {
     a.drain(sink);
     // Serialize the final handoff and WMI submissions with BSD disable. No
@@ -385,7 +386,7 @@ __attribute__((noinline)) void awdlEnd()
     }
     linkPump(gLink, nowMs());
     const pw_awdl_events noSink = {};
-    awdlPollMo(*gAwdlPass, false, noSink);
+    awdlPollMo(*gAwdlPass, false, false, noSink);
     IOSleep(1);
   }
   __atomic_store_n(&piano_wcn_wifi_ch6_coex, 0u, __ATOMIC_RELEASE);
