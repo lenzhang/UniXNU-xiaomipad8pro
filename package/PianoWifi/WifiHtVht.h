@@ -373,6 +373,12 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
   c.kind = kPhyHe;
   c.he = true;
   c.peerFlags |= kWmiPeerFlagHe;
+  // HE MAC capability byte 3, bits 4:3. Zero keeps the earlier HT/VHT limit.
+  const uint32_t ampduExtension = (net.heCap[3] >> 3) & 3;
+  if (ampduExtension) {
+    const uint32_t base = five && net.vhtCapSeen ? 20 : 16;
+    c.maxMpdu = (1u << (base + ampduExtension)) - 1;
+  }
   c.phyMode = !five ? (c.bw40 ? kWmiModeHe40G : kWmiModeHe20G)
                     : c.bw160 ? kWmiModeHe160 : c.bw80 ? kWmiModeHe80 : c.bw40 ? kWmiModeHe40 : kWmiModeHe20;
   // Peer capabilities and the HE Operation parameters, with rate maps in WMI's 80/160 order.

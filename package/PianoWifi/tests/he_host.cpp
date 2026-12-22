@@ -389,6 +389,50 @@ static void testPhyChooseHe()
   CHECK(fromHeOp.kind == kPhyHe && fromHeOp.bw80 && fromHeOp.centerFreq == 5000 + 5 * 42);
 }
 
+static void testAggregateLimit()
+{
+  const uint8_t cap[kDot11HeCapMinBytes] = {};
+  const uint8_t op[6] = {};
+  ScanEntry n = vhtNetwork(cap, sizeof cap, op, sizeof op);
+  n.htCap[2] = 3;
+  wr32(n.vhtCap, 7u << kDot11VhtCapAmpduShift);
+  const WmiHeCaps own = ownCaps();
+  const HeWish he{true, false, false, &own, nullptr};
+  auto choose = [&](uint32_t wish, bool five) {
+    return phyChoose(n, wish, 2, five, n.freq, PhyWish160{}, he);
+  };
+  auto checkWire = [&](const PhyChoice &c, uint32_t expected) {
+    PeerAssoc a;
+    a.maxMpdu = c.maxMpdu;
+    WmiWriter w;
+    uint8_t buf[1024];
+    const uint32_t len = assocBuildPeerAssoc(w, buf, sizeof buf, a);
+    uint32_t size = 0;
+    const uint8_t *cmd = len ? wmiFind(buf + kWmiCmdHeaderBytes, len - kWmiCmdHeaderBytes, kWmiTagPeerAssocCmd, &size) : nullptr;
+    CHECK(cmd && size == kWmiPeerAssocWords * 4 && wmiGet(cmd, 9) == expected);
+  };
+  const PhyChoice ht = choose(kPhyHt, true);
+  const PhyChoice vht = phyChoose(n, kPhyVht, 2, true, n.freq);
+  CHECK(ht.kind == kPhyHt && ht.maxMpdu == 65535);
+  CHECK(vht.kind == kPhyVht && vht.maxMpdu == 1048575);
+  checkWire(ht, 65535);
+  checkWire(vht, 1048575);
+  for (unsigned ext = 0; ext <= 3; ++ext) {
+    n.heCap[3] = uint8_t(0xe7 | ext << 3);  // unrelated HE MAC capability bits must have no effect
+    const PhyChoice c = choose(kPhyVht, true);
+    CHECK(c.he && c.maxMpdu == (1u << (20 + ext)) - 1);
+    checkWire(c, (1u << (20 + ext)) - 1);
+  }
+  n.freq = 2412;
+  n.vhtCapSeen = n.vhtOpSeen = false;
+  for (unsigned ext = 0; ext <= 3; ++ext) {
+    n.heCap[3] = uint8_t(ext << 3);
+    const PhyChoice c = choose(kPhyVht, false);
+    CHECK(c.he && c.maxMpdu == (1u << (16 + ext)) - 1);
+    checkWire(c, (1u << (16 + ext)) - 1);
+  }
+}
+
 static void testPhyChooseHe160()
 {
   uint8_t cap[25] = {};   // 6 + 11 + 8 (the AP names 160), no PPE
@@ -1093,6 +1137,7 @@ int main()
   testPpeFormula();
   testPhyChooseOff();
   testPhyChooseHe();
+  testAggregateLimit();
   testPhyChooseHe160();
   testHeOpVhtInfoWidths();
   testHeWidthIntersection();
