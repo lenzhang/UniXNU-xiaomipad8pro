@@ -263,6 +263,17 @@ void fenceRules()
     EXPECT(NativeAdrenoSurfaceJobState(9,9,8)==J::running && NativeAdrenoSurfaceJobState(6,9,8)==J::done);
     EXPECT(NativeAdrenoSurfaceJobState(12,9,8)==J::done);
     EXPECT(NativeAdrenoSurfaceJobState(1,2,0xffffffff)==J::running && NativeAdrenoSurfaceJobState(0xffffffff,2,0xffffffff)==J::done);
+    /* A reset that starts, runs or passes around the look at the ring: the completed value is then the restart value. */
+    struct Epoch {
+        uint32_t values[2];
+        mutable unsigned reads=0;
+        uint32_t read() const {return values[reads++];}
+    };
+    const auto look=[](uint32_t before,uint32_t after) {
+        return NativeAdrenoSurfaceLook(7,Epoch{{before,after}},[] {return false;},[] {return false;},
+            [](uint32_t *issued,uint32_t *completed) {*issued=*completed=9;return true;});
+    };
+    EXPECT(look(4,4)==J::done && look(4,5)==J::resetting && look(5,5)==J::resetting && look(4,6)==J::resetting);
     EXPECT(NativeAdrenoSurfaceWait(waiter,1,0)==0);
 }
 
