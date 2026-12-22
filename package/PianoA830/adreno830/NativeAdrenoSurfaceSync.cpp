@@ -8,6 +8,7 @@
 
 /* The calls into com.apple.iokit.IOSurface, non-virtual; tooling/k27/build-native-piano-a830.sh checks that they resolve. */
 struct task;
+extern "C" int proc_selfpid(void);
 class IOSurface;
 class IOSurfaceDeviceCache {
 public:
@@ -41,6 +42,7 @@ struct Record {
     NativeAdrenoSurfaceFences fences;
     IOSurface *surface;     /* the cache holds the reference */
     uint32_t surface_id;
+    int writer;             /* proc_selfpid() of the last Submit that writes it */
 };
 
 IOLock *gLock;              /* attach(): gRoot, gAcceleratorId, the control object of a new cache */
@@ -71,13 +73,13 @@ void control(void *,IOSurfaceDeviceCache *cache,unsigned int operation,unsigned 
         const bool running=fence && gWaiter->look(fence)!=NativeAdrenoSurfaceJob::done;
         count(gStats.locks);
         if(!running)return;
-        const uint64_t waited=NativeAdrenoSurfaceWait(*gWaiter,record->surface_id,fence);
-        count(gStats.waits);count(gStats.waited_us,waited);
+        const auto waited=NativeAdrenoSurfaceWait(*gWaiter,record->surface_id,fence,__atomic_load_n(&record->writer,__ATOMIC_RELAXED));
+        count(gStats.waits);count(gStats.waited_us,waited.us);
         uint64_t longest=__atomic_load_n(&gStats.longest_us,__ATOMIC_RELAXED);
-        while(waited>longest &&
-              !__atomic_compare_exchange_n(&gStats.longest_us,&longest,waited,true,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
-        if(waited>=NativeAdrenoSurfaceStallReportUs)count(gStats.stalls);
-        if(waited>=NativeAdrenoSurfaceStallReleaseUs)count(gStats.released);
+        while(waited.us>longest &&
+              !__atomic_compare_exchange_n(&gStats.longest_us,&longest,waited.us,true,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
+        if(waited.stalled)count(gStats.stalls);
+        if(waited.released)count(gStats.released);
         return;
     }
     case DeviceCacheAccelRelease:   /* the reference IOSurface took for this lock */
@@ -96,7 +98,7 @@ IOReturn install(IOSurfaceDeviceCache *cache,IOSurface *surface,uint32_t surface
     if(recordOf(cache))return kIOReturnSuccess;
     Record *record=IONew(Record,1);
     if(!record)return kIOReturnNoMemory;
-    *record={{0,0},surface,surface_id};
+    *record={{0,0},surface,surface_id,0};
     cache->setControlFunc(record,control);
     if(recordOf(cache)==record)return kIOReturnSuccess;
     cache->setControlFunc(nullptr,nullptr);
@@ -126,6 +128,7 @@ void submitted(void *surface,uint32_t fence,bool write)
 {
     auto *cache=static_cast<IOSurfaceDeviceCache *>(surface);
     Record *record=recordOf(cache);
+    if(write)__atomic_store_n(&record->writer,proc_selfpid(),__ATOMIC_RELAXED);
     record->fences.submitted(fence,write);
     /* Only on a change: becoming current moves the surface's seeds, which the display compares before it scans a surface out. */
     if(!write || record->surface->getCurrentDeviceCache()==cache)return;

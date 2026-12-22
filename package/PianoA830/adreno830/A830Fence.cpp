@@ -333,6 +333,7 @@ void A830Fence::watchdogTick()
         wd_fence_=fence;wd_rptr_shadow_=shadow;
         if(probed) {wd_rptr_=rptr;wd_ib1_base_=base;wd_ib1_rem_=rem;}
         wd_stalled_ms_=progressed?0:wd_stalled_ms_+config_.watchdog_period_ms;
+        if(progressed)__atomic_add_fetch(&wd_progress_,1u,__ATOMIC_RELAXED);
         stalled=wd_stalled_ms_;
         wd_stats_.stalled_ms=stalled;wd_stats_.last_fence=fence;wd_stats_.last_rptr=probed?rptr:shadow;
         wd_stats_.last_ib1_base=base;wd_stats_.last_ib1_rem=rem;

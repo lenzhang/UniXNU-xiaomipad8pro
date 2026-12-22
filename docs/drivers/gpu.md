@@ -306,11 +306,13 @@ the tablet.
 **CPU locks of imported surfaces (2026-12-22).** `NativeAdrenoSurfaceSync` attaches one IOSurface device cache per imported surface, the
 mechanism the system's own GPU driver uses. Submit raises the surface's fences and makes the cache current. `IOSurfaceLock` in any
 process then waits for the fence it finds: a read lock for the last write, a write lock for the last use. No signal ends the wait, a
-job replayed after a recovery is waited for again, and a discarded job or a lost device releases it. A wait of 10 s logs a line; after
-30 s the lock is given to the caller with another line. Direct therefore reports a command buffer as scheduled at its last Submit,
-also when it renders into an IOSurface. A staged or non-coherent import is drained first, because the CPU still has to finish its
-pixels. `sysctl machdep.piano_surface_sync` shows the imports, locks and waits since boot. Host test: `test_surfacesync`. Tablet probe:
-`tooling/metal/probes/iosurface-sched-lock`. Not yet proved on the tablet.
+job replayed after a recovery is waited for again, and a discarded job or a lost device releases it at once. Slow work is waited for
+as long as it takes: the wait's clock restarts whenever a fence passes, the command processor moves (`A830Fence::progress`, the hang
+watchdog's own measure) or a reset begins or ends. After 5 s without any of these one line names the surface, the job and the process
+that submitted it; after 10 s the lock is given to the caller with a second line. Direct therefore reports a command buffer as
+scheduled at its last Submit, also when it renders into an IOSurface. A staged or non-coherent import is drained first, because the
+CPU still has to finish its pixels. `sysctl machdep.piano_surface_sync` shows the imports, locks and waits since boot. Host test:
+`test_surfacesync`. Tablet probe: `tooling/metal/probes/iosurface-sched-lock`. Not yet proved on the tablet.
 
 **The session's GPU events (2026-11-11).** Besides the status rows (since then at most every 10 s once the GPU runs, at once when row
 0's state, fault or hang count changes) and the minute's meter line, the publish shell prints `PianoA830: gpu ...` lines whatever

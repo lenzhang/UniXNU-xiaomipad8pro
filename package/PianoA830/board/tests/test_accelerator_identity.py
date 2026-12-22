@@ -37,6 +37,7 @@ typedef int IOReturn;
 enum : IOReturn {kIOReturnSuccess,kIOReturnNoMemory,kIOReturnBadArgument,kIOReturnBusy,kIOReturnUnsupported,kIOReturnNotReady,kIOReturnNotFound};
 '''
 FIXTURE = r'''
+extern "C" int proc_selfpid(void) {return 1;}
 #include "NativeAdrenoSurfaceSync.cpp"
 #include "HostIOSurface.h"
 #include <cstdio>

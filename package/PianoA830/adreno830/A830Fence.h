@@ -104,6 +104,7 @@ class A830Fence final {
     A830BvProgress wd_bv_{};
     bool wd_bv_valid_=false;
     uint32_t wd_stalled_ms_=0;
+    uint32_t wd_progress_=0;
     A830WatchdogStats wd_stats_{};
     uint32_t wd_lock_=0;
     /* queue meter (4.13.5) */
@@ -201,6 +202,8 @@ public:
     void shutdownWatchdog();
     void startWatchdog();
     A830WatchdogStats watchdogStats() const;
+    /* Changes with every watchdog look that found the GPU moving (a fence, the ring or an indirect buffer), while work is in flight. */
+    uint32_t progress() const {return __atomic_load_n(&wd_progress_,__ATOMIC_RELAXED);}
     /* Queue meter (4.13.5). ringStamp: NativeAdrenoRingWaiter::stamp (cookie = the fence), under the ring lock right before
      * the barrier and WPTR write of seq: queueSubmitted(seq, now, flags) (NativeAdrenoRingSource* | NativeAdrenoRingStampContext).
      * queueCompleted: accounts the seqnos completed since the last call, any context, never waiting (polled: they were seen

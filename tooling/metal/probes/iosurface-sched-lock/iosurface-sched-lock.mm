@@ -43,7 +43,7 @@ namespace {
 
 constexpr uint32_t kSize = 1024;
 constexpr uint32_t kMultiplier = 1664525u, kIncrement = 1013904223u, kSecondSurface = 0x5a5a5a5au;
-// The kernel driver gives up on a job after 30 s; a lock that takes longer than this is lost.
+// Three recoveries in a row and the kernel driver's own limit (10 s without progress) fit in this; a lock that takes longer is lost.
 constexpr int kReplyTimeoutMs = 40000;
 
 // Each pixel's value goes through `rounds` steps of a linear congruential generator. The GPU has to

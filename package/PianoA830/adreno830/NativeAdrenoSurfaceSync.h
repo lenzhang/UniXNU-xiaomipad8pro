@@ -87,37 +87,80 @@ NativeAdrenoSurfaceJob NativeAdrenoSurfaceLook(uint32_t fence,const Epoch &epoch
     return NativeAdrenoSurfaceJobState(fence,issued,completed);
 }
 
+/* What the recovery takes for progress: a reset began or ended, a fence passed, the command processor moved (A830Fence::progress). */
+struct NativeAdrenoSurfaceProgress {
+    uint64_t epoch;
+    uint32_t completed,moved;
+    bool operator==(const NativeAdrenoSurfaceProgress &o) const {return epoch==o.epoch && completed==o.completed && moved==o.moved;}
+};
+
+struct NativeAdrenoSurfaceStalled {
+    uint32_t surface_id,fence;
+    int writer;             /* the process that last submitted a write to the surface */
+    uint64_t stuck_us;      /* since the GPU last got on */
+    bool released;
+};
+
 struct NativeAdrenoSurfaceWaiter {
     NativeAdrenoSurfaceJob (*look)(uint32_t fence);
+    NativeAdrenoSurfaceProgress (*progress)(void);
     /* Sleep until the job's state may have changed, at most some milliseconds. Never ended by a signal: the other lockers of the
      * surface sleep in IOSurface until this wait is over and then trust it. */
     void (*sleep)(uint32_t fence,NativeAdrenoSurfaceJob seen);
     uint64_t (*now_us)(void);
-    void (*stalled)(uint32_t surface_id,uint32_t fence,uint64_t waited_us,bool released);
+    void (*stalled)(const NativeAdrenoSurfaceStalled &);
 };
 
-/* A hung job is found and recovered within a few seconds, and a third failure in a row loses the device, which ends the wait. These
- * bounds are for a stuck driver: say so, and in the end give the lock to the caller rather than hang the process for good. */
-enum : uint64_t {NativeAdrenoSurfaceStallReportUs=10000000,NativeAdrenoSurfaceStallReleaseUs=30000000};
+/* The system's own wait has no limit: its GPU's restart ends it. So does ours: a hang is found after 2 s without progress, a third
+ * failure within a minute loses the device, and either ends the wait or lets the GPU get on. These bounds are for a recovery that does
+ * neither: 5 s without any progress are reported, and after 10 s the lock is given to the caller rather than hang the process for good.
+ * Slow work never gets there. */
+enum : uint64_t {NativeAdrenoSurfaceStallReportUs=5000000,NativeAdrenoSurfaceStallReleaseUs=10000000};
 
-/* Waits for `fence` alone: jobs submitted meanwhile do not extend it. Returns the microseconds waited. */
-inline uint64_t NativeAdrenoSurfaceWait(const NativeAdrenoSurfaceWaiter &waiter,uint32_t surface_id,uint32_t fence)
+/* The clock of one wait. */
+class NativeAdrenoSurfacePatience {
+    const NativeAdrenoSurfaceWaiter &waiter_;
+    NativeAdrenoSurfaceProgress seen_;
+    uint64_t since_;
+    bool reported_=false;
+public:
+    explicit NativeAdrenoSurfacePatience(const NativeAdrenoSurfaceWaiter &waiter)
+        : waiter_(waiter),seen_(waiter.progress()),since_(waiter.now_us()) {}
+    bool reported() const {return reported_;}
+    /* The job is not over yet. True: stop waiting for it. */
+    bool over(uint32_t surface_id,uint32_t fence,int writer)
+    {
+        const auto progress=waiter_.progress();
+        const uint64_t now=waiter_.now_us(),stuck=now-since_;
+        if(!(progress==seen_)) {seen_=progress;since_=now;return false;}
+        const bool release=stuck>=NativeAdrenoSurfaceStallReleaseUs;
+        if(release || (stuck>=NativeAdrenoSurfaceStallReportUs && !reported_)) {
+            reported_=true;
+            waiter_.stalled({surface_id,fence,writer,stuck,release});
+        }
+        return release;
+    }
+};
+
+struct NativeAdrenoSurfaceWaited {
+    uint64_t us;
+    bool stalled,released;
+};
+
+/* Waits for `fence` alone: jobs submitted meanwhile do not extend it. */
+inline NativeAdrenoSurfaceWaited NativeAdrenoSurfaceWait(const NativeAdrenoSurfaceWaiter &waiter,uint32_t surface_id,uint32_t fence,int writer)
 {
-    if(!fence)return 0;
+    if(!fence)return {};
     const uint64_t began=waiter.now_us();
-    uint64_t report=NativeAdrenoSurfaceStallReportUs;
+    NativeAdrenoSurfacePatience patience(waiter);
+    bool released=false;
     for(;;) {
         const auto seen=waiter.look(fence);
-        const uint64_t waited=waiter.now_us()-began;
-        if(seen==NativeAdrenoSurfaceJob::done || seen==NativeAdrenoSurfaceJob::lost)return waited;
-        if(waited>=report) {
-            const bool release=waited>=NativeAdrenoSurfaceStallReleaseUs;
-            waiter.stalled(surface_id,fence,waited,release);
-            if(release)return waited;
-            report+=NativeAdrenoSurfaceStallReportUs;
-        }
+        if(seen==NativeAdrenoSurfaceJob::done || seen==NativeAdrenoSurfaceJob::lost)break;
+        if((released=patience.over(surface_id,fence,writer)))break;
         waiter.sleep(fence,seen);
     }
+    return {waiter.now_us()-began,patience.reported(),released};
 }
 
 /* Since boot (machdep.piano_surface_sync). waits: locks that found a job to wait for; the rest of the locks cost nothing. */

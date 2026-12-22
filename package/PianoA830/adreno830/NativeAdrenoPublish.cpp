@@ -3147,15 +3147,20 @@ static void sleepOnSurfaceJob(uint32_t fence,NativeAdrenoSurfaceJob seen)
     IOLockUnlock(g.lock);
     if(!closed)IOSleep(1);   /* the gate opened since the look, or another look is due at once */
 }
-static void surfaceWaitStalled(uint32_t surface,uint32_t fence,uint64_t waited_us,bool released)
+static NativeAdrenoSurfaceProgress surfaceProgress(void)
+{
+    const A830Fence *events=A830Fence::instance();
+    return {g.displayEpoch.read(),events?events->completed():0,events?events->progress():0};
+}
+static void surfaceWaitStalled(const NativeAdrenoSurfaceStalled &s)
 {
     uint32_t issued=0,completed=0;
     (void)native_adreno_fences(&issued,&completed);
-    IOLog("PianoA830: a CPU lock of IOSurface %u has waited %llu ms for GPU fence %u (completed %u, issued %u, recovering %u)%s\n",
-        surface,(unsigned long long)(waited_us/1000),fence,completed,issued,unsigned(recovering()),
-        released?"; it goes on without the pixels":"");
+    IOLog("PianoA830: IOSurface %u waits for GPU job %u (written by pid %d), no progress for %llu ms (completed %u, issued %u, "
+        "recovering %u)%s\n",s.surface_id,s.fence,s.writer,(unsigned long long)(s.stuck_us/1000),completed,issued,unsigned(recovering()),
+        s.released?"; released without its pixels":"");
 }
-static const NativeAdrenoSurfaceWaiter surfaceWaiter={lookAtSurfaceJob,sleepOnSurfaceJob,nowUs,surfaceWaitStalled};
+static const NativeAdrenoSurfaceWaiter surfaceWaiter={lookAtSurfaceJob,surfaceProgress,sleepOnSurfaceJob,nowUs,surfaceWaitStalled};
 static IOSurfaceRoot *surfaceRoot()
 {
     OSDictionary *matching=IOService::nameMatching("IOSurfaceRoot");

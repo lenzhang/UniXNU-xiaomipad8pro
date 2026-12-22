@@ -437,8 +437,9 @@ void watchdogHang()
     rig->gpu.setPipe(A8XX_PIPE_BR,A8XX_CP_IB1_BASE,0x21000000);rig->gpu.setPipe(A8XX_PIPE_BR,A8XX_CP_IB1_REM_SIZE,12);
     /* the first look sets the signature; four more 500 ms looks without any change make 2 s: a hang */
     EXPECT(a830HostRunCalls(true)==1 && rig->fence.watchdogStats().stalled_ms==0 && sink.lost==0);
+    const uint32_t still=rig->fence.progress();
     for(int i=1;i<4;++i) {EXPECT(a830HostRunCalls(true)==1 && sink.lost==0);}
-    EXPECT(rig->fence.watchdogStats().stalled_ms==1500);
+    EXPECT(rig->fence.watchdogStats().stalled_ms==1500 && rig->fence.progress()==still);
     EXPECT(a830HostRunCalls(true)>=1);
     EXPECT(sink.lost==1 && sink.report.kind==A830IrqFaultWatchdog && sink.report.reason==A830ReasonHang && sink.report.detail==2000);
     EXPECT(sink.report.rptr==0x30 && sink.report.ib1_base==0x21000000 && sink.report.ib1_rem==12 && sink.report.submitted==11);
@@ -495,7 +496,8 @@ void watchdogProgress()
     /* one long IB: neither fence nor RPTR moves, but IB1_REM_SIZE shrinks -> progress */
     for(uint32_t i=0;i<12;++i) {
         rig->gpu.setPipe(A8XX_PIPE_BR,A8XX_CP_IB1_REM_SIZE,1000-i);
-        EXPECT(a830HostRunCalls(true)==1 && sink.lost==0);
+        const uint32_t before=rig->fence.progress();   /* what a CPU lock's patience goes by (NativeAdrenoSurfaceWait) */
+        EXPECT(a830HostRunCalls(true)==1 && sink.lost==0 && rig->fence.progress()==before+1);
     }
     /* a moving fence (more work submitted meanwhile) is progress as well */
     rig->fence.submitted(30);

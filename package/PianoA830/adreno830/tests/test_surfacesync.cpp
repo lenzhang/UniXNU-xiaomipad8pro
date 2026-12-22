@@ -62,6 +62,7 @@ struct Gpu {
     pianodisplay::Epoch epoch;
     std::atomic<bool> recovering{false},lost{false};
     std::atomic<uint64_t> skew_us{0};   /* moves the waiter's clock ahead (the stall detector) */
+    std::atomic<uint32_t> moved{0};     /* the command processor got on within a job (A830Fence::progress) */
     NativeAdrenoRingClock clock{nullptr,[](void *) {return uint64_t(0);},[](void *) {return 0;}};
     std::mutex connections;             /* stands for the locks the publish shell attaches to the submit object */
 
@@ -77,6 +78,8 @@ struct Gpu {
 Gpu *gpu;
 
 std::atomic<unsigned> stallLines{0},stallReleases{0},sleeps{0};
+std::mutex stallLock;
+NativeAdrenoSurfaceStalled lastStall{};
 uint64_t waiterNow() {return a830AbsToNs(a830Now())/1000+gpu->skew_us.load();}
 const NativeAdrenoSurfaceWaiter waiter={
     [](uint32_t fence) {
@@ -85,13 +88,18 @@ const NativeAdrenoSurfaceWaiter waiter={
                 *completed=gpu->completed();*issued=gpu->ring.lastSubmitted();return true;
             });
     },
+    [] {return NativeAdrenoSurfaceProgress{gpu->epoch.read(),gpu->completed(),gpu->moved.load()};},
     [](uint32_t fence,NativeAdrenoSurfaceJob seen) {
         ++sleeps;
         if(seen==NativeAdrenoSurfaceJob::running)gpu->fence.pause(fence);
         else a830SleepUs(200);
     },
     waiterNow,
-    [](uint32_t,uint32_t,uint64_t,bool released) {++(released?stallReleases:stallLines);}};
+    [](const NativeAdrenoSurfaceStalled &s) {
+        ++(s.released?stallReleases:stallLines);
+        std::lock_guard<std::mutex> held(stallLock);
+        lastStall=s;
+    }};
 HostRegistryEntry accelerator{0x100000a11};
 
 void boot()
@@ -274,7 +282,7 @@ void fenceRules()
             [](uint32_t *issued,uint32_t *completed) {*issued=*completed=9;return true;});
     };
     EXPECT(look(4,4)==J::done && look(4,5)==J::resetting && look(5,5)==J::resetting && look(4,6)==J::resetting);
-    EXPECT(NativeAdrenoSurfaceWait(waiter,1,0)==0);
+    EXPECT(NativeAdrenoSurfaceWait(waiter,1,0,0).us==0);
 }
 
 /* Another process' read lock returns when the last writer retired: not at the first one, not for a signal, not before. */
@@ -481,7 +489,15 @@ void imports()
     surface->asSurface()->release();
 }
 
-/* A driver that is stuck: said after 10 and 20 seconds, given up after 30. */
+/* The waiter's clock moves on by `seconds`, and the waiter has looked at it. */
+void pass(double seconds)
+{
+    gpu->skew_us+=uint64_t(seconds*1000000);
+    const unsigned looks=sleeps;
+    EXPECT(eventually([&] {return sleeps>=looks+2 || stallReleases;}));
+}
+
+/* A driver that is stuck: said once after 5 s without progress, given up after 10. */
 void stall()
 {
     auto *surface=hostSurfaces.create(70,{TaskA});
@@ -491,18 +507,62 @@ void stall()
     const auto before=stats();
     {
         Locker reader(surface);
-        EXPECT(reader.waits() && !stallLines);
-        gpu->skew_us+=11000000;
-        EXPECT(eventually([] {return stallLines==1;}) && reader.waits() && stallLines==1);
-        gpu->skew_us+=10000000;
-        EXPECT(eventually([] {return stallLines==2;}) && reader.waits() && !stallReleases);
-        gpu->skew_us+=10000000;
-        EXPECT(reader.returns() && stallLines==2 && stallReleases==1);
+        EXPECT(reader.waits());
+        pass(4.5);EXPECT(!stallLines);
+        pass(1);EXPECT(stallLines==1 && lastStall.surface_id==70 && lastStall.fence==f && lastStall.writer==100 &&
+            lastStall.stuck_us>=5000000 && lastStall.stuck_us<7000000);
+        pass(3);EXPECT(stallLines==1 && !stallReleases && !reader.done());
+        gpu->skew_us+=2000000;
+        EXPECT(reader.returns() && stallLines==1 && stallReleases==1 && lastStall.fence==f);
     }
     const auto after=stats();
-    EXPECT(after.stalls==before.stalls+1 && after.released==before.released+1 && after.longest_us>=30000000);
+    EXPECT(after.stalls==before.stalls+1 && after.released==before.released+1 && after.longest_us>=10000000);
+    stallLines=stallReleases=0;
     gpu->complete(f);a.reap(f);a.exit();
     surface->asSurface()->release();
+}
+
+/* Slow work is no stall, however long it takes: jobs that each need seconds, one job in which only the command processor moves, resets
+ * that follow each other. A lost device ends the wait at once. */
+void slowProgress()
+{
+    auto *surface=hostSurfaces.create(71,{TaskA}),*other=hostSurfaces.create(72,{TaskA});
+    Process a(TaskA,0);
+    const uint64_t bo=a.surface(71),busy=a.surface(72);
+    const auto before=stats();
+    uint32_t earlier[4],f=0;
+    for(auto &fence:earlier)fence=a.submit({{busy,true}});
+    f=a.submit({{bo,true}});
+    {
+        Locker reader(surface);
+        EXPECT(reader.waits());
+        for(const uint32_t fence:earlier) {pass(4.5);gpu->complete(fence);pass(0);}      /* 18 s */
+        for(unsigned i=0;i<4;++i) {pass(4.5);++gpu->moved;pass(0);}                      /* 36 s */
+        const uint32_t restart=gpu->completed();
+        for(unsigned i=0;i<2;++i) {
+            pass(4.5);
+            gpu->recovering=true;gpu->epoch.beginReset();gpu->fence.wakeAll();pass(4.5);
+            gpu->fence.forceComplete(restart);
+            gpu->epoch.endReset(f);gpu->recovering=false;gpu->fence.wakeAll();pass(0);
+        }                                                                                /* 54 s */
+        EXPECT(!stallLines && !stallReleases && !reader.done());
+        gpu->complete(f);
+        EXPECT(reader.returns());
+    }
+    const auto after=stats();
+    EXPECT(after.stalls==before.stalls && after.released==before.released && after.longest_us>=54000000);
+    a.reap(f);
+    const uint32_t never=a.submit({{bo,true}});
+    {
+        Locker reader(surface);
+        EXPECT(reader.waits());
+        pass(4.5);
+        gpu->lost=true;gpu->fence.wakeAll();
+        EXPECT(reader.returns() && !stallLines && !stallReleases);
+        gpu->lost=false;
+    }
+    gpu->complete(never);a.reap(never);a.exit();
+    surface->asSurface()->release();other->asSurface()->release();
 }
 
 /* The whole promise under load: whoever locks after a Submit returned sees that job's pixels, all of them. Two processes draw into
@@ -620,6 +680,7 @@ int main()
     processDeath();
     imports();
     stall();
+    slowProgress();
     load();
     EXPECT(!hostSurfaces.live_surfaces && !hostSurfaces.live_caches);
     const auto s=stats();
@@ -628,5 +689,5 @@ int main()
     a830HostShutdown();
     std::printf("PASS: CPU locks of imported IOSurfaces: %u checks: held until the last writer retired, by signal neither, several "
         "surfaces per job, undeclared jobs, consecutive writers of two processes, replay, discard and loss, a dead writer, refused "
-        "imports, the 30 s bound, reference balance, and %u jobs against three readers with resets\n",checks>4000?4000:checks,1500u);
+        "imports, a stall reported and released, slow work never, reference balance, and %u jobs against three readers with resets\n",checks>4000?4000:checks,1500u);
 }
