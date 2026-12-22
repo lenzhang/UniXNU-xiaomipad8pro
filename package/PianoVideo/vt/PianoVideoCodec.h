@@ -271,17 +271,22 @@ inline bool parseHevc(const uint8_t *p, uint32_t n, Config &c) {
   c.s.profile = s.pt.profile; c.s.level = s.pt.level; c.s.color = s.color; c.s.maxReorder = s.maxReorder;
   c.s.maxDpb = s.maxDpb; c.s.refs = s.maxDpb - 1; c.s.pocType = 0; c.s.pocBits = s.pocBits; return true;
 }
-struct Picture { bool idr = false, reference = false, showExisting = false; uint32_t nalType = 0, temporalId = 0, decodeFrames = 1; };
+struct Picture {
+  bool idr = false, reference = false, showExisting = false, hiddenOnly = false, hasHidden = false;
+  uint32_t nalType = 0, temporalId = 0, decodeFrames = 1;
+};
 inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr, uint32_t cap = avc::MaxAu) {
   Picture out;
   if (c.isAv1()) {
     av1::Picture v; if (!av1::accessUnit(p, n, c.av1, &v, cap)) return false;
     out.idr = v.idr; out.reference = v.reference; out.showExisting = v.showExisting;
+    out.hiddenOnly = v.hiddenOnly; out.hasHidden = v.hasHidden;
     out.decodeFrames = !v.showExisting;
   } else if (c.isVp9()) {
     vp9::Picture v; if (!vp9::accessUnit(p, n, c.vp9, &v, cap)) return false;
     out.decodeFrames = v.decodeFrames;
     out.idr = v.idr; out.reference = v.reference; out.showExisting = v.showExisting;
+    out.hiddenOnly = v.hiddenOnly; out.hasHidden = v.hasHidden;
   } else if (c.isHevc()) {
     hevc::Picture v; if (!hevc::accessUnit(p, n, c.hevc, &v, cap)) return false;
     out.idr = v.idr; out.reference = v.reference; out.nalType = v.nalType; out.temporalId = v.temporalId;
@@ -296,11 +301,13 @@ inline bool normalized(const uint8_t *p, uint32_t n, const Config &c, Picture *p
   if (c.isAv1()) {
     av1::Picture v; if (!av1::normalized(p, n, c.av1, &v, cap)) return false;
     out.idr = v.idr; out.reference = v.reference; out.showExisting = v.showExisting;
+    out.hiddenOnly = v.hiddenOnly; out.hasHidden = v.hasHidden;
     out.decodeFrames = !v.showExisting;
   } else if (c.isVp9()) {
     vp9::Picture v; if (!vp9::normalized(p, n, c.vp9, &v, cap)) return false;
     out.decodeFrames = v.decodeFrames;
     out.idr = v.idr; out.reference = v.reference; out.showExisting = v.showExisting;
+    out.hiddenOnly = v.hiddenOnly; out.hasHidden = v.hasHidden;
   } else if (c.isHevc()) {
     hevc::Picture v; if (!hevc::normalized(p, n, c.hevc, &v, cap)) return false;
     out.idr = v.idr; out.reference = v.reference; out.nalType = v.nalType; out.temporalId = v.temporalId;

@@ -69,6 +69,7 @@ inline bool parseVpcC(const uint8_t *p, uint32_t n, Config &c) {
 struct Picture {
   bool idr = false, reference = false;   // key frame / references an earlier picture
   bool showExisting = false;             // re-shows an existing DPB picture (no new decode)
+  bool hiddenOnly = false, hasHidden = false;
   unsigned decodeFrames = 0;
 };
 // The one bounded header-prefix read of byte 0, in the uncompressed_header's bit
@@ -84,6 +85,7 @@ inline bool framePrefix(const uint8_t *p, uint32_t n, const Config &c, Picture &
   if (!out.showExisting && n < 4) return false;
   out.idr = !out.showExisting && !(p[0] & 0x04);
   out.reference = !out.showExisting;
+  out.hiddenOnly = out.hasHidden = !out.showExisting && !(p[0] & 0x02);
   out.decodeFrames = out.showExisting ? 0 : 1;
   return true;
 }
@@ -105,7 +107,11 @@ inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *v
       Picture picture;
       if (bytes > n-indexBytes-used || !framePrefix(p+used,bytes,c,picture)) return false;
       if (i == 0) first = picture;
-      else first.decodeFrames += picture.decodeFrames;
+      else {
+        first.decodeFrames += picture.decodeFrames;
+        first.hiddenOnly &= picture.hiddenOnly;
+        first.hasHidden |= picture.hasHidden;
+      }
       used += bytes;
     }
     if (used != n-indexBytes) return false;

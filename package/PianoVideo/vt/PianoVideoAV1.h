@@ -20,6 +20,7 @@ constexpr uint32_t kMaxLevel = 17;
 struct Config {
   uint32_t profile = 0, level = 0, bitDepth = 8, tier = 0, chromaSamplePosition = 0;
   uint32_t width = 0, height = 0;   // the active dimensions from the ImageDescription
+  bool reducedHeader = false;       // reduced_still_picture_header implies show_frame
   bool valid() const { return width && height && profile == 0 && (bitDepth == 8 || bitDepth == 10) && !tier; }
   bool same(const Config &c) const { return profile == c.profile && level == c.level && bitDepth == c.bitDepth &&
     tier == c.tier && chromaSamplePosition == c.chromaSamplePosition && width == c.width && height == c.height; }
@@ -162,7 +163,7 @@ inline bool sequenceHeader(const uint8_t *p, uint32_t n, const Config &c, const 
 // metadata, padding and sized reserved OBUs beside them or alone (AV1-ISOBMFF 2.3.3: "zero or more OBUs,
 // zero or one sequence header") - no frame or tile data. An OBU without its size field must be the last one;
 // obuHeader bounds it to the rest of the tail and the sequence header's padding bits catch what follows it.
-inline bool configObus(const uint8_t *p, uint32_t n, const Config &c, const char **reason = nullptr) {
+inline bool configObus(const uint8_t *p, uint32_t n, const Config &c, const char **reason = nullptr, bool *reduced = nullptr) {
   uint32_t at = 0;
   ObuHead h;
   while (at < n) {
@@ -170,6 +171,7 @@ inline bool configObus(const uint8_t *p, uint32_t n, const Config &c, const char
     const bool reserved = !h.type || (h.type >= 9 && h.type <= 14);
     if (h.type == 1) {
       if (!sequenceHeader(p + at + h.header, uint32_t(h.size), c, reason)) return false;
+      if (reduced) *reduced = (p[at + h.header] & 0x08) != 0;
     } else if (h.type != 2 && h.type != 5 && h.type != 15 && !reserved) {
       if (reason) *reason = "obu-frame-in-config";
       return false;
@@ -200,11 +202,13 @@ inline bool parseAv1C(const uint8_t *p, uint32_t n, Config &c, const char **reas
   if (c.tier) return refuse("tier");                  // main tier only
   if (twelve || mono || !subsX || !subsY) return refuse("bitdepth-or-chroma");   // 8/10-bit 4:2:0 only
   c.bitDepth = high ? 10u : 8u;
-  return n == 4 || configObus(p + 4, n - 4, c, reason);
+  return n == 4 || configObus(p + 4, n - 4, c, reason, &c.reducedHeader);
 }
 struct Picture {
   bool idr = false, reference = false;   // key frame / feeds the DPB
   bool showExisting = false;             // re-shows an existing DPB picture (no new decode)
+  bool hiddenOnly = false;
+  bool hasHidden = false;
   uint32_t obuType = 0;
 };
 inline bool obuPayload(uint32_t type) { return type == 1 || type == 3 || type == 6; }   // SEQ / FRAME_HEADER / FRAME
@@ -217,13 +221,20 @@ inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *v
   Picture out;
   if (!p || !c.valid() || n < 2 || n > cap) return false;
   uint32_t at = 0;
-  bool sawFrame = false, sawUnit = false;
+  bool sawFrame = false, sawUnit = false, sawShown = false, reduced = c.reducedHeader;
   ObuHead h;
   while (at < n) {
     if (!obuHeader(p, n, at, h)) return false;
     const uint32_t type = h.type, size = uint32_t(h.size);
     const uint8_t *body = p + at + h.header;
     if (type == 1 && (!size || ((body[0] >> 5) & 7) != c.profile)) return false;
+    if (type == 1) reduced = (body[0] & 0x08) != 0;
+    if (type == 3 || type == 6) {
+      // show_existing_frame and show_frame both count as visible. An empty
+      // optional header supplies no visibility evidence.
+      if (!size || reduced || (body[0] & 0x90)) sawShown = true;
+      else out.hasHidden = true;
+    }
     if ((type == 3 || type == 6) && !sawFrame && size) {
       out.showExisting = (body[0] & 0x80) != 0;
       const uint32_t frameType = (body[0] >> 5) & 3;
@@ -235,6 +246,7 @@ inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *v
     at += h.header + size;
   }
   if (!sawFrame || !sawUnit) return false;   // tile data (or padding) alone: not a picture
+  out.hiddenOnly = out.hasHidden && !sawShown;
   out.reference = !out.showExisting;
   if (v) *v = out;
   return true;

@@ -36,6 +36,7 @@ inline bool leaseRecoverable(int rc,int txError,uint32_t errorType,bool ownerErr
 // Synchronous requests own a deferred original reply. They can enter hardware
 // before that reply; asynchronous requests still wait for publication.
 enum class Phase : uint8_t { Free, Admitting, SyncQueued, Queued, Submitted, Picture, Delivering, Emitted };
+enum class Visibility : uint8_t { Unknown, Mixed, HiddenOnly };
 struct Completion {
   static constexpr uint64_t SyncDeadlineMs = 8000; // target PV operation timeout is 10 s
   uint64_t request=0, deadline=0;
@@ -61,6 +62,7 @@ struct Record {
   uint64_t token = 0, serial = 0, submittedUs = 0;
   uint32_t flags = 0;
   Phase phase = Phase::Free;
+  Visibility visibility = Visibility::Unknown;
   Completion completion;
 };
 struct Ledger {
