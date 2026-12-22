@@ -125,19 +125,44 @@ void NativeAdrenoSubmitHandles::free(NativeAdrenoSubmitHandles *storage)
 {
     if(storage)IOFreeData(storage,storage->bytes);
 }
-void NativeAdrenoSubmit::freeRetiredHandles()
+NativeAdrenoSubmitHandles *NativeAdrenoSubmit::takeHandles(size_t count)
 {
-    NativeAdrenoSubmitHandles *list;
+    if(count>NativeAdrenoAbiMaxPins+NativeAdrenoAbiMaxBuffers)return nullptr;
+    NativeAdrenoSubmitHandles *replace=nullptr;
     {
         NativeAdrenoSubmitGuard guard(this,NativeAdrenoSubmitLockRing);
-        list=retired_handles_;
-        retired_handles_=nullptr;
+        for(auto **link=&free_handles_;*link;link=&(*link)->next) {
+            if((*link)->capacity()<count)continue;
+            auto *storage=*link;
+            *link=storage->next;
+            return storage;
+        }
+        if(free_handles_) {
+            replace=free_handles_;
+            free_handles_=replace->next;
+        } else {
+            if(handle_tables_==MaxHandleTables)return nullptr;
+            ++handle_tables_;
+        }
     }
-    while(list) {
-        auto *next=list->next;
-        NativeAdrenoSubmitHandles::free(list);
-        list=next;
+    NativeAdrenoSubmitHandles::free(replace);
+    auto *storage=NativeAdrenoSubmitHandles::allocate(count);
+    if(!storage) {
+        NativeAdrenoSubmitGuard guard(this,NativeAdrenoSubmitLockRing);
+        --handle_tables_;
     }
+    return storage;
+}
+void NativeAdrenoSubmit::recycleHandlesLocked(NativeAdrenoSubmitHandles *storage)
+{
+    storage->next=free_handles_;
+    free_handles_=storage;
+}
+void NativeAdrenoSubmit::recycleHandles(NativeAdrenoSubmitHandles *storage)
+{
+    if(!storage)return;
+    NativeAdrenoSubmitGuard guard(this,NativeAdrenoSubmitLockRing);
+    recycleHandlesLocked(storage);
 }
 IOReturn NativeAdrenoSubmit::releaseLocked(Job &job)
 {
@@ -152,10 +177,8 @@ IOReturn NativeAdrenoSubmit::releaseLocked(Job &job)
     job.count=pending;   /* a retry only owns the references that did not retire */
     if(status)return poison();
     if(job.extended) {
-        job.extended->next=retired_handles_;
-        retired_handles_=job.extended;
+        recycleHandlesLocked(job.extended);
         job.extended=nullptr;
-        if(schedule_handle_free_)schedule_handle_free_();
     }
     job.active=false;job.count=0;job.fence=0;job.queue=0;job.word_count=0;job.context=0;job.source=0;job.kept=job.cancelled=false;
     return kIOReturnSuccess;
@@ -164,9 +187,9 @@ NativeAdrenoSubmit::~NativeAdrenoSubmit()
 {
     /* Destruction requires a quiesced device and no concurrent users. The
      * lock cookie may already have been destroyed by the caller. */
-    while(retired_handles_) {
-        auto *entry=retired_handles_;
-        retired_handles_=entry->next;
+    while(free_handles_) {
+        auto *entry=free_handles_;
+        free_handles_=entry->next;
         NativeAdrenoSubmitHandles::free(entry);
     }
     for(auto &job:jobs_)NativeAdrenoSubmitHandles::free(job.extended);

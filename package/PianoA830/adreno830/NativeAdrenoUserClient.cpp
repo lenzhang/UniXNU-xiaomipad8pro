@@ -22,10 +22,16 @@ void siftHandles(uint64_t *handles,size_t root,size_t end)
 NativeAdrenoPinTable::~NativeAdrenoPinTable()
 {
     if(allocated_bytes_)IOFreeData(handles_,allocated_bytes_);
-    NativeAdrenoSubmitHandles::free(job_);
+    reset();
 }
-IOReturn NativeAdrenoPinTable::prepare(const void *input,size_t input_size,CopyIn copy)
+void NativeAdrenoPinTable::reset()
 {
+    if(job_)pool_->recycleHandles(job_);
+    job_=nullptr;count_=0;ready_=false;
+}
+IOReturn NativeAdrenoPinTable::prepare(const void *input,size_t input_size,CopyIn copy,NativeAdrenoSubmit &pool,size_t limit)
+{
+    reset();
     if(!input || input_size!=sizeof(NativeAdrenoAbiSubmitPins))return kIOReturnBadArgument;
     const auto *wire=static_cast<const uint8_t *>(input);
     uint32_t commands=0,pins=0;
@@ -34,15 +40,16 @@ IOReturn NativeAdrenoPinTable::prepare(const void *input,size_t input_size,CopyI
     memcpy(&pins,wire+offsetof(NativeAdrenoAbiSubmit,reserved),sizeof(pins));
     memcpy(&address,wire+offsetof(NativeAdrenoAbiSubmitPins,pin_handles),sizeof(address));
     size_t copy_bytes=0,count=0,bytes=0;
-    if(!commands || commands>NativeAdrenoAbiMaxBuffers || pins>NativeAdrenoAbiMaxPins ||
+    if(!commands || commands>NativeAdrenoAbiMaxBuffers || (pins>limit || pins>NativeAdrenoAbiMaxPins) ||
        __builtin_mul_overflow(size_t(pins),sizeof(uint64_t),&copy_bytes) ||
        __builtin_add_overflow(size_t(pins),size_t(commands),&count) ||
        __builtin_mul_overflow(count,sizeof(uint64_t),&bytes) ||
        (pins && (!copy || !address || copy_bytes-1>UINT64_MAX-address)))
         return kIOReturnBadArgument;
-    if(count>sizeof(inline_)/sizeof(*inline_)) {
+    if(bytes>sizeof(inline_) && bytes>allocated_bytes_) {
         auto *storage=static_cast<uint64_t *>(IOMallocData(bytes));
         if(!storage)return kIOReturnNoMemory;
+        if(allocated_bytes_)IOFreeData(handles_,allocated_bytes_);
         handles_=storage;allocated_bytes_=bytes;
     }
     if(pins && !copy(address,handles_,copy_bytes))return kIOReturnBadArgument;
@@ -59,7 +66,8 @@ IOReturn NativeAdrenoPinTable::prepare(const void *input,size_t input_size,CopyI
     for(size_t i=0;i<count;++i)
         if(!count_ || handles_[i]!=handles_[count_-1])handles_[count_++]=handles_[i];
     if(count_>NativeAdrenoSubmitMaxBuffers) {
-        job_=NativeAdrenoSubmitHandles::allocate(count_);
+        pool_=&pool;
+        job_=pool.takeHandles(count_);
         if(!job_)return kIOReturnNoMemory;
     }
     ready_=true;
@@ -67,6 +75,7 @@ IOReturn NativeAdrenoPinTable::prepare(const void *input,size_t input_size,CopyI
 }
 
 static_assert(uint32_t(NativeAdrenoSubmitRangeQueues)==uint32_t(NativeAdrenoAbiMaxQueues),"one submit range per client's queues");
+static_assert(size_t(NativeAdrenoAbiMaxPins)==NativeAdrenoClientMaxObjects,"the pin table can name every live object");
 static_assert(NativeAdrenoClientMaxObjects<=UINT32_MAX-1,"tokens are slot + 1 in 32 bits");
 extern "C" {volatile uint64_t native_adreno_contig_backoff[2];}
 /* Write-combine user BOs on the non-coherent path unless disabled for diagnostics. */
@@ -462,7 +471,7 @@ IOReturn NativeAdrenoUserClient::query(NativeAdrenoAbiParams *params)
     params->flags=NativeAdrenoParamsHostImport;
     if(abi_extensions_)params->flags|=NativeAdrenoParamsSubmitManifest|NativeAdrenoParamsSubmitManifestSeed;
     if(submit_pins_)params->flags|=
-        NativeAdrenoParamsSubmitPins|(uint32_t(NativeAdrenoAbiMaxPins)<<NativeAdrenoParamsPinLimitShift);
+        NativeAdrenoParamsSubmitPins|(uint32_t(capacity())<<NativeAdrenoParamsPinLimitShift);
     /* The connection's capability: BoSetPurgeable is accepted on this connection. It is not a per-BO answer - the ABI has no
      * query for one - and the truth per BO is NativeAdrenoMemory::purgeable(), false for a chunked BO whose pages the kernel
      * wires and cannot give back (review P1; Volatile and Empty are unsupported for it, KeepCurrent and NonVolatile succeed). */

@@ -873,14 +873,13 @@ static int pinTable()
     auto submitPins=[&](NativeAdrenoUserClient &who,const NativeAdrenoAbiSubmitPins &wire) {
         NativeAdrenoPinTable table;
         NativeAdrenoAbiSubmitReply reply{};
-        CHECK(!table.prepare(&wire,sizeof wire,copyPins) && !send(who,wire,table,reply) && reply.fence);
+        CHECK(!table.prepare(&wire,sizeof wire,copyPins,q.submit,client.capacity()) && !send(who,wire,table,reply) && reply.fence);
         ++q.pending;
         return Pipeline::Job{uint32_t(reply.fence),q.ring.writeIndex()};
     };
     const auto finish=[&](const Pipeline::Job &job) {
         q.complete(job);
         CHECK(!q.submit.retireCompleted());
-        q.submit.freeRetiredHandles();
     };
     const auto legacy=q.job(client,ib,base);
     finish(legacy);
@@ -893,7 +892,7 @@ static int pinTable()
         auto wire=makeWire(ib,base,reinterpret_cast<const uint64_t *>(address),count);
         NativeAdrenoPinTable table;
         const auto wptr=q.ring.writeIndex();
-        OK(table.prepare(&wire,sizeof wire,copyPins)==status && q.ring.writeIndex()==wptr);
+        OK(table.prepare(&wire,sizeof wire,copyPins,q.submit,client.capacity())==status && q.ring.writeIndex()==wptr);
     };
     const auto beforeCount=pinCopies;
     refused(1,UINT32_MAX,kIOReturnBadArgument);
@@ -918,7 +917,7 @@ static int pinTable()
         NativeAdrenoPinTable table;
         NativeAdrenoAbiSubmitReply reply{UINT64_MAX};
         const auto wptr=q.ring.writeIndex();
-        OK(!table.prepare(&wire,sizeof wire,copyPins) && send(client,wire,table,reply)==kIOReturnBadArgument &&
+        OK(!table.prepare(&wire,sizeof wire,copyPins,q.submit,client.capacity()) && send(client,wire,table,reply)==kIOReturnBadArgument &&
            reply.fence==UINT64_MAX && q.ring.writeIndex()==wptr);
         /* During a free/remap race the snapshot can retain an old identity.
          * A freed handle stays invalid when its former backing is gone. */
@@ -926,7 +925,7 @@ static int pinTable()
         CHECK(!q.free(client,dead));
         const auto stale=makeWire(ib,base,&dead,1);
         NativeAdrenoPinTable staleTable;
-        OK(!staleTable.prepare(&stale,sizeof stale,copyPins) && send(client,stale,staleTable,reply)==kIOReturnBadArgument);
+        OK(!staleTable.prepare(&stale,sizeof stale,copyPins,q.submit,client.capacity()) && send(client,stale,staleTable,reply)==kIOReturnBadArgument);
         pins[pins.size()-2]=q.make(client,base+(pins.size()-1)*page);
     }
     /* Each live mapping already holds one device reference before any jobs. */
@@ -937,7 +936,7 @@ static int pinTable()
         NativeAdrenoPinTable table;
         NativeAdrenoAbiSubmitReply reply{};
         const unsigned copies=pinCopies;
-        OK(!table.prepare(&wire,sizeof wire,copyPins));
+        OK(!table.prepare(&wire,sizeof wire,copyPins,q.submit,client.capacity()));
         CHECK(!q.submit.halt(nullptr));
         OK(send(client,wire,table,reply)==NativeAdrenoSubmitRetry);
         std::thread writer([&] {source=UINT64_MAX;});
@@ -959,6 +958,23 @@ static int pinTable()
         OK(refs(pins[0])==1 && refs(ib)==1 && q.submit.stats().references_held-prior.references_held==2);
         finish(job);
         OK(q.submit.stats().references_retired-prior.references_retired==2);
+    }
+    // Warm a connection's snapshot and the job-table pool. Reuse both under
+    // allocation failure, including after the previous job retired.
+    {
+        const auto wire=makeWire(ib,base,pins.data(),450);
+        NativeAdrenoPinTable table;
+        NativeAdrenoAbiSubmitReply reply{};
+        CHECK(!table.prepare(&wire,sizeof wire,copyPins,q.submit,client.capacity()));
+        CHECK(!send(client,wire,table,reply));
+        ++q.pending;
+        finish({uint32_t(reply.fence),q.ring.writeIndex()});
+        io_data_fail_on_alloc=1;
+        OK(!table.prepare(&wire,sizeof wire,copyPins,q.submit,client.capacity()) &&
+           !send(client,wire,table,reply) && io_data_fail_on_alloc==1);
+        io_data_fail_on_alloc=0;
+        ++q.pending;
+        finish({uint32_t(reply.fence),q.ring.writeIndex()});
     }
     uint32_t ringWords=0;
     for(uint32_t count:{10u,450u,500u,5000u,uint32_t(NativeAdrenoAbiMaxPins)}) {

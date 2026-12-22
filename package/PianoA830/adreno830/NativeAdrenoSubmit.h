@@ -86,14 +86,14 @@ struct NativeAdrenoSubmitBuffer {
     uint64_t iova;
     size_t bytes;      /* Complete indirect-buffer range in bytes. */
 };
-/* Allocated before entering the connection or ring lock. The handle words
- * follow the header. Retirement queues the header for a thread to free. */
+/* Reusable storage for a job’s VM handles. The handle words follow the header. */
 struct NativeAdrenoSubmitHandles {
     NativeAdrenoSubmitHandles *next;
     size_t bytes;
     uint64_t *data() {return reinterpret_cast<uint64_t *>(this+1);}
     static NativeAdrenoSubmitHandles *allocate(size_t count);
     static void free(NativeAdrenoSubmitHandles *);
+    size_t capacity() const {return (bytes-sizeof(*this))/sizeof(uint64_t);}
 };
 struct NativeAdrenoSubmitScope {
     uint64_t start=0,bytes=0;
@@ -178,8 +178,10 @@ class NativeAdrenoSubmit final {
     uint32_t held_fence_=0;
     NativeAdrenoSubmitPlan plan_{};
     uint32_t *store_=nullptr;   /* attachReplayStore: NativeAdrenoSubmitJobWords words per job slot */
-    NativeAdrenoSubmitHandles *retired_handles_=nullptr;
-    void (*schedule_handle_free_)()=nullptr;
+    NativeAdrenoSubmitHandles *free_handles_=nullptr;
+    // Includes reserved allocations, in-flight jobs and reusable tables. Ring lock.
+    size_t handle_tables_=0;
+    void recycleHandlesLocked(NativeAdrenoSubmitHandles *);
     uint32_t *keptWords(const Job &job) const {return store_+size_t(&job-jobs_)*NativeAdrenoSubmitJobWords;}
     /* The active jobs in fence order after `from` (sequence numbers), into order[]; returns how many. */
     uint32_t orderLocked(uint32_t from,uint8_t *order) const;
@@ -241,10 +243,10 @@ public:
         size_t count;
         NativeAdrenoSubmitHandles *&storage;   /* transferred only when a job owns the references */
     };
-    /* Set during publication, before submitting. The callback queues thread
-     * work and may run under the ring lock. Drain only in unlocked thread context. */
-    void setHandleFreeScheduler(void (*schedule)()) {schedule_handle_free_=schedule;}
-    void freeRetiredHandles();
+    // One table per job and one preparer per connection, including the kernel client.
+    static constexpr size_t MaxHandleTables=NativeAdrenoSubmitJobs+NativeAdrenoSubmitRanges+1;
+    NativeAdrenoSubmitHandles *takeHandles(size_t count);
+    void recycleHandles(NativeAdrenoSubmitHandles *);
     /* One submission into the ring for client range queue / NativeAdrenoSubmitRangeQueues (0..NativeAdrenoSubmitRanges - 1, i.e. 0..63;
      * queue is bookkeeping, it never reorders). Returns:
      *   kIOReturnSuccess, *fence nonzero;

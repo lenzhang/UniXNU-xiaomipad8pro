@@ -9,14 +9,14 @@
 #include "NativeAdrenoSurfaceFence.h"
 class IOMemoryDescriptor;
 
-/* Call-owned kernel snapshot, reused across the publish wrapper's retries.
- * prepare() and the destructor run outside the driver locks. */
+/* Connection-owned kernel snapshot. One preparer owns it through all retries. */
 class NativeAdrenoPinTable {
     friend class NativeAdrenoUserClient;
     uint64_t inline_[16];
     uint64_t *handles_=inline_;
     size_t count_=0,allocated_bytes_=0;
     NativeAdrenoSubmitHandles *job_=nullptr;
+    NativeAdrenoSubmit *pool_=nullptr;
     bool ready_=false;
 public:
     using CopyIn=bool (*)(uint64_t address,void *target,size_t bytes);
@@ -24,7 +24,8 @@ public:
     ~NativeAdrenoPinTable();
     NativeAdrenoPinTable(const NativeAdrenoPinTable &)=delete;
     NativeAdrenoPinTable &operator=(const NativeAdrenoPinTable &)=delete;
-    IOReturn prepare(const void *input,size_t input_size,CopyIn copy);
+    IOReturn prepare(const void *input,size_t input_size,CopyIn copy,NativeAdrenoSubmit &,size_t limit);
+    void reset();
 };
 
 /* Kernel-side body of the Adreno user client (one per connection), deliberately free of IOKit so it can be exercised on a host. The
