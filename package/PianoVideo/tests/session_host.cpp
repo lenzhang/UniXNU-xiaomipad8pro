@@ -21,7 +21,6 @@ static unsigned failures = 0;
 #include "RamModel.h"
 #include "VideoArena.h"
 
-extern "C" volatile uint32_t piano_video_au_4m = 0;   // Host stand-in for the native streamSubmit cap.
 static void arenaCopyTests()
 {
   // First and subsequent decoder AUs can end at any byte. Place the

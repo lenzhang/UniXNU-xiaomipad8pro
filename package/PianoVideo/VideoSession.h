@@ -244,13 +244,12 @@ public:
   // Direct output (VideoDirect.h): no RAW buffer is queued at output START or after a release. The consumer arms exactly
   // one RAW slot per submitted picture (armOutput), so the picture can only come back in that slot.
   bool directOutput = false;
-  uint32_t stageOverride = 0;
   // OPEN, first PSC and at most one retry. With Linux flags a reply may
   // arrive after the next write, so retain both original packet identities.
   struct StageWrite { uint32_t id; bool answered; };
   StageWrite stageWrites[3] = {};
   unsigned stageCount = 0, retryIndex = 0;
-  bool stageLinuxFlags = false, stageFallback = false, stageRetryNeeded = false;
+  bool stageFallback = false, stageRetryNeeded = false;
 
   uint32_t stopPending = 0, picture = 0, errorSerial = 0, payloadlessSkipped = 0;
   unsigned stopsRefused = 0;   // fail-closed STOPs the firmware answered with a refusal; CLOSE followed (shutdown)
@@ -558,7 +557,7 @@ public:
   }
   bool retryAwaitingReply() const
   {
-    return stageFallback && !stageLinuxFlags && !stageWrites[retryIndex].answered;
+    return stageFallback && !stageWrites[retryIndex].answered;
   }
   int setDecoderStage()
   {
@@ -569,10 +568,10 @@ public:
       width = (activeWidth + 15) & ~15u;
       height = (activeHeight + 15) & ~15u;
     }
-    const uint32_t stage = stageFallback ? 1 : stageOverride ? stageOverride : decoderStage(width, height);
-    o.hw.note("decoder STAGE session %08x phase %u coded %ux%u override %u value %u",
-              sessionId, r.stage, width, height, stageOverride, stage);
-    const bool confirm = !stageLinuxFlags && (stage == 2 || stageFallback);
+    const uint32_t stage = stageFallback ? 1 : decoderStage(width, height);
+    o.hw.note("decoder STAGE session %08x phase %u coded %ux%u value %u",
+              sessionId, r.stage, width, height, stage);
+    const bool confirm = stage == 2 || stageFallback;
     const unsigned index = stageCount;
     if (sendStage(stage, confirm)) return r.error;
     if (confirm) {
@@ -1219,7 +1218,7 @@ public:
       stageFallback = true;
       retryIndex = stageCount;
       o.hw.note("decoder STAGE rejected session %08x phase %u: retry STAGE_1", sessionId, r.stage);
-      return sendStage(1, !stageLinuxFlags);
+      return sendStage(1, true);
     }
     return rc;
   }
@@ -1277,8 +1276,6 @@ public:
     if (r.error) return r.error;
     if (cleanup || openSent || inputStarted || r.etb) return kErrArgument;
     deadline = o.hw.nowUs() + 5000000;
-    stageOverride = __atomic_load_n(&decodeStageOverride, __ATOMIC_RELAXED);
-    stageLinuxFlags = __atomic_load_n(&decodeStageLinuxFlags, __ATOMIC_RELAXED) != 0;
     stage(Opening);
     const uint32_t sid = sessionId;
     if (tx(Open, 3, 0, 1, &sid, 1, true))

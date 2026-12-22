@@ -45,21 +45,19 @@ void directOid(sysctl_oid &oid,const char *name,int flags,const char *fmt,const 
   oid={name,handler};
 }
 ''' + section('namespace pianovideo {', '// Direct output')
-    + section('struct sysctl_oid gDecodeStageOid', 'int avcWideHandler')
+    + section('struct sysctl_oid gDecodeQuietOid', 'int avcWideHandler')
     + section('int latencyHandler(', 'int vtStateHandler(')
-    + '\nint main(){\n' + section('  directOid(gDecodeStageOid', '  directOid(gVtPipelineOid')
+    + '\nint main(){\n' + section('  directOid(gDecodeWideOid', '  directOid(gVtPipelineOid')
     + section('    directOid(gLatencyOid', '    directOid(gVtTimingOid') + '''
-  assert(!std::strcmp(gDecodeStageOid.name,"piano_video_stage"));
   assert(!std::strcmp(gDecodeQuietOid.name,"piano_video_quiet"));
-  assert(!std::strcmp(gDecodeStageFlagsOid.name,"piano_video_stage_linuxflags"));
   assert(!std::strcmp(gDecodeWideOid.name,"piano_video_wide_decode"));
-  sysctl_oid *controls[]={&gDecodeStageOid,&gDecodeQuietOid,&gDecodeStageFlagsOid,&gDecodeWideOid};
-  for (int i=0;i<4;++i) {
+  sysctl_oid *controls[]={&gDecodeQuietOid,&gDecodeWideOid,&gDecodeHevcL61Oid};
+  for (int i=0;i<3;++i) {
     auto &oid=*controls[i];
-    int maximum=i?1:2, value=maximum;
+    constexpr int maximum=1; int value=maximum;
     sysctl_req read{}, write{&value,0,0};
     root=false;
-    assert(!oid.handler(&oid,nullptr,0,&read) && read.output==(i==1 || i==3));
+    assert(!oid.handler(&oid,nullptr,0,&read) && read.output==(i!=2));
     assert(oid.handler(&oid,nullptr,0,&write)==EPERM);
     root=true;
     for(value=0;value<=maximum;++value){
@@ -77,7 +75,7 @@ void directOid(sysctl_oid &oid,const char *name,int flags,const char *fmt,const 
   root=true;assert(!gLatencyOid.handler(&gLatencyOid,nullptr,0,&read));
   assert(gLatencyOid.handler(&gLatencyOid,nullptr,0,&write)==EPERM);
   read.error=EFAULT;assert(gLatencyOid.handler(&gLatencyOid,nullptr,0,&read)==EFAULT);
-  std::puts("decode sysctls PASS: four controls and root-only read-only latency text, defaults, bounds and copy errors");
+  std::puts("decode sysctls PASS: three controls and root-only read-only latency text, defaults, bounds and copy errors");
 }
 ''')
 binary = build / 'decode_controls_host'

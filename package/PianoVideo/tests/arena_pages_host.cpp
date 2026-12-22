@@ -32,7 +32,6 @@ unsigned checks;
 #define CHECK(x) do { if (!(x)) { std::printf("FAIL line %d: %s\n", __LINE__, #x); std::exit(1); } ++checks; } while (0)
 #include "SessionPeer.h"   // the scripted decoder firmware; it fails through this file's CHECK
 
-extern "C" volatile uint32_t piano_video_au_4m = 0;   // Host stand-in for the native streamSubmit cap.
 
 namespace {
 constexpr uint64_t kMiB = 1024 * 1024;

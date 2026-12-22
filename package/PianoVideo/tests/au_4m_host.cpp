@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
-// G16 (AVC-4K.md section 1.7): piano-video-au-4m raises the one-access-unit bound from 1 MiB to 4 MiB; the default 0 keeps
-// today's narrow path exactly. c++ -std=c++20 -O2 -Wall -Wextra -Werror -I.. -I../vt -I../../include au_4m_host.cpp -o /tmp/au_4m_host && /tmp/au_4m_host
+// Exercise the production 4 MiB access-unit cap across the VT and HFI boundaries.
 #include <cstdio>   // snprintf: VideoSession.h reaches VideoSmmu.h's plan() line; declare before it
 #include "PianoVideoVTContract.h"
 #include "AvcFixture.h"
@@ -23,7 +22,6 @@ using namespace vtwire;
 using Bytes = std::vector<uint8_t>;
 static int checks, failures;
 #define CHECK(x) do { if(!(x)){std::printf("FAIL line %d: %s\n",__LINE__,#x); ++failures;} else ++checks; } while(0)
-extern "C" volatile uint32_t piano_video_au_4m = 0;   // the host stand-in for vt/PianoVideoVTHost.cpp's definition
 
 static_assert(vtcontract::kMaxAuBytes == 1048576 && avc::MaxAu == vtcontract::kMaxAuBytes && hevc::MaxAu == vtcontract::kMaxAuBytes &&
               vtcontract::kMaxAuBytesWide == 4194304 && avc::kAuWide == 4194304 && hevc::kAuWide == 4194304);
@@ -85,7 +83,7 @@ static void avcCase() {
   CHECK(avc::normalized(wide.data(), bytes, cfg.avc, nullptr, vtcontract::kMaxAuBytesWide));
   CHECK(!avc::normalized(wide.data(), bytes, cfg.avc));   // the narrow default refuses the same normalized AU
   Bytes narrow(vtcontract::kMaxAuBytes, 0xa5);
-  CHECK(codec::normalize(au.data(), uint32_t(au.size()), narrow.data(), vtcontract::kMaxAuBytes, cfg, true) == 0);   // today's refusal
+  CHECK(codec::normalize(au.data(), uint32_t(au.size()), narrow.data(), vtcontract::kMaxAuBytes, cfg, true) == 0);   // the standalone helper's 1 MiB limit
   // Exactly 4 MiB + 1 is refused with both caps, in the walk and in the normalize.
   const Bytes probe = stream.idr(0, 0);
   const Bytes over = avcfixture::lengthPrefixed({stream.sps, stream.pps,
@@ -98,9 +96,6 @@ static void avcCase() {
   // The wire path: the message bound is 4 MiB either way, so the larger message arrives whole; the sample bound gates it.
   const Bytes message = frameMessage(au);
   CHECK(vtcontract::message(message.data(), uint32_t(message.size())));
-  piano_video_au_4m = 1;
-  CHECK(vtcontract::message(message.data(), uint32_t(message.size())));   // the message bound does not move with the switch
-  piano_video_au_4m = 0;
   vtcontract::InputReport report;
   CHECK(!vtcontract::inputRequest(message.data(), uint32_t(message.size()), report, &cfg));
   CHECK(!strcmp(report.decision, "sample-not-qualified") && !report.transportReject);
@@ -112,7 +107,7 @@ static void avcCase() {
   CHECK(!vtcontract::inputRequest(overMessage.data(), uint32_t(overMessage.size()), report, &cfg, nullptr, vtcontract::kMaxAuBytesWide));
   // The no-config wire form (the sample contract) threads the same bound through sample/normalize/normalizedAu.
   const Bytes wire = avcfixture::lengthPrefixed({stream.idr(0, 1400000)});
-  CHECK(!vtcontract::sample(wire.data(), uint32_t(wire.size())));   // today's 1 MiB sample bound
+  CHECK(!vtcontract::sample(wire.data(), uint32_t(wire.size())));   // the standalone helper's 1 MiB limit
   CHECK(vtcontract::sample(wire.data(), uint32_t(wire.size()), vtcontract::kMaxAuBytesWide));
   CHECK(vtcontract::normalize(wire.data(), uint32_t(wire.size()), wide.data(), vtcontract::kMaxAuBytesWide) ==
         wire.size() + vtcontract::kParameterBytes);
@@ -158,7 +153,6 @@ static void hevcCase() {
 // the 1394590 B IDR that staging had accepted died at stage 70 (-22) and every later frame fell over with the session
 // dead. This is not only the parser: the same bytes the kernel submits are re-walked the way the kernel walks them.
 static void submitGate() {
-  piano_video_au_4m = 1;   // the arg on, as the c14t boots ran
   CHECK(vtcontract::auCapBytes() == vtcontract::kMaxAuBytesWide);
   {
     const avcfixture::Stream stream(3840, 2160, 51);   // avc4k30-l51, the c14t stream's shape
@@ -193,8 +187,6 @@ static void submitGate() {
     CHECK(!codec::normalized(staging.data(), bytes, cfg, &picture));
     CHECK(codec::normalized(staging.data(), bytes, cfg, &picture, vtcontract::auCapBytes()) && picture.idr);
   }
-  piano_video_au_4m = 0;
-  CHECK(vtcontract::auCapBytes() == vtcontract::kMaxAuBytes);
 }
 
 // The stream submit path itself (session::streamSubmit, VideoSession.h): the scripted firmware peer of
@@ -332,13 +324,12 @@ struct StreamFixture {
 // The G16 stream submit: the first IDR still enters through nativeInput (its 7 MiB slot bound), then TWO
 // consecutive 1.4 MiB IDRs go through streamSubmit, the second only after the first's completion (EBD+FBD
 // settled and the input slot freed), both succeeding where the c14t session died. 4 MiB + 1 is still refused,
-// without mutating the session; with the arg off the narrow default refuses the same IDR as today.
+// without mutating the session.
 static void streamSubmitGate() {
   const avcfixture::Stream stream(3840, 2160, 51);   // avc4k30-l51, the c14t stream's shape
   const Bytes au = avcfixture::lengthPrefixed({stream.sps, stream.pps, stream.idr(0, 1400000)});
   CHECK(au.size() > vtcontract::kMaxAuBytes && au.size() < vtcontract::kMaxAuBytesWide);
   const Bytes over(vtcontract::kMaxAuBytesWide + 1, 0x65);   // refused on size before any walk
-  piano_video_au_4m = 1;   // the arg on, as the c14t boots ran
   {
     StreamFixture f;
     CHECK(f.tx.nativeInput(f.sid, au.data(), uint32_t(au.size()), 59));
@@ -360,26 +351,10 @@ static void streamSubmitGate() {
     f.drain();f.close();
     CHECK(f.peer.etbs == 3 && f.tx.ledger.inputsEmpty() && f.tx.ledger.loansEmpty());
   }
-  piano_video_au_4m = 0;   // the narrow default keeps today's refusal on the stream path
-  {
-    StreamFixture f;
-    CHECK(f.tx.nativeInput(f.sid, kAccessUnit, sizeof kAccessUnit, 59));
-    CHECK(f.tx.transaction() == 0);
-    f.peer.output(59);f.pump();
-    SelfTest<StreamPeer>::OutputFrame frame;
-    CHECK(f.tx.popOutput(frame) && f.tx.releaseOutput(frame.index, frame.token) == 0);
-    CHECK(f.tx.streamSubmit(au.data(), uint32_t(au.size()), 61) == -22);   // today's 1 MiB bound
-    CHECK(f.tx.streamSubmit(over.data(), uint32_t(over.size()), 61) == -22);
-    CHECK(f.tx.r.etb == 1 && !f.tx.r.error && !f.tx.ledger.pending);
-    f.drain();f.close();
-  }
 }
 
 int main() {
-  CHECK(piano_video_au_4m == 0 && vtcontract::auCapBytes() == vtcontract::kMaxAuBytes);   // the default is today's path
-  piano_video_au_4m = 1;
   CHECK(vtcontract::auCapBytes() == vtcontract::kMaxAuBytesWide);
-  piano_video_au_4m = 0;
   avcCase();
   hevcCase();
   submitGate();

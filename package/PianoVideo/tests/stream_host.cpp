@@ -19,7 +19,6 @@ extern "C" volatile uint32_t piano_video_enc_10bit;
 volatile uint32_t piano_video_enc_10bit = 0;
 using namespace pianovideo;
 using namespace pianovideo::session;
-extern "C" volatile uint32_t piano_video_au_4m = 0;   // the host stand-in for vt/PianoVideoVTHost.cpp's definition
 static unsigned failures;
 #define CHECK(x) do { if (!(x)) {std::printf("FAIL line %u: %s\n",__LINE__,#x);++failures;} } while(0)
 struct Hardware {
@@ -225,27 +224,23 @@ static Words writes(const Peer &peer, unsigned type, unsigned port, size_t first
 
 static void stageTranscripts()
 {
-  struct Size { unsigned width, height, control, stage; };
-  for (const auto size : {Size{640,480,0,1}, {1280,720,0,2}, {1920,1088,0,2}, {3840,2160,0,2},
-        {1280,480,0,2}, {480,1280,0,2}, {960,960,0,2}, {1264,720,0,1},
-        {1278,718,0,2}, {1280,720,1,1}, {640,480,2,2}}) {
+  struct Size { unsigned width, height, stage; };
+  for (const auto size : {Size{640,480,1}, {1280,720,2}, {1920,1088,2}, {3840,2160,2},
+        {1280,480,2}, {480,1280,2}, {960,960,2}, {1264,720,1}, {1278,718,2}}) {
     Fixture f;
     stageGeometry(f, size.width, size.height);
-    decodeStageOverride = size.control;
     CHECK(!f.tx.prepareInput());
     CHECK(writes(f.peer, 0x0300010a, 0, 0) == Words{size.stage});
     CHECK(writes(f.peer, 0x0300010b, 0, 0) == Words{4});
     CHECK(writes(f.peer, 0x03000123, 1, 0) == Words{64});
     CHECK(writes(f.peer, 0x0300015b, 1, 0) == Words{1});
     const size_t start = f.peer.wire.size();
-    decodeStageOverride = size.stage == 1 ? 2 : 1;
     f.start(1);
     CHECK(writes(f.peer, 0x0300010a, 0, start) == Words{size.stage});
     CHECK(writes(f.peer, 0x0300010b, 0, start) == Words{4});
     CHECK(writes(f.peer, 0x03000123, 1, start).empty());
     f.peer.output(1); f.pump(); f.releaseAll(); f.close();
   }
-  decodeStageOverride = 0;
   // VP9/AV1 use a 32-aligned reservation but Linux S_FMT aligns these
   // source formats to 16. A narrow picture must not inherit the arena width.
   for (bool av1 : {false,true}) {
@@ -280,20 +275,8 @@ static void stageRejection()
     CHECK(!f.tx.stageFallback && f.tx.r.ebd==1 && f.peer.appliedStage==2);
     f.peer.output(1); f.pump(); f.releaseAll(); CHECK(f.tx.r.decoded==1); f.close();
   }
-  for (unsigned linuxFlags : {0u,1u}) {
-    decodeStageLinuxFlags=linuxFlags;
-    Fixture f;
-    stageGeometry(f,1280,720);
-    CHECK(!f.tx.prepareInput());
-    decodeStageLinuxFlags=1-linuxFlags;
-    f.start(1);
-    for(const auto &cmd:f.peer.wire)
-      if(cmd[9]==kStageProperty) CHECK(cmd[10]==(linuxFlags?0u:3u));
-    f.peer.output(1); f.pump(); f.releaseAll(); f.close();
-  }
-  for (unsigned linuxFlags : {0u,1u}) for (uint32_t flags : {4u,5u,8u,9u,12u})
+  for (uint32_t flags : {4u,5u,8u,9u,12u})
   for (unsigned rejectAt : {1u,2u}) {
-    decodeStageLinuxFlags=linuxFlags;
     Fixture f;
     stageGeometry(f,1280,720);
     f.peer.rejectStageAt = rejectAt; f.peer.rejectFlags=flags;
@@ -306,21 +289,6 @@ static void stageRejection()
     CHECK(f.tx.stageFallback && f.peer.appliedStage == 1 && f.tx.r.decoded == 1 && !f.tx.r.error);
     f.close();
   }
-  { // Both no-response writes are already on the wire when OPEN's refusal arrives.
-    Fixture f;
-    decodeStageLinuxFlags=1;
-    stageGeometry(f,1280,720); f.start(1);
-    Words ids;
-    for (const auto &cmd:f.peer.wire) if (cmd[9]==kStageProperty) ids.push_back(cmd[13]);
-    CHECK(ids.size()==2);
-    for (const auto id:ids) {
-      auto nack=Peer::packet(kStageProperty,kHfiFwSessionError,0,1,{0});
-      nack[5]=id; f.peer.reply({nack}); f.pump();
-    }
-    CHECK(writes(f.peer,kStageProperty,0,0)==Words({2,2,1}) && f.peer.opens==1);
-    f.peer.output(1); f.pump(); f.releaseAll(); f.close();
-  }
-  decodeStageLinuxFlags=0;
   for (unsigned fault = 0; fault != 4; ++fault) {
     Fixture f;
     stageGeometry(f,1280,720);
@@ -385,8 +353,7 @@ static void routedErrorTests()
 static std::vector<Words> stageCadence(unsigned stage, bool quiet)
 {
   Fixture f;
-  stageGeometry(f,1280,720);
-  decodeStageOverride = stage;
+  stageGeometry(f,stage == 2 ? 1280 : 640,stage == 2 ? 720 : 480);
   decodeQuiet = quiet;
   f.peer.autoEbd = false;
   f.start(1);
@@ -442,7 +409,7 @@ static std::vector<Words> stageCadence(unsigned stage, bool quiet)
   CHECK(f.peer.hw.log.find("persistent OPEN ready") != std::string::npos);
   CHECK(f.peer.hw.log.find("session end closed 1") != std::string::npos);
   std::printf("STAGE %u quiet %u: modeled cadence %u ms, ordered FBD and EBD 24/24\n",stage,quiet,interval);
-  decodeQuiet = 1;decodeStageOverride = 0;
+  decodeQuiet = 1;
   return f.peer.wire;
 }
 

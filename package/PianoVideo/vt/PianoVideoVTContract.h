@@ -13,7 +13,7 @@
 #endif
 namespace pianovideo { namespace vtcontract {
 constexpr uint32_t kMaxAuBytes = 1u << 20;
-constexpr uint32_t kMaxAuBytesWide = 4u << 20;   // G16: piano-video-au-4m
+constexpr uint32_t kMaxAuBytesWide = 4u << 20;
 // Bound snapshots independently of the native AU limit. Rejected frames still
 // need completion; a dfrm error reply alone does not retire a VT frame.
 constexpr uint32_t kMaxMessageBytes = 4u << 20;
@@ -24,8 +24,7 @@ constexpr unsigned kMaxSidebandSurfaces = 5;
 
 // G16 (AVC-4K.md section 1.7): piano-video-au-4m (default 0) raises the one-access-unit bound to 4 MiB. Boot-latched in
 // PianoVideo.cpp's readArgs, so a session's staging allocation and its free always agree. Defined in vt/PianoVideoVTHost.cpp.
-extern "C" volatile uint32_t piano_video_au_4m;
-inline uint32_t auCapBytes() { return piano_video_au_4m ? kMaxAuBytesWide : kMaxAuBytes; }
+constexpr uint32_t auCapBytes() { return kMaxAuBytesWide; }
 
 inline bool sendScalars(const uint64_t *input, unsigned inputs, uint64_t *output, unsigned outputs)
 {

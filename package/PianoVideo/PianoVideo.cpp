@@ -78,8 +78,6 @@ void piano_video_direct_report(char *text, unsigned long size);
 // AVC above 1080p (AVC-4K.md): piano-video-avc-wide (default 1), live machdep.piano_video_avc_wide.
 // It gates new admissions only (VT inventory/dcap/dsta/dcan); a running session keeps its layout either way.
 volatile uint32_t piano_video_avc_wide = 1;
-extern volatile uint32_t piano_video_au_4m;   // vt/PianoVideoVTHost.cpp; boot piano-video-au-4m (governed default: absent = 1, the
-                                              // 4 MiB AU path; an explicit =0 the 1 MiB path), latched by readArgs
 // Enable the HEVC Main10 profile with P010 input and packed PQ/HLG color info.
 // The live capability gate applies before prepare. Default HEVC sessions use Main.
 volatile uint32_t piano_video_enc_10bit = 1;
@@ -142,8 +140,6 @@ void readArgs()
   __atomic_store_n(&piano_video_direct_mode, directBootSetting(), __ATOMIC_RELEASE);
   __atomic_store_n(&piano_video_vt_park_ms, clampArg("piano-video-vt-park", 500, 60000), __ATOMIC_RELEASE);
   __atomic_store_n(&piano_video_avc_wide, clampArg("piano-video-avc-wide", 1, 1), __ATOMIC_RELEASE);
-  // G16: governed default absent = 1, the 4 MiB AU path; the boot-latched atomic stays, an explicit =0 still selects 1 MiB.
-  __atomic_store_n(&piano_video_au_4m, clampArg("piano-video-au-4m", 1, 1), __ATOMIC_RELEASE);
   __atomic_store_n(&piano_video_codecs_mask, clampArg("piano-video-codecs", kDefaultVideoCodecsMask, 3), __ATOMIC_RELEASE);
   __atomic_store_n(&piano_video_vp9_native, clampArg("piano-video-vp9-native", kDefaultVp9Native, 1), __ATOMIC_RELEASE);
   __atomic_store_n(&piano_video_av1_native, clampArg("piano-video-av1-native", kDefaultAv1Native, 1), __ATOMIC_RELEASE);
@@ -2732,9 +2728,7 @@ bool PianoVideo::start(IOService *provider)
   if (!IOService::start(provider)) return false;
   // K11 #7: this driver's RSC polls stay on the 1 ms sleeps (its transactions mask the TCS's IRQ_ENABLE bit, so the
   // shared line never carries them; the KernelHw tcsWake* set answers 0), so no attach of the line here either.
-  // G16: the AU cap in force is boot-latched (readArgs), printed at start before the VT endpoint attaches.
-  note("vid-g16: au cap %u bytes (piano-video-au-4m=%u)", pianovideo::vtcontract::auCapBytes(),
-       __atomic_load_n(&piano_video_au_4m, __ATOMIC_ACQUIRE));
+  note("vid-g16: au cap %u bytes", pianovideo::vtcontract::auCapBytes());
   pianovideo::pageManagedHook = pianoram::pageManaged;
   pianovideo::dramTopHook = videoDramTop;
   note("memory domain: managed pages by piano_ram_page_managed, DRAM top %#llx (probed)",

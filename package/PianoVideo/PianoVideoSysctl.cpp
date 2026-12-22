@@ -11,9 +11,7 @@
 #include "VideoDecodeControls.h"
 
 namespace pianovideo {
-uint32_t decodeStageOverride = 0;
 uint32_t decodeQuiet = 1;
-uint32_t decodeStageLinuxFlags = 0;
 uint32_t decodeWide = 1;
 uint32_t decodeHevcL61 = 0;
 }
@@ -52,7 +50,7 @@ void piano_video_clock_report(char *text, unsigned long size);
 }
 namespace {
 struct sysctl_oid gDirectOid, gDirectStateOid, gAvcWideOid, gVp9OfferOid, gVp9NativeOid, gAv1NativeOid;
-struct sysctl_oid gDecodeStageOid, gDecodeQuietOid, gDecodeStageFlagsOid, gDecodeWideOid, gDecodeHevcL61Oid;
+struct sysctl_oid gDecodeQuietOid, gDecodeWideOid, gDecodeHevcL61Oid;
 template<uint32_t &control, int maximum>
 int decodeControlHandler(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
 {
@@ -217,12 +215,6 @@ void pianoVideoDirectSysctl()
             "PianoVideo override (0 copy, 1 sync at every direct arm, 2 sync at install); see direct state for the default rule", directHandler);
   directOid(gDirectStateOid, "piano_video_direct_state", CTLTYPE_STRING | CTLFLAG_RD, "A",
             "PianoVideo: direct output counters (read only)", directStateHandler);
-  directOid(gDecodeStageOid, "piano_video_stage", CTLTYPE_INT | CTLFLAG_RW, "I",
-            "Decoder work mode at OPEN (0 Linux size rule, 1 force stage 1, 2 force stage 2)",
-            decodeControlHandler<pianovideo::decodeStageOverride, 2>);
-  directOid(gDecodeStageFlagsOid, "piano_video_stage_linuxflags", CTLTYPE_INT | CTLFLAG_RW, "I",
-            "Use Linux STAGE flags at OPEN and SETTINGS_CHANGE (1 sends without requesting a reply)",
-            decodeControlHandler<pianovideo::decodeStageLinuxFlags, 1>);
   directOid(gDecodeWideOid, "piano_video_wide_decode", CTLTYPE_INT | CTLFLAG_RW, "I",
             "Allow wide decoder sessions on a validated reservation (0 narrow, 1 wide)",
             decodeControlHandler<pianovideo::decodeWide, 1>);

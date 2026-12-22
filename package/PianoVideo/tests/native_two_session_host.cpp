@@ -28,7 +28,6 @@
 #include <string>
 #include <vector>
 
-extern "C" volatile uint32_t piano_video_au_4m = 0;   // the host stand-in for vt/PianoVideoVTHost.cpp's definition
 
 using namespace pianovideo;
 using namespace pianovideo::session;
