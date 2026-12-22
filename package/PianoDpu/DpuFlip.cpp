@@ -562,7 +562,7 @@ class KernelHw {
       return false;
     }
     b->retain();   // as surface and as memory: two references, as surfaceRelease drops them
-    *c = Cookie{b, b, nullptr, nullptr, true};
+    *c = Cookie{b, b, nullptr, true};
     *cookie = c;
     return true;
   }
