@@ -232,6 +232,20 @@ if mkdir "$LAUNCHD/publisher-killed" 2>/dev/null; then kill -KILL "$$"; fi'''))
         self.assertEqual((self.rig.root(STAGING) / 'SHA256SUMS').read_bytes(), old_sums)
         self.assertEqual((self.rig.root(STAGING + '.prev') / 'SHA256SUMS').read_bytes(), new_sums)
 
+    def test_successful_apply_and_rollback_remove_the_verified_work(self):
+        old, apply = self.handoff_fixture()
+        staging_parent = self.rig.root(STAGING).parent
+        result = self.invoke(apply)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(staging_parent.glob('.piano-update.*')), [])
+
+        compose = runpy.run_path(str(Path(__file__).parents[1] / 'release/compose-step36p16.py'))
+        rollback = self.tmp / 'rollback'
+        compose['archive_rollback'](old.parent, rollback, {}, startup_staging=STAGING)
+        result = self.invoke(rollback / 'apply-update.sh')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(staging_parent.glob('.piano-update.*')), [])
+
 
 if __name__ == '__main__':
     unittest.main()
