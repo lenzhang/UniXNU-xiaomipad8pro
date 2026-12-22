@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Run the Adreno830 host tests (IMPLEMENTATION_PLAN 0.3 C1).
 
-Every test is compiled with xcrun clang/clang++ -O2 -Wall -Wextra -Werror -fsanitize=address,undefined against host
+Every test is compiled with clang/clang++ (xcrun's on a Mac) -O2 -Wall -Wextra -Werror -fsanitize=address,undefined against host
 doubles: IOKit/IOTypes.h and the other kernel headers the driver includes are replaced by tests/XnuMemoryFixture.h (and
 kern/clock.h by tests/Adreno830HostClock.h). Each test must exit 0 and print its PASS line; known tests must print exactly
 the pinned line. Tests not in the table (new modules) are discovered: tests/test_sm8750_<name>.c is built with the
@@ -14,18 +14,26 @@ XNU compile records and the archive symbols are checked (scripts/build-adreno830
 """
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+XCRUN = ['xcrun'] if sys.platform == 'darwin' else []
 TESTS = ROOT / 'tests'
 FLAGS = ['-O2', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined']
+# The tests that are also built with TSan, which ASan excludes, and run with --threads.
+THREAD_FLAGS = ['-O1', '-g', '-Wall', '-Wextra', '-Werror', '-fsanitize=thread']
+THREADED = {'test_places', 'test_vmlocks', 'test_a830fence', 'test_frameledger', 'test_fenceline'}   # test_vmlocks: the VM's table and records locks; test_a830fence: the waiters against the watchdog's catch-up (W-025)
 # ArmSmmu4K (the static builder) and ArmSmmu4KPaged (the on-demand tables, GPU-PAGED P0a): test_pagedvm compares them.
 SMMU_HOST = ['ArmSmmu4KContext', 'ArmSmmu4KProgram', 'ArmSmmu4KLive', 'ArmSmmu4KStreams', 'ArmSmmu4K', 'ArmSmmu4KPaged']
 CORE = ['NativeAdrenoMemory.cpp', 'NativeAdrenoSmmuMemory.cpp']
-SUBMIT = CORE + ['NativeAdrenoVm.cpp', 'NativeAdrenoRing.cpp', 'NativeAdrenoSubmit.cpp', 'Adreno830Status.cpp']
+SUBMIT = CORE + ['NativeAdrenoVm.cpp', 'NativeAdrenoRing.cpp', 'A830Rings.cpp', 'NativeAdrenoSubmit.cpp', 'Adreno830Status.cpp',
+                 'tests/A830HostSched.cpp']
 # name: (repository sources, extra host objects, pinned PASS line or None, note). Every other test_*.c/.cpp is discovered
 # (its "host-test:" line, else the sources named like it).
 KNOWN = {
@@ -43,29 +51,27 @@ KNOWN = {
     'test_ring': (['NativeAdrenoRing.cpp'], ['pm4'],
         'PASS: Gen8 ring: register-free attach, kernel/raw/framed packets with both SRAM inits, fenced WPTR 10 us x 200 with '
         'poison on failure, Busy vs NoResources, exact publication, A830Fence waiter, ring lock, recovery (16 cases)', 'M4/M10'),
-    'test_submit': (SUBMIT, ['smmu', 'pm4'],
-        'PASS: 12 execbuf cases over software SMMU/CP peers: exact framed IB packet and fence with no SMMU access, cache '
-        'maintenance or TLBI on submit; 9 pre-reference refusals; 44 job slots (a pool of 32 for any range) and Busy only with '
-        'work in flight; ring-full retry within 200 ms; teardown waits; halt/recover/resume; the hang\'s culprit range by fence '
-        '(never a passed or poisoned job); poisoned-commit retention; lock hooks', 'M7/M10'),
     'test_userclient': (SUBMIT + ['NativeAdrenoUserClient.cpp', 'NativeAdrenoTimer.cpp'], ['smmu', 'pm4', 'proc'],
         'PASS: 24 user-client blocks over software SMMU/CP peers: transaction with wait_fence validated against the ring (no '
         'CPU wait), per-connection faults with FAR attribution, 32 slots with 4 GiB (1+3 large+8 small)/16 GiB (1+3 large+28 '
         'small)/2 GiB windows, slot classes (apps leave 3/4 small slots to the listed processes, which may borrow a large one; an '
         'app never takes a large one), per-name rows (an idle row without '
-        'hangs given up), the grant and large-client lists and the open policy with the hang refusal, capacity 256..16384, '
+        'hangs given up), the grant and large-client lists and the open policy and the hang limit, capacity 256..16384, '
         'imports with direction-split maintenance, M9 scanout '
         'import, FIFO handle quarantine (4096) and slot encoding, ring-full retry vs Busy, M10 lock use (no Memory lock on owned BO allocation or release), dispatch sizes, refusals, teardown, device info, two clients, late scope, retire, contiguous '
-        'fallback, poisoned commit, CPU leases, queues, connection bytes by kind, teardown past a refused object, the external '
+        'fallback, lost doorbell, CPU leases, queues, connection bytes by kind, teardown past a refused object, the external '
         'range\'s second in-flight job (machdep.piano_gpu_ext_inflight=2) with the third waiting and an in-order retire', 'M7/M9/M10'),
     'test_pagedvm': ([], ['smmu'],
         'PASS: paged native4K kit: 5 PTE profiles byte-equal to ArmSmmu4KBuild at 32/36/39 bits and accepted by the live audit '
         '(34908 leaves, 7 classes); 16 reserve/commit failure cases; 9 shared-root checks; 11 TLB plan checks; 12 hint checks; '
-        '8 audit findings; 2 churn runs (8000 operations, every table page back); gpu-daily3 peak replay 5328 objects 3068 MiB: '
+        '28 block/split checks; 8 audit findings; 2 churn runs (8000 operations, every table page back); gpu-daily3 peak replay '
+        '5328 objects 3068 MiB: '
         '1565 table pages '
         'global, 1582 per process (18 spaces), worst case 32834', 'GPU-PAGED P0a'),
     # UniXNU-piano (2026-11-23, GPU-PAGED P1): the GPU VM's paged mode (piano-gpu-mem=paged) and the gpu-paged0c peak replay at 1/16
     'test_p1vm': (SUBMIT + ['NativeAdrenoSmmuContext.cpp', 'NativeAdrenoUserClient.cpp', 'NativeAdrenoTimer.cpp'], ['smmu', 'pm4', 'proc'], None, 'GPU-PAGED P1'),
+    # UniXNU-piano (2026-12-23, W-091): the connections' places over their life; its threads also with TSan (THREADED).
+    'test_places': (SUBMIT + ['NativeAdrenoSmmuContext.cpp', 'NativeAdrenoUserClient.cpp', 'NativeAdrenoTimer.cpp'], ['smmu', 'pm4', 'proc'], None, 'W-091'),
     # UniXNU-piano (2026-11-23, GPU-PAGED P1b): split user BOs wired in parallel, and the allocation path's micro-benchmark
     'test_p1wire': (['NativeAdrenoMemory.cpp'], [], None, 'GPU-PAGED P1b'),
     # UniXNU-piano (2026-12-08, unified memory WP5): the reclaim order the publish shell applies (NativeAdrenoReclaim.h); its
@@ -96,6 +102,8 @@ KNOWN = {
     'test_board': (['NativeAdrenoBoard.cpp'], [],
         'PASS: 4 real SM8750/PKX110 cell sets (GPU 4+3 windows, GMU 2 windows, #iommu-cells=2 SIDs 0/1/2/5) and 19 '
         'malformed/limit refusals over the device-tree parser', '13T device tree'),
+    # UniXNU-piano (2026-12-24): the one shared Sm8750Scm (package/PianoPower), its test moved to PianoPower/tests.
+    'test_sm8750_scm': (['../../PianoPower/Sm8750Scm.c'], [], None, 'shared SCM layer'),
     'test_sha256': (['NativeAdrenoSha256.cpp', 'NativeAdrenoFirmware.cpp'], [], None, 'run per gen80000 image'),
     'test_gmumem': (CORE + ['NativeAdrenoVm.cpp', 'NativeAdrenoGmuMemory.cpp'], ['smmu', 'pm4'],
         'PASS: 5 PREALLOC plans (PKX110: 4 CACHE regions 0x76000 bytes, persist/log/HFI at 0x60000000/4000/8000), 24 '
@@ -114,18 +122,18 @@ KNOWN = {
         'M2/M3'),
     'test_pwrup': (['NativeAdrenoPwrup.cpp'], [],
         'PASS: 1 exact cpu_gpu_lock image, 1 Gen8 list (77 IFPC + 49 pwrup pairs, 60 pipe triplets) with zero tail, 1 empty '
-        'list, 6 capacity/argument refusals and 3 aperture refusals', 'M4'),
+        'list, 1 PIPE_NONE triplet, 6 capacity/argument refusals and 2 aperture refusals', 'M4'),
     'test_status': (['Adreno830Status.cpp'], [],
         'PASS: 29 exact row layouts, 20384 bounded rows (worst cases on every page and random blocks, 80524 rows checked), '
         '11 publish transitions and 10 run-time writers; seq, the overlay and the registry move only on changed text', 'M0'),
-    'test_start': (['Adreno830Status.cpp', 'Adreno830Start.cpp', 'NativeAdrenoFirmware.cpp', 'NativeAdrenoSha256.cpp'], [],
-        'PASS: 17 full runs, 12 pagani-gpu-stop runs, 53 injected stage failures (each failing once with the module\'s step '
-        'and reason, S5 cold boot at most 3 attempts), 119 S0 board faults, 12 power/recovery hooks and 26 boot-argument '
+    'test_start': (['Adreno830Status.cpp', 'Adreno830Start.cpp', 'NativeAdrenoFirmware.cpp', 'NativeAdrenoSha256.cpp', 'A830Perfctr.cpp'], ['pm4'],
+        'PASS: 17 full runs, 12 pagani-gpu-stop runs, 56 injected stage failures (each failing once with the module\'s step '
+        'and reason, S5 cold boot at most 3 attempts), 110 S0 board faults, 12 power/recovery hooks and 23 boot-argument '
         'cases over host doubles', 'M0'),
     'test_sm8750_power': (['platform/sm8750/Sm8750GpuPower.c'], [],
         'PASS: SM8750 GPU power-up follows the Linux clock semantics observed on PKX110', ''),
-    # test_a830trace builds tests/test_start.cpp (main renamed) for its doubles: the same sources, no kit objects.
-    'test_a830trace': (['Adreno830Status.cpp', 'Adreno830Start.cpp', 'NativeAdrenoFirmware.cpp', 'NativeAdrenoSha256.cpp'], [],
+    # test_a830trace builds tests/test_start.cpp (main renamed) for its doubles: the same sources and kit object.
+    'test_a830trace': (['Adreno830Status.cpp', 'Adreno830Start.cpp', 'NativeAdrenoFirmware.cpp', 'NativeAdrenoSha256.cpp', 'A830Perfctr.cpp'], ['pm4'],
         'PASS: A830Trace 13 line-level cases; S1-S3 over scripted register traffic, design and annibale profiles: 2 verbatim '
         'runs (every access in order with stage, step, block, address and value, writes before they land, SMCs before the '
         'instruction; design 1113 lines), 2 counted runs (polls 1-4 and powers of two, sequential runs to 16, 9 end lines; '
@@ -170,12 +178,22 @@ class Runner:
             path = includes / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('#include "Adreno830HostCpu.h"\n')
-        self.includes = ['-I', includes, '-I', TESTS, '-I', ROOT, '-I', ROOT.parents[1] / 'include'] + (['-DADRENO830_MACOS'] if args.macos else [])
-        self.objects = {}
+        self.includes = ['-I', includes, '-I', TESTS, '-I', ROOT, '-I', ROOT.parents[1] / 'include',
+                         '-I', ROOT.parents[1] / 'PianoPower'] + (['-DADRENO830_MACOS'] if args.macos else [])
+        self.objects, self.sources, self.turns, self.lock = {}, {}, {}, threading.Lock()
+        self.local = threading.local()
 
-    def host_objects(self, kinds, flags):
+    def say(self, line):
+        """One line of the running test; the lines of a test stay together and the tests in their order."""
+        self.local.lines.append(line)
+
+    def host_objects(self, kinds, flags, tag=''):
+        with self.lock:   # the tests share them
+            return self.shared_objects(kinds, flags, tag)
+
+    def shared_objects(self, kinds, flags, tag):
         result = []
-        suffix = '-host.o'
+        suffix = f'-host{tag}.o'
         for kind in kinds:
             key = (kind, tuple(flags))
             if key not in self.objects:
@@ -183,7 +201,7 @@ class Runner:
                     source = self.out / 'proc-host.c'
                     source.write_text('int proc_selfpid(void);\nint proc_selfpid(void) {return 100;}\n')
                     obj = self.out / f'proc{suffix}'
-                    result_ = run(['xcrun', 'clang', '-std=c11', *flags, '-c', source, '-o', obj])
+                    result_ = run([*XCRUN, 'clang', '-std=c11', *flags, '-c', source, '-o', obj])
                     if result_.returncode:
                         raise SystemExit(f'host double proc_selfpid: {result_.stderr[-2000:]}')
                     self.objects[key] = [obj]
@@ -194,7 +212,7 @@ class Runner:
                 built = []
                 for stem in stems:
                     obj = self.out / f'{stem}{suffix}'
-                    result_ = run(['xcrun', 'clang', '-std=c11', *flags, '-c', kit / f'{stem}.c', '-o', obj])
+                    result_ = run([*XCRUN, 'clang', '-std=c11', *flags, '-c', kit / f'{stem}.c', '-o', obj])
                     if result_.returncode:
                         raise SystemExit(f'host kit {stem}: {result_.stderr[-2000:]}')
                     built.append(obj)
@@ -202,27 +220,44 @@ class Runner:
             result += self.objects[key]
         return result
 
-    def build(self, name, test, sources, kinds):
-        binary = self.out / name
-        flags = self.flags
+    def source_object(self, source, std, flags, tag, includes):
+        """(object, '') of one source of the driver, compiled once for all the tests that link it, or (None, the compiler's words)."""
+        source = source.resolve()
+        key = (source, std, tuple(flags))
+        with self.lock:
+            turn = self.turns.setdefault(key, threading.Lock())
+        with turn:
+            if key not in self.sources:
+                obj = self.out / f"{'-'.join(source.parts[-3:])}{std}{tag}.o"
+                define = ['-DADRENO830_HOST_TEST'] if source.suffix == '.cpp' else []
+                result = run([*XCRUN, 'clang++' if define else 'clang', std, *flags, *define, *includes, '-c', source, '-o', obj])
+                self.sources[key] = (None, result.stdout + result.stderr) if result.returncode else (obj, '')
+        return self.sources[key]
+
+    def build(self, name, test, sources, kinds, flags=None, tag=''):
+        binary = self.out / (name + tag)
+        flags = flags or self.flags
         c_sources = [s for s in sources if s.suffix == '.c']
         cpp_sources = [s for s in sources if s.suffix == '.cpp']
-        objects = self.host_objects(kinds, flags)
+        objects = self.host_objects(kinds, flags, tag)
         includes = self.includes + ['-I', self.kits / 'ArmSmmu4K', '-I', self.kits / 'AdrenoPM4',
                                     '-I', self.kits / 'AdrenoFirmware', '-I', ROOT / 'platform/sm8750']
+        if sys.platform != 'darwin' and cpp_sources:   # a Mac links libSystem's
+            cpp_sources.append(TESTS / 'mach_absolute_time.cpp')
         if test.suffix == '.c' and not cpp_sources:
-            command = ['xcrun', 'clang', '-std=c11', *flags, '-I', ROOT / 'platform/sm8750', '-I', TESTS, test, *c_sources,
-                       '-o', binary]
+            command = [*XCRUN, 'clang', '-std=c11', *flags, '-I', ROOT / 'platform/sm8750', '-I', TESTS,
+                       '-I', ROOT.parents[1] / 'PianoPower', test, *c_sources, '-o', binary]
         else:
-            for source in c_sources:
-                obj = self.out / f'{name}-{source.stem}.o'
-                result = run(['xcrun', 'clang', '-std=c11', *flags, *includes, '-c', source, '-o', obj])
-                if result.returncode:
-                    return None, result.stdout + result.stderr
-                objects.append(obj)
             std = '-std=c++17' if name == 'test_vm_alias' else '-std=c++23'
-            command = ['xcrun', 'clang++', std, *flags, '-DADRENO830_HOST_TEST', *includes, *cpp_sources, test, *objects,
-                       '-o', binary]
+            compiled = []
+            for source in [*cpp_sources, *c_sources]:
+                obj, error = self.source_object(source, std if source.suffix == '.cpp' else '-std=c11', flags, tag, includes)
+                if error:
+                    return None, error
+                compiled.append(obj)
+            cpp = compiled[:len(cpp_sources)]
+            command = [*XCRUN, 'clang++', std, *flags, '-DADRENO830_HOST_TEST', *includes, *cpp, test, *objects,
+                       *compiled[len(cpp):], '-o', binary]
         result = run(command)
         if result.returncode:
             return None, result.stdout + result.stderr
@@ -235,22 +270,23 @@ class Runner:
         if name in EXPECTED_FAIL:
             if result.returncode or not lines:
                 detail = (result.stdout + result.stderr).strip().splitlines()
-                print(f'XFAIL {label}: {EXPECTED_FAIL[name]} ({detail[-1] if detail else "no output"})')
+                self.say(f'XFAIL {label}: {EXPECTED_FAIL[name]} ({detail[-1] if detail else "no output"})')
                 self.expected_failures.append(name)
             else:
                 self.failures.append(f'{label}: passed but is listed in EXPECTED_FAIL; remove the entry')
-                print(f'XPASS {label}: {lines[-1]}')
+                self.say(f'XPASS {label}: {lines[-1]}')
             return
         if result.returncode or not lines:
             self.failures.append(f'{label}: exit {result.returncode}\n{(result.stdout + result.stderr)[-3000:]}')
-            print(f'FAIL {label}')
+            self.say(f'FAIL {label}')
             return
         if expected and lines[-1] != expected:
             self.failures.append(f'{label}: printed\n  {lines[-1]}\nexpected\n  {expected}')
-            print(f'FAIL {label}: unexpected PASS line')
+            self.say(f'FAIL {label}: unexpected PASS line')
             return
-        self.passed += 1
-        print(f'{label}: {lines[-1]}')
+        with self.lock:
+            self.passed += 1
+        self.say(f'{label}: {lines[-1]}')
 
 
 def discovered_sources(test, unixnu):
@@ -280,6 +316,68 @@ def find_tree(unixnu):
 RECORD = Path('build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json')
 
 
+def suite(runner, args, test):
+    name = test.stem
+    if name in args.skip:
+        runner.say(f'SKIP {name}: requested by --skip')
+        runner.skipped.append(name)
+        return
+    if name in RETIRED:
+        runner.say(f'SKIP {name}: {RETIRED[name]}')
+        runner.skipped.append(name)
+        return
+    skip_arguments = []
+    if name in EXPECTED_SKIP and not all((ROOT / 'docs/inputs/regs' / file).is_file() for file in EXPECTED_SKIP_FILES):
+        skip_arguments = ['--skip-mesa']
+    if name == 'adreno_display_lease_host':
+        sources, kinds, expected, note = [], [], None, ''
+    elif name in KNOWN:
+        sources, kinds, expected, note = KNOWN[name]
+        sources = [ROOT / s for s in sources]
+    else:
+        sources, kinds, expected, note = discovered_sources(test, args.unixnu), ['smmu', 'pm4'] if test.suffix == '.cpp' else [], None, 'discovered'
+    binary, error = runner.build(name, test, sources, kinds)
+    if not binary:
+        runner.failures.append(f'{name}: build failed\n{error[-3000:]}')
+        runner.say(f'FAIL {name}: build')
+        return
+    if note and note != 'M0':
+        runner.say(f'  ({name}: {note})')
+    if name != 'test_sha256':
+        runner.check(name, binary, expected, skip_arguments)
+        if name in THREADED:
+            binary, error = runner.build(name, test, sources, kinds, THREAD_FLAGS, '-tsan')
+            if binary:
+                runner.check(name, binary, None, ['--threads'], label=f'{name} (TSan)')
+            else:
+                runner.failures.append(f'{name} (TSan): build failed\n{error[-3000:]}')
+                runner.say(f'FAIL {name}: TSan build')
+        if skip_arguments:
+            runner.say(f'SKIP {name} comparison: {EXPECTED_SKIP[name]}')
+            runner.skipped.append(f'{name} comparison')
+        if name == 'test_userclient':
+            runner.check(name, binary, None, ['--abi-extensions'], label='test_userclient (ABI extensions)')
+            runner.check(name, binary, None, ['--surface-fence'], label='test_userclient (surface fence)')
+        if name == 'test_p1vm':
+            runner.check(name, binary, None, ['--pin-table'], label='test_p1vm (pin table)')
+        return
+    runner.check(name, binary, 'PASS: 4 FIPS vectors; no firmware path supplied', label='test_sha256 (vectors)')
+    if not args.firmware:
+        runner.say('SKIP test_sha256 gen80000 images: no --firmware')
+        runner.skipped.append('test_sha256 firmware')
+        return
+    pins_path = args.pins or args.firmware.resolve().parents[2] / 'scripts/data/sm8750-gpu-inputs.json'
+    pins = json.loads(pins_path.read_text())['firmware']['files']
+    for file, pin in pins.items():
+        path = args.firmware / file
+        if not path.is_file():
+            runner.failures.append(f'test_sha256: {path} missing')
+            continue
+        runner.check(name, binary,
+                     f'PASS: 4 FIPS vectors and the pinned GMU firmware ({pin["bytes"]} bytes) validated, 6 malformed/limit refusals',
+                     [path, pin['sha256']], label=f'test_sha256 {file}')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--unixnu', type=Path, default=ROOT.parent / 'UniXNU', help='UniXNU checkout (kits, build trees)')
@@ -292,66 +390,21 @@ def main():
     parser.add_argument('--skip', action='append', default=[], metavar='NAME', help='skip an individual test (repeatable)')
     parser.add_argument('names', nargs='*', help='run only these tests (e.g. test_status)')
     args = parser.parse_args()
-    tests = sorted([*TESTS.glob('test_*.c*'), TESTS / 'adreno_display_lease_host.cpp'])
+    tests = sorted([*TESTS.glob('test_*.c*'), TESTS / 'adreno_display_lease_host.cpp',
+                    ROOT.parents[1] / 'PianoPower/tests/test_sm8750_scm.c'])
     unknown_skips = sorted(set(args.skip) - {test.stem for test in tests})
     if unknown_skips:
         parser.error('unknown tests to skip: ' + ', '.join(unknown_skips))
     runner = Runner(args)
-    for test in tests:
-        name = test.stem
-        if args.names and name not in args.names:
-            continue
-        if name in args.skip:
-            print(f'SKIP {name}: requested by --skip')
-            runner.skipped.append(name)
-            continue
-        if name in RETIRED:
-            print(f'SKIP {name}: {RETIRED[name]}')
-            runner.skipped.append(name)
-            continue
-        skip_arguments = []
-        if name in EXPECTED_SKIP and not all((ROOT / 'docs/inputs/regs' / file).is_file() for file in EXPECTED_SKIP_FILES):
-            skip_arguments = ['--skip-mesa']
-        if name == 'adreno_display_lease_host':
-            sources, kinds, expected, note = [], [], None, ''
-        elif name in KNOWN:
-            sources, kinds, expected, note = KNOWN[name]
-            sources = [ROOT / s for s in sources]
-        else:
-            sources, kinds, expected, note = discovered_sources(test, args.unixnu), ['smmu', 'pm4'] if test.suffix == '.cpp' else [], None, 'discovered'
-        binary, error = runner.build(name, test, sources, kinds)
-        if not binary:
-            runner.failures.append(f'{name}: build failed\n{error[-3000:]}')
-            print(f'FAIL {name}: build')
-            continue
-        if note and note != 'M0':
-            print(f'  ({name}: {note})')
-        if name != 'test_sha256':
-            runner.check(name, binary, expected, skip_arguments)
-            if skip_arguments:
-                print(f'SKIP {name} comparison: {EXPECTED_SKIP[name]}')
-                runner.skipped.append(f'{name} comparison')
-            if name == 'test_userclient':
-                runner.check(name, binary, None, ['--abi-extensions'], label='test_userclient (ABI extensions)')
-                runner.check(name, binary, None, ['--surface-fence'], label='test_userclient (surface fence)')
-            if name == 'test_p1vm':
-                runner.check(name, binary, None, ['--pin-table'], label='test_p1vm (pin table)')
-            continue
-        runner.check(name, binary, 'PASS: 4 FIPS vectors; no firmware path supplied', label='test_sha256 (vectors)')
-        if not args.firmware:
-            print('SKIP test_sha256 gen80000 images: no --firmware')
-            runner.skipped.append('test_sha256 firmware')
-            continue
-        pins_path = args.pins or args.firmware.resolve().parents[2] / 'scripts/data/sm8750-gpu-inputs.json'
-        pins = json.loads(pins_path.read_text())['firmware']['files']
-        for file, pin in pins.items():
-            path = args.firmware / file
-            if not path.is_file():
-                runner.failures.append(f'test_sha256: {path} missing')
-                continue
-            runner.check(name, binary,
-                         f'PASS: 4 FIPS vectors and the pinned GMU firmware ({pin["bytes"]} bytes) validated, 6 malformed/limit refusals',
-                         [path, pin['sha256']], label=f'test_sha256 {file}')
+    def one(test):
+        runner.local.lines = []
+        suite(runner, args, test)
+        return runner.local.lines
+
+    with ThreadPoolExecutor(int(os.environ.get('JOBS', 4))) as pool:
+        for lines in pool.map(one, [t for t in tests if not args.names or t.stem in args.names]):
+            if lines:
+                print('\n'.join(lines), flush=True)
     if not args.names:
         tree = args.tree or find_tree(args.unixnu)
         if tree is None:

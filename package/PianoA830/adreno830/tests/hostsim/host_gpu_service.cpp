@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* The kernel half of the NativeAdreno stack on the host: the real GPU context bring-up (a permissive software SMMU programmer over a
  * register array), VM, ring, submit object and user-client core over the authored memory doubles, with a software "CP" that retires
- * every submission at once. It runs no shader and touches no hardware; it exists so the Turnip darwin backend can be driven through
+ * every submission at once, on whichever of the four rings, and goes to another ring when asked. It runs no shader and touches no hardware; it exists so the Turnip darwin backend can be driven through
  * a real Vulkan instance before the userspace side ever runs on the device. Narrow C interface for the IOKit shim translation unit.
  * HOSTSIM_GPU=a830 (IMPLEMENTATION_PLAN 2.2, docs/inputs/userspace/patches/adreno830-hostsim-a830.diff) selects the A830 device
  * facts of ARCHITECTURE 6.4 {0x44050001, 12 MiB GMEM at 0x4000000, UCHE trap 0x1FFFFFFFFF000, VA 0x20000000 + 0xE0000000, HBB 16,
@@ -16,10 +16,14 @@
 #undef VM_LEDGER_FLAG_FROM_KERNEL
 #include "XnuMemoryFixture.h"
 #include "NativeAdrenoGpuContext.h"
+#include "A830HostSched.h"
+#include "A830Regs.h"
+#include "A830Rings.h"
 #include "NativeAdrenoFenceSeq.h"
+#include "NativeAdrenoFrameLedger.h"
 #include "NativeAdrenoUserClient.h"
 #include "NativeAdrenoPublish.h"
-#include "NativeAdrenoTimer.h"
+#include "NativeAdrenoProgress.h"
 #include "Adreno830Status.h"
 #include <chrono>
 #include <cstdio>
@@ -36,6 +40,7 @@ extern "C" int proc_selfpid(void) {return 100;}
 extern "C" {
 volatile uint32_t adreno830_ext_inflight=0,adreno830_gap_jobs_peak=0;
 }
+NativeAdrenoFrameLedger native_adreno_frame_ledger;   /* Adreno830Status.cpp's, which is not linked here */
 
 namespace {
 constexpr size_t kSmmuBytes=0x40000;
@@ -68,9 +73,9 @@ bool a830()
     static const int chosen=[] {const char *gpu=std::getenv("HOSTSIM_GPU");return gpu && !std::strcmp(gpu,"a830")?1:0;}();
     return chosen!=0;
 }
-/* UniXNU-piano (2026-11-12): HOSTSIM_VA=16 (a830 only): the 16 GiB aperture piano's kernel runs with (pagani-gpu-va 16: a 34-bit
- * input, 8209 table pages) and its client window table (NativeAdrenoClientWindows16G; with ADRENO830_MACOS macOS's: the render server
- * 3.5 GiB up to 4 GiB), instead of the 4 GiB one. */
+/* UniXNU-piano (2026-11-12): HOSTSIM_VA=16 (a830 only): the 16 GiB aperture (pagani-gpu-va 16: a 34-bit input) and its client window
+ * table, instead of the 4 GiB one. With ADRENO830_MACOS neither exists (2026-12-23, W-091): the connections' places cut the SMMU's whole
+ * 48-bit input (NativeAdrenoPlaceMap), and the setting changes nothing. */
 bool va16()
 {
     static const int chosen=[] {const char *va=std::getenv("HOSTSIM_VA");return va && !std::strcmp(va,"16")?1:0;}();
@@ -84,12 +89,17 @@ bool raytracing()
     return a830() && chosen!=0;
 }
 
-/* Software CP: a write of the ring write pointer retires everything up to it
- * unless a test holds completions. The fence can start near a sequence boundary. */
-std::vector<uint32_t> regs(0x10000);
-volatile uint32_t *memptrs=nullptr;
-unsigned submissions=0;
-uint32_t peerFence=0;
+/* Software CP: whatever is on the ring it is on is over at once, unless a test holds completions. Asked to go to another ring it is there
+ * with the next look. The fence can start near a sequence boundary. */
+NativeAdrenoGpuContext *context;
+NativeAdrenoGpuBuffer buffers[GpuBufferCount];
+A830Rings rings;
+NativeAdrenoSubmit execbuf;
+bool attached=false;
+unsigned loaded=0;
+uint64_t firstFence=0;                                /* the line's sequence before the first job */
+uint32_t switchControl=0;
+uint64_t restoreAt=0;
 std::atomic<bool> holdCompletion{false};
 std::recursive_mutex serviceLock;
 unsigned calls[32]={},successes[32]={};
@@ -97,34 +107,45 @@ uint32_t faultRemaining[32]={};
 IOReturn faultStatus[32]={};
 uint64_t lastMapIova=0;
 void completeIfReleased() {
-    if(!holdCompletion.load(std::memory_order_acquire) && memptrs) {
-        memptrs[0]=regs[0x0807];
-        __atomic_store_n(const_cast<uint32_t *>(&memptrs[1]),peerFence,__ATOMIC_RELEASE);
-    }
+    if(holdCompletion.load(std::memory_order_acquire) || !attached)return;
+    auto *memptrs=static_cast<uint32_t *>(const_cast<void *>(buffers[GpuBufferMemptrs+loaded].cpu));
+    memptrs[0]=rings[loaded].writeIndex();
+    memptrs[3]=rings[loaded].lastSubmitted();
+    __atomic_store_n(&memptrs[1],memptrs[3],__ATOMIC_RELEASE);
 }
 int cwrite(void *,uint32_t reg,uint32_t v) {
-    regs[reg]=v;
-    if(reg==0x0807) {++submissions;peerFence=NativeAdrenoNextFence(peerFence);completeIfReleased();}
+    if(reg==A8XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_ADDR)restoreAt=restoreAt>>32<<32|v;
+    if(reg==A8XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_ADDR+1)restoreAt=uint32_t(restoreAt)|uint64_t(v)<<32;
+    if(reg==A8XX_CP_CONTEXT_SWITCH_CNTL) {
+        for(unsigned ring=0;ring<A830Rings::Count;++ring)if(buffers[GpuBufferRecord+ring].iova==restoreAt)loaded=ring;
+        switchControl=v&~(A8XX_CP_CONTEXT_SWITCH_CNTL_STOP|A8XX_CP_CONTEXT_SWITCH_CNTL_BUSY);
+    }
     return 0;
 }
-int cread(void *,uint32_t reg,uint32_t *v) {completeIfReleased();*v=regs[reg];return 0;}
+int cread(void *,uint32_t reg,uint32_t *v) {*v=reg==A8XX_CP_CONTEXT_SWITCH_CNTL?switchControl:0;return 0;}
 int cbarrier(void *) {return 0;}
 int cpublish(void *,const volatile uint32_t *,size_t) {return 0;}
-int cacquire(void *,volatile uint32_t *,size_t) {completeIfReleased();return 0;}
+int cacquire(void *,volatile uint32_t *,size_t) {return 0;}
 uint64_t cnow(void *) {
     return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
 }
-/* The kernel's idle hook sleeps until the next GPU interrupt: here a short sleep, after which a released CP completes. */
-int cidle(void *) {std::this_thread::sleep_for(std::chrono::microseconds(50));completeIfReleased();return 0;}
-/* Both always-on counters at 19.2 MHz: the A830's GMU AO pair (byte offsets 0x47100/0x47104 of the GMU window) and the CP pair. */
-int timeread(void *,uint32_t address,uint32_t *value) {
-    static uint64_t ticks=1000;
-    const bool low=address==NativeAdrenoTimer::gmuLowOffset() || address==NativeAdrenoTimer::cpLowRegister();
-    if(low)ticks+=1000;
-    *value=low?uint32_t(ticks):uint32_t(ticks>>32);
-    return 0;
+/* What the driver does at a fence or at the end of a switch, until nothing more comes of it. */
+void interrupts() {
+    if(!attached)return;
+    for(unsigned i=0;i<=NativeAdrenoSubmitJobs;++i) {
+        const uint32_t before=rings.retired();
+        completeIfReleased();
+        rings.look();
+        (void)a830HostRunCalls(false);
+        (void)execbuf.retireCompleted();
+        if(rings.retired()==before && rings.submitted()==before)break;
+    }
 }
+/* The kernel's idle hook sleeps until the next GPU interrupt: here a short sleep, after which a released CP completes. */
+int cidle(void *) {std::this_thread::sleep_for(std::chrono::microseconds(50));interrupts();return 0;}
+/* The counter that jobs write, 19.2 MHz. */
+IOReturn timeread(const void *,uint64_t *value) {static uint64_t ticks=1000;*value=ticks+=1000;return kIOReturnSuccess;}
 const NativeAdrenoAbiDeviceInfo infoA740={0x43050a01u,3u<<20,0x1000000ull,0x1fffffffff000ull,0x20000000ull,0x60000000ull,
     16,6,1,4,NativeAdrenoDeviceClientIova,0};
 /* The A830 (gen8_0_1, SM8750) facts the kernel reports: 12 MiB GMEM (KGSL gen8_0_1 .gmem_size, msm a8xx_catalog .gmem), GMEM base at
@@ -135,12 +156,23 @@ const NativeAdrenoAbiDeviceInfo infoA830={0x44050001u,12u<<20,0x4000000ull,0x1ff
 /* UniXNU-piano: the same facts with the 16 GiB aperture's client VA (HOSTSIM_VA=16). */
 const NativeAdrenoAbiDeviceInfo infoA830Va16={0x44050001u,12u<<20,0x4000000ull,0x1fffffffff000ull,0x20000000ull,0x3E0000000ull,
     16,6,1,5,NativeAdrenoDeviceClientIova,0};
+#ifdef ADRENO830_MACOS
+/* The facts piano's kernel reports: the SMMU's whole 48-bit input (Adreno830Start.cpp stageMetal). */
+constexpr uint64_t va48=(UINT64_C(1)<<48)-0x20000000ull;
+const NativeAdrenoAbiDeviceInfo infoA830Va48={0x44050001u,12u<<20,0x4000000ull,0x1fffffffff000ull,0x20000000ull,va48,
+    16,6,1,5,NativeAdrenoDeviceClientIova,0};
+const NativeAdrenoAbiDeviceInfo infoA830Va48Rt={0x44050001u,12u<<20,0x4000000ull,0x1fffffffff000ull,0x20000000ull,va48,
+    16,6,1,5,NativeAdrenoDeviceClientIova|NativeAdrenoDeviceRaytracing,0};
+#endif
 /* UniXNU-piano: the same two facts with the raytracing flag (HOSTSIM_RT=1): the fuse bit the kernel saved, nothing else changes. */
 const NativeAdrenoAbiDeviceInfo infoA830Rt={0x44050001u,12u<<20,0x4000000ull,0x1fffffffff000ull,0x20000000ull,0xE0000000ull,
     16,6,1,5,NativeAdrenoDeviceClientIova|NativeAdrenoDeviceRaytracing,0};
 const NativeAdrenoAbiDeviceInfo infoA830Va16Rt={0x44050001u,12u<<20,0x4000000ull,0x1fffffffff000ull,0x20000000ull,0x3E0000000ull,
     16,6,1,5,NativeAdrenoDeviceClientIova|NativeAdrenoDeviceRaytracing,0};
 const NativeAdrenoAbiDeviceInfo &deviceInfoA830() {
+#ifdef ADRENO830_MACOS
+    return raytracing()?infoA830Va48Rt:infoA830Va48;
+#endif
     if(raytracing())return va16()?infoA830Va16Rt:infoA830Rt;
     return va16()?infoA830Va16:infoA830;
 }
@@ -149,27 +181,20 @@ uint64_t allocBytes=0,allocLargest=0,importLargest=0;
 const NativeAdrenoRingIo ringio{nullptr,cwrite,cread,cbarrier,nullptr,nullptr,nullptr};
 const NativeAdrenoRingCache ringcache{nullptr,cpublish,cacquire};
 const NativeAdrenoRingClock clock_{nullptr,cnow,cidle};
-const NativeAdrenoTimeIo timeio{nullptr,timeread};
 
-NativeAdrenoGpuContext *context;
-NativeAdrenoRing ring;
-NativeAdrenoSubmit execbuf;
 NativeAdrenoUserClient client;
 NativeAdrenoPinTable pin_table;
 bool preparing_pins=false;
 
-bool copyPins(uint64_t address,void *target,size_t bytes)
-{
-    mach_vm_size_t copied=0;
-    return mach_vm_read_overwrite(mach_task_self(),address,bytes,reinterpret_cast<mach_vm_address_t>(target),&copied)==KERN_SUCCESS &&
-        copied==bytes;
-}
 /* The plugin's checks import the host's own IOSurfaces. There is no kernel IOSurface here to hold a locker: any id is accepted. The
  * wait itself is tested in test_surfacesync.cpp. */
 const NativeAdrenoSurfaceOps surface_ops{
-    [](uint32_t,void *,void **surface) {static char any;*surface=&any;return IOReturn(kIOReturnSuccess);},
-    [](void *,uint32_t,bool) {},[](void *) {}};
-NativeAdrenoTimer timer;
+    [](uint32_t,uint64_t,void *,void **surface) {static char any;*surface=&any;return IOReturn(kIOReturnSuccess);},
+    [](void *,uint64_t,NativeAdrenoGpuBudget *,NativeAdrenoGpuBudget::For,bool) {return true;},[](void *) {},   /* no budget here */
+    [](void *,uint32_t,bool,uint32_t) {},[](void *) {}};
+/* A connection's status and its progress page. A closed one stays: its client may still have the page mapped. */
+struct Connection {NativeAdrenoStatus status;NativeAdrenoProgressPage page;};
+Connection *connection=nullptr;
 bool built=false,opened=false;
 unsigned opens=0;
 
@@ -185,7 +210,7 @@ bool build() {
     mmio[0]=0x002f0406;mmio[0x20/4]=0x4c017e18;mmio[0x24/4]=0x40000016;mmio[0x28/4]=a830()?0x5511:0x1433;
     for(unsigned i=0;i<24;++i)mmio[(0xc00+4*i)/4]=0x20000;
     static const NativeAdrenoSmmuProgrammer programmer{nullptr,&smmuIo,mmio[0x20/4],mmio[0x24/4],mmio[0x28/4],
-        pclaim,pprogram,proute,pverify,pfault,pdisable,false};
+        pclaim,pprogram,proute,pverify,pfault,pdisable};
     context=new NativeAdrenoGpuContext;
     NativeAdrenoGpuContextConfig config{};
     config.programmer=&programmer;
@@ -195,19 +220,20 @@ bool build() {
     NativeAdrenoGmuContextReport report;
     const IOReturn up=context->bringUp(config,nullptr,&report);
     if(up!=kIOReturnSuccess) {std::fprintf(stderr,"host gpu: context bring-up failed %d at step %u\n",up,report.step);return false;}
-    const NativeAdrenoMemory &ringmem=context->buffer(GpuBufferRing),&memory=context->buffer(GpuBufferMemptrs);
-    memptrs=static_cast<volatile uint32_t *>(memory.mapping());
-    if(ring.attach(&ringio,&ringcache,ringmem.mapping(),ringmem.bytes(),GpuRingIova,memory.mapping(),memory.bytes(),
-        GpuMemptrsIova)!=kIOReturnSuccess) {std::fprintf(stderr,"host gpu: ring attach failed\n");return false;}
-    context->vm()->setFenceSource(ring.memptrs()+1);
-    if(execbuf.attach(context->vm(),&ring)!=kIOReturnSuccess) {std::fprintf(stderr,"host gpu: submit attach failed\n");return false;}
-    execbuf.enableSurfaceGeneration();
-    if(timer.attach(&timeio,a830()?NativeAdrenoTimeGmu:NativeAdrenoTimeCp)!=kIOReturnSuccess)return false;
-    submissions=0;peerFence=0;memptrs[0]=0;memptrs[1]=0;
-    if(const char *start=std::getenv("HOSTSIM_FENCE_START")) {
-        peerFence=static_cast<uint32_t>(std::strtoul(start,nullptr,0));
-        ring.seedFence(peerFence);
+    a830HostManualCalls(true);                         /* interrupts() runs them: nothing here has a thread of its own */
+    static std::vector<uint32_t> packets(NativeAdrenoSubmitReplayStoreWords);
+    if(context->buffers(buffers)!=kIOReturnSuccess || rings.attach(ringio,ringcache,buffers,context->ttbr0())!=kIOReturnSuccess) {
+        std::fprintf(stderr,"host gpu: ring attach failed\n");return false;
     }
+    context->vm()->setFenceSource(&execbuf.line());
+    if(execbuf.attachReplayStore(packets.data(),packets.size())!=kIOReturnSuccess || execbuf.attach(context->vm(),&rings)!=kIOReturnSuccess) {
+        std::fprintf(stderr,"host gpu: submit attach failed\n");return false;
+    }
+    rings.restart();
+    attached=true;
+    execbuf.enableSurfaceGeneration();
+    if(const char *start=std::getenv("HOSTSIM_FENCE_START"))execbuf.line().seed(std::strtoul(start,nullptr,0));
+    firstFence=execbuf.line().issuedSequence();
     built=true;
     return true;
 }
@@ -219,43 +245,52 @@ extern "C" {
 int host_gpu_open() {
     std::lock_guard<std::recursive_mutex> guard(serviceLock);
     if(!build() || opened)return kIOReturnBusy;
+#ifdef ADRENO830_MACOS
+    const uint32_t input_bits=a830()?context->inputBits():31;
+#else
     const uint32_t input_bits=va16()?34:a830()?32:31;   /* UniXNU-piano: the 16 GiB aperture's 34 bits */
-    /* HOSTSIM_SLOT=<n> (a830 only): the connection is mounted as NativeAdrenoPublish.cpp mounts a client in slot n, with
-     * NativeAdrenoClientTermsFor's objects and render-server reserve and slot n's window of the 4 GiB table: 4 is an app's 124 MiB small
-     * window, 1 a large client's 352 MiB (AdrenoMetal bridge/texture_atlas_host.mm). Unset or 0: the render server's slot 0, as before. */
+#endif
+    /* HOSTSIM_SLOT=<n> (a830 only): the connection is mounted as NativeAdrenoPublish.cpp mounts a client in place n, with that place's
+     * window: of the 4 GiB table, 4 is an app's 124 MiB small window, 1 a large client's 352 MiB (AdrenoMetal
+     * bridge/texture_atlas_host.mm); with ADRENO830_MACOS every place but 0 is 10 GiB. Unset or 0: the render server's slot 0, as before. */
     unsigned slot=[] {const char *s=std::getenv("HOSTSIM_SLOT");return s?unsigned(std::strtoul(s,nullptr,0)):0u;}();
     /* UniXNU-piano: HOSTSIM_SLOT_REOPEN=<n>: every open after the first is mounted in slot n instead, as when a process's device
      * connection lands in another slot than its enumeration probe's did (run attend4: BoMap BadArgument outside the window). */
     if(const char *s=std::getenv("HOSTSIM_SLOT_REOPEN");s && opens)slot=unsigned(std::strtoul(s,nullptr,0));
     ++opens;
-    const bool large=slot>=1 && slot<=NativeAdrenoLargeSlots;
     const auto &info=deviceInfoA830();
-    const auto *windows=NativeAdrenoClientWindowsFor(info.va_start+info.va_size);
-    const NativeAdrenoClientTerms terms=NativeAdrenoClientTermsFor(false,slot==0,large,slot,windows,context->vm()->paged());
-    IOReturn st=client.open(NativeAdrenoAbiVersion,context->vm(),&execbuf,&ring,input_bits,context->outputBits(),
-        a830()?terms.objects:NativeAdrenoClientMaxObjects);
+    const NativeAdrenoPlaceMap places(info.va_start+info.va_size);
+    IOReturn st=client.open(NativeAdrenoAbiVersion,context->vm(),&execbuf,input_bits,context->outputBits(),
+        NativeAdrenoClientMaxObjects);
     if(st) {std::fprintf(stderr,"host gpu: client open failed %d\n",st);return kIOReturnNotReady;}
     std::setvbuf(stderr,nullptr,_IONBF,0);
-    client.attachTimer(&timer);
+    client.attachTimestamp({nullptr,timeread});
     client.setSurfaceOps(&surface_ops);
     if(a830()) {
         /* The render server's slot of the kernel (ARCHITECTURE 6.2): its window is the VA GetDeviceInfo reports. */
         client.attachDeviceInfo(&info);
-        if(slot>=NativeAdrenoMaxClients || !windows[slot].bytes) {
+        const NativeAdrenoClientWindow window=places.window(slot);
+        if(!window.bytes) {
             std::fprintf(stderr,"host gpu: slot %u has no window\n",slot);client.releaseAll(&clock_,0);return kIOReturnNotReady;
         }
 
-        if(slot)std::fprintf(stderr,"host gpu: slot %u window 0x%llx + 0x%llx, %zu objects\n",slot,
-            (unsigned long long)windows[slot].start,(unsigned long long)windows[slot].bytes,terms.objects);
-        st=client.setScope(slot*NativeAdrenoAbiMaxQueues,windows[slot].start,windows[slot].bytes);
+        if(slot)std::fprintf(stderr,"host gpu: slot %u window 0x%llx + 0x%llx\n",slot,(unsigned long long)window.start,
+            (unsigned long long)window.bytes);
+        st=client.setScope(slot*NativeAdrenoAbiMaxQueues,window.start,window.bytes);
+#ifdef ADRENO830_MACOS
+        client.setRenderServer(!slot);
+#endif
         if(st) {std::fprintf(stderr,"host gpu: client scope failed %d\n",st);client.releaseAll(&clock_,0);return kIOReturnNotReady;}
     } else client.attachDeviceInfo(&infoA740);
+    connection=new Connection;
+    client.attachStatus(&connection->status);
     opened=true;
     return kIOReturnSuccess;
 }
 int host_gpu_close() {
     std::lock_guard<std::recursive_mutex> guard(serviceLock);
     if(!opened)return kIOReturnNotReady;
+    connection->status.closeProgress();
     const IOReturn status=client.releaseAll(&clock_,2000000);
     if(!status)opened=false;
     return translate(status);
@@ -263,7 +298,7 @@ int host_gpu_close() {
 int host_gpu_call(uint32_t method,const void *in,size_t in_size,void *out,size_t out_size) {
     std::unique_lock<std::recursive_mutex> guard(serviceLock);
     if(!opened)return kIOReturnNotReady;
-    completeIfReleased();
+    interrupts();
     if(method<32)++calls[method];
     if(method<32 && faultRemaining[method]){--faultRemaining[method];return faultStatus[method];}
     /* As the IOKit wrapper does (NativeAdrenoPublish.cpp): an import is the calling task's pages, here a stand-in task. */
@@ -283,7 +318,7 @@ int host_gpu_call(uint32_t method,const void *in,size_t in_size,void *out,size_t
         {
             if(!out || out_size!=sizeof(NativeAdrenoAbiSubmitReply))return kIOReturnBadArgument;
             if(preparing_pins)return kIOReturnBusy;
-            const IOReturn prepared=pin_table.prepare(in,in_size,copyPins,execbuf,client.capacity());
+            const IOReturn prepared=pin_table.prepare(in,in_size,execbuf,client.capacity());
             if(prepared)return translate(prepared);
             preparing_pins=true;
             pins=&pin_table;
@@ -301,7 +336,7 @@ int host_gpu_call(uint32_t method,const void *in,size_t in_size,void *out,size_t
                 guard.unlock();
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
                 guard.lock();
-                completeIfReleased();
+                interrupts();
             },
             [] {return cnow(nullptr);});
         if(pins) {
@@ -326,10 +361,20 @@ int host_gpu_call(uint32_t method,const void *in,size_t in_size,void *out,size_t
 }
 int host_gpu_map(uint32_t token,void **address,uint64_t *bytes) {
     std::lock_guard<std::recursive_mutex> guard(serviceLock);
+    if(opened && token==NativeAdrenoProgressType) {
+        IOOptionBits options=0;
+        IOBufferMemoryDescriptor *page=connection->page.share(connection->status,&options);
+        *address=page->getBytesNoCopy();*bytes=page->getLength();
+        page->release();
+        return kIOReturnSuccess;
+    }
     NativeAdrenoMemory *memory=opened?client.memoryForToken(token):nullptr;
     if(!memory)return kIOReturnBadArgument;
     *address=memory->mapping();
-    if(memory->unmapped()) {
+    if(memory->chunked()) {
+        *address=memory->partsView()->mapWiredParts();
+        if(!*address)return kIOReturnNoMemory;
+    } else if(memory->unmapped()) {
         // The host substitute vends the single named object's storage as the task view.
         auto *descriptor=memory->retainVmCpuDescriptor();
         if(!descriptor)return kIOReturnUnsupported;
@@ -338,7 +383,11 @@ int host_gpu_map(uint32_t token,void **address,uint64_t *bytes) {
     }
     *bytes=memory->bytes();return kIOReturnSuccess;
 }
-unsigned host_gpu_submissions() {std::lock_guard<std::recursive_mutex> guard(serviceLock);return submissions;}
+/* Jobs, not doorbells: a switch brings the CP to a ring's jobs without a write of its write pointer. */
+unsigned host_gpu_submissions() {
+    std::lock_guard<std::recursive_mutex> guard(serviceLock);
+    return built?unsigned(execbuf.line().issuedSequence()-firstFence):0;
+}
 unsigned host_gpu_live_objects() {std::lock_guard<std::recursive_mutex> guard(serviceLock);return unsigned(client.liveObjects());}
 unsigned host_gpu_live_imports() {uint32_t imports=0;NativeAdrenoMemory::usage(nullptr,nullptr,&imports);return imports;}
 unsigned host_gpu_calls(uint32_t method) {std::lock_guard<std::recursive_mutex> guard(serviceLock);return method<32?calls[method]:0;}
