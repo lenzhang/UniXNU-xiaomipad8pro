@@ -106,26 +106,6 @@ inline const char *linkErrorName(int error)
   }
 }
 
-struct WakeScanTarget {
-  uint32_t freq = 0;
-  uint8_t bssid[6] = {}, ssid[kSsidMax] = {}, ssidLength = 0;
-
-  uint32_t permittedChannel(const WmiScanRequest &request) const {
-    for (uint32_t i = 0; freq && i < request.channelCount; ++i)
-      if (request.channels[i] == freq) return freq;
-    return 0;
-  }
-
-  bool matches(const ScanEntry &entry) const {
-    if (entry.freq != freq || entry.heardFreq != freq || entry.hidden || entry.ssidLength != ssidLength) return false;
-    for (unsigned i = 0; i < sizeof bssid; ++i)
-      if (entry.bssid[i] != bssid[i]) return false;
-    for (unsigned i = 0; i < ssidLength; ++i)
-      if (entry.ssidRaw[i] != ssid[i]) return false;
-    return true;
-  }
-};
-
 struct LinkOptions {
   uint32_t timeoutMs = kWmiTimeoutMs;
   uint32_t scanWaitMs = kScanWaitMsDefault;
@@ -152,7 +132,6 @@ struct LinkOptions {
   // A restart's fast join (level 8, piano-wifi-fastrestart): with the hand-off, no scan at all. The virtual device, the data
   // interface's version and the receive rings are as with the scans; level 7 then joins the network it joined last.
   bool noScan = false;
-  WakeScanTarget wakeScan;
   uint64_t (*scanTimeNs)() = nullptr;
   // The station's own address when the join profile names one (set before the virtual device is created): it wins over every
   // other source, and en1 takes the same.
@@ -236,7 +215,6 @@ struct Link {
   uint64_t deadline = 0, settle = 0, extSettle = 0, began = 0;
   bool ext2Seen = false;          // the second extended capability event: the last the firmware sends before it waits
   bool scanStarted = false, scanCompleted = false, scanTimedOut = false, stopped = false, deleted = false;
-  bool wakeTargetSeen = false;
   uint32_t scanReason = 0, scanChannels = 0, scanEventsSeen = 0;
   // the radio's set-up (P22, §10.27)
   RegDomain reg;
@@ -279,10 +257,6 @@ struct Link {
 
 namespace linkdetail {
 
-constexpr uint32_t kWakeScanId = kWmiScanId + 3;
-constexpr uint32_t kWakeScanWaitMs = 1500;
-
-inline uint32_t fullScanId(const Link &link) { return kWmiScanId + 2 * link.round; }
 
 // The chain mask the resource configuration and a virtual device take, out of the chain count the firmware reported: a count
 // that is not between one and eight is not believed (it would shift a word off its end), and the chip's two chains are what
@@ -580,20 +554,11 @@ inline bool sendPending(Link &link, uint64_t nowMs)
       afterScan(link, nowMs);
       return false;
     }
-    const uint32_t channel = link.options.wakeScan.permittedChannel(request);
-    if (link.options.wakeScan.freq)
-      link.request.scanId = channel ? kWakeScanId : fullScanId(link);
     rc = send(link, uint8_t(link.endpoint), [&](uint8_t *at, uint32_t capacity) {
       WmiWriter w;
-      return wmiBuildStartScan(w, at, capacity, request, channel);
+      return wmiBuildStartScan(w, at, capacity, request);
     });
-    if (rc == 1) {
-      enter(link, kLinkScanning, nowMs);
-      if (channel) {
-        if (link.deadline > nowMs + kWakeScanWaitMs) link.deadline = nowMs + kWakeScanWaitMs;
-        if (link.note) link.note(link.noteCtx, link.step, "wifi-sleep-scans: scanning the last associated channel");
-      }
-    }
+    if (rc == 1) enter(link, kLinkScanning, nowMs);
     break;
   }
   case kLinkSendStopScan:
@@ -746,18 +711,6 @@ inline void startRound2(Link &link, uint64_t nowMs)
   link.scanReason = 0;
   enter(link, kLinkScanStart, nowMs);
   link.pending = kLinkSendScan;
-}
-
-inline void wakeScanFallback(Link &link, uint64_t nowMs)
-{
-  // The targeted request has ended. Give the full scan a different ID so a late event cannot finish it.
-  link.options.wakeScan.freq = 0;
-  link.request.scanId = fullScanId(link);
-  link.scanStarted = link.scanCompleted = false;
-  link.scanReason = 0;
-  enter(link, kLinkScanStart, nowMs);
-  link.pending = kLinkSendScan;
-  if (link.note) link.note(link.noteCtx, link.step, "wifi-sleep-scans: target unavailable, scanning the full channel plan");
 }
 
 inline void onControl(Link &link, const HtcRx &rx, uint64_t nowMs)
@@ -1004,15 +957,6 @@ inline void onEvent(Link &link, const uint8_t *message, uint32_t length, uint64_
     ++link.scanEventsSeen;
     if (ev.type & kWmiScanEvStarted) link.scanStarted = true;
     if (ev.type & (kWmiScanEvForeignChannel | kWmiScanEvBssChannel)) ++link.scanChannels;
-    if (ev.scanId == kWakeScanId && link.step != kLinkScanning && link.step != kLinkTeardown) return;
-    if (ev.scanId == kWakeScanId && link.step == kLinkScanning &&
-        (ev.type & (kWmiScanEvCompleted | kWmiScanEvDequeued | kWmiScanEvStartFailed))) {
-      if (!wmiScanCompleted(ev) || !link.wakeTargetSeen) {
-        wakeScanFallback(link, nowMs);
-        return;
-      }
-      if (link.note) link.note(link.noteCtx, link.step, "wifi-sleep-scans: target heard in a completed wake scan");
-    }
     if (ev.type & kWmiScanEvStartFailed) {
       link.scanReason = ev.reason;
       fail(link, kLinkErrScan);
@@ -1083,10 +1027,7 @@ inline void onEvent(Link &link, const uint8_t *message, uint32_t length, uint64_
       return;
     }
     ++link.mgmtFrames;
-    const ScanEntry *entry = scanAdd(link.scan, rx, link.options.scanTimeNs ? link.options.scanTimeNs() : 0);
-    if (link.request.scanId == kWakeScanId && link.step == kLinkScanning && link.scanStarted && entry &&
-        link.options.wakeScan.matches(*entry))
-      link.wakeTargetSeen = true;
+    scanAdd(link.scan, rx, link.options.scanTimeNs ? link.options.scanTimeNs() : 0);
     return;
   }
   case kWmiEvtServiceReadyExt:
@@ -1357,8 +1298,7 @@ inline int linkRun(Link &link, uint64_t nowMs)
   // there instead, so that a firmware death after the virtual device cannot be blamed on the scan.
   if (link.step == kLinkVdev && link.pending == kLinkSendNothing && link.settle && nowMs >= link.settle) {
     link.settle = 0;
-    if (link.options.handOff && (link.options.noScan || (link.options.wakeScan.permittedChannel(link.request) &&
-        (link.options.pre & kPreRxRings) && link.options.htt && link.httEndpoint > 0))) {
+    if (link.options.handOff && link.options.noScan) {
       // no first round: the data interface's version and the rings (as after it), or the hand-off at once
       if ((link.options.pre & kPreRxRings) && link.options.htt && link.httEndpoint > 0) {
         enter(link, kLinkHttVersion, nowMs);

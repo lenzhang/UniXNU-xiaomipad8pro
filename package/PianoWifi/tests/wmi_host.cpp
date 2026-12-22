@@ -218,8 +218,6 @@ struct Firmware {
   uint8_t httEndpoint = 1;
   bool httConnectSeen = false, httVersionSeen = false, rxNeedsRings = true, answerStats = true, answerHtt = true;
   uint32_t scanIdSeen = kWmiScanId, scansSeen = 0;
-  uint32_t wakeScansSeen = 0;
-  bool refuseWakeScan = false;
   uint32_t httOption = 0, statsRequests = 0, framesDelivered = 0, framesDropped = 0, statusTaken = 0, chanInfoSent = 0;
   struct Ring {
     bool seen = false;
@@ -558,11 +556,6 @@ struct Firmware {
 
   void runScan()
   {
-    const bool targeted = scanIdSeen == linkdetail::kWakeScanId;
-    if (targeted && refuseWakeScan) {
-      sendScanEvent(kWmiScanEvStartFailed, kWmiScanReasonCancelled, 0);
-      return;
-    }
     if (answerScanStarted) sendScanEvent(kWmiScanEvStarted, 0, 2412);
     for (uint32_t freq : channelList) {
       sendChanInfo(freq, false);
@@ -574,12 +567,10 @@ struct Firmware {
       const uint8_t one[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
       const uint8_t two[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x66};
       const uint8_t three[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x77};
-      if (!targeted || channelList[0] == 2437) {
-        sendBeacon("piano-test", one, 2437, -42, 6, false, shortBeacon);
-        sendBeacon("piano-test", one, 2437, -30, 6, false, shortBeacon);   // the same network, a stronger signal
-      }
-      if (!targeted || channelList[0] == 5180) sendBeacon(nullptr, two, 5180, -70, 36, false);
-      if (!targeted || channelList[0] == 2462) sendBeacon("piano-probe", three, 2462, -55, 11, true);
+      sendBeacon("piano-test", one, 2437, -42, 6, false, shortBeacon);
+      sendBeacon("piano-test", one, 2437, -30, 6, false, shortBeacon);   // the same network, a stronger signal
+      sendBeacon(nullptr, two, 5180, -70, 36, false);
+      sendBeacon("piano-probe", three, 2462, -55, 11, true);
       if (manyNetworks)
         for (unsigned i = 0; i < kScanEntriesMax + 4; ++i) {
           const uint8_t other[6] = {0x02, 0x11, 0x22, 0x33, 0x55, uint8_t(i)};
@@ -755,14 +746,11 @@ struct Firmware {
       if (!cmd) return;
       scanIdSeen = wmiGet(cmd, 0);
       ++scansSeen;
-      const bool targeted = scanIdSeen == linkdetail::kWakeScanId;
-      if (targeted) ++wakeScansSeen;
-      CHECK(targeted || scanIdSeen == kWmiScanId || scanIdSeen == kWmiScanId + 2);
+      CHECK(scanIdSeen == kWmiScanId || scanIdSeen == kWmiScanId + 2);
       CHECK(wmiGet(cmd, 1) == kWmiScanRequestorId);
       CHECK(wmiGet(cmd, 2) == 0);
       CHECK(wmiGet(cmd, 5) == kWmiScanDwellActiveMs && wmiGet(cmd, 6) == kWmiScanDwellPassiveMs);
-      CHECK(wmiGet(cmd, 12) == (targeted ? 1000u : kWmiScanMaxTimeMs));
-      if (targeted) CHECK(wmiGet(cmd, 16) == 1 && wmiGet(cmd, 14) & kWmiScanFlagPassive);
+      CHECK(wmiGet(cmd, 12) == kWmiScanMaxTimeMs);
       CHECK(wmiGet(cmd, 3) == kWmiScanPriorityZero);
       CHECK(wmiGet(cmd, 35) == kWmiScanDwellActive2GhzMs && wmiGet(cmd, 36) == kWmiScanDwell6GhzMs);
       CHECK(wmiGet(cmd, 37) == kWmiScanDwell6GhzMs);
@@ -2492,37 +2480,8 @@ static void testHeNestedCapsAndResend()
   }
 }
 
-static void testWakeScan()
+static void testScanAging()
 {
-  for (unsigned scenario = 0; scenario < 5; ++scenario) {
-    Host h;
-    CHECK(h.start());
-    LinkOptions options;
-    options.handOff = true;
-    options.scanTimeNs = []() -> uint64_t { return 42; };
-    options.wakeScan.freq = scenario == 3 ? 5500 : 2437;
-    const uint8_t ap[] = {0x02, 0x11, 0x22, 0x33, 0x44, uint8_t(scenario == 1 ? 0xff : 0x55)};
-    std::memcpy(options.wakeScan.bssid, ap, sizeof ap);
-    const char name[] = "piano-test";
-    options.wakeScan.ssidLength = sizeof name - 1;
-    std::memcpy(options.wakeScan.ssid, name, sizeof name - 1);
-    h.firmware.refuseWakeScan = scenario == 2;
-    h.firmware.answerScanCompleted = scenario != 4;
-    h.begin(options);
-    h.firmware.sendReady();
-    CHECK(h.run(1200) == (scenario == 4 ? kLinkDone : kLinkHandOff));
-    CHECK(h.firmware.wakeScansSeen == (scenario == 3 ? 0u : 1u));
-    CHECK(h.firmware.scansSeen == ((scenario == 0 || scenario == 4) ? 1u : 2u));
-    if (scenario == 0) {
-      CHECK(h.firmware.channelList == std::vector<uint32_t>{2437});
-      CHECK(h.link.request.channelCount > 1 && h.link.scan.count == 1 && h.link.scan.entries[0].heardNs == 42);
-    } else if (scenario == 4) {
-      CHECK(h.link.scanTimedOut && h.firmware.stopSeen);
-    } else {
-      CHECK(h.firmware.channelList.size() == h.link.request.channelCount && h.link.request.channelCount > 1);
-    }
-  }
-
   ScanList list;
   list.count = 3;
   list.entries[0].heardNs = 1;
@@ -2661,7 +2620,7 @@ int main()
   testExpire();
   testOffice();
   testHeNestedCapsAndResend();
-  testWakeScan();
+  testScanAging();
   testAwdlWmiPrimitives();
   std::printf(failures ? "wmi_host: %d check(s) failed\n" : "wmi_host: all passed\n", failures);
   return failures ? 1 : 0;

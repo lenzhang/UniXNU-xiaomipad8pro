@@ -590,6 +590,12 @@ inline void dpTxSetupPeer(Dp &dp, const ChipIo &io, uint32_t vdevId, uint32_t pd
 
 inline void dpTxStop(Dp &dp) { dp.txReady = false; }
 
+inline bool dpTxIdle(const Dp &dp)
+{
+  return !dp.txUnpublished && (!dp.programmed || dp.txFreeCount == kDpTxBuffers);
+}
+
+
 // The receive DMA's ring selection for radio buffer ring `radio` (0, 1): what this chip's host sends for each of them — data
 // frames (unicast, multicast, null data) and BARs to the host, the descriptor's TLVs (MPDU start, MSDU end, the packet) at the
 // offsets QCC2072's descriptor has them. Returns its length.

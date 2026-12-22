@@ -374,7 +374,7 @@ __attribute__((noinline)) void awdlEnd()
   awdlControl([](AwdlControl &c) { c.setTxLive(false); return 0; });
   auto &a = gAwdlPass->engine;
   const uint64_t deadline = nowMs() + 45;
-  while (!gChipDead && gLink.ce) {
+  while (!gChipDead && !gWowResetRequired && gLink.ce) {
     a.shutdown(nowMs());
     if (a.quiet() && !a.deleting) break;
     if (nowMs() >= deadline && a.quiet()) break;

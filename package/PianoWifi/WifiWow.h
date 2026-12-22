@@ -93,4 +93,38 @@ struct WowReply {
   uint32_t reason = kWowWakeUnspecified;
 };
 
+enum class WowStep : uint32_t {
+  Admission, NoDatapath, NoService, Stopped, FirmwareRefused, MhiReady, Scan, Drain, Arm, SuspendAck, InterruptMask, M3, DdrDrop,
+  DdrRestore, M0, InterruptRestore, HostWake, Cleanup, Validate, AccessPoint, Keys, SleepDeadline, Count
+};
+
+inline const char *wowStepName(WowStep step)
+{
+  constexpr const char *names[] = {
+      "station-unavailable", "no-datapath", "no-wow-service", "stop-requested", "firmware-refused", "mhi-ready", "scan-stop", "dma-drain", "arm-wake",
+      "htc-suspend", "interrupt-mask", "mhi-m3", "ddr-drop", "ddr-restore", "mhi-m0",
+      "interrupt-restore", "wmi-host-wake", "wake-cleanup", "link-validation", "ap-lost",
+      "key-exchange", "sleep-deadline"};
+  static_assert(sizeof names / sizeof names[0] == uint32_t(WowStep::Count));
+  return step == WowStep::Count ? "retained" : names[uint32_t(step)];
+}
+
+constexpr WowStep kWowSuspendSteps[] = {
+    WowStep::MhiReady, WowStep::Scan, WowStep::Drain, WowStep::Arm, WowStep::SuspendAck,
+    WowStep::InterruptMask, WowStep::M3, WowStep::DdrDrop};
+constexpr WowStep kWowResumeSteps[] = {
+    WowStep::DdrRestore, WowStep::M0, WowStep::InterruptRestore, WowStep::HostWake, WowStep::Cleanup, WowStep::Validate};
+
+// Each stage supplies a deadline and reports any more specific failure. The
+// first failing stage owns the result and recovery never runs later stages.
+template <unsigned N, class Run>
+inline WowStep wowRun(const WowStep (&steps)[N], Run run)
+{
+  for (const auto step : steps) {
+    const auto failure = run(step);
+    if (failure != WowStep::Count) return failure;
+  }
+  return WowStep::Count;
+}
+
 }  // namespace pianowifi

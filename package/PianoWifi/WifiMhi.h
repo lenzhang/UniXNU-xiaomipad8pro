@@ -626,4 +626,16 @@ inline MhiHealth mhiHealth(const MhiIo &io, uint32_t bhiOff)
   return h;
 }
 
+// On an already configured MHI device, only request a PM transition while
+// its previous state and control register still report a live controller.
+inline bool mhiPowerTransition(const MhiIo &io, uint32_t bhiOff, uint32_t from, uint32_t to, bool acceptM1 = false)
+{
+  const auto h = mhiHealth(io, bhiOff);
+  if (h.gone || h.dead() || (h.state != from && !(acceptM1 && h.state == kStateM1))) return false;
+  const uint32_t ctrl = io.read(io.ctx, kMhiCtrl);
+  if (ctrl == UINT32_MAX || (ctrl & kMhiCtrlReset)) return false;
+  io.write(io.ctx, kMhiCtrl, (ctrl & ~(0xffu << kMhiStateShift)) | to << kMhiStateShift);
+  return true;
+}
+
 }  // namespace pianowifi
