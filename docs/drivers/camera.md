@@ -183,8 +183,8 @@ The host-tested live path requires a translating buffer-plus-guard aperture, dra
 and immediately disables the write master when it detects guard damage or a translation fault. It retains unsafe DMA,
 tables and clocks and refuses further hardware starts. With `piano-camera-live-diagnostics=1`, the first front request
 captures 30 private frames and must return its DMA lease cleanly before the same request starts sending frames to the app.
-The context bank must read back in terminate mode with fault reporting. The worker polls context faults, including during
-stop, and logs write-master and RDI0 registers for the first 20 completions of each stream. Tablet measurements are pending.
+The context bank must read back in terminate mode with fault reporting. The driver reads the context's fault word once per
+frame, at a stall and during stop, and logs write-master and RDI0 registers for the first 20 completions of each stream. Tablet measurements are pending.
 
 Earlier on 2026-11-18: the B-TC CoreMediaIO extension, Camera consent and AVFoundation discovery passed on 27.3; its pattern stream delivered
 31 valid moving frames. After correcting the CPU ring's alignment, `cmio-real-avf4` reached both chip IDs and the hardware worker's
@@ -383,10 +383,10 @@ its own (TITAN_TOP only) and fewer clocks than a full TFE (whose RDI0 is write m
 | 307 | the frame buffer: one physically contiguous range, 2 MiB aligned, below 1 TiB (the write master's reach), of the mode's 16-byte-aligned stride × height plus a guard of at least 256 KiB, rounded to 2 MiB (16 MiB for the rear's 4080×3072, 8 MiB for the front's 3264×1836); the frame zeroed, the guard filled with 0xa5 (a canary), cleaned to the PoC; for the window: its two table pages built and checked by a software walk (first, last, one past), cleaned, the bank programmed whole before the one store that points the stream at it |
 | 308 | CSID-lite0 reset: TOP mask/clear RST_DONE + BUF_DONE, BUF_DONE mask/clear RDI0, IRQ_CMD, RST_CFG 0x11, RST_CMD 0x5 [RST_DONE within 500 ms] |
 | 309 | TFE-lite0's bus: CGC override 0x7ffffff, test bus off; write master 0: FRAME_INCR stride × height >> 8, IMAGE_CFG_0/2 0xffff, packer 0, IRQ subsample 0/1, MMU prefetch 1/0xffffffff, CFG = enable + frame mode, IMAGE_ADDR = the bus address >> 8 (Linux's order: the VFE before the CSID) |
-| 310 | CSID-lite0: RX_CFG0 = 3 \| 0x3210 << 4 \| (PHY + 1) << 20 (0x00232103 rear, 0x00532103 front), RX_CFG1 = ECC correction; RDI0 CFG0 = RAW10 (0x2b), payload only (0xf), VC 0, timestamps, then enable; CFG1 = MIPI packing; RX interrupt mask all, RDI0 mask SOF/EOF/RUP_DONE/errors (polled: no interrupt is attached); the register updates as the driver's loop (AUP, RUP, twice: the address latched); RDI0 start |
+| 310 | CSID-lite0: RX_CFG0 = 3 \| 0x3210 << 4 \| (PHY + 1) << 20 (0x00232103 rear, 0x00532103 front), RX_CFG1 = ECC correction; RDI0 CFG0 = RAW10 (0x2b), payload only (0xf), VC 0, timestamps, then enable; CFG1 = MIPI packing; RX interrupt mask 0 (its status is only read), RDI0 mask SOF/EOF/RUP_DONE/errors; the line itself is raised by reset and buffer done ("The frame interrupt", §4.3.2); the register updates as the driver's loop (AUP, RUP, twice: the address latched); RDI0 start |
 | 311 | the CSIPHY: reset (CTRL0 = 1, 8 ms, 0), version (CTRL6 = SHOW_REV_ID, STATUS12..15), CTRL5 = 0xd5 (clock + data lanes 0-3), CTRL6 = 1, CTRL7 = 2, CTRL0 = 0; the 103-entry lane table from `data/camera/csiphy-v2.4.tbl` (87 written, five with 209 µs after them, the five settle entries take **29** = (85 ns + 6 × UI/2) / 2.5 ns − 6 for both sensors' link rates at a 400 MHz timer; the 16 skew-calibration entries not written, as the driver); CTRL11..21 = 0 (interrupts masked) |
 | 312 | the sensor: its `start`, `init` and mode tables (rear `4080x3072`: 315 writes over CCI0, the CCI's own register stores counted, not logged; front `3264x1836`: 866 over the software I2C), the rear's controls (orientation 0 (native), exposure 0x0202 = the mode's 3840 lines, analogue gain 0x0204 = `piano-camera-gain` (64: 2×), frame length 0x0340 = 4288, test pattern 0x0600 = 2 colour bars unless `piano-camera-pattern=0`), then `on` (stream on, last) |
-| 320 | before the stream-on table: CSID-lite0's four status words read, logged (`stream: before stream-on: ...`) and cleared; then the stream: TOP/BUF_DONE/RX/RDI0 status polled every 100 µs (each cleared when seen), SOF/EOF/RUP_DONE/error bits counted; a BUF_DONE less than 1 ms after stream-on or after the previous frame is **stale** (counted apart, not a frame: a sensor frame takes 33 ms); per frame the times of its SOF, EOF and BUF_DONE and the RDI0/RX words since the frame before; the first CSI2 RX word and the first RDI0 error bits with their times; each frame re-arms the write master with the same buffer (IMAGE_ADDR, AUP); `piano-camera-frames` (2) frames [the first within 1 s, each next within 200 ms, all within `piano-camera-timeout-ms` (3000)]; the CSIPHY's status words 0-10 at the first frame and at the end |
+| 320 | before the stream-on table: CSID-lite0's four status words read and logged (`stream: before stream-on: ...`); then the stream: the CSID's interrupt reads and clears TOP/BUF_DONE/RDI0 and the frame work loop takes the events (§4.3.2), SOF/EOF/RUP_DONE/error bits counted; a BUF_DONE less than 1 ms after stream-on or after the previous frame is **stale** (counted apart, not a frame: a sensor frame takes 33 ms); per frame the times of its SOF, EOF and BUF_DONE and the RDI0/RX words since the frame before; the first CSI2 RX word and the first RDI0 error bits with their times; each frame re-arms the write master with the same buffer (IMAGE_ADDR, AUP); `piano-camera-frames` (2) frames [the first within 1 s, each next within 200 ms, all within `piano-camera-timeout-ms` (3000)]; the CSIPHY's status words 0-10 at the first frame and at the end |
 | 330 | stop write master 0 and confirm readback, stop RDI0, send the sensor's `off` table, disable and reset the PHY, count late BUF_DONEs, then reset and acknowledge CSID-lite0 |
 | 331 | the statistics (the buffer invalidated from the caches first): per Bayer position (row/column parity) min/mean/max and an 8-bin histogram (128 a bin), the eight vertical bands' means per position (the colour bars' step pattern), the written extent and the stride it implies (packed 5100 bytes or padded 5104 for the rear: the open question 7, settled by the first frame), the guard (intact, or the first changed byte), the first 32 bytes, rows 0-3 and the last (each: how many of its bytes are not the fill, its first 16); then the window's bank FSR/FAR and **the whole report, before the power-down** (`level 3 (before the power-down): ...`) |
 | 340 | down, nothing touched after its clock, power or vote is gone: **the SMMU window first**, while MM1, GCC's HF AXI and the CAMNOC branches still run (its TLB invalidate and sync reach the camera's TBU, *inferred*): the stream made to fault, the group's SMR as found, its S2CR as found only when a configuration of this SMMU (else left at fault), the bank's SCTLR (translation off), our faults cleared, its other words as found, CBAR/CBA2R as found only when a context type this SMMU implements (else our stage-1 words stay), TLBIALLNSNH and the sync; then the branches (reverse), the sources back to what they were (before PLL0 stops), PLL0 (OUTCTRL off, outputs off, standby; its configuration stays, as Linux's probe leaves it), GCC's HF AXI, MM1; level 2's power-down (sensor, bus, TITAN_TOP collapsed: the CSID/TFE/CSIPHY registers with it, MCLK, rails, pins, GCC, CAMCC's domains last); the buffer freed only when the write master read back stopped and its IFE-lite clock stopped and the window is released (else kept and said so) |
@@ -458,8 +458,7 @@ fault in the SMMU and are logged from the bank's FSR/FAR. A guard change or a tr
 Capture requires a bounded translation because frame mode writes the bytes it receives from the sensor.
 
 **Not done here, on purpose:** MM0, SH0/MC0/ACV (DDR) and CN0 are not voted (the display's MM0 from the boot and PianoA830's DDR at
-its host level hold them above a bounded RAW stream's 470 MB/s; Linux's hf_mnoc vote is 472/926 MB/s), the CSID's IRQ line is not
-attached (polled), the front has no test pattern (its driver's 0x4308 is unverified), no exposure control for the front (its
+its host level hold them above a bounded RAW stream's 470 MB/s; Linux's hf_mnoc vote is 472/926 MB/s), the front has no test pattern (its driver's 0x4308 is unverified), no exposure control for the front (its
 tables' defaults), the frame is analysed in the kernel and not exported (L4's user client carries frames). `piano-camera-stop=3xx`
 stops after any step with the full power-down.
 
@@ -478,6 +477,39 @@ failed transaction leaves the words as they were. With one client the commands a
 against PianoVideo's previous rules over every sequence of up to six operations). PianoA830 votes CX, MX, DDR and CN0 itself, none
 of these three, and only defines the words. Host tests: `package/include/tests/mm_votes_host.cpp` (one and two clients, floors,
 failures, the lock bound, a lost lock, two threads, the cmd-db reader) and PianoVideo's `testSharedVotes`.
+
+##### 4.3.2 The frame interrupt (`CameraIrq.h`; built and host-tested 2026-12-22, **not yet run on the tablet**)
+
+Both paths complete their frames from the CSID's interrupt. Nothing polls the CSID any more; the loop that read its status every
+100 µs (`IODelay`, one CPU core for as long as a camera ran) is gone.
+
+| CSID | Path | SPI / INTID | Raises the line |
+|---|---|---|---|
+| `csid0` `ad27000` | rear, pixel path (IPP) | 601 / 633 | TOP: reset done (0), buffer done (3), IPP (8) |
+| `csid1` `ad2a000` | front, pixel path (IPP) | 603 / 635 | the same |
+| `csid_lite0` `ad6d000` | RAW10 (RDI0), either sensor | 605 / 637 | TOP: reset done (0), buffer done (13) |
+
+All are rising edges (`sm8750.dtsi`; the same words in our boot device tree). The TFEs' own lines are not used: in Linux their
+handler does nothing on this chip.
+
+- **Primary handler** (`CsidIrq::handle`), in the order of Linux's `csid_isr`: TOP status read and written to its clear register,
+  the same for BUF_DONE, the same for the path, then `IRQ_CMD` = 1, which applies the clears. It stamps the time, queues the event
+  and wakes the work loop at a buffer done or a reset done. A start of frame is queued without a wake-up.
+- **Frame work loop** (thread `piano-camera-irq`, `Stream::onLoop`): arms the next buffer first, then checks the DMA guard and the
+  SMMU fault word once, then publishes. The `piano-camera` thread sets the stream up, hands it over, sleeps, and takes it back when
+  it ends or stalls. Only one of the two owns the stream at a time.
+- **Frame numbers follow the clock.** A start of frame that was lost, or a restart, shows to the client as missing frames.
+- **Errors.** A frame whose IPP status had one of the fatal bits (0x241c6001) is not delivered and its buffer is used again, as
+  Linux returns it with an error. The other error bits, and all of the lite CSID's, are counted only.
+- **Stall detector.** No first frame within 1 s, or no next one within 200 ms: one `stream stall` line with the status words;
+  `irq-lost=1` means that the hardware had finished a frame whose interrupt never came. A live stream is then stopped in the usual
+  order and started again. It fails when no frame ever came, or at the third stall without 30 good frames in between.
+- **Teardown.** The line is masked at the distributor, a handler that is already running is waited for, and only then do the
+  clocks go. A handler that comes later touches no register (counted as `off-clock`).
+
+One line per stream sums it up. In a good run `frame-done` = `frames` + `ae-frames` + `stale` + `late`, and everything from `stalls`
+on is 0: `irq sensor=1 line=csid0 interrupts= frame-done= frames= ae-frames= stale= late= stalls= restarts= lost= error-frames= bad=
+empty= off-clock= dropped=`. The attach line must read back 0xa005 (masked, edge, priority 0xa0).
 
 #### 4.4 L4: the software ISP (designed)
 
@@ -611,7 +643,7 @@ output metering; `CameraStream.h` replays it behind the allowlist, in the refere
 3. the full CSID's reset; the TFE program and the first slot's addresses; the CSID's RX and IPP port (the CFA order of the sensor's
    orientation), one address update, two register updates, IPP start; then the CSIPHY and the sensor as before (the rear with both
    flips for its mount);
-4. per frame: BUF_DONE (CSID buf-done bit 3) → **the next free slot armed at once** (two address words, address update, register
+4. per frame: the CSID's interrupt (§4.3.2) with BUF_DONE (buf-done bit 3) → **the next free slot armed at once** (two address words, address update, register
    update) → the completed slot invalidated, copied into a ring slot and published (`kPianoCameraNV12` in the frame's `bayer`
    field) → every third frame exposure (the RAW path's rule on the linearised luma: sensor exposure and gain, then the TFE's
    digital gain up to 8×) and grey-world white balance (the TFE's red/blue gains), latched by the next register update;
@@ -689,7 +721,7 @@ Boot checks (console, `PianoCamera:` lines of one stream per camera):
 | `checkpoint step=304 … pix gdsc=… pll-mode=… tfe=… bayer=… csid=…` | GDSC bit 31 set, PLL mode bit 31 (lock) and bit 0, the three branch words without bit 31 |
 | `pix: csidN HW_VERSION … tfeN HW_VERSION …` | both non-zero (the first read of these blocks on macOS) |
 | `checkpoint step=308 … pix csid-top=` / `step=309 … wm7=00000001 … wm8=00000001 demux=00000001` / `step=310 … ipp-cfg0=802b2260 ctrl=00000001` | as written |
-| `checkpoint step=320 … event=pix-first-done … after-us=` | within 1 s; `event=pix-timeout` instead is the failure, with the status words seen |
+| `checkpoint step=320 … event=first-done … after-us=` | within 1 s; a `stream stall` line with `frames=0` instead is the failure, with the status words seen |
 | `pix frame … n=1..3 slot=0,1,2 … ymid=… uv0=…` | three different slots; luma bytes not all zero, chroma near 0x80 in a neutral scene |
 | `abi2 first NV12 … 1920x1080 stride=1920 bytes=3110400` | present |
 | `pix 3a … luma=… e=… g=… dgain=… wb-r=… wb-b=…` | luma moving to about 170 of 1023; gains inside 512–4096 |
@@ -766,7 +798,9 @@ stream's clock sources, the CAMSS blocks (reset by TITAN_TOP's collapse), the SM
 that writes the model's frames only when the sensor streams, the PHY's table and settle count are right, CSID-lite0 is configured
 for that PHY and the write master is armed: the colour bars band by band, padded and unpadded lines, a scene, the front, rejection of a
 boot-chain bypass and other incompatible routes, failures at each step, every stop step, overflows into the guard and past the buffer, the allowlist,
-everything as found after each); since c2f/c3: every register access with its block's clock, power domain and votes held (a CAMSS
+everything as found after each); the frame interrupt (`testIrq*`: normal frames, lost interrupts, a dead line, a late work loop, error
+bits and an interrupt during teardown, rear and front on both CSID types; `tests/camera_irq_host.cpp`: the handler alone, with a teardown
+racing it on another thread); since c2f/c3: every register access with its block's clock, power domain and votes held (a CAMSS
 block also needs CAMCC's domains), the tablet's SMMU (IDR0 0x4c017e7f, five groups in use, the free S2CRs at 0x0300006e) aborting
 the stores c3r did and any stage-2 CBAR, TLB maintenance only with the camera NoC voted and clocked, MM1/HF AXI/CAMNOC/TITAN_TOP
 never going while the write master or the window is live, CAMCC's domains never before TITAN_TOP, the teardown's order of events
@@ -884,13 +918,13 @@ PianoCamera: step 307: ...; dma: frame buffer 16777216 bytes at 0x.........; the
 PianoCamera: write 0x15...... = ........ (SMMU: the window)   (the bank, then S2CR, SMR, TLBIALLNSNH, sync)
 PianoCamera: step 308 ... 311; csiphy1: version 40010000; the lane table: 87 entries written (settle 29 for 700000000 Hz), 16 skipped ...
 PianoCamera: step 312: the S5KJN1's tables (start, init, mode 4080x3072), its controls, stream on
-PianoCamera: step 320: the stream: SOF/EOF/BUF_DONE polled, the write master re-armed after each frame
+PianoCamera: step 320: the stream: frames from the CSID's interrupt, the write master re-armed after each frame
 PianoCamera: step 330 ... 331
 PianoCamera: level 3 (before the power-down): rear S5KJN1 4080x3072 RAW10: 2 frame(s) collected
 PianoCamera: route: our translating window (a free group and bank of ours); bus 0x20000000 -> pa 0x........., 16777216 bytes (frame 15679488 = 5104 x 3072 + a guard)
 PianoCamera: versions: csid-lite0 ........ tfe-lite0 ........ csiphy1 40010000; settle 29; lane table 87 written, 16 skipped; sensor 317 table writes, 5 controls (pattern 1, gain 64)
 PianoCamera: stream: before stream-on: top ........ buf-done ........ csi2-rx ........ rdi0 ........ (cleared)
-PianoCamera: stream: 2 frame(s) (BUF_DONE) in ..... us: the first after ..... us, the last interval ~33000 us; SOF . EOF . RUP_DONE .; stale BUF_DONE 0; late 0; ... polls
+PianoCamera: stream: 2 frame(s) (BUF_DONE) in ..... us: the first after ..... us, the last interval ~33000 us; SOF . EOF . RUP_DONE .; stale BUF_DONE 0; late 0
 PianoCamera: stream: frame 1: SOF +..... us, EOF +..... us, BUF_DONE +..... us; rdi0 ........ csi2-rx ........ since the frame before   (and frame 2)
 PianoCamera: irq seen: top ........ buf-done 00000002 csi2-rx ........ rdi0 ........ (error bits 00000000); first csi2-rx word ........ at +.. us, first rdi0 error ........ at +.. us
 PianoCamera: csiphy1 status 0-10 at the first frame: .. .. ..    (and at the end)

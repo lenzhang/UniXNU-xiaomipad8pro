@@ -27,8 +27,8 @@ refuses (c3rp, c3r: the release now keeps such words, runs first, and the report
   stream 0x1c00 through a translating window (`CameraSmmu.h`, `CameraSmmuWindow.h`), a guarded buffer backed by managed VM pages
   and mapped with 4 KiB leaves, CSID-lite0 reset, TFE-lite0's write master 0 in frame
   mode, CSID-lite0's RX and RDI0 (RAW10, payload only), the CSIPHY with its lane table from `data/camera/csiphy-v2.4.tbl`, the
-  sensor's tables (and the rear's colour bars), a bounded number of frames polled (BUF_DONE, SOF/EOF; per-frame times, stale
-  BUF_DONEs apart, the CSID/CSIPHY status), stop, one frame's statistics (with the first rows' bytes), the whole report logged, then
+  sensor's tables (and the rear's colour bars), a bounded number of frames taken from the CSID's interrupt (BUF_DONE, SOF/EOF; per-frame times,
+  stale BUF_DONEs apart, the CSID/CSIPHY status), stop, one frame's statistics (with the first rows' bytes), the whole report logged, then
   everything down with the SMMU window first (while the camera NoC is voted and clocked; a found word this SMMU refuses is not
   written back). Rear 4080x3072 (S5KJN1), front 3264x1836 (OV32D40).
 - Level 5 allocates DMA backing when capture starts and can reuse it for 30 seconds after clean teardown. Failed teardown keeps
@@ -42,12 +42,14 @@ refuses (c3rp, c3r: the release now keeps such words, runs first, and the report
 | `CameraPower.h` | portable: level 2 (the allowlist, the undo record, the sensors' sequences, the chip ID, the power-down) over an ops class |
 | `CciMaster.h` | portable: CCI0 master 1 (reset, timing, queued writes and register reads, NACK/timeout recovery), polled |
 | `CameraStream.h` | portable: level 3 (its allowlist, the undo record, PLL0 and the clocks, the route, the buffer, CSID/TFE/CSIPHY, the sensor's tables, the stream, the statistics, the power-down) |
+| `CameraIrq.h` | portable: the CSIDs' interrupt lines, the primary handler, its event queue and the synchronisation with a teardown (`docs/drivers/camera.md` §4.3.2) |
 | `CameraSmmu.h` | portable: stream 0x1c00's route (bypass, our window, refused) and the window's release |
 | `CameraSmmuWindow.h` | portable: the translating window with 4 KiB leaves and its context-bank programming |
 | `CameraRpmh.h` | portable: one RPMh transaction on apps DRV-2 (PianoBluetooth's `BtRpmh.h`; commands with full addresses for the shared votes) |
 | `BitI2c.h` | portable: the software I2C master (PianoKeyboard's) |
 | `CameraPlan.h` | portable: `piano-camera-plan`, several test images' sequences on one boot (their arguments, the parser, the rule to go on) |
-| `tests/camera_host.cpp` | host tests against a board model (gates, CCI0 and bit-level sensors, PMIC/RPMh, timing; level 3: PLL0, the CAMSS blocks, the SMMU and its walk, memory, frames written by the model's write master; the tablet's SMMU rules and the teardown's order), failures at every step, the as-found check after every power-down, the tables' header |
+| `tests/camera_host.cpp` | host tests against a board model (gates, CCI0 and bit-level sensors, PMIC/RPMh, timing; level 3: PLL0, the CAMSS blocks, the SMMU and its walk, memory, frames written by the model's write master; the tablet's SMMU rules and the teardown's order), failures at every step, the as-found check after every power-down, the tables' header; the frame interrupt's streams (lost interrupts, stalls, errors, teardown) |
+| `tests/camera_irq_host.cpp` | host tests of the interrupt handler alone: every line's register order, the queue, a teardown racing the handler |
 
 Build: `tooling/k27/build-native-piano-camera.sh` (the tables' check against `data/camera/MANIFEST`, their header into `out/`, the
 host tests, a store check of the survey headers, the objects, the camera thread's stack bound (`tooling/k27/check-kext-stack.py`, at
