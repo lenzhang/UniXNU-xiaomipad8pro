@@ -48,6 +48,10 @@ ALLOWED = (
     # Proof C1 (12-22): the GPU/display integration and its leftover removal change the A830 host-test runner (it gates the kext
     # build, adds no KC content), the M2 sleep boot-argument tool (ESP profile, not the KC) and the PM test-image builder
     'tooling/k27/run-a830-host-tests.py', 'tooling/k273/m2-sleep-args.py', 'tooling/k27/build-pm-test-images.sh',
+    # Maps line (12-23): the pin table and scheduled-early link new IOSurface imports into PianoA830 / PianoVideo (their kext
+    # builders and descriptor) and move the A830 ABI host check to interface 5
+    'tooling/k27/build-native-piano-a830.sh', 'tooling/k27/build-native-piano-video.sh', 'tooling/k27/check-a830-abi-host.py',
+    'tooling/k27/kext/PianoVideo.json',
 )
 # Step 85k U1 (sol-fix-usb-log-pump): k27 0171 adds the kernel's USB log-wake producer. A KC that takes it must link a kernel built
 # with it: these paths pass only with KC84_KERNEL (a daily-kernel.sh build of the same TIP, strip -S), which replaces K-beta1.
@@ -103,6 +107,7 @@ def transformed(text, work_name=NEW_WORK, template_name=str(Path.home() / 'scrat
            'tooling/k27/args-governed-defaults.txt|tooling/k27/check-args-defaults.py|'
            'package/PianoTouch/*|package/common/PianoIrq.h|package/PianoInput/*|package/PianoDp/*|'
            'tooling/k27/run-a830-host-tests.py|tooling/k273/m2-sleep-args.py|tooling/k27/build-pm-test-images.sh|'
+           'tooling/k27/build-native-piano-a830.sh|tooling/k27/build-native-piano-video.sh|tooling/k27/check-a830-abi-host.py|tooling/k27/kext/PianoVideo.json|'
            + (''.join(path + '|' for path in KERNEL_PATHS) if os.environ.get('KC84_KERNEL') else '') + '\\')
     if old in text:
         text = text.replace(old, new)
