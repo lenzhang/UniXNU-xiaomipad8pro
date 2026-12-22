@@ -1015,7 +1015,7 @@ static void run(const struct Scenario *sc)
     memset(g_dma, 0, sizeof g_dma);
     ops.dma = dma; ops.dma_phys = DMA_PHYS; ops.dma_bytes = sizeof g_dma; ops.publish = publish;
     ops.va_mic = va_mic;
-    if (fixture_worker_poll) ops.clock_us = fixture_now_us;
+    ops.clock_us = fixture_now_us;
     if (g_spk_files) {
         ops.spk_params = g_spk_file; ops.spk_params_bytes = g_spk_bytes;
         ops.spk_re25 = g_spk_re25; ops.spk_re25_bytes = g_re25_bytes;

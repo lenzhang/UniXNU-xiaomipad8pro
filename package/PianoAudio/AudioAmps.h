@@ -98,14 +98,16 @@ int audio_amps_start(AudioAmps *g, unsigned gain);
 int audio_amps_start_capped(AudioAmps *g, unsigned gain, unsigned cap);
 /* Single-owner transition for the live path. Step runs at most one bus phase.
  * The clock is monotonic microseconds and is sampled again after each prefix. */
+#define AUDIO_AMPS_BCLK_SETTLE_US 5000u
 enum {AudioAmpsIdle, AudioAmpsStartPrepare, AudioAmpsStartPower, AudioAmpsStartFinish, AudioAmpsStopMute, AudioAmpsStopBegin,
       AudioAmpsStopFinish};
 typedef struct {
     uint64_t step_us;
+    uint64_t ready_us[AUDIO_AMPS];
     unsigned phase, slot, gain, bad;
-    int error, result;
+    int result;
 } AudioAmpsTransition;
-void audio_amps_begin_start(AudioAmps *g, AudioAmpsTransition *t, unsigned gain, unsigned cap);
+void audio_amps_begin_start(AudioAmps *g, AudioAmpsTransition *t, unsigned gain, unsigned cap, uint64_t bclk_ready_us);
 void audio_amps_begin_stop(AudioAmps *g, AudioAmpsTransition *t);
 void audio_amps_step(AudioAmps *g, AudioAmpsTransition *t, uint64_t (*clock_us)(void *), void *ctx);
 /* Terminal fail-safe. Assert reset without waiting for register I/O or a deadline. */

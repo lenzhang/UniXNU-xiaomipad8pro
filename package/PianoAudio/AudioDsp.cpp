@@ -870,7 +870,6 @@ void liveRun(const PianoAudioLevelArgs *a)
     lc.miplay = int(a->miplay);   // MIPLAY: 0, or AudioSpkProt.h's request (checked by PianoAudio.cpp and AudioLive)
     lc.spk_probe = int(a->spkProbe);   // spk-probe1: 0 ignores machdep.piano_audio_spk_probe, 1 takes it
     lc.duplex_hold = int(a->duplexHold);   // duplex-hold1: 0, 1 or 3 (checked by PianoAudio.cpp and AudioLive)
-    lc.async_amps = int(a->asyncAmps);
     lc.lpi_playback = a->lpiPlayback;
     lc.mic_late_recovery = int(a->micLateRecovery);   // mic-late1: 0 keeps the per-boot Mic late-stop latch as it was
     static AudioLiveSpk *spkState;   // kept for the boot, as gLive

@@ -204,7 +204,7 @@ int audio_amps_start_capped(AudioAmps *g, unsigned gain, unsigned cap)
     return AudioAmpsOk;
 }
 
-void audio_amps_begin_start(AudioAmps *g, AudioAmpsTransition *t, unsigned gain, unsigned cap)
+void audio_amps_begin_start(AudioAmps *g, AudioAmpsTransition *t, unsigned gain, unsigned cap, uint64_t bclk_ready_us)
 {
     *t = (AudioAmpsTransition){0};
     if (g->configured != (1u << AUDIO_AMPS) - 1u || g->started) {
@@ -213,6 +213,7 @@ void audio_amps_begin_start(AudioAmps *g, AudioAmpsTransition *t, unsigned gain,
     }
     g->have_first = 0;
     t->gain = fs19xx_gain_clamp(gain > cap ? cap : gain);
+    t->step_us = bclk_ready_us;
     t->phase = AudioAmpsStartPrepare;
 }
 
@@ -236,29 +237,52 @@ void audio_amps_step(AudioAmps *g, AudioAmpsTransition *t, uint64_t (*clock_us)(
         break;
     case AudioAmpsStartPower:
         start_error = fs19xx_start_power(a, t->gain, 1);
-        t->step_us = clock_us(ctx) + FS19XX_START_WAIT_US;
-        t->phase = AudioAmpsStartFinish;
+        /* Each chip settles while the next chip uses the bus. The extra
+         * microsecond rounds the sampled clock up for a minimum dwell. */
+        t->ready_us[t->slot] = clock_us(ctx) + 1u + FS19XX_START_WAIT_US;
+        if (++t->slot < AUDIO_AMPS) {
+            t->phase = AudioAmpsStartPrepare;
+            t->step_us = 0;
+        } else {
+            t->slot = 0;
+            t->phase = AudioAmpsStartFinish;
+            t->step_us = t->ready_us[0];
+        }
         break;
     case AudioAmpsStartFinish:
         start_error = fs19xx_start_finish(a, t->gain, 1);
-        t->phase = ++t->slot < AUDIO_AMPS ? AudioAmpsStartPrepare : AudioAmpsIdle;
-        t->step_us = 0;
+        if (++t->slot < AUDIO_AMPS) t->step_us = t->ready_us[t->slot];
+        else t->phase = AudioAmpsIdle;
         break;
     case AudioAmpsStopMute:
         for (unsigned s = 0; s < AUDIO_AMPS; ++s)
-            if (g->present >> s & 1u) (void)fs19xx_mute(&g->amp[s], 1);
-        t->phase = AudioAmpsStopBegin;
+            if ((g->started >> s & 1u) && fs19xx_mute(&g->amp[s], 1)) t->bad |= 1u << s;
+        if (!t->bad) {
+            t->phase = AudioAmpsStopBegin;
+            break;
+        }
+        /* An unacknowledged mute makes a register-driven shutdown unsafe. */
+        g->off_errors++;
+        hold_reset(g);
+        t->result = AudioAmpsErrBus;
+        t->phase = AudioAmpsIdle;
         break;
     case AudioAmpsStopBegin:
-        t->error = fs19xx_shutdown_begin(a);
-        t->step_us = clock_us(ctx) + FS19XX_STOP_WAIT_US;
+        if (g->started >> t->slot & 1u) {
+            if (fs19xx_write(a, FS19XX_REG_PWRCTRL, FS19XX_PWRCTRL_PWDN)) t->bad |= 1u << t->slot;
+            else t->ready_us[t->slot] = clock_us(ctx) + 1u + FS19XX_STOP_WAIT_US;
+        }
+        if (++t->slot < AUDIO_AMPS) break;
+        t->slot = 0;
         t->phase = AudioAmpsStopFinish;
+        t->step_us = t->ready_us[0];
         break;
     case AudioAmpsStopFinish:
-        if (fs19xx_shutdown_finish(a, t->error)) t->bad |= 1u << t->slot;
+        /* SYSCTRL may only clear after that chip acknowledged PWDN and
+         * discharged. BCLK still runs during the entire local undo. */
+        if (t->ready_us[t->slot] && fs19xx_shutdown_finish(a, 0)) t->bad |= 1u << t->slot;
         if (++t->slot < AUDIO_AMPS) {
-            t->phase = AudioAmpsStopBegin;
-            t->step_us = 0;
+            t->step_us = t->ready_us[t->slot];
             break;
         }
         if (t->bad) {

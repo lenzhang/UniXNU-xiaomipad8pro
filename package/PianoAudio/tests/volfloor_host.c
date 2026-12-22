@@ -92,11 +92,11 @@ int main(void)
     AudioLiveShared sh;
     CHECK(audio_volume_floor_select(-60) == 0);
     audio_live_shared_init(&sh, out, in, audio_volume_q15(6));
-    CHECK(sh.volume_q15 == 96 && sh.zero_volume_seen == 0);
+    CHECK(sh.volume_q15 == 96);
     audio_live_control(&sh, 25, -1);
     CHECK(sh.volume_q15 == 1414 && !sh.muted);
     audio_live_control(&sh, 0, 1);
-    CHECK(sh.volume_q15 == 0 && sh.muted == 1 && sh.zero_volume_seen == 1);   // 0% silent, mute separate
+    CHECK(sh.volume_q15 == 0 && sh.muted == 1);   // 0% silent, mute separate
     audio_live_control(&sh, 200, -1);   // out of range: unchanged
     CHECK(sh.volume_q15 == 0 && sh.muted == 1);
     audio_live_control(&sh, 6, -1);

@@ -195,7 +195,6 @@ void audio_live_shared_init(AudioLiveShared *sh, int16_t *out_storage, int16_t *
     (void)audio_ring_init(&sh->out, out_storage, AUDIO_LIVE_RING, 2);
     (void)audio_ring_init(&sh->in, in_storage, AUDIO_LIVE_MIC_RING, 2);
     sh->volume_q15 = volume_q15 < 0 ? 0 : volume_q15 > AUDIO_Q15_ONE ? AUDIO_Q15_ONE : volume_q15;
-    sh->zero_volume_seen = sh->volume_q15 == 0;
     sh->input_q15 = AUDIO_Q15_ONE;
     sh->mic_dual = 1;   /* governed default (mic-array1, 2026-12-02): the Ubuntu endfire pair; piano-audio-mic-dual=0 rolls back */
     sh->mic_quad = 0;   /* The boot policy is applied by piano_audio_live_prepare before capture. */
@@ -387,7 +386,6 @@ uint32_t audio_live_capture(AudioLiveShared *sh, int16_t *buf, uint32_t frames, 
 
 void audio_live_control(AudioLiveShared *sh, int volume_percent, int mute)
 {
-    if (volume_percent == 0) store(&sh->zero_volume_seen, 1);
     if (volume_percent >= 0 && volume_percent <= 100) __atomic_store_n(&sh->volume_q15, audio_volume_q15(volume_percent), __ATOMIC_RELEASE);
     if (mute == 0 || mute == 1) store(&sh->muted, mute);
     if (mute == 1 || volume_percent == 0) __atomic_add_fetch(&sh->playback_interrupts, 1u, __ATOMIC_RELEASE);
@@ -685,10 +683,10 @@ static int plan_settled(const AudioLivePlan *p)
 static int plan_busy(const AudioLivePlan *p) {return p->in_flight || p->unsent;}
 enum {AmpNoAction, AmpPowerOn, AmpPowerOff};
 
-/* Serialize graph control and the speaker's local transition. PCM pumps bypass this gate. */
+/* Serialize submitted graph control. Local waits and PCM use no control slot. */
 static int others_busy(const AudioLive *l, const AudioLivePlan *p)
 {
-    return (p != &l->splan && (plan_busy(&l->splan) || l->splan.seq.local_pending || l->amp_transition.phase)) ||
+    return (p != &l->splan && plan_busy(&l->splan)) ||
            (p != &l->mplan && plan_busy(&l->mplan)) || (p != &l->xplan && plan_busy(&l->xplan)) ||
            (p != &l->hplan && plan_busy(&l->hplan));
 }
@@ -730,19 +728,11 @@ static int lpi_output_boundary(const AudioLive *l)
            (l->cfg.level >= 9 && l->lpi_interrupts != __atomic_load_n(&l->sh->playback_interrupts, __ATOMIC_ACQUIRE));
 }
 
-/* Moving through zero can cycle the speaker while capture is live. Keep
- * servicing READ_DONEs across amp waits, including on the next speaker start. */
-static int amps_stepped(const AudioLive *l)
-{
-    return l->cfg.async_amps || (l->cfg.mic && l->ops.clock_us && load(&l->sh->zero_volume_seen));
-}
-
 static int spk_start_cancelled(const AudioLive *l)
 {
     if (l->amp_action == AmpPowerOn && l->amp_transition.result) return 0;
     if (l->sleeping) return 1;
     if (l->probe_only) return !l->probing;
-    if (!spk_lpi(l) && !amps_stepped(l)) return spk_volume_zero(l);
     return !spk_playback_requested(l) || __atomic_load_n(&l->sh->epoch, __ATOMIC_ACQUIRE) != l->amp_epoch;
 }
 
@@ -988,8 +978,8 @@ static void amp_trace_end(AudioLive *l, const char *action, const char *result)
     amp_trace_sample(l);
     l->amp_reports++;
     l->amp_tracing = 0;
-    LOG(l, "audio-amp-transition: async %d %s %s start-us %llu duration-us %llu max-step-us %u mic-min-fill %d mic-returns %u",
-        l->amp_action != AmpNoAction, action, result, (unsigned long long)l->amp_start_us, (unsigned long long)(end - l->amp_start_us),
+    LOG(l, "audio-amp-transition: %s %s start-us %llu duration-us %llu max-step-us %u mic-min-fill %d mic-returns %u",
+        action, result, (unsigned long long)l->amp_start_us, (unsigned long long)(end - l->amp_start_us),
         l->amp_max_step_us, l->amp_min_fill == UINT32_MAX ? -1 : (int)l->amp_min_fill, l->mic_periods - l->amp_first_returned);
 }
 
@@ -1020,7 +1010,6 @@ static void amp_tick(AudioLive *l)
 
 static void live_amps_hold(AudioLive *l)
 {
-    if (!amps_stepped(l)) {audio_amps_hold(l->amps); return;}
     if (l->amps->released) audio_amps_reset(l->amps);
     amp_trace_end(l, l->amp_action == AmpPowerOn ? "on" : "off", "reset");
     l->amp_transition = (AudioAmpsTransition){0};
@@ -1040,42 +1029,26 @@ static int live_amps_on(void *owner)
     l->cfg.gain = __atomic_load_n(&l->sh->amp_gain_requested, __ATOMIC_ACQUIRE);
     if (l->cfg.gain > live_gain_cap(l)) l->cfg.gain = live_gain_cap(l);
     l->gain_changing = 0;
-    if (amps_stepped(l)) {
-        l->amp_action = AmpPowerOn;
-        audio_amps_begin_start(l->amps, &l->amp_transition, l->cfg.gain, live_gain_cap(l));
-        if (!l->amp_transition.phase) return l->amp_transition.result;
-        amp_trace_begin(l);
-        return ArLocalPending;
-    }
+    l->amp_action = AmpPowerOn;
+    /* Both speaker plans ACK device START before this local step. */
+    const uint64_t ready = l->ops.clock_us(l->ops.ctx) + 1u + AUDIO_AMPS_BCLK_SETTLE_US;
+    audio_amps_begin_start(l->amps, &l->amp_transition, l->cfg.gain, live_gain_cap(l), ready);
+    if (!l->amp_transition.phase) return l->amp_transition.result;
     amp_trace_begin(l);
-    const int r = audio_amps_start_capped(l->amps, l->cfg.gain, live_gain_cap(l));
-    if (l->amp_tracing) l->amp_max_step_us = (uint32_t)(l->ops.clock_us(l->ops.ctx) - l->amp_start_us);
-    amp_trace_end(l, "on", audio_amps_error(r));
-    const int db10 = fs19xx_gain_db10(l->amps->amp[0].gain);
-    if (r) LOG(l, "live: amplifiers on FAILED (%s): all four muted and powered down again", audio_amps_error(r));
-    else LOG(l, "live: amplifiers on: all four powered up MUTED, gain %u (-%d.%d dB)", l->amps->amp[0].gain, -db10 / 10, -db10 % 10);
-    return r;
+    return ArLocalPending;
 }
 
 static int live_amps_off(void *owner)
 {
     AudioLive *l = owner;
     if (l->probe_noamps) return 0;   /* never powered in this start (live_amps_on); off since the last stop */
-    if (amps_stepped(l)) {
-        if (l->amp_action != AmpPowerOff) {
-            amp_trace_end(l, "on", "cancelled");
-            l->amp_action = AmpPowerOff;
-            audio_amps_begin_stop(l->amps, &l->amp_transition);
-            if (l->amp_transition.phase) amp_trace_begin(l);
-        }
-        return l->amp_transition.phase ? ArLocalPending : l->amp_transition.result;
+    if (l->amp_action != AmpPowerOff) {
+        amp_trace_end(l, "on", "cancelled");
+        l->amp_action = AmpPowerOff;
+        audio_amps_begin_stop(l->amps, &l->amp_transition);
+        if (l->amp_transition.phase) amp_trace_begin(l);
     }
-    amp_trace_begin(l);
-    const unsigned bad = audio_amps_off(l->amps);
-    if (l->amp_tracing) l->amp_max_step_us = (uint32_t)(l->ops.clock_us(l->ops.ctx) - l->amp_start_us);
-    amp_trace_end(l, "off", audio_amps_error(bad ? AudioAmpsErrBus : AudioAmpsOk));
-    LOG(l, "live: amplifiers off: all four muted and powered down%s", bad ? " (a bus error on some: every write was tried)" : "");
-    return bad ? -1 : 0;
+    return l->amp_transition.phase ? ArLocalPending : l->amp_transition.result;
 }
 
 /* ------------------------------------------------------------------------------------------------ speaker protection */
@@ -1594,19 +1567,16 @@ static void stream_fault(AudioLive *l, int reason, uint32_t now)
         if (!l->prot_fallback) l->prot_why = reason == AudioGuardDsp ? "a refused period or command" : "a late period";
         l->prot_fallback = 1;
     }
-    const int stepped = amps_stepped(l);
-    const unsigned bad = stepped ? 0 : audio_amps_off(l->amps);
-    if (stepped) (void)live_amps_off(l);
-    /* The stepped shutdown mutes the group before clearing queued PCM. */
+    (void)live_amps_off(l);
+    /* Mute the group before clearing queued PCM. */
     if (l->amp_transition.phase == AudioAmpsStopMute) l->amp_fault_zero = 1;
     else dma_zero(l, l->spk_dma_offset, l->speaker.buffer_bytes);
     audio_guard_trip(&l->sguard, reason);
     l->spk_reason = reason;
     l->unmuted = 0;
     LOG(l, "live: speaker: STOPPED: %s after %u ms (%u periods sent, %u returned, %u late, %u errors, last status %#x); "
-        "%s%s; undoing the plan", audio_guard_reason(reason), now - l->stream_at, l->pump.sent, l->pump.returned, l->pump.late,
-        l->pump.errors, l->pump.last_status, stepped ? "amplifier shutdown requested" : "the amplifiers muted and powered down at once",
-        bad ? " (a bus error on some)" : "");
+        "amplifier shutdown requested; undoing the plan", audio_guard_reason(reason), now - l->stream_at, l->pump.sent, l->pump.returned, l->pump.late,
+        l->pump.errors, l->pump.last_status);
     ar_seq_abort(&l->splan.seq, ArSeqErrAbort, 0);
     l->spk_state = LiveStopping;
 }
@@ -1647,7 +1617,6 @@ static void spk_stream_tick(AudioLive *l, uint32_t now)
     if (!r && l->held) r = AudioGuardQuiet;
     if (r && l->sleeping) {
         l->sleep_failed = 1;
-        if (!amps_stepped(l)) (void)audio_amps_off(l->amps);
         return;
     }
     if (r) {stream_fault(l, r, now); return;}
@@ -1698,10 +1667,8 @@ static void spk_stream_tick(AudioLive *l, uint32_t now)
         /* Still quiet: retain the same bounded prefill as silent refills do.
          * Unmute may admit more PCM; take_period preserves the first burst. */
         if (primed_fill > spk_prefill(l)) audio_ring_skip(&l->sh->out, primed_fill - spk_prefill(l));
-        const int stepped = amps_stepped(l);
-        if (stepped ? audio_amps_try_unmute(l->amps) : audio_amps_unmute(l->amps)) {
-            LOG(l, "live: speaker: unmuting failed: %s",
-                stepped ? "powering down the amplifiers" : "the amplifiers muted and powered down");
+        if (audio_amps_try_unmute(l->amps)) {
+            LOG(l, "live: speaker: unmuting failed: powering down the amplifiers");
             stream_fault(l, AudioGuardAmplifier, now);
             return;
         }
@@ -1823,8 +1790,7 @@ static void spk_stream_tick(AudioLive *l, uint32_t now)
             l->status_poll_active = 0;   /* never publish a mixed-gain snapshot */
         }
         if (l->gain_changing) {
-            const int gain_error = amps_stepped(l) ? audio_amps_try_gain_slot(l->amps, l->gain_slot, l->gain_target, live_gain_cap(l)) :
-                                                     audio_amps_gain_slot(l->amps, l->gain_slot, l->gain_target, live_gain_cap(l));
+            const int gain_error = audio_amps_try_gain_slot(l->amps, l->gain_slot, l->gain_target, live_gain_cap(l));
             if (gain_error) {
                 stream_fault(l, AudioGuardAmplifier, now);
                 return;
@@ -2640,10 +2606,9 @@ static void go_off(AudioLive *l, uint32_t now)
 int audio_live_init(AudioLive *l, const AudioLiveConfig *c, const AudioSession *s, AudioLiveShared *sh)
 {
     zero(l, sizeof *l);
-    if (!s || !s->kept || !s->guard || !s->ops.dma || !sh || !sh->out.data || !sh->in.data) return -1;
+    if (!s || !s->kept || !s->guard || !s->ops.dma || !s->ops.clock_us || !sh || !sh->out.data || !sh->in.data) return -1;
     l->cfg = *c;
     l->cfg.lpi_playback = c->lpi_playback && s->ops.dma_bytes >= AUDIO_DMA_LPI_BYTES && sh->out.frames >= AUDIO_LPI_RING;
-    l->cfg.async_amps = c->async_amps == 1 && s->ops.clock_us;
     l->plan_token = 0x8000u;
     __atomic_store_n(&sh->spk_probe, 0u, __ATOMIC_RELEASE);
     if (l->cfg.level < 8) l->cfg.level = 8;
@@ -2785,13 +2750,11 @@ uint32_t audio_live_tick(AudioLive *l, const AdgObservation *o, uint32_t now_ms)
          * The PM owner's 8s deadline cancels an unbounded quiet. */
         if (!l->sleep_quiet) {
             l->sleep_quiet=1;
-            if (amps_stepped(l)) {
-                if (l->amp_action == AmpPowerOn && l->amp_transition.result) l->sleep_failed = 1;
-                else {
-                    if (l->spk_state == LiveStarting && l->splan.seq.local_pending) cancel_spk_start(l);
-                    (void)live_amps_off(l);
-                }
-            } else if (audio_amps_off(l->amps)) l->sleep_failed=1;
+            if (l->amp_action == AmpPowerOn && l->amp_transition.result) l->sleep_failed = 1;
+            else {
+                if (l->spk_state == LiveStarting && l->splan.seq.local_pending) cancel_spk_start(l);
+                (void)live_amps_off(l);
+            }
             l->unmuted=0;
             if (l->spk_state==LiveRunning) {l->spk_mode=SpkQuiet; l->spk_ending=1;}
         }
@@ -2905,8 +2868,7 @@ void audio_live_abort(AudioLive *l, int hard, uint32_t now_ms)
     LOG(l, "live: stopped by the owner%s", hard ? " (without DSP commands)" : "");
     store(&l->sh->accepting, 0);
     capture_down(l);
-    if (!amps_stepped(l)) (void)audio_amps_off(l->amps);
-    else if (hard || l->off) live_amps_hold(l);
+    if (hard || l->off) live_amps_hold(l);
     else (void)live_amps_off(l);
     mon_stop(l);
     if (hard || l->off) {
@@ -2944,8 +2906,8 @@ void audio_live_sleep(AudioLive *l, uint32_t generation)
     l->sleeping=1; l->sleep_quiet=0; l->sleep_generation=generation;
     store(&l->sh->accepting,0); capture_down(l);
     mon_stop(l);   /* a monitor command in flight completes; nothing more is sent */
-    /* Keep receiving outstanding commands, especially MEM_MAP. The stepped
-     * speaker plan can then unwind directly, including a partial amp start. */
+    /* Keep receiving outstanding commands, especially MEM_MAP. The speaker
+     * plan can then unwind directly, including a partial amp start. */
 }
 
 int audio_live_parked(AudioLive *l)
@@ -2967,7 +2929,7 @@ int audio_live_parked(AudioLive *l)
         l->hold_mask || plan_busy(&l->hplan) || l->amp_transition.phase) return 0;
     /* Graph stops, UNMAPs, and plan-owned TDM/VA releases have all ACKed.
      * Preserve configured amps in powered-down mute, not terminal reset. */
-    if ((amps_stepped(l) ? l->amps->started != 0 : audio_amps_off(l->amps) != 0) ||
+    if (l->amps->started ||
         l->amps->reset_errors || (l->amps->off_errors && l->amps->released)) return -1;
     dma_zero(l, 0, l->cfg.lpi_playback ? AUDIO_DMA_LPI_BYTES : AUDIO_DMA_BYTES);
     if (l->ops.tdm_pins && l->ops.tdm_pins(l->ops.ctx,0)) return -1;
@@ -3002,8 +2964,7 @@ void audio_live_sleep_fail(AudioLive *l)
     store(&l->sh->accepting,0); capture_down(l);
     if (!l->sleep_safe) {
         l->sleep_safe=1;
-        if (amps_stepped(l)) live_amps_hold(l);
-        else if (audio_amps_off(l->amps)) audio_amps_hold(l->amps);
+        live_amps_hold(l);
         l->unmuted=0;
         LOG(l,"sleep-contract1: owner fail-safe mute; uncertain DSP mappings/backing retained");
     }

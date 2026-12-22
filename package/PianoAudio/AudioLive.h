@@ -119,7 +119,6 @@ typedef struct {
     int32_t volume_q15;                  /* level 9: the master volume (0..32767), from the device's property or the boot argument */
     int muted;                           /* level 9: the master mute */
     uint32_t playback_interrupts;        /* mute/zero-volume requests, including pulses between owner ticks */
-    int zero_volume_seen;                /* sticky across slider changes so duplex amp work can yield */
     uint32_t amp_gain_requested;          /* sysctl -> worker; only the worker touches the amplifier bus */
     int32_t input_q15;
     int input_muted;
@@ -252,7 +251,6 @@ typedef struct {
     int spk_prot;                        /* piano-audio-spk: speaker protection asked for from the first start */
     AudioLiveSpk *spk_state;             /* its state, the owner's (zeroed, kept for the boot); null: passthrough only */
     int duplex_hold;                     /* piano-audio-duplex-hold: audio_live_hold_select's mask from the first start (0 off) */
-    int async_amps;                      /* piano-audio-async-amps=1: step live amp power transitions */
     int lpi_playback;                    /* piano-audio-lpi=1: use the deeper speaker region */
     int age_old;                         /* piano-audio-age=0: the old unsigned sound-age test (A/B control); default the signed one */
     int miplay;                          /* piano-audio-miplay: audio_live_miplay_select's request from the first start (0 off) */
