@@ -1722,7 +1722,7 @@ static void spk_stream_tick(AudioLive *l, uint32_t now)
         l->unmuted = 1;
         l->gain_witness = 1;
         l->status_poll_active = 0;   /* discard a snapshot taken before this unmute */
-        l->next_status = now + l->cfg.status_ms;
+        l->next_status = now + AUDIO_STATUS_MS;   /* establish the post-unmute baseline before the steady cadence */
         drift_reset(&l->spk_drift);
         l->spk_primed = 1;
         l->prime_left = spk_lpi(l) ? AUDIO_LPI_SPK_DEPTH : spk_epoch_lead(l) ? AUDIO_LIVE_DEPTH : 0;
