@@ -191,6 +191,8 @@ struct NativeGopDisplay {
   bool fDpuSwaps = false, fUnfinished = false;
   bool fNeedFenced = false, fFrameCovered = false;
   uint32_t fNeedFence = 0;
+  uint32_t issuedFence = 0;
+  int32_t fCursorX = 0, fCursorY = 0;
   uint32_t fRefreshPolicy = gopcompose::kRefreshOff, fGpuFenceWaitMs = 0;
   uint64_t fRefreshSkipped = 0, fUnfinishedJobs = 0;
   uint8_t *fScanout = nullptr;
@@ -219,6 +221,11 @@ struct NativeGopDisplay {
   bool runDirectJob(const Job &, bool retired, bool covered, bool &flipped, bool *shown);
   bool runDpCursorShadow(const Job &, bool retired, bool covered);
   bool gpuRetired(uint32_t) { return true; }
+  bool readGpuFences(uint32_t *submitted, uint32_t *retired)
+  {
+    *submitted = *retired = issuedFence;
+    return issuedFence != 0;
+  }
   bool findFlipService() { return true; }
   bool clearCursorPlane() { fCursorPlaneShown = false; return true; }
   void checkSurfaceFence(const Job &, unsigned) {}
@@ -324,6 +331,9 @@ struct NativeGopDisplay {
   void cursorRefusal(PianoDpuCursorResult r, uint32_t routeReason = 0);
   static IOMemoryDescriptor *fillCursorGlyph(PianoDpuCursorRequest &, IOSurface *, const gopcompose::Overlay &);
   void recordCursor(const PianoDpuCursorRequest &, bool);
+  void invalidateCursorHoldImage();
+  bool runCursorPosition(const Job &);
+  void prepareCursorRetry(Job &);
   bool runCursorJob(const Job &job, IOSurface *base, IOSurface *glyph, const gopcompose::Overlay &o, const Rect &onPanel,
                     bool covered, bool &flipped, bool leasedBase = false, bool *uncoveredFlip = nullptr);
 };

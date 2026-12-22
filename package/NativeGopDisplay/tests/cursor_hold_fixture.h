@@ -141,13 +141,14 @@ struct NativeGopDisplay {
       last = &swap.next;
   }
   void worker();
-  void runCursorPosition(const Job &job)
+  bool runCursorPosition(const Job &job)
   {
     assert(job.onlyCursorPosition());
     if (workerFreeAt < now.absolute)
       workerFreeAt = now.absolute;
     workerFreeAt += 45;
     presents.push_back({job, workerFreeAt, 0x2000u});
+    return true;
   }
   void program_hardware_gated(bool cursorPositionOnly);
   void edge(uint64_t vblank)

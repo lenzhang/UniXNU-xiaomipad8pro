@@ -914,8 +914,9 @@ private:
     uint32_t callDirectFrame(PianoDpuDirectRequest &, const Job &, IOSurface *);
     bool runDirectJob(const Job &, bool retired, bool covered, bool &flipped, bool *shown);
     bool runVideoJob(const Job &, bool &flipped, bool &settled);   // piano-dpu-yuv: the fullscreen 420v on the base VIG pair
-    void runCursorPosition(const Job &);
+    bool runCursorPosition(const Job &);
     void runCursorBeforeFence(const Job &);
+    void prepareCursorRetry(Job &);
     static void setVideoSurface(const void *surface, bool ready);
     bool readDirectFence(pianodisplay::Fence &);
     bool directProducerReady(const Job &);
@@ -984,6 +985,7 @@ private:
     uint64_t fReadOnlyPrepares = 0, fMapFailures = 0;
     uint64_t fRefreshSkipped, fInvalidateNs, fInvalidates;
     bool gpuFence(uint32_t *fence, pianodisplay::Fence *direct = nullptr);
+    bool readGpuFences(uint32_t *submitted, uint32_t *retired);
     void pickSurfaceFence(const gopcompose::SwapLayers &layers, bool &fenced, uint32_t &fence, uint32_t *globalAtProgram = nullptr);
     __attribute__((noinline)) void checkSurfaceFence(const Job &job, uint32_t swapID);
     bool waitGpuFence(uint32_t fence, bool *answered);
@@ -5682,7 +5684,7 @@ void NativeGopDisplay::invalidateCursorHoldImage()
     IOLockUnlock(fCopyLock);
 }
 
-void __attribute__((noinline)) NativeGopDisplay::runCursorPosition(const Job &job)
+bool __attribute__((noinline)) NativeGopDisplay::runCursorPosition(const Job &job)
 {
     auto *glyph = static_cast<IOSurface *>(const_cast<void *>(job.overlay));
     gopcompose::Overlay overlay;
@@ -5692,11 +5694,21 @@ void __attribute__((noinline)) NativeGopDisplay::runCursorPosition(const Job &jo
                      false, flipped, fDirectNeedsShadow)) {
         fCursorX = overlay.x;
         fCursorY = overlay.y;
-        return;
+        return true;
     }
-    // A route or image can change after admission. Only a later normally
-    // ordered job may establish an image or fall back to composition.
     invalidateCursorHoldImage();
+    return false;
+}
+
+void __attribute__((noinline)) NativeGopDisplay::prepareCursorRetry(Job &job)
+{
+    // The job still owns the pipe snapshot and its serial. Retry through the
+    // normal cursor path, which may read a changed glyph or compose the base.
+    job.cursorPositionOnly = false;
+    uint32_t submitted = 0, retired = 0;
+    const bool answered = readGpuFences(&submitted, &retired);
+    job.fenced = answered || fNeedFenced;
+    job.fence = answered ? submitted : fNeedFence;
 }
 
 // The base can reach the waiting slot before the woken worker takes the
@@ -6441,7 +6453,7 @@ bool NativeGopDisplay::gpuFence(uint32_t *fence, pianodisplay::Fence *direct)
         return true;
     }
     uint32_t retired = 0;
-    return fGpu->callPlatformFunction(fGpuFenceSymbol, false, fence, &retired, nullptr, nullptr) == kIOReturnSuccess;
+    return readGpuFences(fence, &retired);
 }
 
 // The per-surface pick (NativeAdrenoSurfaceFencePickFence, host-tested in tests/gop_surface_fence_host.cpp): ask PianoA830 for the fence of the
@@ -6675,14 +6687,17 @@ void NativeGopDisplay::lateBoost(IOService *gpu, uint64_t waitedNs, bool retired
     }
 }
 
-// The copy thread, without waiting: whether the GPU retired fence (true when it does not answer).
-bool NativeGopDisplay::gpuRetired(uint32_t fence)
+bool NativeGopDisplay::readGpuFences(uint32_t *submitted, uint32_t *retired)
 {
     IOService *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
+    return gpu && gpu->callPlatformFunction(fGpuFenceSymbol, false, submitted, retired, nullptr, nullptr) == kIOReturnSuccess;
+}
+
+// Whether the GPU retired fence (true when it does not answer). This never waits.
+bool NativeGopDisplay::gpuRetired(uint32_t fence)
+{
     uint32_t submitted = 0, retired = 0;
-    if (!gpu || gpu->callPlatformFunction(fGpuFenceSymbol, false, &submitted, &retired, nullptr, nullptr) != kIOReturnSuccess)
-        return true;
-    return static_cast<int32_t>(retired - fence) >= 0;
+    return !readGpuFences(&submitted, &retired) || static_cast<int32_t>(retired - fence) >= 0;
 }
 
 void NativeGopDisplay::copyThreadMain(void *owner, wait_result_t)
@@ -6829,6 +6844,7 @@ void NativeGopDisplay::copyLoop()
         IOLockUnlock(fCopyLock);
         bool settled = true;
         bool shown = false;
+        bool retryCursor = false;
         const bool yieldCursor = cursorHandoff && !job.video &&
             scaleRecovery(PianoDpuScaleRecovery::cursorYieldRequested) == kIOReturnSuccess;
         fFrameInfoFlipTime = 0;
@@ -6836,7 +6852,9 @@ void NativeGopDisplay::copyLoop()
             fRelbufInfoLatch = 0;
         traceBegin(job.serial);   // the flip trace: what this job's presents name
         if (job.onlyCursorPosition()) {
-            runCursorPosition(job);
+            retryCursor = !runCursorPosition(job);
+            if (retryCursor)
+                prepareCursorRetry(job);
         } else if (recoverNative) {
             settled = runNativeRecovery(job, retired);
             shown = settled;
@@ -6863,7 +6881,7 @@ void NativeGopDisplay::copyLoop()
         }
         if (recoverNative && settled)
             fNativeRecovery = NativeRecovery::complete;
-        if (__atomic_load_n(&fScaleTerminal, __ATOMIC_ACQUIRE) || !presentationOnline()) {
+        if (retryCursor || __atomic_load_n(&fScaleTerminal, __ATOMIC_ACQUIRE) || !presentationOnline()) {
             retryJob = job;
             continue;
         }

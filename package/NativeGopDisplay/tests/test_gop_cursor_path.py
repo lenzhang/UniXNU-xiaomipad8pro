@@ -12,6 +12,9 @@ driver = (tests.parent / 'NativeGopDisplay.cpp').read_text()
 methods = ['static gopdirect::Layout ioSurfaceLayout(', 'static bool ioSurfaceLinear(',
            'static gopdirect::Surface ioSurfacePackedRgb(', 'IOMemoryDescriptor *NativeGopDisplay::fillFlip(',
            'IOMemoryDescriptor *NativeGopDisplay::fillCursorGlyph(', 'void NativeGopDisplay::recordCursor(',
+           'void NativeGopDisplay::invalidateCursorHoldImage(',
+           'bool __attribute__((noinline)) NativeGopDisplay::runCursorPosition(',
+           'void __attribute__((noinline)) NativeGopDisplay::prepareCursorRetry(',
            'bool NativeGopDisplay::runCursorJob(', 'void NativeGopDisplay::cursorRefusal(', 'bool NativeGopDisplay::openSource(',
            'uint32_t NativeGopDisplay::callDirectFrame(',
            # caaf54b29 marked the definition noinline; the anchor must carry the attribute
@@ -24,6 +27,10 @@ methods = ['static gopdirect::Layout ioSurfaceLayout(', 'static bool ioSurfaceLi
            'bool NativeGopDisplay::runDirectJob(', 'bool NativeGopDisplay::runDpCursorShadow(',
            'int NativeGopDisplay::directStats(']
 assert 'fSwapTimeline->bootCover.enabled = keepBootPicture;' in driver
+worker = driver.split('void NativeGopDisplay::copyLoop()', 1)[1]
+assert worker.index('retryCursor = !runCursorPosition(job)') < worker.index('prepareCursorRetry(job)')
+retry = worker[worker.index('if (retryCursor ||'):]
+assert retry.index('retryJob = job;') < retry.index('continue;') < retry.index('finishJob(fBusy')
 start = [driver.index(method) for method in methods]
 bodies = '\n'.join(driver[at:driver.index('\n}', at) + 2] for at in start)
 bodies = bodies.replace('__asm__ volatile("dsb sy" ::: "memory");', 'std::atomic_thread_fence(std::memory_order_seq_cst);')
@@ -411,10 +418,43 @@ static void uncoveredCombinedFrame()
   std::puts("NativeGopDisplay cursor path: an uncovered combined frame is withheld before any DMA4/DPU call");
 }
 
+static void refusedFinalMove()
+{
+  NativeGopDisplay d;
+  IOLock lock;
+  d.fCopyLock = &lock;
+  LayerRoles roles;
+  Pipeline pipe;
+  IOSurface desktop{.width = 3200, .height = 2136, .rowBytes = 12800}, arrow;
+  const SlotKind kinds[kLayers] = {SlotKind::base, SlotKind::cursor};
+  assert(present(d, roles, pipe, {.mask = 3, .surface = {&desktop, &arrow}, .x1 = 10, .y1 = 11, .dirty = {}}, kinds));
+  assert(d.scratch.cursorHoldImage.surface == &arrow);
+
+  LayerChange change;
+  auto move = pipe.swapJob({.mask = 2, .surface = {nullptr, &arrow}, .x1 = 44, .y1 = 55, .dirty = {}},
+                          false, 0, true, &change);
+  move.cursorPositionOnly = true;
+  const auto serial = move.serial;
+  d.dpu.refuseNext = true;
+  assert(!d.runCursorPosition(move));
+  assert(d.dpu.x == 10 && d.dpu.y == 11 && !d.scratch.cursorHoldImage.surface);
+  d.issuedFence = 7;
+  d.prepareCursorRetry(move);
+  assert(!move.cursorPositionOnly && move.kind == Job::kCursor && move.overlayChanged && move.serial == serial);
+  assert(move.fenced && move.fence == 7 && move.x1 == pipe.layers.x1 && move.y1 == pipe.layers.y1);
+  Overlay overlay;
+  assert(d.overlayOf(&arrow, move.x1, move.y1, &overlay));
+  bool flipped = false;
+  assert(d.runCursorJob(move, &desktop, &arrow, overlay, overlayOnPanel(overlay, 3200, 2136), true, flipped));
+  assert(!flipped && d.dpu.x == 44 && d.dpu.y == 55 && d.scratch.cursorHoldImage.surface == &arrow);
+  std::puts("NativeGopDisplay cursor path: refused final move replayed at the pipe position");
+}
+
 int main()
 {
   directLeaseDiagnostics();
   uncoveredCombinedFrame();
+  refusedFinalMove();
   directDesktopWithCursor();
   directBootCover();
   windowServerLosslessDesktop();
