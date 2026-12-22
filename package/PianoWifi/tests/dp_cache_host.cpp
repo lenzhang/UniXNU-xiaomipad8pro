@@ -300,6 +300,27 @@ static void testPoolAndDrain()
   }
 }
 
+static void testTxPublish()
+{
+  Model m(false);
+  Dp &dp = m.dp;
+  const uint8_t frame[64] = {};
+  const uint32_t initial = dp.writes;
+  CHECK(dpStageTx(dp, frame, sizeof frame));
+  CHECK(dp.writes == initial && !dpTxPublishDue(dp, 0));
+  CHECK(dpPublishTx(dp, m.io) == 1 && dp.writes == initial + 1);
+  CHECK(dpPublishTx(dp, m.io) == 0 && dp.writes == initial + 1);
+  for (uint32_t i = 0; i < kDpTxPublishMax; ++i) {
+    CHECK(!dpTxPublishDue(dp, kDpTxPublishUs - 1));
+    CHECK(dpStageTx(dp, frame, sizeof frame));
+  }
+  CHECK(dpTxPublishDue(dp, 0) && dp.writes == initial + 1);
+  CHECK(dpPublishTx(dp, m.io) == kDpTxPublishMax && dp.writes == initial + 2);
+  CHECK(dpStageTx(dp, frame, sizeof frame));
+  CHECK(dpTxPublishDue(dp, kDpTxPublishUs) && !dpTxPublishDue(dp, kDpTxPublishUs - 1));
+  CHECK(dpPublishTx(dp, m.io) == 1 && dp.writes == initial + 3);
+}
+
 int main()
 {
   for (bool cached : {false, true}) {
@@ -309,6 +330,7 @@ int main()
     testRx(model, cached);
   }
   testPoolAndDrain();
+  testTxPublish();
   Model widerLine(true, 128);
   CHECK(!widerLine.arena.cached && !widerLine.dp.txCache.line && !widerLine.rx.refillCache.line);
   Arena badPayload;

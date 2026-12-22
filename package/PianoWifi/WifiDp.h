@@ -38,6 +38,8 @@ namespace pianowifi {
 constexpr uint32_t kDpTclEntries = 1024, kDpTxCompEntries = 2048, kDpReoEntries = 2048, kDpReoExcEntries = 128,
                    kDpRelEntries = 2048, kDpIdleEntries = 2048, kDpReoCmdEntries = 256, kDpReoStatusEntries = 2048;
 constexpr uint32_t kDpTxBuffers = 1024, kDpTxBufferBytes = 2048;
+constexpr uint32_t kDpTxPublishMax = 16;
+constexpr uint64_t kDpTxPublishUs = 200;
 static_assert(kDpTxBufferBytes % kDpPayloadAlign == 0);
 static_assert(kDpTxCompEntries > kDpTxBuffers && kDpRelEntries >= kRxRefillEntries);
 constexpr uint32_t kDpLinkReturnEntries = 64;   // ath12k DP_WBM_RELEASE_RING_SIZE
@@ -159,7 +161,7 @@ struct Dp {
   uint32_t linkDescs = 0;
   DpTxBuf tx[kDpTxBuffers];
   DmaCache txCache;
-  uint32_t txNext = 0, tclReapedSincePoll = 0;
+  uint32_t txNext = 0, txUnpublished = 0, tclReapedSincePoll = 0;
   HttRx *rx = nullptr;             // the refill ring the receive buffers go back into
   bool planned = false, programmed = false, txReady = false;
   uint32_t vdevId = 0, pdevId = 0, bank = 0, tclMetadata = 0, searchIndex = 0, cacheSet = 0, tid = 0;
@@ -639,9 +641,25 @@ inline void copyTxPayload(const DmaCache &cache, uint8_t *va, const uint8_t *fra
 }
 }  // namespace dpdetail
 
-// An 802.3 frame out: a transmit buffer, the descriptor, the TCL ring's head. False when the station is not up, the frame does
-// not fit, every buffer is in flight or the ring is full (the caller keeps the frame for a later turn or drops it).
-inline bool dpSend(Dp &dp, const ChipIo &io, const uint8_t *frame, uint32_t length)
+inline bool dpTxPublishDue(const Dp &dp, uint64_t elapsedUs)
+{
+  return dp.txUnpublished >= kDpTxPublishMax || (dp.txUnpublished && elapsedUs >= kDpTxPublishUs);
+}
+
+inline uint32_t dpPublishTx(Dp &dp, const ChipIo &io)
+{
+  const uint32_t count = dp.txUnpublished;
+  if (count) {
+    dpdetail::publishBarrier();
+    dpdetail::write(dp, io, dp.tcl.r2, dp.tcl.ours * dp.tcl.words);
+    dp.txUnpublished = 0;
+  }
+  return count;
+}
+
+// Stage an Ethernet frame in TCL. A burst publishes the initialized entries
+// together; the caller must publish before it waits or returns.
+inline bool dpStageTx(Dp &dp, const uint8_t *frame, uint32_t length)
 {
   using namespace dpdetail;
   if (!dp.txReady) {
@@ -685,12 +703,18 @@ inline bool dpSend(Dp &dp, const ChipIo &io, const uint8_t *frame, uint32_t leng
   put32(e + 24, dp.searchIndex | dp.cacheSet << kDpTclCacheSetShift);
   put32(e + 28, 0);
   r.ours = (r.ours + 1) % r.entries;
-  publishBarrier();
-  write(dp, io, r.r2, r.ours * r.words);
+  ++dp.txUnpublished;
   ++dp.st.txFrames;
   if (dp.txOutcomes) __atomic_add_fetch(&dp.txOutcomes->submitted, 1ull, __ATOMIC_RELAXED);
   dp.st.txBytes += length;
   if (length >= 14 && frame[12] == 0x88 && frame[13] == 0x8e) ++dp.st.txEapol;
+  return true;
+}
+
+inline bool dpSend(Dp &dp, const ChipIo &io, const uint8_t *frame, uint32_t length)
+{
+  if (!dpStageTx(dp, frame, length)) return false;
+  dpPublishTx(dp, io);
   return true;
 }
 

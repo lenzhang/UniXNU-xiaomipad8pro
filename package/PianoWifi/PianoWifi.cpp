@@ -7554,7 +7554,9 @@ bool level8Transmit()
   if (radioStopping() || !gUserControl.allowed(gUserControl.read()) || !staLinkLive(gSta)) return false;
   NetQueue &queue = gTransport->txQueue;
   unsigned freed = 0;
+  uint64_t began = 0;
   for (; freed < kNetTxTurnBudget; ++freed) {
+    if (dpTxPublishDue(gDp, gDp.txUnpublished ? nowUs() - began : 0)) dpPublishTx(gDp, gChipIo);
     IOLockLock(gTxLock);
     const NetFrame *f = netQueuePeek(queue);
     if (!f) {
@@ -7570,11 +7572,13 @@ bool level8Transmit()
       IOLockUnlock(gTxLock);
       continue;
     }
-    const bool sent = dpSend(gDp, gChipIo, f->bytes, f->length);
+    if (!gDp.txUnpublished) began = nowUs();
+    const bool sent = dpStageTx(gDp, f->bytes, f->length);
     if (sent) netQueuePop(queue, true);
     IOLockUnlock(gTxLock);
     if (!sent) break;   // no buffer or no ring entry: the completions of the next turn free them
   }
+  dpPublishTx(gDp, gChipIo);
   if (freed) netTellSent();   // the ring gave a slot back (once this turn): en0's pull may go on (piano-wifi-tx-pull)
   return freed == kNetTxTurnBudget;
 }
