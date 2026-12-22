@@ -104,7 +104,7 @@ int main(int argc, char **argv)
         char *end;
         errno = 0;
         count = strtoull(argv[1], &end, 10);
-        if (argc > 3 || !count || !*argv[1] || *end || *argv[1] == '-' || errno) {
+        if (argc > 3 || !count || argv[1][0] < '0' || argv[1][0] > '9' || *end || errno) {
             fprintf(stderr, "usage: %s [reads [same-boot-reference.txt]]\n", argv[0]);
             return 2;
         }
