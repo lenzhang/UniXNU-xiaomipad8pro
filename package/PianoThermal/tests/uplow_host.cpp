@@ -1,233 +1,24 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Host tests of TsensIrq.h, the TSENS upper/lower threshold interrupts (piano-thermal-irq=1), against a model of the four
-// controllers (thresholds compared with each sensor's temperature, TM_Sn_STATUS's UPPER/LOWER bits, the up/low mask and clear, an
-// optional status latch, TM_INT_EN) and of a level-triggered line that calls the handler while it is up, unmasked, attached and
-// delivered (and not while the thread holds the mask lock):
+// Host tests of Trips.h (each sensor's trips and its threshold window) and TsensIrq.h (the TSENS upper/lower threshold interrupts,
+// piano-thermal-irq) against the model of the controllers and their level lines in TsensModel.h:
 //   - the encoders and the handler's decision (service): what is masked and cleared, strays;
-//   - the start: the quiet masks, the TM_INT_EN fix-up, the proof on every controller, the arming (windows, states, masks);
-//   - the tier transitions on interrupts: rest (relaxed base, warm and fast-clock rules stood down), the fast hold, today's tiers
-//     while a sensor is high, back to rest on the lower interrupt, no interrupt inside the hysteresis;
-//   - the fallbacks: a proof that never interrupts, misses (suspect, grace, three in a row; a delivery in between resets the run),
-//     a line stuck up (the storm guard), a stuck status (the thread's rate guard); each logged once, everything back as found;
-//   - suspend: lower masked with the upper armed, no miss for a cool-down while suspended, the masks back at finish;
-//   - the synthetic test (piano-thermal-irq-test): pass, miss, no crossing;
-//   - a record that arrives between the step's take and its mask write stays masked; the writes stay inside the allowlist.
+//   - the windows: every reached set and window against a model written after Linux's thermal core (a threshold per trip that moves
+//     between the trip and its release), over random readings and several sets of limits; every trip is an existing limit;
+//   - the start: the quiet masks, the TM_INT_EN fix-up, the proof on every controller, the arming;
+//   - crossings: one interrupt each, the window moves with the reached trips, none inside the hysteresis, a reading that dithers at a
+//     trip does not storm; a word is written only when it changes; a change of the limits;
+//   - an interrupt that is lost, late, repeated or spurious, a controller that was reset, a dead line (readings and heartbeats),
+//     the end of the path: everything back as found;
+//   - suspend: lower masked with the upper armed, a crossing while masked is seen at the unmask, a heartbeat after the wake;
+//   - the synthetic test (piano-thermal-irq-test); a record that arrives inside a step; the write allowlist; random faults.
 //   uplow_host         run the tests
 //   uplow_host --map   print the controllers' TM addresses and SPIs for tooling/k27/check-tsens-irq.py
 // Build: c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. uplow_host.cpp -o /tmp/uplow_host && /tmp/uplow_host
-#include "TsensIrq.h"
-#include <memory>
-#include <cstdarg>
-#include <cstdio>
-#include <cstring>
-#include <string>
-#include <vector>
-
-using namespace pianothermal;
-using namespace pianothermal::uplow;
+#include "TsensModel.h"
+#include <random>
 
 static int failures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
-
-// ------------------------------------------------------------------------------------------------------------- the model
-struct Model {
-  struct Ctl {
-    int32_t temp[kMaxSensors] = {};
-    bool valid[kMaxSensors] = {};
-    bool stuckUpper[kMaxSensors] = {};
-    uint32_t word[kMaxSensors] = {};
-    uint32_t mask = 0, clear = 0, intEn = 7, latch = 0;
-    bool mapped = true, attached = false, gicOff = false, deliver = true, maskIgnored = false, attachFails = false;
-    uint32_t events = 0;
-    uint64_t handled = 0, strays = 0;
-    pianoirq::StormGuard guard = pianoirq::stormGuard(100, 2000);
-  } ctl[kControllers];
-  // TM_UPPER_LOWER_INT_STATUS: not modelled (reads 0: the line follows the live status), a latch of the unmasked interrupts, or a
-  // raw latch of every violated threshold, masked or not (the hardware's choice is not documented; the handler copes with all three)
-  enum class Latch { none, interrupt, raw } latchMode = Latch::interrupt;
-  bool locked = false, runaway = false, badWrite = false;
-  uint64_t nowMs = 1000;
-  unsigned writes = 0;
-  std::vector<std::string> notes;
-
-  Model()
-  {
-    for (unsigned c = 0; c < kControllers; ++c)
-      for (unsigned s = 0; s < kMap[c].count; ++s) {
-        ctl[c].temp[s] = 400;
-        ctl[c].valid[s] = true;
-        ctl[c].word[s] = 0x5a000000u | encodeUpperLower(-400, 1200);   // found: bits above the fields, a wide window
-      }
-  }
-  void all(int32_t deci)
-  {
-    for (unsigned c = 0; c < kControllers; ++c)
-      for (unsigned s = 0; s < kMap[c].count; ++s) ctl[c].temp[s] = deci;
-    settle();
-  }
-  void set(unsigned c, unsigned s, int32_t deci)
-  {
-    ctl[c].temp[s] = deci;
-    settle();
-  }
-  uint32_t statusOf(unsigned c, unsigned s) const
-  {
-    const Ctl &k = ctl[c];
-    const Thresholds th = decodeThresholds(k.word[s], 0);
-    uint32_t v = uint32_t(k.temp[s]) & 0xfff;
-    if (k.valid[s]) v |= kStatusValid;
-    if (k.temp[s] >= th.upperDeci || k.stuckUpper[s]) v |= kStatusUpper;
-    if (k.temp[s] <= th.lowerDeci) v |= kStatusLower;
-    return v;
-  }
-  uint32_t violated(unsigned c) const
-  {
-    uint32_t v = 0;
-    for (unsigned s = 0; s < kMap[c].count; ++s) v |= violatedBits(statusOf(c, s), s);
-    return v;
-  }
-  bool asserted(unsigned c) const
-  {
-    const Ctl &k = ctl[c];
-    if ((k.intEn & 7) != 7) return false;
-    if (k.maskIgnored) return true;
-    return (((latchMode != Latch::none ? k.latch : 0u) | violated(c)) & ~k.mask & ourBits(kMap[c].count)) != 0;
-  }
-  void convert(unsigned c)
-  {
-    if (latchMode == Latch::interrupt) ctl[c].latch |= violated(c) & ~ctl[c].clear & ~ctl[c].mask;
-    else if (latchMode == Latch::raw) ctl[c].latch |= violated(c) & ~ctl[c].clear;
-  }
-  uint32_t read(unsigned c, uint32_t off)
-  {
-    const Ctl &k = ctl[c];
-    if (!k.mapped) return 0xffffffffu;
-    if (off == kTmIntEn) return k.intEn;
-    if (off == kTmUpLowIntStatus) return latchMode != Latch::none ? k.latch : 0;
-    if (off == kTmUpLowIntClear) return k.clear;
-    if (off == kTmUpLowIntMask) return k.mask;
-    if (off >= kTmUpLowThreshold && off < kTmUpLowThreshold + 4 * kMaxSensors) return k.word[(off - kTmUpLowThreshold) / 4];
-    if (off >= kTmStatus && off < kTmStatus + 4 * kMaxSensors) return statusOf(c, (off - kTmStatus) / 4);
-    return 0;
-  }
-  void write(unsigned c, uint32_t off, uint32_t v)
-  {
-    Ctl &k = ctl[c];
-    ++writes;
-    if (off == kTmIntEn) k.intEn = v;
-    else if (off == kTmUpLowIntClear) {
-      k.clear = v;
-      k.latch &= ~v;
-    } else if (off == kTmUpLowIntMask) k.mask = v;
-    else if (off >= kTmUpLowThreshold && off < kTmUpLowThreshold + 4 * kMaxSensors && (off & 3) == 0) k.word[(off - kTmUpLowThreshold) / 4] = v;
-    else badWrite = true;   // the critical thresholds/interrupts, SROT, anything else: never
-    convert(c);
-    if (!locked) pump();
-  }
-  void settle()
-  {
-    for (unsigned c = 0; c < kControllers; ++c) convert(c);
-    if (!locked) pump();
-  }
-  // The level line: the handler runs while a controller's line is up, attached, enabled at the GIC and delivered.
-  void pump()
-  {
-    for (unsigned guard = 0; guard < 20000; ++guard) {
-      bool ran = false;
-      for (unsigned c = 0; c < kControllers; ++c) {
-        Ctl &k = ctl[c];
-        if (!k.attached || k.gicOff || !k.deliver || !asserted(c)) continue;
-        handler(c);
-        ran = true;
-      }
-      if (!ran) return;
-    }
-    runaway = true;
-  }
-  void handler(unsigned c);
-  void advance(uint64_t ms)
-  {
-    nowMs += ms;
-    settle();
-  }
-};
-
-static Model *gModel;
-static Model::Latch gLatch = Model::Latch::interrupt;
-static uint32_t regRead(void *, unsigned c, uint32_t off) { return gModel->read(c, off); }
-static void regWrite(void *, unsigned c, uint32_t off, uint32_t v) { gModel->write(c, off, v); }
-static const Regs kRegs = {nullptr, regRead, regWrite};
-
-// The kernel handler's shape (PianoThermalIrq.cpp): service under the lock, record and wake, or count a stray (storm guard).
-void Model::handler(unsigned c)
-{
-  Ctl &k = ctl[c];
-  const Serviced sv = service(kRegs, c, kMap[c].count);
-  if (sv.bits) {
-    k.events |= sv.bits;
-    ++k.handled;
-    return;
-  }
-  ++k.strays;
-  if (k.guard.stray(nowMs)) k.gicOff = true;
-}
-
-static bool envMapped(void *, unsigned c) { return gModel->ctl[c].mapped; }
-static uintptr_t envLock(void *)
-{
-  gModel->locked = true;
-  return 0;
-}
-static void envUnlock(void *, uintptr_t)
-{
-  gModel->locked = false;
-  gModel->pump();
-}
-static uint32_t envTake(void *, unsigned c)
-{
-  const uint32_t e = gModel->ctl[c].events;
-  gModel->ctl[c].events = 0;
-  return e;
-}
-static bool envWait(void *, unsigned c, uint32_t bits, uint32_t ms)
-{
-  for (uint32_t t = 0; t <= ms; ++t) {
-    gModel->pump();
-    if (gModel->ctl[c].events & bits) {
-      gModel->ctl[c].events = 0;
-      return true;
-    }
-    gModel->nowMs += 1;
-  }
-  return false;
-}
-static bool envAttach(void *, unsigned c)
-{
-  if (gModel->ctl[c].attachFails) return false;
-  gModel->ctl[c].attached = true;
-  gModel->pump();
-  return true;
-}
-static bool envLineLive(void *, unsigned c) { return !gModel->ctl[c].gicOff; }
-static void envDisable(void *, unsigned c) { gModel->ctl[c].gicOff = true; }
-static uint64_t envCount(void *, unsigned c) { return gModel->ctl[c].handled; }
-static uint64_t envNow(void *) { return gModel->nowMs; }
-static void envNote(void *, const char *fmt, ...)
-{
-  auto line = std::make_unique<char[]>(600);
-  va_list ap;
-  va_start(ap, fmt);
-  vsnprintf(line.get(), 600, fmt, ap);
-  va_end(ap);
-  gModel->notes.emplace_back(line.get());
-  if (std::getenv("UPLOW_VERBOSE")) std::printf("  %s\n", line.get());
-}
-static const Env kEnv = {nullptr, kRegs, envMapped, envLock, envUnlock, envTake, envWait, envAttach, envLineLive, envDisable, envCount,
-                         envNow, envNote};
-
-static uint32_t ioRead(void *, unsigned c, uint32_t off) { return gModel->read(c, off); }
-static bool ioMapped(void *, unsigned c) { return gModel->ctl[c].mapped; }
-static const TsensIo kIo = {nullptr, ioRead, ioMapped};
 
 static unsigned notesWith(const char *what)
 {
@@ -237,28 +28,50 @@ static unsigned notesWith(const char *what)
   return n;
 }
 
-// One scene: the model, a Monitor and the machine, polled like PianoThermal.cpp's loop.
+// The limits as shipped: Policy's, the 95 C junction with the full table's 87 C release, the gate 80 / 90, no boost.
+static trips::Limits shipped()
+{
+  const PolicyConfig pc;
+  trips::Limits in;
+  in.warmDeci = pc.warmDeci;
+  in.warmHystDeci = pc.warmHystDeci;
+  in.criticalMarginDeci = 0;
+  in.criticalHystDeci = pc.criticalHystDeci;
+  in.junction = cpuJunctionTrips({}, 95, true, 870);
+  in.gateOpenDeci = 800;
+  in.gateEndDeci = 900;
+  return in;
+}
+
+// One scene: the model, a Monitor and the machine, stepped like PianoThermal.cpp's passSweep.
 struct Scene {
   Model model;
   Monitor m;
   Machine mc;
   Config cfg;
+  trips::Table table;
   Scene()
   {
     gModel = &model;
     model.latchMode = gLatch;
+    trips::build(table, shipped());
   }
   bool start()
   {
     mc.configure(cfg);
     m.poll(kIo);
-    return mc.start(kEnv, m, model.nowMs);
+    return mc.start(kEnv, m, table, model.nowMs);
   }
   void poll(uint64_t afterMs = 0)
   {
     if (afterMs) model.advance(afterMs);
     m.poll(kIo);
-    mc.step(kEnv, m, model.nowMs);
+    mc.step(kEnv, m, table, model.nowMs);
+  }
+  void limits(const trips::Limits &in)
+  {
+    trips::build(table, in);
+    mc.retrip(kEnv, m, table);
   }
   uint64_t handled() const
   {
@@ -266,14 +79,24 @@ struct Scene {
     for (const Model::Ctl &k : model.ctl) n += k.handled;
     return n;
   }
+  trips::Window armed(unsigned c, unsigned s) const
+  {
+    const Thresholds th = decodeThresholds(model.ctl[c].word[s], 0);
+    return {th.lowerDeci, th.upperDeci};
+  }
+  // interrupts since `before` that were not a heartbeat's
+  uint64_t since(uint64_t before, uint64_t beats) const { return handled() - before - (mc.beats() - beats); }
 };
+static bool is(trips::Window w, int32_t low, int32_t high) { return w.low == low && w.high == high; }
+constexpr int32_t kNoLow = trips::kMinDeci, kNoHigh = trips::kMaxDeci;
 
 // ------------------------------------------------------------------------------------------------------------- tests
 [[gnu::noinline]] static void testEncoders()
 {
   CHECK(thresholdWord(0xab000000u | 0x123456u, 700, 850) == (0xab000000u | (850u << 12) | 700u));
-  const Thresholds wide = decodeThresholds(thresholdWord(0, -500, 1300), 0);
-  CHECK(wide.lowerDeci == kTripMinDeci && wide.upperDeci == kTripMaxDeci);
+  const Thresholds wide = decodeThresholds(thresholdWord(0, -5000, 5000), 0);
+  CHECK(wide.lowerDeci == -2040 && wide.upperDeci == 2040);   // Linux tsens-v2.c trip_min_temp / trip_max_temp
+  CHECK(decodeThresholds(thresholdWord(0, -50, 1250), 0).upperDeci == 1250);   // the critical trip is not clamped away
   CHECK(decodeThresholds(thresholdWord(0, -50, 470), 0).lowerDeci == -50);
   CHECK(ourBits(15) == 0x7fff7fffu && ourBits(16) == 0xffffffffu && ourBits(7) == 0x007f007fu);
   CHECK(violatedBits(kStatusUpper | kStatusValid | 0x352, 3) == upperBit(3));
@@ -299,14 +122,127 @@ struct Scene {
   CHECK(!model.badWrite);
 }
 
+// The specification, written after Linux drivers/thermal/thermal_core.c (thermal_zone_handle_trips, handle_thermal_trip): every trip
+// has a threshold; crossed on the way up at the threshold, which then falls by the hysteresis; crossed on the way down under it,
+// which puts it back. The window: one unit under the highest crossed threshold, the lowest threshold not crossed.
+struct LinuxZone {
+  struct T { int32_t temperature, hysteresis, threshold; bool crossed; };
+  std::vector<T> trips;
+  int32_t low = -1000000, high = 1000000;
+  void add(int32_t temperature, int32_t release) { trips.push_back({temperature, temperature - release, temperature, false}); }
+  void update(int32_t temperature)
+  {
+    for (T &t : trips) {
+      if (!t.crossed && temperature >= t.threshold) {
+        t.crossed = true;
+        t.threshold = t.temperature - t.hysteresis;
+      } else if (t.crossed && temperature < t.threshold) {
+        t.crossed = false;
+        t.threshold = t.temperature;
+      }
+    }
+    low = -1000000;
+    high = 1000000;
+    for (const T &t : trips) {
+      if (t.crossed && t.threshold - 1 > low) low = t.threshold - 1;
+      if (!t.crossed && t.threshold < high) high = t.threshold;
+    }
+    if (low < -2040) low = -2040;    // tsens_v2_feat, tsens_set_trips
+    if (high > 2040) high = 2040;
+  }
+};
+
+static std::unique_ptr<std::mt19937> gRng;   // 2.5 KB: not on a stack
+
+[[gnu::noinline]] static void testSensorWindows(const trips::Limits &in, const trips::Table &table, unsigned c, unsigned s)
+{
+  const trips::List &l = table.list[c][s];
+  const Sensor &sn = kMap[c].sensors[s];
+  LinuxZone zone;
+  unsigned roles = 0;
+  for (unsigned i = 0; i < l.count; ++i) {
+    CHECK(l.trip[i].release < l.trip[i].deci && !(roles & l.trip[i].bit()));
+    roles |= l.trip[i].bit();
+    zone.add(l.trip[i].deci, l.trip[i].release);
+  }
+  // the consumers' own numbers: nothing here is a new temperature
+  const auto at = [&](trips::Role r) -> const trips::Trip * {
+    for (unsigned i = 0; i < l.count; ++i)
+      if (l.trip[i].role == r) return &l.trip[i];
+    return nullptr;
+  };
+  CHECK(at(trips::Role::warm) && at(trips::Role::warm)->deci == 850 && at(trips::Role::warm)->release == 800);
+  CHECK(at(trips::Role::critical) && at(trips::Role::critical)->deci == 1250 && at(trips::Role::critical)->release == 1200 &&
+        at(trips::Role::critical)->polled);
+  const trips::Trip *limit = at(trips::Role::limit);
+  CHECK(limit && limit->polled);
+  if (trips::isCpuZone(c, s)) {
+    CHECK(limit->deci == sensorHot(sn, in.junction) && limit->release == sensorRelease(sn, in.junction));
+    CHECK(at(trips::Role::cut) && at(trips::Role::cut)->deci == 1150 && at(trips::Role::cut)->polled);
+    CHECK(at(trips::Role::gate) && at(trips::Role::gate)->deci == 900 && at(trips::Role::gate)->release == 800);
+    CHECK(!at(trips::Role::boostStep) == !in.boostStepDeci && !at(trips::Role::second) == !in.proportional);
+  } else if (trips::isGpuDie(c, s)) {
+    CHECK(limit->deci == 950 && limit->release == 900 && at(trips::Role::second)->deci == 1050);
+  } else {
+    CHECK(limit->deci == (passiveOf(sn) < 1200 ? passiveOf(sn) : 1200));
+  }
+  int32_t d = 300;
+  uint8_t reached = 0;
+  bool same = true;
+  for (unsigned step = 0; step < 4000; ++step) {
+    const unsigned kind = (*gRng)() % 16;
+    if (kind == 0) d = int32_t((*gRng)() % 1500) - 100;
+    else d += int32_t((*gRng)() % 61) - 30;
+    if (kind == 1 && l.count) d = l.trip[(*gRng)() % l.count].deci - int32_t((*gRng)() % 2);      // right at a trip
+    if (kind == 2 && l.count) d = l.trip[(*gRng)() % l.count].release - int32_t((*gRng)() % 2);   // ... at a release
+    zone.update(d);
+    reached = trips::reach(l, reached, d);
+    const trips::Window w = trips::window(l, reached);
+    same = same && w.low == zone.low && w.high == zone.high && d > w.low && d < w.high;
+    for (unsigned i = 0; i < l.count; ++i) same = same && zone.trips[i].crossed == bool(reached & l.trip[i].bit());
+  }
+  CHECK(same);
+}
+
+[[gnu::noinline]] static void testLimitsWindows(const trips::Limits &in)
+{
+  auto table = std::make_unique<trips::Table>();
+  trips::build(*table, in);
+  for (unsigned c = 0; c < kControllers; ++c)
+    for (unsigned s = 0; s < kMap[c].count; ++s) testSensorWindows(in, *table, c, s);
+}
+
+[[gnu::noinline]] static void testWindows()
+{
+  gRng = std::make_unique<std::mt19937>(1223);
+  const auto sets = std::make_unique<trips::Limits[]>(6);   // as shipped, 105 C, the boot boost, the junction loop, 85 C, no rung
+  for (unsigned i = 0; i < 6; ++i) sets[i] = shipped();
+  sets[1].junction = cpuJunctionTrips({}, 105, true, 0);
+  sets[2].boostStepDeci = 880;
+  sets[2].boostEndDeci = 900;
+  sets[3].proportional = true;
+  sets[4].junction = cpuJunctionTrips({}, 85, true, 870);
+  sets[5].junction = {};
+  for (unsigned i = 0; i < 6; ++i) testLimitsWindows(sets[i]);
+  // the boot boost's trips go when it is over, and a limit that moves keeps what is reached under it
+  auto t = std::make_unique<trips::Table>();
+  trips::build(*t, sets[2]);
+  const unsigned zone = kMap[0].cpuFirst;
+  uint8_t r = trips::reach(t->list[0][zone], 0, 905);
+  CHECK(is(trips::window(t->list[0][zone], r), 849, 950));   // boost end 90 / 85, junction 95 next
+  trips::build(*t, shipped());
+  r = trips::reach(t->list[0][zone], r, 905);
+  CHECK(is(trips::window(t->list[0][zone], r), 799, 950));
+  CHECK(shipped() == shipped() && !(shipped() == sets[1]) && !(shipped() == sets[2]) && !(shipped() == sets[3]));
+}
+
 [[gnu::noinline]] static void testStart()
 {
   auto scStorage = std::make_unique<Scene>();
   auto &sc = *scStorage;
   sc.model.ctl[0].intEn = 0;                       // the boot stages left the enables off on tsens0
-  sc.model.ctl[1].temp[2] = 900;                   // hot at the start
+  sc.model.ctl[1].temp[2] = 910;                   // hot at the start: past warm and the gate
   sc.model.ctl[3].valid[5] = false;                // never VALID: not armed
-  for (unsigned i = 0; i < kReadTries; ++i) {}     // (the Monitor retries VALID kReadTries times)
   CHECK(sc.start());
   CHECK(sc.mc.live());
   CHECK(!sc.model.runaway && !sc.model.badWrite);
@@ -314,169 +250,328 @@ struct Scene {
     CHECK(sc.model.ctl[c].attached && !sc.model.ctl[c].gicOff);
     CHECK(sc.model.ctl[c].handled == 2);           // the proof: one upper, one lower interrupt
     CHECK(sc.model.ctl[c].intEn == 7);
+    CHECK((sc.model.ctl[c].mask & ourBits(kMap[c].count)) == (c == 3 ? (upperBit(5) | lowerBit(5)) : 0u));   // both sides armed
   }
-  CHECK(sc.model.ctl[0].word[1] == (0x5a000000u | encodeUpperLower(700, 850)));   // bits above the fields kept
-  CHECK(sc.model.ctl[3].word[5] == (0x5a000000u | encodeUpperLower(-400, 1200)));  // not armed: as found
+  CHECK(sc.model.ctl[0].word[1] == (0x5a000000u | encodeUpperLower(-2040, 850)));   // bits above the fields kept
+  CHECK(sc.model.ctl[3].word[5] == (0x5a000000u | encodeUpperLower(kFoundLower, kFoundUpper)));  // not armed: as found
+  CHECK(is(sc.armed(1, 2), 799, 950));
   CHECK(sc.mc.armed(3) == (0x1ff & ~(1u << 5)) && sc.mc.armed(0) == 0x7fff && sc.mc.armed(2) == 0xffff);
-  // masks: low sensors' upper unmasked, lower masked; the hot one the reverse; the unarmed one both masked
-  CHECK((sc.model.ctl[0].mask & ourBits(15)) == 0x00007fffu);
-  CHECK(sc.mc.high(1) == (1u << 2));
-  CHECK((sc.model.ctl[1].mask & ourBits(7)) == ((0x7fu & ~(1u << 2)) | (upperBit(2))));
-  CHECK((sc.model.ctl[3].mask & ourBits(9)) == (0x1ffu | upperBit(5)));
   CHECK(notesWith("proof on s") == 4 && notesWith("uplow: live: 46 sensors armed on 4 controllers") == 1);
   CHECK(notesWith("int-en set to 7") == 1);
-  CHECK(!sc.mc.rest());                            // tsens1 s2 is above the upper threshold
+  CHECK(!sc.mc.rest() && sc.mc.crossed() && !sc.mc.polled());
+  CHECK(!sc.mc.trusted());                         // a sensor without an interrupt
   for (unsigned c = 0; c < kControllers; ++c) CHECK(!sc.model.asserted(c));
   // a second start is refused
-  CHECK(!sc.mc.start(kEnv, sc.m, sc.model.nowMs) && sc.mc.live());
+  CHECK(!sc.mc.start(kEnv, sc.m, sc.table, sc.model.nowMs) && sc.mc.live());
+  // the late sensor is armed by the first sweep that reads it
+  sc.model.ctl[3].valid[5] = true;
+  sc.model.set(3, 5, 870);
+  sc.poll(100);
+  CHECK(sc.mc.armed(3) == 0x1ff && is(sc.armed(3, 5), 799, 1050) && sc.mc.trusted());
 }
 
-[[gnu::noinline]] static void testTiers()
+[[gnu::noinline]] static void testCrossings()
 {
   auto scStorage = std::make_unique<Scene>();
   auto &sc = *scStorage;
   CHECK(sc.start());
   sc.poll(1000);
-  CHECK(sc.mc.rest());
-  const uint64_t t0 = sc.model.nowMs;
-  CHECK(sc.mc.tier(Poll::warm, Poll::base, t0) == Poll::base);   // the warm tier stands down at rest
-  CHECK(sc.mc.tier(Poll::fast, Poll::base, t0) == Poll::base);   // and so does the fast-clock rule (the caller's atRest tier)
-  CHECK(sc.mc.tier(Poll::fast, Poll::fast, t0) == Poll::fast);   // a thermally limited cluster stays fast
-  CHECK(sc.mc.baseMs(1000) == 5000 && sc.mc.baseMs(8000) == 8000);
-  // 71..84 C: no interrupt (under the upper threshold), still at rest
-  const uint64_t before = sc.handled();
-  sc.model.set(0, 7, 840);
-  sc.poll(5000);
-  CHECK(sc.handled() == before && sc.mc.rest());
-  // 86 C: the upper interrupt, the fast hold, then today's tiers while it is high
-  sc.model.set(0, 7, 860);
-  CHECK(sc.handled() == before + 1);
+  CHECK(sc.mc.rest() && sc.mc.trusted() && is(sc.armed(0, 7), kNoLow, 850));
+  // up to 84.9 C: no interrupt
+  uint64_t before = sc.handled(), beats = sc.mc.beats();
+  sc.model.set(0, 7, 849);
+  CHECK(sc.since(before, beats) == 0);
+  // each trip on the way up: one interrupt, the next window
+  struct Row { int32_t deci, low, high; bool polled; };
+  for (const Row &r : {Row{850, 799, 900, false}, Row{905, 799, 950, false}, Row{950, 869, 1150, true}, Row{1150, 1099, 1250, true},
+                       Row{1250, 1199, kNoHigh, true}}) {
+    before = sc.handled();
+    sc.model.set(0, 7, r.deci);
+    CHECK(sc.handled() == before + 1);
+    sc.poll(1);
+    CHECK(is(sc.armed(0, 7), r.low, r.high) && sc.mc.polled() == r.polled && sc.mc.crossed() && !sc.mc.rest());
+    sc.model.set(0, 7, r.deci + 5);          // inside the window: nothing
+    sc.poll(1);
+    CHECK(sc.handled() == before + 1);
+  }
+  // and down: at each release
+  for (const Row &r : {Row{1199, 1099, 1250, true}, Row{1099, 869, 1150, true}, Row{869, 799, 950, false}, Row{799, kNoLow, 850, false}}) {
+    before = sc.handled();
+    sc.model.set(0, 7, r.deci + 1);          // still held
+    CHECK(sc.handled() == before);
+    sc.model.set(0, 7, r.deci);
+    CHECK(sc.handled() == before + 1);
+    sc.poll(1);
+    CHECK(is(sc.armed(0, 7), r.low, r.high) && sc.mc.polled() == r.polled);
+  }
+  CHECK(sc.mc.rest() && sc.mc.upperEvents() == 5 && sc.mc.lowerEvents() == 4);
+  CHECK(sc.mc.misses() == 0 && sc.mc.spurious() == 0);
+  CHECK(notesWith("tsens0 s7 cpu-0-3-0 upper interrupt at 85.0 C (threshold 85.0 C, event 1): window 79.9..90.0 C") == 1);
+  // a GPU die sensor and one with neither consumer
+  sc.model.set(2, 3, 960);
+  sc.model.set(3, 2, 1060);
   sc.poll(1);
-  CHECK(sc.mc.high(0) == (1u << 7) && sc.mc.holding(sc.model.nowMs) && !sc.mc.rest());
-  CHECK(sc.mc.tier(Poll::warm, Poll::base, sc.model.nowMs) == Poll::fast);
-  CHECK(sc.mc.baseMs(1000) == 1000);
-  CHECK((sc.model.ctl[0].mask & upperBit(7)) && !(sc.model.ctl[0].mask & lowerBit(7)));
-  CHECK(notesWith("tsens0 s7 cpu-0-3-0 upper interrupt at 86.0 C") == 1);
-  sc.poll(1001);
-  CHECK(!sc.mc.holding(sc.model.nowMs) && sc.mc.tier(Poll::warm, Poll::base, sc.model.nowMs) == Poll::warm);
-  // cooling inside the hysteresis: no interrupt; under 70 C: the lower one, at rest again
-  sc.model.set(0, 7, 750);
-  sc.poll(250);
-  CHECK(sc.handled() == before + 1 && sc.mc.high(0));
-  sc.model.set(0, 7, 698);
-  CHECK(sc.handled() == before + 2);
-  sc.poll(250);
-  CHECK(!sc.mc.high(0) && sc.mc.rest() && sc.mc.baseMs(1000) == 5000);
-  CHECK(notesWith("lower interrupt at 69.8 C") == 1 && notesWith("at rest again") == 1);
-  CHECK(sc.mc.upperEvents() == 1 && sc.mc.lowerEvents() == 1 && sc.mc.misses() == 0 && sc.mc.spurious() == 0);   // the proof's are its own
-  // and up again: the same path
-  sc.model.set(2, 3, 870);
-  sc.poll(1);
-  CHECK(sc.mc.high(2) == (1u << 3) && sc.mc.holding(sc.model.nowMs));
-  // a sensor that was not armed (no reading at the start) keeps today's polling from 70 C
-  auto uStorage = std::make_unique<Scene>();
-  auto &u = *uStorage;
-  u.model.ctl[2].valid[9] = false;
-  CHECK(u.start());
-  u.model.ctl[2].valid[9] = true;
-  u.model.set(2, 9, 720);
-  u.poll(1000);
-  CHECK(!u.mc.rest() && u.mc.tier(Poll::warm, Poll::base, u.model.nowMs) == Poll::warm);
-  // the governor's tick is never relaxed
-  auto gStorage = std::make_unique<Scene>();
-  auto &g = *gStorage;
-  g.cfg.governing = true;
-  CHECK(g.start());
-  g.poll(100);
-  CHECK(g.mc.rest() && g.mc.baseMs(100) == 100);
-  CHECK(notesWith("at rest the base stays the governor's tick") == 1);
-  CHECK(!sc.model.runaway && !sc.model.badWrite && !u.model.badWrite);
+  CHECK(is(sc.armed(2, 3), 899, 1050) && sc.mc.polled());
+  CHECK(is(sc.armed(3, 2), 999, 1250));
+  CHECK(!sc.model.runaway && !sc.model.badWrite);
 }
 
-[[gnu::noinline]] static void testIdleSweeps()
+// A reading that dithers by 0.1 C around a trip: an interrupt already counts as the crossing, so there is one and not one per
+// conversion; and nothing is written while nothing changes.
+[[gnu::noinline]] static void testDither()
 {
   auto scStorage = std::make_unique<Scene>();
   auto &sc = *scStorage;
-  sc.cfg.governing = true;
   CHECK(sc.start());
-  CHECK(sc.mc.fullUpperCoverage(850));
-  CHECK(!sc.mc.fullUpperCoverage(849));
-  CHECK(sensorSweepPeriodMs(100, true, Poll::base, Poll::base, true, sc.mc.fullUpperCoverage(850), true) == 250);
-  CHECK(sensorSweepPeriodMs(300, true, Poll::base, Poll::base, true, true, true) == 300);
-  CHECK(sensorSweepPeriodMs(100, false, Poll::base, Poll::base, true, true, true) == 100);
-  CHECK(sensorSweepPeriodMs(100, true, Poll::clock, Poll::base, true, true, true) == 100);
-  CHECK(sensorSweepPeriodMs(100, true, Poll::warm, Poll::base, true, true, true) == 100);
-  CHECK(sensorSweepPeriodMs(100, true, Poll::base, Poll::base, false, true, true) == 100);
-  CHECK(sensorSweepPeriodMs(100, true, Poll::base, Poll::base, true, false, true) == 100);
-  CHECK(sensorSweepPeriodMs(100, true, Poll::base, Poll::base, true, true, false) == 100);
-  CHECK(sensorSweepPeriodMs(5, true, Poll::base, Poll::fast, true, true, true) == 5);
-  CHECK(sc.mc.suspendPrepare(kEnv) == 4 && !sc.mc.fullUpperCoverage(850));
-  CHECK(sc.mc.suspendFinish(kEnv) && sc.mc.fullUpperCoverage(850));
+  sc.poll(1000);
+  const uint64_t before = sc.handled(), writes = sc.mc.windowWrites();
+  for (unsigned i = 0; i < 200; ++i) {
+    sc.model.set(0, 7, 850);
+    sc.model.set(0, 7, 849);                 // gone again before the thread reads it
+    sc.poll(2);
+  }
+  CHECK(sc.handled() == before + 1 && sc.mc.live() && sc.mc.spurious() == 0 && is(sc.armed(0, 7), 799, 900));
+  CHECK(sc.mc.windowWrites() == writes + 1);
+  // the way down the same: at the release and back
+  for (unsigned i = 0; i < 200; ++i) {
+    sc.model.set(0, 7, 799);
+    sc.model.set(0, 7, 800);
+    sc.poll(2);
+  }
+  CHECK(sc.handled() == before + 2 && sc.mc.spurious() == 0 && is(sc.armed(0, 7), kNoLow, 850));
+  CHECK(sc.mc.windowWrites() == writes + 2);
+  // steady: no register write but the heartbeat's own two words and masks
+  const unsigned all = sc.model.writes;
+  for (unsigned i = 0; i < 10; ++i) sc.poll(100);
+  CHECK(sc.model.writes == all);
+}
+
+// The limits move (the hot row, a skin rung): only the changed windows are written, and a sensor already past its new trip
+// interrupts at the write.
+[[gnu::noinline]] static void testRetrip()
+{
+  auto scStorage = std::make_unique<Scene>();
+  auto &sc = *scStorage;
+  CHECK(sc.start());
+  sc.poll(1000);
   sc.model.set(0, 7, 860);
   sc.poll(1);
-  CHECK(!sc.mc.fullUpperCoverage(850) && sc.mc.holding(sc.model.nowMs));
-  sc.model.set(0, 7, 690);
+  CHECK(is(sc.armed(0, 7), 799, 900));
+  uint64_t writes = sc.mc.windowWrites();
+  sc.limits(shipped());                      // the same limits: nothing
+  CHECK(sc.mc.windowWrites() == writes);
+  trips::Limits in = shipped();
+  in.junction = cpuJunctionTrips({}, 85, false, 0);   // the deepest skin rung: 85 / 77
+  const uint64_t before = sc.handled();
+  sc.limits(in);
+  CHECK(sc.mc.polled() && is(sc.armed(0, 7), 799, 900));   // 86 C: warm and the junction are reached
+  CHECK(sc.mc.windowWrites() == writes && sc.handled() == before);
+  // the reading the lists were rebuilt from is old: the die has passed the new trip since
+  sc.limits(shipped());
+  writes = sc.mc.windowWrites();
+  sc.model.ctl[1].temp[2] = 845;
+  sc.model.settle();
+  in.junction = cpuJunctionTrips({}, 84, false, 0);
+  sc.limits(in);
+  CHECK(sc.handled() == before + 1);         // at the write of the new word
   sc.poll(1);
-  CHECK(sc.mc.fullUpperCoverage(850) && sc.mc.holding(sc.model.nowMs));
-
-  auto partialStorage = std::make_unique<Scene>();
-  auto &partial = *partialStorage;
-  partial.model.ctl[2].valid[9] = false;
-  CHECK(partial.start() && partial.mc.rest() && !partial.mc.fullUpperCoverage(850));
+  CHECK(sc.mc.polled() && is(sc.armed(1, 2), 759, 850) && sc.mc.misses() == 0 && sc.mc.spurious() == 0);
+  CHECK(!sc.model.runaway && !sc.model.badWrite);
 }
 
 [[gnu::noinline]] static void testMisses()
 {
   auto scStorage = std::make_unique<Scene>();
   auto &sc = *scStorage;
+  sc.cfg.beatMs = 1000000;                  // readings only: the heartbeat has its own test
   CHECK(sc.start());
   sc.poll(1000);
   sc.model.ctl[2].deliver = false;          // the hypervisor stops delivering SPI 773
-  sc.model.set(2, 3, 860);                  // 1 C past: not yet suspect
-  sc.poll(5000);
-  CHECK(sc.mc.rest());
-  sc.model.set(2, 3, 880);                  // 3 C past: suspect, fast polls
-  sc.poll(5000);
-  CHECK(!sc.mc.rest() && sc.mc.holding(sc.model.nowMs) && sc.mc.misses() == 0);
-  sc.poll(10);
-  CHECK(sc.mc.misses() == 0);
-  sc.poll(50);                              // the grace is over: a miss, the poll makes it high
-  CHECK(sc.mc.misses() == 1 && sc.mc.high(2) == (1u << 3) && notesWith("uplow: MISSED: tsens2 s3 gpuss2 at 88.0 C >= 85.0 C") == 1);
-  // a delivered interrupt in between resets the run
+  sc.model.set(2, 3, 860);                  // past the window, no interrupt: read on at once, not yet a miss
+  sc.poll(100);
+  CHECK(sc.mc.unexplained() && !sc.mc.rest() && sc.mc.misses() == 0 && sc.mc.trusted());
+  sc.poll(60);                              // 1 C past only: the interrupt may still be on its way
+  CHECK(sc.mc.misses() == 0 && sc.mc.unexplained());
+  sc.model.set(2, 3, 880);
+  sc.poll(5);
+  CHECK(sc.mc.misses() == 1 && !sc.mc.trusted() && sc.mc.distrusted() == 1u << 2 && !sc.mc.unexplained());
+  CHECK(is(sc.armed(2, 3), 799, 950) && notesWith("uplow: MISSED: tsens2 s3 gpuss2 at 88.0 C >= 85.0 C") == 1);
+  // the same, first seen well past: 50 ms
   sc.model.set(2, 4, 880);
   sc.poll(10);
-  sc.poll(60);
-  CHECK(sc.mc.misses() == 2);
-  sc.model.ctl[2].deliver = true;
-  sc.model.set(0, 1, 870);                  // delivered on SPI 771
+  CHECK(sc.mc.misses() == 1 && sc.mc.unexplained());
+  sc.poll(49);
+  CHECK(sc.mc.misses() == 1);
   sc.poll(1);
-  CHECK(sc.mc.live());
-  sc.model.ctl[2].deliver = false;
+  CHECK(sc.mc.misses() == 2);
+  // an interrupt of another controller resets the run, but not this one's trust; one of its own does
+  sc.model.set(0, 1, 870);
+  sc.poll(1);
+  CHECK(sc.mc.live() && sc.mc.distrusted() == 1u << 2);
+  sc.model.ctl[2].deliver = true;
   sc.model.set(2, 5, 880);
-  sc.poll(10);
-  sc.poll(60);
-  sc.model.set(2, 6, 880);
-  sc.poll(10);
-  sc.poll(60);
-  CHECK(sc.mc.live() && sc.mc.misses() == 4);
-  sc.model.set(2, 7, 880);                  // the third in a row: off
-  sc.poll(10);
-  sc.poll(60);
-  CHECK(sc.mc.phase() == Phase::failed);
+  sc.poll(1);
+  CHECK(sc.mc.trusted() && notesWith("tsens2 works again (an interrupt came)") == 1);
+  sc.model.ctl[2].deliver = false;
+  for (unsigned s : {6u, 7u, 8u}) {         // the third in a row: off
+    CHECK(sc.mc.live());
+    sc.model.set(2, s, 880);
+    sc.poll(10);
+    sc.poll(60);
+  }
+  CHECK(sc.mc.phase() == Phase::failed && sc.mc.misses() == 5);
   CHECK(notesWith("uplow: OFF (3 missed interrupts in a row)") == 1);
   for (unsigned c = 0; c < kControllers; ++c) {
     const Model::Ctl &k = sc.model.ctl[c];
     CHECK((k.mask & ourBits(kMap[c].count)) == ourBits(kMap[c].count) && k.gicOff);
-    for (unsigned s = 0; s < kMap[c].count; ++s) CHECK(k.word[s] == (0x5a000000u | encodeUpperLower(-400, 1200)));
+    for (unsigned s = 0; s < kMap[c].count; ++s) CHECK(k.word[s] == (0x5a000000u | encodeUpperLower(kFoundLower, kFoundUpper)));
   }
-  // today's polling from now on, and nothing more is logged
+  // never trusted again (the guard sweeps run), and nothing more is logged
   const size_t notes = sc.model.notes.size();
   sc.model.set(2, 8, 900);
   sc.poll(1000);
   sc.poll(1000);
-  CHECK(sc.model.notes.size() == notes);
-  CHECK(sc.mc.tier(Poll::warm, Poll::base, sc.model.nowMs) == Poll::warm && sc.mc.baseMs(1000) == 1000);
+  CHECK(sc.model.notes.size() == notes && !sc.mc.trusted() && !sc.mc.crossed() && !sc.mc.polled() && !sc.mc.unexplained());
   CHECK(sc.mc.suspendPrepare(kEnv) == -1 && !sc.mc.suspendFinish(kEnv));
+  CHECK(!sc.model.runaway && !sc.model.badWrite);
+}
+
+// A record and wake-up lost between the handler and the thread: the bit is masked at the controller and nobody knows. The next
+// sweep, whatever brought it, finds the mask different from what it wants and unmasks; the level interrupts again.
+[[gnu::noinline]] static void testLostRecord()
+{
+  for (int32_t to : {851, 905}) {
+    auto scStorage = std::make_unique<Scene>();
+    auto &sc = *scStorage;
+    CHECK(sc.start());
+    sc.poll(1000);
+    sc.model.ctl[0].dropRecords = 1;
+    sc.model.set(0, 7, to);
+    CHECK((sc.model.ctl[0].mask & upperBit(7)) && !sc.model.ctl[0].events);
+    sc.poll(100);                            // a guard sweep
+    CHECK(sc.mc.unexplained() && !(sc.model.ctl[0].mask & upperBit(7)) == false);   // the record of the second interrupt waits
+    CHECK(sc.model.ctl[0].events == upperBit(7));
+    sc.poll(1);
+    CHECK(!sc.mc.unexplained() && sc.mc.misses() == 0 && sc.mc.trusted() && sc.mc.crossed());
+    CHECK(is(sc.armed(0, 7), 799, to >= 900 ? 950 : 900));
+  }
+}
+
+// Late and repeated: the sweep has moved the window before the interrupt's record is processed.
+[[gnu::noinline]] static void testLateAndRepeated()
+{
+  auto scStorage = std::make_unique<Scene>();
+  auto &sc = *scStorage;
+  CHECK(sc.start());
+  sc.poll(1000);
+  sc.model.set(0, 7, 870);
+  sc.poll(1);
+  CHECK(is(sc.armed(0, 7), 799, 900));
+  // the same crossing again, inside the hysteresis of the next trip (gate 90 / 80): taken for that trip's. It costs guard sweeps,
+  // no trip is polled for it and the next one (the junction) interrupts.
+  sc.model.ctl[0].events = upperBit(7);
+  sc.poll(1);
+  CHECK(sc.mc.spurious() == 0 && is(sc.armed(0, 7), 799, 950) && sc.mc.crossed() && !sc.mc.polled());
+  // again at 86 C, under the junction's release (87 C): nobody's crossing
+  sc.model.set(0, 7, 860);
+  sc.model.ctl[0].events = upperBit(7);
+  sc.poll(1);
+  CHECK(sc.mc.spurious() == 1 && is(sc.armed(0, 7), 799, 950) && !(sc.model.ctl[0].mask & upperBit(7)));
+  // a lower one that no reading explains, over both trips' threshold
+  sc.model.set(0, 7, 905);
+  sc.model.ctl[0].events = lowerBit(7);
+  sc.poll(1);
+  CHECK(sc.mc.spurious() == 2 && is(sc.armed(0, 7), 799, 950));
+  sc.model.set(0, 7, 860);
+  // more than 40 in 10 s end the path
+  for (unsigned i = 0; i < 38; ++i) {
+    sc.model.ctl[0].events = upperBit(7);
+    sc.poll(100);
+  }
+  CHECK(sc.mc.live() && sc.mc.spurious() == 40 && sc.mc.trusted());
+  sc.model.ctl[0].events = upperBit(7);
+  sc.poll(100);
+  CHECK(sc.mc.phase() == Phase::failed);
+  CHECK(notesWith("uplow: OFF (stormy: more than 40 late or spurious threshold interrupts in 10 s)") == 1);
+}
+
+// A controller that lost its setup: found by the readback of the next sweep, set up again in the same step.
+[[gnu::noinline]] static void testReset()
+{
+  auto scStorage = std::make_unique<Scene>();
+  auto &sc = *scStorage;
+  CHECK(sc.start());
+  sc.poll(1000);
+  sc.model.reset(1);
+  sc.model.set(1, 2, 880);                   // and the die heats meanwhile: no interrupt
+  CHECK(sc.model.ctl[1].events == 0);
+  const uint64_t before = sc.handled();
+  sc.poll(5000);
+  CHECK(sc.mc.resets() == 1 && notesWith("tsens1 lost its setup (int-en 0, 7 thresholds changed)") == 1);
+  CHECK(sc.model.ctl[1].intEn == 7 && is(sc.armed(1, 1), kNoLow, 850));
+  CHECK(sc.mc.unexplained() && sc.handled() > before);   // the level raised the line once the word was back
+  sc.poll(5);
+  CHECK(is(sc.armed(1, 2), 799, 900) && sc.mc.misses() == 0 && sc.mc.trusted());
+  // only the enables, only one word
+  sc.model.ctl[2].intEn = 0;
+  sc.poll(100);
+  CHECK(sc.model.ctl[2].intEn == 7 && sc.mc.resets() == 2);
+  sc.model.ctl[3].word[4] = 0x5a000000u | encodeUpperLower(kFoundLower, kFoundUpper);
+  sc.poll(100);
+  CHECK(is(sc.armed(3, 4), kNoLow, 850) && sc.mc.resets() == 3);
+  // not twice within 50 ms: the readback costs 47 loads
+  sc.model.ctl[3].word[4] = 0x5a000000u | encodeUpperLower(kFoundLower, kFoundUpper);
+  sc.poll(5);
+  CHECK(sc.mc.resets() == 3);
+  sc.poll(50);
+  CHECK(sc.mc.resets() == 4 && sc.mc.live());
+  CHECK(!sc.model.runaway && !sc.model.badWrite);
+}
+
+// The heartbeat: round robin at rest; a dead line is found although nothing heats, and found working again.
+[[gnu::noinline]] static void testHeartbeat()
+{
+  auto scStorage = std::make_unique<Scene>();
+  auto &sc = *scStorage;
+  CHECK(sc.start());
+  uint64_t handled[kControllers];
+  for (unsigned c = 0; c < kControllers; ++c) handled[c] = sc.model.ctl[c].handled;
+  for (unsigned i = 0; i < 8; ++i) sc.poll(5000);
+  CHECK(sc.mc.beats() == 8 && sc.mc.trusted() && sc.mc.events() == 0 && sc.mc.spurious() == 0);
+  for (unsigned c = 0; c < kControllers; ++c) CHECK(sc.model.ctl[c].handled == handled[c] + 2);
+  CHECK(is(sc.armed(0, 0), kNoLow, 850) && is(sc.armed(3, 0), kNoLow, 850));   // the window is back
+  // one that dies: at most one round later
+  sc.model.ctl[1].deliver = false;
+  unsigned rounds = 0;
+  while (sc.mc.trusted() && rounds < 10) {
+    sc.poll(5000);
+    ++rounds;
+  }
+  CHECK(rounds <= kControllers && sc.mc.distrusted() == 1u << 1 && sc.mc.misses() == 1);
+  CHECK(notesWith("NO HEARTBEAT: tsens1") == 1);
+  sc.model.ctl[1].deliver = true;            // asked again every time, and trusted once it answers
+  sc.poll(5000);
+  CHECK(sc.mc.trusted() && notesWith("tsens1 works again (it answered a heartbeat)") == 1);
+  // no heartbeat while a trip is reached: a line that does not answer must not hold up a polled consumer
+  sc.model.set(0, 7, 960);
+  sc.poll(1);
+  const uint64_t beats = sc.mc.beats(), t0 = sc.model.nowMs;
+  for (unsigned i = 0; i < 4000; ++i) sc.poll(5);
+  CHECK(sc.mc.beats() == beats && sc.model.nowMs == t0 + 20000);
+  // after a wake: every controller, in one step
+  sc.model.set(0, 7, 400);
+  sc.poll(1);
+  const uint64_t cool = sc.mc.beats();
+  sc.mc.woke();
+  sc.poll(1);
+  CHECK(sc.mc.beats() == cool + kControllers && notesWith("after the wake 4 of 4 controllers answered a heartbeat") == 1);
+  // a line that stays dead ends the path: three without an answer in a row
+  sc.model.ctl[3].deliver = false;
+  for (unsigned i = 0; i < 40 && sc.mc.live(); ++i) {
+    for (unsigned c = 0; c < 3; ++c) sc.model.ctl[c].deliver = false;
+    sc.poll(5000);
+  }
+  CHECK(sc.mc.phase() == Phase::failed);
   CHECK(!sc.model.runaway && !sc.model.badWrite);
 }
 
@@ -487,20 +582,19 @@ struct Scene {
   sc.model.ctl[0].intEn = 0;
   sc.model.ctl[1].deliver = false;          // tsens1's line never arrives
   CHECK(!sc.start());
-  CHECK(sc.mc.phase() == Phase::failed);
+  CHECK(sc.mc.phase() == Phase::failed && !sc.mc.trusted());
   CHECK(notesWith("uplow: OFF (proof: tsens1 s") == 1 && notesWith("at the start") == 1);
   CHECK(notesWith("no interrupt in 250 ms") == 1);
   // tsens0 was already armed: back as found, its line disabled; tsens2/3 were never touched
   CHECK(sc.model.ctl[0].intEn == 0 && sc.model.ctl[0].gicOff && sc.model.ctl[1].gicOff);
-  CHECK(sc.model.ctl[0].word[3] == (0x5a000000u | encodeUpperLower(-400, 1200)));
+  CHECK(sc.model.ctl[0].word[3] == (0x5a000000u | encodeUpperLower(kFoundLower, kFoundUpper)));
   CHECK(!sc.model.ctl[2].attached && sc.model.ctl[2].mask == 0 && sc.model.ctl[3].mask == 0);
-  CHECK(sc.mc.tier(Poll::warm, Poll::base, sc.model.nowMs) == Poll::warm && sc.mc.baseMs(1000) == 1000);
   // an attach refused (no ArmCpu slot)
   auto aStorage = std::make_unique<Scene>();
   auto &a = *aStorage;
   a.model.ctl[2].attachFails = true;
   CHECK(!a.start() && notesWith("tsens2: SPI 773 not attached") == 1);
-  CHECK(!a.model.ctl[0].gicOff == false);   // tsens0 and 1 had been attached: disabled again
+  CHECK(a.model.ctl[0].gicOff && a.model.ctl[1].gicOff);   // attached before it: disabled again
   // nothing mapped
   auto nStorage = std::make_unique<Scene>();
   auto &n = *nStorage;
@@ -508,39 +602,31 @@ struct Scene {
   CHECK(!n.start() && notesWith("no controller could be armed") == 1 && n.model.writes == 0);
 }
 
-[[gnu::noinline]] static void testAcceptedCrossingBurst()
+// 22 zones up and down three times within 7.2 s (the daily tablet's light bursts): crossings, not a storm.
+[[gnu::noinline]] static void testCrossingBurst()
 {
   auto scStorage = std::make_unique<Scene>();
   auto &sc = *scStorage;
   CHECK(sc.start());
   const uint64_t start = sc.model.nowMs;
-  const unsigned cycles = 3;
-  const unsigned crossingsPerDirection = cycles * (kMap[0].count + kMap[1].count);
-  for (unsigned cycle = 0; cycle < cycles; ++cycle) {
+  const unsigned cycles = 3, zones = kMap[0].count + kMap[1].count;
+  for (unsigned cycle = 0; cycle < cycles; ++cycle)
     for (int32_t deci : {860, 690}) {
       for (unsigned c = 0; c < 2; ++c)
-        for (unsigned s = 0; s < kMap[c].count; ++s)
-          sc.model.set(c, s, deci);
+        for (unsigned s = 0; s < kMap[c].count; ++s) sc.model.set(c, s, deci);
       sc.poll(1200);
-      if (!sc.mc.live()) {
-        CHECK(sc.mc.live());
-        return;
-      }
     }
-  }
-  CHECK(sc.model.nowMs - start < sc.mc.config().stormWindowMs);
-  CHECK(sc.mc.events() == 2 * crossingsPerDirection);
-  CHECK(sc.mc.upperEvents() == crossingsPerDirection && sc.mc.lowerEvents() == crossingsPerDirection);
-  CHECK(sc.mc.spurious() == 0 && sc.mc.late() == 0 && sc.mc.misses() == 0);
-  sc.poll(sc.mc.config().holdMs);
-  CHECK(sc.mc.rest() && sc.mc.fullUpperCoverage(850));
-  CHECK(notesWith("uplow: OFF") == 0);
+  CHECK(sc.mc.live() && sc.model.nowMs - start < sc.mc.config().stormWindowMs);
+  CHECK(sc.mc.upperEvents() == cycles * zones && sc.mc.lowerEvents() == cycles * zones);
+  CHECK(sc.mc.spurious() == 0 && sc.mc.misses() == 0);
+  sc.poll(1000);
+  CHECK(sc.mc.rest() && notesWith("uplow: OFF") == 0);
   CHECK(!sc.model.runaway && !sc.model.badWrite);
 }
 
 [[gnu::noinline]] static void testStorms()
 {
-  // a line that stays up whatever is masked: the handler's storm guard disables it, the thread falls back
+  // a line that stays up whatever is masked: the handler's storm guard disables it, the path ends
   auto scStorage = std::make_unique<Scene>();
   auto &sc = *scStorage;
   CHECK(sc.start());
@@ -565,52 +651,52 @@ struct Scene {
   for (unsigned i = 0; i < 60 && st.mc.live(); ++i) st.poll(100);
   CHECK(st.mc.phase() == Phase::failed && st.mc.spurious() >= 40);
   CHECK(notesWith("uplow: OFF (stormy: more than 40 late or spurious threshold interrupts in 10 s)") == 1);
-  CHECK(notesWith("spurious (re-armed)") == st.mc.config().logEvents);   // logged one by one up to the limit
+  CHECK(notesWith(": spurious: window") == st.mc.config().logEvents);   // logged one by one up to the limit
   CHECK(!st.model.runaway && !st.model.badWrite);
-
-  // A lower event for a sensor already low is late, even with a matching temperature.
-  auto lateStorage = std::make_unique<Scene>();
-  auto &late = *lateStorage;
-  CHECK(late.start());
-  const unsigned limit = late.mc.config().stormLimit;
-  for (unsigned i = 0; i < limit; ++i) {
-    late.model.ctl[0].events = lowerBit(1);
-    late.poll(100);
-  }
-  CHECK(late.mc.live() && late.mc.late() == limit);
-  late.model.ctl[0].events = lowerBit(1);
-  late.poll(100);
-  CHECK(late.mc.phase() == Phase::failed && late.mc.late() == limit + 1 && late.mc.spurious() == 0);
-  CHECK(notesWith("uplow: OFF (stormy: more than 40 late or spurious threshold interrupts in 10 s)") == 1);
 }
 
 [[gnu::noinline]] static void testSuspend()
 {
   auto scStorage = std::make_unique<Scene>();
   auto &sc = *scStorage;
-  sc.model.ctl[1].temp[2] = 900;
+  sc.model.ctl[1].temp[2] = 910;
   CHECK(sc.start());
   sc.poll(1000);
   CHECK(sc.mc.suspendPrepare(kEnv) == 4 && sc.mc.suspendPrepare(kEnv) == -1);
-  for (unsigned c = 0; c < kControllers; ++c) CHECK((sc.model.ctl[c].mask & lowerIntBits(kMap[c].count)) == lowerIntBits(kMap[c].count));
-  CHECK(!(sc.model.ctl[0].mask & upperBit(4)));   // upper kept armed
+  for (unsigned c = 0; c < kControllers; ++c)
+    CHECK((sc.model.ctl[c].mask & ourBits(kMap[c].count)) == lowerIntBits(kMap[c].count));   // upper kept armed on every sensor
   CHECK(notesWith("suspend prepare: lower threshold interrupts masked on 4 controllers, the upper ones kept armed") == 1);
-  // cooling while suspended: no interrupt (masked), the poll moves it without a miss
+  // cooling while suspended: no interrupt (masked), a sweep moves the window without a miss
   const uint64_t before = sc.handled();
   sc.model.set(1, 2, 600);
   CHECK(sc.handled() == before);
-  sc.poll(1000);
-  CHECK(!sc.mc.high(1) && sc.mc.misses() == 0);
+  sc.poll(100);
+  CHECK(is(sc.armed(1, 2), kNoLow, 850) && sc.mc.misses() == 0);
   // overheating while suspended: the upper interrupt still comes; the lower one stays masked
-  sc.model.set(0, 3, 900);
+  sc.model.set(0, 3, 910);
   CHECK(sc.handled() == before + 1);
   sc.poll(1);
-  CHECK(sc.mc.high(0) == (1u << 3) && (sc.model.ctl[0].mask & lowerBit(3)));
+  CHECK(is(sc.armed(0, 3), 799, 950) && (sc.model.ctl[0].mask & lowerBit(3)));
+  // cooled again before the wake, and no sweep has seen it: the unmask raises the line
+  sc.model.set(0, 3, 500);
+  CHECK(sc.handled() == before + 1);
   CHECK(sc.mc.suspendFinish(kEnv) && !sc.mc.suspendFinish(kEnv));
-  CHECK(!(sc.model.ctl[0].mask & lowerBit(3)) && (sc.model.ctl[0].mask & upperBit(3)));
-  CHECK(!(sc.model.ctl[1].mask & upperBit(2)) && (sc.model.ctl[1].mask & lowerBit(2)));
-  CHECK(notesWith("suspend finish: the uplow interrupt masks are back") == 1);
-  // a fallback while suspended: everything stays masked, finish says so
+  CHECK(sc.handled() == before + 2 && sc.model.ctl[0].events == lowerBit(3));
+  CHECK(notesWith("suspend finish: the uplow interrupt masks are back (both sides of every window armed)") == 1);
+  const uint64_t beats = sc.mc.beats();
+  sc.poll(1);
+  CHECK(is(sc.armed(0, 3), kNoLow, 850) && sc.mc.rest() && sc.mc.beats() == beats + kControllers);   // every controller answered
+  for (unsigned c = 0; c < kControllers; ++c) CHECK((sc.model.ctl[c].mask & ourBits(kMap[c].count)) == 0);
+  // a controller that lost its setup in the sleep, while the die heated: found by the first sweep
+  CHECK(sc.mc.suspendPrepare(kEnv) == 4);
+  sc.model.reset(2);
+  sc.model.set(2, 4, 970);
+  CHECK(sc.mc.suspendFinish(kEnv));
+  sc.poll(1000);
+  CHECK(sc.mc.resets() == 1);
+  sc.poll(5);
+  CHECK(is(sc.armed(2, 4), 899, 1050) && sc.mc.polled() && sc.mc.misses() == 0);
+  // the path ends while suspended: everything stays masked, finish says so
   CHECK(sc.mc.suspendPrepare(kEnv) == 4);
   sc.model.ctl[2].maskIgnored = true;
   sc.model.settle();
@@ -627,7 +713,7 @@ struct Scene {
   // not to restore its (pre-arming) ones
   auto exStorage = std::make_unique<Scene>();
   auto &ex = *exStorage;
-  ex.model.ctl[1].temp[2] = 900;
+  ex.model.ctl[1].temp[2] = 910;
   ex.mc.configure(ex.cfg);
   CHECK(ex.mc.suspendPrepare(kEnv) == -1);
   for (unsigned c = 0; c < kControllers; ++c) {
@@ -637,12 +723,11 @@ struct Scene {
     ex.model.write(c, kTmUpLowIntClear, 0);
   }
   ex.m.poll(kIo);
-  CHECK(ex.mc.start(kEnv, ex.m, ex.model.nowMs));
-  CHECK(ex.mc.high(1) == (1u << 2) && (ex.model.ctl[1].mask & lowerBit(2)));   // high, its lower kept masked across the suspend
+  CHECK(ex.mc.start(kEnv, ex.m, ex.table, ex.model.nowMs));
+  CHECK(is(ex.armed(1, 2), 799, 950) && (ex.model.ctl[1].mask & lowerBit(2)));   // its lower kept masked across the suspend
   const uint64_t handledBefore = ex.handled();
   CHECK(ex.mc.suspendFinish(kEnv));                                            // so the caller skips its restore
-  CHECK(!(ex.model.ctl[1].mask & lowerBit(2)) && (ex.model.ctl[1].mask & upperBit(2)));
-  CHECK((ex.model.ctl[0].mask & ourBits(15)) == 0x00007fffu && ex.mc.live());
+  CHECK(!(ex.model.ctl[1].mask & lowerBit(2)) && ex.mc.live());
   ex.poll(1000);
   CHECK(ex.handled() == handledBefore && ex.mc.live() && ex.mc.events() == 0);   // no burst of lower interrupts
   CHECK(notesWith("went live during this suspend") == 1);
@@ -653,7 +738,7 @@ struct Scene {
   exf.mc.configure(exf.cfg);
   CHECK(exf.mc.suspendPrepare(kEnv) == -1);
   exf.m.poll(kIo);
-  CHECK(!exf.mc.start(kEnv, exf.m, exf.model.nowMs) && !exf.mc.suspendFinish(kEnv));
+  CHECK(!exf.mc.start(kEnv, exf.m, exf.table, exf.model.nowMs) && !exf.mc.suspendFinish(kEnv));
   CHECK(!ex.model.runaway && !ex.model.badWrite && !exf.model.runaway && !exf.model.badWrite);
 }
 
@@ -670,22 +755,26 @@ struct Scene {
   CHECK(sc.start());
   for (unsigned c = 0; c < kControllers; ++c) CHECK(sc.mc.testOn(c));
   CHECK(sc.mc.testSensor(0) == 7 && sc.mc.testThreshold(0) == 470 && sc.mc.testSensor(2) == 6);
-  CHECK(sc.model.ctl[0].word[7] == (0x5a000000u | encodeUpperLower(-400, 470)));
+  CHECK(is(sc.armed(0, 7), kNoLow, 470));
   CHECK(notesWith("uplow: test: tsens0 s7 cpu-0-3-0 at 45.0 C: upper threshold 47.0 C (piano-thermal-irq-test=20)") == 1);
   sc.poll(1000);
-  CHECK(!sc.mc.rest() && sc.mc.baseMs(1000) == 1000);   // no relaxed base during the test
-  // tsens0: a crossing, the interrupt: PASS, the window back, not high, no hold
+  // tsens0: a crossing, the interrupt: PASS, the window back, no trip reached
   sc.model.set(0, 7, 475);
   sc.poll(1);
-  CHECK(!sc.mc.testOn(0) && !sc.mc.high(0) && !sc.mc.holding(sc.model.nowMs) && sc.mc.testsPassed() == 1);
-  CHECK(sc.model.ctl[0].word[7] == (0x5a000000u | encodeUpperLower(700, 850)) && !(sc.model.ctl[0].mask & upperBit(7)));
+  CHECK(!sc.mc.testOn(0) && !sc.mc.crossed() && sc.mc.spurious() == 0 && sc.mc.testsPassed() == 1);
+  CHECK(is(sc.armed(0, 7), kNoLow, 850) && !(sc.model.ctl[0].mask & upperBit(7)));
   CHECK(notesWith("uplow: test: tsens0 s7 cpu-0-3-0: upper interrupt at 47.5 C after 1.0 s (threshold 47.0 C, from 45.0 C") == 1);
+  // a change of the limits meanwhile keeps the other tests' thresholds
+  trips::Limits in = shipped();
+  in.junction = cpuJunctionTrips({}, 105, true, 0);
+  sc.limits(in);
+  CHECK(sc.mc.testOn(1) && is(sc.armed(1, 3), kNoLow, 450));
   // tsens1: crossing but its line is not delivered: a miss
   sc.model.ctl[1].deliver = false;
   sc.model.set(1, 3, 480);
-  sc.poll(1000);
+  sc.poll(100);
   sc.poll(60);
-  CHECK(!sc.mc.testOn(1) && sc.mc.testsMissed() == 1 && sc.mc.misses() == 1);
+  CHECK(!sc.mc.testOn(1) && sc.mc.testsMissed() == 1 && sc.mc.misses() == 1 && is(sc.armed(1, 3), kNoLow, 850));
   CHECK(notesWith("uplow: test: MISSED: tsens1 s3") == 1 && notesWith("tsens1 s3 cpu-1-1-0: FAILED") == 1);
   sc.model.ctl[1].deliver = true;
   // tsens3: a crossing
@@ -698,9 +787,9 @@ struct Scene {
   CHECK(!sc.mc.testRunning() && sc.mc.testsQuiet() == 1);
   CHECK(notesWith("uplow: test: tsens2 s6 gpuss5: no crossing in 120 s (highest 44.0 C, threshold 46.0 C)") == 1);
   CHECK(notesWith("uplow: test: done: 2 passed, 1 missed, 1 without a crossing") == 1);
-  CHECK(sc.model.ctl[2].word[6] == (0x5a000000u | encodeUpperLower(700, 850)));
-  sc.poll(1000);
-  CHECK(sc.mc.live() && sc.mc.rest() && sc.mc.baseMs(1000) == 5000);
+  CHECK(is(sc.armed(2, 6), kNoLow, 850));
+  sc.poll(5000);
+  CHECK(sc.mc.live() && sc.mc.rest());
   CHECK(!sc.model.runaway && !sc.model.badWrite);
 }
 
@@ -719,12 +808,65 @@ struct Scene {
   sc.model.locked = false;
   // step(): its first unlock lets the handler run (after the take), so the record is new to apply()
   sc.m.poll(kIo);
-  sc.mc.step(kEnv, sc.m, sc.model.nowMs);
+  sc.mc.step(kEnv, sc.m, sc.table, sc.model.nowMs);
   CHECK(sc.handled() == before + 1);
-  CHECK(!sc.mc.high(0) && (sc.model.ctl[0].mask & upperBit(5)));   // kept masked, not yet processed
+  CHECK(is(sc.armed(0, 5), kNoLow, 850) && (sc.model.ctl[0].mask & upperBit(5)));   // kept masked, not yet processed
   sc.poll(1);
-  CHECK(sc.mc.high(0) == (1u << 5) && sc.handled() == before + 1);
+  CHECK(is(sc.armed(0, 5), 799, 900) && sc.handled() == before + 1);
   CHECK(!sc.model.runaway && !sc.model.badWrite);
+}
+
+// Random temperatures and faults. What must hold after every step while the path is live: a reading past its window is either
+// known (a record waits, or it is under suspicion) or its line is dead and the controller loses its trust within the grace; the
+// windows are the reached trips' own; nothing outside the allowlist is written; the path never ends without a dead line or storm.
+[[gnu::noinline]] static void testRandomFaults()
+{
+  for (unsigned seed = 1; seed <= 40; ++seed) {
+    auto rngStorage = std::make_unique<std::mt19937>(seed * 7919);
+    auto &rng = *rngStorage;
+    auto scStorage = std::make_unique<Scene>();
+    auto &sc = *scStorage;
+    CHECK(sc.start());
+    bool windowsOk = true, seen = true, suspended = false;
+    const auto pastSince = std::make_unique<uint64_t[][kMaxSensors]>(kControllers);
+    for (unsigned i = 0; i < 3000 && sc.mc.live(); ++i) {
+      const unsigned c = rng() % kControllers, s = rng() % kMap[c].count;
+      switch (rng() % 40) {
+        case 0: sc.model.reset(c); break;
+        case 1: sc.model.ctl[c].dropRecords = 1 + rng() % 2; break;
+        case 2: sc.model.ctl[c].valid[s] = false; break;
+        case 3: suspended ? (void)sc.mc.suspendFinish(kEnv) : (void)sc.mc.suspendPrepare(kEnv); suspended = !suspended; break;
+        case 4: {
+          trips::Limits in = shipped();
+          in.junction = cpuJunctionTrips({}, 85 + rng() % 21, rng() % 2, 870);
+          sc.limits(in);
+          break;
+        }
+        case 5: sc.mc.woke(); break;
+        default: sc.model.ctl[c].valid[s] = true; sc.model.set(c, s, int32_t(300 + rng() % 1000)); break;
+      }
+      // the thread's own cadence: at once after an interrupt, 5 ms while something is unexplained or polled, else a guard period
+      const bool irq = sc.model.ctl[0].events | sc.model.ctl[1].events | sc.model.ctl[2].events | sc.model.ctl[3].events;
+      sc.poll(irq ? 1 : sc.mc.unexplained() || sc.mc.polled() ? 5 : 100);
+      for (unsigned k = 0; k < kControllers && sc.mc.live(); ++k)
+        for (unsigned z = 0; z < kMap[k].count; ++z) {
+          if (!(sc.mc.armed(k) & (1u << z)) || !sc.m.usable(k, z) || !sc.model.ctl[k].valid[z]) {
+            pastSince[k][z] = 0;
+            continue;
+          }
+          const trips::Window w = sc.mc.armedWindow(k, z);
+          windowsOk = windowsOk && w == trips::window(sc.table.list[k][z], sc.mc.reached(k, z));
+          const int32_t d = sc.model.ctl[k].temp[z];
+          const bool past = d >= w.high || (d <= w.low && !suspended), waiting = sc.model.ctl[k].events & (upperBit(z) | lowerBit(z));
+          if (!past || waiting) pastSince[k][z] = 0;
+          else if (!pastSince[k][z]) pastSince[k][z] = sc.model.nowMs;
+          else if (sc.model.nowMs - pastSince[k][z] > 300) seen = false;
+        }
+    }
+    CHECK(windowsOk && seen);
+    CHECK(sc.mc.live() || notesWith("stormy") == 1 || notesWith("missed interrupts in a row") == 1);
+    CHECK(!sc.model.runaway && !sc.model.badWrite);
+  }
 }
 
 static void printMap()
@@ -740,20 +882,27 @@ int main(int argc, char **argv)
     return 0;
   }
   testEncoders();
+  testWindows();
   // every scene under each of the three latch behaviours the hardware may have
   for (Model::Latch latch : {Model::Latch::interrupt, Model::Latch::raw, Model::Latch::none}) {
     gLatch = latch;
     const int before = failures;
     testStart();
-    testTiers();
+    testCrossings();
+    testDither();
+    testRetrip();
     testMisses();
-  testIdleSweeps();
+    testLostRecord();
+    testLateAndRepeated();
+    testReset();
+    testHeartbeat();
     testProofFails();
-    testAcceptedCrossingBurst();
+    testCrossingBurst();
     testStorms();
     testSuspend();
     testSyntheticTest();
     testInbox();
+    testRandomFaults();
     if (failures != before) std::printf("  (with the latch model %d)\n", int(latch));
   }
   if (failures) {

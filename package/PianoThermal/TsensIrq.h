@@ -681,12 +681,15 @@ class Machine {
     if (s == n) return true;   // every sensor is past a trip: its own interrupts will tell
     const uint32_t word = k.word[s], bit = upperBit(s);
     const int32_t thr = m.deci(c, s) - kCheckOffsetDeci;
-    writeWord(env, c, s, thresholdWord(k.foundWord[s], trips::kMinDeci, thr));
-    const uintptr_t t = env.lock(env.context);
+    uintptr_t t = env.lock(env.context);
     const uint32_t mask = rd(env, c, kTmUpLowIntMask);
-    if (mask & bit) wr(env, c, kTmUpLowIntMask, mask & ~bit);
+    if (mask & bit) {
+      pulseClear(env, c, bit);
+      wr(env, c, kTmUpLowIntMask, mask & ~bit);
+    }
     env.unlock(env.context, t);
     const uint64_t t0 = env.nowMs(env.context);
+    writeWord(env, c, s, thresholdWord(k.foundWord[s], trips::kMinDeci, thr));   // unmasked first: one interrupt, not two
     const bool came = env.wait(env.context, c, bit, kBeatMs);
     const uint32_t ms = uint32_t(env.nowMs(env.context) - t0);
     const uint32_t st = came ? 0 : rd(env, c, kTmStatus + 4 * s), mk = came ? 0 : rd(env, c, kTmUpLowIntMask);
@@ -698,6 +701,9 @@ class Machine {
       trust(env, c, nowMs, "it answered a heartbeat");
       return true;
     }
+    t = env.lock(env.context);
+    pulseClear(env, c, bit);   // a status latched under the heartbeat's threshold must not come later as a crossing
+    env.unlock(env.context, t);
     miss_.miss();
     distrusted_ |= uint8_t(1u << c);
     env.note(env.context, "[%llus] uplow: NO HEARTBEAT: tsens%u s%u: upper threshold %s C under its reading and no interrupt in %u ms (status %#x, "
