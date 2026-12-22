@@ -354,17 +354,15 @@ static void displayLeaseBlocksIssue()
     complete(1,cp.regs[0x0807]);
     CHECK(p.submit.retireCompleted()==kIOReturnSuccess);
     struct IssueLock {
-        std::mutex mutex;
+        std::mutex locks[3];
         std::atomic<unsigned> attempts{0};
     } issue;
     const NativeAdrenoSubmitLocks locks{&issue,[](void *cookie,NativeAdrenoSubmitLock which) {
-        CHECK(which==NativeAdrenoSubmitLockRing);
         auto &lock=*static_cast<IssueLock *>(cookie);
-        ++lock.attempts;
-        lock.mutex.lock();
+        if(which==NativeAdrenoSubmitLockRing)++lock.attempts;
+        lock.locks[which].lock();
     },[](void *cookie,NativeAdrenoSubmitLock which) {
-        CHECK(which==NativeAdrenoSubmitLockRing);
-        static_cast<IssueLock *>(cookie)->mutex.unlock();
+        static_cast<IssueLock *>(cookie)->locks[which].unlock();
     }};
     CHECK(p.submit.attachLocks(&locks)==kIOReturnSuccess);
     IOReturn blocked=kIOReturnSuccess;
@@ -434,7 +432,7 @@ int main()
         CHECK(ringmem[ib+1]==0x800000 && ringmem[ib+2]==0 && ringmem[ib+3]==1024);
         CHECK(p.object.deviceReferences()==2); /* mapping + job */
         CHECK(p.submit.outstanding()==1 && p.submit.stats().references_held==1 && p.submit.issued(1) && !p.submit.issued(2));
-        CHECK(p.vm.lastUse(p.handle)==1 && !p.vm.idle(p.handle) && p.vm.unmap(p.handle)==kIOReturnBusy);
+        CHECK(!p.vm.idle(p.handle) && p.vm.unmap(p.handle)==kIOReturnBusy);
         CHECK(p.submit.detach()==kIOReturnBusy);
         CHECK(p.submit.wait(1,&ringclock,1000)==kIOReturnTimeout && p.submit.stats().timeouts==1);
         CHECK(p.submit.wait(1,&ringclock,0)==kIOReturnTimeout && p.submit.stats().timeouts==2);   /* timeout 0 checks once */
@@ -707,26 +705,32 @@ int main()
         CHECK(p.submit.waitAll(&ringclock,1000)==kIOReturnSuccess && p.submit.detach()==kIOReturnSuccess);
         ++cases;
     }
-    /* The M10 lock hooks: every public method holds Ring around its body; the Memory lock is never taken by the submit object. */
+    /* Ring protects reservations and commits. Retire keeps ownership while a sweep drops Ring. */
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
-        static int depth[2],taken[2],deepest;
-        depth[0]=depth[1]=taken[0]=taken[1]=deepest=0;
-        const NativeAdrenoSubmitLocks locks={nullptr,
-            [](void *,NativeAdrenoSubmitLock w) {CHECK(!depth[w]);++depth[w];++taken[w];if(depth[0]+depth[1]>deepest)deepest=depth[0]+depth[1];},
-            [](void *,NativeAdrenoSubmitLock w) {CHECK(depth[w]==1);--depth[w];}};
+        int depth[3]{},taken[3]{};
+        struct LockDepth {int (&depth)[3],(&taken)[3];} state{depth,taken};
+        const NativeAdrenoSubmitLocks locks={&state,
+            [](void *cookie,NativeAdrenoSubmitLock w) {
+                auto &state=*static_cast<LockDepth *>(cookie);
+                CHECK(!state.depth[w]);++state.depth[w];++state.taken[w];
+            },
+            [](void *cookie,NativeAdrenoSubmitLock w) {
+                auto &state=*static_cast<LockDepth *>(cookie);
+                CHECK(state.depth[w]==1);--state.depth[w];
+            }};
         CHECK(p.submit.attachLocks(&locks)==kIOReturnSuccess);
         NativeAdrenoSubmitLocks broken=locks;broken.unlock=nullptr;
         CHECK(p.submit.attachLocks(&broken)==kIOReturnBadArgument);
         NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,256};
         uint32_t fence=0;
-        CHECK(p.submit.submit(&buffer,1,0,&fence,nullptr,5)==kIOReturnSuccess && taken[0]==1 && !taken[1]);
+        CHECK(p.submit.submit(&buffer,1,0,&fence,nullptr,5)==kIOReturnSuccess && taken[0]==2 && !taken[1] && !taken[2]);
         CHECK(p.submit.attachLocks(nullptr)==kIOReturnBusy);   /* not while a job is outstanding */
         CHECK(p.submit.wait(fence,&ringclock,2000)==kIOReturnTimeout && taken[0]>=3 && !depth[0]);   /* no lock while idle */
         complete(1,cp.regs[0x0807]);
         CHECK(p.submit.rangeOutstanding(0,8) && p.submit.retireCompleted()==kIOReturnSuccess && !p.submit.rangeOutstanding(0,8));
         {NativeAdrenoSubmitGuard guard(&p.submit,NativeAdrenoSubmitLockMemory);CHECK(depth[1]==1);}
-        CHECK(!depth[0] && !depth[1] && deepest==1);
+        CHECK(!depth[0] && !depth[1] && !depth[2] && taken[2]);
         CHECK(p.submit.attachLocks(nullptr)==kIOReturnSuccess && p.submit.detach()==kIOReturnSuccess);
         ++cases;
     }

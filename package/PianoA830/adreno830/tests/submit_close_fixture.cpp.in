@@ -98,7 +98,7 @@ static void dispatchChangedLocked()
     g.dispatch.changed([](auto *request) {IOLockWakeup(g.dispatch_lock,request,true);});
 }
 
-class NativeAdrenoPinTable;
+struct NativeAdrenoPinTable {const NativeAdrenoSubmit::CommitGate *commit_gate;};
 
 struct CoreBox {
     struct {

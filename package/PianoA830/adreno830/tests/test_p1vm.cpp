@@ -838,15 +838,20 @@ static int pinTable()
     struct RingTiming {
         std::chrono::steady_clock::time_point acquired;
         uint64_t max_ns=0;
+        const NativeAdrenoMemory *watched=nullptr;
+        uint32_t references=0;
     } ringTiming;
     const NativeAdrenoSubmitLocks locks{&ringTiming,
         [](void *cookie,NativeAdrenoSubmitLock which) {
-            if(which==NativeAdrenoSubmitLockRing)
-                static_cast<RingTiming *>(cookie)->acquired=std::chrono::steady_clock::now();
+            if(which!=NativeAdrenoSubmitLockRing)return;
+            auto &timing=*static_cast<RingTiming *>(cookie);
+            timing.acquired=std::chrono::steady_clock::now();
+            if(timing.watched)timing.references=timing.watched->deviceReferences();
         },
         [](void *cookie,NativeAdrenoSubmitLock which) {
             if(which!=NativeAdrenoSubmitLockRing)return;
             auto &timing=*static_cast<RingTiming *>(cookie);
+            if(timing.watched)CHECK(timing.references==timing.watched->deviceReferences());
             const auto held=std::chrono::steady_clock::now()-timing.acquired;
             timing.max_ns=std::max(timing.max_ns,uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(held).count()));
         }};
@@ -976,6 +981,9 @@ static int pinTable()
         ++q.pending;
         finish({uint32_t(reply.fence),q.ring.writeIndex()});
     }
+    // The executable BO participates in every size below. Neither publishing
+    // the job nor sweeping its fence should change its VM holds under Ring.
+    ringTiming.watched=client.memoryOf(ib);
     uint32_t ringWords=0;
     for(uint32_t count:{10u,450u,500u,5000u,uint32_t(NativeAdrenoAbiMaxPins)}) {
         const auto wire=makeWire(ib,base,pins.data(),count);
@@ -1002,6 +1010,7 @@ static int pinTable()
             count,ringWords,(unsigned long long)times[times.size()/2],(unsigned long long)times.back(),
             (unsigned long long)ringTimes[ringTimes.size()/2],(unsigned long long)ringTimes.back());
     }
+    ringTiming.watched=nullptr;
     const auto peerBase=base+window;
     const auto peerIb=q.make(q.peer,peerBase);
     std::vector<uint64_t> peerPins;

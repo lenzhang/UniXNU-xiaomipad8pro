@@ -4,15 +4,11 @@
  * lock; PR #37 splits it in two: beginRetireCompleted() collects and pins under the lock, the cache maintenance runs unlocked,
  * finishRetireCompleted() releases under it again, submit() answers Busy meanwhile, and imported BOs of other VMs stay out of the
  * unlocked pass.
- * Ours has nothing to move. NativeAdrenoSubmit::retireCompleted(), wait() and waitRange() hold the Ring lock across
- * NativeAdrenoVm::retireJobAfterCompletion() alone, which drops the job's device reference and its last-use fence: no cache
- * maintenance (NativeAdrenoMemory::acquireDeviceWrites has two callers, unmap() and acquireImported(), and only tests call the
- * second). The maintenance a BO gets is at its map, before a submission (the maintained list) and, for an own BO the CPU sees
- * cacheable, at its unmap. This test pins that: a later change that puts cache maintenance under the Ring lock at a retire fails
- * here, and is the place the two-phase retire of PR #37 belongs. It then races retireCompleted() and wait() against submits and
- * VM reads on the one ring, the Ring lock a real mutex (waitRange() retires through the same locked pass as retireCompleted()):
- * no use-after-free (the sanitizers), no fence lost or retired twice, every reference retired once, and the imported BO never
- * maintained at a submit or a retire.
+ * The submit object serializes sweeps and recovery while it drops job
+ * references outside the Ring lock. It does no cache maintenance on retirement.
+ * The maintenance a BO gets is at map, before a submission, and at unmap for a
+ * CPU-cacheable own BO. Race retireCompleted() and wait() against submits and
+ * VM reads to check that every reference retires once, with no dropped fence.
  * host-test: NativeAdrenoMemory.cpp NativeAdrenoSmmuMemory.cpp NativeAdrenoVm.cpp NativeAdrenoRing.cpp NativeAdrenoSubmit.cpp Adreno830Status.cpp */
 #include "XnuMemoryFixture.h"
 #include "NativeAdrenoSubmit.h"
@@ -166,16 +162,14 @@ struct Kinds {
     }
 };
 /* The Ring lock as a real mutex for the threads below (the publish shell's g.ring_lock). */
-struct RaceLock {std::mutex mutex;};
+struct RaceLock {std::mutex locks[3];};
 static void raceLock(void *cookie,NativeAdrenoSubmitLock which)
 {
-    CHECK(which==NativeAdrenoSubmitLockRing);
-    static_cast<RaceLock *>(cookie)->mutex.lock();
+    static_cast<RaceLock *>(cookie)->locks[which].lock();
 }
 static void raceUnlock(void *cookie,NativeAdrenoSubmitLock which)
 {
-    CHECK(which==NativeAdrenoSubmitLockRing);
-    static_cast<RaceLock *>(cookie)->mutex.unlock();
+    static_cast<RaceLock *>(cookie)->locks[which].unlock();
 }
 struct RaceResult {
     unsigned checks=0,jobs=0,busy=0,retries=0,retires=0,waits=0,wait_timeouts=0,completes=0,probes=0;
@@ -202,7 +196,7 @@ static unsigned maintenanceSites()
     cache=fixture.cache_calls;physical=fixture.physical_calls;owned_filtered=0;
     CHECK(p.submit.submit(all,4,0,&fence)==kIOReturnSuccess && fence==1 && cp.regs[0x0807]==NativeAdrenoRing::framedWords(4*4,true));
     CHECK(owned_filtered==1 && owned_filtered_op==NativeAdrenoClean &&
-          fixture.physical_calls==physical+k.import_ro.spanCount());++checks;   /* the submission's clean, under the Ring lock */
+          fixture.physical_calls==physical+k.import_ro.spanCount());++checks;   /* the submission's clean */
     /* retireCompleted(): the fence interrupt's retire call (Adreno830Start's irqRetire) and the DCVS tick's fallback. */
     cache=fixture.cache_calls;physical=fixture.physical_calls;owned_filtered=0;
     complete(1,cp.regs[0x0807]);

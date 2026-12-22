@@ -19,6 +19,7 @@ class NativeAdrenoPinTable {
     NativeAdrenoSubmit *pool_=nullptr;
     bool ready_=false;
 public:
+    const NativeAdrenoSubmit::CommitGate *commit_gate=nullptr;
     using CopyIn=bool (*)(uint64_t address,void *target,size_t bytes);
     NativeAdrenoPinTable()=default;
     ~NativeAdrenoPinTable();

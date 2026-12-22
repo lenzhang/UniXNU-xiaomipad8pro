@@ -653,6 +653,7 @@ struct Published {
     const NativeAdrenoClientWindow *windows=nullptr;
     IOLock *lock=nullptr;          /* the slot registry, the mailbox owner and the recovery event */
     IOLock *ring_lock=nullptr;     /* NativeAdrenoSubmitLockRing */
+    IOLock *retire_lock=nullptr;
     IOLock *memory_lock=nullptr;   /* NativeAdrenoSubmitLockMemory */
     IOService *service=nullptr;
     Slot slots[NativeAdrenoMaxClients]{};
@@ -741,11 +742,14 @@ void lockMetered(IOLock *lock,unsigned which)
 void lockHook(void *,NativeAdrenoSubmitLock which)
 {
     if(which==NativeAdrenoSubmitLockRing)lockMetered(g.ring_lock,Adreno830WaitRing);
-    else lockMetered(g.memory_lock,Adreno830WaitMemory);
+    else if(which==NativeAdrenoSubmitLockMemory)lockMetered(g.memory_lock,Adreno830WaitMemory);
+    else IOLockLock(g.retire_lock);
 }
 void unlockHook(void *,NativeAdrenoSubmitLock which)
 {
-    IOLockUnlock(which==NativeAdrenoSubmitLockRing?g.ring_lock:g.memory_lock);
+    if(which==NativeAdrenoSubmitLockRing)IOLockUnlock(g.ring_lock);
+    else if(which==NativeAdrenoSubmitLockMemory)IOLockUnlock(g.memory_lock);
+    else IOLockUnlock(g.retire_lock);
 }
 void shiftName(char names[3][17]) {
     memcpy(names[2], names[1], 17);
@@ -1959,6 +1963,20 @@ IOReturn __attribute__((noinline)) AGXDeviceUserClient::submit(uint32_t method,c
         wait_ordinary=turn==NativeAdrenoDispatch::WaitFence;
         return turn==NativeAdrenoDispatch::Publish;
     };
+    auto finish=[&](uint32_t fence,bool retry) {
+        IOLockLock(g.dispatch_lock);
+        g.dispatch.finish(fence,retry);
+        dispatchChangedLocked();
+        IOLockUnlock(g.dispatch_lock);
+    };
+    struct GateContext {
+        decltype(select) &choose;
+        decltype(finish) &complete;
+    } gate_context{select,finish};
+    const NativeAdrenoSubmit::CommitGate gate{&gate_context,
+        [](void *cookie,uint32_t &retry) {return static_cast<GateContext *>(cookie)->choose(retry,true);},
+        [](void *cookie,uint32_t fence,bool retry) {static_cast<GateContext *>(cookie)->complete(fence,retry);}};
+    if(pins)pins->commit_gate=&gate;
 #endif
     const auto publish=
         [&](uint32_t *retry_fence)->IOReturn {
@@ -1982,8 +2000,8 @@ IOReturn __attribute__((noinline)) AGXDeviceUserClient::submit(uint32_t method,c
 #ifdef ADRENO830_MACOS
             // Check again after taking the power lease and connection lock.
             // Another client may have become eligible while those blocked.
-            const bool selected=!closed && select(*retry_fence,true);
-            if(!selected && !closed) {
+            const bool selected=!closed && !pins && select(*retry_fence,true);
+            if(!selected && !pins && !closed) {
                 IOLockUnlock(lock_);
                 if(power)power->release();
                 return NativeAdrenoSubmitRetry;
@@ -2010,10 +2028,7 @@ IOReturn __attribute__((noinline)) AGXDeviceUserClient::submit(uint32_t method,c
             if(selected) {
                 NativeAdrenoAbiSubmitReply reply{};
                 if(result==kIOReturnSuccess)memcpy(&reply,output,sizeof reply);
-                IOLockLock(g.dispatch_lock);
-                g.dispatch.finish(uint32_t(reply.fence),result==NativeAdrenoSubmitRetry);
-                dispatchChangedLocked();
-                IOLockUnlock(g.dispatch_lock);
+                finish(uint32_t(reply.fence),result==NativeAdrenoSubmitRetry);
             }
 #endif
             return result;
@@ -2057,6 +2072,7 @@ IOReturn __attribute__((noinline)) AGXDeviceUserClient::submit(uint32_t method,c
         },
         []{return nowUs();});
 #ifdef ADRENO830_MACOS
+    if(pins)pins->commit_gate=nullptr;
     if(request.linked) {
         IOLockLock(g.dispatch_lock);
         g.dispatch.remove(request);
@@ -3143,7 +3159,8 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
     if(!g.lock)g.lock=IOLockAlloc();
     if(!g.ring_lock)g.ring_lock=IOLockAlloc();
     if(!g.memory_lock)g.memory_lock=IOLockAlloc();
-    if(!g.lock || !g.ring_lock || !g.memory_lock)return kIOReturnNoMemory;
+    if(!g.retire_lock)g.retire_lock=IOLockAlloc();
+    if(!g.lock || !g.ring_lock || !g.memory_lock || !g.retire_lock)return kIOReturnNoMemory;
 #ifdef ADRENO830_MACOS
     if(!g.dispatch_lock)g.dispatch_lock=IOLockAlloc();
     if(!g.handoff_lock)g.handoff_lock=IOLockAlloc();

@@ -1033,7 +1033,7 @@ IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
         buffers[i]={entry->mapped,wire.iova,(size_t)wire.bytes};
     }
     NativeAdrenoSubmitHandles *unused=nullptr;
-    NativeAdrenoSubmit::Pins resolved{nullptr,0,pins?pins->job_:unused};
+    NativeAdrenoSubmit::Pins resolved{nullptr,0,pins?pins->job_:unused,pins?pins->commit_gate:nullptr};
     if(pins) {
         uint64_t *handles=pins->job_?pins->job_->data():submit_pin_handles_;
         for(size_t i=0;i<pins->count_;++i) {

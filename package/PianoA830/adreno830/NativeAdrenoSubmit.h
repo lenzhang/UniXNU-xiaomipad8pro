@@ -133,8 +133,9 @@ struct NativeAdrenoSubmitRefusal {uint8_t why;uint32_t index,count;uint64_t hand
  * (held for microseconds; never while sleeping). Memory covers the BO pool behind NativeAdrenoMemory, which the user-client cores
  * share (a pooled BO's allocation and release), and user imports; a BO outside the pool is allocated, write-combined and released
  * without it (NativeAdrenoMemory::allocatePooled: it touches nothing shared). The VM serialises itself (NativeAdrenoVm's own lock)
- * and is called with or without these. Order: a connection's own lock, then Ring or Memory (never both), then the VM's. */
-enum NativeAdrenoSubmitLock : uint32_t {NativeAdrenoSubmitLockRing,NativeAdrenoSubmitLockMemory};
+ * and is called with or without these. Retire serializes sweeps and recovery while a job’s references are dropped outside Ring.
+ * Order: a connection’s own lock, then Retire before Ring or Memory alone, then the VM’s. */
+enum NativeAdrenoSubmitLock : uint32_t {NativeAdrenoSubmitLockRing,NativeAdrenoSubmitLockMemory,NativeAdrenoSubmitLockRetire};
 struct NativeAdrenoSubmitLocks {
     void *cookie;
     void (*lock)(void *cookie,NativeAdrenoSubmitLock which);
@@ -142,7 +143,7 @@ struct NativeAdrenoSubmitLocks {
 };
 /* Kernel-side execbuf: turns validated indirect buffers into one framed ring submission and owns a device reference per distinct
  * buffer until the timestamp fence is actually observed (the CP-written memptrs fence, read with acquire semantics; the one ring
- * completes fences in sequence). Each buffer's mapping also learns the fence of its use (NativeAdrenoVm::noteUse). This is not a
+ * completes fences in sequence). This is not a
  * userspace ABI and not a scheduler: one in-order ring, no reordering or isolation between queues. Buffers may be sub-ranges of a
  * live VM mapping but never a different IOVA, an unmapped handle, a table pool or a range that includes unreadable bytes. The
  * submit path does no TLB invalidation, no logging, no CPU wait and no cache maintenance beyond the VM's maintained list (GPU-read-
@@ -154,7 +155,8 @@ class NativeAdrenoSubmit final {
         uint32_t fence=0;
         uint32_t queue=0;
         uint32_t count=0;
-        bool active=false;
+        bool active=false,preparing=false;
+        bool occupied() const {return active || preparing;}
         uint64_t handles[NativeAdrenoSubmitMaxBuffers]{};
         NativeAdrenoSubmitHandles *extended=nullptr;
         /* UniXNU-piano (2026-11-22): what the ring got, for a recovery's replay: the packets (in the replay store's slice of this job
@@ -169,8 +171,9 @@ class NativeAdrenoSubmit final {
     bool attached_=false,poisoned_=false,halted_=false;
     uint32_t surface_epoch_=0;   /* Ring lock. 0 disables Method 20 tracking. */
     void advanceSurfaceEpochLocked();
-    /* submit()'s distinct buffers and ring words, used under the Ring lock: too large for the kernel stack at 128 IBs */
-    uint64_t scratch_handles_[NativeAdrenoSubmitMaxBuffers]{};
+    size_t preparing_jobs_=0;
+    uint64_t recovery_epoch_=0;
+    /* Ring words used under the Ring lock, too large for the kernel stack at 128 IBs. */
     uint32_t scratch_words_[NativeAdrenoSubmitJobWords]{};
     /* UniXNU-piano (2026-11-22): the ranges whose next submission is held (armHold), the fence of the last held job; the plan of the
      * running recovery (plan() to replay()). Under the Ring lock. */
@@ -208,6 +211,13 @@ class NativeAdrenoSubmit final {
     Job *extSharedLocked(uint32_t range);
     bool rangeOutstandingLocked(uint32_t first,uint32_t count,uint32_t context=0) const;
     size_t outstandingLocked() const;
+    IOReturn checkAdmissionLocked(uint32_t range,const NativeAdrenoStatus *owner);
+    IOReturn prepareJob(const NativeAdrenoSubmitBuffer *,size_t,uint64_t *,size_t &,size_t &,bool &,bool
+#ifdef ADRENO830_MACOS
+        ,NativeAdrenoSubmitRefusal *
+#endif
+    );
+    size_t releaseReferences(uint64_t *,size_t,uint32_t fence=0);
     IOReturn releaseLocked(Job &);
     IOReturn retireCompletedLocked();
     bool cancelContextLocked(uint32_t context);
@@ -238,10 +248,16 @@ public:
         uint32_t count;
         bool complete;
     };
+    struct CommitGate {
+        void *cookie;
+        bool (*reserve)(void *,uint32_t &);
+        void (*finish)(void *,uint32_t,bool retry);
+    };
     struct Pins {
         uint64_t *handles;           /* distinct live VM handles, including executable BOs */
         size_t count;
         NativeAdrenoSubmitHandles *&storage;   /* transferred only when a job owns the references */
+        const CommitGate *gate=nullptr;
     };
     // One table per job and one preparer per connection, including the kernel client.
     static constexpr size_t MaxHandleTables=NativeAdrenoSubmitJobs+NativeAdrenoSubmitRanges+1;
@@ -362,6 +378,8 @@ public:
     NativeAdrenoSubmitGuard(const NativeAdrenoSubmit *submit,NativeAdrenoSubmitLock which):submit_(submit),which_(which)
     {if(submit_)submit_->lock(which_);}
     ~NativeAdrenoSubmitGuard() {if(submit_)submit_->unlock(which_);}
+    void unlock() {submit_->unlock(which_);}
+    void lock() {submit_->lock(which_);}
     NativeAdrenoSubmitGuard(const NativeAdrenoSubmitGuard &)=delete;
     NativeAdrenoSubmitGuard &operator=(const NativeAdrenoSubmitGuard &)=delete;
 };

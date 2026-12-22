@@ -524,7 +524,7 @@ static void concurrentClientExit()
 {
     Path p;
     CHECK(exposed(p)==kIOReturnSuccess);
-    std::mutex submitLocks[2];
+    std::mutex submitLocks[3];
     const NativeAdrenoSubmitLocks locks={submitLocks,
         [](void *cookie,NativeAdrenoSubmitLock which) {
             static_cast<std::mutex *>(cookie)[which].lock();
@@ -696,7 +696,7 @@ static void testClientExitDrain()
     for(bool alreadyCompleted:{false,true}) {
         Path p;
         CHECK(!exposed(p) && !p.client.setScope(0,Base,2*4096));
-        bool locked[2]={};
+        bool locked[3]={};
         const NativeAdrenoSubmitLocks locks{locked,
             [](void *cookie,NativeAdrenoSubmitLock which) {
                 auto &held=static_cast<bool *>(cookie)[which];
@@ -721,7 +721,7 @@ static void testClientExitDrain()
         Drain drain{p,locked,uint32_t(reply.fence)};
         const NativeAdrenoRingClock closeClock{&drain,[](void *) {return clock_us;},[](void *cookie) {
             const auto &d=*static_cast<Drain *>(cookie);
-            CHECK(!d.locked[NativeAdrenoSubmitLockRing] && !d.locked[NativeAdrenoSubmitLockMemory]);
+            CHECK(!d.locked[NativeAdrenoSubmitLockRing] && !d.locked[NativeAdrenoSubmitLockMemory] && !d.locked[NativeAdrenoSubmitLockRetire]);
             CHECK(fencemem[1]!=d.fence);
             CHECK(d.path.vm.mappedBytes()==2*4096 && d.path.client.windowBytes()==2*4096);
             if((clock_us+=1000)==completeAtUs)complete(d.fence);
@@ -1734,9 +1734,9 @@ int main(int argc,char **argv)
     /* M10 locks: submissions use the ring lock. Owned BOs allocate and release without the shared memory lock. Imports use it. */
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
-        static int depth[2],taken[2],deepest;
+        static int depth[3],taken[3],deepest;
         static unsigned allocUnder,allocOutside;
-        depth[0]=depth[1]=taken[0]=taken[1]=deepest=0;allocUnder=allocOutside=0;
+        depth[0]=depth[1]=depth[2]=taken[0]=taken[1]=taken[2]=deepest=0;allocUnder=allocOutside=0;
         const NativeAdrenoSubmitLocks locks={nullptr,
             [](void *,NativeAdrenoSubmitLock w) {CHECK(!depth[w]);++depth[w];++taken[w];if(depth[0]+depth[1]>deepest)deepest=depth[0]+depth[1];},
             [](void *,NativeAdrenoSubmitLock w) {CHECK(depth[w]==1);--depth[w];}};
