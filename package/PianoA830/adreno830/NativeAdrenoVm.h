@@ -27,8 +27,8 @@ struct NativeAdrenoVmResult {
  * A table transaction that cannot be proved poisons the VM, keeps every old/new BO reference and FAULTs the owned streams.
  * The real table allocations, context/streams and BO objects remain retained by the owning driver. No implicit destructor
  * cleanup; detach must succeed. Every method serializes on the VM's own lock (ARCHITECTURE 5.4, the M10 lock split); callers
- * may hold their own locks around it but never call back into the VM from a hook. A buffer is unmapped only once the fence of
- * its last use completed (noteUse/setFenceSource) and no job holds it: the GPU is not idled globally. */
+ * may hold their own locks around it but never call back into the VM from a hook. A buffer is unmapped only once no
+ * job holds it (holdJob until retirement after its fence): the GPU is not idled globally. */
 /* One table for every client's mappings: 1024 filled up once the render server primed its shaders (int-237: BoMap refused with
  * kIOReturnNoResources at objects=1024, Turnip wrote through a NULL command stream and backboardd crashed), and 4096 after a few app
  * switches (i567: both backboardd crashes came at objects=4096, after it held about 4000 for minutes). 32768 since every app may be a

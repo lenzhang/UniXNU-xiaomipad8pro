@@ -3159,7 +3159,7 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
     static uint32_t *replayStore;
     if(!replayStore)replayStore=static_cast<uint32_t *>(IOMallocData(NativeAdrenoSubmitReplayStoreWords*sizeof(uint32_t)));
     if(replayStore && submit->attachReplayStore(replayStore,NativeAdrenoSubmitReplayStoreWords)!=kIOReturnSuccess)replayStore=nullptr;
-    /* An unmap waits only for the buffer's own last use (NativeAdrenoVm::noteUse): the VM reads the CP's completed fence. */
+    /* The VM's idle check reads the CP's completed fence; the job references of holdJob keep a used buffer mapped. */
     if(ring->memptrs())vm->setFenceSource(ring->memptrs()+1);
     NativeAdrenoGpuPublished *service=new NativeAdrenoGpuPublished;
     if(!service || !service->init() || !service->attach(IOService::getPlatform())) {

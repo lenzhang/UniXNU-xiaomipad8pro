@@ -286,8 +286,8 @@ reports the waits.
 
 **The per-surface fence (2026-12-15).** That rule waits for everything the ring handed out, every client's work, not the work that
 wrote the scanout surface (measured on a plain drag: a flip's GPU wait 3.2 ms mean, 8.2 ms with a busy app). A submit that declares its
-writes (ABI method 19, the manifest's Write accesses; the Turnip patch 0034 sends them) is recorded in `NativeAdrenoSurfaceFence.h`'s
-table, keyed by the physical page of each BO base and first page with the fence the ring issued; any other submit (method 5, an
+writes (the manifest in `SubmitPins`, ABI v4 method 22; Turnip patch 0034 sends its Write accesses) is recorded in `NativeAdrenoSurfaceFence.h`'s
+table, keyed by the physical page of each BO base and first page with the fence the ring issued; any other submit (no manifest, an
 incomplete manifest, an unresolved handle) raises an unmanifested high-water that every answer is raised to, and a recovery epoch
 raises it to everything issued. NativeGopDisplay asks `callPlatformFunction("native-adreno-surface-fences")` by the physical address of
 its desktop surface's first byte (flip mode, internal panel, no video or detached layer); a matched answer becomes the job's fence,

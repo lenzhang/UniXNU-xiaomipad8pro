@@ -83,8 +83,8 @@ Mesa (MIT): https://github.com/Droid-VM/mesa cecc0e96d7193c72356a31abb0cc589e4fc
   and the tree with this patch has SHA-256 9f00cd5450f05528ee5b1c911c411419e2f8fd1047c51ff1b8f87178987ea2a7.
   The externally built ICD is pinned, not imported: SHA-256 8a49a71d514ef88d8c118b482e5ac092a39489e592858fee63cb31e614ceccd8,
   CDHash de15736cefb76879f858627b2bcaefe77336ba85.
-  0024-turnip-darwin-purgeable-bo.patch (MIT): native ABI v3 caches fence-retired BOs as volatile. Live Metal resources
-  keep their backing through purgeable-state changes because the v3 kernel purge ioctl removes their GPU mapping.
+  0024-turnip-darwin-purgeable-bo.patch (MIT): the native ABI caches fence-retired BOs as volatile. Live Metal resources
+  keep their backing through purgeable-state changes because the kernel purge method removes their GPU mapping.
   0025-turnip-gmem-lazy-attachment-autotune.patch (MIT, adapted; community PR #20, renumbered from 0024):
   stable lazy-attachment history, GMEM for Liquid Glass input feedback and unbacked memoryless attachments, and bandwidth
   autotuning for small clear/blend passes.
@@ -110,9 +110,9 @@ Mesa (MIT): https://github.com/Droid-VM/mesa cecc0e96d7193c72356a31abb0cc589e4fc
   its native compute IOVA range before the Vulkan allocator seeds its first hole. Export the shared session and Gen8 image descriptors.
   0033-turnip-driconf-windowserver-prefer-sysmem.patch (MIT): a driconf application entry (executable WindowServer) sets
   tu_autotune_algorithm=prefer_sysmem, the option Mesa already sets for DXVK and vkd3d-proton; compiled in with xmlconfig disabled.
-  0034-turnip-darwin-surface-write-manifest.patch (MIT): every Darwin submit declares the pages it may write (Method 19:
+  0034-turnip-darwin-surface-write-manifest.patch (MIT): every Darwin submit declares the pages it may write (ABI v4 SubmitPins:
   each read-write BoImport as a Write over its whole size; no imports, Complete with no writes) for the kernel's per-surface
-  GPU fence; a kernel that refuses Method 19 gets Method 5 as before.
+  GPU fence, and pins those imports out of line.
   0035-turnip-darwin-a830-degenerate-primitives.patch (MIT): native Piano A830 uses LINES for PC degenerate handling
   in triangle mode, following Mesa e9532f4a05d0dc39de45772451b53e654d2616a7. See Direct's ROP state below.
   Mesa's MIT license template is preserved in turnip-a830/mesa/MIT-LICENSE.

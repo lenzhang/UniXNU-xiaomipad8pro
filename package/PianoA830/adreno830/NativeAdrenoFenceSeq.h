@@ -4,7 +4,7 @@
 
 #include <stdint.h>
 
-/* Fence zero is reserved by ABI v2. Relative ordering uses the raw 32-bit
+/* Fence zero is reserved by the ABI. Relative ordering uses the raw 32-bit
  * counter within a half range. Walks and counts omit the hole at rollover. */
 constexpr uint32_t NativeAdrenoNextFence(uint32_t fence)
 {
