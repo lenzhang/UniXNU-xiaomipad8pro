@@ -2,11 +2,14 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Exercise checksum-bound startup retirement selections on scratch roots."""
 
+import fcntl
 import importlib.util
 from pathlib import Path
 import plistlib
+import runpy
 import subprocess
 import tempfile
+import time
 import unittest
 
 spec = importlib.util.spec_from_file_location('startup_release_fixtures', Path(__file__).with_name('test-stage.py'))
@@ -17,6 +20,11 @@ MONITOR = '/Applications/PianoMonitor.app'
 AGENTS = MONITOR + '/Contents/Library/LaunchAgents'
 CATALOG = '/usr/local/libexec/piano-startup-retired.tsv'
 CHOICES = '/Library/Preferences/com.unixnu.piano.startup-migrated'
+TRANSITION = '/Library/Preferences/com.unixnu.piano.startup-transition'
+STAGING = '/private/var/piano/userland'
+STATE = '/private/var/db/piano-userland'
+WIFI = 'com.unixnu.piano-wifi-supplicant'
+SYSTEM_SUPPORT = 'com.unixnu.piano-system-support'
 
 
 class ReleaseStartup(unittest.TestCase):
@@ -82,6 +90,76 @@ int main(int argc, char **argv) {
         rc, log = self.rig.run('--live')
         self.assertEqual(rc, 0, log)
 
+    def bundle(self, tree, name):
+        archive = stage.deterministic_tar(tree, 'userland')
+        path = fixtures.write(self.tmp / name / 'userland-update.tar', archive)
+        digest = stage.sha(archive)
+        apply = (stage.startup_apply(STAGING, digest) if 'release-startup-retirements.tsv' in tree
+                 else stage.APPLY.format(staging=STAGING, tar_sha=digest))
+        return fixtures.write(path.with_name('apply-update.sh'), apply)
+
+    def invoke(self, script, *, kill_job=''):
+        result = subprocess.run(['/bin/sh', script], env=dict(self.rig.env, KILL_JOB=kill_job),
+                                capture_output=True, text=True, timeout=30)
+        deadline = time.monotonic() + 20
+        with self.rig.root(STATE + '/install.lock').open('rb') as lock:
+            while time.monotonic() < deadline:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return result
+                except BlockingIOError:
+                    time.sleep(0.05)
+        self.fail('installer did not release its lock')
+
+    def handoff_fixture(self):
+        def daemon(label):
+            return ('/Library/LaunchDaemons/' + label + '.plist', '0644',
+                    fixtures.job_plist(label, ['/usr/bin/true']))
+
+        fixtures.write(self.tmp / 'bin/id', '#!/bin/sh\necho 0\n', 0o755)
+        ctl = self.tmp / 'bin/launchctl'
+        ctl.rename(ctl.with_name('modeled-launchctl'))
+        fixtures.write(ctl, r'''#!/bin/sh
+"${0%/*}/modeled-launchctl" "$@" || exit $?
+[ "$1" = bootout ] && [ "$2" = "${KILL_JOB:-}" ] || exit 0
+pid=$PPID
+installer=
+while [ -n "$pid" ] && [ "$pid" -gt 1 ]; do
+    case "$(ps -o command= -p "$pid")" in
+        *"install.sh --live"|*"install-rollback.sh --live") installer=$pid ;;
+    esac
+    pid=$(ps -o ppid= -p "$pid" | tr -d ' ')
+done
+[ -n "$installer" ] || exit 1
+if mkdir "$LAUNCHD/killed" 2>/dev/null; then kill -KILL "$installer"; fi
+''', 0o755)
+        legacy = daemon(WIFI)
+        old = self.rig.files([('wifi', True, [legacy])])
+        self.install()
+        stage.sync_tree(self.rig.root(STAGING), old)
+        old_apply = self.bundle(old, 'old')
+        fixtures.write(old_apply.with_name('kernel.macho.trustcache'), b'fixture cache')
+        new = self.successor([('system-support', True, [daemon(SYSTEM_SUPPORT)])],
+                             [('system', WIFI, legacy[0])])
+        return old_apply, self.bundle(new, 'new')
+
+    def assert_handoff(self, result, expected, retired):
+        self.assertTrue((self.launchd / 'killed').is_dir(), result)
+        log = self.rig.root(STATE + '/live.log').read_text()
+        self.assertIn('worker interrupted', log)
+        self.assertIn(f'system/{expected}', self.rig.loaded(), log)
+        self.assertNotIn(f'system/{retired}', self.rig.loaded(), log)
+        self.assertFalse(self.rig.root(TRANSITION).exists(), log)
+        self.assertIn('--live done: ok', log)
+        self.assertIn('startup handoff complete', log)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def kill_publisher_after(self, script, rename):
+        source = script.read_text()
+        self.assertEqual(source.count(rename), 1)
+        script.write_text(source.replace(rename, rename + '''
+if mkdir "$LAUNCHD/publisher-killed" 2>/dev/null; then kill -KILL "$$"; fi'''))
+
     def test_embedded_only_release_captures_aqua_approval_and_disable(self):
         pending = 'com.unixnu.piano-camera-default'
         unregistered = 'com.unixnu.piano-aerial-idle-still'
@@ -125,6 +203,34 @@ int main(int argc, char **argv) {
         self.assertTrue(self.rig.root(loaded[f'gui/501/{retained}']).is_file())
         self.assertNotIn(f'gui/501/{retired}', self.rig.loaded())
         self.assertFalse(self.rig.root(loaded[f'gui/501/{retired}']).exists())
+
+    def test_apply_recovers_after_installer_is_killed_at_legacy_bootout(self):
+        _, apply = self.handoff_fixture()
+        old_sums = (self.rig.root(STAGING) / 'SHA256SUMS').read_bytes()
+        new_sums = (self.tmp / 'stage/SHA256SUMS').read_bytes()
+        self.kill_publisher_after(apply, '    mv "$S" "$S.prev"')
+        result = self.invoke(apply, kill_job=f'system/{WIFI}')
+        self.assert_handoff(result, SYSTEM_SUPPORT, WIFI)
+        self.assertTrue((self.launchd / 'publisher-killed').is_dir())
+        self.assertEqual((self.rig.root(STAGING) / 'SHA256SUMS').read_bytes(), new_sums)
+        self.assertEqual((self.rig.root(STAGING + '.prev') / 'SHA256SUMS').read_bytes(), old_sums)
+
+    def test_rollback_recovers_after_installer_is_killed_at_supervisor_bootout(self):
+        old, apply = self.handoff_fixture()
+        old_sums = (self.rig.root(STAGING) / 'SHA256SUMS').read_bytes()
+        new_sums = (self.tmp / 'stage/SHA256SUMS').read_bytes()
+        self.assertEqual(self.invoke(apply).returncode, 0)
+        self.assertIn(f'system/{SYSTEM_SUPPORT}', self.rig.loaded())
+        compose = runpy.run_path(str(Path(__file__).parents[1] / 'release/compose-step36p16.py'))
+        rollback = self.tmp / 'rollback'
+        compose['archive_rollback'](old.parent, rollback, {}, startup_staging=STAGING)
+        script = rollback / 'apply-update.sh'
+        self.kill_publisher_after(script, 'mv "$work/new" "$S"')
+        result = self.invoke(script, kill_job=f'system/{SYSTEM_SUPPORT}')
+        self.assert_handoff(result, WIFI, SYSTEM_SUPPORT)
+        self.assertTrue((self.launchd / 'publisher-killed').is_dir())
+        self.assertEqual((self.rig.root(STAGING) / 'SHA256SUMS').read_bytes(), old_sums)
+        self.assertEqual((self.rig.root(STAGING + '.prev') / 'SHA256SUMS').read_bytes(), new_sums)
 
 
 if __name__ == '__main__':
