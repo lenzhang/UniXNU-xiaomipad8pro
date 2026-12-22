@@ -6,7 +6,7 @@ the shared helper (`package/common/PianoIrq.h`), what each driver does now and b
 minute next to PianoPower's battery current), and the change PianoKeyboard should take.
 
 USB now uses SPI 133 for both roles. The former USB polling switches in the historical A/B/C recipes apply to those builds only.
-See the [device](drivers/usb-device-debug.md#15-completion-irq-and-usb-thread-deadlines) and [host](drivers/usb-host.md) driver guides.
+See the [device](drivers/usb-device-debug.md#15-the-gadget-runs-on-its-interrupt) and [host](drivers/usb-host.md) driver guides.
 
 Facts are marked **verified** (read from the DT, the kernel binary, a register already used by a running driver),
 **spec** (from Linux's drivers, read as the specification only: GPL, nothing copied), **Ubuntu** (what the piano kernel ran
@@ -22,10 +22,11 @@ and measured: `ubuntu-history/kernel.md`, `ubuntu-history/device.md`), **inferre
 | PianoTouch (NT36532E) | latch polled every 1 ms, every frame read (~120/s) | every announced frame at once while busy; at rest the latch looked at once per 50 ms, a frame read only when announced (~0.7/s idling; `TouchPace.h`, 2026-11-12) | `piano-touch-irq=1` **default 2026-12-01**: gpio162 on the TLMM summary SPI | ~1000 → ~20 (one look per idle period, polled or by the IRQ) |
 | PianoKeyboard (cover) | (another change already made it adaptive: 4 / 30 / 200 ms) | – | §6: gpio97 on the TLMM summary SPI, **default 2026-12-01** (behind the touch flag's delivery run) | 33 idle → ~2 with the IRQ |
 | PianoThermal (TSENS) | 1 s; 250 ms from 70 C; 10 ms near a trip or with a cluster above 2.5 GHz | unchanged | `piano-thermal-irq=1`: the four uplow SPIs 771-774, a proof at each start, at rest a 5 s base (`thermal.md` §13) | 1 (100 with a fast cluster) → 0.2 |
+| PianoWifi (the ladder's thread, associated) | 2 ms poll, then sleeps of at most 50 ms on the MSI wake (2026-12-01) | the controller's MSI receiver on SPI 141: masked by the first message, unmasked before the thread sleeps, sleeps of at most 1 s (`WifiIrq.h`, 2026-12-25; `drivers/wifi.md` §13.8) | – | ~500 → 45 → 32 (the last two measured 2026-12-25, associated at rest; nearly all are the chip's own interrupts, §13.8. AWDL up: at least 250) |
 | PianoAdsp (the DSP's GLINK/QRTR/QMP/SMP2P doorbells: charger FW, BATTMGR, UCSI, SSC, audio GPR) | steady 20 ms, dark 200 ms, bring-up 2 ms, reply 1 ms | the IPCC receive doorbell by default (`AdspIpcc.h`, 2026-12-01): the handler drains RECV_ID and wakes the DSP thread; the steady slices stand down to the 1 s bound while the line is live, bring-up keeps its 2 ms | `piano-adsp-irq=0`: the polled ladder exactly as before | 50 (dark 5) → ~1 (the bound); PianoPower's charger/UCSI reaction rides the same edge |
 
-`piano-input-idle=0`, `piano-touch-idle=0` restore the old loops exactly (the A of the A/B; the touch screen's
-reads stay on announced frames, `piano-touch-noedge=50` adds back the reads without one).
+PianoDwc3 always uses the link-adaptive wait. `piano-input-idle=0` and `piano-touch-idle=0` select the input and touch
+baseline loops. The touch screen reads announced frames, and `piano-touch-noedge=50` also reads without an edge.
 
 ## 2. Interrupt facts
 
@@ -34,13 +35,15 @@ reads stay on announced frames, `piano-touch-noedge=50` adds back the reads with
 | Fact | State | Evidence |
 |---|---|---|
 | UniXNU's `ArmCpu` is linked into the k27 kernel (not a kext) and drives the GICv3 (dist 0x16000000, redist 0x16080000, stride 0x40000) | verified | `k27/build-kernel27.sh` (force_load libArmCpu.a); ADT `/arm-io/intc` |
-| It exports `armcpu_spi_attach(intid, edge, handler, ctx, readback, router)` and `armcpu_spi_count(intid)`; **no** detach, mask, enable or disable | verified | symbol table of `kernel-k27-0059-native.macho` (`out/k27/kc-k27-native.nm`), disassembly of the attach |
+| It exports `armcpu_spi_attach(intid, edge, handler, ctx, readback, router)` and `armcpu_spi_count(intid)`, since [ArmCpu patch 0007](../patches/armcpu/0007-masked-spi-attach.patch) `armcpu_spi_attach_masked`, and `armcpu_spi_mask(intid, masked)` (ICENABLER / ISENABLER of an attached line, any context, no wait for RWP); **no** detach, and no `armcpu_spi_enable/disable` | verified | symbol table of `kernel-k27-0059-native.macho` (`out/k27/kc-k27-native.nm`), disassembly of the attach |
 | attach: INTID 32..1019 (= SPI + 32), ICENABLER, wait RWP, Group 1, priority 0xa0, ICFGR edge/level, IROUTER = the boot CPU, ISENABLER; one handler per INTID (second: `kIOReturnExclusiveAccess`), 16 slots | verified | same disassembly; ArmCpu source |
 | The handler runs in ArmCpu's IRQ loop in primary interrupt context, before the EOI; an SPI with no handler is disabled at the GIC and counted (`armcpu_spi_unhandled`) | verified (source) | ArmCpu.cpp `interrupt()` |
 | No SPI-level `IOInterruptController` is registered (only ArmCpu's per-CPU `IOCPUInterruptController`), so `registerInterrupt`/`IOInterruptSpecifiers` on a nub reach nothing; the Apple vma2 KC keeps no AIC/GIC kext | verified | `kc-keep.txt`; ArmDTPlatform publishes plain nubs |
 | The VM-era virtio kexts (input, Ethernet, virtio block) used no interrupts at all: they polled (NO_INTERRUPT rings) | verified | the VM-era kext sources (read only) |
-| No native SPI has been taken yet: PianoA830 links weak refusing `armcpu_spi_enable/disable` (no k27 export) and its `armcpu_spi_attach/count` weak copies are externalized in the k27 build (`coalesce-weak.py --externalize`; attaching the fence INTID 332 under `pagani-gpu-irq=1` is **needs-boot**); NativeUfs polled (`NATIVE_UFS_POLL_ONLY`; since 2026-11-29 `native-ufs-irq=1` takes SPI 265, `drivers/ufs.md` section 15). PianoDwc3 `piano-usb-irq=1` is the first | verified (source) / **needs-boot** | `A830Irq.cpp`, `build-native-piano-a830.sh`, `build-native-ufs.sh` |
+| No native SPI has been taken yet: PianoA830's weak `armcpu_spi_attach/count` copies are externalized in the k27 build (`coalesce-weak.py --externalize`; attaching the fence INTID 332 under `pagani-gpu-irq=1` is **needs-boot**); NativeUfs polled (`NATIVE_UFS_POLL_ONLY`; since 2026-11-29 `native-ufs-irq=1` takes SPI 265, `drivers/ufs.md` section 15). PianoDwc3 `piano-usb-irq=1` is the first | verified (source) / **needs-boot** | `A830Irq.cpp`, `build-native-piano-a830.sh`, `build-native-ufs.sh` |
 | The KC links `_armcpu_spi_attach` from the kernel for our kexts (`resolve()` takes the kernel's symbol first; PianoA830's weak copies are externalized in the k27 build, so its references bind here too) | verified | `kc-build.py resolve()`; the KC link of this change |
+| **A level line that stays up holds the boot CPU:** a handler that returns without dropping its line is called again right after the end of interrupt, each time as a new exception, for as long as the line is up (measured 2026-12-26: 200,000 to 300,000 a second on cpu0). The storm guard (§2.5) limits that; it does not replace switching the line off. A handler that may not touch its device (clocks off, asleep) must have its line off at the controller, not only a closed gate. PianoA830 turns 332, 336, 337 and 112 off with `armcpu_spi_mask` for every sleep and recovery | verified (source; host model `test_a830gmu`, `test_a830irq`) / **needs-boot** | `ArmCpu.cpp` `interrupt()`; `A830Irq::quiesce`, `A830Gmu::quiesceInterrupts` |
+| `machdep.armcpu_timer_stats` ends with `drains long= most= id= storms= line=`: drains of more than 128 interrupts, the longest one and the last INTID it took ([patch 0010](../patches/armcpu/0010-irq-drain-record.patch)), the storms and the last one's line (§2.5) | verified (source) | `armcpu_timer_stats_format` |
 
 ### 2.2 Lines
 
@@ -53,7 +56,7 @@ reads stay on announced frames, `piano-touch-noedge=50` adds back the reads with
 | QUP1 SE2 (touch's SPI engine) / SE6 (keyboard's I2C, bit-banged here) | SPI 355 / 363 | level | – (polled) | DT |
 | TSENS "uplow" tsens0..3 (the PDC's outputs for its pins 26-29) / "critical" | 803-806 (SPI 771-774) / SPI 484-487 | level high | PianoThermal `piano-thermal-irq=1` (uplow only) | DT verified (`check-tsens-irq.py`); delivery **needs-boot** (the start's proof says) |
 | IPCC receive doorbell (mailbox@406000: LPASS GLINK/QMP + SMP2P, AOP QMP); asserted while RECV_ID holds a pending id, cleared by RECV_CLEAR (Linux `qcom_ipcc` ISR, `qcom_glink_smem_intr` the consumer) | 261 (SPI 229) | level high | PianoAdsp `piano-adsp-irq` (default 1; `AdspIpcc.h`: the handler clears every pending id, marks the event bits and wakes the DSP thread; SpiLine storm guard + MissGuard fall back to the ladder) | DT (sm8750.dtsi mailbox) verified; delivery **needs-boot** |
-| apps RSC DRV-2 ACTIVE TCS done (IRQ_STATUS at DRV-2 + 0xd04) | 37 (SPI 5) | level high | `piano-rsc-irq=1` (default). A deferred worker registers it masked, drains it under the DRV-2 vote lock and verifies the source is quiet. PianoAdsp, PianoKeyboard and CameraRpmh arm one delivery per vote. | DT decoded (dtc on piano-boot.dtb); delivery **needs-boot** |
+| apps RSC DRV-2 ACTIVE TCS done (IRQ_STATUS at DRV-2 + 0xd04) | 37 (SPI 5) | level high | not used since 2026-12-27: the kernel owns DRV-2 (k27 0205) and each vote polls its own TCS under the shared lock word, as the voters without an interrupt already did | DT decoded (dtc on piano-boot.dtb) |
 | SPMI arbiter `periph_irq` (all PMIC interrupts: PON keys, PMIC GPIO6) | PDC pin 1 → SPI 746 | level high | PianoInput `piano-input-irq=1` (diagnostic, §2.4) | DT + PDC map |
 | Gunyah: every SPI the HLOS DT names reaches the HLOS (Linux takes them all); XNU is the HLOS | – | – | – | **inferred**; nothing in `hyp-evidence` lists the HLOS's virtual interrupts |
 
@@ -100,6 +103,28 @@ the type/polarity registers are left as found and logged), a storm on the line l
 read-only here: the APIDs are EE 0's already (the observer reads work), and a wrong routing shows up as the guard's polls, not as
 a failure.
 
+### 2.5 The storm guard
+
+[ArmCpu patch 0011](../patches/armcpu/0011-spi-storm-guard.patch) takes a line off when nobody clears it. A level line that its
+handler leaves up does not keep `interrupt()` in its loop: after the end of interrupt the acknowledge register first reads 1023,
+the exception returns, and the line, sampled again meanwhile, is taken before the thread has run an instruction. On 2026-12-26 a
+tablet was measured like that for 30 minutes, at 200,000 to 300,000 short entries a second on cpu0 for two thirds of them. A limit inside one drain never sees it.
+
+| | |
+|---|---|
+| A storm | 1500 interrupts of one INTID within 9 ms (167,000 a second), counted across entries; the clock is read on every 250th |
+| The core is held | at most 1750 interrupts: 8.8 ms at 200,000 a second, 7.6 ms at 229,000 (the measured median) |
+| Highest normal rate | UFS, 4K random reads at depth 32: 104,345 completions a second (148,000 entries if a third of them found nothing, as at depth 8) |
+| Then | the line is off for 10 ms, twice as long after each further storm, at most 1.28 s; after 10 s without a storm 10 ms again |
+| Reported | one console line for the first storm of each line, `machdep.armcpu_irq_lines` for all of them |
+
+**Two owners.** The driver and the guard each have a bit per line, and the line is enabled only while both are clear: the end of a
+pause does not enable a line its driver has masked, and a driver's unmask does not end a pause. A driver switches an attached line with
+`armcpu_spi_mask` only, never by writing GICD_ICENABLER or GICD_ISENABLER itself.
+
+**What the mask cannot end** is counted and nothing else; there is no panic: a controller that ignores the mask (`deaf=`), the timer
+(PPI 27), IPIs, and entries that find no interrupt (`none=`). The core stays as busy as it was without the guard.
+
 ## 3. The helper: `package/common/PianoIrq.h`
 
 Header-only, internal linkage (the KC's native linker does not coalesce weak definitions). Pure parts host-tested by
@@ -113,8 +138,9 @@ With `KERNEL`:
 
 - `Waiter` / `waitFor` / `kick`: a generation word; producers and handlers kick (any context, primary interrupt included); the
   thread sleeps until the generation moves or a timeout (`assert_wait_timeout_with_leeway`, 1/8 leeway from 20 ms: coalescing);
-- `SpiLine`: `armcpu_spi_attach` with a storm guard (more than 2000 entries with nothing to deassert in 100 ms disable the line
-  with a write-one-to-clear GICD_ICENABLER through its own mapping; then everyone polls);
+- `SpiLine`: `armcpu_spi_attach` with a storm guard (more than 2000 entries with nothing to deassert in 100 ms take the line
+  off with `armcpu_spi_mask`; then everyone polls); `disable()` / `enable()` are the owner's own switch for a block that loses
+  its power (ArmCpu has no detach); `enable()` starts a fresh guard and does not end a pause of ArmCpu's storm guard (§2.5);
 - `workLoopSource()`: the stock IOKit shape for drivers built around a work loop: a provider-less `IOInterruptEventSource`
   whose `interruptOccurred()` the SPI handler calls (no new subclass, no vtable check);
 - `tlmm::Pin`: one GPIO on the summary SPI shared by all kexts. The first kext whose attach succeeds owns the line and a table
@@ -124,22 +150,6 @@ With `KERNEL`:
   (what polling did), `arm()` enables it, the handler masks it, the client consumes the latch as before.
 
 ## 4. Per driver
-
-**The RSC TCS-done line** uses `armcpu_spi_attach_masked` to register SPI 5 after the GIC is ready. The deferred
-worker takes the shared DRV-2 vote lock, lets the GPU complete any retained BCM vote through its normal reap path,
-and acknowledges each stale ACTIVE TCS separately. The kernel sleep and wake sets use TCS 3–6. Their enables
-and the fast-path slot must be masked before handoff. The worker verifies that the RSC and GIC are quiet before
-unmasking. It masks the SPI again before releasing the vote lock so polling clients can continue to use the
-completion bits. A persistent level sends the line to polling for the boot.
-
-PianoAdsp, PianoKeyboard and CameraRpmh snapshot the wake generation and arm one interrupt before triggering
-their TCS. The handler masks the SPI before EOI and wakes the owner. The owner consumes the hardware
-completion and verifies the clear before another vote can arm. Foreign status, stuck readback or an unexplained
-level leave the SPI masked and increment the fallback counter. VideoRpmh, PianoWifi, BtRpmh and Sm8750Rpmh keep
-their polling paths. `piano-rsc-irq=0` keeps every client polling.
-
-Read `sysctl -n machdep.piano_rsc_irq` after boot and after a workload that issues camera, keyboard or ADSP
-votes. Expect `state=1 masked_readback=0xa001`, `fallbacks=0` and an increase in both `delivered` and `generation`.
 
 **NativeGopDisplay + PianoDpu: the DPU's vsync as the tick** (2026-12-01, K11 #6, `native-gop-display-vblank-irq`
 default 1, host-tested, not run on the tablet). The GOP path's 120 Hz software vblank timer (#37) and the DP head's
@@ -157,7 +167,7 @@ The USB thread opens the source before waiting. Housekeeping periods are 10/250/
 spaced observations of pending events without delivery and then drains once and retries the route. Console commands,
 `/dev/pianousb`, HID and NCM queues kick the thread. With a live console session, k27 0171 batches new pstore or msgbuf writes
 and kicks the same wait word. The log cursor may take a 1 ms follow-up to settle an idle tail. A kernel without the log producer
-uses the 20 ms open tier for log sampling.
+samples the log at the 250 ms open tier.
 
 **PianoInput** (default: adaptive, idle 40 ms). 10 ms polls while a key reads down, is held or is being debounced and 1 s after;
 40 ms otherwise. Host-tested at every phase: every press of 82 ms or more is reported and released, at most 82 ms late (a
@@ -206,22 +216,22 @@ Test images (RAM boot only, `piano-reset-after`; built 2026-11-11 from this chan
 
 | Dir (`out/`) | Arguments added to the GPU profile | Reset after | sha256 (16) |
 |---|---|---|---|
-| `ram-power-A` | `piano-power=1 piano-usb=2 piano-usb-hid=1 piano-input=1 piano-usb-idle=0 piano-input-idle=0` (old loops) | 900 s | `a0bc7689da77d0a2` |
+| `ram-power-A` | Archived baseline image with the fixed USB and input loops | 900 s | `a0bc7689da77d0a2` |
 | `ram-power-B` | `piano-power=1 piano-usb=2 piano-usb-hid=1 piano-input=1` (new defaults) | 900 s | `c81433f67d035290` |
 | `ram-power-C` | B + `piano-usb-irq=1` | 900 s | `e696c6126c4fbfcf` |
 | `ram-touch-pace` | `piano-usb=2 piano-touch=1` | 240 s | `1519b848bca57df5` |
 | `ram-touch-irq` | `piano-usb=2 piano-touch=1 piano-touch-irq=1` | 240 s | `b073dcac98371c02` |
 | `ram-power-B-dump` | the dump image (reset after 1 s, `data-persist=0`) for all of them | 1 s | `4f7e672c3e476852` |
 
-(all with `panic_on_crash_disabled=1`). Rebuild on the 27.3 line: `PIANO_GPU=2 PIANO_VMM_PRESENT=0 PIANO_RESET_AFTER=900 PIANO_EXTRA_ARGS="..."
+(all with `panic_on_crash_disabled=1`). Rebuild B and C on the 27.3 line with `PIANO_GPU=2 PIANO_VMM_PRESENT=0 PIANO_RESET_AFTER=900 PIANO_EXTRA_ARGS="..."
 K273_KERNEL=<prepared kernel-k273-...-native.macho> tooling/k273/build-k273-image.sh` (root-layout caveat: `k273-line.md` §4).
 
 Plan (owner present, tablet in ABL fastboot, same brightness, Wi-Fi/none, the screen on at the login window, no input):
 
-1. **No cable (the battery case).** For A, B, C: `tooling/native/native-loop.sh out/ram-power-X/boot-piano-macos-ram-A-bundled.img
+1. **No cable (the battery case).** For B and C, use `tooling/native/native-loop.sh out/ram-power-X/boot-piano-macos-ram-A-bundled.img
    out/ram-power-B-dump/boot-piano-macos-ram-A-bundled.img`; unplug the cable once the login window shows, plug it back after the
    15 min (the loop waits for ABL fastboot up to 150 s past the reset). From `logs/native-runs/*-loop/xnu-console.txt`:
-   `grep -E 'battery:|idle: [0-9]+ wakeups' ...`. Compare the mean battery current from minute 2 to minute 14 (A vs B vs C) and the
+   `grep -E 'battery:|idle: [0-9]+ wakeups' ...`. Compare the mean battery current from minute 2 to minute 14 and the
    wake-up lines: expected PianoDwc3 ~240/min no-host (B), ~60/min (C), PianoInput ~1500/min, HID thread silent.
 2. **Mac cable, console open** (B and C): `tooling/native/usb-console.py`; type in the monitor (`usb` shows `wait: polled, adaptive,
    tier open` / `wait: interrupt, ...; SPI 133: attached, N handled, 0 strays, 0 missed`), `log` output flows, the Mac's keyboard and

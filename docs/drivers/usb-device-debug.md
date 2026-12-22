@@ -29,14 +29,13 @@ NCM share the communications interface. There is no separate ECM bulk endpoint o
 | ACM and HID | `SET_CONFIGURATION 0/1`, reset, disconnect and handoff clear DTR and discard queued port-1 input and port-2 commands. Port 0 resumes its retained log from the queue and unfinished IN position, with a bounded overlap. Port 2 resets its partial command and releases held inputs. A port-1 write cut by a session change cannot continue into the new session. Nonblocking writes report actual progress when the ring fills. |
 | Shell relay | A blocked write used to prevent reads from either descriptor. The helper now uses nonblocking I/O with one retained chunk per direction and independently selects read and write readiness. The shell stays running across cable changes while the character device stays open. Device EOF or a descriptor failure still reaps the shell and reopens the device. |
 | Phase-U loan | Release requires confirmed endpoint retirement, halt, an empty event ring and a drained gadget interrupt handler. A pending sleep request is acknowledged before parking. Reclaim waits for wake, checks clocks and device role, and reports success after RUN_STOP takes effect. A second reclaim request cannot replace one already in flight. [B7 gate](usb-host.md#fix-image-gate) |
-| PianoNullEthernet | The built-in interface has no USB attachment, data pipe or output queue. It releases each submitted mbuf immediately and supplies the TimeSync identity independently of USB carrier. Its existing synchronous Wi-Fi stand-down is outside the USB session path. |
+| The built-in `en0` | It is Wi-Fi's (PianoWifiEthernet) from the boot on, has no USB attachment, and supplies the TimeSync identity independently of USB carrier. |
 
 The host regressions exercise staged USB packets, malformed and truncated NTBs, short pipe reads, chained-TRB ownership,
 TX saturation and repeated carrier changes during flush, and 64 composite churn cycles with loan and handback. The
 macOS PTY suite checks partial writes and fragmented commands through a saturated return path, a detached endpoint, shell
 reaping and reopen. The fake controller and output queue exercise software ownership rules with modeled events and packets.
-The arm64e builds and macOS 27.3 import and vtable checks cover `PianoDwc3`, `PianoUsbHID`, `PianoUsbNet` and
-`PianoNullEthernet`. PianoNullEthernet has no standalone host test suite.
+The arm64e builds and macOS 27.3 import and vtable checks cover `PianoDwc3`, `PianoUsbHID` and `PianoUsbNet`.
 
 ## Fix-image gate
 
@@ -67,13 +66,13 @@ The design, boot arguments, test plans and measurements below describe the build
 >
 > **2026-11-11, later: a network link over the same cable**, opt-in with `piano-usb-net=1`: a CDC-NCM function after the serial
 > ports, which the Mac's own NCM driver shows as an Ethernet interface, and on the tablet `PianoUsbNet`, an IOEthernetController
-> (not built-in; en0 stays PianoNullEthernet's). Built, host-tested, linked; **not run on hardware yet**. §14.
+> (not built-in; en0 is the built-in Wi-Fi's). Built, host-tested, linked; **not run on hardware yet**. §14.
 >
-> **Completion interrupts.** SPI 133 drives USB transfers. The USB thread wakes for producer kicks and link-dependent housekeeping.
-> See §15 for the stall watchdog and the expected idle wake rate.
+> **Completion interrupts.** SPI 133 drives USB transfers, and the USB thread sleeps until it, a producer's kick or a deadline.
+> See §15 for the expected idle wake rate.
 >
-> **2026-11-11, system sleep** (host-tested, linked, not run): in the power tree at `piano-usb=2`; a configured Mac keeps the
-> console across a suspend (`piano-sleep-usb=1`, default), else a soft disconnect; no QSCRATCH write while asleep or with the glue
+> **System sleep** (host-tested, not run): in the power tree at `piano-usb=2`; every sleep disconnects the gadget and stops the USB
+> clocks, every wake restores the whole port and the Mac enumerates afresh; no QSCRATCH write while asleep or with the glue
 > unclocked (Ubuntu's SoC reset, K:7dffd78b342d). §16.
 >
 > **2026-11-12, the normal boot path: a cold start** (host-tested, linked, **not run**). The installed ESP ran for hours with the
@@ -96,7 +95,7 @@ Mac sees a composite USB device with two CDC-ACM serial ports (no driver to inst
 
 | Port | Mac node | Tablet side |
 |---|---|---|
-| 0 "piano kernel console" | `/dev/cu.usbmodem…` | the console log streamed live; on open, the whole retained log (the pstore ring, ~650 KB) is replayed first; a line-based kernel monitor (`help`, `usb`, `ioreg`, `peek`, `args`, `uptime`, `reset`, `reset fastboot` (PMIC restart reason bootloader: ABL fastboot after this reset, also on an installed system; both first mark the restart begun, `machdep.piano_restart_started`, so the boot guard leaves the reason alone, and with k27 0069 the reset is immediate, `docs/halt.md`), `panic`, `log`, `live`) |
+| 0 "piano kernel console" | `/dev/cu.usbmodem…` | the console log streamed live; on open, the whole retained log (the pstore ring, ~650 KB) is replayed first; a line-based kernel monitor (`help`, `usb`, `ioreg`, `peek`, `args`, `uptime`, `waits [name]` (k27 0177: every user thread's kernel wait, folded, `patches/k27/README.md`), `reset`, `reset fastboot` (PMIC restart reason bootloader: ABL fastboot after this reset, also on an installed system; both first mark the restart begun, `machdep.piano_restart_started`, so the boot guard leaves the reason alone, and with k27 0069 the reset is immediate, `docs/halt.md`), `panic`, `log`, `live`) |
 | 1 "piano user pipe" | `/dev/cu.usbmodem…` | `/dev/pianousb` (`piano-usb-shell=1`): a byte pipe to user space for a root shell (`tooling/native/pianousb-shell`) or `log stream > /dev/pianousb` |
 | 2 "piano input" (only with `piano-usb-hid=1`) | `/dev/cu.usbmodemPIANODBG5` (expected) | keyboard and mouse input from the Mac (`tooling/native/piano-input.py`) into two HID devices, §12 |
 | "piano network" (only with `piano-usb-net=1`; not a serial port) | an Ethernet interface `en…`, MAC 02:50:49:41:4e:03 | `PianoUsbNet`, an Ethernet interface `en…` (configd names it), MAC 02:50:49:41:4e:02: IP over the cable, §14 |
@@ -196,7 +195,7 @@ IOPlatformExpertDevice ── PianoDwc3 (start, matching thread)   read-only pro
   generator takes the lowest exported register), which XNU reads as the SoC base; not worth that for a polled debug driver.
 - **Log tail**: the k27 0055/0058 pstore ring (`DBGR`/`DBGB` header), copy 0, read live through a write-combined mapping;
   without `pstore-console` the kernel message buffer. `\n` becomes `\r\n`.
-- **Timing**: polled every 1 ms; nothing on the USB thread waits for the console (notes go through a ring to their own
+- **Timing**: adaptive wait (§15). Nothing on the USB thread waits for the console (notes go through a ring to their own
   thread: with `-v`, IOLog scrolls the 3200x2136 console).
 
 ### 5. IOKit family / ABI
@@ -228,7 +227,6 @@ IOPlatformExpertDevice ── PianoDwc3 (start, matching thread)   read-only pro
 | `piano-usb-net-fifo=0` | 1 | with `piano-usb-net=1`: keep the TX FIFO sizes the core reset left instead of the plan of §14.2 (a first-run experiment) |
 | `piano-usb-handoff=1` | 0 | PianoUsbHost (levels 3/4 with `piano-usbhost-handoff=5\|6`) may borrow the controller for host mode: on its ask the USB thread stops the device controller, masks its event interrupt and parks; on its reclaim the clocks are re-read and the whole takeover runs again (`UsbHandoff.h`, `usb-host.md` §6.6). The service is registered for it. 0: the controller is PianoDwc3's for the whole boot |
 | `piano-wake-log=S` | 60 | the `idle: N wakeups in S s` line every S seconds (0 none; shared with PianoInput and PianoTouch) |
-| `piano-sleep-usb=0` | 1 | a system sleep disconnects the gadget even with the Mac attached (§16); 1: a configured host keeps it (the console survives) |
 | `piano-usb-wedge-sim=N` | 0 | test hook of the controller recovery (§16.1): 5 s after wake N the gadget is marked wedged as a timed-out endpoint command would mark it; never in daily arguments |
 | `piano-usb-cold=0\|1\|auto` | auto | the cold start (§17): `0` the inherited state only (the takeover of before, no cold start, no link watch; the inherited state is still read and reported), `1` always, `auto` when the inherited state is not a running device controller, plus the link watch |
 | `piano-usb-cold-steps=MASK` | 0x17 | the cold start's optional parts: 0x1 the rails, 0x2 the repeater, 0x4 the M31 PHY, 0x8 the controller's block reset (opt-in), 0x10 the RCG rates, 0x20 the repeater's DT tuning even when it was on (opt-in) |
@@ -486,16 +484,13 @@ for NTP time, file transfer and ssh, with Internet Sharing for the rest.
   against the block and against 14..1514 bytes); a refused block is counted and its first five logged with the reason, never its
   bytes.
 - **MACs** (locally administered, fixed per build, derived from nothing on the tablet): the tablet's interface
-  **02:50:49:41:4e:02**, the Mac's end **02:50:49:41:4e:03** (PianoNullEthernet's en0 is 02:50:49:41:4e:01).
+  **02:50:49:41:4e:02**, the Mac's end **02:50:49:41:4e:03** (en0's shared address is 02:50:49:41:4e:01).
 - **Tablet:** `PianoUsbNet`, an `IOEthernetController` (`package/PianoDwc3/PianoUsbNet.cpp`) under the PianoDwc3 service,
   published from a thread once IOBSD is up, **not built-in and not primary**: configd's InterfaceNamer names it (en1, or the next
   free `en` unit its database gives a new MAC). Link down until the Mac selects alternate 1, then up at 480 Mb/s.
 
-Why **not** replace PianoNullEthernet's en0: IOTimeSyncClockManager reads the built-in interfaces' MAC **once, at its start**
-(`docs/bringup-debugging.md` §5, PianoNullEthernet's comment), and PianoNullEthernet's descriptor gates IOTimeSyncRootService
-on its resource. The NCM interface exists only after IOBSD and the takeover, and a cable, a host and an enumeration are not
-guaranteed at boot; nothing shows it would be there in time on every boot, so en0 stays the null built-in interface and TimeSync
-is unchanged. Why **NCM rather than ECM**: both need the same three endpoints, so the budget below does not force ECM; NCM
+Why it is **not** en0: TimeSync's clock needs a built-in interface on every boot (`docs/bringup-debugging.md` §5), and a cable,
+a host and an enumeration are not guaranteed at boot. en0 is the built-in Wi-Fi, published at PianoWifi's start. Why **NCM rather than ECM**: both need the same three endpoints, so the budget below does not force ECM; NCM
 aggregates frames per USB transfer (fewer, larger transfers for a polled controller) and the Mac has a native driver for it.
 
 #### 14.2 Endpoints and TX FIFOs
@@ -671,8 +666,8 @@ a boot's names, and every boot's en0 and en1 are new: 240 s. The same wait holds
 address came only then.
 
 **The fix (desk-dev).**
-- The seed gets `tooling/k27/desk-dev-NetworkInterfaces.plist` as that database: en0 (02:50:49:41:4e:01, PianoNullEthernet,
-  built-in) and en1 (02:50:49:41:4e:02, PianoUsbNet). Both are named as soon as InterfaceNamer finds IONetworkStack. The file has
+- The seed gets `tooling/k27/desk-dev-NetworkInterfaces.plist` as that database: en0 (02:50:49:41:4e:01, the built-in
+  Wi-Fi) and en1 (02:50:49:41:4e:02, PianoUsbNet). Both are named as soon as InterfaceNamer finds IONetworkStack. The file has
   no `Model` key, because InterfaceNamer discards a database made on another `hw.model` and keeps one with none. It writes its own,
   with the model, at the next quiet.
 - `tooling/k27/desk-dev.sh` looks for the interface for up to 300 s (it was 120 s, less than the timeout), then sets the address by
@@ -745,52 +740,46 @@ self-assigned 169.254.x.y in its place: H1; the address still there and pf enabl
 `tooling/native/piano-usbnet-address/test_piano_usbnet_address.py` (stub commands: no piano-usb-net, configd's service set Manual,
 a new service when none, a loss logged and repaired, a DHCP lease left alone). Not run on the tablet yet.
 
-### 15. Completion IRQ and USB thread deadlines
+### 15. The gadget runs on its interrupt
 
 ArmCpu attaches SPI 133 (INTID 165, level-high) once. In device mode the primary handler masks `GEVNTSIZ.INTMASK` when a
 controller event is pending and wakes the USB thread. The thread masks the source and GIC route during its work and opens both
-when ready to wait. Console, pipe, HID and NCM producers can wake the same thread.
+when ready to wait. The console's writer (k27 0171), the pipe, HID and NCM producers wake the same thread.
 
-Housekeeping periods are 10 ms when busy, 250 ms with an open port or active NCM link, 200 ms when otherwise configured, and
-1 s without a host. Kernel builds without the log-write wake use a 20 ms open-port deadline to sample console logs. Housekeeping
-also checks the EP0 watchdog and link state. A completion stall requires pending events across three spaced observations without
-an IRQ. The USB thread logs and counts the stall, drains the event ring once, and retries the interrupt. A storm or unavailable
-glue clocks mask the GIC route until a clocked watchdog pass can recover it.
+Between passes the thread sleeps until one of these: the interrupt, a producer's kick, or a deadline of its own (an EP0 transfer or an
+NTB that has not moved, the cold start's link watch, a log line still being written). There are no polling tiers. A 1 s look for
+events nobody announced stays only while a host is on a link that is awake, or while the line is off (a storm, an attach that failed);
+such a look tries the line again. Everything else is one look a minute. Quiet with a host: one wake-up a second; without: one a minute.
 
-The monitor's `usb` command reports the tier, route status, handled IRQs, strays, and stalls. Check that the handled count grows
-during transfers and that quiet periods approach one timer wake per second without a host or four with the NCM link up.
+The monitor's `usb` command reports the route's state, handled IRQs, strays, and `late` (events only the look found). Pass: the
+handled count grows during transfers and `late` stays 0.
 
-### 16. System sleep (`piano-sleep-usb`, 2026-11-11)
+### 16. System sleep
 
-[`../power.md`](../power.md) §4's contract for PianoDwc3, built as `UsbSleep.h` (host-tested by `tests/usb_sleep_host.cpp`; the
-gadget's half, `sleepDisconnect` / `sleepConnect`, by `tests/usb_gadget_host.cpp`'s sleep cycle). At `piano-usb=2` the service
-joins the power tree (`pianopower::join`); the gadget stays the USB thread's, so `setPowerState` only asks and the thread acts at
-the top of its next pass (off: `setPowerState` waits for it, at most 500 ms; on: asynchronous).
+[`../power.md`](../power.md) §4's contract for PianoDwc3, built as `UsbSleep.h` (host tests: `tests/usb_sleep_host.cpp`,
+`tests/sleep_clocks_gdsc_host.cpp`, `tests/test_sleep_step.py`). At `piano-usb=2` the service joins the power tree, and the drivers on the
+shared PHY's clocks (PianoUsbHost, PianoDp) are its power children: they have acknowledged their own way down before it starts.
+`setPowerState` only asks and the USB thread acts at the top of its next pass (off: `setPowerState` waits for it, at most 500 ms; on:
+asynchronous).
 
 | Case | off | on |
 |---|---|---|
-| a host has the device configured, `piano-sleep-usb=1` (default) | **kept**: nothing changes on the bus, the console survives (the Mac sees a device that does not answer while frozen, then the backlog); the device source and SPI 133 are masked, the IRQ callback drained, and the worker parked | the glue's clocks read; on: the passes as before (the interrupt unmasked by the next wait) |
-| no host configured, or `piano-sleep-usb=0` | **soft disconnect**: RUN_STOP off (the Mac sees a detach; a cable plugged in while suspended is not half-enumerated), the endpoints and the address forgotten after masking and draining SPI 133; the worker parks | the glue's clocks read; on: the event buffer drained, the device side set up again, RUN_STOP on: the Mac enumerates afresh |
-| before the takeover (`piano-usb-delay`) | nothing; the takeover waits for the wake | the takeover runs |
-| the glue not clocked at the wake | – | the worker waits for the glue clocks and IRQ drain before touching the core or replaying QSCRATCH |
+| the gadget runs | a **soft disconnect** (RUN_STOP off, the transfers ended, the core halted), then the USB30 and PHY branches and the two reference clocks off; the GDSCs keep their registers in retention | power domains, clocks, rails, the eUSB2 repeater and the PHY as the cold start brings them up, the SMMU domain checked, then the takeover: the Mac enumerates afresh |
+| the core did not halt | the clocks stay on | the same full restore |
+| before the takeover (`piano-usb-delay`), or the controller is lent | nothing | the takeover runs, or PianoUsbHost has the controller back |
+| the restore fails | – | the core is left alone; the next wake restores it |
 
 **QSCRATCH** (the glue's VBUS/session override, the UTMI-as-PIPE clock select, a monitor `poke` into 0x0a6f8800..+0x100): every
 write goes through one guard and reaches the glue only while awake with the glue's clocks on (GCC: the USB30 GDSC on, the master
 and both AXI branches running); otherwise it is recorded (the last value per register, four registers) and written by the thread
 once awake and clocked (Ubuntu K:7dffd78b342d: the VBUS-override write that a UCSI role switch ran while the glue was suspended
-never completed and reset the SoC; its fix records and applies later, the same rule). PianoDwc3 itself never gates these clocks;
-the guard is for whoever does (the firmware, a later runtime-PM step). The monitor's `usb` adds `sleep: <state> (piano-sleep-usb=N);
-N sleeps, N wakes; QSCRATCH writes recorded N (lost N)`.
+never completed and reset the SoC; its fix records and applies later, the same rule).
 
-Lines: `system sleep: in the power tree (0): a host that has the device configured keeps it across a suspend ...` at start; per
-suspend `sleep N: the Mac has the device configured: kept (the console survives the suspend; ...)` or `sleep N: soft disconnect (no
-host has the device configured): RUN_STOP off (halted), the endpoints and the address forgotten; ...`, after the wake `wake N: the
-glue clocked; kept: the console goes on` or `wake N: the glue clocked: connected again (RUN_STOP on): the Mac enumerates afresh`.
-Failure lines: `sleep: the USB thread did not answer within 500 ms`, `wake N: the glue is NOT clocked (GDSC ..., master ..., ...)`,
-`QSCRATCH 0x10 = ... not written now (...): recorded for the wake`. The cable to a host keeps the HS PHY out of its low-power state
-(power.md §4): a suspend measurement is made without it (`piano-sleep-usb` then decides nothing: no host is configured).
+Lines: `sleep N: disconnected (RUN_STOP off, halted); the USB clocks are off`, `wake N: USB restore ready (GDSCs ... clocks ..., repeater
+... PHY ..., SMMU ...)`. Failure lines: `sleep: the USB thread did not answer within 500 ms`, `NOT halted within 250 ms`, `the USB clocks did
+not all stop: on again`, `wake N: USB restore FAILED, tried again at the next wake`.
 
-#### 16.1 EP0 after a kept sleep and the controller recovery (2026-11-22, usb/wedge1)
+#### 16.1 EP0 and the controller recovery (2026-11-22, usb/wedge1)
 
 The `energy-e4` test boot lost the USB link after its third wake. The Mac had sent requests to
 the frozen device during sleeps 1 and 2; they were answered after the thaw, and the 1 s watchdog abandoned the last of each by arming
@@ -812,7 +801,6 @@ never complete, and nothing soft-reset the core afterwards. Now, as the referenc
   The budget resets on configuration, a system sleep park, or an observed disconnected-to-active link after exhaustion. Forced
   VBUS can hide a physical unplug from the core. `piano-usb-wedge-sim=N` is the test hook, and the monitor's `usb` reports the
   counters.
-- after each kept wake the event trace and the SETUP notes get a fresh budget (32 events, 16 SETUPs).
 
 ### 17. The cold start (`piano-usb-cold`, 2026-11-12)
 
@@ -848,7 +836,7 @@ overwritten in the ring by then. The cold start does not need to know which it w
 | decision | `piano-usb-cold=auto`: cold when any of the 11 reasons holds: the GDSC collapsed, a branch off, an RCG not at 200 MHz / 19.2 MHz, the USB2 reference clock off, the core not answering, not in the device role, never run as a device by the firmware, the M31 not initialised, the repeater not enabled/ready, its host-mode clock forced, a rail off | — | — |
 | c1 power | the GDSC on (SW_COLLAPSE off, RETAIN_FF, the waits 2/2/15); GPLL0's enable vote (GCC `0x52020` bit 0); the branches cfg_noc, aggre, master, sleep, mock_utmi; the RCGs at 200 MHz (GPLL0 / 3) and 19.2 MHz (TCXO), root forced on around the update; the TCSR USB2 reference clock | the vote word only under PianoA830's `sm8750_gcc_vote_owner` (tag `DWC3`, 50 ms, then set anyway: bits only ever set) | hard: the GDSC or a branch that does not come on stops it (`cold c1 FAILED`) |
 | c2 stop, the device role | the event interrupt masked; a running device controller halted. In the host role (`toDevice`, §17.8): the xHCI stopped (RS and INTE cleared, HCHalted awaited), then the programming model's switch (PHYs awake, GCTL.CORESOFTRESET only on DWC_usb3 / DWC_usb31 before 1.90a, PRTCAPDIR device, CURMOD awaited, then DCTL.CSFTRST), which counts only when shown (CURMOD, CSFTRST cleared, DEVCTRLHLT, TX FIFOs 0-6 a device layout). The block reset `USB30_PRIM_BCR` (20 us, 1 ms settle) when that switch is not shown, the xHCI's registers do not answer, the role is neither host nor device, c1 found the GDSC collapsed, or steps bit 0x8 asks for it | — | hard: a core that does not answer as a DWC_usb3x; an xHCI that does not report halted (nothing more written: no reset under a running DMA master); GCTL not reading the device role at the end |
-| c3 rails | `vreg_l2d_0p88` (`ldod2`: the M31's vdd, the QMP's vdda-phy), `vreg_l15b_1p8` (`ldob15`) and `vreg_l5b_3p1` (`ldob5`: the repeater's vdd18 and vdd3): one VRM transaction each on apps DRV-2 (mode 7, set point = the PMIC's when within the DT's range else the DT minimum, enable), 5 ms, read back over SPMI. `vreg_l3g_1p2` (the M31's vdda12) is never voted: it is the UFS PHY's PLL rail too | DRV-2 only under PianoA830's `sm8750_rpmh_drv2_owner` (tag `DWC3`, at most 2 s, else not sent); PianoBluetooth's `vrmSend` (TCS 2, 1, 0; a TCS that does not complete is never used again) | soft |
+| c3 rails | `vreg_l2d_0p88` (`ldod2`: the M31's vdd, the QMP's vdda-phy), `vreg_l15b_1p8` (`ldob15`) and `vreg_l5b_3p1` (`ldob5`: the repeater's vdd18 and vdd3): one VRM request each (mode 7, set point = the PMIC's when within the DT's range else the DT minimum, enable), 5 ms, read back over SPMI. `vreg_l3g_1p2` (the M31's vdda12) is never voted: it is the UFS PHY's PLL rail too | through the kernel's RPMh owner (k27 0205; PianoBluetooth's `vrmSend`) | soft |
 | c4 repeater | only when PPID `0x7fd`'s APID belongs to EE 0: EN_CTL1 = 0x80; the board's tuning when the repeater was found off (piano's DT: `0x51`=0x0e, `0x52`=0x01, `0x53`=0x07, `0x54`=0x03, `0x57`=0x06), else the firmware's kept (steps bit 0x20: always); device mode (`0xe8`/`0xed` = 0); status bit 7 awaited (10 ms) | SPMI write channel of that APID | soft |
 | c5 PHY | not while its vdd reads off: the TCSR reference clock on, `QUSB2PHY_PRIM_BCR` pulsed, `kM31Init` (the stock firmware's sequence, `piano-usb-phy=1`'s), read back against its end state (`01 00 6b 07 00`) | — | soft |
 
@@ -868,7 +856,7 @@ which keeps one vote per DRV, so a second writer would replace another kext's vo
 #### 17.3 Timeouts, retries, the link watch
 
 - Every poll is bounded: the GDSC and each branch 10 ms, an RCG 1 ms, a halt 100 ms (the xHCI's HCHalted too), GSTS.CURMOD 10 ms, the
-  role switch's DCTL.CSFTRST 250 ms (then 50 ms settling), the repeater 10 ms, an SPMI access 1 ms, a TCS 100 ms, the DRV-2 lock 2 s,
+  role switch's DCTL.CSFTRST 250 ms (then 50 ms settling), the repeater 10 ms, an SPMI access 1 ms, an RPMh request 100 ms (the kernel's),
   the GCC vote lock 50 ms. c1 and c2 fail hard and return at once. c3-c5 failures are logged and the start goes on. No core,
   QSCRATCH or M31 access happens with the glue unclocked. No M31 access happens with its vdd known off. No device register is touched
   outside the device role, and no xHCI register outside the host role (§17.8).
@@ -922,8 +910,7 @@ PianoDwc3: cold c2 stop: core 33313130, was role 1 (GCTL 00101005): nothing ran 
      after a collapse (sim 31, C6b): "soft switch not tried ...; block reset c1 found the GDSC collapsed (the core kept only its
      retention flops); now GCTL 00102004", the FIFO line "after the block reset ...", "block reset (USB30_PRIM_BCR) done"
 PianoDwc3: cold: cmd-db: ldod2 0x..., ldob15 0x..., ldob5 0x...
-PianoDwc3: cold: rsc: apps DRV-2 id 0x... (version 3.0), TCS block +0xd00
-PianoDwc3: cold: rsc: ldod2 (0x...) mode 7, set point, enable 1: TCS 2 completed after N us (status ...; DRV-2 lock after 0 waits of 10 us)
+PianoDwc3: cold: rsc: ldod2 (0x...) mode 7, set point, enable 1: completed (0)
 PianoDwc3: cold c3 rail vreg_l2d_0p88 (ldod2, M31 vdd, QMP vdda-phy): PPID 0x... before status 80 enable 80 880 mV (on); voted 880 mV, mode 7, enable: done; after ...: on
 PianoDwc3: cold c4 repeater: before status 80 enable 80 force 00/00 tune [51] .. ; enable, the tuning kept (it was on), device mode: written; after status 80 enable 80 ...: ready
 PianoDwc3: cold c5 PHY (M31: reset, the stock init): before [3c] 01 [50] 00 [54] 6b [64] 07 [94] 00, after 01 00 6b 07 00: ready
@@ -944,7 +931,7 @@ PianoDwc3: cold: link watch: a host reset the device: the watch ends (1 cold sta
 | `FAILED at takeover: the device role` | the takeover's gate (`ensureDevice`) could not put the core in the device role: its `takeover: role:` line says why; no device register was touched |
 | `role rule: N core accesses refused (the first at 0x...)` | some path reached a device register outside the device role (or the xHCI outside the host role) and the kernel's `coreRd`/`coreWr` refused it: a bug to report with the offset |
 | `soft reset refused` / `device init refused` / `run refused: GCTL ... is not the device role` | the gadget's own guard: the role changed behind the takeover (a hand-off?) |
-| `cold c3 rail ...: NOT done` / `after ...: OFF` | the DRV-2 lock was held (the `rsc:` line names the holder), cmd-db has no such name, or the VRM refused: the repeater and the PHY then show it too |
+| `cold c3 rail ...: NOT done` / `after ...: OFF` | the kernel refused or timed out the request (the `rsc:` line says which), cmd-db has no such name, or the VRM refused: the repeater and the PHY then show it too |
 | `cold c4 repeater: its APID belongs to another execution environment` | the repeater cannot be written from EE 0: the inherited tuning and enable stay; report the line |
 | `cold c4 ...: NOT ready within 10 ms` | the repeater's supplies (c3) or its enable: compare the before/after bytes |
 | `cold c5 PHY ...: NOT ready` | the init's readback differs from its end state; stage 16 (soft reset) will tell whether its UTMI clock runs |
@@ -953,9 +940,9 @@ PianoDwc3: cold: link watch: a host reset the device: the watch ends (1 cold sta
 
 #### 17.7 Shared resources, power, sources
 
-- **Locks**: the GCC vote word `0x52020` (only GPLL0's bit, only ever set) under PianoA830's `sm8750_gcc_vote_owner`, and apps
-  DRV-2 under `sm8750_rpmh_drv2_owner`, both with this kext's tag `DWC3`. These are the words PianoTouch, PianoKeyboard, PianoWifi
-  and PianoBluetooth already take, and no new lock word was added. PianoA830 is now a library of `PianoDwc3.json` (it already linked
+- **Locks**: the GCC vote word `0x52020` (only GPLL0's bit, only ever set) under PianoA830's `sm8750_gcc_vote_owner`, with
+  this kext's tag `DWC3`; the rails' votes go through the kernel's RPMh owner (k27 0205). It is the word PianoTouch, PianoKeyboard,
+  PianoWifi and PianoBluetooth already take, and no new lock word was added. PianoA830 is now a library of `PianoDwc3.json` (it already linked
   first). The three VRM resources are USB's alone (piano's DT has no other consumer). The repeater's SPMI writes need EE 0's APID.
 - **Power**: the rails' votes are never withdrawn (PianoWifi's rule). The three LDOs stay on while the boot runs, as they are after
   ABL fastboot. A boot without the console (`piano-usb=0`) runs none of this.
@@ -1077,7 +1064,7 @@ now derived from the unit's 8-hex ABL fastboot serial (`androidboot.serialno`):
   `02:50:49:41:<b2>:<b3 | 0x01>` (string 8 `iMACAddress` and `GET_NET_ADDRESS` too), where `b2 b3` are the serial's third
   and fourth bytes. One derivation contract shared with `tooling/native/piano-usbnet-address/piano-usbnet-address.sh` and
   `tooling/native/desk-ssh.sh` (same table, same escape, same reserved set): a serial that would derive ANY fixed identity of
-  the OUI (`b2=4e` with `b3&fe` in `00`/`02`/`04` — the Mac end `4e:01` PianoNullEthernet's en0, the legacy pair `4e:02`/`4e:03`,
+  the OUI (`b2=4e` with `b3&fe` in `00`/`02`/`04` — the Mac end `4e:01` en0's shared address, the legacy pair `4e:02`/`4e:03`,
   the tablet end `4e:04` the Wi-Fi station; `kFixedMacs` in `UsbDescriptors.h`) flips `b2`'s top bit instead (`^0x80`), so a
   derived identity never equals a fixed MAC. Without the property (VM, older ADT) every value is the legacy constant, byte for
   byte as before; `package/PianoDwc3/tests/usb_gadget_host.cpp` holds the goldens, the per-unit table and the exhaustive
@@ -1085,7 +1072,7 @@ now derived from the unit's 8-hex ABL fastboot serial (`androidboot.serialno`):
 - **Addresses.** With a per-unit MAC the link gets its own `/30` of `the USB debug address pool` instead of the shared
   `169.254.80.2/16`: network `10.80.<b2>.<b3 & 0xfc>`, Mac `.1`, tablet `.2` — distinct connected routes, so plain
   `ssh`/`ping` work unscoped. `configs/userland.toml`'s `piano-usbnet-address` finds the interface by the
-  `02:50:49:41:` prefix (never `4e:01` PianoNullEthernet or `4e:04` the Wi-Fi station) and sets and guards the `/30`
+  `02:50:49:41:` prefix (never `4e:01` en0's shared address or `4e:04` the Wi-Fi station) and sets and guards the `/30`
   itself; the legacy MAC keeps the old behavior (desk-dev.sh sets `169.254.80.2`, the helper keeps it).
   `PIANO_USBNET_COMPAT_ALIAS=1` additionally aliases `169.254.80.2/16` on a per-unit interface (single tablet only).
 - **Mac side.** `usb-console.py --serial <hex>` (also `PIANO<hex>` or `PIANODBG`, case-insensitive) names the tablet when
