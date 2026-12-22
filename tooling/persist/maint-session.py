@@ -1770,8 +1770,8 @@ def linux_data_root(s):
 
 @step('k273-store', 'maintenance, read only')
 def k273_store(s):
-    """The 27.3 entry's Data store on linux_data (tooling/k273/build-dual-esp.py, docs/k273-line.md §6), from --esp's record
-    ("k273.store"): the window lies inside linux_data, after the root image and below the reserve, clear of linux_rootfs; its header
+    """Read the 27.3 Data store on linux_data from the ESP build record.
+    The window lies inside linux_data, after the root image and below the reserve, clear of linux_rootfs; its header
     block is blank (no SHNGDATA: before the entry's first data-persist=2 boot) or a valid store of the record's seed bound to that
     LBA (PersistOverlay.h kBound). The installed store's header in linux_rootfs is read too: unbound, the installed seed's."""
     record = s.esp_record(s.a.esp)
@@ -1784,7 +1784,7 @@ def k273_store(s):
         return
     k = (record or {}).get('k273') or ({'store': esp_store(record), 'seed': record['seed']} if esp_store(record) else None)
     if not k:
-        raise Stop(f'{s.a.esp}: its record has no k273 entry (tooling/k273/build-dual-esp.py) and no store elsewhere (build-k273-esp.py)')
+        raise Stop(f'{s.a.esp}: its record has no k273 entry or store record')
     store = k['store']
     first, blocks = store['first_lba'], store['blocks']
     root_end = (store.get('root_last_lba') or 0) + 1 or None

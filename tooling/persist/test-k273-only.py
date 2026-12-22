@@ -158,7 +158,7 @@ ACTIONS = ('[[entry]]\nid = "reset"\ntitle = "Restart"\ntype = "action"\naction 
 
 
 def make_dual(out, name, line, inputs=None):
-    """A made-up dual ESP (build-dual-esp.py's shape) and its record in OUT. Returns (record, the payload inputs)."""
+    """A synthetic dual ESP and its record in OUT. Returns (record, the payload inputs)."""
     if inputs is None:
         fsm = os.urandom(4348)
         old_fw = os.urandom(1000)

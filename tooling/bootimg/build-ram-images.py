@@ -585,7 +585,7 @@ def macos_payload(work, kc, trust, seed, adt, utc, extra_ram=False):
     if store:
         raise SystemExit(f'PIANO_EXTRA_ARGS: {", ".join(sorted(store))}: use PIANO_DATA_PERSIST / PIANO_DATA_STORE_REPLACE / '
                          'PIANO_DATA_STORE_FLATTEN (checked against the installed seed, docs/data-store.md)')
-    # PIANO_EXACT_ARGS: an installed entry's arguments verbatim (tooling/k273/build-dual-esp.py's record "k273.cmdline"), for the RAM
+    # PIANO_EXACT_ARGS: an installed entry's arguments verbatim from the ESP record, for the RAM
     # test of that entry: its data-persist (and data-store-lba) checked as PIANO_DATA_PERSIST's would be, PIANO_EXTRA_ARGS after it
     # (e.g. piano-reset-after=N piano-reset-to=bootloader), the 1-CPU entry with cpus=1 instead of the SMP pair.
     exact = os.environ.get('PIANO_EXACT_ARGS', '').split()

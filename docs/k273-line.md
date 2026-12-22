@@ -190,12 +190,7 @@ are tracked in the [hardware backlog](BACKLOG-hardware.md) and [CI guide](ci.md#
 
 ## 6. Historical dual-boot entry on the installed ESP (2026-11-13)
 
-`tooling/k273/build-dual-esp.py` makes the installed ESP (its build record, default `out/persistent/installed.json`'s image) with
-one entry more, `macos-27.3`, and nothing else changed: every file and every entry of the base (the default `macos`, its timeout,
-`macos-diag`, `fastboot`, the actions) byte for byte, checked against the base's record. The new entry boots
-`Payloads/k273/{kernel.macho,.adt,.trustcache}` with `Payloads/k273/scratch-data.img`, and its arguments are the base's `macos` line
-plus `native-ufs-root-part=linux_data data-store-lba=N` (the daily profile's drivers and levels: charging 2 with
-`piano-power-delay=0`, USB net and shell, keyboard, touch, backlight, Wi-Fi 6, boot guard 180; 989 of DarwinBoot's 1000 bytes).
+The 27.3-only ESP repacker and release composer supersede the dual-entry migration builder.
 
 Its Data store is its own, and the two can never resume each other:
 

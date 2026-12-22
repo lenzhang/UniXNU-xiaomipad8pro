@@ -184,17 +184,13 @@ def test_pool_path_b(out, inputs):
 
 
 def test_edit_syntax():
-    builders = [
-        ('build-k273-esp.py', []),
-        ('build-dual-esp.py', ['--kc', 'unused', '--adt', 'unused', '--trust', 'unused', '--seed', 'unused']),
-    ]
+    builder = HERE / 'build-k273-esp.py'
     invalid = ('=5', 'piano-x', 'piano-x=1 piano-y=2', 'piano-x=1\tpiano-y=2', 'piano-x="yes"')
-    for builder, required in builders:
-        for value in invalid:
-            result = subprocess.run([sys.executable, str(HERE / builder), *required, '--base', 'missing.json',
-                                     '--arg', value], capture_output=True, text=True, timeout=10)
-            check(result.returncode == 2 and 'one NAME=VALUE' in result.stderr,
-                  f'{builder} rejects malformed --arg {value!r} before reading a base')
+    for value in invalid:
+        result = subprocess.run([sys.executable, str(builder), '--base', 'missing.json', '--arg', value],
+                                capture_output=True, text=True, timeout=10)
+        check(result.returncode == 2 and 'one NAME=VALUE' in result.stderr,
+              f'{builder.name} rejects malformed --arg {value!r} before reading a base')
 
 
 # The extra-RAM pools are gone (IMPL-WP3) and with them the builder's --extra-ram and the Round 2 arguments; the GPU cap, the

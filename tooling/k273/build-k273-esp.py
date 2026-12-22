@@ -5,8 +5,8 @@
                     [--expect-seed HEX] [--expect-store-lba N] [--expect-store-part NAME] [--diag-reset-after SECS]
                     [--firmware-dir DIR]
 
-The base is an ESP build record (default: the installed one, OUT/installed.json's image; normally esp-dual33d-k273d.json of
-tooling/k273/build-dual-esp.py) and its image beside it. Its 27.3 entry (--entry) is carried over byte for byte: the entry's four
+The base is an ESP build record (default: OUT/installed.json) and its image beside it.
+Its 27.3 entry (--entry) is carried over byte for byte: the entry's four
 payload files (its path, path.adt, path.trustcache and its initrd, the 27.3 collection, ADT, trust cache and store seed), the entry's
 table (id, title, type, path, initrd, args: the line) and the firmware files its collection pins. Nothing of the 27.0.1 line: no
 other payload file, no other OS entry. The new menu:
