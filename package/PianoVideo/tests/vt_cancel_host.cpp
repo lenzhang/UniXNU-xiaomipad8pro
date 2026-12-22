@@ -3480,6 +3480,15 @@ static void multiSessionCases(){
       until([&]{return h.empties>=4*round;},[&]{h.pump(false);});
       assert(h.admissions==4*round&&native.submits==4*round&&native.releases==4*round&&!native.loans&&counters().live==4);
     }
+    // Receive sees the reply before the worker retires its pending frame.
+    until([&]{
+      return std::all_of(std::begin(live),std::end(live),[](Session *session){
+        IOLockLock(session->lock);
+        const bool settled=!session->frames.pending;
+        IOLockUnlock(session->lock);
+        return settled;
+      });
+    },[&]{h.pump(false);});
     // Past the native limit with the client still holding free slots: the existing refusal bytes, no loud v4 line.
     until([&]{return retired(live[0])&&retired(live[1])&&retired(live[2])&&retired(live[3]);},[&]{h.pump(false);});
     ++h.epoch;
