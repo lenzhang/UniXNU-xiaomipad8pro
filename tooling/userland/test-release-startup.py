@@ -28,9 +28,15 @@ class ReleaseStartup(unittest.TestCase):
         self.launchd = self.tmp / 'launchd'
         (self.launchd / 'loaded').write_text('gui/0\ngui/501\n')
         launchctl = self.tmp / 'bin/launchctl'
-        launchctl.write_text(launchctl.read_text().replace('  print)', '''
+        ctl = launchctl.read_text().replace('  print) grep -qxF "$2" "$L/loaded" || exit 113 ;;', '''
   asuser) cat "$L/status.$2" ;;
-  print)'''))
+  print) grep -qxF "$2" "$L/loaded" || exit 113
+    if [ -f "$L/paths/$2" ]; then printf '\\tpath = %s\\n' "$(cat "$L/paths/$2")"; fi ;;''')
+        ctl = ctl.replace('    echo "$2/$label" >> "$L/loaded" ;;', '''
+    mkdir -p "$L/paths/$2"
+    printf '%s\\n' "${3#"$PIANO_USERLAND_ROOT"}" > "$L/paths/$2/$label"
+    echo "$2/$label" >> "$L/loaded" ;;''')
+        launchctl.write_text(ctl)
         self.support = fixtures.build_c(self.tmp / 'build', 'PianoSupport', '''
 #include <stdio.h>
 #include <string.h>
@@ -92,6 +98,33 @@ int main(int argc, char **argv) {
         self.assertCountEqual(self.rig.root(CHOICES).read_text().splitlines(), [
             f'gui/501 {pending} pending', f'gui/501 {unregistered} unregistered', f'gui/501 {disabled} disabled',
         ])
+
+    def test_retirement_stops_only_loaded_paths_selected_by_release(self):
+        retained = 'com.unixnu.piano-rotated'
+        retired = 'com.unixnu.piano-aerial-idle-still'
+        self.rig.files([self.monitor('1', (retained, retired))])
+        self.install()
+        loaded = {}
+        for label in (retained, retired):
+            path = f'/Library/LaunchAgents/{label}.plist'
+            fixtures.write(self.rig.root(path), fixtures.job_plist(label, ['/usr/bin/true']))
+            job = f'gui/501/{label}'
+            fixtures.write(self.launchd / 'paths' / job, path + '\n')
+            loaded[job] = path
+        with (self.launchd / 'loaded').open('a') as stream:
+            stream.writelines(job + '\n' for job in loaded)
+        (self.launchd / 'status.501').write_text(f'{retained}.plist status=0\n{retired}.plist status=0\n')
+        self.successor([self.monitor('2')], [
+            ('aqua', retained, f'{AGENTS}/{retained}.plist'),
+            ('aqua', retired, f'{AGENTS}/{retired}.plist'),
+            ('aqua', retired, loaded[f'gui/501/{retired}']),
+        ])
+        self.install()
+
+        self.assertIn(f'gui/501/{retained}', self.rig.loaded())
+        self.assertTrue(self.rig.root(loaded[f'gui/501/{retained}']).is_file())
+        self.assertNotIn(f'gui/501/{retired}', self.rig.loaded())
+        self.assertFalse(self.rig.root(loaded[f'gui/501/{retired}']).exists())
 
 
 if __name__ == '__main__':
