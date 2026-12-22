@@ -69,10 +69,10 @@ io_service_t get_matching_service(mach_port_t main_port, CFDictionaryRef matchin
 kern_return_t open_service(io_service_t service, task_port_t owner, uint32_t type, io_connect_t *out)
 {
     if (service != service_port)
-        return type == 0x4147 ? kIOReturnBadArgument : IOServiceOpen(service, owner, type, out);
+        return type == NativeAdrenoPluginOpenType ? kIOReturnBadArgument : IOServiceOpen(service, owner, type, out);
     ++test.open_attempts;
     std::lock_guard guard(kernel_lock);
-    if (type != 0x4147 || !out || test.opens != test.closes)
+    if (type != NativeAdrenoPluginOpenType || !out || test.opens != test.closes)
         return kIOReturnBadArgument;
     ++test.opens;
     *out = connection_port;
@@ -123,13 +123,13 @@ kern_return_t call(io_connect_t connection, uint32_t selector, const void *input
         if (test.fault == HostFault::wait_error)
             return kIOReturnIOError;
     }
-    if (bundle_mode && method == NativeAdrenoMethodSubmit) {
-        NativeAdrenoAbiSubmit request{};
+    if (bundle_mode && method == NativeAdrenoMethodSubmitPins) {
+        NativeAdrenoAbiSubmitPins request{};
         if (length != sizeof(header) + sizeof(request) || !output || !out_length ||
             *out_length < sizeof(NativeAdrenoAbiSubmitReply))
             return kIOReturnBadArgument;
         memcpy(&request, payload, sizeof(request));
-        if (request.buffers[0].iova >= direct_base) {
+        if (request.commands.base.buffers[0].iova >= direct_base) {
             // Decode and retire native PM4 through the same mock as the library's
             // tests. Turnip's PM4 gets a simulated fence so the real Metal
             // command-buffer scheduler is exercised independently of rendering.
@@ -161,7 +161,7 @@ kern_return_t call(io_connect_t connection, uint32_t selector, const void *input
         return kIOReturnSuccess;
     }
     const auto status = transport->call(method, payload, length - sizeof(header), output, out_length);
-    if (status == kIOReturnSuccess && method == NativeAdrenoMethodSubmit &&
+    if (status == kIOReturnSuccess && method == NativeAdrenoMethodSubmitPins &&
         test.fault == HostFault::submit_reply)
         *out_length = 0;
     if (status == kIOReturnSuccess && method == NativeAdrenoMethodGetDeviceInfo) {
@@ -313,7 +313,7 @@ void verify_connection_slot(FakeKernel& test)
             "concurrent owned constructors issued more than one IOServiceOpen");
 
     io_connect_t connection = IO_OBJECT_NULL;
-    require(IOServiceOpen(service_port, mach_task_self(), 0x4147, &connection) == kIOReturnSuccess,
+    require(IOServiceOpen(service_port, mach_task_self(), NativeAdrenoPluginOpenType, &connection) == kIOReturnSuccess,
             "fixture could not open a connection for the borrower");
     IovaWindow aperture{};
     require(native_adreno_direct_partition(test.va_start, test.va_size, getpagesize(),
@@ -871,7 +871,7 @@ int main(int argc, char **argv)
             return 0;
         }
         require(session(&borrowed) && borrowed.connection == connection_port &&
-                borrowed.connection == connection() && borrowed.service == service_port && borrowed.open_type == 0x4147,
+                borrowed.connection == connection() && borrowed.service == service_port && borrowed.open_type == NativeAdrenoPluginOpenType,
                 "session did not expose the ICD-owned connection");
         require(reserve(borrowed.direct_base, borrowed.direct_bytes) == kIOReturnSuccess &&
                 reserve(borrowed.direct_base - 16384, borrowed.direct_bytes) != kIOReturnSuccess,

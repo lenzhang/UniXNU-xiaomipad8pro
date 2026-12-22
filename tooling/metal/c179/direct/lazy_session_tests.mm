@@ -82,7 +82,7 @@ extern "C" __attribute__((visibility("default"))) void piano_lazy_fake_icd_devic
         native_adreno_direct_partition(gFakeIcd.va_start, gFakeIcd.va_size, 16384, &base, &bytes)) {
         if (gFakeIcd.requested_service)
             ++gFakeIcd.service_retains;
-        gFakeIcd.session = {kFakeConnection, gFakeIcd.requested_service, 0x4147,
+        gFakeIcd.session = {kFakeConnection, gFakeIcd.requested_service, NativeAdrenoPluginOpenType,
                             gFakeIcd.va_start, gFakeIcd.va_size, base, bytes, gFakeIcd.device_flags};
         ++gFakeIcd.active_reservations;
     }
@@ -413,7 +413,7 @@ struct MockHarness {
                     case NativeAdrenoMethodBoFree: ++c->counters->bo_frees; break;
                     case NativeAdrenoMethodBoCpuMap: ++c->counters->lease_maps; break;
                     case NativeAdrenoMethodBoCpuUnmap: ++c->counters->lease_unmaps; break;
-                    case NativeAdrenoMethodSubmit: ++c->counters->submits; break;
+                    case NativeAdrenoMethodSubmitPins: ++c->counters->submits; break;
                     default: break;
                     }
                 }

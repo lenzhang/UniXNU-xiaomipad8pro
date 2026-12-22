@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* IOKit entry points the Turnip darwin backend uses, answered by the host copy of the kernel stack. Inserted with DYLD_INSERT_LIBRARIES
  * and redirected by dyld interposing. Never built for the tablet. */
+#include "../../NativeAdrenoABI.h"
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
 #include <atomic>
@@ -35,7 +36,7 @@ static kern_return_t translate(int fixture_status) {
 }
 
 /* Two-level-namespace binding of the Turnip library to the real IOKit is redirected with dyld interposing (the flat-namespace route no longer
- * takes effect on current macOS). The service answers like the tablet: "IOAcceleratorES" needs open type 0x4147 and only the tunnel through one
+ * takes effect on current macOS). The service answers like the tablet: "IOAcceleratorES" needs the v4 plugin open type and only the tunnel through one
  * admitted selector (kAdmitted, deliberately not 0), "NativeAdrenoGpuPublished" is the unrestricted direct form. */
 static const uint32_t kAdmitted = 5, kTunnelMagic = 0x4e544e4c;
 static uint32_t gOpenKind;   /* 1 direct, 2 tunnel only */
@@ -84,7 +85,7 @@ static kern_return_t shim_IOServiceGetMatchingServices(mach_port_t port,CFDictio
 static kern_return_t shim_IOServiceOpen(io_service_t service,task_port_t task,uint32_t type,io_connect_t *connect) {
     if(trace())fprintf(stderr,"shim: IOServiceOpen(%u, 0x%x)\n",service,type);
     if(service!=1 && service!=2)return IOServiceOpen(service,task,type,connect);
-    if(service==2 && type!=0x4147)return kIOReturnNotPermitted;
+    if(service==2 && type!=NativeAdrenoPluginOpenType)return kIOReturnNotPermitted;
     const kern_return_t kr=translate(host_gpu_open());
     if(trace())fprintf(stderr,"shim: open -> 0x%x\n",kr);
     if(kr==KERN_SUCCESS) {*connect=kConnection;gOpenKind=service;}

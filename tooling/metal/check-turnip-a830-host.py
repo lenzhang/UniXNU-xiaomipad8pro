@@ -2,12 +2,12 @@
 """Offline ABI handshake of the native GPU path's Turnip (docs/drivers/gpu-userspace.md §4), on the build Mac, no tablet.
 
 The very libvulkan_freedreno.dylib of out/turnip-a830/NativeAdrenoMetal.bundle (arm64e, built against Adreno830's NativeAdrenoABI.h
-v3 by tooling/metal/build-turnip-a830.sh) drives a real Vulkan instance against the host copy of Adreno830's kernel stack:
+v4 by tooling/metal/build-turnip-a830.sh) drives a real Vulkan instance against the host copy of Adreno830's kernel stack:
 Adreno830's tests/hostsim/host_gpu_service.cpp with HOSTSIM_GPU=a830 (its real GPU-context bring-up, VM, ring, submit and user-client
 code over software SMMU and CP peers, the A830's device facts and the render server's slot-0 window), behind its IOKit shim
 (tests/hostsim/host_iokit_shim.cpp, inserted with DYLD_INSERT_LIBRARIES). The shim answers as the tablet's kernel must: the service
 the plugin names (TU_DARWIN_SERVICE=AGXAccelerator; the shim's iOS IOAcceleratorES is renamed in a generated copy), open type
-0x4147 only, every ABI method through the NTNL tunnel of one admitted selector, CPU views through IOConnectMapMemory64. No GPU is
+the versioned plugin type, every ABI method through the NTNL tunnel of one admitted selector, CPU views through IOConnectMapMemory64. No GPU is
 used and no shader runs: the software CP retires every submission at once.
 
     check-turnip-a830-host.py [--library DYLIB] [--out DIR] [--no-plugin-smoke] [--feedback-regressions]
@@ -318,7 +318,7 @@ def main():
         shim_source.write_text(renamed)
     shim_obj = out / 'host_iokit_shim.o'
     if stale(shim_obj, shim_source):
-        run(['xcrun', 'clang++', *ARCH, '-std=c++17', '-O1', '-fPIC', '-c', shim_source, '-o', shim_obj])
+        run(['xcrun', 'clang++', *ARCH, '-std=c++17', '-O1', '-fPIC', '-I', SIM, '-c', shim_source, '-o', shim_obj])
     shim = out / 'libhostiokit.dylib'
     if stale(shim, shim_obj, *objects):
         run(['xcrun', 'clang++', *ARCH, '-dynamiclib', '-o', shim, shim_obj, *objects, '-framework', 'IOKit',

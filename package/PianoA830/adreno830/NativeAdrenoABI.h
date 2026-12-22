@@ -10,17 +10,16 @@
  * NOT the Metal, IOKit or Turnip ABI and it does not describe an ioctl. The
  * IOKit service will copy exactly these fixed-size records across its external
  * methods. All fields are little endian; both participants are ARM64.
- * Submit v4 adds a separately copied table of BO handles. */
+ * Submit carries executable IBs plus a separately copied table of BO handles. */
 enum {
-    NativeAdrenoAbiVersion = 3,        /* Query handshake shared with v3 clients */
-    NativeAdrenoAbiSubmitPinVersion = 4,
+    NativeAdrenoAbiVersion = 4,
+    NativeAdrenoPluginOpenType = (NativeAdrenoAbiVersion << 16) | 0x4147,
     NativeAdrenoAbiMaxBuffers = 128,   /* a frame's IBs in one submission (Turnip splits a larger one) */
     NativeAdrenoAbiMaxBoBytesShift = 28, /* 256MiB per object */
     NativeAdrenoMethodQuery = 1,
     NativeAdrenoMethodBoAlloc = 2,
     NativeAdrenoMethodBoMap = 3,
     NativeAdrenoMethodBoFree = 4,
-    NativeAdrenoMethodSubmit = 5,
     NativeAdrenoMethodWaitFence = 6,
     NativeAdrenoMethodGetTimestamp = 7,
     NativeAdrenoMethodGetStatus = 8,
@@ -34,7 +33,6 @@ enum {
     NativeAdrenoMethodBoImport = 16,
     NativeAdrenoMethodSetPriority = 17,
     NativeAdrenoMethodNote = 18,
-    NativeAdrenoMethodSubmitManifest = 19,
     NativeAdrenoMethodGetSurfaceGen = 20,
     NativeAdrenoMethodBoSetPurgeable = 21,
     NativeAdrenoMethodSubmitPins = 22,
@@ -47,7 +45,7 @@ enum {
 /* Every binary built on this header (the kernel collection's PianoA830 and the Turnip KMD) carries this string; tooling/k27/
  * check-gpu-abi-match.py reads it from both and refuses an image whose pair differs. Not read by any code. Keep the number equal to
  * NativeAdrenoAbiVersion above (the check refuses a header where they differ). */
-static const char NativeAdrenoAbiMarker[] __attribute__((used)) = "piano-a830-uc-abi=3";
+static const char NativeAdrenoAbiMarker[] __attribute__((used)) = "piano-a830-uc-abi=4";
 struct NativeAdrenoAbiParams {
     uint32_t abi_version;
     uint32_t input_bits;          /* GPU VA bits below 2^input_bits */
@@ -58,10 +56,8 @@ struct NativeAdrenoAbiParams {
 enum {
     NativeAdrenoParamsHostImport = 1, /* BoImport pins the caller's own pages (an IOSurface's) as a BO */
     NativeAdrenoParamsGpuPrivate = 4, /* retired (IMPL-WP3: no GPU tier): never advertised; a GPU-private BoAlloc request is served like an ordinary BO */
-    NativeAdrenoParamsSubmitManifest = 8,      /* fixed Method 19 */
-    NativeAdrenoParamsSubmitManifestSeed = 16, /* tagged Method 19 entries and Method 20 */
+    NativeAdrenoParamsSubmitManifestSeed = 16, /* tagged access entries and surface generation */
     NativeAdrenoParamsPurgeable = 32,         /* pageable owned BOs and Method 21 */
-    NativeAdrenoParamsSubmitPins = 64,        /* v4 Method 22 */
     NativeAdrenoParamsPinLimitShift = 16,
     NativeAdrenoParamsPinLimitMask = 0x7fff0000u  /* Bit 31 remains available for optional flags. */
 };
@@ -126,7 +122,7 @@ struct NativeAdrenoAbiSubmitBuffer {
 };
 struct NativeAdrenoAbiSubmit {
     uint32_t buffer_count;        /* 1..NativeAdrenoAbiMaxBuffers */
-    uint32_t reserved;            /* zero */
+    uint32_t pin_count;           /* number of uint64_t entries at pin_handles */
     uint64_t queue;               /* open queue; 0 is created by open() */
     uint64_t wait_fence;          /* zero or an earlier fence of this client */
     uint64_t wait_timeout_ns;     /* used only when wait_fence is nonzero */
@@ -162,11 +158,10 @@ struct NativeAdrenoAbiSubmitManifest {
     /* With HasCpuTags clear, these same 960 bytes contain up to 60 legacy entries. */
     struct NativeAdrenoAbiSubmitAccess accesses[NativeAdrenoAbiMaxManifestAccesses];
 };
-/* v4 uses the v3 manifest layout, with base.reserved replaced by pin_count.
- * pin_handles addresses pin_count uint64_t BO handles in the calling task.
+/* pin_handles addresses base.pin_count uint64_t BO handles in the calling task.
  * Every handle must identify a mapped BO of this connection. Repeats and
  * executable BOs in the table are allowed. A zero count ignores the pointer.
- * A zeroed manifest requests conservative surface tracking, as in method 5. */
+ * A zeroed manifest requests conservative surface tracking. */
 struct NativeAdrenoAbiSubmitPins {
     struct NativeAdrenoAbiSubmitManifest commands;
     uint64_t pin_handles;
@@ -262,7 +257,7 @@ static_assert(sizeof(NativeAdrenoAbiSubmitAccessLegacy) * NativeAdrenoAbiMaxMani
               sizeof(NativeAdrenoAbiSubmitAccess) * NativeAdrenoAbiMaxManifestAccesses, "manifest payload parity");
 static_assert(sizeof(NativeAdrenoAbiSubmitManifest) == 4080 &&
               __builtin_offsetof(NativeAdrenoAbiSubmitManifest, manifest_flags) == 3104 &&
-              __builtin_offsetof(NativeAdrenoAbiSubmitManifest, accesses) == 3120, "ABI submit manifest layout");
+              __builtin_offsetof(NativeAdrenoAbiSubmitManifest, accesses) == 3120, "submit command and access layout");
 static_assert(sizeof(NativeAdrenoAbiSubmitPins) == 4088 &&
               __builtin_offsetof(NativeAdrenoAbiSubmitPins, pin_handles) == 4080, "ABI v4 submit layout");
 static_assert(NativeAdrenoAbiMaxPins <= (NativeAdrenoParamsPinLimitMask >> NativeAdrenoParamsPinLimitShift),
@@ -275,7 +270,7 @@ static_assert(sizeof(NativeAdrenoAbiBoAlloc) == 16, "ABI alloc layout");
 static_assert(sizeof(NativeAdrenoAbiBoMap) == 32, "ABI map layout");
 static_assert(sizeof(NativeAdrenoAbiBoImport) == 16, "ABI import layout");
 static_assert(sizeof(NativeAdrenoAbiSubmitBuffer) == 24, "ABI buffer layout");
-static_assert(sizeof(NativeAdrenoAbiSubmit) == 32 + 24 * NativeAdrenoAbiMaxBuffers, "ABI submit layout");
+static_assert(sizeof(NativeAdrenoAbiSubmit) == 32 + 24 * NativeAdrenoAbiMaxBuffers, "executable IB list layout");
 static_assert(sizeof(NativeAdrenoAbiBoCpuMap) == 8, "ABI cpu map layout");
 static_assert(sizeof(NativeAdrenoAbiBoCpuMapReply) == 16, "ABI cpu map reply layout");
 static_assert(sizeof(NativeAdrenoAbiBoCpuUnmap) == 16, "ABI cpu unmap layout");

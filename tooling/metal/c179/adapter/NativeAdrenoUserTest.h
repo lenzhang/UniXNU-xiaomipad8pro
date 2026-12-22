@@ -71,8 +71,8 @@ struct Gpu {
     }
     int method(uint32_t m, const void *in, size_t is, void *out, size_t os) {
         if (mailbox) return mailboxMethod(m, in, is, out, os);
-        uint8_t buffer[8 + sizeof(NativeAdrenoAbiSubmit)];
-        if (is > sizeof(NativeAdrenoAbiSubmit)) return -1;
+        uint8_t buffer[8 + sizeof(NativeAdrenoAbiSubmitPins)];
+        if (is > sizeof(NativeAdrenoAbiSubmitPins)) return -1;
         const uint32_t header[2] = {kTunnelMagic, m};
         memcpy(buffer, header, 8);
         if (is) memcpy(buffer + 8, in, is);
@@ -155,11 +155,12 @@ int runTest(Gpu &gpu, uint32_t mapFlags, int &step, int &error) {
     }
     for (unsigned i = 0; i < 12; ++i) iw[i] = words[i];
     __asm__ volatile("dsb sy" ::: "memory");   // the mapping is non-cacheable and the GPU is an outer-shareable observer
-    NativeAdrenoAbiSubmit submit = {};
+    NativeAdrenoAbiSubmitPins wire{};
+    auto &submit=wire.commands.base;
     submit.buffer_count = 1;
     submit.buffers[0] = {ib.handle, ibIova, sizeof words};
     NativeAdrenoAbiSubmitReply sr = {};
-    if (!check(gpu.method(NativeAdrenoMethodSubmit, &submit, sizeof submit, &sr, sizeof sr))) return -1;
+    if (!check(gpu.method(NativeAdrenoMethodSubmitPins, &wire, sizeof wire, &sr, sizeof sr))) return -1;
     NativeAdrenoAbiWaitFence wait = {sr.fence, 200000000ull};
     if (!check(gpu.method(NativeAdrenoMethodWaitFence, &wait, sizeof wait, nullptr, 0))) return -1;
     __asm__ volatile("dsb sy" ::: "memory");
@@ -286,11 +287,12 @@ __attribute__((unused)) static void remapProbe(Gpu &gpu) {
             if (probeMap(gpu, next, kSource)) {gProbe[1 + v] = 'x'; probeFree(gpu, next); break;}
             source = next;
         }
-        NativeAdrenoAbiSubmit submit = {};
+        NativeAdrenoAbiSubmitPins wire{};
+        auto &submit=wire.commands.base;
         submit.buffer_count = 1;
         submit.buffers[0] = {ib.handle, kIb, uint64_t(n) * 4};
         NativeAdrenoAbiSubmitReply sr = {};
-        if (gpu.method(NativeAdrenoMethodSubmit, &submit, sizeof submit, &sr, sizeof sr)) {gProbe[1 + v] = 'x'; probeFree(gpu, next); continue;}
+        if (gpu.method(NativeAdrenoMethodSubmitPins, &wire, sizeof wire, &sr, sizeof sr)) {gProbe[1 + v] = 'x'; probeFree(gpu, next); continue;}
         if (v == 3) {
             usleep(20000);   // the CP is spinning on the flag
             probeFree(gpu, source);
@@ -360,11 +362,12 @@ static int replayLoad(Gpu &gpu, Replay &r, uint32_t mapFlags) {
 }
 // Submits the first dwords of the IB and waits up to 2 s; a timeout leaves the buffers referenced by the stuck CP.
 static int replayRun(Gpu &gpu, Replay &r, uint32_t dwords) {
-    NativeAdrenoAbiSubmit submit = {};
+    NativeAdrenoAbiSubmitPins wire{};
+    auto &submit=wire.commands.base;
     submit.buffer_count = 1;
     submit.buffers[0] = {r.handles[r.ibIndex], turnipreplay::kIbIova, uint64_t(dwords) * 4};
     NativeAdrenoAbiSubmitReply sr = {};
-    if (int e = gpu.method(NativeAdrenoMethodSubmit, &submit, sizeof submit, &sr, sizeof sr)) return e;
+    if (int e = gpu.method(NativeAdrenoMethodSubmitPins, &wire, sizeof wire, &sr, sizeof sr)) return e;
     int waited = -1;
     for (unsigned t = 0; t < 10 && waited; ++t) {
         NativeAdrenoAbiWaitFence wait = {sr.fence, 200000000ull};
@@ -534,7 +537,7 @@ static bool replayPhase(Gpu &gpu) {
 // after the replay). Returns false when the CP stopped.
 static bool replaySecondClient(Gpu &gpu) {
     unsigned conn = 0;
-    if (gpu.openFn(gpu.port, mach_task_self(), 0x4147, &conn) != 0 || !conn) {gReplayControls[2] = 'o'; return true;}
+    if (gpu.openFn(gpu.port, mach_task_self(), NativeAdrenoPluginOpenType, &conn) != 0 || !conn) {gReplayControls[2] = 'o'; return true;}
     const unsigned first = gpu.conn;
     volatile uint32_t *mailbox = gpu.mailbox;
     gpu.conn = conn;
@@ -587,8 +590,8 @@ static int adrenoUserTest(unsigned port, const char *process) {
     gpu.mark(1);
     if (!open || !close || !gpu.call || !gpu.map || !gpu.unmap) return -1;
     gpu.mark(2);
-    // 0x4147 ('AG') is the open type the driver serves; the original IOGPU library's type-1 opens are refused.
-    const int openResult = open(port, mach_task_self(), 0x4147, &gpu.conn);
+    // The v4 plugin open type is versioned; the original IOGPU library's type-1 opens are refused.
+    const int openResult = open(port, mach_task_self(), NativeAdrenoPluginOpenType, &gpu.conn);
     if (openResult != 0 || !gpu.conn) {
         // The exact kern_return_t, as two markers (high and low half), after the failure marker.
         gpu.mark(0x4f01);

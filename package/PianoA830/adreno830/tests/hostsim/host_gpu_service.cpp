@@ -68,11 +68,6 @@ bool a830()
     static const int chosen=[] {const char *gpu=std::getenv("HOSTSIM_GPU");return gpu && !std::strcmp(gpu,"a830")?1:0;}();
     return chosen!=0;
 }
-bool abiExtensions()
-{
-    const char *enabled=std::getenv("HOSTSIM_GPU_ABI_EXT");
-    return a830() && enabled && !std::strcmp(enabled,"1");
-}
 /* UniXNU-piano (2026-11-12): HOSTSIM_VA=16 (a830 only): the 16 GiB aperture piano's kernel runs with (pagani-gpu-va 16: a 34-bit
  * input, 8209 table pages) and its client window table (NativeAdrenoClientWindows16G; with ADRENO830_MACOS macOS's: the render server
  * 3.5 GiB up to 4 GiB), instead of the 4 GiB one. */
@@ -201,7 +196,7 @@ bool build() {
         GpuMemptrsIova)!=kIOReturnSuccess) {std::fprintf(stderr,"host gpu: ring attach failed\n");return false;}
     context->vm()->setFenceSource(ring.memptrs()+1);
     if(execbuf.attach(context->vm(),&ring)!=kIOReturnSuccess) {std::fprintf(stderr,"host gpu: submit attach failed\n");return false;}
-    if(abiExtensions())execbuf.enableSurfaceGeneration();
+    execbuf.enableSurfaceGeneration();
     if(timer.attach(&timeio,a830()?NativeAdrenoTimeGmu:NativeAdrenoTimeCp)!=kIOReturnSuccess)return false;
     submissions=0;peerFence=0;memptrs[0]=0;memptrs[1]=0;
     if(const char *start=std::getenv("HOSTSIM_FENCE_START")) {
@@ -235,7 +230,6 @@ int host_gpu_open() {
     IOReturn st=client.open(NativeAdrenoAbiVersion,context->vm(),&execbuf,&ring,input_bits,context->outputBits(),
         a830()?terms.objects:NativeAdrenoClientMaxObjects);
     if(st) {std::fprintf(stderr,"host gpu: client open failed %d\n",st);return kIOReturnNotReady;}
-    client.enableAbiExtensions(abiExtensions(),true);
     std::setvbuf(stderr,nullptr,_IONBF,0);
     client.attachTimer(&timer);
     if(a830()) {
@@ -280,7 +274,7 @@ int host_gpu_call(uint32_t method,const void *in,size_t in_size,void *out,size_t
     IOReturn status;
     if(NativeAdrenoUserClient::isSubmit(method)) {
         NativeAdrenoPinTable *pins=nullptr;
-        if(method==NativeAdrenoMethodSubmitPins && abiExtensions()) {
+        {
             if(!out || out_size!=sizeof(NativeAdrenoAbiSubmitReply))return kIOReturnBadArgument;
             if(preparing_pins)return kIOReturnBusy;
             const IOReturn prepared=pin_table.prepare(in,in_size,copyPins,execbuf,client.capacity());

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* Per-surface GPU fence (NativeAdrenoSurfaceFence.h): the table's rules, then the same rules through the real user client's
- * method 19 / method 5 over test_userclient's SMMU and CP fixture. Run by `test_userclient --surface-fence`. */
+ * SubmitPins with and without a manifest over test_userclient's SMMU and CP fixture. Run by `test_userclient --surface-fence`. */
 #ifndef PIANO_A830_SURFACE_FENCE_TESTS_H
 #define PIANO_A830_SURFACE_FENCE_TESTS_H
 #include "NativeAdrenoSurfaceFence.h"
@@ -61,7 +61,7 @@ static void tableRules()
     {   /* Unmanifested submits raise matched queries (and only matched ones: unmatched is global anyway). */
         auto *t = new Table{};
         put(*t, S, 5);
-        t->record(nullptr, 0, false, 11);   /* method 5: no manifest */
+        t->record(nullptr, 0, false, 11);   /* no manifest */
         CHECK(t->unmanifestedHigh() == 11 && t->lastSubmitted() == 11);
         Reply r = ask(*t, S, 12);
         CHECK(r.matched == 1 && r.unmanifested == 1 && r.target == 11);
@@ -190,13 +190,12 @@ static std::vector<uint64_t> pagesWithFence(const Table &t, uint32_t fence)
 
 static int wireThrough()
 {
-    static_assert(NativeAdrenoMethodSubmit == 5 && NativeAdrenoMethodSubmitManifest == 19);
+    static_assert(NativeAdrenoMethodSubmitPins == 22);
     Path p;
     CHECK(!exposed(p));
     CHECK(!p.client.setScope(NativeAdrenoAbiMaxQueues, Base, ArenaBytes / 2));
     const NativeAdrenoAbiDeviceInfo device{0x43050a01, 2u << 20, 0x100000, 0x200000, Base, ArenaBytes, 15, 3, 1, 6, 1, 0};
     CHECK(!p.client.attachDeviceInfo(&device));
-    p.client.enableAbiExtensions(true);
     p.execbuf.enableSurfaceGeneration();
     /* Several jobs in flight at once (machdep.piano_gpu_ext_inflight), as WindowServer's and an app's jobs are. */
     __atomic_store_n(&adreno830_ext_inflight, 6u, __ATOMIC_RELAXED);
@@ -235,8 +234,8 @@ static int wireThrough()
     CHECK(!p.execbuf.attachLocks(&locks));
 
     auto submitManifest = [&](uint32_t flags, std::initializer_list<NativeAdrenoAbiSubmitAccessLegacy> accesses, uint64_t wait = 0) {
-        static NativeAdrenoAbiSubmitManifest manifest;
-        manifest = {};
+        NativeAdrenoAbiSubmitPins request{};
+        auto &manifest=request.commands;
         manifest.base.buffer_count = 1;
         manifest.base.wait_fence = wait;
         manifest.base.buffers[0] = {ib, Base, 4};
@@ -246,7 +245,7 @@ static int wireThrough()
         size_t at = 0;
         for (const auto &access : accesses) {memcpy(payload + at, &access, sizeof(access)); at += sizeof(access);}
         NativeAdrenoAbiSubmitReply reply{};
-        CHECK(!abiCall(p.client, 19, &manifest, sizeof(manifest), &reply, sizeof(reply)));
+        CHECK(!pinCall(p.client, p.execbuf, &request, sizeof(request), &reply, sizeof(reply)));
         return uint32_t(reply.fence);
     };
     const uint32_t full = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete;
@@ -290,16 +289,16 @@ static int wireThrough()
     r = ask(table, surfacePage0, p.ring.lastSubmitted());
     CHECK(r.matched && r.target == f4);
 
-    /* 5. A manifest without the Complete flag, and a plain method-5 submit: unmanifested, every matched target is raised. */
+    /* 5. A manifest without the Complete flag, and a submit with no manifest: unmanifested, every matched target is raised. */
     const uint32_t f6 = submitManifest(NativeAdrenoManifestFlagHasManifest, {{background, 0, 1 | NativeAdrenoAccessFlagWrite}});
     CHECK(table.unmanifestedHigh() == f6);
     r = ask(table, surfacePage0, p.ring.lastSubmitted());
     CHECK(r.matched && r.unmanifested && r.target == f6);
-    NativeAdrenoAbiSubmit plain{};
-    plain.buffer_count = 1;
-    plain.buffers[0] = {ib, Base, 4};
+    NativeAdrenoAbiSubmitPins plain{};
+    plain.commands.base.buffer_count = 1;
+    plain.commands.base.buffers[0] = {ib, Base, 4};
     NativeAdrenoAbiSubmitReply plainReply{};
-    CHECK(!abiCall(p.client, 5, &plain, sizeof(plain), &plainReply, sizeof(plainReply)));
+    CHECK(!pinCall(p.client, p.execbuf, &plain, sizeof(plain), &plainReply, sizeof(plainReply)));
     const uint32_t f7 = uint32_t(plainReply.fence);
     CHECK(f7 == f6 + 1 && table.unmanifestedHigh() == f7);
     r = ask(table, surfacePage0, p.ring.lastSubmitted());
@@ -309,7 +308,8 @@ static int wireThrough()
     /* 6. An access the table cannot resolve to a page (no handle) is refused by the manifest check, so nothing is recorded. */
     {
         const uint64_t before = table.stats.records;
-        NativeAdrenoAbiSubmitManifest manifest{};
+        NativeAdrenoAbiSubmitPins request{};
+        auto &manifest=request.commands;
         manifest.base.buffer_count = 1;
         manifest.base.buffers[0] = {ib, Base, 4};
         manifest.manifest_flags = full;
@@ -317,7 +317,7 @@ static int wireThrough()
         const NativeAdrenoAbiSubmitAccessLegacy ghost{0x7777, 0, 1 | NativeAdrenoAccessFlagWrite};
         memcpy(manifest.accesses, &ghost, sizeof(ghost));
         NativeAdrenoAbiSubmitReply reply{};
-        CHECK(abiCall(p.client, 19, &manifest, sizeof(manifest), &reply, sizeof(reply)) == kIOReturnBadArgument);
+        CHECK(pinCall(p.client, p.execbuf, &request, sizeof(request), &reply, sizeof(reply)) == kIOReturnBadArgument);
         CHECK(table.stats.records == before && p.ring.lastSubmitted() == f7);
     }
 
@@ -345,7 +345,7 @@ static int surfaceFenceTests()
     CHECK(!surfacefence::wireThrough());
     std::puts("PASS: surface fence table: exclusion of another client's writes, unmanifested/incomplete/no-manifest raise, unmatched page = "
               "the ring's newest, set eviction high-water, recovery epoch, wrap, write cap, 3 lock-free readers against a churning writer; "
-              "method 19 Write accesses (BO base and first page) and method 5 recorded through the real client, a refused manifest records nothing");
+              "write accesses (BO base and first page) and empty manifests recorded through the real client, a refused manifest records nothing");
     return 0;
 }
 #endif

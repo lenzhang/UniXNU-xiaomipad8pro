@@ -2,7 +2,7 @@
 /* The ABI shell (ARCHITECTURE 2.2, 3.3, 6): the IOKit surface of the running A830. At S9 the orchestrator hands this file the live
  * VM, submit object, ring, clock, timer and DeviceInfo; one IOService (NativeAdrenoGpuPublished, named "NativeAdrenoGpu") is
  * published, and the staged AGXAccelerator (NativeAdrenoAccelerator.cpp) routes its newUserClient here too. Each GPU connection
- * (open type 0x4147) mounts its own NativeAdrenoUserClient core in one of NativeAdrenoMaxClients slots: own handles, own queue
+ * (the v4 plugin open type) mounts its own NativeAdrenoUserClient core in one of NativeAdrenoMaxClients slots: own handles, own queue
  * range and reserved job slot on the one ring, own window of the one GPU address space (slot 0, the render server's, the large
  * one), own fault and suspend counters. Closing a connection waits for its own jobs only, then unmaps and frees what it created.
  * Locks (M10, ARCHITECTURE 5.4): every connection has its own lock around its core; the submit object's Ring lock and the BO
@@ -643,7 +643,6 @@ struct Slot {
 };
 struct Published {
     bool published=false;
-    bool abi_extensions=false;
     NativeAdrenoVm *vm=nullptr;
     NativeAdrenoSubmit *submit=nullptr;
     NativeAdrenoRing *ring=nullptr;
@@ -1350,7 +1349,6 @@ IOReturn AGXDeviceUserClient::mount(bool kernel,unsigned limit,const char *&why)
         noteSlotRefusal(name_,large,listed,taken);
     }
     if(!status) {
-        box->core.enableAbiExtensions(g.abi_extensions,true);
         if(g.timer)box->core.attachTimer(g.timer);
         if(g.info)box->core.attachDeviceInfo(g.info);
         box->core.attachStatus(&box->status);   /* counted per connection from here on (ARCHITECTURE 4.13.4) */
@@ -1997,16 +1995,6 @@ IOReturn __attribute__((noinline)) AGXDeviceUserClient::submit(uint32_t method,c
             }
             lockMetered(lock_,Adreno830WaitConnection);
             const bool closed=closing();
-#ifdef ADRENO830_MACOS
-            // Check again after taking the power lease and connection lock.
-            // Another client may have become eligible while those blocked.
-            const bool selected=!closed && !pins && select(*retry_fence,true);
-            if(!selected && !pins && !closed) {
-                IOLockUnlock(lock_);
-                if(power)power->release();
-                return NativeAdrenoSubmitRetry;
-            }
-#endif
             IOReturn result=closed?NativeAdrenoReturnAborted:box_->core.dispatch(method,input,input_size,output,output_size,&g.clock,pins);
             if(result==NativeAdrenoSubmitRetry)*retry_fence=box_->core.retryFence();
 #ifdef ADRENO830_MACOS
@@ -2024,13 +2012,6 @@ IOReturn __attribute__((noinline)) AGXDeviceUserClient::submit(uint32_t method,c
                 adreno830_recovery_report(A830FaultWptrFence,g.ring->wptrStats().failures);
             }
             if(result==NativeAdrenoSubmitRetry)native_adreno_submit_outer[0]=native_adreno_submit_outer[0]+1;
-#ifdef ADRENO830_MACOS
-            if(selected) {
-                NativeAdrenoAbiSubmitReply reply{};
-                if(result==kIOReturnSuccess)memcpy(&reply,output,sizeof reply);
-                finish(uint32_t(reply.fence),result==NativeAdrenoSubmitRetry);
-            }
-#endif
             return result;
         };
     const IOReturn status=NativeAdrenoSubmitWithRetry(
@@ -2151,7 +2132,6 @@ IOReturn AGXDeviceUserClient::importBo(const void *input,size_t input_size,void 
 static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const void *input,size_t input_size,void *output,size_t output_size,
     NativeAdrenoFailureSnapshot *snapshot,NativeAdrenoSubmitRefusal *refusal)
 {
-    if(!g.abi_extensions && NativeAdrenoUserClient::isAbiExtension(method))return kIOReturnUnsupported;
     /* The call meter: the whole call as its caller sees it, the waits for the connection's lock, a full ring's sleep and the teardown of a
      * freed BO's CPU view included; the waits are counted apart as well (ARCHITECTURE 8.8). */
     const NativeAdrenoCallTimer timer(&g.clock,NativeAdrenoMeterKindOf(method));
@@ -2173,7 +2153,6 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
     IOReturn status;
     if(method==NativeAdrenoMethodWaitFence)status=connection->waitFence(input,input_size,output,output_size);
     else if(method==NativeAdrenoMethodSubmitPins)status=connection->submitPins(input,input_size,output,output_size,refusal);
-    else if(NativeAdrenoUserClient::isSubmit(method))status=connection->submit(method,input,input_size,output,output_size,refusal);
     else {
         status=connection->locked(method,input,input_size,output,output_size,snapshot);
         if(method==NativeAdrenoMethodBoMap && !status && !connection->kernel_ && connection->lock_) {
@@ -2195,7 +2174,6 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
 }
 IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size)
 {
-    if(!g.abi_extensions && NativeAdrenoUserClient::isAbiExtension(method))return kIOReturnUnsupported;
     if(NativeAdrenoIsHandoffMethod(method)) {
 #ifdef ADRENO830_MACOS
         /* MODE grants access to the composed IOSurface and writable physical
@@ -2329,7 +2307,7 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
         {&action,0,sizeof(NativeAdrenoAbiBoAlloc),0,sizeof(NativeAdrenoAbiBoAllocReply)},
         {&action,0,sizeof(NativeAdrenoAbiBoMap),0,sizeof(NativeAdrenoAbiBoMapReply)},
         {&action,0,sizeof(NativeAdrenoAbiBoFree),0,0},
-        {&action,0,sizeof(NativeAdrenoAbiSubmit),0,sizeof(NativeAdrenoAbiSubmitReply)},
+        {},   /* retired selector 5 */
         {&action,0,sizeof(NativeAdrenoAbiWaitFence),0,0},
         {&action,0,0,0,sizeof(NativeAdrenoAbiTimestamp)},
         {&action,0,0,0,sizeof(NativeAdrenoAbiStatus)},
@@ -2343,7 +2321,7 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
         {&action,0,sizeof(NativeAdrenoAbiBoImport),0,sizeof(NativeAdrenoAbiBoAllocReply)},
         {&action,0,sizeof(NativeAdrenoAbiPriority),0,0},
         {&action,0,sizeof(NativeAdrenoAbiNote),0,0},
-        {&action,0,sizeof(NativeAdrenoAbiSubmitManifest),0,sizeof(NativeAdrenoAbiSubmitReply)},
+        {},   /* retired selector 19 */
         {&action,0,sizeof(NativeAdrenoAbiSurfaceGenQuery),0,sizeof(NativeAdrenoAbiSurfaceGenReply)},
         {&action,0,sizeof(NativeAdrenoAbiBoSetPurgeable),0,sizeof(NativeAdrenoAbiBoSetPurgeableReply)},
         {&action,0,sizeof(NativeAdrenoAbiSubmitPins),0,sizeof(NativeAdrenoAbiSubmitReply)}};
@@ -2369,8 +2347,7 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
     native_adreno_metal_diag.ext_selector=selector;
     native_adreno_metal_diag.ext_in=arguments?arguments->structureInputSize:0xffff;
     native_adreno_metal_diag.ext_out=arguments?arguments->structureOutputSize:0xffff;
-    if(selector<1 || selector>sizeof(table)/sizeof(table[0]) ||
-        (!g.abi_extensions && NativeAdrenoUserClient::isAbiExtension(selector))) {
+    if(selector<1 || selector>sizeof(table)/sizeof(table[0]) || !table[selector-1].function) {
         native_adreno_metal_diag.ext_status=uint32_t(kIOReturnUnsupported);
         return kIOReturnUnsupported;
     }
@@ -2448,7 +2425,7 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
     if (owningTask != kernel_task && PianoGLSurfaceClient::handles(type))
         return PianoGLSurfaceClient::open(provider, owningTask, securityID, type, properties, handler);
 #endif
-    if((type>>16)==NativeAdrenoPluginOpenType && (type&0xffff))return noteMarker(type&0xffff);
+    if((type>>16)==0x4147 && (type&0xffff))return noteMarker(type&0xffff);
     shiftName(native_adreno_metal_diag.opener);
     AGXDeviceUserClient *connection=new AGXDeviceUserClient;
     if(!connection)return kIOReturnNoMemory;
@@ -2508,6 +2485,8 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
         discard();
         native_adreno_metal_diag.foreign_opens=native_adreno_metal_diag.foreign_opens+1;
         native_adreno_metal_diag.foreign_type=type;
+        if((type&0xffffu)==0x4147)
+            IOLog("PianoA830: GPU open refused: submit ABI %u required (client type %#x)\n",NativeAdrenoAbiVersion,type);
         return kIOReturnUnsupported;
     }
     /* The plugin's open types are granted by this driver: the grant is a property of the client object that the kernel's open path
@@ -3186,10 +3165,7 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
     }
     g.vm=vm;g.submit=submit;g.ring=ring;g.clock=*clock;g.timer=timer;g.info=info;g.windows=windows;
     g.input_bits=input_bits;g.output_bits=output_bits;g.service=service;
-    uint32_t abi_extensions=1;
-    PE_parse_boot_argn("piano-gpu-abi-ext",&abi_extensions,sizeof(abi_extensions));
-    g.abi_extensions=abi_extensions==1;
-    if(g.abi_extensions)submit->enableSurfaceGeneration();
+    submit->enableSurfaceGeneration();
     /* The VM's phase and kind counters count from here on (pagani-gpu-kopt bit 5): the clients' mappings, which is what they are for. */
     native_adreno_vm_now_us=NativeAdrenoKoptOn(NativeAdrenoKoptVmClock)?nowUs:nullptr;
     native_adreno_p0b_now_us=nowUs;   /* UniXNU-piano: GPU-PAGED P0b's figures (NativeAdrenoPoolBypass.h) are timed from here on */

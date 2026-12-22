@@ -114,18 +114,17 @@ int main()
     check(NativeAdrenoEventNote(&full, "late", 1, 1) == 1 && NativeAdrenoEventNote(&full, "later", 1, 1) == 0,
           "with every key used, the overflow is one key");
     check(NativeAdrenoCallRoutine(NativeAdrenoMethodWaitFence, code(0xe00002d6u)) &&
-          NativeAdrenoCallRoutine(NativeAdrenoMethodSubmit, code(0xe00002d5u)) &&
           NativeAdrenoCallRoutine(NativeAdrenoMethodSubmitPins, code(0xe00002d5u)) &&
           NativeAdrenoCallRoutine(NativeAdrenoMethodBoFree, code(0xe00002d5u)) &&
           NativeAdrenoCallRoutine(NativeAdrenoMethodGetStatus, code(0xe00002c7u)) && NativeAdrenoCallRoutine(NativeAdrenoMethodBoAlloc, 0),
           "the answers Turnip expects are routine");
     check(!NativeAdrenoCallRoutine(NativeAdrenoMethodBoAlloc, code(0xe00002bdu)) &&
           !NativeAdrenoCallRoutine(NativeAdrenoMethodWaitFence, code(0xe00002edu)) &&
-          !NativeAdrenoCallRoutine(NativeAdrenoMethodSubmit, code(0xe00002edu)) &&
+          !NativeAdrenoCallRoutine(NativeAdrenoMethodSubmitPins, code(0xe00002edu)) &&
           !NativeAdrenoCallRoutine(NativeAdrenoMethodBoImport, code(0xe00002c2u)), "every other failure is an event");
     static const struct {uint32_t method; const char *name;} methods[] = {
         {NativeAdrenoMethodQuery, "Query"}, {NativeAdrenoMethodBoAlloc, "BoAlloc"}, {NativeAdrenoMethodBoMap, "BoMap"},
-        {NativeAdrenoMethodBoFree, "BoFree"}, {NativeAdrenoMethodSubmit, "Submit"}, {NativeAdrenoMethodWaitFence, "WaitFence"},
+        {NativeAdrenoMethodBoFree, "BoFree"}, {NativeAdrenoMethodWaitFence, "WaitFence"},
         {NativeAdrenoMethodGetTimestamp, "GetTimestamp"}, {NativeAdrenoMethodGetStatus, "GetStatus"},
         {NativeAdrenoMethodSetMetadata, "SetMetadata"}, {NativeAdrenoMethodGetMetadata, "GetMetadata"},
         {NativeAdrenoMethodCreateQueue, "CreateQueue"}, {NativeAdrenoMethodCloseQueue, "CloseQueue"},

@@ -24,7 +24,7 @@ static unsigned kinds()
     unsigned checks=0;
     const struct {uint32_t method;unsigned kind;} table[]={
         {NativeAdrenoMethodBoAlloc,Adreno830CallAlloc},{NativeAdrenoMethodBoMap,Adreno830CallMap},{NativeAdrenoMethodBoFree,Adreno830CallFree},
-        {NativeAdrenoMethodBoImport,Adreno830CallImport},{NativeAdrenoMethodSubmit,Adreno830CallSubmit},
+        {NativeAdrenoMethodBoImport,Adreno830CallImport},
         {NativeAdrenoMethodSubmitPins,Adreno830CallSubmit},
         {NativeAdrenoMethodWaitFence,Adreno830CallKinds},{NativeAdrenoMethodQuery,Adreno830CallKinds},{NativeAdrenoMethodBoCpuMap,Adreno830CallKinds},
         {0,Adreno830CallKinds},{0xffffffffu,Adreno830CallKinds}};
@@ -97,7 +97,7 @@ static unsigned classes()
 {
     const struct {uint32_t method;unsigned which;} table[]={
         {NativeAdrenoMethodBoAlloc,Adreno830ClassAlloc},{NativeAdrenoMethodBoMap,Adreno830ClassMap},{NativeAdrenoMethodBoFree,Adreno830ClassFree},
-        {NativeAdrenoMethodBoImport,Adreno830ClassImport},{NativeAdrenoMethodSubmit,Adreno830ClassSubmit},
+        {NativeAdrenoMethodBoImport,Adreno830ClassImport},
         {NativeAdrenoMethodSubmitPins,Adreno830ClassSubmit},
         {NativeAdrenoMethodWaitFence,Adreno830ClassWait},{NativeAdrenoMethodBoCpuMap,Adreno830ClassCpu},
         {NativeAdrenoMethodBoCpuUnmap,Adreno830ClassCpu},{NativeAdrenoMethodGetTimestamp,Adreno830ClassOther},

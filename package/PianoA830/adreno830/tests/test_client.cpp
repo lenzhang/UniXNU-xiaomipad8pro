@@ -112,6 +112,7 @@ static int exposed(Path &p)
  * round-trip proves both sides agree on every wire record. */
 struct Wire {
     NativeAdrenoUserClient *core;
+    NativeAdrenoSubmit *submit;
     const NativeAdrenoRingClock *clock;
     unsigned calls=0;
     unsigned corrupt_input=0,corrupt_version=0;
@@ -122,7 +123,10 @@ static int call(void *cookie,uint32_t method,const void *input,size_t input_size
     Wire *w=static_cast<Wire *>(cookie);CHECK(w && w->core);++w->calls;
     size_t size=input_size;
     if(w->corrupt_input && size)size-=1;
-    const IOReturn status=w->core->dispatch(method,input,size,output,output_size,w->clock);
+    NativeAdrenoPinTable pins;
+    if(method==NativeAdrenoMethodSubmitPins)
+        if(const auto prepared=pins.prepare(input,size,nullptr,*w->submit,w->core->capacity()))return prepared;
+    const IOReturn status=w->core->dispatch(method,input,size,output,output_size,w->clock,&pins);
     if(!status && w->corrupt_version && method==NativeAdrenoMethodQuery &&
         output && output_size==sizeof(NativeAdrenoAbiParams))
         static_cast<NativeAdrenoAbiParams *>(output)->abi_version=NativeAdrenoAbiVersion+1;
@@ -137,7 +141,7 @@ int main()
         NativeAdrenoStatus counters;CHECK(p.client.attachStatus(&counters)==kIOReturnSuccess);
         NativeAdrenoTimer timer;CHECK(timer.attach(&timeio,NativeAdrenoTimeCp)==kIOReturnSuccess);
         CHECK(p.client.attachTimer(&timer)==kIOReturnSuccess);
-        Wire wire{&p.client,&ringclock};
+        Wire wire{&p.client,&p.execbuf,&ringclock};
         NativeAdrenoTransport t=transport(&wire);
         NativeAdrenoClient client;
         CHECK(client.open(&t)==kIOReturnSuccess && client.isOpen());
@@ -198,7 +202,7 @@ int main()
     /* A transport that perturbs the version is refused at open. */
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
-        Wire wire{&p.client,&ringclock};wire.corrupt_version=1;
+        Wire wire{&p.client,&p.execbuf,&ringclock};wire.corrupt_version=1;
         NativeAdrenoTransport t=transport(&wire);
         NativeAdrenoClient client;
         CHECK(client.open(&t)==kIOReturnUnsupported && !client.isOpen());
@@ -208,7 +212,7 @@ int main()
     /* Altered record sizes reach the kernel and are refused without effects. */
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
-        Wire wire{&p.client,&ringclock};wire.corrupt_input=1;
+        Wire wire{&p.client,&p.execbuf,&ringclock};wire.corrupt_input=1;
         NativeAdrenoTransport t=transport(&wire);
         NativeAdrenoClient client;
         CHECK(client.open(&t)==kIOReturnSuccess);
@@ -224,7 +228,7 @@ int main()
     /* Client-side refusals never call the transport. */
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
-        Wire wire{&p.client,&ringclock};
+        Wire wire{&p.client,&p.execbuf,&ringclock};
         NativeAdrenoTransport t=transport(&wire);
         NativeAdrenoClient client;
         uint64_t handle=0;

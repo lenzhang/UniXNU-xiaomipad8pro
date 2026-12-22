@@ -37,7 +37,7 @@ IOReturn NativeAdrenoPinTable::prepare(const void *input,size_t input_size,CopyI
     uint32_t commands=0,pins=0;
     uint64_t address=0;
     memcpy(&commands,wire+offsetof(NativeAdrenoAbiSubmit,buffer_count),sizeof(commands));
-    memcpy(&pins,wire+offsetof(NativeAdrenoAbiSubmit,reserved),sizeof(pins));
+    memcpy(&pins,wire+offsetof(NativeAdrenoAbiSubmit,pin_count),sizeof(pins));
     memcpy(&address,wire+offsetof(NativeAdrenoAbiSubmitPins,pin_handles),sizeof(address));
     size_t copy_bytes=0,count=0,bytes=0;
     if(!commands || commands>NativeAdrenoAbiMaxBuffers || (pins>limit || pins>NativeAdrenoAbiMaxPins) ||
@@ -417,7 +417,7 @@ IOReturn NativeAdrenoUserClient::close()
     residency_failed_=false;suspended_maps_=resume_maps_=0;   /* every object left through freeBo, which balanced them */
     queue_base_=0;scoped_=used_=false;window_start_=window_bytes_=window_peak_=0;object_limit_=0;scanout_={};retry_fence_=0;
     source_=NativeAdrenoRingSourceExternal;
-    abi_extensions_=submit_pins_=false;priority_={1,3};
+    priority_={1,3};
     open_=false;for(auto &queue:queues_)queue=Queue{};vm_=nullptr;submit_=nullptr;ring_=nullptr;timer_=nullptr;status_=nullptr;info_=nullptr;
     return kIOReturnSuccess;
 }
@@ -469,9 +469,7 @@ IOReturn NativeAdrenoUserClient::query(NativeAdrenoAbiParams *params)
     params->abi_version=NativeAdrenoAbiVersion;
     params->input_bits=input_bits_;params->output_bits=output_bits_;
     params->flags=NativeAdrenoParamsHostImport;
-    if(abi_extensions_)params->flags|=NativeAdrenoParamsSubmitManifest|NativeAdrenoParamsSubmitManifestSeed;
-    if(submit_pins_)params->flags|=
-        NativeAdrenoParamsSubmitPins|(uint32_t(capacity())<<NativeAdrenoParamsPinLimitShift);
+    params->flags|=NativeAdrenoParamsSubmitManifestSeed|(uint32_t(capacity())<<NativeAdrenoParamsPinLimitShift);
     /* The connection's capability: BoSetPurgeable is accepted on this connection. It is not a per-BO answer - the ABI has no
      * query for one - and the truth per BO is NativeAdrenoMemory::purgeable(), false for a chunked BO whose pages the kernel
      * wires and cannot give back (review P1; Volatile and Empty are unsupported for it, KeepCurrent and NonVolatile succeed). */
@@ -855,7 +853,7 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
 #endif
     entry->mapped=handle;entry->iova=request->iova;entry->mapped_state=true;
     entry->permissions=permissions;entry->writeback=request->writeback;entry->shareability=request->shareability;
-    if(abi_extensions_ && entry->imported)submit_->surfaceMappingChanged();
+    if(entry->imported)submit_->surfaceMappingChanged();
 #ifdef ADRENO830_MACOS
     noteMapped(*entry,true);   /* UniXNU-piano */
 #endif
@@ -946,8 +944,7 @@ IOReturn NativeAdrenoUserClient::submitManifest(const void *input,NativeAdrenoAb
     memcpy(&count,wire+offsetof(NativeAdrenoAbiSubmitManifest,access_count),sizeof(count));
     const bool tagged=(flags&NativeAdrenoManifestFlagHasCpuTags)!=0;
     const bool unknown=(flags&~NativeAdrenoManifestFlagKnownMask)!=0;
-    if((!pins && unknown) ||
-       count>uint32_t(tagged?NativeAdrenoAbiMaxManifestAccesses:NativeAdrenoAbiMaxManifestLegacyAccesses))
+    if(count>uint32_t(tagged?NativeAdrenoAbiMaxManifestAccesses:NativeAdrenoAbiMaxManifestLegacyAccesses))
         return kIOReturnBadArgument;
     const size_t stride=tagged?sizeof(NativeAdrenoAbiSubmitAccess):sizeof(NativeAdrenoAbiSubmitAccessLegacy);
     const uint8_t *accesses=wire+offsetof(NativeAdrenoAbiSubmitManifest,accesses);
@@ -976,10 +973,9 @@ IOReturn NativeAdrenoUserClient::submitManifest(const void *input,NativeAdrenoAb
             }
         }
     }
-    /* Access declarations are hints for the VM: it keeps method 5's cache maintenance and BO lifetime rules. The write set is
-     * recorded with the fence once the ring issued it (submit()). */
+    /* The write set is recorded with the fence at the ring commit. */
     memcpy(&submit_request_,wire,sizeof(submit_request_));
-    if(pins)submit_request_.reserved=0;   /* v4's pin count was consumed by prepare() */
+    submit_request_.pin_count=0;   /* already consumed by prepare() */
     surface_complete_=resolved && !unknown && (flags&NativeAdrenoManifestFlagHasManifest) && (flags&NativeAdrenoManifestFlagComplete);
     surface_manifest_=true;
     const IOReturn status=submit(&submit_request_,reply,clock,pins);
@@ -1015,7 +1011,7 @@ IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
     reply->fence=0;retry_fence_=0;
     if(!open_)return SUBMIT_REFUSE(NotOpen,kIOReturnNotReady,0);
     if(!request->buffer_count || request->buffer_count>NativeAdrenoAbiMaxBuffers ||
-        request->reserved)return SUBMIT_REFUSE(Count,kIOReturnBadArgument,request->reserved);
+        request->pin_count)return SUBMIT_REFUSE(Count,kIOReturnBadArgument,request->pin_count);
     if(request->queue>=NativeAdrenoAbiMaxQueues || !queues_[request->queue].active)
         return SUBMIT_REFUSE(Queue,kIOReturnBadArgument,request->queue);
     /* No CPU wait for an earlier fence: the one ring frames work in issue order, with context-entry cache maintenance
@@ -1137,8 +1133,6 @@ size_t NativeAdrenoUserClient::inputSize(uint32_t method)
     case NativeAdrenoMethodNote:return sizeof(NativeAdrenoAbiNote);
     case NativeAdrenoMethodBoFree:return sizeof(NativeAdrenoAbiBoFree);
     case NativeAdrenoMethodBoSetPurgeable:return sizeof(NativeAdrenoAbiBoSetPurgeable);
-    case NativeAdrenoMethodSubmit:return sizeof(NativeAdrenoAbiSubmit);
-    case NativeAdrenoMethodSubmitManifest:return sizeof(NativeAdrenoAbiSubmitManifest);
     case NativeAdrenoMethodSubmitPins:return sizeof(NativeAdrenoAbiSubmitPins);
     case NativeAdrenoMethodGetSurfaceGen:return sizeof(NativeAdrenoAbiSurfaceGenQuery);
     case NativeAdrenoMethodSetMetadata:
@@ -1161,9 +1155,7 @@ size_t NativeAdrenoUserClient::outputSize(uint32_t method)
     case NativeAdrenoMethodBoSetPurgeable:return sizeof(NativeAdrenoAbiBoSetPurgeableReply);
     case NativeAdrenoMethodNote:
     case NativeAdrenoMethodSetPriority:return 0;
-    case NativeAdrenoMethodSubmitPins:
-    case NativeAdrenoMethodSubmitManifest:
-    case NativeAdrenoMethodSubmit:return sizeof(NativeAdrenoAbiSubmitReply);
+    case NativeAdrenoMethodSubmitPins:return sizeof(NativeAdrenoAbiSubmitReply);
     case NativeAdrenoMethodGetSurfaceGen:return sizeof(NativeAdrenoAbiSurfaceGenReply);
     case NativeAdrenoMethodWaitFence:return 0;
     case NativeAdrenoMethodGetTimestamp:return sizeof(NativeAdrenoAbiTimestamp);
@@ -1182,7 +1174,6 @@ size_t NativeAdrenoUserClient::outputSize(uint32_t method)
 IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
     size_t input_size,void *output,size_t output_size,const NativeAdrenoRingClock *clock,NativeAdrenoPinTable *pins)
 {
-    if(!abi_extensions_ && isAbiExtension(method))return kIOReturnUnsupported;
 #ifdef ADRENO830_MACOS
     if(method==NativeAdrenoMethodBoAlloc)alloc_refusal_={};
     if(method==NativeAdrenoMethodBoMap)map_refusal_={};
@@ -1254,21 +1245,10 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
         status=freeBo(&request);
         break;
     }
-    case NativeAdrenoMethodSubmit: {
-        NativeAdrenoAbiSubmit &request=submit_request_;
-        memcpy(&request,input,sizeof(request));
-        NativeAdrenoAbiSubmitReply reply{};
-        status=submit(&request,&reply,clock);
-        if(!status)memcpy(output,&reply,sizeof(reply));
-        break;
-    }
-    case NativeAdrenoMethodSubmitPins:
-        if(!submit_pins_) {status=kIOReturnUnsupported;break;}
+    case NativeAdrenoMethodSubmitPins: {
         if(!pins || !pins->ready_ || (pins->count_>NativeAdrenoSubmitMaxBuffers && !pins->job_)) {
             status=kIOReturnBadArgument;break;
         }
-        [[fallthrough]];
-    case NativeAdrenoMethodSubmitManifest: {
         NativeAdrenoAbiSubmitReply reply{};
         status=submitManifest(input,&reply,clock,pins);
         if(!status)memcpy(output,&reply,sizeof(reply));

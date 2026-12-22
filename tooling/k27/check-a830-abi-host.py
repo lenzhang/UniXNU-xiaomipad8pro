@@ -8,9 +8,8 @@ Builds, from package/PianoA830 (UniXNU scripts/check-turnip-darwin-host.py's rec
 kernel stack (tests/hostsim/host_gpu_service.cpp over the real VM, ring, submit and user-client code with software SMMU/CP peers;
 HOSTSIM_GPU=a830 gives the A830's DeviceInfo) inside an IOKit shim dylib (tests/hostsim/host_iokit_shim.cpp, DYLD_INSERT_LIBRARIES
 with dyld interposing). Then:
-  1. package/PianoA830/abi/abi_handshake.cpp, the darwin KMD's calls written against package/PianoA830/abi/NativeAdrenoABI.h (v2 plus
-     the v1 compat name): open 0x4147, tunnel probe, Query v2, DeviceInfo, queue, BO alloc/map/CPU lease, 256 submits with depth-three fence retirement,
-     timestamp/status, and a v1-sized Submit refused. Must PASS.
+  1. package/PianoA830/abi/abi_handshake.cpp, the darwin KMD's calls written against package/PianoA830/abi/NativeAdrenoABI.h: versioned open, tunnel probe, Query v4, DeviceInfo, queue, BO alloc/map/CPU lease, 256 submits with depth-three fence retirement,
+     timestamp/status, and obsolete open type and submit selectors refused. Must PASS.
   2. With --turnip: Adreno830's tests/hostsim/vulkan_smoke.c drives that Turnip build (vkCreateInstance, the physical device,
      vkCreateDevice, memory, a submission) over the same stack. A Turnip built against the VM's ABI v1 must fail at Query
      (--expect-turnip fail, the default when the dylib is the VM's); one rebuilt with -Dtu-darwin-abi-dir=package/PianoA830/abi must
@@ -46,8 +45,9 @@ def main():
     parser.add_argument('--turnip', type=Path, help=f'a macOS libvulkan_freedreno.dylib (e.g. the VM build {VM_TURNIP})')
     parser.add_argument('--vulkan-include', type=Path, default=VK_INCLUDE)
     parser.add_argument('--expect-turnip', choices=('pass', 'fail'))
+    parser.add_argument('--out', type=Path, default=REPO / 'out/native-kexts/PianoA830/hostsim')
     args = parser.parse_args()
-    out = REPO / 'out/native-kexts/PianoA830/hostsim'
+    out = args.out.resolve()
     includes = out / 'host-include'
     for name in ['IOKit/IOTypes.h', 'IOKit/IOReturn.h', 'IOKit/IOBufferMemoryDescriptor.h', 'IOKit/IOLib.h', 'kern/task.h']:
         path = includes / name
@@ -82,7 +82,7 @@ def main():
     (out / 'abi_handshake.log').write_text(result.stdout + result.stderr)
     print((result.stdout + result.stderr).strip())
     if result.returncode or 'PASS' not in result.stdout:
-        sys.exit('check-a830-abi-host: the v3 handshake failed')
+        sys.exit('check-a830-abi-host: the v4 handshake failed')
     if not args.turnip:
         return 0
     archs = subprocess.run(['lipo', '-archs', str(args.turnip)], capture_output=True, text=True).stdout.split()

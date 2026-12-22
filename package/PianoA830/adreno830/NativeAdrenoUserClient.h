@@ -198,8 +198,6 @@ class NativeAdrenoUserClient final {
      * owns range 0). Before either, queue_base_ is only the default 0, which a scoped client may own, so a check of "this client's own
      * range" would test someone else's jobs. */
     bool scoped_=false,used_=false;
-    bool abi_extensions_=false;
-    bool submit_pins_=false;
     NativeAdrenoAbiPriority priority_{1,3};
     NativeAdrenoSubmitBuffer submit_buffers_[NativeAdrenoAbiMaxBuffers]{};   /* submit()'s list: too large for the kernel stack */
     NativeAdrenoAbiSubmit submit_request_{};   /* the submit request as copied in, for the same reason */
@@ -321,12 +319,7 @@ public:
 #else
     uint64_t maxObjectBytes() const {return UINT64_C(1)<<NativeAdrenoAbiMaxBoBytesShift;}
 #endif
-    /* Set at connection mount, before the connection starts serving requests. */
-    void enableAbiExtensions(bool enabled,bool pins=false) {abi_extensions_=enabled;submit_pins_=enabled && pins;}
-    static bool isAbiExtension(uint32_t method) {return (method>=NativeAdrenoMethodSetPriority && method<=NativeAdrenoMethodGetSurfaceGen) ||
-        method==NativeAdrenoMethodSubmitPins;}
-    static bool isSubmit(uint32_t method) {return method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest ||
-        method==NativeAdrenoMethodSubmitPins;}
+    static bool isSubmit(uint32_t method) {return method==NativeAdrenoMethodSubmitPins;}
     NativeAdrenoAbiPriority priority() const {return priority_;}
     IOReturn query(NativeAdrenoAbiParams *);
     /* clock (dispatch's; optional): the contiguous backoff's time and the zero fill's. Without one nothing is remembered or timed. */

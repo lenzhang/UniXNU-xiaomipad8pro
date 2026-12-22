@@ -682,7 +682,7 @@ static inline NativeAdrenoClientRecord *NativeAdrenoClientRecordFor(NativeAdreno
  * BAND (M9), WAIT_SWAP2 (M12), HOLD (2026-12-14: NativeGopDisplay's GopDisplayHold.h, the render server's display holds)), without
  * any GPU lock; memory type NativeAdrenoScanoutType is the scanout. */
 enum : uint32_t {NativeAdrenoHandoffBase=0x7000,NativeAdrenoHandoffLast=0x7006,NativeAdrenoScanoutType=0x5343,
-                 NativeAdrenoPluginOpenType=0x4147,NativeAdrenoHandoffOpenType=0x4148};
+                 NativeAdrenoHandoffOpenType=0x4148};
 /* The frontend's second (2026-11-01): the render server's record for the per-second line (Adreno830StatusFrontend, AdrenoMetal's
  * FrontendSecond.h), a tunnelled method on any of its connections. Only from the render server; kIOReturnUnsupported without the line, which
  * ends the plugin's sender for good. */
@@ -701,9 +701,9 @@ static inline bool NativeAdrenoIsHandoffMethod(uint32_t method)
 /* The ABI method's name (NativeAdrenoABI.h), null for a number it has not got. */
 static inline const char *NativeAdrenoMethodName(uint32_t method)
 {
-    static const char *const names[]={nullptr,"Query","BoAlloc","BoMap","BoFree","Submit","WaitFence","GetTimestamp","GetStatus",
+    static const char *const names[]={nullptr,"Query","BoAlloc","BoMap","BoFree",nullptr,"WaitFence","GetTimestamp","GetStatus",
                                       "SetMetadata","GetMetadata","CreateQueue","CloseQueue","BoCpuMap","BoCpuUnmap","GetDeviceInfo",
-                                      "BoImport","SetPriority","Note","SubmitManifest","GetSurfaceGen","BoSetPurgeable",
+                                      "BoImport","SetPriority","Note",nullptr,"GetSurfaceGen","BoSetPurgeable",
                                       "SubmitPins"};
     return method<sizeof names/sizeof names[0]?names[method]:nullptr;
 }
@@ -736,8 +736,7 @@ static inline const char *NativeAdrenoReturnName(IOReturn status)
 static inline bool NativeAdrenoCallRoutine(uint32_t method,IOReturn status)
 {
     return !status || (method==6 /* WaitFence */ && uint32_t(status)==0xe00002d6u) ||
-           ((method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest ||
-             method==NativeAdrenoMethodSubmitPins || method==NativeAdrenoMethodBoFree) && uint32_t(status)==0xe00002d5u) ||
+           ((method==NativeAdrenoMethodSubmitPins || method==NativeAdrenoMethodBoFree) && uint32_t(status)==0xe00002d5u) ||
            (method==8 /* GetStatus */ && uint32_t(status)==0xe00002c7u);
 }
 /* How often a repeated event is written: its first time, then at its 10th, 100th, 1000th, ... occurrence with the count, so a failure

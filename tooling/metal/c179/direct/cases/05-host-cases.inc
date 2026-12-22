@@ -199,7 +199,8 @@ void sparseLayoutAndTrace()
         slots[6] = descriptor;
 
         const uint32_t rwAccess = uint32_t(bytes / page) | NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite;
-        NativeAdrenoAbiSubmitManifest wireSubmit{};
+        NativeAdrenoAbiSubmitPins pins{};
+        auto& wireSubmit = pins.commands;
         wireSubmit.base.buffer_count = 1;
         wireSubmit.base.buffers[0] = {handle, address, sizeof(root)};
         wireSubmit.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete |
@@ -216,7 +217,7 @@ void sparseLayoutAndTrace()
             kinds.fill(0xff); // The interposer must have copied this declaration.
             NativeAdrenoAbiSubmitReply out{};
             wireSubmit.manifest_seq = firstLogicalID + seq - 1;
-            const auto status = wire(NativeAdrenoMethodSubmitManifest, wireSubmit, &out, sizeof(out));
+            const auto status = wire(NativeAdrenoMethodSubmitPins, pins, &out, sizeof(out));
             if (status != (valid ? kIOReturnSuccess : kIOReturnBadArgument))
                 throw std::runtime_error("sparse submission " + std::to_string(seq) + " returned " + std::to_string(status));
             if (valid) {
@@ -255,7 +256,7 @@ void sparseLayoutAndTrace()
         dmSetSingleLayout(0, computeKinds.size(), computeKinds.data());
         wireSubmit.manifest_seq = firstLogicalID + 7;
         NativeAdrenoAbiSubmitReply compute{};
-        const auto computed = wire(NativeAdrenoMethodSubmitManifest, wireSubmit, &compute, sizeof(compute));
+        const auto computed = wire(NativeAdrenoMethodSubmitPins, pins, &compute, sizeof(compute));
         if (computed != kIOReturnSuccess)
             throw std::runtime_error("Method 19 compute returned " + std::to_string(computed));
         require(compute.fence && wire(NativeAdrenoMethodWaitFence, NativeAdrenoAbiWaitFence{compute.fence, 1'000'000}) ==
@@ -264,7 +265,7 @@ void sparseLayoutAndTrace()
         dmSetSingleLayout(0, computeKinds.size(), computeKinds.data());
         wireSubmit.manifest_seq = firstLogicalID + 8;
         slots[7][15] = 1;
-        require(wire(NativeAdrenoMethodSubmitManifest, wireSubmit, &compute, sizeof(compute)) == kIOReturnBadArgument,
+        require(wire(NativeAdrenoMethodSubmitPins, pins, &compute, sizeof(compute)) == kIOReturnBadArgument,
                 "compute descriptor root requires a separate zero sentinel");
         slots[7] = {};
 
@@ -275,7 +276,7 @@ void sparseLayoutAndTrace()
         std::ranges::copy(selfCycle, buffer.at<uint32_t>(cycleOffset));
         wireSubmit.base.buffers[0] = {handle, address + cycleOffset, sizeof(selfCycle)};
         wireSubmit.manifest_seq = firstLogicalID + 9;
-        require(wire(NativeAdrenoMethodSubmitManifest, wireSubmit, &compute, sizeof(compute)) == kIOReturnBadArgument,
+        require(wire(NativeAdrenoMethodSubmitPins, pins, &compute, sizeof(compute)) == kIOReturnBadArgument,
                 "self-referencing child IB must fail before acceptance");
 
         // Nine-deep child IB chain hits the depth-8 capture limit explicitly.
@@ -288,7 +289,7 @@ void sparseLayoutAndTrace()
         }
         wireSubmit.base.buffers[0] = {handle, address + depthChainBase, 16};
         wireSubmit.manifest_seq = firstLogicalID + 10;
-        require(wire(NativeAdrenoMethodSubmitManifest, wireSubmit, &compute, sizeof(compute)) == kIOReturnBadArgument,
+        require(wire(NativeAdrenoMethodSubmitPins, pins, &compute, sizeof(compute)) == kIOReturnBadArgument,
                 "over-deep child IB chain must fail before acceptance");
     }
 
@@ -372,7 +373,7 @@ void sparseLayoutAndTrace()
             (truncatedChild.payload.flags & DMTraceCaptureLimit) && truncatedChild.payload.capturedBytes == 0 &&
             readStats().retired == 3,
             "corrupt tail, flag, child, hole, sampler, sentinel, cycle or depth-truncated child failed check");
-    require(compute.meta.method == NativeAdrenoMethodSubmitManifest && compute.meta.engine == unsigned(DirectHostOp::compute) &&
+    require(compute.meta.method == NativeAdrenoMethodSubmitPins && compute.meta.engine == unsigned(DirectHostOp::compute) &&
             compute.meta.tag == computeTag && compute.payload.logicalID == firstLogicalID + 7 &&
             computeTexture.payload.root == 0 && computeTexture.payload.bind == 0 &&
             computeTexture.payload.stage == 1 && computeTexture.payload.flagOffset == texture.payload.flagOffset &&
@@ -456,20 +457,20 @@ void busy()
     slots[6] = descriptor;
     const auto program = computeProgram(buffer);
     std::ranges::copy(program, buffer.at<uint32_t>(computeRootOffset));
-    NativeAdrenoAbiSubmit submit{};
-    submit.buffer_count = 1;
-    submit.buffers[0] = {buffer.bo.handle, address + computeRootOffset, program.size() * sizeof(uint32_t)};
+    NativeAdrenoAbiSubmitPins submit{};
+    submit.commands.base.buffer_count = 1;
+    submit.commands.base.buffers[0] = {buffer.bo.handle, address + computeRootOffset, program.size() * sizeof(uint32_t)};
     constexpr std::array<uint8_t, 7> kinds{0, 0, 0, 3, 0, 0, 1};
     dmSetSingleLayout(0, kinds.size(), kinds.data());
     NativeAdrenoAbiSubmitReply first{}, second{};
-    require(wire(NativeAdrenoMethodSubmit, submit, &first, sizeof(first)) == kIOReturnSuccess && first.fence,
+    require(wire(NativeAdrenoMethodSubmitPins, submit, &first, sizeof(first)) == kIOReturnSuccess && first.fence,
             "busy mode first compute submission");
-    require(wire(NativeAdrenoMethodSubmit, submit, &second, sizeof(second)) == kIOReturnBusy && !second.fence,
+    require(wire(NativeAdrenoMethodSubmitPins, submit, &second, sizeof(second)) == kIOReturnBusy && !second.fence,
             "busy mode second concurrent submission must return busy");
     require(wire(NativeAdrenoMethodWaitFence, NativeAdrenoAbiWaitFence{first.fence, 1'000'000}) == kIOReturnSuccess,
             "busy mode retire first submission");
     dmSetSingleLayout(0, kinds.size(), kinds.data());
-    require(wire(NativeAdrenoMethodSubmit, submit, &second, sizeof(second)) == kIOReturnSuccess && second.fence &&
+    require(wire(NativeAdrenoMethodSubmitPins, submit, &second, sizeof(second)) == kIOReturnSuccess && second.fence &&
             wire(NativeAdrenoMethodWaitFence, NativeAdrenoAbiWaitFence{second.fence, 1'000'000}) == kIOReturnSuccess,
             "busy mode retry after draining slot");
     const auto records = readTrace();
@@ -477,7 +478,7 @@ void busy()
     const auto busyAcceptances = std::ranges::count_if(records, [](const Record& record) {
         return record.meta.seq == 2 && record.meta.kind == uint32_t(DMTraceKind::acceptance);
     });
-    require(busyAttempt.meta.method == NativeAdrenoMethodSubmit &&
+    require(busyAttempt.meta.method == NativeAdrenoMethodSubmitPins &&
             busyAttempt.meta.engine == unsigned(DirectHostOp::compute) &&
             busyAttempt.payload.status == kIOReturnBusy && !busyAcceptances &&
             readStats().busy == 1 && readStats().retired == 2,

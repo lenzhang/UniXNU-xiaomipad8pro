@@ -576,9 +576,6 @@ DirectModeOutcome runDirectFbfMode(id<MTLDevice> device, id<MTLCommandQueue> que
         if (rec.meta.kind != uint32_t(DMTraceKind::ib))
             continue;
         if (rec.payload.parent == renderAttempt->index + 1) {
-            // buffers[0] is the primary IB; buffers[1..N] are 8-byte BO anchors
-            // (a write-only private target in GMEM has no read bit, so TraceWalker
-            // tags its anchor slice DMTraceUnmapped).
             if (!primaryIB) {
                 if (rec.payload.flags) {
                     result.reason = "Direct primary IB trace capture was truncated or malformed";

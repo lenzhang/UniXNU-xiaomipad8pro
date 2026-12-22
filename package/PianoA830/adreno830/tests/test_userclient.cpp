@@ -906,7 +906,7 @@ int main(int argc,char **argv)
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
         NativeAdrenoAbiParams params{};
         CHECK(p.client.query(&params)==kIOReturnSuccess && params.abi_version==NativeAdrenoAbiVersion);
-        CHECK(params.input_bits==32 && params.output_bits==36 && params.flags==NativeAdrenoParamsHostImport);
+        CHECK(params.input_bits==32 && params.output_bits==36 && (params.flags&NativeAdrenoParamsHostImport));
 #ifdef ADRENO830_MACOS
         /* UniXNU-piano (2026-11-12): without a window the per-object limit is NativeAdrenoMemoryMaxBytes (4 GiB less a page). */
         CHECK(params.max_bo_bytes==NativeAdrenoMemoryMaxBytes && p.client.maxObjectBytes()==NativeAdrenoMemoryMaxBytes);
@@ -1475,7 +1475,7 @@ int main(int argc,char **argv)
         CHECK(NativeAdrenoIsHandoffMethod(0x7000) && NativeAdrenoIsHandoffMethod(0x7003) && NativeAdrenoIsHandoffMethod(0x7004) &&
             NativeAdrenoIsHandoffMethod(0x7005) && NativeAdrenoIsHandoffMethod(0x7006) && !NativeAdrenoIsHandoffMethod(0x7007) &&
             !NativeAdrenoIsHandoffMethod(0x6fff) &&
-            !NativeAdrenoIsHandoffMethod(0x7100) && !NativeAdrenoIsHandoffMethod(NativeAdrenoFrontendMethod) && !NativeAdrenoIsHandoffMethod(NativeAdrenoMethodSubmit));
+            !NativeAdrenoIsHandoffMethod(0x7100) && !NativeAdrenoIsHandoffMethod(NativeAdrenoFrontendMethod) && !NativeAdrenoIsHandoffMethod(NativeAdrenoMethodSubmitPins));
         ++blocks;
     }
     /* Host import: a caller's pages become a BO with scattered spans and no CPU-map token; the dispatch path (no task) refuses it.
@@ -1686,7 +1686,9 @@ int main(int argc,char **argv)
         CHECK(second.submit(&request,&reply,&ringclock)==kIOReturnSuccess && reply.fence==14);
         for(auto &b:request.buffers)b={h2,Base+0x8000,256};
         reply={};
-        CHECK(third.dispatch(NativeAdrenoMethodSubmit,&request,sizeof(request),&reply,sizeof(reply),&ringclock)==NativeAdrenoSubmitRetry);
+        NativeAdrenoAbiSubmitPins wire{};
+        wire.commands.base=request;
+        CHECK(pinCall(third,p.execbuf,&wire,sizeof(wire),&reply,sizeof(reply))==NativeAdrenoSubmitRetry);
         CHECK(third.retryFence()==1 && !reply.fence);   /* no output byte on failure */
         for(auto &b:request.buffers)b={h1,Base+0x4000,256};
         CHECK(second.submit(&request,&reply,&ringclock)==kIOReturnBusy && !second.retryFence());
@@ -1794,10 +1796,10 @@ int main(int argc,char **argv)
         CHECK(p.client.dispatch(NativeAdrenoMethodBoMap,&map,sizeof(map)-1,&mapped,sizeof(mapped),&ringclock)==kIOReturnBadArgument &&
               p.client.lastMapRefusal().why==NativeAdrenoMapWhyNone);
 #endif
-        NativeAdrenoAbiSubmit submit{};
-        submit.buffer_count=1;submit.buffers[0]={allocated.handle,Base,2048};
+        NativeAdrenoAbiSubmitPins submit{};
+        submit.commands.base.buffer_count=1;submit.commands.base.buffers[0]={allocated.handle,Base,2048};
         NativeAdrenoAbiSubmitReply reply{};
-        CHECK(p.client.dispatch(NativeAdrenoMethodSubmit,&submit,sizeof(submit),&reply,sizeof(reply),&ringclock)==kIOReturnSuccess);
+        CHECK(pinCall(p.client,p.execbuf,&submit,sizeof(submit),&reply,sizeof(reply))==kIOReturnSuccess);
         CHECK(reply.fence==1 && cp.regs[0x0807]==NativeAdrenoRing::framedWords(4,true));
         NativeAdrenoAbiWaitFence wait{reply.fence,0};
         CHECK(p.client.dispatch(NativeAdrenoMethodWaitFence,&wait,sizeof(wait),nullptr,0,&ringclock)==kIOReturnTimeout);
@@ -1888,8 +1890,8 @@ int main(int argc,char **argv)
         NativeAdrenoAbiSubmitReply reply{};
         CHECK(p.client.submit(&empty,&reply,&ringclock)==kIOReturnBadArgument);
         empty.buffer_count=NativeAdrenoAbiMaxBuffers+1;CHECK(p.client.submit(&empty,&reply,&ringclock)==kIOReturnBadArgument);
-        empty.buffer_count=1;empty.reserved=1;CHECK(p.client.submit(&empty,&reply,&ringclock)==kIOReturnBadArgument);
-        empty.reserved=0;empty.queue=NativeAdrenoAbiMaxQueues;CHECK(p.client.submit(&empty,&reply,&ringclock)==kIOReturnBadArgument);
+        empty.buffer_count=1;empty.pin_count=1;CHECK(p.client.submit(&empty,&reply,&ringclock)==kIOReturnBadArgument);
+        empty.pin_count=0;empty.queue=NativeAdrenoAbiMaxQueues;CHECK(p.client.submit(&empty,&reply,&ringclock)==kIOReturnBadArgument);
         empty.queue=1;CHECK(p.client.submit(&empty,&reply,&ringclock)==kIOReturnBadArgument);   /* not created */
         empty.queue=0;empty.buffers[0]={allocated.handle+5,Base,1024};
         CHECK(p.client.submit(&empty,&reply,&ringclock)==kIOReturnBadArgument);

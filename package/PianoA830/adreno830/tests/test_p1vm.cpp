@@ -833,8 +833,6 @@ static int pinTable()
     constexpr uint64_t base=UINT64_C(0x7d00000000), window=64*1024*1024, page=Pipeline::page;
     Pipeline q(base,window,NativeAdrenoClientMaxObjects,1024,1024*page);
     auto &client=q.client;
-    client.enableAbiExtensions(true,true);
-    q.peer.enableAbiExtensions(true,true);
     struct RingTiming {
         std::chrono::steady_clock::time_point acquired;
         uint64_t max_ns=0;
@@ -857,7 +855,7 @@ static int pinTable()
         }};
     CHECK(!q.submit.attachLocks(&locks));
     NativeAdrenoAbiParams params{};
-    OK(!client.query(&params) && params.abi_version==3 && (params.flags&NativeAdrenoParamsSubmitPins) &&
+    OK(!client.query(&params) && params.abi_version==4 &&
        ((params.flags&NativeAdrenoParamsPinLimitMask)>>NativeAdrenoParamsPinLimitShift)==NativeAdrenoAbiMaxPins);
     const uint64_t ib=q.make(client,base);
     std::vector<uint64_t> pins;
@@ -867,7 +865,7 @@ static int pinTable()
         NativeAdrenoAbiSubmitPins wire{};
         wire.commands.base.buffer_count=1;
         wire.commands.base.buffers[0]={command,iova,16};
-        wire.commands.base.reserved=uint32_t(count);
+        wire.commands.base.pin_count=uint32_t(count);
         wire.pin_handles=reinterpret_cast<uint64_t>(handles);
         return wire;
     };
@@ -878,7 +876,7 @@ static int pinTable()
     auto submitPins=[&](NativeAdrenoUserClient &who,const NativeAdrenoAbiSubmitPins &wire) {
         NativeAdrenoPinTable table;
         NativeAdrenoAbiSubmitReply reply{};
-        CHECK(!table.prepare(&wire,sizeof wire,copyPins,q.submit,client.capacity()) && !send(who,wire,table,reply) && reply.fence);
+        CHECK(!table.prepare(&wire,sizeof wire,copyPins,q.submit,who.capacity()) && !send(who,wire,table,reply) && reply.fence);
         ++q.pending;
         return Pipeline::Job{uint32_t(reply.fence),q.ring.writeIndex()};
     };
@@ -886,8 +884,6 @@ static int pinTable()
         q.complete(job);
         CHECK(!q.submit.retireCompleted());
     };
-    const auto legacy=q.job(client,ib,base);
-    finish(legacy);
     const auto countZero=makeWire(ib,base,reinterpret_cast<const uint64_t *>(1),0);
     const auto beforeZero=pinCopies;
     finish(submitPins(client,countZero));

@@ -108,7 +108,7 @@ struct ParsedRd {
         uint64_t iova = 0;
         uint32_t dwords = 0;
     };
-    std::vector<CmdStream> cmdstreams, retention;
+    std::vector<CmdStream> cmdstreams;
 
     const Buffer* find_buffer(uint64_t addr, uint64_t need_bytes) const
     {
@@ -195,16 +195,7 @@ ParsedRd parse_rd_file(const fs::path& path)
             uint32_t words[3]{};
             std::memcpy(words, payload.data(), size_t(sz));
             const uint64_t iova = uint64_t(words[0]) | (sz > 8 ? uint64_t(words[2]) << 32 : 0);
-            if (rd.cmdstreams.empty()) {
-                rd.cmdstreams.push_back({iova, words[1]});
-            } else {
-                // The remaining wire IBs must be exactly the two-word retention NOP.
-                const std::array expected{anchor_header(), uint32_t(0)};
-                const auto* ib = rd.find_buffer(iova, sizeof(expected));
-                CHECK(words[1] == expected.size() && ib);
-                CHECK(std::memcmp(ib->bytes.data() + (iova - ib->iova), expected.data(), sizeof(expected)) == 0);
-                rd.retention.push_back({iova, words[1]});
-            }
+            rd.cmdstreams.push_back({iova, words[1]});
             pending_addr = false;
             break;
         }
@@ -471,8 +462,8 @@ void child_chain(const fs::path& spv_path, const fs::path& dir)
         IOReturn call(unsigned method, const void* in, size_t bytes, void* out, size_t* size) override
         {
             const auto status = io->call(method, in, bytes, out, size);
-            if (method == NativeAdrenoMethodSubmit && status == kIOReturnSuccess)
-                requests.push_back(*static_cast<const NativeAdrenoAbiSubmit*>(in));
+            if (method == NativeAdrenoMethodSubmitPins && status == kIOReturnSuccess)
+                requests.push_back(static_cast<const NativeAdrenoAbiSubmitPins*>(in)->commands.base);
             return status;
         }
         IOReturn map_cpu(unsigned token, bool coherent, uintptr_t& address, size_t& bytes) override
@@ -514,12 +505,9 @@ void child_chain(const fs::path& spv_path, const fs::path& dir)
     for (size_t i = 0; i < files.size(); ++i) {
         const auto rd = parse_rd_file(files[i]);
         const auto& req = wire->requests[i];
-        CHECK(rd.cmdstreams.size() == 1 && !rd.retention.empty());
-        CHECK(1 + rd.retention.size() == req.buffer_count);
-        for (size_t j = 0; j < req.buffer_count; ++j) {
-            const auto& cs = j ? rd.retention[j - 1] : rd.cmdstreams.front();
-            CHECK(cs.iova == req.buffers[j].iova && cs.dwords * 4 == req.buffers[j].bytes);
-        }
+        CHECK(rd.cmdstreams.size() == 1 && req.buffer_count == 1 && req.pin_count);
+        CHECK(rd.cmdstreams.front().iova == req.buffers[0].iova &&
+              rd.cmdstreams.front().dwords * 4 == req.buffers[0].bytes);
         const auto* buffer = rd.find_buffer(imported, 256);
         CHECK(buffer && buffer->bytes[imported - buffer->iova] == (i ? 0x5a : 0));
         const auto launches = i ? 64u : 1u;

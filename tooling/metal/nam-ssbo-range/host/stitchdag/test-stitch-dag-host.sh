@@ -131,7 +131,7 @@ if renamed == text:
     raise SystemExit("host_iokit_shim.cpp lacks expected IOAcceleratorES match")
 dst.write_text(renamed)
 PY
-        xcrun clang++ -target arm64e-apple-macos14.0 -std=c++17 -O1 -fPIC -c "$hs/host_iokit_shim.cpp" -o "$hs/host_iokit_shim.o"
+        xcrun clang++ -target arm64e-apple-macos14.0 -std=c++17 -O1 -fPIC -I "$sim" -c "$hs/host_iokit_shim.cpp" -o "$hs/host_iokit_shim.o"
         hs_objs+=("$hs/host_iokit_shim.o")
         xcrun clang++ -target arm64e-apple-macos14.0 -dynamiclib -o "$hs/libhostiokit.dylib" \
             "${hs_objs[@]}" -framework IOKit -framework CoreFoundation

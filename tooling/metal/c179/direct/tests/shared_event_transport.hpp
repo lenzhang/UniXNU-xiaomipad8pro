@@ -11,7 +11,7 @@ inline IOReturn callWithRenderProgress(GraphicsMock& io, uint32_t method, const 
                                        size_t inBytes, void* out, size_t* outBytes)
 {
     const auto status = io.call(method, in, inBytes, out, outBytes);
-    if (method == NativeAdrenoMethodSubmitManifest && status == kIOReturnSuccess)
+    if (method == NativeAdrenoMethodSubmitPins && status == kIOReturnSuccess)
         io.retire_all();
     return status;
 }
