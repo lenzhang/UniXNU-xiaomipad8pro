@@ -1807,7 +1807,7 @@ bool iovaWindow()
   const unsigned outputBits = iova::kPaBits[gIovaPlan.pasize];
   const uint32_t bytes = gArena.bytes;
   const uint32_t available = iova::kWindowEnd - kIovaWindowBase;
-  const uint32_t extra = packetIovaBytes(gArgs.level, gArgs.l8);
+  const uint32_t extra = packetIovaBytes(gArgs.level, gArgs.l6pre);
   if (bytes > available || extra > available - bytes) {
     note("iova: %u KiB of leased DMA and %u KiB of packet IOVA exceed the input window", bytes >> 10, extra >> 10);
     return false;
@@ -1882,7 +1882,7 @@ bool iovaWindow()
 
 bool rxPacketDmaAvailable()
 {
-  return gArgs.level >= 8 && (gArgs.l8 & kL8Rings) && (!gArgs.iova || (gPacketLeaves && !gPacketSyncFailed));
+  return !gArgs.iova || (gPacketLeaves && !gPacketSyncFailed);
 }
 
 RxPacketPage rxAllocatePacketPage()
@@ -1915,27 +1915,27 @@ void rxInstallPacketPage(HttRx &rx, uint32_t buffer, const RxPacketPage &page)
   gRxPool.posted[buffer] = page;
   rx.refillVa[buffer] = page.data;
   rx.refillBus[buffer] = bus;
-  rx.refillNative[buffer] = true;
 }
 
 void rxRefillPacketPool()
 {
-  if (rxPacketDmaAvailable() && gRxPool.refill(rxAllocatePacketPage))
+  if (gRxPool.postedCount == kRxRefillEntries - 1 && rxPacketDmaAvailable() && gRxPool.refill(rxAllocatePacketPage))
     DpPacketCounters::add(gDpPacketCounters.rxLowWater);
 }
 
-void rxPrimePacketRing(HttRx &rx)
+// Allocation pressure can leave a shorter ring at attach. Publish only
+// backed slots and keep filling the remaining slots on later ladder turns.
+__attribute__((noinline)) void rxExtendPacketRing(HttRx &rx, bool post)
 {
-  if (!rxPacketDmaAvailable() || rx.rbm != kRxBufRbmSw1) return;
-  rx.refillNativeCache.line = dmaCacheLineBytes();
-  rx.refillDeferred = true;
-  for (uint32_t index = 0; index < kRxRefillEntries - 1; ++index) {
+  if (!rxPacketDmaAvailable()) return;
+  while (gRxPool.postedCount < kRxRefillEntries - 1) {
     const RxPacketPage page = rxAllocatePacketPage();
-    if (!page.packet) break;  // the arena buffers are already ready for the remaining entries
+    if (!page.packet) break;
+    const uint32_t index = gRxPool.postedCount++;
     rxInstallPacketPage(rx, index, page);
+    if (post) httRefillPost(rx, index);
   }
-  rxRefillPacketPool();
-  dsb();  // the first HTT head may be published immediately after priming
+  if (post) httRefillFlush(rx);
 }
 
 bool fenceDmaWindow();
@@ -3866,6 +3866,13 @@ void linkTeardown()
        idle ? "" : " (the chip had not taken everything: the rings were disabled anyway)");
 }
 
+int radioLinkTurn(uint64_t now)
+{
+  if (gLink.options.htt && gRxPool.postedCount < kRxRefillEntries - 1 && !radioStopping())
+    rxExtendPacketRing(*gLink.options.htt, true);
+  return linkRun(gLink, now);
+}
+
 int level6(IOService *owner, PowerState &power, const Options &opt)
 {
   HttRx &htt = gTransport->htt;
@@ -3883,13 +3890,15 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   if (wantRx) {
     gHttPlanned = httPlan(htt, gArena, (gArgs.l6pre & kPreRbmSw1) || (gArgs.level >= 8 && (gArgs.l8 & kL8RbmSw1)));
     if (gHttPlanned) {
-      rxPrimePacketRing(htt);
+      htt.refillCache.line = dmaCacheLineBytes();
+      rxExtendPacketRing(htt, false);
       httFill(htt);
+      if (htt.rbm == kRxBufRbmSw1 && gArgs.level >= 8 && (gArgs.l8 & kL8Rings)) rxRefillPacketPool();
     }
-    note("level 6: the receive rings: %s (a refill ring of %u buffers of %u bytes for the firmware, %u radio buffer rings of "
+    note("level 6: the receive rings: %s (%u posted refill buffers of %u bytes for the firmware, %u radio buffer rings of "
          "%u, an error ring of %u, %u status rings of %u buffers; the buffers return to %s)",
          gHttPlanned ? "planned and filled, announced after the first scan" : "not planned: the window has no room for them",
-         kRxRefillEntries - 1, kRxBufferBytes, kRxRadios, kRxMacBufEntries, kRxErrDstEntries, kRxRadios,
+         gRxPool.postedCount, kRxBufferBytes, kRxRadios, kRxMacBufEntries, kRxErrDstEntries, kRxRadios,
          kRxMonStatusEntries - 1, htt.rbm == kRxBufRbmSw1 ? "software ring 1" : "the firmware's own manager");
   }
   // Level 8: the data path's rings (WifiDp.h). By default they are planned and programmed at level 7's start (level8Begin),
@@ -3982,7 +3991,7 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
       note("level 6: radio stop requested during %s", linkStepName(step));
       break;
     }
-    step = linkRun(gLink, nowMs());
+    step = radioLinkTurn(nowMs());
     // Level 8's rings programmed at level 6's start (bit 5): released buffers are given back from here on; frames are counted
     // and dropped (nothing is associated yet).
     if (gDpPlanned && gDp.programmed) dpPoll(gDp, gChipIo, [](uint32_t, const uint8_t *, uint32_t) {}, DpIgnoreRx{}, &gMsix);
@@ -7342,7 +7351,7 @@ __attribute__((noinline)) bool rxStageLoan(const uint8_t *frame, uint32_t length
 {
   HttRx *const rx = gDp.rx;
   const uint32_t buffer = gDp.rxDeliveryBuffer;
-  if (!rx || buffer >= kRxRefillEntries - 1 || !rx->refillDeferred || !rxPacketDmaAvailable() ||
+  if (!rx || buffer >= kRxRefillEntries - 1 || rx->rbm != kRxBufRbmSw1 || !rxPacketDmaAvailable() ||
       !gRxPool.spareCount || length > PIANO_WIFI_NET_FRAME_MAX)
     return false;
   const HttRing &refill = rx->ring[kHttRefill];
@@ -7995,7 +8004,7 @@ bool level8Turn(uint64_t now, bool stopping = false)
     const uint32_t seen = dpPoll(gDp, gChipIo, deliver, observe, &gMsix,
                                  rxDiagnostics && gL8.live && gSta.authorized ? &gL8.rxExceptions : nullptr, en0Dedup, now);
     if (gRxPool.retiredCount) rxFlushLoans();
-    else if (seen && gDp.rx && gDp.rx->refillDeferred) rxRefillPacketPool();
+    else if (seen && gDp.rx && gDp.rx->rbm == kRxBufRbmSw1) rxRefillPacketPool();
     return seen;
   }, [&] { return stopping || radioStopping(); });
   level8FinishRxBatch();
@@ -8930,7 +8939,7 @@ __attribute__((noinline)) const char *rejoinWait(uint32_t waitMs, bool &stoppedO
       return nullptr;
     }
     if (!gUserControl.allowed(gUserControl.read())) return nullptr;
-    linkRun(gLink, now);
+    radioLinkTurn(now);
     if (gLink.step == kLinkStopped) return linkErrorName(gLink.error);
     if (gArgs.level >= 8) level8Turn(now);
     if (gArgs.awdl) awdlTurn(false, false, true);
@@ -9120,7 +9129,7 @@ int level7(IOService *owner)
     gUserControl.stopped(user);  // no station exists between joins
     if (request.nativeOwner && !request.terminal && request.result(now) == 9)
       recordAppleJoin(request.generation, 9, now);
-    linkRun(gLink, now);
+    radioLinkTurn(now);
     if (gArgs.level >= 8) level8Turn(now);
     if (mhiHealth(gMhiIo, gBoot.bhi).dead()) {
       gChipDead = true;
@@ -9287,7 +9296,7 @@ int level7(IOService *owner)
       why = "the teardown did not finish in time";
       break;
     }
-    linkRun(gLink, now);
+    radioLinkTurn(now);
     if (gLink.step == kLinkStopped) {
       why = linkErrorName(gLink.error);
       break;

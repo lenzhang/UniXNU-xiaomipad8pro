@@ -192,7 +192,7 @@ void testRingExhaustion()
       uint8_t *link = dp.linkVa + index * kDpLinkDescBytes;
       for (uint32_t m = 0; m < buffersPerLink; ++m) {
         const uint32_t cookie = rings.takeBuffer();
-        httdetail::putBuffer(link + kDpLinkMsduAt + m * kDpLinkMsduBytes, rx.refillBus[cookie], rx.rbm, cookie);
+        httdetail::putBuffer(link + kDpLinkMsduAt + m * kDpLinkMsduBytes, rx.refillBus[cookie], rx.rbm, httRefillCookie(rx, cookie));
       }
       const uint32_t status = sequence.dropStatus(i == 0 ? duplicate : outside) | kDpReoBufTypeLinkDesc;
       rings.post(dp.reoExc, dp.linkBus + index * kDpLinkDescBytes, kDpRbmIdleDescDev0, index, status);

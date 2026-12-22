@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 
+#include "wifi_rx_model.h"
 #include "WifiApple80211.h"
 #include "WifiDp.h"
 #include "WifiSta.h"
@@ -276,6 +277,7 @@ struct ReceiveRings {
     CHECK(httPlan(rx, arena, true));
     auto &refill = rx.ring[kHttRefill];
     refill.announced = true;
+    CHECK(allocateRefill(rx, arena));
     httFill(rx);
     CHECK(dpPlan(dp, arena, &rx));
     dpProgram(dp, io);
@@ -290,8 +292,9 @@ struct ReceiveRings {
     const uint32_t tail = *ring.tail / ring.entryWords;
     if (tail == *ring.head / ring.entryWords) return false;
     const uint8_t *entry = ring.va + 4 * ring.entryWords * tail;
-    cookie = dpdetail::cookieOf(entry);
-    CHECK(cookie < kRxRefillEntries - 1 && dpdetail::addrOf(entry) == rx.refillBus[cookie]);
+    const uint32_t token = dpdetail::cookieOf(entry);
+    cookie = httRefillIndex(token);
+    CHECK(httRefillOwns(rx, token, dpdetail::addrOf(entry)));
     *ring.tail = (tail + 1) % ring.entries * ring.entryWords;
     ++consumed;
     return true;
@@ -311,7 +314,8 @@ struct ReceiveRings {
     if (next == ring.ours) return false;
     uint8_t *entry = ring.va + 4 * ring.words * head;
     std::memset(entry, 0, 4 * ring.words);
-    httdetail::putBuffer(entry, address, rbm, cookie);
+    const uint32_t token = rbm == rx.rbm && cookie < kRxRefillEntries - 1 ? httRefillCookie(rx, cookie) : cookie;
+    httdetail::putBuffer(entry, address, rbm, token);
     wmiPut(entry, 4, msdu);
     wmiPut(entry, 7, status);
     *ring.theirs = next * ring.words;
@@ -331,7 +335,7 @@ struct ReceiveRings {
     uint8_t *link = dp.linkVa + linkIndex * kDpLinkDescBytes;
     for (unsigned i = 0; i < 2; ++i) {
       const uint32_t cookie = takeBuffer();
-      httdetail::putBuffer(link + kDpLinkMsduAt + i * kDpLinkMsduBytes, rx.refillBus[cookie], rx.rbm, cookie);
+      httdetail::putBuffer(link + kDpLinkMsduAt + i * kDpLinkMsduBytes, rx.refillBus[cookie], rx.rbm, httRefillCookie(rx, cookie));
     }
     post(dp.reoExc, dp.linkBus + linkIndex * kDpLinkDescBytes, kDpRbmIdleDescDev0, linkIndex, kDpReoBufTypeLinkDesc);
     const uint32_t direct = takeBuffer();
@@ -384,9 +388,10 @@ struct ReceiveRings {
     for (uint32_t slot = tail; slot != head;
          slot = (slot + 1) % ring.entries) {
       const uint8_t *entry = ring.va + 4 * ring.entryWords * slot;
-      const uint32_t cookie = dpdetail::cookieOf(entry);
+      const uint32_t token = dpdetail::cookieOf(entry);
+      const uint32_t cookie = httRefillIndex(token);
       CHECK(cookie < seen.size() && !seen[cookie] && rx.refillSlot[cookie] == slot);
-      CHECK(dpdetail::addrOf(entry) == rx.refillBus[cookie]);
+      CHECK(httRefillOwns(rx, token, dpdetail::addrOf(entry)));
       seen[cookie] = true;
     }
     CHECK(std::all_of(seen.begin(), seen.end(), [](bool posted) { return posted; }));

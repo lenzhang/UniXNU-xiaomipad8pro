@@ -45,7 +45,7 @@ static void installedAttach(uint32_t level, uint32_t translated, uint32_t l8)
   dma.rx = kPreDefault & kPreRxRings;
   dma.dp = l8 & kL8Rings;
   const uint32_t bytes = dmaWindowBytes(dma);
-  const uint32_t extra = packetIovaBytes(level, l8);
+  const uint32_t extra = packetIovaBytes(level, kPreDefault);
   CHECK(bytes && extra == 6142 * iova::kPageBytes);
   constexpr uint64_t tablePa = 0x880000000ull;
   constexpr uint64_t dramTop = 0xe00000000ull;

@@ -103,7 +103,7 @@ int main()
   const uint32_t l7 = exercise(c, kIovaWindowBase, false, false);
   c.level = 8;
   const uint32_t l8 = exercise(c, kIovaWindowBase, true, true);
-  assert(l4 < l5 && l5 < l6 && l6 < l7 && l7 <= l8 && l8 < (64u << 20));
+  assert(l4 < l5 && l5 <= l6 && l6 <= l7 && l7 <= l8 && l8 < (64u << 20));
   assert(exercise(c, 0x9ee00000, false, true) == l8);   // alternate alignment in the physical bypass path
   c.rx = c.dp = c.reoPool = false;
   const uint32_t l8RingsOff = exercise(c, kIovaWindowBase, false, false);

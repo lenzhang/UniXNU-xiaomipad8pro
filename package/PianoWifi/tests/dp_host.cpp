@@ -7,6 +7,7 @@
 // read included), the release rings' buffers given back, a frame sent (every field of its descriptor) and its completion, and
 // the transmit side's limits.
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. dp_host.cpp -o /tmp/dp_host && /tmp/dp_host
+#include "wifi_rx_model.h"
 #include "WifiDp.h"
 #include <cstdio>
 #include <cstdlib>
@@ -310,6 +311,7 @@ int main()
   arenaInit(arena, window, 0x1'2340'0000ull, bytes);
   HttRx rx;
   CHECK(httPlan(rx, arena, true));
+  CHECK(wifi_test::allocateRefill(rx, arena));
   httFill(rx);
   CHECK(rx.rbm == kRxBufRbmSw1);
   for (uint32_t i = 0; i + 1 < kRxRefillEntries; ++i) CHECK(rx.refillVa[i] && rx.refillVa[i] == window + (rx.refillBus[i] - arena.bus));
@@ -426,12 +428,12 @@ int main()
   CHECK(chip.regs[kDpReo2Sw1R2 + 4] == 2 * 8);          // our tail, in words
   CHECK(refill.ours == (refillBefore + 2) % refill.entries);
   CHECK(*refill.head == refill.ours * refill.entryWords);
-  // the posted entries name the same buffers with the same cookies and software ring 1
+  // the posted entries name the same buffers with a new generation and software ring 1
   {
     const uint8_t *e = refill.va + refillBefore * refill.entryWords * 4;
     CHECK(get32(e) == uint32_t(rx.refillBus[5]));
     CHECK(((get32(e + 4) >> kRxBufRbmShift) & 0xf) == kDpRbmSw1);
-    CHECK(((get32(e + 4) >> kRxBufCookieShift) & kRxBufCookieMask) == 5);
+    CHECK(((get32(e + 4) >> kRxBufCookieShift) & kRxBufCookieMask) == httRefillCookie(rx, 5));
   }
   // the frames that are not delivered, each counted, each buffer (but the unknown one) posted again; and none of them is a frame
   // to the observer either (null data and a frame of another decapsulation carry bytes after the descriptor, not a frame)
@@ -804,10 +806,10 @@ int main()
     // the same buffer again. A valid cookie with a foreign address cannot.
     *refill.tail = refill.ours * refill.entryWords;
     uint8_t *e = exc.va + 2 * exc.words * 4;
-    httdetail::putBuffer(e, rx.refillBus[35], kDpRbmSw1, 34);
+    httdetail::putBuffer(e, rx.refillBus[35], kDpRbmSw1, httRefillCookie(rx, 34));
     put32(e + 28, 0);
     e += exc.words * 4;
-    httdetail::putBuffer(e, rx.refillBus[34], kDpRbmSw1, 34);
+    httdetail::putBuffer(e, rx.refillBus[34], kDpRbmSw1, httRefillCookie(rx, 34));
     put32(e + 28, 0);
     *exc.theirs = 4 * exc.words;
     CHECK(dpPoll(dp, io, deliver) == 2 && got.size() == delivered);
@@ -1020,6 +1022,7 @@ int main()
     arenaInit(ma, mw, 0x3000'0000ull, 12u << 20);
     HttRx mrx;
     CHECK(httPlan(mrx, ma, true));
+    CHECK(wifi_test::allocateRefill(mrx, ma));
     httFill(mrx);
     for (unsigned i = 0; i < kHttRings; ++i) mrx.ring[i].announced = true;
     mrx.moOwned = true;
@@ -1258,7 +1261,7 @@ int main()
       // and when en0ReinjectActive=false, even a fresh Ethernet frame on kHttErrDst is NOT reinjected.
       std::memset(slot(11), 0, err.entryWords * 4);
       put32(slot(11) + 24, 1);
-      httdetail::putBuffer(slot(11), mrx.refillBus[17], kRxBufRbmSw1, 17);
+      httdetail::putBuffer(slot(11), mrx.refillBus[17], kRxBufRbmSw1, httRefillCookie(mrx, 17));
       *err.head = 12 * err.entryWords;
       dpPollAwdlMo(mdp, mio, moStats, false, &en0, 5745, 5200000ULL, &dedup,
                    [](const uint8_t *, uint32_t, bool, int8_t, uint32_t, uint64_t) { return false; },

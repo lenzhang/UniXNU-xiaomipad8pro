@@ -13,9 +13,9 @@ namespace pianowifi {
 constexpr uint32_t kTxIovaPages = 2 * kDpTxBuffers;
 constexpr uint32_t kRxIovaPages = 2 * (kRxRefillEntries - 1);
 
-constexpr uint32_t packetIovaBytes(uint32_t level, uint32_t l8)
+constexpr uint32_t packetIovaBytes(uint32_t level, uint32_t pre)
 {
-  return level >= 8 && (l8 & kL8Rings) ? (kTxIovaPages + kRxIovaPages) * iova::kPageBytes : 0;
+  return level >= 6 && (pre & kPreRxRings) ? (kTxIovaPages + kRxIovaPages) * iova::kPageBytes : 0;
 }
 
 struct DmaConfig {
@@ -96,7 +96,7 @@ inline uint32_t dmaWindowBytes(const DmaConfig &c)
       charge(kRxMacBufEntries * kRxBufEntryWords * 4, kRxRadios);
       charge(kRxErrDstEntries * kRxDmaDstEntryWords * 4);
       charge(kRxMonStatusEntries * kRxBufEntryWords * 4, kRxRadios);
-      charge(kRxBufferBytes, kRxRefillEntries - 1 + kRxRadios * (kRxMonStatusEntries - 1));
+      charge(kRxBufferBytes, kRxRadios * (kRxMonStatusEntries - 1));
     }
     if (c.level >= 7) {
       charge(kAssocFrameBytes, kAssocFrameBuffers);

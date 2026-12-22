@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all dp_cache_host.cpp -o /tmp/dp_cache_host && /tmp/dp_cache_host
+#include "wifi_rx_model.h"
 #include "../WifiBa.h"
 #include "../WifiDp.h"
 #include "../WifiSmmuWindow.h"
@@ -41,6 +42,7 @@ struct Model {
     CHECK(httPlan(rx, arena, true));
     CHECK(dpPlan(dp, arena, &rx));
     CHECK(arenaAlloc(arena, 33, nullptr));
+    CHECK(wifi_test::allocateRefill(rx, arena));
     httFill(rx);
     rx.ring[kHttRefill].announced = true;
     dpProgram(dp, io);
@@ -206,7 +208,7 @@ static void testRx(Model &m, bool cached)
         frame[13] = eapol ? 0x8e : 0;
         CeRing &r = release ? m.dp.rel3 : m.dp.reo;
         uint8_t *entry = Model::nextEntry(r);
-        httdetail::putBuffer(entry, m.rx.refillBus[0], kDpRbmSw1, 0);
+        httdetail::putBuffer(entry, m.rx.refillBus[0], kDpRbmSw1, httRefillCookie(m.rx, 0));
         dpdetail::put32(entry + 8, kDpRelSrcReo);
         dpdetail::put32(entry + 16, kDpMsduFirst | kDpMsduLast);
         Model::complete(r);
@@ -238,7 +240,7 @@ static void testRx(Model &m, bool cached)
   // A corrupt length can invalidate the descriptor, but cannot invalidate or deliver out-of-buffer payload.
   m.invalidated.clear();
   dpdetail::put32(device + kRxDescInfo10, kRxDescMsduLenMask);
-  httdetail::putBuffer(Model::nextEntry(m.dp.reo), m.rx.refillBus[0], kDpRbmSw1, 0);
+  httdetail::putBuffer(Model::nextEntry(m.dp.reo), m.rx.refillBus[0], kDpRbmSw1, httRefillCookie(m.rx, 0));
   dpdetail::put32(Model::nextEntry(m.dp.reo) + 16, kDpMsduFirst | kDpMsduLast);
   Model::complete(m.dp.reo);
   *refill.tail = refill.ours * refill.entryWords;
@@ -422,16 +424,12 @@ static void testRxLoans()
     pool.posted[0] = page;
     rx.refillVa[0] = page.data;
     rx.refillBus[0] = page.pa;
-    rx.refillNative[0] = true;
-    rx.refillNativeCache = rx.refillCache;
   };
   auto unmap = [&](bool oldBank) { CHECK(oldBank != pool.bank[0]); ++unmaps; };
-  rx.refillDeferred = true;
   CHECK(pool.needsRefill() && pool.refill(allocate) && pool.spareCount == 1);
-  // An arena completion promotes the slot but still uses the copy path.
-  CHECK(!pool.replaceForLoan(0, 64, 1, [](auto &) { return false; }, install, unmap));
+  install(pool.takeSpare());
+  // Without a replacement, the posted page is still available for copy and recycle.
   CHECK(pool.posted[0].packet == &owners[0] && pool.spareCount == 0 && unmaps == 0);
-  ++copies;
   CHECK(!pool.replaceForLoan(0, 64, 1, [](auto &) { return true; }, install, unmap));
   CHECK(pool.posted[0].packet == &owners[0] && pool.retiredCount == 0);
   ++copies;
@@ -457,7 +455,7 @@ static void testRxLoans()
     CHECK(pool.replaceForLoan(0, 64, 9, [](auto &) { return true; }, install, unmap));
   CHECK(pool.needsRefill() && pool.spareCount == kRxSpareLow);
   CHECK(pool.refill(allocate) && pool.spareCount == kRxSpareLow);  // allocator exhausted
-  CHECK(pool.retiredCount == kRxSpareHigh - kRxSpareLow - 1 && loans == 1 && copies == 2);
+  CHECK(pool.retiredCount == kRxSpareHigh - kRxSpareLow - 1 && loans == 1 && copies == 1);
   // A failed TLB sync leaves retired pages on the driver side of the fence.
   pool.releaseAfterFence([](void *owner) { ++*static_cast<unsigned *>(owner); });
   pool.releaseAfterFence([](void *owner) { ++*static_cast<unsigned *>(owner); });
@@ -477,6 +475,28 @@ static void testRxLoans()
   CHECK(rx.refillWaitCount == 0 && !rx.refillWaiting[buffer]);
 }
 
+static void testShortRefill()
+{
+  std::vector<uint8_t> memory(1u << 20);
+  Arena arena;
+  arenaInit(arena, memory.data(), Model::bus, uint32_t(memory.size()));
+  HttRx rx;
+  CHECK(httPlan(rx, arena, true));
+  const uint32_t ringBytes = arena.used;
+  CHECK(ringBytes < (kRxRefillEntries - 1) * kRxBufferBytes);
+  CHECK(wifi_test::allocateRefill(rx, arena, 1));
+  httFill(rx);
+  auto &refill = rx.ring[kHttRefill];
+  CHECK(refill.ours == 1 && *refill.head == refill.entryWords);
+  CHECK(!httRefillPost(rx, 1) && !httRefillOwns(rx, 1, 0));
+  rx.refillVa[1] = arenaAllocDpPayload(arena, kRxBufferBytes, &rx.refillBus[1]);
+  CHECK(rx.refillVa[1] && httRefillPost(rx, 1));
+  CHECK(*refill.head == refill.entryWords);
+  httRefillFlush(rx);
+  CHECK(*refill.head == 2 * refill.entryWords);
+  CHECK(httRefillOwns(rx, httRefillCookie(rx, 1), rx.refillBus[1]));
+}
+
 int main()
 {
   for (bool cached : {false, true}) {
@@ -490,6 +510,7 @@ int main()
   testTxOwnership();
   testMappedTx();
   testRxLoans();
+  testShortRefill();
   Model widerLine(true, 128);
   CHECK(!widerLine.arena.cached && !widerLine.dp.txCache.line && !widerLine.rx.refillCache.line);
   Arena badPayload;

@@ -1130,7 +1130,7 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
         ++dp.st.rxBadCookie;
         continue;
       }
-      RxBufferView buffer{rx->refillVa[index], httRefillCache(*rx, index)};
+      RxBufferView buffer{rx->refillVa[index], rx->refillCache};
       dp.rxDeliveryBuffer = index;
       if (buffer.va)
         deliverBuffer(dp, buffer, continuation, dp.rxContinuationReo, deliver, observe, en0Dedup, nowMs,
@@ -1262,7 +1262,7 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
       if (rec.source == kDpRelSrcReo) ++dp.st.relReoError[rec.reoError];
       if (ours && rx->refillVa[index]) {
         const uint8_t *va = rx->refillVa[index];
-        RxBufferView buffer{va, httRefillCache(*rx, index)};
+        RxBufferView buffer{va, rx->refillCache};
         buffer.syncThrough(kRxDescBytes);
         const uint32_t info5 = get16(va + kRxDescInfo5);
         rec.descRead = true;
@@ -1454,7 +1454,7 @@ inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool d
     ++st.errMsdus;
     const bool reinject = en0 && routed;
     if ((deliverActive || reinject) && complete && rx->refillVa[index]) {
-      RxBufferView buffer{rx->refillVa[index], httRefillCache(*rx, index)};
+      RxBufferView buffer{rx->refillVa[index], rx->refillCache};
       buffer.syncThrough(kRxDescBytes);
       const uint8_t *va = buffer.va;
       const uint32_t info14 = get32(va + kRxDescInfo14);

@@ -60,14 +60,12 @@ struct HttRx {
   uint64_t refillBus[kRxRefillEntries] = {};
   uint8_t *refillVa[kRxRefillEntries] = {};   // level 8 reads the received frames out of them
   DmaCache refillCache;
-  DmaCache refillNativeCache;
-  bool refillNative[kRxRefillEntries] = {};
   bool refillWaiting[kRxRefillEntries] = {};
   uint16_t refillGeneration[kRxRefillEntries] = {};
   uint16_t refillSlot[kRxRefillEntries] = {}; // buffer cookie -> the slot of its last post
   uint16_t refillWait[kRxRefillEntries] = {};
   uint32_t refillWaitHead = 0, refillWaitCount = 0;
-  bool refillDeferred = false, refillDirty = false;
+  bool refillDirty = false;
   uint64_t statusBus[kRxRadios][kRxMonStatusEntries] = {};
   uint8_t *statusVa[kRxRadios][kRxMonStatusEntries] = {};
   uint32_t statusSlotBuffer[kRxRadios][kRxMonStatusEntries] = {};   // status ring slot -> which of its buffers sits there
@@ -148,7 +146,8 @@ inline uint32_t slotOf(const HttRing &r, uint32_t words) { return r.entryWords ?
 
 }  // namespace httdetail
 
-// The rings and their buffers out of the window. False when it has no room (nothing the chip knows of has been changed then).
+// Ring metadata and monitor status buffers live in the arena. The caller
+// supplies the refill payload pages before handing entries to the device.
 inline bool httPlan(HttRx &rx, Arena &arena, bool rbmSw1)
 {
   using namespace httdetail;
@@ -174,13 +173,6 @@ inline bool httPlan(HttRx &rx, Arena &arena, bool rbmSw1)
     if (!planRing(rx.ring[kHttStatus0 + radio], arena, kRxMonStatusEntries, kRxBufEntryWords, kHttRingRxdmaMonitorStatus,
                   kHttSwToHw, radio + 1, pointers, pointersBus, index))
       return false;
-  // The refill buffers are CPU-read-only after setup. Status buffers and all ring metadata use WC.
-  rx.refillCache = arena.dpCache;
-  for (uint32_t i = 0; i + 1 < kRxRefillEntries; ++i) {
-    rx.refillVa[i] = arenaAllocDpPayload(arena, kRxBufferBytes, &rx.refillBus[i]);
-    if (!rx.refillVa[i]) return false;
-    if (rx.refillCache.line) rx.refillCache.invalidate(rx.refillVa[i], kRxBufferBytes, rx.refillCache.line);
-  }
   for (uint32_t radio = 0; radio < kRxRadios; ++radio)
     for (uint32_t i = 0; i + 1 < kRxMonStatusEntries; ++i) {
       rx.statusVa[radio][i] = arenaAlloc(arena, kRxBufferBytes, &rx.statusBus[radio][i]);
@@ -189,18 +181,19 @@ inline bool httPlan(HttRx &rx, Arena &arena, bool rbmSw1)
   return true;
 }
 
-// Every buffer into its ring and the head pointers written — before the rings are announced, as the chip's own host has them
-// full when the firmware first looks. A ring always keeps one entry free (the two pointers alone tell full from empty).
+// Publish the available refill pages and the status buffers before announcing
+// the rings. Keep one slot free so the two pointers distinguish full from empty.
 inline void httFill(HttRx &rx)
 {
   using namespace httdetail;
   HttRing &refill = rx.ring[kHttRefill];
-  for (uint32_t i = 0; i + 1 < refill.entries; ++i) {
+  for (uint32_t i = 0; i + 1 < refill.entries && rx.refillBus[i]; ++i) {
     putBuffer(refill.va + i * refill.entryWords * 4, rx.refillBus[i], rx.rbm, i);
     rx.refillSlot[i] = uint16_t(i);
+    ++refill.ours;
     ++rx.refillPosted;
   }
-  refill.ours = refill.entries - 1;
+  dmaCacheBarrier();  // page-table cleans and payload invalidation precede publication
   publishRefillHead(refill);
   for (uint32_t radio = 0; radio < kRxRadios; ++radio) {
     HttRing &status = rx.ring[kHttStatus0 + radio];
@@ -322,15 +315,10 @@ inline bool httRefillOwns(const HttRx &rx, uint32_t cookie, uint64_t bus)
          cookie == httRefillCookie(rx, buffer);
 }
 
-inline DmaCache httRefillCache(const HttRx &rx, uint32_t buffer)
-{
-  return rx.refillNative[buffer] ? rx.refillNativeCache : rx.refillCache;
-}
-
 inline void httRefillFlush(HttRx &rx)
 {
   if (!rx.refillDirty) return;
-  if (rx.refillDeferred) dmaCacheBarrier();
+  dmaCacheBarrier();
   httdetail::publishRefillHead(rx.ring[kHttRefill]);
   rx.refillDirty = false;
 }
@@ -348,7 +336,7 @@ inline void httWriteRefill(HttRx &rx, uint32_t buffer)
 {
   using namespace httdetail;
   HttRing &r = rx.ring[kHttRefill];
-  if (rx.refillNative[buffer]) ++rx.refillGeneration[buffer];
+  ++rx.refillGeneration[buffer];
   putBuffer(r.va + r.ours * r.entryWords * 4, rx.refillBus[buffer], rx.rbm, httRefillCookie(rx, buffer));
   rx.refillSlot[buffer] = uint16_t(r.ours);
   r.ours = (r.ours + 1) % r.entries;
@@ -362,7 +350,7 @@ inline bool httRefillPost(HttRx &rx, uint32_t buffer)
 {
   using namespace httdetail;
   HttRing &r = rx.ring[kHttRefill];
-  if (buffer >= kRxRefillEntries - 1 || !r.planned || !r.entries || rx.refillWaiting[buffer]) return false;
+  if (buffer >= kRxRefillEntries - 1 || !r.planned || !r.entries || !rx.refillBus[buffer] || rx.refillWaiting[buffer]) return false;
   const uint32_t tail = r.announced ? slotOf(r, load(r.tail)) : 0;
   if (httRefillStillQueued(rx, buffer, tail)) return false;
   if ((r.ours + 1) % r.entries == tail) {
@@ -372,7 +360,6 @@ inline bool httRefillPost(HttRx &rx, uint32_t buffer)
     return false;
   }
   httWriteRefill(rx, buffer);
-  if (!rx.refillDeferred) httRefillFlush(rx);
   return true;
 }
 

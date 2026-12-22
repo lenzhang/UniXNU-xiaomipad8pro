@@ -20,6 +20,7 @@
 //             starts (the step times out), a scan that starts and never ends (the results stand and the teardown runs), an
 //             event in the wrong step, and the teardown of a ladder that is given up on.
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. wmi_host.cpp -o /tmp/wmi_host && /tmp/wmi_host
+#include "wifi_rx_model.h"
 #include "WifiLink.h"
 #include "WifiApple80211.h"
 #include "WifiSta.h"
@@ -907,7 +908,10 @@ struct Host {
     ceProgram(ce, device.io());
     for (unsigned i = 0; i < kCeHostPipeCount; ++i) cePostRx(ce, device.io(), i);
     hasHtt = withHtt && httPlan(htt, arena, rbmSw1);
-    if (hasHtt) httFill(htt);
+    if (hasHtt) {
+      if (!wifi_test::allocateRefill(htt, arena)) return false;
+      httFill(htt);
+    }
     firmware.device = &device;
     link.note = &Host::note;
     link.noteCtx = this;

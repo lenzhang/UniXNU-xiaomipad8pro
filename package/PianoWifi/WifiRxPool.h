@@ -25,7 +25,7 @@ struct RxPacketPool {
   bool bank[kRxRefillEntries - 1] = {};
   RxPacketPage spare[kRxSpareHigh];
   RxPacketLoan retired[kRxLoanBatch];
-  uint32_t spareCount = 0, retiredCount = 0;
+  uint32_t postedCount = 0, spareCount = 0, retiredCount = 0;
 
   RxPacketPage takeSpare()
   {
@@ -61,17 +61,16 @@ struct RxPacketPool {
   }
 
   // Install takes ownership of a spare. The old page becomes retired until
-  // the caller synchronizes the unmap. An arena slot has no mbuf to retire.
+  // the caller synchronizes the unmap.
   template <class Prepare, class Install, class Unmap>
   bool replaceForLoan(uint32_t buffer, uint32_t length, uint64_t attachment,
                       Prepare prepare, Install install, Unmap unmap)
   {
     if (!spareCount || retiredCount == kRxLoanBatch) return false;
     const RxPacketPage old = posted[buffer];
-    if (old.packet && !prepare(old)) return false;
+    if (!old.packet || !prepare(old)) return false;
     const bool oldBank = bank[buffer];
     install(takeSpare());
-    if (!old.packet) return false;
     unmap(oldBank);
     retired[retiredCount++] = {old.packet, attachment, length};
     return true;
@@ -84,6 +83,7 @@ struct RxPacketPool {
       if (page.packet) release(page.packet);
       page = {};
     }
+    postedCount = 0;
     while (spareCount) release(takeSpare().packet);
     drainRetired([&](const RxPacketLoan &loan) { release(loan.packet); });
   }
