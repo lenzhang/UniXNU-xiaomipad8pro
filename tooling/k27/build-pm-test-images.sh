@@ -25,8 +25,7 @@ for sym in piano_cpuidle_enter piano_s2idle_enter; do
   grep -a -q "$sym" "$KC" || { echo "build-pm-test-images: $KC has no $sym: its kernel lacks k27 0061/0062" >&2; exit 1; }
 done
 # The GPU profile (tooling/persist/build-esp.py 'gpu') and the measurement's companions, plus PM_EXTRA for every image (e.g.
-# "piano-backlight=2" once docs/drivers/backlight.md's test passed). PIANO_FAST_BOOT=1 drops -v and droidvm-disable-jobs, which
-# keeps the command line under DarwinBoot's 1023 bytes with the power arguments.
+# "piano-backlight=2" once docs/drivers/backlight.md's test passed). PIANO_FAST_BOOT=1 keeps the panel console in graphics mode.
 BASE="piano-gpu=2 piano-gpu-delay=20 panic_on_crash_disabled=1 piano-power=1 piano-power-period=10 piano-usb=2 piano-input=1 ${PM_EXTRA:-}"
 CYCLES="piano-sleep-test=150 piano-sleep-test-count=3 piano-sleep-max=30"
 ORDER="base probe idle1 idle2 idle1pd idle3 sleep0 sleep1 sleep2 sleepkey measure ufssleep0 ufssleep1 ufsahit ufsahitsleep ufsmeasure"

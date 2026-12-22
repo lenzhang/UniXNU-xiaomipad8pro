@@ -166,7 +166,7 @@ Four spawns per 10 s at the idle login window, each through an xpcproxy (attend4
 | `com.apple.security.xprotectd` | starts and exits 1 at once | `exec: pid 353 xprotectd`, `status 0x100`; nothing on its stderr | KeepAlive true (26.6's plist): its reason is in its own log (diag report) |
 | `com.apple.endpointsecurity.endpointsecurityd` | exits 35 every 30-70 s | `status 0x2300`; stderr `No need to downcall, there are no early boot clients` | left (launchd's EndpointSecurity boot task) |
 
-`droidvm-disable-jobs=com.apple.watchdogd,...` in every image changes nothing natively ([boot-time.md](boot-time.md) §4).
+Native job policy uses the stage's launchd settings and the [kernel's exec denial list](boot-time.md).
 Also seen for every new process: `triggered unnest of range ... of DYLD shared region` (a private copy of the shared region's
 page tables per process; observation only).
 

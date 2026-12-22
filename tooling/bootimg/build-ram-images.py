@@ -103,9 +103,6 @@ EPOCH = 1262304000  # UniXNU payload timestamps (2010-01-01)
 # ca-free-wakeup: the VM-era Metal plugin's). The droidvm-* names are legacy names the k27 kernel and the OS image read.
 K27_ARGS = ['-v', 'debug=0x14e', 'kt_fixed_zones=120', '-no_slto_panic', 'tlto_us=0',
             '-apfs_shared_datavolume', 'offline-apfs-load=1', 'owner-staged-apps=1',
-            # droidvm-disable-jobs: the jobs without hardware here, but inert natively (its reader was the iPadOS line's kernel
-            # launch policy; k27 has none, and the listed jobs run: docs/boot-time.md). PIANO_FAST_BOOT drops it.
-            'droidvm-disable-jobs=com.apple.watchdogd,com.apple.identityservicesd,com.apple.locationd,com.apple.CommCenter,com.apple.bluetoothd',
             # arm64_maxoffset: the 47-bit user map end of k27 0075 (piano-uva47, docs: 128 TiB user VA); a 39-bit kernel (0074 and older, or
             # piano-uva47=0) refuses the value (above its MAX) and keeps its compiled 0x7FFE000000, so the line is safe on both.
             'mac-amfi-launch-permissive=1', 'union-hide-lower=1', 'malloc-ranges-off=1', 'arm64_maxoffset=0x7FFFFE000000',
@@ -147,11 +144,8 @@ if os.environ.get('PIANO_RESET_AFTER', '45') == '0':
 #      APPLEVIRTUALPLATFORM) and which it otherwise repaints line by line until WindowServer's first frame (NativeGopDisplay
 #      releases the console then). console_write mirrors every byte into the pstore mailbox before that check, so the mailbox and
 #      the USB console (piano-usb=2) keep every line. The panel shows no kernel text, and launchd prints no verbose lines.
-#      Also no droidvm-disable-jobs: nothing native reads it (0 matches in the k27 kernel and the KC; bluetoothd, locationd and
-#      watchdogd run with it in every native run).
 #   2: 1 + k27-deny-exec for watchdogd (with the kernel's default, mobileactivationd, which setting the argument replaces): exec of
 #      them fails with EPERM, so watchdogd stops its crash loop (no watchdog device; vmm-present 0). Needs panic_on_crash_disabled=1.
-FAST_BOOT_DROP = ('-v', 'droidvm-disable-jobs')
 FAST_BOOT_DENY_EXEC = 'k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/watchdogd'
 
 
@@ -166,7 +160,7 @@ def fast_boot(args, extra=(), level=None):
     """ARGS (K27_ARGS or a profile's base) for fast-boot LEVEL; EXTRA (the arguments added after them) wins over both changes."""
     level = fast_boot_level(level)
     names = {x.split('=', 1)[0] for x in extra}
-    out = [x for x in args if not level or x.split('=', 1)[0] not in FAST_BOOT_DROP]
+    out = [x for x in args if not level or x.split('=', 1)[0] != '-v']
     if level >= 2 and 'k27-deny-exec' not in names and not any(x.startswith('k27-deny-exec=') for x in out):
         # watchdogd's job is _PanicOnCrash: its xpcproxy, failing the exec, may count as its crash (kern_exit.c's panic)
         if 'panic_on_crash_disabled=1' not in [*args, *extra]:

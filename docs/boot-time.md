@@ -220,7 +220,7 @@ bound.
 | 4 | the GPU's CX/MX/DDR votes earlier: `PIANO_GPU_DELAY=0` (gpu.md's own "try it once") | the existing switch | unknown: launchd's boot tasks ran 1.2-2.4x faster after the votes; with 0 the votes come at ~T 8 instead of 28 | the bring-up runs during the kernel's root phase (untested); see also the race in §6 | test E |
 | 5 | watchdogd's crash loop | `PIANO_FAST_BOOT=2` (`k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/watchdogd`) | 2-5 s | watchdogd's clients (§4) | built, not run |
 | 6 | the USB console's and the keyboard's console lines (before launchd in text mode: +4-13 s with `piano-usb=2`, +18-20 s with the keyboard too) | comes with #1 (their lines are no longer drawn) | included in #1 | none | — |
-| 7 | `droidvm-disable-jobs` | dropped by `PIANO_FAST_BOOT>=1`; drop it from K27_ARGS once measured | 0 s (frees 147 of the 1023 bytes) | none (inert) | built |
+| 7 | Historical command-line comparison | Native job policy is described in §4 | 0 s (147 fewer boot-argument bytes) | none | built |
 | — | `exec-log=1 stderr-log=1` | test images only; after #1 they cost little (one pstore copy per line) | 8-17 s of the boot tasks in text mode (§3.1) | — | — |
 
 Not changed: TimeSync, opendirectoryd, securityd, configd, WindowServer and loginwindow are needed. The seed's disabled jobs stay
@@ -281,10 +281,7 @@ stay dark.
 
 ## 7. Historical proposal for boot defaults
 
-After runs A and B (and C) have measured the saving: take `-v` and `droidvm-disable-jobs` out of `K27_ARGS` (build-ram-images.py;
-build-esp.py's profiles follow, and `--fast-boot` stays for level 2). `-v` stays available for a bring-up image through
-`PIANO_EXTRA_ARGS="-v"` or `build-esp.py --arg=-v`. Correct docs/bringup-debugging.md's panic-photo note at the same time. The
-installed ESP keeps its arguments until it is rebuilt (`build-esp.py --profile daily [--fast-boot 1]`).
+The daily ESP uses graphics mode by default. A diagnostic image can request text with `PIANO_EXTRA_ARGS="-v"` or `build-esp.py --arg=-v`.
 
 ## 8. Open questions from the early k27 analysis
 

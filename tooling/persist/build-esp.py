@@ -654,8 +654,8 @@ def main():
     p.add_argument('--rtc-offset', metavar='N|sdam', help='the calendar from the PMIC RTC (k27 0060): piano-rtc=1 and '
                    'piano-rtc-offset=N (tooling/native/rtc-offset.py), or "sdam" for the PMIC\'s own offset cell')
     p.add_argument('--fast-boot', type=int, choices=(0, 1, 2),
-                   help='build-ram-images.py PIANO_FAST_BOOT: 0 -v (the console text drawn on the panel); 1 no -v and no '
-                   'droidvm-disable-jobs; 2 also k27-deny-exec for watchdogd (docs/boot-time.md). Default: the profile\'s (daily 1, '
+                   help='build-ram-images.py PIANO_FAST_BOOT: 0 -v (the console text drawn on the panel); 1 graphics mode; '
+                   '2 also k27-deny-exec for watchdogd (docs/boot-time.md). Default: the profile\'s (daily 1, '
                    'others 0)')
     p.add_argument('--deny-exec', action='append', default=[], metavar='PATH',
                    help='k27-deny-exec for PATH too (repeatable), with the kernel\'s default mobileactivationd and --fast-boot 2\'s '
