@@ -1331,7 +1331,7 @@ static void av1DrcTests() {
   Peer p;
   p.av1 = true;
   p.depth = 8;
-  p.firmwareMinimum = 11;
+  p.firmwareMinimum = 9;
   p.av1Level = 12;
   CHECK(p.ag.configure(1280, 736, 8));
   Layout layout;
@@ -1355,12 +1355,8 @@ static void av1DrcTests() {
   p.hw.clock += 10000;
   p.drc = true;
   p.filmGrain = 1;
-  p.reply({Peer::packet(0x0100000c,0,1,0),Peer::packet(0x03000103,0,1,1,{(p.ag.width<<16)|p.ag.height}),
-    Peer::packet(0x03000105,0,1,13,{0,16}),Peer::packet(0x0300010f,0,1,1,{0x00080008}),
-    Peer::packet(0x03000124,0,1,1,{11}),Peer::packet(0x03000107,0,1,9,{0}),
-    Peer::packet(0x03000108,0,1,9,{12}),Peer::packet(kHevcTier,0,1,9,{0}),
-    Peer::packet(0x03000155,0,1,10,{0x14000003}),Peer::packet(0x03000180,0,1,9,{1})});
-  CHECK(tx.pump() == 0 && p.drcResumes == 1 && !tx.r.error);
+  p.reply({Peer::packet(Settings,0,1,0),Peer::packet(kAv1FilmGrain,0,1,9,{1})});
+  CHECK(tx.pump() == 0 && p.drcResumes == 1 && !tx.r.error && tx.psc.n == 9);
   bool grainReplayed = false;
   for (const auto &v : p.properties)
     if (v[0] == 0x03000180 && v[1] == 1 && v[2] == 9 && v[3] == 1) grainReplayed = true;   // port 1, enum payload, value 1
@@ -1376,7 +1372,7 @@ static void av1DrcTests() {
   const unsigned propertiesBefore = unsigned(p.properties.size());
   p.reply({Peer::packet(0x0100000c,0,1,0),Peer::packet(0x03000103,0,1,1,{(p.ag.width<<16)|(p.ag.height+32)}),
     Peer::packet(0x03000105,0,1,13,{0,16}),Peer::packet(0x0300010f,0,1,1,{0x00080008}),
-    Peer::packet(0x03000124,0,1,1,{11}),Peer::packet(0x03000107,0,1,9,{0}),
+    Peer::packet(0x03000124,0,1,1,{9}),Peer::packet(0x03000107,0,1,9,{0}),
     Peer::packet(0x03000108,0,1,9,{12}),Peer::packet(kHevcTier,0,1,9,{0}),
     Peer::packet(0x03000155,0,1,10,{0x14000003})});
   CHECK(tx.pump() != 0 && tx.r.error != 0);
