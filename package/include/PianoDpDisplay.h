@@ -89,7 +89,7 @@ struct HeadModes {
   }
 };
 
-enum class Action : uint32_t { query, connect, present, disconnect };
+enum class Action : uint32_t { query, connect, present, disconnect, setMode };
 enum class Result : uint32_t { offline, ok, stale, busy, mode, resources, budget, backend, held };
 
 // Borrowed kernel RAM for one synchronous submit. The caller owns the
@@ -106,6 +106,7 @@ struct Request {
   uint8_t slot = 0;
   Result result = Result::offline;
   Head head;
+  uint32_t timingId = 0; // setMode input; generation identifies the currently installed head
   HeadModes modes; // query reply: the supported mode list and true native size of head.generation
 };
 

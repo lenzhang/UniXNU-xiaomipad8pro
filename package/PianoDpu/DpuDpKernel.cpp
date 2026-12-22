@@ -506,7 +506,7 @@ IOReturn dpScanoutRequest(void *request, const void *connection, const void *sou
     owner->retain();
     gOwner = owner;
     gLive.source = *source;
-    r->result = gScanout.connect(r->generation, *static_cast<const Connection *>(connection), kBackend);
+    r->result = gScanout.connect(r->generation, *static_cast<const Connection *>(connection), kBackend, &r->head);
     break;
   }
   case Action::present: {

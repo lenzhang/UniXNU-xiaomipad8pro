@@ -41,7 +41,27 @@ enum {
 void logMessage(const char *, ...) {}
 #define GOPLOG(...) logMessage(__VA_ARGS__)
 #define IOLog(...) logMessage(__VA_ARGS__)
-#define OSSafeReleaseNULL(p) ((p) = nullptr)
+#define OSSafeReleaseNULL(p) releaseAndClear(p)
+template <class T> void releaseAndClear(T *&p) { p = nullptr; }
+
+constexpr int kernel_task = 0, kIODirectionInOut = 0;
+struct IOBufferMemoryDescriptor {
+  uint64_t length;
+  uint8_t storage = 0;
+  static inline bool allocationFails = false;
+  static IOBufferMemoryDescriptor *inTaskWithOptions(int, int, uint64_t length, unsigned alignment)
+  {
+    assert(length && alignment == 4096);
+    return allocationFails ? nullptr : new IOBufferMemoryDescriptor{length};
+  }
+  void *getBytesNoCopy() { return &storage; }
+  void release() { delete this; }
+};
+void releaseAndClear(IOBufferMemoryDescriptor *&ram)
+{
+  if (ram) ram->release();
+  ram = nullptr;
+}
 constexpr bool kOSBooleanTrue = true, kOSBooleanFalse = false;
 unsigned slept, delayCalls;
 void IOSleep(unsigned ms)
@@ -80,6 +100,13 @@ template <class T> T &at(void *, unsigned offset)
   return values[offset];
 }
 struct IOService {
+  void *dpContext = nullptr;
+  IOReturn (*mode)(void *, pianodpd::Request &) = nullptr;
+  IOReturn callPlatformFunction(const char *name, bool wait, void *p1, void *p2, void *p3, void *p4)
+  {
+    assert(!strcmp(name, pianodpd::kSubmitFunction) && !wait && p1 && !p2 && !p3 && !p4);
+    return mode(dpContext, *static_cast<pianodpd::Request *>(p1));
+  }
   unsigned rematches = 0;
   uint64_t getRegistryEntryID() const { return reinterpret_cast<uintptr_t>(this); }
   void registerService(unsigned) { ++rematches; }
@@ -185,6 +212,10 @@ struct Event {
   {
     return runActionOn(action, owner, arg, reply);
   }
+  template <class Action> IOReturn runAction(Action action, OSObject *target, void *arg)
+  {
+    return runActionOn(action, target, arg, nullptr);
+  }
   template <class Action> IOReturn runActionOn(Action action, OSObject *target, void *arg, void *reply)
   {
     assert(!inGate);
@@ -255,9 +286,35 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
            fDefer = gopcompose::kDeferAlways, fFrameInfoSend = 1, fCursorMode = 1;
   int fFrameInfoPhaseUs = gopframeinfo::kPhaseDefaultUs;
   struct {
-    unsigned long v_width = 3200, v_height = 2136;
+    unsigned long v_width = 3200, v_height = 2136, v_rowBytes = 12800;
   } fVideo;
   pianodpd::Head fDpMode{};
+  gopdp::HeadState fDpState;
+  uint64_t fDpGeneration = 0;
+  unsigned fDpPitch = 96, dpFramesCleared = 0, dpModeCalls = 0;
+  uint64_t dpGeneration() const { return fDpGeneration; }
+  IOBufferMemoryDescriptor *fRamSurface = nullptr;
+  uint8_t *fScanout = nullptr;
+  IOService *fDpPort = nullptr;
+  IOService *dpPort() { return fDpPort; }
+  IOReturn dpModeStatus = kIOReturnSuccess;
+  bool dpRollback = false;
+  bool clearDpFrames()
+  {
+    assert(fModeWorkLoop->inGate && pauses > resumes);
+    ++dpFramesCleared;
+    fDpState.observe({});
+    fDpGeneration = 0;
+    return true;
+  }
+  bool removeDpHead()
+  {
+    clearDpFrames();
+    OSSafeReleaseNULL(fRamSurface);
+    fScanout = nullptr;
+    fPlugged = false;
+    return true;
+  }
   pianodp::FakeConfig fFake{};
   const char *fModeIDKey = "DPTimingModeId";
   OSArray *fModeIDs = nullptr;
@@ -302,7 +359,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   }
   bool pausePresentation(bool)
   {
-    assert(fModeGate->inGate || getWorkLoop()->inGate);
+    assert((fModeGate && fModeGate->inGate) || getWorkLoop()->inGate);
     ++pauses;
     return canRetire;
   }
@@ -429,6 +486,8 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   bool publishLayerLimit(unsigned);
   IOReturn publishInitialMode();
   IOReturn set_digital_out_mode(unsigned colorID, unsigned timingID);
+  IOReturn setDpMode(unsigned timingID);
+  void setDpGeometry(const pianodpd::Head &);
   IOReturn setDynamicMode(unsigned index);
   IOReturn applyDynamicMode(unsigned index);
   IOReturn restoreDynamicMode();
@@ -808,7 +867,32 @@ void testDpModePublication()
   d.fPhysical = true;
   d.fDpuModeHz = 0;
   d.fRefreshContract = false;
-  d.fDpMode.generation = 7;
+  d.fDpMode.generation = d.fDpGeneration = 7;
+  d.fModeWorkLoop = d.getWorkLoop();
+  d.fHardwareAttached = d.fPlugged = true;
+  d.fVBL = Event::source();
+  d.fRamSurface = IOBufferMemoryDescriptor::inTaskWithOptions(0, 0, 1920 * 1080 * 4, 4096);
+  d.fScanout = static_cast<uint8_t *>(d.fRamSurface->getBytesNoCopy());
+  IOService port;
+  d.fDpPort = &port;
+  port.dpContext = &d;
+  port.mode = [](void *context, pianodpd::Request &request) {
+    auto &d = *static_cast<NativeGopDisplay *>(context);
+    assert(d.fModeWorkLoop->inGate && d.pauses > d.resumes && request.action == pianodpd::Action::setMode);
+    assert(request.generation == d.fDpMode.generation && request.generation == d.dpGeneration());
+    ++d.dpModeCalls;
+    if (d.dpModeStatus != kIOReturnSuccess && !d.dpRollback) return d.dpModeStatus;
+    const auto &table = d.fSwapTimeline->dpModes;
+    const auto *selected = pianodpd::HeadModes{table.list, table.count}.find(request.timingId);
+    assert(selected);
+    request.head = d.fDpMode;
+    ++request.head.generation;
+    if (!d.dpRollback) {
+      request.head.timingId = request.timingId;
+      request.head.mode = selected->timing;
+    }
+    return d.dpModeStatus;
+  };
   d.fDpMode.sink.manufacturer = 0x4c2d;
   d.fDpMode.sink.product = 0x1234;
   d.fDpMode.sink.widthMm = 527;
@@ -840,8 +924,24 @@ void testDpModePublication()
          elements[2].id == uhd);
   assert(lastNativeWidth == 3840 && lastNativeHeight == 2160 && lastAspect == ((uint64_t(3840) << 16) / 2160));
   assert(d.timing == hd);
-  assert(d.set_digital_out_mode(100, hd) == kIOReturnSuccess);
+  assert(d.set_digital_out_mode(100, hd) == kIOReturnSuccess && !d.dpModeCalls);
   assert(d.set_digital_out_mode(100, uhd) == kIOReturnSuccess);
+  assert(d.fDpMode.timingId == uhd && d.timing == uhd && d.width == 3840 && d.height == 2160 && d.fRefreshHz == 30);
+  assert(d.dpGeneration() == 8 && d.dpFramesCleared == 1 && d.fVideo.v_rowBytes == 3840 * 4);
+  assert(d.fRamSurface->length == 3840 * 2160 * 4 && d.fScanout == d.fRamSurface->getBytesNoCopy());
+  auto *uhdRam = d.fRamSurface;
+  d.dpModeStatus = kIOReturnAborted;
+  assert(d.set_digital_out_mode(100, hd) == kIOReturnAborted && d.dpGeneration() == 8);
+  d.dpRollback = true;
+  assert(d.set_digital_out_mode(100, hd) == kIOReturnAborted && d.dpGeneration() == 9);
+  assert(d.fRamSurface == uhdRam && d.fDpMode.timingId == uhd && d.fRefreshHz == 30);
+  d.dpModeStatus = kIOReturnSuccess;
+  d.dpRollback = false;
+  IOBufferMemoryDescriptor::allocationFails = true;
+  assert(d.set_digital_out_mode(100, hd) == kIOReturnNoResources && d.dpGeneration() == 9 && d.dpModeCalls == 3);
+  IOBufferMemoryDescriptor::allocationFails = false;
+  assert(d.set_digital_out_mode(100, hd) == kIOReturnSuccess && d.dpGeneration() == 10);
+  assert(d.fRamSurface->length == 1920 * 1080 * 4 && d.timing == hd && d.fRefreshHz == 60);
   assert(d.set_digital_out_mode(100, hd + 1) == kIOReturnBadArgument);
   assert(d.set_digital_out_mode(101, hd) == kIOReturnBadArgument);
   // Training down compacts the list, while saved IDs retain their meanings.
@@ -850,6 +950,7 @@ void testDpModePublication()
   assert(d.createDisplayAttributes() && elements.size() == 1 && elements[0].id == hd);
   assert(d.set_digital_out_mode(100, hd) == kIOReturnSuccess);
   assert(d.set_digital_out_mode(100, uhd) == kIOReturnBadArgument);
+  OSSafeReleaseNULL(d.fRamSurface);
 }
 
 void testInternalDisplayOpen()

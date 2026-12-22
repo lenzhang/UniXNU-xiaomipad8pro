@@ -188,6 +188,8 @@ struct Board {
   Scanout engine;
   uint64_t epoch = 1;
   uint32_t ctl = ctl1;
+  pianodp::DpMsaTu programmedStream{};
+  uint32_t pixelClock = 0;
   uint32_t skipStore = UINT32_MAX, ignoreStore = UINT32_MAX;
   uint32_t reserveFetch = 0;   // SSPPs reserved to another owner by configuration (the cursor plane's pipe on the daily line)
   bool canYieldCursor = false, yieldBusy = false, cursorStillSelected = false;
@@ -293,6 +295,8 @@ struct Board {
       [](void *p, uint64_t, const Plan &config) {
         auto &b = at(p);
         b.events.push_back(acquire);
+        b.programmedStream = config.stream;
+        b.pixelClock = config.vote.dpPixelHz;
         CHECK(config.vote.aggregateAverageBps > budget.reservedAverageBps);
         b.retired = false;
         if (b.yieldBusy) return Result::busy;
@@ -473,6 +477,29 @@ void cursorHandoff()
   CHECK(b.engine.disconnect(b.epoch) == Result::ok && !b.engine.heldPipes());
   CHECK(b.read(kCtlBase + kCtlFetchActive) == baseFetch && !b.read(ctl1 + kCtlFetchActive));
   restoredWords(b, 2);
+}
+
+void retime()
+{
+  using E = Board::Event;
+  Board b;
+  seedUnusedMixers(b);
+  b.connect(uhd);
+  CHECK(b.programmedStream.hActive == 3840 && b.pixelClock == uhd.mode.pixelHz / 2);
+  const auto old = b.engine.head();
+  b.events.clear();
+  CHECK(b.engine.disconnect(old.generation) == Result::ok);
+  ++b.epoch;
+  pianodpd::Head selected;
+  CHECK(b.engine.connect(b.epoch, hd, b.backend(), &selected) == Result::ok);
+  CHECK(b.events == std::vector<E>({E::retire, E::idle, E::stop, E::reset, E::release,
+                                    E::acquire, E::prepare, E::flush, E::start, E::send}));
+  CHECK(selected.generation == b.epoch && selected.mode == hd.mode && selected.frontSlot == 0);
+  CHECK(b.programmedStream.hActive == 1920 && b.programmedStream.vActive == 1080 && b.pixelClock == hd.mode.pixelHz / 2);
+  stagedWords(b, 1, 1920, 1080);
+  CHECK(b.engine.present(old.generation, 1) == Result::stale);
+  CHECK(b.engine.present(selected.generation, 1) == Result::ok);
+  CHECK(b.engine.disconnect(selected.generation) == Result::ok);
 }
 
 void hotplug()
@@ -686,6 +713,7 @@ int main()
   reservedPipe();
   cursorHandoff();
   hotplug();
+  retime();
   failures();
   std::printf("PianoDpu DP scanout: %u checks, 0 failures\n", checks);
 }

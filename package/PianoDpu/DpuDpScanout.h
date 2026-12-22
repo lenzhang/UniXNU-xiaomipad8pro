@@ -178,7 +178,7 @@ class Scanout {
   bool ownsLease() const { return state != State::free; }
   // The SSPPs held by the lease (one bit per kPipes index), including during retirement.
   uint32_t heldPipes() const { return ownsLease() ? active.path.pipeMask() : 0; }
-  pianodpd::Result connect(uint64_t generation, const Connection &, const Backend &);
+  pianodpd::Result connect(uint64_t generation, const Connection &, const Backend &, pianodpd::Head *latched = nullptr);
   pianodpd::Result present(uint64_t generation, unsigned slot);
   pianodpd::Result disconnect(uint64_t generation);
   pianodpd::Head head();

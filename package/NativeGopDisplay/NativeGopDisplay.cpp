@@ -995,11 +995,15 @@ private:
     uint64_t fDpLatchedGeneration = 0; // fCopyLock, with fDoneSerial
     gopdp::HeadState fDpState;
     pianodpd::Head fDpMode;
-    IOService *fDpPort = nullptr;     // copy worker
+    IOService *fDpPort = nullptr;     // copy worker, or family gate while the worker is parked
     bool pollDpHead();   // true only when the head is known to be disconnected
     static void dpHeadChanged(OSObject *, IOInterruptEventSource *, int);
     bool removeDpHead();
     bool installDpHead(const pianodpd::Head &, const pianodpd::HeadModes &);
+    void setDpGeometry(const pianodpd::Head &);
+    bool clearDpFrames();
+    IOService *dpPort();
+    IOReturn setDpMode(unsigned timingID);
     bool runDpJob(const Job &, bool retired);
     void finishWaitingSwap(bool shown);
     void completeDisplaySwap_gated(IOMFBSwapIORequest *swap);
@@ -2779,7 +2783,7 @@ void NativeGopDisplay::finishWaitingSwap(bool shown)
     }
 }
 
-bool NativeGopDisplay::removeDpHead()
+bool NativeGopDisplay::clearDpFrames()
 {
     __atomic_store_n(&fDpGeneration, 0ull, __ATOMIC_RELEASE);
     IOLockLock(fCopyLock);
@@ -2813,13 +2817,31 @@ bool NativeGopDisplay::removeDpHead()
         fSwapTimeline->lastCursorSwapID = 0;
         fSwapTimeline->hasCursorSwapID = false;
     }
+    fDpState.observe({});
+    return true;
+}
+
+bool NativeGopDisplay::removeDpHead()
+{
+    if (!clearDpFrames())
+        return false;
     OSSafeReleaseNULL(fRamSurface);
     fScanout = nullptr;
-    fDpState.observe({});
     fPlugged = false;
     __atomic_store_n(&fDpPitch, 96u, __ATOMIC_RELAXED);
     hotPlug_notify(0);
     return true;
+}
+
+void NativeGopDisplay::setDpGeometry(const pianodpd::Head &head)
+{
+    fDpMode = head;
+    fVideo.v_width = head.mode.horizontal.active;
+    fVideo.v_height = head.mode.vertical.active;
+    fVideo.v_rowBytes = head.mode.horizontal.active * 4;
+    fWidthMM = head.sink.widthMm;
+    fHeightMM = head.sink.heightMm;
+    fRefreshHz = (head.mode.refresh16_16 + 32768) >> 16;
 }
 
 bool NativeGopDisplay::installDpHead(const pianodpd::Head &head, const pianodpd::HeadModes &modes)
@@ -2833,7 +2855,7 @@ bool NativeGopDisplay::installDpHead(const pianodpd::Head &head, const pianodpd:
         OSSafeReleaseNULL(ram);
         return false;
     }
-    fDpMode = head;
+    setDpGeometry(head);
     if (fSwapTimeline) {
         auto &published = fSwapTimeline->dpModes;
         published = {};
@@ -2845,12 +2867,6 @@ bool NativeGopDisplay::installDpHead(const pianodpd::Head &head, const pianodpd:
         published.nativeWidth = modes.nativeWidth;
         published.nativeHeight = modes.nativeHeight;
     }
-    fVideo.v_width = mode.horizontal.active;
-    fVideo.v_height = mode.vertical.active;
-    fVideo.v_rowBytes = stride;
-    fWidthMM = head.sink.widthMm;
-    fHeightMM = head.sink.heightMm;
-    fRefreshHz = (mode.refresh16_16 + 32768) >> 16;
     if (!createDisplayAttributes() || !iomfbSetDisplayRefreshProperties(this)) {
         ram->release();
         return false;
@@ -2930,6 +2946,18 @@ bool NativeGopDisplay::pollDpHead()
 
 static void invalidateRows(const gopcompose::RowSource &, int64_t x0, int64_t x1, int64_t y0, int64_t y1);
 
+IOService *NativeGopDisplay::dpPort()
+{
+    if (!fDpPort) {
+        auto *match = IOService::serviceMatching("PianoDp");
+        if (match) {
+            fDpPort = IOService::copyMatchingService(match);
+            match->release();
+        }
+    }
+    return fDpPort;
+}
+
 bool NativeGopDisplay::runDpJob(const Job &job, bool retired)
 {
     if (!retired || !job.displayGeneration || job.displayGeneration != dpGeneration())
@@ -2966,21 +2994,15 @@ bool NativeGopDisplay::runDpJob(const Job &job, bool retired)
         gopcompose::composeRow(fLine, fRow, int32_t(y), 0, int32_t(width), baseSource, cursorSource, overlay, onPanel, *fTables);
         memcpy(fScanout + size_t(y) * fVideo.v_rowBytes, fLine, width * 4);
     }
-    if (!fDpPort) {
-        auto *match = IOService::serviceMatching("PianoDp");
-        if (match) {
-            fDpPort = IOService::copyMatchingService(match);
-            match->release();
-        }
-    }
-    if (!fDpPort)
+    auto *port = dpPort();
+    if (!port)
         return false;
     const uint32_t stride = uint32_t(fVideo.v_rowBytes);
     pianodpd::Pixels pixels{fScanout, stride, stride * height};
     auto &request = fSwapTimeline->dp;
     request = {.action = pianodpd::Action::present, .generation = job.displayGeneration};
     for (unsigned attempt = 0; attempt < 4 && job.displayGeneration == dpGeneration(); ++attempt) {
-        const auto result = fDpPort->callPlatformFunction(pianodpd::kSubmitFunction, false, &request, &pixels, nullptr, nullptr);
+        const auto result = port->callPlatformFunction(pianodpd::kSubmitFunction, false, &request, &pixels, nullptr, nullptr);
         if (result != kIOReturnBusy)
             return result == kIOReturnSuccess && request.result == pianodpd::Result::ok;
         IOSleep(1);
@@ -8164,6 +8186,69 @@ IOReturn NativeGopDisplay::publishInitialMode()
     return kIOReturnSuccess;
 }
 
+IOReturn NativeGopDisplay::setDpMode(unsigned timingID)
+{
+    using namespace pianodpd;
+    if (!fDpMode.generation)
+        return timingID == pianodp::kFirstExternalTimingId ? kIOReturnSuccess : kIOReturnBadArgument;
+    if (!fHardwareAttached || fModeClosing || isInactive() || !fPlugged || !dpGeneration() || !fSwapTimeline)
+        return kIOReturnOffline;
+    const auto &table = fSwapTimeline->dpModes;
+    const HeadModes modes{table.list, table.count};
+    const auto *target = modes.find(timingID);
+    if (!target)
+        return kIOReturnBadArgument;
+    if (timingID == fDpMode.timingId)
+        return kIOReturnSuccess;
+
+    const uint64_t bytes = uint64_t(target->timing.horizontal.active) * target->timing.vertical.active * 4;
+    auto *ram = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, bytes, 4096);
+    auto *pixels = ram ? static_cast<uint8_t *>(ram->getBytesNoCopy()) : nullptr;
+    if (!pixels) {
+        OSSafeReleaseNULL(ram);
+        return kIOReturnNoResources;
+    }
+    // No worker may write the composition buffer or submit against the old
+    // generation between the hardware transaction and the display commit.
+    if (!pausePresentation(false)) {
+        ram->release();
+        return kIOReturnBusy;
+    }
+    if (fVblankArmed)
+        vblankArm(false);
+    Request selection{.action = pianodpd::Action::setMode, .generation = dpGeneration(), .timingId = timingID};
+    auto *port = dpPort();
+    IOReturn status = port ? port->callPlatformFunction(kSubmitFunction, false, &selection, nullptr, nullptr, nullptr)
+                           : kIOReturnNotReady;
+    const auto &head = selection.head;
+    const bool validHead = gopdp::publishable(head) && head.generation > selection.generation;
+    const bool applied = status == kIOReturnSuccess && validHead && head.timingId == timingID && head.mode == target->timing;
+    const bool restored = status != kIOReturnSuccess && validHead && head.timingId == fDpMode.timingId && head.mode == fDpMode.mode;
+    if ((applied || restored) && clearDpFrames() && fDpState.observe(head).plug) {
+        if (applied) {
+            OSSafeReleaseNULL(fRamSurface);
+            fRamSurface = ram;
+            ram = nullptr;
+            fScanout = pixels;
+        }
+        setDpGeometry(head);
+        if (publishInitialMode() == kIOReturnSuccess && iomfbSetDisplayRefreshProperties(this)) {
+            __atomic_store_n(&fDpPitch, gopdp::dotPitch(head.mode.horizontal.active, head.sink.widthMm), __ATOMIC_RELAXED);
+            __atomic_store_n(&fDpGeneration, head.generation, __ATOMIC_RELEASE);
+        } else {
+            removeDpHead();
+            status = kIOReturnNoResources;
+        }
+    } else if (status == kIOReturnSuccess) {
+        status = kIOReturnOffline;
+    }
+    OSSafeReleaseNULL(ram);
+    resumePresentation();
+    if (fVBL)
+        fVBL->setTimeoutMS(1);
+    return status;
+}
+
 // Selector 0x17 calls the provider directly. Use the family's work loop so
 // submissions, completions, power, stop and timer callbacks share the commit.
 IOReturn NativeGopDisplay::set_digital_out_mode(unsigned int colorID, unsigned int timingID)
@@ -8171,15 +8256,11 @@ IOReturn NativeGopDisplay::set_digital_out_mode(unsigned int colorID, unsigned i
     if (fPhysical) {
         if (colorID != kColorID)
             return kIOReturnBadArgument;
-        if (!fDpMode.generation)
-            return timingID == pianodp::kFirstExternalTimingId ? kIOReturnSuccess : kIOReturnBadArgument;
-        if (fSwapTimeline) {
-            const auto &table = fSwapTimeline->dpModes;
-            const pianodpd::HeadModes modes{table.list, table.count};
-            if (modes.find(timingID))
-                return kIOReturnSuccess;
-        }
-        return kIOReturnBadArgument;
+        if (!fModeWorkLoop)
+            return timingID == pianodp::kFirstExternalTimingId ? kIOReturnSuccess : kIOReturnOffline;
+        return fModeWorkLoop->runAction([](OSObject *owner, void *timing, void *, void *, void *) {
+            return static_cast<NativeGopDisplay *>(owner)->setDpMode(unsigned(uintptr_t(timing)));
+        }, this, reinterpret_cast<void *>(uintptr_t(timingID)));
     }
     const auto selection = gopmodes::select(fDynamicRefresh, 0, colorID, timingID, fNativeModes);
     if (selection.action == gopmodes::Action::badColor)
