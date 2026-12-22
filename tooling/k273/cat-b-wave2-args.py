@@ -19,12 +19,12 @@ Stacking (a plain function of the two lower profiles; nothing here re-decides th
      installed =0; the reader package/PianoPolicy/PianoPolicy.cpp:133 takes 0/1, 1 = the AC clamshell
      opt-in) so the line never carries the name twice.
 
-The Wave 2 Category B set (every reader verified in this checkout; exact spelling and value range):
+The Wave 2 Category B set (active readers and historical USB compatibility):
   piano-gpu-irq=1                  GPU IRQ 332 hardware fence wake (PianoA830Board.cpp, 0/1; the S8
                                     self-test keeps 332 only when the fence interrupt works and fails
                                     safe back to polled fences)
-  piano-usb-irq=1                   the USB gadget's SPI 133 interrupt (PianoDwc3.cpp:181, 0/1; falls
-                                    back to polling by itself)
+  piano-usb-irq=1                   historical pin for kernels with an opt-in gadget SPI 133 route.
+                                    The current route attaches automatically and has watchdog recovery.
   piano-video-enc=1                 the VT encoder opt-in chain - strict tokens, =1 only, duplicates
   piano-video-vt-enc=1                refused, order enforced (VideoEncode.h:22-47, PianoVideo.cpp:187-
   piano-video-enc-hevc=1              190). machdep.piano_video_enc_10bit defaults to 1 and advertises

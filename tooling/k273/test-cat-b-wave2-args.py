@@ -17,8 +17,8 @@ boot argument into ONE boot). Checked here, on the generated profile only - no t
   the pd read when piano-cpuidle is absent, so pd alone tests nothing), the pd pin as =0 (the
   2026-12-07 early-boot CPU-4 freeze fix: pd=1's warm-reset path is off on the daily line) and
   pd=0 as the ONE change (the pd=1 line put back differs in that one token, same byte lengths);
-- the readers: every token's exact reader needle (spelling and value range) is present in this
-  checkout's package/* or patches/k27 - a typo or a drifted reader refuses here;
+- the readers: every active token's exact reader needle is present, and USB completion IRQ attach
+  is automatic with the historical pin still present for older kernels;
 - the conflicts: no duplicated name anywhere; piano-dpu-smmu only as =3 (no =2 pair with the
   compiled default), piano-sleep-state only as =3, piano-policy-lid-sleep-ac only as =1; the encode
   chain as the strict three (=1 only; machdep.piano_video_enc_10bit is a sysctl, never a line token,
@@ -53,7 +53,6 @@ daily_cat_a, m2 = w2.daily_cat_a, w2.m2_sleep
 READERS = (
     ('piano-gpu-irq', 'package/PianoA830/adreno830/Adreno830Board.h',
      '{"pagani-gpu-irq",&Adreno830Board::Adreno830Knobs::irq}'),
-    ('piano-usb-irq', 'package/PianoDwc3/PianoDwc3.cpp', 'bootArg("piano-usb-irq", 0)'),
     ('piano-video-enc', 'package/PianoVideo/PianoVideo.cpp', 'bootArg("piano-video-enc", 0) == 1'),
     ('piano-video-vt-enc', 'package/PianoVideo/PianoVideo.cpp', 'bootArg("piano-video-vt-enc", 0) == 1'),
     ('piano-video-enc-hevc', 'package/PianoVideo/PianoVideo.cpp', 'bootArg("piano-video-enc-hevc", 0) == 1'),
@@ -149,6 +148,12 @@ class CatBWave2Args(unittest.TestCase):
             self.assertTrue(paths, f'{rel}: the reader file is missing')
             self.assertTrue(any(needle in p.read_text() for p in paths),
                             f'{name}: the reader needle is gone from {rel} (drifted or misspelled)')
+
+    def test_usb_completion_irq_without_selector(self):
+        driver = (REPO / 'package/PianoDwc3/PianoDwc3.cpp').read_text()
+        self.assertEqual(self.names.get('piano-usb-irq'), ['1'])
+        self.assertNotIn('"piano-usb-irq"', driver)
+        self.assertIn('startDeviceIrq();', driver)
 
     def test_no_duplicates(self):
         dups = sorted(n for n in self.names if len(self.names[n]) > 1)
