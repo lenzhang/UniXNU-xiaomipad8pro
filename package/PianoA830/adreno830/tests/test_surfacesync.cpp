@@ -565,12 +565,97 @@ void slowProgress()
     surface->asSurface()->release();other->asSurface()->release();
 }
 
-/* The whole promise under load: whoever locks after a Submit returned sees that job's pixels, all of them. Two processes draw into
- * three surfaces, a GPU thread retires in order, readers in other threads lock and look; a reset now and then. */
+/* Presenting on finish: the call answers at once, the event is signalled when the frame is over, whatever becomes of the frame. */
+void events()
+{
+    auto *surface=hostSurfaces.create(73,{TaskA});
+    HostEvent event;
+    const auto balanced=[&] {return eventually([&] {return event.references==1;});};
+    EXPECT(!surface->signalEvent(&event,1) && event.value==1);            /* never drawn into by the GPU */
+    auto a=std::make_unique<Process>(TaskA,0);
+    const uint64_t bo=a->surface(73);
+    const auto before=stats();
+    const uint32_t f1=a->submit({{bo,true}});
+    EXPECT(!surface->signalEvent(&event,2));
+    const uint32_t f2=a->submit({{bo,true}});
+    EXPECT(!surface->signalEvent(&event,3) && surface->current);
+    settle();
+    EXPECT(event.value==1 && event.references==3);
+    {
+        Locker reader(surface);                       /* a lock still finds the current cache */
+        EXPECT(reader.waits());
+        gpu->complete(f1);
+        EXPECT(eventually([&] {return event.value==2;}) && reader.waits() && event.value==2);
+        gpu->complete(f2);
+        EXPECT(eventually([&] {return event.value==3;}) && reader.returns() && balanced());
+    }
+    a->reap(f1);a->reap(f2);
+    const uint32_t f3=a->submit({{bo,true}});
+    gpu->complete(f3);
+    EXPECT(!surface->signalEvent(&event,4) && event.value==4 && balanced());   /* over already: signalled before the call returns */
+    a->reap(f3);
+    EXPECT(stats().events==before.events+3 && stats().events_waited==before.events_waited+2);
+    /* A job that only reads the frame does not hold it back. */
+    const uint32_t drawn=a->submit({{bo,true}}),read=a->submit({{bo,false}});
+    EXPECT(!surface->signalEvent(&event,5));
+    settle();
+    EXPECT(event.value==4);
+    gpu->complete(drawn);
+    EXPECT(eventually([&] {return event.value==5;}) && balanced());
+    gpu->complete(read);
+    a->reap(drawn);a->reap(read);
+    /* Refused calls signal nothing: the caller presents at once. */
+    const uint32_t f4=a->submit({{bo,true}});
+    EXPECT(surface->signalEvent(&event,6,1)==kIOReturnUnsupported);
+    fixture.metadata_fail=true;
+    EXPECT(surface->signalEvent(&event,6)==kIOReturnNoMemory);
+    fixture.metadata_fail=false;
+    /* A reset: not before the job is done again. */
+    EXPECT(!surface->signalEvent(&event,7));
+    const uint32_t restart=gpu->completed();
+    gpu->recovering=true;gpu->epoch.beginReset();gpu->fence.wakeAll();
+    gpu->fence.forceComplete(f4);
+    settle();
+    EXPECT(event.value==5);
+    gpu->fence.forceComplete(restart);
+    gpu->epoch.endReset(f4);gpu->recovering=false;gpu->fence.wakeAll();
+    settle();
+    EXPECT(event.value==5);
+    gpu->complete(f4);
+    EXPECT(eventually([&] {return event.value==7;}) && balanced());
+    a->reap(f4);
+    /* A loss and a stall let the frame go. */
+    const uint32_t f5=a->submit({{bo,true}});
+    EXPECT(!surface->signalEvent(&event,8));
+    settle();
+    EXPECT(event.value==7);
+    gpu->lost=true;gpu->fence.wakeAll();
+    EXPECT(eventually([&] {return event.value==8;}) && balanced() && !stallLines && !stallReleases);
+    gpu->lost=false;
+    EXPECT(!surface->signalEvent(&event,9));
+    settle();
+    pass(6);EXPECT(event.value==8 && stallLines==1 && lastStall.surface_id==73 && lastStall.fence==f5);
+    pass(5);EXPECT(eventually([&] {return event.value==9;}) && balanced() && stallReleases==1);
+    EXPECT(eventually([&] {return stats().stalls==before.stalls+1;}) && stats().released==before.released+1);
+    stallLines=stallReleases=0;
+    /* The process and its surface are gone before the event's turn comes. */
+    EXPECT(!surface->signalEvent(&event,10));
+    surface->asSurface()->release();
+    gpu->recovering=true;
+    gpu->complete(f5);
+    a->reap(f5);a->exit();
+    EXPECT(!hostSurfaces.live_surfaces && !hostSurfaces.live_caches && event.value==9);
+    gpu->recovering=false;
+    EXPECT(eventually([&] {return event.value==10;}) && balanced());
+}
+
+/* The whole promise under load: whoever locks after a Submit returned, or sees the frame's event, sees that job's pixels, all of them.
+ * Two processes draw into three surfaces, a GPU thread retires in order, readers in other threads lock and look; a reset now and
+ * then. */
 void load()
 {
     enum : unsigned {Surfaces=3,Lines=16,Frames=1500};
-    struct Target {HostSurface *surface;uint64_t bo[2];std::atomic<uint32_t> submitted{0};uint32_t pixels[Lines]{};} target[Surfaces];
+    struct Target {HostSurface *surface;uint64_t bo[2];std::atomic<uint32_t> submitted{0};uint32_t pixels[Lines]{};HostEvent presented;} target[Surfaces];
     Process a(TaskA,0),b(TaskB,1);
     Process *who[2]={&a,&b};
     for(unsigned i=0;i<Surfaces;++i) {
@@ -614,8 +699,12 @@ void load()
         std::mt19937 random(10+r);
         while(!stop) {
             auto &t=target[random()%Surfaces];
-            const uint32_t promised=t.submitted.load(std::memory_order_acquire);
-            t.surface->cpuLock(random()%4!=0);
+            uint32_t promised;
+            if(random()%4==0)promised=uint32_t(t.presented.value);        /* no lock: the frame is on the screen */
+            else {
+                promised=t.submitted.load(std::memory_order_acquire);
+                t.surface->cpuLock(random()%4!=0);
+            }
             for(const uint32_t &line:t.pixels) {
                 const uint32_t pixel=__atomic_load_n(&line,__ATOMIC_RELAXED);
                 if(int32_t(pixel-promised)<0) {
@@ -647,19 +736,23 @@ void load()
         } while(status==NativeAdrenoSubmitRetry || status==kIOReturnBusy);
         EXPECT(!status && fence);
         last[p]=fence;
+        {
+            std::lock_guard<std::mutex> g(queued);
+            queue.push_back({fence,mask});                                /* it runs whatever the process does next */
+        }
         for(unsigned i=0;i<Surfaces;++i) {
             if(!(mask&(1u<<i)))continue;
             target[i].submitted.store(fence,std::memory_order_release);   /* "scheduled" */
+            EXPECT(!target[i].surface->signalEvent(&target[i].presented,fence));
             EXPECT(target[i].surface->volatileKeepsPixels());
         }
-        std::lock_guard<std::mutex> g(queued);
-        queue.push_back({fence,mask});
     }
     EXPECT(eventually([&] {return gpu->completed()==gpu->ring.lastSubmitted() && !gpu->recovering;}));
     stop=true;
     gpuThread.join();
     for(auto &reader:readers)reader.join();
-    EXPECT(locks>100);
+    EXPECT(locks>100 && !stallLines && !stallReleases);
+    for(auto &t:target)EXPECT(eventually([&] {return t.presented.value==t.submitted && t.presented.references==1;}));
     a.exit();b.exit();
     for(auto &t:target) {
         EXPECT(t.surface->references==1 && t.surface->caches.empty());
@@ -681,6 +774,7 @@ int main()
     imports();
     stall();
     slowProgress();
+    events();
     load();
     EXPECT(!hostSurfaces.live_surfaces && !hostSurfaces.live_caches);
     const auto s=stats();
@@ -689,5 +783,5 @@ int main()
     a830HostShutdown();
     std::printf("PASS: CPU locks of imported IOSurfaces: %u checks: held until the last writer retired, by signal neither, several "
         "surfaces per job, undeclared jobs, consecutive writers of two processes, replay, discard and loss, a dead writer, refused "
-        "imports, a stall reported and released, slow work never, reference balance, and %u jobs against three readers with resets\n",checks>4000?4000:checks,1500u);
+        "imports, a stall reported and released, slow work never, events signalled on finish, reference balance, and %u jobs against three readers with resets\n",checks>4000?4000:checks,1500u);
 }

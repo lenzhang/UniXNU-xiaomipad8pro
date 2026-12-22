@@ -2,14 +2,21 @@
 /* The IOSurface side of NativeAdrenoSurfaceSync.h: one device cache per surface, as the system's own GPU family driver attaches it.
  *
  * Lock order: connection lock, gLock, the surface's lock (inside IOSurface). The control function never takes gLock: its last call
- * (DeviceCacheFree) arrives with the surface's lock held. */
+ * (DeviceCacheFree) arrives with the surface's lock held. gEventLock is taken alone, and no event is signalled under it. */
 #include "NativeAdrenoSurfaceSync.h"
+#include "A830Sched.h"
 #include <IOKit/IOLib.h>
 
 /* The calls into com.apple.iokit.IOSurface, non-virtual; tooling/k27/build-native-piano-a830.sh checks that they resolve. */
 struct task;
 extern "C" int proc_selfpid(void);
 class IOSurface;
+class IOSurfaceSharedEvent {
+public:
+    void signalCompleted(unsigned long long value);
+    void retain() const;
+    void release() const;
+};
 class IOSurfaceDeviceCache {
 public:
     typedef void (*Control)(void *accelerator,IOSurfaceDeviceCache *,unsigned int operation,unsigned long long,unsigned long long);
@@ -35,7 +42,7 @@ namespace {
 #if __has_feature(ptrauth_calls)
 static_assert(__builtin_ptrauth_type_discriminator(IOSurfaceDeviceCache::Control)==0xf8d7,"IOSurfaceDeviceCache control function type");
 #endif
-enum : unsigned int {DeviceCacheWait=2,DeviceCacheAccelRelease=3,DeviceCacheFree=4};
+enum : unsigned int {DeviceCacheWait=2,DeviceCacheAccelRelease=3,DeviceCacheFree=4,DeviceCacheSignalEvent=9};
 enum : size_t {ControlObjectOffset=0x20};   /* where setControlFunc keeps the object; its caller reads it back there */
 
 struct Record {
@@ -45,6 +52,23 @@ struct Record {
     int writer;             /* proc_selfpid() of the last Submit that writes it */
 };
 
+/* DeviceCacheSignalEvent's argument. IOSurface returns `status` to the caller and sets an error there first. */
+struct EventRequest {
+    uint64_t operation,value;
+    IOSurfaceSharedEvent *event;
+    IOReturn status;
+};
+static_assert(offsetof(EventRequest,event)==0x10 && offsetof(EventRequest,status)==0x18);
+
+/* An event that waits for a job. It outlives the surface. */
+struct PendingEvent {
+    PendingEvent *next;
+    IOSurfaceSharedEvent *event;   /* retained */
+    uint64_t value;
+    uint32_t fence,surface_id;
+    int writer;
+};
+
 IOLock *gLock;              /* attach(): gRoot, gAcceleratorId, the control object of a new cache */
 void *gAccelerator;
 IOSurfaceRoot *gRoot;
@@ -52,6 +76,9 @@ IOSurfaceRoot *(*gFindRoot)(void);
 unsigned int gAcceleratorId;
 const NativeAdrenoSurfaceWaiter *gWaiter;
 NativeAdrenoSurfaceSyncStats gStats;
+IOLock *gEventLock;         /* gEvents */
+PendingEvent *gEvents;
+A830Call *gEventCall;       /* signalEvents() */
 
 void count(uint64_t &counter,uint64_t by=1) {__atomic_add_fetch(&counter,by,__ATOMIC_RELAXED);}
 
@@ -62,14 +89,81 @@ Record *recordOf(const IOSurfaceDeviceCache *cache)
     return static_cast<Record *>(object);
 }
 
-/* A CPU lock of the surface (any process, any thread), without the surface's lock but for DeviceCacheFree. The other operations
- * concern a copy of the pixels in device memory; there is none here, the GPU works on the surface's own pages. */
-void control(void *,IOSurfaceDeviceCache *cache,unsigned int operation,unsigned long long reader,unsigned long long)
+bool over(uint32_t fence)
+{
+    if(!fence)return true;
+    const auto job=gWaiter->look(fence);
+    return job==NativeAdrenoSurfaceJob::done || job==NativeAdrenoSurfaceJob::lost;
+}
+
+/* Signals the events whose jobs are over, or all of them. Returns a copy of the one with the oldest job left; fence 0: none. */
+PendingEvent settleEvents(bool all)
+{
+    PendingEvent *ready=nullptr,oldest{};
+    IOLockLock(gEventLock);
+    for(PendingEvent **at=&gEvents;*at;) {
+        PendingEvent *one=*at;
+        if(all || over(one->fence)) {*at=one->next;one->next=ready;ready=one;continue;}
+        if(!oldest.fence || int32_t(one->fence-oldest.fence)<0)oldest=*one;
+        at=&one->next;
+    }
+    IOLockUnlock(gEventLock);
+    while(ready) {
+        PendingEvent *one=ready;
+        ready=one->next;
+        one->event->signalCompleted(one->value);
+        one->event->release();
+        IODelete(one,PendingEvent,1);
+    }
+    return oldest;
+}
+
+/* The thread call: runs while an event waits. A request made meanwhile runs it again. */
+void signalEvents(void *,void *)
+{
+    NativeAdrenoSurfacePatience patience(*gWaiter);
+    bool release=false;
+    for(;;) {
+        const PendingEvent oldest=settleEvents(release);
+        if(!oldest.fence)break;
+        release=patience.over(oldest.surface_id,oldest.fence,oldest.writer);
+        if(release)count(gStats.released);
+        else gWaiter->sleep(oldest.fence,gWaiter->look(oldest.fence));
+    }
+    if(patience.reported())count(gStats.stalls);
+}
+
+/* Signals the event when the writes submitted so far are over; does not wait. After an error the caller presents without waiting. */
+IOReturn signalAfterWrites(const Record *record,const EventRequest &request)
+{
+    if(request.operation)return kIOReturnUnsupported;
+    count(gStats.events);
+    const uint32_t fence=record->fences.pending(true);
+    if(over(fence)) {
+        request.event->signalCompleted(request.value);
+        return kIOReturnSuccess;
+    }
+    PendingEvent *one=IONew(PendingEvent,1);
+    if(!one)return kIOReturnNoMemory;
+    request.event->retain();
+    *one={nullptr,request.event,request.value,fence,record->surface_id,__atomic_load_n(&record->writer,__ATOMIC_RELAXED)};
+    count(gStats.events_waited);
+    IOLockLock(gEventLock);
+    one->next=gEvents;gEvents=one;
+    IOLockUnlock(gEventLock);
+    a830CallEnter(gEventCall);
+    return kIOReturnSuccess;
+}
+
+/* A CPU lock of the surface or an event to signal after its writes (any process, any thread), without the surface's lock but for
+ * DeviceCacheFree. The other operations concern a copy of the pixels in device memory; there is none here, the GPU works on the
+ * surface's own pages. */
+void control(void *,IOSurfaceDeviceCache *cache,unsigned int operation,unsigned long long argument,unsigned long long)
 {
     Record *record=recordOf(cache);
     switch(operation) {
     case DeviceCacheWait: {
-        const uint32_t fence=record->fences.pending(reader!=0);
+        const uint32_t fence=record->fences.pending(argument!=0);   /* 1: a read lock */
         const bool running=fence && gWaiter->look(fence)!=NativeAdrenoSurfaceJob::done;
         count(gStats.locks);
         if(!running)return;
@@ -82,7 +176,12 @@ void control(void *,IOSurfaceDeviceCache *cache,unsigned int operation,unsigned 
         if(waited.released)count(gStats.released);
         return;
     }
-    case DeviceCacheAccelRelease:   /* the reference IOSurface took for this lock */
+    case DeviceCacheSignalEvent: {
+        auto *request=reinterpret_cast<EventRequest *>(argument);
+        request->status=signalAfterWrites(record,*request);
+        return;
+    }
+    case DeviceCacheAccelRelease:   /* the reference IOSurface took for this call */
         cache->release();
         return;
     case DeviceCacheFree:
@@ -152,7 +251,9 @@ IOReturn NativeAdrenoSurfaceSyncStart(void *accelerator,IOSurfaceRoot *(*root)(v
 {
     if(!accelerator || !root || !waiter)return kIOReturnBadArgument;
     if(gLock)return kIOReturnBusy;
-    IOLock *lock=IOLockAlloc();
+    if(!gEventLock)gEventLock=IOLockAlloc();
+    if(!gEventCall)gEventCall=a830CallAllocate(signalEvents,nullptr);
+    IOLock *lock=gEventLock && gEventCall?IOLockAlloc():nullptr;
     if(!lock)return kIOReturnNoMemory;
     gAccelerator=accelerator;gFindRoot=root;gWaiter=waiter;
     __atomic_store_n(&gLock,lock,__ATOMIC_RELEASE);

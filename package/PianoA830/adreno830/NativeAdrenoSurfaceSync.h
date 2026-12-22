@@ -10,6 +10,10 @@
  * current, and the control function waits for the fence it finds. Because of this, user space may report a command buffer as
  * scheduled as soon as its last Submit returned.
  *
+ * The same control function signals a shared event once the writes so far are over (IOSurfaceSignalEvent). Core Animation presents by
+ * it: on a display that presents on finish every CAMetalDrawable has such an event, and present waits for its listener. An event that
+ * is accepted and never signalled is a frame that never appears.
+ *
  * Why no write is missed: Submit stores the fence, then looks at the surface's current cache; the locker clears the current cache,
  * then loads the fence (a full barrier between the two steps on both sides). Either the locker sees the new fence, or Submit sees
  * the cleared cache and makes it current again for the next locker. A lock that began before Submit returned has no order with it.
@@ -168,6 +172,7 @@ struct NativeAdrenoSurfaceSyncStats {
     uint64_t attached,refused,detached;   /* imports that named a surface, those refused, those freed */
     uint64_t made_current;                /* Submits that made a cache current */
     uint64_t locks,waits,waited_us,longest_us,stalls,released;
+    uint64_t events,events_waited;        /* shared events to signal, those whose job was still running */
 };
 
 /* NativeAdrenoSurfaceSync.cpp. Once. root: IOSurfaceRoot, looked up at the first import. accelerator: the IORegistryEntry that names

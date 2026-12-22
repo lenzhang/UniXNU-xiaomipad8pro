@@ -17,6 +17,13 @@
 /* A device cache's key is an IORegistryEntry; its entry ID is what surfaces report as their device. */
 struct HostRegistryEntry {uint64_t id;};
 
+/* IOSurfaceSharedEvent: its value only grows. */
+struct HostEvent {
+    std::atomic<uint64_t> value{0};
+    std::atomic<int> references{1};
+    IOSurfaceSharedEvent *asEvent() {return reinterpret_cast<IOSurfaceSharedEvent *>(this);}
+};
+
 struct HostSurface;
 struct HostCache {
     void *vtable=nullptr;
@@ -60,6 +67,22 @@ struct HostSurface {
         --syncing;
         wake.notify_all();
     }
+    /* IOSurface::signalSharedEventOperation, IOSurfaceSignalEvent of any process: 0 or the error the caller gets. The current cache
+     * stays; without one there is nothing to wait for. */
+    int signalEvent(HostEvent *event,uint64_t value,uint64_t operation=0)
+    {
+        std::unique_lock<std::mutex> held(lock);
+        while(syncing)wake.wait(held);
+        HostCache *cache=current;
+        if(cache)++cache->references;
+        held.unlock();
+        if(!cache) {event->asEvent()->signalCompleted(value);return 0;}
+        struct {uint64_t operation,value;HostEvent *event;int status;} request{operation,value,event,Unsupported};
+        cache->call(9,reinterpret_cast<unsigned long long>(&request));
+        cache->call(3);
+        return request.status;
+    }
+    enum : int {Unsupported=int(0xe00002c7)};
     /* IOSurface::setPurgeable(Volatile): whether the pixels survive. */
     bool volatileKeepsPixels()
     {
@@ -132,6 +155,22 @@ void IOSurface::release() const
         hostSurfaces.surfaces.erase(s->id);--hostSurfaces.live_surfaces;
     }
     delete s;
+}
+
+void IOSurfaceSharedEvent::signalCompleted(unsigned long long value)
+{
+    auto &event=*reinterpret_cast<HostEvent *>(this);
+    if(event.references<1)std::abort();
+    uint64_t old=event.value;
+    while(old<value && !event.value.compare_exchange_weak(old,value)) {}
+}
+void IOSurfaceSharedEvent::retain() const
+{
+    if(const_cast<HostEvent *>(reinterpret_cast<const HostEvent *>(this))->references++<1)std::abort();
+}
+void IOSurfaceSharedEvent::release() const
+{
+    if(const_cast<HostEvent *>(reinterpret_cast<const HostEvent *>(this))->references--<1)std::abort();
 }
 
 void IOSurfaceDeviceCache::setControlFunc(void *object,Control function)

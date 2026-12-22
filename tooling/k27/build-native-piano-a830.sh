@@ -72,6 +72,8 @@ python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" \
   --library-prefix __ZN9IOSurface25deviceCacheForAcceleratorEPvjj --library-prefix __ZNK9IOSurface21getCurrentDeviceCacheEv \
   --library-prefix __ZNK9IOSurface7releaseEv --library-prefix __ZNK20IOSurfaceDeviceCache7releaseEv \
   --library-prefix __ZN20IOSurfaceDeviceCache14setControlFuncEPvPFvS0_PS_jyyE \
+  --library-prefix __ZN20IOSurfaceSharedEvent15signalCompletedEy --library-prefix __ZNK20IOSurfaceSharedEvent6retainEv \
+  --library-prefix __ZNK20IOSurfaceSharedEvent7releaseEv \
   --library-prefix __ZN20IOSurfaceDeviceCache10setCurrentEv --library-prefix __ZN20IOSurfaceDeviceCache20processorDataUpdatedEb
 sed "s#@OUT@#$D/out#" "$D/tooling/k27/kext/PianoA830.json" > "$D/out/k27/kext/PianoA830.json"
 echo "$D/out/k27/kext/PianoA830.json"

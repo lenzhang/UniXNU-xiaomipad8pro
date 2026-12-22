@@ -112,8 +112,8 @@ def main():
         (temp / 'IOKit/IOTypes.h').write_text(IOTYPES)
         (temp / 'identity.cpp').write_text(fixture)
         subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-g', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
-                        '-fno-sanitize-recover=all', '-I', temp, '-I', CORE, '-I', CORE / 'tests', temp / 'identity.cpp',
-                        '-o', temp / 'identity'], check=True)
+                        '-fno-sanitize-recover=all', '-DADRENO830_HOST_TEST', '-I', temp, '-I', CORE, '-I', CORE / 'tests',
+                        temp / 'identity.cpp', CORE / 'tests/A830HostSched.cpp', '-o', temp / 'identity'], check=True)
         return subprocess.run([temp / 'identity']).returncode
 
 

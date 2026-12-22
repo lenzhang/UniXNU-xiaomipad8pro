@@ -314,6 +314,14 @@ scheduled at its last Submit, also when it renders into an IOSurface. A staged o
 CPU still has to finish its pixels. `sysctl machdep.piano_surface_sync` shows the imports, locks and waits since boot. Host test:
 `test_surfacesync`. Tablet probe: `tooling/metal/probes/iosurface-sched-lock`. Not yet proved on the tablet.
 
+**Presenting on finish (2026-12-22).** Core Animation presents a `CAMetalDrawable` by a shared event of the same mechanism. Where the
+display presents on finish (WindowServer's `IOMFBDisplay::presents_metal_layer_on_finish`, handed to the process in its image queue),
+every new drawable carries an `IOSurfaceSharedEvent`; `present` calls `IOSurfaceSignalEvent` for it and presents from its listener. The
+control function accepts the event, returns at once and signals it when the last write so far is over (also after a loss or a stall): an
+event that is never signalled is a frame that never appears. After an error `present` goes on at once, before the GPU finished, and logs
+`IOSurfaceSignalEvent err=`. The device caches are keyed to the `AGXAccelerator`, so `IOSurfaceGetRegistryID` of a written surface equals
+`MTLDevice.registryID`. Counters `events` and `events_waited` of the same sysctl.
+
 **The session's GPU events (2026-11-11).** Besides the status rows (since then at most every 10 s once the GPU runs, at once when row
 0's state, fault or hang count changes) and the minute's meter line, the publish shell prints `PianoA830: gpu ...` lines whatever
 `piano-gpu-trace` says, the first time and then every 10th, 100th, ...: `call failed: <proc>[pid] slot N <ABI method> -> 0x...`, `open
