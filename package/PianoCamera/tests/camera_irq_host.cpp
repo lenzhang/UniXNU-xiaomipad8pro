@@ -138,21 +138,22 @@ static void testTeardownRace()
   });
   uint64_t events = 0;
   unsigned cycles = 0;
-  for (; cycles < 20000 || !events; ++cycles) {
+  for (; cycles < 20000; ++cycles) {
     clocked = true;
     irq.arm(q);
     CsidEvent e;
-    for (unsigned i = 0; i < cycles % 50; ++i)
-      if (irq.next(e)) {
-        CHECK(e.buf == 1u << 3);
-        ++events;
-      }
+    const bool wait = cycles % 50 == 49;   // most teardowns come at once, some after an event
+    while (wait && !irq.next(e)) std::this_thread::yield();
+    if (wait) {
+      CHECK(e.buf == 1u << 3);
+      ++events;
+    }
     irq.disarm([] { std::this_thread::yield(); });
     clocked = false;
   }
   stop = true;
   cpu.join();
-  CHECK(offClock == 0 && events && handled >= events);
+  CHECK(offClock == 0 && events == 400 && handled >= events);
   std::printf("camera_irq_host: %u teardowns against a running handler: %u interrupts handled, %llu events taken, %u accesses off clock\n",
               cycles, handled.load(), (unsigned long long)events, offClock.load());
 }
