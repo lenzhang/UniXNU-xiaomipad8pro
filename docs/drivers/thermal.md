@@ -943,11 +943,10 @@ polled path. The Android comparison mode retains its own governor.
 The owner's priority of 2026-11-21 (performance first: CPU clocks and DVFS behaviour at the stock Android levels, under the same
 thermal limits) and of 2026-11-22 (macOS Low Power Mode is the one performance switch). `Perf.h` (portable, host-tested in
 `thermal_host` testPerf), selected at run time by the root sysctl `machdep.piano_cpufreq_perf` (boot default `piano-cpufreq-perf`,
-0), only with `piano-cpufreq=3`:
+1), only with `piano-cpufreq=3`:
 
 | policy | power caps | hard cap | skin step table | burst | load decisions |
 |---|---|---|---|---|---|
-| 0 (before) | by the measured power source | `piano-cpufreq-legacy-cap0/1` (2400 / 2438: the v13.1x line's cap0/1) | none | none | 100 ms, 3 ticks down |
 | 1 (stock-level) | by PianoPolicy's profile whatever the source (Balanced / Power Saver) | `piano-cpufreq-cap0/1` when given | on (`piano-cpufreq-skin`) | to 2745 / 4089 MHz (`-burst0/1`) | `machdep.piano_cpufreq_perf_tick_ms` (20), downs held `piano-cpufreq-perf-down-ms` (100) |
 | 2 (beyond stock) | as 1 | as 1 | off (the sustained 3532.8 / 4089.6 ceilings) | to 3532 / 4320 MHz (`-burst-max0/1`), over sustained only while open | as 1 |
 

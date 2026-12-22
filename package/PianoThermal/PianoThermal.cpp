@@ -143,7 +143,7 @@ struct Args {
   bool capGiven[2], hispeed0Given;
   bool android, androidArmed, scmiSleep, adaptive, sensorIrqIdle, cpuIcc;
   // the stock-level policy (Perf.h)
-  uint32_t perf, perfDownMs, legacyCap[2], burst[2], burstMax[2], burstMs, burstGapMs, skin, skinLimitC, hpmTop[2];
+  uint32_t perf, perfDownMs, burst[2], burstMax[2], burstMs, burstGapMs, skin, skinLimitC, hpmTop[2];
   // the launch and input boosts (Perf.h; 2026-11-22 01:02) and the silicon gate of bursts and boosts
   uint32_t boosts, launchAppex, launchMhz[2], launchMs, inputMhz[2], inputMs, gpuLaunchMhz, gpuLaunchCapMhz, gpuInputMhz, launchWatch, gateOpenC, gateEndC, gateQuietMs;
   // Full-table release point and rate, temperature gate, WALT demand and the test-only sweep.
@@ -280,10 +280,8 @@ void readArgs()
   // Governor::ceiling still applies the power, profile and junction-temperature limits.
   gArgs.hispeed[1] = bootArg("piano-cpufreq-hispeed1", 4320);
   gArgs.tickMs = clampU(bootArg("piano-cpufreq-tick-ms", 100), 20, 1000);
-  gArgs.perf = clampU(bootArg("piano-cpufreq-perf", 1), 0, 2);   // c17.2 governance: absent = profile-based caps; =0 keeps the legacy source-based policy
+  gArgs.perf = clampU(bootArg("piano-cpufreq-perf", 1), 1, 2);
   gArgs.perfDownMs = clampU(bootArg("piano-cpufreq-perf-down-ms", 100), 0, 5000);
-  gArgs.legacyCap[0] = clampU(bootArg("piano-cpufreq-legacy-cap0", 2400), 300, 5000);
-  gArgs.legacyCap[1] = clampU(bootArg("piano-cpufreq-legacy-cap1", 2438), 300, 5000);
   gArgs.burst[0] = clampU(bootArg("piano-cpufreq-burst0", 2745), 0, 5000);
   gArgs.burst[1] = clampU(bootArg("piano-cpufreq-burst1", 4089), 0, 5000);
   gArgs.burstMax[0] = clampU(bootArg("piano-cpufreq-burst-max0", 3532), 0, 5000);
@@ -1117,7 +1115,8 @@ int sysctlPerfInt(struct sysctl_oid *oid, void *, int which, struct sysctl_req *
     if (gKick) gKick();
     return 0;
   }
-  __atomic_store_n(slot, uint32_t(value), __ATOMIC_RELEASE);
+  const uint32_t setting = slot == &gPerf && value == 0 ? 1u : uint32_t(value);
+  __atomic_store_n(slot, setting, __ATOMIC_RELEASE);
   if (which == 13 && gKick) gKick();
   return 0;
 }
@@ -1312,7 +1311,7 @@ void registerPerf()
     fill(gHispeedOid[d], d ? "piano_cpufreq_hispeed1" : "piano_cpufreq_hispeed0", rw, sysctlHispeed, int(d), "I",
          "CPU hispeed threshold in MHz; 0 restores boot/profile default; reads effective MHz; root writes");
   fill(gPerfOid, "piano_cpufreq_perf", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2, sysctlPerfInt, 0, "I",
-       "CPU policy: 0 before 2026-11-22 (v13.1x caps), 1 stock-level (profile caps, skin steps, burst, fast tick), 2 beyond stock "
+       "CPU policy: 1 stock-level (profile caps, skin steps, burst, fast tick), 2 beyond stock "
        "(no skin table, burst to 4320); root writes");
   fill(gPerfTickOid, "piano_cpufreq_perf_tick_ms", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2, sysctlCpuKnob, knobs::perfTickMs, "I",
        "load decision period of piano_cpufreq_perf=1 (4..1000 ms); root writes");
@@ -1957,8 +1956,6 @@ IOReturn PianoThermal::callPlatformFunction(const OSSymbol *functionName, bool w
       setProperty("piano-thermal-profile", uint64_t(mode), 32);
       note("[%us] cpufreq: profile %s (PianoPolicy)%s", upS(), profileName(Profile(mode)),
            gArgs.cpufreq == 2 ? ": the fixed level (piano-cpufreq=2) has no power caps, ignored"
-           : Profile(mode) == Profile::performance && !__atomic_load_n(&gPerf, __ATOMIC_ACQUIRE)
-               ? ": High Power's top levels need machdep.piano_cpufreq_perf >= 1 (policy 0 keeps the measured source's caps)"
            : Profile(mode) == Profile::performance
                ? ": the top levels as the cap, no skin table, the thermal limit on top" : "");
     }
@@ -2641,11 +2638,10 @@ void PianoThermal::cpuStart()
          gArgs.gpuLaunchMhz, gArgs.gpuLaunchCapMhz, gArgs.gpuInputMhz ? " and on input" : "", gArgs.skinLimitC, gArgs.gateOpenC, gArgs.gateQuietMs, gArgs.gateEndC);
     note("cpufreq: perf policy (machdep.piano_cpufreq_perf, now %u): 1 = caps by PianoPolicy's profile whatever the source, skin steps "
          "%s (virtual skin of the board thermistors, %s), burst %u / %u MHz for <= %u ms at a load onset (gap %u ms, none from %u C "
-         "skin), tick %u ms (machdep.piano_cpufreq_perf_tick_ms), downs held %u ms; 0 = caps by the measured source, hard caps %u / "
-         "%u MHz, tick %u ms, 3 ticks down; thermal limit on top in both: %s",
+         "skin), tick %u ms (machdep.piano_cpufreq_perf_tick_ms), downs held %u ms; thermal limit on top: %s",
          gArgs.perf, gArgs.skin ? "on" : "off", adc::hookLevel() ? "piano-thermal-adc on" : "piano-thermal-adc OFF: no skin reading, "
          "the lowest step's cap", gArgs.burst[0], gArgs.burst[1], gArgs.burstMs, gArgs.burstGapMs, gArgs.skinLimitC, __atomic_load_n(&gPerfTickMs, __ATOMIC_ACQUIRE),
-         gArgs.perfDownMs, gArgs.legacyCap[0], gArgs.legacyCap[1], gArgs.tickMs, tripsText());
+         gArgs.perfDownMs, tripsText());
     note("cpufreq: perf policy 2 = beyond stock: as 1 without the skin table (sustained ceilings), the onset burst up to %u / %u MHz "
          "(over sustained only while open)", gArgs.burstMax[0], gArgs.burstMax[1]);
     __atomic_store_n(&gWalt, gArgs.walt, __ATOMIC_RELEASE);
@@ -3607,7 +3603,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
 [[clang::noinline]] void PianoThermal::cpuConfigureDomain(unsigned d, const CpuDomainPolicy &config)
 {
   const auto &[now, launchNs, power, profile, pstate, scene, bk, battHeat, hotC, tickMs, acFloorMhz, lpmCapMhz, boostLimitMilli,
-               perfMode, beyond, fullNow, highNow, envOn, clampNow, latchHolds, perfMax, loadTick, junctionTightened, schedutilOn, busy, thermal,
+               unusedPerfMode, beyond, fullNow, highNow, envOn, clampNow, latchHolds, perfMax, loadTick, junctionTightened, schedutilOn, busy, thermal,
                limitBefore, bootStep] = config;
   const uint64_t nowMs = now / 1000000ull;
   const uint32_t policyTick = pianodark::cpuTickMs(tickMs, cpuDark(), !responsiveCpuLoad(profile, perfMax));
@@ -3656,7 +3652,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     const perf::RuntimeCap rc = perf::sweepCap(pin, g.khz(g.sustained()), gAboveRefused[d]);
     g.setRuntimeCaps(false, 0, rc.khz, rc.above);
     gPd[d].sweepKhz = pin;
-  } else if (perfMode && fullNow) {
+  } else if (fullNow) {
     // the full table (Perf.h fullopp): the scene's step cap (normal / nolimits by Energy Mode; none below its first trigger =
     // the table's top), the battery limit on top, the onset burst and the launch pin as in policy 1, over sustained allowed
     const uint32_t stepKhz = envOn ? envCaps_[d].khz() : skinCaps_[d].khz(scene);   // Envelope.h: the curve instead of the scene
@@ -3689,7 +3685,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     const perf::RuntimeCap rc = perf::fullOppCap(capNow, burst_[d].open(), burstKhz, boostCap,
         capKhz(perf::lowPowerCapMhz(d, lpmCapMhz, gArgs.lpmCap0, pstate, gArgs.bat[1], gArgs.bat[0])), gAboveRefused[d]);
     g.setRuntimeCaps(false, 0, rc.khz, rc.above);
-  } else if (perfMode) {
+  } else {
     const bool high = highNow;
     const uint32_t skinKhz = envOn ? envCaps_[d].khz() : !beyond && !high ? skinCaps_[d].khz(perf::Scene::normal) : 0;
     gPd[d].sceneKhz = skinKhz;
@@ -3720,14 +3716,8 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     const perf::RuntimeCap rc = perf::policyCap(high, beyond, hp, skinKhz, burst_[d].open(), burstKhz, boostCap,
         capKhz(perf::lowPowerCapMhz(d, lpmCapMhz, gArgs.lpmCap0, pstate, gArgs.bat[1], gArgs.bat[0])), gAboveRefused[d]);
     g.setRuntimeCaps(false, 0, rc.khz, rc.above);
-  } else {
-    burst_[d].cancel(nowMs);
-    boostOn_[d] = false;
-    g.setBoostFloor(0);
-    g.setDownTicks(3);
-    g.setRuntimeCaps(true, capKhz(gArgs.legacyCap[d]), 0);
   }
-  if (perfMode && gArgs.skin && !skin_.valid)
+  if (gArgs.skin && !skin_.valid)
     g.setRuntimeCaps(false, 0, perf::fullCapKhz(g.perfKhz(), perf::skinFaultCap(d)));
   // the hardware safety envelope (Envelope.h), last: at the skin ceiling (or a fault) nothing lifts the cluster above the rung;
   // the battery guard's cap from hot up (both are at or under the sustained level)
@@ -3913,7 +3903,7 @@ void PianoThermal::cpuPerfReport()
   const uint32_t perfNow = __atomic_load_n(&gPerf, __ATOMIC_ACQUIRE);
   auto &line = logLine_;
   int at = snprintf(line, sizeof line, "[%us] perf: policy %u (%s), tick %u ms, %u mode changes; skin ", upS(), perfNow,
-                    perfNow == 2 ? "beyond stock" : perfNow ? "stock-level" : "before 2026-11-22", curTickMs(), perfChanges_);
+                    perfNow == 2 ? "beyond stock" : "stock-level", curTickMs(), perfChanges_);
   if (skin_.valid) at = catf(line, sizeof line, at, "%d.%d C", skin_.milliC / 1000, (skin_.milliC % 1000 + 1000) % 1000 / 100);
   else at = catf(line, sizeof line, at, "no reading");
   at = catf(line, sizeof line, at, " (");

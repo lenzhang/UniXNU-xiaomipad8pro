@@ -41,7 +41,7 @@ piano-cpufreq-ac1|A|4320|package/PianoThermal/PianoThermal.cpp|gArgs\.ac\[1\] = 
 piano-cpufreq-hispeed1|E|4320|package/PianoThermal/PianoThermal.cpp|gArgs\.hispeed\[1\] = bootArg\("piano-cpufreq-hispeed1", (4320)\)|Prime ramp at 90 percent busiest-core load, subject to all existing ceilings
 piano-cpufreq-walt|E|0|package/PianoThermal/PianoThermal.cpp|gArgs\.walt = bootArg\("piano-cpufreq-walt", (0)\)
 piano-cpufreq-walt|B|1|-|-|retain the M2 profile's explicit WALT demand selector
-piano-cpufreq-perf|A|1|package/PianoThermal/PianoThermal.cpp|gArgs\.perf = clampU\(bootArg\("piano-cpufreq-perf", (1)\), 0, 2\)
+piano-cpufreq-perf|A|1|package/PianoThermal/PianoThermal.cpp|gArgs\.perf = clampU\(bootArg\("piano-cpufreq-perf", (1)\), 1, 2\)
 piano-cpufreq-burst-ms|A|400|package/PianoThermal/PianoThermal.cpp|gArgs\.burstMs = clampU\(bootArg\("piano-cpufreq-burst-ms", (400)\), 0, 10000\)
 piano-cpufreq-gpu-launch-cap-mhz|A|967|package/PianoThermal/PianoThermal.cpp|gArgs\.gpuLaunchCapMhz = clampU\(bootArg\("piano-cpufreq-gpu-launch-cap-mhz", (967)\), 0, 1100\)
 piano-cpufreq-hot|E|95|package/PianoThermal/CpuKnobs.h|"hot"[^{]*\{\{(95),

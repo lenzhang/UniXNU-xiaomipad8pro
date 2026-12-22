@@ -2287,7 +2287,7 @@ static void printMap()
   CHECK(perfCapKhz(3072000, false, 4089999) == 3072000 && perfCapKhz(3072000, true, 4089999) == 4089999);
   CHECK(perfCapKhz(0, true, 4089999) == 0 && perfCapKhz(1017600, true, 4089999) == 4089999);
   CHECK(downTicksFor(100, 20) == 5 && downTicksFor(300, 100) == 3 && downTicksFor(0, 20) == 1 && downTicksFor(110, 20) == 6);
-  // the Governor's runtime caps on NCC1's table: v13.1x = hard 2438.4 on power; perf = profile caps + the perf cap
+  // The governor applies profile and runtime caps together on NCC1's table.
   const uint32_t ncc1[] = {1017600, 1209600, 1401600, 1689600, 1958400, 2246400, 2438400, 2649600, 2841600, 3072000, 3283200,
                            3513600, 3801600, 4089600, 4204800, 4320000};
   GovernorConfig gc;
@@ -2297,8 +2297,6 @@ static void printMap()
   auto gStorage = std::make_unique<Governor>();
   auto &g = *gStorage;
   g.init(CpuMode::govern, gc, ncc1, 16, 13, 0);
-  g.setRuntimeCaps(true, capKhz(2438), 0);
-  CHECK(g.khz(g.ceiling(PowerSource::external)) == 2438400 && g.khz(g.ceiling(PowerSource::battery)) == 1958400);
   g.setRuntimeCaps(false, 0, perfCapKhz(3072000, false, capKhz(4089)));
   CHECK(g.khz(g.ceiling(PowerSource::external)) == 3072000);
   g.setRuntimeCaps(false, 0, perfCapKhz(3072000, true, capKhz(4089)));
