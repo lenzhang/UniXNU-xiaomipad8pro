@@ -936,7 +936,7 @@ curve's top rung (`saturated_snaps`) and the rungs (`sat_curve`). As root, write
 governor or `1` to resume event-driven requests. Tracking continues while requests are disabled.
 `piano-cpufreq-schedutil=0` starts in polled mode. The separate `piano-cpufreq-inherit=0` boot option leaves
 utility and background thread-group recommendations at XNU defaults. The load intervals below describe the
-polled path. The Android comparison mode retains its own governor.
+polled path.
 
 ### 14. The stock-level CPU policy: `machdep.piano_cpufreq_perf` (2026-11-22)
 
@@ -970,10 +970,10 @@ thermal limits) and of 2026-11-22 (macOS Low Power Mode is the one performance s
 - PianoPolicy `piano-policy-profile=2` (docs/policy.md): Low Power Mode on = Power Saver (profile 1, the GPU ceiling), off =
   Balanced (profile 2) whatever the power source.
 - **High Power** (profile 3, 2026-11-22, macOS Energy Mode's third option, docs/policy.md §12): the external-power caps whatever the
-  source and, with the perf policy >= 1, the clusters' top levels as the perf cap (`piano-cpufreq-hpm0/1`, 3532 / 4320 MHz), over
+  source and the clusters' top levels as the perf cap (`piano-cpufreq-hpm0/1`, 3532 / 4320 MHz), over
   the firmware's sustained level unless a level above it was refused this boot (then sustained, 4089.6 on cpu6-7), no skin table,
   no onset burst; the hard caps (`piano-cpufreq-cap0/1` when given), the boosts and the thermal limit (`piano-cpufreq-hot`) stay on
-  top. With policy 0 High Power changes nothing (the measured source's caps). The service publishes `piano-thermal-profiles` = 3
+  top. The service publishes `piano-thermal-profiles` = 3
   (PianoPolicy sends 3 only then); `machdep.piano_cpufreq_state` begins `perf=N profile=M above_refused=A/B` and ends each cluster
   with `limit_mhz=N hot_dC=N` (the thermal limit's level, the hottest cpu zone). energy-e23 (2026-11-22): the mode plumbing works
   (High Power ran a 1-thread load in 10.9 s vs 14.5 s Automatic, 20.9 s Low Power); cpu6-7 stayed at the 95 C limit's level

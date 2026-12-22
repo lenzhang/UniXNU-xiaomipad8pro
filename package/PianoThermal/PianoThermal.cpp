@@ -32,8 +32,8 @@
 //                    at once (Governor.h BoostBackoff; the ufs5 rerun peaked at 97.3 C against the 92 C line without it).
 // The thermal limit of modes 2 and 3 is a step-wise ladder (Governor.h). It takes at most one step per poll:
 // down on crossing the trip, rising above it, or reaching the +5 C backstop, and up when falling within the tripped band.
-// A falling sample below release clears the limit. The hot row is 105 C on AC and battery High Power, 95 C otherwise, bounded by
-// each zone's stock passive trip. A boot value of 0 uses the stock trips. The critical cut applies immediately.
+// A falling sample below release clears the limit. The hot row defaults to 95 C in each power state, bounded by
+// each zone's passive trip. A boot value of 0 uses the stock trips. The critical cut applies immediately.
 // piano-cpufreq >= 1 implies the level 1 readout (its thermal input). An opt-in CPU bandwidth vote goes through
 // the shared APPS RPMh voter (PianoCpuIcc.cpp).
 // Suspend hooks (piano_thermal_suspend_prepare/finish, below): the threshold interrupt masks across system suspend, the only TSENS
@@ -51,13 +51,12 @@
 // piano-thermal-irq (PianoThermalIrq.cpp, TsensIrq.h; on unless piano-thermal-irq=0, with piano-thermal >= 1): the TSENS upper/lower
 // threshold interrupts; the base poll relaxes at rest, an interrupt raises the tier at once; any failure: today's polling (thermal.md 13).
 // The stock-level policy of piano-cpufreq=3 (2026-11-22, Perf.h; docs/drivers/thermal.md section 14), machdep.piano_cpufreq_perf
-// (root, 0/1; boot default piano-cpufreq-perf, 1 (c17.2)): 1 = the caps by PianoPolicy's profile whatever the power source (Low Power
+// (root, 1/2; piano-cpufreq-perf defaults to 1): 1 = the caps by PianoPolicy's profile whatever the power source (Low Power
 // Mode = Power Saver, else Balanced), no hard cap but piano-cpufreq-cap0/1 when given, the stock skin step table on the virtual skin
 // temperature (piano-cpufreq-skin, 1; the board thermistors of piano-thermal-adc), the onset burst (piano-cpufreq-burst0/1 MHz,
 // 2745 / 4089, -burst-ms 400 (c17.2), -burst-gap-ms 500; none from 48 C skin, -skin-boost-limit), a load decision every
 // machdep.piano_cpufreq_perf_tick_ms (piano-cpufreq-perf-tick-ms, 5) with downs held piano-cpufreq-perf-down-ms (100), the
-// sensors still read every 100 ms (5 ms near a trip). 0 = the policy before it: the caps by the measured power source, the hard
-// caps piano-cpufreq-legacy-cap0/1 (2400 / 2438: the v13.1x daily line's piano-cpufreq-cap0/1), the 100 ms tick, 3 ticks down.
+// sensors still read every 100 ms (5 ms near a trip). A legacy request for policy 0 selects policy 1.
 // 2 = beyond stock: as 1 without the skin table (the sustained levels 3532.8 / 4089.6 as ceilings) and the onset burst up to
 // piano-cpufreq-burst-max0/1 (3532 / 4320 MHz; above the firmware's sustained level only while a burst is open; a refused level
 // above sustained turns that off for the boot without counting toward the 20 refusals).
