@@ -12,6 +12,7 @@ from contextlib import contextmanager
 import fcntl
 import hashlib
 import importlib.util
+import json
 import os
 from pathlib import Path
 import select
@@ -148,8 +149,8 @@ def rows(stage_dir):
 def rig(directory, *, snapshot=None, loose=False):
     directory.mkdir(parents=True, exist_ok=True)
     if snapshot:
-        for name in ('root', 'launchd'):
-            clone(snapshot / name, directory / name)
+        cmd(['/bin/cp', '-cRp', snapshot / 'root', snapshot / 'launchd', directory],
+            stdout=subprocess.DEVNULL)
     else:
         for name in ('root/dev', 'root/private/var/run', 'launchd'):
             (directory / name).mkdir(parents=True)
@@ -435,28 +436,59 @@ def resume_installer(work, env, production, wanted, *, forward):
     assert '--live done: ok' in result.stdout, (work, result.stdout[-5000:], result.stderr[-5000:])
 
 
+def failure_state(directory):
+    root = directory / 'root'
+    state = root / STATE
+    active = root / STAGING
+    paths = {'active': active / 'SHA256SUMS', 'previous': active.with_name('userland.prev') / 'SHA256SUMS',
+             'receipt': state / 'receipt.tsv', 'pending': state / 'pending.tsv',
+             'transition': root / HANDOFF, 'migrated': root / MIGRATED}
+    pins = {}
+    for name, path in paths.items():
+        try:
+            pins[name] = content_digest(path)
+        except OSError as error:
+            pins[name] = error.strerror
+    details = {'pins': pins, 'work_directories': sorted(p.name for p in active.parent.glob('.piano-update.*'))}
+    for name, path in [('live_log', state / 'live.log'), ('loaded', directory / 'launchd/loaded')]:
+        try:
+            details[name] = path.read_text(errors='replace')[-5000:]
+        except OSError as error:
+            details[name] = error.strerror
+    return details
+
+
 def exercise_direction(label, forward, seed, production, wanted, prior, retirements, budget,
-                       completed, completed_kills, kills_only):
+                       completed, completed_kills, kills_only, cuts=None, keep_going=False):
     direction = 'apply' if forward else 'rollback'
     options = dict(forward=forward, retirements=retirements, prior=prior)
     base = SCRATCH / direction
     snapshot = base / 'trace'
     wrapper, sums = traced_wrapper(production, wanted, base / 'bundle', forward=forward)
     kill_events = (f'bootout system/{WIFI if forward else SYSTEM}', 'exchange /' + APP, *PUBLICATION_CUTS)
+    failures = []
 
     def on_cut(index, event):
+        if cuts is not None and index not in cuts:
+            return
         if index in completed:
             assert event == completed.pop(index), (label, direction, index, event)
             print(f'{label} {direction} cut {index}: PASS {event} [verified in prior run]', flush=True)
             return
-        try:
-            with budget.root(base) as work:
+        with budget.root(base) as work:
+            try:
                 replay_cut(work, snapshot, event, production, wanted, options, budget)
-        except Exception as error:
-            print(f'{label} {direction} cut {index}: FAIL {event}', flush=True)
-            if isinstance(error, subprocess.CalledProcessError):
-                print(error.stdout or '', error.stderr or '', flush=True)
-            raise
+            except Exception as error:
+                details = {'error': repr(error), 'cut_state': failure_state(snapshot),
+                           'replay_state': failure_state(work)}
+                if isinstance(error, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+                    details.update(stdout=str(error.stdout)[-5000:], stderr=str(error.stderr)[-5000:])
+                print(f'{label} {direction} cut {index}: FAIL {event}', flush=True)
+                print(f'cut failure state {json.dumps(details, sort_keys=True)}', flush=True)
+                failures.append(index)
+                if not keep_going:
+                    raise
+                return
         print(f'{label} {direction} cut {index}: PASS {event}', flush=True)
 
     for event in kill_events:
@@ -479,12 +511,16 @@ def exercise_direction(label, forward, seed, production, wanted, prior, retireme
     if not kills_only:
         env = rig(snapshot, snapshot=seed)
         events = trace(snapshot, env, wrapper, on_cut)
-        assert not completed, (label, direction, completed)
+        assert not any(cuts is None or index in cuts for index in completed), (label, direction, completed)
+        assert cuts is None or cuts[-1] <= len(events), (label, direction, cuts, len(events))
         assert all(event in events for event in kill_events), (label, direction, kill_events, events)
         verify(snapshot, wanted, sums=sums, **options)
-        print(f'{label} {direction}: {len(events)} cut replays and {len(kill_events)} SIGKILL recoveries',
-              flush=True)
+        count = len(events) if cuts is None else len(cuts)
+        print(f'{label} {direction}: {count - len(failures)}/{count} selected cuts passed, '
+              f'{len(events)} checkpoints traced, {len(kill_events)} SIGKILL recoveries', flush=True)
     shutil.rmtree(base)
+    if failures:
+        raise AssertionError(f'{label} {direction}: failed cuts {failures}')
 
 
 def exercise(args, scratch):
@@ -544,10 +580,12 @@ def exercise(args, scratch):
         completed, completed_kills = read_completed(args)
         if args.direction != 'rollback':
             exercise_direction(args.label, True, old_seed, apply, new, previous, retirements, budget,
-                               completed['apply'], completed_kills['apply'], args.kills_only)
+                               completed['apply'], completed_kills['apply'], args.kills_only,
+                               args.cuts, args.keep_going)
         if args.direction != 'apply':
             exercise_direction(args.label, False, new_seed, rollback, previous, new, retirements, budget,
-                               completed['rollback'], completed_kills['rollback'], args.kills_only)
+                               completed['rollback'], completed_kills['rollback'], args.kills_only,
+                               args.cuts, args.keep_going)
         budget.check(report=True)
     finally:
         startup.StartupJobs.doClassCleanups()
@@ -619,6 +657,17 @@ def stop(signum, _frame):
     raise SystemExit(128 + signum)
 
 
+def cut_range(text):
+    first, dash, last = text.partition('-')
+    try:
+        start, end = int(first), int(last if dash else first)
+        if 1 <= start <= end:
+            return range(start, end + 1)
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError('expected a positive cut index or inclusive FIRST-LAST range')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--scratch', type=Path, required=True, help='directory on a disk capped at 12 GB')
@@ -627,6 +676,10 @@ def main():
     parser.add_argument('--label', required=True)
     parser.add_argument('--direction', choices=('apply', 'rollback'),
                         help='limit the replay matrix to one direction')
+    parser.add_argument('--cuts', type=cut_range, metavar='FIRST[-LAST]',
+                        help='replay selected checkpoints in one direction while tracing the full sequence')
+    parser.add_argument('--keep-going', action='store_true',
+                        help='record cut failures and finish tracing the selected direction')
     parser.add_argument('--resume-log', type=Path,
                         help='reuse verified cuts from an earlier log for these exact kit inputs')
     parser.add_argument('--kills-only', action='store_true',
@@ -635,6 +688,8 @@ def main():
     parser.add_argument('live', type=Path, help='successor live directory')
     parser.add_argument('rollback', type=Path, help='composed rollback-userland/PAD directory')
     args = parser.parse_args()
+    if args.cuts is not None and (args.direction is None or args.kills_only):
+        parser.error('--cuts requires --direction and conflicts with --kills-only')
     for name in ('scratch', 'startup_tests', 'previous', 'live', 'rollback'):
         setattr(args, name, getattr(args, name).resolve(strict=True))
     watch_fd = os.environ.pop('REHEARSAL_WATCH_FD', None)

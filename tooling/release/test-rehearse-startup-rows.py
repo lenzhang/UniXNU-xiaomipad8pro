@@ -87,6 +87,43 @@ printf '%s\\n' '--live done: ok' 'startup handoff complete' > "$LIVE_LOG"
         self.assertEqual(budget.count, 2)
         self.assertTrue(all(not old.exists() for old in seen_roots))
 
+    def test_selected_cut_failure_records_state_and_continues(self):
+        exercise = REHEARSAL['exercise_direction']
+        work = self.scratch / 'rollback'
+        work.mkdir()
+        replayed = []
+        events = ['bootout system/com.unixnu.piano-system-support',
+                  'exchange /Applications/PianoMonitor.app',
+                  'stage save previous', 'stage move active', 'stage publish']
+
+        def trace(_snapshot, _env, _wrapper, on_cut):
+            for index, event in enumerate(events, 1):
+                on_cut(index, event)
+            return events
+
+        def replay(_work, _snapshot, event, *_args):
+            replayed.append(event)
+            if event == 'stage save previous':
+                raise AssertionError('interrupted fixture')
+
+        output = io.StringIO()
+        with patch.dict(exercise.__globals__, {
+            'SCRATCH': self.scratch,
+            'traced_wrapper': lambda *_args, **_kwargs: ('wrapper', None),
+            'rig': lambda *_args, **_kwargs: {},
+            'trace': trace,
+            'verify': lambda *_args, **_kwargs: None,
+            'replay_cut': replay,
+        }), redirect_stdout(output), self.assertRaisesRegex(AssertionError, r'failed cuts \[3\]'):
+            exercise('pad1', False, None, None, None, None, [], ReplayBudget(self.scratch),
+                     {}, set(events), False, REHEARSAL['cut_range']('3-4'), True)
+
+        self.assertEqual(replayed, ['stage save previous', 'stage move active'])
+        self.assertIn('pad1 rollback cut 3: FAIL stage save previous', output.getvalue())
+        self.assertIn('"cut_state"', output.getvalue())
+        self.assertIn('pad1 rollback cut 4: PASS stage move active', output.getvalue())
+        self.assertFalse(work.exists())
+
     def test_resume_requires_the_same_release_inputs(self):
         args = SimpleNamespace(previous=self.scratch / 'previous', live=self.scratch / 'live',
                                rollback=self.scratch / 'rollback', label='pad1', resume_log=None)
