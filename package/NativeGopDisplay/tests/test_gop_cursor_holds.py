@@ -11,8 +11,10 @@ tests = Path(__file__).resolve().parent
 driver = (tests.parent / "NativeGopDisplay.cpp").read_text()
 methods = (
     "bool __attribute__((noinline)) NativeGopDisplay::cursorHoldIndependent(",
+    "bool __attribute__((noinline)) NativeGopDisplay::cursorBatchBaseReady(",
     "gophold::Verdict NativeGopDisplay::holdDefers(",
     "NativeGopDisplay::SwapDrain __attribute__((noinline)) NativeGopDisplay::drainSwaps_gated(",
+    "void __attribute__((noinline)) NativeGopDisplay::runCursorBeforeFence(",
 )
 bodies = []
 for method in methods:
@@ -26,6 +28,8 @@ mode = driver.split("IOReturn NativeGopDisplay::applyDynamicMode(", 1)[1].split(
 assert mode.index("pausePresentation(true)") < mode.index("invalidateCursorHoldImage()") < mode.index("switchMode(")
 power = driver.split("void NativeGopDisplay::publishDisplayPower(", 1)[1].split("\n}", 1)[0]
 assert power.index("invalidateCursorHoldImage()") < power.index("sendCursor(dpu, cursor)")
+worker = driver.split("void NativeGopDisplay::copyLoop()", 1)[1]
+assert worker.index("runCursorBeforeFence(job)") < worker.index("waitGpuFence(job.fence")
 
 with tempfile.TemporaryDirectory(prefix="gop-cursor-holds-") as temp:
     source = Path(temp) / "cursor_holds.cpp"

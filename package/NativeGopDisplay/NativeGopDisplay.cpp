@@ -543,6 +543,7 @@ private:
     static void jobDoneAction(OSObject *, IOInterruptEventSource *, int);
     static void holdKickAction(OSObject *, IOInterruptEventSource *, int);
     bool cursorHoldIndependent(IOMFBSwapIORequest *swap);
+    bool cursorBatchBaseReady(IOMFBSwapIORequest *swap);
     struct SwapDrain {
         uint64_t pacedWake = 0;
         bool waitingForTime = false, waitingForHold = false;
@@ -914,6 +915,7 @@ private:
     bool runDirectJob(const Job &, bool retired, bool covered, bool &flipped, bool *shown);
     bool runVideoJob(const Job &, bool &flipped, bool &settled);   // piano-dpu-yuv: the fullscreen 420v on the base VIG pair
     void runCursorPosition(const Job &);
+    void runCursorBeforeFence(const Job &);
     static void setVideoSurface(const void *surface, bool ready);
     bool readDirectFence(pianodisplay::Fence &);
     bool directProducerReady(const Job &);
@@ -3298,6 +3300,21 @@ bool __attribute__((noinline)) NativeGopDisplay::cursorHoldIndependent(IOMFBSwap
                              uint32_t(fVideo.v_width), uint32_t(fVideo.v_height));
 }
 
+bool __attribute__((noinline)) NativeGopDisplay::cursorBatchBaseReady(IOMFBSwapIORequest *swap)
+{
+    const unsigned slot = fRoles.baseSlot;
+    const uint32_t bit = 1u << slot;
+    if ((at<uint8_t>(swap, kSwapLayers) & ((1u << kSwapLayerCount) - 1)) != bit ||
+        (at<uint32_t>(swap, kSwapDropReasons) & ~8u))
+        return false;
+    const auto *base = at<IOSurface *>(swap, kSwapMainSurface + 8 * slot);
+    if (!base || gopcompose::slotKind(slot, ioSurfacePixelFormat(base), ioSurfaceWidth(base), ioSurfaceHeight(base),
+                                    fVideo.v_width, fVideo.v_height) != gopcompose::SlotKind::base)
+        return false;
+    uint32_t fence = 0;
+    return (at<uint32_t>(swap, kSwapFenceReady) & bit) || (gpuFence(&fence) && gpuRetired(fence));
+}
+
 gophold::Verdict NativeGopDisplay::holdDefers(IOMFBSwapIORequest *swap)
 {
     const uint32_t swapID = at<uint32_t>(swap, kSwapID);
@@ -3403,7 +3420,7 @@ NativeGopDisplay::SwapDrain __attribute__((noinline)) NativeGopDisplay::drainSwa
                 // Let a ready base in this drain merge into the cursor job
                 // before the worker can take it. Release it even if the next
                 // request must wait for its producer or presentation time.
-                if (next && !cursorBatch) {
+                if (next && !cursorBatch && cursorBatchBaseReady(next)) {
                     IOLockLock(fCopyLock);
                     ++fSwapTimeline->cursorBatches;
                     cursorBatch = true;
@@ -5682,6 +5699,27 @@ void __attribute__((noinline)) NativeGopDisplay::runCursorPosition(const Job &jo
     invalidateCursorHoldImage();
 }
 
+// The base can reach the waiting slot before the woken worker takes the
+// cursor. Its selected fence can also advance after the readiness check.
+void __attribute__((noinline)) NativeGopDisplay::runCursorBeforeFence(const Job &job)
+{
+    if (job.kind != Job::kFull || !job.cursorPositionOnly || !job.fenced || gpuRetired(job.fence) ||
+        __atomic_load_n(&fScaleTerminal, __ATOMIC_ACQUIRE) || !presentationOnline())
+        return;
+    Job move = job;
+    move.kind = Job::kCursor;
+    IOLockLock(fCopyLock);
+    if (fShotEnabled)
+        fCapture.beginWrite();
+    IOLockUnlock(fCopyLock);
+    traceBegin(job.serial);
+    runCursorPosition(move);
+    IOLockLock(fCopyLock);
+    if (fShotEnabled)
+        fCapture.finishWrite();
+    IOLockUnlock(fCopyLock);
+}
+
 bool NativeGopDisplay::runCursorJob(const Job &job, IOSurface *base, IOSurface *glyph, const gopcompose::Overlay &o,
                                     const Rect &onPanel, bool covered, bool &flipped, bool leasedBase, bool *uncoveredFlip)
 {
@@ -6764,6 +6802,7 @@ void NativeGopDisplay::copyLoop()
                 fAbSwitches++;
             }
         }
+        runCursorBeforeFence(job);
         bool answered = false;   // a GPU that does not answer has no fence to go by: drawn as without fences
         const bool retired = !job.fenced || waitGpuFence(job.fence, &answered) || !answered;
         if (__atomic_load_n(&fScaleTerminal, __ATOMIC_ACQUIRE) || !presentationOnline()) {

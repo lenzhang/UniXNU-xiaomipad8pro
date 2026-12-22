@@ -28,7 +28,7 @@ static uint32_t ioSurfaceUnlockSeed(const IOSurface *s) { return s->seed; }
 static IOSurfaceOriginAndExtents ioSurfaceOriginAndExtents(const IOSurface *s) { return s->extents; }
 
 struct IOMFBSwapIORequest {
-  uint32_t id = 0, mask = 0, drops = 0;
+  uint32_t id = 0, mask = 0, drops = 0, ready = 0;
   uint64_t submittedAt = 0;
   IOSurface *surface[kLayers] = {};
   Rect destination[kLayers] = {};
@@ -38,6 +38,7 @@ using IOMFBSwapIORequestHeadName = IOMFBSwapIORequest *;
 constexpr auto kSwapID = offsetof(IOMFBSwapIORequest, id);
 constexpr auto kSwapLayers = offsetof(IOMFBSwapIORequest, mask);
 constexpr auto kSwapDropReasons = offsetof(IOMFBSwapIORequest, drops);
+constexpr auto kSwapFenceReady = offsetof(IOMFBSwapIORequest, ready);
 constexpr auto kSwapSubmittedAt = offsetof(IOMFBSwapIORequest, submittedAt);
 constexpr auto kSwapMainSurface = offsetof(IOMFBSwapIORequest, surface);
 constexpr auto kSwapLayerDestRect = offsetof(IOMFBSwapIORequest, destination);
@@ -96,12 +97,20 @@ struct NativeGopDisplay {
   IOMFBSwapIORequest *current = nullptr, *queue = nullptr, **last = &queue;
   struct Present { Job job; uint64_t flushAt; uint32_t mask; };
   std::vector<Present> presents;
-  uint64_t workerFreeAt = 0;
+  uint64_t workerFreeAt = 0, fenceReadyAt = 0;
   uint32_t producerFence = 0;
+  bool eagerWorker = true, fScaleTerminal = false, fShotEnabled = false;
+  struct { void beginWrite() {} void finishWrite() {} } fCapture;
 
   bool cursorHoldIndependent(IOMFBSwapIORequest *);
+  bool cursorBatchBaseReady(IOMFBSwapIORequest *);
+  void runCursorBeforeFence(const Job &);
   gophold::Verdict holdDefers(IOMFBSwapIORequest *);
   SwapDrain drainSwaps_gated(uint64_t);
+  bool gpuFence(uint32_t *sequence) const { *sequence = producerFence; return true; }
+  bool gpuRetired(uint32_t sequence) const { return sequence != producerFence || now.absolute >= fenceReadyAt; }
+  bool presentationOnline() const { return true; }
+  void traceBegin(uint64_t) {}
   bool clean_queue_gated() const { return !current && queue; }
   bool deferTimedPresent(IOMFBSwapIORequest *) const { return false; }
   static bool cursorPlaneEnabled() { return true; }
@@ -128,6 +137,14 @@ struct NativeGopDisplay {
       last = &swap.next;
   }
   void worker();
+  void runCursorPosition(const Job &job)
+  {
+    assert(job.onlyCursorPosition());
+    if (workerFreeAt < now.absolute)
+      workerFreeAt = now.absolute;
+    workerFreeAt += 45;
+    presents.push_back({job, workerFreeAt, 0x2000u});
+  }
   void program_hardware_gated(bool cursorPositionOnly);
   void edge(uint64_t vblank)
   {
@@ -153,9 +170,16 @@ inline void NativeGopDisplay::worker()
   // before the base is ready can finish by itself. A redundant legacy cursor
   // transaction started just before the edge would use the base's margin.
   const bool frame = job.kind == Job::kFull;
-  const auto start = workerFreeAt > now.absolute ? workerFreeAt : now.absolute;
-  workerFreeAt = start + (frame ? 100 : job.onlyCursorPosition() ? 45 : 220);
-  presents.push_back({job, workerFreeAt, frame ? (job.overlay ? 0x2003u : 3u) : 0x2000u});
+  runCursorBeforeFence(job);
+  if (job.onlyCursorPosition()) {
+    runCursorPosition(job);
+  } else {
+    auto start = workerFreeAt > now.absolute ? workerFreeAt : now.absolute;
+    if (job.fenced && !gpuRetired(job.fence) && start < fenceReadyAt)
+      start = fenceReadyAt;
+    workerFreeAt = start + (frame ? 100 : 220);
+    presents.push_back({job, workerFreeAt, frame ? (job.overlay ? 0x2003u : 3u) : 0x2000u});
+  }
   if (!frame && !waitSerial)
     finishJob(busy, &done, 0);
 }
@@ -182,7 +206,8 @@ inline void NativeGopDisplay::program_hardware_gated(bool cursorPositionOnly)
   waitSerial = admitted.waitSerial;
   if (!waitSerial)
     current = nullptr;
-  worker();   // A worker scheduled between any two promotions still sees cursorBatches.
+  if (eagerWorker)
+    worker();   // A worker scheduled between any two promotions still sees cursorBatches.
 }
 
 struct Scene {
@@ -200,7 +225,7 @@ struct Scene {
   }
   auto base(uint32_t id)
   {
-    IOMFBSwapIORequest s{.id = id, .mask = 1};
+    IOMFBSwapIORequest s{.id = id, .mask = 1, .ready = 1};
     s.surface[0] = &nextBase;
     return s;
   }
@@ -232,6 +257,7 @@ static void lateRelease(bool holdCoversBase)
   for (unsigned frame = 0; frame < 120; ++frame) {
     const uint64_t vblank = (frame + 1) * 1000000ull / 120;
     auto base = s.base(2 * frame + 1);
+    base.ready = holdCoversBase ? 0 : 1;   // exercise GPU retirement and the family's ready bit
     auto move = s.move(2 * frame + 2, 140 + int(frame));
     now = vblank - 2400;
     const uint64_t early = holdCoversBase ? s.take() : 0;
@@ -293,6 +319,38 @@ static void moveDuringHold()
   s.balanced(1);
 }
 
+static void moveBeforeFence(bool eagerWorker, bool familyReady)
+{
+  Scene s;
+  constexpr uint64_t edge = 8333, nextEdge = 16666;
+  auto base = s.base(1);
+  auto move = s.move(2);
+  base.ready = familyReady ? 1 : 0;
+  now = 5800;
+  const auto hold = s.take();
+  now = 6000;
+  s.d.submit(base, false);
+  s.d.submit(move, true);
+  now = edge - 180;
+  s.end(hold);
+  s.d.eagerWorker = eagerWorker;
+  s.d.fenceReadyAt = edge + 100;
+  assert(holdTable.check(base.submittedAt, now, 20000) == gophold::Verdict::go);
+  assert(!s.d.drainSwaps_gated(0).waitingForHold);
+  if (eagerWorker && !familyReady)
+    assert(s.d.presents.size() == 2);  // the worker could take the cursor between promotions
+  else
+    assert(s.d.presents.empty());      // the base merged before the worker ran
+  s.d.worker();
+  assert(s.d.presents.size() == 2);
+  const auto &cursor = s.d.presents.front();
+  const auto &frame = s.d.presents.back();
+  assert(cursor.mask == 0x2000 && cursor.job.x1 == 140 && cursor.flushAt < edge);
+  assert(frame.mask == 0x2003 && frame.job.fence == s.d.producerFence && frame.flushAt >= s.d.fenceReadyAt);
+  s.d.edge(nextEdge);
+  s.balanced(1);
+}
+
 static void orderedCases()
 {
   for (unsigned test = 0; test < 9; ++test) {
@@ -350,6 +408,9 @@ int main()
   lateRelease(true);
   lateRelease(false);
   moveDuringHold();
+  moveBeforeFence(true, false);
+  moveBeforeFence(false, false);
+  moveBeforeFence(true, true);
   orderedCases();
-  std::puts("cursor holds: two 120-frame streams, independent move, and nine guarded cases passed");
+  std::puts("cursor holds: two 120-frame streams, independent move, three late-fence schedules, and nine guarded cases passed");
 }
