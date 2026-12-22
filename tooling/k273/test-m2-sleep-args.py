@@ -130,6 +130,10 @@ class M2SleepArgs(unittest.TestCase):
         self.assertNotIn('piano-rtc-offset', self.names, 'the frozen RTC offset must be off the line')
         self.assertEqual(self.names.get('piano-rtc'), ['1'], 'piano-rtc=1 must stay on the line')
 
+    def test_wifi_firmware_suspend_is_default(self):
+        self.assertNotIn('piano-wifi-sleepoff', self.names)
+        self.assertIn('piano-wifi-sleepoff', self.record['builder']['--drop-arg'])
+
     def test_no_duplicates(self):
         for line in (self.line, self.loader + ' ' + self.tail):
             names = [boot_args.name_of(token) for token in line.split()]
@@ -158,7 +162,7 @@ class M2SleepArgs(unittest.TestCase):
         self.assertEqual(m2.CPU_DROPS, ('piano-cpufreq-hot',))
         self.assertEqual(m2.INTENDED_KNOB_ARGS, {})
         self.assertEqual(self.record['cpu_drops'], ['piano-cpufreq-hot'])
-        self.assertEqual(self.record['builder']['--drop-arg'], ['piano-cpufreq-hot'])
+        self.assertEqual(self.record['builder']['--drop-arg'], ['piano-cpufreq-hot', 'piano-wifi-sleepoff'])
         self.assertNotIn('piano-cpufreq-hot', self.drop, 'the CPU override is removed by the profile')
         self.assertEqual(self.names.get('piano-cpufreq-walt'), ['1'])
         self.assertEqual(self.names.get('piano-cpufreq-sweep'), ['1'])
@@ -225,7 +229,7 @@ class M2SleepArgs(unittest.TestCase):
 
     def test_daily_defaults_survive(self):
         edits = {boot_args.name_of(x) for x in (*m2.STAGE2, *m2.CPU_OVERRIDES)}
-        excluded = self.drop | m2.RETIRED | set(m2.CPU_DROPS) | edits | {boot_args.PROP}
+        excluded = self.drop | m2.RETIRED | set((*m2.CPU_DROPS, *m2.WIFI_DROPS)) | edits | {boot_args.PROP}
         for token in self.base:
             name = boot_args.name_of(token)
             if name in excluded:

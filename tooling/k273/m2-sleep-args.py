@@ -149,6 +149,7 @@ NPU_ARGS = ('piano-cdsp=1', 'piano-fastrpc=1', 'piano-fastrpc-libdir=/private/va
 # (105 C on AC and battery High Power, 95 C in battery-auto / low-power / battery-low). check-args-defaults.py refuses a
 # row-filling argument on a line that does not mark it intended.
 CPU_DROPS = ('piano-cpufreq-hot',)
+WIFI_DROPS = ('piano-wifi-sleepoff',)  # W-020 always attempts firmware suspend
 
 # Row-filling knob arguments this profile carries on purpose ({name: '# intended' comment naming the power states it
 # changes}); check-args-defaults.py reads it. None today.
@@ -245,7 +246,7 @@ def pruned_names():
     (prove-args-defaults.py allowed_to_drop) would never remove a retained token and the prune must not
     claim it either."""
     on_line = {name_of(x) for x in base_tokens()}
-    return sorted(droppable_names() & on_line - KEEP - set(CPU_DROPS))
+    return sorted(droppable_names() & on_line - KEEP - set((*CPU_DROPS, *WIFI_DROPS)))
 
 
 def build():
@@ -265,7 +266,7 @@ def build():
     if conflicts:
         raise SystemExit(f'the governed prune conflicts with M2 profile edits: {sorted(conflicts)}')
 
-    excluded = edit_names | set(drop) | RETIRED | set(CPU_DROPS) | {boot_args.PROP}
+    excluded = edit_names | set(drop) | RETIRED | set((*CPU_DROPS, *WIFI_DROPS)) | {boot_args.PROP}
     kept = [x for x in base if name_of(x) not in excluded]
     retired = sorted(RETIRED & set(names))
     cpu_drops = sorted(set(CPU_DROPS) & set(names))
@@ -298,7 +299,7 @@ def build():
         'tokens': len(words),
         'budgets': {'merged_max': boot_args.MERGED_MAX, 'target': 3900,
                     'line_max': boot_args.line_max(kept_loader)},
-        'builder': {'--drop-args-file': 'tooling/k273/m2-sleep-drop.txt', '--drop-arg': list(CPU_DROPS), '--arg': edits,
+        'builder': {'--drop-args-file': 'tooling/k273/m2-sleep-drop.txt', '--drop-arg': [*CPU_DROPS, *WIFI_DROPS], '--arg': edits,
                     '--split': True},
     }
     return line, loader, tail_text, record
