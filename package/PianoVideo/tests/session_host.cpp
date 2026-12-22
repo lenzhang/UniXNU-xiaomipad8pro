@@ -568,7 +568,13 @@ static void vp9ProtocolTests(unsigned w=1280, unsigned h=736, bool hidden=false)
   const uint8_t super[]={0x80,0x49,0x83,0x42, 0x86,1,2,3, 0xc1,4,4,0xc1};
   if (w>1920 && !hidden) p.expectedInput.assign(super,super+sizeof super);
   else p.expectedInput.assign(key,key+sizeof key);
-  CHECK(tx.nativeInput(0x5639abcd,p.expectedInput.data(),uint32_t(p.expectedInput.size()),kTimestamp));
+  codec::Config format;
+  format.vp9Mode = true; format.vp9.width = w; format.vp9.height = h;
+  codec::Picture picture;
+  CHECK(codec::normalized(p.expectedInput.data(), uint32_t(p.expectedInput.size()), format, &picture));
+  const auto visibility = picture.hiddenOnly ? stream::Visibility::HiddenOnly :
+                          picture.hasHidden ? stream::Visibility::Mixed : stream::Visibility::Unknown;
+  CHECK(tx.nativeInput(0x5639abcd,p.expectedInput.data(),uint32_t(p.expectedInput.size()),kTimestamp,visibility));
   CHECK(tx.transaction() == 0 && tx.pump() == 0);
   CHECK(tx.psc.n == 11 && tx.r.psc == 1 && tx.r.decoded == 1);
   CHECK(p.partial == 0 && p.releaseCount == 2 && p.dpbs == 11 && p.raws.size() == 11);
@@ -904,12 +910,254 @@ static void vp9GeometryTests() {
 static std::vector<uint8_t> av1KeyTu() {
   return {0x12, 0x00,             // the temporal-delimiter OBU (empty payload, one-byte size)
           0x0a, 0x03, 0x00, 1, 2,     // the sequence header OBU (3 payload bytes): profile 0 in the first
-          0x32, 0x02, 0x00, 9};   // the frame OBU: show_existing 0, frame_type 0 = key
+          0x32, 0x02, 0x10, 9};   // a shown key frame
+}
+
+struct CaptureModel {
+  Peer peer;
+  Layout layout;
+  CompletionTrace trace;
+  ResponseDispatcher<Peer> dispatcher;
+  SelfTest<Peer> tx{peer, layout};
+  codec::Config format;
+
+  explicit CaptureModel(bool av1 = true, bool direct = false)
+  {
+    constexpr unsigned width = 320, height = 256;
+    const unsigned crop = av1 ? 0 : 16;
+    peer.av1 = av1; peer.vp9 = !av1; peer.scriptedCapture = true;
+    peer.firmwareMinimum = 11;
+    if (av1) {
+      CHECK(peer.ag.configure(width, height, 8) && layout.initAv1(width, height, 8));
+      format.av1Mode = true; format.av1.width = width; format.av1.height = height;
+    } else {
+      CHECK(peer.vg.configure(width, height, 8) && layout.initVp9(width, height, 8));
+      format.vp9Mode = true; format.vp9.width = width; format.vp9.height = height - crop;
+    }
+    peer.av1CropBottom = crop;
+    tx.activeWidth = width; tx.activeHeight = height - crop;
+    tx.expectedProfile = 0; tx.expectedLevel = av1 ? peer.av1Level : peer.vp9Level;
+    tx.psc.resolution = (width << 16) | height;
+    tx.psc.crop[1] = crop; tx.psc.profile = 0; tx.psc.level = tx.expectedLevel; tx.psc.n = 11;
+    tx.initialPsc = tx.psc;
+    tx.streaming = true; tx.directOutput = direct; tx.checkGolden = false;
+    tx.sessionId = 0x56360100;
+    dispatcher.completionTrace = &trace;
+    CHECK(dispatcher.attach(0, tx));
+  }
+
+  void submit(const std::vector<uint8_t> &unit, uint64_t token)
+  {
+    codec::Picture pic;
+    CHECK(codec::normalized(unit.data(), uint32_t(unit.size()), format, &pic));
+    const auto visibility = pic.hiddenOnly ? stream::Visibility::HiddenOnly :
+                            pic.hasHidden ? stream::Visibility::Mixed : stream::Visibility::Unknown;
+    peer.expectedInput = unit;
+    peer.expectedToken = token;
+    if (!tx.r.etb) {
+      CHECK(tx.nativeInput(tx.sessionId, unit.data(), uint32_t(unit.size()), token, visibility));
+      CHECK(tx.transaction() == 0);
+      peer.dropPsc = true;
+    } else {
+      CHECK(tx.streamSubmit(unit.data(), uint32_t(unit.size()), token, visibility) == 0);
+    }
+    CHECK(tx.pump() == 0);
+  }
+
+  void complete(const Buffer &b, uint64_t stamp, uint32_t bytes, uint32_t picture = 0, uint32_t flags = 0,
+                uint32_t corrupt = 0, bool picturePresent = true)
+  {
+    std::vector<uint32_t> payload = {b.type, b.index, b.iova(), 0, 0, b.size, 0, bytes,
+                                    uint32_t(stamp), uint32_t(stamp >> 32), flags, 0, 0, 0, 0, 0};
+    auto packet = Peer::packet(Buffers, kHfiFwSuccess, b.port, 5, payload);
+    std::vector<Words> packets = {packet};
+    if (b.type == Raw && picturePresent) packets.push_back(Peer::packet(0x03000162, 0, 2, 1, {picture}));
+    if (corrupt) packets.push_back(Peer::packet(corrupt, kHfiFwInformation, 2, 0));
+    peer.reply(packets);
+  }
+
+  Buffer &raw(unsigned index = 0) { return *layout.find(Raw, index); }
+  const CompletionEvent &last() const { return trace.recent[(trace.next - 1) % trace.Recent]; }
+
+  void consume(uint64_t token, unsigned index, uint32_t bytes)
+  {
+    SelfTest<Peer>::OutputFrame out;
+    CHECK(tx.popOutput(out));
+    CHECK(out.token == token && out.index == index && out.bytes == bytes);
+    CHECK(tx.releaseOutput(out.index, out.token) == 0);
+  }
+};
+
+static Words hiddenMixCounts() {
+  Words hidden{0, 4};
+  hidden.insert(hidden.end(), 38, 1);
+  hidden.insert(hidden.end(), 18, 2);
+  hidden.push_back(3);
+  hidden.insert(hidden.end(), 17, 4);
+  hidden.resize(300);
+  return hidden;
+}
+
+static void av1CompletionRun()
+{
+  CaptureModel m;
+  const auto hidden = hiddenMixCounts();
+  constexpr uint64_t firstToken = 0x100000000ull;
+  unsigned shown = 0, intermediate = 0, showExisting = 0;
+  for (unsigned unit = 0; unit < hidden.size(); ++unit) {
+    std::vector<uint8_t> bytes;
+    for (unsigned i = 0; i < hidden[unit]; ++i)
+      bytes.insert(bytes.end(), {0x32, 1, 0x28});
+    const bool existing = unit >= 151;
+    if (unit == 0) bytes = av1KeyTu();
+    else if (existing) bytes.insert(bytes.end(), {0x1a, 1, 0xe8});
+    else bytes.insert(bytes.end(), {0x32, 1, 0x30});
+    const uint64_t token = firstToken + unit;
+    m.submit(bytes, token);
+    if (unit == 0) {
+      const auto &ebd = m.trace.opening[0];
+      CHECK(ebd.type == Bitstream && ebd.port == 1 && ebd.timestamp == 0 && ebd.token == token);
+      CHECK(ebd.before == stream::Phase::Submitted && ebd.after == stream::Phase::Submitted);
+      CHECK(ebd.ownedBefore == 9 && ebd.ownedAfter == 0 && ebd.verdict == CompletionVerdict::Returned);
+    }
+    for (unsigned i = 0; i < hidden[unit]; ++i) {
+      const bool noshow = i % 2 == 0;
+      m.complete(m.raw(), token, noshow ? m.raw().size : 0, noshow ? 0x40 : 0, 0,
+                 unit == 1 && i == 0 ? 0x06000002 : 0);
+      CHECK(m.tx.pump() == 0 && !m.tx.nextOutput() && m.raw().queued);
+      const auto &e = m.last();
+      CHECK(e.type == Raw && e.port == 2 && e.token == token && e.timestamp == token && e.flags == kHfiFwSuccess);
+      CHECK(e.picture == (noshow ? 0x40u : 0u) && e.bytes == (noshow ? m.raw().size : 0));
+      CHECK(e.before == stream::Phase::Submitted && e.after == stream::Phase::Submitted);
+      CHECK(e.verdict == CompletionVerdict::Requeued && e.ownedBefore == 1 && e.ownedAfter == 1);
+      if (unit == 1 && i == 0) CHECK(e.corrupt == 0x06000002);
+      ++intermediate;
+    }
+    const unsigned slot = unit % 4;
+    const bool picturePresent = unit != 151;
+    m.complete(m.raw(slot), token, m.raw(slot).size, existing ? (unit & 1 ? 0 : 0x80) : 1, 0, 0, picturePresent);
+    CHECK(m.tx.pump() == 0 && m.last().verdict == CompletionVerdict::Delivered);
+    CHECK(m.last().picturePresent == picturePresent);
+    CHECK(m.last().before == stream::Phase::Submitted && m.last().after == stream::Phase::Picture);
+    CHECK(m.last().ownedBefore == 1 && m.last().ownedAfter == 16);
+    if (unit == 2) {
+      m.complete(m.raw(3), token, m.raw(3).size, 1);
+      CHECK(m.tx.pump() == 0 && m.tx.outputCount == 1 && m.last().verdict == CompletionVerdict::Requeued);
+    }
+    m.consume(token, slot, m.raw(slot).size);
+    ++shown;
+    if (existing) ++showExisting;
+  }
+  CHECK(shown == 300 && intermediate == 149 && showExisting == 149 && m.tx.r.decoded == 300);
+  CHECK(m.tx.r.etb == 300 && m.tx.r.ebd == 300 && m.tx.ledger.pending == 0 && m.tx.ledger.loansEmpty());
+  CHECK(m.trace.openingCount == m.trace.Opening && m.trace.opening[0].sequence == 1);
+  CHECK(m.trace.next > m.trace.Recent && m.last().sequence == m.trace.next);
+  CHECK(m.tx.shutdown(true) == 0 && m.tx.r.stopRaw && m.tx.r.stopInput && m.tx.r.closed);
+  CHECK(m.tx.observation().queued == 0 && m.tx.ledger.inputsEmpty());
+}
+
+static void hiddenOnlyAndDirectReturns()
+{
+  for (bool av1 : {true, false}) {
+    CaptureModel m(av1, true);
+    const std::vector<uint8_t> hidden = av1 ? std::vector<uint8_t>{0x32, 1, 0x28, 0x32, 1, 0x28} :
+      std::vector<uint8_t>{0x80, 1, 2, 3, 0x84, 1, 2, 3, 0xc1, 4, 4, 0xc1};
+    const std::vector<uint8_t> mixed = av1 ? std::vector<uint8_t>{0x32, 1, 0x28, 0x1a, 1, 0xe8} :
+      std::vector<uint8_t>{0x84, 1, 2, 3, 0x88, 0xc1, 4, 1, 0xc1};
+    codec::Picture parsed;
+    CHECK(codec::normalized(hidden.data(), uint32_t(hidden.size()), m.format, &parsed) && parsed.hiddenOnly);
+    m.peer.noOutputNotify = true;
+    m.submit(hidden, kTimestamp);
+    CHECK(m.trace.recent[0].type == Bitstream && m.trace.recent[0].noOutput);
+    m.peer.noOutputNotify = false;
+    CHECK(m.tx.armOutput(0) == 0);
+    m.complete(m.raw(), kTimestamp, 0, 0x40);
+    CHECK(m.tx.pump() == 0 && m.last().verdict == CompletionVerdict::Delivered);
+    m.consume(kTimestamp, 0, 0);
+    CHECK(m.tx.ledger.pending == 0 && !m.raw().queued);
+    m.submit(mixed, kTimestamp + 1);
+    // Arm the next AU before the previous AU's second hidden return arrives.
+    CHECK(m.tx.armOutput(0) == 0);
+    m.complete(m.raw(), kTimestamp, 0, 0x40);
+    CHECK(m.tx.pump() == 0 && m.last().verdict == CompletionVerdict::Requeued && !m.tx.nextOutput());
+    m.complete(m.raw(), kTimestamp + 1, 0, 0x40);
+    CHECK(m.tx.pump() == 0 && m.raw().queued && m.last().verdict == CompletionVerdict::Requeued);
+    m.complete(m.raw(), kTimestamp + 1, m.raw().size, 0);
+    CHECK(m.tx.pump() == 0 && m.tx.outputCount == 1);
+    m.consume(kTimestamp + 1, 0, m.raw().size);
+    CHECK(m.tx.shutdown(true) == 0 && m.tx.ledger.pending == 0);
+  }
+}
+
+static void captureReturnFences()
+{
+  CaptureModel m;
+  m.submit(av1KeyTu(), kTimestamp);
+  auto &dpb = *m.layout.find(Dpb, 1);
+  m.complete(dpb, kTimestamp, 0);
+  CHECK(m.tx.pump() == 0 && dpb.released && !dpb.queued && m.last().type == Dpb);
+  CHECK(m.last().verdict == CompletionVerdict::Returned && m.last().ownedBefore == 1 && m.last().ownedAfter == 0);
+  CHECK(m.last().before == stream::Phase::Submitted && m.last().after == stream::Phase::Submitted);
+  auto &line = *m.layout.find(Line, 1);
+  m.complete(line, 0, 0, 0, 0x10);
+  CHECK(m.tx.pump() == 0 && !line.queued && line.readonly && !line.released);
+  m.complete(line, 0, 0, 0, 1);
+  CHECK(m.tx.pump() == 0 && !line.readonly && line.released);
+
+  m.peer.drc = true;
+  m.peer.reply({Peer::packet(Settings, 0, 1, 0), Peer::packet(0x03000103, 0, 1, 1, {m.tx.psc.resolution}),
+    Peer::packet(0x03000105, 0, 1, 13, {0, 0}), Peer::packet(0x0300010f, 0, 1, 1, {0x00080008}),
+    Peer::packet(0x03000124, 0, 1, 1, {11}), Peer::packet(0x03000107, 0, 1, 9, {0}),
+    Peer::packet(0x03000108, 0, 1, 9, {0}), Peer::packet(kHevcTier, 0, 1, 9, {0}),
+    Peer::packet(kAv1FilmGrain, 0, 1, 9, {1})});
+  m.peer.reply({Peer::packet(0x06000007, kHfiFwInformation, 2, 0)});
+  m.complete(m.raw(2), kTimestamp, 0, 0x40, 0x20000000);
+  CHECK(m.tx.pump() == 0 && m.peer.drcResumes == 1 && m.raw(2).queued && !m.tx.nextOutput());
+  CHECK(m.last().bufferFlags == 0x20000000 && !std::strcmp(m.last().reason, "psc-last"));
+  CHECK(m.last().before == stream::Phase::Submitted && m.last().after == stream::Phase::Submitted);
+
+  CHECK(m.tx.beginDrain() == 0);
+  m.complete(m.raw(), 0, 0, 0, 0x10000000);
+  CHECK(m.tx.pump() == 0 && m.tx.drainStatus() == 2);
+  CHECK(m.tx.retireNoOutput(kTimestamp) == 0);
+  SelfTest<Peer>::OutputFrame out;
+  CHECK(m.tx.popOutput(out) && out.index == ~0u && out.token == kTimestamp && !out.bytes);
+  CHECK(m.tx.drainStatus() == 1);
+  m.complete(m.raw(1), kTimestamp, 0, 0x40);
+  CHECK(m.tx.pump() == 0 && !m.raw(1).queued && !m.tx.nextOutput());
+  CHECK(m.last().verdict == CompletionVerdict::Returned && !std::strcmp(m.last().reason, "late-after-drain"));
+  m.submit(av1KeyTu(), kTimestamp + 1);
+  CHECK(m.raw().queued && m.raw(1).queued);
+  m.complete(m.raw(2), kTimestamp, 0, 0x40);
+  CHECK(m.tx.pump() == 0 && m.raw(2).queued && !m.tx.nextOutput());
+  m.complete(m.raw(1), kTimestamp + 1, m.raw(1).size, 1);
+  CHECK(m.tx.pump() == 0);
+  m.consume(kTimestamp + 1, 1, m.raw(1).size);
+  m.complete(m.raw(2), kTimestamp, 0, 0x40);
+  CHECK(m.tx.shutdown(true) == 0);
+  CHECK(!std::strcmp(m.last().reason, "closing") && m.last().ownedAfter == 0);
+  m.complete(m.raw(1), kTimestamp + 1, 0, 0x40);
+  CHECK(m.tx.pump() == 0 && m.dispatcher.stale == 1 && !m.raw(1).queued && !m.tx.nextOutput());
+  CHECK(m.last().verdict == CompletionVerdict::Returned && !std::strcmp(m.last().reason, "closed-or-detached"));
+}
+
+static void completionLedgerError()
+{
+  CaptureModel m;
+  m.submit(av1KeyTu(), kTimestamp);
+  m.complete(m.raw(), kTimestamp + 1, m.raw().size, 1);
+  CHECK(m.tx.pump() == kErrHfi && !m.raw().queued && !m.tx.ledger.rawHeld[0]);
+  const auto &e = m.last();
+  CHECK(e.verdict == CompletionVerdict::Error && e.error == kErrHfi && e.token == kTimestamp + 1);
+  CHECK(e.before == stream::Phase::Free && e.after == stream::Phase::Free && e.ownedBefore == 1 && e.ownedAfter == 0);
+  CHECK(!std::strcmp(e.reason, "ledger-token-missing"));
+  CHECK(m.tx.r.errorType == Buffers && m.tx.r.errorPort == 2 && m.tx.r.errorFlags == kHfiFwSuccess);
+  CHECK(m.tx.closeRejectedStage() == 0 && m.tx.r.closed && !m.tx.observation().queued);
 }
 // AV1 (AV1-RESEARCH.md sections 3-4): codec 7, the eleven-property input config (the eight PSC
 // fields plus film grain and super block; no CODED_FRAMES, no POC), the TIER at main 0, the
-// PICTURE_TYPE+WORST_* output subscription, the RAW-port UBWC stride quad, four-scratch
-// generations with COMV_BUFFER_COUNT before each, eleven DPB/RAW pairs, one complete TU per
+// PICTURE_TYPE+WORST_* output subscription, linear RAW stride, four-scratch
+// generations with COMV_BUFFER_COUNT before each, eleven DPBs and the split-mode RAW minimum, one complete TU per
 // submit, and the ordinary clean close.
 static void av1ProtocolTests(uint32_t width, uint32_t height, unsigned firmwareMinimum,
                              uint32_t comvUnit, uint32_t partialBytes) {
@@ -918,6 +1166,7 @@ static void av1ProtocolTests(uint32_t width, uint32_t height, unsigned firmwareM
   p.depth = 8;
   p.firmwareMinimum = firmwareMinimum;
   p.av1Level = 12;
+  p.filmGrain = p.superBlock = 1;
   const uint32_t codedHeight = (height + 31) & ~31u;
   p.av1CropBottom = codedHeight - height;
   CHECK(p.ag.configure(width, codedHeight, 8));
@@ -954,18 +1203,14 @@ static void av1ProtocolTests(uint32_t width, uint32_t height, unsigned firmwareM
   CHECK(tx.nativeInput(0x5631abcd, keyTu.data(), uint32_t(keyTu.size()), kTimestamp));
   CHECK(tx.transaction() == 0 && tx.pump() == 0);
   CHECK(tx.psc.n == firmwareMinimum && tx.r.psc == 1 && tx.r.decoded == 1);
-  CHECK(p.partial == 2 && p.releaseCount == 4 && p.dpbs == firmwareMinimum && p.raws.size() == firmwareMinimum);
+  CHECK(p.partial == 2 && p.releaseCount == 4 && p.dpbs == 11 && p.raws.size() == std::min(4u, firmwareMinimum));
   CHECK(p.comvCounts == std::vector<uint32_t>({11, firmwareMinimum}));
   CHECK(p.comvSizes == std::vector<uint32_t>({comvUnit * 11, comvUnit * firmwareMinimum}));
   CHECK(p.partialSizes == std::vector<uint32_t>({partialBytes, partialBytes}));
   bool codec7 = false, format8 = false, stride = false, profile = false, level = false, minimum = false,
-       tier = false, color = false, grain = false, sblock = false, ubwc = false, drap = false, opPoint = false;
-  uint32_t ubwcQuad[4] = {};
-  const uint32_t uvScanlines = Av1Geometry::align(Av1Geometry::ceilDiv(p.ag.height, 2), 32);
-  const uint32_t metaY0 = Av1Geometry::align(Av1Geometry::ceilDiv(p.ag.width, 32), 64);
-  const uint32_t metaY1 = Av1Geometry::align(Av1Geometry::ceilDiv(p.ag.height, 8), 16);
-  const uint32_t metaUv0 = Av1Geometry::align(Av1Geometry::ceilDiv(p.ag.width / 2, 16), 64);
-  const uint32_t metaUv1 = Av1Geometry::align(Av1Geometry::ceilDiv(p.ag.height / 2, 8), 16);
+       tier = false, color = false, grain = false, sblock = false, drap = false, opPoint = false;
+  std::vector<uint32_t> captureReplay;
+  bool captureConfigured = false;
   for (const auto &v : p.properties) {
     if (v[0] == 0x03000100) codec7 = v[3] == 7;                                    // HFI_CODEC_DECODE_AV1
     if (v[0] == 0x03000101) format8 = v[3] == 1;                                   // NV12 linear outputs
@@ -975,23 +1220,22 @@ static void av1ProtocolTests(uint32_t width, uint32_t height, unsigned firmwareM
     if (v[0] == 0x03000124 && v[1] == 1) minimum = v[3] == 11;
     if (v[0] == kHevcTier && v[1] == 1) tier = v[3] == 0 && v[2] == 9;             // TIER_AV1's main-tier default
     if (v[0] == 0x03000155 && v[1] == 1) color = v[3] == 0x14000003 && v[2] == 10;
-    if (v[0] == 0x03000180) grain = v[3] == 0 && v[2] == 9;                        // the seeded volatile cap
-    if (v[0] == 0x03000181) sblock = v[3] == 0 && v[2] == 9;
+    if (v[0] == 0x03000180 && v[1] == 1) grain = v[3] == 0 && v[2] == 9;                        // the seeded volatile cap
+    if (v[0] == 0x03000181 && v[1] == 1) sblock = v[3] == 0 && v[2] == 9;
     // The references' two AV1 input-port caps (iris_set_u32): DRAP_CONFIG and OP_POINT, port 1, U32 payload, value 0.
     if (v[0] == 0x03000189) drap = v[1] == 1 && v[2] == 1 && v[3] == 0;
     if (v[0] == 0x03000182) opPoint = v[1] == 1 && v[2] == 1 && v[3] == 0;
-    if (v[0] == 0x03000190 && v[1] == 2 && v[2] == 11) {                           // the RAW-port UBWC quad
-      ubwc = v[3] == ((p.ag.stride << 16) | p.ag.scanlines) && v[4] == ((p.ag.stride << 16) | uvScanlines) &&
-        v[5] == ((metaY0 << 16) | metaY1) && v[6] == ((metaUv0 << 16) | metaUv1);
-      std::copy(v.begin() + 3, v.begin() + 7, ubwcQuad);
+    CHECK(v[0] != 0x03000190);   // UBWC stride belongs only to compressed capture
+    if (v[1] == 2 && v[0] == 0x03000184) captureConfigured = true;
+    if (captureConfigured && v[1] == 2 && v[0] != 0x03000184 && v[0] != 0x03000101 && v[0] != 0x03000104) {
+      captureReplay.push_back(v[0]);
+      if (v[0] == kAv1FilmGrain || v[0] == kAv1SuperBlock) CHECK(v[2] == 1 && v[3] == 1);
     }
     CHECK(v[0] != 0x03000120 && v[0] != 0x03000128);   // no CODED_FRAMES, no POC
   }
-  if (!(codec7 && format8 && stride && profile && level && minimum && tier && color && grain && sblock && ubwc && drap && opPoint))
-    std::printf("AV1 props: codec7 %d format8 %d stride %d profile %d level %d minimum %d tier %d color %d grain %d sblock %d ubwc %d"
-      " drap %d op-point %d\n", codec7,format8,stride,profile,level,minimum,tier,color,grain,sblock,ubwc,drap,opPoint);
-  CHECK(codec7 && format8 && stride && profile && level && minimum && tier && color && grain && sblock && ubwc && drap && opPoint);
-  CHECK(ubwcQuad[0] == ((p.ag.stride << 16) | p.ag.scanlines));
+  CHECK(codec7 && format8 && stride && profile && level && minimum && tier && color && grain && sblock && drap && opPoint);
+  CHECK(captureReplay == Words({0x03000103, 0x03000105, 0x0300010f, 0x03000124, 0x03000107, 0x03000108,
+                                kHevcTier, kAv1FilmGrain, kAv1SuperBlock, 0x03000155}));
   bool pictureWorst = false, inputProps = false;
   for (const auto &v : p.subscriptions) {
     if (v[0] == 2 && v.size() == 4 && v[1] == 0x03000162 && v[2] == 0x03000174 && v[3] == 0x03000175) pictureWorst = true;
@@ -1002,13 +1246,12 @@ static void av1ProtocolTests(uint32_t width, uint32_t height, unsigned firmwareM
   // fields it shares (no CODED_FRAMES, no POC) and the two volatile caps FILM_GRAIN_PRESENT (0x03000180) and
   // SUPER_BLOCK_ENABLED (0x03000181) — twelve words with the mode, no zero padding (iris_hfi_gen2.c
   // sm8550_vdec_input_config_param_av1, the same list in the reference port; iris_hfi_gen2_defines.h:151-152).
-  // Port 2's two subscriptions are as before.
   CHECK(p.subscriptions.size() == 4);
   CHECK(p.subscriptions[0].size() == 12 && p.subscriptions[0] == av1InputConfig());
   CHECK(p.subscriptions[0][10] == kAv1FilmGrain && p.subscriptions[0][11] == kAv1SuperBlock);
   CHECK(p.subscriptions[1] == modeProperties({0x0300016a}));
   CHECK(p.subscriptions[2] == inputConfig({0x0300015b, 0x03000103, 0x03000105, 0x0300010f, 0x03000124, 0x03000107,
-                                           0x03000108, 0x03000155, 0x03000109}));
+                                           0x03000108, kHevcTier, kAv1FilmGrain, kAv1SuperBlock, 0x03000155}));
   CHECK(p.subscriptions[3] == modeProperties({0x03000162, kAv1WorstCompression, kAv1WorstComplexity}));
   SelfTest<Peer>::OutputFrame output;
   CHECK(tx.popOutput(output) && output.token == kTimestamp && output.bytes == p.ag.raw);
@@ -1020,7 +1263,7 @@ static void av1ProtocolTests(uint32_t width, uint32_t height, unsigned firmwareM
 }
 // AV1 Main 10-bit 4:2:0 into the existing P010 lane: color format 3 (P010), linear pixel stride
 // halved from P010 byte stride, PSC depth 0x000a000a, TP10-UBWC DPB capacity covering the QC10C
-// footprint, and the RAW-port UBWC stride/scanline quad carrying the QC10C/TP10 shapes.
+// footprint, and the linear RAW port carrying no UBWC property.
 static void av1TenBitProtocolTests(uint32_t width, uint32_t height, unsigned firmwareMinimum) {
   Peer p;
   p.av1 = true;
@@ -1055,7 +1298,7 @@ static void av1TenBitProtocolTests(uint32_t width, uint32_t height, unsigned fir
   CHECK(tx.nativeInput(0x5639abcd, keyTu.data(), uint32_t(keyTu.size()), kTimestamp));
   CHECK(tx.transaction() == 0 && tx.pump() == 0);
   CHECK(tx.psc.n == firmwareMinimum && tx.r.psc == 1 && tx.r.decoded == 1);
-  CHECK(p.dpbs == firmwareMinimum && p.raws.size() == firmwareMinimum);
+  CHECK(p.dpbs == 11 && p.raws.size() == std::min(4u, firmwareMinimum));
   const uint32_t yStride = uint32_t(Av1Geometry::align(uint64_t(p.ag.width) * 4 / 3, 256));
   const uint32_t yScanlines = uint32_t(Av1Geometry::align(p.ag.height, 16));
   const uint32_t uvScanlines = uint32_t(Av1Geometry::align(Av1Geometry::ceilDiv(p.ag.height, 2), 16));
@@ -1068,16 +1311,14 @@ static void av1TenBitProtocolTests(uint32_t width, uint32_t height, unsigned fir
     Av1Geometry::align(uint64_t(metaUv0) * metaUv1, 4096) +
     Av1Geometry::align(uint64_t(yStride) * uvScanlines, 4096);
   CHECK(layout.dpbBytes() >= tp10Bytes && layout.find(Dpb, 0)->capacity >= tp10Bytes);
-  bool codec7 = false, format10 = false, stride = false, ubwc = false;
+  bool codec7 = false, format10 = false, stride = false;
   for (const auto &v : p.properties) {
     if (v[0] == 0x03000100) codec7 = v[3] == 7;
     if (v[0] == 0x03000101) format10 = v[3] == 3;   // HFI_COLOR_FMT_P010
     if (v[0] == 0x03000104) stride = v[3] == (((p.ag.stride / 2) << 16) | p.ag.scanlines);
-    if (v[0] == 0x03000190 && v[1] == 2 && v[2] == 11)
-      ubwc = v[3] == ((yStride << 16) | yScanlines) && v[4] == ((yStride << 16) | uvScanlines) &&
-             v[5] == ((metaY0 << 16) | metaY1) && v[6] == ((metaUv0 << 16) | metaUv1);
+    CHECK(v[0] != 0x03000190);
   }
-  CHECK(codec7 && format10 && stride && ubwc);
+  CHECK(codec7 && format10 && stride);
   SelfTest<Peer>::OutputFrame output;
   CHECK(tx.popOutput(output) && output.token == kTimestamp && output.bytes == p.ag.raw);
   CHECK(tx.releaseOutput(output.index, output.token) == 0 && tx.ledger.loansEmpty());
@@ -1201,8 +1442,9 @@ static void av1GeometryTests() {
   tx.psc.resolution = (640u << 16) | 360; tx.psc.crop[1] = 0;
   CHECK(tx.pscSupported() && tx.adoptPscGeometry());
   CHECK(layout.av1Geometry.height == 360 && layout.av1Geometry.bitDepth == 10);
-  CHECK(layout.find(Dpb, 0)->capacity >= Av1Geometry::tp10UbwcShape(640, 360).bytes() &&
-        layout.find(Dpb, 0)->size == Av1Geometry::tp10UbwcShape(640, 360).bytes());
+  HevcGeometry reference;
+  CHECK(reference.configure(640, 360, 10));
+  CHECK(layout.find(Dpb, 0)->capacity >= reference.dpb && layout.find(Dpb, 0)->size == reference.dpb);
 }
 static void arenaDecayTests()
 {
@@ -1237,11 +1479,15 @@ int main()
   av1StartRefusalTests();
   av1StartRefusalStopTests();
   av1PropertyRefusalTests();
+  av1CompletionRun();
+  hiddenOnlyAndDirectReturns();
+  captureReturnFences();
+  completionLedgerError();
   // Fixed Iris COMV-per-picture and IBC sizes at the two coded resolutions.
   av1ProtocolTests(1280, 720, 11, 337920, 1998848);
   av1ProtocolTests(1920, 1080, 11, 760320, 4628480);
   av1ProtocolTests(3840, 2160, 9, 2872320, 16818176);
-  av1TenBitProtocolTests(640, 360, 11);
+  av1TenBitProtocolTests(640, 360, 3);
   av1TenBitProtocolTests(1920, 1080, 11);
   av1TenBitProtocolTests(3840, 2160, 9);
   av1DrcTests();

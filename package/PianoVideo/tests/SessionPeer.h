@@ -100,6 +100,7 @@ struct Peer {
   bool hevc = false, everyRaw = false;   // everyRaw: an FBD for each queued RAW (direct output queues one at a time)
   bool vp9 = false;
   bool av1 = false, drc = false;   // drc marks Resume after a midstream SETTINGS_CHANGE
+  bool scriptedCapture = false;  // the case sends each capture return itself
   bool noOutputNotify = false;   // answer the bitstream commit with a payload-less 32-byte NO_OUTPUT (0x0300016a) beside the echo
   bool deferFbd = false;   // hold the FBD replies for IrqModel's scheduled completion (K11 #32)
   // pad2 r5u9x (2026-12-09, REA-av1-start-refused): START on port 1 is answered with this firmware flag word (0: accepted),
@@ -208,6 +209,10 @@ struct Peer {
       return 0;
     }
     if (type == 0x01000008) {
+      if (scriptedCapture && p[8] == Drain) {
+        CHECK((port == 1 || port == 2) && flags == 3 && payload == 1);
+        return 0;
+      }
       CHECK(port == 1 && flags == 3 && payload == 1 && p[8] == 0x0100000c);
       if (drc)
         ++drcResumes;
@@ -260,13 +265,14 @@ struct Peer {
         const uint32_t rawBytes = av1 ? ag.raw : vp9 ? vg.raw : hevc ? hg.raw : 147456;
         CHECK(raw && resumed && b[5] == rawBytes && b[7] == 0);
         raws.push_back(b);
-        if ((hevc || vp9 || av1) && (everyRaw || raws.size() == firmwareMinimum)) {
+        const unsigned captureMinimum = av1 && firmwareMinimum > 4 ? 4 : firmwareMinimum;
+        if (!scriptedCapture && (hevc || vp9 || av1) && (everyRaw || raws.size() == captureMinimum)) {
           b[7]=(hevcPicture&0x40)?0:rawBytes;b[8]=uint32_t(expectedToken);b[9]=uint32_t(expectedToken>>32);b[10]=0;
           post({packet(0x01000009,0,2,5,b),packet(0x03000162,0,2,1,{hevcPicture})});
         }
       }
       if (bt == 1) {
-        CHECK(input && (!raw || (av1 && inputCount)) && b[5] == (vp9 ? 14155776 : 7077888) &&
+        CHECK(input && (!raw || ((av1 || (vp9 && scriptedCapture)) && inputCount)) && b[5] == (vp9 ? 14155776 : 7077888) &&
               b[7] == expectedInput.size() && b[8] == uint32_t(expectedToken) && b[9] == uint32_t(expectedToken >> 32));
         CHECK(std::memcmp(arena.data() + b[2] - kArenaBase, expectedInput.data(), expectedInput.size()) == 0);
         ++inputCount;
@@ -306,6 +312,11 @@ struct Peer {
       return 0;
     }
     if (type == 0x01000007) {
+      if (scriptedCapture) {
+        CHECK(port == 1 && flags == 7 && raw && resumed);
+        reply({packet(type, 1, 1, 0)});
+        return 0;
+      }
       CHECK(port == 1 && flags == 7 && raw && resumed && inputCount == 1 && dpbs == n && raws.size() == (n < 2 ? 2 : n));
       if (!dropDrainAck)
         reply({packet(type, 1, 1, 0)});
