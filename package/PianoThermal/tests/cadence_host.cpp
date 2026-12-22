@@ -120,9 +120,9 @@ static SweepClock clockAt(uint64_t now, const SweepNeed &need = {})
         sweeps[unsigned(Sweep::irq)] > 1000 && sweeps[unsigned(Sweep::none)] > 1000 && !sweeps[unsigned(Sweep::start)]);
 }
 
-[[gnu::noinline]] static void testCoreAtWork()
+[[gnu::noinline]] static void testAtWork()
 {
-  CoreAtWork w;
+  AtWork w;
   CHECK(!w.on() && !w.update(199) && w.update(200) && w.update(150) && w.on() && !w.update(149) && !w.update(199) && w.update(1000));
 }
 
@@ -206,7 +206,7 @@ int main()
   testReasons();
   testGuard();
   testGaps();
-  testCoreAtWork();
+  testAtWork();
   testWait();
   testDeadlines();
   testBalance();

@@ -299,7 +299,7 @@ All RAM boots with the cable, owner present. Every level is off by default, so a
    PianoThermal: tsens0 cpu0 @0xc228000: version 2.x.y (0x...), ctrl 0x...: enabled, 15 sensors enabled (DT 15, matches), result temperature
    PianoThermal: tsens0 cpu0: TM int-en 0x..., up/low status 0x0, critical status 0x0, trdy 0x1; hardware thresholds: critical ..., upper ...
    PianoThermal: scmi: tx channel @0x17b4e000 (read only): status 0x1 (free), flags 0x0, length ..., last header 0x...
-   PianoThermal: running: the sensors at each threshold interrupt, every 5 ms while a polled trip is reached, 100 ms while a core works or an interrupt path is not proven (50 ms while any trip is reached), else every 5000 ms; a report every 30 s
+   PianoThermal: running: the sensors at each threshold interrupt, every 5 ms while a polled trip is reached, 100 ms while a core or the GPU works or an interrupt path is not proven (50 ms while any trip is reached), else every 5000 ms; a report every 30 s
    PianoThermal: [0s] cpu0 41.2 C (s7 cpu-0-3-0), cpu1 43.0 C (s3 cpu-1-1-0), gpu 45.1 C (s4 gpuss3), nsp 39.8 C (s8 ddr); peak 43.0 C (cpu1 s3); state normal
    PianoThermal: [0s] reads: 1 polls, 47 loads, 0 without VALID, 0 implausible, 0 stale stand-ins
    PianoThermal: [0s] clock (dependent adds, MHz): cpu0/0 1017 ... cpu6/1 4320 cpu7/1 4320
@@ -682,7 +682,7 @@ specification only); PI = `docs/power-irq.md` §2.1.
 | Lines | "uplow" tsens0..3 = SPI 771 / 772 / 773 / 774 (`<0 0x303..0x306 4>`), "critical" SPI 484-487 (`<0 0x1e4..0x1e7 4>`), level high; the nodes inherit the root's `interrupt-parent`, the GICv3 | DT | verified (`check-tsens-irq.py`) |
 | PDC | SPI 771-774 are the outputs of PDC pins 26-29 (`qcom,pdc-ranges` first range <0 745 51>); with the GIC as the nodes' parent the PDC is never programmed for them (Linux's PDC domain only sees interrupts parented to it), so the firmware's PDC setting passes them | DT | inferred; nothing here touches the PDC |
 | Interrupt registers | TM_INT_EN 0x04 [2:0]: v2's separate critical, upper and lower enables (which bit is which is not stated; Linux writes 7); TM_UPPER_LOWER_INT_STATUS 0x08, _CLEAR 0x0c, _MASK 0x10: sensor n's lower interrupt at bit n, its upper at bit 16 + n | TSV2 | spec |
-| Thresholds | TM_Sn_UPPER_LOWER_THRESHOLD 0x20 + 4n: lower [11:0], upper [23:12], signed deci-C; v2 clamps trips to -40..120 C | TSV2 | spec; the readout's decode is verified on SM8750 (§2) |
+| Thresholds | TM_Sn_UPPER_LOWER_THRESHOLD 0x20 + 4n: lower [11:0], upper [23:12], signed deci-C; v2 clamps trips to -204..204 C | TSV2 | spec; the readout's decode is verified on SM8750 (§2) |
 | Semantics | a threshold is violated while TM_Sn_STATUS bit 17 (LOWER) / 18 (UPPER) is set (Linux reads those, not 0x08); enable = mask bit 0; disable = mask bit 1, then the clear bit 1 and 0; set_trips writes the window, then unmasks; before system suspend every lower interrupt masked, the upper ones armed (08e750858038) | TSV2 | spec |
 | Delivery | ArmCpu's `armcpu_spi_attach` (INTID = SPI + 32: 803-806), level, routed to the boot CPU, priority 0xa0, one handler per INTID, no detach and no mask (a storm is stopped with GICD_ICENABLER) | PI | verified on the tablet (47 sensors armed, interrupts delivered, 0 misses, 2026-12-23) |
 
@@ -724,7 +724,7 @@ specification only); PI = `docs/power-irq.md` §2.1.
 | `start` | - | the first pass, and the first after a system wake |
 | `irq` | at once | a threshold interrupt |
 | `trip` | `piano-thermal-fast-ms` (5 ms; Linux's passive polling) | a polled trip is reached, a cluster is thermally limited, or a reading is past its window and its interrupt has not come |
-| `guard` | 100 ms; 50 ms while any trip is reached | a core works (busiest core from 200 ‰ until under 150 ‰), the interrupt path is not proven (off, starting, a controller not trusted), a sensor has no reading, the boot boost, or the polled governor |
+| `guard` | 100 ms; 50 ms while any trip is reached | a core or the GPU works (the busiest core, or the GPU's load, from 200 ‰ until under 150 ‰), the interrupt path is not proven (off, starting, a controller not trusted), a sensor has no reading, the boot boost, or the polled governor |
 | `rest` | 5 s (`piano-thermal-irq-poll-ms`) | none of the above |
 
 A scheduler event is an input of the clock and of the DDR vote, never a reason to read the sensors: a sweep is due at an interrupt
@@ -783,11 +783,12 @@ of the older ones found. CPU idle and cluster power collapse do not touch the TS
 | a limit's reaction, interrupts that work | 0.1 ms after the crossing |
 | every interrupt lost, random temperatures and load | 5.1 ms with a polled trip reached, 52 with any trip reached, 106 under load; before (100 ms sweep and its 12.5 ms leeway): 112.5 |
 | every interrupt lost, 95 C reached at 220 C/s | acted on within 62.7 ms (before: 66.0) |
-| every interrupt lost, no core at work | up to 3.7 s for a zone heated by something other than the CPUs; 95 ms once the heartbeat has found the line dead (at most 12.5 s in the test, 4 x 5.6 s by construction) |
+| the GPU at work, no core, interrupts lost | a passive trip beside it acted on within 4.5 ms (its warm trip had brought the faster guard) |
+| nothing at work, interrupts lost | up to 3.7 s (5.6 s by construction); 95 ms once the heartbeat has found the line dead (within 12.5 s in the test, 4 x 5.6 s by construction) |
 
-  The last row is the price of a rest without a timer, and the one case that is slower than before: it takes a dead line, every core
-  under 20 % busy, and another heater. The ladder's cut and the critical halt then come from the rest sweep or from the heartbeat's
-  finding, not from the 100 ms sweep. The hardware's own critical reset is untouched by it.
+  The last row is the price of a rest without a timer and the one case that is slower than before. It takes a line that died in the
+  last seconds and a zone that heats with every core and the GPU under 20 % (or in the first 5.6 s of a GPU load that no core's
+  load announces). The CPU ladder and the GPU's own governor (PianoA830) are not in it; Policy's passive step and critical halt are.
 - `test_thermal_events.py --mutants`: one fault at a time (a scheduler event that brings a sweep, no guard, a window that does not
   move, no heartbeat, ...); each must be found.
 

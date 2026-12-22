@@ -25,6 +25,7 @@
 #include "Trips.h"
 #include "../PianoPower/CpuIcc.h"
 #include "../include/PianoDarkIdle.h"
+#include "../include/PianoGpuLoad.h"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -205,6 +206,9 @@ static void hookWoke() { gMachine->woke(); }
 static void hookSleep(uint32_t ms, const volatile bool *stop, uint32_t epoch);
 }  // namespace irq
 
+static uint32_t gGpuLoad;                    // per mille of the last DCVS window
+uint64_t adreno830_dcvs_load() { return PianoGpuLoad{gGpuLoad, gGpuLoad}.pack(nowNs()); }
+
 #include "SchedulerCallbacks.inc"
 #define THERMAL_EVENTS_GLOBALS
 #include "thermal_events.inc"               // adaptiveGovernor .. domainBusy
@@ -296,7 +300,7 @@ class PianoThermal {
 
   PollLoop poll_;
   SweepClock sweeps_;
-  CoreAtWork atWork_;
+  AtWork atWork_, gpuAtWork_;
   trips::Limits limitsUsed_;
   trips::Table trips_;
   trips::State reached_;
@@ -410,6 +414,7 @@ struct World {
     gLaunchNs = gInputNs = 0;
     gIrqOn = true;
     gCpuDark = 0;
+    gGpuLoad = 0;
     gProfileNow = uint32_t(Profile::performance);
     gPropJunction = gGpuFloorMhz = gMeasureReq = 0;
     gCpuHotC = 95;
@@ -1237,6 +1242,41 @@ static void testLostAtRest()
   CHECK(noticed && noticed <= 4 * 5625 * kMs + 100 * kMs);
 }
 
+// The GPU at work and no core: the guard runs, so a zone beside it that passes its trip on a dead line is acted on as before. The
+// guard ends with the GPU's work.
+static void testLostUnderGpu()
+{
+  uint64_t worst = 0;
+  for (unsigned seed = 0; seed < 40; ++seed) {
+    World w(7500 + seed);
+    const uint64_t dead = nowNs() + 2 * kSec, work = dead + w.rng() % 5000 * kMs, start = work + 5 * kSec + 700 * kMs + w.rng() % 500 * kMs;
+    const unsigned c = 3, z = w.rng() % kMap[c].count;     // nothing there but Policy reads
+    const int32_t passive = passiveOf(kMap[c].sensors[z]);
+    uint64_t crossed = 0, acted = 0;
+    unsigned guards = 0;
+    w.script = [&](uint64_t at) {
+      gGpuLoad = at >= work && !acted ? 900 : 0;
+      if (at >= dead) w.model.ctl[c].deliver = false;
+      const int32_t t = at < start || acted ? 500 : 500 + int32_t((at - start) / (2 * kMs));   // 50 C/s
+      w.model.ctl[c].temp[z] = t;
+      if (!crossed && t >= passive) crossed = at;
+    };
+    w.onSweep = [&](Sweep why) {
+      if (crossed && !acted && w.thermal->monitor_.deci(c, z) >= passive) {
+        acted = nowNs();
+        worst = std::max(worst, acted - crossed);
+        CHECK(w.thermal->policy_.state() >= State::passive);
+      }
+      guards += acted && nowNs() > acted + kSec && why == Sweep::guard;
+    };
+    w.go(start - nowNs() + 4 * kSec);
+    CHECK(acted);
+    if (w.machine.trusted()) CHECK(!guards);
+  }
+  std::printf("  the GPU at work, no core, interrupts lost: a passive trip acted on after at most %.1f ms\n", worst / 1e6);
+  CHECK(worst && worst <= 6 * kMs + kPass);                // the warm trip under it brought the 50 ms guard, the approach the 5 ms sweeps
+}
+
 // The ladder over the trip: the same steps as Step 89's worker took over the same temperatures, both reading every 5 ms.
 static void testLadder()
 {
@@ -1599,7 +1639,7 @@ int main(int argc, char **argv)
     std::function<void()> run;
   } scenes[] = {
       {"stream", testStream}, {"desktop", testDesktop}, {"app", testApp}, {"step", testLoadStep}, {"board", testBoard}, {"events", testEvents},
-      {"ramp", testLostRamp}, {"rest", testLostAtRest}, {"ladder", testLadder}, {"sleep", testSleep}, {"publish", testPublish},
+      {"ramp", testLostRamp}, {"rest", testLostAtRest}, {"gpu", testLostUnderGpu}, {"ladder", testLadder}, {"sleep", testSleep}, {"publish", testPublish},
       {"off", testNoInterrupts}, {"polled", testPolledGovernor}, {"boost", testBootBoost}, {"limit", testLimitMoves}, {"critical", testCritical},
       {"readings", testLostReadings},
       {"works", [&] { testLimits(World::Path::works, seeds); }}, {"lost", [&] { testLimits(World::Path::lost, seeds); }},

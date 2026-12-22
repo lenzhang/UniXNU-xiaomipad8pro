@@ -35,7 +35,7 @@ inline const char *sweepName(Sweep s)
 
 struct SweepNeed {
   bool trip = false;    // poll: see above
-  bool guard = false;   // a core at work, a sensor without a reading, or an interrupt path that is not proven
+  bool guard = false;   // a core or the GPU at work, a sensor without a reading, or an interrupt path that is not proven
   bool warm = false;    // some trip is reached
 };
 
@@ -109,12 +109,12 @@ class SweepClock {
   SweepNeed need_;
 };
 
-// The guard's load reason: a core at work. From the DDR vote's first tier (200 per mille, the first level a load event reports;
-// Schedutil.h LoadArm) until every core is under 150, so that a load that sits at the line does not start the guard over and over.
-class CoreAtWork {
+// The guard's load reason: a core at work, or the GPU. From the DDR vote's first tier (200 per mille, the first level a load event
+// reports; Schedutil.h LoadArm) until it is under 150, so that a load that sits at the line does not start the guard over and over.
+class AtWork {
  public:
   static constexpr uint32_t kOnPermille = 200, kOffPermille = 150;
-  bool update(uint32_t busiest) { return on_ = busiest >= (on_ ? kOffPermille : kOnPermille); }
+  bool update(uint32_t permille) { return on_ = permille >= (on_ ? kOffPermille : kOnPermille); }
   bool on() const { return on_; }
 
  private:
