@@ -20,13 +20,60 @@ static_assert(NativeAdrenoReturnNotResponding==kIOReturnNotResponding && NativeA
 #if defined(kIOReturnNotPermitted)
 static_assert(NativeAdrenoReturnNotPermitted==kIOReturnNotPermitted,"NativeAdreno status codes are IOReturn.h's");
 #endif
-/* The client ranges a recovery or a fault names, bit r for range r (NativeAdrenoSubmit.h's NativeAdrenoSubmitRanges, the publish shell's
- * connection slots). UniXNU-piano (2026-11-22, GPU-SLOTS): 64 bits on macOS (64 slots), 32 upstream. */
-#ifdef ADRENO830_MACOS
-typedef uint64_t NativeAdrenoRangeMask;
-#else
-typedef uint32_t NativeAdrenoRangeMask;
-#endif
+/* The client ranges a recovery or a fault names (range r is the publish shell's place r), one entry per job. UniXNU-piano (2026-12-23,
+ * W-091): it was a mask with one bit per place, which capped the places at 64. The jobs in flight are bounded by the ring
+ * (NativeAdrenoSubmitJobs), so this set is too, whatever the number of places. Comparisons are between the ranges named. */
+enum : uint32_t {NativeAdrenoRangesMax=76};
+class NativeAdrenoRanges final {
+    uint16_t count_=0,range_[NativeAdrenoRangesMax]={};
+    constexpr bool covers(const NativeAdrenoRanges &other) const
+    {
+        for(uint32_t i=0;i<other.count_;++i)if(!has(other.range_[i]))return false;
+        return true;
+    }
+public:
+    /* False when the set is full or the range does not fit an entry: nothing is added then. */
+    constexpr bool add(uint32_t range)
+    {
+        if(count_>=NativeAdrenoRangesMax || range>UINT16_MAX)return false;
+        range_[count_++]=uint16_t(range);
+        return true;
+    }
+    /* The entries that name range: its jobs. */
+    constexpr uint32_t jobs(uint32_t range) const
+    {
+        uint32_t n=0;
+        for(uint32_t i=0;i<count_;++i)if(range_[i]==range)++n;
+        return n;
+    }
+    constexpr bool has(uint32_t range) const {return jobs(range)!=0;}
+    /* The one range every entry names; UINT32_MAX for an empty set or several ranges. */
+    constexpr uint32_t only() const {return count_ && jobs(range_[0])==count_?range_[0]:UINT32_MAX;}
+    constexpr explicit operator bool() const {return count_!=0;}
+    /* f(range) once for every range named, in the order of its first job. */
+    template<class F> void each(F f) const
+    {
+        for(uint32_t i=0;i<count_;++i) {
+            uint32_t first=0;
+            while(range_[first]!=range_[i])++first;
+            if(first==i)f(uint32_t(range_[i]));
+        }
+    }
+    constexpr bool operator==(const NativeAdrenoRanges &other) const {return covers(other) && other.covers(*this);}
+    constexpr NativeAdrenoRanges operator|(const NativeAdrenoRanges &other) const
+    {
+        NativeAdrenoRanges both=*this;
+        for(uint32_t i=0;i<other.count_;++i)(void)both.add(other.range_[i]);
+        return both;
+    }
+};
+/* The set of one range. */
+static inline constexpr NativeAdrenoRanges NativeAdrenoRangeBit(uint32_t range)
+{
+    NativeAdrenoRanges one;
+    (void)one.add(range);
+    return one;
+}
 
 /* Monotonic fault and suspend counters of ONE connection, for Turnip's device_check_status and device_get_suspend_count (GetStatus).
  * Turnip compares the fault count with the value it saw last: a change means its context is lost (vk_device_set_lost). Counts are

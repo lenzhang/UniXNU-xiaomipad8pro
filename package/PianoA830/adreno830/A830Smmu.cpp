@@ -365,12 +365,14 @@ IOReturn A830Smmu::programContext(unsigned cb,const ArmSmmu4KContextImage &image
     ArmSmmu4KContextImage want=image;
     want.ttbr1=ttbr1;
     if(annibale_) {
-        /* kernel-sequences 7.4 for both banks. TCR T0SZ 25 walks the kit's tables unchanged: they start at level 1 from the
-         * same root page, whose 512 slots the kit writes (only 0..3 used), so the IOVAs between 4 GiB and 512 GiB stay
-         * invalid. TCR has no TTBR1 walk fields (EPD1 alone closes the upper region), so TTBR1 is 0 and the design's guard
+        /* kernel-sequences 7.4 for both banks. TCR T0SZ 25 walks the kit's tables unchanged up to a 39-bit input: they start at
+         * level 1 from the same root page, whose 512 slots the kit writes, so the IOVAs past the context's own input up to 512 GiB
+         * stay invalid. A wider context (UniXNU-piano, W-091: the GPU's 48 bits, IDR2.UBS) has a level-0 root and takes its own T0SZ,
+         * as Linux does. TCR has no TTBR1 walk fields (EPD1 alone closes the upper region), so TTBR1 is 0 and the design's guard
          * table is not used (kernel-sequences 14 #11: the guard only goes with the design TCR). Our PTEs use MAIR indexes 0
          * and 1 only, the same bytes in both MAIR0 values. No CFIE: faults are polled. */
-        want.sctlr=A830SmmuAnnibaleSctlr;want.tcr=A830SmmuAnnibaleTcr;want.ttbr1=0;
+        const uint32_t t0sz=image.tcr&A830SmmuTcrT0szMask,annibale=A830SmmuAnnibaleTcr&A830SmmuTcrT0szMask;
+        want.sctlr=A830SmmuAnnibaleSctlr;want.tcr=(A830SmmuAnnibaleTcr&~A830SmmuTcrT0szMask)|(t0sz<annibale?t0sz:annibale);want.ttbr1=0;
         want.mair0=A830SmmuAnnibaleMair0;want.mair1=0;
     } else if(ttbr1&kPhysMask)want.tcr=tcrWithUpper(image.tcr);
     /* Terminate the failing access and let later accesses proceed even while FSR is pending. */

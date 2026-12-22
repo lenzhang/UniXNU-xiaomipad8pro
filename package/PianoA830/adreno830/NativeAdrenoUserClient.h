@@ -5,6 +5,7 @@
 #include "NativeAdrenoSubmit.h"
 #include "NativeAdrenoTimer.h"
 #include "NativeAdrenoStatus.h"
+#include "NativeAdrenoBlocks.h"
 #include "NativeAdrenoHandleIndex.h"
 #include "NativeAdrenoSurfaceFence.h"
 #include "NativeAdrenoSurfaceSync.h"
@@ -38,7 +39,8 @@ public:
  * the submit object's Memory lock (a BO outside the pool takes no lock: its pages are its own), the submit object under its Ring
  * lock (NativeAdrenoSubmitLocks), the VM under its own lock.
  * Up to NativeAdrenoClientMaxObjects live objects; the submit object's job-slot policy applies (ARCHITECTURE 5.4). */
-/* open() sizes the connection tables with the power of two selected by NativeAdrenoClientObjectsFor. */
+/* open() takes the bound, a power of two; the tables grow to it by NativeAdrenoClientMinObjects objects at a time (UniXNU-piano 2026-12-23,
+ * W-091: a connection held 5 MiB of wired tables for its 16384 objects from its open on, and most hold a few). */
 enum : size_t {NativeAdrenoClientMinObjects=256,NativeAdrenoClientContiguousFirstBytes=65536};
 /* A BO outside the pool asks for one contiguous run from NativeAdrenoClientContiguousFirstBytes (scattered pages cost a span each) up to
  * NativeAdrenoClientContiguousMaxBytes, and after a failure no request of that size or larger asks for NativeAdrenoClientContiguousBackoffUs,
@@ -56,9 +58,8 @@ enum : uint32_t {NativeAdrenoClientSlotQuarantine=4096};
 extern "C" volatile uint32_t native_adreno_slot_handles;
 /* Below full coherence, 1 (default) write-combines user BOs. At level 2 the CPU view stays cached. */
 extern "C" volatile uint32_t native_adreno_wc_enabled;
-/* {count, last size KiB, last end MiB} of the BoMaps refused for falling outside the client's window, one row per submit range (the
- * publish shell's connection slot); the shell's once-a-second tick sums the counts for the ramoops meter line (M14 P0). */
-extern "C" volatile uint32_t native_adreno_window_overflow[NativeAdrenoSubmitRanges][3];
+/* {count, last size KiB, last end MiB} of the BoMaps refused for falling outside a client's window, for the ramoops meter line (M14 P0). */
+extern "C" volatile uint32_t native_adreno_window_overflow[3];
 /* Per-surface GPU fence (NativeAdrenoSurfaceFence.h): the write sets of every client's submits; PianoA830's "native-adreno-surface-fences" reads it. */
 extern "C" NativeAdrenoSurfaceFenceTable native_adreno_surface_fence_table;
 /* The display hand-off scanout (memory type 0x5343) as one task maps it (M9, ARCHITECTURE 5.3.2): [start, start + bytes) in task,
@@ -141,16 +142,17 @@ class NativeAdrenoUserClient final {
          * the free goes through although later jobs are outstanding. 0: no free waiting. A refused park keeps none: the object
          * stays its user's (parkEntries). */
         uint32_t retire_fence=0;
+        uint32_t index=0,next_free=0;   /* this entry's place in entries_; the next freed slot's index + 1 (0: the newest) */
         unsigned permissions=0,writeback=0,shareability=0;
         char metadata[NativeAdrenoAbiMetadataBytes]{};
     };
-    /* Allocated at open(), all-zero is the free state. */
-    Entry *entries_=nullptr;
+    /* All-zero is the free state. entry_count_ is the bound open() was given; the blocks come as fresh_ reaches them. */
+    NativeAdrenoBlocks<Entry,uint32_t(NativeAdrenoClientMinObjects)> entries_;
     size_t entry_count_=0;
     NativeAdrenoHandleIndex<NativeAdrenoClientMaxObjects> index_;   /* live handle -> its entries_ index */
-    /* FIFO of freed slots (entry indices) and the slots never handed out yet: fresh_ is the first of them. */
-    uint32_t *fifo_=nullptr;
-    size_t fifo_head_=0,fifo_count_=0,fresh_=0,live_=0;
+    /* FIFO of freed slots, linked through the entries (index + 1, 0: none), and the slots never handed out yet: fresh_ is the first. */
+    uint32_t free_oldest_=0,free_newest_=0;
+    size_t fresh_=0,live_=0;
     uint64_t allocations_=0,early_reuses_=0;
     /* Bytes of the live objects by kind (ARCHITECTURE 8.4, the MEM row's client figures): own BOs from the BO pool, own BOs outside it
      * (contiguous or scattered fallbacks), imports (task pages and the scanout). Written under the connection's lock, read by the
@@ -255,11 +257,13 @@ public:
     NativeAdrenoUserClient &operator=(const NativeAdrenoUserClient &)=delete;
     /* Mounts one already-qualified context. input/output bits describe the GPU address space and the SMMU output range (IDR2.OAS, 36
      * on SM8750) and are reported, never guessed; output_bits also bounds every BO's physical address. objects: the most live objects
-     * (a power of two from NativeAdrenoClientMinObjects to NativeAdrenoClientMaxObjects; its tables are allocated here). */
+     * (a power of two from NativeAdrenoClientMinObjects to NativeAdrenoClientMaxObjects; the tables grow to it as objects come). */
     IOReturn open(uint32_t abi_version,NativeAdrenoVm *,NativeAdrenoSubmit *,
         NativeAdrenoRing *,uint32_t input_bits,uint32_t output_bits,size_t objects=NativeAdrenoClientMaxObjects);
     /* The objects this connection can hold (0 while closed). */
     size_t capacity() const {return entry_count_;}
+    /* Bytes of the object table and the handle index now. */
+    size_t tableBytes() const {return entries_.bytes()+index_.bytes();}
     /* One client of several on the same VM, submit object and ring: its queue range (queue_base a multiple of NativeAdrenoAbiMaxQueues) and
      * GPU address window (4 KiB aligned, inside the input range; bytes 0 = unrestricted). Only while open with no live object or job. */
     IOReturn setScope(uint32_t queue_base,uint64_t window_start,uint64_t window_bytes);

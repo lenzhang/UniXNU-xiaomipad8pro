@@ -22,7 +22,6 @@
 namespace nativereclaim {
 enum : uint32_t {LevelNormal=0,LevelWarning=1,LevelUrgent=2,LevelCritical=3};
 enum : uint64_t {QuietNormalUs=UINT64_C(10000000),QuietWarningUs=UINT64_C(1000000)};
-enum : unsigned {MaxClients=64};   /* the publish shell's NativeAdrenoMaxClients */
 enum : uint32_t {ReasonShortage=0x2};   /* the KPI's PIANO_VM_PRESSURE_WIRED_SHORTAGE (the shell checks the two agree) */
 enum : uint8_t {StepCache=1,StepBackground=2,StepRenderServer=4,StepAll=7};   /* a pass names the steps it runs */
 struct Client {unsigned slot,id;uint64_t last_activity_us;bool render_server;};
@@ -51,21 +50,33 @@ inline uint64_t released(uint64_t purged_before,uint64_t parked_before,uint64_t 
 inline bool parks(const Client &client,uint64_t quiet_before,uint8_t steps=StepAll)
 {return client.last_activity_us<=quiet_before && (client.render_server?(steps&StepRenderServer)!=0:(steps&StepBackground)!=0);}
 
-/* In place: by last activity, the quietest first (equal activities keep their order); the render server after every other
+/* Whether a comes before b: by last activity, the quietest first (equal activities by place); the render server after every other
  * connection whatever its activity. */
-inline void order(Client *clients,unsigned count)
+inline bool before(const Client &a,const Client &b)
 {
-    for(unsigned i=1;i<count;++i) {
-        const Client candidate=clients[i];
-        unsigned at=i;
-        while(at) {
-            const Client &before=clients[at-1];
-            if(before.render_server==candidate.render_server?before.last_activity_us<=candidate.last_activity_us:!before.render_server)
-                break;
-            clients[at]=before;
-            --at;
+    if(a.render_server!=b.render_server)return b.render_server;
+    if(a.last_activity_us!=b.last_activity_us)return a.last_activity_us<b.last_activity_us;
+    return a.slot<b.slot;
+}
+/* In place, into that order; clients is anything indexed by a number (an array, the shell's growing table). A heap sort: the pressure
+ * pass runs this, so it needs no memory and its time stays small with thousands of connections. */
+template<class Clients> inline void order(Clients &&clients,unsigned count)
+{
+    const auto sink=[&](unsigned at,unsigned end) {
+        const Client moving=clients[at];
+        for(unsigned child;(child=2*at+1)<end;at=child) {
+            if(child+1<end && before(clients[child],clients[child+1]))++child;
+            if(!before(moving,clients[child]))break;
+            clients[at]=clients[child];
         }
-        clients[at]=candidate;
+        clients[at]=moving;
+    };
+    for(unsigned at=count/2;at;)sink(--at,count);
+    for(unsigned end=count;end>1;) {
+        --end;
+        const Client last=clients[0];
+        clients[0]=clients[end];clients[end]=last;
+        sink(0,end);
     }
 }
 }

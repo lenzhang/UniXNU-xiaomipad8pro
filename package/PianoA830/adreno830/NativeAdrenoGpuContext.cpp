@@ -32,8 +32,7 @@ IOReturn NativeAdrenoGpuContext::bringUp(const NativeAdrenoGpuContextConfig &con
     const NativeAdrenoSmmuProgrammer *programmer=config.programmer;
     if(!programmer || config.bank>63 || !config.asid || config.asid>0xffff || config.slot>127 || config.lpac_slot>127 ||
         config.slot==config.lpac_slot || config.sid==config.lpac_sid || config.sid>0x7fff || config.lpac_sid>0x7fff ||
-        (config.aperture_gib!=2 && config.aperture_gib!=4 && config.aperture_gib!=16 && config.aperture_gib!=64 &&
-         config.aperture_gib!=256 && config.aperture_gib!=512) || config.output_bits>48)
+        (!config.paged && config.aperture_gib!=2 && config.aperture_gib!=4 && config.aperture_gib!=16) || config.output_bits>48)
         return kIOReturnBadArgument;
     used_=true;
     IOReturn status=kIOReturnSuccess;
@@ -46,39 +45,25 @@ IOReturn NativeAdrenoGpuContext::bringUp(const NativeAdrenoGpuContextConfig &con
     /* pagani-gpu-va: 16 GiB (8209 table pages, a 34-bit input) by default for 32 client windows, 4 GiB (2053), 2 GiB (1027) as the old
      * fallback (ARCHITECTURE 4.6.1, 6.2). 16 GiB needs IDR2.UBS of 34 bits or more and a 32 MiB contiguous table pool; without either
      * the context takes the 4 GiB aperture, and the publish shell the 4 GiB windows (apertureBytes()). */
-    /* UniXNU-piano (2026-11-22, private GPU-SLOTS.md): pagani-gpu-va=64 (the macOS default) asks for a 64 GiB aperture, 32833 table pages
-     * (128 MiB) with a 36-bit input, for 64 client windows of which 59 are 1 GiB: without IDR2.UBS >= 36 bits or its tables it is the 16
-     * GiB aperture, then 4 GiB, as before. */
-    /* UniXNU-piano (2026-11-25, gpu/slots2, private 20261125-metal4032/ANALYSIS.md): pagani-gpu-va=256 (the macOS default) asks for a
-     * 256 GiB aperture with a 38-bit input in paged mode only (tables on demand: the space costs table pages for what it maps; the
-     * root stays a level-1 table, 256 of its 512 slots, which the annibale TCR's T0SZ 25 walks unchanged). Without paged mode, or
-     * without IDR2.UBS >= 38 bits, it is the 64 GiB request with its fallbacks. */
-    /* UniXNU-piano (2026-12-10, gpu/va512): pagani-gpu-va=512 (the macOS default) asks for a 512 GiB aperture with a 39-bit input in paged
-     * mode only: 48 ordinary client windows of 10 GiB. No page-table walk changes: the root stays a level-1 table, now all 512 of its
-     * slots, which the annibale TCR's T0SZ 25 (a 39-bit input) already walks, and ArmSmmu4KPaged keeps a level-1 root up to 39 bits.
-     * Without paged mode, or without IDR2.UBS >= 39 bits, it is the 256 GiB request (38 bits, paged), then the chain above:
-     * 512 -> 256 -> 64 -> 16 -> 4 GiB. */
-    const bool widest512=config.aperture_gib==512 && config.paged && smmuInputBits(programmer->id2)>=39;
-    const bool widest=(config.aperture_gib==256 || config.aperture_gib==512) && config.paged && smmuInputBits(programmer->id2)>=38;
-    const bool wider=(config.aperture_gib==64 || config.aperture_gib==256 || config.aperture_gib==512) && smmuInputBits(programmer->id2)>=36;
-    const bool wide=(config.aperture_gib==16 || config.aperture_gib==64 || config.aperture_gib==256 || config.aperture_gib==512) &&
-        smmuInputBits(programmer->id2)>=34;
-    aperture_=config.aperture_gib==2?uint64_t(GpuApertureBytes2G):widest512?uint64_t(GpuApertureBytes512G):
-        widest?uint64_t(GpuApertureBytes256G):wider?uint64_t(GpuApertureBytes64G):wide?uint64_t(GpuApertureBytes16G):uint64_t(GpuApertureBytes);
-    size_t pages=config.aperture_gib==2?TablePages2G:wider?TablePages64G:wide?TablePages16G:TablePages;
+    /* UniXNU-piano (2026-12-23, W-091): in paged mode the aperture is all the SMMU can take (48 bits on SM8750, a level-0 root): the
+     * clients' places end where the hardware does (NativeAdrenoPlaces.h), not at a size chosen here. */
+    const unsigned input=smmuInputBits(programmer->id2);
+    const bool wide=config.aperture_gib==16 && input>=34;
     paged_=config.paged;
-    if(!status && paged_)pages=0;
+    aperture_=config.aperture_gib==2?uint64_t(GpuApertureBytes2G):wide?uint64_t(GpuApertureBytes16G):uint64_t(GpuApertureBytes);
+    size_t pages=config.aperture_gib==2?TablePages2G:wide?TablePages16G:TablePages;
+    if(paged_) {
+        pages=0;aperture_=UINT64_C(1)<<input;
+        if(!input)status=kIOReturnUnsupported;
+    }
     if(!status && !paged_) {
         status=tables_.allocate(pages*0x1000,bits,true,pages*0x1000);
-        if(status && wider && !tables_.quarantined()) {
-            aperture_=GpuApertureBytes16G;pages=TablePages16G;
-            status=tables_.allocate(pages*0x1000,bits,true,pages*0x1000);
-        }
         if(status && wide && !tables_.quarantined()) {
             aperture_=GpuApertureBytes;pages=TablePages;
             status=tables_.allocate(pages*0x1000,bits,true,pages*0x1000);
         }
     }
+    input_bits_=paged_?input:aperture_>GpuApertureBytes?34u:32u;
     report->table_pages=uint32_t(pages);
     if(!status)status=NativeAdrenoPrepareGuardTable(&guard_,bits);
     /* The kernel buffers: contiguous, zeroed, then write-combined for every CPU mapping (barriers only from here on). */
@@ -95,16 +80,7 @@ IOReturn NativeAdrenoGpuContext::bringUp(const NativeAdrenoGpuContextConfig &con
             pc.alias_scratch=alias_scratch_;pc.alias_scratch_entries=AliasScratchEntries;
             uint64_t root=0;
             status=vm_.preparePaged(pc,&root);
-            /* UniXNU-piano (gpu/slots2; gpu/va512): the aperture's fallback chain, 512 -> 256 -> 64 -> 16 -> 4 GiB, for a paged space the VM refused
-             * (its undo leaves it preparable again); the S3/S9 note "gpu aperture GiB" names the aperture built, as for the pools. */
-            while(status && config.aperture_gib!=2 && aperture_>GpuApertureBytes) {
-                aperture_=aperture_>GpuApertureBytes256G?uint64_t(GpuApertureBytes256G):aperture_>GpuApertureBytes64G?
-                    uint64_t(GpuApertureBytes64G):aperture_>GpuApertureBytes16G?uint64_t(GpuApertureBytes16G):uint64_t(GpuApertureBytes);
-                pc.input_bits=inputBits();pc.aperture=aperture_;
-                status=vm_.preparePaged(pc,&root);
-            }
-            /* The leaf budget is the live kit's mapping bound (prepare); a paged space has no fixed leaves, and 256 GiB of them would
-             * be past MaxLeaves (512 GiB of them even more): the bound stays at most MaxLeaves (16777216, the 64 GiB aperture's). */
+            /* The leaf budget is the live kit's mapping bound (prepare); a paged space has no fixed leaves. */
             const size_t leaves=size_t(aperture_/4096)<size_t(NativeAdrenoSmmuContext::MaxLeaves)?size_t(aperture_/4096):
                 size_t(NativeAdrenoSmmuContext::MaxLeaves);
             if(!status)status=smmu_.preparePaged(root,aperture_,leaves,config.bank,config.asid,4000,bits,inputBits());

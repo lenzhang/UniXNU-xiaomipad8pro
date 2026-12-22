@@ -92,7 +92,7 @@ enum : uint64_t {
     /* UniXNU-piano (GPU-PAGED P1b): one tick's trim work under the VM lock, and the bytes of one step (64 level-3 tables) */
     NativeAdrenoVmPagedTrimBudgetUs=500,NativeAdrenoVmPagedTrimSlice=UINT64_C(128)<<20};
 struct NativeAdrenoVmPagedConfig {
-    unsigned input_bits=36,output_bits=40;   /* the context's: 36 bits = the 64 GiB aperture */
+    unsigned input_bits=48,output_bits=40;   /* the context's */
     uint64_t aperture=0;                     /* the space is [0, aperture) */
     size_t table_cap_pages=NativeAdrenoVmPagedTableCap;
     uint32_t *alias_scratch=nullptr;size_t alias_scratch_entries=0;   /* the cross-class alias index of imports */
@@ -227,6 +227,7 @@ class NativeAdrenoVm final {
         size_t trim_count=0;
         bool sweep=false;                                  /* every pending slot was taken: the tick sweeps the space */
         uint64_t sweep_cursor=0;
+        uint64_t mapped_end=0;                             /* the end of the highest mapping there ever was: no table is past it */
         uint64_t retired[NativeAdrenoVmPagedTrimBatch]{};
         NativeAdrenoVmPagedStats stats{};
         size_t short_pages=0;                              /* table pages the last refused map lacked (0: another reason) */

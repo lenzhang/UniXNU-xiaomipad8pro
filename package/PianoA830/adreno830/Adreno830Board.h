@@ -36,7 +36,10 @@ enum Adreno830Knob : uint32_t {
     Adreno830KnobStop,Adreno830KnobStatus,Adreno830KnobAsync,Adreno830KnobRails,Adreno830KnobDdrBoot,Adreno830KnobDdrFloor,
     Adreno830KnobActlr,Adreno830KnobCoherent,Adreno830KnobDcvs,Adreno830KnobDcvsMin,Adreno830KnobDcvsMax,Adreno830KnobPerf,
     Adreno830KnobLlcc,Adreno830KnobSpeedbin,Adreno830KnobAcd,Adreno830KnobHfi,Adreno830KnobDiag,Adreno830KnobQmp,
-    Adreno830KnobCohtest,Adreno830KnobVa,
+    Adreno830KnobCohtest,
+#ifndef ADRENO830_MACOS   /* paged: the aperture is the SMMU's whole input range, nothing to choose */
+    Adreno830KnobVa,
+#endif
     /* M13 single-variable switches the design leaves unnamed (IMPLEMENTATION_PLAN M13 c, e, f; ARCHITECTURE 4.4.2, 4.17):
      * all default to the design's P0 (no slumber, no IFPC, no CX_AHB timeout detection). */
     Adreno830KnobSlumber,Adreno830KnobIfpc,Adreno830KnobAhbTimeout,
@@ -101,7 +104,10 @@ struct Adreno830Board {
     uint32_t flags;                                  /* Adreno830Knob bits and Adreno830BoardFlag*: boot arguments given */
     struct Adreno830Knobs {uint32_t stop,status,async,rails,ddr_boot,ddr_floor,actlr,coherent,
                            dcvs,dcvs_min_mhz,dcvs_max_mhz,perf,llcc,speedbin,acd,hfi,diag,
-                           qmp,cohtest,va,
+                           qmp,cohtest,
+#ifndef ADRENO830_MACOS
+                           va,
+#endif
                            slumber,ifpc,ahbto,          /* slumber 0 off, 1 P1 full, 2 P1 keeping CX; ifpc 0/1 (P2); ahbto 0/1 */
                            profile,hwsched,             /* profile A830Profile* (0/1); hwsched 0 (reserved) */
                            trace,                       /* 0 off, 1 bring-up trace (default), 2 every access */
@@ -144,7 +150,9 @@ inline constexpr struct {const char *name;Adreno830KnobField field;} Adreno830Kn
     {"pagani-gpu-diag",&Adreno830Board::Adreno830Knobs::diag},
     {"pagani-gpu-qmp",&Adreno830Board::Adreno830Knobs::qmp},
     {"pagani-gpu-cohtest",&Adreno830Board::Adreno830Knobs::cohtest},
+#ifndef ADRENO830_MACOS
     {"pagani-gpu-va",&Adreno830Board::Adreno830Knobs::va},
+#endif
     {"pagani-gpu-slumber",&Adreno830Board::Adreno830Knobs::slumber},
     {"pagani-gpu-ifpc",&Adreno830Board::Adreno830Knobs::ifpc},
     {"pagani-gpu-ahbto",&Adreno830Board::Adreno830Knobs::ahbto},
@@ -174,12 +182,9 @@ static inline void Adreno830KnobDefaults(Adreno830Board::Adreno830Knobs *knobs)
     /* Probe both write paths. S8 still caps coherence at the measured level. */
     knobs->cohtest=1;
     knobs->stop=Adreno830StopNever;knobs->status=1;knobs->rails=1;knobs->ddr_boot=11;knobs->ddr_floor=11;knobs->actlr=0x303;
-    knobs->dcvs=1;knobs->dcvs_min_mhz=160;knobs->dcvs_max_mhz=734;knobs->perf=2;knobs->va=16;
-#ifdef ADRENO830_MACOS
-    /* UniXNU-piano (2026-12-10, gpu/va512): the 512 GiB aperture (39-bit input, paged mode only), 48 ordinary client windows of 10 GiB;
-     * falls back to 256 (2026-11-25, gpu/slots2: 4 GiB ordinary windows), 64 (2026-11-22: 1 GiB ordinary windows), 16, then 4 GiB.
-     * pagani-gpu-va=256 and =64 stay the A/B switches. */
-    knobs->va=512;
+    knobs->dcvs=1;knobs->dcvs_min_mhz=160;knobs->dcvs_max_mhz=734;knobs->perf=2;
+#ifndef ADRENO830_MACOS
+    knobs->va=16;
 #endif
     knobs->profile=A830ProfileAnnibale;knobs->hwsched=0;knobs->trace=1;knobs->ttarget=95;knobs->kopt=NativeAdrenoKoptSupported;
 }

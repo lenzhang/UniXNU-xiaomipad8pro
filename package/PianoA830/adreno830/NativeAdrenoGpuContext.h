@@ -21,10 +21,7 @@
 enum : uint64_t {
     GpuSqeIova=0x100000, GpuAqeIova=0x180000, GpuRingIova=0x200000, GpuMemptrsIova=0x300000, GpuPwrupIova=0x301000,
     GpuScratchIova=0x302000, GpuNullGuardBytes=0x100000, GpuGmemIova=0x4000000, GpuGmemBytes=0xC00000,
-    GpuApertureBytes=0x100000000, GpuApertureBytes2G=0x80000000, GpuApertureBytes16G=0x400000000, GpuClientBase=0x20000000,
-    GpuApertureBytes64G=0x1000000000,  /* UniXNU-piano (2026-11-22, GPU-SLOTS): pagani-gpu-va=64, a 36-bit input */
-    GpuApertureBytes256G=0x4000000000, /* UniXNU-piano (2026-11-25, gpu/slots2): pagani-gpu-va=256, a 38-bit input, paged mode only */
-    GpuApertureBytes512G=0x8000000000  /* UniXNU-piano (2026-12-10, gpu/va512): pagani-gpu-va=512, a 39-bit input, paged mode only */
+    GpuApertureBytes=0x100000000, GpuApertureBytes2G=0x80000000, GpuApertureBytes16G=0x400000000, GpuClientBase=0x20000000
 };
 enum : size_t {GpuSqeBytes=0x1C000, GpuAqeBytes=0x7000, GpuRingBytes=0x8000, GpuPageBytes=0x1000};
 enum NativeAdrenoGpuBufferIndex : unsigned {
@@ -37,12 +34,9 @@ struct NativeAdrenoGpuContextConfig {
     unsigned slot,lpac_slot;        /* the surveyed GPU and LPAC slots (preferred 0 and 3) */
     uint16_t sid,lpac_sid;          /* 0, 1 */
     unsigned output_bits;           /* 0: from the programmer's IDR2 (capped at 40) */
-    uint32_t aperture_gib;          /* pagani-gpu-va: 16 (8209 table pages, a 34-bit input; else 4), 4 (2053) or 2 (1027); UniXNU-piano:
-                                     * 64 (32833 table pages, 128 MiB, a 36-bit input; else 16, else 4); gpu/slots2: 256 (the macOS
-                                     * default until gpu/va512: a 38-bit input in paged mode, tables on demand; else 64, 16, 4. Without
-                                     * paged mode 256 asks for 64: the preallocated 256 GiB table would be 512 MiB); gpu/va512: 512 (the
-                                     * macOS default: a 39-bit input in paged mode; else 256, 64, 16, 4) */
-    /* On-demand TTBR0 tables with one record per mapping. */
+    uint32_t aperture_gib;          /* without paged: 16 (pagani-gpu-va; 8209 table pages, a 34-bit input; else 4), 4 (2053) or 2 (1027) */
+    /* UniXNU-piano: on-demand TTBR0 tables with one record per mapping, and with them the SMMU's whole input range (IDR2.UBS: 48 bits on
+     * SM8750, as Linux gives the GPU) as the aperture: an address costs table pages only where something is mapped. */
     bool paged=false;
 };
 class NativeAdrenoGpuContext final {
@@ -54,14 +48,14 @@ class NativeAdrenoGpuContext final {
      * table ranges: AliasScratchEntries whatever the aperture (half the 4 GiB aperture's leaves, an eighth of the 16 GiB one's). */
     uint32_t *alias_scratch_=nullptr;
     uint64_t aperture_=0;
-    unsigned output_bits_=0;
+    unsigned output_bits_=0,input_bits_=0;
     bool ready_=false,used_=false,paged_=false;
 public:
     enum Step : uint32_t {Allocate=1,Prepare,Program,Attach,Lpac,VmAttach,Map,Ready};
     /* 4 GiB with a 32-bit input: 1 L1 + 4 L2 + 2048 L3 pages; 2 GiB: 1 + 2 + 1024; 16 GiB with a 34-bit input: 1 + 16 + 8192, 32 MiB
      * (ARCHITECTURE 4.6.1). The alias scratch holds one entry per range of the smaller compared side: never more than the VM's
      * 262144 table ranges, whatever the aperture. */
-    enum : size_t {TablePages=2053,TablePages2G=1027,TablePages16G=8209,TablePages64G=32833,AliasScratchEntries=size_t(1)<<19};
+    enum : size_t {TablePages=2053,TablePages2G=1027,TablePages16G=8209,AliasScratchEntries=size_t(1)<<19};
     NativeAdrenoGpuContext()=default;
     NativeAdrenoGpuContext(const NativeAdrenoGpuContext &)=delete;
     NativeAdrenoGpuContext &operator=(const NativeAdrenoGpuContext &)=delete;
@@ -74,10 +68,9 @@ public:
     NativeAdrenoVm *vm() {return ready_?&vm_:nullptr;}
     NativeAdrenoSmmuContext &smmu() {return smmu_;}
     uint64_t apertureBytes() const {return aperture_;}
-    /* The input size the context was prepared with: 34 bits for the 16 GiB aperture, else 32 (the publish shell's input_bits).
-     * UniXNU-piano: 36 for the 64 GiB one, 38 for the 256 GiB one (gpu/slots2), 39 for the 512 GiB one (gpu/va512). */
-    unsigned inputBits() const
-    {return aperture_>GpuApertureBytes256G?39u:aperture_>GpuApertureBytes64G?38u:aperture_>GpuApertureBytes16G?36u:aperture_>GpuApertureBytes?34u:32u;}
+    /* The input size the context was prepared with: the SMMU's in paged mode, else 34 bits for the 16 GiB aperture and 32 (the publish
+     * shell's input_bits). */
+    unsigned inputBits() const {return input_bits_;}
     uint64_t guardTable() const {return guard_.spanCount()?guard_.spans()[0].physical:0;}
     unsigned outputBits() const {return output_bits_;}
     bool paged() const {return paged_;}             /* UniXNU-piano: GPU-PAGED P1 */

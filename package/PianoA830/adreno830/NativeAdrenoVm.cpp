@@ -1622,6 +1622,7 @@ IOReturn NativeAdrenoVm::mapPagedLocked(NativeAdrenoMemory *memory,uint64_t iova
         if(p0b_began)NativeAdrenoP0bTime(native_adreno_p0b_map_us[p0b_kind],NativeAdrenoP0bNow()-p0b_began);
     }
     ++pg_->stats.maps;
+    if(iova+bytes>pg_->mapped_end)pg_->mapped_end=iova+bytes;
     if(bytes_>pg_->stats.mapped_peak)pg_->stats.mapped_peak=bytes_;
     record->handle=next_handle_++;*handle=record->handle;index_.insert(record->handle,uint32_t(slot));
     result_.complete=true;return kIOReturnSuccess;
@@ -1666,7 +1667,7 @@ IOReturn NativeAdrenoVm::mapPaged(NativeAdrenoMemory *memory,uint64_t iova,unsig
     }
 }
 /* UniXNU-piano (GPU-PAGED P1b): the unmapped ranges are kept by 2 MiB block (the span of one level-3 table), neighbours merged; with
- * every slot taken the tick sweeps the whole space instead, in slices from a cursor (no whole-tree walk under the lock). */
+ * every slot taken the tick sweeps the space up to the highest address ever mapped instead, in slices from a cursor (no whole-tree walk under the lock). */
 void NativeAdrenoVm::noteTrim(uint64_t iova,uint64_t bytes)
 {
     if(pg_->sweep)return;
@@ -1745,7 +1746,8 @@ IOReturn NativeAdrenoVm::trimTables(size_t *out)
         if(!r.bytes)--pg_->trim_count;
     }
     while(!status && pg_->sweep && !spent()) {
-        const uint64_t end=pg_->config.aperture;
+        const uint64_t slice=NativeAdrenoVmPagedTrimSlice,top=(pg_->mapped_end+slice-1)/slice*slice;
+        const uint64_t end=top<pg_->config.aperture?top:pg_->config.aperture;
         const uint64_t bytes=end-pg_->sweep_cursor>NativeAdrenoVmPagedTrimSlice?NativeAdrenoVmPagedTrimSlice:end-pg_->sweep_cursor;
         if(!step(pg_->sweep_cursor,bytes))break;
         pg_->sweep_cursor+=bytes;

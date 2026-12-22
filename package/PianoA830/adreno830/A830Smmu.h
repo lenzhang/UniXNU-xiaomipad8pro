@@ -34,7 +34,8 @@
 /* The context values of the annibale profile, the same for both banks (kernel-sequences 7.4 steps 9, 12, 14, 15). */
 enum : uint32_t {
     A830SmmuAnnibaleSctlr=0x27u,        /* M | TRE | AFE | CFRE: faults are polled */
-    A830SmmuAnnibaleTcr=0x00803519u,    /* T0SZ 25, IRGN0/ORGN0 WBWA, SH0 inner, TG0 4K, EPD1; T1SZ/TG1 0 */
+    A830SmmuTcrT0szMask=0x3fu,
+    A830SmmuAnnibaleTcr=0x00803519u,    /* T0SZ 25 (a context past 39 bits: its own), IRGN0/ORGN0 WBWA, SH0 inner, TG0 4K, EPD1; T1SZ/TG1 0 */
     A830SmmuAnnibaleMair0=0xF404FF44u,  /* index 0 NC 0x44 and 1 WBRWA 0xFF as in the design, 2 device 0x04, 3 0xF4 */
     A830SmmuAnnibaleTlbSync=1u,         /* the TLBSYNC value K90 wrote */
 };

@@ -4,6 +4,7 @@
 #include <IOKit/IOTypes.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "NativeAdrenoPlaces.h"
 #include "NativeAdrenoStatus.h"
 #include "NativeAdrenoABI.h"
 
@@ -27,6 +28,7 @@ namespace pianodisplay { enum class FenceWake : uint32_t; }
 /* IOUserClient::clientDied and an explicit close both drain the connection's ring jobs. */
 inline constexpr uint32_t NativeAdrenoClientCloseTimeoutUs=2000000;
 
+#ifndef ADRENO830_MACOS
 /* GPU windows of the client slots (ARCHITECTURE 6.2), chosen from the published DeviceInfo VA. Every connection maps into the one GPU
  * address space (one SMMU context), so the windows never overlap (a GPU page fault names its connection by the faulting address) and
  * together they are the aperture's client range, but for the gaps of the 16 GiB table; more slots means smaller windows. 4 GiB aperture (va_start + va_size up to 4 GiB,
@@ -49,18 +51,9 @@ inline constexpr uint32_t NativeAdrenoClientCloseTimeoutUs=2000000;
  * (which then falls back to an OpenGL ES context that does not exist here) took it down: AegirPoster aborted 22 times and
  * KaleidoscopePoster faulted 17 times when the wallpaper gallery opened (run 20261030-144045-m8-full-1). Thirty-two (2026-10-30
  * evening): MobileSMS faulted five times in CI::GLContext::init (run 20261030-213341-island-apps-1), an app the list did not name.
- * Each slot is also a submit range (NativeAdrenoSubmitRanges) with its own reserved job.
- * UniXNU-piano (2026-11-22, private GPU-SLOTS.md): 64 slots on macOS. An installed session (v13.1y3) refused every app opened after 24
- * GPU connections (21 ordinary apps in small slots, 4 kept, large slots 2-3 empty all session: Dock and WallpaperAgent never open a
- * device on 27.3), and Maps ran out of its 320 MiB window: the 64 GiB table below gives 54 ordinary 1 GiB windows. The keep is 2 on
- * macOS (NativeAdrenoListedSmallKeepMacOS) and an ordinary app borrows a free large slot instead of being refused. */
-#ifdef ADRENO830_MACOS
-enum : unsigned {NativeAdrenoMaxClients=64,NativeAdrenoLargeSlots=3,NativeAdrenoListedSmallKeep4G=3,NativeAdrenoListedSmallKeep16G=4,
-                 NativeAdrenoListedSmallKeepMacOS=2};
-#else
+ * Each slot is also a submit range.
+ * UniXNU-piano (2026-12-23, W-091): upstream's (iPadOS) build only; macOS's places are NativeAdrenoPlaceMap's, without a table. */
 enum : unsigned {NativeAdrenoMaxClients=32,NativeAdrenoLargeSlots=3,NativeAdrenoListedSmallKeep4G=3,NativeAdrenoListedSmallKeep16G=4};
-#endif
-struct NativeAdrenoClientWindow {uint64_t start,bytes;};
 inline constexpr NativeAdrenoClientWindow NativeAdrenoClientWindows4G[NativeAdrenoMaxClients]={
     {0x20000000ull,0x60000000ull},
     {0x80000000ull,0x16000000ull},{0x96000000ull,0x16000000ull},{0xAC000000ull,0x16000000ull},
@@ -68,122 +61,6 @@ inline constexpr NativeAdrenoClientWindow NativeAdrenoClientWindows4G[NativeAdre
     {0xE1000000ull,0x07C00000ull},{0xE8C00000ull,0x07C00000ull},{0xF0800000ull,0x07C00000ull},{0xF8400000ull,0x07BFE000ull}};
 inline constexpr NativeAdrenoClientWindow NativeAdrenoClientWindows2G[NativeAdrenoMaxClients]={
     {0x20000000ull,0x40000000ull},{0x60000000ull,0x0AAA9000ull},{0x6AAA9000ull,0x0AAA9000ull},{0x75552000ull,0x0AAA9000ull}};
-#ifdef ADRENO830_MACOS
-/* UniXNU-piano (2026-11-12): macOS's 16 GiB table. The first macOS desktop (run attend4, 24 clients) had WindowServer at 1153 MiB of
- * its 1.5 GiB window and iconservicesagent at 490 MiB of its 512 MiB large one, while no small client passed 77 MiB of its 448: slot 0
- * is now 3.5 GiB (0x20000000 up to 4 GiB), slots 1-3 are 768 MiB, and slots 4-28 are 320 MiB. The tail slot is reserved for one
- * VideoToolbox decoder connection: 1536 MiB minus the 8 KiB aperture guard, sized for eight 4K RGhA/x420 frame pairs.
- * No window crosses a multiple of 4 GiB. */
-inline constexpr unsigned NativeAdrenoDecoderSlot=29;
-inline constexpr char NativeAdrenoDecoderSigningId[]="com.apple.coremedia.videodecoder";
-static inline bool NativeAdrenoDecoderClient(bool platform_binary,const char *signing_id)
-{
-    if(!platform_binary || !signing_id)return false;
-    for(unsigned i=0;i<sizeof NativeAdrenoDecoderSigningId;++i) {
-        if(signing_id[i]!=NativeAdrenoDecoderSigningId[i])return false;
-    }
-    return true;
-}
-inline constexpr NativeAdrenoClientWindow NativeAdrenoClientWindows16G[NativeAdrenoMaxClients]={
-    {0x20000000ull,0xE0000000ull},{0x100000000ull,0x30000000ull},{0x130000000ull,0x30000000ull},{0x160000000ull,0x30000000ull},
-    {0x190000000ull,0x14000000ull},{0x1A4000000ull,0x14000000ull},{0x1B8000000ull,0x14000000ull},{0x1CC000000ull,0x14000000ull},
-    {0x1E0000000ull,0x14000000ull},{0x200000000ull,0x14000000ull},{0x214000000ull,0x14000000ull},{0x228000000ull,0x14000000ull},
-    {0x23C000000ull,0x14000000ull},{0x250000000ull,0x14000000ull},{0x264000000ull,0x14000000ull},{0x278000000ull,0x14000000ull},
-    {0x28C000000ull,0x14000000ull},{0x2A0000000ull,0x14000000ull},{0x2B4000000ull,0x14000000ull},{0x2C8000000ull,0x14000000ull},
-    {0x2DC000000ull,0x14000000ull},{0x300000000ull,0x14000000ull},{0x314000000ull,0x14000000ull},{0x328000000ull,0x14000000ull},
-    {0x33C000000ull,0x14000000ull},{0x350000000ull,0x14000000ull},{0x364000000ull,0x14000000ull},{0x378000000ull,0x14000000ull},
-    {0x38C000000ull,0x14000000ull},{0x3A0000000ull,0x5FFFE000ull}};
-/* UniXNU-piano (2026-11-22, private GPU-SLOTS.md): the 64 GiB aperture's table (pagani-gpu-va=64, the macOS default: a 36-bit input, 32833
- * preallocated table pages; the context falls back to the 16 GiB table above when they cannot be had). Slot 0 WindowServer's 3.5 GiB as
- * in the 16 GiB table (2.41 GB reached on the installed v13.1y3, 2026-11-22); large slot 1 (the large list's first choice) 2 GiB
- * (iconservicesagent filled its 768 MiB), slots 2-3 1 GiB; slots 4-57 ordinary at 1 GiB each from 8 GiB (Maps exhausted 320 MiB; Siri AI
- * reached 316, Safari 293); slot 58 the decoder's 1536 MiB minus the 8 KiB aperture guard at the top; slots 59-63 no window (the
- * aperture is full). No window crosses a multiple of 4 GiB (1 GiB windows on 1 GiB lines). */
-inline constexpr unsigned NativeAdrenoDecoderSlot64G=58;
-struct NativeAdrenoClientTable64G {NativeAdrenoClientWindow w[NativeAdrenoMaxClients];};
-constexpr NativeAdrenoClientTable64G NativeAdrenoMakeClientWindows64G()
-{
-    NativeAdrenoClientTable64G t{};
-    t.w[0]={0x20000000ull,0xE0000000ull};
-    t.w[1]={0x100000000ull,0x80000000ull};
-    t.w[2]={0x180000000ull,0x40000000ull};
-    t.w[3]={0x1C0000000ull,0x40000000ull};
-    for(unsigned s=NativeAdrenoLargeSlots+1;s<NativeAdrenoDecoderSlot64G;++s)
-        t.w[s]={0x200000000ull+uint64_t(s-NativeAdrenoLargeSlots-1)*0x40000000ull,0x40000000ull};
-    t.w[NativeAdrenoDecoderSlot64G]={0xFA0000000ull,0x5FFFE000ull};
-    return t;
-}
-inline constexpr NativeAdrenoClientTable64G NativeAdrenoClientTable64=NativeAdrenoMakeClientWindows64G();
-inline constexpr const NativeAdrenoClientWindow *NativeAdrenoClientWindows64G=NativeAdrenoClientTable64.w;
-constexpr unsigned NativeAdrenoClientWindowCount64G()
-{
-    unsigned count=0;
-    for(unsigned s=0;s<NativeAdrenoMaxClients;++s)if(NativeAdrenoClientTable64.w[s].bytes)++count;
-    return count;
-}
-/* UniXNU-piano (2026-11-25, gpu/slots2, private 20261125-metal4032/ANALYSIS.md): the 256 GiB aperture's table (pagani-gpu-va=256, the macOS
- * default, paged mode only: a 38-bit input, tables on demand; the context falls back to the 64 GiB table above). The installed y12i/y12j
- * Metal image check refused Core Image's 4032 px renders in Turnip (no GPU address range of 100007936 bytes: 1026613248 of 1073741824 in
- * use) with the kernel far below its caps. Slots 1-3 keep their 2/1/1 GiB windows, and slots 4-62 have 4 GiB each from 8 to 244 GiB.
- * Slot 0 (WindowServer) uses 244-254.5 GiB, and slot 63 keeps the decoder's 1536 MiB minus the 8 KiB aperture guard. WindowServer's
- * window spans two 4 GiB boundaries. The per-object limits remain 3.5 GiB in slot 0 and 1 GiB in slots 1-63. */
-inline constexpr unsigned NativeAdrenoDecoderSlot256G=63;
-inline constexpr uint64_t NativeAdrenoOrdinaryWindow256G=UINT64_C(4)<<30,NativeAdrenoClientObjectLimit256G=UINT64_C(1)<<30;
-constexpr NativeAdrenoClientTable64G NativeAdrenoMakeClientWindows256G()
-{
-    NativeAdrenoClientTable64G t{};
-    t.w[0]={0x3D00000000ull,0x2A0000000ull};
-    t.w[1]={0x100000000ull,0x80000000ull};
-    t.w[2]={0x180000000ull,0x40000000ull};
-    t.w[3]={0x1C0000000ull,0x40000000ull};
-    for(unsigned s=NativeAdrenoLargeSlots+1;s<NativeAdrenoDecoderSlot256G;++s)
-        t.w[s]={0x200000000ull+uint64_t(s-NativeAdrenoLargeSlots-1)*NativeAdrenoOrdinaryWindow256G,NativeAdrenoOrdinaryWindow256G};
-    t.w[NativeAdrenoDecoderSlot256G]={0x3FA0000000ull,0x5FFFE000ull};
-    return t;
-}
-inline constexpr NativeAdrenoClientTable64G NativeAdrenoClientTable256=NativeAdrenoMakeClientWindows256G();
-inline constexpr const NativeAdrenoClientWindow *NativeAdrenoClientWindows256G=NativeAdrenoClientTable256.w;
-constexpr unsigned NativeAdrenoClientWindowCount256G()
-{
-    unsigned count=0;
-    for(unsigned s=0;s<NativeAdrenoMaxClients;++s)if(NativeAdrenoClientTable256.w[s].bytes)++count;
-    return count;
-}
-/* UniXNU-piano (2026-12-10, gpu/va512, private 20261210-gpu-mem/ANALYSIS-E2-headroom-purgeable.md): the 512 GiB aperture's table
- * (pagani-gpu-va=512, the macOS default, paged mode only: a 39-bit input, tables on demand; the context falls back to the 256 GiB table
- * above). E2 on pad2 held 63 chunks of 64 MiB (3.94 GiB) and no more: Turnip sizes its VMA heap, its Vulkan memory heap and so Metal's
- * recommendedMaxWorkingSetSize from the connection's window, and every ordinary window was 4 GiB. Slots 1-3 keep their 2/1/1 GiB windows
- * (4-8 GiB); slots 4-51 are the 48 ordinary ones, 10 GiB each from 8 to 488 GiB (10 GiB is the owner's piano-gpu-mem-cap-mib=10240: the
- * memory cap, not the VA, binds); slots 52-62 are 11 overflow windows of 1 GiB from 488 to 499 GiB, which the picker (lowest free
- * ordinary slot first) reaches only past 48 ordinary clients; slot 0 (WindowServer) takes 500-510.5 GiB; slot 63 keeps the decoder's
- * 1536 MiB minus the 8 KiB aperture guard at the top. The ordinary 10 GiB windows cross 4 GiB lines (so does WindowServer's), the 1/2 GiB
- * and overflow windows and the decoder do not. The per-object limits remain 3.5 GiB in slot 0 and 1 GiB in slots 1-63. */
-inline constexpr unsigned NativeAdrenoDecoderSlot512G=63,NativeAdrenoOrdinarySlots512G=48;
-inline constexpr uint64_t NativeAdrenoOrdinaryWindow512G=UINT64_C(10)<<30,NativeAdrenoOverflowWindow512G=UINT64_C(1)<<30;
-inline constexpr unsigned NativeAdrenoFirstOverflowSlot512G=NativeAdrenoLargeSlots+1+NativeAdrenoOrdinarySlots512G;
-constexpr NativeAdrenoClientTable64G NativeAdrenoMakeClientWindows512G()
-{
-    NativeAdrenoClientTable64G t{};
-    t.w[0]={0x7D00000000ull,0x2A0000000ull};
-    t.w[1]={0x100000000ull,0x80000000ull};
-    t.w[2]={0x180000000ull,0x40000000ull};
-    t.w[3]={0x1C0000000ull,0x40000000ull};
-    for(unsigned s=NativeAdrenoLargeSlots+1;s<NativeAdrenoFirstOverflowSlot512G;++s)
-        t.w[s]={0x200000000ull+uint64_t(s-NativeAdrenoLargeSlots-1)*NativeAdrenoOrdinaryWindow512G,NativeAdrenoOrdinaryWindow512G};
-    for(unsigned s=NativeAdrenoFirstOverflowSlot512G;s<NativeAdrenoDecoderSlot512G;++s)
-        t.w[s]={0x7A00000000ull+uint64_t(s-NativeAdrenoFirstOverflowSlot512G)*NativeAdrenoOverflowWindow512G,NativeAdrenoOverflowWindow512G};
-    t.w[NativeAdrenoDecoderSlot512G]={0x7FA0000000ull,0x5FFFE000ull};
-    return t;
-}
-inline constexpr NativeAdrenoClientTable64G NativeAdrenoClientTable512=NativeAdrenoMakeClientWindows512G();
-inline constexpr const NativeAdrenoClientWindow *NativeAdrenoClientWindows512G=NativeAdrenoClientTable512.w;
-constexpr unsigned NativeAdrenoClientWindowCount512G()
-{
-    unsigned count=0;
-    for(unsigned s=0;s<NativeAdrenoMaxClients;++s)if(NativeAdrenoClientTable512.w[s].bytes)++count;
-    return count;
-}
-#else
 inline constexpr NativeAdrenoClientWindow NativeAdrenoClientWindows16G[NativeAdrenoMaxClients]={
     {0x20000000ull,0x60000000ull},
     {0x80000000ull,0x20000000ull},{0xA0000000ull,0x20000000ull},{0xC0000000ull,0x20000000ull},
@@ -197,7 +74,6 @@ inline constexpr NativeAdrenoClientWindow NativeAdrenoClientWindows16G[NativeAdr
     {0x300000000ull,0x1C000000ull},{0x31C000000ull,0x1C000000ull},{0x338000000ull,0x1C000000ull},{0x354000000ull,0x1C000000ull},
     {0x370000000ull,0x1C000000ull},{0x38C000000ull,0x1C000000ull},{0x3A8000000ull,0x1C000000ull},{0x3C4000000ull,0x1C000000ull},
     {0x3E0000000ull,0x1FFFE000ull}};
-#endif
 /* Whether windows are page aligned and disjoint inside [base, end), and the slots without a window come after the
  * last one with a window. */
 constexpr bool NativeAdrenoClientWindowsValid(const NativeAdrenoClientWindow *windows,uint64_t base,uint64_t end)
@@ -220,101 +96,14 @@ static_assert(NativeAdrenoClientWindowsValid(NativeAdrenoClientWindows4G,0x20000
               NativeAdrenoClientWindowsValid(NativeAdrenoClientWindows16G,0x20000000ull,0x3FFFFE000ull) &&
               NativeAdrenoClientWindows4G[11].start+NativeAdrenoClientWindows4G[11].bytes==0xFFFFE000ull &&
               NativeAdrenoClientWindows4G[0].bytes==0x60000000ull && !NativeAdrenoClientWindows4G[12].bytes &&
-#ifdef ADRENO830_MACOS
-              NativeAdrenoClientWindows16G[0].bytes==0xE0000000ull &&   /* UniXNU-piano */
-              NativeAdrenoClientWindows16G[NativeAdrenoDecoderSlot].bytes==(1536ull<<20)-8192 &&
-              !NativeAdrenoClientWindows16G[NativeAdrenoDecoderSlot+1].bytes &&
-              NativeAdrenoClientWindowsValid(NativeAdrenoClientWindows64G,0x20000000ull,0xFFFFFE000ull) &&
-              NativeAdrenoClientWindows64G[0].start==0x20000000ull && NativeAdrenoClientWindows64G[0].bytes==0xE0000000ull &&
-              NativeAdrenoClientWindows64G[NativeAdrenoLargeSlots].start+NativeAdrenoClientWindows64G[NativeAdrenoLargeSlots].bytes==
-              0x200000000ull && NativeAdrenoClientWindowCount64G()==59 &&
-              NativeAdrenoClientWindows64G[NativeAdrenoDecoderSlot64G-1].start+NativeAdrenoClientWindows64G[NativeAdrenoDecoderSlot64G-1].bytes
-              <=NativeAdrenoClientWindows64G[NativeAdrenoDecoderSlot64G].start &&
-              NativeAdrenoClientWindows64G[NativeAdrenoDecoderSlot64G].bytes==(1536ull<<20)-8192 &&
-              NativeAdrenoClientWindows64G[NativeAdrenoDecoderSlot64G].start+NativeAdrenoClientWindows64G[NativeAdrenoDecoderSlot64G].bytes==
-              0xFFFFFE000ull && !NativeAdrenoClientWindows64G[NativeAdrenoDecoderSlot64G+1].bytes &&
-              /* gpu/slots2 */
-              NativeAdrenoClientWindowsValid(NativeAdrenoClientWindows256G,0x20000000ull,0x3FFFFFE000ull) &&
-              NativeAdrenoClientWindowCount256G()==NativeAdrenoMaxClients &&
-              NativeAdrenoClientWindows256G[NativeAdrenoLargeSlots].start+NativeAdrenoClientWindows256G[NativeAdrenoLargeSlots].bytes==
-              0x200000000ull &&
-              NativeAdrenoClientWindows256G[NativeAdrenoLargeSlots+1].start==0x200000000ull &&
-              NativeAdrenoClientWindows256G[NativeAdrenoDecoderSlot256G-1].start==0x3C00000000ull &&
-              NativeAdrenoClientWindows256G[NativeAdrenoDecoderSlot256G-1].bytes==NativeAdrenoOrdinaryWindow256G &&
-              NativeAdrenoClientWindows256G[0].start==0x3D00000000ull && NativeAdrenoClientWindows256G[0].bytes==0x2A0000000ull &&
-              NativeAdrenoClientWindows256G[0].start+NativeAdrenoClientWindows256G[0].bytes==
-              NativeAdrenoClientWindows256G[NativeAdrenoDecoderSlot256G].start &&
-              NativeAdrenoClientWindows256G[NativeAdrenoDecoderSlot256G].bytes==(1536ull<<20)-8192 &&
-              NativeAdrenoClientWindows256G[NativeAdrenoDecoderSlot256G].start+NativeAdrenoClientWindows256G[NativeAdrenoDecoderSlot256G].bytes==
-              0x3FFFFFE000ull && NativeAdrenoDecoderSlot256G==NativeAdrenoMaxClients-1 &&
-              /* gpu/va512: 1-3 as in the 256 GiB table, 48 ordinary 10 GiB windows from 8 GiB, 11 overflow 1 GiB windows from 488 GiB,
-               * WindowServer 10.5 GiB in slot 0, the decoder in slot 63 up to 8 KiB below the 512 GiB end */
-              NativeAdrenoClientWindowsValid(NativeAdrenoClientWindows512G,0x20000000ull,0x7FFFFFE000ull) &&
-              NativeAdrenoClientWindowCount512G()==NativeAdrenoMaxClients &&
-              NativeAdrenoClientWindows512G[NativeAdrenoLargeSlots].start+NativeAdrenoClientWindows512G[NativeAdrenoLargeSlots].bytes==
-              0x200000000ull &&
-              NativeAdrenoClientWindows512G[NativeAdrenoLargeSlots+1].start==0x200000000ull &&
-              NativeAdrenoClientWindows512G[NativeAdrenoFirstOverflowSlot512G-1].start+
-              NativeAdrenoClientWindows512G[NativeAdrenoFirstOverflowSlot512G-1].bytes==0x7A00000000ull &&
-              NativeAdrenoClientWindows512G[NativeAdrenoFirstOverflowSlot512G-1].bytes==NativeAdrenoOrdinaryWindow512G &&
-              NativeAdrenoClientWindows512G[NativeAdrenoFirstOverflowSlot512G].start==0x7A00000000ull &&
-              NativeAdrenoClientWindows512G[NativeAdrenoDecoderSlot512G-1].bytes==NativeAdrenoOverflowWindow512G &&
-              NativeAdrenoClientWindows512G[NativeAdrenoDecoderSlot512G-1].start+NativeAdrenoOverflowWindow512G<=
-              NativeAdrenoClientWindows512G[0].start &&
-              NativeAdrenoClientWindows512G[0].start==0x7D00000000ull && NativeAdrenoClientWindows512G[0].bytes==0x2A0000000ull &&
-              NativeAdrenoClientWindows512G[0].start+NativeAdrenoClientWindows512G[0].bytes==
-              NativeAdrenoClientWindows512G[NativeAdrenoDecoderSlot512G].start &&
-              NativeAdrenoClientWindows512G[NativeAdrenoDecoderSlot512G].bytes==(1536ull<<20)-8192 &&
-              NativeAdrenoClientWindows512G[NativeAdrenoDecoderSlot512G].start+NativeAdrenoClientWindows512G[NativeAdrenoDecoderSlot512G].bytes==
-              0x7FFFFFE000ull && NativeAdrenoDecoderSlot512G==NativeAdrenoMaxClients-1 &&
-#else
               NativeAdrenoClientWindows16G[NativeAdrenoMaxClients-1].start+NativeAdrenoClientWindows16G[NativeAdrenoMaxClients-1].bytes==
               0x3FFFFE000ull &&
-              NativeAdrenoClientWindows16G[0].bytes==0x60000000ull &&
-#endif
-              NativeAdrenoLargeSlots<NativeAdrenoMaxClients && NativeAdrenoMaxClients<=sizeof(NativeAdrenoRangeMask)*8,"client windows");
-#ifdef ADRENO830_MACOS
-/* Only the 256 GiB WindowServer window may cross a 4 GiB boundary (the 512 GiB table: also its 48 ordinary 10 GiB windows). */
-constexpr bool NativeAdrenoClientWindowsStayBelowLines(const NativeAdrenoClientWindow *windows,
-                                                       unsigned exempt=NativeAdrenoMaxClients)
-{
-    for(unsigned s=0;s<NativeAdrenoMaxClients;++s)
-        if(s!=exempt && windows[s].bytes && windows[s].start>>32!=(windows[s].start+windows[s].bytes-1)>>32)return false;
-    return true;
-}
-/* gpu/va512: the windows of the 512 GiB table that stay inside one 4 GiB line: the large ones (slots 1-3), the overflow ones and the decoder. */
-constexpr bool NativeAdrenoClientWindows512GStayBelowLines()
-{
-    for(unsigned s=1;s<NativeAdrenoMaxClients;++s) {
-        const auto &w=NativeAdrenoClientTable512.w[s];
-        const bool ordinary=s>NativeAdrenoLargeSlots && s<NativeAdrenoFirstOverflowSlot512G;
-        if(!ordinary && w.bytes && w.start>>32!=(w.start+w.bytes-1)>>32)return false;
-    }
-    return true;
-}
-static_assert(NativeAdrenoClientWindowsStayBelowLines(NativeAdrenoClientWindows16G) &&
-              NativeAdrenoClientWindowsStayBelowLines(NativeAdrenoClientWindows4G) &&
-              NativeAdrenoClientWindowsStayBelowLines(NativeAdrenoClientWindows64G) &&
-              NativeAdrenoClientWindowsStayBelowLines(NativeAdrenoClientWindows256G,0) &&
-              NativeAdrenoClientWindows512GStayBelowLines(),"client windows across 4 GiB");
-/* Retain Query's max_bo_bytes (Metal's maxBufferLength) as the 256 and 512 GiB windows grow. The other tables derive the limit from the window. */
-static inline uint64_t NativeAdrenoClientObjectLimit(const NativeAdrenoClientWindow *windows,unsigned slot)
-{
-    if((windows!=NativeAdrenoClientWindows256G && windows!=NativeAdrenoClientWindows512G) || slot>=NativeAdrenoMaxClients)return 0;
-    return slot?NativeAdrenoClientObjectLimit256G:NativeAdrenoClientWindows64G[0].bytes;   /* the 512 GiB table's are the same */
-}
-#endif
+              NativeAdrenoClientWindows16G[0].bytes==0x60000000ull && NativeAdrenoLargeSlots<NativeAdrenoMaxClients,"client windows");
 /* The table for the aperture the published DeviceInfo describes (va_start + va_size; 0 = none: the 4 GiB one): above 4 GiB the 16 GiB
- * table, above 2 GiB the 4 GiB one, else the 2 GiB one. UniXNU-piano: above 16 GiB the 64 GiB table, above 64 GiB the 256 GiB one, above
- * 256 GiB the 512 GiB one (gpu/va512). */
+ * table, above 2 GiB the 4 GiB one, else the 2 GiB one. */
 static inline const NativeAdrenoClientWindow *NativeAdrenoClientWindowsFor(uint64_t va_end)
 {
     if(!va_end)return NativeAdrenoClientWindows4G;
-#ifdef ADRENO830_MACOS
-    if(va_end>0x4000000000ull)return NativeAdrenoClientWindows512G;   /* gpu/va512 */
-    if(va_end>0x1000000000ull)return NativeAdrenoClientWindows256G;   /* gpu/slots2 */
-    if(va_end>0x400000000ull)return NativeAdrenoClientWindows64G;
-#endif
     return va_end>0x100000000ull?NativeAdrenoClientWindows16G:va_end>0x80000000ull?NativeAdrenoClientWindows4G:NativeAdrenoClientWindows2G;
 }
 /* The windows a table has (the slots that can ever be handed out). */
@@ -340,47 +129,35 @@ static inline unsigned NativeAdrenoClientSlotAt(const NativeAdrenoClientWindow *
         if(address>=windows[s].start && address-windows[s].start<windows[s].bytes)return s;
     return NativeAdrenoMaxClients;
 }
-/* An out-of-window fault may be attributed to the single window named by the active BR/BV IB bases. */
-static inline unsigned NativeAdrenoFaultIbSlot(const NativeAdrenoClientWindow *windows,unsigned farSlot,const uint64_t (&ibs)[4])
-{
-    if(farSlot<NativeAdrenoMaxClients)return NativeAdrenoMaxClients;
-    unsigned owner=NativeAdrenoMaxClients;
-    for(uint64_t base:ibs) {
-        if(!base)continue;
-        const unsigned slot=NativeAdrenoClientSlotAt(windows,base);
-        if(slot==NativeAdrenoMaxClients)continue;
-        if(owner!=NativeAdrenoMaxClients && owner!=slot)return NativeAdrenoMaxClients;
-        owner=slot;
-    }
-    return owner;
-}
+#endif
 /* What the jobs in flight at a CB0 page fault say next to its FAR window (M14 P0, ARCHITECTURE 4.12.3): a verdict that is counted
  * (native_adreno_fault_attribution, the meter line's pf), never charged. ranges: the client ranges of the fences in (completed, issued]
  * the interrupt's top half read (NativeAdrenoSubmit::rangesInFlight; known: that answer exists). Every client switch drains the ring, so
  * one connection alone in flight is normally the one whose job made the access: alike, it is the connection whose window holds FAR
- * (far_slot); apart, it is another one, or FAR lies in no window (far_slot NativeAdrenoMaxClients: the kernel range, a free window);
+ * (far_slot); apart, it is another one, or FAR lies in no window (far_slot NativeAdrenoNoPlace: the kernel range, a free window);
  * undecided, nothing or several connections were in flight or the history cannot say; polled, the poll found the fault (no fences at
  * the fault: the annibale profile without 710). Apart is no proof against anybody: the faulting job may complete in the microseconds
  * before the top half reads the fences (terminate mode with HUPCF runs it to its end) and leave another connection's job alone in
  * flight, an SQE prefetch into the kernel range is nobody's (R2 cp-zap), and the kernel's own client shares range 0 with slot 0. */
 enum NativeAdrenoFaultVerdict : uint32_t {NativeAdrenoFaultAlike,NativeAdrenoFaultApart,NativeAdrenoFaultUndecided,NativeAdrenoFaultPolled,
                                           NativeAdrenoFaultVerdicts};
-static inline NativeAdrenoFaultVerdict NativeAdrenoFaultVerdictFor(unsigned far_slot,bool sampled,bool known,uint64_t ranges)
+static inline NativeAdrenoFaultVerdict NativeAdrenoFaultVerdictFor(unsigned far_slot,bool sampled,bool known,const NativeAdrenoRanges &ranges)
 {
     if(!sampled)return NativeAdrenoFaultPolled;
-    if(!known || !ranges || (ranges&(ranges-1)))return NativeAdrenoFaultUndecided;
-    return unsigned(__builtin_ctzll(ranges))==far_slot?NativeAdrenoFaultAlike:NativeAdrenoFaultApart;
+    const uint32_t only=known?ranges.only():UINT32_MAX;
+    if(only==UINT32_MAX)return NativeAdrenoFaultUndecided;
+    return only==far_slot?NativeAdrenoFaultAlike:NativeAdrenoFaultApart;
 }
-/* native_adreno_note_page_fault's attribution: the slot whose window holds far (windows null before the shell published: none) is the
+/* native_adreno_note_page_fault's attribution: the place whose window holds far (none before the shell published: an empty map) is the
  * one charged, as before M14; the verdict above, from the submit object's fence history (null: no answer), goes to
- * counts[NativeAdrenoFaultVerdicts]. Returns that slot, NativeAdrenoMaxClients for nobody. Thread context (the history takes the Ring
+ * counts[NativeAdrenoFaultVerdicts]. Returns that place, NativeAdrenoNoPlace for nobody. Thread context (the history takes the Ring
  * lock). */
 template<class Submit>
-static inline unsigned NativeAdrenoFaultNote(const NativeAdrenoClientWindow *windows,const Submit *submit,uint64_t far,uint32_t completed,
+static inline unsigned NativeAdrenoFaultNote(const NativeAdrenoPlaceMap &places,const Submit *submit,uint64_t far,uint32_t completed,
     uint32_t issued,bool sampled,volatile uint32_t *counts)
 {
-    const unsigned slot=NativeAdrenoClientSlotAt(windows,far);
-    NativeAdrenoRangeMask ranges=0;
+    const unsigned slot=places.at(far);
+    NativeAdrenoRanges ranges;
     const bool known=sampled && submit && submit->rangesInFlight(completed,issued,&ranges)==kIOReturnSuccess;
     const NativeAdrenoFaultVerdict verdict=NativeAdrenoFaultVerdictFor(slot,sampled,known,ranges);
     counts[verdict]=counts[verdict]+1;
@@ -394,25 +171,24 @@ static inline unsigned NativeAdrenoFaultNote(const NativeAdrenoClientWindow *win
  * WeatherPoster) or in its poster framework (HelloPoster; WatchFacesWallpaperSupport for KaleidoscopePoster, PridePosterExtension,
  * RhizomePoster, ExtragalacticPoster; PhotosUIPrivate / PhotoImaging for the two photo providers; PaperBoardUI for LegacyPoster), Core
  * Image (KaleidoscopePoster), SpriteKit (EmojiPoster) or SceneKit (AvatarKit). Gradient, Unity, Clock, Collections and Infograph posters
- * reach no Metal device in their code and are left out. NativeAdrenoLargeClientList: the processes whose connections prefer a large
- * window (slots 1..NativeAdrenoLargeSlots): the long-lived clients that had 682 MiB windows before (R1: widgets blank in 170 MiB;
- * int-198: iconservicesagent reached 128 MiB). */
+ * reach no Metal device in their code and are left out. */
 #ifdef ADRENO830_MACOS
 /* UniXNU-piano (macOS 27): the macOS Metal clients in place of iPadOS's. The render server is WindowServer (NativeAdrenoPublish.cpp
- * kRenderServer); the long-lived clients that hold a device for the whole session are the Dock (its blur and icon layers), the
- * wallpaper agent and iconservicesagent, which take the large windows; the rest of the session's system clients (Finder, loginwindow,
- * Control Centre, Notification Centre with its widgets, the window manager, SystemUIServer, Spotlight, the Safari/WebKit GPU process,
- * the widget renderer chronod) small ones. proc_selfname gives at most 16 characters (MAXCOMLEN): "com.apple.WebKit.GPU" is matched on
- * its first 16. The real count is still to be measured on piano (gpu-native-plan risk R4). */
+ * kRenderServer); the others are the clients that hold a device for the whole session (the Dock, the wallpaper agent,
+ * iconservicesagent) and the rest of the session's system clients (Finder, loginwindow, Control Centre, Notification Centre with its
+ * widgets, the window manager, SystemUIServer, Spotlight, the Safari/WebKit GPU process, the widget renderer chronod). The list only
+ * decides the sandbox grant: every process gets a place like any other (NativeAdrenoPlaceMap). proc_selfname gives at most 16
+ * characters (MAXCOMLEN): "com.apple.WebKit.GPU" is matched on its first 16. */
 inline constexpr char NativeAdrenoSandboxGrantList[]=
     "WindowServer,Dock,WallpaperAgent,iconservicesagent,Finder,loginwindow,ControlCenter,NotificationCenter,WindowManager,"
     "SystemUIServer,Spotlight,com.apple.WebKit.GPU,chronod,universalaccessd,screencaptureui";
-inline constexpr char NativeAdrenoLargeClientList[]="Dock,WallpaperAgent,iconservicesagent";
 #else
 inline constexpr char NativeAdrenoSandboxGrantList[]=
     "backboardd,iconservicesagent,WidgetRenderer_Default,PosterBoard,AegirPoster,KaleidoscopePoster,PhotosPosterProvider,"
     "AmbientPhotoFramePosterProvider,MercuryPosterExtension,MonogramPosterExtension,HelloPosterExtension,PridePosterExtension,"
     "RhizomePoster,ExtragalacticPoster,EmojiPosterExtension,AvatarPosterExtension,WeatherPoster,LegacyPoster";
+/* The processes whose connections prefer a large window (slots 1..NativeAdrenoLargeSlots): the long-lived clients that had 682 MiB
+ * windows before (R1: widgets blank in 170 MiB; int-198: iconservicesagent reached 128 MiB). */
 inline constexpr char NativeAdrenoLargeClientList[]="WidgetRenderer_Default,PosterBoard,iconservicesagent";
 #endif
 /* The accelerator's NativeSandboxGrantAll (2026-10-30): with the optional XNU patch zzwc-native-adreno-sandbox-grant-all.patch every
@@ -438,6 +214,7 @@ static inline bool NativeAdrenoListNamesProcess(const char *list,const char *nam
     }
     return false;
 }
+#ifndef ADRENO830_MACOS
 /* The slot a new GPU connection takes (ARCHITECTURE 6.2): slot 0 (the render server's window) for the render server when free; the
  * render server's second connection and NativeAdrenoLargeClientList a free large slot (1..NativeAdrenoLargeSlots), else a small one. A
  * small-class process the grant list names (listed: NativeAdrenoSandboxGrantList, the poster extensions) a free small slot, else
@@ -445,71 +222,57 @@ static inline bool NativeAdrenoListNamesProcess(const char *list,const char *nam
  * while more than NativeAdrenoListedSmallKeep4G (the 4 GiB table's eight) or NativeAdrenoListedSmallKeep16G (the 16 GiB table's 28)
  * of them are free: the listed clients always find a window however many apps hold one (with apps in every small slot the
  * lock-screen poster could not get a device and went black). The 2 GiB table has no small window: only listed processes get one of
- * slots 1-3 there. NativeAdrenoMaxClients when nothing is free for the connection. Slot 0 is never another process's.
- * UniXNU-piano (2026-11-22): on macOS's 16 and 64 GiB tables the keep is NativeAdrenoListedSmallKeepMacOS (2), and any other process
- * with the small (ordinary) windows down to the keep borrows a free large slot while more than NativeAdrenoLargeKeepForList are free,
- * instead of a refusal (the installed v13.1y3 refused Preview with large slots 2-3 empty). */
+ * slots 1-3 there. NativeAdrenoMaxClients when nothing is free for the connection. Slot 0 is never another process's. */
 static inline unsigned NativeAdrenoListedSmallKeep(const NativeAdrenoClientWindow *windows)
 {
-#ifdef ADRENO830_MACOS
-    /* UniXNU-piano: 2 on macOS's 16, 64, 256 and 512 GiB tables (the listed processes are the session's system UI, which opens at login). */
-    if(windows==NativeAdrenoClientWindows16G || windows==NativeAdrenoClientWindows64G || windows==NativeAdrenoClientWindows256G ||
-       windows==NativeAdrenoClientWindows512G)
-        return NativeAdrenoListedSmallKeepMacOS;
-#endif
     return windows==NativeAdrenoClientWindows16G?unsigned(NativeAdrenoListedSmallKeep16G):unsigned(NativeAdrenoListedSmallKeep4G);
 }
-static inline bool NativeAdrenoIsDecoderSlot(const NativeAdrenoClientWindow *windows,unsigned slot)
-{
-#ifdef ADRENO830_MACOS
-    return (windows==NativeAdrenoClientWindows16G && slot==NativeAdrenoDecoderSlot) ||
-           (windows==NativeAdrenoClientWindows64G && slot==NativeAdrenoDecoderSlot64G) ||
-           (windows==NativeAdrenoClientWindows256G && slot==NativeAdrenoDecoderSlot256G) ||
-           (windows==NativeAdrenoClientWindows512G && slot==NativeAdrenoDecoderSlot512G);
-#else
-    (void)windows;(void)slot;
-    return false;
-#endif
-}
-/* UniXNU-piano (2026-11-22): any other process, with the small windows down to the keep, borrows a free large slot while more than this
- * many large ones are free (the one left is the large list's: iconservicesagent restarting while its old connection still drains). */
-enum : unsigned {NativeAdrenoLargeKeepForList=1};
 static inline unsigned NativeAdrenoClientSlotFor(bool render_server,bool large,bool listed,const NativeAdrenoClientWindow *windows,
-    const bool taken[NativeAdrenoMaxClients],bool decoder=false)
+    const bool taken[NativeAdrenoMaxClients])
 {
     if(!windows || !taken)return NativeAdrenoMaxClients;
     if(render_server && windows[0].bytes && !taken[0])return 0;
-    unsigned first_large=NativeAdrenoMaxClients,first_small=NativeAdrenoMaxClients,small_free=0,large_free=0;
+    unsigned first_large=NativeAdrenoMaxClients,first_small=NativeAdrenoMaxClients,small_free=0;
     for(unsigned s=1;s<NativeAdrenoMaxClients;++s) {
         if(!windows[s].bytes || taken[s])continue;
-        if(NativeAdrenoIsDecoderSlot(windows,s)) {
-            if(decoder)return s;
-            continue;
-        }
-        if(s<=NativeAdrenoLargeSlots) {if(first_large==NativeAdrenoMaxClients)first_large=s;++large_free;}
+        if(s<=NativeAdrenoLargeSlots) {if(first_large==NativeAdrenoMaxClients)first_large=s;}
         else {if(first_small==NativeAdrenoMaxClients)first_small=s;++small_free;}
     }
     if(render_server || large)return first_large<NativeAdrenoMaxClients?first_large:first_small;
     if(listed)return first_small<NativeAdrenoMaxClients?first_small:first_large;
-    if(small_free>NativeAdrenoListedSmallKeep(windows))return first_small;
-#ifdef ADRENO830_MACOS
-    if((windows==NativeAdrenoClientWindows16G || windows==NativeAdrenoClientWindows64G || windows==NativeAdrenoClientWindows256G ||
-        windows==NativeAdrenoClientWindows512G) && large_free>NativeAdrenoLargeKeepForList)
-        return first_large;
-#else
-    (void)large_free;
-#endif
-    return NativeAdrenoMaxClients;
+    return small_free>NativeAdrenoListedSmallKeep(windows)?first_small:unsigned(NativeAdrenoMaxClients);
 }
-/* Why an open found no slot, in one log line (adreno830_status_diag_lines, ARCHITECTURE 6.2): the process, its class (L large, l listed, a any
- * other), the free small windows against the ones kept for the listed processes, then every holder as <slot>:<name>/<seconds without a
- * call into the driver>, "~" before the name of an orphan, the name cut to 10 characters. That table is what the choice between more
- * windows and giving an idle connection's back needs: run 20261031-223924 knew only that the opens were refused. "+<n>" counts the
- * lines the rate limit dropped since the last one. At most 26 + 19 + 21 x 32 characters: BootProgress continues it in '+' records.
- * NativeAdrenoSlotLogDue is the rate limit: one line per 5 s, 40 a boot, so a crash loop's opens cannot fill the events ring. */
-enum : unsigned {NativeAdrenoSlotLineBytes=26+19+21*NativeAdrenoMaxClients+16,NativeAdrenoSlotLogLines=40,NativeAdrenoSlotNameChars=10};
+/* The shell's view of those tables: the interface of macOS's map (NativeAdrenoPlaces.h). */
+class NativeAdrenoPlaceMap final {
+    const NativeAdrenoClientWindow *windows_=nullptr;
+public:
+    NativeAdrenoPlaceMap()=default;
+    explicit NativeAdrenoPlaceMap(uint64_t aperture_end):windows_(NativeAdrenoClientWindowsFor(aperture_end)) {}
+    unsigned count() const {return NativeAdrenoClientWindowCount(windows_);}
+    NativeAdrenoClientWindow window(unsigned place) const {return place<count()?windows_[place]:NativeAdrenoClientWindow{};}
+    unsigned at(uint64_t address) const
+    {
+        const unsigned slot=NativeAdrenoClientSlotAt(windows_,address);
+        return slot<NativeAdrenoMaxClients?slot:unsigned(NativeAdrenoNoPlace);
+    }
+    uint64_t objectLimit(unsigned) const {return 0;}   /* the window's */
+    uint64_t windowsEnd() const {return NativeAdrenoClientWindowsEnd(windows_);}
+    template<class Free> unsigned pick(bool render_server,const char *name,Free free) const
+    {
+        bool taken[NativeAdrenoMaxClients]={};
+        for(unsigned s=0;s<NativeAdrenoMaxClients;++s)taken[s]=!windows_ || !windows_[s].bytes || !free(s);
+        const unsigned slot=NativeAdrenoClientSlotFor(render_server,NativeAdrenoListNamesProcess(NativeAdrenoLargeClientList,name,20),
+            NativeAdrenoListNamesProcess(NativeAdrenoSandboxGrantList,name,20),windows_,taken);
+        return slot<NativeAdrenoMaxClients?slot:unsigned(NativeAdrenoNoPlace);
+    }
+};
+#endif
+/* Why an open found no place, in one log line (adreno830_status_diag_lines, ARCHITECTURE 6.2): the process, the places held by live
+ * connections and by orphans (closed, their jobs or mappings still draining) and the places there are. "+<n>" counts the lines the rate
+ * limit dropped since the last one. NativeAdrenoSlotLogDue is the rate limit: one line per 5 s, 40 a boot, so a crash loop's opens
+ * cannot fill the events ring. Who holds the places is machdep.piano_gpu_refusals' residency rows. */
+enum : unsigned {NativeAdrenoSlotLineBytes=112,NativeAdrenoSlotLogLines=40};
 enum : uint64_t {NativeAdrenoSlotLogUs=5000000};
-struct NativeAdrenoSlotHolder {const char *name;uint32_t quiet_s;bool orphan;};
 struct NativeAdrenoSlotLog {uint64_t next_us;uint32_t lines,skipped;};
 static inline bool NativeAdrenoSlotLogDue(NativeAdrenoSlotLog *log,uint64_t now_us)
 {
@@ -517,15 +280,7 @@ static inline bool NativeAdrenoSlotLogDue(NativeAdrenoSlotLog *log,uint64_t now_
     ++log->lines;log->next_us=now_us+NativeAdrenoSlotLogUs;
     return true;
 }
-static inline unsigned NativeAdrenoClientSmallFree(const NativeAdrenoClientWindow *windows,const bool taken[NativeAdrenoMaxClients])
-{
-    unsigned free=0;
-    for(unsigned s=NativeAdrenoLargeSlots+1;windows && taken && s<NativeAdrenoMaxClients;++s)
-        if(windows[s].bytes && !taken[s] && !NativeAdrenoIsDecoderSlot(windows,s))++free;
-    return free;
-}
-static inline void NativeAdrenoSlotLine(char *line,const char *name,char kind,unsigned small_free,unsigned keep,uint32_t skipped,
-    const NativeAdrenoSlotHolder holders[NativeAdrenoMaxClients])
+static inline void NativeAdrenoSlotLine(char *line,const char *name,unsigned live,unsigned orphans,unsigned places,uint32_t skipped)
 {
     size_t at=0;
     const auto put=[&](char c) {if(at+1<NativeAdrenoSlotLineBytes)line[at++]=c;};
@@ -538,23 +293,15 @@ static inline void NativeAdrenoSlotLine(char *line,const char *name,char kind,un
     };
     text("gpu noslot ",11);
     text(name,19);
-    put(' ');put(kind);
-    text(" small ",7);
-    number(small_free);put('/');number(keep);
+    text(" live ",6);number(live);
+    text(" orphans ",9);number(orphans);
+    text(" of ",4);number(places);
     if(skipped) {text(" +",2);number(skipped);}
-    for(unsigned s=0;s<NativeAdrenoMaxClients;++s) {
-        if(!holders[s].name)continue;
-        put(' ');number(s);put(':');
-        if(holders[s].orphan)put('~');
-        text(holders[s].name,NativeAdrenoSlotNameChars);
-        put('/');number(holders[s].quiet_s<9999?holders[s].quiet_s:9999);
-    }
     line[at]=0;
 }
 /* The first mapping of a boot that reaches past 4 GiB (end, the connection's windowPeak(), is exclusive): the line a page fault or a broken
- * picture has to be read against, since no run has logged a GPU address past 4 GiB yet. Slot 5 of the 16 GiB table starts on that line, so it is the
- * first mapping of the first client there; the address still decides, not the slot: a mapping that ends at 4 GiB is below it, and one that crosses
- * it, which no window lets happen any more, would count. "gpu va past 4 GiB: <process> slot <n> iova 0x<mapping> end 0x<end>", at most 93 characters. */
+ * picture has to be read against. The address decides, not the slot: a mapping that ends at 4 GiB is below the line, and one that crosses it counts.
+ * "gpu va past 4 GiB: <process> slot <n> iova 0x<mapping> end 0x<end>", at most 96 characters. */
 enum : uint64_t {NativeAdrenoVa4G=UINT64_C(0x100000000)};
 enum : unsigned {NativeAdrenoPast4GLineBytes=100};
 static inline bool NativeAdrenoPast4G(uint64_t end) {return end>NativeAdrenoVa4G;}
@@ -575,25 +322,12 @@ static inline void NativeAdrenoPast4GLine(char *line,const char *name,unsigned s
     text("gpu va past 4 GiB: ",19);
     text(name,19);
     text(" slot ",6);
-    if(slot>=10)put(char('0'+slot/10));
-    put(char('0'+slot%10));
+    unsigned unit=1;
+    while(slot/unit>=10)unit*=10;
+    for(;unit;unit/=10)put(char('0'+slot/unit%10));
     text(" iova ",6);hex(iova);
     text(" end ",5);hex(end);
     line[at]=0;
-}
-/* Wide paged windows can hold as many objects as the render server. Keep the smaller table tiers for shared flat VMs and narrow windows. */
-static inline size_t NativeAdrenoClientObjectsFor(bool own,bool large,bool paged,uint64_t window_bytes)
-{
-    if(own || (paged && window_bytes>=(UINT64_C(4)<<30)))return NativeAdrenoClientMaxObjects;
-    return large?8192u:4096u;
-}
-/* The render server's slot zero serves the mailbox. */
-struct NativeAdrenoClientTerms {size_t objects;bool mailbox;};
-static inline NativeAdrenoClientTerms NativeAdrenoClientTermsFor(bool kernel,bool render_server,bool large,unsigned slot,
-    const NativeAdrenoClientWindow *windows,bool paged)
-{
-    const uint64_t bytes=!kernel && slot<NativeAdrenoMaxClients?windows[slot].bytes:0;
-    return {NativeAdrenoClientObjectsFor(kernel || render_server,large,paged,bytes),!kernel && render_server && slot==0};
 }
 /* Called under the registry lock. With zero recoveries this is the kext12 mount order:
  * wait out an active close/reset, check admission, then sweep once and refuse a pinned slot 0.
@@ -625,7 +359,7 @@ enum : unsigned {NativeAdrenoClientHangLimit=2};
 /* The open policy of ARCHITECTURE 4.13.4 and 6.2 for a GPU connection: a global device loss refuses it (a page fault never does);
  * limit (sheng-gpu-metal-opens, 0 = unlimited) caps the connections granted to one process name since its last healthy one; a name
  * whose jobs hung the GPU NativeAdrenoClientHangLimit times is refused (kIOReturnNotPermitted: its plugin then has no device and
- * Core Image no Metal context); there is no other per-process cap, only the NativeAdrenoMaxClients slots at a time. 0 = admit. */
+ * Core Image no Metal context); there is no other per-process cap, only the places there are (NativeAdrenoPlaceMap::count). 0 = admit. */
 static inline IOReturn NativeAdrenoOpenRefusal(bool device_lost,unsigned limit,unsigned opens_so_far,unsigned hangs=0)
 {
     if(device_lost)return NativeAdrenoReturnNotResponding;
@@ -634,9 +368,10 @@ static inline IOReturn NativeAdrenoOpenRefusal(bool device_lost,unsigned limit,u
     return kIOReturnSuccess;
 }
 /* One row of the publish shell's per-name table (native_adreno_client_log, NativeAdrenoPublish.cpp): the process name as the shell's
- * 20-byte buffer holds it, opens granted, refused, closes, the slot of its live connection (0xff none), the highest GPU address its
- * mappings reached (MiB), its last refusal, and the GPU hangs its jobs caused (NativeAdrenoClientHangLimit). */
-struct NativeAdrenoClientRecord {char name[20]; uint32_t opens, refused, closes, slot, peak_mib, last_refusal, hangs;};
+ * 20-byte buffer holds it, opens granted, refused, closes, the slot of its live connection (NativeAdrenoNoPlace: none), the highest GPU address its
+ * mappings reached (MiB), its last refusal, the GPU hangs its jobs caused (NativeAdrenoClientHangLimit), and the opens since its last
+ * healthy connection. */
+struct NativeAdrenoClientRecord {char name[20]; uint32_t opens, refused, closes, slot, peak_mib, last_refusal, hangs, streak;};
 /* Whether a row holds name (compared as strncmp over the row's 20 bytes). */
 static inline bool NativeAdrenoClientRecordIs(const NativeAdrenoClientRecord &row,const char *name)
 {
@@ -650,15 +385,13 @@ static inline bool NativeAdrenoClientRecordIs(const NativeAdrenoClientRecord &ro
  * since 2026-10-30) the row of a name with no live connection (live(name) false: no connection or orphan holds a slot) and no hang,
  * the one with the fewest opens first, cleared for name. A row charged with hangs is never given up, so a name refused for its hangs
  * stays refused however many other names opened since (with no row at all its hangs were neither counted nor refused), nor is a row
- * of a live name. live() (the shell walks its 32 slots) is asked only with every row used: a name's own row, which every BoMap
- * looks up under g.lock, and an unused one are found without it. *fresh: the row was (re)initialised, the caller restarts its open
- * streak. Null only when every row is live or charged. The caller serialises the table (the shell's g.lock). */
-template<class Live>
-static inline NativeAdrenoClientRecord *NativeAdrenoClientRecordFor(NativeAdrenoClientRecord *rows,size_t count,const char *name,Live live,
-    bool *fresh)
+ * of a live name. live() (the shell walks its places) is asked only with every row used: a name's own row, which every BoMap
+ * looks up under g.lock, and an unused one are found without it. Null only when every row is live or charged. rows is anything indexed
+ * by a number (an array, the shell's growing table); the caller serialises it (the shell's g.lock). */
+template<class Rows,class Live>
+static inline NativeAdrenoClientRecord *NativeAdrenoClientRecordFor(Rows &&rows,size_t count,const char *name,Live live)
 {
-    if(fresh)*fresh=false;
-    if(!rows || !name)return nullptr;
+    if(!name)return nullptr;
     NativeAdrenoClientRecord *unused=nullptr,*idle=nullptr;
     for(size_t i=0;i<count;++i) {
         NativeAdrenoClientRecord &row=rows[i];
@@ -673,8 +406,7 @@ static inline NativeAdrenoClientRecord *NativeAdrenoClientRecordFor(NativeAdreno
     if(!row)return nullptr;
     *row=NativeAdrenoClientRecord{};
     for(size_t n=0;n+1<sizeof row->name && name[n];++n)row->name[n]=name[n];
-    row->slot=0xff;
-    if(fresh)*fresh=true;
+    row->slot=NativeAdrenoNoPlace;
     return row;
 }
 
@@ -789,8 +521,8 @@ static inline uint32_t NativeAdrenoEventNote(NativeAdrenoEventTable *table,const
 extern "C" {
 #endif
 /* S9 (ARCHITECTURE 3.3): publishes NativeAdrenoGpuPublished ("NativeAdrenoGpu") once. Everything passed in must outlive the system
- * and be attached to the live GPU context; output_bits is IDR2.OAS (36), input_bits the GPU context's input size (32, or 34 for the
- * 16 GiB aperture: NativeAdrenoGpuContext::inputBits()), which the client windows of the DeviceInfo VA must fit. The shared submit
+ * and be attached to the live GPU context; output_bits is IDR2.OAS (36), input_bits the GPU context's input size (48 on macOS;
+ * 32, or 34 for the 16 GiB aperture, upstream: NativeAdrenoGpuContext::inputBits()), which the client windows of the DeviceInfo VA must fit. The shared submit
  * object gets the shell's Ring/Memory locks here (M10), so nothing may use it concurrently from now on except through the shell or
  * with those locks.
  * Fence waits (WaitFence, and the submit retry of a caller with nothing in flight) sleep in the ring's completion wait without
@@ -832,11 +564,18 @@ extern "C" IOReturn native_adreno_surface_fences(uint64_t firstPa,NativeAdrenoSu
  * writable imports too, after the pin and before the GPU can see them (ARCHITECTURE 4.14.1). This describes the initial mapping.
  * Coherence for subsequent CPU and GPU accesses is advertised separately through NativeAdrenoCoherentImports. */
 #define NativeAdrenoImportCleanKey "NativeAdrenoImportClean"
-/* Immutable first capacity refusal for each slot and method (BoAlloc/BoImport/BoMap), independent of unified-log decoding.
- * entry is slot*3 + method index, row is 0..9. Returns 0 for an empty entry; no driver locks are taken by the reader. */
-enum : unsigned {NativeAdrenoFailureEntries=NativeAdrenoMaxClients*3,NativeAdrenoFailureRows=10};
+/* Immutable first capacity refusal of each place and method (BoAlloc/BoImport/BoMap), independent of unified-log decoding.
+ * entry is place*3 + method index, row is 0..9. Returns 0 for an empty entry; no driver locks are taken by the reader. */
+enum : unsigned {NativeAdrenoFailureRows=10};
 int native_adreno_failure_line(unsigned entry,unsigned row,char *line,size_t size);
-/* Active/orphan connection or the last completed connection in each slot. Byte counts are in bytes, including the VM hole. */
+/* The connections' places now, for the board's machdep.piano_gpu_places (one consistent answer under the registry's lock; all zero
+ * before S9): live connections, orphans (closed ones whose jobs or mappings still drain), the most live at once, the opens refused
+ * because every place was taken, the places there are (the hardware limit: the GPU SMMU's input size over the windows), the places
+ * the registry has memory for so far, the GPU's input bits, the bytes the registry and the live connections' tables hold, and an
+ * ordinary place's window in MiB. */
+struct NativeAdrenoPlacesNow {uint32_t live,orphans,peak,refused,places,backed,input_bits,table_kib,window_mib;};
+void native_adreno_places_now(NativeAdrenoPlacesNow *out);
+/* Active/orphan connection or the last completed connection in each place (below NativeAdrenoPlacesNow::backed). Byte counts are in bytes, including the VM hole. */
 enum : unsigned {NativeAdrenoResidencyLineBytes=384};
 int native_adreno_residency_line(unsigned slot,bool closed,char *line,size_t size);
 /* Connections opened and closed so far, and the published service (null before S9). */

@@ -13,8 +13,7 @@ template<size_t Slots> class NativeAdrenoHandleIndex {
     static_assert(Slots && !(Slots&(Slots-1)) && Slots<=(size_t(1)<<23),"a power of two the 24-bit hash covers twice");
     struct Cell {uint64_t key;uint32_t value;};
     Cell *cells_=nullptr;
-    /* Twice the slots of the last allocate() (Slots is only the bound): a connection of a small Metal client indexes 4096 objects in
-     * 128 KiB, not the render server's 16384 in 512 KiB (2026-10-30, 32 connection slots). */
+    /* Twice the slots of the last allocate() or reserve() (Slots is only the bound): a connection's index grows with its objects. */
     size_t size_=0,mask_=0;
     size_t home(uint64_t key) const {return (size_t)((key*UINT64_C(0x9e3779b97f4a7c15))>>40)&mask_;}
 public:
@@ -31,8 +30,27 @@ public:
         memset(cells_,0,sizeof(Cell)*size_);
         return true;
     }
+    /* Room for keys keys, the cells doubled as often as it takes (at least First slots). False past Slots or without memory: nothing
+     * changed then. */
+    template<size_t First> bool reserve(size_t keys)
+    {
+        static_assert(First && !(First&(First-1)) && First<=Slots,"a power of two");
+        if(keys<=size_/2)return true;
+        if(keys>Slots)return false;
+        size_t slots=size_?size_/2:First;
+        while(slots<keys)slots*=2;
+        Cell *old=cells_,*cells=NativeAdrenoNewMeta(Cell,slots*2);
+        if(!cells)return false;
+        const size_t before=size_;
+        memset(cells,0,sizeof(Cell)*slots*2);
+        cells_=cells;size_=slots*2;mask_=size_-1;
+        for(size_t i=0;i<before;++i)if(old[i].key)insert(old[i].key,old[i].value);
+        if(old)NativeAdrenoDeleteMeta(old,Cell,before);
+        return true;
+    }
     void release() {if(cells_)NativeAdrenoDeleteMeta(cells_,Cell,size_);cells_=nullptr;size_=mask_=0;}
-    /* The slots of the last allocate() (0 while released). */
+    size_t bytes() const {return sizeof(Cell)*size_;}
+    /* The slots of the last allocate() or reserve() (0 while released). */
     size_t capacity() const {return size_/2;}
     /* UINT32_MAX: not present. */
     uint32_t find(uint64_t key) const

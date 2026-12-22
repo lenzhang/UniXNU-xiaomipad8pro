@@ -93,9 +93,8 @@ extern "C" {volatile uint64_t native_adreno_import_live[3+8*4];}
 extern "C" {volatile uint32_t native_adreno_method_stats[NativeAdrenoMethodSubmitPins+1][3];}
 /* Why BoMap fails: up to five distinct statuses with their counts, then the last failed request's iova page and handle. */
 extern "C" {volatile uint32_t native_adreno_map_fail[6][2];}
-/* {count, last size KiB, last end MiB} of the mappings that fell outside each client window (one row per submit range, which is the
- * publish shell's connection slot). */
-extern "C" {volatile uint32_t native_adreno_window_overflow[NativeAdrenoSubmitRanges][3];}
+/* {count, last size KiB, last end MiB} of the mappings that fell outside their client's window. */
+extern "C" {volatile uint32_t native_adreno_window_overflow[3];}
 /* UniXNU-piano (2026-12-15, per-surface GPU fence): every client's write sets, one table (NativeAdrenoSurfaceFence.h). */
 extern "C" {NativeAdrenoSurfaceFenceTable native_adreno_surface_fence_table;}
 extern "C" int proc_selfpid(void);
@@ -164,19 +163,6 @@ void noteImport(IOReturn status,uint32_t stage,uint64_t bytes,uint64_t address)
     }
 }
 }
-/* Per client slot (NativeAdrenoSubmitRanges of them, the kernel's own client last): [0] live objects now, [1] their peak, [2] refused
- * BoAllocs, [3] last refusal status, [4] bytes of the last refused request, [5] the window's highest mapped end in MiB above its start.
- * Turnip turns any refusal into VK_ERROR_OUT_OF_DEVICE_MEMORY, which its command streams do not check (int-237: backboardd wrote
- * through a NULL stream pointer). */
-extern "C" {volatile uint32_t native_adreno_client_stats[NativeAdrenoSubmitRanges+1][6];}
-static volatile uint32_t *clientStats(uint32_t queue_base,uint64_t window_bytes) {
-    const uint32_t slot=window_bytes?queue_base/NativeAdrenoAbiMaxQueues:NativeAdrenoSubmitRanges;
-    return native_adreno_client_stats[slot<NativeAdrenoSubmitRanges?slot:NativeAdrenoSubmitRanges];
-}
-static void noteLive(uint32_t queue_base,uint64_t window_bytes,size_t live) {
-    volatile uint32_t *stats=clientStats(queue_base,window_bytes);
-    stats[0]=(uint32_t)live;if(live>stats[1])stats[1]=(uint32_t)live;
-}
 /* The contiguous attempt of a BO outside the pool (upstream Adreno740 01ed692; pagani-gpu-kopt bit 1). A request the free memory cannot
  * serve scans every free page before it gives up, under the VM's page-queue and free-page locks (vm_page_find_contiguous), so a failed
  * search delays every page allocation of the system, not only this call. Upstream's 124 searches took 163 ms each at the median, and
@@ -207,8 +193,8 @@ static void contiguousFailed(uint64_t bytes,const NativeAdrenoRingClock *clock)
 
 NativeAdrenoUserClient::Entry *NativeAdrenoUserClient::find(uint64_t handle)
 {
-    const uint32_t index=entries_?index_.find(handle):UINT32_MAX;
-    if(index>=entry_count_)return nullptr;
+    const uint32_t index=index_.find(handle);
+    if(index>=fresh_)return nullptr;
     Entry &entry=entries_[index];
     return entry.used && entry.handle==handle?&entry:nullptr;
 }
@@ -217,24 +203,30 @@ const NativeAdrenoUserClient::Entry *NativeAdrenoUserClient::find(uint64_t handl
     return const_cast<NativeAdrenoUserClient *>(this)->find(handle);
 }
 /* A slot for a new object (ARCHITECTURE 6.5 step 2): the oldest freed slot once NativeAdrenoClientSlotQuarantine allocations passed
- * since it was freed, else a slot never handed out, else (no fresh slot left) the oldest freed one anyway. */
+ * since it was freed, else a slot never handed out, else (no fresh slot left, or no memory for one) the oldest freed one anyway.
+ * Null with every slot in use or without memory for the tables; nothing changed then. */
 NativeAdrenoUserClient::Entry *NativeAdrenoUserClient::free()
 {
-    if(!entries_ || !fifo_)return nullptr;
-    const bool quarantined=fifo_count_ && allocations_-entries_[fifo_[fifo_head_]].freed_at<NativeAdrenoClientSlotQuarantine;
-    if(!fifo_count_ || quarantined) {
-        if(fresh_<entry_count_)return &entries_[fresh_++];
-        if(!fifo_count_)return nullptr;
+    if(!open_ || !index_.reserve<NativeAdrenoClientMinObjects>(live_+1))return nullptr;
+    const bool quarantined=free_oldest_ && allocations_-entries_[free_oldest_-1].freed_at<NativeAdrenoClientSlotQuarantine;
+    if(!free_oldest_ || quarantined) {
+        if(fresh_<entry_count_ && entries_.reach(uint32_t(fresh_+1))) {
+            Entry &entry=entries_[fresh_];
+            entry.index=uint32_t(fresh_++);
+            return &entry;
+        }
+        if(!free_oldest_)return nullptr;
         ++early_reuses_;
     }
-    Entry &entry=entries_[fifo_[fifo_head_]];
-    fifo_head_=(fifo_head_+1)%entry_count_;--fifo_count_;
+    Entry &entry=entries_[free_oldest_-1];
+    free_oldest_=entry.next_free;entry.next_free=0;
+    if(!free_oldest_)free_newest_=0;
     return &entry;
 }
 /* A new live entry with a handle: counted and findable. */
 void NativeAdrenoUserClient::publish(Entry &entry)
 {
-    const uint32_t index=(uint32_t)(&entry-entries_);
+    const uint32_t index=entry.index;
     ++allocations_;
     if(!++entry.generation)entry.generation=1;
     entry.used=true;
@@ -317,7 +309,9 @@ void NativeAdrenoUserClient::clear(Entry &entry)
     entry.handle=0;entry.mapped=0;entry.iova=0;entry.used=false;
     entry.mapped_state=false;entry.unreleasable=false;entry.imported=false;entry.scanout=false;entry.metadata_bytes=0;
     entry.token=0;entry.mapping_leases=0;entry.freed_at=allocations_;entry.retire_fence=0;
-    fifo_[(fifo_head_+fifo_count_)%entry_count_]=(uint32_t)(&entry-entries_);++fifo_count_;
+    entry.next_free=0;
+    if(free_newest_)entries_[free_newest_-1].next_free=entry.index+1;else free_oldest_=entry.index+1;
+    free_newest_=entry.index+1;
 }
 /* A slot whose allocation or import failed (never published): released, or kept out of circulation for good when even that fails. */
 void NativeAdrenoUserClient::releaseEntry(Entry &entry)
@@ -354,17 +348,8 @@ IOReturn NativeAdrenoUserClient::open(uint32_t abi_version,NativeAdrenoVm *vm,
      * (NativeAdrenoNewMeta), as the GPU's other metadata since gpu/daily3c: on RAM boots the private range also carries the volatile
      * Data disk, and gpu-p1b's holders' opens failed with NoMemory once its chunks had taken the range (NativeRamBlock: 65 chunk
      * failures before the first refused open). */
-    entries_=NativeAdrenoNewMeta(Entry,objects);
-    if(!entries_)return kIOReturnNoMemory;
-    memset(static_cast<void *>(entries_),0,sizeof(Entry)*objects);
-    fifo_=NativeAdrenoNewMeta(uint32_t,objects);
-    if(!fifo_ || !index_.allocate(objects)) {
-        if(fifo_)NativeAdrenoDeleteMeta(fifo_,uint32_t,objects);
-        NativeAdrenoDeleteMeta(entries_,Entry,objects);
-        entries_=nullptr;fifo_=nullptr;
-        return kIOReturnNoMemory;
-    }
-    entry_count_=objects;fifo_head_=fifo_count_=fresh_=live_=0;allocations_=early_reuses_=0;
+    if(!entries_.prepare(uint32_t(objects)))return kIOReturnNoMemory;
+    entry_count_=objects;free_oldest_=free_newest_=0;fresh_=live_=0;allocations_=early_reuses_=0;
     __atomic_store_n(&pool_bytes_,uint64_t(0),__ATOMIC_RELAXED);__atomic_store_n(&other_bytes_,uint64_t(0),__ATOMIC_RELAXED);
     __atomic_store_n(&import_bytes_,uint64_t(0),__ATOMIC_RELAXED);
 #ifdef ADRENO830_MACOS
@@ -384,7 +369,7 @@ IOReturn NativeAdrenoUserClient::open(uint32_t abi_version,NativeAdrenoVm *vm,
 IOReturn NativeAdrenoUserClient::setScope(uint32_t queue_base,uint64_t window_start,uint64_t window_bytes)
 {
     if(!open_)return kIOReturnNotReady;
-    if(queue_base%NativeAdrenoAbiMaxQueues || queue_base>=uint32_t(NativeAdrenoSubmitRanges)*uint32_t(NativeAdrenoAbiMaxQueues) ||
+    if(queue_base%NativeAdrenoAbiMaxQueues || queue_base/NativeAdrenoAbiMaxQueues>=NativeAdrenoSubmitRangeLimit ||
         (window_start&4095) || (window_bytes&4095) ||
         (window_bytes && (window_start+window_bytes<window_start || window_start+window_bytes>(UINT64_C(1)<<input_bits_))))
         return kIOReturnBadArgument;
@@ -413,8 +398,8 @@ IOReturn NativeAdrenoUserClient::close()
     if(!open_)return kIOReturnNotReady;
     if(liveObjects() || ownRangeOutstanding())return kIOReturnBusy;
     for(size_t i=1;i<NativeAdrenoAbiMaxQueues;++i)if(queues_[i].active)return kIOReturnBusy;
-    NativeAdrenoDeleteMeta(entries_,Entry,entry_count_);NativeAdrenoDeleteMeta(fifo_,uint32_t,entry_count_);entry_count_=0;index_.release();
-    fifo_head_=fifo_count_=fresh_=0;
+    entries_.release();entry_count_=0;index_.release();
+    free_oldest_=free_newest_=0;fresh_=0;
     residency_failed_=false;suspended_maps_=resume_maps_=0;   /* every object left through freeBo, which balanced them */
     queue_base_=0;scoped_=used_=false;window_start_=window_bytes_=window_peak_=0;object_limit_=0;scanout_={};retry_fence_=0;
     source_=NativeAdrenoRingSourceExternal;
@@ -447,13 +432,13 @@ IOReturn NativeAdrenoUserClient::releaseAll(const NativeAdrenoRingClock *clock,u
 }
 NativeAdrenoMemory *NativeAdrenoUserClient::memoryForToken(uint32_t token)
 {
-    if(!open_ || !token || token>entry_count_)return nullptr;
+    if(!open_ || !token || token>fresh_)return nullptr;
     Entry &entry=entries_[token-1];
     return entry.used && !entry.unreleasable && entry.token==token && entry.mapping_leases?&entry.memory:nullptr;
 }
 uint32_t NativeAdrenoUserClient::mappingLeases(uint32_t token) const
 {
-    if(!open_ || !token || token>entry_count_)return 0;
+    if(!open_ || !token || token>fresh_)return 0;
     const Entry &entry=entries_[token-1];
     return entry.used && entry.token==token?entry.mapping_leases:0;
 }
@@ -493,11 +478,6 @@ IOReturn NativeAdrenoUserClient::allocBo(const NativeAdrenoAbiBoAlloc *request,
 #ifdef ADRENO830_MACOS
     if(status && !alloc_refusal_.why)refuseAlloc(NativeAdrenoAllocWhyRequest,NativeAdrenoMethodBoAlloc,status,request?request->bytes:0);
 #endif
-    if(status && request) {
-        volatile uint32_t *stats=clientStats(queue_base_,window_bytes_);
-        stats[2]=stats[2]+1;stats[3]=(uint32_t)status;stats[4]=(uint32_t)request->bytes;
-    }
-    if(entries_)noteLive(queue_base_,window_bytes_,liveObjects());
     return status;
 }
 IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *request,
@@ -516,7 +496,7 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
         return ALLOC_REFUSE(Request,BoAlloc,kIOReturnBadArgument,request->bytes,request->align_log2,request->contiguous);
     if(request->bytes>limit)return ALLOC_REFUSE(Limit,BoAlloc,kIOReturnBadArgument,request->bytes,limit,window_bytes_);
     Entry *entry=free();
-    if(!entry)return ALLOC_REFUSE(Objects,BoAlloc,kIOReturnNoResources,live_,entry_count_,0);
+    if(!entry)return ALLOC_REFUSE(Objects,BoAlloc,live_<entry_count_?kIOReturnNoMemory:kIOReturnNoResources,live_,entry_count_,0);
     const uint64_t p0b_began=NativeAdrenoP0bNow();
     unsigned p0b_path=NativeAdrenoPathMapped;
     IOReturn status=kIOReturnUnsupported;
@@ -620,8 +600,9 @@ IOReturn NativeAdrenoUserClient::importBo(const NativeAdrenoAbiBoImport *request
     const bool scanout=isScanoutAddress(task,request->address,request->bytes,&offset);
     Entry *entry=free();
     if(!entry) {
-        noteImport(kIOReturnNoResources,2,request->bytes,request->address);
-        return ALLOC_REFUSE(Objects,BoImport,kIOReturnNoResources,live_,entry_count_,0);
+        const IOReturn refused=live_<entry_count_?kIOReturnNoMemory:kIOReturnNoResources;
+        noteImport(refused,2,request->bytes,request->address);
+        return ALLOC_REFUSE(Objects,BoImport,refused,live_,entry_count_,0);
     }
     IOReturn status;
 #ifdef ADRENO830_MACOS
@@ -688,12 +669,15 @@ IOReturn NativeAdrenoUserClient::parkEntries(Entry *only)
      * work: its job may land before this pass ends. */
     if(submit_->retireCompleted() || ownRangeOutstanding() || __atomic_load_n(&submitting_,__ATOMIC_ACQUIRE))return kIOReturnBusy;
 
-    struct Candidates {Entry *entries;size_t count;};
-    Candidates candidates{only?only:entries_,only?1:fresh_};
+    struct Candidates {
+        const decltype(entries_) &entries;Entry *only;size_t count;
+        Entry &operator[](size_t i) const {return only?*only:entries[i];}
+    };
+    Candidates candidates{entries_,only,only?1:fresh_};
     const auto next=[](void *cookie,size_t &i) -> uint64_t {
         const auto &batch=*static_cast<const Candidates *>(cookie);
         while(i<batch.count) {
-            Entry &entry=batch.entries[i++];
+            Entry &entry=batch[i++];
             if(entry.used && !entry.mapping_leases && entry.memory.parkable() && entry.mapped)
                 return entry.mapped;
         }
@@ -702,7 +686,7 @@ IOReturn NativeAdrenoUserClient::parkEntries(Entry *only)
     if(const IOReturn status=vm_->unmapForPark(&candidates,next))return status;
     IOReturn first=kIOReturnSuccess;
     for(size_t i=0;i<candidates.count;++i) {
-        auto &entry=candidates.entries[i];
+        auto &entry=candidates[i];
         if(!entry.used || entry.mapping_leases || !entry.memory.parkable() || entry.memory.deviceReferences())
             continue;
         suspendMapping(entry);
@@ -818,13 +802,9 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
     if(entry->mapped_state)return MAP_REFUSE(Mapped,kIOReturnBusy,request->handle,entry->iova,0,0);
     const uint64_t end=request->iova+entry->memory.bytes();
     if(window_bytes_ && (request->iova<window_start_ || end<request->iova || end>window_start_+window_bytes_)) {
-        /* Per window: how often a mapping fell outside it, and the last one's size and end (MiB). */
-        const uint32_t slot=queue_base_/NativeAdrenoAbiMaxQueues;
-        if(slot<NativeAdrenoSubmitRanges) {
-            native_adreno_window_overflow[slot][0]=native_adreno_window_overflow[slot][0]+1;
-            native_adreno_window_overflow[slot][1]=uint32_t(entry->memory.bytes()>>10);
-            native_adreno_window_overflow[slot][2]=uint32_t(end>>20);
-        }
+        __atomic_fetch_add(&native_adreno_window_overflow[0],1u,__ATOMIC_RELAXED);
+        native_adreno_window_overflow[1]=uint32_t(entry->memory.bytes()>>10);
+        native_adreno_window_overflow[2]=uint32_t(end>>20);
         return MAP_REFUSE(Window,kIOReturnBadArgument,request->iova,entry->memory.bytes(),window_start_,window_start_+window_bytes_);
     }
     /* The scanout is a GPU write target (the hand-off copy): it must be mapped writable; the VM maps it non-cacheable. */
@@ -873,7 +853,6 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
     noteMapped(*entry,true);   /* UniXNU-piano */
 #endif
     if(end>window_peak_)window_peak_=end;
-    if(window_bytes_ && window_peak_>window_start_)clientStats(queue_base_,window_bytes_)[5]=(uint32_t)((window_peak_-window_start_)>>20);
     reply->iova=request->iova;
     return kIOReturnSuccess;
 }
@@ -939,7 +918,6 @@ IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
     }
     if(entry->imported) {native_adreno_import_live[0]=native_adreno_import_live[0]-1;noteImportState(entry->handle,2);}
     clear(*entry);
-    noteLive(queue_base_,window_bytes_,liveObjects());
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoUserClient::validateWaitFence(uint64_t fence) const

@@ -267,8 +267,8 @@ extern "C" IOReturn piano_a830_board_start(unsigned level)
   Sm8750RpmhSetIrqOnly(irqOnly);
   piano_a830_note("board: rpmh completion %s (%s=%u)", irqOnly ? "the TCS's own IRQ_STATUS bit" : "the old STATUS+CMD_STATUS poll",
                   PIANO_RPMH_IRQ_ONLY_ARG, irqOnly);
-  piano_a830_note("board: knobs stop=%d status=%u profile=%u trace=%u irq=%u dcvs=%u va=%u kopt=%#x actlr=%#x", int(board.knobs.stop),
-                  board.knobs.status, board.knobs.profile, board.knobs.trace, board.knobs.irq, board.knobs.dcvs, board.knobs.va, board.knobs.kopt,
+  piano_a830_note("board: knobs stop=%d status=%u profile=%u trace=%u irq=%u dcvs=%u kopt=%#x actlr=%#x", int(board.knobs.stop),
+                  board.knobs.status, board.knobs.profile, board.knobs.trace, board.knobs.irq, board.knobs.dcvs, board.knobs.kopt,
                   board.knobs.actlr);
   if(board.watchdog_bv)piano_a830_note("board: a830-fault-continue=1, BV progress enabled for both watchdogs");
   piano_a830_note("board: adreno830_start (S0%s; the trace's lines follow as \"t ...\", printed by the logger thread)",
