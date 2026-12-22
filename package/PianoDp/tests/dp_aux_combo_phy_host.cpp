@@ -1547,6 +1547,7 @@ struct StreamFixture {
     using namespace pianodpu;
     bank.stage = flip ? smmu::Stage::s2 : smmu::Stage::s1;
     bank.cb = cb;
+    bank.bank = asid;   // the bank's number is its ASID (PianoSmmuLeaf.h)
     smmu::Tables primary{primaryPtes.data(), testram::kWindowStretch + 0x100000, bank.stage};
     const auto noClean = [](const void *, size_t) {};
     smmu::buildTables(primary, noClean);
@@ -1684,7 +1685,7 @@ struct StreamFixture {
         for (unsigned slot = 0; slot < kSlotCount; ++slot) {
           for (unsigned i = 0; i < f.framePages; ++i)
             pages[i] = testram::kWindowStretch + (generation * 2 + slot) * 0x2000000 + i * 4096;
-          CHECK(f.arena.map(slot, pages.data(), f.framePages, f.bank, asid, f));
+          CHECK(f.arena.map(slot, pages.data(), f.framePages, f.bank, f));
         }
         return Result::ok;
       },
@@ -1717,7 +1718,7 @@ struct StreamFixture {
         CHECK(wasStaged && f.mapped && f.halted && f.stream);
         if (!f.mdpReady() || !f.vbifClock) { ++f.gated; return false; }
         CHECK(!f.readMdp(intf + kIntfStatus) && !f.readMdp(0x16000 + kCtlIntfActive));
-        CHECK(f.arena.retire(f.halted, f.bank, asid, f));
+        CHECK(f.arena.retire(f.halted, f.bank, f));
         f.mapped = false;
         f.stream = false;
         f.order.push_back('C');
