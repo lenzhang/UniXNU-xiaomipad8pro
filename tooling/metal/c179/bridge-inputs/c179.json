@@ -8,7 +8,7 @@
  },
  "native_metal": {
   "path": "../work/adapter",
-  "sha256": "7753fdde4a7b776de689490e4ff164ddf0036dfcc6bdf2b9fc47fd1e9490c10d"
+  "sha256": "36833c9960e0331f174ed29718432bf6511960c1fc5b8d941cfaaf13b195d4d6"
  },
  "target_spec": {
   "path": "arm64e-apple-darwin.json",
