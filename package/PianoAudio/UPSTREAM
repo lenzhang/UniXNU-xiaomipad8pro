@@ -114,7 +114,7 @@ UniXNU-piano (this repository), BSD-2-Clause-Patent, copied byte for byte but fo
   package/PianoDwc3/SmmuStream.h (sha256 8f566938f259730d15407aa2d84abb3f6ec3b06c7bf3dabaef78c7e7fbb930a3): SmmuStream.h, the
     namespace changed.
   package/PianoKeyboard/BitI2c.h (sha256 c63c87803997d89a4a09be877d7f04712e5d02e3d00bae30f41bb288beb76767): BitI2c.h, the namespace and
-    the include guard changed.
+    the include guard changed; SCL polled every 1 us after its release instead of 5.
   package/PianoBacklight/PianoBacklight.cpp: the open-drain line functions and the pins given back after each burst (re-written in
     AudioBoard.cpp); package/PianoSensors/PianoSensors.cpp: the ESP read through NativeUfs, the slice mapped write-combined and
     zeroed with 8-byte stores, the four exact stream ids of a masked DT entry (re-written).

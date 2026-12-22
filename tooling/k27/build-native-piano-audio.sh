@@ -43,14 +43,16 @@ D=$(cd "$(dirname "$0")/../.." && pwd)
 . "$D/tooling/k27/k27-sdk-env.sh"
 P=$D/package/PianoAudio; O=$D/out/native-kexts/PianoAudio
 bash "$P/tests/run-audio-host.sh" --out "$O/host-tests"
-# The copies stay byte for byte their originals (but for their provenance lines), which their owners never have to change.
+# The copies stay byte for byte their originals (but for their provenance lines), which their owners never have to change. BitI2c.h has
+# one more difference, the clock's 1 us poll (UPSTREAM), undone here for the comparison.
 for f in FatVolume.c FatVolume.h; do
   diff <(tail -n +4 "$P/$f") <(tail -n +2 "$D/package/PianoPower/$f") > /dev/null \
     || { echo "Error: package/PianoAudio/$f has drifted from package/PianoPower/$f" >&2; exit 1; }
 done
 diff <(tail -n +4 "$P/SmmuStream.h" | sed 's/namespace pianoaudio/namespace pianousb/') <(tail -n +2 "$D/package/PianoDwc3/SmmuStream.h") \
   > /dev/null || { echo "Error: package/PianoAudio/SmmuStream.h has drifted from package/PianoDwc3/SmmuStream.h" >&2; exit 1; }
-diff <(tail -n +4 "$P/BitI2c.h" | sed 's/namespace pianoaudio/namespace pianokeyboard/; s/PIANO_AUDIO_BIT_I2C_H/PIANO_KEYBOARD_BIT_I2C_H/') \
+diff <(tail -n +4 "$P/BitI2c.h" | sed 's/namespace pianoaudio/namespace pianokeyboard/; s/PIANO_AUDIO_BIT_I2C_H/PIANO_KEYBOARD_BIT_I2C_H/
+  s/; ++waited) {/; waited += 5) {/; s/delayUs(io_.ctx, 1);/delayUs(io_.ctx, 5);/') \
   <(tail -n +2 "$D/package/PianoKeyboard/BitI2c.h") > /dev/null \
   || { echo "Error: package/PianoAudio/BitI2c.h has drifted from package/PianoKeyboard/BitI2c.h" >&2; exit 1; }
 python3 "$D/package/common/tests/run-firmware-tests.py"   # the shared run-time firmware loader (docs/kc-space.md 6)

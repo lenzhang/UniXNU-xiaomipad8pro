@@ -258,8 +258,26 @@ modes. Each records the selected mode, direction, result, monotonic start
 and duration, maximum amp step time, minimum sampled primed Mic FIFO
 fill (`-1` when unprimed), and the number of capture periods delivered
 during the action. Compare these fields with `mic HAL` and `mic frames`
-counters across the amp boundary. The synchronous action counts as one
-step for this measurement.
+counters across the amp boundary.
+
+The owner sends at most one amplifier register per pass, for start, stop,
+mute and unmute, because the bus is bit-banged and the thread spins for all
+of a transfer. On 2026-12-23 piano held it for 5.2 ms with seven transfers
+in one step, about 0.74 ms each: the pads were on their weak pull. PCM goes
+out only after the fourth unmute, on the next DONE. A stop can come after
+any transfer; it locks the OTP again first when the start had it open.
+
+The owner prints nothing itself. Its lines go into a queue of 256
+(`AudioLogQueue.h`) and another thread prints them, so a console time stamp
+is up to some milliseconds late; use the `start-us` fields for timing. Read
+the owner's cost from `machdep.piano_audio_owner_stats`:
+
+| Counter | Meaning |
+| --- | --- |
+| `rx_to_service_max_us` | the longest time a DSP message waited for the owner |
+| `tick_max_us`, `pass_max_us` | the longest live tick, and the longest whole pass with its inbox |
+| `amp_transfer_max_us` | the longest register transfer since the live owner started |
+| `log_dropped` | log lines lost to a full queue |
 
 ### Existing host-suite coverage audit
 
