@@ -38,14 +38,19 @@ struct NubIrqGate {
   }
   void leave() { __atomic_sub_fetch(&inFlight, 1u, __ATOMIC_SEQ_CST); }
 
-  // true = enabled; false = refused (a teardown is in progress). The enable counter is the caller's.
+  // Record Apple's enable even during sleep. Retry changes to the mode bits
+  // within this registration, and refuse an enable that spans retirement.
   template <class Unmask> bool enable(Unmask unmask)
   {
     uint32_t state = __atomic_load_n(&state_, __ATOMIC_SEQ_CST);
-    if (state & (kUnregistered | kTeardown)) return false;
-    if (!__atomic_compare_exchange_n(&state_, &state, state | kEnabled, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return false;
-    if (enabled()) unmask();
-    return true;
+    const uint32_t generation = state & ~kMode;
+    while (!(state & (kUnregistered | kTeardown)) && (state & ~kMode) == generation) {
+      if (__atomic_compare_exchange_n(&state_, &state, state | kEnabled, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        if (enabled()) unmask();
+        return true;
+      }
+    }
+    return false;
   }
   template <class Mask> void disable(Mask mask)
   {
@@ -74,12 +79,7 @@ struct NubIrqGate {
     __atomic_fetch_or(&state_, kUnregistered, __ATOMIC_SEQ_CST);
     return drain(mask, nowMs, sleepMs, timeoutMs);
   }
-  void registered()
-  {
-    // Advance the generation so an old enable cannot succeed across registration.
-    __atomic_fetch_add(&state_, kNextRegistration, __ATOMIC_SEQ_CST);
-    __atomic_fetch_and(&state_, ~(kUnregistered | kEnabled), __ATOMIC_SEQ_CST);
-  }
+  void registered() { advanceGeneration(kUnregistered | kEnabled); }
   // appleDown(): latch, then drain.
   template <class Mask> bool teardownDrained(Mask mask)
   {
@@ -92,11 +92,18 @@ struct NubIrqGate {
     __atomic_fetch_or(&state_, kTeardown, __ATOMIC_SEQ_CST);
     return drain(mask, nowMs, sleepMs, timeoutMs);
   }
-  void reopen() { __atomic_fetch_and(&state_, ~kTeardown, __ATOMIC_SEQ_CST); }
+  void reopen() { advanceGeneration(kTeardown); }
 
  private:
   static constexpr uint32_t kEnabled = 1, kUnregistered = 2, kTeardown = 4, kSuspended = 8, kMode = 15, kNextRegistration = 16;
   uint32_t state_ = 0;
+
+  void advanceGeneration(uint32_t clear)
+  {
+    uint32_t state = __atomic_load_n(&state_, __ATOMIC_SEQ_CST);
+    while (!__atomic_compare_exchange_n(&state_, &state, (state + kNextRegistration) & ~clear,
+                                         false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
+  }
 
   template <class Mask, class Now, class Sleep> bool drain(Mask mask, Now nowMs, Sleep sleepMs, uint64_t timeoutMs)
   {

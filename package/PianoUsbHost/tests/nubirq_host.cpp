@@ -3,7 +3,20 @@
 // AppleUSBXHCI::start() must leave interrupts flowing (the 11-27 U3 run: 0 polls because unregister latched `quiescing`), while
 // appleDown()'s teardown drain still latches and refuses a late enable until appleUp() reopens.
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I../../PianoDwc3 nubirq_host.cpp -o /tmp/nubirq_host && /tmp/nubirq_host
+#include <cstdint>
+#include <functional>
+#include <utility>
+
+// Inject transitions after enable loads the state and before it commits the CAS.
+static std::function<void()> beforeGateCas;
+static bool gateCompareExchange(uint32_t *state, uint32_t *expected, uint32_t desired, bool weak, int success, int failure)
+{
+  if (auto hook = std::exchange(beforeGateCas, {})) hook();
+  return __atomic_compare_exchange_n(state, expected, desired, weak, success, failure);
+}
+#define __atomic_compare_exchange_n gateCompareExchange
 #include "NubIrqGate.h"
+#undef __atomic_compare_exchange_n
 #include "UsbHostHw.h"
 #include "../../common/UsbCompletionIrq.h"
 #include <atomic>
@@ -206,12 +219,50 @@ static void persistentCompletionStorm()
   }
 }
 
+static void enableInterleavings()
+{
+  NubIrqGate gate;
+  bool lineArmed = false;
+  const auto sync = [&] { lineArmed = gate.enabled(); };
+  gate.registered();
+
+  beforeGateCas = [&] { gate.suspend(sync); };
+  CHECK(gate.enable(sync) && !gate.enabled() && !lineArmed);
+  gate.resume(sync);
+  CHECK(gate.enabled() && lineArmed);
+
+  gate.disable(sync);
+  gate.suspend(sync);
+  beforeGateCas = [&] { gate.resume(sync); };
+  CHECK(gate.enable(sync) && gate.enabled() && lineArmed);
+
+  beforeGateCas = [&] { gate.disable(sync); };
+  CHECK(gate.enable(sync) && gate.enabled() && lineArmed);
+
+  gate.disable(sync);
+  beforeGateCas = [&] {
+    CHECK(gate.unregisterDrain(sync, [] { return 0; }, [] {}));
+    gate.registered();
+  };
+  CHECK(!gate.enable(sync) && !gate.enabled() && !lineArmed);
+  CHECK(gate.enable(sync) && lineArmed);
+
+  gate.disable(sync);
+  beforeGateCas = [&] {
+    CHECK(gate.teardownDrained(sync));
+    gate.reopen();
+  };
+  CHECK(!gate.enable(sync) && !gate.enabled() && !lineArmed);
+  CHECK(gate.enable(sync) && lineArmed);
+}
+
 int main()
 {
   sharedCompletion();
   completionWatchdog();
   primaryClockLossAndSleep();
   persistentCompletionStorm();
+  enableInterleavings();
   // Apple's start sequence: a source is built and freed, then built again and enabled.
   {
     Nub n;
