@@ -18,7 +18,6 @@ constexpr unsigned kSinkCapsRetryUs = 150000;
 enum class DpDiscoveryStatus : uint8_t {
   Ignored, Trained, HpdLost, RouteError, CapsError, EdidError, TrainError, Disconnected, TopologyError,
   Probed,     // machdep.piano_usbc.dp=1: DPCD + EDID read, no link training; the route is closed again
-  PowerError, // the sink did not verify in D0 before the capabilities read (or DPCD < 1.1 legacy skip failed)
 };
 
 struct DpDiscovery {

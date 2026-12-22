@@ -72,6 +72,7 @@ struct Fake {
   // Sink power model (DPCD 0x600): a sink in D3 that answers only its SET_POWER register until D0 has settled (1 ms), a
   // configurable number of failed D0 writes, and a sink that never leaves D3.
   bool d3Only = false, stuckInD3 = false;
+  unsigned powerReadsBeforeNack = UINT32_MAX;
   unsigned wakeWriteFailures = 0;
   bool wakeArmed = false;
   uint64_t wakeAt = 0;
@@ -406,6 +407,10 @@ struct Fake {
       if (it != addressFaults.end()) {
         fault = it->second;
         addressFaults.erase(it);
+      }
+      if (req.address == 0x600 && req.read && powerReadsBeforeNack != UINT32_MAX) {
+        if (powerReadsBeforeNack) --powerReadsBeforeNack;
+        else fault = Fault::Nack;
       }
       if (d3Only && req.address != 0x600 && !(wakeArmed && us >= wakeAt)) fault = Fault::Nack;
       if (d3Only && req.address == 0x600 && !req.read && wakeWriteFailures) {
@@ -2554,8 +2559,28 @@ void testSinkPowerWake()
     CHECK(f.requests.size() > before && powerWrites(f, kDpSetPowerD3) == 1);
     checkUsbRestored(f, combo);
   }
+  for (unsigned readablePowerSamples : {0u, 1u}) {
+    // An awake receiver works even when SET_POWER itself or only its readback NACKs.
+    Fake f;
+    prepareEdid(f, 1);
+    f.dpcd[0x600] = kDpSetPowerD0;
+    f.powerReadsBeforeNack = readablePowerSamples;
+    DpComboPhy combo(f.ops());
+    DpAuxEngine engine(2, combo);
+    DpTrainingHpd hpd;
+    const auto plug = event(3, false);
+    DpDiscovery result;
+    CHECK(engine.trainingEvent(1, plug, {hpd, hpd.observe(plug)}, result) == DpDiscoveryStatus::Trained);
+    CHECK(result.capsRetries == 0 && capsReads(f) == 1);
+    CHECK(result.powerBeforeRead == (readablePowerSamples != 0));
+    CHECK(!result.powerWakeVerified && result.powerWakeStatus == DpAuxStatus::Nack);
+    CHECK(powerWrites(f, kDpSetPowerD0) == (readablePowerSamples ? 3 : 0));
+    CHECK(engine.sendVideo());
+    CHECK(engine.close());
+    checkUsbRestored(f, combo);
+  }
   {
-    // A sink that never leaves D3: three write/settle/read-back cycles per window attempt, then PowerError before caps.
+    // A sink stuck in D3 also NACKs receiver caps. Exhaust the caps window and restore the route.
     Fake f;
     prepareEdid(f, 1);
     f.d3Only = true;
@@ -2567,9 +2592,9 @@ void testSinkPowerWake()
     const auto plug = event(3, false);
     DpDiscovery result;
     const auto status = engine.trainingEvent(1, plug, {hpd, hpd.observe(plug)}, result);
-    CHECK(status == DpDiscoveryStatus::PowerError && result.training.status == DpTrainStatus::AuxError);
+    CHECK(status == DpDiscoveryStatus::CapsError && result.training.status == DpTrainStatus::AuxError);
     CHECK(result.powerWakeStatus == DpAuxStatus::IoError && result.capsRetries == kSinkCapsRetries);
-    CHECK(powerWrites(f, kDpSetPowerD0) == 3 * (kSinkCapsRetries + 1) && capsReads(f) == 0);
+    CHECK(powerWrites(f, kDpSetPowerD0) == 3 * (kSinkCapsRetries + 1) && capsReads(f) == kSinkCapsRetries + 1);
     CHECK(f.us >= 1000 * 3 * (kSinkCapsRetries + 1) && !engine.active() && !result.restorePending);
     checkUsbRestored(f, combo);
   }
@@ -2703,6 +2728,7 @@ void testObservationReadFailures()
     Fake f;
     prepareEdid(f, 1);
     f.dpcd[0x600] = 0x02;
+    f.d3Only = true;
     f.addressFaults[0x600] = Fault::Nack;
     ObsCapture obs;
     DpComboPhy combo(f.ops());

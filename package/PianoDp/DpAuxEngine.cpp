@@ -325,9 +325,7 @@ struct DpAuxEngine::TrainingIo {
 
 DpAuxStatus DpAuxEngine::wakeSink(DpDiscovery &result)
 {
-  // Reference msm_dp_aux_link_power_up(): DP_SET_POWER is only defined for DPCD >= 1.1; read the revision byte first so a
-  // legacy sink keeps the exact reference behaviour (no 0x600 transaction). A sink answering only SET_POWER while asleep
-  // leaves the revision read unanswered; the write still proceeds and the capabilities read learns the revision afterwards.
+  // DP_SET_POWER is defined starting at DPCD 1.1. A sleeping sink may answer SET_POWER before it answers the revision read.
   uint8_t revision = 0;
   const DpAuxStatus rev = auxRead(kDpDpcdRev, &revision, 1);
   if (rev == DpAuxStatus::Ack) sinkRevision_ = revision;
@@ -349,9 +347,14 @@ DpAuxStatus DpAuxEngine::wakeSink(DpDiscovery &result)
   const uint8_t d0 = uint8_t((value & ~kDpSetPowerStateMask) | kDpSetPowerD0);
   for (unsigned attempt = 0; attempt < kSinkPowerRetries; ++attempt) {
     const DpAuxStatus wrote = auxWrite(kDpPowerState, &d0, 1);
+    if (wrote == DpAuxStatus::HpdLost) {
+      status = wrote;
+      break;
+    }
     io().delay(kSinkPowerSettleUs);
     uint8_t after = 0;
     status = auxRead(kDpPowerState, &after, 1);
+    if (status == DpAuxStatus::HpdLost) break;
     if (status == DpAuxStatus::Ack && (after & kDpSetPowerStateMask) == kDpSetPowerD0) {
       result.powerWakeVerified = true;
       result.powerWakeStatus = DpAuxStatus::Ack;
@@ -476,25 +479,22 @@ DpDiscoveryStatus DpAuxEngine::discover(const PortEvent &event, DpDiscovery &res
 {
   if (!hpd(event)) return DpDiscoveryStatus::RouteError;
   result.generation = ticket_ ? ticket_->generation : 0;
-  // Sink power-up stage: put the sink in D0 (DPCD 0x600) and verify by read-back before the capabilities read and training.
-  // After an alt-mode entry a hub may re-attach its upstream link: AUX then answers nothing for a few hundred milliseconds while
-  // HPD stays high, so no new notification follows. Keep the route and retry the power-up stage and receiver caps inside the
-  // retry window, as long as the route's witness holds (the reference driver's window: 15 retries, 150 ms apart, for the reverse
-  // orientation).
-  bool awake = false;
+  // Attempt D0 before reading caps. Some responsive sinks cannot report SET_POWER, so only repeat
+  // an unverified wake if receiver caps also need a retry within the post-entry window.
   for (;;) {
-    if (!awake) {
-      const DpAuxStatus wake = wakeSink(result);
-      if (wake == DpAuxStatus::Ack) awake = true;
-      else result.training.auxStatus = wake;
+    if (!result.powerWakeVerified) wakeSink(result);
+    if (!connected()) {
+      result.training.status = DpTrainStatus::AuxError;
+      result.training.auxStatus = DpAuxStatus::HpdLost;
+      return DpDiscoveryStatus::HpdLost;
     }
-    if (awake && dp_train_detail::readReceiverCaps(*this, result.caps, result.training.auxStatus)) break;
+    if (dp_train_detail::readReceiverCaps(*this, result.caps, result.training.auxStatus)) break;
     const DpAuxStatus status = result.training.auxStatus;
     const bool wire = status != DpAuxStatus::Ack && status != DpAuxStatus::HpdLost;
     if (result.capsRetries == kSinkCapsRetries || !wire || !connected()) {
       if (status != DpAuxStatus::Ack) result.training.status = DpTrainStatus::AuxError;
       if (!connected()) return DpDiscoveryStatus::HpdLost;
-      return awake ? DpDiscoveryStatus::CapsError : DpDiscoveryStatus::PowerError;
+      return DpDiscoveryStatus::CapsError;
     }
     ++result.capsRetries;
     io().delay(kSinkCapsRetryUs);
@@ -532,6 +532,12 @@ DpDiscoveryStatus DpAuxEngine::discover(const PortEvent &event, DpDiscovery &res
     formatSinkPowerLine(line, DpObsContext{result.generation, sessionGeneration_}, true, result.powerBeforeRead,
                         result.powerBeforeStatus, result.powerBefore);
     obs_.emit(line.text);
+    if (result.powerWakeRead && !result.powerWakeVerified) {
+      line.clear();
+      addObsPrefix(line, DpObsContext{result.generation, sessionGeneration_}, "D3");
+      line.addf(" D0 wake unverified (aux %s); receiver caps readable", dpAuxStatusName(result.powerWakeStatus));
+      obs_.emit(line.text);
+    }
   }
   if (stage_ < 2) {
     observeEdid(result, DpLink{}, false);
