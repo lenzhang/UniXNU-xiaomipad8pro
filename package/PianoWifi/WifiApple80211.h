@@ -894,13 +894,10 @@ constexpr uint32_t kAcceptDefault = kAcceptInfraEnumerated;
 // A/B, docs/drivers/wifi-menu.md section 9): what their macOS-27.3 en0 binding — hardware-verified on our exact OS build
 // 26C5035r — does that ours does not (private evidence notes section 1). Their WifiNet.cpp /
 // ShengEthernet.cpp are BSD-2-Clause-Patent prior art; nothing of their code is used here, the values and layouts are
-// calibration data. The kext implements 0x1/0x2/0x8/0x10/0x20 around this header; 0x4 is retired (bit 46 is always set).
+// calibration data. Link and identity events are unconditional, and CARD_CAPABILITIES always advertises scan completion.
 enum : uint32_t {
   kShengMedium = 0x1,    // SIOCGIFMEDIA answers IEEE 802.11 auto ("the framework lists wireless interfaces by this media
                          // type"): the medium dictionary carries kIOMediumIEEE80211Auto and it is the selected medium
-  kShengEvents = 0x2,    // retained boot-argument bit; link and identity events are unconditional
-  kShengCaps46 = 0x4,    // retired: CARD_CAPABILITIES bit 46 is always set (kCapScanDoneEvent), every live scan's end being
-                         // reported when its scan on the air ended; the bit is still accepted and changes nothing
   kShengUcKernel = 0x8,  // a user-client request's data rides inside the structure itself (a kernel buffer): byte replies
                          // are memcpy'd, not copyout'd (their macOS-27.3 EFAULT fix)
   kShengGrant = 0x10,    // NativeSandboxGrantProcess = "airportd" (their "airportd,sharingd,wifivelocityd" cannot match:
@@ -912,8 +909,8 @@ enum : uint32_t {
   kShengAssocState = 0x100,      // supplicant association state, request answers and transition kevs
   kShengInterfaceName = 0x200,   // publish the BSD name/unit and registry identity before InterfaceNamer waits for IOKit quiet
 };
-constexpr uint32_t kShengAll = kShengMedium | kShengEvents | kShengCaps46 | kShengUcKernel | kShengGrant | kShengMediaFilter |
-                                kShengInterfaceBinding | kShengInterfaceUc | kShengAssocState | kShengInterfaceName;
+constexpr uint32_t kShengAll = kShengMedium | kShengUcKernel | kShengGrant | kShengMediaFilter |
+                               kShengInterfaceBinding | kShengInterfaceUc | kShengAssocState | kShengInterfaceName;
 
 // The boot default of piano-wifi-sheng (2026-11-30, PianoWifiMediaDefaultV1): the 802.11 medium selected, nothing else. A real
 // Mac's Wi-Fi interface answers SIOCGIFMEDIA with an IEEE 802.11 type in ifm_current (IONetworkingFamily takes ifm_current from

@@ -496,8 +496,6 @@ static void testRegulatorySnapshot()
 static void testMediaDefault()
 {
   CHECK(kShengBootDefault == kShengMedium);
-  CHECK((kShengBootDefault & (kShengEvents | kShengCaps46 | kShengUcKernel | kShengGrant | kShengMediaFilter |
-                              kShengInterfaceBinding | kShengInterfaceUc | kShengAssocState | kShengInterfaceName)) == 0);
   CHECK(kIfmNetMask == IFM_NMASK && kIfmEther == IFM_ETHER && kIfmIeee80211 == IFM_IEEE80211);
   CHECK(wifip2pdAdopts(IFM_IEEE80211 | IFM_AUTO));
   CHECK(!wifip2pdAdopts(IFM_ETHER | IFM_AUTO | IFM_FDX));   // the medium of sheng mode 0: what wifip2pd ignored
@@ -1366,21 +1364,14 @@ int main()
     std::memset(line, 0xee, sizeof line);
     capabilityLine(line, 1, true);
     CHECK(line[0] == 0 && static_cast<unsigned char>(line[1]) == 0xee);
-    r.st.sae = true;   // (the sheng checks below read bits 45 to 47 and 73)
-    // sheng bit 0x4 is retired: 46 is set with or without it, and the bit adds nothing else
-    r.st.sheng = 0;
-    std::memset(r.user.mem.data(), 0xa5, 64);
-    a = r.ask(false, kCardCapabilities, 23);
-    CHECK(a.error == 0 && (r.at(0)[46 / 8] & (1u << (46 % 8))) != 0);
-    r.st.sheng = kShengCaps46;
-    std::memset(r.user.mem.data(), 0xa5, 64);
-    a = r.ask(false, kCardCapabilities, 23);
-    CHECK(a.error == 0 && (r.at(0)[46 / 8] & (1u << (46 % 8))) != 0);
-    CHECK((r.at(0)[45 / 8] & (1u << (45 % 8))) == 0 && (r.at(0)[47 / 8] & (1u << (47 % 8))) == 0);   // bit 46 alone
-    r.st.sheng = kShengCaps46 | kShengMedium;   // no other bit leaks into the bitmap
-    std::memset(r.user.mem.data(), 0xa5, 64);
-    a = r.ask(false, kCardCapabilities, 23);
-    CHECK((r.at(0)[45 / 8] & (1u << (45 % 8))) == 0 && (r.at(0)[73 / 8] & (1u << (73 % 8))) == 0);
+    r.st.sae = true;
+    // Scan-done capability and its neighbours are independent of the selected medium.
+    for (uint32_t mode : {0u, uint32_t(kShengMedium)}) {
+      r.st.sheng = mode;
+      std::memset(r.user.mem.data(), 0xa5, 64);
+      a = r.ask(false, kCardCapabilities, 23);
+      CHECK(a.error == 0 && std::memcmp(r.at(0), withLane, sizeof withLane) == 0);
+    }
     a = r.ask(false, kStatusDevName, 1028);
     CHECK(a.error == 0 && std::strcmp(reinterpret_cast<const char *>(r.at(0)), "PianoWifi") == 0);
     // a get without a buffer is refused (the bind always gives one)

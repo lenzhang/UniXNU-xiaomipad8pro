@@ -696,15 +696,13 @@ art; values and layouts only, no code):
 | Bit | What it does | Their evidence |
 |---|---|---|
 | `0x1` medium | `kIOMediumIEEE80211Auto` published beside the Ethernet medium and **selected** while on; the family answers `SIOCGIFMEDIA` from the selection | "the framework lists wireless interfaces by this media type" (their en0's answer) |
-| `0x2` events | `SSID_CHANGED` and `BSSID_CHANGED` posted beside every `LINK_CHANGED` (code 2 and 3 after 4) | their `post_link_down` |
-| `0x4` caps 46 | `CARD_CAPABILITIES` bit 46 | "the framework's scan (IO80211 26C5035r, Apple80211Scan) waits for the scan-done event, up to 20 s, only with this bit; without it the results are read the moment the request returns, before the radio scanned" |
 | `0x8` uc kernel buffers | a user-client request whose data rides inside the client's structure (kernel memory) is answered by memcpy when the copyout faults inside it | their macOS-27.3 EFAULT fix (byte replies: country, SSID, BSSID) |
 | `0x10` sandbox grant | `NativeSandboxGrantProcess = "airportd"` on the controller and the interface; the kernel's `native_sandbox_grant` (the k27 IOUserClient patch) then stands in for the sandbox's verdict at the open | theirs is on the interface; our hook compares the whole property with **one** process name, so their comma list would never match here |
 | `0x20` media in the filter | `SIOCGIFMEDIA` answered in the interface filter outright (`ifm_current`/`ifm_active` = `IFM_IEEE80211|IFM_AUTO`, `IFM_AVALID` [+ `IFM_ACTIVE` when the link is up], count 1) | their `if_ioctl` form, word for word |
 
-Not behind a bit (always on): every scan is answered at once from the snapshot **and** completes with one scan-done kev 2 s
-later (their cached and joined scan paths in one: "answered at once, the daemon asks again straight away"), and the scan type
-at offset 0x34 of SCAN_REQ (3 = the held results) is logged per scan, so one boot shows which type CoreWLAN sends.
+`SSID_CHANGED` and `BSSID_CHANGED` accompany `LINK_CHANGED`, and `CARD_CAPABILITIES` always advertises scan completion
+with bit 46. Scan requests can return the current snapshot, and live scan completion sends a scan-done notification.
+The scan type at offset 0x34 of SCAN_REQ is logged per scan (3 requests the held results).
 
 Switches: `piano-wifi-sheng=MASK` at boot, `machdep.piano_wifi_sheng` at run time (re-selects the medium, sets/removes the
 grant, clears the request-kind table so every kind is logged again). Host tests: `tests/apple80211_host.cpp` (caps bit 46,

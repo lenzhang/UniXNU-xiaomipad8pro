@@ -472,7 +472,7 @@ bool PianoWifi80211::start(IOService *provider)
             "0x4 any other get zeroed, 0x8 VIRTUAL_IF_ROLE answered)", unsigned(fState->accept));
   note80211("gap switches %#x (machdep.piano_wifi_a80211_gaps changes it at run time: bit 0 CHANNELS_INFO, bit 1 COUNTRY_CODE)",
             unsigned(fState->gaps));
-  note80211("sheng mode %#x (machdep.piano_wifi_sheng changes it at run time: 0x1 medium, 0x2 SSID/BSSID events, 0x4 caps 46, "
+  note80211("sheng mode %#x (machdep.piano_wifi_sheng changes it at run time: 0x1 medium, "
             "0x8 kernel-buffer user-client copies, 0x10 grant, 0x20 filter media, 0x40 interface binding/user-client A/B)",
             unsigned(fState->sheng));
   {
@@ -1858,7 +1858,7 @@ uint32_t PianoWifi80211::shengMode()
 
 // A new set of the UniXNU-sheng binding bits (docs/drivers/wifi-menu.md section 9): each bit its own A/B, the ones with a state
 // beyond the answers applied at once — the medium re-selected (0x1), the grant property set or removed (0x10). The kind table
-// starts again so every request is re-logged with the new answers (bit 0x4 changes CARD_CAPABILITIES).
+// starts again so every request is re-logged with the new answers.
 void PianoWifi80211::setShengMode(uint32_t mode, const char *why)
 {
   using namespace pianowifi::a80211;
@@ -1876,8 +1876,8 @@ void PianoWifi80211::setShengMode(uint32_t mode, const char *why)
     if (masked & kShengInterfaceUc)
       setUcMode(ucMode() | kUcOffer | kUcControllerName | kUcOverride | kUcOverrideIf, "sheng interface user client");
   }
-  note80211("%s: sheng mode %#x (was %#x, %s): 0x1 the 802.11 medium selected, 0x2 SSID/BSSID events beside link ones, 0x4 card "
-            "caps bit 46, 0x8 kernel-buffer copies for user-client requests, 0x10 NativeSandboxGrantProcess, 0x20 SIOCGIFMEDIA "
+  note80211("%s: sheng mode %#x (was %#x, %s): 0x1 the 802.11 medium selected, "
+            "0x8 kernel-buffer copies for user-client requests, 0x10 NativeSandboxGrantProcess, 0x20 SIOCGIFMEDIA "
             "in the filter, 0x40 interface identity, 0x80 interface user client, 0x100 association state; every request kind is "
             "logged again from here",
             fIfName, unsigned(masked), unsigned(was), why);
