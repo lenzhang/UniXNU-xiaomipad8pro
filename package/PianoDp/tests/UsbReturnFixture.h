@@ -51,7 +51,9 @@ ControllerLoan gLoan;
 uint64_t gReleaseState;
 uint32_t gAppleStarted;
 struct { NubIrqGate gate; unsigned overcurrent = 0; } gNubIrq;
-void lineMask() {}
+bool spiCallbackInFlight;
+void nubSyncLine() {}
+bool nubRouteDrained() { return !spiCallbackInFlight; }
 struct { bool glueClocked() const { return true; } } gHal;
 struct QmpSession { bool tried = true, locked = true, flipped = false; };
 struct LiveHost {
@@ -63,9 +65,11 @@ bool sleeping, sleepAtReclaim;
 bool hostSleeping() { return sleeping; }
 unsigned stops, reclaims;
 volatile uint32_t dwc3State = kHoDevice;
+void (*reclaimWake)();
 bool appleStop(int)
 {
   CHECK(gNub->inactive && gAppleXhci->inactive && gNubIrq.gate.quiescing() && !gNubIrq.gate.inFlight);
+  CHECK(!spiCallbackInFlight);
   ++stops;
   return true;
 }
@@ -79,11 +83,13 @@ struct SourceLease {
   bool check() const { return true; }
   bool confirmRetired() const { if (sleepAtReclaim) sleeping = true; return true; }
 };
-uint32_t dwc3Ask(uint32_t ask, unsigned)
+uint32_t dwc3Ask(uint32_t ask, unsigned, void (*wake)() = nullptr)
 {
   if (handoffIsReclaim(ask)) {
     CHECK(!sleeping && !gLive.active && piano_usbc_combo_lease.usb3Changing());
     CHECK(handoffClaimReclaim(dwc3State, dwc3State, ask));
+    CHECK(wake && !reclaimWake);
+    reclaimWake = wake;
     ++reclaims;
   }
   return dwc3State;

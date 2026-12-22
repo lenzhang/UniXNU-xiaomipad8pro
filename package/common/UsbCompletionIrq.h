@@ -44,7 +44,7 @@ struct CompletionIrqRoute {
   void complete() { --inFlight; }
   bool arm(CompletionHandler handler, bool enable)
   {
-    if (owner != handler) return false;
+    if (!handler || owner != handler) return false;
     armed = enable && !tripped;
     return true;
   }
@@ -75,16 +75,19 @@ class UsbCompletionLine {
     attempted_ = true;
     lock_ = IOSimpleLockAlloc();
     if (!lock_) return false;
-    const IOReturn result = line_.attach(pianoirq::intid(pianoirq::kSpiDwc3), false, dispatch, this);
-    if (result != kIOReturnSuccess) return false;   // do not mask another driver's line
+    gicd_ = pianoirq::mapDevice(pianoirq::kGicd, pianoirq::kGicdBytes);
+    if (!gicd_) return false;
+    uint64_t router = 0;
+    result_ = armcpu_spi_attach(kIntid, false, dispatch, this, &readback_, &router);
+    if (result_ != kIOReturnSuccess) return false;   // do not mask another driver's line
     Held held(lock_);
     setEnabled(false);
-    ready_ = completionIrqReadback(line_.readback);
+    ready_ = completionIrqReadback(readback_);
     return ready_;
   }
 
-  uint32_t readback() const { return line_.readback; }
-  IOReturn result() const { return lock_ ? line_.result : kIOReturnNoMemory; }
+  uint32_t readback() const { return readback_; }
+  IOReturn result() const { return result_; }
 
   template <class Eligible> bool bind(CompletionHandler handler, Eligible eligible)
   {
@@ -96,7 +99,8 @@ class UsbCompletionLine {
   template <class Enabled> void update(CompletionHandler handler, Enabled enabled)
   {
     Held held(lock_);
-    if (route_.arm(handler, enabled())) setEnabled(route_.armed);
+    const bool before = route_.armed;
+    if (route_.arm(handler, enabled()) && before != route_.armed) setEnabled(route_.armed);
   }
 
   void trip(CompletionHandler handler)
@@ -154,14 +158,16 @@ class UsbCompletionLine {
 
   void setEnabled(bool enable)
   {
-    const uint32_t id = line_.id;
-    const uint32_t reg = enable ? 0x100 + 4 * (id / 32) : pianoirq::gicdIcenabler(id);
-    pianoirq::wr32(line_.gicd + reg, pianoirq::gicdBit(id));
+    const uint32_t reg = enable ? 0x100 + 4 * (kIntid / 32) : pianoirq::gicdIcenabler(kIntid);
+    pianoirq::wr32(gicd_ + reg, pianoirq::gicdBit(kIntid));
     pianoirq::dsb();
   }
 
+  static constexpr uint32_t kIntid = pianoirq::intid(pianoirq::kSpiDwc3);
   IOSimpleLock *lock_ = nullptr;
-  pianoirq::SpiLine line_{};
+  uintptr_t gicd_ = 0;
+  uint32_t readback_ = 0;
+  IOReturn result_ = kIOReturnNoMemory;
   CompletionIrqRoute route_{};
   bool attempted_ = false, ready_ = false;
 };
