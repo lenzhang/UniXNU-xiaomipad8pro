@@ -87,6 +87,9 @@ for k in $LIST; do   # the kexts' objects: tooling/k27/build-native-<name>.sh
   [ -n "$b" ] || { echo "no build script for $k" >&2; exit 1; }
   tooling/k27/build-native-$b.sh > "out/k27/build-native-$b.log" 2>&1 || { tail -20 "out/k27/build-native-$b.log" >&2; exit 1; }
 done
+# Cross-kext imports of the objects just built (no rebuild): fail the KC build here, with the kext, the symbol and the
+# defining kext in the message, instead of after the link and the host suites.
+python3 tooling/k27/check-kext-imports.py --collection --prebuilt || exit 1
 # PIANO_STOP_AFTER=kexts: the kexts' objects only (out/native-kexts; CI's tooling/ci/build-kexts.sh), no collection, ADT or image.
 if [ "${PIANO_STOP_AFTER:-}" = kexts ]; then echo "kexts built (out/native-kexts), PIANO_STOP_AFTER=kexts"; exit 0; fi
 # A descriptor of a kext the list already links (e.g. PIANO_EXTRA_KEXTS=.../PianoA830.json from before PianoA830 was listed) is not
