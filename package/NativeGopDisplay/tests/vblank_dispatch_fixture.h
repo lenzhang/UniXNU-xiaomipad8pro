@@ -176,6 +176,7 @@ struct NativeGopDisplay : OSObject {
     void setProperty(const char *, bool) {}
     void messageClients(unsigned, void *) {}
     void darkIdleDark() {}
+    void invalidateCursorHoldImage() { assert(fCursorDisplayOff); }
     void markScaleTerminal() {}
     IOService *dpuService(bool) { return nullptr; }
     bool vblankReady() const { return !fVblankDead && fVblankIrq; }

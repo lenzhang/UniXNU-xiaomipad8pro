@@ -668,7 +668,8 @@ int main()
 '''
 with tempfile.TemporaryDirectory() as temp:
     source = Path(temp) / 'cursor_path.cpp'
-    source.write_text('#include "cursor_path_fixture.h"\n#include <sstream>\n#define DRIVER_SOURCE R"DRV(' + driver[driver.index('void NativeGopDisplay::program_hardware_gated()'):driver.index('void NativeGopDisplay::program_hardware_gated()') + 20000] + ')DRV"\n' + bodies + main)
+    program = driver.index('void NativeGopDisplay::program_hardware_gated(')
+    source.write_text('#include "cursor_path_fixture.h"\n#include <sstream>\n#define DRIVER_SOURCE R"DRV(' + driver[program:program + 20000] + ')DRV"\n' + bodies + main)
     binary = source.with_suffix('')
     flags = shlex.split(os.environ.get('GOP_CURSOR_CXXFLAGS', '-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all'))
     subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-Wall', '-Wextra', '-Werror', *flags,

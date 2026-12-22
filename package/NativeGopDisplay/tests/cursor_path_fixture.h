@@ -162,6 +162,7 @@ struct NativeGopDisplay {
   struct SwapState {
     gopdirect::LeaseStats leaseStats;
     PianoDpuCursorRequest planeCursor{}, directCursor{};
+    gopcompose::CursorHoldImage cursorHoldImage;
     gopdirect::Layer layer{};
     PianoDpuDirectRequest direct{};
     gopcompose::Job shadow{};
@@ -170,6 +171,7 @@ struct NativeGopDisplay {
     PianoDpuFlipRequest fallbackFlip{};
   } scratch;
   SwapState *fSwapTimeline = &scratch;
+  IOLock *fCopyLock = nullptr;
   using Job = gopcompose::Job;
   struct Mapped { IOMemoryDescriptor *memory; bool cached; };
   unsigned fCursorMode = 1;
@@ -286,9 +288,16 @@ struct NativeGopDisplay {
     return memory->bytes;
   }
   IOMemoryDescriptor *fillFlip(IOSurface *, PianoDpuFlipRequest &, bool &normalized);
-  bool callCursor(PianoDpuCursorRequest &c)
+  bool callCursor(PianoDpuCursorRequest &c, bool positionOnly = false)
   {
     assert(!c.glyph.surface || (c.glyph.width <= 128 && c.glyph.height <= 128 && "a desktop is never sent as the DMA4 glyph"));
+    if (positionOnly) {
+      assert(c.op == PianoDpuCursorOp::update && !c.flipFrame && !c.imageChanged);
+      if (!dpu.visible || c.glyph.surface != dpu.surface || c.glyphSeed != dpu.seed) {
+        c.result = PianoDpuCursorResult::mapping;
+        return false;
+      }
+    }
     dpu.calls.push_back(c);
     if (dpu.refuseNext) {
       dpu.refuseNext = false;

@@ -3219,6 +3219,57 @@ static void testCursorGeometry()
   std::puts("PianoDpu DMA4: 7 placements, seam, off-panel and hidden, new surface and seed change");
 }
 
+static void testCursorPositionOnly()
+{
+  using R = PianoDpuCursorResult;
+  Rig r;
+  CHECK(readyCursor(r));
+  FakeSurface glyph(testram::kWindowStretch + 0x6000000, 65536), other(testram::kWindowStretch + 0x7000000, 65536);
+  auto show = cursorReq(&glyph, 100, 100);
+  CHECK(r.f.requestCursor(show) == R::shown && glyph.refs == 1);
+  auto move = cursorReq(&glyph, 180, 185);
+  r.hw.traceClean = true;
+  r.hw.cleanEvents.clear();
+  r.dpu.writes.clear();
+  const auto start = r.hw.nowUs();
+  CHECK(r.f.requestCursor(move, true) == R::shown && move.moved && move.flushed);
+  CHECK(r.hw.nowUs() == start && glyph.refs == 1 && !other.refs);
+  CHECK(r.dpu.writes.size() == 2 && r.dpu.writes[0].first == overlay::kCursorSspp + kOutXy &&
+        r.dpu.writes[1].first == DpuModel::kFlush && r.dpu.writes[1].second == overlay::kCursorFlush);
+  CHECK(std::find(r.hw.cleanEvents.begin(), r.hw.cleanEvents.end(), "clean") == r.hw.cleanEvents.end());
+
+  const auto refuse = [&](PianoDpuCursorRequest request, R expected) {
+    r.dpu.writes.clear();
+    const auto before = r.hw.nowUs();
+    CHECK(r.f.requestCursor(request, true) == expected && !request.flushed && !request.moved);
+    CHECK(r.dpu.writes.empty() && r.hw.nowUs() == before);
+  };
+  refuse(cursorReq(&other, 185, 185), R::mapping);
+  ++glyph.seed;
+  refuse(cursorReq(&glyph, 185, 185), R::mapping);
+  --glyph.seed;
+  refuse(cursorReq(&glyph, -4, 185), R::mapping);
+  refuse(cursorReq(nullptr), R::mapping);
+  CHECK(glyph.refs == 1 && !other.refs);
+
+  r.dpu.latchNever = true;
+  r.hw.advance(r.f.latchLimitUs());
+  refuse(cursorReq(&glyph, 195, 195), R::latch);
+  r.dpu.latchNever = false;
+  CHECK(r.f.clearCursor());   // the mode worker removes DMA4 before changing timing
+  refuse(move, R::mapping);
+  CHECK(r.f.requestCursor(show) == R::shown);
+  CHECK(r.f.cursorDisplay(false));
+  refuse(move, R::paused);
+  CHECK(r.f.cursorDisplay(true));
+  refuse(move, R::mapping);   // wake needs a normally ordered show before it can move
+  CHECK(r.f.requestCursor(show) == R::shown);
+  CHECK(r.f.requestCursor(move, true) == R::shown && move.moved);
+  r.f.revert("model done");
+  CHECK(!glyph.refs && !other.refs && !r.hw.liveCookies);
+  std::puts("PianoDpu DMA4 hold bypass: position and flush only, image and clipping guards, late latch, mode and wake");
+}
+
 static void testCursorFrameOrder()
 {
   using R = PianoDpuCursorResult;
@@ -4942,6 +4993,7 @@ int main(int argc, char **argv)
   testSharedBankPrimaryRecovery();
   testDirectCursor();
   testCursorGeometry();
+  testCursorPositionOnly();
   testCursorFrameOrder();
   testCursorRefusals();
   testRecoveryCursor();

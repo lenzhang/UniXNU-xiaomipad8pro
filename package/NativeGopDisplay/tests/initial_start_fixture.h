@@ -363,6 +363,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
     ++pauses;
     return canRetire;
   }
+  void invalidateCursorHoldImage() { assert(canRetire && pauses > resumes); }
   void resumePresentation() { assert((getWorkLoop()->inGate || (fModeGate && fModeGate->inGate)) && pauses); ++resumes; }
   bool isInactive() const { return inactive; }
   void disconnectMode(gopmodes::Presentation) { online = false; }
