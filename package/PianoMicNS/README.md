@@ -4,7 +4,7 @@
 
 ## Live comparison
 
-**The default is the VA pair with Endfire requested.** If quad was explicitly enabled, return to two channels first. With all mic clients stopped, run `sudo sysctl -w machdep.piano_audio_mic_quad=0` and allow the previous graph to close (15 seconds idle by default). Leave the mic route at 0 and dual at 1 for DMIC0/DMIC2. Channel count changes apply at the next capture start and the plain Mic publishes its new width on HAL reconnect.
+**The default is the VA pair with Endfire requested.** If quad was explicitly enabled, return to two channels first. With all mic clients stopped, run `sudo sysctl -w machdep.piano_audio_mic_quad=0` and allow the previous graph to close (500 ms capture idle window). Leave the mic route at 0 and dual at 1 for DMIC0/DMIC2. Channel count changes apply at the next capture start and the plain Mic publishes its new width on HAL reconnect.
 
 Select **Mic (noise reduced)** and keep recording. Write one mode at a time, then check the applied state after capture settles. Substitute `0` or `2` for `1` to compare CPU or raw in the same recording.
 

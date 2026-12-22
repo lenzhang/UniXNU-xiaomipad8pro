@@ -24,7 +24,7 @@ client of it (`package/include/PianoAdspContract.h`) and never starts, stops or 
 - `piano-audio=7` with `piano-audio-tone=1`: also the tone walk, one speaker at a time (1 kHz, -20 dBFS, 600 ms each, gain 160, a 5 s
   watchdog; attended). Without `piano-audio-tone=1` nothing is powered up below level 8.
 - `piano-audio=8`: after levels 4-6 (7 with the tone), for the rest of the boot: the macOS Speaker on the DSP (the dsp transport: the
-  speaker plan at the first sound, the safety chain, down after `piano-audio-idle` ms of silence), gain 160, full scale at -20 dBFS.
+  speaker plan at the first sound, the safety chain, down after 3 s of silence), gain 160, full scale at -20 dBFS.
 - `piano-audio=9`: also the daily level (`piano-audio-gain` up to 192, `piano-audio-ceiling` up to -1 dBFS, the kernel's master volume
   and mute); `piano-audio=10`: also the Mic (the capture plan with the VA macro's DMIC path).
 

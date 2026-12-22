@@ -65,6 +65,7 @@ unsigned gPdInputs;
 IOLock *gRpcLock;
 char gRpcLast[PIANO_AUDIO_RPC_LINE], gRpcFailure[PIANO_AUDIO_RPC_LINE];
 uint32_t gRpcFailures;
+#if PIANO_AUDIO_FLUENCE_FILE
 void recordRpc(const char *line, int failed)
 {
   IOLockLock(gRpcLock);
@@ -75,6 +76,7 @@ void recordRpc(const char *line, int failed)
   }
   IOLockUnlock(gRpcLock);
 }
+#endif
 void pdInput(unsigned bit)
 {
   const unsigned old = __atomic_fetch_or(&gPdInputs, bit, __ATOMIC_ACQ_REL);

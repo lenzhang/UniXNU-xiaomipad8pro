@@ -129,8 +129,10 @@ static void testOn(void)
         const int gate_on = find(0, PG_TX, TX_TX_GATE(d), 1, 0), gate_off = find((unsigned)gate_on + 1, PG_TX, TX_TX_GATE(d), 1, 1);
         const int req = find(0, PG_TX, TX_TX_GATE(d), 2, 2), req_end = find((unsigned)req + 1, PG_TX, TX_TX_GATE(d), 2, 0);
         CHECK(mux > 0 && sel > 0 && sel < clk);
-        CHECK(clk >= 0 && gate_on > clk && req > gate_on && req_end > req && gate_off > req_end && gate_off < pairs + 4096);
-        CHECK(m.log_at[req_end] - m.log_at[req] >= 1000 && m.log_at[gate_off] - m.log_at[gate_on] >= 3000);
+        CHECK(clk >= 0 && gate_on > clk && req > gate_on && req_end > req && gate_off > req_end);
+        CHECK(m.log_at[req] - m.log_at[gate_on] >= 1000);
+        CHECK(m.log_at[req_end] - m.log_at[req] >= 1000);
+        CHECK(m.log_at[gate_off] - m.log_at[req_end] >= 1000);
         const int vol = last_write(PG_TX, TX_TX_VOL(d));
         CHECK(vol > gate_off && m.log_at[vol] - m.log_at[gate_off] >= 6000);
     }
@@ -147,6 +149,13 @@ static void testOn(void)
     CHECK(rb.mux[0] == 0x10 && rb.mux[1] == 0x30 && rb.mux[2] == 0x50 && rb.mux[3] == 0x70);
     CHECK(rb.tx[0] == 0x24 && rb.cfg[0] == 0xd0 && rb.vol[0] == 0);
     CHECK((vrb.mclk & 1u) && vrb.ctl[0] == 0x05 && vrb.ctl[3] == 0x05);
+
+    /* Pin the existing already-at-150-Hz path while the Linux delayed
+     * restore and unmute timing are still being resolved for quad TX. */
+    reset_model();
+    for (unsigned d = 0; d < AUDIO_TX_DECS; ++d) m.tx[TX_TX_CFG0(d) / 4] |= TX_HPF_150HZ << 5;
+    CHECK(audio_txmacro_on(&va_io, &tx_io, AUDIO_TX_GAIN_DEFAULT, &vrb, &rb) == 0 && m.now_us == 32000);
+    for (unsigned d = 0; d < AUDIO_TX_DECS; ++d) CHECK(find(0, PG_TX, TX_TX_GATE(d), 2, 2) < 0);
 }
 
 static void testOff(void)

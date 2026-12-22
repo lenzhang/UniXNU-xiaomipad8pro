@@ -56,6 +56,7 @@ extern "C" {
 #define AUDIO_LIVE_TARGET 960u            /* 20 ms before the four-period DSP queue */
 #define AUDIO_LIVE_DEPTH PIANO_AUDIO_IN_FLIGHT /* speaker periods queued at the DSP while playing: 40 ms */
 #define AUDIO_LIVE_IDLE_MS 3000u         /* no sound (or no device) this long: the path goes down */
+#define AUDIO_LIVE_MIC_IDLE_MS 500u     /* StopIO/tap-close reopen debounce */
 #define AUDIO_LIVE_IDLE_MAX_MS 600000u
 #define AUDIO_LIVE_STATUS_MS 500u        /* the amplifiers' status while they play */
 #define AUDIO_LIVE_LATE_STOPS 3u         /* late stops before the path is off for the boot */
@@ -113,6 +114,7 @@ typedef struct {
     uint32_t sound_at;                   /* the time of the last such period (ms) */
     int age_signed;                      /* duplex-age1 (private DUPLEX-R3.md): 1 the sound age is signed (the fix), 0 the old unsigned test */
     int have_sound;
+    uint32_t play_wake_frames;           /* wake on nonzero PCM and prefill while the DACs are muted */
     int have_pcm;                        /* nonzero PCM actually accepted in this output epoch */
     uint32_t output_head;                /* StartIO's producer boundary; only the consumer discards older PCM */
     uint32_t output_frames;              /* reader geometry; the 480-frame experiment retains its old trim policy */
@@ -307,7 +309,7 @@ typedef struct {
     const AudioPorts *ports;
     AudioAmps *amps;
     AudioLiveShared *sh;
-    int finished, off, held, was_held, aborting;
+    int finished, off, held, was_held, aborting, mic_first;
     uint32_t started_at, now;
     /* ---- the speaker path */
     AudioLivePlan splan;
@@ -342,6 +344,7 @@ typedef struct {
     int gain_changing, gain_witness;
     AudioAmpsTransition amp_transition;
     int amp_action, amp_fault_zero;
+    int amp_reset_unconfirmed;            /* retain the graph clock if neither register shutdown nor reset completed */
     uint32_t amp_epoch;
     uint64_t amp_start_us;
     uint32_t amp_max_step_us, amp_min_fill, amp_first_returned, amp_reports;
@@ -445,11 +448,10 @@ typedef struct {
 /* After audio_session_tick finished with the hardware kept (audio_session_kept): the session's amplifiers, ops, guard and ports.
  * 0, or -1 (nothing set) when the session did not hand over. */
 int audio_live_init(AudioLive *l, const AudioLiveConfig *c, const AudioSession *session, AudioLiveShared *sh);
-/* One tick at now_ms with PianoPower's health (o: the observation; null keeps the guard's state). Returns the milliseconds until
- * the next tick wants to run (5 while a stream runs, 2 while a plan moves, AUDIO_LIVE_IDLE_TICK_MS with both paths down: the
- * transport wakes the owner at the first sound), 0 once finished (the guard went off: everything is down and the amplifiers are
- * held in reset). */
+/* Service the owner with the latest health observation (null keeps the guard
+ * state). Returns the next delay in µs, or 0 on terminal exit. */
 uint32_t audio_live_tick(AudioLive *l, const AdgObservation *o, uint32_t now_ms);
+int audio_live_lpi_batch(const AudioLive *l);
 void audio_live_receive(AudioLive *l, const uint8_t *packet, uint32_t length, uint32_t now_ms);
 /* The owner's stop: both paths down (hard: without DSP commands), the amplifiers held in reset, the TDM pins given back, then
  * finished. */

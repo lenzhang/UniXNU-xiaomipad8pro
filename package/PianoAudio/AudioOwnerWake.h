@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
+#include <stdint.h>
+
+/* One owner and several event producers. The kernel wait must be registered
+ * before arming. Take the events before draining the inbox or reading intent. */
+enum {
+    AudioWakeRx = 1u, AudioWakePlay = 2u, AudioWakeControl = 4u,
+    AudioWakeState = 8u, AudioWakePm = 16u, AudioWakeDeadline = 32u,
+    AudioWakeArmed = 64u, AudioWakeBatch = 128u
+};
+#define AUDIO_WAKE_INBOX_WATERMARK 40u
+
+static inline uint32_t audio_owner_take(uint32_t *events)
+{
+    return __atomic_exchange_n(events, 0u, __ATOMIC_ACQ_REL) & ~(AudioWakeArmed | AudioWakeBatch);
+}
+
+static inline int audio_owner_arm(uint32_t *events, int batch)
+{
+    uint32_t expected = 0;
+    return __atomic_compare_exchange_n(events, &expected, AudioWakeArmed | (batch ? (uint32_t)AudioWakeBatch : 0u),
+                                       0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+/* Returns 1 only for the producer that needs to wake the registered waiter.
+ * A deferred WRITE_DONE still publishes Rx. A later state or control event
+ * can always take the arm even when deferred packets already set that bit. */
+static inline int audio_owner_signal(uint32_t *events, uint32_t reason, int may_batch)
+{
+    uint32_t old = __atomic_load_n(events, __ATOMIC_ACQUIRE);
+    for (;;) {
+        const int kick = (old & AudioWakeArmed) && !(may_batch && (old & AudioWakeBatch));
+        const uint32_t next = (old | reason) & ~(kick ? (uint32_t)AudioWakeArmed : 0u);
+        if (__atomic_compare_exchange_n(events, &old, next, 1, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return kick;
+    }
+}

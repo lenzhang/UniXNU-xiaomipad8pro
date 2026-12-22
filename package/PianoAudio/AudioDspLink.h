@@ -59,6 +59,12 @@ typedef struct {
 void audio_inbox_init(AudioInbox *b);
 int audio_inbox_put(AudioInbox *b, const uint8_t *data, uint32_t length);   /* 0, or -1 (full or too long: counted) */
 uint32_t audio_inbox_get(AudioInbox *b, uint8_t *out, uint32_t capacity);  /* a packet's length, or 0 */
+/* On the producer after a put, or the owner when it checks for remaining work. */
+static inline uint32_t audio_inbox_pending(const AudioInbox *b)
+{
+    const uint32_t tail = __atomic_load_n(&b->tail, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&b->head, __ATOMIC_ACQUIRE) - tail;
+}
 
 /* ---- the GPR source ports (docs/drivers/audio.md 10.10): the ports our APM commands, PRM requests and data commands leave from (the
  * DSP answers to the port a command came from). Three stacks that ran on this DSP family disagree, so the set is a boot argument

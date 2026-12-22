@@ -21,7 +21,7 @@
 //                  closed: the TDM pins muxed, the DSP's PCM streams through bypass, the buffers in the audio slice (PianoDspMemory.h).
 //   piano-audio=7  also the tone walk, only with piano-audio-tone=1 (<= -20 dBFS, <= 3 s of tone, gain 160, 5 s watchdog): attended.
 //   piano-audio=8  levels 4-6 (and 7 with piano-audio-tone=1), then for the rest of the boot the macOS Speaker on the DSP (AudioLive.h:
-//                  the dsp transport; the speaker plan comes up with the first sound and goes down after piano-audio-idle ms without
+//                  the dsp transport; the speaker plan comes up with the first sound and goes down after 3 s without
 //                  one): at this level gain 160 and full scale at -20 dBFS. Sound comes out of the speakers.
 //   piano-audio=9  also the daily level: piano-audio-gain=G (absent: 243, applied only while speaker protection runs, capped to 231 otherwise; =0 the level's own),
 //                  piano-audio-ceiling=DB (full scale at -DB dBFS, 1..40; absent 1, =0 the level's own), piano-audio-volume=P (the kernel's master volume,
@@ -36,7 +36,7 @@
 // devices), piano-audio-ports=N (the GPR port set: 0 Ubuntu's, 1 sheng's, 2 SunUEFI's; AudioDspLink.h), piano-audio-ports-try=1
 // (walk the other sets while nobody answers), piano-audio-lpass-read=0, piano-audio-preset-any=1, piano-audio-i2c-swap=0|1|2 (2),
 // piano-audio-i2c-half=US (5), piano-audio-mic=0, piano-audio-silence=MS (2000), piano-audio-tone-mask=M (0xf),
-// piano-audio-tone-ms=MS (600), piano-audio-tone-gap=MS (150), piano-audio-tone-gain=G (160, never more), piano-audio-idle=MS (absent 15000; =0 the compiled 3000),
+// piano-audio-tone-ms=MS (600), piano-audio-tone-gap=MS (150), piano-audio-tone-gain=G (160, never more),
 // piano-audio-vol-floor-db=DB (60: the master volume's floor in dB, 36..72 as -DB, -36 the old squared curve, 50% stays -9 dB;
 // machdep.piano_audio_vol_floor_db at run time, the Speaker's current volume re-applied).
 // docs/drivers/audio.md section 6 has them all. Without piano-audio the driver declines in probe() and maps nothing.
@@ -126,7 +126,6 @@ void readArgs()
   l.smmu = gArgs.smmu;
   l.liveGain = bootArg("piano-audio-gain", 243);       // governed default: absent = 243 (applied under protection, capped else); =0 the level's own (AudioLive.c)
   l.liveCeilingDb = bootArg("piano-audio-ceiling", 1); // governed default: absent = 1 (-1 dBFS); =0: the level's own ceiling (AudioLive.c)
-  l.liveIdleMs = bootArg("piano-audio-idle", 15000);   // governed default: absent = 15000 ms; =0 the compiled 3000 ms (clamped <=600000 in AudioLive.c)
   l.micGain = bootArg("piano-audio-mic-gain", 0);
   l.spk = bootArg("piano-audio-spk", 3);   // governed default: absent = 3 (protection + endpoint clock); 0, or 1 + the round-2 variant bits (AudioSpkProt.h SPK_VAR_*)
   if (!spk_request_valid(int(l.spk))) l.spk = 0;   // speaker protection (levels 8-10; machdep.piano_audio_spk at run time)

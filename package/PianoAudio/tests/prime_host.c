@@ -17,12 +17,14 @@ static AudioLedger events;
 static int16_t out[AUDIO_LIVE_RING*2], in[AUDIO_LIVE_MIC_RING], pcm[AUDIO_LIVE_RING*2];
 static uint8_t dma[AUDIO_DMA_BYTES];
 
+static uint64_t clock_us(void *ctx) {(void)ctx; return 201000;}
+
 static void init(void)
 {
     memset(&live,0,sizeof live); memset(&events,0,sizeof events);
     audio_live_shared_init(&shared,out,in,AUDIO_Q15_ONE);
     live.sh=&shared; live.ledger=&events; live.cfg.level=9;
-    live.ops.dma=dma; live.ops.dma_bytes=sizeof dma;
+    live.ops.clock_us=clock_us; live.ops.dma=dma; live.ops.dma_bytes=sizeof dma;
     live.spk_mode=SpkQuiet;
     CHECK(!audio_chain_init(&live.chain,4));
     for(unsigned n=0;n<AUDIO_LIVE_RING*2;++n) pcm[n]=(n&1)?-1000:1000;

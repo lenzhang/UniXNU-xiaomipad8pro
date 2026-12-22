@@ -93,8 +93,8 @@ int audio_amps_poll(AudioAmps *g, AudioAmpsPoll *poll);
 int audio_amps_all_down(const AudioAmps *g);
 /* Power all four configured amplifiers up, muted, at min(gain, AUDIO_AMPS_TEST_GAIN). 0; or all of them shut down again. */
 int audio_amps_start(AudioAmps *g, unsigned gain);
-/* The same at min(gain, cap, FS19XX_GAIN_HARD_LIMIT): levels 8-10's playing gain (cap 160 at level 8, 231 from level 9, 243 under
- * speaker protection). */
+/* The boot test's group start with an explicit cap. Runtime power uses
+ * the transition below so it can keep servicing PCM. */
 int audio_amps_start_capped(AudioAmps *g, unsigned gain, unsigned cap);
 /* Single-owner transition for the live path. Step runs at most one bus phase.
  * The clock is monotonic microseconds and is sampled again after each prefix. */
@@ -105,6 +105,7 @@ typedef struct {
     uint64_t step_us;
     uint64_t ready_us[AUDIO_AMPS];
     unsigned phase, slot, gain, bad;
+    uint32_t min_settle_us;
     int result;
 } AudioAmpsTransition;
 void audio_amps_begin_start(AudioAmps *g, AudioAmpsTransition *t, unsigned gain, unsigned cap, uint64_t bclk_ready_us);
@@ -112,10 +113,8 @@ void audio_amps_begin_stop(AudioAmps *g, AudioAmpsTransition *t);
 void audio_amps_step(AudioAmps *g, AudioAmpsTransition *t, uint64_t (*clock_us)(void *), void *ctx);
 /* Terminal fail-safe. Assert reset without waiting for register I/O or a deadline. */
 void audio_amps_reset(AudioAmps *g);
-/* Runtime gain, one bus transaction per call after PCM refill; the same caps as start. Only a fully started group may change.
- * A failed write shuts down all four. The caller discards partial status polls across the four-slot update. */
-int audio_amps_gain_slot(AudioAmps *g, unsigned slot, unsigned gain, unsigned cap);
-/* Bus-only variants. On failure the caller must power down or reset the group. */
+/* Runtime gain and unmute use bounded bus bursts. On failure the owner
+ * powers down or resets the group before it releases the bit clock. */
 int audio_amps_try_gain_slot(AudioAmps *g, unsigned slot, unsigned gain, unsigned cap);
 int audio_amps_try_unmute(AudioAmps *g);
 /* Mute the started amplifiers' DACs (they stay powered up, the stream's zeros keep their clocks): every write tried; the slots with a

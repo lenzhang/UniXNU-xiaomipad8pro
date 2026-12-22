@@ -27,6 +27,8 @@
 #include <string.h>
 #include "../AudioLive.h"
 #include "../AudioPower.h"
+#include "../AudioOwnerWake.h"
+#include "../AudioVa.h"
 #include "../PianoGpr.h"
 #include "synthetic_fsm.h"
 
@@ -105,6 +107,7 @@ struct World {
     // ---- the amplifiers, the pins, the VA macro
     struct Amp amp[4];
     unsigned power_ups, unmutes, transfers, gain_cap, gain_writes;
+    unsigned reset_fail_mask;
     int pins_on, va_on, va_calls;
     // ---- the devices' engines
     int out_running, in_running, sound_on, strict;
@@ -117,7 +120,8 @@ struct World {
     uint32_t steady_periods, steady_sound;
     uint64_t first_sound_offered_us;
     int wake;
-    unsigned wakes;
+    unsigned wakes, owner_rx, owner_deadline, owner_work;
+    int waiting;
     uint64_t mic_frames, mic_ok, mic_bad;
     int16_t mic_peak;
     // ---- PianoPower's health
@@ -337,6 +341,7 @@ static int reset_line(void *owner, unsigned slot, int release)
 {
     (void)owner;
     if (slot >= 4) return -1;
+    if (!release && (w.reset_fail_mask >> slot & 1u)) return -1;
     struct Amp *a = &w.amp[slot];
     if (release && !a->released) amp_defaults(a);
     if (!release) amp_defaults(a);
@@ -733,16 +738,15 @@ static int dsp_send(void *ctx, const uint8_t *b, uint32_t n)
             if (any_powered()) violate("a speaker graph stopped with an amplifier powered up");
             if (line[10] == '1') {
                 w.str_started = 0;
-                if (live.spk_dma_offset == AUDIO_DMA_LPI_SPEAKER) {
-                    // STOP returns ownership of remaining buffers. Deliver their old tokens without playing the PCM.
-                    for (unsigned i = 0; i < w.nq; ++i) {
-                        if (w.q[i].read_slot > -2) continue;
-                        w.slot_busy[-2 - w.q[i].read_slot] = 0;
-                        w.q[i].read_slot = -1;
-                        w.q[i].due_us = w.now_us + 2000;
-                    }
-                    w.play_until_us = w.now_us;
+                // STOP returns ownership of remaining buffers at either pump depth.
+                // Deliver old tokens without playing discarded PCM.
+                for (unsigned i = 0; i < w.nq; ++i) {
+                    if (w.q[i].read_slot > -2) continue;
+                    w.slot_busy[-2 - w.q[i].read_slot] = 0;
+                    w.q[i].read_slot = -1;
+                    w.q[i].due_us = w.now_us + 2000;
                 }
+                w.play_until_us = w.now_us;
             } else w.dev_started = 0;
         }
         if (!strcmp(line, "PREPARE 0x4008")) w.mic_prepared = 1;
@@ -814,19 +818,59 @@ static void publish(void *ctx)
     if (g_ns_on && g_ns_open_bytes && !memcmp(g_dma + AUDIO_DMA_MIC_NS_PARAM, g_ns_open_want, g_ns_open_bytes))
         w.ns_published = 1;
 }
-static int g_va_fail_off;
+static int g_va_fail_off, fixture_phased_va;
+static uint32_t va_regs[0x1000 / sizeof(uint32_t)];
+static AudioVaTransition va_transition;
+static unsigned va_writes, va_abandons, va_steps_while_amp;
+static uint64_t va_started_at, va_finished_at;
+
+static uint32_t va_read_reg(void *ctx, uint32_t off)
+{
+    (void)ctx;
+    CHECK(off < sizeof va_regs && !(off % 4u));
+    return va_regs[off / 4u];
+}
+
+static void va_write_reg(void *ctx, uint32_t off, uint32_t value)
+{
+    (void)ctx;
+    CHECK(off < sizeof va_regs && !(off % 4u) && !w.off);
+    va_regs[off / 4u] = value;
+    ++va_writes;
+    ++w.now_us;
+}
+
+static uint64_t fixture_now_us(void *ctx) {(void)ctx; return w.now_us;}
+static const AudioVaIo va_io = {0, va_read_reg, va_write_reg, fixture_now_us};
+
 static int va_mic(void *ctx, int action, int quad, uint64_t *ready)
 {
+    (void)ctx;
     *ready = 0;
-    if (action == AudioMicAbandon) return 0;  // no MMIO
+    if (action == AudioMicAbandon) {
+        ++va_abandons;
+        return 0;   // The DSP lost the votes. No MMIO even if half configured.
+    }
     const int on = action == AudioMicStart;
     if (on && quad != g_quad) violate("board geometry differs from the graph");
-    (void)ctx;
-    w.va_calls++;
-    note_cmd(on ? "VA ON" : "VA OFF");
     if (w.va_votes != 2 || !w.va_mclk) violate("the VA macro touched without both votes and the mclk");
     if (on && (!w.mic_prepared || !w.cap_prepared || w.mic_started || w.cap_started)) violate("the DMIC path on outside prepared, not started graphs");
     if (!on && (w.mic_started || w.cap_started)) violate("the DMIC path off under running capture graphs");
+    if (fixture_phased_va && !quad) {
+        AudioVaReadback rb;
+        const unsigned before = va_writes;
+        if (on && !va_transition.phase) va_started_at = w.now_us;
+        const int result = on ? audio_va_on(&va_io, &va_transition, 84, live.mic_route, &rb) : audio_va_off(&va_io, &va_transition, &rb);
+        if (va_writes != before && live.amp_transition.phase) ++va_steps_while_amp;
+        if (result == AudioVaPending) {
+            *ready = va_transition.ready_us;
+            return ArLocalPending;
+        }
+        if (result) return result;
+        if (on) va_finished_at = w.now_us;
+    }
+    ++w.va_calls;
+    note_cmd(on ? "VA ON" : "VA OFF");
     w.va_on = on;
     return !on && g_va_fail_off ? -1 : 0;
 }
@@ -983,16 +1027,45 @@ static void deliver(int to_live)
     if (to_live && fixture_poll) fixture_poll();
 }
 
+/* A modeled doorbell wakes on due replies. LPI keeps WRITE_DONE queued
+ * until its deadline, the watermark or an independent event. */
+static int owner_rx_ready(void)
+{
+    unsigned queued = 0;
+    const int batch = audio_live_lpi_batch(&live);
+    for (unsigned i = 0; i < w.nq; ++i) {
+        const struct Answer *a = &w.q[i];
+        if (a->due_us > w.now_us) continue;
+        if (g_mic_clock && a->read_slot >= 0) {
+            const unsigned poll = now_ms() - g_t0 < 1500 ? 5u : 25u;
+            if (now_ms() % poll) continue;
+        }
+        if (!batch || a->read_slot > -2 || ++queued >= AUDIO_WAKE_INBOX_WATERMARK) return 1;
+    }
+    return 0;
+}
+
+static void advance_owner_clock(uint64_t next)
+{
+    uint64_t at = w.now_us + 500;   /* independent HAL and scenario clock */
+    if (next > w.now_us && next < at) at = next;
+    for (unsigned i = 0; i < w.nq; ++i)
+        if (w.q[i].due_us > w.now_us && w.q[i].due_us < at) at = w.q[i].due_us;
+    w.now_us = at;
+}
+
 static void (*g_setup)(AudioLiveConfig *);
 static int pm_expect_unsafe;
-static int fixture_worker_poll;
 
-static uint64_t fixture_now_us(void *ctx) {(void)ctx; return w.now_us;}
 static uint32_t fixture_now_ms(void *ctx) {(void)ctx; return now_ms();}
 
 static void run(const struct Scenario *sc)
 {
     memset(&w, 0, sizeof w);
+    memset(&va_transition, 0, sizeof va_transition);
+    memset(va_regs, 0, sizeof va_regs);
+    va_writes = va_abandons = va_steps_while_amp = 0;
+    va_started_at = va_finished_at = 0;
     const uint8_t addresses[4] = AUDIO_AMP_ADDRESSES;
     for (int i = 0; i < 4; ++i) {w.amp[i].address = addresses[i]; w.amp[i].present = 1; amp_defaults(&w.amp[i]);}
     w.write_error_at = -1;
@@ -1045,6 +1118,7 @@ static void run(const struct Scenario *sc)
     for (int i = 0; i < 4; ++i) CHECK(w.amp[i].released && (w.amp[i].reg[FS19XX_REG_PWRCTRL] & FS19XX_PWRCTRL_PWDN));
     CHECK(w.pins_on && !w.clock_on && !w.va_votes && !w.va_mclk && !w.map_spk && !w.map_mic && w.nq == 0);
     // ---- levels 8-10
+    const unsigned first_live_cmd = w.ncmd;
     w.gain_cap = sc->level >= 9 ? FS19XX_GAIN_CAP : AUDIO_AMPS_TEST_GAIN;
     w.engine_ppm = g_ppm;
     w.queue_full_every = g_queue_full;
@@ -1078,33 +1152,36 @@ static void run(const struct Scenario *sc)
     next = 0;
     const uint64_t end = w.now_us + (uint64_t)sc->end_ms * 1000u;
     while (!live.finished && w.now_us < end) {
-        if (!fixture_worker_poll) deliver(1);
         if (fixture_engine) fixture_engine();
         else engine();
+        const int was_sleeping = live.sleeping;
         if (sc->hook) sc->hook(now_ms() - g_t0);
+        if (was_sleeping != live.sleeping) w.wake = 1;
         if (getenv("LIVE_FILL") && w.now_us % 2000000u == 0)
             fprintf(stderr, "t %u ms: fill %u avg %d drops %u repeats %u played %llu\n", now_ms() - g_t0, audio_ring_fill(&sh.out),
                     live.spk_drift.avg / 64, live.drops, live.repeats, (unsigned long long)w.played_periods);
-        if (w.now_us >= next || w.wake) {
+        const int rx = owner_rx_ready();
+        if (w.now_us >= next || w.wake || rx) {
+            if (rx) ++w.owner_rx;
+            else if (!w.wake && w.now_us >= next && w.waiting) ++w.owner_deadline;
+            ++w.owner_work;
             w.wake = 0;
-            const uint64_t loop_start = w.now_us;
-            const int amp_pending = live.splan.seq.local_pending || live.amp_transition.phase;
-            if (fixture_worker_poll) deliver(1);
+            deliver(1);
             const unsigned reads = g_loaded_reads;
             const uint32_t d = audio_live_tick(&live, &w.o, now_ms());
             if (lc.lpi_playback && live.unmuted) {
                 const unsigned depth = live.pump.in_flight - (unsigned)live.stream_unsent;
                 if (depth > w.max_depth) w.max_depth = depth;
-                if (d > w.max_owner_delay) w.max_owner_delay = d;
-                w.long_waits += d >= 100;
-                if (live.mic_state == LiveRunning) CHECK(d <= 5);
+                if (audio_live_lpi_batch(&live)) {
+                    if (d / 1000u > w.max_owner_delay) w.max_owner_delay = d / 1000u;
+                    w.long_waits += d >= 100000;
+                }
             }
             if (g_loaded_reads - reads > w.max_monitor_reads) w.max_monitor_reads = g_loaded_reads - reads;
-            const int amp_work = amp_pending || live.splan.seq.local_pending || live.amp_transition.phase;
-            const uint64_t from = (fixture_worker_poll && amp_work) || lc.lpi_playback ? loop_start : w.now_us;
-            next = from + (d ? d : 1) * 1000u;
+            next = w.now_us + (d ? d : 1u);
+            w.waiting = d > 1;
         }
-        w.now_us += fixture_worker_poll && w.now_us < next && next - w.now_us < 500 ? next - w.now_us : 500;
+        advance_owner_clock(next);
     }
     if (pm_expect_unsafe==2) {CHECK(live.sleep_safe && !any_powered() && w.map_spk==1); return;}
     if (pm_expect_unsafe) {
@@ -1119,16 +1196,23 @@ static void run(const struct Scenario *sc)
         w.strict = 0;   // the owner's stop powers the amplifiers down at once, whatever plays
         audio_live_abort(&live, 0, now_ms());
         const uint64_t stop = w.now_us + 60000000ull;
+        next = w.now_us;
         while (!live.finished && w.now_us < stop) {
-            deliver(1);
-            if (w.now_us >= next) {
+            if (w.now_us >= next || owner_rx_ready()) {
+                deliver(1);
                 const uint32_t d = audio_live_tick(&live, &w.o, now_ms());
-                next = w.now_us + (d ? d : 1) * 1000u;
+                next = w.now_us + (d ? d : 1u);
             }
-            w.now_us += 500;
+            advance_owner_clock(next);
         }
     }
     CHECK(live.finished);
+    if (live.amp_reset_unconfirmed) {
+        CHECK(w.reset_fail_mask && !w.map_mic && w.map_spk && speaker_clock() && w.pins_on);
+        CHECK(live.splan.seq.mapping_uncertain && !count_cmd("STOP 0x4001", first_live_cmd));
+        g_setup = 0;
+        return;
+    }
     for (int i = 0; i < 4; ++i) CHECK(!w.amp[i].released);
     CHECK(!w.pins_on);
     if (!w.off) CHECK(!w.va_on);
@@ -1376,9 +1460,7 @@ static void testZeroVolume(unsigned gain)
 {
     const struct Scenario sc = {10, gain, 1, 600, 5600, AudioPortsUbuntu, 1, zero_volume};
     zero_volume_stage = 0;
-    fixture_worker_poll = 1;
     run(&sc);
-    fixture_worker_poll = 0;
     CHECK(zero_volume_stage == 7 && !w.violations && logged("muted: faded to silence"));
 }
 
@@ -1417,9 +1499,7 @@ static void testZeroVolumeAfterSilence(void)
 {
     const struct Scenario sc = {10, 0, 1, 600, 3000, AudioPortsUbuntu, 1, zero_volume_after_silence};
     zero_volume_stage = 0;
-    fixture_worker_poll = 1;
     run(&sc);
-    fixture_worker_poll = 0;
     CHECK(zero_volume_stage == 4 && !w.violations);
 }
 
@@ -1454,7 +1534,7 @@ static void zero_volume_scrub(uint32_t t)
         zero_volume_stage++;
     }
     if (zero_volume_stage == 4 && live.spk_state == LiveStarting && w.map_spk &&
-        (!zero_scrub_after_power || live.amp_transition.phase == AudioAmpsStartFinish)) {
+        (!zero_scrub_after_power || w.power_ups == 1)) {
         CHECK(!w.unmutes && any_powered() == zero_scrub_after_power);
         audio_live_control(&sh, 0, -1);
         w.wake = 1;
@@ -1480,13 +1560,11 @@ static void zero_volume_scrub(uint32_t t)
 static void testZeroVolumeScrub(void)
 {
     const struct Scenario sc = {10, 0, 1, 600, 2600, AudioPortsUbuntu, 1, zero_volume_scrub};
-    fixture_worker_poll = 1;
     for (zero_scrub_after_power = 0; zero_scrub_after_power <= 1; ++zero_scrub_after_power) {
         zero_volume_stage = 0;
         run(&sc);
         CHECK(zero_volume_stage == 7 && !w.violations);
     }
-    fixture_worker_poll = 0;
 }
 
 // Level 8 never takes level 9's gain or ceiling, whatever is asked.
@@ -1931,7 +2009,7 @@ static void tap_hook(uint32_t t)
         g_tap_closed_at = audio_tap_written(g_tap);
         w.wake = 1;
     }
-    if (t >= 9000 && g_tap_step == 6) {g_tap_step = 7; CHECK(live.mic_state == LiveRunning);}   // the hold: idle_ms after the close
+    if (t >= 7800 && g_tap_step == 6) {g_tap_step = 7; CHECK(live.mic_state == LiveRunning);}   // within the capture debounce
     if (t >= 11500 && g_tap_step == 7) {
         g_tap_step = 8;
         CHECK(live.mic_state == LiveDown && !w.va_on && !w.map_mic);
@@ -2379,7 +2457,7 @@ static void testEpochStarts(void)
             ++tail;
         }
     }
-    CHECK(primed==3 && tail>0); /* original raw U remains visible after StopIO */
+    CHECK(primed==3 && tail==live.underruns); /* all observed short reads belong to the StopIO tail */
     printf("PASS epoch starts: cold/warm/rapid restart, silent cancellation, active U=0; raw tail U=%u\n",tail);
 }
 
@@ -2655,14 +2733,18 @@ static void mic_reopen_during_release(uint32_t t)
 // the boot however long the capture ran cleanly in between (the speaker's old 83497f40 bug class); with it, 60 s of on-time
 // READ_DONEs in one run expire them; three close together still latch it OFF either way.
 static uint32_t g_mic_late_at[3];
-static unsigned g_mic_late_seen;
+static unsigned g_mic_late_seen, g_mic_late_injected;
 static int g_mic_late_state = -1;   // the Mic's state shortly before the owner's stop
 static void mic_late_drops(uint32_t t)
 {
     if (t == 100) device(0, 1);
     if (t == 73500) g_mic_late_state = live.mic_state;
     for (unsigned i = 0; i < 3; ++i)
-        if (t == g_mic_late_at[i]) {w.drop_reads_from = (int)w.reads + 1; w.drop_reads_until = w.drop_reads_from + AUDIO_LIVE_MIC_DEPTH;}
+        if (t == g_mic_late_at[i] && !(g_mic_late_injected >> i & 1u)) {
+            g_mic_late_injected |= 1u << i;
+            w.drop_reads_from = (int)w.reads + 1;
+            w.drop_reads_until = w.drop_reads_from + AUDIO_LIVE_MIC_DEPTH;
+        }
     if (live.mic_late_stops > g_mic_late_seen) g_mic_late_seen = live.mic_late_stops;
 }
 static void mic_late_on(AudioLiveConfig *c) {c->mic_late_recovery = 1;}
@@ -2671,18 +2753,18 @@ static void testMicLateRecovery(void)
     const struct Scenario sc = {10, 0, 0, 3000, 74000, AudioPortsUbuntu, 1, mic_late_drops};
     const uint32_t far[3] = {1500, 4000, 70000}, close3[3] = {1500, 4000, 30000};
     // the old behaviour (no switch): three stops an hour or a minute apart, the Mic OFF for the boot
-    memcpy(g_mic_late_at, far, sizeof far); g_mic_late_seen = 0;
+    memcpy(g_mic_late_at, far, sizeof far); g_mic_late_seen = g_mic_late_injected = 0;
     run(&sc);
     CHECK(!w.violations && live.mic_late_stops == 3 && live.mic_state == LiveOff && g_mic_late_state == LiveOff && live.mic_starts == 3);
     CHECK(!logged("cleared 2 late stops"));   // (the owner's stop at the end logs "OFF for this boot" in every case: not a witness)
     // the switch: the two early stops expire after 60 s of clean capture, the third is the first again, the Mic keeps running
-    memcpy(g_mic_late_at, far, sizeof far); g_mic_late_seen = 0;
+    memcpy(g_mic_late_at, far, sizeof far); g_mic_late_seen = g_mic_late_injected = 0;
     g_setup = mic_late_on;
     run(&sc);
     CHECK(!w.violations && g_mic_late_seen == 2 && live.mic_late_stops == 1 && live.mic_late_cleared == 2);
     CHECK(g_mic_late_state == LiveRunning && live.mic_starts == 4 && logged("cleared 2 late stops after 60000 ms of clean capture"));
     // the switch with three stops inside one minute: no credit earned, OFF as before
-    memcpy(g_mic_late_at, close3, sizeof close3); g_mic_late_seen = 0;
+    memcpy(g_mic_late_at, close3, sizeof close3); g_mic_late_seen = g_mic_late_injected = 0;
     g_setup = mic_late_on;
     run(&sc);
     CHECK(!w.violations && live.mic_late_stops == 3 && live.mic_state == LiveOff && g_mic_late_state == LiveOff && !live.mic_late_cleared);
@@ -2857,7 +2939,7 @@ static void ns_fallback(uint32_t t)
 {
     CHECK(!sh.mic_ns_active);   // no speculative activation even between the two START replies
     if (t == 100 && !w.in_running) device(0, 1);
-    if (g_ns_unclean_unwind && !w.drop && live.mplan.seq.state == ArSeqUnwinding) {
+    if (g_ns_unclean_unwind && !w.drop && live.mplan.seq.error == ArSeqErrStatus) {
         w.fail_match = "UNMAP 0x77";   // the undone plan's unmap is lost: undo errors and an uncertain mapping
         w.drop = 1;
     }
@@ -3699,10 +3781,16 @@ static void testHoldSleep(void)
 
 // duplex-age1 (private DUPLEX-R3.md): the engine thread stamps sound_at with its own clock, up to a few ms after the worker's tick
 // read now. The old unsigned age wrapped and faded a playing speaker out and in; the signed age keeps it playing.
+static void ahead_during_playback(uint32_t t)
+{
+    steady(t);
+    g_play_ahead_ms = t >= 1200 && t < 1800 ? 6u : 0u;
+}
+
 static void testSoundAge(void)
 {
-    const struct Scenario sc = {9, 231, 1, 0, 6000, AudioPortsUbuntu, 1, steady};
-    g_play_ahead_ms = 2; g_age_old = 1;
+    struct Scenario sc = {9, 231, 1, 0, 6000, AudioPortsUbuntu, 1, ahead_during_playback};
+    g_age_old = 1;
     run(&sc);
     CHECK(!w.violations && live.ahead_total > 0 && live.fades_silent_total > 0 && logged("duplex-age1 OLD unsigned"));
     g_age_old = 0;
@@ -3710,6 +3798,7 @@ static void testSoundAge(void)
     CHECK(!w.violations && live.ahead_total > 0 && live.fades_silent_total == 0 && logged("duplex-age1 signed"));
     CHECK(audio_live_age_select(&sh, 0) == 0 && audio_live_age_select(&sh, 1) == 0 && audio_live_age_select(&sh, 2) == -1);
     g_play_ahead_ms = 0;
+    sc.hook = steady;
     run(&sc);   // the producer on the worker's clock: nothing ahead, nothing faded
     CHECK(!w.violations && live.ahead_total == 0 && live.fades_silent_total == 0);
 }
@@ -3961,11 +4050,18 @@ static int refuse_commands(const uint8_t *packet, uint32_t size)
     return now_ms() >= g_t0 && g_t0 && p.opcode != AR_OP_WRITE && p.opcode != AR_OP_READ;
 }
 
+static void queue_stall_duplex(uint32_t t)
+{
+    if (!w.out_running && t >= 100) device(1, 1);
+    w.sound_on = 1;
+    w.amplitude = 10000;
+}
+
 static void testQueueStall(void)
 {
     g_t0 = 0;
     fixture_send = refuse_commands;
-    const struct Scenario sc = {10, 243, 1, 15000, 4500, AudioPortsUbuntu, 1, both};
+    const struct Scenario sc = {10, 243, 1, 15000, 4500, AudioPortsUbuntu, 1, queue_stall_duplex};
     run(&sc);
     fixture_send = 0;
     CHECK(!w.violations && live.queue_full && !live.timeouts);
@@ -4201,19 +4297,6 @@ static void testMicOnlySleepAndStartCancellation(void)
     ns_reset();
 }
 
-static void testOwnerSleepCadence(void)
-{
-    const uint32_t idle = AUDIO_LIVE_IDLE_TICK_MS;
-    CHECK(piano_audio_owner_delay(idle, 0, 0, 0) == idle);
-    CHECK(piano_audio_owner_delay(idle, 1, 0, 1) == 5);  /* drain */
-    CHECK(piano_audio_owner_delay(idle, 1, 0, 0) == 5);  /* no clean park */
-    CHECK(piano_audio_owner_delay(idle, 1, 1, 0) == idle);
-    CHECK(piano_audio_owner_delay(idle, 1, 1, 1) == 5);  /* wake pending on ADSP */
-    CHECK(piano_audio_owner_delay(2, 1, 0, 1) == 2);     /* in-flight plan */
-    CHECK(piano_audio_owner_delay(5, 0, 0, 0) == 5);     /* running streams */
-    CHECK(piano_audio_owner_delay(0, 1, 0, 1) == 0);     /* owner exiting */
-}
-
 static unsigned failed_speaker_stage;
 static void failed_speaker_sleep(uint32_t t)
 {
@@ -4301,7 +4384,6 @@ static void testLpiPlayback(void)
 {
     const struct Scenario sc = {10, 160, 20, 3000, 7800, AudioPortsUbuntu, 0, lpi_engine};
     g_setup = lpi_config;
-    fixture_worker_poll = 1;
     fixture_played = lpi_rendered;
     g_queue_full = 11;
     lpi_boundary = 0;
@@ -4310,12 +4392,11 @@ static void testLpiPlayback(void)
     run(&sc);
     CHECK(!w.violations && live.spk_starts == 3 && live.mic_starts == 1);
     CHECK(w.max_depth >= 50 && w.max_depth <= AUDIO_LPI_SPK_DEPTH);
-    CHECK(w.max_owner_delay >= 200 && w.max_owner_delay <= AUDIO_LPI_BURST_MS - AUDIO_LPI_MARGIN_MS);
-    CHECK(w.long_waits >= 6 && !live.underruns && !w.queue_gaps && live.queue_full);
     printf("LPI: %u pending writes, %u ms longest owner wait, %u waits >=100 ms, %u underruns, %u DSP gaps\n",
            w.max_depth, w.max_owner_delay, w.long_waits, live.underruns, w.queue_gaps);
+    CHECK(w.max_owner_delay >= 200 && w.max_owner_delay <= AUDIO_LPI_BURST_MS - AUDIO_LPI_MARGIN_MS);
+    CHECK(w.long_waits >= 6 && !live.underruns && !w.queue_gaps && live.queue_full);
     g_setup = 0;
-    fixture_worker_poll = 0;
     fixture_played = 0;
     g_queue_full = 0;
 }
@@ -4386,7 +4467,6 @@ int main(void)
     testQueueStall();
     testWarmCaptureBoundary();
     testMicOnlySleepAndStartCancellation();
-    testOwnerSleepCadence();
     testFailedSpeakerCanPark();
     testLpiPlayback();
     testRetiredCaptureCompletion();

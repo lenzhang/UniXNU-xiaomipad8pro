@@ -10,6 +10,7 @@
 // PianoPower owns it (piano-power>=2 in the same boot).
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
+#include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
@@ -19,6 +20,7 @@
 #include "AudioDspLink.h"
 #include "AudioLive.h"
 #include "AudioPcm.h"
+#include "AudioOwnerWake.h"
 #include "AudioPower.h"
 #include <sys/sysctl.h>
 #include <sys/kauth.h>
@@ -41,9 +43,35 @@ AudioLink gLink;
 PianoAdspChannel *gChannel;
 int gChannelUp;
 
-void onState(void *, int up) {__atomic_store_n(&gChannelUp, up ? 1 : 0, __ATOMIC_RELEASE);}
-// On PianoPower's DSP thread: copy and return (the contract's rule 2).
-void onReceive(void *, const uint8_t *data, uint32_t length) {audio_inbox_put(&gInbox, data, length);}
+uint32_t gOwnerEvents;
+uint64_t gRxAtUs;
+uint64_t nowUs(void *);
+
+void ownerSignal(uint32_t reason, bool mayBatch = false)
+{
+    if (audio_owner_signal(&gOwnerEvents, reason, mayBatch)) thread_wakeup((event_t)&gOwnerEvents);
+}
+
+void onState(void *, int up)
+{
+    __atomic_store_n(&gChannelUp, up ? 1 : 0, __ATOMIC_RELEASE);
+    ownerSignal(AudioWakeState);
+}
+
+// On PianoPower's DSP thread: one inbox copy and a coalesced wake.
+void onReceive(void *, const uint8_t *data, uint32_t length)
+{
+    (void)audio_inbox_put(&gInbox, data, length);
+    GprPacket header;
+    const bool mayBatch = audio_inbox_pending(&gInbox) < AUDIO_WAKE_INBOX_WATERMARK &&
+                          !gpr_decode(data, length, &header) && header.opcode == AR_OP_WRITE_DONE;
+    if (!mayBatch || !(__atomic_load_n(&gOwnerEvents, __ATOMIC_ACQUIRE) & AudioWakeBatch)) {
+        uint64_t empty = 0;
+        __atomic_compare_exchange_n(&gRxAtUs, &empty, nowUs(nullptr), false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    }
+    ownerSignal(AudioWakeRx, mayBatch);
+}
+
 const PianoAdspClient kClient = {onState, onReceive};
 
 uint32_t nowMs()
@@ -182,11 +210,12 @@ uint32_t levelsWord(const AudioSession &s)
 
 // ------------------------------------------------------------------------------------------------ levels 8-10
 // The dsp transport (AudioPcm.h): the devices' engine threads hand their periods to AudioLive.h's shared state; the first sound
-// while the speaker path is down, and every start or stop of a device, wakes the live thread (which otherwise sleeps 2 s).
+// and every start or stop of a device wake the owner, along with transport events.
 AudioLiveShared *gShared;
 AudioLive *gLive;
-IOLock *gWakeLock;
-bool gWake;
+IOLock *gSpkStatusLock;
+uint64_t gOwnerWakes, gOwnerRx, gOwnerPlay, gOwnerState, gOwnerControl, gOwnerPm, gOwnerDeadline;
+uint64_t gOwnerMaxUs, gRxMaxUs;
 uint32_t gIoSound, gIoUnderruns, gIoSkipped, gIoPolls;
 uint64_t gIoDropped;
 bool gIoWarm;
@@ -218,31 +247,31 @@ uint32_t elapsedUs(uint64_t start)
     return uint32_t(ns / 1000u);
 }
 
-void liveWake()
+void liveWake() {ownerSignal(AudioWakeControl);}
+
+void liveSleep(uint32_t us, bool batch)
 {
-    if (!gWakeLock) return;
-    IOLockLock(gWakeLock);
-    gWake = true;
-    IOLockWakeup(gWakeLock, &gWake, true);
-    IOLockUnlock(gWakeLock);
+    // Register the wait before exposing its arm. A producer before the arm
+    // leaves a pending bit; after the arm it can wake this wait directly.
+    assert_wait_timeout((event_t)&gOwnerEvents, THREAD_UNINT, us, kMicrosecondScale);
+    if (!audio_owner_arm(&gOwnerEvents, batch)) {
+        clear_wait(current_thread(), THREAD_AWAKENED);
+        return;
+    }
+    if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT)
+        __atomic_fetch_or(&gOwnerEvents, AudioWakeDeadline, __ATOMIC_RELEASE);
 }
 
-void liveSleep(uint32_t ms, uint64_t from)
+void ownerCount(uint32_t reasons)
 {
-    IOLockLock(gWakeLock);
-    if (!gWake) {
-        uint64_t deadline;
-        if (from) {
-            nanoseconds_to_absolutetime(uint64_t(ms) * kMillisecondScale, &deadline);
-            deadline += from;
-        } else {
-            clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
-        }
-        if (!from || deadline > mach_absolute_time())
-            IOLockSleepDeadline(gWakeLock, &gWake, deadline, THREAD_UNINT);
-    }
-    gWake = false;
-    IOLockUnlock(gWakeLock);
+    if (!reasons) return;
+    __atomic_add_fetch(&gOwnerWakes, 1u, __ATOMIC_RELAXED);
+    if (reasons & AudioWakeRx) __atomic_add_fetch(&gOwnerRx, 1u, __ATOMIC_RELAXED);
+    if (reasons & AudioWakePlay) __atomic_add_fetch(&gOwnerPlay, 1u, __ATOMIC_RELAXED);
+    if (reasons & AudioWakeControl) __atomic_add_fetch(&gOwnerControl, 1u, __ATOMIC_RELAXED);
+    if (reasons & AudioWakeState) __atomic_add_fetch(&gOwnerState, 1u, __ATOMIC_RELAXED);
+    if (reasons & AudioWakePm) __atomic_add_fetch(&gOwnerPm, 1u, __ATOMIC_RELAXED);
+    if (reasons & AudioWakeDeadline) __atomic_add_fetch(&gOwnerDeadline, 1u, __ATOMIC_RELAXED);
 }
 
 void dspRunning(void *, int output, int input)
@@ -278,7 +307,7 @@ uint32_t dspPlay(void *, const int16_t *stereo, uint32_t frames)
 {
     int wake = 0;
     const uint32_t n = audio_live_play(gShared, stereo, frames, nowMs(), &wake);
-    if (wake) liveWake();
+    if (wake) ownerSignal(AudioWakePlay);
     return n;
 }
 uint32_t dspCapture(void *, int16_t *frames, uint32_t frames_count, uint32_t channels)
@@ -376,18 +405,18 @@ void publishSpkLive()
 {
     AudioLiveSpkStatus status;
     audio_live_spk_status(gLive, &status);
-    IOLockLock(gWakeLock);
+    IOLockLock(gSpkStatusLock);
     gSpkLiveStatus = status;
-    IOLockUnlock(gWakeLock);
+    IOLockUnlock(gSpkStatusLock);
 }
 
 int spkProbeControl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 {
     if (!gLive || !gShared) return ENXIO;
-    IOLockLock(gWakeLock);
+    IOLockLock(gSpkStatusLock);
     const bool probing = gSpkLiveStatus.probing;
     const uint32_t until = gSpkLiveStatus.until;
-    IOLockUnlock(gWakeLock);
+    IOLockUnlock(gSpkStatusLock);
     const int32_t left = probing ? int32_t(until - nowMs()) : 0;
     int value = left > 0 ? left : 0;
     const int err = sysctl_handle_int(oidp, &value, 0, req);
@@ -404,9 +433,9 @@ int spkLive(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
     if (req->newptr) return EPERM;
     if (!gLive) return ENXIO;
-    IOLockLock(gWakeLock);
+    IOLockLock(gSpkStatusLock);
     const AudioLiveSpkStatus status = gSpkLiveStatus;
-    IOLockUnlock(gWakeLock);
+    IOLockUnlock(gSpkStatusLock);
     char line[640];
     const unsigned n = audio_live_spk_live_text(&status, nowMs(), line, sizeof line);
     return SYSCTL_OUT(req, line, size_t(n) + 1);
@@ -853,14 +882,47 @@ void registerLedger()
     sysctl_register_oid(&gLedgerOid);
 }
 
+struct sysctl_oid gOwnerOid;
+
+int ownerStats(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    char line[320];
+    snprintf(line, sizeof line,
+        "wakes_total %llu wakes_rx %llu wakes_play %llu wakes_ctrl %llu wakes_state %llu wakes_pm %llu wakes_deadline %llu "
+        "rx_to_service_max_us %llu tick_max_us %llu inbox_dropped %u",
+        (unsigned long long)__atomic_load_n(&gOwnerWakes, __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&gOwnerRx, __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&gOwnerPlay, __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&gOwnerControl, __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&gOwnerState, __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&gOwnerPm, __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&gOwnerDeadline, __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&gRxMaxUs, __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&gOwnerMaxUs, __ATOMIC_RELAXED),
+        __atomic_load_n(&gInbox.dropped, __ATOMIC_RELAXED));
+    return SYSCTL_OUT(req, line, strlen(line) + 1u);
+}
+
+void registerOwnerStats()
+{
+    gOwnerOid.oid_parent = &sysctl__machdep_children;
+    gOwnerOid.oid_number = OID_AUTO;
+    gOwnerOid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gOwnerOid.oid_name = "piano_audio_owner_stats";
+    gOwnerOid.oid_handler = ownerStats;
+    gOwnerOid.oid_fmt = "A";
+    gOwnerOid.oid_descr = "Live audio owner wake reasons and service timings";
+    gOwnerOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gOwnerOid);
+}
+
 // For the rest of the boot (until PianoPower's health stops it): the live paths on the session's hardware.
-void liveRun(const PianoAudioLevelArgs *a)
+__attribute__((noinline)) void liveRun(const PianoAudioLevelArgs *a)
 {
     AudioLiveConfig lc;
     audio_live_defaults(&lc, a->level);
     if (a->liveGain) lc.gain = a->liveGain;
     if (a->liveCeilingDb) lc.ceiling = audio_ceiling_db(a->liveCeilingDb);
-    if (a->liveIdleMs) lc.idle_ms = a->liveIdleMs;
     lc.mic_route = a->micRoute;
     lc.mic_diag = a->micRouteDiag;
     lc.mic_ns = int(a->micNs);   // mic-ns1: 0 keeps the capture plan the direct passthrough (AudioMicNs.h; machdep.piano_audio_mic_ns)
@@ -891,6 +953,7 @@ void liveRun(const PianoAudioLevelArgs *a)
     if (gLive->ledger) {bzero(gLive->ledger,sizeof(AudioLedger)); registerLedger();}
     else piano_audio_log("sleep-contract1: no memory for the diagnostic ledger");
     if (lc.level >= 9) registerGain();
+    registerOwnerStats();
     registerFloor();
     registerSpk();
     registerAge();
@@ -914,8 +977,7 @@ void liveRun(const PianoAudioLevelArgs *a)
     char line[300] = "", last[300] = "";
     uint32_t lastWord = ~0u, registryAt = 0;
     while (!gLive->finished) {
-        const uint64_t loopStart = mach_absolute_time();
-        const bool ampPending = gLive->splan.seq.local_pending || gLive->amp_transition.phase;
+        ownerCount(audio_owner_take(&gOwnerEvents));
         const uint32_t now = nowMs();
         bzero(&h,sizeof h); piano_adsp_health(&h); observe(o,h);
         const uint32_t request=__atomic_load_n(&gPmRequest,__ATOMIC_ACQUIRE);
@@ -936,6 +998,12 @@ void liveRun(const PianoAudioLevelArgs *a)
                 }
             } else if (!gLive->parked || gLive->guard->state==AdgOff) gLive->sleep_failed=1;
         }
+        const uint64_t rxAt = __atomic_exchange_n(&gRxAtUs, 0u, __ATOMIC_ACQ_REL);
+        if (rxAt) {
+            const uint64_t gap = nowUs(nullptr) - rxAt;
+            if (gap > __atomic_load_n(&gRxMaxUs, __ATOMIC_RELAXED))
+                __atomic_store_n(&gRxMaxUs, gap, __ATOMIC_RELAXED);
+        }
         for (unsigned i = 0; i < AUDIO_INBOX_SLOTS; ++i) {
             const uint32_t n = audio_inbox_get(&gInbox, in, sizeof in);
             if (!n) break;
@@ -945,7 +1013,10 @@ void liveRun(const PianoAudioLevelArgs *a)
         const bool playing = gLive->unmuted;
         const uint64_t tickStart = mach_absolute_time();
         const uint32_t d = audio_live_tick(gLive, &o, now);
+        const uint64_t sleepAt = nowUs(nullptr);
         const uint32_t us = elapsedUs(tickStart);
+        if (us > __atomic_load_n(&gOwnerMaxUs, __ATOMIC_RELAXED))
+            __atomic_store_n(&gOwnerMaxUs, us, __ATOMIC_RELAXED);
         if (playing && us > gTickMaxUs) gTickMaxUs = us;
         if (slices != gLive->status_slices && us > gSliceMaxUs) gSliceMaxUs = us;
         if (gLive->sleep_failed) audio_live_sleep_fail(gLive);
@@ -969,11 +1040,9 @@ void liveRun(const PianoAudioLevelArgs *a)
             registryAt = now;
         }
         if (!d) break;
-        // Count amp bus work against the poll interval while a local action
-        // is pending, so it cannot add another 5 ms to capture service.
-        const bool ampWork = ampPending || gLive->splan.seq.local_pending || gLive->amp_transition.phase;
-        liveSleep(piano_audio_owner_delay(d, gLive->sleeping, gLive->parked, request != handled),
-                  (ampWork || gLive->spk_dma_offset == AUDIO_DMA_LPI_SPEAKER) ? loopStart : 0);
+        if (d <= 1u || audio_inbox_pending(&gInbox) >= AUDIO_WAKE_INBOX_WATERMARK) continue;
+        const uint64_t elapsed = nowUs(nullptr) - sleepAt;
+        if (elapsed < d) liveSleep(uint32_t(d - elapsed), audio_live_lpi_batch(gLive));
     }
     liveSummary(*gLive, line, sizeof line);
     piano_audio_set_property("piano-audio-live", line);
@@ -1001,7 +1070,7 @@ extern "C" int piano_audio_power_request(int sleep)
     if (!__atomic_load_n(&gPmOwnerReady, __ATOMIC_ACQUIRE) || __atomic_load_n(&gPmFailed, __ATOMIC_ACQUIRE)) return -1;
     __atomic_store_n(&gPmSleep,sleep?1u:0u,__ATOMIC_RELEASE);
     const uint32_t n=__atomic_add_fetch(&gPmRequest,1u,__ATOMIC_ACQ_REL);
-    liveWake();
+    ownerSignal(AudioWakePm);
     const uint32_t start=nowMs();
     while (nowMs()-start<8000) {
         if (piano_audio_power_inactive()) return 0;
@@ -1010,7 +1079,7 @@ extern "C" int piano_audio_power_request(int sleep)
         IOSleep(10);
     }
     __atomic_store_n(&gPmFailed,1,__ATOMIC_RELEASE);
-    liveWake();
+    ownerSignal(AudioWakePm);
     return -1;
 }
 
@@ -1037,8 +1106,8 @@ extern "C" int piano_audio_input_channels(void)
 extern "C" int piano_audio_live_prepare(uint32_t volume_percent, int mic_dual, int mic_quad, bool lpi_playback)
 {
     if (gShared) return 0;
-    gWakeLock = IOLockAlloc();
-    AudioLiveShared *sh = gWakeLock ? IOMallocType(AudioLiveShared) : nullptr;
+    gSpkStatusLock = IOLockAlloc();
+    AudioLiveShared *sh = gSpkStatusLock ? IOMallocType(AudioLiveShared) : nullptr;
     const size_t outBytes = lpi_playback ? AUDIO_LPI_RING_BYTES : AUDIO_LIVE_RING_BYTES;
     int16_t *out = sh ? static_cast<int16_t *>(IOMallocData(outBytes)) : nullptr;
     int16_t *in = out ? static_cast<int16_t *>(IOMallocData(AUDIO_LIVE_MIC_RING_BYTES)) : nullptr;

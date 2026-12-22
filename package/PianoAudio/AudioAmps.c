@@ -223,9 +223,18 @@ void audio_amps_begin_stop(AudioAmps *g, AudioAmpsTransition *t)
     if (g->started) t->phase = AudioAmpsStopMute;
 }
 
+static void note_settle(AudioAmpsTransition *t, uint64_t now, uint32_t minimum_us)
+{
+    const uint64_t settle = now - t->ready_us[t->slot] + minimum_us;
+    if (!t->min_settle_us || settle < t->min_settle_us)
+        t->min_settle_us = settle > UINT32_MAX ? UINT32_MAX : (uint32_t)settle;
+}
+
 void audio_amps_step(AudioAmps *g, AudioAmpsTransition *t, uint64_t (*clock_us)(void *), void *ctx)
 {
-    if (!t->phase || (t->step_us && clock_us(ctx) < t->step_us)) return;
+    if (!t->phase) return;
+    const uint64_t now = clock_us(ctx);
+    if (now < t->step_us) return;
     Fs19xx *a = &g->amp[t->slot];
     int start_error = 0;
     switch (t->phase) {
@@ -250,6 +259,7 @@ void audio_amps_step(AudioAmps *g, AudioAmpsTransition *t, uint64_t (*clock_us)(
         }
         break;
     case AudioAmpsStartFinish:
+        note_settle(t, now, FS19XX_START_WAIT_US);
         start_error = fs19xx_start_finish(a, t->gain, 1);
         if (++t->slot < AUDIO_AMPS) t->step_us = t->ready_us[t->slot];
         else t->phase = AudioAmpsIdle;
@@ -280,7 +290,10 @@ void audio_amps_step(AudioAmps *g, AudioAmpsTransition *t, uint64_t (*clock_us)(
     case AudioAmpsStopFinish:
         /* SYSCTRL may only clear after that chip acknowledged PWDN and
          * discharged. BCLK still runs during the entire local undo. */
-        if (t->ready_us[t->slot] && fs19xx_shutdown_finish(a, 0)) t->bad |= 1u << t->slot;
+        if (t->ready_us[t->slot]) {
+            note_settle(t, now, FS19XX_STOP_WAIT_US);
+            if (fs19xx_shutdown_finish(a, 0)) t->bad |= 1u << t->slot;
+        }
         if (++t->slot < AUDIO_AMPS) {
             t->step_us = t->ready_us[t->slot];
             break;
@@ -312,13 +325,6 @@ int audio_amps_try_gain_slot(AudioAmps *g, unsigned slot, unsigned gain, unsigne
     if (r) return AudioAmpsErrBus;
     g->amp[slot].gain = (uint8_t)gain;
     return AudioAmpsOk;
-}
-
-int audio_amps_gain_slot(AudioAmps *g, unsigned slot, unsigned gain, unsigned cap)
-{
-    const int r = audio_amps_try_gain_slot(g, slot, gain, cap);
-    if (r == AudioAmpsErrBus) audio_amps_off(g);
-    return r;
 }
 
 int audio_amps_try_unmute(AudioAmps *g)

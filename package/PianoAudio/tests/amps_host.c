@@ -154,6 +154,52 @@ static void live_transition(const uint8_t *fsm, unsigned bytes)
     }
 }
 
+static void live_transition_failures(const uint8_t *fsm, unsigned bytes)
+{
+    for (unsigned phase = AudioAmpsStartPrepare; phase <= AudioAmpsStopFinish; ++phase) {
+        for (unsigned slot = 0; slot < AUDIO_AMPS; ++slot) {
+            AudioAmps g;
+            AudioAmpsTransition t;
+            model();
+            audio_amps_init(&g, &io);
+            CHECK(audio_amps_probe(&g) == 0xf && audio_amps_configure(&g, fsm, bytes, 1) == AudioAmpsOk);
+            CHECK(audio_amps_read(&g) == 0);
+            audio_amps_begin_start(&g, &t, 231, 231, m.now_us + AUDIO_AMPS_BCLK_SETTLE_US);
+            const int stopping = phase >= AudioAmpsStopMute;
+            if (stopping) {
+                drive_transition(&g, &t);
+                audio_amps_begin_stop(&g, &t);
+            }
+            for (unsigned step = 0; t.phase != phase || (phase != AudioAmpsStopMute && t.slot != slot); ++step) {
+                CHECK(t.phase && step < 16);
+                if (m.now_us < t.step_us) m.now_us = t.step_us;
+                audio_amps_step(&g, &t, clock_us, 0);
+            }
+            const unsigned at = m.events;
+            m.fail_once = 1;
+            m.fail_after = phase == AudioAmpsStopMute ? (int)slot : 0;
+            if (m.now_us < t.step_us) m.now_us = t.step_us;
+            audio_amps_step(&g, &t, clock_us, 0);
+            CHECK(m.fail_after == -1);
+            if (!stopping) {
+                CHECK(t.result == AudioAmpsErrStart && !t.phase);
+                audio_amps_begin_stop(&g, &t);
+            }
+            drive_transition(&g, &t);
+            CHECK(!g.started && !t.phase);
+            if (stopping) CHECK(t.result == AudioAmpsErrBus && !g.released);
+            for (unsigned i = 0; i < AUDIO_AMPS; ++i) {
+                CHECK(m.amp[i].reg[FS19XX_REG_PWRCTRL] & FS19XX_PWRCTRL_PWDN);
+                CHECK(m.amp[i].reg[FS19XX_REG_DACCTRL] == FS19XX_DACCTRL_MUTE);
+                CHECK(m.amp[i].reg[FS19XX_REG_SYSCTRL] == 0);
+            }
+            if (phase == AudioAmpsStopMute || phase == AudioAmpsStopBegin)
+                for (unsigned i = at; i < m.events; ++i)
+                    CHECK(m.ev[i].kind == 'R' || m.ev[i].slot != slot || m.ev[i].reg != FS19XX_REG_SYSCTRL);
+        }
+    }
+}
+
 int main(void)
 {
     static uint8_t fsm[4096];
@@ -253,22 +299,22 @@ int main(void)
     CHECK(audio_amps_start_capped(&g, 255, UINT32_MAX) == AudioAmpsOk);
     for (int i = 0; i < 4; ++i) CHECK(m.amp[i].reg[FS19XX_REG_VOLCTRL] >> 8 == FS19XX_GAIN_HARD_LIMIT && m.amp[i].reg[FS19XX_REG_DACCTRL] == FS19XX_DACCTRL_MUTE);
     CHECK(audio_amps_unmute(&g) == AudioAmpsOk);
-    for (unsigned s = 0; s < 4; ++s) CHECK(audio_amps_gain_slot(&g, s, 192, 231) == AudioAmpsOk);
+    for (unsigned s = 0; s < 4; ++s) CHECK(audio_amps_try_gain_slot(&g, s, 192, 231) == AudioAmpsOk);
     CHECK(audio_amps_read(&g) == 0 && audio_amps_check(&g) == 0);
     for (unsigned s = 0; s < 4; ++s) {
         CHECK(g.amp[s].gain == 192 && g.status[s].volctrl == 0xc0c0);
         const unsigned writes = m.events;
-        CHECK(audio_amps_gain_slot(&g, s, UINT32_MAX, 231) == AudioAmpsOk);   // the caller's cap (passthrough): 231
+        CHECK(audio_amps_try_gain_slot(&g, s, UINT32_MAX, 231) == AudioAmpsOk);   // the caller's cap (passthrough): 231
         CHECK(m.events == writes + 1 && g.amp[s].gain == 231 && m.amp[s].reg[FS19XX_REG_VOLCTRL] == 0xe7c0);
     }
     CHECK(audio_amps_read(&g) == 0 && audio_amps_check(&g) == 0);   // active 231 is healthy
     for (unsigned s = 0; s < 4; ++s) {   // no cap from the caller: the core's hard limit 243 (protected), healthy too
-        CHECK(audio_amps_gain_slot(&g, s, UINT32_MAX, UINT32_MAX) == AudioAmpsOk);
+        CHECK(audio_amps_try_gain_slot(&g, s, UINT32_MAX, UINT32_MAX) == AudioAmpsOk);
         CHECK(g.amp[s].gain == 243 && m.amp[s].reg[FS19XX_REG_VOLCTRL] == 0xf3c0);
     }
     CHECK(audio_amps_read(&g) == 0 && audio_amps_check(&g) == 0);
-    for (unsigned s = 0; s < 4; ++s) CHECK(audio_amps_gain_slot(&g, s, 231, 231) == AudioAmpsOk);
-    CHECK(audio_amps_gain_slot(&g, 4, 231, 231) == AudioAmpsErrState);
+    for (unsigned s = 0; s < 4; ++s) CHECK(audio_amps_try_gain_slot(&g, s, 231, 231) == AudioAmpsOk);
+    CHECK(audio_amps_try_gain_slot(&g, 4, 231, 231) == AudioAmpsErrState);
     CHECK(audio_amps_unmute(&g) == AudioAmpsOk && audio_amps_mute(&g) == 0);
     for (int i = 0; i < 4; ++i) CHECK(m.amp[i].reg[FS19XX_REG_DACCTRL] == FS19XX_DACCTRL_MUTE && !(m.amp[i].reg[FS19XX_REG_PWRCTRL] & 1));
     CHECK(!g.have_first && audio_amps_unmute(&g) == AudioAmpsOk && audio_amps_off(&g) == 0 && !g.started && g.configured == 0xf);
@@ -277,14 +323,18 @@ int main(void)
     CHECK(audio_amps_off(&g) == 0 && audio_amps_start_capped(&g, 176, 160) == AudioAmpsOk);
     for (int i = 0; i < 4; ++i) CHECK(m.amp[i].reg[FS19XX_REG_VOLCTRL] >> 8 == 160);
     for (unsigned s = 0; s < 4; ++s) {
-        CHECK(audio_amps_gain_slot(&g, s, 231, 160) == AudioAmpsOk);
+        CHECK(audio_amps_try_gain_slot(&g, s, 231, 160) == AudioAmpsOk);
         CHECK(g.amp[s].gain == 160);
     }
     // A single failed runtime write: all four DACs muted before any power-down, all four off.
     CHECK(audio_amps_unmute(&g) == AudioAmpsOk);
     const unsigned fail_at = m.events;
     m.fail_after = 0; m.transfers = 0; m.fail_once = 1;
-    CHECK(audio_amps_gain_slot(&g, 2, 231, 231) == AudioAmpsErrBus && !g.started);
+    CHECK(audio_amps_try_gain_slot(&g, 2, 231, 231) == AudioAmpsErrBus && g.started == 0xf);
+    AudioAmpsTransition gain_stop;
+    audio_amps_begin_stop(&g, &gain_stop);
+    drive_transition(&g, &gain_stop);
+    CHECK(!gain_stop.result && !g.started);
     for (unsigned s = 0; s < 4; ++s) {
         CHECK(m.ev[fail_at + s].slot == s && m.ev[fail_at + s].reg == FS19XX_REG_DACCTRL && m.ev[fail_at + s].value == FS19XX_DACCTRL_MUTE);
         CHECK(m.amp[s].reg[FS19XX_REG_PWRCTRL] & FS19XX_PWRCTRL_PWDN);
@@ -338,6 +388,7 @@ int main(void)
     CHECK(t.result == AudioAmpsErrStart && t.phase == AudioAmpsIdle && g.amp[0].state == Fs19xxFailed && m.events == quiet);
     CHECK(m.long_notes == 0);
     live_transition(fsm, fsm_bytes);
+    live_transition_failures(fsm, fsm_bytes);
     printf("PASS amps: %u checks\n", checks);
     return 0;
 }

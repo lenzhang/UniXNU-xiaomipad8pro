@@ -25,7 +25,7 @@ core=(../MicNsCore.c "$out"/{rnn,rnn_data,pitch,celt_lpc}.o -lm)
 "${cc[@]}" -Dmalloc=stress_malloc -Dcalloc=stress_calloc -Dfree=stress_free \
     -Drnnoise_process_frame=stress_real_frame -c "$rn/denoise.c" -o "$out/stress.o"
 python3 ../../../tooling/firmware/make-fwset-header.py --out-dir "$out"
-graph=("$audio"/{AudioSpkProt,AudioMicNs,AudioSession,AudioAmps,Fs19xx,AudioSha256,AudioSequence,PianoAudioReach,PianoGpr,AudioSafety,AudioDspLink}.c
+graph=("$audio"/{AudioSpkProt,AudioMicNs,AudioVa,AudioSession,AudioAmps,Fs19xx,AudioSha256,AudioSequence,PianoAudioReach,PianoGpr,AudioSafety,AudioDspLink}.c
        "$out/PianoFwSets.c")
 "${cc[@]}" -I"$out" micns_stress_host.c "${hal[@]}" "${core[@]}" "$rn/kiss_fft.c" "$out/stress.o" \
     "${graph[@]}" -o "$out/micns_stress_host"

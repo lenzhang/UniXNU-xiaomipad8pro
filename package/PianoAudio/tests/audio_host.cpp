@@ -286,10 +286,6 @@ static void testSpeakerProbeOptIn()
   CHECK(!piano_audio_spk_probe_enabled("piano-audio-spk-probe=1 piano-audio-spk-probe"));
   CHECK(piano_audio_spk_probe_enabled("piano-audio=9\tpiano-audio-spk-probe=1 "));
   CHECK(piano_audio_spk_probe_enabled("piano-audio-spk-probe=0 piano-audio-spk-probe=1"));
-  CHECK(!piano_audio_boot_enabled("piano-audio=10", "piano-audio-async-amps"));
-  CHECK(!piano_audio_boot_enabled("piano-audio-async-amps", "piano-audio-async-amps"));
-  CHECK(!piano_audio_boot_enabled("piano-audio-async-amps=1 piano-audio-async-amps=0", "piano-audio-async-amps"));
-  CHECK(piano_audio_boot_enabled("piano-audio=10 piano-audio-async-amps=1", "piano-audio-async-amps"));
 }
 
 static void checkIoClientLifetime()

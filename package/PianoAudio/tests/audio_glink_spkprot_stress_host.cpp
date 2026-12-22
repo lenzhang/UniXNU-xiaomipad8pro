@@ -8,6 +8,9 @@
 #include <algorithm>
 #include <array>
 #include <barrier>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <deque>
 #include <thread>
 
@@ -122,14 +125,20 @@ void queue_reply(const uint8_t *data, uint32_t size)
 
 void service_wire()
 {
-    while (!wire.replies.empty()) {
-        const auto &reply = wire.replies.front();
-        const int rc = qcom_glink_send(&wire.dsp, wire.dsp_channel, reply.bytes.data(), reply.size);
-        if (rc == QcomGlinkAgain) break;
-        CHECK(rc == QcomGlinkOk);
-        wire.replies.pop_front();
-    }
-    poll_wire();
+    // GLINK recycles intents independently of the audio owner's sleep.
+    // A batch can exceed one intent window when it rings the doorbell.
+    size_t prior;
+    do {
+        prior = wire.replies.size();
+        while (!wire.replies.empty()) {
+            const auto &reply = wire.replies.front();
+            const int rc = qcom_glink_send(&wire.dsp, wire.dsp_channel, reply.bytes.data(), reply.size);
+            if (rc == QcomGlinkAgain) break;
+            CHECK(rc == QcomGlinkOk);
+            wire.replies.pop_front();
+        }
+        poll_wire();
+    } while (!wire.replies.empty() && wire.replies.size() < prior);
     uint8_t packet[GPR_MAX_PACKET];
     while (const auto size = audio_inbox_get(&wire.inbox, packet, sizeof packet))
         audio_live_receive(&live, packet, size, now_ms());
@@ -619,10 +628,76 @@ void scenario(uint32_t end, void (*hook)(uint32_t), bool strict = true)
     check_wire_drained();
 }
 
+void check_owner_wake()
+{
+    constexpr uint32_t packets = 100000;
+    static AudioInbox inbox;
+    audio_inbox_init(&inbox);
+    uint32_t events = 0;
+    std::mutex wait_lock;
+    std::condition_variable wait;
+    bool notified = false;
+    unsigned kicks = 0;
+    auto signal = [&](uint32_t reason, bool batch) {
+        if (!audio_owner_signal(&events, reason, batch)) return;
+        std::lock_guard guard(wait_lock);
+        ++kicks;
+        notified = true;
+        wait.notify_one();
+    };
+
+    // Assert both sides of the register-wait/arm boundary before stressing
+    // the concurrent version. An ordinary state event breaks a paused batch.
+    CHECK(!audio_owner_signal(&events, AudioWakePlay, false));
+    CHECK(!audio_owner_arm(&events, false) && audio_owner_take(&events) == AudioWakePlay);
+    CHECK(audio_owner_arm(&events, true));
+    CHECK(!audio_owner_signal(&events, AudioWakeRx, true));
+    CHECK(audio_owner_signal(&events, AudioWakeState, false));
+    CHECK(!audio_owner_signal(&events, AudioWakeControl, false));
+    CHECK(audio_owner_take(&events) == (AudioWakeRx | AudioWakeState | AudioWakeControl));
+
+    unsigned put_errors = 0;
+    std::thread producer([&] {
+        uint32_t rng = 12347;
+        for (uint32_t sequence = 0; sequence < packets; ++sequence) {
+            while (audio_inbox_pending(&inbox) >= AUDIO_WAKE_INBOX_WATERMARK + 2u) std::this_thread::yield();
+            const auto *bytes = reinterpret_cast<const uint8_t *>(&sequence);
+            if (audio_inbox_put(&inbox, bytes, sizeof sequence)) ++put_errors;
+            signal(AudioWakeRx, audio_inbox_pending(&inbox) < AUDIO_WAKE_INBOX_WATERMARK);
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            if (!(rng & 127u)) signal(AudioWakeControl, false);
+            if (!(rng & 255u)) std::this_thread::yield();
+        }
+        signal(AudioWakeState, false);
+    });
+
+    uint32_t seen = 0;
+    unsigned timeouts = 0, corrupt = 0;
+    while (seen < packets) {
+        (void)audio_owner_take(&events);
+        for (uint32_t value; audio_inbox_get(&inbox, reinterpret_cast<uint8_t *>(&value), sizeof value);)
+            if (value != seen++) ++corrupt;
+        if (seen == packets) break;
+        std::unique_lock lock(wait_lock);
+        notified = false;
+        if (audio_owner_arm(&events, (seen & 64u) != 0) &&
+            !wait.wait_for(lock, std::chrono::seconds(2), [&] {return notified;})) {
+            ++timeouts;
+        }
+    }
+    producer.join();
+    CHECK(seen == packets && !timeouts && !corrupt && !put_errors && !inbox.dropped);
+    CHECK(kicks > 0 && kicks < packets);
+    printf("owner wake stress: %u packets, %u coalesced wakes, %u timeouts\n", seen, kicks, timeouts);
+}
+
 } // namespace
 
 int main()
 {
+    check_owner_wake();
     preset_bytes = sfsm_build(preset, sizeof preset, 0);
     CHECK(preset_bytes > 0);
     fixture_session_setup = setup_session;
@@ -649,10 +724,10 @@ int main()
     scenario(1450, awake_duplex);
     CHECK(phase == 5);
     burst_playback = true;
-    fixture_worker_poll = 1;
     scenario(4200, burst_sleep, false);
+    printf("protected LPI sleep/rearm: stage %u, %u underruns, %u queue gaps, %u inbox drops\n",
+           phase, live.underruns, w.queue_gaps, wire.inbox.dropped);
     CHECK(phase == 4 && !live.underruns && !w.queue_gaps && wire.inbox.dropped == 0);
-    fixture_worker_poll = 0;
     burst_playback = false;
 
     // All possible partial failures as well as the whole bus/group.

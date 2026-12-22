@@ -60,7 +60,7 @@ amp_drivers=("$P/Fs19xx.c" "$P/AudioSha256.c")
 fwsets=("$build_dir/gen/PianoFwSets.c")   # the fixture tables AudioAmps.c consults for a non-stock preset
 amps=("$P/AudioAmps.c" "${amp_drivers[@]}" "${fwsets[@]}")
 session=("$P/AudioSession.c" "${amps[@]}" "${sequence[@]}" "$P/AudioSafety.c" "$P/AudioDspLink.c")
-live=("$P/AudioSpkProt.c" "$P/AudioMicNs.c" "${session[@]}")
+live=("$P/AudioSpkProt.c" "$P/AudioMicNs.c" "$P/AudioVa.c" "${session[@]}")
 micns=("$P/AudioMicNs.c" "$P/AudioSpkProt.c" "${sequence[@]}")
 
 run_test gpr_host "${micns[@]}"
