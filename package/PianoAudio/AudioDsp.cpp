@@ -186,12 +186,10 @@ AudioSession gSession;
 void sessionLog(void *, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 void sessionLog(void *, const char *fmt, ...)
 {
-    char line[400];
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(line, sizeof line, fmt, ap);
+    piano_audio_vlog(fmt, ap);
     va_end(ap);
-    IOLog("PianoAudio: %s\n", line);
 }
 
 int sessionSend(void *, const uint8_t *packet, uint32_t length)
@@ -215,7 +213,7 @@ AudioLiveShared *gShared;
 AudioLive *gLive;
 IOLock *gSpkStatusLock;
 uint64_t gOwnerWakes, gOwnerRx, gOwnerPlay, gOwnerState, gOwnerControl, gOwnerPm, gOwnerDeadline;
-uint64_t gOwnerMaxUs, gRxMaxUs;
+uint64_t gOwnerMaxUs, gRxMaxUs, gPassMaxUs;
 uint32_t gIoSound, gIoUnderruns, gIoSkipped, gIoPolls;
 uint64_t gIoDropped;
 bool gIoWarm;
@@ -862,10 +860,10 @@ struct sysctl_oid gOwnerOid;
 
 int ownerStats(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
-    char line[320];
+    char line[480];
     snprintf(line, sizeof line,
         "wakes_total %llu wakes_rx %llu wakes_play %llu wakes_ctrl %llu wakes_state %llu wakes_pm %llu wakes_deadline %llu "
-        "rx_to_service_max_us %llu tick_max_us %llu inbox_dropped %u",
+        "rx_to_service_max_us %llu tick_max_us %llu inbox_dropped %u pass_max_us %llu amp_transfer_max_us %u log_dropped %u",
         (unsigned long long)__atomic_load_n(&gOwnerWakes, __ATOMIC_RELAXED),
         (unsigned long long)__atomic_load_n(&gOwnerRx, __ATOMIC_RELAXED),
         (unsigned long long)__atomic_load_n(&gOwnerPlay, __ATOMIC_RELAXED),
@@ -875,7 +873,9 @@ int ownerStats(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         (unsigned long long)__atomic_load_n(&gOwnerDeadline, __ATOMIC_RELAXED),
         (unsigned long long)__atomic_load_n(&gRxMaxUs, __ATOMIC_RELAXED),
         (unsigned long long)__atomic_load_n(&gOwnerMaxUs, __ATOMIC_RELAXED),
-        __atomic_load_n(&gInbox.dropped, __ATOMIC_RELAXED));
+        __atomic_load_n(&gInbox.dropped, __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&gPassMaxUs, __ATOMIC_RELAXED),
+        pianoaudio::boardBusMaxUs(), piano_audio_log_dropped());
     return SYSCTL_OUT(req, line, strlen(line) + 1u);
 }
 
@@ -960,7 +960,10 @@ __attribute__((noinline)) void liveRun(const PianoAudioLevelArgs *a)
     // The boot levels already serviced their replies. The first live pass
     // still drains the inbox and reads current health, PM and device state.
     audio_owner_discard_boot_events(&gOwnerEvents, &gRxAtUs);
+    if (piano_audio_log_start()) piano_audio_log("live: no log thread: the DSP owner prints its lines itself");
+    pianoaudio::boardBusMeasure();
     while (!gLive->finished) {
+        const uint64_t passStart = mach_absolute_time();
         ownerCount(audio_owner_take(&gOwnerEvents));
         const uint32_t now = nowMs();
         bzero(&h,sizeof h); piano_adsp_health(&h); observe(o,h);
@@ -1018,6 +1021,8 @@ __attribute__((noinline)) void liveRun(const PianoAudioLevelArgs *a)
             lastWord = word;
             registryAt = now;
         }
+        const uint32_t passUs = elapsedUs(passStart);
+        if (passUs > __atomic_load_n(&gPassMaxUs, __ATOMIC_RELAXED)) __atomic_store_n(&gPassMaxUs, passUs, __ATOMIC_RELAXED);
         if (!d) break;
         if (d <= 1u || audio_inbox_pending(&gInbox) >= AUDIO_WAKE_INBOX_WATERMARK) continue;
         const uint64_t elapsed = nowUs(nullptr) - sleepAt;

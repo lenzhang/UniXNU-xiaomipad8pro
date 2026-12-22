@@ -127,6 +127,9 @@ typedef struct {
      * preset data). */
     Fs19xxPreset preset;
     int unchecked;
+    uint8_t start_op;              /* fs19xx_start_step's next register */
+    uint8_t otp_open;              /* OTPACC unlocked by a start and not locked again yet */
+    uint16_t start_value;          /* the register a start step read, for the write that follows */
     uint8_t step;                  /* Fs19xx.c's: what a retried transfer belongs to, for the note line (0: a preset unit) */
     uint8_t notes;                 /* note lines this step has passed to the owner: the first RETRY_NOTES, then one closing line */
 } Fs19xx;
@@ -177,21 +180,21 @@ int fs19xx_configure(Fs19xx *a, const Fs19xxPreset *p);
  * (fs19xx_mute(a, 0) later). State Playing; on an error the amplifier is shut down again and the state is Failed. An amplifier that
  * is still unchecked (configured, not read back) is never powered up: Fs19xxErrState, and Failed, as a failed start leaves it. */
 int fs19xx_start(Fs19xx *a, uint32_t rate, uint32_t bit_clock, unsigned gain, int muted);
-/* Bus-only phases used by the synchronous wrapper and the live worker. Finish
- * start after at least FS19XX_START_WAIT_US from the end of power-up. On error
- * or cancellation the caller must shut down or reset the amp. fs19xx_start_prepare
- * takes the amplifier as its read-back left it: while it is unchecked it refuses
- * (Fs19xxErrState, the amplifier Failed) and writes nothing. */
+/* The same start, one register transfer per call: Fs19xxMore, call again; Fs19xxSettle, powered up, the next call at least
+ * FS19XX_START_WAIT_US later; Fs19xxOk, playing; negative, the transfer failed. After an error, or to cancel between two calls, the
+ * caller shuts the amplifier down or resets it. An unchecked amplifier is refused as above and nothing is written. fs19xx_start runs
+ * these same steps in a row. */
 #define FS19XX_START_WAIT_US 10000u
-int fs19xx_start_prepare(Fs19xx *a);
-int fs19xx_start_power(Fs19xx *a, unsigned gain, int muted);
-int fs19xx_start_finish(Fs19xx *a, unsigned gain, int muted);
+enum {Fs19xxMore = 1, Fs19xxSettle = 2};
+int fs19xx_start_step(Fs19xx *a, unsigned gain, int muted);
 int fs19xx_mute(Fs19xx *a, int mute);
 /* Mute, power down, 35 ms, all blocks off: every write is tried even after a failure. State Ready (Failed on a bus error). */
 int fs19xx_shutdown(Fs19xx *a);
-/* Attempt finish even if begin failed, at least FS19XX_STOP_WAIT_US later. */
+/* The shutdown's single transfers, in order: fs19xx_mute(a, 1), fs19xx_otp_relock (nothing to send unless a start was cancelled or
+ * failed between its OTP unlock and lock), fs19xx_power_down, then at least FS19XX_STOP_WAIT_US later fs19xx_shutdown_finish. */
 #define FS19XX_STOP_WAIT_US 35000u
-int fs19xx_shutdown_begin(Fs19xx *a);
+int fs19xx_otp_relock(Fs19xx *a);
+int fs19xx_power_down(Fs19xx *a);
 int fs19xx_shutdown_finish(Fs19xx *a, int error);
 
 typedef struct {

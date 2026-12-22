@@ -679,7 +679,7 @@ static int plan_settled(const AudioLivePlan *p)
 }
 
 static int plan_busy(const AudioLivePlan *p) {return p->in_flight || p->unsent;}
-enum {AmpNoAction, AmpPowerOn, AmpPowerOff};
+enum {AmpNoAction, AmpPowerOn, AmpPowerOff, AmpMute, AmpUnmute};
 
 /* Serialize submitted graph control. Local waits and PCM use no control slot. */
 static int others_busy(const AudioLive *l, const AudioLivePlan *p)
@@ -1637,6 +1637,23 @@ static void stream_end(AudioLive *l, uint32_t now, int flush)
     l->spk_state = LiveStopping;
 }
 
+/* From here on sound that resumes waits for the mute to finish and unmutes
+ * again from quiet: never PCM on a half muted group. */
+static void spk_mute_begin(AudioLive *l)
+{
+    l->spk_primed = 0;
+    l->status_poll_active = 0;
+    l->spk_mode = SpkMuting;
+    l->amp_action = AmpMute;
+    audio_amps_begin_mute(l->amps, &l->amp_transition);
+}
+
+/* The stream waits for a mute or an unmute (amp_tick runs them, one amplifier per pass). */
+static int spk_amps_pending(const AudioLive *l)
+{
+    return l->spk_state == LiveRunning && (l->spk_mode == SpkUnmuting || (l->spk_mode == SpkMuting && l->amp_action == AmpMute));
+}
+
 static void spk_stream_tick(AudioLive *l, uint32_t now)
 {
     const int late = ar_pump_check(&l->pump, now);
@@ -1648,9 +1665,9 @@ static void spk_stream_tick(AudioLive *l, uint32_t now)
     }
     if (r) {stream_fault(l, r, now); return;}
     if (spk_lpi(l) && lpi_output_boundary(l)) {
-        /* Clients can invalidate half a second of queued PCM. Mute locally
-         * before STOP and let the sequencer retire the DSP-owned buffers. */
-        if (l->unmuted && audio_amps_mute(l->amps)) {stream_fault(l, AudioGuardAmplifier, now); return;}
+        /* Clients can invalidate half a second of queued PCM. The plan's undo
+         * begins with the amplifiers, muted before the graphs' STOP, and the
+         * sequencer then retires the DSP-owned buffers. */
         l->unmuted = 0;
         l->stream_unsent = 0;
         stream_end(l, now, 1);
@@ -1694,32 +1711,38 @@ static void spk_stream_tick(AudioLive *l, uint32_t now)
         /* Still quiet: retain the same bounded prefill as silent refills do.
          * Unmute may admit more PCM; take_period preserves the first burst. */
         if (primed_fill > spk_prefill(l)) audio_ring_skip(&l->sh->out, primed_fill - spk_prefill(l));
-        if (audio_amps_try_unmute(l->amps)) {
+        l->unmute_fill = primed_fill;
+        l->unmute_epoch = l->ledger_epoch;
+        l->status_poll_active = 0;   /* discard a snapshot taken before this unmute */
+        l->amp_action = AmpUnmute;
+        audio_amps_begin_unmute(l->amps, &l->amp_transition);
+        l->spk_mode = SpkUnmuting;
+        break;
+    case SpkUnmuting:
+        /* One amplifier per pass (amp_tick), silence still going out. No PCM
+         * has been submitted yet: StopIO or a new epoch returns to quiet. */
+        if (!active || !spk_same_epoch(l) || l->ledger_epoch != l->unmute_epoch) {
+            l->hold_from_sound = silent;
+            spk_mute_begin(l);
+            break;
+        }
+        if (l->amp_transition.phase) break;
+        if (l->amp_transition.result) {
             LOG(l, "live: speaker: unmuting failed: powering down the amplifiers");
             stream_fault(l, AudioGuardAmplifier, now);
             return;
         }
-        /* StartIO/StopIO may race the synchronous bus writes. No PCM has
-         * been submitted here yet: a cancelled arm returns safely to quiet. */
-        if (!spk_same_epoch(l) || !spk_active(l, now, &silent)) {
-            if (audio_amps_mute(l->amps)) {stream_fault(l, AudioGuardAmplifier, now); return;}
-            l->spk_mode = SpkQuiet;
-            l->spk_primed = l->unmuted = 0;
-            l->quiet_at = now;
-            break;
-        }
         audio_chain_restart(&l->chain);
         l->unmuted = 1;
         l->gain_witness = 1;
-        l->status_poll_active = 0;   /* discard a snapshot taken before this unmute */
         l->next_status = now + AUDIO_STATUS_MS;   /* establish the post-unmute baseline before the steady cadence */
         drift_reset(&l->spk_drift);
         l->spk_primed = 1;
         l->prime_left = spk_lpi(l) ? AUDIO_LPI_SPK_DEPTH : spk_epoch_lead(l) ? AUDIO_LIVE_DEPTH : 0;
         l->spk_mode = SpkPlaying;
-        ledger(l, AlPrime, primed_fill, audio_ring_fill(&l->sh->out), 0, 0, 0);
+        ledger(l, AlPrime, l->unmute_fill, audio_ring_fill(&l->sh->out), 0, 0, 0);
         LOG(l, "speaker-prime1:epoch-pcm:burst-reserve epoch %u fill %u budget %u burst %u reserve %u",
-            l->ledger_epoch, primed_fill, spk_prefill(l), l->pump.depth - l->pump.in_flight, AUDIO_LIVE_TARGET);
+            l->ledger_epoch, l->unmute_fill, spk_prefill(l), l->pump.depth - l->pump.in_flight, AUDIO_LIVE_TARGET);
         LOG(l, "live: speaker: %u periods returned: the amplifiers unmuted, the sound fades in", l->pump.returned);
         break;
     case SpkPlaying:
@@ -1738,12 +1761,15 @@ static void spk_stream_tick(AudioLive *l, uint32_t now)
         l->spk_mode = SpkMuting;
         break;
     case SpkMuting:
-        if (active && l->spk_primed && spk_same_epoch(l)) {audio_chain_restart(&l->chain); l->spk_mode = SpkPlaying; break;}
-        if (l->pump.returned < l->mute_after) break;
-        if (audio_amps_mute(l->amps)) {stream_fault(l, AudioGuardAmplifier, now); return;}
+        if (l->amp_action != AmpMute) {
+            if (active && l->spk_primed && spk_same_epoch(l)) {audio_chain_restart(&l->chain); l->spk_mode = SpkPlaying; break;}
+            if (l->pump.returned < l->mute_after) break;
+            spk_mute_begin(l);
+        }
+        if (l->amp_transition.phase) break;
+        if (l->amp_transition.result) {stream_fault(l, AudioGuardAmplifier, now); return;}
+        l->amp_action = AmpNoAction;
         l->unmuted = 0;
-        l->spk_primed = 0;
-        l->status_poll_active = 0;
         l->spk_mode = SpkQuiet;
         l->quiet_at = now;
         LOG(l, "live: speaker: %s: faded to silence, the amplifiers muted; down after %u ms more without sound", silent ? "silence" :
@@ -1807,7 +1833,7 @@ static void spk_stream_tick(AudioLive *l, uint32_t now)
      * four-period queue, then trim its recovered FIFO backlog to two periods.
      * Yield to completion handling between EVERY register, keeping the group
      * snapshot private until all reads succeed. No second bus/DSP owner. */
-    if (l->spk_state == LiveRunning && !l->spk_ending && !l->stream_unsent && !l->probe_noamps) {
+    if (l->spk_state == LiveRunning && !l->spk_ending && !l->stream_unsent && !l->probe_noamps && !l->amp_transition.phase) {
         unsigned requested = __atomic_load_n(&l->sh->amp_gain_requested, __ATOMIC_ACQUIRE);
         if (requested > live_gain_cap(l)) requested = live_gain_cap(l);
         if (!l->gain_changing && requested != l->cfg.gain) {
@@ -2774,6 +2800,7 @@ static uint32_t live_delay(const AudioLive *l)
     uint32_t wait = l->held ? AUDIO_LIVE_QUIET_HEALTH_US : 1000u * AUDIO_LIVE_IDLE_TICK_MS;
     if (l->sleep_failed) return wait;
     if (l->amp_transition.phase) wait = sooner(wait, until_us(now, l->amp_transition.step_us));
+    else if (spk_amps_pending(l)) return 1;   /* done: the stream goes on */
     /* While sleeping in charger quiet, the PM caller's timeout is the
      * bound. The owner cannot send and only the local amp shutdown runs. */
     if (l->sleeping && l->held) return wait;

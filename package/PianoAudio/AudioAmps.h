@@ -96,31 +96,34 @@ int audio_amps_start(AudioAmps *g, unsigned gain);
 /* The boot test's group start with an explicit cap. Runtime power uses
  * the transition below so it can keep servicing PCM. */
 int audio_amps_start_capped(AudioAmps *g, unsigned gain, unsigned cap);
-/* Single-owner transition for the live path. Step runs at most one bus phase.
- * The clock is monotonic microseconds and is sampled again after each prefix. */
+/* The live path's transitions. Every step sends at most ONE register transfer (the bus is bit-banged: the caller spins for all of it),
+ * so the owner sees PCM, a stop, a sleep and the guard between any two registers. begin_* replaces a transition that is under way: a
+ * stop may arrive after any transfer of a start, and locks the OTP again first when the start had it open. The register order and
+ * the three waits are fs19xx_start's and fs19xx_shutdown's. phase is AudioAmpsIdle when the transition is over; result says how.
+ * The clock is monotonic microseconds and is sampled again after each transfer that a wait follows. */
 #define AUDIO_AMPS_BCLK_SETTLE_US 5000u
-enum {AudioAmpsIdle, AudioAmpsStartPrepare, AudioAmpsStartPower, AudioAmpsStartFinish, AudioAmpsStopMute, AudioAmpsStopBegin,
-      AudioAmpsStopFinish};
+enum {AudioAmpsIdle, AudioAmpsStart, AudioAmpsStartFinish, AudioAmpsUnmute, AudioAmpsMute, AudioAmpsStopMute, AudioAmpsStopRelock,
+      AudioAmpsStopBegin, AudioAmpsStopFinish};
 typedef struct {
     uint64_t step_us;
     uint64_t ready_us[AUDIO_AMPS];
-    unsigned phase, slot, gain, bad;
+    unsigned phase, slot, gain, bad, transfers;
+    int settled;                  /* this slot's settle time was noted already */
     uint32_t min_settle_us;
     int result;
 } AudioAmpsTransition;
 void audio_amps_begin_start(AudioAmps *g, AudioAmpsTransition *t, unsigned gain, unsigned cap, uint64_t bclk_ready_us);
+/* Mute all, then power each down. The first mute that is not acknowledged, or any later error, holds the group in reset. */
 void audio_amps_begin_stop(AudioAmps *g, AudioAmpsTransition *t);
+/* The started amplifiers' DACs (they stay powered up, the stream's zeros keep their clocks). On an error the caller stops them. */
+void audio_amps_begin_mute(AudioAmps *g, AudioAmpsTransition *t);
+void audio_amps_begin_unmute(AudioAmps *g, AudioAmpsTransition *t);
 void audio_amps_step(AudioAmps *g, AudioAmpsTransition *t, uint64_t (*clock_us)(void *), void *ctx);
 /* Terminal fail-safe. Assert reset without waiting for register I/O or a deadline. */
 void audio_amps_reset(AudioAmps *g);
-/* Runtime gain and unmute use bounded bus bursts. On failure the owner
- * powers down or resets the group before it releases the bit clock. */
+/* One amplifier's playing gain: one transfer. On failure the owner powers down or resets the group before it releases the bit clock. */
 int audio_amps_try_gain_slot(AudioAmps *g, unsigned slot, unsigned gain, unsigned cap);
-int audio_amps_try_unmute(AudioAmps *g);
-/* Mute the started amplifiers' DACs (they stay powered up, the stream's zeros keep their clocks): every write tried; the slots with a
- * bus error. audio_amps_unmute undoes it. */
-unsigned audio_amps_mute(AudioAmps *g);
-/* Unmute the started amplifiers; on a bus error all are muted and powered down again. */
+/* The boot test's unmute of the started amplifiers; on a bus error all are muted and powered down again. */
 int audio_amps_unmute(AudioAmps *g);
 /* After audio_amps_read while playing: the slots that look wrong (fs19xx_group_check against the first reading after the unmute). */
 unsigned audio_amps_check(AudioAmps *g);

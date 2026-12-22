@@ -35,7 +35,7 @@
 // piano-audio-settle=S (the charger domain up this long before the first packet, default 20), piano-audio-device=0 (no macOS
 // devices), piano-audio-ports=N (the GPR port set: 0 Ubuntu's, 1 sheng's, 2 SunUEFI's; AudioDspLink.h), piano-audio-ports-try=1
 // (walk the other sets while nobody answers), piano-audio-lpass-read=0, piano-audio-preset-any=1, piano-audio-i2c-swap=0|1|2 (2),
-// piano-audio-i2c-half=US (5), piano-audio-mic=0, piano-audio-silence=MS (2000), piano-audio-tone-mask=M (0xf),
+// piano-audio-i2c-half=US (2), piano-audio-mic=0, piano-audio-silence=MS (2000), piano-audio-tone-mask=M (0xf),
 // piano-audio-tone-ms=MS (600), piano-audio-tone-gap=MS (150), piano-audio-tone-gain=G (160, never more),
 // piano-audio-vol-floor-db=DB (60: the master volume's floor in dB, 36..72 as -DB, -36 the old squared curve, 50% stays -9 dB;
 // machdep.piano_audio_vol_floor_db at run time, the Speaker's current volume re-applied).
@@ -52,6 +52,8 @@
 #include <stdarg.h>
 #include "AudioSurvey.h"
 #include "AudioLog.h"
+#include "AudioLogQueue.h"
+#include "AudioPins.h"
 #include "AudioVa.h"
 #include "AudioPcm.h"
 #include "AudioPower.h"
@@ -122,7 +124,7 @@ void readArgs()
   l.gapMs = bootArg("piano-audio-tone-gap", 150);
   l.toneGain = bootArg("piano-audio-tone-gain", 160);   // capped at 160 in AudioAmps.c whatever is given
   l.i2cSwap = bootArg("piano-audio-i2c-swap", 2);
-  l.i2cHalfUs = bootArg("piano-audio-i2c-half", 5);
+  l.i2cHalfUs = bootArg("piano-audio-i2c-half", pianoaudio::kI2cHalfUs);
   l.smmu = gArgs.smmu;
   l.liveGain = bootArg("piano-audio-gain", 243);       // governed default: absent = 243 (applied under protection, capped else); =0 the level's own (AudioLive.c)
   l.liveCeilingDb = bootArg("piano-audio-ceiling", 1); // governed default: absent = 1 (-1 dBFS); =0: the level's own ceiling (AudioLive.c)
@@ -179,14 +181,76 @@ extern "C" void piano_audio_set_property(const char *key, const char *value)
   if (gService) gService->setProperty(key, value);
 }
 
+// From the live owner's start on (piano_audio_log_start) the lines are printed by a thread of their own (AudioLogQueue.h); before that
+// by the caller, the boot levels' worker. The queue and its thread stay for the rest of the boot: HAL threads log at any time.
+static AudioLogQueue *gLogQueue;
+static uint32_t gLogWaiting;
+
+static void logThread(void *, wait_result_t)
+{
+  AudioLogQueue *const q = gLogQueue;
+  for (;;) {
+    while (const char *line = audio_log_peek(q)) {
+      IOLog("PianoAudio: %s\n", line);
+      audio_log_done(q);
+    }
+    if (const uint32_t lost = audio_log_lost(q)) IOLog("PianoAudio: log: %u lines dropped here (the queue was full)\n", lost);
+    // Registered, then announced, then looked again: a line queued in between is seen here or wakes this wait.
+    assert_wait((event_t)&gLogQueue, THREAD_UNINT);
+    __atomic_store_n(&gLogWaiting, 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (audio_log_peek(q)) {
+      __atomic_store_n(&gLogWaiting, 0u, __ATOMIC_RELAXED);
+      clear_wait(current_thread(), THREAD_AWAKENED);
+      continue;
+    }
+    thread_block(THREAD_CONTINUE_NULL);
+  }
+}
+
+extern "C" int piano_audio_log_start(void)
+{
+  if (gLogQueue) return 0;
+  AudioLogQueue *const q = static_cast<AudioLogQueue *>(IOMallocData(sizeof(AudioLogQueue)));
+  if (!q) return -1;
+  audio_log_init(q);
+  __atomic_store_n(&gLogQueue, q, __ATOMIC_RELEASE);
+  thread_t t;
+  if (kernel_thread_start(logThread, nullptr, &t) != KERN_SUCCESS) {
+    __atomic_store_n(&gLogQueue, nullptr, __ATOMIC_RELEASE);
+    return -1;   // q is kept: another thread may have taken it for a line already
+  }
+  thread_deallocate(t);
+  return 0;
+}
+
+extern "C" uint32_t piano_audio_log_dropped(void)
+{
+  AudioLogQueue *const q = __atomic_load_n(&gLogQueue, __ATOMIC_ACQUIRE);
+  return q ? __atomic_load_n(&q->dropped, __ATOMIC_RELAXED) : 0;
+}
+
+extern "C" void piano_audio_vlog(const char *fmt, va_list ap)
+{
+  char line[AUDIO_LOG_BYTES];
+  vsnprintf(line, sizeof line, fmt, ap);
+  AudioLogQueue *const q = __atomic_load_n(&gLogQueue, __ATOMIC_ACQUIRE);
+  if (!q) {
+    IOLog("PianoAudio: %s\n", line);
+    return;
+  }
+  (void)audio_log_put(q, line);
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  if (__atomic_load_n(&gLogWaiting, __ATOMIC_RELAXED) && __atomic_exchange_n(&gLogWaiting, 0u, __ATOMIC_ACQ_REL))
+    thread_wakeup((event_t)&gLogQueue);
+}
+
 extern "C" void piano_audio_log(const char *fmt, ...)
 {
-  char line[400];
   va_list ap;
   va_start(ap, fmt);
-  vsnprintf(line, sizeof line, fmt, ap);
+  piano_audio_vlog(fmt, ap);
   va_end(ap);
-  IOLog("PianoAudio: %s\n", line);
 }
 
 namespace {

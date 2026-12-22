@@ -214,13 +214,76 @@ void audio_amps_begin_start(AudioAmps *g, AudioAmpsTransition *t, unsigned gain,
     g->have_first = 0;
     t->gain = fs19xx_gain_clamp(gain > cap ? cap : gain);
     t->step_us = bclk_ready_us;
-    t->phase = AudioAmpsStartPrepare;
+    t->phase = AudioAmpsStart;
 }
 
-void audio_amps_begin_stop(AudioAmps *g, AudioAmpsTransition *t)
+/* Whether the transition's phase has a register to write on its slot. */
+static int slot_has_work(const AudioAmps *g, const AudioAmpsTransition *t)
+{
+    switch (t->phase) {
+    case AudioAmpsStart:
+    case AudioAmpsStartFinish: return 1;
+    case AudioAmpsStopRelock: return (g->started >> t->slot & 1u) && g->amp[t->slot].otp_open;
+    /* SYSCTRL may only clear after that chip acknowledged PWDN and discharged. */
+    case AudioAmpsStopFinish: return t->ready_us[t->slot] != 0;
+    default: return g->started >> t->slot & 1u;
+    }
+}
+
+static void transition_end(AudioAmps *g, AudioAmpsTransition *t, int result)
+{
+    t->result = result;
+    t->phase = AudioAmpsIdle;
+    done(g);
+}
+
+/* On to the next slot with work, through the phases that have none. The bus is given back at the end, not after each transfer: its
+ * lines stay on their pull-ups while the transition is under way. */
+static void transition_next(AudioAmps *g, AudioAmpsTransition *t)
+{
+    for (;;) {
+        while (t->slot < AUDIO_AMPS && !slot_has_work(g, t)) ++t->slot;
+        if (t->slot < AUDIO_AMPS) break;
+        t->slot = 0;
+        switch (t->phase) {
+        case AudioAmpsStart: t->phase = AudioAmpsStartFinish; break;
+        case AudioAmpsStopMute: t->phase = AudioAmpsStopRelock; break;
+        case AudioAmpsStopRelock: t->phase = AudioAmpsStopBegin; break;
+        case AudioAmpsStopBegin: t->phase = AudioAmpsStopFinish; break;
+        case AudioAmpsStopFinish:
+            if (t->bad) {
+                g->off_errors++;
+                hold_reset(g);
+            }
+            g->started = 0;
+            g->have_first = 0;
+            transition_end(g, t, t->bad ? AudioAmpsErrBus : AudioAmpsOk);
+            return;
+        default:
+            transition_end(g, t, AudioAmpsOk);
+            return;
+        }
+    }
+    t->step_us = t->phase == AudioAmpsStartFinish || t->phase == AudioAmpsStopFinish ? t->ready_us[t->slot] : 0;
+}
+
+static void begin_group(AudioAmps *g, AudioAmpsTransition *t, unsigned phase)
 {
     *t = (AudioAmpsTransition){0};
-    if (g->started) t->phase = AudioAmpsStopMute;
+    if (!g->started) return;
+    g->have_first = 0;   /* the first reading of the stream: after an unmute */
+    t->phase = phase;
+    transition_next(g, t);
+}
+
+void audio_amps_begin_stop(AudioAmps *g, AudioAmpsTransition *t) {begin_group(g, t, AudioAmpsStopMute);}
+void audio_amps_begin_mute(AudioAmps *g, AudioAmpsTransition *t) {begin_group(g, t, AudioAmpsMute);}
+void audio_amps_begin_unmute(AudioAmps *g, AudioAmpsTransition *t)
+{
+    begin_group(g, t, AudioAmpsUnmute);
+    if (g->started == (1u << AUDIO_AMPS) - 1u) return;
+    t->phase = AudioAmpsIdle;
+    t->result = AudioAmpsErrState;
 }
 
 static void note_settle(AudioAmpsTransition *t, uint64_t now, uint32_t minimum_us)
@@ -236,83 +299,53 @@ void audio_amps_step(AudioAmps *g, AudioAmpsTransition *t, uint64_t (*clock_us)(
     const uint64_t now = clock_us(ctx);
     if (now < t->step_us) return;
     Fs19xx *a = &g->amp[t->slot];
-    int start_error = 0;
+    int r;
+    ++t->transfers;
     switch (t->phase) {
-    case AudioAmpsStartPrepare:
+    case AudioAmpsStart:
         /* Include the possibly touched amp in rollback even on a NACK. */
         g->started |= 1u << t->slot;
-        start_error = fs19xx_start_prepare(a);
-        t->phase = AudioAmpsStartPower;
-        break;
-    case AudioAmpsStartPower:
-        start_error = fs19xx_start_power(a, t->gain, 1);
+        r = fs19xx_start_step(a, t->gain, 1);
+        if (r < 0) {transition_end(g, t, AudioAmpsErrStart); return;}
+        t->step_us = 0;
+        if (r != Fs19xxSettle) return;
         /* Each chip settles while the next chip uses the bus. The extra
          * microsecond rounds the sampled clock up for a minimum dwell. */
         t->ready_us[t->slot] = clock_us(ctx) + 1u + FS19XX_START_WAIT_US;
-        if (++t->slot < AUDIO_AMPS) {
-            t->phase = AudioAmpsStartPrepare;
-            t->step_us = 0;
-        } else {
-            t->slot = 0;
-            t->phase = AudioAmpsStartFinish;
-            t->step_us = t->ready_us[0];
-        }
         break;
     case AudioAmpsStartFinish:
-        note_settle(t, now, FS19XX_START_WAIT_US);
-        start_error = fs19xx_start_finish(a, t->gain, 1);
-        if (++t->slot < AUDIO_AMPS) t->step_us = t->ready_us[t->slot];
-        else t->phase = AudioAmpsIdle;
+        if (!t->settled) note_settle(t, now, FS19XX_START_WAIT_US);
+        r = fs19xx_start_step(a, t->gain, 1);
+        if (r < 0) {transition_end(g, t, AudioAmpsErrStart); return;}
+        t->settled = r != Fs19xxOk;
+        if (r != Fs19xxOk) return;
+        break;
+    case AudioAmpsUnmute:
+    case AudioAmpsMute:
+        if (fs19xx_mute(a, t->phase == AudioAmpsMute)) {transition_end(g, t, AudioAmpsErrBus); return;}
         break;
     case AudioAmpsStopMute:
-        for (unsigned s = 0; s < AUDIO_AMPS; ++s)
-            if ((g->started >> s & 1u) && fs19xx_mute(&g->amp[s], 1)) t->bad |= 1u << s;
-        if (!t->bad) {
-            t->phase = AudioAmpsStopBegin;
-            break;
-        }
+        if (!fs19xx_mute(a, 1)) break;
         /* An unacknowledged mute makes a register-driven shutdown unsafe. */
         g->off_errors++;
         hold_reset(g);
-        t->result = AudioAmpsErrBus;
-        t->phase = AudioAmpsIdle;
+        transition_end(g, t, AudioAmpsErrBus);
+        return;
+    case AudioAmpsStopRelock:
+        if (fs19xx_otp_relock(a)) t->bad |= 1u << t->slot;
         break;
     case AudioAmpsStopBegin:
-        if (g->started >> t->slot & 1u) {
-            if (fs19xx_write(a, FS19XX_REG_PWRCTRL, FS19XX_PWRCTRL_PWDN)) t->bad |= 1u << t->slot;
-            else t->ready_us[t->slot] = clock_us(ctx) + 1u + FS19XX_STOP_WAIT_US;
-        }
-        if (++t->slot < AUDIO_AMPS) break;
-        t->slot = 0;
-        t->phase = AudioAmpsStopFinish;
-        t->step_us = t->ready_us[0];
+        if (fs19xx_power_down(a)) t->bad |= 1u << t->slot;
+        else t->ready_us[t->slot] = clock_us(ctx) + 1u + FS19XX_STOP_WAIT_US;
         break;
     case AudioAmpsStopFinish:
-        /* SYSCTRL may only clear after that chip acknowledged PWDN and
-         * discharged. BCLK still runs during the entire local undo. */
-        if (t->ready_us[t->slot]) {
-            note_settle(t, now, FS19XX_STOP_WAIT_US);
-            if (fs19xx_shutdown_finish(a, 0)) t->bad |= 1u << t->slot;
-        }
-        if (++t->slot < AUDIO_AMPS) {
-            t->step_us = t->ready_us[t->slot];
-            break;
-        }
-        if (t->bad) {
-            g->off_errors++;
-            hold_reset(g);
-            t->result = AudioAmpsErrBus;
-        }
-        g->started = 0;
-        g->have_first = 0;
-        t->phase = AudioAmpsIdle;
+        /* BCLK still runs during the entire local undo. */
+        note_settle(t, now, FS19XX_STOP_WAIT_US);
+        if (fs19xx_shutdown_finish(a, 0)) t->bad |= 1u << t->slot;
         break;
     }
-    if (start_error) {
-        t->result = AudioAmpsErrStart;
-        t->phase = AudioAmpsIdle;
-    }
-    done(g);
+    ++t->slot;
+    transition_next(g, t);
 }
 
 int audio_amps_try_gain_slot(AudioAmps *g, unsigned slot, unsigned gain, unsigned cap)
@@ -327,7 +360,7 @@ int audio_amps_try_gain_slot(AudioAmps *g, unsigned slot, unsigned gain, unsigne
     return AudioAmpsOk;
 }
 
-int audio_amps_try_unmute(AudioAmps *g)
+int audio_amps_unmute(AudioAmps *g)
 {
     if (g->started != (1u << AUDIO_AMPS) - 1u) return AudioAmpsErrState;
     int r = AudioAmpsOk;
@@ -335,24 +368,8 @@ int audio_amps_try_unmute(AudioAmps *g)
         if (fs19xx_mute(&g->amp[s], 0)) r = AudioAmpsErrBus;
     g->have_first = 0;   /* the first reading of the stream: after this */
     done(g);
+    if (r) audio_amps_off(g);
     return r;
-}
-
-int audio_amps_unmute(AudioAmps *g)
-{
-    const int r = audio_amps_try_unmute(g);
-    if (r == AudioAmpsErrBus) audio_amps_off(g);
-    return r;
-}
-
-unsigned audio_amps_mute(AudioAmps *g)
-{
-    unsigned bad = 0;
-    for (unsigned s = 0; s < AUDIO_AMPS; ++s)
-        if ((g->started >> s & 1u) && fs19xx_mute(&g->amp[s], 1)) bad |= 1u << s;
-    g->have_first = 0;
-    done(g);
-    return bad;
 }
 
 unsigned audio_amps_check(AudioAmps *g)

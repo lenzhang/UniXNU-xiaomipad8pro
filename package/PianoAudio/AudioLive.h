@@ -261,7 +261,7 @@ typedef struct {
 void audio_live_defaults(AudioLiveConfig *c, uint32_t level);
 
 enum {LiveDown = 0, LiveStarting, LiveRunning, LiveStopping, LiveOff};
-enum {SpkPriming = 0, SpkPlaying, SpkFading, SpkMuting, SpkQuiet};
+enum {SpkPriming = 0, SpkPlaying, SpkFading, SpkMuting, SpkQuiet, SpkUnmuting};
 
 typedef struct {
     int32_t avg, setpoint;               /* 64ths of a frame */
@@ -341,6 +341,7 @@ typedef struct {
     int gain_changing, gain_witness;
     AudioAmpsTransition amp_transition;
     int amp_action, amp_fault_zero;
+    uint32_t unmute_fill, unmute_epoch;   /* the ring and the stream when the unmute began */
     int amp_reset_unconfirmed;            /* retain the graph clock if neither register shutdown nor reset completed */
     uint32_t amp_epoch;
     uint64_t amp_start_us;

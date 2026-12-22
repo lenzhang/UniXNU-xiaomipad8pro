@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // package/PianoKeyboard/BitI2c.h of this repository (UPSTREAM has its sha256), with the namespace and the include guard changed and
-// this line added: PianoKeyboard is not modified, so level 5 carries its own copy for the amplifiers' bus (as PianoBacklight does).
+// this line added, and SCL looked at every 1 us (theirs: 5) after its release: PianoKeyboard is not modified, so level 5 carries its own copy for the amplifiers' bus (as PianoBacklight does).
 // I2C master in software on two TLMM pins, open drain: a line is driven low or released to its pull-up, never driven high. The WN8030
 // needs writes of up to 513 bytes and register reads (write the register, repeated START, read N bytes), with clock stretching
 // honoured. Generalised from package/PianoPower/Gauge.h's I2cBus (same repository, BSD-2-Clause-Patent; measured on piano at
@@ -94,9 +94,9 @@ class BitI2c {
   bool sclHigh()
   {
     io_.scl(io_.ctx, true);
-    for (unsigned waited = 0; !io_.readScl(io_.ctx); waited += 5) {
+    for (unsigned waited = 0; !io_.readScl(io_.ctx); ++waited) {
       if (waited >= stretch_) return false;
-      io_.delayUs(io_.ctx, 5);
+      io_.delayUs(io_.ctx, 1);
     }
     return true;
   }

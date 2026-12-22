@@ -348,12 +348,18 @@ static int soft_reset(Fs19xx *a)
     return Fs19xxErrTimeout;
 }
 
-int fs19xx_shutdown_begin(Fs19xx *a)
+int fs19xx_otp_relock(Fs19xx *a)
 {
-    int r = 0;
-    r |= fs19xx_write(a, FS19XX_REG_DACCTRL, FS19XX_DACCTRL_MUTE);
-    r |= fs19xx_write(a, FS19XX_REG_PWRCTRL, FS19XX_PWRCTRL_PWDN);
+    if (!a->otp_open) return Fs19xxOk;
+    const int r = fs19xx_write(a, FS19XX_REG_OTPACC, 0);
+    if (!r) a->otp_open = 0;
     return r;
+}
+
+int fs19xx_power_down(Fs19xx *a)
+{
+    a->start_op = 0;   /* a start cancelled half way begins again from its first register */
+    return fs19xx_write(a, FS19XX_REG_PWRCTRL, FS19XX_PWRCTRL_PWDN);
 }
 
 int fs19xx_shutdown_finish(Fs19xx *a, int r)
@@ -366,7 +372,9 @@ int fs19xx_shutdown_finish(Fs19xx *a, int r)
 
 int fs19xx_shutdown(Fs19xx *a)
 {
-    const int r = fs19xx_shutdown_begin(a);
+    int r = fs19xx_mute(a, 1);
+    r |= fs19xx_otp_relock(a);
+    r |= fs19xx_power_down(a);
     sleep_us(a, FS19XX_STOP_WAIT_US);
     return fs19xx_shutdown_finish(a, r);
 }
@@ -400,44 +408,53 @@ int fs19xx_configure(Fs19xx *a, const Fs19xxPreset *p)
     return Fs19xxOk;
 }
 
-int fs19xx_start_prepare(Fs19xx *a)
+/* The power-up's registers in the reference's order (Linux fs19xx.c fs19xx_start_up), one transfer each. */
+enum {StartI2sRead, StartI2sWrite, StartOtpOpen, StartPll1, StartPll2, StartPll3, StartOtpClose, StartSysctrl, StartPower, StartVolume,
+      StartUnmute, StartTsRead, StartTsWrite};
+
+int fs19xx_start_step(Fs19xx *a, unsigned gain, int muted)
 {
     if (a->state != Fs19xxReady) return Fs19xxErrState;
     /* Configured and not read back: never powered up. The read-back is what shows an amplifier down with its configuration; a caller
      * that starts without it loses this bring-up's amplifier (Failed, as a failed start leaves it), still as its configure left it. */
     if (a->unchecked) {a->unchecked = 0; a->state = Fs19xxFailed; return a->last_error = Fs19xxErrState;}
-    uint16_t i2s;
-    int r = fs19xx_read(a, FS19XX_REG_I2SCTRL, &i2s);
-    if (!r) r = fs19xx_write(a, FS19XX_REG_I2SCTRL, (uint16_t)((i2s & ~(FS19XX_I2SCTRL_SR_MASK | FS19XX_I2SCTRL_DOE)) |
-                                                               FS19XX_SR_48K << FS19XX_I2SCTRL_SR_SHIFT | FS19XX_I2SCTRL_DOE));
-    if (!r) r = fs19xx_write(a, FS19XX_REG_OTPACC, FS19XX_OTPACC_KEY);
-    if (!r) r = fs19xx_write(a, FS19XX_REG_PLLCTRL1, FS19XX_PLL1_6M144);
-    if (!r) r = fs19xx_write(a, FS19XX_REG_PLLCTRL2, FS19XX_PLL2_6M144);
-    if (!r) r = fs19xx_write(a, FS19XX_REG_PLLCTRL3, FS19XX_PLL3_6M144);
-    if (!r) r = fs19xx_write(a, FS19XX_REG_OTPACC, 0);
-    return r;
-}
-
-int fs19xx_start_power(Fs19xx *a, unsigned gain, int muted)
-{
-    if (a->state != Fs19xxReady) return Fs19xxErrState;
     const unsigned g = fs19xx_gain_clamp(gain);
-    int r = fs19xx_write(a, FS19XX_REG_SYSCTRL, FS19XX_SYSCTRL_ON);
-    if (!r) r = fs19xx_write(a, FS19XX_REG_PWRCTRL, 0);
-    if (!r) r = fs19xx_write(a, FS19XX_REG_VOLCTRL, (uint16_t)(g << 8 | 0x00c0u));
-    if (!r && !muted) r = fs19xx_write(a, FS19XX_REG_DACCTRL, FS19XX_DACCTRL_UNMUTE);
-    return r;
-}
-
-int fs19xx_start_finish(Fs19xx *a, unsigned gain, int muted)
-{
-    if (a->state != Fs19xxReady) return Fs19xxErrState;
-    uint16_t ts;
-    int r = fs19xx_read(a, FS19XX_REG_TSCTRL, &ts);
-    if (!r) r = fs19xx_write(a, FS19XX_REG_TSCTRL, (uint16_t)(ts | FS19XX_TSCTRL_TSEN));
-    if (r) return r;
+    int r, next = Fs19xxMore;
+    switch (a->start_op) {
+    case StartI2sRead: r = fs19xx_read(a, FS19XX_REG_I2SCTRL, &a->start_value); break;
+    case StartI2sWrite:
+        r = fs19xx_write(a, FS19XX_REG_I2SCTRL, (uint16_t)((a->start_value & ~(FS19XX_I2SCTRL_SR_MASK | FS19XX_I2SCTRL_DOE)) |
+                                                          FS19XX_SR_48K << FS19XX_I2SCTRL_SR_SHIFT | FS19XX_I2SCTRL_DOE));
+        break;
+    case StartOtpOpen:
+        a->otp_open = 1;   /* an unlock that was not acknowledged may still have landed */
+        r = fs19xx_write(a, FS19XX_REG_OTPACC, FS19XX_OTPACC_KEY);
+        break;
+    case StartPll1: r = fs19xx_write(a, FS19XX_REG_PLLCTRL1, FS19XX_PLL1_6M144); break;
+    case StartPll2: r = fs19xx_write(a, FS19XX_REG_PLLCTRL2, FS19XX_PLL2_6M144); break;
+    case StartPll3: r = fs19xx_write(a, FS19XX_REG_PLLCTRL3, FS19XX_PLL3_6M144); break;
+    case StartOtpClose: r = fs19xx_otp_relock(a); break;
+    case StartSysctrl: r = fs19xx_write(a, FS19XX_REG_SYSCTRL, FS19XX_SYSCTRL_ON); break;
+    case StartPower: r = fs19xx_write(a, FS19XX_REG_PWRCTRL, 0); break;
+    case StartVolume:
+        r = fs19xx_write(a, FS19XX_REG_VOLCTRL, (uint16_t)(g << 8 | 0x00c0u));
+        if (muted) {a->start_op = StartUnmute; next = Fs19xxSettle;}
+        break;
+    case StartUnmute:
+        r = fs19xx_write(a, FS19XX_REG_DACCTRL, FS19XX_DACCTRL_UNMUTE);
+        next = Fs19xxSettle;
+        break;
+    case StartTsRead: r = fs19xx_read(a, FS19XX_REG_TSCTRL, &a->start_value); break;
+    default:
+        r = fs19xx_write(a, FS19XX_REG_TSCTRL, (uint16_t)(a->start_value | FS19XX_TSCTRL_TSEN));
+        next = Fs19xxOk;
+        break;
+    }
+    if (r || next == Fs19xxOk) a->start_op = 0;
+    else ++a->start_op;
+    if (r || next != Fs19xxOk) return r ? r : next;
     a->state = Fs19xxPlaying;
-    a->gain = (uint8_t)fs19xx_gain_clamp(gain);
+    a->gain = (uint8_t)g;
     a->muted = muted ? 1 : 0;
     return Fs19xxOk;
 }
@@ -446,10 +463,9 @@ int fs19xx_start(Fs19xx *a, uint32_t rate, uint32_t bit_clock, unsigned gain, in
 {
     if (a->state != Fs19xxReady) return Fs19xxErrState;
     if (rate != 48000 || bit_clock != 6144000) return Fs19xxErrArg;
-    int r = fs19xx_start_prepare(a);
-    if (!r) r = fs19xx_start_power(a, gain, muted);
-    sleep_us(a, FS19XX_START_WAIT_US);
-    if (!r) r = fs19xx_start_finish(a, gain, muted);
+    int r;
+    while ((r = fs19xx_start_step(a, gain, muted)) > 0)
+        if (r == Fs19xxSettle) sleep_us(a, FS19XX_START_WAIT_US);
     if (r) {
         a->state = Fs19xxPlaying;
         fs19xx_shutdown(a);

@@ -193,7 +193,7 @@ struct Bus {
   unsigned sda = kPinSda, scl = kPinSda + 1;
   bool usable, muxed, acked, swapped;
   BitI2c i2c;
-  uint32_t transfers, errors, bursts, restoreMismatches;
+  uint32_t transfers, errors, bursts, restoreMismatches, maxUs;
 };
 Bus gBus;
 
@@ -220,7 +220,7 @@ void muxBus()
     wr32(gPin[i].page.va, i2cCtl(gPin[i].ctl, false));
   }
   gBus.muxed = true;
-  delayUs(nullptr, 4 * gArgs.i2cHalfUs);
+  delayUs(nullptr, 20);   // both lines up from an unbiased pad
 }
 
 void restoreBus()
@@ -241,13 +241,17 @@ int busTransfer(void *, uint8_t address, const uint8_t *out, uint32_t outLen, ui
 {
   if (!gBus.usable) return -1;
   if (!gBus.muxed) muxBus();
+  const uint64_t start = mach_absolute_time();
   const I2c r = inLen ? gBus.i2c.writeRead(address, out, outLen, in, inLen) : gBus.i2c.write(address, out, outLen);
+  uint64_t ns;
+  absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
+  if (ns / 1000 > __atomic_load_n(&gBus.maxUs, __ATOMIC_RELAXED)) __atomic_store_n(&gBus.maxUs, uint32_t(ns / 1000), __ATOMIC_RELAXED);
   ++gBus.transfers;
   if (r == I2c::ok) {
     if (!gBus.acked) {
       gBus.acked = true;
-      piano_audio_log("bus: first acknowledge (%#x): SDA gpio%u, SCL gpio%u, software I2C at about %u kHz", address, kPins[gBus.sda].gpio,
-                      kPins[gBus.scl].gpio, 500 / (gArgs.i2cHalfUs + 1));
+      piano_audio_log("bus: first acknowledge (%#x): SDA gpio%u, SCL gpio%u, software I2C, half bit %u us", address, kPins[gBus.sda].gpio,
+                      kPins[gBus.scl].gpio, gArgs.i2cHalfUs);
     }
     return 0;
   }
@@ -995,10 +999,13 @@ void boardMicGainState(char *line, size_t size)
            boardMicGainRequest(), applied, applied ? int(applied) - 84 : 0, __atomic_load_n(&gMicGainStarts, __ATOMIC_ACQUIRE));
 }
 
+void boardBusMeasure() { __atomic_store_n(&gBus.maxUs, 0, __ATOMIC_RELAXED); }
+uint32_t boardBusMaxUs() { return __atomic_load_n(&gBus.maxUs, __ATOMIC_RELAXED); }
+
 void boardSetup(AudioSessionOps &ops, const BoardArgs &args)
 {
   gArgs = args;
-  if (!gArgs.i2cHalfUs || gArgs.i2cHalfUs > 50) gArgs.i2cHalfUs = 5;
+  if (!gArgs.i2cHalfUs || gArgs.i2cHalfUs > 50) gArgs.i2cHalfUs = kI2cHalfUs;
   ops.lpass_read = lpassRead;
   if (args.level >= 5) {
     if (busSetup()) {

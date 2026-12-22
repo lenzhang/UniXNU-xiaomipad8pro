@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // PianoAudio's log line ("PianoAudio: ..."), shared by the kext's files (PianoAudio.cpp defines it), and the calls between them.
 #pragma once
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
 
 extern "C" void piano_audio_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+extern "C" void piano_audio_vlog(const char *fmt, va_list ap) __attribute__((format(printf, 1, 0)));
+// From here on a thread of its own prints the lines and no caller waits for the console (AudioLogQueue.h). 0, or -1: the callers print.
+extern "C" int piano_audio_log_start(void);
+extern "C" uint32_t piano_audio_log_dropped(void);
 // AudioDsp.cpp: level 2 (the DSP link) from the GPR port set `ports` (AudioDspLink.h audio_ports; try_ports: walk the others while
 // nobody answers); 0 when the APM answered ready.
 extern "C" int piano_audio_dsp_link(uint32_t wait_s, uint32_t settle_ms, int ports, int try_ports, char *summary, size_t size);

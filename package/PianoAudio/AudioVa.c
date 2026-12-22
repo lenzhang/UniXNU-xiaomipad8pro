@@ -48,7 +48,7 @@ static void readback(const AudioVaIo *io, AudioVaReadback *rb)
     for (unsigned p = 0; p < 4; ++p) rb->ctl[p] = rd(io, kPairCtl[p]);
 }
 
-enum {VaIdle, VaHpfRequest, VaHpfClear, VaUngate, VaFinish};
+enum {VaIdle, VaBegin, VaHpfRequest, VaHpfClear, VaUngate, VaFinish};
 
 static int wait_until(const AudioVaIo *io, AudioVaTransition *t, unsigned phase, unsigned delay)
 {
@@ -65,11 +65,9 @@ static void clear_hpf_request(const AudioVaIo *io, AudioVaTransition *t)
     t->hpf_mask = 0;
 }
 
-static int begin_on(const AudioVaIo *io, AudioVaTransition *t, unsigned gain, int route)
+static int begin_on(const AudioVaIo *io, AudioVaTransition *t)
 {
-    if (!audio_va_pair_mask(route)) return -1;
-    const uint32_t mux0 = (audio_mic_dec0(route) + 1u) << 4;
-    const uint8_t g = audio_va_gain_register(gain);
+    const uint32_t mux0 = (audio_mic_dec0(t->route) + 1u) << 4;
     /* MCLK, FS counter (enabled and cleared, then enabled), FS broadcast. */
     field(io, VA_MCLK_CONTROL, 1u, 1u);
     if (!(rd(io, VA_MCLK_CONTROL) & 1u)) {clock_off(io); return -1;}
@@ -83,14 +81,13 @@ static int begin_on(const AudioVaIo *io, AudioVaTransition *t, unsigned gain, in
     field(io, VA_ADC_MUX1_CFG0, 0xf0u, 0x30);
     for (unsigned d = 0; d < 2; ++d) {
         field(io, VA_TX_CFG0(d), 1u << 7, 1u << 7);
-        wr(io, VA_TX_VOL(d), g);
+        wr(io, VA_TX_VOL(d), t->gain);
         field(io, VA_TX_CFG0(d), 3u << 1, 0);
     }
     for (unsigned d = 0; d < 2; ++d) {
         field(io, VA_TX_CTL(d), 1u << 5, 1u << 5);
         field(io, VA_TX_GATE(d), 1u, 0);
     }
-    *t = (AudioVaTransition){.route = route, .gain = g};
     return wait_until(io, t, VaHpfRequest, 1000);
 }
 
@@ -121,9 +118,22 @@ static int finish_on(const AudioVaIo *io, AudioVaTransition *t, AudioVaReadback 
 
 int audio_va_on(const AudioVaIo *io, AudioVaTransition *t, unsigned gain, int route, AudioVaReadback *rb)
 {
-    if (t->phase == VaIdle) return begin_on(io, t, gain, route);
+    if (t->phase == VaIdle) {
+        /* No register yet: the caller maps the pages and claims the pins in
+         * this call, and that is a step of its own on the owner thread. */
+        if (!audio_va_pair_mask(route)) return -1;
+        *t = (AudioVaTransition){.route = route, .gain = audio_va_gain_register(gain)};
+        t->phase = VaBegin;
+        t->ready_us = io->clock_us(io->ctx);
+        return AudioVaPending;
+    }
     if (io->clock_us(io->ctx) < t->ready_us) return AudioVaPending;
     switch (t->phase) {
+    case VaBegin: {
+        const int r = begin_on(io, t);
+        if (r < 0) t->phase = VaIdle;
+        return r;
+    }
     case VaHpfRequest:
         for (unsigned d = 0; d < 2; ++d) {
             if ((rd(io, VA_TX_CFG0(d)) >> 5 & 3u) == VA_HPF_150HZ) continue;
@@ -149,6 +159,11 @@ int audio_va_off(const AudioVaIo *io, AudioVaTransition *t, AudioVaReadback *rb)
 {
     const unsigned pairs = audio_va_pair_mask(t->route);
     if (!pairs) return -1;
+    if (t->phase == VaBegin) {   /* stopped before the first register */
+        t->phase = VaIdle;
+        *rb = (AudioVaReadback){0};
+        return 0;
+    }
     /* A stop during the change pulse still owes the minimum pulse width. */
     if (t->hpf_mask && io->clock_us(io->ctx) < t->ready_us) return AudioVaPending;
     clear_hpf_request(io, t);
