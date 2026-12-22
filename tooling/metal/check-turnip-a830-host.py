@@ -340,7 +340,7 @@ def main():
     def compile_deferred(name, *flags):
         binary = out / name
         source = SIM / 'deferred_bo.cpp'
-        if stale(binary, source, abi / 'NativeAdrenoABI.v5.h'):
+        if stale(binary, source, abi / 'NativeAdrenoABI.kernel.h'):
             run(['xcrun', 'clang++', *ARCH, '-std=c++23', '-O1', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
                  *flags, '-I', vulkan, '-I', abi, source, '-o', binary])
         return binary
