@@ -1,20 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Copyright (c) 2026 Leo Zhang.
-"""E1 (piano-video-enc=1): check the Annex B stream the tablet's encode self-test exported.
+"""Check Annex B output against the generated host encoder fixture.
 
-The stream comes from the IORegistry (`ioreg -r -c PianoVideo -l -w0 > enc-ioreg.txt` on the tablet, then --ioreg) or a raw
-.h264 file (--stream). ffmpeg decodes it; every frame is compared with the self-test pattern (VideoEncode.h patternY/U/V, the
-same integer formulas below) and the result is one line: PASS/FAIL, frames, size, profile, PSNR-Y min/avg.
-
-  enc_stream_check.py --ioreg enc-ioreg.txt [--size 640x480] [--frames 10] [--min-psnr 30]
-  enc_stream_check.py --stream e1.h264 ...
+  enc_stream_check.py --stream sample.h264 ...
   enc_stream_check.py --self-test --pattern-tool out/native-kexts/PianoVideo/host-tests/enc_host
 """
 import argparse
 import math
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -35,18 +29,6 @@ def pattern_frame(w, h, f):
             uv[row + 2 * i] = 96 + (j // 8 + f) % 64
             uv[row + 2 * i + 1] = 96 + (i // 10 + 2 * f) % 64
     return bytes(y + uv)
-
-
-def stream_from_ioreg(text):
-    m = re.search(r'"piano-video-enc-stream"\s*=\s*<([0-9a-fA-F]*)>', text)
-    if not m:
-        return None
-    return bytes.fromhex(m.group(1))
-
-
-def result_from_ioreg(text):
-    m = re.search(r'"piano-video-enc-result"\s*=\s*"([^"]*)"', text)
-    return m.group(1) if m else None
 
 
 def nal_types(data):
@@ -142,9 +124,7 @@ def self_test(tool):
         print("  " + line1)
         bad2, line2 = check(data, 640, 480, n, 30, "wrong-size")
         print("  " + line2)
-        ioreg = '  | |   "piano-video-enc-result" = "PASS"\n  | |   "piano-video-enc-stream" = <' + data.hex() + '>\n'
-        parsed = stream_from_ioreg(ioreg) == data and result_from_ioreg(ioreg) == "PASS"
-        if ok and not bad1 and not bad2 and parsed:
+        if ok and not bad1 and not bad2:
             print("enc_stream_check self-test: PASS")
             return 0
         print("enc_stream_check self-test: FAIL")
@@ -153,7 +133,6 @@ def self_test(tool):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ioreg")
     ap.add_argument("--stream")
     ap.add_argument("--size", default="640x480")
     ap.add_argument("--frames", type=int, default=10)
@@ -165,17 +144,10 @@ def main():
     if a.self_test:
         return self_test(a.pattern_tool)
     w, h = (int(v) for v in a.size.split("x"))
-    if a.ioreg:
-        text = open(a.ioreg, errors="replace").read()
-        print("kernel result: " + str(result_from_ioreg(text)))
-        data = stream_from_ioreg(text)
-        if data is None:
-            print("FAIL ioreg: no piano-video-enc-stream property (known-positive: the result line above)")
-            return 1
-    elif a.stream:
-        data = open(a.stream, "rb").read()
-    else:
-        ap.error("--ioreg or --stream")
+    if not a.stream:
+        ap.error("--stream is required outside self-test")
+    with open(a.stream, "rb") as stream:
+        data = stream.read()
     if a.save:
         open(a.save, "wb").write(data)
     ok, line = check(data, w, h, a.frames, a.min_psnr)

@@ -103,10 +103,9 @@ Args gArgs;
 // is 0: every gate refuses rather than guessing a window.
 static uint64_t videoDramTop() { return pianoram::gate().top; }
 
-// E1 (piano-video-enc=1): one bounded native H.264 encode self-test at level 6 (VideoEncodeSession.h). Inert without the arg.
+// Boot configuration for the native VideoToolbox encoder.
 struct EncArgs {
   bool enabled, vt, hevc, direct;
-  uint32_t delay, res, frames, kbps;
 };
 EncArgs gEnc;
 extern "C" int piano_video_vt_attach(void);
@@ -156,12 +155,6 @@ void readArgs()
   gEnc.vt = bootArg("piano-video-vt-enc", 0) == 1 && enc::vtBootEnabled(PE_boot_args());
   gEnc.hevc = gEnc.vt && bootArg("piano-video-enc-hevc", 0) == 1 && enc::hevcBootEnabled(PE_boot_args());
   gEnc.direct = bootArg("piano-video-enc-direct", 1) == 1;
-  gEnc.delay = clampArg("piano-video-enc-delay", 120, 3600);
-  gEnc.res = clampArg("piano-video-enc-res", 0, 3);   // 0 640x480, 1 1280x720, 2 1920x1080, 3 320x240
-  gEnc.frames = clampArg("piano-video-enc-frames", 10, enc::kMaxFrames);
-  gEnc.kbps = clampArg("piano-video-enc-kbps", 2000, 40000);
-  if (gEnc.frames < 2) gEnc.frames = 2;
-  if (gEnc.kbps < 100) gEnc.kbps = 100;
 }
 
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -1367,8 +1360,7 @@ void hashBytes(const uint8_t *bytes, uint32_t size, char text[65])
 }
 
 
-// ------------------------------------------------------------------------------------------------ E1: the encode self-test
-constexpr uint32_t kEncStreamCap = 256 * 1024;
+// Native encoder sessions
 using EncoderTransaction = enc::EncodeSelfTest<Bringup<KernelHw>>;
 struct NativeEncoderOwner {
   SessionMemory mem;
@@ -1728,7 +1720,7 @@ int reserveNativeEncoder(uint32_t codec, uint32_t *sid)
 }
 
 int prepareEncoderArena(unsigned slot, uint32_t sid, const enc::Settings &settings,
-                        const enc::Geometry &geometry, bool streaming)
+                        const enc::Geometry &geometry)
 {
   auto &core = gBringup;
   const auto demand = codec::encoderWorkload(geometry.codedWidth, geometry.codedHeight, settings.fps);
@@ -1739,7 +1731,7 @@ int prepareEncoderArena(unsigned slot, uint32_t sid, const enc::Settings &settin
   auto &tx = owner->tx;
   tx.g = geometry;
   tx.set = settings;
-  tx.streaming = streaming;
+  tx.streaming = true;
   tx.sessionId = sid;
   owner->mem.encoderId = sid;
   if (!gNativeDispatcher.attach(slot, tx)) {
@@ -1766,90 +1758,11 @@ int prepareEncoderArena(unsigned slot, uint32_t sid, const enc::Settings &settin
   gNativeEncoders[slot].owner = owner;
   if (!rc) {
     // The cold path chooses the context banks during prepare.
-    if (streaming && gEnc.direct) tx.bindInputBank();
+    if (gEnc.direct) tx.bindInputBank();
     gHw.attachIrq();
     videoClockEvaluate();
   }
   return rc;
-}
-
-void encodeSelfTest(IOService *service)
-{
-  static const uint32_t sizes[4][2] = {{640, 480}, {1280, 720}, {1920, 1080}, {320, 240}};
-  const uint32_t w = sizes[gEnc.res][0], h = sizes[gEnc.res][1];
-  note("E1 encode self-test armed delay %u s %ux%u frames %u kbps %u", gEnc.delay, w, h, gEnc.frames, gEnc.kbps);
-  if (gEnc.delay) IOSleep(gEnc.delay * 1000);
-  uint32_t sid = 0;
-  int rc = native::AdmissionCapacity;
-  unsigned tries = 0;
-  for (; tries < 120; ++tries) {
-    rc = reserveNativeEncoder(enc::CodecEncodeAvc, &sid);
-    if (rc != native::AdmissionCapacity) break;
-    IOSleep(5000);
-  }
-  if (rc) {
-    note("E1 encode not started reserve %d tries %u", rc, tries);
-    service->setProperty("piano-video-enc-result", "not started: no native slot");
-    return;
-  }
-
-  uint8_t *stream = static_cast<uint8_t *>(IOMallocZero(kEncStreamCap));
-  const uint64_t beginUs = nowUs();
-  unsigned fbd = 0, idr = 0, streamBytes = 0, failedStage = 0;
-  {
-    NativeOp op;
-    const int slot = gNative.find(sid, stream::Kind::Encode);
-    enc::Geometry geometry;
-    enc::Settings settings;
-    settings.frames = gEnc.frames;
-    settings.bitrate = gEnc.kbps * 1000;
-    if (!piano_video_native_ready()) rc = -45;
-    else if (!stream) rc = kErrNoMemory;
-    else if (!geometry.configure(w, h)) rc = kErrArgument;
-    else rc = prepareEncoderArena(unsigned(slot), sid, settings, geometry, false);
-    if (!rc) {
-      auto &tx = gNativeEncoders[slot].owner->tx;
-      tx.stream = stream;
-      tx.streamCap = kEncStreamCap;
-      gNative.lease[slot].start(sid);
-      rc = tx.run();
-      if (!rc && !tx.r.pass()) rc = kErrHfi;
-      fbd = tx.r.fbd;
-      idr = tx.r.idr;
-      streamBytes = tx.r.streamBytes;
-      failedStage = tx.r.failedStage;
-      tx.stream = nullptr;
-    }
-  }
-  const int closed = piano_video_native_encoder_close(sid);
-  if (!rc) rc = closed;
-  const bool pass = !rc;
-  if (streamBytes) {
-    char digest[65];
-    hashBytes(stream, streamBytes, digest);
-    char head[3 * 32 + 1] = {};
-    for (unsigned i = 0; i < 32 && i < streamBytes; ++i) snprintf(head + 3 * i, 4, "%02x ", stream[i]);
-    note("E1 stream bytes %u SHA256 %s head %s", streamBytes, digest, head);
-    OSData *data = OSData::withBytes(stream, streamBytes);
-    if (data) {
-      service->setProperty("piano-video-enc-stream", data);
-      data->release();
-    }
-  }
-  char text[200];
-  snprintf(text, sizeof text, "%s %ux%u frames %u FBD %u IDR %u bytes %u error %d stage %u elapsed-ms %llu",
-           pass ? "PASS" : "FAIL", w, h, gEnc.frames, fbd, idr, streamBytes, rc, failedStage,
-           (unsigned long long)((nowUs() - beginUs) / 1000));
-  service->setProperty("piano-video-enc-result", text);
-  note("E1 encode end %s session %08x status %d close %d", pass ? "PASS" : "FAIL", sid, rc, closed);
-  if (stream) IOFree(stream, kEncStreamCap);
-}
-void encodeThread(void *service, wait_result_t)
-{
-  thread_set_thread_name(current_thread(), "piano-video-enc");
-  auto *owner = static_cast<IOService *>(service);
-  encodeSelfTest(owner);
-  owner->release();
 }
 
 }  // namespace
@@ -1927,7 +1840,7 @@ extern "C" int piano_video_native_encoder_prepare(uint32_t sid, const enc::Setti
     return kErrArgument;
   enc::Geometry geometry;
   if (!geometry.configure(width, height, settings->codec, settings->rc, settings->tenBit)) return kErrArgument;
-  if (const int rc = prepareEncoderArena(unsigned(index), sid, *settings, geometry, true)) return rc;
+  if (const int rc = prepareEncoderArena(unsigned(index), sid, *settings, geometry)) return rc;
   const int rc = slot.owner->tx.startSession();
   if (!rc) gNative.lease[index].start(sid);
   return rc;
@@ -2859,16 +2772,6 @@ bool PianoVideo::start(IOService *provider)
     note("av01 native lane: piano-video-av1-native=1 (machdep.piano_video_av1_native) Main8bit active 96..1920x96..1080 "
          "coded<=1088 level<=6.1%s; piano-video-codecs bit1 routes Safari's av01 to the bounded AV1 session",
          piano_video_native_wide_hevc() ? " / wide up to 8192x4352 while the computed layout fits the arena" : "");
-  if (gEnc.vt && piano_video_native_ready()) {
-    note("VT AVC encode enabled, E1 diagnostic suppressed");
-  } else if (gEnc.enabled && piano_video_native_ready()) {
-    thread_t et = nullptr;
-    retain();
-    const kern_return_t kr = kernel_thread_start(&encodeThread, this, &et);
-    if (kr == KERN_SUCCESS) thread_deallocate(et);
-    else release();
-    note("E1 piano-video-enc=1 thread %d (no VT encoder inventory: encs stays empty)", kr);
-  }
   note("start: piano-video=%u (Iris %#llx, VIDEO_CC %#llx, SPI %u, streams %#x/%#x, carveout %#llx)",
        pianoboot::kDefaultVideoLevel, (unsigned long long)kIris, (unsigned long long)kVideoCc,
        kIrisSpi, kStreamFirst, kStreamSecond, (unsigned long long)kCarveout);
