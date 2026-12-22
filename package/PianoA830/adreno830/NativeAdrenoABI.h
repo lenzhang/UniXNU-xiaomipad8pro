@@ -61,8 +61,9 @@ enum {
     NativeAdrenoParamsSubmitManifest = 8,      /* fixed Method 19 */
     NativeAdrenoParamsSubmitManifestSeed = 16, /* tagged Method 19 entries and Method 20 */
     NativeAdrenoParamsPurgeable = 32,         /* pageable owned BOs and Method 21 */
-    NativeAdrenoParamsSubmitPins = 64,        /* v4 Method 22, with the limit in flags[31:16] */
-    NativeAdrenoParamsPinLimitShift = 16
+    NativeAdrenoParamsSubmitPins = 64,        /* v4 Method 22 */
+    NativeAdrenoParamsPinLimitShift = 16,
+    NativeAdrenoParamsPinLimitMask = 0x7fff0000u  /* Bit 31 remains available for optional flags. */
 };
 enum { NativeAdrenoBoAllocGpuPrivate = 4 };
 struct NativeAdrenoAbiBoAlloc {
@@ -264,7 +265,8 @@ static_assert(sizeof(NativeAdrenoAbiSubmitManifest) == 4080 &&
               __builtin_offsetof(NativeAdrenoAbiSubmitManifest, accesses) == 3120, "ABI submit manifest layout");
 static_assert(sizeof(NativeAdrenoAbiSubmitPins) == 4088 &&
               __builtin_offsetof(NativeAdrenoAbiSubmitPins, pin_handles) == 4080, "ABI v4 submit layout");
-static_assert(NativeAdrenoAbiMaxPins <= UINT16_MAX, "Query pin limit fits flags");
+static_assert(NativeAdrenoAbiMaxPins <= (NativeAdrenoParamsPinLimitMask >> NativeAdrenoParamsPinLimitShift),
+              "Query pin limit fits flags");
 static_assert(sizeof(NativeAdrenoAbiSurfaceGenQuery) == 8 && sizeof(NativeAdrenoAbiSurfaceGenReply) == 8,
               "ABI surface generation layout");
 static_assert(sizeof(NativeAdrenoAbiDeviceInfo) == 64, "ABI device info layout");

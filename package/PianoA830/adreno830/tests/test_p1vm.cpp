@@ -853,7 +853,7 @@ static int pinTable()
     CHECK(!q.submit.attachLocks(&locks));
     NativeAdrenoAbiParams params{};
     OK(!client.query(&params) && params.abi_version==3 && (params.flags&NativeAdrenoParamsSubmitPins) &&
-       (params.flags>>NativeAdrenoParamsPinLimitShift)==NativeAdrenoAbiMaxPins);
+       ((params.flags&NativeAdrenoParamsPinLimitMask)>>NativeAdrenoParamsPinLimitShift)==NativeAdrenoAbiMaxPins);
     const uint64_t ib=q.make(client,base);
     std::vector<uint64_t> pins;
     for(size_t i=1;i<NativeAdrenoClientMaxObjects;++i)pins.push_back(q.make(client,base+i*page));
