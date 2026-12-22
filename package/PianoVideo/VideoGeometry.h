@@ -224,44 +224,6 @@ struct Av1Geometry {
   uint32_t bin = 0, comvPerUnit = 0, line = 0, partial = 0, partialCapacity = 0;
   static constexpr uint64_t align(uint64_t x, uint64_t n) { return (x + n - 1) / n * n; }
   static constexpr uint32_t ceilDiv(uint32_t x, uint32_t n) { return (x + n - 1) / n; }
-  struct UbwcShape {
-    uint32_t yStride = 0, yScanlines = 0, uvStride = 0, uvScanlines = 0;
-    uint32_t metaYStride = 0, metaYScanlines = 0, metaUvStride = 0, metaUvScanlines = 0;
-    uint64_t bytes() const {
-      return align(uint64_t(metaYStride) * metaYScanlines, 4096) +
-             align(uint64_t(yStride) * yScanlines, 4096) +
-             align(uint64_t(metaUvStride) * metaUvScanlines, 4096) +
-             align(uint64_t(uvStride) * uvScanlines, 4096);
-    }
-    void pack(uint32_t out[4]) const {
-      out[0] = (yStride << 16) | yScanlines;
-      out[1] = (uvStride << 16) | uvScanlines;
-      out[2] = (metaYStride << 16) | metaYScanlines;
-      out[3] = (metaUvStride << 16) | metaUvScanlines;
-    }
-  };
-  static UbwcShape nv12UbwcShape(uint32_t w, uint32_t h) {
-    const uint32_t yStride = uint32_t(align(w, 128)), yScanlines = uint32_t(align(h, 32));
-    const uint32_t uvScanlines = uint32_t(align(ceilDiv(h, 2), 32));
-    const uint32_t metaYStride = uint32_t(align(ceilDiv(w, 32), 64));
-    const uint32_t metaYScanlines = uint32_t(align(ceilDiv(h, 8), 16));
-    const uint32_t metaUvStride = uint32_t(align(ceilDiv(w / 2, 16), 64));
-    const uint32_t metaUvScanlines = uint32_t(align(ceilDiv(h / 2, 8), 16));
-    return {yStride, yScanlines, yStride, uvScanlines, metaYStride, metaYScanlines, metaUvStride, metaUvScanlines};
-  }
-  static UbwcShape tp10UbwcShape(uint32_t w, uint32_t h) {
-    const uint32_t yStride = uint32_t(align(uint64_t(w) * 4 / 3, 256));
-    const uint32_t yScanlines = uint32_t(align(h, 16));
-    const uint32_t halfH = ceilDiv(h, 2), uvScanlines = uint32_t(align(halfH, 16));
-    const uint32_t metaYStride = uint32_t(align(ceilDiv(w, 48), 64));
-    const uint32_t metaYScanlines = uint32_t(align(ceilDiv(h, 4), 16));
-    const uint32_t metaUvStride = uint32_t(align(ceilDiv(ceilDiv(w, 2), 24), 64));
-    const uint32_t metaUvScanlines = uint32_t(align(ceilDiv(halfH, 4), 16));
-    return {yStride, yScanlines, yStride, uvScanlines, metaYStride, metaYScanlines, metaUvStride, metaUvScanlines};
-  }
-  UbwcShape ubwcShape(uint32_t depth) const {
-    return depth == 10 ? tp10UbwcShape(width, height) : nv12UbwcShape(width, height);
-  }
   bool configure(uint32_t w, uint32_t h, uint32_t depth) {
     *this = Av1Geometry{};
     if (!w || !h || (w & 1) || (h & 1) || w > kMaxDecodeWidth || h > kMaxDecodeHeight || (depth != 8 && depth != 10)) return false;   // codec::kAv1WideWidth / kAv1WideCodedHeight

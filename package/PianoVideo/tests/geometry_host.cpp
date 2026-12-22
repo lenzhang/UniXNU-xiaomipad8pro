@@ -783,7 +783,7 @@ static void av1Tests() {
   }
   // Depth 10 AV1 (P010 linear output, TP10-UBWC DPB): narrow (640x360, 640x384, 1920x1088), 4K (3840x2176),
   // and wide envelope edge (7680x4352, 8192x4352). Verify DPB covers the independently computed TP10-UBWC
-  // footprint and 8-bit QC08C quad values remain byte-identical.
+  // footprint and its per-slot backing.
   struct TenCase { uint32_t w, h; bool singleRun; };
   for (const TenCase &c : {TenCase{160, 96, true}, TenCase{640, 360, true}, TenCase{640, 384, true},
                            TenCase{1920, 1088, true}, TenCase{3840, 2176, true},
@@ -795,7 +795,7 @@ static void av1Tests() {
     HevcGeometry h10;
     CHECK(h10.configure(c.w, c.h, 10));
     CHECK(g.raw == h10.raw && g.dpb == h10.dpb && g.stride == h10.stride && g.scanlines == h10.scanlines && g.uvOffset == h10.uvOffset);
-    // Independently compute TP10-UBWC quad and 4 KiB-aligned footprint (Linux iris set_ubwc_stride_scanline).
+    // Independently compute the 4 KiB-aligned TP10-UBWC footprint.
     const uint32_t yStride = uint32_t(Av1Geometry::align(uint64_t(c.w) * 4 / 3, 256));
     const uint32_t yScanlines = uint32_t(Av1Geometry::align(c.h, 16));
     const uint32_t uvScanlines = uint32_t(Av1Geometry::align(Av1Geometry::ceilDiv(c.h, 2), 16));
@@ -807,26 +807,9 @@ static void av1Tests() {
       Av1Geometry::align(uint64_t(yStride) * yScanlines, 4096) +
       Av1Geometry::align(uint64_t(metaUv0) * metaUv1, 4096) +
       Av1Geometry::align(uint64_t(yStride) * uvScanlines, 4096);
-    const Av1Geometry::UbwcShape s10 = g.ubwcShape(10);
-    uint32_t q10[4] = {};
-    s10.pack(q10);
-    CHECK(q10[0] == ((yStride << 16) | yScanlines) && q10[1] == ((yStride << 16) | uvScanlines) &&
-          q10[2] == ((metaY0 << 16) | metaY1) && q10[3] == ((metaUv0 << 16) | metaUv1));
-    CHECK(s10.bytes() == tp10Bytes && g.dpb >= tp10Bytes && g.dpb == tp10Bytes);
+    CHECK(g.dpb == tp10Bytes);
     for (unsigned i = 0; i < l.maxN(); ++i)
-      CHECK(l.find(Dpb, i) && l.find(Dpb, i)->capacity >= tp10Bytes && l.find(Dpb, i)->capacity == g.dpb);
-    // 8-bit QC08C quad at the same dimensions remains byte-identical.
-    Av1Geometry g8;
-    CHECK(g8.configure(c.w, c.h, 8));
-    uint32_t q8[4] = {};
-    g8.ubwcShape(8).pack(q8);
-    CHECK(q8[0] == ((g8.stride << 16) | g8.scanlines) &&
-          q8[1] == ((g8.stride << 16) | uint32_t(Av1Geometry::align(Av1Geometry::ceilDiv(c.h, 2), 32))) &&
-          q8[2] == ((uint32_t(Av1Geometry::align(Av1Geometry::ceilDiv(c.w, 32), 64)) << 16) |
-                    uint32_t(Av1Geometry::align(Av1Geometry::ceilDiv(c.h, 8), 16))) &&
-          q8[3] == ((uint32_t(Av1Geometry::align(Av1Geometry::ceilDiv(c.w / 2, 16), 64)) << 16) |
-                    uint32_t(Av1Geometry::align(Av1Geometry::ceilDiv(c.h / 2, 8), 16))));
-    CHECK(g8.ubwcShape(8).bytes() == g8.dpb);
+      CHECK(l.find(Dpb, i) && l.find(Dpb, i)->capacity == tp10Bytes);
     if (c.singleRun) {
       CHECK(!l.split && Av1Geometry::arenaBytes(c.w, c.h, 11, 10) == l.arenaBytes());
       verifyLayout(l);
