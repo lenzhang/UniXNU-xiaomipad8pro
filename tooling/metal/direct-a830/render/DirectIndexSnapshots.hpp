@@ -23,6 +23,7 @@ public:
     struct Block {
         RenderBuffer buffer;
         bool pooled;
+        bool allocated;
     };
 
     template<class Allocate>
@@ -41,7 +42,7 @@ public:
                 if (best != idle_.end() - 1)
                     *best = std::move(idle_.back());
                 idle_.pop_back();
-                return {std::move(buffer), true};
+                return {std::move(buffer), true, false};
             }
             pooled = size >= min_block && size <= max_block && size <= capacity_ - reserved_;
             if (pooled)
@@ -55,7 +56,7 @@ public:
                 std::lock_guard lock(mutex_);
                 high_water_ = std::max(high_water_, reserved_);
             }
-            return {std::move(buffer), pooled};
+            return {std::move(buffer), pooled, true};
         } catch (...) {
             if (pooled) {
                 std::lock_guard lock(mutex_);
@@ -132,6 +133,12 @@ public:
     }
 
     struct Snapshot { BufferView view; uint32_t max_index; };
+    struct Stats { size_t bytes, allocations, spills; };
+    Stats stats() const
+    {
+        return {bytes_, size_t(std::ranges::count(blocks_, true, &IndexSnapshotPool::Block::allocated)),
+                size_t(std::ranges::count(blocks_, false, &IndexSnapshotPool::Block::pooled))};
+    }
 
     template<class Allocate>
     Snapshot copy(std::span<const std::byte> source, vfd::IndexType type, bool restart,
@@ -175,6 +182,7 @@ public:
                 max = std::max(max, index);
         }
         cursor_ = offset + size;
+        bytes_ += size;
         return {{std::move(view), 0, size}, max};
     }
 
@@ -183,7 +191,7 @@ private:
 
     std::shared_ptr<IndexSnapshotPool> pool_;
     std::vector<IndexSnapshotPool::Block> blocks_;
-    size_t cursor_ = 0, next_capacity_ = IndexSnapshotPool::min_block;
+    size_t cursor_ = 0, next_capacity_ = IndexSnapshotPool::min_block, bytes_ = 0;
 };
 
 } // namespace piano::a830::render
