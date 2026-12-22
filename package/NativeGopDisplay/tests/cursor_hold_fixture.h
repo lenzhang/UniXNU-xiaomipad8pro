@@ -63,7 +63,7 @@ static uint64_t mach_continuous_time() { return now.continuous; }
 static uint64_t mach_absolute_time() { return now.absolute; }
 static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *out) { *out = ns / 1000; }
 namespace gophold {
-static Verdict check(uint64_t submitted, Time time, uint64_t guard) { return holdTable.check(submitted, time, guard); }
+static Verdict check(uint64_t submitted, Time time, uint64_t guard, uint32_t swapID = 0) { return holdTable.check(submitted, time, guard, swapID); }
 }
 static bool yuvEnabled() { return false; }
 static bool gVideoRole = false;
