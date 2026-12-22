@@ -121,6 +121,12 @@ constexpr uint32_t kPortNeutral = kPortCcs | kPortOca | kPortPlsMask | kPortPp |
 // Runtime registers (from RTSOFF): interrupter 0 at +0x20.
 constexpr uint32_t kRtIr0 = 0x20, kIrIman = 0x00, kIrImod = 0x04, kIrErstsz = 0x08, kIrErstba = 0x10, kIrErdp = 0x18;
 constexpr uint32_t kImanIp = 1u << 0, kImanIe = 1u << 1, kErdpEhb = 1u << 3;
+constexpr bool xhciCompletionPending(uint32_t cmd, uint32_t status, uint32_t iman)
+{
+  constexpr uint32_t ir = kImanIe | kImanIp;
+  return cmd != UINT32_MAX && status != UINT32_MAX && iman != UINT32_MAX &&
+         (cmd & kUsbCmdInte) && (status & kUsbStsEint) && (iman & ir) == ir;
+}
 // HCSPARAMS2: the scratchpad buffers the controller asks for (Hi 25:21, Lo 31:27), ERST Max 7:4 (2^n entries).
 constexpr uint32_t hcsScratchpads(uint32_t hcs2) { return ((hcs2 >> 27) & 0x1fu) | (((hcs2 >> 21) & 0x1fu) << 5); }
 constexpr uint32_t hcsErstMax(uint32_t hcs2) { return 1u << ((hcs2 >> 4) & 0xfu); }

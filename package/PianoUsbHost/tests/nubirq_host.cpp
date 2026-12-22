@@ -2,8 +2,9 @@
 // Host test of the nub's interrupt gate (NubIrqGate.h): Apple's register -> unregister -> register -> enable sequence during
 // AppleUSBXHCI::start() must leave interrupts flowing (the 11-27 U3 run: 0 polls because unregister latched `quiescing`), while
 // appleDown()'s teardown drain still latches and refuses a late enable until appleUp() reopens.
-//   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. nubirq_host.cpp -o /tmp/nubirq_host && /tmp/nubirq_host
+//   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I../../PianoDwc3 nubirq_host.cpp -o /tmp/nubirq_host && /tmp/nubirq_host
 #include "NubIrqGate.h"
+#include "UsbHostHw.h"
 #include "../../common/UsbCompletionIrq.h"
 #include <atomic>
 #include <chrono>
@@ -14,11 +15,11 @@ using namespace pianousbhost;
 static int failures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
 
-// The nub as PianoUsbHost.cpp wires it: the gate plus the registered handler and the 1 ms poll's delivery.
+// The nub as PianoUsbHost.cpp wires it: the gate plus the registered primary action.
 struct Nub {
   NubIrqGate gate{};
   void (*action)(Nub *) = nullptr;
-  int masks = 0, unmasks = 0, polls = 0, enables = 0;
+  int masks = 0, unmasks = 0, deliveries = 0, enables = 0;
 
   bool registerIrq(void (*h)(Nub *))
   {
@@ -38,10 +39,10 @@ struct Nub {
   bool enableIrq() { ++enables; return gate.enable([&] { ++unmasks; }); }
   void disableIrq() { gate.disable([&] { ++masks; }); }
   bool teardown() { return gate.teardownDrain([&] { ++masks; }, now, nap, 50); }
-  bool poll()   // nubPoll: skip while disabled, else deliver inside the in-flight bracket
+  bool interrupt()   // deliver inside the in-flight bracket while enabled
   {
     if (!gate.enabled() || !action) return false;
-    if (gate.enter() && action) { action(this); ++polls; }
+    if (gate.enter() && action) { action(this); ++deliveries; }
     gate.leave();
     return true;
   }
@@ -76,7 +77,7 @@ static void sharedCompletion()
     nub.action(&nub);
     nub.gate.leave();
   }
-  CHECK(handled == 1 && nub.polls == 0);   // interrupt completes before the watchdog
+  CHECK(handled == 1 && nub.deliveries == 0);   // interrupt completes before the watchdog
   CHECK(nub.gate.teardownDrained([&] { CHECK(route.arm(host, false)); }));
   CHECK(route.close(host) && !route.bind(gadget));   // the outer SPI dispatch still has to leave
   CHECK(!nub.enableIrq() && !route.select());
@@ -86,40 +87,47 @@ static void sharedCompletion()
   CHECK(route.close(gadget) && route.idle());
 }
 
-static void completionFallback()
+static void completionWatchdog()
 {
   using namespace pianousb;
-  CompletionHandler host = [] {};
-  for (unsigned failure = 0; failure != 4; ++failure) {
-    CompletionIrqRoute route;
-    Nub nub;
-    CHECK(nub.registerIrq(handler) && nub.enableIrq());
-    const bool attached = failure != 0;
-    const uint32_t readback = failure == 1 ? 1u : 3u;
-    const bool irq = attached && completionIrqReadback(readback);
-    if (irq) {
-      CHECK(route.bind(host) && route.arm(host, true));
-      if (failure == 2) {
-        CHECK(!silentCompletionIrq(4, 5, true));   // in-flight IRQ beats the watchdog
-        CHECK(!silentCompletionIrq(4, 4, false));  // an idle controller stays in IRQ mode
-        CHECK(silentCompletionIrq(4, 4, true));
-      } else {
-        auto storm = pianoirq::stormGuard(100, 3);
-        CHECK(!storm.stray(1) && !storm.stray(2) && !storm.stray(3) && storm.stray(4));
-      }
-      CHECK(route.trip(host) && route.arm(host, true) && !route.select());
-    } else {
-      CHECK(!route.select());   // no qualified line
-    }
-    const int before = handled;
-    CHECK(nub.poll() && nub.polls == 1 && handled == before + 1);
-  }
+  constexpr uint32_t cmd = kUsbCmdInte, status = kUsbStsEint, iman = kImanIp | kImanIe;
+  CHECK(xhciCompletionPending(cmd, status, iman));
+  CHECK(!xhciCompletionPending(0, status, iman));
+  CHECK(!xhciCompletionPending(cmd, 0, iman));
+  CHECK(!xhciCompletionPending(cmd, status, kImanIp));
+  CHECK(!xhciCompletionPending(cmd, status, kImanIe));
+  CHECK(!xhciCompletionPending(UINT32_MAX, status, iman));
+  CHECK(!xhciCompletionPending(cmd, UINT32_MAX, iman));
+  CHECK(!xhciCompletionPending(cmd, status, UINT32_MAX));
+
+  CompletionStall miss;
+  CHECK(!miss.sample(xhciCompletionPending(cmd, status, iman)));
+  CHECK(!miss.sample(false));   // normal moderation, then an IRQ or a masked source
+  CHECK(!miss.sample(true) && !miss.sample(true));
+  CHECK(!miss.sample(false));   // start/reset stopped requesting delivery
+  CHECK(!miss.sample(true) && !miss.sample(true) && miss.sample(true));
+  CHECK(!miss.sample(true));    // the next rescue needs fresh evidence
+
+  const CompletionHandler host = +[] {};
+  CompletionIrqRoute route;
+  Nub nub;
+  CHECK(nub.registerIrq(handler) && nub.enableIrq());
+  CHECK(route.bind(host) && route.arm(host, true) && route.select() == host);
+  CHECK(route.trip(host) && !route.quiesce(host) && !route.recover(host));
+  CHECK(!route.select());
+  route.complete();
+  CHECK(route.quiesce(host));
+  const int oldHandled = handled;
+  CHECK(nub.interrupt() && handled == oldHandled + 1);   // one call into the registered filter while masked
+  CHECK(route.recover(host) && route.arm(host, nub.gate.enabled()) && route.select() == host);
+  route.complete();
+  CHECK(route.close(host) && route.idle());
 }
 
 int main()
 {
   sharedCompletion();
-  completionFallback();
+  completionWatchdog();
   // Apple's start sequence: a source is built and freed, then built again and enabled.
   {
     Nub n;
@@ -134,24 +142,24 @@ int main()
     CHECK(n.gate.enabled());
     CHECK(n.unmasks == 1);
     handled = 0;
-    for (int i = 0; i < 5; ++i) n.poll();
-    CHECK(n.polls == 5 && handled == 5);
+    for (int i = 0; i < 5; ++i) n.interrupt();
+    CHECK(n.deliveries == 5 && handled == 5);
     // repeated recovery cycles keep working
     for (int cycle = 0; cycle < 3; ++cycle) {
       CHECK(n.unregisterIrq());
-      CHECK(!n.poll());                      // disabled and no handler: skipped
+      CHECK(!n.interrupt());                      // disabled and no handler: skipped
       CHECK(n.registerIrq(handler));
       CHECK(n.enableIrq());
-      CHECK(n.poll());
+      CHECK(n.interrupt());
     }
-    CHECK(n.polls == 8);
+    CHECK(n.deliveries == 8);
     // appleDown: latch, drain, then a late enable is refused and nothing is delivered
     CHECK(n.teardown());
     CHECK(n.gate.quiescing() && !n.gate.enabled());
     const int before = handled;
     CHECK(!n.enableIrq());
     CHECK(!n.gate.enabled());
-    CHECK(!n.poll());
+    CHECK(!n.interrupt());
     CHECK(handled == before);
     // an unregister during teardown does not clear the latch
     CHECK(n.unregisterIrq());
@@ -161,7 +169,7 @@ int main()
     // appleUp reopens
     n.gate.reopen();
     CHECK(n.enableIrq());
-    CHECK(n.poll());
+    CHECK(n.interrupt());
   }
   // a handler call in flight: unregister waits for it and reports Busy if it never ends; nothing new starts afterwards.
   // The drain is proven by retrying the bounded unregister within a generous deadline: one 50 ms attempt graded the
@@ -176,7 +184,7 @@ int main()
     Nub n;
     CHECK(n.registerIrq(Slow::run));
     CHECK(n.enableIrq());
-    std::thread t([&] { n.poll(); });
+    std::thread t([&] { n.interrupt(); });
     const uint64_t start_end = Nub::now() + 10000;   // the handler call starts under any load: bounded, never a spin
     while (!inside && Nub::now() < start_end) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     CHECK(inside);
@@ -184,7 +192,7 @@ int main()
     CHECK(!n.unregisterIrq(&busy) && busy);  // times out (50 ms), handler still there
     CHECK(n.action == Slow::run);
     CHECK(!n.gate.quiescing() && !n.gate.enabled());
-    CHECK(!n.enableIrq() && !n.poll());
+    CHECK(!n.enableIrq() && !n.interrupt());
     release = true;   // before the draining unregister: the handler only has to notice it
     const uint64_t drain_end = Nub::now() + 10000;
     int attempts = 0;
@@ -198,7 +206,7 @@ int main()
     t.join();
     CHECK(n.action == nullptr);
     const int c = calls;
-    CHECK(!n.poll());
+    CHECK(!n.interrupt());
     CHECK(calls == c);
     std::printf("nubirq in-flight: the draining unregister took %d attempt(s) of 50 ms\n", attempts);
   }

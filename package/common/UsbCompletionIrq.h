@@ -18,6 +18,23 @@ constexpr bool silentCompletionIrq(uint32_t before, uint32_t after, bool pending
   return pending && before == after;
 }
 
+// Count consecutive full watchdog periods without delivery. After one
+// service attempt the next must prove its own stall.
+struct CompletionStall {
+  static constexpr uint32_t kPeriodMs = 20;
+  static constexpr unsigned kPeriods = 3;
+  unsigned periods = 0;
+  bool sample(bool pendingWithoutDelivery)
+  {
+    if (!pendingWithoutDelivery) periods = 0;
+    else if (++periods == kPeriods) {
+      periods = 0;
+      return true;
+    }
+    return false;
+  }
+};
+
 using CompletionHandler = void (*)();
 
 // All operations run under the line's interrupt-safe lock. The selected
@@ -63,6 +80,12 @@ struct CompletionIrqRoute {
   bool quiesce(CompletionHandler handler)
   {
     return idle() || (arm(handler, false) && !inFlight);
+  }
+  bool recover(CompletionHandler handler)
+  {
+    if (!handler || owner != handler || inFlight || !tripped) return false;
+    tripped = false;
+    return true;
   }
 };
 
@@ -122,6 +145,16 @@ class UsbCompletionLine {
   {
     Held held(lock_);
     if (route_.trip(handler)) setEnabled(false);
+  }
+  template <class Enabled, class Reset> void recover(CompletionHandler handler, Enabled enabled, Reset reset)
+  {
+    Held held(lock_);
+    if (!route_.recover(handler)) return;
+    reset();
+    if (enabled()) {
+      route_.arm(handler, true);
+      setEnabled(true);
+    }
   }
   bool armed(CompletionHandler handler)
   {

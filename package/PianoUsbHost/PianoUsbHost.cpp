@@ -24,7 +24,7 @@
 //                    piano-usbhost-back=S back to device mode after S s. Polled: no interrupt is enabled.
 //   piano-usbhost=6  (H6 preparation, path A1) the same switch (and by default the No-Op probe first), then Apple's own AppleUSBXHCI
 //                    on our PianoUsbHostNub (QcomDwc3's nub: usb-host0, the core's first 32 KiB, bus-number 0, interrupt source 0
-//                    over SPI 133 or polled) through the codeless personality of tooling/k27/kext/PianoUsbHostStack.json, with the
+//                    over SPI 133) through the codeless personality of tooling/k27/kext/PianoUsbHostStack.json, with the
 //                    stream 0x40 identity-mapped write-back (SmmuIdentity.h) for coherency; the host stack's resource gate
 //                    PianoUsbHostStack published first (the stack is linked only with PIANO_USBHOST_STACK=1, and its
 //                    IOResources personalities wait for that gate). With piano-usbhost-a2=1 the client is **our own**
@@ -43,7 +43,7 @@
 // piano-usbhost-back=S (0: stay in host mode), -csr=0|1|2 (GCTL soft reset: never, always, Linux's rule; default 2), -utmi=0|1
 // (default 1), -reset=0|1 (a connected USB 2 port reset, default 0), -smmu=0|1|2 (none, bypass, identity; default 1 at level 5,
 // 2 at level 6), -slots=N (default 8); level 6: -attach=0|1|2 (nub only, the personality, a direct allocation; default 1),
-// -irq=0|1 (polled, SPI 133; default 1; -attach=3 tries the personality and then the allocation, one boot for both),
+// -attach=3 tries the personality and then the allocation, one boot for both,
 // -probe=0|1 (our No-Op probe before Apple's driver, default 1), -a2=0|1 (default 1:
 // our PianoXhciHost subclass, which needs a PIANO_USBHOST_A2=1 collection; 0: Apple's class itself).
 // The real path (levels 3/4 with piano-usbhost-handoff=6, no piano-usbhost-test-loan; U1, the first real-device session): a fresh UCSI snapshot that says a
@@ -1057,10 +1057,8 @@ bool hostEndWithQmp(QmpSession &q, Probe *pr, const SwitchResult &sw, bool back)
 // The provider Apple's AppleUSBXHCI gets instead of a PCI device, after QcomDwc3's QcomDwc3Nub (BSD-2-Clause-Patent; facts and
 // shape, written anew): the core's first 32 KiB as device memory 0, the name usb-host0, a 4-byte bus-number 0, and interrupt
 // source 0 in the IOService terms an IOInterruptEventSource uses (type, register, enable, disable). The line is SPI 133 through
-// ArmCpu's armcpu_spi_attach (PianoIrq.h's SpiLine: one handler per INTID, no detach): enable/disable are the distributor's
-// set-enable / clear-enable bits (write-one, no read-modify-write); a storm (20000 entries in 100 ms) disables it for good. With
-// piano-usbhost-irq=0, or when the line is taken (PianoDwc3's piano-usb-irq=1), a thread calls the handler every millisecond while
-// it is enabled, with interrupts off as a primary handler would run.
+// ArmCpu attaches once. The nub masks SPI 133 at the distributor while
+// Apple's work loop owns the event ring or the controller is being retired.
 class PianoUsbHostNub : public IOService {
   OSDeclareDefaultStructors(PianoUsbHostNub)
 
@@ -1082,20 +1080,19 @@ struct NubIrq {
   void *refCon;
   PianoUsbHostNub *nub;
   pianousbhost::NubIrqGate gate;
-  pianoirq::Waiter pollWake;
-  bool polled, pollThread, pollParked, delivering;
+  pianoirq::Waiter watchdogWake;
+  bool watchdogThread, watchdogParked, delivering, shared;
   pianousb::UsbCompletionLine *line;
   pianoirq::StormGuard storm;
-  volatile uint64_t entries, strays, polls, watchdogs, registers, enables, disables;
-  uint32_t session, irqDelivered, portChanges;
-  uintptr_t clockPage, status, ports;
+  volatile uint64_t entries, strays, rescues, stalls, watchdogs, registers, enables, disables;
+  uint32_t session, interruptEpoch, portChanges;
+  uintptr_t clockPage, cmd, status, iman, ports;
   unsigned portCount, faultPortCount;
   uint32_t overcurrent;
   uint32_t lastPort[16];
 };
 NubIrq gNubIrq;
 pianousb::UsbCompletionLine gStandaloneLine;   // the boot-time Level 6 session has no gadget lender
-constexpr uint32_t kHostCompletionWatchdogMs = 20;
 
 pianoirq::Waiter gPortWake;
 void kickPortWorker();
@@ -1105,7 +1102,6 @@ IOService *gDwc3;
 void dwc3Find();
 
 auto nubLine() { return __atomic_load_n(&gNubIrq.line, __ATOMIC_ACQUIRE); }
-bool nubPolled() { return __atomic_load_n(&gNubIrq.polled, __ATOMIC_ACQUIRE); }
 
 bool nubClocked(const NubIrq &q)
 {
@@ -1113,43 +1109,54 @@ bool nubClocked(const NubIrq &q)
   return page && usbGlueClocked([page](uint32_t offset) { return rd32(page + (offset & 0xfff)); });
 }
 
+void nubBindCompletion()
+{
+  NubIrq &q = gNubIrq;
+  pianousb::UsbCompletionLine *line = nullptr;
+  if (q.shared) {
+    pianousb::CompletionHandler handler = nubPrimary;
+    if (gDwc3) gDwc3->callPlatformFunction(pianousb::kUsbCompletionIrqFunction, false, &handler, &line, nullptr, nullptr);
+  } else if (gStandaloneLine.attach() && gStandaloneLine.bind(nubPrimary, [] { return true; })) {
+    line = &gStandaloneLine;
+  }
+  if (line) {
+    __atomic_store_n(&q.line, line, __ATOMIC_RELEASE);
+    note("xHCI IRQ: SPI 133 host attached (level), readback %#x", line->readback());
+  }
+}
+
 void configureNubCompletion(const Xhci &x, bool shared)
 {
   NubIrq &q = gNubIrq;
   const uintptr_t page = pageVa(kXhci);
+  const uint64_t iman = xhciAt(x).rt + kRtIr0 + kIrIman;
+  const uintptr_t rt = pageVa(iman);
+  q.cmd = page ? page + x.capLength + kOpUsbCmd : 0;
   q.status = page ? page + x.capLength + kOpUsbSts : 0;
+  q.iman = rt ? rt + (iman & 0xfff) : 0;
   // The existing caps check keeps all PORTSC words in this page.
   q.ports = page ? page + x.capLength + kOpPortBase : 0;
   q.portCount = x.maxPorts;
+  q.shared = shared;
   __atomic_store_n(&q.faultPortCount, shared && gStrict ? x.maxPorts : 0u, __ATOMIC_RELEASE);
   __atomic_store_n(&q.overcurrent, 0u, __ATOMIC_RELAXED);
-  __atomic_add_fetch(&q.session, 1u, __ATOMIC_RELEASE);
   memset(q.lastPort, 0, sizeof q.lastPort);
   uint64_t window = 0;
   nanoseconds_to_absolutetime(100 * NSEC_PER_MSEC, &window);
   q.storm = pianoirq::stormGuard(window, 20000);
+  __atomic_add_fetch(&q.session, 1u, __ATOMIC_RELEASE);
 
-  pianousb::UsbCompletionLine *line = nullptr;
-  if (page && q.clockPage) {
-    if (shared) {
-      dwc3Find();
-      pianousb::CompletionHandler handler = nubPrimary;
-      if (gDwc3) gDwc3->callPlatformFunction(pianousb::kUsbCompletionIrqFunction, false, &handler, &line, nullptr, nullptr);
-    } else if (gStandaloneLine.attach() && gStandaloneLine.bind(nubPrimary, [] { return true; })) {
-      line = &gStandaloneLine;
-    }
-  }
-  __atomic_store_n(&q.line, line, __ATOMIC_RELEASE);
-  __atomic_store_n(&q.polled, !line, __ATOMIC_RELEASE);
-  if (line) note("xHCI IRQ: SPI 133 host attached (level), readback %#x", line->readback());
-  else note("xHCI IRQ: SPI 133 host unavailable (binding, readback or status mapping); polling every 1 ms");
+  if (shared) dwc3Find();
+  if (q.clockPage) nubBindCompletion();
+  if (!nubLine()) note("xHCI IRQ: SPI 133 host unavailable; watchdog will check pending interrupts");
 }
 
 // Both IOKit enable and disable reconcile the current gate state under the
 // line lock. An older call cannot write a stale GIC mask after a newer call.
 void nubSyncLine()
 {
-  if (auto *line = nubLine()) line->update(nubPrimary, [] { return gNubIrq.gate.enabled() && !nubPolled(); });
+  __atomic_add_fetch(&gNubIrq.interruptEpoch, 1u, __ATOMIC_RELEASE);
+  if (auto *line = nubLine()) line->update(nubPrimary, [] { return gNubIrq.gate.enabled(); });
 }
 
 void nubSamplePorts(NubIrq &q, bool portEvent)
@@ -1178,34 +1185,31 @@ void nubSamplePorts(NubIrq &q, bool portEvent)
   }
 }
 
-void nubDeliver(bool polled)
+bool nubDeliver(bool primary)
 {
   NubIrq &q = gNubIrq;
+  bool delivered = false;
   if (q.gate.enter()) {
     const auto action = __atomic_load_n(&q.action, __ATOMIC_ACQUIRE);
     if (action && nubClocked(q) && !__atomic_exchange_n(&q.delivering, true, __ATOMIC_ACQUIRE)) {
       // Capture OCC and the root-port witness before Apple's work loop can
       // acknowledge them. Apple retains ownership of the xHCI event ring.
       const uint32_t status = q.status ? rd32(q.status) : 0;
-      if (q.ports) nubSamplePorts(q, polled || (status != ~0u && (status & kUsbStsPcd)));
-      if (!polled) __atomic_add_fetch(&q.irqDelivered, 1u, __ATOMIC_RELEASE);
+      if (q.ports) nubSamplePorts(q, !primary || (status != ~0u && (status & kUsbStsPcd)));
+      if (primary) __atomic_add_fetch(&q.interruptEpoch, 1u, __ATOMIC_RELEASE);
       action(q.target, q.refCon, q.nub, 0);
       __atomic_store_n(&q.delivering, false, __ATOMIC_RELEASE);
+      delivered = true;
     }
   }
   q.gate.leave();
+  return delivered;
 }
 
-bool nubPending()
+bool nubPending(const NubIrq &q)
 {
-  NubIrq &q = gNubIrq;
-  bool pending = false;
-  if (q.gate.enter() && q.status && nubClocked(q)) {
-    const uint32_t status = rd32(q.status);
-    pending = status != ~0u && (status & kUsbStsEint);
-  }
-  q.gate.leave();
-  return pending;
+  return q.cmd && q.status && q.iman && nubClocked(q) &&
+         xhciCompletionPending(rd32(q.cmd), rd32(q.status), rd32(q.iman));
 }
 
 bool nubUnregisterDrain()
@@ -1233,72 +1237,81 @@ void nubPrimary()
     nubSyncLine();
     return;
   }
-  nubDeliver(false);
+  nubDeliver(true);
   if (!q.gate.enabled()) {
     q.storm.count = 0;   // the filter deasserted the route for its work loop
   } else if (q.storm.stray(mach_absolute_time())) {
     if (auto *line = nubLine()) line->trip(nubPrimary);
-    q.pollWake.kick();
+    q.watchdogWake.kick();
   }
 }
 
-void nubFallback(uint32_t session, const char *reason)
+// The gate pins the session and mapped registers through the sample and any
+// one-shot call into Apple's filter. The route stays masked through that call.
+void nubServiceWatchdog(uint32_t session, uint32_t epoch, pianousb::CompletionStall &stall)
 {
   NubIrq &q = gNubIrq;
-  bool switched = false;
-  if (q.gate.enter() && __atomic_load_n(&q.session, __ATOMIC_ACQUIRE) == session) {
-    if (auto *line = nubLine()) line->trip(nubPrimary);
-    switched = !__atomic_exchange_n(&q.polled, true, __ATOMIC_ACQ_REL);
+  if (!q.gate.enter() || __atomic_load_n(&q.session, __ATOMIC_ACQUIRE) != session) {
+    stall.sample(false);
+    q.gate.leave();
+    return;
   }
+  auto *line = nubLine();
+  const bool pending = nubPending(q);
+  const auto unchanged = [&] { return __atomic_load_n(&q.interruptEpoch, __ATOMIC_ACQUIRE) == epoch; };
+  const bool stalled = stall.sample(pending && unchanged());
+  if (stalled) {
+    pianoirq::bump(q.stalls);
+    if (line) line->trip(nubPrimary);
+    if ((!line || line->quiesce(nubPrimary)) && unchanged() && nubPending(q)) {
+      const boolean_t was = ml_set_interrupts_enabled(FALSE);
+      if (nubDeliver(false)) pianoirq::bump(q.rescues);
+      ml_set_interrupts_enabled(was);
+    }
+    if (!line) {
+      nubBindCompletion();
+      nubSyncLine();
+    }
+  }
+  if (line && nubClocked(q))
+    line->recover(nubPrimary, [&] { return q.gate.enabled(); }, [&] { q.storm.count = 0; q.storm.tripped = false; });
   q.gate.leave();
-  if (switched) note("xHCI IRQ: SPI 133 host fallback: %s; polling every 1 ms", reason);
+  if (stalled) note("xHCI IRQ: enabled events stayed pending for %u watchdog periods", pianousb::CompletionStall::kPeriods);
 }
 
-void nubPoll(void *, wait_result_t)
+void nubWatchdog(void *, wait_result_t)
 {
   thread_set_thread_name(current_thread(), "piano-usbhost-completion");
   NubIrq &q = gNubIrq;
+  pianousb::CompletionStall stall;
+  uint32_t lastEpoch = 0;
   for (;;) {
-    const uint32_t seen = q.pollWake.now();
+    const uint32_t seen = q.watchdogWake.now();
     if (!q.gate.enabled()) {
-      __atomic_store_n(&q.pollParked, true, __ATOMIC_SEQ_CST);
-      if (!q.gate.enabled()) q.pollWake.wait(seen);
-      __atomic_store_n(&q.pollParked, false, __ATOMIC_SEQ_CST);
-      continue;
-    }
-    if (nubPolled()) {
-      q.pollWake.wait(seen, 1, false);
-      const boolean_t was = ml_set_interrupts_enabled(FALSE);
-      nubDeliver(true);
-      ml_set_interrupts_enabled(was);
-      pianoirq::bump(q.polls);
+      stall.sample(false);
+      __atomic_store_n(&q.watchdogParked, true, __ATOMIC_SEQ_CST);
+      if (!q.gate.enabled()) q.watchdogWake.wait(seen);
+      __atomic_store_n(&q.watchdogParked, false, __ATOMIC_SEQ_CST);
       continue;
     }
     const uint32_t session = __atomic_load_n(&q.session, __ATOMIC_ACQUIRE);
-    auto *line = nubLine();
-    if (line && !line->live(nubPrimary) && q.gate.enabled()) {
-      nubFallback(session, "interrupt storm");
-      continue;
-    }
-    if (q.pollWake.wait(seen, kHostCompletionWatchdogMs, false)) continue;
+    const uint32_t epoch = __atomic_load_n(&q.interruptEpoch, __ATOMIC_ACQUIRE);
+    if (epoch != lastEpoch) stall.sample(false);
+    lastEpoch = epoch;
+    if (q.watchdogWake.wait(seen, pianousb::CompletionStall::kPeriodMs, false)) continue;
     pianoirq::bump(q.watchdogs);
-    const uint32_t delivered = __atomic_load_n(&q.irqDelivered, __ATOMIC_ACQUIRE);
-    if (!nubPending()) continue;
-    q.pollWake.wait(seen, pianousb::kCompletionIrqGraceMs, false);
-    const bool pending = nubPending();
-    if (pianousb::silentCompletionIrq(delivered, __atomic_load_n(&q.irqDelivered, __ATOMIC_ACQUIRE), pending))
-      nubFallback(session, "events stayed pending through the watchdog with no interrupt");
+    nubServiceWatchdog(session, epoch, stall);
   }
 }
 
 bool startNubWorker()
 {
   NubIrq &q = gNubIrq;
-  if (q.pollThread) return true;
+  if (q.watchdogThread) return true;
   thread_t t = nullptr;
-  if (kernel_thread_start(nubPoll, nullptr, &t) != KERN_SUCCESS) return false;
+  if (kernel_thread_start(nubWatchdog, nullptr, &t) != KERN_SUCCESS) return false;
   thread_deallocate(t);
-  q.pollThread = true;
+  q.watchdogThread = true;
   return true;
 }
 
@@ -1343,7 +1356,7 @@ IOReturn PianoUsbHostNub::enableInterrupt(int source)
   if (source != 0) return kIOReturnNoInterrupt;
   pianoirq::bump(q.enables);
   if (!__atomic_load_n(&q.action, __ATOMIC_ACQUIRE) || !q.gate.enable(nubSyncLine)) return kIOReturnNotReady;
-  if (__atomic_load_n(&q.pollParked, __ATOMIC_SEQ_CST)) q.pollWake.kick();
+  if (__atomic_load_n(&q.watchdogParked, __ATOMIC_SEQ_CST)) q.watchdogWake.kick();
   return kIOReturnSuccess;
 }
 
@@ -1640,12 +1653,13 @@ void appleLine(const char *when, const AppleState &s)
        "USB devices %u (last %04x:%04x); port power holds %u",
        when, s.usbcmd, s.usbsts, s.portsc[0], s.portsc[1], (unsigned long long)s.dcbaap, (unsigned long long)s.erstba,
        (unsigned long long)s.erdp, int(s.power), s.devices, s.vidPid >> 16, s.vidPid & 0xffff, s.holds);
-  note("xHCI IRQ %s: %s; interrupt %s: %llu entries %llu strays %llu polls, %llu watchdogs, %llu enables %llu disables",
+  note("xHCI IRQ %s: %s; interrupt %s: %llu entries %llu strays %llu stalls %llu rescues, %llu watchdogs, %llu enables %llu disables",
        when, ((s.dcbaap | s.erstba | s.erdp) >> 32) ? "64-bit addresses: the write order matters" : "below 4 GiB",
-       nubPolled() ? "polled" : nubLine() ? "SPI 133" : "not registered",
+       nubLine() ? "SPI 133" : "watchdog awaiting route",
        (unsigned long long)__atomic_load_n(&q.entries, __ATOMIC_RELAXED),
        (unsigned long long)__atomic_load_n(&q.strays, __ATOMIC_RELAXED),
-       (unsigned long long)__atomic_load_n(&q.polls, __ATOMIC_RELAXED),
+       (unsigned long long)__atomic_load_n(&q.stalls, __ATOMIC_RELAXED),
+       (unsigned long long)__atomic_load_n(&q.rescues, __ATOMIC_RELAXED),
        (unsigned long long)__atomic_load_n(&q.watchdogs, __ATOMIC_RELAXED),
        (unsigned long long)__atomic_load_n(&q.enables, __ATOMIC_RELAXED),
        (unsigned long long)__atomic_load_n(&q.disables, __ATOMIC_RELAXED));
@@ -1656,7 +1670,7 @@ bool appleUp()
 {
   if (!startNubWorker()) {
     note("xHCI IRQ: completion watchdog worker could not start");
-    return false;
+    if (!nubLine()) return false;
   }
   gNubIrq.gate.reopen();
   stage(30, "the host stack's gate resource PianoUsbHostStack (IOUSBHostFamily's and IOUSBMassStorageDriver's resource personalities)");
@@ -1686,7 +1700,7 @@ bool appleUp()
     return false;
   }
   note("nub: %s attached to the platform expert (memory %#llx + %#x, interrupt 0 = %s)", gNub->getName(), (unsigned long long)kXhci,
-       kXhciBytes, nubPolled() ? "polled" : "SPI 133 through ArmCpu");
+       kXhciBytes, nubLine() ? "SPI 133 through ArmCpu" : "watchdog awaiting route");
   char what[160] = "nub only (piano-usbhost-attach=0)";
   if (gArgs.attach == 1)
     snprintf(what, sizeof what, "%s through its personality (registerService)", controllerClass());
@@ -1766,6 +1780,7 @@ void appleWatchBegin(const Xhci &x, AppleWatch &w)
 // One sample: a line when something changed, or every 30 s.
 void appleTick(const Xhci &x, AppleWatch &w)
 {
+  startNubWorker();   // retry a failed watchdog allocation without interrupting an attached controller
   const AppleState s = appleState(x);
   const AppleState &last = w.last;
   const bool changed = s.usbcmd != last.usbcmd || (s.usbsts & ~kUsbStsEint) != (last.usbsts & ~kUsbStsEint) || s.portsc[0] != last.portsc[0] ||
@@ -2022,7 +2037,7 @@ void hostSession(char *line, size_t size)
   uint32_t vidPid = 0;
   const unsigned devices = usbDevices(&vidPid);
   const bool nubUp = gNub != nullptr, attached = gAppleXhci != nullptr;
-  const char *irq = nubPolled() ? "polled" : nubLine() ? "SPI 133" : "-";
+  const char *irq = nubLine() ? "SPI 133" : "-";
   bool returned = false;
   if (gArgs.back) {
     const uint64_t until = nowMs() + 2000;
@@ -2730,10 +2745,10 @@ void publishReturnApple(IOService *self, uint32_t job, bool objectsLive)
     note("usb-a2b return Apple %s", line);
   }
   const auto &irq = gNubIrq;
-  note("usb-a2b return job %u IRQ enabled %u inflight %u quiescing %u entries %llu polls %llu holds-last %u",
+  note("usb-a2b return job %u IRQ enabled %u inflight %u quiescing %u entries %llu rescues %llu holds-last %u",
        job, irq.gate.enabled(), __atomic_load_n(&irq.gate.inFlight, __ATOMIC_SEQ_CST), irq.gate.quiescing(),
        (unsigned long long)__atomic_load_n(&irq.entries, __ATOMIC_RELAXED),
-       (unsigned long long)__atomic_load_n(&irq.polls, __ATOMIC_RELAXED), portHoldsHeld());
+       (unsigned long long)__atomic_load_n(&irq.rescues, __ATOMIC_RELAXED), portHoldsHeld());
 }
 
 void publishReturnHardware(IOService *self, const ControllerReturn &job, const ReturnDiagnostics &diag, bool allowMmio)
@@ -3577,7 +3592,7 @@ void portManager(IOService *self)
     const bool watchingHost = gLoan.phase == LoanPhase::host && gLive.active;
     if (watchingHost) {
       const uint64_t checkedAt = nowMs();
-      const uint32_t interval = realAppleLoan && !nubPolled() ? 30000 : gArgs.period;
+      const uint32_t interval = realAppleLoan ? 30000 : gArgs.period;
       if (portChanges != portChangesSeen || checkedAt >= gLive.nextWatch) {
         livePoll(gLive);
         gLive.nextWatch = nowMs() + interval;
