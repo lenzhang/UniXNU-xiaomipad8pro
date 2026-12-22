@@ -135,6 +135,21 @@ static void dm38(id<MTLDevice> device, char** argv)
     require(afterRecover.draws - beforeRecover.draws == 2u * kDrawsPerPass,
             "dm38 indexed draws after failed encoder did not recover");
 
+    @autoreleasepool {
+        auto cb = [queue commandBuffer];
+        auto enc = [cb renderCommandEncoderWithDescriptor:makePass()];
+        [enc setRenderPipelineState:pipeline];
+        [enc setVertexBuffer:vertex offset:0 atIndex:0];
+        for (unsigned i = 0; i < 130; ++i) {
+            if (i == 65)
+                [enc setScissorRect:MTLScissorRect{8, 8, 48, 48}];
+            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3
+                             indexType:MTLIndexTypeUInt16 indexBuffer:idx16 indexBufferOffset:0];
+        }
+        [enc endEncoding];
+        finish(cb);
+    }
+
     // A valid Metal offset can land at an odd IOVA in a byte-addressable import.
     // Release both caller references immediately after recording their draws.
     @autoreleasepool {

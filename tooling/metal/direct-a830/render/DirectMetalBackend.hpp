@@ -27,6 +27,7 @@ void set_indirect_resources(piano_render_encoder* encoder, unsigned stage,
                            std::shared_ptr<const IndirectResources> arguments);
 int draw(piano_render_encoder* encoder, const piano_render_draw_desc* desc, const BufferView* indices,
          bool runtime_index_bounds = false);
+int draw_indexed_batch(piano_render_encoder* encoder, std::span<const IndexedDraw> batch);
 
 RenderBuffer unwrap(const piano_render_buffer* buffer);
 piano_render_buffer* wrap(RenderBuffer buffer);
