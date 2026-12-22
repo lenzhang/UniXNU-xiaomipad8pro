@@ -353,39 +353,52 @@ static uint32_t checkFramed(uint32_t at,bool reset,uint32_t n,uint32_t seq,uint3
 static void testSharedBackingAcrossIssueAndRecovery()
 {
     boot();
-    constexpr uint64_t readerIova=BufferIova+0x10000;
-    uint64_t readerHandle=0;
-    CHECK(!W->vm.map(&W->object,0,readerIova,3,0,2,&readerHandle));
+    constexpr uint64_t writerIova=BufferIova+0x4000,readerIova=BufferIova+0x8000;
+    constexpr uint64_t writerAddress=0x20000000,readerAddress=0x30000000;
+    const uint64_t sharedPage=fixture.next_physical;
+    const unsigned importCount=fixture.imports_live;
+    NativeAdrenoMemory writerBacking,readerBacking;
+    fixture.task_range={reinterpret_cast<task_t>(0x77),writerAddress,sharedPage};
+    CHECK(!writerBacking.importTask(fixture.task_range.task,writerAddress,4096,40,4096));
+    fixture.task_range={reinterpret_cast<task_t>(0x88),readerAddress,sharedPage};
+    CHECK(!readerBacking.importTask(fixture.task_range.task,readerAddress,4096,40,4096));
+    fixture.task_range={};
+    CHECK(writerBacking.spans()[0].physical==readerBacking.spans()[0].physical);
+    uint64_t writerHandle=0,readerHandle=0;
+    CHECK(!W->vm.map(&writerBacking,0,writerIova,3,0,2,&writerHandle));
+    CHECK(!W->vm.map(&readerBacking,0,readerIova,3,0,2,&readerHandle));
+    const NativeAdrenoSubmitBuffer writerView{writerHandle,writerIova,256};
     const NativeAdrenoSubmitBuffer reader{readerHandle,readerIova,256};
-    const auto issueReader=[&] {
+    const auto issue=[&](const NativeAdrenoSubmitBuffer &view,uint32_t range) {
         uint32_t fence=0;
-        CHECK(!W->submit.submit(&reader,1,queueOf(WS),&fence,nullptr,contextOf(WS)));
+        CHECK(!W->submit.submit(&view,1,queueOf(range),&fence,nullptr,contextOf(range)));
         return fence;
     };
 
-    const uint32_t prefix=submitJob(HOG);
+    const uint32_t prefix=issue(writerView,HOG);
     const uint32_t beforeAt=wptr();
-    const uint32_t before=issueReader();
+    const uint32_t before=issue(reader,WS);
     CHECK(before==prefix+1 && wptr()==checkFramed(beforeAt,true,1,before,prefix,false,readerIova));
     complete(before,wptr());
     CHECK(!W->submit.retireCompleted());
 
-    const uint32_t writer=submitJob(HOG);
+    const uint32_t writer=issue(writerView,HOG);
     const uint32_t readerAt=wptr();
-    const uint32_t after=issueReader();
+    const uint32_t after=issue(reader,WS);
     CHECK(writer==before+1 && after==writer+1);
     CHECK(wptr()==checkFramed(readerAt,true,1,after,writer,false,readerIova));
-    CHECK(W->vm.unmap(W->handle)==kIOReturnBusy && W->vm.unmap(readerHandle)==kIOReturnBusy);
+    CHECK(W->vm.unmap(writerHandle)==kIOReturnBusy && W->vm.unmap(readerHandle)==kIOReturnBusy);
     CHECK(!gRecovery.recover(A830FaultWatchdog,0));
     CHECK(gShell.plan.culprit_fence==writer && gShell.plan.first_replay==after && gShell.plan.replay_jobs==1);
     CHECK(wptr()==checkFramed(0,true,1,after,writer,false,readerIova));
     CHECK(W->submit.wait(writer,&ringclock,0)==NativeAdrenoAbiFenceDiscarded);
     CHECK(W->submit.wait(after,&ringclock,0)==kIOReturnTimeout);
-    CHECK(!W->vm.unmap(W->handle) && W->vm.unmap(readerHandle)==kIOReturnBusy);
-    CHECK(W->object.deviceReferences()==2 && W->object.release()==kIOReturnBusy);
+    CHECK(!W->vm.unmap(writerHandle) && !writerBacking.release());
+    CHECK(W->vm.unmap(readerHandle)==kIOReturnBusy && readerBacking.release()==kIOReturnBusy);
+    CHECK(readerBacking.deviceReferences()==2 && fixture.imports_live==importCount+1);
     complete(after,wptr());
     CHECK(!W->submit.wait(after,&ringclock,0) && !W->vm.unmap(readerHandle));
-    CHECK(!W->object.deviceReferences());
+    CHECK(!readerBacking.release() && fixture.imports_live==importCount);
 }
 
 /* The mic-ns3b case, fixed: a hang in the hog's job while WindowServer and the bench have work behind it. */
