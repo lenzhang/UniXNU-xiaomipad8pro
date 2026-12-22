@@ -7,6 +7,7 @@
 #include "NativeAdrenoStatus.h"
 #include "NativeAdrenoHandleIndex.h"
 #include "NativeAdrenoSurfaceFence.h"
+#include "NativeAdrenoSurfaceSync.h"
 class IOMemoryDescriptor;
 
 /* Connection-owned kernel snapshot. One preparer owns it through all retries. */
@@ -108,6 +109,7 @@ enum NativeAdrenoAllocWhy : uint8_t {
                                         * the render server (0: none kept); no pool room and XNU gave no (contiguous) pages, or the fill */
     NativeAdrenoAllocWhyWriteCombine,  /* a bytes, b status: the pages' write-combined attribute */
     NativeAdrenoAllocWhyImport,        /* a bytes, b status, c the import's stage (native_adreno_import_stage), d the address */
+    NativeAdrenoAllocWhySurface,       /* a bytes, b status, c the IOSurfaceID the import named */
 };
 struct NativeAdrenoAllocRefusal {uint8_t why;uint32_t method;uint64_t a,b,c,d,e;NativeAdrenoMemoryFailure failure{};};
 struct NativeAdrenoResidencyUsage {
@@ -129,6 +131,7 @@ class NativeAdrenoUserClient final {
         bool unreleasable=false;
         bool imported=false;
         bool scanout=false;           /* imported from the hand-off scanout (GPU writes it non-cacheable, never coherent) */
+        void *surface=nullptr;        /* the IOSurface the import named (NativeAdrenoSurfaceOps::attach), held until the free */
         uint32_t metadata_bytes=0;
         uint32_t token=0;
         uint32_t mapping_leases=0;
@@ -207,6 +210,11 @@ class NativeAdrenoUserClient final {
     uint64_t surface_pas_[NativeAdrenoSurfaceFenceMaxWrites]{};
     uint32_t surface_count_=0;
     bool surface_manifest_=false,surface_complete_=false;
+    /* CPU locks of imported IOSurfaces (NativeAdrenoSurfaceSync.h): the surfaces the manifest being submitted names as written. */
+    const NativeAdrenoSurfaceOps *surface_ops_=nullptr;
+    void *surface_writes_[NativeAdrenoAbiMaxManifestLegacyAccesses]{};
+    uint32_t surface_write_count_=0;
+    void noteSurfaces(const NativeAdrenoPinTable *pins,uint32_t fence);
     static bool pageAddress(const NativeAdrenoMemory &memory,uint64_t offset,uint64_t *physical);
     IOReturn submitManifest(const void *,NativeAdrenoAbiSubmitReply *,const NativeAdrenoRingClock *,NativeAdrenoPinTable *pins=nullptr);
     uint32_t retry_fence_=0;   /* after a submit answered NativeAdrenoSubmitRetry: the fence to sleep on */
@@ -330,6 +338,8 @@ public:
      * (page tables, rings, firmware) are never charged, whoever allocates them. */
     void setOwnerTask(void *task) {owner_task_=task;}
     void setVmAccess(bool (*begin)(),void (*end)()) {vm_access_begin_=begin;vm_access_end_=end;}
+    /* The IOSurface side of imports, set at mount. Without it an import that names a surface is refused. */
+    void setSurfaceOps(const NativeAdrenoSurfaceOps *ops) {surface_ops_=ops;}
     void reclaim(bool discard_volatile);
     bool hasParkable() const;
     IOReturn mapBo(const NativeAdrenoAbiBoMap *,NativeAdrenoAbiBoMapReply *);

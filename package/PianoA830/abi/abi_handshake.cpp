@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* The NativeAdreno ABI v4 handshake as Turnip's darwin KMD makes it (tu_knl_darwin.cc dw_open_connection and device creation), over
+/* The NativeAdreno ABI v5 handshake as Turnip's darwin KMD makes it (tu_knl_darwin.cc dw_open_connection and device creation), over
  * IOKit: on the host against Adreno830's host simulator (tests/hostsim: host_gpu_service + host_iokit_shim, HOSTSIM_GPU=a830), built
  * and run by tooling/k27/check-a830-abi-host.py. Open the accelerator with the versioned plugin type, find an admitted selector with the tunnel
  * probe, then through the tunnel: Query, GetDeviceInfo (the A830's facts), CreateQueue, BoAlloc/BoMap at va_start,
@@ -40,7 +40,7 @@ int main(void)
           "unversioned GPU open accepted");
   kern_return_t kr = IOServiceOpen(service, mach_task_self(), NativeAdrenoPluginOpenType, &conn);
   IOObjectRelease(service);
-  REQUIRE(kr == KERN_SUCCESS, "ABI v4 IOServiceOpen(%s) = %#x", name, kr);
+  REQUIRE(kr == KERN_SUCCESS, "ABI v5 IOServiceOpen(%s) = %#x", name, kr);
   for (uint32_t selector = 0; selector < 32 && admitted == ~0u; ++selector) {
     uint32_t probe[2] = {TunnelMagic, 0xffffffffu};
     if (IOConnectCallStructMethod(conn, selector, probe, sizeof probe, NULL, NULL) == KERN_SUCCESS) admitted = selector;
@@ -147,12 +147,12 @@ int main(void)
   REQUIRE(call(NativeAdrenoMethodBoFree, &freeing, sizeof freeing, NULL, 0) == KERN_SUCCESS, "BoFree");
   REQUIRE(call(NativeAdrenoMethodCloseQueue, &queue, sizeof queue, NULL, 0) == KERN_SUCCESS, "CloseQueue");
   REQUIRE(IOServiceClose(conn) == KERN_SUCCESS, "IOServiceClose");
-  printf("PASS: NativeAdreno ABI v4 handshake over IOKit (%s, versioned open, tunnel selector %u): Query v%u (in %u / out %u bits, max BO %llu MiB), "
+  printf("PASS: NativeAdreno ABI v5 handshake over IOKit (%s, versioned open, tunnel selector %u): Query v%u (in %u / out %u bits, max BO %llu MiB), "
          "DeviceInfo chip %#x GMEM %u KiB VA %#llx+%#llx HBB %u UBWC %u flags %#x, queue, 64 KiB BO at %#llx, CPU lease, %u submits of %zu bytes -> "
          "fence %llu retired, timestamp, status; obsolete open and selectors refused\n",
          name, admitted, params.abi_version, params.input_bits, params.output_bits, (unsigned long long)(params.max_bo_bytes >> 20), info.chip_id,
          info.gmem_bytes >> 10, (unsigned long long)info.va_start, (unsigned long long)info.va_size, info.highest_bank_bit, info.ubwc_version,
          info.flags, (unsigned long long)mapped.iova, frames, sizeof wire, (unsigned long long)fence.fence);
-  puts("PASS: v4 priority, notes, surface generation and purgeable BOs");
+  puts("PASS: v5 priority, notes, surface generation and purgeable BOs");
   return 0;
 }

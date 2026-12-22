@@ -92,7 +92,7 @@ static int abiExtensionsTests()
 
     const uint64_t ib=allocMapped(p.client,4096,Base);
     CHECK(surfaceGen(p.client,ib)==0);
-    const NativeAdrenoAbiBoImport import{0x10000000,8192};
+    const NativeAdrenoAbiBoImport import{0x10000000,8192,0};
     NativeAdrenoAbiBoAllocReply imported{};
     CHECK(!p.client.importBo(&import,reinterpret_cast<void *>(0x77),&imported));
     CHECK(surfaceGen(p.client,imported.handle)==0);
@@ -207,11 +207,11 @@ static int abiExtensionsTests()
     CHECK(!culprit.releaseAll(&ringclock,0) && !p.client.releaseAll(&ringclock,0));
     CHECK(p.client.open(3,&p.vm,&p.execbuf,&p.ring,32,36)!=kIOReturnSuccess);
     CHECK(!p.client.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,&p.ring,32,36));
-    CHECK(!p.client.query(&params) && params.abi_version==4 && params.flags==expected_params.flags);
+    CHECK(!p.client.query(&params) && params.abi_version==NativeAdrenoAbiVersion && params.flags==expected_params.flags);
     CHECK(!p.client.close());
     CHECK(!p.vm.objectCount() && !p.tables.retireAfterQuiescence() && !p.tables.release() && fixture.live.empty());
 
-    std::puts("PASS: ABI v4 open, wire bytes, bounded Note log, 1/128/300 IBs retired, malformed and cancelled requests, fence wrap, innocent replay, mapped-import generations");
+    std::puts("PASS: ABI v5 open, wire bytes, bounded Note log, 1/128/300 IBs retired, malformed and cancelled requests, fence wrap, innocent replay, mapped-import generations");
     return 0;
 }
 #endif

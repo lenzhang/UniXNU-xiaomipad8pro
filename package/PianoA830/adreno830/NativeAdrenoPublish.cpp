@@ -1354,6 +1354,9 @@ IOReturn AGXDeviceUserClient::mount(bool kernel,unsigned limit,const char *&why)
         box->core.attachStatus(&box->status);   /* counted per connection from here on (ARCHITECTURE 4.13.4) */
         box->core.setAllocationCancel(&closing_);
         box->core.setVmAccess(vmAccessBegin,vmAccessEnd);
+#ifdef ADRENO830_MACOS
+        box->core.setSurfaceOps(&native_adreno_surface_ops);
+#endif
         /* The queue meter's attribution (ARCHITECTURE 4.13.5): the render server's jobs, in whatever slot it got, against everyone's. */
         box->core.setRenderServer(render_server);
         /* memory policy A1: this connection's client BOs are charged to the task that opened it (the kernel's own client: to nobody) */
@@ -3126,6 +3129,41 @@ extern "C" unsigned native_adreno_client_tick(Adreno830StatusClients *out)
     return 1;
 }
 
+#ifdef ADRENO830_MACOS
+/* ---- CPU locks of imported IOSurfaces (NativeAdrenoSurfaceSync.h) -------------------------------------------------------------- */
+static NativeAdrenoSurfaceJob lookAtSurfaceJob(uint32_t fence)
+{
+    return NativeAdrenoSurfaceLook(fence,g.displayEpoch,recovering,lost,native_adreno_fences);
+}
+static void sleepOnSurfaceJob(uint32_t fence,NativeAdrenoSurfaceJob seen)
+{
+    if(seen==NativeAdrenoSurfaceJob::running)if(A830Fence *events=A830Fence::instance()) {events->pause(fence);return;}
+    uint64_t deadline=0;
+    clock_interval_to_deadline(10,kMillisecondScale,&deadline);
+    IOLockLock(g.lock);
+    const bool closed=recovering();
+    if(closed)IOLockSleepDeadline(g.lock,&g.gate.recovering,deadline,THREAD_UNINT);
+    IOLockUnlock(g.lock);
+    if(!closed)IOSleep(1);   /* the gate opened since the look, or another look is due at once */
+}
+static void surfaceWaitStalled(uint32_t surface,uint32_t fence,uint64_t waited_us,bool released)
+{
+    uint32_t issued=0,completed=0;
+    (void)native_adreno_fences(&issued,&completed);
+    IOLog("PianoA830: a CPU lock of IOSurface %u has waited %llu ms for GPU fence %u (completed %u, issued %u, recovering %u)%s\n",
+        surface,(unsigned long long)(waited_us/1000),fence,completed,issued,unsigned(recovering()),
+        released?"; it goes on without the pixels":"");
+}
+static const NativeAdrenoSurfaceWaiter surfaceWaiter={lookAtSurfaceJob,sleepOnSurfaceJob,nowUs,surfaceWaitStalled};
+static IOSurfaceRoot *surfaceRoot()
+{
+    OSDictionary *matching=IOService::nameMatching("IOSurfaceRoot");
+    /* Referenced for good: the root lives as long as the system. */
+    IOService *root=matching?IOService::waitForMatchingService(matching,1000000000ull):nullptr;
+    OSSafeReleaseNULL(matching);
+    return reinterpret_cast<IOSurfaceRoot *>(root);
+}
+#endif
 /* ---- Publication ------------------------------------------------------------------------------------------------------------- */
 /* Publishes the service once. Everything passed in must outlive the system (the orchestrator keeps them in statics) and the VM, submit
  * object and ring must already be attached to the live GPU context. */
@@ -3169,6 +3207,10 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
     }
     g.vm=vm;g.submit=submit;g.ring=ring;g.clock=*clock;g.timer=timer;g.info=info;g.windows=windows;
     g.input_bits=input_bits;g.output_bits=output_bits;g.service=service;
+#ifdef ADRENO830_MACOS
+    if(NativeAdrenoSurfaceSyncStart(service,surfaceRoot,&surfaceWaiter)!=kIOReturnSuccess)
+        boot_progress_gpu_event("no lock for IOSurface imports: they will be refused");
+#endif
     submit->enableSurfaceGeneration();
     /* The VM's phase and kind counters count from here on (pagani-gpu-kopt bit 5): the clients' mappings, which is what they are for. */
     native_adreno_vm_now_us=NativeAdrenoKoptOn(NativeAdrenoKoptVmClock)?nowUs:nullptr;

@@ -159,6 +159,9 @@ public:
     /* The same with a relative timeout (WaitFence's timeout_ns; 0 = check once, UINT64_MAX = no deadline). */
     IOReturn waitNs(uint32_t seq,uint64_t timeout_ns,A830WaitStats *stats=nullptr,const volatile uint32_t *closing=nullptr,
                   const volatile uint32_t *recovering=nullptr);
+    /* One sleep of at most a safety slice until seq passes, any other fence interrupt or a wakeAll; no signal ends it. The
+     * caller looks again (NativeAdrenoSurfaceWait). */
+    void pause(uint32_t seq);
     IOReturn watchDisplay(uint32_t seq,uint64_t timeout_ns,pianodisplay::FenceWake *wake=nullptr);
     /* NativeAdrenoRingWaiter::wait (NativeAdrenoRing.h): cookie = the fence; observed = the completed fence. */
     static IOReturn ringWaiter(void *cookie,uint32_t seq,uint32_t timeout_us,uint32_t *observed);

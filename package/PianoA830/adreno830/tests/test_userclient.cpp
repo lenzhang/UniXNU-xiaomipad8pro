@@ -233,7 +233,7 @@ static void importParkResume()
     CHECK(client.memoryOf(own)->displayLease().begin());
     /* A task import: the caller's pages, scattered one page per span (the fixture). */
     void *task=reinterpret_cast<void *>(0x77);
-    NativeAdrenoAbiBoImport request_{0x20000000,2*page};
+    NativeAdrenoAbiBoImport request_{0x20000000,2*page,0};
     NativeAdrenoAbiBoAllocReply imported{};
     const unsigned beforeLive=fixture.imports_live;
     CHECK(!client.importBo(&request_,task,&imported) && imported.handle);
@@ -251,7 +251,7 @@ static void importParkResume()
     CHECK(scanout);
     const NativeAdrenoScanoutMapping mapping{stranger,0x50000000,0x10000,scanout};
     client.setScanout(&mapping);
-    NativeAdrenoAbiBoImport scanRequest{0x50001000,0x2000};
+    NativeAdrenoAbiBoImport scanRequest{0x50001000,0x2000,0};
     NativeAdrenoAbiBoAllocReply scanImported{};
     CHECK(!client.importBo(&scanRequest,stranger,&scanImported) && scanImported.handle);
     CHECK(client.memoryOf(scanImported.handle)->scanout());
@@ -386,7 +386,7 @@ static void importParkCycles()
     /* The task import, both of its pages mapped, both leaves captured for the same-page checks. */
     void *task=reinterpret_cast<void *>(0x91);
     const uint64_t iova=base+8*page;
-    NativeAdrenoAbiBoImport request{0x21000000,2*page};
+    NativeAdrenoAbiBoImport request{0x21000000,2*page,0};
     NativeAdrenoAbiBoAllocReply imported{};
     const unsigned beforeLive=fixture.imports_live;
     CHECK(!client.importBo(&request,task,&imported) && imported.handle);
@@ -402,7 +402,7 @@ static void importParkCycles()
     CHECK(scanout);
     const NativeAdrenoScanoutMapping scanMapping{stranger,0x50000000,0x10000,scanout};
     client.setScanout(&scanMapping);
-    NativeAdrenoAbiBoImport scanRequest{0x50001000,0x2000};
+    NativeAdrenoAbiBoImport scanRequest{0x50001000,0x2000,0};
     NativeAdrenoAbiBoAllocReply scanImported{};
     CHECK(!client.importBo(&scanRequest,stranger,&scanImported) && scanImported.handle);
     CHECK(client.memoryOf(scanImported.handle)->scanout());
@@ -755,7 +755,7 @@ static void testRenderServerReopenAfterHang()
     const uint64_t liveBo=allocMapped(live,4096,liveAddress);
     const size_t allocations=fixture.live.size();
     const unsigned imports=fixture.imports_live;
-    NativeAdrenoAbiBoImport import{0x10000000,4096};
+    NativeAdrenoAbiBoImport import{0x10000000,4096,0};
     NativeAdrenoAbiBoAllocReply imported{};
     CHECK(!p.client.importBo(&import,reinterpret_cast<void *>(0x77),&imported));
     NativeAdrenoAbiBoMap map{imported.handle,Base+4096,3,0,2,0};
@@ -1485,10 +1485,10 @@ int main(int argc,char **argv)
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
         void *task=reinterpret_cast<void *>(0x77);
         NativeAdrenoAbiBoAllocReply imported{};
-        NativeAdrenoAbiBoImport bad{0x10000001,8192};
+        NativeAdrenoAbiBoImport bad{0x10000001,8192,0};
         CHECK(p.client.importBo(&bad,task,&imported)==kIOReturnBadArgument && !imported.handle);
         bad={0x10000000,0};CHECK(p.client.importBo(&bad,task,&imported)==kIOReturnBadArgument);
-        NativeAdrenoAbiBoImport request_{0x10000000,4*4096};
+        NativeAdrenoAbiBoImport request_{0x10000000,4*4096,0};
         CHECK(p.client.importBo(&request_,nullptr,&imported)==kIOReturnBadArgument);
         const unsigned before=fixture.imports_live;
         CHECK(p.client.importBo(&request_,task,&imported)==kIOReturnSuccess && imported.handle);
@@ -1504,7 +1504,7 @@ int main(int argc,char **argv)
         NativeAdrenoAbiBoMap map{imported.handle,Base+0x8000,3,0,2,0};NativeAdrenoAbiBoMapReply mapped{};
         CHECK(p.client.mapBo(&map,&mapped)==kIOReturnSuccess && mapped.iova==Base+0x8000);
         CHECK(fixture.physical_calls==physical+4);   /* once at map, one call per scattered span */
-        NativeAdrenoAbiBoAllocReply source{};NativeAdrenoAbiBoImport source_request{0x20000000,2*4096};
+        NativeAdrenoAbiBoAllocReply source{};NativeAdrenoAbiBoImport source_request{0x20000000,2*4096,0};
         CHECK(p.client.importBo(&source_request,task,&source)==kIOReturnSuccess);
         NativeAdrenoAbiBoMap read_only{source.handle,Base+0xC000,1,0,2,0};
         CHECK(p.client.mapBo(&read_only,&mapped)==kIOReturnSuccess && p.vm.maintainedCount()==1);
@@ -1523,7 +1523,7 @@ int main(int argc,char **argv)
         CHECK(fixture.imports_live==before && p.client.liveObjects()==0);
         /* Memory the owner maps read-only is pinned for reading and mapped read-only, whatever was asked. */
         fixture.write_protected_imports=true;
-        NativeAdrenoAbiBoAllocReply ro{};NativeAdrenoAbiBoImport ro_request{0x20000000,2*4096};
+        NativeAdrenoAbiBoAllocReply ro{};NativeAdrenoAbiBoImport ro_request{0x20000000,2*4096,0};
         CHECK(p.client.importBo(&ro_request,task,&ro)==kIOReturnSuccess && ro.handle);
         NativeAdrenoMemory *ro_memory=p.client.memoryOf(ro.handle);
         CHECK(ro_memory && ro_memory->readOnly() && ro_memory->imported());
@@ -1559,7 +1559,7 @@ int main(int argc,char **argv)
         CHECK(!p.client.isScanoutAddress(stranger,0x50001000,0x2000,&offset) && !offset);
         CHECK(!p.client.isScanoutAddress(task,0x5000f000,0x2000,&offset) && !p.client.isScanoutAddress(task,0x4ffff000,0x2000,&offset));
         CHECK(p.client.isScanoutAddress(task,0x50000000,0x10000,&offset) && !offset);
-        NativeAdrenoAbiBoImport request_{0x50001000,0x2000};NativeAdrenoAbiBoAllocReply reply{};
+        NativeAdrenoAbiBoImport request_{0x50001000,0x2000,0};NativeAdrenoAbiBoAllocReply reply{};
         CHECK(p.client.importBo(&request_,task,&reply)==kIOReturnSuccess && reply.handle && fixture.imported==imports);
         NativeAdrenoMemory *memory=p.client.memoryOf(reply.handle);
         CHECK(memory && memory->scanout() && !memory->imported() && memory->bytes()==0x2000 && memory->spanCount()==2);
@@ -1667,7 +1667,7 @@ int main(int argc,char **argv)
             const NativeAdrenoAllocRefusal limit=second.lastAllocRefusal();
             CHECK(limit.why==NativeAdrenoAllocWhyLimit && limit.method==NativeAdrenoMethodBoAlloc && limit.a==0x5000 && limit.b==0x4000 &&
                   limit.c==0x4000);
-            NativeAdrenoAbiBoImport big{0x10000000,0x5000};NativeAdrenoAbiBoAllocReply imported{};
+            NativeAdrenoAbiBoImport big{0x10000000,0x5000,0};NativeAdrenoAbiBoAllocReply imported{};
             CHECK(second.importBo(&big,reinterpret_cast<void *>(0x77),&imported)==kIOReturnBadArgument && !imported.handle &&
                   second.lastAllocRefusal().why==NativeAdrenoAllocWhyLimit && second.lastAllocRefusal().method==NativeAdrenoMethodBoImport &&
                   second.lastAllocRefusal().b==0x4000);
@@ -1762,7 +1762,7 @@ int main(int argc,char **argv)
         CHECK(p.client.allocBo(&big,&second)==kIOReturnSuccess && !fixture.allocation_fail_count && taken[1]==0 && allocOutside==4 &&
               gPagesOutside==4 && !allocUnder && !gPagesUnder);
         void *task=reinterpret_cast<void *>(0x77);
-        NativeAdrenoAbiBoImport ir{0x30000000,2*4096};NativeAdrenoAbiBoAllocReply im{};
+        NativeAdrenoAbiBoImport ir{0x30000000,2*4096,0};NativeAdrenoAbiBoAllocReply im{};
         CHECK(p.client.importBo(&ir,task,&im)==kIOReturnSuccess && taken[1]==1);   /* an import: under the lock */
         CHECK(p.client.releaseAll(&ringclock,1000)==kIOReturnSuccess && taken[1]==2 && gPagesOutside==6 && !gPagesUnder &&
               !depth[0] && !depth[1] && deepest==1);
@@ -2331,7 +2331,7 @@ int main(int argc,char **argv)
         NativeAdrenoAbiBoCpuUnmap cu{first.handle,cr.token,0};
         CHECK(p.client.cpuUnmap(&cu)==kIOReturnSuccess);
         void *task=reinterpret_cast<void *>(0x77);
-        NativeAdrenoAbiBoImport ir{0x30000000,3*4096};NativeAdrenoAbiBoAllocReply im{};
+        NativeAdrenoAbiBoImport ir{0x30000000,3*4096,0};NativeAdrenoAbiBoAllocReply im{};
         CHECK(p.client.importBo(&ir,task,&im)==kIOReturnSuccess);
         p.client.usage(&pool,&other,&imported);CHECK(!pool && other==16384 && imported==3*4096);
         NativeAdrenoAbiBoAlloc big{65536,12,0};
@@ -2375,7 +2375,7 @@ int main(int argc,char **argv)
         NativeAdrenoAbiBoAlloc alloc{8192,12,0};NativeAdrenoAbiBoAllocReply allocated{};
         CHECK(p.client.dispatch(NativeAdrenoMethodBoAlloc,&alloc,sizeof(alloc),&allocated,sizeof(allocated),&tickclock)==kIOReturnSuccess);
         void *task=reinterpret_cast<void *>(0x77);
-        NativeAdrenoAbiBoImport ir{0x30000000,2*4096};NativeAdrenoAbiBoAllocReply im{};
+        NativeAdrenoAbiBoImport ir{0x30000000,2*4096,0};NativeAdrenoAbiBoAllocReply im{};
         CHECK(p.client.importBo(&ir,task,&im)==kIOReturnSuccess);
         NativeAdrenoAbiBoMap imap{im.handle,Base+0x4000,3,0,2,0};NativeAdrenoAbiBoMapReply mapped{};
         CHECK(p.client.dispatch(NativeAdrenoMethodBoMap,&imap,sizeof(imap),&mapped,sizeof(mapped),&tickclock)==kIOReturnSuccess);

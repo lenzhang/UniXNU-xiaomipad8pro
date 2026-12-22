@@ -3,7 +3,8 @@
  * the A830Irq/A830Fence/A830SelfTest tests. Semantics kept from XNU:
  *   - a830AssertWait registers the calling thread on the event with a deadline; a830Wakeup wakes every registered waiter
  *     (also before it blocks, so a830Block then returns at once); a830ClearWait withdraws the registration; a830Block
- *     returns AWAKENED, TIMED_OUT or INTERRUPTED (a830HostAbort, THREAD_ABORTSAFE);
+ *     returns AWAKENED, TIMED_OUT or INTERRUPTED (a830HostAbort, THREAD_ABORTSAFE; an unabortable wait keeps the abort
+ *     for the thread's next abortable one);
  *   - thread calls run on one worker each (THREAD_CALL_OPTIONS_ONCE: never concurrently with themselves; an entry while the
  *     call runs makes it run once more afterwards); enter of a pending call returns true; cancel only stops a call that has
  *     not started. Absolute time is steady-clock nanoseconds. */
@@ -22,7 +23,7 @@ struct Waiter {
     void *event=nullptr;
     uint64_t deadline=0;
     int result=A830WaitAwakened;
-    bool waiting=false,abort=false;
+    bool waiting=false,abort=false,abortable=true;
 };
 
 std::mutex &lock() {static std::mutex m;return m;}
@@ -66,11 +67,12 @@ uint64_t a830Now(void) {return uint64_t(std::chrono::duration_cast<std::chrono::
 uint64_t a830NsToAbs(uint64_t ns) {return ns;}
 uint64_t a830AbsToNs(uint64_t abs) {return abs;}
 
-int a830AssertWait(void *event,uint64_t deadline)
+int a830AssertWait(void *event,uint64_t deadline,bool abortable)
 {
     Waiter &w=self();
     std::lock_guard<std::mutex> g(lock());
-    if(w.abort) {w.abort=false;w.waiting=false;w.result=A830WaitInterrupted;return A830WaitInterrupted;}
+    w.abortable=abortable;
+    if(w.abort && abortable) {w.abort=false;w.waiting=false;w.result=A830WaitInterrupted;return A830WaitInterrupted;}
     if(recordWaits())waitDeadlines().push_back(deadline);
     w.event=event;w.deadline=deadline;w.waiting=true;w.result=A830WaitWaiting;
     return A830WaitWaiting;
@@ -81,7 +83,7 @@ int a830Block(void)
     Waiter &w=self();
     std::unique_lock<std::mutex> g(lock());
     while(w.waiting) {
-        if(w.abort) {w.abort=false;w.waiting=false;w.result=A830WaitInterrupted;break;}
+        if(w.abort && w.abortable) {w.abort=false;w.waiting=false;w.result=A830WaitInterrupted;break;}
         if(a830Now()>=w.deadline) {w.waiting=false;w.result=A830WaitTimedOut;break;}
         changed().wait_until(g,at(w.deadline));
     }
@@ -110,7 +112,7 @@ void a830HostAbort(std::thread::id thread)
     for(Waiter *w:waiters())
         if(w->id==thread) {
             found=true;
-            if(w->waiting) {w->waiting=false;w->result=A830WaitInterrupted;}
+            if(w->waiting && w->abortable) {w->waiting=false;w->result=A830WaitInterrupted;}
             else w->abort=true;
         }
     if(!found)pendingAborts().push_back(thread);

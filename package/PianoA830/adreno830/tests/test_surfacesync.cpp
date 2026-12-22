@@ -1,0 +1,619 @@
+/* SPDX-License-Identifier: MIT */
+/* A CPU lock of an IOSurface waits for the GPU jobs that write it (NativeAdrenoSurfaceSync.h): the real user client core, submit
+ * object, ring, fence and IOSurface side over the SMMU model, a CP driven by hand and a model of IOSurface's device caches.
+ * host-test: NativeAdrenoMemory.cpp NativeAdrenoSmmuMemory.cpp NativeAdrenoSmmuContext.cpp NativeAdrenoVm.cpp NativeAdrenoRing.cpp NativeAdrenoSubmit.cpp NativeAdrenoUserClient.cpp NativeAdrenoTimer.cpp A830Fence.cpp A830Irq.cpp Adreno830Status.cpp tests/A830HostSched.cpp */
+#include "XnuMemoryFixture.h"
+#include "../A830Emergency.h"
+#include "A830FakeGpu.h"
+#include "A830Fence.h"
+#include "A830HostSched.h"
+#include "A830SmmuModel.h"
+#include "NativeAdrenoSmmuContext.h"
+#include "NativeAdrenoUserClient.h"
+#include "../../../include/PianoDisplayProducer.h"
+#include <atomic>
+#include <chrono>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <thread>
+#include <vector>
+
+IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out) {*out={};return kIOReturnSuccess;}
+IOReturn NativeAdrenoMaintainOwnedPages(void *,size_t,NativeAdrenoCacheOperation) {return kIOReturnSuccess;}
+IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t,size_t,NativeAdrenoCacheOperation) {return kIOReturnSuccess;}
+IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *,size_t,bool) {return kIOReturnSuccess;}
+IOReturn NativeAdrenoReassertWriteCombined(const NativeAdrenoPhysicalSpan *,size_t,uint32_t *) {return kIOReturnSuccess;}
+extern "C" int proc_selfpid(void) {return 100;}
+struct IOLock {std::mutex mutex;};
+static IOLock *IOLockAlloc() {return new IOLock;}
+static void IOLockLock(IOLock *lock) {lock->mutex.lock();}
+static void IOLockUnlock(IOLock *lock) {lock->mutex.unlock();}
+static void IOLog(const char *,...) {}
+#include "../NativeAdrenoSurfaceSync.cpp"
+#include "HostIOSurface.h"
+
+namespace {
+unsigned checks;
+#define EXPECT(x) do {if(!(x)) {std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}++checks;} while(0)
+constexpr uint64_t page=4096,Aperture=UINT64_C(64)<<30,Window=0x100000000;
+const void *const TaskA=reinterpret_cast<void *>(0x7a),*const TaskB=reinterpret_cast<void *>(0x7b);
+
+template<class F> bool eventually(F &&f)
+{
+    const auto limit=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    while(std::chrono::steady_clock::now()<limit) {if(f())return true;std::this_thread::sleep_for(std::chrono::microseconds(200));}
+    return f();
+}
+void settle() {std::this_thread::sleep_for(std::chrono::milliseconds(30));}
+
+/* The GPU: the ring's memory, a completed fence the test moves, and the driver state the publish shell adds (the reset epoch, the
+ * recovery gate, the loss). */
+struct Gpu {
+    A830SmmuModel model;
+    NativeAdrenoVm vm;
+    NativeAdrenoRing ring;
+    NativeAdrenoSubmit submit;
+    A830Fence fence;
+    uint32_t regs[0x1000]{},ringmem[8192]{},fences[1024]{};
+    pianodisplay::Epoch epoch;
+    std::atomic<bool> recovering{false},lost{false};
+    std::atomic<uint64_t> skew_us{0};   /* moves the waiter's clock ahead (the stall detector) */
+    NativeAdrenoRingClock clock{nullptr,[](void *) {return uint64_t(0);},[](void *) {return 0;}};
+    std::mutex connections;             /* stands for the locks the publish shell attaches to the submit object */
+
+    uint32_t completed() const {return __atomic_load_n(&fences[1],__ATOMIC_ACQUIRE);}
+    /* The CP wrote the fence after its cache clean, and the interrupt woke the waiters. */
+    void complete(uint32_t seq)
+    {
+        __atomic_store_n(&fences[0],__atomic_load_n(&regs[0x0807],__ATOMIC_ACQUIRE),__ATOMIC_RELEASE);
+        __atomic_store_n(&fences[1],seq,__ATOMIC_RELEASE);
+        fence.signal(a830Now());
+    }
+};
+Gpu *gpu;
+
+std::atomic<unsigned> stallLines{0},stallReleases{0},sleeps{0};
+uint64_t waiterNow() {return a830AbsToNs(a830Now())/1000+gpu->skew_us.load();}
+const NativeAdrenoSurfaceWaiter waiter={
+    [](uint32_t fence) {
+        return NativeAdrenoSurfaceLook(fence,gpu->epoch,[] {return gpu->recovering.load();},[] {return gpu->lost.load();},
+            [](uint32_t *issued,uint32_t *completed) {
+                *completed=gpu->completed();*issued=gpu->ring.lastSubmitted();return true;
+            });
+    },
+    [](uint32_t fence,NativeAdrenoSurfaceJob seen) {
+        ++sleeps;
+        if(seen==NativeAdrenoSurfaceJob::running)gpu->fence.pause(fence);
+        else a830SleepUs(200);
+    },
+    waiterNow,
+    [](uint32_t,uint32_t,uint64_t,bool released) {++(released?stallReleases:stallLines);}};
+int accelerator;
+
+void boot()
+{
+    auto *g=gpu=new Gpu;
+    static int cookie;
+    static const ArmSmmu4KStream routes[2]={{0,0},{3,1}};
+    g->model.boot(91);
+    uint64_t root=0;
+    NativeAdrenoVmPagedConfig paged;
+    paged.input_bits=36;paged.output_bits=36;paged.aperture=Aperture;
+    EXPECT(!g->vm.preparePaged(paged,&root) && root);
+    static ArmSmmu4KConfig pool;
+    static ArmSmmu4KResult tables;
+    static ArmSmmu4KContextConfig context;
+    pool={36,36,root,size_t(Aperture/page)};
+    tables={root,0xff44,1,0,4u-(36u-12u+8u)/9u,0};
+    context={.lower=&pool,.upper=nullptr,.lower_tables=&tables,.upper_tables=nullptr,
+        .id0=0,.id2=0,.asid=1,.coherent_walk=1,.stall_on_fault=0,.continue_after_fault=1};
+    static NativeAdrenoSmmuProgrammer programmer;
+    programmer={&cookie,&g->model.io,0x4C017E18,0x40000015,0x5511,
+        [](void *,unsigned,const ArmSmmu4KStream *) {return kIOReturnSuccess;},
+        [](void *,unsigned,const ArmSmmu4KContextImage *,uint64_t,NativeAdrenoSmmuProgramReport *) {return kIOReturnSuccess;},
+        [](void *,unsigned,const ArmSmmu4KStream *) {return kIOReturnSuccess;},
+        [](void *,unsigned,const ArmSmmu4KStream *,size_t) {return kIOReturnSuccess;},
+        [](void *,unsigned,const ArmSmmu4KStream *,size_t) {return kIOReturnSuccess;},
+        [](void *,unsigned) {return kIOReturnSuccess;},false};
+    static NativeAdrenoSmmuBinding binding;
+    binding={&programmer,&context,0,A830SmmuModel::cb(0),routes,2};
+    EXPECT(!g->vm.attachPaged(binding,1000));
+    EXPECT(!g->vm.reserveWindow(0,0x100000) && !g->vm.reserveWindow(0x4000000,0xC00000));
+    static NativeAdrenoRingIo io;
+    io={g->regs,
+        [](void *cookie_,uint32_t reg,uint32_t value) {__atomic_store_n(static_cast<uint32_t *>(cookie_)+reg,value,__ATOMIC_RELEASE);return 0;},
+        [](void *cookie_,uint32_t reg,uint32_t *value) {*value=static_cast<uint32_t *>(cookie_)[reg];return 0;},
+        [](void *) {return 0;},nullptr,nullptr,nullptr};
+    static const NativeAdrenoRingCache cache{nullptr,[](void *,const volatile uint32_t *,size_t) {return 0;},
+        [](void *,volatile uint32_t *,size_t) {return 0;}};
+    EXPECT(!g->ring.attach(&io,&cache,g->ringmem,sizeof g->ringmem,0x100000,g->fences,sizeof g->fences,0x108000));
+    g->vm.setFenceSource(&g->fences[1]);
+    EXPECT(!g->submit.attach(&g->vm,&g->ring));
+    A830FenceConfig config{};
+    config.memptrs=g->fences;config.watchdog_period_ms=3600000;config.hang_ms=3600000;
+    EXPECT(g->fence.start(config)==kIOReturnSuccess);
+    EXPECT(!NativeAdrenoSurfaceSyncStart(&accelerator,[]() -> IOSurfaceRoot * {return hostSurfaces.asRoot();},&waiter));
+}
+
+/* A process with a GPU connection. */
+struct Process {
+    const void *task;
+    uint64_t base;
+    NativeAdrenoUserClient client;
+    uint64_t ib=0,next=1;
+
+    Process(const void *who,unsigned slot,const NativeAdrenoSurfaceOps *ops=&native_adreno_surface_ops)
+        : task(who),base(Window+slot*0x10000000ull)
+    {
+        EXPECT(!client.open(NativeAdrenoAbiVersion,&gpu->vm,&gpu->submit,&gpu->ring,36,36,NativeAdrenoClientMinObjects));
+        EXPECT(!client.setScope(slot*NativeAdrenoAbiMaxQueues,base,0x10000000));
+        client.setSurfaceOps(ops);
+        NativeAdrenoAbiBoAlloc request{page,12,0};
+        NativeAdrenoAbiBoAllocReply reply{};
+        EXPECT(!client.allocBo(&request,&reply,&gpu->clock));
+        ib=reply.handle;
+        map(ib,base,3);
+    }
+    void map(uint64_t handle,uint64_t iova,uint32_t permissions)
+    {
+        NativeAdrenoAbiBoMap request{handle,iova,permissions,0,2,0};
+        NativeAdrenoAbiBoMapReply reply{};
+        EXPECT(!client.mapBo(&request,&reply));
+    }
+    IOReturn import(uint64_t surface,uint64_t *handle)
+    {
+        const NativeAdrenoAbiBoImport request{0x10000000+next*0x10000,2*page,surface};
+        NativeAdrenoAbiBoAllocReply reply{};
+        const IOReturn status=client.importBo(&request,const_cast<void *>(task),&reply);
+        *handle=reply.handle;
+        return status;
+    }
+    uint64_t surface(uint32_t id,uint32_t permissions=3)
+    {
+        uint64_t handle=0;
+        EXPECT(!import(id,&handle) && handle);
+        map(handle,base+0x10000*next++,permissions);
+        return handle;
+    }
+    struct Use {uint64_t handle;bool write;};
+    /* manifest: complete, incomplete, or absent (the pin table alone names the surfaces). */
+    enum Manifest {Complete,Incomplete,Absent};
+    IOReturn trySubmit(std::initializer_list<Use> uses,Manifest manifest,uint32_t *fence)
+    {
+        NativeAdrenoAbiSubmitPins wire{};
+        auto &commands=wire.commands;
+        commands.base.buffer_count=1;
+        commands.base.buffers[0]={ib,base,16};
+        uint64_t pins[16];
+        auto *payload=reinterpret_cast<uint8_t *>(commands.accesses);
+        for(const auto &use:uses) {
+            pins[commands.base.pin_count++]=use.handle;
+            if(manifest==Absent)continue;
+            const NativeAdrenoAbiSubmitAccessLegacy access{use.handle,0,2u|uint32_t(use.write?NativeAdrenoAccessFlagWrite:NativeAdrenoAccessFlagRead)};
+            memcpy(payload+commands.access_count++*sizeof access,&access,sizeof access);
+        }
+        if(manifest!=Absent)commands.manifest_flags=NativeAdrenoManifestFlagHasManifest|
+            (manifest==Complete?uint32_t(NativeAdrenoManifestFlagComplete):0u);
+        wire.pin_handles=reinterpret_cast<uint64_t>(pins);
+        NativeAdrenoPinTable table;
+        IOReturn status=table.prepare(&wire,sizeof wire,[](uint64_t address,void *target,size_t bytes) {
+            memcpy(target,reinterpret_cast<const void *>(address),bytes);return true;
+        },gpu->submit,client.capacity());
+        NativeAdrenoAbiSubmitReply reply{};
+        if(!status)status=client.dispatch(NativeAdrenoMethodSubmitPins,&wire,sizeof wire,&reply,sizeof reply,&gpu->clock,&table);
+        *fence=uint32_t(reply.fence);
+        return status;
+    }
+    uint32_t submit(std::initializer_list<Use> uses,Manifest manifest=Complete)
+    {
+        uint32_t fence=0;
+        const IOReturn status=trySubmit(uses,manifest,&fence);
+        if(status)std::fprintf(stderr,"Submit: %#x\n",unsigned(status));
+        EXPECT(!status && fence);
+        return fence;
+    }
+    void reap(uint32_t fence)
+    {
+        const NativeAdrenoAbiWaitFence wait{fence,0};
+        EXPECT(!client.waitFence(&wait,&gpu->clock));
+    }
+    IOReturn free(uint64_t handle)
+    {
+        const NativeAdrenoAbiBoFree request{handle};
+        return client.freeBo(&request);
+    }
+    void exit() {EXPECT(!client.releaseAll(&gpu->clock,0));}
+};
+
+/* A thread that locks a surface; done() once it holds the lock. */
+struct Locker {
+    std::atomic<bool> finished{false};
+    std::thread thread;
+    Locker(HostSurface *surface,bool reader=true) : thread([this,surface,reader] {surface->cpuLock(reader);finished=true;}) {}
+    ~Locker() {thread.join();}
+    bool done() const {return finished;}
+    bool returns() {return eventually([this] {return done();});}
+    bool waits() {settle();return !done();}
+};
+bool returnsAtOnce(HostSurface *surface,bool reader=true) {Locker locker(surface,reader);return locker.returns();}
+
+NativeAdrenoSurfaceSyncStats stats()
+{
+    NativeAdrenoSurfaceSyncStats s;
+    native_adreno_surface_sync_stats(&s);
+    return s;
+}
+
+void fenceRules()
+{
+    using F=NativeAdrenoSurfaceFences;
+    uint32_t v=0;
+    F::raise(&v,5);EXPECT(v==5);
+    F::raise(&v,4);EXPECT(v==5);                      /* issued first, noted second */
+    F::raise(&v,9);EXPECT(v==9);
+    v=0xfffffffe;F::raise(&v,3);EXPECT(v==3);         /* the sequence wrapped */
+    v=3;F::raise(&v,0xfffffffe);EXPECT(v==3);
+    v=10;F::raise(&v,10+0x90000000u);EXPECT(v==10+0x90000000u);   /* unused for more than half the range */
+    using J=NativeAdrenoSurfaceJob;
+    EXPECT(NativeAdrenoSurfaceJobState(7,9,6)==J::running && NativeAdrenoSurfaceJobState(7,9,7)==J::done);
+    EXPECT(NativeAdrenoSurfaceJobState(9,9,8)==J::running && NativeAdrenoSurfaceJobState(6,9,8)==J::done);
+    EXPECT(NativeAdrenoSurfaceJobState(12,9,8)==J::done);
+    EXPECT(NativeAdrenoSurfaceJobState(1,2,0xffffffff)==J::running && NativeAdrenoSurfaceJobState(0xffffffff,2,0xffffffff)==J::done);
+    EXPECT(NativeAdrenoSurfaceWait(waiter,1,0)==0);
+}
+
+/* Another process' read lock returns when the last writer retired: not at the first one, not for a signal, not before. */
+void lastWriter()
+{
+    auto *surface=hostSurfaces.create(10,{TaskA});
+    EXPECT(returnsAtOnce(surface) && returnsAtOnce(surface,false));   /* no cache yet */
+    Process a(TaskA,0);
+    const uint64_t bo=a.surface(10);
+    EXPECT(hostSurfaces.live_caches==1 && !surface->current && returnsAtOnce(surface));
+    const uint32_t first=a.submit({{bo,true}}),last=a.submit({{bo,true}});
+    EXPECT(surface->current && surface->seed==1 && surface->volatileKeepsPixels());   /* the seed moved once for two jobs */
+    {
+        Locker reader(surface);
+        EXPECT(reader.waits());
+        gpu->complete(first);
+        EXPECT(reader.waits());
+        a830HostAbort(reader.thread.get_id());
+        EXPECT(reader.waits());
+        gpu->complete(last);
+        EXPECT(reader.returns());
+    }
+    EXPECT(!surface->current && returnsAtOnce(surface) && returnsAtOnce(surface,false));
+    /* The next frame arms it again. */
+    const uint32_t next=a.submit({{bo,true}});
+    EXPECT(surface->current && surface->seed==2);
+    {
+        Locker one(surface),two(surface),three(surface,false);
+        EXPECT(one.waits() && !two.done() && !three.done());
+        gpu->complete(next);
+        EXPECT(one.returns() && two.returns() && three.returns());
+    }
+    a.reap(next);
+    EXPECT(hostSurfaces.surfaces[10]->caches[0]->references==1);   /* each lock gave its reference back */
+    a.exit();
+    EXPECT(!hostSurfaces.live_caches && surface->references==1);
+    surface->asSurface()->release();
+}
+
+/* One job, several surfaces: written ones hold readers, a read one only writers. An undeclared job counts as writing whatever it
+ * can write. */
+void severalSurfaces()
+{
+    HostSurface *s[4];
+    for(unsigned i=0;i<4;++i)s[i]=hostSurfaces.create(20+i,{TaskA,TaskB});
+    Process a(TaskA,0);
+    const uint64_t color=a.surface(20),depth=a.surface(21),texture=a.surface(22),fixed=a.surface(23,1);
+    const uint32_t f1=a.submit({{color,true},{depth,true},{texture,false}});
+    EXPECT(s[0]->current && s[1]->current && !s[2]->current);
+    {
+        EXPECT(returnsAtOnce(s[2]) && returnsAtOnce(s[3]) && returnsAtOnce(s[3],false));
+        Locker r0(s[0]),r1(s[1]),w2(s[2],false);
+        EXPECT(r0.waits() && !r1.done() && !w2.done());
+        gpu->complete(f1);
+        EXPECT(r0.returns() && r1.returns() && w2.returns());
+    }
+    for(const auto manifest:{Process::Absent,Process::Incomplete}) {
+        const uint32_t f=a.submit({{texture,false},{fixed,false}},manifest);
+        EXPECT(s[2]->current && !s[3]->current);
+        Locker r2(s[2]);
+        EXPECT(returnsAtOnce(s[3]) && r2.waits());
+        gpu->complete(f);
+        EXPECT(r2.returns());
+        a.reap(f);
+    }
+    a.exit();
+    for(auto *surface:s)surface->asSurface()->release();
+    EXPECT(!hostSurfaces.live_caches && !hostSurfaces.live_surfaces);
+}
+
+/* Two processes draw into one surface; a stream of frames does not hold a reader beyond the frame it found. */
+void consecutiveWriters()
+{
+    auto *surface=hostSurfaces.create(30,{TaskA,TaskB});
+    Process a(TaskA,0),b(TaskB,1);
+    const uint64_t boA=a.surface(30),boB=b.surface(30);
+    EXPECT(hostSurfaces.live_caches==1);              /* one cache and one set of fences for both */
+    const uint32_t f1=a.submit({{boA,true}}),f2=b.submit({{boB,true}});
+    {
+        Locker reader(surface);
+        EXPECT(reader.waits());
+        gpu->complete(f1);
+        EXPECT(reader.waits());
+        const uint32_t f3=a.submit({{boA,true}});     /* while the reader waits for f2 */
+        EXPECT(surface->current);
+        gpu->complete(f2);
+        EXPECT(reader.returns());
+        Locker next(surface);
+        EXPECT(next.waits());
+        gpu->complete(f3);
+        EXPECT(next.returns());
+        a.reap(f3);
+    }
+    b.reap(f2);
+    a.exit();
+    EXPECT(hostSurfaces.live_caches==1 && returnsAtOnce(surface));
+    b.exit();
+    surface->asSurface()->release();
+    EXPECT(!hostSurfaces.live_caches && !hostSurfaces.live_surfaces);
+}
+
+/* A reset stores a completed fence that says nothing about jobs it will replay. */
+void recovery()
+{
+    auto *surface=hostSurfaces.create(40,{TaskA});
+    Process a(TaskA,0);
+    const uint64_t bo=a.surface(40);
+    const uint32_t before=gpu->completed(),f=a.submit({{bo,true}});
+    {
+        Locker reader(surface);
+        EXPECT(reader.waits());
+        gpu->recovering=true;gpu->epoch.beginReset();gpu->fence.wakeAll();
+        gpu->fence.forceComplete(f);                  /* past the reader's fence, its job not redone */
+        EXPECT(reader.waits());
+        gpu->fence.forceComplete(before);             /* the restart value; the job is in the ring again */
+        gpu->epoch.endReset(f);gpu->recovering=false;gpu->fence.wakeAll();
+        EXPECT(reader.waits());
+        gpu->complete(f);
+        EXPECT(reader.returns());
+    }
+    a.reap(f);
+    /* Discarded: the restart value covers it, and the end of the reset releases the reader. */
+    const uint32_t gone=a.submit({{bo,true}});
+    {
+        Locker reader(surface);
+        EXPECT(reader.waits());
+        gpu->recovering=true;gpu->epoch.beginReset();
+        gpu->fence.forceComplete(gone);
+        EXPECT(reader.waits());
+        gpu->epoch.endReset(gone);gpu->recovering=false;gpu->fence.wakeAll();
+        EXPECT(reader.returns());
+    }
+    a.reap(gone);
+    /* Lost for good; a loss that a recovery still works on is not final. */
+    const uint32_t never=a.submit({{bo,true}});
+    {
+        Locker reader(surface);
+        gpu->recovering=true;gpu->lost=true;gpu->fence.wakeAll();
+        EXPECT(reader.waits());
+        gpu->recovering=false;
+        EXPECT(reader.returns());
+        gpu->lost=false;
+    }
+    gpu->complete(never);
+    a.reap(never);
+    a.exit();
+    surface->asSurface()->release();
+}
+
+/* The writer's process dies with its frame in flight: the reader still gets the whole frame, then everything is freed. */
+void processDeath()
+{
+    auto *surface=hostSurfaces.create(50,{TaskA});
+    auto a=std::make_unique<Process>(TaskA,0);
+    const uint64_t bo=a->surface(50);
+    const uint32_t f=a->submit({{bo,true}});
+    surface->asSurface()->release();                  /* its last user reference; the import keeps the surface */
+    EXPECT(hostSurfaces.live_surfaces==1);
+    {
+        Locker reader(surface);
+        EXPECT(reader.waits());
+        EXPECT(a->client.releaseAll(&gpu->clock,0));  /* refused while the job runs (the publish shell keeps the core) */
+        EXPECT(reader.waits() && hostSurfaces.live_caches==1);
+        ++surface->references;                        /* the reader's own */
+        gpu->complete(f);
+        EXPECT(reader.returns());
+    }
+    a->exit();
+    EXPECT(!hostSurfaces.live_caches && surface->references==1);
+    surface->asSurface()->release();
+    EXPECT(!hostSurfaces.live_surfaces);
+}
+
+/* An import that names a surface gets its cache or is refused whole. */
+void imports()
+{
+    auto *surface=hostSurfaces.create(60,{TaskA});
+    Process a(TaskA,0),b(TaskB,1),plain(TaskA,2,nullptr);
+    const size_t live=b.client.liveObjects(),metadata=fixture.metadata.size();
+    const auto before=stats();
+    uint64_t handle=1;
+    EXPECT(b.import(60,&handle)==kIOReturnNotFound && !handle);       /* not b's */
+    EXPECT(a.import(61,&handle)==kIOReturnNotFound && !handle);       /* nobody's */
+    EXPECT(a.import(UINT64_C(1)<<32|60,&handle)==kIOReturnUnsupported);
+    EXPECT(plain.import(60,&handle)==kIOReturnUnsupported);
+    EXPECT(b.client.liveObjects()==live && fixture.metadata.size()==metadata && !hostSurfaces.live_caches && surface->references==1);
+    EXPECT(stats().refused==before.refused+2);
+    EXPECT(!plain.import(0,&handle) && handle && !plain.free(handle));
+    fixture.metadata_fail=true;
+    EXPECT(attach(60,const_cast<void *>(TaskA),reinterpret_cast<void **>(&handle))==kIOReturnNoMemory);
+    fixture.metadata_fail=false;
+    EXPECT(!hostSurfaces.live_caches && surface->references==1);
+    /* Two imports of one surface; the free of one keeps the other's. */
+    const uint64_t one=a.surface(60),two=a.surface(60);
+    EXPECT(surface->caches.size()==1 && surface->caches[0]->references==2);
+    const uint32_t f=a.submit({{two,true}});
+    EXPECT(surface->current);
+    gpu->complete(f);a.reap(f);
+    EXPECT(!a.free(one) && surface->caches[0]->references==1);
+    EXPECT(!a.free(two) && surface->caches.empty() && !surface->current && surface->references==1);
+    a.exit();b.exit();plain.exit();
+    surface->asSurface()->release();
+}
+
+/* A driver that is stuck: said after 10 and 20 seconds, given up after 30. */
+void stall()
+{
+    auto *surface=hostSurfaces.create(70,{TaskA});
+    Process a(TaskA,0);
+    const uint64_t bo=a.surface(70);
+    const uint32_t f=a.submit({{bo,true}});
+    const auto before=stats();
+    {
+        Locker reader(surface);
+        EXPECT(reader.waits() && !stallLines);
+        gpu->skew_us+=11000000;
+        EXPECT(eventually([] {return stallLines==1;}) && reader.waits() && stallLines==1);
+        gpu->skew_us+=10000000;
+        EXPECT(eventually([] {return stallLines==2;}) && reader.waits() && !stallReleases);
+        gpu->skew_us+=10000000;
+        EXPECT(reader.returns() && stallLines==2 && stallReleases==1);
+    }
+    const auto after=stats();
+    EXPECT(after.stalls==before.stalls+1 && after.released==before.released+1 && after.longest_us>=30000000);
+    gpu->complete(f);a.reap(f);a.exit();
+    surface->asSurface()->release();
+}
+
+/* The whole promise under load: whoever locks after a Submit returned sees that job's pixels, all of them. Two processes draw into
+ * three surfaces, a GPU thread retires in order, readers in other threads lock and look; a reset now and then. */
+void load()
+{
+    enum : unsigned {Surfaces=3,Lines=16,Frames=1500};
+    struct Target {HostSurface *surface;uint64_t bo[2];std::atomic<uint32_t> submitted{0};uint32_t pixels[Lines]{};} target[Surfaces];
+    Process a(TaskA,0),b(TaskB,1);
+    Process *who[2]={&a,&b};
+    for(unsigned i=0;i<Surfaces;++i) {
+        target[i].surface=hostSurfaces.create(80+i,{TaskA,TaskB});
+        target[i].bo[0]=a.surface(80+i);target[i].bo[1]=b.surface(80+i);
+    }
+    struct Job {uint32_t fence;unsigned mask;};
+    std::vector<Job> queue;
+    std::mutex queued;
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> locks{0};
+    std::thread gpuThread([&] {
+        std::mt19937 random(1);
+        unsigned jobs=0;
+        while(!stop) {
+            Job job{};
+            {
+                std::lock_guard<std::mutex> g(queued);
+                if(!queue.empty()) {job=queue.front();queue.erase(queue.begin());}
+            }
+            if(!job.fence) {std::this_thread::yield();continue;}
+            const bool reset=++jobs%200==0;
+            for(unsigned line=0;line<Lines;++line) {
+                if(reset && line==Lines/2) {
+                    /* Half drawn: a reset whose completed fence runs ahead of the job, then the job again. */
+                    const uint32_t restart=gpu->completed();
+                    gpu->recovering=true;gpu->epoch.beginReset();
+                    gpu->fence.forceComplete(gpu->ring.lastSubmitted());
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    gpu->fence.forceComplete(restart);
+                    gpu->epoch.endReset(job.fence);gpu->recovering=false;
+                }
+                for(unsigned i=0;i<Surfaces;++i)if(job.mask&(1u<<i))__atomic_store_n(&target[i].pixels[line],job.fence,__ATOMIC_RELAXED);
+                if(random()%8==0)std::this_thread::yield();
+            }
+            gpu->complete(job.fence);
+        }
+    });
+    std::vector<std::thread> readers;
+    for(unsigned r=0;r<3;++r)readers.emplace_back([&,r] {
+        std::mt19937 random(10+r);
+        while(!stop) {
+            auto &t=target[random()%Surfaces];
+            const uint32_t promised=t.submitted.load(std::memory_order_acquire);
+            t.surface->cpuLock(random()%4!=0);
+            for(const uint32_t &line:t.pixels) {
+                const uint32_t pixel=__atomic_load_n(&line,__ATOMIC_RELAXED);
+                if(int32_t(pixel-promised)<0) {
+                    std::fprintf(stderr,"a lock returned with fence %u where %u was promised\n",pixel,promised);
+                    std::exit(1);
+                }
+            }
+            ++locks;
+        }
+    });
+    std::mt19937 random(2);
+    uint32_t last[2]={};
+    for(unsigned frame=0;frame<Frames;++frame) {
+        const unsigned p=random()&1,mask=1+random()%7;
+        EXPECT(eventually([&] {return int32_t(gpu->ring.lastSubmitted()-gpu->completed())<3;}));
+        for(unsigned c=0;c<2;++c)if(last[c] && int32_t(gpu->completed()-last[c])>=0 && !gpu->recovering) {
+            const NativeAdrenoAbiWaitFence wait{last[c],0};
+            (void)who[c]->client.waitFence(&wait,&gpu->clock);
+            last[c]=0;
+        }
+        uint32_t fence=0;
+        const uint64_t other=target[(random()&1)].bo[p];
+        const auto use=[&](unsigned i) {return Process::Use{target[i].bo[p],bool(mask&(1u<<i))};};
+        const auto manifest=random()%8?Process::Complete:Process::Absent;
+        IOReturn status;
+        do {
+            status=who[p]->trySubmit({use(0),use(1),use(2),{other,false}},manifest,&fence);
+            if(status)std::this_thread::sleep_for(std::chrono::microseconds(50));
+        } while(status==NativeAdrenoSubmitRetry || status==kIOReturnBusy);
+        EXPECT(!status && fence);
+        last[p]=fence;
+        for(unsigned i=0;i<Surfaces;++i) {
+            if(!(mask&(1u<<i)))continue;
+            target[i].submitted.store(fence,std::memory_order_release);   /* "scheduled" */
+            EXPECT(target[i].surface->volatileKeepsPixels());
+        }
+        std::lock_guard<std::mutex> g(queued);
+        queue.push_back({fence,mask});
+    }
+    EXPECT(eventually([&] {return gpu->completed()==gpu->ring.lastSubmitted() && !gpu->recovering;}));
+    stop=true;
+    gpuThread.join();
+    for(auto &reader:readers)reader.join();
+    EXPECT(locks>100);
+    a.exit();b.exit();
+    for(auto &t:target) {
+        EXPECT(t.surface->references==1 && t.surface->caches.empty());
+        t.surface->asSurface()->release();
+    }
+}
+}
+
+int main()
+{
+    __atomic_store_n(&adreno830_ext_inflight,6u,__ATOMIC_RELAXED);   /* several jobs of a process in flight */
+    boot();
+    fenceRules();
+    lastWriter();
+    severalSurfaces();
+    consecutiveWriters();
+    recovery();
+    processDeath();
+    imports();
+    stall();
+    load();
+    EXPECT(!hostSurfaces.live_surfaces && !hostSurfaces.live_caches);
+    const auto s=stats();
+    EXPECT(s.attached==s.detached && s.waits && s.locks>=s.waits);
+    gpu->fence.stopWatchdog();
+    a830HostShutdown();
+    std::printf("PASS: CPU locks of imported IOSurfaces: %u checks: held until the last writer retired, by signal neither, several "
+        "surfaces per job, undeclared jobs, consecutive writers of two processes, replay, discard and loss, a dead writer, refused "
+        "imports, the 30 s bound, reference balance, and %u jobs against three readers with resets\n",checks>4000?4000:checks,1500u);
+}

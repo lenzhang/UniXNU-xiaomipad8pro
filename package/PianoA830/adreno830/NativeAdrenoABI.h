@@ -12,7 +12,7 @@
  * methods. All fields are little endian; both participants are ARM64.
  * Submit carries executable IBs plus a separately copied table of BO handles. */
 enum {
-    NativeAdrenoAbiVersion = 4,
+    NativeAdrenoAbiVersion = 5,        /* 5: BoImport names the IOSurface (4: SubmitPins) */
     NativeAdrenoPluginOpenType = (NativeAdrenoAbiVersion << 16) | 0x4147,
     NativeAdrenoAbiMaxBuffers = 128,   /* a frame's IBs in one submission (Turnip splits a larger one) */
     NativeAdrenoAbiMaxBoBytesShift = 28, /* 256MiB per object */
@@ -45,7 +45,7 @@ enum {
 /* Every binary built on this header (the kernel collection's PianoA830 and the Turnip KMD) carries this string; tooling/k27/
  * check-gpu-abi-match.py reads it from both and refuses an image whose pair differs. Not read by any code. Keep the number equal to
  * NativeAdrenoAbiVersion above (the check refuses a header where they differ). */
-static const char NativeAdrenoAbiMarker[] __attribute__((used)) = "piano-a830-uc-abi=4";
+static const char NativeAdrenoAbiMarker[] __attribute__((used)) = "piano-a830-uc-abi=5";
 struct NativeAdrenoAbiParams {
     uint32_t abi_version;
     uint32_t input_bits;          /* GPU VA bits below 2^input_bits */
@@ -76,6 +76,9 @@ struct NativeAdrenoAbiBoAllocReply {
 struct NativeAdrenoAbiBoImport {
     uint64_t address;             /* 4KiB aligned */
     uint64_t bytes;               /* 4KiB multiple, <= max_bo_bytes */
+    uint64_t surface_id;          /* IOSurfaceGetID of the surface the pages belong to, 0: ordinary memory. A CPU lock of that
+                                   * surface, in any process, then waits for the submitted jobs that write this BO. An id the
+                                   * calling task cannot look up refuses the import. */
 };
 struct NativeAdrenoAbiBoMap {
     uint64_t handle;
@@ -259,7 +262,7 @@ static_assert(sizeof(NativeAdrenoAbiSubmitManifest) == 4080 &&
               __builtin_offsetof(NativeAdrenoAbiSubmitManifest, manifest_flags) == 3104 &&
               __builtin_offsetof(NativeAdrenoAbiSubmitManifest, accesses) == 3120, "submit command and access layout");
 static_assert(sizeof(NativeAdrenoAbiSubmitPins) == 4088 &&
-              __builtin_offsetof(NativeAdrenoAbiSubmitPins, pin_handles) == 4080, "ABI v4 submit layout");
+              __builtin_offsetof(NativeAdrenoAbiSubmitPins, pin_handles) == 4080, "ABI submit layout");
 static_assert(NativeAdrenoAbiMaxPins <= (NativeAdrenoParamsPinLimitMask >> NativeAdrenoParamsPinLimitShift),
               "Query pin limit fits flags");
 static_assert(sizeof(NativeAdrenoAbiSurfaceGenQuery) == 8 && sizeof(NativeAdrenoAbiSurfaceGenReply) == 8,
@@ -268,7 +271,7 @@ static_assert(sizeof(NativeAdrenoAbiDeviceInfo) == 64, "ABI device info layout")
 static_assert(sizeof(NativeAdrenoAbiParams) == 24, "ABI params layout");
 static_assert(sizeof(NativeAdrenoAbiBoAlloc) == 16, "ABI alloc layout");
 static_assert(sizeof(NativeAdrenoAbiBoMap) == 32, "ABI map layout");
-static_assert(sizeof(NativeAdrenoAbiBoImport) == 16, "ABI import layout");
+static_assert(sizeof(NativeAdrenoAbiBoImport) == 24, "ABI import layout");
 static_assert(sizeof(NativeAdrenoAbiSubmitBuffer) == 24, "ABI buffer layout");
 static_assert(sizeof(NativeAdrenoAbiSubmit) == 32 + 24 * NativeAdrenoAbiMaxBuffers, "executable IB list layout");
 static_assert(sizeof(NativeAdrenoAbiBoCpuMap) == 8, "ABI cpu map layout");

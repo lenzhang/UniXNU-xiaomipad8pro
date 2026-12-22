@@ -725,6 +725,7 @@ static inline const char *NativeAdrenoReturnName(IOReturn status)
     case 0xe00002d8u: return "NotReady";
     case 0xe00002dbu: return "NoSpace";
     case 0xe00002e2u: return "NotPermitted";
+    case 0xe00002f0u: return "NotFound";
     case 0xe00002ebu: return "Aborted";
     case 0xe00002edu: return "NotResponding";
     case 0xe00002f0u: return "NotFound";

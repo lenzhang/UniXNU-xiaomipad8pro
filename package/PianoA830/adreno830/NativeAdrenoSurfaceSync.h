@@ -1,0 +1,136 @@
+/* SPDX-License-Identifier: MIT */
+/* UniXNU-piano (2026-12-22, W-006): a CPU lock of an IOSurface waits for the GPU jobs that write it.
+ *
+ * IOSurface has one mechanism for this, the device cache (IOSurface 403, IOGPUFamily 163; notes in host-checks 20261217-display/
+ * rea-1222/ANALYSIS-sched-early-final-1222.md). The GPU driver attaches one cache per surface with a control function and makes it
+ * the surface's current cache whenever it submits a write. IOSurfaceLock, in any process, finds a current cache, clears it and
+ * calls the control function to wait. A read lock of a surface without a current cache does not wait at all.
+ *
+ * Here: BoImport names the surface, the import holds the cache until BoFree, Submit raises the surface's fences and makes the cache
+ * current, and the control function waits for the fence it finds. Because of this, user space may report a command buffer as
+ * scheduled as soon as its last Submit returned.
+ *
+ * Why no write is missed: Submit stores the fence, then looks at the surface's current cache; the locker clears the current cache,
+ * then loads the fence (a full barrier between the two steps on both sides). Either the locker sees the new fence, or Submit sees
+ * the cleared cache and makes it current again for the next locker. A lock that began before Submit returned has no order with it.
+ *
+ * This header is free of IOKit: the fences, the wait and the interface to the user client core. NativeAdrenoSurfaceSync.cpp talks to
+ * IOSurface; the publish shell supplies the waiter. */
+#ifndef NATIVE_ADRENO_SURFACE_SYNC_H
+#define NATIVE_ADRENO_SURFACE_SYNC_H
+#include <IOKit/IOTypes.h>
+#include <stdint.h>
+
+/* What the user client core calls, under its connection's lock. A surface is an opaque reference from attach() to detach(). */
+struct NativeAdrenoSurfaceOps {
+    /* The surface with this IOSurfaceID as `task` sees it. */
+    IOReturn (*attach)(uint32_t surface_id,void *task,void **surface);
+    /* A job with this fence was issued and uses (write: writes) the surface. Before the Submit that issued it returns. */
+    void (*submitted)(void *surface,uint32_t fence,bool write);
+    void (*detach)(void *surface);
+};
+
+/* The newest job that writes a surface and the newest that uses it in any way; 0: none. Every connection that imported the surface
+ * shares them. Zero bytes are the empty state. */
+struct NativeAdrenoSurfaceFences {
+    uint32_t write,use;
+
+    /* Two connections can issue in one order and get here in the other, so the newer fence stays. A value further ahead than any
+     * such race is left from before the sequence wrapped. */
+    static constexpr uint32_t RaceWindow=1u<<24;
+    static void raise(uint32_t *slot,uint32_t fence)
+    {
+        uint32_t old=__atomic_load_n(slot,__ATOMIC_RELAXED);
+        while(!(old && old-fence<RaceWindow) &&
+              !__atomic_compare_exchange_n(slot,&old,fence,true,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {}
+    }
+    void submitted(uint32_t fence,bool writes)
+    {
+        raise(&use,fence);
+        if(writes)raise(&write,fence);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* before the caller looks at the surface's current cache */
+    }
+    /* The fence a locker waits for: a reader needs the writes, a writer everything. The locker cleared the current cache before. */
+    uint32_t pending(bool reader) const
+    {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        return __atomic_load_n(reader?&write:&use,__ATOMIC_ACQUIRE);
+    }
+};
+
+/* Where a job stands. Resetting: a recovery is in progress; it reseeds the completed fence before it replays jobs, so the number
+ * says nothing until the reset is over. */
+enum class NativeAdrenoSurfaceJob : uint8_t {done,running,resetting,lost};
+
+/* The state of `fence` from one coherent look at the ring. */
+constexpr NativeAdrenoSurfaceJob NativeAdrenoSurfaceJobState(uint32_t fence,uint32_t issued,uint32_t completed)
+{
+    /* newer than anything issued: left from before the sequence wrapped */
+    return int32_t(fence-completed)<=0 || int32_t(fence-issued)>0?NativeAdrenoSurfaceJob::done:NativeAdrenoSurfaceJob::running;
+}
+
+/* One look at the ring, valid across recoveries (epoch: pianodisplay::Epoch, odd during a reset). The epoch is read before and after:
+ * a reset stores the restart value of the completed fence long before it replays the jobs that must still pass it. After a loss
+ * that no recovery is working on, nothing will pass and nothing is written any more. fences(&issued,&completed): false when they
+ * cannot be read. */
+template<class Epoch,class Recovering,class Lost,class Fences>
+NativeAdrenoSurfaceJob NativeAdrenoSurfaceLook(uint32_t fence,const Epoch &epoch,Recovering recovering,Lost lost,Fences fences)
+{
+    using J=NativeAdrenoSurfaceJob;
+    const auto before=epoch.read();
+    if(recovering())return J::resetting;
+    if(lost())return J::lost;
+    uint32_t issued=0,completed=0;
+    if((before&1u) || !fences(&issued,&completed))return J::resetting;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if(before!=epoch.read() || recovering())return J::resetting;
+    return NativeAdrenoSurfaceJobState(fence,issued,completed);
+}
+
+struct NativeAdrenoSurfaceWaiter {
+    NativeAdrenoSurfaceJob (*look)(uint32_t fence);
+    /* Sleep until the job's state may have changed, at most some milliseconds. Never ended by a signal: the other lockers of the
+     * surface sleep in IOSurface until this wait is over and then trust it. */
+    void (*sleep)(uint32_t fence,NativeAdrenoSurfaceJob seen);
+    uint64_t (*now_us)(void);
+    void (*stalled)(uint32_t surface_id,uint32_t fence,uint64_t waited_us,bool released);
+};
+
+/* A hung job is found and recovered within a few seconds, and a third failure in a row loses the device, which ends the wait. These
+ * bounds are for a stuck driver: say so, and in the end give the lock to the caller rather than hang the process for good. */
+enum : uint64_t {NativeAdrenoSurfaceStallReportUs=10000000,NativeAdrenoSurfaceStallReleaseUs=30000000};
+
+/* Waits for `fence` alone: jobs submitted meanwhile do not extend it. Returns the microseconds waited. */
+inline uint64_t NativeAdrenoSurfaceWait(const NativeAdrenoSurfaceWaiter &waiter,uint32_t surface_id,uint32_t fence)
+{
+    if(!fence)return 0;
+    const uint64_t began=waiter.now_us();
+    uint64_t report=NativeAdrenoSurfaceStallReportUs;
+    for(;;) {
+        const auto seen=waiter.look(fence);
+        const uint64_t waited=waiter.now_us()-began;
+        if(seen==NativeAdrenoSurfaceJob::done || seen==NativeAdrenoSurfaceJob::lost)return waited;
+        if(waited>=report) {
+            const bool release=waited>=NativeAdrenoSurfaceStallReleaseUs;
+            waiter.stalled(surface_id,fence,waited,release);
+            if(release)return waited;
+            report+=NativeAdrenoSurfaceStallReportUs;
+        }
+        waiter.sleep(fence,seen);
+    }
+}
+
+/* Since boot (machdep.piano_surface_sync). waits: locks that found a job to wait for; the rest of the locks cost nothing. */
+struct NativeAdrenoSurfaceSyncStats {
+    uint64_t attached,refused,detached;   /* imports that named a surface, those refused, those freed */
+    uint64_t made_current;                /* Submits that made a cache current */
+    uint64_t locks,waits,waited_us,longest_us,stalls,released;
+};
+
+/* NativeAdrenoSurfaceSync.cpp. root: IOSurfaceRoot, looked up at the first import. accelerator: the IOService that names this GPU to
+ * IOSurface; it and the waiter live as long as the system. */
+class IOSurfaceRoot;
+IOReturn NativeAdrenoSurfaceSyncStart(void *accelerator,IOSurfaceRoot *(*root)(void),const NativeAdrenoSurfaceWaiter *waiter);
+extern const NativeAdrenoSurfaceOps native_adreno_surface_ops;
+extern "C" void native_adreno_surface_sync_stats(NativeAdrenoSurfaceSyncStats *out);
+#endif

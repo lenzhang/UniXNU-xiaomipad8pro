@@ -230,6 +230,12 @@ static inline void NativeAdrenoAllocRefusalLine(char *line,size_t size,const Nat
                  u64(r.b),code?" ":"",code?code:"",u64(r.c));
         break;
     }
+    case NativeAdrenoAllocWhySurface: {
+        const char *code=NativeAdrenoReturnName(IOReturn(r.b));
+        snprintf(line,size,"%s refused: %llu MiB: IOSurface %llu gave no device cache (%#llx%s%s)",what,mib(r.a),u64(r.c),u64(r.b),
+                 code?" ":"",code?code:"");
+        break;
+    }
     default: snprintf(line,size,"%s refused: no reason recorded",what);break;
     }
 }

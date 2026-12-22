@@ -162,6 +162,17 @@ IOReturn A830Fence::waitNs(uint32_t seq,uint64_t timeout_ns,A830WaitStats *stats
     return wait(seq,timeout_ns?a830DeadlineAfterNs(timeout_ns):0,stats,closing,recovering);
 }
 
+void A830Fence::pause(uint32_t seq)
+{
+    if(!started_) {a830SleepUs(1000);return;}
+    if(!passed(seq) && (!any() || static_cast<int32_t>(seq-lastSubmitted())>0))submitted(seq);   /* the watchdog, as in wait() */
+    const uint64_t slice=__atomic_load_n(&adreno830_fence_event,__ATOMIC_RELAXED)?
+        a830NsToAbs(uint64_t(A830_FENCE_POLL_SLICE_US)*1000):sliceAbs();
+    if(a830AssertWait(&event_,a830Now()+slice,false)!=A830WaitWaiting)return;
+    if(passed(seq) || lost())a830ClearWait();
+    else a830Block();
+}
+
 /* The display uses its captured sequence from this one in-order ring. The
  * event stays with the fence object, so an IRQ needs no display callback or
  * reference. A second worker uses its own ordinary polling path. */

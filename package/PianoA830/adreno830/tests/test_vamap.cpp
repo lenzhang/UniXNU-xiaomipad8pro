@@ -353,9 +353,11 @@ static void allocLines()
                "BoAlloc refused: 32 MiB: its pages' write-combined attribute was refused (0xe00002c7)"));
     CHECK(says({NativeAdrenoAllocWhyImport,NativeAdrenoMethodBoImport,26ull<<20,0xe00002c8ull,18,0x104000000ull,0},
                "BoImport refused: 26 MiB at 0x104000000: the task's pages were not pinned (0xe00002c8 VMError, stage 18)"));
+    CHECK(says({NativeAdrenoAllocWhySurface,NativeAdrenoMethodBoImport,26ull<<20,0xe00002f0ull,1234,0,0},
+               "BoImport refused: 26 MiB: IOSurface 1234 gave no device cache (0xe00002f0 NotFound)"));
     CHECK(says({NativeAdrenoAllocWhyNotOpen,NativeAdrenoMethodBoAlloc,0,0,0,0,0},"BoAlloc refused: the connection is not open"));
     CHECK(says({200,NativeAdrenoMethodBoImport,0,0,0,0,0},"BoImport refused: no reason recorded"));
-    for(uint8_t why=NativeAdrenoAllocWhyNone;why<=NativeAdrenoAllocWhyImport;++why)
+    for(uint8_t why=NativeAdrenoAllocWhyNone;why<=NativeAdrenoAllocWhySurface;++why)
         for(uint32_t method:{uint32_t(NativeAdrenoMethodBoAlloc),uint32_t(NativeAdrenoMethodBoImport)}) {
             const NativeAdrenoAllocRefusal r{why,method,UINT64_MAX,0xe00002c8ull,UINT64_MAX,UINT64_MAX,UINT64_MAX};
             NativeAdrenoAllocRefusalLine(line,sizeof line,r);

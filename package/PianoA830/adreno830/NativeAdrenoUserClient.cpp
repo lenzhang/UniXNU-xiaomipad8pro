@@ -83,7 +83,7 @@ extern "C" {volatile uint32_t native_adreno_wc_enabled=1;}
 /* ARCHITECTURE 6.5 step 3: the slot encoding of handles stays off until the Turnip order fix and the FIFO quarantine ran on the device. */
 extern "C" {volatile uint32_t native_adreno_slot_handles=0;}
 /* BoImport record: [0] calls, [1] refused, [2..5] last refusal (status, stage, bytes, address), [6..9] first refusal. Stages 1..3 are
- * this file's checks, 4 the memory object's own import (importTask / importDevice), 5 a scanout import. */
+ * this file's checks, 4 the memory object's own import (importTask / importDevice), 5 a scanout import, 6 the IOSurface it names. */
 extern "C" {volatile uint64_t native_adreno_import_diag[10];}
 /* Imports and their release (int-233/234: Core Animation's render thread waited in vm_deallocate for pages a kernel wiring held): [0] imports
  * alive, [1] frees of an import refused, [2] last refusal status; then the 8 newest imports as {address, pid<<40|bytes, handle, state}, state
@@ -311,6 +311,7 @@ void NativeAdrenoUserClient::usage(uint64_t *pool,uint64_t *other,uint64_t *impo
 /* Back to the free state, at the tail of the FIFO. */
 void NativeAdrenoUserClient::clear(Entry &entry)
 {
+    if(entry.surface) {surface_ops_->detach(entry.surface);entry.surface=nullptr;}
     if(entry.used && live_)--live_;
     index_.erase(entry.handle);
     entry.handle=0;entry.mapped=0;entry.iova=0;entry.used=false;
@@ -419,6 +420,7 @@ IOReturn NativeAdrenoUserClient::close()
     source_=NativeAdrenoRingSourceExternal;
     priority_={1,3};
     open_=false;for(auto &queue:queues_)queue=Queue{};vm_=nullptr;submit_=nullptr;ring_=nullptr;timer_=nullptr;status_=nullptr;info_=nullptr;
+    surface_ops_=nullptr;
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoUserClient::releaseAll(const NativeAdrenoRingClock *clock,uint32_t timeout_us)
@@ -608,6 +610,10 @@ IOReturn NativeAdrenoUserClient::importBo(const NativeAdrenoAbiBoImport *request
             return ALLOC_REFUSE(Limit,BoImport,kIOReturnBadArgument,request->bytes,limit,window_bytes_);
         return ALLOC_REFUSE(Request,BoImport,kIOReturnBadArgument,request->bytes,request->address,0);
     }
+    if(request->surface_id && (!surface_ops_ || request->surface_id>UINT32_MAX)) {
+        noteImport(kIOReturnUnsupported,6,request->bytes,request->address);
+        return ALLOC_REFUSE(Surface,BoImport,kIOReturnUnsupported,request->bytes,uint32_t(kIOReturnUnsupported),request->surface_id);
+    }
     /* M9: the hand-off scanout lies outside the XNU memory window and has no managed pages to wire: its BO is the presenter's own
      * physical range (ARCHITECTURE 5.3.2). */
     uint64_t offset=0;
@@ -640,8 +646,17 @@ IOReturn NativeAdrenoUserClient::importBo(const NativeAdrenoAbiBoImport *request
 #endif
         return status;
     }
+    void *surface=nullptr;
+    if(request->surface_id && (status=surface_ops_->attach(uint32_t(request->surface_id),task,&surface))) {
+        {
+            NativeAdrenoSubmitGuard memory(submit_,NativeAdrenoSubmitLockMemory);
+            releaseEntry(*entry);
+        }
+        noteImport(status,6,request->bytes,request->address);
+        return ALLOC_REFUSE(Surface,BoImport,status,request->bytes,uint32_t(status),request->surface_id);
+    }
     publish(*entry);
-    entry->mapped=0;entry->iova=0;entry->mapped_state=false;entry->imported=true;entry->scanout=scanout;
+    entry->mapped=0;entry->iova=0;entry->mapped_state=false;entry->imported=true;entry->scanout=scanout;entry->surface=surface;
     reply->handle=entry->handle;
     native_adreno_import_live[0]=native_adreno_import_live[0]+1;
     {
@@ -951,7 +966,7 @@ IOReturn NativeAdrenoUserClient::submitManifest(const void *input,NativeAdrenoAb
     /* The write set for the per-surface fence: the page of every Write access's BO base (the identity a display asks by) and of
      * its first page when that differs. A write that cannot be resolved, or does not fit, makes the manifest incomplete: that
      * submit is then recorded as unmanifested (any write anywhere). */
-    surface_count_=0;
+    surface_count_=0;surface_write_count_=0;
     bool resolved=true;
     for(uint32_t i=0;i<count;++i) {
         /* Both encodings have the same prefix. Keep the payload and IB array off the stack. */
@@ -964,6 +979,7 @@ IOReturn NativeAdrenoUserClient::submitManifest(const void *input,NativeAdrenoAb
            offset>entry->memory.bytes() || bytes>entry->memory.bytes()-offset)
             return kIOReturnBadArgument;
         if(access.pages_and_flags&NativeAdrenoAccessFlagWrite) {
+            if(entry->surface)surface_writes_[surface_write_count_++]=entry->surface;
             uint64_t base=0,first=0;
             if(!pageAddress(entry->memory,0,&base) || !pageAddress(entry->memory,offset,&first) ||
                surface_count_+2>NativeAdrenoSurfaceFenceMaxWrites)resolved=false;
@@ -1070,8 +1086,22 @@ IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
     }
 #endif
     if(status)return status;
+    noteSurfaces(pins,fence);
     reply->fence=fence;
     return kIOReturnSuccess;
+}
+/* The job is in the ring; its caller may tell another process so as soon as this Submit returned. The writes are the complete
+ * manifest's, else every surface the job may write. The connection's lock keeps the entries from the pin check until here. */
+void NativeAdrenoUserClient::noteSurfaces(const NativeAdrenoPinTable *pins,uint32_t fence)
+{
+    if(!surface_ops_)return;
+    const bool complete=surface_manifest_ && surface_complete_;
+    if(complete)for(uint32_t i=0;i<surface_write_count_;++i)surface_ops_->submitted(surface_writes_[i],fence,true);
+    if(!pins)return;
+    for(size_t i=0;i<pins->count_;++i) {
+        const Entry *entry=find(pins->handles_[i]);
+        if(entry->surface)surface_ops_->submitted(entry->surface,fence,!complete && (entry->permissions&2u));
+    }
 }
 IOReturn NativeAdrenoUserClient::attachTimer(const NativeAdrenoTimer *timer)
 {

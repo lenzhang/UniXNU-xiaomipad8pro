@@ -206,7 +206,7 @@ static int wireThrough()
     const uint64_t background = allocMapped(p.client, 4096, Base + 0x1000);
     /* The surface: an imported two-page BO (the fixture's pages are base+2*offset). */
     const uint64_t surfaceBase = fixture.next_physical;
-    const NativeAdrenoAbiBoImport import{0x10000000, 8192};
+    const NativeAdrenoAbiBoImport import{0x10000000, 8192,0};
     NativeAdrenoAbiBoAllocReply imported{};
     CHECK(!p.client.importBo(&import, reinterpret_cast<void *>(0x77), &imported));
     NativeAdrenoAbiBoMap map{imported.handle, Base + 0x4000, 3, 0, 2, 0};

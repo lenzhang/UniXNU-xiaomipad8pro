@@ -43,7 +43,7 @@ fi
 k27_graphics_headers
 # The kernel sources: Adreno830's archive lists (scripts/build-adreno830.py INHERITED, GEN8, PLATFORM and the two kits), without the
 # iPadOS staged accelerator (NativeAdrenoAccelerator.cpp), plus the board and the kext glue.
-INHERITED="NativeAdrenoPublish NativeAdrenoUserClient NativeAdrenoSubmit NativeAdrenoRing NativeAdrenoVm NativeAdrenoMemory NativeAdrenoCpu
+INHERITED="NativeAdrenoPublish NativeAdrenoUserClient NativeAdrenoSurfaceSync NativeAdrenoSubmit NativeAdrenoRing NativeAdrenoVm NativeAdrenoMemory NativeAdrenoCpu
   NativeAdrenoSmmuMemory NativeAdrenoSmmuContext NativeAdrenoGmuContext NativeAdrenoGpuContext NativeAdrenoGmuMemory NativeAdrenoTimer
   NativeAdrenoPwrup NativeAdrenoFirmware NativeAdrenoFirmwareDefaults NativeAdrenoSha256 NativeAdrenoKernelTime"
 GEN8="Adreno830Status Adreno830Start A830Smmu A830GmuFirmware A830Gmu A830Votes A830Hfi A830Cp A830Zap A830Irq A830Fence A830SelfTest
@@ -67,6 +67,11 @@ python3 "$D/tooling/k27/coalesce-weak.py" "$O/obj/objects.json" "$O" --externali
   --externalize native_gop_handoff_call --externalize native_gop_handoff_memory --externalize native_gop_handoff_closed
 python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" \
   --library-prefix _native_gop_handoff_call --library-prefix _native_gop_handoff_memory --library-prefix _native_gop_handoff_closed \
-  --library-prefix __ZNK9IOSurface13getUnlockSeedEv --library-prefix __ZNK9IOSurface19getMemoryDescriptorEv
+  --library-prefix __ZNK9IOSurface13getUnlockSeedEv --library-prefix __ZNK9IOSurface19getMemoryDescriptorEv \
+  --library-prefix __ZN13IOSurfaceRoot13lookupSurfaceEjP4task --library-prefix __ZN13IOSurfaceRoot27generateUniqueAcceleratorIDEPv \
+  --library-prefix __ZN9IOSurface25deviceCacheForAcceleratorEPvjj --library-prefix __ZNK9IOSurface21getCurrentDeviceCacheEv \
+  --library-prefix __ZNK9IOSurface7releaseEv --library-prefix __ZNK20IOSurfaceDeviceCache7releaseEv \
+  --library-prefix __ZN20IOSurfaceDeviceCache14setControlFuncEPvPFvS0_PS_jyyE \
+  --library-prefix __ZN20IOSurfaceDeviceCache10setCurrentEv --library-prefix __ZN20IOSurfaceDeviceCache20processorDataUpdatedEb
 sed "s#@OUT@#$D/out#" "$D/tooling/k27/kext/PianoA830.json" > "$D/out/k27/kext/PianoA830.json"
 echo "$D/out/k27/kext/PianoA830.json"

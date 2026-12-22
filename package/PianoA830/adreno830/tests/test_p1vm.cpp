@@ -855,7 +855,7 @@ static int pinTable()
         }};
     CHECK(!q.submit.attachLocks(&locks));
     NativeAdrenoAbiParams params{};
-    OK(!client.query(&params) && params.abi_version==4 &&
+    OK(!client.query(&params) && params.abi_version==NativeAdrenoAbiVersion &&
        ((params.flags&NativeAdrenoParamsPinLimitMask)>>NativeAdrenoParamsPinLimitShift)==NativeAdrenoAbiMaxPins);
     const uint64_t ib=q.make(client,base);
     std::vector<uint64_t> pins;
