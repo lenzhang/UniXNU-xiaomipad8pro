@@ -230,6 +230,12 @@ python3 tooling/k27/test-piano-timebase.py "$XNU"
 python3 tooling/k27/test-piano-cpu-mutations.py "$XNU"
 ```
 
+[0172](0172-k27-el0-timebase-fasttrap.patch) services the two Mach clock SVCs
+from BCM2837's EL0 synchronous entry while retaining the installed 24 MHz
+timebase. It uses the kernel's virtual counter and checks the sleep offsets
+around each sample. Pending ASTs, active exception tracing, timebase
+validation and other ratios run through the ordinary exception handler.
+
 ### PFZ and EL0 speculation restrictions
 
 [0163](0163-k27-piano-pfz-commpage-and-specres.patch) enables the ARM text
