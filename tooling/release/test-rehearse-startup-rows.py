@@ -113,6 +113,20 @@ printf '%s\\n' '--live done: ok' 'startup handoff complete' > "$LIVE_LOG"
             with self.assertRaisesRegex(ValueError, 'release input identity differs'):
                 read_completed(args)
 
+    def test_rollback_retries_the_verified_target_among_stale_work(self):
+        wanted = self.scratch / 'wanted'
+        wanted.mkdir()
+        (wanted / 'SHA256SUMS').write_text('predecessor pins')
+        stage = self.scratch / 'userland'
+        stage.mkdir()
+        for name, pins in (('stale', 'successor pins'), ('rollback', 'predecessor pins')):
+            update = self.scratch / f'.piano-update.{name}'
+            (update / 'new').mkdir(parents=True)
+            (update / 'new/SHA256SUMS').write_text(pins)
+            (update / 'publish.sh').touch()
+        (self.scratch / '.piano-update.empty').mkdir()
+        self.assertEqual(REHEARSAL['rollback_target'](stage, wanted), self.scratch / '.piano-update.rollback')
+
     @unittest.skipUnless(Path('/sbin/sha256sum').is_file(), 'native macOS checksum utility')
     def test_native_checksum_adapter_preserves_release_checks(self):
         adapter = self.scratch / 'shasum'

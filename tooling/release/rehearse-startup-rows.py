@@ -402,11 +402,20 @@ def replay_cut(work, snapshot, event, production, wanted, options, budget):
     if event in PUBLICATION_CUTS:
         invoke(work, env, production)
     else:
-        resume_installer(work, env, production, forward=options['forward'])
+        resume_installer(work, env, production, wanted, forward=options['forward'])
     verify(work, wanted, **options)
 
 
-def resume_installer(work, env, production, *, forward):
+def rollback_target(active, wanted):
+    sums = (wanted / 'SHA256SUMS').read_bytes()
+    matches = [pin.parent.parent for pin in active.parent.glob('.piano-update.*/new/SHA256SUMS')
+               if pin.read_bytes() == sums and (pin.parent.parent / 'publish.sh').is_file()]
+    if len(matches) != 1:
+        raise ValueError(f'expected one verified rollback target beside {active}, found {matches}')
+    return matches[0]
+
+
+def resume_installer(work, env, production, wanted, *, forward):
     root = work / 'root'
     active = root / STAGING
     # At installer cuts, the coordinator has already verified and unpacked
@@ -415,7 +424,7 @@ def resume_installer(work, env, production, *, forward):
     if forward:
         result = cmd(['/bin/sh', active / 'install.sh', '--live'], env=env, capture_output=True, text=True)
     else:
-        update, = active.parent.glob('.piano-update.*')
+        update = rollback_target(active, wanted)
         lock = root / STATE / 'install.lock'
         result = cmd(['/usr/bin/lockf', '-k', '-t', '0', lock, '/bin/sh', '-ec',
                       'export PIANO_USERLAND_LOCK_HELD="$1" PIANO_USERLAND_STAGE="$2/new"\n'
