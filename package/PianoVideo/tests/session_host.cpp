@@ -668,6 +668,62 @@ static void av1StartRefusalTests() {
     }
   }
 }
+// ANALYSIS-video-av1-start-quarantine-1222 (pad2 Step 88, 2026-12-22): after the refused AV1 START the fence close's STOP
+// port 1 is answered with 0x04000004 INVALID_STATE (flags 4, the STOP's packet id): the firmware never started that port.
+// Linux iris_session_streamoff kills the session on a STOP error (iris_kill_session: CLOSE), so the fence close goes on to
+// CLOSE and the CLOSE answer decides: answered, the session alone ends (no quarantine, the first-error record still names
+// the START refusal); unanswered STOP, unanswered CLOSE, a SYSTEM_ERROR answer or a watchdog with the answer still stop the
+// cleanup with an error (the caller quarantines), and no CLOSE is written after an unanswered STOP or a core sign.
+static void av1StartRefusalStopTests() {
+  struct Case { const char *name; uint32_t stopFlags; bool echo, dropStop, dropClose, watchdog; int want; unsigned closes; };
+  const Case cases[] = {
+    {"measured INVALID_STATE", kHfiFwSessionError, false, false, false, false, 0, 1},
+    {"INVALID_STATE + STOP echo", kHfiFwSessionError, true, false, false, false, 0, 1},
+    {"STOP unanswered", kHfiFwSessionError, false, true, false, false, kErrHfiTimeout, 0},
+    {"CLOSE unanswered", kHfiFwSessionError, false, false, true, false, kErrHfiTimeout, 1},
+    {"STOP SYSTEM_ERROR", kHfiFwSessionError | kHfiFwSystemError, false, false, false, false, -1, 0},
+    {"watchdog with the STOP answer", kHfiFwSessionError, false, false, false, true, -1, 0},
+  };
+  for (const Case &c : cases) {
+    Peer p;
+    p.av1 = true; p.depth = 8; p.firmwareMinimum = 11; p.av1Level = 8;
+    p.startRefusal = kHfiFwSessionError;
+    p.stopRefusal = c.stopFlags; p.stopRefusalEcho = c.echo; p.stopRefusalWatchdog = c.watchdog;
+    p.dropStop = c.dropStop; p.dropClose = c.dropClose;
+    CHECK(p.ag.configure(1920, 1088, 8));
+    Layout layout;
+    CHECK(layout.initAv1(1920, 1088, 8));
+    p.arena.resize(layout.arenaBytes()); p.dma.arena = p.arena.data();
+    SelfTest<Peer> tx(p, layout);
+    tx.streaming = true;
+    tx.activeWidth = 1920; tx.activeHeight = 1080;
+    tx.expectedProfile = 0; tx.expectedLevel = 8; tx.expectedDepth = 8; tx.expectedTier = 0;
+    tx.psc.resolution = (1920u << 16) | 1088; tx.psc.crop[0] = 0; tx.psc.crop[1] = 8; tx.psc.depth = 0x00080008;
+    tx.psc.profile = 0; tx.psc.level = 8; tx.psc.tier = 0; tx.psc.n = 11; tx.initialPsc = tx.psc;
+    tx.sessionId = 0x5636000b; tx.checkGolden = false; tx.accessUnit = nullptr; tx.accessUnitBytes = 0;
+    const int rc = tx.prepareInput();
+    // The refusal shape of the capture: START port 1 echoed with SESSION_ERROR, plus the 0x00001009 sub-packet.
+    CHECK(rc == kErrHfi && tx.r.errorType == 0x01000005u && tx.r.errorFlags == kHfiFwSessionError && tx.r.errorPort == 1);
+    CHECK(tx.sessionRefusal() && tx.inputStarted && !tx.rawStarted);
+    const int close = tx.closeRejectedStage();
+    const bool ok = c.want == 0 ? close == 0 : c.want < 0 ? close != 0 : close == c.want;
+    if (!ok || p.stops != 1 || p.closes != c.closes)
+      std::fprintf(stderr, "av1 START-refusal STOP case '%s': close %d stops %u closes %u refused %u\n", c.name, close, p.stops,
+                   p.closes, tx.stopsRefused);
+    CHECK(ok && p.stops == 1 && p.closes == c.closes);
+    if (c.want == 0) {
+      // CLOSE answered: the session alone ended; the report still names the START refusal, not the STOP answer.
+      CHECK(tx.r.closed && tx.stopsRefused == 1 && tx.r.close == 0);
+      CHECK(tx.r.error == kErrHfi && tx.r.errorType == 0x01000005u && tx.r.errorFlags == kHfiFwSessionError &&
+            tx.r.errorPort == 1 && tx.r.failedStage == 3);
+    } else {
+      CHECK(!tx.r.closed && tx.r.close == close);
+      if (c.watchdog) CHECK(p.watchdogSeen && tx.stopsRefused == 0);
+      if (c.dropStop || c.stopFlags & kHfiFwSystemError) CHECK(tx.stopsRefused == 0);
+      if (c.dropClose) CHECK(tx.stopsRefused == 1);
+    }
+  }
+}
 // The VP9 PSC gate: every mandatory field returned and agreeing with the vpcC-configured session; anything
 // missing or disagreeing refuses before adoption, and adoption may only shrink payloads inside the capacities.
 static void vp9GeometryTests() {
@@ -1038,6 +1094,7 @@ int main()
   vp9GeometryTests();
   vp9RefusalTests();
   av1StartRefusalTests();
+  av1StartRefusalStopTests();
   // Fixed Iris COMV-per-picture and IBC sizes at the two coded resolutions.
   av1ProtocolTests(1280, 720, 11, 337920, 1998848);
   av1ProtocolTests(1920, 1080, 11, 760320, 4628480);

@@ -106,6 +106,12 @@ struct Peer {
   // payload NONE, plus a second payload-less 32-byte sub-packet of type startRefusalExtra; both echo packet 4308 of the capture.
   uint32_t startRefusal = 0, startRefusalExtra = 0x00001009;
   bool watchdogWithStart = false, faultWithStart = false;   // the core's sign is raised as that answer is posted
+  // pad2 Step 88 (2026-12-22, ANALYSIS-video-av1-start-quarantine-1222): STOP on a port whose START the firmware refused is
+  // answered with this flag word on a 0x04000004 INVALID_STATE packet of that port (0: STOP answered with success, the old
+  // model); stopRefusalEcho adds the STOP echo with the same flags to that message; stopRefusalWatchdog raises the core's
+  // watchdog sign as that answer is posted.
+  uint32_t stopRefusal = 0;
+  bool stopRefusalEcho = false, stopRefusalWatchdog = false;
   uint32_t depth = 8, firmwareMinimum = 4, hevcPicture = 1;
   uint32_t vp9Level = 3, av1Level = 0, av1CropBottom = 16, filmGrain = 0, superBlock = 0, drcResumes = 0;
   HevcGeometry hg;
@@ -333,6 +339,14 @@ struct Peer {
     if (type == 0x01000006) {
       CHECK(flags == 7);
       ++stops;
+      if (stopRefusal && port == 1 && startRefusal && !input) {   // the firmware never started this port: INVALID_STATE
+        ops.watchdog = ops.watchdog || stopRefusalWatchdog;
+        std::vector<std::vector<uint32_t>> m = {packet(0x04000004, stopRefusal, 1, 0)};
+        if (stopRefusalEcho) m.push_back(packet(type, stopRefusal, 1, 0));
+        for (auto &q : m) q[5] = 5811;
+        if (!dropStop) reply(m);
+        return 0;
+      }
       if (!dropStop)
         reply({packet(type, 1, port, 0)});
       return 0;

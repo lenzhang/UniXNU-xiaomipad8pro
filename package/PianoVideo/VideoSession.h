@@ -249,6 +249,7 @@ public:
   bool stageLinuxFlags = false, stageFallback = false, stageRetryNeeded = false;
 
   uint32_t stopPending = 0, picture = 0, errorSerial = 0, payloadlessSkipped = 0;
+  unsigned stopsRefused = 0;   // fail-closed STOPs the firmware answered with a refusal; CLOSE followed (shutdown)
   bool frameError = false;
   uint64_t deadline = 0;
   uint32_t sessionId = kSessionId;
@@ -1523,10 +1524,19 @@ public:
   {
     if (r.error != kErrStageRejected && !sessionRefusal()) return kErrArgument;
     const int was = r.error;
+    // The whole first-error record, not only its code: a STOP refusal the fence close went past (shutdown) records its own
+    // type/flags/port while r.error is clear, and the report must still name the refusal that ended the session.
+    const unsigned wasStage = r.failedStage;
+    const uint32_t wasType = r.errorType, wasFlags = r.errorFlags, wasPort = r.errorPort, wasId = r.errorId,
+                   wasHeader = r.errorHeader;
     r.error = 0;
     ledger.cancel();
     const int rc = shutdown(true);
-    if (!r.error) r.error = was;
+    if (!r.error) {
+      r.error = was;
+      r.failedStage = wasStage;
+      r.errorType = wasType; r.errorFlags = wasFlags; r.errorPort = wasPort; r.errorId = wasId; r.errorHeader = wasHeader;
+    }
     return rc;
   }
   int shutdown(bool failClosed = false)
@@ -1541,6 +1551,31 @@ public:
       return error;
     };
     if (failClosed && r.error) return abortCleanup(r.error);
+    // Linux iris_session_streamoff (iris_common.c:201-230): a STOP the firmware answers with an error ends in
+    // iris_kill_session, which still sends CLOSE. Here, in the fail-closed form: a STOP the firmware ANSWERED with a refusal
+    // of that STOP (its echo flagged SESSION_ERROR without SYSTEM_ERROR, or a 0x0400000x session error such as INVALID_STATE
+    // for a port whose START it refused: pad2 Step 88 AV1, 2026-12-22) on a core with no fault, watchdog or system error is a
+    // firmware answer, not a hung firmware: it is noted and the close goes on to CLOSE, whose answer decides (an unanswered or
+    // refused CLOSE still stops the cleanup and the caller quarantines). A STOP left unanswered (timeout), any other error
+    // (a buffer or settings answer, a system error), a watchdog or a fault still stops the cleanup here, as before.
+    auto stopRefused = [this](unsigned port, int got) {
+      const int e = got ? got : r.error;
+      const bool refusal = !(r.errorFlags & kHfiFwSystemError) &&
+                           ((r.errorType == Stop && (r.errorFlags & kHfiFwSessionError)) ||
+                            (r.errorType > 0x04000000u && r.errorType <= 0x0400000fu));
+      if (e != kErrHfi || r.error != kErrHfi || !refusal || latchedCoreFault(o)) return false;
+      // The pump that read the refusal returned before its watchdog/fault sampling (failClosedCleanup): sample both here,
+      // the same reads as pump(), so no CLOSE goes to a core that raised a sign with that answer.
+      o.watchdogSeen |= o.ops.rd(kIris + kWrapperIntrStatus) & (1u << 3);
+      o.watchdogSeen |= vidirq::watchdog(o.hw);
+      if (o.watchdogSeen || o.rep.fsr || pollFault(o, sessionId)) return false;
+      ++stopsRefused;
+      o.hw.note("V9c session %08x STOP port %u refused type %08x flags %08x port %u on a healthy core: CLOSE follows", sessionId,
+                port, r.errorType, r.errorFlags, r.errorPort);
+      r.error = 0;
+      stopPending = 0;
+      return true;
+    };
     int rc = 0;
     if (rawStarted) {
       stage(StopRaw);
@@ -1548,9 +1583,12 @@ public:
       int got = tx(Stop, 7, 2, 0);
       if (!got)
         got = wait([this] { return r.stopRaw; });
+      if (failClosed && (got || r.error)) {
+        if (!stopRefused(2, got)) return abortCleanup(got ? got : r.error);
+        got = 0;
+      }
       if (got && !rc)
         rc = got;
-      if (failClosed && (got || r.error)) return abortCleanup(got ? got : r.error);
     }
     if (inputStarted) {
       stage(StopInput);
@@ -1558,9 +1596,12 @@ public:
       int got = tx(Stop, 7, 1, 0);
       if (!got)
         got = wait([this] { return r.stopInput; });
+      if (failClosed && (got || r.error)) {
+        if (!stopRefused(1, got)) return abortCleanup(got ? got : r.error);
+        got = 0;
+      }
       if (got && !rc)
         rc = got;
-      if (failClosed && (got || r.error)) return abortCleanup(got ? got : r.error);
     }
     if (openSent) {
       stage(Closing);
