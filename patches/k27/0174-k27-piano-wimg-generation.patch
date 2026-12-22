@@ -6,8 +6,12 @@ the surface (6832) at each flip, only to learn that they had not changed.
 struct vm_object gets wimg_generation: 0 while there is no answer, else a value from one counter that is never used
 twice. vm_object_iopl_request arms it. Every place where the VM changes the attribute of a page that is in an object
 stores 0 before and a new value after: vm_object_change_wimg_mode, vm_object_set_pmap_cache_attr (the UPL's batch, which
-does no cache maintenance), vm_page_insert_internal, vm_page_remove and vm_object_transpose. The reaper needs nothing:
-it leaves wired pages in the object, and an object with an I/O-wired UPL is not terminated.
+does no cache maintenance), vm_page_insert_internal and vm_page_remove. The reaper needs nothing: it leaves wired pages
+in the object, and an object with an I/O-wired UPL is not terminated.
+
+The value speaks for a UPL's pages only while they are in the UPL's object and in no other. vm_object_transpose moves
+the wired pages of two objects, and upl_transpose repoints only the two UPLs it is given, so an object that was
+transposed goes back to 0 and stays there. So does a device pager's object, whose pages are another object's.
 
 upl_get_wimg_generation and piano_memory_wimg_generation(IOMemoryDescriptor *) (piano_vm_kpi.h) read it for prepared
 memory without a lock. The descriptor's accessors are not virtual: no vtable changes. The header is exported to
@@ -191,7 +195,7 @@ diff --git a/osfmk/arm64/Makefile b/osfmk/arm64/Makefile
 diff --git a/osfmk/arm64/piano_vm_kpi.h b/osfmk/arm64/piano_vm_kpi.h
 --- a/osfmk/arm64/piano_vm_kpi.h
 +++ b/osfmk/arm64/piano_vm_kpi.h
-@@ -32,6 +32,22 @@ extern "C" {
+@@ -32,6 +32,24 @@ extern "C" {
   */
  extern bool piano_ram_page_managed(ppnum_t pn);
  
@@ -201,12 +205,14 @@ diff --git a/osfmk/arm64/piano_vm_kpi.h b/osfmk/arm64/piano_vm_kpi.h
 +/*
 + * k27 0174: the generation of the cache attributes of the memory a descriptor has prepared (vm_object_internal.h,
 + * vm_object_wimg_update_begin). Two equal values other than 0, read under the same prepare(), mean that the VM changed
-+ * the attribute of none of its pages in between. 0 is no answer: the memory is not prepared, is no VM object's (device
-+ * memory, the kernel object) or is being changed. A driver that keeps something it learnt about the attributes reads
-+ * the value first, looks at the pages, and keeps what it saw with the value it read before.
++ * the attribute of none of its pages in between. 0 is no answer: the memory is not prepared, is no VM object's own
++ * (device memory, a mapping of physical ranges, the kernel object), was exchanged with another object's
++ * (IOMemoryMap::redirect) or is being changed. A driver that keeps something it learnt about the attributes reads the
++ * value first, looks at the pages, and keeps what it saw with the value it read before.
 + *
-+ * The caller holds a prepare() of the descriptor across the call, as for getPhysicalSegment(). No lock is taken. The
-+ * attribute of a page a driver sets itself (pmap_set_cache_attributes) is not counted.
++ * The caller holds a prepare() of the descriptor across the call, as for getPhysicalSegment(). No lock is taken. Not
++ * counted: the attribute of a page a driver sets itself (pmap_set_cache_attributes), or changes by mapping the page's
++ * physical address through a descriptor of several physical ranges.
 + */
 +extern uint64_t piano_memory_wimg_generation(IOMemoryDescriptor *memory);
 +#endif
@@ -229,37 +235,31 @@ diff --git a/osfmk/vm/vm_object.c b/osfmk/vm/vm_object.c
  LCK_GRP_DECLARE(vm_object_lck_grp, "vm_object");
  LCK_GRP_DECLARE(vm_object_cache_lck_grp, "vm_object_cache");
  LCK_ATTR_DECLARE(vm_object_lck_attr, 0, 0);
-@@ -6584,6 +6587,7 @@ vm_object_transpose(
- 	boolean_t               object1_locked, object2_locked;
- 	vm_page_t               page;
- 	vm_object_offset_t      page_offset;
-+	bool                    wimg_armed1, wimg_armed2;
- 
- 	tmp_object = VM_OBJECT_NULL;
- 	object1_locked = FALSE; object2_locked = FALSE;
-@@ -6677,6 +6681,10 @@ vm_object_transpose(
+@@ -6677,6 +6680,14 @@ vm_object_transpose(
  	}
  
  
-+	/* piano (k27 0174): both objects get other pages, whatever attributes those have */
-+	wimg_armed1 = vm_object_wimg_update_begin(object1);
-+	wimg_armed2 = vm_object_wimg_update_begin(object2);
++	/*
++	 * piano (k27 0174): a begin without an end. upl_transpose() repoints the two UPLs it is given; any other UPL of
++	 * these objects keeps naming the one its pages leave here, where no later change of theirs would show. "transposed"
++	 * below keeps vm_object_wimg_generation_arm() from giving either object a value again.
++	 */
++	(void)vm_object_wimg_update_begin(object1);
++	(void)vm_object_wimg_update_begin(object2);
 +
  	/*
  	 * Transpose the lists of resident pages.
  	 * This also updates the resident_page_count and the memq_hint.
-@@ -6861,6 +6869,10 @@ MACRO_END
+@@ -6861,6 +6872,8 @@ MACRO_END
  
  #undef __TRANSPOSE_FIELD
  
-+	/* "wimg_generation" refers to the object not its contents */
-+	vm_object_wimg_update_end(object1, wimg_armed1);
-+	vm_object_wimg_update_end(object2, wimg_armed2);
++	/* "wimg_generation" stays 0 in both, see above */
 +
  	retval = KERN_SUCCESS;
  
  done:
-@@ -7718,10 +7730,12 @@ vm_object_change_wimg_mode(vm_object_t object, uint8_t wimg_mode)
+@@ -7718,10 +7731,12 @@ vm_object_change_wimg_mode(vm_object_t object, uint8_t wimg_mode)
  		.pageq = &object->memq,
  		.type = UNIFIED_PAGE_LIST_TYPE_VM_PAGE_OBJ_Q,
  	};
@@ -275,7 +275,7 @@ diff --git a/osfmk/vm/vm_object.c b/osfmk/vm/vm_object.c
 diff --git a/osfmk/vm/vm_object_internal.h b/osfmk/vm/vm_object_internal.h
 --- a/osfmk/vm/vm_object_internal.h
 +++ b/osfmk/vm/vm_object_internal.h
-@@ -537,6 +537,66 @@ __private_extern__ void vm_object_change_wimg_mode(
+@@ -537,6 +537,73 @@ __private_extern__ void vm_object_change_wimg_mode(
  	vm_object_t             object,
  	uint8_t                 wimg_mode);
  
@@ -286,7 +286,8 @@ diff --git a/osfmk/vm/vm_object_internal.h b/osfmk/vm/vm_object_internal.h
 + * write-combined and before every use if they are cacheable. The attributes are kept per physical page, so without
 + * this it can only learn that they changed by reading them all again.
 + *
-+ *   0       no answer: nobody wired the object for DMA yet, or a change is in progress;
++ *   0       no answer: nobody wired the object for DMA yet, a change is in progress, or the object can have none
++ *           (vm_object_wimg_generation_arm());
 + *   other   the attributes of the object's pages have not changed since the value was published. The values come from
 + *           one counter and are never used twice, so neither an object that was changed and changed back nor one
 + *           allocated at the address of a freed one can repeat an old value.
@@ -308,11 +309,17 @@ diff --git a/osfmk/vm/vm_object_internal.h b/osfmk/vm/vm_object_internal.h
 +	return os_atomic_inc(&vm_object_wimg_generation_last, relaxed);
 +}
 +
++/*
++ * The value speaks for the pages of a UPL only as long as they are in the UPL's object and in no other one. Wired pages
++ * never leave their object but for vm_object_transpose(), and a device pager's ("private") are the pages of another
++ * object under a second name. Neither kind of object gets a value.
++ */
 +static inline void
 +vm_object_wimg_generation_arm(vm_object_t object)
 +{
 +	vm_object_lock_assert_exclusive(object);
-+	if (os_atomic_load(&object->wimg_generation, relaxed) == 0) {
++	if (!object->transposed && !object->private &&
++	    os_atomic_load(&object->wimg_generation, relaxed) == 0) {
 +		os_atomic_store(&object->wimg_generation, vm_object_wimg_generation_next(), release);
 +	}
 +}
@@ -392,8 +399,8 @@ diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
 +/*
 + * piano (k27 0174): the generation of the cache attributes of the pages this UPL wires
 + * (vm_object_wimg_update_begin()), 0 when there is none. An I/O-wired UPL holds its object's activity_in_progress
-+ * until it is committed or aborted, so the object is neither collapsed nor freed while the caller has it. Takes no
-+ * lock; what the caller loads afterwards is not older than the value.
++ * until it is committed or aborted, so the object is neither collapsed nor freed while the caller has it; if it was
++ * transposed, its value is 0 from then on. Takes no lock; what the caller loads afterwards is not older than the value.
 + */
 +uint64_t
 +upl_get_wimg_generation(

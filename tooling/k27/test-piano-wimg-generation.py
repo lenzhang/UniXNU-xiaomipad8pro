@@ -7,13 +7,14 @@
 XNU is a source tree with the k27 series applied, 0174 included (tooling/kernel/daily-kernel.sh xnu); it is read only.
 
 The model: the patched functions themselves (the field's arm, begin and end, vm_object_change_wimg_mode, vm_object_set_pmap_cache_attr,
-the attribute steps of vm_page_insert_internal, vm_page_remove and vm_object_transpose, the arming at the end of vm_object_iopl_request,
-upl_get_wimg_generation, the descriptors' accessors and piano_memory_wimg_generation) are cut from the tree and compiled over a model of
+the attribute steps of vm_page_insert_internal, vm_page_remove and vm_object_transpose, what upl_transpose tells its two UPLs, the arming at
+the end of vm_object_iopl_request, upl_get_wimg_generation, the descriptors' accessors and piano_memory_wimg_generation) are cut from the tree and compiled over a model of
 the VM objects, the attribute table and the CPU caches, with package/PianoDpu/DpuClean.h's epoch on top
 (piano-wimg-generation-model.cpp). Then each step of the protocol is taken away in turn: the model must notice.
 
 The source: no other place of the kernel changes the attribute of a page or the mode of an object, and no driver of ours does except the
-GPU's own memory; a new one makes this test fail until it is looked at.
+GPU's own memory; and the pages a prepared UPL wires are in the object it names and stay there, but for vm_object_transpose. A new writer,
+mover or alias makes this test fail until it is looked at.
 """
 
 import argparse
@@ -78,8 +79,9 @@ def pieces():
         'insert.inc': re.sub(r'#if HAS_MTE.*?#endif[^\n]*\n', '', between(block(resident, 'vm_page_insert_internal(\n\tvm_page_t               mem,\n\tvm_object_t             object,\n\tvm_object_offset_t      offset,\n\tvm_tag_t                tag,\n\tvmpi_flags_t            flags,'),
                                                                           'cache_attr = object->wimg_bits & VM_WIMG_MASK;', '\t}\n\n\t/*\n\t *\tNow link into'), flags=re.S),
         'remove.inc': block(block(resident, 'vm_page_remove(vm_page_t mem)'), 'if (m_object->set_cache_attr == TRUE)'),
-        'transpose-begin.inc': '\n'.join(re.findall(r'^\twimg_armed\d = .*;$', transpose, re.M)) + '\n',
-        'transpose-end.inc': '\n'.join(re.findall(r'^\tvm_object_wimg_update_end\(.*;$', transpose, re.M)) + '\n',
+        'transpose-begin.inc': '\n'.join(re.findall(r'^\t\(void\)vm_object_wimg_update_begin\(.*;$', transpose, re.M)) + '\n',
+        'transpose-end.inc': '\n'.join(re.findall(r'^\tobject\d->transposed = .*;$', transpose, re.M)) + '\n',
+        'repoint.inc': '\n'.join(re.findall(r'^\t\tupl\d->map_object = .*;$', block(pageout, 'upl_transpose(\n'), re.M)) + '\n',
         'finish.inc': between(block(pageout, 'vm_object_iopl_request(\n'), '\tif (user_page_list && set_cache_attr_needed == TRUE)', '\n\tif (page_list_count != NULL)'),
         'descriptor.inc': '\n'.join(['#define IOTRACKING 0', block(md, 'struct ioPLBlock {') + ';', 'enum { kMaxWireTags = 6 };', block(md, 'struct ioGMDData {') + ';',
                                      between(md, '#define getDataP(osd)', '#define getPageList(d)'),
@@ -116,7 +118,12 @@ MUTANTS = [
     ('the UPL batch', 'pageout.inc', BEGIN, 'false'),
     ('the page insert', 'insert.inc', BEGIN, 'false'),
     ('the page remove', 'remove.inc', BEGIN, 'false'),
-    ('the transpose', 'transpose-end.inc', r'(?s).*', '(void)wimg_armed1; (void)wimg_armed2;\n'),
+    ('the transpose', 'transpose-begin.inc', r'(?s).*', ''),
+    ('a new value after the transpose', 'transpose-end.inc', r'\Z',
+     'vm_object_wimg_update_end(object1, true); vm_object_wimg_update_end(object2, true);\n'),
+    ('a transposed object is not armed again', 'generation.inc', r'!object->transposed && ', ''),
+    ('the mark of a transposed object', 'transpose-end.inc', r'(?s).*', ''),
+    ("a device pager's object is not armed", 'generation.inc', r'!object->private &&', ''),
     ('the arming', 'finish.inc', r'vm_object_wimg_generation_arm\(object\);', ''),
     ('an insert that changes nothing', 'insert.inc', r'!\(flags & VMPI_BATCH_PMAP_OP\) &&', ''),
     ('the kernel object is left alone', 'finish.inc', r'!is_kernel_object\(object\)', 'true'),
@@ -158,14 +165,79 @@ class WimgGenerationTests(unittest.TestCase):
                         self.assertIn('FAIL ', result.stdout)
 
     def test_transpose(self):
-        """Both objects, before the first page moves and after the last word is exchanged, with no way out in between."""
+        """Both objects lose their value before the first page moves and are marked before the locks are dropped, with no way out in between; no
+        other place changes the mark, or names another object for a UPL that is wired."""
         body = code(block(text('osfmk/vm/vm_object.c'), 'vm_object_transpose(\n'))
-        order = [body.index(s) for s in ('wimg_armed1 = vm_object_wimg_update_begin(object1);', 'wimg_armed2 = vm_object_wimg_update_begin(object2);',
+        order = [body.index(s) for s in ('(void)vm_object_wimg_update_begin(object1);', '(void)vm_object_wimg_update_begin(object2);',
                                          'if (object1->phys_contiguous ||', '__TRANSPOSE_FIELD(wimg_bits);',
-                                         'vm_object_wimg_update_end(object1, wimg_armed1);', 'vm_object_wimg_update_end(object2, wimg_armed2);', 'done:')]
+                                         'object1->transposed = TRUE;', 'object2->transposed = TRUE;', 'done:')]
         self.assertEqual(order, sorted(order))
-        self.assertNotIn('goto', body[order[0]:order[5]])
+        self.assertNotIn('goto', body[order[0]:order[-1]])
         self.assertNotIn('__TRANSPOSE_FIELD(wimg_generation)', body)
+        self.assertNotIn('vm_object_wimg_update_end', body)
+        self.assertEqual(self.lines(r'(?:->|\.)transposed\s*=(?!=)'), {'osfmk/vm/vm_object.c': 3})   # the template and these two
+        self.assertEqual(self.lines(r'\bvm_object_transpose\s*\('), {'osfmk/vm/vm_pageout.c': 1})
+        self.assertEqual(self.lines(r'\bupl_transpose\s*\(\w'), {'iokit/Kernel/IOMemoryDescriptor.cpp': 1})   # IOMemoryMap::redirect
+        # upl_transpose; the UPL's creation (2 + 1); the stand-in object of a UPL that is mapped, which starts without a value
+        self.assertEqual(self.lines(r'->map_object\s*=(?!=)'), {'osfmk/vm/vm_pageout.c': 6})
+        self.assertIn('upl->map_object = vm_object_allocate(', block(text('osfmk/vm/vm_pageout.c'), 'vm_map_enter_upl_range(\n'))
+
+    @staticmethod
+    def lines(pattern):
+        """Where the kernel has it, by file: calls and assignments, not definitions and declarations."""
+        found = {}
+        for path in sorted((XNU / 'osfmk').rglob('*.[ch]')) + sorted((XNU / 'iokit/Kernel').glob('*.cpp')) + sorted((XNU / 'bsd').rglob('*.[ch]')):
+            name = str(path.relative_to(XNU))
+            raw = path.read_text(errors='replace') if path.is_file() and not re.match(r'osfmk/(tests/|vm/vm_tests\.c)', name) else ''
+            if not re.search(pattern, raw):
+                continue
+            count = sum(1 for line in code(raw).splitlines() if line[:1].isspace() and re.search(pattern, line))
+            if count:
+                found[name] = count
+        return found
+
+    def test_pages_stay(self):
+        """The pages of a prepared UPL are in the object it names, when it is made and until it is given back."""
+        objects, pageout = code(text('osfmk/vm/vm_object.c')), code(text('osfmk/vm/vm_pageout.c'))
+        request = block(pageout, 'vm_object_iopl_request(\n')
+        # A page of a shadowed object is copied up: the fault is always one for writing.
+        self.assertRegex(request, r'vm_fault_page\(object, dst_offset,\s*prot \| VM_PROT_WRITE,')
+        # A page is exchanged for another (below 4 GiB) only while it is not wired.
+        replace = request[:request.index('VMPI_REPLACE')]
+        self.assertRegex(replace[replace.rindex('UPL_NEED_32BIT_ADDR'):], r'if \(VM_PAGE_WIRED\(dst_page\)\) \{\s*ret = KERN_PROTECTION_FAILURE;')
+        self.assertRegex(block(code(text('osfmk/vm/vm_resident.c')), 'vm_page_relocate(\n'), r'if \(VM_PAGE_WIRED\(m1\) \|\|')
+        # A page is renamed by the collapse, which leaves both objects alone while one has a UPL, and by the transpose.
+        self.assertEqual(self.lines(r'\bvm_page_rename\s*\('), {'osfmk/vm/vm_object.c': 4})
+        self.assertEqual(block(objects, 'vm_object_transpose(\n').count('vm_page_rename('), 3)
+        self.assertEqual(block(objects, 'vm_object_do_collapse(\n\tvm_object_t object,\n\tvm_object_t backing_object)\n{').count('vm_page_rename('), 1)
+        collapse = block(objects, '\nvm_object_collapse(\n')
+        for held in ('object->activity_in_progress != 0', 'backing_object->activity_in_progress != 0'):
+            self.assertLess(collapse.index(held), collapse.index('vm_object_do_collapse(object, backing_object);'))
+        # A memory entry over a submap or a copy has no UPL.
+        self.assertRegex(block(code(text('osfmk/vm/memory_object.c')), 'memory_object_iopl_request(\n'),
+                         r'if \(named_entry->is_sub_map \|\|\s*named_entry->is_copy\) \{\s*return KERN_INVALID_ARGUMENT;')
+
+    def test_second_names(self):
+        """A physical page in a second object: a private page. Its insert and its end change the attribute of the page the surface has, under the
+        other object. Who can make one of a wired surface: nobody."""
+        self.assertEqual(self.lines(r'\bvm_page_(?:create|make)_private\s*\('), {
+            'osfmk/vm/vm_object.c': 2,     # vm_object_populate_with_private: a device pager
+            'osfmk/vm/vm_pageout.c': 2,    # a UPL of the pageout, and one that is mapped (ubc_upl_map): buffers of a file system
+        })
+        self.assertEqual(self.lines(r'\bdevice_pager_(?:setup|populate_object)\s*\('), {
+            'iokit/Kernel/IOMemoryDescriptor.cpp': 2, 'osfmk/kern/exclaves_memory.c': 2})   # the exclaves' memory: not in this kernel
+        self.assertRegex(block(code(text('osfmk/vm/device_vm.c')), 'device_pager_init(\n'), r'VM_OBJECT_SET_PRIVATE\(vm_object, TRUE\);')
+        # A descriptor of physical addresses wires nothing, so it has no value of its own either.
+        self.assertRegex(block(code(text('iokit/Kernel/IOMemoryDescriptor.cpp')), 'IOGeneralMemoryDescriptor::prepare(IODirection forDirection)'),
+                         r'if \(\(kIOMemoryTypePhysical == type\) \|\| \(kIOMemoryTypePhysical64 == type\)\) \{[^}]*return kIOReturnSuccess;')
+        # Our kexts: one makes a descriptor of several physical ranges, for the CPU view of a buffer of the GPU, which it refuses for an
+        # imported surface; none redirects a mapping.
+        listed = subprocess.run(['git', 'grep', '-lF', '-e', 'withAddressRanges(', '-e', 'withPhysicalRanges(', '-e', '->redirect(', '--', 'package'],
+                                cwd=REPO, capture_output=True, text=True, check=True).stdout.split()
+        self.assertEqual([path for path in listed if '/tests/' not in path], ['package/PianoA830/adreno830/NativeAdrenoPublish.cpp'])
+        self.assertNotIn('->redirect(', (REPO / listed[0]).read_text())
+        view = code(block((REPO / 'package/PianoA830/adreno830/NativeAdrenoUserClient.cpp').read_text(), 'IOReturn NativeAdrenoUserClient::cpuMap('))
+        self.assertLess(view.index('if(entry->memory.imported() || entry->imported)return kIOReturnUnsupported;'), view.index('++entry->mapping_leases;'))
 
     def test_new_object(self):
         """An object starts from the template: without a value."""

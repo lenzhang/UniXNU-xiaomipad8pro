@@ -61,6 +61,8 @@ struct vm_object {
   uint32_t set_cache_attr = FALSE;
   uint32_t activity_in_progress = 0;
   bool kernel = false;
+  bool transposed = false;
+  bool private_ = false;   // a device pager's: its pages are private ones, a second name for physical pages
   uint64_t wimg_generation = 0;
 };
 typedef vm_object *vm_object_t;
@@ -114,7 +116,9 @@ static void pmap_batch_set_cache_attributes(const unified_page_list_t *list, uns
 }
 
 // ---------------------------------------------------------------------------------------------------- the kernel's code, as patched
+#define private private_   // the field's name in the kernel, which C++ keeps for itself
 #include "generation.inc"   // vm_object_internal.h: next, arm, update_begin, update_end; vm_object.c: the counter
+#undef private
 #include "pageout.inc"      // vm_pageout.c: vm_object_set_pmap_cache_attr, upl_get_wimg_generation
 #include "object.inc"       // vm_object.c: vm_object_change_wimg_mode
 
@@ -132,9 +136,8 @@ static void removePage(vm_page_t mem, vm_object_t m_object)   // vm_page_remove
   m_object->memq.erase(std::find(m_object->memq.begin(), m_object->memq.end(), mem));
 #include "remove.inc"
 }
-static void transpose(vm_object_t object1, vm_object_t object2)   // vm_object_transpose
+static void vm_object_transpose(vm_object_t object1, vm_object_t object2)
 {
-  bool wimg_armed1, wimg_armed2;
 #include "transpose-begin.inc"
   std::vector<vm_page_t> one = object1->memq, two = object2->memq;
   for (vm_page_t m : one) removePage(m, object1);
@@ -144,6 +147,17 @@ static void transpose(vm_object_t object1, vm_object_t object2)   // vm_object_t
   std::swap(object1->wimg_bits, object2->wimg_bits);
   std::swap(object1->set_cache_attr, object2->set_cache_attr);
 #include "transpose-end.inc"
+}
+// The pages change objects, and of all UPLs of the two objects only these two learn it.
+static void upl_transpose(upl_t upl1, upl_t upl2)
+{
+  vm_object_t object1 = upl1->map_object, object2 = upl2->map_object;
+  vm_object_lock(object1);
+  vm_object_lock(object2);
+  vm_object_transpose(object1, object2);
+  vm_object_unlock(object2);
+  vm_object_unlock(object1);
+#include "repoint.inc"
 }
 // vm_object_iopl_request over pages [first, first + count) of the object, `fresh` of them not resident yet (inserted with the batch
 // flag, their attribute set together at the end).
@@ -378,22 +392,102 @@ static void testWriters()
   unwire(upl);
   s.frames(3);
   CHECK(s.window.walks == expected);   // giving it back changes nothing
+}
 
-  // Two objects exchange their pages (upl_transpose): both have to be looked at again.
-  Surface t(200, VM_WIMG_DEFAULT);
+// IOMemoryMap::redirect to another memory: two UPLs over the whole of two objects, and the exchange of what the objects hold.
+static void redirect(vm_object_t a, vm_object_t b)
+{
+  upl_t one = wire(a, 0, a->memq.size()), two = wire(b, 0, b->memq.size());
+  upl_transpose(one, two);
+  CHECK(one->map_object == b && two->map_object == a);
+  unwire(one);
+  unwire(two);
+}
+
+// Three UPLs and two changes: the window's own UPL keeps naming the object its pages left. The exchange is the first change; the second
+// is made to the pages through the object they are in now, by each of the writers. Every frame a CPU drew has to reach memory.
+static void testTransposed()
+{
+  Surface s(0), t(200);
+  s.frames(3);
   t.frames(3);
-  CHECK(t.window.walks == 1 && t.window.ranges == 2);
-  const uint64_t other = t.object.wimg_generation;
-  vm_object_lock(&s.object);
-  vm_object_lock(&t.object);
-  transpose(&s.object, &t.object);
-  vm_object_unlock(&t.object);
-  vm_object_unlock(&s.object);
-  CHECK(t.object.wimg_generation > other && t.object.wimg_generation != s.object.wimg_generation);
-  s.window.pages.clear();
-  for (unsigned i = 0; i < 48; ++i) s.window.pages.push_back(s.object.memq[i]->pn);
-  s.frames(1);
-  CHECK(s.window.walks == expected + 1 && s.window.wholes == expected + 1);
+  CHECK(s.window.walks == 1 && s.window.barriers == 2 && t.window.walks == 1 && t.window.barriers == 2);
+  const std::vector<ppnum_t> pages = s.window.pages;
+
+  redirect(&s.object, &t.object);
+  CHECK(t.object.memq[0]->pn == pages[0] && s.object.memq[0]->pn == t.window.pages[0]);   // the wired pages are in the other object
+  for (unsigned round = 0; round < 3; ++round) {
+    s.frames(2);
+    t.frames(2);
+    t.rewrite(VM_WIMG_DEFAULT);   // the pages of s, through the object that holds them (its own again in the last round)
+    CHECK(cacheable(round < 2 ? pages[0] : t.window.pages[0]));
+    s.frames(3);
+    t.rewrite(VM_WIMG_WCOMB);
+    s.frames(3);
+    s.rewrite(VM_WIMG_DEFAULT);   // and those of t
+    t.frames(3);
+    s.rewrite(VM_WIMG_WCOMB);
+    t.frames(3);
+    // Another device that wires the objects now gets no value either: it would be one for the wrong pages of the older UPLs.
+    IOGeneralMemoryDescriptor import;
+    import.prepare({wire(&s.object, 0, 48), wire(&t.object, 0, 48)});
+    s.frames(3);
+    t.rewrite(VM_WIMG_DEFAULT);
+    s.frames(2);
+    t.frames(2);
+    s.rewrite(VM_WIMG_DEFAULT);
+    s.frames(2);
+    t.frames(2);
+    CHECK(!piano_memory_wimg_generation(&import) && !s.object.wimg_generation && !t.object.wimg_generation);
+    import.complete();
+    if (round == 1) redirect(&s.object, &t.object);   // and back again
+  }
+  CHECK(s.window.walks == 1 && s.window.wholes == 1 && s.window.barriers == 2 && s.window.ranges > 20);   // a flip cleans its rows
+
+  // A third object: the pages of the window's UPL are now two exchanges away from the object it names.
+  Surface u(400);
+  u.frames(2);
+  redirect(&t.object, &u.object);
+  for (Surface *owner : {&s, &t, &u}) {
+    owner->rewrite(VM_WIMG_DEFAULT);
+    for (Surface *shown : {&s, &t, &u}) shown->frames(2);
+    owner->rewrite(VM_WIMG_WCOMB);
+    for (Surface *shown : {&s, &t, &u}) shown->frames(2);
+  }
+
+  // A surface that was never exchanged keeps its epoch through all of it.
+  Surface v(600);
+  v.frames(100);
+  redirect(&s.object, &t.object);
+  v.frames(100);
+  CHECK(v.window.walks == 1 && v.window.wholes == 1 && v.window.barriers == 199 && !v.window.ranges);
+}
+
+// A mapping of physical ranges (a device pager): its object holds private pages, which name the pages of the surface a second time. A
+// memory made over that mapping gets no value, for the changes are made to the surface's object.
+static void testPrivatePages()
+{
+  Surface s(0);
+  Pages alias(0, 48);
+  vm_object pager;
+  pager.private_ = true;
+  pager.wimg_bits = VM_WIMG_WCOMB;
+  vm_object_lock(&pager);
+  for (auto *m : alias.all()) insertPage(m, &pager, VMPI_NONE);
+  vm_object_unlock(&pager);
+  IOGeneralMemoryDescriptor over;
+  over.prepare({wire(&pager, 0, 48)});
+  Window window{&over, s.window.pages};
+  for (auto mode : {VM_WIMG_WCOMB, VM_WIMG_DEFAULT, VM_WIMG_WCOMB, VM_WIMG_DEFAULT}) {
+    s.rewrite(uint8_t(mode));
+    for (int i = 0; i < 3; ++i) {
+      draw(window.pages);
+      window.flip();
+      CHECK(window.coherent());
+    }
+  }
+  CHECK(!pager.wimg_generation && !window.walks && window.ranges == 12);
+  over.complete();
 }
 
 // Objects no device uses are not armed: nothing is published for them and no value is spent.
@@ -594,6 +688,8 @@ int main()
 {
   testUnchanged();
   testWriters();
+  testTransposed();
+  testPrivatePages();
   testUnarmed();
   testImported();
   testReuse();
