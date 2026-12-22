@@ -83,7 +83,7 @@ apply_patch_file() {
 }
 
 FRONTEND_ID=$(python3 -B "$REPO/tooling/kernel/build-kernel.py" --hash-tree "$U")
-FRONTEND_PIN=0d8f1cb30417b44a502a19029c2e269a1562e92488c859e6ce0fd737194ae519
+FRONTEND_PIN=7e51255ef1da5c68cafc58ce2507131831368f97372ba30ae842d45dc299701e
 if [ "$INSTALLED" = 1 ]; then
   FRONTEND_PIN=829c1c85a2f80bc16c2e80dd6943d4384c40760fce90c082b008bb7d22f783c7
 fi
