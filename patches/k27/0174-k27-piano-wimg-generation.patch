@@ -1,0 +1,438 @@
+Subject: [PATCH] k27: a generation of the cache attributes of a VM object's pages, for DMA readers
+
+The display controller reads memory without snooping the CPU caches. PianoDpu read the attributes of all 6675 pages of
+the surface twice for each flip, only to learn that they had not changed.
+
+struct vm_object gets wimg_generation: 0 while there is no answer, else a value from one counter that is never used
+twice. vm_object_iopl_request arms it. Every place where the VM changes the attribute of a page that is in an object
+stores 0 before and a new value after: vm_object_change_wimg_mode, vm_object_set_pmap_cache_attr (the UPL's batch, which
+does no cache maintenance), vm_page_insert_internal, vm_page_remove and vm_object_transpose. The reaper needs nothing:
+it leaves wired pages in the object, and an object with an I/O-wired UPL is not terminated.
+
+upl_get_wimg_generation and piano_memory_wimg_generation(IOMemoryDescriptor *) (piano_vm_kpi.h) read it for prepared
+memory without a lock. The descriptor's accessors are not virtual: no vtable changes.
+
+Host test: UniXNU-piano tooling/k27/test-piano-wimg-generation.py, which compiles these functions from the patched tree.
+
+diff --git a/iokit/IOKit/IOMemoryDescriptor.h b/iokit/IOKit/IOMemoryDescriptor.h
+--- a/iokit/IOKit/IOMemoryDescriptor.h
++++ b/iokit/IOKit/IOMemoryDescriptor.h
+@@ -453,6 +453,7 @@ public:
+ #endif
+ 
+ #ifdef XNU_KERNEL_PRIVATE
++	uint64_t getWimgGeneration( void );     /* piano (k27 0174): piano_memory_wimg_generation() */
+ 	IOMemoryDescriptorReserved * getKernelReserved( void );
+ 	void                         cleanKernelReserved(IOMemoryDescriptorReserved * reserved);
+ 	IOReturn dmaMap(
+@@ -1144,6 +1145,7 @@ public:
+ 
+ #ifdef XNU_KERNEL_PRIVATE
+ // Internal APIs may be made virtual at some time in the future.
++	uint64_t getWimgGeneration( void );     /* piano (k27 0174) */
+ 	IOReturn wireVirtual(IODirection forDirection);
+ 	IOReturn dmaMap(
+ 		IOMapper                    * mapper,
+diff --git a/iokit/IOKit/IOMultiMemoryDescriptor.h b/iokit/IOKit/IOMultiMemoryDescriptor.h
+--- a/iokit/IOKit/IOMultiMemoryDescriptor.h
++++ b/iokit/IOKit/IOMultiMemoryDescriptor.h
+@@ -139,6 +139,10 @@ public:
+ 
+ 	virtual uint64_t getPreparationID( void ) APPLE_KEXT_OVERRIDE;
+ 
++#ifdef XNU_KERNEL_PRIVATE
++	uint64_t getWimgGeneration( void );     /* piano (k27 0174) */
++#endif
++
+ #define IOMULTIMEMORYDESCRIPTOR_SUPPORTS_GETPAGECOUNTS  1
+ 
+ private:
+diff --git a/iokit/IOKit/IOSubMemoryDescriptor.h b/iokit/IOKit/IOSubMemoryDescriptor.h
+--- a/iokit/IOKit/IOSubMemoryDescriptor.h
++++ b/iokit/IOKit/IOSubMemoryDescriptor.h
+@@ -110,6 +110,10 @@ public:
+ 
+ 	virtual uint64_t getPreparationID( void ) APPLE_KEXT_OVERRIDE;
+ 
++#ifdef XNU_KERNEL_PRIVATE
++	uint64_t getWimgGeneration( void );     /* piano (k27 0174) */
++#endif
++
+ /*! @function getPageCounts
+  *   @abstract Retrieve the number of resident and/or dirty pages encompassed by an IOMemoryDescriptor.
+  *   @discussion This method returns the number of resident and/or dirty pages encompassed by an IOMemoryDescriptor.
+diff --git a/iokit/Kernel/IOMemoryDescriptor.cpp b/iokit/Kernel/IOMemoryDescriptor.cpp
+--- a/iokit/Kernel/IOMemoryDescriptor.cpp
++++ b/iokit/Kernel/IOMemoryDescriptor.cpp
+@@ -83,6 +83,7 @@ __BEGIN_DECLS
+ #include <kern/thread.h>
+ #if HAS_MTE
+ #include <vm/vm_memtag.h>
++#include <arm64/piano_vm_kpi.h>
+ #endif /* HAS_MTE */
+ #include <sys/vnode.h>
+ 
+@@ -5188,6 +5189,58 @@ IOGeneralMemoryDescriptor::complete(IODirection forDirection)
+ 	return kIOReturnSuccess;
+ }
+ 
++/*
++ * piano (k27 0174): the generation of the cache attributes of the prepared memory. A change gives an object a value
++ * above every earlier one, so the largest of the objects' values changes with each of them; one object without a value
++ * leaves the descriptor without one.
++ */
++uint64_t
++IOGeneralMemoryDescriptor::getWimgGeneration( void )
++{
++	uint64_t    generation = 0;
++	ioGMDData * dataP;
++
++	if (!_wireCount || !_memoryEntries || !(dataP = getDataP(_memoryEntries))) {
++		return 0;
++	}
++
++	const ioPLBlock * ioplList = getIOPLList(dataP);
++	const UInt        count = getNumIOPL(_memoryEntries, dataP);
++
++	for (UInt ind = 0; ind < count; ind++) {
++		const uint64_t one = upl_get_wimg_generation(ioplList[ind].fIOPL);
++
++		if (!one) {
++			return 0;
++		}
++		if (one > generation) {
++			generation = one;
++		}
++	}
++	return generation;
++}
++
++uint64_t
++IOMemoryDescriptor::getWimgGeneration( void )
++{
++	if (IOGeneralMemoryDescriptor * general = OSDynamicCast(IOGeneralMemoryDescriptor, this)) {
++		return general->getWimgGeneration();
++	}
++	if (IOSubMemoryDescriptor * sub = OSDynamicCast(IOSubMemoryDescriptor, this)) {
++		return sub->getWimgGeneration();
++	}
++	if (IOMultiMemoryDescriptor * multi = OSDynamicCast(IOMultiMemoryDescriptor, this)) {
++		return multi->getWimgGeneration();
++	}
++	return 0;
++}
++
++extern "C" uint64_t
++piano_memory_wimg_generation(IOMemoryDescriptor * memory)
++{
++	return memory ? memory->getWimgGeneration() : 0;
++}
++
+ IOOptionBits
+ IOGeneralMemoryDescriptor::memoryReferenceCreateOptions(IOOptionBits options, IOMemoryMap * mapping)
+ {
+diff --git a/iokit/Kernel/IOMultiMemoryDescriptor.cpp b/iokit/Kernel/IOMultiMemoryDescriptor.cpp
+--- a/iokit/Kernel/IOMultiMemoryDescriptor.cpp
++++ b/iokit/Kernel/IOMultiMemoryDescriptor.cpp
+@@ -445,6 +445,25 @@ IOMultiMemoryDescriptor::getPageCounts(IOByteCount * pResidentPageCount,
+ 	return err;
+ }
+ 
++uint64_t
++IOMultiMemoryDescriptor::getWimgGeneration( void )
++{
++	uint64_t generation = 0;
++
++	/* the largest, none if a part has none: IOGeneralMemoryDescriptor::getWimgGeneration() */
++	for (unsigned index = 0; index < _descriptorsCount; index++) {
++		const uint64_t one = _descriptors[index]->getWimgGeneration();
++
++		if (!one) {
++			return 0;
++		}
++		if (one > generation) {
++			generation = one;
++		}
++	}
++	return generation;
++}
++
+ IOReturn
+ IOMultiMemoryDescriptor::getPageCounts(IOByteCount * pResidentPageCount,
+     IOByteCount * pDirtyPageCount)
+diff --git a/iokit/Kernel/IOSubMemoryDescriptor.cpp b/iokit/Kernel/IOSubMemoryDescriptor.cpp
+--- a/iokit/Kernel/IOSubMemoryDescriptor.cpp
++++ b/iokit/Kernel/IOSubMemoryDescriptor.cpp
+@@ -235,6 +235,12 @@ IOSubMemoryDescriptor::getPreparationID( void )
+ 	return super::getPreparationID();
+ }
+ 
++uint64_t
++IOSubMemoryDescriptor::getWimgGeneration( void )
++{
++	return _parent->getWimgGeneration();
++}
++
+ IOReturn
+ IOSubMemoryDescriptor::getPageCounts(IOByteCount * residentPageCount,
+     IOByteCount * dirtyPageCount)
+diff --git a/osfmk/arm64/piano_vm_kpi.h b/osfmk/arm64/piano_vm_kpi.h
+--- a/osfmk/arm64/piano_vm_kpi.h
++++ b/osfmk/arm64/piano_vm_kpi.h
+@@ -32,6 +32,22 @@ extern "C" {
+  */
+ extern bool piano_ram_page_managed(ppnum_t pn);
+ 
++#ifdef __cplusplus
++class IOMemoryDescriptor;
++
++/*
++ * k27 0174: the generation of the cache attributes of the memory a descriptor has prepared (vm_object_internal.h,
++ * vm_object_wimg_update_begin). Two equal values other than 0, read under the same prepare(), mean that the VM changed
++ * the attribute of none of its pages in between. 0 is no answer: the memory is not prepared, is no VM object's (device
++ * memory, the kernel object) or is being changed. A driver that keeps something it learnt about the attributes reads
++ * the value first, looks at the pages, and keeps what it saw with the value it read before.
++ *
++ * The caller holds a prepare() of the descriptor across the call, as for getPhysicalSegment(). No lock is taken. The
++ * attribute of a page a driver sets itself (pmap_set_cache_attributes) is not counted.
++ */
++extern uint64_t piano_memory_wimg_generation(IOMemoryDescriptor *memory);
++#endif
++
+ /* The VM pressure levels, with the values of XNU's vm_pressure_level_t. */
+ #define PIANO_VM_PRESSURE_NORMAL    0u
+ #define PIANO_VM_PRESSURE_WARNING   1u
+diff --git a/osfmk/vm/vm_object.c b/osfmk/vm/vm_object.c
+--- a/osfmk/vm/vm_object.c
++++ b/osfmk/vm/vm_object.c
+@@ -413,8 +413,11 @@ static const struct vm_object vm_object_template = {
+ #endif /* DEBUG */
+ 	.vmo_provenance = VM_MAP_SERIAL_NONE,
+ 	.vmo_pl_req_in_progress = 0,
++	.wimg_generation = 0,
+ };
+ 
++uint64_t vm_object_wimg_generation_last = 0;    /* piano (k27 0174): the last value given out */
++
+ LCK_GRP_DECLARE(vm_object_lck_grp, "vm_object");
+ LCK_GRP_DECLARE(vm_object_cache_lck_grp, "vm_object_cache");
+ LCK_ATTR_DECLARE(vm_object_lck_attr, 0, 0);
+@@ -6584,6 +6587,7 @@ vm_object_transpose(
+ 	boolean_t               object1_locked, object2_locked;
+ 	vm_page_t               page;
+ 	vm_object_offset_t      page_offset;
++	bool                    wimg_armed1, wimg_armed2;
+ 
+ 	tmp_object = VM_OBJECT_NULL;
+ 	object1_locked = FALSE; object2_locked = FALSE;
+@@ -6677,6 +6681,10 @@ vm_object_transpose(
+ 	}
+ 
+ 
++	/* piano (k27 0174): both objects get other pages, whatever attributes those have */
++	wimg_armed1 = vm_object_wimg_update_begin(object1);
++	wimg_armed2 = vm_object_wimg_update_begin(object2);
++
+ 	/*
+ 	 * Transpose the lists of resident pages.
+ 	 * This also updates the resident_page_count and the memq_hint.
+@@ -6861,6 +6869,10 @@ MACRO_END
+ 
+ #undef __TRANSPOSE_FIELD
+ 
++	/* "wimg_generation" refers to the object not its contents */
++	vm_object_wimg_update_end(object1, wimg_armed1);
++	vm_object_wimg_update_end(object2, wimg_armed2);
++
+ 	retval = KERN_SUCCESS;
+ 
+ done:
+@@ -7718,10 +7730,12 @@ vm_object_change_wimg_mode(vm_object_t object, uint8_t wimg_mode)
+ 		.pageq = &object->memq,
+ 		.type = UNIFIED_PAGE_LIST_TYPE_VM_PAGE_OBJ_Q,
+ 	};
++	const bool wimg_armed = vm_object_wimg_update_begin(object);    /* piano (k27 0174) */
+ 	pmap_batch_set_cache_attributes(&pmap_batch_list, wimg_mode);
+ 	object->set_cache_attr = !HAS_DEFAULT_CACHEABILITY(wimg_mode);
+ 
+ 	object->wimg_bits = wimg_mode;
++	vm_object_wimg_update_end(object, wimg_armed);
+ 
+ 	vm_object_change_wimg_mode_count++;
+ }
+diff --git a/osfmk/vm/vm_object_internal.h b/osfmk/vm/vm_object_internal.h
+--- a/osfmk/vm/vm_object_internal.h
++++ b/osfmk/vm/vm_object_internal.h
+@@ -537,6 +537,66 @@ __private_extern__ void vm_object_change_wimg_mode(
+ 	vm_object_t             object,
+ 	uint8_t                 wimg_mode);
+ 
++/*
++ * piano (k27 0174): the generation of an object's cache attributes.
++ *
++ * A driver whose device reads memory without snooping the CPU caches has to clean the memory once if its pages are
++ * write-combined and before every use if they are cacheable. The attributes are kept per physical page, so without
++ * this it can only learn that they changed by reading them all again.
++ *
++ *   0       no answer: nobody wired the object for DMA yet, or a change is in progress;
++ *   other   the attributes of the object's pages have not changed since the value was published. The values come from
++ *           one counter and are never used twice, so neither an object that was changed and changed back nor one
++ *           allocated at the address of a freed one can repeat an old value.
++ *
++ * vm_object_iopl_request() arms it, so an object no device uses pays one load for each change. Everything in the VM
++ * that changes the attribute of a page that is in an object does so between begin and end:
++ *   begin   stores 0 before the first page changes. Whoever sees a new attribute, or data written through a mapping
++ *           that has one, sees the 0 or a later value too.
++ *   end     publishes a new value after the last page and its cache maintenance. Whoever reads it sees them all.
++ * The reader loads the value first (upl_get_wimg_generation()) and the attributes after it.
++ *
++ * A driver that calls pmap_set_cache_attributes() on its own pages is not seen here.
++ */
++extern uint64_t vm_object_wimg_generation_last;
++
++static inline uint64_t
++vm_object_wimg_generation_next(void)
++{
++	return os_atomic_inc(&vm_object_wimg_generation_last, relaxed);
++}
++
++static inline void
++vm_object_wimg_generation_arm(vm_object_t object)
++{
++	vm_object_lock_assert_exclusive(object);
++	if (os_atomic_load(&object->wimg_generation, relaxed) == 0) {
++		os_atomic_store(&object->wimg_generation, vm_object_wimg_generation_next(), release);
++	}
++}
++
++/* Whether the object was armed: what end needs to know. */
++static inline bool
++vm_object_wimg_update_begin(vm_object_t object)
++{
++	vm_object_lock_assert_exclusive(object);
++	if (os_atomic_load(&object->wimg_generation, relaxed) == 0) {
++		return false;
++	}
++	os_atomic_store(&object->wimg_generation, 0, relaxed);
++	os_atomic_thread_fence(release);
++	return true;
++}
++
++static inline void
++vm_object_wimg_update_end(vm_object_t object, bool armed)
++{
++	vm_object_lock_assert_exclusive(object);
++	if (armed) {
++		os_atomic_store(&object->wimg_generation, vm_object_wimg_generation_next(), release);
++	}
++}
++
+ extern kern_return_t vm_object_page_op(
+ 	vm_object_t             object,
+ 	vm_object_offset_t      offset,
+diff --git a/osfmk/vm/vm_object_xnu.h b/osfmk/vm/vm_object_xnu.h
+--- a/osfmk/vm/vm_object_xnu.h
++++ b/osfmk/vm/vm_object_xnu.h
+@@ -428,6 +428,14 @@ struct vm_object {
+ 	uint32_t vmo_pl_req_in_progress; /* page list request in progress */
+ 	uint32_t                vo_inherit_copy_none:1,
+ 	    __vo_unused_padding:31;
++
++	/*
++	 * piano (k27 0174): the generation of the cache attributes of this
++	 * object's pages, for a DMA reader that keeps what it learnt about them
++	 * (vm_object_wimg_update_begin()). It refers to the object, not its
++	 * contents. Written with the object lock held exclusive, read without it.
++	 */
++	uint64_t                wimg_generation;
+ };
+ 
+ #define VM_OBJECT_PURGEABLE_FAULT_ERROR(object)                         \
+diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -8573,7 +8573,10 @@ vm_object_set_pmap_cache_attr(
+ 	cache_attr = object->wimg_bits & VM_WIMG_MASK;
+ 	assert(user_page_list);
+ 	if (!HAS_DEFAULT_CACHEABILITY(cache_attr)) {
++		const bool wimg_armed = vm_object_wimg_update_begin(object);    /* piano (k27 0174) */
++
+ 		PMAP_BATCH_SET_CACHE_ATTR(object, user_page_list, cache_attr, num_pages, batch_pmap_op);
++		vm_object_wimg_update_end(object, wimg_armed);
+ 	}
+ }
+ 
+@@ -9542,6 +9545,10 @@ finish:
+ 	if (user_page_list && set_cache_attr_needed == TRUE) {
+ 		vm_object_set_pmap_cache_attr(object, user_page_list, size_in_pages, TRUE);
+ 	}
++	if (!is_kernel_object(object)) {
++		/* piano (k27 0174): a device uses its pages now (the kernel object may only be locked shared here) */
++		vm_object_wimg_generation_arm(object);
++	}
+ 
+ 	if (page_list_count != NULL) {
+ 		if (upl->flags & UPL_INTERNAL) {
+@@ -10796,6 +10803,22 @@ upl_get_highest_page(
+ 	return upl->highest_page;
+ }
+ 
++/*
++ * piano (k27 0174): the generation of the cache attributes of the pages this UPL wires
++ * (vm_object_wimg_update_begin()), 0 when there is none. An I/O-wired UPL holds its object's activity_in_progress
++ * until it is committed or aborted, so the object is neither collapsed nor freed while the caller has it. Takes no
++ * lock; what the caller loads afterwards is not older than the value.
++ */
++uint64_t
++upl_get_wimg_generation(
++	upl_t                      upl)
++{
++	if (upl == NULL || (upl->flags & (UPL_IO_WIRE | UPL_VECTOR)) != UPL_IO_WIRE) {
++		return 0;
++	}
++	return os_atomic_load(&upl->map_object->wimg_generation, acquire);
++}
++
+ upl_size_t
+ upl_get_size(
+ 	upl_t                      upl)
+diff --git a/osfmk/vm/vm_pageout_xnu.h b/osfmk/vm/vm_pageout_xnu.h
+--- a/osfmk/vm/vm_pageout_xnu.h
++++ b/osfmk/vm/vm_pageout_xnu.h
+@@ -54,6 +54,9 @@ extern void upl_callout_iodone(upl_t);
+ extern ppnum_t upl_get_highest_page(
+ 	upl_t                   upl);
+ 
++extern uint64_t upl_get_wimg_generation(        /* piano (k27 0174) */
++	upl_t                   upl);
++
+ extern upl_t upl_associated_upl(upl_t upl);
+ extern void upl_set_associated_upl(upl_t upl, upl_t associated_upl);
+ extern void upl_set_map_exclusive(upl_t upl);
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -3737,8 +3737,12 @@ vm_page_insert_internal(
+ 		} else
+ #endif /* HAS_MTE */
+ 		if (cache_attr != VM_WIMG_USE_DEFAULT) {
++			/* piano (k27 0174): a batched insert changes nothing here, vm_object_set_pmap_cache_attr() does */
++			const bool wimg_armed = !(flags & VMPI_BATCH_PMAP_OP) && vm_object_wimg_update_begin(object);
++
+ 			PMAP_SET_CACHE_ATTR(mem, object, cache_attr,
+ 			    (flags & VMPI_BATCH_PMAP_OP));
++			vm_object_wimg_update_end(object, wimg_armed);
+ 		}
+ 	}
+ 
+@@ -4117,7 +4121,10 @@ vm_page_remove(vm_page_t mem)
+ 	if (!vm_object_is_mte_mappable(m_object)) {
+ #endif /* HAS_MTE */
+ 	if (m_object->set_cache_attr == TRUE) {
++		const bool wimg_armed = vm_object_wimg_update_begin(m_object);  /* piano (k27 0174) */
++
+ 		pmap_set_cache_attributes(VM_PAGE_GET_PHYS_PAGE(mem), 0);
++		vm_object_wimg_update_end(m_object, wimg_armed);
+ 	}
+ #if HAS_MTE
+ }
