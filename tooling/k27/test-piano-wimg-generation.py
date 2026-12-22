@@ -249,7 +249,9 @@ class WimgGenerationTests(unittest.TestCase):
             self.assertFalse([line for line in lines if 'virtual' in line])
 
     def test_kpi_copy(self):
-        """The drivers' declaration is the kernel's."""
+        """The drivers' declaration is the kernel's, and the compiler of IOMemoryDescriptor.cpp sees it, whatever HAS_MTE is."""
+        self.assertIn('\tpiano_vm_kpi.h \\\n', text('osfmk/arm64/Makefile'))
+        self.assertIn('#endif /* HAS_MTE */\n#include <arm64/piano_vm_kpi.h>\n', text('iokit/Kernel/IOMemoryDescriptor.cpp'))
         declaration = 'uint64_t piano_memory_wimg_generation(IOMemoryDescriptor *memory);'
         self.assertIn('extern ' + declaration, text('osfmk/arm64/piano_vm_kpi.h'))
         self.assertIn(declaration, (REPO / 'package/include/PianoRam.h').read_text())
