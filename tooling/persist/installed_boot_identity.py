@@ -39,7 +39,7 @@ DRIVER_ARGS = {
     "piano-video-vt": r"^PianoVideo: vt attach: piano-video-vt=(\d+) ",
 }
 # Retired tokens a needed-arguments line may still name: nothing proves them and nothing is held against them.
-RETIRED_ARGS = ("piano-gpu-mem-cap-mib", "piano-gpu-user-vm", "piano-gpu-tier", "piano-video-4k", "vm_compression_limit")
+RETIRED_ARGS = ("piano-gpu-mem-cap-mib", "piano-gpu-user-vm", "piano-gpu-tier", "vm_compression_limit")
 MIB = 1 << 20
 # Installed Step 3.6.12 floors: measured pre-carve-out memory less DarwinBoot 0009's low DMA arena.
 FASTRPC_DMA_BYTES = 25 * MIB
