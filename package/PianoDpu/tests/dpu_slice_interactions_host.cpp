@@ -55,11 +55,6 @@ struct BootArgs {
           return true;
         });
   }
-
-  bool cleanSkip(uint32_t flipLevel) const
-  {
-    return flip::readCleanSkip(flipLevel, [&](const char *name, uint32_t fallback) { return number(name, fallback); });
-  }
 };
 
 void testStartup()
@@ -94,7 +89,6 @@ void testStartup()
         CHECK(args.wanted() == (row.panel || row.pcc || row.modes));
         const unsigned expectedVote = explicitVote >= 0 ? unsigned(explicitVote) : level >= 2 ? row.ahbVote : 0;
         CHECK(args.ahbVote == expectedVote);
-        CHECK(!boot.cleanSkip(1) && boot.cleanSkip(4));   // piano-dpu-clean-skip absent now defaults to 1 (strict at level 4)
       }
     }
   }
@@ -125,7 +119,7 @@ void testStartup()
     CHECK(args.modesEnabled() == qualified && args.ahbVote == unsigned(qualified));
   }
 
-  boot = BootArgs{{{"piano-dpu", 2}, {"piano-dpu-clean-skip", 1}, {"piano-dp-stream", 0}}};
+  boot = BootArgs{{{"piano-dpu", 2}, {"piano-dp-stream", 0}}};
   CHECK(boot.slices().directScanout);
   for (unsigned option : {0u, 1u, 2u, UINT32_MAX}) {
     boot.numbers["piano-dpu-direct-scanout"] = option;
@@ -142,11 +136,6 @@ void testStartup()
   boot.numbers.erase("piano-dpu-dyn-refresh");
   boot.numbers["piano-dp-stream"] = 2;
   CHECK(boot.slices().directScanout);
-  for (unsigned level : {1u, 2u, 3u, 4u}) CHECK(boot.cleanSkip(level) == (level == 4));
-  for (unsigned invalid : {0u, 2u, UINT32_MAX}) {
-    boot.numbers["piano-dpu-clean-skip"] = invalid;
-    CHECK(!boot.cleanSkip(4));
-  }
 }
 
 void testFixedPanel()
@@ -373,7 +362,7 @@ void testDailyMode()
   const auto checkDaily = [&](const BootArgs &boot, bool videoOnly) {
     const auto args = boot.slices();
     CHECK(!args.wanted() && !args.panel && !args.panelTrace && args.panelVideoOnly == videoOnly && !args.nightShift);
-    CHECK(args.ahbVote == 0 && args.refresh == kRefreshOff && boot.cleanSkip(4));   // clean-skip absent now defaults to 1 at level 4
+    CHECK(args.ahbVote == 0 && args.refresh == kRefreshOff);
     for (unsigned hz : {60u, 90u, 120u, 144u}) {
       const auto result = modes::switchTo(io, hz, {.fixedHz = args.modeHz}, unexpected, unexpected);
       CHECK(result.why && !result.timingTouched);
@@ -519,8 +508,7 @@ void testPanelVideoOnlyCycles()
 
 void testInterleavedSlices()
 {
-  const BootArgs boot{{{"piano-dpu", 2}, {"piano-dpu-clean-skip", 1},
-                       {"piano-dpu-modes", 1}, {"piano-dpu-panel", 0}, {"native-gop-display-night-shift", 1}}};
+  const BootArgs boot{{{"piano-dpu", 2}, {"piano-dpu-modes", 1}, {"piano-dpu-panel", 0}, {"native-gop-display-night-shift", 1}}};
   const auto args = boot.slices();
   CHECK(args.nightShift && args.modesEnabled() && args.ahbVote == 1 && !args.panel);
 
@@ -550,17 +538,16 @@ void testInterleavedSlices()
   struct FlipHardware {} hw;
   flip::Flipper flipper(hw);
   flipper.cfg.level = 4;
-  flipper.cfg.cleanSkip = boot.cleanSkip(flipper.cfg.level);
-  CHECK(flipper.cfg.cleanSkip);
   using Action = flip::CleanEpoch::Action;
   unsigned cleans = 0, barriers = 0;
   const auto prepare = [&](unsigned slot) {
-    const auto verifiedWc = [] { return flip::cleanEligibility(flip::kSurfaceWriteCombined, {4, 0, 0}); };
-    return flipper.cleanEpochs[slot].prepare(verifiedWc(), [&](bool whole) {
+    constexpr uint64_t generation = 1;   // the memory's attributes never change here
+    return flipper.cleanEpochs[slot].prepare(flip::cleanEligibility(true, flip::kSurfaceWriteCombined, generation), generation,
+                                             [] { return true; }, [&](bool whole) {
       CHECK(whole);
       ++cleans;
       return true;
-    }, verifiedWc, [&] { ++barriers; }).action;
+    }, [&] { ++barriers; }).action;
   };
   CHECK(prepare(0) == Action::initialized && prepare(1) == Action::initialized);
 
@@ -605,7 +592,7 @@ void testInterleavedSlices()
       }, [&] {
         ++replays;
         CHECK(invalidations == transitions && replays == transitions);
-        CHECK(!flipper.cleanEpochs[0].initialized && !flipper.cleanEpochs[1].initialized);
+        CHECK(!flipper.cleanEpochs[0].known() && !flipper.cleanEpochs[1].known());
         CHECK(!io.pccActive[0][0] && !io.pccActive[1][0]);
         CHECK(applyColor(true).result.ok);
       });
@@ -692,7 +679,7 @@ struct DailyFlipIo {
   void surfaceRelease(void *) {}
   uint32_t surfaceCacheMode(void *) { return flip::kSurfaceWriteCombined; }
   flip::CleanPages surfaceAttributes(const uint64_t *, unsigned count) { return {count, 0, 0}; }
-  bool surfaceClean(void *, uint64_t, uint64_t) { CHECK(false); return false; }
+  uint64_t surfaceWimgGeneration(void *surface) { return *static_cast<const uint64_t *>(surface); }   // one per surface, never changed
   bool surfaceCleanPhysical(const uint64_t *, uint64_t offset, uint64_t bytes)
   {
     CHECK(offset + bytes <= kBackingBytes);
@@ -705,7 +692,7 @@ struct DailyFlipIo {
 
 void testDailyCombo(unsigned hz, bool switchFrom60, bool failReadback)
 {
-  const BootArgs boot{{{"piano-dpu", 2}, {"piano-dpu-flip", 4}, {"piano-dpu-panel", 0}, {"piano-dpu-clean-skip", 1},
+  const BootArgs boot{{{"piano-dpu", 2}, {"piano-dpu-flip", 4}, {"piano-dpu-panel", 0},
                        {"piano-dpu-modes", hz}, {"native-gop-display-night-shift", 1}}};
   const auto args = boot.slices();
   CHECK(args.nightShift && args.modesEnabled() && args.ahbVote == 1 && !args.panel && !args.pcc && !args.refresh);
@@ -715,8 +702,6 @@ void testDailyCombo(unsigned hz, bool switchFrom60, bool failReadback)
   DailyFlipIo hw(io);
   flip::Flipper flipper(hw);
   flipper.cfg.level = boot.number("piano-dpu-flip", 1);
-  flipper.cfg.cleanSkip = boot.cleanSkip(flipper.cfg.level);
-  CHECK(flipper.cfg.cleanSkip);
   flipper.path.ctl = 0;
   flipper.path.flushMask = 3;  // VIG0 and VIG1 on the two halves
   flipper.path.count = 2;
@@ -790,7 +775,7 @@ void testDailyCombo(unsigned hz, bool switchFrom60, bool failReadback)
     flipper.invalidateCleanEpochs();
   }, [&] {
     ++replays;
-    CHECK(invalidations == 1 && !flipper.cleanEpochs[flipper.slots.shown].initialized);
+    CHECK(invalidations == 1 && !flipper.cleanEpochs[flipper.slots.shown].known());
     apply(true);
   });
   CHECK(switched.timingTouched == (switchFrom60 || hz == 144));
@@ -854,7 +839,7 @@ void testDailyCombo(unsigned hz, bool switchFrom60, bool failReadback)
   const auto beforeOff = io.stores.size(), dcsBeforeWake = io.dcs.size();
   apply(true);
   CHECK(replayState.pending && io.stores.size() == beforeOff && io.intf[1].on && io.intf[2].on);
-  CHECK(flipper.cleanEpochs[flipper.slots.shown].initialized);
+  CHECK(flipper.cleanEpochs[flipper.slots.shown].known());
   for (unsigned d = 0; d < 2; ++d) io.pccActive[d][0] = io.pccShadow[d][0] = 0;
   displayOff = false;
   auto missingDspp = readPath(io, ahb);

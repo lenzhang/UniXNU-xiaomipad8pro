@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // PianoDpu B1b in the kernel (piano-dpu=2; docs/drivers/dpu.md sections 4.2, 6 and 8): DpuFlip.h's Hw (the MDSS/DPU block mapped
 // once; the apps SMMU's page 0 and the DPU bank's page, stores only to that bank; the MDSS SPI 83 through ArmCpu with PianoIrq.h's
-// storm guard; the table memory; the surfaces' wired pages and their cacheable aliases; level 3's test pattern), the boot arguments,
+// storm guard; the table memory; the surfaces' wired pages; level 3's test pattern), the boot arguments,
 // the ladder on the survey's thread, the watch while a surface is on the panel, and the "PianoDpuFlip" platform function.
 //   piano-dpu-flip=N      absent default 4 (the installed step); 1: the boot framebuffer's addresses flushed again, 3 times;
 //                         2: + the boot framebuffer 64 rows
@@ -10,19 +10,11 @@
 //                         flips served to NativeGopDisplay. 5 first shows the DMA4 test cursor. 0 clamps to 1 as before.
 //   piano-dpu-ubwc-scanout=1  allow the explicit UBWC 5.0 HBB16 RGB plane-pair handoff (default 0).
 //   piano-dpu-irq=0       CTL_FLUSH polled every ~1 ms instead of the vsync interrupt (default 1)
-//   piano-dpu-clean=N     0 never clean a surface's rows from the CPU caches, 1 (default) through a cacheable alias when one can be
-//                         made, 2 refuse a surface without one
-//   piano-dpu-clean-skip=1  use the strict WC-only policy. A verified backing gets one whole-backing clean through the DRAM aperture.
-//                         absent default 1 at piano-dpu-flip=4; =0 keeps the full-clean control
 //   piano-dpu-flush=MASK  the CTL_FLUSH bits of a flip (default 0: the pipes' own bits)
 //   piano-dpu-underrun=0  an underrun is not checked (default 1: counted per frame, the frame stays; a streak of frames with one
 //                         gives flips up like a streak of drops, and the watch's second check in a row with one does at once)
 //   piano-dpu-latch=MS    the latch timeout (default 50, 10..500): past it that frame is dropped (DpuFlip.h, Recovery)
 //   piano-dpu-latch-2stage=1  use adaptive polling when the vsync IRQ is unavailable (default 1)
-//   piano-dpu-clean-threads=N  the clean of a flip (the same DC CVAC over the same lines, then DSB) split over N threads, 1..8
-//                         (absent default 4, the installed value; 0 clamps to 1: the flip's thread alone, as before); a band whose
-//                         thread does not start is cleaned by the flip's;
-//                         at piano-dpu-flip=4 also machdep.piano_dpu_clean_threads (root writes 1..8 at run time: one boot compares)
 //   piano-dpu-flip-ring=1 at piano-dpu-flip=4: one record per latched new surface (time, INTF1 frame and line before the flush and
 //                         after the latch, the latch wait) in a ring of 8192, read through machdep.piano_dpu_flip_ring (read only,
 //                         any user: tooling/native/piano-frametime reads it for the panel-side present cadence); absent default 1
@@ -47,7 +39,6 @@
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
 #include <sys/errno.h>
-#include <sys/kauth.h>
 #include <sys/sysctl.h>
 #include <vm/memory_types.h>
 #include "../include/PianoRam.h"   // the PA domain: piano_ram_page_managed (IMPL-WP3); after the mach headers (ppnum_t)
@@ -61,6 +52,7 @@ extern "C" task_t kernel_task;
 extern "C" volatile int32_t piano_dpu_stage;
 extern "C" vm_offset_t phystokv_range(uint64_t pa, vm_size_t *length);
 extern "C" unsigned pmap_cache_attributes(ppnum_t pn);
+extern "C" uint64_t piano_memory_wimg_generation(IOMemoryDescriptor *memory);   // k27 0174 (piano_vm_kpi.h)
 
 class IOSurface;
 #if PIANO_DPU_IOSURFACE_CACHE_MODE
@@ -96,7 +88,7 @@ void stage(int32_t value, const char *what)
 }
 
 // The CPU caches over [p, p + n) cleaned to the point of coherency by VA (DC CVAC: what the DPU and the SMMU's walker read is in
-// memory; a read-permission operation, so a read-only alias takes it), then DSB.
+// memory; a read-permission operation, so a read-only mapping takes it), then DSB.
 void cleanRange(const void *p, size_t n)
 {
   uint64_t ctr;
@@ -104,105 +96,6 @@ void cleanRange(const void *p, size_t n)
   const uintptr_t line = uintptr_t(4) << ((ctr >> 16) & 15), end = reinterpret_cast<uintptr_t>(p) + n;
   for (uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~(line - 1); a < end; a += line) __asm__ volatile("dc cvac, %0" ::"r"(a) : "memory");
   dsb();
-}
-
-// piano-dpu-clean-threads: band i (1..n-1) of a clean on its own kernel thread; the flip's thread cleans band 0 and waits for the
-// others (DpuCadence.h cleanBand). Each band ends with its own DSB on its own CPU (cleanRange), before its completion is counted under
-// gCleanLock; the flip's thread takes the lock after the count reached 0 and issues one more DSB before it programs the DPU. The bands
-// cover every line of the range exactly once, so the result is the single thread's: every line of the range at the point of coherency.
-constexpr unsigned kMaxCleanThreads = 8;
-IOLock *gCleanLock = nullptr;
-struct CleanBandWork {
-  const uint8_t *p;
-  size_t n;
-  unsigned *pending;   // under gCleanLock
-};
-void cleanBandMain(void *arg, wait_result_t)
-{
-  CleanBandWork *w = static_cast<CleanBandWork *>(arg);
-  cleanRange(w->p, w->n);
-  unsigned *pending = w->pending;   // w lives on the waiting thread's stack: not touched after the count
-  IOLockLock(gCleanLock);
-  --*pending;
-  IOLockWakeup(gCleanLock, (event_t)pending, false);
-  IOLockUnlock(gCleanLock);
-  thread_terminate(current_thread());
-}
-uint64_t gCleanSplits = 0, gCleanInline = 0;
-uint32_t *gCleanThreadsLive[2] = {};   // the Hw's and the flipper's copies (the summary prints the flipper's)
-int cleanThreadsSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
-{
-  int value = gCleanThreadsLive[0] ? int(__atomic_load_n(gCleanThreadsLive[0], __ATOMIC_ACQUIRE)) : 1;
-  const int err = sysctl_handle_int(oidp, &value, 0, req);
-  if (err || !req->newptr) return err;
-  if (value < 1) value = 1;
-  if (value > int(kMaxCleanThreads)) value = int(kMaxCleanThreads);
-  if (!gCleanLock) value = 1;
-  for (uint32_t *p : gCleanThreadsLive)
-    if (p) __atomic_store_n(p, uint32_t(value), __ATOMIC_RELEASE);
-  note("clean threads now %d (machdep.piano_dpu_clean_threads)", value);
-  return 0;
-}
-struct sysctl_oid gCleanThreadsOid;
-bool gCleanThreadsRegistered = false;
-// Registered once at piano-dpu-flip=4 for the boot (a kext of the collection is never unloaded).
-void registerCleanThreadsSysctl(uint32_t *hw, uint32_t *cfg)
-{
-  gCleanThreadsLive[0] = hw;
-  gCleanThreadsLive[1] = cfg;
-  if (gCleanThreadsRegistered) return;
-  bzero(&gCleanThreadsOid, sizeof gCleanThreadsOid);
-  gCleanThreadsOid.oid_parent = &sysctl__machdep_children;
-  gCleanThreadsOid.oid_number = OID_AUTO;
-  gCleanThreadsOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
-  gCleanThreadsOid.oid_name = "piano_dpu_clean_threads";
-  gCleanThreadsOid.oid_handler = cleanThreadsSysctl;
-  gCleanThreadsOid.oid_fmt = "I";
-  gCleanThreadsOid.oid_descr = "PianoDpu flip clean threads (1..8)";
-  gCleanThreadsOid.oid_version = SYSCTL_OID_VERSION;
-  sysctl_register_oid(&gCleanThreadsOid);
-  gCleanThreadsRegistered = true;
-}
-void cleanSplit(const uint8_t *p, size_t n, unsigned threads)
-{
-  if (threads > kMaxCleanThreads) threads = kMaxCleanThreads;
-  if (threads < 2 || !gCleanLock || n < (size_t(1) << 20)) {
-    cleanRange(p, n);
-    return;
-  }
-  uint64_t ctr;
-  __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
-  const uint64_t line = uint64_t(4) << ((ctr >> 16) & 15);
-  // Bands of whole lines from the aligned start (the same lines cleanRange's loop visits).
-  const uintptr_t start = reinterpret_cast<uintptr_t>(p) & ~(uintptr_t(line) - 1);
-  const uint64_t bytes = reinterpret_cast<uintptr_t>(p) + n - start;
-  CleanBandWork work[kMaxCleanThreads];
-  unsigned pending = 0;   // under gCleanLock
-  for (unsigned i = 1; i < threads; ++i) {
-    const Band b = cleanBand(bytes, i, threads, line);
-    work[i] = CleanBandWork{reinterpret_cast<const uint8_t *>(start + b.begin), size_t(b.end - b.begin), &pending};
-    if (!work[i].n) continue;
-    IOLockLock(gCleanLock);
-    ++pending;
-    IOLockUnlock(gCleanLock);
-    thread_t t = nullptr;
-    if (kernel_thread_start(cleanBandMain, &work[i], &t) == KERN_SUCCESS) {
-      thread_deallocate(t);
-    } else {
-      IOLockLock(gCleanLock);
-      --pending;
-      IOLockUnlock(gCleanLock);
-      ++gCleanInline;
-      cleanRange(work[i].p, work[i].n);
-    }
-  }
-  const Band b0 = cleanBand(bytes, 0, threads, line);
-  cleanRange(reinterpret_cast<const uint8_t *>(start + b0.begin), size_t(b0.end - b0.begin));
-  IOLockLock(gCleanLock);
-  while (pending) IOLockSleep(gCleanLock, (event_t)&pending, THREAD_UNINT);
-  IOLockUnlock(gCleanLock);
-  dsb();
-  ++gCleanSplits;
 }
 
 IOMemoryMap *mapIo(uint64_t pa, uint64_t bytes)
@@ -273,11 +166,10 @@ void fireVblankClients(uint32_t bits)
       }
 }
 
-// A window owns the surface and wired backing. Only the legacy policy makes a copyback alias.
+// A window owns the surface and its wired backing.
 struct Cookie {
   OSObject *surface;
   IOMemoryDescriptor *memory;
-  IOMemoryMap *alias;
   OSObject *producerLease;
   bool prepared;
   unsigned references = 1;   // window, plus any in-flight readouts
@@ -337,9 +229,6 @@ class KernelHw {
   uintptr_t smmu0 = 0, smmu1 = 0, bank = 0;
   uint32_t bankOff = 0;
   uint64_t stores = 0, smmuStores = 0, refusedStores = 0;
-  uint32_t cleanPolicy = 1;   // piano-dpu-clean
-  bool cleanSkip = false;
-  uint32_t cleanThreads = 1;  // piano-dpu-clean-threads
   uint64_t readOnlyPrepares = 0;   // surfaces prepared kIODirectionOut because their own direction was refused
   // The vsync interrupt.
   pianoirq::SpiLine line{};
@@ -545,28 +434,9 @@ class KernelHw {
     c->references = 1;
     c->producerLease = static_cast<OSObject *>(producerLease);
     if (c->producerLease) c->producerLease->retain();
-    if (!cursor && cleanPolicy && !cleanSkip && !producerLease) {
-      c->alias = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly | kIOMapCopybackCache);
-      if (!c->alias) {
-        static bool told;
-        if (!told) note("flip: a cacheable alias of a %llux%llu surface was refused (piano-dpu-clean=%u)", (unsigned long long)r.width,
-                        (unsigned long long)r.height, cleanPolicy);
-        told = true;
-      }
-    }
     surface->retain();
     md->retain();
     *cookie = c;
-    return true;
-  }
-  bool surfaceClean(void *cookie, uint64_t offset, uint64_t bytes)
-  {
-    Cookie *c = static_cast<Cookie *>(cookie);
-    if (!c->alias) return false;
-    const uint64_t length = c->alias->getLength();
-    if (offset > length || bytes > length - offset) return false;
-    cleanSplit(reinterpret_cast<const uint8_t *>(c->alias->getVirtualAddress() + offset), size_t(bytes),
-               __atomic_load_n(&cleanThreads, __ATOMIC_ACQUIRE));
     return true;
   }
   uint32_t surfaceCacheMode(void *cookie)
@@ -579,6 +449,8 @@ class KernelHw {
     return 0;
 #endif
   }
+  // The window holds its own prepare() of the memory from surfaceMap to surfaceRelease.
+  uint64_t surfaceWimgGeneration(void *cookie) { return piano_memory_wimg_generation(static_cast<Cookie *>(cookie)->memory); }
   flip::CleanPages surfaceAttributes(const uint64_t *pages, unsigned count)
   {
     return flip::cachePages(count, [&](unsigned i) { return pages[i] & smmu::kOutMask; },
@@ -645,7 +517,6 @@ class KernelHw {
   {
     Cookie *c = static_cast<Cookie *>(cookie);
     if (!c || __atomic_sub_fetch(&c->references, 1, __ATOMIC_ACQ_REL)) return;
-    if (c->alias) c->alias->release();
     if (c->prepared) c->memory->complete();   // a complete's direction only carries its error/valid flags: none here
     c->memory->release();
     c->surface->release();
@@ -881,14 +752,9 @@ IOReturn scanoutRead(PianoDpuScanoutRequest *request, PianoDpuScanoutDiagnostics
   IOLockUnlock(lock);
   if (!cookie && !boot) return kIOReturnNotReadable;
 
-  IOMemoryMap *map = cookie ? cookie->alias : nullptr;
-  IOMemoryMap *temporary = nullptr;
-  if (cookie && !map) {
-    temporary = cookie->memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly);
-    map = temporary;
-  }
+  IOMemoryMap *map = cookie ? cookie->memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly) : nullptr;
   request->error = request->read(request->context, cookie ? cookie->surface : nullptr, map, offset, target.stride);
-  if (temporary) temporary->release();
+  if (map) map->release();
   gHw.surfaceRelease(cookie);
   if (request->error) return kIOReturnSuccess;
 
@@ -1354,11 +1220,8 @@ bool flipStatsSnapshot(flip::Stats &stats, flip::CleanQualification &clean, flip
   if (!lock) return false;
   IOLockLock(lock);
   stats = gFlipper.st;
-  if (gFlipper.cfg.cleanSkip) {
-    clean.policy = !gFlipper.cfg.forceFullClean;
-    clean.serving = gFlipper.state == flip::State::ready && !flipPresentationQuarantined();
-    clean.pendingUnderruns = flipPendingUnderruns(false);
-  }
+  clean.serving = gFlipper.state == flip::State::ready && !flipPresentationQuarantined();
+  clean.pendingUnderruns = flipPendingUnderruns(false);
   if (cursor && gFlipper.plan.ok && gHw.bank) {
     const uint32_t cb = gFlipper.plan.cb;
     cursor->haveBank = true;
@@ -1407,25 +1270,6 @@ bool flipScalerSnapshot(scaler::Snapshot &sample)
 }
 
 namespace {
-
-int cleanSkipSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
-{
-  if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
-  IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
-  IOLockLock(lock);
-  int value = !gFlipper.cfg.forceFullClean;
-  IOLockUnlock(lock);
-  const int err = sysctl_handle_int(oid, &value, 0, req);
-  if (err || !req->newptr) return err;
-  if (value != 0 && value != 1) return EINVAL;
-  IOLockLock(lock);
-  gFlipper.cfg.forceFullClean = !value;
-  ++gFlipper.st.cleanPolicyWrites;
-  // Restart epoch qualification even for a slot that is idle during the control.
-  flipInvalidateCleanEpochs();
-  IOLockUnlock(lock);
-  return 0;
-}
 
 // piano-dpu-flip-ring: the ring's newest records behind a header (DpuFlipRing.h), as many as the caller's buffer holds. The copy
 // is made under the readers' lock into a second buffer; the flip thread never waits for a reader.
@@ -1482,20 +1326,6 @@ void registerFlipRing()
        unsigned(sizeof(Entry)));
 }
 
-void registerCleanSkipSysctl()
-{
-  static struct sysctl_oid oid;
-  oid.oid_parent = &sysctl__machdep_children;
-  oid.oid_number = OID_AUTO;
-  oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
-  oid.oid_name = "piano_dpu_clean_skip";
-  oid.oid_handler = cleanSkipSysctl;
-  oid.oid_fmt = "I";
-  oid.oid_descr = "PianoDpu WC-clean policy (0 full clean, 1 conditional)";
-  oid.oid_version = SYSCTL_OID_VERSION;
-  sysctl_register_oid(&oid);
-}
-
 int presentTimingSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   const auto &timing = gFlipper.presentTiming;
@@ -1541,9 +1371,6 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   if (cfg.level > 5) cfg.level = 5;
   if (cfg.level == 5 && bootArg(kPianoDpuCursorSwitch, 1) != 1) cfg.level = 4;
   cfg.irq = bootArg("piano-dpu-irq", 1) != 0;
-  cfg.clean = bootArg("piano-dpu-clean", 1);
-  if (cfg.clean > 2) cfg.clean = 2;
-  cfg.cleanSkip = flip::readCleanSkip(cfg.level >= 4 ? 4 : cfg.level, bootArg);
   cfg.scaler = pianoDpuScalerEnabled(bootArg("piano-dpu-scaler", 1));
   cfg.ubwcScanout = bootArg("piano-dpu-ubwc-scanout", 0) == 1;
   char refresh[16] = {};
@@ -1565,22 +1392,12 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   cfg.latch2Stage = bootArg("piano-dpu-latch-2stage", 1) == 1;
   cfg.watchS = bootArg("piano-dpu-watch", 10);
   if (cfg.watchS > 3600) cfg.watchS = 3600;
-  cfg.cleanThreads = bootArg("piano-dpu-clean-threads", 4);   // the installed value; explicit 0 still clamps to 1
-  if (cfg.cleanThreads < 1) cfg.cleanThreads = 1;
-  if (cfg.cleanThreads > kMaxCleanThreads) cfg.cleanThreads = kMaxCleanThreads;
-  if ((cfg.cleanThreads > 1 || cfg.level >= 4) && !gCleanLock) gCleanLock = IOLockAlloc();   // the sysctl may raise it
-  if (!gCleanLock) cfg.cleanThreads = 1;
   cfg.cadenceS = bootArg("piano-dpu-cadence", 0);
   if (cfg.cadenceS > 3600) cfg.cadenceS = 3600;
-  gHw.cleanPolicy = cfg.clean;
-  gHw.cleanSkip = cfg.cleanSkip;
-  gHw.cleanThreads = cfg.cleanThreads;
-  if (cfg.level >= 4) registerCleanThreadsSysctl(&gHw.cleanThreads, &cfg.cleanThreads);
   if (cfg.level >= 4 && bootArg("piano-dpu-flip-ring", 1) == 1) registerFlipRing();   // installed; explicit 0 still keeps it off
   stage(6, "B1b: zero-copy flips (docs/drivers/dpu.md section 8)");
-  note("B1b: piano-dpu-flip=%u irq=%u clean=%u flush=%#x underrun=%u latch=%u ms watch=%u s smmu=%u clean-threads=%u cadence=%u s", cfg.level,
-       cfg.irq, cfg.clean, cfg.flush, cfg.underrun, cfg.latchMs, cfg.watchS, smmuLevel,
-       __atomic_load_n(&cfg.cleanThreads, __ATOMIC_ACQUIRE), cfg.cadenceS);
+  note("B1b: piano-dpu-flip=%u irq=%u flush=%#x underrun=%u latch=%u ms watch=%u s smmu=%u cadence=%u s", cfg.level, cfg.irq, cfg.flush,
+       cfg.underrun, cfg.latchMs, cfg.watchS, smmuLevel, cfg.cadenceS);
   IOMemoryMap *mdss = mapIo(kMdss, kMdp + kMdpBytes - kMdss);
   IOMemoryMap *gcc = mapIo(kGcc + (kGccDispAhb & ~4095u), 4096);
   IOMemoryMap *dispcc = mapIo(kDispCc, 0xa000);
@@ -1632,10 +1449,6 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
     return;
   }
   __atomic_store_n(&gSymbol, symbol, __ATOMIC_RELEASE);
-  if (cfg.cleanSkip) {
-    registerCleanSkipSysctl();
-    note("piano-dpu-clean-skip=1: strict WC policy; machdep.piano_dpu_clean_skip selects the full-clean control");
-  }
   gFlipper.pages = static_cast<uint64_t *>(IOMalloc(smmu::kSlotPages * sizeof(uint64_t)));   // kept for the boot
   stage(7, cfg.level == 1 ? "B1b step 1: the boot framebuffer's addresses flushed again"
            : cfg.level == 2 ? "B1b step 2: the boot framebuffer shifted by 64 rows and back"

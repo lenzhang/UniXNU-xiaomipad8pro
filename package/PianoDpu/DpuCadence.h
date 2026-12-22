@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// B1b's presentation cadence and the split clean (docs/drivers/dpu.md §4.1 "cadence"): portable, no kernel headers.
+// B1b's presentation cadence (docs/drivers/dpu.md §4.1 "cadence"): portable, no kernel headers.
 //   - Hist: a fixed histogram of microsecond intervals (0.25 ms buckets to 50 ms, one overflow bucket), its percentiles and the
 //     coarse bands the 120 Hz analysis grades by (<=9.5 ms one 120 Hz period, 9.5-12.5, 12.5-18 two periods, 18-26, 26-35, >35 ms).
 //     No allocation, no floating point in the kernel path; the report reads it once per summary period.
-//   - cleanBand: [begin, end) of band i of n over a range of bytes, on line boundaries, the n bands covering every line exactly once
-//     (piano-dpu-clean-threads: the same DC CVAC over the same lines, from n threads).
-// DpuFlip.h (the flipper) and DpuFlip.cpp (the kernel's threads) use it; tests/dpu_flip_host.cpp tests it.
+// DpuFlip.h (the flipper) uses it; tests/dpu_flip_host.cpp tests it.
 #pragma once
 #include <stdint.h>
 
@@ -63,21 +61,5 @@ struct Hist {
     out[5] = n - prev;
   }
 };
-
-// Band i of n of [0, bytes) in whole lines (line a power of two): every line in exactly one band, the bands in order, the last one
-// to the end. Empty bands when there are fewer lines than bands.
-struct Band {
-  uint64_t begin, end;
-};
-constexpr Band cleanBand(uint64_t bytes, unsigned i, unsigned n, uint64_t line)
-{
-  if (!n || i >= n || !line) return Band{0, 0};
-  const uint64_t lines = bytes / line + (bytes % line != 0);
-  const auto boundary = [&](unsigned band) {
-    if (band == n) return bytes;
-    return ((lines / n) * band + (lines % n) * band / n) * line;
-  };
-  return Band{boundary(i), boundary(i + 1)};
-}
 
 }  // namespace pianodpu
