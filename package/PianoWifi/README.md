@@ -64,9 +64,8 @@ Nothing above level 1 has run on hardware yet: read one boot's log before raisin
   frames, the peer's association (WPA2: the four-way handshake still to come), the station up; watched for
   `piano-wifi-l7hold` ms or until the access point ends it, then taken down. The log has states, status codes, the AID and
   lengths, never a name, an address or a key. `piano-wifi-l7=N` switches its pieces (WifiSta.h `kStaFlag*`).
-- `piano-wifi=8` enables the data path. `piano-wifi-cached-dp=1` (default) uses cacheable CPU mappings for the isolated
-  TX and RX payload buffers with explicit cache maintenance. Control memory and ring descriptors use the write-combined
-  mapping. `piano-wifi-cached-dp=0` selects the write-combined payload path for A/B testing. The worker reaps up to eight
+- `piano-wifi=8` enables the data path. TX bounce buffers and native RX pages use cacheable CPU mappings with explicit
+  cache maintenance. Control memory and ring descriptors use the write-combined mapping. The worker reaps up to eight
   consecutive nonempty passes before checking control work, then sleeps when the rings and TX queue allow it.
 - The macOS side (`PianoWifiEthernet.cpp`, its own kext): an `IOEthernetController` publishing `en1` built in and **link down**
   with that scan list, gated on the resource `PianoWifiLink` which only a level 6 that came up publishes. On the tablet,

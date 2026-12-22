@@ -156,7 +156,7 @@ static void testTx(Model &m, bool cached)
     const uint32_t doorbells = m.tclDoorbells;
     if (length < 14) {
       CHECK(!dpSend(m.dp, m.io, frame.data(), length));
-      dpdetail::copyTxPayload(m.dp.txCache, tx.va, frame.data(), length);
+      CHECK(dpCopyTxBounce(m.dp.txCache, tx, frame.data(), length) == tx.bus);
       CHECK(m.tclDoorbells == doorbells);
     } else {
       m.pendingTxEntry = Model::nextEntry(m.dp.tcl);

@@ -154,7 +154,7 @@ namespace {
 struct Args {
   uint32_t level, spmi, smmu, cmddb, hwcg, delay, repeat, samples;
   uint32_t gen, physeq, rcg, blind, release, stop, dmaMib, fwTimeoutMs;
-  uint32_t iova, cachedDp, mode, shadow, qmiTimeoutMs;
+  uint32_t iova, mode, shadow, qmiTimeoutMs;
   uint32_t wmiTimeoutMs, scanWaitMs, band, bssid;
   uint32_t l6pre, l6regwait, l6pace, l6hold;
   uint32_t noc, socreset, msi, msix, ctxearly, ras;
@@ -233,7 +233,6 @@ void readArgs()
   gArgs.fwTimeoutMs = bootArg("piano-wifi-fwtimeout", 20000);
   if (gArgs.fwTimeoutMs < 1000 || gArgs.fwTimeoutMs > 60000) gArgs.fwTimeoutMs = 20000;
   gArgs.iova = bootArg("piano-wifi-iova", 1);
-  gArgs.cachedDp = bootArg("piano-wifi-cached-dp", 1);
   // Level 6 needs the firmware's radio running, which is what level 5's last three messages do.
   gArgs.mode = bootArg("piano-wifi-mode", gArgs.level >= 6 ? 1 : 0);
   gArgs.shadow = bootArg("piano-wifi-shadow", 0);
@@ -1733,12 +1732,9 @@ bool dmaWindow(uint32_t bytes)
   gDmaPa = scattered ? 0 : pa;
   // piano-wifi-iova=1: the chip's addresses are the 32-bit window's, which the SMMU translates to these pages (iovaWindow()
   // below, called once stream 0x1401 has its bank); otherwise they are physical, which only works while the stream bypasses.
-  const bool wantCachedDp = gArgs.cachedDp && gArgs.level >= 8 && (gArgs.l8 & kL8Rings);
-  arenaInit(gArena, va, scattered ? uint64_t(kIovaWindowBase) : pa, bytes,
-            wantCachedDp ? cached : nullptr, DmaCache{wantCachedDp ? dmaCacheLineBytes() : 0});
-  note("dma: %u MiB %s %#llx (write-combined mapping %p, DP payloads %s), the endpoint's addresses are %s",
+  arenaInit(gArena, va, scattered ? uint64_t(kIovaWindowBase) : pa, bytes, cached, DmaCache{dmaCacheLineBytes()});
+  note("dma: %u MiB %s %#llx (write-combined mapping %p, cached TX payloads), the endpoint's addresses are %s",
        bytes >> 20, scattered ? "of wired pages, the first at" : "at", (unsigned long long)pa, va,
-       gArena.cached ? "cached" : "write-combined",
        scattered ? "this window's 32-bit addresses (stream 0x1401 translates)" : "physical (stream 0x1401 bypasses)");
   return true;
 }
@@ -7781,16 +7777,11 @@ uint64_t txBounce(const NetFrame &frame, const DpTxBuf &slot)
     const size_t length = mbuf_len(m);
     const size_t bytes = length < remaining ? length : remaining;
     if (!bytes) continue;
-    if (gDp.txCache.line) {
-      memcpy(slot.va + copied, data, bytes);
-    } else {
-      for (size_t i = 0; i < bytes; ++i) slot.va[copied + i] = data[i];
-    }
+    memcpy(slot.va + copied, data, bytes);
     copied += uint32_t(bytes);
   }
   if (copied != frame.length) return 0;
-  if (gDp.txCache.line) gDp.txCache.clean(slot.va, copied, gDp.txCache.line);
-  return slot.bus;
+  return dpCleanTxBounce(gDp.txCache, slot, copied);
 }
 
 __attribute__((noinline)) bool level8Transmit()

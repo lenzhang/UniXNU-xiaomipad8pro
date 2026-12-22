@@ -660,17 +660,17 @@ inline uint32_t httBuildMonStatusSelection(uint8_t *at, uint32_t capacity, uint3
   return httBuildMonStatusSelectionForMode(at, capacity, radio, enable ? kHttRxModeAwdlAction : kHttRxModeNormal);
 }
 
-namespace dpdetail {
-inline void copyTxPayload(const DmaCache &cache, uint8_t *va, const uint8_t *frame, uint32_t length)
+inline uint64_t dpCleanTxBounce(const DmaCache &cache, const DpTxBuf &slot, uint32_t length)
 {
-  if (cache.line) {
-    __builtin_memcpy(va, frame, length);
-    cache.clean(va, length, cache.line);
-  } else {
-    for (uint32_t i = 0; i < length; ++i) va[i] = frame[i];
-  }
+  if (cache.line) cache.clean(slot.va, length, cache.line);
+  return slot.bus;
 }
-}  // namespace dpdetail
+
+inline uint64_t dpCopyTxBounce(const DmaCache &cache, const DpTxBuf &slot, const uint8_t *frame, uint32_t length)
+{
+  __builtin_memcpy(slot.va, frame, length);
+  return dpCleanTxBounce(cache, slot, length);
+}
 
 inline bool dpTxPublishDue(const Dp &dp, uint64_t elapsedUs)
 {
@@ -790,8 +790,7 @@ inline bool dpStageTx(Dp &dp, const uint8_t *frame, uint32_t length)
   if (!dpTxRoom(dp)) return false;
   return dpStageTxPacket(dp, length, frame[12] == 0x88 && frame[13] == 0x8e, !(frame[0] & 1), nullptr,
                          [&](DpTxBuf &b, uint32_t) {
-    dpdetail::copyTxPayload(dp.txCache, b.va, frame, length);
-    return b.bus;
+    return dpCopyTxBounce(dp.txCache, b, frame, length);
   });
 }
 
