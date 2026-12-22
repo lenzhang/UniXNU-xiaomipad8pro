@@ -63,13 +63,13 @@ volume UUID, apfs boot shim) on UniXNU-sheng. **SM8750 deltas from `UniXNU-Odin3
 SM8750 fork used on OnePlus 13T/Ace 6/Odin 3 (`NATIVE_UFS_SM8750` ifdefs; Pagani's own copy is an unchecked-out
 submodule `IssacL04/UniXNU-Pagani-Drivers`).
 
-What ShengUfs does (keep): `NativeUfs : IOService` starts only with `native-ufs-probe`/`native-ufs-root`
-(:2421); `hostBringUp` (:1138) maps the HC, puts stream 0x60 in SMMU pass-through, takes over the request list, sends
+`NativeUfs : IOService` starts hardware work with `native-ufs-root`. `hostBringUp` maps the HC,
+puts stream 0x60 in SMMU pass-through, takes over the request list, sends
 START STOP UNIT (active) to well-known LU 0xD0 (:1370); reads the link with DME_GET and leaves it (HS-G5 A x2 FAST);
 GCC is read only (`GccUfs.h`). Legacy single doorbell (UTRLDBR 0x58), 32 slots (`RootTransportLayout.h:16`, last slot
 kept for the panic path; falls back to 1 slot without contiguous memory), max 1 MiB/command, 64-entry PRDT, 128 KiB
-bounce area, completion by SPI + UTRCE with 200 us polling first. Probe mode 3 loops 6 LUNs with TUR/READ CAPACITY
-and requires 4096-byte LUN 0 (:628, :663); GPT scan by name (`native_ufs_part_find` :1600). `NativeUfsBlock :
+bounce area, completion by SPI + UTRCE with 200 us polling first. The root transport checks LUN 0 and scans the
+GPT by partition name (`native_ufs_part_find`). `NativeUfsBlock :
 IOBlockStorageDevice` (:1800) exposes named windows, reports 512-byte blocks over 4 KiB device reads; all writes refused
 (`doAsyncReadWrite` :2127) except the Data window (`data-persist=2`, :1409-1416: window at the end of the partition,
 clear of the root image + 4 MiB guard, at most a quarter of it).
@@ -98,8 +98,8 @@ UPIU and SCSI CDBs are built in the driver. The root is matched by volume UUID (
 
 ## 6. Boot args
 
-`native-ufs-probe=N` (read-only probe levels; 3 = LUN loop), `native-ufs-root=1` (publish root windows),
-`native-ufs-diagnostics=1`, `native-ufs-stats-delay`, `data-persist=1` (prove the window) / `=2` (writes on),
+`native-ufs-root=1` (publish root windows), `native-ufs-diagnostics=1`,
+`data-persist=1` (prove the window) / `=2` (writes on),
 `native-source-storage=1` (source-storage runtime), `apfs-boot-shim=1`, `log=1`. UniXNU-sheng's macOS set:
 `native-source-storage=1 native-ufs-root=1 log=1 data-persist=2 exec-log=1 apfs-boot-shim=1`.
 
@@ -123,19 +123,17 @@ the seed path). `[userdata]` block with the window LBAs after M3; no per-unit va
 
 All steps from a `fastboot boot` RAM image, cable connected, owner present.
 
-1. **M2, `native-ufs-probe=1..2`:** map, read CAP/VER/HCS/IS, MCQ enable bit, doorbells, HW_VERSION, DME_GET of the
-   gear. No command issued. Pass: HCS ready, doorbells idle, MCQ off (or a clean refusal), HS-G5 x2.
-2. **M2, probe 3:** NOP/TUR/READ CAPACITY on 6 LUNs, block size 4096 on LUN 0, GPT names match `sgdisk -p` from the
-   RAM maintenance image.
-3. **M3a, read-only reads:** hash a known range of `linux_rootfs` (and a raw range of LUN 0) in XNU and compare with
+Controller adoption and LUN checks use the root transport with `native-ufs-diagnostics=1`, alongside host GPT validation.
+
+1. **M3a, read-only reads:** hash a known range of `linux_rootfs` (and a raw range of LUN 0) in XNU and compare with
    the same range hashed on Ubuntu. Read throughput at QD 1/8/32 vs Linux (UniXNU's ufs.md performance section is the
    reference method).
-4. **M3b, partition change** (RAM maintenance image, not XNU): shrink `linux_data`, create the macOS partition(s), write
+2. **M3b, partition change** (RAM maintenance image, not XNU): shrink `linux_data`, create the macOS partition(s), write
    the APFS containers built by the VM recipes, verify SHA-256; rollback = `RESTORE-20261110.md` scenario C (GPT
    backup reload per LUN, `partx -u`, diff `sgdisk -p` against `gpt.txt`, restore partitions).
-5. **M3c, root from UFS:** `native-ufs-root=1`, Data still from the RAM seed. Then `data-persist=1` (window proof),
+3. **M3c, root from UFS:** `native-ufs-root=1`, Data still from the RAM seed. Then `data-persist=1` (window proof),
    then `=2`. Pass: a file written in macOS survives a reboot, Ubuntu's `linux_rootfs`/`linux_data` hashes unchanged.
-6. **Soak:** the 13T record has "a UFS read timed out after 297989 reads" (`oneplus13t.toml:176-182`): run a long
+4. **Soak:** the 13T record has "a UFS read timed out after 297989 reads" (`oneplus13t.toml:176-182`): run a long
    read soak (e.g. 1 M reads) and check timeout handling (abort + retry, not panic).
 
 Fail-safe: everything before M3b is read-only by construction (`reportWriteProtection` true, writes refused); a hang or
@@ -149,10 +147,10 @@ publish; the RAM root keeps booting.
 ## 10. Open questions
 
 1. Does piano's UEFI UFSDxe (stock binary in the pinned Mu platform) leave the controller in SDB or MCQ mode, and with
-   doorbells idle at ExitBootServices? → M2 probe 1. If MCQ: can the HLOS switch MCQ off and re-enable SDB without a
+   doorbells idle at ExitBootServices? If MCQ: can the HLOS switch MCQ off and re-enable SDB without a
    host reset (which would need the PHY cold path)?
 2. Does Gunyah leave stream 0x60 in bypass for the HLOS, so ShengUfs's SMMU pass-through write works? (sheng: yes;
-   SM8750 13T: yes by inference from the host-verified record.) → M2.
+   SM8750 13T: yes by inference from the host-verified record.)
 3. One partition with windows or three GPT entries? Decide with the image recipes before M3b.
 4. The 13T read timeout after ~300 k reads: is it fixed in b11de87 ("8 concurrent commands, Linux-ufshcd-like
    queueing" per the 27.3 note) or SM8750-specific? → read ShengUfs history; soak at M3a.

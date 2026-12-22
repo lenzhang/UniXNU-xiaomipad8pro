@@ -43,7 +43,7 @@ static const char *xblFindPartition (uint8_t *scratch, uint8_t &foundLun, uint64
     if (hostScsi (lun, capacityCmd, sizeof capacityCmd, true, 8, 500000, &scsi) != kIOReturnSuccess)
       return "READ-CAPACITY";
     const uint8_t *capacity = ufsSlot (0).data;
-    if (getBe32 (capacity + 4) != kXblBlock || getBe32 (capacity) != backup) return "GPT-capacity";
+    if (loadBe32 (capacity + 4) != kXblBlock || loadBe32 (capacity) != backup) return "GPT-capacity";
 
     if (hostRead4k (lun, entries, blocks, scratch) != kIOReturnSuccess ||
         rootCrc32 (scratch, count * entrySize) != entriesCrc) return "GPT-array";
