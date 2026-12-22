@@ -60,7 +60,14 @@ struct HttRx {
   uint64_t refillBus[kRxRefillEntries] = {};
   uint8_t *refillVa[kRxRefillEntries] = {};   // level 8 reads the received frames out of them
   DmaCache refillCache;
+  DmaCache refillNativeCache;
+  bool refillNative[kRxRefillEntries] = {};
+  bool refillWaiting[kRxRefillEntries] = {};
+  uint16_t refillGeneration[kRxRefillEntries] = {};
   uint16_t refillSlot[kRxRefillEntries] = {}; // buffer cookie -> the slot of its last post
+  uint16_t refillWait[kRxRefillEntries] = {};
+  uint32_t refillWaitHead = 0, refillWaitCount = 0;
+  bool refillDeferred = false, refillDirty = false;
   uint64_t statusBus[kRxRadios][kRxMonStatusEntries] = {};
   uint8_t *statusVa[kRxRadios][kRxMonStatusEntries] = {};
   uint32_t statusSlotBuffer[kRxRadios][kRxMonStatusEntries] = {};   // status ring slot -> which of its buffers sits there
@@ -298,30 +305,89 @@ inline uint32_t httRefillFree(const HttRx &rx)
   return r.entries - 1 - used;
 }
 
-// Buffer `buffer` (its cookie) into the refill ring again. A duplicate completion
-// cannot queue a second copy while the first post is still waiting for firmware.
+constexpr uint32_t kRxRefillIndexBits = 11;
+static_assert(kRxRefillEntries == 1u << kRxRefillIndexBits);
+
+inline uint32_t httRefillCookie(const HttRx &rx, uint32_t buffer)
+{
+  return ((uint32_t(rx.refillGeneration[buffer]) << kRxRefillIndexBits) | buffer) & kRxBufCookieMask;
+}
+
+inline uint32_t httRefillIndex(uint32_t cookie) { return cookie & (kRxRefillEntries - 1); }
+
+inline bool httRefillOwns(const HttRx &rx, uint32_t cookie, uint64_t bus)
+{
+  const uint32_t buffer = httRefillIndex(cookie);
+  return buffer < kRxRefillEntries - 1 && !rx.refillWaiting[buffer] && bus && bus == rx.refillBus[buffer] &&
+         cookie == httRefillCookie(rx, buffer);
+}
+
+inline DmaCache httRefillCache(const HttRx &rx, uint32_t buffer)
+{
+  return rx.refillNative[buffer] ? rx.refillNativeCache : rx.refillCache;
+}
+
+inline void httRefillFlush(HttRx &rx)
+{
+  if (!rx.refillDirty) return;
+  if (rx.refillDeferred) dmaCacheBarrier();
+  httdetail::publishRefillHead(rx.ring[kHttRefill]);
+  rx.refillDirty = false;
+}
+
+inline bool httRefillStillQueued(const HttRx &rx, uint32_t buffer, uint32_t tail)
+{
+  using namespace httdetail;
+  const HttRing &r = rx.ring[kHttRefill];
+  const uint32_t slot = rx.refillSlot[buffer];
+  const bool queued = tail <= r.ours ? (tail <= slot && slot < r.ours) : (slot >= tail || slot < r.ours);
+  return queued && httRefillIndex(get32(r.va + slot * r.entryWords * 4 + 4) >> kRxBufCookieShift) == buffer;
+}
+
+inline void httWriteRefill(HttRx &rx, uint32_t buffer)
+{
+  using namespace httdetail;
+  HttRing &r = rx.ring[kHttRefill];
+  if (rx.refillNative[buffer]) ++rx.refillGeneration[buffer];
+  putBuffer(r.va + r.ours * r.entryWords * 4, rx.refillBus[buffer], rx.rbm, httRefillCookie(rx, buffer));
+  rx.refillSlot[buffer] = uint16_t(r.ours);
+  r.ours = (r.ours + 1) % r.entries;
+  rx.refillDirty = true;
+  ++rx.refillPosted;
+}
+
+// A full refill ring leaves the buffer host-owned until the next tail advance.
+// A duplicate completion cannot enqueue a second copy of it.
 inline bool httRefillPost(HttRx &rx, uint32_t buffer)
 {
   using namespace httdetail;
   HttRing &r = rx.ring[kHttRefill];
-  if (buffer >= kRxRefillEntries - 1 || !r.planned || !r.entries) return false;
+  if (buffer >= kRxRefillEntries - 1 || !r.planned || !r.entries || rx.refillWaiting[buffer]) return false;
   const uint32_t tail = r.announced ? slotOf(r, load(r.tail)) : 0;
-  const uint32_t next = (r.ours + 1) % r.entries;
-  if (next == tail) return false;
-  const uint32_t slot = rx.refillSlot[buffer];
-  const bool queued = tail <= r.ours ? (tail <= slot && slot < r.ours) : (slot >= tail || slot < r.ours);
-  if (queued) {
-    const uint32_t info = get32(r.va + slot * r.entryWords * 4 + 4);
-    if (((info >> kRxBufCookieShift) & kRxBufCookieMask) == buffer) return false;
+  if (httRefillStillQueued(rx, buffer, tail)) return false;
+  if ((r.ours + 1) % r.entries == tail) {
+    rx.refillWait[(rx.refillWaitHead + rx.refillWaitCount) % kRxRefillEntries] = uint16_t(buffer);
+    ++rx.refillWaitCount;
+    rx.refillWaiting[buffer] = true;
+    return false;
   }
-  putBuffer(r.va + r.ours * r.entryWords * 4, rx.refillBus[buffer], rx.rbm, buffer);
-  rx.refillSlot[buffer] = uint16_t(r.ours);
-  r.ours = next;
-  publishRefillHead(r);
-  ++rx.refillPosted;
+  httWriteRefill(rx, buffer);
+  if (!rx.refillDeferred) httRefillFlush(rx);
   return true;
 }
 
+inline void httRefillRetry(HttRx &rx, uint32_t tail)
+{
+  HttRing &r = rx.ring[kHttRefill];
+  while (rx.refillWaitCount && (r.ours + 1) % r.entries != tail) {
+    const uint32_t buffer = rx.refillWait[rx.refillWaitHead];
+    rx.refillWaitHead = (rx.refillWaitHead + 1) % kRxRefillEntries;
+    --rx.refillWaitCount;
+    rx.refillWaiting[buffer] = false;
+    httWriteRefill(rx, buffer);
+  }
+  httRefillFlush(rx);
+}
 // The newest peer map for an address and a device, or null.
 inline const HttPeerMap *httPeerMapOf(const HttRx &rx, uint32_t vdevId, const uint8_t *mac)
 {
@@ -345,6 +411,7 @@ inline void httTurn(HttRx &rx)
   if (refill.announced) {
     const uint32_t tail = slotOf(refill, load(refill.tail));
     rx.refillTaken = tail;   // how far the firmware has read (it wraps only after the whole ring)
+    if (rx.refillWaitCount) httRefillRetry(rx, tail);
   }
   if (!rx.moOwned) {
     for (uint32_t radio = 0; radio < kRxRadios; ++radio) {

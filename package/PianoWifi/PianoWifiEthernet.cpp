@@ -168,7 +168,8 @@ class PianoWifiEthernet : public IOEthernetController {
   void takeScanList(IOService *wifi);
   // Both output models consume the packet. Success transfers the chain to the radio.
   int sendOutput(mbuf_t packet, uint64_t ticket = 0);
-  void receiveFrame(const uint8_t *frame, uint32_t length, bool batch);
+  bool receiveFrame(const uint8_t *frame, uint32_t length, bool batch, mbuf_t packet = nullptr);
+  static int netPacketInput(void *ctx, const uint8_t *frame, uint32_t length, void *packet, int batch);
   void flushRxBatch();
   static void netInput(void *ctx, const uint8_t *frame, uint32_t length);
   static void netBatchInput(void *ctx, const uint8_t *frame, uint32_t length);
@@ -305,36 +306,51 @@ void PianoWifiEthernet::netBatchInput(void *ctx, const uint8_t *frame, uint32_t 
   static_cast<PianoWifiEthernet *>(ctx)->receiveFrame(frame, length, true);
 }
 
-void PianoWifiEthernet::receiveFrame(const uint8_t *frame, uint32_t length, bool batch)
+int PianoWifiEthernet::netPacketInput(void *ctx, const uint8_t *frame, uint32_t length, void *packet, int batch)
 {
-  if (!fInterface || !frame || length < 14 || length > PIANO_WIFI_NET_FRAME_MAX) return;
-  // Copy synchronously: the radio worker reposts this DMA buffer as soon as the callback returns.
-  mbuf_t m = (!batch || fInterface->getIfnet()) ? allocatePacket(length) : nullptr;
-  if (m && mbuf_copyback(m, 0, length, frame, MBUF_DONTWAIT) != 0) {
-    freePacket(m);
+  return static_cast<PianoWifiEthernet *>(ctx)->receiveFrame(frame, length, batch != 0, static_cast<mbuf_t>(packet));
+}
+
+bool PianoWifiEthernet::receiveFrame(const uint8_t *frame, uint32_t length, bool batch, mbuf_t m)
+{
+  if (!fInterface || !frame || length < 14 || length > PIANO_WIFI_NET_FRAME_MAX) {
+    if (m) freePacket(m);
+    return false;
+  }
+  if (batch && !fInterface->getIfnet()) {
+    if (m) freePacket(m);
     m = nullptr;
+  } else if (!m) {
+    // A borrowed frame must be copied before the radio reposts its buffer.
+    m = allocatePacket(length);
+    if (m && mbuf_copyback(m, 0, length, frame, MBUF_DONTWAIT) != 0) {
+      freePacket(m);
+      m = nullptr;
+    }
   }
   if (batch) {
     const bool queued = m != nullptr;
     if (m) fInterface->inputPacket(m, length, IONetworkInterface::kInputOptionQueuePacket);
     if (fRxBatch.add(queued, length)) flushRxBatch();
-    return;
+    return queued;
   }
   if (!m) {
     ++fRxDrops;
-    return;
+    return false;
   }
+  const unsigned type = unsigned(frame[12] << 8 | frame[13]);
+  const bool group = frame[0] & 1;
   fInterface->inputPacket(m, length);
   skywalkIn(1, length);
   ++fRxFrames;
   if (fRxLogged < 6) {
     ++fRxLogged;
-    note("in: frame %llu, %u bytes, type %#06x, %s", fRxFrames, length, unsigned(frame[12] << 8 | frame[13]),
-         (frame[0] & 1) ? "group addressed" : "to us");
+    note("in: frame %llu, %u bytes, type %#06x, %s", fRxFrames, length, type, group ? "group addressed" : "to us");
   }
   // every 256 frames while the transfer warms up (the first 1024), every 65536 after: on pad1 (2026-12-12) the 256-frame
   // cadence put 3080 synchronous IOLog lines on the radio worker inside 70 s of bulk HE160 traffic.
   if (fRxFrames <= 1024 ? (fRxFrames & 255) == 0 : (fRxFrames & 65535) == 0) counters("frames in");
+  return true;
 }
 
 void PianoWifiEthernet::flushRxBatch()
@@ -810,7 +826,7 @@ bool PianoWifiEthernet::start(IOService *provider)
     return ifp ? ifnet_index(ifp) : 0;
   };
   const piano_wifi_net_rx_batch rx{&PianoWifiEthernet::netBatchInput, &PianoWifiEthernet::netBatchFinish};
-  const int rc = piano_wifi_net_attach_rx_batch(&client, &rx);
+  const int rc = piano_wifi_net_attach_packets(&client, &rx, &PianoWifiEthernet::netPacketInput);
   fAttached = rc == 0;
   // Without the preassignment bit the BSD name comes later, from configd (the counters' lines carry it): getUnitNumber() is 0
   // until then, which is why boot 10a's "en0 published" was taken for the BSD name it never had.

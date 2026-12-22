@@ -3,6 +3,7 @@
 #include "../WifiBa.h"
 #include "../WifiDp.h"
 #include "../WifiSmmuWindow.h"
+#include "../WifiRxPool.h"
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -403,6 +404,79 @@ static void testMappedTx()
   CHECK(returned[0] == 1 && returned[1] == 1 && dp.txFreeCount == kDpTxBuffers);
 }
 
+static void testRxLoans()
+{
+  Model m(true);
+  HttRx &rx = m.rx;
+  HttRing &refill = rx.ring[kHttRefill];
+  RxPacketPool pool;
+  unsigned owners[kRxSpareHigh + 1] = {};
+  unsigned allocations = 0, available = 1, unmaps = 0, loans = 0, copies = 0;
+  auto allocate = [&]() -> RxPacketPage {
+    if (allocations >= available) return {};
+    const unsigned index = allocations++;
+    return {&owners[index], m.cached + (index + 1) * iova::kPageBytes, 0x100000 + index * iova::kPageBytes};
+  };
+  auto install = [&](const RxPacketPage &page) {
+    pool.bank[0] = !pool.bank[0];
+    pool.posted[0] = page;
+    rx.refillVa[0] = page.data;
+    rx.refillBus[0] = page.pa;
+    rx.refillNative[0] = true;
+    rx.refillNativeCache = rx.refillCache;
+  };
+  auto unmap = [&](bool oldBank) { CHECK(oldBank != pool.bank[0]); ++unmaps; };
+  rx.refillDeferred = true;
+  CHECK(pool.needsRefill() && pool.refill(allocate) && pool.spareCount == 1);
+  // An arena completion promotes the slot but still uses the copy path.
+  CHECK(!pool.replaceForLoan(0, 64, 1, [](auto &) { return false; }, install, unmap));
+  CHECK(pool.posted[0].packet == &owners[0] && pool.spareCount == 0 && unmaps == 0);
+  ++copies;
+  CHECK(!pool.replaceForLoan(0, 64, 1, [](auto &) { return true; }, install, unmap));
+  CHECK(pool.posted[0].packet == &owners[0] && pool.retiredCount == 0);
+  ++copies;
+  available = kRxSpareHigh + 1;
+  CHECK(pool.refill(allocate) && pool.spareCount == kRxSpareHigh && !pool.needsRefill());
+  CHECK(!pool.replaceForLoan(0, 64, 9, [](auto &) { return false; }, install, unmap));
+  CHECK(pool.spareCount == kRxSpareHigh && unmaps == 0);
+  const auto oldBus = rx.refillBus[0];
+  const auto oldCookie = httRefillCookie(rx, 0);
+  CHECK(pool.replaceForLoan(0, 64, 9, [](auto &) { return true; }, install, unmap));
+  CHECK(pool.posted[0].packet == &owners[kRxSpareHigh] && pool.retiredCount == 1 && unmaps == 1 && owners[0] == 0);
+  *refill.tail = refill.ours * refill.entryWords;
+  const auto before = *refill.head;
+  CHECK(httRefillPost(rx, 0) && *refill.head == before);
+  httRefillFlush(rx);
+  CHECK(*refill.head != before && !httRefillOwns(rx, oldCookie, oldBus));
+  CHECK(httRefillOwns(rx, httRefillCookie(rx, 0), rx.refillBus[0]));
+  pool.drainRetired([&](const RxPacketLoan &loan) {
+    CHECK(loan.packet == &owners[0] && loan.length == 64 && loan.attachment == 9);
+    ++loans;
+  });
+  for (uint32_t i = 0; i < kRxSpareHigh - kRxSpareLow - 1; ++i)
+    CHECK(pool.replaceForLoan(0, 64, 9, [](auto &) { return true; }, install, unmap));
+  CHECK(pool.needsRefill() && pool.spareCount == kRxSpareLow);
+  CHECK(pool.refill(allocate) && pool.spareCount == kRxSpareLow);  // allocator exhausted
+  CHECK(pool.retiredCount == kRxSpareHigh - kRxSpareLow - 1 && loans == 1 && copies == 2);
+  // A failed TLB sync leaves retired pages on the driver side of the fence.
+  pool.releaseAfterFence([](void *owner) { ++*static_cast<unsigned *>(owner); });
+  pool.releaseAfterFence([](void *owner) { ++*static_cast<unsigned *>(owner); });
+  CHECK(owners[0] == 0);
+  ++owners[0];  // the stack may return its mbuf after the old DMA window is gone
+  for (unsigned returned : owners) CHECK(returned == 1);
+
+  // A postponed refill survives a full ring, with just one pending owner.
+  constexpr uint32_t buffer = 3;
+  rx.refillSlot[buffer] = uint16_t(refill.ours);
+  *refill.tail = ((refill.ours + 1) % refill.entries) * refill.entryWords;
+  CHECK(!httRefillPost(rx, buffer) && rx.refillWaitCount == 1);
+  CHECK(!httRefillPost(rx, buffer) && rx.refillWaitCount == 1);
+  const uint32_t tail = (refill.ours + 2) % refill.entries;
+  *refill.tail = tail * refill.entryWords;
+  httRefillRetry(rx, tail);
+  CHECK(rx.refillWaitCount == 0 && !rx.refillWaiting[buffer]);
+}
+
 int main()
 {
   for (bool cached : {false, true}) {
@@ -415,6 +489,7 @@ int main()
   testTxPublish();
   testTxOwnership();
   testMappedTx();
+  testRxLoans();
   Model widerLine(true, 128);
   CHECK(!widerLine.arena.cached && !widerLine.dp.txCache.line && !widerLine.rx.refillCache.line);
   Arena badPayload;

@@ -273,6 +273,7 @@ __attribute__((noinline)) void awdlPollMo(AwdlPass &pass, bool active, const pw_
                  ++reinjectedNow;
                  level8Deliver(kind, frame, length, ms);
                });
+  if (reinjectedNow) rxFlushLoans();
   if (reinjectedNow && gNetRxBatchTurn) level8FinishRxBatch(true);
 }
 

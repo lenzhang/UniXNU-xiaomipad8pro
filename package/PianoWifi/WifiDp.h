@@ -203,6 +203,7 @@ struct Dp {
   // has a flag of its own, so a buffer released there never ends nor begins a chain of REO2SW1's; the release entries carry no
   // continuation bit here, so that flag is never set. Cleared with the rest of the data path (renew, WifiHw.h).
   bool rxContinuationReo = false, rxContinuationRel = false;
+  uint32_t rxDeliveryBuffer = kRxRefillEntries;  // valid only during a REO/WBM Ethernet delivery
 
   DpRingActivity &activity(DpMsiRing ring) { return ringActivity[unsigned(ring)]; }
 };
@@ -1113,22 +1114,25 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
         continue;
       }
       const uint32_t cookie = cookieOf(e);
+      const uint32_t index = httRefillIndex(cookie);
       HttRx *rx = dp.rx;
       // The ring's chain memory follows every buffer entry, read or not: a first buffer the cookie check turns away, or one
       // without a mapping, began its MSDU all the same, so the buffer after it is never taken for a frame.
       const bool continuation = (msdu & kDpMsduContinuation) != 0;
-      if (!rx || cookie + 1 >= kRxRefillEntries || addrOf(e) != rx->refillBus[cookie]) {
+      if (!rx || !httRefillOwns(*rx, cookie, addrOf(e))) {
         dp.rxContinuationReo = continuation;
         ++dp.st.rxBadCookie;
         continue;
       }
-      RxBufferView buffer{rx->refillVa[cookie], rx->refillCache};
+      RxBufferView buffer{rx->refillVa[index], httRefillCache(*rx, index)};
+      dp.rxDeliveryBuffer = index;
       if (buffer.va)
         deliverBuffer(dp, buffer, continuation, dp.rxContinuationReo, deliver, observe, en0Dedup, nowMs,
                       en0Dedup ? &en0Dedup->amsduActiveReo : nullptr, en0Dedup ? &en0Dedup->amsduDropReo : nullptr);
       else dp.rxContinuationReo = continuation;
+      dp.rxDeliveryBuffer = kRxRefillEntries;
       // the buffer goes back into the refill ring whatever its frame was
-      if (httRefillPost(*rx, cookie)) ++dp.st.rxRecycled;
+      if (httRefillPost(*rx, index)) ++dp.st.rxRecycled;
       else ++dp.st.rxRecycleFull;
     }
     if (moved) {
@@ -1179,7 +1183,7 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
       auto takeBack = [&](const uint8_t *info) {
         const uint64_t bus = addrOf(info);
         const uint32_t cookie = cookieOf(info);
-        if (rx && bus && cookie + 1 < kRxRefillEntries && bus == rx->refillBus[cookie] && httRefillPost(*rx, cookie))
+        if (rx && httRefillOwns(*rx, cookie, bus) && httRefillPost(*rx, httRefillIndex(cookie)))
           ++dp.st.excBufRecycled;
         else if (bus)
           ++dp.st.excBufOther;
@@ -1231,12 +1235,13 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
     while (r.ours != head) {
       const uint8_t *e = r.va + r.ours * r.words * 4;
       const uint32_t cookie = cookieOf(e);
+      const uint32_t index = httRefillIndex(cookie);
       r.ours = (r.ours + 1) % r.entries;
       moved = true;
       ++seen;
       ++dp.st.relEntries;
       HttRx *rx = dp.rx;
-      const bool ours = rx && cookie + 1 < kRxRefillEntries && addrOf(e) == rx->refillBus[cookie];
+      const bool ours = rx && httRefillOwns(*rx, cookie, addrOf(e));
       // why it was released: info0 (word 2) the source (2:0), the receive DMA's push reason (18:17) and error (23:19), the
       // reorder unit's push reason (25:24) and error (30:26)
       const uint32_t info0 = get32(e + 8);
@@ -1249,9 +1254,9 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
       ++dp.st.relBySource[rec.source];
       if (rec.source == kDpRelSrcRxdma) ++dp.st.relRxdmaError[rec.rxdmaError];
       if (rec.source == kDpRelSrcReo) ++dp.st.relReoError[rec.reoError];
-      if (ours && rx->refillVa[cookie]) {
-        const uint8_t *va = rx->refillVa[cookie];
-        RxBufferView buffer{va, rx->refillCache};
+      if (ours && rx->refillVa[index]) {
+        const uint8_t *va = rx->refillVa[index];
+        RxBufferView buffer{va, httRefillCache(*rx, index)};
         buffer.syncThrough(kRxDescBytes);
         const uint32_t info5 = get16(va + kRxDescInfo5);
         rec.descRead = true;
@@ -1267,13 +1272,15 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
         if (rec.groupAddressed || (rec.info13 & kRxDescMcbc)) ++dp.st.relGroup;
         else ++dp.st.relUnicast;
         // The reorder unit may release group frames for which it has no queue. Apply the usual RX checks and deliver them.
+        dp.rxDeliveryBuffer = index;
         if (rec.source == kDpRelSrcReo && rec.reoPush == 0 && rec.reoError == kDpReoErrQueueAddrZero &&
             deliverBuffer(dp, buffer, false, dp.rxContinuationRel, deliver, observe, en0Dedup, nowMs,
                           en0Dedup ? &en0Dedup->amsduActiveRel : nullptr, en0Dedup ? &en0Dedup->amsduDropRel : nullptr))
           ++dp.st.relDelivered;
+        dp.rxDeliveryBuffer = kRxRefillEntries;
       }
       if (dp.st.relRecorded < kDpRelRecords) dp.st.rel[dp.st.relRecorded++] = rec;
-      if (ours && httRefillPost(*rx, cookie))
+      if (ours && httRefillPost(*rx, index))
         ++dp.st.relRecycled;
       else
         ++dp.st.relOther;
@@ -1284,6 +1291,7 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
     }
     record(DpMsiRing::rel3, head, tail, dpRingAdvance(tail, r.ours, r.entries));
   }
+  if (dp.rx) httRefillFlush(*dp.rx);
   if (irqs != dp.lastDpIrqs && !seen && !tclReaped) dp.emptyInterruptTurns = dp.emptyInterruptTurns + 1;
   dp.lastDpIrqs = irqs;
   return seen;
@@ -1432,14 +1440,15 @@ inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool d
     const uint64_t bus = addrOf(info);
     if (!bus) return;
     const uint32_t cookie = cookieOf(info);
-    if (cookie + 1 >= kRxRefillEntries || bus != rx->refillBus[cookie]) {
+    const uint32_t index = httRefillIndex(cookie);
+    if (!httRefillOwns(*rx, cookie, bus)) {
       ++st.errBadCookie;
       return;
     }
     ++st.errMsdus;
     const bool reinject = en0 && routed;
-    if ((deliverActive || reinject) && complete && rx->refillVa[cookie]) {
-      RxBufferView buffer{rx->refillVa[cookie], rx->refillCache};
+    if ((deliverActive || reinject) && complete && rx->refillVa[index]) {
+      RxBufferView buffer{rx->refillVa[index], httRefillCache(*rx, index)};
       buffer.syncThrough(kRxDescBytes);
       const uint8_t *va = buffer.va;
       const uint32_t info14 = get32(va + kRxDescInfo14);
@@ -1477,14 +1486,16 @@ inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool d
           ++st.errEn0DedupDropped;
         } else {
           const bool eapol = frame[12] == 0x88 && frame[13] == 0x8e;
+          dp.rxDeliveryBuffer = index;
           deliverEn0(eapol ? kDpRxEapol : kDpRxEthernet, frame, length);
+          dp.rxDeliveryBuffer = kRxRefillEntries;
           ++st.errEn0Reinjected;
         }
       } else if (deliverActive) {
         ++st.errDropped;
       }
     }
-    if (httRefillPost(*rx, cookie)) ++st.errRecycled;
+    if (httRefillPost(*rx, index)) ++st.errRecycled;
     else ++st.errRecycleFull;
   };
 
@@ -1571,6 +1582,7 @@ inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool d
     publishBarrier();
     httdetail::store(errors.tail, errors.ours * errors.entryWords);
   }
+  httRefillFlush(*rx);
   return seen;
 }
 

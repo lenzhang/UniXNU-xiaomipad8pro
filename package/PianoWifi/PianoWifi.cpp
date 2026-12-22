@@ -114,6 +114,7 @@
 #include "WifiPbl.h"
 #include "WifiProfile.h"
 #include "WifiRddm.h"
+#include "WifiRxPool.h"
 #include "WifiRegulatory.h"
 #include "WifiSmmuWindow.h"
 #include "WifiSta.h"
@@ -1763,6 +1764,8 @@ iova::Plan gIovaPlan;
 bool gIovaFenced;
 DpPacketCounters gDpPacketCounters;
 constexpr uint32_t kTxIovaPages = 2 * kDpTxBuffers;
+constexpr uint32_t kRxIovaPages = 2 * (kRxRefillEntries - 1);
+RxPacketPool gRxPool;
 uint64_t *gPacketLeaves;
 uint32_t gPacketIova;
 uint64_t gPacketPaLimit;
@@ -1774,6 +1777,13 @@ void packetPtes(uint32_t index, uint64_t first, uint64_t second)
   pte[0] = first;
   pte[1] = second;
   writeDmaCacheLines<false>(pte, 2 * sizeof(*pte), dmaCacheLineBytes());
+}
+
+void rxPacketPte(uint32_t buffer, bool bank, uint64_t desc)
+{
+  uint64_t *pte = gPacketLeaves + kTxIovaPages + 2 * buffer + unsigned(bank);
+  *pte = desc;
+  writeDmaCacheLines<false>(pte, sizeof(*pte), dmaCacheLineBytes());
 }
 
 bool packetIovaSync()
@@ -1807,7 +1817,7 @@ bool iovaWindow()
   const unsigned outputBits = iova::kPaBits[gIovaPlan.pasize];
   const uint32_t bytes = gArena.bytes;
   const uint32_t available = iova::kWindowEnd - kIovaWindowBase;
-  const uint32_t desired = kTxIovaPages * iova::kPageBytes;
+  const uint32_t desired = (kTxIovaPages + kRxIovaPages) * iova::kPageBytes;
   const uint32_t extra = bytes <= available - desired && gArgs.level >= 8 && (gArgs.l8 & kL8Rings) ? desired : 0;
   const uint64_t tableBytes = (iova::tableBytes(bytes + extra) + PAGE_SIZE - 1) & ~uint64_t(PAGE_SIZE - 1);
   // PIANOMEM-CONTIG: the SMMU walks the table by physical address: the level-2 and level-3 pages sit at tablePa + page * 4 KiB.
@@ -1886,6 +1896,64 @@ bool iovaWindow()
        smmuRead(0x800 + 4 * gIovaPlan.slot), smmuRead(0xc00 + 4 * gIovaPlan.slot),
        smmuRead(gIovaPlan.cb + iova::kCbSctlr));
   return true;
+}
+
+bool rxPacketDmaAvailable()
+{
+  return gArgs.level >= 8 && (gArgs.l8 & kL8Rings) && (!gArgs.iova || (gPacketLeaves && !gPacketSyncFailed));
+}
+
+RxPacketPage rxAllocatePacketPage()
+{
+  mbuf_t packet = nullptr;
+  if (mbuf_gethdr(MBUF_DONTWAIT, MBUF_TYPE_DATA, &packet)) return {};
+  if (mbuf_getcluster(MBUF_DONTWAIT, MBUF_TYPE_DATA, iova::kPageBytes, &packet) == 0) {
+    auto *data = static_cast<uint8_t *>(mbuf_datastart(packet));
+    const uint64_t pa = mbuf_data_to_physical(data);
+    const uint64_t limit = gIovaTable ? gPacketPaLimit : 1ull << 36;
+    if (pianoram::pageAligned(uintptr_t(data)) && mbuf_maxlen(packet) >= iova::kPageBytes &&
+        pianoram::pageManaged(pa) && iova::fitsPhysical(pa, iova::kPageBytes, limit)) {
+      writeDmaCacheLines<true>(data, kRxBufferBytes, dmaCacheLineBytes());
+      return {packet, data, pa};
+    }
+  }
+  mbuf_freem(packet);
+  return {};
+}
+
+void rxInstallPacketPage(HttRx &rx, uint32_t buffer, const RxPacketPage &page)
+{
+  const bool bank = !gRxPool.bank[buffer];
+  uint64_t bus = page.pa;
+  if (gPacketLeaves) {
+    rxPacketPte(buffer, bank, iova::pageDesc(page.pa));
+    bus = gPacketIova + uint64_t(kTxIovaPages + 2 * buffer + unsigned(bank)) * iova::kPageBytes;
+  }
+  gRxPool.bank[buffer] = bank;
+  gRxPool.posted[buffer] = page;
+  rx.refillVa[buffer] = page.data;
+  rx.refillBus[buffer] = bus;
+  rx.refillNative[buffer] = true;
+}
+
+void rxRefillPacketPool()
+{
+  if (rxPacketDmaAvailable() && gRxPool.refill(rxAllocatePacketPage))
+    DpPacketCounters::add(gDpPacketCounters.rxLowWater);
+}
+
+void rxPrimePacketRing(HttRx &rx)
+{
+  if (!rxPacketDmaAvailable() || rx.rbm != kRxBufRbmSw1) return;
+  rx.refillNativeCache.line = dmaCacheLineBytes();
+  rx.refillDeferred = true;
+  for (uint32_t index = 0; index < kRxRefillEntries - 1; ++index) {
+    const RxPacketPage page = rxAllocatePacketPage();
+    if (!page.packet) break;  // the arena buffers are already ready for the remaining entries
+    rxInstallPacketPage(rx, index, page);
+  }
+  rxRefillPacketPool();
+  dsb();  // the first HTT head may be published immediately after priming
 }
 
 bool fenceDmaWindow();
@@ -3810,7 +3878,10 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   gHttPlanned = false;
   if (wantRx) {
     gHttPlanned = httPlan(htt, gArena, (gArgs.l6pre & kPreRbmSw1) || (gArgs.level >= 8 && (gArgs.l8 & kL8RbmSw1)));
-    if (gHttPlanned) httFill(htt);
+    if (gHttPlanned) {
+      rxPrimePacketRing(htt);
+      httFill(htt);
+    }
     note("level 6: the receive rings: %s (a refill ring of %u buffers of %u bytes for the firmware, %u radio buffer rings of "
          "%u, an error ring of %u, %u status rings of %u buffers; the buffers return to %s)",
          gHttPlanned ? "planned and filled, announced after the first scan" : "not planned: the window has no room for them",
@@ -4334,6 +4405,24 @@ int sysctlDpState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   return SYSCTL_OUT(req, line, used < sizeof line ? used + 1 : sizeof line);
 }
 struct sysctl_oid gOidDpState;
+struct sysctl_oid gOidDpPackets;
+
+int sysctlDpPackets(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  if (req->newptr || !kauth_cred_issuser(kauth_cred_get())) return EPERM;
+  char line[448];
+  const auto &c = gDpPacketCounters;
+  const int n = snprintf(line, sizeof line,
+                         "tx_packets=%llu tx_direct=%llu tx_copies=%llu tx_bounce_bytes=%llu tx_descriptors=%llu "
+                         "tx_doorbells=%llu rx_loans=%llu rx_copies=%llu rx_low_water=%llu packet_tlb_sync_failures=%llu",
+                         (unsigned long long)c.read(c.txPackets), (unsigned long long)c.read(c.txDirect),
+                         (unsigned long long)c.read(c.txCopies), (unsigned long long)c.read(c.txBounceBytes),
+                         (unsigned long long)c.read(c.txDescriptors), (unsigned long long)c.read(c.txDoorbells),
+                         (unsigned long long)c.read(c.rxLoans), (unsigned long long)c.read(c.rxCopies),
+                         (unsigned long long)c.read(c.rxLowWater), (unsigned long long)c.read(c.packetSyncFailures));
+  return SYSCTL_OUT(req, line, size_t(n) < sizeof line ? size_t(n) + 1 : sizeof line);
+}
+
 struct sysctl_oid gOidTxStats;
 int sysctlTxStats(struct sysctl_oid *, void *, int, struct sysctl_req *req);
 
@@ -5072,6 +5161,15 @@ void registerPsSysctl()
   gOidDpState.oid_descr = "PianoWifi root DP state: ring entries reaped/work turns/head/tail, DP IRQs and empty IRQ turns";
   gOidDpState.oid_version = SYSCTL_OID_VERSION;
   sysctl_register_oid(&gOidDpState);
+  gOidDpPackets.oid_parent = &sysctl__machdep_children;
+  gOidDpPackets.oid_number = OID_AUTO;
+  gOidDpPackets.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gOidDpPackets.oid_name = "piano_wifi_dp_packets";
+  gOidDpPackets.oid_handler = sysctlDpPackets;
+  gOidDpPackets.oid_fmt = "A";
+  gOidDpPackets.oid_descr = "PianoWifi packet copies, DMA loans, refill events and TCL publications since boot";
+  gOidDpPackets.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&gOidDpPackets);
   if (gArgs.txStats) {
     gOidTxStats.oid_parent = &sysctl__machdep_children;
     gOidTxStats.oid_number = OID_AUTO;
@@ -5921,6 +6019,8 @@ void wifiDarkStart() { gWifiDarkIdle.start(pianodark::kSlotWifi, wifiDarkChanged
 IOLock *gPortLock;       // the 802.1X port: its client's unit, its requests, the keys
 piano_wifi_net_client gNetClient;
 piano_wifi_net_rx_batch gNetRxBatch;   // protected by gNetCallLock
+piano_wifi_net_packet_input gNetPacketInput;
+uint64_t gNetAttachment;
 bool gNetRxBatchTurn;                  // pinned for one dpPoll on the radio thread
 bool gNetAttached, gNetToldUp, gNetToldAny;
 uint32_t gNetSendDown, gNetSendFull, gNetSendSize, gNetSendOk;   // piano_wifi_net_send's answers (atomics)
@@ -6681,8 +6781,8 @@ void netTellSent()
 
 }  // namespace
 
-extern "C" int piano_wifi_net_attach_rx_batch(const struct piano_wifi_net_client *client,
-                                               const struct piano_wifi_net_rx_batch *rx)
+extern "C" int piano_wifi_net_attach_packets(const struct piano_wifi_net_client *client,
+                                              const struct piano_wifi_net_rx_batch *rx, piano_wifi_net_packet_input input)
 {
   if (!client || client->version != PIANO_WIFI_NET_VERSION || !client->input || !client->link) return EINVAL;
   if (rx && (!rx->input || !rx->finish)) return EINVAL;
@@ -6702,6 +6802,8 @@ extern "C" int piano_wifi_net_attach_rx_batch(const struct piano_wifi_net_client
   }
   gNetClient = *client;
   gNetRxBatch = rx ? *rx : piano_wifi_net_rx_batch{};
+  gNetPacketInput = input;
+  ++gNetAttachment;
   gNetAttached = true;
   const bool up = gNetLink.txData;
   uint8_t mac[6];
@@ -6710,6 +6812,12 @@ extern "C" int piano_wifi_net_attach_rx_batch(const struct piano_wifi_net_client
   client->link(client->ctx, up ? 1 : 0, mac);
   IOLockUnlock(gNetCallLock);
   return 0;
+}
+
+extern "C" int piano_wifi_net_attach_rx_batch(const struct piano_wifi_net_client *client,
+                                               const struct piano_wifi_net_rx_batch *rx)
+{
+  return piano_wifi_net_attach_packets(client, rx, nullptr);
 }
 
 extern "C" int piano_wifi_net_attach(const struct piano_wifi_net_client *client)
@@ -6727,6 +6835,7 @@ extern "C" void piano_wifi_net_detach(void *ctx)
     gNetAttached = false;
     gNetClient = piano_wifi_net_client{};
     gNetRxBatch = piano_wifi_net_rx_batch{};
+    gNetPacketInput = nullptr;
     if (gTransport) {
       IOLockLock(gTxLock);
       netQueueRelease(gTransport->txQueue, gTransport->txQueue.reservation);
@@ -7283,7 +7392,56 @@ void level8Selection()
        "TLVs at 0, 140 and 264, the frame at %u)", kRxDescBytes);
 }
 
-// One received frame: EAPOL to the port, everything else to en0 (while its link is up).
+__attribute__((noinline)) bool rxStageLoan(const uint8_t *frame, uint32_t length)
+{
+  HttRx *const rx = gDp.rx;
+  const uint32_t buffer = gDp.rxDeliveryBuffer;
+  if (!rx || buffer >= kRxRefillEntries - 1 || !rx->refillDeferred || !rxPacketDmaAvailable() ||
+      !gRxPool.spareCount || length > PIANO_WIFI_NET_FRAME_MAX)
+    return false;
+  const HttRing &refill = rx->ring[kHttRefill];
+  const uint32_t tail = httdetail::slotOf(refill, httdetail::load(refill.tail));
+  if (httRefillStillQueued(*rx, buffer, tail)) return false;
+  return gRxPool.replaceForLoan(buffer, length, gNetAttachment, [&](const RxPacketPage &old) {
+    mbuf_t packet = static_cast<mbuf_t>(old.packet);
+    const uint64_t offset = uintptr_t(frame) - uintptr_t(old.data);
+    if (offset > kRxBufferBytes || length > kRxBufferBytes - offset ||
+        mbuf_setdata(packet, const_cast<uint8_t *>(frame), length)) return false;
+    mbuf_pkthdr_setlen(packet, length);
+    return true;
+  }, [&](const RxPacketPage &page) {
+    rxInstallPacketPage(*rx, buffer, page);
+  }, [&](bool oldBank) {
+    if (gPacketLeaves) rxPacketPte(buffer, oldBank, 0);
+  });
+}
+
+__attribute__((noinline)) void rxFlushLoans()
+{
+  if (!gRxPool.retiredCount || gPacketSyncFailed) return;
+  // Flush replacements first. The old pages stay owned by the driver until
+  // the SMMU acknowledges retirement, even if the client has detached.
+  if (gDp.rx) httRefillFlush(*gDp.rx);
+  if (gPacketLeaves && !packetIovaSync()) return;
+  IOLockLock(gNetCallLock);
+  gRxPool.drainRetired([&](const RxPacketLoan &loan) {
+    mbuf_t packet = static_cast<mbuf_t>(loan.packet);
+    if (gNetAttached && gNetPacketInput && loan.attachment == gNetAttachment && !radioStopping()) {
+      const auto *frame = static_cast<const uint8_t *>(mbuf_data(packet));
+      if (gNetPacketInput(gNetClient.ctx, frame, loan.length, packet, gNetRxBatchTurn)) {
+        DpPacketCounters::add(gDpPacketCounters.rxLoans);
+        ++gL8.toEn0;
+      } else ++gL8.en0Dropped;
+    } else {
+      mbuf_freem(packet);
+      ++gL8.en0Dropped;
+    }
+  });
+  IOLockUnlock(gNetCallLock);
+  rxRefillPacketPool();
+}
+
+// EAPOL also has its own control-port consumer. Only en0 gets native mbufs.
 void level8Deliver(uint32_t kind, const uint8_t *frame, uint32_t length, uint64_t now)
 {
   stackMark();
@@ -7333,14 +7491,22 @@ void level8Deliver(uint32_t kind, const uint8_t *frame, uint32_t length, uint64_
     ++gL8.en0Dropped;
     return;
   }
+  if (gRxPool.retiredCount == kRxLoanBatch) rxFlushLoans();
   IOLockLock(gNetCallLock);
-  IOLockLock(gNetLock);
-  const bool attached = gNetAttached;
-  const piano_wifi_net_client client = gNetClient;
-  IOLockUnlock(gNetLock);
-  if (attached && client.input) {
-    if (gNetRxBatchTurn && gNetRxBatch.input) gNetRxBatch.input(client.ctx, frame, length);
-    else client.input(client.ctx, frame, length);
+  const bool staged = gNetAttached && gNetPacketInput && rxStageLoan(frame, length);
+  IOLockUnlock(gNetCallLock);
+  if (staged) return;
+  // Deliver any earlier loans before a copy from the same receive stream.
+  rxFlushLoans();
+  IOLockLock(gNetCallLock);
+  if (gNetAttached && gNetPacketInput) {
+    if (gNetPacketInput(gNetClient.ctx, frame, length, nullptr, gNetRxBatchTurn)) {
+      DpPacketCounters::add(gDpPacketCounters.rxCopies);
+      ++gL8.toEn0;
+    } else ++gL8.en0Dropped;
+  } else if (gNetAttached && gNetClient.input) {
+    if (gNetRxBatchTurn && gNetRxBatch.input) gNetRxBatch.input(gNetClient.ctx, frame, length);
+    else gNetClient.input(gNetClient.ctx, frame, length);
     ++gL8.toEn0;
   } else {
     ++gL8.en0Dropped;
@@ -7884,8 +8050,11 @@ bool level8Turn(uint64_t now, bool stopping = false)
   };
   DpRxDedup *const en0Dedup = gArgs.awdl ? awdlEn0Dedup(now) : nullptr;
   const bool reapAgain = dpDrain([&] {
-    return dpPoll(gDp, gChipIo, deliver, observe, &gMsix,
-                  rxDiagnostics && gL8.live && gSta.authorized ? &gL8.rxExceptions : nullptr, en0Dedup, now);
+    const uint32_t seen = dpPoll(gDp, gChipIo, deliver, observe, &gMsix,
+                                 rxDiagnostics && gL8.live && gSta.authorized ? &gL8.rxExceptions : nullptr, en0Dedup, now);
+    if (gRxPool.retiredCount) rxFlushLoans();
+    else if (seen && gDp.rx && gDp.rx->refillDeferred) rxRefillPacketPool();
+    return seen;
   }, [&] { return stopping || radioStopping(); });
   if (gNetRxBatchTurn || wasBatching) level8FinishRxBatch(gNetRxBatchTurn);
   if (gDp.st.txUnicastAcked != acked) connRecovered(gConnMonitor.receiveLiveness(now));
@@ -9650,6 +9819,7 @@ void releaseDmaWindow()
 {
   if (!gDmaBuffer) return;
   dpReleaseTxAfterFence(gDp);
+  gRxPool.releaseAfterFence([](void *packet) { mbuf_freem(static_cast<mbuf_t>(packet)); });
   gPacketLeaves = nullptr;
   gPacketIova = 0;
   gPacketPaLimit = 0;

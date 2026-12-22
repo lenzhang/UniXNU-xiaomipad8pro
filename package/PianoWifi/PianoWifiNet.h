@@ -62,6 +62,11 @@ struct piano_wifi_net_rx_batch {
 };
 int piano_wifi_net_attach_rx_batch(const struct piano_wifi_net_client *client,
                                   const struct piano_wifi_net_rx_batch *rx);
+/* Consumes the packet if supplied, including on drop. Otherwise frame is
+ * borrowed for a synchronous copy. Returns nonzero for an accepted input. */
+typedef int (*piano_wifi_net_packet_input)(void *ctx, const uint8_t *frame, uint32_t length, void *packet, int batch);
+int piano_wifi_net_attach_packets(const struct piano_wifi_net_client *client,
+                                 const struct piano_wifi_net_rx_batch *rx, piano_wifi_net_packet_input input);
 /* Returns when no callback of the client runs and none will start. Never call it from inside a callback. */
 void piano_wifi_net_detach(void *ctx);
 /* 0 queued, ENETDOWN (no link), ENOBUFS (the queue is full: the frame is dropped), EMSGSIZE (shorter than 14 bytes or longer
