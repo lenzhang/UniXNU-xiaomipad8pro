@@ -585,7 +585,7 @@ By default overlapping ranges with a writer also get a UCHE clean/invalidate.
 A single dispatch uses the preallocated ring slot and one Submit.
 
 Each render chunk submits its executable indirect buffers and names the buffer
-objects they can reach in the out-of-line pin table of ABI v4 Method 22
+objects they can reach in the out-of-line pin table of ABI v5 Method 22
 (`SubmitPins`). Chunking follows the queried connection pin ceiling, up to
 16,384 objects, and the executable IB limits. One submit can carry up to 128
 executable IBs. Each IB must fit the 20-bit PM4 length and its backing buffer.
