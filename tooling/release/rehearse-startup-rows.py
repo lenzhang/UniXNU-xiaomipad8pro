@@ -644,7 +644,9 @@ def supervise(command, env):
         os.close(lifetime)
         try:
             os.killpg(worker.pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
+            # macOS answers EPERM when only exited members remain. A live
+            # member is still caught by the drain check below.
             pass
         worker.wait()
         deadline = time.monotonic() + 5

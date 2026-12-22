@@ -6,6 +6,7 @@ import io
 import os
 from pathlib import Path
 import runpy
+import signal
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -208,6 +209,23 @@ printf '%s\\n' '--live done: ok'
                                          cwd=self.scratch, capture_output=True)
                 self.assertEqual(checked.returncode, expected, checked.stderr)
             payload.write_bytes(b'tampered')
+
+    def test_refused_group_signal_still_requires_a_drained_group(self):
+        real, groups = os.killpg, []
+
+        def refused(group, _signal):
+            groups.append(group)
+            raise PermissionError(1, 'Operation not permitted')
+
+        output = io.StringIO()
+        with patch.object(os, 'killpg', refused), redirect_stdout(output):
+            self.assertEqual(REHEARSAL['supervise'](['/usr/bin/true'], dict(os.environ)), 0)
+            self.assertIn('remaining: []', output.getvalue())
+            try:
+                with self.assertRaisesRegex(RuntimeError, 'failed to drain'):
+                    REHEARSAL['supervise'](['/bin/sh', '-c', '/bin/sleep 60 &'], dict(os.environ))
+            finally:
+                real(groups[-1], signal.SIGKILL)
 
 
 if __name__ == '__main__':
