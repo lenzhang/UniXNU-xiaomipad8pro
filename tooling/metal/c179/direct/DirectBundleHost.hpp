@@ -31,6 +31,8 @@ struct DirectHostStats {
     // primaries and batchedJobs counts jobs that ran several.
     unsigned renderJobs = 0, passes = 0, batchedJobs = 0;
     uint32_t fragmentDescriptor[7]{};
+    // CPU locks of an IOSurface that waited for a submitted job writing one of its imports.
+    unsigned surfaceLockWaits = 0;
 };
 
 struct DirectHostFenceEvent {
