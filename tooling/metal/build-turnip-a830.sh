@@ -335,4 +335,4 @@ for f in NativeAdrenoMetal libvulkan_freedreno.dylib; do
   echo "$f: $(codesign -dv --verbose=4 "$B/MacOS/$f" 2>&1 | sed -n 's/^CDHash=//p' | head -1) $(lipo -archs "$B/MacOS/$f") $(stat -f %z "$B/MacOS/$f") bytes"
 done
 grep -h 'frontend edit skipped' "$O/plugin/frontend-patch.log" || true
-echo "$O/NativeAdrenoMetal.bundle (Turnip on $(basename "$(dirname "$ABI")")/NativeAdrenoABI.h v4)"
+echo "$O/NativeAdrenoMetal.bundle (Turnip on $(basename "$(dirname "$ABI")")/NativeAdrenoABI.h v5)"
