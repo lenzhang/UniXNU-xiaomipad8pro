@@ -470,7 +470,7 @@ static unsigned threads()
     std::unique_ptr<Shell> shell(new Shell);
     shell->up();
     Shell &s=*shell;
-    constexpr unsigned Workers=6,Rounds=16,Held=24;   /* 144 at once: the registry grows while the others read it */
+    constexpr unsigned Workers=6,Rounds=16,Held=24,Growth=100;
     std::atomic<bool> working{true};
     std::atomic<unsigned> opened{0},orphaned{0},refused{0},jobs{0};
     std::thread gpu([&] {
@@ -498,6 +498,17 @@ static unsigned threads()
             (void)s.places.map().at(seen*Page);(void)s.submit.outstanding();(void)s.vm.mappedBytes();
             std::this_thread::yield();
         }
+    });
+    std::thread grower([&] {   /* more than one block of places at once: the registry grows while the others read it */
+        std::vector<std::unique_ptr<Connection>> held;
+        while(held.size()<Growth) {
+            std::unique_ptr<Connection> c(new Connection);
+            const IOReturn status=s.open(*c,Process);
+            if(status==kIOReturnNoResources) {++refused;break;}
+            CHECK(!status);++opened;held.push_back(std::move(c));
+            std::this_thread::yield();
+        }
+        for(auto &c:held)CHECK(!s.close(*c,0));
     });
     std::vector<std::thread> workers;
     for(unsigned w=0;w<Workers;++w)workers.emplace_back([&,w] {
@@ -534,17 +545,18 @@ static unsigned threads()
         }
     });
     for(auto &w:workers)w.join();
+    grower.join();
     working=false;
     gpu.join();tick.join();reader.join();
     cp.completeAll();
     s.reap();
     CHECK(s.reaped==orphaned && s.places.peak()<=s.places.map().count());
 #ifdef ADRENO830_MACOS
-    CHECK(opened==Workers*Rounds*Held && !refused && !s.places.refused() && s.places.reached()>64);
+    CHECK(opened==Workers*Rounds*Held+Growth && !refused && !s.places.refused() && s.places.reached()>64);
 #endif
     s.down();
     std::printf("open, submit, close, reap, trim and readers on %u threads: %u connections, %u jobs, %u died with work in flight; ",
-        Workers*2+3,opened.load(),jobs.load(),orphaned.load());
+        Workers*2+4,opened.load(),jobs.load(),orphaned.load());
     return opened;
 }
 

@@ -835,10 +835,9 @@ int main()
         "intervals, empty, past the issued fence, a kernel fence unknown, kept after retirement, forgotten after 64 and by a new "
         "attachment, more than 64 refused) and the stamp source passed through\n",historyCases);
     std::printf("PASS: %u execbuf cases over software SMMU/CP peers: exact framed IB packet and fence with no SMMU access, cache "
-        "maintenance or TLBI on submit; 9 pre-reference refusals; %u job slots (a pool of %u for any range) and Busy only with work in "
+        "maintenance or TLBI on submit; 9 pre-reference refusals; a pool of job slots for any range and Busy only with work in "
         "flight; ring-full retry within 200 ms; teardown waits; halt/recover/resume; the hang's culprit range by fence (never a passed "
-        "or poisoned job); poisoned-commit retention; lock hooks\n",cases,unsigned(NativeAdrenoSubmitJobs),
-        unsigned(NativeAdrenoSubmitPoolJobs));
+        "or poisoned job); poisoned-commit retention; lock hooks\n",cases);
 }
 /* Physical-page maintenance (imported BOs): record it; no host page is touched. */
 /* Host double: the page attribute change of user BOs has no host equivalent (no host page is touched). */
