@@ -213,27 +213,40 @@ __attribute__((noinline)) bool wowDrain(WowTransition &t, uint64_t until)
   });
 }
 
+__attribute__((noinline)) bool wowSendDataProbe()
+{
+  ConnProbeTarget target;
+  IOLockLock(gNetCallLock);
+  const uint32_t ifindex = gNetAttached && gNetClient.ifindex ? gNetClient.ifindex(gNetClient.ctx) : 0;
+  IOLockUnlock(gNetCallLock);
+  return piano_wifi_probe_route(ifindex, target.source, target.gateway) && target.arp() && connSendArp(target);
+}
+
 __attribute__((noinline)) bool wowValidate(WowTransition &t, uint64_t until)
 {
   if (!wowStationLive(t.generation) || gSta.seq != t.seq || gSta.saq.txPn != t.saQueryPn) return false;
   // Use the existing directed AP liveness probe and the matched completion.
   // An idle station owes no unsolicited RX packet after wake.
   t.peerData = false;
+  const uint64_t dataGrace = wowSendDataProbe() ? nowMs() + 35 : 0;
+  bool acked = false;
   uint32_t attempts = 0;
   const bool alive = wowWait(until, [&] {
     if (!wowStationLive(t.generation) || t.keyTraffic) return -1;
-    if (!gWowProbe && attempts < 2) {
+    if (!gWowProbe && !acked && attempts < 2) {
       gWowProbe = connSendApProbe(false);
       if (gWowProbe) ++attempts;
     }
     linkPump(gLink, nowMs());
     wowPollDp(t);
-    if (t.peerData || (gWowProbeDone && gWowProbeStatus == kWmiMgmtTxStatusOk)) return 1;
     if (gWowProbeDone) {
+      acked = gWowProbeStatus == kWmiMgmtTxStatusOk;
       gWowProbe = 0;
       gWowProbeDone = false;
     }
-    return 0;
+    // Give the AP a chance to report class-3 loss after a data probe.
+    // Restoring a TCP-only, IPv6-only or idle link requires no ARP reply.
+    return dpTxIdle(gDp) && (t.peerData || (acked && nowMs() >= dataGrace)) ? 1 : 0;
   });
   gWowProbe = 0;
   gWowProbeDone = false;
@@ -280,12 +293,12 @@ __attribute__((noinline)) WowStep wowRunStage(WowTransition &t, WowStep step, bo
     case WowStep::DdrDrop:
       // M3 has stopped device access to DDR. A failed release may leave the
       // vote in place. Restore an affirmative floor before allowing DMA.
-      if (pcieDdrFloor(0) != kIOReturnSuccess) note("WoW DDR floor release unconfirmed");
+      if (gDdrFloor.pending && pcieDdrFloor(0) != kIOReturnSuccess) note("WoW DDR floor release unconfirmed");
       ok = true;
       break;
     case WowStep::DdrRestore:
       do {
-        ok = pcieDdrFloor(gArgs.ddrFloorKbps) == kIOReturnSuccess;
+        ok = !gArgs.ddrFloorKbps || pcieDdrFloor(gArgs.ddrFloorKbps) == kIOReturnSuccess;
         if (!ok) IOSleep(5);
       } while (!ok && !wowTerminal() && nowMs() < until);
       break;

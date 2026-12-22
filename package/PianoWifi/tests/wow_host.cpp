@@ -110,7 +110,8 @@ struct RadioModel {
   Dp dp;
   NetQueue queued;
   RxPacketPool rx;
-  Packet pendingTx, parkedTx, loanToStack, loanToRetire, rxPosted, rxSpare;
+  Packet pendingTx, parkedTx, loanToStack, loanToRetire, rxPosted, previousRx, rxSpare;
+  bool stackOwnsLoan = false;
   std::array<WowStep, 20> ran = {};
   unsigned stages = 0;
   bool firmwareBusy = false, nackOnce = false, apLost = false, staleKeys = false, joining = false, fenced = false;
@@ -146,6 +147,13 @@ struct RadioModel {
     dp.txFreePacket = Packet::release;
     assert(netQueuePut(queued, &parkedTx, 60, false));
     assert(netQueueReserve(queued, 7));
+    rx.posted[1] = {&loanToStack, nullptr, 1};
+    rx.spare[0] = {&previousRx, nullptr, 2};
+    rx.spareCount = 1;
+    assert(rx.replaceForLoan(1, 60, 1, [](const auto &) { return true; },
+                             [&](const auto &p) { rx.posted[1] = p; }, [](bool) {}));
+    rx.drainRetired([&](const auto &loan) { stackOwnsLoan = loan.packet == &loanToStack; });
+    assert(stackOwnsLoan && !loanToStack.releases);
     rx.posted[0] = {&loanToRetire, nullptr, 1};
     rx.spare[0] = {&rxPosted, nullptr, 2};
     rx.spareCount = 1;
@@ -176,7 +184,7 @@ struct RadioModel {
         control(link, 7);
         ++naps;
         assert(link.wow.suspend == WowReply::Nack);
-        if (firmwareBusy) return s;
+        if (firmwareBusy) return WowStep::FirmwareRefused;
         link.wow.suspend = WowReply::Waiting;
       }
       control(link, 6);
@@ -235,10 +243,11 @@ struct RadioModel {
     dpReleaseTxAfterFence(dp);
     rx.releaseAfterFence(Packet::release);
     rx.releaseAfterFence(Packet::release);
+    netQueueRelease(queued, queued.reservation);
     while (netQueueCount(queued)) Packet::release(netQueueTake(queued).packet);
     assert(pendingTx.releases == 1 && parkedTx.releases == 1);
-    assert(loanToRetire.releases == 1 && rxPosted.releases == 1 && rxSpare.releases == 1);
-    assert(!loanToStack.releases);
+    assert(loanToRetire.releases == 1 && rxPosted.releases == 1 && previousRx.releases == 1 && rxSpare.releases == 1);
+    assert(stackOwnsLoan && !loanToStack.releases);
   }
 
   WowStep cycle(WowStep fail = WowStep::Count)
@@ -283,7 +292,7 @@ void testCycles()
   assert(joining->cycle() == WowStep::Admission && !joining->stages && joining->cold == 1);
   auto refused = std::make_unique<RadioModel>();
   refused->firmwareBusy = true;
-  assert(refused->cycle() == WowStep::SuspendAck && !refused->writes);
+  assert(refused->cycle() == WowStep::FirmwareRefused && !refused->writes);
   auto lost = std::make_unique<RadioModel>();
   lost->apLost = true;
   assert(lost->cycle() == WowStep::AccessPoint && !lost->apReceipt);

@@ -3548,9 +3548,14 @@ bool systemSleepPending()
   return __atomic_load_n(&gSleeps, __ATOMIC_ACQUIRE) != handled;
 }
 
+bool stationStopRequested()
+{
+  return __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE) || gUserControl.radioStop();
+}
+
 bool radioStopping()
 {
-  return __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE) || systemSleepPending() || gUserControl.radioStop();
+  return stationStopRequested() || systemSleepPending();
 }
 
 bool scanPowerAvailable()
@@ -6195,7 +6200,7 @@ int sysctlCurrentJoin(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 // polled by the front end, which emits the corresponding BSD events.
 extern "C" int piano_wifi_assoc_radio_usable(void)
 {
-  return __atomic_load_n(&gRadioUsable, __ATOMIC_SEQ_CST) && !radioStopping() ? 1 : 0;
+  return __atomic_load_n(&gRadioUsable, __ATOMIC_ACQUIRE) && !stationStopRequested() ? 1 : 0;
 }
 
 extern "C" uint64_t piano_wifi_assoc_scan_epoch(void)
@@ -6330,7 +6335,9 @@ extern "C" int piano_wifi_assoc_snapshot_v7(struct piano_wifi_assoc_snapshot *ou
     user = gUserControl.read();
     IOLockUnlock(gProfileLock);
   } else user = gUserControl.read();
-  const bool canceled = radioStopping() || !(user & WifiUserControl::kJoin);
+  // WoW closes hardware admission while preserving the published link.
+  // The ladder publishes loss if it has to tear this association down.
+  const bool canceled = __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE) || !(user & WifiUserControl::kJoin);
   const bool nativeStation = request.consumed && request.generation == station.join_generation;
   const uint32_t nativeResult = request.result(nowMs());
   const bool hideStation = canceled || !gUserControl.allowed(user) ||
@@ -9253,6 +9260,10 @@ int level7(IOService *owner)
     if (systemSleepPending() && !stopping && !__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE)) {
       if (wowSleep(owner, generation)) continue;
       if (gWowResetRequired) {
+        // Mark the public station down before notifying the network stack.
+        // Leave the ambiguous endpoint to the pin and DMA fence.
+        staStop(gSta, nowMs(), 300);
+        __atomic_store_n(&gRadioUsable, 0u, __ATOMIC_RELEASE);
         stoppedOnRequest = true;
         break;
       }
