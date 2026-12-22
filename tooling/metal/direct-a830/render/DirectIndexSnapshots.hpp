@@ -3,20 +3,22 @@
 
 #include "DirectRenderEngine.hpp"
 
+#include <dispatch/dispatch.h>
 #include <algorithm>
 #include <bit>
 #include <cstring>
 #include <mutex>
+#include <new>
 
 namespace piano::a830::render {
 
-class IndexSnapshotPool {
+class IndexSnapshotPool : public std::enable_shared_from_this<IndexSnapshotPool> {
 public:
     static constexpr size_t min_block = 64 * 1024;
     static constexpr size_t max_block = 4 * 1024 * 1024;
 
-    explicit IndexSnapshotPool(size_t capacity = 16 * 1024 * 1024)
-        : capacity_(capacity) { idle_.reserve(capacity / min_block); }
+    explicit IndexSnapshotPool(size_t capacity = 16 * 1024 * 1024, bool defer_releases = false)
+        : capacity_(capacity), defer_releases_(defer_releases) { idle_.reserve(capacity / min_block); }
 
     struct Block {
         RenderBuffer buffer;
@@ -36,7 +38,8 @@ public:
             }
             if (best != idle_.end()) {
                 auto buffer = std::move(*best);
-                *best = std::move(idle_.back());
+                if (best != idle_.end() - 1)
+                    *best = std::move(idle_.back());
                 idle_.pop_back();
                 return {std::move(buffer), true};
             }
@@ -62,10 +65,33 @@ public:
         }
     }
 
-    void recycle(RenderBuffer buffer) noexcept
+    void recycle(std::vector<Block> blocks) noexcept
     {
-        std::lock_guard lock(mutex_);
-        idle_.push_back(std::move(buffer)); // Each pooled block reserved at least min_block.
+        size_t spill_bytes = 0;
+        {
+            std::lock_guard lock(mutex_);
+            for (auto& block : blocks) {
+                if (block.pooled)
+                    idle_.push_back(std::move(block.buffer));
+                else
+                    spill_bytes = std::min(max_block, spill_bytes + std::min(max_block, size_t(block.buffer.size())));
+            }
+        }
+        // Release spill BOs together. Bound deferred memory and release
+        // immediately under sustained pressure, outside the pool lock.
+        if (!defer_releases_ || !spill_bytes || spill_bytes >= max_block ||
+            releasing_.exchange(true, std::memory_order_acq_rel))
+            return;
+        auto* spill = new (std::nothrow) Spill{shared_from_this(), std::move(blocks)};
+        if (!spill) {
+            releasing_.store(false, std::memory_order_release);
+            return;
+        }
+        dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), spill, [](void* work) {
+            std::unique_ptr<Spill> pending(static_cast<Spill*>(work));
+            pending->blocks.clear();
+            pending->pool->releasing_.store(false, std::memory_order_release);
+        });
     }
 
     struct Stats { size_t high_water_bytes, fallbacks; };
@@ -76,7 +102,13 @@ public:
     }
 
 private:
+    struct Spill {
+        std::shared_ptr<IndexSnapshotPool> pool;
+        std::vector<Block> blocks;
+    };
     const size_t capacity_;
+    const bool defer_releases_;
+    std::atomic<bool> releasing_{false};
     mutable std::mutex mutex_;
     std::vector<RenderBuffer> idle_;
     size_t reserved_ = 0, high_water_ = 0, fallbacks_ = 0;
@@ -91,17 +123,12 @@ public:
     static constexpr size_t alignment = 64;
 
     explicit IndexSnapshots(std::shared_ptr<IndexSnapshotPool> pool) : pool_(std::move(pool)) {}
-    ~IndexSnapshots()
-    {
-        for (auto& block : blocks_)
-            if (block.pooled)
-                pool_->recycle(std::move(block.buffer));
-    }
+    ~IndexSnapshots() { pool_->recycle(std::move(blocks_)); }
 
     static size_t add_hint(size_t hint, size_t bytes)
     {
         constexpr size_t cap = IndexSnapshotPool::max_block;
-        return std::min(cap, hint + aligned(std::min(cap, bytes)));
+        return bytes > cap ? std::max(hint, IndexSnapshotPool::min_block) : std::min(cap, hint + aligned(bytes));
     }
 
     struct Snapshot { BufferView view; uint32_t max_index; };
@@ -121,7 +148,8 @@ public:
             if (size <= IndexSnapshotPool::max_block)
                 capacity = std::bit_ceil(std::max({size, next_capacity_,
                                                   std::min(hint, IndexSnapshotPool::max_block)}));
-            blocks_.reserve(blocks_.size() + 1);
+            if (blocks_.size() == blocks_.capacity())
+                blocks_.reserve(std::max(size_t(1), blocks_.size() * 2));
             try {
                 blocks_.push_back(pool_->acquire(capacity, allocate));
             } catch (const std::exception&) {
@@ -131,7 +159,8 @@ public:
                 // This block can still be safely held until retirement.
                 blocks_.push_back(pool_->acquire(size, allocate));
             }
-            next_capacity_ = std::min(capacity, IndexSnapshotPool::max_block / 2) * 2;
+            if (size <= IndexSnapshotPool::max_block)
+                next_capacity_ = std::min(capacity, IndexSnapshotPool::max_block / 2) * 2;
             offset = 0;
         }
         auto view = blocks_.back().buffer.suballocate(offset, size, shared_from_this());
