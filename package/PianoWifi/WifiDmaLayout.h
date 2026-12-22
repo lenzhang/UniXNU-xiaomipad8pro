@@ -5,9 +5,18 @@
 #include "WifiConnMonitor.h"
 #include "WifiDp.h"
 #include "WifiRddm.h"
+#include "WifiSmmuWindow.h"
 #include "WifiSta.h"
 
 namespace pianowifi {
+
+constexpr uint32_t kTxIovaPages = 2 * kDpTxBuffers;
+constexpr uint32_t kRxIovaPages = 2 * (kRxRefillEntries - 1);
+
+constexpr uint32_t packetIovaBytes(uint32_t level, uint32_t l8)
+{
+  return level >= 8 && (l8 & kL8Rings) ? (kTxIovaPages + kRxIovaPages) * iova::kPageBytes : 0;
+}
 
 struct DmaConfig {
   uint32_t level = 0;

@@ -34,9 +34,12 @@ and the NPU daily set (D1 2026-12-16: piano-cdsp=1 piano-fastrpc=1 piano-fastrpc
 """
 
 import importlib.util
+import os
 import re
+import shlex
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -133,6 +136,19 @@ class M2SleepArgs(unittest.TestCase):
     def test_wifi_firmware_suspend_is_default(self):
         self.assertNotIn('piano-wifi-sleepoff', self.names)
         self.assertIn('piano-wifi-sleepoff', self.record['builder']['--drop-arg'])
+
+    def test_wifi_default_iova_attach(self):
+        # The governed prune can omit a token whose compiled default matches
+        # the installed base. Model the effective profile in that case.
+        base = dict(word.split('=', 1) for word in self.base if '=' in word)
+        flags = [self.names.get(name, [base[name]])[0] for name in ('piano-wifi', 'piano-wifi-iova', 'piano-wifi-l8')]
+        wifi = REPO / 'package/PianoWifi'
+        with tempfile.TemporaryDirectory() as scratch:
+            binary = Path(scratch) / 'profile_host'
+            subprocess.run([*shlex.split(os.environ.get('CXX', 'c++')), '-std=c++20', '-Wall', '-Wextra', '-Werror',
+                            *shlex.split(os.environ.get('CXXFLAGS', '')), '-I', wifi, '-I', REPO / 'package/include',
+                            wifi / 'tests/profile_host.cpp', '-o', binary], check=True)
+            subprocess.run([binary, *flags], check=True)
 
     def test_no_duplicates(self):
         for line in (self.line, self.loader + ' ' + self.tail):

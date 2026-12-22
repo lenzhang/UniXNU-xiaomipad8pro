@@ -140,6 +140,20 @@ struct PacketRun {
   bool physicallyContiguous() const { return !page[1] || page[1] == page[0] + kPageBytes; }
 };
 
+// What the table translates an address of the window to (0 when it is not mapped): the self-check before the chip is given any
+// address of it, walked from the level-1 page to the leaf exactly as the bank walks it.
+inline uint64_t translate(const Window &w, uint64_t iova)
+{
+  if (!w.tables || iova >= kWindowEnd || w.tables[0] != tableDesc(w.tablePa + kPageBytes)) return 0;
+  const uint32_t slot = uint32_t(iova / kIovaBlockBytes);
+  const uint32_t first = w.base / kIovaBlockBytes;
+  if (slot < first || uint64_t(slot - first) * kIovaBlockBytes >= w.bytes) return 0;
+  const uint32_t page = 2 + slot - first;
+  if (w.tables[kTableEntries + slot] != tableDesc(w.tablePa + uint64_t(page) * kPageBytes)) return 0;
+  const uint64_t leaf = w.tables[page * kTableEntries + ((iova >> 12) & (kTableEntries - 1))];
+  return (leaf & 3) == kDescPage ? (leaf & kOutMask) | (iova & (kPageBytes - 1)) : 0;
+}
+
 // The window's leaves over the arena's pages: pageAt(offset) is the physical page behind each 4 KiB offset of the arena, or zero
 // when it is unusable. False when the table, the window or any page does not fit the rule: the window inside the first gigabyte
 // of the input space, 2 MiB aligned, a whole number of pages, and the table and every page inside the bank's output size.
@@ -166,22 +180,17 @@ inline bool buildWindow(Window &w, uint64_t *tables, uint64_t tablePa, uint32_t 
   for (uint32_t i = 0; uint64_t(i) * kIovaBlockBytes < total; ++i)
     tables[kTableEntries + first + i] = tableDesc(tablePa + uint64_t(2 + i) * kPageBytes);
   tables[0] = tableDesc(tablePa + kPageBytes);
-  w = {tables, tablePa, base, total};
+  const Window candidate{tables, tablePa, base, total};
+  // Walk the table before publishing it. Only the arena is leased, and
+  // packet slots start unmapped until the driver installs their pages.
+  for (uint32_t off = 0; off < bytes; off += kPageBytes) {
+    const uint64_t want = pageAt(off);
+    if (!want || translate(candidate, uint64_t(base) + off) != want) return false;
+  }
+  for (uint32_t off = bytes; off < total; off += kPageBytes)
+    if (translate(candidate, uint64_t(base) + off)) return false;
+  w = candidate;
   return true;
-}
-
-// What the table translates an address of the window to (0 when it is not mapped): the self-check before the chip is given any
-// address of it, walked from the level-1 page to the leaf exactly as the bank walks it.
-inline uint64_t translate(const Window &w, uint64_t iova)
-{
-  if (!w.tables || iova >= kWindowEnd || w.tables[0] != tableDesc(w.tablePa + kPageBytes)) return 0;
-  const uint32_t slot = uint32_t(iova / kIovaBlockBytes);
-  const uint32_t first = w.base / kIovaBlockBytes;
-  if (slot < first || uint64_t(slot - first) * kIovaBlockBytes >= w.bytes) return 0;
-  const uint32_t page = 2 + slot - first;
-  if (w.tables[kTableEntries + slot] != tableDesc(w.tablePa + uint64_t(page) * kPageBytes)) return 0;
-  const uint64_t leaf = w.tables[page * kTableEntries + ((iova >> 12) & (kTableEntries - 1))];
-  return (leaf & 3) == kDescPage ? (leaf & kOutMask) | (iova & (kPageBytes - 1)) : 0;
 }
 
 // The chip's address for an offset in the window (0 when it is outside what was mapped).

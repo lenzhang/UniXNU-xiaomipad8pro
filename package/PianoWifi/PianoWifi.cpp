@@ -1752,8 +1752,6 @@ IOBufferMemoryDescriptor *gIovaTable;
 iova::Plan gIovaPlan;
 bool gIovaFenced;
 DpPacketCounters gDpPacketCounters;
-constexpr uint32_t kTxIovaPages = 2 * kDpTxBuffers;
-constexpr uint32_t kRxIovaPages = 2 * (kRxRefillEntries - 1);
 RxPacketPool gRxPool;
 uint64_t *gPacketLeaves;
 uint32_t gPacketIova;
@@ -1809,8 +1807,11 @@ bool iovaWindow()
   const unsigned outputBits = iova::kPaBits[gIovaPlan.pasize];
   const uint32_t bytes = gArena.bytes;
   const uint32_t available = iova::kWindowEnd - kIovaWindowBase;
-  const uint32_t desired = (kTxIovaPages + kRxIovaPages) * iova::kPageBytes;
-  const uint32_t extra = bytes <= available - desired && gArgs.level >= 8 && (gArgs.l8 & kL8Rings) ? desired : 0;
+  const uint32_t extra = packetIovaBytes(gArgs.level, gArgs.l8);
+  if (bytes > available || extra > available - bytes) {
+    note("iova: %u KiB of leased DMA and %u KiB of packet IOVA exceed the input window", bytes >> 10, extra >> 10);
+    return false;
+  }
   const uint64_t tableBytes = (iova::tableBytes(bytes + extra) + PAGE_SIZE - 1) & ~uint64_t(PAGE_SIZE - 1);
   // PIANOMEM-CONTIG: the SMMU walks the table by physical address: the level-2 and level-3 pages sit at tablePa + page * 4 KiB.
   IOBufferMemoryDescriptor *table = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
@@ -1837,26 +1838,15 @@ bool iovaWindow()
                                    [lease](uint32_t off) { return dmaPage(lease, off); }, extra)) {
     table->complete();
     table->release();
-    note("iova: the window (%#x + %u MiB over %u leased pages) does not fit the rule", kIovaWindowBase, bytes >> 20,
-         bytes / uint32_t(PAGE_SIZE));
+    note("iova: cannot build or verify the window at %#x (%u KiB leased DMA, %u KiB packet IOVA)",
+         kIovaWindowBase, bytes >> 10, extra >> 10);
     return false;
   }
-  note("iova: window %#x + %u MiB -> %u leased 4 KiB pages (first %#llx), table %llu KiB at %#llx; SMMU groups %u banks %u pages "
-       "%u: %s slot %u bank %u (output %u bits)",
-       window.base, window.bytes >> 20, window.bytes / uint32_t(PAGE_SIZE), (unsigned long long)dmaPage(lease, 0),
+  note("iova: window %#x: %u KiB over %u leased 4 KiB pages (first %#llx), %u KiB reserved packet IOVA, "
+       "table %llu KiB at %#llx; SMMU groups %u banks %u pages %u: %s slot %u bank %u (output %u bits)",
+       window.base, bytes >> 10, bytes / iova::kPageBytes, (unsigned long long)dmaPage(lease, 0), extra >> 10,
        (unsigned long long)(tableBytes >> 10), (unsigned long long)tablePa, gIovaPlan.groups, gIovaPlan.banks, gIovaPlan.pages,
        gIovaPlan.reuse ? "the stream's own" : "free", gIovaPlan.slot, gIovaPlan.bank, outputBits);
-  // The self-check before the chip is given any of these addresses: every page of the window translates to where the lease's
-  // page really is.
-  for (uint32_t off = 0; off < window.bytes; off += uint32_t(PAGE_SIZE)) {
-    const uint64_t at = uint64_t(window.base) + off;
-    const uint64_t want = dmaPage(lease, off);
-    if (want && iova::translate(window, at) == want) continue;
-    note("iova: the table does not translate %#llx: the window is not usable", (unsigned long long)at);
-    table->complete();
-    table->release();
-    return false;
-  }
   cleanToPoc(words, size_t(tableBytes));
   gIovaTable = table;
   gIovaFenced = false;
