@@ -235,6 +235,11 @@ from BCM2837's EL0 synchronous entry while retaining the installed 24 MHz
 timebase. It uses the kernel's virtual counter and checks the sleep offsets
 around each sample. Pending ASTs, active exception tracing, timebase
 validation and other ratios run through the ordinary exception handler.
+Run `python3 tooling/k27/test-piano-timebase-fasttrap.py "$XNU"` to assemble
+the staged vector and exercise clock and tracing cases on the host. Build
+`tooling/k27/piano-timebase-probe.c` for the installed system to measure
+both clocks and compare same-boot offset intervals with synchronous
+exception tracing active and inactive.
 
 ### PFZ and EL0 speculation restrictions
 
