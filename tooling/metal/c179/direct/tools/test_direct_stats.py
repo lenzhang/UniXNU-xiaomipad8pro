@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""The Direct statistics dump parser against a dump from the host bundle case dm-127, and the dump's
+"""The Direct statistics dump parser against a dump from the host bundle case dm-175, and the dump's
 keys against the table in docs/drivers/gpu-userspace.md ("Direct statistics on demand")."""
 
 import re
@@ -13,7 +13,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import direct_stats  # noqa: E402
 
-FIXTURE = HERE / "fixtures" / "direct_stats" / "dm127-host.txt"
+FIXTURE = HERE / "fixtures" / "direct_stats" / "dm175-host.txt"
 DOCS = HERE.parents[4] / "docs" / "drivers" / "gpu-userspace.md"
 COMMON = {"v", "pid", "proc", "group"}
 

@@ -258,7 +258,7 @@ log show --last 2m --style compact --info \
 | submit | `command_buffers` | command buffers created |
 | end | `lines` `truncated` | group lines in this dump; 1 when a group was left out (an allocation or lock failed while it was collected), else 0 |
 
-The host bundle case `dm-127` posts the notification in its own process, checks every group, and prints a dump.
+The host bundle case `dm-175` posts the notification in its own process, checks every group, and prints a dump.
 
 ## Historical GPU bring-up
 

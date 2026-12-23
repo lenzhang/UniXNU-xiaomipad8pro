@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-// dm-128: the driver's CPU cost on a draw-heavy replay, the measure that the always-on statistics
+// dm-176: the driver's CPU cost on a draw-heavy replay, the measure that the always-on statistics
 // (W-103, W-107) must not move. A frame is four render passes of 128 draws, each draw after a
 // vertex offset and a small fragment constant, as the compositor's frames are; frames are encoded,
 // committed and waited for one after another on one queue. It prints, per frame, the encoding
@@ -9,7 +9,7 @@
 // warm-up frames). The case also runs on a bundle without the statistics, so it uses only Metal.
 #include <sys/resource.h>
 
-static void dm128(id<MTLDevice> device, char** argv)
+static void dm176(id<MTLDevice> device, char** argv)
 {
     auto shaders = library(device, argv[2]);
     auto pipeline = renderPipeline(device, shaders, MTLPixelFormatBGRA8Unorm, false, false, false);
@@ -23,7 +23,7 @@ static void dm128(id<MTLDevice> device, char** argv)
     auto vertex = [device newBufferWithLength:2 * sizeof(vertices) options:shared];
     std::memcpy(vertex.contents, vertices.data(), sizeof(vertices));
     std::memcpy(static_cast<char*>(vertex.contents) + sizeof(vertices), vertices.data(), sizeof(vertices));
-    require(pipeline && queue && target && vertex, "dm128 setup");
+    require(pipeline && queue && target && vertex, "dm176 setup");
     constexpr unsigned kPasses = 4, kDraws = 128, kWarmup = 4;
     const char* framesText = getenv("DM128_FRAMES");
     const unsigned frames = framesText && atoi(framesText) > 0 ? unsigned(atoi(framesText)) : 24;
@@ -46,7 +46,7 @@ static void dm128(id<MTLDevice> device, char** argv)
                 desc.colorAttachments[0].loadAction = pass ? MTLLoadActionLoad : MTLLoadActionClear;
                 desc.colorAttachments[0].storeAction = MTLStoreActionStore;
                 auto enc = [cb renderCommandEncoderWithDescriptor:desc];
-                require(enc != nil, "dm128 render encoder");
+                require(enc != nil, "dm176 render encoder");
                 [enc setRenderPipelineState:pipeline];
                 [enc setVertexBuffer:vertex offset:0 atIndex:0];
                 for (unsigned draw = 0; draw < kDraws; ++draw) {
@@ -62,7 +62,7 @@ static void dm128(id<MTLDevice> device, char** argv)
             [cb waitUntilCompleted];
             const uint64_t process1 = processCpuNs();
             const uint64_t wall1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-            require(cb.status == MTLCommandBufferStatusCompleted && !cb.error, "dm128 frame completed");
+            require(cb.status == MTLCommandBufferStatusCompleted && !cb.error, "dm176 frame completed");
             if (frame < kWarmup)
                 continue;
             encodeNs.push_back(thread1 - thread0);
@@ -81,7 +81,7 @@ static void dm128(id<MTLDevice> device, char** argv)
         return sum;
     };
     const double draws = double(kPasses) * kDraws;
-    printf("dm-128: frames=%u draws_per_frame=%u encode_ns_per_draw_p50=%.1f encode_us_per_frame_p50=%.1f "
+    printf("dm-176: frames=%u draws_per_frame=%u encode_ns_per_draw_p50=%.1f encode_us_per_frame_p50=%.1f "
            "process_cpu_us_per_frame_p50=%.1f process_cpu_us_per_frame_mean=%.1f wall_us_per_frame_p50=%.1f\n",
            frames, unsigned(draws), double(median(encodeNs)) / draws, double(median(encodeNs)) / 1e3,
            double(median(processNs)) / 1e3, double(total(processNs)) / 1e3 / frames, double(median(wallNs)) / 1e3);
