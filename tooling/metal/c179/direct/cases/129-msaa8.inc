@@ -49,6 +49,7 @@ static void dm129(id<MTLDevice> device, char** argv)
     auto shaders = library(device, argv[2]);
     auto queue = [device newCommandQueue];
     require(shaders && queue, "dm129 library and queue");
+    require([device supportsTextureSampleCount:8], "dm129 device answers 8 samples");
     const auto texture = [&](MTLPixelFormat format, NSUInteger samples) {
         auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
                                                                         width:16 height:16 mipmapped:NO];
@@ -88,6 +89,8 @@ static void dm129(id<MTLDevice> device, char** argv)
             auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
             require(encoder != nil, "dm129 8x render encoder");
             [encoder setRenderPipelineState:pipeline];
+            const std::array<float, 18> vertices{};
+            [encoder setVertexBytes:vertices.data() length:sizeof(vertices) atIndex:0];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [encoder endEncoding];
             finish(commands);
