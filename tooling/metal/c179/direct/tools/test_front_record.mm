@@ -201,11 +201,14 @@ static void testForeignAndWritableTrigger()
     writeTrigger(dir, "token=t2\n", 0666);
     r.pollSoonForTest();
     CHECK(!r.attach([FakeCommandBuffer new], [FakeQueue new]), "a group/world-writable trigger starts nothing");
+    writeTrigger(dir, "token=t3\n", 0200);
+    r.pollSoonForTest();
+    CHECK(!r.attach([FakeCommandBuffer new], [FakeQueue new]), "a trigger the process cannot read starts nothing");
     writeTrigger(dir, "seconds=3\n");
     r.pollSoonForTest();
     CHECK(!r.attach([FakeCommandBuffer new], [FakeQueue new]), "a trigger without token= starts nothing");
     CHECK(!exists(output(dir, "t1")) && !exists(output(dir, "t2")), "no output");
-    std::printf("ok 1 foreign-owner, writable and token-less triggers: refused\n");
+    std::printf("ok 1 foreign-owner, writable, unreadable and token-less triggers: refused\n");
 }
 
 static void testPlantedOutput()

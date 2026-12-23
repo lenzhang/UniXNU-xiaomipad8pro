@@ -11,7 +11,7 @@
 // for the process. The path is logged once (subsystem com.unixnu.piano.direct, category record).
 // Trigger: DIR/piano-frontend-record.<program> (getprogname()). It counts only when, opened relative to the directory
 // with O_NOFOLLOW | O_NONBLOCK and checked with fstat on that descriptor, it is a regular file owned by root and not
-// writable by group or others, and it names a capture token: `token=T [seconds=N] [max_mb=M]` (T: 1..32 of
+// writable by group or others (mode 0644: the process must read it), and it names a capture token: `token=T [seconds=N] [max_mb=M]` (T: 1..32 of
 // [A-Za-z0-9_-]; seconds 1..120, default 10; max_mb 1..256, default 32). Only root creates it (sudo).
 // One capture per token: the output DIR/piano-frontend-record.<program>.<T>.pfr is created with
 // O_CREAT | O_EXCL | O_NOFOLLOW, mode 0600, so a token already used (by this process or an earlier one), a planted
@@ -196,8 +196,15 @@ private:
             return;
         }
         const int fd = openat(dirFd_, trigger_, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0)
-            return;   // none (ENOENT), or a symlink (ELOOP): not a trigger
+        if (fd < 0) {
+            // None (ENOENT), or not one: a symlink (ELOOP), unreadable for this user (EACCES); said once per cause.
+            if (errno != ENOENT && errno != openErrno_)
+                os_log(log_, "frontend-record: ignored %{public}s: cannot open it (errno %d; a symlink, or not "
+                             "readable for this user: create it mode 0644)", trigger_, errno);
+            openErrno_ = errno == ENOENT ? 0 : errno;
+            return;
+        }
+        openErrno_ = 0;
         struct stat st {};
         char text[256] = {};
         const bool regular = fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
@@ -521,7 +528,7 @@ private:
     char name_[160] = {};
     char usedToken_[33] = {};
     os_log_t log_ = nullptr;
-    int dirFd_ = -1, fd_ = -1;
+    int dirFd_ = -1, fd_ = -1, openErrno_ = 0;
     bool active_ = false, directoryFailed_ = false, exitHook_ = false;
     uint64_t nextPoll_ = 0, start_ = 0, end_ = 0, cap_ = 0, bytes_ = 0, lines_ = 0, seenKey_ = 0;
     uint32_t nextEncoder_ = 0, firstEncoder_ = 0, nextObject_ = 0, errors_ = 0;

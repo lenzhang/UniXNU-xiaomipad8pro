@@ -35,8 +35,9 @@ atomic load and a clock read per command buffer, one `openat` a second. A plugin
    - in doubt: the recorder logs `frontend-record: trigger DIR/piano-frontend-record.PROGRAM` once per process, at its
      first command buffer: `log show --last boot --style compact --predicate 'subsystem == "com.unixnu.piano.direct" AND category == "record"'`.
 2. Create the trigger as root with a new token (1 to 32 of `A-Z a-z 0-9 _ -`):
-   `sudo sh -c 'umask 077; printf "token=ws1 seconds=10 max_mb=32\n" > "DIR/piano-frontend-record.WindowServer"'`.
-   It counts only as a regular root-owned file not writable by group or others (no symlink, no FIFO). One capture per
+   `sudo sh -c 'umask 022; printf "token=ws1 seconds=10 max_mb=32\n" > "DIR/piano-frontend-record.WindowServer"'`.
+   It counts only as a regular root-owned file not writable by group or others (no symlink, no FIFO); mode 0644, as
+   the process (here `_windowserver`) must read it. One capture per
    token: the same token again, also after a restart of the process, records nothing; use a new token for the next
    capture. Defaults 10 s and 32 MiB; at most 120 s and 256 MiB per capture, 512 MiB per DIR and boot.
 3. Wait N + 2 s, then:
