@@ -12,6 +12,7 @@
 // points on pixel corners; lines get a small pixel allowance (end-point rules differ between GPUs).
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <IOSurface/IOSurface.h>
 #include <math.h>
 #include <mach/mach_time.h>
 #include <stdio.h>
@@ -146,8 +147,8 @@ static id<MTLTexture> target(MTLPixelFormat f, int w, int h) {
   return tex2d(f, w, h, 1, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, 1);
 }
 
-// copy a single-sample texture (level, slice) to a shared buffer and append its canonical float RGBA to gRaw
-static NSString *readColor(id<MTLTexture> t, int level, int slice, BOOL rawBytes) {
+// copy a single-sample texture (level, slice, 3D depth plane z) to a shared buffer and append its canonical float RGBA to gRaw
+static NSString *readColorZ(id<MTLTexture> t, int level, int slice, int z, BOOL rawBytes) {
   const Fmt *F = fmtOf(t.pixelFormat);
   if (!F) return @"readback of an unknown format";
   int w = (int)MAX(1, t.width >> level), h = (int)MAX(1, t.height >> level);
@@ -156,7 +157,7 @@ static NSString *readColor(id<MTLTexture> t, int level, int slice, BOOL rawBytes
   memset(b.contents, 0xA5, size);
   id<MTLCommandBuffer> cb = [Q commandBuffer];
   id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
-  [be copyFromTexture:t sourceSlice:slice sourceLevel:level sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+  [be copyFromTexture:t sourceSlice:slice sourceLevel:level sourceOrigin:MTLOriginMake(0, 0, z) sourceSize:MTLSizeMake(w, h, 1)
              toBuffer:b destinationOffset:0 destinationBytesPerRow:bpr destinationBytesPerImage:size];
   [be endEncoding];
   NSString *e = finish(cb);
@@ -177,6 +178,8 @@ static NSString *readColor(id<MTLTexture> t, int level, int slice, BOOL rawBytes
   gH = 1;
   return nil;
 }
+
+static NSString *readColor(id<MTLTexture> t, int level, int slice, BOOL rawBytes) { return readColorZ(t, level, slice, 0, rawBytes); }
 
 static NSString *readDepthStencil(id<MTLTexture> t, BOOL depth) {
   MTLPixelFormat f = t.pixelFormat;
@@ -2200,6 +2203,241 @@ static void famIcb(void) {
 
 // ---------------------------------------------------------------------------------------------------------------------------
 
+// ---- attach: render into ONE subresource (mip level, array slice, cube face, 3D depth plane) of a texture whose every
+// subresource holds a known pattern, then read back EVERY subresource. A write that lands on the wrong level, slice or plane,
+// or with the wrong pitch (the attachment address class the host bundle checks only as PM4 fields), shows anywhere in the file.
+static void famAttach(void) {
+  MTLPixelFormat af[] = {MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA16Float, MTLPixelFormatR32Float, MTLPixelFormatRGB10A2Unorm};
+  MTLTextureType tt[] = {MTLTextureType2D, MTLTextureType2DArray, MTLTextureTypeCube, MTLTextureType3D};
+  const char *tn[] = {"2d", "array", "cube", "3d"};
+  // (level, slice or plane) render targets per type
+  static const int T2D[][2] = {{0, 0}, {1, 0}, {2, 0}, {3, 0}};
+  static const int TARR[][2] = {{0, 0}, {0, 3}, {1, 2}, {2, 1}};
+  static const int TCUBE[][2] = {{0, 0}, {0, 1}, {0, 2}, {0, 3}, {0, 4}, {0, 5}, {1, 3}, {2, 5}};
+  static const int T3D[][2] = {{0, 0}, {0, 5}, {1, 3}, {2, 1}};
+  for (int f = 0; f < 4; f++)
+    for (int ty = 0; ty < 4; ty++) {
+      const int (*tg)[2] = ty == 0 ? T2D : ty == 1 ? TARR : ty == 2 ? TCUBE : T3D;
+      int ntg = ty == 2 ? 8 : 4;
+      for (int i = 0; i < ntg; i++) {
+        MTLPixelFormat pf = af[f];
+        MTLTextureType type = tt[ty];
+        int level = tg[i][0], sl = tg[i][1];
+        const Fmt *F = fmtOf(pf);
+        add([NSString stringWithFormat:@"attach.%s.%s.l%d.s%d", F->name, tn[ty], level, sl], ^NSString * {
+          int W = type == MTLTextureType3D ? 16 : 32, layers = type == MTLTextureType2DArray ? 4 : type == MTLTextureType3D ? 8 : 1;
+          int mips = 4;
+          NSString *err = nil;
+          id<MTLTexture> t = makeSourceTexture(pf, type, W, W, layers, mips, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, &err);
+          if (!t) return err;
+          PipeDesc pd = pipeDefault(pf);
+          id<MTLRenderPipelineState> p = mkpipe(&pd, &err);
+          if (!p) return err;
+          int w = MAX(1, W >> level);
+          MTLRenderPassDescriptor *rp = passColor(t, MTLLoadActionLoad, MTLClearColorMake(0, 0, 0, 0));
+          rp.colorAttachments[0].level = level;
+          if (type == MTLTextureType3D) rp.colorAttachments[0].depthPlane = sl; else rp.colorAttachments[0].slice = sl;
+          Vtx v[6];
+          quadGrad(v, w / 4, w / 4, w - w / 4, w - w / 4);
+          Uni u = uni(w, w);
+          id<MTLCommandBuffer> cb = [Q commandBuffer];
+          id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+          [re setRenderPipelineState:p];
+          [re setVertexBytes:v length:sizeof v atIndex:0];
+          [re setVertexBytes:&u length:sizeof u atIndex:1];
+          [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+          [re endEncoding];
+          NSString *e = finish(cb);
+          if (e) return e;
+          gTol = tolF(F->tol + 0.004f, 0);
+          int slices = type == MTLTextureTypeCube ? 6 : type == MTLTextureType2DArray ? layers : 1;
+          for (int m = 0; m < mips; m++) {
+            int planes = type == MTLTextureType3D ? MAX(1, layers >> m) : 1;
+            for (int s2 = 0; s2 < slices; s2++)
+              for (int z = 0; z < planes; z++)
+                if ((e = readColorZ(t, m, s2, z, NO))) return e;
+          }
+          return nil;
+        });
+      }
+    }
+}
+
+// ---- iosurf: textures over IOSurfaces (what Core Animation, video and the window server share): one-plane BGRA (aligned and
+// odd width), RGBA half float, and the two planes of a 420v (luma R8, chroma RG8 at half size). Each is rendered by the GPU and
+// read back both by a blit and by the CPU through the surface's own row pitch, or filled by the CPU and sampled by the GPU.
+static IOSurfaceRef mkSurface(int w, int h, uint32_t fourcc, int bpe, BOOL biplanar) {
+  NSMutableDictionary *d = [NSMutableDictionary dictionary];
+  d[(id)kIOSurfaceWidth] = @(w);
+  d[(id)kIOSurfaceHeight] = @(h);
+  d[(id)kIOSurfacePixelFormat] = @(fourcc);
+  if (!biplanar) {
+    size_t bpr = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, (size_t)w * bpe);
+    d[(id)kIOSurfaceBytesPerElement] = @(bpe);
+    d[(id)kIOSurfaceBytesPerRow] = @(bpr);
+    d[(id)kIOSurfaceAllocSize] = @(IOSurfaceAlignProperty(kIOSurfaceAllocSize, bpr * h));
+  } else {
+    size_t bpr0 = IOSurfaceAlignProperty(kIOSurfacePlaneBytesPerRow, (size_t)w), bpr1 = IOSurfaceAlignProperty(kIOSurfacePlaneBytesPerRow, (size_t)w);
+    size_t sz0 = IOSurfaceAlignProperty(kIOSurfacePlaneSize, bpr0 * h), sz1 = IOSurfaceAlignProperty(kIOSurfacePlaneSize, bpr1 * (h / 2));
+    d[(id)kIOSurfacePlaneInfo] = @[
+      @{(id)kIOSurfacePlaneWidth: @(w), (id)kIOSurfacePlaneHeight: @(h), (id)kIOSurfacePlaneBytesPerElement: @1,
+        (id)kIOSurfacePlaneBytesPerRow: @(bpr0), (id)kIOSurfacePlaneOffset: @0, (id)kIOSurfacePlaneSize: @(sz0)},
+      @{(id)kIOSurfacePlaneWidth: @(w / 2), (id)kIOSurfacePlaneHeight: @(h / 2), (id)kIOSurfacePlaneBytesPerElement: @2,
+        (id)kIOSurfacePlaneBytesPerRow: @(bpr1), (id)kIOSurfacePlaneOffset: @(sz0), (id)kIOSurfacePlaneSize: @(sz1)}];
+    d[(id)kIOSurfaceAllocSize] = @(IOSurfaceAlignProperty(kIOSurfaceAllocSize, sz0 + sz1));
+  }
+  return IOSurfaceCreate((__bridge CFDictionaryRef)d);
+}
+
+static id<MTLTexture> surfTex(IOSurfaceRef s, int plane, MTLPixelFormat f) {
+  int w = (int)IOSurfaceGetWidthOfPlane(s, plane), h = (int)IOSurfaceGetHeightOfPlane(s, plane);
+  if (!IOSurfaceGetPlaneCount(s)) { w = (int)IOSurfaceGetWidth(s); h = (int)IOSurfaceGetHeight(s); }
+  MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:NO];
+  d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+  d.storageMode = MTLStorageModeShared;
+  return [D newTextureWithDescriptor:d iosurface:s plane:plane];
+}
+
+// CPU view of a plane: rows of w pixels at the surface's own pitch, decoded like the GPU readback
+static void readSurfaceCPU(IOSurfaceRef s, int plane, const Fmt *F) {
+  BOOL planar = IOSurfaceGetPlaneCount(s) > 0;
+  int w = (int)(planar ? IOSurfaceGetWidthOfPlane(s, plane) : IOSurfaceGetWidth(s));
+  int h = (int)(planar ? IOSurfaceGetHeightOfPlane(s, plane) : IOSurfaceGetHeight(s));
+  size_t bpr = planar ? IOSurfaceGetBytesPerRowOfPlane(s, plane) : IOSurfaceGetBytesPerRow(s);
+  IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL);
+  const uint8_t *base = planar ? IOSurfaceGetBaseAddressOfPlane(s, plane) : IOSurfaceGetBaseAddress(s);
+  for (int y = 0; y < h; y++)
+    for (int x = 0; x < w; x++) {
+      float o[4];
+      decodePx(F, base + (size_t)y * bpr + (size_t)x * F->bpp, o);
+      [gRaw appendBytes:o length:sizeof o];
+    }
+  IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
+  gW += w * h;
+  gH = 1;
+}
+
+static void fillSurfaceCPU(IOSurfaceRef s, int plane, int bpp, int seed) {
+  BOOL planar = IOSurfaceGetPlaneCount(s) > 0;
+  int w = (int)(planar ? IOSurfaceGetWidthOfPlane(s, plane) : IOSurfaceGetWidth(s));
+  int h = (int)(planar ? IOSurfaceGetHeightOfPlane(s, plane) : IOSurfaceGetHeight(s));
+  size_t bpr = planar ? IOSurfaceGetBytesPerRowOfPlane(s, plane) : IOSurfaceGetBytesPerRow(s);
+  IOSurfaceLock(s, 0, NULL);
+  uint8_t *base = planar ? IOSurfaceGetBaseAddressOfPlane(s, plane) : IOSurfaceGetBaseAddress(s);
+  for (int y = 0; y < h; y++)
+    for (size_t k = 0; k < (size_t)w * bpp; k++) base[(size_t)y * bpr + k] = (uint8_t)((k * 29 + y * 53 + seed * 71 + 7) & 0xff);
+  IOSurfaceUnlock(s, 0, NULL);
+}
+
+static void famIOSurface(void) {
+  typedef struct { const char *name; uint32_t fourcc; MTLPixelFormat f; int bpe; int w, h; } SurfKind;
+  static const SurfKind K[] = {{"bgra", 'BGRA', MTLPixelFormatBGRA8Unorm, 4, 64, 48}, {"bgra.odd", 'BGRA', MTLPixelFormatBGRA8Unorm, 4, 37, 21},
+                               {"rgbahalf", 'RGhA', MTLPixelFormatRGBA16Float, 8, 40, 24}};
+  for (int k = 0; k < 3; k++) {
+    SurfKind sk = K[k];
+    add([NSString stringWithFormat:@"iosurf.%s.render", sk.name], ^NSString * {
+      IOSurfaceRef s = mkSurface(sk.w, sk.h, sk.fourcc, sk.bpe, NO);
+      if (!s) return @"unsupported: IOSurfaceCreate";
+      id<MTLTexture> t = surfTex(s, 0, sk.f);
+      if (!t) { CFRelease(s); return @"texture over the IOSurface failed"; }
+      NSString *err = nil;
+      PipeDesc pd = pipeDefault(sk.f);
+      id<MTLRenderPipelineState> p = mkpipe(&pd, &err);
+      if (!p) { CFRelease(s); return err; }
+      int x1 = sk.w & ~1, y1 = sk.h & ~1;   // quad on even corners inside the odd-sized surface
+      Vtx v[6];
+      quadGrad(v, 2, 2, x1 - 2, y1 - 2);
+      Uni u = uni(sk.w, sk.h);
+      id<MTLCommandBuffer> cb = [Q commandBuffer];
+      id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:passColor(t, MTLLoadActionClear, MTLClearColorMake(0.25, 0.5, 0.75, 1))];
+      [re setRenderPipelineState:p];
+      [re setVertexBytes:v length:sizeof v atIndex:0];
+      [re setVertexBytes:&u length:sizeof u atIndex:1];
+      [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+      [re endEncoding];
+      NSString *e = finish(cb);
+      if (!e) e = readColor(t, 0, 0, NO);
+      if (!e) readSurfaceCPU(s, 0, fmtOf(sk.f));
+      gTol = tolF(fmtOf(sk.f)->tol + 0.004f, 0);
+      CFRelease(s);
+      return e;
+    });
+    add([NSString stringWithFormat:@"iosurf.%s.sample", sk.name], ^NSString * {
+      IOSurfaceRef s = mkSurface(sk.w, sk.h, sk.fourcc, sk.bpe, NO);
+      if (!s) return @"unsupported: IOSurfaceCreate";
+      if (sk.f == MTLPixelFormatRGBA16Float) {   // finite halves only
+        IOSurfaceLock(s, 0, NULL);
+        uint8_t *b = IOSurfaceGetBaseAddress(s);
+        size_t bpr = IOSurfaceGetBytesPerRow(s);
+        for (int y = 0; y < sk.h; y++)
+          for (int x = 0; x < sk.w * 4; x++) { __fp16 hv = (__fp16)(((x * 7 + y * 3) % 17) / 16.0f); memcpy(b + y * bpr + x * 2, &hv, 2); }
+        IOSurfaceUnlock(s, 0, NULL);
+      } else {
+        fillSurfaceCPU(s, 0, sk.bpe, k);
+      }
+      id<MTLTexture> t = surfTex(s, 0, sk.f);
+      if (!t) { CFRelease(s); return @"texture over the IOSurface failed"; }
+      MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+      sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterNearest;
+      TUni tu = {(float)sk.w, (float)sk.h, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0};   // one target pixel per texel, centres on centres
+      gTol = tolF(fmtOf(sk.f)->tol + 0.001f, 0);
+      NSString *e = drawTextured(t, [D newSamplerStateWithDescriptor:sd], "fs_tex", tu, sk.w, sk.h);
+      CFRelease(s);
+      return e;
+    });
+  }
+  // the two planes of a 420v surface: luma R8 (w x h), chroma RG8 (w/2 x h/2), one allocation with the planes' own pitches
+  add(@"iosurf.420v.render", ^NSString * {
+    IOSurfaceRef s = mkSurface(64, 32, '420v', 1, YES);
+    if (!s) return @"unsupported: IOSurfaceCreate 420v";
+    NSString *err = nil, *e = nil;
+    for (int pl = 0; pl < 2 && !e; pl++) {
+      MTLPixelFormat f = pl ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm;
+      id<MTLTexture> t = surfTex(s, pl, f);
+      if (!t) { e = @"texture over the IOSurface plane failed"; break; }
+      PipeDesc pd = pipeDefault(f);
+      id<MTLRenderPipelineState> p = mkpipe(&pd, &err);
+      if (!p) { e = err; break; }
+      int w = (int)t.width, h = (int)t.height;
+      Vtx v[6];
+      quadGrad(v, 2, 2, w - 2, h - 2);
+      Uni u = uni(w, h);
+      id<MTLCommandBuffer> cb = [Q commandBuffer];
+      id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:passColor(t, MTLLoadActionClear, MTLClearColorMake(0.25, 0.5, 0, 1))];
+      [re setRenderPipelineState:p];
+      [re setVertexBytes:v length:sizeof v atIndex:0];
+      [re setVertexBytes:&u length:sizeof u atIndex:1];
+      [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+      [re endEncoding];
+      if ((e = finish(cb))) break;
+      if ((e = readColor(t, 0, 0, NO))) break;
+      readSurfaceCPU(s, pl, fmtOf(f));
+    }
+    gTol = tolF(0.01f, 0);
+    CFRelease(s);
+    return e;
+  });
+  add(@"iosurf.420v.sample", ^NSString * {
+    IOSurfaceRef s = mkSurface(64, 32, '420v', 1, YES);
+    if (!s) return @"unsupported: IOSurfaceCreate 420v";
+    fillSurfaceCPU(s, 0, 1, 1);
+    fillSurfaceCPU(s, 1, 2, 2);
+    NSString *e = nil;
+    MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+    sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterNearest;
+    id<MTLSamplerState> smp = [D newSamplerStateWithDescriptor:sd];
+    for (int pl = 0; pl < 2 && !e; pl++) {
+      id<MTLTexture> t = surfTex(s, pl, pl ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm);
+      if (!t) { e = @"texture over the IOSurface plane failed"; break; }
+      TUni tu = {(float)t.width, (float)t.height, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0};
+      e = drawTextured(t, smp, "fs_tex", tu, (int)t.width, (int)t.height);
+    }
+    gTol = tolF(0.007f, 0);
+    CFRelease(s);
+    return e;
+  });
+}
+
 static uint64_t fnv(const void *p, size_t n) {
   uint64_t h = 1469598103934665603ull;
   const uint8_t *b = p;
@@ -2226,6 +2464,8 @@ static void build(void) {
   famBlit();
   famQueries();
   famIcb();
+  famAttach();
+  famIOSurface();
 }
 
 static void openDevice(NSString *dir) {
