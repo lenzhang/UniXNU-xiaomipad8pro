@@ -740,6 +740,13 @@ kernel_drops=0 … isp_avg_ns` (now the copy, expected below 2 ms).
 
 **First light (installed `combined7`, 2026-11-29, rear camera in Photo Booth).** `camera mode sensor=1 provider_pix=1 kext_pix=1 result=0 1920x1080 stride=1920 fps=30`; every `camera output` line had `sources` equal to `sent` (30 more each second), `repeated=0 dropped=0`, over 34 s; the kernel side `frames=1050 sof=1051 no-slot=0 unarmed=0 … ipp-err=00000000`, `abi2 pix stopped … ok=1` and `abi2 live stopped … clean=1 guard=0 smmu=0`. A webcam shot showed the live rear picture. The front camera on this path has not run yet.
 
+**Frames delivered versus expected (W-105, 2026-12-23).** `sysctl machdep.piano_camera_rate` (read only, any user; registered at
+level 5) gives the current or last live stream's `state`, `sensor`, `produced` (frames the live ring published), `dropped` (sensor
+sequence gaps and frames a full ring refused), `expected` = produced + dropped, `paced`, `stream-fps` (delivered rate from the
+stream's first to its last delivered frame) and the uptime of those frames and of the read (`first-ms`, `last-ms`, `uptime-ms`):
+two reads give the rate between them. The frame path stores one mach time per delivered frame under the lock it already holds
+(`CameraRate.h`, host test `camera_rate_host`). **Not yet run on the tablet.**
+
 ### 5. Dependencies
 
 L1/L2: PianoA830 (its DRV-2 and GCC lock words, the shared votes' words), PianoPower's `SpmiObserver.h`, PianoKeyboard's `CmdDb.h`,

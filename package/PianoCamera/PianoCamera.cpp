@@ -58,6 +58,7 @@
 #include "CameraSurvey.h"
 #include "CameraPlan.h"
 #include "CameraPix.h"
+#include "CameraRate.h"
 #include "PianoCameraABI.h"
 #include "SpmiObserver.h"
 #include "../common/PianoIrq.h"   // the device mapping, the provider-less event source
@@ -142,6 +143,7 @@ uint32_t gCaptures;
 // Each connection gets different memory, so a mapping retained after close cannot see a later session.
 LiveRing gLiveRing{};
 PianoCameraLiveStatus gLiveStatus;
+pianocamera::rate::Clock gLiveClock;   // W-105, under gServeLock: the stream's first and last delivered frame (machdep.piano_camera_rate)
 PianoCameraFocusStatus gFocusStatus = {kPianoCameraLiveVersion, kPianoCameraFocusOff, kPianoCameraFocusUnknown, kPianoCameraFocusUnknown};
 IOBufferMemoryDescriptor *gLiveMemory;
 uint64_t gLiveToken;
@@ -207,6 +209,27 @@ int afStateSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 uint32_t gLiveSensor;
+// W-105 (CameraRate.h): machdep.piano_camera_rate, read-only, any user: the current or last live stream's delivered, dropped and
+// expected frames and its delivered rate. Status and clock are copied under gServeLock, formatted after it.
+struct sysctl_oid gRateOid;
+int rateSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  if (req->newptr) return EPERM;
+  PianoCameraLiveStatus status{};
+  pianocamera::rate::Clock clock{};
+  IOLock *lock = gServeLock;
+  if (lock) IOLockLock(lock);
+  status = gLiveStatus;
+  clock = gLiveClock;
+  if (lock) IOLockUnlock(lock);
+  uint64_t first = 0, last = 0, now = 0;
+  if (clock.first) absolutetime_to_nanoseconds(clock.first, &first);
+  if (clock.last) absolutetime_to_nanoseconds(clock.last, &last);
+  absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+  char line[256];
+  pianocamera::rate::Format(line, sizeof line, status, first, last, now);
+  return SYSCTL_OUT(req, line, strlen(line) + 1);
+}
 
 void kickFrames();
 void cancelLiveLocked()
@@ -1269,6 +1292,7 @@ class Ops {
                         sequence, sof, gLiveStatus.dropped});
       publishedDirect = !copySource;
       gLiveStatus.state = kPianoCameraStreaming;
+      pianocamera::rate::Delivered(gLiveClock, gLiveStatus.produced, mach_absolute_time());
       if (++gLiveStatus.produced == 1)
         ::note("abi2 first NV12 sensor=%u seq=%llu sof=%llu %ux%u stride=%u bytes=%u", gLiveSensor, (unsigned long long)sequence,
                (unsigned long long)sof, g.outW, g.outH, g.stride, bytes);
@@ -1310,6 +1334,7 @@ class Ops {
                         r.exposure, r.gain, rear ? kRearExposure.gUnit : kFrontExposure.gUnit, bytes,
                         sequence, sof, gLiveStatus.dropped});
       gLiveStatus.state = kPianoCameraStreaming;
+      pianocamera::rate::Delivered(gLiveClock, gLiveStatus.produced, mach_absolute_time());
       if (++gLiveStatus.produced == 1)
         ::note("abi2 first RAW sensor=%u seq=%llu sof=%llu bytes=%u", gLiveSensor, (unsigned long long)sequence,
                (unsigned long long)sof, bytes);
@@ -1668,6 +1693,16 @@ bool PianoCamera::start(IOService *provider)
     sysctl_register_oid(&gFastOid);
     note("faststart: %u (machdep.piano_camera_faststart, read at each start): the front's init and mode tables in sequential writes, "
          "the mode's longest run read back, single writes on any doubt", gArgs.faststart);
+    memset(&gRateOid, 0, sizeof gRateOid);   // W-105
+    gRateOid.oid_parent = &sysctl__machdep_children;
+    gRateOid.oid_number = OID_AUTO;
+    gRateOid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gRateOid.oid_name = "piano_camera_rate";
+    gRateOid.oid_handler = rateSysctl;
+    gRateOid.oid_fmt = "A";
+    gRateOid.oid_descr = "PianoCamera: the current or last live stream's produced, dropped and expected frames and its delivered rate";
+    gRateOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gRateOid);
   }
   note("cmio-apps3-device-policy-v1: pattern=%u", gArgs.pattern);
   if (gArgs.level >= 3 || gPlan.count) frameLoopStart(this);
@@ -2257,6 +2292,7 @@ IOReturn PianoCameraUserClient::startLive(const PianoCameraLiveStartArgs &args)
   token_ = ++gLiveToken;
   gLiveSensor = args.sensor;
   gLiveStatus = {};
+  gLiveClock = {};
   gLiveStatus.version = kPianoCameraLiveVersion;
   gLiveStatus.sensor = args.sensor;
   gLiveStatus.state = kPianoCameraStarting;
