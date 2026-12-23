@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: MIT */
-// dm-129: a staged surface (a drawable whose height is not a multiple of the tile engine's four rows, here 2394x42
-// at pitch 9600 on cache-inhibited memory, as dm-121) is stored back by a GPU copy job, not by the CPU after a fence
-// wait. Scheduled therefore comes at submission: with the GPU fence held (+hold) waitUntilScheduled returns, three
+// dm-129: a staged surface is stored back by a GPU copy job, not by the CPU after a fence wait. Staged here: a
+// pitch of 9580, not a multiple of 64 (2394x42, cache-inhibited as dm-121); Maps' drawable is staged by its height. Scheduled therefore comes at submission: with the GPU fence held (+hold) waitUntilScheduled returns, three
 // buffers run their scheduled handlers in commit order and none is retired. A consumer that takes the surface at
 // scheduled (a present: WindowServer reads it under the kernel's per-surface fence) waits for the copy job and then
 // sees the copied pixels, not bytes the CPU wrote after scheduled. Only the stored rows change. Completion comes
@@ -10,7 +9,7 @@
 
 namespace dm129Fixture {
 
-constexpr unsigned width = 2394, height = 42, row = width * 4, pitch = 9600;
+constexpr unsigned width = 2394, height = 42, row = width * 4, pitch = 9580;
 
 struct Surface {
     Surface()
