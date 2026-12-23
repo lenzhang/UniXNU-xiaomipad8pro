@@ -107,10 +107,12 @@ class Suite:
         self.tolerance = spec.get('tolerance', {})
         self.adapter_rx = re.compile(spec['adapter_from_list']) if spec.get('adapter_from_list') else None
         self.skip_rx = re.compile(spec['skip_marker']) if spec.get('skip_marker') else None
-        # param_index: a parameterized gtest instance is named by its first 60 normalized parameter characters and its
+        # param_index N: a parameterized gtest instance is named by its first N normalized parameter characters and its
         # gtest index (its position in the list under SUITE.TEST): Dawn shortens long parameter names at a point that
-        # depends on the adapter name's length, so the full name is not comparable between two GPUs
-        self.param_index = bool(spec.get('param_index'))
+        # depends on the adapter name's length, so the full name is not comparable between two GPUs (N below every cut)
+        self.param_index = spec.get('param_index') or 0
+        if type(self.param_index) is not int or self.param_index < 0:
+            raise SystemExit(f'{self.name}: param_index must be a character count')
         self.index_of = {}
 
     def learn_order(self, actual_names):
@@ -149,7 +151,7 @@ class Suite:
             n = rx.sub(rep, n)
         if self.param_index and actual in self.index_of:
             head, _, param = n.partition('/')
-            n = f'{head}/{param[:60]}#{self.index_of[actual]}'
+            n = f'{head}/{param[:self.param_index]}#{self.index_of[actual]}'
         return n
 
     def group(self, norm):

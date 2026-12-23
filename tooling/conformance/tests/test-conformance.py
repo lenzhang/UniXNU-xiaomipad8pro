@@ -471,14 +471,14 @@ class OtherKinds(Base):
 
     def test_param_index_keys(self):
         """Dawn cuts a long parameter name at a point that depends on the adapter name's length and appends __<gtest index>:
-        both sides key a parameterized case by its first 60 normalized parameter characters and its index in the list."""
+        both sides key a parameterized case by its first N (60 here) normalized parameter characters and its list index."""
         long = '_'.join(f'Toggle{i}' for i in range(40))
         def side(adapter, cut):
             names = ['T.A/Metal_' + adapter, 'T.B/Metal_' + adapter + '_' + long + '_x', 'T.B/Metal_' + adapter + '_' + long + '_y',
                      'T.C']
             return [n if len(n) <= cut else n[:cut] + f'__{names.index(n) - 1}' for n in names]
         spec = {'name': 'd', 'kind': 'gtest', 'bundle': 'b', 'program': 'p', 'normalize': [['/Metal_(Apple_M5_Pro|Pad_GPU)', '/Metal_GPU']],
-                'param_index': True, 'adapter_from_list': '(?m)^ - "([^"]+)" - '}
+                'param_index': 60, 'adapter_from_list': '(?m)^ - "([^"]+)" - '}
         mac, pad = side('Apple_M5_Pro', 200), side('Pad_GPU', 190)
         self.assertNotEqual(mac[1:3], pad[1:3])
         keys = []

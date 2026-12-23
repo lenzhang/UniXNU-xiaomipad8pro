@@ -16,6 +16,6 @@
  "case_timeout": 90,
  "group_depth": 1,
  "log_process": "dawn_end2end_tests",
- "note": "Dawn shortens a parameter name over its length budget and appends __<gtest index>; the cut depends on the adapter name's length, so a parameterized case is compared by its first 60 normalized parameter characters and its gtest index (param_index).",
- "param_index": true
+ "note": "Dawn shortens a parameter name over its length budget and appends __<gtest index>; the cut depends on the adapter name's length (at least 123 normalized parameter characters are kept on the Mac and on pad2), so a parameterized case is compared by its first 100 normalized parameter characters and its gtest index (param_index).",
+ "param_index": 100
 }
