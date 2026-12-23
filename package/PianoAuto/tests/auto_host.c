@@ -58,7 +58,7 @@ static void test_touch(void)
     p = pat_rotate(45, 7, 9, W, H);
     CHECK(p.x == 7 && p.y == 9 && p.width == W && p.height == H);
     CHECK(pat_valid(270) && !pat_valid(360) && !pat_valid(1));
-    // the HID report's scale (TouchHid.h tabletReport: v * 32767 / (size - 1)) of the rotated size reaches both ends
+    // the HID report's scale (TouchScreenHid.h screenScale: v * 32767 / (size - 1)) of the rotated size reaches both ends
     p = pat_rotate(90, 0, 0, W, H);
     CHECK((int64_t)p.x * 32767 / (p.width - 1) == 32767 && (int64_t)p.y * 32767 / (p.height - 1) == 0);
     // the latch: a request takes effect at the next touch-down only

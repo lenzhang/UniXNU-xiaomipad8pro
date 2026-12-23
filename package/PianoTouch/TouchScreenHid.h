@@ -16,7 +16,7 @@
 
 namespace pianotouch {
 
-// Identity: vendor 0x1af4 as PianoTouchHID's, product 'TS'; the location ID 'PTS\0'. Never Apple's vendor or the manufacturer
+// Identity: vendor 0x1af4 as PianoInput's, product 'TS'; the location ID 'PTS\0'. Never Apple's vendor or the manufacturer
 // "Apple": AppleMultitouchDriver's "AppleMultitouchHIDService (0x0D,0x04)" personality would take an Apple touch screen for the
 // multitouch parser.
 constexpr uint32_t kScreenVendorId = 0x1af4, kScreenProductId = 0x5453, kScreenLocationId = 0x50545300;

@@ -2,8 +2,8 @@
 // PianoTouch's power states (docs/power.md §4, package/include/PianoPowerContract.h; docs/drivers/touch.md §16): the system's
 // (setPowerState off for suspend-to-idle, restart and shutdown; on after them) and the display's (NativeGopDisplay's
 // piano-display-power, which it publishes with piano-backlight=2; absent: on). Portable: tests/touch_host.cpp.
-//   on          frames read and decoded, the gestures reported (the frame pace of TouchPace.h)
-//   display off nothing reported (a touch on a dark screen must not click, nor wake it), every contact and gesture ended at the
+//   on          frames read and decoded, the touches reported (the frame pace of TouchPace.h)
+//   display off nothing reported (a touch on a dark screen must not click, nor wake it), every contact and touch ended at the
 //               change, the latch looked at once per kMutedReadMs and only announced frames read (never busy: no CPU latency
 //               hold); read errors and watchdog
 //               frames are only counted (a TDDI stops scanning with its panel, Ubuntu: the THP stream stopped at panel disable)
@@ -53,6 +53,9 @@ class PanelPark {
 
 enum class PowerMode : uint8_t { on, displayOff, suspended };
 enum class PowerStep : uint8_t { none, suspend, resume, mute, unmute };
+// The steps that end every contact and cancel every live touch (PianoTouch.cpp powerStep runs lost() for them): the system's sleep
+// and the display off (a closed cover turns the display off; a panel park is a mute).
+inline bool powerEndsTouches(PowerStep s) { return s == PowerStep::suspend || s == PowerStep::mute; }
 
 struct TouchPower {
   bool followDisplay = true;   // piano-touch-display (0: the display's state is ignored)

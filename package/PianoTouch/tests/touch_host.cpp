@@ -8,13 +8,13 @@
 //   - the image parser on synthetic images (with and without a cascaded second header) and, when given, on the real images: every
 //     partition downloaded into the model must pass the model's CRC check (byte-exact SRAM contents); nothing of an image is printed;
 //   - TouchMatrix.h on synthetic frames (type lock, median reference, line noise, centroid, Y flip, release) and the tip debounce;
-//   - TouchHid.h's descriptor (parsed: one 5-byte input report) and the report scaling; Se2Bus.h's clock decoding.
+//   - TouchTrack.h's contacts and palms through the native touch screen's router (TouchNative.h), the rotation latch, the power
+//     states (a cancel of the live touches), the contact stall; Se2Bus.h's clock decoding.
 // Build: c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. -I../../PianoDwc3 touch_host.cpp -o /tmp/touch_host && /tmp/touch_host [IMAGE.bin ...]
 #include "Nt36532.h"
 #include "TouchMatrix.h"
 #include "TouchTrack.h"
-#include "TouchGesture.h"
-#include "TouchHid.h"
+#include "TouchNative.h"
 #include "Se2Bus.h"
 #include "TouchPace.h"
 #include "TouchPower.h"
@@ -865,185 +865,17 @@ void testOrientation()
   }
 }
 
-// ------------------------------------------------------------------------------------------------------------- HID, clocks
-// The descriptor read item by item as IOHIDFamily would: per report ID the input bits, each input field's usage, ranges, unit
-// exponent and relative flag; the Wheel's resolution as IOHIDEventService::determineResolution computes it (logical range over
-// physical range, a negative exponent's power of ten on the logical side, an integer quotient; none when a physical bound equals the
-// logical one), as PianoKeyboard's host test reads its touchpad descriptor.
-struct HidField {
-  uint32_t usage = 0, usageMax = 0;   // page << 16 | usage (a range for the buttons and the modifiers)
-  int32_t lmin = 0, lmax = 0, pmin = 0, pmax = 0, exponent = 0;
-  uint32_t unit = 0, bits = 0, count = 0;
-  bool relative = false, constant = false;
-  uint8_t reportId = 0;
-};
-struct HidParse {
-  std::vector<HidField> fields;
-  std::map<uint8_t, unsigned> inputBits;
-  unsigned collections = 0, applications = 0;
-  int depth = 0;
-};
-static int32_t signedItem(uint32_t v, unsigned len) { return len == 1 ? int8_t(v) : len == 2 ? int16_t(v) : int32_t(v); }
-static HidParse parseHid(const uint8_t *d, unsigned n)
+// ------------------------------------------------------------------------------------------------------------- the rotation latch
+// piano-touch-rotate=1 (TouchRotation.h, sensors.md 5a.3): a request takes effect at the next touch-down only (pat_latch with a
+// touch-down), never a rotation that is not one of the four (the mapping itself: tests/touch_native_host.cpp testRotation).
+void testRotationLatch()
 {
-  HidParse out;
-  int32_t lmin = 0, lmax = 0, pmin = 0, pmax = 0, exponent = 0;
-  uint32_t unit = 0, size = 0, count = 0, page = 0, umin = 0, umax = 0;
-  uint8_t id = 0;
-  std::vector<uint32_t> usages;
-  for (unsigned i = 0; i < n;) {
-    const uint8_t item = d[i];
-    const unsigned len = (item & 3) == 3 ? 4 : item & 3;
-    uint32_t v = 0;
-    for (unsigned k = 0; k < len; ++k) v |= uint32_t(d[i + 1 + k]) << (8 * k);
-    switch (item & 0xfc) {
-    case 0x04: page = v; break;
-    case 0x08: usages.push_back(len == 4 ? v : page << 16 | v); break;
-    case 0x18: umin = page << 16 | v; break;
-    case 0x28: umax = page << 16 | v; break;
-    case 0x14: lmin = signedItem(v, len); break;
-    case 0x24: lmax = signedItem(v, len); break;
-    case 0x34: pmin = signedItem(v, len); break;
-    case 0x44: pmax = signedItem(v, len); break;
-    case 0x54: exponent = int32_t(v & 0x0f); break;
-    case 0x64: unit = v; break;
-    case 0x74: size = v; break;
-    case 0x84: id = uint8_t(v); break;
-    case 0x94: count = v; break;
-    case 0xa0:
-      ++out.depth;
-      ++out.collections;
-      out.applications += v == 1;
-      usages.clear();
-      break;
-    case 0xc0: --out.depth; break;
-    case 0x80: {
-      out.inputBits[id] += size * count;
-      HidField f;
-      f.lmin = lmin; f.lmax = lmax; f.pmin = pmin; f.pmax = pmax; f.exponent = exponent; f.unit = unit; f.bits = size;
-      f.count = count; f.relative = v & 4; f.constant = v & 1; f.reportId = id;
-      if (!f.constant && usages.empty()) {
-        f.usage = umin;
-        f.usageMax = umax;
-        out.fields.push_back(f);
-      }
-      for (uint32_t u : usages) {
-        f.usage = f.usageMax = u;
-        out.fields.push_back(f);
-      }
-      usages.clear();
-      umin = umax = 0;
-      break;
-    }
-    default: break;
-    }
-    i += 1 + len;
-  }
-  return out;
-}
-static const HidField *hidField(const HidParse &h, uint32_t usage)
-{
-  for (const HidField &f : h.fields)
-    if (f.usage == usage) return &f;
-  return nullptr;
-}
-static int32_t hidResolution(const HidField &a)
-{
-  if (!a.relative || a.pmin == a.lmin || a.pmax == a.lmax) return 0;
-  int64_t logical = a.lmax - a.lmin, physical = a.pmax - a.pmin;
-  if (a.exponent < 8) for (int i = a.exponent; i > 0; --i) physical *= 10;
-  else for (int i = 0x10 - a.exponent; i > 0; --i) logical *= 10;
-  return int32_t(logical / physical);
-}
-
-void testHid()
-{
-  for (bool keyboard : {false, true})
-    for (uint32_t res : {45u, 10u, 90u, 900u, 3u, 5000u}) {
-      const TouchDescriptor d = makeTouchDescriptor(res, keyboard);
-      CHECK(d.length <= sizeof d.bytes);
-      const HidParse h = parseHid(d.bytes, d.length);
-      const uint8_t pid = keyboard ? kPointerReportId : 0;
-      CHECK(h.depth == 0 && h.applications == (keyboard ? 2u : 1u) && h.collections == (keyboard ? 3u : 2u));
-      CHECK(h.inputBits.size() == (keyboard ? 2u : 1u) && h.inputBits.at(pid) == kPointerBytes * 8);
-      const HidField *buttons = hidField(h, 0x090001), *x = hidField(h, 0x010030), *y = hidField(h, 0x010031);
-      const HidField *wheel = hidField(h, 0x010038), *pan = hidField(h, 0x0c0238);
-      CHECK(buttons && buttons->usageMax == 0x090003 && buttons->count == 3 && !buttons->relative && buttons->reportId == pid);
-      CHECK(x && y && !x->relative && !y->relative && x->lmin == 0 && x->lmax == kHidMax && y->lmax == kHidMax && x->bits == 16);
-      CHECK(x && x->pmax == x->lmax);   // positions: no resolution
-      CHECK(wheel && pan && wheel->relative && pan->relative && wheel->lmin == -127 && wheel->lmax == 127 && pan->bits == 8);
-      CHECK(wheel && hidResolution(*wheel) == int32_t(touchScrollResolution(res)) && wheel->unit == 0x13);
-      if (keyboard) {
-        CHECK(h.inputBits.at(kKeyboardReportId) == 8);
-        const HidField *mods = hidField(h, 0x0700e0);
-        CHECK(mods && mods->usageMax == 0x0700e7 && mods->count == 8 && mods->reportId == kKeyboardReportId && mods->unit == 0 &&
-              mods->exponent == 0);
-      }
-    }
-  // The default the HID device starts from: 45 counts an inch, no keyboard; its first byte the GD page, the mouse usage.
-  CHECK(kTouchDescriptorDefault.length == makeTouchDescriptor(kTouchScrollResolution, false).length);
-  CHECK(kTouchDescriptorDefault.bytes[0] == 0x05 && kTouchDescriptorDefault.bytes[1] == 0x01 && kTouchDescriptorDefault.bytes[3] == 0x02);
-  // The reports: corners scale to 0 and 32767, counts clamp to a signed byte, the report ID first when there are two reports.
-  uint8_t r[kMaxReportBytes];
-  CHECK(pointerReport(PointerReport{kButtonLeft, 0, 0, 0, 0, 0}, kPanelW, kPanelH, false, r) == kPointerBytes);
-  CHECK(r[0] == 1 && le16(r + 1) == 0 && le16(r + 3) == 0 && r[5] == 0 && r[6] == 0);
-  CHECK(pointerReport(PointerReport{kButtonRight, kPanelW - 1, kPanelH - 1, 5, -3, 0}, kPanelW, kPanelH, false, r) == kPointerBytes);
-  CHECK(r[0] == 2 && le16(r + 1) == kHidMax && le16(r + 3) == kHidMax && int8_t(r[5]) == 5 && int8_t(r[6]) == -3);
-  CHECK(pointerReport(PointerReport{0, 1600, 5000, 900, -900, 0}, kPanelW, kPanelH, true, r) == kPointerBytes + 1);
-  CHECK(r[0] == kPointerReportId && r[1] == 0 && le16(r + 2) == uint16_t(1600ll * kHidMax / (kPanelW - 1)) && le16(r + 4) == kHidMax);
-  CHECK(int8_t(r[6]) == 127 && int8_t(r[7]) == -127);
-  CHECK(modifierReport(kModifierCommand, r) == 2 && r[0] == kKeyboardReportId && r[1] == 0x08);
-  tabletReport(true, 0, 0, kPanelW, kPanelH, r);
-  CHECK(r[0] == 1 && r[1] == 0 && r[2] == 0 && r[3] == 0 && r[4] == 0);
-}
-
-// piano-touch-rotate=1 (TouchRotation.h, sensors.md 5a.3): at 0 the bytes are tabletReport's for every contact, in range or not; at
-// 90/180/270 the panel's corners land on the rotated desktop's (CGDisplayRotation: 90 = the panel's left edge up); a request takes
-// effect at the next touch-down only.
-void testRotation()
-{
-  uint8_t a[kTabletBytes], b[kTabletBytes];
-  bool same = true;
-  for (int32_t y = -40; y < kPanelH + 40; y += 7)
-    for (int32_t x = -40; x < kPanelW + 40; x += 13)
-      for (int tip = 0; tip < 2; ++tip) {
-        tabletReport(tip, x, y, kPanelW, kPanelH, a);
-        rotatedTabletReport(tip, x, y, kPanelW, kPanelH, 0, b);
-        same = same && !std::memcmp(a, b, kTabletBytes);
-      }
-  CHECK(same);
-  const struct { uint32_t deg; int32_t x, y; uint16_t hx, hy; } corner[] = {
-    {90, 0, kPanelH - 1, 0, 0},           // the panel's bottom-left corner is the desktop's top-left
-    {90, 0, 0, kHidMax, 0},               // top-left -> top-right
-    {90, kPanelW - 1, 0, kHidMax, kHidMax},
-    {180, 0, 0, kHidMax, kHidMax},        {180, kPanelW - 1, kPanelH - 1, 0, 0},
-    {270, kPanelW - 1, 0, 0, 0},          // the panel's top-right corner is the desktop's top-left
-    {270, 0, 0, 0, kHidMax},
-  };
-  for (const auto &c : corner) {
-    rotatedTabletReport(true, c.x, c.y, kPanelW, kPanelH, c.deg, b);
-    CHECK(b[0] == 1 && le16(b + 1) == c.hx && le16(b + 3) == c.hy);
-  }
-  const unsigned rotatedCorners[4][4] = {{0, 1, 2, 3}, {1, 3, 0, 2}, {3, 2, 1, 0}, {2, 0, 3, 1}};
-  for (unsigned turn = 0; turn < 4; ++turn) {
-    for (unsigned i = 0; i < 4; ++i) {
-      const int32_t x = i & 1 ? INT_MAX : INT_MIN, y = i & 2 ? INT_MAX : INT_MIN;
-      rotatedTabletReport(true, x, y, kPanelW, kPanelH, turn * 90, b);
-      CHECK(le16(b + 1) == (rotatedCorners[turn][i] & 1 ? kHidMax : 0));
-      CHECK(le16(b + 3) == (rotatedCorners[turn][i] & 2 ? kHidMax : 0));
-    }
-  }
-  rotatedTabletReport(false, kPanelW / 2, kPanelH / 2, kPanelW, kPanelH, 90, b);   // the centre stays the centre (within 1.5 px)
-  CHECK(le16(b + 1) + 16 >= kHidMax / 2 && le16(b + 1) <= kHidMax / 2 + 16 && le16(b + 3) + 16 >= kHidMax / 2 && le16(b + 3) <= kHidMax / 2 + 16);
-  rotatedTabletReport(true, 100, 100, kPanelW, kPanelH, 45, b);                    // not a rotation: as 0
-  tabletReport(true, 100, 100, kPanelW, kPanelH, a);
-  CHECK(!std::memcmp(a, b, kTabletBytes));
   PatRotation r;
   pat_init(&r);
   CHECK(pat_request(&r, 90) && pat_latch(&r, 0) == 0 && pat_latch(&r, 1) == 90 && !pat_request(&r, 91) && pat_latch(&r, 1) == 90);
 }
 
-// ------------------------------------------------------------------------------------------------------- contacts and gestures
+// ---------------------------------------------------------------------------------------------------------- contacts and touches
 // Synthetic scenes: contacts as Gaussian blobs at panel positions (pixels; the linear map, node centres at (i + 1/2) / n of the
 // panel) on the model's baseline and its +-4 noise, made straight into a THP packet (the ChipModel's layout and checksum).
 struct Spot {
@@ -1085,37 +917,37 @@ static Spot palmSpot(double x, double y) { return Spot{x, y, 500, 3.0}; }
 static double nodeX(double c) { return (c + 0.5) * kNodeW; }
 static double nodeY(double r) { return (r + 0.5) * kNodeH; }
 
-// The frame loop's portable half on synthetic frames: matrix, tracker, the rotation, gestures, as PianoTouch::frame/gestures run
-// them, a frame every 8 ms. Everything the gestures send is kept (and the frame it came in), the notes too.
+// The frame loop's portable half on synthetic frames: matrix, tracker, the rotation, the native touch screen's router, as
+// PianoTouch::frame/touches run them, a frame every 8 ms. Every report the router makes is kept (and the frame it came in), its notes too.
 struct Pipeline {
   ContactStall stall;
   std::unique_ptr<Matrix> m = std::make_unique<Matrix>();
   Tracker tr;
-  Gesture g;
+  NativeRouter nat;
   uint16_t counter = 0;
   uint64_t now = 100000;
   uint32_t rotation = 0, frame = 0;
   struct Sent {
-    PointerReport r;
+    std::vector<uint8_t> report;
     uint32_t frame;
     uint64_t ms;
   };
   std::vector<Sent> sent;
-  std::vector<GestureNote> notes;
+  std::vector<NativeNote> notes;
   std::vector<TrackNote> trackNotes;
-  explicit Pipeline(TrackConfig tc = TrackConfig(), GestureConfig gc = GestureConfig(), MatrixConfig mc = MatrixConfig())
+  explicit Pipeline(TrackConfig tc = TrackConfig(), MatrixConfig mc = MatrixConfig())
   {
     matrixReset(*m, mc);
     trackerReset(tr, tc);
-    gestureReset(g, gc);
+    nativeReset(nat, false);
     for (unsigned n = 0; n < kProbeFrames + kRefFrames; ++n) {
       const std::vector<uint8_t> p = scenePacket(counter++, {});
       matrixFeed(*m, p.data(), uint32_t(p.size()));
     }
   }
-  void take(const GestureOut &o)
+  void take(const NativeOut &o)
   {
-    for (unsigned i = 0; i < o.n; ++i) sent.push_back(Sent{o.r[i], frame, now});
+    for (unsigned i = 0; i < o.count; ++i) sent.push_back(Sent{std::vector<uint8_t>(o.report[i], o.report[i] + kScreenReportBytes), frame, now});
     for (unsigned i = 0; i < o.noteCount; ++i) notes.push_back(o.notes[i]);
   }
   void update(const MatrixPoint *points, unsigned count)
@@ -1124,18 +956,11 @@ struct Pipeline {
     trackerUpdate(tr, points, count, now);
     route(now);
   }
-  void route(uint64_t frameMs)
+  void route(uint64_t)
   {
     for (unsigned i = 0; i < tr.noteCount; ++i) trackNotes.push_back(tr.notes[i]);
-    GestureContact c[kMaxTracks];
-    unsigned n = 0;
-    for (const Track &t : tr.t) {
-      if (t.state != TrackState::active) continue;
-      const PatPoint q = pat_rotate(rotation, t.x, t.y, kPanelW, kPanelH);
-      c[n++] = GestureContact{t.id, t.palm, q.x, q.y, t.frames};
-    }
-    GestureOut o;
-    gestureUpdate(g, c, n, frameMs, o);
+    NativeOut o;
+    nativeTrackFrame(nat, tr, rotation, o);
     take(o);
   }
   void step(const std::vector<Spot> &spots, uint64_t dtMs = 8)
@@ -1151,49 +976,29 @@ struct Pipeline {
     for (unsigned i = 0; i < frames; ++i) step(spots);
   }
   void none(unsigned frames = 6) { hold({}, frames); }
+  // lost(): every contact ends, every live touch cancelled
   void lose()
   {
     trackerCancel(tr);
-    GestureOut o;
-    gestureCancel(g, o, now);
+    NativeOut o;
+    nativeCancel(nat, o);
     take(o);
   }
-  bool any(uint8_t buttonBits) const
-  {
-    for (const Sent &s : sent)
-      if (s.r.buttons & buttonBits) return true;
-    return false;
-  }
-  unsigned noted(GestureKind k) const
+  unsigned noted(NativeNoteKind k) const
   {
     unsigned n = 0;
-    for (const GestureNote &x : notes) n += x.kind == k;
+    for (const NativeNote &x : notes) n += x.kind == k;
     return n;
   }
-  int32_t wheel() const
+  // a slot with its tip down in a report
+  static bool touching(const std::vector<uint8_t> &r)
   {
-    int32_t w = 0;
-    for (const Sent &s : sent) w += s.r.wheel;
-    return w;
+    for (unsigned s = 0; s < kScreenSlots; ++s)
+      if (r[1 + kScreenSlotBytes * s] & kSlotTip && !(r[1 + kScreenSlotBytes * s] & kSlotUntouch)) return true;
+    return false;
   }
-  int32_t pan() const
-  {
-    int32_t w = 0;
-    for (const Sent &s : sent) w += s.r.pan;
-    return w;
-  }
-  // Every press is released, every modifier let go, by the end.
-  bool clean() const { return sent.empty() || (sent.back().r.buttons == 0 && sent.back().r.modifiers == 0); }
-  // The clicks: each press (after a report without one) released at once at the same place.
-  std::vector<PointerReport> clicks() const
-  {
-    std::vector<PointerReport> out;
-    for (size_t i = 0; i + 1 < sent.size(); ++i)
-      if (sent[i].r.buttons && !sent[i + 1].r.buttons && sent[i].r.x == sent[i + 1].r.x && sent[i].r.y == sent[i + 1].r.y &&
-          (i == 0 || !sent[i - 1].r.buttons))
-        out.push_back(sent[i].r);
-    return out;
-  }
+  // nothing touching and the last report releases everything, by the end
+  bool clean() const { return nativeIdle(nat) && (sent.empty() || !touching(sent.back().report)); }
 };
 static bool near(double a, double b, double tolerance) { return std::fabs(a - b) <= tolerance; }
 // Positions: the 3 x 3 centroid of the linear map lands within about 8 px (0.6 mm) of a Gaussian's centre.
@@ -1322,7 +1127,7 @@ static void testTracker()
     p.step({finger(1000, 1000)}, 200);
     p.step({finger(1000, 1000)}, 200);
     p.step({}, 200);
-    CHECK(trackerLive(p.tr) == 0 && p.tr.ups == 1 && p.clicks().size() == 1);
+    CHECK(trackerLive(p.tr) == 0 && p.tr.ups == 1 && p.nat.downs == 1 && p.nat.ups == 1);
   }
   {   // hysteresis: a contact fading to below the threshold continues; the same weak blob alone starts nothing
     Pipeline p;
@@ -1378,439 +1183,6 @@ static void testTracker()
   }
 }
 
-static void testSlopBoundary()
-{
-  const GestureConfig cfg;
-  CHECK(cfg.slopPx == 64 && cfg.dragDelayMs == 80);
-  for (int32_t dx : {63, 64, 65, 192, 193}) {
-    Gesture g;
-    gestureReset(g, cfg);
-    GestureContact c{1, false, 1000, 1000, cfg.minFrames};
-    GestureOut o;
-    gestureUpdate(g, &c, 1, 0, o);
-    c.x += dx;
-    gestureUpdate(g, &c, 1, 8, o);
-    CHECK(g.pending == (dx > 64 && dx <= 192));
-    CHECK(g.buttons == (dx > 192 ? kButtonLeft : 0));
-    const unsigned due = 8 + cfg.dragDelayMs;
-    gestureUpdate(g, &c, 1, due - 1, o);
-    CHECK(g.buttons == (dx > 192 ? kButtonLeft : 0));
-    gestureUpdate(g, &c, 1, due, o);
-    CHECK(g.buttons == (dx > 64 ? kButtonLeft : 0));
-    gestureUpdate(g, nullptr, 0, due + 8, o);
-    CHECK(g.buttons == 0 && gestureIdle(g) && g.taps == (dx <= 64 ? 1u : 0u));
-  }
-}
-
-static void testTwoTapReplacement()
-{
-  Gesture g;
-  gestureReset(g, GestureConfig());
-  GestureContact c[] = {{1, false, 1000, 1000, 2}, {2, false, 1200, 1000, 2}};
-  GestureOut o;
-  gestureUpdate(g, c, 2, 0, o);
-  gestureUpdate(g, c, 2, 8, o);
-  CHECK(g.mode == GestureMode::two);
-  gestureUpdate(g, c, 1, 16, o);
-  c[1].id = 3;
-  gestureUpdate(g, c, 2, 24, o);
-  gestureUpdate(g, nullptr, 0, 32, o);
-  CHECK(gestureIdle(g) && o.n == 0 && g.rights == 0);
-}
-
-// The gestures on synthetic frames, end to end (matrix, tracker, gestures).
-static void testGestures()
-{
-  const double X = 1100, Y = 900;
-  {   // tap: the pointer there in the contact's first frame (a strong peak), the click at the lift, where it landed
-    Pipeline p;
-    p.hold({finger(X, Y)}, 10);
-    CHECK(p.sent.size() == 1 && p.sent[0].frame == 1 && p.sent[0].r.buttons == 0);
-    CHECK(near(p.sent[0].r.x, X, kPx) && near(p.sent[0].r.y, Y, kPx));
-    p.none();
-    const std::vector<PointerReport> c = p.clicks();
-    CHECK(c.size() == 1 && c[0].buttons == kButtonLeft && c[0].x == p.sent[0].r.x && c[0].y == p.sent[0].r.y);
-    CHECK(p.sent.size() == 3 && p.noted(GestureKind::tap) == 1 && p.clean() && p.g.mode == GestureMode::idle);
-    CHECK(p.sent.size() == 3 && p.sent[1].frame == 13);   // the lift is seen after `hold` (3) frames without the contact
-    if (p.sent.size() == 3)
-      std::printf("gestures: tap -> pointer in the contact's first frame, click %llu ms after the lift (8 ms frames)\n",
-                  (unsigned long long)(p.sent[1].ms - p.sent[0].ms - 9 * 8));
-  }
-  {   // at the blind busy rate (a frame per 12 ms, no edges): the same tap, the drag and the scroll
-    Pipeline p;
-    p.step({finger(X, Y)}, 12);
-    for (int k = 0; k < 8; ++k) p.step({finger(X, Y)}, 12);
-    for (int k = 0; k < 4; ++k) p.step({}, 12);
-    CHECK(p.clicks().size() == 1 && p.sent[0].frame == 1);
-    for (int k = 1; k <= 30; ++k) p.step({finger(X + 15 * k, Y)}, 12);
-    for (int k = 0; k < 4; ++k) p.step({}, 12);
-    CHECK(p.noted(GestureKind::dragEnd) == 1 && p.clean());
-  }
-  {   // the first report one frame later without the fast confirmation; a tap all the same
-    TrackConfig tc;
-    tc.fastPeak = 0;
-    Pipeline p(tc);
-    p.hold({finger(X, Y)}, 10);
-    CHECK(!p.sent.empty() && p.sent[0].frame == 2);
-    p.none();
-    CHECK(p.clicks().size() == 1);
-  }
-  {   // a resting finger moving by a pixel or so sends nothing between the pointer move and the click (no jitter)
-    Pipeline p;
-    for (int k = 0; k < 38; ++k) p.step({finger(X + (k % 3) - 1, Y + (k % 2))});
-    CHECK(p.sent.size() == 1);
-    p.none();
-    CHECK(p.clicks().size() == 1 && p.sent.size() == 3);
-  }
-  {   // hold: a right click at 500 ms where it landed, nothing at the lift, never a left button
-    Pipeline p;
-    p.hold({finger(X, Y)}, 80);
-    p.none();
-    const std::vector<PointerReport> c = p.clicks();
-    CHECK(c.size() == 1 && c[0].buttons == kButtonRight && !p.any(kButtonLeft) && p.noted(GestureKind::holdRight) == 1);
-    unsigned at = 0;
-    while (at < p.sent.size() && !p.sent[at].r.buttons) ++at;
-    CHECK(at < p.sent.size() && p.sent[at].ms - 100008 >= 500 && p.sent[at].ms - 100008 <= 510);
-    if (at < p.sent.size()) std::printf("gestures: hold -> right click %llu ms after the landing\n", (unsigned long long)(p.sent[at].ms - 100008));
-    CHECK(p.clean() && p.sent.size() == 3);
-  }
-  {   // hold, then moving: the right click, then the pointer follows without a button
-    Pipeline p;
-    p.hold({finger(X, Y)}, 70);
-    for (int k = 1; k <= 20; ++k) p.step({finger(X + 15 * k, Y)});
-    p.none();
-    CHECK(p.clicks().size() == 1 && !p.any(kButtonLeft) && p.sent.back().r.x > X + 200 && p.clean());
-  }
-  {   // drag: pressed where it landed, following the finger, released at the lift; never a right click even past 500 ms
-    Pipeline p;
-    p.hold({finger(800, 1000)}, 2);
-    for (int k = 1; k <= 80; ++k) p.step({finger(800 + 10 * k, 1000)});
-    p.hold({finger(1600, 1000)}, 5);
-    p.none();
-    CHECK(!p.any(kButtonRight) && p.noted(GestureKind::dragStart) == 1 && p.noted(GestureKind::dragEnd) == 1 && p.clean());
-    unsigned first = 0;
-    while (first < p.sent.size() && !p.sent[first].r.buttons) ++first;
-    CHECK(first < p.sent.size() && p.sent[first].r.buttons == kButtonLeft && p.sent[first].r.x == p.sent[0].r.x);   // at the landing
-    bool forward = true;
-    for (size_t i = first + 1; i + 1 < p.sent.size(); ++i)
-      forward = forward && p.sent[i].r.buttons == kButtonLeft && p.sent[i].r.x >= p.sent[i - 1].r.x;
-    CHECK(forward && near(p.sent.back().r.x, 1600, kPx) && p.sent.back().r.buttons == 0);
-  }
-  {   // a second finger during a drag changes nothing: the drag goes on, no scroll (the drag started: past the slop 80 ms)
-    Pipeline p;
-    p.hold({finger(800, 1000)}, 2);
-    for (int k = 1; k <= 20; ++k) p.step({finger(800 + 10 * k, 1000)});
-    CHECK(p.g.buttons == kButtonLeft);
-    for (int k = 21; k <= 40; ++k) p.step({finger(800 + 10 * k, 1000), finger(2000, 600 - 5 * k)});
-    p.none();
-    CHECK(p.wheel() == 0 && p.noted(GestureKind::dragEnd) == 1 && !p.any(kButtonRight) && p.clean());
-  }
-  {   // two-finger tap: the pointer between them, a right click there, no left click
-    Pipeline p;
-    p.hold({finger(1200, 1000), finger(1500, 1000)}, 12);
-    p.none();
-    const std::vector<PointerReport> c = p.clicks();
-    CHECK(c.size() == 1 && c[0].buttons == kButtonRight && near(c[0].x, 1350, kPx) && near(c[0].y, 1000, kPx));
-    CHECK(!p.any(kButtonLeft) && p.noted(GestureKind::twoTap) == 1 && p.clean());
-  }
-  {   // the second finger 80 ms after the first, the first lifting a little before the second: still a two-finger tap
-    Pipeline p;
-    p.hold({finger(1200, 1000)}, 10);
-    p.hold({finger(1200, 1000), finger(1500, 1000)}, 10);
-    p.hold({finger(1500, 1000)}, 2);
-    p.none();
-    const std::vector<PointerReport> c = p.clicks();
-    CHECK(c.size() == 1 && c[0].buttons == kButtonRight && !p.any(kButtonLeft));
-  }
-  {   // two fingers held long and lifted: nothing
-    Pipeline p;
-    p.hold({finger(1200, 1000), finger(1500, 1000)}, 100);
-    p.none();
-    CHECK(p.clicks().empty() && p.clean());
-  }
-  // 2026-11-12 (attend1): a lifting finger's centre moves 30-70 px in its last frames; short taps became drags with a 32 px slop.
-  {   // a tap whose centre drifts 50 px as it lifts: still a tap at the landing (64 px slop)
-    Pipeline p;
-    p.hold({finger(X, Y)}, 10);
-    p.step({finger(X + 25, Y + 10)});
-    p.step({finger(X + 50, Y + 20)});
-    p.none();
-    const std::vector<PointerReport> c = p.clicks();
-    CHECK(c.size() == 1 && c[0].buttons == kButtonLeft && near(c[0].x, X, kPx) && near(c[0].y, Y, kPx));
-    CHECK(p.noted(GestureKind::dragStart) == 0 && p.noted(GestureKind::tap) == 1 && p.clean());
-  }
-  {   // a drift past the slop (110 px) in the last frame before the lift: the drag waits 80 ms, the lift makes it a tap
-    Pipeline p;
-    p.hold({finger(X, Y)}, 10);
-    p.step({finger(X + 110, Y)});
-    p.none();
-    const std::vector<PointerReport> c = p.clicks();
-    CHECK(c.size() == 1 && c[0].buttons == kButtonLeft && near(c[0].x, X, kPx) && p.noted(GestureKind::dragStart) == 0);
-    bool past = false;
-    for (const GestureNote &n : p.notes) past = past || (n.kind == GestureKind::tap && n.b == 1 && n.a > 64);
-    CHECK(past && p.clean());
-  }
-  {   // a slow drag: it starts once past the slop for 80 ms, pressed where the finger landed, then follows
-    Pipeline p;
-    p.hold({finger(800, 1000)}, 2);
-    for (int k = 1; k <= 40; ++k) p.step({finger(800 + 5 * k, 1000)});
-    p.none();
-    unsigned first = 0;
-    while (first < p.sent.size() && !p.sent[first].r.buttons) ++first;
-    CHECK(first < p.sent.size() && p.sent[first].r.x == p.sent[0].r.x && p.noted(GestureKind::dragStart) == 1);
-    // past 64 px at about frame 13 (5 px a frame from frame 3); the press 10 frames (80 ms) later
-    CHECK(first < p.sent.size() && p.sent[first].frame >= 20 && p.sent[first].frame <= 30);
-    if (first < p.sent.size()) std::printf("gestures: a 5 px a frame drag pressed in frame %u (past the slop about frame 15)\n", p.sent[first].frame);
-    CHECK(near(p.sent.back().r.x, 1000, kPx) && p.noted(GestureKind::dragEnd) == 1 && p.clean() && p.clicks().empty());
-  }
-  {   // a fast move past three times the slop starts the drag at once
-    Pipeline p;
-    p.hold({finger(800, 1000)}, 3);
-    for (int k = 1; k <= 6; ++k) p.step({finger(800 + 60 * k, 1000)});
-    p.none();
-    unsigned first = 0;
-    while (first < p.sent.size() && !p.sent[first].r.buttons) ++first;
-    CHECK(first < p.sent.size() && p.sent[first].frame <= 8 && p.noted(GestureKind::dragStart) == 1 && p.clean());
-  }
-  {   // piano-touch-drag-delay=0: the drag at the first frame past the slop, as before
-    GestureConfig gc;
-    gc.dragDelayMs = 0;
-    Pipeline p(TrackConfig(), gc);
-    p.hold({finger(X, Y)}, 10);
-    p.step({finger(X + 110, Y)});
-    p.none();
-    CHECK(p.noted(GestureKind::dragStart) == 1 && p.clicks().empty() && p.clean());
-  }
-  {   // a finger held still but wobbling 40 px: the right click at 500 ms, never a drag
-    Pipeline p;
-    for (int k = 0; k < 75; ++k) p.step({finger(X + ((k / 4) % 2 ? 40 : 0), Y)});
-    p.none();
-    const std::vector<PointerReport> c = p.clicks();
-    CHECK(c.size() == 1 && c[0].buttons == kButtonRight && !p.any(kButtonLeft) && p.noted(GestureKind::dragStart) == 0);
-  }
-  {   // a two-finger tap of 560 ms (attend1's 517-526 ms ones were lost with 500): a right click
-    Pipeline p;
-    p.hold({finger(1200, 1000), finger(1500, 1000)}, 70);
-    p.none();
-    const std::vector<PointerReport> c = p.clicks();
-    CHECK(c.size() == 1 && c[0].buttons == kButtonRight && p.noted(GestureKind::twoTap) == 1);
-  }
-  auto scroll = [](double dx, double dy, GestureConfig gc) {
-    Pipeline p(TrackConfig(), gc);
-    p.hold({finger(1300, 1300), finger(1600, 1300)}, 3);
-    for (int k = 1; k <= 50; ++k) p.step({finger(1300 + dx * k / 50, 1300 + dy * k / 50), finger(1600 + dx * k / 50, 1300 + dy * k / 50)});
-    p.none();
-    return p;
-  };
-  {   // two fingers up 400 px: wheel up by 400 / 4 (the content follows the fingers under natural scrolling), no pan, no button,
-      // the pointer fixed between the fingers where they started
-    const Pipeline p = scroll(0, -400, GestureConfig());
-    CHECK(p.wheel() >= 96 && p.wheel() <= 101 && p.pan() == 0 && !p.any(7) && p.clean());
-    std::printf("gestures: two fingers up 400 px -> wheel %+d, AC Pan %+d in %zu reports, pointer fixed between them\n", p.wheel(), p.pan(),
-                p.sent.size() - 2);
-    CHECK(p.noted(GestureKind::scrollStart) == 1 && p.noted(GestureKind::scrollEnd) == 1 && p.clicks().empty());
-    bool fixed = true;
-    for (size_t i = 1; i < p.sent.size(); ++i) fixed = fixed && p.sent[i].r.x == p.sent[1].r.x && p.sent[i].r.y == p.sent[1].r.y;
-    CHECK(p.sent.size() > 2 && fixed && near(p.sent[1].r.x, 1450, kPx) && near(p.sent[1].r.y, 1300, kPx));
-    bool small = true;
-    for (size_t i = 3; i < p.sent.size(); ++i) small = small && p.sent[i].r.wheel >= 0 && p.sent[i].r.wheel <= 6;   // a few counts a frame
-    CHECK(small);
-  }
-  {   // down, right, left; the axis lock; a diagonal both; inverted; a coarser count
-    CHECK(scroll(0, 400, GestureConfig()).wheel() <= -96);
-    const Pipeline r = scroll(400, 30, GestureConfig());
-    CHECK(r.pan() >= 96 && r.wheel() == 0);
-    CHECK(scroll(-400, 0, GestureConfig()).pan() <= -96);
-    const Pipeline d = scroll(300, -300, GestureConfig());
-    CHECK(d.pan() >= 70 && d.wheel() >= 70);
-    GestureConfig inv;
-    inv.scrollInvert = true;
-    CHECK(scroll(0, -400, inv).wheel() <= -96);
-    GestureConfig coarse;
-    coarse.scrollPx = 10;
-    CHECK(near(scroll(0, -400, coarse).wheel(), 40, 2));
-  }
-  {   // pinch: by default recognised and nothing sent (no wheel, no button, no modifier)
-    auto pinch = [](GestureConfig gc, double from, double to) {
-      Pipeline p(TrackConfig(), gc);
-      p.hold({finger(1600 - from / 2, 1000), finger(1600 + from / 2, 1000)}, 3);
-      for (int k = 1; k <= 40; ++k) {
-        const double s = from + (to - from) * k / 40;
-        p.step({finger(1600 - s / 2, 1000), finger(1600 + s / 2, 1000)});
-      }
-      p.none();
-      return p;
-    };
-    const Pipeline skip = pinch(GestureConfig(), 300, 900);
-    CHECK(skip.wheel() == 0 && !skip.any(7) && skip.noted(GestureKind::pinchStart) == 1 && skip.noted(GestureKind::pinchEnd) == 1);
-    bool noModifier = true;
-    for (const auto &s : skip.sent) noModifier = noModifier && !s.r.modifiers;
-    CHECK(noModifier && skip.noted(GestureKind::scrollStart) == 0);
-    GestureConfig cmd;
-    cmd.pinch = 1;
-    const Pipeline in = pinch(cmd, 300, 900);
-    bool held = true;
-    for (const auto &s : in.sent) held = held && (!s.r.wheel || s.r.modifiers == kModifierCommand);
-    CHECK(held && in.wheel() >= 34 && in.wheel() <= 38 && in.clean() && in.sent.back().r.modifiers == 0);
-    GestureConfig ctrl;
-    ctrl.pinch = 2;
-    const Pipeline out = pinch(ctrl, 900, 300);
-    CHECK(out.wheel() <= -34 && out.clean());
-    for (const auto &s : out.sent) CHECK(!s.r.wheel || s.r.modifiers == kModifierControl);
-  }
-  {   // three fingers: nothing after the first pointer move
-    Pipeline p;
-    p.hold({finger(1000, 800), finger(1300, 800), finger(1600, 800)}, 10);
-    for (int k = 1; k <= 20; ++k) p.step({finger(1000, 800 - 10 * k), finger(1300, 800 - 10 * k), finger(1600, 800 - 10 * k)});
-    p.none();
-    CHECK(p.sent.size() <= 1 && p.clicks().empty() && p.wheel() == 0);
-  }
-  {   // a palm alone: nothing at all; a palm resting while a finger taps elsewhere: the tap clicks
-    Pipeline p;
-    p.hold({palmSpot(800, 1500)}, 30);
-    p.none();
-    CHECK(p.sent.empty());
-    Pipeline q;
-    q.hold({palmSpot(800, 1500)}, 10);
-    q.hold({palmSpot(800, 1500), finger(2400, 600)}, 10);
-    q.hold({palmSpot(800, 1500)}, 10);
-    q.none();
-    const std::vector<PointerReport> c = q.clicks();
-    CHECK(c.size() == 1 && c[0].buttons == kButtonLeft && near(c[0].x, 2400, kPx));
-  }
-  {   // a palm landing (small, then large) and lifting (large, then small) where it is: no click
-    Pipeline p;
-    for (double sg = 0.8; sg < 3.0; sg += 0.4) p.step({Spot{1500, 1200, 500, sg}});
-    p.hold({palmSpot(1500, 1200)}, 20);
-    for (double sg = 3.0; sg > 0.7; sg -= 0.4) p.step({Spot{1500, 1200, 500, sg}});
-    p.hold({finger(1520, 1180, 400)}, 4);
-    p.none();
-    CHECK(p.clicks().empty() && !p.any(7) && p.clean());
-    CHECK(p.noted(GestureKind::cancelPalm) <= 1);
-  }
-  {   // noise: one strong frame moves the pointer at most, never clicks; one frame at the threshold sends nothing
-    Pipeline p;
-    p.step({finger(X, Y, 900)});
-    p.none();
-    CHECK(p.clicks().empty() && p.sent.size() <= 1);
-    Pipeline q;
-    q.step({finger(X, Y, 300)});
-    q.none();
-    CHECK(q.sent.empty());
-  }
-  {   // a double tap: the second tap near the first (within 48 px, 500 ms) clicks exactly where the first did; later, its own place
-    Pipeline p;
-    p.hold({finger(X, Y)}, 8);
-    p.none();
-    p.hold({finger(X + 20, Y + 12)}, 8);
-    p.none();
-    std::vector<PointerReport> c = p.clicks();
-    CHECK(c.size() == 2 && c[0].x == c[1].x && c[0].y == c[1].y);
-    p.none(70);
-    p.hold({finger(X + 20, Y + 12)}, 8);
-    p.none();
-    c = p.clicks();
-    CHECK(c.size() == 3 && c[2].x != c[0].x);
-    Pipeline q;   // farther than 48 px: its own place
-    q.hold({finger(X, Y)}, 8);
-    q.none();
-    q.hold({finger(X + 100, Y)}, 8);
-    q.none();
-    c = q.clicks();
-    CHECK(c.size() == 2 && near(c[1].x, X + 100, kPx));
-  }
-  {   // frames lost during a drag: released at once; during a pinch with Command: Command released
-    Pipeline p;
-    p.hold({finger(800, 1000)}, 2);
-    for (int k = 1; k <= 20; ++k) p.step({finger(800 + 10 * k, 1000)});
-    CHECK(p.g.buttons == kButtonLeft);
-    p.lose();
-    CHECK(p.clean() && p.noted(GestureKind::cancelLost) == 1 && p.g.mode == GestureMode::idle && trackerLive(p.tr) == 0);
-    GestureConfig cmd;
-    cmd.pinch = 1;
-    Pipeline q(TrackConfig(), cmd);
-    q.hold({finger(1400, 1000), finger(1700, 1000)}, 3);
-    for (int k = 1; k <= 10; ++k) q.step({finger(1400 - 10 * k, 1000), finger(1700 + 10 * k, 1000)});
-    CHECK(q.g.modifiers == kModifierCommand);
-    q.lose();
-    CHECK(q.clean() && q.g.modifiers == 0 && q.noted(GestureKind::pinchEnd) == 1);
-  }
-  {   // the plain pointer of before (piano-touch-gestures=0): down presses, moves drag, up releases
-    GestureConfig plain;
-    plain.gestures = false;
-    Pipeline p(TrackConfig(), plain);
-    p.hold({finger(X, Y)}, 3);
-    CHECK(p.sent.size() == 2 && p.sent[0].r.buttons == 0 && p.sent[1].r.buttons == kButtonLeft);
-    for (int k = 1; k <= 5; ++k) p.step({finger(X + 20 * k, Y)});
-    p.none();
-    CHECK(p.clean() && p.noted(GestureKind::plainUp) == 1 && near(p.sent.back().r.x, X + 100, kPx));
-  }
-  {   // the corners: positions stay on the panel, the HID values reach both ends
-    Pipeline p;
-    p.hold({finger(nodeX(0), nodeY(0))}, 8);
-    p.none();
-    Pipeline q;
-    q.hold({finger(nodeX(59), nodeY(39))}, 8);
-    q.none();
-    CHECK(p.clicks().size() == 1 && q.clicks().size() == 1);
-    if (p.clicks().size() == 1 && q.clicks().size() == 1) {
-      uint8_t r[kMaxReportBytes];
-      pointerReport(p.clicks()[0], kPanelW, kPanelH, false, r);
-      CHECK(le16(r + 1) < 600 && le16(r + 3) < 900);
-      pointerReport(q.clicks()[0], kPanelW, kPanelH, false, r);
-      CHECK(le16(r + 1) > kHidMax - 600 && le16(r + 3) > kHidMax - 900);
-    }
-  }
-}
-
-// piano-touch-rotate=1 with the gestures: the contacts mapped into the rotated desktop before the gestures, so a tap lands under the
-// finger and a scroll follows the desktop's directions (CGDisplayRotation 90: the panel's left edge up).
-static void testGestureRotation()
-{
-  for (uint32_t deg : {0u, 90u, 180u, 270u}) {
-    Pipeline p;
-    p.rotation = deg;
-    p.hold({finger(700, 500)}, 8);
-    p.none();
-    const std::vector<PointerReport> c = p.clicks();
-    const PatPoint want = pat_rotate(deg, 700, 500, kPanelW, kPanelH);
-    CHECK(c.size() == 1 && near(c[0].x, want.x, kPx) && near(c[0].y, want.y, kPx));
-    if (c.size() == 1) {   // the bytes: scaled over the rotated desktop (h x w at 90 and 270)
-      uint8_t r[kMaxReportBytes];
-      pointerReport(c[0], want.width, want.height, false, r);
-      CHECK(near(le16(r + 1), double(want.x) * kHidMax / (want.width - 1), 60) &&
-            near(le16(r + 3), double(want.y) * kHidMax / (want.height - 1), 60));
-    }
-  }
-  // At 90 the desktop's up is the panel's left edge: fingers moving toward it (panel x falling) scroll up; toward the panel's top
-  // edge (panel y falling) is the desktop's right: AC Pan right.
-  auto swipe = [](uint32_t deg, double dx, double dy) {
-    Pipeline p;
-    p.rotation = deg;
-    p.hold({finger(1500, 900), finger(1500, 1200)}, 3);
-    for (int k = 1; k <= 40; ++k) p.step({finger(1500 + dx * k / 40, 900 + dy * k / 40), finger(1500 + dx * k / 40, 1200 + dy * k / 40)});
-    p.none();
-    return std::pair<int32_t, int32_t>(p.wheel(), p.pan());
-  };
-  auto w = swipe(90, -320, 0);
-  CHECK(w.first >= 76 && w.second == 0);
-  w = swipe(90, 0, -320);
-  CHECK(w.second >= 76 && w.first == 0);
-  w = swipe(270, -320, 0);
-  CHECK(w.first <= -76 && w.second == 0);
-  w = swipe(180, 0, -320);
-  CHECK(w.first <= -76);
-  w = swipe(0, 0, -320);
-  CHECK(w.first >= 76);
-  // A drag at 90: it follows the finger in desktop coordinates (panel y falling = desktop x rising).
-  Pipeline p;
-  p.rotation = 90;
-  p.hold({finger(1000, 1500)}, 2);
-  for (int k = 1; k <= 30; ++k) p.step({finger(1000, 1500 - 20 * k)});
-  p.none();
-  CHECK(p.noted(GestureKind::dragEnd) == 1 && p.sent.back().r.x > p.sent[0].r.x + 500 && near(p.sent.back().r.y, p.sent[0].r.y, 8));
-}
-
 // The power states (TouchPower.h): the display off mutes (frames still read, slowly), the system off suspends (no frames) from
 // either, resume returns to what the display is; an unknown display counts as on; piano-touch-display=0 ignores it. The restart
 // plan: kept, go on; lost, at most two downloads per recovery pass.
@@ -1842,18 +1214,19 @@ static void testPower()
   CHECK(park.state() == PanelPark::requested && park.cancelRequest());
   CHECK(!park.acknowledge() && park.state() == PanelPark::released);
 
-  // The panel worker waits for an acknowledgement. The serving loop drains the active drag before acknowledging.
+  // The panel worker waits for an acknowledgement. The serving loop cancels the live touch (a drag) before acknowledging.
   Pipeline g;
   g.hold({finger(800, 1000)}, 2);
   for (int k = 1; k <= 20; ++k) g.step({finger(800 + 10 * k, 1000)});
-  CHECK(g.g.buttons == kButtonLeft);
+  CHECK(g.nat.downs == 1 && !nativeIdle(g.nat));
   TouchPower panel;
   panel.followDisplay = false;
   park.request();
-  CHECK(panel.step(false, 1, true) == PowerStep::mute);
+  const PowerStep muted = panel.step(false, 1, true);
+  CHECK(muted == PowerStep::mute && powerEndsTouches(muted));
   g.lose();
   CHECK(park.acknowledge() && park.state() == PanelPark::held && !park.cancelRequest());
-  CHECK(g.clean() && g.g.buttons == 0 && !g.sent.empty() && g.sent.back().r.buttons == 0);
+  CHECK(g.clean() && g.nat.cancels == 1 && g.noted(NativeNoteKind::cancel) == 1 && g.sent.size() >= 2);
   Rig spi(false);
   spi.c.eventBuf = spi.m.eventBuf();
   spi.c.payload = spi.m.payload;
@@ -1872,11 +1245,11 @@ static void testPower()
   CHECK(readIfRunning() && spi.bb.maxLen > 0);
   CHECK(packetChecksum(bytes.data() + kTransportBytes, spi.c.payload) == 1);
   trackerReset(g.tr, TrackConfig());
-  gestureReset(g.g, GestureConfig());
+  nativeReset(g.nat, false);
   g.sent.clear();
   g.hold({finger(1200, 700)}, 8);
   g.none();
-  CHECK(g.clicks().size() == 1);
+  CHECK(g.nat.downs == 1 && g.nat.ups == 1 && g.nat.cancels == 0 && g.clean());
 }
 
 static void testCorruptFramesDuringContact()
@@ -1884,7 +1257,7 @@ static void testCorruptFramesDuringContact()
   Pipeline g;
   g.hold({finger(800, 1000)}, 2);
   for (int k = 1; k <= 20; ++k) g.step({finger(800 + 10 * k, 1000)});
-  CHECK(g.g.buttons == kButtonLeft);
+  CHECK(g.nat.downs == 1 && !nativeIdle(g.nat));
   const uint64_t lastDecoded = g.now;
   const auto corrupt = packet(1, 0, nullptr, true);
   for (uint64_t t = 10; t <= kStallMs; t += 10) {
@@ -1896,13 +1269,14 @@ static void testCorruptFramesDuringContact()
       g.lose();
     }
   }
-  CHECK(g.clean() && g.g.buttons == 0 && g.g.taps == 0 && !g.sent.empty() && g.sent.back().r.buttons == 0);
+  CHECK(g.clean() && g.nat.cancels == 1 && g.nat.ups == 0 && !g.sent.empty());
   CHECK(g.stall.action(false, lastDecoded + kStallMs) == StallAction::none);
 }
 
 static void testSilentContactStall()
 {
-  // The first empty frame is still coasting. Finalize the tap at the decoded lift time, even with time-based tracker lift disabled.
+  // The first empty frame is still coasting. A stall after a decoded clear frame is the lift (an up, never a cancel), at the
+  // decoded lift time, even with time-based tracker lift disabled.
   TrackConfig tc;
   tc.liftMs = 0;
   for (bool two : {false, true}) {
@@ -1911,34 +1285,31 @@ static void testSilentContactStall()
     if (two) spots.push_back(finger(1200, 1000));
     clear.hold(spots, two ? 65 : 40);
     clear.none(1);
-    const uint64_t lastClear = clear.now;
-    const uint64_t tapLimit = two ? clear.g.cfg.twoTapMs : clear.g.cfg.holdMs;
-    const uint64_t duration = lastClear - clear.g.downMs;
-    CHECK(duration < tapLimit && duration + kStallMs > tapLimit);
-    CHECK(trackerLive(clear.tr) && clear.g.taps == 0 && clear.g.rights == 0 && clear.m->pointCount == 0);
+    CHECK(trackerLive(clear.tr) && clear.nat.ups == 0 && clear.m->pointCount == 0);
     clear.now += kStallMs - 1;
     CHECK(clear.stall.action(true, clear.now) == StallAction::none);
     CHECK(clear.stall.action(true, ++clear.now) == StallAction::lift);
     trackerLift(clear.tr);
     clear.route(clear.stall.lastDecodedMs);
+    clear.none(1);   // the lifting slots are free from the next frame on
     CHECK(!trackerLive(clear.tr) && clear.clean());
-    CHECK(clear.g.taps == unsigned(!two) && clear.g.rights == unsigned(two));
-    CHECK(clear.noted(two ? GestureKind::twoTap : GestureKind::tap) == 1 && clear.notes.back().ms == duration);
+    CHECK(clear.nat.downs == (two ? 2u : 1u) && clear.nat.ups == clear.nat.downs && clear.nat.cancels == 0);
+    CHECK(clear.noted(NativeNoteKind::up) == clear.nat.downs);
   }
 
-  // A second point on the last frame means the panel never confirmed clear glass. Do not finish a tap on silence.
+  // A second point on the last frame means the panel never confirmed clear glass. Silence then cancels, never lifts.
   Pipeline unclear;
   unclear.hold({finger(800, 1000)}, 4);
   unclear.none(1);
   unclear.step({finger(1500, 600, 300)});
-  CHECK(trackerLive(unclear.tr) && unclear.g.taps == 0 && unclear.m->pointCount == 1);
+  CHECK(trackerLive(unclear.tr) && unclear.nat.ups == 0 && unclear.m->pointCount == 1);
   unclear.now += kStallMs;
   CHECK(unclear.stall.action(true, unclear.now) == StallAction::cancel);
   unclear.lose();
-  CHECK(!trackerLive(unclear.tr) && unclear.g.taps == 0 && unclear.clean());
+  CHECK(!trackerLive(unclear.tr) && unclear.nat.cancels == 1 && unclear.nat.ups == 0 && unclear.clean());
   unclear.hold({finger(1200, 700)}, 4);
   unclear.none();
-  CHECK(unclear.g.taps == 1 && unclear.clean());
+  CHECK(unclear.nat.downs == 2 && unclear.nat.ups == 1 && unclear.clean());
 }
 
 // The CPU latency hold of a read burst: taken at the first busy pass, kept through the burst and 1.5 s after, then released.
@@ -2619,14 +1990,9 @@ int main(int argc, char **argv)
   testPacketBounds();
   testCalibration();
   testOrientation();
-  testHid();
-  testRotation();
+  testRotationLatch();
   testPoints();
   testTracker();
-  testSlopBoundary();
-  testTwoTapReplacement();
-  testGestures();
-  testGestureRotation();
   testBurstHold();
   testPower();
   testCorruptFramesDuringContact();
@@ -2641,7 +2007,7 @@ int main(int argc, char **argv)
     return 1;
   }
   std::printf("PASS: PianoTouch host tests (NT36532E model over whole transfers and by hand, %d real image(s), matrix, calibration, "
-              "orientation, tip, HID, rotation, points, tracker, palms, gestures, gestures under rotation, burst hold, clocks, "
+              "orientation, tip, the rotation latch, points, tracker, palms, the native router, burst hold, clocks, "
               "pace, the active controller after a lift, the quiet reference, power states, the probe)\n", argc - 1);
   return 0;
 }

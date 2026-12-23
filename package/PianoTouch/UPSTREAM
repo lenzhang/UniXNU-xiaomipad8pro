@@ -67,15 +67,15 @@ UniXNU-piano (this repository), BSD-2-Clause-Patent:
     sha256 f05d9d9912b1ae5b57000dcc49f6a4539410e5212c34b31aa4270e31cfac8afc): the IOHIDDevice subclass, its publication from start
     and the event-service notification, the codeless IOHIDEventDriver personality and the vtable check of
     tooling/k27/kext/PianoTouch.json; the TLMM pin handling (eGPIO claim, the rising-edge latch with the GIC delivery off), the step
-    and boot-argument layout. The tablet report's shape (absolute X/Y 0..32767 and buttons) is the source HID class's tablet mode
-    (the same file); TouchHid.h's descriptor is written from the HID 1.11 specification and the Usage Tables.
+    and boot-argument layout. (The tablet pointer derived from the source HID class's tablet mode, TouchHid.h, was deleted on
+    2026-12-24: the panel is a native touch screen, TouchScreenHid.h, written from the HID 1.11 specification and the Usage Tables.)
   package/PianoKeyboard/HidDescriptors.h (makeTouchpadDescriptor) and docs/drivers/keyboard.md §6a: the scroll resolution declared
     through the Wheel's physical extents (Unit inch, Unit Exponent -3, the integer quotient IOHIDEventService takes) and fine counts
-    in place of a Resolution Multiplier, re-used in TouchHid.h makeTouchDescriptor; the scroll direction convention (fingers up =
-    wheel up, right = AC Pan right) and the axis lock rule (one axis at least twice the other).
+    in place of a Resolution Multiplier, re-used in TouchHid.h makeTouchDescriptor until its deletion on 2026-12-24 (with the
+    scroll direction convention and the axis lock rule of the pointer gestures).
   package/include/PianoPowerContract.h: the two power states and pianopower::join (the contract of docs/power.md §4), included.
   New for this package (2026-11-11), no outside source: TouchTrack.h (the multi-contact tracker, the hysteresis, the palm rejection),
-  TouchGesture.h (the gestures), TouchPower.h (suspend and the display off), TouchPace.h's no-edge reads and BurstHold, Nt36532.h's
+  TouchPower.h (suspend and the display off), TouchPace.h's no-edge reads and BurstHold, Nt36532.h's
   probeState. Facts behind TouchPower.h: piano's Ubuntu (docs/ubuntu-history/device.md §2.10, kernel.md: the THP stream after
   panel enable and stopped at disable, touch transfers stopped before the SPI bus suspends, an asynchronous restart, touch no wake
   source).

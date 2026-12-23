@@ -66,8 +66,6 @@ piano-thermal-adc-s
 piano-thermal-fast-ms
 piano-thermal-shutdown
 piano-touch
-piano-touch-native
-piano-touch-pinch
 piano-wifi
 piano-wifi-apple80211
 piano-wifi-apple80211-gaps

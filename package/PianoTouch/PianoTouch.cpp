@@ -4,8 +4,8 @@
 // every frame, and is powered with the panel (no rail of its own: nothing is voted). It has no flash for its touch firmware: the host
 // downloads the panel's image (BOE or CSOT by GPIO100, staged by tooling/k27/build-native-piano-touch.sh from an ignored out/ copy,
 // never committed) into its SRAM at every start; it then streams raw 40 x 60 matrices that TouchMatrix.h turns into contacts,
-// TouchTrack.h follows them (stable IDs, palms rejected) and TouchGesture.h turns them into what macOS understands from a HID pointer
-// (tap = click, hold = right click, drag, two-finger scroll, two-finger tap = right click; TouchHid.h's absolute pointer with a wheel).
+// TouchTrack.h follows them (stable IDs, palms rejected) and every followed finger is a touch of macOS's native touch screen
+// (TouchScreenHid.h's HID multi-touch Touch Screen, TouchNative.h's slots; macOS makes the gestures: docs/drivers/touch.md §17).
 //
 // Steps (each logs "PianoTouch: step N ..." before it touches anything; "FAILED at step N" when it stops there):
 //   1 survey     read only: the six pins, the GCC votes/branches/rate of SE2, SE2's registers when its clocks run, the SMMU entry
@@ -22,27 +22,16 @@
 //                announced it (an edge, or the line still high; never by a timer, TouchPace.h): the latch polled every
 //                piano-touch-poll ms while the panel is busy, once per piano-touch-idle ms at rest (or, with piano-touch-irq=1, the
 //                TLMM summary interrupt, package/common/PianoIrq.h); an idling controller is not read at all; checksum,
-//                transport kind, counter, type; the matrix decoder, the contacts (TouchTrack.h) and the gestures (TouchGesture.h);
-//                at level 2 their reports to the HID pointer (TouchHid.h). While the panel is busy a CPU latency hold (k27 0061's
+//                transport kind, counter, type; the matrix decoder and the contacts (TouchTrack.h); at level 2 their reports to
+//                the native touch screen (TouchNative.h). While the panel is busy a CPU latency hold (k27 0061's
 //                piano_cpuidle_latency_hold, compiled in when the kernel the build links has it). Eleven watchdog frames in a row:
 //                the download again, at once and then every 10 s while it comes back, never given up (TouchPace.h)
 //
 // Boot arguments (default: inert, the service does not even probe):
-//   piano-touch=1            steps 1-7; frame statistics, contacts and the gestures they make in the log; nothing goes to macOS
-//   piano-touch=2            the same and the HID pointer (docs/drivers/touch.md §14: tap = click, hold = right click, drag = drag,
-//                            two fingers scroll, two-finger tap = right click); positions are then not logged (taps at the login
-//                            window could spell a password on an on-screen keyboard); piano-touch-trace=1 logs them
-//   piano-touch-gestures=0   level 2 as before the gestures: the first contact is the tip (down presses, up releases)
-//   piano-touch-hold=MS      still this long: a right click (default 500; 0: never; 200..3000)
-//   piano-touch-slop=PX      movement (panel pixels) that makes a drag, a scroll or a pinch (default 64; 4..200; 32 before
-//                            2026-11-12, when attend1's short taps became drags)
-//   piano-touch-drag-delay=MS past the slop this long before a drag starts; lifted before, the touch is a tap (default 80;
-//                            0: at once, as before 2026-11-12; at most 500)
-//   piano-touch-scroll=PX    finger travel per wheel count (default 4; 1..64)
-//   piano-touch-scroll-res=N the scroll resolution the descriptor declares, counts per inch (default 45; 10..900)
-//   piano-touch-scroll-invert=1  scroll against macOS's natural direction setting (both axes)
-//   piano-touch-pinch=N      0 a pinch sends nothing; 1 Command + wheel (default, the daily line); 2 Control + wheel
-//                            (Accessibility Zoom); 1 and 2 add the keyboard modifiers to the descriptor (report IDs)
+//   piano-touch=1            steps 1-7; frame statistics and contacts in the log; nothing goes to macOS
+//   piano-touch=2            the same and the native touch screen: every finger a touch of it (docs/drivers/touch.md §17); positions
+//                            are then not logged (taps at the login window could spell a password on an on-screen keyboard);
+//                            piano-touch-trace=1 logs them
 //   piano-touch-palm=N       a blob of N nodes or more is a palm (default 48; 0: no palm rejection by size)
 //   piano-touch-confirm=N    frames a new contact needs (default 2; 1..5); piano-touch-fast=P: a first peak of P counts at once
 //                            (default twice the threshold; 0: never)
@@ -71,21 +60,11 @@
 //                            the idle period + 50 ms, the display off every 200 ms; 25..200). Default 0: never (TouchPace.h)
 //   piano-wake-log=S         the "idle: N wakeups" line every S seconds (default 60, 0 none; shared with the other drivers)
 //   piano-touch-trace=1      more frame headers, and contact positions at level 2
-//   piano-touch-mt=1 (the default since 2026-12-02) two or more fingers to macOS's multitouch stack (TouchMt.h, MtHid.h: a second HID
-//                            device, a trackpad of Apple's multitouch family; pinch, rotate, swipes, scrolling with momentum) ahead of
-//                            the native touch screen and the pointer engine alike; one finger keeps the native screen (or the pointer
-//                            without it). The takeover works from both: TouchMt.h's claim cancels the screen's touches
-//   piano-touch-mt=0         the rollback: nothing is published and its router stays idle, as lead/v131y8 (which refused the token)
-//   piano-touch-mt-scale=PCT the size the surface declares, percent of the panel's (default 100: 1:1 in millimetres; 25..400)
-//   piano-touch-mt-tap=0     no right click from a two-finger tap on the multitouch path (default 1, as without it)
-//   piano-touch-mt-trace=1   every multitouch frame summarised in the log (default: the first 40 and the gestures)
 //   piano-touch-inject=1     TEST ONLY: root may play scripted frames (TouchInject.h) through machdep.piano_touch_inject; a frame
 //                            period of piano-touch-inject-ms (default 8; 4..50). Never in a daily profile
-//   piano-touch-native=N     the panel as macOS's native touch screen (TouchScreenHid.h, TouchNative.h: a second HID device, a HID
-//                            multi-touch Touch Screen that IOHIDEventDriver takes and WindowServer turns into direct touches; private
-//                            host-checks 20261122-touch NATIVE-TOUCH.md): 1 every finger is a touch of it instead of the pointer
-//                            gestures (default, the daily line); 2 published, the pointer gestures stay until root writes "on" to
-//                            machdep.piano_touch_native ("off" back; A/B on one boot); 0: nothing published, as before
+// The native touch screen (TouchScreenHid.h, TouchNative.h; private host-checks 20261122-touch NATIVE-TOUCH.md) is the only device at
+// piano-touch=2: a HID multi-touch Touch Screen that IOHIDEventDriver takes and WindowServer turns into direct touches, every finger
+// in a slot of its own; machdep.piano_touch_native reads its state (root: axes=panel|desktop, uuid=U).
 //   piano-touch-native-axes=0 its positions in the rotated desktop's axes (default 1: the panel's own; BackBoard applies the display's
 //                            rotation to a digitizer's positions itself, touch-native2's 90-degree taps; also "axes=panel|desktop" there)
 //   piano-touch-native-uuid=U the display UUID (8-4-4-4-12 hex) the touch screen's event service carries as "displayUUID"; default: the
@@ -126,9 +105,6 @@
 #include "Nt36532.h"
 #include "TouchMatrix.h"
 #include "TouchTrack.h"
-#include "TouchGesture.h"
-#include "TouchHid.h"
-#include "TouchMt.h"
 #include "StylusHidModel.h"   // the type-29 telemetry sink (piano-touch-stylus=1); no pen device is published
 #include "TouchInject.h"
 #include "TouchScreenHid.h"
@@ -172,11 +148,10 @@ namespace {
 
 struct Args {
   uint32_t level, stop, bus, khz, seirq, smmu, loopback, mode, baseline, stylus, threshold, flip, pollMs, trace, idleMs, irq, rotate;
-  uint32_t gestures, holdMs, slopPx, dragDelayMs, scrollPx, scrollRes, scrollInvert, pinch, palmNodes, confirm, fastPeak, cpuHoldUs,
-      noEdgeMs;
+  uint32_t palmNodes, confirm, fastPeak, cpuHoldUs, noEdgeMs;
   uint32_t pm, display, irqStorm;
-  uint32_t mt, mtRefused, mtScale, mtTap, mtTrace, inject, injectMs;
-  uint32_t native, nativeAxes;
+  uint32_t inject, injectMs;
+  uint32_t nativeAxes;
   char nativeUuid[40];
 };
 Args gArgs;
@@ -217,16 +192,7 @@ void readArgs()
   gArgs.irqStorm = bootArg("piano-touch-irq-storm", 1) == 1;
   gArgs.noEdgeMs = TouchPace::clampBlind(bootArg("piano-touch-noedge", 0));
   gArgs.rotate = bootArg("piano-touch-rotate", 0);
-  // The gestures (TouchGesture.h) and the contacts (TouchTrack.h); 0 turns off what has an "off".
-  gArgs.gestures = bootArg("piano-touch-gestures", 1);
-  const uint32_t hold = bootArg("piano-touch-hold", 500);
-  gArgs.holdMs = hold ? clampArg(hold, 200, 3000) : 0;
-  gArgs.slopPx = clampArg(bootArg("piano-touch-slop", 64), 4, 200);
-  gArgs.dragDelayMs = clampArg(bootArg("piano-touch-drag-delay", 80), 0, 500);
-  gArgs.scrollPx = clampArg(bootArg("piano-touch-scroll", 4), 1, 64);
-  gArgs.scrollRes = touchScrollResolution(bootArg("piano-touch-scroll-res", kTouchScrollResolution));
-  gArgs.scrollInvert = bootArg("piano-touch-scroll-invert", 0);
-  gArgs.pinch = clampArg(bootArg("piano-touch-pinch", 1), 0, 2);
+  // The contacts (TouchTrack.h); 0 turns off what has an "off".
   const uint32_t palm = bootArg("piano-touch-palm", 48);
   gArgs.palmNodes = palm ? clampArg(palm, 8, 2400) : 0;
   gArgs.confirm = clampArg(bootArg("piano-touch-confirm", 2), 1, 5);
@@ -236,18 +202,8 @@ void readArgs()
   // The power contract (TouchPower.h): the power tree (system sleep, restart), and the display's state.
   gArgs.pm = bootArg("piano-touch-pm", 1);
   gArgs.display = bootArg("piano-touch-display", 1);
-  // The multitouch trackpad (piano-touch-mt, TouchMt.h, MtHid.h): on by default (owner 2026-12-02; lead/v131y8 had the token refused).
-  // piano-touch-mt=0 is the explicit rollback: nothing is published, the router stays idle exactly as in touch-native3. The device
-  // (PianoTouch.json's "PianoTouchMultitouch", AppleMultitouchDriver's V2 event driver on our location ID) takes two or more fingers
-  // ahead of the native touch screen and the pointer engine alike; one finger keeps the native screen (or the pointer without it).
-  gArgs.mt = bootArg("piano-touch-mt", 1);
-  gArgs.mtRefused = gArgs.mt ? 0 : 1;
-  gArgs.mtScale = clampArg(bootArg("piano-touch-mt-scale", 100), 25, 400);
-  gArgs.mtTap = bootArg("piano-touch-mt-tap", 1);
-  gArgs.mtTrace = bootArg("piano-touch-mt-trace", 0);
   gArgs.inject = bootArg("piano-touch-inject", 0) ? 1 : 0;
   gArgs.injectMs = clampArg(bootArg("piano-touch-inject-ms", 8), 4, 50);
-  gArgs.native = clampArg(bootArg("piano-touch-native", 1), 0, 2);
   gArgs.nativeAxes = bootArg("piano-touch-native-axes", 1) ? 1 : 0;
   // a string boot argument: the display UUID (checked before use: screenUuidValid)
   memset(gArgs.nativeUuid, 0, sizeof gArgs.nativeUuid);
@@ -262,28 +218,6 @@ TrackConfig trackConfig()
   c.fastPeak = int32_t(gArgs.fastPeak);
   c.palmNodes = gArgs.palmNodes;
   c.palmPeaks = gArgs.palmNodes ? 3 : 0;
-  return c;
-}
-MtConfig mtConfig()
-{
-  MtConfig c;
-  c.enabled = gArgs.mt != 0 && gArgs.gestures != 0;
-  c.minFrames = 2;
-  c.slopPx = int32_t(gArgs.slopPx);
-  c.twoTapRight = gArgs.mtTap != 0;
-  c.scalePct = gArgs.mtScale;
-  return c;
-}
-GestureConfig gestureConfig()
-{
-  GestureConfig c;
-  c.gestures = gArgs.gestures != 0;
-  c.holdMs = gArgs.holdMs;
-  c.slopPx = int32_t(gArgs.slopPx);
-  c.dragDelayMs = gArgs.dragDelayMs;
-  c.scrollPx = int32_t(gArgs.scrollPx);
-  c.scrollInvert = gArgs.scrollInvert != 0;
-  c.pinch = uint8_t(gArgs.pinch);
   return c;
 }
 
@@ -380,7 +314,6 @@ uint64_t nowUs()
 }
 uint64_t nowMs() { return nowUs() / 1000; }
 const char *const kFlipNames[5] = {"0 (none)", "1 (X)", "2 (Y)", "3 (X and Y)", "auto"};
-const char *const kPinchNames[3] = {"recognised, nothing sent", "Command + wheel", "Control + wheel"};
 
 // Explicit ldr/str, as PianoDwc3 does: every store from a general register (Qualcomm's trapped SMMU registers need that).
 inline uint32_t rd32(uintptr_t a)
@@ -511,111 +444,7 @@ bool panelDisplayUuid(char *out, size_t size)
 }
 }  // namespace
 
-// --------------------------------------------------------------------------------------------------------------- the HID device
-// The IOHIDDevice subclass of package/PianoInput's PianoHIDDevice and PianoKeyboard's PianoKeyboardHID (UPSTREAM) with the
-// pointer descriptor of TouchHid.h (made for the scroll resolution and the pinch's modifiers before start).
-class PianoTouchHID : public IOHIDDevice {
-  OSDeclareDefaultStructors(PianoTouchHID)
-
-public:
-  TouchDescriptor fDescriptor = kTouchDescriptorDefault;
-  IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override;
-  OSString *newTransportString() const override { return OSString::withCString("SPI"); }
-  OSString *newManufacturerString() const override { return OSString::withCString("UniXNU"); }
-  OSString *newProductString() const override { return OSString::withCString("Piano Touch Screen"); }
-  OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(kVendorId, 32); }
-  OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(kProductId, 32); }
-  OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(0x50540000u, 32); }
-  OSNumber *newPrimaryUsagePageNumber() const override { return OSNumber::withNumber(0x01, 32); }
-  OSNumber *newPrimaryUsageNumber() const override { return OSNumber::withNumber(0x02, 32); }
-};
-
-OSDefineMetaClassAndStructors(PianoTouchHID, IOHIDDevice)
-
-IOReturn PianoTouchHID::newReportDescriptor(IOMemoryDescriptor **descriptor) const
-{
-  *descriptor = IOBufferMemoryDescriptor::withBytes(fDescriptor.bytes, fDescriptor.length, kIODirectionNone);
-  return *descriptor ? kIOReturnSuccess : kIOReturnNoMemory;
-}
-
-// ---------------------------------------------------------------------------------------------- the multitouch device (piano-touch-mt=1)
-// MtHid.h's trackpad: its descriptor, identity and feature answers. AppleMultitouchDriver's AppleMultitouchHIDEventDriverV2 takes it
-// (PianoTouch.json "PianoTouchMultitouch", matched on our location ID), builds an AppleMultitouchDevice from the answers, and the
-// MultitouchHID plug-in turns the frames into gestures. Every report asked for is counted (machdep.piano_touch_mt) and the first
-// ones logged: the boot shows the handshake as macOS ran it.
-class PianoTouchMT : public IOHIDDevice {
-  OSDeclareDefaultStructors(PianoTouchMT)
-
-public:
-  MtSurface fSurface = {23680, 23680};
-  volatile uint8_t fAsked = 0;          // the report a setReport 0x01 asked about
-  volatile uint32_t fGets = 0, fSets = 0, fUnknown = 0, fLogged = 0;
-  uint32_t fGetsBy[16] = {};            // by MtHid.h report: 00 01 02 D1 D3 D0 A1 D9 7F C8 DB, other
-  static unsigned slot(uint8_t id);
-  IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override;
-  IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options) override;
-  IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options) override;
-  OSString *newTransportString() const override { return OSString::withCString("I2C"); }
-  OSString *newManufacturerString() const override { return OSString::withCString("Apple Inc."); }
-  OSString *newProductString() const override { return OSString::withCString("Piano Touch Multitouch"); }
-  OSString *newSerialNumberString() const override { return OSString::withCString("PianoTouchMT"); }
-  OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(kMtVendorId, 32); }
-  OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(kMtProductId, 32); }
-  OSNumber *newVersionNumber() const override { return OSNumber::withNumber(kMtVersion, 32); }
-  OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(kMtLocationId, 32); }
-  OSNumber *newPrimaryUsagePageNumber() const override { return OSNumber::withNumber(0x01, 32); }
-  OSNumber *newPrimaryUsageNumber() const override { return OSNumber::withNumber(0x02, 32); }
-};
-
-OSDefineMetaClassAndStructors(PianoTouchMT, IOHIDDevice)
-
-unsigned PianoTouchMT::slot(uint8_t id)
-{
-  static const uint8_t kIds[11] = {0x00, 0x01, 0x02, 0xd1, 0xd3, 0xd0, 0xa1, 0xd9, 0x7f, 0xc8, 0xdb};
-  for (unsigned i = 0; i < 11; ++i)
-    if (kIds[i] == id) return i;
-  return 11;
-}
-
-IOReturn PianoTouchMT::newReportDescriptor(IOMemoryDescriptor **descriptor) const
-{
-  *descriptor = IOBufferMemoryDescriptor::withBytes(kMtDescriptor.bytes, kMtDescriptor.length, kIODirectionNone);
-  return *descriptor ? kIOReturnSuccess : kIOReturnNoMemory;
-}
-
-// A feature (or any) report asked for: MtHid.h's answer; a report this device does not have is answered with nothing (success), as
-// the trackpads the answers come from do.
-IOReturn PianoTouchMT::getReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options)
-{
-  const uint8_t id = uint8_t(options & 0xff);
-  uint8_t b[96];
-  const unsigned n = mtFeature(id, fAsked, fSurface, b, sizeof b);
-  const unsigned room = report ? unsigned(report->getLength()) : 0;
-  if (report && n) report->writeBytes(0, b, n < room ? n : room);
-  __atomic_add_fetch(&fGets, 1, __ATOMIC_RELAXED);
-  ++fGetsBy[slot(id)];
-  if (!n) __atomic_add_fetch(&fUnknown, 1, __ATOMIC_RELAXED);
-  if (__atomic_add_fetch(&fLogged, 1, __ATOMIC_RELAXED) <= 64)
-    IOLog("PianoTouch: mt: getReport type %u id %#04x%s -> %u bytes (buffer %u)\n", unsigned(reportType), id,
-          id == 0x01 ? (fAsked ? " (the size of the asked report)" : " (nothing asked)") : "", n, room);
-  return kIOReturnSuccess;
-}
-
-IOReturn PianoTouchMT::setReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options)
-{
-  const uint8_t id = uint8_t(options & 0xff);
-  uint8_t b[8] = {};
-  const unsigned len = report ? unsigned(report->getLength()) : 0;
-  if (report) report->readBytes(0, b, len < sizeof b ? len : sizeof b);
-  if (id == 0x01 && len >= 2) fAsked = b[1];
-  __atomic_add_fetch(&fSets, 1, __ATOMIC_RELAXED);
-  if (__atomic_add_fetch(&fLogged, 1, __ATOMIC_RELAXED) <= 64)
-    IOLog("PianoTouch: mt: setReport type %u id %#04x, %u bytes: %02x %02x %02x %02x\n", unsigned(reportType), id, len, b[0], b[1],
-          b[2], b[3]);
-  return kIOReturnSuccess;
-}
-
-// ---------------------------------------------------------------------------------- the native touch screen (piano-touch-native=1|2)
+// --------------------------------------------------------------------------------------------------- the native touch screen
 // TouchScreenHid.h's HID multi-touch Touch Screen. IOHIDEventDriver takes it (PianoTouch.json "PianoTouchScreenEventDriver"):
 // IOHIDEventService marks the service DisplayIntegrated for its Touch Screen usage, the Untouch usage makes the driver dispatch one
 // collection event per report, and WindowServer turns the digitizer events of a service conforming to Digitizer / Touch Screen into
@@ -652,30 +481,19 @@ class PianoTouch : public IOService {
   OSDeclareDefaultStructors(PianoTouch)
 
   enum class BusKind : uint8_t { none, geni, gpio };
-  PianoTouchHID *fHid = nullptr;
-  IONotifier *fPublished = nullptr;
-  // The multitouch path (piano-touch-mt=1, TouchMt.h): its device, the driver macOS gave it, its frames.
-  PianoTouchMT *fMtHid = nullptr;
-  IONotifier *fAmdPublished = nullptr;
-  MtRouter fMt;
-  uint64_t fMtEpochMs = 0, fMtLastReportMs = 0;
-  uint32_t fMtLines = 0;
-  volatile uint32_t fMtSent = 0, fMtSendErrors = 0;
-  const char *volatile fMtDriver = "none";
-  volatile bool fMtAmd = false;
+  IONotifier *fPublished = nullptr;   // the touch screen's event service (eventServicePublished)
   // The test-only injection (piano-touch-inject=1, TouchInject.h): a script written by root, played by the frame thread.
   IOLock *fInjectLock = nullptr;
   InjectScript *fInjectNext = nullptr, *fInjectPlay = nullptr;
   volatile bool fInjectPending = false;
   uint32_t fInjectPlayed = 0, fInjectRefused = 0;
   char fInjectStatus[160] = "none";
-  // The native touch screen (piano-touch-native=1|2, TouchNative.h): its device, the driver macOS gave it, the mode, its reports. A mode
-  // or axes switch root asks for (machdep.piano_touch_native) is taken by the frame thread when no contact is active.
+  // The native touch screen (piano-touch=2, TouchNative.h): its device, the driver macOS gave it, its reports. An axes switch root asks
+  // for (machdep.piano_touch_native) is taken by the frame thread when no contact is active.
   PianoTouchScreen *fScreen = nullptr;
   NativeRouter fNative;
-  volatile bool fNativeOn = false;
-  volatile int fNativeWant = -1, fAxesWant = -1;
-  volatile uint32_t fNativeSent = 0, fNativeErrors = 0, fNativeSwitches = 0;
+  volatile int fAxesWant = -1;
+  volatile uint32_t fNativeSent = 0, fNativeErrors = 0;
   uint32_t fNativeLines = 0;
   const char *volatile fNativeDriver = "none";
   volatile int fNativeDispInt = -1, fNativeBuiltIn = -1, fNativeCollection = -1;
@@ -701,13 +519,10 @@ class PianoTouch : public IOService {
   const char *fFwName = "none";
   uint8_t *fFrame = nullptr;
   Matrix *fMatrix = nullptr;
-  // The contacts and their gestures (TouchTrack.h, TouchGesture.h); at level 2 the reports go to fHid.
+  // The contacts (TouchTrack.h); at level 2 every finger goes to fScreen (TouchNative.h).
   Tracker fTracker;
-  Gesture fGesture;
-  bool fReportIds = false;              // the pinch's modifiers are in the descriptor
-  PointerDelivery fPointerDelivery;
   NativeDelivery fNativeDelivery;
-  uint32_t fContactLines = 0, fGestureLines = 0, fLastGestureStats = 0;
+  uint32_t fContactLines = 0, fLastNativeStats = 0;
   // The CPU latency hold of a read burst (TouchPace.h BurstHold; piano_cpuidle_latency_hold when compiled in).
   BurstHold fBurst;
   int fCpuHold = -1;
@@ -738,7 +553,7 @@ class PianoTouch : public IOService {
   uint64_t fStartMs = 0, fLastReadMs = 0, fLastStatsMs = 0;
   ContactStall fStall;
   uint32_t fEdges = 0, fReads = 0, fData = 0, fGood = 0, fBad = 0, fInconsistent = 0, fHand = 0, fWdt = 0, fReadErrors = 0;
-  uint32_t fDownloads = 0, fGaps = 0, fStale = 0, fShown = 0, fSent = 0, fSendErrors = 0;
+  uint32_t fDownloads = 0, fGaps = 0, fStale = 0, fShown = 0;
   uint32_t fTypes[8] = {}, fTypeCount[8] = {};
   uint64_t fReadUsSum = 0;
   uint32_t fReadUsMax = 0, fReadsSinceStats = 0, fEdgesSinceStats = 0;
@@ -794,12 +609,8 @@ class PianoTouch : public IOService {
   void latchIrq(bool restore = false);
   void clearLatch();
   void armIrq();
-  bool publish();
-  bool publishMt();
-  void sendMt(const MtFrameOut &f, uint64_t now);
-  void deliverMt(const MtOut &o, uint64_t now);
+  void watchEventServices();
   void playInject(const MatrixConfig &mc);
-  static bool amdPublished(void *target, void *refCon, IOService *service, IONotifier *notifier);
   bool publishNative(bool first);
   int republishNative(const char *uuid);
   void nativeDeferred(uint64_t now);
@@ -811,12 +622,9 @@ class PianoTouch : public IOService {
   void serve();
   FrameResult frame(uint32_t readUs);
   void contacts(uint64_t now);
-  void gestures(uint64_t now);
+  void touches(uint64_t now);
   void lost(uint64_t now);
   bool inputQuiescing() const;
-  void deliver(const GestureOut &out);
-  void send(const PointerReport &r);
-  bool sendBytes(const uint8_t *bytes, unsigned length);
   void burst(uint64_t now, bool busy, bool end = false);
   int displayState(uint64_t now);
   void powerStep(PowerStep step, const MatrixConfig &mc, uint64_t now);
@@ -826,7 +634,6 @@ class PianoTouch : public IOService {
 
 public:
   int injectWrite(const char *text, unsigned len);
-  void mtStatus(char *out, size_t size);
   int nativeWrite(const char *text, unsigned len);
   void nativeStatus(char *out, size_t size);
   using IOService::callPlatformFunction;
@@ -866,19 +673,12 @@ bool PianoTouch::start(IOService *provider)
   if (!IOService::start(provider)) return false;
   note("start: piano-touch=%u (%s), stop %u, bus %u (%s), %u kHz, seirq %u, smmu %u, loopback %u, mode %u, baseline %u, stylus %s, "
        "threshold %u, flip %s, poll %u ms, idle %u ms (%s), irq %u, noedge %u ms; firmware BOE %llu bytes, CSOT %llu bytes",
-       gArgs.level, gArgs.level >= 2 ? "HID tablet pointer for macOS" : "log only, nothing for macOS", gArgs.stop, gArgs.bus,
+       gArgs.level, gArgs.level >= 2 ? "the native touch screen for macOS" : "log only, nothing for macOS", gArgs.stop, gArgs.bus,
        gArgs.bus == 0 ? "GENI, else by hand" : gArgs.bus == 1 ? "GENI only" : "by hand only", gArgs.khz, gArgs.seirq, gArgs.smmu,
        gArgs.loopback, gArgs.mode, gArgs.baseline, gArgs.stylus ? "on" : "off", gArgs.threshold, kFlipNames[gArgs.flip], gArgs.pollMs,
        gArgs.idleMs, gArgs.idleMs ? "the latch once per idle period at rest" : "every frame at once", gArgs.irq, gArgs.noEdgeMs,
        (unsigned long long)piano_touch_firmware_boe_size, (unsigned long long)piano_touch_firmware_csot_size);
   setProperty("piano-touch", gArgs.level, 32);
-  if (gArgs.gestures)
-    note("gestures: tap = click, held %u ms = right click%s, moved past %u px for %u ms = drag, two-finger tap = right click, "
-         "two-finger scroll %u px a count (declared %u/inch, %s), pinch %s", gArgs.holdMs, gArgs.holdMs ? "" : " (never)",
-         gArgs.slopPx, gArgs.dragDelayMs, gArgs.scrollPx, gArgs.scrollRes,
-         gArgs.scrollInvert ? "inverted" : "the content follows the fingers under natural scrolling", kPinchNames[gArgs.pinch]);
-  else
-    note("gestures: off (piano-touch-gestures=0): the first contact is the tip, down presses, up releases");
   char fast[48] = "", palm[96] = "off (piano-touch-palm=0)";
   if (gArgs.fastPeak) snprintf(fast, sizeof fast, ", at once from a peak of %u", gArgs.fastPeak);
   if (gArgs.palmNodes) snprintf(palm, sizeof palm, "a blob of %u nodes or 3 peaks, and where one was for 500 ms", gArgs.palmNodes);
@@ -917,14 +717,10 @@ bool PianoTouch::start(IOService *provider)
     if (gArgs.stop == 3 || !smmuStep) note("stopped before step 3 (bus): piano-touch-stop=%u", gArgs.stop);
     return true;
   }
-  // The HID device from start, as PianoInput and PianoDwc3 publish theirs; it sends nothing until a contact comes.
-  if (gArgs.level >= 2 && !publish()) return true;
-  // The multitouch device (piano-touch-mt=1) and the sysctls (machdep.piano_touch_mt, with piano-touch-inject=1 the injection).
-  if (gArgs.mt && gArgs.level >= 2 && gArgs.gestures) publishMt();
-  else if (gArgs.mt) note("mt: piano-touch-mt=1 needs piano-touch=2 and the gestures: no multitouch device");
-  if (gArgs.mtRefused) note("mt: piano-touch-mt=0: the multitouch trackpad is off (the explicit rollback)");
-  // The native touch screen (piano-touch-native=1|2; machdep.piano_touch_native).
-  if (gArgs.native && gArgs.level >= 2) {
+  // The native touch screen from start (machdep.piano_touch_native): every finger is a touch of it; it sends nothing until a contact
+  // comes. Its event service is watched first: the display binding is set in that service's first-publish notification.
+  if (gArgs.level >= 2) {
+    watchEventServices();
     fScreenLock = IOLockAlloc();
     if (gArgs.nativeUuid[0]) {
       strlcpy(fNativeUuid, gArgs.nativeUuid, sizeof fNativeUuid);
@@ -939,7 +735,6 @@ bool PianoTouch::start(IOService *provider)
       note("native: the panel's display UUID (NativeGopDisplay IOMFBUUID) is not there yet: the touch screen waits for it (at most 60 s)");
     }
   }
-  else if (gArgs.native) note("native: piano-touch-native=%u needs piano-touch=2: no touch screen", gArgs.native);
   if (gArgs.inject) {
     fInjectLock = IOLockAlloc();
     fInjectNext = static_cast<InjectScript *>(IOMallocZeroData(sizeof(InjectScript)));
@@ -1529,48 +1324,20 @@ void PianoTouch::armIrq()
     note("frames: gpio162 interrupt NOT used (%s): idle frames' edges by 1 ms polls", why);
 }
 
-// --------------------------------------------------------------------------------------------------------------- HID (level 2)
-bool PianoTouch::publish()
+// ------------------------------------------------------------------------------------------------- the event service (level 2)
+// The touch screen's IOHIDEventDriver is seen at its first publication: eventServicePublished records it and binds the display.
+void PianoTouch::watchEventServices()
 {
-  PianoTouchHID *hid = OSTypeAlloc(PianoTouchHID);
-  if (!hid || !hid->init(nullptr)) {
-    OSSafeReleaseNULL(hid);
-    stage(-3, "HID device: init");
-    return false;
-  }
-  fReportIds = gArgs.gestures && gArgs.pinch;
-  hid->fDescriptor = makeTouchDescriptor(gArgs.scrollRes, fReportIds);
-  hid->setProperty(kIOHIDBuiltInKey, true);
-  if (!hid->attach(this)) {
-    OSSafeReleaseNULL(hid);
-    stage(-3, "HID device: attach");
-    return false;
-  }
-  if (!hid->start(this)) {
-    hid->detach(this);
-    OSSafeReleaseNULL(hid);
-    stage(-3, "HID device: IOHIDDevice::start");
-    return false;
-  }
-  fHid = hid;
-  note("HID device: touch screen pointer (absolute X/Y, 3 buttons, wheel and AC Pan at %u counts/inch%s), vendor %#x product %#x, "
-       "%u-byte descriptor, registry ID %#llx", gArgs.scrollRes, fReportIds ? "; the keyboard modifiers as report 2" : "", kVendorId,
-       kProductId, hid->fDescriptor.length, hid->getRegistryEntryID());
   if (OSDictionary *matching = IOService::serviceMatching("IOHIDEventService")) {
     fPublished = IOService::addMatchingNotification(gIOFirstPublishNotification, matching, eventServicePublished, this, nullptr);
     matching->release();
   }
-  return true;
 }
 
 bool PianoTouch::eventServicePublished(void *target, void *, IOService *service, IONotifier *)
 {
   PianoTouch *self = static_cast<PianoTouch *>(target);
   for (IOService *provider = service->getProvider(); provider; provider = provider->getProvider()) {
-    if (OSDynamicCast(PianoTouchHID, provider)) {
-      note("event service %s published on the touch screen: macOS has it", service->getMetaClass()->getClassName());
-      break;
-    }
     if (OSDynamicCast(PianoTouchScreen, provider)) {
       auto flag = [service](const char *key) {
         const OSObject *o = service->getProperty(key);
@@ -1599,69 +1366,6 @@ bool PianoTouch::eventServicePublished(void *target, void *, IOService *service,
            self->fNativePage, self->fNativeUsage, self->fNativeUuidOnService == 1 ? self->fNativeUuid : "none");
       break;
     }
-    if (OSDynamicCast(PianoTouchMT, provider)) {
-      self->fMtDriver = service->getMetaClass()->getClassName();
-      note("mt: event service %s published on the multitouch device (MTEventSource %s): macOS's multitouch driver has it",
-           self->fMtDriver, service->getProperty("MTEventSource") == kOSBooleanTrue ? "yes" : "no");
-      break;
-    }
-  }
-  return true;
-}
-
-// The AppleMultitouchDevice macOS built from the multitouch device's answers (MultitouchHID reads its frames from it).
-bool PianoTouch::amdPublished(void *target, void *, IOService *service, IONotifier *)
-{
-  PianoTouch *self = static_cast<PianoTouch *>(target);
-  for (IOService *provider = service->getProvider(); provider; provider = provider->getProvider())
-    if (OSDynamicCast(PianoTouchMT, provider)) {
-      self->fMtAmd = true;
-      const OSNumber *family = OSDynamicCast(OSNumber, service->getProperty("Family ID"));
-      const OSNumber *parser = OSDynamicCast(OSNumber, service->getProperty("parser-type"));
-      const OSNumber *w = OSDynamicCast(OSNumber, service->getProperty("Sensor Surface Width"));
-      const OSNumber *h = OSDynamicCast(OSNumber, service->getProperty("Sensor Surface Height"));
-      note("mt: AppleMultitouchDevice %s published on the multitouch device: family %lld, parser-type %lld, surface %lld x %lld "
-           "(0.01 mm), HIDServiceSupport %s, MultitouchHID plug-in %s", service->getMetaClass()->getClassName(),
-           family ? (long long)family->unsigned64BitValue() : -1LL, parser ? (long long)parser->unsigned64BitValue() : -1LL,
-           w ? (long long)w->unsigned64BitValue() : -1LL, h ? (long long)h->unsigned64BitValue() : -1LL,
-           service->getProperty("HIDServiceSupport") == kOSBooleanTrue ? "yes" : "no",
-           service->getProperty("IOCFPlugInTypes") ? "named" : "not named");
-      break;
-    }
-  return true;
-}
-
-bool PianoTouch::publishMt()
-{
-  PianoTouchMT *mt = OSTypeAlloc(PianoTouchMT);
-  if (!mt || !mt->init(nullptr)) {
-    OSSafeReleaseNULL(mt);
-    note("mt: FAILED: the multitouch device's init");
-    return false;
-  }
-  mt->fSurface = mtSurface(mtConfig());
-  mt->setProperty(kIOHIDBuiltInKey, true);
-  if (!mt->attach(this)) {
-    OSSafeReleaseNULL(mt);
-    note("mt: FAILED: the multitouch device's attach");
-    return false;
-  }
-  if (!mt->start(this)) {
-    mt->detach(this);
-    OSSafeReleaseNULL(mt);
-    note("mt: FAILED: the multitouch device's IOHIDDevice::start");
-    return false;
-  }
-  fMtHid = mt;
-  mtReset(fMt, mtConfig());
-  fMtEpochMs = nowMs();
-  note("mt: multitouch device published (piano-touch-mt=1): vendor %#x product %#x location %#x, %u-byte descriptor, surface %u x %u "
-       "(0.01 mm, scale %u %%), registry ID %#llx; two or more fingers go to macOS's multitouch stack, one finger stays the pointer; "
-       "two-finger tap %s", kMtVendorId, kMtProductId, kMtLocationId, kMtDescriptor.length, mt->fSurface.width, mt->fSurface.height,
-       gArgs.mtScale, mt->getRegistryEntryID(), gArgs.mtTap ? "= right click" : "= nothing of ours");
-  if (OSDictionary *matching = IOService::serviceMatching("AppleMultitouchDevice")) {
-    fAmdPublished = IOService::addMatchingNotification(gIOFirstPublishNotification, matching, amdPublished, this, nullptr);
-    matching->release();
   }
   return true;
 }
@@ -1717,28 +1421,6 @@ IOReturn PianoTouch::setProperties(OSObject *properties)
 
 static pianogpuboost::InputBoostSender gGpuBoost;   // zero-initialised: PianoA830's piano-gpu-boost (PianoGpuBoost.h)
 
-bool PianoTouch::sendBytes(const uint8_t *bytes, unsigned length)
-{
-  gPerfInput.notify(pianoperf::kTouch);
-  IOBufferMemoryDescriptor *report = IOBufferMemoryDescriptor::withBytes(bytes, length, kIODirectionNone);
-  const IOReturn rc = report ? fHid->handleReport(report) : kIOReturnNoMemory;
-  OSSafeReleaseNULL(report);
-  ++fSent;
-  if (rc == kIOReturnSuccess) gGpuBoost.note();
-  if (rc != kIOReturnSuccess && (++fSendErrors <= 5 || fSendErrors % 1000 == 0)) note("HID: handleReport %#x (%u failures)", rc, fSendErrors);
-  return rc == kIOReturnSuccess;
-}
-
-// One report of the gestures (level 2): its position is the rotated desktop's (gestures() mapped the contacts through the rotation
-// in use), scaled over that desktop's size. With the pinch's modifiers in the descriptor a change of them goes first, as report 2.
-void PianoTouch::send(const PointerReport &r)
-{
-  if (!fHid) return;
-  const PatPoint desktop = pat_rotate(fRotation.shown, 0, 0, kPanelW, kPanelH);
-  fPointerDelivery.submit(r, desktop.width, desktop.height, fReportIds,
-                          [&](const uint8_t *bytes, unsigned length) { return sendBytes(bytes, length); });
-}
-
 // The tracker's notes of this frame (TouchTrack.h): the first 200 lines, then about every 20th contact. Positions only at level 1
 // or with piano-touch-trace=1.
 void PianoTouch::contacts(uint64_t now)
@@ -1764,129 +1446,40 @@ void PianoTouch::contacts(uint64_t now)
              t.frames, t.maxPeak, t.maxArea, palm);
       break;
     case TrackNoteKind::palm:
-      note("contact %u is a palm (area %u nodes, %u peaks in its blob): no gesture from it", t.id, t.area, t.blobPeaks);
+      note("contact %u is a palm (area %u nodes, %u peaks in its blob): no touch from it", t.id, t.area, t.blobPeaks);
       break;
     }
   }
 }
 
-// The gestures of this frame: the active contacts in the desktop (the rotation is latched when a gesture begins, never in the
-// middle of one), the engine, then the reports and the notes.
-void PianoTouch::gestures(uint64_t now)
+// The touches of this frame: every active contact is a touch of the native touch screen, in a slot of its own from its first frame to
+// its lift (TouchNative.h); macOS makes the gestures (scroll, pinch, rotate, smart magnify, long-press right click). Nothing is cancelled
+// when a finger joins. The rotation is latched when the first finger lands, never in the middle of a touch. fScreenLock keeps the
+// delivery and the tracked slots on the same device (the "uuid=" republication swaps it).
+void PianoTouch::touches(uint64_t now)
 {
-  if (fScreenLock) {
-    IOLockLock(fScreenLock);
-    fScreenInputBusy = trackerLive(fTracker) != 0;
-    if (!fScreenInputBusy) nativeSwitch();
-  }
-  // A mode or axes switch (machdep.piano_touch_native) when no contact is active: never in the middle of a touch.
-  if (gArgs.rotate && gestureIdle(fGesture) && mtIdle(fMt) && nativeIdle(fNative) && trackerActive(fTracker, true)) {
+  if (trackerActive(fTracker, true)) __atomic_store_n(&fLastContactMs, now, __ATOMIC_RELEASE);
+  if (!fScreenLock) return;   // piano-touch=1: the contacts are logged, nothing goes to macOS
+  IOLockLock(fScreenLock);
+  fScreenInputBusy = trackerLive(fTracker) != 0;
+  if (!fScreenInputBusy) nativeSwitch();   // an axes switch (machdep.piano_touch_native) when no contact is active
+  if (gArgs.rotate && nativeIdle(fNative) && trackerActive(fTracker, true)) {
     const uint32_t was = fRotation.shown;
     if (pat_latch(&fRotation, 1) != was) {
-      fGesture.haveTap = false;
       note("rotation: %u degrees from this touch on (was %u; from %s, change %u)", fRotation.shown, was,
            __atomic_load_n(&fRotationSource, __ATOMIC_RELAXED),
            fRotation.changes);
       setProperty(PAT_PROPERTY, uint64_t(fRotation.shown), 32);
     }
   }
-  if (trackerActive(fTracker, true)) __atomic_store_n(&fLastContactMs, now, __ATOMIC_RELEASE);
-  GestureContact c[kMaxTracks];
-  unsigned n = 0;
-  for (const Track &t : fTracker.t) {
-    if (t.state != TrackState::active) continue;
-    const PatPoint p = pat_rotate(fRotation.shown, t.x, t.y, kPanelW, kPanelH);
-    c[n++] = GestureContact{t.id, t.palm, p.x, p.y, t.frames};
-  }
-  // The multitouch path first (piano-touch-mt=1, the default): two or more fingers are its ahead of the native touch screen and the
-  // pointer engine alike (pinch, rotate, swipes and momentum are the trackpad's); a lone finger keeps the screen (or the pointer).
-  // TouchMt.h's takeover: on the claim the touches the native screen already had are cancelled, and a lone finger the pointer engine
-  // holds is abandoned (the pointer goes to the fingers' middle, macOS zooms and scrolls about it).
-  // The frame's fScreenLock (taken above) stays one acquire and one release on every route of this function — fScreenLock is not
-  // recursive: the takeover's cancel and the native frame go out under it, the reports to macOS (deliverMt, deliver) never under it,
-  // exactly as lost() runs its cancel and its reports.
-  MtOut mo;
-  const bool mt = fMtHid != nullptr;
-  if (mt) {
-    const PatPoint desktop = pat_rotate(fRotation.shown, 0, 0, kPanelW, kPanelH);
-    mtUpdate(fMt, fGesture, c, n, desktop.width, desktop.height, now, mo);
-    if (mo.abandon) gestureAbandon(fGesture);
-  }
-  if (mo.claimed) {
+  if (fScreen) {
     NativeOut no;
-    nativeCancel(fNative, no);
-    if (fScreen) deliverNative(no);   // fScreenLock keeps delivery and the tracked slots on the same device.
-    if (fScreenLock) IOLockUnlock(fScreenLock);
-    deliverMt(mo, now);
-    return;
+    nativeTrackFrame(fNative, fTracker, fRotation.shown, no);
+    deliverNative(no);
+  } else if (fScreenInputBusy && fScreenReplacing) {
+    fNative.blocked = true;   // the fingers on the glass while the screen is replaced: none of them once it is back
   }
-  bool nativeRouted = false;
-  if (fNativeOn && (fScreen || fScreenReplacing)) {
-    if (fScreen) {
-      NativeOut no;
-      nativeTrackFrame(fNative, fTracker, fRotation.shown, no);
-      deliverNative(no);   // fScreenLock keeps delivery and the tracked slots on the same device.
-    } else if (fScreenInputBusy) fNative.blocked = true;
-    nativeRouted = true;
-  }
-  if (fScreenLock) IOLockUnlock(fScreenLock);
-  if (mt) deliverMt(mo, now);
-  if (nativeRouted) return;
-  GestureOut out;
-  gestureUpdate(fGesture, c, n, now, out);
-  deliver(out);
-}
-
-// One multitouch frame to macOS (MtHid.h), its timestamp in ms since the device was published.
-void PianoTouch::sendMt(const MtFrameOut &f, uint64_t now)
-{
-  uint8_t b[kMtMaxReport];
-  const uint64_t stamp = now + f.dtMs;
-  if (stamp > fMtLastReportMs) fMtLastReportMs = stamp;
-  const unsigned len = mtFrame(f.f, f.n, 0, uint32_t(fMtLastReportMs - fMtEpochMs), b);
-  gPerfInput.notify(pianoperf::kTouch);
-  IOBufferMemoryDescriptor *report = IOBufferMemoryDescriptor::withBytes(b, len, kIODirectionNone);
-  const IOReturn rc = report ? fMtHid->handleReport(report) : kIOReturnNoMemory;
-  OSSafeReleaseNULL(report);
-  __atomic_add_fetch(&fMtSent, 1, __ATOMIC_RELAXED);
-  if (rc == kIOReturnSuccess) gGpuBoost.note();
-  else if (__atomic_add_fetch(&fMtSendErrors, 1, __ATOMIC_RELAXED) <= 5) note("mt: handleReport %#x", rc);
-  if (gArgs.mtTrace || fMtSent <= 40) {
-    char line[200] = "";
-    size_t used = 0;
-    for (unsigned i = 0; i < f.n && i < 5; ++i)
-      append(line, sizeof line, used, " [%u %s %d,%d]", f.f[i].id, f.f[i].state == kMtStateStart ? "start" : f.f[i].state == kMtStateTouching
-             ? "on" : f.f[i].state == kMtStateLift ? "lift" : "gone", f.f[i].x, f.f[i].y);
-    note("mt: frame %u, %u bytes, %u fingers%s", fMtSent, len, f.n, line);
-  }
-}
-
-// What the multitouch path made of a frame: the pointer to the fingers' middle first, the frames, a two-finger tap's right click, the
-// notes (the first 200 lines, then every 20th gesture).
-void PianoTouch::deliverMt(const MtOut &o, uint64_t now)
-{
-  if (o.warp) send(PointerReport{0, o.wx, o.wy, 0, 0, 0});
-  for (unsigned i = 0; i < o.frameCount; ++i) sendMt(o.frames[i], now);
-  if (o.rightClick) {
-    send(PointerReport{kButtonRight, o.rx, o.ry, 0, 0, 0});
-    send(PointerReport{0, o.rx, o.ry, 0, 0, 0});
-  }
-  const bool show = gArgs.level < 2 || gArgs.trace;
-  for (unsigned i = 0; i < o.noteCount; ++i) {
-    const MtNote &m = o.notes[i];
-    if (fMtLines >= 200 && fMt.gestures % 20) continue;
-    ++fMtLines;
-    char at[40] = "";
-    if (show) snprintf(at, sizeof at, " at (%d, %d)", m.x, m.y);
-    switch (m.kind) {
-    case MtNoteKind::start: note("mt: gesture %u starts with %d fingers%s: the pointer there, the frames to macOS", fMt.gestures, m.a, at); break;
-    case MtNoteKind::join: note("mt: a finger joins: %d fingers (%u ms)", m.a, m.ms); break;
-    case MtNoteKind::leave: note("mt: a finger leaves: %d fingers stay (%u ms)", m.a, m.ms); break;
-    case MtNoteKind::end: note("mt: gesture ends after %u ms: %d frames, %d fingers at most", m.ms, m.a, m.b); break;
-    case MtNoteKind::palm: note("mt: a palm: the gesture ends, nothing until every finger is up (%u ms)", m.ms); break;
-    case MtNoteKind::twoTap: note("mt: two-finger tap%s -> right click (%u ms, middle moved %d px, spread %d px)", at, m.ms, m.a, m.b); break;
-    }
-  }
+  IOLockUnlock(fScreenLock);
 }
 
 // ------------------------------------------------------------------------------------------- the native touch screen's reports
@@ -1915,25 +1508,21 @@ bool PianoTouch::publishNative(bool first)
   }
   IOLockLock(fScreenLock);
   fScreen = s;
-  if (first) {
-    nativeReset(fNative, gArgs.nativeAxes != 0);
-    fNativeOn = gArgs.native == 1;
-  }
-  note("native: touch screen %s (piano-touch-native=%u): vendor %#x product %#x location %#x, %u-byte descriptor (Digitizer / "
-       "Touch Screen, %u fingers), %u-byte reports, registry ID %#llx; %s; axes %s; displayUUID %s", first ? "published" : "published again",
-       gArgs.native, kScreenVendorId, kScreenProductId, kScreenLocationId, kScreenDescriptor.length, kScreenSlots, kScreenReportBytes,
-       s->getRegistryEntryID(), fNativeOn ? "ON: every finger is a touch of it" : "the pointer gestures until machdep.piano_touch_native = on",
-       fNative.panelAxes ? "the panel's" : "the rotated desktop's", fNativeUuid[0] ? fNativeUuid : "none");
+  if (first) nativeReset(fNative, gArgs.nativeAxes != 0);
+  note("native: touch screen %s: vendor %#x product %#x location %#x, %u-byte descriptor (Digitizer / Touch Screen, %u fingers), "
+       "%u-byte reports, registry ID %#llx; every finger is a touch of it; axes %s; displayUUID %s", first ? "published" : "published again",
+       kScreenVendorId, kScreenProductId, kScreenLocationId, kScreenDescriptor.length, kScreenSlots, kScreenReportBytes,
+       s->getRegistryEntryID(), fNative.panelAxes ? "the panel's" : "the rotated desktop's", fNativeUuid[0] ? fNativeUuid : "none");
   note("native: displayUUID from %s", fNativeUuidSource);
   IOLockUnlock(fScreenLock);
   return true;
 }
 
-// The frame thread while the touch screen waits for the panel's display UUID: a look every 500 ms; after 60 s it is published without one
-// (touch-native1's state: WindowServer then delivers no touch; logged).
+// The frame thread while the touch screen waits for the panel's display UUID: a look every 500 ms, never under a finger; after 60 s it is
+// published without one (touch-native1's state: WindowServer then delivers no touch; logged). Until then no touch goes to macOS.
 void PianoTouch::nativeDeferred(uint64_t now)
 {
-  if (trackerLive(fTracker) || !gestureIdle(fGesture) || !mtIdle(fMt)) return;
+  if (trackerLive(fTracker)) return;
   if (now - fNativeDeferredTryMs < 500) return;
   fNativeDeferredTryMs = now;
   char uuid[sizeof fNativeUuid] = {};
@@ -2007,7 +1596,6 @@ bool PianoTouch::sendNative(const uint8_t *bytes)
 
 void PianoTouch::flushReleases()
 {
-  if (fHid) fPointerDelivery.flush([&](const uint8_t *bytes, unsigned length) { return sendBytes(bytes, length); });
   if (!fNativeDelivery.retry) return;
   IOLockLock(fScreenLock);
   if (fScreen) fNativeDelivery.flush([&](const uint8_t *bytes) { return sendNative(bytes); });
@@ -2017,15 +1605,14 @@ void PianoTouch::flushReleases()
 void PianoTouch::waitParked(uint32_t seen)
 {
   flushReleases();
-  const bool pending = fPointerDelivery.releaseBytes || fPointerDelivery.releaseModifiers || fNativeDelivery.retry;
-  if (pending) fWake.wait(seen, 1000);
+  if (fNativeDelivery.retry) fWake.wait(seen, 1000);
   else fWake.wait(seen);
 }
 
 void PianoTouch::deliverNative(const NativeOut &o)
 {
   fNativeDelivery.submit(o, [&](const uint8_t *bytes) { return sendNative(bytes); });
-  const bool show = gArgs.level < 2 || gArgs.trace;   // positions only as for the pointer (a password on an on-screen keyboard)
+  const bool show = gArgs.level < 2 || gArgs.trace;   // positions only with the trace (a password on an on-screen keyboard)
   for (unsigned i = 0; i < o.noteCount; ++i) {
     const NativeNote &m = o.notes[i];
     if (fNativeLines >= 200 && fNative.downs % 20) continue;
@@ -2042,25 +1629,18 @@ void PianoTouch::deliverNative(const NativeOut &o)
   }
 }
 
-// The frame thread, no contact active: the mode and the axes root asked for.
+// The frame thread, no contact active: the axes root asked for.
 void PianoTouch::nativeSwitch()
 {
-  if (!fScreen || fScreenInputBusy || !gestureIdle(fGesture) || !mtIdle(fMt) || !nativeIdle(fNative)) return;
-  const int want = __atomic_exchange_n(&fNativeWant, -1, __ATOMIC_ACQ_REL);
+  if (!fScreen || fScreenInputBusy || !nativeIdle(fNative)) return;
   const int axes = __atomic_exchange_n(&fAxesWant, -1, __ATOMIC_ACQ_REL);
   if (axes >= 0 && (axes != 0) != fNative.panelAxes) {
     fNative.panelAxes = axes != 0;
     note("native: axes: %s from this touch on", fNative.panelAxes ? "the panel's" : "the rotated desktop's");
   }
-  if (want >= 0 && (want != 0) != fNativeOn) {
-    fNativeOn = want != 0;
-    __atomic_add_fetch(&fNativeSwitches, 1, __ATOMIC_RELAXED);
-    note("native: %s from this touch on (switch %u)", fNativeOn ? "ON: every finger is a touch of the touch screen" : "OFF: the pointer gestures again",
-         fNativeSwitches);
-  }
 }
 
-// Root's word (machdep.piano_touch_native): on, off, axes=panel, axes=desktop. Taken by the frame thread when no contact is active.
+// Root's word (machdep.piano_touch_native): axes=panel, axes=desktop (taken by the frame thread when no contact is active), uuid=U.
 int PianoTouch::nativeWrite(const char *text, unsigned len)
 {
   if (!fScreenLock) return ENOENT;
@@ -2072,9 +1652,7 @@ int PianoTouch::nativeWrite(const char *text, unsigned len)
   unsigned n = 0;
   for (unsigned i = 0; i < len && text[i] && n + 1 < sizeof w; ++i)
     if (text[i] > ' ') w[n++] = text[i];
-  if (!strcmp(w, "on")) __atomic_store_n(&fNativeWant, 1, __ATOMIC_RELEASE);
-  else if (!strcmp(w, "off")) __atomic_store_n(&fNativeWant, 0, __ATOMIC_RELEASE);
-  else if (!strcmp(w, "axes=panel")) __atomic_store_n(&fAxesWant, 1, __ATOMIC_RELEASE);
+  if (!strcmp(w, "axes=panel")) __atomic_store_n(&fAxesWant, 1, __ATOMIC_RELEASE);
   else if (!strcmp(w, "axes=desktop")) __atomic_store_n(&fAxesWant, 0, __ATOMIC_RELEASE);
   else if (!strncmp(w, "uuid=", 5)) {
     if (!screenUuidValid(w + 5)) return EINVAL;
@@ -2092,16 +1670,16 @@ void PianoTouch::nativeStatus(char *out, size_t size)
   size_t used = 0;
   out[0] = 0;
   if (fScreenLock) IOLockLock(fScreenLock);
-  append(out, size, used, "native=%u published=%u driver=%s on=%u want=%d axes=%s displayintegrated=%d builtin=%d collection=%d "
-         "primary=%#x/%#x", gArgs.native, fScreen ? 1u : 0u, fNativeDriver, fNativeOn ? 1u : 0u, fNativeWant,
-         fNative.panelAxes ? "panel" : "desktop", fNativeDispInt, fNativeBuiltIn, fNativeCollection, fNativePage, fNativeUsage);
-  append(out, size, used, " reports=%u errors=%u downs=%u ups=%u cancels=%u palms=%u full=%u maxfingers=%u switches=%u pointer=%u taps=%u "
-         "rotation=%u", fNativeSent, fNativeErrors, fNative.downs, fNative.ups, fNative.cancels, fNative.palms, fNative.full,
-         fNative.maxFingers, fNativeSwitches, fSent, fGesture.taps, fRotation.shown);
+  append(out, size, used, "published=%u driver=%s slots=%u axes=%s displayintegrated=%d builtin=%d collection=%d primary=%#x/%#x",
+         fScreen ? 1u : 0u, fNativeDriver, kScreenSlots, fNative.panelAxes ? "panel" : "desktop", fNativeDispInt, fNativeBuiltIn,
+         fNativeCollection, fNativePage, fNativeUsage);
+  append(out, size, used, " reports=%u errors=%u downs=%u ups=%u cancels=%u palms=%u full=%u maxfingers=%u rotation=%u", fNativeSent,
+         fNativeErrors, fNative.downs, fNative.ups, fNative.cancels, fNative.palms, fNative.full, fNative.maxFingers, fRotation.shown);
   append(out, size, used, " uuid=%s uuidsrc=%s uuidservice=%d republishes=%u dropped=%u deferred=%u", fNativeUuid[0] ? fNativeUuid : "none",
          fNativeUuidSource, fNativeUuidOnService, fNativeRepublishes, fNativeDropped,
          __atomic_load_n(&fNativeDeferredMs, __ATOMIC_RELAXED) ? 1u : 0u);
   if (fScreenLock) IOLockUnlock(fScreenLock);
+  append(out, size, used, " inject=%u played=%u refused=%u last=\"%s\"", gArgs.inject, fInjectPlayed, fInjectRefused, fInjectStatus);
   // The serving thread publishes fPin after armIrq(). The slot generation counts GPIO162
   // deliveries in the handler, plus one waiter kick if the shared line trips.
   const bool serving = __atomic_load_n(&fServing, __ATOMIC_ACQUIRE);
@@ -2116,7 +1694,8 @@ void PianoTouch::nativeStatus(char *out, size_t size)
          __atomic_load_n(&fReDozeErrors, __ATOMIC_RELAXED));
 }
 
-// Frames lost (a read error, the watchdog): every contact ends, a held button or modifier is released.
+// Frames lost (a read error, the watchdog, a stalled contact), the display off (a closed cover too), a system sleep: every contact ends,
+// every live touch is cancelled (tip + Untouch, then released: IOHIDEventDriver's cancel).
 void PianoTouch::lost(uint64_t now)
 {
   fRearm.quiesce();
@@ -2130,53 +1709,11 @@ void PianoTouch::lost(uint64_t now)
     if (fScreen) deliverNative(no);
     IOLockUnlock(fScreenLock);
   }
-  if (fMtHid) {
-    MtOut mo;
-    mtCancel(fMt, now, mo);
-    deliverMt(mo, now);
-  }
-  GestureOut out;
-  gestureCancel(fGesture, out, now);
-  deliver(out);
 }
 
 bool PianoTouch::inputQuiescing() const
 {
   return __atomic_load_n(&fSystemOff, __ATOMIC_ACQUIRE) || fPanelPark.state() != PanelPark::released;
-}
-
-void PianoTouch::deliver(const GestureOut &out)
-{
-  for (unsigned i = 0; i < out.n; ++i) send(out.r[i]);
-  const bool show = gArgs.level < 2 || gArgs.trace;
-  const uint32_t made = fGesture.taps + fGesture.rights + fGesture.drags + fGesture.scrolls + fGesture.pinches + fGesture.cancels;
-  for (unsigned i = 0; i < out.noteCount; ++i) {
-    const GestureNote &g = out.notes[i];
-    if (fGestureLines >= 200 && made % 20) continue;
-    ++fGestureLines;
-    char at[40] = "";
-    if (show) snprintf(at, sizeof at, " at (%d, %d)", g.x, g.y);
-    static const char *const kAxis[3] = {"both axes", "vertical", "horizontal"};
-    switch (g.kind) {
-    case GestureKind::tap: note("gesture: tap%s -> click (%u ms, %d px at most from the landing%s)", at, g.ms, g.a,
-                                g.b ? ": past the slop, lifted before the drag" : ""); break;
-    case GestureKind::holdRight: note("gesture: held %u ms%s -> right click", g.ms, at); break;
-    case GestureKind::dragStart: note("gesture: drag%s, left button down (%u ms after the touch)", at, g.ms); break;
-    case GestureKind::dragEnd: note("gesture: drag ends%s after %u ms, %d px from its start", at, g.ms, g.a); break;
-    case GestureKind::twoTap: note("gesture: two-finger tap%s -> right click (%u ms)", at, g.ms); break;
-    case GestureKind::scrollStart: note("gesture: two-finger scroll%s, %s", at, kAxis[g.a < 0 || g.a > 2 ? 0 : g.a]); break;
-    case GestureKind::scrollEnd: note("gesture: scroll ends after %u ms: wheel %d, AC Pan %d counts", g.ms, g.a, g.b); break;
-    case GestureKind::pinchStart: note("gesture: pinch%s: %s", at, kPinchNames[g.a < 0 || g.a > 2 ? 0 : g.a]); break;
-    case GestureKind::pinchEnd:
-      note("gesture: pinch ends after %u ms: spread %d px, %d zoom counts%s", g.ms, g.a, g.b, gArgs.pinch ? "" : " (not sent)");
-      break;
-    case GestureKind::cancelPalm: note("gesture: cancelled (a contact turned out a palm); nothing until every finger is up"); break;
-    case GestureKind::cancelFingers: note("gesture: three or more fingers: nothing until every finger is up"); break;
-    case GestureKind::cancelLost: note("gesture: cancelled (frames lost): released"); break;
-    case GestureKind::plainDown: note("touch down%s (the tip)", at); break;
-    case GestureKind::plainUp: note("touch up%s after %u ms", at, g.ms); break;
-    }
-  }
 }
 
 // The CPU latency hold of a read burst (TouchPace.h BurstHold): taken when the panel turns busy, released 1.5 s after it was last
@@ -2309,11 +1846,11 @@ bool PianoTouch::restart(const MatrixConfig &mc, bool forceDownload)
 
 void PianoTouch::powerStep(PowerStep s, const MatrixConfig &mc, uint64_t now)
 {
+  if (powerEndsTouches(s)) lost(now);
   switch (s) {
   case PowerStep::none:
     return;
   case PowerStep::suspend:
-    lost(now);
     burst(now, false, true);
     if (fPin.ok) fPin.mask();
     note("power: system off (suspend %u): frames stopped, contacts released, CPU latency hold released, gpio162 interrupt masked",
@@ -2321,7 +1858,6 @@ void PianoTouch::powerStep(PowerStep s, const MatrixConfig &mc, uint64_t now)
     park();
     return;
   case PowerStep::mute:
-    lost(now);
     burst(now, false, true);
     note("display off: touch muted (nothing reported), the latch looked at once per %u ms (piano-touch-display=0 ignores the display)",
          kMutedReadMs);
@@ -2422,7 +1958,7 @@ FrameResult PianoTouch::frame(uint32_t readUs)
   fStall.decoded(now, fMatrix->pointCount);
   trackerUpdate(fTracker, fMatrix->points, fMatrix->pointCount, now);
   contacts(now);
-  gestures(now);
+  touches(now);
   return FrameResult::usable;
 }
 
@@ -2446,15 +1982,15 @@ void PianoTouch::stats(uint64_t now)
        fRecovery.retry.downloads);
   fLastStatsMs = now;
   fReadsSinceStats = fEdgesSinceStats = 0;
-  // The gestures, when there were new ones.
-  const Gesture &g = fGesture;
-  const uint32_t made = g.taps + g.rights + g.drags + g.scrolls + g.pinches + g.cancels + fTracker.palms;
-  if (made != fLastGestureStats) {
-    fLastGestureStats = made;
-    note("gestures at %llu s: %u taps, %u right clicks, %u drags, %u scrolls, %u pinches, %u cancelled; contacts %u (%u palms, %u palm "
-         "points, %u without a slot), %u merged peaks; %u reports sent, %u failed; CPU latency holds %u",
-         (unsigned long long)((now - fStartMs) / 1000), g.taps, g.rights, g.drags, g.scrolls, g.pinches, g.cancels, fTracker.downs,
-         fTracker.palms, fTracker.palmPoints, fTracker.noSlot, fMatrix->merged, fSent, fSendErrors, fBurst.takes);
+  // The touches, when there were new ones.
+  const NativeRouter &r = fNative;
+  const uint32_t made = r.downs + r.cancels + fTracker.palms;
+  if (made != fLastNativeStats) {
+    fLastNativeStats = made;
+    note("touches at %llu s: %u down, %u up, %u cancels, %u palms, %u over the %u slots, %u fingers at most; contacts %u (%u palms, "
+         "%u palm points, %u without a slot), %u merged peaks; %u reports sent, %u failed; CPU latency holds %u",
+         (unsigned long long)((now - fStartMs) / 1000), r.downs, r.ups, r.cancels, r.palms, r.full, kScreenSlots, r.maxFingers,
+         fTracker.downs, fTracker.palms, fTracker.palmPoints, fTracker.noSlot, fMatrix->merged, fNativeSent, fNativeErrors, fBurst.takes);
   }
   setProperty("piano-touch-frames", uint64_t(fGood), 32);
 }
@@ -2476,7 +2012,6 @@ void PianoTouch::serve()
        cal ? "from the unit's electrode maps and edge mapping" : "linear over the matrix");
   matrixReset(*fMatrix, mc);
   trackerReset(fTracker, trackConfig());
-  gestureReset(fGesture, gestureConfig());
   const uint64_t begin = nowMs();
   fLastReadMs = fLastStatsMs = fPrevReadMs = begin;
   if (!fStartedMs) fQuiet.started(fStartedMs = begin);
@@ -2489,7 +2024,7 @@ void PianoTouch::serve()
   pianoirq::WakeStats wakes = pianoirq::wakeStats(pianoirq::wakeLogMs());
   uint32_t readsAtWindow = 0, sleepsAtWindow = 0;
   const auto liveContact = [&] {
-    return trackerLive(fTracker) || !gestureIdle(fGesture) || !mtIdle(fMt) || !nativeIdle(fNative);
+    return trackerLive(fTracker) || !nativeIdle(fNative);
   };
   StaleIrq storm;
   StormDoze reDoze;
@@ -2503,7 +2038,7 @@ void PianoTouch::serve()
     }
   };
   note("frames: serving over %s, %s", fBus == BusKind::geni ? "GENI" : "SPI by hand",
-       gArgs.level >= 2 ? "the gestures go to macOS" : "contacts and gestures are logged only (piano-touch=2 gives them to macOS)");
+       gArgs.level >= 2 ? "every finger goes to macOS's touch screen" : "contacts are logged only (piano-touch=2 gives them to macOS)");
   if (!pace.blindMs)
     note("frames: a frame read only when the controller announces it (a gpio162 edge, or the line still high after %u ms), none without "
          "one: busy at once (the latch every %u ms), at rest within %u ms, with the display off within %u ms; a contact without frames "
@@ -2549,7 +2084,7 @@ void PianoTouch::serve()
     powerStep(step, mc, now);
     if (step == PowerStep::suspend || step == PowerStep::resume || step == PowerStep::unmute) continue;
     flushReleases();
-    if (__atomic_load_n(&fNativeWant, __ATOMIC_RELAXED) >= 0 || __atomic_load_n(&fAxesWant, __ATOMIC_RELAXED) >= 0) {
+    if (__atomic_load_n(&fAxesWant, __ATOMIC_RELAXED) >= 0) {
       IOLockLock(fScreenLock);
       nativeSwitch();
       IOLockUnlock(fScreenLock);
@@ -2698,13 +2233,13 @@ void PianoTouch::serve()
     if (stall != StallAction::none) {
       ++fStalls;
       if (fStalls <= 20 || fStalls % 20 == 0)
-        note("frames: no decoded frame for %llu ms with a contact or a gesture on (%u times): %s",
+        note("frames: no decoded frame for %llu ms with a contact or a touch on (%u times): %s",
              (unsigned long long)(pass - fStall.lastDecodedMs), fStalls, stall == StallAction::lift ? "taken as the lift" : "cancelled");
       if (stall == StallAction::lift) {
         const uint64_t clearMs = fStall.lastDecodedMs;
         trackerLift(fTracker);
         contacts(clearMs);
-        gestures(clearMs);
+        touches(clearMs);
       }
       if (liveContact()) lost(pass);
     }
@@ -2759,8 +2294,7 @@ void PianoTouch::serve()
       }
       if (irqWait) {
         const uint32_t seen = fPin.gen();
-        const bool maintenance = fRecovery.pending || reDoze.pending() || fPointerDelivery.releaseBytes ||
-            fPointerDelivery.releaseModifiers || fNativeDelivery.retry ||
+        const bool maintenance = fRecovery.pending || reDoze.pending() || fNativeDelivery.retry ||
             __atomic_load_n(&fNativeDeferredMs, __ATOMIC_RELAXED);
         const uint32_t guard = idleIrqGuardMs(pace.idleMs, pace.blindMs != 0, fIrqProven, maintenance);
         fPin.arm();   // the handler masks it again when the edge comes
@@ -2821,7 +2355,7 @@ int PianoTouch::injectWrite(const char *text, unsigned len)
   return 0;
 }
 
-// The script's frames, one every piano-touch-inject-ms, as decoded panel frames: the tracker, the gestures, the multitouch path.
+// The script's frames, one every piano-touch-inject-ms, as decoded panel frames: the tracker and the native touch screen.
 void PianoTouch::playInject(const MatrixConfig &mc)
 {
   IOLockLock(fInjectLock);
@@ -2831,15 +2365,15 @@ void PianoTouch::playInject(const MatrixConfig &mc)
   const InjectScript &sc = *fInjectPlay;
   const char *why = !fPower.reporting() || fRearm.waiting ? "touch is muted or waiting for clear glass"
                     : trackerLive(fTracker) ? "a finger is on the panel"
-                    : !gestureIdle(fGesture) || !mtIdle(fMt) || !nativeIdle(fNative) ? "a gesture is going on" : nullptr;
+                    : !nativeIdle(fNative) ? "a touch is going on" : nullptr;
   if (why) {
     ++fInjectRefused;
     snprintf(fInjectStatus, sizeof fInjectStatus, "refused %u: %s", fInjectRefused, why);
     note("inject: %s", fInjectStatus);
     return;
   }
-  const uint32_t taps = fGesture.taps, rights = fGesture.rights, drags = fGesture.drags, mtg = fMt.gestures, palms = fTracker.palms;
-  const uint32_t sentBefore = fSent, mtBefore = fMtSent, nativeBefore = fNativeSent;
+  const uint32_t downs = fNative.downs, ups = fNative.ups, cancels = fNative.cancels, palms = fTracker.palms;
+  const uint32_t nativeBefore = fNativeSent;
   note("inject: playing %u segments, %u ms, a frame every %u ms (rotation %u)", sc.count, sc.totalMs, gArgs.injectMs, fRotation.shown);
   MatrixPoint pts[kInjectMaxContacts];
   const uint64_t t0 = nowMs();
@@ -2858,7 +2392,7 @@ void PianoTouch::playInject(const MatrixConfig &mc)
     if (interrupt(now)) return;
     trackerUpdate(fTracker, pts, n, now);
     contacts(now);
-    gestures(now);
+    touches(now);
     fStall.decoded(now, n);
     fLastReadMs = now;
     ++frames;
@@ -2866,62 +2400,36 @@ void PianoTouch::playInject(const MatrixConfig &mc)
     const uint64_t due = t0 + t + gArgs.injectMs, cur = nowMs();
     if (due > cur) IOSleep(uint32_t(due - cur));
   }
-  // every contact up: empty frames until the tracker and the gestures have let go (at most 10)
-  for (unsigned k = 0; k < 10 && (trackerLive(fTracker) || !gestureIdle(fGesture) || !mtIdle(fMt) || !nativeIdle(fNative)); ++k) {
+  // every contact up: empty frames until the tracker and the touch screen have let go (at most 10)
+  for (unsigned k = 0; k < 10 && (trackerLive(fTracker) || !nativeIdle(fNative)); ++k) {
     IOSleep(gArgs.injectMs);
     const uint64_t now = nowMs();
     if (interrupt(now)) return;
     trackerUpdate(fTracker, nullptr, 0, now);
     contacts(now);
-    gestures(now);
+    touches(now);
     fStall.decoded(now, 0);
     fLastReadMs = now;
     ++frames;
   }
   ++fInjectPlayed;
-  snprintf(fInjectStatus, sizeof fInjectStatus, "played %u: %u frames in %llu ms; taps %u, right clicks %u, drags %u, palms %u, mt gestures %u, "
-           "pointer reports %u, mt frames %u, native reports %u", fInjectPlayed, frames, (unsigned long long)(nowMs() - t0),
-           fGesture.taps - taps, fGesture.rights - rights, fGesture.drags - drags, fTracker.palms - palms, fMt.gestures - mtg,
-           fSent - sentBefore, fMtSent - mtBefore, fNativeSent - nativeBefore);
+  snprintf(fInjectStatus, sizeof fInjectStatus, "played %u: %u frames in %llu ms; touches down %u, up %u, cancels %u, palms %u, "
+           "native reports %u", fInjectPlayed, frames, (unsigned long long)(nowMs() - t0), fNative.downs - downs, fNative.ups - ups,
+           fNative.cancels - cancels, fTracker.palms - palms, fNativeSent - nativeBefore);
   note("inject: %s", fInjectStatus);
-}
-
-void PianoTouch::mtStatus(char *out, size_t size)
-{
-  size_t used = 0;
-  out[0] = 0;
-  append(out, size, used, "mt=%u published=%u driver=%s amd=%u", gArgs.mt, fMtHid ? 1u : 0u, fMtDriver, fMtAmd ? 1u : 0u);
-  if (fMtHid) {
-    const uint32_t *g = fMtHid->fGetsBy;
-    append(out, size, used, " gets=%u sets=%u unknown=%u by=00:%u,01:%u,02:%u,d1:%u,d3:%u,d0:%u,a1:%u,d9:%u,7f:%u,c8:%u,db:%u,other:%u",
-           fMtHid->fGets, fMtHid->fSets, fMtHid->fUnknown, g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8], g[9], g[10], g[11]);
-    append(out, size, used, " surface=%ux%u", fMtHid->fSurface.width, fMtHid->fSurface.height);
-  }
-  append(out, size, used, " frames=%u errors=%u gestures=%u palms=%u twotaps=%u joins=%u pointer=%u taps=%u rights=%u drags=%u "
-         "rotation=%u inject=%u played=%u refused=%u last=\"%s\"", fMtSent, fMtSendErrors, fMt.gestures, fMt.palms, fMt.twoTaps,
-         fMt.joins, fSent, fGesture.taps, fGesture.rights, fGesture.drags, fRotation.shown, gArgs.inject, fInjectPlayed, fInjectRefused,
-         fInjectStatus);
 }
 
 namespace {
 PianoTouch *gTouch = nullptr;
-struct sysctl_oid gOidTouchMt, gOidTouchInject, gOidTouchNative;
+struct sysctl_oid gOidTouchInject, gOidTouchNative;
 
-int sysctlTouchMt(struct sysctl_oid *, void *, int, struct sysctl_req *req)
-{
-  if (req->newptr) return EPERM;
-  char line[600];
-  if (gTouch) gTouch->mtStatus(line, sizeof line);
-  else snprintf(line, sizeof line, "none");
-  return SYSCTL_OUT(req, line, strlen(line) + 1);
-}
-// Reads the status; a write (root: no CTLFLAG_ANYBODY) is a script.
+// Reads the status (the touch screen's, the last script's at its end); a write (root: no CTLFLAG_ANYBODY) is a script.
 int sysctlTouchInject(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   PianoTouch *t = gTouch;
   if (!t) return ENOENT;
-  char line[600];
-  t->mtStatus(line, sizeof line);
+  char line[1024];
+  t->nativeStatus(line, sizeof line);
   int e = SYSCTL_OUT(req, line, strlen(line) + 1);
   if (e || !req->newptr) return e;
   const size_t len = req->newlen;
@@ -2934,7 +2442,7 @@ int sysctlTouchInject(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   return e;
 }
 
-// Reads the native touch screen's status; a write (root) is a word: on, off, axes=panel, axes=desktop.
+// Reads the native touch screen's status; a write (root) is a word: axes=panel, axes=desktop, uuid=U.
 int sysctlTouchNative(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   PianoTouch *t = gTouch;
@@ -2970,21 +2478,14 @@ void registerOid(struct sysctl_oid &oid, const char *name, int kind, int (*handl
 
 void registerTouchSysctls(PianoTouch *t)
 {
-  if (!gArgs.mt && !gArgs.inject && !gArgs.native) return;
+  if (gArgs.level < 2) return;
   gTouch = t;
-  if (gArgs.native)
-    registerOid(gOidTouchNative, "piano_touch_native", int(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlTouchNative,
-                "PianoTouch's native touch screen (piano-touch-native): its driver, mode and reports; root writes on, off, axes=panel|desktop, uuid=U");
-  if (!gArgs.mt && !gArgs.inject) {
-    note("sysctl: machdep.piano_touch_native (root: on, off, axes=panel|desktop)");
-    return;
-  }
-  registerOid(gOidTouchMt, "piano_touch_mt", int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlTouchMt,
-              "PianoTouch's multitouch path: the device, the driver macOS gave it, the reports it asked for, frames and gestures");
+  registerOid(gOidTouchNative, "piano_touch_native", int(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlTouchNative,
+              "PianoTouch's native touch screen: its driver, slots and reports; root writes axes=panel|desktop, uuid=U");
   if (gArgs.inject)
     registerOid(gOidTouchInject, "piano_touch_inject", int(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlTouchInject,
                 "TEST ONLY (piano-touch-inject=1): root writes a script of touch frames (TouchInject.h); reads the status");
-  note("sysctl: machdep.piano_touch_mt%s%s", gArgs.inject ? " and machdep.piano_touch_inject (root writes a script)" : "",
-       gArgs.native ? "; machdep.piano_touch_native (root: on, off, axes=panel|desktop)" : "");
+  note("sysctl: machdep.piano_touch_native (root: axes=panel|desktop, uuid=U)%s",
+       gArgs.inject ? " and machdep.piano_touch_inject (root writes a script)" : "");
 }
 }  // namespace

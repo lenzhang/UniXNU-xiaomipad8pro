@@ -12,7 +12,7 @@
  * Panel coordinates are PianoTouch's own (TouchMatrix.h): x 0..w-1 left to right, y 0..h-1 top to bottom, the panel's top edge being
  * the framebuffer's first row (the edge that is up with the keyboard cover docked: SensorsPolicy.h's PS_EDGE_TOP). The result is the
  * contact in the rotated desktop, w x h at 0 and 180 degrees, h x w at 90 and 270; the HID report scales x over (width - 1) and y over
- * (height - 1) of that size (TouchHid.h tabletReport), and macOS stretches an absolute pointer's logical range over the display:
+ * (height - 1) of that size (TouchScreenHid.h screenScale), and macOS stretches a digitizer's logical range over the display:
  *
  *   rotation   the panel edge that is up   desktop x       desktop y       desktop size
  *   0          top                         x               y               w x h

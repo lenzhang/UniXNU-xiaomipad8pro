@@ -1,10 +1,11 @@
 #!/bin/bash
 # Build package/PianoTouch (the NT36532E touch screen on QUP1 SE2: GENI SPI with SE DMA, or SPI by hand; the host download; the
-# matrix decoder, the contacts and their gestures; a HID pointer for macOS) as a k27 native kext: the host tests first
+# matrix decoder, the contacts; every finger a touch of macOS's native touch screen) as a k27 native kext: the host tests first
 # (tests/geni_spi_host.c: GeniSpi.c against its register model; tests/touch_host.cpp: the protocol against an NT36532E model, the
-# staged images downloaded into it, the decoder, the tracker, palms and every gesture on synthetic frames, the HID descriptor and
-# reports, the clock decoding, the frame pace; tests/touch_mt_host.cpp: the multitouch device, its routing and the test injection;
-# tests/touch_native_host.cpp: the native touch screen), then
+# staged images downloaded into it, the decoder, the tracker and palms on synthetic frames through the native router, the power
+# states, the clock decoding, the frame pace; tests/touch_native_host.cpp: the native touch screen, its routing, ten contacts, the
+# power cancels and the test injection; tests/mt_hid_host.cpp: MtHid.h, the cover trackpad's model; tests/touch_stress_host.cpp:
+# THP bursts through SE DMA, the decoder, the tracker and the native router; tests/stylus_hid_host.cpp), then
 # the panel images staged and embedded, then the objects in
 # out/native-kexts/PianoTouch for tooling/k27/kext/PianoTouch.json. Prints out/k27/kext/PianoTouch.json (resolved) last.
 # Inert without the boot argument piano-touch (package/PianoTouch/PianoTouch.cpp, docs/drivers/touch.md).
@@ -98,7 +99,7 @@ HOST_FLAGS=(-O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
   -DPIANO_TOUCH_SYNTHETIC_HEADER='"SyntheticCalibration.h"' -DPIANO_TOUCH_UNIT_HEADER='"PianoTouchCalibration.h"' \
   "$P/tests/touch_host.cpp" -o "$HOST/touch_host"
 "$HOST/touch_host" ${STAGED[@]+"${STAGED[@]}"} >&2
-for SUITE in touch_mt_host touch_native_host stylus_hid_host touch_mt_gesture_stress_host; do
+for SUITE in touch_native_host mt_hid_host stylus_hid_host touch_stress_host; do
   "${CXX:-c++}" -std=c++20 "${HOST_FLAGS[@]}" -I "$P" "$P/tests/$SUITE.cpp" "$HOST/GeniSpi.o" -o "$HOST/$SUITE"
   "$HOST/$SUITE" >&2
 done

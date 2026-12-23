@@ -442,7 +442,7 @@ class Keys {
 // + Control+arrow fallback): what the counted contacts become on MtHid.h's trackpad device (PianoKeyboard.cpp publishes
 // it with an Apple identity at our location 0x504b4d00 'PKM' and the 94 x 42 mm surface answers, and PianoKeyboard.json's
 // codeless "PianoCoverMultitouch" personality lets AppleMultitouchDriver's plug-in take it), so momentum scrolling,
-// pinch, rotate, secondary click and three-finger swipes are native. The split mirrors the RAM-proven TouchMt.h:
+// pinch, rotate, secondary click and three-finger swipes are native. The split is the former panel router's (RAM-proven):
 //   - only counted contacts (Wn8030Piano.h Pointer: palms, the resting thumb and a typing-ignored touch are out before
 //     this sees them, so the 250 ms disable-while-typing guard gates the MT frames too - the plugin does no
 //     disable-while-typing for an external trackpad);
@@ -458,7 +458,7 @@ class Keys {
 // the MT frame is fixed X -4067..4067, Y -2603..2603 with y UP (the pad's y points down), so per axis, centred, clamped:
 //   xUnit = (x - 1599) * 8134 / 3199  and  yUnit = (1067 - y) * 5206 / 2135;
 // the surface answers (9400 x 4200, 0.01 mm) are what the plugin converts the units back with.
-constexpr uint32_t kMtCoverLocationId = 0x504b4d00;                              // 'PKM' (the touchscreen's MT is 'PTM')
+constexpr uint32_t kMtCoverLocationId = 0x504b4d00;                              // 'PKM'
 constexpr uint32_t kMtCoverSurfaceWidth = 9400, kMtCoverSurfaceHeight = 4200;    // 0.01 mm
 constexpr unsigned kCoverMtFrames = 4;   // a claimed tap's pulse and lift, then gone and empty
 constexpr unsigned kMtFrameFingers = 2 * kFingers;   // a transition frame: kFingers lifts + kFingers starts

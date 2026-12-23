@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The multitouch HID device PianoTouch publishes with piano-touch-mt=1 (TouchMt.h decides what goes to it): a trackpad of Apple's
-// multitouch family as macOS's AppleMultitouchDriver drives one, so that its MultitouchHID plug-in recognises the gestures (pinch,
-// rotate, swipes, scrolling with momentum) and WindowServer gives AppKit magnify / rotate / swipe / gesture events and NSTouches.
+// The multitouch HID trackpad model of PianoKeyboard's cover trackpad (piano-keyboard-mt=1, Wn8030Piano.h CoverMt; the panel itself is
+// a native touch screen, TouchNative.h): a trackpad of Apple's multitouch family as AppleMultitouchDriver drives one, so that its
+// MultitouchHID plug-in recognises the gestures (pinch, rotate, swipes, momentum scrolling) and WindowServer gives AppKit their events.
 // Written for piano from documented behaviour only (no code text of any of these): the frame layout of Linux's hid-magicmouse
 // (GPL-2.0: facts read, nothing taken) and of VoodooInput's trackpad simulator (acidanthera, GPL-2.0: the same), the feature reports
 // such a trackpad answers as VoodooInput documents them (device answers, i.e. data), the HID 1.11 specification for the descriptor.
 // Private analysis: host-checks/20261122-touch/ANALYSIS.md section 5.
 //   Identity    vendor 0x05AC, product 0x0281, version 0x0804, transport "I2C" (the built-in SPI/I2C trackpad family 0x81 the
-//               feature answers describe); our own location ID 0x50544d00 ('PTM'), which the personality (PianoTouch.json
-//               "PianoTouchMultitouch") also matches, so no real Apple trackpad is ever taken.
+//               feature answers describe); the device's own location ID (Wn8030Piano.h kMtCoverLocationId, 'PKM') is what its
+//               personality (PianoKeyboard.json "PianoCoverMultitouch") also matches, so no real Apple trackpad is ever taken.
 //   Descriptor  application Generic Desktop / Mouse with report 0x02 (three buttons, relative X/Y bytes, four constant bytes: the
 //               shape a trackpad's mouse report has; the multitouch frames use the same report ID and are longer), application
 //               Digitizer / Touch Pad with a 16-byte vendor report 0x3F, a vendor application 0xFF00 / 0x0C with report 0x44 of 1387
@@ -23,14 +23,14 @@
 //               region; 0xA1 its parameters; 0xD9 width and height (u32 LE, 0.01 mm) and eight fixed bytes; 0x7F four zeros; 0xC8 08;
 //               0xDB all of D1, D3, D0, A1, D9, 7F, each after its u16 LE length. setReport 0x01 with byte 1 = R asks for report R's
 //               size: the next getReport 0x01 answers 01 R 00 LEN 00 (LEN: the bytes after R's ID).
-// Integer only, no allocation, no I/O: tests/touch_mt_host.cpp checks the descriptor parse, every answer and the frame bit packing.
+// Integer only, no allocation, no I/O: tests/mt_hid_host.cpp checks the descriptor parse, every answer and the frame bit packing.
 #ifndef PIANO_TOUCH_MT_HID_H
 #define PIANO_TOUCH_MT_HID_H
 #include <stdint.h>
 
 namespace pianotouch {
 
-constexpr uint32_t kMtVendorId = 0x05ac, kMtProductId = 0x0281, kMtVersion = 0x0804, kMtLocationId = 0x50544d00;
+constexpr uint32_t kMtVendorId = 0x05ac, kMtProductId = 0x0281, kMtVersion = 0x0804;
 constexpr int32_t kMtMinX = -4067, kMtMaxX = 4067, kMtMinY = -2603, kMtMaxY = 2603;
 constexpr unsigned kMtHeaderBytes = 12, kMtFingerBytes = 9, kMtMaxFingers = 10;
 constexpr unsigned kMtMaxReport = kMtHeaderBytes + kMtFingerBytes * kMtMaxFingers;

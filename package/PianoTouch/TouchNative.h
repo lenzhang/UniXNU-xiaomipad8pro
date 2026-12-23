@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoTouch's native touch path (piano-touch-native=1|2; private host-checks 20261122-touch NATIVE-TOUCH.md): every followed finger
+// PianoTouch's native touch path (piano-touch=2; private host-checks 20261122-touch NATIVE-TOUCH.md): every followed finger
 // (TouchTrack.h; palms never) goes to PianoTouchScreen (TouchScreenHid.h) as a touch of its own, and macOS makes of it what a
 // touch-screen Mac makes of a finger (direct touches; for views that take none, AppKit's click, scroll, magnify, rotation and long-press
-// right click). Nothing of TouchGesture.h's pointer gestures runs meanwhile.
+// right click). It is the panel's only path to macOS: no pointer device, no trackpad; a joining finger never cancels another.
 // - A finger keeps one of the ten slots from its first frame to its lift; the slot's Contact Identifier is slot + 1 (IOHIDEventDriver's
 //   transducer index, BackBoard's path index, which it keeps in a 30-bit mask). Contacts above capacity are counted.
 // - Every frame with a finger down is one report (all slots); a lift is one report with the slot's tip and range cleared (its last
 //   position), after which the slot is empty (contact 0, no bits) and free from the next frame on. Nothing is sent at rest.
 // - A palm never takes a slot; a followed finger that turns palm (TouchTrack.h makes palms sticky) cancels every touch: one report with
 //   tip and Untouch on each touching slot (IOHIDEventDriver's cancel), then one releasing them; then nothing until every contact is up.
-// - nativeCancel (frames lost, the mode switched, the display off): the same cancel and release for whatever is touching.
-// - Positions: the contacts as gestures() gives them (the rotated desktop, pixels) scaled over the desktop's size, or (axes = panel)
+// - nativeCancel (frames lost, a stalled contact, the display off, a system sleep): the same cancel and release for whatever is touching.
+// - Positions: the contacts as touches() gives them (the rotated desktop, pixels) scaled over the desktop's size, or (axes = panel)
 //   the panel's own pixels over kPanelW x kPanelH: a runtime choice until the run shows which frame BackBoard maps (NATIVE-TOUCH.md
 //   gate 17).
 // Integer only, no allocation, header-only: tests/touch_native_host.cpp runs it against a model of IOHIDEventDriver's rules.

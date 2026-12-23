@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PianoTouch's test-only frame injection (piano-touch-inject=1; never in a daily profile): a script of keyframes, written by root to
 // the sysctl machdep.piano_touch_inject, played by the frame thread as decoded panel frames, so the tracker (TouchTrack.h: the
-// confirmation, IDs, palms), the gestures (TouchGesture.h) and the multitouch path (TouchMt.h) run exactly as for a finger, and a
-// tablet test needs no finger.
+// confirmation, IDs, palms) and the native touch screen (TouchNative.h) run exactly as for a finger, and a tablet test needs no
+// finger.
 // The script: segments separated by spaces, each "MS:" followed by the contacts at its end, separated by ';', each "x,y" or
 // "x,y,area" in panel pixels (TouchMatrix.h kPanelW x kPanelH; area in sensor nodes, default kFingerNodes; 48 or more is a palm
 // under the default piano-touch-palm). A segment with as many contacts as the one before moves them there in a straight line over MS
 // (one frame per frame period); otherwise the new contacts are there at once and held MS. "MS:" alone is no contact for MS (a lift).
 // Example, a two-finger spread about (1600, 1068): "60:1400,1068;1800,1068 400:1000,1068;2200,1068 60:".
-// Integer only, no allocation: tests/touch_mt_host.cpp parses and plays scripts on the host.
+// Integer only, no allocation: tests/touch_native_host.cpp parses and plays scripts on the host.
 #ifndef PIANO_TOUCH_INJECT_H
 #define PIANO_TOUCH_INJECT_H
 #include <stdint.h>
@@ -19,7 +19,7 @@ namespace pianotouch {
 constexpr unsigned kInjectMaxSegments = 64, kInjectMaxContacts = 5, kInjectMaxText = 2048;
 constexpr uint32_t kInjectMaxMs = 10000;       // one segment at most
 constexpr uint16_t kFingerNodes = 9;           // a fingertip's blob (3 x 3 nodes)
-constexpr int32_t kNodePx = 53;                // the sensor's node pitch in panel pixels (TouchGesture.h slopPx note)
+constexpr int32_t kNodePx = 53;                // the sensor's node pitch in panel pixels (3200 px over 60 columns)
 
 struct InjectContact {
   int32_t x, y;

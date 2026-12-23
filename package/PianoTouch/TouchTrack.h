@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoTouch's multi-contact tracker: TouchMatrix.h's points of each decoded frame to contacts with stable IDs, for the gestures
-// (TouchGesture.h). New code for piano (UniXNU-piano), integer only, no allocation, no I/O: tests/touch_host.cpp runs it on
+// PianoTouch's multi-contact tracker: TouchMatrix.h's points of each decoded frame to contacts with stable IDs, for the native
+// touch screen (TouchNative.h). New code for piano (UniXNU-piano), integer only, no allocation, no I/O: tests/touch_host.cpp runs it on
 // synthetic frames. ShengNovatekTouch's and piano-thp's trackers (UPSTREAM) are not used; the rules here are:
 //   - matching: each frame, the pairs (contact, point) within gatePx of where the contact was heading (its last position plus its
 //     last per-frame motion, so two fingers that pass each other keep their IDs), nearest first, each contact and point once;

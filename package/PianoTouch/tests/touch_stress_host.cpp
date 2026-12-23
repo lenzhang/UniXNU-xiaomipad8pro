@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Build: clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -working-directory "${touch_objects:=$(mktemp -d "${TMPDIR:-/tmp}/touch-stress.XXXXXXXX")}" -c "$PWD"/../GeniSpi.c && trap 'rm -r "$touch_objects"' EXIT && clang++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. touch_mt_gesture_stress_host.cpp "$touch_objects/GeniSpi.o" -o /tmp/touch_mt_gesture_stress_host && /tmp/touch_mt_gesture_stress_host
-// Synthetic THP bursts through the real SE DMA transfer, matrix decoder, tracker and native HID router.
-// The pointer gesture tests drive the same engine with exact pixel positions. Native mode bypasses that engine.
+// Build: clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -working-directory "${touch_objects:=$(mktemp -d "${TMPDIR:-/tmp}/touch-stress.XXXXXXXX")}" -c "$PWD"/../GeniSpi.c && trap 'rm -r "$touch_objects"' EXIT && clang++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. touch_stress_host.cpp "$touch_objects/GeniSpi.o" -o /tmp/touch_stress_host && /tmp/touch_stress_host
+// Synthetic THP bursts through the real SE DMA transfer, matrix decoder, tracker and native HID router (the panel's only device).
 extern "C" {
 #include "GeniSpi.h"
 }
-#include "TouchGesture.h"
 #include "TouchNative.h"
 #include "TouchPower.h"
 #include "TouchPace.h"
@@ -458,187 +456,6 @@ void testBounds()
   }
 }
 
-void testSlop()
-{
-  for (int dx : {63, 64, 65}) {
-    Gesture g;
-    GestureOut out;
-    GestureContact c{1, false, 1000, 1000, 2};
-    CHECK(g.cfg.slopPx == 64 && g.cfg.dragDelayMs == 80);
-    gestureUpdate(g, &c, 1, 0, out);
-    CHECK(out.n == 1 && out.r[0].buttons == 0);
-    c.x += dx;
-    gestureUpdate(g, &c, 1, 8, out);
-    CHECK(out.n == 0 && g.pending == (dx > 64));
-    gestureUpdate(g, &c, 1, 87, out);
-    CHECK(out.n == 0);
-    gestureUpdate(g, &c, 1, 88, out);
-    if (dx <= 64) {
-      CHECK(out.n == 0 && g.mode == GestureMode::one);
-      gestureUpdate(g, nullptr, 0, 96, out);
-      CHECK(out.n == 2 && out.r[0].buttons == kButtonLeft && out.r[0].x == 1000 && out.r[1].x == 1000 && g.taps == 1);
-    } else {
-      CHECK(out.n == 2 && g.mode == GestureMode::drag && out.r[0].buttons == kButtonLeft && out.r[0].x == 1000);
-      CHECK(out.r[1].buttons == kButtonLeft && out.r[1].x == 1065);
-      gestureUpdate(g, nullptr, 0, 96, out);
-      CHECK(out.n == 1 && out.r[0].x == 1065 && g.drags == 1 && !g.taps);
-    }
-    CHECK(out.r[out.n - 1].buttons == 0 && gestureIdle(g));
-  }
-}
-
-struct PairGesture {
-  Gesture g;
-  GestureOut out;
-  uint64_t now = 0;
-
-  explicit PairGesture(int half)
-  {
-    GestureConfig cfg;
-    cfg.pinch = 1;    // Command + wheel when pointer routing is selected
-    gestureReset(g, cfg);
-    step(half);
-    step(half);
-    CHECK(g.mode == GestureMode::two);
-  }
-
-  void step(int half, int dx = 0, int dy = 0, unsigned n = 2)
-  {
-    const GestureContact c[]{{1, false, 1600 + dx - half, 1068 + dy, 2}, {2, false, 1600 + dx + half, 1068 + dy, 2}};
-    now += 8;
-    gestureUpdate(g, c, n, now, out);
-  }
-
-  void checkReport(unsigned i, int wheel, int pan, uint8_t modifiers) const
-  {
-    CHECK(i < out.n);
-    const PointerReport &p = out.r[i];
-    CHECK(p.x == 1600 && p.y == 1068 && !p.buttons && p.wheel == wheel && p.pan == pan && p.modifiers == modifiers);
-    uint8_t b[kMaxReportBytes];
-    CHECK(pointerReport(p, kPanelW, kPanelH, true, b) == 8 && b[0] == kPointerReportId);
-    CHECK(b[6] == uint8_t(wheel) && b[7] == uint8_t(pan));
-  }
-};
-
-void testScroll()
-{
-  for (bool vertical : {true, false}) {
-    PairGesture p(100);
-    auto travel = [&](int main, int cross, unsigned n = 2) {
-      p.step(100, vertical ? cross : main, vertical ? -main : cross, n);
-    };
-    travel(64, 0);
-    CHECK(p.g.mode == GestureMode::two && p.out.n == 0);
-    travel(69, 8);
-    CHECK(p.g.mode == GestureMode::scroll && p.g.axis == (vertical ? 1 : 2) && p.out.n == 1);
-    p.checkReport(0, vertical ? 17 : 0, vertical ? 0 : 17, 0);
-    travel(72, 45);   // the residual pixel and 3 new pixels make one count; cross motion stays locked out
-    CHECK(p.out.n == 1);
-    p.checkReport(0, vertical ? 1 : 0, vertical ? 0 : 1, 0);
-    travel(64, 45);
-    CHECK(p.out.n == 1);
-    p.checkReport(0, vertical ? -2 : 0, vertical ? 0 : -2, 0);
-    travel(64, 45, 0);
-    CHECK(gestureIdle(p.g) && p.out.n == 0 && p.out.noteCount == 1 && p.out.notes[0].kind == GestureKind::scrollEnd);
-    CHECK(p.out.notes[0].a == (vertical ? 16 : 0) && p.out.notes[0].b == (vertical ? 0 : 16));
-  }
-}
-
-void testPinch()
-{
-  for (unsigned survivors : {0u, 1u}) {
-    PairGesture p(40);
-    p.step(8);    // exactly 64 px of spread change
-    CHECK(p.g.mode == GestureMode::two && p.out.n == 0);
-    p.step(0);    // coincident fingers, zoom out
-    CHECK(p.g.mode == GestureMode::pinch && p.out.n == 2 && p.g.lastD == 0);
-    p.checkReport(0, 0, 0, kModifierCommand);
-    p.checkReport(1, -5, 0, kModifierCommand);
-    uint8_t mod[kMaxReportBytes];
-    CHECK(modifierReport(p.out.r[0].modifiers, mod) == 2 && mod[0] == kKeyboardReportId && mod[1] == kModifierCommand);
-    p.step(80);   // reverse into zoom in while keeping Command held
-    CHECK(p.out.n == 1);
-    p.checkReport(0, 10, 0, kModifierCommand);
-    p.step(80, 0, 0, survivors);
-    CHECK(p.out.n == 1 && p.out.noteCount == 1 && p.out.notes[0].kind == GestureKind::pinchEnd);
-    CHECK(p.out.notes[0].a == 80 && p.out.notes[0].b == 5);
-    p.checkReport(0, 0, 0, 0);
-    CHECK(modifierReport(p.out.r[0].modifiers, mod) == 2 && mod[1] == 0);
-    CHECK(p.g.modifiers == 0 && p.g.mode == (survivors ? GestureMode::inert : GestureMode::idle));
-    p.step(80, 300, 0, survivors);
-    CHECK(p.out.n == 0);
-    p.step(80, 0, 0, 0);
-    CHECK(gestureIdle(p.g) && p.out.n == 0);
-    p.step(80, 0, 0, 1);
-    CHECK(p.g.mode == GestureMode::one && p.out.n == 1 && !p.out.r[0].modifiers && !p.out.r[0].buttons);
-  }
-}
-
-void testRotatedGestures()
-{
-  constexpr uint32_t angles[] = {0, 90, 180, 270};
-  constexpr int wheel[] = {0, -20, 0, 20}, pan[] = {20, 0, -20, 0};
-  for (unsigned i = 0; i < std::size(angles); ++i) {
-    const uint32_t angle = angles[i];
-    PatRotation rotation{};
-    CHECK(pat_request(&rotation, angle) && pat_latch(&rotation, 1) == angle);
-    Tracker tr;
-    trackerReset(tr, {});
-    MatrixPoint point{};
-    point.x = 0;
-    point.y = kPanelH - 1;
-    point.strong = true;
-    point.peak = 600;
-    trackerUpdate(tr, &point, 1, 100);
-    for (bool panelAxes : {false, true}) {
-      NativeRouter native;
-      nativeReset(native, panelAxes);
-      NativeOut out;
-      nativeTrackFrame(native, tr, rotation.shown, out);
-      const bool desktopXMax = angle == 180 || angle == 270;
-      const bool desktopYMax = angle == 0 || angle == 270;
-      CHECK(slotAt(out, 0, 0).x == (!panelAxes && desktopXMax ? kScreenMax : 0));
-      CHECK(slotAt(out, 0, 0).y == (panelAxes || desktopYMax ? kScreenMax : 0));
-      CHECK(pat_request(&rotation, (angle + 90) % 360) && pat_latch(&rotation, 0) == angle);
-      nativeTrackFrame(native, tr, rotation.shown, out);
-      CHECK(slotAt(out, 0, 0).flags == kDownFlags && slotAt(out, 0, 0).contact == 1);
-    }
-    CHECK(pat_latch(&rotation, 1) == (angle + 90) % 360);
-
-    auto run = [&](Gesture &g, int ax, int bx, unsigned count, uint64_t now, GestureOut &out) {
-      const PatPoint a = pat_rotate(angle, ax, 1000, kPanelW, kPanelH);
-      const PatPoint b = pat_rotate(angle, bx, 1000, kPanelW, kPanelH);
-      const GestureContact pair[] = {{1, false, a.x, a.y, 2}, {2, false, b.x, b.y, 2}};
-      gestureUpdate(g, pair, count, now, out);
-    };
-    Gesture g;
-    GestureConfig cfg;
-    cfg.pinch = 1;
-    gestureReset(g, cfg);
-    GestureOut out;
-    run(g, 1000, 1200, 1, 100, out);
-    run(g, 1000, 1200, 0, 110, out);
-    CHECK(out.n == 2 && out.r[0].buttons == kButtonLeft && !out.r[1].buttons);
-    const PatPoint target = pat_rotate(angle, 1000, 1000, kPanelW, kPanelH);
-    CHECK(out.r[0].x == target.x && out.r[0].y == target.y);
-    gestureReset(g, cfg);
-    run(g, 1000, 1200, 2, 120, out);
-    run(g, 1000, 1200, 2, 130, out);
-    run(g, 1080, 1280, 2, 140, out);
-    CHECK(g.mode == GestureMode::scroll && out.n == 1 && out.r[0].wheel == wheel[i] && out.r[0].pan == pan[i]);
-    run(g, 1080, 1280, 0, 150, out);
-    CHECK(gestureIdle(g));
-    run(g, 1000, 1200, 2, 160, out);
-    run(g, 1000, 1200, 2, 170, out);
-    run(g, 960, 1240, 2, 180, out);
-    CHECK(g.mode == GestureMode::pinch && out.n == 2 && out.r[1].wheel == 5 && out.r[1].modifiers == kModifierCommand);
-    run(g, 980, 1220, 2, 190, out);
-    CHECK(out.n == 1 && out.r[0].wheel == -2 && out.r[0].modifiers == kModifierCommand);
-    gestureCancel(g, out, 179);
-    CHECK(gestureIdle(g) && out.n == 1 && !out.r[0].modifiers && out.notes[0].ms == 30);
-  }
-}
-
 void testTimeAndReleaseRetry()
 {
   Tracker tr;
@@ -651,19 +468,6 @@ void testTimeAndReleaseRetry()
   trackerUpdate(tr, &point, 1, 100);
   trackerUpdate(tr, nullptr, 0, 99);
   CHECK(tr.frames == 1 && trackerActive(tr, true) == 1 && tr.noteCount == 0);
-  Gesture g;
-  GestureOut out;
-  const GestureContact finger{1, false, 1000, 1000, 2};
-  gestureUpdate(g, &finger, 1, 100, out);
-  gestureUpdate(g, &finger, 1, 99, out);
-  CHECK(out.n == 0 && g.mode == GestureMode::one && !g.rights);
-  gestureUpdate(g, nullptr, 0, 110, out);
-  CHECK(g.taps == 1 && g.haveTap);
-  gestureCancel(g, out, 111);
-  CHECK(!g.haveTap);
-  uint8_t bytes[kMaxReportBytes];
-  tabletReport(0, std::numeric_limits<int32_t>::max(), std::numeric_limits<int32_t>::min(), 1, -1, bytes);
-  CHECK(le16(bytes + 1) == 0 && le16(bytes + 3) == 0);
 
   NativeRouter native;
   NativeOut nd;
@@ -684,27 +488,6 @@ void testTimeAndReleaseRetry()
   delivery.submit(nd, sendNative);
   CHECK(delivery.retry && touched);
   CHECK(delivery.flush(sendNative) && !delivery.retry && !touched);
-
-  PointerDelivery pointer;
-  uint8_t modifiers = 0, buttons = 0;
-  auto sendPointer = [&](const uint8_t *report, unsigned length) {
-    if (failures) { --failures; return false; }
-    if (report[0] == kKeyboardReportId) { CHECK(length == 2); modifiers = report[1]; }
-    else { CHECK(length == 8); buttons = report[1]; }
-    return true;
-  };
-  pointer.submit(PointerReport{0, 1000, 1000, 1, 0, kModifierCommand}, kPanelW, kPanelH, true, sendPointer);
-  CHECK(modifiers == kModifierCommand);
-  failures = 2;
-  pointer.submit(PointerReport{0, 1000, 1000, 0, 0, 0}, kPanelW, kPanelH, true, sendPointer);
-  CHECK(pointer.releaseModifiers && modifiers == kModifierCommand);
-  CHECK(pointer.flush(sendPointer) && !modifiers);
-  pointer.submit(PointerReport{kButtonLeft, 1000, 1000, 0, 0, 0}, kPanelW, kPanelH, true, sendPointer);
-  CHECK(buttons == kButtonLeft);
-  failures = 2;
-  pointer.submit(PointerReport{0, 1000, 1000, 0, 0, 0}, kPanelW, kPanelH, true, sendPointer);
-  CHECK(pointer.releaseBytes && buttons == kButtonLeft);
-  CHECK(pointer.flush(sendPointer) && !buttons);
 
   TrackConfig cfg;
   cfg.palmLingerMs = 10;
@@ -946,14 +729,10 @@ int main()
   testContactChurn();
   testContendedSlotReuse();
   testBounds();
-  testSlop();
-  testScroll();
-  testPinch();
-  testRotatedGestures();
   testTimeAndReleaseRetry();
   testSleep();
   testDuplicateFramesDuringGesture();
   testDuplicateAfterClear();
   testCorruptedBursts();
-  std::puts("PASS: PianoTouch THP contact churn, native HID, pointer gestures, sleep and GENI DMA recovery");
+  std::puts("PASS: PianoTouch THP contact churn, native HID, sleep and GENI DMA recovery");
 }
