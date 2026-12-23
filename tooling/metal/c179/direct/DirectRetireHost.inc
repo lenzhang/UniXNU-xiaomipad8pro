@@ -24,11 +24,18 @@ struct HostEncodeGate {
     dispatch_semaphore_t release = dispatch_semaphore_create(0);
 };
 
-void encodeHostTask(id<MTLCommandBuffer> command, dispatch_block_t task,
-                    SEL endEncoder = sel_registerName("endEncoder:"))
+void encodeHostTask(id<MTLCommandBuffer> command, dispatch_block_t task, bool render = false)
 {
     require(((BOOL (*)(id, SEL))objc_msgSend)(command, sel_registerName("beginEncoder")), "begin worker gate");
-    ((void (*)(id, SEL, dispatch_block_t))objc_msgSend)(command, endEncoder, task);
+    if (!render) {
+        ((void (*)(id, SEL, dispatch_block_t))objc_msgSend)(command, sel_registerName("endEncoder:"), task);
+        return;
+    }
+    // endRenderEncoder:link: (the pass merge) takes a const std::shared_ptr<DirectRenderLink>&: here a pointer to an empty one,
+    // a task with no render link.
+    const std::shared_ptr<const void> unlinked;
+    ((void (*)(id, SEL, dispatch_block_t, const void*))objc_msgSend)(command, sel_registerName("endRenderEncoder:link:"), task,
+                                                                   &unlinked);
 }
 
 void encodeHostWorkerGate(id<MTLCommandBuffer> command, const HostEncodeGate& gate, bool pipelined = false)
@@ -38,7 +45,7 @@ void encodeHostWorkerGate(id<MTLCommandBuffer> command, const HostEncodeGate& ga
     encodeHostTask(command, ^{
         dispatch_semaphore_signal(entered);
         dispatch_semaphore_wait(release, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
-    }, sel_registerName(pipelined ? "endRenderEncoder:" : "endEncoder:"));
+    }, pipelined);
 }
 
 id<MTLCommandBuffer> pauseHostEncodeWorker(id<MTLDevice> device, const HostEncodeGate& gate, bool pipelined = false)
