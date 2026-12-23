@@ -280,13 +280,16 @@ static RaceResult retireRacingSubmit()
         /* The CP: in order and together, the ring space and the completed fence as it publishes them (the memptrs page). */
         uint32_t done=0;
         for(;;) {
+            /* The submitter's end is read before the ring (W-025: read after it, a last submission landing between the two reads
+             * was never completed and the retirer spun forever, 1 run in about 200 of the plain build). */
+            const bool last=!race.submitting.load(std::memory_order_acquire);
             uint32_t newest=0,rptr=0;
             {
                 NativeAdrenoSubmitGuard held(&p.submit,NativeAdrenoSubmitLockRing);
                 newest=p.ring.lastSubmitted();rptr=cp.regs[0x0807];   /* the WPTR the last submission wrote */
             }
             if(newest==done) {
-                if(!race.submitting.load(std::memory_order_acquire))break;
+                if(last)break;
                 std::this_thread::yield();
                 continue;
             }
