@@ -1,0 +1,13 @@
+{
+ "name": "angle-end2end",
+ "kind": "gtest",
+ "bundle": "angle",
+ "program": "out/Release/angle_end2end_tests",
+ "list_args": ["--gtest_list_tests", "--gtest_filter=*/ES*_Metal*"],
+ "run_args": ["--gtest_filter=__GTESTFILTER__"],
+ "shard_size": 300,
+ "case_timeout": 90,
+ "group_depth": 1,
+ "log_process": "angle_end2end_tests",
+ "note": "ANGLE end2end tests, Metal back-end parameterizations only."
+}

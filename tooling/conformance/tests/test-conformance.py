@@ -308,6 +308,17 @@ class OtherKinds(Base):
 
 
 class Parsers(unittest.TestCase):
+    def test_gtest_skip_marker(self):
+        out = ('[ RUN      ] dEQP-GLES2.a.wide\nNot supported! Support for line width 5 is required.\n'
+               '[       OK ] dEQP-GLES2.a.wide (0 ms)\n[ RUN      ] dEQP-GLES2.a.thin\n[       OK ] dEQP-GLES2.a.thin (4 ms)\n')
+        res, _, _ = cf.parse_gtest_run(out, cf.re.compile(r'^Not supported!'))
+        self.assertEqual({k: v['status'] for k, v in res.items()}, {'dEQP-GLES2.a.wide': 'skip', 'dEQP-GLES2.a.thin': 'pass'})
+
+    def test_gtest_list_angle(self):
+        text = ('Using test config with:\n  mac\n  metal\ndEQP-GLES2.\n  functional.a.b\n  DISABLED_functional.c\n'
+                'Suite/P.\n  T/0  # GetParam() = x\n  2DArray/ES3_Metal\n  0 - info line\n')
+        self.assertEqual(cf.parse_gtest_list(text), ['dEQP-GLES2.functional.a.b', 'Suite/P.T/0', 'Suite/P.2DArray/ES3_Metal'])
+
     def test_gtest_param_failed(self):
         out = ('[ RUN      ] A.B/Metal_X_TileDim_32\nfoo.cpp:1: Failure\n'
                '[  FAILED  ] A.B/Metal_X_TileDim_32, where GetParam() = Metal X_TileDim_32 (94 ms)\n'

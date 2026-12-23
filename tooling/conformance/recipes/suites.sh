@@ -4,7 +4,7 @@
 #   CONFORMANCE_WORK=/path/on/external/disk  recipes/suites.sh fetch|build|stage NAME
 #   CONFORMANCE_WORK=...                      recipes/suites.sh manifest
 #
-# NAME: dawn | vkgl | moltenvk | piglit | metalmatrix
+# NAME: dawn | vkgl | moltenvk | piglit | angle | metalmatrix
 # Everything (sources, build trees, caches, staged binaries, result sets) lives under $CONFORMANCE_WORK;
 # the repository holds only this recipe, pins.txt and the runner. Builds run under nice -n 19 with -j4.
 set -euo pipefail
@@ -43,9 +43,23 @@ fetch() {
       [ -f "$d/MoltenVK-macos.tar" ] || curl -sSL -o "$d/MoltenVK-macos.tar" "$url"
       echo "$sum  $d/MoltenVK-macos.tar" | shasum -a 256 -c -
       (cd "$d" && tar xf MoltenVK-macos.tar) ;;
+    angle)  # no CMake: depot_tools + gclient (public, no account); HOME and caches on the work disk
+      local url rev
+      read -r url rev <<<"$(pin_of depot_tools)"
+      [ -d "$W/src/depot_tools/.git" ] || git clone -q --depth 1 "$url" "$W/src/depot_tools"
+      read -r url rev <<<"$(pin_of angle)"
+      [ -d "$W/src/angle/.git" ] || git clone -q "$url" "$W/src/angle"
+      git -C "$W/src/angle" checkout -q "$rev"
+      (cd "$W/src/angle" && angle_env && python3 scripts/bootstrap.py && nice -n 19 gclient sync -j2 --no-history --shallow) ;;
     metalmatrix) : ;;
     *) echo "unknown suite $1" >&2; exit 2 ;;
   esac
+}
+
+angle_env() {
+  export HOME=$W/home VPYTHON_VIRTUALENV_ROOT=$W/home/.vpython-root CIPD_CACHE_DIR=$W/cache/cipd DEPOT_TOOLS_METRICS=0 \
+         DEPOT_TOOLS_UPDATE=0 PATH=$W/src/depot_tools:$PATH
+  mkdir -p "$HOME"
 }
 
 build() {
@@ -65,8 +79,15 @@ build() {
       nice -n 19 cmake -S "$W/src/vk-gl-cts" -B "$B" -G Ninja -DDEQP_TARGET=osx -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_OSX_ARCHITECTURES=arm64
       nice -n 19 ninja -C "$B" -j"$JOBS" glcts deqp-vk ;;
-    piglit)
-      echo "piglit: see README (waffle CGL backend + piglit CMake, PIGLIT_USE_WAFFLE)"; exit 2 ;;
+    angle)
+      (cd "$W/src/angle" && angle_env && mkdir -p out/Release && cp "$HERE/angle-args.gn" out/Release/args.gn &&
+       nice -n 19 buildtools/mac/gn gen out/Release &&
+       nice -n 19 third_party/ninja/ninja -C out/Release -j"$JOBS" angle_deqp_gles2_tests angle_deqp_gles3_tests angle_end2end_tests) ;;
+    piglit)  # Apple GL through GLUT (piglit's default on macOS); mako + numpy in a venv on the work disk
+      [ -x "$W/venv/bin/python3" ] || { python3 -m venv "$W/venv" && "$W/venv/bin/pip" install -q mako numpy; }
+      nice -n 19 cmake -G Ninja -S "$W/src/piglit" -B "$W/build/piglit" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
+        -DPYTHON_EXECUTABLE="$W/venv/bin/python3" -DPIGLIT_BUILD_CL_TESTS=OFF
+      nice -n 19 ninja -C "$W/build/piglit" -j"$JOBS" ;;
     moltenvk) : ;;
     metalmatrix)
       mkdir -p "$W/build/metalmatrix"
@@ -99,6 +120,25 @@ stage() { # copy into $W/bin/<bundle>, the folder the runner pushes to a tablet
       mv "$W/bin/vk-cts/cases-sel1.txt.new" "$W/bin/vk-cts/cases-sel1.txt"
       cp "$B/external/openglcts/modules/glcts" "$W/bin/glcts/"
       rsync -a --delete --exclude mustpass "$B/external/openglcts/modules/gl_cts/" "$W/bin/glcts/gl_cts/" ;;
+    angle)  # the files of the three tests' runtime_deps (paths relative to out/Release), python helpers left out
+      python3 - "$W/src/angle/out/Release" "$W/bin/angle" <<'PY'
+import os, shutil, sys
+from pathlib import Path
+out, dst = Path(sys.argv[1]), Path(sys.argv[2])
+n = 0
+for t in ('angle_deqp_gles2_tests', 'angle_deqp_gles3_tests', 'angle_end2end_tests'):
+    for rel in (out / f'{t}.runtime_deps').read_text().split():
+        if rel.endswith(('.py', '/')) or 'vpython' in rel or '/testing/' in rel or rel.startswith('../../build/'):
+            continue
+        src = (out / rel).resolve()
+        tgt = dst / os.path.normpath(Path('out/Release') / rel)
+        if src.is_file() and not tgt.exists():
+            tgt.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, tgt)
+            n += 1
+print(f'angle: {n} files staged')
+PY
+      ;;
     *) echo "unknown suite $1" >&2; exit 2 ;;
   esac
   echo "STAGED $1"

@@ -99,6 +99,7 @@ class Suite:
         self.percase_rules = spec.get('percase', {})
         self.tolerance = spec.get('tolerance', {})
         self.adapter_rx = re.compile(spec['adapter_from_list']) if spec.get('adapter_from_list') else None
+        self.skip_rx = re.compile(spec['skip_marker']) if spec.get('skip_marker') else None
 
     def learn_adapters(self, list_text):
         """Dawn-style names embed the adapter ("Metal_Apple_M5_Pro_..."): rules that turn every listed adapter into GPU."""
@@ -157,7 +158,7 @@ class Suite:
     def parse_run(self, files):
         out = files.get('out', b'').decode('utf-8', 'replace')
         if self.kind == 'gtest':
-            return parse_gtest_run(out)
+            return parse_gtest_run(out, self.skip_rx)
         if self.kind == 'deqp':
             qpa = files.get('qpa')
             if qpa:
@@ -173,11 +174,11 @@ def parse_gtest_list(text):
     for ln in text.splitlines():
         if not ln.strip():
             continue
-        m = re.match(r'^([A-Za-z_][\w/]*)\.\s*(#.*)?$', ln)
+        m = re.match(r'^([A-Za-z_][\w/-]*)\.\s*(#.*)?$', ln)   # ANGLE's dEQP suites: "dEQP-GLES2.
         if m:
             suite = m.group(1)
             continue
-        m = re.match(r'^  ([A-Za-z_]\S*?)\s*(#.*)?$', ln)
+        m = re.match(r'^  ([A-Za-z0-9_]\S*?)\s*(#.*)?$', ln)   # ANGLE has tests named "2DArraySubImage"
         if m and suite:
             if not (suite.startswith('DISABLED_') or '/DISABLED_' in suite or m.group(1).startswith('DISABLED_')):
                 cases.append(f'{suite}.{m.group(1)}')   # gtest skips DISABLED_ tests unless asked
@@ -191,7 +192,9 @@ GTEST_RUN = re.compile(r'^\[ RUN      \] (\S+)')
 GTEST_END = re.compile(r'^\[\s+(OK|FAILED|SKIPPED)\s+\] ([^\s,]+)(?:,.*?)?(?: \((\d+) ms\))?$')
 
 
-def parse_gtest_run(out):
+def parse_gtest_run(out, skip_rx=None):
+    """gtest output -> {case: result}; SKIP_RX: a line before "[ OK ]" that turns the pass into a skip (ANGLE's dEQP
+    wrapper reports a dEQP NotSupported as OK after "Not supported! ...")"""
     res, cur, detail = {}, None, []
     for ln in out.splitlines():
         if ln.startswith('[==========]') and ' ran' in ln:
@@ -203,6 +206,8 @@ def parse_gtest_run(out):
         m = GTEST_END.match(ln)
         if m and cur and m.group(2) == cur:
             st = {'OK': 'pass', 'FAILED': 'fail', 'SKIPPED': 'skip'}[m.group(1)]
+            if st == 'pass' and skip_rx and any(skip_rx.search(d) for d in detail):
+                st = 'skip'
             res[cur] = {'status': st, 'ms': int(m.group(3) or 0), 'detail': '\n'.join(detail[:12])}
             cur = None
             continue
