@@ -2,6 +2,7 @@
 // Host tests of what decides when the thermal thread wakes: Cadence.h (the sweep clock, the guard's load reason, the wait) and the
 // deadlines the other parts give it (a burst's end, a pending DDR vote drop, readings of the battery at uneven intervals). The whole
 // thread runs in thermal_events.cpp.
+// Build: c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. cadence_host.cpp -o /tmp/cadence_host && /tmp/cadence_host
 #include "Cadence.h"
 #include "Perf.h"
 #include "../PianoPower/CpuIcc.h"

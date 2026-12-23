@@ -86,6 +86,7 @@ MUTANTS = {
     'the lower side stays masked after a wake': (Q, '    suspended_ = false;\n    prepared_ = false;', '    prepared_ = false;', 'uplow_host'),
     'the upper side is masked across a sleep': (Q, 'want = found | lowerIntBits(n);', 'want = found | ourBits(n);', 'uplow_host'),
     'no heartbeat': (Q, '(beatAll_ || nowMs >= beatAt_)', 'beatAll_', 'uplow_host'),
+    'a sensor that cools fails its heartbeat': (Q, 'if (!decodeStatus(st, d) || d >= thr) break;', 'break;', 'uplow_host'),
     'a silent heartbeat is trusted': (Q, '    miss_.miss();\n    distrusted_ |= uint8_t(1u << c);\n    env.note(env.context, "[%llus] uplow: NO',
                                       '    miss_.miss();\n    env.note(env.context, "[%llus] uplow: NO', 'uplow_host'),
     'a missed interrupt is trusted': (Q, '        miss_.miss();\n        distrusted_ |= uint8_t(1u << c);\n', '        miss_.miss();\n', 'uplow_host'),
@@ -227,7 +228,16 @@ def main():
             uplow = shlex.split(os.environ.get('CXX', 'c++')) + ['-std=c++20', '-O2', *sanitize, '-I', THERMAL, '-I', PACKAGE / 'include',
                                                                  TESTS / 'uplow_host.cpp', '-o', out / 'uplow_host']
             subprocess.run(uplow, check=True)
-            return max(subprocess.run([out / name, '--threads'], timeout=600).returncode for name in ('thermal_events', 'uplow_host'))
+            bad = 0
+            for name in ('thermal_events', 'uplow_host'):
+                try:
+                    code = subprocess.run([out / name, '--threads'], timeout=240).returncode   # a signal's is negative
+                except subprocess.TimeoutExpired:
+                    code = 'none after 240 s'
+                if code:
+                    print(f'{name} --threads: exit {code}', flush=True)
+                    bad = 1
+            return bad
         return run_scenes(out / 'thermal_events', args.scenes)
 
 

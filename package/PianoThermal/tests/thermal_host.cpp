@@ -7,8 +7,8 @@
 //     indexing and v3 with scaled values, paged DESCRIBE_LEVELS, LEVEL_GET/SET, busy/timeout/error/wrong-answer channels);
 //   - Governor.h: fixed and governor modes, hispeed, down hysteresis, battery/power caps, floor, the thermal limit; the load window
 //     without PianoThermal's own work and without the clock measurement's window (P9, 2026-11-12).
-//   - Cluster.h: a cluster against its stock trips and against the 90 C ceiling (capped at each zone's stock trip), the near-trip
-//     test, the poll tiers (the fast-clock rule fast only when warm); Tsens.h's interrupt encoders and the suspend mask.
+//   - Cluster.h: a cluster against its stock trips and against the 90 C ceiling (capped at each zone's stock trip);
+//     Tsens.h's interrupt encoders and the suspend mask.
 //   - Perf.h's launch clamp and power states (floor, Low Power cap, battery balance; 2026-11-29) against a model of cpuTick's full-table branch;
 //   thermal_host         run the tests
 //   thermal_host --map   print the sensor map for tooling/k27/check-thermal-map.py

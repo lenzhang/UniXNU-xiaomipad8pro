@@ -25,6 +25,7 @@
 //     readings); the window waits 50 ms for the interrupt, then, 2 C past, it is a miss and the controller is not trusted. The
 //     registers are compared with what was written (a controller that lost its setup is set up again in the same pass). Every 5 s
 //     one controller, and every one not trusted, must answer a heartbeat: a cool sensor's upper threshold 5 C under its reading.
+//     A sensor that cools below that meanwhile is asked again from where it is.
 //     An answer restores the trust; while any is missing trusted() is false and the caller sweeps on its guard timer (Cadence.h).
 //   - three misses in a row, more than 40 late or spurious interrupts in 10 s, or the line's storm guard turn the path off for the
 //     boot: logged once, every uplow interrupt masked, thresholds and TM_INT_EN as found, the lines disabled at the GIC.
@@ -680,7 +681,7 @@ class Machine {
     while (s < n && (!(k.armed & (1u << s)) || k.reached[s] || k.suspectMs[s] || (k.test && k.testSensor == s) || !m.usable(c, s))) ++s;
     if (s == n) return true;   // every sensor is past a trip: its own interrupts will tell
     const uint32_t word = k.word[s], bit = upperBit(s);
-    const int32_t thr = m.deci(c, s) - kCheckOffsetDeci;
+    int32_t thr = m.deci(c, s) - kCheckOffsetDeci;
     uintptr_t t = env.lock(env.context);
     const uint32_t mask = rd(env, c, kTmUpLowIntMask);
     if (mask & bit) {
@@ -688,11 +689,21 @@ class Machine {
       wr(env, c, kTmUpLowIntMask, mask & ~bit);
     }
     env.unlock(env.context, t);
-    const uint64_t t0 = env.nowMs(env.context);
-    writeWord(env, c, s, thresholdWord(k.foundWord[s], trips::kMinDeci, thr));   // unmasked first: one interrupt, not two
-    const bool came = env.wait(env.context, c, bit, kBeatMs);
-    const uint32_t ms = uint32_t(env.nowMs(env.context) - t0);
-    const uint32_t st = came ? 0 : rd(env, c, kTmStatus + 4 * s), mk = came ? 0 : rd(env, c, kTmUpLowIntMask);
+    bool came = false;
+    uint32_t ms = 0, st = 0;
+    for (unsigned tries = 0; tries < 3; ++tries) {
+      const uint64_t t0 = env.nowMs(env.context);
+      writeWord(env, c, s, thresholdWord(k.foundWord[s], trips::kMinDeci, thr));   // unmasked first: one interrupt, not two
+      came = env.wait(env.context, c, bit, kBeatMs);
+      ms = uint32_t(env.nowMs(env.context) - t0);
+      if (came) break;
+      // a sensor that has cooled below the threshold since the sweep has nothing to answer: once more, from where it is now
+      int32_t d;
+      st = rd(env, c, kTmStatus + 4 * s);
+      if (!decodeStatus(st, d) || d >= thr) break;
+      thr = d - kCheckOffsetDeci;
+    }
+    const uint32_t mk = came ? 0 : rd(env, c, kTmUpLowIntMask);
     writeWord(env, c, s, word);
     if (came) {
       ++beats_;

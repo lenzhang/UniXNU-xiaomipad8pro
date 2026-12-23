@@ -558,6 +558,23 @@ static std::unique_ptr<std::mt19937> gRng;   // 2.5 KB: not on a stack
   sc.model.ctl[1].deliver = true;            // asked again every time, and trusted once it answers
   sc.poll(5000);
   CHECK(sc.mc.trusted() && notesWith("tsens1 works again (it answered a heartbeat)") == 1);
+  // a sensor that cools between the sweep and the heartbeat is asked again from where it is; a dead line is not excused by it
+  for (const bool dead : {false, true}) {
+    const uint64_t answered = sc.mc.beats();
+    const uint32_t before = sc.mc.misses();
+    sc.model.nowMs += 5000;
+    sc.m.poll(kIo);
+    sc.model.all(320);                       // 8 C down: under the threshold 5 C below the reading
+    for (auto &k : sc.model.ctl) k.deliver = !dead;
+    const uint64_t t = sc.model.nowMs;
+    sc.mc.step(kEnv, sc.m, sc.table, t);
+    CHECK(sc.mc.beats() == answered + !dead && sc.mc.misses() == before + dead && sc.mc.trusted() == !dead);
+    CHECK(sc.model.nowMs - t <= 2 * (kBeatMs + 1));
+    for (auto &k : sc.model.ctl) k.deliver = true;
+    sc.model.all(400);
+    sc.poll(5000);
+    CHECK(sc.mc.trusted() && is(sc.armed(0, 0), kNoLow, 850));
+  }
   // no heartbeat while a trip is reached: a line that does not answer must not hold up a polled consumer
   sc.model.set(0, 7, 960);
   sc.poll(1);
@@ -885,9 +902,10 @@ std::mutex bus, maskLock, waitLock;
 std::condition_variable woken;
 uint64_t epoch;                                            // waitLock
 std::atomic<uint32_t> events[kControllers], handled[kControllers];
-std::atomic<bool> attached[kControllers], stop;
+std::atomic<bool> attached[kControllers], stop, lineStop;
+std::atomic<uint64_t> lineUs;                              // the machine's clock, see gic()
+std::atomic<int> started;                                  // the thread's start: 0 not over, 1 live, -1 failed
 std::atomic<int32_t> low[kControllers][kMaxSensors], high[kControllers][kMaxSensors];   // the windows after the last step
-const Clock::time_point begin = Clock::now();
 
 uint32_t read(void *, unsigned c, uint32_t off)
 {
@@ -911,29 +929,39 @@ void sleep(uint64_t seen, uint32_t ms)
   std::unique_lock<std::mutex> l(waitLock);
   woken.wait_for(l, std::chrono::milliseconds(ms), [&] { return epoch != seen; });
 }
-uint64_t ms(void *) { return 1 + uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - begin).count()); }
+uint64_t ms(void *) { return 1 + lineUs / 1000; }
 uint32_t take(void *, unsigned c) { return events[c].exchange(0); }
 bool wait(void *, unsigned c, uint32_t bits, uint32_t most)
 {
   const uint64_t deadline = ms(nullptr) + most;
   for (;;) {
-    const uint64_t seen = now();
+    const uint64_t seen = now(), at = ms(nullptr);         // before the take: what the line's thread found by then is in it
     if (take(nullptr, c) & bits) return true;
-    const uint64_t at = ms(nullptr);
     if (at >= deadline) return false;
     sleep(seen, uint32_t(deadline - at));
   }
 }
-void quiet(void *, const char *, ...) {}
+void quiet(void *, const char *fmt, ...)                    // only what must not happen
+{
+  if (!strstr(fmt, "MISSED") && !strstr(fmt, "NO HEART")) return;
+  va_list ap;
+  va_start(ap, fmt);
+  std::vprintf(fmt, ap);
+  va_end(ap);
+  std::printf("\n");
+}
 const Env env = {nullptr, regs, [](void *, unsigned) { return true; },
                  [](void *) { maskLock.lock(); return uintptr_t(0); }, [](void *, uintptr_t) { maskLock.unlock(); }, take, wait,
                  [](void *, unsigned c) { attached[c] = true; return true; }, [](void *, unsigned) { return true; }, [](void *, unsigned) {},
                  [](void *, unsigned c) { return uint64_t(handled[c]); }, ms, quiet};
 const TsensIo io = {nullptr, read, [](void *, unsigned) { return true; }};
 
+// The lines. An interrupt preempts the thread; a host thread may get no CPU for longer than any limit. So the machine's clock is
+// this thread's: a look at every line adds the time since the one before, 1 ms at most. A limit of 50 ms is then 50 looks or more.
 void gic()
 {
-  while (!stop) {
+  auto last = Clock::now();
+  while (!lineStop) {
     bool ran = false;
     for (unsigned c = 0; c < kControllers; ++c) {
       if (!attached[c]) continue;
@@ -946,6 +974,9 @@ void gic()
       kick();
       ran = true;
     }
+    const auto at = Clock::now();
+    lineUs += std::min<uint64_t>(1000, uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(at - last).count()));
+    last = at;
     if (!ran) std::this_thread::sleep_for(std::chrono::microseconds(20));
   }
 }
@@ -969,10 +1000,13 @@ void thread(Machine &mc, unsigned seed)
   cfg.beatMs = 30;
   mc.configure(cfg);
   m->poll(io);
-  CHECK(mc.start(env, *m, *table, ms(nullptr)));
+  const bool live = mc.start(env, *m, *table, ms(nullptr));
   show(mc);
-  while (!stop) {
-    const uint64_t seen = now();
+  started = live ? 1 : -1;
+  if (!live) return;
+  for (;;) {
+    const uint64_t seen = now();                           // before the look at stop: its kick then ends the sleep below
+    if (stop) return;
     m->poll(io);
     mc.step(env, *m, *table, ms(nullptr));
     if ((*rng)() % 8 == 0) {
@@ -1002,17 +1036,32 @@ void thread(Machine &mc, unsigned seed)
   gModel = model.get();
   model->latchMode = latch;
   model->locked = true;                                    // the line is the GIC thread's
-  stop = false;
+  stop = lineStop = false;
+  started = 0;
   for (unsigned c = 0; c < kControllers; ++c) {
     events[c] = handled[c] = 0;
     attached[c] = false;
     for (auto &h : high[c]) h = 0;
   }
   std::thread worker(thread, std::ref(*machine), seed), line(gic);
-  const auto end = Clock::now() + std::chrono::milliseconds(1500);
+  const auto from = Clock::now();
+  while (!started) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (Clock::now() - from < std::chrono::seconds(60)) continue;
+    std::printf("FAIL latch %u: the start is not over after 60 s\n", unsigned(latch));
+    std::fflush(stdout);
+    std::_Exit(1);                                         // its threads cannot be joined
+  }
+  if (started < 0) std::printf("  latch %u: the start failed: %s\n", unsigned(latch), machine->why());
+  // 1.5 s, and on a slow host for as long as 200 rounds take; a rest at least every 400 ms
+  const auto begun = Clock::now();
+  auto rested = begun;
   unsigned changes = 0, lost = 0;
-  while (!high[3][8]) std::this_thread::yield();           // armed
-  while (Clock::now() < end && !lost) {
+  const auto going = [&] {
+    const auto ran = Clock::now() - begun;
+    return started > 0 && !lost && (ran < std::chrono::milliseconds(1500) || (changes < 200 && ran < std::chrono::seconds(30)));
+  };
+  while (going()) {
     unsigned c[3], s[3];
     int32_t t[3];
     for (unsigned i = 0; i < 3; ++i) {
@@ -1021,9 +1070,10 @@ void thread(Machine &mc, unsigned seed)
       model->ctl[c[i]].temp[s[i]] = t[i];
       model->settle();
     }
-    if (++changes % 256 == 0) {                            // a rest: heartbeats
+    if (++changes % 256 == 0 || Clock::now() - rested > std::chrono::milliseconds(400)) {   // a rest: heartbeats
       { std::lock_guard<std::mutex> l(bus); model->all(400 + int32_t((*rng)() % 300)); }
       std::this_thread::sleep_for(std::chrono::milliseconds(120));
+      rested = Clock::now();
       continue;
     }
     if ((*rng)() % 2) std::this_thread::sleep_for(std::chrono::microseconds((*rng)() % 400));
@@ -1042,7 +1092,8 @@ void thread(Machine &mc, unsigned seed)
   }
   stop = true;
   kick();
-  worker.join();
+  worker.join();                                           // before the line stops: it may be waiting for an answer
+  lineStop = true;
   line.join();
   uint32_t n = 0;
   for (auto &h : handled) n += h;
@@ -1065,6 +1116,7 @@ int main(int argc, char **argv)
     return 0;
   }
   if (argc > 1 && !strcmp(argv[1], "--threads")) {
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
     unsigned seed = 1;
     for (Model::Latch latch : {Model::Latch::interrupt, Model::Latch::raw, Model::Latch::none}) threads::run(latch, seed++);
     std::printf(failures ? "uplow_host: threads: %d FAILED\n" : "uplow_host: threads: passed\n", failures);
