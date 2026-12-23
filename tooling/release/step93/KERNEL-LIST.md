@@ -8,9 +8,9 @@ Branch `int/s36p93`. Base: `claude/fix-v6-kernel-ool-submit-1224` at 803814a02, 
 ## Merged in this order, one at a time, with the build check after each
 1. `sol/sol-perf-gpu-kernel-map-locks-1223` d64c3149d: W-025, fence watchdog and map locks.
 2. `claude/gpu-idle-ifpc-hwcg-1223` 42047ce6c: W-065, IFPC and clock gating. It sits on 04df3b32c, an ancestor of the base.
-3. `claude/land-npu-dsp-1223` d552755c6: W-081, with the W-128 line as the NPU lane names it.
+3. W-081 from `claude/land-npu-dsp-1223` d552755c6, PATH-RESTRICTED (not a merge; the media line dd8cb1fe7 is not included): package/PianoFastrpc (tree 30f2576e569d) and tooling/native/fastrpc (tree d2483d1c78d0) taken whole, plus W-081's tooling/k27/build-native-piano-fastrpc.sh (our PianoSensors include path kept). Commit ec421291c. W-128: the abi-match pattern gains PianoFastrpcUser.h and cdsprpc_darwin.h (expected headers 9).
 4. `claude/w165-waits-console-1223` 80fbc3890: patch 0177 and the PianoDwc3 waits. This changes the KERNEL: a new kernel build replaces K-s92, so Step 93 is a never-booted kernel plus a never-booted collection.
-5. The native touch change, `claude/fix-touch-native-all-fingers-1224` 7fd1d8b99 (as in int/s36p92n). Only after the final-collection proof on pad2 (c108f65b) has passed; if it fails, it stays out.
+5. LEFT OUT: the native touch change `claude/fix-touch-native-all-fingers-1224` 7fd1d8b99. The final touch proof on pad2 ended rc=1: every gesture row delivered, but touch-dark, touch-dark-after and touch-sleep each left an open contact (contact balance failed).
 
 ## Not in Step 93
 - W-155 and W-160 (trigger: v6 proven on a tablet).
