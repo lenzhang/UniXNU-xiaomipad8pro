@@ -885,6 +885,54 @@ class FloorTests(Base):
         self.assertIn("DIRECT direct command_buffer_failed@WindowServer=7", text)
 
 
+class PredTests(Base):
+    """Lead 12-23 16:27: a PRED row classes FLOOR failures as inherited from the installed predecessor or new; the verdict stays
+    FAIL (the floor rule is the owner's), and pred-set never touches the floor."""
+
+    def setUp(self):
+        super().setUp()
+        cu, gu = os.path.join(self.root, "floor-cpu.bin"), os.path.join(self.root, "floor-gpu.bin")
+        upload(cu, cpu_doc(2280, 7330, MCW))
+        upload(gu, gpu_doc(9330, WL))
+        self.main("floor-set", "pad1", "--cpu-upload", cu, "--gpu-upload", gu, "--label", "S36p41")
+
+    main, refj, g = FloorTests.main, FloorTests.refj, FloorTests.g
+
+    def test_inherited_vs_new_and_floor_untouched(self):
+        floor0 = self.refj()["pad1"]["floor"]
+        pred_wl = dict(WL, **{"Background Blur": int(5520 * 0.92), "Face Tracking": int(5379 * 0.90)})   # pred itself below floor
+        up = os.path.join(self.root, "pred-gpu.bin")
+        upload(up, gpu_doc(9100, pred_wl))
+        rc, text = self.main("pred-set", "pad1", "--gpu-upload", up, "--label", "S36p90 installed", "--note", "W-126")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(self.refj()["pad1"]["floor"], floor0)                       # never a floor change
+        # Blur within the predecessor's band (inherited); Face 6 % below the predecessor (new)
+        wl = dict(pred_wl, **{"Background Blur": int(5520 * 0.92 * 0.995), "Face Tracking": int(5379 * 0.90 * 0.94)})
+        v, why, out, _ = self.g([folder(self.root, "a", gpu=wl, mcw=MCW)])
+        self.assertEqual(v, "FAIL", why)                                              # verdict unchanged
+        text = "\n".join(out)
+        self.assertRegex(text, r"FLOOR gpu:Background Blur .*\[FAIL \(floor, inherited from S36p90 installed, see W-126\)")
+        self.assertRegex(text, r"FLOOR gpu:Face Tracking .*\[FAIL \(floor, NEW vs S36p90 installed\)")
+
+    def test_no_pred_no_class_and_zero_refused(self):
+        wl = dict(WL, **{"Background Blur": int(5520 * 0.9)})
+        v, why, out, _ = self.g([folder(self.root, "a", gpu=wl, mcw=MCW)])
+        self.assertEqual(v, "FAIL", why)
+        self.assertNotIn("inherited", "\n".join(out))
+        up = os.path.join(self.root, "pred0.bin")
+        upload(up, gpu_doc(9100, dict(WL, **{"Path Tracer": 0})))
+        rc, text = self.main("pred-set", "pad1", "--gpu-upload", up, "--label", "bad")
+        self.assertEqual(rc, 3, text)
+        self.assertNotIn("pred", self.refj()["pad1"])
+
+    def test_pass_unchanged_with_pred(self):
+        up = os.path.join(self.root, "pred-gpu.bin")
+        upload(up, gpu_doc(9330, WL))
+        self.assertEqual(self.main("pred-set", "pad1", "--gpu-upload", up, "--label", "P")[0], 0)
+        v, why, _, _ = self.g([folder(self.root, "a", mcw=MCW)])
+        self.assertEqual(v, "PASS", why)
+
+
 class AbVerdictTests(Base):
     def ab(self, ctrl_wl, arm_wl, *extra, arm_score=9330):
         c = folder(self.root, "ctrl", cpu=None, gpu=ctrl_wl)

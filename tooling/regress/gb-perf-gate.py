@@ -55,6 +55,11 @@ Particle Physics 9542 as a floor no correct build reaches): `floor-set` refuses 
 are the rows being corrected. Every row records its origin (floor.rows). A row whose origin fails the same test may be
 re-seeded lower (`floor-set --row KEY`) or voided until a valid run exists (`floor-void --row KEY`) without the owner's word;
 the history keeps the old value and why. A PASSing kit seeds a voided row back (`run`, `grade --raise`).
+PRED row (lead 12-23 16:27, keeps the owner's floor rule): besides the floor, a pad may keep PRED = the installed predecessor kit on
+the same pad (`pred-set`, from its cold uploads; a predecessor whose own gate FAILed on floors is allowed: PRED never sets a floor).
+Each FLOOR failure is then classed against it: a row within the predecessor's band (the floor's measured per-row band unless
+`pred-set --band` gives one) reads "FAIL (floor, inherited from <pred>, see <note>)", a row below it as well reads "FAIL (floor,
+NEW vs <pred>)". The verdict does not change: a row below a valid floor FAILs either way; PRED only says whether this kit made it so.
 MEMORY row: after each attempt that ran the Metal part, `run` waits --mem-delay (120 s) and reads wired memory and
 WindowServer's Direct residency (machdep.piano_gpu_refusals) into ATTEMPT.mem.json; a kit FAILs when wired or the WindowServer
 resident set exceeds the pad's memory ceiling (the previous kit's, `mem-set`) by more than its band. A PASSing kit lowers the
@@ -464,8 +469,22 @@ def band_of(floor, key):
     return float((floor or {}).get("band", {}).get(key, FLOOR_BAND))
 
 
-def grade_floor(part, floor):
-    """FAIL every row of this part below floor x (1 - band). A row the floor has and the run lacks FAILs too."""
+def pred_class(pred, floor, key, v):
+    """' (floor, inherited from <pred>, see <note>)' when v is within the predecessor's band, ' (floor, NEW vs <pred> ...)'
+    when below it, '' without a PRED value for the row."""
+    pv = ((pred or {}).get("values") or {}).get(key)
+    if not pv or v is None:
+        return ""
+    b = float((pred.get("band") or {}).get(key, band_of(floor, key)))
+    if v >= pv * (1 - b / 100.0):
+        note = f", see {pred['note']}" if pred.get("note") else ""
+        return f" [FAIL (floor, inherited from {pred.get('label')}{note}): {pct(v, pv):+.1f} % vs it, band {b:g} %]"
+    return f" [FAIL (floor, NEW vs {pred.get('label')}): {pct(v, pv):+.1f} % vs it, beyond its band {b:g} %]"
+
+
+def grade_floor(part, floor, pred=None):
+    """FAIL every row of this part below floor x (1 - band). A row the floor has and the run lacks FAILs too.
+    With a PRED row each failure names whether it is inherited from the installed predecessor or new (verdict unchanged)."""
     fails, lines = [], []
     if not floor or not floor.get("values"):
         return fails, ["floor: none for this pad"]
@@ -477,7 +496,8 @@ def grade_floor(part, floor):
         if v is None:
             fails.append(f"FLOOR {key} missing in the run (floor {fv}, {row_label(floor, key)})")
         elif v < fv * (1 - b / 100.0):
-            fails.append(f"FLOOR {key} {v} is {pct(v, fv):+.1f} % vs floor {fv} ({row_label(floor, key)}, band {b:g} %)")
+            fails.append(f"FLOOR {key} {v} is {pct(v, fv):+.1f} % vs floor {fv} ({row_label(floor, key)}, band {b:g} %)"
+                         + pred_class(pred, floor, key, v))
     lines.append(f"floor {part['kind']} ({floor.get('label')}): {len(rows)} rows, {len(fails)} below floor - band")
     void = {k: e for k, e in (floor.get("void") or {}).items() if k.startswith(part["kind"] + ":")}
     if void:
@@ -844,7 +864,7 @@ def grade(pad, dirs, ref_path, kit, cpu_tol=CPU_TOL, gpu_tol=GPU_TOL, spin_pct=S
                 add(f"GPU {n} = 0 (in a VOID run: a 0 is not thermal)" for n in zero)
                 gpu_fails = gpu_fails + zero
             continue
-        ff, flines = grade_floor(part, padref.get("floor"))
+        ff, flines = grade_floor(part, padref.get("floor"), padref.get("pred"))
         tf, tlines = grade_targets(part, padref, kit, known)
         floor_fails.extend(ff + tf)
         target_lines.extend(tlines)
@@ -1276,6 +1296,36 @@ def cmd_floor_set(args):
     return 0
 
 
+def cmd_pred_set(args):
+    """The pad's PRED row: the installed predecessor kit's cold uploads (every row; a row = 0 is refused). It never sets or
+    lowers a floor, so a predecessor that FAILed its own floors is accepted. --band PCT overrides the floor's per-row bands."""
+    ref_all = load_ref(args.ref)
+    padref = ref_all.setdefault(args.pad, {})
+    vals, src = {}, []
+    for up in filter(None, (args.cpu_upload, args.gpu_upload)):
+        kind, sc = _scores_of(up)
+        got = flat_rows(kind, sc)
+        zero = sorted(k for k, v in got.items() if not v)
+        if not got or zero:
+            print(f"pred-set: refused: {up}: " + (f"rows = 0: {', '.join(zero)}" if zero else "no scores"))
+            return 3
+        vals.update(got)
+        src.append(up)
+    if not vals:
+        print("pred-set: refused: no upload given")
+        return 3
+    old = padref.get("pred")
+    padref["pred"] = {"label": args.label, "note": args.note, "values": vals, "source": src,
+                      "set": datetime.datetime.now().strftime("%Y-%m-%d %H:%M")}
+    if args.band is not None:
+        padref["pred"]["band"] = {k: float(args.band) for k in vals}
+    if old:
+        padref["pred"]["replaced"] = {"label": old.get("label"), "set": old.get("set")}
+    save_ref(args.ref, ref_all)
+    print(f"pred-set {args.pad}: {args.label}: {len(vals)} rows" + (f" (replaced {old.get('label')})" if old else ""))
+    return 0
+
+
 def cmd_floor_void(args):
     """Remove floor rows whose origin was not a valid seed until a valid run exists (a PASSing kit or `floor-set --row`
     seeds them back). A row with a valid origin is voided only on the owner's word."""
@@ -1519,6 +1569,10 @@ def cmd_ref_show(args):
                 for key, e in sorted((r.get("void") or {}).items()):
                     print(f"{pad} floor row {key} VOID (was {e.get('old')} from {e.get('origin')}): {e.get('why')}")
                 continue
+            if k == "pred":
+                print(f"{pad} pred (installed predecessor): {r.get('label')} {len(r.get('values', {}))} rows"
+                      + (f", note {r.get('note')}" if r.get("note") else "") + f", set {r.get('set')}")
+                continue
             if k == "mem":
                 print(f"{pad} mem ceiling{' (PROVISIONAL)' if r.get('provisional') else ''}: {r.get('label')} wired {r['wired'] / 1e9:.2f} GB, WindowServer resident "
                       f"{r['ws_resident'] / 1e9:.2f} GB (+{r.get('band', MEM_BAND):g} %), {r.get('source')}")
@@ -1612,6 +1666,16 @@ def main(argv=None):
                    help="required when a row with a valid origin would fall (quote the owner)")
     p.add_argument("--ref", default=None)
     p.set_defaults(func=cmd_floor_set)
+
+    p = sub.add_parser("pred-set", help="the pad's installed predecessor kit (classes FLOOR failures as inherited or new)")
+    p.add_argument("pad", choices=["pad1", "pad2"])
+    p.add_argument("--cpu-upload", default=None)
+    p.add_argument("--gpu-upload", default=None)
+    p.add_argument("--label", required=True)
+    p.add_argument("--note", default=None, help="the ledger row of the known cause (e.g. W-126)")
+    p.add_argument("--band", type=float, default=None, help="one band in %% for every row (default: the floor's per-row bands)")
+    p.add_argument("--ref", default=None)
+    p.set_defaults(func=cmd_pred_set)
 
     p = sub.add_parser("floor-void", help="remove floor rows whose origin was not a valid seed until a valid run exists")
     p.add_argument("pad", choices=["pad1", "pad2"])
