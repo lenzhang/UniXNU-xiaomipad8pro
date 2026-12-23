@@ -97,6 +97,8 @@ constexpr FormatRow kFormatRows[] = {
     {VertexFormat::UShortNormalized, 0x15, FormatKind::Unorm, 1, 2, 0},
     {VertexFormat::ShortNormalized, 0x16, FormatKind::Snorm, 1, 2, 0},
     {VertexFormat::Half, 0x17, FormatKind::Half, 1, 2, 0},
+    // VTC(R11G11B10_FLOAT, 11_11_10_FLOAT, WZYX): three unsigned floats in one word, R in bits 10:0.
+    {VertexFormat::FloatRG11B10, 0x42, FormatKind::PackedFloat111110, 3, 4, 0},
 };
 
 const FormatRow* find_row(VertexFormat format)
@@ -134,6 +136,7 @@ FormatInfo format_info(VertexFormat format) noexcept
     info.swap = row->swap;
     info.components = row->components;
     info.bytes = row->bytes;
+    info.size = row->kind == FormatKind::PackedFloat111110 ? 4u : uint32_t(row->components) * row->bytes;
     info.kind = row->kind;
     info.is_int = row->kind == FormatKind::UInt || row->kind == FormatKind::SInt;
     return info;
@@ -224,7 +227,7 @@ std::span<const VertexFormat> supported_vertex_formats() noexcept
         VertexFormat::UChar4NormalizedBgra,
         VertexFormat::UChar, VertexFormat::Char, VertexFormat::UCharNormalized, VertexFormat::CharNormalized,
         VertexFormat::UShort, VertexFormat::Short, VertexFormat::UShortNormalized, VertexFormat::ShortNormalized,
-        VertexFormat::Half,
+        VertexFormat::Half, VertexFormat::FloatRG11B10,
     };
     static_assert(std::size(formats) == std::size(kFormatRows));
     return formats;
@@ -248,10 +251,10 @@ bool valid_gpu_range(uint64_t iova, uint64_t byte_size, uint32_t alignment) noex
 
 namespace {
 
-// The end of an attribute inside its vertex: offset plus the format's bytes.
+// The end of an attribute inside its vertex: offset plus the bytes of one fetch.
 uint64_t attribute_end(const VertexAttribute& attr, const FormatInfo& info)
 {
-    return uint64_t(attr.offset) + uint64_t(info.bytes) * info.components;
+    return uint64_t(attr.offset) + info.size;
 }
 
 // What the encoder needs from a state that passed every check.
@@ -432,8 +435,8 @@ Plan plan_state(const VertexState& state)
         const uint64_t end = attribute_end(attr, info);
         if (end > buffer.byte_size)
             refuse(attr_name(i) + " ends past its " + vb_name(attr.buffer_index));
-        if (buffer.step_function != StepFunction::Constant && buffer.stride && end > buffer.stride)
-            refuse(attr_name(i) + " does not fit the stride of its " + vb_name(attr.buffer_index));
+        // An attribute may be wider than the stride (consecutive vertices overlap), as Metal and Vulkan allow
+        // (tu_pipeline.cc tu6_emit_vertex_input has no such check): each draw's last fetch is bounded below.
         // a3xx_regid: register * 8 + component. A VS input starts at .x.
         if (attr.shader_regid % 8 || attr.shader_regid + 4 > kRegisters)
             refuse(attr_name(i) + " shader_regid is not the x component of a register below r32");
@@ -1142,9 +1145,27 @@ uint32_t decode_component(const FormatInfo& info, uint32_t raw, bool to_float)
         return std::bit_cast<uint32_t>(normalized(raw, bits, info.kind == FormatKind::Snorm));
     case FormatKind::PackedUnorm1010102:
     case FormatKind::PackedSnorm1010102:
+    case FormatKind::PackedFloat111110:
         break;
     }
     return raw;
+}
+
+// An unsigned float of five exponent bits and `bits` mantissa bits (the 11 and 10 bit fields of
+// FMT6_11_11_10_FLOAT) widened to binary32: the half widening without a sign.
+uint32_t widen_small_float(uint32_t value, uint32_t bits)
+{
+    const uint32_t exponent = (value >> bits) & 0x1fu;
+    const uint32_t mantissa = value & ((1u << bits) - 1u);
+    if (!exponent) {
+        if (!mantissa)
+            return 0;
+        const uint32_t lead = 31u - uint32_t(std::countl_zero(mantissa));   // 0..bits-1
+        return ((103u + lead + 10u - bits) << 23) | ((mantissa << (23u - lead)) & 0x7fffffu);
+    }
+    if (exponent == 31)
+        return 0x7f800000u | (mantissa << (23u - bits)) | (mantissa ? 0x00400000u : 0u);
+    return ((exponent + 112) << 23) | (mantissa << (23u - bits));
 }
 
 // The 10_10_10_2 formats: R and G and B of 10 bits, A of 2.
@@ -1207,7 +1228,7 @@ bool simulate_vertex_fetch(const VfdRegisters& regs, const VertexMemory& memory,
         FormatInfo info;
         (void)format_from_hw((decode.instr >> 20) & 0xff, (decode.instr >> 28) & 3u, &info);
         const uint8_t* data =
-            locate(memory, binding.base + offset, size_t(info.bytes) * info.components,
+            locate(memory, binding.base + offset, info.size,
                    (name + " fetch").c_str(), error);
         if (!data)
             return false;
@@ -1217,6 +1238,11 @@ bool simulate_vertex_fetch(const VfdRegisters& regs, const VertexMemory& memory,
         if (info.kind == FormatKind::PackedUnorm1010102 ||
             info.kind == FormatKind::PackedSnorm1010102) {
             decode_packed(info, read_le(data, 4), value);
+        } else if (info.kind == FormatKind::PackedFloat111110) {
+            const uint32_t packed = read_le(data, 4);
+            value[0] = widen_small_float(packed & 0x7ffu, 6);
+            value[1] = widen_small_float((packed >> 11) & 0x7ffu, 6);
+            value[2] = widen_small_float(packed >> 22, 5);
         } else {
             const uint32_t bits = info.bytes * 8;
             for (uint32_t c = 0; c < info.components; ++c) {

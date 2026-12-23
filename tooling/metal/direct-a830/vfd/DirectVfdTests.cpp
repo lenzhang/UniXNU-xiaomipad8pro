@@ -191,7 +191,7 @@ struct Shape {
     uint32_t hw;        // a6xx_format
     uint8_t components;
     uint8_t bytes;
-    char kind;          // f h u s U S, p and P for the packed formats
+    char kind;          // f h u s U S, p and P for the packed 10_10_10_2 formats, r for 11_11_10_FLOAT
     uint8_t swap = 0;
 };
 
@@ -219,7 +219,22 @@ constexpr Shape kShapes[] = {
     {48, 0x04, 1, 1, 'S'},
     {49, 0x18, 1, 2, 'u'}, {50, 0x19, 1, 2, 's'}, {51, 0x15, 1, 2, 'U'},
     {52, 0x16, 1, 2, 'S'}, {53, 0x17, 1, 2, 'h'},
+    {54, 0x42, 3, 4, 'r'},   // VTC(R11G11B10_FLOAT, 11_11_10_FLOAT, WZYX)
 };
+
+// The bytes of one fetch: four for every packed format.
+uint32_t shape_size(const Shape& shape)
+{
+    return shape.kind == 'r' ? 4u : uint32_t(shape.components) * shape.bytes;
+}
+
+// One field of 11_11_10_FLOAT (five exponent bits, `bits` mantissa bits, no sign) through the hardware's
+// binary16 conversion: the field is a half whose low mantissa bits are zero.
+uint32_t oracle_small_float(uint32_t field, uint32_t bits)
+{
+    const uint32_t half = (field >> bits) << 10 | (field & ((1u << bits) - 1u)) << (10 - bits);
+    return std::bit_cast<uint32_t>(hardware_half(half));
+}
 
 const Shape& shape_of(VertexFormat format)
 {
@@ -254,7 +269,8 @@ uint32_t oracle_component(const Shape& shape, uint32_t raw)
         return rounded_float(uint32_t(-value), (1u << (bits - 1)) - 1) | 0x80000000u;
     }
     case 'p':
-    case 'P': break;
+    case 'P':
+    case 'r': break;
     }
     throw std::runtime_error("the packed formats have their own reference");
 }
@@ -262,6 +278,13 @@ uint32_t oracle_component(const Shape& shape, uint32_t raw)
 // The independent decode of one vertex into XYZW.
 void oracle_decode(const Shape& shape, const uint8_t* data, uint32_t* out)
 {
+    if (shape.kind == 'r') {
+        const uint32_t packed = read_le(data, 4);
+        out[0] = oracle_small_float(packed & 0x7ffu, 6);
+        out[1] = oracle_small_float((packed >> 11) & 0x7ffu, 6);
+        out[2] = oracle_small_float(packed >> 22, 5);
+        return;
+    }
     if (shape.kind == 'p' || shape.kind == 'P') {
         const uint32_t packed = read_le(data, 4);
         const uint32_t raw[4] = {packed & 0x3ffu, (packed >> 10) & 0x3ffu,
@@ -371,6 +394,7 @@ void format_table_test()
         same(info.hw_format, shape.hw, (what + "hw format").c_str());
         same(info.components, shape.components, (what + "components").c_str());
         same(info.bytes, shape.bytes, (what + "bytes").c_str());
+        same(info.size, shape_size(shape), (what + "fetch size").c_str());
         same(info.swap, shape.swap, (what + "swap").c_str());
         same(info.is_int, shape.kind == 'u' || shape.kind == 's', (what + "is_int").c_str());
         const FormatKind kind = shape.kind == 'f' ? FormatKind::Float
@@ -380,6 +404,7 @@ void format_table_test()
                                 : shape.kind == 'U' ? FormatKind::Unorm
                                 : shape.kind == 'S' ? FormatKind::Snorm
                                 : shape.kind == 'p' ? FormatKind::PackedUnorm1010102
+                                : shape.kind == 'r' ? FormatKind::PackedFloat111110
                                 : FormatKind::PackedSnorm1010102;
         same(info.kind, kind, (what + "kind").c_str());
         REQUIRE(std::string(format_name(format)) != "?");
@@ -390,8 +415,8 @@ void format_table_test()
         const bool listed = std::find(formats.begin(), formats.end(), VertexFormat(raw)) != formats.end();
         same(listed, vertex_format_supported(VertexFormat(raw)), "listed when supported");
     }
-    // The formats without a fetch are refused by name.
-    for (VertexFormat format : {VertexFormat::FloatRG11B10, VertexFormat::FloatRGB9E5}) {
+    // The format without a fetch (fd6_format_table.c _TC(R9G9B9E5_FLOAT): no vertex column) is refused by name.
+    for (VertexFormat format : {VertexFormat::FloatRGB9E5}) {
         VertexState state = triangle_state();
         state.attributes[0].format = format;
         const std::string message = refusal([&] { encode_vfd_stream(state); });
@@ -404,7 +429,7 @@ void all_formats_test()
 {
     Memory memory;
     for (const Shape& shape : kShapes) {
-        const uint32_t bytes = uint32_t(shape.components) * shape.bytes;
+        const uint32_t bytes = shape_size(shape);
         VertexState state;
         const uint64_t iova = 0x100000ull * (shape.raw + 1);
         state.buffers[0] = vertex_buffer(iova, 3 * bytes, bytes);
@@ -505,6 +530,30 @@ void sweep_test()
             const FetchRecord record = fetch(stream.final, memory.memory, v);
             for (uint32_t c = 0; c < 4; ++c)
                 expect(record.regs[c], want[c], "10_10_10_2 component");
+        }
+    }
+    // 11_11_10_FLOAT: every 11-bit code in R (G its complement) and every 10-bit code in B, against the
+    // hardware's binary16 conversion of the same exponent and mantissa; w reads 1.0 (three components).
+    {
+        Memory memory;
+        std::vector<uint8_t> data;
+        for (uint32_t r = 0; r < 2048; ++r) {
+            const uint32_t packed = (r & 0x3ffu) << 22 | (2047 - r) << 11 | r;
+            for (uint32_t byte = 0; byte < 4; ++byte)
+                data.push_back(uint8_t(packed >> (8 * byte)));
+        }
+        memory.add(0x100000, data);
+        VertexState state;
+        state.buffers[0] = vertex_buffer(0x100000, 4 * 2048, 4);
+        state.attributes[0] = attribute(VertexFormat::FloatRG11B10, 0, 0, 0);
+        state.attributes[0].used_mask = 0xf;
+        const VfdStream stream = decoded(checked_encode(state));
+        for (uint32_t r = 0; r < 2048; ++r) {
+            const FetchRecord record = fetch(stream.final, memory.memory, r);
+            expect(record.regs[0], oracle_small_float(r, 6), "11_11_10 R code");
+            expect(record.regs[1], oracle_small_float(2047 - r, 6), "11_11_10 G code");
+            expect(record.regs[2], oracle_small_float(r & 0x3ffu, 5), "11_11_10 B code");
+            expect(record.regs[3], 0x3f800000u, "11_11_10 missing w reads 1.0");
         }
     }
     // binary16: every code against the hardware.
@@ -994,6 +1043,29 @@ void indirect_test()
     same(records[3].instance_id, 10u, "second instance follows the base instance");
 }
 
+// An attribute wider than its stride (a float4 at stride 8: consecutive vertices overlap) is legal in Metal and
+// Vulkan: each vertex fetches its 16 bytes at 8 * v, and only a draw whose last fetch passes the end is refused.
+void overlap_test()
+{
+    Memory memory;
+    VertexState state;
+    state.buffers[0] = vertex_buffer(0x100000, 32, 8);
+    state.attributes[0] = attribute(VertexFormat::Float4, 0, 0, 0);
+    state.draws.push_back(triangle(3, 1));
+    const std::vector<uint8_t>& data = memory.add(0x100000, pattern(32, 23));
+    const VfdStream stream = decoded(checked_encode(state));
+    for (uint32_t v = 0; v < 3; ++v) {
+        const FetchRecord record = fetch(stream.final, memory.memory, v);
+        same(record.fetched_offset[0], 8 * v, "the fetch follows the stride");
+        for (uint32_t c = 0; c < 4; ++c)
+            same(record.regs[c], read_le(data.data() + 8 * v + 4 * c, 4), "overlapping float4 component");
+    }
+    // The third vertex ends at byte 32: one byte less and the draw fetches past the end.
+    state.buffers[0] = vertex_buffer(0x100000, 31, 8);
+    const std::string message = refusal([&] { encode_vfd_stream(state); });
+    REQUIRE(message.find("past its end") != std::string::npos);
+}
+
 // A fetch outside the memory the host maps is the fault the checks prevent.
 void simulator_fault_test()
 {
@@ -1096,9 +1168,10 @@ void refusal_test()
          [](VertexState& s) { s.attributes[0].buffer_index = 5; }, "unbound"},
         {"attribute offset 4096", [](VertexState& s) { s.attributes[0].offset = 4096; },
          "VFD_DECODE OFFSET"},
-        {"attribute past the stride",
+        // Wider than the stride is legal (vertices overlap, overlap_test): only the end of the buffer bounds it.
+        {"attribute past the stride is fine",
          [](VertexState& s) { s.attributes[0].format = VertexFormat::Float4; s.attributes[0].offset = 4; },
-         "stride"},
+         nullptr},
         {"attribute past the buffer",
          [](VertexState& s) {
              s.buffers[0].stride = 0;
@@ -1575,7 +1648,7 @@ void fuzz_test()
         const uint32_t attributes = 1 + rng.below(6);
         for (uint32_t a = 0; a < attributes; ++a) {
             const Shape& shape = shape_of(formats[rng.below(uint32_t(formats.size()))]);
-            const uint32_t size = uint32_t(shape.components) * shape.bytes;
+            const uint32_t size = shape_size(shape);
             const uint32_t stride = size + 4 * rng.below(2);
             Binding binding{&shape, size, 0, StepFunction::PerVertex, 1,
                             (1u << (1 + rng.below(shape.components))) - 1};
@@ -1845,7 +1918,7 @@ void print_table()
         {40, "FMT6_10_10_10_2_SNORM"}, {41, "FMT6_10_10_10_2_UNORM"}, {42, "FMT6_8_8_8_8_UNORM"},
         {45, "FMT6_8_UINT"}, {46, "FMT6_8_SINT"}, {47, "FMT6_8_UNORM"}, {48, "FMT6_8_SNORM"},
         {49, "FMT6_16_UINT"}, {50, "FMT6_16_SINT"}, {51, "FMT6_16_UNORM"}, {52, "FMT6_16_SNORM"},
-        {53, "FMT6_16_FLOAT"},
+        {53, "FMT6_16_FLOAT"}, {54, "FMT6_11_11_10_FLOAT"},
     };
     for (const auto& entry : names)
         std::cout << "fmt " << entry.raw << ' ' << entry.name << ' '
@@ -1915,6 +1988,7 @@ const struct {
     {"indexed", indexed_test},
     {"indirect", indirect_test},
     {"simulator-fault", simulator_fault_test},
+    {"overlap", overlap_test},
     {"refusal", refusal_test},
     {"incomplete-primitives", incomplete_primitives_test},
     {"mutation", mutation_test},

@@ -105,20 +105,22 @@ enum class VertexFormat : uint8_t {
     UChar = 45, Char = 46, UCharNormalized = 47, CharNormalized = 48,
     UShort = 49, Short = 50, UShortNormalized = 51, ShortNormalized = 52,
     Half = 53,
-    // Named so that they are refused by name: no vertex fetch is built for them.
+    // FloatRG11B10 fetches as FMT6_11_11_10_FLOAT (fd6_format_table.c VTC row). FloatRGB9E5 is named so that it is
+    // refused by name: its Mesa row (_TC) has no vertex column.
     FloatRG11B10 = 54, FloatRGB9E5 = 55,
 };
 inline constexpr uint32_t kVertexFormatCount = 56;
 
 enum class FormatKind : uint8_t {
-    Float, Half, UInt, SInt, Unorm, Snorm, PackedUnorm1010102, PackedSnorm1010102
+    Float, Half, UInt, SInt, Unorm, Snorm, PackedUnorm1010102, PackedSnorm1010102, PackedFloat111110
 };
 
 struct FormatInfo {
     uint32_t hw_format = 0xff;   // a6xx_format, 0xff = none
     uint32_t swap = 0;           // a3xx_color_swap: WZYX 0, WXYZ 1
     uint32_t components = 0;     // 1..4
-    uint32_t bytes = 0;          // bytes per component: components * bytes is one fetch
+    uint32_t bytes = 0;          // bytes per component (the packed formats: of the 32-bit word)
+    uint32_t size = 0;           // bytes of one fetch: components * bytes, 4 for the packed formats
     FormatKind kind = FormatKind::Float;
     bool is_int = false;         // pure integer: FLOAT bit clear, raw integers
 };
