@@ -27,6 +27,8 @@
 //   layered   a 2-layer array target, renderTargetArrayLength 2, instance i to layer i              [R5, R30]
 //   vis-reset, vis-accum  two passes counting samples into one visibility slot, the second Reset or
 //             Accumulate (Metal 26 visibilityResultType)                                               [Q6]
+//   vis-reset-pre, vis-accum-pre  one pass over slots that already hold values: Counting adds, Boolean ORs
+//             (4 | 1 = 5), an untouched slot keeps its value                                          [Q6]
 //   counters  the device's counter sampling points (no draw)                                           [Q7]
 //   nan-blend  blend colour NaN with factors that do not use it                                        [B23]
 //   nan-bias  depth bias NaN with an Always depth test: the colour is drawn                            [B23]
@@ -749,6 +751,48 @@ static int modeVisibility(int accumulate)
     return value == want ? 0 : 1;
 }
 
+// Accumulate against values already in the buffer: slots 1..4 hold 1000, 4, 0, 1000 before one pass of the
+// given type that counts into slot 1, sets Boolean on slot 2 and slot 3 and leaves slot 4 alone (slot 0 holds
+// 0xeeee... throughout). Prints the slots; `want` is the Mac's answer (frag-mac-expected.txt).
+static int modeVisibilityPrefilled(int accumulate, const unsigned long long want[5])
+{
+    NSError* error = nil;
+    id<MTLRenderPipelineState> state = pipeline(rectPipeline("fs_color", MTLPixelFormatRGBA8Unorm), &error);
+    if (!state)
+        return fail("pipeline", error, "no pipeline");
+    id<MTLTexture> color = texture(MTLPixelFormatRGBA8Unorm, MTLStorageModePrivate, 1, 1);
+    id<MTLBuffer> results = [gDevice newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    unsigned long long* slots = results.contents;
+    memset(slots, 0xee, 64);
+    slots[1] = 1000;
+    slots[2] = 4;
+    slots[3] = 0;
+    slots[4] = 1000;
+    id<MTLCommandBuffer> cb = [gQueue commandBuffer];
+    MTLRenderPassDescriptor* p = colorPass(color, MTLClearColorMake(0, 0, 0, 0));
+    p.visibilityResultBuffer = results;
+    if (@available(macOS 26.0, *))
+        p.visibilityResultType = accumulate ? MTLVisibilityResultTypeAccumulate : MTLVisibilityResultTypeReset;
+    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:p];
+    [e setRenderPipelineState:state];
+    [e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:8];
+    drawRect(e, params(0.5f, kRed, 0, 0, kSide, kSide), 1);
+    [e setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:16];
+    drawRect(e, params(0.5f, kRed, 0, 0, kSide, kSide), 1);
+    [e setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:24];
+    drawRect(e, params(0.5f, kRed, 0, 0, kSide, kSide), 1);
+    [e endEncoding];
+    const int rc = complete(cb);
+    if (rc)
+        return rc;
+    int good = 1;
+    for (int i = 0; i < 5; ++i)
+        good &= slots[i] == want[i];
+    printf("mtlfrag mode=%s slots=%llx,%llu,%llu,%llu,%llu want=%llx,%llu,%llu,%llu,%llu result=%s\n", gMode, slots[0],
+           slots[1], slots[2], slots[3], slots[4], want[0], want[1], want[2], want[3], want[4], good ? "OK" : "WRONG");
+    return good ? 0 : 1;
+}
+
 static int modeCounters(void)
 {
     printf("mtlfrag mode=%s stage=%d draw=%d blit=%d dispatch=%d tile=%d result=ANSWER\n", gMode,
@@ -1036,7 +1080,7 @@ static const Mode kModes[] = {
     {"fs-atomic", 0},
     {"late-depth", 0}, {"pass-depth", 0}, {"late-stencil", 0}, {"eft-depth", 0}, {"eft-stencil", 0},
     {"discard", 0}, {"eft-discard", 0}, {"mrt-hole1", 0}, {"mrt-hole2", 0}, {"mrt-gap", 0}, {"layered", 0},
-    {"vis-reset", 0}, {"vis-accum", 0}, {"counters", 0}, {"nan-blend", 0}, {"nan-bias", 0}, {"msaa-sidefx", 1},
+    {"vis-reset", 0}, {"vis-accum", 0}, {"vis-reset-pre", 0}, {"vis-accum-pre", 0}, {"counters", 0}, {"nan-blend", 0}, {"nan-bias", 0}, {"msaa-sidefx", 1},
     {"view-rgba", 0}, {"view-bgra", 0}, {"msaa-rgb9e5", 1}, {"msaa-rgba16f", 1},
 };
 
@@ -1076,6 +1120,14 @@ static int run(const char* mode)
     if (!strcmp(mode, "layered")) return modeLayered();
     if (!strcmp(mode, "vis-reset")) return modeVisibility(0);
     if (!strcmp(mode, "vis-accum")) return modeVisibility(1);
+    if (!strcmp(mode, "vis-reset-pre")) {
+        static const unsigned long long want[5] = {0xeeeeeeeeeeeeeeeeull, 256, 1, 1, 1000};
+        return modeVisibilityPrefilled(0, want);
+    }
+    if (!strcmp(mode, "vis-accum-pre")) {
+        static const unsigned long long want[5] = {0xeeeeeeeeeeeeeeeeull, 1256, 5, 1, 1000};
+        return modeVisibilityPrefilled(1, want);
+    }
     if (!strcmp(mode, "counters")) return modeCounters();
     if (!strcmp(mode, "nan-blend")) return modeNan(0);
     if (!strcmp(mode, "nan-bias")) return modeNan(1);
