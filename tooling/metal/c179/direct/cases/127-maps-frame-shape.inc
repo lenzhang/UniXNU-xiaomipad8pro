@@ -2,7 +2,7 @@
 // dm-127: the Maps frame as the tablet ran it on 12-23 (Step 3.6.92 boot, pad2 mapsdiag direct.txt: 1393 Maps
 // command buffers, 1364 of them with gpu_submissions=4 chunks=4 tile_transfer_bytes=629145600 merged_passes=0;
 // the most frequent row draws=287 direct_index_draws=269). One command buffer, four render encoders on a
-// 2048x1538 4x MSAA BGRA8 target with depth and stencil: clear->store, load->store, load->store and a drawless
+// 2048x1536 4x MSAA BGRA8 target with depth and stencil (unmerged they move the tablet's 629145600 tile bytes): clear->store, load->store, load->store and a drawless
 // load->resolve. Every encoder updates the pass fence after its fragment stage just before it ends, as
 // VectorKit's ggl::MetalDeviceContextPass destructor does (the call the tablet's sample shows), and the draws
 // bind vertex and uniform buffers and a sampled texture, none of them on the attachments' storage.
@@ -14,7 +14,7 @@
 
 static void dm127(id<MTLDevice> device, char** argv)
 {
-    constexpr NSUInteger width = 2048, height = 1538;
+    constexpr NSUInteger width = 2048, height = 1536;
     auto shaders = library(device, argv[2]);
     auto pipeline = renderPipeline(device, shaders, MTLPixelFormatBGRA8Unorm, true, true, false,
                                    MTLPixelFormatDepth32Float_Stencil8);

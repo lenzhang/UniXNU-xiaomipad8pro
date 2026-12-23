@@ -36,7 +36,7 @@ MUTANTS = [
     ("the worker runs a CPU task (a pattern fill) without draining the render work", C,
      "                            directDrainPendingRender(DirectDrainWhy::task);\n"
      "                            directRetireRender(false);\n",
-     "                            directRetireRender(false);\n", "dm-125-fill-after-indexed-draw+hold"),
+     "                            directRetireRender(false);\n", "dm-128-fill-in-draw-command-buffer+hold"),
     ("an argument-declared alias of the attachment continues the pass", A,
      "    readsAttachment = readsAttachment || directOverlapsAny(attachmentRanges, range);\n"
      "    NSArray<NSMutableSet*>* declared",
