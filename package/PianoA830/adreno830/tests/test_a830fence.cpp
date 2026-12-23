@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* host-test: A830Fence.cpp A830Irq.cpp Adreno830Status.cpp tests/A830HostSched.cpp */
 /* A830Fence on real threads (ARCHITECTURE 4.13.3/4.13.4, PLAN M6/M10): the wakeup that races the sleep is never lost (no
- * wait needs the 16 ms safety slice), timeouts, an interrupted thread gets kIOReturnTimeout (never kIOReturnAborted), a
+ * wait has a timer slice while 332 is on), timeouts, an interrupted thread gets kIOReturnTimeout (never kIOReturnAborted), a
  * closing connection gets kIOReturnAborted, a lost device kIOReturnNotResponding; no lock and no MMIO while waiting; the
  * software watchdog (500 ms / 2 s) escalates a stalled ring through A830Irq and stays quiet while anything moves; recovery
  * completes every waiter; retirement is kicked while 332 is off. The queue meter (4.13.5): stamps, depth, the period's values,
@@ -26,7 +26,7 @@ unsigned checks;
 using Clock=std::chrono::steady_clock;
 uint64_t ms(Clock::duration d) {return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(d).count());}
 
-struct Sink {std::atomic<unsigned> lost{0},retires{0};A830FaultReport report{};};
+struct Sink {std::atomic<unsigned> lost{0},retires{0},missed{0};uint32_t missed_fence=0;A830FaultReport report{};};
 Sink sink;
 
 struct Rig {
@@ -40,14 +40,14 @@ struct Rig {
 };
 
 Rig *previous;
-Rig *fresh(bool with_irq=true,uint32_t period_ms=0,uint32_t hang_ms=0,uint32_t slice_ms=0,uint32_t initial_fence=0,bool watchdog_bv=false)
+Rig *fresh(bool with_irq=true,uint32_t period_ms=0,uint32_t hang_ms=0,uint32_t initial_fence=0,bool watchdog_bv=false)
 {
     /* the previous case's ring may still look busy: its watchdog must not fire into this case */
     if(previous)previous->fence.stopWatchdog();
     a830HostRunCalls(true);
     adreno830_status_reset();
     gGic.reset();
-    sink.lost=0;sink.retires=0;sink.report={};
+    sink.lost=0;sink.retires=0;sink.missed=0;sink.missed_fence=0;sink.report={};
     Rig *rig=new Rig;
     rig->gpu.mask=A8XX_INT_MASK;
     gGic.level=[rig](uint32_t) {return rig->gpu.asserted();};
@@ -56,7 +56,7 @@ Rig *fresh(bool with_irq=true,uint32_t period_ms=0,uint32_t hang_ms=0,uint32_t s
     rig->publish(initial_fence);
     fc.memptrs=rig->memptrs;fc.irq=with_irq?&rig->irq:nullptr;
     fc.watchdog_period_ms=period_ms?period_ms:3600000;fc.hang_ms=hang_ms?hang_ms:3600000;
-    fc.slice_ms=slice_ms;fc.watchdog_bv=watchdog_bv;
+    fc.watchdog_bv=watchdog_bv;
     previous=rig;
     EXPECT(rig->fence.start(fc)==kIOReturnSuccess);
     EXPECT(rig->fence.start(fc)==kIOReturnBusy);
@@ -66,6 +66,7 @@ Rig *fresh(bool with_irq=true,uint32_t period_ms=0,uint32_t hang_ms=0,uint32_t s
         config.hooks.cookie=&sink;
         config.hooks.reportFault=[](void *c,const A830FaultReport *r) {Sink *s=static_cast<Sink *>(c);s->report=*r;++s->lost;};
         config.hooks.retire=[](void *c,uint32_t) {++static_cast<Sink *>(c)->retires;};
+        config.hooks.fenceMissed=[](void *c,uint32_t fence,uint64_t) {static_cast<Sink *>(c)->missed_fence=fence;++static_cast<Sink *>(c)->missed;};
         EXPECT(rig->irq.start(config)==kIOReturnSuccess);
         EXPECT(rig->irq.attach(A830_IRQ_GPU)==kIOReturnSuccess);
     }
@@ -129,11 +130,11 @@ void basics()
 }
 
 /* The race of 4.13.3: completion and interrupt at any point relative to the waiter's look, assert_wait and thread_block.
- * The safety slice is 5 s here and every deadline 3 s: a single lost wakeup would end its wait in kIOReturnTimeout, however
- * loaded the host is. */
+ * With 332 on a wait has no slice and every deadline is 3 s: a single lost wakeup would end its wait in kIOReturnTimeout,
+ * however loaded the host is. */
 void racingWakeups()
 {
-    Rig *rig=fresh(true,0,0,5000);
+    Rig *rig=fresh(true);
     constexpr uint32_t rounds=3000;
     std::atomic<uint32_t> next{0};
     std::thread gpu([&] {
@@ -161,23 +162,16 @@ void racingWakeups()
     EXPECT(rig->fence.irqSeq()==rounds && adreno830_status.late_wakeups==0);
 }
 
-/* No MMIO and no lock while waiting: the fake GPU sees no access from the waiter (the GPU thread raises nothing). */
+/* No MMIO and no lock while waiting: the fake GPU sees no access from the waiter (the GPU thread raises nothing). With 332 on
+ * (W-025) the wait arms one timeout, the caller's deadline itself, and sleeps through to it: no slice ever wakes it before (the
+ * elapsed figure is a lower bound only; a loaded host may oversleep the deadline). The host double records every a830AssertWait
+ * deadline: each one must be the deadline itself, whatever the host's scheduling does. */
 void noMmioWhileWaiting()
 {
     Rig *rig=fresh();
     rig->publish(1);
     const uint64_t before=rig->gpu.accessCount();
     A830WaitStats s{};
-    /* 16 ms slices up to the 40 ms deadline: the wait ran to its deadline (a timeout returns only once now >= deadline) and
-     * every block ended by its slice, never by a wakeup. The elapsed figure is a LOWER bound only - a loaded host may
-     * oversleep a slice past the deadline, so the wait can outlast 40 ms by any amount - and the slice count is bounded from
-     * BOTH sides by the product's own constants, which no host load moves: at least one slice ran (the wait was not a single
-     * look), and at most ceil(40/16)+1 = 3 slices of 16 ms can expire before the 40 ms deadline is reached. Oversleeping
-     * only ever collapses the count downwards, so the upper bound holds on a loaded host too.
-     * The requested deadline is asserted independently of host scheduling: the absolute deadline is passed to wait()
-     * directly, and the host double records every a830AssertWait deadline -- each one, the final partial slice included,
-     * must be at or before that deadline. A timeout armed past it (a lost final-slice clamp) fails here however the OS
-     * schedules the slices; an elapsed-time upper bound alone could not tell that apart from scheduling delay. */
     const uint64_t deadline_abs=a830DeadlineAfterNs(40000000ull);
     a830HostRecordWaits(true);
     const Clock::time_point began=Clock::now();
@@ -186,51 +180,87 @@ void noMmioWhileWaiting()
     a830HostRecordWaits(false);
     const Clock::duration elapsed=Clock::now()-began;
     bool deadlineKept=!armed.empty();
-    for(const uint64_t until:armed)deadlineKept=deadlineKept && until<=deadline_abs;
+    for(const uint64_t until:armed)deadlineKept=deadlineKept && until==deadline_abs;
     std::printf("HOSTLOAD fence noMmioWhileWaiting elapsed_ms=%.2f slices=%u blocks=%u woken=%u armed=%zu deadline_kept=%d\n",
                 std::chrono::duration<double,std::milli>(elapsed).count(),s.slices,s.blocks,s.woken,armed.size(),int(deadlineKept));
-    EXPECT(ms(elapsed)>=40 && s.slices>=1 && s.slices<=3 && s.blocks==s.slices && !s.woken);
+    EXPECT(ms(elapsed)>=40 && s.slices==1 && s.blocks==1 && !s.woken && armed.size()==1);
     EXPECT(deadlineKept);
     EXPECT(rig->gpu.accessCount()==before);
-    /* The deterministic companion: a deadline shorter than one 16 ms slice makes the wait's only arm its final
-     * partial slice, which the product arms at the deadline itself -- at any host speed, because the arm is pure
-     * arithmetic, not a slept interval. The 40 ms wait above cannot guarantee an arm lands in the clamp window
-     * when the host oversleeps its slices past the deadline, so this one cannot miss a lost clamp. An attempt the
-     * host descheduled past the deadline before the first look arms nothing: retried, never passed on. */
+    /* The polling companion (no A830Irq): 1 ms poll slices, every one armed at or before the deadline, the last one clamped to
+     * it, and no MMIO either. A host that descheduled the waiter past the deadline before its first look arms nothing: retried,
+     * never passed on. */
+    Rig *polled=fresh(false);
+    polled->publish(1);
     bool clampSeen=false,clampKept=false;
     for(unsigned attempt=1;attempt<=3;++attempt) {
         A830WaitStats cs{};
-        const uint64_t clamp_deadline=a830DeadlineAfterNs(12000000);   /* below one 16 ms slice */
-        const uint64_t mmio_before=rig->gpu.accessCount();
+        const uint64_t clamp_deadline=a830DeadlineAfterNs(12000000);
         a830HostRecordWaits(true);
-        const IOReturn clamp_result=rig->fence.wait(2,clamp_deadline,&cs);
+        const IOReturn clamp_result=polled->fence.wait(2,clamp_deadline,&cs);
         const std::vector<uint64_t> clamp_armed=a830HostWaitDeadlines();
         a830HostRecordWaits(false);
         std::printf("HOSTLOAD fence clamp try=%u/3 result=%d armed=%zu\n",attempt,int(clamp_result),clamp_armed.size());
-        if(clamp_armed.empty())continue;   /* not observed: another attempt, never a pass */
+        if(clamp_armed.empty())continue;
         clampSeen=true;
-        clampKept=clamp_result==kIOReturnTimeout && rig->gpu.accessCount()==mmio_before;
+        clampKept=clamp_result==kIOReturnTimeout && cs.slices==clamp_armed.size();
         for(const uint64_t until:clamp_armed)clampKept=clampKept && until<=clamp_deadline;
-        break;   /* observed: a functional verdict, never retried away */
+        break;
     }
     EXPECT(clampSeen && clampKept);
 }
 
-void lateWithoutInterrupt()
+/* A completion whose interrupt went missing, 332 on (W-025): the waiter sleeps on (no slice), and the watchdog's look finds the
+ * fence moved without a fence interrupt: it wakes every waiter, counts it, reports it (A830Irq::fenceMissed: the owner logs) and
+ * kicks retirement. A delivered interrupt is never counted. The ticks are driven by hand (the rig's period is an hour). */
+void missedInterruptWatchdog()
+{
+    Rig *rig=fresh();
+    const uint64_t missed_before=adreno830_gap_irq_missed;
+    std::thread gpu([&] {
+        waitUntilBlocked(rig->fence);
+        rig->publish(3u);   /* no interrupt */
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        EXPECT(a830HostWaiting(rig->fence.event())==1);   /* still asleep: no timer slice found it */
+        rig->fence.watchdogTick();
+    });
+    A830WaitStats s{};
+    EXPECT(rig->fence.waitNs(3,10000000000ull,&s)==kIOReturnSuccess);
+    gpu.join();
+    EXPECT(s.woken==1 && s.slices==0 && !s.late && s.blocks==1);
+    a830HostRunCalls(true);
+    EXPECT(rig->fence.watchdogStats().irq_missed==1 && adreno830_gap_irq_missed==missed_before+1);
+    EXPECT(sink.missed==1 && sink.missed_fence==3 && sink.retires>=1);
+    /* a completion with its interrupt: the next look counts nothing */
+    rig->fence.submitted(4);
+    complete(rig,4);
+    rig->fence.watchdogTick();
+    EXPECT(rig->fence.watchdogStats().irq_missed==1 && sink.missed==1);
+    /* a look without any completion counts nothing either */
+    rig->fence.watchdogTick();
+    EXPECT(rig->fence.watchdogStats().irq_missed==1);
+    /* polling (no interrupt can come): a fence moved without one is the normal case, not a missed interrupt */
+    Rig *polled=fresh(false);
+    polled->fence.submitted(1);
+    polled->publish(1);
+    polled->fence.watchdogTick();
+    EXPECT(polled->fence.watchdogStats().irq_missed==0);
+}
+
+/* The storm guard turning 332 off wakes every waiter (they slept without a slice): from then on they poll and find a completion
+ * that comes without an interrupt within the poll slices. */
+void tripWakesIntoPolling()
 {
     Rig *rig=fresh();
     std::thread gpu([&] {
-        /* The handshake anchors the publish to the waiter's registration on the event: whatever the host load does to the
-         * two threads' scheduling, the publish lands after the waiter's first look and inside one of its slices, so the
-         * slice finds a fence completed without an interrupt (late, counted) and never beats the first look. */
         waitUntilBlocked(rig->fence);
+        rig->irq.fallBack();   /* 332 off for the boot */
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        rig->publish(3u);   /* no interrupt: the slice finds it */
+        rig->publish(2u);
     });
     A830WaitStats s{};
-    EXPECT(rig->fence.waitNs(3,1000000000ull,&s)==kIOReturnSuccess);
+    EXPECT(rig->fence.waitNs(2,10000000000ull,&s)==kIOReturnSuccess);
     gpu.join();
-    EXPECT(s.late && s.slices>=1 && adreno830_status.late_wakeups==1);
+    EXPECT(rig->irq.off() && s.woken>=1 && s.slices>=1 && s.late);
 }
 
 /* No fence interrupt at all (no A830Irq, as when 332 is not attached): the waiter polls in 1 ms slices, so a fence completed
@@ -255,7 +285,7 @@ void displayWatch()
 {
     using pianodisplay::FenceWake;
     constexpr uint64_t guard=2000000000ull;
-    Rig *rig=fresh(true,0,0,0,UINT32_MAX-3);
+    Rig *rig=fresh(true,0,0,UINT32_MAX-3);
     auto &fence=rig->fence;
     auto waitArmed=[&] {
         EXPECT(waitFor(handshake_ms,[&] {return a830HostWaiting(fence.displayWatchEvent())==1;}));
@@ -499,15 +529,17 @@ void watchdogProgress()
         const uint32_t before=rig->fence.progress();   /* what a CPU lock's patience goes by (NativeAdrenoSurfaceWait) */
         EXPECT(a830HostRunCalls(true)==1 && sink.lost==0 && rig->fence.progress()==before+1);
     }
-    /* a moving fence (more work submitted meanwhile) is progress as well */
+    /* a moving fence (more work submitted meanwhile) is progress as well. It moves without its interrupt here, so every look
+     * also counts a missed fence interrupt and queues a retire call (W-025): the calls of a turn are the look and that retire. */
     rig->fence.submitted(30);
     for(uint32_t i=0;i<6;++i) {
         rig->publish(21+i);
-        EXPECT(a830HostRunCalls(true)==1 && sink.lost==0);
+        EXPECT(a830HostRunCalls(true)==(i?2u:1u) && sink.lost==0);
     }
-    /* everything completed: the watchdog disarms and stays off until the next submission */
+    EXPECT(rig->fence.watchdogStats().irq_missed==6 && sink.missed==6);
+    /* everything completed: the watchdog disarms (only the last retire call is left) and stays off until the next submission */
     rig->publish(30);
-    EXPECT(a830HostRunCalls(true)==1 && a830HostRunCalls(true)==0 && sink.lost==0);
+    EXPECT(a830HostRunCalls(true)==2 && a830HostRunCalls(true)==1 && a830HostRunCalls(true)==0 && sink.lost==0);
     rig->fence.submitted(31);
     EXPECT(rig->fence.watchdogStats().armed==2 && a830HostRunCalls(true)==1);
     /* stopped (slumber entry): no look, no re-arm; started again it resumes */
@@ -523,7 +555,7 @@ void watchdogBvProgress()
 {
     a830HostManualCalls(true);
     for(const bool enabled:{false,true}) {
-        Rig *rig=fresh(true,500,2000,0,20,enabled);
+        Rig *rig=fresh(true,500,2000,20,enabled);
         rig->fence.submitted(21);
         rig->gpu.startLog();
         EXPECT(a830HostRunCalls(true)==1 && !sink.lost);
@@ -845,7 +877,7 @@ void queueRacing()
 /* Hardware retirement across UINT32_MAX, old observations, cancelled jobs and resumed work. */
 void retirementWrap()
 {
-    Rig *rig=fresh(false,0,0,0,0xfffffffdu);
+    Rig *rig=fresh(false,0,0,0xfffffffdu);
     A830Fence &f=rig->fence;
     EXPECT(f.queueSeen()==0xfffffffdu && adreno830_status.retired==0);
     rig->publish(0xffffffffu);f.queueCompleted(a830Now(),true);
@@ -1095,33 +1127,27 @@ void retireKickWhileIrqOff()
     a830HostManualCalls(false);
 }
 
-/* gpu-gap A (machdep.piano_gpu_fence_event, 20261130-ui-perf/ANALYSIS.md): off, a completion wakes the waiter and no poll
- * step runs (today's behaviour); on, the same wakeup still ends the wait, and a completion the interrupt missed is found
- * within 1 ms poll slices instead of at the end of the 16 ms safety one (a missed wakeup costs today's behaviour at most).
- * The A/B's counters (Adreno830Status.h): the wait the wakeup ended went to event_wakes, the wait only its slices advanced
- * to slice_wakes, the longest wait to wait_max_us. */
+/* The fence-timer counters (Adreno830Status.h): with 332 on a completion wakes the waiter and no timer fires before it (W-025:
+ * the 1 ms slices of the old fence-event switch are gone); while polling the poll slices find the completion. The wait the wakeup
+ * ended goes to event_wakes, the wait only its slices advanced to slice_wakes, the longest wait to wait_max_us. */
 void eventSliceAndCounters()
 {
-    EXPECT(__atomic_load_n(&adreno830_fence_event,__ATOMIC_RELAXED)==0);   /* the boot default */
-    /* The safety slice (16000 ms) sits far beyond the 1 s deadline: with 332 on, only the interrupt can end this wait. */
-    Rig *rig=fresh(true,0,0,16000);
+    Rig *rig=fresh(true);
+    const uint64_t slices_before=adreno830_gap_slice_wakes;
     std::thread complete0([&] {
-        /* The handshake anchors the interrupt to the waiter's registration: it lands while the waiter is blocked in its
-         * first slice (the 2 ms sleep runs from the registration, not from the spawn), so the wakeup is never lost and no
-         * slice can expire first, however the host schedules the two threads. */
+        /* The handshake anchors the interrupt to the waiter's registration: it lands while the waiter is blocked (the 20 ms
+         * sleep runs from the registration), so the wakeup is never lost. */
         waitUntilBlocked(rig->fence);
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
         complete(rig,1);   /* the interrupt wakes the waiter */
     });
     A830WaitStats s{};
     EXPECT(rig->fence.waitNs(1,1000000000ull,&s)==kIOReturnSuccess);
     complete0.join();
-    EXPECT(s.woken>=1 && !s.slices);
-    EXPECT(adreno830_gap_event_wakes>=1);
-    const uint64_t max_before=adreno830_gap_wait_max_us;
-    EXPECT(max_before>=2000);   /* the ~2 ms wait is the longest so far */
-    __atomic_store_n(&adreno830_fence_event,1u,__ATOMIC_RELAXED);
-    rig=fresh(true,0,0,16000);
+    EXPECT(s.woken==1 && s.blocks==1 && !s.slices);   /* one sleep, 20 ms long, nothing but the interrupt ended it */
+    EXPECT(adreno830_gap_event_wakes>=1 && adreno830_gap_slice_wakes==slices_before);
+    EXPECT(adreno830_gap_wait_max_us>=20000);
+    rig=fresh(false);
     std::thread complete1([&] {
         waitUntilBlocked(rig->fence);   /* the publish lands after the waiter's first look, inside one of its slices */
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -1134,8 +1160,25 @@ void eventSliceAndCounters()
      * slices, never by a wakeup. The count is a lower bound: a loaded host may oversleep the slices between the publish
      * and the look that finds it. */
     EXPECT(s.slices>=1 && !s.woken);
-    EXPECT(adreno830_gap_slice_wakes>=1 && adreno830_gap_wait_max_us>=5000);
-    __atomic_store_n(&adreno830_fence_event,0u,__ATOMIC_RELAXED);
+    EXPECT(adreno830_gap_slice_wakes>=slices_before+1);
+}
+
+/* pause() (NativeAdrenoSurfaceWait's sleep) with 332 on: bounded by the watchdog period, not by a 1 ms slice; a fence
+ * interrupt ends it early. */
+void pauseBounded()
+{
+    Rig *rig=fresh(true,30,3600000);
+    rig->fence.stopWatchdog();   /* the period bounds the pause; no watchdog look runs */
+    a830HostRecordWaits(true);
+    const uint64_t at=a830Now();
+    rig->fence.pause(1);
+    const std::vector<uint64_t> armed=a830HostWaitDeadlines();
+    a830HostRecordWaits(false);
+    EXPECT(armed.size()==1 && armed[0]>=at+30000000ull && armed[0]<=a830Now());
+    std::thread gpu([&] {waitUntilBlocked(rig->fence);complete(rig,1);});
+    rig->fence.pause(1);
+    gpu.join();
+    EXPECT(rig->fence.passed(1));
 }
 }
 
@@ -1144,7 +1187,8 @@ int main()
     basics();
     racingWakeups();
     noMmioWhileWaiting();
-    lateWithoutInterrupt();
+    missedInterruptWatchdog();
+    tripWakesIntoPolling();
     pollingWithoutInterrupt();
     displayWatch();
     wakeBeforeAccounting();
@@ -1159,6 +1203,7 @@ int main()
     watchdogThreaded();
     retireKickWhileIrqOff();
     eventSliceAndCounters();
+    pauseBounded();
     queueMeter();
     queueRacing();
     retirementWrap();
@@ -1184,6 +1229,8 @@ int main()
                 "ones counted, recovery skips, the accountant's second pass with a fresh clock for a completion that came during "
                 "its pass, 20000 completions raced by three accountants with nobody calling after the last)\n",queueCases);
     std::printf("PASS: A830Fence %u checks: 3000 racing interrupt wakeups without a lost one, timeout, interrupted -> Timeout, "
-                "closing -> Aborted, lost -> NotResponding, no MMIO while waiting, watchdog hang/progress/disarm, recovery\n",checks);
+                "closing -> Aborted, lost -> NotResponding, no MMIO and no timer slice while waiting with 332 on (W-025), the watchdog's missed "
+                "fence interrupt (waiters woken, counted, retire kicked), a storm trip wakes waiters into polling, watchdog "
+                "hang/progress/disarm, recovery\n",checks);
     return 0;
 }

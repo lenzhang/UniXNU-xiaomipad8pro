@@ -260,8 +260,10 @@ void A830Irq::fallBack()
     if(!access.allowed())return;
     if(!started_)return;
     __atomic_store_n(&polled_,true,__ATOMIC_RELEASE);
-    /* The storm guard's own switch-off: RBBM_INT_0_MASK = 0 (GX on), armcpu_spi_disable, irq_off bit 0; off() from now on. */
+    /* The storm guard's own switch-off: RBBM_INT_0_MASK = 0 (GX on), armcpu_spi_disable, irq_off bit 0; off() from now on. The
+     * fence waits look again and poll. */
     gpu_guard_.trip();
+    if(config_.fence)config_.fence->wakeAll();
 }
 
 /* ARCHITECTURE 4.12.3. No lock; with IFPC off only RBBM_INT_0_STATUS, RBBM_INT_CLEAR_CMD and RBBM_INT_0_MASK are touched. */
@@ -275,7 +277,7 @@ void A830Irq::primary()
     if(!__atomic_load_n(&gx_on_,__ATOMIC_ACQUIRE)) {
         /* GX is off (slumber, recovery): nothing may be read. A level line cannot be pending; count it as no progress. */
         bump(stats_.spurious);
-        gpu_guard_.noteProgress(false);
+        noteGpuProgress(false);
         return;
     }
     const bool ifpc=this->ifpc();
@@ -285,7 +287,7 @@ void A830Irq::primary()
         __atomic_store_n(&lost_kind_,uint32_t(A830IrqFaultAhbFence),__ATOMIC_RELEASE);
         a830CallEnter(lost_call_);
         keepAlive(false);
-        gpu_guard_.noteProgress(false);
+        noteGpuProgress(false);
         return;
     }
     /* 1. read, clear what was read, then dispatch (Linux a8xx_irq, KGSL gen8_irq_handler). */
@@ -328,7 +330,7 @@ void A830Irq::primary()
      *    the other lines (A830IrqGuard::note): a fence bit the clear does not take ends in polling, not in a livelock. */
     const uint32_t reread=gpuRead(A8XX_RBBM_INT_0_STATUS);
     const bool stuck=config_.own_mask?(status && (reread&status)==status):(errors && (reread&errors)==errors);
-    gpu_guard_.noteProgress(status!=0 && !stuck);
+    noteGpuProgress(status!=0 && !stuck);
     if(ifpc && !hard)keepAlive(false);
 }
 
@@ -369,6 +371,19 @@ void A830Irq::retireWork()
 void A830Irq::kickRetire()
 {
     if(started_) {bump(stats_.retire_calls);a830CallEnter(retire_call_);}
+}
+
+void A830Irq::fenceMissed(uint32_t fence,uint64_t missed,bool retire)
+{
+    if(config_.hooks.fenceMissed)config_.hooks.fenceMissed(config_.hooks.cookie,fence,missed);
+    if(retire)kickRetire();
+}
+
+/* The fence waits sleep without a slice while 332 is on (A830Fence::sleepUntil): the moment it goes off they must look again
+ * and poll. */
+void A830Irq::noteGpuProgress(bool progressed)
+{
+    if(gpu_guard_.noteProgress(progressed) && config_.fence)config_.fence->wakeAll();
 }
 
 void A830Irq::snapshot(A830FaultReport *out)

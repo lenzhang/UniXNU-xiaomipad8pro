@@ -35,9 +35,11 @@ typedef struct thread_call A830Call;
 static inline uint64_t a830Now(void) {return mach_absolute_time();}
 static inline uint64_t a830NsToAbs(uint64_t ns) {uint64_t abs=0;nanoseconds_to_absolutetime(ns,&abs);return abs;}
 static inline uint64_t a830AbsToNs(uint64_t abs) {uint64_t ns=0;absolutetime_to_nanoseconds(abs,&ns);return ns;}
+/* deadline UINT64_MAX ("never", a830DeadlineAfterNs) arms no timer at all: TIMEOUT_WAIT_FOREVER. */
 static inline int a830AssertWait(void *event,uint64_t deadline,bool abortable=true)
 {
-    return assert_wait_deadline(static_cast<event_t>(event),abortable?THREAD_ABORTSAFE:THREAD_UNINT,deadline);
+    return assert_wait_deadline(static_cast<event_t>(event),abortable?THREAD_ABORTSAFE:THREAD_UNINT,
+                                deadline==UINT64_MAX?uint64_t(TIMEOUT_WAIT_FOREVER):deadline);
 }
 static inline int a830Block(void) {return thread_block(THREAD_CONTINUE_NULL);}
 static inline void a830ClearWait(void) {clear_wait(current_thread(),THREAD_AWAKENED);}

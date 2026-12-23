@@ -5,10 +5,10 @@
 
 extern "C" {
 Adreno830Status adreno830_status={.magic=Adreno830StatusMagic,.version=Adreno830StatusVersion,.bytes=uint16_t(sizeof(Adreno830Status))};
-/* gpu-gap (20261130-ui-perf): both switches off until the board sets them (Adreno830Status.h); the piano board sets the fence event
- * (piano-gpu-fence-event, 1) and the external in-flight depth (piano-gpu-ext-inflight, 5) before the GPU starts. */
-volatile uint32_t adreno830_fence_event,adreno830_ext_inflight;
-volatile uint64_t adreno830_gap_event_wakes,adreno830_gap_slice_wakes,adreno830_gap_wait_max_us;
+/* gpu-gap (20261130-ui-perf): the switch is off until the board sets it (Adreno830Status.h); the piano board sets the external
+ * in-flight depth (piano-gpu-ext-inflight, 5) before the GPU starts. */
+volatile uint32_t adreno830_ext_inflight;
+volatile uint64_t adreno830_gap_event_wakes,adreno830_gap_slice_wakes,adreno830_gap_wait_max_us,adreno830_gap_irq_missed;
 volatile uint32_t adreno830_gap_jobs_peak;
 /* fix-waitfence-timer-1215: the WaitFence split's counters, since boot and never reset (Adreno830Status.h). */
 volatile uint64_t native_adreno_wait_split[6],native_adreno_fence_notice_us;

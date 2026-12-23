@@ -170,6 +170,8 @@ struct A830IrqHooks {
     void (*smmuSnapshot)(void *cookie,uint32_t *fsr,uint64_t *far);
     /* A non-fatal error interrupt was recorded (the status bits): the owner may republish the status page. */
     void (*errorNoted)(void *cookie,uint32_t status);
+    /* The watchdog found the fence moved without its interrupt (fenceMissed; thread context): the owner logs it. Optional. */
+    void (*fenceMissed)(void *cookie,uint32_t fence,uint64_t missed);
 };
 
 struct A830IrqConfig {
@@ -234,6 +236,7 @@ class A830Irq final {
     static void lostCall(void *param0,void *param1);
     static void maskGpu(void *context);
     static void maskCx(void *context);
+    void noteGpuProgress(bool progressed);   /* 332's storm guard; a trip wakes the fence waiters into polling */
     uint32_t gpuRead(uint32_t dword);
     void gpuWrite(uint32_t dword,uint32_t value);
     void lockMmio();
@@ -284,6 +287,9 @@ public:
     bool probe(uint32_t *rptr,uint64_t *ib1_base,uint32_t *ib1_rem,A830BvProgress *bv=nullptr);
     /* Kick retire_call (an observer that saw the fence pass while the interrupt is off). Any context. */
     void kickRetire();
+    /* A830Fence's watchdog saw the fence reach `fence` without a fence interrupt while 332 is on (W-025): the fenceMissed hook
+     * (missed: how many looks found that so far), and retire_call when a completion waits for retirement. Thread context. */
+    void fenceMissed(uint32_t fence,uint64_t missed,bool retire);
     /* Recovery and slumber (ARCHITECTURE 4.13.4, 4.17): quiesce() reads RBBM_INT_0_STATUS and, when nothing pending is
      * unmasked, writes RBBM_INT_0_MASK = 0, suspends 332 at the GIC and marks GX off (the top half then never reads a GX
      * register); kIOReturnBusy when an interrupt is pending (slumber gives up). force skips that check (recovery).

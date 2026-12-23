@@ -11,7 +11,7 @@
  * published:
  *   1. attach the GPU interrupt 332 (A830Irq::attach; refused -> reason 19);
  *   2. CP_MEM_WRITE of 0x08750830 to the scratch page with the ring's IRQ fence: the scratch reads it back, the fence
- *      interrupt count grows, the waiter is woken by it (not by the 16 ms safety slice), all within 100 ms;
+ *      interrupt count grows, the waiter is woken by it (not by a timeout), all within 100 ms;
  *   3. CP_ALWAYS_ON_COUNTER against the GMU AO counter (record only);
  *   4. V4 (coherent page-table walk) and V9a (CPU write -> GPU read through a WB+IS mapping), record only;
  *   5. unless pagani-gpu-cohtest=0, at the end: V9b (GPU write -> CPU read) and V9c (a 2D-engine pass writes a WB+IS target,

@@ -16,14 +16,18 @@ namespace pianodisplay { enum class FenceWake : uint32_t; }
  * are visible before the seqno, and RBBM_INT_0 bit20 fires). The memptrs page is Normal-NC on both sides: a load-acquire is
  * all a reader needs. Seqnos of the one ring complete in order; a seqno has passed when (int32_t)(fence - seq) >= 0.
  *
- * wait() is the algorithm of 4.13.3: no lock, no MMIO; assert_wait on the fence event with a 16 ms safety slice (against a
- * lost interrupt, never relied on for progress), re-check, thread_block. A thread interrupted before the deadline returns
+ * wait() is the algorithm of 4.13.3: no lock, no MMIO; assert_wait on the fence event until the caller's deadline (a 1 ms poll
+ * slice only while no fence interrupt can come: polling()), re-check, thread_block. A lost interrupt is the watchdog's: a look
+ * that finds the fence moved without one wakes every waiter (W-025; Linux msm's hangcheck does the same). A thread interrupted
+ * before the deadline returns
  * kIOReturnTimeout ("not yet": Turnip retries a timeout and turns every other error into a lost device), kIOReturnNotResponding
  * means the device is lost, kIOReturnAborted only that the caller's connection is closing.
  *
  * The software watchdog (4.13.4): while work is in flight a thread call looks every 500 ms at the fence, the RPTR shadow, and
  * the BR CP_RB_RPTR / CP_IB1_BASE / CP_IB1_REM_SIZE (A830Irq::probe); 2 s without any change is a hang, escalated through
- * A830Irq::escalate (A830IrqFaultWatchdog, reason 18) to the recovery entry.
+ * A830Irq::escalate (A830IrqFaultWatchdog, reason 18) to the recovery entry. Every look also checks the fence interrupt: the
+ * fence moved with 332 on and no interrupt since the last look is a lost one (A830Irq::fenceMissed: counted and logged; the
+ * waiters are woken and retirement kicked).
  *
  * The queue meter (4.13.5): how long each submission waits in the one ring (no priorities: the display's scanout blit queues
  * behind every job submitted before it). The ring stamps every kernel and framed submission right before the barrier and the
@@ -66,7 +70,6 @@ struct A830FenceConfig {
     A830Irq *irq;                 /* watchdog probe and escalation; retire kick while 332 is off; may be null (no watchdog MMIO) */
     uint32_t watchdog_period_ms;  /* 0: 500 */
     uint32_t hang_ms;             /* 0: 2000 */
-    uint32_t slice_ms;            /* 0: 16 (A830_FENCE_WAIT_SLICE_US) */
     bool watchdog_bv=false;       /* count visibility-pipe progress while BR waits */
     const volatile uint32_t *timing=nullptr;   /* the CP-side timing slots (a830cptiming::Slots of SlotBytes bytes, 8-byte
                                                 * aligned); null or misaligned: none */
@@ -75,14 +78,15 @@ struct A830FenceConfig {
 struct A830WaitStats {
     uint32_t blocks;      /* thread_block calls */
     uint32_t woken;       /* blocks ended by a wakeup (the fence interrupt or a wakeAll) */
-    uint32_t slices;      /* blocks ended by the safety slice */
+    uint32_t slices;      /* blocks ended by their timeout: a poll slice (polling() only) or the deadline */
     bool interrupted;     /* the thread was interrupted (signal, thread_abort_safely) */
-    bool late;            /* completed only after a safety slice: the interrupt did not wake the waiter */
+    bool late;            /* completed only after a timeout: the interrupt did not wake the waiter */
     uint64_t returned;    /* a830Now() at return */
 };
 /* Watchdog record (host tools, status page). */
 struct A830WatchdogStats {
     uint64_t ticks,armed,hangs;
+    uint64_t irq_missed;   /* ticks that found the fence moved with 332 on and no fence interrupt since the last look */
     uint32_t stalled_ms;   /* current stall */
     uint32_t last_fence,last_rptr,last_ib1_rem;
     uint64_t last_ib1_base;
@@ -104,6 +108,7 @@ class A830Fence final {
     A830BvProgress wd_bv_{};
     bool wd_bv_valid_=false;
     uint32_t wd_stalled_ms_=0;
+    uint32_t wd_irq_fence_=0,wd_irq_seq_=0;   /* the fence and irq_seq_ at the last look (the lost-interrupt detector) */
     uint32_t wd_progress_=0;
     A830WatchdogStats wd_stats_{};
     uint32_t wd_lock_=0;
@@ -138,7 +143,8 @@ class A830Fence final {
     static void watchdogCall(void *param0,void *param1);
     bool polling() const;      /* no fence interrupt can wake a waiter: no A830Irq, 332 not attached, off, or polled */
     void signalDisplayWatch(bool force);
-    uint64_t sliceAbs() const; /* the safety slice with 332 on; A830_FENCE_POLL_SLICE_US while polling() */
+    /* The end of one sleep before deadline_abs (> now): the deadline with 332 on, at most A830_FENCE_POLL_SLICE_US while polling(). */
+    uint64_t sleepUntil(uint64_t now,uint64_t deadline_abs) const;
     void armWatchdog();
     /* One accounting pass (q_busy_ held): queueSkip's seqno first, then every seqno up to the completed fence, in order. */
     void queuePass(uint64_t now);
@@ -160,8 +166,8 @@ public:
     /* The same with a relative timeout (WaitFence's timeout_ns; 0 = check once, UINT64_MAX = no deadline). */
     IOReturn waitNs(uint32_t seq,uint64_t timeout_ns,A830WaitStats *stats=nullptr,const volatile uint32_t *closing=nullptr,
                   const volatile uint32_t *recovering=nullptr);
-    /* One sleep of at most a safety slice until seq passes, any other fence interrupt or a wakeAll; no signal ends it. The
-     * caller looks again (NativeAdrenoSurfaceWait). */
+    /* One sleep until seq passes, any other fence interrupt or a wakeAll, at most a watchdog period (a poll slice while
+     * polling()); no signal ends it. The caller looks again (NativeAdrenoSurfaceWait). */
     void pause(uint32_t seq);
     IOReturn watchDisplay(uint32_t seq,uint64_t timeout_ns,pianodisplay::FenceWake *wake=nullptr);
     /* NativeAdrenoRingWaiter::wait (NativeAdrenoRing.h): cookie = the fence; observed = the completed fence. */

@@ -1959,8 +1959,8 @@ bool NativeGopDisplay::startOnce(IOService *provider)
                                                          __ATOMIC_ACQUIRE))
                 deadline->release();
         }
-        // gpu-gap A (20261130-ui-perf/ANALYSIS.md): machdep.piano_gpu_fence_event=1 lets the fence wait block on PianoA830's
-        // completion event, the 1 ms poll as the bounded timeout; the GPU answers "native-adreno-fence-event-wait".
+        // gpu-gap A (20261130-ui-perf/ANALYSIS.md): the fence wait blocks on PianoA830's completion event, the 1 ms poll as
+        // the bounded timeout; the GPU answers "native-adreno-fence-event-wait" (always, since W-025 removed its switch).
         fGpuFenceEventSymbol = OSSymbol::withCStringNoCopy("native-adreno-fence-event-wait");
         fGpuBoostSymbol = OSSymbol::withCStringNoCopy("piano-gpu-boost");
         unsigned lateBoost = 607;

@@ -10,7 +10,6 @@
 namespace {
 A830Fence *gInstance;
 constexpr uint32_t kWatchdogPeriodMs=500,kHangMs=2000;   /* ARCHITECTURE 4.13.4 */
-constexpr uint32_t kSliceUs=A830_FENCE_WAIT_SLICE_US;   /* 16 ms, ARCHITECTURE 4.13.3 */
 constexpr uint64_t kDisplayWatchFired=UINT64_C(1)<<32;
 /* Queue meter stamps (4.13.5): the low 40 bits of mach time (about 15 h at 19.2 MHz: differences stay exact across the
  * wrap), whose work it is (NativeAdrenoRingSource*, 2 bits), the depth it saw (7 bits, saturating: only depths below
@@ -56,7 +55,6 @@ IOReturn A830Fence::start(const A830FenceConfig &config)
     timing_.Start(a830NsToAbs(1000000000ull));
     if(!config_.watchdog_period_ms)config_.watchdog_period_ms=kWatchdogPeriodMs;
     if(!config_.hang_ms)config_.hang_ms=kHangMs;
-    if(!config_.slice_ms)config_.slice_ms=kSliceUs/1000;
     watchdog_call_=a830CallAllocate(watchdogCall,this);
     if(!watchdog_call_)return kIOReturnNoMemory;
     /* The meter accounts only seqnos completed from here on. */
@@ -70,27 +68,28 @@ IOReturn A830Fence::start(const A830FenceConfig &config)
     return kIOReturnSuccess;
 }
 
-/* With 332 attached and on, the slice only covers a lost interrupt. While the waits poll (332 never attached, turned off by
- * the storm guard, or fallBack()) nothing else wakes a waiter, and a 16 ms slice rounded every wait up to whole slices (the
- * annibale M8 run: about 55 late wakeups a second while scrolling); the poll slice keeps a wait within a millisecond. */
+/* While the waits poll (332 never attached, turned off by the storm guard, or fallBack()) no interrupt can wake a waiter: the
+ * poll slice keeps a wait within a millisecond (the annibale M8 run). With 332 on a wait has no slice at all (W-025, 2026-12-23:
+ * every wait of a healthy line used to wake each millisecond before the interrupt came): the interrupt, wakeAll() (closing,
+ * recovery, loss, the storm guard turning 332 off) and the caller's deadline end it, and a lost interrupt is the watchdog's
+ * (watchdogTick: the fence moved without one, it wakes every waiter). Linux msm waits on the dma_fence with the caller's
+ * timeout alone (msm_wait_fence); its hangcheck timer is the one that retires a completion whose interrupt went missing. */
 bool A830Fence::polling() const
 {
     const A830Irq *irq=config_.irq;
     return !irq || !irq->attached() || irq->off() || irq->polled();
 }
 
-uint64_t A830Fence::sliceAbs() const
+uint64_t A830Fence::sleepUntil(uint64_t now,uint64_t deadline_abs) const
 {
-    const uint64_t us=polling()?A830_FENCE_POLL_SLICE_US:uint64_t(config_.slice_ms)*1000;
-    return a830NsToAbs(us*1000);
+    if(!polling())return deadline_abs;
+    const uint64_t slice=a830NsToAbs(uint64_t(A830_FENCE_POLL_SLICE_US)*1000);
+    return deadline_abs-now>slice?now+slice:deadline_abs;
 }
 
 /* ARCHITECTURE 4.13.3. assert_wait before the second look at the fence, so a wakeup between the look and thread_block is not
- * lost; the slice only covers a lost interrupt. No lock and no MMIO anywhere on this path.
- * gpu-gap A (machdep.piano_gpu_fence_event=1, 20261130-ui-perf): the slice is always the 1 ms poll slice, so the wait blocks
- * on the completion event (the fence interrupt's thread_wakeup) with today's poll step as the bounded timeout fallback: a
- * missed wakeup costs one poll slice, i.e. today's behaviour at most. The A/B's counters (Adreno830Status.h): a wait a
- * wakeup ended went to event_wakes, a wait only its slices advanced to slice_wakes, every wait to wait_max_us. */
+ * lost. No lock and no MMIO anywhere on this path. The counters (Adreno830Status.h): a wait a wakeup ended goes to event_wakes,
+ * a wait only its poll slices advanced to slice_wakes (the fence-timer fires; 0 with 332 on), every wait to wait_max_us. */
 IOReturn A830Fence::wait(uint32_t seq,uint64_t deadline_abs,A830WaitStats *stats,const volatile uint32_t *closing,
                             const volatile uint32_t *recovering)
 {
@@ -103,8 +102,6 @@ IOReturn A830Fence::wait(uint32_t seq,uint64_t deadline_abs,A830WaitStats *stats
      * not report it with submitted(). */
     const auto retry=[&] {return recovering && __atomic_load_n(recovering,__ATOMIC_ACQUIRE);};
     if(!retry() && !passed(seq) && (!any() || static_cast<int32_t>(seq-lastSubmitted())>0))submitted(seq);
-    const uint64_t slice=__atomic_load_n(&adreno830_fence_event,__ATOMIC_RELAXED)?
-        a830NsToAbs(uint64_t(A830_FENCE_POLL_SLICE_US)*1000):sliceAbs();
     const uint64_t began=a830Now();
     bool after_slice=false;
     IOReturn result;
@@ -119,8 +116,8 @@ IOReturn A830Fence::wait(uint32_t seq,uint64_t deadline_abs,A830WaitStats *stats
         if(closing && __atomic_load_n(closing,__ATOMIC_ACQUIRE)) {result=kA830Aborted;break;}
         const uint64_t now=a830Now();
         if(now>=deadline_abs) {result=kIOReturnTimeout;break;}
-        const uint64_t until=deadline_abs-now>slice?now+slice:deadline_abs;
-        int wait=a830AssertWait(&event_,until);
+        /* polling() is looked at per sleep: the storm guard turning 332 off wakes every waiter into the poll slice. */
+        int wait=a830AssertWait(&event_,sleepUntil(now,deadline_abs));
         if(retry() || passed(seq) || lost() || (closing && __atomic_load_n(closing,__ATOMIC_ACQUIRE))) {
             if(wait==A830WaitWaiting)a830ClearWait();
             continue;
@@ -131,7 +128,7 @@ IOReturn A830Fence::wait(uint32_t seq,uint64_t deadline_abs,A830WaitStats *stats
         }
         after_slice=false;
         if(wait==A830WaitAwakened) {++s.woken;continue;}
-        if(wait==A830WaitTimedOut) {++s.slices;after_slice=true;continue;}
+        if(wait==A830WaitTimedOut) {++s.slices;after_slice=true;continue;}   /* a poll slice, or the deadline */
         /* Interrupted (a signal, thread_abort_safely) or restarted: "not yet" unless it is done (never kIOReturnAborted:
          * Turnip would declare the device lost). */
         s.interrupted=wait==A830WaitInterrupted;
@@ -141,7 +138,7 @@ IOReturn A830Fence::wait(uint32_t seq,uint64_t deadline_abs,A830WaitStats *stats
     /* With 332 off (storm guard) nothing kicks retirement: the waiter that saw the fence pass does. */
     if(result==kIOReturnSuccess && config_.irq && config_.irq->off() && retirePending())config_.irq->kickRetire();
     s.returned=a830Now();
-    /* gpu-gap A's counters: the wait a wakeup ended vs the wait only its timeout slices advanced, and the longest wait. */
+    /* The wait a wakeup ended vs the wait only its poll slices (or its deadline) advanced, and the longest wait. */
     if(s.woken)__atomic_fetch_add(&adreno830_gap_event_wakes,1u,__ATOMIC_RELAXED);
     else if(s.slices)__atomic_fetch_add(&adreno830_gap_slice_wakes,1u,__ATOMIC_RELAXED);
     {
@@ -162,13 +159,15 @@ IOReturn A830Fence::waitNs(uint32_t seq,uint64_t timeout_ns,A830WaitStats *stats
     return wait(seq,timeout_ns?a830DeadlineAfterNs(timeout_ns):0,stats,closing,recovering);
 }
 
+/* The caller's patience (NativeAdrenoSurfaceWait: a stall report after 5 s) needs the sleep bounded, by the watchdog's period with
+ * 332 on (a job that runs longer than that wakes it once a period), by the poll slice while polling(). */
 void A830Fence::pause(uint32_t seq)
 {
     if(!started_) {a830SleepUs(1000);return;}
     if(!passed(seq) && (!any() || static_cast<int32_t>(seq-lastSubmitted())>0))submitted(seq);   /* the watchdog, as in wait() */
-    const uint64_t slice=__atomic_load_n(&adreno830_fence_event,__ATOMIC_RELAXED)?
-        a830NsToAbs(uint64_t(A830_FENCE_POLL_SLICE_US)*1000):sliceAbs();
-    if(a830AssertWait(&event_,a830Now()+slice,false)!=A830WaitWaiting)return;
+    const uint64_t now=a830Now();
+    const uint64_t bound=now+a830NsToAbs(uint64_t(config_.watchdog_period_ms)*1000000);
+    if(a830AssertWait(&event_,sleepUntil(now,bound),false)!=A830WaitWaiting)return;
     if(passed(seq) || lost())a830ClearWait();
     else a830Block();
 }
@@ -302,6 +301,7 @@ void A830Fence::armWatchdog()
     wd_stalled_ms_=0;wd_fence_=completed();wd_rptr_shadow_=__atomic_load_n(&config_.memptrs[0],__ATOMIC_RELAXED);
     wd_rptr_=~0u;wd_ib1_base_=~0ull;wd_ib1_rem_=~0u;
     wd_bv_valid_=false;
+    wd_irq_fence_=wd_fence_;wd_irq_seq_=irqSeq();
     ++wd_stats_.armed;
     a830CallEnterDelayed(watchdog_call_,a830DeadlineAfterNs(uint64_t(config_.watchdog_period_ms)*1000000));
     __atomic_store_n(&wd_lock_,0u,__ATOMIC_RELEASE);
@@ -316,6 +316,15 @@ void A830Fence::watchdogTick()
     ++wd_stats_.ticks;
     bool rearm=false,hang=false;
     uint32_t stalled=0;
+    /* The one stall detector of the fence interrupt (W-025): the fence moved since the last look while no fence interrupt came
+     * and 332 is on. Every waiter is woken and retirement kicked, and A830Irq reports it (counted, logged). Looked at on every
+     * tick, the last one too (nothing in flight any more: the completion whose interrupt went missing was the newest). An
+     * interrupt still on its way to the top half counts too; its wakeups are harmless. */
+    const uint32_t irq_fence=completed(),irqs=irqSeq();
+    const bool missed=!polling() && irq_fence!=wd_irq_fence_ && irqs==wd_irq_seq_;
+    wd_irq_fence_=irq_fence;wd_irq_seq_=irqs;
+    if(missed)++wd_stats_.irq_missed;
+    const uint64_t missed_total=wd_stats_.irq_missed;
     if(!shutdown_ && !lost() && !__atomic_load_n(&watchdog_stopped_,__ATOMIC_ACQUIRE) && inFlight()) {
         const uint32_t fence=completed(),shadow=__atomic_load_n(&config_.memptrs[0],__ATOMIC_RELAXED);
         uint32_t rptr=wd_rptr_,rem=wd_ib1_rem_;
@@ -343,6 +352,12 @@ void A830Fence::watchdogTick()
     if(!rearm)__atomic_store_n(&watchdog_armed_,false,__ATOMIC_RELEASE);
     if(rearm)a830CallEnterDelayed(watchdog_call_,a830DeadlineAfterNs(uint64_t(config_.watchdog_period_ms)*1000000));
     __atomic_store_n(&wd_lock_,0u,__ATOMIC_RELEASE);
+    if(missed) {
+        wakeAll();
+        __atomic_fetch_add(&adreno830_gap_irq_missed,1u,__ATOMIC_RELAXED);
+        if(config_.irq)config_.irq->fenceMissed(irq_fence,missed_total,retirePending());
+        queueCompleted(a830Now(),true);
+    }
     if(rearm)return;
     if(hang) {
         if(config_.irq)config_.irq->escalate(A830IrqFaultWatchdog,A830ReasonHang,stalled);

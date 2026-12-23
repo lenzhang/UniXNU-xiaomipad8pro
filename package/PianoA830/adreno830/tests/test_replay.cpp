@@ -27,8 +27,8 @@
 
 /* gpu-gap A/B's switches and counters (Adreno830Status.h): defined here, this test doubles Adreno830Status.cpp itself
  * (A830PowerFakes.h provides the status functions). Both switches off: today's behaviour. */
-volatile uint32_t adreno830_fence_event=0,adreno830_ext_inflight=0;
-volatile uint64_t adreno830_gap_event_wakes=0,adreno830_gap_slice_wakes=0,adreno830_gap_wait_max_us=0;
+volatile uint32_t adreno830_ext_inflight=0;
+volatile uint64_t adreno830_gap_event_wakes=0,adreno830_gap_slice_wakes=0,adreno830_gap_wait_max_us=0,adreno830_gap_irq_missed=0;
 volatile uint32_t adreno830_gap_jobs_peak=0;
 
 IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out)

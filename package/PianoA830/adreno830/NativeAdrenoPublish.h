@@ -562,9 +562,9 @@ void native_adreno_mailbox_display(bool dark);
  * effective level (NativeAdrenoVm::coherence(): 0 none, 1 GPU-read-only imports coherent after V9a, 2 also GPU-written imports after
  * V9b/V9c with pagani-gpu-coherent=2), never above 1 unless the published DeviceInfo carries NativeAdrenoDeviceCachedCoherent. */
 uint32_t native_adreno_coherent_imports(void);
-/* gpu-gap A (20261130-ui-perf/ANALYSIS.md, machdep.piano_gpu_fence_event): the display's fence wait on the completion event,
- * the 1 ms poll as the bounded timeout (NativeAdrenoPublish.cpp; the board's callPlatformFunction
- * "native-adreno-fence-event-wait" runs it). kIOReturnUnsupported with the switch off or before the fence started. */
+/* gpu-gap A (20261130-ui-perf/ANALYSIS.md): the display's fence wait on the completion event, its own timeout as the bound
+ * (NativeAdrenoPublish.cpp; the board's callPlatformFunction "native-adreno-fence-event-wait" runs it). kIOReturnUnsupported
+ * before the fence started. */
 IOReturn native_adreno_fence_event_wait(uint32_t seq,uint64_t timeout_ns,pianodisplay::FenceWake *wake=nullptr);
 IOReturn native_adreno_display_fence_watch(uint32_t seq,uint64_t timeout_ns,pianodisplay::FenceWake *wake=nullptr);
 /* Per-surface GPU fence (NativeAdrenoSurfaceFence.h, NativeAdrenoPublish.cpp; the board's callPlatformFunction
