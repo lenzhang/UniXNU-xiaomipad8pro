@@ -158,7 +158,8 @@ put)
 logwin)
   ROOT=${1:?} RUN=${2:?} SHARD=${3:?} PRED=${4:?}; safe "$RUN"; safe "$SHARD"
   SD=$ROOT/runs/$RUN/$SHARD; [ -f "$SD.start" ] || die "no shard $SHARD"
-  S=$(/usr/bin/sed -n 's/^start=//p' "$SD.start"); E=$(/usr/bin/sed -n 's/^end=//p' "$SD.start")
+  S=$(/usr/bin/sed -n 's/^start_epoch=[0-9]* start=//p' "$SD.start"); E=$(/usr/bin/sed -n 's/^end_epoch=[0-9]* end=//p' "$SD.start")
+  [ -n "$S" ] || die "no start time in $SD.start"
   [ -n "$E" ] || E=$(/bin/date '+%Y-%m-%d %H:%M:%S')
   # one second of margin after the end (the last lines of a dying process)
   E2=$(/bin/date -j -v+2S -f '%Y-%m-%d %H:%M:%S' "$E" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "$E")

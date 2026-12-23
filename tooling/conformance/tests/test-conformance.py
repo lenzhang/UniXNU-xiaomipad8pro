@@ -368,6 +368,20 @@ class OtherKinds(Base):
         self.assertEqual(r['Fake.Hang1'], 'timeout')
         self.assertEqual(len(r), len(CASES))
 
+    def test_logwin_reads_the_shard_window(self):
+        """padside logwin: the shard's start/end times reach `log show` (an empty start made every tablet log empty)"""
+        root = self.tmp / 'lwroot'
+        ps = str(TOOL / 'padside.sh')
+        p = subprocess.run(['/bin/bash', ps, 'shard', str(root), 'lw', 's00001', 'list', '5', '0', str(self.bin), '--',
+                            '/bin/echo', 'hello'], capture_output=True, timeout=60)
+        self.assertIn(b'SHARD-END rc=0', p.stdout)
+        p = subprocess.run(['/bin/bash', ps, 'logwin', str(root), 'lw', 's00001', 'process == "no-such-process-1223"'],
+                           capture_output=True, timeout=300)
+        out = p.stdout.decode(errors='replace')
+        self.assertIn('LOGWIN-END', out)
+        self.assertNotIn('Failed conversion', out)
+        self.assertNotIn('PADSIDE-ERROR', out)
+
     def test_percase_big_output(self):
         """a case over the 64 KB per-case cap keeps its last lines (the result); output without a final newline does not
         swallow the END marker; every case is recorded once"""
