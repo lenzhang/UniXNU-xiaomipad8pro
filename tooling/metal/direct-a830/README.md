@@ -598,16 +598,16 @@ constants or bindless state. A dispatch that binds descriptor tables writes
 The Gen8 `SP_UPDATE_CNTL` register has no bindless fields, and a reused
 table address can refer to different descriptors on the next submission.
 By default overlapping ranges with a writer also get a UCHE clean/invalidate.
-A single dispatch uses the preallocated ring slot and one Submit.
+A single dispatch uses the preallocated ring slot and one SubmitJob.
 
 Each render chunk submits its executable indirect buffers and names the buffer
-objects they can reach in the out-of-line pin table of ABI v5 Method 22
-(`SubmitPins`). Chunking follows the queried connection pin ceiling, up to
+objects they can reach in the pin table of the one ABI v6 Method 23 record
+(`SubmitJob`), with the chunk's transient charge in its header. Chunking follows the queried connection pin ceiling, up to
 16,384 objects, and the executable IB limits. One submit can carry up to 128
 executable IBs. Each IB must fit the 20-bit PM4 length and its backing buffer.
 
-The Method 22 access manifest tracks surface writes for display fences. It
-holds 40 tagged or 60 untagged entries. The renderer records writes first and
+The Method 23 access manifest tracks surface writes for display fences. It
+holds up to 60 tagged entries. The renderer records writes first and
 fills any remaining entries with reads. `NativeAdrenoManifestFlagComplete`
 clears if a write does not fit, and the kernel then applies ring-wide surface
 accounting for that fence. Manifest capacity leaves the render chunk intact.
