@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <functional>
 #include <iterator>
@@ -191,7 +192,7 @@ struct Shape {
     uint32_t hw;        // a6xx_format
     uint8_t components;
     uint8_t bytes;
-    char kind;          // f h u s U S, p and P for the packed 10_10_10_2 formats, r for 11_11_10_FLOAT
+    char kind;          // f h u s U S, p and P for the packed 10_10_10_2 formats, r for 11_11_10_FLOAT, e for 9_9_9_E5
     uint8_t swap = 0;
 };
 
@@ -220,12 +221,13 @@ constexpr Shape kShapes[] = {
     {49, 0x18, 1, 2, 'u'}, {50, 0x19, 1, 2, 's'}, {51, 0x15, 1, 2, 'U'},
     {52, 0x16, 1, 2, 'S'}, {53, 0x17, 1, 2, 'h'},
     {54, 0x42, 3, 4, 'r'},   // VTC(R11G11B10_FLOAT, 11_11_10_FLOAT, WZYX)
+    {55, 0x35, 3, 4, 'e'},   // FMT6_9_9_9_E5_FLOAT = 0x35 (a6xx.xml); Mesa's row _TC(R9G9B9E5_FLOAT, ..., WZYX)
 };
 
 // The bytes of one fetch: four for every packed format.
 uint32_t shape_size(const Shape& shape)
 {
-    return shape.kind == 'r' ? 4u : uint32_t(shape.components) * shape.bytes;
+    return shape.kind == 'r' || shape.kind == 'e' ? 4u : uint32_t(shape.components) * shape.bytes;
 }
 
 // One field of 11_11_10_FLOAT (five exponent bits, `bits` mantissa bits, no sign) through the hardware's
@@ -270,7 +272,8 @@ uint32_t oracle_component(const Shape& shape, uint32_t raw)
     }
     case 'p':
     case 'P':
-    case 'r': break;
+    case 'r':
+    case 'e': break;
     }
     throw std::runtime_error("the packed formats have their own reference");
 }
@@ -283,6 +286,13 @@ void oracle_decode(const Shape& shape, const uint8_t* data, uint32_t* out)
         out[0] = oracle_small_float(packed & 0x7ffu, 6);
         out[1] = oracle_small_float((packed >> 11) & 0x7ffu, 6);
         out[2] = oracle_small_float(packed >> 22, 5);
+        return;
+    }
+    if (shape.kind == 'e') {
+        const uint32_t packed = read_le(data, 4);
+        const double scale = std::pow(2.0, int(packed >> 27) - 24);
+        for (uint32_t c = 0; c < 3; ++c)
+            out[c] = std::bit_cast<uint32_t>(float(double((packed >> (9 * c)) & 0x1ffu) * scale));
         return;
     }
     if (shape.kind == 'p' || shape.kind == 'P') {
@@ -405,6 +415,7 @@ void format_table_test()
                                 : shape.kind == 'S' ? FormatKind::Snorm
                                 : shape.kind == 'p' ? FormatKind::PackedUnorm1010102
                                 : shape.kind == 'r' ? FormatKind::PackedFloat111110
+                                : shape.kind == 'e' ? FormatKind::PackedFloat999E5
                                 : FormatKind::PackedSnorm1010102;
         same(info.kind, kind, (what + "kind").c_str());
         REQUIRE(std::string(format_name(format)) != "?");
@@ -414,13 +425,6 @@ void format_table_test()
         const auto formats = supported_vertex_formats();
         const bool listed = std::find(formats.begin(), formats.end(), VertexFormat(raw)) != formats.end();
         same(listed, vertex_format_supported(VertexFormat(raw)), "listed when supported");
-    }
-    // The format without a fetch (fd6_format_table.c _TC(R9G9B9E5_FLOAT): no vertex column) is refused by name.
-    for (VertexFormat format : {VertexFormat::FloatRGB9E5}) {
-        VertexState state = triangle_state();
-        state.attributes[0].format = format;
-        const std::string message = refusal([&] { encode_vfd_stream(state); });
-        REQUIRE(message.find(format_name(format)) != std::string::npos);
     }
 }
 
@@ -555,6 +559,35 @@ void sweep_test()
             expect(record.regs[2], oracle_small_float(r & 0x3ffu, 5), "11_11_10 B code");
             expect(record.regs[3], 0x3f800000u, "11_11_10 missing w reads 1.0");
         }
+    }
+    // 9_9_9_E5_FLOAT: every 9-bit mantissa in R (G its complement, B the mantissa shifted by 3) at every shared
+    // exponent, against m * 2^(E - 24) computed in double; w reads 1.0 (three components).
+    {
+        Memory memory;
+        std::vector<uint8_t> data;
+        for (uint32_t e = 0; e < 32; ++e)
+            for (uint32_t m = 0; m < 512; ++m) {
+                const uint32_t packed = e << 27 | ((m * 8u) & 0x1ffu) << 18 | (511u - m) << 9 | m;
+                for (uint32_t byte = 0; byte < 4; ++byte)
+                    data.push_back(uint8_t(packed >> (8 * byte)));
+            }
+        memory.add(0x100000, data);
+        VertexState state;
+        state.buffers[0] = vertex_buffer(0x100000, 4 * 32 * 512, 4);
+        state.attributes[0] = attribute(VertexFormat::FloatRGB9E5, 0, 0, 0);
+        state.attributes[0].used_mask = 0xf;
+        const VfdStream stream = decoded(checked_encode(state));
+        const auto want = [](uint32_t m, uint32_t e) {
+            return std::bit_cast<uint32_t>(float(double(m) * std::pow(2.0, int(e) - 24)));
+        };
+        for (uint32_t e = 0; e < 32; ++e)
+            for (uint32_t m = 0; m < 512; ++m) {
+                const FetchRecord record = fetch(stream.final, memory.memory, e * 512 + m);
+                expect(record.regs[0], want(m, e), "9_9_9_E5 R");
+                expect(record.regs[1], want(511 - m, e), "9_9_9_E5 G");
+                expect(record.regs[2], want((m * 8u) & 0x1ffu, e), "9_9_9_E5 B");
+                expect(record.regs[3], 0x3f800000u, "9_9_9_E5 missing w reads 1.0");
+            }
     }
     // binary16: every code against the hardware.
     {
@@ -1890,7 +1923,7 @@ void print_table()
         {40, "FMT6_10_10_10_2_SNORM"}, {41, "FMT6_10_10_10_2_UNORM"}, {42, "FMT6_8_8_8_8_UNORM"},
         {45, "FMT6_8_UINT"}, {46, "FMT6_8_SINT"}, {47, "FMT6_8_UNORM"}, {48, "FMT6_8_SNORM"},
         {49, "FMT6_16_UINT"}, {50, "FMT6_16_SINT"}, {51, "FMT6_16_UNORM"}, {52, "FMT6_16_SNORM"},
-        {53, "FMT6_16_FLOAT"}, {54, "FMT6_11_11_10_FLOAT"},
+        {53, "FMT6_16_FLOAT"}, {54, "FMT6_11_11_10_FLOAT"}, {55, "FMT6_9_9_9_E5_FLOAT"},
     };
     for (const auto& entry : names)
         std::cout << "fmt " << entry.raw << ' ' << entry.name << ' '

@@ -105,14 +105,16 @@ enum class VertexFormat : uint8_t {
     UChar = 45, Char = 46, UCharNormalized = 47, CharNormalized = 48,
     UShort = 49, Short = 50, UShortNormalized = 51, ShortNormalized = 52,
     Half = 53,
-    // FloatRG11B10 fetches as FMT6_11_11_10_FLOAT (fd6_format_table.c VTC row). FloatRGB9E5 is named so that it is
-    // refused by name: its Mesa row (_TC) has no vertex column.
+    // FloatRG11B10 fetches as FMT6_11_11_10_FLOAT (fd6_format_table.c VTC row). FloatRGB9E5 fetches as
+    // FMT6_9_9_9_E5_FLOAT (0x35, a6xx_format in adreno_pm4/a6xx.xml); Mesa's row is _TC (no vertex column, Turnip
+    // never offers it as a vertex format), so the VFD's decode of 0x35 is a tablet check (conformance M06, G025).
     FloatRG11B10 = 54, FloatRGB9E5 = 55,
 };
 inline constexpr uint32_t kVertexFormatCount = 56;
 
 enum class FormatKind : uint8_t {
-    Float, Half, UInt, SInt, Unorm, Snorm, PackedUnorm1010102, PackedSnorm1010102, PackedFloat111110
+    Float, Half, UInt, SInt, Unorm, Snorm, PackedUnorm1010102, PackedSnorm1010102, PackedFloat111110,
+    PackedFloat999E5
 };
 
 struct FormatInfo {
