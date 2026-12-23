@@ -54,7 +54,7 @@ template <size_t size> __attribute__((always_inline)) inline void store_unaligne
     __builtin_memcpy(to, &value, size);
 }
 
-// The 16 bytes at `first + offset` of the 32 bytes [first, first + 32). Both halves are aligned Device loads.
+// The 16 bytes at `first + offset` of the 32 bytes [first, first + 32); lo's bytes below `offset` are not used.
 __attribute__((always_inline)) inline typename Unit<16>::type shift_bytes(typename Unit<16>::type lo,
                                                                          typename Unit<16>::type hi,
                                                                          unsigned offset)
@@ -142,6 +142,29 @@ template <bool mapped_source, bool mapped_destination = true> class Copy {
         return step<8>(to, from, left) || step<4>(to, from, left) || step<2>(to, from, left) ||
                step<1>(to, from, left);
     }
+    // One naturally aligned source access of `size` bytes into `block` at `at`, if `at` needs it on the way to 16.
+    template <size_t size>
+    static __attribute__((always_inline)) void head_part(typename Unit<16>::type& block, const std::byte*& from,
+                                                         unsigned& at)
+    {
+        if (!(at & size))
+            return;
+        const auto value = load<size>(from);
+        __builtin_memcpy(reinterpret_cast<std::byte*>(&block) + at, &value, size);
+        from += size;
+        at += size;
+    }
+    // The source bytes [from, next 16-byte boundary) at positions offset..15 of a block, read with naturally aligned
+    // 1/2/4/8-byte accesses inside the range; positions below offset stay zero (shift_bytes drops them).
+    static __attribute__((always_inline)) typename Unit<16>::type head(const std::byte* from, unsigned offset)
+    {
+        typename Unit<16>::type block = {};
+        head_part<1>(block, from, offset);
+        head_part<2>(block, from, offset);
+        head_part<4>(block, from, offset);
+        head_part<8>(block, from, offset);
+        return block;
+    }
 
 public:
     Copy(std::byte* dst, const std::byte* src, size_t bytes) : dst(dst), src(src), bytes(bytes) {}
@@ -170,13 +193,17 @@ public:
                 copy_blocks<64, 16>(to, from, left);
                 while (step<16>(to, from, left)) {}
             } else if (left >= 32 - offset) {
-                // Both sides are Device-mapped and disagree modulo 16: load aligned pairs from the source and shift.
-                // hi is at floor(from) + 16; reading it needs 32 - offset bytes from `from`.
+                // Both sides are Device-mapped and disagree modulo 16: shift aligned source blocks into aligned
+                // stores. The first lo holds only the bytes from `from` up to the 16-byte boundary (nothing below
+                // `from` is read); each later lo is the previous hi. hi is at floor(from) + 16; reading it needs
+                // 32 - offset bytes from `from`.
                 const std::byte* base = reinterpret_cast<const std::byte*>(
                     reinterpret_cast<uintptr_t>(from) & ~uintptr_t(15));
+                auto lo = head(from, offset);
                 while (left >= 32 - offset) {
-                    const auto lo = load<16>(base), hi = load<16>(base + 16);
+                    const auto hi = load<16>(base + 16);
                     store<16>(to, shift_bytes(lo, hi, offset));
+                    lo = hi;
                     base += 16;
                     to += 16;
                     from += 16;

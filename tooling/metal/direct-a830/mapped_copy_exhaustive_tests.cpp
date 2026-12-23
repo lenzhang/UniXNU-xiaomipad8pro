@@ -1,17 +1,20 @@
 /* SPDX-License-Identifier: MIT */
 // Every alignment offset (0..15) and every length (0..256) through the Device-mapping-safe copies, with
 // GuardedDeviceMemory: an unaligned access faults on the Device mapping (SIGBUS) and an over-wide access past the
-// end faults on the guard page. Sentinels check that no byte outside the requested range is written. Also a
+// end faults on the guard page. Sentinels check that no byte outside the requested range is written. Under ASan the
+// bytes around each source and destination are poisoned, so a read or write outside the range is reported. Also a
 // throughput floor: the safe copies at 1 MiB may not fall below a stated fraction of libc memcpy / memset.
 #include "MappedCopy.hpp"
 #include "device_memory_fixture.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include <sanitizer/asan_interface.h>
 
 using namespace piano::a830;
 
@@ -195,6 +198,62 @@ static void guard_page_end()
     std::printf("mapped copy guard pages: lengths 0..%zu x 16 relative offsets\n", max_length);
 }
 
+// Every source offset 0..15 into a 16-byte aligned buffer, length 0..96 and destination phase 0..15, with the bytes
+// before and after each range poisoned under ASan: a load below the source (inside its own 16-byte block, which no
+// guard page can catch) or past its end, or a store outside the destination, is reported. ASan tracks 8-byte
+// granules and can only poison the end of one, so the bytes after a range are exact but before a range only whole
+// granules are poisoned: a source at offset 8..15 of its 16-byte block has the block's first 8 bytes poisoned, at
+// offset 1..7 the bytes before it share its granule and stay unpoisoned. Without ASan the same cases check contents
+// and sentinels.
+static void poisoned_neighbours()
+{
+    constexpr size_t max_length = 96, offsets = 16, span = 2 * 16 + offsets + max_length;
+    alignas(16) static std::byte source_buffer[span], destination_buffer[span];
+    size_t cases = 0;
+    for (size_t length = 0; length <= max_length; ++length) {
+        for (size_t from = 0; from < offsets; ++from) {
+            std::byte* src = source_buffer + 16 + from;
+            put_bytes(source_buffer, span, std::byte{0x77});
+            put_pattern(src, length);
+            for (size_t to = 0; to < offsets; ++to) {
+                std::byte* dst = destination_buffer + 16 + to;
+                for (int kind = 0; kind < 4; ++kind) {
+                    put_bytes(destination_buffer, span, std::byte{0x66});
+                    ASAN_POISON_MEMORY_REGION(source_buffer, size_t(src - source_buffer));
+                    ASAN_POISON_MEMORY_REGION(src + length, size_t(source_buffer + span - (src + length)));
+                    ASAN_POISON_MEMORY_REGION(destination_buffer, size_t(dst - destination_buffer));
+                    ASAN_POISON_MEMORY_REGION(dst + length, size_t(destination_buffer + span - (dst + length)));
+                    if (kind == 0) copy_mapped(dst, src, length);
+                    else if (kind == 1) copy_from_mapped(dst, src, length);
+                    else if (kind == 2) copy_to_mapped(dst, src, length);
+                    else fill_mapped(dst, 0x44332211u, length);
+                    ASAN_UNPOISON_MEMORY_REGION(source_buffer, span);
+                    ASAN_UNPOISON_MEMORY_REGION(destination_buffer, span);
+                    check_value(destination_buffer, size_t(dst - destination_buffer), std::byte{0x66},
+                                "poisoned before", from, length);
+                    if (kind < 3)
+                        check_pattern(dst, length, "poisoned copy", from, length);
+                    else
+                        for (size_t i = 0; i < length; ++i)
+                            require(dst[i] == std::byte(0x44332211u >> (8 * (i % 4))), "poisoned fill", from, length);
+                    check_value(dst + length, size_t(destination_buffer + span - (dst + length)), std::byte{0x66},
+                                "poisoned after", from, length);
+                    ++cases;
+                }
+            }
+            check_value(source_buffer, 16 + from, std::byte{0x77}, "poisoned source before", from, length);
+            check_pattern(src, length, "poisoned source unchanged", from, length);
+        }
+    }
+#if __has_feature(address_sanitizer)
+    const char* mode = "ASan";
+#else
+    const char* mode = "no ASan: contents and sentinels only";
+#endif
+    std::printf("mapped copy poisoned neighbours (%s): %zu copies (lengths 0..%zu, source and destination offsets "
+                "0..%zu)\n", mode, cases, max_length, offsets - 1);
+}
+
 // Paired best-of-count timing: each copy alternates with its libc reference so shared cache/memory contention
 // (meson runs tests in parallel) hits both alike. Reports the best per-call ns of each.
 template <class Copy, class Reference>
@@ -264,6 +323,7 @@ int main()
 {
     alignment_and_length();
     guard_page_end();
+    poisoned_neighbours();
     throughput_floor();
     return 0;
 }
