@@ -13,6 +13,10 @@
 //                          pass with 52 B of attachments per pixel, a footprint for which the Direct engine leaves GMEM.
 //   cap.xr10.*             XR10: what a client gets for the extended-range formats: the device answer, a CAMetalLayer
 //                          pixelFormat round trip, and a render + readback of an out-of-range value through BGR10_XR.
+//   cap.samplepos.*        WI-F4: programmable sample positions. A quad whose right edge runs through the pixel centres of
+//                          column 8 covers exactly the samples left of x = 0.5 in that column, so the resolved column reads
+//                          the positions back: the standard ones (2 of 2 / 2 of 4 left: 0.5), custom ones (1.0 at 2x, 0.75
+//                          at 4x), and the 4x depth case (the nearer edge quad wins only at its covered samples).
 
 #import <QuartzCore/CAMetalLayer.h>
 #import <objc/message.h>
@@ -267,6 +271,78 @@ static void famCapNative(void) {
       gTol = v == 0 ? tolF(0.26f, 0) : tolF(0.006f, 0);
       return readColor(rt, 0, 0, NO);
     });
+  }
+
+  // ---- WI-F4: programmable sample positions
+  {
+    const char *names[] = {"2x.default", "2x.custom", "4x.default", "4x.custom", "4x.depth"};
+    for (int v = 0; v < 5; v++) {
+      add([NSString stringWithFormat:@"cap.samplepos.%s", names[v]], ^NSString * {
+        const int samples = v < 2 ? 2 : 4;
+        const BOOL custom = v == 1 || v >= 3, depth = v == 4;
+        if (custom && !D.programmableSamplePositionsSupported) return @"unsupported: programmable sample positions answered NO";
+        if (![D supportsTextureSampleCount:samples]) return @"unsupported: sample count";
+        const int W = 16, H = 4;
+        id<MTLTexture> ms = tex2d(MTLPixelFormatRGBA8Unorm, W, H, samples, MTLTextureUsageRenderTarget, 1);
+        id<MTLTexture> rt = target(MTLPixelFormatRGBA8Unorm, W, H);
+        if (!ms || !rt) return @"unsupported: MSAA target";
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = ms;
+        rp.colorAttachments[0].resolveTexture = rt;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+        rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+        // custom: 2x both left of the centre; 4x three left and one right. y spreads the samples; all on the 1/16 grid.
+        const MTLSamplePosition p2[2] = {{0.0625f, 0.25f}, {0.3125f, 0.75f}};
+        const MTLSamplePosition p4[4] = {{0.0625f, 0.125f}, {0.1875f, 0.375f}, {0.3125f, 0.625f}, {0.8125f, 0.875f}};
+        if (custom) [rp setSamplePositions:samples == 2 ? p2 : p4 count:samples];
+        PipeDesc pd = pipeDefault(MTLPixelFormatRGBA8Unorm);
+        pd.samples = samples;
+        id<MTLDepthStencilState> ds = nil;
+        if (depth) {
+          id<MTLTexture> z = tex2d(MTLPixelFormatDepth32Float, W, H, samples, MTLTextureUsageRenderTarget, 1);
+          if (!z) return @"unsupported: MSAA depth";
+          rp.depthAttachment.texture = z;
+          rp.depthAttachment.loadAction = MTLLoadActionClear;
+          rp.depthAttachment.clearDepth = 1.0;
+          rp.depthAttachment.storeAction = MTLStoreActionDontCare;
+          pd.depth = MTLPixelFormatDepth32Float;
+          MTLDepthStencilDescriptor *dsd = [MTLDepthStencilDescriptor new];
+          dsd.depthCompareFunction = MTLCompareFunctionLess;
+          dsd.depthWriteEnabled = YES;
+          ds = [D newDepthStencilStateWithDescriptor:dsd];
+        }
+        NSString *err = nil;
+        id<MTLRenderPipelineState> ps = mkpipe(&pd, &err);
+        if (!ps) return err;
+        // the edge quad: x from 0 to 8.5 (the centres of column 8); red, nearer
+        Vtx edge[6], full[6];
+        quad(edge, 0, 0, 8.5f, H, 1, 0, 0, 1);
+        quad(full, 0, 0, W, H, 0, 0, 1, 1);
+        id<MTLCommandBuffer> cb = [Q commandBuffer];
+        id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+        [re setRenderPipelineState:ps];
+        if (ds) [re setDepthStencilState:ds];
+        Uni u = uni(W, H);
+        u.z = 0.25f;
+        [re setVertexBytes:edge length:sizeof edge atIndex:0];
+        [re setVertexBytes:&u length:sizeof u atIndex:1];
+        [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        if (depth) {
+          // farther blue over everything: kept only at the samples the edge quad did not cover
+          u.z = 0.75f;
+          [re setVertexBytes:full length:sizeof full atIndex:0];
+          [re setVertexBytes:&u length:sizeof u atIndex:1];
+          [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        }
+        [re endEncoding];
+        NSString *e = finish(cb);
+        if (e) return e;
+        // resolved quarters / halves of 255: one unorm8 step of rounding
+        gTol = tolF(0.006f, 0);
+        return readColor(rt, 0, 0, NO);
+      });
+    }
   }
 
   // ---- XR10: the extended-range formats as a client sees them

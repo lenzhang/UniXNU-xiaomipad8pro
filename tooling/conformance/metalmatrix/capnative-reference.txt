@@ -19,3 +19,8 @@ cap.xr10.answer status=ok w=1 h=1 tol=f32:0:0 hash=3ae18aec3df54b23
 cap.xr10.bgr10xr.render status=ok w=64 h=1 tol=f32:0.00392157:0 hash=1e07c75d2a686603
 cap.xr10.bgra10xr.render status=ok w=64 h=1 tol=f32:0.00392157:0 hash=1e07c75d2a686603
 cap.xr10.bgr10xrsrgb.render status=ok w=64 h=1 tol=f32:0.00392157:0 hash=b6f143b50785b083
+cap.samplepos.2x.default status=ok w=64 h=1 tol=f32:0.006:0 hash=749a3435c4e66883
+cap.samplepos.2x.custom status=ok w=64 h=1 tol=f32:0.006:0 hash=62515779c975a583
+cap.samplepos.4x.default status=ok w=64 h=1 tol=f32:0.006:0 hash=749a3435c4e66883
+cap.samplepos.4x.custom status=ok w=64 h=1 tol=f32:0.006:0 hash=a848003000157c83
+cap.samplepos.4x.depth status=ok w=64 h=1 tol=f32:0.006:0 hash=052cc5e72527440b
