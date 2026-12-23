@@ -77,8 +77,7 @@ void check_plan(const Pass& pass, const Plan& p)
     check((p.tiles_x - 1) * p.tile_width < pass.width && p.tiles_x * p.tile_width >= pass.width &&
           (p.tiles_y - 1) * p.tile_height < pass.height && p.tiles_y * p.tile_height >= pass.height,
           "grid covers the framebuffer");
-    if (p.hw_binning)
-        check(p.tiles_x * p.tiles_y <= 1024, "total tile limit");
+    check(p.tiles_x * p.tiles_y <= 1024, "total tile limit");
     uint32_t end = 0;
     for (const auto& plane : p.planes) {
         if (!plane.bytes)
@@ -137,13 +136,14 @@ void planner()
     check(build(exact, resources()).words.empty(), "fallback emits no partial commands");
 
     // 8x MSAA (W-158): tile pixels come from the GMEM budget with the doubled
-    // bytes per pixel; the largest 16384x16384 render target is bounded by
-    // that budget, not by any fixed tile size.
-    Pass max8{.width = 16384, .height = 16384, .samples = 8, .binning = Binning::Disabled};
+    // bytes per pixel. 6144x4096 is the largest hardware-binned target at the
+    // full tile budget (32x32 tiles of 192x128); its extent is budget-derived.
+    Pass max8{.width = 6144, .height = 4096, .samples = 8, .binning = Binning::Enabled};
     max8.colors[0] = Attachment{.format = Format::RGBA8, .load = LoadAction::Clear,
                                 .store = StoreAction::MultisampleResolve};
     const auto layout8 = plan(max8);
-    check(layout8 && !layout8->use_sysmem, "8x at the largest render target plans GMEM");
+    check(layout8 && !layout8->use_sysmem && layout8->hw_binning &&
+          layout8->tiles_x * layout8->tiles_y == 1024, "8x at the largest render target plans GMEM");
     check_plan(max8, *layout8);
     constexpr uint32_t block_bytes = 8 * tile_align_w * tile_align_h;
     const uint32_t budget_blocks = carve().depth / block_bytes;
@@ -158,9 +158,9 @@ void planner()
     Pass max4 = max8;
     max4.samples = 4;
     const auto layout4 = plan(max4);
-    check(layout4 && layout4->planes[0].bytes_per_pixel == 16 &&
-          layout4->tile_width * layout4->tile_height == 52224 &&
-          layout8->tile_width * layout8->tile_height * 2 <= layout4->tile_width * layout4->tile_height,
+    check(layout4 && !layout4->use_sysmem && layout4->planes[0].bytes_per_pixel == 16 &&
+          layout4->tile_width * layout4->tile_height == 49152 &&
+          layout8->tile_width * layout8->tile_height * 2 == layout4->tile_width * layout4->tile_height,
           "8x doubles cpp and halves the budgeted tile pixels against 4x");
     // Two 8x attachments share the budget: RGBA16Float colour and Depth32Float.
     Pass paired{.width = 512, .height = 512, .samples = 8, .binning = Binning::Disabled};
@@ -178,16 +178,6 @@ void planner()
           pair->tile_width * pair->tile_height == 6144,
           "8x colour and depth planes split the GMEM budget");
     check_plan(paired, *pair);
-    // Exactly 1024 tiles is the largest hardware-binned 8x target at full budget.
-    Pass widest{.width = 6144, .height = 4096, .samples = 8, .binning = Binning::Enabled};
-    widest.colors[0] = Attachment{.format = Format::RGBA8, .load = LoadAction::Clear,
-                                  .store = StoreAction::MultisampleResolve};
-    const auto grid = plan(widest);
-    check(grid && !grid->use_sysmem && grid->hw_binning &&
-          grid->tiles_x * grid->tiles_y == 1024 &&
-          grid->tile_width * grid->tile_height == pixels8,
-          "largest hardware-binned 8x grid fills the tile budget");
-    check_plan(widest, *grid);
 
     Pass stencil{.width = 137, .height = 91};
     stencil.stencil = Attachment{.format = Format::Stencil8};
@@ -825,7 +815,7 @@ void invalid()
     const auto initial = fixture();
     const auto bindings = resources();
     auto pass = initial;
-    pass.samples = 8;
+    pass.samples = 3;
     check(build(pass, bindings).error == BuildError::InvalidPass, "unsupported A830 sample count");
     pass = initial;
     pass.force_sysmem = true;

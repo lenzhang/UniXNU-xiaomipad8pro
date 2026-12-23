@@ -116,8 +116,8 @@ enum class BlendFactor : uint8_t {
     OneMinusSource1Color = 16, Source1Alpha = 17, OneMinusSource1Alpha = 18,
     Unspecialized = 19
 };
-// 1, 2 and 4 samples: MTLSampleCount values. 8x is not built.
-enum class SampleCount : uint8_t { Count1 = 1, Count2 = 2, Count4 = 4 };
+// 1, 2, 4 and 8 samples: MTLSampleCount values.
+enum class SampleCount : uint8_t { Count1 = 1, Count2 = 2, Count4 = 4, Count8 = 8 };
 enum class PixelFormat : uint16_t {
     Invalid = 0,
     // Preserve the original closed ROP enum's reserved IDs, including 1
@@ -333,7 +333,7 @@ enum class HwBlendFactor : uint8_t {
     OneMinusConstantAlpha = 15, SrcAlphaSaturate = 16, Src1Color = 20,
     OneMinusSrc1Color = 21, Src1Alpha = 22, OneMinusSrc1Alpha = 23
 };
-enum class HwSamples : uint8_t { One = 0, Two = 1, Four = 2 };
+enum class HwSamples : uint8_t { One = 0, Two = 1, Four = 2, Eight = 3 };
 enum class HwPolygonMode : uint8_t { Points = 1, Lines = 2, Triangles = 3 };
 enum class HwDepthMode : uint8_t { EarlyZ = 0, LateZ = 1, EarlyZLateZ = 2 };
 

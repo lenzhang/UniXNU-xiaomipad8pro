@@ -28,7 +28,8 @@ bool valid_pass(const Pass& pass)
 {
     const Rect r = area(pass);
     if (pass.width > max_extent || pass.height > max_extent || !pass.layers ||
-        pass.layers > 2048 || (pass.samples != 1 && pass.samples != 2 && pass.samples != 4) ||
+        pass.layers > 2048 || (pass.samples != 1 && pass.samples != 2 && pass.samples != 4 &&
+                               pass.samples != 8) ||
         r.x > pass.width || r.y > pass.height ||
         r.width > pass.width - r.x || r.height > pass.height - r.y)
         return false;
