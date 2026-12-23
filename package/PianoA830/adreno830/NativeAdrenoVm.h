@@ -26,9 +26,12 @@ struct NativeAdrenoVmResult {
  * status, sGFSR or route is polled per operation: a client's page fault never poisons the shared VM (ARCHITECTURE 4.12.3).
  * A table transaction that cannot be proved poisons the VM, keeps every old/new BO reference and FAULTs the owned streams.
  * The real table allocations, context/streams and BO objects remain retained by the owning driver. No implicit destructor
- * cleanup; detach must succeed. Every method serializes on the VM's own lock (ARCHITECTURE 5.4, the M10 lock split); callers
- * may hold their own locks around it but never call back into the VM from a hook. A buffer is unmapped only once no
- * job holds it (holdJob until retirement after its fence): the GPU is not idled globally. */
+ * cleanup; detach must succeed. Every method serializes on the VM's own locks (ARCHITECTURE 5.4, the M10 lock split; W-025): the
+ * table lock for a table transaction (map, unmap, park, trim, audit) and every walk over the mapping slots, the records lock for the
+ * submit path's per-buffer work (describe, holdJobs, retireJobs, cleanForSubmission, the display retire request), which never waits
+ * for a table transaction. Order: table, then records (NativeAdrenoVm.cpp). Callers may hold their own locks around it but never call
+ * back into the VM from a hook. A buffer is unmapped only once no job holds it (holdJobs until retirement after its fence): the GPU
+ * is not idled globally. */
 /* One table for every client's mappings: 1024 filled up once the render server primed its shaders (int-237: BoMap refused with
  * kIOReturnNoResources at objects=1024, Turnip wrote through a NULL command stream and backboardd crashed), and 4096 after a few app
  * switches (i567: both backboardd crashes came at objects=4096, after it held about 4000 for minutes). 32768 since every app may be a
@@ -134,6 +137,7 @@ class NativeAdrenoVm final {
         uint32_t prev=UINT32_MAX,next=UINT32_MAX;   /* the maintained list (GPU-read-only imports mapped non-cacheable) */
         bool maintained=false;
         bool park_pending=false;
+        bool unmapping=false;   /* an unmap or park took it: find no longer answers for it (records lock) */
     };
     Mapping *mappings_=nullptr;
     NativeAdrenoHandleIndex<NativeAdrenoVmMaxObjects> index_;   /* live handle -> its mappings_ slot */
@@ -146,7 +150,7 @@ class NativeAdrenoVm final {
     bool preflightIndexed(const NativeAdrenoMemory &,unsigned alias_class) const;
     void indexMapping(const Mapping &);
     void unindexMapping(const Mapping &);
-    Mapping *display_leases_[2]{};   // shown and pending, serialized by the VM lock
+    Mapping *display_leases_[2]{};   // shown and pending: changed under both locks, read under either
     unsigned display_lease_count_=0;
     bool displayBackingBusy(const NativeAdrenoMemory &) const;
     size_t import_spans_[16]{};   /* the imported mappings' ranges per alias class */
@@ -167,7 +171,8 @@ class NativeAdrenoVm final {
     struct Window {uint64_t iova,bytes;unsigned upper;} windows_[NativeAdrenoVmMaxWindows]{};
     size_t window_count_=0;
     const volatile uint32_t *fence_=nullptr;
-    void *lock_=nullptr;
+    void *lock_=nullptr;           /* the table lock */
+    void *records_lock_=nullptr;   /* the records lock (taken after the table lock, never before it) */
     ArmSmmu4KRange *ranges_=nullptr;
     size_t capacity_=0,lower_count_=0,upper_count_=0,objects_=0;
     uint64_t bytes_=0;   /* bytes of every live mapping (own, pooled, imported, scanout): the MEM row's vm */
@@ -185,6 +190,11 @@ class NativeAdrenoVm final {
     IOReturn fail(ArmSmmu4KStatus);
     Mapping *find(uint64_t);
     const Mapping *find(uint64_t) const;
+    Mapping *listed(uint64_t);   /* also a record an unmap or park took (find hides it) */
+    void publish(Mapping &,bool maintained);
+    IOReturn failLater(ArmSmmu4KStatus);
+    IOReturn holdLocked(uint64_t handle);
+    IOReturn retireLocked(uint64_t handle,uint32_t fence);
     size_t rangeAt(uint64_t iova) const;
     void insert(size_t,unsigned);
     void erase(size_t,size_t,unsigned);
@@ -200,6 +210,8 @@ class NativeAdrenoVm final {
     IOReturn mapLocked(NativeAdrenoMemory *,unsigned,uint64_t,unsigned,unsigned,unsigned,uint64_t *);
     void lock() const;
     void unlock() const;
+    void lockRecords() const;
+    void unlockRecords() const;
     /* UniXNU-piano (2026-11-23, GPU-PAGED P1, private P1-GATE.md): paged mode. The table pages come from chunks_ (contiguous, zeroed,
      * kernel-mapped, held for the device for the VM's life) through a free list linked by each free page's first word; every list and
      * table change happens under the VM lock, a chunk is allocated only by growTables outside it (its own grow lock). ranges_ holds
@@ -279,7 +291,7 @@ public:
 #endif
         );
     /* Live mapping records and table ranges this VM can still take (no lock: a figure for the status rows and tests). */
-    size_t freeObjects() const {return NativeAdrenoVmMaxObjects>objects_?NativeAdrenoVmMaxObjects-objects_:0;}
+    size_t freeObjects() const {const size_t n=objectCount();return NativeAdrenoVmMaxObjects>n?NativeAdrenoVmMaxObjects-n:0;}
     size_t freeSpans() const {return capacity_>spanCount()?capacity_-spanCount():0;}
     /* ARCHITECTURE 4.14.1: own BOs (pool or scattered) non-cacheable, unless level 2 and a cached CPU view or WB request;
      * GPU-read-only imports write-back inner-shareable from level 1; GPU-written imports write-back from level 2; the scanout
@@ -295,6 +307,11 @@ public:
      * A single ASID sync retires the entire batch before any backing can complete. */
     IOReturn unmapForPark(void *cursor,uint64_t (*next)(void *,size_t &));
     IOReturn holdJob(uint64_t handle);
+    /* The submit path's holds and retirements, one records-lock acquisition for the whole list. holdJobs holds in order and stops at
+     * the first refusal (its status; *held the handles held before it); retireJobs moves the handles it could not retire to the
+     * front and returns their count. */
+    IOReturn holdJobs(const uint64_t *handles,size_t count,size_t *held);
+    size_t retireJobs(uint64_t *handles,size_t count,uint32_t fence);
     /* Ring issue must remain locked from the drained fence sample through
      * acquisition. A live mapping pins the BO while its display lease exists. */
     NativeAdrenoMemory *beginDisplayLease(IOMemoryDescriptor *,pianodisplay::LeaseDiagnostic * = nullptr);
@@ -351,7 +368,7 @@ public:
     uint64_t handleAt(uint64_t iova) const;
     bool poisoned() const {return poisoned_;}
     bool attached() const {return attached_;}
-    size_t objectCount() const {return objects_;}
+    size_t objectCount() const {return __atomic_load_n(&objects_,__ATOMIC_RELAXED);}
     uint64_t mappedBytes() const {return __atomic_load_n(&bytes_,__ATOMIC_RELAXED);}   /* read without the VM lock (status row) */
     size_t spanCount() const {return lower_count_+upper_count_;}
     NativeAdrenoVmResult lastResult() const {return result_;}

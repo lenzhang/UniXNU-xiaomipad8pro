@@ -53,31 +53,38 @@ static bool validBinding(const NativeAdrenoVmRegion &r,unsigned upper)
         r.arena->capacity_pages==r.tables->bytes()/4096 && r.state->prepared &&
         !r.state->poisoned && !r.state->tables.leaf_pages;
 }
-/* The VM lock (ARCHITECTURE 5.4, M10): page-table updates and their TLB synchronization. A wait for it goes to the call meter on the
- * VM's own clock: a submission holding the Ring lock waits here for another process's table transaction. */
+/* The VM's two locks (ARCHITECTURE 5.4, M10; W-025 split them). The table lock: page-table updates, their TLB synchronization and
+ * every walk over the mapping slots. The records lock: what the submit path reads and changes per buffer (the handle index, a record's
+ * jobs and last use, the maintained list, the display leases, a BO's device references) and the publication and removal of a
+ * record. A record's fields that a table transaction writes change only before its handle is published or after it is removed; the
+ * handle index, the maintained list, the display leases and the poison bit change only with both held. Order: table, then records;
+ * the records lock is held for microseconds and never across a table transaction, so a submission never waits for another
+ * process's map (int-134: 135 ms). A wait for either goes to the call meter on the VM's own clock. */
 #ifdef ADRENO830_HOST_TEST
 static void *lockAlloc() {return new std::mutex;}
 static void lockFree(void *lock) {delete static_cast<std::mutex *>(lock);}
-static void lockTake(void *lock)
+static void lockTake(void *lock,unsigned kind)
 {
     std::mutex *mutex=static_cast<std::mutex *>(lock);
-    NativeAdrenoMeterLock(Adreno830WaitVm,native_adreno_vm_now_us,[&] {return mutex->try_lock();},[&] {mutex->lock();});
+    NativeAdrenoMeterLock(kind,native_adreno_vm_now_us,[&] {return mutex->try_lock();},[&] {mutex->lock();});
 }
 static void lockDrop(void *lock) {static_cast<std::mutex *>(lock)->unlock();}
 static bool lockTry(void *lock) {return static_cast<std::mutex *>(lock)->try_lock();}
 #else
 static void *lockAlloc() {return IOLockAlloc();}
 static void lockFree(void *lock) {IOLockFree(static_cast<IOLock *>(lock));}
-static void lockTake(void *lock)
+static void lockTake(void *lock,unsigned kind)
 {
     IOLock *held=static_cast<IOLock *>(lock);
-    NativeAdrenoMeterLock(Adreno830WaitVm,native_adreno_vm_now_us,[&] {return IOLockTryLock(held)!=0;},[&] {IOLockLock(held);});
+    NativeAdrenoMeterLock(kind,native_adreno_vm_now_us,[&] {return IOLockTryLock(held)!=0;},[&] {IOLockLock(held);});
 }
 static void lockDrop(void *lock) {IOLockUnlock(static_cast<IOLock *>(lock));}
 static bool lockTry(void *lock) {return IOLockTryLock(static_cast<IOLock *>(lock));}
 #endif
-void NativeAdrenoVm::lock() const {if(lock_)lockTake(lock_);}
+void NativeAdrenoVm::lock() const {if(lock_)lockTake(lock_,Adreno830WaitVm);}
 void NativeAdrenoVm::unlock() const {if(lock_)lockDrop(lock_);}
+void NativeAdrenoVm::lockRecords() const {if(records_lock_)lockTake(records_lock_,Adreno830WaitVmRecords);}
+void NativeAdrenoVm::unlockRecords() const {if(records_lock_)lockDrop(records_lock_);}
 namespace {
 struct Locked {
     const NativeAdrenoVm *vm;void (NativeAdrenoVm::*drop)() const;
@@ -85,6 +92,19 @@ struct Locked {
 };
 }
 #define VM_LOCKED Locked locked_scope{this,&NativeAdrenoVm::unlock};lock();(void)locked_scope
+#define RECORDS_LOCKED Locked records_scope{this,&NativeAdrenoVm::unlockRecords};lockRecords();(void)records_scope
+/* Both locks' storage, made once per attach (or preparePaged) and freed with the VM. */
+static bool locksAlloc(void *&table,void *&records)
+{
+    if(!table)table=lockAlloc();
+    if(!records)records=lockAlloc();
+    return table && records;
+}
+static void locksFree(void *&table,void *&records)
+{
+    if(table) {lockFree(table);table=nullptr;}
+    if(records) {lockFree(records);records=nullptr;}
+}
 
 ArmSmmu4KLiveRegion NativeAdrenoVm::region(unsigned upper) const
 {
@@ -118,6 +138,7 @@ struct PhaseClock {
  * owned streams FAULT (their SMRs stay valid, so the SIDs stay blocked). Only this path poisons; no fault status does. */
 IOReturn NativeAdrenoVm::fail(ArmSmmu4KStatus status)
 {
+    RECORDS_LOCKED;   /* called with the table lock held, never with this one: the submit path reads the bit and the BOs' quarantine */
     poisoned_=true;result_.operation=status;result_.complete=false;
     if(trackPhysicalMappings())phys_index_.release();
     for(size_t i=0;mappings_ && i<high_;++i)if(mappings_[i].memory)mappings_[i].memory->quarantine();
@@ -146,13 +167,13 @@ IOReturn NativeAdrenoVm::attachCommon(const ArmSmmu4KIo *io,ArmSmmu4KContextConf
         return kIOReturnBadArgument;
     if(lower && (context->lower!=&lower->arena->config || context->lower_tables!=&lower->state->tables))return kIOReturnBadArgument;
     if(upper && (context->upper!=&upper->arena->config || context->upper_tables!=&upper->state->tables))return kIOReturnBadArgument;
-    if(!lock_ && !(lock_=lockAlloc()))return kIOReturnNoMemory;
+    if(!locksAlloc(lock_,records_lock_))return kIOReturnNoMemory;
     ranges_=NativeAdrenoNewMeta(ArmSmmu4KRange,capacity);
     mappings_=NativeAdrenoNewMeta(Mapping,NativeAdrenoVmMaxObjects);
     if(!ranges_ || !mappings_ || !index_.allocate()) {
         if(ranges_)NativeAdrenoDeleteMeta(ranges_,ArmSmmu4KRange,capacity);
         if(mappings_)NativeAdrenoDeleteMeta(mappings_,Mapping,NativeAdrenoVmMaxObjects);
-        index_.release();lockFree(lock_);lock_=nullptr;ranges_=nullptr;mappings_=nullptr;
+        index_.release();locksFree(lock_,records_lock_);ranges_=nullptr;mappings_=nullptr;
         return kIOReturnNoMemory;
     }
     for(size_t i=0;i<NativeAdrenoVmMaxObjects;++i)mappings_[i]=Mapping{};
@@ -164,7 +185,7 @@ IOReturn NativeAdrenoVm::attachCommon(const ArmSmmu4KIo *io,ArmSmmu4KContextConf
     for(unsigned i=0;i<2;++i)if(regions_[i].arena) {
         if(NativeAdrenoBindSmmuVisibility(regions_[i].tables,&visibility_[i])!=kIOReturnSuccess) {
             NativeAdrenoDeleteMeta(ranges_,ArmSmmu4KRange,capacity_);NativeAdrenoDeleteMeta(mappings_,Mapping,NativeAdrenoVmMaxObjects);index_.release();
-            regions_[0]={};regions_[1]={};ranges_=nullptr;mappings_=nullptr;capacity_=0;lockFree(lock_);lock_=nullptr;
+            regions_[0]={};regions_[1]={};ranges_=nullptr;mappings_=nullptr;capacity_=0;locksFree(lock_,records_lock_);
             return kIOReturnBadArgument;
         }
     }
@@ -242,7 +263,7 @@ IOReturn NativeAdrenoVm::detach()
         attached_=false;regions_[0]={};regions_[1]={};context_=nullptr;kit_streams_=nullptr;has_programmer_=false;
         capacity_=0;ranges_=nullptr;mappings_=nullptr;stream_count_=0;window_count_=0;fence_=nullptr;
     }
-    lockFree(lock_);lock_=nullptr;
+    locksFree(lock_,records_lock_);
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoVm::reserveWindow(uint64_t iova,uint64_t bytes)
@@ -465,6 +486,7 @@ NativeAdrenoMemory *NativeAdrenoVm::beginDisplayLease(IOMemoryDescriptor *memory
             if(mapped!=owner)return fail(F::pageAlias);
         }
     }
+    RECORDS_LOCKED;   /* holdJob reads the lease */
     if(!bo->displayLease().begin())return fail(F::bufferHeld);
     *slot=&mapping;
     __atomic_add_fetch(&display_lease_count_,1u,__ATOMIC_RELEASE);
@@ -474,6 +496,7 @@ NativeAdrenoMemory *NativeAdrenoVm::beginDisplayLease(IOMemoryDescriptor *memory
 void NativeAdrenoVm::endDisplayLease(NativeAdrenoMemory *bo)
 {
     VM_LOCKED;
+    RECORDS_LOCKED;
     for(auto &mapping:display_leases_) {
         if(!mapping || mapping->memory!=bo)continue;
         bo->displayLease().end();
@@ -508,7 +531,7 @@ bool NativeAdrenoVm::displayBackingBusy(const NativeAdrenoMemory &bo) const
 bool NativeAdrenoVm::requestDisplayRetire(uint64_t windowStart,uint64_t windowBytes)
 {
     if(!__atomic_load_n(&display_lease_count_,__ATOMIC_ACQUIRE))return false;
-    VM_LOCKED;
+    RECORDS_LOCKED;   /* the submit path, under its Ring lock: never behind a table transaction */
     bool blocked=false;
     for(auto *mapping:display_leases_) {
         if(!mapping || (windowBytes && (mapping->iova<windowStart || mapping->iova-windowStart>=windowBytes)))continue;
@@ -575,12 +598,17 @@ bool NativeAdrenoVm::exclusivePages(const NativeAdrenoMemory *memory,unsigned cl
 }
 NativeAdrenoVm::Mapping *NativeAdrenoVm::find(uint64_t handle)
 {return const_cast<Mapping *>(static_cast<const NativeAdrenoVm *>(this)->find(handle));}
+NativeAdrenoVm::Mapping *NativeAdrenoVm::listed(uint64_t handle)
+{
+    const uint32_t slot=mappings_?index_.find(handle):UINT32_MAX;
+    return slot<NativeAdrenoVmMaxObjects && mappings_[slot].memory && mappings_[slot].handle==handle?&mappings_[slot]:nullptr;
+}
 const NativeAdrenoVm::Mapping *NativeAdrenoVm::find(uint64_t handle) const
 {
     const uint32_t slot=mappings_?index_.find(handle):UINT32_MAX;
     if(slot>=NativeAdrenoVmMaxObjects)return nullptr;
     const Mapping *m=&mappings_[slot];
-    return m->handle==handle && m->memory?m:nullptr;
+    return m->handle==handle && m->memory && !m->unmapping?m:nullptr;
 }
 /* The first range whose last byte is at or past iova (spanCount() when none). */
 size_t NativeAdrenoVm::rangeAt(uint64_t iova) const
@@ -655,6 +683,13 @@ static bool needsSubmitMaintenance(const NativeAdrenoMemory *memory,unsigned per
     if(memory->imported())return !(permissions&ArmSmmu4KWrite);
     return !memory->writeCombined() && memory->mapping();
 }
+/* The last step of a map, under the table lock: the record becomes visible to the submit path (the handle, the maintained list). */
+void NativeAdrenoVm::publish(Mapping &record,bool maintained)
+{
+    RECORDS_LOCKED;
+    if(maintained)linkMaintained(record);
+    record.handle=next_handle_++;index_.insert(record.handle,uint32_t(&record-mappings_));
+}
 IOReturn NativeAdrenoVm::mapLocked(NativeAdrenoMemory *memory,unsigned upper,uint64_t iova,
     unsigned permissions,unsigned writeback,unsigned shareability,uint64_t *handle)
 {
@@ -672,17 +707,18 @@ IOReturn NativeAdrenoVm::mapLocked(NativeAdrenoMemory *memory,unsigned upper,uin
     IOReturn checked=preflight(memory,upper,iova,permissions,writeback,shareability,exclusive);if(checked)return checked;
     if(next_handle_==UINT64_MAX)return kIOReturnNoResources;
     clock.lap(0,5);
-    checked=memory->holdForDevice();if(checked)return VM_REFUSE(Hold,checked,uint32_t(checked),0,0,memory);
+    {RECORDS_LOCKED;checked=memory->holdForDevice();}   /* the BO's device references: holdJob counts them too */
+    if(checked)return VM_REFUSE(Hold,checked,uint32_t(checked),0,0,memory);
     clock.lap(0,1);
     Mapping *record=nullptr;
     for(size_t i=free_hint_;i<NativeAdrenoVmMaxObjects;++i)if(!mappings_[i].memory) {
         record=&mappings_[i];free_hint_=i+1;if(high_<i+1)high_=i+1;break;
     }
-    if(!record) {memory->quarantine();return fail(ArmSmmu4KStateMismatch);}
+    if(!record) {{RECORDS_LOCKED;memory->quarantine();}return fail(ArmSmmu4KStateMismatch);}
     *record=Mapping{};
     record->memory=memory;record->iova=iova;record->spans=memory->spanCount();record->permissions=permissions;
     record->writeback=writeback;record->shareability=shareability;
-    ++objects_;
+    __atomic_store_n(&objects_,objects_+1,__ATOMIC_RELAXED);   /* read without the lock: freeObjects, auditTables */
     __atomic_store_n(&bytes_,bytes_+memory->bytes(),__ATOMIC_RELAXED);
     /* Once, before the GPU can see the pages: an import is cleaned (and invalidated when the GPU writes it) through its physical
      * pages; a write-combined own BO and the scanout need nothing; a coherent mapping needs nothing. */
@@ -716,7 +752,6 @@ IOReturn NativeAdrenoVm::mapLocked(NativeAdrenoMemory *memory,unsigned upper,uin
     insert(spans,upper);record->mapped_spans=spans;result_.completed_spans=spans;
     if(trackPhysicalMappings())indexMapping(*record);
     if(memory->imported() || memory->scanout())import_spans_[cls]+=spans;
-    if(needsSubmitMaintenance(memory,permissions,writeback))linkMaintained(*record);
     clock.lap(0,4);clock.done(0,memory->bytes());
     {
         const unsigned kind=!memory->imported()?0:exclusive?1:2;
@@ -729,7 +764,7 @@ IOReturn NativeAdrenoVm::mapLocked(NativeAdrenoMemory *memory,unsigned upper,uin
         NativeAdrenoP0bAdd(&native_adreno_p0b_map_pages[p0b_kind],memory->bytes()/4096);
         if(p0b_began)NativeAdrenoP0bTime(native_adreno_p0b_map_us[p0b_kind],NativeAdrenoP0bNow()-p0b_began);
     }
-    record->handle=next_handle_++;*handle=record->handle;index_.insert(record->handle,(uint32_t)(record-mappings_));
+    publish(*record,needsSubmitMaintenance(memory,permissions,writeback));*handle=record->handle;
     result_.complete=true;return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoVm::map(NativeAdrenoMemory *memory,unsigned upper,uint64_t iova,
@@ -834,13 +869,18 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
     if(!attached_)return kIOReturnNotReady;
     VM_LOCKED;
     if(poisoned_)return kIOReturnNotReady;
-    Mapping *record=find(handle);if(!record)return kIOReturnBadArgument;
-    /* Only this buffer's own last use decides (ARCHITECTURE 4.6.4): the GPU is never idled globally for an unmap. */
-    if(record->memory->displayLease().held()) {
-        record->memory->displayLease().requestRetire();
-        return kIOReturnBusy;
+    Mapping *record=nullptr;
+    {
+        RECORDS_LOCKED;
+        record=find(handle);if(!record)return kIOReturnBadArgument;
+        /* Only this buffer's own last use decides (ARCHITECTURE 4.6.4): the GPU is never idled globally for an unmap. */
+        if(record->memory->displayLease().held()) {
+            record->memory->displayLease().requestRetire();
+            return kIOReturnBusy;
+        }
+        if(record->jobs || !completed(record->last_use))return kIOReturnBusy;
+        record->unmapping=true;   /* no new hold or describe from here: the table work below runs without the records lock */
     }
-    if(record->jobs || !completed(record->last_use))return kIOReturnBusy;
     PhaseClock clock;
     __atomic_store_n(&native_adreno_trace_stage,11,__ATOMIC_RELAXED);
     clock.lap(1,1);
@@ -899,18 +939,24 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
 }
 IOReturn NativeAdrenoVm::finishUnmap(Mapping &record,size_t spans)
 {
-    if(record.memory->retireAfterQuiescence()!=kIOReturnSuccess)return fail(ArmSmmu4KStateMismatch);
+    {
+        RECORDS_LOCKED;
+        if(record.memory->retireAfterQuiescence()==kIOReturnSuccess) {
+            unlinkMaintained(record);
+            index_.erase(record.handle);
+            record.handle=0;   /* the slot is the table lock's alone from here */
+        }
+    }
+    if(record.handle)return fail(ArmSmmu4KStateMismatch);
     if(paged_) {
         if(!phys_index_degraded_ && !(record.permissions&ArmSmmu4KPrivileged))
             pg_->aliases.change(*record.memory,uint32_t(&record-mappings_),0,false);
     } else if(trackPhysicalMappings())unindexMapping(record);
     if(!paged_ && (record.memory->imported() || record.memory->scanout()))
         import_spans_[aliasClass(record.permissions,record.writeback,record.shareability)&15]-=spans;
-    unlinkMaintained(record);
-    index_.erase(record.handle);
     const size_t slot=size_t(&record-mappings_);if(slot<free_hint_)free_hint_=slot;
     __atomic_store_n(&bytes_,bytes_-record.memory->bytes(),__ATOMIC_RELAXED);
-    record=Mapping{};--objects_;
+    record=Mapping{};__atomic_store_n(&objects_,objects_-1,__ATOMIC_RELAXED);
     while(high_ && !mappings_[high_-1].memory)--high_;result_.complete=true;return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoVm::unmapForPark(void *cursor,uint64_t (*next)(void *,size_t &))
@@ -922,17 +968,23 @@ IOReturn NativeAdrenoVm::unmapForPark(void *cursor,uint64_t (*next)(void *,size_
     bool changed=false;
     size_t at=0;
     while(const uint64_t handle=next(cursor,at)) {
-        Mapping *record=find(handle);
+        Mapping *record=nullptr;
+        {
+            RECORDS_LOCKED;
+            record=find(handle);
+            if(record) {
+                auto &memory=*record->memory;
+                if(!memory.parkable() || memory.deviceReferences()!=1 || record->jobs || !completed(record->last_use))continue;
+                record->unmapping=true;record->park_pending=true;
+            }
+        }
         if(!record)return fail(ArmSmmu4KStateMismatch);
         auto &memory=*record->memory;
-        if(!memory.parkable() || memory.deviceReferences()!=1 || record->jobs || !completed(record->last_use))
-            continue;
         if(!coherentMapping(record->writeback) && (record->permissions&ArmSmmu4KWrite) &&
             memory.acquireDeviceWrites(0,memory.bytes()))
             return fail(ArmSmmu4KIoError);
         const IOReturn status=unmapPagedTables(*record,rangeAt(record->iova),false);
         if(status)return status;
-        record->park_pending=true;
         changed=true;
     }
     if(!changed)return kIOReturnSuccess;
@@ -943,7 +995,7 @@ IOReturn NativeAdrenoVm::unmapForPark(void *cursor,uint64_t (*next)(void *,size_
     NativeAdrenoP0bAdd(&native_adreno_p0b_tlbi[1],1);
     at=0;
     while(const uint64_t handle=next(cursor,at)) {
-        Mapping *record=find(handle);
+        Mapping *record=listed(handle);   /* hidden from find since the first pass */
         if(!record || !record->park_pending)continue;
         erase(rangeAt(record->iova),1,0);
         record->mapped_spans=0;
@@ -957,7 +1009,7 @@ IOReturn NativeAdrenoVm::describe(uint64_t handle,uint64_t *iova,size_t *bytes,
     if(!iova || !bytes || !permissions)return kIOReturnBadArgument;
     *iova=0;*bytes=0;*permissions=0;
     if(!attached_)return kIOReturnNotReady;
-    VM_LOCKED;
+    RECORDS_LOCKED;
     if(poisoned_)return kIOReturnNotReady;
     const Mapping *mapping=find(handle);if(!mapping)return kIOReturnBadArgument;
     *iova=mapping->iova;*bytes=mapping->memory->bytes();*permissions=mapping->permissions;
@@ -989,28 +1041,39 @@ IOReturn NativeAdrenoVm::setTableWalkCoherent(bool coherent)
     coherent_walk_=coherent;
     return kIOReturnSuccess;
 }
+/* A maintenance failure found under the records lock alone: the poison needs the table lock, taken once the records lock is let go. */
+IOReturn NativeAdrenoVm::failLater(ArmSmmu4KStatus status)
+{
+    VM_LOCKED;
+    return poisoned_?kIOReturnIOError:fail(status);
+}
 IOReturn NativeAdrenoVm::cleanForSubmission(bool *maintained)
 {
     if(!attached_)return kIOReturnNotReady;
-    VM_LOCKED;
-    if(poisoned_)return kIOReturnNotReady;
-    if(maintained)*maintained=maintained_count_!=0;
-    uint64_t p0b_spans=0;   /* GPU-PAGED P0b: the submission's walk of physical pages */
-    for(uint32_t slot=maintained_head_;slot!=UINT32_MAX;slot=mappings_[slot].next) {
-        const Mapping &m=mappings_[slot];
-        if(m.memory->publishForDevice(0,m.memory->bytes(),false,distrust_write_combined_))return fail(ArmSmmu4KIoError);
-        p0b_spans+=m.memory->spanCount();
+    bool failed=false;
+    {
+        RECORDS_LOCKED;   /* the maintained list: a map or unmap changes it only with this lock too */
+        if(poisoned_)return kIOReturnNotReady;
+        if(maintained)*maintained=maintained_count_!=0;
+        uint64_t p0b_spans=0;   /* GPU-PAGED P0b: the submission's walk of physical pages */
+        for(uint32_t slot=maintained_head_;slot!=UINT32_MAX && !failed;slot=mappings_[slot].next) {
+            const Mapping &m=mappings_[slot];
+            failed=m.memory->publishForDevice(0,m.memory->bytes(),false,distrust_write_combined_)!=kIOReturnSuccess;
+            p0b_spans+=m.memory->spanCount();
+        }
+        if(!failed) {
+            NativeAdrenoP0bAdd(&native_adreno_p0b_submit[0],1);
+            NativeAdrenoP0bAdd(&native_adreno_p0b_submit[1],maintained_count_);
+            NativeAdrenoP0bAdd(&native_adreno_p0b_submit[2],p0b_spans);
+            native_adreno_coherent_skips[2]=native_adreno_coherent_skips[2]+(maintained_count_?0:1);
+        }
     }
-    NativeAdrenoP0bAdd(&native_adreno_p0b_submit[0],1);
-    NativeAdrenoP0bAdd(&native_adreno_p0b_submit[1],maintained_count_);
-    NativeAdrenoP0bAdd(&native_adreno_p0b_submit[2],p0b_spans);
-    native_adreno_coherent_skips[2]=native_adreno_coherent_skips[2]+(maintained_count_?0:1);
-    return kIOReturnSuccess;
+    return failed?failLater(ArmSmmu4KIoError):kIOReturnSuccess;
 }
 size_t NativeAdrenoVm::maintainedCount() const
 {
     if(!attached_)return 0;
-    VM_LOCKED;
+    RECORDS_LOCKED;
     return maintained_count_;
 }
 IOReturn NativeAdrenoVm::publishMapped() {return cleanForSubmission();}
@@ -1019,24 +1082,30 @@ IOReturn NativeAdrenoVm::publishMapped() {return cleanForSubmission();}
 IOReturn NativeAdrenoVm::acquireImported()
 {
     if(!attached_)return kIOReturnNotReady;
-    VM_LOCKED;
-    if(poisoned_)return kIOReturnNotReady;
-    for(uint32_t slot=maintained_head_;slot!=UINT32_MAX;slot=mappings_[slot].next) {
-        const Mapping &m=mappings_[slot];
-        if(m.memory->imported() || !(m.permissions&ArmSmmu4KWrite))continue;
-        if(m.memory->acquireDeviceWrites(0,m.memory->bytes()))return fail(ArmSmmu4KIoError);
+    bool failed=false;
+    {
+        RECORDS_LOCKED;
+        if(poisoned_)return kIOReturnNotReady;
+        for(uint32_t slot=maintained_head_;slot!=UINT32_MAX && !failed;slot=mappings_[slot].next) {
+            const Mapping &m=mappings_[slot];
+            if(m.memory->imported() || !(m.permissions&ArmSmmu4KWrite))continue;
+            failed=m.memory->acquireDeviceWrites(0,m.memory->bytes())!=kIOReturnSuccess;
+        }
     }
+    if(failed)return failLater(ArmSmmu4KIoError);
     native_adreno_coherent_skips[3]=native_adreno_coherent_skips[3]+1;
     return kIOReturnSuccess;
 }
 void NativeAdrenoVm::setFenceSource(const volatile uint32_t *completed)
 {
-    lock();fence_=completed;unlock();
+    VM_LOCKED;
+    RECORDS_LOCKED;
+    fence_=completed;
 }
 IOReturn NativeAdrenoVm::noteUse(uint64_t handle,uint64_t fence)
 {
     if(!attached_)return kIOReturnNotReady;
-    VM_LOCKED;
+    RECORDS_LOCKED;
     if(poisoned_)return kIOReturnNotReady;
     Mapping *record=find(handle);if(!record || !fence)return kIOReturnBadArgument;
     if(!record->last_use || int32_t(uint32_t(fence)-uint32_t(record->last_use))>0)record->last_use=fence;
@@ -1045,14 +1114,14 @@ IOReturn NativeAdrenoVm::noteUse(uint64_t handle,uint64_t fence)
 uint64_t NativeAdrenoVm::lastUse(uint64_t handle) const
 {
     if(!attached_)return 0;
-    VM_LOCKED;
+    RECORDS_LOCKED;
     const Mapping *record=find(handle);
     return record?record->last_use:0;
 }
 bool NativeAdrenoVm::idle(uint64_t handle) const
 {
     if(!attached_)return false;
-    VM_LOCKED;
+    RECORDS_LOCKED;
     const Mapping *record=find(handle);
     return record && !record->jobs && completed(record->last_use);
 }
@@ -1216,10 +1285,9 @@ IOReturn NativeAdrenoVm::faultState(uint32_t out[4]) const
     for(unsigned i=0;i<4;++i)if(io_.read32(io_.cookie,(size_t)context_offset_+regs[i],&out[i]))return kIOReturnIOError;
     return kIOReturnSuccess;
 }
-IOReturn NativeAdrenoVm::holdJob(uint64_t handle)
+/* The submit path's per-buffer work: the records lock alone, once per call for the whole list. */
+IOReturn NativeAdrenoVm::holdLocked(uint64_t handle)
 {
-    if(!attached_)return kIOReturnNotReady;
-    VM_LOCKED;
     if(poisoned_)return kIOReturnNotReady;
     Mapping *record=find(handle);if(!record)return kIOReturnBadArgument;
     if(record->memory->displayLease().held()) {
@@ -1230,10 +1298,8 @@ IOReturn NativeAdrenoVm::holdJob(uint64_t handle)
     IOReturn status=record->memory->holdForDevice();if(status)return status;
     ++record->jobs;return kIOReturnSuccess;
 }
-IOReturn NativeAdrenoVm::retireJobAfterCompletion(uint64_t handle,uint32_t fence)
+IOReturn NativeAdrenoVm::retireLocked(uint64_t handle,uint32_t fence)
 {
-    if(!attached_)return kIOReturnNotReady;
-    VM_LOCKED;
     if(poisoned_)return kIOReturnNotReady;
     Mapping *record=find(handle);if(!record || !record->jobs)return kIOReturnBadArgument;
     IOReturn status=record->memory->retireAfterQuiescence();if(status)return status;
@@ -1242,6 +1308,36 @@ IOReturn NativeAdrenoVm::retireJobAfterCompletion(uint64_t handle,uint32_t fence
      * before it can age out of the half-range comparison while the BO is idle. */
     if(fence && record->last_use==fence)record->last_use=0;
     return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoVm::holdJobs(const uint64_t *handles,size_t count,size_t *held)
+{
+    if(!held)return kIOReturnBadArgument;
+    *held=0;
+    if(!attached_)return kIOReturnNotReady;
+    if(count && !handles)return kIOReturnBadArgument;
+    RECORDS_LOCKED;
+    for(;*held<count;++*held)if(const IOReturn status=holdLocked(handles[*held]))return status;
+    return kIOReturnSuccess;
+}
+size_t NativeAdrenoVm::retireJobs(uint64_t *handles,size_t count,uint32_t fence)
+{
+    if(!attached_ || !handles)return count;
+    RECORDS_LOCKED;
+    size_t pending=0;
+    for(size_t i=0;i<count;++i)if(retireLocked(handles[i],fence))handles[pending++]=handles[i];
+    return pending;
+}
+IOReturn NativeAdrenoVm::holdJob(uint64_t handle)
+{
+    if(!attached_)return kIOReturnNotReady;
+    RECORDS_LOCKED;
+    return holdLocked(handle);
+}
+IOReturn NativeAdrenoVm::retireJobAfterCompletion(uint64_t handle,uint32_t fence)
+{
+    if(!attached_)return kIOReturnNotReady;
+    RECORDS_LOCKED;
+    return retireLocked(handle,fence);
 }
 
 /* ---------------------------------------------------------------------------------------------------------------------------------
@@ -1398,7 +1494,7 @@ IOReturn NativeAdrenoVm::preparePaged(const NativeAdrenoVmPagedConfig &config,ui
         config.table_cap_pages>size_t(NativeAdrenoVmPagedMaxChunks)*512 ||
         (config.alias_scratch && !config.alias_scratch_entries))
         return kIOReturnBadArgument;
-    if(!lock_ && !(lock_=lockAlloc()))return kIOReturnNoMemory;
+    if(!locksAlloc(lock_,records_lock_))return kIOReturnNoMemory;
     if(!grow_lock_ && !(grow_lock_=growLockAlloc()))return kIOReturnNoMemory;
     if(!pg_ && !(pg_=new PagedState))return kIOReturnNoMemory;   /* ~33 KiB of kalloc, not the collection's __DATA */
     ranges_=NativeAdrenoNewMeta(ArmSmmu4KRange,NativeAdrenoVmMaxObjects);
@@ -1556,18 +1652,22 @@ IOReturn NativeAdrenoVm::mapPagedLocked(NativeAdrenoMemory *memory,uint64_t iova
         return VM_REFUSE(Tables,kIOReturnNoResources,need,pg_->free_pages,pg_->config.table_cap_pages,memory);
     }
     clock.lap(0,5);
-    checked=memory->holdForDevice();
+    {RECORDS_LOCKED;checked=memory->holdForDevice();}
     if(checked) {ArmSmmu4KPagedCancel(&pg_->space,&reservation);return VM_REFUSE(Hold,checked,uint32_t(checked),0,0,memory);}
     clock.lap(0,1);
     Mapping *record=nullptr;
     for(size_t i=free_hint_;i<NativeAdrenoVmMaxObjects;++i)if(!mappings_[i].memory) {
         record=&mappings_[i];free_hint_=i+1;if(high_<i+1)high_=i+1;break;
     }
-    if(!record) {ArmSmmu4KPagedCancel(&pg_->space,&reservation);memory->quarantine();return fail(ArmSmmu4KStateMismatch);}
+    if(!record) {
+        ArmSmmu4KPagedCancel(&pg_->space,&reservation);
+        {RECORDS_LOCKED;memory->quarantine();}
+        return fail(ArmSmmu4KStateMismatch);
+    }
     *record=Mapping{};
     record->memory=memory;record->iova=iova;record->spans=1;record->permissions=permissions;
     record->writeback=writeback;record->shareability=shareability;
-    ++objects_;
+    __atomic_store_n(&objects_,objects_+1,__ATOMIC_RELAXED);   /* read without the lock: freeObjects, auditTables */
     __atomic_store_n(&bytes_,bytes_+bytes,__ATOMIC_RELAXED);
     if(coherentMapping(writeback))native_adreno_coherent_skips[0]=native_adreno_coherent_skips[0]+1;
     else if(!memory->scanout()) {
@@ -1589,7 +1689,6 @@ IOReturn NativeAdrenoVm::mapPagedLocked(NativeAdrenoMemory *memory,uint64_t iova
     insert(1,0);record->mapped_spans=1;result_.completed_spans=memory->spanCount();
     if(!phys_index_degraded_ && !(permissions&ArmSmmu4KPrivileged))
         pg_->aliases.change(*memory,uint32_t(slot),aliasClass(permissions,writeback,shareability),true);
-    if(needsSubmitMaintenance(memory,permissions,writeback))linkMaintained(*record);
     clock.lap(0,4);clock.done(0,bytes);
     {
         const unsigned kind=!memory->imported()?0:1;
@@ -1605,7 +1704,7 @@ IOReturn NativeAdrenoVm::mapPagedLocked(NativeAdrenoMemory *memory,uint64_t iova
     ++pg_->stats.maps;
     if(iova+bytes>pg_->mapped_end)pg_->mapped_end=iova+bytes;
     if(bytes_>pg_->stats.mapped_peak)pg_->stats.mapped_peak=bytes_;
-    record->handle=next_handle_++;*handle=record->handle;index_.insert(record->handle,uint32_t(slot));
+    publish(*record,needsSubmitMaintenance(memory,permissions,writeback));*handle=record->handle;
     result_.complete=true;return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoVm::mapPaged(NativeAdrenoMemory *memory,uint64_t iova,unsigned permissions,unsigned writeback,unsigned shareability,
@@ -1825,7 +1924,7 @@ IOReturn NativeAdrenoVm::releasePaged()
         NativeAdrenoDeleteMeta(ranges_,ArmSmmu4KRange,NativeAdrenoVmMaxObjects);NativeAdrenoDeleteMeta(mappings_,Mapping,NativeAdrenoVmMaxObjects);
         index_.release();ranges_=nullptr;mappings_=nullptr;capacity_=0;
     }
-    if(lock_) {lockFree(lock_);lock_=nullptr;}
+    locksFree(lock_,records_lock_);
     for(size_t i=0;i<pg_->chunk_count;++i)releaseChunk(pg_->chunks[i]);
     pg_->aliases.release();
     delete pg_;pg_=nullptr;paged_=false;

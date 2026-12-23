@@ -1167,7 +1167,7 @@ int main()
         }
     }
     CHECK(logged.size()>=150);   /* the random windows were laid out and written (an unchanged one is not) */
-    for(const std::string &line:logged)CHECK(line.size()<Adreno830StatusMeterBytes && line.size()<=315 && line.rfind("gpu meter rs ",0)==0);
+    for(const std::string &line:logged)CHECK(line.size()<Adreno830StatusMeterBytes && line.size()<=320 && line.rfind("gpu meter rs ",0)==0);
     /* The per-second line (2026-10-31, ARCHITECTURE 8.8): every second with a submission or a completion, or with Adreno830StatusSecondBurst
      * calls and no GPU work; pagani-diag, a diagnostic page and the log running; the longest job of each side, the queue, the
      * fence wait, the second's calls and the busiest process. Without pagani-diag (a loop image, 32 KiB of events ring and no UFS log) the
@@ -1303,12 +1303,13 @@ int main()
     adreno830_status_clients(&calls);
     Adreno830StatusClients later=calm;
     later.calls.max_us[Adreno830CallAlloc]=3000;later.calls.max_us[Adreno830CallMap]=5000;later.calls.wait_us[Adreno830WaitVm]=800;
+    later.calls.wait_us[Adreno830WaitVmRecords]=1200;
     later.calls.import_maps=2;later.calls.map_us=1000;later.calls.zero_kib=1;later.calls.zero_us=1;
     adreno830_status_clients(&later);
     for(unsigned second=0;second<Adreno830StatusMeterPeriods;++second)adreno830_status_meter();
     CHECK(logged.size()==1 &&
           logged.back()=="gpu meter rs 0 fw 0 n4 0 ext 0 0.0ms ctx 0 0/s poll 0 conn 3/3 nos 0 ovf 0 vmr 0/0 pf 0/0/0/0 "
-                         "ca 12/5/2/1/1 lk 3/0/7/1 im 122/3/6 vt 39/21 zf 411/62 cs 2/1/4 ap1");
+                         "ca 12/5/2/1/1 lk 3/0/7/1/2 im 122/3/6 vt 39/21 zf 411/62 cs 2/1/4 ap1");
     /* The next window: the same clients again and no new call: only the bracket-free line. */
     adreno830_status_clients(&calm);
     for(unsigned second=0;second<Adreno830StatusMeterPeriods;++second)adreno830_status_meter();
@@ -1322,17 +1323,17 @@ int main()
     adreno830_status_clients(&single);
     for(unsigned second=0;second<Adreno830StatusMeterPeriods;++second)adreno830_status_meter();
     CHECK(logged.size()==4 && logged.back()=="gpu meter rs 0 fw 0 n4 0 ext 0 0.0ms ctx 0 0/s poll 0 conn 3/3 nos 0 ovf 0 vmr 0/0 pf 0/0/0/0 cs 0/0/5 ap1");
-    /* The widest line with them: 315 characters, past BootProgress's 200 of a record (the rest goes into a '+' one), within the buffer. */
+    /* The widest line with them: 320 characters (the VM's records lock a fifth wait, W-025), past BootProgress's 200 of a record (the rest goes into a '+' one), within the buffer. */
     adreno830_status_reset();logged.clear();adreno830_status_aperture(2);
     Adreno830StatusClients widest=most;
     uint32_t *figures=reinterpret_cast<uint32_t *>(&widest.calls);
     for(size_t w=0;w<sizeof widest.calls/4;++w)figures[w]=UINT32_MAX;
     adreno830_status_clients(&widest);
     for(unsigned second=0;second<Adreno830StatusMeterPeriods;++second) {adreno830_status_queue(&full);adreno830_status_meter();}
-    CHECK(logged.size()==1 && logged.back().size()==315 && logged.back().size()<Adreno830StatusMeterBytes &&
+    CHECK(logged.size()==1 && logged.back().size()==320 && logged.back().size()<Adreno830StatusMeterBytes &&
           logged.back()=="gpu meter rs 99999 9999.9/9999.9ms fw 99999 9999.9/9999.9ms n4 99999 ext 99999 9999.9ms ctx 99999 9999/s "
                          "poll 60 conn 99999/99999 nos 99999 ovf 99999 vmr 99999/99999 pf 9999/9999/9999/9999 ca 9999/9999/9999/9999/9999 "
-                         "lk 9999/9999/9999/9999 im 99999/99999/99999 vt 99999/99999 zf 99999/99999 cs 99999/99999/99999 ap2");
+                         "lk 9999/9999/9999/9999/9999 im 99999/99999/99999 vt 99999/99999 zf 99999/99999 cs 99999/99999/99999 ap2");
     /* A reset forgets a window's calls. */
     adreno830_status_reset();logged.clear();
     adreno830_status_clients(&calls);
@@ -1346,7 +1347,7 @@ int main()
                 "which yield whole, sw<n> on the IRQ row when it fits, to the last character), %u random rows and meter lines within "
                 "their bounds, %u meter writer cases (one line per sixty periods, only a changed one, only on the diagnostic pages "
                 "(status 2, 3) with the log on, the polled periods counted, nothing drawn, ap- before S3, the widest line 180 "
-                "characters; with the call figures folded once per tick, whole ms up, brackets left out at 0, 315)\n",p0Layouts,p0Bounds,
+                "characters; with the call figures folded once per tick, whole ms up, brackets left out at 0, 320)\n",p0Layouts,p0Bounds,
                 p0Writers);
 
     std::printf("PASS: %u exact row layouts, %u bounded rows (worst cases on every page and random blocks, %u rows checked), "

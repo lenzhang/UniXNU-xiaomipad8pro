@@ -358,8 +358,9 @@ static unsigned aliasPasses()
     return checks;
 }
 /* The VM's clock (pagani-gpu-kopt bit 5, the publish shell sets it): without it the kinds still count, every time is 0; with it the
- * phase and kind counters run. And the call meter's wait for the VM lock, made deterministic: the thread holding the lock inside an
- * unmap lets go only once the other thread's failed try read the clock. */
+ * phase and kind counters run. And the call meter's wait for the VM's table lock, made deterministic: the thread holding it inside an
+ * unmap lets go only once the other thread's failed try read the clock; before that the other thread's describe, holds, retirement
+ * and submission maintenance went through on the records lock without a wait (W-025). */
 static std::atomic<uint64_t> fakeUs;
 static std::atomic<bool> holderInside,waiterSaw;
 static thread_local bool waitingThread;
@@ -397,12 +398,17 @@ static unsigned vmClock()
     while(!holderInside)std::this_thread::yield();
     std::thread waiter([&] {
         waitingThread=true;
-        uint64_t iova=0;size_t bytes=0;unsigned permissions=0;
-        CHECK(!s.vm.describe(other,&iova,&bytes,&permissions) && bytes==4096);
+        /* W-025: the submit path's per-buffer calls take the records lock alone and finish while the unmap holds the table lock */
+        uint64_t iova=0;size_t bytes=0;unsigned permissions=0;size_t held=0;
+        CHECK(!s.vm.describe(other,&iova,&bytes,&permissions) && bytes==4096 && !s.vm.holdJobs(&other,1,&held) && held==1);
+        uint64_t retired[1]={other};
+        CHECK(!s.vm.retireJobs(retired,1,0) && !s.vm.cleanForSubmission() && !waiterSaw);
+        CHECK(s.vm.handleAt(0x801000)==other);   /* a walk over the slots waits for the table lock */
     });
     holder.join();waiter.join();
     prog.tlb_sync_hook=nullptr;
-    CHECK(native_adreno_meter_waits[Adreno830WaitVm]>=1000 && !native_adreno_meter_waits[Adreno830WaitRing]);++checks;
+    CHECK(native_adreno_meter_waits[Adreno830WaitVm]>=1000 && !native_adreno_meter_waits[Adreno830WaitVmRecords] &&
+          !native_adreno_meter_waits[Adreno830WaitRing]);++checks;
     native_adreno_vm_now_us=nullptr;
     CHECK(!s.vm.unmap(other) && !bo.release() && !import.release());
     release(s);

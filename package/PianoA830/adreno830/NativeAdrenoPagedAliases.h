@@ -9,8 +9,8 @@
  * XOR recovers the unique mapping slot after arbitrary removal order.
  *
  * Only the grow lock's holder allocates. Publish zeroed nodes once and keep
- * them until teardown so readers holding the VM lock need no grow lock.
- * Only the VM lock's holder reads or changes entries in published leaves. */
+ * them until teardown so readers holding the VM's table lock need no grow lock.
+ * Only the VM table lock's holder reads or changes entries in published leaves. */
 class NativeAdrenoPagedAliases final {
     // A 48-bit VA can alias a page up to 2^36 times, including repeated
     // pages within a span list. Reserve 45 bits for the count and 16 for

@@ -632,7 +632,7 @@ void secondLine(const Adreno830StatusQueue &q,const Adreno830StatusClients *c,co
         if(c->second_classes[i])r.put(' ').str(classes[i]).dec(clamp(c->second_classes[i],99999999));
 }
 /* "gpu meter ..." (adreno830_status_meter): every count at most 99999 (the fault counts 9999, polled periods 99), so
- * the widest line without call figures is 192 characters, one ramoops record, and with them 315 (past 200, a '+' record). */
+ * the widest line without call figures is 192 characters, one ramoops record, and with them 320 (past 200, a '+' record). */
 unsigned meterLine(const MeterWindow &w,const Adreno830StatusClients *c,uint32_t aperture,char *line)
 {
     Row r(line,Adreno830StatusMeterBytes-1);

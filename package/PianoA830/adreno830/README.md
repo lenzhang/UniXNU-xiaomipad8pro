@@ -42,7 +42,8 @@ ARCHITECTURE 8.8; `pagani-diag` adds the per-second `gpu sec` line, the `gpu nos
 job and how often it exceeded 4 ms: preemption phase 0; the periods seen without the fence interrupt, whose figures do not count),
 context entries, slot pressure, how the jobs in flight at a page fault compared with its FAR window (counted only: the FAR
 window's connection is the one charged) and the CP_SMMU_APERTURE outcome (per-process page tables P0), then, with the call meter
-on, the longest call of each kind, the longest wait for each lock, the imports that took the alias pass, the time of the VM's table
+on, the longest call of each kind, the longest wait for each lock (connection, Ring, Memory, the VM's table lock and its records
+lock: W-025 split the VM's lock so a submission's per-buffer work never waits for another process's map), the imports that took the alias pass, the time of the VM's table
 transactions, the zero fill of pooled BOs and the contiguous attempts outside the pool (`NativeAdrenoMeter.h`). `pagani-gpu-kopt=<bits>`
 (default 63, all on; `NativeAdrenoKopt.h`, ARCHITECTURE 3.6 and 5.4; a board value is only needed to compare) has one bit per kernel
 latency change of 2026-10-31: pooled BOs zeroed after the Memory lock is dropped, contiguous attempts only from 64 to 128 KiB with a

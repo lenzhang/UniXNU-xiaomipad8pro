@@ -32,7 +32,7 @@ class BackingLease {
     bool held_=false;
     bool retiring_=false;
 public:
-    // Acquisition/release and writers are serialized by the VM lock.
+    // Acquisition/release and writers are serialized by the VM's records lock (W-025).
     bool begin()
     {
         if(held_)return false;
