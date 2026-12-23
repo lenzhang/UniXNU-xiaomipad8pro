@@ -56,7 +56,7 @@ static inline NativeAdrenoEntryRoute NativeAdrenoEntryRouteOf(uint32_t selector,
  *   ool_size    an out-of-line input shorter than a tunnel header or longer than the largest record the format describes (BadArgument)
  *   ool_method  an out-of-line input that is not a SubmitJob record: nothing else is ever larger than in band (BadArgument)
  *   ool_read    the descriptor could not be wired (prepare) or its header read (BadArgument)
- *   shape       no record, a reply that is not one NativeAdrenoAbiSubmitReply, scalars or an async port (BadArgument)
+ *   shape       no record, a reply that is not one NativeAdrenoAbiSubmitReply, or scalars on selector 23 in either band (BadArgument)
  *   record      the record's one copy refused it: size not what its counts say, a count past its bound, unreadable bytes (BadArgument)
  *   no_memory   the pin table's storage (NoMemory)
  *   closed      the connection is closing, not ready, lost, or a hand-off connection without a GPU core
