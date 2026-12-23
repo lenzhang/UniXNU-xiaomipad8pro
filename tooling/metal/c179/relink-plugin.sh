@@ -85,7 +85,7 @@ apply_patch_file() {
 FRONTEND_ID=$(python3 -B "$REPO/tooling/kernel/build-kernel.py" --hash-tree "$U")
 FRONTEND_PIN=7e51255ef1da5c68cafc58ce2507131831368f97372ba30ae842d45dc299701e
 if [ "$INSTALLED" = 1 ]; then
-  FRONTEND_PIN=829c1c85a2f80bc16c2e80dd6943d4384c40760fce90c082b008bb7d22f783c7
+  FRONTEND_PIN=075b2387cf5d73df7733994b47e855f3a0736ac468e7d8c72a0438694504a50a
 fi
 [ "$FRONTEND_ID" = "$FRONTEND_PIN" ] || { echo "FRONTEND_DIR digest mismatch" >&2; exit 1; }
 if [ "$PURE" = 0 ]; then
