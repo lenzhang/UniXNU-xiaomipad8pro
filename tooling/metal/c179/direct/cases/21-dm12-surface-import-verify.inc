@@ -238,8 +238,11 @@ void planeSentinel(id<MTLDevice> device, id<MTLLibrary> shaders)
         [encoder endEncoding];
         finish(commands);
         const auto after = readStats();
+        // Five rows: the 16x4 store window would reach the following plane, so the pass renders into
+        // staging and a GPU copy job stores its 320 bytes back (dm-129).
         require(after.renders == before.renders + 1 && after.draws == before.draws + 1 &&
-                after.retired == before.retired + 1, "the sentinel render reached the engine and retired");
+                after.retired == before.retired + 2 && after.linearCopies > before.linearCopies,
+                "the sentinel render and its store copy reached the engine and retired");
         require(base[320] == 0x6d, "the render store claimed the following plane's sentinel byte");
         require(IOSurfaceGetUseCount(surface) == 0 && !IOSurfaceIsInUse(surface),
                 "the render pass left its IOSurface use count behind");
