@@ -310,6 +310,16 @@ class GtestRuns(Base):
                  '--storm', '0', env=env, check=0)
         st = collections.Counter(v['status'] for v in self.results(d).values())
         self.assertEqual(st, {'crash': 12, 'pass': 3})
+        # crashes far apart (each shard records more than 3 cases first) are no storm, even with --storm 1
+        spread = [f'Spread.{"Crash" if i % 6 == 5 else "Pass"}{i}' for i in range(18)]
+        spec2 = dict(self.spec, name='fake-spread', shard_size=8)
+        sp2 = self.tmp / 'fake-spread.json'
+        sp2.write_text(json.dumps(spec2))
+        d2 = self.tmp / 'spread'
+        self.cli('run', '--suite', sp2, '--target', 'mac', '--run-dir', d2, '--bin-root', self.tmp / 'bin', '--storm', '1',
+                 env={'FAKE_CASES': ','.join(spread)}, check=0)
+        st = collections.Counter(v['status'] for v in self.results(d2).values())
+        self.assertEqual(st, {'crash': 3, 'pass': 15})
 
     def test_10_gui_session(self):
         """--gui-session: list and shards go through the GUI wrapper with only the secret on stdin; the case file is put

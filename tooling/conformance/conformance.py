@@ -947,9 +947,10 @@ def cmd_run(args):
                 deferred, grp = [], suite.group(suite.norm(culprit)) if culprit else None
                 with qlock:
                     pending.extendleft(reversed(rest))
-                    if grp and args.storm:
+                    if grp and args.storm and len(recs) <= 3:
                         # a crash storm (one defect hit case after case, e.g. a device loss that aborts the process) costs a
-                        # process start per case: after --storm crashing shards the group's pending cases wait (deferred)
+                        # process start per case: after --storm crashing shards that recorded at most 3 cases, the group's
+                        # pending cases wait (deferred); crashes far apart in a big group are no storm
                         storms[grp] += 1
                         if storms[grp] >= args.storm:
                             deferred = [c for c in pending if suite.group(suite.norm(c)) == grp]
@@ -960,7 +961,7 @@ def cmd_run(args):
                 if deferred:
                     state.record([{'actual': c, 'case': suite.norm(c), 'shard': sid, 'status': 'deferred', 'ms': 0,
                                    'detail': f'crash storm: {storms[grp]} shards of {grp} crashed or hung'} for c in deferred])
-                    log(f'STORM {grp}: {storms[grp]} shards crashed or hung; {len(deferred)} pending cases deferred '
+                    log(f'STORM {grp}: {storms[grp]} short shards crashed or hung; {len(deferred)} pending cases deferred '
                         f'(run --retry-deferred --storm 0 to run them)')
                 counts = collections.Counter(r['status'] for r in recs)
                 log(f'{sid}: {len(shard)} cases rc={meta["rc"]} wd={meta["wd"]} {meta["elapsed"]} s '
@@ -1404,8 +1405,9 @@ def main(argv=None):
     p.add_argument('--shard-size', type=int)
     p.add_argument('--case-timeout', type=int)
     p.add_argument('--max-shards', type=int)
-    p.add_argument('--storm', type=int, default=4,
-                   help='defer the pending cases of a group after this many of its shards crashed or hung (0 = never)')
+    p.add_argument('--storm', type=int, default=8,
+                   help='defer the pending cases of a group after this many of its shards crashed or hung with at most 3 '
+                        'cases recorded (0 = never)')
     p.add_argument('--retry-deferred', action='store_true', help='run the cases a crash storm deferred (with --storm 0)')
     p.add_argument('--max-setup-failures', type=int, default=3,
                    help='stop when this many shards in a row end before their first case')
