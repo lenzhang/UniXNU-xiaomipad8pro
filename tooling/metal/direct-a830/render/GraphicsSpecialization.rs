@@ -152,6 +152,7 @@ fn translate_with_constants(
     consume: impl FnOnce(&AirStage, Option<&AirStage>) -> i32,
 ) -> Result<i32, String> {
     let budget = Budget::standard();
+    let vs_bytes = vs;
     let vs = library(vs)?.function(vertex).map_err(|e| e.to_string())?;
     if vs.info().stage != FunctionStage::Vertex {
         return Err("expected a vertex entry".into());
@@ -230,12 +231,12 @@ fn translate_with_constants(
     };
     match (fs.is_some(), pipeline.stages.as_slice()) {
         (true, [vs, fs]) => {
-            let vs = Translation::new(&pipeline, vs, Stage::Vertex, options.samples, options.amplification_count.max(1))?;
+            let vs = vertex_translation(&pipeline, vs, vs_bytes, options.samples, options.amplification_count.max(1))?;
             let fs = Translation::new(&pipeline, fs, Stage::Fragment, options.samples, options.amplification_count.max(1))?;
             Ok(consume(&vs.view(), Some(&fs.view())))
         }
         (false, [vs]) => {
-            let vs = Translation::new(&pipeline, vs, Stage::Vertex, options.samples, options.amplification_count.max(1))?;
+            let vs = vertex_translation(&pipeline, vs, vs_bytes, options.samples, options.amplification_count.max(1))?;
             Ok(consume(&vs.view(), None))
         }
         _ => Err("direct render requires linked VS/FS stages".into()),
