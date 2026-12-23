@@ -21,6 +21,10 @@ What it reads
   Direct   a pure Direct bundle (no Turnip ICD; owner 12-15 Direct-first): libpiano_a830_direct.dylib and the plugin
            executable carry the userland's own `piano-a830-uc-abi=N` (the same NativeAdrenoABI.h marker the open sends); every
            marker found must be the one version the KC answers.
+  perfctr  optional, never a refusal: the KC's `piano-a830-perfctr=N` (A830Perfctr.cpp: NativeAdrenoMethodPerfCounters, method
+           24, outside the ABI version) and the Direct dylib's `piano-a830-perfctr-client=N` (the per-pass profile). Reported
+           only: a client on a KC without the method gets kIOReturnUnsupported and keeps its profile off; a KC with it and an
+           old userland never sees the method.
 
 usage: check-gpu-abi-match.py --kc KC.bin --nam NativeAdrenoMetal.bundle [--header NativeAdrenoABI.h] [--allow-old-bridge] [--quiet]
        check-gpu-abi-match.py --kc KC.bin --dylib libvulkan_freedreno.dylib [--exe NativeAdrenoMetal]
@@ -35,6 +39,8 @@ import tempfile
 from pathlib import Path
 
 MARKER = re.compile(rb'piano-a830-uc-abi=(\d+)')
+PERFCTR_KC = re.compile(rb'piano-a830-perfctr=(\d+)')
+PERFCTR_CLIENT = re.compile(rb'piano-a830-perfctr-client=(\d+)')
 BRIDGE_SYM = re.compile(rb'_nmb_piano_purgeable_abi_(\d+)')
 LEGACY_V3_EVIDENCE = b'owned-parked'
 CMP_W8 = 0x7100011f          # SUBS WZR, W8, #imm12 (32-bit, no shift): imm12 in bits 10..21
@@ -155,7 +161,25 @@ def check_direct(kc, direct, exe=None, header=None, log=None):
         raise Refused(f'A830 ABI MISMATCH: the kernel collection answers user-client ABI v{kc_v} ({kc}) but the Direct userland '
                       f'speaks v{d_marks[0]} ({direct}): every Metal open would be refused and WindowServer would have no device. '
                       f'Rebuild the NativeAdrenoMetal bundle and the KC from one head.')
+    log(perfctr_line(read(kc), read(direct)))
     return kc_v
+
+
+def perfctr_line(kc_data, direct_data):
+    """The optional performance-counter method (never a refusal): what the KC offers and what the userland would ask for."""
+    offered = sorted({int(m) for m in PERFCTR_KC.findall(kc_data)})
+    asked = sorted({int(m) for m in PERFCTR_CLIENT.findall(direct_data)})
+    kc_says = f'offers v{",".join(map(str, offered))}' if offered else 'has no perf-counter method'
+    user_says = f'profile client v{",".join(map(str, asked))}' if asked else 'no profile client'
+    if asked and not offered:
+        verdict = 'the profile gets kIOReturnUnsupported and stays off'
+    elif asked and offered and not set(asked) & set(offered):
+        verdict = 'versions differ: the profile reports unsupported and stays off'
+    elif asked:
+        verdict = 'the profile can program counters'
+    else:
+        verdict = 'nothing calls the method'
+    return f'perfctr: KC {kc_says}, userland {user_says}: {verdict} (optional, not a refusal)'
 
 
 def bundle_files(bundle):
@@ -244,6 +268,22 @@ def self_test(legacy_kc=None, legacy_nam=None):
         for name in ('libpiano_a830_direct.dylib', 'NativeAdrenoMetal'):
             (d / 'Contents/MacOS' / name).write_bytes(b'\0' * 16 + b'piano-a830-uc-abi=5\0')
         expect('pure Direct bundle v5 (SubmitPins) vs a v6 KC', 'REFUSE', lambda: run(Path(tmp) / 'kc.bin', d, quiet=True))
+        (d / 'Contents/MacOS/libpiano_a830_direct.dylib').write_bytes(b'\0' * 16 + b'piano-a830-uc-abi=6\0')
+        for kc_extra, client, want in ((b'', b'', 'nothing calls the method'),
+                                       (b'', b'piano-a830-perfctr-client=1\0', 'stays off'),
+                                       (b'piano-a830-perfctr=1\0', b'', 'nothing calls the method'),
+                                       (b'piano-a830-perfctr=1\0', b'piano-a830-perfctr-client=1\0', 'can program counters')):
+            (Path(tmp) / 'kc.bin').write_bytes(b'\0' * 64 + b'piano-a830-uc-abi=6\0' + kc_extra)
+            (d / 'Contents/MacOS/libpiano_a830_direct.dylib').write_bytes(b'\0' * 16 + b'piano-a830-uc-abi=6\0' + client)
+            (d / 'Contents/MacOS/NativeAdrenoMetal').write_bytes(b'\0' * 16 + b'piano-a830-uc-abi=6\0')
+            name = f'perfctr KC {kc_extra[:-1].decode() or "-"} userland {client[:-1].decode() or "-"}'
+
+            def probe(want=want):
+                _, lines = run(Path(tmp) / 'kc.bin', d, quiet=True)
+                if not any(line.startswith('perfctr:') and want in line for line in lines):
+                    raise Refused('perfctr line missing or wrong')
+            expect(name, 'PASS', probe)
+        (Path(tmp) / 'kc.bin').write_bytes(b'\0' * 64 + b'piano-a830-uc-abi=6\0')
         (d / 'Contents/MacOS/libpiano_a830_direct.dylib').write_bytes(b'\0' * 16 + b'piano-a830-uc-abi=6\0')
         (d / 'Contents/MacOS/NativeAdrenoMetal').write_bytes(b'\0' * 16 + b'piano-a830-uc-abi=3\0')
         expect('pure Direct bundle whose plugin marker disagrees', 'REFUSE', lambda: run(Path(tmp) / 'kc.bin', d, quiet=True))
