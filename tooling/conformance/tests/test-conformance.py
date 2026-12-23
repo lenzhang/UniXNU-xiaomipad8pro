@@ -35,6 +35,7 @@ class Base(unittest.TestCase):
             flags += ['-fsanitize=address,undefined', '-fno-sanitize-recover=undefined']
         subprocess.run(['clang'] + flags + [str(TOOL / 'fake' / 'fake_suite.c'), '-o', str(cls.bin / 'fake_suite')], check=True)
         (cls.bin / 'cases.tsv').write_text(''.join(f'{c}\t--one {c}\n' for c in CASES))
+        (cls.bin / 'cases-link.tsv').symlink_to('cases.tsv')  # bundles hold symlinks (piglit's lib.dylib -> lib.0.dylib)
         wrapper = cls.tmp / 'fake-ssh.sh'
         wrapper.write_text('#!/bin/bash\n# fake ssh wrapper: WRAPPER PAD CMD runs CMD here\nshift\nexec /bin/bash -c "$1"\n')
         wrapper.chmod(0o755)

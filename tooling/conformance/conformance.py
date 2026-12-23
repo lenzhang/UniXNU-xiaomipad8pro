@@ -399,7 +399,7 @@ class SshTarget(Target):
             return 0
         log(f'push {sub}: {len(missing)} of {len(want)} files differ; sending')
         buf = io.BytesIO()
-        with tarfile.open(fileobj=buf, mode='w') as tf:
+        with tarfile.open(fileobj=buf, mode='w', dereference=True) as tf:  # a symlink (lib.dylib -> lib.0.dylib) goes as a file
             for rel in missing:
                 tf.add(str(local_dir / rel[2:]), arcname=rel[2:])
         dest = f'{self.root}/bin/{sub}'
