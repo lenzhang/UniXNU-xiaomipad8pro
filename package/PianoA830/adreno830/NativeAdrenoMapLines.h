@@ -257,6 +257,7 @@ static inline const char *NativeAdrenoSubmitWhyText(uint8_t why)
     case NativeAdrenoSubmitWhyQueueFull: return "queue full";
     case NativeAdrenoSubmitWhyOther: return "other";
     case NativeAdrenoSubmitWhyTransient: return "transient";
+    case NativeAdrenoSubmitWhyRecord: return "record";
     default: return "no reason recorded";
     }
 }
@@ -279,6 +280,9 @@ static inline int NativeAdrenoSubmitRefusalLine(char *line,size_t size,const Nat
         case NativeAdrenoSubmitWhyTransient:
             return snprintf(line,size,"submit refused: transient: %llu bytes charged, the job pins %llu (%u buffers)",u64(r.a),u64(r.b),
                             r.count);
+        case NativeAdrenoSubmitWhyRecord:
+            return snprintf(line,size,"submit refused: record: %llu bytes %s (%s): its size is not what its counts say, a count is past "
+                            "its bound or its bytes could not be read",u64(r.bytes),r.a?"out of line":"in band",status);
         default:
             return snprintf(line,size,"submit refused: %s: %s (%u buffers)",what,status,r.count);
         }
