@@ -222,6 +222,11 @@ struct RasterizerState {
     Winding front_face_winding = Winding::Clockwise;
     TriangleFillMode triangle_fill_mode = TriangleFillMode::Fill;
     DepthClipMode depth_clip_mode = DepthClipMode::Clip;
+    // The pipeline's clip space for z. Metal's is [0, w]. A vertex function from Apple's OpenGL renderer
+    // (GLSL) writes GL's raw z, whose space is [-w, w]: the renderer's viewport is (n + f) / 2 .. f, so
+    // window depth = znear + z * (zfar - znear) spans n .. f, and an Apple GPU clips such a pipeline at
+    // z = -w (Turnip's depth_clip_negative_one_to_one; freedreno's !clip_halfz).
+    bool negative_one_to_one = false;
     SampleCount sample_count = SampleCount::Count1;
     // Metal biases triangle primitives alone, and the encoder enables the bias
     // when the constant or the slope scale is nonzero.
@@ -344,6 +349,7 @@ struct RopRegisters {
     bool near_clip_disabled = false;
     bool far_clip_disabled = false;
     bool z_clamp = false;
+    bool zero_gb_scale_z = false;   // near plane at z = 0 (Metal); clear: z = -w (OpenGL)
     HwPolygonMode polygon_mode = HwPolygonMode::Points;
     float offset_scale = 0.0f;
     float offset_offset = 0.0f;

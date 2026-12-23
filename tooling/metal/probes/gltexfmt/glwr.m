@@ -56,7 +56,7 @@ static const char* const kModes[] = {
     "tile-ios-d24-full", "tile-ios-d24-scis", "tile-ios-d24s8-full", "tile-ios-d24s8-scis", "tile-ios-d32f-full",
     "tile-ios-d32f-scis", "tile-tex-d24-scis-big", "tile-ios-d24s8-scis-big", "tile-ios-d24s8-scis-shared",
     "copy-bgra8", "copy-r8", "dual", "ivec4", "rect-sample", "seq-blendon", "seq-blendon-opaque", "seq-blendzero",
-    "seq-uniforms", "seq-mask", "seq-always", "seq-sacrifice", "seq-prog"};
+    "seq-uniforms", "seq-mask", "seq-always", "seq-sacrifice", "seq-prog", "depth-ndc"};
 
 static CGLContextObj gContext;
 
@@ -760,6 +760,60 @@ static int runSeq(const char* mode)
     return finish(mode, compare(got, want, 64, 64), 64, extra);
 }
 
+// ------------------------------------------------------------------------------------------------ clip space
+// GL's clip space: a quad at clip z (w = 1) over a GL_DEPTH_COMPONENT32F target cleared to 0.75, GL_ALWAYS,
+// glDepthRange(0, 1). GL keeps -1 <= z <= 1 and stores (z + 1) / 2; past that it clips (WebRender draws every
+// primitive after the first at a negative z). Each row: drawn or not, and the stored depth.
+static int runDepthNdc(const char* mode)
+{
+    static const float zs[] = {-1.5f, -1.0f, -0.6f, -0.2f, 0.0f, 0.4f, 1.0f, 1.5f};
+    GLuint tex = 0, rb = 0, fbo = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glGenRenderbuffers(1, &rb);
+    glBindRenderbuffer(GL_RENDERBUFFER, rb);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT32F, 4, 4);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rb);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE || !quadProgram(0))
+        return setupError(mode, "setup");
+    glViewport(0, 0, 4, 4);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_ALWAYS);
+    glDepthMask(GL_TRUE);
+    static const float green[4] = {0, 255, 0, 255};
+    // A row is a "pixel" of the check: got / want are (drawn 255 or 0, depth x 255, 0, 255).
+    Check c = {0, sizeof zs / sizeof zs[0], sizeof zs / sizeof zs[0], {0}, {0}};
+    char extra[256];
+    int n = snprintf(extra, sizeof extra, " d=");
+    for (unsigned i = 0; i < sizeof zs / sizeof zs[0]; ++i) {
+        glClearColor(1, 0, 0, 1);
+        glClearDepth(0.75);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        // quad() takes the window depth d and writes clip z = 2d - 1.
+        quad(4, 4, 0, 0, 4, 4, (zs[i] + 1.0f) * 0.5f, green);
+        unsigned char px[4];
+        float depth = 0;
+        glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        glReadPixels(1, 1, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+        const int inside = zs[i] >= -1.0f && zs[i] <= 1.0f;
+        const int drawn = px[0] == 0 && px[1] == 255;
+        const float want = inside ? (zs[i] + 1.0f) * 0.5f : 0.75f;
+        if ((drawn != inside || fabsf(depth - want) > 1e-4f) && !c.bad++) {
+            c.first = i;
+            const unsigned char got[4] = {drawn ? 255 : 0, (unsigned char)lrintf(depth * 255.0f), 0, 255};
+            const unsigned char exp[4] = {inside ? 255 : 0, (unsigned char)lrintf(want * 255.0f), 0, 255};
+            memcpy(c.got, got, 4);
+            memcpy(c.want, exp, 4);
+        }
+        n += snprintf(extra + n, sizeof extra - (size_t)n, "%s%s%.3f", i ? "/" : "", drawn ? "" : "x", depth);
+    }
+    return finish(mode, c, 8, extra);
+}
+
 int main(int argc, char** argv)
 {
     const size_t n = sizeof kModes / sizeof kModes[0];
@@ -788,5 +842,7 @@ int main(int argc, char** argv)
         return runIvec4(mode);
     if (!strncmp(mode, "seq-", 4))
         return runSeq(mode);
+    if (!strcmp(mode, "depth-ndc"))
+        return runDepthNdc(mode);
     return runRectSample(mode);
 }

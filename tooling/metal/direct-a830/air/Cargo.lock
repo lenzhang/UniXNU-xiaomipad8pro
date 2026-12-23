@@ -93,6 +93,7 @@ name = "piano-a830-air"
 version = "0.1.0"
 dependencies = [
  "metal2vulkan",
+ "metal2vulkan-air",
 ]
 
 [[package]]

@@ -11,6 +11,8 @@ path = "air.rs"
 
 [dependencies]
 metal2vulkan = { path = "../translator/crates/metal2vulkan", default-features = false }
+# The AIR front end itself: a vertex module's language (gfx/air.rs, negative_one_to_one).
+metal2vulkan-air = { path = "../translator/crates/metal2vulkan-air", default-features = false }
 
 # Cargo hashes the absolute package URL of path dependencies outside the
 # workspace into the symbol-mangling metadata (-C metadata), which embeds the
