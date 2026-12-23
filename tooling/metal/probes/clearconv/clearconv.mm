@@ -98,6 +98,7 @@ int main()
             {"a1bgr5unorm", MTLPixelFormatA1BGR5Unorm, 2, false, {5, 1}},
             {"abgr4unorm", MTLPixelFormatABGR4Unorm, 2, false, {4}},
             {"bgr10xr", MTLPixelFormatBGR10_XR, 4, false, {}},
+            {"bgr10xrsrgb", MTLPixelFormatBGR10_XR_sRGB, 4, false, {}},
             {"r16float", MTLPixelFormatR16Float, 2, false, {}},
             {"rg11b10float", MTLPixelFormatRG11B10Float, 4, false, {}},
             {"rgb9e5float", MTLPixelFormatRGB9E5Float, 4, false, {}},

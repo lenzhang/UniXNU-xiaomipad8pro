@@ -1541,7 +1541,7 @@ void brsp_live_ablation(std::span<const uint8_t> library)
                    l.find(" mode=blit size=2000x16 draws=0 pipelines=none ") != std::string::npos &&
                    l.find(" path=linear-repack:copy2d ops=1 bytes=32000 ") != std::string::npos &&
                    l.find(blit_addrs) != std::string::npos &&
-                   l.find(" pitch=2000/2048 chunks=1 ib_dwords=109 manifest=4/4 ") != std::string::npos &&
+                   l.find(" pitch=2000/2048 chunks=1 ib_dwords=111 manifest=4/4 ") != std::string::npos &&
                    l.find(" at_start_us=900000000 at_end_us=900000350") != std::string::npos;
         }), "blit submit line carries size, path, ops, bytes, src/dst, pitch, chunks, ib_dwords, the access record, and monotonic at_us");
         require(std::ranges::any_of(lines, [](const std::string& l) {

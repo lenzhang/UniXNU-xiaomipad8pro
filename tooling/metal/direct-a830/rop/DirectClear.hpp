@@ -63,22 +63,31 @@ inline uint32_t pack_depth_unorm(double z, unsigned bits)
 }
 
 // The XR sampler decodes color = (code - 384) / 510, so an extended-range
-// clear stores the biased 10-bit code rather than ordinary UNORM bits. Metal
-// rounds the float to binary16, then the code to nearest even; NaN is 0.
-inline uint32_t pack_xr(double value)
+// clear stores the biased 10-bit code rather than ordinary UNORM bits,
+// rounded to the nearest even code; NaN is 0.
+inline uint32_t xr_code(double value)
 {
     if (std::isnan(value)) return 384;
-    const double half = double(_Float16(narrow(value)));
-    return uint32_t(std::clamp(std::nearbyint(half * 510 + 384), 0., 1023.));
+    return uint32_t(std::clamp(std::nearbyint(value * 510 + 384), 0., 1023.));
 }
 
-// The standard sRGB EOTF, applied to the float of an _sRGB clear's RGB
-// components. Apple's own encode differs from this exact curve by one code
-// at about 1% of the values (51 of 5,095 RGBA8 samples): not modelled.
+// A linear XR clear: Metal rounds the float to binary16 first. The _sRGB
+// components take xr_code(pack_eotf(v)) without that step.
+inline uint32_t pack_xr(double value)
+{
+    return xr_code(std::isnan(value) ? value : double(_Float16(narrow(value))));
+}
+
+// The standard sRGB encode, applied to the float of an _sRGB clear's RGB
+// components and mirrored for negative values (BGR10_XR_sRGB clears -0.5 to
+// code 9). Apple's own curve differs from this exact one by one code at a
+// few per cent of the values (51 of 5,095 RGBA8 samples, 219 of 6,066 XR
+// channels): not modelled.
 inline double pack_eotf(double value)
 {
-    value = std::isnan(value) ? value : double(narrow(value));
-    return value <= .0031308 ? 12.92 * value : 1.055 * std::pow(value, 1. / 2.4) - .055;
+    if (std::isnan(value)) return value;
+    const double x = std::fabs(double(narrow(value)));
+    return std::copysign(x <= .0031308 ? 12.92 * x : 1.055 * std::pow(x, 1. / 2.4) - .055, value);
 }
 
 inline uint32_t depth_clear(tex::Format format, double z, uint32_t stencil)
@@ -140,15 +149,15 @@ inline ClearWords pack_clear(tex::Format format, std::array<double, 4> c)
         // The swap=1 surface takes logical RGBA; RB places B, G and R in
         // memory and the alpha expand bits stay zero.
         if (format == F::bgr10_xr_srgb)
-            for (unsigned i = 0; i < 3; ++i)
-                c[i] = pack_eotf(c[i]);
+            return {xr_code(pack_eotf(c[0])) | (xr_code(pack_eotf(c[1])) << 10) |
+                    (xr_code(pack_eotf(c[2])) << 20)};
         return {pack_xr(c[0]) | (pack_xr(c[1]) << 10) | (pack_xr(c[2]) << 20)};
     case F::bgra10_xr: case F::bgra10_xr_srgb:
         // 16-bit lanes hold B, G, R and A left-aligned at bit 6; swap 0 keeps
         // the logical order in memory.
         if (format == F::bgra10_xr_srgb)
-            for (unsigned i = 0; i < 3; ++i)
-                c[i] = pack_eotf(c[i]);
+            return {(xr_code(pack_eotf(c[2])) << 6) | (xr_code(pack_eotf(c[1])) << 22),
+                    (xr_code(pack_eotf(c[0])) << 6) | (pack_xr(c[3]) << 22)};
         return {(pack_xr(c[2]) << 6) | (pack_xr(c[1]) << 22),
                 (pack_xr(c[0]) << 6) | (pack_xr(c[3]) << 22)};
     default: break;
