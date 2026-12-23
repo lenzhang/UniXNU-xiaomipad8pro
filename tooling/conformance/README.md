@@ -73,14 +73,30 @@ expectation rows that now pass (FIXED) or match nothing (stale).
 * None of these exercises the display path, power states, long-run residency pressure or multi-process GPU sharing; the
   kext counters per shard only show that a fault happened, not where.
 
+## Suites
+
+| spec | suite | cases | notes |
+|---|---|---|---|
+| `metalmatrix.json` | our Metal matrix | 1,438 | seconds; image-exact; `attach.*` and `iosurf.*` port the host bundle's attachment/IOSurface scenarios |
+| `dawn-end2end.json` | Dawn `dawn_end2end_tests` (Metal) | 17,325 | adapter names normalized to `Metal_GPU` |
+| `angle-gles2.json`, `angle-gles3.json` | ANGLE (Metal) dEQP-GLES2/3 | 17,165 / 44,8xx | NotSupported arrives as OK after "Not supported!" (`skip_marker`) |
+| `angle-end2end.json` | ANGLE end2end (Metal parameterizations) | 12,425 | |
+| `glcts-gl41.json` | Khronos GL CTS KHR-GL41 on CGL | 2,136 | Apple's GL over the device's Metal; needs the state-reset patch |
+| `vk-cts-sel1.json` | Vulkan CTS over MoltenVK, 13 groups | 141,555 | about 2/3 NotSupported on the Mac (MoltenVK); use `--oracle-select DIR:pass,fail` on a tablet |
+
 ## Night run (lead)
 
+`night.sh PAD WORK [SUITE ...]` runs the suites one after another against their newest Mac oracle
+(`WORK/oracle/SUITE-mac-r*`): run (resumable), report, triage of the NEW groups, report again. GUI-DOWN ends the night at once
+(exit 4); a resumable stop (wait limit, setup failure) moves on to the next suite, and calling `night.sh` again continues every
+suite where it stopped. Default order: metalmatrix, dawn-end2end, angle-gles2, angle-gles3, angle-end2end, glcts-gl41,
+vk-cts-sel1 (the last with `--oracle-select ORACLE:pass,fail`).
+
 ```
-export CONFORMANCE_WORK=/Volumes/<ssd>/gpu-conformance-1223 CF=tooling/conformance
-python3 $CF/conformance.py run --suite $CF/suites/dawn-end2end.json --target pad2 \
-  --run-dir $CONFORMANCE_WORK/runs/dawn-end2end-pad2-night --bin-root $CONFORMANCE_WORK/bin --max-hold-min 0 --max-wait-min 30
-python3 $CF/conformance.py report --oracle $CONFORMANCE_WORK/oracle/dawn-end2end-mac-r2 \
-  --run $CONFORMANCE_WORK/runs/dawn-end2end-pad2-night --expectations $CF/expectations/dawn-end2end.txt
-python3 $CF/conformance.py triage --suite $CF/suites/dawn-end2end.json --target pad2 \
-  --run-dir $CONFORMANCE_WORK/runs/dawn-end2end-pad2-night
+tooling/conformance/night.sh pad2 /Volumes/<ssd>/gpu-conformance-1223                      # all suites, no hold limit
+CONFORMANCE_NIGHT_ARGS="--max-hold-min 15" tooling/conformance/night.sh pad2 /Volumes/<ssd>/gpu-conformance-1223 metalmatrix
 ```
+
+Exit status of `conformance.py run`: 0 complete, 2 stopped and resumable (wait limit, max shards, setup failure), 4 GUI-DOWN
+(`RUN_DIR/GUI-DOWN` names the shard). `report` exits 3 when there are NEW groups; its `report.md` has one row per group with
+the class, signature, GPU events, first driver line and the smallest reproducing case list (`G###.repro`).

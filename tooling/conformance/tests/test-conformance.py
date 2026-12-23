@@ -234,6 +234,31 @@ class GtestRuns(Base):
         self.assertTrue(env['PIANO_ALT_NAM_EXEC'].endswith('/bin/_cand/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal'))
         self.assertEqual(self.results(d)['Fake.Pass1/Metal_GPU']['status'], 'pass')
 
+    def test_8_night_script(self):
+        """night.sh: run, report, triage, report against the newest oracle; summary names the NEW differences"""
+        w = self.tmp / 'nightwork'
+        (w / 'oracle').mkdir(parents=True)
+        specs = self.tmp / 'nightspecs'
+        specs.mkdir()
+        (specs / 'fake-gtest.json').write_text(json.dumps(self.spec))
+        self.cli('run', '--suite', specs / 'fake-gtest.json', '--target', 'mac', '--run-dir', w / 'oracle' / 'fake-gtest-mac-r1',
+                 '--bin-root', self.tmp / 'bin', check=0)
+        (w / 'bin').symlink_to(self.tmp / 'bin')
+        env = dict(self.env, CONFORMANCE_SUITES=str(specs), FAKE_ADAPTER='Piano_A830_Direct',
+                   CONFORMANCE_NIGHT_ARGS=f'--max-hold-min 0 --no-busy-check --pad-root {self.tmp / "padroot3"}',
+                   CONFORMANCE_RUN_ARGS='--no-log --env FAKE_ROLE=pad')
+        p = subprocess.run(['/bin/bash', str(TOOL / 'night.sh'), 'pad3', str(w), 'fake-gtest', 'missing-suite'], capture_output=True,
+                           env=env, timeout=600)
+        out = p.stdout.decode()
+        self.assertEqual(p.returncode, 0, out[-3000:] + p.stderr.decode()[-2000:])
+        self.assertIn('night: fake-gtest: NEW differences', out)
+        self.assertIn('night: missing-suite: no oracle', out)
+        run = w / 'runs' / 'fake-gtest-pad3-night'
+        self.assertTrue((run / 'triage.jsonl').exists())
+        rep = json.loads((run / 'report' / 'report.json').read_text())
+        self.assertTrue(any(g['solo_tried'] for g in rep['groups']))
+        self.assertFalse((self.tmp / 'locks' / 'pad3.lock').exists())
+
 class OtherKinds(Base):
     def test_deqp(self):
         """dEQP kind: host-made case list file, caselist + qpa log per shard, crash culprit from the open qpa record."""
