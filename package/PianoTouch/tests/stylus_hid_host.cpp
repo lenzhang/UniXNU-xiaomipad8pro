@@ -350,7 +350,7 @@ static void testHandoff()
   expectPen(entry, {14, 95}, {kInRange, 0, 0, 0, 0}, true);
   NativeOut cancelled{};
   if (entry.cancelTouches) nativeCancel(touch, cancelled);
-  CHECK(touch.cancels == 1 && nativeIdle(touch) && cancelled.count == 2);
+  CHECK(touch.cancels == 2 && nativeIdle(touch) && cancelled.count == 2 && nativeBalanced(touch));
   for (const unsigned offset : {1, 7}) {
     CHECK(cancelled.report[0][offset] == (kSlotValid | kSlotTip | kSlotInRange | kSlotUntouch));
     CHECK(cancelled.report[1][offset] == kSlotValid);

@@ -10,6 +10,10 @@
 // - A palm never takes a slot; a followed finger that turns palm (TouchTrack.h makes palms sticky) cancels every touch: one report with
 //   tip and Untouch on each touching slot (IOHIDEventDriver's cancel), then one releasing them; then nothing until every contact is up.
 // - nativeCancel (frames lost, a stalled contact, the display off, a system sleep): the same cancel and release for whatever is touching.
+// - nativeFrame routes a frame only while touch is accepted; a frame arriving when it is not (the system off, the display off, the
+//   panel parked) cancels whatever is live and opens nothing. nativeSourceEnd (the end of an injected script) lifts every contact.
+// - The counters are per contact: every touch that went down ends exactly once, lifting (ups) or cancelled (cancels), so
+//   downs = ups + cancels + the slots touching now (nativeBalanced) after every frame and every cancel (W-181).
 // - Positions: the contacts as touches() gives them (the rotated desktop, pixels) scaled over the desktop's size, or (axes = panel)
 //   the panel's own pixels over kPanelW x kPanelH: a runtime choice until the run shows which frame BackBoard maps (NATIVE-TOUCH.md
 //   gate 17).
@@ -49,6 +53,7 @@ struct NativeRouter {
   NativeSlotRec slot[kScreenSlots];
   bool blocked = false;        // after a cancel: nothing until every contact is up
   bool panelAxes = false;
+  // downs, ups, cancels: touches (contacts), not reports or events; palms: palm cancels (events); full: contacts with no slot
   uint32_t reports = 0, downs = 0, ups = 0, cancels = 0, palms = 0, full = 0, maxFingers = 0;
 };
 
@@ -76,6 +81,20 @@ inline bool nativeIdle(const NativeRouter &r)
   return true;
 }
 
+// The touches down now (each will end once: a lift or a cancel).
+inline unsigned nativeOpen(const NativeRouter &r)
+{
+  unsigned n = 0;
+  for (const NativeSlotRec &s : r.slot) n += s.state == NativeSlotState::touching;
+  return n;
+}
+
+// Every touch that went down has ended exactly once or is down now.
+inline bool nativeBalanced(const NativeRouter &r)
+{
+  return r.downs == r.ups + r.cancels + nativeOpen(r);
+}
+
 namespace detail {
 inline void note(NativeOut &o, NativeNoteKind k, unsigned slot, const NativeSlotRec &s)
 {
@@ -87,22 +106,23 @@ inline void emit(NativeRouter &r, NativeOut &o, const ScreenSlot slots[kScreenSl
   screenReport(slots, o.report[o.count++]);
   ++r.reports;
 }
-// The two reports of a cancel: tip + Untouch on every touching slot, then all of them released; every slot free afterwards.
+// The two reports of a cancel: tip + Untouch on every touching slot, then all of them released; every slot free afterwards. Each
+// touching slot is one cancel (until 2026-12-24 one cancel was counted per call, so two fingers cancelled together read as one: W-181).
 inline void cancelAll(NativeRouter &r, NativeOut &o)
 {
   ScreenSlot a[kScreenSlots] = {}, b[kScreenSlots] = {};
-  bool any = false;
+  unsigned touching = 0;
   for (unsigned s = 0; s < kScreenSlots; ++s) {
     NativeSlotRec &k = r.slot[s];
     if (k.state != NativeSlotState::touching) continue;
-    any = true;
+    ++touching;
     a[s] = ScreenSlot{uint8_t(kSlotTip | kSlotInRange | kSlotValid | kSlotUntouch), uint8_t(s + 1), k.x, k.y};
     b[s] = ScreenSlot{uint8_t(kSlotValid), uint8_t(s + 1), k.x, k.y};
     note(o, NativeNoteKind::cancel, s, k);
   }
   for (NativeSlotRec &k : r.slot) k = NativeSlotRec{};
-  if (!any) return;
-  ++r.cancels;
+  if (!touching) return;
+  r.cancels += touching;
   emit(r, o, a);
   emit(r, o, b);
 }
@@ -190,6 +210,26 @@ inline void nativeUpdate(NativeRouter &r, const NativeContact *c, unsigned n, in
   for (const NativeSlotRec &k : r.slot) touching += k.state == NativeSlotState::touching;
   if (touching > r.maxFingers) r.maxFingers = touching;
   if (send) detail::emit(r, o, out);
+}
+
+inline void nativeTrackFrame(NativeRouter &r, const Tracker &tr, uint32_t rotation, NativeOut &o);
+
+// A frame for the touch screen (PianoTouch.cpp touches()): routed while touch is accepted; otherwise (the system off, the display off,
+// the panel parked: what lost() already ended) whatever is live is cancelled and nothing opens, whatever contacts the frame holds.
+inline void nativeFrame(NativeRouter &r, const Tracker &tr, uint32_t rotation, bool accepting, NativeOut &o)
+{
+  if (!accepting) {
+    nativeCancel(r, o);
+    return;
+  }
+  nativeTrackFrame(r, tr, rotation, o);
+}
+
+// The frames' source ends (an injected script played out): every contact lifts and every live touch is sent lifting once.
+inline void nativeSourceEnd(NativeRouter &r, Tracker &tr, uint32_t rotation, NativeOut &o)
+{
+  trackerLift(tr);
+  nativeTrackFrame(r, tr, rotation, o);
 }
 
 inline void nativeTrackFrame(NativeRouter &r, const Tracker &tr, uint32_t rotation, NativeOut &o)

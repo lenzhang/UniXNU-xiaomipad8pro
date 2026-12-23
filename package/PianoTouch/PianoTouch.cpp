@@ -494,6 +494,7 @@ class PianoTouch : public IOService {
   NativeRouter fNative;
   volatile int fAxesWant = -1;
   volatile uint32_t fNativeSent = 0, fNativeErrors = 0;
+  uint32_t fNativeUnbalanced = 0;   // frames or cancels after which downs != ups + cancels + open (W-181; under fScreenLock)
   uint32_t fNativeLines = 0;
   const char *volatile fNativeDriver = "none";
   volatile int fNativeDispInt = -1, fNativeBuiltIn = -1, fNativeCollection = -1;
@@ -623,6 +624,9 @@ class PianoTouch : public IOService {
   FrameResult frame(uint32_t readUs);
   void contacts(uint64_t now);
   void touches(uint64_t now);
+  void endInjected(uint64_t now);
+  bool touchAccepting() const;
+  void nativeCheck(const char *where);
   void lost(uint64_t now);
   bool inputQuiescing() const;
   void burst(uint64_t now, bool busy, bool end = false);
@@ -1474,8 +1478,9 @@ void PianoTouch::touches(uint64_t now)
   }
   if (fScreen) {
     NativeOut no;
-    nativeTrackFrame(fNative, fTracker, fRotation.shown, no);
+    nativeFrame(fNative, fTracker, fRotation.shown, touchAccepting(), no);   // not accepting: cancels what is live, opens nothing
     deliverNative(no);
+    nativeCheck("frame");
   } else if (fScreenInputBusy && fScreenReplacing) {
     fNative.blocked = true;   // the fingers on the glass while the screen is replaced: none of them once it is back
   }
@@ -1675,6 +1680,7 @@ void PianoTouch::nativeStatus(char *out, size_t size)
          fNativeCollection, fNativePage, fNativeUsage);
   append(out, size, used, " reports=%u errors=%u downs=%u ups=%u cancels=%u palms=%u full=%u maxfingers=%u rotation=%u", fNativeSent,
          fNativeErrors, fNative.downs, fNative.ups, fNative.cancels, fNative.palms, fNative.full, fNative.maxFingers, fRotation.shown);
+  append(out, size, used, " open=%u unbalanced=%u", nativeOpen(fNative), fNativeUnbalanced);
   append(out, size, used, " uuid=%s uuidsrc=%s uuidservice=%d republishes=%u dropped=%u deferred=%u", fNativeUuid[0] ? fNativeUuid : "none",
          fNativeUuidSource, fNativeUuidOnService, fNativeRepublishes, fNativeDropped,
          __atomic_load_n(&fNativeDeferredMs, __ATOMIC_RELAXED) ? 1u : 0u);
@@ -1707,8 +1713,45 @@ void PianoTouch::lost(uint64_t now)
     NativeOut no;
     nativeCancel(fNative, no);
     if (fScreen) deliverNative(no);
+    nativeCheck("cancel");
     IOLockUnlock(fScreenLock);
   }
+}
+
+// Touch goes to macOS only while the system is on, the display on (fPower) and the panel not parked; a frame arriving otherwise opens
+// nothing (TouchNative.h nativeFrame).
+bool PianoTouch::touchAccepting() const
+{
+  return fPower.reporting() && !inputQuiescing();
+}
+
+// The counters' invariant after every frame and every cancel (the caller owns fScreenLock): each touch that went down has ended once
+// (a lift or a cancel) or is down now. A violation is a driver bug: logged (the first five) and counted in the status (unbalanced=).
+void PianoTouch::nativeCheck(const char *where)
+{
+  if (nativeBalanced(fNative)) return;
+  if (++fNativeUnbalanced <= 5)
+    note("native: INVARIANT broken after a %s: downs %u != ups %u + cancels %u + down now %u", where, fNative.downs, fNative.ups,
+         fNative.cancels, nativeOpen(fNative));
+}
+
+// An injected script played out: every contact it left lifts, every live touch is sent lifting once (TouchNative.h nativeSourceEnd); if
+// touch is no longer accepted, lost() cancels instead.
+void PianoTouch::endInjected(uint64_t now)
+{
+  if (!trackerLive(fTracker) && nativeIdle(fNative)) return;
+  if (!fScreenLock || !touchAccepting()) {
+    lost(now);
+    return;
+  }
+  IOLockLock(fScreenLock);
+  NativeOut no;
+  nativeSourceEnd(fNative, fTracker, fRotation.shown, no);
+  if (fScreen) deliverNative(no);
+  nativeCheck("script end");
+  fScreenInputBusy = false;
+  IOLockUnlock(fScreenLock);
+  contacts(now);
 }
 
 bool PianoTouch::inputQuiescing() const
@@ -2272,7 +2315,7 @@ void PianoTouch::serve()
       // leaving raw status on, as in the normal idle path. The next pass checks power before touching SPI.
       fPin.mask();
       if (gArgs.mode == kIdleOpMode && !reDoze.pending() && storm.reDozeDue(pass, lastInteraction) &&
-          fWake.now() == panelWakeSeen && !inputQuiescing()) {
+          fWake.now() == panelWakeSeen && !inputQuiescing() && !liveContact()) {   // never under a touch (W-181)
         storm.reDozed = true;
         __atomic_add_fetch(&fReDozes, 1u, __ATOMIC_RELAXED);
         if (sendHostCommand(fChip, kCmdOpMode, kIdleOpMode) == kOk) reDoze.sent(nowMs());
@@ -2379,7 +2422,7 @@ void PianoTouch::playInject(const MatrixConfig &mc)
   const uint64_t t0 = nowMs();
   uint32_t frames = 0;
   auto interrupt = [&](uint64_t now) {
-    if (!inputQuiescing() && displayState(now) != 0) return false;
+    if (touchAccepting() && displayState(now) != 0) return false;
     lost(now);
     ++fInjectRefused;
     snprintf(fInjectStatus, sizeof fInjectStatus, "interrupted by touch power transition");
@@ -2412,6 +2455,7 @@ void PianoTouch::playInject(const MatrixConfig &mc)
     fLastReadMs = now;
     ++frames;
   }
+  endInjected(nowMs());   // the source ends: nothing it opened stays down (W-181)
   ++fInjectPlayed;
   snprintf(fInjectStatus, sizeof fInjectStatus, "played %u: %u frames in %llu ms; touches down %u, up %u, cancels %u, palms %u, "
            "native reports %u", fInjectPlayed, frames, (unsigned long long)(nowMs() - t0), fNative.downs - downs, fNative.ups - ups,

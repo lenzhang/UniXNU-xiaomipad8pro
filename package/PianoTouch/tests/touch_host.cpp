@@ -927,6 +927,7 @@ struct Pipeline {
   uint16_t counter = 0;
   uint64_t now = 100000;
   uint32_t rotation = 0, frame = 0;
+  bool accepting = true;   // touchAccepting(): fPower.reporting() && !inputQuiescing()
   struct Sent {
     std::vector<uint8_t> report;
     uint32_t frame;
@@ -952,6 +953,7 @@ struct Pipeline {
   }
   void update(const MatrixPoint *points, unsigned count)
   {
+    if (!accepting) return;   // frame(): a decoded frame while touch is not accepted goes no further than the reference
     stall.decoded(now, count);
     trackerUpdate(tr, points, count, now);
     route(now);
@@ -960,8 +962,9 @@ struct Pipeline {
   {
     for (unsigned i = 0; i < tr.noteCount; ++i) trackNotes.push_back(tr.notes[i]);
     NativeOut o;
-    nativeTrackFrame(nat, tr, rotation, o);
+    nativeFrame(nat, tr, rotation, accepting, o);
     take(o);
+    CHECK(nativeBalanced(nat));   // nativeCheck("frame")
   }
   void step(const std::vector<Spot> &spots, uint64_t dtMs = 8)
   {
@@ -983,6 +986,7 @@ struct Pipeline {
     NativeOut o;
     nativeCancel(nat, o);
     take(o);
+    CHECK(nativeBalanced(nat));   // nativeCheck("cancel")
   }
   unsigned noted(NativeNoteKind k) const
   {
@@ -1271,6 +1275,52 @@ static void testCorruptFramesDuringContact()
   }
   CHECK(g.clean() && g.nat.cancels == 1 && g.nat.ups == 0 && !g.sent.empty());
   CHECK(g.stall.action(false, lastDecoded + kStallMs) == StallAction::none);
+}
+
+// W-181 through the real report path (decoded matrix frames, the tracker, the router): 2, 3, 5 and 10 fingers down at a system sleep,
+// a display off and a panel park. Each touch ends once (a cancel), the last report holds no tip and no range in any of the ten slots,
+// the counters balance, and frames that arrive after the transition (the fingers still there) open nothing and send nothing.
+static void testRealPathTransitions()
+{
+  struct Case { const char *what; bool systemOff; int display; bool hold; };
+  const Case cases[] = {{"system sleep", true, 1, false}, {"display off", false, 0, false}, {"panel park", false, 1, true}};
+  for (unsigned n : {2u, 3u, 5u, 10u})
+    for (const Case &k : cases) {
+      Pipeline g;
+      TouchPower power;
+      std::vector<Spot> spots;
+      for (unsigned i = 0; i < n; ++i) spots.push_back(finger(200 + 300 * i, 900));
+      g.hold(spots, 6);
+      CHECK(g.nat.downs == n && nativeOpen(g.nat) == n);
+      const PowerStep step = power.step(k.systemOff, k.display, k.hold);
+      CHECK(powerEndsTouches(step));
+      g.lose();
+      g.accepting = power.reporting();
+      if (g.nat.cancels != n) std::printf("  real path, %s, %u fingers: cancels %u\n", k.what, n, g.nat.cancels);
+      CHECK(!g.accepting && g.nat.cancels == n && g.nat.ups == 0 && nativeOpen(g.nat) == 0 && nativeBalanced(g.nat));
+      CHECK(g.sent.size() >= 2);
+      if (g.sent.size() >= 2) {
+        const std::vector<uint8_t> &cancel = g.sent[g.sent.size() - 2].report, &release = g.sent.back().report;
+        unsigned untouched = 0;
+        for (unsigned s = 0; s < kScreenSlots; ++s) {
+          const uint8_t a = cancel[1 + kScreenSlotBytes * s], b = release[1 + kScreenSlotBytes * s];
+          untouched += (a & (kSlotTip | kSlotUntouch)) == (kSlotTip | kSlotUntouch);
+          CHECK(!(b & (kSlotTip | kSlotInRange)));   // every slot released: no tip, no range
+        }
+        CHECK(untouched == n);
+      }
+      const size_t sent = g.sent.size();
+      g.hold(spots, 4);   // the fingers still there: dropped before the tracker
+      CHECK(g.sent.size() == sent && g.nat.downs == n && trackerLive(g.tr) == 0 && g.clean());
+      const PowerStep again = power.step(true, k.display, k.hold);   // two transitions in a row
+      if (powerEndsTouches(again)) g.lose();
+      CHECK(g.sent.size() == sent && g.nat.cancels == n);
+      CHECK(power.step(false, 1) != PowerStep::none && power.reporting());
+      g.accepting = true;
+      g.hold(spots, 4);
+      g.none();
+      CHECK(g.nat.downs == 2 * n && g.nat.ups == n && g.nat.cancels == n && g.clean() && nativeBalanced(g.nat));
+    }
 }
 
 static void testSilentContactStall()
@@ -1997,6 +2047,7 @@ int main(int argc, char **argv)
   testPower();
   testCorruptFramesDuringContact();
   testSilentContactStall();
+  testRealPathTransitions();
   testClock();
   testPace();
   testActiveAfterLift();

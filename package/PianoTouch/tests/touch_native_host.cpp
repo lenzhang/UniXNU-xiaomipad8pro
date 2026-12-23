@@ -17,7 +17,11 @@
 //   - touches()'s route and lock (one acquire, one release a frame); every active finger a screen slot, nothing cancelled when a
 //     second finger joins (the 12-24 boot's mix: 45 two-finger gestures, 67 one-finger touches: downs = ups, cancels 0); ten
 //     contacts, the eleventh counted; lift before reuse; sleep, display off and a closed cover cancel the live touches
-//     (powerEndsTouches); TouchInject.h's scripts parsed (errors at the right character), interpolation, palm areas.
+//     (powerEndsTouches); TouchInject.h's scripts parsed (errors at the right character), interpolation, palm areas;
+//   - W-181: every touch that went down ends exactly once (a lift or a cancel) at every transition, with 2, 3, 5 and 10 fingers down
+//     (system sleep, display off, panel park), in the middle of a multi-contact change, twice in a row, with frames arriving after it
+//     (nothing opens), through an injected script interrupted by a transition and one that ends with its contacts held: asserted on
+//     the HID stream (the model's per-transducer touch and range state) and on the counters (downs = ups + cancels + down now).
 // Build: c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. touch_native_host.cpp -o /tmp/touch_native_host && /tmp/touch_native_host
 #include "TouchNative.h"
 #include "TouchScreenHid.h"
@@ -29,6 +33,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <string>
 #include <vector>
 #if defined(__APPLE__) && __has_include(<IOKit/hid/IOHIDUsageTables.h>)
 #include <IOKit/hid/IOHIDUsageTables.h>
@@ -501,7 +506,7 @@ static void testPalms()
     for (int i = 0; i < 6; ++i) rig.frame({{1000, 1000, kFingerNodes}, {1300, 1000, kFingerNodes}});
     CHECK(rig.r.downs == 2);
     rig.frame({{1000, 1000, kFingerNodes}, {1300, 1000, 120}});
-    CHECK(rig.r.palms == 1 && rig.r.cancels == 1 && rig.count(NativeNoteKind::cancel) == 2);
+    CHECK(rig.r.palms == 1 && rig.r.cancels == 2 && rig.count(NativeNoteKind::cancel) == 2 && nativeBalanced(rig.r));
     const size_t n = rig.reports.size();
     // the cancel: both children with the cancel mask, then both released
     const Collection &cancel = rig.events[rig.events.size() - 2], &release = rig.events.back();
@@ -532,7 +537,7 @@ static void testLost()
   nativeCancel(rig.r, o);
   rig.take(o);
   CHECK(park.acknowledge() && !power.reporting());
-  CHECK(o.count == 2 && rig.r.cancels == 1 && nativeIdle(rig.r) && trackerLive(rig.tr) == 0);
+  CHECK(o.count == 2 && rig.r.cancels == 2 && nativeIdle(rig.r) && trackerLive(rig.tr) == 0 && nativeBalanced(rig.r));
   for (const auto &ch : rig.events.back().children) CHECK(!ch.touch);
   nativeCancel(rig.r, o);   // nothing touching: nothing sent
   CHECK(o.count == 0);
@@ -657,9 +662,11 @@ struct TouchesRig {
   bool screen = true;      // fScreen != nullptr
   bool replacing = false;  // fScreenReplacing
   bool busy = false;       // fScreenInputBusy
+  bool accepting = true;   // touchAccepting(): the system on, the display on, the panel not parked
+  bool realPath = true;    // frame(): a frame while not accepting is dropped before the tracker (PianoTouch.cpp frame())
   uint32_t degrees = 0;
   uint64_t now = 1000;
-  unsigned reports = 0, cancelChildren = 0, unslotted = 0, frames = 0;
+  unsigned reports = 0, cancelChildren = 0, unslotted = 0, frames = 0, unbalanced = 0;
   std::vector<Collection> events;
   explicit TouchesRig(TrackConfig tc = TrackConfig())
   {
@@ -697,6 +704,11 @@ struct TouchesRig {
     const unsigned n = injectAt(sc, 0, 200, p);
     for (unsigned i = 0; i < n && i < firm.size(); ++i)
       if (firm[i]) p[i].peak = TrackConfig().fastPeak;   // a firm touch: the tracker's one-frame start
+    if (!accepting && realPath) {   // frame(): `if (!fPower.reporting() || inputQuiescing()) return` before the tracker
+      ++frames;
+      now += 8;
+      return;
+    }
     trackerUpdate(tr, p, n, now);
     ++frames;
     if (haveLock) {   // touches(): the frame's single acquire
@@ -704,10 +716,11 @@ struct TouchesRig {
       busy = trackerLive(tr) != 0;
       if (screen) {
         NativeOut no;
-        nativeTrackFrame(nat, tr, degrees, no);
+        nativeFrame(nat, tr, degrees, accepting, no);
         CHECK(lock.held());   // the native frame under the lock
         take(no);
-        checkSlotted();
+        if (accepting) checkSlotted();
+        unbalanced += !nativeBalanced(nat);   // nativeCheck("frame")
       } else if (busy && replacing) {
         nat.blocked = true;
       }
@@ -727,7 +740,31 @@ struct TouchesRig {
     NativeOut no;
     nativeCancel(nat, no);
     if (screen) take(no);
+    unbalanced += !nativeBalanced(nat);   // nativeCheck("cancel")
     lock.unlock();
+  }
+  // endInjected(): the script played out; what it left down lifts (or, touch no longer accepted, lost() cancels it)
+  void endInjected()
+  {
+    if (!trackerLive(tr) && nativeIdle(nat)) return;
+    if (!haveLock || !accepting) {
+      lose();
+      return;
+    }
+    lock.lock();
+    NativeOut no;
+    nativeSourceEnd(nat, tr, degrees, no);
+    if (screen) take(no);
+    unbalanced += !nativeBalanced(nat);
+    busy = false;
+    lock.unlock();
+  }
+  // the transducers the HID side holds touching or in range (IOHIDEventDriver's states)
+  unsigned hidOpen() const
+  {
+    unsigned n = 0;
+    for (const auto &st : m.states) n += st.touch || st.range;
+    return n;
   }
 };
 
@@ -800,14 +837,14 @@ static void testRoutingCounters()
   for (int i = 0; i < 6; ++i) s.frame({{900, 700 + 10 * i, kFingerNodes}, {1400, 700 + 10 * i, kFingerNodes}});
   const unsigned before = s.cancelChildren;
   s.lose();
-  CHECK(s.nat.cancels == 1 && s.cancelChildren == before + 2 && nativeIdle(s.nat));
+  CHECK(s.nat.cancels == 2 && s.cancelChildren == before + 2 && nativeIdle(s.nat) && nativeBalanced(s.nat));
   CHECK(!s.events.empty() && s.events.back().children.size() == 2);
   for (const Child &ch : s.events.back().children) CHECK(!ch.touch);
   s.lift();
   // and under a lone finger: one cancel more
   for (int i = 0; i < 4; ++i) s.frame({{700, 700, kFingerNodes}});
   s.lose();
-  CHECK(s.nat.cancels == 2 && s.cancelChildren == before + 3);
+  CHECK(s.nat.cancels == 3 && s.cancelChildren == before + 3 && s.unbalanced == 0);
   s.lift();
   CHECK(nativeIdle(s.nat) && s.lock.balanced());
 }
@@ -882,14 +919,175 @@ static void testPowerCancels()
     const PowerStep step = power.step(k.systemOff, k.display, k.hold);
     CHECK(step == k.want);
     if (powerEndsTouches(step)) s.lose();
-    if (!(s.nat.cancels == 1 && s.cancelChildren == 2 && nativeIdle(s.nat) && trackerLive(s.tr) == 0)) std::printf("  %s\n", k.what);
-    CHECK(s.nat.cancels == 1 && s.cancelChildren == 2 && nativeIdle(s.nat) && trackerLive(s.tr) == 0);
+    if (!(s.nat.cancels == 2 && s.cancelChildren == 2 && nativeIdle(s.nat) && trackerLive(s.tr) == 0)) std::printf("  %s\n", k.what);
+    CHECK(s.nat.cancels == 2 && s.cancelChildren == 2 && nativeIdle(s.nat) && trackerLive(s.tr) == 0);
     for (const Child &ch : s.events.back().children) CHECK(!ch.touch);
     const PowerStep back = power.step(false, 1);
     CHECK((back == PowerStep::resume || back == PowerStep::unmute) && !powerEndsTouches(back) && power.reporting());
     for (int i = 0; i < 4; ++i) s.frame({{2000, 800, kFingerNodes}});
     s.lift();
-    CHECK(s.nat.downs == 3 && s.nat.ups == 1 && s.nat.cancels == 1 && s.m.overloads == 0 && s.lock.balanced());
+    CHECK(s.nat.downs == 3 && s.nat.ups == 1 && s.nat.cancels == 2 && s.m.overloads == 0 && s.lock.balanced() && s.unbalanced == 0);
+  }
+}
+
+// ------------------------------------------------------------------------- W-181: every touch ends exactly once at every transition
+// pad2 12-24 (touch-dark, touch-sleep): two injected fingers held, the display turned off: downs +2, ups +0, cancels +1. The console
+// showed both touches cancelled (one cancel report with tip + Untouch on slots 1 and 2, then the release): the counter counted the cancel
+// call, not the touches (TouchNative.h cancelAll's ++r.cancels). The invariant now: downs = ups + cancels + down now, after every frame
+// and every cancel, and the HID side holds no transducer touching or in range once a transition has ended the touches.
+static std::vector<InjectContact> spread(unsigned n, int32_t y = 900)
+{
+  std::vector<InjectContact> v;
+  for (unsigned i = 0; i < n; ++i) v.push_back({int32_t(150 + 300 * i), y, kFingerNodes});
+  return v;
+}
+
+// The cancel event of a transition: one child per touch that was down, each with the cancel mask, distinct path indices.
+static void checkCancelEvent(const TouchesRig &s, size_t from, unsigned n)
+{
+  unsigned cancels = 0;
+  uint32_t seen = 0;
+  for (size_t i = from; i < s.events.size(); ++i)
+    for (const Child &ch : s.events[i].children)
+      if (ch.mask & kMaskCancel) {
+        CHECK(ch.index >= 1 && ch.index <= kScreenSlots && !(seen & (1u << ch.index)));
+        seen |= 1u << ch.index;
+        ++cancels;
+      }
+  if (cancels != n) std::printf("  cancel children %u, want %u\n", cancels, n);
+  CHECK(cancels == n);
+}
+
+static void testTransitionsEndEveryContact()
+{
+  struct Case { const char *what; bool systemOff; int display; bool hold; };
+  const Case cases[] = {
+    {"system sleep", true, 1, false},
+    {"display off", false, 0, false},
+    {"cover closed: panel park", false, 1, true},
+  };
+  for (unsigned n : {2u, 3u, 5u, 10u})
+    for (const Case &k : cases) {
+      TouchesRig s;
+      TouchPower power;
+      for (int i = 0; i < 6; ++i) s.frame(spread(n));
+      CHECK(s.nat.downs == n && nativeOpen(s.nat) == n && s.hidOpen() == n);
+      const size_t mark = s.events.size();
+      const PowerStep step = power.step(k.systemOff, k.display, k.hold);
+      CHECK(powerEndsTouches(step));
+      s.lose();
+      s.accepting = power.reporting();
+      CHECK(!s.accepting);
+      if (s.nat.cancels != n) std::printf("  %s, %u fingers: cancels %u\n", k.what, n, s.nat.cancels);
+      CHECK(s.nat.cancels == n && s.nat.ups == 0 && nativeOpen(s.nat) == 0 && nativeBalanced(s.nat));
+      CHECK(s.hidOpen() == 0);   // no transducer left touching or in range
+      checkCancelEvent(s, mark, n);
+      // frames arriving after the transition (the fingers still there): the real path drops them, nothing opens or is sent
+      const unsigned reports = s.reports;
+      for (int i = 0; i < 4; ++i) s.frame(spread(n));
+      CHECK(s.reports == reports && s.nat.downs == n && nativeOpen(s.nat) == 0 && s.hidOpen() == 0 && trackerLive(s.tr) == 0);
+      // a frame reaching touches() anyway (a frame racing the transition, the stall path): nativeFrame opens nothing either
+      s.realPath = false;
+      s.frame(spread(n));
+      s.realPath = true;
+      CHECK(s.reports == reports && s.nat.downs == n && nativeOpen(s.nat) == 0 && s.hidOpen() == 0);
+      s.lose();   // the stall path: the tracker holds contacts, so lost()
+      // a second transition in a row (the display off, then the system sleep; or the park, then the sleep): nothing more
+      const PowerStep again = power.step(true, k.display, k.hold);
+      if (powerEndsTouches(again)) s.lose();
+      CHECK(s.reports == reports && s.nat.cancels == n && nativeBalanced(s.nat));
+      // back: the fingers still on the glass are new touches, and they lift normally
+      const PowerStep back = power.step(false, 1);
+      CHECK(!powerEndsTouches(back) && power.reporting());
+      s.accepting = true;
+      for (int i = 0; i < 4; ++i) s.frame(spread(n, 1500));
+      s.lift();
+      CHECK(s.nat.downs == 2 * n && s.nat.ups == n && s.nat.cancels == n && nativeIdle(s.nat) && s.hidOpen() == 0);
+      CHECK(s.unbalanced == 0 && s.m.overloads == 0 && s.lock.balanced());
+    }
+}
+
+// A transition in the middle of a multi-contact change: three touches, then one frame in which the first lifts and a fourth lands
+// (its lift goes out in slot 1, the newcomer takes slot 4), then the transition: the lifted touch ended once (an up), the other three
+// once each (cancels), nothing left on the HID side.
+static void testTransitionMidChange()
+{
+  TouchesRig s;
+  NativeRouter &n = s.nat;
+  NativeContact c[3] = {{1, false, 800, 900, 0, 0}, {2, false, 1300, 900, 0, 0}, {3, false, 1800, 900, 0, 0}};
+  NativeOut o;
+  nativeUpdate(n, c, 3, kPanelW, kPanelH, kPanelW, kPanelH, o);
+  s.take(o);
+  c[0] = NativeContact{4, false, 2300, 900, 0, 0};
+  nativeUpdate(n, c, 3, kPanelW, kPanelH, kPanelW, kPanelH, o);
+  s.take(o);
+  CHECK(n.downs == 4 && n.ups == 1 && nativeOpen(n) == 3 && n.slot[0].state == NativeSlotState::lifting && nativeBalanced(n));
+  const size_t mark = s.events.size();
+  s.lose();
+  CHECK(n.downs == 4 && n.ups == 1 && n.cancels == 3 && nativeOpen(n) == 0 && nativeBalanced(n));
+  checkCancelEvent(s, mark, 3);
+  CHECK(s.hidOpen() == 0 && s.unbalanced == 0);
+  // the cancel never names slot 1 (its lift already went out): exactly one end for contact 1
+  for (size_t i = mark; i < s.events.size(); ++i)
+    for (const Child &ch : s.events[i].children) CHECK(ch.index != 1);
+}
+
+// The injection's path (PianoTouch.cpp playInject): an injected hold interrupted by the display off (interrupt(): lost(), then return),
+// and a script that ends with its contacts still held by the tracker (endInjected: they lift, once).
+static void testInjectedTransition()
+{
+  for (unsigned fingers : {2u, 3u, 5u}) {
+    std::string text = "80:";
+    for (unsigned i = 0; i < fingers; ++i) text += (i ? ";" : "") + std::to_string(1000 + 300 * i) + ",1068";
+    std::string hold = text.substr(3);
+    text += " 8000:" + hold + " 80:";
+    InjectScript sc;
+    CHECK(injectParse(text.c_str(), unsigned(text.size()), sc) == 0);
+    TouchesRig s;
+    TouchPower power;
+    size_t mark = 0;
+    bool interrupted = false;
+    for (uint32_t t = 0;; t += 8) {
+      if (t > sc.totalMs) t = sc.totalMs;
+      if (t == 400) {   // the display goes off with every finger down: interrupt() sees it before the next frame
+        CHECK(powerEndsTouches(power.step(false, 0)));
+        mark = s.events.size();
+      }
+      if (!power.reporting()) {   // interrupt(): lost(), the script abandoned
+        s.lose();
+        s.accepting = false;
+        interrupted = true;
+        break;
+      }
+      MatrixPoint p[kMaxPoints] = {};
+      const unsigned k = injectAt(sc, t, 200, p);
+      trackerUpdate(s.tr, p, k, s.now);
+      s.lock.lock();
+      NativeOut no;
+      nativeFrame(s.nat, s.tr, 0, s.accepting, no);
+      s.take(no);
+      s.unbalanced += !nativeBalanced(s.nat);
+      s.lock.unlock();
+      s.now += 8;
+      if (t >= sc.totalMs) break;
+    }
+    CHECK(interrupted && s.nat.downs == fingers && s.nat.ups == 0 && s.nat.cancels == fingers && nativeBalanced(s.nat));
+    checkCancelEvent(s, mark, fingers);
+    CHECK(s.hidOpen() == 0 && s.unbalanced == 0 && s.lock.balanced());
+  }
+  {  // a script whose last segment still holds two fingers, the tracker slower to lift than the ten empty frames (hold 20)
+    TrackConfig tc;
+    tc.hold = 20;
+    tc.liftMs = 0;
+    TouchesRig s(tc);
+    for (int i = 0; i < 6; ++i) s.frame(spread(2));
+    for (int i = 0; i < 10; ++i) s.frame({});   // playInject's empty frames: the tracker still holds both
+    CHECK(trackerLive(s.tr) == 2 && nativeOpen(s.nat) == 2);
+    s.endInjected();
+    CHECK(s.nat.downs == 2 && s.nat.ups == 2 && s.nat.cancels == 0 && nativeIdle(s.nat) && trackerLive(s.tr) == 0);
+    CHECK(s.hidOpen() == 0 && s.unbalanced == 0);
+    s.endInjected();   // nothing left: nothing sent
+    CHECK(s.nat.ups == 2 && s.hidOpen() == 0);
   }
 }
 
@@ -954,6 +1152,9 @@ int main()
   testRoutingCounters();
   testTenContactsAndReuse();
   testPowerCancels();
+  testTransitionsEndEveryContact();
+  testTransitionMidChange();
+  testInjectedTransition();
   testInjectParse();
   if (failures) {
     std::printf("touch_native_host: %d failure(s)\n", failures);
