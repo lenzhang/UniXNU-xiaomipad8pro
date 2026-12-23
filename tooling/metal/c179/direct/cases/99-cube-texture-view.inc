@@ -13,6 +13,9 @@
 //   3. the Metal view table for cube and cube-array parents agrees with the system device
 //   4. what Metal refuses (a range that is not whole cubes, another dimension, an array that
 //      is not a cube) is refused here too
+//   6. six layers of a 2D array view as a cube and twelve as a cube array (W-136: the Mac's
+//      validation takes them; the front end refused `type=cube parent_type=2d_array` on pad1),
+//      and such a cube view samples as a cube at its own layers
 //   5. a cube view, a face-array view and a single-face view bind for sampling and as a
 //      render attachment
 
@@ -102,9 +105,17 @@ constexpr Row table[] = {
     {MTLTextureTypeCube, 1, MTLTextureType3D, {0, 1}, false, {}},
     {MTLTextureTypeCube, 1, MTLTextureType1D, {0, 1}, false, {}},
     {MTLTextureTypeCube, 1, MTLTextureType1DArray, {0, 1}, false, {}},
-    // A 2D array is not a cube: "(6) must be <= (1)".
+    // A one-layer 2D array holds no cube: "(6) must be <= (1)".
     {MTLTextureType2DArray, 1, MTLTextureTypeCube, {0, 6}, false, {}},
     {MTLTextureType2DArray, 1, MTLTextureTypeCubeArray, {0, 6}, false, {}},
+    // 6. A 2D array parent's `cubes` is its layer count: six layers are a cube, twelve a cube array, from
+    // any layer (W-136).
+    {MTLTextureType2DArray, 6, MTLTextureTypeCube, {0, 6}, true, {MTLTextureTypeCube, 64, 64, 1, 1, 1, 1, 0, MTLPixelFormatBGRA8Unorm}},
+    {MTLTextureType2DArray, 14, MTLTextureTypeCube, {3, 6}, true, {MTLTextureTypeCube, 64, 64, 1, 1, 1, 1, 3, MTLPixelFormatBGRA8Unorm}},
+    {MTLTextureType2DArray, 14, MTLTextureTypeCubeArray, {1, 12}, true, {MTLTextureTypeCubeArray, 64, 64, 1, 2, 1, 1, 1, MTLPixelFormatBGRA8Unorm}},
+    {MTLTextureType2DArray, 6, MTLTextureTypeCube, {0, 5}, false, {}},
+    {MTLTextureType2DArray, 14, MTLTextureTypeCubeArray, {0, 9}, false, {}},
+    {MTLTextureType2DArray, 6, MTLTextureTypeCube, {1, 6}, false, {}},
     {MTLTextureType2D, 1, MTLTextureTypeCube, {0, 6}, false, {}},
 };
 
@@ -175,7 +186,7 @@ static void dm99(id<MTLDevice> device, char** argv)
 
         // The sampled descriptor keeps the cube class, level 1 and all six faces.
         const auto sampled = [(id)view sampledDescriptor];
-        require(sampled.type == uint32_t(tex::TextureType::cube) + 1 && sampled.base_mip == 1 &&
+        require(sampled.type == uint32_t(tex::TextureType::cube) + 1 && !sampled.view_type && sampled.base_mip == 1 &&
                 sampled.mip_count == 1 && sampled.base_layer == 0 && sampled.layer_count == 6 &&
                 sampled.width == 128 && sampled.height == 128 && sampled.levels == 5,
                 "dm99 cube view samples the root cubemap at level 1, six faces");
@@ -204,7 +215,8 @@ static void dm99(id<MTLDevice> device, char** argv)
         require(commands.status == MTLCommandBufferStatusCompleted && commands.error == nil,
                 commands.error.localizedDescription.UTF8String ?: "dm99 draw sampling a cube view into a face view");
         const auto faceSampled = [(id)face sampledDescriptor];
-        require(faceSampled.type == uint32_t(tex::TextureType::d2_array) + 1 && faceSampled.base_layer == 5 &&
+        require(faceSampled.type == uint32_t(tex::TextureType::cube) + 1 &&
+                faceSampled.view_type == uint32_t(tex::TextureType::d2_array) + 1 && faceSampled.base_layer == 5 &&
                 faceSampled.layer_count == 1 && faceSampled.base_mip == 1,
                 "dm99 a face view samples with (u, v, layer): the array class at its own face");
     }
@@ -257,6 +269,18 @@ static void dm99(id<MTLDevice> device, char** argv)
         require(answer != nil && same(shape(view), shape(answer)),
                 (std::string(request) + ": got " + got + " system device " + theirsText).c_str());
         ++compared;
+    }
+    // 6. A 2D array's cube view samples the cube class at its own layers and level.
+    {
+        auto parent = cube(device, MTLTextureType2DArray, 14, bgra, MTLStorageModeShared, false);
+        auto view = [parent newTextureViewWithPixelFormat:bgra textureType:MTLTextureTypeCube
+                                                 levels:NSMakeRange(1, 1) slices:NSMakeRange(3, 6)];
+        require(view != nil, "dm99 a cube view of a 2D array's layers 3..8 was refused");
+        const auto sampled = [(id)view sampledDescriptor];
+        require(sampled.type == uint32_t(tex::TextureType::d2_array) + 1 &&
+                sampled.view_type == uint32_t(tex::TextureType::cube) + 1 && sampled.base_mip == 1 &&
+                sampled.mip_count == 1 && sampled.base_layer == 3 && sampled.layer_count == 6,
+                "dm99 a 2D array's cube view samples as a cube at layers 3..8, level 1");
     }
     printf("dm99 cubemap views passed (%lu shapes compared with the system device)\n",
            (unsigned long)compared);
