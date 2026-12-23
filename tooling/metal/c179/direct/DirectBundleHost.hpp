@@ -110,6 +110,9 @@ extern "C" void piano_phase3_host_release_fence();
 extern "C" bool piano_phase3_host_release_waiting_fence();
 extern "C" bool piano_phase3_host_interrupt_fence_wait(int status);
 extern "C" void piano_phase3_host_enable_display_holds();
+// The simulated NativeGopDisplay's hold counters, and the IOKit calls refused for an out-of-line structure input.
+struct DirectHostDisplayHolds { uint64_t taken = 0, ended = 0, failed = 0, outOfLineCalls = 0; };
+extern "C" void piano_phase3_host_display_hold_stats(DirectHostDisplayHolds*);
 extern "C" bool piano_phase3_host_swap_fence(uint64_t* fence, uint64_t timeoutMs);
 // As above for a swap submitted at submittedAt (mach time); false also when the swap is dropped.
 extern "C" bool piano_phase3_host_swap_fence_at(uint64_t* fence, uint64_t timeoutMs, uint64_t submittedAt);
