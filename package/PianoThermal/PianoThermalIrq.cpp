@@ -8,7 +8,7 @@
 //   (default, no argument)         prove each controller at the first poll, then a window per sensor from its consumers' own limits.
 //                                  Proof or attach failure, repeated misses, a stray-line storm or too many late or spurious events
 //                                  end the path for the boot; the guard sweeps then run on.
-//   piano-thermal-irq-poll-ms      the sweep at rest (5000; 1000..60000; 0: only the report's, piano-thermal-log-s)
+//   piano-thermal-irq-poll-ms      the sweep at rest (1000; 250..1000: shorter only, it cannot be switched off)
 //   piano-thermal-irq-test=N       the synthetic test: per controller one sensor's upper threshold N tenths of a degree above its
 //                                  reading (1..200), for piano-thermal-irq-test-s (120; 10..600), then the window back
 // Writes (TM ranges only): TM_Sn_UPPER_LOWER_THRESHOLD of the armed sensors, TM_UPPER_LOWER_INT_MASK and _CLEAR, TM_INT_EN (to 7,
@@ -23,6 +23,7 @@
 #include <stdarg.h>
 #include "PianoThermalIrq.h"
 #include "TsensIrq.h"
+#include "Cadence.h"
 #include "ThermalLog.h"
 
 using namespace pianothermal;
@@ -185,10 +186,9 @@ const uplow::Env kEnv = {nullptr, kRegs, envMapped, envLock, envUnlock, envTake,
 // ------------------------------------------------------------------------------------------------------------- the hook
 uint32_t pianothermal::irq::hookLevel() { return arg("piano-thermal-irq", 1) ? 1u : 0u; }
 
-uint32_t pianothermal::irq::hookRestMs(uint32_t logS)
+uint32_t pianothermal::irq::hookRestMs()
 {
-  const uint32_t ms = arg("piano-thermal-irq-poll-ms", 5000);
-  return ms ? clampU(ms, 1000, 60000) : logS * 1000;
+  return clampU(arg("piano-thermal-irq-poll-ms", SweepClock::kRestMs), SweepClock::kRestMinMs, SweepClock::kRestMs);
 }
 
 void pianothermal::irq::hookStart(IOService *svc, const uintptr_t tm[kControllers], uint32_t restMs, uint64_t startNs)

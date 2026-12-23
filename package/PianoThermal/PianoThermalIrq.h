@@ -12,8 +12,8 @@ class IOService;
 namespace pianothermal::irq {
 // piano-thermal-irq (0 off; otherwise — the default, no argument — the TSENS upper/lower threshold interrupts).
 uint32_t hookLevel();
-// piano-thermal-irq-poll-ms: the sweep period at rest. logS: the report period (piano-thermal-log-s).
-uint32_t hookRestMs(uint32_t logS);
+// piano-thermal-irq-poll-ms: the sweep period at rest (Cadence.h SweepClock::kRestMs, shorter only).
+uint32_t hookRestMs();
 // From the poll thread once the TM windows are mapped (tm[c]: controller c's TM range, 0 when not mapped): the boot arguments, the
 // lock; the proof and the arming follow on the first poll. restMs: hookRestMs; startNs: the kext's start, for the [Ns] of the lines.
 void hookStart(IOService *svc, const uintptr_t tm[kControllers], uint32_t restMs, uint64_t startNs);

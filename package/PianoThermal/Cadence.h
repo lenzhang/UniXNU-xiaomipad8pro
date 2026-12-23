@@ -10,7 +10,8 @@
 //           the interrupt path is not proven; 50 ms while any trip is reached, so that a lost interrupt at the next trip costs no
 //           more overshoot than a 100 ms sweep from below the first one did. The first guard comes 50 ms after its reason starts,
 //           and only if the reason still holds then: one short load step reads no sensor;
-//   rest    5 s (piano-thermal-irq-poll-ms).
+//   rest    1 s (piano-thermal-irq-poll-ms: 250..1000, never longer): the bound on what an interrupt line that died unnoticed costs
+//           when nothing above says that something heats the die (docs/drivers/thermal.md section 13.6).
 // Nothing here takes a scheduler, input, ADC or knob event: those wake the thread for frequency work and never make a sweep due.
 #ifndef PIANO_THERMAL_CADENCE_H
 #define PIANO_THERMAL_CADENCE_H
@@ -41,7 +42,7 @@ struct SweepNeed {
 
 class SweepClock {
  public:
-  static constexpr uint32_t kGuardMs = 100, kWarmGuardMs = 50, kFirstGuardMs = 50;
+  static constexpr uint32_t kGuardMs = 100, kWarmGuardMs = 50, kFirstGuardMs = 50, kRestMs = 1000, kRestMinMs = 250;
 
   void configure(uint32_t tripMs, uint32_t restMs)
   {
@@ -104,7 +105,7 @@ class SweepClock {
 
  private:
   static constexpr uint64_t kMs = 1000000ull;
-  uint64_t tripNs_ = 5 * kMs, restNs_ = 5000 * kMs;
+  uint64_t tripNs_ = 5 * kMs, restNs_ = uint64_t(kRestMs) * kMs;
   uint64_t last_ = 0, guardAt_ = 0;
   SweepNeed need_;
 };

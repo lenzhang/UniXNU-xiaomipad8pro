@@ -649,7 +649,7 @@ void PianoThermal::start()
   }
   registerPerfcontrol(sched_, schedutil_);
   cpuOk_ = governing_ = true;
-  sweeps_.configure(gArgs.fastMs, 5000);
+  sweeps_.configure(gArgs.fastMs, SweepClock::kRestMs);
   refreshTrips();
   poll_.lastLog = poll_.lastCpuLog = nowNs();
 }
@@ -777,7 +777,8 @@ void PianoThermal::publish(const Monitor &m, bool)
 static unsigned swept(Sweep why) { return gSweeps[unsigned(why)]; }
 static double perSecond(uint64_t n, uint64_t ns) { return double(n) * 1e9 / double(ns); }
 
-// F1, F2: the scheduler's stream alone. At rest no event of it reads a sensor or wakes the thread; the sensors are read every 5 s.
+// F1, F2: the scheduler's stream alone. At rest no event of it reads a sensor or wakes the thread; the sensors are read every second,
+// with PianoPower's battery, and every fifth rest sweep has a controller's heartbeat.
 static void testStream()
 {
   World w(1);
@@ -788,12 +789,13 @@ static void testStream()
               perSecond(w.sweeps, span), perSecond(w.passes, span), perSecond(w.wokenByTimer + unsigned(span / w.boardPeriod), span));
   CHECK(csw > 9000 && csw < 13000 && writes > 1700 && writes < 3000);   // the daily tablet: about 10,000 and 2,000
   CHECK(swept(Sweep::start) == 1 && !swept(Sweep::irq) && !swept(Sweep::trip) && !swept(Sweep::guard));
-  CHECK(swept(Sweep::rest) >= span / (5625 * kMs) - 1 && swept(Sweep::rest) <= span / (5 * kSec));
+  CHECK(swept(Sweep::rest) >= span / (1125 * kMs) - 1 && swept(Sweep::rest) <= span / kSec);
   CHECK(gLoadKicks == 0);
-  // a heartbeat's own interrupt ends the next wait; PianoPower's battery every second
-  CHECK(w.passes <= 2 * w.sweeps + unsigned(span / w.boardPeriod) + w.thermal->packReads_ + 2);
-  CHECK(w.machine.live() && w.machine.trusted() && w.machine.beats() == swept(Sweep::rest) && w.machine.misses() == 0);
-  CHECK(gLoadPeriodMs == 0 && gSensorPeriodMs == 5000 && gIrqTrusted == 1);
+  // a heartbeat's own interrupt ends the next wait; PianoPower's battery comes with the rest sweep
+  CHECK(w.passes <= w.sweeps + unsigned(span / w.boardPeriod) + w.machine.beats() + 2 && w.thermal->packReads_ <= w.sweeps + 1);
+  CHECK(w.machine.live() && w.machine.trusted() && w.machine.misses() == 0);
+  CHECK(w.machine.beats() >= span / (5625 * kMs) - 1 && w.machine.beats() <= span / (4375 * kMs) + 1);
+  CHECK(gLoadPeriodMs == 0 && gSensorPeriodMs == SweepClock::kRestMs && gIrqTrusted == 1);
 }
 
 // F1: a quiet desktop, 0.45 load steps/s. A guard sweep only while a core works, or within its period after.
@@ -817,7 +819,7 @@ static void testDesktop()
               perSecond(w.sweeps, span), perSecond(swept(Sweep::guard), span), perSecond(swept(Sweep::rest), span), perSecond(w.passes, span),
               perSecond(gLoadKicks, span));
   CHECK(!swept(Sweep::irq) && !swept(Sweep::trip) && !wrong);
-  CHECK(perSecond(w.sweeps, span) < 1.05 && perSecond(w.passes, span) < 4.6);   // PianoPower's battery every second
+  CHECK(perSecond(w.sweeps, span) < 1.8 && perSecond(w.passes, span) < 4.6);    // the rest sweep every second
   CHECK(gLoadKicks >= steps && gLoadKicks <= 3 * steps);
 }
 
@@ -1021,7 +1023,7 @@ static void testEvents()
   };
   w.go(span);
   CHECK(kicks > 1500 && gActivityKicks >= kicks && boosted > 1000 && unboosted < 20);
-  CHECK(!swept(Sweep::irq) && !swept(Sweep::trip) && swept(Sweep::guard) <= 2 && swept(Sweep::rest) <= 6);
+  CHECK(!swept(Sweep::irq) && !swept(Sweep::trip) && swept(Sweep::guard) <= 2 && swept(Sweep::rest) <= span / kSec + 1);
 }
 
 // F6: random temperatures. The true crossing of every trip against the pass that has it, for each kind of interrupt trouble.
@@ -1145,6 +1147,7 @@ struct Step89Sweeps {
 
 // Today's bound (Step 89, High Power): one 100 ms sweep and its 1/8 leeway.
 constexpr uint64_t kToday = 112500 * kUs, kPass = 800 * kUs;
+constexpr uint64_t kRestBound = kSec + kSec / 8;   // the rest sweep and its leeway, when no exact deadline takes the leeway away
 
 static void testLimits(World::Path path, unsigned seeds)
 {
@@ -1204,7 +1207,7 @@ static void testLimits(World::Path path, unsigned seeds)
       CHECK(worst[0] <= 5 * kMs + kPass);
       CHECK(worst[1] <= 56250 * kUs + kPass);
       CHECK(worst[2] <= kToday + kPass);
-      CHECK(worst[3] <= 5625 * kMs + kPass);              // no core at work: the known exception (docs/drivers/thermal.md 13)
+      CHECK(worst[3] <= kRestBound + kPass);              // no core at work: the accepted case (docs/drivers/thermal.md 13.6)
       break;
   }
 }
@@ -1307,7 +1310,7 @@ static void testFixedRamp()
 }
 
 // The one case that is slower than Step 89: no core at work, something else heats a zone, and the interrupts are lost. The rest sweep
-// sees it within 5 s and its leeway; the heartbeats find the dead lines within four rounds, and then the guard runs for good.
+// sees it within its second; the heartbeats find the dead lines within four rounds, and then the guard runs for good.
 static void testLostAtRest()
 {
   uint64_t worst = 0, worstLater = 0, noticed = 0;
@@ -1341,8 +1344,66 @@ static void testLostAtRest()
   }
   std::printf("  no core at work, interrupts lost: acted on after at most %.2f s; %.1f ms once the dead line is known (found within %.1f s)\n",
               worst / 1e9, worstLater / 1e6, noticed / 1e9);
-  CHECK(worst > kSec && worst <= 5625 * kMs + kPass + 40 * kMs && worstLater && worstLater <= kToday + kPass);
+  CHECK(worst > 100 * kMs && worst <= kRestBound + kPass && worstLater && worstLater <= kToday + kPass);
   CHECK(noticed && noticed <= 4 * 5625 * kMs + 100 * kMs);
+}
+
+// Review P1-4 (d), the case the lead accepts: an interrupt line that died within its detection window, a heat source with no
+// activity signal (no core, GPU, charging or boost), everything else idle; 10 C/s from 83 C. Policy's 85 C on a zone that only
+// Policy reads or on a CPU zone: the rest sweep reads it within its second (no leeway: PianoPower's exact deadline is with it);
+// the CPU zone's 95 C ladder comes after the 85 C trip has started the 50 ms guard.
+static void testResidual()
+{
+  uint64_t worst[3] = {}, sum[3] = {};
+  unsigned n[3] = {}, known = 0;
+  for (unsigned phase = 0; phase < 400; ++phase) {
+    World w(7600 + phase, false);
+    const unsigned kind = phase % 2;
+    const unsigned c = kind ? phase / 2 % 2 : 2 + phase / 2 % 2;
+    const unsigned z = kind ? kMap[c].cpuFirst + w.rng() % (kMap[c].cpuLast - kMap[c].cpuFirst + 1) : w.rng() % kMap[c].count;
+    const uint64_t dead = nowNs() + 1500 * kMs + w.rng() % 3000 * kMs, start = dead + w.rng() % 2000 * kMs;
+    uint64_t crossed = 0, acted = 0, crossed95 = 0, acted95 = 0;
+    bool trusted = true;
+    w.script = [&](uint64_t at) {
+      if (at >= dead)
+        for (auto &k : w.model.ctl) k.deliver = false;
+      const int32_t t = at < start ? 830 : std::min(1100, 830 + int32_t((at - start) / (10 * kMs)));   // 10 C/s
+      w.model.ctl[c].temp[z] = t;
+      if (!crossed && t >= 850) crossed = at, trusted = w.machine.trusted();
+      if (!crossed95 && t >= 950) crossed95 = at;
+    };
+    w.onSweep = [&](Sweep) {
+      const int32_t d = w.thermal->monitor_.deci(c, z);
+      if (crossed && !acted && d >= 850) {
+        acted = nowNs();
+        CHECK(w.thermal->policy_.state() >= State::warm);
+        if (!kind) w.end = nowNs();
+      }
+      if (kind && crossed95 && !acted95 && d >= 950) {
+        acted95 = nowNs();
+        CHECK(w.thermal->governor_[c].limit() < 15 && w.thermal->governor_[c].ladderTripped());
+        w.end = nowNs();
+      }
+    };
+    w.go(30 * kSec);
+    CHECK(crossed && acted && (!kind || acted95));
+    if (!trusted) {
+      ++known;
+      continue;
+    }
+    const uint64_t took[2] = {acted - crossed, acted95 - crossed95};
+    for (unsigned k = 0; k < 1u + kind; ++k) {
+      const unsigned i = k ? 2 : kind;
+      worst[i] = std::max(worst[i], took[k]);
+      sum[i] += took[k];
+      ++n[i];
+    }
+  }
+  std::printf("  the accepted case, 400 phases (%u with the line already known dead): 85 C acted on after at most %.1f ms (mean %.0f) on a "
+              "zone only Policy reads, %.1f ms (mean %.0f) on a CPU zone; its 95 C ladder after at most %.1f ms\n", known, worst[0] / 1e6,
+              sum[0] / 1e6 / std::max(1u, n[0]), worst[1] / 1e6, sum[1] / 1e6 / std::max(1u, n[1]), worst[2] / 1e6);
+  CHECK(n[0] > 100 && n[1] > 100 && worst[0] > 900 * kMs && worst[1] > 900 * kMs);
+  CHECK(worst[0] <= kRestBound + kPass && worst[1] <= kRestBound + kPass && worst[2] <= kToday + kPass);
 }
 
 // The GPU at work and no core: the guard runs, so a zone beside it that passes its trip on a dead line is acted on as before. The
@@ -1587,7 +1648,7 @@ static void testBootBoost()
     w.model.ctl[0].temp[kMap[0].cpuFirst] = ms < 3000 ? 860 : ms < 6000 ? 885 : ms < 9000 ? 700 : 600;
     if (ms > 2000 && ms < 3000) window |= w.machine.armedWindow(0, kMap[0].cpuFirst).high == 880;
     if (ms > 4000 && ms < 6000) polled |= gSensorPeriodMs == 5;
-    if (ms > 21000) gone |= w.machine.armedWindow(0, kMap[0].cpuFirst).high == 850 && gSensorPeriodMs == 5000;
+    if (ms > 21000) gone |= w.machine.armedWindow(0, kMap[0].cpuFirst).high == 850 && gSensorPeriodMs == SweepClock::kRestMs;
   };
   w.go(30 * kSec);
   CHECK(window && polled && gone);
@@ -1705,7 +1766,7 @@ static void testLostReadings()
     limited |= w.thermal->governor_[0].limit() == 0;
   };
   w.go(60 * kSec);
-  CHECK(other && gSensorPeriodMs == 5000);
+  CHECK(other && gSensorPeriodMs == SweepClock::kRestMs);
   CHECK(guard && limited && w.thermal->governor_[0].limit() == 15);
   CHECK(w.machine.resets() == 1 && w.machine.trusted() && w.machine.live());
   CHECK((w.model.ctl[2].mask & ourBits(16)) == 0 && w.model.ctl[2].intEn == 7);
@@ -1787,7 +1848,7 @@ int main(int argc, char **argv)
       {"stream", testStream}, {"desktop", testDesktop}, {"app", testApp}, {"step", testLoadStep}, {"board", testBoard}, {"events", testEvents},
       {"ramp", testLostRamp}, {"rest", testLostAtRest}, {"gpu", testLostUnderGpu}, {"ladder", testLadder}, {"sleep", testSleep}, {"publish", testPublish},
       {"off", testNoInterrupts}, {"polled", testPolledGovernor}, {"boost", testBootBoost}, {"limit", testLimitMoves}, {"critical", testCritical},
-      {"readings", testLostReadings}, {"record", testLateRecord}, {"fixed", testFixedRamp}, {"pack", testPack},
+      {"readings", testLostReadings}, {"record", testLateRecord}, {"fixed", testFixedRamp}, {"pack", testPack}, {"residual", testResidual},
       {"works", [&] { testLimits(World::Path::works, seeds); }}, {"lost", [&] { testLimits(World::Path::lost, seeds); }},
       {"late", [&] { testLimits(World::Path::late, seeds); }}, {"spurious", [&] { testLimits(World::Path::spurious, seeds); }},
   };

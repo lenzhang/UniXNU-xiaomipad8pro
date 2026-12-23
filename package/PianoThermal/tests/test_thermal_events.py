@@ -50,6 +50,7 @@ MUTANTS = {
     'every callback wakes the thread': (S, 'return level && busy >= level && __atomic_compare', 'return true || __atomic_compare', 'stream'),
     # the guard and what holds it
     'no guard': (C, 'const bool guard = need.guard || need.warm;', 'const bool guard = false;', 'lost'),
+    'a rest sweep every 5 s (the code before review P1-4)': (C, 'kRestMs = 1000', 'kRestMs = 5000', 'residual'),
     'a guard at 200 ms': (C, 'kGuardMs = 100', 'kGuardMs = 200', 'lost off'),
     'a warm guard at 100 ms': (C, 'kWarmGuardMs = 50', 'kWarmGuardMs = 100', 'lost off'),
     'the guard starts over at every pass': (C, '} else if (!guardAt_ || (need.warm && !need_.warm)) {\n'
