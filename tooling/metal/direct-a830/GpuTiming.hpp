@@ -45,11 +45,14 @@ double correlated_seconds(ClockSample, uint64_t gpu_tick);
 // Always-on Metal endpoints are independent of the opt-in profiler below.
 // The profiler's packets and sample layout stay unchanged; endpoint
 // instrumentation adds its own begin/end samples and completion ordering.
-constexpr size_t start_sample_words = 4, endpoint_words = 12, boundary_words = 11;
+// A stage split (render pass stage-boundary sampling, W-157) adds one stamp at a word offset of
+// the primary after a completion barrier, into the third sample (samples + 16); the begin and end
+// samples keep their offsets 0 and 8. Without a split the stream is unchanged.
+constexpr size_t start_sample_words = 4, endpoint_words = 12, boundary_words = 11, stage_split_words = 7;
 bool instrument_endpoints(GpuRange samples, std::span<const uint32_t> primary,
                           std::span<const uint32_t> preamble, size_t max_words,
                           std::vector<uint32_t>& output, std::span<const size_t> boundaries = {},
-                          size_t primary_thread_words = 0);
+                          size_t primary_thread_words = 0, std::optional<size_t> stage_split = {});
 
 struct SubmitTiming {
     struct Ticks { uint64_t begin, end; };
@@ -60,6 +63,11 @@ struct SubmitTiming {
 };
 struct SubmissionTimes {
     uint64_t begin, end, host_end;
+    // A chunk of a render pass sampled at its vertex/fragment boundaries (W-157): where its vertex
+    // work ended and its fragment work began. A binned chunk: both are the stamp after its binning
+    // pass drained. A chunk with draws and no binning: they interleave over the chunk (its end and
+    // begin). A drawless chunk: fragment work only.
+    std::optional<uint64_t> vertex_end{}, fragment_begin{};
 };
 struct TimedSubmission {
     Fence fence;
@@ -79,6 +87,9 @@ std::optional<SubmissionTimes> timestamps(const TimedSubmission&);
 
 struct EndpointRecords {
     TimedSubmission first, last;
+    // Stage-sampled render chunks: the latest vertex end and the earliest fragment begin.
+    bool staged = false;
+    std::optional<uint64_t> vertex_end, fragment_begin;
 
     void append(const TimedSubmission& submission) noexcept
     {
@@ -87,6 +98,13 @@ struct EndpointRecords {
         if (!first)
             first = submission;
         last = submission;
+        if (const auto& times = submission.retired; times && (times->vertex_end || times->fragment_begin)) {
+            staged = true;
+            if (times->vertex_end)
+                vertex_end = times->vertex_end;
+            if (times->fragment_begin && !fragment_begin)
+                fragment_begin = times->fragment_begin;
+        }
     }
 };
 

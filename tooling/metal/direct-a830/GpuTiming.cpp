@@ -148,9 +148,11 @@ void append_counter(std::vector<uint32_t>& output, uint64_t destination)
 bool instrument_endpoints(GpuRange samples, std::span<const uint32_t> primary,
                           std::span<const uint32_t> preamble, size_t max_words,
                           std::vector<uint32_t>& output, std::span<const size_t> boundaries,
-                          size_t primary_thread_words)
+                          size_t primary_thread_words, std::optional<size_t> stage_split)
 {
-    if (!samples.contains(samples.address, 2 * sizeof(uint64_t) * (boundaries.size() + 1), 8) || primary.empty())
+    const size_t sample_bytes = 2 * sizeof(uint64_t) * (boundaries.size() + 1) + (stage_split ? sizeof(uint64_t) : 0);
+    if (!samples.contains(samples.address, sample_bytes, 8) || primary.empty() ||
+        (stage_split && (!boundaries.empty() || *stage_split > primary.size())))
         return false;
     output.clear();
     auto rest = primary;
@@ -174,6 +176,17 @@ bool instrument_endpoints(GpuRange samples, std::span<const uint32_t> primary,
     // already inlined its preamble; an ordinary primary keeps its nested call.
     uint64_t destination = samples.address;
     append_counter(output, destination);
+    if (stage_split) {
+        // The split lies after the thread selection, in the executed body.
+        if (*stage_split < size_t(rest.data() - primary.data())) {
+            output.clear();
+            return false;
+        }
+        output.insert(output.end(), rest.data(), primary.data() + *stage_split);
+        rest = primary.subspan(*stage_split);
+        append_completion_barrier(output);
+        append_counter(output, samples.address + 2 * sizeof(uint64_t));
+    }
     for (const auto offset : boundaries) {
         const auto* boundary = primary.data() + offset;
         output.insert(output.end(), rest.data(), boundary);

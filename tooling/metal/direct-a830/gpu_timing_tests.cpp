@@ -110,6 +110,33 @@ static void endpoints()
     CHECK(!timing::instrument_endpoints({memory.address, 15}, primary, preamble, 4096, encoded));
     CHECK(!timing::instrument_endpoints({memory.address + 4, 16}, primary, preamble, 4096, encoded));
 
+    // A stage split (render stage-boundary sampling) stamps the third sample after a completion
+    // barrier at the given primary word; begin and end keep their samples and sequence.
+    CHECK(timing::instrument_endpoints(memory, primary, preamble, 4096, encoded, {}, 0, 9));
+    CHECK(encoded.size() == total + timing::stage_split_words);
+    stream = encoded;
+    decoded.clear();
+    while (!stream.empty())
+        CHECK(read_packet(stream, decoded.emplace_back()));
+    size_t exec = 0;
+    while (exec < decoded.size() && decoded[exec].id != CP_EXEC_CS)
+        ++exec;
+    CHECK(exec + 4 < decoded.size());
+    CHECK(decoded[exec + 1].id == CP_WAIT_FOR_IDLE && decoded[exec + 2].id == CP_BARRIER &&
+          decoded[exec + 2].payload.size() == 1 && decoded[exec + 2].payload[0] == 1);
+    const auto& split = decoded[exec + 3];
+    CHECK(split.id == CP_REG_TO_MEM && split.payload.size() == 3 && split.payload[0] == 0x400808e7u &&
+          (split.payload[1] | (uint64_t(split.payload[2]) << 32)) == memory.address + 16);
+    CHECK(decoded[exec + 4].id == CP_EVENT_WRITE7);
+    const auto& last = decoded[decoded.size() - 2];
+    CHECK((last.payload[1] | (uint64_t(last.payload[2]) << 32)) == memory.address + 8);
+    CHECK(!timing::instrument_endpoints({memory.address, 23}, primary, preamble, 4096, encoded, {}, 0, 9));
+    CHECK(!timing::instrument_endpoints(memory, primary, preamble, 4096, encoded, {}, 0, primary.size() + 1));
+    const std::array<size_t, 1> boundary{9};
+    CHECK(!timing::instrument_endpoints(memory, primary, preamble, 4096, encoded, boundary, 0, 9));
+    CHECK(!timing::instrument_endpoints(memory, primary, preamble, total + timing::stage_split_words - 1, encoded,
+                                        {}, 0, 9));
+
     // Endpoint wrapping preserves every profiler packet and sample, adding
     // its two independent destinations and their ordering packets.
     timing::Batch profile;

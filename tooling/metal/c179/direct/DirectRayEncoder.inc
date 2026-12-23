@@ -96,6 +96,8 @@
     if (![self finish])
         return;
     NSArray<dispatch_block_t>* builds = [_builds copy];
+    // The builds are the sampled pass's work: its sampling closes after they are queued.
+    const DirectPassSamplingClose closeSampling{self.commandBuffer};
     [self.commandBuffer endEncoder:^{
         for (dispatch_block_t build in builds)
             build();

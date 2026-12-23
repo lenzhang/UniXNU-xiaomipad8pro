@@ -195,22 +195,35 @@ static NSData* resolveSamples(id samples, NSRange range)
 }
 @end
 
-// One pass's sample attachments (render, compute or blit pass descriptor). The command buffer
-// brackets the pass's tasks: the start drains earlier work so the pass's endpoint records are its
-// own, the end drains the pass and publishes the first record's begin tick to the start indices
-// and the last record's end tick to the end indices. The object retains the sample buffers until
-// the pass publishes (a client may release them before the command buffer retires).
+// One pass's sample attachments (render, compute, blit or acceleration-structure pass descriptor).
+// The command buffer brackets the pass's tasks: the start drains earlier work so the pass's
+// endpoint records are its own, the end drains the pass and publishes the GPU stamps. The object
+// retains the sample buffers until the pass publishes (a client may release them before the
+// command buffer retires).
 struct DirectPassSampling {
+    // start / end: the first record's begin and the last record's end (the pass edges).
+    // vertexEnd / fragmentStart (render): the engine reports them per chunk of a pass that asks
+    // for them (GpuTiming SubmissionTimes): a binned GMEM chunk's stamp after its binning (vertex)
+    // pass drained, before its first tile; a chunk with draws and no binning runs vertex and
+    // fragment work interleaved over the whole chunk, so its stages span its edges. The latest
+    // vertex end ends the vertex stage, the earliest fragment begin starts the fragment stage.
+    enum class Point : uint8_t { start, end, vertexEnd, fragmentStart };
     struct Target {
         NAMDirectSamples* samples;
         NSUInteger index;
-        bool end;
+        Point point;
         NAMDirectCounterWrite* write = nil;
     };
     std::vector<Target> targets;
     native::detail::timing::EndpointRecords saved;
     bool started = false;
+    // Work that does not record GPU endpoints on the command buffer (acceleration-structure
+    // builds) is bracketed by GPU marker stamps before and after it.
+    bool bracket = false;
 
+    // A pass whose later tasks never ran (its command buffer failed between them) still
+    // publishes MTLCounterErrorValue to the writes it began.
+    ~DirectPassSampling() { abort(); }
     // Executed on the serial worker when the pass's first task begins.
     void start()
     {
@@ -224,15 +237,42 @@ struct DirectPassSampling {
         namespace timing = native::detail::timing;
         const auto first = timing::timestamps(records.first), last = timing::timestamps(records.last);
         const bool ordered = first && last && timing::counter_delta(first->begin, last->end) < timing::counter_period / 2;
+        const auto within = [&](uint64_t tick) {
+            return timing::counter_delta(first->begin, tick) <= timing::counter_delta(first->begin, last->end);
+        };
         for (auto& target : targets) {
             if (!target.write)
                 continue;
             std::optional<uint64_t> ticks;
-            if (ordered)
-                ticks = target.end ? last->end : first->begin;
+            if (ordered) {
+                switch (target.point) {
+                case Point::start: ticks = first->begin; break;
+                case Point::end: ticks = last->end; break;
+                // Without stage-sampled chunks (the pass ran no render chunk of its own) the
+                // stages span the pass; without vertex work the vertex stage ends where it began.
+                case Point::vertexEnd:
+                    ticks = !records.staged ? last->end : records.vertex_end.value_or(first->begin);
+                    break;
+                case Point::fragmentStart:
+                    ticks = !records.staged ? first->begin : records.fragment_begin.value_or(first->begin);
+                    break;
+                }
+                if (!within(*ticks))
+                    ticks.reset();
+            }
             [target.write retireWithTicks:ticks];
             target.write = nil;
         }
+    }
+    // The pass failed at run time: every begun write resolves to MTLCounterErrorValue.
+    void abort() noexcept
+    {
+        for (auto& target : targets) {
+            if (target.write)
+                [target.write retireWithTicks:std::nullopt];
+            target.write = nil;
+        }
+        started = false;
     }
 };
 
@@ -254,33 +294,47 @@ static std::shared_ptr<DirectPassSampling> directPassSampling(Array* attachments
             continue;
         }
         auto* samples = (NAMDirectSamples*)buffer;
-        for (const auto& [index, end] : indices(attachment)) {
+        for (const auto& [index, point] : indices(attachment)) {
             if (index == MTLCounterDontSample || !directCounterWriteIndexValid(index, samples.sampleCount))
                 continue;
             if (!sampling)
                 sampling = std::make_shared<DirectPassSampling>();
-            sampling->targets.push_back({samples, index, end});
+            sampling->targets.push_back({samples, index, point});
         }
     }
     return sampling;
 }
 
+using DirectSamplePoint = DirectPassSampling::Point;
+
 static std::shared_ptr<DirectPassSampling> directRenderPassSampling(MTLRenderPassDescriptor* descriptor, id<MTLDevice> device)
 {
-    // One GPU pass: the vertex and fragment boundaries share the pass's start and end stamps.
     return directPassSampling(descriptor.sampleBufferAttachments, device,
         [](MTLRenderPassSampleBufferAttachmentDescriptor* a) {
-            return std::array<std::pair<NSUInteger, bool>, 4>{{{a.startOfVertexSampleIndex, false},
-                {a.endOfVertexSampleIndex, true}, {a.startOfFragmentSampleIndex, false}, {a.endOfFragmentSampleIndex, true}}};
+            return std::array<std::pair<NSUInteger, DirectSamplePoint>, 4>{{
+                {a.startOfVertexSampleIndex, DirectSamplePoint::start}, {a.endOfVertexSampleIndex, DirectSamplePoint::vertexEnd},
+                {a.startOfFragmentSampleIndex, DirectSamplePoint::fragmentStart}, {a.endOfFragmentSampleIndex, DirectSamplePoint::end}}};
         });
+}
+
+// The render pass asks for its vertex/fragment transition: its binned chunks stamp it.
+static bool directRenderPassSamplesStages(MTLRenderPassDescriptor* descriptor)
+{
+    for (NSUInteger i = 0; i < 4; ++i) {
+        auto* a = descriptor.sampleBufferAttachments[i];
+        if (a.sampleBuffer && (a.endOfVertexSampleIndex != MTLCounterDontSample ||
+                               a.startOfFragmentSampleIndex != MTLCounterDontSample))
+            return true;
+    }
+    return false;
 }
 
 static std::shared_ptr<DirectPassSampling> directComputePassSampling(MTLComputePassDescriptor* descriptor, id<MTLDevice> device)
 {
     return directPassSampling(descriptor.sampleBufferAttachments, device,
         [](MTLComputePassSampleBufferAttachmentDescriptor* a) {
-            return std::array<std::pair<NSUInteger, bool>, 2>{{{a.startOfEncoderSampleIndex, false},
-                                                               {a.endOfEncoderSampleIndex, true}}};
+            return std::array<std::pair<NSUInteger, DirectSamplePoint>, 2>{{
+                {a.startOfEncoderSampleIndex, DirectSamplePoint::start}, {a.endOfEncoderSampleIndex, DirectSamplePoint::end}}};
         });
 }
 
@@ -288,9 +342,22 @@ static std::shared_ptr<DirectPassSampling> directBlitPassSampling(MTLBlitPassDes
 {
     return directPassSampling(descriptor.sampleBufferAttachments, device,
         [](MTLBlitPassSampleBufferAttachmentDescriptor* a) {
-            return std::array<std::pair<NSUInteger, bool>, 2>{{{a.startOfEncoderSampleIndex, false},
-                                                               {a.endOfEncoderSampleIndex, true}}};
+            return std::array<std::pair<NSUInteger, DirectSamplePoint>, 2>{{
+                {a.startOfEncoderSampleIndex, DirectSamplePoint::start}, {a.endOfEncoderSampleIndex, DirectSamplePoint::end}}};
         });
+}
+
+static std::shared_ptr<DirectPassSampling> directAccelerationPassSampling(MTLAccelerationStructurePassDescriptor* descriptor,
+                                                                          id<MTLDevice> device)
+{
+    auto sampling = directPassSampling(descriptor.sampleBufferAttachments, device,
+        [](MTLAccelerationStructurePassSampleBufferAttachmentDescriptor* a) {
+            return std::array<std::pair<NSUInteger, DirectSamplePoint>, 2>{{
+                {a.startOfEncoderSampleIndex, DirectSamplePoint::start}, {a.endOfEncoderSampleIndex, DirectSamplePoint::end}}};
+        });
+    if (sampling)
+        sampling->bracket = true;
+    return sampling;
 }
 
 API_AVAILABLE(macos(26.0))
