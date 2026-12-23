@@ -1,3 +1,27 @@
 # Known tablet differences for suite metalmatrix (the regression gate: report shows only NEW and FIXED).
 # PATTERN<TAB>CLASSES<TAB>LEDGER-ID[<TAB>NOTE]   PATTERN: fnmatch on the normalized case id; CLASSES: comma list or *
 # (classes: regress crash timeout pixel capability overclaim). One row per defect group; the lead assigns the ledger id.
+# Seeded from the first tablet diff (pad2, 2026-12-23, 32 groups, all reproduced solo); CAND-* until the lead assigns ids.
+blend.*srcasat*	regress	CAND-1223-M01	SourceAlphaSaturated refused as source and as destination factor ("outside the source RGB factor"), rgba8 + rgba16f, 66 cases
+prim.point*	pixel	CAND-1223-M02	point primitives draw nothing: 6/1024 px (size 1) and 96/1024 px (size 4) missing on every draw path, 36 cases
+point.*	pixel	CAND-1223-M02	point size 1..63: 4*N*N px differ = the four points not drawn; point.fetch.vertexid the same
+msaa.[24]x.point4.*	pixel	CAND-1223-M02	MSAA resolve of points (points missing)
+attach.*.cube.l0.s[1-5]	regress	CAND-1223-M03	render into cube face 1..5 refused: "Direct render attachment subresource is out of bounds" (face 0 passes)
+attach.*.cube.l[1-9].*	regress	CAND-1223-M03	render into a face of cube mip 1, 2 refused (same check)
+attach.*.3d.l0.s[1-9]	regress	CAND-1223-M03	render into a 3D plane above 0 refused (same check; plane 0 passes)
+attach.*.3d.l[1-9].*	regress	CAND-1223-M03	render into a plane of 3D mip 1, 2 refused (same check)
+depth.d16.equal.*	pixel	CAND-1223-M04	Depth16Unorm compare: 60/512 px differ (equal, lequal, notequal, greater; less, gequal, always, never pass)
+depth.d16.lequal.*	pixel	CAND-1223-M04
+depth.d16.notequal.*	pixel	CAND-1223-M04
+depth.d16.greater.*	pixel	CAND-1223-M04
+msaa.8x.*	capability	CAND-1223-M05	8x MSAA declined (sample count); the Mac runs it
+vfmt.rg11b10f.*	regress	CAND-1223-M06	vertex format FloatRG11B10 refused ("no Gen8 vertex fetch")
+vfmt.rgb9e5f.*	regress	CAND-1223-M06	vertex format FloatRGB9E5 refused ("no Gen8 vertex fetch")
+blend.rgba8.add.dst*.dst*	pixel	CAND-1223-M07	destination-colour blend factors on rgba8: 2/64 px beyond 0.008
+tex.*.border	pixel	CAND-1223-M08	clampToBorderColor sampling (nearest and linear): 476/576 px differ
+view.0a1g.[rs]*	pixel	W-095	texture view swizzle lost on read and sample, 256/256 px (fix READY on its branch, not in the driver this run used)
+view.bgra.[rs]*	pixel	W-095
+view.rrr1.[rs]*	pixel	W-095
+blit.copy-astc	capability	CAND-1223-M09	ASTC declined (ANGLE: no GL_KHR_texture_compression_astc_ldr either)
+compute.math	pixel	CAND-1223-M10	compute math: 3/128 results beyond 0.002 relative
+icb.render.*	regress	CAND-1223-M11	render indirect command buffers refused (supportIndirectCommandBuffers)
