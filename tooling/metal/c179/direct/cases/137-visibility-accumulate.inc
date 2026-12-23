@@ -3,7 +3,7 @@
 // W-136 Q6: Metal 26's MTLRenderPassDescriptor.visibilityResultType. Reset replaces the slots a pass uses;
 // Accumulate adds the pass's Counting results to the slots' values and ORs its Boolean results into them, and a
 // slot the pass does not use keeps its value (measured on the Mac's GPU: the mtlfrag rows vis-accum and
-// vis-accum-pre). Two passes draw the same rectangle (the mock counts the same samples for each): the first
+// vis-accum-pre: 1000 -> 1256, 4 -> 5, 5 -> 5). Two passes draw the same rectangle (the mock counts the same samples for each): the first
 // Reset, the second Accumulate.
 
 namespace dm137Fixture {
@@ -76,21 +76,24 @@ static void dm137(id<MTLDevice> device, char** argv)
         slots[3] = 4;
         slots[4] = 0;
         slots[5] = 1000;
+        slots[6] = 5;
         pass(MTLVisibilityResultTypeAccumulate, [&](id<MTLRenderCommandEncoder> e) {
             draw(e, MTLVisibilityResultModeCounting, 8);
             draw(e, MTLVisibilityResultModeCounting, 16);
             draw(e, MTLVisibilityResultModeBoolean, 24);
             draw(e, MTLVisibilityResultModeBoolean, 32);
+            draw(e, MTLVisibilityResultModeBoolean, 48);
         });
-        printf("dm137 samples=%llu slots=%llu,%llu,%llu,%llu,%llu\n", (unsigned long long)samples,
+        printf("dm137 samples=%llu slots=%llu,%llu,%llu,%llu,%llu,%llu\n", (unsigned long long)samples,
                (unsigned long long)slots[1], (unsigned long long)slots[2], (unsigned long long)slots[3],
-               (unsigned long long)slots[4], (unsigned long long)slots[5]);
+               (unsigned long long)slots[4], (unsigned long long)slots[5], (unsigned long long)slots[6]);
         require(slots[0] == 0xeeeeeeeeeeeeeeeeull, "dm137 untouched slot 0 kept");
         require(slots[1] == 2 * samples, "dm137 Accumulate adds a Counting pass to the Reset pass's count");
         require(slots[2] == 1000 + samples, "dm137 Accumulate adds to a value the app wrote");
         require(slots[3] == 5, "dm137 Accumulate ORs a Boolean result into 4");
         require(slots[4] == 1, "dm137 Accumulate ORs a Boolean result into 0");
         require(slots[5] == 1000, "dm137 a slot the pass does not use keeps its value");
+        require(slots[6] == 5, "dm137 Accumulate ORs a Boolean result into 5 (no sum)");
         puts("dm137 visibility accumulate passed");
     } else {
         puts("dm137 needs macOS 26 (visibilityResultType)");
