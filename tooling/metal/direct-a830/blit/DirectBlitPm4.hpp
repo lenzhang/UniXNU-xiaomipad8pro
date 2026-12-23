@@ -25,12 +25,24 @@
 //   CP_MEM_WRITE      0x3d  payload 2+n: ADDR qword, then n dwords.
 //
 // Every IB is self-contained:
-//   prologue  CP_THREAD_CONTROL(BR) / CP_EVENT_WRITE7(CACHE_INVALIDATE7) / CP_WAIT_FOR_IDLE
+//   prologue  CP_THREAD_CONTROL(BR) / CP_EVENT_WRITE7(CACHE_INVALIDATE7) / CP_WAIT_FOR_IDLE /
+//             CP_WAIT_FOR_ME
 //   body      copy, fill and 2D packets, split so the IB stays within its dword budget
-//   epilogue  CP_WAIT_FOR_IDLE; the last IB adds CP_EVENT_WRITE7(CACHE_FLUSH7) and
-//             CP_EVENT_WRITE7(CACHE_CLEAN | WRITE_ENABLED, writeback_iova, tag).
+//   epilogue  CP_WAIT_MEM_WRITES / CP_WAIT_FOR_IDLE; the last IB adds CP_EVENT_WRITE7(CACHE_FLUSH7)
+//             and CP_EVENT_WRITE7(CACHE_CLEAN | WRITE_ENABLED, writeback_iova, tag).
 // Only the last IB writes the tag, so a tag visible to the CPU means the whole
 // batch retired.
+//
+// CP stores (CP_MEMCPY, CP_MEM_TO_MEM, CP_MEM_WRITE) start in order but land
+// asynchronously; a WFI does not wait for them (Mesa tu_cmd_buffer.h,
+// TU_ACCESS_CP_WRITE). CP_WAIT_MEM_WRITES orders later pipe work (events, the
+// fence tag, the next job's draws) after them. The CP's own reads (CP_MEMCPY,
+// an unflagged CP_MEM_TO_MEM) do not wait for pending WFIs or memory-write
+// waits (Mesa TU_STAGE_BV_CP) until a CP_WAIT_FOR_ME. So the prologue's
+// WAIT_FOR_ME orders this IB's reads after earlier jobs, a dependent CP_MEMCPY
+// is preceded by CP_WAIT_MEM_WRITES + CP_WAIT_FOR_ME, and every IB ends with
+// CP_WAIT_MEM_WRITES so that its last bytes land before the fence and before
+// any later reader.
 //
 // Granularity: CP_MEM_TO_MEM and CP_MEM_WRITE move whole 32-bit dwords, so
 // every address, pitch and length must be a multiple of 4 (refused otherwise).
@@ -69,8 +81,12 @@ inline constexpr uint32_t kEventDstRam = 0u << 24;
 inline constexpr uint64_t kIovaLimit = UINT64_C(1) << 48;
 inline constexpr uint32_t kMaxIbDwords = 0xfffff;
 inline constexpr uint32_t kFillDwordsPerPacket = 1024;
-inline constexpr uint32_t kPrologueDwords = 5;
-inline constexpr uint32_t kEpilogueDwords = 8;
+inline constexpr uint32_t kPrologueDwords = 6;
+// Every IB ends with the seal (CP_WAIT_MEM_WRITES, CP_WAIT_FOR_IDLE); the last
+// one adds the fence (CACHE_FLUSH7, then the CACHE_CLEAN tag write).
+inline constexpr uint32_t kSealDwords = 2;
+inline constexpr uint32_t kFenceDwords = 7;
+inline constexpr uint32_t kEpilogueDwords = kSealDwords + kFenceDwords;
 inline constexpr uint32_t kMinIbDwords = kPrologueDwords + kEpilogueDwords + 3 + kFillDwordsPerPacket;
 inline constexpr uint32_t kMaxDimension = 1u << 20;
 inline constexpr uint32_t kMaxPitch = 1u << 24;
@@ -197,10 +213,14 @@ struct BlitSimStats {
     uint64_t fences = 0;
     uint64_t invalidates = 0;
     uint64_t flushes = 0;
+    uint64_t lost_stores = 0;   // CP stores no CP_WAIT_MEM_WRITES covered (not landed)
 };
 
-// Decodes and executes the IBs of a batch in order. Returns false (and sets
-// *error) on a structural fault or an access outside every region.
+// Decodes and executes the IBs of a batch in order, with the CP's stores
+// landing only where a CP_WAIT_MEM_WRITES / CP_WAIT_FOR_ME (or a flagged
+// CP_MEM_TO_MEM) makes them visible: regions end as the next reader sees them.
+// Returns false (and sets *error) on a structural fault or an access outside
+// every region.
 bool simulate_blit_stream(const std::vector<std::vector<uint32_t>>& ibs,
                           std::vector<BlitRegion>& regions, BlitSimStats* stats,
                           std::string* error = nullptr);
