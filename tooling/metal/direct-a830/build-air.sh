@@ -119,6 +119,11 @@ patches=(
   "$here/air/0064-translator-reflection-sizeless-pointee.patch"
   "$here/air/0065-translator-packed-vector-array-pointee.patch"
   "$here/air/0066-translator-reflection-specialized-adce-reads.patch"
+  # W-159 (cap-simdgroup-matrix-1223): bfloat-result 8x8 products and matrix blocks through
+  # pointers loaded from memory (Tint's argument buffers) lower instead of refusing; its
+  # interpreter test compares tests/simdgroup-matrix/forms.metal with an Apple GPU byte for byte.
+  # Only crates/metal2vulkan{,-air}/** paths, so the include filter below applies all of it.
+  "$here/air/0067-translator-simdgroup-matrix-bf16-results-and-loaded-pointer-blocks.patch"
   # S47 01-fix-lineage-test-hunks-1216: 0010's test companion. The fork recipe git-am's 0010 and
   # 0011 together; the Direct line carried only the behaviour patch, leaving the two canon tests
   # expecting the typed FunctionConstantIndex error the `continue` replaced.
@@ -180,8 +185,10 @@ if [ ! -f "$out/translator/Cargo.toml" ] ||
   # gains its zero-fill barrier), so the staged semantics version moves with the port: one above
   # whatever this line already closes at (1938 here, the cargo-red lane's bump), i.e. 1939. The
   # pair's own cache hunks (1926->1928->1929 on the NAM line) are excluded at apply like every
-  # other cache hunk, so this sed is the only place the Direct line's version is set.
-  sed 's/^pub const SEMANTICS_VERSION: u32 = 1922;$/pub const SEMANTICS_VERSION: u32 = 1939;/' \
+  # other cache hunk, so this sed is the only place the Direct line's version is set. 0067 turns
+  # two refusals into translations (a bfloat-result product, a block through a loaded pointer),
+  # an output change under an unchanged key: 1940.
+  sed 's/^pub const SEMANTICS_VERSION: u32 = 1922;$/pub const SEMANTICS_VERSION: u32 = 1940;/' \
     "$stage/crates/metal2vulkan/src/cache/mod.rs" > "$stage/cache-version"
   mv "$stage/cache-version" "$stage/crates/metal2vulkan/src/cache/mod.rs"
   rm -rf "$stage/.git"
