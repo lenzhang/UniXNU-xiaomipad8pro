@@ -8,7 +8,7 @@
 //   (default, no argument)         prove each controller at the first poll, then a window per sensor from its consumers' own limits.
 //                                  Proof or attach failure, repeated misses, a stray-line storm or too many late or spurious events
 //                                  end the path for the boot; the guard sweeps then run on.
-//   piano-thermal-irq-poll-ms      the sweep at rest (1000; 250..1000: shorter only, it cannot be switched off)
+//   piano-thermal-irq-poll-ms      the sweep at rest (1000; 250..1000: shorter only; 0 is 1000: it cannot be switched off)
 //   piano-thermal-irq-test=N       the synthetic test: per controller one sensor's upper threshold N tenths of a degree above its
 //                                  reading (1..200), for piano-thermal-irq-test-s (120; 10..600), then the window back
 // Writes (TM ranges only): TM_Sn_UPPER_LOWER_THRESHOLD of the armed sensors, TM_UPPER_LOWER_INT_MASK and _CLEAR, TM_INT_EN (to 7,
@@ -188,7 +188,8 @@ uint32_t pianothermal::irq::hookLevel() { return arg("piano-thermal-irq", 1) ? 1
 
 uint32_t pianothermal::irq::hookRestMs()
 {
-  return clampU(arg("piano-thermal-irq-poll-ms", SweepClock::kRestMs), SweepClock::kRestMinMs, SweepClock::kRestMs);
+  const uint32_t ms = arg("piano-thermal-irq-poll-ms", SweepClock::kRestMs);   // 0 (off before 2026-12-23) is the default now
+  return ms ? clampU(ms, SweepClock::kRestMinMs, SweepClock::kRestMs) : SweepClock::kRestMs;
 }
 
 void pianothermal::irq::hookStart(IOService *svc, const uintptr_t tm[kControllers], uint32_t restMs, uint64_t startNs)

@@ -272,7 +272,7 @@ once); the fixed level (mode 2) has no power caps and ignores it. One line per c
 | `piano-thermal-adc-s` | `-log-s` (30) | the ADC round period, 5..3600 s (the first round right after the start survey, after `-delay`) |
 | `piano-thermal-sleep-mask=1` | 0 | a system sleep also masks the threshold interrupts (the suspend hooks, §5); 0: the thread is parked only |
 | `piano-thermal-irq=0` | 1 (the interrupts; 0: a guard sweep every 100 ms) | §13: the TSENS upper/lower threshold interrupts (SPI 771-774): a proof on each controller at the first poll, then a window per sensor; any failure, repeated misses or a stormy interrupt: off for the boot, the guard sweeps run on. Needs `piano-thermal` ≥ 1 (or an argument that implies it); a system sleep then masks as with `-sleep-mask=1` |
-| `piano-thermal-irq-poll-ms` | 1000 | the sweep at rest, 250..1000: shorter only; it cannot be longer or switched off (§13.7) |
+| `piano-thermal-irq-poll-ms` | 1000 | the sweep at rest, 250..1000: shorter only; 0 is 1000, it cannot be longer or switched off (§13.7) |
 | `piano-thermal-irq-test=N` / `-test-s` | 0 / 120 | the synthetic test (§13.8): per controller the hottest sensor's upper threshold N tenths of a degree above its reading (1..200), for that many seconds (10..600), then its window back |
 
 ### 7. Kernel archive / component
