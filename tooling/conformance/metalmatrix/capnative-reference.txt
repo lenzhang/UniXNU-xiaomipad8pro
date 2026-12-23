@@ -24,3 +24,8 @@ cap.samplepos.2x.custom status=ok w=64 h=1 tol=f32:0.006:0 hash=62515779c975a583
 cap.samplepos.4x.default status=ok w=64 h=1 tol=f32:0.006:0 hash=749a3435c4e66883
 cap.samplepos.4x.custom status=ok w=64 h=1 tol=f32:0.006:0 hash=a848003000157c83
 cap.samplepos.4x.depth status=ok w=64 h=1 tol=f32:0.006:0 hash=052cc5e72527440b
+cap.cubic.rgba8.2d status=ok w=1024 h=1 tol=f32:0.01:0 hash=89217108b1151b8f
+cap.cubic.rgba16f.2d status=ok w=1024 h=1 tol=f32:0.01:0 hash=2786607dd85492f8
+cap.cubic.r32f.2d status=ok w=1024 h=1 tol=f32:0.01:0 hash=046275fead9e7d43
+cap.cubic.rgba8.3d status=ok w=1024 h=1 tol=f32:0.01:0 hash=fc0d03e3b8be86d3
+cap.cubic.rgba8.linear status=ok w=1024 h=1 tol=f32:0.01:0 hash=fc0d03e3b8be86d3

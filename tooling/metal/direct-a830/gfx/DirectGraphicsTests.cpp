@@ -429,6 +429,21 @@ void fixture(std::span<const uint8_t> library, Scenario scenario, const char* na
         check(null_texture.null_images.size() == 1 &&
               std::ranges::count(fs_data.descriptors, uv) == 1 && !std::ranges::count(null_texture.descriptors, uv) &&
               null_texture.null_images.front() < null_texture.descriptors.size(), "unbound texture slot 15 is a null image");
+        // A cubic sampler keeps the hardware cubic filter on a view that takes it and its
+        // linear form on one that does not (a 3D, cube or 32-bit float view); never nearest.
+        const tex::SamplerSpec cubic_spec{.min_filter = tex::Filter::cubic, .mag_filter = tex::Filter::cubic};
+        const auto cubic_state = tex::pack_sampler(cubic_spec);
+        const auto linear_state = tex::pack_sampler(tex::without_cubic(cubic_spec));
+        auto cubic = bindings;
+        cubic.samplers[15] = {.descriptor = &cubic_state, .linear = &linear_state};
+        const auto cubic_upload = pipeline.prepare(Program::Fragment, cubic);
+        check(samplers(cubic_upload, cubic_state) == samplers(fs_data, sampler) &&
+              !samplers(cubic_upload, linear_state), "a cubic sampler on cubic views keeps the cubic filter");
+        for (auto& texture : cubic.textures)
+            texture.cubic = false;
+        const auto linear_upload = pipeline.prepare(Program::Fragment, cubic);
+        check(samplers(linear_upload, linear_state) == samplers(fs_data, sampler) &&
+              !samplers(linear_upload, cubic_state), "a cubic sampler on other views falls back to linear");
         auto invalid = bindings;
         invalid.buffers[30].bytes = uint64_t{1} << 32;
         rejects("buffer byte count overflow", [&] { pipeline.prepare(Program::Fragment, invalid); });

@@ -10,13 +10,16 @@
 //   cap.vol.<fmt>.*        C10: block-compressed formats in a 3D texture: create, upload, sample (fs_tex_3d), copy back.
 //   cap.msaa32.<fmt>.<n>x  C1: RGBA32Float / RG32Float at 2x and 4x: render, resolve, and read the resolved target.
 //   cap.memoryless.*       C11: a memoryless MSAA colour and a memoryless depth that stay in tile memory, and a 2048x2048
-//                          pass with 52 B of attachments per pixel, a footprint for which the Direct engine leaves GMEM.
+//                          pass with 52 B of attachments per pixel (the Direct engine keeps it in GMEM: 22x16 bins, measured
+//                          by direct-render-memoryless).
 //   cap.xr10.*             XR10: what a client gets for the extended-range formats: the device answer, a CAMetalLayer
 //                          pixelFormat round trip, and a render + readback of an out-of-range value through BGR10_XR.
 //   cap.samplepos.*        WI-F4: programmable sample positions. A quad whose right edge runs through the pixel centres of
 //                          column 8 covers exactly the samples left of x = 0.5 in that column, so the resolved column reads
 //                          the positions back: the standard ones (2 of 2 / 2 of 4 left: 0.5), custom ones (1.0 at 2x, 0.75
 //                          at 4x), and the 4x depth case (the nearer edge quad wins only at its covered samples).
+//   cap.cubic.*            WI-F3: the cubic filter (raw value 2) magnifying an impulse texture: 2D RGBA8 and RGBA16Float
+//                          (Catmull-Rom on the Mac), R32Float (bilinear on the Mac), a 3D view, and a linear control.
 
 #import <QuartzCore/CAMetalLayer.h>
 #import <objc/message.h>
@@ -388,5 +391,52 @@ static void famCapNative(void) {
       gTol = tolF(2.0f / 510, 0);
       return drawTextured(rt, nil, "fs_tex_read", tu, W, H);
     });
+  }
+
+  // ---- WI-F3: the cubic filter (MTLSamplerMinMagFilter raw value 2, Core Animation's), magnifying an 8x8 impulse
+  // texture 4x. "linear" is the control: a cubic row whose readback equals it was filtered linearly.
+  {
+    const char *names[] = {"rgba8.2d", "rgba16f.2d", "r32f.2d", "rgba8.3d", "rgba8.linear"};
+    const MTLPixelFormat pf[] = {MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA16Float, MTLPixelFormatR32Float,
+                                 MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA8Unorm};
+    for (int v = 0; v < 5; v++) {
+      const MTLPixelFormat F = pf[v];
+      add([NSString stringWithFormat:@"cap.cubic.%s", names[v]], ^NSString * {
+        const int N = 8, W = 32, H = 32, Z = v == 3 ? 2 : 1;
+        MTLTextureDescriptor *d = [MTLTextureDescriptor new];
+        d.textureType = v == 3 ? MTLTextureType3D : MTLTextureType2D;
+        d.pixelFormat = F;
+        d.width = N; d.height = N; d.depth = Z;
+        d.usage = MTLTextureUsageShaderRead;
+        d.storageMode = MTLStorageModeShared;
+        id<MTLTexture> t = [D newTextureWithDescriptor:d];
+        if (!t) return @"unsupported: texture";
+        // 0.25 everywhere, 1.0 at (3, 3), 0.0 at (5, 4): Catmull-Rom over- and undershoots next to both, linear does not
+        float texel[8][8];
+        for (int y = 0; y < N; y++)
+          for (int x = 0; x < N; x++) texel[y][x] = x == 3 && y == 3 ? 1.0f : x == 5 && y == 4 ? 0.0f : 0.25f;
+        for (int z = 0; z < Z; z++) {
+          uint8_t bytes[8 * 8 * 8];
+          size_t bpp = F == MTLPixelFormatRGBA16Float ? 8 : 4;
+          for (int y = 0; y < N; y++)
+            for (int x = 0; x < N; x++) {
+              const float f = z ? 1.0f - texel[y][x] : texel[y][x];
+              uint8_t *o = bytes + (y * N + x) * bpp;
+              if (F == MTLPixelFormatRGBA16Float) { __fp16 h[4] = {f, f, f, 1}; memcpy(o, h, 8); }
+              else if (F == MTLPixelFormatR32Float) memcpy(o, &f, 4);
+              else { const uint8_t c = (uint8_t)lrintf(f * 255); o[0] = o[1] = o[2] = c; o[3] = 255; }
+            }
+          [t replaceRegion:MTLRegionMake3D(0, 0, z, N, N, 1) mipmapLevel:0 slice:0 withBytes:bytes
+               bytesPerRow:N * bpp bytesPerImage:N * N * bpp];
+        }
+        MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+        sd.minFilter = sd.magFilter = v == 4 ? MTLSamplerMinMagFilterLinear : (MTLSamplerMinMagFilter)2;
+        id<MTLSamplerState> s = [D newSamplerStateWithDescriptor:sd];
+        if (!s) return @"unsupported: cubic sampler";
+        TUni tu = {W, H, 1, 1, 0, 0, 0, v == 3 ? 0.25f : 0, 0, 0, 0, 0};
+        gTol = tolF(0.01f, 0);
+        return drawTextured(t, s, v == 3 ? "fs_tex_3d" : "fs_tex", tu, W, H);
+      });
+    }
   }
 }
