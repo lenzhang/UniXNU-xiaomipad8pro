@@ -542,7 +542,18 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         if(power_->inFlight() && nextWatchdog_<next)next=nextWatchdog_;
     }
     /* 6. Once a second: status rows, memory row, unwired fault lines, underruns. */
-    if(now>=nextStatus_) {periodic(now);nextStatus_=now+ms(config_.statusMs);}
+    if(now>=nextStatus_) {
+#ifdef ADRENO830_MACOS
+        /* W-065: with the windows paused (a quiet GPU, 95e50cefe) window() no longer samples IFPC; the status tick does, so
+         * an idle desktop's collapse is still bounded (CX-only reads, no GX access, no extra wakeup of this thread). Not when
+         * this tick's window() already sampled (it paused the windows at this `now`): one sample per instant. */
+        if(active && __atomic_load_n(&windowsPaused_,__ATOMIC_SEQ_CST) && lastSample_!=now && power_->accessBegin(false)) {
+            power_->sampleIfpc(now);
+            power_->accessEnd(false);
+        }
+#endif
+        periodic(now);nextStatus_=now+ms(config_.statusMs);
+    }
     if(nextStatus_<next)next=nextStatus_;
 #ifdef ADRENO830_MACOS
     /* 7. UniXNU-piano: the idle votes (A830Idle.h), on this thread, which owns the host votes after S10. */

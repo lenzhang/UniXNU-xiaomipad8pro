@@ -382,7 +382,8 @@ public:
     void setCxState(bool on,bool lost) {__atomic_store_n(&cxOn_,on,__ATOMIC_RELEASE);cxLost_=lost;cxRestored_=false;}
     bool ifpcActive() const {return __atomic_load_n(&ifpcActive_,__ATOMIC_ACQUIRE);}
     uint32_t gmuEpoch() const {return __atomic_load_n(&gmuEpoch_,__ATOMIC_ACQUIRE);}
-    /* The DCVS window holds CX access and passes its own timestamp (no clock read here). */
+    /* The DCVS thread (its window, or the status tick while macOS pauses the windows) holds CX access and passes its own
+     * timestamp (no clock read here). */
     void sampleIfpc(uint64_t now);
     A830IfpcResidency ifpcResidency() const {
         return {__atomic_load_n(&ifpcResidency_.offNsMin,__ATOMIC_RELAXED),

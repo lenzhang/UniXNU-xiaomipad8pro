@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 /* UniXNU-piano (2026-12-23, W-065): the IFPC idle counters one machdep.piano_gpu_ifpc read reports, so a RAM proof can judge
  * IFPC + HWCG from one boot. Everything is counted with relaxed atomics where it happens; the clock is read only at a
- * transition the host sees (a doorbell into a collapsed GX: NativeAdrenoRing::writeWptr) or reused from the DCVS window that
- * already holds a timestamp (A830PowerState::sampleIfpc). No field wakes GX: the GMU registers read are CX-only.
+ * transition the host sees (a doorbell into a collapsed GX: NativeAdrenoRing::writeWptr) or reused from the DCVS tick that
+ * already holds a timestamp (A830PowerState::sampleIfpc: every DCVS window, or the 1 s status tick while the macOS build
+ * pauses quiet windows). No field wakes GX: the GMU registers read are CX-only.
  *
  * What the host can and cannot see (Linux and KGSL have no IFPC residency counter either: KGSL gen8 sums only the
  * XOCLK_4 entry count, adreno_gen8.c:3564-3576):
  *   - entries: the GMU's own IFPC entry counter (XOCLK_1 select 4, as Linux a8xx_gpu.c:679-681), reset by every GMU boot;
- *     entries_total_min adds its growth across GMU boots as the DCVS windows sample it (entries between a boot's last
+ *     entries_total_min adds its growth across GMU boots as the DCVS thread samples it (entries between a boot's last
  *     sample and its stop are missed: a lower bound);
  *   - exits_min: every collapse ends in an exit except one in progress, so entries_total_min less a collapse now in
  *     progress; the host-caused part of them is submit_wakes (a doorbell found GX collapsed and its fenced write was taken);
- *   - residency_ms_min: time between two DCVS samples that both found GX collapsed with the same entry count (one
+ *   - residency_ms_min: time between two consecutive samples that both found GX collapsed with the same entry count (one
  *     uninterrupted collapse), a lower bound; off_permille: the share of samples that found GX collapsed (a sampled estimate);
  *   - submit_wake_*: the doorbell-to-acceptance time of those wakes (the IFPC exit latency a submission pays): the
  *     typical value is the histogram's median bucket (p50_le: its upper bound), the worst is max. */
