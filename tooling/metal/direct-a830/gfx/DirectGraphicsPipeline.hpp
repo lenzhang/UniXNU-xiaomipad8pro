@@ -194,6 +194,9 @@ public:
     void trace_vertex_bindings(std::span<const GpuRange> buffers) const;
     bool can_bin() const;
     bool has_fragment() const;
+    // The stage can store memory under some binding: a written buffer slot, or a root table its code
+    // may store through (inspect_draw's writer test before any binding exists).
+    bool may_store(Program program) const;
     uint32_t input_attachment_mask() const;
 
     // Returns pipeline state for the caller's binning_ib or draw_ib. Append

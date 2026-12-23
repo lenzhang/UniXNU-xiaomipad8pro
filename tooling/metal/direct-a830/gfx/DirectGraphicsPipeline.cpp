@@ -824,6 +824,19 @@ bool DirectGraphicsPipeline::can_bin() const { return !(*impl_->stages)[GFX_VERT
 
 bool DirectGraphicsPipeline::has_fragment() const { return impl_->has_fragment; }
 
+bool DirectGraphicsPipeline::may_store(Program program) const
+{
+    const Stage& stage = (*impl_->stages)[program == Program::Fragment ? GFX_FRAGMENT : GFX_VERTEX];
+    if (stage.writes)
+        return true;
+    if (stage.no_memory_writes)
+        return false;
+    const auto root = [](const std::vector<gfx_air_word>& words) {
+        return std::ranges::any_of(words, [](const gfx_air_word& word) { return word.kind == GFX_ROOT_ADDRESS; });
+    };
+    return root(stage.push) || root(stage.arguments);
+}
+
 uint32_t DirectGraphicsPipeline::input_attachment_mask() const { return impl_->input_attachments; }
 
 void DirectGraphicsPipeline::trace_vertex_bindings(std::span<const GpuRange> buffers) const
