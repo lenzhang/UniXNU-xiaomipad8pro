@@ -153,6 +153,8 @@ struct DirectHostKernelDraw {
     int32_t scissor[4];            // x, y, width, height
     float viewport[4];             // x0, y0, x1, y1 (y runs downward for Metal's upward viewport)
     uint64_t sampled[16];          // fragment texture addresses of bindless set 1
+    uint8_t samplerCount;
+    uint32_t samplers[16][4];      // the TEX_SAMP_0..3 words of the sampler slots in the bindless heaps
 };
 struct DirectHostKernelDispatch {
     uint64_t ordinal;
