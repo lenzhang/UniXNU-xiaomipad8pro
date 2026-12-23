@@ -9,6 +9,8 @@
 //   lmsaa     a horizontal line through the pixel centres of row 8, 4x MSAA, resolved: every sample of the
 //             row is covered by a 1-pixel line (half of them by a half-width one)                       [C1]
 //   pt4       16 points of [[point_size]] 4, each a 4 x 4 block: the whole target                     [B1]
+//   ptcoord   64 points of [[point_size]] 2, each a 2 x 2 block whose top row reads [[point_coord]].y 0.25
+//             (red) and bottom row 0.75 (blue): VPC_REPLACE_MODE_CNTL's INVERT clear      [W-136 stream state]
 //   nofrag    rasterizationEnabled = NO: a void vertex function writes 2i+1 for 16 vertices, the
 //             target stays clear                                                                      [H1, H2]
 //   revdepth  viewport znear 1, zfar 0 (reversed); clip z 0.25 lands at window depth 0.75              [E7]
@@ -32,7 +34,7 @@
 
 enum { kSide = 16, kPixels = kSide * kSide, kWords = 32 };
 
-static const char* const kModes[] = {"tri", "lineh", "linev", "lmsaa", "pt4", "nofrag", "revdepth",
+static const char* const kModes[] = {"tri", "lineh", "linev", "lmsaa", "pt4", "ptcoord", "nofrag", "revdepth",
                                      "fwddepth", "vp1", "ampvp", "tess", "ratemap", "farvp"};
 
 typedef struct {
@@ -257,6 +259,24 @@ static int modePoints(void)
     unsigned char out[kPixels * 4];
     const int rc = drawPixels("vs_points", "fs_color", MTLPrimitiveTypePoint, xy, 16, 1, fullViewport(), 0.5f, 4.0f,
                               out);
+    return rc ? rc : judge(out, want, NULL);
+}
+
+// A point's top pixel row lies 0.25 of the point below its top edge, the bottom row 0.75: no row sits on 0.5.
+static int modePointCoord(void)
+{
+    float xy[128];
+    for (unsigned j = 0; j < 8; ++j)
+        for (unsigned i = 0; i < 8; ++i) {
+            xy[2 * (8 * j + i)] = 2.0f * i + 1.0f;
+            xy[2 * (8 * j + i) + 1] = 2.0f * j + 1.0f;
+        }
+    unsigned char want[kPixels];
+    for (unsigned p = 0; p < kPixels; ++p)
+        want[p] = (p / kSide) % 2 ? 2 : 1;
+    unsigned char out[kPixels * 4];
+    const int rc = drawPixels("vs_points", "fs_point_coord", MTLPrimitiveTypePoint, xy, 64, 1, fullViewport(), 0.5f,
+                              2.0f, out);
     return rc ? rc : judge(out, want, NULL);
 }
 
@@ -518,6 +538,8 @@ int main(int argc, char** argv)
             return modeLineMsaa();
         if (!strcmp(gMode, "pt4"))
             return modePoints();
+        if (!strcmp(gMode, "ptcoord"))
+            return modePointCoord();
         if (!strcmp(gMode, "nofrag"))
             return modeNoRasterization();
         if (!strcmp(gMode, "revdepth") || !strcmp(gMode, "fwddepth"))

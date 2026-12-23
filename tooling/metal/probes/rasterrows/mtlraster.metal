@@ -50,6 +50,12 @@ fragment float4 fs_color(VOut in [[stage_in]])
     return in.color;
 }
 
+// The point sprite coordinate: the top half of a point (Metal's origin is the top left) red, the bottom half blue.
+fragment float4 fs_point_coord(float2 coord [[point_coord]])
+{
+    return coord.y < 0.5 ? float4(1.0, 0.0, 0.0, 1.0) : float4(0.0, 0.0, 1.0, 1.0);
+}
+
 // The window depth the viewport transform made, as red.
 fragment float4 fs_depth(VOut in [[stage_in]])
 {
