@@ -1,0 +1,330 @@
+rm=auto mtlfrag mode=blend-add pairs=3 ok=3 result=OK
+rm=gmem mtlfrag mode=blend-add pairs=3 ok=3 result=OK
+rm=sysmem mtlfrag mode=blend-add pairs=3 ok=3 result=OK
+rm=auto mtlfrag mode=blend-sub pairs=3 ok=3 result=OK
+rm=gmem mtlfrag mode=blend-sub pairs=3 ok=3 result=OK
+rm=sysmem mtlfrag mode=blend-sub pairs=3 ok=3 result=OK
+rm=auto mtlfrag mode=blend-rsub pairs=3 ok=3 result=OK
+rm=gmem mtlfrag mode=blend-rsub pairs=3 ok=3 result=OK
+rm=sysmem mtlfrag mode=blend-rsub pairs=3 ok=3 result=OK
+rm=auto mtlfrag mode=blend-min pairs=3 ok=3 result=OK
+rm=gmem mtlfrag mode=blend-min pairs=3 ok=3 result=OK
+rm=sysmem mtlfrag mode=blend-min pairs=3 ok=3 result=OK
+rm=auto mtlfrag mode=blend-max pairs=3 ok=3 result=OK
+rm=gmem mtlfrag mode=blend-max pairs=3 ok=3 result=OK
+rm=sysmem mtlfrag mode=blend-max pairs=3 ok=3 result=OK
+rm=auto mtlfrag mode=blendf-sub pairs=1 ok=1 result=OK
+rm=gmem mtlfrag mode=blendf-sub pairs=1 ok=1 result=OK
+rm=sysmem mtlfrag mode=blendf-sub pairs=1 ok=1 result=OK
+rm=auto mtlfrag mode=blendf-rsub pairs=1 ok=1 result=OK
+rm=gmem mtlfrag mode=blendf-rsub pairs=1 ok=1 result=OK
+rm=sysmem mtlfrag mode=blendf-rsub pairs=1 ok=1 result=OK
+rm=auto mtlfrag mode=unspec red=256 want=256 px=255,0,0,255 result=OK
+rm=gmem mtlfrag mode=unspec red=256 want=256 px=255,0,0,255 result=OK
+rm=sysmem mtlfrag mode=unspec red=256 want=256 px=255,0,0,255 result=OK
+rm=auto mtlfrag mode=unspec-mask red=256 want=256 px=255,0,0,255 result=OK
+rm=gmem mtlfrag mode=unspec-mask red=256 want=256 px=255,0,0,255 result=OK
+rm=sysmem mtlfrag mode=unspec-mask red=256 want=256 px=255,0,0,255 result=OK
+rm=auto mtlfrag mode=late-depth invocations=256 red=0 result=OK
+rm=gmem mtlfrag mode=late-depth invocations=256 red=0 result=OK
+rm=sysmem mtlfrag mode=late-depth invocations=256 red=0 result=OK
+rm=auto mtlfrag mode=pass-depth invocations=256 red=256 result=OK
+rm=gmem mtlfrag mode=pass-depth invocations=256 red=256 result=OK
+rm=sysmem mtlfrag mode=pass-depth invocations=256 red=256 result=OK
+rm=auto mtlfrag mode=late-stencil invocations=256 red=0 result=OK
+rm=gmem mtlfrag mode=late-stencil invocations=256 red=0 result=OK
+rm=sysmem mtlfrag mode=late-stencil invocations=256 red=0 result=OK
+rm=auto mtlfrag mode=eft-depth invocations=0 red=0 result=OK
+rm=gmem mtlfrag mode=eft-depth invocations=0 red=0 result=OK
+rm=sysmem mtlfrag mode=eft-depth invocations=0 red=0 result=OK
+rm=auto mtlfrag mode=eft-stencil invocations=0 red=0 result=OK
+rm=gmem mtlfrag mode=eft-stencil invocations=0 red=0 result=OK
+rm=sysmem mtlfrag mode=eft-stencil invocations=0 red=0 result=OK
+rm=auto mtlfrag mode=discard depth_written=128 depth_kept=128 depth_other=0 red=128 result=OK
+rm=gmem mtlfrag mode=discard depth_written=128 depth_kept=128 depth_other=0 red=128 result=OK
+rm=sysmem mtlfrag mode=discard depth_written=128 depth_kept=128 depth_other=0 red=128 result=OK
+rm=auto mtlfrag mode=eft-discard depth_written=256 depth_kept=0 depth_other=0 red=128 result=OK
+rm=gmem mtlfrag mode=eft-discard depth_written=256 depth_kept=0 depth_other=0 red=128 result=OK
+rm=sysmem mtlfrag mode=eft-discard depth_written=256 depth_kept=0 depth_other=0 red=128 result=OK
+rm=auto mtlfrag mode=mrt-hole1 c1=256/256 px=255,0,0,255 result=OK
+rm=gmem mtlfrag mode=mrt-hole1 c1=256/256 px=255,0,0,255 result=OK
+rm=sysmem mtlfrag mode=mrt-hole1 c1=256/256 px=255,0,0,255 result=OK
+rm=auto mtlfrag mode=mrt-hole2 c2=256/256 px=0,0,255,255 result=OK
+rm=gmem mtlfrag mode=mrt-hole2 c2=256/256 px=0,0,255,255 result=OK
+rm=sysmem mtlfrag mode=mrt-hole2 c2=256/256 px=0,0,255,255 result=OK
+rm=auto mtlfrag mode=mrt-gap c0=256/256 px=0,255,0,255 c2=256/256 px=0,0,255,255 result=OK
+rm=gmem mtlfrag mode=mrt-gap c0=256/256 px=0,255,0,255 c2=256/256 px=0,0,255,255 result=OK
+rm=sysmem mtlfrag mode=mrt-gap c0=256/256 px=0,255,0,255 c2=256/256 px=0,0,255,255 result=OK
+rm=auto mtlfrag mode=layered layer0_red=256 layer1_blue=256 layer1_px=0,0,255,255 result=OK
+rm=gmem mtlfrag mode=layered layer0_red=256 layer1_blue=256 layer1_px=0,0,255,255 result=OK
+rm=sysmem mtlfrag mode=layered layer0_red=256 layer1_blue=256 layer1_px=0,0,255,255 result=OK
+rm=auto mtlfrag mode=vis-reset samples=256 want=256 result=OK
+rm=gmem mtlfrag mode=vis-reset samples=256 want=256 result=OK
+rm=sysmem mtlfrag mode=vis-reset samples=256 want=256 result=OK
+rm=auto mtlfrag mode=vis-accum samples=512 want=512 result=OK
+rm=gmem mtlfrag mode=vis-accum samples=512 want=512 result=OK
+rm=sysmem mtlfrag mode=vis-accum samples=512 want=512 result=OK
+rm=auto mtlfrag mode=counters stage=1 draw=0 blit=0 dispatch=0 tile=0 result=ANSWER
+rm=gmem mtlfrag mode=counters stage=1 draw=0 blit=0 dispatch=0 tile=0 result=ANSWER
+rm=sysmem mtlfrag mode=counters stage=1 draw=0 blit=0 dispatch=0 tile=0 result=ANSWER
+rm=auto mtlfrag mode=nan-blend red=256 want=256 result=OK
+rm=gmem mtlfrag mode=nan-blend red=256 want=256 result=OK
+rm=sysmem mtlfrag mode=nan-blend red=256 want=256 result=OK
+rm=auto mtlfrag mode=nan-bias red=256 want=256 result=OK
+rm=gmem mtlfrag mode=nan-bias red=256 want=256 result=OK
+rm=sysmem mtlfrag mode=nan-bias red=256 want=256 result=OK
+rm=auto mtlfrag mode=msaa-sidefx invoked=yes red=256 want=256 result=OK
+rm=gmem mtlfrag mode=msaa-sidefx invoked=yes red=256 want=256 result=OK
+rm=auto mtlfrag mode=clear-rgba8 st=private v=clear cleared=ffff0000 drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-rgba8 st=private v=cleardraw cleared=ffff0000 drawn=ffff0000 bad=0 result=OK
+rm=auto mtlfrag mode=clear-rgba8 st=shared v=clear cleared=ffff0000 drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-rgba8 st=shared v=cleardraw cleared=ffff0000 drawn=ffff0000 bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgba8 st=private v=clear cleared=ffff0000 drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgba8 st=private v=cleardraw cleared=ffff0000 drawn=ffff0000 bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgba8 st=shared v=clear cleared=ffff0000 drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgba8 st=shared v=cleardraw cleared=ffff0000 drawn=ffff0000 bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgba8 st=private v=clear cleared=ffff0000 drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgba8 st=private v=cleardraw cleared=ffff0000 drawn=ffff0000 bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgba8 st=shared v=clear cleared=ffff0000 drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgba8 st=shared v=cleardraw cleared=ffff0000 drawn=ffff0000 bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgra8 st=private v=clear cleared=00ffff00 drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgra8 st=private v=cleardraw cleared=00ffff00 drawn=00ffff00 bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgra8 st=shared v=clear cleared=00ffff00 drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgra8 st=shared v=cleardraw cleared=00ffff00 drawn=00ffff00 bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgra8 st=private v=clear cleared=00ffff00 drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgra8 st=private v=cleardraw cleared=00ffff00 drawn=00ffff00 bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgra8 st=shared v=clear cleared=00ffff00 drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgra8 st=shared v=cleardraw cleared=00ffff00 drawn=00ffff00 bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgra8 st=private v=clear cleared=00ffff00 drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgra8 st=private v=cleardraw cleared=00ffff00 drawn=00ffff00 bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgra8 st=shared v=clear cleared=00ffff00 drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgra8 st=shared v=cleardraw cleared=00ffff00 drawn=00ffff00 bad=0 result=OK
+rm=auto mtlfrag mode=clear-rgba8srgb st=private v=clear cleared=ffff0000 drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-rgba8srgb st=private v=cleardraw cleared=ffff0000 drawn=ffff0000 bad=0 result=OK
+rm=auto mtlfrag mode=clear-rgba8srgb st=shared v=clear cleared=ffff0000 drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-rgba8srgb st=shared v=cleardraw cleared=ffff0000 drawn=ffff0000 bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgba8srgb st=private v=clear cleared=ffff0000 drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgba8srgb st=private v=cleardraw cleared=ffff0000 drawn=ffff0000 bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgba8srgb st=shared v=clear cleared=ffff0000 drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgba8srgb st=shared v=cleardraw cleared=ffff0000 drawn=ffff0000 bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgba8srgb st=private v=clear cleared=ffff0000 drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgba8srgb st=private v=cleardraw cleared=ffff0000 drawn=ffff0000 bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgba8srgb st=shared v=clear cleared=ffff0000 drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgba8srgb st=shared v=cleardraw cleared=ffff0000 drawn=ffff0000 bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgra8srgb st=private v=clear cleared=00ffff00 drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgra8srgb st=private v=cleardraw cleared=00ffff00 drawn=00ffff00 bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgra8srgb st=shared v=clear cleared=00ffff00 drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgra8srgb st=shared v=cleardraw cleared=00ffff00 drawn=00ffff00 bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgra8srgb st=private v=clear cleared=00ffff00 drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgra8srgb st=private v=cleardraw cleared=00ffff00 drawn=00ffff00 bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgra8srgb st=shared v=clear cleared=00ffff00 drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgra8srgb st=shared v=cleardraw cleared=00ffff00 drawn=00ffff00 bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgra8srgb st=private v=clear cleared=00ffff00 drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgra8srgb st=private v=cleardraw cleared=00ffff00 drawn=00ffff00 bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgra8srgb st=shared v=clear cleared=00ffff00 drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgra8srgb st=shared v=cleardraw cleared=00ffff00 drawn=00ffff00 bad=0 result=OK
+rm=auto mtlfrag mode=clear-rgb10a2 st=private v=clear cleared=ffff0f00 drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-rgb10a2 st=private v=cleardraw cleared=ffff0f00 drawn=ffff0f00 bad=0 result=OK
+rm=auto mtlfrag mode=clear-rgb10a2 st=shared v=clear cleared=ffff0f00 drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-rgb10a2 st=shared v=cleardraw cleared=ffff0f00 drawn=ffff0f00 bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgb10a2 st=private v=clear cleared=ffff0f00 drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgb10a2 st=private v=cleardraw cleared=ffff0f00 drawn=ffff0f00 bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgb10a2 st=shared v=clear cleared=ffff0f00 drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgb10a2 st=shared v=cleardraw cleared=ffff0f00 drawn=ffff0f00 bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgb10a2 st=private v=clear cleared=ffff0f00 drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgb10a2 st=private v=cleardraw cleared=ffff0f00 drawn=ffff0f00 bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgb10a2 st=shared v=clear cleared=ffff0f00 drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgb10a2 st=shared v=cleardraw cleared=ffff0f00 drawn=ffff0f00 bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgr10a2 st=private v=clear cleared=00fcff3f drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgr10a2 st=private v=cleardraw cleared=00fcff3f drawn=00fcff3f bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgr10a2 st=shared v=clear cleared=00fcff3f drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgr10a2 st=shared v=cleardraw cleared=00fcff3f drawn=00fcff3f bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgr10a2 st=private v=clear cleared=00fcff3f drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgr10a2 st=private v=cleardraw cleared=00fcff3f drawn=00fcff3f bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgr10a2 st=shared v=clear cleared=00fcff3f drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgr10a2 st=shared v=cleardraw cleared=00fcff3f drawn=00fcff3f bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgr10a2 st=private v=clear cleared=00fcff3f drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgr10a2 st=private v=cleardraw cleared=00fcff3f drawn=00fcff3f bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgr10a2 st=shared v=clear cleared=00fcff3f drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgr10a2 st=shared v=cleardraw cleared=00fcff3f drawn=00fcff3f bad=0 result=OK
+rm=auto mtlfrag mode=clear-b5g6r5 st=private v=clear cleared=e0ff drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-b5g6r5 st=private v=cleardraw cleared=e0ff drawn=e0ff bad=0 result=OK
+rm=auto mtlfrag mode=clear-b5g6r5 st=shared v=clear cleared=e0ff drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-b5g6r5 st=shared v=cleardraw cleared=e0ff drawn=e0ff bad=0 result=OK
+rm=gmem mtlfrag mode=clear-b5g6r5 st=private v=clear cleared=e0ff drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-b5g6r5 st=private v=cleardraw cleared=e0ff drawn=e0ff bad=0 result=OK
+rm=gmem mtlfrag mode=clear-b5g6r5 st=shared v=clear cleared=e0ff drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-b5g6r5 st=shared v=cleardraw cleared=e0ff drawn=e0ff bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-b5g6r5 st=private v=clear cleared=e0ff drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-b5g6r5 st=private v=cleardraw cleared=e0ff drawn=e0ff bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-b5g6r5 st=shared v=clear cleared=e0ff drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-b5g6r5 st=shared v=cleardraw cleared=e0ff drawn=e0ff bad=0 result=OK
+rm=auto mtlfrag mode=clear-a1bgr5 st=private v=clear cleared=c0ff drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-a1bgr5 st=private v=cleardraw cleared=c0ff drawn=c0ff bad=0 result=OK
+rm=auto mtlfrag mode=clear-a1bgr5 st=shared v=clear cleared=c0ff drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-a1bgr5 st=shared v=cleardraw cleared=c0ff drawn=c0ff bad=0 result=OK
+rm=gmem mtlfrag mode=clear-a1bgr5 st=private v=clear cleared=c0ff drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-a1bgr5 st=private v=cleardraw cleared=c0ff drawn=c0ff bad=0 result=OK
+rm=gmem mtlfrag mode=clear-a1bgr5 st=shared v=clear cleared=c0ff drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-a1bgr5 st=shared v=cleardraw cleared=c0ff drawn=c0ff bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-a1bgr5 st=private v=clear cleared=c0ff drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-a1bgr5 st=private v=cleardraw cleared=c0ff drawn=c0ff bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-a1bgr5 st=shared v=clear cleared=c0ff drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-a1bgr5 st=shared v=cleardraw cleared=c0ff drawn=c0ff bad=0 result=OK
+rm=auto mtlfrag mode=clear-abgr4 st=private v=clear cleared=00ff drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-abgr4 st=private v=cleardraw cleared=00ff drawn=00ff bad=0 result=OK
+rm=auto mtlfrag mode=clear-abgr4 st=shared v=clear cleared=00ff drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-abgr4 st=shared v=cleardraw cleared=00ff drawn=00ff bad=0 result=OK
+rm=gmem mtlfrag mode=clear-abgr4 st=private v=clear cleared=00ff drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-abgr4 st=private v=cleardraw cleared=00ff drawn=00ff bad=0 result=OK
+rm=gmem mtlfrag mode=clear-abgr4 st=shared v=clear cleared=00ff drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-abgr4 st=shared v=cleardraw cleared=00ff drawn=00ff bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-abgr4 st=private v=clear cleared=00ff drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-abgr4 st=private v=cleardraw cleared=00ff drawn=00ff bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-abgr4 st=shared v=clear cleared=00ff drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-abgr4 st=shared v=cleardraw cleared=00ff drawn=00ff bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgr5a1 st=private v=clear cleared=e07f drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgr5a1 st=private v=cleardraw cleared=e07f drawn=e07f bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgr5a1 st=shared v=clear cleared=e07f drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgr5a1 st=shared v=cleardraw cleared=e07f drawn=e07f bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgr5a1 st=private v=clear cleared=e07f drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgr5a1 st=private v=cleardraw cleared=e07f drawn=e07f bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgr5a1 st=shared v=clear cleared=e07f drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgr5a1 st=shared v=cleardraw cleared=e07f drawn=e07f bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgr5a1 st=private v=clear cleared=e07f drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgr5a1 st=private v=cleardraw cleared=e07f drawn=e07f bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgr5a1 st=shared v=clear cleared=e07f drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgr5a1 st=shared v=cleardraw cleared=e07f drawn=e07f bad=0 result=OK
+rm=auto mtlfrag mode=clear-rgba16f st=private v=clear cleared=003c003c00000000 drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-rgba16f st=private v=cleardraw cleared=003c003c00000000 drawn=003c003c00000000 bad=0 result=OK
+rm=auto mtlfrag mode=clear-rgba16f st=shared v=clear cleared=003c003c00000000 drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-rgba16f st=shared v=cleardraw cleared=003c003c00000000 drawn=003c003c00000000 bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgba16f st=private v=clear cleared=003c003c00000000 drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgba16f st=private v=cleardraw cleared=003c003c00000000 drawn=003c003c00000000 bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgba16f st=shared v=clear cleared=003c003c00000000 drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgba16f st=shared v=cleardraw cleared=003c003c00000000 drawn=003c003c00000000 bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgba16f st=private v=clear cleared=003c003c00000000 drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgba16f st=private v=cleardraw cleared=003c003c00000000 drawn=003c003c00000000 bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgba16f st=shared v=clear cleared=003c003c00000000 drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgba16f st=shared v=cleardraw cleared=003c003c00000000 drawn=003c003c00000000 bad=0 result=OK
+rm=auto mtlfrag mode=clear-rg11b10f st=private v=clear cleared=c0031e00 drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-rg11b10f st=private v=cleardraw cleared=c0031e00 drawn=c0031e00 bad=0 result=OK
+rm=auto mtlfrag mode=clear-rg11b10f st=shared v=clear cleared=c0031e00 drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-rg11b10f st=shared v=cleardraw cleared=c0031e00 drawn=c0031e00 bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rg11b10f st=private v=clear cleared=c0031e00 drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rg11b10f st=private v=cleardraw cleared=c0031e00 drawn=c0031e00 bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rg11b10f st=shared v=clear cleared=c0031e00 drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rg11b10f st=shared v=cleardraw cleared=c0031e00 drawn=c0031e00 bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rg11b10f st=private v=clear cleared=c0031e00 drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rg11b10f st=private v=cleardraw cleared=c0031e00 drawn=c0031e00 bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rg11b10f st=shared v=clear cleared=c0031e00 drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rg11b10f st=shared v=cleardraw cleared=c0031e00 drawn=c0031e00 bad=0 result=OK
+rm=auto mtlfrag mode=clear-rgb9e5 st=private v=clear cleared=00010280 drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-rgb9e5 st=private v=cleardraw cleared=00010280 drawn=00010280 bad=0 result=OK
+rm=auto mtlfrag mode=clear-rgb9e5 st=shared v=clear cleared=00010280 drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-rgb9e5 st=shared v=cleardraw cleared=00010280 drawn=00010280 bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgb9e5 st=private v=clear cleared=00010280 drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgb9e5 st=private v=cleardraw cleared=00010280 drawn=00010280 bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgb9e5 st=shared v=clear cleared=00010280 drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgb9e5 st=shared v=cleardraw cleared=00010280 drawn=00010280 bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgb9e5 st=private v=clear cleared=00010280 drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgb9e5 st=private v=cleardraw cleared=00010280 drawn=00010280 bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgb9e5 st=shared v=clear cleared=00010280 drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgb9e5 st=shared v=cleardraw cleared=00010280 drawn=00010280 bad=0 result=OK
+rm=auto mtlfrag mode=clear-rgba16u st=private v=clear cleared=ffffffff00000000 drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-rgba16u st=private v=cleardraw cleared=ffffffff00000000 drawn=ffffffff00000000 bad=0 result=OK
+rm=auto mtlfrag mode=clear-rgba16u st=shared v=clear cleared=ffffffff00000000 drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-rgba16u st=shared v=cleardraw cleared=ffffffff00000000 drawn=ffffffff00000000 bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgba16u st=private v=clear cleared=ffffffff00000000 drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgba16u st=private v=cleardraw cleared=ffffffff00000000 drawn=ffffffff00000000 bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgba16u st=shared v=clear cleared=ffffffff00000000 drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgba16u st=shared v=cleardraw cleared=ffffffff00000000 drawn=ffffffff00000000 bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgba16u st=private v=clear cleared=ffffffff00000000 drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgba16u st=private v=cleardraw cleared=ffffffff00000000 drawn=ffffffff00000000 bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgba16u st=shared v=clear cleared=ffffffff00000000 drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgba16u st=shared v=cleardraw cleared=ffffffff00000000 drawn=ffffffff00000000 bad=0 result=OK
+rm=auto mtlfrag mode=clear-rgba32f st=private v=clear cleared=0000803f0000803f0000000000000000 drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-rgba32f st=private v=cleardraw cleared=0000803f0000803f0000000000000000 drawn=0000803f0000803f0000000000000000 bad=0 result=OK
+rm=auto mtlfrag mode=clear-rgba32f st=shared v=clear cleared=0000803f0000803f0000000000000000 drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-rgba32f st=shared v=cleardraw cleared=0000803f0000803f0000000000000000 drawn=0000803f0000803f0000000000000000 bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgba32f st=private v=clear cleared=0000803f0000803f0000000000000000 drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgba32f st=private v=cleardraw cleared=0000803f0000803f0000000000000000 drawn=0000803f0000803f0000000000000000 bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgba32f st=shared v=clear cleared=0000803f0000803f0000000000000000 drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgba32f st=shared v=cleardraw cleared=0000803f0000803f0000000000000000 drawn=0000803f0000803f0000000000000000 bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgba32f st=private v=clear cleared=0000803f0000803f0000000000000000 drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgba32f st=private v=cleardraw cleared=0000803f0000803f0000000000000000 drawn=0000803f0000803f0000000000000000 bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgba32f st=shared v=clear cleared=0000803f0000803f0000000000000000 drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgba32f st=shared v=cleardraw cleared=0000803f0000803f0000000000000000 drawn=0000803f0000803f0000000000000000 bad=0 result=OK
+rm=auto mtlfrag mode=clear-rg8 st=private v=clear cleared=ffff drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-rg8 st=private v=cleardraw cleared=ffff drawn=ffff bad=0 result=OK
+rm=auto mtlfrag mode=clear-rg8 st=shared v=clear cleared=ffff drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-rg8 st=shared v=cleardraw cleared=ffff drawn=ffff bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rg8 st=private v=clear cleared=ffff drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rg8 st=private v=cleardraw cleared=ffff drawn=ffff bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rg8 st=shared v=clear cleared=ffff drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rg8 st=shared v=cleardraw cleared=ffff drawn=ffff bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rg8 st=private v=clear cleared=ffff drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rg8 st=private v=cleardraw cleared=ffff drawn=ffff bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rg8 st=shared v=clear cleared=ffff drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rg8 st=shared v=cleardraw cleared=ffff drawn=ffff bad=0 result=OK
+rm=auto mtlfrag mode=clear-rgba8u st=private v=clear cleared=01010000 drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-rgba8u st=private v=cleardraw cleared=01010000 drawn=01010000 bad=0 result=OK
+rm=auto mtlfrag mode=clear-rgba8u st=shared v=clear cleared=01010000 drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-rgba8u st=shared v=cleardraw cleared=01010000 drawn=01010000 bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgba8u st=private v=clear cleared=01010000 drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgba8u st=private v=cleardraw cleared=01010000 drawn=01010000 bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgba8u st=shared v=clear cleared=01010000 drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-rgba8u st=shared v=cleardraw cleared=01010000 drawn=01010000 bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgba8u st=private v=clear cleared=01010000 drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgba8u st=private v=cleardraw cleared=01010000 drawn=01010000 bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgba8u st=shared v=clear cleared=01010000 drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-rgba8u st=shared v=cleardraw cleared=01010000 drawn=01010000 bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgr10xr st=private v=clear cleared=80f9ed37 drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgr10xr st=private v=cleardraw cleared=80f9ed37 drawn=80f9ed37 bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgr10xr st=shared v=clear cleared=80f9ed37 drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgr10xr st=shared v=cleardraw cleared=80f9ed37 drawn=80f9ed37 bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgr10xr st=private v=clear cleared=80f9ed37 drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgr10xr st=private v=cleardraw cleared=80f9ed37 drawn=80f9ed37 bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgr10xr st=shared v=clear cleared=80f9ed37 drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgr10xr st=shared v=cleardraw cleared=80f9ed37 drawn=80f9ed37 bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgr10xr st=private v=clear cleared=80f9ed37 drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgr10xr st=private v=cleardraw cleared=80f9ed37 drawn=80f9ed37 bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgr10xr st=shared v=clear cleared=80f9ed37 drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgr10xr st=shared v=cleardraw cleared=80f9ed37 drawn=80f9ed37 bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgr10xrsrgb st=private v=clear cleared=80f9ed37 drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgr10xrsrgb st=private v=cleardraw cleared=80f9ed37 drawn=80f9ed37 bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgr10xrsrgb st=shared v=clear cleared=80f9ed37 drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgr10xrsrgb st=shared v=cleardraw cleared=80f9ed37 drawn=80f9ed37 bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgr10xrsrgb st=private v=clear cleared=80f9ed37 drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgr10xrsrgb st=private v=cleardraw cleared=80f9ed37 drawn=80f9ed37 bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgr10xrsrgb st=shared v=clear cleared=80f9ed37 drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgr10xrsrgb st=shared v=cleardraw cleared=80f9ed37 drawn=80f9ed37 bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgr10xrsrgb st=private v=clear cleared=80f9ed37 drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgr10xrsrgb st=private v=cleardraw cleared=80f9ed37 drawn=80f9ed37 bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgr10xrsrgb st=shared v=clear cleared=80f9ed37 drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgr10xrsrgb st=shared v=cleardraw cleared=80f9ed37 drawn=80f9ed37 bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgra10xr st=private v=clear cleared=006080df80df0060 drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgra10xr st=private v=cleardraw cleared=006080df80df0060 drawn=006080df80df0060 bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgra10xr st=shared v=clear cleared=006080df80df0060 drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgra10xr st=shared v=cleardraw cleared=006080df80df0060 drawn=006080df80df0060 bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgra10xr st=private v=clear cleared=006080df80df0060 drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgra10xr st=private v=cleardraw cleared=006080df80df0060 drawn=006080df80df0060 bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgra10xr st=shared v=clear cleared=006080df80df0060 drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgra10xr st=shared v=cleardraw cleared=006080df80df0060 drawn=006080df80df0060 bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgra10xr st=private v=clear cleared=006080df80df0060 drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgra10xr st=private v=cleardraw cleared=006080df80df0060 drawn=006080df80df0060 bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgra10xr st=shared v=clear cleared=006080df80df0060 drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgra10xr st=shared v=cleardraw cleared=006080df80df0060 drawn=006080df80df0060 bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgra10xrsrgb st=private v=clear cleared=006080df80df0060 drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgra10xrsrgb st=private v=cleardraw cleared=006080df80df0060 drawn=006080df80df0060 bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgra10xrsrgb st=shared v=clear cleared=006080df80df0060 drawn=- bad=0 result=OK
+rm=auto mtlfrag mode=clear-bgra10xrsrgb st=shared v=cleardraw cleared=006080df80df0060 drawn=006080df80df0060 bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgra10xrsrgb st=private v=clear cleared=006080df80df0060 drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgra10xrsrgb st=private v=cleardraw cleared=006080df80df0060 drawn=006080df80df0060 bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgra10xrsrgb st=shared v=clear cleared=006080df80df0060 drawn=- bad=0 result=OK
+rm=gmem mtlfrag mode=clear-bgra10xrsrgb st=shared v=cleardraw cleared=006080df80df0060 drawn=006080df80df0060 bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgra10xrsrgb st=private v=clear cleared=006080df80df0060 drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgra10xrsrgb st=private v=cleardraw cleared=006080df80df0060 drawn=006080df80df0060 bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgra10xrsrgb st=shared v=clear cleared=006080df80df0060 drawn=- bad=0 result=OK
+rm=sysmem mtlfrag mode=clear-bgra10xrsrgb st=shared v=cleardraw cleared=006080df80df0060 drawn=006080df80df0060 bad=0 result=OK
+frag-rows: runs=140 lines=329 ok=326 answer=3 wrong=0 error=0 crashed=0
