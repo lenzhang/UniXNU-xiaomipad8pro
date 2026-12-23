@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
@@ -313,6 +314,18 @@ static unsigned extInflightCases()
     return cases;
 }
 
+/* machdep.piano_adreno_submit_retry (W-133 follow-up): the per-reason counters and the transient state, and the sysctl's fields. */
+static NativeAdrenoSubmitRetryInfo retries(const NativeAdrenoSubmit &submit)
+{
+    NativeAdrenoSubmitRetryInfo info;
+    submit.retryInfo(info);
+    return info;
+}
+static bool onlyReason(const NativeAdrenoSubmitRetryInfo &info,NativeAdrenoSubmitRetryReason reason,uint64_t count)
+{
+    for(unsigned i=0;i<NativeAdrenoRetryReasons;++i)if(info.reasons[i]!=(i==reason?count:0))return false;
+    return true;
+}
 static void displayLeaseBlocksIssue()
 {
     using F=pianodisplay::LeaseFailure;
@@ -416,6 +429,7 @@ static void displayLeaseBlocksIssue()
     const auto stats=p.submit.stats();
     CHECK(p.submit.submit(&leased,1,0,&fence,&retry)==NativeAdrenoSubmitRetry && !fence && !retry);
     CHECK(!backing.displayLease().held() && p.submit.stats().retries==stats.retries+1 && p.submit.stats().busy==stats.busy);
+    CHECK(onlyReason(retries(p.submit),NativeAdrenoRetryLease,2));   /* the writer's lease refusal above, then this one */
     CHECK(backing.deviceReferences()==1 && p.submit.stats().submissions==stats.submissions);
     issue.endAt=0;
     CHECK(p.submit.submit(&ib,1,0,&fence)==kIOReturnSuccess && fence==3);
@@ -430,6 +444,28 @@ static void displayLeaseBlocksIssue()
     CHECK(surface->complete()==kIOReturnSuccess);
     surface->release();
     NativeAdrenoMemory::setKopt(savedKopt);
+}
+
+static void retryFields()
+{
+    NativeAdrenoSubmitRetryInfo info{};
+    for(unsigned i=0;i<NativeAdrenoRetryReasons;++i)info.reasons[i]=10+i;
+    info.transient_bytes=20;info.transient_peak=21;info.limit=22;info.pressure=NativeAdrenoPressureUrgent;
+    std::string line;
+    uint64_t value=0;
+    for(unsigned field=0;field<NativeAdrenoSubmitRetryFields;++field) {
+        const char *name=NativeAdrenoSubmitRetryField(info,field,value);
+        CHECK(name);
+        line+=(field?" ":"")+std::string(name)+"="+std::to_string(value);
+    }
+    CHECK(line=="transient=10 ring=11 slot=12 power=13 recovery=14 lease=15 gate=16 transient_bytes=20 transient_peak=21 limit=22 "
+                "pressure=2");
+    CHECK(!NativeAdrenoSubmitRetryField(info,NativeAdrenoSubmitRetryFields,value));
+    /* The shell's own answers (a power transition, a recovery in progress) count through noteRetry. */
+    NativeAdrenoSubmit submit;
+    submit.noteRetry(NativeAdrenoRetryPower);submit.noteRetry(NativeAdrenoRetryPower);
+    CHECK(onlyReason(retries(submit),NativeAdrenoRetryPower,2));
+    std::puts("PASS: submit retry reasons: sysctl fields in order, shell-noted reasons");
 }
 
 static void transientOverlap()
@@ -461,17 +497,27 @@ static void transientOverlap()
     CHECK(issue(1,48*MiB)==kIOReturnSuccess && fence==1);
     CHECK(issue(2,48*MiB)==kIOReturnSuccess && fence==2 && info().inflight_bytes==96*MiB);
     CHECK(issue(3,48*MiB)==NativeAdrenoSubmitRetry && !fence && retry==1 && info().inflight_bytes==96*MiB);
+    {
+        const auto r=retries(p.submit);
+        CHECK(onlyReason(r,NativeAdrenoRetryTransient,1) && r.transient_bytes==96*MiB && r.transient_peak==96*MiB &&
+              r.limit==100*MiB && r.pressure==NativeAdrenoPressureNormal);
+    }
     complete(1,0);
     CHECK(issue(3,48*MiB)==kIOReturnSuccess && fence==3 && info().inflight_bytes==96*MiB);
     pressure=NativeAdrenoPressureWarning;
     CHECK(info().overlap_bytes==50*MiB && issue(4,4*MiB)==NativeAdrenoSubmitRetry && retry==2);
+    CHECK(retries(p.submit).limit==50*MiB && retries(p.submit).pressure==NativeAdrenoPressureWarning);
     pressure=NativeAdrenoPressureCritical;
     CHECK(!info().overlap_bytes && issue(4,120*MiB)==NativeAdrenoSubmitRetry && retry==2);
+    CHECK(onlyReason(retries(p.submit),NativeAdrenoRetryTransient,3) && !retries(p.submit).limit);
     complete(3,cp.regs[0x0807]);
     CHECK(issue(4,120*MiB)==kIOReturnSuccess && fence==4 && info().inflight_bytes==120*MiB);
     CHECK(issue(5,MiB)==NativeAdrenoSubmitRetry && retry==4 && info().inflight_bytes==120*MiB);
     complete(4,cp.regs[0x0807]);
     CHECK(p.submit.retireCompleted()==kIOReturnSuccess && !info().inflight_bytes);
+    /* The peak is the largest charge since boot; it outlives the retirement. */
+    CHECK(onlyReason(retries(p.submit),NativeAdrenoRetryTransient,4) && !retries(p.submit).transient_bytes &&
+          retries(p.submit).transient_peak==120*MiB);
     cp.fail_publish=cp.publish+1;
     CHECK(issue(2,48*MiB)==kIOReturnIOError && p.submit.poisoned() && info().inflight_bytes==48*MiB);
     uint32_t last=0;NativeAdrenoRanges ranges;
@@ -484,6 +530,7 @@ int main()
 {
     displayLeaseBlocksIssue();
     transientOverlap();
+    retryFields();
     unsigned cases=0;
     /* One validated indirect-buffer submission: exact ring words, one WPTR write, a job reference, no SMMU access, no cache
      * maintenance, no TLB invalidation (ARCHITECTURE 5.4). */
@@ -575,6 +622,7 @@ int main()
         }
         const uint32_t busy=p.submit.stats().busy;
         CHECK(p.submit.submit(&buffer,1,0,&fence)==kIOReturnBusy && !fence && p.submit.stats().busy==busy+1);
+        CHECK(onlyReason(retries(p.submit),NativeAdrenoRetrySlot,1));
         CHECK(p.submit.rangeOutstanding(0,8) && p.submit.queueOutstanding(3) && !p.submit.queueOutstanding(0));
         /* Other ranges, far apart in number and more of them than any table ever had, take the pool while range 0 holds the shared
          * slots (any queue of the range). */
@@ -590,6 +638,7 @@ int main()
         CHECK(p.submit.submit(&buffer,1,65535*NativeAdrenoSubmitRangeQueues,&fence,&retry,99)==NativeAdrenoSubmitRetry && !fence && retry==1);
         complete(1,0);   /* a shared slot's job: the pool is still full */
         CHECK(p.submit.submit(&buffer,1,65535*NativeAdrenoSubmitRangeQueues,&fence,&retry,99)==NativeAdrenoSubmitRetry && retry==2);
+        CHECK(onlyReason(retries(p.submit),NativeAdrenoRetrySlot,4));   /* range 0's Busy, range 1's Busy, two retries */
         CHECK(p.submit.outstanding()==NativeAdrenoSubmitJobs-1);
         CHECK(p.submit.submit(&buffer,1,3,&fence,nullptr,5)==kIOReturnSuccess);   /* range 0 takes it back */
         /* The CP passes the pool's first job too: its slot comes back at the next submission without any wait() (one sweep). */
@@ -623,8 +672,13 @@ int main()
         const unsigned references=p.object.deviceReferences();
         CHECK(p.submit.submit(many,NativeAdrenoSubmitMaxBuffers,16,&fence,&retry,7)==NativeAdrenoSubmitRetry && !fence && retry==1);
         CHECK(cp.regs[0x0807]==wptr && p.object.deviceReferences()==references && p.submit.stats().retries==1);
+        CHECK(onlyReason(retries(p.submit),NativeAdrenoRetryRing,1));
         /* Range 0 (work in flight) is told Busy for the same reason (here: no slot first). */
         CHECK(p.submit.submit(many,NativeAdrenoSubmitMaxBuffers,0,&fence,&retry)==kIOReturnBusy);
+        {
+            const auto r=retries(p.submit);
+            CHECK(r.reasons[NativeAdrenoRetryRing]==1 && r.reasons[NativeAdrenoRetrySlot]==1 && !r.reasons[NativeAdrenoRetryTransient]);
+        }
         /* The retry loop: the first sleep sees the CP finish fence 1 and consume its words; the submission then gets in. */
         uint64_t fake=0;unsigned sleeps=0,calls=0;
         IOReturn status=NativeAdrenoSubmitWithRetry(
@@ -678,6 +732,7 @@ int main()
         CHECK(p.submit.halt(&ranges)==kIOReturnSuccess && ranges==rangeSet(1u<<3) && p.submit.halted());
         CHECK(p.submit.submit(&buffer,1,24,&fence,&retry)==kIOReturnBusy);
         CHECK(p.submit.submit(&buffer,1,8,&fence,&retry)==NativeAdrenoSubmitRetry && retry==0);
+        CHECK(onlyReason(retries(p.submit),NativeAdrenoRetryRecovery,2));
         const unsigned locks_before=cp.barriers;(void)locks_before;
         CHECK(p.object.deviceReferences()==2);
         uint32_t last=0;
