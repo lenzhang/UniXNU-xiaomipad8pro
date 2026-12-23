@@ -349,6 +349,10 @@ class OtherKinds(Base):
         self.assertNotIn('dEQP-FAKE.Crash1', r2)
         self.assertIn('dEQP-FAKE.Fail1', r2)
         self.assertIn('dEQP-FAKE.PadSkip1', r2)
+        self.cli('report', '--oracle', o, '--run', d2, check=None)
+        counts2 = json.loads((d2 / 'report' / 'report.json').read_text())['counts']
+        self.assertNotIn('absent-device', counts2, 'listed but not selected is not "absent-device"')
+        self.assertGreaterEqual(counts2.get('not-run', 0), 3)   # Skip1, Crash1 (oracle), Hang1 (filter)
         self.assertEqual(sorted((g['cls'], g['n']) for g in rep['groups'] if not g['known']),
                          [('capability', 1), ('crash', 1), ('regress', 1)], p.stdout.decode()[-2000:])
 

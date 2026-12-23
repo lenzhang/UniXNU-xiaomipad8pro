@@ -1116,10 +1116,20 @@ def cmd_report(args):
     spec = dmeta.get('suite_spec') or ometa.get('suite_spec') or {}
     suite = Suite(spec) if spec else None
     exp = Expectations(args.expectations)
+    # a case the device listed but did not run (--limit, --oracle-select, a stopped run) is not-run, not absent-device
+    listed = set()
+    lp = Path(args.run, 'list-actual.txt')
+    if suite and lp.exists():
+        lo = Path(args.run, 'list', 'list.out')
+        if lo.exists():
+            suite.learn_adapters(lo.read_text(errors='replace'))
+        listed = {suite.norm(a) for a in lp.read_text().split('\n') if a}
     rows = []
     for case in sorted(set(oracle) | set(dev)):
         o, d = oracle.get(case), dev.get(case)
         cls = classify(o, d)
+        if cls == 'absent-device' and case in listed:
+            cls = 'not-run'
         pix = ''
         if cls == 'same' and o['status'] == 'pass' and suite and suite.kind == 'matrix':
             same, pix = compare_raw(o, d, args.oracle, args.run, suite.tolerance)
