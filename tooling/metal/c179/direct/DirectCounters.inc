@@ -42,11 +42,17 @@ static NSArray<id<MTLCounterSet>>* directCounterSets()
     return sets;
 }
 
-// The encoder lanes register their supported points here when they wire up
-// ordered writes and retirement. D3's clock is already available.
+// Stage-boundary sampling (W-157): every pass's GPU work carries CP_ALWAYS_ON_COUNTER stamps the
+// GPU writes at the start of its first IB and after the WFI + CP_BARRIER that closes its last IB
+// (GpuTiming.cpp instrument_endpoints, Turnip's tu_CmdWriteTimestamp2 sequence). A sampled pass
+// publishes those values into its slots once its work has retired (DirectPassSampling below).
+// Draw, dispatch and blit boundaries are not offered: they would need a stamp per command.
 static constexpr std::array<MTLCounterSamplingPoint, 0> directCounterSamplingPoints{};
 
-struct alignas(8) CounterSlot { uint64_t ticks; uint32_t epoch, ready; };
+// Slot state: never written (resolves to 0, as Metal on the Mac resolves an unwritten sample),
+// a GPU value, or a write whose GPU work failed (MTLCounterErrorValue).
+enum class CounterSlotState : uint32_t { empty, value, error };
+struct alignas(8) CounterSlot { uint64_t ticks; CounterSlotState state; uint32_t reserved; };
 static_assert(sizeof(CounterSlot) == 16 && sizeof(MTLCounterResultTimestamp) == 8);
 
 static bool directCounterWriteIndexValid(NSUInteger index, NSUInteger count)
@@ -63,61 +69,41 @@ static bool directCounterWriteIndexValid(NSUInteger index, NSUInteger count)
 @interface NAMDirectCounterStorage : NSObject {
 @public
     std::mutex counterMutex;
-    CounterSlot* slots;
+    std::vector<CounterSlot> slots;
     // Tokens retain this storage and erase their own entry before destruction.
     std::map<NSUInteger, const void*> pending;
-    uint32_t nextEpoch;
-@private
-    BufferHandle _backing;
 }
 @property(nonatomic,readonly,strong) id<MTLDevice> device;
 @property(nonatomic,readonly) NSUInteger count;
 @property(atomic,copy) NSString* label;
 - (instancetype)initWithDevice:(id<MTLDevice>)device count:(NSUInteger)count;
-// A nil token means the caller must skip the sample.
+// A nil token means the caller must skip the sample. Beginning a write leaves the slot's
+// current value readable until the write retires (Metal on the Mac: an encoded or in-flight
+// sample still resolves to the previous value).
 - (NAMDirectCounterWrite*)beginCounterWriteAtIndex:(NSUInteger)index;
 @end
 
 @interface NAMDirectCounterWrite : NSObject {
 @public
-    BufferHandle target; // The producer writes one uint64_t at offset zero.
     NAMDirectCounterStorage* owner;
     NSUInteger index;
-    uint32_t epoch;
-    std::optional<uint64_t> fence;
 }
-- (uint64_t*)counterTicks;
-- (BOOL)bindCounterFence:(uint64_t)sequence;
-- (BOOL)retireCounterFence:(uint64_t)sequence status:(IOReturn)status;
+// Called after the GPU work that wrote the value retired; nullopt marks a failed write.
+// The latest begun write of a slot wins; an older or invalidated write publishes nothing.
+- (BOOL)retireWithTicks:(std::optional<uint64_t>)ticks;
 @end
 
 @implementation NAMDirectCounterWrite
-- (uint64_t*)counterTicks
-{
-    return static_cast<uint64_t*>(piano_render_buffer_contents(target.get()));
-}
-- (BOOL)bindCounterFence:(uint64_t)sequence
+- (BOOL)retireWithTicks:(std::optional<uint64_t>)ticks
 {
     std::lock_guard lock(owner->counterMutex);
-    if (fence)
-        return NO;
-    fence = sequence;
-    return YES;
-}
-- (BOOL)retireCounterFence:(uint64_t)sequence status:(IOReturn)status
-{
-    // The submission owner calls this after its terminal fence result.
-    std::lock_guard lock(owner->counterMutex);
-    if (!fence || *fence != sequence)
-        return NO;
     const auto found = owner->pending.find(index);
     if (found == owner->pending.end() || found->second != (__bridge const void*)self)
         return NO;
     owner->pending.erase(found);
-    if (status != kIOReturnSuccess)
-        return NO;
-    owner->slots[index] = {*[self counterTicks], epoch, 1};
-    return YES;
+    owner->slots[index] = ticks ? CounterSlot{*ticks, CounterSlotState::value, 0} :
+                                  CounterSlot{0, CounterSlotState::error, 0};
+    return ticks.has_value();
 }
 - (void)dealloc
 {
@@ -145,13 +131,7 @@ static bool directCounterWriteIndexValid(NSUInteger index, NSUInteger count)
         return nil;
     _device = device;
     _count = count;
-    if (count) {
-        _backing = allocateMetal(count * sizeof(CounterSlot));
-        slots = static_cast<CounterSlot*>(piano_render_buffer_contents(_backing.get()));
-        if (!slots)
-            return nil;
-        std::uninitialized_value_construct_n(slots, count);
-    }
+    slots.resize(count, CounterSlot{0, CounterSlotState::empty, 0});
     return self;
 }
 - (NAMDirectCounterWrite*)beginCounterWriteAtIndex:(NSUInteger)index
@@ -161,22 +141,14 @@ static bool directCounterWriteIndexValid(NSUInteger index, NSUInteger count)
     auto* write = [NAMDirectCounterWrite new];
     try {
         if (write) {
-            // Each generation has its own address so a late GPU write cannot
-            // overwrite its replacement.
-            write->target = allocateMetal(sizeof(uint64_t));
-            if (auto* ticks = [write counterTicks]) {
-                new (ticks) uint64_t{};
-                std::lock_guard lock(counterMutex);
-                pending.insert_or_assign(index, (__bridge const void*)write);
-                write->owner = self;
-                write->index = index;
-                write->epoch = ++nextEpoch;
-                slots[index].ready = 0;
-                return write;
-            }
+            std::lock_guard lock(counterMutex);
+            pending.insert_or_assign(index, (__bridge const void*)write);
+            write->owner = self;
+            write->index = index;
+            return write;
         }
     } catch (const std::exception&) {
-        // Failure to allocate the target or pending entry leaves the slot intact.
+        // Failure to allocate the pending entry leaves the slot intact.
     }
     piano::direct::record_failure(piano::direct::FailureReason::creation_buffer_refused,
                                   "op=sampleCounters cause=counter_write_allocation_failed");
@@ -189,7 +161,9 @@ static bool directCounterRange(NSRange range, NSUInteger count)
     return range.location <= count && range.length <= count - range.location;
 }
 
-static NSData* resolveSamples(id samples, NSRange range, bool heap)
+// Resolved MTLCounterResultTimestamp values: GPU always-on ticks, the domain of
+// sampleTimestamps:gpuTimestamp: and queryTimestampFrequency (19.2 MHz).
+static NSData* resolveSamples(id samples, NSRange range)
 {
     auto* storage = (NAMDirectCounterStorage*)samples;
     if (!storage || !directCounterRange(range, storage.count) || range.length > NSUIntegerMax / sizeof(uint64_t))
@@ -203,9 +177,8 @@ static NSData* resolveSamples(id samples, NSRange range, bool heap)
     std::lock_guard lock(storage->counterMutex);
     for (NSUInteger i = 0; i < range.length; ++i) {
         const auto& slot = storage->slots[range.location + i];
-        // Match the hardware tick domain in D3's CPU/GPU clock pair.
-        results[i] = slot.ready ? native::detail::timing::counter_delta(0, slot.ticks) :
-            (heap ? 0 : MTLCounterErrorValue);
+        results[i] = slot.state == CounterSlotState::value ? slot.ticks :
+            slot.state == CounterSlotState::error ? MTLCounterErrorValue : 0;
     }
     return data;
 }
@@ -218,9 +191,107 @@ static NSData* resolveSamples(id samples, NSRange range, bool heap)
 - (NSUInteger)sampleCount { return self.count; }
 - (NSData*)resolveCounterRange:(NSRange)range
 {
-    return self.storageMode == MTLStorageModeShared ? resolveSamples(self, range, false) : nil;
+    return self.storageMode == MTLStorageModeShared ? resolveSamples(self, range) : nil;
 }
 @end
+
+// One pass's sample attachments (render, compute or blit pass descriptor). The command buffer
+// brackets the pass's tasks: the start drains earlier work so the pass's endpoint records are its
+// own, the end drains the pass and publishes the first record's begin tick to the start indices
+// and the last record's end tick to the end indices. The object retains the sample buffers until
+// the pass publishes (a client may release them before the command buffer retires).
+struct DirectPassSampling {
+    struct Target {
+        NAMDirectSamples* samples;
+        NSUInteger index;
+        bool end;
+        NAMDirectCounterWrite* write = nil;
+    };
+    std::vector<Target> targets;
+    native::detail::timing::EndpointRecords saved;
+    bool started = false;
+
+    // Executed on the serial worker when the pass's first task begins.
+    void start()
+    {
+        started = true;
+        for (auto& target : targets)
+            target.write = [target.samples beginCounterWriteAtIndex:target.index];
+    }
+    // The pass's endpoint records after its work retired (empty records: nothing ran).
+    void publish(const native::detail::timing::EndpointRecords& records)
+    {
+        namespace timing = native::detail::timing;
+        const auto first = timing::timestamps(records.first), last = timing::timestamps(records.last);
+        const bool ordered = first && last && timing::counter_delta(first->begin, last->end) < timing::counter_period / 2;
+        for (auto& target : targets) {
+            if (!target.write)
+                continue;
+            std::optional<uint64_t> ticks;
+            if (ordered)
+                ticks = target.end ? last->end : first->begin;
+            [target.write retireWithTicks:ticks];
+            target.write = nil;
+        }
+    }
+};
+
+// Reads up to four attachments (Metal's sample buffer attachment arrays). An index outside its
+// sample buffer is skipped and counted, as the Apple driver skips it without validation.
+template <typename Array>
+static std::shared_ptr<DirectPassSampling> directPassSampling(Array* attachments, id<MTLDevice> device,
+                                                              auto&& indices)
+{
+    std::shared_ptr<DirectPassSampling> sampling;
+    for (NSUInteger i = 0; i < 4; ++i) {
+        auto* attachment = attachments[i];
+        id buffer = attachment.sampleBuffer;
+        if (!buffer)
+            continue;
+        if (![buffer isKindOfClass:NAMDirectSamples.class] || [(NAMDirectSamples*)buffer device] != device) {
+            piano::direct::record_failure(piano::direct::FailureReason::counter_range_invalid,
+                                          "op=sampleBufferAttachments cause=foreign_sample_buffer");
+            continue;
+        }
+        auto* samples = (NAMDirectSamples*)buffer;
+        for (const auto& [index, end] : indices(attachment)) {
+            if (index == MTLCounterDontSample || !directCounterWriteIndexValid(index, samples.sampleCount))
+                continue;
+            if (!sampling)
+                sampling = std::make_shared<DirectPassSampling>();
+            sampling->targets.push_back({samples, index, end});
+        }
+    }
+    return sampling;
+}
+
+static std::shared_ptr<DirectPassSampling> directRenderPassSampling(MTLRenderPassDescriptor* descriptor, id<MTLDevice> device)
+{
+    // One GPU pass: the vertex and fragment boundaries share the pass's start and end stamps.
+    return directPassSampling(descriptor.sampleBufferAttachments, device,
+        [](MTLRenderPassSampleBufferAttachmentDescriptor* a) {
+            return std::array<std::pair<NSUInteger, bool>, 4>{{{a.startOfVertexSampleIndex, false},
+                {a.endOfVertexSampleIndex, true}, {a.startOfFragmentSampleIndex, false}, {a.endOfFragmentSampleIndex, true}}};
+        });
+}
+
+static std::shared_ptr<DirectPassSampling> directComputePassSampling(MTLComputePassDescriptor* descriptor, id<MTLDevice> device)
+{
+    return directPassSampling(descriptor.sampleBufferAttachments, device,
+        [](MTLComputePassSampleBufferAttachmentDescriptor* a) {
+            return std::array<std::pair<NSUInteger, bool>, 2>{{{a.startOfEncoderSampleIndex, false},
+                                                               {a.endOfEncoderSampleIndex, true}}};
+        });
+}
+
+static std::shared_ptr<DirectPassSampling> directBlitPassSampling(MTLBlitPassDescriptor* descriptor, id<MTLDevice> device)
+{
+    return directPassSampling(descriptor.sampleBufferAttachments, device,
+        [](MTLBlitPassSampleBufferAttachmentDescriptor* a) {
+            return std::array<std::pair<NSUInteger, bool>, 2>{{{a.startOfEncoderSampleIndex, false},
+                                                               {a.endOfEncoderSampleIndex, true}}};
+        });
+}
 
 API_AVAILABLE(macos(26.0))
 @interface NAMDirectCounterHeap : NAMDirectCounterStorage <MTL4CounterHeap>
@@ -228,7 +299,7 @@ API_AVAILABLE(macos(26.0))
 
 @implementation NAMDirectCounterHeap
 - (MTL4CounterHeapType)type { return MTL4CounterHeapTypeTimestamp; }
-- (NSData*)resolveCounterRange:(NSRange)range { return resolveSamples(self, range, true); }
+- (NSData*)resolveCounterRange:(NSRange)range { return resolveSamples(self, range); }
 - (void)invalidateCounterRange:(NSRange)range
 {
     const auto count = self.count;
@@ -241,7 +312,7 @@ API_AVAILABLE(macos(26.0))
         return;
     std::lock_guard lock(counterMutex);
     pending.erase(pending.lower_bound(range.location), pending.lower_bound(range.location + range.length));
-    std::fill_n(slots + range.location, range.length, CounterSlot{});
+    std::fill_n(slots.begin() + range.location, range.length, CounterSlot{0, CounterSlotState::empty, 0});
 }
 @end
 
