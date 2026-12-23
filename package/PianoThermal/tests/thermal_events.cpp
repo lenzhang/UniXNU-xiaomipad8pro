@@ -206,7 +206,12 @@ static void hookSleep(uint32_t ms, bool coalesce, const volatile bool *stop, uin
 }  // namespace irq
 
 static uint32_t gGpuLoad;                    // per mille of the last DCVS window
-uint64_t adreno830_dcvs_load() { return PianoGpuLoad{gGpuLoad, gGpuLoad}.pack(nowNs()); }
+uint64_t adreno830_dcvs_load()
+{
+  const uint32_t v = __atomic_load_n(&gGpuLoad, __ATOMIC_ACQUIRE);   // the threads scene's DCVS thread writes it
+  return PianoGpuLoad{v, v}.pack(nowNs());
+}
+static volatile uint32_t gGpuIdleSeen;       // gpuWorkNotice's (the shipped one, below)
 
 #include "SchedulerCallbacks.inc"
 #define THERMAL_EVENTS_GLOBALS
@@ -418,6 +423,7 @@ struct World {
     gBeforeStep = nullptr;
     gCpuDark = 0;
     gGpuLoad = 0;
+    gGpuIdleSeen = 0;
     gProfileNow = uint32_t(Profile::performance);
     gPropJunction = gGpuFloorMhz = gMeasureReq = 0;
     gCpuHotC = 95;
@@ -1460,6 +1466,45 @@ static void testCharging()
   CHECK(guards[0] == 0 && guards[1] >= 15 * 8 && guards[2] && lastGuard <= off + kSec + 113 * kMs);
 }
 
+// Review P1-4 (b): the GPU starts with no core at work. Its first DCVS window shows the load after 100 ms; gpu-votes-follow's CPU
+// input calls in every 200 ms from the DCVS thread while the GPU runs (piano-thermal-cpu-mhz: gpuWorkNotice), and the first such
+// call that sees the load kicks the thread, and the guard is in force from that pass (its first sweep 50 ms on, or a sweep sooner).
+// Without the follow, the next rest sweep's pass sees the load. A GPU under the work line (150 per mille) kicks nobody.
+static void testGpuStart()
+{
+  uint64_t worst[2] = {};
+  for (unsigned phase = 0; phase < 40; ++phase) {
+    World w(8100 + phase, false);
+    const bool follow = phase % 2;
+    const uint64_t t0 = nowNs(), light = t0 + 2 * kSec, start = light + 3 * kSec + w.rng() % 1000 * kMs;
+    uint64_t call = t0 + w.rng() % 200 * kMs, first = 0;
+    unsigned lightKicks = 0, before = 0;
+    w.script = [&](uint64_t at) {
+      gGpuLoad = at < light ? 0 : at < start ? 150 : at >= start + 100 * kMs ? 600 : 150;
+      if (at >= call) {
+        call = at + 200 * kMs;
+        if (follow && at >= light) {
+          const uint32_t epoch = gEpoch.load();
+          gpuWorkNotice(at / kMs);
+          lightKicks += at < start && gEpoch.load() != epoch;
+        }
+      }
+      if (at < start) before = swept(Sweep::guard);
+    };
+    bool guarded = false;
+    w.onPass = [&] {
+      if (nowNs() >= start && !first && gSensorPeriodMs <= SweepClock::kGuardMs) first = nowNs();
+      if (first && nowNs() >= first + 170 * kMs) guarded |= swept(Sweep::guard) > before, w.end = nowNs();   // 50 ms, or 100 after a rest sweep
+    };
+    w.go(start - nowNs() + 3 * kSec);
+    CHECK(first && guarded && !lightKicks && !before);
+    worst[follow] = std::max(worst[follow], first - start);
+  }
+  std::printf("  the GPU starts, no core at work: the guard in force after at most %.1f ms with gpu-votes-follow's calls, %.1f ms without\n",
+              worst[1] / 1e6, worst[0] / 1e6);
+  CHECK(worst[1] <= 100 * kMs + 200 * kMs + kMs + kPass && worst[0] <= kRestBound + kPass);
+}
+
 // The GPU at work and no core: the guard runs, so a zone beside it that passes its trip on a dead line is acted on as before. The
 // guard ends with the GPU's work.
 static void testLostUnderGpu()
@@ -1877,6 +1922,16 @@ static void testThreads()
       std::this_thread::sleep_for(std::chrono::milliseconds(3));
     }
   });
+  std::atomic<unsigned> notices{0};
+  threads.emplace_back([&] {   // the GPU's DCVS thread: its load word, and gpu-votes-follow's call into PianoThermal (gpuWorkNotice)
+    std::mt19937 rng(99);
+    while (!gStop) {
+      __atomic_store_n(&gGpuLoad, rng() % 2 ? 600u : 0u, __ATOMIC_RELEASE);
+      gpuWorkNotice(nowNs() / kMs);
+      ++notices;
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+  });
   std::thread worker([&] { thermal->pollLoop(); });
   std::this_thread::sleep_for(std::chrono::seconds(4));
   gStop = true;
@@ -1884,9 +1939,9 @@ static void testThreads()
   for (auto &t : threads) t.join();
   irq::hookKick();
   worker.join();
-  std::printf("  threads: %llu callbacks, %u load events, %u load samples, %u sweeps\n", (unsigned long long)calls.load(), gLoadKicks, thermal->loadSamples_,
-              gSensorPolls);
-  CHECK(calls > 200 && gLoadKicks && thermal->loadSamples_ > 50 && gSensorPolls >= 1);
+  std::printf("  threads: %llu callbacks, %u load events, %u load samples, %u sweeps, %u GPU notices\n", (unsigned long long)calls.load(), gLoadKicks,
+              thermal->loadSamples_, gSensorPolls, notices.load());
+  CHECK(calls > 200 && gLoadKicks && thermal->loadSamples_ > 50 && gSensorPolls >= 1 && notices > 10);
   unregisterPerfcontrol(thermal->sched_);
   gThreads = false;
 }
@@ -1902,7 +1957,7 @@ int main(int argc, char **argv)
       {"stream", testStream}, {"desktop", testDesktop}, {"app", testApp}, {"step", testLoadStep}, {"board", testBoard}, {"events", testEvents},
       {"ramp", testLostRamp}, {"rest", testLostAtRest}, {"gpu", testLostUnderGpu}, {"ladder", testLadder}, {"sleep", testSleep}, {"publish", testPublish},
       {"off", testNoInterrupts}, {"polled", testPolledGovernor}, {"boost", testBootBoost}, {"limit", testLimitMoves}, {"critical", testCritical},
-      {"readings", testLostReadings}, {"record", testLateRecord}, {"fixed", testFixedRamp}, {"pack", testPack}, {"residual", testResidual}, {"charging", testCharging},
+      {"readings", testLostReadings}, {"record", testLateRecord}, {"fixed", testFixedRamp}, {"pack", testPack}, {"residual", testResidual}, {"charging", testCharging}, {"gpustart", testGpuStart},
       {"works", [&] { testLimits(World::Path::works, seeds); }}, {"lost", [&] { testLimits(World::Path::lost, seeds); }},
       {"late", [&] { testLimits(World::Path::late, seeds); }}, {"spurious", [&] { testLimits(World::Path::spurious, seeds); }},
   };

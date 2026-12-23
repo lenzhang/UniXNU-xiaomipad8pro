@@ -25,7 +25,8 @@ JOBS = 4
 
 TYPES = ['struct Args {', 'struct Cpu {', 'struct PerfDomain {']
 ONE_LINE = ['bool adaptiveGovernor()', 'bool cpuIccEnabled()', 'uint32_t curTickMs(bool responsive)']
-GLOBALS = ['ClusterTrips liveJunctionTrips(', 'bool keepFastCpuLoad(', 'uint32_t configuredTickMs()', 'void domainBusy(int32_t']
+GLOBALS = ['ClusterTrips liveJunctionTrips(', 'bool keepFastCpuLoad(', 'uint32_t configuredTickMs()', 'void domainBusy(int32_t',
+           'void gpuWorkNotice(']
 DRIVER = ['kick()', 'cpuPauseScheduler(', 'cpuAdoptLevels(', 'cpuTakeLevels(', 'cpuResumeScheduler(', 'cpuAccount(', 'cpuRecordLevel(',
           'cpuThermalLimits(', 'cpuJunctionInputs(', 'publishChange(', 'updatePolicy(', 'refreshTrips(', 'passDark(', 'passRebase(',
           'passLoad(', 'guardHolds(', 'clusterLimited(', 'passSweep(', 'polledLoadMs(', 'passLoadDue(', 'passDeadlines(', 'passSettle(',
@@ -63,6 +64,10 @@ MUTANTS = {
     'the fixed level has no guard': (D, '!loadEvents_ || atWork_.on() || gpuAtWork_.on() ||',
                                      '(governing_ && (!loadEvents_ || atWork_.on() || gpuAtWork_.on())) ||', 'fixed'),
     'no guard while charging (the code before review P1-4)': (D, 'gpuAtWork_.on() || charging_.on() ||', 'gpuAtWork_.on() ||', 'charging'),
+    'the GPU notice wakes nobody (the code before review P1-4)': (D, 'if (__atomic_exchange_n(&gGpuIdleSeen, 0u, __ATOMIC_ACQ_REL)) irq::hookKick();',
+                                                                 '(void)__atomic_exchange_n(&gGpuIdleSeen, 0u, __ATOMIC_ACQ_REL);', 'gpustart'),
+    'the thread never says the GPU is idle': (D, 'loadEvents_ && !gpuAtWork_.on() ? 1u : 0u', '0u', 'gpustart'),
+    'the GPU notice kicks under the work line': (D, '.loadPermille < AtWork::kOnPermille) return;', '.loadPermille < 1) return;', 'gpustart'),
     'no guard for an unproven path': (D, 'return !irq::hookView().trusted || ', 'return ', 'off rest'),
     'no guard for a sensor without a reading': (D, '|| !monitor_.allFresh() ||', '||', 'readings'),
     'no guard for a reached trip': (D, 'reached_.any() || path.crossed}', 'false}', 'lost off'),
