@@ -21,7 +21,7 @@ ROOT = HERE.parents[1]
 SUPPORT = HERE / 'startup-jobs'
 BASE = 'ab55630f639e30e72ffe70c5393790de486f80b9'
 CONFIG = 'configs/userland.toml'
-OBSOLETE = {'com.unixnu.piano-coreimage-compat', 'com.unixnu.piano-camera-grab'}
+OBSOLETE = {'com.unixnu.piano-coreimage-compat', 'com.unixnu.piano-camera-grab', 'com.unixnu.piano-en0-wifi-service'}
 # See docs/startup-jobs.md for the purpose and constraints of each exception.
 EXCEPTIONS = {'com.unixnu.pianousb-shell', 'com.unixnu.piano-lw-quiet',
               'com.unixnu.piano-power-settings', 'com.unixnu.piano-osk-watch',

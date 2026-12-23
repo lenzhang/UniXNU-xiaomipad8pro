@@ -74,7 +74,6 @@ is named `<full-label>.plist` in the specified directory.
 | piano-osk-first-boot | D | L piano-osk-first-boot | Load + Retry 60 | Keep new-store provisioning and existing retry preference. A per-store stamp is insufficient to drop the job from a reusable kit. |
 | piano-wifi-supplicant | D | L piano-wifi-supplicant | Load + Retry 10 | Keep legacy or opted-in Wi-Fi association helper, with its existing internal policy. |
 | piano-wifi-join | D | L piano-wifi-join | Explicit kickstart only, existing output file | Keep the launchctl endpoint used by airportd handoff. The plist has no automatic trigger. |
-| piano-en0-wifi-service | D | /bin/sh -c (normalize Data directory, then exec L piano-en0-wifi-service) | Load, existing output file | Keep Network Settings en0 service handover and its original preflight/argv. |
 | piano-airportd-kick | D | L piano-airportd-kick | Load | Keep readiness/adoption wait and on-demand Wi-Fi join. |
 | piano-first-login | D | L piano-first-login | QueueDirectories pending, throttle 15 | Keep queuing Piano Monitor and the remaining embedded job per user. The queue can receive new users and app builds after migration. |
 | piano-bluetooth-path1 | D | L piano-bluetooth-start | Load, console output | Pinned Bluetooth packaging and runtime, excluded by owner. |
@@ -127,8 +126,8 @@ service, Bluetooth, the on-demand Wi-Fi endpoint, the independently reversible p
 launchd process classifications as explicit exceptions. Runtime preferences
 are a single root-managed list of task labels, empty by default.
 
-The full carried manifest has 11 definitions. PianoSupport replaces 29 definitions,
-two obsolete registrations are gone, and eight exceptions remain. The true
+The full carried manifest has 11 definitions. PianoSupport replaces 28 definitions,
+three obsolete registrations are gone, and eight exceptions remain. The true
 LoginWindow supervisor runs pre-login rotation. The independently managed OSK
 still keeps its launchd Adaptive process policy in both sessions. The inherited
 seed bootstrap runs before userland is installed and lies outside these counts.

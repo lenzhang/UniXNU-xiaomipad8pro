@@ -471,23 +471,6 @@ def charge_default_tests(tmp):
         check(code == 0 and path.read_bytes() == before, f'live install preserves existing ChargeLimit={choice}')
 
 
-def en0_wifi_service_tests(tmp):
-    name = 'piano-en0-wifi-service'
-    plan = stage.load_manifest(D / 'configs/userland.toml')
-    unit = next(u for u in plan['units'] if u['name'] == name)
-    scoped = dict(plan, units=[unit])
-    built = stage.build_all(scoped, tmp / 'build')
-    rig = Rig(tmp / 'install', '/bin/sh')
-    stage.sync_tree(rig.tmp / 'stage', stage.staging_tree(scoped, built))
-    code, out = rig.run('--boot')
-    check(code == 0 and rig.loaded() == set(), 'en0 is installed as a supervisor task' + (out if code else ''))
-    check(len(built) == 1 and all(rig.root(f['dest']).read_bytes() == data and f['owner'] == 'root:wheel' and
-          rig.root(f['dest']).stat().st_mode & 0o777 == int(f['mode'], 8) for f, data in built),
-          'en0: installed executable matches the staged bytes and mode')
-    code, out = rig.run('--check')
-    check(code == 0, 'en0: installer --check accepts the executable' + (out if code else ''))
-
-
 def bundle_seal_tests(tmp):
     print('2a. signed app install')
     app = tmp / 'source/PianoRemote.app'
@@ -2091,7 +2074,7 @@ def live_tests(tmp):
         machos = {f['dest']: f['cdhash'] for f in real['files'] if f['cdhash']}
         check(set(machos) == {'/usr/local/libexec/pianousb-shell', '/usr/local/libexec/piano-rotated', '/usr/local/bin/piano-torch',
                               '/usr/local/bin/piano-ir',
-                              '/usr/local/libexec/piano-wifi-join', '/usr/local/libexec/piano-en0-wifi-service', '/usr/local/bin/piano-camera-grab',
+                              '/usr/local/libexec/piano-wifi-join', '/usr/local/bin/piano-camera-grab',
                               '/usr/local/libexec/piano-wifi-supplicant', '/usr/local/bin/piano-camera-default',
                               '/usr/local/bin/piano-camera-runtime', '/usr/local/bin/vtenc-probe', '/usr/local/bin/vdec-probe',
                               '/usr/local/bin/piano-coreimage-compat', '/usr/local/libexec/piano-brightness-sync',
@@ -2115,8 +2098,7 @@ def live_tests(tmp):
             if f['kind'] in ('daemon', 'agent'):
                 jobs[f['dest']] = plistlib.loads((tmp / 'real/live/staging/files' / f['unit'] / Path(f['dest']).name).read_bytes())
         # A job's identity must be a real program, not a shell or open. A /bin/sh -c wrapper
-        # is acceptable only when its last action execs a staged Mach-O: the en0 Wi-Fi job
-        # normalises /private/var/piano that way before exec'ing its daemon (dadb234a8).
+        # is acceptable only when its last action execs a staged Mach-O.
         def job_identity(j):
             argv = j['ProgramArguments']
             prog = j.get('Program') or argv[0]
@@ -2487,7 +2469,6 @@ def main():
             bundle_seal_tests(tmp / 'bundle-seal')
             legacy_aqua_overlay_tests(tmp / 'legacy-aqua')
             stale_user_app_tests(tmp / 'stale-user-app')
-            en0_wifi_service_tests(tmp / 'en0')
         boot_quiet_install_tests(tmp / 'boot-quiet')
         pmset_tests(tmp / 'p')
         keyboard_tests(tmp / 'k')

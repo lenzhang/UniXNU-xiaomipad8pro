@@ -48,17 +48,6 @@ static const struct Task tasks[] = {
     { .scope = SYSTEM, .label = "com.unixnu.piano-desktop-ux",
       .argv = (const char *const[]){"/usr/local/libexec/piano-desktop-ux", NULL},
       .flags = AT_LOAD | ONLY_ONCE },
-    { .scope = SYSTEM, .label = "com.unixnu.piano-en0-wifi-service",
-      .argv = (const char *const[]){"/bin/sh", "-c",
-          "d=/private/var/piano; if [ -d \"$d\" ] && [ ! -L \"$d\" ]; then "
-          "o=$(/usr/bin/stat -f %u:%g:%Lp \"$d\"); case \"$o\" in 0:*:*[0145][0145]) ;; *) "
-          "/usr/sbin/chown -h root:wheel \"$d\" && /bin/chmod go-w \"$d\" && echo "
-          "\"$(/bin/date +%s) normalised $d owner:group:mode $o -> $(/usr/bin/stat -f %u:%g:%Lp \"$d\")\" "
-          ";; esac; fi; exec /usr/local/libexec/piano-en0-wifi-service", NULL},
-      .flags = AT_LOAD,
-      .payload = "/usr/local/libexec/piano-en0-wifi-service",
-      .output = "/private/var/log/piano-en0-wifi-service.log",
-      .error = "/private/var/log/piano-en0-wifi-service.log" },
     { .scope = SYSTEM, .label = "com.unixnu.piano-first-login",
       .argv = (const char *const[]){"/usr/local/libexec/piano-first-login", NULL},
       .flags = QUEUE,

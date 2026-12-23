@@ -722,20 +722,6 @@ dest = "/Library/LaunchDaemons/com.unixnu.piano-wifi-join.plist"
 mode = "0644"
 
 [[unit]]
-name = "piano-en0-wifi-service"
-about = "retypes the default en0 service after the native Wi-Fi handover"
-default_on = true
-
-[[unit.file]]
-source = "tooling/native/piano-en0-wifi-service/piano-en0-wifi-service.m"
-frameworks = ["Foundation", "SystemConfiguration", "IOKit"]
-cflags = ["-fobjc-arc"]
-build = "cc"
-arch = "arm64"
-dest = "/usr/local/libexec/piano-en0-wifi-service"
-mode = "0755"
-
-[[unit]]
 name = "piano-airportd-kick"
 about = "waits for airportd to adopt PianoWifi80211 on native Wi-Fi boots; kicks the daemon only if adoption stalls, then starts the Wi-Fi helper"
 default_on = true
