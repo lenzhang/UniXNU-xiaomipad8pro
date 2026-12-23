@@ -6,7 +6,6 @@ set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../../.." && pwd)
-user_home=$(python3 -B -c 'import os, pwd; print(pwd.getpwuid(os.getuid()).pw_dir)')
 has_direct_build() {
     local cand=$1
     [ -f "$cand/src/piano-direct-a830/libpiano_a830_direct.dylib" ] &&
@@ -20,18 +19,8 @@ has_direct_build() {
 }
 direct_build=${1:-${DIRECT_A830_BUILD:-}}
 if [ -z "$direct_build" ]; then
-    common_dir=$(git -C "$root" rev-parse --git-common-dir 2>/dev/null || true)
-    common_root=
-    if [ -n "$common_dir" ]; then
-        case "$common_dir" in
-            /*) common_root=$(cd "$common_dir/.." 2>/dev/null && pwd || true) ;;
-            *) common_root=$(cd "$root/$common_dir/.." 2>/dev/null && pwd || true) ;;
-        esac
-    fi
-    for cand in "$root/out/direct-a830/arm64" \
-                ${common_root:+"$common_root/out/direct-a830/arm64"} \
-                "$user_home/scratch/wt-land-check/out/direct-a830/arm64" \
-                "$user_home/scratch/wt-nam-s37/out/direct-a830/arm64"; do
+    # Only this tree's own build: another worktree's build runs other code.
+    for cand in "$root/out/direct-a830/arm64"; do
         if has_direct_build "$cand"; then
             direct_build=$cand
             break

@@ -28,7 +28,6 @@ export PATH="$PATH:/opt/homebrew/bin"
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../../.." && pwd)
 if [ "$#" -eq 0 ]; then
-    user_home=$(python3 -B -c 'import os, pwd; print(pwd.getpwuid(os.getuid()).pw_dir)')
     has_ca_build() {
         local cand=$1
         [ -f "$cand/src/piano-direct-a830/libpiano_a830_direct.dylib" ] &&
@@ -43,20 +42,8 @@ if [ "$#" -eq 0 ]; then
             exit 1
         fi
     else
-        common_dir=$(git -C "$root" rev-parse --git-common-dir 2>/dev/null || true)
-        common_root=
-        if [ -n "$common_dir" ]; then
-            case "$common_dir" in
-                /*) common_root=$(cd "$common_dir/.." 2>/dev/null && pwd || true) ;;
-                *) common_root=$(cd "$root/$common_dir/.." 2>/dev/null && pwd || true) ;;
-            esac
-        fi
-        for cand in "$root/out/direct-a830/arm64e" "$root/out/direct-a830/arm64" \
-                    ${common_root:+"$common_root/out/direct-a830/arm64e" "$common_root/out/direct-a830/arm64"} \
-                    "$user_home/scratch/wt-land-check/out/direct-a830/arm64e" \
-                    "$user_home/scratch/wt-land-check/out/direct-a830/arm64" \
-                    "$user_home/scratch/wt-nam-s37/out/direct-a830/arm64e" \
-                    "$user_home/scratch/wt-nam-s37/out/direct-a830/arm64"; do
+        # Only this tree's own build: another worktree's build runs other code.
+        for cand in "$root/out/direct-a830/arm64e" "$root/out/direct-a830/arm64"; do
             if has_ca_build "$cand"; then
                 build=$cand
                 break
