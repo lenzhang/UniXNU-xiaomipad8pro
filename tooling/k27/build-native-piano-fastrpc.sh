@@ -38,7 +38,8 @@ FRAME='-Wframe-larger-than=384 -Werror'
   "$T/Plan.o" "$T/Wire.o" "$T/Pool.o" "$T/Files.o" "$T/Vfs.o" "$T/Dma.o" -o "$T/fastrpc_host"
 "$T/fastrpc_host" ${PIANO_FASTRPC_CALCULATOR_ELF:+"$PIANO_FASTRPC_CALCULATOR_ELF"} \
   || { echo "Error: PianoFastrpc host tests failed" >&2; exit 1; }
-wait "$processes" || { echo "Error: PianoFastrpc process tests failed (logs in $T/process)" >&2; exit 1; }
+# check-kext-imports.py --collection comments out the process-suite line above (its object step skips host tests): no PID then
+[ -z "${processes:-}" ] || wait "$processes" || { echo "Error: PianoFastrpc process tests failed (logs in $T/process)" >&2; exit 1; }
 python3 "$D/tooling/k27/build-native-kext.py" PianoFastrpc \
   "$P/PianoFastrpc.cpp" "$P/PianoFastrpcProcess.cpp" "$P/PianoFastrpcDma.cpp" "$P/PianoFastrpcUserClient.cpp" \
   "$P/PianoFastrpcPlan.c" "$P/PianoFastrpcWire.c" "$P/PianoFastrpcPool.c" "$P/PianoFastrpcFiles.c" "$P/PianoFastrpcVfs.c" "$W/FatVolume.c" "$D/tooling/k27/NativeKextGlue.cpp" \
