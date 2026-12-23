@@ -8,7 +8,8 @@
 
 Each mutant drops one rule that keeps the boundary between two render encoders (the adjacency and
 fence-wait checks of endRenderEncoder:link: and the attachment-read checks that end an open pass before
-a replay reads its attachments' storage) or adds a boundary the Maps frame must not have. Source files are relative to tooling/metal/c179/direct. The
+a replay reads its attachments' storage) or adds a boundary the Maps frame must not have, and the
+worker's drain before a CPU task, which a pattern fill after a direct indexed draw relies on. Source files are relative to tooling/metal/c179/direct. The
 named bundle host case must fail against every mutant. A mutant whose text is not found exactly once
 is an error, so a refactor cannot silently empty the list.
 """
@@ -32,6 +33,10 @@ MUTANTS = [
      "        use.updateEncoder = _encoderIndex;\n    }\n",
      "        use.updateEncoder = _encoderIndex;\n        _fenceBoundaryEncoder = _encoderIndex;\n    }\n",
      "dm-127-maps-frame-shape"),
+    ("the worker runs a CPU task (a pattern fill) without draining the render work", C,
+     "                            directDrainPendingRender(DirectDrainWhy::task);\n"
+     "                            directRetireRender(false);\n",
+     "                            directRetireRender(false);\n", "dm-125-fill-after-indexed-draw+hold"),
     ("an argument-declared alias of the attachment continues the pass", A,
      "    readsAttachment = readsAttachment || directOverlapsAny(attachmentRanges, range);\n"
      "    NSArray<NSMutableSet*>* declared",
