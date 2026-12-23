@@ -499,10 +499,10 @@ index 0000000..a94e231
 +#endif /* PIANO_WAITS_H */
 diff --git a/osfmk/arm64/piano_waits_core.h b/osfmk/arm64/piano_waits_core.h
 new file mode 100644
-index 0000000..63b40b5
+index 0000000..c40c309
 --- /dev/null
 +++ b/osfmk/arm64/piano_waits_core.h
-@@ -0,0 +1,590 @@
+@@ -0,0 +1,600 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +/*
 + * k27 0177: the pure part of piano_print_waits() (piano_waits.c): the kernel frame walk inside the thread's own stack, the fold
@@ -513,7 +513,7 @@ index 0000000..63b40b5
 + *   waits: <proc>[pid] x<threads> state=<RWUSTI> wait=<ms> event=<t+off|h:perm|-> kind=<hint>/<waitq> on=<owner> cont=<t+off|->
 + *          bt=<t+off,...|->
 + *   waits: N more lines (M threads) not printed: output cap (L lines, B bytes)
-+ *   waits: procs=N threads=N blocked=N runnable=N longest=<proc>[pid] <ms>
++ *   waits: procs=N threads=N blocked=N runnable=N longest=<proc>[pid] <ms>   (the longest wait that is not idle: pw_idle)
 + * t+off is an offset from the kernel's text base (vm_kernel_stext): add the unstripped kernel's __TEXT address to symbolicate.
 + * h:perm is a heap address as stackshot gives it (VM_KERNEL_UNSLIDE_OR_PERM). on= is self/port:NAME (the thread's own task
 + * receives), proc[pid]/port:NAME (another task receives), proc[pid]/thread:TID (a turnstile's inheritor thread), self/pset,
@@ -530,7 +530,7 @@ index 0000000..63b40b5
 +#define PW_NAME       24u                /* bytes of a process name kept, with its NUL */
 +#define PW_GROUPS     48u                /* folded lines per process; the threads beyond are counted on one line */
 +#define PW_HOPS       8u                 /* turnstile inheritor hops followed */
-+#define PW_LINE       384u               /* the longest line, with its NUL */
++#define PW_LINE       448u               /* the longest line, with its NUL */
 +#define PW_MAX_LINES  1200u              /* output caps, then one "more" line */
 +#define PW_MAX_BYTES  (160u * 1024u)
 +#define PW_MAX_THREADS 16384u            /* threads read in one call */
@@ -825,6 +825,16 @@ index 0000000..63b40b5
 +	return true;
 +}
 +
++/*
++ * An idle wait: a parked workqueue thread, or a receive on a port set or on a port the thread's own task receives (a server
++ * waiting for work). The summary's longest= leaves these out, so it names the longest wait for someone else.
++ */
++static inline bool
++pw_idle(const struct pw_thread *t, int32_t pid)
++{
++	return !pw_event_in_key(t) || t->on_kind == PW_ON_PSET || (t->on_kind == PW_ON_PORT && t->on_pid == pid);
++}
++
 +static inline void
 +pw_fold(struct pw_proc *p, const struct pw_thread *t, struct pw_out *o)
 +{
@@ -832,7 +842,7 @@ index 0000000..63b40b5
 +	o->threads++;
 +	if (blocked) {
 +		o->blocked++;
-+		if (t->wait_ms > o->longest_ms || o->longest_pid < 0) {
++		if (!pw_idle(t, p->pid) && (t->wait_ms > o->longest_ms || o->longest_pid < 0)) {
 +			o->longest_ms = t->wait_ms;
 +			o->longest_pid = p->pid;
 +			pw_copy_name(o->longest_name, p->name);
