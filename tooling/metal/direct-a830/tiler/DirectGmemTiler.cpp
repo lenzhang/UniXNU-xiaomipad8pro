@@ -277,9 +277,9 @@ std::optional<Plan> plan(const Pass& pass)
         return fallback(Fallback::Capacity);
     const bool requires_binning = pass.transform_feedback || pass.primitive_query;
     // More bins than the VSC pipes carry cannot be binned (tu_util.cc
-    // binning_possible). A multisampled pass has no SYSMEM path here (its
-    // resolve reads GMEM), so it renders those bins unbinned as Turnip does;
-    // a single-sample pass keeps the SYSMEM fallback.
+    // binning_possible). A multisampled pass renders those bins unbinned as
+    // Turnip does: SYSMEM would move every sample through memory and resolve
+    // in a second step. A single-sample pass keeps the SYSMEM fallback.
     const bool unbinned_msaa = pass.samples > 1 && !requires_binning && pass.binning != Binning::Enabled;
     if (p.tiles_x * p.tiles_y > num_vsc_pipes * 32 && !unbinned_msaa)
         return fallback(Fallback::Visibility);

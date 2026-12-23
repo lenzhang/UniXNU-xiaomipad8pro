@@ -59,7 +59,9 @@ struct CommandStream {
 // Attachment ranges start at the first layer of each view. Every attachment
 // has backing in SYSMEM. Load and Store use it in place. DontCare makes the
 // contents unspecified. Clear words use tiler::Attachment's native encoding.
-// On UnsupportedResolve, replan for GMEM if possible, or resolve separately.
+// A multisample resolve runs after the draws on the 2D engine, from the
+// backing into the single-sample resolve view (packed Z24S8 writes both
+// aspects). UnsupportedResolve: multisampled-render-to-single-sampled.
 // Empty render areas with an empty draw IB succeed without emitting words.
 // An opaque draw IB can have non-raster side effects in such an area.
 CommandStream build(const tiler::Pass& pass, const Resources& resources);

@@ -180,18 +180,27 @@ private:
 };
 
 enum Control : uint32_t {
-    Br = 0x100, Both, Predicate, Marker, SkipGlobal, SkipLocal, Wait, Ccu, Visibility, Mode, Draw, Cleanup,
+    Br = 0x100, Both, Predicate, Marker, SkipGlobal, SkipLocal, Wait, Ccu, Visibility, Mode, Draw, Cleanup, Blit,
 };
+
+bool resolves(StoreAction action)
+{
+    return action == StoreAction::MultisampleResolve || action == StoreAction::StoreAndMultisampleResolve;
+}
 
 class Simulator {
 public:
     Simulator(const Pass& pass, const sysmem::Resources& resources, std::span<const uint32_t> draw)
         : pass(pass), resources(resources), draw(draw), area(render_area(pass)),
-          sample_bits(uint32_t(std::countr_zero(pass.samples)))
+          sample_bits(uint32_t(std::countr_zero(pass.samples))), single(pass)
     {
+        single.samples = 1;
         for (uint32_t id = 0; id <= stencil_id; ++id)
-            if (const auto& att = attachment(pass, id))
+            if (const auto& att = attachment(pass, id)) {
                 images[id].emplace(pass, att->backing, encoding(att->format).cpp);
+                if (resolves(att->store))
+                    resolved[id].emplace(single, att->resolve, encoding(att->format).cpp);
+            }
     }
 
     void run(std::span<const uint32_t> words, bool count_words = false)
@@ -278,6 +287,23 @@ private:
             expected.insert(expected.end(), {CCU_RESOLVE_CLEAN, Wait});
         if (!draw.empty())
             expected.push_back(Draw);
+        // tu6_emit_sysmem_resolves: clean what the draws wrote, then one 2D
+        // blit per resolved attachment and layer.
+        unsigned blits = 0;
+        bool depth_stencil = false;
+        for (uint32_t id = 0; id <= stencil_id; ++id)
+            if (const auto& att = attachment(pass, id); att && resolves(att->store)) {
+                blits += pass.layers;
+                depth_stencil |= id >= depth_id;
+            }
+        if (blits) {
+            expected.push_back(CCU_CLEAN_COLOR);
+            if (depth_stencil)
+                expected.push_back(CCU_CLEAN_DEPTH);
+            expected.insert(expected.end(), {CACHE_INVALIDATE7, Wait});
+            expected.insert(expected.end(), blits, Blit);
+            expected.push_back(CCU_RESOLVE_CLEAN);
+        }
         expected.insert(expected.end(), {SkipGlobal, CCU_CLEAN_COLOR, CCU_CLEAN_DEPTH, CACHE_CLEAN, Wait, Cleanup});
         require(trace == expected, "cache, thread, clear, draw, or cleanup ordering");
     }
@@ -344,9 +370,12 @@ private:
                     require(reg64(REG_A6XX_RB_COLOR_FLAG_BUFFER_ADDR(id)) == 0 &&
                             reg(REG_A6XX_RB_COLOR_FLAG_BUFFER_ADDR(id) + 2) == 0, "inactive MRT flags");
             } else if (id == depth_id) {
-                const auto info = view ? 0x64u | (compressed(id) ? 0x80 : 0) : 0;
-                require(reg(pitch - 1) == info && reg(REG_A8XX_GRAS_SU_DEPTH_BUFFER_INFO) == (view ? 4u : 0u),
-                        "D32 attachment format");
+                using F = piano::a830::tiler::Format;
+                const uint32_t depth_format = !view ? 0u : view->format == F::Depth16 ? uint32_t(DEPTH6_16) :
+                    view->format == F::Depth24Stencil8 ? uint32_t(DEPTH6_24_8) : uint32_t(DEPTH6_32);
+                const auto info = view ? 0x60u | depth_format | (compressed(id) ? 0x80 : 0) : 0;
+                require(reg(pitch - 1) == info && reg(REG_A8XX_GRAS_SU_DEPTH_BUFFER_INFO) == depth_format,
+                        "depth attachment format");
                 if (att)
                     verify_flags(REG_A6XX_RB_DEPTH_FLAG_BUFFER_BASE, id);
                 else
@@ -445,8 +474,99 @@ private:
         }
     }
 
+    // The 2D engine reads every sample of the multisample backing and writes
+    // the single-sample view. The fixture's samples of a pixel are equal, so
+    // averaging and sample 0 give the same texel; the fields select which.
+    void blit()
+    {
+        require(thread == br_only && !resolve_open, "resolve blit outside the BR pass");
+        const uint64_t source = reg64(REG_A8XX_TPL1_A2D_SRC_TEXTURE_BASE);
+        uint32_t id = 0;
+        for (; id <= stencil_id; ++id) {
+            const auto& att = attachment(pass, id);
+            if (att && resolves(att->store) && source >= att->backing.range.iova &&
+                source < att->backing.range.iova + att->backing.range.bytes)
+                break;
+        }
+        require(id <= stencil_id, "resolve source is no resolved attachment's backing");
+        const auto& att = *attachment(pass, id);
+        const auto format = encoding(att.format);
+        const auto& src = att.backing;
+        const auto& dst = att.resolve;
+        const uint64_t delta = source - src.range.iova;
+        const uint32_t layer = uint32_t(src.layer_stride ? delta / src.layer_stride : 0);
+        require(layer < pass.layers && layer * src.layer_stride == delta, "resolve source layer base");
+        require(!done[id][layer], "one resolve per attachment layer");
+        done[id][layer] = true;
+        const bool integer = id >= depth_id;
+        // Packed Z24S8 moves as 8:8:8:8, as FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8 when compressed.
+        const bool packed = att.format == piano::a830::tiler::Format::Depth24Stencil8;
+        const auto& src_meta = id < stencil_id ? flag_surface(id) : std::nullopt;
+        const uint32_t src_format = packed ? (src_meta ? FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8 : FMT6_8_8_8_8_UNORM)
+                                           : format.rb;
+        const uint32_t dst_format = packed ? FMT6_8_8_8_8_UNORM : format.rb;
+        const uint32_t src_info = reg(REG_A7XX_TPL1_A2D_SRC_TEXTURE_INFO);
+        require(src.tiled && ((src_info & A6XX_TPL1_A2D_SRC_TEXTURE_INFO_TILE_MODE__MASK) >>
+                              A6XX_TPL1_A2D_SRC_TEXTURE_INFO_TILE_MODE__SHIFT) == 3 &&
+                ((src_info & A6XX_TPL1_A2D_SRC_TEXTURE_INFO_SAMPLES__MASK) >>
+                 A6XX_TPL1_A2D_SRC_TEXTURE_INFO_SAMPLES__SHIFT) == sample_bits &&
+                ((src_info & A6XX_TPL1_A2D_SRC_TEXTURE_INFO_COLOR_FORMAT__MASK) >>
+                 A6XX_TPL1_A2D_SRC_TEXTURE_INFO_COLOR_FORMAT__SHIFT) == src_format &&
+                bool(src_info & A6XX_TPL1_A2D_SRC_TEXTURE_INFO_FLAGS) == src_meta.has_value(),
+                "resolve source is the tiled multisample backing");
+        const uint64_t src_flags = src_meta ? src_meta->range.iova + flag_stride(*src_meta, format.cpp) * layer : 0;
+        require(reg64(REG_A7XX_TPL1_A2D_SRC_TEXTURE_FLAG_BASE) == src_flags &&
+                reg(REG_A7XX_TPL1_A2D_SRC_TEXTURE_FLAG_BASE + 2) == (src_meta ? src_meta->row_pitch / 64 : 0),
+                "resolve source UBWC metadata");
+        require(bool(src_info & A6XX_TPL1_A2D_SRC_TEXTURE_INFO_SAMPLES_AVERAGE) == !integer,
+                "colour averages its samples, depth and stencil take sample 0");
+        require(((reg(REG_A7XX_TPL1_A2D_SRC_TEXTURE_PITCH) & A7XX_TPL1_A2D_SRC_TEXTURE_PITCH_PITCH__MASK) >>
+                 A7XX_TPL1_A2D_SRC_TEXTURE_PITCH_PITCH__SHIFT) == src.row_pitch, "resolve source pitch");
+        require(reg64(REG_A6XX_RB_A2D_DEST_BUFFER_BASE) == dst.range.iova + dst.layer_stride * layer &&
+                reg(REG_A6XX_RB_A2D_DEST_BUFFER_PITCH) * 64 == dst.row_pitch, "resolve destination layer and pitch");
+        require(reg64(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE) == 0, "resolve destination UBWC");
+        const uint32_t dst_info = reg(REG_A6XX_RB_A2D_DEST_BUFFER_INFO);
+        const uint32_t dst_swap = format.bgr && !dst.tiled;
+        require((dst_info & 0xff) == dst_format &&
+                ((dst_info >> 8) & 3) == (dst.tiled ? 3u : 0u) && ((dst_info >> 10) & 3) == dst_swap,
+                "resolve destination format");
+        const uint32_t tl = reg(REG_A8XX_GRAS_A2D_DEST_TL), br = reg(REG_A8XX_GRAS_A2D_DEST_BR);
+        require(tl == xy(area.x, area.y) && br == xy(area.x + area.width - 1, area.y + area.height - 1) &&
+                reg(REG_A8XX_GRAS_A2D_SRC_XMIN) >> 8 == area.x && reg(REG_A8XX_GRAS_A2D_SRC_YMIN) >> 8 == area.y &&
+                reg(REG_A8XX_GRAS_A2D_SRC_XMAX) >> 8 == area.x + area.width - 1 &&
+                reg(REG_A8XX_GRAS_A2D_SRC_YMAX) >> 8 == area.y + area.height - 1, "resolve covers the render area");
+        const bool src_swap = format.bgr && !src.tiled;
+        for (uint32_t y = area.y; y < area.y + area.height; ++y)
+            for (uint32_t x = area.x; x < area.x + area.width; ++x) {
+                const auto first = images[id]->read(layer, x, y, 0);
+                for (uint32_t sample = 1; sample < pass.samples; ++sample)
+                    require(images[id]->read(layer, x, y, sample) == first, "fixture samples are uniform");
+                resolved[id]->write(layer, x, y, swizzle(first, format.rb, src_swap != bool(dst_swap)));
+            }
+    }
+
     void verify_pixels() const
     {
+        for (uint32_t id = 0; id <= stencil_id; ++id) {
+            if (!resolved[id])
+                continue;
+            const auto& att = *attachment(pass, id);
+            const auto format = encoding(att.format);
+            const bool swap = (format.bgr && !att.backing.tiled) != (format.bgr && !att.resolve.tiled);
+            const Pixel initial{0xa5a5a5a5, 0xa5a5a5a5, 0xa5a5a5a5, 0xa5a5a5a5};
+            for (uint32_t layer = 0; layer < pass.layers; ++layer) {
+                require(done[id][layer], "every resolved layer is written");
+                for (uint32_t y = 0; y < pass.height; ++y)
+                    for (uint32_t x = 0; x < pass.width; ++x) {
+                        const bool inside = x >= area.x && y >= area.y && x < area.x + area.width && y < area.y + area.height;
+                        const auto expected = inside ? swizzle(images[id]->read(layer, x, y, 0), format.rb, swap) : initial;
+                        const auto actual = resolved[id]->read(layer, x, y, 0);
+                        require(std::memcmp(actual.data(), expected.data(), format.cpp) == 0,
+                                "resolved texels inside the render area only");
+                    }
+            }
+            resolved[id]->verify_linear_padding();
+        }
         for (uint32_t id = 0; id <= stencil_id; ++id) {
             if (!images[id])
                 continue;
@@ -523,6 +643,11 @@ private:
             execute_draw(p, count_words);
             trace.push_back(Draw);
             break;
+        case CP_BLIT:
+            require(p.size() == 1 && p[0] == CP_BLIT_0_OP(BLIT_OP_SCALE), "2D blit payload");
+            blit();
+            trace.push_back(Blit);
+            break;
         case CP_EVENT_WRITE7:
             if (p.size() == 4) {
                 require(p[0] == 0x09040001 && p[1] == 5 && p[2] == 0 && p[3] == 0,
@@ -553,6 +678,9 @@ private:
     std::vector<uint32_t> trace;
     std::map<uint32_t, uint32_t> registers;
     std::array<std::optional<Image>, stencil_id + 1> images;
+    Pass single;
+    std::array<std::optional<Image>, stencil_id + 1> resolved;
+    std::array<std::array<bool, 2048>, stencil_id + 1> done{};
 };
 
 struct Fixture {
@@ -677,9 +805,124 @@ void routes()
     fixture.pass.colors[0]->resolve = {{data_base + 0x500000, 3 * 8192}, 320, 8192};
     check(run(fixture) == Fallback::None, "MSAA resolve routes to GMEM");
     fixture.pass.force_sysmem = true;
-    rejected(fixture, sysmem::BuildError::UnsupportedResolve, "clean SYSMEM MSAA resolve refusal");
+    rejected(fixture, sysmem::BuildError::InvalidSurface, "a SYSMEM resolve reads a tiled multisample backing");
     fixture.pass.colors[0]->store = StoreAction::StoreAndMultisampleResolve;
-    rejected(fixture, sysmem::BuildError::UnsupportedResolve, "clean SYSMEM MSAA store/resolve refusal");
+    rejected(fixture, sysmem::BuildError::InvalidSurface, "a SYSMEM store/resolve reads a tiled backing");
+}
+
+// A single-sample view of the pass, for resolve destinations.
+Surface resolve_surface(const Pass& pass, tex::Format format, tex::LayoutMode mode, uint64_t iova)
+{
+    const auto layout = tex::TextureLayout::create({.format = format, .type = tex::TextureType::d2_array,
+        .mode = mode, .width = pass.width, .height = pass.height, .layers = pass.layers});
+    const auto& mip = layout.mips().front();
+    return {{iova + mip.offset, layout.size_bytes() - mip.offset}, mip.row_pitch, layout.layer_stride(0),
+            mip.mode != tex::LayoutMode::linear};
+}
+
+// SYSMEM multisample resolve (tu6_emit_sysmem_resolves). BGRA8 resolves into
+// a linear view (the swap changes), RGBA16Float into tiled views, depth and
+// stencil take sample 0.
+Fixture resolve_fixture(uint32_t samples, unsigned colors, LoadAction load = LoadAction::Clear,
+                        bool ubwc = false)
+{
+    using F = piano::a830::tiler::Format;
+    Fixture fixture;
+    auto& [pass, resources] = fixture;
+    pass.width = 37;
+    pass.height = 19;
+    pass.layers = 2;
+    pass.samples = samples;
+    pass.render_area = Rect{2, 1, 30, 15};
+    std::optional<sysmem::FlagSurface> none;
+    for (unsigned i = 0; i < colors; ++i) {
+        const bool bgra = i == 0;
+        auto& att = pass.colors[i];
+        att = image_attachment(pass, bgra ? F::BGRA8 : F::RGBA16Float,
+            bgra ? tex::Format::bgra8_unorm : tex::Format::rgba16_float,
+            ubwc && !bgra ? tex::LayoutMode::ubwc : tex::LayoutMode::tiled,
+            data_base + 0x1000000 * i, ubwc && !bgra ? resources.color_flags[i] : none, {0xff332211 + i, 0x38003400});
+        att->store = StoreAction::MultisampleResolve;
+        att->resolve = resolve_surface(pass, bgra ? tex::Format::bgra8_unorm : tex::Format::rgba16_float,
+            bgra ? tex::LayoutMode::linear : tex::LayoutMode::tiled, data_base + 0x1000000 * i + 0x800000);
+    }
+    pass.depth = image_attachment(pass, F::Depth32Float, tex::Format::depth32_float,
+        ubwc ? tex::LayoutMode::ubwc : tex::LayoutMode::tiled, data_base + 0x10000000,
+        ubwc ? resources.depth_flags : none, {0x3f000000});
+    pass.depth->store = StoreAction::StoreAndMultisampleResolve;
+    pass.depth->resolve = resolve_surface(pass, tex::Format::depth32_float, tex::LayoutMode::tiled,
+                                          data_base + 0x10800000);
+    pass.stencil = image_attachment(pass, F::Stencil8, tex::Format::stencil8, tex::LayoutMode::tiled,
+        data_base + 0x11000000, none, {0x7a});
+    pass.stencil->store = StoreAction::MultisampleResolve;
+    pass.stencil->resolve = resolve_surface(pass, tex::Format::stencil8, tex::LayoutMode::tiled,
+                                            data_base + 0x11800000);
+    for (uint32_t id = 0; id <= stencil_id; ++id)
+        if (auto& att = id < depth_id ? pass.colors[id] : id == depth_id ? pass.depth : pass.stencil)
+            att->load = load;
+    resources.draw_ib = {draw_base, sizeof(draw_fixture())};
+    return fixture;
+}
+
+void resolves()
+{
+    simulate(resolve_fixture(4, 2));
+    simulate(resolve_fixture(2, 1));
+    // W-158 review P1-2: five RGBA16Float colours at 8x need 5 x 8 blocks for
+    // one aligned 96x32 tile, more than GMEM's 34. The pass renders in memory.
+    auto wide = resolve_fixture(8, 5);
+    wide.pass.depth.reset();
+    wide.pass.stencil.reset();
+    const auto wide_plan = plan(wide.pass);
+    check(wide_plan && wide_plan->use_sysmem && wide_plan->fallback == Fallback::Capacity,
+          "five RGBA16Float 8x planes exceed GMEM");
+    simulate(wide);
+    simulate(resolve_fixture(8, 1));
+    // A drawless load + resolve is not an empty pass.
+    auto loaded = resolve_fixture(4, 2, LoadAction::Load);
+    loaded.resources.draw_ib = {};
+    loaded.resources.elide_empty_pass = true;
+    simulate(loaded);
+    // UBWC multisample backings: the 2D engine reads their metadata.
+    auto compressed = resolve_fixture(4, 2, LoadAction::Clear, true);
+    check(compressed.resources.color_flags[1] && compressed.resources.depth_flags, "UBWC resolve fixture");
+    simulate(compressed);
+    // TPL1_A2D_SRC_TEXTURE_FLAG_PITCH has 8 bits (of 64 bytes); the RB pitch has 11.
+    for (const uint32_t units : {0xffu, 0x100u}) {
+        auto wide_flags = compressed;
+        auto& meta = *wide_flags.resources.color_flags[1];
+        meta.row_pitch = units * 64;
+        meta.range = {data_base + 0x1400000, 0x400000}; // between colour 1's backing and its resolve view
+        meta.layer_stride = 0x100000;
+        if (units == 0xff)
+            check(sysmem::build(wide_flags.pass, wide_flags.resources).error == sysmem::BuildError::None,
+                  "widest 2D-readable flag pitch");
+        else
+            rejected(wide_flags, sysmem::BuildError::InvalidSurface, "resolved backing flag pitch over 8 bits");
+    }
+    // Packed Z24S8 resolves both aspects (sample 0) as 8:8:8:8, plain and compressed.
+    for (const bool ubwc : {false, true})
+        for (const uint32_t samples : {2u, 4u, 8u}) {
+            auto packed = resolve_fixture(samples, 1, LoadAction::Clear, ubwc);
+            packed.pass.stencil.reset();
+            packed.resources.depth_flags.reset();
+            std::optional<sysmem::FlagSurface> none;
+            packed.pass.depth = image_attachment(packed.pass, piano::a830::tiler::Format::Depth24Stencil8,
+                tex::Format::depth24_stencil8, ubwc ? tex::LayoutMode::ubwc : tex::LayoutMode::tiled,
+                data_base + 0x10000000, ubwc ? packed.resources.depth_flags : none, {0x7a123456});
+            packed.pass.depth->store = StoreAction::MultisampleResolve;
+            packed.pass.depth->resolve = resolve_surface(packed.pass, tex::Format::depth24_stencil8,
+                                                         tex::LayoutMode::tiled, data_base + 0x10800000);
+            check(packed.resources.depth_flags.has_value() == ubwc, "Z24S8 UBWC fixture");
+            simulate(packed);
+        }
+    // The resolve view is a bound access: it must not alias the backing.
+    auto aliased = resolve_fixture(4, 1);
+    aliased.pass.colors[0]->resolve.range.iova = aliased.pass.colors[0]->backing.range.iova;
+    rejected(aliased, sysmem::BuildError::Aliasing, "resolve destination aliases its backing");
+    auto short_view = resolve_fixture(4, 1);
+    short_view.pass.colors[0]->resolve.range.bytes = 64;
+    rejected(short_view, sysmem::BuildError::InvalidSurface, "resolve destination smaller than the pass");
 }
 
 void bounds()
@@ -692,7 +935,8 @@ void bounds()
         rejected(input, error, name);
     };
     fail([](Pass& p, auto&) { p.width = max_extent + 1; }, E::InvalidPass, "framebuffer extent");
-    fail([](Pass& p, auto&) { p.samples = 8; }, E::InvalidPass, "sample count");
+    fail([](Pass& p, auto&) { p.samples = 16; }, E::InvalidPass, "sample count above 8");
+    fail([](Pass& p, auto&) { p.samples = 3; }, E::InvalidPass, "sample count not a power of two");
     fail([](Pass& p, auto&) { p.layers = 2049; }, E::InvalidPass, "layer count");
     fail([](Pass& p, auto&) { p.render_area->height = UINT32_MAX; }, E::InvalidPass, "render area overflow");
     fail([](Pass& p, auto&) { p.render_area->width = 0; }, E::UnsupportedEmptyDraw, "empty render with opaque draw");
@@ -963,6 +1207,7 @@ int main()
         simulate(layered(4));
         all_mrts();
         routes();
+        resolves();
         bounds();
         mutate_stream();
         std::cout << checks << " checks, " << mutations << " rejected PM4 mutations, "
