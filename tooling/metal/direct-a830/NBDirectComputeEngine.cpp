@@ -178,7 +178,8 @@ void NBDirectComputeCommandEncoder::set_bytes(unsigned index, const void* bytes,
         return;
     }
     auto buffer = engine_->allocate(length);
-    copy_mapped(buffer.contents().data(), bytes, length);
+    // The engine buffer is driver memory; the caller's bytes can be Device memory.
+    copy_from_mapped(buffer.contents().data(), bytes, length);
     set_buffer(index, std::move(buffer), 0, length);
 }
 

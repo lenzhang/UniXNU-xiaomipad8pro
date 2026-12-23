@@ -54,7 +54,8 @@ Engine::Batch tiled_mipmaps(Engine& engine, const Pipeline& pipeline,
         const auto& src = layout.mips()[level - 1];
         const auto& dst = layout.mips()[level];
         const std::array params{src.width, src.height, encoding};
-        const auto uniform = engine.copy_inline(std::as_bytes(std::span(params)));
+        // params is on our stack and the engine slice is driver memory: both ordinary.
+        const auto uniform = engine.copy_inline_ordinary(std::as_bytes(std::span(params)));
         for (uint32_t slice = 0; slice < spec.layers; ++slice) {
             auto& dispatch = batch.dispatches.emplace_back();
             dispatch.pipeline = pipeline;

@@ -47,14 +47,16 @@ struct HostImport {
     void sync(bool acquire) const
     {
         auto* gpu = reinterpret_cast<std::byte*>(base + head);
+        // With staging, base is our posix_memalign copy (ordinary) and logical is the app's pointer, which can be
+        // Device memory (an unaligned import of a surface). Without staging there is no copy at all.
         if (staging && !acquire)
-            copy_mapped(gpu, logical, bytes);
+            copy_from_mapped(gpu, logical, bytes);
         if (coherent)
             __asm__ volatile("dmb osh" ::: "memory");
         else
             sys_dcache_flush(gpu, bytes);
         if (staging && acquire)
-            copy_mapped(logical, gpu, bytes);
+            copy_to_mapped(logical, gpu, bytes);
     }
 
     // The GPU's bytes reach the caller's pages only in sync(true), after retirement: a kernel

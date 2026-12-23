@@ -581,13 +581,18 @@ Graphics sampling of swizzled views and general mip and slice ranges requires
 passing the view layout through the render binding.
 
 CPU copies into or out of memory that the client chose (an IOSurface, a no-copy
-buffer, an app pointer) use `copy_mapped` and `fill_mapped` from `MappedCopy.hpp`,
-not `memcpy`. A single struct is read with `load_mapped`, and `copy_mapped_data`
-replaces `[NSData dataWithBytes:length:]`. That includes the bytes and arrays an
-app passes to an encoder or the device. CoreAnimation asks for real-time
-drawables, which this CPU maps as Device memory, and there an unaligned access
-faults. The `mapped-copy`, `direct-render-mapped-surface` and `client-bytes` tests
-use a cache-inhibited IOSurface, which is Device memory on the host as well.
+buffer, an app pointer) are classified in `MappedCopy.hpp`: `copy_ordinary` is
+libc `memcpy` where both sides are ordinary, `copy_from_mapped` / `copy_to_mapped`
+align the one side that may be Device memory (the other goes through `memcpy`),
+`copy_mapped` handles both sides, and `fill_mapped` fills a Device mapping. A
+single struct is read with `load_mapped`, and `copy_mapped_data` replaces
+`[NSData dataWithBytes:length:]`. That includes the bytes and arrays an app
+passes to an encoder or the device. CoreAnimation asks for real-time drawables,
+which this CPU maps as Device memory, and there an unaligned access faults. The
+`mapped-copy`, `mapped-copy-exhaustive` (every alignment offset and length up to
+256 bytes plus a 1 MiB throughput floor), `direct-render-mapped-surface` and
+`client-bytes` tests use a cache-inhibited IOSurface, which is Device memory on
+the host as well.
 
 An encoder snapshots bindings when it records a dispatch. Commit emits one
 Gen8 indirect buffer for the recorded commands. The preamble waits for the

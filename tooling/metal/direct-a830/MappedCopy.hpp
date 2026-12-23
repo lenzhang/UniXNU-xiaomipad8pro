@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iterator>
 #ifdef __OBJC__
 #import <Foundation/Foundation.h>
@@ -11,123 +12,264 @@
 
 namespace piano::a830 {
 
-// Client memory (an IOSurface, a no-copy buffer, an app pointer) can be a Device mapping: CoreAnimation asks for
-// real-time drawables, which this CPU maps as Device-GRE. Every access there must be naturally aligned, and the ones
-// memcpy and memset make are not. Use copy_mapped and fill_mapped for any memory the driver did not allocate.
+// Client memory can be a Device mapping: CoreAnimation asks for real-time drawables, which this CPU maps as
+// Device-GRE, and every access there must be naturally aligned (memcpy and memset make unaligned ones and fault with
+// SIGBUS). An IOSurface, a no-copy buffer and any app pointer copied from or to by a Metal call (setBytes,
+// newBufferWithBytes, an array, an argument buffer, texture transfer bytes) can be such a mapping. Memory the driver
+// allocated (arena/render BOs, slabs, pools, std::vector, stack, our NSMutableData) is ordinary, and so is an app
+// malloc pointer that does not point into such a mapping. Pick the narrowest copy whose pointer classes fit:
+//   copy_ordinary(dst, src, bytes)     both sides ordinary: libc memcpy.
+//   copy_from_mapped(dst, src, bytes)  dst ordinary, src may be Device memory.
+//   copy_to_mapped(dst, src, bytes)    dst may be Device memory, src ordinary.
+//   copy_mapped(dst, src, bytes)       either or both sides may be Device memory.
+//   fill_mapped(dst, pattern, bytes)   dst may be Device memory.
+// A safe copy makes only naturally aligned accesses on each side that may be mapped, and never reads or writes
+// outside [ptr, ptr + bytes). The directional copies read or write the ordinary side with memcpy (which may be
+// unaligned) and align the mapped side once, so they need no bounce buffer.
 namespace mapped_detail {
 
 // Byte vectors may alias any object, unlike uint16_t to uint64_t.
 template <size_t bytes> struct Unit { typedef uint8_t type __attribute__((vector_size(bytes))); };
 
 // Volatile stops the compiler from turning the loops back into memcpy or into wider, unaligned accesses.
-template <size_t size> inline auto load(const std::byte* from)
+template <size_t size> __attribute__((always_inline)) inline auto load(const std::byte* from)
 {
     typename Unit<size>::type value = *reinterpret_cast<const volatile typename Unit<size>::type*>(from);
     return value;
 }
-template <size_t size> inline auto load_unaligned(const std::byte* from)
+template <size_t size> __attribute__((always_inline)) inline void store(std::byte* to, typename Unit<size>::type value)
+{
+    *reinterpret_cast<volatile typename Unit<size>::type*>(to) = value;
+}
+// Ordinary memory allows the unaligned access that memcpy makes; the compiler keeps the width it was given.
+template <size_t size> __attribute__((always_inline)) inline auto load_unaligned(const std::byte* from)
 {
     typename Unit<size>::type value;
     __builtin_memcpy(&value, from, size);
     return value;
 }
-template <size_t size> inline void store(std::byte* to, typename Unit<size>::type value)
+template <size_t size> __attribute__((always_inline)) inline void store_unaligned(std::byte* to,
+                                                                                   typename Unit<size>::type value)
 {
-    *reinterpret_cast<volatile typename Unit<size>::type*>(to) = value;
+    __builtin_memcpy(to, &value, size);
 }
 
-// Stores are aligned for any `dst`. Loads are too if `mapped_source` promises that the two addresses agree
-// modulo 16. Otherwise the source has to be a driver buffer.
-template <bool mapped_source> class Copy {
+// The 16 bytes at `first + offset` of the 32 bytes [first, first + 32). Both halves are aligned Device loads.
+__attribute__((always_inline)) inline typename Unit<16>::type shift_bytes(typename Unit<16>::type lo,
+                                                                         typename Unit<16>::type hi,
+                                                                         unsigned offset)
+{
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    uint64_t a[2], b[2], out[2];
+    __builtin_memcpy(a, &lo, sizeof(a));
+    __builtin_memcpy(b, &hi, sizeof(b));
+    if (offset < 8) {
+        const unsigned s = offset * 8;
+        out[0] = (a[0] >> s) | (a[1] << (64 - s));
+        out[1] = (a[1] >> s) | (b[0] << (64 - s));
+    } else if (offset == 8) {
+        out[0] = a[1];
+        out[1] = b[0];
+    } else {
+        const unsigned s = (offset - 8) * 8;
+        out[0] = (a[1] >> s) | (b[0] << (64 - s));
+        out[1] = (b[0] >> s) | (b[1] << (64 - s));
+    }
+    typename Unit<16>::type value;
+    __builtin_memcpy(&value, out, sizeof(out));
+    return value;
+#else
+    std::byte join[32], out[16];
+    __builtin_memcpy(join, &lo, 16);
+    __builtin_memcpy(join + 16, &hi, 16);
+    __builtin_memcpy(out, join + offset, 16);
+    typename Unit<16>::type value;
+    __builtin_memcpy(&value, out, 16);
+    return value;
+#endif
+}
+
+// mapped_source: src may be Device memory; mapped_destination: dst may be Device memory (default: it may be).
+// Accesses on a mapped side are naturally aligned; accesses on an ordinary side go through memcpy.
+template <bool mapped_source, bool mapped_destination = true> class Copy {
     std::byte* dst;
     const std::byte* src;
     size_t bytes;
 
-    template <size_t size> static auto read(const std::byte* from)
+    template <size_t size> static __attribute__((always_inline)) auto read(const std::byte* from)
     {
         if constexpr (mapped_source) return load<size>(from);
         else return load_unaligned<size>(from);
     }
-    // One access of `size` bytes, if the address and the rest allow it.
-    template <size_t size> bool step()
+    template <size_t size> static __attribute__((always_inline)) void write(std::byte* to,
+                                                                            typename Unit<size>::type value)
     {
-        if (bytes < size || reinterpret_cast<uintptr_t>(dst) % size)
+        if constexpr (mapped_destination) store<size>(to, value);
+        else store_unaligned<size>(to, value);
+    }
+    // One access of `size` bytes, if both addresses and the remaining length allow it.
+    template <size_t size>
+    static __attribute__((always_inline)) bool step(std::byte*& to, const std::byte*& from, size_t& left)
+    {
+        if (left < size)
             return false;
-        store<size>(dst, read<size>(src));
-        dst += size;
-        src += size;
-        bytes -= size;
+        if constexpr (mapped_destination)
+            if (reinterpret_cast<uintptr_t>(to) % size)
+                return false;
+        if constexpr (mapped_source)
+            if (reinterpret_cast<uintptr_t>(from) % size)
+                return false;
+        write<size>(to, read<size>(from));
+        to += size;
+        from += size;
+        left -= size;
         return true;
     }
-    bool small() { return step<8>() || step<4>() || step<2>() || step<1>(); }
+    template <size_t stride, size_t size>
+    static __attribute__((always_inline)) void copy_blocks(std::byte*& to, const std::byte*& from, size_t& left)
+    {
+        constexpr size_t count = stride / size;
+        for (; left >= stride; to += stride, from += stride, left -= stride) {
+            typename Unit<size>::type values[count];
+            for (size_t i = 0; i < count; ++i)
+                values[i] = read<size>(from + i * size);
+            for (size_t i = 0; i < count; ++i)
+                write<size>(to + i * size, values[i]);
+        }
+    }
+    static __attribute__((always_inline)) bool small(std::byte*& to, const std::byte*& from, size_t& left)
+    {
+        return step<8>(to, from, left) || step<4>(to, from, left) || step<2>(to, from, left) ||
+               step<1>(to, from, left);
+    }
 
 public:
     Copy(std::byte* dst, const std::byte* src, size_t bytes) : dst(dst), src(src), bytes(bytes) {}
 
-    void run()
+    __attribute__((always_inline)) void run()
     {
-        while (reinterpret_cast<uintptr_t>(dst) % 16 && small()) {}
-        for (; bytes >= 64; dst += 64, src += 64, bytes -= 64) {
-            const auto a = read<16>(src), b = read<16>(src + 16), c = read<16>(src + 32), d = read<16>(src + 48);
-            store<16>(dst, a);
-            store<16>(dst + 16, b);
-            store<16>(dst + 32, c);
-            store<16>(dst + 48, d);
+        // Locals: a volatile store can alias the members, so reloading them after each store costs 3x.
+        std::byte* to = dst;
+        const std::byte* from = src;
+        size_t left = bytes;
+        if constexpr (!mapped_source && !mapped_destination) {
+            std::memcpy(to, from, left);
+            return;
         }
-        while (step<16>()) {}
-        while (small()) {}
+        // Bring the mapped side (or both) to 16 bytes with naturally aligned accesses.
+        if constexpr (mapped_source && mapped_destination) {
+            while (reinterpret_cast<uintptr_t>(to) % 16 && small(to, from, left)) {}
+        } else if constexpr (mapped_source) {
+            while (reinterpret_cast<uintptr_t>(from) % 16 && small(to, from, left)) {}
+        } else {
+            while (reinterpret_cast<uintptr_t>(to) % 16 && small(to, from, left)) {}
+        }
+        if constexpr (mapped_source && mapped_destination) {
+            const unsigned offset = reinterpret_cast<uintptr_t>(from) & 15;
+            if (offset == 0) {
+                copy_blocks<64, 16>(to, from, left);
+                while (step<16>(to, from, left)) {}
+            } else if (left >= 32 - offset) {
+                // Both sides are Device-mapped and disagree modulo 16: load aligned pairs from the source and shift.
+                // hi is at floor(from) + 16; reading it needs 32 - offset bytes from `from`.
+                const std::byte* base = reinterpret_cast<const std::byte*>(
+                    reinterpret_cast<uintptr_t>(from) & ~uintptr_t(15));
+                while (left >= 32 - offset) {
+                    const auto lo = load<16>(base), hi = load<16>(base + 16);
+                    store<16>(to, shift_bytes(lo, hi, offset));
+                    base += 16;
+                    to += 16;
+                    from += 16;
+                    left -= 16;
+                }
+            }
+        } else {
+            copy_blocks<64, 16>(to, from, left);
+            while (step<16>(to, from, left)) {}
+        }
+        while (small(to, from, left)) {}
     }
 };
 
 } // namespace mapped_detail
 
-// memcpy for memory of any type on either side. The ranges must not overlap.
-inline void copy_mapped(void* destination, const void* source, size_t bytes)
+// Both sides ordinary memory: libc memcpy. The ranges must not overlap.
+inline void copy_ordinary(void* destination, const void* source, size_t bytes)
 {
-    auto* dst = static_cast<std::byte*>(destination);
-    auto* src = static_cast<const std::byte*>(source);
-    const auto lead = reinterpret_cast<uintptr_t>(src) % 16;
-    if (reinterpret_cast<uintptr_t>(dst) % 16 == lead)
-        return mapped_detail::Copy<true>(dst, src, bytes).run();
-    // The two sides cannot both be aligned: go through a buffer that takes any access.
-    alignas(16) std::byte bounce[2048];
-    for (size_t skip = lead; bytes; skip = 0) {
-        const auto part = std::min(bytes, sizeof(bounce) - skip);
-        mapped_detail::Copy<true>(bounce + skip, src, part).run();
-        mapped_detail::Copy<false>(dst, bounce + skip, part).run();
-        dst += part;
-        src += part;
-        bytes -= part;
-    }
+    std::memcpy(destination, source, bytes);
 }
 
-// *source for memory of any type: a struct copy can use one access for several fields.
+// dst ordinary memory, src may be Device memory. The ranges must not overlap.
+inline void copy_from_mapped(void* destination, const void* source, size_t bytes)
+{
+    mapped_detail::Copy<true, false>(static_cast<std::byte*>(destination),
+                                     static_cast<const std::byte*>(source), bytes).run();
+}
+
+// dst may be Device memory, src ordinary memory. The ranges must not overlap.
+inline void copy_to_mapped(void* destination, const void* source, size_t bytes)
+{
+    mapped_detail::Copy<false, true>(static_cast<std::byte*>(destination),
+                                     static_cast<const std::byte*>(source), bytes).run();
+}
+
+// Either or both sides may be Device memory. The ranges must not overlap.
+inline void copy_mapped(void* destination, const void* source, size_t bytes)
+{
+    mapped_detail::Copy<true, true>(static_cast<std::byte*>(destination),
+                                    static_cast<const std::byte*>(source), bytes).run();
+}
+
+// *source for memory of any type: a struct copy can use aligned accesses for several fields.
 template <class T> inline T load_mapped(const T* source)
 {
     T value;
-    copy_mapped(&value, source, sizeof(value));
+    copy_from_mapped(&value, source, sizeof(value));
     return value;
 }
 
-// Repeats the four bytes of `pattern` over memory of any type.
+// Repeats the four bytes of `pattern` over memory of any type; the destination may be Device memory.
 inline void fill_mapped(void* destination, uint32_t pattern, size_t bytes)
 {
-    alignas(16) uint32_t block[128];
-    std::fill(std::begin(block), std::end(block), pattern);
-    for (auto* dst = static_cast<std::byte*>(destination); bytes;) {
-        const auto part = std::min(bytes, sizeof(block));
-        copy_mapped(dst, block, part);
-        dst += part;
-        bytes -= part;
+    auto* to = static_cast<std::byte*>(destination);
+    unsigned phase = 0;
+    while (reinterpret_cast<uintptr_t>(to) % 16 && bytes) {
+        *reinterpret_cast<volatile uint8_t*>(to) = uint8_t(pattern >> (8 * phase));
+        ++to;
+        --bytes;
+        phase = (phase + 1) & 3;
+    }
+    if (bytes >= 16) {
+        const uint32_t word = phase ? ((pattern >> (8 * phase)) | (pattern << (32 - 8 * phase))) : pattern;
+        const uint32_t words[4] = {word, word, word, word};
+        typename mapped_detail::Unit<16>::type block;
+        __builtin_memcpy(&block, words, sizeof(words));
+        for (; bytes >= 64; to += 64, bytes -= 64) {
+            mapped_detail::store<16>(to, block);
+            mapped_detail::store<16>(to + 16, block);
+            mapped_detail::store<16>(to + 32, block);
+            mapped_detail::store<16>(to + 48, block);
+        }
+        while (bytes >= 16) {
+            mapped_detail::store<16>(to, block);
+            to += 16;
+            bytes -= 16;
+        }
+    }
+    while (bytes) {
+        *reinterpret_cast<volatile uint8_t*>(to) = uint8_t(pattern >> (8 * phase));
+        ++to;
+        --bytes;
+        phase = (phase + 1) & 3;
     }
 }
 
 #ifdef __OBJC__
-// [NSData dataWithBytes:length:] for memory of any type.
+// [NSData dataWithBytes:length:] for memory of any type. The NSMutableData bytes are ordinary memory.
 inline NSData* copy_mapped_data(const void* source, size_t bytes)
 {
     auto* data = [NSMutableData dataWithLength:bytes];
-    copy_mapped(data.mutableBytes, source, bytes);
+    copy_from_mapped(data.mutableBytes, source, bytes);
     return data;
 }
 #endif

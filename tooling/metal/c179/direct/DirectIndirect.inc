@@ -198,7 +198,8 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
     if (!indirect || offset % 4)
         throw std::invalid_argument("invalid Direct indirect execution range buffer");
     const auto view = [(NAMDirectBuffer*)indirect viewAt:offset length:sizeof(range)];
-    piano::a830::copy_mapped(&range, view.buffer.contents().data() + view.offset, sizeof(range));
+    // The indirect range lives in the app's buffer, which can be a no-copy Device mapping.
+    piano::a830::copy_from_mapped(&range, view.buffer.contents().data() + view.offset, sizeof(range));
     return NSMakeRange(range.location, range.length);
 }
 

@@ -207,7 +207,8 @@ static bvh::GpuBvhBuilder& directBvhBuilder()
                auto *data = (std::byte *)buffer.contents;
                if (!data || !size)
                    return false;
-               piano::a830::copy_mapped(data + offset, &size, bytes);
+               // The app's buffer contents can be Device memory; the size is on our stack.
+               piano::a830::copy_to_mapped(data + offset, &size, bytes);
                sys_dcache_flush(data + offset, bytes);
                return true;
            });
