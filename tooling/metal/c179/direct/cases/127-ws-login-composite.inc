@@ -22,9 +22,9 @@ static void dm127(id<MTLDevice> device, char** argv)
     auto sampler = [device newSamplerStateWithDescriptor:samplerDesc];
     require(textured && queue && vertex && sampler, "dm127 pipeline, queue and resources");
     const PixelSurface screen(3200, 2136, false);
-    auto target = dm42Fixture::wrapSurface(device, screen.surface, 3200, 2136);
+    auto target = makeTarget(device, screen);
     const PixelSurface cursorSurface(64, 64, false);
-    auto cursor = dm42Fixture::wrapSurface(device, cursorSurface.surface, 64, 64);
+    auto cursor = makeTarget(device, cursorSurface);
 
     constexpr unsigned kLayers = 60, kSourcesPerLayer = 4, kFrames = 8;
     const auto texture = [&](unsigned size) {
