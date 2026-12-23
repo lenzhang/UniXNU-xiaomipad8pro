@@ -40,6 +40,8 @@ class Base(unittest.TestCase):
         wrapper.chmod(0o755)
         cls.env = dict(os.environ, CONFORMANCE_SSH=str(wrapper), CONFORMANCE_LOCK_DIR=str(cls.tmp / 'locks'),
                        CONFORMANCE_LOCK_POLL_S='0.2', FAKE_CASES=','.join(CASES))
+        if os.environ.get('CONFORMANCE_SANITIZE'):  # the fake's deliberate SIGSEGV stays a SIGSEGV (not ASan's abort)
+            cls.env['ASAN_OPTIONS'] = 'handle_segv=0'
         (cls.tmp / 'locks').mkdir()
         cls.spec = {'name': 'fake-gtest', 'kind': 'gtest', 'bundle': 'fake', 'program': 'fake_suite',
                     'list_args': ['--gtest_list_tests'], 'run_args': ['--gtest_filter=__GTESTFILTER__'],
