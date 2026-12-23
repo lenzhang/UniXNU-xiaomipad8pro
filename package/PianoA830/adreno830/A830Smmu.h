@@ -336,8 +336,9 @@ public:
     const NativeAdrenoSmmuProgrammer *programmer();
     /* The TLB I/O the VM gives the kit (programmer()->io). Annibale: the kit's TLBIVA/TLBIVAA/TLBIVAL/TLBIVAAL, TLBIASID and
      * TLBIALL are not forwarded; every TLBSYNC it writes to a bank goes out as TLBIASID of that bank's ASID, then TLBSYNC = 1,
-     * so the hardware sees K90's only invalidation (kernel-sequences 7.5, 14 #12) and 32-bit stores only. The annibale
-     * programmer also sets sync_after_map, so a map (invalid to valid) gets that invalidation too, as on K90. */
+     * so the hardware sees K90's only invalidation (kernel-sequences 7.5, 14 #12) and 32-bit stores only (an unmap's and a
+     * trim's sync; Linux msm also ends every pagetable unmap with TLBIASID). A map (invalid to valid) issues none in any
+     * profile (W-025: Linux io-pgtable-arm writes the PTEs and a wmb only; NativeAdrenoSmmuProgrammer). */
     const ArmSmmu4KIo *tableIo() const {return &table_io_;}
     bool annibale() const {return annibale_;}
     /* Writes the S3 page words (see above) into status, the aperture outcome (A830StatusAperture of apertureState) included. */

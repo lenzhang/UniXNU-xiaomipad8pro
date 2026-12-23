@@ -54,7 +54,6 @@ static IOReturn unused(void *,unsigned,const ArmSmmu4KStream *) {CHECK(0);return
 static IOReturn unusedProgram(void *,unsigned,const ArmSmmu4KContextImage *,uint64_t,NativeAdrenoSmmuProgramReport *) {CHECK(0);return 1;}
 static IOReturn unusedDisable(void *,unsigned) {CHECK(0);return kIOReturnUnsupported;}
 static NativeAdrenoSmmuProgrammer programmer;
-static bool syncAfterMap;   /* the programmer's sync_after_map (A830Smmu sets it in the annibale profile) */
 static const ArmSmmu4KStream routes[2]={{0,0},{3,1}};
 
 struct Fixture {
@@ -70,8 +69,7 @@ static void smmuReset()
 {
     model.boot(77);prog=Programmer{};
     tableIo=model.io;tableIo.read32=tableRead32;
-    programmer={&prog,&tableIo,0x4C017E18,0x40000015,0x5511,unused,unusedProgram,unused,verify,faultStreams,unusedDisable,
-                syncAfterMap};
+    programmer={&prog,&tableIo,0x4C017E18,0x40000015,0x5511,unused,unusedProgram,unused,verify,faultStreams,unusedDisable};
 }
 /* A prepared lower arena of `pages` leaves at `base`, bound to CB0 as the A830 programmer left it. */
 static IOReturn exposed(Fixture &s,size_t capacity=32,size_t pages=16,uint64_t base=0x800000,size_t tablePages=0,unsigned inputBits=32)
@@ -612,14 +610,13 @@ static void poisoning()
     fixture=MemoryFixture{};   /* the poisoned objects above stay quarantined on purpose */
 }
 
-/* A programmer with sync_after_map (A830Smmu's annibale profile, kernel-sequences section 14 row 12): every successful map ends
- * with exactly one TLBIASID of the context's ASID and one TLBSYNC (TLBSTATUS polled) and writes no other register; a refused
- * map reaches no register; the unmap stays its pages' TLBIVAL and one TLBSYNC; a sync past its budget fails the map and
- * poisons the VM like any table transaction (streams FAULT, the buffer stays referenced). Returns the checks made. */
-static unsigned syncAfterMapCases()
+/* W-025: a map (invalid to valid) writes no SMMU register, whatever the programmer (Linux io-pgtable-arm: the PTEs and a wmb);
+ * a refused map reaches no register either; the unmap is where the TLB maintenance is (its pages' TLBIVAL and one TLBSYNC); an
+ * unmap's sync past its budget poisons the VM like any table transaction (streams FAULT, the buffer stays referenced). Returns the
+ * checks made. */
+static unsigned mapNoTlbCases()
 {
     unsigned checks=0;
-    syncAfterMap=true;
     {
         Fixture s;
         CHECK(exposed(s)==kIOReturnSuccess && object(s,2)==kIOReturnSuccess);
@@ -628,18 +625,17 @@ static unsigned syncAfterMapCases()
         model.last_tlbiasid=0;model.tlbival.clear();
         uint64_t handle=0;
         CHECK(s.vm.map(&s.object,0,0x800000,3,0,2,&handle)==kIOReturnSuccess && handle && !s.vm.poisoned());
-        CHECK(model.tlbiasid==asids+1 && model.last_tlbiasid==1 && model.tlbsync==syncs+1 && model.tlbiall==alls);
-        CHECK(model.writes==writes+2 && model.reads>reads && model.tlbival.empty() && model.violations==0);
+        CHECK(model.tlbiasid==asids && model.tlbsync==syncs && model.tlbiall==alls && model.tlbival.empty());
+        CHECK(model.writes==writes && model.reads==reads && model.violations==0);
         ++checks;
-        writes=model.writes;reads=model.reads;
         uint64_t refused=0;
         CHECK(s.vm.map(&s.object,0,0x0,3,0,2,&refused)==kIOReturnBadArgument && !refused);   /* below the region */
         CHECK(model.writes==writes && model.reads==reads);
         ++checks;
         volatile uint32_t fence=0;
         s.vm.setFenceSource(&fence);
-        CHECK(s.vm.unmap(handle)==kIOReturnSuccess && model.tlbival.size()==2 && model.tlbiasid==asids+1 &&
-              model.tlbsync==syncs+2 && model.last_tlbiasid==1);
+        CHECK(s.vm.unmap(handle)==kIOReturnSuccess && model.tlbival.size()==2 && model.tlbiasid==asids &&
+              model.tlbsync==syncs+1);
         CHECK(!s.object.release());
         ++checks;
         release(s);
@@ -647,26 +643,16 @@ static unsigned syncAfterMapCases()
     {
         Fixture s;
         CHECK(exposed(s)==kIOReturnSuccess && object(s,1)==kIOReturnSuccess);
-        prog.tlb_limit=prog.tlb_reads+1;model.tlb_busy=100;
         uint64_t handle=0;
-        CHECK(s.vm.map(&s.object,0,0x800000,3,0,2,&handle)==kIOReturnIOError && !handle && s.vm.poisoned() && prog.faults==1);
+        CHECK(s.vm.map(&s.object,0,0x800000,3,0,2,&handle)==kIOReturnSuccess && handle);
+        prog.tlb_limit=prog.tlb_reads+1;model.tlb_busy=100;
+        CHECK(s.vm.unmap(handle)==kIOReturnIOError && s.vm.poisoned() && prog.faults==1);
         CHECK(s.object.quarantined() && s.object.deviceReferences()>=1 && model.at(0xC00)==0x20300 && s.state.poisoned);
         CHECK(s.vm.map(&s.object,0,0x802000,3,0,2,&handle)==kIOReturnNotReady);
         prog.tlb_limit=0;model.tlb_busy=2;
         ++checks;
     }
-    syncAfterMap=false;
     fixture=MemoryFixture{};   /* the poisoned objects above stay quarantined on purpose */
-    {
-        Fixture s;   /* without the flag (the design's programmer) a map touches no register */
-        CHECK(exposed(s)==kIOReturnSuccess && object(s,1)==kIOReturnSuccess);
-        const unsigned writes=model.writes,reads=model.reads;
-        uint64_t handle=0;
-        CHECK(s.vm.map(&s.object,0,0x800000,3,0,2,&handle)==kIOReturnSuccess && model.writes==writes && model.reads==reads);
-        CHECK(!s.vm.unmap(handle) && !s.object.release());
-        release(s);
-        ++checks;
-    }
     return checks;
 }
 
@@ -794,9 +780,9 @@ int main()
     wideAperture();
     coherentWalk();
     poisoning();
-    const unsigned synced=syncAfterMapCases();
-    std::printf("PASS: VM with the annibale programmer's sync_after_map: %u checks (one TLBIASID + TLBSYNC per map, none for a "
-        "refused map, unmap unchanged, a stuck sync poisons; none without the flag)\n",synced);
+    const unsigned synced=mapNoTlbCases();
+    std::printf("PASS: VM map with no TLB maintenance (W-025): %u checks (no register on a map or a refused map, the unmap's "
+        "TLBIVAL + TLBSYNC, a stuck unmap sync poisons)\n",synced);
     kitStreams();
     leafWalksAcrossBoundary();
     const unsigned threaded=concurrent();

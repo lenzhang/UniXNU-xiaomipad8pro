@@ -92,9 +92,9 @@ IOReturn A830Smmu::init(const A830SmmuConfig &config)
         banks_[i]=Bank{};banks_[i].owner=this;banks_[i].cb=uint8_t(i);banks_[i].intid=i<4?config.irq_cb[i]:0;
     }
     table_io_={this,io_.register_bytes,tableRead32,tableRead64,tableWrite32,tableWrite64,tableBarrier};
-    /* annibale: the VM also synchronizes the bank after each map (TLBIASID + TLBSYNC = 1 through table_io_, section 14 row 12). */
+    /* No profile synchronizes the bank after a map (W-025: a map only fills invalid descriptors; NativeAdrenoSmmuProgrammer). */
     programmer_={this,&table_io_,0,0,0,programmerClaim,programmerProgram,programmerRoute,programmerVerify,programmerFault,
-                 programmerDisable,annibale_};
+                 programmerDisable};
     initialized_=true;
     return kIOReturnSuccess;
 }

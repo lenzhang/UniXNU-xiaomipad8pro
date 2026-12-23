@@ -28,7 +28,8 @@ extern volatile uint64_t native_adreno_p0b_wire_us[2][NativeAdrenoP0bTimeWords];
 extern volatile uint64_t native_adreno_p0b_lookup[2][3];
 extern volatile uint64_t native_adreno_p0b_map_us[NativeAdrenoP0bMapKinds][NativeAdrenoP0bTimeWords];   /* mapLocked, by backing */
 extern volatile uint64_t native_adreno_p0b_map_pages[NativeAdrenoP0bMapKinds];                         /* 4 KiB GPU leaves written */
-/* TLB invalidations: [0] TLBIASID + SYNC after a map (sync_after_map), [1] unmaps invalidating the ASID, [2] unmaps by page (TLBIVAL),
+/* TLB invalidations by kind (a map makes none since W-025): [0] TLBIASID + SYNC of the tick's table trim, [1] unmaps (and park
+ * batches) invalidating the ASID, [2] unmaps by page (TLBIVAL; A830Smmu's annibale I/O sends each as one TLBIASID + SYNC),
  * [3] the pages those invalidated. */
 extern volatile uint64_t native_adreno_p0b_tlbi[4];
 /* cleanForSubmission: [0] submissions, [1] maintained objects walked, [2] their spans (each a walk of physical pages: the per-submission

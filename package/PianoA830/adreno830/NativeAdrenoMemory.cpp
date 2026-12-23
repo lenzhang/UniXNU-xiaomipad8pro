@@ -370,7 +370,7 @@ int NativeAdrenoBackingLine(unsigned row,char *out,size_t size)
         snprintf(head,sizeof head,"map %s pages=%llu",p0bMapNames[kind],u(p0b(&native_adreno_p0b_map_pages[kind])));
         n=p0bTimes(out,size,head,native_adreno_p0b_map_us[kind]);
     } else if(row==NativeAdrenoPaths+3+NativeAdrenoP0bMapKinds) {
-        n=snprintf(out,size,"tlbi map-asid=%llu unmap-asid=%llu unmap-val=%llu val-pages=%llu",u(p0b(&native_adreno_p0b_tlbi[0])),
+        n=snprintf(out,size,"tlbi trim-asid=%llu unmap-asid=%llu unmap-val=%llu val-pages=%llu",u(p0b(&native_adreno_p0b_tlbi[0])),
             u(p0b(&native_adreno_p0b_tlbi[1])),u(p0b(&native_adreno_p0b_tlbi[2])),u(p0b(&native_adreno_p0b_tlbi[3])));
     } else if(row==NativeAdrenoPaths+4+NativeAdrenoP0bMapKinds) {
         n=snprintf(out,size,"submit n=%llu maintained=%llu spans=%llu",u(p0b(&native_adreno_p0b_submit[0])),

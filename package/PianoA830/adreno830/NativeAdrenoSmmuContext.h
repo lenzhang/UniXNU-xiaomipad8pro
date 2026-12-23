@@ -44,12 +44,12 @@ struct NativeAdrenoSmmuProgrammer {
     IOReturn (*fault)(void *cookie,unsigned bank,const ArmSmmu4KStream *streams,size_t count);
     /* SCTLR = 0, TLBIALL and TLBSYNC; only after fault. Tables may be freed only when this succeeded. */
     IOReturn (*disable)(void *cookie,unsigned bank);
-    /* true: the VM follows every successful map with one invalidation of the bank's ASID and its TLBSYNC through io
-     * (ArmSmmu4KSyncContextTlb, all = 0). A830Smmu sets it in the annibale profile, whose table I/O sends that as TLBIASID +
-     * TLBSYNC = 1: the K90 port invalidated after a map too (kernel-sequences 7.5, section 14 row 12). false: a map issues
-     * no TLB maintenance (ARCHITECTURE 4.6.4: an SMMU caches no invalid translation and the tables above the leaves are
-     * fixed). */
-    bool sync_after_map;
+    /* No map flag: a map issues no TLB maintenance in any profile (W-025, 2026-12-23). A map only turns invalid descriptors
+     * valid (ArmSmmu4KPagedMap refuses a range with any valid leaf; a new table is published before the zero entry that links
+     * it is written), and an SMMU caches no descriptor that faults (ARM IHI 0062 / DDI 0487 D8: no Translation-fault entry is
+     * held in a TLB or walk cache); Linux io-pgtable-arm arm_lpae_map_pages ends with wmb() only. Every invalidation an IOVA
+     * needs is made before that IOVA can be mapped again: an unmap syncs before it returns, a trim before the table pages go
+     * back to the free list. */
 };
 /* What a NativeAdrenoVm needs to update the tables of a programmed, routed context (NativeAdrenoSmmuContext::binding). */
 struct NativeAdrenoSmmuBinding {

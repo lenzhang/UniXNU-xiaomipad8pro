@@ -71,8 +71,8 @@ overlay then ends with `p1` or `p0` (left out only when a 64-66 character row ha
   firmware) proved on hardware under XNU, wherever the annibale comparison table (kernel-sequences section 14, first round of
   section 15) says to follow them. The 13T measurements still win in both profiles: the `Sm8750GpuPower` power-up and PLL,
   the host CX/MX top-level votes, the host DDR votes and SCM `GPU_INIT_REGS`. Each module switches its own part (SMMU
-  context values and TLB maintenance, with one `TLBIASID` + `TLBSYNC = 1` after every VM map through the programmer's
-  `sync_after_map`; GMU start registers and polled GMU interrupts, firmware read-back, HFI messages, CP hw_init and CP_INIT
+  context values and TLB maintenance: every unmap invalidation is sent as `TLBIASID` + `TLBSYNC = 1`, and a map sends
+  none in either profile (W-025: a map only fills invalid descriptors, which no SMMU caches); GMU start registers and polled GMU interrupts, firmware read-back, HFI messages, CP hw_init and CP_INIT
   criteria); ARCHITECTURE section 11 item 14 lists every difference. The orchestrator's part:
   - S1 writes the five CX_MISC `CX_AHB_*_CNTL` = `0x1B12` once HUB runs at 200 MHz and reads each one back (S1 step `0x30`,
     reason 7 on a mismatch); a wake after a CX collapse writes them again;

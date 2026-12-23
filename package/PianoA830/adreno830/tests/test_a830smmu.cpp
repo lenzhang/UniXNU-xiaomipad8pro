@@ -488,9 +488,9 @@ static void vmSyncBudget()
     ++cases;
 }
 
-/* A VM map (invalid to valid) through the real programmer: annibale sets sync_after_map, so the map ends with TLBIASID of the
- * bank's ASID and TLBSYNC = 1 and nothing else, as K90 invalidated after a map (kernel-sequences section 14 row 12), on the GPU
- * bank (ASID 1) and the GMU bank (ASID 3); the design maps without any register store (ARCHITECTURE 4.6.4). */
+/* A VM map (invalid to valid) through the real programmer, on the GPU bank (ASID 1) and the GMU bank (ASID 3): no register
+ * store at all in either profile (W-025: a map fills only invalid descriptors; Linux io-pgtable-arm ends a map with wmb()),
+ * while the unmap that follows still sends its invalidation (annibale: TLBIASID of the bank's ASID + TLBSYNC = 1). */
 static void vmMapSyncCases()
 {
     Adreno830Status status{};
@@ -500,7 +500,7 @@ static void vmMapSyncCases()
     CHECK(smmu.init(recordedConfig(host,&status))==kIOReturnSuccess && smmu.survey(nullptr)==kIOReturnSuccess);
     CHECK(smmu.resetBank(2)==0 && smmu.resetBank(0)==0);
     const NativeAdrenoSmmuProgrammer *programmer=smmu.programmer();
-    CHECK(programmer && programmer->sync_after_map==annibale());
+    CHECK(programmer!=nullptr);
     NativeAdrenoGmuContext gmu;
     NativeAdrenoGmuContextReport gmuReport;
     NativeAdrenoGmuContextConfig gmuConfig{programmer,2,3,smmu.gmuStream().slot,5,0,nullptr,nullptr};
@@ -516,14 +516,14 @@ static void vmMapSyncCases()
     for(unsigned i=0;i<2;++i) {
         CHECK(maps[i].vm && !memory[i].allocate(0x3000,36,false,0x3000));
         const unsigned asids=model.tlbiasid,syncs=model.tlbsync,alls=model.tlbiall;
-        const size_t mark=stores.size();
+        const size_t mark=stores.size(),vals=model.tlbival.size();
         uint64_t handle=0;
         CHECK(maps[i].vm->map(&memory[i],0,maps[i].iova,maps[i].permissions,0,2,&handle)==kIOReturnSuccess && handle);
-        CHECK(!maps[i].vm->poisoned() && model.tlbiall==alls && model.tlbival.empty());
-        if(annibale())
-            CHECK(stores.size()==mark+2 && annibaleTlb(mark)==1 && model.tlbiasid==asids+1 && model.last_tlbiasid==maps[i].asid &&
-                  model.tlbsync==syncs+1);
-        else CHECK(stores.size()==mark && model.tlbiasid==asids && model.tlbsync==syncs);
+        CHECK(!maps[i].vm->poisoned() && model.tlbiall==alls && model.tlbival.size()==vals);
+        CHECK(stores.size()==mark && model.tlbiasid==asids && model.tlbsync==syncs);
+        /* The unmap is where the TLB maintenance is (the leaves were valid). */
+        CHECK(maps[i].vm->unmap(handle)==kIOReturnSuccess && !maps[i].vm->poisoned() && model.tlbsync==syncs+1);
+        if(annibale())CHECK(model.tlbiasid==asids+1 && model.last_tlbiasid==maps[i].asid);
     }
     CHECK(model.aborts==0 && model.violations==0);
     ++cases;
@@ -1028,7 +1028,7 @@ int main()
         "binding (survey and slot choice, sACR/sGFSR record-only vs never stored, bank reset before attaching 710/712, "
         "CB2/CB0/LPAC take-over at 4, 2 and 16 GiB with each profile's exact context stores, 16 GiB on a 32-bit UBS falls back to "
         "4 GiB (a 32-bit IAS does not), a paged context opens the whole input (48/40/36/32 bits), VM TLB stores as 64-bit TLBIVAL/32-bit "
-        "TLBIASID vs TLBIASID+TLBSYNC only, a VM map with no TLB store vs TLBIASID+TLBSYNC (sync_after_map), faults never "
+        "TLBIASID vs TLBIASID+TLBSYNC only, a VM map with no TLB store in both profiles (W-025), faults never "
         "poison the VM, the ring's fences on an interrupt's fault, the aperture outcome on the S3 page, storm "
         "masking and polling fallbacks, TLB sync budget, restore after CX collapse)\n",cases,perProfile[A830ProfileDesign]);
     return perProfile[A830ProfileDesign]==perProfile[A830ProfileAnnibale]?0:1;

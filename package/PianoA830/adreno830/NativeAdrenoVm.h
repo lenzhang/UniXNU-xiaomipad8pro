@@ -21,8 +21,8 @@ struct NativeAdrenoVmResult {
  * native4K arenas. Attach proves the whole of both regions once (the kit's table audit) and the routes and context through the
  * board's programmer (A830Smmu::verifyRoutes); after it the table transactions read no SMMU register: a map writes leaves and
  * publishes their pages (a clean to PoC, or only dsb ishst once the coherent table walk was proved, ARCHITECTURE 4.6.1/4.14.2),
- * an unmap clears leaves and invalidates their pages (<= 512 by TLBIVAL, else TLBIASID) with one TLBSYNC (4.6.4). A programmer
- * with sync_after_map (A830Smmu's annibale profile) has every map end with one TLBIASID of the bank and its TLBSYNC too. No fault
+ * an unmap clears leaves and invalidates their pages (<= 512 by TLBIVAL, else TLBIASID) with one TLBSYNC (4.6.4). A map issues
+ * no TLB maintenance in any profile (W-025: it only fills invalid descriptors, NativeAdrenoSmmuProgrammer). No fault
  * status, sGFSR or route is polled per operation: a client's page fault never poisons the shared VM (ARCHITECTURE 4.12.3).
  * A table transaction that cannot be proved poisons the VM, keeps every old/new BO reference and FAULTs the owned streams.
  * The real table allocations, context/streams and BO objects remain retained by the owning driver. No implicit destructor
@@ -142,7 +142,6 @@ class NativeAdrenoVm final {
     size_t class_spans_[16]{};   /* ranges_ per alias class, so a map counts the other classes without a walk */
     NativeAdrenoPhysPageIndex phys_index_;
     bool phys_index_degraded_=false;
-    IOReturn syncMap();
     bool physicalOwner(uint64_t page,uint32_t &owner) const;
     bool preflightIndexed(const NativeAdrenoMemory &,unsigned alias_class) const;
     void indexMapping(const Mapping &);
@@ -160,7 +159,6 @@ class NativeAdrenoVm final {
     /* The routes and the programmer: a board programmer (verify, fault), or the kit's stream state of the legacy attach. */
     NativeAdrenoSmmuProgrammer programmer_{};
     bool has_programmer_=false;
-    bool sync_after_map_=false;   /* the programmer's sync_after_map: each map ends with the bank's ASID invalidation */
     ArmSmmu4KStreamState *kit_streams_=nullptr;
     ArmSmmu4KStream streams_[NativeAdrenoSmmuContext::MaxStreams]{};
     size_t stream_count_=0;
