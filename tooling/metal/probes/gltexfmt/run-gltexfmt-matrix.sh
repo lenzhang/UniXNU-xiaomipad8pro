@@ -1,6 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# Run every gltexfmt case: each format x nearest/linear x fetch/sample/vfetch x image/sub/pbo, then wr.
+# Run every gltexfmt case: each format x nearest/linear x fetch/sample/vfetch x image/sub/pbo/pbo-rect/blit-rect,
+# then wr.
 # Usage: run-gltexfmt-matrix.sh GLTEXFMT  -> one line per run on stdout without the renderer name (so a Mac's
 # output and a tablet's compare with diff), then "gltexfmt-matrix: runs=N ok=N unloadable_lines=N".
 # Apple's renderer prints its "... is unloadable ..." line once per process: each run is its own process.
@@ -30,7 +31,7 @@ one() {
 for case in $("$bin" --list); do
     for filter in nearest linear; do
         for fetch in fetch sample vfetch; do
-            for upload in image sub pbo; do
+            for upload in image sub pbo pbo-rect blit-rect; do
                 one "$case" "$filter" "$fetch" "$upload"
             done
         done

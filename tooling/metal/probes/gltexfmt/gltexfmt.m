@@ -11,6 +11,10 @@
 //                                            WebRender reads its float and integer data textures
 //   UPLOAD  image (default) | sub | pbo     glTexImage2D with data; glTexImage2D(NULL) + glTexSubImage2D;
 //                                            the same from a pixel-unpack buffer (WebRender's uploader)
+//           pbo-rect | blit-rect             the 4x4 block at (261, 133) of a 512x512 atlas, as WebRender fills its
+//                                            texture cache: from a pixel-unpack buffer at an offset with
+//                                            GL_UNPACK_ROW_LENGTH 7; or glBlitFramebuffer from a staging
+//                                            texture (its batched uploads); depth formats print result=SKIP
 //   wr      WebRender's shape instead of one format: two instanced quads whose rectangles and colours the vertex
 //           shader reads from RGBA32F and RGBA32I data textures (units 3, 4, 5, 7, 8, filled from a pixel-unpack
 //           buffer), times an RGBA8 texture (BGRA upload, unit 0) in the fragment shader, sColor1 declared and
@@ -57,7 +61,7 @@ static const Case cases[] = {
     {"depth24", GL_DEPTH_COMPONENT24, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, 1, kDepth},
     {"depth32f", GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT, GL_FLOAT, 1, kDepth},
 };
-enum { kSide = 4, kTexels = kSide * kSide };
+enum { kSide = 4, kTexels = kSide * kSide, kAtlas = 512, kAtlasX = 261, kAtlasY = 133 };
 
 // Texel i, channel c: an 8-bit-exact value in (0, 1], distinct per texel and channel.
 static unsigned want8(unsigned i, unsigned c) { return 16u + ((i * 13u + c * 61u) % 224u); }
@@ -96,7 +100,7 @@ static GLuint compile(GLenum stage, const char* source)
 
 static int usage(void)
 {
-    fprintf(stderr, "usage: gltexfmt CASE [nearest|linear [fetch|sample|vfetch [image|sub|pbo]]] | wr | --list\n");
+    fprintf(stderr, "usage: gltexfmt CASE [nearest|linear [fetch|sample|vfetch [image|sub|pbo|pbo-rect|blit-rect]]] | wr | --list\n");
     return 2;
 }
 
@@ -302,7 +306,8 @@ int main(int argc, char** argv)
     const char* upload = argc > 4 ? argv[4] : "image";
     if (!c || (strcmp(filter, "nearest") && strcmp(filter, "linear")) ||
         (strcmp(fetch, "fetch") && strcmp(fetch, "sample") && strcmp(fetch, "vfetch")) ||
-        (strcmp(upload, "image") && strcmp(upload, "sub") && strcmp(upload, "pbo")))
+        (strcmp(upload, "image") && strcmp(upload, "sub") && strcmp(upload, "pbo") && strcmp(upload, "pbo-rect") &&
+         strcmp(upload, "blit-rect")))
         return usage();
     if (c->kind == kInt32 && !strcmp(filter, "linear"))
         filter = "nearest"; // integer textures are never filtered
@@ -342,8 +347,61 @@ int main(int argc, char** argv)
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    const int rect = !strcmp(upload, "pbo-rect") || !strcmp(upload, "blit-rect");
+    const int side = rect ? kAtlas : kSide, x0 = rect ? kAtlasX : 0, y0 = rect ? kAtlasY : 0;
+    const size_t texelBytes = (size_t)c->channels * (c->kind == kUnorm8 ? 1 : c->kind == kUnorm16 || c->kind == kHalf ? 2
+                                                     : c->kind == kDepth && c->type == GL_UNSIGNED_SHORT ? 2 : 4);
+    if (!strcmp(upload, "blit-rect") && c->kind == kDepth) {
+        printf("gltexfmt case=%s filter=%s fetch=%s upload=%s result=SKIP (no colour blit of a depth format)\n", c->name,
+               filter, fetch, upload);
+        return 0;
+    }
     if (!strcmp(upload, "image")) {
         glTexImage2D(GL_TEXTURE_2D, 0, (GLint)c->internal, kSide, kSide, 0, c->format, c->type, bytes);
+    } else if (!strcmp(upload, "pbo-rect")) {
+        // The block's rows 7 texels apart in the buffer, the first one 5 texels in.
+        enum { kRowLength = kSide + 3, kSkip = 5 };
+        unsigned char staged[(kSkip + kRowLength * kSide) * 16];
+        memset(staged, 0, sizeof staged);
+        for (unsigned row = 0; row < kSide; ++row)
+            memcpy(staged + (kSkip + row * kRowLength) * texelBytes, bytes + row * kSide * texelBytes, kSide * texelBytes);
+        glTexImage2D(GL_TEXTURE_2D, 0, (GLint)c->internal, kAtlas, kAtlas, 0, c->format, c->type, NULL);
+        glGenBuffers(1, &pbo);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
+        glBufferData(GL_PIXEL_UNPACK_BUFFER, (GLsizeiptr)((kSkip + kRowLength * kSide) * texelBytes), staged,
+                     GL_STREAM_DRAW);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, kRowLength);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, kAtlasX, kAtlasY, kSide, kSide, c->format, c->type,
+                        (const void*)(uintptr_t)(kSkip * texelBytes));
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    } else if (!strcmp(upload, "blit-rect")) {
+        // A 16x16 staging texture holds the block at (5, 3); the blit moves it into the atlas.
+        GLuint staging = 0, fbos[2] = {0, 0};
+        glTexImage2D(GL_TEXTURE_2D, 0, (GLint)c->internal, kAtlas, kAtlas, 0, c->format, c->type, NULL);
+        glActiveTexture(GL_TEXTURE2);
+        glGenTextures(1, &staging);
+        glBindTexture(GL_TEXTURE_2D, staging);
+        glTexImage2D(GL_TEXTURE_2D, 0, (GLint)c->internal, 16, 16, 0, c->format, c->type, NULL);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 5, 3, kSide, kSide, c->format, c->type, bytes);
+        glGenFramebuffers(2, fbos);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbos[0]);
+        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, staging, 0);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbos[1]);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+        if (glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE ||
+            glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            printf("gltexfmt case=%s filter=%s fetch=%s upload=%s result=ERROR step=blit-framebuffer\n", c->name, filter,
+                   fetch, upload);
+            return 2;
+        }
+        glBlitFramebuffer(5, 3, 5 + kSide, 3 + kSide, kAtlasX, kAtlasY, kAtlasX + kSide, kAtlasY + kSide,
+                          GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteFramebuffers(2, fbos);
+        glDeleteTextures(1, &staging);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, texture);
     } else {
         glTexImage2D(GL_TEXTURE_2D, 0, (GLint)c->internal, kSide, kSide, 0, c->format, c->type, NULL);
         const void* source = bytes;
@@ -372,7 +430,16 @@ int main(int argc, char** argv)
 
     const int integer = c->kind == kInt32;
     const int vertexFetch = !strcmp(fetch, "vfetch");
-    char vs[1024], fs[1024];
+    char vs[1024], fs[1024], offset[48] = "", lookup[160];
+    // Without an atlas offset the shader text stays exactly as dm-124 (cases/124-gl-data-textures.inc) copies it.
+    if (rect)
+        snprintf(offset, sizeof offset, " + ivec2(%d, %d)", x0, y0);
+    if (!strcmp(fetch, "fetch"))
+        snprintf(lookup, sizeof lookup, "texelFetch(sTex, p%s, 0)", offset);
+    else if (rect)
+        snprintf(lookup, sizeof lookup, "texture(sTex, (vec2(p%s) + 0.5) / %d.0)", offset, side);
+    else
+        snprintf(lookup, sizeof lookup, "texture(sTex, (vec2(p) + 0.5) / 4.0)");
     if (vertexFetch) {
         // One point per texel at its pixel centre; the vertex shader reads the texel, the fragment shader
         // writes what the vertex shader passed on.
@@ -381,10 +448,11 @@ int main(int argc, char** argv)
                  "uniform %s sTex;\n"
                  "flat out vec4 vColor;\n"
                  "void main() { ivec2 p = ivec2(gl_VertexID & 3, gl_VertexID >> 2);\n"
-                 "  %s v = texelFetch(sTex, p, 0);\n"
+                 "  %s v = texelFetch(sTex, p%s, 0);\n"
                  "  vColor = %s;\n"
                  "  gl_Position = vec4((vec2(p) + 0.5) * 0.5 - 1.0, 0.0, 1.0); gl_PointSize = 1.0; }\n",
-                 integer ? "isampler2D" : "sampler2D", integer ? "ivec4" : "vec4", integer ? "vec4(v) / 255.0" : "v");
+                 integer ? "isampler2D" : "sampler2D", integer ? "ivec4" : "vec4", offset,
+                 integer ? "vec4(v) / 255.0" : "v");
         snprintf(fs, sizeof fs,
                  "#version 410 core\n"
                  "flat in vec4 vColor;\n"
@@ -402,9 +470,7 @@ int main(int argc, char** argv)
                  "void main() { ivec2 p = ivec2(gl_FragCoord.xy);\n"
                  "  %s v = %s;\n"
                  "  oColor = %s; }\n",
-                 integer ? "isampler2D" : "sampler2D", integer ? "ivec4" : "vec4",
-                 !strcmp(fetch, "fetch") ? "texelFetch(sTex, p, 0)" : "texture(sTex, (vec2(p) + 0.5) / 4.0)",
-                 integer ? "vec4(v) / 255.0" : "v");
+                 integer ? "isampler2D" : "sampler2D", integer ? "ivec4" : "vec4", lookup, integer ? "vec4(v) / 255.0" : "v");
     }
     const GLuint program = linkProgram(vs, fs);
     if (!program) {
