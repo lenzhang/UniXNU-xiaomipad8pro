@@ -229,6 +229,30 @@ void test_totals()
     CHECK(after.used_bytes == before.used_bytes + used);
 }
 
+// A recording that grows a little every frame (the CA host's steady state: ~100 KiB per command
+// buffer, a little more each frame) comes from the pool: a malloc only when it outgrows its chunk
+// size class, not one per command buffer. Smaller kept chunks give way to the larger one, so a
+// recording that outgrew them does not miss the pool for good. The sizes are above every chunk
+// the tests before leave in the pool (the process has one pool).
+void test_pool_reuse_growing()
+{
+    const auto record = [](size_t kib) {
+        DirectCommandArena arena;
+        for (size_t i = 0; i < kib; ++i)
+            arena.allocate(1024, 16);
+    };
+    record(8 << 10);   // warm: a chain of doubling chunks, the largest smaller than the recording
+    const auto before = DirectCommandArena::totals();
+    for (size_t frame = 0; frame < 64; ++frame)
+        record((8 << 10) + 4 * (frame + 1));
+    const auto after = DirectCommandArena::totals();
+    CHECK(after.arenas == before.arenas + 64);
+    CHECK(after.chunks == before.chunks + 64);
+    CHECK(after.mallocs - before.mallocs <= 1);
+    const auto [kept, peak] = DirectCommandArena::pool_bytes();
+    CHECK(kept <= peak);
+}
+
 } // namespace
 
 int main()
@@ -239,10 +263,11 @@ int main()
     test_hold_balance();
     test_threads();
     test_totals();
+    test_pool_reuse_growing();
     if (failures) {
         std::fprintf(stderr, "command-arena-tests: %d failure(s)\n", failures);
         return 1;
     }
-    std::printf("command-arena-tests: OK (6 tests)\n");
+    std::printf("command-arena-tests: OK (7 tests)\n");
     return 0;
 }

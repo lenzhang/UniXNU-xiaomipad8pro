@@ -10,15 +10,18 @@
 // entry outlives them, retained command buffer or not.
 //
 // Chunks: the first is as large as the last arena of this process used (the previous frame's
-// recording, whole), the next ones double. Released chunks are kept for reuse while the kept
-// bytes stay within the peak of chunk bytes ever in use at once, so the pool is bounded by the
-// workload itself.
+// recording, whole), the next ones double; every size is rounded up to a power of two, so a
+// recording a little larger than the last one still fits the chunk it returned. Released chunks
+// are kept for reuse while the kept bytes stay within the peak of chunk bytes ever in use at
+// once, so the pool is bounded by the workload itself; a larger chunk evicts smaller kept ones
+// to stay within it, since a request is served only by a chunk at least its size.
 #pragma once
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -85,7 +88,7 @@ public:
         }
         const size_t need = bytes + align;
         size_t size = chunk_ ? chunk_->size * 2 : std::max(last_use().load(std::memory_order_relaxed), size_t(512));
-        size = std::max(size, need);
+        size = std::bit_ceil(std::max(size, need));
         Chunk* chunk = Pool::instance().get(size);
         chunk->previous = chunk_;
         chunk_ = chunk;
@@ -226,15 +229,26 @@ private:
 
         void put(Chunk* chunk)
         {
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                live_ -= chunk->size;
-                if (kept_ + chunk->size <= peak_) {
-                    kept_ += chunk->size;
-                    DIRECT_ARENA_POISON(chunk->data(), chunk->size);
-                    free_.push_back(chunk);
-                    return;
-                }
+            std::lock_guard<std::mutex> lock(mutex_);
+            live_ -= chunk->size;
+            // Smaller kept chunks give way: a recording that outgrew them would otherwise get a
+            // fresh chunk from malloc every time while they hold the budget.
+            while (kept_ + chunk->size > peak_) {
+                auto smallest = std::min_element(free_.begin(), free_.end(),
+                                                 [](const Chunk* a, const Chunk* b) { return a->size < b->size; });
+                if (smallest == free_.end() || (*smallest)->size >= chunk->size)
+                    break;
+                Chunk* evicted = *smallest;
+                free_.erase(smallest);
+                kept_ -= evicted->size;
+                DIRECT_ARENA_UNPOISON(evicted->data(), evicted->size);
+                std::free(evicted);
+            }
+            if (kept_ + chunk->size <= peak_) {
+                kept_ += chunk->size;
+                DIRECT_ARENA_POISON(chunk->data(), chunk->size);
+                free_.push_back(chunk);
+                return;
             }
             std::free(chunk);
         }
