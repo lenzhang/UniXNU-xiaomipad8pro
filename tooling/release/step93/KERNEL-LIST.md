@@ -11,6 +11,9 @@ Branch `int/s36p93`. Base: `claude/fix-v6-kernel-ool-submit-1224` at 803814a02, 
 3. W-081 from `claude/land-npu-dsp-1223` d552755c6, PATH-RESTRICTED (not a merge; the media line dd8cb1fe7 is not included): package/PianoFastrpc (tree 30f2576e569d) and tooling/native/fastrpc (tree d2483d1c78d0) taken whole, plus W-081's tooling/k27/build-native-piano-fastrpc.sh (our PianoSensors include path kept). Commit ec421291c. W-128: the abi-match pattern gains PianoFastrpcUser.h and cdsprpc_darwin.h (expected headers 9).
 4. `claude/w165-waits-console-1223` 80fbc3890: patch 0177 and the PianoDwc3 waits. This changes the KERNEL: a new kernel build replaces K-s92, so Step 93 is a never-booted kernel plus a never-booted collection.
 5. LEFT OUT: the native touch change `claude/fix-touch-native-all-fingers-1224` 7fd1d8b99. The final touch proof on pad2 ended rc=1: every gesture row delivered, but touch-dark, touch-dark-after and touch-sleep each left an open contact (contact balance failed).
+6. W-131 PianoAne with the shared events (control ABI 2), lead decision relayed by the NPU lane 12-24 05:5x: `claude/proof-events-s93-1224` eaf56d560 (= merge 3 + PianoAne, its builder/descriptor/list row, the collection import check and its fixtures, shared events; the whole-collection import self-test that names private folders left out). package/PianoAne tree 22770fb42f17. Always linked, no boot word or switch; 93 installs no helper. If PianoAne causes a 93 smoke FAIL it is dropped from the collection and 93 does not wait.
+
+The Step 84 KC path gate (clone-kc84.py) names these merges as regular Step 93 entries: the PianoFastrpc builder, PianoAne and its glue, k27 0177 and its host model (kernel paths, with KC84_KERNEL), and the W-025 docstring line of cat-b-wave2-args.py.
 
 ## Not in Step 93
 - W-155 and W-160 (trigger: v6 proven on a tablet).
@@ -45,4 +48,5 @@ Branch `int/s36p93`. Base: `claude/fix-v6-kernel-ool-submit-1224` at 803814a02, 
   - command_buffers_failed 0;
   - machdep.piano_adreno_submit_entry refusal counters 0;
   - the IFPC boot line;
-  - W-081 smoke on pad2.
+  - W-081 smoke on pad2;
+  - PianoAne advertises nothing without a helper (also a permanent row in the installed regress set). As root, `sysctl -n machdep.piano_ane_state` shows helper_attached=0, ready=0, published_ane_type=0x0, and `ioreg -p IODeviceTree -l -w0 | grep -c '"ane-type"'` prints 0. Known-positive: the sysctl exists and prints a helper_attached= line.
