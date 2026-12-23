@@ -5,8 +5,11 @@
 # Usage: run-gltexfmt-matrix.sh GLTEXFMT  -> one line per run on stdout without the renderer name (so a Mac's
 # output and a tablet's compare with diff), then "gltexfmt-matrix: runs=N ok=N unloadable_lines=N".
 # Apple's renderer prints its "... is unloadable ..." line once per process: each run is its own process.
-# Host only: GLTEXFMT_INSERT=OUT/direct-answers-proxy.dylib runs each case with the proxy inserted (a shell drops
-# an inherited DYLD_INSERT_LIBRARIES, so the script sets it for each run itself).
+# GLTEXFMT_INSERT=DYLIB runs each case with DYLIB inserted (a shell drops an inherited DYLD_INSERT_LIBRARIES, so
+# the script sets it for each run itself), and each run's stderr must match GLTEXFMT_INSERT_MARK (an extended
+# regex) or the matrix stops. Host: OUT/direct-answers-proxy.dylib, mark '^gltexfmt-proxy: renderer gets' (the
+# default). Tablet, a not-installed driver bundle for the probe only: ci-mps-probe's redirect dylib with
+# PIANO_NAM_REDIRECT_BUNDLE=BUNDLE and GLTEXFMT_INSERT_MARK='^piano-nam-redirect: '.
 set -uo pipefail
 bin=${1:?usage: run-gltexfmt-matrix.sh GLTEXFMT}
 runs=0 ok=0 unloadable=0
@@ -16,7 +19,8 @@ one() {
     local line
     if [ -n "${GLTEXFMT_INSERT:-}" ]; then
         line=$(DYLD_INSERT_LIBRARIES="$GLTEXFMT_INSERT" "$bin" "$@" 2>"$err")
-        grep -q '^gltexfmt-proxy: renderer gets' "$err" || { echo "gltexfmt-matrix: the proxy was not loaded" >&2; exit 2; }
+        grep -Eq "${GLTEXFMT_INSERT_MARK:-^gltexfmt-proxy: renderer gets}" "$err" ||
+            { echo "gltexfmt-matrix: $GLTEXFMT_INSERT left no mark in run $((runs + 1)) ($*)" >&2; exit 2; }
     else
         line=$("$bin" "$@" 2>"$err")
     fi
