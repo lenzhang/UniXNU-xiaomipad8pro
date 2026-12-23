@@ -36,8 +36,8 @@
 //    render_encoder.rs:85-88), so Metal's winding names carry over unchanged.
 //  * Depth clip: Clip enables the near and far clip planes of the viewport's
 //    depth range, Clamp disables them; both clamp to that range (gen8 always
-//    enables the clamp). A reversed range (znear > zfar) needs a negative
-//    ZSCALE, which the pinned Turnip never emits, and is refused.
+//    enables the clamp). A reversed range (znear > zfar) is Turnip's: a
+//    negative ZSCALE (zfar - znear) and the clamp's ordered pair.
 //  * The viewport scissor is the viewport's whole pixels cut to the render
 //    area, and the screen scissor is Metal's rectangle cut to those pixels and
 //    to that area; an empty cut emits Turnip's empty scissor (1, 1, 0, 0).
@@ -60,6 +60,10 @@
 //    the size of a point whose vertex shader exports none are Turnip's
 //    (1/16 and 1.0); MAX is kMaxPointSize, the device's maxPointSize, where
 //    Turnip clamps to its own pointSizeRange (4092).
+//  * Lines: GRAS_SU_CNTL.LINEHALFWIDTH is half of kLineWidth, Metal's one
+//    pixel, in the field's quarters of a pixel (radix 2), as Turnip writes
+//    line.width / 2; RECTANGULAR lines then cover each pixel centre within
+//    half a pixel of the line.
 
 #include <array>
 #include <cstdint>
@@ -75,6 +79,8 @@ inline constexpr uint32_t kMaxRenderSize = 1u << 14;   // MAX_VIEWPORT_SIZE, Tur
 inline constexpr uint32_t kMaxColorAttachments = 8;    // MAX_RTS
 // The largest point: GRAS_SU_POINT_MINMAX.MAX and the device's maxPointSize.
 inline constexpr float kMaxPointSize = 511.0f;
+// Metal's line width (the device's maxLineWidth): one pixel.
+inline constexpr float kLineWidth = 1.0f;
 
 // Metal enumerations. The values are the NS_ENUM values of the SDK headers
 // (MTLDepthStencil.h, MTLRenderCommandEncoder.h, MTLRenderPipeline.h,
@@ -345,6 +351,7 @@ struct RopRegisters {
     bool cull_front = false;
     bool cull_back = false;
     bool front_cw = false;
+    float line_half_width = 0.0f;          // GRAS_SU_CNTL.LINEHALFWIDTH, in pixels
     bool poly_offset = false;
     bool near_clip_disabled = false;
     bool far_clip_disabled = false;
@@ -492,5 +499,13 @@ struct SimPointCoverage {
 // `exported_size` < 0 stands for a vertex shader without a point size output.
 SimPointCoverage simulate_rop_point(const RopRegisters& registers, const SimPoint& vertex,
                                     float exported_size);
+
+// One rectangular line (LINE_MODE RECTANGULAR) from clip-space a to b: the
+// rectangle of the segment's length and twice GRAS_SU_CNTL.LINEHALFWIDTH across
+// it, after the viewport transform. Pixel (x, y) is covered when its centre lies
+// inside (ties count on the side of a and outside across the line) and inside
+// both scissors.
+bool simulate_rop_line_covers(const RopRegisters& registers, const SimPoint& a, const SimPoint& b,
+                              uint32_t x, uint32_t y);
 
 } // namespace piano::a830::rop

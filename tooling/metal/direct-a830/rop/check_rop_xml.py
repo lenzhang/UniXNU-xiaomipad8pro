@@ -8,6 +8,8 @@ adreno_common.xml.
 Rows:
   reg PATH OFFSET        PATH is REGISTER, ARRAY[i] or ARRAY[i].CHILD
   field PATH FIELD LOW HIGH
+  radix PATH FIELD R     the fraction bits of a fixed-point field (FIELD - for the
+                         register itself)
   enum TYPE NAME VALUE
   fmt NAME VALUE         a value of a6xx_format
 
@@ -157,6 +159,11 @@ def main():
             else:
                 got = (number(field.get("low")), number(field.get("high")))
             want = (number(parts[3]), number(parts[4]))
+        elif kind == "radix":
+            register, _, problem = find_register(parts[1])
+            field = None if problem else (register if parts[2] == "-" else find_field(register, parts[2]))
+            got = None if field is None or field.get("radix") is None else number(field.get("radix"))
+            want = number(parts[3])
         elif kind == "enum":
             got = enum_value(parts[1], parts[2])
             want = number(parts[3])
