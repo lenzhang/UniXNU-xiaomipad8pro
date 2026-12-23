@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Host self-test of tooling/conformance: the runner against a fake suite that passes, fails, skips, crashes, aborts and hangs
+on command, on the local (oracle) target and on a simulated tablet (an ssh wrapper that runs the command locally, so the
+push / sums / fetch / lock path is the real one). Checks crash isolation (culprit + resume after it), the hang watchdog, the
+zero-progress stop, resume after an interrupted run, the oracle diff with expectations (NEW / known / fixed and the exit
+status), the percase and matrix kinds (pixel tolerance) and the parsers. Set CONFORMANCE_SANITIZE=1 to build the fake suite
+with ASan/UBSan."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+TOOL = HERE.parent
+sys.path.insert(0, str(TOOL))
+import conformance as cf  # noqa: E402
+
+CASES = ['Fake.Pass1', 'Fake.Fail1', 'Fake.Crash1', 'Fake.Pass2', 'Fake.Hang1', 'Fake.Pass3', 'Fake.Skip1', 'Fake.Abort1',
+         'Fake.Pass4', 'Fake.PadFail1', 'Fake.PadCrash1', 'Fake.PadSkip1', 'Fake.Pass5']
+
+
+class Base(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp(prefix='conformance-test-'))
+        cls.bin = cls.tmp / 'bin' / 'fake'
+        cls.bin.mkdir(parents=True)
+        flags = ['-O1', '-g', '-Wall', '-Wextra', '-Werror']
+        if os.environ.get('CONFORMANCE_SANITIZE'):
+            flags += ['-fsanitize=address,undefined', '-fno-sanitize-recover=undefined']
+        subprocess.run(['clang'] + flags + [str(TOOL / 'fake' / 'fake_suite.c'), '-o', str(cls.bin / 'fake_suite')], check=True)
+        (cls.bin / 'cases.tsv').write_text(''.join(f'{c}\t--one {c}\n' for c in CASES))
+        wrapper = cls.tmp / 'fake-ssh.sh'
+        wrapper.write_text('#!/bin/bash\n# fake ssh wrapper: WRAPPER PAD CMD runs CMD here\nshift\nexec /bin/bash -c "$1"\n')
+        wrapper.chmod(0o755)
+        cls.env = dict(os.environ, CONFORMANCE_SSH=str(wrapper), CONFORMANCE_LOCK_DIR=str(cls.tmp / 'locks'),
+                       CONFORMANCE_LOCK_POLL_S='0.2', FAKE_CASES=','.join(CASES))
+        (cls.tmp / 'locks').mkdir()
+        cls.spec = {'name': 'fake-gtest', 'kind': 'gtest', 'bundle': 'fake', 'program': 'fake_suite',
+                    'list_args': ['--gtest_list_tests'], 'run_args': ['--gtest_filter=__GTESTFILTER__'],
+                    'normalize': [['/Metal_.*$', '/Metal_GPU']], 'shard_size': 4, 'case_timeout': 2}
+        cls.spec_path = cls.tmp / 'fake-gtest.json'
+        cls.spec_path.write_text(json.dumps(cls.spec))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def cli(self, *args, env=None, check=None):
+        e = dict(self.env)
+        e.update(env or {})
+        p = subprocess.run([sys.executable, str(TOOL / 'conformance.py')] + [str(a) for a in args], capture_output=True, env=e,
+                           timeout=600)
+        if check is not None:
+            self.assertEqual(p.returncode, check, p.stdout.decode()[-3000:] + p.stderr.decode()[-3000:])
+        return p
+
+    def results(self, run_dir):
+        return {json.loads(ln)['case']: json.loads(ln) for ln in Path(run_dir, 'results.jsonl').read_text().splitlines()}
+
+
+class GtestRuns(Base):
+    def test_1_oracle_and_pad_and_report(self):
+        o = self.tmp / 'oracle'
+        self.cli('run', '--suite', self.spec_path, '--target', 'mac', '--run-dir', o, '--bin-root', self.tmp / 'bin',
+                 '--jobs', '2', check=0)
+        r = self.results(o)
+        self.assertEqual(len(r), len(CASES))
+        st = {k.split('/')[0]: v['status'] for k, v in r.items()}
+        self.assertEqual(st['Fake.Pass1'], 'pass')
+        self.assertEqual(st['Fake.Fail1'], 'fail')
+        self.assertEqual(st['Fake.Crash1'], 'crash')
+        self.assertEqual(r['Fake.Crash1/Metal_GPU']['signal'], 11)
+        self.assertEqual(st['Fake.Abort1'], 'crash')
+        self.assertEqual(st['Fake.Hang1'], 'timeout')
+        self.assertEqual(st['Fake.Skip1'], 'skip')
+        self.assertEqual(st['Fake.PadFail1'], 'pass')
+        self.assertEqual(st['Fake.Pass5'], 'pass')
+        self.assertTrue(all(k.endswith('/Metal_GPU') for k in r))
+        # the simulated tablet: other adapter name, FAKE_ROLE=pad, pushed through the wrapper, under the pad lock
+        d = self.tmp / 'pad'
+        p = self.cli('run', '--suite', self.spec_path, '--target', 'pad9', '--run-dir', d, '--bin-root', self.tmp / 'bin',
+                     '--pad-root', self.tmp / 'padroot', '--no-busy-check', '--no-log', '--env', 'FAKE_ROLE=pad',
+                     env={'FAKE_ADAPTER': 'Piano_A830_Direct'}, check=0)
+        self.assertIn(b'lock', p.stdout)
+        self.assertFalse((self.tmp / 'locks' / 'pad9.lock').exists(), 'lock released')
+        self.assertTrue((self.tmp / 'padroot' / 'bin' / 'fake' / 'fake_suite').exists(), 'pushed')
+        rd = self.results(d)
+        self.assertEqual(rd['Fake.PadFail1/Metal_GPU']['status'], 'fail')
+        self.assertEqual(rd['Fake.PadCrash1/Metal_GPU']['status'], 'crash')
+        self.assertEqual(rd['Fake.PadSkip1/Metal_GPU']['status'], 'skip')
+        self.assertTrue(rd['Fake.PadFail1/Metal_GPU']['actual'].endswith('Piano_A830_Direct'))
+        meta = json.loads((d / 'run.json').read_text())
+        self.assertIsNone(meta['stop_reason'])
+        # report: three NEW differences (regress, crash, capability), exit 3
+        p = self.cli('report', '--oracle', o, '--run', d, check=3)
+        rep = json.loads((d / 'report' / 'report.json').read_text())
+        self.assertEqual(rep['new'], 3)
+        cls = sorted(g['cls'] for g in rep['groups'])
+        self.assertEqual(cls, ['capability', 'crash', 'regress'])
+        reg = [g for g in rep['groups'] if g['cls'] == 'regress'][0]
+        self.assertIn('Expected: N, actual: N', reg['signature'])
+        self.assertEqual((d / 'report' / f'{reg["id"]}.cases').read_text().split(), ['Fake.PadFail1/Metal_GPU'])
+        # expectations: two known, one fixed (an expected defect that now matches), exit 3 for the remaining one
+        exp = self.tmp / 'exp.txt'
+        exp.write_text('# pattern\tclasses\tid\tnote\nFake.PadFail*\tregress\tW-T1\tknown\nFake.PadCrash*\tcrash\tW-T2\tknown\n'
+                       'Fake.Pass2*\t*\tW-T3\tfixed one\nNever.*\t*\tW-T4\tstale\n')
+        self.cli('report', '--oracle', o, '--run', d, '--expectations', exp, check=3)
+        rep = json.loads((d / 'report' / 'report.json').read_text())
+        self.assertEqual((rep['new'], rep['known']), (1, 2))
+        self.assertEqual([f['case'] for f in rep['fixed']], ['Fake.Pass2/Metal_GPU'])
+        self.assertEqual(rep['stale_expectations'], ['Never.*'])
+        exp.write_text(exp.read_text() + 'Fake.PadSkip*\tcapability\tW-T5\tknown\n')
+        self.cli('report', '--oracle', o, '--run', d, '--expectations', exp, check=0)
+        # triage: solo reruns of the NEW groups' cases on the simulated tablet
+        exp.write_text('Fake.PadSkip*\tcapability\tW-T5\tknown\n')
+        self.cli('report', '--oracle', o, '--run', d, '--expectations', exp, check=3)
+        self.cli('triage', '--suite', self.spec_path, '--target', 'pad9', '--run-dir', d, '--pad-root', self.tmp / 'padroot',
+                 '--no-busy-check', check=0)
+        tri = [json.loads(ln) for ln in (d / 'triage.jsonl').read_text().splitlines()]
+        self.assertEqual(sorted((t['case'], t['status']) for t in tri),
+                         [('Fake.PadCrash1/Metal_GPU', 'crash'), ('Fake.PadFail1/Metal_GPU', 'fail')])
+        self.cli('report', '--oracle', o, '--run', d, '--expectations', exp, check=3)
+        rep = json.loads((d / 'report' / 'report.json').read_text())
+        self.assertTrue(all(g['solo_repro'] == 1 for g in rep['groups'] if not g['known']))
+
+    def test_2_resume(self):
+        d = self.tmp / 'resume'
+        self.cli('run', '--suite', self.spec_path, '--target', 'mac', '--run-dir', d, '--bin-root', self.tmp / 'bin',
+                 '--max-shards', '1', check=2)
+        n1 = len((d / 'results.jsonl').read_text().splitlines())
+        self.assertGreater(n1, 0)
+        self.assertLess(n1, len(CASES))
+        self.cli('run', '--suite', self.spec_path, '--target', 'mac', '--run-dir', d, '--bin-root', self.tmp / 'bin', check=0)
+        lines = (d / 'results.jsonl').read_text().splitlines()
+        names = [json.loads(ln)['case'] for ln in lines]
+        self.assertEqual(len(names), len(set(names)), 'no case recorded twice')
+        self.assertEqual(len(names), len(CASES))
+
+    def test_3_setup_failure_stops(self):
+        d = self.tmp / 'setup'
+        p = self.cli('run', '--suite', self.spec_path, '--target', 'mac', '--run-dir', d, '--bin-root', self.tmp / 'bin',
+                     '--env', 'FAKE_SETUP_CRASH=1', check=2)
+        meta = json.loads((d / 'run.json').read_text())
+        self.assertTrue(meta['stop_reason'].startswith('SETUP-FAILURE'), meta['stop_reason'])
+        self.assertEqual(len((d / 'results.jsonl').read_text().splitlines()), 3)
+        self.assertIn(b'SETUP-FAILURE', p.stdout)
+
+    def test_4_filters_and_cases_file(self):
+        d = self.tmp / 'filter'
+        cases = self.tmp / 'cases.txt'
+        cases.write_text('Fake.Pass*\nFake.Skip1/Metal_GPU\n')
+        self.cli('run', '--suite', self.spec_path, '--target', 'mac', '--run-dir', d, '--bin-root', self.tmp / 'bin',
+                 '--cases', cases, '--filter=-Fake.Pass5*', check=0)
+        self.assertEqual(sorted(self.results(d)), sorted(f'{c}/Metal_GPU' for c in
+                                                         ['Fake.Pass1', 'Fake.Pass2', 'Fake.Pass3', 'Fake.Pass4', 'Fake.Skip1']))
+
+    def test_5_lock_wait_limit(self):
+        lock = self.tmp / 'locks' / 'pad8.lock'
+        lock.mkdir()
+        (lock / 'owner').write_text('another lane, PID 1, now\n')
+        try:
+            p = self.cli('run', '--suite', self.spec_path, '--target', 'pad8', '--run-dir', self.tmp / 'locked', '--bin-root',
+                         self.tmp / 'bin', '--pad-root', self.tmp / 'padroot8', '--no-busy-check', '--max-wait-min', '0.01',
+                         check=2)
+            self.assertIn(b'another lane', p.stdout)
+            self.assertTrue((lock / 'owner').exists(), 'a held lock is never broken')
+            self.assertFalse((self.tmp / 'padroot8').exists(), 'nothing ran without the lock')
+        finally:
+            (lock / 'owner').unlink()
+            lock.rmdir()
+
+
+class OtherKinds(Base):
+    def test_percase(self):
+        spec = {'name': 'fake-percase', 'kind': 'percase', 'bundle': 'fake', 'program': 'fake_suite', 'list_file': 'cases.tsv',
+                'shard_size': 5, 'case_timeout': 2}
+        sp = self.tmp / 'percase.json'
+        sp.write_text(json.dumps(spec))
+        d = self.tmp / 'pc'
+        self.cli('run', '--suite', sp, '--target', 'mac', '--run-dir', d, '--bin-root', self.tmp / 'bin', check=0)
+        r = {k: v['status'] for k, v in self.results(d).items()}
+        self.assertEqual(r['Fake.Pass1'], 'pass')
+        self.assertEqual(r['Fake.Fail1'], 'fail')
+        self.assertEqual(r['Fake.Skip1'], 'skip')
+        self.assertEqual(r['Fake.Crash1'], 'crash')
+        self.assertEqual(r['Fake.Abort1'], 'crash')
+        self.assertEqual(r['Fake.Hang1'], 'timeout')
+        self.assertEqual(len(r), len(CASES))
+
+    def test_matrix_pixels(self):
+        spec = {'name': 'fake-matrix', 'kind': 'matrix', 'bundle': 'fake', 'program': 'fake_suite',
+                'list_args': ['--matrix-list'], 'run_args': ['--matrix', '__CASEFILE__', '__SHARDDIR__'],
+                'shard_size': 3, 'case_timeout': 2}
+        sp = self.tmp / 'matrix.json'
+        sp.write_text(json.dumps(spec))
+        env = {'FAKE_CASES': 'm.Pass1,m.PadPixel1,m.PadNoise1,m.Crash1,m.Pass2'}
+        o, d = self.tmp / 'mo', self.tmp / 'md'
+        self.cli('run', '--suite', sp, '--target', 'mac', '--run-dir', o, '--bin-root', self.tmp / 'bin', env=env, check=0)
+        self.cli('run', '--suite', sp, '--target', 'mac', '--run-dir', d, '--bin-root', self.tmp / 'bin', '--env', 'FAKE_ROLE=pad',
+                 env=env, check=0)
+        self.assertEqual(self.results(d)['m.Crash1']['status'], 'crash')
+        self.cli('report', '--oracle', o, '--run', d, check=3)
+        rep = json.loads((d / 'report' / 'report.json').read_text())
+        self.assertEqual([(g['cls'], g['first']) for g in rep['groups']], [('pixel', 'm.PadPixel1')])
+
+
+class Parsers(unittest.TestCase):
+    def test_qpa(self):
+        qpa = ('#beginTestCaseResult dEQP-VK.a.b\n<Result StatusCode="Pass">Pass</Result>\n#endTestCaseResult\n'
+               '#beginTestCaseResult dEQP-VK.a.c\n<Result StatusCode="NotSupported">Feature not supported: x</Result>\n'
+               '#endTestCaseResult\n#beginTestCaseResult dEQP-VK.a.d\n#terminateTestCaseResult Timeout\n'
+               '#beginTestCaseResult dEQP-VK.a.e\n<Text>half</Text>\n')
+        res, cur, _ = cf.parse_qpa(qpa)
+        self.assertEqual({k: v['status'] for k, v in res.items()}, {'dEQP-VK.a.b': 'pass', 'dEQP-VK.a.c': 'skip',
+                                                                    'dEQP-VK.a.d': 'timeout'})
+        self.assertEqual(cur, 'dEQP-VK.a.e')
+
+    def test_deqp_stdout(self):
+        out = "Test case 'dEQP-GLES2.x.y'..\n  Fail (Image comparison failed)\nTest case 'dEQP-GLES2.x.z'..\n"
+        res, cur, _ = cf.parse_deqp_stdout(out)
+        self.assertEqual(res['dEQP-GLES2.x.y']['status'], 'fail')
+        self.assertEqual(cur, 'dEQP-GLES2.x.z')
+
+    def test_counters_and_gui(self):
+        c0 = cf.parse_counters('== machdep.piano_gpu_state\nlvl=3 smmu_faults=0 recoveries=1\n== machdep.piano_gpu_refusals\nabsent\n')
+        c1 = cf.parse_counters('== machdep.piano_gpu_state\nlvl=5 smmu_faults=2 recoveries=1\n== machdep.piano_gpu_refusals\nabsent\n')
+        d = cf.counter_delta(c0, c1)
+        self.assertEqual(d, {'state.lvl': 2, 'state.smmu_faults': 2})
+        self.assertEqual(cf.gpu_events(d), {'state.smmu_faults': 2})
+        g0 = cf.parse_gui('ws=171 dock=4727 finder=4731 ws_ips=0')
+        self.assertEqual(cf.gui_down(g0, cf.parse_gui('ws=171 dock=4727 finder=4731 ws_ips=0')), [])
+        self.assertEqual(len(cf.gui_down(g0, cf.parse_gui('ws= dock=4727 finder=4731 ws_ips=1'))), 2)
+
+    def test_classify(self):
+        P, F, S, C, T = ({'status': s} for s in ('pass', 'fail', 'skip', 'crash', 'timeout'))
+        self.assertEqual(cf.classify(P, F), 'regress')
+        self.assertEqual(cf.classify(P, S), 'capability')
+        self.assertEqual(cf.classify(S, F), 'overclaim')
+        self.assertEqual(cf.classify(F, C), 'crash')
+        self.assertEqual(cf.classify(P, T), 'timeout')
+        self.assertEqual(cf.classify(F, P), 'device-better')
+        self.assertEqual(cf.classify(None, P), 'absent-oracle')
+        self.assertEqual(cf.classify(P, None), 'absent-device')
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)
