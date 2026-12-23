@@ -31,7 +31,8 @@
  *    in bw, without KGSL's 0xFFFF0000 (row 24, 6.1: the first vote is {1, 1, 2});
  *  - the matching ACK: at least 3 dwords, FEATURE_CTRL 4 (data, error), and FEATURE_CTRL fails unless both are 0 whatever
  *    the HFI version (5.3, K/adreno8_hfi.c:193-220); a shorter one fails with reason 15, value its dwords, expect the need;
- *  - each poll clears GMU2HOST_INTR_INFO & (MSGQ | DBGQ) (K/adreno8_hfi.c:124: the GMU interrupts stay masked);
+ *  - while 336 is off, each poll clears GMU2HOST_INTR_INFO & (MSGQ | DBGQ) (K/adreno8_hfi.c:124: K90 kept the GMU
+ *    interrupts masked); with 336 live (both profiles since W-025) the answer wait sleeps on it and its top half clears;
  *  - after a failed command the msg and dbg queues are drained for 3 s more before the failure is returned (drainLate,
  *    field-notes 9-1).
  * The design profile keeps ARCHITECTURE 4.7.5-4.7.6 as written. */
@@ -47,6 +48,11 @@ struct A830HfiIo {
     void (*lock)(void *context);                                  /* the HFI mutex (a sleeping lock, never taken in IRQ) */
     void (*unlock)(void *context);
     bool (*faulted)(void *context);   /* optional: the 336/337 handlers saw a fatal GMU fault (CM3 bit 15, WDOG_BITE) */
+    /* Optional, together (W-025; A830Gmu::hfiSeq / hfiWait): msg_seq answers false when 336 cannot wake the answer wait (not
+     * wired, storm-off: exchange polls every A830_POLL_STEP_US and clears MSGQ itself), else the sequence of 336 entries;
+     * msg_wait sleeps until the sequence moved past seen, 336 went off or deadline_us (now() time). */
+    bool (*msg_seq)(void *context,uint32_t *seq);
+    bool (*msg_wait)(void *context,uint32_t seen,uint64_t deadline_us);
 };
 
 enum A830HfiLayout : uint32_t {A830HfiLayoutLinux,A830HfiLayoutKgsl};
@@ -116,6 +122,7 @@ struct A830HfiStats {
     uint32_t sent,acks,stale_acks,timeouts,errors;
     uint32_t f2h_err,f2h_debug,f2h_log,f2h_unknown,f2h_resource,malformed;
     uint32_t dbg_messages,polls,queue_full;
+    uint32_t irq_waits;         /* answer waits that slept on 336 (msg_wait) instead of a poll step */
     uint32_t info_bit23;        /* GMU2HOST bit 23 seen (Linux CM3 fault bit, record only) */
     uint32_t last_info;         /* last GMU2HOST_INTR_INFO read */
     uint32_t last_debug[4];     /* last F2H_MSG_DEBUG: hdr, type, timestamp, data */

@@ -2,6 +2,7 @@
 #include "A830Gmu.h"
 #include "A830ExitTrace.h"
 #include "A830Profile.h"
+#include "A830Sched.h"
 #include "Adreno830Status.h"
 #include <IOKit/IOLib.h>
 #include <string.h>
@@ -397,8 +398,8 @@ IOReturn A830Gmu::coldBoot(uint32_t *init_result)
     barrier();
 
     /* B2: what the interrupt registers held is recorded, then everything is cleared before the first fault check, and only
-     * bits 1, 2, 15, 23 (GMU2HOST) and 0, 3, 5 (AO) are unmasked. annibale opens none: both masks all ones first, then
-     * both clears (kernel-sequences 4.6 steps 3-6, K/adreno8_gmu.c:576-580), and the fatal bits are polled. */
+     * bits 0, 1, 2, 15, 23 (GMU2HOST) and 0, 3, 5 (AO) are unmasked. annibale: both masks all ones first, then both clears
+     * (kernel-sequences 4.6 steps 3-6, K/adreno8_gmu.c:576-580); its B8 opens the same run masks once the HFI is ready. */
     (void)rd(A830GmuWindowGmu,info_reg,&report_.info_before);
     (void)rd(A830GmuWindowGmu,ao_reg,&report_.ao_before);
     const struct {uint32_t offset,value;} design_clear[]={
@@ -573,6 +574,15 @@ IOReturn A830Gmu::coldBoot(uint32_t *init_result)
             return fail(A830GmuStepB8,A830ReasonTimeout,A830_GMU_PHYS+hfi_status,value,A830_GMU_HFI_CTRL_STATUS_READY,
                         kIOReturnTimeout);
         os_.sleep_us(os_.cookie,A830_POLL_STEP_US);
+    }
+    /* annibale: the HFI is ready with both sources masked since B2/B8; the run masks open now, the design's B2 values (W-025:
+     * 336 wakes the HFI answer waits, 336/337 report the fatal bits; Linux a6xx_gmu_irq / a6xx_hfi_irq). */
+    if(annibale) {
+        const uint32_t mask=gmuReg(A8XX_GMUCX_GMU2HOST_INTR_MASK),ao_mask=gmuReg(A8XX_GMUAO_AO_HOST_INTERRUPT_MASK);
+        if(!wr(A830GmuWindowGmu,mask,A830_GMU2HOST_MASK_RUN))return access(A830GmuStepB8,A830GmuWindowGmu,mask,A830_GMU2HOST_MASK_RUN);
+        if(!wr(A830GmuWindowGmu,ao_mask,A830_GMU_AO_MASK_RUN))
+            return access(A830GmuStepB8,A830GmuWindowGmu,ao_mask,A830_GMU_AO_MASK_RUN);
+        barrier();
     }
     booted_=true;first_boot_done_=true;
     ++report_.boots;
@@ -1091,15 +1101,7 @@ void A830Gmu::kick()
 IOReturn A830Gmu::attachInterrupts(const A830GmuIrqOps &ops)
 {
     if(!bound_)return kIOReturnNotReady;
-    if(irq_ || report_.polled)return kIOReturnBusy;
-    /* annibale installs no GMU interrupt handler: B2 left both sources masked and their fatal bits are polled
-     * (kernel-sequences section 14 row 18, K/adreno8_gmu.c:576-580). Off by choice, so adreno830_status.irq_off (whose
-     * GMU bits mean "attach failed or storm") stays clear. */
-    if(adreno830_annibale()) {
-        report_.polled=A830GmuIrqHfi|A830GmuIrqAo;
-        __atomic_fetch_or(&irq_off_,report_.polled,__ATOMIC_RELAXED);
-        return kIOReturnSuccess;
-    }
+    if(irq_)return kIOReturnBusy;
     irq_=&ops;
     work_=ops.work_allocate?ops.work_allocate(this):nullptr;
     const struct {uint32_t intid;void (*handler)(void *);uint32_t bit,status_bit;} lines[]={
@@ -1154,7 +1156,32 @@ void A830Gmu::stormOff(unsigned which)
     __atomic_fetch_or(&events_,uint32_t(EventStorm),__ATOMIC_RELEASE);
     warn(A830GmuWarnStorm);
     __atomic_fetch_add(&report_.storms,1u,__ATOMIC_RELAXED);
+    if(hfi)a830Wakeup(&hfi_event_);   /* the HFI waiters poll from now on */
     kick();
+}
+
+bool A830Gmu::hfiSeq(uint32_t *seq) const
+{
+    const uint32_t wired=__atomic_load_n(&irq_wired_,__ATOMIC_ACQUIRE),off=__atomic_load_n(&irq_off_,__ATOMIC_ACQUIRE);
+    if(!(wired&A830GmuIrqHfi) || (off&A830GmuIrqHfi))return false;
+    *seq=__atomic_load_n(&hfi_msgs_,__ATOMIC_SEQ_CST);
+    return true;
+}
+
+/* assert_wait before the second look at the sequence, so an entry between the caller's look and thread_block is not lost (the
+ * top half counts, then wakes). Uninterruptible: the caller holds the HFI mutex and its deadline bounds the wait. */
+bool A830Gmu::hfiWait(uint32_t seen,uint64_t deadline_us)
+{
+    uint32_t seq=0;
+    if(!hfiSeq(&seq))return false;
+    if(seq!=seen)return true;
+    const uint64_t now=os_.now_us(os_.cookie);
+    if(now>=deadline_us)return true;
+    const uint64_t deadline=a830Now()+a830NsToAbs((deadline_us-now)*1000);
+    if(a830AssertWait(&hfi_event_,deadline,false)!=A830WaitWaiting)return true;
+    if(!hfiSeq(&seq) || seq!=seen)a830ClearWait();
+    else if(a830Block()==A830WaitAwakened)__atomic_fetch_add(&report_.hfi_wakes,1u,__ATOMIC_RELAXED);
+    return true;
 }
 
 void A830Gmu::hfiIrq(void *context)
@@ -1169,8 +1196,14 @@ void A830Gmu::hfiIrq(void *context)
     (void)gmu->io_.write32(gmu->io_.cookie,A830GmuWindowGmu,gmuReg(A8XX_GMUCX_GMU2HOST_INTR_CLR),A830_GMU2HOST_IRQ_CLEAR);
     gmu->barrier();
     const uint32_t opened=info&A830_GMU2HOST_IRQ_CLEAR;
-    if(opened)__atomic_fetch_or(&gmu->info_pending_,opened,__ATOMIC_RELEASE);
+    /* MSGQ is the HFI waiters' alone (the answer is popped by the thread that holds the HFI mutex); the rest go to gmuWork. */
+    const uint32_t work=opened&~uint32_t(A830_GMU2HOST_MSGQ);
+    if(work)__atomic_fetch_or(&gmu->info_pending_,work,__ATOMIC_RELEASE);
     if(opened&A830_GMU2HOST_CM3_FAULT)__atomic_store_n(&gmu->fatal_,1u,__ATOMIC_RELEASE);
+    if(opened) {
+        __atomic_fetch_add(&gmu->hfi_msgs_,1u,__ATOMIC_SEQ_CST);
+        a830Wakeup(&gmu->hfi_event_);
+    }
     __atomic_fetch_add(&gmu->report_.hfi_irqs,1u,__ATOMIC_RELAXED);
     uint32_t after=0;
     if(gmu->io_.read32(gmu->io_.cookie,A830GmuWindowGmu,info_reg,&after))after=0;
@@ -1180,7 +1213,7 @@ void A830Gmu::hfiIrq(void *context)
         gmu->stormOff(A830GmuIrqHfi);
         return;
     }
-    if(opened)gmu->kick();
+    if(work)gmu->kick();
 }
 
 void A830Gmu::aoIrq(void *context)
@@ -1252,9 +1285,11 @@ IOReturn A830Gmu::pollFatal()
     ++report_.polls;
     if((off&A830GmuIrqHfi) || !irq_) {
         uint32_t info=0;
-        if(rd(A830GmuWindowGmu,gmuReg(A8XX_GMUCX_GMU2HOST_INTR_INFO),&info) && (info&A830_GMU2HOST_IRQ_CLEAR)) {
-            (void)wr(A830GmuWindowGmu,gmuReg(A8XX_GMUCX_GMU2HOST_INTR_CLR),info&A830_GMU2HOST_IRQ_CLEAR);
-            __atomic_fetch_or(&info_pending_,info&A830_GMU2HOST_IRQ_CLEAR,__ATOMIC_RELEASE);
+        /* MSGQ stays for the HFI's own poll (A830Hfi::exchange clears it while 336 is off). */
+        constexpr uint32_t polledBits=A830_GMU2HOST_IRQ_CLEAR&~uint32_t(A830_GMU2HOST_MSGQ);
+        if(rd(A830GmuWindowGmu,gmuReg(A8XX_GMUCX_GMU2HOST_INTR_INFO),&info) && (info&polledBits)) {
+            (void)wr(A830GmuWindowGmu,gmuReg(A8XX_GMUCX_GMU2HOST_INTR_CLR),info&polledBits);
+            __atomic_fetch_or(&info_pending_,info&polledBits,__ATOMIC_RELEASE);
             if(info&A830_GMU2HOST_CM3_FAULT)__atomic_store_n(&fatal_,1u,__ATOMIC_RELEASE);
         }
     }

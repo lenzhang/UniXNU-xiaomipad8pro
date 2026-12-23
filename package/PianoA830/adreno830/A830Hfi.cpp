@@ -367,13 +367,17 @@ IOReturn A830Hfi::exchange(uint8_t id,const uint32_t *payload,uint32_t dwords,A8
             ++stats_.timeouts;
             return fail(step,A830ReasonTimeout,kIOReturnTimeout,header,stats_.last_info,0);
         }
+        /* The sequence before the round's look at the queue: an answer that lands after the look moves it (W-025). With 336
+         * live its top half clears MSGQ and the fatal bits (the fatal ones reach io_.faulted); while it is off this round
+         * clears what it polls (annibale: MSGQ and DBGQ, as K90's poll). */
+        uint32_t seen=0;
+        const bool live=io_.msg_seq && io_.msg_wait && io_.msg_seq(io_.context,&seen);
         const uint32_t info=rd(A8XX_GMUCX_GMU2HOST_INTR_INFO);
         stats_.last_info=info;
         if((info&A830_GMU2HOST_CM3_FAULT_LINUX) && !bit23) {bit23=true;++stats_.info_bit23;}   /* record only */
         if(info&A830_GMU2HOST_CM3_FAULT)return fail(step,A830ReasonGmuFault,kIOReturnIOError,header,info,0);
         if(io_.faulted && io_.faulted(io_.context))return fail(step,A830ReasonGmuFault,kIOReturnIOError,header,info,0);
-        /* annibale polls with the GMU interrupts masked and clears the message and debug bits each round. */
-        const uint32_t clear=info&(annibale?PollClear:uint32_t(A830_GMU2HOST_MSGQ));
+        const uint32_t clear=live?0u:info&(annibale?PollClear:uint32_t(A830_GMU2HOST_MSGQ));
         if(clear)wr(A8XX_GMUCX_GMU2HOST_INTR_CLR,clear);
         auto &incoming=exchangeMessage_;
         int popped;
@@ -398,8 +402,10 @@ IOReturn A830Hfi::exchange(uint8_t id,const uint32_t *payload,uint32_t dwords,A8
             ++stats_.timeouts;
             return fail(step,A830ReasonTimeout,kIOReturnTimeout,header,info,0);
         }
-        io_.sleep(io_.context,A830_POLL_STEP_US);
-        ++stats_.polls;
+        /* 336 wakes the wait when the answer (or a fatal bit) arrives; the deadline above bounds it. The 100 us poll step only
+         * while 336 cannot (not wired, storm-off). */
+        if(live && io_.msg_wait(io_.context,seen,deadline))++stats_.irq_waits;
+        else {io_.sleep(io_.context,A830_POLL_STEP_US);++stats_.polls;}
     }
     /* v5 (FEATURE_CTRL/GET_VALUE/SET_VALUE, HFI minor > 4): word 2 the value, word 3 the error; else word 2 the error. */
     answer->v5=v5(id);

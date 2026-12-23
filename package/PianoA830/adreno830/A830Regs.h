@@ -537,14 +537,14 @@
 #define A830_GMU_RSCC_CONTROL_WAKE      (1u << 1)       /* ACK 也看 bit1 */
 
 /* GMU2HOST_INTR_*（HFI 中断 336）[KGSL adreno_hfi.h][LNX] */
-#define A830_GMU2HOST_MSGQ              (1u << 0)       /* HFI 消息到达；默认不开中断，HFI 等待用睡眠轮询 */
+#define A830_GMU2HOST_MSGQ              (1u << 0)       /* HFI 消息到达；开中断（W-025），HFI 应答等待由 336 唤醒 */
 #define A830_GMU2HOST_SIDEMSGQ          (1u << 1)
 #define A830_GMU2HOST_DBGQ              (1u << 2)
 #define A830_GMU2HOST_CM3_FAULT         (1u << 15)      /* KGSL：致命 */
 #define A830_GMU2HOST_CM3_FAULT_LINUX   (1u << 23)      /* Linux 定义：只记录（ARCH 1.3 第 13 条） */
 #define A830_GMU2HOST_OOB_MASK          0xFFFF0000u     /* bit16..31 是 OOB 应答区 */
-#define A830_GMU2HOST_MASK_RUN          0xFF7F7FF9u     /* 开放 bit1、bit2、bit15、bit23 */
-#define A830_GMU2HOST_IRQ_CLEAR         0x00808006u     /* 336 上半部无条件写 CLR（ARCH 4.12.3） */
+#define A830_GMU2HOST_MASK_RUN          0xFF7F7FF8u     /* 开放 bit0、bit1、bit2、bit15、bit23 */
+#define A830_GMU2HOST_IRQ_CLEAR         0x00808007u     /* 336 上半部无条件写 CLR（ARCH 4.12.3） */
 #define A830_HOST2GMU_HFI_DOORBELL      (1u << 0)
 
 /* AO_HOST_INTERRUPT_*（GMU 中断 337）[KGSL kgsl_gmu_core.h] */
@@ -1502,9 +1502,10 @@ A830_STATIC_ASSERT(SM8750_LLCC_ATTR3_MAX_CAP(SM8750_LLCC_GPU_MAX_CAP_KIB, 4u) ==
                    SM8750_LLCC_BCAST_OR_PHYS + SM8750_LLCC_V6_ATTR0(SM8750_LLCC_SCID_GPU) == 0x26841240ull,
                    "LLCC slice attributes (ARCH 4.15)");
 /* GMU 取值（ARCH 4.7） */
-A830_STATIC_ASSERT(A830_GMU2HOST_IRQ_CLEAR == (A830_GMU2HOST_SIDEMSGQ | A830_GMU2HOST_DBGQ | A830_GMU2HOST_CM3_FAULT |
-                   A830_GMU2HOST_CM3_FAULT_LINUX) && A830_GMU2HOST_MASK_RUN == (uint32_t)~A830_GMU2HOST_IRQ_CLEAR,
-                   "GMU2HOST mask 0xFF7F7FF9 opens exactly the bits 336 clears (ARCH 4.7.3 B2, 4.12.3)");
+A830_STATIC_ASSERT(A830_GMU2HOST_IRQ_CLEAR == (A830_GMU2HOST_MSGQ | A830_GMU2HOST_SIDEMSGQ | A830_GMU2HOST_DBGQ |
+                   A830_GMU2HOST_CM3_FAULT | A830_GMU2HOST_CM3_FAULT_LINUX) &&
+                   A830_GMU2HOST_MASK_RUN == (uint32_t)~A830_GMU2HOST_IRQ_CLEAR,
+                   "GMU2HOST mask 0xFF7F7FF8 opens exactly the bits 336 clears (ARCH 4.7.3 B2, 4.12.3; MSGQ since W-025)");
 A830_STATIC_ASSERT((A830_GMU2HOST_IRQ_CLEAR & A830_GMU2HOST_OOB_MASK) == A830_GMU2HOST_CM3_FAULT_LINUX &&
                    (A830_GMU2HOST_IRQ_CLEAR & A830_OOB_GPU_ACK) == 0u, "336 never clears the OOB ack bit31");
 A830_STATIC_ASSERT(A830_GMU_AO_MASK_RUN == (uint32_t)~(A830_GMU_AO_WDOG_BITE | A830_GMU_AO_FENCE_ERR | A830_GMU_AO_HOST_AHB_BUS_ERR),

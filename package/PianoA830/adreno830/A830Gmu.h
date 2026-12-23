@@ -116,7 +116,6 @@ struct A830GmuReport {
     uint32_t rsc_status;                 /* annibale B3: RSC_STATUS0_DRV0 (0x3D50010) at the cold boot (bit16: asleep) */
     uint32_t general11;                  /* annibale, before B6: GENERAL_11 (0x3D7E72C), expected 0 (record only) */
     uint32_t tcm_verified,ddr_verified;  /* annibale B4: TCM words read back and DDR bytes compared (A830GmuLoadCheck) */
-    uint32_t polled;                     /* annibale: A830GmuIrq* lines left masked and polled instead of attached */
     uint32_t itcm[4];                    /* B4 read back */
     uint32_t core,pwr,hfi;               /* B5: DTCM version words read */
     uint32_t init_result,init_us;        /* B7: last CM3_FW_INIT_RESULT, time to it */
@@ -129,6 +128,7 @@ struct A830GmuReport {
     uint32_t warnings;
     uint32_t boots,boot_attempts,force_offs,rscc_sleeps,rscc_wakes,slumbers,slumber_aborts,faults,storms;
     uint32_t hfi_irqs,ao_irqs,works,polls;
+    uint32_t hfi_wakes;                  /* HFI waiters woken by 336 (MSGQ or another opened bit; W-025) */
     uint32_t irq_readback[2];            /* attach read back of 336, 337 */
     uint32_t fenced_retries;             /* fencedWrite rewrites since boot */
 };
@@ -222,6 +222,8 @@ class A830Gmu final {
     uint32_t info_pending_=0,ao_pending_=0,events_=0,fatal_=0;   /* atomics shared with the top halves */
     uint32_t hfi_idle_=0,ao_idle_=0;                    /* consecutive top-half entries without progress */
     uint32_t irq_wired_=0,irq_off_=0,storm_off_=0;      /* bit0 336, bit1 337 */
+    uint32_t hfi_msgs_=0;                               /* 336 entries with an opened bit (the HFI waiters' sequence) */
+    char hfi_event_=0;                                  /* the HFI waiters' wait channel (a830Wakeup from the top half) */
     uint32_t log_wptr_=0;                               /* GENERAL_9 kept across an RSCC sleep */
     bool bound_=false,booted_=false,first_boot_done_=false,rscc_asleep_=false;
     IOReturn fail(uint16_t step,uint16_t reason,uint64_t reg,uint64_t value,uint64_t expect,IOReturn result);
@@ -253,8 +255,9 @@ public:
      * boot again, at most 3 attempts in S5. *init_result (may be null)
      * gets the last CM3_FW_INIT_RESULT. B3 wakes the RSCC only after an RSCC sleep; B6 writes back the saved GENERAL_9.
      * The annibale profile (A830Profile.h; kernel-sequences 4.6 and section 14 rows 16-22) differs in:
-     *  - B2: no GMU interrupt is opened: AO_HOST_INTERRUPT_MASK and GMU2HOST_INTR_MASK = 0xFFFFFFFF, then both CLR =
-     *    0xFFFFFFFF, in that order (4.6 steps 3-6); the fatal bits are polled (attachInterrupts, pollFatal);
+     *  - B2: AO_HOST_INTERRUPT_MASK and GMU2HOST_INTR_MASK = 0xFFFFFFFF, then both CLR = 0xFFFFFFFF, in that order (4.6
+     *    steps 3-6); B8 clears and masks GMU2HOST again before HFI_CTRL_INIT and opens both run masks once the HFI is
+     *    ready (W-025: the GMU interrupts are attached and handled in both profiles, as Linux a6xx_gmu does);
      *  - B3: also when RSC_STATUS0_DRV0 (0x3D50010) bit16 says the RSC is asleep at the cold boot (row 19), see rsccWake;
      *  - B4: every TCM word read back and every DDR block compared (row 16); a difference fails B4 with reason 7, reg the
      *    physical TCM address (or the GMU address of a DDR word), value read, expect the image's word;
@@ -311,17 +314,16 @@ public:
     /* KGSL gen8_fenced_write (4.13.2): write, dsb, AHB_FENCE_STATUS bit0 (WRITEDROPPED0) set → 10 us and write again, at
      * most 200 times; kIOReturnTimeout after that. *retries (may be null) gets the rewrites. */
     IOReturn fencedWrite(unsigned window,uint32_t offset,uint32_t value,uint32_t *retries);
-    /* Attach 336 (HFI) and 337 (AO), level triggered (4.12.2: optional, after B8). A missing attach, an error or an
-     * unexpected read back is recorded in irq_off (bits 1 and 2 of adreno830_status.irq_off) and the GMU fatal bits are then
-     * polled (pollFatal). kIOReturnSuccess even then; kIOReturnBusy when already attached.
-     * annibale profile (section 14 row 18, K/adreno8_gmu.c:576-580, field-notes 10-1): nothing is attached and the work
-     * call is not allocated; both lines count as off (interruptsOff() == 3, so pollFatal reads them) and report().polled
-     * says so. That is the profile's choice, not a failure: adreno830_status.irq_off is left alone. */
+    /* Attach 336 (HFI) and 337 (AO), level triggered (4.12.2: optional, after B8), in both profiles (W-025; Linux
+     * a6xx_gmu_probe requests both, a6xx_gmu.c). A missing attach, an error or an unexpected read back is recorded in irq_off
+     * (bits 1 and 2 of adreno830_status.irq_off) and the GMU fatal bits are then polled (pollFatal), the HFI answers too
+     * (hfiWait answers false). kIOReturnSuccess even then; kIOReturnBusy when already attached. */
     IOReturn attachInterrupts(const A830GmuIrqOps &ops);
     /* After recovery re-initialized the device side (B2): re-enable what the storm guard turned off. */
     IOReturn reenableInterrupts();
-    /* Top halves (primary interrupt context, no lock, interrupt registers only). hfiIrq: read GMU2HOST_INTR_INFO into an
-     * atomic, unconditionally write CLR = 0x00808006, schedule gmuWork. aoIrq: read AO_HOST_INTERRUPT_STATUS, write the
+    /* Top halves (primary interrupt context, no lock, interrupt registers only). hfiIrq: read GMU2HOST_INTR_INFO, write CLR
+     * = 0x00808007 unconditionally, wake the HFI waiters on any opened bit (MSGQ: an answer is in the queue), hand every
+     * opened bit but MSGQ to gmuWork. aoIrq: read AO_HOST_INTERRUPT_STATUS, write the
      * same value to CLR, mask bit0 at once on a watchdog bite, read AHB_FENCE_STATUS on FENCE_ERR, schedule gmuWork. Both
      * count entries without progress (status 0 on entry, or the same bits after the clear): 64 in a row mask the source on
      * the device side, disable the SPI and set irq_off (reason 23). */
@@ -332,6 +334,12 @@ public:
     void gmuWork();
     /* With 336 or 337 off: what the top halves would have read, cleared and handed to gmuWork (DCVS thread, once a second). */
     IOReturn pollFatal();
+    /* The HFI answer wait (A830HfiIo::msg_seq / msg_wait, W-025). hfiSeq: false when 336 cannot wake anybody (not wired, off
+     * by the storm guard: the caller polls); else *seq is the sequence to wait past. hfiWait: thread context, sleeps until the
+     * sequence moved past seen (a 336 entry with an opened bit), 336 went off, or deadline_us (now_us time); false at once
+     * when 336 is not live. */
+    bool hfiSeq(uint32_t *seq) const;
+    bool hfiWait(uint32_t seen,uint64_t deadline_us);
     const A830GmuFailure &failure() const {return failure_;}
     const A830GmuReport &report() const {return report_;}
     bool bound() const {return bound_;}

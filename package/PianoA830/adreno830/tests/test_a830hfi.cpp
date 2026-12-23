@@ -205,7 +205,30 @@ static void ioLock(void *) {observe();CHECK(!lockState.held);lockState.held=true
 static void ioUnlock(void *) {CHECK(lockState.held);observe();lockState.held=false;++lockState.unlocks;}
 static bool ioFaulted(void *) {return fw.faulted;}
 
-static const A830HfiIo io={nullptr,ioRead,ioWrite,ioSleep,ioNow,ioLock,ioUnlock,ioFaulted};
+static const A830HfiIo io={nullptr,ioRead,ioWrite,ioSleep,ioNow,ioLock,ioUnlock,ioFaulted,nullptr,nullptr};
+
+/* 336 (W-025): the answer wait sleeps on the HFI interrupt. The model's top half takes every opened GMU2HOST bit the firmware
+ * raised (clears it, counts the entry, wakes the waiter); a wait lets the firmware's time run one step. live=false: 336 off. */
+struct IrqModel {bool live=true;uint32_t seq=0;unsigned waits=0,wakes=0;};
+static IrqModel irq;
+static bool ioMsgSeq(void *,uint32_t *seq)
+{
+    observe();
+    if(irq.live)*seq=irq.seq;
+    return irq.live;
+}
+static bool ioMsgWait(void *,uint32_t seen,uint64_t deadline)
+{
+    observe();
+    CHECK(lockState.held && irq.live);
+    ++irq.waits;
+    if(irq.seq!=seen)return true;
+    if(fw.now<deadline)fw.now+=A830_POLL_STEP_US<deadline-fw.now?A830_POLL_STEP_US:deadline-fw.now;
+    fwTick();
+    if(fw.info&A830_GMU2HOST_IRQ_CLEAR) {fw.info&=~A830_GMU2HOST_IRQ_CLEAR;++irq.seq;++irq.wakes;}
+    return true;
+}
+static const A830HfiIo irqIo={nullptr,ioRead,ioWrite,ioSleep,ioNow,ioLock,ioUnlock,ioFaulted,ioMsgSeq,ioMsgWait};
 
 /* ---- vote tables from the PKX110 levels and a plausible cmd-db ---------------------------------------------------- */
 
@@ -251,12 +274,13 @@ static void freshFirmware()
     tracking=false;
 }
 
-static void boot(A830Hfi &hfi,A830HfiLayout layout=A830HfiLayoutLinux)
+static void boot(A830Hfi &hfi,A830HfiLayout layout=A830HfiLayoutLinux,const A830HfiIo &with=io)
 {
     freshFirmware();
+    irq=IrqModel{};
     std::memset(sharedMem,0x5a,sizeof sharedMem);
     hfi=A830Hfi{};
-    hfi.setIo(io);
+    hfi.setIo(with);
     CHECK(hfi.init(shm,Iova,layout)==kIOReturnSuccess);
     hostIndexes(lockState.snapshot);
     tracking=true;
@@ -670,6 +694,29 @@ static void testDebugQueue()
     CHECK(lockState.violations==0 && !lockState.held);
 }
 
+/* W-025: with 336 live no answer wait takes a 100 us poll step and the waiter clears nothing (the top half owns the bits);
+ * every answer is found after a wakeup. 336 off (storm, never wired): the poll steps and the waiter's own clears again. A
+ * dropped answer still ends at the command's deadline (design profile: annibale adds its late drain, tested above). */
+static void testInterruptWait(bool timeout)
+{
+    A830Hfi hfi;
+    boot(hfi,A830HfiLayoutLinux,irqIo);
+    CHECK(hfi.start(adreno830_annibale()?annibaleTables:tables,2,2)==kIOReturnSuccess);
+    CHECK(fw.sleeps==0 && fw.msgqClears==0 && fw.dbgqClears==0 && hfi.stats().polls==0);
+    CHECK(irq.wakes>=1 && irq.waits>=irq.wakes && hfi.stats().irq_waits==irq.waits);
+    const unsigned waits=irq.waits;
+    CHECK(hfi.perfVote(3,3)==kIOReturnSuccess && irq.waits>waits && fw.sleeps==0 && fw.msgqClears==0);
+    irq.live=false;
+    CHECK(hfi.perfVote(2,2)==kIOReturnSuccess && fw.sleeps>=1 && fw.msgqClears>=1 && hfi.stats().polls>=1);
+    irq.live=true;
+    if(timeout) {
+        fw.scripts[A830_HFI_H2F_GX_BW_PERF_VOTE].drop=true;
+        const unsigned sleeps=fw.sleeps;
+        CHECK(hfi.perfVote(3,3)==kIOReturnTimeout && hfi.failure().reason==A830ReasonTimeout && fw.sleeps==sleeps);
+    }
+    CHECK(lockState.violations==0 && !lockState.held);
+}
+
 /* Knob mapping (ARCHITECTURE 3.6) and the gmu-window binding (byte offset = 4 * dword - 0x37000). */
 static void testHelpers()
 {
@@ -886,6 +933,7 @@ int main()
     testPerfVote();
     testWrap();
     testDebugQueue();
+    testInterruptWait(true);
     /* The annibale profile. */
     adreno830_profile_value=A830ProfileAnnibale;
     testAnnibaleStart(A830HfiLayoutLinux);
@@ -894,6 +942,7 @@ int main()
     testAnnibaleVotes();
     testAnnibaleClear();
     testLateDrain();
+    testInterruptWait(false);
     // C5: real queue/doorbell and real matching ACK consumed, then the unmodified timeout path. No pre-queue fake.
     {
         A830Hfi h;boot(h);CHECK(h.start(annibaleTables,1,2)==0);h.qualification(true);
@@ -951,6 +1000,7 @@ int main()
     std::printf("PASS: A830Hfi queues, wrap and 0xFAFAFAFA padding, whole-header ACK match, v5 answers, F2H handling (reason "
                 "16/22), 1 s timeout, NMI and CM3 exits, M1-M9 encodings, perf/slumber votes, dbg drain under the lock "
                 "(design); 4-entry perf table, no M7, M9 {1,1,2}, strict FEATURE_CTRL and short ACKs, bit 0/2 poll clear, "
-                "bus-only votes, major version, 3 s late drain (annibale) (%u checks)\n",checks);
+                "bus-only votes, major version, 3 s late drain (annibale); answers woken by 336 with no poll step and no "
+                "waiter clear, polled again while 336 is off (both profiles, W-025) (%u checks)\n",checks);
     return 0;
 }

@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: MIT */
-/* host-test: A830Gmu.cpp A830GmuFirmware.cpp NativeAdrenoGmuMemory.cpp NativeAdrenoMemory.cpp platform/sm8750/Sm8750Rpmh.c
+/* host-test: A830Gmu.cpp A830GmuFirmware.cpp NativeAdrenoGmuMemory.cpp NativeAdrenoMemory.cpp platform/sm8750/Sm8750Rpmh.c tests/A830HostSched.cpp
  * A830Gmu over a GMU register model keyed by the physical addresses ARCHITECTURE 4.7.3-4.7.9, 4.4.2, 4.12.3 and 4.17 write
  * down (an oracle independent of A830Regs.h): B1-B8 with the real gen80000_gmu.bin (A830_GMU_FW, else a synthetic image of the
  * same layout), the fatal conditions ARCHITECTURE 10 keeps and the residues it records, OOB reference counting, the GX
  * confirmation that never touches GX, the counters, force-off in KGSL order, RSCC sleep/wake with GENERAL_9, slumber S2-S9,
  * the IFPC helpers, the CX timer seed, the 336/337 top halves, bottom half and storm guard, attach/re-enable, the poll mode,
  * the MMIO adapter and the temporary DRV-2 GX vote, all in the design profile; then the annibale profile of A830Profile.h
- * (kernel-sequences 4.6 and section 14 rows 6, 16-22): masked-and-polled interrupts in its order, the RSC woken when it is
- * asleep at the cold boot with the request restored, GENERAL_11 recorded, every TCM word read back, AHB_FENCE_RANGE_0
+ * (kernel-sequences 4.6 and section 14 rows 6, 16-22): interrupts masked in its order, opened after B8 (W-025), the RSC woken
+ * when it is asleep at the cold boot with the request restored, GENERAL_11 recorded, every TCM word read back, AHB_FENCE_RANGE_0
  * 0x80C808C0, the 500 ms HFI limit, no CX timer seed, the strictly read-back AHB timeouts; each against the design. */
 #include "XnuMemoryFixture.h"
 #include "A830Gmu.h"
@@ -329,7 +329,7 @@ int main()
         const long b1=indexOf('w',SYSRESET,0,1);
         CHECK(b1>=0 && indexOf('w',CLR,b1,0xffffffff)>b1);
         const long b2=indexOf('w',CLR,b1,0xffffffff);
-        CHECK(indexOf('w',AO_CLR,b2,0xffffffff)>b2 && R(MASK)==0xFF7F7FF9 && R(AO_MASK)==0xFFFFFFD6);
+        CHECK(indexOf('w',AO_CLR,b2,0xffffffff)>b2 && R(MASK)==0xFF7F7FF8 && R(AO_MASK)==0xFFFFFFD6);
         CHECK(indexOf('w',MASK,0)>b2 && indexOf('w',AO_MASK,0)>indexOf('w',AO_CLR,0));
         /* B4: TCMs hold the image's words, the main code is in DDR, the ITCM check matched. */
         CHECK(R(ITCM)==0x10007F80 && R(ITCM+4)==0x105 && R(ITCM+8)==0x145 && R(ITCM+12)==0x159);
@@ -761,14 +761,25 @@ int main()
         CHECK(gmu.attachInterrupts(ops)==kIOReturnSuccess && gmu.interruptsWired()==3 && gmu.interruptsOff()==0);
         CHECK(irq.attached.size()==2 && irq.attached[0]==336 && irq.attached[1]==337 && adreno830_status.irq_off==0);
         CHECK(gmu.attachInterrupts(ops)==kIOReturnBusy);
-        /* bit1 SIDEMSGQ, bit2 DBGQ and a pending OOB ack: CLR is 0x00808006 whatever is set; the ack bit stays. */
+        /* bit1 SIDEMSGQ, bit2 DBGQ and a pending OOB ack: CLR is 0x00808007 whatever is set; the ack bit stays. */
+        uint32_t seq0=0,seq=0;
+        CHECK(gmu.hfiSeq(&seq0));
         R(INFO)=(1u<<1)|(1u<<2)|(1u<<31);
         const size_t from=m.log.size();
         A830Gmu::hfiIrq(&gmu);
-        CHECK(indexOf('w',CLR,from,0x00808006)>0 && countOf('w',CLR,0x00808006)==1 && R(INFO)==(1u<<31));
+        CHECK(indexOf('w',CLR,from,0x00808007)>0 && countOf('w',CLR,0x00808007)==1 && R(INFO)==(1u<<31));
         CHECK(irq.kicks==1 && m.drains==0 && m.locks==0);   /* nothing but the interrupt registers in the top half */
+        CHECK(gmu.hfiSeq(&seq) && seq==seq0+1);              /* every opened bit wakes the HFI waiters */
         gmu.gmuWork();
         CHECK(m.drains==1 && m.locks==1 && m.unlocks==1 && m.faults==0 && publishes==0);
+        /* MSGQ alone (W-025): cleared and the HFI waiters woken; nothing for gmuWork (the answer is the waiter's to pop). */
+        R(INFO)=A830_GMU2HOST_MSGQ;
+        A830Gmu::hfiIrq(&gmu);
+        CHECK(R(INFO)==0 && irq.kicks==1 && gmu.hfiSeq(&seq) && seq==seq0+2);
+        gmu.gmuWork();
+        CHECK(m.drains==1 && m.faults==0);
+        /* the wait: a moved sequence or a passed deadline returns at once (the threaded wait is test_a830hfi's model) */
+        CHECK(gmu.hfiWait(seq0,UINT64_MAX) && gmu.hfiWait(seq,0));
         /* bit23 alone: recorded. */
         R(INFO)=1u<<23;
         A830Gmu::hfiIrq(&gmu);gmu.gmuWork();
@@ -788,10 +799,11 @@ int main()
         /* No progress 64 times in a row (a bit the clear cannot clear): device-side mask, SPI disabled, irq_off bit1. */
         m.sticky_info=1u<<2;R(INFO)=1u<<2;
         for(unsigned i=0;i<63;++i)A830Gmu::hfiIrq(&gmu);
-        CHECK(irq.disabled.empty() && R(MASK)==0xFF7F7FF9);
+        CHECK(irq.disabled.empty() && R(MASK)==0xFF7F7FF8);
         A830Gmu::hfiIrq(&gmu);
         CHECK(irq.disabled.size()==1 && irq.disabled[0]==336 && R(MASK)==0xffffffff && (adreno830_status.irq_off&2));
         CHECK(gmu.interruptsOff()==1 && (gmu.report().warnings&A830GmuWarnStorm) && gmu.report().storms==1);
+        CHECK(!gmu.hfiSeq(&seq) && !gmu.hfiWait(seq,UINT64_MAX));   /* 336 off: the HFI polls */
         const unsigned published=publishes;
         gmu.gmuWork();
         CHECK(publishes==published+1);
@@ -808,7 +820,7 @@ int main()
         /* Re-enable after recovery. */
         boot(other);
         CHECK(other.reenableInterrupts()==kIOReturnSuccess && irq.enabled.size()==1 && irq.enabled[0]==336);
-        CHECK(other.interruptsOff()==0 && !(adreno830_status.irq_off&2) && R(MASK)==0xFF7F7FF9);
+        CHECK(other.interruptsOff()==0 && !(adreno830_status.irq_off&2) && R(MASK)==0xFF7F7FF8);
         checks+=17;
     }
     /* 337: watchdog (masked at once, fatal), FENCE_ERR (status recorded), AHB error (recorded), storm. */
@@ -954,7 +966,9 @@ int main()
         CHECK(b1>=0 && am>b1 && m.log[am+1].op=='w' && m.log[am+1].phys==MASK && m.log[am+1].value==0xffffffff);
         CHECK(m.log[am+2].op=='w' && m.log[am+2].phys==AO_CLR && m.log[am+2].value==0xffffffff);
         CHECK(m.log[am+3].op=='w' && m.log[am+3].phys==CLR && m.log[am+3].value==0xffffffff);
-        CHECK(countOf('w',MASK,0xFF7F7FF9)==0 && countOf('w',AO_MASK,0xFFFFFFD6)==0 && R(MASK)==0xffffffff && R(AO_MASK)==0xffffffff);
+        /* W-025: the run masks open once, at the end of B8 (below); the B2 writes are all ones. */
+        CHECK(countOf('w',MASK,0xFF7F7FF8)==1 && countOf('w',AO_MASK,0xFFFFFFD6)==1 && R(MASK)==0xFF7F7FF8 &&
+              R(AO_MASK)==0xFFFFFFD6);
         /* B3: RSC asleep at the boot: status read, REQ read, REQ|BIT1, ACK, SEQ_BUSY, REQ back to 0x4 (BIT1 was ours),
          * all before the firmware. */
         const long status=indexOf('r',RSC_STATUS0,am),req=indexOf('r',RSCC_REQ,status),wake=indexOf('w',RSCC_REQ,req,6);
@@ -973,16 +987,23 @@ int main()
         const long release=indexOf('w',SYSRESET,b6,0),clear=indexOf('w',CLR,release,0xffffffff);
         const long mask=indexOf('w',MASK,clear,0xffffffff),hfi=indexOf('w',HFI_INIT,mask,1);
         CHECK(release>b6 && clear>release && mask==clear+1 && hfi==mask+1 && r.boots==1 && r.init_result==0x100);
-        /* Interrupts: nothing attached, both lines polled by choice (no irq_off status bit); the poll finds bit15. */
+        /* ... and the run masks after HFI_CTRL_STATUS said ready, GMU2HOST first (W-025). */
+        const long open=indexOf('w',MASK,hfi,0xFF7F7FF8),aoOpen=indexOf('w',AO_MASK,hfi,0xFFFFFFD6);
+        CHECK(open>hfi && aoOpen==open+1);
+        /* Interrupts (W-025): both lines attached as in the design; the top halves take bit15 and the watchdog bite, the
+         * 1 Hz poll reads nothing while they are live. */
         irq=decltype(irq){};
-        CHECK(gmu.attachInterrupts(ops)==kIOReturnSuccess && irq.attached.empty() && gmu.interruptsOff()==3 &&
-              gmu.interruptsWired()==0 && r.polled==3 && adreno830_status.irq_off==0);
+        CHECK(gmu.attachInterrupts(ops)==kIOReturnSuccess && irq.attached.size()==2 && gmu.interruptsOff()==0 &&
+              gmu.interruptsWired()==3 && adreno830_status.irq_off==0);
         CHECK(gmu.attachInterrupts(ops)==kIOReturnBusy && gmu.reenableInterrupts()==kIOReturnSuccess && irq.enabled.empty());
+        const size_t polledFrom=m.log.size();
+        CHECK(gmu.pollFatal()==kIOReturnSuccess && m.log.size()==polledFrom);
         R(INFO)=(1u<<15)|(1u<<2);
-        CHECK(gmu.pollFatal()==kIOReturnSuccess && m.faults==1 && m.fault_reason==A830ReasonGmuFault && R(INFO)==0 &&
-              m.drains==1 && irq.kicks==0);
+        A830Gmu::hfiIrq(&gmu);gmu.gmuWork();
+        CHECK(m.faults==1 && m.fault_reason==A830ReasonGmuFault && R(INFO)==0 && m.drains==1 && irq.kicks==1);
         R(AO_STATUS)=1u;
-        CHECK(gmu.pollFatal()==kIOReturnSuccess && m.faults==2 && R(AO_STATUS)==0);
+        A830Gmu::aoIrq(&gmu);gmu.gmuWork();
+        CHECK(m.faults==2 && R(AO_STATUS)==0 && irq.kicks==2);
         checks+=19;
     }
     {
@@ -1139,7 +1160,8 @@ int main()
     CHECK(memory.release()==kIOReturnSuccess && fixture.live.empty());
     std::printf("PASS: A830 GMU over a register model with %s gen80000_gmu.bin: B1-B8 and its fatal/recorded conditions, OOB and "
                 "GX confirmation, force-off in KGSL order, RSCC/GENERAL_9, slumber S2-S9, IFPC helpers, CX timer seed, 336/337 "
-                "top/bottom halves and storm guard, DRV-2 GX vote (design); masked-and-polled GMU interrupts, RSC wake at boot, "
+                "top/bottom halves and storm guard, MSGQ waking the HFI waiters, DRV-2 GX vote (design); GMU interrupts "
+                "masked at B2, opened after B8 and attached (W-025), RSC wake at boot, "
                 "GENERAL_11, TCM read-back, fence 0x80C808C0, 500 ms HFI, no CX seed, read-back AHB timeouts (annibale) (%u "
                 "groups of checks)\n",have_real?"the PKX110":"a synthetic",checks);
 }
