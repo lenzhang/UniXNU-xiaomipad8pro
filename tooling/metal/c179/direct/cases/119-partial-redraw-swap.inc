@@ -783,16 +783,18 @@ bool subtest2A_inplaceTextureUpdates(id<MTLDevice> device, id<MTLLibrary> shader
             const auto beforeReplace = readStats();
             [layer replaceRegion:MTLRegionMake2D(0, 0, R.w, R.h) mipmapLevel:0
                        withBytes:green.data() bytesPerRow:R.w * 4];
-            const auto afterReplace = readStats();
-            if (optimized && afterReplace.blits <= beforeReplace.blits) {
-                fprintf(stderr, "dm119 [2A] FAIL: UBWC replaceRegion did not run GPU copy_color (blits %u -> %u)\n",
-                        beforeReplace.blits, afterReplace.blits);
-                ok = false;
-            }
             {
+                // The UBWC upload is a 2D copy queued in command order (W-023); the readback
+                // waits for it as the texture's writer, then copies out on the 2D engine too.
                 std::vector<uint32_t> readback(R.w * R.h, 0u);
                 [layer getBytes:readback.data() bytesPerRow:R.w * 4
                      fromRegion:MTLRegionMake2D(0, 0, R.w, R.h) mipmapLevel:0];
+                const auto afterReplace = readStats();
+                if (optimized && afterReplace.blits <= beforeReplace.blits) {
+                    fprintf(stderr, "dm119 [2A] FAIL: UBWC replaceRegion did not run GPU copy_color (blits %u -> %u)\n",
+                            beforeReplace.blits, afterReplace.blits);
+                    ok = false;
+                }
                 if (readback != green) {
                     fprintf(stderr, "dm119 [2A] FAIL: opt=%d replaceRegion readback stale (got=0x%08x want=0x%08x)\n",
                             optimized, readback[0], kGreen1);
