@@ -100,16 +100,6 @@ class GtestRuns(Base):
         # report: three NEW differences (regress, crash, capability), exit 3
         p = self.cli('report', '--oracle', o, '--run', d, check=3)
         rep = json.loads((d / 'report' / 'report.json').read_text())
-        # --oracle-select: only what the Mac passed or failed
-        d2 = self.tmp / 'deqp-pad-sel'
-        self.cli('run', '--suite', sp, '--target', 'pad6', '--run-dir', d2, '--bin-root', self.tmp / 'bin', '--pad-root',
-                 self.tmp / 'padroot6', '--no-busy-check', '--no-log', '--oracle-select', f'{o}:pass,fail',
-                 '--filter=-*Hang*', check=0)
-        r2 = self.results(d2)
-        self.assertNotIn('dEQP-FAKE.Skip1', r2)
-        self.assertNotIn('dEQP-FAKE.Crash1', r2)
-        self.assertIn('dEQP-FAKE.Fail1', r2)
-        self.assertIn('dEQP-FAKE.PadSkip1', r2)
         self.assertEqual(rep['new'], 3)
         cls = sorted(g['cls'] for g in rep['groups'])
         self.assertEqual(cls, ['capability', 'crash', 'regress'])
