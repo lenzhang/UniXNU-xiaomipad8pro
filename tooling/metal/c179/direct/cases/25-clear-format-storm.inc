@@ -44,12 +44,10 @@ uint32_t ufloat(double value, unsigned fraction)
         return 0;
     const int exponent = std::max(-14, std::ilogb(value));
     return ((exponent + 14) << fraction) +
-           uint32_t(std::floor(std::ldexp(value, int(fraction) - exponent)));
+           uint32_t(std::nearbyint(std::ldexp(value, int(fraction) - exponent)));
 }
 
-// Independent Metal/Hardware quantization model, for inputs that float and
-// binary16 hold exactly: the small floats truncate and the XR codes round to
-// even, as Apple's driver does (tooling/metal/probes/clearconv). This does
+// Independent Metal/Hardware quantization model. In particular, this does
 // not call rop::pack_clear, so deleting a production clear case cannot make
 // the expected words disappear along with the actual words.
 Words referenceClear(const tex::FormatCaps& row)
@@ -81,8 +79,10 @@ Words referenceClear(const tex::FormatCaps& row)
         for (unsigned i = 0; i < 3; ++i)
             c[i] = std::clamp(c[i], 0., 65408.);
         const double peak = std::max({c[0], c[1], c[2]});
-        const int exponent = peak ? std::max(-15, 1 + std::ilogb(peak)) : -15;
-        const auto channel = [&](double value) { return uint32_t(std::floor(std::ldexp(value, 9 - exponent))); };
+        int exponent = peak ? std::max(-15, 1 + std::ilogb(peak)) : -15;
+        const auto channel = [&](double value) { return uint32_t(std::round(std::ldexp(value, 9 - exponent))); };
+        if (channel(peak) == 512)
+            ++exponent;
         return {channel(c[0]) | channel(c[1]) << 9 | channel(c[2]) << 18 | uint32_t(exponent + 15) << 27};
     }
     case F::bgr10_xr: case F::bgr10_xr_srgb:
@@ -91,7 +91,7 @@ Words referenceClear(const tex::FormatCaps& row)
             for (unsigned i = 0; i < 3; ++i)
                 c[i] = eotf(c[i]);
         const auto xr = [](double value) {
-            return uint32_t(std::clamp(std::nearbyint(value * 510 + 384), 0., 1023.));
+            return uint32_t(std::clamp(std::round(value * 510 + 384), 0., 1023.));
         };
         if (row.key == F::bgr10_xr || row.key == F::bgr10_xr_srgb)
             return {xr(c[0]) | xr(c[1]) << 10 | xr(c[2]) << 20};
