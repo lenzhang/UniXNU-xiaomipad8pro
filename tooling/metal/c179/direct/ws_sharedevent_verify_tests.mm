@@ -431,7 +431,7 @@ void testSurfaceScheduleTrace(id<MTLCommandQueue> queue, id<MTLTexture> attachme
         const auto end = (gpu_timing::mock_counter_now() - gpu_timing::counter_frequency * 8 / 1000)
             & (gpu_timing::counter_period - 1);
         gpu_timing::record({.retired = {{end, end, 0}}});
-    }];
+    } link:nullptr];
     [writer __waitUntilScheduledAsync:^(id<MTLCommandBuffer>) { dispatch_semaphore_signal(scheduled); }];
     auto tail = [queue commandBuffer];
     MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
