@@ -36,8 +36,10 @@ MUTANTS = [
      "        if (!resolves_plane(next, plane))\n"
      "            return false;"),
     ("a packed resolve plane is ignored", E,
-     "    return tiler::pass_detail::resolves(attachment.store) && (attachment.resolve_mask & (1u << plane)) != 0;",
-     "    return tiler::pass_detail::resolves(attachment.store);"),
+     "    return tiler::pass_detail::resolves(attachment.store) &&\n"
+     "        ((attachment.resolve_mask & (1u << plane)) != 0 ||\n"
+     "         (plane == 1 && bool(attachment.stencil_resolve.storage.buffer)));\n",
+     "    return tiler::pass_detail::resolves(attachment.store);\n"),
     ("a resolving pass cannot stay open", E,
      "    bool open = encoder.visibility_queries_.empty() && !encoder.pending_barrier_scope_;\n",
      "    bool open = encoder.visibility_queries_.empty() && !encoder.pending_barrier_scope_;\n"
@@ -87,6 +89,101 @@ MUTANTS = [
     ("written buffer slots do not store", "gfx/DirectGraphicsPipeline.cpp",
      "    if (stage.writes || writes_textures(stage.resources))\n        return true;\n    if (stage.no_memory_writes)",
      "    if (stage.no_memory_writes)"),
+    # Resolve-surface identity: every same_surface field compared on resolve destinations.
+    ("resolve surface BO is ignored", E,
+     "    return a.buffer.gpu_address() == b.buffer.gpu_address() && a.offset == b.offset && a.length == b.length;\n",
+     "    return a.offset == b.offset && a.length == b.length;\n"),
+    ("resolve surface offset is ignored", E,
+     "    return a.buffer.gpu_address() == b.buffer.gpu_address() && a.offset == b.offset && a.length == b.length;\n",
+     "    return a.buffer.gpu_address() == b.buffer.gpu_address() && a.length == b.length;\n"),
+    ("resolve surface length is ignored", E,
+     "    return a.buffer.gpu_address() == b.buffer.gpu_address() && a.offset == b.offset && a.length == b.length;\n",
+     "    return a.buffer.gpu_address() == b.buffer.gpu_address() && a.offset == b.offset;\n"),
+    ("resolve row pitch is ignored", E,
+     " || a.row_pitch != b.row_pitch",
+     ""),
+    ("resolve layer stride is ignored", E,
+     " || a.layer_stride != b.layer_stride",
+     ""),
+    ("resolve tiling is ignored", E,
+     "a.tiled != b.tiled || a.layer_bytes != b.layer_bytes",
+     "a.layer_bytes != b.layer_bytes"),
+    ("resolve layer extent is ignored", E,
+     " || a.layer_bytes != b.layer_bytes",
+     ""),
+    ("resolve flags presence is ignored", E,
+     " || a.flags.has_value() != b.flags.has_value()",
+     ""),
+    ("resolve flags BO is ignored", E,
+     "same_view(a.flags->storage, b.flags->storage)",
+     "(a.flags->storage.offset == b.flags->storage.offset && a.flags->storage.length == b.flags->storage.length)"),
+    ("resolve flags offset is ignored", E,
+     "same_view(a.flags->storage, b.flags->storage)",
+     "(a.flags->storage.buffer.gpu_address() == b.flags->storage.buffer.gpu_address() && "
+     "a.flags->storage.length == b.flags->storage.length)"),
+    ("resolve flags length is ignored", E,
+     "same_view(a.flags->storage, b.flags->storage)",
+     "(a.flags->storage.buffer.gpu_address() == b.flags->storage.buffer.gpu_address() && "
+     "a.flags->storage.offset == b.flags->storage.offset)"),
+    ("resolve flags view is ignored", E,
+     "same_view(a.flags->storage, b.flags->storage) && ",
+     ""),
+    ("resolve flags row pitch is ignored", E,
+     " && a.flags->row_pitch == b.flags->row_pitch",
+     ""),
+    ("resolve flags layer stride is ignored", E,
+     "a.flags->row_pitch == b.flags->row_pitch &&\n"
+     "                        a.flags->layer_stride == b.flags->layer_stride",
+     "a.flags->row_pitch == b.flags->row_pitch"),
+    # A later draw that binds an earlier resolve target (or its flag plane).
+    ("later draws may bind an earlier resolve target", E,
+     "            return may_store(draw.pipeline.pipeline_) || binds_attachment(into.pass_, draw, true);",
+     "            return may_store(draw.pipeline.pipeline_) || binds_attachment(into.pass_, draw);"),
+    ("earlier resolve targets are not checked", E,
+     "            if (!resolve_targets)\n                continue;\n",
+     "            continue;\n"),
+    ("resolve target memory is not checked", E,
+     "                if (overlap(bound, range(surface.storage)) ||\n"
+     "                    (surface.flags && overlap(bound, range(surface.flags->storage))))\n"
+     "                    return true;\n",
+     "                if (surface.flags && overlap(bound, range(surface.flags->storage)))\n"
+     "                    return true;\n"),
+    ("resolve target flags are not checked", E,
+     "                if (overlap(bound, range(surface.storage)) ||\n"
+     "                    (surface.flags && overlap(bound, range(surface.flags->storage))))\n"
+     "                    return true;\n",
+     "                if (overlap(bound, range(surface.storage)))\n"
+     "                    return true;\n"),
+    # Packed Z24S8 resolve and store planes.
+    ("a packed separate stencil resolve is ignored", E,
+     "        ((attachment.resolve_mask & (1u << plane)) != 0 ||\n"
+     "         (plane == 1 && bool(attachment.stencil_resolve.storage.buffer)));\n",
+     "        ((attachment.resolve_mask & (1u << plane)) != 0);\n"),
+    ("a packed resolve surface ignores the separate stencil destination", E,
+     "    return attachment.stencil_resolve.storage.buffer ? attachment.stencil_resolve : attachment.resolve;\n",
+     "    return attachment.resolve;\n"),
+    ("an earlier second resolve plane is not repeated", E,
+     "    for (unsigned plane = 0; plane < attachment_planes(into); ++plane) {",
+     "    for (unsigned plane = 0; plane < 1u; ++plane) {"),
+    ("the merged pass drops the later stencil resolve target", E,
+     "    into.stencil_resolve = next.stencil_resolve;\n",
+     ""),
+    ("the merged pass keeps the earlier resolve mask", E,
+     "    into.resolve_mask = next.resolve_mask;\n",
+     ""),
+    ("a packed store plane is ignored", E,
+     "    return !packed_planes(attachment) ? plane == 0 : (attachment.store_mask & (1u << plane)) != 0;",
+     "    return !packed_planes(attachment) ? plane == 0 : true;"),
+    # The merged pass's union of store and resolve bits.
+    ("the merged pass drops the later resolve bit", E,
+     "        resolve = resolve || resolves_plane(next, plane);\n",
+     ""),
+    ("the merged pass drops the union store mask", E,
+     "        into.store_mask = uint8_t(store_mask);\n",
+     "        into.store_mask = next.store_mask;\n"),
+    ("a stored plane is left out of the union store mask", E,
+     "        if (stored)\n            store_mask |= 1u << plane;\n",
+     "        if (stored)\n            store_mask |= 0u;\n"),
 ];
 
 
