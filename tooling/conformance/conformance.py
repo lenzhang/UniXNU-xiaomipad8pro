@@ -1332,6 +1332,8 @@ def cmd_status(args):
 
 
 def main(argv=None):
+    if sys.version_info < (3, 12):  # tarfile extraction filters
+        raise SystemExit(f'conformance.py needs Python 3.12 or later (this is {sys.version.split()[0]}); set CONFORMANCE_PYTHON')
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest='cmd', required=True)
 

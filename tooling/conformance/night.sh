@@ -11,13 +11,15 @@
 # suites that open windows), CONFORMANCE_RUN_ARGS (run only, e.g.
 # "--env VAR=VALUE"), CONFORMANCE_TAG (run folder suffix, default "night"), CONFORMANCE_STOP_ON_STOP=1 (a resumable stop
 # ends the sequence instead of moving on: daytime, so that one wait limit is not followed by another), and the runner's own
-# (CONFORMANCE_SSH, CONFORMANCE_LOCK_DIR, ...).
+# (CONFORMANCE_SSH, CONFORMANCE_LOCK_DIR, ...). CONFORMANCE_PYTHON: a Python 3.12 or later (default python3 on PATH).
 set -u
 PAD=${1:?usage: night.sh PAD WORK [SUITE ...]}
 W=${2:?usage: night.sh PAD WORK [SUITE ...]}
 shift 2
 CF=$(cd "$(dirname "$0")" && pwd)
 SPECS=${CONFORMANCE_SUITES:-$CF/suites}
+PY=${CONFORMANCE_PYTHON:-python3}
+"$PY" -c 'import sys; sys.exit(sys.version_info < (3, 12))' 2>/dev/null || { echo "night: $PY is not Python 3.12 or later (set CONFORMANCE_PYTHON)"; exit 2; }
 SUITES=${*:-metalmatrix dawn-end2end angle-gles2 angle-gles3 angle-end2end glcts-gl41 vk-cts-sel1}
 read -r -a EXTRA <<< "${CONFORMANCE_NIGHT_ARGS---max-hold-min 0}"
 read -r -a RUNX <<< "${CONFORMANCE_RUN_ARGS-}"
@@ -29,7 +31,7 @@ for s in $SUITES; do
   SEL=()
   [ "$s" = vk-cts-sel1 ] && SEL=(--oracle-select "$O:pass,fail")   # MoltenVK's NotSupported two thirds stay out
   echo "night: $s on $PAD (oracle $O, run $R)"
-  python3 "$CF/conformance.py" run --suite "$SPECS/$s.json" --target "$PAD" --run-dir "$R" --bin-root "$W/bin" \
+  "$PY" "$CF/conformance.py" run --suite "$SPECS/$s.json" --target "$PAD" --run-dir "$R" --bin-root "$W/bin" \
     --max-wait-min 30 ${EXTRA[@]+"${EXTRA[@]}"} ${RUNX[@]+"${RUNX[@]}"} ${SEL[@]+"${SEL[@]}"}
   rc=$?
   if [ $rc -eq 4 ]; then echo "night: GUI-DOWN during $s: stopping (see $R/GUI-DOWN)"; exit 4; fi
@@ -38,14 +40,14 @@ for s in $SUITES; do
     if [ "${CONFORMANCE_STOP_ON_STOP:-0}" = 1 ]; then printf 'night: %s\n' "${summary[@]}"; exit $rc; fi
     continue
   fi
-  python3 "$CF/conformance.py" report --oracle "$O" --run "$R" --expectations "$CF/expectations/$s.txt" > /dev/null
+  "$PY" "$CF/conformance.py" report --oracle "$O" --run "$R" --expectations "$CF/expectations/$s.txt" > /dev/null
   rrc=$?
   if [ $rrc -eq 3 ]; then
-    python3 "$CF/conformance.py" triage --suite "$SPECS/$s.json" --target "$PAD" --run-dir "$R" --max-wait-min 30 \
+    "$PY" "$CF/conformance.py" triage --suite "$SPECS/$s.json" --target "$PAD" --run-dir "$R" --max-wait-min 30 \
       ${EXTRA[@]+"${EXTRA[@]}"}
     trc=$?
     if [ $trc -eq 4 ]; then echo "night: GUI-DOWN during triage of $s: stopping"; exit 4; fi
-    python3 "$CF/conformance.py" report --oracle "$O" --run "$R" --expectations "$CF/expectations/$s.txt" > /dev/null
+    "$PY" "$CF/conformance.py" report --oracle "$O" --run "$R" --expectations "$CF/expectations/$s.txt" > /dev/null
     rrc=$?
   fi
   summary+=("$s: $( [ $rrc -eq 3 ] && echo NEW differences || echo no new differences ) -> $R/report/report.md")
