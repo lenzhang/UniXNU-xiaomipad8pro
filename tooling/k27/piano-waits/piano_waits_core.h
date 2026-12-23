@@ -581,10 +581,10 @@ pw_out_begin(struct pw_out *o)
 
 /*
  * Whether a line of len bytes may still go out; once one did not fit, none does (the count goes to the "more" line).
- * threads: the threads the line stands for.
+ * nthreads: the threads the line stands for.
  */
 static inline bool
-pw_take(struct pw_out *o, size_t len, uint64_t threads)
+pw_take(struct pw_out *o, size_t len, uint64_t nthreads)
 {
 	if (!o->capped && o->lines < PW_MAX_LINES && (uint64_t)o->bytes + len + 1 <= PW_MAX_BYTES) {
 		o->lines++;
@@ -593,7 +593,7 @@ pw_take(struct pw_out *o, size_t len, uint64_t threads)
 	}
 	o->capped = true;
 	o->more_lines++;
-	o->more_threads += threads;
+	o->more_threads += nthreads;
 	return false;
 }
 

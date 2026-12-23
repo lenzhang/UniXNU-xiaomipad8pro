@@ -32,7 +32,7 @@ index ceae8e6..4dd1df3 100644
  EXPORT_MD_DIR = arm64
 diff --git a/osfmk/arm64/piano_waits.c b/osfmk/arm64/piano_waits.c
 new file mode 100644
-index 0000000..790a4a0
+index 0000000..7c94f36
 --- /dev/null
 +++ b/osfmk/arm64/piano_waits.c
 @@ -0,0 +1,435 @@
@@ -57,7 +57,7 @@ index 0000000..790a4a0
 + *   kern/turnstile.c:3293 kdp_turnstile_traverse_inheritor_chain thread / workq / port at the end       pw_turnstile_owner:182
 + *   kern/turnstile.c:205 turnstile_get_type                      TURNSTILE_SYNC_IPC                     pw_turnstile_owner:182
 + *   kern/waitq.c:728 waitq_held (on our copy)                    "locked", as kdp reports it            pw_port_owner:138
-+ *   arm64/machine_routines.c:4376 ml_nofault_copy                the read that cannot fault             pw_read:81
++ *   arm64/machine_routines.c:4376 ml_nofault_copy                the read that cannot fault             pw_read:80
 + *   bsd/kern/kern_proc.c:1700 proc_name_kdp                      name of a live task                    pw_task_name:121
 + *   kern/task.c:8195 pid_from_task                               pid of a live task                     pw_task_name:121
 + *   mach/vm_param.h:407 VM_KERNEL_UNSLIDE_OR_PERM                the event as stackshot gives it        pw_event:106
@@ -80,7 +80,7 @@ index 0000000..790a4a0
 + * - kernel frames: only for a thread that is blocked (TH_WAIT without TH_RUN), has no continuation and has a stack; the saved
 + *   state must lie inside [kernel_stack, kernel_stack + kernel_stack_size), every frame record wholly inside it, aligned and
 + *   above the previous one, read by ml_nofault_copy; at most PW_FRAMES. User frames are never read.
-+ * - output: lines are formatted on the stack and passed to emit with no lock held; PW_MAX_LINES / PW_MAX_BYTES, then one
++ * - output: lines are formatted in a static buffer and passed to emit with no lock held; PW_MAX_LINES / PW_MAX_BYTES, then one
 + *   "more" line; PW_MAX_THREADS threads in all. One static fold table (one call at a time: pw_busy).
 + * Nothing is woken and no scheduling state is written: the only writes are our own table and counters.
 + */
@@ -93,7 +93,6 @@ index 0000000..790a4a0
 +#include <kern/waitq.h>
 +#include <kern/turnstile.h>
 +#include <kern/block_hint.h>
-+#include <kern/thread_kernel_state.h>
 +#include <ipc/ipc_port.h>
 +#include <ipc/ipc_space.h>
 +#include <mach/vm_param.h>
@@ -125,11 +124,12 @@ index 0000000..790a4a0
 +	return ml_nofault_copy((vm_offset_t)src, (vm_offset_t)dst, n) == n;
 +}
 +
++/* A signed pointer field at base + offset, as stored: the bytes, stripped, never an authenticated load. */
 +static uint64_t
-+pw_raw(const void *field)
++pw_raw(const void *base, size_t offset)
 +{
 +	uint64_t v;
-+	memcpy(&v, field, sizeof v);           /* the bytes, not an authenticated load */
++	memcpy(&v, (const char *)base + offset, sizeof v);
 +	return VM_KERNEL_STRIP_UPTR(v);
 +}
 +
@@ -191,7 +191,7 @@ index 0000000..790a4a0
 +		return;                        /* dead or in transit: no receiver */
 +	}
 +	t->on_id = p.ip_receiver_name;
-+	if (pw_read(pw_raw(&p.ip_receiver) + offsetof(struct ipc_space, is_task), &task, sizeof task)) {
++	if (pw_read(pw_raw(&p, offsetof(struct ipc_port, ip_receiver)) + offsetof(struct ipc_space, is_task), &task, sizeof task)) {
 +		pw_task_name(VM_KERNEL_STRIP_UPTR(task), t);
 +	}
 +}
@@ -306,7 +306,7 @@ index 0000000..790a4a0
 +static void
 +pw_backtrace(thread_t th, struct pw_thread *t)
 +{
-+	uint64_t lo = th->kernel_stack, hi = lo + kernel_stack_size, ks = pw_raw(&th->machine.kstackptr), raw[PW_FRAMES];
++	uint64_t lo = th->kernel_stack, hi = lo + kernel_stack_size, ks = pw_raw(th, offsetof(struct thread, machine.kstackptr)), raw[PW_FRAMES];
 +	struct arm_kernel_saved_state ss;
 +	if (lo == 0 || ks < lo || ks + sizeof(struct thread_kernel_state) > hi ||
 +	    !pw_read(ks + offsetof(struct thread_kernel_state, machine.ss), &ss, sizeof ss)) {
@@ -385,9 +385,9 @@ index 0000000..790a4a0
 +}
 +
 +static void
-+pw_send(struct pw_out *o, const char *line, size_t len, uint64_t threads, int (*emit)(const char *, void *), void *ctx)
++pw_send(struct pw_out *o, const char *line, size_t len, uint64_t nthreads, int (*emit)(const char *, void *), void *ctx)
 +{
-+	if (!o->stop && pw_take(o, len, threads) && emit(line, ctx)) {
++	if (!o->stop && pw_take(o, len, nthreads) && emit(line, ctx)) {
 +		o->stop = true;
 +	}
 +}
@@ -395,8 +395,9 @@ index 0000000..790a4a0
 +void
 +piano_print_waits(const char *name, int (*emit)(const char *line, void *ctx), void *ctx)
 +{
-+	static struct pw_out o;              /* under pw_busy, like the table */
-+	char line[PW_LINE];
++	static struct pw_out o;              /* the call's state, under pw_busy like the table: off the stack */
++	static char line[PW_LINE];
++	static struct pw_thread t;
 +	int32_t after = -1;
 +	unsigned busy_tries = 0;
 +	if (emit == NULL) {
@@ -443,7 +444,6 @@ index 0000000..790a4a0
 +		o.procs++;
 +		uint64_t now = mach_absolute_time();
 +		queue_iterate(&task->threads, th, thread_t, task_threads) {
-+			struct pw_thread t;
 +			if (o.threads >= PW_MAX_THREADS) {
 +				break;
 +			}
@@ -499,7 +499,7 @@ index 0000000..a94e231
 +#endif /* PIANO_WAITS_H */
 diff --git a/osfmk/arm64/piano_waits_core.h b/osfmk/arm64/piano_waits_core.h
 new file mode 100644
-index 0000000..c40c309
+index 0000000..2bc2c6c
 --- /dev/null
 +++ b/osfmk/arm64/piano_waits_core.h
 @@ -0,0 +1,600 @@
@@ -1086,10 +1086,10 @@ index 0000000..c40c309
 +
 +/*
 + * Whether a line of len bytes may still go out; once one did not fit, none does (the count goes to the "more" line).
-+ * threads: the threads the line stands for.
++ * nthreads: the threads the line stands for.
 + */
 +static inline bool
-+pw_take(struct pw_out *o, size_t len, uint64_t threads)
++pw_take(struct pw_out *o, size_t len, uint64_t nthreads)
 +{
 +	if (!o->capped && o->lines < PW_MAX_LINES && (uint64_t)o->bytes + len + 1 <= PW_MAX_BYTES) {
 +		o->lines++;
@@ -1098,7 +1098,7 @@ index 0000000..c40c309
 +	}
 +	o->capped = true;
 +	o->more_lines++;
-+	o->more_threads += threads;
++	o->more_threads += nthreads;
 +	return false;
 +}
 +
