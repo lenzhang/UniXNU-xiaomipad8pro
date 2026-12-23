@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: MIT */
-// dm-127: 8x MSAA through the Metal objects (W-158). 8x RGBA8 and RGBA16Float
+// dm-129: 8x MSAA through the Metal objects (W-158). 8x RGBA8 and RGBA16Float
 // targets, resolve and store-and-resolve passes, the sample registers in the
 // recorded stream, and the 128-bit format refusal with the 64-bit depth allow.
 
-namespace dm127Fixture {
+namespace dm129Fixture {
 
 std::vector<std::map<uint32_t, uint32_t>> ibRecords()
 {
@@ -17,9 +17,9 @@ std::vector<std::map<uint32_t, uint32_t>> ibRecords()
         std::map<uint32_t, uint32_t> regs;
         for (size_t i = 0; i < words.size();) {
             const bool registers = pkt_is_type4(words[i]);
-            require(registers || pkt_is_type7(words[i]), "dm127 PM4 packet");
+            require(registers || pkt_is_type7(words[i]), "dm129 PM4 packet");
             const size_t count = registers ? type4_pkt_size(words[i]) : type7_pkt_size(words[i]);
-            require(i + 1 + count <= words.size(), "dm127 truncated PM4 packet");
+            require(i + 1 + count <= words.size(), "dm129 truncated PM4 packet");
             if (registers)
                 for (size_t j = 0; j < count; ++j)
                     regs[type4_pkt_offset(words[i]) + uint32_t(j)] = words[i + 1 + j];
@@ -41,14 +41,14 @@ bool hasRegister(const std::vector<std::map<uint32_t, uint32_t>>& streams, uint3
     return false;
 }
 
-} // namespace dm127Fixture
+} // namespace dm129Fixture
 
-static void dm127(id<MTLDevice> device, char** argv)
+static void dm129(id<MTLDevice> device, char** argv)
 {
-    using namespace dm127Fixture;
+    using namespace dm129Fixture;
     auto shaders = library(device, argv[2]);
     auto queue = [device newCommandQueue];
-    require(shaders && queue, "dm127 library and queue");
+    require(shaders && queue, "dm129 library and queue");
     const auto texture = [&](MTLPixelFormat format, NSUInteger samples) {
         auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
                                                                         width:16 height:16 mipmapped:NO];
@@ -73,11 +73,11 @@ static void dm127(id<MTLDevice> device, char** argv)
     for (MTLPixelFormat format : {MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA16Float}) {
         auto msaa = texture(format, 8);
         auto resolved = texture(format, 1);
-        require(msaa && resolved, "dm127 8x target and resolve");
+        require(msaa && resolved, "dm129 8x target and resolve");
         descriptor.colorAttachments[0].pixelFormat = format;
         NSError* error = nil;
         auto pipeline = [device newRenderPipelineStateWithDescriptor:descriptor error:&error];
-        require(pipeline != nil, error.localizedDescription.UTF8String ?: "dm127 8x pipeline");
+        require(pipeline != nil, error.localizedDescription.UTF8String ?: "dm129 8x pipeline");
         for (auto action : {MTLStoreActionMultisampleResolve, MTLStoreActionStoreAndMultisampleResolve}) {
             auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
             pass.colorAttachments[0].texture = msaa;
@@ -86,7 +86,7 @@ static void dm127(id<MTLDevice> device, char** argv)
             pass.colorAttachments[0].storeAction = action;
             auto commands = [queue commandBuffer];
             auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
-            require(encoder != nil, "dm127 8x render encoder");
+            require(encoder != nil, "dm129 8x render encoder");
             [encoder setRenderPipelineState:pipeline];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [encoder endEncoding];
@@ -95,9 +95,9 @@ static void dm127(id<MTLDevice> device, char** argv)
     }
     for (MTLPixelFormat format : {MTLPixelFormatRGBA32Float, MTLPixelFormatRGBA32Uint,
                                   MTLPixelFormatRGBA32Sint})
-        require(texture(format, 8) == nil, "dm127 128-bit format refused at 8x");
-    require(texture(MTLPixelFormatDepth32Float, 8) != nil, "dm127 Depth32Float allowed at 8x");
-    require(texture(MTLPixelFormatRGBA16Float, 8) != nil, "dm127 RGBA16Float allowed at 8x");
+        require(texture(format, 8) == nil, "dm129 128-bit format refused at 8x");
+    require(texture(MTLPixelFormatDepth32Float, 8) != nil, "dm129 Depth32Float allowed at 8x");
+    require(texture(MTLPixelFormatRGBA16Float, 8) != nil, "dm129 RGBA16Float allowed at 8x");
 
     const auto streams = ibRecords();
     bool draw = false;
@@ -108,12 +108,12 @@ static void dm127(id<MTLDevice> device, char** argv)
         require(((state.at(0x8232) >> 0) & 3) == 3 && ((state.at(0x8233) >> 0) & 3) == 3 &&
                 ((state.at(0x8802) >> 0) & 3) == 3 && ((state.at(0x8803) >> 0) & 3) == 3 &&
                 ((state.at(0xb300) >> 0) & 3) == 3 && ((state.at(0xb301) >> 0) & 3) == 3,
-                "dm127 8x sample registers are MSAA_EIGHT");
+                "dm129 8x sample registers are MSAA_EIGHT");
     }
-    require(draw, "dm127 recorded a draw with the 8x sample state");
-    require(hasRegister(streams, 0x88d5, 0x18, 0x18), "dm127 8x GMEM resolve is MSAA_EIGHT");
-    require(hasRegister(streams, 0x88d7, 0x18, 0x18), "dm127 8x backing store keeps eight samples");
+    require(draw, "dm129 recorded a draw with the 8x sample state");
+    require(hasRegister(streams, 0x88d5, 0x18, 0x18), "dm129 8x GMEM resolve is MSAA_EIGHT");
+    require(hasRegister(streams, 0x88d7, 0x18, 0x18), "dm129 8x backing store keeps eight samples");
     require(hasRegister(streams, 0xb2c0, 0xc000, 0xc000) && hasRegister(streams, 0xb2c0, 1u << 18, 1u << 18),
-            "dm127 RGBA16Float 8x A2D resolve selects MSAA_EIGHT and averaging");
-    printf("dm-127: 8x targets, resolve/store-and-resolve, sample registers and the 128-bit refusal\n");
+            "dm129 RGBA16Float 8x A2D resolve selects MSAA_EIGHT and averaging");
+    printf("dm-129: 8x targets, resolve/store-and-resolve, sample registers and the 128-bit refusal\n");
 }
