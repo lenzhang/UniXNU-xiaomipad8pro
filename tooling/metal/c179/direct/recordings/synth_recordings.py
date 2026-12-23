@@ -192,7 +192,7 @@ RECORDINGS = {"vectorkit-fence-every-encoder": vectorkit, "ws-loginwindow": ws_l
 
 
 def main(argv):
-    if len(argv) < 2:
+    if len(argv) < 2 or argv[1].startswith("-"):
         print(__doc__.splitlines()[2], file=sys.stderr)
         return 2
     out = Path(argv[1])
