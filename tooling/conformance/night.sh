@@ -40,14 +40,14 @@ for s in $SUITES; do
     if [ "${CONFORMANCE_STOP_ON_STOP:-0}" = 1 ]; then printf 'night: %s\n' "${summary[@]}"; exit $rc; fi
     continue
   fi
-  "$PY" "$CF/conformance.py" report --oracle "$O" --run "$R" --expectations "$CF/expectations/$s.txt" > /dev/null
+  "$PY" "$CF/conformance.py" report --suite "$SPECS/$s.json" --oracle "$O" --run "$R" --expectations "$CF/expectations/$s.txt" > /dev/null
   rrc=$?
   if [ $rrc -eq 3 ]; then
     "$PY" "$CF/conformance.py" triage --suite "$SPECS/$s.json" --target "$PAD" --run-dir "$R" --max-wait-min 30 \
       ${EXTRA[@]+"${EXTRA[@]}"}
     trc=$?
     if [ $trc -eq 4 ]; then echo "night: GUI-DOWN during triage of $s: stopping"; exit 4; fi
-    "$PY" "$CF/conformance.py" report --oracle "$O" --run "$R" --expectations "$CF/expectations/$s.txt" > /dev/null
+    "$PY" "$CF/conformance.py" report --suite "$SPECS/$s.json" --oracle "$O" --run "$R" --expectations "$CF/expectations/$s.txt" > /dev/null
     rrc=$?
   fi
   summary+=("$s: $( [ $rrc -eq 3 ] && echo NEW differences || echo no new differences ) -> $R/report/report.md")

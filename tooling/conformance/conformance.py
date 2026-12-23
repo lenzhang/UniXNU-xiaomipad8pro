@@ -107,6 +107,21 @@ class Suite:
         self.tolerance = spec.get('tolerance', {})
         self.adapter_rx = re.compile(spec['adapter_from_list']) if spec.get('adapter_from_list') else None
         self.skip_rx = re.compile(spec['skip_marker']) if spec.get('skip_marker') else None
+        # param_index: a parameterized gtest instance is named by its first 60 normalized parameter characters and its
+        # gtest index (its position in the list under SUITE.TEST): Dawn shortens long parameter names at a point that
+        # depends on the adapter name's length, so the full name is not comparable between two GPUs
+        self.param_index = bool(spec.get('param_index'))
+        self.index_of = {}
+
+    def learn_order(self, actual_names):
+        """The gtest index of every listed parameterized instance (param_index specs)."""
+        if self.param_index:
+            seen = collections.Counter()
+            for a in actual_names:
+                head, slash, _ = a.partition('/')
+                if slash:
+                    self.index_of[a] = seen[head]
+                    seen[head] += 1
 
     def learn_adapters(self, list_text):
         """Dawn-style names embed the adapter ("Metal_Apple_M5_Pro_..."): rules that turn every listed adapter into GPU."""
@@ -129,9 +144,13 @@ class Suite:
         return 'percase' if self.kind == 'percase' else 'batch'
 
     def norm(self, actual):
+        n = actual
         for rx, rep in self.normalize_rules:
-            actual = rx.sub(rep, actual)
-        return actual
+            n = rx.sub(rep, n)
+        if self.param_index and actual in self.index_of:
+            head, _, param = n.partition('/')
+            n = f'{head}/{param[:60]}#{self.index_of[actual]}'
+        return n
 
     def group(self, norm):
         if self.kind == 'gtest':
@@ -763,10 +782,7 @@ def select_cases(cases, suite, args):
         # does not support; that drops the overclaim class for those cases, so use it for regression runs)
         odir, _, sts = args.oracle_select.rpartition(':')
         want_st = set(sts.split(','))
-        ost = {}
-        for ln in Path(odir, 'results.jsonl').read_text().splitlines():
-            r = json.loads(ln)
-            ost[r['case']] = r['status']
+        ost = {k: r['status'] for k, r in load_results(odir, side_suite(suite.spec, odir))[0].items()}
         sel = [c for c in sel if ost.get(suite.norm(c)) in want_st]
     for pat in args.filter or []:
         neg = pat.startswith('-')
@@ -859,6 +875,7 @@ def cmd_run(args):
         lo = state.dir / 'list' / 'list.out'
         if lo.exists():
             state.meta['adapters'] = suite.learn_adapters(lo.read_text(errors='replace'))
+        suite.learn_order(cases)
         log(f'{len(cases)} cases on {args.target}' + (f'; adapters {state.meta.get("adapters")}' if suite.adapter_rx else ''))
         sel = select_cases(cases, suite, args)
         pending = collections.deque(c for c in sel if c not in state.done or
@@ -1004,10 +1021,26 @@ def cmd_run(args):
 # report
 
 
-def load_results(run_dir):
+def side_suite(spec, run_dir):
+    """SPEC with the adapter names and the list order RUN_DIR's own listing saw (each side has its own GPU name)."""
+    s = Suite(spec)
+    lo = Path(run_dir, 'list', 'list.out')
+    if lo.exists():
+        s.learn_adapters(lo.read_text(errors='replace'))
+    la = Path(run_dir, 'list-actual.txt')
+    if la.exists():
+        s.learn_order([a for a in la.read_text().split('\n') if a])
+    return s
+
+
+def load_results(run_dir, suite=None):
+    """Records by case id: the id stored at run time, or SUITE's normalization of the actual name (a spec whose
+    normalization changed after the run, e.g. Dawn's truncated parameter names)."""
     st = RunState(run_dir)
+    key = (lambda r: suite.norm(r['actual'])) if suite else (lambda r: r['case'])
     by_case = {}
     for r in st.done.values():
+        r['case'] = key(r)
         by_case[r['case']] = r
     tri = Path(run_dir, 'triage.jsonl')
     solo = collections.defaultdict(list)
@@ -1015,6 +1048,7 @@ def load_results(run_dir):
         for ln in tri.read_text().splitlines():
             if ln.strip():
                 r = json.loads(ln)
+                r['case'] = key(r)
                 solo[r['case']].append(r)
     return by_case, st.meta, solo
 
@@ -1132,18 +1166,21 @@ class Expectations:
 
 
 def cmd_report(args):
-    oracle, ometa, _ = load_results(args.oracle)
-    dev, dmeta, solo = load_results(args.run)
-    spec = dmeta.get('suite_spec') or ometa.get('suite_spec') or {}
-    suite = Suite(spec) if spec else None
+    # case ids are re-made on both sides from the actual names with one spec (--suite, else the run's own), each side
+    # with the adapter names and the list order of its own listing
+    if args.suite:
+        spec = json.loads(Path(args.suite).read_text())
+    else:
+        metas = [json.loads(m.read_text()) for m in (Path(args.run, 'run.json'), Path(args.oracle, 'run.json')) if m.exists()]
+        spec = next((m['suite_spec'] for m in metas if m.get('suite_spec')), {})
+    oracle, ometa, _ = load_results(args.oracle, side_suite(spec, args.oracle) if spec else None)
+    dev, dmeta, solo = load_results(args.run, side_suite(spec, args.run) if spec else None)
+    suite = side_suite(spec, args.run) if spec else None
     exp = Expectations(args.expectations)
     # a case the device listed but did not run (--limit, --oracle-select, a stopped run) is not-run, not absent-device
     listed = set()
     lp = Path(args.run, 'list-actual.txt')
     if suite and lp.exists():
-        lo = Path(args.run, 'list', 'list.out')
-        if lo.exists():
-            suite.learn_adapters(lo.read_text(errors='replace'))
         listed = {suite.norm(a) for a in lp.read_text().split('\n') if a}
     rows = []
     for case in sorted(set(oracle) | set(dev)):
@@ -1268,7 +1305,8 @@ def cmd_triage(args):
     run_id = state.meta['run_id']
     target = make_target(args.target, args.pad_root, args.local_root or str(state.dir / 'target-root'), args.gui_session)
     env = dict(state.meta.get('env') or suite.env)
-    actual_of = {r['case']: r['actual'] for r in state.done.values()}
+    suite = side_suite(suite.spec, state.dir)
+    actual_of = {suite.norm(r['actual']): r['actual'] for r in state.done.values()}   # the report's ids (current spec)
     todo = []
     for g in rep['groups']:
         if g['known'] and not args.include_known:
@@ -1423,6 +1461,7 @@ def main(argv=None):
     p = sub.add_parser('report')
     p.add_argument('--oracle', required=True)
     p.add_argument('--run', required=True)
+    p.add_argument('--suite', help="the suite spec (default: the run's own): case ids are re-made from the actual names")
     p.add_argument('--expectations')
     p.add_argument('--out')
     p.set_defaults(fn=cmd_report)

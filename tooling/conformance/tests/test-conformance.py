@@ -469,6 +469,41 @@ class OtherKinds(Base):
         rep = json.loads((d / 'report' / 'report.json').read_text())
         self.assertEqual([(g['cls'], g['first']) for g in rep['groups']], [('pixel', 'm.PadPixel1')])
 
+    def test_param_index_keys(self):
+        """Dawn cuts a long parameter name at a point that depends on the adapter name's length and appends __<gtest index>:
+        both sides key a parameterized case by its first 60 normalized parameter characters and its index in the list."""
+        long = '_'.join(f'Toggle{i}' for i in range(40))
+        def side(adapter, cut):
+            names = ['T.A/Metal_' + adapter, 'T.B/Metal_' + adapter + '_' + long + '_x', 'T.B/Metal_' + adapter + '_' + long + '_y',
+                     'T.C']
+            return [n if len(n) <= cut else n[:cut] + f'__{names.index(n) - 1}' for n in names]
+        spec = {'name': 'd', 'kind': 'gtest', 'bundle': 'b', 'program': 'p', 'normalize': [['/Metal_(Apple_M5_Pro|Pad_GPU)', '/Metal_GPU']],
+                'param_index': True, 'adapter_from_list': '(?m)^ - "([^"]+)" - '}
+        mac, pad = side('Apple_M5_Pro', 200), side('Pad_GPU', 190)
+        self.assertNotEqual(mac[1:3], pad[1:3])
+        keys = []
+        for names in (mac, pad):
+            s = cf.Suite(spec)
+            s.learn_order(names)
+            keys.append([s.norm(n) for n in names])
+        self.assertEqual(keys[0], keys[1])
+        self.assertEqual(len(set(keys[0])), 4)
+        self.assertEqual(keys[0][0], 'T.A/Metal_GPU#0')
+        self.assertEqual(keys[0][3], 'T.C')
+        # report: the two run directories hold the names as each side ran them; ids are re-made from the run's own spec
+        root = self.tmp / 'param-index'
+        for tag, names, st in (('oracle', mac, 'pass'), ('dev', pad, 'fail')):
+            d = root / tag
+            d.mkdir(parents=True)
+            (d / 'list-actual.txt').write_text('\n'.join(names) + '\n')
+            (d / 'run.json').write_text(json.dumps({'suite_spec': spec}))
+            (d / 'results.jsonl').write_text(''.join(json.dumps({'actual': n, 'case': n, 'shard': 's00001', 'ms': 1, 'detail': '',
+                                                                   'status': st if n == names[2] else 'pass'}) + '\n'
+                                                       for n in names))
+        self.cli('report', '--oracle', root / 'oracle', '--run', root / 'dev', check=3)
+        rep = json.loads((root / 'dev' / 'report' / 'report.json').read_text())
+        self.assertEqual(rep['counts'], {'same': 3, 'regress': 1})
+
 
 class Parsers(unittest.TestCase):
     def test_gtest_skip_marker(self):

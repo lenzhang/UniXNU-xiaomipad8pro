@@ -3,11 +3,19 @@
  "kind": "gtest",
  "bundle": "dawn-end2end",
  "program": "dawn_end2end_tests",
- "list_args": ["--gtest_list_tests"],
- "run_args": ["--gtest_filter=__GTESTFILTER__", "--gtest_color=no", "--gtest_print_time=1"],
+ "list_args": [
+  "--gtest_list_tests"
+ ],
+ "run_args": [
+  "--gtest_filter=__GTESTFILTER__",
+  "--gtest_color=no",
+  "--gtest_print_time=1"
+ ],
  "adapter_from_list": "(?m)^ - \"([^\"]+)\" - ",
  "shard_size": 250,
  "case_timeout": 90,
  "group_depth": 1,
- "log_process": "dawn_end2end_tests"
+ "log_process": "dawn_end2end_tests",
+ "note": "Dawn shortens a parameter name over its length budget and appends __<gtest index>; the cut depends on the adapter name's length, so a parameterized case is compared by its first 60 normalized parameter characters and its gtest index (param_index).",
+ "param_index": true
 }
