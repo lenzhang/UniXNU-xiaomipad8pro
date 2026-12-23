@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: MIT */
 
-// Conformance D14 (Dawn SubgroupsShaderTestsFragment.FragmentSubgroupWithoutPerFragmentInputs G109; the Mac oracle
-// passes it): a fragment function votes as Tint writes subgroupAny(subgroupElect()), and draws. Before: "unsupported:
-// SubgroupOperations; needs AnyOf([[Property(SubgroupStage(Fragment))]])" at pipeline creation. G087's
-// subgroup_invocation_id ([[thread_index_in_simdgroup]]) stays refused "SimdWidth": the translator reads a fragment
-// lane only from 32-lane subgroups, and A830 waves are 64 or 128 lanes wide.
+// Conformance D14 (Dawn SubgroupsShaderTestsFragment.FragmentSubgroupWithoutPerFragmentInputs G109,
+// MaxInterStageShaderVariablesLimitTests.SubgroupInvocationId G087; the Mac oracle passes both): fragment functions
+// with simdgroup built-ins, as Tint writes subgroupAny(subgroupElect()) and subgroup_invocation_id, link and draw.
+// Before: "unsupported: SubgroupOperations; needs AnyOf([[Property(SubgroupStage(Fragment))]])", and for the lane,
+// until air/0067, "unsupported: SimdWidth".
 
 namespace dm141Fixture {
 
@@ -44,18 +44,7 @@ static void dm141(id<MTLDevice> device, char** argv)
     targetDesc.usage = MTLTextureUsageRenderTarget;
     id<MTLTexture> target = [device newTextureWithDescriptor:targetDesc];
     require(target != nil, "dm141 target");
-    {
-        auto* desc = [MTLRenderPipelineDescriptor new];
-        desc.vertexFunction = [lib newFunctionWithName:@"dm141_vs"];
-        desc.fragmentFunction = [lib newFunctionWithName:@"dm141_lane_fs"];
-        desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-        NSError* laneError = nil;
-        id<MTLRenderPipelineState> lane = [device newRenderPipelineStateWithDescriptor:desc error:&laneError];
-        const char* why = laneError.localizedDescription.UTF8String ?: "";
-        printf("dm141 dm141_lane_fs: %s\n", lane ? "created" : why);
-        require(!lane && strstr(why, "SimdWidth"), "dm141 a fragment simdgroup lane needs 32-lane subgroups");
-    }
-    for (const char* fs : {"dm141_elect_fs"}) {
+    for (const char* fs : {"dm141_elect_fs", "dm141_lane_fs"}) {
         auto* desc = [MTLRenderPipelineDescriptor new];
         desc.vertexFunction = [lib newFunctionWithName:@"dm141_vs"];
         desc.fragmentFunction = [lib newFunctionWithName:@(fs)];
