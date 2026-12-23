@@ -118,7 +118,12 @@ inline bool strictLength(const uint8_t *p, const uint8_t *end, size_t &len, size
     uint8_t b = p[1];
     if (b < 0x80) { len = b; header = 2; }
     else if (b == 0x81) { if (end - p < 3 || p[2] < 0x80) return false; len = p[2]; header = 3; }
-    else if (b == 0x82) { if (end - p < 4 || p[2] == 0) return false; len = (size_t)p[2] << 8 | p[3]; if (len < 0x100) return false; header = 4; }
+    else if (b == 0x82) {
+        if (end - p < 4 || p[2] == 0) return false;
+        len = (size_t)p[2] << 8 | p[3];
+        if (len < 0x100) return false;
+        header = 4;
+    }
     else return false;
     return len <= (size_t)(end - p) - header;
 }
@@ -165,7 +170,8 @@ inline bool lockScreenOpens(const Dict *d, int64_t &value) {
     value = g["GracePeriod"].n;
     return true;
 }
-// loginwindow -[LWKeybagSupport gracePeriod]: 0 when the dictionary or the int value is missing (CFNumberGetValue kCFNumberIntType).
+// loginwindow -[LWKeybagSupport gracePeriod]: 0 when the dictionary or the int value is missing (CFNumberGetValue,
+// kCFNumberIntType).
 inline int64_t loginwindowGracePeriod(const Dict *d) {
     Dict g;
     if (!mkbGracePeriod(d, g) || !g.count("GracePeriod")) return 0;
@@ -281,7 +287,11 @@ public:
         ++wired;
         return kIOReturnSuccess;
     }
-    IOReturn complete(IODirection direction) { assert(direction == kIODirectionIn && wired > 0); --wired; ++completes; return kIOReturnSuccess; }
+    IOReturn complete(IODirection direction) {
+        assert(direction == kIODirectionIn && wired > 0);
+        --wired; ++completes;
+        return kIOReturnSuccess;
+    }
     IOByteCount writeBytes(IOByteCount offset, const void *p, IOByteCount n) {
         if (!wired || offset > length || n > length - offset) return 0;
         if (shortCopy && n) --n;
@@ -560,11 +570,14 @@ int main() {
         assert(reader::libaks(u8(mac), mac.size(), macDict) && reader::strict(u8(mac), mac.size(), macItems));
         assert(macItems.size() == 9 && macDict.size() == 11);
         assert(macDict.at("GracePeriod").n == reader::kIntMax && macDict.at("MaxUnlockAttempts").n == 10);
-        assert(macDict.at("BackOffDelay").n == 5 && macDict.at("ConfigFlags").n == 1 && macDict.at("PasscodeGeneration").type == 'N');
+        assert(macDict.at("BackOffDelay").n == 5 && macDict.at("ConfigFlags").n == 1);
+        assert(macDict.at("PasscodeGeneration").type == 'N');
         assert(macDict.at("EscrowPasscodePeriod").n == 604800 && macDict.at("EscrowTokenPeriod").n == 172800);
-        assert(macDict.at("UserUUID").type == 'D' && macDict.at("UserUUID").d.size() == 16 && macDict.at("GroupUUID").d.size() == 16);
+        assert(macDict.at("UserUUID").type == 'D' && macDict.at("UserUUID").d.size() == 16);
+        assert(macDict.at("GroupUUID").type == 'D' && macDict.at("GroupUUID").d.size() == 16);
         assert(!macDict.at("InactivityRebootEnabled").b && !macDict.at("OnenessAutomaticMode").b);
-        assert(reader::keybagdHasUuid(&macDict) && reader::coreCdpHasGeneration(&macDict) && reader::loginwindowFlagsFound(&macDict));
+        assert(reader::keybagdHasUuid(&macDict) && reader::coreCdpHasGeneration(&macDict));
+        assert(reader::loginwindowFlagsFound(&macDict));
         assert(!reader::loginwindowMigrates(&macDict, false) && !reader::screenLockEnabled(&macDict));
         assert(reader::sysadminctlStatus(&macDict) == "off" && reader::securityPrivacyScreenLockOff(&macDict));
         // The parsers discriminate: a non-minimal INTEGER passes libaks (as 0) but not the strict reader, and a key length in the
@@ -572,8 +585,10 @@ int main() {
         std::string loose = unhex("310a3008" "0c026770" "02020000"), longKey = unhex("310a3008" "0c81026770" "020100");
         reader::Dict d1, d2;
         std::map<std::string, std::string> s1, s2;
-        assert(reader::libaks(u8(loose), loose.size(), d1) && d1.at("GracePeriod").n == 0 && !reader::strict(u8(loose), loose.size(), s1));
-        assert(reader::libaks(u8(longKey), longKey.size(), d2) && d2.size() == 2 && !reader::strict(u8(longKey), longKey.size(), s2));
+        assert(reader::libaks(u8(loose), loose.size(), d1) && d1.at("GracePeriod").n == 0);
+        assert(!reader::strict(u8(loose), loose.size(), s1));
+        assert(reader::libaks(u8(longKey), longKey.size(), d2) && d2.size() == 2);
+        assert(!reader::strict(u8(longKey), longKey.size(), s2));
 
         // The reply as libaks receives it: user id -3 (MKBGetDeviceConfigurations), the caller's 0x8000 bytes, unprepared.
         uint64_t uid[1] = {(uint64_t)-3};
@@ -598,7 +613,8 @@ int main() {
         int64_t shown = -1;
         assert(!reader::lockScreenOpens(today, shown) && reader::lockScreenOpens(&ours, shown) && shown == 0);
         assert(reader::loginwindowGracePeriod(today) == 0 && reader::loginwindowGracePeriod(&ours) == 0);
-        for (bool done : {false, true}) assert(reader::loginwindowMigrates(today, done) == reader::loginwindowMigrates(&ours, done));
+        for (bool done : {false, true})
+            assert(reader::loginwindowMigrates(today, done) == reader::loginwindowMigrates(&ours, done));
         assert(!reader::loginwindowFlagsFound(&ours));
         assert(reader::screenLockEnabled(today) && reader::screenLockEnabled(&ours));
         assert(reader::sysadminctlStatus(today) == "immediate" && reader::sysadminctlStatus(&ours) == "immediate");
@@ -639,7 +655,8 @@ int main() {
         exact.length = 11;
         IOExternalMethodArguments e{uid, 1, nullptr, 0, nullptr, 0, &exact, 0};
         assert(client->externalMethod(31, &e) == kIOReturnSuccess && e.structureOutputDescriptorSize == 11);
-        assert(exact.prepares == 1 && exact.completes == 1 && !exact.wired && hex(exact.bytes, 11) == "31093007" "0c026770" "020100");
+        assert(exact.prepares == 1 && exact.completes == 1 && !exact.wired);
+        assert(hex(exact.bytes, 11) == "31093007" "0c026770" "020100");
         IOMemoryDescriptor shortOol;
         shortOol.length = 10;
         memset(shortOol.bytes, 0xaa, 16);
@@ -731,9 +748,11 @@ int main() {
             ("no complete", [("out->complete(kIODirectionIn);", "", 0)]),
             ("short copy accepted", [("if (written != n) return kIOReturnIOError;", "(void)written;", 0)]),
             ("no descriptor bound", [("if (n > out->getLength()) return kIOReturnNoSpace;", "", 0)]),
-            ("no in-band bound", [("if (!args->structureOutput || n > args->structureOutputSize)", "if (!args->structureOutput)", 0)]),
+            ("no in-band bound", [("if (!args->structureOutput || n > args->structureOutputSize)",
+                                   "if (!args->structureOutput)", 0)]),
             ("encoder failure ignored", [("rc = n ? writeOutput(args, der, n) : kIOReturnNoSpace;",
-                                          "rc = n ? writeOutput(args, der, n) : kIOReturnSuccess;", 0), ("uint8_t der[16];", "uint8_t der[8];", 0)]),
+                                          "rc = n ? writeOutput(args, der, n) : kIOReturnSuccess;", 0),
+                                         ("uint8_t der[16];", "uint8_t der[8];", 0)]),
             ("request shape unchecked", [(shape, "if (args->scalarInputCount > 2) { rc = kIOReturnBadArgument; break; }", 1)]),
         ]
         survivors = []

@@ -30,13 +30,14 @@
 //   84 op 0x1a aks_fv_sidp_status               struct out: DER SEQUENCE{ OCTET STRING(21 zero bytes) }, the unprovisioned SIDP
 //            status the SEP returns; Setup Assistant's init gate treats every rc but 0/0xe00002e6 as bad security state. The
 //            other fv ops of the multiplexer (0x11 owner-exists, 0x1c, 7/8/0xc/0xd the FileVault stash path) stay refused.
-//   31       aks_get_configuration                 scalar in: user id; struct out: DER SET{ SEQUENCE{ UTF8String "gp", INTEGER 0 } }
-//            (UniXNU-piano). MobileKeyBag builds the GracePeriod dictionary from it; the Lock Screen settings extension force-unwraps
-//            that value and traps without it. Only the grace period is described, as 0 ("require the password immediately"): the
-//            value loginwindow, sysadminctl and MKBScreenLockEnabled already act on when the configuration is missing, the
-//            strictest one, and fixed (aks_set_configuration, 30, stays refused: there is no SEP to verify who changes it). No
-//            other key: no config flags (loginwindow keeps its own migration decision), no unlock-attempt limit or backoff (this
-//            service counts no attempts), no escrow periods, no keybag user/group identity, no passcode generation.
+//   31       aks_get_configuration                 scalar in: user id; struct out: DER SET{ SEQUENCE{ "gp", INTEGER 0 } }
+//            (UniXNU-piano). MobileKeyBag builds the GracePeriod dictionary from it; the Lock Screen settings extension
+//            force-unwraps that value and traps without it. Only the grace period is described, as 0 ("require the password
+//            immediately"): the value loginwindow, sysadminctl and MKBScreenLockEnabled already act on when the configuration
+//            is missing, the strictest one, and fixed (aks_set_configuration, 30, stays refused: there is no SEP to verify who
+//            changes it). No other key: no config flags (loginwindow keeps its own migration decision), no unlock-attempt
+//            limit or backoff (this service counts no attempts), no escrow periods, no keybag user/group identity, no passcode
+//            generation.
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 extern "C" void native_keyevents_open_refused(void);
