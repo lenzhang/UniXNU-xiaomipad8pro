@@ -286,16 +286,19 @@ inline void append_queue_summary(StatsLine& line, std::span<const StageRecord> r
         }
         line.percentiles(interval.name, percentiles(values));
     }
-    const auto counts = [&](const char* name, auto field) {
+    // A plain loop, not a lambda: UBSan names a lambda's type by its unmapped source path, which the
+    // bundle path check refuses.
+    static constexpr struct {
+        const char* name;
+        uint32_t StageRecord::*field;
+    } counts[] = {{"passes", &StageRecord::passes}, {"draws", &StageRecord::draws}, {"jobs", &StageRecord::jobs}};
+    for (const auto& count : counts) {
         values.clear();
         for (const auto& record : records)
-            values.push_back(record.*field);
+            values.push_back(record.*count.field);
         const auto p = percentiles(values);
-        line.append(" %s=%llu,%llu", name, U(p.p50), U(p.max));
-    };
-    counts("passes", &StageRecord::passes);
-    counts("draws", &StageRecord::draws);
-    counts("jobs", &StageRecord::jobs);
+        line.append(" %s=%llu,%llu", count.name, U(p.p50), U(p.max));
+    }
     line.append(" scheduled_before_gpu_done=%llu scheduled_after_gpu_done=%llu", U(before), U(after));
 }
 
