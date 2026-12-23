@@ -209,7 +209,7 @@ extern "C" int piano_direct_stats_format(char* out, size_t size)
         dstats::stats_token(label, sizeof(label), queue ? queue.label.UTF8String : nullptr, "none");
         emit("queue", [&](dstats::StatsLine& line) {
             line.append(" queue=%llu label=%s", U(entry.id), label);
-            dstats::append_queue_summary(line, records, recorded, ring->capacity(), ticksToMicros);
+            dstats::append_queue_summary(line, records, recorded, ring->dropped(), ring->capacity(), ticksToMicros);
         });
     }
     emit("schedule", [&](dstats::StatsLine& line) {

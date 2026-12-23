@@ -11,6 +11,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -61,8 +62,15 @@ public:
             return;
         const uint64_t index = head_.fetch_add(1, std::memory_order_relaxed);
         Slot& slot = storage->slots[index & (storage->capacity - 1)];
-        const uint32_t sequence = slot.sequence.load(std::memory_order_relaxed) | 1;
-        slot.sequence.store(sequence, std::memory_order_relaxed);
+        // Claim the slot (even -> odd). A writer a whole ring ahead still in it keeps it: this
+        // record is dropped and counted rather than interleaved with that one.
+        uint32_t sequence = slot.sequence.load(std::memory_order_relaxed);
+        if ((sequence & 1) ||
+            !slot.sequence.compare_exchange_strong(sequence, sequence + 1, std::memory_order_relaxed)) {
+            dropped_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        ++sequence;
         std::atomic_thread_fence(std::memory_order_release);
         for (unsigned i = 0; i < stage_count; ++i)
             slot.at[i].store(record.at[i], std::memory_order_relaxed);
@@ -102,6 +110,9 @@ public:
         return head;
     }
 
+    // Records not kept because their slot was still being written (a writer a ring ahead).
+    uint64_t dropped() const noexcept { return dropped_.load(std::memory_order_relaxed); }
+
     size_t capacity() const noexcept
     {
         const Storage* storage = storage_.load(std::memory_order_acquire);
@@ -140,6 +151,7 @@ private:
 
     std::atomic<Storage*> storage_{nullptr};
     std::atomic<uint64_t> head_{0};
+    std::atomic<uint64_t> dropped_{0};
 };
 
 // Percentiles of one interval over a window, in microseconds (nearest-rank).
@@ -201,13 +213,15 @@ public:
         if (size_)
             out_[0] = '\0';
     }
-    template <class... Args>
-    void append(const char* format, Args... args)
+    __attribute__((format(printf, 2, 3))) void append(const char* format, ...)
     {
         if (length_ < 0)
             return;
         const bool fits = size_t(length_) < size_;
-        const int n = std::snprintf(fits ? out_ + length_ : nullptr, fits ? size_ - size_t(length_) : 0, format, args...);
+        va_list args;
+        va_start(args, format);
+        const int n = std::vsnprintf(fits ? out_ + length_ : nullptr, fits ? size_ - size_t(length_) : 0, format, args);
+        va_end(args);
         length_ = n < 0 ? n : length_ + n;
     }
     void percentiles(const char* name, const Percentiles& p)
@@ -243,7 +257,7 @@ inline void stats_token(char* out, size_t size, const char* text, const char* fa
 // The queue line's body (after the line prefix): window, intervals, counts, schedule order.
 // ticks_to_us converts mach ticks; records come from StageRing::snapshot.
 inline void append_queue_summary(StatsLine& line, std::span<const StageRecord> records, uint64_t recorded,
-                                 size_t capacity, double ticks_to_us)
+                                 uint64_t dropped, size_t capacity, double ticks_to_us)
 {
     using U = unsigned long long;
     uint64_t gpu_clock = 0, errors = 0, before = 0, after = 0, first = UINT64_MAX, last = 0;
@@ -260,8 +274,8 @@ inline void append_queue_summary(StatsLine& line, std::span<const StageRecord> r
         last = std::max(last, record.at[stage_completed]);
     }
     const double window = first < last ? double(last - first) * ticks_to_us / 1e6 : 0.0;
-    line.append(" capacity=%llu recorded=%llu records=%llu window_s=%.3f gpu_clock=%llu errors=%llu",
-                U(capacity), U(recorded), U(records.size()), window, U(gpu_clock), U(errors));
+    line.append(" capacity=%llu recorded=%llu dropped=%llu records=%llu window_s=%.3f gpu_clock=%llu errors=%llu",
+                U(capacity), U(recorded), U(dropped), U(records.size()), window, U(gpu_clock), U(errors));
     for (const auto& interval : stage_intervals) {
         values.clear();
         for (const auto& record : records) {
