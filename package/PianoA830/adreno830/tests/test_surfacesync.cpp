@@ -126,7 +126,7 @@ void boot()
         [](void *,unsigned,const ArmSmmu4KStream *) {return kIOReturnSuccess;},
         [](void *,unsigned,const ArmSmmu4KStream *,size_t) {return kIOReturnSuccess;},
         [](void *,unsigned,const ArmSmmu4KStream *,size_t) {return kIOReturnSuccess;},
-        [](void *,unsigned) {return kIOReturnSuccess;},false};
+        [](void *,unsigned) {return kIOReturnSuccess;}};
     static NativeAdrenoSmmuBinding binding;
     binding={&programmer,&context,0,A830SmmuModel::cb(0),routes,2};
     EXPECT(!g->vm.attachPaged(binding,1000));

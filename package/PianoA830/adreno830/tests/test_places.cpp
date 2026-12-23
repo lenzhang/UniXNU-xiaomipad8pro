@@ -133,7 +133,7 @@ struct Shell {
             [](void *,unsigned,const ArmSmmu4KStream *) -> IOReturn {return kIOReturnUnsupported;},
             [](void *,unsigned,const ArmSmmu4KStream *,size_t) -> IOReturn {return kIOReturnSuccess;},
             [](void *,unsigned,const ArmSmmu4KStream *,size_t) -> IOReturn {return kIOReturnSuccess;},
-            [](void *,unsigned) -> IOReturn {return kIOReturnUnsupported;},false};
+            [](void *,unsigned) -> IOReturn {return kIOReturnUnsupported;}};
         for(uint32_t &reg:cp.regs)reg=0;
         std::memset(cp.ring,0,sizeof cp.ring);std::memset(cp.fences,0,sizeof cp.fences);
         cp.ends.clear();cp.issued=0;cp.done=0;

@@ -214,7 +214,7 @@ static void importParkResume()
         [](void *,unsigned,const ArmSmmu4KStream *) {return kIOReturnSuccess;},
         [](void *,unsigned,const ArmSmmu4KStream *,size_t) {return kIOReturnSuccess;},
         [](void *,unsigned,const ArmSmmu4KStream *,size_t) {return kIOReturnSuccess;},
-        [](void *,unsigned) {return kIOReturnSuccess;},false};
+        [](void *,unsigned) {return kIOReturnSuccess;}};
     const NativeAdrenoSmmuBinding binding{&programmer,&smmuContext,0,A830SmmuModel::cb(0),routes,2};
     CHECK(!vm.attachPaged(binding,1000));
     CHECK(!vm.reserveWindow(0,0x100000) && !vm.reserveWindow(0x4000000,0xC00000));
@@ -378,7 +378,7 @@ static void importParkCycles()
         [](void *,unsigned,const ArmSmmu4KStream *) {return kIOReturnSuccess;},
         [](void *,unsigned,const ArmSmmu4KStream *,size_t) {return kIOReturnSuccess;},
         [](void *,unsigned,const ArmSmmu4KStream *,size_t) {return kIOReturnSuccess;},
-        [](void *,unsigned) {return kIOReturnSuccess;},false};
+        [](void *,unsigned) {return kIOReturnSuccess;}};
     const NativeAdrenoSmmuBinding binding{&programmer,&smmuContext,0,A830SmmuModel::cb(0),routes,2};
     CHECK(!vm.attachPaged(binding,1000));
     CHECK(!vm.reserveWindow(0,0x100000) && !vm.reserveWindow(0x4000000,0xC00000));
