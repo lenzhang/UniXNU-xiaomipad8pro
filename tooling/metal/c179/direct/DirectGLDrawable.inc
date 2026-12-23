@@ -393,8 +393,10 @@ __attribute__((visibility("hidden")))
 - (int)signalSharedEvent:(id)event value:(uint64_t)value operation:(uint64_t)operation
 {
     (void)operation;
-    if ([event respondsToSelector:@selector(setSignaledValue:)])
+    if ([event respondsToSelector:@selector(setSignaledValue:)]) {
+        directrecord::InternalSignal internal;
         [(id<MTLSharedEvent>)event setSignaledValue:value];
+    }
     return kIOReturnSuccess;
 }
 @end

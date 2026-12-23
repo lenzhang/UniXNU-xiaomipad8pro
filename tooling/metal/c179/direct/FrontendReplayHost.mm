@@ -579,7 +579,9 @@ private:
             } else if (op == "ctt") {
                 id<MTLTexture> src = get(m(1)), dst = get(m(2));
                 if (!src || !dst) { ++c_.missingRefs; return; }
-                const MTLSize size = MTLSizeMake(std::min(src.width, dst.width), std::min(src.height, dst.height), 1);
+                NSUInteger w = std::min(src.width, dst.width), h = std::min(src.height, dst.height);
+                if (m(3) && m(4)) { w = std::min<NSUInteger>(w, m(3)); h = std::min<NSUInteger>(h, m(4)); }
+                const MTLSize size = MTLSizeMake(w, h, 1);
                 [b copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:size
                          toTexture:dst destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
             } else if (op == "cbt" || op == "ctb") {
@@ -587,20 +589,23 @@ private:
                 id<MTLBuffer> buffer = get(toTexture ? m(1) : m(2));
                 id<MTLTexture> texture = get(toTexture ? m(2) : m(1));
                 if (!buffer || !texture) { ++c_.missingRefs; return; }
+                // Optional OFF PITCH W H (recorded); a synthetic line without them copies the whole texture.
                 const uint64_t bpe = bytesPerElement(texture.pixelFormat);
-                const uint64_t row = texture.width * bpe;
-                uint64_t height = texture.height;
-                if (row * height > buffer.length)
-                    height = buffer.length / std::max<uint64_t>(row, 1);
-                if (!height) return;
-                const MTLSize size = MTLSizeMake(texture.width, height, 1);
+                const uint64_t width = m(5) ? std::min<uint64_t>(m(5), texture.width) : texture.width;
+                uint64_t height = m(6) ? std::min<uint64_t>(m(6), texture.height) : texture.height;
+                const uint64_t row = std::max<uint64_t>(m(4), width * bpe);
+                const uint64_t offset = std::min<uint64_t>(m(3), buffer.length);
+                if (row * height > buffer.length - offset)
+                    height = (buffer.length - offset) / std::max<uint64_t>(row, 1);
+                if (!height || !width) return;
+                const MTLSize size = MTLSizeMake(width, height, 1);
                 if (toTexture)
-                    [b copyFromBuffer:buffer sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:row * height
+                    [b copyFromBuffer:buffer sourceOffset:offset sourceBytesPerRow:row sourceBytesPerImage:row * height
                            sourceSize:size toTexture:texture destinationSlice:0 destinationLevel:0
                     destinationOrigin:MTLOriginMake(0, 0, 0)];
                 else
                     [b copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-                            sourceSize:size toBuffer:buffer destinationOffset:0 destinationBytesPerRow:row
+                            sourceSize:size toBuffer:buffer destinationOffset:offset destinationBytesPerRow:row
                 destinationBytesPerImage:row * height];
             } else if (op == "mips") {
                 id<MTLTexture> texture = get(m(1));

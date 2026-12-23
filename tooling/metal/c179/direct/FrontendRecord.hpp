@@ -27,7 +27,8 @@
 //   E vt SLOT TEX | E ft SLOT TEX | E draw PRIM START COUNT INSTANCES
 //   E drawi PRIM COUNT INDEXTYPE IBUF IOFF INSTANCES
 //   E ufence FENCE STAGES | E wfence FENCE STAGES | E use RES USAGE | E useheap HEAP
-//   E fill BUF OFF LEN | E cbb SRC SOFF DST DOFF LEN | E ctt SRC DST | E cbt BUF TEX | E ctb TEX BUF | E mips TEX
+//   E fill BUF OFF LEN | E cbb SRC SOFF DST DOFF LEN | E ctt SRC DST [W H] | E cbt BUF TEX [OFF PITCH W H]
+//   E ctb TEX BUF [OFF PITCH W H] | E mips TEX                     (blit fences carry STAGES 0)
 //   E cpso CPSO | E cbuf SLOT BUF OFF | E ctex SLOT TEX | E cbytes SLOT LEN | E dispatch GX GY GZ TX TY TZ
 //   E end
 //   signal CB EVENT VALUE | wait CB EVENT VALUE                    encodeSignalEvent / encodeWaitForEvent

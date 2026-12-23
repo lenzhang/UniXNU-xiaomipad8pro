@@ -6,7 +6,7 @@
 # command buffers total / failed (with the failure-detail histogram), display holds taken / ended / failed, swaps
 # shown / dropped, merged passes and pass-end reasons, GPU submissions, transient peak, credit waits, tile bytes.
 #
-# usage: frontend-replay.sh RECORDING TREE [--fast] [--keep DIR] [--expect 'NAME OP VALUE' ...]
+# usage: frontend-replay.sh RECORDING TREE [--fast] [--keep DIR] [--record-to DIR] [--expect 'NAME OP VALUE' ...]
 #   RECORDING  a .pfr file, or synthetic:NAME (recordings/synth_recordings.py: vectorkit-fence-every-encoder,
 #              ws-loginwindow)
 #   TREE       a source tree built with the producer recipe (TREE/out/metal-unified/pure-direct/NativeAdrenoMetal.bundle
@@ -15,6 +15,8 @@
 #              speaks TREE's ABI); the replay host and the analyzer are this checkout's.
 #   --fast     do not pace commits by their recorded time stamps
 #   --expect   e.g. 'merged_passes>0', 'gpu_submissions<=60', 'holds_failed==0' (analyze-frontend-replay.py)
+#   --record-to DIR  arm TREE's front-end recorder (DirectFrontRecord.inc) for the replay itself: DIR receives the
+#              recording the front end makes of the replayed calls (the round-trip check of the recorder)
 # Exit 0 only when the replay ran, no command buffer failed and every expectation holds.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -27,11 +29,13 @@ tree=$(cd "$2" && pwd) || exit 2
 shift 2
 fast=
 keep=
+record_to=
 expects=()
 while [ "$#" -gt 0 ]; do
     case $1 in
         --fast) fast=--fast; shift ;;
         --keep) keep=$2; shift 2 ;;
+        --record-to) record_to=$2; shift 2 ;;
         --expect) expects+=(--expect "$2"); shift 2 ;;
         *) echo "unknown argument $1" >&2; exit 2 ;;
     esac
@@ -91,6 +95,14 @@ xcrun clang++ -target "$arch-apple-macos14.0" -O2 -std=c++20 -fobjc-arc -Wall -W
     -o "$out/$host" >>"$out/build.log" 2>&1 || { tail -20 "$out/build.log"; echo "REPLAY GATE FAIL: replay host build"; exit 1; }
 codesign --force --sign - --timestamp=none "$out/$host" 2>/dev/null
 
+record_env=()
+if [ -n "$record_to" ]; then
+    mkdir -p "$record_to" || exit 1
+    record_to=$(cd "$record_to" && pwd)
+    program=$(head -1 "$recording" | tr ' ' '\n' | sed -n 's/^program=//p')
+    echo "seconds=120 max_mb=64" >"$record_to/piano-frontend-record.${program:-unknown}"
+    record_env=(PIANO_FRONTEND_RECORD_DIR="$record_to")
+fi
 # The front end's 10 s batch line (transient peak, credit waits) goes to the unified log only.
 log stream --style compact --level default \
     --predicate "process == \"$host\" AND subsystem == \"com.unixnu.piano.direct\"" >"$out/unified.log" 2>/dev/null &
@@ -104,7 +116,7 @@ env -u PIANO_DIRECT_UCHE_BARRIER -u PIANO_METAL_DIRECT -u PIANO_METAL_DIRECT_COM
     -u PIANO_DIRECT_TRACE_TRIGGER -u PIANO_DIRECT_TRACE_OUTPUT -u PIANO_FRONTEND_RECORD_DIR \
     DYLD_INSERT_LIBRARIES="$out/phase3-iokit.dylib" \
     PIANO_PHASE3_HOST_TMP="$out/tmp/" CFFIXED_USER_HOME="$out/home" TMPDIR="$out/tmp/" NATIVE_METAL_NO_SHADER_CACHE=1 \
-    TU_DARWIN_VIRTGPU=0 PIANO_METAL_DIRECT_STATS=1 FRONTEND_REPLAY_STATS_TAIL=1 \
+    TU_DARWIN_VIRTGPU=0 PIANO_METAL_DIRECT_STATS=1 FRONTEND_REPLAY_STATS_TAIL=1 ${record_env[@]+"${record_env[@]}"} \
     "$out/$host" "$bundle" "$build/src/piano-direct-a830/render/DirectRenderTests.metallib" "$recording" $fast \
     >"$out/replay.log" 2>&1
 rc=$?
