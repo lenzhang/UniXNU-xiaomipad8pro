@@ -122,6 +122,19 @@ class AtWork {
   bool on_ = false;
 };
 
+// The guard's charging reason: the pack current PianoPower reads (+ charging), from 100 mA (the AC balance's deadband,
+// piano-cpufreq-ac-deadband-ma) until it is under 50, so that a taper at the line does not start the guard over and over. No
+// reading is no charging: the battery's own guard holds warm without one.
+class Charging {
+ public:
+  static constexpr int32_t kOnMa = 100, kOffMa = 50;
+  bool update(bool valid, int32_t ma) { return on_ = valid && ma >= (on_ ? kOffMa : kOnMa); }
+  bool on() const { return on_; }
+
+ private:
+  bool on_ = false;
+};
+
 // PianoPower's battery reading (the pack temperature for the 48 C guard, the pack current): at least once a second in every state,
 // cool or warm, at rest or at work, whatever the ADC reads. It comes with every sweep but the 5 ms trip polls, and a second after
 // the last one in any case, on an exact deadline (Wake: the kernel's timer leeway does not move it); a pass up to 5 ms before that

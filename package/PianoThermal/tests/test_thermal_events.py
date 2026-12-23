@@ -62,6 +62,7 @@ MUTANTS = {
     'no guard for the GPU at work': (D, 'atWork_.on() || gpuAtWork_.on() ||', 'atWork_.on() ||', 'gpu'),
     'the fixed level has no guard': (D, '!loadEvents_ || atWork_.on() || gpuAtWork_.on() ||',
                                      '(governing_ && (!loadEvents_ || atWork_.on() || gpuAtWork_.on())) ||', 'fixed'),
+    'no guard while charging (the code before review P1-4)': (D, 'gpuAtWork_.on() || charging_.on() ||', 'gpuAtWork_.on() ||', 'charging'),
     'no guard for an unproven path': (D, 'return !irq::hookView().trusted || ', 'return ', 'off rest'),
     'no guard for a sensor without a reading': (D, '|| !monitor_.allFresh() ||', '||', 'readings'),
     'no guard for a reached trip': (D, 'reached_.any() || path.crossed}', 'false}', 'lost off'),

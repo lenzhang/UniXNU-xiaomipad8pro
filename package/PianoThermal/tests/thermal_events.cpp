@@ -222,8 +222,8 @@ static volatile uint32_t gFastWords[kDomains];
 
 // ------------------------------------------------------------------------------------------------------------- the service
 struct Board {                               // the ADC round's snapshot and PianoPower's reading
-  int32_t adcMilli = 32000, packMilli = 32000;
-  bool adcValid = true, packValid = true;
+  int32_t adcMilli = 32000, packMilli = 32000, packMa = -150;   // the pack current: + charging
+  bool adcValid = true, packValid = true, packMaValid = true;
 };
 static Board gBoard;
 
@@ -342,6 +342,7 @@ class PianoThermal {
   uint64_t battAtNs_ = 0;
   int32_t battChargeMilli_ = 0;
   bool battChargeValid_ = false, battSweep_ = false;
+  Charging charging_;
   ActivityCadence loadCadence_;
   cpuicc::Demand cpuIccDemand_;
   SleepPlan sleep_;
@@ -696,6 +697,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     battAtNs_ = now;
     battChargeValid_ = gBoard.packValid;
     battChargeMilli_ = gBoard.packMilli;
+    charging_.update(gBoard.packMaValid, gBoard.packMa);
     ++packReads_;
   }
   int32_t milli = 0;
@@ -1406,6 +1408,58 @@ static void testResidual()
   CHECK(worst[0] <= kRestBound + kPass && worst[1] <= kRestBound + kPass && worst[2] <= kToday + kPass);
 }
 
+// Review P1-4 (c): charging is work. With 1.5 A into the pack the guard runs at rest, so a zone that passes 85 C on a line that
+// died unnoticed is acted on as under load; the guard ends within PianoPower's second and its first period once the current falls
+// under 50 mA (a taper between 50 and 100 mA keeps it).
+static void testCharging()
+{
+  uint64_t worst = 0;
+  unsigned measured = 0;
+  for (unsigned phase = 0; phase < 40; ++phase) {
+    World w(7900 + phase, false);
+    gBoard.packMa = 1500;
+    const unsigned c = 2 + phase % 2, z = w.rng() % kMap[c].count;
+    const uint64_t dead = nowNs() + 1500 * kMs + w.rng() % 3000 * kMs, start = dead + w.rng() % 2000 * kMs;
+    uint64_t crossed = 0, acted = 0;
+    bool trusted = true;
+    w.script = [&](uint64_t at) {
+      if (at >= dead)
+        for (auto &k : w.model.ctl) k.deliver = false;
+      const int32_t t = at < start ? 830 : std::min(900, 830 + int32_t((at - start) / (10 * kMs)));   // 10 C/s
+      w.model.ctl[c].temp[z] = t;
+      if (!crossed && t >= 850) crossed = at, trusted = w.machine.trusted();
+    };
+    w.onSweep = [&](Sweep) {
+      if (!crossed || acted || w.thermal->monitor_.deci(c, z) < 850) return;
+      acted = nowNs();
+      CHECK(w.thermal->policy_.state() >= State::warm);
+      w.end = nowNs();
+    };
+    w.go(30 * kSec);
+    CHECK(crossed && acted);
+    if (!trusted) continue;
+    worst = std::max(worst, acted - crossed);
+    ++measured;
+  }
+  // the guard's own time: on with the current, off after it
+  World w(7950, false);
+  const uint64_t t0 = nowNs(), on = t0 + 3 * kSec, taper = on + 10 * kSec, off = taper + 5 * kSec;
+  unsigned guards[3] = {};
+  uint64_t lastGuard = 0;
+  w.script = [&](uint64_t at) { gBoard.packMa = at < on ? -150 : at < taper ? 1500 : at < off ? 70 : 20; };
+  w.onSweep = [&](Sweep why) {
+    if (why != Sweep::guard) return;
+    const uint64_t at = nowNs();
+    ++guards[at < on ? 0 : at < off ? 1 : 2];
+    lastGuard = at;
+  };
+  w.go(25 * kSec);
+  std::printf("  charging, interrupts lost, 40 phases (%u not yet known dead): 85 C acted on after at most %.1f ms; %.1f guard sweeps/s "
+              "while charging, the last %.0f ms after the current fell\n", measured, worst / 1e6, guards[1] / 15.0, lastGuard > off ? (lastGuard - off) / 1e6 : 0.0);
+  CHECK(measured > 20 && worst <= kToday + kPass);
+  CHECK(guards[0] == 0 && guards[1] >= 15 * 8 && guards[2] && lastGuard <= off + kSec + 113 * kMs);
+}
+
 // The GPU at work and no core: the guard runs, so a zone beside it that passes its trip on a dead line is acted on as before. The
 // guard ends with the GPU's work.
 static void testLostUnderGpu()
@@ -1848,7 +1902,7 @@ int main(int argc, char **argv)
       {"stream", testStream}, {"desktop", testDesktop}, {"app", testApp}, {"step", testLoadStep}, {"board", testBoard}, {"events", testEvents},
       {"ramp", testLostRamp}, {"rest", testLostAtRest}, {"gpu", testLostUnderGpu}, {"ladder", testLadder}, {"sleep", testSleep}, {"publish", testPublish},
       {"off", testNoInterrupts}, {"polled", testPolledGovernor}, {"boost", testBootBoost}, {"limit", testLimitMoves}, {"critical", testCritical},
-      {"readings", testLostReadings}, {"record", testLateRecord}, {"fixed", testFixedRamp}, {"pack", testPack}, {"residual", testResidual},
+      {"readings", testLostReadings}, {"record", testLateRecord}, {"fixed", testFixedRamp}, {"pack", testPack}, {"residual", testResidual}, {"charging", testCharging},
       {"works", [&] { testLimits(World::Path::works, seeds); }}, {"lost", [&] { testLimits(World::Path::lost, seeds); }},
       {"late", [&] { testLimits(World::Path::late, seeds); }}, {"spurious", [&] { testLimits(World::Path::spurious, seeds); }},
   };
