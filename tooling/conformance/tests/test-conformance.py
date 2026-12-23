@@ -131,6 +131,12 @@ class GtestRuns(Base):
         self.cli('report', '--oracle', o, '--run', d, '--expectations', exp, check=3)
         rep = json.loads((d / 'report' / 'report.json').read_text())
         self.assertTrue(all(g['solo_repro'] == 1 for g in rep['groups'] if not g['known']))
+        # a capability difference reproduces when the device declines the case again
+        self.cli('triage', '--suite', self.spec_path, '--target', 'pad9', '--run-dir', d, '--pad-root', self.tmp / 'padroot',
+                 '--no-busy-check', '--include-known', check=0)
+        tri = [json.loads(ln) for ln in (d / 'triage.jsonl').read_text().splitlines()]
+        cap = [t for t in tri if t['case'] == 'Fake.PadSkip1/Metal_GPU']
+        self.assertTrue(cap and cap[-1]['status'] == 'skip' and cap[-1]['repro'], cap)
 
     def test_7_triage_bisects_shard_prefix(self):
         """a failure that needs an earlier case of its shard: triage finds the two-case list"""
@@ -485,6 +491,18 @@ class Parsers(unittest.TestCase):
         g0 = cf.parse_gui('ws=171 dock=4727 finder=4731 ws_ips=0')
         self.assertEqual(cf.gui_down(g0, cf.parse_gui('ws=171 dock=4727 finder=4731 ws_ips=0')), [])
         self.assertEqual(len(cf.gui_down(g0, cf.parse_gui('ws= dock=4727 finder=4731 ws_ips=1'))), 2)
+
+    def test_driver_lines(self):
+        log = ('2026-12-23 15:00:19.1 Df kernel.development[0:f6] (PianoA830) PianoA830: gpu clients 23 (peak 30, refused for '
+               'want of a slot 0): 0:WindowServer 761M\n'
+               '2026-12-23 15:00:19.2 Df kernel.development[0:f6] (PianoA830) PianoA830: gpu pt: tables 519/32833 refused tables 0\n'
+               '2026-12-23 15:00:19.3 E  mtlmatrix[78871:3d05c] [com.unixnu.piano.direct:failure] direct-failure first '
+               'reason=command_buffer_failed count=1\n'
+               '2026-12-23 15:00:19.4 Df kernel.development[0:f6] (PianoA830) PianoA830: GPU fault at 0x1000 (smmu)\n')
+        lines = cf.first_driver_lines(log)
+        self.assertEqual(len(lines), 2, lines)   # the periodic statistics lines are not events
+        self.assertIn('direct-failure', lines[0])
+        self.assertIn('GPU fault', lines[1])
 
     def test_classify(self):
         P, F, S, C, T = ({'status': s} for s in ('pass', 'fail', 'skip', 'crash', 'timeout'))

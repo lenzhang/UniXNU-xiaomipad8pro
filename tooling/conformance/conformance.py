@@ -696,6 +696,8 @@ def first_driver_lines(text, n=6):
     """The driver lines that matter for triage: failure / missing / refusal categories and kernel fault lines first."""
     keep = []
     for ln in text.splitlines():
+        if re.search(r'PianoA830: gpu (clients|pt:) ', ln):  # the kext's periodic statistics ("refused ... 0") are no event
+            continue
         if re.search(r'(:failure\]|:missing\]|direct-failure|refus|unsupported|fault|recovery|lost)', ln, re.I):
             keep.append(re.sub(r'^\S+ \S+ +\w+ +', '', ln)[:300])
         if len(keep) >= n:
@@ -1177,9 +1179,10 @@ def cmd_report(args):
         for ln in rec.get('driver_lines', [])[:2]:
             g['driver_lines'][re.sub(r'\d+', 'N', ln)[:200]] += 1
         for s in solo.get(r['case'], []):
+            cap = r['cls'] == 'capability' and s['status'] == 'skip'   # the device declines it again: reproduced
             g['solo'].append({'case': r['case'], 'status': s['status'], 'driver_lines': s.get('driver_lines', [])[:2],
-                              'repro': s.get('repro', s['status'] in BAD), 'repro_list': s.get('repro_list') or
-                              ([r['case']] if s['status'] in BAD else []), 'mode': s.get('mode', 'solo')})
+                              'repro': s.get('repro', s['status'] in BAD) or cap, 'repro_list': s.get('repro_list') or
+                              ([r['case']] if s['status'] in BAD or cap else []), 'mode': 'solo' if cap else s.get('mode', 'solo')})
     out = Path(args.out or Path(args.run) / 'report')
     out.mkdir(parents=True, exist_ok=True)
     gl = []
@@ -1187,6 +1190,11 @@ def cmd_report(args):
         gid = f'G{i:03d}'
         (out / f'{gid}.cases').write_text('\n'.join(g['cases']) + '\n')
         repro = sorted((s for s in g['solo'] if s['repro']), key=lambda s: len(s['repro_list']))
+        if not g['driver_lines']:  # a failing (not crashing) case's lines come from its solo rerun, where they are its own
+            for s in g['solo']:
+                for ln in s['driver_lines']:
+                    if not re.search(r'PianoA830: gpu (clients|pt:) ', ln):
+                        g['driver_lines'][re.sub(r'\d+', 'N', re.sub(r'^\S+\[\d+:\w+\] ', '', ln))[:200]] += 1
         if repro:
             (out / f'{gid}.repro').write_text('\n'.join(repro[0]['repro_list']) + '\n')
         gl.append({'id': gid, 'group': grp, 'cls': cls, 'signature': msg, 'known': g['known'], 'n': len(g['cases']),
@@ -1269,7 +1277,7 @@ def cmd_triage(args):
             r = {'case': suite.norm(target_actual), 'actual': target_actual,
                  'status': 'blocked' if culprit and culprit != target_actual else 'missing', 'shard': sid}
         bad = r['status'] in BAD or (cls == 'pixel' and r.get('hash') and r.get('hash') == orig.get('hash')
-                                     and r.get('status') == orig.get('status'))
+                                     and r.get('status') == orig.get('status')) or (cls == 'capability' and r['status'] == 'skip')
         if meta['gui']['down'] and target.remote:
             (state.dir / 'GUI-DOWN').write_text('during triage: ' + '; '.join(meta['gui']['down']) + '\n')
             raise GuiDown('; '.join(meta['gui']['down']))
