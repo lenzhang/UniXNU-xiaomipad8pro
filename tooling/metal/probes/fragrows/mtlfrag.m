@@ -27,6 +27,10 @@
 //   nan-bias  depth bias NaN with an Always depth test: the colour is drawn                            [B23]
 //   msaa-sidefx  4x MSAA with a resolve, two draws, the first function writes a buffer: the pass draws (and
 //             the function runs)                                                                       [R23]
+//   view-rgba, view-bgra  a BGRA8 (RGBA8) texture with PixelFormatView usage, cleared to (1,0,0,1) and drawn
+//             (0,0,1,1) on its left half through an RGBA8 (BGRA8) view; the texture's own bytes      [R2]
+//   msaa-rgb9e5, msaa-rgba16f  4x MSAA cleared to 0, every pixel drawn (.5,.25,1,1) on samples 0 and 1
+//             (sample_mask 3), resolved: (.25,.125,.5) everywhere                                     [R19]
 // A 16 x 16 target. The shaders are mtlfrag.metallib next to the executable (MTLFRAG_LIBRARY overrides it).
 // Output: mtlfrag mode=M ... result=OK|WRONG|ERROR|ANSWER [step=S why="..."]
 // Exit status: 0 OK or ANSWER, 1 WRONG, 2 setup or driver error.
@@ -790,6 +794,121 @@ static int modeMsaaSideEffect(void)
     return ok ? 0 : 1;
 }
 
+// ---- Mutable-format views [R2] ---------------------------------------------------------------------------
+static int viewOne(MTLPixelFormat base, MTLPixelFormat view, MTLStorageMode storage, const unsigned char want[2][4])
+{
+    const char* storageName = storage == MTLStorageModeShared ? "shared" : "private";
+    MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:base width:kSide height:kSide
+                                                                             mipmapped:NO];
+    d.storageMode = storage;
+    d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+    id<MTLTexture> texture = [gDevice newTextureWithDescriptor:d];
+    id<MTLTexture> viewTexture = [texture newTextureViewWithPixelFormat:view];
+    NSError* error = nil;
+    id<MTLRenderPipelineState> state = pipeline(rectPipeline("fs_color", view), &error);
+    if (!texture || !viewTexture || !state) {
+        printf("mtlfrag mode=%s st=%s result=ERROR step=setup why=", gMode, storageName);
+        quoted(error ? error.localizedDescription.UTF8String : "no texture or view");
+        putchar('\n');
+        return 2;
+    }
+    id<MTLCommandBuffer> cb = [gQueue commandBuffer];
+    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:colorPass(viewTexture, MTLClearColorMake(1, 0, 0, 1))];
+    const float blue[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+    [e setRenderPipelineState:state];
+    drawRect(e, params(0.5f, blue, 0, 0, kSide / 2, kSide), 1);
+    [e endEncoding];
+    id<MTLBuffer> out = readback(cb, texture, 0, 4);
+    const int rc = complete(cb);
+    if (rc)
+        return rc;
+    const unsigned char* bytes = out.contents;
+    unsigned bad = 0;
+    for (unsigned y = 0; y < kSide; ++y)
+        for (unsigned x = 0; x < kSide; ++x)
+            bad += (unsigned)(memcmp(bytes + 4 * (y * kSide + x), want[x < kSide / 2], 4) != 0);
+    char cleared[12], drawn[12];
+    hex(cleared, bytes + 4 * (9 * kSide + 12), 4);
+    hex(drawn, bytes + 4 * (9 * kSide + 3), 4);
+    printf("mtlfrag mode=%s st=%s cleared=%s drawn=%s bad=%u result=%s\n", gMode, storageName, cleared, drawn, bad,
+           bad ? "WRONG" : "OK");
+    return bad ? 1 : 0;
+}
+
+static int modeView(int rgbaView)
+{
+    // The view's channel 0 is the texture's byte 0 for RGBA8, byte 2 for BGRA8. [0] cleared, [1] drawn.
+    static const unsigned char rgba[2][4] = {{0xff, 0, 0, 0xff}, {0, 0, 0xff, 0xff}};
+    static const unsigned char bgra[2][4] = {{0, 0, 0xff, 0xff}, {0xff, 0, 0, 0xff}};
+    int worst = 0;
+    const MTLStorageMode storages[2] = {MTLStorageModePrivate, MTLStorageModeShared};
+    for (int s = 0; s < 2; ++s) {
+        const int rc = rgbaView ? viewOne(MTLPixelFormatBGRA8Unorm, MTLPixelFormatRGBA8Unorm, storages[s], rgba)
+                                : viewOne(MTLPixelFormatRGBA8Unorm, MTLPixelFormatBGRA8Unorm, storages[s], bgra);
+        worst = rc > worst ? rc : worst;
+    }
+    return worst;
+}
+
+// ---- Multisample resolve of RGB9E5 [R19] -------------------------------------------------------------------
+static void rgb9e5(uint32_t word, float out[3])
+{
+    const int exponent = (int)(word >> 27) - 15 - 9;
+    for (int c = 0; c < 3; ++c)
+        out[c] = ldexpf((float)((word >> (9 * c)) & 0x1ff), exponent);
+}
+
+static int modeMsaaResolve(int shared9e5)
+{
+    const MTLPixelFormat format = shared9e5 ? MTLPixelFormatRGB9E5Float : MTLPixelFormatRGBA16Float;
+    const unsigned bpp = shared9e5 ? 4 : 8;
+    MTLRenderPipelineDescriptor* d = rectPipeline("fs_half_samples", format);
+    d.rasterSampleCount = 4;
+    NSError* error = nil;
+    id<MTLRenderPipelineState> state = pipeline(d, &error);
+    if (!state)
+        return fail("pipeline", error, "no pipeline");
+    id<MTLTexture> msaa = texture(format, MTLStorageModePrivate, 4, 1);
+    id<MTLTexture> resolve = texture(format, MTLStorageModePrivate, 1, 1);
+    MTLRenderPassDescriptor* p = colorPass(msaa, MTLClearColorMake(0, 0, 0, 0));
+    p.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+    p.colorAttachments[0].resolveTexture = resolve;
+    id<MTLCommandBuffer> cb = [gQueue commandBuffer];
+    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:p];
+    const float color[4] = {0.5f, 0.25f, 1.0f, 1.0f};
+    [e setRenderPipelineState:state];
+    drawRect(e, params(0.5f, color, 0, 0, kSide, kSide), 1);
+    [e endEncoding];
+    id<MTLBuffer> out = readback(cb, resolve, 0, bpp);
+    const int rc = complete(cb);
+    if (rc)
+        return rc;
+    const float want[3] = {0.25f, 0.125f, 0.5f};
+    unsigned bad = 0;
+    float got[3] = {0, 0, 0};
+    for (unsigned i = 0; i < kPixels; ++i) {
+        const unsigned char* px = (const unsigned char*)out.contents + i * bpp;
+        if (shared9e5) {
+            uint32_t word;
+            memcpy(&word, px, 4);
+            rgb9e5(word, got);
+        } else {
+            for (int c = 0; c < 3; ++c) {
+                __fp16 h;
+                memcpy(&h, px + 2 * c, 2);
+                got[c] = (float)h;
+            }
+        }
+        for (int c = 0; c < 3; ++c)
+            bad += (unsigned)(fabsf(got[c] - want[c]) > 2.0f / 512.0f);
+    }
+    char pixel[20];
+    hex(pixel, (const unsigned char*)out.contents + (9 * kSide + 3) * bpp, bpp);
+    printf("mtlfrag mode=%s pixel=%s r=%.4f g=%.4f b=%.4f bad=%u result=%s\n", gMode, pixel, got[0], got[1], got[2],
+           bad, bad ? "WRONG" : "OK");
+    return bad ? 1 : 0;
+}
+
 // ---- Modes -----------------------------------------------------------------------------------------------
 typedef struct {
     const char* name;
@@ -802,6 +921,7 @@ static const Mode kModes[] = {
     {"late-depth", 0}, {"pass-depth", 0}, {"late-stencil", 0}, {"eft-depth", 0}, {"eft-stencil", 0},
     {"discard", 0}, {"eft-discard", 0}, {"mrt-hole1", 0}, {"mrt-hole2", 0}, {"mrt-gap", 0}, {"layered", 0},
     {"vis-reset", 0}, {"vis-accum", 0}, {"counters", 0}, {"nan-blend", 0}, {"nan-bias", 0}, {"msaa-sidefx", 1},
+    {"view-rgba", 0}, {"view-bgra", 0}, {"msaa-rgb9e5", 1}, {"msaa-rgba16f", 1},
 };
 
 static int run(const char* mode)
@@ -838,6 +958,10 @@ static int run(const char* mode)
     if (!strcmp(mode, "nan-blend")) return modeNan(0);
     if (!strcmp(mode, "nan-bias")) return modeNan(1);
     if (!strcmp(mode, "msaa-sidefx")) return modeMsaaSideEffect();
+    if (!strcmp(mode, "view-rgba")) return modeView(1);
+    if (!strcmp(mode, "view-bgra")) return modeView(0);
+    if (!strcmp(mode, "msaa-rgb9e5")) return modeMsaaResolve(1);
+    if (!strcmp(mode, "msaa-rgba16f")) return modeMsaaResolve(0);
     return -1;
 }
 

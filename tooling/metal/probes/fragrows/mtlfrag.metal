@@ -105,3 +105,14 @@ fragment MrtOut fs_mrt(VOut in [[stage_in]])
 {
     return {float4(0.0, 1.0, 0.0, 1.0), in.color, float4(0.0, 0.0, 1.0, 1.0)};
 }
+
+// Samples 0 and 1 of four: a resolve averages the colour with the clear (R19).
+struct HalfOut {
+    float4 color [[color(0)]];
+    uint mask [[sample_mask]];
+};
+
+fragment HalfOut fs_half_samples(VOut in [[stage_in]])
+{
+    return {in.color, 0x3u};
+}

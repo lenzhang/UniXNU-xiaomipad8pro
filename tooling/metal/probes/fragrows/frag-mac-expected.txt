@@ -75,6 +75,22 @@ rm=gmem mtlfrag mode=nan-bias red=256 want=256 result=OK
 rm=sysmem mtlfrag mode=nan-bias red=256 want=256 result=OK
 rm=auto mtlfrag mode=msaa-sidefx marked=128 red=256 want=256 result=OK
 rm=gmem mtlfrag mode=msaa-sidefx marked=128 red=256 want=256 result=OK
+rm=auto mtlfrag mode=view-rgba st=private cleared=ff0000ff drawn=0000ffff bad=0 result=OK
+rm=auto mtlfrag mode=view-rgba st=shared cleared=ff0000ff drawn=0000ffff bad=0 result=OK
+rm=gmem mtlfrag mode=view-rgba st=private cleared=ff0000ff drawn=0000ffff bad=0 result=OK
+rm=gmem mtlfrag mode=view-rgba st=shared cleared=ff0000ff drawn=0000ffff bad=0 result=OK
+rm=sysmem mtlfrag mode=view-rgba st=private cleared=ff0000ff drawn=0000ffff bad=0 result=OK
+rm=sysmem mtlfrag mode=view-rgba st=shared cleared=ff0000ff drawn=0000ffff bad=0 result=OK
+rm=auto mtlfrag mode=view-bgra st=private cleared=0000ffff drawn=ff0000ff bad=0 result=OK
+rm=auto mtlfrag mode=view-bgra st=shared cleared=0000ffff drawn=ff0000ff bad=0 result=OK
+rm=gmem mtlfrag mode=view-bgra st=private cleared=0000ffff drawn=ff0000ff bad=0 result=OK
+rm=gmem mtlfrag mode=view-bgra st=shared cleared=0000ffff drawn=ff0000ff bad=0 result=OK
+rm=sysmem mtlfrag mode=view-bgra st=private cleared=0000ffff drawn=ff0000ff bad=0 result=OK
+rm=sysmem mtlfrag mode=view-bgra st=shared cleared=0000ffff drawn=ff0000ff bad=0 result=OK
+rm=auto mtlfrag mode=msaa-rgb9e5 pixel=8080007c r=0.2500 g=0.1250 b=0.5000 bad=0 result=OK
+rm=gmem mtlfrag mode=msaa-rgb9e5 pixel=8080007c r=0.2500 g=0.1250 b=0.5000 bad=0 result=OK
+rm=auto mtlfrag mode=msaa-rgba16f pixel=0034003000380038 r=0.2500 g=0.1250 b=0.5000 bad=0 result=OK
+rm=gmem mtlfrag mode=msaa-rgba16f pixel=0034003000380038 r=0.2500 g=0.1250 b=0.5000 bad=0 result=OK
 rm=auto mtlfrag mode=clear-rgba8 st=private v=clear cleared=ffff0000 drawn=- bad=0 result=OK
 rm=auto mtlfrag mode=clear-rgba8 st=private v=cleardraw cleared=ffff0000 drawn=ffff0000 bad=0 result=OK
 rm=auto mtlfrag mode=clear-rgba8 st=shared v=clear cleared=ffff0000 drawn=- bad=0 result=OK
@@ -327,4 +343,4 @@ rm=sysmem mtlfrag mode=clear-bgra10xrsrgb st=private v=clear cleared=006080df80d
 rm=sysmem mtlfrag mode=clear-bgra10xrsrgb st=private v=cleardraw cleared=006080df80df0060 drawn=006080df80df0060 bad=0 result=OK
 rm=sysmem mtlfrag mode=clear-bgra10xrsrgb st=shared v=clear cleared=006080df80df0060 drawn=- bad=0 result=OK
 rm=sysmem mtlfrag mode=clear-bgra10xrsrgb st=shared v=cleardraw cleared=006080df80df0060 drawn=006080df80df0060 bad=0 result=OK
-frag-rows: runs=140 lines=329 ok=326 answer=3 wrong=0 error=0 crashed=0
+frag-rows: runs=150 lines=345 ok=342 answer=3 wrong=0 error=0 crashed=0
