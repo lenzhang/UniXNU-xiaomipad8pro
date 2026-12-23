@@ -16,7 +16,7 @@ import sys
 
 C = "DirectCommands.inc"
 A = "DirectArguments.inc"
-CASE = "dm-121-render-pass-merge"
+CASE = "dm-126-render-pass-merge"
 # name, source file, old, new, bundle case
 MUTANTS = [
     ("a fence between passes continues the pass", C,

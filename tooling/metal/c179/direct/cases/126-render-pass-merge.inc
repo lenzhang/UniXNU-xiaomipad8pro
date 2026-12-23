@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-// dm-121: render pass merging. VectorKit (Maps) encodes a frame as four render encoders on one
+// dm-126: render pass merging. VectorKit (Maps) encodes a frame as four render encoders on one
 // 4x MSAA target: clear->store, two load->store passes and a drawless load->resolve pass. With
 // nothing recorded between them they reach the GPU as one render pass. A blit, an event, a fence,
 // a later clear or a replayed read of the attachment keeps the boundary, and an index buffer the
@@ -9,13 +9,13 @@
 // attachment's host pages: a repacked copy must be made after the earlier pass, and the merged pass
 // would read the storage before its tiles are stored.
 
-static void dm121(id<MTLDevice> device, char** argv)
+static void dm126(id<MTLDevice> device, char** argv)
 {
     auto shaders = library(device, argv[2]);
     auto msaa = renderPipeline(device, shaders, MTLPixelFormatBGRA8Unorm, true, true, false);
     auto textured = renderPipeline(device, shaders, MTLPixelFormatBGRA8Unorm, false, false, true);
     auto queue = [device newCommandQueue];
-    require(msaa && textured && queue, "dm121 pipelines and queue");
+    require(msaa && textured && queue, "dm126 pipelines and queue");
     const auto texture = [&](MTLPixelFormat format, NSUInteger samples, MTLTextureUsage usage) {
         auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:256 height:192
                                                                     mipmapped:NO];
@@ -24,7 +24,7 @@ static void dm121(id<MTLDevice> device, char** argv)
         desc.storageMode = MTLStorageModePrivate;
         desc.usage = usage;
         id<MTLTexture> result = [device newTextureWithDescriptor:desc];
-        require(result != nil, "dm121 texture");
+        require(result != nil, "dm126 texture");
         return result;
     };
     auto color = texture(MTLPixelFormatBGRA8Unorm, 4, MTLTextureUsageRenderTarget);
@@ -36,7 +36,7 @@ static void dm121(id<MTLDevice> device, char** argv)
     auto scratch = [device newBufferWithLength:64 options:shared];
     auto event = [device newSharedEvent];
     auto fence = [device newFence];
-    require(vertex && index && scratch && event && fence, "dm121 resources");
+    require(vertex && index && scratch && event && fence, "dm126 resources");
 
     struct Frame {
         unsigned clearAt = 0;      // the pass that clears (0: only the first)
@@ -63,7 +63,7 @@ static void dm121(id<MTLDevice> device, char** argv)
             pass.depthAttachment.storeAction = MTLStoreActionStore;
             pass.depthAttachment.clearDepth = 1;
             auto enc = [cb renderCommandEncoderWithDescriptor:pass];
-            require(enc != nil, "dm121 render encoder");
+            require(enc != nil, "dm126 render encoder");
             [enc setRenderPipelineState:msaa];
             [enc setVertexBuffer:vertex offset:0 atIndex:0];
             if (f.inside)
@@ -88,33 +88,33 @@ static void dm121(id<MTLDevice> device, char** argv)
         const unsigned packets = after.draws - before.draws;
         if (!tilePackets)
             tilePackets = packets;
-        require(packets && packets % 6 == 0 && packets == tilePackets, "dm121 every draw reaches the GPU");
+        require(packets && packets % 6 == 0 && packets == tilePackets, "dm126 every draw reaches the GPU");
         return after.renders - before.renders;
     };
 
-    require(run({}) == 1, "dm121 a Maps frame of four render encoders is one GPU pass");
-    require(run({.clearAt = 2}) == 2, "dm121 a later clear starts a new GPU pass");
+    require(run({}) == 1, "dm126 a Maps frame of four render encoders is one GPU pass");
+    require(run({.clearAt = 2}) == 2, "dm126 a later clear starts a new GPU pass");
     require(run({.between = ^(id<MTLCommandBuffer> cb, unsigned i) {
                 if (i != 1)
                     return;
                 auto blit = [cb blitCommandEncoder];
                 [blit fillBuffer:scratch range:NSMakeRange(0, 64) value:1];
                 [blit endEncoding];
-            }}) == 2, "dm121 a blit between passes keeps the boundary");
+            }}) == 2, "dm126 a blit between passes keeps the boundary");
     require(run({.between = ^(id<MTLCommandBuffer> cb, unsigned i) {
                 if (i == 1)
                     [cb encodeSignalEvent:event value:1];
-            }}) == 2, "dm121 an event between passes keeps the boundary");
+            }}) == 2, "dm126 an event between passes keeps the boundary");
     // The pass that updates the fence and the pass after it keep their own boundaries.
     require(run({.inside = ^(id<MTLRenderCommandEncoder> enc, unsigned i) {
                 if (i == 1)
                     [enc updateFence:fence afterStages:MTLRenderStageFragment];
-            }}) == 3, "dm121 a fence keeps the boundaries around its pass");
+            }}) == 3, "dm126 a fence keeps the boundaries around its pass");
     // Rewritten after encoding, before commit: the draws read what the buffer holds at commit.
     std::memcpy(index.contents, invalid.data(), sizeof(invalid));
     require(run({.indexed = true, .beforeCommit = ^{
                 std::memcpy(index.contents, indices.data(), sizeof(indices));
-            }}) == 1, "dm121 indices rewritten before commit merge and draw");
+            }}) == 1, "dm126 indices rewritten before commit merge and draw");
 
     // A single-sample target sampled by the later pass: the replay reads attachment memory, so the
     // earlier pass ends first; without the read the two passes merge.
@@ -141,14 +141,14 @@ static void dm121(id<MTLDevice> device, char** argv)
         finish(cb);
         return readStats().renders - before.renders;
     };
-    require(pair(false) == 1, "dm121 two single-sample passes merge");
-    require(pair(true) == 2, "dm121 a pass that samples its attachment keeps the boundary");
+    require(pair(false) == 1, "dm126 two single-sample passes merge");
+    require(pair(true) == 2, "dm126 a pass that samples its attachment keeps the boundary");
 
     // Two single-sample passes on `target`; the second binds an argument buffer and declares `resource`
     // (a texture whose ID the argument buffer holds, or a heap), or binds `resource` (a buffer).
     auto plain = renderPipeline(device, shaders, MTLPixelFormatBGRA8Unorm, false, false, false);
     auto arguments = [device newBufferWithLength:64 options:shared];
-    require(plain && arguments, "dm121 argument pipeline");
+    require(plain && arguments, "dm126 argument pipeline");
     const auto declared = [&](id<MTLTexture> target, id resource) {
         const bool heap = [resource conformsToProtocol:@protocol(MTLHeap)];
         const bool bound = [resource conformsToProtocol:@protocol(MTLBuffer)];
@@ -164,7 +164,7 @@ static void dm121(id<MTLDevice> device, char** argv)
             pass.colorAttachments[0].loadAction = i ? MTLLoadActionLoad : MTLLoadActionClear;
             pass.colorAttachments[0].storeAction = MTLStoreActionStore;
             auto enc = [cb renderCommandEncoderWithDescriptor:pass];
-            require(enc != nil, "dm121 argument pass");
+            require(enc != nil, "dm126 argument pass");
             [enc setRenderPipelineState:plain];
             [enc setVertexBuffer:vertex offset:0 atIndex:0];
             if (i) {
@@ -180,7 +180,7 @@ static void dm121(id<MTLDevice> device, char** argv)
             [enc endEncoding];
         }
         finish(cb);
-        require(cb.status == MTLCommandBufferStatusCompleted && !cb.error, "dm121 argument passes complete");
+        require(cb.status == MTLCommandBufferStatusCompleted && !cb.error, "dm126 argument passes complete");
         return readStats().renders - before.renders;
     };
 
@@ -194,7 +194,7 @@ static void dm121(id<MTLDevice> device, char** argv)
             (__bridge NSString*)kIOSurfaceBytesPerRow: @320,
             (__bridge NSString*)kIOSurfacePixelFormat: @((OSType)'BGRA'),
         });
-        require(result != nullptr, "dm121 IOSurfaceCreate");
+        require(result != nullptr, "dm126 IOSurfaceCreate");
         return result;
     };
     const auto surfaceTexture = [&](IOSurfaceRef from, MTLPixelFormat format, NSUInteger width, MTLTextureUsage usage) {
@@ -203,7 +203,7 @@ static void dm121(id<MTLDevice> device, char** argv)
         desc.storageMode = MTLStorageModeShared;
         desc.usage = usage;
         id<MTLTexture> result = [device newTextureWithDescriptor:desc iosurface:from plane:0];
-        require(result != nil, "dm121 IOSurface texture");
+        require(result != nil, "dm126 IOSurface texture");
         return result;
     };
     IOSurfaceRef drawn = surface(), elsewhere = surface();
@@ -211,9 +211,9 @@ static void dm121(id<MTLDevice> device, char** argv)
         auto surfaceTarget = surfaceTexture(drawn, MTLPixelFormatBGRA8Unorm, 64,
                                             MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
         require(declared(surfaceTarget, surfaceTexture(drawn, MTLPixelFormatRGBA32Uint, 16, MTLTextureUsageShaderRead)) == 2,
-                "dm121 a repacked argument view of the attachment's IOSurface keeps the boundary");
+                "dm126 a repacked argument view of the attachment's IOSurface keeps the boundary");
         require(declared(surfaceTarget, surfaceTexture(elsewhere, MTLPixelFormatRGBA32Uint, 16, MTLTextureUsageShaderRead)) == 1,
-                "dm121 a repacked argument texture of another IOSurface merges");
+                "dm126 a repacked argument texture of another IOSurface merges");
     }
     CFRelease(drawn);
     CFRelease(elsewhere);
@@ -222,11 +222,11 @@ static void dm121(id<MTLDevice> device, char** argv)
     // attachment is a linear texture on one, the argument texture a linear texture on the other.
     const size_t page = vm_page_size;
     void* pages = mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
-    require(pages != MAP_FAILED, "dm121 mmap");
+    require(pages != MAP_FAILED, "dm126 mmap");
     @autoreleasepool {
         auto whole = [device newBufferWithBytesNoCopy:pages length:2 * page options:shared deallocator:nil];
         auto first = [device newBufferWithBytesNoCopy:pages length:page options:shared deallocator:nil];
-        require(whole && first && whole.gpuAddress != first.gpuAddress, "dm121 distinct imports of the same pages");
+        require(whole && first && whole.gpuAddress != first.gpuAddress, "dm126 distinct imports of the same pages");
         auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64
                                                                        height:32 mipmapped:NO];
         desc.storageMode = MTLStorageModeShared;
@@ -234,10 +234,10 @@ static void dm121(id<MTLDevice> device, char** argv)
         auto hostTarget = [whole newTextureWithDescriptor:desc offset:0 bytesPerRow:256];
         desc.usage = MTLTextureUsageShaderRead;
         auto hostAlias = [first newTextureWithDescriptor:desc offset:0 bytesPerRow:256];
-        require(hostTarget && hostAlias, "dm121 host page textures");
+        require(hostTarget && hostAlias, "dm126 host page textures");
         require(declared(hostTarget, hostAlias) == 2,
-                "dm121 an argument texture on the attachment's host pages keeps the boundary");
-        require(declared(hostTarget, first) == 2, "dm121 a bound buffer on the attachment's host pages keeps the boundary");
+                "dm126 an argument texture on the attachment's host pages keeps the boundary");
+        require(declared(hostTarget, first) == 2, "dm126 a bound buffer on the attachment's host pages keeps the boundary");
     }
     munmap(pages, 2 * page);
 
@@ -253,7 +253,7 @@ static void dm121(id<MTLDevice> device, char** argv)
     heapTexture.storageMode = MTLStorageModePrivate;
     heapTexture.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     auto heapTarget = [heap newTextureWithDescriptor:heapTexture];
-    require(heap && otherHeap && heapTarget, "dm121 heaps");
-    require(declared(heapTarget, heap) == 2, "dm121 the heap holding the attachment keeps the boundary");
-    require(declared(heapTarget, otherHeap) == 1, "dm121 another heap merges");
+    require(heap && otherHeap && heapTarget, "dm126 heaps");
+    require(declared(heapTarget, heap) == 2, "dm126 the heap holding the attachment keeps the boundary");
+    require(declared(heapTarget, otherHeap) == 1, "dm126 another heap merges");
 }
