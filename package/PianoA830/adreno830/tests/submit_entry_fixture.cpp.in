@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: MIT
+// Host fixture for the publish shell's real Submit entry: AGXDeviceUserClient::externalMethod and outOfLine, extracted from
+// NativeAdrenoPublish.cpp by run-a830-host-tests.py, over IOKit doubles. W-133 (REVIEW-kimi-v6-kernel-entry-1224 P1): the band a record
+// falls in must not change its admission. The same SubmitJob is sent in band and out of line, each with and without an async wake port,
+// and must get the same answer four times; scalar counts likewise; and the in-band answers are those of the deleted selector-23 table
+// entry {action, 0, variable, 0, reply} under IOUserClient::externalMethod's own dispatch checks (XNU iokit/Kernel/IOUserClient.cpp).
+#include "NativeAdrenoABI.h"
+#include "NativeAdrenoEntry.h"
+#include <cassert>
+#include <cstddef>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+typedef int32_t IOReturn;
+typedef uint64_t IOByteCount;
+static constexpr IOReturn kIOReturnSuccess=0;
+static constexpr IOReturn kIOReturnBadArgument=IOReturn(0xe00002c2u);
+static constexpr IOReturn kIOReturnUnsupported=IOReturn(0xe00002c7u);
+static constexpr uint32_t kIOUCVariableStructureSize=0xffffffffu;
+enum IODirection {kIODirectionOut=2};
+
+struct OSObject {virtual ~OSObject()=default;};
+struct IOMemoryDescriptor {
+    std::vector<unsigned char> bytes;
+    unsigned prepared=0,completed=0;
+    uint64_t getLength() const {return bytes.size();}
+    IOReturn prepare(IODirection) {++prepared;return kIOReturnSuccess;}
+    IOReturn complete(IODirection) {++completed;return kIOReturnSuccess;}
+    IOByteCount readBytes(IOByteCount offset,void *target,IOByteCount length) const
+    {
+        assert(prepared>completed);   // read only while wired
+        if(offset>bytes.size())return 0;
+        if(length>bytes.size()-offset)length=bytes.size()-offset;
+        std::memcpy(target,bytes.data()+offset,length);
+        return length;
+    }
+};
+struct IOExternalMethodArguments {
+    uint32_t selector=0;
+    void *asyncWakePort=nullptr;
+    uint32_t scalarInputCount=0,scalarOutputCount=0;
+    const void *structureInput=nullptr;
+    uint32_t structureInputSize=0;
+    IOMemoryDescriptor *structureInputDescriptor=nullptr;
+    void *structureOutput=nullptr;
+    uint32_t structureOutputSize=0;
+    IOMemoryDescriptor *structureOutputDescriptor=nullptr;
+};
+typedef IOReturn (*IOExternalMethodAction)(OSObject *target,void *reference,IOExternalMethodArguments *arguments);
+struct IOExternalMethodDispatch {
+    IOExternalMethodAction function;
+    uint32_t checkScalarInputCount,checkStructureInputSize,checkScalarOutputCount,checkStructureOutputSize;
+};
+/* IOUserClient::externalMethod with a dispatch entry, as XNU has it: the four counts, then the function. No async-port check. */
+struct IOUserClient : OSObject {
+    IOReturn externalMethod(uint32_t,IOExternalMethodArguments *args,IOExternalMethodDispatch *dispatch,OSObject *target,void *reference)
+    {
+        assert(dispatch);
+        uint32_t count=dispatch->checkScalarInputCount;
+        if(kIOUCVariableStructureSize!=count && count!=args->scalarInputCount)return kIOReturnBadArgument;
+        count=dispatch->checkStructureInputSize;
+        if(kIOUCVariableStructureSize!=count && count!=(args->structureInputDescriptor?args->structureInputDescriptor->getLength():
+            args->structureInputSize))return kIOReturnBadArgument;
+        count=dispatch->checkScalarOutputCount;
+        if(kIOUCVariableStructureSize!=count && count!=args->scalarOutputCount)return kIOReturnBadArgument;
+        count=dispatch->checkStructureOutputSize;
+        if(kIOUCVariableStructureSize!=count && count!=(args->structureOutputDescriptor?args->structureOutputDescriptor->getLength():
+            args->structureOutputSize))return kIOReturnBadArgument;
+        return dispatch->function?dispatch->function(target,reference,args):IOReturn(0xe00002d1u);
+    }
+};
+static struct {
+    uint32_t ext_entries,sel_bits[8],probes,tunnel_calls,ext_selector,ext_in,ext_out,ext_status;
+} native_adreno_metal_diag;
+struct NativeAdrenoOutOfLineRecord {
+    IOMemoryDescriptor *descriptor;
+    uint64_t offset;
+};
+struct AGXDeviceUserClient : IOUserClient {
+    struct Ran {uint32_t method;size_t bytes;bool outOfLine;uint64_t offset;};
+    std::vector<Ran> ran;
+    std::vector<NativeAdrenoEntryCounter> refused;
+    static IOReturn action(OSObject *target,void *,IOExternalMethodArguments *arguments)
+    {
+        AGXDeviceUserClient *connection=dynamic_cast<AGXDeviceUserClient *>(target);
+        if(!connection || !arguments)return kIOReturnBadArgument;
+        return connection->run(arguments->selector,arguments->structureInput,arguments->structureInputSize,
+            arguments->structureOutput,arguments->structureOutputSize);
+    }
+    /* The ABI method: here it records the record it was handed and accepts it (the record's own checks are test_p1vm's). */
+    IOReturn run(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size,
+        const NativeAdrenoOutOfLineRecord *record=nullptr)
+    {
+        assert(method==NativeAdrenoMethodSubmitJob && (record?!input:input!=nullptr));
+        ran.push_back({method,input_size,record!=nullptr,record?record->offset:0});
+        if(output_size!=sizeof(NativeAdrenoAbiSubmitReply))return kIOReturnBadArgument;
+        NativeAdrenoAbiSubmitReply reply{};
+        reply.fence=uint32_t(ran.size());
+        std::memcpy(output,&reply,sizeof reply);
+        return kIOReturnSuccess;
+    }
+    IOReturn entryRefused(NativeAdrenoEntryCounter why,IOReturn status,uint32_t,uint64_t,uint64_t)
+    {
+        refused.push_back(why);
+        return status;
+    }
+    IOReturn outOfLine(uint32_t selector,IOExternalMethodArguments *arguments);
+    IOReturn externalMethod(uint32_t selector,IOExternalMethodArguments *arguments,IOExternalMethodDispatch *,OSObject *target,
+        void *reference);
+};
+#include "submit_entry_methods.inc"
+
+/* A SubmitJob record of exactly XNU's in-band 4096 bytes on selector 23: one IB, 503 pins. */
+static std::vector<unsigned char> job()
+{
+    NativeAdrenoAbiSubmitJob header{};
+    header.buffer_count=1;
+    header.pin_count=(4096-NativeAdrenoAbiSubmitJobHeaderBytes-24)/8;
+    std::vector<unsigned char> bytes(size_t(NativeAdrenoAbiSubmitJobBytes(header.buffer_count,0,header.pin_count)));
+    assert(bytes.size()==4096);
+    std::memcpy(bytes.data(),&header,sizeof header);
+    return bytes;
+}
+struct Answer {
+    IOReturn status;
+    size_t ran,refused;
+    bool operator==(const Answer &) const=default;
+};
+/* One call as is_io_connect_method hands it over: in band, structureInput holds the record; out of line, a descriptor of the
+ * caller's bytes while structureInput stays the (empty) MIG buffer. */
+static Answer call(const std::vector<unsigned char> &record,bool outOfLine,bool wakePort,uint32_t scalars,AGXDeviceUserClient &client)
+{
+    static unsigned char mig[4096];
+    static int port;
+    IOMemoryDescriptor descriptor;
+    IOExternalMethodArguments arguments;
+    NativeAdrenoAbiSubmitReply reply{};
+    arguments.selector=NativeAdrenoMethodSubmitJob;
+    arguments.asyncWakePort=wakePort?&port:nullptr;
+    arguments.scalarInputCount=scalars;
+    arguments.structureOutput=&reply;
+    arguments.structureOutputSize=sizeof reply;
+    arguments.structureInput=mig;
+    if(outOfLine) {
+        descriptor.bytes=record;
+        arguments.structureInputDescriptor=&descriptor;
+    } else {
+        std::memcpy(mig,record.data(),record.size());
+        arguments.structureInputSize=uint32_t(record.size());
+    }
+    const size_t ran=client.ran.size(),refused=client.refused.size();
+    const IOReturn status=client.externalMethod(NativeAdrenoMethodSubmitJob,&arguments,nullptr,nullptr,nullptr);
+    assert(descriptor.prepared==descriptor.completed);
+    if(client.ran.size()>ran) {
+        const AGXDeviceUserClient::Ran &last=client.ran.back();
+        assert(last.bytes==record.size() && last.outOfLine==outOfLine && !last.offset);
+    }
+    return {status,client.ran.size()-ran,client.refused.size()-refused};
+}
+/* The deleted selector-23 table entry, run through IOUserClient::externalMethod's dispatch checks: the legacy answer in band. */
+static Answer legacy(const std::vector<unsigned char> &record,bool wakePort,uint32_t scalars,AGXDeviceUserClient &client)
+{
+    static int port;
+    IOExternalMethodDispatch entry={&AGXDeviceUserClient::action,0,kIOUCVariableStructureSize,0,sizeof(NativeAdrenoAbiSubmitReply)};
+    IOExternalMethodArguments arguments;
+    NativeAdrenoAbiSubmitReply reply{};
+    arguments.selector=NativeAdrenoMethodSubmitJob;
+    arguments.asyncWakePort=wakePort?&port:nullptr;
+    arguments.scalarInputCount=scalars;
+    arguments.structureInput=record.data();
+    arguments.structureInputSize=uint32_t(record.size());
+    arguments.structureOutput=&reply;
+    arguments.structureOutputSize=sizeof reply;
+    const size_t ran=client.ran.size();
+    const IOReturn status=client.IOUserClient::externalMethod(NativeAdrenoMethodSubmitJob,&arguments,&entry,&client,nullptr);
+    return {status,client.ran.size()-ran,0};
+}
+
+int main()
+{
+    AGXDeviceUserClient client;
+    const std::vector<unsigned char> record=job();
+    int failures=0;
+    const auto expect=[&](bool ok,const char *what) {
+        if(!ok) {std::printf("FAIL submit_entry: %s\n",what);++failures;}
+    };
+    /* The same job four times: in band and out of line, without and with a wake port. One answer: admitted, run once, nothing refused. */
+    const Answer admitted{kIOReturnSuccess,1,0};
+    const Answer inband=call(record,false,false,0,client),inbandPort=call(record,false,true,0,client);
+    const Answer ool=call(record,true,false,0,client),oolPort=call(record,true,true,0,client);
+    expect(inband==admitted,"in band, no wake port: admitted");
+    expect(inbandPort==admitted,"in band, a wake port: admitted (the deleted table entry checked no async port)");
+    expect(ool==admitted,"out of line, no wake port: admitted");
+    expect(oolPort==admitted,"out of line, a wake port: admitted");
+    expect(legacy(record,false,0,client).status==inband.status && legacy(record,true,0,client).status==inbandPort.status,
+           "in band: the deleted table entry's answers");
+    /* Scalar counts: the deleted table entry refused them, so both bands refuse them, before the ABI method runs. */
+    const Answer shape{kIOReturnBadArgument,0,1};
+    for(const bool port:{false,true}) {
+        expect(call(record,false,port,1,client)==shape,"in band with a scalar: refused (shape)");
+        expect(call(record,true,port,1,client)==shape,"out of line with a scalar: refused (shape)");
+        expect(legacy(record,port,1,client).status==kIOReturnBadArgument,"the deleted table entry refused a scalar");
+    }
+    for(const NativeAdrenoEntryCounter why:client.refused)expect(why==NativeAdrenoEntryShape,"each scalar refusal counted as shape");
+    /* Tunneled, the header first: both bands, a wake port changes nothing either. */
+    std::vector<unsigned char> tunneled(NativeAdrenoTunnelHeaderBytes);
+    const uint32_t header[2]={NativeAdrenoTunnelMagic,NativeAdrenoMethodSubmitJob};
+    std::memcpy(tunneled.data(),header,sizeof header);
+    tunneled.insert(tunneled.end(),record.begin(),record.begin()+NativeAdrenoAbiInbandSubmitJobBytes);   /* 4088 bytes: 502 pins */
+    const uint32_t pins=502;
+    assert(NativeAdrenoAbiSubmitJobBytes(1,0,pins)==NativeAdrenoAbiInbandSubmitJobBytes);
+    std::memcpy(tunneled.data()+NativeAdrenoTunnelHeaderBytes+8,&pins,sizeof pins);
+    for(const bool outOfLine:{false,true})for(const bool port:{false,true}) {
+        const size_t ran=client.ran.size();
+        IOMemoryDescriptor descriptor;
+        IOExternalMethodArguments arguments;
+        NativeAdrenoAbiSubmitReply reply{};
+        static int wake;
+        static unsigned char mig[4096];
+        arguments.selector=4;   /* any admitted selector */
+        arguments.asyncWakePort=port?&wake:nullptr;
+        arguments.structureOutput=&reply;
+        arguments.structureOutputSize=sizeof reply;
+        arguments.structureInput=mig;
+        if(outOfLine) {descriptor.bytes=tunneled;arguments.structureInputDescriptor=&descriptor;}
+        else {std::memcpy(mig,tunneled.data(),tunneled.size());arguments.structureInputSize=uint32_t(tunneled.size());}
+        expect(client.externalMethod(4,&arguments,nullptr,nullptr,nullptr)==kIOReturnSuccess && client.ran.size()==ran+1 &&
+               client.ran.back().bytes==tunneled.size()-NativeAdrenoTunnelHeaderBytes,
+               "tunneled: admitted in both bands, with or without a port");
+    }
+    if(failures)return 1;
+    std::puts("PASS submit_entry: one job in band and out of line, with and without a wake port: the same answer four times; "
+              "scalar counts refused in both bands as the deleted table entry did; tunneled likewise");
+    return 0;
+}

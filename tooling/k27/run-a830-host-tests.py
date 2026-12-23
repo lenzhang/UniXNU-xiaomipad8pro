@@ -184,6 +184,19 @@ def submit_close_test(root, out, plain):
     return publish_test(root, out, 'submit_close', (root / 'tests/submit_close_fixture.cpp.in').read_text(), plain)
 
 
+def submit_entry_test(root, out, plain):
+    """The real externalMethod and outOfLine: one job's answer may not depend on its band or an async wake port."""
+    source = (root / 'NativeAdrenoPublish.cpp').read_text()
+    methods = []
+    for name in ('AGXDeviceUserClient::outOfLine(', 'AGXDeviceUserClient::externalMethod('):
+        signature = source.index(name)
+        start = source.rfind('\n', 0, signature) + 1
+        end = source.index('\n}\n', start) + 3
+        methods.append(source[start:end])
+    (out / 'submit_entry_methods.inc').write_text('\n'.join(methods))
+    return publish_test(root, out, 'submit_entry', (root / 'tests/submit_entry_fixture.cpp.in').read_text(), plain)
+
+
 def board_tests(out):
     """Run the board tests using their standalone Build lines, including tests that link the driver."""
     command = [sys.executable, str(REPO / 'scripts/ci/self-tests.py'), '--only', 'package/PianoA830/board/tests/']
@@ -297,6 +310,9 @@ def main():
             bad += 0 if ok else 1
             ok, text = submit_close_test(root, args.out, args.plain)
             print(f'submit_close: {text}')
+            bad += 0 if ok else 1
+            ok, text = submit_entry_test(root, args.out, args.plain)
+            print(f'submit_entry: {text}')
             bad += 0 if ok else 1
     if not args.names and not board_tests(args.out):
         bad += 1
