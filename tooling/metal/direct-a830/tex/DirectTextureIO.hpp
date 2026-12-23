@@ -2,8 +2,6 @@
 #pragma once
 #include "DirectTextureDescriptors.hpp"
 
-#include <optional>
-
 namespace piano::a830::tex {
 
 constexpr bool xr_srgb(Format f)
@@ -17,32 +15,6 @@ constexpr bool ubwc_transfer_format(const FormatInfo& info)
 {
     return info.color() && ((info.bytes == 4 && info.channels == 4 && info.hw_format == 0x30) ||
            (info.bytes >= 4 && info.integer() && info.format != Format::rgb10a2_uint));
-}
-
-// The 2D engine moves these formats' bits unchanged: unorm8 and integer channels have exact
-// intermediate formats (R2D_UNORM8 / R2D_INT*). Float formats do not: the 2D path canonicalizes
-// FP16 NaNs (fd6_blitter.cc can_do_blit), so float data is copied through copy_format below.
-constexpr bool lossless_2d_format(const FormatInfo& info)
-{
-    return ubwc_transfer_format(info) ||
-           (info.color() && info.integer() && info.format != Format::rgb10a2_uint);
-}
-
-// The unsigned format that copies a pixel of `bytes` (a whole sample block for MSAA) bit for bit
-// without UBWC, as tu_clear_blit.cc copy_format and fd6_blitter.cc handle_zs_blit do (Z32 as
-// R32_UINT, S8 as R8_UINT). A single-sample two-channel 8-bit image has its own tile layout
-// (fdl6_is_r8g8_layout), which only an R8G8 format addresses. None: no 2D format is that wide
-// (FMT6_32_32_32_32_UINT is the widest).
-constexpr std::optional<Format> copy_format(uint32_t bytes, bool rg8_layout)
-{
-    switch (bytes) {
-    case 1: return Format::r8_uint;
-    case 2: return rg8_layout ? Format::rg8_uint : Format::r16_uint;
-    case 4: return Format::r32_uint;
-    case 8: return Format::rg32_uint;
-    case 16: return Format::rgba32_uint;
-    default: return std::nullopt;
-    }
 }
 
 // Materialize every mip before the sampler applies spatial or mip filtering.
@@ -60,7 +32,6 @@ struct Transfer {
         uint64_t flag_offset = 0, flag_bytes = 0, flag_stride = 0;
         uint32_t flag_pitch = 0;
         uint32_t width = 0, height = 0;
-        uint64_t base = 0; // The subresource start; a linear plane's offset also includes the region's x and y.
     };
     Plane main, stencil{};
     Aspect aspect;
@@ -68,9 +39,6 @@ struct Transfer {
     uint64_t pitch, image_pitch, size;
     uint32_t samples = 1;
     PlaneEncoding encoding;
-    // The backing is memory the CPU can observe without the engine (a buffer or IOSurface import):
-    // an upload must land in it before the call returns.
-    bool aliased = false;
 
     static Transfer region(const TextureLayout&, uint32_t level, uint32_t slice,
                            uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t d,
