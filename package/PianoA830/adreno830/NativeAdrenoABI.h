@@ -6,6 +6,18 @@
 #define NATIVE_ADRENO_ABI_H
 #include <stdint.h>
 
+/* The Metal bundle selector is part of this ABI, not an independent install
+ * setting. IOGPU appends ".bundle" to the kernel's MetalPluginName. */
+#define NATIVE_ADRENO_ABI_VERSION 6
+#define NATIVE_ADRENO_STR_(x) #x
+#define NATIVE_ADRENO_STR(x) NATIVE_ADRENO_STR_(x)
+#if NATIVE_ADRENO_ABI_VERSION >= 6
+#define NATIVE_ADRENO_PLUGIN_NAME "NativeAdrenoMetal" NATIVE_ADRENO_STR(NATIVE_ADRENO_ABI_VERSION)
+#else
+#define NATIVE_ADRENO_PLUGIN_NAME "NativeAdrenoMetal"
+#endif
+#define NATIVE_ADRENO_PLUGIN_CLASS_NAME "NativeAdrenoMetalDevice"
+
 /* Versioned kernel/user-client wire ABI for the native Adreno driver. This is
  * NOT the Metal, IOKit or Turnip ABI and it does not describe an ioctl. The
  * IOKit service will copy exactly these records across its external methods; all
@@ -13,7 +25,7 @@
  * SubmitJob is one variable-length record (header, executable IBs, access manifest, BO handles to pin) copied in once, with the
  * job's transient charge in its header. */
 enum {
-    NativeAdrenoAbiVersion = 6,        /* 6: the one variable-length SubmitJob with pins and transient charge (5: BoImport names the IOSurface) */
+    NativeAdrenoAbiVersion = NATIVE_ADRENO_ABI_VERSION, /* 6: one variable-length SubmitJob with pins and transient charge (5: BoImport names the IOSurface) */
     NativeAdrenoPluginOpenType = (NativeAdrenoAbiVersion << 16) | 0x4147,
     NativeAdrenoAbiMaxBuffers = 128,   /* a frame's IBs in one submission (Turnip splits a larger one) */
     NativeAdrenoAbiMaxBoBytesShift = 28, /* 256MiB per object */
@@ -41,16 +53,34 @@ enum {
     /* Optional, outside NativeAdrenoAbiVersion (no record of the versioned methods changes): a kernel without it answers
      * kIOReturnUnsupported and the client runs without performance counters. See NativeAdrenoAbiPerfCounters. */
     NativeAdrenoMethodPerfCounters = 24,
+    /* Optional in the same way: only for a kernel that answers NativeAdrenoParamsSparse. See NativeAdrenoAbiBoBind. */
+    NativeAdrenoMethodBoBind = 25,
+    NativeAdrenoAbiMaxBindRanges = 128,
     NativeAdrenoAbiPerfMaxEntries = 16,
     NativeAdrenoAbiMaxPins = 16384,    /* 128 KiB snapshot, plus at most 128 executable BOs */
     NativeAdrenoAbiMaxAccesses = 60,   /* access manifest entries in one SubmitJob */
     NativeAdrenoAbiMetadataBytes = 64,
-    NativeAdrenoAbiMaxQueues = 8
+    NativeAdrenoAbiMaxQueues = 1020    /* a connection's queues with queue 0, as the donor's: two slots of its 2040 each */
 };
 /* Every binary built on this header (the kernel collection's PianoA830 and the Turnip KMD) carries this string; tooling/k27/
  * check-gpu-abi-match.py reads it from both and refuses an image whose pair differs. Not read by any code. Keep the number equal to
  * NativeAdrenoAbiVersion above (the check refuses a header where they differ). */
-static const char NativeAdrenoAbiMarker[] __attribute__((used)) = "piano-a830-uc-abi=6";
+static const char NativeAdrenoAbiMarker[] __attribute__((used)) = "piano-a830-uc-abi=" NATIVE_ADRENO_STR(NATIVE_ADRENO_ABI_VERSION);
+#ifdef __cplusplus
+static_assert(NativeAdrenoAbiVersion == NATIVE_ADRENO_ABI_VERSION &&
+              sizeof(NativeAdrenoAbiMarker) == sizeof("piano-a830-uc-abi=" NATIVE_ADRENO_STR(NATIVE_ADRENO_ABI_VERSION)) &&
+              sizeof(NATIVE_ADRENO_PLUGIN_NAME) == (NATIVE_ADRENO_ABI_VERSION >= 6 ?
+                                           sizeof("NativeAdrenoMetal" NATIVE_ADRENO_STR(NATIVE_ADRENO_ABI_VERSION)) :
+                                           sizeof("NativeAdrenoMetal")),
+              "ABI version, marker and Metal bundle name");
+#else
+_Static_assert(NativeAdrenoAbiVersion == NATIVE_ADRENO_ABI_VERSION &&
+               sizeof(NativeAdrenoAbiMarker) == sizeof("piano-a830-uc-abi=" NATIVE_ADRENO_STR(NATIVE_ADRENO_ABI_VERSION)) &&
+               sizeof(NATIVE_ADRENO_PLUGIN_NAME) == (NATIVE_ADRENO_ABI_VERSION >= 6 ?
+                                           sizeof("NativeAdrenoMetal" NATIVE_ADRENO_STR(NATIVE_ADRENO_ABI_VERSION)) :
+                                           sizeof("NativeAdrenoMetal")),
+               "ABI version, marker and Metal bundle name");
+#endif
 struct NativeAdrenoAbiParams {
     uint32_t abi_version;
     uint32_t input_bits;          /* GPU VA bits below 2^input_bits */
@@ -63,14 +93,22 @@ enum {
     NativeAdrenoParamsGpuPrivate = 4, /* retired (IMPL-WP3: no GPU tier): never advertised; a GPU-private BoAlloc request is served like an ordinary BO */
     NativeAdrenoParamsSubmitManifestSeed = 16, /* tagged access entries and surface generation */
     NativeAdrenoParamsPurgeable = 32,         /* pageable owned BOs and Method 21 */
+    NativeAdrenoParamsBufferBegins = 64,      /* a SubmitJob buffer may carry NativeAdrenoSubmitBufferBegins */
     NativeAdrenoParamsPinLimitShift = 16,
     NativeAdrenoParamsPinLimitMask = 0x7fff0000u  /* Bit 31 remains available for optional flags. */
 };
 enum { NativeAdrenoBoAllocGpuPrivate = 4 };
+/* In the same flags: a SubmitJob buffer may carry NativeAdrenoSubmitBufferLeave. */
+enum { NativeAdrenoParamsBufferLeave = 128 };
+/* In the same flags: BoAlloc makes sparse objects (NativeAdrenoBoAllocSparse) and BoBind gives them memory. */
+enum { NativeAdrenoParamsSparse = 256 };
+/* BoAlloc's contiguous tag for a sparse object: addresses without memory. Once BoMap placed it, each 4 KiB page reads as zeros and loses
+ * what the GPU writes, until BoBind gives it a page of another object. It has no CPU mapping. */
+enum { NativeAdrenoBoAllocSparse = 8 };
 struct NativeAdrenoAbiBoAlloc {
     uint64_t bytes;               /* 4KiB multiple, <= max_bo_bytes */
     uint32_t align_log2;          /* 12..24 */
-    uint32_t contiguous;          /* 0 ordinary, 1 contiguous, or the legacy GPU-private tag (treated as ordinary) */
+    uint32_t contiguous;          /* 0 ordinary, 1 contiguous, the legacy GPU-private tag (treated as ordinary) or NativeAdrenoBoAllocSparse */
 };
 struct NativeAdrenoAbiBoAllocReply {
     uint64_t handle;              /* opaque to userspace, nonzero */
@@ -99,6 +137,27 @@ struct NativeAdrenoAbiBoMapReply {
 struct NativeAdrenoAbiBoFree {
     uint64_t handle;
 };
+/* BoBind (method 25): the ranges of a mapped sparse object get the pages of another object of this connection, or none (memory 0: zeros
+ * again). Wait for jobs using those pages first. Busy while any ring may still have work reaching the old pages, retry after
+ * retirement. All or nothing. Memory stays as long as a page of it is bound, whenever its handle is freed. */
+struct NativeAdrenoAbiBindRange {
+    uint32_t page;                /* of the sparse object; ascending, no page twice */
+    uint32_t memory_page;         /* the first page of the memory object; zero without one */
+    uint32_t pages;
+    uint32_t reserved;            /* zero */
+};
+struct NativeAdrenoAbiBoBind {
+    uint64_t handle;              /* the sparse object, mapped */
+    uint64_t memory;              /* an own object that is neither sparse nor imported; 0: none */
+    uint32_t count;               /* 1..NativeAdrenoAbiMaxBindRanges */
+    uint32_t reserved;            /* zero */
+    struct NativeAdrenoAbiBindRange ranges[NativeAdrenoAbiMaxBindRanges];
+};
+#ifdef __cplusplus
+static_assert(sizeof(NativeAdrenoAbiBindRange) == 16 && sizeof(NativeAdrenoAbiBoBind) == 2072, "ABI bind layout");
+#else
+_Static_assert(sizeof(struct NativeAdrenoAbiBindRange) == 16 && sizeof(struct NativeAdrenoAbiBoBind) == 2072, "ABI bind layout");
+#endif
 enum {
     NativeAdrenoPurgeableKeepCurrent = 1,
     NativeAdrenoPurgeableNonVolatile = 2,
@@ -162,11 +221,20 @@ _Static_assert(sizeof(struct NativeAdrenoAbiBoSetPurgeable) == 16 &&
                __builtin_offsetof(struct NativeAdrenoAbiBoSetPurgeable, state) == 8 &&
                sizeof(struct NativeAdrenoAbiBoSetPurgeableReply) == 8, "ABI purgeable layout");
 #endif
+/* Bit 1 of a SubmitJob buffer's bytes: another program's job may interrupt this buffer, between two workgroups of a dispatch, too. The CP
+ * does not keep all state then, so this is only for buffers that render no tiles, or that say with CP_SET_AMBLE (BIN_PREAMBLE_AMBLE_TYPE)
+ * how to restore the rest between two of them (Mesa adreno_pm4.xml). A job is never left inside a buffer without the mark, only when it
+ * is over. For a kernel that answers NativeAdrenoParamsBufferLeave; another one refuses the size. */
+enum { NativeAdrenoSubmitBufferLeave = 2 };
 struct NativeAdrenoAbiSubmitBuffer {
     uint64_t handle;
     uint64_t iova;
-    uint64_t bytes;               /* 4-byte multiple, dword count = bytes/4 */
+    uint64_t bytes;               /* 4-byte multiple, dword count = bytes/4; bit 0: NativeAdrenoSubmitBufferBegins */
 };
+/* The buffer begins a command buffer: first of all it says which threads it runs on. The threads wait for each other in front of it, for
+ * the CP can leave BR's buffer only while BV is in none. Only for a kernel that answers NativeAdrenoParamsBufferBegins; without it a job is
+ * left inside its last command buffer. */
+enum { NativeAdrenoSubmitBufferBegins = 1 };
 /* SubmitJob (method 23) is this header followed, packed in this order, by buffer_count NativeAdrenoAbiSubmitBuffer (the executable
  * IBs), access_count NativeAdrenoAbiSubmitAccess (the access manifest) and pin_count uint64_t BO handles (the pin table). The record
  * is exactly NativeAdrenoAbiSubmitJobBytes(buffer_count, access_count, pin_count) bytes; any other size is refused. A record of up to
@@ -249,6 +317,46 @@ struct NativeAdrenoAbiWaitFence {
     uint64_t fence;
     uint64_t timeout_ns;          /* 0 polls once */
 };
+/* BoFree's optional reply (output size 8; 0 keeps the older answer, kIOReturnBusy while a job or the display uses the object).
+ * With it an object in use is accepted: its handle is gone at once, and the kernel unmaps and releases it after the last use. */
+struct NativeAdrenoAbiBoFreeReply {
+    uint64_t sequence;            /* 0: released, its GPU addresses may be mapped again; else once the progress page's reclaimed reached it */
+};
+/* The progress page (clientMemoryForType type NativeAdrenoProgressType, outside NativeAdrenoAbiVersion: no versioned record
+ * changes). One page per connection, mapped read-only whatever the client asks for. It only says what the kernel has already
+ * checked, so a fence it does not cover is answered by WaitFence, exactly as before the page existed.
+ * completed and discarded are fences extended to 64 bits (low 32 bits: the fence). The kernel stores a discard before any
+ * completion at or past it, so a reader that sees completed cover its fence also sees the discard. */
+enum { NativeAdrenoProgressType = 0x5047 };   /* above every BO token (NativeAdrenoAbiMaxPins) */
+struct NativeAdrenoAbiQueueProgress {
+    uint64_t completed;           /* every fence of this queue up to here completed or was discarded; 0: none known */
+    uint64_t discarded;           /* the newest discarded fence of this queue; 0: none. At or below it WaitFence has the answer */
+};
+struct NativeAdrenoAbiProgress {
+    uint64_t generation;          /* the connection's, nonzero; 0 once it closed: nothing here may be used then */
+    uint64_t reclaimed;           /* accepted frees finished (NativeAdrenoAbiBoFreeReply), in the order they were accepted */
+    struct NativeAdrenoAbiQueueProgress queues[NativeAdrenoAbiMaxQueues];   /* by SubmitJob's queue */
+    uint64_t issued;              /* the connection's newest fence, never behind any of its queues': a 32-bit fence is the last one up to here
+                                   * with that number. Behind the queues, for a page has no room for one each. */
+};
+/* Whether the page proves that this fence of this queue completed. 0: unknown (pending, discarded, closed, or half the fence
+ * range behind what the connection submitted last); ask WaitFence, which gives the exact outcome. */
+static inline int NativeAdrenoAbiFenceSucceeded(const struct NativeAdrenoAbiProgress *page, uint64_t queue, uint64_t fence)
+{
+    if (!page || queue >= NativeAdrenoAbiMaxQueues || !fence || fence > UINT32_MAX)
+        return 0;
+    const struct NativeAdrenoAbiQueueProgress *const at = &page->queues[queue];
+    /* From what was submitted, not from what completed: a queue can stand still while the numbers go around. */
+    const uint64_t issued = __atomic_load_n(&page->issued, __ATOMIC_ACQUIRE);
+    const uint32_t behind = (uint32_t)issued - (uint32_t)fence;
+    if (behind > INT32_MAX || behind >= issued)
+        return 0;
+    if (__atomic_load_n(&at->completed, __ATOMIC_ACQUIRE) < issued - behind)
+        return 0;
+    if (__atomic_load_n(&at->discarded, __ATOMIC_ACQUIRE) >= issued - behind)
+        return 0;
+    return __atomic_load_n(&page->generation, __ATOMIC_ACQUIRE) != 0;
+}
 struct NativeAdrenoAbiTimestamp {
     uint64_t ticks;               /* GPU always-on counter value */
 };
@@ -291,7 +399,9 @@ struct NativeAdrenoAbiStatus {
 enum {
     NativeAdrenoDeviceClientIova = 1,     /* flags: the client chooses BO addresses (BoMap iova) */
     NativeAdrenoDeviceCachedCoherent = 2, /* flags: unused until IO-coherent BO memory exists */
-    NativeAdrenoDeviceRaytracing = 4      /* flags: CX_MISC_SW_FUSE_VALUE.RAYTRACING was set at S2 */
+    NativeAdrenoDeviceRaytracing = 4,     /* flags: CX_MISC_SW_FUSE_VALUE.RAYTRACING was set at S2 */
+    NativeAdrenoDeviceRenderServer = 8,   /* flags: this connection is the render server's (its window's size does not say so) */
+    NativeAdrenoDeviceDesktopTiles = 16   /* flags: the desktop's surfaces hold UBWC tiles, not rows (NativeGopDisplay GopDesktopTiles.h) */
 };
 struct NativeAdrenoAbiDeviceInfo {
     uint32_t chip_id;             /* ADRENO_CHIPID, e.g. 0x43050a01 */
@@ -307,7 +417,46 @@ struct NativeAdrenoAbiDeviceInfo {
     uint32_t flags;
     uint32_t reserved;            /* zero */
 };
+/* The read-only page with the completed fences: clientMemoryForType(NativeAdrenoFencePageType), mapped with kIOMapReadOnly.
+ * A client reads it (NativeAdrenoAbiFencePoll) in place of a WaitFence call with no timeout. It asks WaitFence when the page cannot
+ * decide: a flag is set, the fence was handed out before the last GPU reset, which may have discarded it, or it lies between the oldest
+ * unfinished job and the newest finished one, for the four rings finish their jobs in any order (version 4). A connection outlives a
+ * reset here, so the page names the fences to ask about (reset); the reference's version 2 names the connections instead (epoch). */
+enum {
+    NativeAdrenoFencePageType = 0x464Eu,  /* 'FN' clientMemoryForType selector */
+    NativeAdrenoFencePageMagic = (uint32_t)('F') << 24 | (uint32_t)('N') << 16 |
+                                 (uint32_t)('C') << 8 | (uint32_t)('1'),
+    NativeAdrenoFencePageVersion = 4u,
+    NativeAdrenoFenceFlagLost = 1u << 0,       /* A830Fence::markLost / NativeAdrenoPublish device_lost */
+    NativeAdrenoFenceFlagPolling = 1u << 1,    /* A830Fence::polling(), IRQ off/polled, or a job is unfinished since a
+                                                * quarter of the number range ago: fall back to WaitFence */
+    NativeAdrenoFenceFlagRecovering = 1u << 2  /* recovery gate closed (g.gate.recovering): fall back to WaitFence */
+};
+struct NativeAdrenoAbiFencePage {
+    uint32_t magic;       /* NativeAdrenoFencePageMagic, stored last with release semantics */
+    uint32_t version;     /* NativeAdrenoFencePageVersion */
+    uint32_t retired;     /* the newest fence with everything up to it completed (release-published) */
+    uint32_t flags;       /* NativeAdrenoFenceFlag* (release-published) */
+    uint32_t reset;       /* newest fence handed out before the last GPU reset; 0: none yet */
+    uint32_t newest;      /* the newest fence that completed, whatever is unfinished before it (release-published) */
+};
+/* 1: the fence has completed. 0: not yet. -1: ask WaitFence. The fields are read again after retired: a reset raises a flag before
+ * it moves either number and drops it after both. A fence a quarter of the number range away from the completed one may be from
+ * the wrap before; WaitFence knows. */
+static inline int NativeAdrenoAbiFencePoll(const struct NativeAdrenoAbiFencePage *page,uint32_t fence)
+{
+    if(!page || !fence || __atomic_load_n(&page->flags,__ATOMIC_ACQUIRE))return -1;
+    const uint32_t reset=__atomic_load_n(&page->reset,__ATOMIC_ACQUIRE);
+    const uint32_t retired=__atomic_load_n(&page->retired,__ATOMIC_ACQUIRE);
+    const uint32_t newest=__atomic_load_n(&page->newest,__ATOMIC_ACQUIRE);
+    if(__atomic_load_n(&page->flags,__ATOMIC_ACQUIRE) || __atomic_load_n(&page->reset,__ATOMIC_ACQUIRE)!=reset || !retired)return -1;
+    if(reset && (int32_t)(fence-reset)<=0)return -1;
+    if(retired-fence+0x3fffffffu>0x7ffffffeu)return -1;
+    if((int32_t)(retired-fence)>=0)return 1;
+    return (int32_t)(newest-fence)>=0?-1:0;
+}
 #if defined(__cplusplus)
+static_assert(sizeof(NativeAdrenoAbiFencePage) == 24, "ABI fence page layout");
 static_assert(sizeof(NativeAdrenoAbiPriority) == 8 && __builtin_offsetof(NativeAdrenoAbiPriority, background) == 4,
               "ABI priority layout");
 static_assert(sizeof(NativeAdrenoAbiNote) == 128 && __builtin_offsetof(NativeAdrenoAbiNote, words) == 8,
@@ -341,6 +490,11 @@ static_assert(sizeof(NativeAdrenoAbiQueueReply) == 8, "ABI queue reply layout");
 static_assert(sizeof(NativeAdrenoAbiMetadata) == 80, "ABI metadata layout");
 static_assert(sizeof(NativeAdrenoAbiWaitFence) == 16, "ABI wait layout");
 static_assert(sizeof(NativeAdrenoAbiTimestamp) == 8, "ABI timestamp layout");
+static_assert(sizeof(NativeAdrenoAbiBoFreeReply) == 8, "ABI free reply layout");
+static_assert(sizeof(NativeAdrenoAbiQueueProgress) == 16 && sizeof(NativeAdrenoAbiProgress) == 16 + 16 * 1020 + 8 &&
+              sizeof(NativeAdrenoAbiProgress) <= 16384 &&
+              __builtin_offsetof(NativeAdrenoAbiProgress, queues) == 16 && __builtin_offsetof(NativeAdrenoAbiProgress, issued) == 16336 &&
+              uint32_t(NativeAdrenoProgressType) > uint32_t(NativeAdrenoAbiMaxPins), "ABI progress page layout");
 static_assert(sizeof(NativeAdrenoAbiStatus) == 16, "ABI status layout");
 #endif
 #if defined(__cplusplus)
