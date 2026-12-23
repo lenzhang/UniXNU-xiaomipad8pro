@@ -9,10 +9,14 @@
  *  - a connection that dies with its job in the CP: its place and pages stay until the job is resolved, by its fence or by a recovery
  *    that replays the others' jobs, and nobody else gets either meanwhile; one that dies while it waits for ring room;
  *  - open / allocate / map / submit / close on several threads with the reaper, the trim and lock-free readers (`--threads`, which the
- *    runner also builds with TSan). */
+ *    runner also builds with TSan);
+ *  - W-091 review P1, the table budget (NativeAdrenoTableBudget.h) over all of it: failed imports and allocations in a loop take no new
+ *    entry and wire nothing more; connections up to the budget, the next one refused, counted and noted once; a connection's growth
+ *    refused while its objects stay; every charge back after a close, a reap and the end (the budget at 0). */
 #include "XnuMemoryFixture.h"
 #include "A830SmmuModel.h"
 #include "NativeAdrenoPlaceRegistry.h"
+#include "NativeAdrenoTableBudget.h"
 #include "NativeAdrenoSmmuContext.h"
 #include "NativeAdrenoSubmit.h"
 #include "NativeAdrenoUserClient.h"
@@ -87,7 +91,14 @@ static uint64_t nowUs()
 static const NativeAdrenoRingClock ringClock{nullptr,[](void *) {return nowUs();},
     [](void *) {std::this_thread::sleep_for(std::chrono::microseconds(20));return 0;}};
 
-struct Core {NativeAdrenoUserClient core;NativeAdrenoStatus status;};
+/* The publish shell's CoreBox: its fixed bytes are charged to the table budget before it exists (mount) and given back with it. */
+struct Core {
+    NativeAdrenoUserClient core;
+    NativeAdrenoStatus status;
+    NativeAdrenoTableBudget *budget=nullptr;
+    ~Core() {if(budget)budget->give(sizeof(Core));}
+};
+static std::atomic<unsigned> budgetNotes{0};   /* the budget's refusal notes (the kext's log line) */
 struct Connection;
 struct Record {uint32_t opens,refusals;};      /* zero bytes when the place gets its memory; read without the lock */
 typedef NativeAdrenoPlaceRegistry<Connection,Core,Record> Places;
@@ -107,6 +118,7 @@ struct Shell {
     NativeAdrenoRing ring;
     NativeAdrenoSubmit submit;
     Places places;
+    NativeAdrenoTableBudget budget;   /* the shell's gTables: 256 MiB, as with 16 GiB of memory */
     std::atomic<unsigned> waits{0},reaped{0};   /* submits that found the job pool full; orphans that released everything */
     std::vector<uint32_t> scratch=std::vector<uint32_t>(size_t(1)<<16);
     NativeAdrenoSubmitLocks locks{submitLocks,[](void *c,NativeAdrenoSubmitLock which) {static_cast<std::mutex *>(c)[which].lock();},
@@ -136,7 +148,20 @@ struct Shell {
         CHECK(!ring.attach(&ringIo,&ringCache,cp.ring,sizeof cp.ring,0x100000,cp.fences,sizeof cp.fences,0x108000));
         vm.setFenceSource(&cp.fences[1]);
         CHECK(!submit.attach(&vm,&ring) && !submit.attachLocks(&locks));
-        CHECK(places.prepare(NativeAdrenoPlaceMap(UINT64_C(1)<<InputBits)));
+        budget.note=[](uint64_t,uint64_t,uint64_t) {++budgetNotes;};
+        budget.init(UINT64_C(16)<<30);
+        CHECK(budget.most()==UINT64_C(256)<<20);
+        CHECK(places.prepare(NativeAdrenoPlaceMap(UINT64_C(1)<<InputBits),&budget) && budget.inUse()==places.bytes());
+    }
+    /* What the budget must hold: the registry, and every connection's and orphan's fixed bytes and tables. */
+    uint64_t charged()
+    {
+        std::lock_guard<std::mutex> held(lock);
+        uint64_t bytes=places.bytes();
+        places.each([&](unsigned,Places::Place &at) {
+            if(const Core *box=at.orphan?at.orphan:at.connection?at.connection->box:nullptr)bytes+=sizeof(Core)+box->core.tableBytes();
+        });
+        return bytes;
     }
     /* Nothing of any connection is left: no BO, no reference, no table but the root. */
     void down()
@@ -152,8 +177,9 @@ struct Shell {
         }
         CHECK(!vm.objectCount() && !vm.mappedBytes() && !vm.poisoned() && stats.table_pages==1 && !stats.records && !vm.auditTables());
         CHECK(!submit.attachLocks(nullptr) && !submit.detach() && !vm.detach() && !vm.releasePaged());
+        CHECK(budget.inUse()==places.bytes() && budget.peak()>=budget.inUse());   /* every connection gave back its charge */
         places.release();
-        CHECK(!places.prepared() && fixture.live.empty() && fixture.metadata.empty());
+        CHECK(!places.prepared() && fixture.live.empty() && fixture.metadata.empty() && !budget.inUse());
     }
     void reapLocked()
     {
@@ -165,16 +191,20 @@ struct Shell {
     unsigned reap() {std::lock_guard<std::mutex> held(lock);const unsigned before=reaped;reapLocked();return reaped-before;}
     IOReturn open(Connection &c,const char *name)
     {
+        if(!budget.charge(sizeof(Core)))return kIOReturnNoResources;   /* mount: the fixed objects first */
         std::unique_ptr<Core> box(new Core);
+        box->budget=&budget;
+        CHECK(!box->core.setTableBudget(&budget));
         std::lock_guard<std::mutex> held(lock);
         c.server=!std::strcmp(name,Server);
         reapLocked();
         const unsigned place=places.pick(c.server,name);
         if(place==NativeAdrenoNoPlace) {places.refuse();return kIOReturnNoResources;}
-        if(!places.reach(place))return kIOReturnNoMemory;
+        if(!places.reach(place))return places.overBudget()?kIOReturnNoResources:kIOReturnNoMemory;
         const NativeAdrenoClientWindow window=places.map().window(place);
         IOReturn status=box->core.open(NativeAdrenoAbiVersion,&vm,&submit,&ring,InputBits,36,NativeAdrenoClientMaxObjects);
-        CHECK(!status && !box->core.attachStatus(&box->status));
+        if(status)return status;   /* kIOReturnNoResources: the table budget */
+        CHECK(!box->core.attachStatus(&box->status));
         status=box->core.setScope(place*NativeAdrenoAbiMaxQueues,window.start,window.bytes);
 #ifdef ADRENO830_MACOS
         if(!status)status=box->core.setObjectLimit(places.map().objectLimit(place));
@@ -366,6 +396,7 @@ static void exhaustion()
     for(unsigned again=0;again<3;++again)CHECK(s.open(late,Process)==kIOReturnNoResources && !late.box);
     CHECK(s.open(late,Server)==kIOReturnNoResources && s.places.refused()==4 && s.places.live()==most && s.places.bytes()==bytes &&
           s.vm.objectCount()==1 && s.vm.pagedLeaf(iova));
+    CHECK(s.budget.inUse()==s.charged() && !s.budget.refusals());   /* every place fits in the budget; the refusals were the places' */
     /* one goes: exactly its place is free again */
     const unsigned middle=most/2;
     CHECK(!s.close(*all[middle],0) && !s.open(late,Process) && late.place==middle && s.open(*all[middle],Process)==kIOReturnNoResources);
@@ -398,7 +429,7 @@ static void dyingClient(bool hangs)
     CHECK(s.close(dead,1000)==kIOReturnTimeout && !dead.box);
     CHECK(s.places.live()==at && s.places.orphans()==1 && s.places.orphan(at) && !s.places.connection(at));
     CHECK(s.vm.pagedLeaf(deadIova) && fixture.live.size()==pages && s.submit.hasCancelledJobs());
-    CHECK(!s.reap() && s.places.orphan(at));
+    CHECK(!s.reap() && s.places.orphan(at) && s.budget.inUse()==s.charged());   /* the orphan keeps its tables, and their charge */
     CHECK(!s.open(next,Process) && next.place==at+2);   /* not the orphan's place */
     const uint64_t nextIova=s.places.map().window(at+2).start,nextBo=s.bo(next,nextIova);
     CHECK(!s.submitJob(next,nextBo,nextIova,&third) && third==second+1);
@@ -416,7 +447,9 @@ static void dyingClient(bool hangs)
         CHECK(!s.submit.replay(&replayed) && replayed==2 && !s.submit.hasCancelledJobs());
         s.submit.resume();
     }
+    const uint64_t orphanCharge=s.budget.inUse();
     CHECK(s.reap()==1 && !s.places.orphans() && !s.places.orphan(at) && !s.vm.pagedLeaf(deadIova) && fixture.live.size()==held-1);
+    CHECK(s.budget.inUse()==s.charged() && s.budget.inUse()<orphanCharge);   /* the reap gave back the dead one's charge */
     /* the place is the next one's, with an empty window; the others never noticed */
     Connection heir;
     CHECK(!s.open(heir,Process) && heir.place==at && !heir.box->core.liveObjects() && !heir.box->core.windowPeak());
@@ -496,6 +529,7 @@ static unsigned threads()
             CHECK(reached<=s.places.map().count());
             for(unsigned place=0;place<reached;++place)seen+=__atomic_load_n(&s.places.at(place)->opens,__ATOMIC_RELAXED);
             (void)s.places.map().at(seen*Page);(void)s.submit.outstanding();(void)s.vm.mappedBytes();
+            CHECK(s.budget.inUse()<=s.budget.most() && s.budget.peak()<=s.budget.most());   /* the sysctl's figures, lock free */
             std::this_thread::yield();
         }
     });
@@ -560,6 +594,117 @@ static unsigned threads()
     return opened;
 }
 
+/* W-091 review P1: what one connection wires for its tables, and all of them. */
+static void tableBudget()
+{
+    std::unique_ptr<Shell> shell(new Shell);
+    shell->up();
+    Shell &s=*shell;
+    void *const task=reinterpret_cast<void *>(0x77);
+    const auto alloc=[](Connection &c,IOReturn want=kIOReturnSuccess) {
+        std::lock_guard<std::mutex> own(c.lock);
+        NativeAdrenoAbiBoAlloc request{Page,12,0};NativeAdrenoAbiBoAllocReply reply{};
+        CHECK(c.box->core.allocBo(&request,&reply,&ringClock)==want && !reply.handle==!!want);
+        return reply.handle;
+    };
+    const auto release=[](Connection &c,uint64_t handle) {
+        std::lock_guard<std::mutex> own(c.lock);
+        const NativeAdrenoAbiBoFree request{handle};
+        CHECK(!c.box->core.freeBo(&request));
+    };
+    /* the review's loop: imports whose wiring fails and allocations without memory, each a call that takes an entry and fails */
+    const auto failures=[&](Connection &c,unsigned count) {
+        std::lock_guard<std::mutex> own(c.lock);
+        NativeAdrenoUserClient &core=c.box->core;
+        const NativeAdrenoAbiBoImport import{0x20000000,2*Page};
+        const NativeAdrenoAbiBoAlloc request{Page,12,0};
+        for(unsigned i=0;i<count;++i) {
+            NativeAdrenoAbiBoAllocReply reply{};
+            fixture.prepare_fail=true;
+            CHECK(core.importBo(&import,task,&reply)==kIOReturnIOError && !reply.handle);
+            fixture.prepare_fail=false;fixture.allocation_fail=true;
+            CHECK(core.allocBo(&request,&reply,&ringClock)==kIOReturnNoMemory && !reply.handle);
+            fixture.allocation_fail=false;
+        }
+    };
+    Connection c;
+    CHECK(!s.open(c,Process));
+    NativeAdrenoUserClient &core=c.box->core;
+    failures(c,1);   /* the first takes the connection's first block of entries and its index */
+    const size_t tables=core.tableBytes();
+    const uint64_t wired=s.budget.inUse(),live=fixture.live.size(),metadata=fixture.metadata.size();
+    CHECK(tables && wired==s.charged() && !core.liveObjects());
+    failures(c,20000);   /* more than the 16384 entries a connection has */
+    CHECK(core.tableBytes()==tables && s.budget.inUse()==wired && fixture.live.size()==live && fixture.metadata.size()==metadata &&
+          !core.liveObjects() && !core.earlyReuses());
+    const uint64_t first=alloc(c);
+    CHECK(core.tokenOf(first)==1 && core.tableBytes()==tables);   /* the next object is the first entry's */
+    release(c,first);
+    /* From the freed slots: once NativeAdrenoClientSlotQuarantine objects came after it, the oldest freed slot is the next one's, and
+     * failed calls give it back first: the next object still gets it, its handle one generation on. */
+    native_adreno_slot_handles=1;
+    for(unsigned i=0;i<NativeAdrenoClientSlotQuarantine;++i)release(c,alloc(c));
+    const size_t grown=core.tableBytes();
+    failures(c,20000);
+    CHECK(core.tableBytes()==grown && s.budget.inUse()==s.charged() && !core.earlyReuses());
+    const uint64_t again=alloc(c);
+    CHECK(core.tokenOf(again)==1 && again>>32==2 && core.tableBytes()==grown);
+    native_adreno_slot_handles=0;
+    release(c,again);
+    CHECK(!s.close(c,0) && s.budget.inUse()==s.places.bytes());   /* the close gave back its tables and its fixed bytes */
+
+    /* Connections up to the budget: one costs its fixed bytes and tables with an object; the next open is refused cleanly. */
+    const uint64_t registry=s.budget.inUse();
+    {
+        Connection probe;
+        CHECK(!s.open(probe,Process));
+        release(probe,s.bo(probe,s.places.map().window(probe.place).start));
+        CHECK(!s.close(probe,0) && s.budget.inUse()==registry);
+    }
+    Connection one;
+    CHECK(!s.open(one,Process));
+    const uint64_t firstBo=s.bo(one,s.places.map().window(one.place).start),cost=s.budget.inUse()-registry;
+    constexpr unsigned Fit=8;
+    s.budget.limit=registry+Fit*cost+1;
+    std::vector<std::unique_ptr<Connection>> crowd;
+    std::vector<uint64_t> iovas;
+    for(unsigned i=1;i<Fit;++i) {
+        crowd.emplace_back(new Connection);
+        Connection &next=*crowd.back();
+        CHECK(!s.open(next,Process));
+        iovas.push_back(s.places.map().window(next.place).start+Page);
+        (void)s.bo(next,iovas.back());
+    }
+    CHECK(s.budget.inUse()==registry+Fit*cost && s.budget.inUse()==s.charged());
+    const unsigned notes=budgetNotes,places=s.places.live();
+    Connection refused;
+    CHECK(s.open(refused,Process)==kIOReturnNoResources && !refused.box && s.budget.refusals()==1 && budgetNotes==notes+1);
+    CHECK(s.places.live()==places && !s.places.refused() && s.budget.inUse()==registry+Fit*cost);   /* nothing else moved */
+    for(uint64_t iova:iovas)CHECK(s.vm.pagedLeaf(iova));
+    /* A connection's growth refused: a full first block of entries, the index's next size over the budget; its objects stay. The
+     * entries and index it has are its own: freeing one makes room for the next object at no charge. */
+    std::vector<uint64_t> held{firstBo};
+    while(held.size()<NativeAdrenoClientMinObjects)held.push_back(alloc(one));
+    CHECK(alloc(one,kIOReturnNoResources)==0 && one.box->core.liveObjects()==NativeAdrenoClientMinObjects && s.budget.refusals()==2);
+    release(one,held.back());held.pop_back();
+    held.push_back(alloc(one));   /* no budget for a fresh block: the freed slot early (as without memory for one) */
+    CHECK(one.box->core.liveObjects()==NativeAdrenoClientMinObjects && one.box->core.earlyReuses()==1 && s.budget.refusals()==3 &&
+          s.budget.inUse()==s.charged() && s.budget.inUse()<=s.budget.most());
+    for(size_t i=1;i<held.size();++i)release(one,held[i]);
+    /* one close: its charge comes back, and the refused open works */
+    CHECK(!s.close(*crowd.back(),0) && s.budget.inUse()==registry+(Fit-1)*cost);
+    crowd.pop_back();
+    CHECK(!s.open(refused,Process) && s.budget.refusals()==3);
+    for(auto &next:crowd)CHECK(!s.close(*next,0));
+    CHECK(!s.close(refused,0) && !s.close(one,0) && s.budget.inUse()==registry);
+    s.budget.limit=s.budget.share(UINT64_C(16)<<30);
+    CHECK(s.budget.peak()<=s.budget.most());
+    s.down();
+    std::printf("%u failed imports and allocations wired nothing (%zu table bytes before and after), %u connections up to a budget of "
+        "%llu bytes and the next refused, a connection's growth refused with its objects kept, every charge back; ",
+        4*20000,grown,Fit,(unsigned long long)(registry+Fit*cost+1));
+}
+
 int main(int argc,char **argv)
 {
     std::printf("PASS: the places' life: ");
@@ -567,6 +712,7 @@ int main(int argc,char **argv)
     if(!only) {
         randomOrder();
         exhaustion();
+        tableBudget();
     }
     dyingClient(false);dyingClient(true);dyingInSubmit();
     std::printf("a connection that dies with its job in the CP keeps its place and pages until the fence or a recovery resolves it; ");
