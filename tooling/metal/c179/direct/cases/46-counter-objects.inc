@@ -9,37 +9,22 @@ void expectTimestamps(NSData* data, std::initializer_list<uint64_t> expected, co
         require(std::memcmp(data.bytes, expected.begin(), data.length) == 0, reason);
 }
 
-id beginWrite(id samples, NSUInteger index)
+id begin(id samples, NSUInteger index)
 {
     const auto sendBegin = reinterpret_cast<id (*)(id, SEL, NSUInteger)>(objc_msgSend);
     return sendBegin(samples, sel_registerName("beginCounterWriteAtIndex:"), index);
 }
 
-id begin(id samples, NSUInteger index, uint64_t fence)
+// The GPU work that wrote the value retired (nullopt: it failed).
+bool retire(id write, std::optional<uint64_t> ticks)
 {
-    const auto bindFence = reinterpret_cast<BOOL (*)(id, SEL, uint64_t)>(objc_msgSend);
-    id write = beginWrite(samples, index);
-    require(write && bindFence(write, sel_registerName("bindCounterFence:"), fence),
-            "bind a fresh Direct counter write to its fence");
-    return write;
+    const auto send = reinterpret_cast<BOOL (*)(id, SEL, std::optional<uint64_t>)>(objc_msgSend);
+    return send(write, sel_registerName("retireWithTicks:"), ticks);
 }
 
-uint64_t* target(id write)
+void complete(id write, uint64_t ticks)
 {
-    const auto ticks = reinterpret_cast<uint64_t* (*)(id, SEL)>(objc_msgSend);
-    return ticks(write, sel_registerName("counterTicks"));
-}
-
-bool retire(id write, uint64_t fence, IOReturn status = kIOReturnSuccess)
-{
-    const auto retireFence = reinterpret_cast<BOOL (*)(id, SEL, uint64_t, IOReturn)>(objc_msgSend);
-    return retireFence(write, sel_registerName("retireCounterFence:status:"), fence, status);
-}
-
-void complete(id write, uint64_t fence, uint64_t ticks)
-{
-    *target(write) = ticks;
-    require(retire(write, fence), "retire a Direct timestamp write");
+    require(write && retire(write, ticks), "retire a Direct timestamp write");
 }
 
 } // namespace dm46Fixture
@@ -77,13 +62,14 @@ static void dm46(id<MTLDevice> device, char** argv)
     const auto middle = NSMakeRange(1, 2);
     const auto whole = NSMakeRange(0, 4);
     const auto wrapped = NSMakeRange(NSUIntegerMax - 1, 4);
-    constexpr uint64_t missing = MTLCounterErrorValue;
-    expectTimestamps([samples resolveCounterRange:middle], {missing, missing}, "two unsampled legacy slots occupy 16 bytes");
+    constexpr uint64_t failedValue = MTLCounterErrorValue;
+    // Metal on the Mac (M5 Pro, 27.2): a never-written sample resolves to 0.
+    expectTimestamps([samples resolveCounterRange:middle], {0, 0}, "two unsampled legacy slots resolve to zero");
     expectTimestamps([samples resolveCounterRange:NSMakeRange(4, 0)], {}, "empty range at the end of a sample buffer");
     require(![samples resolveCounterRange:wrapped] && ![samples resolveCounterRange:NSMakeRange(3, 2)] &&
             ![samples resolveCounterRange:NSMakeRange(0, NSUIntegerMax / 8 + 1)], "invalid legacy resolve ranges return nil");
 
-    require(!beginWrite(samples, samples.sampleCount), "an out-of-range sample has no write target");
+    require(!begin(samples, samples.sampleCount), "an out-of-range sample has no write");
     auto queue = [device newCommandQueue];
     auto command = [queue commandBuffer];
     auto encoder = [command computeCommandEncoder];
@@ -94,31 +80,26 @@ static void dm46(id<MTLDevice> device, char** argv)
     [command waitUntilCompleted];
     require(command.status == MTLCommandBufferStatusCompleted && !command.error,
             "an out-of-range sample leaves the command buffer healthy");
-    expectTimestamps([samples resolveCounterRange:whole], {missing, missing, missing, missing},
+    expectTimestamps([samples resolveCounterRange:whole], {0, 0, 0, 0},
                      "a skipped sample leaves the legacy allocation unsampled");
 
-    auto first = begin(samples, 1, 1);
-    *target(first) = 9;
-    require(!retire(first, 2), "the wrong fence cannot publish a nonzero timestamp");
-    expectTimestamps([samples resolveCounterRange:middle], {missing, missing}, "pending legacy slots remain unsampled");
-    complete(first, 1, 9);
-    auto old = begin(samples, 2, 3);
-    auto latest = begin(samples, 2, 3);
-    require(target(old) != target(latest), "overlapping submissions have distinct writable addresses");
-    complete(latest, 3, 20);
-    *target(old) = 99;
-    require(!retire(old, 3), "an old generation on the same fence cannot overwrite the newer result");
+    complete(begin(samples, 1), 9);
+    auto old = begin(samples, 2);
+    auto latest = begin(samples, 2);
+    // Metal on the Mac: an encoded or in-flight sample still resolves to the previous value.
+    expectTimestamps([samples resolveCounterRange:middle], {9, 0}, "a pending write leaves the slot readable");
+    complete(latest, 20);
+    require(!retire(old, 99), "an older write of the same slot cannot overwrite the newer result");
     NSData* snapshot = [samples resolveCounterRange:middle];
     expectTimestamps(snapshot, {9, 20}, "the two raw ticks are packed consecutively in the snapshot");
 
-    auto zero = begin(samples, 1, 4);
-    expectTimestamps([samples resolveCounterRange:middle], {missing, 20}, "overwrite makes the old result unavailable immediately");
-    complete(zero, 4, 0);
-    auto failed = begin(samples, 2, 5);
-    *target(failed) = 31;
-    require(!retire(failed, 5, kIOReturnIOError) && !retire(failed, 5), "failed retirement cannot publish on retry");
-    expectTimestamps([samples resolveCounterRange:whole], {missing, 0, missing, missing},
-                     "legacy resolve distinguishes a valid zero from an unavailable sample");
+    auto replaced = begin(samples, 1);
+    expectTimestamps([samples resolveCounterRange:middle], {9, 20}, "a begun replacement keeps the old result until it retires");
+    complete(replaced, 0);
+    auto failed = begin(samples, 2);
+    require(!retire(failed, std::nullopt) && !retire(failed, 31), "failed retirement cannot publish on retry");
+    expectTimestamps([samples resolveCounterRange:whole], {0, 0, failedValue, 0},
+                     "a failed write resolves to the counter error value, a valid zero to zero");
     expectTimestamps(snapshot, {9, 20}, "later writes cannot modify an earlier CPU snapshot");
 
     descriptor.storageMode = MTLStorageModePrivate;
@@ -144,10 +125,10 @@ static void dm46(id<MTLDevice> device, char** argv)
         auto temporary = [device newCounterSampleBufferWithDescriptor:descriptor error:&error];
         require(temporary && !error, "create a sample buffer for the lifetime check");
         weakSamples = temporary;
-        retainedWrite = begin(temporary, 0, 6);
+        retainedWrite = begin(temporary, 0);
     }
     require(weakSamples, "a pending write extends the sample buffer lifetime");
-    complete(retainedWrite, 6, 41);
+    complete(retainedWrite, 41);
     expectTimestamps([weakSamples resolveCounterRange:NSMakeRange(0, 1)], {41}, "retirement after releasing the caller's sample buffer");
     retainedWrite = nil;
     require(!weakSamples, "retirement leaves no ownership cycle");
@@ -169,29 +150,25 @@ static void dm46(id<MTLDevice> device, char** argv)
             [device sizeOfCounterHeapEntry:heap.type] == 8, "heap factory and packed timestamp entry size");
     require(![heap resolveCounterRange:wrapped], "wrapped heap resolve range returns nil");
     expectTimestamps([heap resolveCounterRange:middle], {0, 0}, "two unused heap entries occupy 16 bytes");
-    require(!beginWrite(heap, NSUIntegerMax), "an out-of-range heap sample has no write target");
+    require(!begin(heap, NSUIntegerMax), "an out-of-range heap sample has no write");
     expectTimestamps([heap resolveCounterRange:whole], {0, 0, 0, 0}, "a skipped sample leaves the heap empty");
-    complete(begin(heap, 1, 7), 7, 9);
-    auto oldHeap = begin(heap, 2, 8);
-    auto latestHeap = begin(heap, 2, 9);
-    complete(latestHeap, 9, 20);
-    *target(oldHeap) = 99;
-    require(!retire(oldHeap, 8), "older heap generation retired after its replacement");
+    complete(begin(heap, 1), 9);
+    auto oldHeap = begin(heap, 2);
+    complete(begin(heap, 2), 20);
+    require(!retire(oldHeap, 99), "older heap generation retired after its replacement");
     [heap invalidateCounterRange:wrapped];
     expectTimestamps([heap resolveCounterRange:whole], {0, 9, 20, 0},
                      "a wholly out-of-range invalidation leaves all heap entries intact");
 
-    auto invalidated = begin(heap, 1, 10);
+    auto invalidated = begin(heap, 1);
     [heap invalidateCounterRange:NSMakeRange(1, 1)];
-    *target(invalidated) = 11;
-    require(!retire(invalidated, 10), "invalidation defeats stale retirement");
+    require(!retire(invalidated, 11), "invalidation defeats stale retirement");
     expectTimestamps([heap resolveCounterRange:middle], {0, 20}, "invalidating a heap entry leaves its neighbor intact");
 
-    complete(begin(heap, 1, 11), 11, 12);
-    auto tail = begin(heap, 3, 12);
+    complete(begin(heap, 1), 12);
+    auto tail = begin(heap, 3);
     [heap invalidateCounterRange:NSMakeRange(2, NSUIntegerMax)];
-    *target(tail) = 13;
-    require(!retire(tail, 12), "clamped invalidation defeats stale retirement in the heap tail");
+    require(!retire(tail, 13), "clamped invalidation defeats stale retirement in the heap tail");
     expectTimestamps([heap resolveCounterRange:whole], {0, 12, 0, 0},
                      "an overflowing invalidate range clears only its in-bounds entries");
 
