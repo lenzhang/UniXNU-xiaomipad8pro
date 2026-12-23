@@ -81,6 +81,7 @@ MUTANTS = {
                                                '        k.reached[s] = next;\n        if (logged_', 'uplow_host'),
     'new limits are not written': (Q, '        program(env, c, s, trips::window(l, k.reached[s]));\n      }\n    }\n    summarize(table);\n    apply',
                                    '      }\n    }\n    summarize(table);\n    apply', 'uplow_host'),
+    'a record in the inbox does not bring the next sweep': (Q, 'ctl_[c].attached && (ctl_[c].inbox || ', 'ctl_[c].attached && (', 'record'),
     'an interrupt inside a step is unmasked unread': (Q, 'want = desired(c) | (k.inbox & ours);', 'want = desired(c);', 'uplow_host'),
     'no clear before an unmask': (Q, 'if (unmasking) pulseClear(env, c, unmasking);', '(void)unmasking;', 'uplow_host'),
     'the lower side stays masked after a wake': (Q, '    suspended_ = false;\n    prepared_ = false;', '    prepared_ = false;', 'uplow_host'),

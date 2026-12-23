@@ -171,6 +171,7 @@ static std::condition_variable gWaiters;
 static Machine *gMachine;
 static const TsensIo &kTsensIo = kIo;
 static bool gIrqOn = true;
+static std::function<void()> gBeforeStep;     // a scene's moment inside hookPolled, just before the machine's step
 namespace irq {
 static void hookKick()
 {
@@ -185,18 +186,16 @@ static void hookKick()
 struct View { bool trusted, crossed, polled, unexplained; };
 static View hookView() { return {gMachine->trusted(), gMachine->crossed(), gMachine->polled(), gMachine->unexplained()}; }
 static uint32_t hookEpoch() { return gEpoch.load(); }
-static bool hookPending()
-{
-  if (!gMachine->live()) return false;
-  for (unsigned c = 0; c < kControllers; ++c)
-    if (gModel->ctl[c].events || (gMachine->attached(c) && gModel->ctl[c].gicOff)) return true;
-  return false;
-}
+static bool hookPending() { return gMachine->pending(kEnv); }   // PianoThermalIrq.cpp's
 static void hookPolled(const Monitor &m, const trips::Table &table, uint64_t nowMs)
 {
   if (!gIrqOn) return;
-  if (gMachine->phase() == Phase::starting) gMachine->start(kEnv, m, table, nowMs);
-  else gMachine->step(kEnv, m, table, nowMs);
+  if (gMachine->phase() == Phase::starting) {
+    gMachine->start(kEnv, m, table, nowMs);
+    return;
+  }
+  if (gBeforeStep) gBeforeStep();
+  gMachine->step(kEnv, m, table, nowMs);
 }
 static void hookTrips(const Monitor &m, const trips::Table &table)
 {
@@ -413,6 +412,7 @@ struct World {
     gVotes.clear();
     gLaunchNs = gInputNs = 0;
     gIrqOn = true;
+    gBeforeStep = nullptr;
     gCpuDark = 0;
     gGpuLoad = 0;
     gProfileNow = uint32_t(Profile::performance);
@@ -433,6 +433,7 @@ struct World {
   }
   ~World()
   {
+    gBeforeStep = nullptr;
     unregisterPerfcontrol(thermal->sched_);
     CHECK(!model.runaway && !model.badWrite);
   }
@@ -1534,6 +1535,46 @@ static void testCritical()
   }
 }
 
+// Review P1-1 (12-23): a crossing whose interrupt comes in the middle of a step, after the step took the handler's records. apply()
+// keeps it masked in the machine's inbox for the next step, and that step must come in the very next pass, an interrupt sweep, not at
+// the next rest sweep (a zone that only Policy reads, at trusted rest: nothing else would read it).
+static void testLateRecord()
+{
+  unsigned injected = 0, prompt = 0, moved = 0;
+  uint64_t slowest = 0;
+  for (unsigned seed = 0; seed < 24; ++seed) {
+    World w(7700 + seed);
+    const unsigned c = 2 + seed % 2, s = w.rng() % kMap[c].count;
+    const uint64_t from = nowNs() + 3 * kSec + w.rng() % 6000 * kMs;
+    uint64_t at = 0;
+    unsigned irqBefore = 0, passAt = 0;
+    bool armed = false, checked = false;
+    gBeforeStep = [&] {
+      if (armed || nowNs() < from || !w.machine.trusted() || w.machine.crossed() || w.machine.rest() == false) return;
+      armed = true;
+      w.model.locked = true;                               // it comes while the step holds the lock: after the step's take
+      w.model.ctl[c].temp[s] = w.machine.armedWindow(c, s).high + 5;
+      w.model.settle();
+      at = nowNs();
+      irqBefore = swept(Sweep::irq);
+      passAt = w.passes;
+    };
+    w.onPass = [&] {
+      if (!armed || checked || w.passes == passAt) return;   // the injection's own pass ends first
+      checked = true;
+      ++injected;
+      prompt += swept(Sweep::irq) == irqBefore + 1;
+      moved += w.machine.reached(c, s) != 0 && w.machine.armedWindow(c, s).high > w.model.ctl[c].temp[s];
+      slowest = std::max(slowest, nowNs() - at);
+      w.end = nowNs();
+    };
+    w.go(from - nowNs() + 8 * kSec);
+  }
+  std::printf("  a record taken in the middle of a step: %u of %u processed in the next pass (an interrupt sweep), %u windows moved; at most %.1f ms\n",
+              prompt, injected, moved, slowest / 1e6);
+  CHECK(injected == 24 && prompt == injected && moved == injected && slowest <= 2 * kMs);
+}
+
 // A sensor without a reading, a controller that lost its setup: seen by the guard or at the next sweep.
 static void testLostReadings()
 {
@@ -1641,7 +1682,7 @@ int main(int argc, char **argv)
       {"stream", testStream}, {"desktop", testDesktop}, {"app", testApp}, {"step", testLoadStep}, {"board", testBoard}, {"events", testEvents},
       {"ramp", testLostRamp}, {"rest", testLostAtRest}, {"gpu", testLostUnderGpu}, {"ladder", testLadder}, {"sleep", testSleep}, {"publish", testPublish},
       {"off", testNoInterrupts}, {"polled", testPolledGovernor}, {"boost", testBootBoost}, {"limit", testLimitMoves}, {"critical", testCritical},
-      {"readings", testLostReadings},
+      {"readings", testLostReadings}, {"record", testLateRecord},
       {"works", [&] { testLimits(World::Path::works, seeds); }}, {"lost", [&] { testLimits(World::Path::lost, seeds); }},
       {"late", [&] { testLimits(World::Path::late, seeds); }}, {"spurious", [&] { testLimits(World::Path::spurious, seeds); }},
   };

@@ -834,9 +834,28 @@ static std::unique_ptr<std::mt19937> gRng;   // 2.5 KB: not on a stack
   sc.mc.step(kEnv, sc.m, sc.table, sc.model.nowMs);
   CHECK(sc.handled() == before + 1);
   CHECK(is(sc.armed(0, 5), kNoLow, 850) && (sc.model.ctl[0].mask & upperBit(5)));   // kept masked, not yet processed
+  CHECK(sc.mc.pending(kEnv) && !sc.model.ctl[0].events);   // in the inbox: the caller's next pass must sweep at once all the same
   sc.poll(1);
-  CHECK(is(sc.armed(0, 5), 799, 900) && sc.handled() == before + 1);
+  CHECK(is(sc.armed(0, 5), 799, 900) && sc.handled() == before + 1 && !sc.mc.pending(kEnv));
   CHECK(!sc.model.runaway && !sc.model.badWrite);
+
+  // A record that a heartbeat's wait finds beside its own bit stays for the step: one interrupt for the crossing, not a second one.
+  auto s2Storage = std::make_unique<Scene>();
+  auto &s2 = *s2Storage;
+  CHECK(s2.start());
+  s2.poll(5000);
+  s2.mc.woke();                              // every controller answers a heartbeat in the next step
+  s2.model.advance(1);
+  s2.m.poll(kIo);                            // the sweep's readings, before the crossing
+  s2.model.locked = true;
+  s2.model.ctl[0].temp[5] = 880;
+  s2.model.settle();
+  const uint64_t before2 = s2.handled(), beats2 = s2.mc.beats();
+  s2.mc.step(kEnv, s2.m, s2.table, s2.model.nowMs);
+  CHECK(s2.mc.beats() == beats2 + kControllers && s2.mc.pending(kEnv));
+  s2.poll(1);
+  CHECK(is(s2.armed(0, 5), 799, 900) && s2.since(before2, beats2) == 1 && !s2.mc.pending(kEnv));
+  CHECK(!s2.model.runaway && !s2.model.badWrite);
 }
 
 // Random temperatures and faults. What must hold after every step while the path is live: a reading past its window is either
@@ -936,7 +955,7 @@ bool wait(void *, unsigned c, uint32_t bits, uint32_t most)
   const uint64_t deadline = ms(nullptr) + most;
   for (;;) {
     const uint64_t seen = now(), at = ms(nullptr);         // before the take: what the line's thread found by then is in it
-    if (take(nullptr, c) & bits) return true;
+    if (events[c].fetch_and(~bits) & bits) return true;    // the other bits stay for the step
     if (at >= deadline) return false;
     sleep(seen, uint32_t(deadline - at));
   }
@@ -951,7 +970,8 @@ void quiet(void *, const char *fmt, ...)                    // only what must no
   std::printf("\n");
 }
 const Env env = {nullptr, regs, [](void *, unsigned) { return true; },
-                 [](void *) { maskLock.lock(); return uintptr_t(0); }, [](void *, uintptr_t) { maskLock.unlock(); }, take, wait,
+                 [](void *) { maskLock.lock(); return uintptr_t(0); }, [](void *, uintptr_t) { maskLock.unlock(); }, take,
+                 [](void *, unsigned c) { return events[c].load(); }, wait,
                  [](void *, unsigned c) { attached[c] = true; return true; }, [](void *, unsigned) { return true; }, [](void *, unsigned) {},
                  [](void *, unsigned c) { return uint64_t(handled[c]); }, ms, quiet};
 const TsensIo io = {nullptr, read, [](void *, unsigned) { return true; }};

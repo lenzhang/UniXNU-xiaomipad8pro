@@ -198,12 +198,13 @@ static uint32_t envTake(void *, unsigned c)
   gModel->ctl[c].events = 0;
   return e;
 }
+static uint32_t envPeek(void *, unsigned c) { return gModel->ctl[c].events; }
 static bool envWait(void *, unsigned c, uint32_t bits, uint32_t ms)
 {
   for (uint32_t t = 0; t <= ms; ++t) {
     gModel->pump();
     if (gModel->ctl[c].events & bits) {
-      gModel->ctl[c].events = 0;
+      gModel->ctl[c].events &= ~bits;                    // the other bits stay for the step
       return true;
     }
     if (gModel->elapse) gModel->elapse(1);
@@ -232,7 +233,7 @@ static void envNote(void *, const char *fmt, ...)
   gModel->notes.emplace_back(line.get());
   if (std::getenv("UPLOW_VERBOSE")) std::printf("  [%llu] %s\n", (unsigned long long)gModel->nowMs, line.get());
 }
-static const Env kEnv = {nullptr, kRegs, envMapped, envLock, envUnlock, envTake, envWait, envAttach, envLineLive, envDisable, envCount,
+static const Env kEnv = {nullptr, kRegs, envMapped, envLock, envUnlock, envTake, envPeek, envWait, envAttach, envLineLive, envDisable, envCount,
                          envNow, envNote};
 
 static uint32_t ioRead(void *, unsigned c, uint32_t off) { return gModel->read(c, off); }

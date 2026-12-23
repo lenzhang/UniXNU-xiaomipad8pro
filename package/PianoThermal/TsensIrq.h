@@ -131,7 +131,9 @@ struct Env {
   uintptr_t (*lock)(void *context);                   // the mask lock (the handler takes it too), interrupts off
   void (*unlock)(void *context, uintptr_t token);
   uint32_t (*take)(void *context, unsigned controller);   // the handler's record of masked bits, exchanged for 0
-  // Waits up to ms for any of `bits` in the controller's record (the start's proof; consumes the record). True: they came.
+  uint32_t (*peek)(void *context, unsigned controller);   // ... read, and left where it is
+  // Waits up to ms for any of `bits` in the controller's record (the proof, a heartbeat) and takes those; the record's other bits stay
+  // in it for the step. True: they came.
   bool (*wait)(void *context, unsigned controller, uint32_t bits, uint32_t ms);
   bool (*attach)(void *context, unsigned controller);    // the controller's SPI (logs its own line)
   bool (*lineLive)(void *context, unsigned controller);  // false once its storm guard disabled it
@@ -167,6 +169,15 @@ class Machine {
   }
   // A sensor read above its window and its interrupt has not come yet: read on.
   bool unexplained() const { return phase_ == Phase::live && rising_; }
+  // The next pass must sweep at once: a record of the handler that no step has processed yet, whether still in its word or already
+  // taken by apply() into the inbox (its bits stay masked until the next step), or a line its storm guard has disabled.
+  bool pending(const Env &env) const
+  {
+    if (phase_ != Phase::live) return false;
+    for (unsigned c = 0; c < kControllers; ++c)
+      if (ctl_[c].attached && (ctl_[c].inbox || env.peek(env.context, c) || !env.lineLive(env.context, c))) return true;
+    return false;
+  }
   // The trips as the windows see them. An interrupt counts as its crossing even if the reading is just under the trip, so these can
   // hold a trip that the readings alone do not; its consumer must be polled all the same, the window waits at the next one.
   bool crossed() const { return phase_ == Phase::live && crossed_; }

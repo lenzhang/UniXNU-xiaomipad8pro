@@ -128,12 +128,13 @@ void envUnlock(void *, uintptr_t token)
   ml_set_interrupts_enabled(boolean_t(token));
 }
 uint32_t envTake(void *, unsigned c) { return __atomic_exchange_n(&gCtl[c].events, 0u, __ATOMIC_ACQ_REL); }
+uint32_t envPeek(void *, unsigned c) { return __atomic_load_n(&gCtl[c].events, __ATOMIC_ACQUIRE); }
 bool envWait(void *, unsigned c, uint32_t bits, uint32_t ms)
 {
   const uint64_t deadline = nowMsBoot() + ms;
   for (;;) {
     const uint32_t seen = gWake.now();
-    if (envTake(nullptr, c) & bits) return true;
+    if (__atomic_fetch_and(&gCtl[c].events, ~bits, __ATOMIC_ACQ_REL) & bits) return true;   // the other bits stay for the step
     const uint64_t now = nowMsBoot();
     if (now >= deadline) return false;
     gWake.wait(seen, uint32_t(deadline - now));
@@ -165,7 +166,7 @@ void envNote(void *, const char *fmt, ...)
   thermalNoteV(fmt, ap, 600);
   va_end(ap);
 }
-const uplow::Env kEnv = {nullptr, kRegs, envMapped, envLock, envUnlock, envTake, envWait, envAttach, envLineLive, envDisable,
+const uplow::Env kEnv = {nullptr, kRegs, envMapped, envLock, envUnlock, envTake, envPeek, envWait, envAttach, envLineLive, envDisable,
                          envCount, envNow, envNote};
 
 [[clang::noinline]] void publish()
@@ -254,13 +255,7 @@ pianothermal::irq::View pianothermal::irq::hookView()
 
 uint32_t pianothermal::irq::hookEpoch() { return gWake.now(); }
 
-bool pianothermal::irq::hookPending()
-{
-  if (!gMachine.live()) return false;
-  for (unsigned c = 0; c < kControllers; ++c)
-    if (__atomic_load_n(&gCtl[c].events, __ATOMIC_ACQUIRE) || (gMachine.attached(c) && !gCtl[c].line.live())) return true;
-  return false;
-}
+bool pianothermal::irq::hookPending() { return gMachine.pending(kEnv); }
 
 void pianothermal::irq::hookSleep(uint32_t ms, const volatile bool *stop, uint32_t epoch)
 {
