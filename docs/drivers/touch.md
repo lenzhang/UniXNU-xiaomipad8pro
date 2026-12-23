@@ -678,6 +678,10 @@ fingers does not matter. Nothing else is published for the panel: no pointer, no
   sent.
 - A palm (`TouchTrack.h`), lost frames, a system sleep, a display off and a closed cover's panel park (`powerEndsTouches`, §16):
   every live touch is cancelled (tip with Untouch, then released). After a palm, nothing more is sent until every contact is up.
+- A frame that arrives while touch is not accepted (the system off, the display off, the panel parked) opens nothing
+  (`nativeFrame`). An injected script's end lifts whatever it left down (`nativeSourceEnd`). The stale-interrupt re-doze is never
+  sent under a touch.
+- Every touch that went down ends exactly once, lifting or cancelled (W-181).
 - Reports go out only while a finger is down, one per frame, plus the lift. Nothing is sent at rest.
 
 #### 17.2 What macOS makes of it (touch-native2 and touch-native3, 2026-11-23, measured)
@@ -709,9 +713,17 @@ as touch S`, `native: touch S (contact N) up`, `native: touch S (contact N) canc
 `touches at N s: ...` line comes with the periodic stats.
 
 `sysctl machdep.piano_touch_native` reads `published=1 driver=IOHIDEventDriver slots=10 axes=panel displayintegrated=1 builtin=1
-collection=1 primary=0xd/0x4`. Then come the counters `reports errors downs ups cancels palms full maxfingers rotation`, the UUID
-fields (`uuid uuidsrc uuidservice republishes dropped deferred`), the injection fields and the GPIO162 fields. Root's words are
-`axes=panel|desktop` and `uuid=U` (§18.3). Two fingers used normally leave `cancels` at 0 and `maxfingers` at 2 or more.
+collection=1 primary=0xd/0x4`. Then come the counters `reports errors downs ups cancels palms full maxfingers rotation open
+unbalanced`, the UUID fields (`uuid uuidsrc uuidservice republishes dropped deferred`), the injection fields and the GPIO162 fields.
+Root's words are `axes=panel|desktop` and `uuid=U` (§18.3).
+- `downs`, `ups` and `cancels` count touches, not reports or events: two fingers cancelled together are `cancels` +2. Before
+  2026-12-24 (W-181) a cancel counted once per event, so two fingers cancelled by one display-off read as `cancels` +1 with one
+  touch apparently open. The HID stream was balanced; the counter was wrong.
+- `open` is the number of touches down now. Always `downs = ups + cancels + open`, and `open` is 0 at rest.
+- `unbalanced` counts frames or cancels after which that did not hold. It must stay 0; each of the first five also logs
+  `native: INVARIANT broken after a ...`.
+- `palms` counts palm events.
+- Two fingers used normally leave `cancels` at 0 and `maxfingers` at 2 or more.
 
 #### 17.4 Test-only injection (`piano-touch-inject=1`, `TouchInject.h`)
 Root writes a keyframe script to `machdep.piano_touch_inject`: segments `MS:x,y[,area];x,y ...` in panel pixels. The area is in sensor
@@ -729,7 +741,9 @@ For example, a pinch out about the middle:
   - a two-finger double tap: smart magnify 1;
   - a two-finger pan in a scroll view: it scrolls;
   - a two-finger single tap: nothing (by design, §17.2);
-  - each with `cancels` unchanged and every down matched by an up.
+  - each with `cancels` unchanged and every down matched by an up;
+  - a transition with N fingers held (the display off, `pmset sleepnow`, the cover closed): `cancels` +N, then `open=0` and
+    `unbalanced=0`.
 - Real fingers: read the `machdep.piano_touch_native` counters only, before and after.
 - `ioreg`: PianoTouchScreen with IOHIDEventDriver, and no other HID device of the panel.
 - Regressions: tap, long press, the keyboard, the cover's trackpad, sleep, display off and cover close.
@@ -741,6 +755,10 @@ For example, a pinch out about the middle:
   give downs = ups = 157, cancels 0, maxfingers 2, no cancel in any report; a loss after that cancels the live touches.
 - Ten contacts in slots 1 to 10; an eleventh unslotted; a lift before reuse.
 - `powerEndsTouches`: suspend, display off and panel park cancel; resume and unmute do not.
+- W-181: 2, 3, 5 and 10 touches at a system sleep, a display off and a panel park, through the router rig and the real matrix
+  path. Also: a transition in the middle of a multi-contact change; frames after it (nothing opens); two transitions in a row; an
+  injected hold interrupted by the display off; a script ending with its contacts held. Each is asserted on the HID side (no
+  transducer left touching or in range) and on `downs = ups + cancels + open`.
 - The pipeline from synthetic frames through the matrix, the tracker and the router: power, corrupt frames during a contact, a
   silent contact stall, the rotation latch.
 - Script parsing.
