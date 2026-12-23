@@ -28,7 +28,7 @@
 //   vis-reset, vis-accum  two passes counting samples into one visibility slot, the second Reset or
 //             Accumulate (Metal 26 visibilityResultType)                                               [Q6]
 //   vis-reset-pre, vis-accum-pre  one pass over slots that already hold values: Counting adds, Boolean ORs
-//             (4 | 1 = 5), an untouched slot keeps its value                                          [Q6]
+//             (4 | 1 = 5, 5 | 1 = 5), an untouched slot keeps its value                               [Q6]
 //   counters  the device's counter sampling points (no draw)                                           [Q7]
 //   nan-blend  blend colour NaN with factors that do not use it                                        [B23]
 //   nan-bias  depth bias NaN with an Always depth test: the colour is drawn                            [B23]
@@ -751,10 +751,10 @@ static int modeVisibility(int accumulate)
     return value == want ? 0 : 1;
 }
 
-// Accumulate against values already in the buffer: slots 1..4 hold 1000, 4, 0, 1000 before one pass of the
-// given type that counts into slot 1, sets Boolean on slot 2 and slot 3 and leaves slot 4 alone (slot 0 holds
+// Accumulate against values already in the buffer: slots 1..5 hold 1000, 4, 0, 1000, 5 before one pass of the
+// given type that counts into slot 1, sets Boolean on slots 2, 3 and 5 and leaves slot 4 alone (slot 0 holds
 // 0xeeee... throughout). Prints the slots; `want` is the Mac's answer (frag-mac-expected.txt).
-static int modeVisibilityPrefilled(int accumulate, const unsigned long long want[5])
+static int modeVisibilityPrefilled(int accumulate, const unsigned long long want[6])
 {
     NSError* error = nil;
     id<MTLRenderPipelineState> state = pipeline(rectPipeline("fs_color", MTLPixelFormatRGBA8Unorm), &error);
@@ -768,6 +768,7 @@ static int modeVisibilityPrefilled(int accumulate, const unsigned long long want
     slots[2] = 4;
     slots[3] = 0;
     slots[4] = 1000;
+    slots[5] = 5;
     id<MTLCommandBuffer> cb = [gQueue commandBuffer];
     MTLRenderPassDescriptor* p = colorPass(color, MTLClearColorMake(0, 0, 0, 0));
     p.visibilityResultBuffer = results;
@@ -781,15 +782,18 @@ static int modeVisibilityPrefilled(int accumulate, const unsigned long long want
     drawRect(e, params(0.5f, kRed, 0, 0, kSide, kSide), 1);
     [e setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:24];
     drawRect(e, params(0.5f, kRed, 0, 0, kSide, kSide), 1);
+    [e setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:40];
+    drawRect(e, params(0.5f, kRed, 0, 0, kSide, kSide), 1);
     [e endEncoding];
     const int rc = complete(cb);
     if (rc)
         return rc;
     int good = 1;
-    for (int i = 0; i < 5; ++i)
+    for (int i = 0; i < 6; ++i)
         good &= slots[i] == want[i];
-    printf("mtlfrag mode=%s slots=%llx,%llu,%llu,%llu,%llu want=%llx,%llu,%llu,%llu,%llu result=%s\n", gMode, slots[0],
-           slots[1], slots[2], slots[3], slots[4], want[0], want[1], want[2], want[3], want[4], good ? "OK" : "WRONG");
+    printf("mtlfrag mode=%s slots=%llx,%llu,%llu,%llu,%llu,%llu want=%llx,%llu,%llu,%llu,%llu,%llu result=%s\n", gMode,
+           slots[0], slots[1], slots[2], slots[3], slots[4], slots[5], want[0], want[1], want[2], want[3], want[4],
+           want[5], good ? "OK" : "WRONG");
     return good ? 0 : 1;
 }
 
@@ -1121,11 +1125,11 @@ static int run(const char* mode)
     if (!strcmp(mode, "vis-reset")) return modeVisibility(0);
     if (!strcmp(mode, "vis-accum")) return modeVisibility(1);
     if (!strcmp(mode, "vis-reset-pre")) {
-        static const unsigned long long want[5] = {0xeeeeeeeeeeeeeeeeull, 256, 1, 1, 1000};
+        static const unsigned long long want[6] = {0xeeeeeeeeeeeeeeeeull, 256, 1, 1, 1000, 1};
         return modeVisibilityPrefilled(0, want);
     }
     if (!strcmp(mode, "vis-accum-pre")) {
-        static const unsigned long long want[5] = {0xeeeeeeeeeeeeeeeeull, 1256, 5, 1, 1000};
+        static const unsigned long long want[6] = {0xeeeeeeeeeeeeeeeeull, 1256, 5, 1, 1000, 5};
         return modeVisibilityPrefilled(1, want);
     }
     if (!strcmp(mode, "counters")) return modeCounters();

@@ -25,6 +25,24 @@ rm=sysmem mtlfrag mode=unspec red=256 want=256 px=255,0,0,255 result=OK
 rm=auto mtlfrag mode=unspec-mask red=256 want=256 px=255,0,0,255 result=OK
 rm=gmem mtlfrag mode=unspec-mask red=256 want=256 px=255,0,0,255 result=OK
 rm=sysmem mtlfrag mode=unspec-mask red=256 want=256 px=255,0,0,255 result=OK
+rm=auto mtlfrag mode=mask-rg mask=0xc blend=0 written=RG want=RG px=64,191,128,128 odd=0 result=OK
+rm=gmem mtlfrag mode=mask-rg mask=0xc blend=0 written=RG want=RG px=64,191,128,128 odd=0 result=OK
+rm=sysmem mtlfrag mode=mask-rg mask=0xc blend=0 written=RG want=RG px=64,191,128,128 odd=0 result=OK
+rm=auto mtlfrag mode=mask-unspec mask=0x10 blend=0 written=RGBA want=RGBA px=64,191,255,0 odd=0 result=OK
+rm=gmem mtlfrag mode=mask-unspec mask=0x10 blend=0 written=RGBA want=RGBA px=64,191,255,0 odd=0 result=OK
+rm=sysmem mtlfrag mode=mask-unspec mask=0x10 blend=0 written=RGBA want=RGBA px=64,191,255,0 odd=0 result=OK
+rm=auto mtlfrag mode=mask-unspec-blend mask=0x10 blend=1 written=RGBA want=RGBA px=64,191,255,0 odd=0 result=OK
+rm=gmem mtlfrag mode=mask-unspec-blend mask=0x10 blend=1 written=RGBA want=RGBA px=64,191,255,0 odd=0 result=OK
+rm=sysmem mtlfrag mode=mask-unspec-blend mask=0x10 blend=1 written=RGBA want=RGBA px=64,191,255,0 odd=0 result=OK
+rm=auto mtlfrag mode=mask-unspec-red mask=0x18 blend=0 written=RGBA want=RGBA px=64,191,255,0 odd=0 result=OK
+rm=gmem mtlfrag mode=mask-unspec-red mask=0x18 blend=0 written=RGBA want=RGBA px=64,191,255,0 odd=0 result=OK
+rm=sysmem mtlfrag mode=mask-unspec-red mask=0x18 blend=0 written=RGBA want=RGBA px=64,191,255,0 odd=0 result=OK
+rm=auto mtlfrag mode=vs-atomic bits=0x3f want=0x3f red=256 result=OK
+rm=gmem mtlfrag mode=vs-atomic bits=0x3f want=0x3f red=256 result=OK
+rm=sysmem mtlfrag mode=vs-atomic bits=0x3f want=0x3f red=256 result=OK
+rm=auto mtlfrag mode=fs-atomic count=256 want=256 distinct=256 red=256 result=OK
+rm=gmem mtlfrag mode=fs-atomic count=256 want=256 distinct=256 red=256 result=OK
+rm=sysmem mtlfrag mode=fs-atomic count=256 want=256 distinct=256 red=256 result=OK
 rm=auto mtlfrag mode=late-depth marked=256 red=0 result=OK
 rm=gmem mtlfrag mode=late-depth marked=256 red=0 result=OK
 rm=sysmem mtlfrag mode=late-depth marked=256 red=0 result=OK
@@ -64,6 +82,12 @@ rm=sysmem mtlfrag mode=vis-reset samples=256 want=256 result=OK
 rm=auto mtlfrag mode=vis-accum samples=512 want=512 result=OK
 rm=gmem mtlfrag mode=vis-accum samples=512 want=512 result=OK
 rm=sysmem mtlfrag mode=vis-accum samples=512 want=512 result=OK
+rm=auto mtlfrag mode=vis-reset-pre slots=eeeeeeeeeeeeeeee,256,1,1,1000,1 want=eeeeeeeeeeeeeeee,256,1,1,1000,1 result=OK
+rm=gmem mtlfrag mode=vis-reset-pre slots=eeeeeeeeeeeeeeee,256,1,1,1000,1 want=eeeeeeeeeeeeeeee,256,1,1,1000,1 result=OK
+rm=sysmem mtlfrag mode=vis-reset-pre slots=eeeeeeeeeeeeeeee,256,1,1,1000,1 want=eeeeeeeeeeeeeeee,256,1,1,1000,1 result=OK
+rm=auto mtlfrag mode=vis-accum-pre slots=eeeeeeeeeeeeeeee,1256,5,1,1000,5 want=eeeeeeeeeeeeeeee,1256,5,1,1000,5 result=OK
+rm=gmem mtlfrag mode=vis-accum-pre slots=eeeeeeeeeeeeeeee,1256,5,1,1000,5 want=eeeeeeeeeeeeeeee,1256,5,1,1000,5 result=OK
+rm=sysmem mtlfrag mode=vis-accum-pre slots=eeeeeeeeeeeeeeee,1256,5,1,1000,5 want=eeeeeeeeeeeeeeee,1256,5,1,1000,5 result=OK
 rm=auto mtlfrag mode=counters stage=1 draw=0 blit=0 dispatch=0 tile=0 result=ANSWER
 rm=gmem mtlfrag mode=counters stage=1 draw=0 blit=0 dispatch=0 tile=0 result=ANSWER
 rm=sysmem mtlfrag mode=counters stage=1 draw=0 blit=0 dispatch=0 tile=0 result=ANSWER
@@ -343,4 +367,4 @@ rm=sysmem mtlfrag mode=clear-bgra10xrsrgb st=private v=clear cleared=006080df80d
 rm=sysmem mtlfrag mode=clear-bgra10xrsrgb st=private v=cleardraw cleared=006080df80df0060 drawn=006080df80df0060 bad=0 result=OK
 rm=sysmem mtlfrag mode=clear-bgra10xrsrgb st=shared v=clear cleared=006080df80df0060 drawn=- bad=0 result=OK
 rm=sysmem mtlfrag mode=clear-bgra10xrsrgb st=shared v=cleardraw cleared=006080df80df0060 drawn=006080df80df0060 bad=0 result=OK
-frag-rows: runs=150 lines=345 ok=342 answer=3 wrong=0 error=0 crashed=0
+frag-rows: runs=174 lines=369 ok=366 answer=3 wrong=0 error=0 crashed=0
