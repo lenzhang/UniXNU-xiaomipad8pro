@@ -1,0 +1,1433 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026, Leo Zhang. All rights reserved.
+// PianoFastrpcProcess.cpp against a DSP on a thread of its own (fake_dsp.h), with real concurrency (process_shim.h): one
+// DSP process per client, its end in every state a client can die in, what goes back when, and what one client can never do
+// to another. idle() closes every case: no process, thread, message or byte is left on either side.
+//   usage: process_host [CASE...]    environment: PF_TEST_LOG=1 prints the driver's log, PF_TEST_SEED picks the storm's order
+#define PF_PROCESS_HOST_TEST
+#include "../PianoFastrpcProcess.cpp"
+#include "fake_dsp.h"
+#include <memory>
+#include <random>
+#include <string>
+
+static std::atomic<unsigned> checks, failures;
+static void check(bool good, int line, const char *what) {
+    ++checks;
+    if (!good) {++failures; printf("FAIL line %d: %s\n", line, what);}
+}
+#define CHECK(x) check(x, __LINE__, #x)
+#define CHECK_EQ(a, b) do { const long long va_ = (long long)(a), vb_ = (long long)(b); ++checks; if (va_ != vb_) { ++failures; \
+    printf("FAIL line %d: %s == %s (%#llx != %#llx)\n", __LINE__, #a, #b, va_, vb_); } } while (0)
+
+using dsp::cdsp;
+using Clock = std::chrono::steady_clock;
+static void nap(int ms) {std::this_thread::sleep_for(std::chrono::milliseconds(ms));}
+static int since(Clock::time_point t) {
+    return (int)std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t).count();
+}
+constexpr int kTimeoutMs = PF_UC_INVOKE_MS / procshim::kSpeed;       // the driver's own limit, in this test's time
+constexpr uint32_t kPatience = 4 * PF_UC_INVOKE_MS;     // for a call that waits for what the case does
+template<class Condition> static bool eventually(Condition c, int ms = 4 * kTimeoutMs) {
+    for (const auto start = Clock::now(); since(start) < ms; nap(1)) if (c()) return true;
+    return c();
+}
+
+// ---- what PianoFastrpc.cpp gives ----
+static std::atomic<int> openFiles, readDelay, missingFiles, readers;
+static std::atomic<bool> readsHeld;                     // a library's file is read: the reverse call stays in service
+void pf_say(const char *format, ...) {
+    static const bool print = getenv("PF_TEST_LOG");
+    procshim::mayBlock("logs under the innermost lock");
+    if (!print) return;
+    char line[400];
+    va_list list;
+    va_start(list, format);
+    vsnprintf(line, sizeof line, format, list);
+    va_end(list);
+    printf("  %s\n", line);
+}
+const char *pf_library_path() {return "/lib";}
+int pf_file_open(const char *path, void **file, uint64_t *size) {
+    if (missingFiles) return ENOENT;
+    const bool shell = !strcmp(path, PF_DSPA_SHELL);
+    if (!shell && strncmp(path, "/lib/lib", 8)) return ENOENT;
+    ++openFiles;
+    *size = shell ? dsp::kShellBytes : dsp::kLibraryBytes;
+    *file = reinterpret_cast<void *>((uintptr_t)(shell ? 0 : (uint8_t)path[strlen(path) - 1]) + 1);
+    return 0;
+}
+int pf_file_read(void *file, uint64_t offset, void *to, uint32_t bytes) {
+    if (readDelay) nap(readDelay);
+    ++readers;
+    while (readsHeld) nap(1);
+    --readers;
+    for (uint32_t i = 0; i < bytes; ++i)
+        static_cast<uint8_t *>(to)[i] = dsp::fileByte((uint32_t)((uintptr_t)file - 1), offset + i);
+    return 0;
+}
+void pf_file_close(void *) {--openFiles;}
+
+// ---- the driver's worker, as PianoFastrpc.cpp's runWorker ----
+static std::atomic<bool> stopping;
+static std::atomic<unsigned> channelOpens;
+static std::thread worker;
+static uint64_t idleBytes, idleRoot;
+static int64_t idleObjects;
+static void runWorker() {
+    CHECK_EQ(pf_process_start(), 0);
+    while (!stopping) {
+        if (!cdsp->up) {nap(1); continue;}
+        if (!pf_channel_open()) {
+            ++channelOpens;
+            pf_channel_serve();
+            if (stopping) break;
+        }
+        pf_channel_close();
+    }
+    pf_process_stop();
+}
+static PfProcessFacts facts() {PfProcessFacts f; pf_process_facts(&f); return f;}
+static unsigned lines() {
+    PfProcessLine line;
+    unsigned n = 0;
+    for (uint32_t id = 0; pf_process_line(id, &line); id = line.id) ++n;
+    return n;
+}
+static size_t dspProcesses() {
+    size_t n = 0;
+    cdsp->sync([&] {n = cdsp->processes.size();});
+    return n;
+}
+// Nothing is left of any client, on both sides.
+static void idleAt(int line) {
+    const bool quiet = eventually([] {
+        return !lines() && !procshim::kernelThreads && procshim::memoryBytes() == idleBytes && procshim::objects == idleObjects;
+    });
+    if (!quiet)
+        printf("     left: %u processes, %d threads, %lld bytes, %lld objects\n", lines(), (int)procshim::kernelThreads,
+               (long long)(procshim::memoryBytes() - idleBytes), (long long)(procshim::objects - idleObjects));
+    check(quiet, line, "everything is back at idle");
+    check(!dspProcesses(), line, "the DSP has no process left");
+    check(!openFiles, line, "no file is open");
+    check(!cdsp->broken, line, "the driver kept the DSP's rules");
+    check(!procshim::memory.faults, line, "the DSP met no missing page");
+    check(!procshim::errors, line, "the kernel's rules were kept");
+    check(!facts().calls && !facts().stuck && !facts().live, line, "the counters agree");
+    cdsp->broken = procshim::memory.faults = procshim::errors = 0;
+    IOLockLock(gBigLock);
+    unsigned messages = 0;
+    for (const PfMessage *m : gMessages) messages += m != nullptr;
+    const bool rootFree = !gRoot->tidSlots && gRoot->zones.payloads.used_bytes == idleRoot;
+    IOLockUnlock(gBigLock);
+    check(!messages && rootFree, line, "no message is left in the table");
+}
+#define IDLE() idleAt(__LINE__)
+
+// ---- a client process ----
+struct Client {
+    procshim::Task task;
+    PfClient *uc = pf_uc_open();
+    std::mutex mutex;
+    std::set<procshim::Thread *> threads;
+    bool closed = false;
+
+    // A call from one of the process's threads.
+    struct Entry {
+        Client &client;
+        procshim::Thread thread;
+        procshim::Thread *const before = procshim::current;
+        explicit Entry(Client &c) : client(c) {
+            thread.task = &c.task;
+            procshim::current = &thread;
+            std::lock_guard<std::mutex> guard(c.mutex);
+            thread.aborted = c.task.exiting.load();
+            c.threads.insert(&thread);
+        }
+        ~Entry() {
+            std::lock_guard<std::mutex> guard(client.mutex);
+            client.threads.erase(&thread);
+            procshim::current = before;
+        }
+    };
+    struct Data {void *bytes; uint64_t length; bool output; int32_t buffer = 0;};
+    int invoke(uint32_t handle, uint32_t method, std::initializer_list<Data> data, int32_t *status,
+               uint32_t timeoutMs = PF_UC_INVOKE_MS) {
+        Entry entry(*this);
+        PfKernArg args[4] = {};
+        PfWireArg wire[4] = {};
+        uint32_t n = 0, outs = 0;
+        int rc = 0;
+        for (const Data &d : data) {
+            args[n] = {static_cast<uint8_t *>(d.bytes), d.length, 0, nullptr, (uint8_t)d.output};
+            if (d.buffer) rc = pf_uc_buffer_pin(uc, d.buffer, d.length, &args[n].dsp, &args[n].memory);
+            if (rc) break;
+            outs += d.output;
+            ++n;
+        }
+        if (!rc) rc = pf_uc_invoke(uc, handle, pf_sc(method, n - outs, outs), args, n, wire, status, timeoutMs);
+        for (const PfKernArg &a : args) if (a.memory) a.memory->release();
+        return rc;
+    }
+    // remote_handle_open: the module's handle, or a negative errno.
+    int open(const char *name, uint32_t timeoutMs = PF_UC_INVOKE_MS) {
+        uint8_t in[8], out[8] = {}, text[64];
+        pf_put32(in, (uint32_t)strlen(name) + 1);
+        pf_put32(in + 4, sizeof text);
+        int32_t status = 0;
+        const int rc = invoke(PF_LOCAL_REMOTECTL, 0, {{in, 8, false}, {const_cast<char *>(name), strlen(name) + 1, false},
+                                                     {out, 8, true}, {text, sizeof text, true}}, &status, timeoutMs);
+        return rc ? -rc : status || pf_get32(out + 4) ? -EIO : (int)pf_get32(out);
+    }
+    int closeModule(int handle) {
+        uint8_t in[4], out[4], text[4];
+        pf_put32(in, (uint32_t)handle);
+        int32_t status = 0;
+        const int rc = invoke(PF_LOCAL_REMOTECTL, 1, {{in, 4, false}, {out, 4, true}, {text, 4, true}}, &status);
+        return rc ? rc : status;
+    }
+    // 0 when the DSP gave back every byte plus one.
+    int echo(int handle, size_t bytes = 200, int delay = -1) {
+        std::vector<uint8_t> in(bytes), out(bytes);
+        for (size_t i = 0; i < bytes; ++i) in[i] = (uint8_t)(i * 3 + bytes + (uintptr_t)this / 64);
+        if (delay >= 0) pf_put32(in.data(), (uint32_t)delay);
+        int32_t status = 0;
+        const int rc = invoke((uint32_t)handle, delay < 0 ? dsp::ECHO : dsp::SLOW,
+                              {{in.data(), bytes, false}, {out.data(), bytes, true}}, &status);
+        if (rc || status) return rc ? rc : status;
+        for (size_t i = 0; i < bytes; ++i) if (out[i] != (uint8_t)(in[i] + 1)) return -1;
+        return 0;
+    }
+    int plain(int handle, uint32_t method, uint32_t timeoutMs = PF_UC_INVOKE_MS, uint32_t value = 0) {
+        uint8_t in[4];
+        pf_put32(in, value);
+        int32_t status = 0;
+        const int rc = invoke((uint32_t)handle, method, {{in, 4, false}}, &status, timeoutMs);
+        return rc ? rc : status;
+    }
+    int buffer(uint32_t bytes, uint64_t *va = nullptr) {
+        Entry entry(*this);
+        int32_t handle = 0, status = 0;
+        if (pf_uc_alloc_buffer(uc, bytes, 0, &handle)) return 0;
+        uint64_t mapped = 0;
+        if (va && pf_uc_memmap(uc, handle, 2, 0, bytes, &mapped, &status)) return 0;
+        if (va) *va = mapped;
+        return handle;
+    }
+    uint32_t word(int buffer) {
+        auto *memory = static_cast<PfBufferMemory *>(pf_uc_buffer_memory(uc, buffer));
+        if (!memory) return 0;
+        const uint32_t value = pf_get32(memory->host);
+        memory->release();
+        return value;
+    }
+    uint32_t id() {return uc->process ? uc->process->id : 0;}
+
+    // What XNU does when the process is killed: its threads' waits are aborted, then its ports go.
+    void abort() {
+        std::lock_guard<std::mutex> guard(mutex);
+        task.exiting = true;
+        for (procshim::Thread *t : threads) t->aborted = true;
+    }
+    void kill() {abort(); close();}
+    void close() {
+        if (closed) return;
+        closed = true;
+        pf_uc_close(uc);
+    }
+    ~Client() {
+        close();
+        CHECK(eventually([this] {std::lock_guard<std::mutex> guard(mutex); return threads.empty();}));
+        pf_uc_destroy(uc);
+    }
+};
+
+// The graph library's session: a buffer the DSP knows by its fd, a queue, and a thread that waits for "answer ready". The
+// library's run looks for its answer again after the queue's 1 s timeout when no signal came.
+struct Session {
+    Client client;
+    uint64_t va = 0;
+    int module = 0, buffer = 0;
+    std::thread receiver;
+    std::mutex mutex;
+    std::condition_variable ready;
+    unsigned answers = 0, taken = 0;
+    std::atomic<bool> receiving{false}, cancelled{false};
+    static constexpr int kQueueTimeoutMs = 400;      // DSPQUEUE_TIMEOUT, well above every run here, also on a busy host
+
+    bool open(const char *name = "libqueue.so") {
+        module = client.open(name);
+        if (module > 0) buffer = client.buffer(8192, &va);
+        return module > 0 && buffer > 0;
+    }
+    void receive() {
+        receiving = true;
+        receiver = std::thread([this] {
+            for (;;) {
+                uint8_t out[4] = {};
+                int32_t status = 0;
+                if (client.invoke((uint32_t)module, dsp::WAIT_SIGNAL, {{out, 4, true}}, &status, 0) || status) break;
+                if (pf_get32(out) & dsp::CANCELLED) {cancelled = true; break;}
+                {std::lock_guard<std::mutex> guard(mutex); ++answers;}
+                ready.notify_all();
+            }
+            receiving = false;
+        });
+    }
+    bool submit(uint32_t value, int ms) {
+        uint8_t in[12];
+        pf_put32(in, (uint32_t)buffer);
+        pf_put32(in + 4, value);
+        pf_put32(in + 8, (uint32_t)ms);
+        int32_t status = 0;
+        return !client.invoke((uint32_t)module, dsp::RUN, {{in, 12, false}}, &status) && !status;
+    }
+    // The run's milliseconds, -1 without the right answer.
+    int run(uint32_t value, int ms = 2) {
+        const auto start = Clock::now();
+        if (!submit(value, ms)) return -1;
+        {
+            std::unique_lock<std::mutex> guard(mutex);
+            if (ready.wait_for(guard, std::chrono::milliseconds(kQueueTimeoutMs), [this] {return answers > taken;})) ++taken;
+        }
+        return client.word(buffer) == value ? since(start) : -1;
+    }
+    void end() {client.kill(); if (receiver.joinable()) receiver.join();}
+    ~Session() {end();}
+};
+
+// ---- the cases ----
+static void lifecycle() {
+    const PfProcessFacts before = facts();
+    CHECK(pf_process_serving());
+    Client a;
+    CHECK(a.uc != nullptr);
+    CHECK_EQ(a.plain(100, dsp::ECHO), ECONNRESET);      // a module's handle without its process names nothing
+    CHECK_EQ(facts().created - before.created, 0);
+    CHECK_EQ(a.plain(PF_INIT_HANDLE, 1), EPERM);
+    const int module = a.open("libone.so");
+    CHECK(module > 0);
+    PfProcessLine line;
+    CHECK(pf_process_line(0, &line));
+    CHECK_EQ(line.id, 1);
+    CHECK(!strcmp(line.state, "serving"));
+    CHECK(eventually([&] {pf_process_line(0, &line); return line.next2_parked && line.waiting == 1;}));
+    CHECK_EQ(line.files_used, 0);                       // the library's file went back before the open was answered
+    CHECK(line.files_high >= dsp::kLibraryBytes);
+    for (const size_t bytes : {1, 127, 128, 129, 4096, 70000, 1 << 20}) CHECK_EQ(a.echo(module, bytes), 0);
+    CHECK_EQ(a.plain(module, 31), (int)0x80000405);     // the DSP's word comes back as it is
+    CHECK_EQ(a.plain(module, dsp::GROW, PF_UC_INVOKE_MS, 3 << 20), 0);
+    CHECK_EQ(a.plain(module, dsp::GROW, PF_UC_INVOKE_MS, 1 << 20), 0);
+    CHECK_EQ(a.closeModule(module), 0);
+    cdsp->unmapRefuse = 1;                              // the library's pages stay with the process, the open goes on
+    cdsp->unmapsFail = true;
+    CHECK(a.open("libtwo.so") > 0);
+    cdsp->unmapsFail = false;
+    CHECK(pf_process_line(0, &line) && line.files_used >= dsp::kLibraryBytes);
+    CHECK_EQ(a.open("nolib"), a.open("nolib") - 1);     // a built-in one
+
+    // The library's last close ends the process and keeps the client; the next open makes a new one.
+    CHECK_EQ(pf_uc_end_process(a.uc), 0);
+    CHECK_EQ(dspProcesses(), 0);
+    CHECK_EQ(pf_uc_end_process(a.uc), 0);               // nothing to end is no error
+    CHECK_EQ(a.plain(module, dsp::ECHO), ECONNRESET);
+    const int again = a.open("libone.so");
+    CHECK(again > 0 && a.echo(again) == 0);
+    a.close();
+    CHECK_EQ(a.echo(again), ENOTCONN);
+    CHECK_EQ(a.buffer(4096), 0);
+    CHECK_EQ(pf_uc_end_process(a.uc), ENOTCONN);
+    const PfProcessFacts after = facts();
+    CHECK_EQ(after.created - before.created, 2);
+    CHECK_EQ(after.ended - before.ended, 2);
+    CHECK_EQ(after.died - before.died, 0);
+    CHECK(after.create_us_last > 0 && after.create_us_max >= after.create_us_last);
+    // A process's own counts join the total when its listener has left it.
+    CHECK(eventually([&] {
+        const PfServeCounts n = facts().serve;
+        return n.file_maps - before.serve.file_maps == 3 && n.file_unmaps - before.serve.file_unmaps == 2 &&
+               n.file_unmaps_kept - before.serve.file_unmaps_kept == 1;
+    }));
+}
+
+// The DSP's root process answers these, without a client's process. It is asked once per start, and again after a failure.
+static void capabilities() {
+    uint32_t value = 0;
+    cdsp->restart();
+    CHECK(eventually([] {return pf_process_serving();}));
+    const unsigned asked = cdsp->capabilityQueries, creates = cdsp->creates;
+    cdsp->queryRefuse = 0x27;
+    CHECK_EQ(pf_uc_get_info(6, &value), EIO);
+    CHECK_EQ(value, 0);
+    CHECK_EQ(pf_uc_get_info(6, &value), 0);
+    CHECK_EQ(value, 1006);
+    CHECK_EQ(pf_uc_get_info(0, &value), 0);
+    CHECK_EQ(value, 1);
+    CHECK_EQ(pf_uc_get_info(PF_DSP_ATTRIBUTE_COUNT, &value), EOVERFLOW);
+    CHECK_EQ(cdsp->capabilityQueries, asked + 2);
+    cdsp->restart();
+    CHECK(eventually([] {return pf_process_serving();}));
+    CHECK_EQ(pf_uc_get_info(6, &value), 0);
+    CHECK_EQ(cdsp->capabilityQueries, asked + 3);
+    CHECK_EQ(cdsp->creates, creates);
+}
+
+static void buffers() {
+    Client a;
+    uint64_t va = 0, other = 0, dsp = 0;
+    int32_t handle = 0, status = 0;
+    const int plain = a.buffer(100000);
+    CHECK(plain == 1 && a.id() == 0);                   // memory needs no process
+    const int module = a.open("echo");
+    std::vector<uint8_t> out(100000);
+    CHECK_EQ(a.invoke((uint32_t)module, dsp::ECHO, {{nullptr, 100000, false, plain}, {out.data(), out.size(), true}}, &status), 0);
+    CHECK(status == 0 && out[0] == 1 && out[99999] == 1);
+    const int fd = a.buffer(8192, &va);
+    CHECK(fd == 2 && va);
+    CHECK_EQ(pf_uc_memmap(a.uc, fd, 2, 0, 8192, &other, &status), EALREADY);
+    CHECK_EQ(pf_uc_free_buffer(a.uc, fd), EBUSY);
+    CHECK_EQ(pf_uc_memunmap(a.uc, fd, va + 1, &status), EINVAL);
+    cdsp->unmapRefuse = 1;
+    CHECK_EQ(pf_uc_memunmap(a.uc, fd, va, &status), EIO);
+    CHECK(status == 0x27 && pf_uc_free_buffer(a.uc, fd) == EBUSY);
+    CHECK_EQ(pf_uc_memunmap(a.uc, fd, va, &status), 0);
+    CHECK_EQ(pf_uc_free_buffer(a.uc, fd), 0);
+    CHECK_EQ(pf_uc_free_buffer(a.uc, fd), EINVAL);
+    CHECK_EQ(pf_uc_mmap(a.uc, PF_MMAP_ADD_PAGES, 0, 5000, &handle, &dsp), 0);
+    CHECK_EQ(pf_uc_munmap(a.uc, dsp, 5001), EINVAL);
+    CHECK_EQ(pf_uc_munmap(a.uc, dsp, 5000), 0);
+    CHECK_EQ(pf_uc_munmap(a.uc, dsp, 5000), EINVAL);
+    CHECK_EQ(pf_uc_mmap(a.uc, PF_MMAP_ADD_PAGES, 0, 5000, &handle, &dsp), 0);
+
+    // The process ends: its registrations are gone, the client's buffers and their bytes are not.
+    const int kept = a.buffer(4096, &va);
+    auto *memory = static_cast<PfBufferMemory *>(pf_uc_buffer_memory(a.uc, kept));
+    pf_put32(memory->host, 0x1234);
+    memory->release();
+    CHECK_EQ(pf_uc_end_process(a.uc), 0);
+    CHECK_EQ(a.word(kept), 0x1234);
+    CHECK_EQ(pf_uc_munmap(a.uc, dsp, 5000), EINVAL);
+    CHECK_EQ(pf_uc_memunmap(a.uc, kept, va, &status), EINVAL);
+    CHECK_EQ(pf_uc_memmap(a.uc, kept, 2, 0, 4096, &other, &status), 0);   // this one makes the next process
+    CHECK(other && other != va);
+    CHECK_EQ(pf_uc_free_buffer(a.uc, plain), 0);
+}
+
+// Every client has its own id, thread ids, fds and handles; the DSP model refuses what two of them share.
+static void together() {
+    std::vector<std::unique_ptr<Client>> all;
+    std::vector<int> modules;
+    for (unsigned i = 0; i < PF_CLIENTS; ++i) {
+        all.push_back(std::make_unique<Client>());
+        modules.push_back(all[i]->open("libecho.so"));
+        CHECK(modules[i] > 0);
+        CHECK_EQ(all[i]->id(), i + 1);
+        uint64_t va;
+        CHECK_EQ(all[i]->buffer(4096, &va), 1);         // the same fd number in every process
+    }
+    CHECK_EQ(facts().live, PF_CLIENTS);
+    CHECK_EQ(facts().most, PF_CLIENTS);
+    Client extra;
+    const unsigned refused = facts().refused;
+    CHECK_EQ(extra.open("libecho.so"), -EBUSY);
+    CHECK_EQ(facts().refused, refused + 1);
+    std::vector<std::thread> threads;
+    for (unsigned i = 0; i < PF_CLIENTS; ++i) for (int t = 0; t < 2; ++t) threads.emplace_back([&, i] {
+        for (int n = 0; n < 40; ++n) CHECK_EQ(all[i]->echo(modules[i], 100 + (size_t)n * 50), 0);
+    });
+    for (std::thread &t : threads) t.join();
+    CHECK_EQ(all[0]->echo(modules[1]), (int)0x8000040e);   // another client's handle means nothing here
+    all[4]->close();
+    CHECK(extra.open("libecho.so") > 0);                // the free id serves the next one
+    CHECK_EQ(extra.id(), 5);
+}
+
+// A client dies in every state, next to one that must not notice: its runs keep their results and their time.
+static void deaths() {
+    Session witness;
+    CHECK(witness.open());
+    witness.receive();
+    CHECK(witness.run(1) >= 0);
+    std::atomic<bool> done{false};
+    std::atomic<unsigned> runs{0};
+    std::thread runner([&] {
+        for (uint32_t n = 100; !done; ++n, ++runs) {
+            const int ms = witness.run(n, 1);
+            CHECK(ms >= 0 && ms < Session::kQueueTimeoutMs);
+        }
+    });
+    const auto killed = [&](const char *state, int most, const std::function<void(Session &)> &arrange,
+                            const std::function<void(Session &)> &during) {
+        for (int round = 0; round < 3; ++round) {
+            Session s;
+            if (arrange) arrange(s);
+            std::thread call([&] {if (during) during(s);});
+            nap(3 + round * 4);
+            const auto start = Clock::now();
+            s.end();
+            const int ms = since(start);
+            if (ms > most) printf("     killed %s: %d ms\n", state, ms);
+            CHECK(ms <= most);
+            call.join();
+            CHECK(eventually([] {return lines() == 1 && dspProcesses() == 1;}));
+        }
+    };
+    const auto opened = [](Session &s) {CHECK(s.open());};
+    const auto receiving = [](Session &s) {CHECK(s.open()); s.receive(); CHECK(s.run(7) >= 0);};
+    const int soon = kTimeoutMs / 2;                    // an end that waits for a limit takes all of it
+    killed("before its first call", soon, nullptr, nullptr);
+    killed("idle", soon, opened, nullptr);
+    killed("in an invoke", soon, opened, [](Session &s) {CHECK(s.client.plain(s.module, dsp::HANG) != 0);});
+    killed("in an invoke without a limit", soon, opened, [](Session &s) {CHECK(s.client.plain(s.module, dsp::HANG, 0) != 0);});
+    killed("inside a queue read", soon, receiving, nullptr);
+    killed("inside a queue read with a run on its way", soon, receiving, [](Session &s) {s.submit(9, 1000);});
+    killed("in a run, not waiting for it", soon, opened, [](Session &s) {s.submit(9, 1000);});
+    killed("while a library is mapped", soon, opened, [](Session &s) {cdsp->mapDelay = 25; s.client.open("libslow.so");});
+    readDelay = 2;                                      // 18 reads of a library, 3 of the shell
+    killed("while a library is read", soon, opened, [](Session &s) {s.client.open("libslow.so");});
+    killed("while the shell is read", soon, nullptr, [](Session &s) {s.client.open("libone.so");});
+    readDelay = 0;
+    killed("while the heap grows", soon, opened, [](Session &s) {cdsp->mapDelay = 25; s.client.plain(s.module, dsp::GROW, 0, 1 << 20);});
+    killed("while its process is made", soon, nullptr, [](Session &s) {cdsp->createDelay = 25; s.client.open("libone.so");});
+    killed("while a buffer is registered", soon, opened, [](Session &s) {
+        uint64_t va;
+        cdsp->mapDelay = 25;
+        s.client.buffer(1 << 20, &va);
+    });
+    cdsp->mapDelay = cdsp->createDelay = 0;
+    done = true;
+    runner.join();
+    CHECK(runs > 50);
+    CHECK_EQ(cdsp->cancels, 0);                         // the driver sends no queue message of its own
+}
+
+// W-128, a library from before W-081 on this driver: it never asks for END_PROCESS, and its last close is the module's close.
+// What happens today: the process stays, with what its modules left in it (memory, power votes), until the client's
+// connection closes, which is the app's exit. A process that died answers ECONNRESET until then, which that library reads
+// as EIO. abi-match.py refuses that pair before flashing: the library's header and this driver's differ.
+static void oldLibrary() {
+    const PfProcessFacts before = facts();
+    Client a;
+    int module = a.open("libone.so");
+    CHECK(module > 0 && a.echo(module) == 0);
+    CHECK_EQ(a.closeModule(module), 0);                 // the old library's last close
+    PfProcessLine line;
+    CHECK(pf_process_line(0, &line) && !strcmp(line.state, "serving"));
+    CHECK_EQ(dspProcesses(), 1);
+    module = a.open("libone.so");                       // the next open finds the same process
+    CHECK(module > 0 && a.echo(module) == 0);
+    CHECK_EQ(a.closeModule(module), 0);
+    CHECK_EQ(facts().created - before.created, 1);
+    CHECK_EQ(facts().ended - before.ended, 0);
+    CHECK(lines() == 1 && dspProcesses() == 1);
+    // Its death: everything answers ECONNRESET, the next open too, until the connection closes.
+    module = a.open("libtwo.so");
+    CHECK(module > 0);
+    const int last = a.plain(module, dsp::DIE);
+    CHECK(last == (int)PF_DSP_EXITING || last == ECONNRESET);
+    CHECK(eventually([&] {return facts().died == before.died + 1;}));
+    CHECK_EQ(a.echo(module), ECONNRESET);
+    CHECK_EQ(a.open("libone.so"), -ECONNRESET);
+    CHECK_EQ(a.open("libone.so"), -ECONNRESET);
+    CHECK_EQ(lines(), 1);
+    a.close();
+    CHECK(eventually([] {return !lines() && !dspProcesses();}));
+    CHECK_EQ(facts().created - before.created, 1);
+}
+
+// Defect P1 (pad2, 12-23): a client is frozen in a run and killed, and every later run takes the queue's whole timeout.
+static void frozenRun() {
+    // The known positive: two clients of one process. The first one's queue is cancelled for it while nobody waits, the
+    // cancel stays in the signal word, and the second client's receiver takes it for its own.
+    {
+        Session shared;
+        CHECK(shared.open());
+        CHECK(shared.submit(1, 3));
+        CHECK_EQ(shared.client.plain(shared.module, dsp::CANCEL_WAIT), 0);
+        nap(20);
+        shared.receive();
+        CHECK(eventually([&] {return shared.cancelled.load();}));
+        for (uint32_t n = 2; n < 5; ++n) CHECK(shared.run(n) >= Session::kQueueTimeoutMs);
+        cdsp->cancels = 0;
+    }
+    // The same death with a process per client.
+    for (const int run : {1, 3, 300}) {
+        Session next;
+        {
+            Session frozen;
+            CHECK(frozen.open());
+            CHECK(frozen.submit(1, run));
+            nap(10);
+            frozen.end();
+        }
+        CHECK(next.open());
+        next.receive();
+        for (uint32_t n = 2; n < 8; ++n) {
+            const int ms = next.run(n);
+            CHECK(ms >= 0 && ms < Session::kQueueTimeoutMs);
+        }
+        CHECK(!next.cancelled && next.receiving);
+        CHECK_EQ(cdsp->cancels, 0);
+    }
+}
+
+static void cycles() {
+    uint64_t high = 0;
+    const PfProcessFacts before = facts();
+    for (int n = 0; n < 200; ++n) {
+        Session s;
+        CHECK(s.open());
+        s.receive();
+        CHECK(s.run((uint32_t)n + 1, 1) >= 0);
+        CHECK_EQ(s.client.plain(s.module, dsp::GROW, PF_UC_INVOKE_MS, 2 << 20), 0);
+        CHECK_EQ(s.client.id(), 1);
+        if (n % 2) CHECK_EQ(pf_uc_end_process(s.client.uc), 0);
+        s.end();
+        // The listener's thread leaves after its client: only then is the next peak the same.
+        CHECK(eventually([] {return !procshim::kernelThreads && procshim::memoryBytes() == idleBytes;}));
+        if (n == 9) high = procshim::memory.high;
+    }
+    CHECK_EQ(procshim::memory.high, high);
+    CHECK_EQ(facts().created - before.created, 200);
+    CHECK_EQ(facts().ended - before.ended, 200);
+}
+
+static void replaced() {
+    const PfProcessFacts before = facts();
+    Session bystander;
+    CHECK(bystander.open());
+    bystander.receive();
+    Session s;
+    CHECK(s.open());
+    s.receive();
+    CHECK(s.run(1) >= 0);
+    // The DSP answers this call and the listener's at the same time: the caller gets the one or the other word for it.
+    const int last = s.client.plain(s.module, dsp::DIE);
+    CHECK(last == (int)PF_DSP_EXITING || last == ECONNRESET);
+    CHECK(eventually([&] {return facts().died == before.died + 1;}));
+    CHECK(eventually([&] {return !s.receiving;}));
+    PfProcessLine line;
+    CHECK(pf_process_line(1, &line) && line.id == 2 && !strcmp(line.state, "dead"));
+    CHECK_EQ(s.client.echo(s.module), ECONNRESET);
+    CHECK_EQ(s.client.open("libone.so"), -ECONNRESET);  // the client's own handles are gone: it must learn that
+    int32_t status;
+    CHECK_EQ(pf_uc_memunmap(s.client.uc, s.buffer, s.va, &status), ECONNRESET);
+    const uint64_t bytes = procshim::memoryBytes();
+    CHECK_EQ(pf_uc_free_buffer(s.client.uc, s.buffer), 0);
+    CHECK_EQ(procshim::memoryBytes(), bytes);           // the DSP has not confirmed the end yet
+    CHECK_EQ(pf_uc_end_process(s.client.uc), 0);
+    CHECK(eventually([&] {return procshim::memoryBytes() < bytes;}));
+    s.receiver.join();
+    CHECK(s.open());
+    s.receive();
+    CHECK(s.run(2) >= 0);
+    CHECK(bystander.run(3) >= 0);
+    CHECK_EQ(facts().died, before.died + 1);
+    CHECK_EQ(cdsp->unknownReleases, 0);
+}
+
+// The DSP does not confirm an end: the id and the memory stay, and nothing else is held up.
+static void unconfirmed() {
+    const auto stuck = [](unsigned n) {return eventually([n] {return facts().stuck == n;});};
+    // It confirms late.
+    {
+        Session s;
+        CHECK(s.open());
+        cdsp->releaseSilent = 1;
+        const auto start = Clock::now();
+        s.end();
+        CHECK(since(start) >= kTimeoutMs && since(start) < 3 * kTimeoutMs);
+    }
+    CHECK(stuck(1));
+    CHECK(procshim::memoryBytes() > idleBytes + PF_POOL_BYTES);
+    PfProcessLine line;
+    CHECK(pf_process_line(0, &line) && line.id == 1 && !strcmp(line.state, "stuck"));
+    {
+        Client next;
+        CHECK(next.open("libone.so") > 0);
+        CHECK_EQ(next.id(), 2);
+        cdsp->sync([] {cdsp->heldRelease();});
+        CHECK(stuck(0));
+        CHECK(eventually([] {return lines() == 1;}));
+    }
+    IDLE();
+    // The message does not get out, twice: the driver asks until it does.
+    {
+        Client s;
+        CHECK(s.open("libone.so") > 0);
+        cdsp->releaseUnsent = 2;
+    }
+    CHECK(eventually([] {return !cdsp->releaseUnsent;}));
+    IDLE();
+    // It refuses, then the DSP restarts: the driver asks again.
+    {
+        Client s;
+        CHECK(s.open("libone.so") > 0);
+        cdsp->releaseRefuse = 1;
+    }
+    CHECK(stuck(1));
+    cdsp->restart();
+    IDLE();
+    // It says nothing, and restarts.
+    {
+        Client s;
+        CHECK(s.open("libone.so") > 0);
+        cdsp->releaseSilent = 1;
+    }
+    CHECK(stuck(1));
+    cdsp->restart();
+    IDLE();
+    cdsp->unknownReleases = 0;
+}
+
+// The DSP answers nothing any more. Nobody waits longer for it than the driver's own limit, and its restart clears it all.
+static void wedged() {
+    Session killed, ends;
+    CHECK(killed.open() && ends.open());
+    killed.receive();
+    ends.receive();
+    std::atomic<int> one{-1}, two{-1};
+    std::thread first([&] {one = killed.client.plain(killed.module, dsp::HANG, 0);});
+    std::thread second([&] {two = ends.client.plain(ends.module, dsp::HANG, 0);});
+    CHECK(eventually([] {
+        PfProcessLine a, b;
+        return pf_process_line(0, &a) && pf_process_line(1, &b) && a.waiting == 3 && b.waiting == 3;
+    }));
+    cdsp->wedged = true;
+    killed.client.abort();                              // XNU closes a client only after its threads have left
+    CHECK(eventually([&] {return one == EINTR && !killed.receiving;}));
+    const auto start = Clock::now();
+    std::thread end([&] {CHECK_EQ(pf_uc_end_process(ends.client.uc), 0);});
+    CHECK(eventually([&] {return two == ECONNRESET && !ends.receiving;}));
+    killed.client.close();
+    end.join();
+    CHECK(since(start) < 4 * kTimeoutMs);
+    CHECK_EQ(facts().stuck, 2);
+    Client next;
+    CHECK_EQ(next.open("libone.so"), -ETIMEDOUT);
+    CHECK_EQ(facts().stuck, 3);
+    cdsp->restart();
+    first.join();
+    second.join();
+    CHECK(eventually([] {return !facts().stuck && pf_process_serving();}));
+    CHECK(next.open("libone.so") > 0);
+    cdsp->unknownReleases = 0;
+}
+
+// INIT_CREATE without an answer: no INIT_RELEASE may pass it, or the process would be made over memory that went back.
+static void lateCreate() {
+    {
+        Client s;
+        cdsp->createSilent = 1;
+        CHECK_EQ(s.open("libone.so"), -ETIMEDOUT);
+        const unsigned released = cdsp->releases;
+        CHECK_EQ(facts().stuck, 1);
+        CHECK_EQ(facts().create_error, ETIMEDOUT);
+        CHECK(s.open("libone.so") > 0);                 // the next open gets another process
+        CHECK_EQ(s.id(), 2);
+        CHECK_EQ(cdsp->releases, released);
+        cdsp->sync([] {cdsp->heldCreate();});
+        CHECK(eventually([] {return facts().stuck == 0;}));
+        CHECK(eventually([&] {return cdsp->releases == released + 1;}));
+        CHECK(s.open("libone.so") > 0);
+    }
+    IDLE();
+    CHECK_EQ(cdsp->unknownReleases, 0);
+    // The client dies meanwhile.
+    {
+        Client s;
+        const unsigned creates = cdsp->creates;
+        cdsp->createSilent = 1;
+        std::thread call([&] {CHECK(s.open("libone.so") < 0);});
+        CHECK(eventually([&] {return cdsp->creates > creates;}));
+        s.kill();
+        call.join();
+        CHECK_EQ(facts().stuck, 1);
+    }
+    cdsp->sync([] {cdsp->heldCreate();});
+    IDLE();
+    cdsp->createSilent = 0;
+    // The DSP does not answer the listener's registration. The thread's place stays with that call: no other follows it.
+    {
+        Client s;
+        cdsp->registerSilent = 1;
+        CHECK_EQ(s.open("libone.so", kPatience), -ETIMEDOUT);
+        CHECK_EQ(facts().stuck, 0);
+        CHECK(s.open("libone.so") > 0);
+    }
+    IDLE();
+    // The DSP says no, and the driver has no shell.
+    Client s;
+    const unsigned failed = facts().failed;
+    cdsp->createRefuse = 0x27;
+    CHECK_EQ(s.open("libone.so"), -EIO);
+    CHECK_EQ(facts().create_error, EIO);
+    missingFiles = 1;
+    CHECK_EQ(s.open("libone.so"), -ENOENT);
+    missingFiles = 0;
+    CHECK_EQ(facts().failed, failed + 2);
+    cdsp->limit = 0;                                    // the firmware's own limit
+    CHECK_EQ(s.open("libone.so"), -EIO);
+    cdsp->limit = 64;
+    CHECK(s.open("libone.so") > 0);
+    cdsp->unknownReleases = 0;
+}
+
+// A caller that left: the DSP still writes the answer into the payload and the mapped buffers.
+static void lateAnswers() {
+    Client a;
+    const int module = a.open("echo");
+    const auto used = [&] {PfProcessLine line; pf_process_line(0, &line); return line.pool_used;};
+    CHECK(eventually([] {PfProcessLine line; return pf_process_line(0, &line) && line.waiting == 1;}));   // the listener's
+    const uint64_t quiet = used(), bytes = procshim::memoryBytes();
+    const int buffer = a.buffer(1 << 20);
+    std::vector<uint8_t> in(1 << 20);
+    int32_t status = 0;
+    const unsigned looked = procshim::faultChecks;
+    cdsp->slowHeld = 1;                                 // the DSP answers when the case lets it, long after the caller left
+    CHECK_EQ(a.invoke((uint32_t)module, dsp::SLOW, {{in.data(), in.size(), false}, {nullptr, 1 << 20, true, buffer}}, &status, 100),
+             ETIMEDOUT);
+    CHECK(procshim::faultChecks > looked);              // a DSP fault can be behind it
+    CHECK_EQ(pf_uc_free_buffer(a.uc, buffer), 0);
+    CHECK(used() >= quiet + (1 << 20));
+    CHECK(procshim::memoryBytes() >= bytes + (1 << 20));
+    CHECK_EQ(a.echo(module), 0);                        // the client goes on
+    cdsp->sync([] {cdsp->heldSlow();});
+    CHECK(eventually([&] {return used() == quiet && procshim::memoryBytes() == bytes;}));
+    // Those that are never answered fill the process, and only that one; its end needs nothing of its memory.
+    int rc = 0;
+    unsigned calls = 0;
+    std::vector<uint8_t> big(1 << 20);
+    for (const size_t size : {big.size(), big.size() / 16, big.size() / 256, (size_t)1}) {
+        do rc = a.invoke((uint32_t)module, dsp::HANG, {{big.data(), size, false}}, &status, 1);
+        while (rc == ETIMEDOUT && ++calls < 100);
+        CHECK_EQ(rc, ENOMEM);
+    }
+    Client b;
+    const int other = b.open("libone.so");
+    CHECK_EQ(b.echo(other), 0);
+}
+
+// Every message id is taken. The end of a process has its own.
+static void fullTable() {
+    std::vector<std::unique_ptr<Client>> all;
+    std::vector<int> modules;
+    for (int i = 0; i < 5; ++i) {
+        all.push_back(std::make_unique<Client>());
+        modules.push_back(all[(size_t)i]->open("echo"));
+    }
+    int rc = 0;
+    unsigned calls = 0;
+    for (size_t i = 0; i < 5; ++i) {
+        do rc = all[i]->plain(modules[i], dsp::HANG, 1); while (rc == ETIMEDOUT && ++calls < 300);
+        CHECK_EQ(rc, EBUSY);
+    }
+    CHECK_EQ(calls, 255 - 2 * PF_CLIENTS - (2 * PF_CLIENTS + 1));   // the rest is for ends, listeners and requests
+    all[2]->close();
+    CHECK(eventually([] {return facts().live == 4;}));
+    CHECK_EQ(all[0]->echo(modules[0]), 0 * calls + EBUSY);   // this one has used up its own thread ids
+    CHECK_EQ(all[4]->echo(modules[4]), 0);
+}
+
+// The DSP's first capability answer takes long, many threads ask for it, and every client ends meanwhile.
+static void manyQueries() {
+    cdsp->restart();
+    CHECK(eventually([] {return pf_process_serving();}));
+    for (const bool busy : {false, true}) {             // the DSP answers only the query late, or is stuck in it
+        std::vector<std::unique_ptr<Client>> all;
+        for (unsigned i = 0; i < PF_CLIENTS; ++i) {
+            all.push_back(std::make_unique<Client>());
+            CHECK(all.back()->open("libone.so") > 0);
+        }
+        const unsigned asked = cdsp->capabilityQueries, releases = cdsp->releases;
+        cdsp->sync([] {});
+        cdsp->queryHeld = !busy;
+        if (busy) cdsp->post([] {nap(60);});
+        std::atomic<unsigned> bad{0}, begun{0};
+        std::vector<std::thread> threads;
+        for (int i = 0; i < 20; ++i) threads.emplace_back([&] {
+            uint32_t value = 0;
+            ++begun;
+            if (pf_uc_get_info(6, &value) || value != 1006) ++bad;
+        });
+        CHECK(eventually([&] {return begun == 20 && (busy || cdsp->capabilityQueries > asked);}));
+        nap(10);
+        std::vector<std::thread> ends;
+        for (auto &c : all) ends.emplace_back([&c, dies = ends.size() % 2 == 1] {if (dies) c->kill(); else c->close();});
+        for (std::thread &t : ends) t.join();
+        CHECK(eventually([&] {return !facts().stuck && !lines() && procshim::memoryBytes() == idleBytes;}, 2 * kTimeoutMs));
+        CHECK_EQ(cdsp->releases, releases + PF_CLIENTS);     // each one once
+        if (!busy) cdsp->answerQueries();
+        for (std::thread &t : threads) t.join();
+        CHECK_EQ(bad, 0);
+        CHECK_EQ(cdsp->capabilityQueries, asked + 1);        // one answer for all of them
+        cdsp->restart();
+        CHECK(eventually([] {return pf_process_serving();}));
+    }
+    CHECK_EQ(cdsp->unknownReleases, 0);
+    // One failure is everybody's too, and nobody waits for more than one limit.
+    cdsp->queryHeld = true;
+    std::vector<std::thread> threads;
+    std::atomic<unsigned> late{0};
+    const auto start = Clock::now();
+    for (int i = 0; i < 8; ++i) threads.emplace_back([&] {uint32_t value; late += pf_uc_get_info(6, &value) == ETIMEDOUT;});
+    for (std::thread &t : threads) t.join();
+    CHECK_EQ(late, 8);
+    CHECK(since(start) < 2 * kTimeoutMs);
+    cdsp->answerQueries();
+    uint32_t value = 0;
+    CHECK(pf_uc_get_info(6, &value) == 0 && value == 1006);
+}
+
+// Queries that the DSP leaves unanswered fill the driver's own arena. No process depends on it.
+static void fullDriver() {
+    cdsp->restart();
+    CHECK(eventually([] {return pf_process_serving();}));
+    Client victim, ends;
+    const int module = victim.open("libone.so");
+    CHECK(module > 0 && ends.open("libone.so") > 0);
+    cdsp->queryHeld = true;
+    std::atomic<bool> full{false};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 20; ++i) threads.emplace_back([&] {
+        uint32_t value;
+        for (int n = 0; n < 12 && !full; ++n) if (pf_uc_get_info(6, &value) == ENOMEM) full = true;
+    });
+    CHECK(eventually([&] {return full.load();}, 10 * kTimeoutMs));
+    readsHeld = true;
+    std::atomic<int> opened{0};
+    std::thread call([&] {opened = victim.open("libtwo.so", kPatience);});
+    CHECK(eventually([] {return readers > 0;}));
+    const unsigned releases = cdsp->releases, died = facts().died;
+    ends.close();
+    CHECK(eventually([] {return lines() == 1;}, 2 * kTimeoutMs));
+    CHECK_EQ(facts().stuck, 0);
+    CHECK_EQ(cdsp->releases, releases + 1);
+    readsHeld = false;
+    call.join();
+    CHECK(opened > 0);
+    CHECK_EQ(facts().died, died);
+    CHECK_EQ(victim.echo(module), 0);
+    for (std::thread &t : threads) t.join();
+    cdsp->answerQueries();
+}
+
+// Holds all that a message without a place of its own can take: the ids, the thread ids of the DSP's root process, the driver's
+// arena and the kernel's memory; and the thread ids and arenas of two processes, of which one ends meanwhile.
+struct Siege {
+    static inline PfMessage blocker;
+    struct Span {PfPool *pool; uint64_t offset, bytes;};
+    PfProcess *const p;
+    uint64_t root = 0, own = 0;
+    std::vector<Span> spans;
+    Siege(PfProcess *stays, PfProcess *ends) : p(stays) {
+        spans.reserve(3 * PF_POOL_MAX_BLOCKS);
+        IOLockLock(gBigLock);
+        blocker.process = gRoot;
+        blocker.reply.done = true;                      // nobody waits for it
+        for (uint32_t id = 2 * PF_CLIENTS + 1; id < 256; ++id) if (!gMessages[id]) gMessages[id] = &blocker;
+        gRoot->tidSlots |= root = ~gRoot->tidSlots & ((1ull << (PF_TID_SLOTS - PF_CLIENTS)) - 1);
+        p->tidSlots |= own = ~p->tidSlots & ~1ull;
+        ends->tidSlots |= ~1ull;
+        for (PfPool *pool : {&gRoot->zones.payloads, &p->zones.payloads, &ends->zones.payloads}) for (uint64_t size = 8 << 20; size >= PF_POOL_ALIGN; size /= 2) {
+            uint64_t rounded = 0;
+            for (int64_t at; (at = pf_pool_alloc(pool, size, &rounded)) >= 0;)
+                if (pool != &ends->zones.payloads) spans.push_back({pool, (uint64_t)at, rounded});
+        }
+        IOLockUnlock(gBigLock);
+        procshim::noMemory = true;
+    }
+    ~Siege() {
+        procshim::noMemory = false;
+        IOLockLock(gBigLock);
+        for (PfMessage *&m : gMessages) if (m == &blocker) m = nullptr;
+        gRoot->tidSlots &= ~root;
+        p->tidSlots &= ~own;
+        for (const Span &s : spans) pf_pool_free(s.pool, s.offset, s.bytes);
+        IOLockUnlock(gBigLock);
+    }
+};
+// The DSP can give the process with this id a reverse call.
+static bool listening(uint32_t id) {
+    bool parked = false;
+    cdsp->sync([&] {const auto it = cdsp->processes.find(id); parked = it != cdsp->processes.end() && it->second.next2;});
+    return parked;
+}
+// Nothing at all is left. A process still ends, and another one's listener still answers and takes the next call.
+static void siege() {
+    Client victim, ends;
+    const int module = victim.open("libone.so");
+    CHECK(module > 0 && ends.open("libone.so") > 0);
+    const unsigned died = facts().died, releases = cdsp->releases;
+    readsHeld = true;
+    std::atomic<int> opened{0};
+    std::thread call([&] {opened = victim.open("libtwo.so", kPatience);});
+    CHECK(eventually([] {return readers > 0;}));
+    CHECK(!listening(victim.id()));
+    {
+        Siege all(victim.uc->process, ends.uc->process);
+        ends.close();
+        CHECK(eventually([] {return lines() == 1;}, kTimeoutMs));
+        CHECK_EQ(facts().stuck, 0);
+        CHECK_EQ(cdsp->releases, releases + 1);
+        CHECK_EQ(victim.echo(module), ENOMEM);
+        readsHeld = false;
+        CHECK(eventually([&] {return listening(victim.id());}, kTimeoutMs));
+        CHECK(eventually([&] {return opened != 0;}));
+        CHECK(opened < 0);                              // the file could not be mapped, and the shell was told
+    }
+    call.join();
+    CHECK_EQ(facts().died, died);
+    CHECK_EQ(victim.echo(module), 0);
+    CHECK(victim.open("libtwo.so") > 0);
+}
+
+// Other clients' unanswered calls take every place they can get while a process has a reverse call in service. The process
+// goes on: it asks for its memory, answers, and takes the next reverse call. Its client's calls wait for room like all others.
+static void busyTable() {
+    Client victim;
+    const int module = victim.open("libone.so");
+    CHECK(module > 0 && victim.echo(module) == 0);
+    std::vector<std::unique_ptr<Client>> all;
+    std::vector<int> modules;
+    for (int i = 0; i < 4; ++i) {
+        all.push_back(std::make_unique<Client>());
+        modules.push_back(all.back()->open("echo"));
+    }
+    const unsigned died = facts().died;
+    readsHeld = true;
+    std::atomic<int> opened{0};
+    std::thread call([&] {opened = victim.open("libtwo.so", kPatience);});
+    CHECK(eventually([] {return readers > 0;}));
+    std::atomic<bool> enough{false};
+    std::vector<std::thread> others;
+    std::atomic<unsigned> refused{0};
+    for (size_t i = 0; i < 4; ++i) others.emplace_back([&, i] {      // and they take what comes free at once
+        while (!enough) if (all[i]->plain(modules[i], dsp::HANG, 1) == EBUSY) {++refused; nap(1);}
+    });
+    CHECK(eventually([&] {return refused > 40;}));
+    readsHeld = false;
+    CHECK(eventually([&] {return opened != 0;}));       // the table is still full
+    CHECK(opened > 0);
+    const unsigned before = refused;                    // until the others have the id of that call, too
+    CHECK(eventually([&] {return refused > before + 8;}));
+    CHECK_EQ(victim.echo(module), EBUSY);
+    nap(3 * kPauseMs / procshim::kSpeed);
+    CHECK_EQ(facts().died, died);
+    enough = true;
+    for (std::thread &t : others) t.join();
+    all.clear();
+    call.join();
+    CHECK_EQ(victim.echo(module), 0);
+    CHECK(victim.open("libone.so") > 0);
+    CHECK_EQ(facts().died, died);
+}
+
+// The same with the client's own calls: all of its thread ids, then all of its memory.
+static void ownCalls() {
+    for (const size_t largest : {(size_t)1, (size_t)1 << 20}) {
+        Client a;
+        const int module = a.open("libone.so");
+        const unsigned died = facts().died;
+        readsHeld = true;
+        std::atomic<int> opened{0};
+        std::thread call([&] {opened = a.open("libtwo.so", kPatience);});
+        CHECK(eventually([] {return readers > 0;}));
+        std::vector<uint8_t> big(largest);
+        int rc = 0;
+        for (size_t size = largest; size; size /= 16) {
+            unsigned calls = 0;
+            int32_t status = 0;
+            do rc = a.invoke((uint32_t)module, dsp::HANG, {{big.data(), size, false}}, &status, 1);
+            while (rc == ETIMEDOUT && ++calls < 100);
+        }
+        CHECK_EQ(rc, largest == 1 ? EBUSY : ENOMEM);
+        readsHeld = false;
+        CHECK(eventually([&] {return opened != 0;}));
+        if (largest == 1) CHECK(opened > 0);            // without memory the file cannot be mapped, and the shell is told so
+        CHECK(eventually([&] {return listening(a.id());}, kTimeoutMs));
+        nap(3 * kPauseMs / procshim::kSpeed);
+        CHECK_EQ(facts().died, died);
+        call.join();
+    }
+}
+
+// The bridge does not hand a message over. It goes again after a pause, as often as it takes, whatever else wakes the worker.
+static void unsent() {
+    Client a;
+    const int module = a.open("libone.so");
+    const unsigned died = facts().died;
+    cdsp->next2Unsent = 6;
+    CHECK(a.open("libtwo.so", kPatience) > 0);
+    CHECK_EQ(cdsp->next2Unsent, 0);
+    CHECK_EQ(facts().died, died);
+    CHECK(a.open("libtwo.so") > 0);
+    const int pause = kPauseMs / (int)procshim::kSpeed;
+    const auto start = Clock::now();
+    cdsp->releaseUnsent = 1000000;
+    {
+        Client s;
+        CHECK(s.open("libone.so") > 0);
+    }
+    CHECK_EQ(facts().stuck, 1);
+    int tries = 0;
+    while ((tries = 1000000 - cdsp->releaseUnsent) < 5 && since(start) < 100 * pause) {
+        a.plain(module, dsp::SLOW, 1, 2);               // its late answer wakes the worker
+        CHECK_EQ(a.echo(module, 200, 2), 0);
+    }
+    CHECK(tries >= 5 && tries <= since(start) / pause + 1);
+    cdsp->releaseUnsent = 0;
+    CHECK(eventually([] {return !facts().stuck && lines() == 1;}));
+}
+
+// The listener of an ended process gets the processor late, after the id has its next owner.
+static void sameId() {
+    Client next;
+    {
+        Client old;
+        CHECK(old.open("libone.so") > 0);
+        CHECK(eventually([] {PfProcessLine line; return pf_process_line(0, &line) && line.next2_parked && line.waiting == 1;}));
+        IOLockLock(gBigLock);
+        for (const PfMessage *m : gMessages) if (m) procshim::lateEvent = m;       // its NEXT2
+        IOLockUnlock(gBigLock);
+        procshim::lateHeld = true;
+    }
+    CHECK(next.open("libone.so") > 0);
+    CHECK_EQ(next.id(), 1);
+    CHECK_EQ(procshim::kernelThreads, 2);               // the old one is still held
+    procshim::lateHeld = false;
+    procshim::lateEvent = nullptr;
+    CHECK(eventually([] {return procshim::kernelThreads == 1;}));
+    CHECK(next.open("libtwo.so") > 0);
+}
+
+// The notice of an old process's end reaches the driver after its id has a new owner.
+static void lateNotice() {
+    const unsigned notices = facts().exit_notices;
+    {
+        Client old;
+        CHECK(old.open("libone.so") > 0);
+        cdsp->noticeHeld = 1;
+    }
+    Client s;
+    const int module = s.open("libone.so");
+    CHECK_EQ(s.id(), 1);
+    CHECK_EQ(facts().exit_notices, notices);
+    cdsp->sync([] {cdsp->heldNotice();});
+    CHECK_EQ(facts().exit_notices, notices + 1);
+    CHECK_EQ(s.echo(module), 0);
+    CHECK_EQ(facts().live, 1);
+}
+
+// The DSP restarts while a message is ready and not sent: it belongs to a process that the new DSP does not have.
+static void restartBeforeSend() {
+    const auto restartFirst = [] {
+        std::lock_guard<std::mutex> guard(barrierLock);
+        atBarrier = [] {cdsp->restart(); CHECK(eventually([] {return pf_process_serving();}));};
+    };
+    Client s;
+    const int module = s.open("libone.so");
+    restartFirst();
+    CHECK_EQ(s.echo(module), ECONNRESET);
+    CHECK_EQ(pf_uc_end_process(s.uc), 0);
+    const unsigned creates = cdsp->creates;
+    restartFirst();                                     // the first message of a start is INIT_CREATE
+    CHECK(s.open("libone.so") < 0);
+    CHECK_EQ(cdsp->creates, creates);
+    CHECK(s.open("libone.so") > 0);
+    cdsp->unknownReleases = 0;
+}
+
+// The tablet's sleep stops the DSP. Every process is gone with it, and every client learns that.
+static void restarts() {
+    for (int round = 0; round < 5; ++round) {
+        std::vector<std::unique_ptr<Session>> all;
+        std::vector<std::thread> calls;
+        for (int i = 0; i < 4; ++i) {
+            all.push_back(std::make_unique<Session>());
+            CHECK(all.back()->open());
+            all.back()->receive();
+        }
+        for (auto &s : all) calls.emplace_back([&s] {
+            const int rc = s->client.plain(s->module, dsp::HANG);
+            CHECK(rc == ECONNRESET || rc == EPIPE);
+        });
+        nap(3 * round);
+        const unsigned opens = channelOpens;
+        cdsp->restart();
+        for (std::thread &t : calls) t.join();
+        CHECK(eventually([&] {return channelOpens > opens && pf_process_serving();}));
+        for (auto &s : all) {
+            CHECK_EQ(s->client.echo(s->module), ECONNRESET);
+            CHECK_EQ(pf_uc_end_process(s->client.uc), 0);
+            s->receiver.join();
+        }
+        for (auto &s : all) {
+            CHECK(s->open());
+            s->receive();
+            CHECK(s->run(5) >= 0);
+        }
+    }
+    cdsp->unknownReleases = 0;
+}
+
+// Any allocation or thread that is refused ends in an error, never in a leak.
+static void shortages() {
+    unsigned failed = 0;
+    cdsp->unmapsFail = true;
+    for (int n = 1; n < 60; ++n) {
+        procshim::failIn = n;
+        {
+            Session s;
+            if (s.client.uc) {
+                failed += !s.open();
+                if (s.module > 0) s.client.plain(s.module, dsp::GROW, PF_UC_INVOKE_MS, 1 << 20);
+                pf_uc_end_process(s.client.uc);
+            } else {
+                ++failed;
+                s.client.uc = nullptr;
+            }
+            procshim::failIn = 0;
+            if (!s.client.uc) s.client.uc = pf_uc_open();
+        }
+        if (n % 10 == 0) IDLE();
+    }
+    CHECK(failed > 5);
+    cdsp->unmapsFail = false;
+    procshim::refuseThreads = true;
+    Client s;
+    CHECK_EQ(s.open("libone.so"), -ENOMEM);
+    procshim::refuseThreads = false;
+    CHECK(s.open("libone.so") > 0);
+}
+
+// The DSP's one GiB of addresses is taken. Who finds none is told so and leaves nothing; the others go on.
+static void noAddress() {
+    std::vector<uint64_t> taken;
+    const auto space = [&](uint64_t block, bool take) {
+        std::lock_guard<std::mutex> guard(procshim::memory.mutex);
+        PfIova &all = procshim::memory.space;
+        if (take) while (const uint64_t at = pf_iova_alloc(&all, block)) taken.push_back(at);
+        else for (const uint64_t at : taken) pf_iova_free(&all, at, block);
+        if (!take) taken.clear();
+    };
+    const auto refused = [] {return (unsigned)procshim::memory.noAddress;};
+    Session other;
+    CHECK(other.open());
+    other.receive();
+    CHECK(other.run(1) >= 0);
+    // Counted at rest: the other's listener and its receiver both wait in the DSP. The run's answer frees the receiver's
+    // message, and its next wait makes a new one a moment later.
+    CHECK(eventually([] {PfProcessLine line; return pf_process_line(0, &line) && line.next2_parked && line.waiting == 2;}));
+    const uint64_t bytes = procshim::memoryBytes();
+    const int64_t objects = procshim::objects;
+    const int threads = procshim::kernelThreads;        // the other's listener
+    PfProcessFacts before = facts();
+    unsigned count = refused();
+    Client s;
+    // No run is left for the arena, although much is free.
+    space(PF_POOL_BYTES, true);
+    for (unsigned n = 1; n <= 3; ++n) {
+        CHECK_EQ(s.open("libone.so"), -ENOMEM);
+        CHECK_EQ(facts().failed, before.failed + n);
+        CHECK_EQ(facts().create_error, ENOMEM);
+        CHECK_EQ(refused(), count + n);
+        CHECK(eventually([&] {return procshim::memoryBytes() == bytes && lines() == 1;}));
+    }
+    CHECK_EQ(facts().created, before.created);
+    CHECK_EQ(facts().stuck, 0);
+    CHECK_EQ(s.id(), 0);
+    // A refused process's thread lets go of it after its client has heard the refusal: what it held is back once that
+    // thread has left.
+    CHECK(eventually([&] {return procshim::kernelThreads == threads;}));
+    CHECK_EQ(procshim::objects - objects, 1);           // the client (its lock is no IOMalloc object)
+    const int small = s.buffer(100000);                 // it still has memory of its own
+    CHECK(small > 0);
+    CHECK(other.run(2) >= 0);
+    // Nothing at all is left: a buffer, a mapping and the heap are refused. A process that lives goes on.
+    space(PF_POOL_BYTES, false);
+    CHECK(s.open("libone.so") > 0);
+    const int module = s.open("echo");
+    space(PF_IOVA_BLOCK, true);
+    count = refused();
+    const uint64_t full = procshim::memoryBytes();
+    int32_t handle = 0;
+    uint64_t dsp = 0;
+    CHECK_EQ(pf_uc_alloc_buffer(s.uc, 1, 0, &handle), ENOMEM);
+    CHECK_EQ(pf_uc_mmap(s.uc, PF_MMAP_ADD_PAGES, 0, 5000, &handle, &dsp), ENOMEM);
+    CHECK_EQ(s.plain(module, dsp::GROW, PF_UC_INVOKE_MS, 1 << 20), (int)0x80000402);
+    CHECK_EQ(refused(), count + 3);
+    CHECK(!handle && !dsp && procshim::memoryBytes() == full);
+    CHECK_EQ(s.echo(module), 0);
+    CHECK(other.run(3) >= 0);
+    CHECK_EQ(pf_uc_free_buffer(s.uc, small), 0);        // what goes back serves the next one
+    CHECK_EQ(pf_uc_alloc_buffer(s.uc, 1, 0, &handle), 0);
+    space(PF_IOVA_BLOCK, false);
+    CHECK_EQ(s.plain(module, dsp::GROW, PF_UC_INVOKE_MS, 1 << 20), 0);
+}
+
+// Many clients at random: runs, opens, deaths of either side, restarts.
+static void storm() {
+    const char *const chosen = getenv("PF_TEST_SEED");
+    const unsigned seed = chosen ? (unsigned)atoi(chosen) : 1223;
+    std::vector<std::thread> threads;
+    std::atomic<unsigned> runs{0}, late{0};
+    for (unsigned t = 0; t < 8; ++t) threads.emplace_back([&, t] {
+        std::mt19937 random(seed * 100 + t);
+        for (int life = 0; life < 25; ++life) {
+            Session s;
+            if (random() % 8 == 0) cdsp->createDelay = (int)(random() % 10);
+            if (random() % 8 == 0) cdsp->mapDelay = (int)(random() % 10);
+            if (random() % 8 == 0) cdsp->noticeDelay = (int)(random() % 30);
+            if (random() % 8 == 0) cdsp->releaseDelay = (int)(random() % 10);
+            if (!s.open()) continue;                    // a restart met it
+            s.receive();
+            std::thread killer;
+            if (random() % 3 == 0) killer = std::thread([&, after = (int)(random() % 12)] {nap(after); s.client.kill();});
+            for (int n = 1; n < 8; ++n) {
+                const int ms = s.run((uint32_t)n * 1000 + t, (int)(random() % 3));
+                if (ms < 0) break;
+                ++runs;
+                late += ms >= Session::kQueueTimeoutMs;
+                if (random() % 40 == 0) s.client.plain(s.module, dsp::DIE);
+                if (random() % 10 == 0) s.client.plain(s.module, dsp::GROW, PF_UC_INVOKE_MS, 1 << 20);
+            }
+            if (killer.joinable()) killer.join();
+            if (t == 0 && life % 8 == 7) cdsp->restart();
+        }
+    });
+    for (std::thread &t : threads) t.join();
+    cdsp->createDelay = cdsp->mapDelay = cdsp->noticeDelay = cdsp->releaseDelay = 0;
+    printf("   storm: %u runs, %u of them late\n", (unsigned)runs, (unsigned)late);
+    CHECK(runs > 100 && late * 20 <= runs);             // a lost signal makes a run late: it would be most of them
+    cdsp->unknownReleases = 0;
+}
+
+// The four kinds of message as the DSP gets them, byte for byte: INIT_CREATE, a client's call, NEXT2 and INIT_RELEASE (the
+// 40 bytes of each, and a digest of its arguments' bytes). The values are those of the driver that pad2 ran on 2026-12-23
+// (R8, cd29db9ac), taken with this case: the mainline context word, with the message id in bits 15:8, and the process's
+// thread slot as thread id. The case runs first in its test process: the sequence numbers, the fake's module handles and
+// the addresses are then the same in every run.
+static void wireShape() {
+    cdsp->recording = true;
+    int module = 0;
+    {
+        Client a;
+        module = a.open("echo");
+        CHECK(module > 0);
+        // The listener's first NEXT2 and this open race for a sequence number; what follows comes after both.
+        CHECK(eventually([] {PfProcessLine line; return pf_process_line(0, &line) && line.next2_parked && line.waiting == 1;}));
+        uint8_t in[16], out[16] = {};
+        for (uint8_t i = 0; i < sizeof in; ++i) in[i] = (uint8_t)(i * 17 + 3);
+        int32_t status = -1;
+        CHECK_EQ(a.invoke((uint32_t)module, dsp::ECHO, {{in, sizeof in, false}, {out, sizeof out, true}}, &status), 0);
+        CHECK(status == 0 && out[15] == (uint8_t)(in[15] + 1));
+        CHECK(a.open("libone.so") > 0);                 // its file is read through NEXT2
+        CHECK_EQ(pf_uc_end_process(a.uc), 0);
+    }
+    CHECK(eventually([] {return !lines();}));
+    std::vector<dsp::Dsp::Received> got;
+    cdsp->sync([&] {got.swap(cdsp->received); cdsp->recording = false;});
+    size_t at[4] = {got.size(), got.size(), got.size(), got.size()};
+    for (size_t i = 0; i < got.size(); ++i) {
+        const uint32_t handle = pf_get32(&got[i].wire[16]), method = pf_sc_method(pf_get32(&got[i].wire[20]));
+        if (handle == PF_INIT_HANDLE && method == PF_RMID_INIT_CREATE_ATTR && at[0] == got.size()) at[0] = i;
+        if (handle == (uint32_t)module && method == dsp::ECHO) at[1] = i;
+        if (handle == PF_LISTENER_HANDLE && method == 4 && at[1] < i && at[2] == got.size()) at[2] = i;
+        if (handle == PF_INIT_HANDLE && method == PF_RMID_INIT_RELEASE) at[3] = i;
+    }
+    static const char *const names[4] = {"INIT_CREATE", "call", "NEXT2", "INIT_RELEASE"};
+    static const char *const expected[4] = {
+        "00000000e90300000117010000000000010000000000040700b0267e010000000010000000000000 3e2864edf001a6e0",
+        "01000000d20700000117080000000000650000000001010200b0267e010000000010000000000000 52033d0b476d67b5",
+        "01000000d1070000010c0b000000000003000000000202040000007e010000000010000000000000 468d82d30af1a453",
+        "00000000e903000001010e000000000001000000000001010000e07f010000000010000000000000 ad2aca7747985764",
+    };
+    for (int k = 0; k < 4; ++k) {
+        char text[128] = "missing";
+        if (at[k] < got.size()) {
+            for (size_t i = 0; i < PF_MSG_BYTES; ++i) snprintf(text + 2 * i, 3, "%02x", got[at[k]].wire[i]);
+            snprintf(text + 2 * PF_MSG_BYTES, sizeof text - 2 * PF_MSG_BYTES, " %016llx", (unsigned long long)got[at[k]].args);
+        }
+        if (strcmp(text, expected[k])) printf("     %s: %s\n", names[k], text);
+        CHECK(!strcmp(text, expected[k]));
+    }
+}
+
+// The SMMU did not confirm an unmap: every process ends, and none starts again.
+static void unconfirmedMemory() {
+    Session s;
+    CHECK(s.open());
+    s.receive();
+    const int buffer = s.client.buffer(4096);
+    procshim::memory.unconfirmed = true;
+    CHECK_EQ(pf_uc_free_buffer(s.client.uc, buffer), 0);
+    CHECK_EQ(s.client.echo(s.module), ECONNRESET);
+    CHECK(eventually([&] {return !s.receiving;}));
+    CHECK(!pf_process_serving());
+    CHECK_EQ(pf_uc_end_process(s.client.uc), 0);
+    CHECK_EQ(s.client.open("libone.so"), -EPIPE);
+    IOLockLock(gBigLock);
+    gFacts.dma_uncertain = 0;
+    IOLockUnlock(gBigLock);
+}
+
+// The driver stops with clients in every state.
+static void stop() {
+    auto idle = std::make_unique<Client>(), late = std::make_unique<Client>();
+    Session busy, fresh;
+    CHECK(idle->open("libone.so") > 0);
+    CHECK(busy.open());
+    busy.receive();
+    std::thread call([&] {const int rc = busy.client.plain(busy.module, dsp::HANG, 0); CHECK(rc == ECONNRESET || rc == (int)PF_DSP_EXITING);});
+    nap(5);
+    stopping = true;
+    pf_process_request_stop();
+    call.join();
+    worker.join();
+    CHECK(!pf_process_serving());
+    CHECK_EQ(lines(), 0);
+    CHECK_EQ(late->open("libone.so"), -EPIPE);
+    CHECK_EQ(idle->open("libone.so"), -ECONNRESET);
+    busy.end();
+}
+
+int main(int argc, char **argv) {
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    pf_iova_init(&procshim::memory.space);
+    dsp::Dsp chip;
+    cdsp = &chip;
+    {PfProcessLine line; CHECK(!pf_process_line(0, &line) && !pf_process_serving() && !facts().live);}   // before the start
+    pf_process_request_stop();
+    CHECK(pf_process_init(true));
+    procshim::strict = gBigLock;
+    worker = std::thread(runWorker);
+    CHECK(eventually([] {return pf_process_serving();}));
+    idleBytes = procshim::memoryBytes();
+    idleObjects = procshim::objects;
+    CHECK_EQ(idleBytes, PF_DRIVER_POOL_BYTES);
+    idleRoot = gRoot->zones.payloads.used_bytes;
+    const struct {const char *name; void (*run)();} cases[] = {
+        {"wireShape", wireShape},                      // first: it pins sequence numbers, handles and addresses
+        {"lifecycle", lifecycle}, {"capabilities", capabilities}, {"buffers", buffers}, {"together", together}, {"deaths", deaths}, {"frozenRun", frozenRun},
+        {"cycles", cycles}, {"replaced", replaced}, {"unconfirmed", unconfirmed}, {"wedged", wedged}, {"lateCreate", lateCreate},
+        {"lateAnswers", lateAnswers}, {"fullTable", fullTable}, {"manyQueries", manyQueries}, {"fullDriver", fullDriver},
+        {"siege", siege}, {"busyTable", busyTable}, {"ownCalls", ownCalls}, {"unsent", unsent}, {"sameId", sameId}, {"oldLibrary", oldLibrary}, {"lateNotice", lateNotice}, {"restarts", restarts},
+        {"restartBeforeSend", restartBeforeSend},
+        {"shortages", shortages}, {"storm", storm}, {"noAddress", noAddress}, {"unconfirmedMemory", unconfirmedMemory},
+    };
+    for (const auto &c : cases) {
+        bool chosen = argc == 1;
+        for (int i = 1; i < argc; ++i) chosen |= !strcmp(argv[i], c.name);
+        if (!chosen) continue;
+        const unsigned before = failures;
+        const auto start = Clock::now();
+        c.run();
+        IDLE();
+        printf("   %s: %s, %d ms\n", c.name, failures == before ? "ok" : "FAILED", since(start));
+    }
+    stop();
+    IDLE();
+    printf("PianoFastrpc process tests: %u checks, %u failures\n", (unsigned)checks, (unsigned)failures);
+    return failures ? 1 : 0;
+}

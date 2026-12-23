@@ -70,9 +70,6 @@ int pf_invoke_option(uint64_t structure_bytes, uint32_t n, const uint8_t *struct
 void pf_msg_pack(uint8_t out[40], uint32_t client_id, uint32_t tid, uint64_t ctx, uint32_t handle, uint32_t sc,
                  uint64_t addr, uint64_t size);
 void pf_rsp_parse(const uint8_t in[16], uint64_t *ctx, int32_t *retval);
-/* A PD status notification can carry trailing fields. Require the client and exit status to prove teardown. */
-#define PF_PD_NOTICE_BYTES 20u
-int pf_pd_exit_notice(const uint8_t *data, size_t bytes, uint32_t client_id);
 
 /* The init handle's request builders: each fills the inline arg bytes and the arg array (the out rsp bytes are
  * filled by the DSP through the invoke's copy-back), and returns the sc. */

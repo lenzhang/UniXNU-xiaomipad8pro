@@ -30,6 +30,9 @@ extern unsigned dspqueue_host_checks, dspqueue_host_failures;
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <functional>
+#include <utility>
+#include <vector>
 
 static unsigned checks, failures;
 #define CHECK(x) do { ++checks; if (!(x)) { ++failures; printf("FAIL line %d: %s\n", __LINE__, #x); } } while (0)
@@ -59,7 +62,7 @@ static void fakeModTable(const char *name, char *file, size_t bytes) {
 #define CALC_URI "file:///libcalculator_skel.so?calculator_skel_handle_invoke&_modver=1.0"
 // What pad1 m194 sent (pf_hello_uri before _modver): the shell refuses it at parse_uri.
 #define CALC_URI_M194 "file:///libcalculator_skel.so?calculator_skel_invoke"
-// The shell's PD exit status (uprocess+0x38 set): what every invoke answers once the PD is gone.
+// The shell's PD exit status (uprocess+0x38 set): what the process's pending calls get when it ends.
 #define PD_EXITED ((int)0x8000040du)
 // The shell's own codes, DSP-shaped (DSP_AEE_EOFFSET 0x80000400 + the AEE error), as they travel back.
 #define DSP_EVERSIONNOTSUPPORT ((int)0x80000404u)   // parse_uri: a file:// URI without _modver=1.0 (0x6f9e0)
@@ -107,9 +110,13 @@ static struct {
     // name. mod_table_close hands that slot to hprt_get_leaked_blocks around the dlclose, which asserts
     // libname != NULL (0x4ec68) and raises a PD exception: a bare-name dynamic module kills the PD at close.
     bool openedWithoutFileSlot;
-    bool pdExited;
-    unsigned pdExits;
+    bool pdExited;                              // the process is dead, and its client has not ended it yet
+    unsigned pdExits, processEnds;
+    bool oldKernel;                             // a kernel from before W-081: ten selectors, no END_PROCESS
+    unsigned endProcessRefusals;
+    uint32_t registered;                        // the MEM_MAP registrations of the process, a bit per handle
     unsigned invokeCalls, allocCalls, freeCalls, mapCalls, unmapCalls, infoCalls, closeCalls;
+    bool noMemory;
     unsigned memMapCalls, memUnmapCalls, waitInvokeCalls;
     int32_t lastMapFd, lastUnmapFd;             // the MEM_MAP / MEM_UNMAP selectors' arguments
     uint32_t lastMapFlags;
@@ -117,6 +124,9 @@ static struct {
     int32_t memMapRefuse;                       // nonzero: the fake shell's status for the next MEM_MAP
     int nextTransportError;
     int32_t nextDspStatus;
+    const char *dlerror;                        // the loader's text beside a refused open or close, dlerrorBytes of it
+    size_t dlerrorBytes;
+    int32_t closeRefuse;
     int32_t nextHandle;                 // the fake pool's handle space, from 1
     struct { void *mem; uint64_t bytes; unsigned used; } buf[16];
 } gFake;
@@ -172,15 +182,13 @@ static int fakeModTableOpen(const char *name) {
     return 0;
 }
 
+static std::function<void()> gDuringOpen;       // what another thread does while the DSP opens a module
 static int fakeInvoke(PfTransport *, const struct PfDspInvokeIn *in, struct PfDspInvokeOut *out) {
     gFake.lastIn = *in;
     ++gFake.invokeCalls;
     const uint32_t sc = in->sc;
     memset(out, 0, sizeof *out);
-    if (gFake.pdExited) {                      // the PD is gone: every invoke answers its exit status
-        out->retval = PD_EXITED;
-        return 0;
-    }
+    if (gFake.pdExited) return ECONNRESET;     // the kernel's answer until the client ends the dead process
     if (gFake.nextTransportError || gFake.nextDspStatus) {
         const int error = gFake.nextTransportError;
         out->retval = gFake.nextDspStatus;
@@ -197,18 +205,21 @@ static int fakeInvoke(PfTransport *, const struct PfDspInvokeIn *in, struct PfDs
         CHECK_EQ(in->args[1].attr, 0);
         CHECK_EQ(in->args[2].attr, 1);
         CHECK_EQ(in->args[3].attr, 1);
-        CHECK_EQ(*(const uint32_t *)((uintptr_t)in->args[0].ptr + 4), 64);   // primIn[1]: dlerrorLen
+        CHECK_EQ(*(const uint32_t *)((uintptr_t)in->args[0].ptr + 4), 255);   // primIn[1]: dlerrorLen
+        CHECK_EQ(in->args[3].length, 255);
         memcpy(name, (const void *)(uintptr_t)in->args[1].ptr, in->args[1].length < 128 ? in->args[1].length : 127);
         uint32_t primROut[2] = {0, 0};
+        if (gDuringOpen) std::exchange(gDuringOpen, nullptr)();
         primROut[1] = (uint32_t)fakeModTableOpen(name);
         if (!primROut[1]) primROut[0] = 21;
+        else if (gFake.dlerror) memcpy((void *)(uintptr_t)in->args[3].ptr, gFake.dlerror, gFake.dlerrorBytes);
         memcpy((void *)(uintptr_t)in->args[2].ptr, primROut, sizeof primROut);
         return 0;
     }
     if (in->handle == 0 && REMOTE_SCALARS_METHOD(sc) == 1 &&
         REMOTE_SCALARS_INBUFS(sc) == 1 && REMOTE_SCALARS_OUTBUFS(sc) == 2) {   // remotectl close
         CHECK_EQ(*(const uint32_t *)(uintptr_t)in->args[0].ptr, 21);   // primIn[0]: the handle
-        CHECK_EQ(*((const uint32_t *)(uintptr_t)in->args[0].ptr + 1), 64);   // primIn[1]: dlerrorLen
+        CHECK_EQ(*((const uint32_t *)(uintptr_t)in->args[0].ptr + 1), 255);   // primIn[1]: dlerrorLen
         if (gFake.openedWithoutFileSlot) {      // Assertion libname failed -> qurt_exception_raise_nonfatal
             gFake.pdExited = true;
             ++gFake.pdExits;
@@ -224,7 +235,8 @@ static int fakeInvoke(PfTransport *, const struct PfDspInvokeIn *in, struct PfDs
         }
         gFake.handleInvoke = false;
         gFake.skelHandle = 0;
-        uint32_t primROut[1] = {0};
+        uint32_t primROut[1] = {(uint32_t)gFake.closeRefuse};
+        if (gFake.closeRefuse && gFake.dlerror) memcpy((void *)(uintptr_t)in->args[2].ptr, gFake.dlerror, gFake.dlerrorBytes);
         memcpy((void *)(uintptr_t)in->args[1].ptr, primROut, sizeof primROut);
         return 0;
     }
@@ -261,6 +273,7 @@ static int fakeInvoke(PfTransport *, const struct PfDspInvokeIn *in, struct PfDs
 static int fakeAlloc(PfTransport *, uint32_t bytes, uint32_t flags, int32_t *handle) {
     ++gFake.allocCalls;
     if (flags || !bytes) return EINVAL;
+    if (gFake.noMemory) return ENOMEM;
     for (unsigned i = 0; i < 16; ++i)
         if (!gFake.buf[i].used) {
             // Model a large zeroed mapping without wiring or touching all its pages on the host.
@@ -322,6 +335,9 @@ static int fakeMemMap(PfTransport *, int32_t handle, uint32_t flags, uint64_t of
         gFake.memMapRefuse = 0;
         return EIO;
     }
+    if (gFake.pdExited) return ECONNRESET;
+    CHECK(!(gFake.registered & 1u << handle));
+    gFake.registered |= 1u << handle;
     *vaddrout = fakeDspVaddr(handle);
     return 0;
 }
@@ -333,7 +349,10 @@ static int fakeMemUnmap(PfTransport *, int32_t handle, uint64_t vaddrout, uint64
         return error;
     }
     if (handle <= 0 || handle > 16 || !gFake.buf[handle - 1].used) return EINVAL;
+    if (gFake.pdExited) return ECONNRESET;
     if (vaddrout != fakeDspVaddr(handle) || length != gFake.buf[handle - 1].bytes) return EINVAL;
+    if (!(gFake.registered & 1u << handle)) return EINVAL;
+    gFake.registered &= ~(1u << handle);
     gFake.lastUnmapFd = handle;
     gFake.lastUnmapVaddr = vaddrout;
     return 0;
@@ -344,6 +363,17 @@ static int fakeWaitInvoke(PfTransport *t, const struct PfDspInvokeIn *in, uint32
     return fakeInvoke(t, in, out);
 }
 
+// The kernel's END_PROCESS: the module, the registrations and the dead state go, the client and its buffers stay.
+static int fakeEndProcess(PfTransport *) {
+    // An old kernel's dispatcher answers selector 10 kIOReturnUnsupported, which the transport reads as ENOTTY.
+    if (gFake.oldKernel) {++gFake.endProcessRefusals; return ENOTTY;}
+    ++gFake.processEnds;
+    gFake.pdExited = gFake.openedWithoutFileSlot = gFake.handleInvoke = false;
+    gFake.skelHandle = 0;
+    gFake.registered = 0;
+    return 0;
+}
+
 static void fakeClose(PfTransport *) {++gFake.closeCalls;}
 
 static PfTransport gFakeTransport;    // the fake with every op (makeFake fills it)
@@ -351,7 +381,7 @@ static PfTransport gFakeTransport;    // the fake with every op (makeFake fills 
 static PfTransport makeFake() {
     memset(&gFake, 0, sizeof gFake);
     gFakeTransport = {0, fakeInvoke, fakeAlloc, fakeFree, fakeMap, fakeUnmap, fakeGetInfo, fakeClose, fakeMemMap,
-                      fakeMemUnmap, fakeWaitInvoke};
+                      fakeMemUnmap, fakeWaitInvoke, fakeEndProcess};
     return gFakeTransport;
 }
 
@@ -380,7 +410,7 @@ static void open_close(void)
     CHECK_S(remote_handle_open(CALC_URI, &h), 0);
     CHECK_EQ(h, 21);
     CHECK_EQ(gFake.invokeCalls, 1);
-    // the open's wire, byte-exact: primIn {namelen incl NUL, 64}, the name's bytes, the outputs marked
+    // the open's wire, byte-exact: primIn {namelen incl NUL, 255}, the name's bytes, the outputs marked
     CHECK_EQ(gFake.lastIn.handle, 0);
     CHECK_EQ(gFake.lastIn.sc, REMOTE_SCALARS_MAKEX(0, 0, 2, 2, 0, 0));
     CHECK_EQ(gFake.lastIn.n, 4);
@@ -388,7 +418,7 @@ static void open_close(void)
     CHECK_S(gFake.lastIn.args[1].length, strlen(CALC_URI) + 1);
     CHECK(!memcmp((const void *)(uintptr_t)gFake.lastIn.args[1].ptr, CALC_URI, strlen(CALC_URI) + 1));
     CHECK_EQ(gFake.lastIn.args[2].length, 8);
-    CHECK_EQ(gFake.lastIn.args[3].length, 64);
+    CHECK_EQ(gFake.lastIn.args[3].length, 255);
     // the load error travels as the DSP's code, the handle stays untouched
     h = INVALID_HANDLE;
     CHECK_S(remote_handle_open("libmissing.so", &h), DSP_EUNABLETOLOAD);
@@ -408,6 +438,46 @@ static void open_close(void)
     CHECK_EQ(gFake.lastIn.n, 3);
     CHECK_EQ(gFake.lastIn.args[0].length, 8);
     CHECK_S(remote_handle_close(INVALID_HANDLE), AEE_EINVHANDLE);
+}
+
+// The loader's text beside a refused open or close: kept for the caller, bounded, printable, gone after the next good one.
+static void load_error_text(void)
+{
+    remote_handle h = INVALID_HANDLE;
+    gFake.dlerror = "bad elf magic in libmissing.so";
+    gFake.dlerrorBytes = strlen(gFake.dlerror) + 1;
+    CHECK_S(remote_handle_open("libmissing.so", &h), DSP_EUNABLETOLOAD);
+    CHECK(!strcmp(pf_remote_dlerror(), "bad elf magic in libmissing.so"));
+    // a good open and its close leave no text behind
+    CHECK_S(remote_handle_open(CALC_URI, &h), 0);
+    CHECK_EQ(strlen(pf_remote_dlerror()), 0);
+    CHECK_S(remote_handle_open("libmissing.so", &h), DSP_EUNABLETOLOAD);
+    CHECK_S(remote_handle_close(21), 0);
+    CHECK_EQ(strlen(pf_remote_dlerror()), 0);
+    // 255 bytes without a NUL, some of them not printable
+    char full[255];
+    memset(full, 'x', sizeof full);
+    full[0] = '\n'; full[1] = (char)0xff; full[2] = 0x7f; full[3] = 0x1b;
+    gFake.dlerror = full;
+    gFake.dlerrorBytes = sizeof full;
+    CHECK_S(remote_handle_open("libmissing.so", &h), DSP_EUNABLETOLOAD);
+    CHECK_EQ(strlen(pf_remote_dlerror()), 255);
+    CHECK(!strncmp(pf_remote_dlerror(), "????xxxx", 8));
+    // a transport error is no loader error: no text of an earlier call may stand beside it
+    gFake.nextTransportError = ETIMEDOUT;
+    CHECK(remote_handle_open(CALC_URI, &h) != 0);
+    CHECK_EQ(strlen(pf_remote_dlerror()), 0);
+    // the close's text
+    CHECK_S(remote_handle_open(CALC_URI, &h), 0);
+    gFake.dlerror = "close refused";
+    gFake.dlerrorBytes = strlen(gFake.dlerror) + 1;
+    gFake.closeRefuse = DSP_EUNABLETOLOAD;
+    CHECK_S(remote_handle_close(21), DSP_EUNABLETOLOAD);
+    CHECK(!strcmp(pf_remote_dlerror(), "close refused"));
+    gFake.closeRefuse = 0;
+    gFake.dlerror = nullptr;
+    CHECK_S(remote_handle_open("libmissing.so", &h), DSP_EUNABLETOLOAD);
+    CHECK_EQ(strlen(pf_remote_dlerror()), 0);        // refused without a text
 }
 
 // The hello's module argument (hello_module.h): pad1 m180 ran the CLI's old default "libcalculator.so",
@@ -471,10 +541,10 @@ static void hello_module(void)
 // pad1 m187/m193: the hello opened the bare name "calculator", added 2 + 3 = 5, and the close answered
 // 0x8000040d with the PD gone (every later loop: driver absent). The fake shell models mod_table_close's
 // NULL-libname assertion; the hello's _modver=1.0 URI opens, adds as method 2 and closes cleanly, 100 times,
-// with the PD alive and the skel's handle opened and closed by the shell each time.
-static void close_keeps_pd_alive(void)
+// with the process alive and the skel's handle opened and closed by the shell each time.
+static void close_keeps_process_alive(void)
 {
-    // the bug, modelled: the bare name's close kills the PD
+    // the bug, modelled: the bare name's close kills the process
     remote_handle h = INVALID_HANDLE;
     CHECK_S(remote_handle_open("calculator", &h), 0);
     {
@@ -488,9 +558,7 @@ static void close_keeps_pd_alive(void)
     }
     CHECK_S(remote_handle_close(h), PD_EXITED);
     CHECK_EQ(gFake.pdExits, 1);
-    CHECK_S(remote_handle_open(CALC_URI, &h), PD_EXITED);   // and nothing opens after it
-    gFake.pdExited = false;                                  // the next boot's PD
-    gFake.openedWithoutFileSlot = false;
+    CHECK_EQ(gFake.processEnds, 1);                          // nothing was open in it any more: ended, the next open gets a new one
     // the fix: the hello's own path, open/add/close 100 times
     const unsigned opens = gFake.skelOpens, closes = gFake.skelCloses, invokes = gFake.skelInvokes;
     const unsigned missing = gFake.missingOpens, refused = gFake.versionRefusals;
@@ -521,6 +589,116 @@ static void close_keeps_pd_alive(void)
     CHECK_EQ(gFake.versionRefusals, refused);
     CHECK_EQ(gFake.pdExits, 1);
     CHECK(!gFake.pdExited);
+    CHECK_EQ(gFake.processEnds, 1);                          // a 32-bit handle's close never ends it
+}
+
+// ---- the DSP process of the client: what ends it, and what an end takes along ----
+static void process_ends(void)
+{
+    const unsigned ends = gFake.processEnds;
+    const auto ended = [&] {return gFake.processEnds - ends;};
+    remote_handle64 a = 0, b = 0;
+    remote_handle narrow = INVALID_HANDLE;
+    unsigned char *m = (unsigned char *)rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, 4096);
+    const int fd = rpcmem_to_fd(m);
+    // Two handles: the first close is the module's, the last one is the process's end. The registrations go with it.
+    CHECK_S(remote_handle64_open(CALC_URI, &a), 0);
+    CHECK_S(remote_handle64_open(CALC_URI, &b), 0);
+    CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, fd, m, 0, 4096, FASTRPC_MAP_FD), 0);
+    CHECK_S(fastrpc_buffer_ref(CDSP_DOMAIN_ID, fd, 1, nullptr, nullptr), 0);     // a packet's reference holds nothing up
+    unsigned calls = gFake.invokeCalls;
+    CHECK_S(remote_handle64_close(a), 0);
+    CHECK_EQ(gFake.invokeCalls, calls + 1);
+    CHECK_EQ(ended(), 0);
+    CHECK(gFake.registered != 0);
+    CHECK_S(remote_handle64_close(b), 0);
+    CHECK_EQ(gFake.invokeCalls, calls + 1);              // no close goes to a process that ends anyway
+    CHECK_EQ(ended(), 1);
+    CHECK_S(fastrpc_munmap(CDSP_DOMAIN_ID, fd, m, 4096), AEE_ENOSUCHMAP);
+    CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, fd, m, 0, 4096, FASTRPC_MAP_FD), 0);    // the buffer registers with the next one
+    // A handle nobody opened, or closed before, is the DSP's to judge and ends nothing.
+    CHECK_S(remote_handle64_open(CALC_URI, &a), 0);
+    CHECK_S(remote_handle64_close(INVALID_HANDLE), AEE_EINVHANDLE);
+    CHECK_S(remote_handle64_close(a), 0);
+    CHECK_EQ(ended(), 2);
+    calls = gFake.invokeCalls;
+    CHECK_S(remote_handle64_close(a), 0);
+    CHECK_EQ(gFake.invokeCalls, calls + 1);
+    CHECK_EQ(ended(), 2);
+    // An open 32-bit handle keeps the process, and its close does not end it (the reference's rule).
+    CHECK_S(remote_handle64_open(CALC_URI, &a), 0);
+    CHECK_S(remote_handle_open(CALC_URI, &narrow), 0);
+    CHECK_S(remote_handle64_close(a), 0);
+    CHECK_EQ(ended(), 2);
+    CHECK_S(remote_handle_close(narrow), 0);
+    CHECK_EQ(ended(), 2);
+    // The process dies under open handles: every call says so, the last close ends it, and the next open is a new one's.
+    CHECK_S(remote_handle64_open(CALC_URI, &a), 0);
+    CHECK_S(remote_handle64_open(CALC_URI, &b), 0);
+    CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, fd, m, 0, 4096, FASTRPC_MAP_FD), 0);
+    gFake.pdExited = true;
+    remote_arg none[1] = {};
+    CHECK_S(remote_handle64_invoke(a, REMOTE_SCALARS_MAKE(2, 0, 0), none), AEE_ECONNRESET);
+    CHECK_S(pf_invoke_wait(a, REMOTE_SCALARS_MAKE(2, 0, 0), none, 0), AEE_ECONNRESET);
+    CHECK_S(fastrpc_munmap(CDSP_DOMAIN_ID, fd, m, 4096), AEE_ECONNRESET);
+    remote_handle64 c = 77;
+    CHECK_S(remote_handle64_open(CALC_URI, &c), AEE_ECONNRESET);     // handles are left: they must learn it first
+    CHECK_EQ(c, 77);
+    CHECK_EQ(ended(), 2);
+    CHECK_S(remote_handle64_close(a), AEE_ECONNRESET);
+    CHECK_EQ(ended(), 2);
+    CHECK_S(remote_handle64_close(b), 0);
+    CHECK_EQ(ended(), 3);
+    CHECK_S(remote_handle64_open(CALC_URI, &c), 0);
+    // It dies with nothing open in it: the open that finds that out fails, the next one does not. Same after a 32-bit close.
+    CHECK_S(remote_handle64_close(c), 0);
+    gFake.pdExited = true;
+    CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, fd, m, 0, 4096, FASTRPC_MAP_FD), AEE_ECONNRESET);
+    CHECK_S(remote_handle_open(CALC_URI, &narrow), AEE_ECONNRESET);
+    CHECK_S(remote_handle_open(CALC_URI, &narrow), 0);
+    gFake.pdExited = true;
+    CHECK_S(remote_handle_close(narrow), AEE_ECONNRESET);
+    CHECK_S(remote_handle_open(CALC_URI, &narrow), 0);
+    CHECK_S(remote_handle_close(narrow), 0);
+    CHECK_EQ(ended(), 6);
+    // The last known handle is closed while another open is on its way: that one keeps the process.
+    CHECK_S(remote_handle64_open(CALC_URI, &a), 0);
+    gDuringOpen = [&] {CHECK_S(remote_handle64_close(a), 0);};
+    CHECK_S(remote_handle64_open(CALC_URI, &b), 0);
+    CHECK_EQ(ended(), 6);
+    CHECK_S(remote_handle64_close(b), 0);
+    CHECK_EQ(ended(), 7);
+    // More handles than the list's first room.
+    std::vector<remote_handle64> many(50);
+    for (remote_handle64 &h : many) CHECK_S(remote_handle64_open(CALC_URI, &h), 0);
+    for (size_t i = 0; i < many.size(); ++i) {
+        CHECK_S(remote_handle64_close(many[i]), 0);
+        CHECK_EQ(ended(), i + 1 == many.size() ? 8 : 7);
+    }
+    rpcmem_free(m);
+}
+
+// W-128, this library on a kernel from before W-081 (ten selectors, one DSP process for all clients). What happens today: the
+// last close asks for END_PROCESS, the kernel does not know it, and the close reports success without sending the module's
+// close (the end was to take its place). The module stays open in the kernel's shared process for as long as that lives;
+// only stderr says so. abi-match.py refuses that pair before flashing: this header and the kernel's differ.
+static void old_kernel(void)
+{
+    const unsigned ends = gFake.processEnds, closes = gFake.skelCloses, calls = gFake.invokeCalls;
+    remote_handle64 a = 0;
+    gFake.oldKernel = true;
+    CHECK_S(remote_handle64_open(CALC_URI, &a), 0);
+    CHECK_S(remote_handle64_close(a), 0);                    // reported as done
+    CHECK_EQ(gFake.endProcessRefusals, 1u);
+    CHECK_EQ(gFake.processEnds, ends);                       // nothing ended
+    CHECK_EQ(gFake.skelCloses, closes);                      // and no close went: the module stays open
+    CHECK(gFake.skelHandle != 0);
+    CHECK_EQ(gFake.invokeCalls, calls + 1);                  // the open only
+    // On this driver the same close ends the process, which takes the module along.
+    gFake.oldKernel = false;
+    CHECK_S(remote_handle64_open(CALC_URI, &a), 0);
+    CHECK_S(remote_handle64_close(a), 0);
+    CHECK_EQ(gFake.processEnds, ends + 1);
 }
 
 // pad1 m194: the hello sent "file:///libcalculator_skel.so?calculator_skel_invoke" (no _modver) and every
@@ -729,12 +907,13 @@ static void mapped_args(void)
     CHECK_EQ(gFake.lastIn.args[0].fd, 2);
     CHECK_EQ(gFake.lastIn.args[0].attr, 1);
     // free: unmap then free, in that order, and the registry forgets
+    const unsigned unmaps = gFake.unmapCalls, frees = gFake.freeCalls;
     rpcmem_free(m);
     CHECK_EQ(rpcmem_to_fd(m), -1);
-    CHECK_EQ(gFake.unmapCalls, 1);
-    CHECK_EQ(gFake.freeCalls, 1);
+    CHECK_EQ(gFake.unmapCalls, unmaps + 1);
+    CHECK_EQ(gFake.freeCalls, frees + 1);
     rpcmem_free(m);                            // invalid buffers are ignored
-    CHECK_EQ(gFake.freeCalls, 1);
+    CHECK_EQ(gFake.freeCalls, frees + 1);
     rpcmem_free(m2);
     CHECK_S(remote_handle_close(h), 0);
     rpcmem_deinit();
@@ -784,6 +963,16 @@ static void rpcmem_errors(void)
     CHECK(!rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, (size_t)UINT32_MAX + 4097));
     CHECK_EQ(gFake.allocCalls, allocs);
     CHECK_EQ(rpcmem_to_fd(nullptr), -1);
+    // The driver has no memory or no address left: NULL, nothing mapped or freed, and the next request is served.
+    const unsigned maps = gFake.mapCalls, frees = gFake.freeCalls;
+    gFake.noMemory = true;
+    CHECK(!rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, 64u << 20));
+    CHECK_EQ(gFake.allocCalls, allocs + 1);
+    CHECK(gFake.mapCalls == maps && gFake.freeCalls == frees);
+    gFake.noMemory = false;
+    void *after = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, 4096);
+    CHECK(after && rpcmem_to_fd(after) > 0);
+    rpcmem_free(after);
 }
 
 static void controls_and_info(void)
@@ -1047,10 +1236,11 @@ static void wait_invoke(void)
     pra[0].buf.pv = &a; pra[0].buf.nLen = 4;
     pra[1].buf.pv = &b; pra[1].buf.nLen = 4;
     pra[2].buf.pv = &c; pra[2].buf.nLen = 4;
+    const unsigned waits = gFake.waitInvokeCalls;
     // it rides the transport's wait form with the limit it was given, staged like any invoke
     CHECK_S(pf_invoke_wait(h, REMOTE_SCALARS_MAKE(2, 2, 1), pra, 0), 0);
     CHECK_EQ(c, 5);
-    CHECK_EQ(gFake.waitInvokeCalls, 1);
+    CHECK_EQ(gFake.waitInvokeCalls, waits + 1);
     CHECK_EQ(gFake.lastWaitTimeoutMs, 0);                 // no limit
     CHECK_EQ(gFake.lastIn.handle, 21);
     CHECK_EQ(gFake.lastIn.sc, REMOTE_SCALARS_MAKE(2, 2, 1));
@@ -1067,7 +1257,7 @@ static void wait_invoke(void)
     c = 0;
     CHECK_S(pf_invoke_wait(h, REMOTE_SCALARS_MAKE(2, 2, 1), pra, 0), 0);
     CHECK_EQ(c, 5);
-    CHECK_EQ(gFake.waitInvokeCalls, 2);
+    CHECK_EQ(gFake.waitInvokeCalls, waits + 2);
     pf_transport_override = &gFakeTransport;
     // the transport's errors come back as they are, and so does the DSP's status
     gFake.nextTransportError = ETIMEDOUT;
@@ -1120,9 +1310,12 @@ int main()
     PfTransport fake = makeFake();
     pf_transport_override = &fake;
     open_close();
+    load_error_text();
     hello_module();
     skel_contract();
-    close_keeps_pd_alive();
+    close_keeps_process_alive();
+    process_ends();
+    old_kernel();
     modver_required();
     missing_module_loops();
     invoke_round_trip();

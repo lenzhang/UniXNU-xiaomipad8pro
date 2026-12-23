@@ -33,16 +33,40 @@ void pf_serve_close(PfServe *c) {
         c->file[i].used = 0;
     }
     for (uint32_t i = 0; i < PF_SERVE_MAPS; ++i) c->map[i].used = c->map[i].kept = 0;
-}
-
-void pf_serve_heap_release(PfServe *c, int pd_exited) {
-    if (!pd_exited) return;
     while (c->heap) {
         PfHeapMap *span = c->heap;
         c->heap = span->next;
         c->fs.heap->free(c->fs.ctx, span);
     }
     c->heap_used = 0;
+}
+
+PfServeCounts pf_serve_counts(const PfServe *c) {
+    PfServeCounts n = {c->calls, c->opens, c->missing, c->reads, c->refused, c->unknown,
+                       c->unknown_handle, c->unknown_method, c->unknown_call,
+                       c->file_maps, c->file_map_fallbacks, c->file_unmaps, c->file_unmaps_kept, c->bytes, {0}};
+    memcpy(n.note, c->note, sizeof n.note);
+    return n;
+}
+
+void pf_serve_counts_add(PfServeCounts *total, const PfServeCounts *one) {
+    total->calls += one->calls;
+    total->opens += one->opens;
+    total->missing += one->missing;
+    total->reads += one->reads;
+    total->refused += one->refused;
+    total->unknown += one->unknown;
+    total->file_maps += one->file_maps;
+    total->file_map_fallbacks += one->file_map_fallbacks;
+    total->file_unmaps += one->file_unmaps;
+    total->file_unmaps_kept += one->file_unmaps_kept;
+    total->bytes += one->bytes;
+    if (one->unknown) {
+        total->unknown_handle = one->unknown_handle;
+        total->unknown_method = one->unknown_method;
+        total->unknown_call = one->unknown_call;
+    }
+    if (one->note[0]) memcpy(total->note, one->note, sizeof total->note);
 }
 
 int pf_filemap_copy(const PfFs *fs, void *fh, uint64_t size, uint8_t *dma, uint8_t *scratch, uint32_t scratch_bytes) {
@@ -299,13 +323,13 @@ static int32_t std_fopen_fd(PfServe *c, const PfCall *k) {
     return PF_OK;
 }
 
-int pf_unmap_outcome(int transport, int32_t dsp_status, int dma_uncertain) {
-    return transport || dsp_status || dma_uncertain ? PF_UNMAP_KEPT : PF_UNMAP_RELEASED;
+int pf_unmap_outcome(int transport, int32_t dsp_status) {
+    return transport || dsp_status ? PF_UNMAP_KEPT : PF_UNMAP_RELEASED;
 }
 
 /* fclose_fd (35): the unmap is acknowledged before this reply (fileunmap is synchronous). The DSP's side of the
  * file is closed either way, so the answer is PF_OK; an unproven unmap only pins the span (the slot is kept, never
- * matched or reused again) until the PD's release proves the pages are the host's. */
+ * matched or reused again) until the end of the process proves the pages are the host's. */
 static int32_t std_fclose_fd(PfServe *c, const PfCall *k) {
     if (k->in_count < 1 || k->in[0].n < 8) return PF_EBADPARM;
     const int32_t fd = (int32_t)g32(k->in[0].p + 4);
@@ -535,7 +559,7 @@ static int32_t apps_msgd(PfServe *c, const PfCall *k) {
 }
 
 /* apps_mem's map64 (the IDL: method 2, primIn { i32 heapid, u32 ion_flags, u32 rflags, pad, u64 vin, i64 len },
- * primROut { u64 vapps, u64 vadsp }): DMA backing at an address the ops callback picked, made known with the init
+ * primROut { u64 vapps, u64 vadsp }): DMA backing at the address the ops callback picked, made known with the init
  * handle's mmap. The answer is the DSP's whole 64-bit address: the shell validates it against its own tables, and a
  * 32-bit truncation made it refuse the map (D2's 0x80000606). The span is recorded by that address, so the DSP's
  * request_unmap64 finds it again. */
@@ -545,11 +569,9 @@ static int32_t apps_mem_map64(PfServe *c, const PfCall *k) {
     const uint32_t rflags = g32(k->in[0].p + 8);
     const uint64_t asked = g64(k->in[0].p + 24);
     const PfHeapOps *ops = c->fs.heap;
-    if (!ops || !(rflags & PF_MMAP_ADD_PAGES) || !asked || asked > PF_DMA_LIMIT - PF_POOL_ALIGN)
-        return PF_ENOMEMORY;
-    const uint64_t length = (asked + PF_POOL_ALIGN - 1) & ~(PF_POOL_ALIGN - 1);
-    PfHeapMap *span = ops->alloc(c->fs.ctx, length, 1);
-    if (!span) span = ops->alloc(c->fs.ctx, length, 0);
+    const uint64_t length = pf_dma_allocation_bytes(asked);
+    if (!ops || !(rflags & PF_MMAP_ADD_PAGES) || !length) return PF_ENOMEMORY;
+    PfHeapMap *span = ops->alloc(c->fs.ctx, length);
     if (!span) return PF_ENOMEMORY;
     const PfHeapMapResult rc = ops->map(c->fs.ctx, span);
     if (rc == PF_HEAP_REJECTED) {
@@ -568,10 +590,9 @@ static int32_t apps_mem_map64(PfServe *c, const PfCall *k) {
 }
 
 /* apps_mem's unmap64 (the IDL: method 3, primIn { u64 vadsp, i64 len }): the span map64 handed out for that address
- * goes back to its allocator once the DSP acknowledged the unmap; an unproven unmap pins it until the PD is released.
- * The DSP's length may be
- * the one it asked for or its page-rounded form: it is only refused when it names more than we mapped. An address
- * we never handed out answers AEE_ENOSUCHMAP (the reference's answer) and nothing is released. */
+ * is released once the DSP acknowledged the unmap; an unproven unmap pins it until the end of the process.
+ * The DSP's length may be the one it asked for or its page-rounded form: it is only refused when it names more
+ * than we mapped. An address we never handed out answers AEE_ENOSUCHMAP (the reference's answer) and nothing is released. */
 static int32_t apps_mem_unmap64(PfServe *c, const PfCall *k) {
     if (k->in_count < 1 || k->in[0].n < 16) return PF_EBADPARM;
     const uint64_t vadsp = g64(k->in[0].p);

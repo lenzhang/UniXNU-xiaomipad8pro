@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The FastRPC buffer pool: a first-fit sub-allocator over one contiguous, sub-4 GiB DMA arena.
-// Every allocation is page-aligned and kept whole (no splitting of live blocks); frees coalesce with
-// their neighbours. The kernel maps the whole region once and hands out offsets; the DSP addresses are
-// (bank << 32) | (base + offset). Everything here is pure so the host tests drive the lifetime decisions the
-// kernel shell executes: the shell ELF, the PD's init memory, invoke payloads and the serve arena live here.
-// User buffers and the reverse heap can use independent DMA32 runs when the arena is full.
+// The DSP's memory as pure functions, so the host tests drive the lifetime decisions the kernel shell executes:
+//   - the address space: which 2 MiB blocks of the compute bank's one GiB a buffer owns;
+//   - the budget: how much wired memory the DSP's buffers may hold;
+//   - the pool: a first-fit sub-allocator over one zone of an arena. Every allocation is page-aligned and kept
+//     whole; frees coalesce with their neighbours;
+//   - the arena, one per DSP process: the payload zone (the shell ELF, the process's init memory, the listener's buffers,
+//     invoke payloads) and the file zone.
+// User buffers and the reverse heap are buffers of their own, never pool spans.
 #ifndef PIANO_FASTRPC_POOL_H
 #define PIANO_FASTRPC_POOL_H
 #include <stddef.h>
@@ -15,25 +17,38 @@ extern "C" {
 
 #define PF_POOL_MAX_BLOCKS 64u
 #define PF_POOL_ALIGN 0x1000ull
-#define PF_DMA_LIMIT (1ull << 32)
-#define PF_DMA_PROPERTY "piano-fastrpc-dma"
 
-typedef struct {uint64_t base, bytes;} PfDmaRange;
+/* The compute bank's address space: 0x40000000-0x7fffffff, in 2 MiB blocks. No buffer gets an address outside it. The other
+ * kexts' pages on this SMMU are global, and the architecture lets a global TLB entry answer any bank of the same VMID (ARM
+ * IHI 0062D.c, table 2-5): the DSP would then reach another device's memory without a fault. Their ranges lie outside this
+ * GiB: 1 GiB identity blocks from 0x80000000 (display, USB) and windows below 0x40000000 (display, camera, Wi-Fi). Only video
+ * can grow into it: its pixel bank fills from 0x200000 upwards (VideoBuffers.h) and is here after 1022 MiB of pictures. */
+#define PF_IOVA_BASE 0x40000000ull
+#define PF_IOVA_BLOCK 0x200000ull
+#define PF_IOVA_BLOCKS 512u
+#define PF_IOVA_BYTES (PF_IOVA_BLOCKS * PF_IOVA_BLOCK)
+typedef struct {
+    uint64_t taken[PF_IOVA_BLOCKS / 64];
+    uint32_t used;                         /* blocks owned by buffers */
+} PfIova;
+static inline uint32_t pf_iova_blocks(uint64_t bytes) {return (uint32_t)((bytes + PF_IOVA_BLOCK - 1) / PF_IOVA_BLOCK);}
+void pf_iova_init(PfIova *space);
+/* The address of a run of whole blocks, from the top down and aligned to its size as Linux's allocator does. Any run when no
+ * aligned one is left: the table works in blocks, and the DSP maps page-aligned spans of the arena too. 0: no run is free. */
+uint64_t pf_iova_alloc(PfIova *space, uint64_t bytes);
+/* Only after the SMMU acknowledged that no translation of the run is left. */
+void pf_iova_free(PfIova *space, uint64_t base, uint64_t bytes);
 
-/* The bypass wire carries one 32-bit DMA span. Physical page zero is unavailable. */
+/* A request in whole pages, 0 when it is empty or wraps. */
 uint64_t pf_dma_allocation_bytes(uint64_t bytes);
 typedef struct {
     uint64_t limit, used, high_water;
 } PfDmaBudget;
-/* One budget for all VM-backed DMA32, including heap and orphaned CPU mappings. Caller holds the pool lock. */
+/* One budget for all wired DSP memory, including the arenas, the heaps and orphaned CPU mappings. Caller holds the lock of
+ * PianoFastrpcDma.cpp. */
 void pf_dma_budget_init(PfDmaBudget *budget, uint64_t managed_bytes);
 int pf_dma_budget_charge(PfDmaBudget *budget, uint64_t bytes);
 void pf_dma_budget_return(PfDmaBudget *budget, uint64_t bytes);
-
-/* Validate the device's whole-page address aperture before touching or mapping memory. */
-int pf_dma_range_ok(PfDmaRange range);
-/* Decode the loader-owned pair, requiring its range to be excluded from XNU's outside pages. */
-PfDmaRange pf_dma_handoff(const void *record, size_t bytes, const void *kept, size_t kept_bytes);
 
 /* Align only the WC side. The other operand can be unaligned. The caller
  * issues the DMA barrier at handoff, after batching all copies/zeroes. */
@@ -42,37 +57,35 @@ void pf_dma_read(void *dst, const void *dma, size_t bytes);
 void pf_dma_zero(void *dma, size_t bytes);
 
 typedef struct {
-    uint64_t base, bytes;                  /* the region (physical) */
+    uint64_t base;                         /* the arena's DSP-side address: offsets count from here in every zone */
+    uint64_t first, bytes;                 /* the zone */
     uint32_t blocks;                       /* free-block count in the list below (sorted by offset) */
     struct {uint64_t off, len;} free[PF_POOL_MAX_BLOCKS];
     uint64_t used_bytes, high_water;
     uint32_t allocs, frees, failed;
 } PfPool;
 
-/* Resets the pool to one free block covering the whole region. */
-void pf_pool_init(PfPool *p, uint64_t base, uint64_t bytes);
-/* First-fit allocation of bytes (page-aligned up). Returns the offset into the region, or -1 (no fit), -2 (bytes
- * 0), -3 (bytes over the region). bytes_out receives the rounded size when not null. */
+/* Resets the pool to one free block covering the whole zone. */
+void pf_pool_init(PfPool *p, uint64_t base, uint64_t first, uint64_t bytes);
+/* First-fit allocation of bytes (page-aligned up). Returns the offset into the arena, or -1 (no fit), -2 (bytes
+ * 0), -3 (bytes over the zone). bytes_out receives the rounded size when not null. */
 int64_t pf_pool_alloc(PfPool *p, uint64_t bytes, uint64_t *bytes_out);
-/* Leave room for the control RPCs needed to map, unmap and close a buffer when sharing the handoff. */
-int64_t pf_pool_alloc_user(PfPool *p, uint64_t bytes, uint64_t *bytes_out);
-/* Frees an allocation (offset, rounded size as returned). 0 ok, -1 not found (never allocated, or a wrong size). */
+/* Frees an allocation (offset, rounded size as returned). 0 ok, -1 not found (never allocated, a wrong size, another zone). */
 int pf_pool_free(PfPool *p, uint64_t off, uint64_t bytes);
 /* 1 when [off, off+bytes) lies inside the currently allocated area (a sanity check for unmapping). */
 int pf_pool_holds(const PfPool *p, uint64_t off, uint64_t bytes);
 
-/* An unanswered invoke owns its pool span until a full matching reply or proved PD exit.
- * Quarantine also retains its mapped buffers. The caller holds the pool lock. */
-typedef struct {uint64_t context, offset, bytes;} PfLateInvoke;
-typedef enum {
-    PF_INVOKE_FREE,
-    PF_INVOKE_DETACH,
-    PF_INVOKE_QUARANTINE,
-} PfInvokeDma;
-/* Resolve ownership while holding the response lock, before releasing the live context slot.
- * A private inline payload can await its own reply while the PD keeps serving other work. */
-PfInvokeDma pf_invoke_dma_finish(PfLateInvoke *late, PfLateInvoke payload, int reply_pending, int inline_timeout);
-int pf_pool_retire_invoke(PfPool *pool, PfLateInvoke *late, uint64_t context);
+/* No page ever changes zones. The shell maps a library file without a cache operation, so a file on a page that held a payload
+ * is read through what the DSP's cache kept of the payload, and the open fails (inferred: the shell's code, and the traces of
+ * the opens that failed). A file's own lines are gone when its page is used again, because the shell flushes a file's exact
+ * range when it unmaps it. Linux and Qualcomm's library take a buffer of its own for each file. Pages go from one process
+ * to another only after INIT_RELEASE: the DSP has then written back and dropped every line of the bank. */
+typedef struct {
+    PfPool payloads, files;
+} PfArena;
+/* files gets the last file_bytes of the arena. */
+void pf_arena_init(PfArena *a, uint64_t base, uint64_t bytes, uint64_t file_bytes);
+static inline uint64_t pf_arena_used(const PfArena *a) {return a->payloads.used_bytes + a->files.used_bytes;}
 
 #ifdef __cplusplus
 }

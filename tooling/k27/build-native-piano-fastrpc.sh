@@ -1,9 +1,10 @@
 #!/bin/bash
 # Build package/PianoFastrpc (the NPU lane's S3: the FastRPC forward driver, RESEARCH.md row S3) as a k27 native
-# kext: the host tests first (tests/fastrpc_host.cpp: the gate and stage table, the compute-cb@1 facts and the
-# bank<<32|physical arithmetic, the INIT_CREATE message of the unsigned PD, the wire marshalling byte-exact, the
-# request builders, the DMA pool's lifetime, and the reverse file service against a memory backend through
-# every error path), then the objects in out/native-kexts/PianoFastrpc for tooling/k27/kext/PianoFastrpc.json.
+# kext: the host tests first (tests/fastrpc_host.cpp: the gate and stage table, the compute-cb@1 stage-1 bank and its
+# table against an SMMU model, the DSP buffers' whole life over fake pages, the INIT_CREATE message of the unsigned PD, the
+# wire marshalling byte-exact, the request builders, the DMA pool's lifetime, and the reverse file service against a memory
+# backend through every error path; tests/process_host.cpp: the clients' DSP processes, their deaths and their ends against a
+# fake DSP on threads), then the objects in out/native-kexts/PianoFastrpc for tooling/k27/kext/PianoFastrpc.json.
 # Inert without piano-cdsp=1 AND piano-fastrpc=1; PianoCdsp's own build (tooling/k27/build-native-piano-cdsp.sh)
 # must run first (the S3 client bridge in PianoCdsp.cpp).
 #   environment: PIANO_K27_SDK (or legacy PIANO_K27_TREE), K27_OBJ (default k27-native-obj),
@@ -30,13 +31,17 @@ FRAME='-Wframe-larger-than=384 -Werror'
 "${CC:-cc}" -std=c11 -Wall -Wextra $FRAME -I "$P" -c "$P/PianoFastrpcPool.c" -o "$T/Pool.o"
 "${CC:-cc}" -std=c11 -Wall -Wextra $FRAME -I "$P" -c "$P/PianoFastrpcFiles.c" -o "$T/Files.o"
 "${CC:-cc}" -std=c11 -Wall -Wextra $FRAME -I "$P" -DPF_VFS_HOST_TEST -c "$P/PianoFastrpcVfs.c" -o "$T/Vfs.o"
+# -O1: without optimisation the SMMU templates' temporaries alone pass the limit. The kext build below checks the real frames.
+"${CXX:-c++}" -std=c++20 -O1 -Wall -Wextra $FRAME -I "$P" -DPF_DMA_HOST_TEST -c "$P/PianoFastrpcDma.cpp" -o "$T/Dma.o"
+"$P/tests/process-suite.sh" "$T/process" -Werror & processes=$!
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$S" "$P/tests/fastrpc_host.cpp" \
-  "$T/Plan.o" "$T/Wire.o" "$T/Pool.o" "$T/Files.o" "$T/Vfs.o" -o "$T/fastrpc_host"
+  "$T/Plan.o" "$T/Wire.o" "$T/Pool.o" "$T/Files.o" "$T/Vfs.o" "$T/Dma.o" -o "$T/fastrpc_host"
 "$T/fastrpc_host" ${PIANO_FASTRPC_CALCULATOR_ELF:+"$PIANO_FASTRPC_CALCULATOR_ELF"} \
   || { echo "Error: PianoFastrpc host tests failed" >&2; exit 1; }
+wait "$processes" || { echo "Error: PianoFastrpc process tests failed (logs in $T/process)" >&2; exit 1; }
 python3 "$D/tooling/k27/build-native-kext.py" PianoFastrpc \
-  "$P/PianoFastrpc.cpp" "$P/PianoFastrpcUserClient.cpp" "$P/PianoFastrpcPlan.c" "$P/PianoFastrpcWire.c" \
-  "$P/PianoFastrpcPool.c" "$P/PianoFastrpcFiles.c" "$P/PianoFastrpcVfs.c" "$W/FatVolume.c" "$D/tooling/k27/NativeKextGlue.cpp" \
+  "$P/PianoFastrpc.cpp" "$P/PianoFastrpcProcess.cpp" "$P/PianoFastrpcDma.cpp" "$P/PianoFastrpcUserClient.cpp" \
+  "$P/PianoFastrpcPlan.c" "$P/PianoFastrpcWire.c" "$P/PianoFastrpcPool.c" "$P/PianoFastrpcFiles.c" "$P/PianoFastrpcVfs.c" "$W/FatVolume.c" "$D/tooling/k27/NativeKextGlue.cpp" \
   -I "$P" -I "$W" -I "$C" -I "$S" -I "$I" --obj "${K27_OBJ:-k27-native-obj}" \
   --extra-flag-for "PianoFastrpc*" -Wframe-larger-than=384
 # Compile the shared FAT reader locally. NativeUfs and PianoPower both define its C symbols.

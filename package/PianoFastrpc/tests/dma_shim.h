@@ -1,0 +1,248 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+// The host side of PianoFastrpcDma.cpp: the SMMU as a register model that translates the DSP's accesses, and the few IOKit
+// calls that file makes, over fake physical pages. Three properties of the hardware matter and are modelled:
+//   - the SMMU walks what cleanTable() published, not what the CPU wrote;
+//   - its TLB keeps a translation until an invalidation AND its sync finished;
+//   - a recorded fault blocks the bank unless HUPCF is set, and FSR bits clear when 1 is written to them.
+#ifndef PIANO_FASTRPC_TEST_DMA_SHIM_H
+#define PIANO_FASTRPC_TEST_DMA_SHIM_H
+#include <functional>
+#include <map>
+#include <new>
+#include <set>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string>
+#include <string.h>
+#include <strings.h>
+#include <vector>
+#include "../FastrpcSmmu.h"
+
+// pad2's apps SMMU: 127 groups, 83 banks, 128 pages, 36-bit output.
+struct SmmuModel {
+    static constexpr uint64_t kTop = 0xdffe00000, kRoot = 0x8a0a62000;
+    static constexpr uint32_t kSs = fastrpcsmmu::kFsrStalled;
+    std::map<uint32_t, uint32_t> reg = {{0x20, 0x4c017e7f}, {0x24, 0x60000053}, {0x28, 0x5111}};
+    struct Write {uint32_t off, value;};
+    std::vector<Write> writes;
+    std::function<void(uint32_t)> before;            // another driver acting before one of our reads
+    std::function<void(uint32_t, uint32_t)> after;   // ... and after one of our writes
+    bool syncs = true;
+    uint32_t sctlrBits = ~(1u << 12);                // what a bank's SCTLR keeps; ASIDPNE is dropped, as on the tablet
+    std::map<uint64_t, std::vector<uint64_t>> dram;  // the table pages as the SMMU sees them, by physical address
+    std::map<uint64_t, uint64_t> tlb;                // bank << 32 | page number -> physical page
+    std::set<uint32_t> invalidating;                 // invalidations whose sync has not finished
+
+    static uint32_t cb(unsigned bank) {return (128 + bank) * 4096;}
+    static bool isBank(uint32_t off, uint32_t word) {return off >= cb(0) && (off & 0xfff) == word;}
+    uint32_t rd(uint32_t off) {
+        if (before) before(off);
+        return reg[off];
+    }
+    void wr(uint32_t off, uint32_t v) {
+        using namespace fastrpcsmmu;
+        writes.push_back({off, v});
+        if (isBank(off, kFsr)) reg[off] &= ~(v & ~kSs);
+        else if (isBank(off, kResume)) reg[off - kResume + kFsr] &= ~kSs;
+        else reg[off] = isBank(off, kSctlr) ? v & sctlrBits : v;
+        if (v && (off == kTlbiAllNsnh || isBank(off, kTlbiAll))) invalidating.insert(off);
+        if (after) after(off, v);
+    }
+    bool idle(uint32_t off) {
+        using namespace fastrpcsmmu;
+        if (!syncs) return false;
+        if (off == kTlbGstatus && invalidating.erase(kTlbiAllNsnh)) tlb.clear();
+        if (isBank(off, kTlbStatus) && invalidating.erase(off - kTlbStatus + kTlbiAll))
+            std::erase_if(tlb, [&](const auto &e) {return cb(unsigned(e.first >> 32)) == off - kTlbStatus;});
+        return true;
+    }
+    size_t first(uint32_t off, uint32_t value) const {
+        for (size_t i = 0; i < writes.size(); ++i) if (writes[i].off == off && writes[i].value == value) return i;
+        return SIZE_MAX;
+    }
+
+    // One DSP access: the physical address it reaches, 0 when the SMMU terminates it.
+    uint64_t access(uint16_t sid, uint64_t address) {
+        using namespace fastrpcsmmu;
+        const uint32_t iova = uint32_t(address);
+        for (unsigned g = 0; g < 127; ++g) {
+            if (!covers(reg[smrOffset(g)], sid)) continue;
+            const uint32_t route = reg[s2crOffset(g)] & kS2crRoute;
+            if (route >> 16) return 0;
+            const uint32_t at = cb(route);
+            const uint32_t sctlr = reg[at + kSctlr];
+            if (!(sctlr & kSctlrM)) return iova;     // untranslated: a physical address
+            uint32_t &fsr = reg[at + kFsr];
+            if ((fsr & kFsrFaults) && !(sctlr & kSctlrHupcf)) return 0;
+            const uint64_t key = uint64_t(route) << 32 | iova >> 12;
+            const auto hit = tlb.find(key);
+            if (hit != tlb.end()) return hit->second | (iova & 0xfff);
+            const uint64_t root = reg[at + kTtbr0Lo] | uint64_t(reg[at + kTtbr0Hi] & 0xffff) << 32;
+            const uint64_t pa = walk(root, iova, [&](uint64_t page) -> const uint64_t * {
+                const auto found = dram.find(page);
+                return found == dram.end() ? nullptr : found->second.data();
+            });
+            if (!pa) {
+                if (fsr & kFsrFaults) {fsr |= 1u << 31; return 0;}
+                fsr |= 2;                            // translation fault
+                reg[at + kFsynr0] = 0x11;
+                reg[at + kFarLo] = iova;
+                reg[at + kFarHi] = uint32_t(address >> 32);
+                return 0;
+            }
+            tlb[key] = pa & ~0xfffull;
+            return pa;
+        }
+        return 0;
+    }
+};
+
+// ---- IOKit, as far as PianoFastrpcDma.cpp uses it ----
+class IOBufferMemoryDescriptor;
+namespace dmashim {
+inline SmmuModel smmu;
+inline std::string log;
+inline std::set<uint64_t> wired;                     // the physical pages that belong to someone
+inline std::set<IOBufferMemoryDescriptor *> objects; // the live descriptors
+inline unsigned unconfirmed, errors;                 // pf_dma_unconfirmed() calls; broken rules
+inline int failIn;                                   // the n-th call that can fail does
+inline uint64_t nextCluster;
+inline bool lockHeld;
+inline bool fails() {return failIn && --failIn == 0;}
+inline void rule(bool kept, const char *what) {if (!kept) {++errors; printf("dma shim: %s\n", what);}}
+// Runs of four pages, in no order.
+inline std::vector<uint64_t> takePages(uint64_t bytes) {
+    std::vector<uint64_t> pages;
+    for (uint64_t n = 0; n < bytes / 4096; ++n) {
+        if (!(n % 4)) ++nextCluster;
+        pages.push_back(0x880000000 + (nextCluster * 40503 % 0x40000) * 16384 + n % 4 * 4096);
+        rule(wired.insert(pages.back()).second, "a page has two owners");
+    }
+    return pages;
+}
+}  // namespace dmashim
+
+typedef uint64_t IOByteCount;
+typedef uint32_t IOOptionBits, IOReturn;
+typedef const void *task_t;
+struct IOLock {};
+enum {kIODirectionInOut = 3, kIOMemoryPageable = 0x400, kIOMemoryMapperNone = 0x800, kIOMapWriteCombineCache = 0x400000};
+constexpr IOReturn kIOReturnSuccess = 0, kIOReturnNoMemory = 0xe00002bd;
+inline const int kKernelTask = 0;
+inline const task_t kernel_task = &kKernelTask;
+inline IOLock *IOLockAlloc() {static IOLock lock; return dmashim::fails() ? nullptr : &lock;}
+inline void IOLockLock(IOLock *) {
+    dmashim::rule(!dmashim::lockHeld, "the lock is taken twice");
+    dmashim::lockHeld = true;
+}
+inline void IOLockUnlock(IOLock *) {
+    dmashim::rule(dmashim::lockHeld, "the lock is not held");
+    dmashim::lockHeld = false;
+}
+inline void IOSleep(unsigned) {dmashim::rule(!dmashim::lockHeld, "sleeps with the lock held");}
+__attribute__((format(printf, 1, 2))) inline void IOLog(const char *format, ...) {
+    dmashim::rule(!dmashim::lockHeld, "logs with the lock held");
+    static char line[512];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(line, sizeof line, format, args);
+    va_end(args);
+    dmashim::log += line;
+}
+namespace pianoram {
+struct Gate {uint64_t top;};
+inline Gate gate() {return {SmmuModel::kTop};}
+}
+
+class IOBufferMemoryDescriptor {
+    int references = 1;
+    bool holds = false;                              // the pages are wired by prepare(), or at once without kIOMemoryPageable
+    std::vector<uint64_t> pages;
+    std::set<uint64_t> known;                        // pages whose address was given out: it does not change while they are wired
+    std::vector<uint64_t> view;                      // the kernel's mapping
+public:
+    IOBufferMemoryDescriptor() {dmashim::objects.insert(this);}
+    virtual ~IOBufferMemoryDescriptor() {dmashim::objects.erase(this);}
+    static void *operator new(size_t bytes) noexcept {return dmashim::fails() ? nullptr : ::operator new(bytes, std::nothrow);}
+    static void operator delete(void *object) {::operator delete(object);}
+    static IOBufferMemoryDescriptor *inTaskWithOptions(task_t task, IOOptionBits options, uint64_t bytes, uint64_t align) {
+        auto *memory = new IOBufferMemoryDescriptor;
+        if (memory && !memory->initWithPhysicalMask(task, options, bytes, align, 0)) {memory->release(); return nullptr;}
+        return memory;
+    }
+    bool initWithPhysicalMask(task_t task, IOOptionBits options, uint64_t bytes, uint64_t, uint64_t mask) {
+        dmashim::rule(!mask, "a buffer asks for a physical range");
+        if (dmashim::fails()) return false;
+        if (task) view.assign(bytes / 8, ~0ull);
+        pages.resize(bytes / 4096);
+        if (!(options & kIOMemoryPageable)) {pages = dmashim::takePages(bytes); holds = true;}
+        return true;
+    }
+    IOReturn prepare() {
+        if (dmashim::fails()) return kIOReturnNoMemory;
+        dmashim::rule(!holds, "prepared twice");
+        pages = dmashim::takePages(pages.size() * 4096);
+        holds = true;
+        return kIOReturnSuccess;
+    }
+    void drop() {
+        dmashim::rule(holds, "pages go back that nobody holds");
+        for (const uint64_t pa : pages) {
+            dmashim::wired.erase(pa);
+            dmashim::smmu.dram.erase(pa);
+        }
+        holds = false;
+    }
+    IOReturn complete() {drop(); return kIOReturnSuccess;}
+    uint64_t getPhysicalSegment(uint64_t offset, IOByteCount *run, IOOptionBits) {
+        const uint64_t n = offset / 4096;
+        if (!holds || n >= pages.size() || (!known.count(n) && dmashim::fails())) return 0;
+        known.insert(n);
+        if (run) {
+            uint64_t end = n + 1;
+            while (end < pages.size() && pages[end] == pages[end - 1] + 4096) ++end;
+            *run = end * 4096 - offset;
+        }
+        return pages[n] + offset % 4096;
+    }
+    void *getBytesNoCopy() {return view.empty() ? nullptr : view.data();}
+    // The physical page behind a word of the kernel's mapping, for cleanTable().
+    bool publish(const uint64_t *entries, uint64_t bytes) {
+        if (view.empty() || entries < view.data() || entries >= view.data() + view.size()) return false;
+        const uint64_t from = uint64_t(entries - view.data()), to = from + bytes / 8;
+        for (uint64_t i = from; i < to; ++i) {
+            auto &page = dmashim::smmu.dram[pages[i / 512]];
+            page.resize(512, ~0ull);
+            page[i % 512] = view[i];
+        }
+        return true;
+    }
+    void retain() {++references;}
+    void release() {if (!--references) free();}
+    virtual void free() {
+        if (holds) drop();
+        delete this;
+    }
+};
+#define OSDeclareDefaultStructors(name)
+#define OSDefineMetaClassAndStructors(name, super)
+
+// ---- the hardware half of PianoFastrpcDma.cpp ----
+struct SmmuIo {
+    uint32_t rd(uint32_t off) {
+        dmashim::rule(dmashim::lockHeld, "an SMMU read without the lock");
+        return dmashim::smmu.rd(off);
+    }
+    void wr(uint32_t off, uint32_t v) {
+        dmashim::rule(dmashim::lockHeld, "an SMMU write without the lock");
+        dmashim::smmu.wr(off, v);
+    }
+    bool idle(uint32_t off) {return dmashim::smmu.idle(off);}
+};
+inline bool mapSmmu(uint64_t) {return !dmashim::fails();}
+inline void cleanTable(const uint64_t *entries, uint64_t bytes) {
+    for (IOBufferMemoryDescriptor *memory : dmashim::objects) if (memory->publish(entries, bytes)) return;
+    dmashim::rule(false, "cleanTable() on something that is no table");
+}
+#endif

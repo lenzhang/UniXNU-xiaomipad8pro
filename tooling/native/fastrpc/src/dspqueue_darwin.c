@@ -407,9 +407,13 @@ static AEEResult destroy_domain_queues_locked(int domain) {
                    sizeof(struct dspqueue_process_queue_state));
   } else {
     VERIFY((nErr = dspqueue_rpc_close(dq->dsp_handle)) == 0);
-    VERIFY((nErr = fastrpc_munmap(
-                dq->domain, dq->state_fd, dq->state,
-                sizeof(struct dspqueue_process_queue_state))) == 0);
+    nErr = fastrpc_munmap(dq->domain, dq->state_fd, dq->state,
+                          sizeof(struct dspqueue_process_queue_state));
+    // The close of the last handle has ended the DSP process, and the mapping
+    // with it.
+    if (nErr == AEE_ENOSUCHMAP)
+      nErr = AEE_SUCCESS;
+    VERIFY(nErr == 0);
   }
 
   rpcmem_free(dq->state);

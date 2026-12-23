@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PianoFastrpcUserClient.cpp: the userland entry (the NPU lane's S3). The mainline ioctl semantics, selector per
-// ioctl; the user memory of inline args is bounced through IOMemoryDescriptors of the calling task; a pool buffer
-// is mapped with IOConnectMapMemory64(type = handle) through clientMemoryForType. Everything below runs on the
-// caller's thread; the kernel side (PianoFastrpc.cpp's pf_uc_*) serialises the invokes.
-// The two additions of the dspqueue step: the mem_map / mem_unmap selectors (selectors 8 and 9, a buffer
-// registered with the DSP under its handle number), and the invoke's wait option, an 8-byte trailer after the
-// args that is present exactly when the structure's size says so. Such an invoke sleeps without the shared user
-// lock (a dspqueue signal wait can last as long as the queue lives; the other clients must not queue behind it),
-// and with no limit when it asks for none: the client's close is what ends it.
+// ioctl; the user memory of inline args is bounced through IOMemoryDescriptors of the calling task; a buffer is mapped
+// with IOConnectMapMemory64(type = handle) through clientMemoryForType. Everything below runs on the caller's thread;
+// the kernel side (PianoFastrpcProcess.cpp's pf_uc_*) has the locks and the client's DSP process.
+// An invoke's wait option is an 8-byte trailer after the args that is present exactly when the structure's size says so.
+// A dspqueue signal wait can last as long as the queue lives: the owner's death or the client's close ends it.
 #include "PianoFastrpcUserClient.h"
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
@@ -18,22 +15,15 @@
 #include "PianoFastrpcPlan.h"
 #include "PianoFastrpcWire.h"
 
-IOLock *pf_uc_lock();
-
-// The invoke's staging: what the staging prepares and pf_uc_invoke marshals. Heap-owned per client (fScratch,
-// and fWaitScratch for the wait form; allocated by initWithTask, released by free); the ordinary methods run
-// under gUserLock, so fScratch is never shared; the wait form's first caller has fWaitScratch, later ones their own. The
-// arrays never sit on the 16 KiB kernel stack (the pad2 fastrpc-probe calculator overflowed the stack through
-// methodInvoke's kern[32] + bounces[32] on top of the IOKit dispatch).
+// One invoke's staging, on the heap: the arrays never sit on the 16 KiB kernel stack (the pad2 fastrpc-probe calculator
+// overflowed it through methodInvoke's kern[32] + bounces[32] on top of the IOKit dispatch).
 struct PfUcScratch {
     PfKernArg kern[32];
-    void *bounces[32];
     PfWireArg wire[32];
-    IOMemoryDescriptor *pinned[32];   // the mapped args' descriptors, retained until the invoke is finished
 };
 
 // The method structures (selector order): Invoke, AllocDmaBuf, FreeDmaBuf, Mmap, Munmap, SetOption, GetInfo,
-// MemMap, MemUnmap. Each selector reads its defined structure prefix; the invoke's trailer is its wait option.
+// MemMap, MemUnmap, EndProcess. Each selector reads its defined structure prefix; the invoke's trailer is its wait option.
 
 struct PfUcArg {uint64_t ptr; uint64_t length; int32_t fd; uint32_t attr;};
 struct PfUcInvokeIn {          // struct fastrpc_invoke + the args array, flattened
@@ -44,7 +34,7 @@ struct PfUcInvokeIn {          // struct fastrpc_invoke + the args array, flatte
     PfUcArg args[32];
 };
 struct PfUcInvokeOpt {         // right after the n args: present exactly when the structure's size includes it
-    uint32_t timeoutMs;        // the wait's limit; 0: none (the client's close or the driver's stop ends it)
+    uint32_t timeoutMs;        // the wait's limit; 0: none (the answer, or the end of the client or of its DSP process, ends it)
     uint32_t flags;            // 0
 };
 struct PfUcInvokeOut {int32_t retval; uint32_t pad;};
@@ -83,6 +73,29 @@ static IOReturn bounce(task_t task, uint64_t userAddr, uint32_t len, void *kbuf,
 
 static int ucErr(IOReturn r) {return r == kIOReturnSuccess ? 0 : r == kIOReturnTimeout ? ETIMEDOUT : EIO;}
 
+// The errnos a caller acts on (transport_ioconnect.c's krErr is the other half); the rest are kIOReturnError.
+static IOReturn ioReturn(int rc) {
+    switch (rc) {
+    case 0: return kIOReturnSuccess;
+    case ETIMEDOUT: return kIOReturnTimeout;
+    case EBUSY: return kIOReturnBusy;
+    case ENOMEM: return kIOReturnNoMemory;
+    case ENOENT: return kIOReturnNotFound;
+    case EPIPE: return kIOReturnNotReady;
+    case ENOTCONN: return kIOReturnNotOpen;
+    case ECONNRESET: return kIOReturnAborted;
+    default: return kIOReturnError;
+    }
+}
+static IOReturn reply(IOExternalMethodArguments *args, const void *out, size_t bytes, int rc) {
+    if (args->structureOutput && args->structureOutputSize >= bytes) memcpy(args->structureOutput, out, bytes);
+    return ioReturn(rc);
+}
+static IOReturn simpleReply(IOExternalMethodArguments *args, int rc, uint32_t value = 0) {
+    const PfUcSimpleOut out = {-rc, value};
+    return reply(args, &out, sizeof out, rc);
+}
+
 static_assert(offsetof(PfUcInvokeIn, args) == PF_INVOKE_HEADER_BYTES && sizeof(PfUcArg) == PF_INVOKE_ARG_BYTES &&
               sizeof(PfUcInvokeOpt) == 8 && sizeof(PfUcMemMapIn) == 24 && sizeof(PfUcMemMapOut) == 16 &&
               sizeof(PfUcMemUnmapIn) == 24, "the user client's structures: the sizes cdsprpc_darwin.h mirrors");
@@ -101,13 +114,10 @@ static IOReturn parseInvoke(IOExternalMethodArguments *args, const PfUcInvokeIn 
     return kIOReturnSuccess;
 }
 
-// The staging, under gUserLock (it reads the buffer table): each arg becomes a kern arg. A mapped buffer keeps
-// its descriptor for the invoke's life (so its pages are nobody else's even if the invoke sleeps unlocked); an
-// inline one gets its bounce, and the inline lengths together stay inside one pool.
-static int stageInvoke(task_t task, const void *owner, const PfUcInvokeIn *in, PfUcScratch *scratch) {
-    memset(scratch, 0, sizeof *scratch);
-    PfKernArg *const kern = scratch->kern;
-    void **const bounces = scratch->bounces;
+// Each arg becomes a kern arg. A mapped buffer keeps its descriptor for the invoke's life, so its pages are nobody else's
+// even when its handle is freed meanwhile; an inline one gets its bounce, and the inline lengths together stay inside the
+// payload zone.
+static int stageInvoke(task_t task, PfClient *client, const PfUcInvokeIn *in, PfUcScratch *scratch) {
     int rc = 0;
     uint64_t inlineBytes = 0;
     const uint32_t inputs = (in->sc >> 16) & 0xffu;
@@ -115,22 +125,21 @@ static int stageInvoke(task_t task, const void *owner, const PfUcInvokeIn *in, P
     if (inputs + outputs != in->n) return EINVAL;
     for (uint32_t i = 0; i < in->n; ++i) {
         const PfUcArg &arg = in->args[i];
-        const bool output = i >= inputs;
+        PfKernArg &kern = scratch->kern[i];
+        kern.output = i >= inputs;
         if (arg.fd > 0) {
-            uint64_t dsp = 0;
-            if ((rc = pf_uc_buffer_pin(owner, arg.fd, arg.length, &dsp, &scratch->pinned[i]))) break;
-            kern[i] = {nullptr, arg.length, dsp, 1, output};
+            if ((rc = pf_uc_buffer_pin(client, arg.fd, arg.length, &kern.dsp, &kern.memory))) break;
+            kern.length = arg.length;
             continue;
         }
-        if (arg.length > PF_POOL_BYTES - inlineBytes) {rc = EINVAL; break;}
+        if (arg.length > PF_PAYLOAD_ZONE_BYTES - inlineBytes) {rc = EINVAL; break;}
         inlineBytes += arg.length;
-        kern[i] = {nullptr, arg.length, 0, 0, output};
         if (!arg.length) continue;
-        kern[i].bounce = static_cast<uint8_t *>(IOMallocData(arg.length));
-        if (!kern[i].bounce) {rc = ENOMEM; break;}
-        bounces[i] = kern[i].bounce;
-        if (!output) {
-            rc = ucErr(bounce(task, arg.ptr, (uint32_t)arg.length, kern[i].bounce, BounceCopy::FromUser));
+        kern.bounce = static_cast<uint8_t *>(IOMallocData(arg.length));
+        if (!kern.bounce) {rc = ENOMEM; break;}
+        kern.length = arg.length;
+        if (!kern.output) {
+            rc = ucErr(bounce(task, arg.ptr, (uint32_t)arg.length, kern.bounce, BounceCopy::FromUser));
             if (rc) break;
         }
     }
@@ -140,185 +149,103 @@ static int stageInvoke(task_t task, const void *owner, const PfUcInvokeIn *in, P
 // After the invoke (or a failed staging): the inline outputs go back to the caller unless the transport failed,
 // then the bounces and the retained descriptors are released.
 static int finishInvoke(task_t task, const PfUcInvokeIn *in, PfUcScratch *scratch, int rc) {
-    const PfKernArg *const kern = scratch->kern;
-    if (!rc) {
-        for (uint32_t i = 0; i < in->n && !rc; ++i) {
-            if (kern[i].mapped || !kern[i].output || !kern[i].bounce) continue;
-            rc = ucErr(bounce(task, in->args[i].ptr, (uint32_t)in->args[i].length, kern[i].bounce,
-                              BounceCopy::ToUser));
-        }
+    for (uint32_t i = 0; !rc && i < in->n; ++i) {
+        const PfKernArg &kern = scratch->kern[i];
+        if (kern.output && kern.bounce)
+            rc = ucErr(bounce(task, in->args[i].ptr, (uint32_t)kern.length, kern.bounce, BounceCopy::ToUser));
     }
-    for (uint32_t i = 0; i < 32; ++i) {
-        if (scratch->pinned[i]) scratch->pinned[i]->release();
-        if (scratch->bounces[i]) IOFreeData(scratch->bounces[i], kern[i].length);
+    for (const PfKernArg &kern : scratch->kern) {
+        if (kern.memory) kern.memory->release();
+        if (kern.bounce) IOFreeData(kern.bounce, kern.length);
     }
     return rc;
 }
 
-// The reply carries the transport status negated (or the DSP's raw status on success); the IOReturn is the
-// transport's.
-static IOReturn invokeReply(IOExternalMethodArguments *args, PfUcInvokeOut out, int rc) {
-    out.retval = rc ? -rc : out.retval;
-    if (args->structureOutput && args->structureOutputSize >= sizeof out)
-        memcpy(args->structureOutput, &out, sizeof out);
-    return rc == ETIMEDOUT ? kIOReturnTimeout : rc ? kIOReturnError : kIOReturnSuccess;
-}
-
-// What the client opened and created on the shared PD, from its own successful invokes (the inline args' bounces
-// carry the reply here, before finishInvoke frees them).
-static void noteRemote(PfUcRemoteTrack &track, const PfUcInvokeIn *in, const PfUcScratch *scratch) {
-    if (in->n > 4) {
-        track.note(in->handle, in->sc, nullptr, nullptr, 0);  // every tracked reply shape has at most 4 args
-        return;
-    }
-    const uint8_t *buf[4];
-    uint64_t len[4];
-    const uint32_t n = in->n;
-    for (uint32_t i = 0; i < n; ++i) {
-        buf[i] = scratch->kern[i].mapped ? nullptr : scratch->kern[i].bounce;
-        len[i] = scratch->kern[i].length;
-    }
-    track.note(in->handle, in->sc, buf, len, n);
-}
-
-// The ordinary invoke: gUserLock is held by externalMethod for its whole length.
+// The reply carries the transport status negated, or the DSP's raw status on success; the IOReturn is the transport's.
 IOReturn PianoFastrpcUserClient::methodInvoke(PianoFastrpcUserClient *self, void *, IOExternalMethodArguments *args) {
     const PfUcInvokeIn *in = nullptr;
     PfUcInvokeOpt opt = {};
     bool wait = false;
     const IOReturn parsed = parseInvoke(args, in, &opt, wait);
     if (parsed != kIOReturnSuccess) return parsed;
+    PfUcScratch *scratch = static_cast<PfUcScratch *>(IOMallocType(PfUcScratch));
+    if (!scratch) return kIOReturnNoMemory;
     PfUcInvokeOut out = {0, 0};
-    PfUcScratch *const scratch = static_cast<PfUcScratch *>(self->fScratch);
-    int rc = stageInvoke(self->fTask, self, in, scratch);
-    if (!rc) rc = pf_uc_invoke(in->handle, in->sc, scratch->kern, in->n, scratch->wire, &out.retval, PF_UC_INVOKE_MS, nullptr);
-    if (!rc && !out.retval) noteRemote(self->fRemote, in, scratch);
+    int rc = stageInvoke(self->fTask, self->fClient, in, scratch);
+    if (!rc)
+        rc = pf_uc_invoke(self->fClient, in->handle, in->sc, scratch->kern, in->n, scratch->wire, &out.retval,
+                          wait ? opt.timeoutMs : PF_UC_INVOKE_MS);
     rc = finishInvoke(self->fTask, in, scratch, rc);
-    return invokeReply(args, out, rc);
-}
-
-// The wait form (the option present): gUserLock is held for the staging only, never across the invoke, whose
-// sleep may have no limit. Any number may be in flight per client: the first uses the cached fWaitScratch, every
-// further one its own (PfUcWaitSlots).
-IOReturn PianoFastrpcUserClient::methodInvokeWait(PianoFastrpcUserClient *self, void *, IOExternalMethodArguments *args) {
-    const PfUcInvokeIn *in = nullptr;
-    PfUcInvokeOpt opt = {};
-    bool wait = false;
-    const IOReturn parsed = parseInvoke(args, in, &opt, wait);
-    if (parsed != kIOReturnSuccess) return parsed;
-    PfUcInvokeOut out = {0, 0};
-    IOLock *const lock = pf_uc_lock();
-    IOLockLock(lock);
-    if (self->fClosed) {IOLockUnlock(lock); return kIOReturnNotOpen;}
-    const bool cached = self->fWaits.acquire();
-    PfUcScratch *const scratch = cached ? static_cast<PfUcScratch *>(self->fWaitScratch)
-                                        : static_cast<PfUcScratch *>(IOMallocData(sizeof(PfUcScratch)));
-    if (!scratch) {
-        self->fWaits.release(cached);
-        IOLockUnlock(lock);
-        return kIOReturnNoMemory;
-    }
-    int rc = stageInvoke(self->fTask, self, in, scratch);
-    if (!rc) self->fRemote.noteWait(in->handle, in->sc);
-    IOLockUnlock(lock);
-    if (!rc) rc = pf_uc_invoke(in->handle, in->sc, scratch->kern, in->n, scratch->wire, &out.retval, opt.timeoutMs, &self->fAbort);
-    rc = finishInvoke(self->fTask, in, scratch, rc);
-    if (!cached) IOFreeData(scratch, sizeof(PfUcScratch));
-    IOLockLock(lock);
-    self->fWaits.release(cached);
-    IOLockUnlock(lock);
-    return invokeReply(args, out, rc);
+    IOFreeType(scratch, PfUcScratch);
+    if (rc) out.retval = -rc;
+    return reply(args, &out, sizeof out, rc);
 }
 
 IOReturn PianoFastrpcUserClient::methodAlloc(PianoFastrpcUserClient *self, void *, IOExternalMethodArguments *args) {
     if (!args->structureInput || args->structureInputSize < sizeof(PfUcAllocIn)) return kIOReturnBadArgument;
     const PfUcAllocIn *in = static_cast<const PfUcAllocIn *>(args->structureInput);
     PfUcAllocOut out = {-1, 0};
-    const int rc = pf_uc_alloc_buffer(self, in->size, in->flags, &out.fd);
-    if (args->structureOutput && args->structureOutputSize >= sizeof out)
-        memcpy(args->structureOutput, &out, sizeof out);
-    return rc ? kIOReturnError : kIOReturnSuccess;
+    const int rc = pf_uc_alloc_buffer(self->fClient, in->size, in->flags, &out.fd);
+    return reply(args, &out, sizeof out, rc);
 }
 
 IOReturn PianoFastrpcUserClient::methodFree(PianoFastrpcUserClient *self, void *, IOExternalMethodArguments *args) {
     if (!args->structureInput || args->structureInputSize < sizeof(PfUcFreeIn)) return kIOReturnBadArgument;
     const PfUcFreeIn *in = static_cast<const PfUcFreeIn *>(args->structureInput);
-    const int rc = pf_uc_free_buffer(self, in->fd);
-    if (args->structureOutput && args->structureOutputSize >= sizeof(PfUcSimpleOut)) {
-        const PfUcSimpleOut out = {-rc, 0};
-        memcpy(args->structureOutput, &out, sizeof out);
-    }
-    return rc ? kIOReturnError : kIOReturnSuccess;
+    return simpleReply(args, pf_uc_free_buffer(self->fClient, in->fd));
 }
 
 IOReturn PianoFastrpcUserClient::methodMmap(PianoFastrpcUserClient *self, void *, IOExternalMethodArguments *args) {
     if (!args->structureInput || args->structureInputSize < sizeof(PfUcMmapIn)) return kIOReturnBadArgument;
     const PfUcMmapIn *in = static_cast<const PfUcMmapIn *>(args->structureInput);
     PfUcMmapOut out = {-1, 0, 0};
-    const int rc = pf_uc_mmap(self, in->flags, in->vaddrin, in->size, &out.fd, &out.vaddrout);
-    if (args->structureOutput && args->structureOutputSize >= sizeof out)
-        memcpy(args->structureOutput, &out, sizeof out);
-    return rc ? kIOReturnError : kIOReturnSuccess;
+    const int rc = pf_uc_mmap(self->fClient, in->flags, in->vaddrin, in->size, &out.fd, &out.vaddrout);
+    return reply(args, &out, sizeof out, rc);
 }
 
 IOReturn PianoFastrpcUserClient::methodMunmap(PianoFastrpcUserClient *self, void *, IOExternalMethodArguments *args) {
     if (!args->structureInput || args->structureInputSize < sizeof(PfUcMunmapIn)) return kIOReturnBadArgument;
     const PfUcMunmapIn *in = static_cast<const PfUcMunmapIn *>(args->structureInput);
-    const int rc = pf_uc_munmap(self, in->vaddrout, in->size);
-    if (args->structureOutput && args->structureOutputSize >= sizeof(PfUcSimpleOut)) {
-        const PfUcSimpleOut out = {-rc, 0};
-        memcpy(args->structureOutput, &out, sizeof out);
-    }
-    return rc ? kIOReturnError : kIOReturnSuccess;
+    return simpleReply(args, pf_uc_munmap(self->fClient, in->vaddrout, in->size));
 }
 
 IOReturn PianoFastrpcUserClient::methodSetOption(PianoFastrpcUserClient *, void *, IOExternalMethodArguments *args) {
     if (!args->structureInput || args->structureInputSize < sizeof(PfUcSimpleIn)) return kIOReturnBadArgument;
     const PfUcSimpleIn *in = static_cast<const PfUcSimpleIn *>(args->structureInput);
-    const int rc = pf_uc_set_option(in->a, in->b);
-    if (args->structureOutput && args->structureOutputSize >= sizeof(PfUcSimpleOut)) {
-        const PfUcSimpleOut out = {-rc, 0};
-        memcpy(args->structureOutput, &out, sizeof out);
-    }
-    return rc ? kIOReturnError : kIOReturnSuccess;
+    return simpleReply(args, pf_uc_set_option(in->a, in->b));
 }
 
 IOReturn PianoFastrpcUserClient::methodGetInfo(PianoFastrpcUserClient *, void *, IOExternalMethodArguments *args) {
     if (!args->structureInput || args->structureInputSize < sizeof(PfUcSimpleIn)) return kIOReturnBadArgument;
     const PfUcSimpleIn *in = static_cast<const PfUcSimpleIn *>(args->structureInput);
-    PfUcSimpleOut out = {0, 0};
-    const int rc = pf_uc_get_info(in->a, &out.value);
-    out.rc = -rc;
-    if (args->structureOutput && args->structureOutputSize >= sizeof out)
-        memcpy(args->structureOutput, &out, sizeof out);
-    return rc ? kIOReturnError : kIOReturnSuccess;
+    uint32_t value = 0;
+    const int rc = pf_uc_get_info(in->a, &value);
+    return simpleReply(args, rc, value);
 }
 
-// MEM_MAP / MEM_UNMAP (the mainline ioctl structures over a pool buffer handle). The reply carries rc, the
+// MEM_MAP / MEM_UNMAP (the mainline ioctl structures over a buffer handle). The reply carries rc, the
 // transport's errno negated, and for the map the DSP's status when it refused; vaddrout is the DSP's address.
 IOReturn PianoFastrpcUserClient::methodMemMap(PianoFastrpcUserClient *self, void *, IOExternalMethodArguments *args) {
     if (!args->structureInput || args->structureInputSize < sizeof(PfUcMemMapIn)) return kIOReturnBadArgument;
     const PfUcMemMapIn *in = static_cast<const PfUcMemMapIn *>(args->structureInput);
     PfUcMemMapOut out = {0, 0, 0};
     int32_t dsp = 0;
-    const int rc = pf_uc_memmap(self, in->fd, in->flags, in->offset, in->length, &out.vaddrout, &dsp);
+    const int rc = pf_uc_memmap(self->fClient, in->fd, in->flags, in->offset, in->length, &out.vaddrout, &dsp);
     out.rc = -rc;
     out.dsp = (uint32_t)dsp;
-    if (args->structureOutput && args->structureOutputSize >= sizeof out)
-        memcpy(args->structureOutput, &out, sizeof out);
-    return rc == ETIMEDOUT ? kIOReturnTimeout : rc ? kIOReturnError : kIOReturnSuccess;
+    return reply(args, &out, sizeof out, rc);
 }
 
 IOReturn PianoFastrpcUserClient::methodMemUnmap(PianoFastrpcUserClient *self, void *, IOExternalMethodArguments *args) {
     if (!args->structureInput || args->structureInputSize < sizeof(PfUcMemUnmapIn)) return kIOReturnBadArgument;
     const PfUcMemUnmapIn *in = static_cast<const PfUcMemUnmapIn *>(args->structureInput);
     int32_t dsp = 0;
-    const int rc = pf_uc_memunmap(self, in->fd, in->vaddrout, &dsp);
-    if (args->structureOutput && args->structureOutputSize >= sizeof(PfUcSimpleOut)) {
-        const PfUcSimpleOut out = {-rc, (uint32_t)dsp};
-        memcpy(args->structureOutput, &out, sizeof out);
-    }
-    return rc == ETIMEDOUT ? kIOReturnTimeout : rc ? kIOReturnError : kIOReturnSuccess;
+    const int rc = pf_uc_memunmap(self->fClient, in->fd, in->vaddrout, &dsp);
+    return simpleReply(args, rc, (uint32_t)dsp);
+}
+
+IOReturn PianoFastrpcUserClient::methodEndProcess(PianoFastrpcUserClient *self, void *, IOExternalMethodArguments *args) {
+    return simpleReply(args, pf_uc_end_process(self->fClient));
 }
 
 const IOExternalMethodDispatch PianoFastrpcUserClient::sMethods[PF_UC_METHOD_COUNT] = {
@@ -332,6 +259,7 @@ const IOExternalMethodDispatch PianoFastrpcUserClient::sMethods[PF_UC_METHOD_COU
     {nullptr, 0, 0, 0, 0},   // 7: reserved (externalMethod answers kIOReturnUnsupported before the table)
     {reinterpret_cast<IOExternalMethodAction>(&methodMemMap), 0, kIOUCVariableStructureSize, 0, sizeof(PfUcMemMapOut)},
     {reinterpret_cast<IOExternalMethodAction>(&methodMemUnmap), 0, kIOUCVariableStructureSize, 0, sizeof(PfUcSimpleOut)},
+    {reinterpret_cast<IOExternalMethodAction>(&methodEndProcess), 0, kIOUCVariableStructureSize, 0, sizeof(PfUcSimpleOut)},
 };
 
 PianoFastrpcUserClient *PianoFastrpcUserClient::withTask(task_t task) {
@@ -351,72 +279,25 @@ bool PianoFastrpcUserClient::initWithTask(task_t owningTask, void *securityToken
     // and the client's death take its write lock, so the wait form (a dspqueue receive thread parked for the
     // queue's life) held the reader forever: pad2 12-19 RAM boot 3, the probe's main thread sat in
     // is_io_connect_map_memory_into_task -> lck_rw_lock_exclusive behind the parked wait_signal, and SIGKILL never
-    // ended the process. This client serialises itself: every method, clientMemoryForType and clientClose take
-    // gUserLock, the wait form only for its staging.
+    // ended the process. This client serialises itself: pf_uc_* takes the client's own lock, never across a wait.
     setProperty(kIOUserClientDefaultLockingKey, kOSBooleanFalse);
     fTask = owningTask;
-    fScratch = IOMallocData(sizeof(PfUcScratch));
-    fWaitScratch = IOMallocData(sizeof(PfUcScratch));
-    if (!fScratch || !fWaitScratch) return false;
-    return true;
+    fClient = pf_uc_open();
+    return fClient != nullptr;
 }
 
+// The owner closed the connection or died (XNU calls this after a dying task's threads are gone). Its DSP process ends with
+// it, and with that everything it left there: modules, queues, registered buffers, power votes.
 IOReturn PianoFastrpcUserClient::clientClose() {
-    // Ends this client's wait-form invoke between its slices (the DSP's request stays its own to answer late).
-    __atomic_store_n(&fAbort, 1u, __ATOMIC_RELEASE);
-    IOLock *lock = pf_uc_lock();
-    IOLockLock(lock);
-    fClosed = true;
-    const bool remoteQuiesced = closeRemote();
-    pf_uc_release_buffers(this, remoteQuiesced);
-    IOLockUnlock(lock);
-    // Only this connection ends. The provider owns the shared PD and listener.
+    pf_uc_close(fClient);
     terminate();
     return kIOReturnSuccess;
-}
-// The client's leftovers on the shared PD, closed under gUserLock before handing off its buffers. A client that
-// closed everything itself has nothing recorded. A failed step is counted and the rest still runs.
-namespace {
-struct PfCloseScratch {
-    PfUcRemoteTrack::Step steps[PF_UC_TRACK_HANDLES * 2 + PF_UC_TRACK_QUEUES];
-    PfWireArg wire[3];
-    PfUcCloseCall call;
-};
-static_assert(sizeof(PfCloseScratch) <= sizeof(PfUcScratch), "close reuses the ordinary invoke scratch");
-}
-
-bool PianoFastrpcUserClient::closeRemote() {
-    if (!fRemote.nHandles && !fRemote.dropped) return fRemote.mayUnmap(0);
-    uint32_t handles = 0, queues = 0, failures = fRemote.dropped;
-    // Available under gUserLock even when memory is too tight for a new scratch allocation.
-    PfCloseScratch *const w = static_cast<PfCloseScratch *>(fScratch);
-    const uint32_t n = fRemote.plan(w->steps, sizeof w->steps / sizeof w->steps[0]);
-    for (uint32_t s = 0; s < n; ++s) {
-        const PfUcRemoteTrack::Step &step = w->steps[s];
-        int32_t retval = 0;
-        auto &call = w->call;
-        call.build(step);
-        const int rc = pf_uc_invoke(call.handle, call.sc, call.args, call.count, w->wire, &retval, PF_UC_INVOKE_MS, nullptr);
-        if (rc || retval || call.closeErr) ++failures;
-        else if (step.kind == PfUcRemoteTrack::DESTROY) ++queues;
-        else if (step.kind == PfUcRemoteTrack::CLOSE) ++handles;
-    }
-    const bool remoteQuiesced = fRemote.mayUnmap(failures);
-    fRemote = {};
-    pf_uc_count_remote_close(handles, queues, failures);
-    return remoteQuiesced;
 }
 bool PianoFastrpcUserClient::start(IOService *provider) {return IOUserClient::start(provider);}
 void PianoFastrpcUserClient::stop(IOService *provider) {IOUserClient::stop(provider);}
 void PianoFastrpcUserClient::free() {
-    if (fScratch) {
-        IOFreeData(fScratch, sizeof(PfUcScratch));
-        fScratch = nullptr;
-    }
-    if (fWaitScratch) {
-        IOFreeData(fWaitScratch, sizeof(PfUcScratch));
-        fWaitScratch = nullptr;
-    }
+    if (fClient) pf_uc_destroy(fClient);
+    fClient = nullptr;
     IOUserClient::free();
 }
 
@@ -428,30 +309,13 @@ IOReturn PianoFastrpcUserClient::externalMethod(uint32_t selector, IOExternalMet
     const uint32_t replyBytes = method->checkStructureOutputSize;
     if (!arguments->structureOutput || arguments->structureOutputSize < replyBytes) return kIOReturnBadArgument;
     arguments->structureOutputSize = replyBytes;
-    // An invoke with the wait option takes the user lock for its staging only (methodInvokeWait); every other
-    // call holds it for its whole length, as before.
-    if (selector == PF_UC_SEL_INVOKE) {
-        const PfUcInvokeIn *in = nullptr;
-        PfUcInvokeOpt opt = {};
-        bool wait = false;
-        if (parseInvoke(arguments, in, &opt, wait) == kIOReturnSuccess && wait)
-            return methodInvokeWait(this, nullptr, arguments);
-    }
-    IOLock *lock = pf_uc_lock();
-    IOLockLock(lock);
-    const IOReturn result = fClosed ? kIOReturnNotOpen :
-        IOUserClient::externalMethod(selector, arguments, const_cast<IOExternalMethodDispatch *>(method),
-                                     target ? target : this, reference);
-    IOLockUnlock(lock);
-    return result;
+    return IOUserClient::externalMethod(selector, arguments, const_cast<IOExternalMethodDispatch *>(method),
+                                        target ? target : this, reference);
 }
 
 // Return the owning DMA descriptor so CPU mappings keep the pages wired until unmapped.
 IOReturn PianoFastrpcUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) {
-    IOLock *lock = pf_uc_lock();
-    IOLockLock(lock);
-    IOMemoryDescriptor *descriptor = fClosed ? nullptr : pf_uc_buffer_memory(this, (int32_t)type);
-    IOLockUnlock(lock);
+    IOMemoryDescriptor *const descriptor = pf_uc_buffer_memory(fClient, (int32_t)type);
     if (!descriptor) return kIOReturnBadArgument;
     if (options) *options = kIOMapWriteCombineCache;
     *memory = descriptor;

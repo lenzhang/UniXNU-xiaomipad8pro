@@ -22,6 +22,8 @@ int pf_invoke_wait(remote_handle64 h, uint32_t sc, remote_arg *pra, uint32_t tim
 /* AEE codes the port answers with (include/AEEStdErr.h's values; spelled here for the read). */
 #define PF_AEE_ECONNREFUSED AEE_ECONNREFUSED   /* (AEE_EOFFSET + 0x072) */
 #define PF_AEE_EINVHANDLE   AEE_EINVHANDLE     /* (AEE_EOFFSET + 0x02C) */
+/* The DSP's own answer to every message that a process leaves behind when it ends. */
+#define PF_DSP_PROCESS_EXITING ((int)0x8000040d)
 
 #ifdef __cplusplus
 }

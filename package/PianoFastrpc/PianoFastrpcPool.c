@@ -3,17 +3,53 @@
 #include "PianoFastrpcPool.h"
 #include <string.h>
 
+static int iova_taken(const PfIova *space, uint32_t block) {return (space->taken[block / 64] >> (block % 64)) & 1;}
+
+static void iova_mark(PfIova *space, uint32_t first, uint32_t blocks, int taken) {
+    for (uint32_t b = first; b < first + blocks; ++b) {
+        const uint64_t bit = 1ull << (b % 64);
+        if (taken) space->taken[b / 64] |= bit;
+        else space->taken[b / 64] &= ~bit;
+    }
+}
+
+void pf_iova_init(PfIova *space) {memset(space, 0, sizeof *space);}
+
+static uint64_t iova_take(PfIova *space, uint32_t blocks, uint32_t align) {
+    for (uint32_t slot = (PF_IOVA_BLOCKS - blocks) / align + 1; slot-- > 0;) {
+        const uint32_t first = slot * align;
+        uint32_t free = 0;
+        while (free < blocks && !iova_taken(space, first + free)) ++free;
+        if (free < blocks) continue;
+        iova_mark(space, first, blocks, 1);
+        space->used += blocks;
+        return PF_IOVA_BASE + first * PF_IOVA_BLOCK;
+    }
+    return 0;
+}
+
+uint64_t pf_iova_alloc(PfIova *space, uint64_t bytes) {
+    if (!bytes || bytes > PF_IOVA_BYTES) return 0;
+    const uint32_t blocks = pf_iova_blocks(bytes);
+    uint32_t align = 1;
+    while (align < blocks) align *= 2;
+    const uint64_t base = iova_take(space, blocks, align);
+    return base ? base : iova_take(space, blocks, 1);
+}
+
+void pf_iova_free(PfIova *space, uint64_t base, uint64_t bytes) {
+    const uint32_t blocks = pf_iova_blocks(bytes);
+    iova_mark(space, (uint32_t)((base - PF_IOVA_BASE) / PF_IOVA_BLOCK), blocks, 0);
+    space->used -= blocks;
+}
+
 uint64_t pf_dma_allocation_bytes(uint64_t bytes) {
-    if (!bytes || bytes > PF_DMA_LIMIT - PF_POOL_ALIGN) return 0;
     return (bytes + PF_POOL_ALIGN - 1) & ~(PF_POOL_ALIGN - 1);
 }
 
 void pf_dma_budget_init(PfDmaBudget *budget, uint64_t managed_bytes) {
-    /* DMA stays wired even under memory pressure. Limit this device to one eighth of managed RAM,
-     * with an upper bound from the address aperture. */
-    const uint64_t share = (managed_bytes / 8) & ~(PF_POOL_ALIGN - 1);
-    const uint64_t aperture = PF_DMA_LIMIT - PF_POOL_ALIGN;
-    *budget = (PfDmaBudget){share < aperture ? share : aperture, 0, 0};
+    /* DMA stays wired even under memory pressure. Limit this device to one eighth of managed RAM. */
+    *budget = (PfDmaBudget){(managed_bytes / 8) & ~(PF_POOL_ALIGN - 1), 0, 0};
 }
 
 int pf_dma_budget_charge(PfDmaBudget *budget, uint64_t bytes) {
@@ -25,27 +61,6 @@ int pf_dma_budget_charge(PfDmaBudget *budget, uint64_t bytes) {
 
 void pf_dma_budget_return(PfDmaBudget *budget, uint64_t bytes) {
     budget->used -= bytes;
-}
-
-int pf_dma_range_ok(PfDmaRange range) {
-    return range.base && range.bytes && range.base < PF_DMA_LIMIT &&
-           range.bytes <= PF_DMA_LIMIT - range.base &&
-           !((range.base | range.bytes) & (PF_POOL_ALIGN - 1));
-}
-
-PfDmaRange pf_dma_handoff(const void *record, size_t bytes, const void *kept, size_t kept_bytes) {
-    const PfDmaRange none = {0, 0};
-    PfDmaRange range;
-    if (!record || bytes < sizeof range || !kept) return none;
-    memcpy(&range, record, sizeof range);
-    if (!pf_dma_range_ok(range)) return none;
-    const uint8_t *entry = (const uint8_t *)kept;
-    for (; kept_bytes >= sizeof range; entry += sizeof range, kept_bytes -= sizeof range) {
-        PfDmaRange exclusion;
-        memcpy(&exclusion, entry, sizeof exclusion);
-        if (exclusion.base == range.base && exclusion.bytes == range.bytes) return range;
-    }
-    return none;
 }
 
 /* The DMA side is accessed through byte buffers and wire records. Keep the
@@ -147,12 +162,13 @@ void pf_dma_zero(void *dma, size_t bytes) {
     while (bytes--) *out++ = 0;
 }
 
-void pf_pool_init(PfPool *p, uint64_t base, uint64_t bytes) {
+void pf_pool_init(PfPool *p, uint64_t base, uint64_t first, uint64_t bytes) {
     for (uint32_t i = 0; i < sizeof *p; ++i) ((uint8_t *)p)[i] = 0;
     p->base = base;
+    p->first = first;
     p->bytes = bytes;
     if (!bytes) return;
-    p->free[0].off = 0;
+    p->free[0].off = first;
     p->free[0].len = bytes;
     p->blocks = 1;
 }
@@ -180,19 +196,10 @@ int64_t pf_pool_alloc(PfPool *p, uint64_t bytes, uint64_t *bytes_out) {
     return -1;
 }
 
-int64_t pf_pool_alloc_user(PfPool *p, uint64_t bytes, uint64_t *bytes_out) {
-    /* Each control invoke needs one page. Leave pages for a forward call, reverse NEXT2,
-     * a reverse reply's nested INIT call, and a queue wait. */
-    const uint64_t control = 4 * PF_POOL_ALIGN;
-    const uint64_t available = p->bytes - p->used_bytes;
-    if (available < control || bytes > available - control) return -1;
-    return pf_pool_alloc(p, bytes, bytes_out);
-}
-
 int pf_pool_free(PfPool *p, uint64_t off, uint64_t bytes) {
     if (!p || !bytes) return -1;
     const uint64_t len = (bytes + PF_POOL_ALIGN - 1) & ~(PF_POOL_ALIGN - 1);
-    if (len < bytes || off + len > p->bytes || off + len < off) return -1;
+    if (len < bytes || off < p->first || off + len > p->first + p->bytes || off + len < off) return -1;
     if (off & (PF_POOL_ALIGN - 1)) return -1;             /* allocations live at page-aligned offsets */
     /* A freed interval cannot overlap any available bytes. */
     for (uint32_t i = 0; i < p->blocks; ++i) {
@@ -226,7 +233,7 @@ int pf_pool_free(PfPool *p, uint64_t off, uint64_t bytes) {
 
 int pf_pool_holds(const PfPool *p, uint64_t off, uint64_t bytes) {
     if (!p || !bytes) return 0;
-    if (off + bytes > p->bytes || off + bytes < off) return 0;
+    if (off < p->first || off + bytes > p->first + p->bytes || off + bytes < off) return 0;
     /* Any overlap with a free block means the interval is not wholly allocated. */
     for (uint32_t i = 0; i < p->blocks; ++i) {
         if (off < p->free[i].off + p->free[i].len && p->free[i].off < off + bytes) return 0;
@@ -234,15 +241,7 @@ int pf_pool_holds(const PfPool *p, uint64_t off, uint64_t bytes) {
     return 1;
 }
 
-PfInvokeDma pf_invoke_dma_finish(PfLateInvoke *late, PfLateInvoke payload, int reply_pending, int inline_timeout) {
-    if (!reply_pending) return PF_INVOKE_FREE;
-    *late = payload;
-    return inline_timeout ? PF_INVOKE_DETACH : PF_INVOKE_QUARANTINE;
-}
-
-int pf_pool_retire_invoke(PfPool *pool, PfLateInvoke *late, uint64_t context) {
-    if (!context || late->context != context) return 0;
-    if (pf_pool_free(pool, late->offset, late->bytes)) return 0;
-    late->context = 0;
-    return 1;
+void pf_arena_init(PfArena *a, uint64_t base, uint64_t bytes, uint64_t file_bytes) {
+    pf_pool_init(&a->payloads, base, 0, bytes - file_bytes);
+    pf_pool_init(&a->files, base, bytes - file_bytes, file_bytes);
 }

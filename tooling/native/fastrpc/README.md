@@ -2,8 +2,14 @@
 
 The FastRPC userland over the S3 kernel driver **PianoFastrpc**: the Darwin port of qualcomm/fastrpc's
 libcdsprpc (BSD-3; `UPSTREAM` carries the licence entry, `LICENSE` the text). Everything the kernel side
-replaced is absent by design — no daemons, no dma-buf fds, no PD lifecycle calls: the kernel boots the
-unsigned PD from the device's dsp_a partition and serves the shell's file requests.
+replaced is absent by design — no daemons, no dma-buf fds: the kernel makes this client's DSP process at the
+first call that needs one, from the device's own shell file, and serves its file requests.
+
+The library ends that process as the reference does (`remote_handle64_close`, qualcomm/fastrpc 8f59273): the 64-bit
+close of the last open handle ends the DSP process instead of closing the module, and everything the process had goes
+with it: heap, `fastrpc_mmap` registrations, queues and power votes. `rpcmem` buffers stay. A process that died answers
+`AEE_ECONNRESET` (104) until its handles are closed; the next open gets a new one. An open that finds a dead process
+with no handle open reports that error once.
 
 ## Layout
 
@@ -12,10 +18,13 @@ unsigned PD from the device's dsp_a partition and serves the shell's file reques
   seam).
 - `src/remote_darwin.c` — open/invoke/close; the open and the close ride the shell's remotectl service
   (well-known handle 0, methods 0/1) with the IDL stubs' wire; an rpcmem pointer in an invoke arg travels
-  as a mapped DMA buffer (its handle in the `fd` field), a plain pointer travels inline.
+  as a mapped DMA buffer (its handle in the `fd` field), a plain pointer travels inline. An open or close the
+  DSP refuses is logged with the loader's own text (`fastrpc-user: open ... refused by the DSP: 0x..., dlerror
+  "..."`), and `pf_remote_dlerror()` keeps that text for the calling thread: the code alone is the same for a missing
+  file and for a damaged ELF header.
 - `src/rpcmem_darwin.c` uses ALLOC and `IOConnectMapMemory64` for write-combined mappings.
-  `rpcmem_to_fd` returns the user client's handle. The kernel can obtain a separate contiguous DMA32
-  run when the handoff arena cannot fit the request.
+  `rpcmem_to_fd` returns the user client's handle. The kernel wires ordinary pages for each buffer and
+  gives them one contiguous DSP address through the SMMU.
 - `src/transport_ioconnect.c` — the only replaced file (the Linux ioctl wrapper's job): IOKit user client
   calls. Errors: IOReturn → errno; the DSP's retval travels on success (the kernel ABI's contract,
   `package/PianoFastrpc/PianoFastrpcUser.h`).
@@ -41,6 +50,9 @@ unsigned PD from the device's dsp_a partition and serves the shell's file reques
     calls method 0 (sc 0x00020001) to open the skel's 64-bit handle and method 1 (sc 0x01000010) to close
     it, so the module's own methods start at 2. See `hello_module.h` for the addresses.
 
+- `../piano-fastrpc-dspqueue/` — the queue probe. `--rpcmem BYTES` runs only its buffer leg and `--queue-only [--hold S]`
+  only its queue leg; neither opens a DSP library file.
+
 ## Build
 
 `./build-fastrpc.sh` → `out/fastrpc/`: `libcdsprpc.dylib` (install name `@rpath/libcdsprpc.dylib`),
@@ -58,7 +70,7 @@ the fake and the CLI answers "driver is absent" (exit 2).
    `calculator_skel_invoke` (a bare-name open).
 2. Ship `libcdsprpc.dylib` + `piano-fastrpc-hello` in the image's tooling layer; run with the dylib's
    directory on `DYLD_LIBRARY_PATH` (or install both into a rpath'd location).
-3. Boot with `piano-cdsp=1 piano-fastrpc=1` (S2+S3's boot; the PD must be at stage 8/serving first).
+3. Boot with `piano-cdsp=1 piano-fastrpc=1` (S2+S3's boot; the driver must be at stage 8/serving first).
 4. `piano-fastrpc-hello` — expect `opened calculator as handle N` (N > 20: a dynamic handle),
    `calculator_add(2, 3) = 5`, and `the round trip is green`; read
    `machdep.piano_fastrpc_state`'s serve counters and the kernel's invoke trace lines against it.

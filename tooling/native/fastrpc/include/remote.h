@@ -6,8 +6,8 @@
 // service), invoke, close, and the scalar packing. See UPSTREAM for what was taken and what was not.
 //
 // Darwin notes (where this port differs from the Linux library):
-//   - The CDSP is the only domain: the S3 kernel driver PianoFastrpc boots the unsigned PD itself and one
-//     process = one user client = the kernel PD (client_id 1). The "uri:"/"file:" prefix and the &_dom=
+//   - The CDSP is the only domain, with one session: one process = one user client = one unsigned DSP process, which
+//     the kernel driver PianoFastrpc makes at the first call and the last remote_handle64_close ends. The "uri:"/"file:" prefix and the &_dom=
 //     suffixes pass through to the shell unchanged. The shell's mod_table turns a bare module name X into
 //     lib<X>_skel.so + <X>_skel_invoke ("calculator" loads libcalculator_skel.so); a library file name is
 //     not a module name ("libcalculator.so" asks for liblibcalculator.so_skel.so and answers
@@ -21,13 +21,13 @@
 //     the skel's 64-bit handle with method 0 (sc 0x00020001) and closes it with method 1 (sc 0x01000010),
 //     so the module's own methods start at 2. piano-fastrpc-hello sends
 //     file:///libX_skel.so?X_skel_handle_invoke&_modver=1.0 and calls the add as method 2.
-//   - The PD lifecycle is kernel-side. The port supports the CDSP capability and session queries it can serve.
+//   - The port supports the CDSP capability and session queries it can serve.
 //   - remote_handle_invoke returns 0 on success; a transport failure answers a positive errno (EIO, EPIPE,
 //     ETIMEDOUT — the user client's kr mapping). The DSP's raw status travels in the IOKit reply on
 //     transport success, including positive DSP errors.
 //   - Handles are 32-bit values as upstream's remote_handle; remote_handle64 aliases them (upstream treats
 //     the 64-bit handle as an opaque local token — here both are the DSP handle).
-//   - The kernel can use the handoff arena or a separate contiguous DMA32 run per buffer.
+//   - The kernel wires ordinary pages for each buffer; the SMMU gives them one contiguous DSP address.
 //   - INVALID_HANDLE, upstream's fastrpc_internal.h constant, is defined here for the port's callers.
 #ifndef REMOTE_H_DARWIN_NOTE_DONE
 #define REMOTE_H_DARWIN_NOTE_DONE

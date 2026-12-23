@@ -22,6 +22,7 @@ extern "C" {
 #define PF_UC_SEL_GET_INFO 6u
 #define PF_UC_SEL_MEM_MAP 8u         /* FASTRPC_IOCTL_MEM_MAP: a buffer registered with the DSP under its handle */
 #define PF_UC_SEL_MEM_UNMAP 9u       /* FASTRPC_IOCTL_MEM_UNMAP */
+#define PF_UC_SEL_END_PROCESS 10u    /* ends the client's DSP process; its buffers stay. No arguments */
 #define PF_UC_MAX_ARGS 32u
 
 struct PfDspArg {            /* one invoke arg: inline (fd 0) or a DMA buffer (fd = the handle) */
@@ -52,7 +53,8 @@ struct PfDspMemMapOut { int32_t rc; uint32_t dsp; uint64_t vaddrout; };   /* rc:
 struct PfDspMemUnmapIn { int32_t fd; uint32_t pad; uint64_t vaddrout; uint64_t length; };
 
 /* ---- the transport: what remote/rpcmem drive ----
- * Every call answers 0 or a positive errno (EINVAL, EIO, ETIMEDOUT, EPIPE); the DSP's retval travels in
+ * Every call answers 0 or a positive errno (EINVAL, EIO, ETIMEDOUT, EPIPE; ECONNRESET: the client's DSP process has ended;
+ * EBUSY: as many processes live as the DSP can have); the DSP's retval travels in
  * PfDspInvokeOut.retval on success, including small positive DSP errors. The real transport (transport_ioconnect.c) wraps
  * IOServiceOpen("PianoFastrpc") + IOConnectCallMethod + IOConnectMapMemory64; the host tests install a fake. */
 struct PfTransport;
@@ -76,6 +78,7 @@ typedef struct PfTransport {
     int (*mem_unmap)(struct PfTransport *, int32_t handle, uint64_t vaddrout, uint64_t length, int32_t *dspStatus);
     int (*invoke_wait)(struct PfTransport *, const struct PfDspInvokeIn *, uint32_t timeout_ms,
                        struct PfDspInvokeOut *);
+    int (*end_process)(struct PfTransport *);        /* the END_PROCESS selector */
 } PfTransport;
 
 /* Opens the PianoFastrpc user client (the real transport). NULL when the driver is absent — the caller
@@ -86,6 +89,10 @@ PfTransport *pf_darwin_open(void);
  * The host tests set it to a fake before any call and clear it after. Not thread-safe by design: assign it
  * once, before the first remote/rpcmem call. */
 extern PfTransport *pf_transport_override;
+
+/* The DSP loader's text for the calling thread's last remote_handle_open or remote_handle_close, "" when it was not
+ * refused. Only the bytes are the DSP's; the library has already logged them. */
+const char *pf_remote_dlerror(void);
 
 /* The rpcmem registry (rpcmem_darwin.c): the user pointer's facts. 0 ok, -1 unknown pointer. */
 int pf_rpcmem_lookup(const void *buf, int32_t *handle, uint64_t *bytes);

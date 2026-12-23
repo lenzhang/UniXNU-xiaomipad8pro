@@ -10,29 +10,32 @@
 // (first-fit, alignment, coalescing, holds, exhaustion, high water), and the reverse file service against a
 // memory backend (fopen/fread/fseek/fgets/getenv/stat/fexists through every error path, remotectl's answers,
 // apps_mem's map64 with the DSP's whole 64-bit address and unmap64 giving the span back, heap growth and teardown, the
-// next2 framing, the unpack's bounds), the loader's stream fallback and FD-mapped
-// calculator close across connections, timed-out inline invokes with late DSP responses, and — the installed
-// system, where dsp_a is no FAT volume and the staged copy of its files arrives after the driver started — the shell's
-// sources and its lazy retry (the "not there yet" answers, the staged copy's rule, the bring-up's bounded wait with the open's
-// own answer as its verdict, and the park that lets one client's open ask for one more run of stages 4..8).
+// next2 framing, the unpack's bounds), the loader's stream fallback and FD-mapped calculator close across connections with
+// late DSP answers, and the sources of the shell on an installed system (no FAT dsp_a: the staged copy of its files).
+// The DSP processes, their clients and the messages between them have a suite of their own (process_host.cpp).
 #include "../PianoFastrpcPlan.h"
 #include "../PianoFastrpcReply.h"
 #include "../PianoFastrpcUser.h"
-// The userland's selector numbers: identical tokens or this file does not compile (-Werror, macro redefinition).
-#include "../../../tooling/native/fastrpc/include/cdsprpc_darwin.h"
+// Selector numbers used by the released DirectInfer library.
+static_assert(PF_UC_SEL_INVOKE == 0 && PF_UC_SEL_ALLOC == 1 && PF_UC_SEL_FREE == 2 &&
+              PF_UC_SEL_MMAP == 3 && PF_UC_SEL_MUNMAP == 4 && PF_UC_SEL_SET_OPTION == 5 && PF_UC_SEL_GET_INFO == 6);
 #include "../PianoFastrpcWire.h"
 #include "../PianoFastrpcPool.h"
 #include "../PianoFastrpcFiles.h"
 #include "../PianoFastrpcVfs.h"
 #include "vfs_shim.h"
 #include "fastrpc_sysctl_text.h"
-#include "SmmuStream.h"
+#define PF_DMA_HOST_TEST
+#include "../PianoFastrpcDma.h"
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <mutex>
 #include <thread>
 #include <map>
+#include <set>
+#include <iterator>
 #include <vector>
 #include <string>
 #include <initializer_list>
@@ -55,9 +58,7 @@ static void gate(void)
     PfKnobs k = pf_knobs_default();
     CHECK_EQ(k.enabled, 1);
     CHECK_EQ(k.delay, 3);
-    CHECK_EQ(k.smmu, 1);
-    CHECK_EQ(k.trace, 1);
-    CHECK_EQ(k.selfpd, 1);
+    CHECK_EQ(k.trace, 0);
     CHECK(pf_requested(&k));                           // the default is on: pf_requested sees only fastrpc's own knob
     CHECK(!pf_requested(nullptr));
     k.enabled = 2; CHECK(!pf_requested(&k));           // 2 is not the gate
@@ -70,14 +71,10 @@ static void gate(void)
     // The default knobs are on: every stage runs.
     PfKnobs on = pf_knobs_default();
     for (int stage = PF_WAIT_DSP; stage <= PF_SERVE; ++stage) CHECK(pf_stage_allowed(&on, stage));
-    on.smmu = 0;                                   // the streams must bypass already: the stage still runs
-    CHECK(pf_stage_allowed(&on, PF_SMMU));
-    on.selfpd = 0;
-    CHECK(pf_stage_allowed(&on, PF_SHELL));        // selfpd skips inside the stage, not ahead of it
     // piano-fastrpc-stop=N truncates before stage N.
-    on.stop = PF_SHELL;
+    on.stop = PF_CHANNEL;
     CHECK(pf_stage_allowed(&on, PF_POOL));
-    CHECK(!pf_stage_allowed(&on, PF_SHELL));
+    CHECK(!pf_stage_allowed(&on, PF_CHANNEL));
     CHECK(!pf_stage_allowed(&on, PF_SERVE));
     on.stop = 1;
     CHECK(!pf_stage_allowed(&on, PF_WAIT_DSP));
@@ -88,65 +85,416 @@ static void gate(void)
     CHECK_EQ(PF_STREAM_ALT2, 0x0c01);
     CHECK_EQ(PF_STREAM_ALT2 | PF_STREAM_ALT2_MASK, 0x0c41);
     CHECK_EQ(PF_POOL_BYTES, 0x1900000ull);
+    CHECK_EQ(PF_PAYLOAD_ZONE_BYTES, 0xd00000ull);
+    CHECK_EQ(PF_FILE_ZONE_BYTES, 0xc00000ull);
     CHECK(!strcmp(pf_stage_name(PF_WAIT_DSP), "waiting for the CDSP"));
-    CHECK(!strcmp(pf_stage_name(PF_INIT_CREATE), "INIT_CREATE"));
+    CHECK(!strcmp(pf_stage_name(PF_SERVE), "serving"));
+    for (const int step : {4, 6, 7}) CHECK(!strcmp(pf_stage_name(step), "?"));   // every client's process takes these now
     CHECK(!strcmp(pf_stage_name(PF_STOPPED), "stopped"));
+    CHECK(!strcmp(pf_stage_name(PF_SMMU), "SMMU translation"));
     CHECK(!strcmp(pf_stage_name(-3), "buffer pool"));
     CHECK(!strcmp(pf_stage_name(99), "?"));
 }
 
-// The owner of compute-cb@1 can retarget its existing masked group without
-// disturbing its match. An empty SMMU can use exact entries for the same SIDs.
+// ---- the stage-1 bank against the register model of pad2's SMMU (dma_shim.h) ----
 static void smmu(void)
 {
-    constexpr uint32_t kWindow = 0x100000, kSmr = 0x800, kS2cr = 0xc00;
-    constexpr uint32_t kMaskedMatch = 0x80000000u | (PF_STREAM_ALT2_MASK << 16) | PF_STREAM_ALT2;
-    constexpr uint16_t kAlias = PF_STREAM_ALT2 | PF_STREAM_ALT2_MASK;
-    std::map<uint32_t, uint32_t> reg = {{0x20, (1u << 30) | 16}, {0x24, 8}, {0x28, 1u << 12}};
-    auto read = [&](uint32_t at) {return reg[at];};
-    unsigned writes = 0;
-    auto write = [&](uint32_t at, uint32_t word) {reg[at] = word; ++writes;};
-    auto expired = [] {return true;};
-    reg[kSmr] = kMaskedMatch;
-    reg[kS2cr] = 0;        // translating through another context bank
-    reg[0x2000] = 1;
-
-    auto plan = pianosensors::planSmmuStream(PF_STREAM_ALT2, kWindow, read, PF_STREAM_ALT2_MASK);
-    CHECK(!plan.error && plan.reuse && !plan.keep && plan.slot == 0);
-    CHECK(!pianosensors::applySmmuStream(plan, PF_STREAM_ALT2, read, write, expired));
-    CHECK_EQ(reg[kSmr], kMaskedMatch);
-    CHECK_EQ(reg[kS2cr], plan.bank);
-    CHECK_EQ(reg[0x2000], 1);
-    plan = pianosensors::planSmmuStream(kAlias, kWindow, read, PF_STREAM_ALT2_MASK);
-    CHECK(!plan.error && plan.keep);
-    writes = 0;
-    CHECK(!pianosensors::applySmmuStream(plan, kAlias, read, write, expired));
-    CHECK_EQ(writes, 0);
-
-    reg[kSmr] = kMaskedMatch | (1u << 21);
-    plan = pianosensors::planSmmuStream(kAlias, kWindow, read, PF_STREAM_ALT2_MASK);
-    CHECK(plan.error);
-    CHECK(pianosensors::applySmmuStream(plan, kAlias, read, write, expired));
-    CHECK_EQ(writes, 0);
-
-    reg[kSmr] = 0;
-    plan = pianosensors::planSmmuStream(PF_STREAM_ALT2, kWindow, read, PF_STREAM_ALT2_MASK);
-    CHECK(!plan.error && !plan.reuse);
-    CHECK(!pianosensors::applySmmuStream(plan, PF_STREAM_ALT2, read, write, expired));
-    CHECK_EQ(reg[kSmr], 0x80000000u | PF_STREAM_ALT2);
-    plan = pianosensors::planSmmuStream(kAlias, kWindow, read, PF_STREAM_ALT2_MASK);
-    CHECK(!plan.error && !plan.reuse && plan.slot != 0);
-    CHECK(!pianosensors::applySmmuStream(plan, kAlias, read, write, expired));
-    CHECK_EQ(reg[kSmr + 4 * plan.slot], 0x80000000u | kAlias);
+    using namespace fastrpcsmmu;
+    const auto planned = [](SmmuModel &m) {return plan(m, 0x100000, SmmuModel::kTop, kStream, kStreams);};
+    {   // an empty SMMU: the lowest free groups, the highest bank below the top, and every word in Linux's stage-1 shape
+        SmmuModel m;
+        m.reg[smrOffset(1)] = kValid | 0x60;            // another driver's route and bank, as on the tablet
+        m.reg[s2crOffset(1)] = 81;
+        m.reg[SmmuModel::cb(80)] = kSctlrM;             // a bank translating with no route yet
+        m.reg[cbarOffset(80)] = kCbarStage1;
+        m.reg[SmmuModel::cb(80) + kTtbr0Hi] = 79u << 16;   // ... whose ASID is 79: bank 79's number is not free
+        const Bank p = planned(m);
+        CHECK(!p.error);
+        CHECK_EQ(p.bank, 78);
+        CHECK_EQ(p.pasize, 1);
+        const unsigned groups[] = {0, 2, 3, 4};
+        for (unsigned k = 0; k < kStreams; ++k) CHECK_EQ(p.group[k], groups[k]);
+        CHECK(m.writes.empty());
+        CHECK(!install(p, SmmuModel::kRoot, m));
+        const uint32_t cb = SmmuModel::cb(78);
+        CHECK_EQ(m.reg[cb + kSctlr] & kSctlrRequired, kSctlrRequired);
+        CHECK_EQ(m.reg[cb + kTtbr0Lo] | (uint64_t)(m.reg[cb + kTtbr0Hi] & 0xffff) << 32, SmmuModel::kRoot);
+        CHECK_EQ(m.reg[cb + kTtbr0Hi] >> 16, 78);
+        CHECK_EQ(m.reg[cb + kTcr], 32u | 1u << 23);
+        CHECK_EQ(m.reg[cb + kTcr2], 1u | 7u << 15);
+        CHECK_EQ(m.reg[cb + kActlr], 0x303);
+        CHECK_EQ(m.reg[cba2rOffset(78)], 1);
+        for (unsigned k = 0; k < kStreams; ++k) {
+            CHECK_EQ(m.reg[smrOffset(groups[k])], kValid | kStream[k]);
+            CHECK_EQ(m.reg[s2crOffset(groups[k])], 78);
+        }
+        CHECK_EQ(m.reg[s2crOffset(1)], 81);
+        // The order: off, the table, the TLB, on; every route before any match; the global flush last.
+        const size_t off = m.first(cb + kSctlr, 0), table = m.first(cb + kTtbr0Lo, uint32_t(SmmuModel::kRoot));
+        const size_t flush = m.first(cb + kTlbiAll, ~0u), on = m.first(cb + kSctlr, kSctlrOn);
+        CHECK(off < table && table < flush && flush < on);
+        for (unsigned k = 0; k < kStreams; ++k) {
+            CHECK(on < m.first(s2crOffset(groups[k]), 78));
+            CHECK(m.first(s2crOffset(groups[3]), 78) < m.first(smrOffset(groups[k]), kValid | kStream[k]));
+            CHECK(m.first(smrOffset(groups[k]), kValid | kStream[k]) < m.first(kTlbiAllNsnh, ~0u));
+        }
+        for (const auto &w : m.writes)
+            if (w.off == kTlbiAllNsnh || w.off == kTlbGsync || w.off == cb + kTlbiAll || w.off == cb + kTlbSync) CHECK(w.value != 0);
+        // A fault the DSP leaves behind is read whole and once. A stalled access is terminated after the clear, as in Linux.
+        m.reg[cb + kFsr] = kFsrStalled | 2; m.reg[cb + kFsynr0] = 0x11; m.reg[cb + kFarLo] = 0x1000; m.reg[cb + kFarHi] = 1;
+        const size_t before = m.writes.size();
+        const Fault f = takeFault(p, m);
+        CHECK(f.fsr == (kFsrStalled | 2) && f.fsynr0 == 0x11 && f.far == 0x100001000ull);
+        CHECK(m.writes.size() == before + 2 && m.writes[before].off == cb + kFsr && m.writes[before + 1].off == cb + kResume);
+        CHECK_EQ(takeFault(p, m).fsr, 0);
+        CHECK_EQ(m.writes.size(), before + 2);
+    }
+    for (const uint32_t dropped : {1u << 12, 1u << 12 | kSctlrHupcf}) {   // a stray access, with HUPCF and where it reads back 0
+        SmmuModel m;
+        m.sctlrBits = ~dropped;
+        const Bank p = planned(m);
+        m.reg[p.cb() + kFsr] = 2;                       // left by an earlier user of the bank
+        CHECK(!install(p, SmmuModel::kRoot, m));
+        CHECK_EQ(m.reg[p.cb() + kFsr], 0);
+        std::vector<uint64_t> &root = m.dram[SmmuModel::kRoot], &l2 = m.dram[0x900001000], &leaf = m.dram[0x900002000];
+        for (auto *page : {&root, &l2, &leaf}) page->assign(512, 0);
+        root[1] = tableEntry(0x900001000);
+        l2[0] = tableEntry(0x900002000);
+        leaf[3] = pageEntry(0xdff001000);
+        for (const uint16_t sid : kStream) CHECK_EQ(m.access(sid, 0x140003010), 0xdff001010);
+        CHECK_EQ(m.access(0x60, 0x140003010), 0);       // another device does not get through our bank
+        CHECK_EQ(m.access(kStream[1], 0x140004000), 0);
+        CHECK_EQ(m.access(kStream[0], 0x140003010) != 0, !(dropped & kSctlrHupcf));
+        CHECK_EQ(takeFault(p, m).far, 0x140004000);
+        CHECK_EQ(m.access(kStream[0], 0x140003010), 0xdff001010);
+        CHECK_EQ(takeFault(p, m).fsr, 0);
+    }
+    constexpr uint32_t kMaskedMatch = kValid | PF_STREAM_ALT2_MASK << 16 | PF_STREAM_ALT2;
+    {   // an entry that covers only our streams keeps its match and changes its bank
+        SmmuModel m;
+        m.reg[smrOffset(5)] = kMaskedMatch;
+        m.reg[s2crOffset(5)] = 9;
+        const Bank p = planned(m);
+        CHECK(!p.error && p.group[2] == 5 && p.group[3] == 5 && p.existing[2] && !p.existing[0]);
+        CHECK_EQ(p.bank, 81);
+        CHECK(!install(p, SmmuModel::kRoot, m));
+        CHECK_EQ(m.reg[smrOffset(5)], kMaskedMatch);
+        CHECK_EQ(m.reg[s2crOffset(5)], 81);
+        const size_t before = m.writes.size();
+        withdraw(p, SmmuModel::kRoot, m);
+        CHECK_EQ(m.reg[s2crOffset(5)], 9);
+        CHECK_EQ(m.reg[smrOffset(5)], kMaskedMatch);
+        CHECK_EQ(m.reg[smrOffset(0)] & kValid, 0);
+        CHECK_EQ(m.reg[SmmuModel::cb(81) + kSctlr], 0);    // off, but only after the last route is gone
+        size_t off = before, route = before;
+        for (size_t i = before; i < m.writes.size(); ++i) {
+            if (m.writes[i].off == SmmuModel::cb(81) + kSctlr) off = i;
+            if (m.writes[i].off >= smrOffset(0) && m.writes[i].off < s2crOffset(128)) route = i;
+        }
+        CHECK(route > before && off > route);
+        m.writes.clear();
+        withdraw(p, SmmuModel::kRoot, m);                   // again: no route of ours is left
+        CHECK_EQ(m.reg[s2crOffset(5)], 9);
+    }
+    {   // refusals: a wider group, two matches, no free group, a short output size, a geometry outside the window
+        SmmuModel wide, twice, full, shortTop, odd, extended;
+        extended.reg[kScr0] = kExtendedIds;
+        CHECK(planned(extended).error);
+        wide.reg[smrOffset(0)] = kMaskedMatch | 1u << 21;
+        CHECK(planned(wide).error);
+        twice.reg[smrOffset(0)] = twice.reg[smrOffset(1)] = kValid | PF_STREAM_PRIMARY;
+        CHECK(planned(twice).error);
+        for (unsigned g = 0; g < 124; ++g) full.reg[smrOffset(g)] = kValid | (0x2000 + g);
+        CHECK(planned(full).error);
+        full.reg[smrOffset(7)] = 0;
+        CHECK(!planned(full).error);
+        shortTop.reg[0x28] = 0x1101;                    // 32-bit output
+        CHECK(planned(shortTop).error);
+        CHECK(plan(shortTop, 0x100000, 0, kStream, kStreams).error);
+        odd.reg[0x24] = 0x700000ff;
+        CHECK(planned(odd).error);
+        Bank refused = planned(wide);
+        CHECK(install(refused, SmmuModel::kRoot, wide));
+        CHECK(wide.writes.empty());
+        SmmuModel m;
+        const Bank p = planned(m);
+        CHECK(install(p, 0x100000001000ull, m) && install(p, SmmuModel::kRoot + 8, m) && install(p, 0, m));
+        CHECK(m.writes.empty());
+        m.syncs = false;
+        CHECK(install(p, SmmuModel::kRoot, m));
+        for (unsigned g = 0; g < 127; ++g) CHECK_EQ(m.reg[smrOffset(g)], 0);   // no route to a bank that did not sync
+    }
+    // Another driver takes the bank or a group after plan() found it free. install() sees it before it writes a word there, the
+    // other driver's words stay, and the next plan succeeds.
+    const auto unchanged = [](const std::map<uint32_t, uint32_t> &words, SmmuModel &m) {
+        bool same = true;
+        for (const auto &w : words) same &= m.reg[w.first] == w.second;
+        return same;
+    };
+    const std::map<uint32_t, uint32_t> thefts[] = {
+        {{smrOffset(2), kValid | 0x1400}, {s2crOffset(2), 77}},                                                  // a group
+        {{smrOffset(20), kValid | PF_STREAM_ALT1}, {s2crOffset(20), 77}},                                        // our stream
+        {{smrOffset(20), kValid | 0x800}, {s2crOffset(20), 81}},                                                 // a route to it
+        {{SmmuModel::cb(81) + kTtbr0Lo, 0x12345000}, {SmmuModel::cb(81) + kSctlr, 0x27}, {cbarOffset(81), kCbarStage1}},   // live
+        {{SmmuModel::cb(81) + kTtbr0Lo, 0x12345000}},                                                            // half programmed
+        {{SmmuModel::cb(40) + kSctlr, 1}, {cbarOffset(40), kCbarStage1}, {SmmuModel::cb(40) + kTtbr0Hi, 81u << 16}},       // our ASID
+    };
+    for (const auto &theft : thefts) {
+        SmmuModel m;
+        Bank p = planned(m);
+        CHECK_EQ(p.bank, 81);
+        for (const auto &w : theft) m.reg[w.first] = w.second;
+        CHECK(install(p, SmmuModel::kRoot, m));
+        withdraw(p, SmmuModel::kRoot, m);
+        CHECK(m.writes.empty());
+        CHECK(unchanged(theft, m));
+        if (theft.count(SmmuModel::cb(81) + kTtbr0Lo)) m.reg[SmmuModel::cb(81) + kSctlr] = 0x27;   // it finishes meanwhile
+        p = planned(m);
+        if (theft.begin()->second == (kValid | PF_STREAM_ALT1)) {CHECK(p.existing[1] && p.s2cr[1] == 77);}
+        CHECK(!install(p, SmmuModel::kRoot, m));
+        if (theft.begin()->first != smrOffset(20) || p.existing[1] == 0) CHECK(unchanged(theft, m));
+    }
+    {   // the group goes while the bank is programmed: no route is written, and the bank does not stay on
+        SmmuModel m;
+        const Bank p = planned(m);
+        m.after = [&](uint32_t off, uint32_t v) {
+            if (off != SmmuModel::cb(81) + kSctlr || !v) return;
+            m.reg[smrOffset(2)] = kValid | 0x1400;
+            m.reg[s2crOffset(2)] = 77;
+        };
+        CHECK(install(p, SmmuModel::kRoot, m));
+        m.after = nullptr;
+        withdraw(p, SmmuModel::kRoot, m);
+        CHECK(m.reg[smrOffset(2)] == (kValid | 0x1400) && m.reg[s2crOffset(2)] == 77);
+        for (const unsigned g : {0u, 1u, 3u}) CHECK_EQ(m.reg[smrOffset(g)], 0);
+        CHECK_EQ(m.reg[SmmuModel::cb(81) + kSctlr], 0);
+        CHECK_EQ(planned(m).bank, 81);
+    }
+    for (const bool table : {false, true}) {   // both drivers wrote the same bank: ours goes, theirs keeps it on
+        SmmuModel m;
+        Bank p = planned(m);
+        m.after = [&](uint32_t off, uint32_t) {
+            if (off != smrOffset(p.group[3])) return;
+            if (table) m.reg[SmmuModel::cb(81) + kTtbr0Lo] = 0x12345000;
+            m.reg[smrOffset(20)] = kValid | 0x800;
+            m.reg[s2crOffset(20)] = 81;
+        };
+        CHECK(install(p, SmmuModel::kRoot, m));
+        m.after = nullptr;
+        withdraw(p, SmmuModel::kRoot, m);
+        CHECK(m.reg[SmmuModel::cb(81) + kSctlr] & kSctlrM);    // never untranslated under a stream that is not ours
+        if (table) CHECK_EQ(m.reg[SmmuModel::cb(81) + kTtbr0Lo], 0x12345000);
+        CHECK_EQ(m.reg[smrOffset(20)], kValid | 0x800);
+        for (unsigned k = 0; k < kStreams; ++k) CHECK_EQ(m.reg[smrOffset(p.group[k])] & kValid, 0);
+        p = planned(m);
+        CHECK(!p.error && p.bank == 80);
+        CHECK(!install(p, SmmuModel::kRoot, m));
+    }
 }
 
-// ---- the DSP address arithmetic (the context bank decision, as executed) ----
+// ---- the address space and the table: buffers over scattered pages, walked as the SMMU does ----
+static void translation(void)
+{
+    using namespace fastrpcsmmu;
+    // The CPU's view of the table pages, at physical addresses with no order between them.
+    std::map<uint64_t, std::vector<uint64_t>> leaves;
+    std::vector<uint64_t> root(kRootPages * 512, ~0ull);
+    const uint64_t rootPa[kRootPages] = {0xb00005000, 0x9000, 0xa000, 0xb000, 0xc000};
+    initRoot(root.data(), rootPa);
+    for (unsigned gib = 0; gib < 512; ++gib)
+        CHECK_EQ(root[gib], gib < kL1Entries ? tableEntry(rootPa[1 + gib]) : 0);   // one table per 1 GiB, none past 4 GiB
+    const auto table = [&](uint64_t pa) -> const uint64_t * {
+        for (unsigned i = 0; i < kRootPages; ++i) if (pa == rootPa[i]) return root.data() + i * 512;
+        const auto found = leaves.find(pa);
+        return found == leaves.end() ? nullptr : found->second.data();
+    };
+    const auto at = [&](uint64_t iova) {return walk(rootPa[0], iova, table);};
+    PfIova space;
+    pf_iova_init(&space);
+    uint64_t nextTable = 0xc00000000;
+    struct Buffer {uint64_t iova, bytes; std::vector<uint64_t> pages, tables;};
+    const auto map = [&](uint64_t bytes, uint64_t firstPa) {
+        Buffer b{pf_iova_alloc(&space, bytes), bytes, {}, {}};
+        CHECK(b.iova != 0);
+        for (uint64_t o = 0; o < bytes; o += kPage) b.pages.push_back(firstPa + (o ^ 0x5000) * 3 / kPage * kPage);
+        for (uint32_t i = 0; i < pf_iova_blocks(bytes); ++i) {
+            const uint64_t pa = nextTable;
+            nextTable += 7 * kPage;
+            auto &leaf = leaves[pa];
+            leaf.assign(512, 0);
+            for (uint64_t k = i * 512ull; k < b.pages.size() && k < (i + 1) * 512ull; ++k) leaf[k % 512] = pageEntry(b.pages[k]);
+            blockEntry(root.data(), b.iova)[i] = tableEntry(pa);
+            b.tables.push_back(pa);
+        }
+        return b;
+    };
+    const auto unmap = [&](Buffer &b) {
+        for (uint32_t i = 0; i < pf_iova_blocks(b.bytes); ++i) blockEntry(root.data(), b.iova)[i] = 0;
+        for (const uint64_t pa : b.tables) leaves.erase(pa);
+        pf_iova_free(&space, b.iova, b.bytes);
+    };
+    const auto whole = [&](const Buffer &b) {
+        bool ok = true;
+        for (uint64_t o = 0; o < b.bytes; o += kPage) ok &= at(b.iova + o + 0x123) == b.pages[o / kPage] + 0x123;
+        return ok;
+    };
+    for (const uint64_t probe : {0ull, 0x40000000ull, 0x80000000ull, 0xfffff000ull}) CHECK_EQ(at(probe), 0);
+    CHECK_EQ(pageEntry(0xdff001000), 0xdff001e43);      // Linux's stage-1 word: nG AF SH_OS AP[1], attribute 0, page
+    CHECK_EQ(tableEntry(0xdff001000), 0xdff001003);
+
+    // The control arena and the subject network's own buffers (host-measured sizes), then a language model.
+    std::vector<Buffer> live;
+    uint64_t firstPa = 0x880000000;
+    for (const uint64_t bytes : {uint64_t(PF_POOL_BYTES), uint64_t(8282112), uint64_t(69632), uint64_t(24989696), uint64_t(36179968), uint64_t(380) << 20}) {
+        live.push_back(map(pf_dma_allocation_bytes(bytes), firstPa));
+        firstPa += 0x30000000;
+    }
+    for (const auto &b : live) {
+        CHECK(whole(b));
+        CHECK_EQ(at(b.iova + b.bytes), 0);              // an overrun faults, it never reaches the neighbour
+        CHECK_EQ(at(b.iova - 1), 0);
+        uint64_t align = PF_IOVA_BLOCK;
+        while (align < b.bytes) align *= 2;
+        CHECK_EQ(b.iova % align, 0);                    // naturally aligned, as Linux's
+        CHECK_EQ(pf_dsp_addr(PF_BANK, b.iova) >> 32, PF_BANK);
+        CHECK_EQ(pf_dsp_addr(PF_BANK, b.iova + b.bytes - 1) >> 32, PF_BANK);
+    }
+    // Only the freed buffer goes away, and its run is handed out again.
+    const uint64_t again = live[3].iova;
+    unmap(live[3]);
+    CHECK_EQ(at(again), 0);
+    live.erase(live.begin() + 3);
+    for (const auto &b : live) CHECK(whole(b));
+    live.push_back(map(24989696, 0xd00000000));
+    CHECK_EQ(live.back().iova, again);
+    CHECK(whole(live.back()));
+    CHECK_EQ(live.front().iova, 0xfe000000);
+    for (auto &b : live) unmap(b);
+    CHECK_EQ(space.used, 0);
+    CHECK(leaves.empty());
+    // The range's two ends translate, their neighbours fault.
+    Buffer all = map(1ull << 30, 0x880000000);
+    CHECK_EQ(all.iova, 0xc0000000);
+    CHECK_EQ(at(0xc0000000), all.pages.front());
+    CHECK_EQ(at(0xfffff000), all.pages.back());
+    CHECK_EQ(at(0xbffff000), 0);
+    CHECK_EQ(at(0x100000000ull), 0);
+    unmap(all);
+}
+
+// The compute bank's addresses, as every buffer gets them. The range is written out here: the other devices' global pages begin at
+// its two ends, so an address outside it lets the DSP reach their memory.
+struct Space {
+    PfIova space;
+    std::map<uint64_t, uint64_t> runs;                  // address -> end, in whole blocks
+    bool ok = true;                                     // every address so far was inside the range and its run free
+    Space() {pf_iova_init(&space);}
+    uint64_t take(uint64_t bytes) {
+        const uint64_t base = pf_iova_alloc(&space, bytes);
+        if (!base) return 0;
+        const uint64_t end = base + (bytes + 0x1fffff) / 0x200000 * 0x200000;
+        const auto next = runs.lower_bound(base);
+        ok &= base % 0x200000 == 0 && base >= PF_IOVA_BASE && end <= PF_IOVA_END;
+        ok &= next == runs.end() || end <= next->first;
+        ok &= next == runs.begin() || std::prev(next)->second <= base;
+        runs[base] = end;
+        return base;
+    }
+    void give(uint64_t base, uint64_t bytes) {
+        pf_iova_free(&space, base, bytes);
+        runs.erase(base);
+    }
+    // The longest run of blocks that no buffer owns: what a request is refused against.
+    uint64_t longest() const {
+        uint64_t at = PF_IOVA_BASE, best = 0;
+        for (const auto &r : runs) {best = std::max(best, r.first - at); at = r.second;}
+        return std::max(best, (uint64_t)PF_IOVA_END - at);
+    }
+};
+static void address_range()
+{
+    constexpr uint64_t mib = 1 << 20;
+    {   // The arena and 64 MiB client buffers until none is left: the next one is refused, never placed on another device's pages.
+        Space s;
+        CHECK_EQ(s.take(PF_POOL_BYTES), 0xfe000000);
+        std::vector<uint64_t> client;
+        while (const uint64_t base = client.size() < 64 ? s.take(64 * mib) : 0) client.push_back(base);
+        CHECK(s.ok);
+        CHECK_EQ(client.size(), 55);
+        CHECK_EQ(s.space.used, 13 + 55 * 32);
+        for (int again = 0; again < 3; ++again) CHECK_EQ(s.take(64 * mib), 0);
+        CHECK_EQ(s.space.used, 13 + 55 * 32);           // a refusal takes nothing
+        CHECK(s.take(32 * mib) && s.ok);                // what is still free is still used
+        s.give(client[7], 64 * mib);
+        CHECK_EQ(s.take(64 * mib), client[7]);          // ... and what comes back is handed out again
+        CHECK_EQ(s.take(64 * mib), 0);
+        CHECK(s.ok);
+    }
+    {   // The driver's own page run and the arenas of all processes sharing a hypothetical space.
+        Space s;
+        CHECK(s.take(PF_DRIVER_POOL_BYTES));
+        for (unsigned i = 0; i < PF_CLIENTS; ++i) CHECK(s.take(PF_POOL_BYTES));
+        CHECK_EQ(s.space.used, 1 + PF_CLIENTS * 13);
+        std::vector<uint64_t> buffers;
+        while (const uint64_t at = buffers.size() < 64 ? s.take(64 * mib) : 0) buffers.push_back(at);
+        CHECK_EQ(buffers.size(), 51);
+        CHECK_EQ(s.longest(), 6 * mib);
+        s.give(buffers.back(), 64 * mib);
+        for (unsigned i = 0; i < PF_CLIENTS; ++i) CHECK(s.take(6 * mib));   // and every process's heap can still grow
+        CHECK(s.ok);
+    }
+    {   // One request: at most the whole range. Absolute alignment to the request's size, first fit at the top.
+        Space s;
+        for (const uint64_t bytes : {uint64_t(0), uint64_t(PF_IOVA_BYTES + 1), uint64_t(UINT64_MAX)}) CHECK_EQ(s.take(bytes), 0);
+        CHECK_EQ(s.take(1024 * mib), 0xc0000000);
+        s.give(0xc0000000, 1024 * mib);
+        CHECK_EQ(s.space.used, 0);
+        const uint64_t top = s.take(2 * mib), large = s.take(700 * mib);
+        CHECK_EQ(top, 0xffe00000);
+        CHECK_EQ(large, 0xc0000000);
+        const uint64_t odd = s.take(260 * mib);
+        CHECK_EQ(odd, 0xa0000000);
+        CHECK_EQ(odd % (512 * mib), 0);
+        CHECK(s.ok);
+        Space full;
+        CHECK_EQ(full.take(3072 * mib), 0x40000000);    // 2048-block alignment has no place; the unaligned fallback fits
+    }
+    Space s;                                            // random churn: refused exactly when no run is long enough
+    uint32_t random = 1;
+    unsigned refused = 0, placed = 0;
+    bool exact = true;
+    std::vector<std::pair<uint64_t, uint64_t>> live;
+    for (unsigned step = 0; step < 20000; ++step) {
+        random = random * 1664525u + 1013904223u;
+        if (live.size() > 40 || (live.size() && random >> 30 == 3)) {
+            const size_t i = (random >> 8) % live.size();
+            s.give(live[i].first, live[i].second);
+            live.erase(live.begin() + ptrdiff_t(i));
+        } else {
+            const uint64_t bytes = 1 + (random >> 4) % (200u << 20), longest = s.longest();
+            const uint64_t base = s.take(bytes);
+            exact &= (base != 0) == (bytes <= longest);
+            if (base) live.push_back({base, bytes}), ++placed;
+            else ++refused;
+        }
+        CHECK(s.ok);
+    }
+    CHECK(exact);
+    CHECK(refused > 1000 && placed > 1000);
+    for (const auto &r : live) s.give(r.first, r.second);
+    CHECK_EQ(s.space.used, 0);
+    CHECK_EQ(s.take(1024 * mib), 0xc0000000);           // nothing was lost
+    CHECK(s.ok);
+
+}
+
+// ---- the DSP address arithmetic ----
 static void bank(void)
 {
-    // bank << 32 | physical, masked to 32 bits below; the carve-out's own address round-trips.
+    // bank << 32 | the address in the bank's 32-bit space
     CHECK_EQ(pf_dsp_addr(1, 0x9d201000), 0x19d201000ull);
     CHECK_EQ(pf_dsp_addr(3, 0x12345678), 0x312345678ull);
-    CHECK_EQ(pf_dsp_addr(1, 0x100001000ull), 0x100001000ull);   // a sub-4 GiB mask is the caller's duty
+    CHECK_EQ(pf_dsp_addr(1, 0x100001000ull), 0x100001000ull);
     CHECK_EQ(pf_page_floor(0x19d20abc), 0x19d20000ull);
     CHECK_EQ(pf_page_floor(0x1000), 0x1000ull);
     CHECK_EQ(pf_page_span(0x19d20abc, 1), 0x1000ull);
@@ -171,19 +519,6 @@ static void bank(void)
     CHECK_EQ(pf_ctx_id(PF_CTX_SENTINEL), 0xab);   // the sentinel never decodes to a real id/pd shape we use
     CHECK_EQ(PF_MSG_BYTES, 40);
     CHECK_EQ(PF_RSP_BYTES, 16);
-    uint8_t notice[32] = {};
-    pf_put64(notice, PF_CTX_SENTINEL);
-    pf_put32(notice + 8, 4);          // status notification
-    pf_put32(notice + 12, 1);         // the shared PD's client id
-    pf_put32(notice + 16, 1);         // exited
-    CHECK(pf_pd_exit_notice(notice, PF_PD_NOTICE_BYTES, 1));
-    CHECK(pf_pd_exit_notice(notice, sizeof notice, 1));
-    CHECK(!pf_pd_exit_notice(notice, PF_RSP_BYTES, 1));
-    CHECK(!pf_pd_exit_notice(notice, sizeof notice, 2));
-    pf_put32(notice + 16, 0);         // PD came up
-    CHECK(!pf_pd_exit_notice(notice, sizeof notice, 1));
-    pf_put32(notice + 16, 2);         // force-kill status alone does not prove exit
-    CHECK(!pf_pd_exit_notice(notice, sizeof notice, 1));
     // the wire constants
     CHECK_EQ(PF_INIT_HANDLE, 1);
     CHECK_EQ(PF_DSP_UTILITIES_HANDLE, 2);
@@ -299,6 +634,20 @@ static void wire(void)
     CHECK_EQ(pf_get64(payload + 16), dsp + 512 + 128);   // rpra[1].pv: the second arg's slot
     CHECK_EQ(pf_get64(payload + 48 + 16), dsp);   // pages[1].addr: the pv's page floor
 
+    // Direct user copies and the driver's kernel args must produce identical payloads, including the padding.
+    uint8_t slotBytes[1024];
+    memset(slotBytes, 0xcd, sizeof slotBytes);
+    PfWireArg slots[] = {{0, nullptr, 5, 0, 0}, {0, nullptr, 8, 0, 1}};
+    CHECK_S(pf_wire_layout(slotBytes, used3 - 1, dsp, slots, 2, pf_sc(6, 1, 1)), -2);
+    CHECK_EQ(pf_wire_layout(slotBytes, used3, dsp, slots, 2, pf_sc(6, 1, 1)), used3);
+    CHECK(slots[0].bytes == slotBytes + 512 && slots[1].bytes == slotBytes + 640);
+    memcpy(slotBytes + 512, text, sizeof text);
+    CHECK(!memcmp(slotBytes, payload, used3));
+    CHECK_EQ(slotBytes[used3], 0xcd);
+    // An untrusted reply cannot redirect a copy by rewriting a remote pointer.
+    pf_put64(slotBytes + 16, UINT64_MAX);
+    CHECK(slots[1].bytes == slotBytes + 640);
+
     // a mapped arg: the buffer's DSP address in pv and pages, nothing copied
     PfWireArg mapped[1] = {{pf_dsp_addr(1, 0x9d210000), nullptr, 0x2000, 1, 0}};
     const int64_t used4 = pf_wire_build(payload, sizeof payload, dsp, mapped, 1, pf_sc(6, 1, 0));
@@ -328,7 +677,7 @@ static void wire(void)
     CHECK_S(pf_wire_build(payload, 512, dsp, big, 1, pf_sc(6, 1, 0)), -2);
     big[0].length = UINT64_MAX;
     CHECK_S(pf_wire_build(payload, sizeof payload, dsp, big, 1, pf_sc(6, 1, 0)), -2);
-    PfWireArg wrongbank[1] = {{pf_dsp_addr(2, 0x1000), nullptr, 16, 1, 0}};
+    PfWireArg wrongbank[1] = {{pf_dsp_addr(9, 0x1000), nullptr, 16, 1, 0}};   // there is no compute-cb@9 on the CDSP
     CHECK_S(pf_wire_build(payload, sizeof payload, dsp, wrongbank, 1, pf_sc(6, 1, 0)), -4);
     PfWireArg nodsp[1] = {{0, nullptr, 16, 1, 0}};
     CHECK_S(pf_wire_build(payload, sizeof payload, dsp, nodsp, 1, pf_sc(6, 1, 0)), -4);
@@ -444,7 +793,7 @@ static void invoke_option(void)
     // never an option, for every n.
     for (uint32_t n = 0; n <= 32; ++n) {
         fill(n);
-        CHECK_EQ(pf_invoke_option(16 + 32 * 24, n, s, &ms), 0);
+        CHECK_EQ(pf_invoke_option(16 + 32 * 24, n, s, &ms, nullptr), 0);
         CHECK_EQ(ms, 12345);                        // untouched
     }
     // the option: present exactly when the structure is the header, the args and its 8 bytes, read after the args
@@ -455,16 +804,24 @@ static void invoke_option(void)
         pf_put32(opt, 0);
         pf_put32(opt + 4, 0);
         ms = 12345;
-        CHECK_EQ(pf_invoke_option(with, n, s, &ms), 1);   // pad2 12-19: n=1 (wait_signal) answered -1 here
+        CHECK_EQ(pf_invoke_option(with, n, s, &ms, nullptr), 1);   // pad2 12-19: n=1 (wait_signal) answered -1 here
         CHECK_EQ(ms, 0);                            // 0: the wait has no limit
         pf_put32(opt, 4000);
-        CHECK_EQ(pf_invoke_option(with, n, s, &ms), 1);
+        CHECK_EQ(pf_invoke_option(with, n, s, &ms, nullptr), 1);
         CHECK_EQ(ms, 4000);
         pf_put32(opt + 4, 1);
-        CHECK_EQ(pf_invoke_option(with, n, s, &ms), -1);   // the flags word is reserved
-        CHECK_EQ(pf_invoke_option(with + 4, n, s, &ms), 0);   // a longer structure: no option
-        CHECK_EQ(pf_invoke_option(with - 4, n, s, &ms), 0);   // padding after the args: no option
-        CHECK_EQ(pf_invoke_option(16 + (uint64_t)n * 24 - 1, n, s, &ms), -1);   // too short for the args
+        CHECK_EQ(pf_invoke_option(with, n, s, &ms, nullptr), -1);   // the flags word is reserved
+        CHECK_EQ(pf_invoke_option(with + 4, n, s, &ms, nullptr), 0);   // a longer structure: no option
+        uint64_t handles = ~0ull;
+        CHECK_EQ(pf_invoke_option(with + 8, n, s, &ms, &handles), 0);  // untagged extension
+        CHECK_EQ(handles, 0);
+        const PfDspInvokeIndirect indirect = {12, PF_INVOKE_INDIRECT, (1ull << 63) | 1};
+        memcpy(opt, &indirect, sizeof indirect);
+        CHECK_EQ(pf_invoke_option(with + 8, n, s, &ms, &handles), 1);
+        CHECK_EQ(handles, indirect.handles);
+        CHECK_EQ(ms, 12);
+        CHECK_EQ(pf_invoke_option(with - 4, n, s, &ms, nullptr), 0);   // padding after the args: no option
+        CHECK_EQ(pf_invoke_option(16 + (uint64_t)n * 24 - 1, n, s, &ms, nullptr), -1);   // too short for the args
     }
     // dspqueue's wait_signal exactly as the port sends it: sc MAKE(0, 6, 0, 1), one 4-byte output on the stack,
     // timeout 0 (48 bytes)
@@ -472,13 +829,13 @@ static void invoke_option(void)
     pf_put32(s + 40, 0);
     pf_put32(s + 44, 0);
     ms = 7;
-    CHECK_EQ(pf_invoke_option(48, 1, s, &ms), 1);
+    CHECK_EQ(pf_invoke_option(48, 1, s, &ms, nullptr), 1);
     CHECK_EQ(ms, 0);
     fill(33);
-    CHECK_EQ(pf_invoke_option(16 + 32 * 24 + 8, 33, s, &ms), -1);   // over the kernel's arg bound
-    CHECK_EQ(pf_invoke_option(16 + 32 * 24 + 8, 33, s, nullptr), -1);
+    CHECK_EQ(pf_invoke_option(16 + 32 * 24 + 8, 33, s, &ms, nullptr), -1);   // over the kernel's arg bound
+    CHECK_EQ(pf_invoke_option(16 + 32 * 24 + 8, 33, s, nullptr, nullptr), -1);
     fill(0);
-    CHECK_EQ(pf_invoke_option(16, 0, s, nullptr), 0);
+    CHECK_EQ(pf_invoke_option(16, 0, s, nullptr, nullptr), 0);
     // mem_map's request (the mainline fastrpc_req_mem_map): the fd is the buffer's handle, the flags are the
     // caller's and reach the DSP as they are (2 MAP_FD, 3 MAP_FD_DELAYED, 0x103 its extended form, 16 NOMAP), and
     // the page is the buffer's own DSP address with the asked length's span.
@@ -517,7 +874,7 @@ static void invoke_option(void)
 static void dispatch_table(void)
 {
     struct Entry { int id; };
-    const Entry table[PF_UC_METHOD_COUNT] = {{0}, {1}, {2}, {3}, {4}, {5}, {6}, {-7}, {8}, {9}};
+    const Entry table[PF_UC_METHOD_COUNT] = {{0}, {1}, {2}, {3}, {4}, {5}, {6}, {-7}, {8}, {9}, {10}, {11}};
     for (uint32_t sel = 0; sel < PF_UC_METHOD_COUNT; ++sel) {
         const Entry *e = pf_uc_dispatch_entry(table, PF_UC_METHOD_COUNT, sel);
         if (sel == PF_UC_SEL_RESERVED7) { CHECK_EQ(e == nullptr, true); continue; }
@@ -532,296 +889,69 @@ static void dispatch_table(void)
     CHECK_EQ(pf_uc_dispatch_entry(table, PF_UC_METHOD_COUNT, PF_UC_SEL_MEM_UNMAP)->id, 9);
     CHECK_EQ(PF_UC_SEL_MEM_MAP, 8u);                // the userland's numbers (cdsprpc_darwin.h)
     CHECK_EQ(PF_UC_SEL_MEM_UNMAP, 9u);
+    CHECK_EQ(PF_UC_SEL_END_PROCESS, 10u);
+    CHECK_EQ(PF_UC_SEL_IMPORT, 11u);
+    CHECK_EQ(pf_uc_dispatch_entry(table, PF_UC_METHOD_COUNT, PF_UC_SEL_IMPORT)->id, 11);
 }
 
-// ---- the Step 78 review's three: the owner's death ends the wait, a closing client keeps MEM_MAP pages, and a
-// second wait-form invoke on one connection is served ----
+// ---- a client's wait: the owner's death ends it (Step 78 and 79 reviews) ----
 static void owner_death_wait(void)
 {
-    // The slice rule. A reply (woken) never ends it by itself; a timed-out or interrupted slice ends it on the abort
-    // word, the driver's stop or the owner's death; a signal's interruption (owner alive) keeps it waiting.
-    CHECK_EQ(pf_wait_slice_ends(PF_SLICE_WOKEN, true, true, true), false);
-    CHECK_EQ(pf_wait_slice_ends(PF_SLICE_TIMED_OUT, false, false, false), false);
-    CHECK_EQ(pf_wait_slice_ends(PF_SLICE_TIMED_OUT, true, false, false), true);
-    CHECK_EQ(pf_wait_slice_ends(PF_SLICE_TIMED_OUT, false, true, false), true);
-    CHECK_EQ(pf_wait_slice_ends(PF_SLICE_TIMED_OUT, false, false, true), true);
-    CHECK_EQ(pf_wait_slice_ends(PF_SLICE_INTERRUPTED, false, false, true), true);    // the review's P1 shape
-    CHECK_EQ(pf_wait_slice_ends(PF_SLICE_INTERRUPTED, false, false, false), false);
-    CHECK_EQ(pf_wait_slice_ends(PF_SLICE_INTERRUPTED, true, false, false), true);
-
-    // The failing shape end to end: a dspqueue receive thread parked in an unlimited wait on an idle queue (the DSP
-    // never answers); its process is killed after 3 slices, clientClose never arrives (XNU delivers it only after
-    // the dying task's threads are gone). The wait must end at the first slice after the kill, as a timeout (the
-    // DETACH path), not run until the loop's safety bound.
-    const uint64_t ctx = 0x1234;
-    PfReply reply{ctx, 0, false};
-    const uint32_t abortWord = 0;
-    unsigned slices = 0;
-    bool killed = false;
-    const int err = reply.wait([] {return true;}, [] {return false;}, [&] {
-        ++slices;
-        if (slices == 3) killed = true;
-        if (slices > 1000) return true;                          // the test's own bound, never the driver's
-        const PfSliceWake wake = killed ? PF_SLICE_INTERRUPTED : PF_SLICE_TIMED_OUT;
-        return pf_wait_slice_ends(wake, abortWord != 0, false, killed);
-    });
-    CHECK_EQ(err, ETIMEDOUT);
-    CHECK_EQ(slices, 3u);
-    // A late reply still wins over the owner's death in the same slice (the reply is published under the lock).
-    PfReply late{ctx, 0, false};
-    CHECK_EQ(late.wait([] {return true;}, [] {return false;}, [&] {
-        late.complete(ctx, 5);
-        return pf_wait_slice_ends(PF_SLICE_INTERRUPTED, false, false, true);
-    }), 0);
-    CHECK_EQ(late.value, 5);
-
-    // Step 79 review P1: a finite limit (a large one: 1e9 ticks away) with the owner killed after 3 slices ends at the
-    // fourth slice, not at the limit; each slice is capped at the deadline; a deadline passed in a quiet slice expires
-    // the wait (ETIMEDOUT), while a reply in that slice still wins.
+    // The slice rule: a wakeup never ends the wait by itself; a timed-out or interrupted slice ends it when the owner is
+    // gone; a signal's interruption (owner alive) keeps it waiting.
+    CHECK_EQ(pf_wait_slice_ends(PF_SLICE_WOKEN, true), false);
+    CHECK_EQ(pf_wait_slice_ends(PF_SLICE_TIMED_OUT, false), false);
+    CHECK_EQ(pf_wait_slice_ends(PF_SLICE_TIMED_OUT, true), true);
+    CHECK_EQ(pf_wait_slice_ends(PF_SLICE_INTERRUPTED, true), true);    // the review's P1 shape
+    CHECK_EQ(pf_wait_slice_ends(PF_SLICE_INTERRUPTED, false), false);
+    // Each slice is capped at the caller's own deadline.
     CHECK_EQ(pf_wait_slice_deadline(500, true, 1000000000ull), 500u);
     CHECK_EQ(pf_wait_slice_deadline(500, true, 200), 200u);
     CHECK_EQ(pf_wait_slice_deadline(500, false, 0), 500u);
-    CHECK_EQ(pf_wait_slice_expired(false, true, 999, 1000), false);
-    CHECK_EQ(pf_wait_slice_expired(false, true, 1000, 1000), true);
-    CHECK_EQ(pf_wait_slice_expired(false, false, 5000, 0), false);
-    CHECK_EQ(pf_wait_slice_expired(true, true, 0, 1000), true);
-    {
-        PfReply finite{ctx, 0, false};
-        uint64_t now = 0;
-        const uint64_t limit = 1000000000ull;
-        unsigned n = 0;
-        bool dead = false;
-        CHECK_EQ(finite.wait([] {return true;}, [] {return false;}, [&] {
-            ++n;
-            if (n == 4) dead = true;
-            if (n > 1000) return true;
-            now = pf_wait_slice_deadline(now + 500, true, limit);
-            const PfSliceWake wake = dead ? PF_SLICE_INTERRUPTED : PF_SLICE_TIMED_OUT;
-            return pf_wait_slice_expired(pf_wait_slice_ends(wake, false, false, dead), true, now, limit);
-        }), ETIMEDOUT);
-        CHECK_EQ(n, 4u);
-        CHECK(now < limit);
-        PfReply quiet{ctx, 0, false};
-        now = 0; n = 0;
-        CHECK_EQ(quiet.wait([] {return true;}, [] {return false;}, [&] {
-            ++n;
-            if (n > 1000) return true;
-            now = pf_wait_slice_deadline(now + 500, true, 1200);
-            return pf_wait_slice_expired(pf_wait_slice_ends(PF_SLICE_TIMED_OUT, false, false, false), true, now, 1200);
-        }), ETIMEDOUT);
-        CHECK_EQ(n, 3u);
-        CHECK_EQ(now, 1200u);
-        PfReply answered{ctx, 0, false};
-        CHECK_EQ(answered.wait([] {return true;}, [] {return false;}, [&] {
-            answered.complete(ctx, 7);
-            return pf_wait_slice_expired(false, true, 1200, 1200);
-        }), 0);
-        CHECK_EQ(answered.value, 7);
-    }
+    CHECK_EQ(pf_wait_slice_deadline(500, false, 200), 500u);  // an unbounded idle listener has no artificial 1 ms poll
 
-    // The close's buffer rule: a MEM_MAP registration (dspqueue's state and queue buffers) is kept for the PD, with
-    // or without a remote-heap map; a remote-heap map alone goes back through INIT_MUNMAP; a plain buffer is freed.
-    CHECK_EQ(pf_uc_release_action(0, 1), PF_UC_RELEASE_KEEP);
-    CHECK_EQ(pf_uc_release_action(0xc0000000ull, 1), PF_UC_RELEASE_KEEP);
-    CHECK_EQ(pf_uc_release_action(0xc0000000ull, 0), PF_UC_RELEASE_MUNMAP);
-    CHECK_EQ(pf_uc_release_action(0, 0), PF_UC_RELEASE_FREE);
-
-    // The wait-form slots: dspqueue's receive thread holds the first for the life of the process; a second and a
-    // third caller are served (each with a scratch of its own), never refused, and never share the cached one.
-    PfUcWaitSlots slots = {false, 0};
-    CHECK_EQ(slots.acquire(), true);                 // receive thread: the cached scratch
-    CHECK_EQ(slots.acquire(), false);                // second caller: its own scratch
-    CHECK_EQ(slots.acquire(), false);
-    CHECK_EQ(slots.inFlight, 3u);
-    slots.release(false);
-    CHECK_EQ(slots.cachedBusy, true);                // the receive thread still holds the cached one
-    CHECK_EQ(slots.acquire(), false);
-    slots.release(false);
-    slots.release(false);
-    slots.release(true);
-    CHECK_EQ(slots.cachedBusy, false);
-    CHECK_EQ(slots.inFlight, 0u);
-    CHECK_EQ(slots.acquire(), true);                 // the cached scratch serves again once free
-    slots.release(true);
+    // The driver's loop with a clock of its own. LIMIT 0: none. The owner is killed after `kill` slices, 0: never. XNU closes
+    // the client only after the dying task's threads are gone, so the wait must end at the first slice after the kill.
+    const uint64_t ctx = 0x1234;
+    struct Waited {int rc; unsigned slices; uint64_t now;};
+    const auto wait = [&](PfReply &reply, uint64_t limit, unsigned kill, unsigned answer) {
+        Waited w{0, 0, 0};
+        int ended = 0;
+        w.rc = reply.wait([&] {return ended;}, [&] {
+            const bool dead = kill && ++w.slices >= kill;
+            if (!kill) ++w.slices;
+            if (w.slices > 1000) return true;                    // the test's own bound, never the driver's
+            w.now = pf_wait_slice_deadline(w.now + 500, limit != 0, limit);
+            if (w.slices == answer) reply.complete(ctx, 5);
+            if (pf_wait_slice_ends(dead ? PF_SLICE_INTERRUPTED : PF_SLICE_TIMED_OUT, dead)) ended = EINTR;
+            return limit && w.now >= limit;
+        });
+        return w;
+    };
+    PfReply reply{ctx, 0, false};
+    Waited w = wait(reply, 0, 3, 0);                              // dspqueue's receive thread on an idle queue
+    CHECK(w.rc == EINTR && w.slices == 3);
+    w = wait(reply, 1000000000ull, 4, 0);                         // not at the limit
+    CHECK(w.rc == EINTR && w.slices == 4);
+    w = wait(reply, 1200, 0, 0);
+    CHECK(w.rc == ETIMEDOUT && w.slices == 3 && w.now == 1200);
+    w = wait(reply, 1200, 3, 3);                                  // an answer in the last slice wins over both
+    CHECK(w.rc == 0 && reply.value == 5);
 }
 
-// ---- a client's leftovers on the shared PD (12-20, pad2 RAM boots 1 and 4: after a SIGKILLed dspqueue client the next
-// dspqueue_create answered 0x8000040e). PfUcRemoteTrack records what the client opened and created from its own
-// successful invokes; clientClose replays plan() and retains unproven registrations.
-static void remote_track(void)
+// A kext source file, for the contracts that only its text can show. Empty when it cannot be read, and then they fail.
+static std::string sourceText(const char *name)
 {
-    PfUcRemoteTrack t = {};
-    const char dq[] = "file:///libdspqueue_rpc_skel.so?dspqueue_rpc_skel_handle_invoke&_modver=1.0&_dom=cdsp";
-    const char htp[] = "file:///libggml-htp-v79.so?htp_iface_skel_handle_invoke&_modver=1.0";
-    uint32_t primIn[2] = {0, 256};
-    uint32_t rout[2] = {0, 0};
-    uint8_t dlerr[256] = {};
-    auto open = [&](const char *name, uint32_t handle, uint32_t err) {
-        primIn[0] = (uint32_t)strlen(name) + 1;
-        rout[0] = handle;
-        rout[1] = err;
-        const uint8_t *buf[4] = {(const uint8_t *)primIn, (const uint8_t *)name, (const uint8_t *)rout, dlerr};
-        const uint64_t len[4] = {8, strlen(name) + 1, 8, 256};
-        t.note(0, pf_sc(0, 2, 2), buf, len, 4);
-    };
-    auto close = [&](uint32_t handle, uint32_t err = 0) {
-        uint32_t in[2] = {handle, 256};
-        const uint8_t *buf[3] = {(const uint8_t *)in, (const uint8_t *)&err, dlerr};
-        const uint64_t len[3] = {8, 4, 256};
-        t.note(0, pf_sc(1, 1, 2), buf, len, 3);
-    };
-    auto create = [&](uint32_t handle, uint64_t id) {
-        uint8_t in[12] = {};
-        const uint8_t *buf[2] = {in, (const uint8_t *)&id};
-        const uint64_t len[2] = {12, 8};
-        t.note(handle, pf_sc(3, 1, 1), buf, len, 2);
-    };
-    auto destroy = [&](uint32_t handle, uint64_t id) {
-        const uint8_t *buf[1] = {(const uint8_t *)&id};
-        const uint64_t len[1] = {8};
-        t.note(handle, pf_sc(4, 1, 0), buf, len, 1);
-    };
-    PfUcRemoteTrack::Step s[16];
-    // the killed holder's shape: the dspqueue handle open, one queue created, nothing closed
-    open(dq, 2966832, 0);
-    create(2966832, 0x400000000ull);
-    CHECK(t.nHandles == 1 && t.handles[0].dspqueue && t.nQueues == 1);
-    uint32_t n = t.plan(s, 16);
-    CHECK(n == 3);
-    CHECK(s[0].kind == PfUcRemoteTrack::CANCEL && s[0].handle == 2966832);
-    CHECK(s[1].kind == PfUcRemoteTrack::DESTROY && s[1].id == 0x400000000ull);
-    CHECK(s[2].kind == PfUcRemoteTrack::CLOSE && s[2].handle == 2966832);
-    close(2966832, 0x8000040eu);
-    CHECK_EQ(t.nHandles, 1);
-    CHECK_EQ(t.nQueues, 1);
-
-    // A shared fake PD sees the old wait and queue even after the owning CPU client is gone.
-    // A second create returns the observed DSP error until the importer, wait, queue and interface are closed.
-    open(htp, 7000, 0);
-    bool imported = true, waiting = true, queue = true, state = true;
-    const auto nextCreate = [&] {return queue || state ? 0x8000040eu : 0;};
-    CHECK_EQ(nextCreate(), 0x8000040eu);
-    n = t.plan(s, 16);
-    CHECK_EQ(n, 4);
-    for (uint32_t i = 0; i < n; ++i) {
-        PfUcCloseCall call{};
-        call.build(s[i]);
-        CHECK_EQ(pf_uc_release_action(0, 1), PF_UC_RELEASE_KEEP);
-        if (!call.handle && call.sc == pf_sc(1, 1, 2)) {
-            CHECK_EQ(call.count, 3);
-            CHECK_EQ(call.args[0].length, 8);
-            CHECK_EQ(call.args[1].length, 4);
-            CHECK_EQ(call.args[2].length, 256);
-            CHECK(call.args[1].output && call.args[2].output);
-            const uint32_t h = pf_get32(call.args[0].bounce);
-            CHECK_EQ(pf_get32(call.args[0].bounce + 4), 256);
-            if (h == 7000) imported = false;
-            if (h == 2966832 && !queue && !waiting) state = false;
-        } else if (call.handle == 2966832 && call.sc == pf_sc(7, 0, 0)) {
-            CHECK_EQ(call.count, 0);
-            waiting = false;
-        } else if (call.handle == 2966832 && call.sc == pf_sc(4, 1, 0)) {
-            CHECK_EQ(call.count, 1);
-            CHECK_EQ(call.args[0].length, 8);
-            if (!waiting && !imported && pf_get64(call.args[0].bounce) == 0x400000000ull) queue = false;
-        } else {
-            CHECK(false);
-        }
-    }
-    CHECK_EQ(nextCreate(), 0);
-    close(7000);
-    // a proper close leaves nothing: destroy, then the remotectl close
-    destroy(2966832, 0x400000000ull);
-    CHECK(t.nQueues == 0);
-    close(2966832);
-    CHECK(t.nHandles == 0 && t.plan(s, 16) == 0);
-    // an HTP session (not a queue handle): only its close; a create-shaped call on it records no queue
-    open(htp, 7000, 0);
-    create(7000, 5);
-    CHECK(t.nHandles == 1 && !t.handles[0].dspqueue && t.nQueues == 0);
-    n = t.plan(s, 16);
-    CHECK(n == 1 && s[0].kind == PfUcRemoteTrack::CLOSE && s[0].handle == 7000);
-    // a failed open (dlerror code) and a handle 0 are not recorded; a repeated handle once; closing an unknown is a no-op
-    open(dq, 9000, 0x80000406u);
-    open(dq, 0, 0);
-    open(htp, 7000, 0);
-    close(4242);
-    CHECK(t.nHandles == 1);
-    // the queue rows go with their handle's close
-    open(dq, 11, 0);
-    create(11, 1);
-    create(11, 2);
-    close(11);
-    CHECK(t.nQueues == 0 && t.nHandles == 1);
-    // the tables' bounds: past them counted, never written out of range
-    PfUcRemoteTrack full = {};
-    t = full;
-    for (uint32_t h = 1; h <= PF_UC_TRACK_HANDLES + 3; ++h) open(dq, h, 0);
-    CHECK(t.nHandles == PF_UC_TRACK_HANDLES && t.dropped == 3);
-    for (uint64_t q = 1; q <= PF_UC_TRACK_QUEUES + 2; ++q) create(1, q);
-    CHECK(t.nQueues == PF_UC_TRACK_QUEUES && t.dropped == 5);
-    CHECK(t.plan(s, 16) == 16);   // the cap holds
-    // a mapped arg (nullptr) or a short reply records nothing
-    t = full;
-    const uint8_t *none[4] = {nullptr, nullptr, nullptr, nullptr};
-    const uint64_t lens[4] = {8, 8, 8, 8};
-    t.note(0, pf_sc(0, 2, 2), none, lens, 4);
-    CHECK(t.nHandles == 0);
-
-    // llama returns 0 from main with a started HTP importer, a live queue and a parked receive thread.
-    // The next llama session uses the same DSP PD. Its queue init fails while any old state survives.
-    bool pdQueueState = false;
-    for (uint64_t session = 1; session <= 2; ++session) {
-        auto nextInit = [&] {return pdQueueState ? 0x8000040eu : 0;};
-        CHECK_EQ(nextInit(), 0);
-        pdQueueState = true;
-        t = {};
-        constexpr uint32_t queueHandle = 2966832, htpHandle = 7000;
-        const uint64_t queueId = 0x400000000ull + session;
-        open(dq, queueHandle, 0);
-        create(queueHandle, queueId);
-        t.noteWait(queueHandle, pf_sc(6, 0, 1));
-        open(htp, htpHandle, 0);
-        uint8_t start[48] = {};
-        const uint8_t *const startArgs[] = {start};
-        const uint64_t startLengths[] = {sizeof start};
-        pf_put64(start + 8, queueId);
-        t.note(htpHandle, pf_sc(2, 1, 0), startArgs, startLengths, 1);
-
-        // Task exit removes the CPU owner. The DSP never sees a userland stop, destroy, or close.
-        bool processing = true, htpOpen = true, waiting = true, queue = true;
-        CHECK_EQ(nextInit(), 0x8000040eu);
-        n = t.plan(s, 16);
-        CHECK_EQ(n, 5);
-        uint32_t teardownFailures = 0;
-        for (uint32_t i = 0; i < n; ++i) {
-            PfUcCloseCall call{};
-            call.build(s[i]);
-            if (call.handle == htpHandle && call.sc == pf_sc(3, 0, 0) && call.count == 0) {
-                processing = false;
-            } else if (call.handle == 0 && call.sc == pf_sc(1, 1, 2) && call.count == 3) {
-                const uint32_t target = pf_get32(call.args[0].bounce);
-                if (target == htpHandle && !processing) htpOpen = false;
-                else if (target == queueHandle && !queue && !waiting) pdQueueState = false;
-                else ++teardownFailures;
-            } else if (call.handle == queueHandle && call.sc == pf_sc(7, 0, 0) && call.count == 0) {
-                waiting = false;
-            } else if (call.handle == queueHandle && call.sc == pf_sc(4, 1, 0) && call.count == 1 &&
-                       pf_get64(call.args[0].bounce) == queueId && !processing && !htpOpen && !waiting) {
-                queue = false;
-            } else {
-                ++teardownFailures;
-            }
-        }
-        CHECK_EQ(teardownFailures, 0);
-        CHECK_EQ(nextInit(), 0);
-        CHECK_EQ(pf_uc_release_action(0, 1, t.mayUnmap(teardownFailures)), PF_UC_RELEASE_MEMUNMAP);
-        CHECK_EQ(pf_uc_release_action(0, 1, t.mayUnmap(teardownFailures + 1)), PF_UC_RELEASE_KEEP);
-        t.note(htpHandle, pf_sc(3, 0, 0), nullptr, nullptr, 0);
-        CHECK_EQ(t.plan(s, 16), 4);  // an explicit HTP stop needs no second stop
-        t.noteWait(htpHandle, pf_sc(5, 1, 0));
-        CHECK_EQ(pf_uc_release_action(0, 1, t.mayUnmap(0)), PF_UC_RELEASE_KEEP);
-    }
+    std::string path = __FILE__, text;
+    path = path.substr(0, path.find_last_of('/') + 1) + "../" + name;
+    FILE *f = fopen(path.c_str(), "r");
+    CHECK(f != nullptr);
+    if (!f) return text;
+    char chunk[4096];
+    size_t got;
+    while ((got = fread(chunk, 1, sizeof chunk, f)) > 0) text.append(chunk, got);
+    fclose(f);
+    return text;
 }
 
 // ---- IOKit's default locking (pad2 12-19 RAM boot 3, a spindump): XNU puts every external method under the
@@ -830,16 +960,7 @@ static void remote_track(void)
 // user client must opt out in initWithTask (read right after newUserClient). A source contract: XNU is not on the host.
 static void default_locking_off(void)
 {
-    std::string path = __FILE__;
-    path = path.substr(0, path.find_last_of('/') + 1) + "../PianoFastrpcUserClient.cpp";
-    FILE *f = fopen(path.c_str(), "r");
-    CHECK(f != nullptr);
-    if (!f) return;
-    std::string text;
-    char chunk[4096];
-    size_t got;
-    while ((got = fread(chunk, 1, sizeof chunk, f)) > 0) text.append(chunk, got);
-    fclose(f);
+    const std::string text = sourceText("PianoFastrpcUserClient.cpp");
     const size_t init = text.find("PianoFastrpcUserClient::initWithTask(task_t owningTask");
     const size_t end = init == std::string::npos ? init : text.find("\n}\n", init);
     CHECK(init != std::string::npos && end != std::string::npos);
@@ -848,55 +969,16 @@ static void default_locking_off(void)
     CHECK(body.find("setProperty(kIOUserClientDefaultLockingKey, kOSBooleanFalse)") != std::string::npos);
     // and nothing turns it back on
     CHECK(text.find("kIOUserClientDefaultLockingKey, kOSBooleanTrue") == std::string::npos);
-    // (12-20) the leftovers' cleanup is wired: clientClose runs closeRemote before the buffers go, and the ordinary
-    // invoke records what succeeded (remote_track tests what they do)
+    // A close ends the client's process and only then lets the object go.
     const size_t close = text.find("IOReturn PianoFastrpcUserClient::clientClose() {");
-    const size_t closeEnd = close == std::string::npos ? close : text.find("\n}\n", close);
-    CHECK(close != std::string::npos && closeEnd != std::string::npos);
-    if (close != std::string::npos && closeEnd != std::string::npos) {
-        const std::string c = text.substr(close, closeEnd - close);
-        const size_t cr = c.find("const bool remoteQuiesced = closeRemote();");
-        const size_t rb = c.find("pf_uc_release_buffers(this, remoteQuiesced);");
-        CHECK(cr != std::string::npos && rb != std::string::npos && cr < rb);
-    }
-    CHECK(text.find("if (!rc && !out.retval) noteRemote(self->fRemote, in, scratch);") != std::string::npos);
-}
-
-static void wait_send_order()
-{
-    std::string path = __FILE__;
-    path = path.substr(0, path.find_last_of('/') + 1) + "../PianoFastrpc.cpp";
-    FILE *f = fopen(path.c_str(), "r");
-    CHECK(f != nullptr);
-    if (!f) return;
-    std::string text;
-    char chunk[4096];
-    size_t got;
-    while ((got = fread(chunk, 1, sizeof chunk, f)) > 0) text.append(chunk, got);
-    fclose(f);
-    const auto send = text.find("const int sent = !closed && channelReady() ? piano_cdsp_glink_send");
-    const auto lock = text.rfind("if (abort) IOLockLock(gUserLock);", send);
-    const auto check = text.rfind("const bool closed = abort && __atomic_load_n(abort, __ATOMIC_ACQUIRE);", send);
-    const auto unlock = text.find("if (abort) IOLockUnlock(gUserLock);", send);
-    const auto wait = text.find("err = reply.wait(", send);
-    CHECK(lock < check && check < send && send < unlock && unlock < wait && wait != std::string::npos);
-    CHECK(text.find("wired = allocateDma(size, range);") != std::string::npos);
-    CHECK(text.find("if (allocation) returnDma(allocation, backing.bytes);") != std::string::npos);
-    CHECK(text.find("const bool released = acknowledged || gPdExitNotified;") != std::string::npos);
-    CHECK(text.find("if (!gRetirePool || gPool.used_bytes)") != std::string::npos);
-    CHECK(text.find("if (idle) releaseIdlePool();") != std::string::npos);
-    const auto release = text.find("void pf_uc_release_buffers(");
-    const auto unmap = text.find("pf_uc_memunmap(owner, handle, buffer.mapFdVa, &dspStatus)", release);
-    const auto keep = text.find("continue;", unmap);
-    const auto freeBuffer = text.find("pf_uc_free_buffer(owner, handle);", release);
-    CHECK(release < unmap && unmap < keep && keep < freeBuffer && freeBuffer != std::string::npos);
+    CHECK(close != std::string::npos && text.find("pf_uc_close(", close) < text.find("\n}\n", close));
 }
 
 // ---- the pool's lifetime ----
 static void pool(void)
 {
     PfPool p;
-    pf_pool_init(&p, 0x9d200000, 0x1900000);
+    pf_pool_init(&p, 0x9d200000, 0, 0x1900000);
     CHECK_EQ(p.free[0].len, 0x1900000ull);
     // two allocations: the serve arena 128 KiB, then 4 KiB; page-rounded sizes
     uint64_t b1 = 0, b2 = 0;
@@ -928,7 +1010,7 @@ static void pool(void)
     // exhaustion and the error paths
     CHECK_S(pf_pool_alloc(&p, 0x1900001, &whole), -3);
     CHECK_S(pf_pool_alloc(&p, 0, &whole), -2);
-    pf_pool_init(&p, 0x1000, 0x1000);
+    pf_pool_init(&p, 0x1000, 0, 0x1000);
     CHECK_S(pf_pool_alloc(&p, 0x2000, &whole), -3);
     CHECK_S(pf_pool_alloc(&p, 0x1000, &whole), 0);
     CHECK_S(pf_pool_alloc(&p, 0x1000, &whole), -1);
@@ -937,7 +1019,7 @@ static void pool(void)
     CHECK_S(pf_pool_free(&p, 0, 0x1000), -1);             // double free refused
     CHECK_S(pf_pool_free(&p, 0x500, 0x1000), -1);         // misaligned/unknown refused
     // the free-list's capacity
-    pf_pool_init(&p, 0, 0x400000);
+    pf_pool_init(&p, 0, 0, 0x400000);
     uint64_t off[PF_POOL_MAX_BLOCKS];
     unsigned made;
     for (made = 0; made < PF_POOL_MAX_BLOCKS; ++made) {
@@ -950,65 +1032,686 @@ static void pool(void)
     CHECK_EQ(p.blocks, 1);                                 // full coalescing back to one block
     CHECK_EQ(p.used_bytes, 0);
     // the high water mark
-    pf_pool_init(&p, 0, 0x100000);
+    pf_pool_init(&p, 0, 0, 0x100000);
     const int64_t x = pf_pool_alloc(&p, 0x80000, nullptr);
     CHECK(x >= 0);
     CHECK_EQ(p.high_water, 0x80000ull);
 }
 
-static void user_dma_growth()
+// ---- the DSP's memory, run: PianoFastrpcDma.cpp over the shim's pages and SMMU ----
+void pf_dma_unconfirmed()
 {
-    PfPool handoff{};
-    pf_pool_init(&handoff, 0xd1000000, PF_POOL_BYTES);
-    CHECK(pf_pool_alloc(&handoff, 0x1630000, nullptr) >= 0);  // the measured 22.2 MiB high water
+    dmashim::rule(!dmashim::lockHeld, "pf_dma_unconfirmed() under the lock");
+    ++dmashim::unconfirmed;
+}
+struct DmaState {
+    size_t objects = dmashim::objects.size(), wired = dmashim::wired.size(), tables = dmashim::smmu.dram.size();
+    uint64_t bytes = pf_dma_facts().bytes;
+    unsigned blocks = pf_dma_facts().blocks;
+    bool operator==(const DmaState &) const = default;
+};
+// Every page of the buffer, as the DSP reaches it: its own, and wired.
+static bool dma_reads_whole(PfBufferMemory *b, uint16_t sid = PF_STREAM_PRIMARY)
+{
+    for (uint64_t o = 0; o < b->bytes(); o += 4096) {
+        const uint64_t pa = dmashim::smmu.access(sid, b->dsp() + o);
+        if (!pa || pa != b->getPhysicalSegment(o, nullptr, 0) || !dmashim::wired.count(pa)) return false;
+    }
+    return true;
+}
+static size_t said(const char *text)
+{
+    size_t n = 0;
+    for (size_t at = 0; (at = dmashim::log.find(text, at)) != std::string::npos; ++at) ++n;
+    return n;
+}
+static void dma_start(uint64_t ram = 24717201408ull)        // pad2's hw.memsize
+{
+    dmashim::smmu = SmmuModel{};
+    dmashim::log.clear();
+    dmashim::unconfirmed = 0;
+    CHECK(pf_dma_init(ram));
+}
+static void dma_run()
+{
+    using namespace fastrpcsmmu;
+    SmmuModel &m = dmashim::smmu;
+    char text[512];
+    PfDmaFacts facts;
+    {   // two buffers and the arena: mapped over scattered pages, reached by every stream, and all of it back at the end
+        dma_start();
+        facts = pf_dma_facts();
+        pf_dma_state_text(text, sizeof text, &facts);
+        CHECK(!strcmp(text, "dma off\n"));
+        const DmaState empty;
+        CHECK_EQ(pf_dma_start(), 0);
+        CHECK_EQ(said("translate through bank 81"), 1);
+        CHECK_EQ(said("SCTLR 0x127, ACTLR 0x303"), PF_CLIENTS);      // HUPCF kept, ASIDPNE dropped: every bank
+        CHECK_EQ(said("translate through bank "), PF_CLIENTS);
+        const DmaState idle;
+        CHECK_EQ(idle.bytes, PF_CLIENTS * kRootPages * kPage);
+        CHECK_EQ(idle.objects, empty.objects + PF_CLIENTS);  // one root table per compute-cb bank
+        CHECK_EQ(pf_dma_facts().banks, PF_CLIENTS);
+        PfBufferMemory *arena = PfBufferMemory::make(PF_POOL_BYTES, true), *a = PfBufferMemory::make(24989696);
+        CHECK(arena && a);
+        CHECK(arena->getBytesNoCopy() && !a->getBytesNoCopy());
+        CHECK_EQ(arena->iova, 0xfe000000);
+        for (const uint16_t sid : kStream) CHECK(dma_reads_whole(a, sid));
+        CHECK(dma_reads_whole(arena));
+        facts = pf_dma_facts();
+        pf_dma_state_text(text, sizeof text, &facts);
+        CHECK(!strcmp(text, "dma bytes=51511296 high=51511296 limit=18537897984 failed=0 no_address=0 maps=2 unmaps=0 blocks=25\n"
+                            "smmu bank=81 banks=10 faults=0 fsr=0 fsynr0=0 fault_address=0\n"));
+        a->retain();                                         // a CPU mapping outlives the handle
+        a->release();
+        CHECK(dma_reads_whole(a));
+        const uint64_t run = a->iova;
+        a->release();
+        CHECK_EQ(m.access(PF_STREAM_PRIMARY, pf_dsp_addr(PF_BANK, run)), 0);   // the TLB entry is gone too
+        a = PfBufferMemory::make(24989696);
+        CHECK(a && a->iova == run && dma_reads_whole(a));    // the same addresses, other pages
+        a->release();
+        arena->release();
+        CHECK(DmaState{} == idle);
+        facts = pf_dma_facts();
+        CHECK(facts.maps == 3 && facts.unmaps == 3 && facts.failed == 0 && facts.high == 51511296);
+    }
+    for (const bool hupcf : {true, false}) {   // a write-back after the unmap: the bank goes on, the fault is told once
+        dma_start();
+        m.sctlrBits &= hupcf ? ~0u : ~kSctlrHupcf;
+        CHECK_EQ(pf_dma_start(), 0);
+        PfBufferMemory *keep = PfBufferMemory::make(1 << 20), *gone = PfBufferMemory::make(4096);
+        const uint64_t late = pf_dsp_addr(PF_BANK, gone->iova);
+        gone->release();
+        CHECK_EQ(m.access(PF_STREAM_ALT1, late), 0);
+        CHECK_EQ(dma_reads_whole(keep), hupcf);
+        for (int invoke = 0; invoke < 3; ++invoke) pf_dma_check_fault();
+        CHECK(dma_reads_whole(keep));
+        CHECK_EQ(said("SMMU fault: fsr 0x2 fsynr0 0x11"), 1);
+        facts = pf_dma_facts();
+        pf_dma_state_text(text, sizeof text, &facts);
+        CHECK(strstr(text, "smmu bank=81 banks=10 faults=1 fsr=0x2 fsynr0=0x11 fault_address=0x1ffc00000\n"));   // still readable
+        CHECK_EQ(m.access(PF_STREAM_ALT1, late), 0);         // the next one is a new fault: an unmap finds it
+        keep->release();
+        CHECK_EQ(said("SMMU fault:"), 2);
+        CHECK_EQ(pf_dma_facts().faults, 2);
+        m.access(PF_STREAM_ALT1, late);
+        CHECK_EQ(pf_dma_facts().faults, 3);                  // ... and so does the state text
+        CHECK_EQ(m.reg[SmmuModel::cb(81) + kFsr], 0);
+    }
+    {   // the SMMU does not confirm an unmap: the pages, the charge and the addresses stay, whatever comes after
+        dma_start();
+        CHECK_EQ(pf_dma_start(), 0);
+        PfBufferMemory *a = PfBufferMemory::make(5 << 20);
+        CHECK(dma_reads_whole(a));                           // the TLB holds every page
+        const uint64_t run = a->iova, pa = a->getPhysicalSegment(0, nullptr, 0);
+        const DmaState held;
+        m.syncs = false;
+        a->release();
+        CHECK_EQ(dmashim::unconfirmed, 1);
+        CHECK(DmaState{} == held);
+        CHECK_EQ(m.access(PF_STREAM_PRIMARY, pf_dsp_addr(PF_BANK, run)), pa);   // reachable, so still ours
+        CHECK(dmashim::wired.count(pa));
+        m.syncs = true;
+        for (int i = 0; i < 3; ++i) {
+            PfBufferMemory *b = PfBufferMemory::make(5 << 20);
+            CHECK(b && (b->iova >= run + (8 << 20) || b->iova + (6 << 20) <= run));
+            CHECK(dma_reads_whole(b));
+            b->release();
+        }
+        CHECK(DmaState{} == held);
+        CHECK_EQ(dmashim::unconfirmed, 1);
+        facts = pf_dma_facts();
+        CHECK(facts.maps == 4 && facts.unmaps == 3);
+    }
+    {   // every step of make() fails once: nothing stays mapped, wired, charged or allocated
+        dma_start();
+        CHECK_EQ(pf_dma_start(), 0);
+        PfBufferMemory *live = PfBufferMemory::make(3 << 20);
+        const DmaState before;
+        unsigned failed = 0;
+        for (int step = 1;; ++step) {
+            dmashim::failIn = step;
+            PfBufferMemory *b = PfBufferMemory::make((2 << 20) + 4096);
+            const bool ran = dmashim::failIn == 0;           // the step exists
+            dmashim::failIn = 0;
+            if (!ran) {CHECK(b && dma_reads_whole(b)); if (b) b->release(); break;}
+            ++failed;
+            CHECK(!b);
+            if (b) b->release();
+            CHECK(DmaState{} == before);
+            CHECK_EQ(pf_dma_facts().failed, failed);
+            CHECK(dma_reads_whole(live));
+        }
+        CHECK(failed > 100);                                 // object, pages, tables and one look-up per run of pages
+        CHECK(DmaState{} == before);
+        CHECK_EQ(pf_dma_facts().no_address, 0);
+        CHECK(!PfBufferMemory::make(0));
+        CHECK_EQ(pf_dma_facts().no_address, 0);
+        // A request that no address range can hold is refused before a page is wired: its first step does not run.
+        dmashim::failIn = 1;
+        CHECK(!PfBufferMemory::make(PF_IOVA_BYTES + 1) && !PfBufferMemory::make(4ull << 30));
+        CHECK_EQ(dmashim::failIn, 1);
+        dmashim::failIn = 0;
+        CHECK_EQ(pf_dma_facts().failed, failed + 3);
+        CHECK_EQ(pf_dma_facts().no_address, 2);
+        CHECK(DmaState{} == before);
+        live->release();
+    }
+    {   // the addresses run out before the budget: the client is refused, nothing of the try is left, and it is counted
+        dma_start();
+        CHECK_EQ(pf_dma_start(), 0);
+        PfBufferMemory *arena = PfBufferMemory::make(PF_POOL_BYTES, true);
+        std::vector<PfBufferMemory *> all;
+        while (PfBufferMemory *b = all.size() < 64 ? PfBufferMemory::make(64 << 20) : nullptr) all.push_back(b);
+        CHECK_EQ(all.size(), 55);
+        const DmaState full;
+        facts = pf_dma_facts();
+        CHECK(facts.failed == 1 && facts.no_address == 1 && facts.maps == 56 && facts.unmaps == 0);
+        CHECK(facts.bytes + (64 << 20) <= facts.limit);      // the budget would have allowed it
+        CHECK(!PfBufferMemory::make(64 << 20));
+        CHECK(DmaState{} == full);                           // no object, page, table, address or charge is left behind
+        facts = pf_dma_facts();
+        CHECK(facts.failed == 2 && facts.no_address == 2 && facts.maps == 56 && facts.unmaps == 0);
+        pf_dma_state_text(text, sizeof text, &facts);
+        CHECK(!strncmp(text, "dma bytes=3724668928 high=3791908864 limit=18537897984 failed=2 no_address=2 maps=56 unmaps=0 blocks=1773\n", 106));
+        for (PfBufferMemory *b : all) CHECK(b->iova >= PF_IOVA_BASE && b->iova + b->bytes() <= PF_IOVA_END);
+        CHECK(dma_reads_whole(arena) && dma_reads_whole(all.front()) && dma_reads_whole(all.back()));
+        const uint64_t run = all[3]->iova;
+        all[3]->release();
+        all[3] = PfBufferMemory::make(64 << 20);
+        CHECK(all[3] && all[3]->iova == run && dma_reads_whole(all[3]));
+        CHECK(DmaState{} == full);
+        for (PfBufferMemory *b : all) b->release();
+        arena->release();
+        CHECK_EQ(pf_dma_facts().blocks, 0);
+        CHECK_EQ(pf_dma_facts().bytes, PF_CLIENTS * kRootPages * kPage);
+        // One-page buffers: one block each.
+        all.clear();
+        while (PfBufferMemory *b = all.size() < 4096 ? PfBufferMemory::make(1) : nullptr) all.push_back(b);
+        CHECK_EQ(all.size(), 1792);
+        CHECK(dma_reads_whole(all.front()) && dma_reads_whole(all.back()));
+        for (PfBufferMemory *b : all) b->release();
+        CHECK_EQ(pf_dma_facts().bytes, PF_CLIENTS * kRootPages * kPage);
+    }
+    {   // another driver takes bank 81 while ours is between plan and install: it keeps it, and we run on the next
+        dma_start();
+        const std::map<uint32_t, uint32_t> theirs = {
+            {cba2rOffset(81), 1}, {cbarOffset(81), kCbarStage1}, {SmmuModel::cb(81) + kTtbr0Lo, 0x12345000},
+            {SmmuModel::cb(81) + kTtbr0Hi, 81u << 16}, {SmmuModel::cb(81) + kSctlr, 0x27},
+            {smrOffset(9), kValid | 0x800}, {s2crOffset(9), 81}};
+        bool taken = false;
+        unsigned looks = 0;
+        m.before = [&](uint32_t off) {                       // plan() reads the bank's SCTLR twice, install() is the third
+            if (off != SmmuModel::cb(81) + kSctlr || taken || ++looks < 3) return;
+            for (const auto &w : theirs) m.reg[w.first] = w.second;
+            taken = true;
+        };
+        CHECK_EQ(pf_dma_start(), 0);
+        m.before = nullptr;
+        CHECK(taken);
+        for (const auto &w : theirs) {
+            CHECK_EQ(m.reg[w.first], w.second);
+            CHECK(std::none_of(m.writes.begin(), m.writes.end(), [&](const auto &x) {return x.off == w.first;}));
+        }
+        CHECK_EQ(said("bank 81: another"), 1);
+        CHECK_EQ(said("translate through bank 80"), 1);
+        PfBufferMemory *b = PfBufferMemory::make(1 << 20);
+        CHECK(b && dma_reads_whole(b));
+        b->release();
+    }
+    {   // the SMMU never answers: five tries, no stream routed, the bank off, and the state says so
+        dma_start();
+        m.syncs = false;
+        CHECK_EQ(pf_dma_start(), -16);
+        CHECK_EQ(said("the bank's TLB sync did not finish"), 5);
+        for (unsigned g = 0; g < 127; ++g) CHECK_EQ(m.reg[smrOffset(g)], 0);
+        CHECK_EQ(m.reg[SmmuModel::cb(81) + kSctlr], 0);
+        CHECK_EQ(pf_dma_facts().translating, 0);
+        pf_dma_check_fault();
+        const size_t objects = dmashim::objects.size();
+        unsigned steps = 0;
+        for (int step = 1;; ++step) {                        // root tables' pages and addresses, mapSmmu, ...
+            dma_start();
+            dmashim::failIn = step;
+            const int rc = pf_dma_start();
+            const bool failedOnce = dmashim::failIn == 0;    // the step's call failed before finishing
+            dmashim::failIn = 0;
+            if (!failedOnce) {CHECK_EQ(rc, 0); break;}
+            CHECK_EQ(rc, -12);
+            CHECK_EQ(pf_dma_facts().bytes, 0);
+            CHECK_EQ(dmashim::objects.size(), objects);
+            CHECK(m.writes.empty());
+            ++steps;
+        }
+        CHECK(steps > 5);
+    }
+    CHECK_EQ(dmashim::errors, 0);
+}
+// ---- the ten disjoint CDSP compute-cb banks and their streams (sm8750.dtsi) ----
+static void compute_cbs()
+{
+    static const uint32_t regs[PF_CLIENTS] = {1, 2, 3, 4, 5, 6, 7, 8, 12, 13};
+    for (unsigned i = 0; i < PF_CLIENTS; ++i) {
+        const PfComputeCb *cb = pf_compute_cb(i);
+        CHECK(cb != nullptr);
+        if (!cb) continue;
+        CHECK_EQ(cb->reg, regs[i]);
+        CHECK(cb->matches >= 3 && cb->matches <= PF_CB_MATCHES);
+        uint16_t streams[PF_CB_STREAMS];
+        const unsigned n = pf_compute_cb_streams(cb, streams);
+        CHECK(n >= 3 && n <= PF_CB_STREAMS);
+        for (unsigned k = 0; k < n; ++k) {
+            CHECK(streams[k] && streams[k] <= 0x7fff);
+            for (unsigned j = 0; j < k; ++j) CHECK(streams[j] != streams[k]);
+        }
+        CHECK_EQ(pf_compute_cb_streams(cb, streams), n);   // deterministic, no state
+    }
+    CHECK(pf_compute_cb(PF_CLIENTS) == nullptr);
+    uint16_t st[PF_CB_STREAMS];
+    CHECK_EQ(pf_compute_cb_streams(pf_compute_cb(0), st), 4);
+    for (unsigned k = 0; k < fastrpcsmmu::kStreams; ++k) CHECK_EQ(st[k], fastrpcsmmu::kStream[k]);
+    CHECK_EQ(pf_compute_cb_streams(pf_compute_cb(1), st), 5);
+    const uint16_t cb2[] = {0x1962, 0x0c02, 0x0c22, 0x0c42, 0x19c2};
+    for (unsigned k = 0; k < 5; ++k) CHECK_EQ(st[k], cb2[k]);
+    CHECK_EQ(pf_compute_cb_streams(pf_compute_cb(8), st), 5);    // reg 12: 0x0c2c mask 0x20 + 0x0c0c mask 0x40
+    const uint16_t cb12[] = {0x196c, 0x0c0c, 0x0c2c, 0x0c4c, 0x19cc};
+    for (unsigned k = 0; k < 5; ++k) CHECK_EQ(st[k], cb12[k]);
+    CHECK_EQ(pf_compute_cb_streams(pf_compute_cb(9), st), 6);    // reg 13
+    const uint16_t cb13[] = {0x196d, 0x0c0d, 0x0c2d, 0x0c2e, 0x0c4d, 0x19cd};
+    for (unsigned k = 0; k < 6; ++k) CHECK_EQ(st[k], cb13[k]);
+    for (const uint32_t r : regs) CHECK(pf_compute_cb_reg(r));
+    for (const uint32_t r : {0u, 9u, 10u, 11u, 14u, 15u, 16u, 0x100u}) CHECK(!pf_compute_cb_reg(r));
+    CHECK_EQ(pf_compute_cb_streams(nullptr, st), 0);
+}
+
+// ---- one stage-1 context bank per compute-cb, distinct banks and ASIDs, shared-stream and exhaustion rules ----
+static void dma_banks()
+{
+    using namespace fastrpcsmmu;
+    {
+        SmmuModel m;
+        Bank installed[PF_CLIENTS];
+        unsigned banks[PF_CLIENTS] = {};
+        for (unsigned b = 0; b < PF_CLIENTS; ++b) {
+            uint16_t st[PF_CB_STREAMS];
+            const unsigned n = pf_compute_cb_streams(pf_compute_cb(b), st);
+            Bank p = plan(m, 0x100000, SmmuModel::kTop, st, n, installed, b);
+            CHECK(!p.error && p.nstreams == n);
+            CHECK(!install(p, SmmuModel::kRoot, m));
+            installed[b] = p;
+            banks[b] = p.bank;
+            CHECK(p.bank < 83);
+            CHECK_EQ((m.rd(p.cb() + kTtbr0Hi) >> 16) & 0xffu, p.bank);   // ASID is the bank's number
+            for (unsigned i = 0; i < b; ++i) CHECK(banks[i] != p.bank);
+            for (unsigned k = 0; k < n; ++k) {                           // every CB stream is routed to this bank
+                unsigned matches = 0;
+                for (unsigned g = 0; g < 127; ++g) {
+                    if (!covers(m.reg[smrOffset(g)], st[k])) continue;
+                    ++matches;
+                    CHECK_EQ(m.reg[s2crOffset(g)] & kS2crRoute, p.bank);
+                }
+                CHECK_EQ(matches, 1);
+            }
+        }
+        CHECK_EQ(banks[0], 81);                                          // top free bank down: 81..72
+        CHECK_EQ(banks[PF_CLIENTS - 1], 72);
+    }
+    {   // Reintroducing cb14 must fail before it can steal cb13's exact match or install a second one.
+        SmmuModel m;
+        uint16_t st13[PF_CB_STREAMS];
+        const unsigned n13 = pf_compute_cb_streams(pf_compute_cb(9), st13);
+        const Bank p13 = plan(m, 0x100000, SmmuModel::kTop, st13, n13);
+        CHECK(!p13.error && !install(p13, SmmuModel::kRoot, m));
+        const size_t writes = m.writes.size();
+        const uint16_t st14[] = {0x196e, 0x0c0e, 0x0c2e, 0x19ce};
+        const Bank p14 = plan(m, 0x100000, SmmuModel::kTop, st14, 4, &p13, 1);
+        CHECK(p14.error && install(p14, SmmuModel::kRoot, m));
+        CHECK_EQ(m.writes.size(), writes);
+        CHECK(!owned(p13, SmmuModel::kRoot, m));
+        m.reg[smrOffset(100)] = kValid | 0x0c2e;
+        CHECK(owned(p13, SmmuModel::kRoot, m));
+    }
+    {   // Just enough context banks for the disjoint set.
+        SmmuModel m;
+        for (unsigned b = 0; b < 82 - PF_CLIENTS; ++b) {
+            m.reg[SmmuModel::cb(b) + kSctlr] = kSctlrM;
+            m.reg[cbarOffset(b)] = kCbarStage1;
+            m.reg[SmmuModel::cb(b) + kTtbr0Hi] = b << 16;
+        }
+        Bank installed[PF_CLIENTS];
+        for (unsigned b = 0; b < PF_CLIENTS; ++b) {
+            uint16_t st[PF_CB_STREAMS];
+            const unsigned n = pf_compute_cb_streams(pf_compute_cb(b), st);
+            Bank p = plan(m, 0x100000, SmmuModel::kTop, st, n, installed, b);
+            CHECK(!p.error && !install(p, SmmuModel::kRoot, m));
+            installed[b] = p;
+        }
+        uint16_t st[PF_CB_STREAMS];
+        st[0] = 0x196e;
+        const Bank p = plan(m, 0x100000, SmmuModel::kTop, st, 1, installed, PF_CLIENTS);
+        CHECK(p.error && !strcmp(p.error, "no free context bank"));
+    }
+}
+
+// ---- the banks in the real DMA driver: isolation, 3.5 GiB per bank, a buffer past the old 1 GiB ----
+static void dma_banks_run()
+{
+    using namespace fastrpcsmmu;
+    SmmuModel &m = dmashim::smmu;
+    for (const bool groups : {true, false}) for (unsigned available : {0u, 1u, 2u}) {
+        dma_start();
+        const size_t objects = dmashim::objects.size();
+        if (groups) {
+            // One group short of installing the next bank.
+            const unsigned free = available ? 4 + available * 5 - 1 : 3;
+            for (unsigned g = free; g < 127; ++g) {
+                m.reg[smrOffset(g)] = kValid | (0x500 + g);
+                m.reg[s2crOffset(g)] = 1u << 16;
+            }
+        } else {
+            for (unsigned b = 0; b < 82 - available; ++b) m.reg[SmmuModel::cb(b) + kSctlr] = kSctlrM;
+        }
+        CHECK_S(pf_dma_start(), available ? 0 : -16);
+        CHECK_EQ(pf_dma_bank_count(), available);
+        CHECK_EQ(pf_dma_facts().banks, available);
+        CHECK_EQ(pf_dma_facts().bytes, available * kRootPages * kPage);
+        CHECK_EQ(pf_dma_facts().translating, available != 0);
+        CHECK_EQ(dmashim::objects.size(), objects + available);
+        const DmaState idle;
+        CHECK(!PfBufferMemory::make(4096, false, available));
+        CHECK(!PfBufferMemory::import(dmashim::task, 0x12345000, 4096, available));
+        for (unsigned b = 0; b < available; ++b) {
+            PfBufferMemory *buffer = PfBufferMemory::make(4096, false, b);
+            CHECK(buffer && dma_reads_whole(buffer, pf_compute_cb(b)->match[0].id));
+            if (buffer) buffer->release();
+        }
+        CHECK(DmaState{} == idle);
+    }
+    dma_start();
+    CHECK_EQ(pf_dma_start(), 0);
+    const DmaState base;
+    PfBufferMemory *mem[PF_CLIENTS] = {};
+    uint64_t pas[PF_CLIENTS] = {};
+    for (unsigned b = 0; b < PF_CLIENTS; ++b) {
+        mem[b] = PfBufferMemory::make(4096, false, b);
+        CHECK(mem[b] != nullptr);
+        if (!mem[b]) continue;
+        CHECK_EQ(mem[b]->bank, b);
+        CHECK_EQ(mem[b]->dsp() >> 32, pf_compute_cb(b)->reg);
+        uint16_t st[PF_CB_STREAMS];
+        const unsigned n = pf_compute_cb_streams(pf_compute_cb(b), st);
+        CHECK(n >= 3);
+        const uint64_t pa = mem[b]->getPhysicalSegment(0, nullptr, 0);
+        pas[b] = pa;
+        for (unsigned k = 0; k < n; ++k) {
+            CHECK_EQ(m.access(st[k], mem[b]->dsp()), pa);
+        }
+        for (unsigned i = 0; i < b; ++i) CHECK(pas[i] != pa);
+    }
+    for (unsigned b = 0; b < PF_CLIENTS; ++b) {         // each bank has its own 3.5 GiB 32-bit space
+        PfIova space;
+        pf_iova_init(&space);
+        CHECK_EQ(pf_iova_alloc(&space, PF_IOVA_BYTES), PF_IOVA_BASE);
+        CHECK_EQ(space.used, PF_IOVA_BLOCKS);
+        CHECK_EQ(pf_iova_alloc(&space, PF_POOL_ALIGN), 0);
+    }
+    for (unsigned b = 0; b < PF_CLIENTS; ++b) if (mem[b]) mem[b]->release();
+    CHECK(DmaState{} == base);
+    dma_start();
+    CHECK_EQ(pf_dma_start(), 0);
+    const DmaState fresh;
+    const uint64_t big = (1ull << 30) + (2ull << 20);     // 1 GiB + 2 MiB: past the old one-GiB bank
+    PfBufferMemory *large = PfBufferMemory::make(big, false, 5);
+    CHECK(large != nullptr);
+    if (large) {
+        uint16_t st[PF_CB_STREAMS];
+        pf_compute_cb_streams(pf_compute_cb(5), st);
+        for (const uint64_t o : {uint64_t(0), uint64_t((big / 2) & ~0xfffull), uint64_t(big - 4096)})
+            CHECK_EQ(m.access(st[0], large->dsp() + o), large->getPhysicalSegment(o, nullptr, 0));
+        CHECK_EQ(pf_dma_facts().bytes, fresh.bytes + big + 513 * kPage);
+        large->release();
+    }
+    CHECK(DmaState{} == fresh);
+}
+
+// ---- zero-copy import of a caller's wired pages: charge, refcount, fence before unwiring, error unwind ----
+static void dma_import()
+{
+    using namespace fastrpcsmmu;
+    SmmuModel &m = dmashim::smmu;
+    dma_start();
+    CHECK_EQ(pf_dma_start(), 0);
+    const DmaState base;
+    uint16_t st[PF_CB_STREAMS];
+    const unsigned nst = pf_compute_cb_streams(pf_compute_cb(2), st);
+    CHECK(nst >= 3);
+    constexpr uint64_t kAddress = 0x12345000, kBytes = 1 << 20;
+    unsigned fence = 0;
+    uint64_t dsp = 0;
+    std::vector<uintptr_t> lines;
+    PfCacheOp expected = PfCacheOp::Clean;
+    unsigned barriers = dmashim::barriers;
+    dmashim::atCacheLine = [&](PfCacheOp op, uintptr_t at) {
+        CHECK(op == expected);
+        lines.push_back(at);
+    };
+    std::vector<uintptr_t> aliases;
+    const auto checkPass = [&] {
+        CHECK(lines == aliases);
+        CHECK_EQ(dmashim::barriers - barriers, 2 * (kBytes / (64 * kPage)));
+        CHECK(!dmashim::pinned);
+        barriers = dmashim::barriers;
+        lines.clear();
+    };
+    dmashim::atComplete = [&] {
+        ++fence;
+        checkPass();                                   // final clean + invalidate before unwiring
+        CHECK_EQ(m.access(st[0], dsp), 0);              // the SMMU unmap + sync ran before complete()
+        CHECK_EQ(m.access(st[0], dsp + kBytes - 4096), 0);
+    };
+    PfBufferMemory *memory = PfBufferMemory::import(dmashim::task, kAddress, kBytes, 2);
+    CHECK(memory != nullptr);
+    if (memory) {
+        dsp = memory->dsp();
+        CHECK_EQ(memory->bank, 2);
+        for (uint64_t offset = 0; offset < kBytes; offset += kPage) {
+            const uintptr_t alias = phystokv(memory->getPhysicalSegment(offset, nullptr, 0));
+            for (uintptr_t off = 0; off < kPage; off += cacheLineBytes()) aliases.push_back(alias + off);
+        }
+        checkPass();                                   // import cleaned every line of the scattered pages
+        memory->cleanForDsp();
+        checkPass();
+        expected = PfCacheOp::Invalidate;
+        memory->invalidateForCpu();
+        checkPass();
+        expected = PfCacheOp::CleanInvalidate;
+        CHECK_EQ(dsp >> 32, pf_compute_cb(2)->reg);
+        CHECK_EQ(memory->bytes(), kBytes);
+        CHECK_EQ(memory->getLength(), kBytes);
+        CHECK_EQ(memory->getCapacity(), kBytes);
+        CHECK(memory->getBytesNoCopy() == nullptr);     // no kernel view of the caller's pages
+        const uint64_t pa0 = memory->getPhysicalSegment(0, nullptr, 0);
+        CHECK(pa0 && dmashim::wired.count(pa0));
+        for (unsigned k = 0; k < nst; ++k) CHECK_EQ(m.access(st[k], dsp), pa0);
+        CHECK(dma_reads_whole(memory, st[0]));
+        CHECK_EQ(dmashim::sources, 1);
+        CHECK_EQ(dmashim::prepares, 1);
+        CHECK_EQ(dmashim::completes, 0);
+        const PfDmaFacts during = pf_dma_facts();
+        CHECK_EQ(during.bytes, base.bytes + kBytes + 2 * kPage);  // leaf and descriptor stub
+        memory->retain();                               // an invoke pin: the pages stay wired
+        memory->release();
+        CHECK_EQ(dmashim::completes, 0);
+        CHECK(dma_reads_whole(memory, st[0]));
+        memory->release();
+        CHECK_EQ(fence, 1);
+        CHECK_EQ(dmashim::completes, 1);
+        CHECK_EQ(dmashim::sources, 0);
+        CHECK_EQ(dmashim::releases, 1);
+        CHECK(DmaState{} == base);
+        CHECK_EQ(pf_dma_facts().bytes, base.bytes);
+    }
+    dmashim::atComplete = nullptr;
+    dmashim::atCacheLine = nullptr;
+    dmashim::noAlias = true;
+    CHECK(!PfBufferMemory::import(dmashim::task, kAddress, kBytes, 2));
+    dmashim::noAlias = false;
+    CHECK(DmaState{} == base);
+    // Arguments checked before anything is pinned or charged.
+    const PfDmaFacts clean = pf_dma_facts();
+    CHECK(!PfBufferMemory::import(dmashim::task, kAddress + 1, kBytes, 2));
+    CHECK(!PfBufferMemory::import(dmashim::task, kAddress, kBytes + 1, 2));
+    CHECK(!PfBufferMemory::import(dmashim::task, 0, kBytes, 2));
+    CHECK(!PfBufferMemory::import(nullptr, kAddress, kBytes, 2));
+    CHECK(!PfBufferMemory::import(dmashim::task, kAddress, kBytes, PF_CLIENTS));
+    CHECK(!PfBufferMemory::import(dmashim::task, kAddress, PF_IOVA_BYTES + 4096, 2));
+    CHECK(DmaState{} == base);
+    CHECK_EQ(dmashim::sources, 0);
+    CHECK_EQ(pf_dma_facts().bytes, clean.bytes);
+    // Every step fails once: the source is unwired and released, the charge returned, nothing left.
+    const unsigned prepares0 = dmashim::prepares, completes0 = dmashim::completes;
+    const PfDmaFacts beforeFail = pf_dma_facts();
+    unsigned steps = 0;
+    for (int step = 1;; ++step) {
+        dmashim::failIn = step;
+        PfBufferMemory *b = PfBufferMemory::import(dmashim::task, kAddress, 1 << 22, 2);
+        const bool failedOnce = dmashim::failIn == 0;
+        dmashim::failIn = 0;
+        if (!failedOnce) {
+            CHECK(b && dma_reads_whole(b, st[0]));
+            if (b) b->release();
+            break;
+        }
+        ++steps;
+        CHECK(!b);
+        CHECK(DmaState{} == base);
+        CHECK_EQ(dmashim::sources, 0);
+        CHECK_EQ(dmashim::prepares - dmashim::completes, 0);
+        CHECK_EQ(pf_dma_facts().bytes, beforeFail.bytes);
+    }
+    CHECK(steps >= 4);
+    CHECK_EQ(dmashim::prepares - dmashim::completes, prepares0 - completes0);
+    CHECK(DmaState{} == base);
+    // Unconfirmed unmap: the caller's pages stay wired and retained, the charge stays, the descriptor is not completed.
+    dma_start();
+    CHECK_EQ(pf_dma_start(), 0);
+    PfBufferMemory *im = PfBufferMemory::import(dmashim::task, 0x30000000, 1 << 20, 4);
+    CHECK(im != nullptr);
+    if (im) {
+        const uint64_t addr = im->dsp(), pa = im->getPhysicalSegment(0, nullptr, 0);
+        uint16_t st4[PF_CB_STREAMS];
+        pf_compute_cb_streams(pf_compute_cb(4), st4);
+        CHECK_EQ(m.access(st4[0], addr), pa);           // a warm TLB entry: the failed sync leaves it
+        const DmaState held;
+        const unsigned completes = dmashim::completes;
+        m.syncs = false;
+        const unsigned unc = dmashim::unconfirmed;
+        const unsigned before = dmashim::barriers;
+        im->release();
+        CHECK_EQ(dmashim::barriers, before);             // no transfer of ownership before the unmap fence
+        CHECK_EQ(dmashim::unconfirmed, unc + 1);
+        CHECK(DmaState{} == held);
+        CHECK_EQ(dmashim::sources, 1);
+        CHECK_EQ(dmashim::completes, completes);
+        CHECK_EQ(m.access(st4[0], addr), pa);
+        m.syncs = true;
+    }
+    CHECK_EQ(dmashim::errors, 0);
+}
+
+// Exercise the driver with just enough RAM above the reserve to reach a leaf boundary.
+static void dma_wired_limit()
+{
+    using namespace fastrpcsmmu;
+    constexpr uint64_t reserve = 4ull << 30, roots = PF_CLIENTS * kRootPages * kPage;
+    dma_start(reserve + roots - kPage);
+    const DmaState empty;
+    CHECK_S(pf_dma_start(), -12);
+    CHECK(DmaState{} == empty);
+    CHECK(dmashim::smmu.writes.empty());
+
+    for (bool imported : {false, true}) {
+        const uint64_t limit = roots + PF_IOVA_BLOCK + (imported ? 2 : 1) * kPage;
+        dma_start(reserve + limit);
+        CHECK_EQ(pf_dma_start(), 0);
+        const DmaState idle;
+        const auto allocate = [=](uint64_t bytes) {
+            return imported ? PfBufferMemory::import(dmashim::task, 0x12345000, bytes, 1)
+                            : PfBufferMemory::make(bytes);
+        };
+        dmashim::failIn = 1;  // an over-budget request never even attempts to allocate
+        CHECK(!allocate(PF_IOVA_BLOCK + kPage));
+        CHECK_EQ(dmashim::failIn, 1);
+        dmashim::failIn = 0;
+        CHECK(DmaState{} == idle);
+        PfBufferMemory *memory = allocate(PF_IOVA_BLOCK);
+        CHECK(memory != nullptr);
+        CHECK_EQ(pf_dma_facts().bytes, limit);
+        CHECK_EQ(pf_dma_facts().high, limit);
+        CHECK_EQ((dmashim::wired.size() - idle.wired) * kPage, limit - roots);
+        CHECK(!PfBufferMemory::make(1, false, 2));  // shared across banks
+        if (memory) memory->release();
+        CHECK(DmaState{} == idle);
+    }
+}
+
+static void dma_budget()
+{
     PfDmaBudget budget{};
-    pf_dma_budget_init(&budget, 16ull << 30);
-    CHECK_EQ(budget.limit, 2ull << 30);
-    constexpr uint64_t model = 380ull << 20;
-    const uint64_t requests[] = {9792000, 7618560, model};
+    pf_dma_budget_init(&budget, 24717201408ull);        // pad2's hw.memsize
+    CHECK_EQ(budget.limit, (24717201408ull * 3 / 4) & ~(uint64_t)(PF_POOL_ALIGN - 1));
+    CHECK(budget.limit > 24717201408ull / 8);
     uint64_t charged = 0;
-    uint64_t pa = 0x80000000;
-    for (const auto request : requests) {
+    for (const uint64_t request : {uint64_t(PF_POOL_BYTES), uint64_t(69521408), uint64_t(380) << 20,
+                                   uint64_t(3) << 30, uint64_t(2) << 30}) {   // over the old 1/8 cap: still accepted
         const uint64_t bytes = pf_dma_allocation_bytes(request);
         CHECK(bytes >= request && bytes - request < PF_POOL_ALIGN);
-        CHECK(pf_pool_alloc_user(&handoff, bytes, nullptr) < 0);
         CHECK(pf_dma_budget_charge(&budget, bytes));
-        CHECK(pf_dma_range_ok({pa, bytes}));
-        uint8_t req[32], pages[16], rsp[8] = {};
-        PfWireArg args[4];
-        CHECK_EQ(pf_memmap_build(req, pages, rsp, args, 1, 42, 0, PF_MAP_FD, 0, pf_dsp_addr(PF_BANK, pa), request),
-                 pf_sc(PF_RMID_INIT_MEM_MAP, 3, 1));
-        CHECK_EQ(pf_get64(pages), pf_dsp_addr(PF_BANK, pa));
-        CHECK_EQ(pf_get64(pages + 8), bytes);
-        pa += bytes;
         charged += bytes;
     }
     CHECK_EQ(budget.used, charged);
-    CHECK_EQ(budget.high_water, charged);
     CHECK(pf_dma_budget_charge(&budget, budget.limit - charged));
     CHECK(!pf_dma_budget_charge(&budget, PF_POOL_ALIGN));
-    CHECK_EQ(budget.used, budget.limit);
-    pf_dma_budget_return(&budget, budget.limit - charged);  // VM could not supply the reserved run
+    pf_dma_budget_return(&budget, budget.limit - charged);
     CHECK_EQ(budget.used, charged);
     CHECK_EQ(budget.high_water, budget.limit);
-    for (const auto request : requests)
-        pf_dma_budget_return(&budget, pf_dma_allocation_bytes(request));
-    CHECK_EQ(budget.used, 0);
 
-    pf_dma_budget_init(&budget, UINT64_MAX);
-    CHECK_EQ(budget.limit, PF_DMA_LIMIT - PF_POOL_ALIGN);
-    CHECK_EQ(pf_dma_allocation_bytes(UINT64_MAX), 0);
-    CHECK_EQ(pf_dma_allocation_bytes(UINT32_MAX), 0);
-    CHECK_EQ(pf_dma_allocation_bytes(PF_DMA_LIMIT - PF_POOL_ALIGN), PF_DMA_LIMIT - PF_POOL_ALIGN);
-    CHECK(pf_dma_range_ok({PF_DMA_LIMIT - PF_POOL_ALIGN, PF_POOL_ALIGN}));
-    CHECK(!pf_dma_range_ok({PF_DMA_LIMIT - PF_POOL_ALIGN, 2 * PF_POOL_ALIGN}));
-
-    // User allocations can fill the data portion but must leave the management path able to unmap it.
-    pf_pool_init(&handoff, 0xd1000000, 8 * PF_POOL_ALIGN);
-    CHECK_EQ(pf_pool_alloc_user(&handoff, 4 * PF_POOL_ALIGN, nullptr), 0);
-    CHECK(pf_pool_alloc_user(&handoff, 1, nullptr) < 0);
-    for (unsigned i = 0; i < 4; ++i) CHECK(pf_pool_alloc(&handoff, 512, nullptr) >= 0);
-    CHECK(pf_pool_alloc(&handoff, 512, nullptr) < 0);
+    constexpr uint64_t gib = 1ull << 30;
+    for (uint64_t ram : {0ull, 4ull << 30, (4ull << 30) + 4095, 8ull << 30, 16ull << 30, 24ull << 30, ~0ull}) {
+        pf_dma_budget_init(&budget, ram);
+        CHECK_EQ(budget.limit % PF_POOL_ALIGN, 0);
+        CHECK(budget.limit <= ram - ram / 4);
+        CHECK(budget.limit <= (ram > 4 * gib ? ram - 4 * gib : 0));
+        if (ram == 8 * gib) CHECK_EQ(budget.limit, 4 * gib);
+        if (ram == 16 * gib || ram == 24 * gib) {
+            CHECK_EQ(budget.limit, ram / 4 * 3);
+            // Ten five-page roots, then full 3.5 GiB banks and one partial bank.
+            // Each full 2 MiB block consumes 513 pages including its leaf.
+            const unsigned full = ram == 16 * gib ? 3 : 5;
+            const uint64_t roots = PF_CLIENTS * fastrpcsmmu::kRootPages * fastrpcsmmu::kPage;
+            CHECK_EQ(roots, 50 * 4096);
+            CHECK(pf_dma_budget_charge(&budget, roots));
+            const uint64_t driver = pf_dma_buffer_bytes(PF_DRIVER_POOL_BYTES, false);
+            CHECK(pf_dma_budget_charge(&budget, driver));
+            for (unsigned bank = 0; bank < full; ++bank)
+                CHECK(pf_dma_budget_charge(&budget, pf_dma_buffer_bytes(PF_IOVA_BYTES, false)));
+            pf_dma_budget_return(&budget, driver);
+            const uint64_t oldTail = budget.limit - full * PF_IOVA_BYTES;
+            const uint64_t leaves = (ram == 16 * gib ? 24ull : 36ull) << 20;
+            CHECK_EQ(budget.used + pf_dma_buffer_bytes(oldTail, false), budget.limit + roots + leaves);
+            CHECK(!pf_dma_budget_charge(&budget, pf_dma_buffer_bytes(oldTail, false)));
+            const uint64_t tail = ram == 16 * gib ? 755 * PF_IOVA_BLOCK + 474 * 4096 : 237 * PF_IOVA_BLOCK + 480 * 4096;
+            CHECK(!pf_dma_budget_charge(&budget, pf_dma_buffer_bytes(tail + 4096, false)));
+            CHECK(pf_dma_budget_charge(&budget, pf_dma_buffer_bytes(tail, false)));
+            CHECK_EQ(budget.used, budget.limit);
+            CHECK_EQ(ram - budget.used, ram == 16 * gib ? 4 * gib : 6 * gib);
+        }
+        CHECK(!pf_dma_budget_charge(&budget, budget.limit - budget.used + PF_POOL_ALIGN));
+    }
+    CHECK_EQ(pf_dma_allocation_bytes(0), 0);
+    CHECK_EQ(pf_dma_allocation_bytes(1), 4096);
+    CHECK_EQ(pf_dma_allocation_bytes(PF_IOVA_BYTES + 1), PF_IOVA_BYTES + 4096);   // PfBufferMemory::make() refuses it and counts it
 }
 
 // ---- the reverse file service against a memory backend ----
@@ -1025,8 +1728,7 @@ struct MemState {
     // the heap backend's record: what memunmap was asked to release, and whether it proves it
     int heapUnmaps, keepHeapUnmaps, heapFrees, wiredAttempts;
     uint64_t lastHeapVaddr, lastHeapOff, lastHeapBytes, wiredBytes;
-    uint64_t nextPa = 0x9d230000;
-    PfPool *handoff = nullptr;
+    uint64_t nextIova = 0x9d230000;
     bool noWired = false;
     PfHeapMapResult mapResult = PF_HEAP_MAPPED;
 };
@@ -1068,41 +1770,33 @@ static void memPrint(void *ctx, const char *bytes, uint32_t n) {
     printf("    dsp prints: %s\n", bytes);
     s->opens += 100;   // a marker: the print reached us
 }
-// The model has independently wired backing and the real handoff suballocator.
-static PfHeapMap *memHeapAlloc(void *ctx, uint64_t bytes, int grow) {
+static PfHeapMap *memHeapAlloc(void *ctx, uint64_t bytes) {
     auto &s = *static_cast<MemState *>(ctx);
-    if (grow) {
-        ++s.wiredAttempts;
-        if (s.noWired) return nullptr;
-        const uint64_t pa = s.nextPa;
-        s.nextPa += bytes;
-        s.wiredBytes += bytes;
-        return new PfHeapMap{nullptr, &s, pa, bytes, 0, 0};
-    }
-    if (!s.handoff) return nullptr;
-    const int64_t off = pf_pool_alloc(s.handoff, bytes, nullptr);
-    if (off < 0) return nullptr;
-    return new PfHeapMap{nullptr, nullptr, s.handoff->base + (uint64_t)off, bytes, 0, 0};
+    ++s.wiredAttempts;
+    if (s.noWired) return nullptr;
+    const uint64_t iova = s.nextIova;
+    s.nextIova += bytes;
+    s.wiredBytes += bytes;
+    return new PfHeapMap{nullptr, &s, iova, bytes, 0, 0};
 }
 static PfHeapMapResult memHeapMap(void *ctx, PfHeapMap *span) {
     auto &s = *static_cast<MemState *>(ctx);
     s.reads += 1000;
-    span->dsp_vaddr = (1ull << 32) | span->pa;
+    span->dsp_vaddr = (1ull << 32) | span->iova;
     return s.mapResult;
 }
 static int memHeapUnmap(void *ctx, const PfHeapMap *span) {
     auto &s = *static_cast<MemState *>(ctx);
     ++s.heapUnmaps;
     s.lastHeapVaddr = span->dsp_vaddr;
-    s.lastHeapOff = span->pa - 0x9d230000;
+    s.lastHeapOff = span->iova - 0x9d230000;
     s.lastHeapBytes = span->bytes;
     return s.keepHeapUnmaps ? PF_UNMAP_KEPT : PF_UNMAP_RELEASED;
 }
 static void memHeapFree(void *ctx, PfHeapMap *span) {
     auto &s = *static_cast<MemState *>(ctx);
     ++s.heapFrees;
-    if (span->memory) s.wiredBytes -= span->bytes;
-    else CHECK_EQ(pf_pool_free(s.handoff, span->pa - s.handoff->base, span->bytes), 0);
+    s.wiredBytes -= span->bytes;
     delete span;
 }
 static const PfHeapOps memHeapOps = {memHeapAlloc, memHeapMap, memHeapUnmap, memHeapFree};
@@ -1510,72 +2204,59 @@ static void serve(void)
     CHECK_S(serve1(&c, PF_LOCAL_STD, pf_sc(19, 5, 1), ba, blob, view.shadow, &call), PF_OK);
     CHECK_EQ(pf_get32(call.out[0].p), PF_SERVE_FD_BASE);
     const int closes = mem.closes;
-    pf_serve_heap_release(&c, 1);
     pf_serve_close(&c);
     CHECK_EQ(mem.closes, closes + 1);
     pf_serve_close(&c);
     CHECK_EQ(mem.closes, closes + 1);
 }
 
-// D L: the shell, earlier heap and a 9.96 MiB inline payload leave the handoff arena without a
-// 10 MiB run. Grow without using that arena, then unmap and release the PD's remaining spans.
+// The PD's heap: every request is a buffer of its own. Refused, rejected, unproven and kept spans each go the right way.
 static void heap_growth()
 {
     constexpr uint64_t large = 10ull * 1024 * 1024;
-    PfPool handoff;
-    pf_pool_init(&handoff, 0xd1000000, PF_POOL_BYTES);
-    CHECK_EQ(pf_pool_alloc(&handoff, 0x9c8000, nullptr), 0);
     MemState mem{};
-    mem.handoff = &handoff;
-    mem.noWired = true;
     const PfFs fs = {&mem, memOpen, memRead, memClose, memGetenv, memPrint, &memHeapOps, nullptr, nullptr};
     PfServe c;
     pf_serve_init(&c, &fs, "/npu");
     const uint64_t earlier = heapMap64(&c, PF_MMAP_ADD_PAGES, 3ull * 1024 * 1024, PF_OK);
     CHECK_EQ(c.heap_used, 3ull * 1024 * 1024);
-    CHECK(pf_pool_alloc(&handoff, 10443817, nullptr) >= 0);
-    const uint64_t poolUsed = handoff.used_bytes;
-    CHECK(pf_pool_alloc(&handoff, large, nullptr) < 0);
+    mem.noWired = true;
     heapMap64(&c, PF_MMAP_ADD_PAGES, large, PF_ENOMEMORY);
+    CHECK_EQ(mem.wiredAttempts, 2);                     // one path: a refusal is not tried elsewhere
     mem.noWired = false;
     const uint64_t grown = heapMap64(&c, PF_MMAP_ADD_PAGES, large, PF_OK);
     CHECK(grown != 0);
-    CHECK_EQ(handoff.used_bytes, poolUsed);
-    CHECK_EQ(mem.wiredBytes, large);
+    CHECK_EQ(mem.wiredBytes, large + 3ull * 1024 * 1024);
     heapUnmap64(&c, grown, large, 16, PF_OK);
-    CHECK_EQ(mem.wiredBytes, 0);
-    CHECK_EQ(handoff.used_bytes, poolUsed);
+    CHECK_EQ(mem.wiredBytes, 3ull * 1024 * 1024);
     CHECK_EQ(mem.heapFrees, 1);
 
     mem.mapResult = PF_HEAP_REJECTED;
     heapMap64(&c, PF_MMAP_ADD_PAGES, large, PF_ENOMEMORY);
-    CHECK_EQ(mem.wiredBytes, 0);
+    CHECK_EQ(mem.wiredBytes, 3ull * 1024 * 1024);
     CHECK_EQ(mem.heapFrees, 2);
     mem.mapResult = PF_HEAP_UNCERTAIN;
     heapMap64(&c, PF_MMAP_ADD_PAGES, large, PF_ENOMEMORY);
-    CHECK_EQ(mem.wiredBytes, large);
+    CHECK_EQ(mem.wiredBytes, large + 3ull * 1024 * 1024);
     CHECK_EQ(mem.heapFrees, 2);
     mem.mapResult = PF_HEAP_MAPPED;
     mem.keepHeapUnmaps = 1;
     heapUnmap64(&c, earlier, 3ull * 1024 * 1024, 16, PF_OK);
     CHECK_EQ(c.heap_unmaps_kept, 1);
-    CHECK_EQ(handoff.used_bytes, poolUsed);
     for (unsigned i = 0; i < 40; ++i) heapMap64(&c, PF_MMAP_ADD_PAGES, 16, PF_OK);
     const int attempts = mem.wiredAttempts;
-    heapMap64(&c, PF_MMAP_ADD_PAGES, PF_DMA_LIMIT, PF_ENOMEMORY);
+    heapMap64(&c, PF_MMAP_ADD_PAGES, 0, PF_ENOMEMORY);
     heapMap64(&c, PF_MMAP_ADD_PAGES, UINT64_MAX, PF_ENOMEMORY);
     CHECK_EQ(mem.wiredAttempts, attempts);
-    pf_serve_heap_release(&c, 0);
     CHECK_EQ(mem.heapFrees, 2);
-    CHECK_EQ(mem.wiredBytes, large + 40 * PF_POOL_ALIGN);
+    CHECK_EQ(mem.wiredBytes, large + 3ull * 1024 * 1024 + 40 * PF_POOL_ALIGN);
     CHECK(c.heap != nullptr);
-    pf_serve_heap_release(&c, 1);
+    pf_serve_close(&c);                                 // the end of the process: kept or not, everything goes back
     CHECK_EQ(mem.wiredBytes, 0);
     CHECK_EQ(c.heap_used, 0);
-    CHECK_EQ(handoff.used_bytes, poolUsed - 3ull * 1024 * 1024);
     CHECK_EQ(mem.heapFrees, 44);
     CHECK(c.heap == nullptr);
-    pf_serve_heap_release(&c, 1);
+    pf_serve_close(&c);
     CHECK_EQ(mem.heapFrees, 44);
     // the unserved methods: the 32-bit pair, the share and dma-handle maps
     uint8_t u[16] = {0};
@@ -1959,12 +2640,14 @@ static void loader_stream(const uint8_t (&elf)[kCalculatorSize])
 
 struct FileMapState {
     PfFs fs{};
-    PfPool pool{};
+    PfArena zones{};
     std::vector<uint8_t> dma;
     uint8_t scratch[4096];
     const char *pathList = "/npu";
     unsigned files = 0, mapAttempts = 0, mapCalls = 0, unmapCalls = 0;
     bool failMap = false, zeroMap = false, failUnmap = false, quarantined = false;
+    uint64_t used() const {return pf_arena_used(&zones);}
+    uint32_t live() const {return zones.payloads.allocs + zones.files.allocs - zones.payloads.frees - zones.files.frees;}
 };
 
 // The host substitutes a DSP response for each management invoke. The file copy, pool, and wire builders are shared.
@@ -1977,23 +2660,23 @@ static int testFileMap(void *ctx, int32_t fd, void *fh, uint64_t size, uint64_t 
     CHECK_EQ(state.files, 1);
     ++state.mapAttempts;
     if (state.quarantined) return PF_EFAILED;
-    const int64_t offset = pf_pool_alloc(&state.pool, size, bytes);
+    const int64_t offset = pf_pool_alloc(&state.zones.files, size, bytes);
     if (offset < 0) return PF_EUNSUPPORTED;
     *off = (uint64_t)offset;
     pf_dma_zero(state.dma.data() + *off, *bytes);
     if (pf_filemap_copy(&state.fs, fh, size, state.dma.data() + *off, state.scratch, sizeof state.scratch)) {
-        CHECK_S(pf_pool_free(&state.pool, *off, *bytes), 0);
+        CHECK_S(pf_pool_free(&state.zones.files, *off, *bytes), 0);
         return PF_EFAILED;
     }
     uint8_t req[32], pages[16], rsp[8]{};
     PfWireArg args[4];
-    const uint64_t page = pf_dsp_addr(PF_BANK, state.pool.base + *off);
+    const uint64_t page = pf_dsp_addr(PF_BANK, state.zones.files.base + *off);
     const uint32_t sc = pf_memmap_build(req, pages, rsp, args, 1, fd, 0, PF_MAP_FD, 0, page, *bytes);
     // The inline invoke payload also needs a DMA page before a request can reach the DSP.
     uint64_t payloadBytes = 0;
-    const int64_t payloadOff = pf_pool_alloc(&state.pool, PF_POOL_ALIGN, &payloadBytes);
+    const int64_t payloadOff = pf_pool_alloc(&state.zones.payloads, PF_POOL_ALIGN, &payloadBytes);
     if (payloadOff < 0) {
-        CHECK_EQ(pf_pool_free(&state.pool, *off, *bytes), 0);
+        CHECK_EQ(pf_pool_free(&state.zones.files, *off, *bytes), 0);
         return PF_EUNSUPPORTED;
     }
     ++state.mapCalls;
@@ -2012,9 +2695,9 @@ static int testFileMap(void *ctx, int32_t fd, void *fh, uint64_t size, uint64_t 
     CHECK_EQ(args[2].length, 0);
     CHECK_EQ(args[3].length, 8);
     CHECK(args[3].output);
-    CHECK_EQ(pf_pool_free(&state.pool, (uint64_t)payloadOff, payloadBytes), 0);
+    CHECK_EQ(pf_pool_free(&state.zones.payloads, (uint64_t)payloadOff, payloadBytes), 0);
     if (state.failMap) {
-        CHECK_S(pf_pool_free(&state.pool, *off, *bytes), 0);
+        CHECK_S(pf_pool_free(&state.zones.files, *off, *bytes), 0);
         return PF_EFAILED;
     }
     if (!state.zeroMap) pf_put64(rsp, 0x123456780000ull + *off);
@@ -2033,10 +2716,10 @@ static int testFileUnmap(void *ctx, int32_t fd, uint64_t off, uint64_t bytes, ui
     CHECK_EQ(gVnode.refs, 0);
     CHECK_EQ(gLargeVnode.refs, 0);
     CHECK_EQ(state.files, 0);
-    CHECK(pf_pool_holds(&state.pool, off, bytes));
+    CHECK(pf_pool_holds(&state.zones.files, off, bytes));
     uint8_t req[24];
     PfWireArg args[1];
-    const uint64_t page = pf_dsp_addr(PF_BANK, state.pool.base + off);
+    const uint64_t page = pf_dsp_addr(PF_BANK, state.zones.files.base + off);
     CHECK_EQ(pf_memunmap_build(req, args, 1, fd, dsp, pf_page_span(page, bytes)), pf_sc(11, 1, 0));
     CHECK_EQ(args[0].length, 24);
     CHECK_EQ(pf_get32(req), 1);
@@ -2048,86 +2731,82 @@ static int testFileUnmap(void *ctx, int32_t fd, uint64_t off, uint64_t bytes, ui
         state.quarantined = true;
         return PF_UNMAP_KEPT;
     }
-    CHECK_S(pf_pool_free(&state.pool, off, bytes), 0);
+    CHECK_S(pf_pool_free(&state.zones.files, off, bytes), 0);
     return PF_UNMAP_RELEASED;
 }
 
-// fclose_fd's unmap decision (pad1 m187, PROTO-ccai-fastrpc-040d): the span goes back to the pool only on a
-// completed INIT_MEM_UNMAP the DSP answered 0 with certain DMA; a timeout, a channel error, the exiting PD's
-// 0x8000040d or a quarantined pool keep it pinned.
+// fclose_fd's unmap decision (pad1 m187, PROTO-ccai-fastrpc-040d): the span goes back to the zone only on a completed
+// INIT_MEM_UNMAP the DSP answered 0; a timeout, a channel error or an ending process's 0x8000040d keeps it.
 static void unmap_outcome()
 {
-    CHECK_EQ(pf_unmap_outcome(0, 0, 0), PF_UNMAP_RELEASED);
-    CHECK_EQ(pf_unmap_outcome(ETIMEDOUT, 0, 0), PF_UNMAP_KEPT);
-    CHECK_EQ(pf_unmap_outcome(EPIPE, 0, 0), PF_UNMAP_KEPT);
-    CHECK_EQ(pf_unmap_outcome(0, (int32_t)0x8000040du, 0), PF_UNMAP_KEPT);
-    CHECK_EQ(pf_unmap_outcome(0, PF_EBADPARM, 0), PF_UNMAP_KEPT);
-    CHECK_EQ(pf_unmap_outcome(0, 0, 1), PF_UNMAP_KEPT);
+    CHECK_EQ(pf_unmap_outcome(0, 0), PF_UNMAP_RELEASED);
+    CHECK_EQ(pf_unmap_outcome(ETIMEDOUT, 0), PF_UNMAP_KEPT);
+    CHECK_EQ(pf_unmap_outcome(EPIPE, 0), PF_UNMAP_KEPT);
+    CHECK_EQ(pf_unmap_outcome(0, (int32_t)PF_DSP_EXITING), PF_UNMAP_KEPT);
+    CHECK_EQ(pf_unmap_outcome(0, PF_EBADPARM), PF_UNMAP_KEPT);
 }
 
-// The invoke tid: the DSP shell spawns one user thread per tidA it has not seen and keeps it for the PD's life,
-// and the unsigned shell stopped after eleven (pad1 m180: three missing-module opens, then NEXT2 d0101 -- the
-// twelfth tid -- never delivered reverse call 4's reply). The kernel's lowest-free context id allocation over
-// a 100-loop hello (open + add + close per process, reverse calls pulled by NEXT2 between) must stay on a
-// handful of tids, and the same id must give the same tid whatever its sequence.
+// The invoke tid: the DSP shell spawns one user thread per tidA it has not seen and keeps it for the process's life, and the
+// unsigned shell stopped after eleven (pad1 m180: three missing-module opens, then NEXT2 d0101 -- the twelfth tid -- never
+// delivered reverse call 4's reply). The lowest free slot of the process gives a 100-loop hello (open, add and close, with
+// reverse calls pulled by NEXT2 between) a handful of tids, and no two processes share one.
 static void wire_tids()
 {
-    CHECK_EQ(pf_wire_tid(1, 2), 1003u);
-    CHECK_EQ(pf_wire_tid(1, 0x1ff), 1u + 1000u + 0xffu);
-    CHECK(pf_wire_tid(1, 1) != pf_wire_tid(1, 2));   // the parked NEXT2 and a user call: two threads
-    uint8_t owner[256];
-    memset(owner, 0xff, sizeof owner);
-    auto take = [&](uint8_t session) -> uint32_t {
-        for (uint32_t t = 1; t <= 255; ++t)
-            if (owner[t] == 0xff) {owner[t] = session; return t;}
-        return 0;
+    CHECK_EQ(pf_wire_tid(1, 2), 2003u);
+    std::set<uint32_t> every;
+    for (uint32_t client = 0; client <= PF_CLIENTS; ++client)
+        for (uint32_t slot = 0; slot < PF_TID_SLOTS; ++slot) {
+            const uint32_t tid = pf_wire_tid(client, slot);
+            CHECK(tid != 0);
+            every.insert(tid);
+        }
+    CHECK_EQ(every.size(), (PF_CLIENTS + 1) * PF_TID_SLOTS);
+    uint64_t slots = 0;
+    const auto take = [&] {
+        const auto slot = (uint32_t)__builtin_ctzll(~slots);
+        slots |= 1ull << slot;
+        return slot;
     };
-    std::map<uint32_t, unsigned> tids;
-    const uint32_t client = 1;
-    uint32_t next2 = take(0);                            // the listener parks first
-    tids[pf_wire_tid(client, next2)]++;
+    std::set<uint32_t> tids;
+    uint32_t next2 = take();                             // the listener parks first
     for (unsigned loop = 0; loop < 100; ++loop) {
         for (unsigned call = 0; call < 3; ++call) {      // open, add, close
-            const uint32_t id = take(1);
-            CHECK(id != 0);
-            tids[pf_wire_tid(client, id)]++;
+            const uint32_t slot = take();
+            tids.insert(pf_wire_tid(1, slot));
             for (unsigned reverse = 0; reverse < 3; ++reverse) {   // each reverse call: NEXT2 answers, pulls again
-                owner[next2] = 0xff;
-                next2 = take(0);
-                tids[pf_wire_tid(client, next2)]++;
+                slots &= ~(1ull << next2);
+                next2 = take();
+                tids.insert(pf_wire_tid(1, next2));
             }
-            owner[id] = 0xff;
+            slots &= ~(1ull << slot);
         }
     }
-    CHECK(tids.size() <= 3u);                            // far under the shell's eleven
     CHECK_EQ(tids.size(), 2u);
-    // The old per-invoke tid (client + 1000 + seq) gave one DSP thread per call: the twelfth broke the PD.
-    std::map<uint32_t, unsigned> old;
-    for (uint32_t seq = 1; seq <= 12; ++seq) old[client + 1000u + (seq & 0xffffu)]++;
-    CHECK_EQ(old.size(), 12u);
 }
 
 static void reply_wakes()
 {
     constexpr uint64_t ctx = 0x10201;
     PfReply reply{ctx, 0, false};
-    auto ready = [] {return true;};
-    auto running = [] {return false;};
+    auto waiting = [] {return 0;};
     auto unexpected = [] {CHECK(false); return true;};
     CHECK(!reply.complete(ctx + 0x10000, 46));  // reused ID, wrong sequence
     CHECK(reply.complete(ctx, -5));             // response raced the send completion
     CHECK(!reply.complete(ctx, 0));
-    CHECK_EQ(reply.wait(ready, running, unexpected), 0);
+    CHECK_EQ(reply.wait(waiting, unexpected), 0);
     CHECK_S(reply.value, -5);
     reply = {ctx, 0, false};
-    CHECK_EQ(reply.wait(ready, running, [&] {return reply.complete(ctx, 7);}), 0); // timeout race
+    CHECK_EQ(reply.wait(waiting, [&] {return reply.complete(ctx, 7);}), 0); // timeout race
     CHECK_EQ(reply.value, 7);
     reply = {ctx, 0, false};
-    CHECK_EQ(reply.wait(ready, running, [] {return true;}), ETIMEDOUT);
-    CHECK_EQ(reply.wait(running, running, unexpected), EPIPE);
-    CHECK_EQ(reply.wait(ready, ready, unexpected), ECANCELED); // stopped NEXT2
-    CHECK_EQ(reply.wait(ready, running, [&] {reply.context = 0; return false;}), EPIPE);
-    CHECK(!reply.complete(ctx, 5));
+    CHECK_EQ(reply.wait(waiting, [] {return true;}), ETIMEDOUT);
+    CHECK_EQ(reply.wait([] {return ECONNRESET;}, unexpected), ECONNRESET);   // the process ended
+    int ended = 0;
+    CHECK_EQ(reply.wait([&] {return ended;}, [&] {ended = EPIPE; return true;}), EPIPE);   // and not a timeout
+    CHECK(reply.complete(ctx, 5));
+    CHECK_EQ(reply.wait([] {return ECONNRESET;}, unexpected), 0);            // an answer that is there wins
+    reply = {0, 0, false};
+    CHECK(!reply.complete(0, 5));
 
     // Force the callback to wait for the sleeper to drop the routing lock.
     // A spurious wake must not finish the request or extend the deadline.
@@ -2141,7 +2820,7 @@ static void reply_wakes()
     });
     unsigned sleeps = 0;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    CHECK_EQ(reply.wait(ready, running, [&] {
+    CHECK_EQ(reply.wait(waiting, [&] {
         if (!sleeps++) return false;
         return event.wait_until(waiter, deadline) == std::cv_status::timeout;
     }), 0);
@@ -2158,23 +2837,33 @@ static void reply_wakes()
     CHECK_EQ(times.last, 42);
 }
 
+// The payload of a call whose caller has left stays taken until the answer with its whole context.
+struct LatePayload {uint64_t context, offset, bytes;};
+static bool retire(PfPool *pool, LatePayload *late, uint64_t context)
+{
+    if (!late->context || late->context != context) return false;
+    CHECK_EQ(pf_pool_free(pool, late->offset, late->bytes), 0);
+    *late = {};
+    return true;
+}
+
 // A scripted DSP works on production wire buffers while a forward request is outstanding.
 template <typename Dsp>
-static int calculator_invoke(FileMapState &state, PfLateInvoke &late, uint64_t context, uint32_t handle,
+static int calculator_invoke(FileMapState &state, LatePayload &late, uint64_t context, uint32_t handle,
                              uint32_t sc, std::initializer_list<PfWireArg> args, bool timeout, Dsp dsp)
 {
     if (state.quarantined) return EPIPE;
     uint64_t bytes = 0;
-    const int64_t off = pf_pool_alloc(&state.pool, PF_POOL_ALIGN, &bytes);
+    const int64_t off = pf_pool_alloc(&state.zones.payloads, PF_POOL_ALIGN, &bytes);
     CHECK(off >= 0);
     if (off < 0) return ENOMEM;
-    const uint64_t address = pf_dsp_addr(PF_BANK, state.pool.base + (uint64_t)off);
+    const uint64_t address = pf_dsp_addr(PF_BANK, state.zones.payloads.base + (uint64_t)off);
     uint8_t *payload = state.dma.data() + off;
     const uint32_t n = (uint32_t)args.size();
     const int64_t used = pf_wire_build(payload, bytes, address, args.begin(), n, sc);
     CHECK(used > 0);
     if (used <= 0) {
-        CHECK_EQ(pf_pool_free(&state.pool, (uint64_t)off, bytes), 0);
+        CHECK_EQ(pf_pool_free(&state.zones.payloads, (uint64_t)off, bytes), 0);
         return EINVAL;
     }
     uint8_t msg[PF_MSG_BYTES];
@@ -2185,16 +2874,16 @@ static int calculator_invoke(FileMapState &state, PfLateInvoke &late, uint64_t c
     dsp([&](unsigned i) {return payload + (pf_get64(payload + i * 16) - address);});
 
     PfReply reply{context, 0, false};
-    const int err = reply.wait([] {return true;}, [] {return false;}, [&] {
+    const int err = reply.wait([] {return 0;}, [&] {
         return timeout || !reply.complete(pf_get64(msg + 8), 0);
     });
     CHECK_EQ(err, timeout ? ETIMEDOUT : 0);
-    const auto result = pf_invoke_dma_finish(&late, {context, (uint64_t)off, bytes}, err != 0, err == ETIMEDOUT);
-    CHECK_EQ(result, timeout ? PF_INVOKE_DETACH : PF_INVOKE_FREE);
-    if (result == PF_INVOKE_QUARANTINE) state.quarantined = true;
-    if (timeout) return ETIMEDOUT; // A late reply can no longer update caller outputs.
+    if (timeout) {
+        late = {context, (uint64_t)off, bytes};
+        return ETIMEDOUT;                  // a late reply can no longer update the caller's outputs
+    }
     CHECK_EQ(pf_wire_read_outputs(payload, args.begin(), n), 0);
-    CHECK_EQ(pf_pool_free(&state.pool, (uint64_t)off, bytes), 0);
+    CHECK_EQ(pf_pool_free(&state.zones.payloads, (uint64_t)off, bytes), 0);
     return 0;
 }
 
@@ -2204,11 +2893,12 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
     gLargeVnode = {libcxx.data(), libcxx.size(), 0, 0, 0, 0, false, false, false};
     FileMapState state;
     state.dma.assign(PF_POOL_BYTES, 0xa5);
-    constexpr uint64_t residentBytes = 0x760000; // shell, listener and heap leave about 17.6 MiB free
+    constexpr uint64_t residentBytes = 0x760000; // the serve buffers, the shell and its init memory
+    constexpr uint64_t firstFile = PF_PAYLOAD_ZONE_BYTES;
     const auto initPool = [&] {
-        pf_pool_init(&state.pool, 0x9d200000, state.dma.size());
+        pf_arena_init(&state.zones, 0x9d200000, state.dma.size(), PF_FILE_ZONE_BYTES);
         uint64_t bytes = 0;
-        CHECK_EQ(pf_pool_alloc(&state.pool, residentBytes, &bytes), 0);
+        CHECK_EQ(pf_pool_alloc(&state.zones.payloads, residentBytes, &bytes), 0);
         CHECK_EQ(bytes, residentBytes);
         state.quarantined = false;
     };
@@ -2306,7 +2996,7 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
         CHECK_EQ(pf_get32(call.out[0].p), fd);
         CHECK_EQ(pf_get32(call.out[0].p + 4), node.size);
         PfWireArg args[4];
-        pf_next2_prepare(arena, pf_dsp_addr(PF_BANK, state.pool.base), 0x385, c.result,
+        pf_next2_prepare(arena, pf_dsp_addr(PF_BANK, state.zones.payloads.base), 0x385, c.result,
                          view.shadow + PF_SERVE_IN_CAPACITY, c.out_length, args);
         CHECK_EQ(args[1].length, 16);
         CHECK_EQ(pf_get32(arena + PF_SERVE_OUT_BLOB), 8);
@@ -2315,7 +3005,7 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
     };
     const auto expectFallback = [&](PfBuf path, const TestVnode &node, bool withEnv = false) {
         const unsigned fallbacks = c.file_map_fallbacks, maps = state.mapCalls, unmaps = state.unmapCalls;
-        const uint64_t used = state.pool.used_bytes;
+        const uint64_t used = state.used();
         const unsigned opens = node.opens, closes = node.closes;
         if (withEnv) openEnv(path, string(";"), read, PF_EUNSUPPORTED);
         else open(path, read, PF_EUNSUPPORTED);
@@ -2323,7 +3013,7 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
         CHECK_EQ(node.opens - opens, node.closes - closes);
         CHECK_EQ(c.file_map_fallbacks, fallbacks + 1);
         PfWireArg args[4];
-        pf_next2_prepare(arena, pf_dsp_addr(PF_BANK, state.pool.base), 0x385, c.result,
+        pf_next2_prepare(arena, pf_dsp_addr(PF_BANK, state.zones.payloads.base), 0x385, c.result,
                          view.shadow + PF_SERVE_IN_CAPACITY, c.out_length, args);
         CHECK_EQ(pf_get32(arena + PF_SERVE_PRIM_IN + 4), 20);
         CHECK_EQ(args[1].length, 0);
@@ -2344,31 +3034,32 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
         reverse(pf_sc(3, 1, 0), {{in, 4}}, {}, PF_OK);
         CHECK_EQ(state.mapCalls, maps);
         CHECK_EQ(state.unmapCalls, unmaps);
-        CHECK_EQ(state.pool.used_bytes, used);
+        CHECK_EQ(state.used(), used);
     };
 
     openEnv(name, string(";"), read);
-    checkReply(0, residentBytes, gVnode);
+    checkReply(0, firstFile, gVnode);
     close(PF_SERVE_MAP_FD_BASE);
-    CHECK_EQ(state.pool.used_bytes, residentBytes);
+    CHECK_EQ(state.used(), residentBytes);
     state.pathList = "/missing:/also-missing;/absent/";
     gVnode.transferLimit = 0;
     openEnv(name, string(":;"), read, PF_EFAILED);
     state.pathList = "/missing:/also-missing;/npu/";
     openEnv(name, string(":;"), read);
-    checkReply(0, residentBytes, gVnode);
+    checkReply(0, firstFile, gVnode);
     close(PF_SERVE_MAP_FD_BASE);
-    CHECK_EQ(state.pool.used_bytes, residentBytes);
+    CHECK_EQ(state.used(), residentBytes);
     open(string(kStreamPath), read);
-    checkReply(0, residentBytes, gVnode);
+    checkReply(0, firstFile, gVnode);
     close(PF_SERVE_MAP_FD_BASE);
-    CHECK_EQ(state.pool.used_bytes, residentBytes);
+    CHECK_EQ(state.used(), residentBytes);
     CHECK_EQ(c.opens, 3);
     CHECK_EQ(c.file_maps, 3);
     CHECK_EQ(c.reads, 3);
     CHECK_EQ(c.bytes, 3 * sizeof elf);
-    CHECK_EQ(state.pool.allocs, state.pool.frees + 1);
-    CHECK_EQ(state.pool.high_water, residentBytes + 0x2000 + PF_POOL_ALIGN);
+    CHECK_EQ(state.live(), 1);
+    CHECK_EQ(state.zones.payloads.high_water, residentBytes + PF_POOL_ALIGN);
+    CHECK_EQ(state.zones.files.high_water, 0x2000);
     CHECK_EQ(state.mapCalls, 3);
     CHECK_EQ(state.unmapCalls, 3);
     CHECK(!strcmp(c.note, "/missing/libcalculator_skel.so"));
@@ -2406,19 +3097,19 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
     state.pathList = "/npu";
     {
         const unsigned maps = state.mapCalls, unmaps = state.unmapCalls, opens = c.opens, missed = c.missing;
-        const uint64_t used = state.pool.used_bytes;
+        const uint64_t used = state.used();
         for (unsigned loop = 0; loop < 100; ++loop)
             openEnv(string("./liblibcalculator.so_skel.so"), string(";"), read, PF_EFAILED);
         CHECK_EQ(state.mapCalls, maps);
         CHECK_EQ(state.unmapCalls, unmaps);
         CHECK_EQ(c.opens, opens);
-        CHECK_EQ(state.pool.used_bytes, used);
+        CHECK_EQ(state.used(), used);
         CHECK_EQ(c.missing - missed, 100u);
         for (const auto &map : c.map) CHECK(!map.used);
         openEnv(name, string(";"), read);
-        checkReply(0, residentBytes, gVnode);
+        checkReply(0, firstFile, gVnode);
         close(PF_SERVE_MAP_FD_BASE);
-        CHECK_EQ(state.pool.used_bytes, used);
+        CHECK_EQ(state.used(), used);
     }
 
     // Keep both dependency maps live, close independently, then reuse the slots and DMA space.
@@ -2426,16 +3117,16 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
     const uint64_t largeBytes = (libcxx.size() + PF_POOL_ALIGN - 1) & ~(PF_POOL_ALIGN - 1ull);
     for (unsigned cycle = 0; cycle < 3; ++cycle) {
         openEnv(largeName, string(";"), read);
-        checkReply(0, residentBytes, gLargeVnode);
+        checkReply(0, firstFile, gLargeVnode);
         openEnv(name, string(";"), read);
-        checkReply(1, residentBytes + largeBytes, gVnode);
-        checkMapped(0, residentBytes, gLargeVnode);
-        CHECK_EQ(state.pool.used_bytes, residentBytes + largeBytes + 0x2000);
+        checkReply(1, firstFile + largeBytes, gVnode);
+        checkMapped(0, firstFile, gLargeVnode);
+        CHECK_EQ(state.used(), residentBytes + largeBytes + 0x2000);
         close(PF_SERVE_MAP_FD_BASE);
-        CHECK_EQ(state.pool.used_bytes, residentBytes + 0x2000);
-        checkMapped(1, residentBytes + largeBytes, gVnode);
+        CHECK_EQ(state.used(), residentBytes + 0x2000);
+        checkMapped(1, firstFile + largeBytes, gVnode);
         close(PF_SERVE_MAP_FD_BASE + 1);
-        CHECK_EQ(state.pool.used_bytes, residentBytes);
+        CHECK_EQ(state.used(), residentBytes);
     }
 
     CHECK_EQ(PF_SERVE_MAPS, 16);
@@ -2445,27 +3136,27 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
     CHECK_EQ(pf_get32(call.out[0].p + 4), sizeof elf);
     for (unsigned slot = 1; slot < PF_SERVE_MAPS; ++slot) {
         open(string(kStreamPath), read);
-        checkReply(slot, residentBytes + slot * 0x2000, gVnode);
+        checkReply(slot, firstFile + slot * 0x2000, gVnode);
     }
     const unsigned attemptsBeforeFull = state.mapAttempts;
     expectFallback(string(kStreamPath), gVnode);
     CHECK_EQ(state.mapAttempts, attemptsBeforeFull);
-    CHECK_EQ(state.pool.used_bytes, residentBytes + PF_SERVE_MAPS * 0x2000);
+    CHECK_EQ(state.used(), residentBytes + PF_SERVE_MAPS * 0x2000);
     for (unsigned slot = PF_SERVE_MAPS; slot-- > 0;) close(PF_SERVE_MAP_FD_BASE + slot);
-    CHECK_EQ(state.pool.used_bytes, residentBytes);
-    CHECK_EQ(state.pool.allocs, state.pool.frees + 1);
+    CHECK_EQ(state.used(), residentBytes);
+    CHECK_EQ(state.live(), 1);
 
-    // Leave too little DMA for the file, then enough for the file but no page for its RPC payload.
-    const uint64_t availableBytes[] = {1u << 20, largeBytes};
-    for (uint64_t available : availableBytes) {
+    // Leave too little of the file zone for the file, then room for the file but no page for its RPC payload.
+    const struct {PfPool *zone; uint64_t bytes;} pressure[] = {
+        {&state.zones.files, PF_FILE_ZONE_BYTES - (1u << 20)}, {&state.zones.payloads, PF_PAYLOAD_ZONE_BYTES - residentBytes}};
+    for (const auto &full : pressure) {
         uint64_t pressureBytes = 0;
-        const int64_t pressureOff = pf_pool_alloc(&state.pool, state.dma.size() - residentBytes - available,
-                                                  &pressureBytes);
-        CHECK_S(pressureOff, (int64_t)residentBytes);
-        const unsigned poolFailures = state.pool.failed;
+        const int64_t pressureOff = pf_pool_alloc(full.zone, full.bytes, &pressureBytes);
+        CHECK(pressureOff > 0);
+        const unsigned poolFailures = full.zone->failed;
         expectFallback(string(kLargePath), gLargeVnode, true);
-        CHECK_EQ(state.pool.failed, poolFailures + 1);
-        CHECK_EQ(pf_pool_free(&state.pool, (uint64_t)pressureOff, pressureBytes), 0);
+        CHECK_EQ(full.zone->failed, poolFailures + 1);
+        CHECK_EQ(pf_pool_free(full.zone, (uint64_t)pressureOff, pressureBytes), 0);
     }
     CHECK_EQ(state.mapAttempts, attemptsBeforeFull + 2);
     CHECK_EQ(c.file_map_fallbacks, 7);
@@ -2475,13 +3166,13 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
     open(string(kStreamPath), read, PF_EFAILED);
     gVnode.failRead = false;
     CHECK_EQ(state.mapCalls, mapsBeforeErrors);
-    CHECK_EQ(state.pool.used_bytes, residentBytes);
+    CHECK_EQ(state.used(), residentBytes);
     state.failMap = true;
     open(string(kStreamPath), read, PF_EFAILED);
     CHECK_EQ(state.mapCalls, mapsBeforeErrors + 1);
     CHECK(!c.map[0].used);
-    CHECK_EQ(state.pool.used_bytes, residentBytes);
-    CHECK_EQ(state.pool.allocs, state.pool.frees + 1);
+    CHECK_EQ(state.used(), residentBytes);
+    CHECK_EQ(state.live(), 1);
     state.failMap = false;
 
     state.zeroMap = true;
@@ -2489,17 +3180,17 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
     CHECK_EQ(state.mapCalls, mapsBeforeErrors + 2);
     CHECK(!c.map[0].used);
     CHECK(state.quarantined);
-    CHECK_EQ(state.pool.used_bytes, residentBytes + 0x2000);
-    CHECK(pf_pool_holds(&state.pool, residentBytes, 0x2000));
+    CHECK_EQ(state.used(), residentBytes + 0x2000);
+    CHECK(pf_pool_holds(&state.zones.files, firstFile, 0x2000));
     open(string(kStreamPath), read, PF_EFAILED);
     CHECK_EQ(state.mapCalls, mapsBeforeErrors + 2);
-    CHECK_EQ(state.pool.used_bytes, residentBytes + 0x2000);
+    CHECK_EQ(state.used(), residentBytes + 0x2000);
     CHECK_EQ(c.file_map_fallbacks, 7);
 
     initPool();
     state.zeroMap = false;
     open(string(kStreamPath), read);
-    checkReply(0, residentBytes, gVnode);
+    checkReply(0, firstFile, gVnode);
     // An unacknowledged INIT_MEM_UNMAP (pad1 m187's DSP could not have been told): the DSP's side of the file is
     // closed, so fclose_fd still answers PF_OK, but the span stays allocated and the slot stays held (kept) and
     // never matches or maps again until the PD release clears it.
@@ -2511,39 +3202,39 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
     CHECK(c.map[0].kept);
     CHECK_EQ(c.file_unmaps_kept, keptBefore + 1);
     CHECK(state.quarantined);
-    CHECK_EQ(state.pool.used_bytes, residentBytes + 0x2000);
-    CHECK(pf_pool_holds(&state.pool, residentBytes, 0x2000));
+    CHECK_EQ(state.used(), residentBytes + 0x2000);
+    CHECK(pf_pool_holds(&state.zones.files, firstFile, 0x2000));
     close(PF_SERVE_MAP_FD_BASE, PF_EBADPARM);
     CHECK(c.map[0].kept);
-    CHECK_EQ(state.pool.used_bytes, residentBytes + 0x2000);
+    CHECK_EQ(state.used(), residentBytes + 0x2000);
     // A kept slot is never handed out again: the next map takes slot 1 and a fresh span.
     state.quarantined = false;
     state.failUnmap = false;
     open(string(kStreamPath), read);
-    checkReply(1, residentBytes + 0x2000, gVnode);
+    checkReply(1, firstFile + 0x2000, gVnode);
     CHECK(c.map[0].kept);
     close(PF_SERVE_MAP_FD_BASE + 1);
     CHECK(!c.map[1].used);
-    CHECK_EQ(state.pool.used_bytes, residentBytes + 0x2000);
+    CHECK_EQ(state.used(), residentBytes + 0x2000);
     // Every slot kept: further opens fall back to streams, nothing maps over a pinned span.
     state.failUnmap = true;
     for (unsigned slot = 1; slot < PF_SERVE_MAPS; ++slot) {
         state.quarantined = false;
         open(string(kStreamPath), read);
-        checkReply(slot, residentBytes + slot * 0x2000, gVnode);
+        checkReply(slot, firstFile + slot * 0x2000, gVnode);
         close(PF_SERVE_MAP_FD_BASE + slot);
         CHECK(c.map[slot].kept);
     }
     state.quarantined = false;
     state.failUnmap = false;
     expectFallback(string(kStreamPath), gVnode);
-    CHECK_EQ(state.pool.used_bytes, residentBytes + PF_SERVE_MAPS * 0x2000);
+    CHECK_EQ(state.used(), residentBytes + PF_SERVE_MAPS * 0x2000);
     // The PD release (stopServe) frees the used slots' spans, then pf_serve_close forgets them.
     for (const auto &slot : c.map)
-        if (slot.used) CHECK_EQ(pf_pool_free(&state.pool, slot.pool_off, slot.aligned_bytes), 0);
+        if (slot.used) CHECK_EQ(pf_pool_free(&state.zones.files, slot.pool_off, slot.aligned_bytes), 0);
     pf_serve_close(&c);
     for (const auto &slot : c.map) CHECK(!slot.used && !slot.kept);
-    CHECK_EQ(state.pool.used_bytes, residentBytes);
+    CHECK_EQ(state.used(), residentBytes);
     pf_serve_init(&c, &state.fs, "/npu");
 
     // Closing the reverse service drops its bookkeeping without invoking a dead DSP.
@@ -2563,7 +3254,7 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
     for (const auto scenario : {Skeleton, Dependency, LateDependency}) {
         initPool();
         pf_serve_init(&c, &state.fs, "/npu");
-        PfLateInvoke late{};
+        LatePayload late{};
         uint32_t sequence = 0;
         const auto forward = [&](uint32_t handle, uint32_t sc, std::initializer_list<PfWireArg> args,
                                  bool timeout, const auto &dsp) {
@@ -2572,7 +3263,7 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
         };
         const auto reverseReply = [&](uint32_t expectedBytes, int32_t expected = PF_OK) {
             PfWireArg next[4];
-            pf_next2_prepare(arena, pf_dsp_addr(PF_BANK, state.pool.base), ++c.rctx, c.result,
+            pf_next2_prepare(arena, pf_dsp_addr(PF_BANK, state.zones.payloads.base), ++c.rctx, c.result,
                              view.shadow + PF_SERVE_IN_CAPACITY, c.out_length, next);
             CHECK_EQ(pf_get32(arena + PF_SERVE_PRIM_IN), c.rctx);
             CHECK_EQ(pf_get32(arena + PF_SERVE_PRIM_IN + 4), expected);
@@ -2592,12 +3283,12 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
                 pf_put32(prim, missing.n);
                 pf_put32(prim + 4, sizeof errText);
                 const unsigned maps = state.mapCalls, unmaps = state.unmapCalls;
-                const uint64_t used = state.pool.used_bytes;
+                const uint64_t used = state.used();
                 CHECK_EQ(forward(0, pf_sc(0, 2, 2), {{0, prim, 8, 0, 0}, {0, missing.p, missing.n, 0, 0},
                                  {0, out, 8, 0, 1}, {0, errText, sizeof errText, 0, 1}}, false, [&](auto arg) {
                     openEnv(string("libmissing_skel.so"), string(";"), read, PF_EFAILED);
                     PfWireArg next[4];
-                    pf_next2_prepare(arena, pf_dsp_addr(PF_BANK, state.pool.base), ++c.rctx, c.result,
+                    pf_next2_prepare(arena, pf_dsp_addr(PF_BANK, state.zones.payloads.base), ++c.rctx, c.result,
                                      view.shadow + PF_SERVE_IN_CAPACITY, c.out_length, next);
                     CHECK_EQ(pf_get32(arena + PF_SERVE_PRIM_IN + 4), PF_EFAILED);
                     CHECK_EQ(next[1].length, 0);
@@ -2608,7 +3299,7 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
                 CHECK_EQ(pf_get32(out + 4), 110);
                 CHECK_EQ(state.mapCalls, maps);
                 CHECK_EQ(state.unmapCalls, unmaps);
-                CHECK_EQ(state.pool.used_bytes, used);
+                CHECK_EQ(state.used(), used);
                 for (const auto &map : c.map) CHECK(!map.used);
                 ++negatives;
             }
@@ -2632,13 +3323,13 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
                 if (scenario == Skeleton) {
                     const unsigned unmaps = state.unmapCalls;
                     const uint64_t spanOff = c.map[0].pool_off, spanBytes = c.map[0].aligned_bytes;
-                    const uint64_t usedMapped = state.pool.used_bytes;
+                    const uint64_t usedMapped = state.used();
                     close(PF_SERVE_MAP_FD_BASE);
                     // The unmap was acknowledged and the span given back BEFORE the NEXT2 carries the reply.
                     CHECK_EQ(state.unmapCalls, unmaps + 1);
                     CHECK(!c.map[0].used);
-                    CHECK(!pf_pool_holds(&state.pool, spanOff, spanBytes));
-                    CHECK_EQ(state.pool.used_bytes, usedMapped - spanBytes);
+                    CHECK(!pf_pool_holds(&state.zones.files, spanOff, spanBytes));
+                    CHECK_EQ(state.used(), usedMapped - spanBytes);
                     reverseReply(0);
                 } else {
                     const PfBuf stream = string(kStreamPath);
@@ -2692,10 +3383,10 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
             // still arrive after the client is gone, including after the next open/add/close.
             CHECK(!c.map[0].used);
             CHECK(!state.quarantined);
-            CHECK_EQ(state.pool.used_bytes, residentBytes + (scenario == LateDependency ? PF_POOL_ALIGN : 0));
+            CHECK_EQ(state.used(), residentBytes + (scenario == LateDependency ? PF_POOL_ALIGN : 0));
             if (late.context) {
-                CHECK_EQ(pf_pool_retire_invoke(&state.pool, &late, late.context + 0x10000), 0);
-                CHECK(pf_pool_holds(&state.pool, late.offset, late.bytes));
+                CHECK_EQ(retire(&state.zones.payloads, &late, late.context + 0x10000), 0);
+                CHECK(pf_pool_holds(&state.zones.payloads, late.offset, late.bytes));
             }
         }
         if (scenario == LateDependency) {
@@ -2703,11 +3394,11 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
             pf_put64(response, late.context);
             uint64_t ctx = 0;
             pf_rsp_parse(response, &ctx, nullptr);
-            CHECK_EQ(pf_pool_retire_invoke(&state.pool, &late, ctx), 1);
-            CHECK_EQ(pf_pool_retire_invoke(&state.pool, &late, ctx), 0);
+            CHECK_EQ(retire(&state.zones.payloads, &late, ctx), 1);
+            CHECK_EQ(retire(&state.zones.payloads, &late, ctx), 0);
         }
-        CHECK_EQ(state.pool.used_bytes, residentBytes);
-        CHECK_EQ(state.pool.allocs, state.pool.frees + 1);
+        CHECK_EQ(state.used(), residentBytes);
+        CHECK_EQ(state.live(), 1);
         CHECK_EQ(c.file_maps, connections);
         CHECK_EQ(state.unmapCalls - unmappedBefore, connections);
         CHECK_EQ(c.file_unmaps, connections);
@@ -2727,7 +3418,7 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
     pf_serve_init(&c, &state.fs, "/npu");
     // The NEXT2 the kernel would send next: its out blob is the served call's reply, byte for byte.
     const auto next2Reply = [&](PfWireArg *args) {
-        pf_next2_prepare(arena, pf_dsp_addr(PF_BANK, state.pool.base), c.rctx, c.result,
+        pf_next2_prepare(arena, pf_dsp_addr(PF_BANK, state.zones.payloads.base), c.rctx, c.result,
                          view.shadow + PF_SERVE_IN_CAPACITY, c.out_length, args);
         return std::vector<uint8_t>(arena + PF_SERVE_OUT_BLOB, arena + PF_SERVE_OUT_BLOB + c.out_length);
     };
@@ -2744,7 +3435,7 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
     };
     const std::vector<uint8_t> firstOpen = moduleOpen("apps_std");
     openEnv(name, string(";"), read);
-    checkReply(0, residentBytes, gVnode);
+    checkReply(0, firstFile, gVnode);
 
     // The teardown's second reverse open, on the new session: the same handle, the same bytes.
     c.rctx = 0x38b;
@@ -2768,8 +3459,8 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
     CHECK_EQ(c.out_length, 0);
     CHECK(!c.map[0].used);
     CHECK_EQ(state.unmapCalls, teardownUnmaps + 1);
-    CHECK_EQ(state.pool.used_bytes, residentBytes);
-    CHECK_EQ(state.pool.allocs, state.pool.frees + 1);
+    CHECK_EQ(state.used(), residentBytes);
+    CHECK_EQ(state.live(), 1);
     PfWireArg closeArgs[4];
     const std::vector<uint8_t> reply = next2Reply(closeArgs);
     CHECK(reply.empty());
@@ -2781,73 +3472,222 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
     CHECK_EQ(c.unknown, 0);
     CHECK_EQ(c.file_maps, 1);
     pf_serve_close(&c);
-    CHECK_EQ(state.pool.used_bytes, residentBytes);
+    CHECK_EQ(state.used(), residentBytes);
     CHECK_EQ(gVnode.opens, gVnode.closes);
 }
 
-static void late_inline_reply(void)
+// ---- a library file on a page that held a payload (REA-dsp-session-1223) ----
+// The DSP's cache as the shell uses it: it keeps what it read of a payload, it maps a file without a cache operation, it drops
+// a file's exact range at the unmap, and it drops everything when 1 MiB or more is unmapped at once.
+struct DspCache {
+    std::map<uint64_t, std::vector<uint8_t>> pages;            // by DSP address
+    void read(uint64_t dsp, const uint8_t *memory, uint64_t bytes)
+    {
+        for (uint64_t at = 0; at < bytes; at += PF_POOL_ALIGN)
+            pages.try_emplace(dsp + at, memory + at, memory + at + PF_POOL_ALIGN);
+    }
+    bool same(uint64_t dsp, const uint8_t *file, uint64_t bytes) const
+    {
+        for (uint64_t at = 0; at < bytes; at += PF_POOL_ALIGN)
+            if (memcmp(pages.at(dsp + at).data(), file + at, PF_POOL_ALIGN)) return false;
+        return true;
+    }
+    void unmapped(uint64_t dsp, uint64_t bytes)
+    {
+        if (bytes >= 0x100000) return pages.clear();
+        for (uint64_t at = 0; at < bytes; at += PF_POOL_ALIGN) pages.erase(dsp + at);
+    }
+};
+
+struct Sessions {
+    PfPool *payloads, *files;
+    std::vector<uint8_t> memory = std::vector<uint8_t>(PF_POOL_BYTES);
+    DspCache cache{};
+    std::set<uint64_t> payloadPages{}, filePages{};            // every page that ever held one, over all lives of the driver
+    unsigned opens = 0, wrong = 0;
+
+    struct Span {uint64_t off, bytes;};
+    Span payload(uint64_t size, uint8_t with)
+    {
+        Span s{};
+        const int64_t off = pf_pool_alloc(payloads, size, &s.bytes);
+        CHECK(off >= 0);
+        s.off = (uint64_t)off;
+        memset(memory.data() + s.off, with, s.bytes);
+        cache.read(payloads->base + s.off, memory.data() + s.off, s.bytes);
+        for (uint64_t at = 0; at < s.bytes; at += PF_POOL_ALIGN) payloadPages.insert(s.off + at);
+        return s;
+    }
+    void done(const Span &s) {CHECK_EQ(pf_pool_free(payloads, s.off, s.bytes), 0);}
+    // One library through the file service, as the kext's trace shows it: the NEXT2 that brought the request is answered, the
+    // file gets its span, MEM_MAP, NEXT2 with the reply, the loader reads, MEM_UNMAP. nested: a library it depends on.
+    void library(Span &next2, unsigned pages, uint8_t with, unsigned nested = 0)
+    {
+        done(next2);
+        Span file{};
+        const int64_t off = pf_pool_alloc(files, pages * PF_POOL_ALIGN, &file.bytes);
+        CHECK(off >= 0);
+        file.off = (uint64_t)off;
+        const std::vector<uint8_t> text(file.bytes, with);
+        memcpy(memory.data() + file.off, text.data(), file.bytes);
+        for (uint64_t at = 0; at < file.bytes; at += PF_POOL_ALIGN) filePages.insert(file.off + at);
+        done(payload(904, 0xa1));
+        next2 = payload(640, 0xa2);
+        ++opens;
+        cache.read(files->base + file.off, memory.data() + file.off, file.bytes);
+        if (!cache.same(files->base + file.off, text.data(), file.bytes)) ++wrong;
+        if (nested) library(next2, nested, (uint8_t)(with + 1));
+        done(next2);
+        done(payload(536, 0xa3));
+        cache.unmapped(files->base + file.off, file.bytes);
+        CHECK_EQ(pf_pool_free(files, file.off, file.bytes), 0);
+        next2 = payload(640, 0xa4);
+    }
+    void life(unsigned sessions, uint64_t resident)
+    {
+        const Span fixed = payload(resident, 0x11);
+        Span next2 = payload(640, 0xa0);                       // parked until the DSP's next reverse call
+        std::vector<LatePayload> late;
+        for (unsigned n = 0; n < sessions; ++n) {
+            const Span open = payload(1280, 0xb0);
+            const bool two = n % 5 == 3;                       // a second client is inside an invoke of its own
+            const Span other = two ? payload(516, 0xb1) : Span{};
+            library(next2, n % 2 ? 0xea : 2, (uint8_t)(0x40 + n % 7), n % 9 == 4 ? 3 : 0);
+            done(open);
+            // a queue session: the wait holds its page while the other thread's invokes come and go
+            const Span wait = payload(516, 0xb2);
+            for (const uint8_t with : {0xb3, 0xb4, 0xb5}) done(payload(904, with));
+            if (n % 11 == 7) {                                 // the client dies here: its reply comes later or never
+                late.push_back({n + 1u, wait.off, wait.bytes});
+            } else {
+                done(wait);
+            }
+            if (two) done(other);
+            if (n % 6 == 5) done(payload(3 * PF_POOL_ALIGN, 0xb6));      // larger inline arguments
+            if (n % 23 == 22) cache.unmapped(0, 0x100000);     // some client's 1 MiB buffer
+            if (late.size() == 3) {
+                CHECK_EQ(retire(payloads, &late.front(), late.front().context), 1);
+                late.erase(late.begin());
+            }
+        }
+        // the driver stops: the PD is gone, every span goes back
+        for (auto &l : late) CHECK_EQ(retire(payloads, &l, l.context), 1);
+        done(next2);
+        done(fixed);
+    }
+};
+
+static void library_pages()
 {
-    PfPool pool;
-    pf_pool_init(&pool, 0xd1a23000, 0x10000);
-    uint64_t bytes = 0;
-    const int64_t first = pf_pool_alloc(&pool, 128, &bytes);
-    CHECK_S(first, 0);
-    const PfLateInvoke payload{0x10110, (uint64_t)first, bytes};
-    PfLateInvoke late{};
-    // An unsent or completed invoke needs no retention.
-    CHECK_EQ(pf_invoke_dma_finish(&late, payload, false, false), PF_INVOKE_FREE);
-    CHECK_EQ(late.context, 0);
-    CHECK_EQ(pf_invoke_dma_finish(&late, payload, true, true), PF_INVOKE_DETACH);
-    // The first caller has timed out and closed. The next client and listener can still allocate.
-    const int64_t again = pf_pool_alloc(&pool, 128, nullptr);
-    const int64_t listener = pf_pool_alloc(&pool, 128, nullptr);
-    CHECK_S(again, 0x1000);
-    CHECK_S(listener, 0x2000);
-    CHECK_EQ(pf_pool_retire_invoke(&pool, &late, 0x20110), 0); // same slot, different sequence
-    CHECK(pf_pool_holds(&pool, (uint64_t)first, bytes));
-    CHECK_EQ(pf_pool_retire_invoke(&pool, &late, 0x10110), 1);
-    CHECK_EQ(pf_pool_retire_invoke(&pool, &late, 0x10110), 0);
-    CHECK_S(pf_pool_alloc(&pool, 128, nullptr), first);
-    CHECK(pf_pool_holds(&pool, (uint64_t)again, bytes));
-    CHECK(pf_pool_holds(&pool, (uint64_t)listener, bytes));
-    // A lost mapped or management reply quarantines the PD. Keep its payload record
-    // so a confirmed PD exit can also return the span when no reply will ever arrive.
-    CHECK_EQ(pf_invoke_dma_finish(&late, payload, true, false), PF_INVOKE_QUARANTINE);
-    CHECK(pf_pool_holds(&pool, (uint64_t)first, bytes));
-    CHECK_EQ(late.context, payload.context);
-    CHECK_EQ(pf_pool_retire_invoke(&pool, &late, late.context), 1);
-    CHECK_EQ(pool.used_bytes, 2 * bytes);
+    constexpr uint64_t base = 0x7e000000, resident = 0x766000;
+    // One pool for both, as the kext had it up to 77d3ceb0f: the model must show the defect, or it proves nothing below.
+    PfPool one;
+    pf_pool_init(&one, base, 0, PF_POOL_BYTES);
+    Sessions before{&one, &one};
+    before.life(200, resident);
+    CHECK(before.wrong > 0 && before.wrong < before.opens);
+    CHECK_EQ(one.used_bytes, 0);
+
+    PfArena zones;
+    pf_arena_init(&zones, base, PF_POOL_BYTES, PF_FILE_ZONE_BYTES);
+    CHECK_EQ(zones.files.first, PF_PAYLOAD_ZONE_BYTES);
+    CHECK_EQ(zones.files.base, zones.payloads.base);
+    CHECK_EQ(zones.payloads.bytes + zones.files.bytes, PF_POOL_BYTES);
+    Sessions now{&zones.payloads, &zones.files};
+    for (unsigned life = 0; life < 3; ++life) {                // the next process at the same address, the DSP's cache kept
+        now.life(200, resident);
+        CHECK_EQ(pf_arena_used(&zones), 0);
+        pf_arena_init(&zones, base, PF_POOL_BYTES, PF_FILE_ZONE_BYTES);
+    }
+    CHECK_EQ(now.opens, 3 * before.opens);
+    CHECK_EQ(now.wrong, 0);
+    std::vector<uint64_t> both;
+    std::set_intersection(now.payloadPages.begin(), now.payloadPages.end(), now.filePages.begin(), now.filePages.end(),
+                          std::back_inserter(both));
+    CHECK(both.empty());
+    CHECK(*now.payloadPages.rbegin() < PF_PAYLOAD_ZONE_BYTES && *now.filePages.begin() >= PF_PAYLOAD_ZONE_BYTES);
+
+    // Processes whose arenas overlap differently: one's payload pages are the next one's file zone. What keeps the files right
+    // is that INIT_RELEASE drops the bank's cache lines, so nothing of a process may be used again before its answer.
+    for (const bool answered : {false, true}) {
+        Sessions next{&zones.payloads, &zones.files};
+        for (unsigned life = 0; life < 4; ++life) {
+            pf_arena_init(&zones, base + (life % 2) * PF_FILE_ZONE_BYTES, PF_POOL_BYTES, PF_FILE_ZONE_BYTES);
+            next.life(20, resident);                           // too short for some buffer's end to clear the cache
+            if (answered) next.cache.pages.clear();
+        }
+        CHECK(answered ? !next.wrong : next.wrong > 0);
+    }
+    pf_arena_init(&zones, base, PF_POOL_BYTES, PF_FILE_ZONE_BYTES);
+
+    // Any order of requests, and full zones: a span lies in its own zone, and the other zone does not take it back.
+    std::vector<std::pair<PfPool *, Sessions::Span>> live;
+    uint32_t random = 1223;
+    const auto next = [&](uint32_t below) {random = random * 1664525u + 1013904223u; return (random >> 8) % below;};
+    unsigned refused = 0;
+    for (unsigned step = 0; step < 20000; ++step) {
+        PfPool *const zone = next(2) ? &zones.files : &zones.payloads;
+        if (next(5) < 3 && live.size() < 40) {
+            Sessions::Span s{};
+            const int64_t off = pf_pool_alloc(zone, 1 + next(next(4) ? 0x4000 : 0x500000), &s.bytes);
+            if (off < 0) {++refused; continue;}
+            s.off = (uint64_t)off;
+            CHECK(s.off >= zone->first && s.off + s.bytes <= zone->first + zone->bytes);
+            live.push_back({zone, s});
+        } else if (!live.empty()) {
+            const size_t at = next((uint32_t)live.size());
+            const auto [mine, s] = live[at];
+            PfPool *const wrong = mine == &zones.files ? &zones.payloads : &zones.files;
+            CHECK(!pf_pool_holds(wrong, s.off, s.bytes));
+            CHECK_S(pf_pool_free(wrong, s.off, s.bytes), -1);
+            CHECK_EQ(pf_pool_free(mine, s.off, s.bytes), 0);
+            live.erase(live.begin() + (ptrdiff_t)at);
+        }
+    }
+    CHECK(refused > 0);
+    // A span over the border belongs to neither.
+    CHECK(!pf_pool_holds(&zones.payloads, PF_PAYLOAD_ZONE_BYTES - PF_POOL_ALIGN, 2 * PF_POOL_ALIGN));
+    CHECK_S(pf_pool_free(&zones.payloads, PF_PAYLOAD_ZONE_BYTES - PF_POOL_ALIGN, 2 * PF_POOL_ALIGN), -1);
+    CHECK_S(pf_pool_free(&zones.files, PF_PAYLOAD_ZONE_BYTES - PF_POOL_ALIGN, 2 * PF_POOL_ALIGN), -1);
+
+    // The kext takes library spans from the file zone, everything else from the payload zone, and bounds inline arguments by it.
+    const std::string kext = sourceText("PianoFastrpcProcess.cpp"), client = sourceText("PianoFastrpcUserClient.cpp");
+    const auto count = [](const std::string &text, const char *what) {
+        unsigned n = 0;
+        for (size_t at = 0; (at = text.find(what, at)) != std::string::npos; ++at) ++n;
+        return n;
+    };
+    const size_t map = kext.find("int fsFileMap("), unmap = kext.find("int fsFileUnmap("), end = kext.find("// ---- a process's thread", unmap);
+    CHECK(map < unmap && unmap < end && end != std::string::npos);
+    const std::string file = kext.substr(map, end - map);
+    CHECK_EQ(count(file, "takeSpan("), count(file, "takeSpan(p, p->zones.files, "));
+    CHECK_EQ(count(file, "takeSpan("), 1);
+    CHECK_EQ(count(file, "freeSpan("), count(file, "freeSpan(p->zones.files, "));
+    CHECK_EQ(count(kext, "zones.files, "), count(file, "zones.files, "));      // nobody else takes or frees there
+    CHECK_EQ(count(client, "if (arg.length > PF_PAYLOAD_ZONE_BYTES - inlineBytes)"), 1);
 }
 
 static void dma_pool()
 {
-    const PfDmaRange ready = {0xd151f000, PF_POOL_BYTES};
-    const PfDmaRange kept[] = {{0x99ff0000, 4096}, ready, {0xd2e1f000, 4096}};
-    uint8_t prop[sizeof ready + 5] = {};
-    memcpy(prop, &ready, sizeof ready);
-    CHECK_EQ(pf_dma_handoff(prop, sizeof prop, kept, sizeof kept).base, ready.base);
-    CHECK_EQ(pf_dma_handoff(prop, sizeof prop, kept, sizeof kept).bytes, PF_POOL_BYTES);
-    CHECK_EQ(pf_dma_handoff(prop, sizeof ready - 1, kept, sizeof kept).bytes, 0);
-    CHECK_EQ(pf_dma_handoff(prop, sizeof prop, kept, sizeof kept[0] * 2 - 1).bytes, 0);
-    CHECK_EQ(pf_dma_handoff(prop, sizeof prop, nullptr, 0).bytes, 0);
-    CHECK(!pf_dma_range_ok({0, PF_POOL_BYTES}));
-    CHECK(!pf_dma_range_ok({ready.base + 1, ready.bytes}));
-    CHECK(!pf_dma_range_ok({ready.base, ready.bytes - 1}));
-    CHECK(!pf_dma_range_ok({ready.base, UINT64_MAX}));
-    CHECK(!pf_dma_range_ok({PF_DMA_LIMIT, PF_POOL_ALIGN}));
-    CHECK(!pf_dma_range_ok({PF_DMA_LIMIT - PF_POOL_ALIGN, 2 * PF_POOL_ALIGN}));
-    CHECK(pf_dma_range_ok({PF_DMA_LIMIT - PF_POOL_ALIGN, PF_POOL_ALIGN}));
-
-    // The stock shell and its init memory leave room for independent
-    // in-flight forward/listener messages without a 25 MiB VM allocation.
-    PfPool pool;
-    pf_pool_init(&pool, ready.base, ready.bytes);
+    // The stock shell and its init memory leave room for in-flight forward and listener messages.
+    PfArena zones;
+    pf_arena_init(&zones, 0x7e000000, PF_POOL_BYTES, PF_FILE_ZONE_BYTES);
+    PfPool &pool = zones.payloads;
     const uint64_t shell = 1334884;
     CHECK_EQ(pf_pool_alloc(&pool, PF_SERVE_BYTES, nullptr), 0);
     CHECK(pf_pool_alloc(&pool, shell, nullptr) > 0);
     CHECK(pf_pool_alloc(&pool, pf_init_mem_bytes(shell), nullptr) > 0);
-    CHECK(pf_pool_alloc(&pool, PF_POOL_ALIGN, nullptr) > 0);
-    CHECK(pf_pool_alloc(&pool, PF_POOL_ALIGN, nullptr) > 0);
+    // Every invoke id with a payload of its own, and 4 MiB of inline arguments in one more.
+    for (unsigned id = 1; id <= 255; ++id) CHECK(pf_pool_alloc(&pool, PF_POOL_ALIGN, nullptr) > 0);
+    CHECK(pf_pool_alloc(&pool, 4u << 20, nullptr) > 0);
+    // ggml's library beside a 10 MiB one, then ggml's beside the C++ library that it may hold until its close.
+    for (const uint64_t other : {uint64_t(10) << 20, uint64_t(kLibcxxSize)}) {
+        uint64_t bytes = 0;
+        const int64_t ggml = pf_pool_alloc(&zones.files, 954400, &bytes);
+        CHECK_S(ggml, (int64_t)PF_PAYLOAD_ZONE_BYTES);
+        CHECK(pf_pool_alloc(&zones.files, other, nullptr) > ggml);
+        pf_arena_init(&zones, 0x7e000000, PF_POOL_BYTES, PF_FILE_ZONE_BYTES);
+    }
 
     uint8_t dma[33], shadow[31], input[31];
     memset(input, 0x61, sizeof input);
@@ -2929,40 +3769,10 @@ static void dma_copies()
         }
     }
 }
-// ---- the shell's sources and its lazy retry (the installed system: no FAT dsp_a, the staged copy arrives later) ----
-// A scripted shell: each open answers the next entry of the script (the last one repeats), its calls and the pauses are
-// counted, and a loop that lost its bound answers EPERM at the 1000th open: the count fails, the test never hangs.
-struct ScriptedShell {
-    std::vector<int> answers;
-    unsigned opens = 0, pauses = 0, stopAfter = UINT_MAX;
-};
-static int scriptedOpen(void *ctx) {
-    ScriptedShell &s = *static_cast<ScriptedShell *>(ctx);
-    if (s.opens >= 1000) return EPERM;
-    const int answer = s.opens < s.answers.size() ? s.answers[s.opens] : s.answers.back();
-    ++s.opens;
-    return answer;
-}
-static void scriptedPause(void *ctx) {++static_cast<ScriptedShell *>(ctx)->pauses;}
-static int scriptedStop(void *ctx) {
-    const ScriptedShell &s = *static_cast<ScriptedShell *>(ctx);
-    return s.pauses >= s.stopAfter;
-}
-
+// ---- the shell's sources on an installed system: no FAT dsp_a, so the staged copy ----
 static void shell_sources(void)
 {
-    // The answers that mean "not there yet" are Darwin's ENOENT and ENXIO; every other answer is final.
-    CHECK_EQ(PF_SHELL_ENOENT, ENOENT);
-    CHECK_EQ(PF_SHELL_ENXIO, ENXIO);
-    CHECK(pf_shell_retryable(ENOENT));
-    CHECK(pf_shell_retryable(ENXIO));
-    CHECK(!pf_shell_retryable(0));
-    CHECK(!pf_shell_retryable(EIO));
-    CHECK(!pf_shell_retryable(EACCES));
-    CHECK(!pf_shell_retryable(EFBIG));
-    CHECK(!pf_shell_retryable(ENAMETOOLONG));
-    CHECK(!pf_shell_retryable(-60));
-
+    CHECK_EQ(PF_FILE_ENOENT, ENOENT);
     // The staged copy answers only a missing file of another library directory.
     CHECK(!strcmp(PF_LIBDIR_DEFAULT, "/usr/lib/npu-dsp"));
     CHECK(!strcmp(PF_LIBDIR_STAGED, "/private/var/piano/npu-dsp"));
@@ -2976,102 +3786,77 @@ static void shell_sources(void)
     CHECK_EQ(pf_libdir_fallback(0, PF_LIBDIR_DEFAULT), 0);
     CHECK_EQ(pf_libdir_fallback(ENOENT, nullptr), 0);
 
-    // The waits: the bring-up's PF_SHELL_WAITS seconds; a retry a client's open released waits for nothing.
-    CHECK_EQ(PF_SHELL_WAITS, 30);
-    CHECK_EQ(pf_shell_wait(0), PF_SHELL_WAITS);
-    CHECK_EQ(pf_shell_wait(1), 0);
-    CHECK_EQ(pf_shell_wait(1000), 0);
-
-    // The open loop: the bring-up's budget spent is the open's own answer (what the code said before any retry
-    // existed), after exactly PF_SHELL_WAITS pauses and PF_SHELL_WAITS + 1 opens. (CHECK_S evaluates its first
-    // argument twice when it fails: every call goes through ANSWER, never through the macro.)
-    ScriptedShell s = {{ENOENT}};
-    unsigned opens = 0;
-    int answer = pf_shell_open_loop(scriptedOpen, scriptedPause, scriptedStop, &s, pf_shell_wait(0), &opens);
-    CHECK_S(answer, ENOENT);
-    CHECK_EQ(s.opens, PF_SHELL_WAITS + 1);
-    CHECK_EQ(s.pauses, PF_SHELL_WAITS);
-    CHECK_EQ(opens, PF_SHELL_WAITS + 1);
-    // ENXIO is waited for the same way; the shell arriving on the third open ends the loop there
-    s = {{ENOENT, ENXIO, 0}};
-    answer = pf_shell_open_loop(scriptedOpen, scriptedPause, scriptedStop, &s, pf_shell_wait(0), &opens);
-    CHECK_S(answer, 0);
-    CHECK_EQ(s.opens, 3);
-    CHECK_EQ(s.pauses, 2);
-    CHECK_EQ(opens, 3);
-    // a final answer on the fifth open is final at once: no sixth open, the budget is not spent
-    s = {{ENOENT, ENOENT, ENOENT, ENOENT, EIO}};
-    answer = pf_shell_open_loop(scriptedOpen, scriptedPause, scriptedStop, &s, pf_shell_wait(0), &opens);
-    CHECK_S(answer, EIO);
-    CHECK_EQ(s.opens, 5);
-    CHECK_EQ(s.pauses, 4);
-    CHECK_EQ(opens, 5);
-    s = {{EACCES}};
-    answer = pf_shell_open_loop(scriptedOpen, scriptedPause, scriptedStop, &s, pf_shell_wait(0), &opens);
-    CHECK_S(answer, EACCES);
-    CHECK_EQ(s.opens, 1);
-    CHECK_EQ(s.pauses, 0);
-    // A stop during the pause returns the last open's answer without reopening.
-    s = {{ENOENT, ENXIO, 0}};
-    s.stopAfter = 2;
-    answer = pf_shell_open_loop(scriptedOpen, scriptedPause, scriptedStop, &s, pf_shell_wait(0), &opens);
-    CHECK_S(answer, ENXIO);
-    CHECK_EQ(s.opens, 2);
-    CHECK_EQ(opens, 2);
-    CHECK_EQ(s.pauses, 2);
-    // the retry an open released: exactly one open, no pause; its spent verdict is that open's answer again
-    s = {{ENOENT}};
-    answer = pf_shell_open_loop(scriptedOpen, scriptedPause, scriptedStop, &s, pf_shell_wait(1), &opens);
-    CHECK_S(answer, ENOENT);
-    CHECK_EQ(s.opens, 1);
-    CHECK_EQ(s.pauses, 0);
-    s = {{0}};
-    answer = pf_shell_open_loop(scriptedOpen, scriptedPause, scriptedStop, &s, pf_shell_wait(1), &opens);
-    CHECK_S(answer, 0);
-    CHECK_EQ(s.opens, 1);
-    CHECK_EQ(s.pauses, 0);
-    // no count asked for
-    s = {{ENOENT}};
-    answer = pf_shell_open_loop(scriptedOpen, scriptedPause, scriptedStop, &s, 0, nullptr);
-    CHECK_S(answer, ENOENT);
-    CHECK_EQ(s.opens, 1);
-
-    // The park: one request per park. None while the worker brings up, serves or has failed for good; none for a second
-    // open while the first one's retry is asked for or running (it waits for the same one); a retry that is again "not
-    // there yet" parks again, and the next open is admitted.
-    int32_t park = PF_PARK_NONE;
-    uint32_t generation = 0;
-    CHECK_EQ(pf_park_request(&park), 0);
-    CHECK_EQ(park, PF_PARK_NONE);
-    park = PF_PARK_PARKED;
-    CHECK_EQ(pf_park_request(&park), 1);
-    const uint32_t first = ++generation;
-    CHECK_EQ(park, PF_PARK_RETRY);
-    CHECK_EQ(pf_park_request(&park), 0);
-    CHECK(pf_park_retry_pending(park, generation, first));
-    park = PF_PARK_PARKED;
-    CHECK(!pf_park_retry_pending(park, generation, first));
-    // A second open requests a new retry before the first waiter can reacquire the lock.
-    CHECK_EQ(pf_park_request(&park), 1);
-    const uint32_t second = ++generation;
-    CHECK(!pf_park_retry_pending(park, generation, first));
-    CHECK(pf_park_retry_pending(park, generation, second));
-    park = PF_PARK_NONE;            // serving, or failed for good at a later stage
-    CHECK_EQ(pf_park_request(&park), 0);
-    CHECK_EQ(park, PF_PARK_NONE);
-    CHECK(!pf_park_retry_pending(park, generation, second));
 }
 
 // ---- the sysctl texts: the world-readable ready line carries state only ----
 static void sysctl_texts(void)
 {
     char ready[128], state[512];
-    // The full state's header (root only) keeps its addresses, sizes and counters, byte-exact.
-    const PfStatusFacts f = {1, 8, 0, 1, 2, 0x800000000ull, 0x1000000ull, 0x20000ull, 0x30000ull, 4, 3, 0};
+    // The full state (root only), byte-exact.
+    const PfStatusFacts f = {1, 8, 0, 1};
     CHECK(pf_state_header_text(state, sizeof state, &f) > 0);
+    CHECK(!strcmp(state, "piano-fastrpc version=1 enabled=1 stage=8 (serving) error=0 up=1\n"));
+    PfProcessFacts n{};
+    n.limit = PF_CLIENTS; n.live = 2; n.most = 3; n.created = 14; n.failed = 1; n.died = 4; n.ended = 12; n.stuck = 1; n.refused = 5;
+    n.create_error = 60; n.create_us_last = 19000; n.create_us_max = 27000; n.exit_notices = 11;
+    n.calls = 6; n.calls_max = 9; n.owner_ends = 7; n.timeouts = 8;
+    n.times = {4, 42, 30, 120};
+    n.copied_in = 123; n.copied_out = 456; n.mapped = 5000000000ull; n.invoke_traces = 17;
+    CHECK(pf_process_state_text(state, sizeof state, &n) > 0);
     CHECK(!strcmp(state,
-        "piano-fastrpc version=1 enabled=1 stage=8 (serving) error=0 up=1 retries=2\n"
-        "pool base=0x800000000 bytes=0x1000000 used=0x20000 high=0x30000 allocs=4 frees=3 failed=0\n"));
+        "processes live=2 most=3 limit=10 created=14 failed=1 died=4 ended=12 stuck=1 refused=5 create_us_last=19000 "
+        "create_us_max=27000 create_error=60 exit_notices=11\n"
+        "user calls=6 calls_max=9 owner_ends=7 timeouts=8 dma_uncertain=0\n"
+        "forward samples=4 invoke_us_last=42 invoke_us_min=30 invoke_us_max=120\n"
+        "transfer copied_in=123 copied_out=456 mapped=5000000000 invoke_traces=17\n"));
+    n.serve = {9, 2, 1, 5, 0, 1, 1, 77, 3, 2, 1, 1, 1, 70000, "apps_std"};
+    CHECK(pf_serve_state_text(state, sizeof state, &n.serve) > 0);
+    CHECK(!strcmp(state,
+        "serve calls=9 opens=2 missing=1 reads=5 refused=0 unknown=1 bytes=70000 note=\"apps_std\"\n"
+        "reverse unknown_call=3 handle=0x1 method=77 file_maps=2 file_map_fallbacks=1 file_unmaps=1 file_unmaps_kept=1\n"));
+    const PfProcessLine line = {3, "serving", 40, 1, 2, 1, 9, 0x7e000000, 0x766000, 0x800000, 0x2000, 0xe9000, 0, 1};
+    CHECK(pf_process_line_text(state, sizeof state, &line) > 0);
+    CHECK(!strcmp(state,
+        "process id=3 state=serving calls=40 timeouts=1 waiting=2 next2_parked=1 reverse_calls=9 pool base=0x7e000000 "
+        "used=0x766000 high=0x800000 failed=0 file_zone used=0x2000 high=0xe9000 failed=1\n"));
+    CHECK(pf_shell_state_text(state, sizeof state, 0, 1334884) > 0);
+    CHECK(!strcmp(state, "shell error=0 bytes=1334884\n"));
+    CHECK(pf_transport_state_text(state, sizeof state, 1, 1, 77, 2) > 0);
+    CHECK(!strcmp(state, "glink irq_requested=1 irq_armed=1 irq_wakes=77 poll_fallbacks=2\n"));
+    {   // The longest texts: every field at its type's widest, and a process on every id. A reader's buffer holds them.
+        PfStatusFacts wide;
+        PfProcessFacts counts;
+        PfDmaFacts memory;
+        PfProcessLine process;
+        memset(&wide, 0xff, sizeof wide);
+        memset(static_cast<void *>(&counts), 0xff, sizeof counts);
+        memset(&memory, 0xff, sizeof memory);
+        memset(static_cast<void *>(&process), 0xff, sizeof process);
+        wide.error = counts.create_error = INT32_MIN;
+        memset(counts.serve.note, 'n', sizeof counts.serve.note - 1);
+        counts.serve.note[sizeof counts.serve.note - 1] = 0;
+        int header = 0;
+        for (wide.stage = -12; wide.stage <= 12; ++wide.stage) header = std::max(header, pf_state_header_text(nullptr, 0, &wide));
+        const int text = header + pf_shell_state_text(nullptr, 0, INT32_MIN, UINT64_MAX) + pf_process_state_text(nullptr, 0, &counts) +
+                         pf_serve_state_text(nullptr, 0, &counts.serve) + pf_dma_state_text(nullptr, 0, &memory) +
+                         pf_transport_state_text(nullptr, 0, ~0u, ~0u, ~0ull, ~0ull);
+        process.state = "starting";
+        const int lines = (int)PF_CLIENTS * pf_process_line_text(nullptr, 0, &process);
+        printf("   longest texts: state %d of %u bytes, processes %d of %u\n", text + 1, PF_STATE_TEXT_BYTES, lines + 1,
+               PF_PROCESSES_TEXT_BYTES);
+        CHECK(text + 1 <= (int)PF_STATE_TEXT_BYTES);
+        CHECK(lines + 1 <= (int)PF_PROCESSES_TEXT_BYTES);
+    }
+    // Two processes' reverse calls add up, and the last unknown call's place is kept.
+    PfServeCounts total{};
+    pf_serve_counts_add(&total, &n.serve);
+    n.serve.unknown = 0;
+    n.serve.note[0] = 0;
+    n.serve.unknown_method = 1;
+    pf_serve_counts_add(&total, &n.serve);
+    CHECK(total.calls == 18 && total.opens == 4 && total.missing == 2 && total.reads == 10 && total.unknown == 1);
+    CHECK(total.file_maps == 4 && total.file_map_fallbacks == 2 && total.file_unmaps == 2 && total.file_unmaps_kept == 2);
+    CHECK(total.bytes == 140000 && total.unknown_method == 77 && !strcmp(total.note, "apps_std"));
     // The ready line for the same facts: one line, state only, none of the state's fields.
     CHECK(pf_ready_text(ready, sizeof ready, f.stage, f.error, f.up) > 0);
     CHECK(!strcmp(ready, "stage=8 (serving) up=1 error=0"));
@@ -3086,8 +3871,8 @@ static void sysctl_texts(void)
     // Other states: the off stage, a failed bring-up (the negative stage prints as-is), an unknown stage.
     pf_ready_text(ready, sizeof ready, 0, 0, 0);
     CHECK(!strcmp(ready, "stage=0 (off) up=0 error=0"));
-    pf_ready_text(ready, sizeof ready, -4, 2, 0);
-    CHECK(!strcmp(ready, "stage=-4 (unsigned PD shell) up=0 error=2"));
+    pf_ready_text(ready, sizeof ready, -5, 60, 0);
+    CHECK(!strcmp(ready, "stage=-5 (GLINK channel) up=0 error=60"));
     pf_ready_text(ready, sizeof ready, 99, 5, 1);
     CHECK(!strcmp(ready, "stage=99 (?) up=1 error=5"));
     pf_ready_text(ready, sizeof ready, 8, 0, 2);   // gUp only ever holds 0 or 1; the line normalizes
@@ -3106,6 +3891,8 @@ int main(int argc, char **argv)
     sysctl_texts();
     bank();
     smmu();
+    translation();
+    address_range();
     init_create();
     wire();
     builders();
@@ -3113,10 +3900,14 @@ int main(int argc, char **argv)
     dispatch_table();
     owner_death_wait();
     default_locking_off();
-    wait_send_order();
-    remote_track();
     pool();
-    user_dma_growth();
+    dma_budget();
+    compute_cbs();
+    dma_banks();
+    dma_run();
+    dma_banks_run();
+    dma_import();
+    dma_wired_limit();
     dma_pool();
     dma_copies();
     serve();
@@ -3133,7 +3924,7 @@ int main(int argc, char **argv)
     unmap_outcome();
     wire_tids();
     reply_wakes();
-    late_inline_reply();
+    library_pages();
     shell_sources();
     printf("PianoFastrpc host tests: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;

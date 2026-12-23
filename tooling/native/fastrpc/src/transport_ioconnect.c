@@ -24,6 +24,11 @@ static int krErr(kern_return_t kr) {
     case kIOReturnTimeout: return ETIMEDOUT;
     case kIOReturnUnsupported: return ENOTTY;
     case kIOReturnBusy: return EBUSY;
+    case kIOReturnNoMemory: return ENOMEM;
+    case kIOReturnNotFound: return ENOENT;       /* no DSP shell file on this system */
+    case kIOReturnNotReady: return EPIPE;        /* the DSP is not there */
+    case kIOReturnNotOpen: return ENOTCONN;
+    case kIOReturnAborted: return ECONNRESET;    /* this client's DSP process has ended */
     default: return EIO;
     }
 }
@@ -152,6 +157,12 @@ static int tMemUnmap(PfTransport *t, int32_t handle, uint64_t vaddrout, uint64_t
     return rc;
 }
 
+static int tEndProcess(PfTransport *t) {
+    struct PfDspSimpleOut out = {0, 0};
+    size_t outSize = sizeof out;
+    return krErr(IOConnectCallMethod((io_connect_t)t->ctx, PF_UC_SEL_END_PROCESS, NULL, 0, NULL, 0, NULL, NULL, &out, &outSize));
+}
+
 static void tClose(PfTransport *t) {
     if (t->ctx) IOServiceClose((io_connect_t)t->ctx);
     t->ctx = 0;
@@ -180,5 +191,6 @@ PfTransport *pf_darwin_open(void) {
     t->mem_map = tMemMap;
     t->mem_unmap = tMemUnmap;
     t->invoke_wait = tInvokeWait;
+    t->end_process = tEndProcess;
     return t;
 }

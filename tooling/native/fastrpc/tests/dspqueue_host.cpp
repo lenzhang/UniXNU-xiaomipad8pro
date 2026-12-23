@@ -56,7 +56,8 @@ struct FakeQueue {
 };
 struct Fake {
     FakeBuf buf[16];
-    std::atomic<unsigned> allocs{0}, frees{0}, maps{0}, unmaps{0}, memMaps{0}, memUnmaps{0}, waitInvokes{0}, badShape{0};
+    std::atomic<unsigned> allocs{0}, frees{0}, maps{0}, unmaps{0}, memMaps{0}, memUnmaps{0}, waitInvokes{0}, badShape{0}, processEnds{0};
+    std::atomic<uint32_t> registered{0};           // the process's MEM_MAP registrations, a bit per handle
     std::atomic<unsigned> rpc[16];
     int lastMapFlags;
     uint32_t lastProbe;
@@ -330,6 +331,7 @@ static int fakeMemMap(PfTransport *, int32_t handle, uint32_t flags, uint64_t of
     g.lastMapLength = length;
     *dspStatus = 0;
     *vaddrout = 0x100000000ull + (uint64_t)handle * 0x100000ull;
+    g.registered |= 1u << handle;
     return 0;
 }
 static int fakeMemUnmap(PfTransport *, int32_t handle, uint64_t vaddrout, uint64_t, int32_t *dspStatus) {
@@ -341,6 +343,7 @@ static int fakeMemUnmap(PfTransport *, int32_t handle, uint64_t vaddrout, uint64
         return EIO;
     }
     *dspStatus = 0;
+    g.registered &= ~(1u << handle);
     return 0;
 }
 
@@ -496,6 +499,17 @@ static int fakeWaitInvoke(PfTransport *t, const struct PfDspInvokeIn *in, uint32
     g.lastWaitTimeoutMs = timeout_ms;
     return fakeInvoke(t, in, out);
 }
+// The kernel's END_PROCESS: the queues, the process state and every registration go with the process.
+static int fakeEndProcess(PfTransport *) {
+    std::lock_guard<std::mutex> lock(g.mutex);
+    ++g.processEnds;
+    g.state = nullptr;
+    for (FakeQueue &q : g.queues) q.used = false;
+    g.registered = 0;
+    g.signalsToCpu = 0;                             // the signal word is the process's: a late cancel ends with it
+    g.cancelLatched = false;
+    return 0;
+}
 static void fakeClose(PfTransport *) {}
 
 static void stopFake() {
@@ -525,6 +539,7 @@ static PfTransport makeFake() {
     gTransport.mem_map = fakeMemMap;
     gTransport.mem_unmap = fakeMemUnmap;
     gTransport.invoke_wait = fakeWaitInvoke;
+    gTransport.end_process = fakeEndProcess;
     pf_transport_override = &gTransport;
     g.workerRun = true;
     g.worker = std::thread(workerLoop);
@@ -602,7 +617,9 @@ static void create_and_close(void) {
     CHECK_EQ(g.queues[0].used, 0);
     CHECK_EQ(g.rpc[4].load(), 1u);                  // destroy_queue
     CHECK_EQ(g.rpc[5].load(), 1u);                  // is_imported
-    CHECK_EQ(g.memUnmaps.load(), 2u);               // the queue block, then the process state
+    CHECK_EQ(g.memUnmaps.load(), 1u);               // the queue block; the process state goes with the process
+    CHECK_EQ(g.processEnds.load(), 1u);             // the queue interface was its last handle
+    CHECK_EQ(g.registered.load(), 0u);
     CHECK_EQ(g.unmaps.load(), 2u);
     CHECK_EQ(g.frees.load(), 2u);                   // nothing left in the kernel's pool
     CHECK_EQ(g.rpc[7].load(), 1u);                  // cancel_wait_signal: the receive thread's exit
@@ -916,7 +933,9 @@ static void errors_and_fallbacks(void) {
     CHECK(q == nullptr);
     CHECK(waitFor([] {return g.waiters.load() == 0;}));
     CHECK_EQ(g.memMaps.load(), 2u);
-    CHECK_EQ(g.memUnmaps.load(), 2u);
+    CHECK_EQ(g.memUnmaps.load(), 1u);               // the queue's block; the process took the state's with it
+    CHECK_EQ(g.registered.load(), 0u);
+    CHECK_EQ(g.processEnds.load(), 1u);
     CHECK_EQ(g.allocs.load() - g.frees.load(), 0u);
     CHECK_EQ(g.rpc[7].load(), 1u);                  // the last queue failed: the process's threads went too
     q = nullptr;
@@ -937,10 +956,13 @@ static void errors_and_fallbacks(void) {
     const unsigned signals = g.rpc[8].load();
     CHECK(roundTrip(q, 100, 2));
     // a signal for every packet, both ways: the write's and the read's "space freed". The send thread keeps its
-    // request as a mask, so the two merge into one RPC when the first is still waiting: one or two, never none
-    const unsigned sent = g.rpc[8].load() - signals;
-    CHECK(sent >= 1u && sent <= 2u);
+    // request as a mask, so the two merge into one RPC when the first is still waiting: one or two, never none.
+    // That thread makes the RPC a moment after the request, and this DSP also finds a packet without it (its wait
+    // has a limit), so the answer can come first: the first RPC is waited for, and the count is read once the
+    // close has joined the thread.
+    CHECK(waitFor([&] {return g.rpc[8].load() - signals >= 1u;}));
     CHECK_S(dspqueue_close(q), 0);
+    CHECK(g.rpc[8].load() - signals <= 2u);
 
     // the queue is still imported on the DSP: close refuses until it is not
     makeFake();
@@ -963,6 +985,15 @@ static void errors_and_fallbacks(void) {
     CHECK_EQ(gErrorSeen.load(), AEE_ECONNRESET);
     CHECK(waitFor([] {return g.waiters.load() == 0;}));
     CHECK_S(dspqueue_close(q), 0);
+    // its last handle's close ended it: the next queue is a new process's, with its own state and waiter
+    CHECK_EQ(g.processEnds.load(), 1u);
+    CHECK_EQ(g.registered.load(), 0u);
+    setKnob([] {g.killWaitStatus = 0;});
+    CHECK_S(dspqueue_create(CDSP_DOMAIN_ID, 0, 4096, 4096, nullptr, errorCallback, nullptr, &q), 0);
+    CHECK(roundTrip(q, 64, 4));
+    CHECK_EQ(gErrorCalls.load(), 1u);
+    CHECK_S(dspqueue_close(q), 0);
+    CHECK_EQ(g.processEnds.load(), 2u);
 
     // an older transport without the wait form: the plain invoke carries the wait
     makeFake();
@@ -1012,6 +1043,9 @@ static void errors_and_fallbacks(void) {
 static void failed_process_init()
 {
     makeFake();
+    // Another handle keeps the process, so the queue interface's close is a call of its own, which the shell refuses.
+    remote_handle64 other = 0;
+    CHECK_S(remote_handle64_open(dspqueue_rpc_URI, &other), 0);
     g.failInitAfterBind = true;
     g.refuseClose = true;
     dspqueue_t q = nullptr;
@@ -1021,16 +1055,18 @@ static void failed_process_init()
     CHECK_EQ(g.frees.load(), 0u);
     auto *state = g.state;
     CHECK(state != nullptr);
-    // Simulate the later successful close and disposal of the retained registration.
+    // The end of the process ends the retained registration.
     g.refuseClose = false;
-    CHECK_S(dspqueue_rpc_close(kRpcHandle), 0);
-    CHECK_S(fastrpc_munmap(CDSP_DOMAIN_ID, rpcmem_to_fd(state), state, 1024), 0);
+    CHECK(g.registered != 0 && !g.processEnds);
+    CHECK_S(remote_handle64_close(other), 0);
+    CHECK_EQ(g.processEnds.load(), 1u);
+    CHECK_S(fastrpc_munmap(CDSP_DOMAIN_ID, rpcmem_to_fd(state), state, 1024), AEE_ENOSUCHMAP);
     rpcmem_free(state);
 
     CHECK_S(dspqueue_create(CDSP_DOMAIN_ID, 0, 4096, 4096, nullptr, nullptr, nullptr, &q), DSP_EBADPARM);
     CHECK(q == nullptr);
     CHECK(g.state == nullptr);
-    CHECK_EQ(g.memMaps.load(), g.memUnmaps.load());
+    CHECK_EQ(g.registered.load(), 0u);
     CHECK_EQ(g.allocs.load(), g.frees.load());
     g.failInitAfterBind = false;
     CHECK_S(dspqueue_create(CDSP_DOMAIN_ID, 0, 4096, 4096, nullptr, nullptr, nullptr, &q), 0);
@@ -1056,7 +1092,8 @@ void dspqueue_host_tests() {
         CHECK(waitFor([] {return g.waiters.load() == 0;}));
     }
     CHECK_EQ(g.allocs.load() - g.frees.load(), 0u);
-    CHECK_EQ(g.memMaps.load() - g.memUnmaps.load(), 0u);
+    CHECK_EQ(g.registered.load(), 0u);
+    CHECK_EQ(g.processEnds.load(), 20u);
     CHECK_EQ(g.badPackets.load(), 0u);
     CHECK_EQ(g.badShape.load(), 0u);
     stopFake();

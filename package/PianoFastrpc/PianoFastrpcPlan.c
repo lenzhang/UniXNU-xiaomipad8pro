@@ -5,16 +5,15 @@
 
 const char *pf_stage_name(int stage) {
     static const char *const names[] = {
-        "off", "waiting for the CDSP", "SMMU bypass", "buffer pool", "unsigned PD shell",
-        "GLINK channel", "INIT_CREATE", "listener", "serving", "stopped",
+        "off", "waiting for the CDSP", "SMMU translation", "buffer pool", 0, "GLINK channel", 0, 0, "serving", "stopped",
     };
     if (stage < 0) stage = -stage;
-    if (stage < 0 || stage > (int)(sizeof names / sizeof names[0]) - 1) return "?";
+    if (stage < 0 || stage > (int)(sizeof names / sizeof names[0]) - 1 || !names[stage]) return "?";
     return names[stage];
 }
 
 PfKnobs pf_knobs_default(void) {
-    PfKnobs k = {1, 3, 0, 1, 1, 1};  /* enabled: piano-fastrpc defaults on (S47+); piano-fastrpc=0 turns it off */
+    PfKnobs k = {1, 3, 0, 1};  /* enabled: piano-fastrpc defaults on (S47+); piano-fastrpc=0 turns it off */
     return k;
 }
 
@@ -22,8 +21,7 @@ int pf_requested(const PfKnobs *k) {return k && k->enabled == 1;}
 
 int pf_stage_allowed(const PfKnobs *k, int stage) {
     if (!pf_requested(k)) return 0;
-    if (k->stop && (uint32_t)stage >= k->stop) return 0;
-    return 1;  /* no per-stage skip rules yet: smmu=0 and selfpd=0 skip inside the stages, not ahead of them */
+    return !k->stop || (uint32_t)stage < k->stop;
 }
 
 uint64_t pf_init_mem_bytes(uint64_t filelen) {
@@ -61,26 +59,5 @@ int pf_init_create_plan(const PfInitCreate *in, uint32_t *sc, uint64_t pages_add
 int pf_libdir_fallback(int error, const char *libdir) {
     /* A missing file of another library directory is tried in the staged copy. The staged copy itself is not tried
      * twice, and any other answer (an unreadable or empty file, a name that does not fit) stays final. */
-    return error == PF_SHELL_ENOENT && libdir && strcmp(libdir, PF_LIBDIR_STAGED) != 0;
-}
-
-int pf_shell_open_loop(PfOpenFn open, PfPauseFn pause, PfStopFn stop, void *ctx, unsigned waits, unsigned *opens) {
-    unsigned calls = 1, pauses = 0;
-    int rc = open(ctx);
-    /* The loop's only exit with a result is OPEN's own answer: a wait spent, a final answer or a stop all return it. */
-    while (pf_shell_retryable(rc) && pauses < waits && !stop(ctx)) {
-        pause(ctx);
-        ++pauses;
-        if (stop(ctx)) break;
-        ++calls;
-        rc = open(ctx);
-    }
-    if (opens) *opens = calls;
-    return rc;
-}
-
-int pf_park_request(int32_t *state) {
-    if (*state != PF_PARK_PARKED) return 0;
-    *state = PF_PARK_RETRY;
-    return 1;
+    return error == PF_FILE_ENOENT && libdir && strcmp(libdir, PF_LIBDIR_STAGED) != 0;
 }

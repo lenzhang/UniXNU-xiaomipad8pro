@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The FastRPC reverse file service's core (the NPU lane's S3): what PianoSensors' SensorsRpc.c serves for the
-// sensors PD on the ADSP, reworked for the CDSP's unsigned shell, with the file backend behind an ops table so the
-// host tests drive every call without a filesystem. The protocol facts are the QuRT base's (the DSP's own error
-// numbers, the call blob's layout, the next2 pull): the DSP never sends us unsolicited GLINK data - every reverse
-// call is pulled with a next2 invoke on our registered listener, exactly the sensors' serving loop.
+// sensors PD on the ADSP, reworked for the CDSP's unsigned shell, one PfServe per DSP process, with the file
+// backend behind an ops table so the host tests drive every call without a filesystem. The protocol facts are the
+// QuRT base's (the DSP's own error numbers, the call blob's layout, the next2 pull): the DSP never sends us
+// unsolicited GLINK data - every reverse call is pulled with a next2 invoke on our registered listener, exactly the
+// sensors' serving loop.
 //
 // The serve arena (one pool allocation, uncached on the CPU):
 //   0x00000 the primary in block   { u32 rctx; i32 result; u32 out_length; u32 in_capacity; }
@@ -36,7 +37,7 @@ extern "C" {
 #define PF_SERVE_FILES 8u
 #define PF_SERVE_FD_BASE 16u
 #define PF_SERVE_MAPS 16u
-#define PF_SERVE_MAP_FD_BASE 64u
+#define PF_SERVE_MAP_FD_BASE 1024u  /* above every client buffer handle: both are fd numbers of the same DSP process */
 #define PF_SERVE_PATH_MAX 128u
 
 /* The DSP's own error numbers (the QuRT base's; the result of a served call). */
@@ -57,30 +58,30 @@ typedef struct {
 
 typedef struct {
     uint8_t used;
-    uint8_t kept;      /* closed, but the DSP did not acknowledge the unmap: the span stays pinned until PD release */
+    uint8_t kept;      /* closed, but the DSP did not acknowledge the unmap: the span stays pinned until the process ends */
     int32_t fd;
     uint64_t pool_off, aligned_bytes, size, dsp_vaddr;
 } PfServeMap;
 
 /* fileunmap's answers. RELEASED: the DSP acknowledged INIT_MEM_UNMAP and the pool span is free again. KEPT: the
  * unmap was not proven (transport error, timeout or a DSP refusal), so the DSP may still own the pages: the span
- * stays allocated and its slot is never reused until the PD is released (stopServe frees used slots then). */
+ * stays allocated and its slot is never reused; both go with the process's arena. */
 enum {PF_UNMAP_RELEASED = 0, PF_UNMAP_KEPT = 1};
-/* The kernel's decision after its synchronous INIT_MEM_UNMAP: RELEASED only when the invoke completed (transport 0),
- * the DSP answered 0 and the DMA state is certain; every other outcome keeps the span pinned. */
-int pf_unmap_outcome(int transport, int32_t dsp_status, int dma_uncertain);
+/* The kernel's decision after its synchronous INIT_MEM_UNMAP: RELEASED only when the invoke completed (transport 0) and
+ * the DSP answered 0; every other outcome keeps the span pinned. */
+int pf_unmap_outcome(int transport, int32_t dsp_status);
 
-/* One DMA backing allocation per heap request. The listener owns the list for the life of the PD. */
+/* One DMA backing allocation per heap request. The listener owns the list for the life of the process. */
 typedef struct PfHeapMap {
     struct PfHeapMap *next;
-    void *memory;       /* DMA descriptor, or NULL for a span from the handoff arena */
-    uint64_t pa, bytes, dsp_vaddr;
-    uint8_t kept;       /* possibly still visible to the DSP; reclaim only at proven PD exit */
+    void *memory;       /* the DMA buffer */
+    uint64_t iova, bytes, dsp_vaddr;
+    uint8_t kept;       /* possibly still visible to the DSP; reclaimed when the process's end is proven */
 } PfHeapMap;
 
 typedef enum {PF_HEAP_MAPPED, PF_HEAP_REJECTED, PF_HEAP_UNCERTAIN} PfHeapMapResult;
 typedef struct {
-    PfHeapMap *(*alloc)(void *ctx, uint64_t bytes, int grow);
+    PfHeapMap *(*alloc)(void *ctx, uint64_t bytes);
     PfHeapMapResult (*map)(void *ctx, PfHeapMap *span);
     int (*unmap)(void *ctx, const PfHeapMap *span);   /* PF_UNMAP_RELEASED or PF_UNMAP_KEPT */
     void (*free)(void *ctx, PfHeapMap *span);
@@ -121,8 +122,8 @@ typedef struct {
     uint32_t out_length;
     uint64_t heap_used;
     char note[PF_SERVE_PATH_MAX];      /* the last unknown module, or the first missing path */
-    char path[PF_SERVE_PATH_MAX];      /* the fopen_with_env candidate; the serve thread's scratch (one serveThread,
-                                        * so no lock: the 16 KiB kernel stack stays clear of the path buffers) */
+    char path[PF_SERVE_PATH_MAX];      /* the fopen_with_env candidate; the listener thread's scratch (the 16 KiB kernel
+                                        * stack stays clear of the path buffers) */
     /* counters */
     uint32_t calls, opens, missing, reads, refused, unknown;
     uint32_t unknown_handle, unknown_method, unknown_call;
@@ -153,10 +154,20 @@ typedef struct {
 } PfCall;
 
 void pf_serve_init(PfServe *c, const PfFs *fs, const char *library_path);
-/* The owner reclaims file map spans after PD release, before clearing their slots here. */
+/* The process has ended for certain and its listener no longer dispatches: open files are closed and the heap's backing goes
+ * back. File map spans go with the process's arena. */
 void pf_serve_close(PfServe *c);
-/* Called on the listener thread, after it stops dispatching. An uncertain exit retains the DMA backing. */
-void pf_serve_heap_release(PfServe *c, int pd_exited);
+
+/* What one process's reverse calls amounted to; the state text adds the processes up. */
+typedef struct {
+    uint32_t calls, opens, missing, reads, refused, unknown;
+    uint32_t unknown_handle, unknown_method, unknown_call;
+    uint32_t file_maps, file_map_fallbacks, file_unmaps, file_unmaps_kept;
+    uint64_t bytes;
+    char note[PF_SERVE_PATH_MAX];
+} PfServeCounts;
+PfServeCounts pf_serve_counts(const PfServe *c);
+void pf_serve_counts_add(PfServeCounts *total, const PfServeCounts *one);
 
 /* Copy a file into an uncached DMA span using normal-memory scratch. */
 int pf_filemap_copy(const PfFs *fs, void *fh, uint64_t size, uint8_t *dma, uint8_t *scratch, uint32_t scratch_bytes);

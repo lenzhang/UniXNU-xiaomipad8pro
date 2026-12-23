@@ -41,7 +41,24 @@ PfTransport *pf_port_transport(void) {
 #define PF_RM_HANDLE 0u
 #define PF_RMID_OPEN 0u
 #define PF_RMID_CLOSE 1u
-#define PF_DLERROR_BYTES 64u
+#define PF_DLERROR_BYTES 255u          /* the reference's dlerrstr[255] (fastrpc_apps_user.c) */
+
+/* The DSP loader's own words for the last open or close it refused, per thread. The code alone does not say what the
+ * loader saw: 0x80000406 is every dlopen failure, from a missing file to a damaged ELF header. */
+static _Thread_local char gDlerror[PF_DLERROR_BYTES + 1];
+const char *pf_remote_dlerror(void) {return gDlerror;}
+
+/* text comes from the DSP: no NUL is guaranteed, and bytes that do not print become '?'. */
+static void keepDlerror(const char *what, const char *name, int code, const char text[PF_DLERROR_BYTES]) {
+    uint32_t n = 0;
+    for (; n < PF_DLERROR_BYTES && text[n]; ++n) gDlerror[n] = text[n] >= 0x20 && text[n] < 0x7f ? text[n] : '?';
+    gDlerror[n] = 0;
+    fprintf(stderr, "fastrpc-user: %s %s refused by the DSP: 0x%x, dlerror \"%s\"\n", what, name, (unsigned)code, gDlerror);
+}
+
+/* The transport's errno as the remote API's callers get it. ECONNRESET is the one with a meaning of its own there: the DSP
+ * process has ended, and everything that was opened or mapped in it is gone. */
+static int transportError(int rc) {return rc == ECONNRESET ? AEE_ECONNRESET : rc;}
 
 /* The invoke returns the transport status. The output carries the raw DSP status or negated transport errno. */
 static int transportInvoke(struct PfDspInvokeIn *in, struct PfDspInvokeOut *out) {
@@ -51,7 +68,7 @@ static int transportInvoke(struct PfDspInvokeIn *in, struct PfDspInvokeOut *out)
     const int rc = t->invoke(t, in, out);
     if (rc) {
         out->retval = -rc;
-        return rc;
+        return transportError(rc);
     }
     return 0;
 }
@@ -106,11 +123,30 @@ int remote_handle64_invoke(remote_handle64 h, uint32_t dwScalars, remote_arg *pr
     return invokeCommon((remote_handle)h, dwScalars, pra);
 }
 
+/* ---- the DSP process ----
+ * This client has one of its own, as with the reference library. The driver makes it at the first call that needs it. It ends
+ * as domain_deinit ends it there: with the last remote_handle64_close while no 32-bit handle is open, and when an open or a
+ * close finds it dead with nothing open in it. Its end is also what lets the DSP sleep: a module's power votes live as long
+ * as the process. The next open or fastrpc_mmap gets a new one. */
+static remote_handle *gOpen;
+static uint32_t gOpenCount, gOpenRoom, gOpening;     /* gOpening: opens on their way, each with its room in the list */
+static pthread_mutex_t gOpenLock = PTHREAD_MUTEX_INITIALIZER;   /* held while the process ends: an open waits for that */
+static void forgetMaps(void);
+
+static void endProcessLocked(void) {
+    PfTransport *t = pf_port_transport();
+    const int rc = t && t->end_process ? t->end_process(t) : ENOTTY;
+    if (rc) fprintf(stderr, "fastrpc-user: the DSP process could not be ended: errno %d\n", rc);
+    forgetMaps();
+}
+/* rc is what an open or a close got. */
+static void replaceDeadLocked(int rc) {
+    if ((rc == AEE_ECONNRESET || rc == PF_DSP_PROCESS_EXITING) && !gOpenCount && !gOpening) endProcessLocked();
+}
+
 /* The dynamic open (upstream's remotectl_open): primIn {namelen (NUL-inclusive), dlerrorLen}, the name,
  * primROut {handle, nErr}, the dlerror text. sc = REMOTE_SCALARS_MAKEX(0, 0, 2, 2, 0, 0). */
-int remote_handle_open(const char *name, remote_handle *ph) {
-    if (!name || !ph) return AEE_EBADPARM;
-    if (name[0] && strchr(ITRANSPORT_PREFIX, name[0])) return AEE_EUNSUPPORTED;   /* the PD-lifecycle names */
+static int openModule(const char *name, remote_handle *ph) {
     const uint32_t namelen = (uint32_t)strlen(name) + 1;
     uint32_t primIn[2] = {namelen, PF_DLERROR_BYTES};
     uint32_t primROut[2] = {0, 0};
@@ -131,12 +167,37 @@ int remote_handle_open(const char *name, remote_handle *ph) {
     in.args[3].length = PF_DLERROR_BYTES;
     in.args[3].attr = 1;
     struct PfDspInvokeOut out;
+    gDlerror[0] = 0;
     int rc = transportInvoke(&in, &out);
     if (rc) return rc;
     if (out.retval) return out.retval;          /* the remotectl invoke itself failed on the DSP */
-    if (primROut[1]) return (int)primROut[1];   /* the DSP's load error (dlerror's code) */
+    if (primROut[1]) {                          /* the DSP's load error (dlerror's code) */
+        keepDlerror("open", name, (int)primROut[1], dlerr);
+        return (int)primROut[1];
+    }
     *ph = primROut[0];
     return 0;
+}
+
+int remote_handle_open(const char *name, remote_handle *ph) {
+    if (!name || !ph) return AEE_EBADPARM;
+    if (name[0] && strchr(ITRANSPORT_PREFIX, name[0])) return AEE_EUNSUPPORTED;   /* the PD-lifecycle names */
+    pthread_mutex_lock(&gOpenLock);
+    if (gOpenCount + gOpening == gOpenRoom) {
+        remote_handle *more = realloc(gOpen, (gOpenRoom + 16) * sizeof *gOpen);
+        if (more) {gOpen = more; gOpenRoom += 16;}
+    }
+    const int room = gOpenCount + gOpening < gOpenRoom;
+    gOpening += (uint32_t)room;
+    pthread_mutex_unlock(&gOpenLock);
+    if (!room) return AEE_ENOMEMORY;
+    const int rc = openModule(name, ph);
+    pthread_mutex_lock(&gOpenLock);
+    --gOpening;
+    if (!rc) gOpen[gOpenCount++] = *ph;
+    replaceDeadLocked(rc);
+    pthread_mutex_unlock(&gOpenLock);
+    return rc;
 }
 
 int remote_handle64_open(const char *name, remote_handle64 *ph) {
@@ -149,8 +210,7 @@ int remote_handle64_open(const char *name, remote_handle64 *ph) {
 
 /* The close (upstream's remotectl_close): primIn {handle, dlerrorLen}, primROut {nErr}, the dlerror text.
  * sc = REMOTE_SCALARS_MAKEX(0, 1, 1, 2, 0, 0). */
-int remote_handle_close(remote_handle h) {
-    if (h == INVALID_HANDLE) return PF_AEE_EINVHANDLE;
+static int closeModule(remote_handle h) {
     uint32_t primIn[2] = {(uint32_t)h, PF_DLERROR_BYTES};
     uint32_t primROut[1] = {0};
     char dlerr[PF_DLERROR_BYTES] = {0};
@@ -171,10 +231,36 @@ int remote_handle_close(remote_handle h) {
     const int rc = transportInvoke(&in, &out);
     if (rc) return rc;
     if (out.retval) return out.retval;
+    if (primROut[0]) {
+        char handle[16];
+        snprintf(handle, sizeof handle, "handle %u", (unsigned)h);
+        keepDlerror("close", handle, (int)primROut[0], dlerr);
+    }
     return (int)primROut[0];              /* the DSP's close error, or 0 */
 }
 
-int remote_handle64_close(remote_handle64 h) {return remote_handle_close((remote_handle)h);}
+/* last_ends: the end of the process takes the place of the last handle's close. A handle that is not in the list is the DSP's
+ * to refuse, and ends nothing. */
+static int closeHandle(remote_handle h, int last_ends) {
+    if (h == INVALID_HANDLE) return PF_AEE_EINVHANDLE;
+    pthread_mutex_lock(&gOpenLock);
+    uint32_t i = 0;
+    while (i < gOpenCount && gOpen[i] != h) ++i;
+    const int known = i < gOpenCount;
+    if (known) gOpen[i] = gOpen[--gOpenCount];
+    const int last = known && last_ends && !gOpenCount && !gOpening;
+    if (last) endProcessLocked();
+    pthread_mutex_unlock(&gOpenLock);
+    gDlerror[0] = 0;
+    if (last) return 0;
+    const int rc = closeModule(h);
+    pthread_mutex_lock(&gOpenLock);
+    replaceDeadLocked(rc);
+    pthread_mutex_unlock(&gOpenLock);
+    return rc;
+}
+int remote_handle_close(remote_handle h) {return closeHandle(h, 0);}
+int remote_handle64_close(remote_handle64 h) {return closeHandle((remote_handle)h, 1);}
 
 int remote_handle_control(uint32_t req, void *data, uint32_t datalen) {
     if (req != DSPRPC_GET_DSP_INFO) return AEE_EUNSUPPORTED;
@@ -190,10 +276,10 @@ int remote_handle64_control(remote_handle64 h, uint32_t req, void *data, uint32_
     return AEE_EUNSUPPORTED;
 }
 /* ---- the session controls ggml-hexagon's session init makes before it opens anything ----
- * The kernel boots one unsigned PD and every client shares it: there is one domain (the CDSP) and one session
- * (0). The four requests the backend's session init needs are answered for that PD, the way the reference library
- * answers them for a session of its own (fastrpc_apps_user.c's remote_session_control); everything else, among it
- * the PD status notifications, is AEE_EUNSUPPORTED (dspqueue only warns about those). */
+ * There is one domain (the CDSP), and a client has one session in it (0): its unsigned DSP process. The requests the backend's
+ * session init needs are answered for that one, the way the reference library answers them (fastrpc_apps_user.c's
+ * remote_session_control); everything else, among it the PD status notifications, is AEE_EUNSUPPORTED (dspqueue only warns
+ * about those). */
 static int queueDomain(int domain) {return domain == -1 || domain == CDSP_DOMAIN_ID;}
 
 static int sessionControl(uint32_t req, void *data, uint32_t datalen) {
@@ -201,7 +287,7 @@ static int sessionControl(uint32_t req, void *data, uint32_t datalen) {
     case DSPRPC_CONTROL_UNSIGNED_MODULE: {
         struct remote_rpc_control_unsigned_module *u = (struct remote_rpc_control_unsigned_module *)data;
         if (datalen != sizeof *u || !u || !queueDomain(u->domain)) return AEE_EBADPARM;
-        return 0;                                   /* the one PD there is already the unsigned shell's */
+        return 0;                                   /* every process the driver makes is an unsigned shell's */
     }
     case FASTRPC_GET_EFFECTIVE_DOMAIN_ID: {
         remote_rpc_effective_domain_id_t *eff = (remote_rpc_effective_domain_id_t *)data;
@@ -219,7 +305,7 @@ static int sessionControl(uint32_t req, void *data, uint32_t datalen) {
         if (u->session_id != 0) return AEE_ENOSESSION;
         if (!u->uri) return AEE_EBADPARM;
         /* The reference appends the domain and the session to the module URI and strips them again before the
-         * open. Here they name the one PD there is, so the URI collapses to the module's own. The size rule is
+         * open. Here they name the one session there is, so the URI collapses to the module's own. The size rule is
          * the reference's: the caller's room must hold the URI and its NUL, or the answer is AEE_EBADSIZE. */
         const size_t room = strlen(u->module_uri) + 1;
         if (u->uri_len < room) return AEE_EBADSIZE;
@@ -246,7 +332,8 @@ void remote_register_buf_attr(void *buf, int size, int fd, int attr) {(void)buf;
  * number, and MEM_UNMAP ends it. The first port answered 0 and did nothing, which left the shell without the
  * table entry dspqueue's create_queue resolves: dspqueue_create then could not work.
  * One registration per fd (a second map is AEE_EALREADY, as upstream's list answers), held by the caller's
- * references: dspqueue packets add (REF) and drop (DEREF) them, and the munmap refuses while one is outstanding. */
+ * references: dspqueue packets add (REF) and drop (DEREF) them, and the munmap refuses while one is outstanding.
+ * A registration also ends with the DSP process, whatever references are left (upstream's fastrpc_mem_close). */
 #define PF_MAP_SLOTS 128u
 struct PfMapRec {
     int32_t fd;
@@ -268,6 +355,13 @@ static struct PfMapRec *mapSlot(void) {
     for (unsigned i = 0; i < PF_MAP_SLOTS; ++i)
         if (gMaps[i].fd == 0) return &gMaps[i];
     return NULL;
+}
+/* Not those that are being registered: their caller still has the slot. */
+static void forgetMaps(void) {
+    pthread_mutex_lock(&gMapLock);
+    for (unsigned i = 0; i < PF_MAP_SLOTS; ++i)
+        if (gMaps[i].refs) gMaps[i] = (struct PfMapRec){0, 0, 0, 0, NULL, 0};
+    pthread_mutex_unlock(&gMapLock);
 }
 /* PIANO_FASTRPC_MMAP=skip: a DIAGNOSTIC for the one open point of the dspqueue analysis (is the kernel's MEM_MAP
  * needed on the bypass bank, or does the shell's create_queue resolve the fd without it?). The registration then
@@ -317,6 +411,7 @@ int fastrpc_mmap(int domain, int fd, void *addr, int offset, size_t length, enum
         pthread_mutex_unlock(&gMapLock);
         if (rc == ENOTTY || dspStatus == (int32_t)(DSP_AEE_EOFFSET + AEE_EUNSUPPORTED)) return AEE_EUNSUPPORTED;
         if (rc == EINVAL) return AEE_EBADPARM;
+        if (rc == ECONNRESET) return AEE_ECONNRESET;
         return AEE_EFAILED;
     }
     pthread_mutex_lock(&gMapLock);
@@ -346,7 +441,7 @@ int fastrpc_munmap(int domain, int fd, void *addr, size_t length) {
     if (!t->mem_unmap) return AEE_EUNSUPPORTED;
     int32_t dspStatus = 0;
     const int rc = t->mem_unmap(t, fd, m->vaddr, m->length, &dspStatus);
-    if (rc) return rc == ENOTTY ? AEE_EUNSUPPORTED : rc == EINVAL ? AEE_EBADPARM : AEE_EFAILED;
+    if (rc) return rc == ENOTTY ? AEE_EUNSUPPORTED : rc == EINVAL ? AEE_EBADPARM : rc == ECONNRESET ? AEE_ECONNRESET : AEE_EFAILED;
     pthread_mutex_lock(&gMapLock);
     if (mapOf(fd) == m) *m = (struct PfMapRec){0, 0, 0, 0, NULL, 0};
     pthread_mutex_unlock(&gMapLock);
@@ -402,7 +497,7 @@ int pf_invoke_wait(remote_handle64 h, uint32_t sc, remote_arg *pra, uint32_t tim
     struct PfDspInvokeOut out;
     memset(&out, 0, sizeof out);
     int trc;
-    if (t && t->invoke_wait) trc = t->invoke_wait(t, &in, timeout_ms, &out);
+    if (t && t->invoke_wait) trc = transportError(t->invoke_wait(t, &in, timeout_ms, &out));
     else trc = transportInvoke(&in, &out);
     if (trc) return trc;                            /* a transport errno (positive) */
     return out.retval;                              /* the DSP's raw status */
