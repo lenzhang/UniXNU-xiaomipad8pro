@@ -50,7 +50,6 @@ pub(crate) fn cached_library(bytes: &[u8], kind: ParseKind) -> Result<Library, E
             cache.libraries.insert(0, entry);
         }
     };
-    let mut prepared = None;
     let (id, flight) = loop {
         let (generation, libraries, flights) = {
             let cache = lock();
@@ -75,20 +74,24 @@ pub(crate) fn cached_library(bytes: &[u8], kind: ParseKind) -> Result<Library, E
             }
             return result;
         }
-        let flight = prepared.get_or_insert_with(|| Arc::new(ParseFlight {
-            bytes: bytes.into(),
-            result: OnceLock::new(),
-        }));
         let mut cache = lock();
         // An insertion since the snapshot may be the same key. Recheck before
-        // publishing a new flight, keeping the candidate bytes across retries.
+        // publishing a new flight.
         if cache.generation != generation {
             continue;
         }
+        // Copy the container only here, under the index mutex, by the one
+        // thread that publishes the flight: N concurrent misses of one library
+        // then hold one copy, not N (direct-render-pipeline-key-library's
+        // memory bound: 20 workers on a 9 MB library peaked at +88 MB).
+        let flight = Arc::new(ParseFlight {
+            bytes: bytes.into(),
+            result: OnceLock::new(),
+        });
         cache.generation += 1;
         let id = cache.generation;
-        cache.flights.push((id, kind, Arc::clone(flight)));
-        break (id, Arc::clone(flight));
+        cache.flights.push((id, kind, Arc::clone(&flight)));
+        break (id, flight);
     };
     let result = std::panic::catch_unwind(|| match kind {
         ParseKind::Load if bytes.starts_with(b"MTLB") => Library::from_metallib(bytes),
