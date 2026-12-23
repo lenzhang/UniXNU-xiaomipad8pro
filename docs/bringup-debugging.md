@@ -57,8 +57,9 @@ resumes and writes the owner's store.
 |---|---|
 | ABL download or firmware handoff | During a RAM boot the USB sequence is ABL fastboot → disconnect → `piano-uefi` fastboot → disconnect as DarwinBoot hands off to XNU. Before handoff, the in-RAM UEFI exposes the console (`oem log`), panel (`oem screenshot`) and the `Piano_Log` DEBUG buffer (`oem dump`, address `D7F00000`, length `100000` in hex). The DEBUG buffer includes driver loads and the `UNIXNU:` and `UNIXNURAMDISK:` lines. |
 | Live XNU console and monitor | PianoDwc3 device mode (`piano-usb=2`) enumerates as `1209:0001` with CDC-ACM console and shell ports. The first console open replays the retained log. The monitor's `args` command shows the merged boot arguments. A capture that has to start while the tablet is still in ABL takes `--serial <hex> --wait-seconds S`: the run keeps polling the USB list until that gadget shows up instead of exiting at once, and ends with exit 1 once S passes without it (`--capture` keeps counting from the launch). [Host USB console](../tooling/native/usb-console.py) · [USB debug driver](drivers/usb-device-debug.md) |
-| Console after a reset | Patches 0055 and 0058 mirror the console and replicate the ring and its header 11 times for majority decoding. With 0071 the last 64 KiB of the 7 MiB CVP region is reserved for the separate reset reason, and the console uses the first `0x6f0000` bytes. The decoder's `decode` mode reads an existing dump file on the host. [Mailbox decoder](../tooling/native/xnu-log.py) · [27.3 ADT](../configs/k273-adt.toml) |
-| Reset intent or boot hang | Patch 0063 guards the installed boot, with the launchd exec check at 180 s and continued Gunyah watchdog and CPU liveness checks. Patch 0071 records reset intent independently of the console ring when the ADT reservation validates and recording is enabled. An absent record leaves the cause unknown. [Boot guard](boot-guard.md) · [Halt diagnosis](halt.md) · [Halt trace grader](../tooling/native/halt-trace-verdict.py) |
+| Console after a reset | Patches 0055, 0058 and 0175 mirror the console 11 times into the first `0x6f0000` bytes of the CVP region. The next native boot puts the last 16 KiB into `machdep.piano_last_console_tail` (root). The host decoder does not read 0175's layout yet. [27.3 ADT](../configs/k273-adt.toml) |
+| Panic text after a reset | Patch 0175. The same sysctl starts with `== PANIC of the previous boot ==`: the panic string, the console before it and the panic log. [Steps after a panic](#after-a-panic) |
+| Reset intent or boot hang | Patch 0063 guards the installed boot, with the launchd exec check at 180 s and continued Gunyah watchdog and CPU liveness checks. Patch 0097 records who asked for the reset, and how far it got, in the PMIC (`machdep.piano_last_halt`). [Boot guard](boot-guard.md) · [Halt diagnosis](halt.md) · [Halt trace grader](../tooling/native/halt-trace-verdict.py) |
 | Desktop is up but the panel is suspect | Use the native framebuffer capture for the pixels presented to scanout. [Framebuffer capture source](../tooling/native/gop-shot/gop-shot.c) · [Camera app checks](tools/cam-apps-check.md) |
 | Panic addresses or a missing backtrace | The native kernel runs unslid. Resolve PC and LR against the matching unstripped kernel, and use the collection's `natives.json` for kext addresses. Patch 0073 adds opt-in panic text on the retained linear scanout during the panic hold. [Historical panic example](#6-historical-panic-investigations-2026-11-12-to-2026-11-13) · [Panic text diagnostics](../tooling/k27/piano-panic-text/README.md) |
 
@@ -74,6 +75,23 @@ The CVP mailbox retained enough data to decode after a warm reset, with about 4%
 A hard power-off lost the mailbox. The first disk boot on November 11 reached macOS but had no USB console. The
 November 12 cold-start changes brought up the USB console on the installed path.
 [November 11 forensics](forensics-2026-11-11.md) · [November 12 results](results-2026-11-12.md)
+
+### After a panic
+
+The next boot of a kernel with 0175, installed or RAM, has the text. On that boot, as root:
+
+```sh
+sysctl -n machdep.piano_last_console_tail > panic.txt
+```
+
+- Read it on the first boot after the panic: that boot clears the record from the RAM and keeps the text in the sysctl until its own restart.
+- `PANIC of an OLDER boot` means that a kernel without 0175 ran in between. `DAMAGED` marks text that failed its checksum. It is shown
+  as read, and `~` stands for a byte that is no text.
+- A panic before the console mailbox is mapped (`PE_init_platform`) leaves no record. A hang leaves the console lines without a panic.
+- A reset costs about half of the one bits. A power-off loses everything.
+
+Without a kernel with 0175 booting again, the text stays in the RAM until a power-off: the host decoder for 0175's layout
+is not in this revision.
 
 ## 3. The unattended loop
 
@@ -138,7 +156,7 @@ details. The series at this revision has no 0072 patch file, and no 0084 here: t
 | [0068](../patches/k27/0068-k27-piano-halt-trace-1-markers-on-the-halt-restart-path.patch) | Adds halt/restart tracing and shutdown timeout diagnostics. |
 | [0069](../patches/k27/0069-k27-piano-psci-halt-restart-and-power-off-through-PSCI-the-guard-keeps-a-started-restart-s-reason.patch) | Routes native halt and restart through PSCI, preserves the reason after restart starts, and adds an opt-in panic hold. |
 | [0070](../patches/k27/0070-k27-cs-native4k-skip-accepts-only-the-blobs-it-published-review-M4.patch) | Restricts the pre-hash skip to code-signing blobs published by that path. |
-| [0071](../patches/k27/0071-k27-independent-retained-reset-reason.patch) | Adds a retained reset reason in a separate CVP reservation. |
+| [0071](../patches/k27/0071-k27-independent-retained-reset-reason.patch) | Added a retained reset reason in a separate CVP reservation. 0175 replaces it. |
 | [0073](../patches/k27/0073-k27-panic-text-on-linear-scanout.patch) | Adds opt-in panic text on the retained linear scanout. |
 | [0074](../patches/k27/0074-k27-gpu-addon-app-cryptex-view.patch) | Adds the read-only App cryptex library view used by the GPU plug-in. |
 | [0075](../patches/k27/0075-k27-user-va-47-bit.patch) | Enables 47-bit user VA by default, used by Chrome WebGPU. |
@@ -179,7 +197,7 @@ These are the bring-up and diagnostic switches relevant to the daily profile and
 | `data-store-concurrent=2` | Installed daily | Starts the store serial and arms post-mount promotion. The startup job switches a healthy resumed store to concurrent mode. [Data startup job](data-store.md#concurrent-mode-at-boot-piano-data-concurrent-2026-11-26) |
 | `piano-usb=2`, `piano-usb-net=1`, `piano-usb-shell=1` | USB debug | Enables the XNU device-mode console, CDC-NCM network and userland root shell respectively. [USB debug arguments](drivers/usb-device-debug.md#6-boot-args-and-the-mac-side) |
 | `piano-usb-net-txflow=1` | Installed daily | Enables TX backpressure on the USB debug network. [USB TX flow control](drivers/usb-net-reset.md) |
-| `pstore-console=0x9cb00000 pstore-console-size=0x700000`, `piano-reset-reason=0` | Retained diagnostics | The address and size select the CVP mailbox. With 0071 the console is capped at `0x6f0000` bytes. The final 64 KiB holds the independent reset-reason record when the ADT layout validates. The `=0` switch disables recording and leaves the reservation in place. |
+| `pstore-console=0x9cb00000 pstore-console-size=0x700000`, `piano-panic-test=1` | Retained diagnostics | The address and size select the CVP mailbox, and the kernel caps the ring at `0x6f0000` bytes. `piano-panic-test=1` arms `machdep.piano_panic_test` (root writes 1: a deliberate panic). RAM images only. |
 | `piano-boot-guard=180` | Installed boot | Checks launchd's exec milestone at 180 s and keeps the watchdog and CPU checks running. [Boot guard arguments](boot-guard.md#4-boot-arguments) |
 | `piano-reset-after=<s> piano-reset-to=bootloader` | Timed RAM run | Schedules PSCI reset back to ABL fastboot. An active timer takes over from the boot guard. |
 | `piano-halt-trace=1`, `piano-panic-hold-ms=<ms>`, `piano-panic-text=1` | Opt-in diagnostics | Traces halt/restart phases, delays panic restart, and renders panic text with a hold enabled and the copy display path. [Halt diagnosis](halt.md) · [Panic text diagnostics](../tooling/k27/piano-panic-text/README.md) |
@@ -217,7 +235,7 @@ with the legacy sysctl's 1017-byte whole-argument prefix. [Migration notes](k273
 ### 5.3 The ADT identity
 
 The 27.3 profile uses `Mac17,11`, `K114c` / `K114cAP`, and `vmm-present=0`. Its ADT describes the
-packed Data seed, the XNU RAM window, and the retained CVP reservation for the 0071 diagnostics. The
+packed Data seed, the XNU RAM window, and the retained CVP reservation for the console and the panic record. The
 `gop-display` node uses the `paravirtualizedgraphics,gpu` compatible string for IOMobileFramebuffer.
 [27.3 ADT](../configs/k273-adt.toml) · [GOP display node](../configs/k27-gop-display.toml)
 

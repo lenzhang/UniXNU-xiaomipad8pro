@@ -1,0 +1,1448 @@
+Subject: [PATCH] k27: a panic leaves its string, its log and the last console lines for the next boot
+
+The retained RAM (the cvp carve-out) loses 10 to 70 % of its one bits in a reset (482 recorded mailboxes), not the 4 % both of
+its readers were built for. 0071's record, a strict majority of 11 copies under a CRC, therefore never validated on the
+tablet, and 0098's console tail came out empty whenever one bit of the header's vote was wrong. In graphics mode the panic
+log did not reach the mirror at all: console_write_unbuffered returned before it.
+
+0071's record and its runtime are gone. A panic now writes its string and the console before it, then the finished panic
+log, 124 times over the last three copies of the console ring; calibration bits in every copy tell the next boot how many ones
+survived, and its votes take their threshold from that. The ring's header holds 27 pairs instead of 11 and a boot mark, which
+tells the previous boot's panic from an older one's. machdep.piano_last_console_tail returns all of it, the console names the
+panic, and the boot then clears the record. The reasons 0071 recorded for resets that are not panics are in the PMIC's
+halt record (0097).
+
+machdep.piano_panic_test=1 (root) panics in a boot with piano-panic-test=1. It replaces piano_reset_reason_test.
+
+The format is piano_panic_record.h, host-tested against a model of the RAM (UniXNU-piano tooling/k27/piano-panic-record).
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -7,7 +7,6 @@
+ #include <sys/errno.h>
+ #include <kern/debug.h>
+ #if defined(XNU_VM_GUEST)
+-#include <console/piano_reset_reason.h>
+ #endif
+ 
+ #include <machine/machine_routines.h>
+@@ -31,29 +30,28 @@
+ #endif
+ 
+ 
+-#if defined(XNU_VM_GUEST)
+-static int piano_reset_reason_pstore_size = PRR_PSTORE_BYTES;
+-SYSCTL_INT(_machdep, OID_AUTO, piano_reset_reason_pstore_size,
+-    CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &piano_reset_reason_pstore_size, 0,
+-    "CVP console extent with the retained reset tail reserved");
+-/* 0071: no CTLFLAG_ANYBODY/KERN: the normal sysctl write gate requires root.
+- * The destructive test additionally needs both an armed record and its boot arg.
+- */
++/* k27 0175: a deliberate panic for the panic record's proof. Root only, and only in a boot with piano-panic-test=1. */
+ static int
+-sysctl_piano_reset_reason_test SYSCTL_HANDLER_ARGS
++sysctl_piano_panic_test SYSCTL_HANDLER_ARGS
+ {
+ #pragma unused(arg1, arg2)
+-	int value = piano_reset_reason_test_enabled() ? 1 : 0;
++	uint32_t armed = 0;
++	(void)PE_parse_boot_argn("piano-panic-test", &armed, sizeof(armed));
++	int value = armed == 1;
+ 	int err = sysctl_handle_int(oidp, &value, 0, req);
+-	if (err || !req->newptr) return err;
+-	if (!piano_reset_reason_test_enabled()) return EPERM;
+-	if (value != 1) return EINVAL;
+-	panic("diag-reason1 deliberate panic");
++	if (err || !req->newptr) {
++		return err;
++	}
++	if (armed != 1) {
++		return EPERM;
++	}
++	if (value != 1) {
++		return EINVAL;
++	}
++	panic("piano-panic-test: deliberate panic");
+ }
+-SYSCTL_PROC(_machdep, OID_AUTO, piano_reset_reason_test,
+-    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
+-    sysctl_piano_reset_reason_test, "I", "root-only retained reset record panic test; boot-arg gated");
+-#endif
++SYSCTL_PROC(_machdep, OID_AUTO, piano_panic_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_piano_panic_test, "I", "1 panics, in a boot with piano-panic-test=1 (root)");
+ 
+ #define __STR(x)        #x
+ #define STRINGIFY(x)    __STR(x)
+@@ -648,7 +646,7 @@ sysctl_piano_last_console_tail SYSCTL_HANDLER_ARGS
+ 
+ SYSCTL_PROC(_machdep, OID_AUTO, piano_last_console_tail,
+     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+-    0, 0, sysctl_piano_last_console_tail, "A", "Previous boot's console tail (root)");
++    0, 0, sysctl_piano_last_console_tail, "A", "What the previous boot left: its panic, its last console lines (root)");
+ 
+ extern char piano_last_halt[768];
+ SYSCTL_STRING(_machdep, OID_AUTO, piano_last_halt, CTLFLAG_RD | CTLFLAG_LOCKED,
+diff --git a/osfmk/arm/model_dep.c b/osfmk/arm/model_dep.c
+--- a/osfmk/arm/model_dep.c
++++ b/osfmk/arm/model_dep.c
+@@ -735,6 +735,9 @@ do_print_all_panic_info(const char *message, uint64_t panic_options, const char
+ 		paniclog_append_noflush("\n");
+ 	}
+ 	panic_info->eph_panic_log_len = PE_get_offset_into_panic_region(debug_buf_ptr) - panic_info->eph_panic_log_offset;
++	/* k27 0175: the text is complete; the stackshot and the core dump that follow may not return */
++	extern void piano_panic_record_log(const char *log, size_t bytes);
++	piano_panic_record_log(debug_buf_base, (size_t)(debug_buf_ptr - debug_buf_base));
+ 	/* set the os version data in the panic header in the format 'Product Version (OS Version)' (only if they have been set) */
+ 	if ((osversion[0] != '\0') && (osproductversion[0] != '\0')) {
+ 		snprintf((char *)&panic_info->eph_os_version, sizeof(panic_info->eph_os_version), PANIC_HEADER_VERSION_FMT_STR,
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1039,7 +1039,6 @@ void piano_halt_set_gpu_shutdown(void (*cb)(void))
+ 	if (__atomic_load_n(&halt_owner, __ATOMIC_SEQ_CST) == PH_ORDERLY) piano_stop_gpu();
+ }
+ 
+-#include <console/piano_reset_reason.h>
+ #define GH_WDT_CONTROL  0x86000005ULL
+ #define GH_WDT_STATUS   0x86000006ULL
+ #define GH_WDT_PING     0x86000007ULL
+@@ -1164,13 +1163,11 @@ piano_reset_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ 	uint64_t now;
+ 	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+ 	if (now >= piano_reset_after_ns && piano_halt_claim(PH_EMERGENCY)) {
+-		piano_reset_reason_record(PRR_REQUESTED, "piano-reset-after deadline");
+ 		printf("piano-reset-after: %llu s reached, PSCI SYSTEM_RESET\n", piano_reset_after_ns / NSEC_PER_SEC);
+ 		delay(200000);
+ 		piano_psci_reset(PR_TIMER);
+ 		piano_halt_reset_site(PR_NONE);
+ 		piano_halt_release(PH_EMERGENCY);
+-		piano_reset_reason_record(PRR_WATCHDOG, "timed PSCI reset returned; pings stopped");
+ 		return;   /* still here: the watchdog (no more pets) takes the tablet down within 32 s */
+ 	}
+ 	piano_watchdog_ping();
+@@ -1548,7 +1545,6 @@ static const char *piano_restart_who = "";
+ void
+ piano_restart_begin(const char *who, int wait)
+ {
+-	piano_reset_reason_record(PRR_REQUESTED, who);
+ 	const uint32_t old = piano_restart_mark(&piano_restart_word);
+ 	if ((old & PIANO_RESTART_STARTED) == 0) {
+ 		piano_restart_ns = piano_guard_uptime_ns();
+@@ -2158,7 +2154,6 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ 	if (os_atomic_load(&halt_owner, acquire) != PH_ORDERLY && piano_guard_cpus && !piano_guard_silent) {
+ 		int stuck = piano_guard_check_cpus();
+ 		if (stuck >= 0 && piano_halt_claim(PH_EMERGENCY)) {
+-			piano_reset_reason_record(PRR_GUARD, "CPU failed boot-guard interrupt liveness check");
+ 			piano_guard_stuck = stuck;
+ 			piano_guard_silent = true;
+ 			piano_guard_retry_reset();   /* k27 0145: the reason for this reset is decided before the verdict names where it lands */
+@@ -2170,7 +2165,6 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ 			piano_psci_reset(PR_GUARD_CPU);
+ 			piano_halt_reset_site(PR_NONE);
+ 			piano_halt_release(PH_EMERGENCY);
+-			piano_reset_reason_record(PRR_WATCHDOG, "guard PSCI reset returned; pings stopped");
+ 			return;   /* still here: no more pings, the watchdog bites within 32 s */
+ 		}
+ 	}
+@@ -2181,7 +2175,6 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ 		break;
+ 	case PIANO_GUARD_GO_FAILED:
+ 		if (!piano_halt_claim(PH_EMERGENCY)) break;
+-		piano_reset_reason_record(PRR_GUARD, "boot milestone deadline failed");
+ 		piano_guard_decided_ns = now;
+ 		piano_guard_state = PIANO_GUARD_FAILED;
+ 		piano_guard_silent = true;
+@@ -2193,7 +2186,6 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ 		piano_psci_reset(PR_GUARD_EXEC);
+ 		piano_halt_reset_site(PR_NONE);
+ 		piano_halt_release(PH_EMERGENCY);
+-		piano_reset_reason_record(PRR_WATCHDOG, "guard PSCI reset returned; pings stopped");
+ 		return;   /* still here: no more pings, the watchdog bites within 32 s */
+ 	default:
+ 		break;
+@@ -2226,7 +2218,6 @@ piano_guard_hang(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ 		return;
+ 	}
+ 	if (!piano_halt_claim(PH_EMERGENCY)) return;
+-	piano_reset_reason_record(PRR_WATCHDOG, "boot-guard test: all CPUs stop; pings stopped");
+ 	piano_guard_silent = true;
+ 	piano_guard_retry_reset();   /* k27 0145: the bite cannot write anything: the reason and the count are decided here, before the CPUs stop */
+ 	printf("piano-boot-guard: test: every CPU stops now with interrupts masked (piano-boot-guard-test=hang-at=%u): the watchdog "
+@@ -2322,7 +2313,6 @@ piano_boot_guard_init(void)
+ 	    piano_guard_need_exec ? piano_guard_exec_name : "");
+ 	if (wdt && !piano_guard_ping) {
+ 		piano_halt_stage(PH_GUARD_NOPING);
+-		piano_reset_reason_record(PRR_WATCHDOG, "boot-guard test: watchdog enabled without pings");
+ 		printf("piano-boot-guard: test: no pings (piano-boot-guard-ping=0): the watchdog bites about 32 s from now, into %s\n",
+ 		    piano_guard_reason == 2 ? "ABL fastboot" : "the installed system");
+ 	}
+diff --git a/osfmk/console/Makefile b/osfmk/console/Makefile
+--- a/osfmk/console/Makefile
++++ b/osfmk/console/Makefile
+@@ -11,7 +11,6 @@ DATAFILES =
+ PRIVATE_DATAFILES = \
+ 	piano_panic_text.h \
+ 	piano_panic_text_core.h \
+-	piano_reset_reason.h \
+ 	video_console.h \
+ 	serial_protos.h
+ 
+diff --git a/osfmk/console/piano_panic_record.h b/osfmk/console/piano_panic_record.h
+new file mode 100644
+--- /dev/null
++++ b/osfmk/console/piano_panic_record.h
+@@ -0,0 +1,586 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ * Copyright (c) 2026 Leo Zhang.
++ * The retained mailbox in the cvp carve-out (0x9cb00000, 7 MiB): the console ring and the panic record.
++ * Plain C, no kernel service: compiled by osfmk/console/serial_console.c and by the host tests.
++ *
++ * What a reset does to this RAM (measured, 482 recorded mailboxes): a 1 bit is lost with probability 0.10 to 0.70 (median
++ * 0.47, one value per reset), a 0 bit reads as 1 with probability 1/128 always. The same cells fail again at the next reset,
++ * so several resets in a row cost little more than the worst one. A majority of the copies is therefore the wrong vote:
++ * every reader here puts its threshold between the two measured rates.
++ *
++ *   0x000000  the ring's header, then the ring PPR_RING_COPIES times (PPR_RING_BYTES in all)
++ *   0x510000  from a panic on: PPR_FRAMES frames of the record, over the ring's last copies
++ *
++ * One frame holds both slots once: BEGIN (the panic string and the console before it, written on entry to panic) and LOG
++ * (the panic log, written when it is complete; a second panic before that writes its own string there).
++ */
++#ifndef PIANO_PANIC_RECORD_H
++#define PIANO_PANIC_RECORD_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define PPR_CVP_BASE            0x9cb00000ull
++#define PPR_CVP_BYTES           0x700000u
++#define PPR_RING_BYTES          0x6f0000u
++#define PPR_RING_HDR            256u
++#define PPR_RING_COPIES         11u
++#define PPR_RING_PANIC_COPIES   8u              /* what the record leaves of them */
++#define PPR_RING_CAP            ((PPR_RING_BYTES - PPR_RING_HDR) / PPR_RING_COPIES)
++#define PPR_RING_SIG            0x52474244u     /* "DBGR" */
++#define PPR_RING_PAIRS          27u             /* {start, size} at words 4 + 2k */
++#define PPR_AREA                0x510000u
++#define PPR_FRAME               0x4000u
++#define PPR_FRAMES              124u
++#define PPR_FRAMES_SURE         12u
++#define PPR_VERSION             1u
++#define PPR_STRING_BYTES        1024u           /* the panic string with its NUL */
++
++enum ppr_slot { PPR_BEGIN, PPR_LOG, PPR_SLOTS };
++#define PPR_BEGIN_BYTES         0x1000u
++#define PPR_LOG_BYTES           0x3000u
++#define PPR_HEAD_BYTES          64u
++#define PPR_BEGIN_TEXT          (PPR_BEGIN_BYTES - PPR_HEAD_BYTES)
++#define PPR_LOG_TEXT            (PPR_LOG_BYTES - PPR_HEAD_BYTES)
++
++_Static_assert(PPR_AREA + PPR_FRAMES * PPR_FRAME == PPR_CVP_BYTES, "the frames end with the carve-out");
++_Static_assert(PPR_RING_HDR + PPR_RING_PANIC_COPIES * PPR_RING_CAP <= PPR_AREA, "the kept ring copies end below the frames");
++_Static_assert(PPR_BEGIN_BYTES + PPR_LOG_BYTES == PPR_FRAME, "the slots fill a frame");
++_Static_assert(4 + 2 * PPR_RING_PAIRS <= 58, "the pairs end below the boot mark's words");
++
++struct ppr_head {
++	uint64_t calib[2];      /* 64 ones and 64 zeros: which frames count, and where the vote's threshold is */
++	uint32_t version;
++	uint32_t boot;          /* the ring header's boot mark at the time */
++	uint32_t uptime_ms;
++	uint32_t panics;        /* 1 the first panic, 2 a second one's string or log in LOG */
++	uint32_t bytes;         /* text in the slot */
++	uint32_t total;         /* text there was */
++	uint32_t string;        /* BEGIN: the panic string's part of the text, the console follows */
++	uint32_t text_crc;
++	uint32_t spare[3];
++	uint32_t head_crc;
++};
++_Static_assert(sizeof(struct ppr_head) == PPR_HEAD_BYTES, "the head's layout");
++_Static_assert(offsetof(struct ppr_head, head_crc) == PPR_HEAD_BYTES - 4, "the CRC is the last word");
++
++#define PPR_CALIB0              0xc3a55a3c96f0690full
++#define PPR_CALIB1              0x3c5aa5c3690f96f0ull   /* its complement: 128 cells, half of them ones */
++
++/* The includer defines PPR_NOW(), a clock for ppr_log_claim(). The tests replace the store to stop a writer at any point. */
++#ifndef PPR_STORE
++#define PPR_STORE(p, v)         (*(p) = (v))
++#endif
++#ifndef PPR_BARRIER
++#if defined(__aarch64__) || defined(__arm64__)
++#define PPR_BARRIER()           __asm__ volatile ("dsb sy" ::: "memory")
++#else
++#define PPR_BARRIER()           __atomic_thread_fence(__ATOMIC_SEQ_CST)
++#endif
++#endif
++
++static inline uint32_t
++ppr_crc(const void *data, uint32_t bytes)
++{
++	const uint8_t *p = (const uint8_t *)data;
++	uint32_t crc = ~0u;
++	for (uint32_t i = 0; i < bytes; ++i) {
++		crc ^= p[i];
++		for (unsigned b = 0; b < 8; ++b) {
++			crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1)));
++		}
++	}
++	return ~crc;
++}
++
++static inline uint32_t
++ppr_slot_text(enum ppr_slot slot)
++{
++	return slot == PPR_BEGIN ? PPR_BEGIN_TEXT : PPR_LOG_TEXT;
++}
++
++static inline volatile uint64_t *
++ppr_at(volatile uint64_t *area, uint32_t frame, enum ppr_slot slot)
++{
++	return area + (frame * PPR_FRAME + (slot == PPR_BEGIN ? 0 : PPR_BEGIN_BYTES)) / 8;
++}
++
++/* `text` is 8-byte aligned and holds the slot's text size. A frame's calibration is stored last, so a writer that is stopped
++ * leaves whole frames and at most one the reader does not count. */
++static inline void
++ppr_write(volatile uint64_t *area, enum ppr_slot slot, struct ppr_head *head, const uint8_t *text)
++{
++	union { struct ppr_head h; uint64_t w[PPR_HEAD_BYTES / 8]; } u;
++	const uint64_t *body = (const uint64_t *)(const void *)text;
++	const uint32_t words = (head->bytes + 7) / 8;
++
++	head->calib[0] = PPR_CALIB0;
++	head->calib[1] = PPR_CALIB1;
++	head->version = PPR_VERSION;
++	head->text_crc = ppr_crc(text, head->bytes);
++	head->head_crc = ppr_crc(head, offsetof(struct ppr_head, head_crc));
++	u.h = *head;
++	for (uint32_t f = 0; f < PPR_FRAMES; ++f) {
++		volatile uint64_t *p = ppr_at(area, f, slot);
++		PPR_STORE(p, 0);
++		PPR_STORE(p + 1, 0);
++		PPR_BARRIER();
++		for (uint32_t w = 0; w < words; ++w) {
++			PPR_STORE(p + PPR_HEAD_BYTES / 8 + w, body[w]);
++		}
++		for (uint32_t w = 2; w < PPR_HEAD_BYTES / 8; ++w) {
++			PPR_STORE(p + w, u.w[w]);
++		}
++		PPR_BARRIER();
++		PPR_STORE(p + 1, u.w[1]);
++		PPR_STORE(p, u.w[0]);
++		PPR_BARRIER();
++	}
++}
++
++/* ---- which CPU writes what. The first panic has BEGIN. LOG has one writer at a time, and the finished log is its last. */
++
++struct ppr_gate {
++	uint64_t first;         /* the thread of the first panic (it can still change its CPU) */
++	uint32_t panics;        /* entries to panic */
++	uint32_t owner;         /* LOG and the buffer of its text are taken */
++	uint32_t done;          /* LOG holds the finished panic log */
++};
++
++/* The how-manieth panic this is. */
++static inline uint32_t
++ppr_enter(struct ppr_gate *g, uint64_t thread)
++{
++	uint32_t nth = __atomic_add_fetch(&g->panics, 1, __ATOMIC_RELAXED);
++	if (nth == 1) {
++		__atomic_store_n(&g->first, thread, __ATOMIC_RELEASE);
++	}
++	return nth;
++}
++
++/* The log's `panics`: a later panic can reach the debugger before the first one, and then the only log there is is its own. */
++static inline uint32_t
++ppr_log_panics(const struct ppr_gate *g, uint64_t thread)
++{
++	uint64_t first = __atomic_load_n(&g->first, __ATOMIC_ACQUIRE);
++	return first && first != thread ? 2 : 1;
++}
++
++/* LOG for the caller, until PPR_NOW() is `limit` (0: no wait). Without it the caller writes nothing: the log is finished, or
++ * another CPU is in the middle of its text. */
++static inline bool
++ppr_log_claim(struct ppr_gate *g, uint64_t limit)
++{
++	for (;;) {
++		uint32_t none = 0;
++		if (__atomic_load_n(&g->done, __ATOMIC_ACQUIRE)) {
++			return false;
++		}
++		if (__atomic_compare_exchange_n(&g->owner, &none, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
++			break;
++		}
++		if (PPR_NOW() >= limit) {
++			return false;
++		}
++	}
++	/* The owner before may have finished the log after the look at `done`. */
++	if (__atomic_load_n(&g->done, __ATOMIC_ACQUIRE)) {
++		__atomic_store_n(&g->owner, 0, __ATOMIC_RELEASE);
++		return false;
++	}
++	return true;
++}
++
++static inline void
++ppr_log_release(struct ppr_gate *g, bool finished)
++{
++	if (finished) {
++		__atomic_store_n(&g->done, 1, __ATOMIC_RELEASE);
++	}
++	__atomic_store_n(&g->owner, 0, __ATOMIC_RELEASE);
++}
++
++/* After reading: no later boot can take the record for its predecessor's. */
++static inline void
++ppr_clear(volatile uint64_t *area)
++{
++	for (uint32_t f = 0; f < PPR_FRAMES; ++f) {
++		for (uint32_t s = 0; s < PPR_SLOTS; ++s) {
++			for (uint32_t w = 0; w < PPR_HEAD_BYTES / 8; ++w) {
++				PPR_STORE(ppr_at(area, f, (enum ppr_slot)s) + w, 0);
++			}
++		}
++	}
++	PPR_BARRIER();
++}
++
++/* The vote's threshold for `n` copies when a 1 bit is expected in `one` of them and a 0 bit in `zero` (both times 64): the
++ * likelihood ratio's crossing lies 0.25 to 0.32 of the way up for every survival rate from 0.1 to 0.9. */
++static inline uint32_t
++ppr_threshold(uint32_t zero64, uint32_t one64)
++{
++	uint32_t t = (72 * zero64 + 28 * one64) / 6400 + 1;
++	return t < 2 ? 2 : t;
++}
++
++/* Bits of a word set in at least `need` of the frames in `use`. */
++static inline uint64_t
++ppr_vote(volatile uint64_t *area, enum ppr_slot slot, uint32_t word, const uint8_t *use, uint32_t need)
++{
++	uint64_t n[7] = { 0 }, more = 0, equal = ~0ull;
++	for (uint32_t f = 0; f < PPR_FRAMES; ++f) {
++		if (!use[f]) {
++			continue;
++		}
++		uint64_t carry = ppr_at(area, f, slot)[word];
++		for (unsigned b = 0; b < 7 && carry; ++b) {
++			uint64_t next = n[b] & carry;
++			n[b] ^= carry;
++			carry = next;
++		}
++	}
++	for (unsigned b = 7; b-- > 0;) {
++		if ((need >> b) & 1) {
++			equal &= n[b];
++		} else {
++			more |= equal & n[b];
++			equal &= ~n[b];
++		}
++	}
++	return more | equal;
++}
++
++enum ppr_state {
++	PPR_NONE,       /* no record */
++	PPR_DAMAGED,    /* a record whose head or text fails its CRC: `text` is the best reading */
++	PPR_INTACT,
++};
++
++struct ppr_reading {
++	struct ppr_head head;   /* zero when it fails its CRC */
++	uint32_t frames;        /* that carry the record */
++	uint32_t bytes;         /* in `text` */
++	enum ppr_state state;
++};
++
++/* `text` is 8-byte aligned and holds the slot's text size. */
++static inline struct ppr_reading
++ppr_read(volatile uint64_t *area, enum ppr_slot slot, uint8_t *text)
++{
++	struct ppr_reading r = { .state = PPR_NONE };
++	union { struct ppr_head h; uint64_t w[PPR_HEAD_BYTES / 8]; } u;
++	uint64_t *body = (uint64_t *)(void *)text;
++	uint8_t use[PPR_FRAMES];
++	uint32_t ones = 0, zeros = 0;
++
++	for (uint32_t f = 0; f < PPR_FRAMES; ++f) {
++		volatile uint64_t *p = ppr_at(area, f, slot);
++		uint64_t a = p[0], b = p[1];
++		uint32_t one = (uint32_t)(__builtin_popcountll(a & PPR_CALIB0) + __builtin_popcountll(b & PPR_CALIB1));
++		uint32_t zero = (uint32_t)(__builtin_popcountll(a & ~PPR_CALIB0) + __builtin_popcountll(b & ~PPR_CALIB1));
++		use[f] = one >= 6 && one >= 4 * zero;   /* console text sets both halves alike */
++		if (use[f]) {
++			ones += one;
++			zeros += zero;
++			++r.frames;
++		}
++	}
++	if (!r.frames) {
++		return r;
++	}
++
++	const uint32_t best = ppr_threshold(zeros, ones);
++	uint32_t need = best;
++	bool head_ok = false;
++	for (uint32_t k = 0; k < 9 && !head_ok; ++k) {
++		/* best, then one and more steps to either side */
++		uint32_t step = (k + 1) / 2;
++		if ((k & 1) && best <= step) {
++			continue;
++		}
++		need = (k & 1) ? best - step : best + step;
++		for (uint32_t w = 0; w < PPR_HEAD_BYTES / 8; ++w) {
++			u.w[w] = ppr_vote(area, slot, w, use, need);
++		}
++		head_ok = u.h.head_crc == ppr_crc(&u.h, offsetof(struct ppr_head, head_crc)) &&
++		    u.h.version == PPR_VERSION && u.h.bytes <= ppr_slot_text(slot) && u.h.string <= u.h.bytes;
++	}
++	/* Old console text that decayed for many boots passes for a few frames by chance: those need the CRC. */
++	if (!head_ok && r.frames < PPR_FRAMES_SURE) {
++		return r;
++	}
++	r.state = PPR_DAMAGED;
++	if (head_ok) {
++		r.head = u.h;
++	}
++	r.bytes = head_ok ? u.h.bytes : ppr_slot_text(slot);
++
++	/* The best threshold last: its reading stays when no other passes the CRC. */
++	static const int8_t turn[] = { 0, -1, 1, -2, 2, 0 };
++	const uint32_t words = (r.bytes + 7) / 8;
++	for (uint32_t k = head_ok ? 0 : 5; k < 6; ++k) {
++		if ((int32_t)best + turn[k] < 1) {
++			continue;
++		}
++		need = (uint32_t)((int32_t)best + turn[k]);
++		for (uint32_t w = 0; w < words; ++w) {
++			body[w] = ppr_vote(area, slot, PPR_HEAD_BYTES / 8 + w, use, need);
++		}
++		if (head_ok && ppr_crc(text, r.bytes) == u.h.text_crc) {
++			r.state = PPR_INTACT;
++			break;
++		}
++	}
++	return r;
++}
++
++/* ---- the ring's header: word 0 the signature, 1..3 and 58..63 the boot mark, from 4 on the {start, size} pairs */
++
++static const uint8_t ppr_mark_word[] = { 1, 2, 3, 58, 59, 60, 61, 62, 63 };
++
++/* The record's boot is the one that wrote the ring last. A kernel without the mark clears these words. */
++static inline bool
++ppr_mark_present(const volatile uint32_t *hdr, uint32_t mark)
++{
++	uint32_t ones = 0, zeros = 0, set = (uint32_t)__builtin_popcount(mark);
++	for (uint32_t k = 0; k < sizeof(ppr_mark_word); ++k) {
++		uint32_t w = hdr[ppr_mark_word[k]];
++		ones += (uint32_t)__builtin_popcount(w & mark);
++		zeros += (uint32_t)__builtin_popcount(w & ~mark);
++	}
++	return ones >= 8 && ones * (32 - set) > 4 * zeros * set;
++}
++
++static inline void
++ppr_ring_header(volatile uint32_t *hdr, uint64_t total, uint32_t cap)
++{
++	uint32_t start = (uint32_t)(total % cap), size = (uint32_t)(total < cap ? total : cap);
++	for (uint32_t k = 0; k < PPR_RING_PAIRS; ++k) {
++		PPR_STORE(hdr + 4 + 2 * k, start);
++		PPR_STORE(hdr + 5 + 2 * k, size);
++	}
++}
++
++struct ppr_ring_pos { uint32_t start, size, one64; bool sure; };        /* one64: of 64 ones, how many survived */
++
++/* A word from the summed votes of its bits; the threshold comes from the bits that are clearly set. */
++static inline uint32_t
++ppr_ring_word(const uint8_t *votes, uint32_t copies, uint32_t *one64)
++{
++	uint32_t sum = 0, set = 0, value = 0;
++	for (unsigned b = 0; b < 24; ++b) {
++		if (votes[b] >= 2 + copies / 32) {
++			sum += votes[b];
++			++set;
++		}
++	}
++	*one64 = set ? 64 * sum / (set * copies) : 0;
++	uint32_t need = ppr_threshold(copies / 2, copies * *one64);
++	for (unsigned b = 0; b < 24; ++b) {
++		value |= votes[b] >= need ? 1u << b : 0;
++	}
++	return value;
++}
++
++/* Before the ring wraps both words are the byte count, afterwards the size is the capacity: whichever the size's votes are
++ * nearer to. Every reading gives a position; `sure` says that the two words agree with one of the two shapes. */
++static inline struct ppr_ring_pos
++ppr_ring_find(const volatile uint32_t *hdr, uint32_t cap)
++{
++	uint8_t start[24] = { 0 }, size[24] = { 0 }, both[24];
++	struct ppr_ring_pos p = { 0, 0, 0, false };
++	for (uint32_t k = 0; k < PPR_RING_PAIRS; ++k) {
++		uint32_t s = hdr[4 + 2 * k], n = hdr[5 + 2 * k];
++		for (unsigned b = 0; b < 24; ++b) {
++			start[b] = (uint8_t)(start[b] + ((s >> b) & 1));
++			size[b] = (uint8_t)(size[b] + ((n >> b) & 1));
++		}
++	}
++	for (unsigned b = 0; b < 24; ++b) {
++		both[b] = (uint8_t)(start[b] + size[b]);
++	}
++	uint32_t rate, both_word = ppr_ring_word(both, 2 * PPR_RING_PAIRS, &p.one64);
++	uint32_t s = ppr_ring_word(start, PPR_RING_PAIRS, &rate), n = ppr_ring_word(size, PPR_RING_PAIRS, &rate);
++	uint32_t wrapped = (uint32_t)__builtin_popcount(n ^ cap), flat = (uint32_t)__builtin_popcount(n ^ s);
++	if (wrapped < flat) {
++		p.start = s;
++		p.size = cap;
++		p.sure = wrapped <= 1;
++	} else {
++		p.start = p.size = both_word;
++		p.sure = flat <= 1;
++	}
++	if (p.start >= cap || p.size > cap) {
++		p.start = p.size = 0;
++		p.sure = false;
++	}
++	return p;
++}
++
++/* The last `room` bytes of the console, NUL-terminated (`tail` holds one more). Copies past `copies` are the record's. */
++static inline uint32_t
++ppr_ring_tail(const volatile uint8_t *ring, uint32_t cap, uint32_t copies, struct ppr_ring_pos p, char *tail, uint32_t room)
++{
++	uint32_t len = p.size < room ? p.size : room, pos = (p.start + cap - len) % cap;
++	const uint32_t need = ppr_threshold(copies / 2, copies * p.one64);
++	for (uint32_t i = 0; i < len; ++i) {
++		uint8_t n[4] = { 0 };           /* a byte's eight counts, one bit of them each */
++		for (uint32_t k = 0; k < copies; ++k) {
++			uint8_t carry = ring[k * cap + pos];
++			for (unsigned b = 0; b < 4 && carry; ++b) {
++				uint8_t next = n[b] & carry;
++				n[b] ^= carry;
++				carry = next;
++			}
++		}
++		uint8_t more = 0, equal = 0xff;
++		for (unsigned b = 4; b-- > 0;) {
++			if ((need >> b) & 1) {
++				equal &= n[b];
++			} else {
++				more |= equal & n[b];
++				equal &= (uint8_t)~n[b];
++			}
++		}
++		tail[i] = (char)(more | equal);
++		pos = pos + 1 == cap ? 0 : pos + 1;
++	}
++	tail[len] = '\0';
++	return len;
++}
++
++/* ---- what the next boot shows */
++
++struct ppr_summary {
++	bool panicked;          /* there is a record */
++	bool older;             /* of a boot before the previous one */
++	enum ppr_state state;   /* of its first slot */
++	uint32_t frames, uptime_ms, tail;
++	char string[200];       /* the panic string's first line */
++};
++
++struct ppr_out { char *text; uint32_t room, used; };
++
++/* Kernel text only: a damaged byte shows as '~', carriage returns and the NULs at the end go. A NUL inside is a space that
++ * lost its one bit. */
++static inline uint32_t
++ppr_put(struct ppr_out *o, const char *text, uint32_t bytes)
++{
++	uint32_t bad = 0;
++	while (bytes && text[bytes - 1] == '\0') {
++		--bytes;
++	}
++	for (uint32_t i = 0; i < bytes; ++i) {
++		char c = text[i];
++		if (c == '\r') {
++			continue;
++		}
++		if (c == '\0') {
++			c = ' ';
++			++bad;
++		}
++		bool plain = (c >= ' ' && c <= '~') || c == '\n' || c == '\t';
++		bad += !plain;
++		if (o->used + 1 < o->room) {
++			o->text[o->used++] = plain ? c : '~';
++		}
++	}
++	o->text[o->used] = '\0';
++	return bad;
++}
++
++static inline void
++ppr_say(struct ppr_out *o, const char *line)
++{
++	uint32_t n = 0;
++	while (line[n]) {
++		++n;
++	}
++	if (o->used && o->text[o->used - 1] != '\n') {
++		ppr_put(o, "\n", 1);
++	}
++	ppr_put(o, line, n);
++}
++
++/* Everything the previous boot left, as one text: the panic record if there is one, then the console's tail, shorter after a
++ * full record. `area` is NULL where the ring is not the carve-out's. `out` is 8-byte aligned and holds PPR_REPORT_BYTES; its end
++ * takes each slot's text before that moves down to its place. Nothing is modified: the caller clears the record and restarts
++ * the ring afterwards. */
++#define PPR_TAIL_BYTES          0x4000u
++#define PPR_REPORT_BYTES        0x6000u
++#define PPR_SCRATCH             (PPR_REPORT_BYTES - PPR_LOG_TEXT - 8u)
++_Static_assert(PPR_BEGIN_TEXT + 1024 < PPR_SCRATCH && PPR_SCRATCH % 8 == 0, "the first slot's text ends below the second one's");
++
++static inline struct ppr_summary
++ppr_collect(const volatile uint32_t *hdr, uint32_t cap, volatile uint64_t *area, char *out)
++{
++	struct ppr_summary sum = { .state = PPR_NONE };
++	struct ppr_out o = { out, PPR_REPORT_BYTES, 0 };
++	static const char *const condition[] = { "", "DAMAGED", "intact" };
++	uint8_t *const scratch = (uint8_t *)out + PPR_SCRATCH;
++	uint32_t boot = 0;
++	char line[160];
++
++	out[0] = '\0';
++	for (uint32_t s = 0; area && s < PPR_SLOTS; ++s) {
++		struct ppr_reading r = ppr_read(area, (enum ppr_slot)s, scratch);
++		const char *text = (const char *)scratch;
++		if (r.state == PPR_NONE || (boot && r.head.boot && r.head.boot != boot)) {
++			continue;       /* a slot of another panic than the first one's */
++		}
++		if (!sum.panicked) {
++			sum.panicked = true;
++			sum.state = r.state;
++			sum.frames = r.frames;
++			sum.uptime_ms = r.head.uptime_ms;
++			boot = r.head.boot;
++			sum.older = boot && !ppr_mark_present(hdr, boot);
++			snprintf(line, sizeof(line), "== PANIC of %s, %u ms after its start ==\n",
++			    sum.older ? "an OLDER boot (a kernel that does not read this record ran after it)" :
++			    boot ? "the previous boot" : "an earlier boot (the record's head is damaged)", sum.uptime_ms);
++			ppr_say(&o, line);
++			struct ppr_out string = { sum.string, sizeof(sum.string), 0 };
++			uint32_t first = 0, end = s == PPR_BEGIN && r.head.string ? r.head.string : r.bytes;
++			while (first < end && text[first] != '\n' && text[first] != '\0') {
++				++first;
++			}
++			ppr_put(&string, text, first);
++		}
++		if (s == PPR_BEGIN) {
++			uint32_t string = r.head.string ? r.head.string : r.bytes;
++			ppr_put(&o, text, string);
++			snprintf(line, sizeof(line), "== the console before the panic (%u of %u copies, %s) ==\n", r.frames, PPR_FRAMES,
++			    condition[r.state]);
++			ppr_say(&o, line);
++			ppr_put(&o, text + string, r.bytes - string);
++		} else {
++			snprintf(line, sizeof(line), "== %s (%u of %u bytes, %u of %u copies, %s) ==\n",
++			    r.head.panics == 2 ? "a second panic before the panic log was complete" : "the panic log",
++			    r.bytes, r.head.total ? r.head.total : r.bytes, r.frames, PPR_FRAMES, condition[r.state]);
++			ppr_say(&o, line);
++			ppr_put(&o, text, r.bytes);
++		}
++	}
++
++	struct ppr_ring_pos p = ppr_ring_find(hdr, cap);
++	if (sum.panicked || (p.size && !p.sure)) {
++		snprintf(line, sizeof(line), "== the previous boot's last console lines%s ==\n", p.sure ? "" :
++		    " (their position is uncertain)");
++		ppr_say(&o, line);
++	}
++	uint32_t room = o.room - o.used - 1, before = o.used;
++	uint32_t tail = ppr_ring_tail((const volatile uint8_t *)hdr + PPR_RING_HDR, cap,
++	    sum.panicked && !sum.older ? PPR_RING_PANIC_COPIES : PPR_RING_COPIES, p, out + o.used,
++	    room < PPR_TAIL_BYTES ? room : PPR_TAIL_BYTES);
++	/* ppr_put compacts in place. RAM that never held a console (a power-on) reads as noise. */
++	uint32_t bad = ppr_put(&o, out + o.used, tail);
++	if (bad > tail / 4) {
++		o.used = sum.panicked ? before : 0;
++		out[o.used] = '\0';
++	}
++	sum.tail = o.used - before;
++	return sum;
++}
++
++#endif
+diff --git a/osfmk/console/piano_pstore_tail.h b/osfmk/console/piano_pstore_tail.h
+deleted file mode 100644
+--- a/osfmk/console/piano_pstore_tail.h
++++ /dev/null
+@@ -1,52 +0,0 @@
+-/* Read the previous DBGR RAM ring before the producer resets its header. */
+-#ifndef _CONSOLE_PIANO_PSTORE_TAIL_H_
+-#define _CONSOLE_PIANO_PSTORE_TAIL_H_
+-
+-#define PIANO_PSTORE_TAIL_BYTES (16u * 1024u)
+-
+-/* Readers and the producer use aligned word accesses to the header and byte
+- * accesses to the payload. The mapped RAM may have device memory attributes. */
+-static inline uint32_t
+-piano_pstore_tail(const volatile uint32_t *header, const volatile uint8_t *ring,
+-    uint32_t cap, char *tail)
+-{
+-	uint32_t start = 0, size = 0, seen_start = 0, seen_size = 0;
+-	for (uint32_t k = 0; k < PSTORE_COPIES; ++k) {
+-		uint32_t s = header[4 + 2 * k], n = header[5 + 2 * k];
+-		start |= seen_start & s;
+-		size |= seen_size & n;
+-		seen_start |= s;
+-		seen_size |= n;
+-	}
+-
+-	/* The single signature also decays. Use the DBGR tolerance of xnu-log.py.
+-	 * A wrapped ring additionally identifies its layout by the exact capacity
+-	 * replicated in the size words, even if the signature was lost entirely. */
+-	uint32_t sig = header[0];
+-	bool signature = __builtin_popcount(sig ^ PSTORE_SIG) <= 3 ||
+-	    ((sig & ~PSTORE_SIG) == 0 && __builtin_popcount(PSTORE_SIG & ~sig) <= 8);
+-	tail[0] = '\0';
+-	if (start >= cap || size == 0 || size > cap ||
+-	    (size < cap && (!signature || start != size))) {
+-		return 0;
+-	}
+-
+-	uint32_t len = size < PIANO_PSTORE_TAIL_BYTES ? size : PIANO_PSTORE_TAIL_BYTES;
+-	uint32_t pos = (start + cap - len) % cap;
+-	for (uint32_t i = 0; i < len; ++i) {
+-		uint8_t seen = 0, value = 0;
+-		for (uint32_t k = 0; k < PSTORE_COPIES; ++k) {
+-			uint8_t byte = ring[k * cap + pos];
+-			value |= seen & byte;  /* each bit set in at least two copies */
+-			seen |= byte;
+-		}
+-		tail[i] = ((value >= ' ' && value <= '~') || value == '\n' ||
+-		    value == '\r' || value == '\t') ? (char)value : '~';
+-		if (++pos == cap) {
+-			pos = 0;
+-		}
+-	}
+-	tail[len] = '\0';
+-	return len;
+-}
+-#endif
+diff --git a/osfmk/console/piano_reset_reason.h b/osfmk/console/piano_reset_reason.h
+deleted file mode 100644
+--- a/osfmk/console/piano_reset_reason.h
++++ /dev/null
+@@ -1,209 +0,0 @@
+-/* SPDX-License-Identifier: BSD-2-Clause-Patent
+- * Copyright (c) 2026 Leo Zhang.
+- * Retained CVP reset evidence, independent of the console ring and USB.
+- * Plain C shared by the native kernel patch and fault-injection host tests.
+- */
+-#ifndef PIANO_RESET_REASON_H
+-#define PIANO_RESET_REASON_H
+-
+-#include <stdbool.h>
+-#include <stddef.h>
+-#include <stdint.h>
+-
+-#define PRR_CVP_BASE UINT64_C(0x9cb00000)
+-#define PRR_PSTORE_BYTES UINT64_C(0x6f0000)
+-#define PRR_BASE (PRR_CVP_BASE + PRR_PSTORE_BYTES)
+-#define PRR_BYTES 0x10000u
+-#define PRR_COPIES 11u
+-#define PRR_STRIDE 0x1000u
+-#define PRR_TEXT_BYTES 200u
+-#define PRR_MAGIC 0x31525250u /* PRR1 */
+-#define PRR_COMMIT 0x54494d43u /* CMIT */
+-#define PRR_VERSION 1u
+-#define PRR_SLOTS 5u /* boot stamp, panic, watchdog intent, guard, requested */
+-
+-enum prr_reason { PRR_BOOT = 0, PRR_PANIC, PRR_WATCHDOG, PRR_GUARD, PRR_REQUESTED };
+-enum prr_previous { PRR_NONE, PRR_INVALID, PRR_VALID };
+-
+-/* Little-endian native ABI. No pointers, compiler padding, unit identity or payloads.
+- * Commit is stored last, after all eleven bodies reach the device mapping.
+- */
+-struct prr_record {
+-    uint32_t magic;
+-    uint16_t version, bytes;
+-    uint64_t generation, boot_session, uptime_ns;
+-    uint32_t reason, text_bytes;
+-    uint8_t text[PRR_TEXT_BYTES];
+-    uint64_t reserved;
+-    uint32_t crc, commit;
+-};
+-_Static_assert(sizeof(struct prr_record) == 256, "retained record ABI");
+-_Static_assert(offsetof(struct prr_record, crc) == 248, "CRC covers the body");
+-_Static_assert(offsetof(struct prr_record, commit) == 252, "commit word last");
+-_Static_assert((PRR_COPIES - 1) * PRR_STRIDE + PRR_SLOTS * 256 <= PRR_BYTES, "tail bounds");
+-
+-/* Store hooks let tests interrupt the real encoder at every store boundary. */
+-#ifndef PRR_STORE
+-#define PRR_STORE(p, v) (*(p) = (v))
+-#endif
+-#ifndef PRR_BARRIER
+-#if defined(__aarch64__) || defined(__arm64__)
+-#define PRR_BARRIER() __asm__ volatile("dsb sy" ::: "memory")
+-#else
+-#define PRR_BARRIER() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+-#endif
+-#endif
+-
+-static inline bool prr_layout_ok(uint64_t base, uint64_t bytes)
+-{
+-    return base == PRR_CVP_BASE && bytes >= 0x10000 && bytes <= PRR_PSTORE_BYTES;
+-}
+-
+-static inline uint32_t prr_crc(const void *data, size_t bytes)
+-{
+-    const uint8_t *p = data;
+-    uint32_t crc = ~0u;
+-    for (size_t i = 0; i < bytes; ++i) {
+-        crc ^= p[i];
+-        for (unsigned b = 0; b < 8; ++b) crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1)));
+-    }
+-    return ~crc;
+-}
+-
+-static inline bool prr_valid(const struct prr_record *r, unsigned slot)
+-{
+-    return r->magic == PRR_MAGIC && r->version == PRR_VERSION && r->bytes == sizeof(*r) &&
+-           r->generation && r->boot_session && r->reason == slot && slot < PRR_SLOTS &&
+-           r->text_bytes <= PRR_TEXT_BYTES && !r->reserved && r->commit == PRR_COMMIT &&
+-           r->crc == prr_crc(r, offsetof(struct prr_record, crc));
+-}
+-
+-static inline void prr_make(struct prr_record *r, uint64_t generation, uint64_t session,
+-                            enum prr_reason reason, uint64_t uptime_ns, const char *text)
+-{
+-    /* Byte initialization also makes the unused text deterministic for CRC. */
+-    uint8_t *p = (uint8_t *)r;
+-    for (size_t i = 0; i < sizeof(*r); ++i) p[i] = 0;
+-    r->magic = PRR_MAGIC;
+-    r->version = PRR_VERSION;
+-    r->bytes = sizeof(*r);
+-    r->generation = generation;
+-    r->boot_session = session;
+-    r->uptime_ns = uptime_ns;
+-    r->reason = reason;
+-    while (text && r->text_bytes < PRR_TEXT_BYTES && text[r->text_bytes]) {
+-        r->text[r->text_bytes] = (uint8_t)text[r->text_bytes];
+-        ++r->text_bytes;
+-    }
+-    r->crc = prr_crc(r, offsetof(struct prr_record, crc));
+-    r->commit = PRR_COMMIT;
+-}
+-
+-static inline volatile uint32_t *prr_at(volatile void *base, unsigned copy, unsigned slot)
+-{
+-    /* Caller maps a page-aligned base; every offset is a whole aligned word. */
+-    return (volatile uint32_t *)base + (copy * PRR_STRIDE + slot * sizeof(struct prr_record)) / sizeof(uint32_t);
+-}
+-
+-static inline void prr_write(volatile void *base, const struct prr_record *r)
+-{
+-    /* Invalidate every copy first. Readback never accepts a partially replaced body. */
+-    for (unsigned c = 0; c < PRR_COPIES; ++c) PRR_STORE(prr_at(base, c, r->reason) + 63, 0);
+-    PRR_BARRIER();
+-    for (unsigned w = 0; w < 63; ++w) {
+-        uint32_t value = 0;
+-        const uint8_t *p = (const uint8_t *)r + w * 4;
+-        for (unsigned b = 0; b < 4; ++b) value |= (uint32_t)p[b] << (b * 8);
+-        for (unsigned c = 0; c < PRR_COPIES; ++c) PRR_STORE(prr_at(base, c, r->reason) + w, value);
+-    }
+-    PRR_BARRIER();
+-    for (unsigned c = 0; c < PRR_COPIES; ++c) PRR_STORE(prr_at(base, c, r->reason) + 63, PRR_COMMIT);
+-    PRR_BARRIER();
+-}
+-
+-static inline void prr_read(volatile void *base, unsigned slot, struct prr_record *r)
+-{
+-    uint8_t *out = (uint8_t *)r;
+-    for (unsigned w = 0; w < sizeof(*r) / 4; ++w) {
+-        unsigned votes[32] = {0};
+-        for (unsigned c = 0; c < PRR_COPIES; ++c) {
+-            uint32_t v = prr_at(base, c, slot)[w];
+-            for (unsigned b = 0; b < 32; ++b) votes[b] += (v >> b) & 1u;
+-        }
+-        uint32_t v = 0;
+-        for (unsigned b = 0; b < 32; ++b) if (votes[b] > PRR_COPIES / 2) v |= 1u << b;
+-        for (unsigned b = 0; b < 4; ++b) out[w * 4 + b] = (uint8_t)(v >> (b * 8));
+-    }
+-}
+-
+-/* Read the old epoch and all events before modifying any byte. Panic wins over a
+- * later requested reboot during panic recovery. A valid event may coexist with a
+- * torn lower-priority event; it remains useful, but damaged evidence is reported.
+- */
+-static inline enum prr_previous prr_previous(volatile void *base, struct prr_record *stamp,
+-                                            struct prr_record *event, bool *damaged)
+-{
+-    static const unsigned order[] = {PRR_PANIC, PRR_GUARD, PRR_WATCHDOG, PRR_REQUESTED};
+-    prr_read(base, PRR_BOOT, stamp);
+-    bool boot_ok = prr_valid(stamp, PRR_BOOT), found = false;
+-    *damaged = false;
+-    for (unsigned i = 0; i < 4; ++i) {
+-        struct prr_record r;
+-        prr_read(base, order[i], &r);
+-        bool blank = true;
+-        for (size_t b = 0; b < sizeof(r); ++b) if (((uint8_t *)&r)[b]) blank = false;
+-        if (blank) continue;
+-        if (!boot_ok || !prr_valid(&r, order[i]) || r.generation != stamp->generation ||
+-            r.boot_session != stamp->boot_session) { *damaged = true; continue; }
+-        if (!found) { *event = r; found = true; }
+-    }
+-    bool stamp_blank = true;
+-    for (size_t b = 0; b < sizeof(*stamp); ++b) if (((uint8_t *)stamp)[b]) stamp_blank = false;
+-    if (!boot_ok && !stamp_blank) *damaged = true;
+-    return found ? PRR_VALID : *damaged ? PRR_INVALID : PRR_NONE;
+-}
+-
+-static inline void prr_clear(volatile void *base)
+-{
+-    /* Old stamp invalidated before events. Unused page bytes are never touched. */
+-    for (unsigned c = 0; c < PRR_COPIES; ++c) PRR_STORE(prr_at(base, c, PRR_BOOT) + 63, 0);
+-    PRR_BARRIER();
+-    for (unsigned s = 0; s < PRR_SLOTS; ++s)
+-        for (unsigned w = 0; w < 64; ++w)
+-            for (unsigned c = 0; c < PRR_COPIES; ++c) PRR_STORE(prr_at(base, c, s) + w, 0);
+-    PRR_BARRIER();
+-}
+-
+-/* Each class has its own first-writer latch and storage. No lock, spin/retry,
+- * shared formatting buffer, allocator, or console use in a producer. A nested
+- * panic cannot wait on a writer it interrupted, or overwrite the first panic.
+- */
+-struct prr_context {
+-    volatile void *base;
+-    uint64_t generation, boot_session;
+-    uint32_t claimed[PRR_SLOTS], ready;
+-};
+-
+-static inline bool prr_claim(struct prr_context *ctx, enum prr_reason reason)
+-{
+-    uint32_t expected = 0;
+-    return reason > PRR_BOOT && reason < PRR_SLOTS && __atomic_load_n(&ctx->ready, __ATOMIC_ACQUIRE) &&
+-           __atomic_compare_exchange_n(&ctx->claimed[reason], &expected, 1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+-}
+-
+-static inline void prr_publish_claimed(struct prr_context *ctx, enum prr_reason reason,
+-                                      uint64_t uptime_ns, const char *text)
+-{
+-    struct prr_record r;
+-    prr_make(&r, ctx->generation, ctx->boot_session, reason, uptime_ns, text);
+-    prr_write(ctx->base, &r);
+-}
+-
+-#ifdef KERNEL_PRIVATE
+-void piano_reset_reason_init(uint64_t pstore_base, uint64_t pstore_bytes);
+-void piano_reset_reason_record(enum prr_reason reason, const char *text);
+-bool piano_reset_reason_panic_claim(void);
+-void piano_reset_reason_panic_publish(const char *text);
+-bool piano_reset_reason_test_enabled(void);
+-#endif
+-#endif
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -43,7 +43,6 @@
+ #include <console/video_console.h>
+ #include <console/serial_protos.h>
+ #include <kern/startup.h>
+-#include <console/piano_reset_reason.h>
+ #include <pexpert/device_tree.h>
+ #include <kern/thread.h>
+ #include <kern/cpu_data.h>
+@@ -538,25 +537,24 @@ console_resume()
+  */
+ 
+ /*
+- * piano (k27 0055): pstore-console=<phys> [pstore-console-size=<bytes>, the piano default 7 MiB, the whole cvp region] mirrors every console byte into a
+- * RAM mailbox that survives a reset (piano: cvp@9cb00000, read back from Ubuntu with /dev/mem): a 256-byte header
+- * ("DBGR" signature, then {start, size} 11 times) and the ring 11 times over (bitwise majority against DRAM bit decay). Ubuntu's own
+- * ramoops zone does not work on piano (the firmware rewrites it each boot). A native boot leaves its log without a UART. Output before the mapping exists is kept in a static buffer
+- * and copied in when console_pstore_init() runs (PE_init_platform, VM initialized). Args governance 2026-12-01: the cvp place and size are the compiled defaults; pstore-console=0 turns the mirror off.
++ * piano (k27 0055, 0175): every console byte is mirrored into RAM that keeps its content across a reset, a panic writes its
++ * record over the mirror's last copies, and the next boot reads both into machdep.piano_last_console_tail. The layout, the
++ * votes and what a reset does to that RAM are piano_panic_record.h's (UniXNU-piano tooling/k27/piano-panic-record). The place
++ * is the cvp carve-out; pstore-console=<phys> and pstore-console-size=<bytes> move the mirror (without a panic record),
++ * pstore-console=0 turns it off. Output before the mapping exists is kept in a static buffer and copied in when
++ * console_pstore_init() runs (PE_init_platform, VM initialized).
+  */
+-#define PSTORE_SIG              0x52474244u     /* "DBGR": header and ring both stored PSTORE_COPIES (11) times */
+-#define PSTORE_COPIES           11u
+-#define PSTORE_HDR_BYTES        256u            /* sig, then PSTORE_COPIES {start, size} pairs at word 4 + 2k; data after */
++#define PPR_NOW()               mach_absolute_time()
++#include "piano_panic_record.h"
+ #define PSTORE_EARLY_BYTES      (32u * 1024u)
+-#define PSTORE_CVP_BASE         0x9cb00000ull   /* the cvp carve-out (patch 0071: PRR_CVP_BASE) */
+-#define PSTORE_CVP_BYTES        0x700000ull     /* the whole region: the piano default since the first run */
+-#include "piano_pstore_tail.h"
+-char piano_last_console_tail[PIANO_PSTORE_TAIL_BYTES + 1];
+-static volatile uint32_t *console_pstore_hdr;   /* [0] sig, [1] start, [2] size, then data */
++_Alignas(8) char piano_last_console_tail[PPR_REPORT_BYTES];
++static volatile uint32_t *console_pstore_hdr;
+ static volatile uint8_t *console_pstore_data;
+ static uint32_t console_pstore_cap;
++static uint32_t console_pstore_copies = PPR_RING_COPIES;
++static uint32_t console_pstore_mark;            /* this boot's, in the header and in its panic record */
+ static uint64_t console_pstore_total;
+-static uint8_t console_pstore_early[PSTORE_EARLY_BYTES];
++static _Alignas(8) uint8_t console_pstore_early[PSTORE_EARLY_BYTES];
+ static uint32_t console_pstore_early_len;
+ static bool console_pstore_wanted = true;       /* cleared by pstore-console=0 or a refused region */
+ 
+@@ -649,194 +647,167 @@ console_pstore_put(const char *str, int size)
+ 		return;
+ 	}
+ 	uint64_t at = os_atomic_add_orig(&console_pstore_total, (uint64_t)size, relaxed);
++	const uint32_t copies = os_atomic_load(&console_pstore_copies, relaxed);
+ 	for (int i = 0; i < size; i++) {
+ 		uint64_t o = (at + (uint64_t)i) % console_pstore_cap;
+-		/* PSTORE_COPIES copies: piano's DRAM loses ~4 % of the bits of the region across any reset (measured 2026-11-10,
+-		 * Ubuntu reboot and PSCI reset alike); the reader (UniXNU-piano tooling/native/xnu-log.py) takes the bitwise
+-		 * majority, ~2e-6 residual bit errors with 11 copies. */
+-		for (uint32_t k = 0; k < PSTORE_COPIES; k++) {
++		for (uint32_t k = 0; k < copies; k++) {
+ 			console_pstore_data[o + (uint64_t)k * console_pstore_cap] = (uint8_t)str[i];
+ 		}
+ 	}
+-	uint64_t total = at + (uint64_t)size;
+-	/* The header decays like the ring (2026-11-11: one flipped bit of the size cut the log's tail): PSTORE_COPIES copies. */
+-	for (uint32_t k = 0; k < PSTORE_COPIES; k++) {
+-		console_pstore_hdr[4 + 2 * k] = (uint32_t)(total % console_pstore_cap);
+-		console_pstore_hdr[5 + 2 * k] = (uint32_t)(total < console_pstore_cap ? total : console_pstore_cap);
+-	}
++	ppr_ring_header(console_pstore_hdr, at + (uint64_t)size, console_pstore_cap);
+ 	__builtin_arm_dsb(0xf);
+ 	piano_usb_log_written(PIANO_USB_LOG_PSTORE);
+ }
+ 
+-#if defined(__arm64__) && defined(XNU_VM_GUEST)
+-/* SPDX-License-Identifier: BSD-2-Clause-Patent
+- * Copyright (c) 2026 Leo Zhang.
+- * Patch 0071 inserts this code into osfmk/console/serial_console.c.
+- * Only init maps/prints; producers touch the premapped device memory, stack,
+- * lock-free claim words, and the monotonic clock. Never flush through USB.
++/*
++ * The panic record (k27 0175). Its first slot is written on entry to panic, before anything that can hang or fault again: the
++ * string and the console's last lines. The second one holds the panic log once that is complete, and until then the string
++ * of a second panic. Nothing here allocates, maps, prints or takes a lock.
+  */
+-static struct prr_context piano_reason;
+-static bool piano_reason_test;
+-
+-static uint64_t
+-piano_reason_uptime(void)
++static volatile uint64_t *piano_panic_area;     /* NULL: no mirror yet, or not in the carve-out */
++static struct ppr_gate piano_panic_gate;
++/* Both texts are put together in the early console's buffer, which is free once the mirror runs: the static kernel's __DATA
++ * has little room left in the collection's layout. */
++static uint8_t *const piano_panic_first = console_pstore_early;
++static uint8_t *const piano_panic_text = console_pstore_early + PPR_BEGIN_BYTES;
++_Static_assert(PSTORE_EARLY_BYTES >= PPR_FRAME, "both slots' texts fit");
++
++static struct ppr_head
++piano_panic_head(uint32_t panics, uint32_t bytes, uint32_t total)
+ {
+ 	uint64_t ns;
+ 	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+-	return ns;
++	return (struct ppr_head){ .boot = console_pstore_mark, .uptime_ms = (uint32_t)(ns / NSEC_PER_MSEC),
++		.panics = panics, .bytes = bytes, .total = total };
+ }
+ 
+-static const char *
+-piano_reason_name(unsigned reason)
+-{
+-	switch (reason) {
+-	case PRR_PANIC: return "panic";
+-	case PRR_WATCHDOG: return "watchdog-intent";
+-	case PRR_GUARD: return "guard";
+-	case PRR_REQUESTED: return "requested";
+-	default: return "unknown";
+-	}
+-}
++extern int vsnprintf(char *, size_t, const char *, va_list);
+ 
+-static bool
+-piano_reason_dt_bound(DTEntry entry, const char *name, uint64_t expected)
++static uint32_t
++piano_panic_string(uint8_t *text, const char *format, va_list *args, unsigned long caller)
+ {
+-	const void *data;
+-	unsigned size;
+-	uint64_t actual;
+-	if (SecureDTGetProperty(entry, name, &data, &size) != kSuccess || size != sizeof(actual)) return false;
+-	__builtin_memcpy(&actual, data, sizeof(actual));
+-	return actual == expected;
++	va_list copy;
++	uint32_t n = (uint32_t)scnprintf((char *)text, PPR_STRING_BYTES, "panic(cpu %u caller 0x%016lx, slide 0x%lx): ",
++	    (unsigned)cpu_number(), caller, (unsigned long)vm_kernel_slide);
++	va_copy(copy, *args);
++	const uint32_t room = PPR_STRING_BYTES - n;
++	const uint32_t message = (uint32_t)vsnprintf((char *)text + n, room, format, copy);
++	va_end(copy);
++	n += message < room ? message : room - 1;       /* vsnprintf returns the length it wanted */
++	text[n++] = '\n';                       /* over the NUL */
++	return n;
+ }
+ 
++void piano_panic_record_begin(const char *format, va_list *args, unsigned long caller);
+ void
+-piano_reset_reason_init(uint64_t pstore_base, uint64_t pstore_bytes)
++piano_panic_record_begin(const char *format, va_list *args, unsigned long caller)
+ {
+-	uint32_t enabled = 1, test = 0;
+-	(void)PE_parse_boot_argn("piano-reset-reason", &enabled, sizeof(enabled));
+-	if (!enabled) return;
+-	if (!prr_layout_ok(pstore_base, pstore_bytes)) {
+-		printf("reset-reason: disabled: unqualified pstore layout\n");
+-		return;
+-	}
+-	DTEntry layout;
+-	if (SecureDTLookupEntry(NULL, "/chosen/piano-retained-ram", &layout) != kSuccess ||
+-	    !piano_reason_dt_bound(layout, "cvp-base", PRR_CVP_BASE) ||
+-	    !piano_reason_dt_bound(layout, "cvp-size", PRR_PSTORE_BYTES + PRR_BYTES) ||
+-	    !piano_reason_dt_bound(layout, "pstore-size", PRR_PSTORE_BYTES) ||
+-	    !piano_reason_dt_bound(layout, "reset-reason-base", PRR_BASE) ||
+-	    !piano_reason_dt_bound(layout, "reset-reason-size", PRR_BYTES)) {
+-		printf("reset-reason: disabled: missing or mismatched ADT reservation\n");
+-		return;
+-	}
+-	vm_offset_t va = ml_io_map((vm_offset_t)PRR_BASE, (vm_size_t)PRR_BYTES);
+-	if (!va) {
+-		printf("reset-reason: disabled: mapping failed\n");
++	if (piano_panic_area == NULL) {
+ 		return;
+ 	}
+-	volatile void *base = (volatile void *)va;
+-	struct prr_record stamp, event;
+-	bool damaged;
+-	enum prr_previous previous = prr_previous(base, &stamp, &event, &damaged);
+-	bool stamp_ok = prr_valid(&stamp, PRR_BOOT);
+-	if (previous == PRR_VALID) {
+-		char text[PRR_TEXT_BYTES + 1];
+-		for (unsigned i = 0; i < event.text_bytes; ++i) {
+-			uint8_t c = event.text[i];
+-			text[i] = c >= 32 && c <= 126 ? (char)c : '.';
++	const uint32_t nth = ppr_enter(&piano_panic_gate, (uintptr_t)current_thread());
++	const boolean_t enabled = ml_set_interrupts_enabled(FALSE);
++	if (nth == 1) {
++		const uint32_t string = piano_panic_string(piano_panic_first, format, args, caller);
++		const uint64_t total = os_atomic_load(&console_pstore_total, relaxed);
++		uint32_t console = PPR_BEGIN_TEXT - string;
++		console = total < console ? (uint32_t)total : console;
++		for (uint32_t i = 0; i < console; ++i) {
++			piano_panic_first[string + i] = console_pstore_data[(total - console + i) % console_pstore_cap];
+ 		}
+-		text[event.text_bytes] = 0;
+-		printf("reset-reason: previous boot class=%s generation=%llu boot-session=%llu uptime-ms=%llu bytes=%u text=%s damaged=%u\n",
+-		    piano_reason_name(event.reason), event.generation, event.boot_session,
+-		    event.uptime_ns / 1000000, event.text_bytes, text, (unsigned)damaged);
+-	} else {
+-		printf("reset-reason: previous boot %s (unknown reset cause)\n", previous == PRR_NONE ? "none" : "invalid");
++		struct ppr_head head = piano_panic_head(1, string + console, string + console);
++		head.string = string;
++		/* A line another CPU is writing at this moment may still reach a few of the copies: the vote takes that. */
++		os_atomic_store(&console_pstore_copies, PPR_RING_PANIC_COPIES, relaxed);
++		ppr_write(piano_panic_area, PPR_BEGIN, &head, piano_panic_first);
++	} else if (nth == 2 && ppr_log_claim(&piano_panic_gate, 0)) {
++		const uint32_t string = piano_panic_string(piano_panic_text, format, args, caller);
++		struct ppr_head head = piano_panic_head(2, string, string);
++		ppr_write(piano_panic_area, PPR_LOG, &head, piano_panic_text);
++		ppr_log_release(&piano_panic_gate, false);
+ 	}
+-	/* Read and print before clear; retain epoch continuity in an independent stamp. */
+-	uint64_t generation = stamp_ok && stamp.generation != UINT64_MAX ? stamp.generation + 1 : 1;
+-	prr_clear(base);
+-	piano_reason.base = base;
+-	piano_reason.generation = generation;
+-	piano_reason.boot_session = mach_absolute_time();
+-	if (!piano_reason.boot_session) piano_reason.boot_session = 1;
+-	prr_make(&stamp, generation, piano_reason.boot_session, PRR_BOOT, piano_reason_uptime(), "native boot");
+-	prr_write(base, &stamp);
+-	(void)PE_parse_boot_argn("piano-reset-reason-test", &test, sizeof(test));
+-	piano_reason_test = test == 1;
+-	__atomic_store_n(&piano_reason.ready, 1, __ATOMIC_RELEASE);
+-	printf("reset-reason: armed v1 producer=kernel copies=11 generation=%llu boot-session=%llu test=%u\n",
+-	    generation, piano_reason.boot_session, (unsigned)piano_reason_test);
++	(void)ml_set_interrupts_enabled(enabled);
+ }
+ 
++/* The panic log, when its text is complete. SavePanicInfo() comes here once in a boot. */
++void piano_panic_record_log(const char *log, size_t bytes);
+ void
+-piano_reset_reason_record(enum prr_reason reason, const char *text)
++piano_panic_record_log(const char *log, size_t bytes)
+ {
+-	if (prr_claim(&piano_reason, reason)) {
+-		prr_publish_claimed(&piano_reason, reason, piano_reason_uptime(), text);
++	if (piano_panic_area == NULL) {
++		return;
+ 	}
++	/* A second panic needs a few ms for its string. One that faulted in it never gives LOG back: BEGIN stands alone then. */
++	uint64_t limit;
++	clock_interval_to_deadline(200, NSEC_PER_MSEC, &limit);
++	if (!ppr_log_claim(&piano_panic_gate, limit)) {
++		return;
++	}
++	const uint32_t kept = bytes < PPR_LOG_TEXT ? (uint32_t)bytes : PPR_LOG_TEXT;
++	memcpy(piano_panic_text, log, kept);
++	struct ppr_head head = piano_panic_head(ppr_log_panics(&piano_panic_gate, (uintptr_t)current_thread()), kept, (uint32_t)bytes);
++	ppr_write(piano_panic_area, PPR_LOG, &head, piano_panic_text);
++	ppr_log_release(&piano_panic_gate, true);
+ }
+ 
+-bool
+-piano_reset_reason_panic_claim(void)
+-{
+-	return prr_claim(&piano_reason, PRR_PANIC);
+-}
+-
+-void
+-piano_reset_reason_panic_publish(const char *text)
+-{
+-	prr_publish_claimed(&piano_reason, PRR_PANIC, piano_reason_uptime(), text);
+-}
+-
+-bool
+-piano_reset_reason_test_enabled(void)
+-{
+-	return __atomic_load_n(&piano_reason.ready, __ATOMIC_ACQUIRE) && piano_reason_test;
+-}
+-#endif
+-
+ void console_pstore_init(void);
+ void
+ console_pstore_init(void)
+ {
+-	/* Args governance 2026-12-01: the mirror's place is SoC-fixed (the cvp region) and is the compiled default;
+-	 * the arguments stay as overrides, an explicit pstore-console=0 turns the mirror off. */
+-	uint64_t base = PSTORE_CVP_BASE, bytes = PSTORE_CVP_BYTES;
++	uint64_t base = PPR_CVP_BASE, bytes = PPR_RING_BYTES;
+ 
+ 	if (!PE_parse_boot_argn("pstore-console", &base, sizeof(base))) {
+-		base = PSTORE_CVP_BASE;
++		base = PPR_CVP_BASE;
+ 	} else if (base == 0) {
+ 		console_pstore_wanted = false;
+ 		return;
+ 	}
+ 	(void)PE_parse_boot_argn("pstore-console-size", &bytes, sizeof(bytes));
+-#if defined(__arm64__) && defined(XNU_VM_GUEST)
+-	/* 0071: reserve the tail even with a legacy full-CVP argument or recording disabled. */
+-	if (base == PRR_CVP_BASE && bytes > PRR_PSTORE_BYTES) bytes = PRR_PSTORE_BYTES;
+-	piano_reset_reason_init(base, bytes);
+-#endif
++	const bool cvp = base == PPR_CVP_BASE;
++	if (cvp && bytes > PPR_RING_BYTES) {
++		bytes = PPR_RING_BYTES;         /* the harness's 7 MiB is the whole carve-out */
++	}
+ 	if (bytes < 0x10000 || bytes > 0x1000000) {
+ 		console_pstore_wanted = false;
+ 		return;
+ 	}
+-	vm_offset_t va = ml_io_map((vm_offset_t)base, (vm_size_t)bytes);
++	vm_offset_t va = ml_io_map((vm_offset_t)base, cvp ? PPR_CVP_BYTES : (vm_size_t)bytes);
+ 	if (va == 0) {
+ 		console_pstore_wanted = false;
+ 		return;
+ 	}
+-	console_pstore_cap = ((uint32_t)bytes - PSTORE_HDR_BYTES) / PSTORE_COPIES;  /* data = PSTORE_COPIES copies of the ring after the header */
+-	console_pstore_data = (volatile uint8_t *)(va + PSTORE_HDR_BYTES);
+-	uint32_t recovered = piano_pstore_tail((const volatile uint32_t *)va, console_pstore_data,
+-	    console_pstore_cap, piano_last_console_tail);
++	volatile uint32_t *hdr = (volatile uint32_t *)va;
++	volatile uint64_t *area = cvp ? (volatile uint64_t *)(va + PPR_AREA) : NULL;
++	console_pstore_cap = ((uint32_t)bytes - PPR_RING_HDR) / PPR_RING_COPIES;
++	console_pstore_data = (volatile uint8_t *)(va + PPR_RING_HDR);
++	const struct ppr_summary last = ppr_collect(hdr, console_pstore_cap, area, piano_last_console_tail);
++	if (area != NULL) {
++		ppr_clear(area);
++	}
+ 	console_pstore_total = 0;
+-	for (uint32_t w = 1; w < PSTORE_HDR_BYTES / 4; w++) {
+-		((volatile uint32_t *)va)[w] = 0;
++	for (uint32_t w = 1; w < PPR_RING_HDR / 4; w++) {
++		hdr[w] = 0;
++	}
++	uint32_t mark = (uint32_t)mach_absolute_time();
++	do {
++		mark = mark * 2654435761u + 1;
++	} while (__builtin_popcount(mark) < 10 || __builtin_popcount(mark) > 22);
++	console_pstore_mark = mark;
++	for (uint32_t k = 0; k < sizeof(ppr_mark_word); k++) {
++		hdr[ppr_mark_word[k]] = mark;
+ 	}
+-	((volatile uint32_t *)va)[0] = PSTORE_SIG;
++	hdr[0] = PPR_RING_SIG;
+ 	__builtin_arm_dsb(0xf);
+-	console_pstore_hdr = (volatile uint32_t *)va;
++	console_pstore_hdr = hdr;
+ 	console_pstore_put((const char *)console_pstore_early, (int)console_pstore_early_len);
+-	printf("pstore-console: recovered %u bytes of previous console tail\n", recovered);
++	piano_panic_area = area;                /* from here on a panic uses the early buffer */
++	if (last.panicked) {
++		printf("pstore-console: %s boot PANICKED %u ms after its start: %s\n", last.older ? "an older" : "the previous",
++		    last.uptime_ms, last.string);
++		printf("pstore-console: its panic record (%u of %u copies, %s) is in machdep.piano_last_console_tail\n", last.frames,
++		    PPR_FRAMES, last.state == PPR_INTACT ? "intact" : "damaged");
++	}
++	printf("pstore-console: recovered %u bytes of previous console tail\n", last.tail);
+ 	printf("pstore-console: mirroring the console to 0x%llx (+0x%llx), %u early bytes\n", base, bytes, console_pstore_early_len);
+ }
+ 
+@@ -930,12 +901,12 @@ console_write(char *str, int size)
+ void
+ console_write_unbuffered(char c)
+ {
++	console_pstore_put(&c, 1);      /* the panic log's way: also when the screen is in graphics mode */
++
+ 	if (disableConsoleOutput) {
+ 		return;
+ 	}
+ 
+-	console_pstore_put(&c, 1);
+-
+ 	_cnputc(c, true);
+ }
+ 
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -74,7 +74,6 @@
+ #include <kern/misc_protos.h>
+ #include <kern/clock.h>
+ #if defined(__arm64__) && defined(XNU_VM_GUEST)
+-#include <console/piano_reset_reason.h>
+ #endif
+ #include <kern/telemetry.h>
+ #include <kern/trap_telemetry.h>
+@@ -1261,15 +1260,9 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ 
+ #if defined(__arm64__) && defined(XNU_VM_GUEST)
+ 	piano_panic_text_begin();
+-	/* 0071: claim before formatting so a nested panic never waits on/replaces this one. */
+-	if (piano_reset_reason_panic_claim()) {
+-		char text[PRR_TEXT_BYTES + 1];
+-		va_list args;
+-		va_copy(args, *panic_args);
+-		vsnprintf(text, sizeof(text), panic_format_str, args);
+-		va_end(args);
+-		piano_reset_reason_panic_publish(text);
+-	}
++	/* k27 0175: the string and the console's last lines go into the retained record before anything that may hang */
++	extern void piano_panic_record_begin(const char *format, va_list *args, unsigned long caller);
++	piano_panic_record_begin(panic_format_str, panic_args, panic_caller);
+ #endif
+ 
+ #if defined(__x86_64__) && (DEVELOPMENT || DEBUG)

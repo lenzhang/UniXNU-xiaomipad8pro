@@ -396,5 +396,28 @@
     "strings": [
       "piano-boot-guard-retry"
     ]
+  },
+  "XNU panic record (k27 0175)": {
+    "entry": "com.apple.kernel",
+    "section": [
+      "__TEXT_EXEC",
+      "__text"
+    ],
+    "symbols": [
+      "_piano_panic_record_begin",
+      "_piano_panic_record_log"
+    ]
+  },
+  "XNU panic record sysctls (k27 0175)": {
+    "entry": "com.apple.kernel",
+    "section": [
+      "__TEXT_EXEC",
+      "__cstring"
+    ],
+    "strings": [
+      "piano_last_console_tail",
+      "piano_panic_test",
+      "piano-panic-test"
+    ]
   }
 }

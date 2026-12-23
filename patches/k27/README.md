@@ -3,18 +3,18 @@
 k27 = the k27 tree: xnu-12377.121.6 + the baseline series 0001-0052 (XNU 27.0.1, first brought up under a hypervisor). These
 patches on top support booting the same kernel natively on piano at EL1. The table lists each patch's activation policy.
 
-Two tracked patches are not in the daily kernel series: [HELD](HELD) names them with the reason (no daily kernel was ever
-built from 0071 or 0073). The standalone driver and the legacy 27.3 relink apply them with the series and take them out
-again last; `PIANO_K27_HELD_PATCHES=1` keeps them in the kernel.
+One tracked patch is not in the daily kernel series: [HELD](HELD) names it with the reason (no daily kernel was ever
+built from 0073). The standalone driver and the legacy 27.3 relink apply it with the series and take it out
+again last; `PIANO_K27_HELD_PATCHES=1` keeps it in the kernel.
 
 | Patch | What |
 | --- | --- |
 | 0053 | One kernel for the VM and the HLOS: the PSCI conduit comes from the ADT's `/psci` method; `XNU_VM_GUEST=0` (K27_VARIANT=native) only changes the fallback to SMC |
 | 0054 | SM8750 MPIDRs: Affinity2 in the reset handler's and `ml_get_cpu_number`'s CPU lookups (prime cores 0x10000/0x10100) |
-| 0055 | `pstore-console=<phys>`: the console mirrored into a RAM mailbox that survives a reset (11 copies, majority on read; `tooling/native/xnu-log.py`) |
+| 0055 | `pstore-console=<phys>`: the console mirrored into a RAM mailbox that survives a reset (11 copies; 0175 has the layout and the reader; the host's `tooling/native/xnu-log.py` does not decode 0175's layout yet) |
 | 0056 | `piano-reset-after=<s>`: PSCI reset after N seconds, the Gunyah watchdog (32 s bite) as the backstop |
 | 0057 | `piano-reset-to=bootloader`: the PMIC SDAM restart reason (SPMI arbiter v7, SID 0 byte 0x48 = 2) set at boot, so every reset lands in ABL fastboot |
-| 0058 | pstore-console header stored 11 times too ("DBGR": signature, then 11 {start, size} pairs; the reader takes their majority): one decayed bit of the single size word had cut the log's tail |
+| 0058 | pstore-console header stored 11 times too ("DBGR": signature, then {start, size} pairs; 27 of them since 0175): one decayed bit of the single size word had cut the log's tail |
 | 0059 | On `!BSD` (IOBSD matching not finished after 30 s), every busy IOService with its clients and their state goes to the console: who holds the root up |
 | 0060 | `piano-rtc=1` (`piano-rtc-offset=N`): the calendar starts from the PMIC RTC (PMK8550 RTC_RW, SID 0 PPID 0x061, read through the SPMI observer channel) plus the offset, else the SDAM offset cell 0x72; read only, `PEGetUTCTimeOfDay` asks it when ArmDTPlatform answers 0 (`docs/drivers/rtc.md`). Adds `osfmk/arm64/piano_rtc.h` = `package/PianoPower/PmicRtc.h`. Amended 2026-12-09: the SDAM cell is read until two reads in a row agree (`piano_rtc_read_offset`, at most 8, a failed read restarting the agreement; the single read tore and the boot calendar was 18-23 h behind until NTP), and a cell that never agrees or a sum outside [2026-01-01, 2100-01-01) takes the ADT's `piano-clock-floor` (`piano_rtc_pick`); host-tested in `package/PianoPower/tests/power_host.cpp` (`tooling/k27/build-native-piano-power.sh`). Amended 2026-12-09 (round 2): with `piano-rtc=1` a `STARTUP(EARLY_BOOT)` hook registers the RTC as ArmDTPlatform's board clock (`armdt_platform_clock_register(piano_rtc_clock_read, NULL)`, read only), because the platform never answered 0: its `getGMTTimeOfDay` answered the version-string build date less a day (16 h behind) and the `*secs == 0` hook never fired; the boot calendar is now count + SDAM cell, with the `piano-rtc:` lines from the first call |
 
@@ -445,3 +445,22 @@ driver's side.
 model of the objects, the attribute table and the caches, with PianoDpu's `DpuClean.h` on top (also `--sanitize
 address,undefined` and `--sanitize thread`). It takes each step of the protocol away in turn, and fails when a new writer of a page
 attribute, a new way to move a wired page or a new second name for a page appears in the kernel or in our kexts.
+
+### The panic record (0175)
+
+[0175](0175-k27-piano-panic-record.patch) makes a panic readable on the next boot. It replaces 0071's record and 0098's reader. A
+reset clears 10 to 70 % of the one bits of the retained RAM (482 recorded mailboxes, median 47 %) and sets 1 in 128 of the
+zeros. The old votes, a strict majority of 11 copies, were built for 4 %.
+
+- On entry to panic the kernel writes the panic string and the console's last lines, 4 KiB together. When the panic log is
+  complete it writes the first 12 KiB of it. A second panic before that puts its own string there.
+- Both are stored 124 times, over the last three copies of the console ring and the 64 KiB behind it. Each copy carries 128 known bits.
+  The reader learns from them how many ones survived and sets the vote's threshold. A CRC tells intact from damaged text.
+- The ring's header has a boot mark, so the record of an older boot is named as such. The boot that reads the record clears it.
+- `machdep.piano_last_console_tail` (root) returns the record and the console's last lines. The console names the panic.
+- `machdep.piano_panic_test=1` (root) panics, only in a boot with `piano-panic-test=1`. RAM images only.
+
+The layout is `osfmk/console/piano_panic_record.h` = `tooling/k27/piano-panic-record/piano_panic_record.h`.
+`bash tooling/k27/test-piano-panic-record.sh` runs it against a model of the RAM, plain and with ASan and UBSan, and compares
+the patch's copy of the header. The steps after a panic are in
+[docs/bringup-debugging.md](../../docs/bringup-debugging.md#after-a-panic).

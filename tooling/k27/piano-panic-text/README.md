@@ -1,7 +1,7 @@
 # Panic text on the linear scanout
 
 `0073-k27-panic-text-on-linear-scanout.patch` adds a diagnostic channel to the
-0069 panic-hold kernel with 0071's deliberate-panic control. It requires a rebuilt
+0069 panic-hold kernel with 0175's deliberate-panic control (`piano-panic-test=1`). It requires a rebuilt
 kernel. It is inactive unless `piano-panic-text=1` and a panic hold is enabled.
 
 The formatted panic output is copied before either console callback can touch a
