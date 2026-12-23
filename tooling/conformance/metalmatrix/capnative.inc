@@ -18,6 +18,7 @@
 //                          column 8 covers exactly the samples left of x = 0.5 in that column, so the resolved column reads
 //                          the positions back: the standard ones (2 of 2 / 2 of 4 left: 0.5), custom ones (1.0 at 2x, 0.75
 //                          at 4x), and the 4x depth case (the nearer edge quad wins only at its covered samples).
+//   cap.featureset.agree   WI-F6: every legacy feature set answers as its family does (1 per set where they agree).
 //   cap.cubic.*            WI-F3: the cubic filter (raw value 2) magnifying an impulse texture: 2D RGBA8 and RGBA16Float
 //                          (Catmull-Rom on the Mac), R32Float (bilinear on the Mac), a 3D view, and a linear control.
 
@@ -439,4 +440,21 @@ static void famCapNative(void) {
       });
     }
   }
+
+  // ---- WI-F6: each legacy feature set agrees with its family (iOS GPUFamilyN -> AppleN, macOS GPUFamily1 -> Mac1,
+  // GPUFamily2_v1 -> Mac2): one word per set, 1 where supportsFeatureSet: equals supportsFamily:.
+  add(@"cap.featureset.agree", ^NSString * {
+    static const uint8_t apple[] = {1, 2, 1, 2, 3, 1, 2, 3, 1, 2, 3, 4, 1, 2, 3, 4, 5};
+    const NSUInteger mac[][2] = {{10000, 1}, {10001, 1}, {10003, 1}, {10004, 1}, {10005, 2}};
+    uint32_t agree[22];
+    for (int i = 0; i < 17; i++)
+      agree[i] = [D supportsFeatureSet:(MTLFeatureSet)i] == [D supportsFamily:(MTLGPUFamily)(MTLGPUFamilyApple1 + apple[i] - 1)];
+    for (int i = 0; i < 5; i++)
+      agree[17 + i] = [D supportsFeatureSet:(MTLFeatureSet)mac[i][0]] ==
+                      [D supportsFamily:mac[i][1] == 1 ? MTLGPUFamilyMac1 : MTLGPUFamilyMac2];
+    [gRaw appendBytes:agree length:sizeof agree];
+    gW = (int)(sizeof agree / 4);
+    gH = 1;
+    return nil;
+  });
 }

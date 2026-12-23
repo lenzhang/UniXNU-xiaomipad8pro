@@ -29,3 +29,4 @@ cap.cubic.rgba16f.2d status=ok w=1024 h=1 tol=f32:0.01:0 hash=2786607dd85492f8
 cap.cubic.r32f.2d status=ok w=1024 h=1 tol=f32:0.01:0 hash=046275fead9e7d43
 cap.cubic.rgba8.3d status=ok w=1024 h=1 tol=f32:0.01:0 hash=fc0d03e3b8be86d3
 cap.cubic.rgba8.linear status=ok w=1024 h=1 tol=f32:0.01:0 hash=fc0d03e3b8be86d3
+cap.featureset.agree status=ok w=22 h=1 tol=f32:0:0 hash=aa0913f0d09b0273
