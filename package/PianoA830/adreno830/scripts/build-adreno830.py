@@ -44,7 +44,7 @@ ACCELERATOR = 'NativeAdrenoAccelerator.cpp'
 # fences and the S8 self-tests (M6), recovery, power states and DCVS (M10, M11, M13).
 GEN8 = ['Adreno830Status.cpp', 'Adreno830Start.cpp', 'A830Smmu.cpp', 'A830GmuFirmware.cpp', 'A830Gmu.cpp', 'A830Votes.cpp',
         'A830Hfi.cpp', 'A830Cp.cpp', 'A830Zap.cpp', 'A830Irq.cpp', 'A830Fence.cpp', 'A830SelfTest.cpp',
-        'A830PowerState.cpp', 'A830Recovery.cpp', 'A830Dcvs.cpp']
+        'A830PowerState.cpp', 'A830Recovery.cpp', 'A830Dcvs.cpp', 'A830Perfctr.cpp']
 # Power-up (M0/M1), RPMh, SCM, SMEM/fuses (M1), AOSS QMP (M3, M13 ACD), LLCC (M11) and tsens (M11 thermal).
 PLATFORM = ['platform/sm8750/Sm8750GpuPower.c', 'platform/sm8750/Sm8750Rpmh.c', 'platform/sm8750/Sm8750Scm.c',
             'platform/sm8750/Sm8750SocInfo.c', 'platform/sm8750/Sm8750AossQmp.c', 'platform/sm8750/Sm8750Llcc.c',

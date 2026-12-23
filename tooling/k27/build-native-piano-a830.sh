@@ -47,7 +47,7 @@ INHERITED="NativeAdrenoPublish NativeAdrenoUserClient NativeAdrenoSurfaceSync Na
   NativeAdrenoSmmuMemory NativeAdrenoSmmuContext NativeAdrenoGmuContext NativeAdrenoGpuContext NativeAdrenoGmuMemory NativeAdrenoTimer
   NativeAdrenoPwrup NativeAdrenoFirmware NativeAdrenoFirmwareDefaults NativeAdrenoSha256 NativeAdrenoKernelTime"
 GEN8="Adreno830Status Adreno830Start A830Smmu A830GmuFirmware A830Gmu A830Votes A830Hfi A830Cp A830Zap A830Irq A830Fence A830SelfTest
-  A830PowerState A830Recovery A830Dcvs"
+  A830PowerState A830Recovery A830Dcvs A830Perfctr"
 SRC=()
 for s in $INHERITED $GEN8; do SRC+=("$A/$s.cpp"); done
 SRC+=("$A"/platform/sm8750/Sm8750{GpuPower,Rpmh,Scm,SocInfo,AossQmp,Llcc,Tsens}.c "$K/AdrenoPM4/AdrenoPM4.c" "$K"/ArmSmmu4K/ArmSmmu4K*.c)
