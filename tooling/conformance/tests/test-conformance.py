@@ -157,6 +157,10 @@ class GtestRuns(Base):
         self.assertEqual(len(tri), 1)
         self.assertEqual((tri[0]['mode'], tri[0]['repro']), ('prefix', True))
         self.assertEqual(tri[0]['repro_list'], ['Fake.Poison1/Metal_GPU', 'Fake.PadAfter1/Metal_GPU'])
+        p = self.cli('triage', '--suite', sp, '--target', 'pad5', '--run-dir', d, '--pad-root', self.tmp / 'padroot5',
+                     '--no-busy-check', env=env, check=0)   # resumed: what was triaged is not rerun
+        self.assertIn('triage: 0 cases', p.stdout.decode() + p.stderr.decode())
+        self.assertEqual(len((d / 'triage.jsonl').read_text().splitlines()), 1)
         self.cli('report', '--oracle', o, '--run', d, env=env, check=3)
         rep = json.loads((d / 'report' / 'report.json').read_text())
         g = [g for g in rep['groups'] if not g['known']][0]

@@ -1319,13 +1319,16 @@ def cmd_triage(args):
     env = dict(state.meta.get('env') or suite.env)
     suite = side_suite(suite.spec, state.dir)
     actual_of = {suite.norm(r['actual']): r['actual'] for r in state.done.values()}   # the report's ids (current spec)
+    tp = state.dir / 'triage.jsonl'   # resumable: a case triaged before (a run stopped at the wait limit) is not rerun
+    tried = {json.loads(ln)['actual'] for ln in tp.read_text().splitlines() if ln.strip()} if tp.exists() else set()
     todo = []
     for g in rep['groups']:
         if g['known'] and not args.include_known:
             continue
         cases = Path(args.report_dir or Path(args.run_dir) / 'report', f'{g["id"]}.cases').read_text().split()
-        todo += [(c, g['cls']) for c in cases[: args.per_group] if c in actual_of]
-    log(f'triage: {len(todo)} cases (solo rerun; shard-prefix bisection when the solo rerun does not reproduce)')
+        todo += [(c, g['cls']) for c in cases[: args.per_group] if c in actual_of and actual_of[c] not in tried]
+    log(f'triage: {len(todo)} cases (solo rerun; shard-prefix bisection when the solo rerun does not reproduce)'
+        + (f'; {len(tried)} triaged before' if tried else ''))
     lock = PadLock(args.target, f'conformance triage {run_id}', max_hold_s=int(args.max_hold_min * 60), hold_gap_s=args.hold_gap_s,
                    max_wait_s=int(args.max_wait_min * 60), busy_check=not args.no_busy_check) if target.remote else None
     percase_map = suite.percase_lines(state.meta['bin_root']) if suite.kind == 'percase' else None

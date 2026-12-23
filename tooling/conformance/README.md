@@ -63,9 +63,11 @@ tests/test-conformance.py          # host self-test (fake suite); CONFORMANCE_SA
 matrix); `capability` (Mac pass, tablet skip / not supported); `overclaim` (Mac skip, tablet fail: we claim a feature we
 do not deliver); `device-better`, `oracle-bad` (Mac failure); `not-run`; `absent-device` / `absent-oracle` (case lists
 differ: a feature or format reported differently). Differences are grouped by suite group, class and **signature** (the first
-failure message with numbers and addresses folded, or for a crash/hang the first driver log line and the top frame of the
-crash report), each group with its case list (`G###.cases`) and, after `triage`, a solo-rerun verdict for its first cases
-(`solo_repro`). Rows of the expectation file mark a group *known*; `report` exits 3 when a NEW group exists and lists the
+failure message with numbers and addresses folded, or for a crash/hang the first driver log line without its process id
+and numbers, and the top frame of the crash report), each group with its case list (`G###.cases`) and, after `triage`, a
+solo-rerun verdict for its first cases (`solo_repro`; a triage stopped at the wait limit resumes where it stopped).
+`report` re-makes the case ids of both sides from the actual names with one spec (`--suite`, else the run's own), each
+side with its own adapter names and list order. Rows of the expectation file mark a group *known*; `report` exits 3 when a NEW group exists and lists the
 expectation rows that now pass (FIXED) or match nothing (stale).
 
 ## What each layer can and cannot find
@@ -85,7 +87,7 @@ expectation rows that now pass (FIXED) or match nothing (stale).
 | spec | suite | cases | notes |
 |---|---|---|---|
 | `metalmatrix.json` | our Metal matrix | 1,438 | seconds; image-exact; `attach.*` and `iosurf.*` port the host bundle's attachment/IOSurface scenarios |
-| `dawn-end2end.json` | Dawn `dawn_end2end_tests` (Metal) | 17,325 | adapter names normalized to `Metal_GPU` |
+| `dawn-end2end.json` | Dawn `dawn_end2end_tests` (Metal) | 17,325 | adapter names normalized to `Metal_GPU`; Dawn shortens long parameter names at an adapter-dependent cut, so `param_index: 100` keys a case by its first 100 parameter characters + gtest index |
 | `angle-gles2.json`, `angle-gles3.json` | ANGLE (Metal) dEQP-GLES2/3 | 17,165 / 44,8xx | NotSupported arrives as OK after "Not supported!" (`skip_marker`) |
 | `angle-end2end.json` | ANGLE end2end (Metal parameterizations) | 12,425 | |
 | `glcts-gl41.json` | Khronos GL CTS KHR-GL41 on CGL | 2,136 | Apple's GL over the device's Metal; needs the state-reset patch |
