@@ -249,6 +249,15 @@ int main(int argc, char** argv)
     else
         glDrawArrays(GL_TRIANGLES, 0, 3);
     glDisable(GL_RASTERIZER_DISCARD);
+    if (capture || !strcmp(mode, "rdiscard")) {
+        // End on a rasterizing draw that writes no pixel. A library that never writes
+        // VPC_RAST_STREAM_CNTL (the installed one, beside a candidate on the same GPU) inherits
+        // the register from the last submission: ending on the discarding draw would leave
+        // DISCARD set and every later draw of such a process (the window server's) would draw nothing.
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+        glDrawArrays(capture ? GL_POINTS : GL_TRIANGLES, 0, capture ? (GLsizei)count : 3);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    }
     unsigned captured = 0;
     if (capture) {
         GLfloat back[kMaxVertices];

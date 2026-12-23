@@ -315,6 +315,20 @@ static int modeNoRasterization(void)
     id<MTLRenderPipelineState> state = makePipeline(d, &error);
     if (!state)
         return fail("pipeline", error, "no pipeline");
+    // The pass ends with a rasterizing draw of a zero-area triangle (no pixels). A library that
+    // never writes VPC_RAST_STREAM_CNTL (the installed one, beside a candidate on the same GPU)
+    // inherits the register from the last submission: ending on the discarding draw would leave
+    // DISCARD set and every later draw of such a process (the window server's) would draw nothing.
+    MTLRenderPipelineDescriptor* r = [MTLRenderPipelineDescriptor new];
+    r.vertexFunction = function("vs_pixels");
+    r.fragmentFunction = function("fs_color");
+    if (!r.vertexFunction || !r.fragmentFunction)
+        return fail("function", nil, "a shader is missing from the library");
+    id<MTLRenderPipelineState> rasterizing = makePipeline(r, &error);
+    if (!rasterizing)
+        return fail("pipeline", error, "no rasterizing pipeline");
+    const float none[6] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    const Params params = {{kSide, kSide}, 0.5f, 1.0f};
     id<MTLBuffer> words = [gDevice newBufferWithLength:kWords * 4 options:MTLResourceStorageModeShared];
     uint32_t* w = (uint32_t*)words.contents;
     for (unsigned i = 0; i < kWords; ++i)
@@ -325,6 +339,10 @@ static int modeNoRasterization(void)
     [e setRenderPipelineState:state];
     [e setVertexBuffer:words offset:0 atIndex:0];
     [e drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:16];
+    [e setRenderPipelineState:rasterizing];
+    [e setVertexBuffer:points(none, 3) offset:0 atIndex:0];
+    [e setVertexBytes:&params length:sizeof params atIndex:1];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [e endEncoding];
     unsigned char out[kPixels * 4];
     const int rc = finish(cb, color, out);
