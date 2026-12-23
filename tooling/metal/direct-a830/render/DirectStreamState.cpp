@@ -144,7 +144,9 @@ std::vector<StreamStateRegister> build()
 
 std::span<const StreamStateRegister> stream_state()
 {
-    static const std::vector<StreamStateRegister> table = build();
+    // Never destroyed: worker threads still build stream starts and compute preambles while exit()
+    // runs static destructors (lazy-engine exit-safety: a destroyed table made late preambles differ).
+    [[clang::no_destroy]] static const std::vector<StreamStateRegister> table = build();
     return table;
 }
 
