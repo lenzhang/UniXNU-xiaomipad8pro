@@ -130,7 +130,9 @@ GLuint texture(GLenum unit, GLenum internal, GLenum format, GLenum type, const v
     glTexImage2D(GL_TEXTURE_2D, 0, (GLint)internal, width, 1, 0, format, type, nullptr);
     glGenBuffers(1, &pbo);
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
-    glBufferData(GL_PIXEL_UNPACK_BUFFER, width * 16, texels, GL_STREAM_DRAW);
+    // The upload names width texels of the format's own size: 16 bytes for RGBA32F / RGBA32I, 4 for BGRA8.
+    const GLsizeiptr texel = type == GL_UNSIGNED_INT_8_8_8_8_REV ? 4 : 16;
+    glBufferData(GL_PIXEL_UNPACK_BUFFER, width * texel, texels, GL_STREAM_DRAW);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, 1, format, type, nullptr);
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
     glDeleteBuffers(1, &pbo);
