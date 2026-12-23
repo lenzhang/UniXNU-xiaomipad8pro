@@ -42,6 +42,8 @@ struct FailureKey {
     char site[128]{};
     char cause[512]{};
     uint64_t count = 0;
+    uint64_t reported = 0;  // count at this key's last counted line (command-buffer failures)
+    char first[256]{};      // the first occurrence's detail, verbatim
 };
 
 struct IOSurfaceRefusals {
@@ -197,6 +199,7 @@ uint64_t count_key(FailureReason reason, const char* detail, bool& first_reason)
     for (auto& entry : gAccounting.keys) {
         if (!entry.count) {
             entry = key;
+            copy_sanitized(entry.first, sizeof(entry.first), detail);
         } else if (entry.reason != key.reason || std::strcmp(entry.site, key.site) ||
                    std::strcmp(entry.cause, key.cause)) {
             continue;
@@ -312,6 +315,38 @@ void emit_summary_if_due(uint64_t now_ns) noexcept
     std::fprintf(stderr, "%s\n", line);
     if (auto *sink = gAccounting.sink_hook.load(std::memory_order_acquire))
         sink(FailureLogEvent{false, true, FailureReason::count, snap_total, line});
+
+    // A compositor can fail thousands of command buffers a minute with a few distinct details: each distinct one whose
+    // count moved gets one counted line per summary (its first occurrence was logged at once by record_failure).
+    struct Counted {
+        uint64_t count, added;
+        char text[256];
+    };
+    std::array<Counted, kFailureKeyLimit> counted;
+    size_t lines = 0;
+    os_unfair_lock_lock(&gAccounting.key_lock);
+    for (auto& entry : gAccounting.keys) {
+        if (!entry.count)
+            break;
+        if (entry.reason != FailureReason::command_buffer_failed || entry.count == entry.reported)
+            continue;
+        auto& out = counted[lines++];
+        out = {entry.count, entry.count - entry.reported, {}};
+        std::snprintf(out.text, sizeof(out.text), "%s", entry.first);
+        entry.reported = entry.count;
+    }
+    os_unfair_lock_unlock(&gAccounting.key_lock);
+    for (size_t i = 0; i < lines; ++i) {
+        char counted_line[768];
+        std::snprintf(counted_line, sizeof(counted_line), "direct-failure counted reason=%s count=%llu new=%llu %s",
+                      kReasonNames[static_cast<size_t>(FailureReason::command_buffer_failed)],
+                      static_cast<unsigned long long>(counted[i].count),
+                      static_cast<unsigned long long>(counted[i].added), counted[i].text);
+        os_log_error(gFailureLog, "%{public}s", counted_line);
+        std::fprintf(stderr, "%s\n", counted_line);
+        if (auto *sink = gAccounting.sink_hook.load(std::memory_order_acquire))
+            sink(FailureLogEvent{false, false, FailureReason::command_buffer_failed, counted[i].count, counted_line});
+    }
 }
 
 } // namespace
