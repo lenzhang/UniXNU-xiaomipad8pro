@@ -99,6 +99,8 @@ Adreno830 (github.com/Shad0w23333/Adreno830; local unixnu-research/Adreno830), m
       over the SMMU's whole input, held in NativeAdrenoPlaceRegistry.h (new) and grown in NativeAdrenoBlocks.h's blocks (new).
       Upstream's builds keep their tables behind the same NativeAdrenoPlaceMap interface. The submit object's job slots are a pool
       of the ring's, a connection's object tables grow with use. Tests: test_places, test_gpuinput48 (new), test_vamap.
+      2026-12-23 (W-091 review): NativeAdrenoTableBudget.h (new): what the driver wires for its connections' tables and the registry
+      is charged to one budget, 1/64 of max_mem; a failed BoAlloc or BoImport gives its object entry back where it took it.
     Adreno830Status.h       9626f67c6f430b06562fa1be64598e8956929541c7954d1e1c84a394bf49df8a -> 4bc97572307f59e6a174295c0dea76dada0e971e0349ba96739499dcfc1ef6e6
     Adreno830Status.cpp     0e4e7b2b218a0df73f9c688623658302f4ce5da8fba7dc716cad6afe8993e7b1 -> 43d652bd67bcf750f277e4db052a3f6e8fb3226e293e97de37f9e1d5fcce0fc7
       2026-11-11: the board hooks boot_progress_gpu_event and adreno830_board_hang_ms, declared and given weak defaults.
