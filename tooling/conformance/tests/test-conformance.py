@@ -6,6 +6,7 @@ push / sums / fetch / lock path is the real one). Checks crash isolation (culpri
 zero-progress stop, resume after an interrupted run, the oracle diff with expectations (NEW / known / fixed and the exit
 status), the percase and matrix kinds (pixel tolerance) and the parsers. Set CONFORMANCE_SANITIZE=1 to build the fake suite
 with ASan/UBSan."""
+import collections
 import json
 import os
 import shutil
@@ -283,6 +284,32 @@ class GtestRuns(Base):
         time.sleep(3)
         self.assertEqual(len(res.read_text().splitlines()), n, 'no record after the runner ended')
         self.assertIn('SIGNAL', json.loads((d / 'run.json').read_text())['stop_reason'])
+
+    def test_11_crash_storm_defers_the_group(self):
+        """a group that crashes shard after shard is deferred after --storm shards; the run completes the rest, the report
+        lists the deferred group, --retry-deferred --storm 0 runs them"""
+        storm = [f'Storm.Crash{i}' for i in range(12)]
+        cases = ['Fake.Pass1'] + storm + ['Fake.Pass2', 'Fake.Pass3']
+        env = {'FAKE_CASES': ','.join(cases)}
+        spec = dict(self.spec, name='fake-storm', shard_size=4)
+        sp = self.tmp / 'fake-storm.json'
+        sp.write_text(json.dumps(spec))
+        o, d = self.tmp / 'storm-oracle', self.tmp / 'storm'
+        self.cli('run', '--suite', sp, '--target', 'mac', '--run-dir', o, '--bin-root', self.tmp / 'bin', '--storm', '0', env=env,
+                 check=0)
+        self.cli('run', '--suite', sp, '--target', 'mac', '--run-dir', d, '--bin-root', self.tmp / 'bin', '--storm', '3', env=env,
+                 check=0)
+        st = collections.Counter(v['status'] for v in self.results(d).values())
+        self.assertEqual(st, {'crash': 3, 'deferred': 9, 'pass': 3})
+        self.cli('report', '--oracle', o, '--run', d, check=0)   # crash on both sides is no difference; deferred is not-run
+        rep = json.loads((d / 'report' / 'report.json').read_text())
+        self.assertEqual(rep['deferred'], {'Storm': 9})
+        self.assertEqual(rep['counts'].get('not-run'), 9)
+        self.assertIn('Deferred after a crash storm', (d / 'report' / 'report.md').read_text())
+        self.cli('run', '--suite', sp, '--target', 'mac', '--run-dir', d, '--bin-root', self.tmp / 'bin', '--retry-deferred',
+                 '--storm', '0', env=env, check=0)
+        st = collections.Counter(v['status'] for v in self.results(d).values())
+        self.assertEqual(st, {'crash': 12, 'pass': 3})
 
     def test_10_gui_session(self):
         """--gui-session: list and shards go through the GUI wrapper with only the secret on stdin; the case file is put

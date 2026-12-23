@@ -861,13 +861,15 @@ def cmd_run(args):
             state.meta['adapters'] = suite.learn_adapters(lo.read_text(errors='replace'))
         log(f'{len(cases)} cases on {args.target}' + (f'; adapters {state.meta.get("adapters")}' if suite.adapter_rx else ''))
         sel = select_cases(cases, suite, args)
-        pending = collections.deque(c for c in sel if c not in state.done)
+        pending = collections.deque(c for c in sel if c not in state.done or
+                                    (args.retry_deferred and state.done[c].get('status') == 'deferred'))
         log(f'{len(sel)} selected, {len(pending)} still to run, shard size {suite.shard_size}, case timeout {suite.case_timeout} s')
         state.meta['selected'] = len(sel)
         state.save_meta()
         qlock = threading.Lock()
         shards_run = [0]
         setup_failures = [0]
+        storms = collections.Counter()   # crashing / hanging shards per group
 
         def worker():
             nonlocal stop_reason
@@ -942,8 +944,24 @@ def cmd_run(args):
                 state.record(recs)
                 done_now = {r['actual'] for r in recs}
                 rest = [c for c in shard if c not in done_now]
+                deferred, grp = [], suite.group(suite.norm(culprit)) if culprit else None
                 with qlock:
                     pending.extendleft(reversed(rest))
+                    if grp and args.storm:
+                        # a crash storm (one defect hit case after case, e.g. a device loss that aborts the process) costs a
+                        # process start per case: after --storm crashing shards the group's pending cases wait (deferred)
+                        storms[grp] += 1
+                        if storms[grp] >= args.storm:
+                            deferred = [c for c in pending if suite.group(suite.norm(c)) == grp]
+                            if deferred:
+                                keep = [c for c in pending if suite.group(suite.norm(c)) != grp]
+                                pending.clear()
+                                pending.extend(keep)
+                if deferred:
+                    state.record([{'actual': c, 'case': suite.norm(c), 'shard': sid, 'status': 'deferred', 'ms': 0,
+                                   'detail': f'crash storm: {storms[grp]} shards of {grp} crashed or hung'} for c in deferred])
+                    log(f'STORM {grp}: {storms[grp]} shards crashed or hung; {len(deferred)} pending cases deferred '
+                        f'(run --retry-deferred --storm 0 to run them)')
                 counts = collections.Counter(r['status'] for r in recs)
                 log(f'{sid}: {len(shard)} cases rc={meta["rc"]} wd={meta["wd"]} {meta["elapsed"]} s '
                     f'{dict(counts)} culprit={culprit or "-"} gpu={meta["gpu_events"] or "-"} left={len(pending)}')
@@ -1070,7 +1088,7 @@ def classify(o, d):
     if d is None:
         return 'absent-device'
     os_, ds = o['status'], d['status']
-    if ds == 'missing':
+    if ds in ('missing', 'deferred'):
         return 'not-run'
     if os_ == ds:
         return 'same'
@@ -1208,11 +1226,16 @@ def cmd_report(args):
            'new': len(new_rows), 'known': len(known_rows), 'fixed': fixed_rows, 'stale_expectations': [e['pattern'] for e in stale],
            'groups': gl, 'oracle_meta': {k: ometa.get(k) for k in ('target', 'started', 'finished', 'program_sha256', 'counts')},
            'device_meta': {k: dmeta.get(k) for k in ('target', 'started', 'finished', 'program_sha256', 'counts', 'stop_reason')}}
+    storm = collections.Counter(suite.group(c) if suite else c.split('.')[0] for c, d in dev.items()
+                                if d.get('status') == 'deferred')
+    rep['deferred'] = dict(storm)
     (out / 'report.json').write_text(json.dumps(rep, indent=1, sort_keys=True))
     md = [f'# Conformance diff: {spec.get("name")}', '',
           f'Oracle `{args.oracle}` ({ometa.get("target")}, {ometa.get("finished")}), device `{args.run}` ({dmeta.get("target")}, '
           f'{dmeta.get("finished")}, stop: {dmeta.get("stop_reason") or "complete"}).', '',
           'Class counts: ' + ', '.join(f'{k} {v}' for k, v in sorted(counts.items())), '',
+          *([('Deferred after a crash storm (not run; `run --retry-deferred --storm 0` runs them): ' +
+              ', '.join(f'{k} {v}' for k, v in storm.most_common())), ''] if storm else []),
           f'**NEW differences: {len(new_rows)}** in {sum(1 for g in gl if not g["known"])} groups; known: {len(known_rows)}; '
           f'fixed (expected defect now equal to the oracle): {len(fixed_rows)}; stale expectation rows: {len(stale)}.', '',
           '| id | class | group | cases | signature | GPU events | driver line | solo repro | smallest repro list |',
@@ -1381,6 +1404,9 @@ def main(argv=None):
     p.add_argument('--shard-size', type=int)
     p.add_argument('--case-timeout', type=int)
     p.add_argument('--max-shards', type=int)
+    p.add_argument('--storm', type=int, default=4,
+                   help='defer the pending cases of a group after this many of its shards crashed or hung (0 = never)')
+    p.add_argument('--retry-deferred', action='store_true', help='run the cases a crash storm deferred (with --storm 0)')
     p.add_argument('--max-setup-failures', type=int, default=3,
                    help='stop when this many shards in a row end before their first case')
     p.add_argument('--jobs', type=int, default=1, help='parallel shards on a local target (a tablet always runs one)')
