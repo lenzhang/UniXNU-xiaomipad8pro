@@ -30,6 +30,13 @@
 //   84 op 0x1a aks_fv_sidp_status               struct out: DER SEQUENCE{ OCTET STRING(21 zero bytes) }, the unprovisioned SIDP
 //            status the SEP returns; Setup Assistant's init gate treats every rc but 0/0xe00002e6 as bad security state. The
 //            other fv ops of the multiplexer (0x11 owner-exists, 0x1c, 7/8/0xc/0xd the FileVault stash path) stay refused.
+//   31       aks_get_configuration                 scalar in: user id; struct out: DER SET{ SEQUENCE{ UTF8String "gp", INTEGER 0 } }
+//            (UniXNU-piano). MobileKeyBag builds the GracePeriod dictionary from it; the Lock Screen settings extension force-unwraps
+//            that value and traps without it. Only the grace period is described, as 0 ("require the password immediately"): the
+//            value loginwindow, sysadminctl and MKBScreenLockEnabled already act on when the configuration is missing, the
+//            strictest one, and fixed (aks_set_configuration, 30, stays refused: there is no SEP to verify who changes it). No
+//            other key: no config flags (loginwindow keeps its own migration decision), no unlock-attempt limit or backoff (this
+//            service counts no attempts), no escrow periods, no keybag user/group identity, no passcode generation.
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 extern "C" void native_keyevents_open_refused(void);
@@ -42,6 +49,8 @@ extern "C" size_t native_aks_device_id(uint8_t *out, size_t capacity);
 namespace {
 constexpr uint32_t kSelLockState = 7, kSelGetSystem = 14, kSelDeviceState = 17, kSelExtendedDeviceState = 35;
 constexpr uint32_t kSelWrapKey = 10, kSelUnwrapKey = 11, kSelBagUuid = 23, kSelGeneration = 40, kSelCacheFlow = 160;
+constexpr uint32_t kSelConfiguration = 31;                             // aks_get_configuration
+constexpr uint64_t kGracePeriodImmediate = 0;                          // seconds; INT_MAX would be "screen lock off"
 constexpr uint32_t kSelFvMultiplexer = 84;                             // dispatched by scalarIn[0] = fv op
 constexpr uint64_t kFvOpSidpStatus = 0x1a;                             // aks_fv_sidp_status
 // DER SEQUENCE(0x17){ OCTET STRING(0x15) } of 21 zero bytes: an unprovisioned SIDP status (provisioned=0, initialized=0).
@@ -152,9 +161,15 @@ void wrapStream(const uint8_t key[32], const uint8_t tag[kTagBytes], const uint8
     }
 }
 IOReturn writeOutput(IOExternalMethodArguments *args, const uint8_t *data, size_t n) {
-    if (args->structureOutputDescriptor) {
-        if (n > args->structureOutputDescriptor->getLength()) return kIOReturnNoSpace;
-        args->structureOutputDescriptor->writeBytes(0, data, n);
+    if (IOMemoryDescriptor *out = args->structureOutputDescriptor) {
+        // Outputs above 4096 bytes (libaks's 0x8000-byte configuration buffer) come as the caller's memory, unwired: writeBytes
+        // needs it prepared (IOMemoryDescriptor.h), and the copy must have reached every byte before the size is reported.
+        if (n > out->getLength()) return kIOReturnNoSpace;
+        IOReturn wired = out->prepare(kIODirectionIn);
+        if (wired != kIOReturnSuccess) return wired;
+        IOByteCount written = out->writeBytes(0, data, n);
+        out->complete(kIODirectionIn);
+        if (written != n) return kIOReturnIOError;
         args->structureOutputDescriptorSize = (uint32_t)n;
         return kIOReturnSuccess;
     }
@@ -220,25 +235,34 @@ size_t entrySize(const char *key, uint64_t value) {
     size_t body = (2 + kl) + (2 + derIntegerContent(value, c));
     return 2 + body;
 }
-}  // namespace
-
-// DER SET of SEQUENCE{UTF8String, INTEGER}. Returns the length, or 0 when the buffer is too small.
-extern "C" size_t native_aks_encode_state(uint8_t *out, size_t capacity, uint32_t lockState) {
-    struct Entry { const char *key; uint64_t value; };
-    const Entry entries[] = {{"ss", kStateFlags}, {"sls", lockState}, {"sb", 0}, {"sfa", 0}, {"sgs", 0},
-                             {"sas", 0}, {"sgpe", 0}, {"srcd", 0}, {"sms", 0}, {"bh", 0}};
+struct DerEntry { const char *key; uint64_t value; };
+// DER SET of SEQUENCE{UTF8String key, INTEGER value}, the layout libaks's der_dict_iterate reads. Returns the length, or 0 when
+// the buffer is too small.
+size_t encodeSet(const DerEntry *entries, size_t count, uint8_t *out, size_t capacity) {
     size_t total = 0;
-    for (const Entry &e : entries) total += entrySize(e.key, e.value);
+    for (size_t e = 0; e < count; ++e) total += entrySize(entries[e].key, entries[e].value);
     DerWriter w{out, capacity};
     w.put(0x31); w.len(total);
-    for (const Entry &e : entries) {
-        uint8_t c[9]; size_t kl = 0; while (e.key[kl]) ++kl;
-        size_t il = derIntegerContent(e.value, c);
+    for (size_t e = 0; e < count; ++e) {
+        uint8_t c[9]; size_t kl = 0; while (entries[e].key[kl]) ++kl;
+        size_t il = derIntegerContent(entries[e].value, c);
         w.put(0x30); w.len((2 + kl) + (2 + il));
-        w.put(0x0c); w.put((uint8_t)kl); for (size_t i = 0; i < kl; ++i) w.put((uint8_t)e.key[i]);
+        w.put(0x0c); w.put((uint8_t)kl); for (size_t i = 0; i < kl; ++i) w.put((uint8_t)entries[e].key[i]);
         w.put(0x02); w.put((uint8_t)il); for (size_t i = 0; i < il; ++i) w.put(c[i]);
     }
     return w.ok ? w.n : 0;
+}
+}  // namespace
+
+extern "C" size_t native_aks_encode_state(uint8_t *out, size_t capacity, uint32_t lockState) {
+    const DerEntry entries[] = {{"ss", kStateFlags}, {"sls", lockState}, {"sb", 0}, {"sfa", 0}, {"sgs", 0},
+                                {"sas", 0}, {"sgpe", 0}, {"srcd", 0}, {"sms", 0}, {"bh", 0}};
+    return encodeSet(entries, sizeof entries / sizeof entries[0], out, capacity);
+}
+// aks_get_configuration's reply (header): the grace period only, 0 = require the password immediately.
+extern "C" size_t native_aks_encode_configuration(uint8_t *out, size_t capacity) {
+    const DerEntry entries[] = {{"gp", kGracePeriodImmediate}};
+    return encodeSet(entries, sizeof entries / sizeof entries[0], out, capacity);
 }
 
 class AppleKeyStoreUserClient final : public IOUserClient {
@@ -274,6 +298,14 @@ public:
             size_t n = native_aks_encode_state(der, sizeof der, native_aks_lock_state());
             if (!n) { rc = kIOReturnNoSpace; break; }
             rc = writeOutput(args, der, n);
+            break;
+        }
+        case kSelConfiguration: {
+            // UniXNU-piano: libaks sends the user id (not read: there is one configuration) and an out-of-line 0x8000-byte buffer.
+            if (args->scalarInputCount > 1 || args->scalarOutputCount != 0) { rc = kIOReturnBadArgument; break; }
+            uint8_t der[16];
+            size_t n = native_aks_encode_configuration(der, sizeof der);
+            rc = n ? writeOutput(args, der, n) : kIOReturnNoSpace;
             break;
         }
         case kSelWrapKey: rc = wrapKey(args); break;
