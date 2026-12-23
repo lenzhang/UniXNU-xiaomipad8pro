@@ -12,6 +12,8 @@
 //   gltexfmt's host proxy, GLTEXFMT_REFLECT=1) and no "unloadable" line. The host engine does not run shaders:
 //   the pixels are gltexfmt's check, on a Mac and on the tablet.
 #define GL_SILENCE_DEPRECATION 1
+// dm-97 and dm-104 include the legacy gl.h in the same translation unit; this case uses the core entry points.
+#define GL_DO_NOT_WARN_IF_MULTI_GL_VERSION_HEADERS_INCLUDED 1
 #import <OpenGL/OpenGL.h>
 #import <OpenGL/gl3.h>
 #include <fcntl.h>
