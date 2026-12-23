@@ -102,6 +102,19 @@ public:
     uint64_t faults() const {return __atomic_load_n(&faults_,__ATOMIC_RELAXED);}
     uint64_t suspends() const {return __atomic_load_n(&suspends_,__ATOMIC_RELAXED);}
     NativeAdrenoStatusCounts counts() const {return {faults(),suspends()};}
+    /* UniXNU-piano (2026-12-23, W-097): the connection's GPU use (NativeAdrenoUsage.h publishes it as the registry entry's
+     * accumulatedGPUTime and lastSubmittedTime). noteGpuTime: a retired job's CP-side span (A830CpTiming.h Busy), added by
+     * NativeAdrenoSubmit under its Ring lock; noteUntimed: a job retired without one (a recovery dropped it, or the CP reused its
+     * timing slot before it retired); noteSubmitted: the mach time of an accepted submission (the publish shell, connection lock).
+     * Each counter is monotonic on its own (relaxed); the submit object reaches them through the const owner of a job. */
+    void noteGpuTime(uint64_t ns) const {__atomic_fetch_add(&gpu_ns_,ns,__ATOMIC_RELAXED);}
+    void noteUntimed() const {__atomic_fetch_add(&untimed_,1,__ATOMIC_RELAXED);}
+    void noteSubmitted(uint64_t mach) const {__atomic_store_n(&submitted_,mach,__ATOMIC_RELAXED);}
+    uint64_t gpuNs() const {return __atomic_load_n(&gpu_ns_,__ATOMIC_RELAXED);}
+    uint64_t untimed() const {return __atomic_load_n(&untimed_,__ATOMIC_RELAXED);}
+    uint64_t submitted() const {return __atomic_load_n(&submitted_,__ATOMIC_RELAXED);}
+private:
+    mutable uint64_t gpu_ns_=0,untimed_=0,submitted_=0;
 };
 
 /* Shared ABI flags. The caller owns the slot lock across reopen and the sweep, so a new

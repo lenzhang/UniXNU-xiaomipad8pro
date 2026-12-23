@@ -85,6 +85,22 @@ inline bool Read(const volatile uint32_t *slots,uint32_t seq,uint64_t *start,uin
     *start=Load64(slot+StartWord);*end=Load64(slot+EndWord);*done=Load64(slot+DoneWord);
     return true;
 }
+/* UniXNU-piano (2026-12-23, W-097): the GPU time of seq's submission, start -> done in counter ticks (the CP reached it after the
+ * previous submission's idle wait, to the end of its full-surface writeback): what a client's accumulatedGPUTime adds per job, as
+ * Linux msm retire_submit adds alwayson_end - alwayson_start to the context's drm-engine-gpu. False unless the slot holds seq's
+ * stamps in order (start <= end <= done, across the 48-bit wrap) within LimitSeconds. The caller keeps the slot from being
+ * rewritten while it reads (NativeAdrenoSubmit: under the Ring lock, fewer than Slots - 1 seqnos issued after seq). */
+inline bool Busy(const volatile uint32_t *slots,uint32_t seq,uint64_t *ticks)
+{
+    uint64_t start=0,end=0,done=0;
+    if(!ticks || !Read(slots,seq,&start,&end,&done))return false;
+    const uint64_t run=(done-start)&kCounterMask,issue=(end-start)&kCounterMask;
+    if(issue>run || run>=uint64_t(CounterHz)*LimitSeconds)return false;
+    *ticks=run;
+    return true;
+}
+/* Counter ticks to nanoseconds: 1e9 / 19.2e6 = 625 / 12 exactly (Linux msm: * 10000 / 192). Ticks below 2^48 cannot overflow. */
+constexpr uint64_t TicksToNs(uint64_t ticks) {return ticks*625/12;}
 
 /* The counter against mach time. */
 class Clock {
