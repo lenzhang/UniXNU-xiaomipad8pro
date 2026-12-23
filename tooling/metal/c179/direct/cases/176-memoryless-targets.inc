@@ -1,13 +1,16 @@
 /* SPDX-License-Identifier: MIT */
-// dm-176: memoryless render targets (C11). The device answers YES; a memoryless 4x colour and depth have no storage
-// (allocatedSize 0, no BO allocated); a pass that clears them, draws, and resolves the colour into a backed target
+// dm-176: memoryless render targets (C11). The device answers NO for now (see DirectDevice.inc); a memoryless 4x
+// colour and depth have no storage (allocatedSize 0, no BO allocated); a pass that clears them, draws, and resolves the colour into a backed target
 // completes, and a second pass that clears them again too. The uses Metal refuses are refused (Metal's words measured on
 // an M5 Pro with API validation): Load and Store of a memoryless attachment, resolving into one, a blit, sampling one,
 // a view of one. The tile-byte proof is the engine's render case memoryless; the picture is cap.memoryless.*, on a tablet.
 
 static void dm176(id<MTLDevice> device, char** argv)
 {
-    require([[(id)device valueForKey:@"supportsMemorylessRenderTargets"] boolValue], "dm176 memoryless render targets must answer YES");
+    // The answer stays NO until the tablet shows Core Animation's desktop under YES (DirectDevice.inc); the
+    // memoryless path below is the one a YES would expose.
+    require(![[(id)device valueForKey:@"supportsMemorylessRenderTargets"] boolValue],
+            "dm176 memoryless render targets answer NO until the tablet proves Core Animation under YES");
     auto shaders = library(device, argv[2]);
     auto queue = [device newCommandQueue];
     const auto before = readStats();
