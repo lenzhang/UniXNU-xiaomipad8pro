@@ -552,81 +552,103 @@ CommandStream build(const Pass& pass, const Resources& resources)
     return result;
 }
 
-CommandStream copy_color(const Surface& source, Rect src, const Surface& destination, Rect dst,
-                         uint32_t source_width, uint32_t source_height,
-                         const tex::FormatInfo& format, uint32_t gmem_capacity)
+CommandStream copy_colors(std::span<const ColorCopy> copies, uint32_t gmem_capacity)
 {
     const auto carve = cache_layout(gmem_capacity);
     if (!carve)
         return {BuildError::InsufficientGmem, {}};
-    if (!tex::ubwc_transfer_format(format) || !src.width || !src.height ||
-        src.width != dst.width || src.height != dst.height ||
-        source_width > max_extent || source_height > max_extent ||
-        src.x > source_width || src.width > source_width - src.x ||
-        src.y > source_height || src.height > source_height - src.y ||
-        dst.x > max_extent || dst.width > max_extent - dst.x ||
-        dst.y > max_extent || dst.height > max_extent - dst.y)
+    if (copies.empty())
         return {BuildError::InvalidSurface, {}};
+    for (const auto& copy : copies) {
+        const auto& [source, src, destination, dst, source_width, source_height, info, after_previous] = copy;
+        (void)after_previous;
+        if (!info)
+            return {BuildError::InvalidSurface, {}};
+        const auto& format = *info;
+        const bool flagged = source.flags || destination.flags;
+        if (!(flagged ? tex::ubwc_transfer_format(format) : tex::lossless_2d_format(format)) ||
+            !src.width || !src.height || src.width != dst.width || src.height != dst.height ||
+            source_width > max_extent || source_height > max_extent ||
+            src.x > source_width || src.width > source_width - src.x ||
+            src.y > source_height || src.height > source_height - src.y ||
+            dst.x > max_extent || dst.width > max_extent - dst.x ||
+            dst.y > max_extent || dst.height > max_extent - dst.y)
+            return {BuildError::InvalidSurface, {}};
+        const auto valid = [&](const Surface& surface, uint32_t width, uint32_t height) {
+            const Pass plane{.width = width, .height = height};
+            if (!surface_access(surface, plane, 0, format.bytes, false))
+                return false;
+            if (!surface.flags)
+                return true;
+            const auto& flags = *surface.flags;
+            return surface.tiled && flags.row_pitch / 64 <= 0xff &&
+                   flag_access({flags.range, flags.row_pitch, flags.layer_stride}, plane, format.bytes, false) &&
+                   (flags.range.iova + flags.range.bytes <= surface.range.iova ||
+                    surface.range.iova + surface.range.bytes <= flags.range.iova);
+        };
+        if (!valid(source, source_width, source_height) ||
+            !valid(destination, dst.x + dst.width, dst.y + dst.height))
+            return {BuildError::InvalidSurface, {}};
+    }
 
-    const auto valid = [&](const Surface& surface, uint32_t width, uint32_t height) {
-        const Pass plane{.width = width, .height = height};
-        if (!surface_access(surface, plane, 0, format.bytes, false))
-            return false;
-        if (!surface.flags)
-            return true;
-        const auto& flags = *surface.flags;
-        return surface.tiled && flags.row_pitch / 64 <= 0xff &&
-               flag_access({flags.range, flags.row_pitch, flags.layer_stride}, plane, format.bytes, false) &&
-               (flags.range.iova + flags.range.bytes <= surface.range.iova ||
-                surface.range.iova + surface.range.bytes <= flags.range.iova);
-    };
-    if (!valid(source, source_width, source_height) ||
-        !valid(destination, dst.x + dst.width, dst.y + dst.height))
-        return {BuildError::InvalidSurface, {}};
-
-    const auto ifmt = !format.integer() ? R2D_UNORM8 :
-        format.bytes == format.channels ? R2D_INT8 :
-        format.bytes == 2 * format.channels ? R2D_INT16 : R2D_INT32;
-    const auto type = format.numeric == tex::Numeric::Sint ? OUTPUT_IFMT_2D_SINT :
-                      format.numeric == tex::Numeric::Uint ? OUTPUT_IFMT_2D_UINT : OUTPUT_IFMT_2D_FLOAT;
-    const auto fmt = a6xx_format(format.hw_format);
-    const auto swap = [&](const Surface& surface) { return surface.tiled ? WZYX : a3xx_color_swap(format.swap); };
     CommandStream result;
     Writer out(result.words, max_pm4_ib_words);
     disable_binning(out);
     result.thread_select_words = result.words.size();
     begin_pass(out, *carve);
-    out.reg(GRAS_A2D_DEST_TL(A8XX, .x = dst.x, .y = dst.y));
-    out.reg(GRAS_A2D_DEST_BR(A8XX, .x = dst.x + dst.width - 1, .y = dst.y + dst.height - 1));
-    out.reg(GRAS_A2D_SRC_XMIN(A8XX, int32_t(src.x)));
-    out.reg(GRAS_A2D_SRC_XMAX(A8XX, int32_t(src.x + src.width - 1)));
-    out.reg(GRAS_A2D_SRC_YMIN(A8XX, int32_t(src.y)));
-    out.reg(GRAS_A2D_SRC_YMAX(A8XX, int32_t(src.y + src.height - 1)));
-    out.reg(A6XX_RB_A2D_PIXEL_CNTL(.pixel_op = PIXEL_OP_DISABLED));
-    out.reg(A6XX_RB_A2D_BLT_CNTL(.color_format = fmt, .mask = 15, .ifmt = ifmt));
-    out.reg(GRAS_A2D_BLT_CNTL(A8XX, .color_format = fmt, .mask = 15, .ifmt = ifmt));
-    out.reg(TPL1_A2D_BLT_CNTL(A8XX, .type = A6XX_TEX_2D));
-    out.reg(SP_A2D_OUTPUT_INFO(A8XX, .ifmt_type = type, .color_format = fmt, .mask = 15));
-    out.reg(TPL1_A2D_SRC_TEXTURE_INFO(A8XX, .color_format = fmt,
-        .tile_mode = source.tiled ? TILE6_3 : TILE6_LINEAR, .color_swap = swap(source),
-        .flags = source.flags.has_value(), .unk20 = true, .unk22 = true));
-    out.reg(TPL1_A2D_SRC_TEXTURE_SIZE(A8XX, .width = source_width, .height = source_height));
-    out.registers(__TPL1_A2D_SRC_TEXTURE_BASE<A8XX>({}).reg, {lo(source.range.iova), hi(source.range.iova)});
-    out.reg(TPL1_A2D_SRC_TEXTURE_PITCH(A8XX, .pitch = source.row_pitch));
-    out.reg(A6XX_RB_A2D_DEST_BUFFER_INFO(.color_format = fmt,
-        .tile_mode = destination.tiled ? TILE6_3 : TILE6_LINEAR, .color_swap = swap(destination),
-        .flags = destination.flags.has_value()));
-    out.registers(REG_A6XX_RB_A2D_DEST_BUFFER_BASE, {lo(destination.range.iova), hi(destination.range.iova)});
-    out.reg(A6XX_RB_A2D_DEST_BUFFER_PITCH(destination.row_pitch));
-    const auto flags = [&](uint32_t reg, const Surface& surface) {
-        const auto meta = surface.flags.value_or(tiler::FlagSurface{});
-        out.registers(reg, {lo(meta.range.iova), hi(meta.range.iova), meta.row_pitch / 64});
-    };
-    flags(__TPL1_A2D_SRC_TEXTURE_FLAG_BASE<A8XX>({}).reg, source);
-    flags(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, destination);
-    out.packet(CP_BLIT, {CP_BLIT_0_OP(BLIT_OP_SCALE)});
-    out.event(CCU_RESOLVE_CLEAN);
+    for (size_t index = 0; index < copies.size(); ++index) {
+        const auto& [source, src, destination, dst, source_width, source_height, info, after_previous] = copies[index];
+        const auto& format = *info;
+        if (index && after_previous) {
+            // tu_copy_image_to_image's staging step: publish the earlier copy's writes and
+            // drop stale source lines before the 2D engine samples the same memory.
+            out.event(CCU_CLEAN_COLOR);
+            out.event(CCU_INVALIDATE_COLOR);
+            out.event(CACHE_CLEAN);
+            out.event(CACHE_INVALIDATE7);
+            out.packet(CP_WAIT_FOR_IDLE);
+        }
+        const auto ifmt = !format.integer() ? R2D_UNORM8 :
+            format.bytes == format.channels ? R2D_INT8 :
+            format.bytes == 2 * format.channels ? R2D_INT16 : R2D_INT32;
+        const auto type = format.numeric == tex::Numeric::Sint ? OUTPUT_IFMT_2D_SINT :
+                          format.integer() ? OUTPUT_IFMT_2D_UINT : OUTPUT_IFMT_2D_FLOAT;
+        const auto fmt = a6xx_format(format.hw_format);
+        const auto swap = [&](const Surface& surface) { return surface.tiled ? WZYX : a3xx_color_swap(format.swap); };
+        out.reg(GRAS_A2D_DEST_TL(A8XX, .x = dst.x, .y = dst.y));
+        out.reg(GRAS_A2D_DEST_BR(A8XX, .x = dst.x + dst.width - 1, .y = dst.y + dst.height - 1));
+        out.reg(GRAS_A2D_SRC_XMIN(A8XX, int32_t(src.x)));
+        out.reg(GRAS_A2D_SRC_XMAX(A8XX, int32_t(src.x + src.width - 1)));
+        out.reg(GRAS_A2D_SRC_YMIN(A8XX, int32_t(src.y)));
+        out.reg(GRAS_A2D_SRC_YMAX(A8XX, int32_t(src.y + src.height - 1)));
+        out.reg(A6XX_RB_A2D_PIXEL_CNTL(.pixel_op = PIXEL_OP_DISABLED));
+        out.reg(A6XX_RB_A2D_BLT_CNTL(.color_format = fmt, .mask = 15, .ifmt = ifmt));
+        out.reg(GRAS_A2D_BLT_CNTL(A8XX, .color_format = fmt, .mask = 15, .ifmt = ifmt));
+        out.reg(TPL1_A2D_BLT_CNTL(A8XX, .type = A6XX_TEX_2D));
+        out.reg(SP_A2D_OUTPUT_INFO(A8XX, .ifmt_type = type, .color_format = fmt, .mask = 15));
+        out.reg(TPL1_A2D_SRC_TEXTURE_INFO(A8XX, .color_format = fmt,
+            .tile_mode = source.tiled ? TILE6_3 : TILE6_LINEAR, .color_swap = swap(source),
+            .flags = source.flags.has_value(), .unk20 = true, .unk22 = true));
+        out.reg(TPL1_A2D_SRC_TEXTURE_SIZE(A8XX, .width = source_width, .height = source_height));
+        out.registers(__TPL1_A2D_SRC_TEXTURE_BASE<A8XX>({}).reg, {lo(source.range.iova), hi(source.range.iova)});
+        out.reg(TPL1_A2D_SRC_TEXTURE_PITCH(A8XX, .pitch = source.row_pitch));
+        out.reg(A6XX_RB_A2D_DEST_BUFFER_INFO(.color_format = fmt,
+            .tile_mode = destination.tiled ? TILE6_3 : TILE6_LINEAR, .color_swap = swap(destination),
+            .flags = destination.flags.has_value()));
+        out.registers(REG_A6XX_RB_A2D_DEST_BUFFER_BASE, {lo(destination.range.iova), hi(destination.range.iova)});
+        out.reg(A6XX_RB_A2D_DEST_BUFFER_PITCH(destination.row_pitch));
+        const auto flags = [&](uint32_t reg, const Surface& surface) {
+            const auto meta = surface.flags.value_or(tiler::FlagSurface{});
+            out.registers(reg, {lo(meta.range.iova), hi(meta.range.iova), meta.row_pitch / 64});
+        };
+        flags(__TPL1_A2D_SRC_TEXTURE_FLAG_BASE<A8XX>({}).reg, source);
+        flags(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, destination);
+        out.packet(CP_BLIT, {CP_BLIT_0_OP(BLIT_OP_SCALE)});
+        out.event(CCU_RESOLVE_CLEAN);
+    }
     end_pass(out);
+    if (out.full())
+        return {BuildError::CommandTooLarge, {}};
     return result;
 }
 

@@ -3,6 +3,8 @@
 
 #include "../tiler/DirectGmemTiler.hpp"
 
+#include <span>
+
 namespace piano::a830::tex { struct FormatInfo; }
 
 namespace piano::a830::sysmem {
@@ -62,10 +64,34 @@ struct CommandStream {
 // An opaque draw IB can have non-raster side effects in such an area.
 CommandStream build(const tiler::Pass& pass, const Resources& resources);
 
-// Copy a single-sample color rectangle between non-overlapping allocations.
-CommandStream copy_color(const tiler::Surface& source, tiler::Rect src,
-                         const tiler::Surface& destination, tiler::Rect dst,
-                         uint32_t source_width, uint32_t source_height,
-                         const tex::FormatInfo& format, uint32_t gmem_capacity);
+// One 2D-engine (A2D) rectangle copy between non-overlapping allocations, without numeric
+// conversion. A surface with UBWC flags needs its own format (tex::ubwc_transfer_format: the
+// compressor depends on it). Any other surface may be copied through the unsigned format of its
+// bytes per pixel (tex::copy_format), which moves the bits of every format, including a sample-
+// interleaved MSAA block as one wide pixel (FDL stores those with cpp = bytes x samples).
+struct ColorCopy {
+    tiler::Surface source;
+    tiler::Rect src;
+    tiler::Surface destination;
+    tiler::Rect dst;
+    uint32_t source_width = 0, source_height = 0;
+    const tex::FormatInfo* format = nullptr;
+    // The source was written by an earlier copy of the same stream: clean and invalidate the
+    // caches and wait for idle before reading it (tu_copy_image_to_image's staging step).
+    bool after_previous = false;
+};
+
+// One BR-only stream for the copies in order: a single cache flush and wait on entry and on exit,
+// so the stream is self-contained and may share a kernel job with the work around it.
+CommandStream copy_colors(std::span<const ColorCopy> copies, uint32_t gmem_capacity);
+
+inline CommandStream copy_color(const tiler::Surface& source, tiler::Rect src,
+                                const tiler::Surface& destination, tiler::Rect dst,
+                                uint32_t source_width, uint32_t source_height,
+                                const tex::FormatInfo& format, uint32_t gmem_capacity)
+{
+    const ColorCopy copy{source, src, destination, dst, source_width, source_height, &format};
+    return copy_colors(std::span(&copy, 1), gmem_capacity);
+}
 
 } // namespace piano::a830::sysmem
