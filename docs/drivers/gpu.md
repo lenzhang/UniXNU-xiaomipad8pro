@@ -313,12 +313,22 @@ and a walk through System Settings was refused 29 times (W-091). Now (`NativeAdr
 - **Jobs in flight belong to the ring**, not to a place. A connection's first job takes any free slot of a pool (one of them is
   WindowServer's); a submit that finds none free waits inside the call.
 - **At the limit** an open answers `kIOReturnNoResources`, and the driver's log gets `open refused: <process>[pid] -> ...: every place
-  of the GPU address space is taken` (the first ones of a process, then every tenfold). Kernel memory normally ends first; that open
-  answers `kIOReturnNoMemory`, logged the same way.
+  of the GPU address space is taken` (the first ones of a process, then every tenfold).
+- **The tables have a budget** (`NativeAdrenoTableBudget.h`, W-091 review): what the driver wires for its own bookkeeping of
+  connections is charged before it is allocated and given back when it is freed: per connection its user client, core box and lock
+  (8,984 bytes), its object table (312 bytes an entry, 256 a block), handle index and CPU view table; and the registry with the per-place
+  and per-name tables. The budget is 1/64 of `max_mem`, 256 MiB with 16 GiB. A refusal answers `kIOReturnNoResources` (an open: mount
+  failure 5; a BO: the `Objects` refusal), counts in `tables-refused`, and logs `tables: <process>[pid] refused <n> bytes: <used> of
+  <limit> KiB in use, <count> refusals` (the first, then at most one every 10 s). A full connection (16384 objects) holds about 5.9 MB,
+  one with up to 256 objects about 98 KB, an empty one 9.5 KB; all 26213 places' own tables 40 MB. So with 16 GiB the budget ends
+  before the places do: about 2,700 connections with objects, or 45 full ones. A BoAlloc or BoImport that fails takes no table entry:
+  its entry goes back where it came from (before, each failed import took a new one, up to the whole 5 MB table).
 - **Read it** (any user): `sysctl machdep.piano_gpu_places` answers `live= orphans= peak= refused= limit= backed= input-bits=
-  window-MiB= tables-KiB=`. An orphan is a closed connection whose jobs still drain; it keeps its place until they have.
+  window-MiB= tables-KiB= tables-limit-KiB= tables-peak-KiB= tables-refused=`; the `tables` figures are the budget's (also the GPU row's
+  `tables` column of `machdep.piano_mem`). An orphan is a closed connection whose jobs still drain; it keeps its place and its charge
+  until they have.
 - **Host tests**: `test_places` (500 connections in random order, every place and one more, clients that die with a job in the CP,
-  threads under ThreadSanitizer), `test_vamap`, `test_gpuinput48`. **Not yet run on the tablet**: the four-level walk (T0SZ 16) and
+  failed imports and allocations in a loop, connections up to a lowered table budget and one more, threads under ThreadSanitizer), `test_vamap`, `test_gpuinput48`. **Not yet run on the tablet**: the four-level walk (T0SZ 16) and
   addresses above 2^39.
 
 ### 7. Kernel archive / component
