@@ -681,6 +681,14 @@ CommandStream build(const Pass& pass, const Resources& resources)
     if (result.error != BuildError::None)
         return result;
 
+    // A binned stream's visibility belongs to one binning pass over every tile.
+    const bool partial = resources.partial_tiles && !layout->hw_binning;
+    if (resources.first_tile && (!partial || resources.first_tile >= layout->tiles_x * layout->tiles_y)) {
+        result.error = BuildError::InvalidPass;
+        return result;
+    }
+    const uint32_t word_limit = resources.max_words ? std::min(resources.max_words, max_ib_words) : max_ib_words;
+
     Writer out(result.words);
     out.packet(CP_THREAD_CONTROL, {CP_SET_THREAD_BR | CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE});
     result.thread_select_words = result.words.size();
@@ -699,13 +707,19 @@ CommandStream build(const Pass& pass, const Resources& resources)
         binning_pass(out, pass, *layout, resources, *vsc, result.lrz_patches);
     set_attachments(out, pass, *layout);
 
-    for (uint32_t y = 0; y < layout->tiles_y; ++y) {
+    uint32_t emitted = 0;
+    for (uint32_t y = 0; y < layout->tiles_y && !result.next_tile; ++y) {
         for (uint32_t x = 0; x < layout->tiles_x; ++x) {
+            const uint32_t index = y * layout->tiles_x + x;
+            if (index < resources.first_tile)
+                continue;
             const Rect tile{x * layout->tile_width, y * layout->tile_height,
                             layout->tile_width, layout->tile_height};
             const auto region = intersect(area(pass), tile);
             if (!region.width || !region.height)
                 continue;
+            const size_t tile_start = result.words.size();
+            const auto events = result.transfer_events, bytes = result.transfer_bytes;
             uint32_t pipe = 0, slot = 0;
             select_tile(out, *layout, region, x, y, binned ? &*vsc : nullptr, pipe, slot,
                         lrz_layout.has_value(), result.lrz_patches);
@@ -731,11 +745,22 @@ CommandStream build(const Pass& pass, const Resources& resources)
             }
             out.packet(CP_WAIT_FOR_IDLE);
             out.marker(RM6_BIN_RENDER_END);
-            if (result.words.size() > max_ib_words - 7) {
+            // Seven words close the pass (tu6_tile_render_end below).
+            if (result.words.size() > word_limit - 7) {
+                if (partial && emitted) {
+                    // Each tile loads, renders and stores (or resolves) on its own,
+                    // so the next stream starts here and every tile runs once.
+                    result.words.resize(tile_start);
+                    result.transfer_events = events;
+                    result.transfer_bytes = bytes;
+                    result.next_tile = index;
+                    break;
+                }
                 result.words.clear();
                 result.error = BuildError::CommandTooLarge;
                 return result;
             }
+            ++emitted;
         }
     }
     if (lrz_layout) {

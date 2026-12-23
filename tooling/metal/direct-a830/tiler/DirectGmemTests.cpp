@@ -864,6 +864,68 @@ void simulation()
     }
 }
 
+// An unbinned pass whose tiles outgrow one IB1 continues in further streams
+// of whole tiles (W-158 review P1-3): the memoryless 16000x16000 RGBA8 8x
+// clear + resolve has 10,500 tiles of about 100 words each.
+void partial()
+{
+    Pass pass{.width = 16000, .height = 16000, .samples = 8};
+    pass.colors[0] = Attachment{.format = Format::RGBA8, .load = LoadAction::Clear,
+                                .store = StoreAction::MultisampleResolve,
+                                .resolve = surface(1, 16000 * 4, 16000, base + 0x100000000), .clear = {1, 2, 3, 4}};
+    const auto layout = plan(pass);
+    check(layout && !layout->use_sysmem && !layout->hw_binning, "16000x16000 8x plans unbinned GMEM");
+    const uint32_t total = layout->tiles_x * layout->tiles_y;
+    const auto whole = build(pass, {});
+    check(whole.error == BuildError::CommandTooLarge && whole.words.empty(), "one IB1 cannot hold every 8x tile");
+
+    const auto cover = [&](const Pass& p, const Plan& l, Resources r, uint32_t limit) {
+        std::vector<unsigned> seen(l.tiles_x * l.tiles_y);
+        uint32_t streams = 0;
+        do {
+            const auto stream = build(p, r);
+            check(stream.error == BuildError::None && !stream.words.empty() && stream.words.size() <= limit,
+                  "each partial stream is a whole pass within the IB budget");
+            check(!stream.next_tile || stream.next_tile > r.first_tile, "a partial stream emits at least one tile");
+            const auto run = decode(stream.words, stream.layout, r);
+            for (const auto& tile : run.tiles) {
+                const uint32_t index = tile.y / l.tile_height * l.tiles_x + tile.x / l.tile_width;
+                check(index >= r.first_tile && (!stream.next_tile || index < stream.next_tile),
+                      "a stream covers exactly its tile range");
+                ++seen[index];
+                check(tile.before_draw.size() == 1 && tile.before_draw[0].type == 2 &&
+                      tile.after_draw.size() == 1 && tile.after_draw[0].gmem_samples == 8 &&
+                      tile.after_draw[0].sys_samples == 1 &&
+                      tile.after_draw[0].address == p.colors[0]->resolve.range.iova,
+                      "every tile clears and resolves its eight samples once");
+            }
+            r.first_tile = stream.next_tile;
+            ++streams;
+        } while (r.first_tile);
+        check(std::ranges::all_of(seen, [](unsigned n) { return n == 1; }), "the streams cover each tile once");
+        return streams;
+    };
+    const uint32_t streams = cover(pass, *layout, {.partial_tiles = true}, 0xfffff);
+    check(streams == 2, "10,500 clear + resolve tiles need two IB1 streams");
+    // A smaller budget partitions the same way; a binned pass stays one stream.
+    Pass panel = pass;
+    panel.width = 3200;
+    panel.height = 2136;
+    const auto panel_plan = plan(panel);
+    check(cover(panel, *panel_plan, {.partial_tiles = true, .max_words = 4096}, 4096) > 1,
+          "a caller budget below the IB1 limit splits the tiles");
+    Resources binned = resources();
+    binned.partial_tiles = true;
+    binned.first_tile = 1;
+    check(build(fixture(), binned).error == BuildError::InvalidPass, "a binned stream cannot start mid-pass");
+    binned.first_tile = 0;
+    const auto one = build(fixture(), binned);
+    check(one.error == BuildError::None && one.next_tile == 0, "a binned stream covers every tile");
+    Resources beyond{.partial_tiles = true, .first_tile = total};
+    check(build(pass, beyond).error == BuildError::InvalidPass, "a first tile past the last is refused");
+    std::cout << "partial: " << total << " tiles in " << streams << " streams\n";
+}
+
 void invalid()
 {
     const auto initial = fixture();
@@ -982,6 +1044,7 @@ int main(int argc, char** argv)
         else if (name == "packets") packets();
         else if (name == "simulation") simulation();
         else if (name == "invalid") invalid();
+        else if (name == "partial") partial();
         else if (name == "mutations") mutations();
         else throw std::runtime_error("unknown GMEM test scenario");
         std::cout << name << ": " << checks << " checks passed\n";
