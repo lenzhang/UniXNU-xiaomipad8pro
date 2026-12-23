@@ -64,6 +64,10 @@
 //    pixel, in the field's quarters of a pixel (radix 2), as Turnip writes
 //    line.width / 2; RECTANGULAR lines then cover each pixel centre within
 //    half a pixel of the line.
+//  * Rasterization stream: the rasterizer group writes VPC_RAST_STREAM_CNTL
+//    (stream 0, DISCARD clear) on every draw, as Turnip's tu6_emit_rast does
+//    for a rasterizing pipeline, so a draw never inherits the value another
+//    process or pipeline left in the register.
 
 #include <array>
 #include <cstdint>
@@ -289,7 +293,7 @@ FormatInfo format_info(PixelFormat format);
 const char* format_name(PixelFormat format);
 
 enum RopGroup : uint32_t {
-    kRopRasterizer = 1u << 0,     // GRAS_SU_CNTL, GRAS_CL_CNTL, polygon mode, bias, MSAA, point size
+    kRopRasterizer = 1u << 0,     // GRAS_SU_CNTL, GRAS_CL_CNTL, polygon mode, bias, MSAA, point size, stream
     kRopViewport = 1u << 1,       // GRAS_CL_VIEWPORT, viewport scissor, z clamps, guardband
     kRopScissor = 1u << 2,        // GRAS_SC_SCREEN_SCISSOR
     kRopDepthStencil = 1u << 3,   // RB_DEPTH_CNTL, RB_STENCIL_CNTL, masks, depth plane
