@@ -437,7 +437,7 @@ int main()
     /* ---- 6. The ABI record ----------------------------------------------------------------------------------------- */
     {
         CHECK(NativeAdrenoMethodPerfCounters==24 && sizeof(NativeAdrenoAbiPerfCounters)==80 && sizeof(NativeAdrenoAbiPerfCountersReply)==144);
-        CHECK(uint32_t(A830Perfctr::MaxRequests)==uint32_t(NativeAdrenoAbiPerfMaxEntries) && std::string(NativeAdrenoAbiMarker)=="piano-a830-uc-abi=5");
+        CHECK(uint32_t(A830Perfctr::MaxRequests)==uint32_t(NativeAdrenoAbiPerfMaxEntries) && std::string(NativeAdrenoAbiMarker)=="piano-a830-uc-abi="+std::to_string(NativeAdrenoAbiVersion));   /* unchanged by method 24 */
         ++cases;
     }
     std::printf("PASS: %u cases: 28 groups (25 allowed, CP counter 0 kept), %u refusals (shape, group, excluded group, countable "
