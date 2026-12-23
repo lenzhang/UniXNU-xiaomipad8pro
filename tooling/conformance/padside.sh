@@ -38,6 +38,15 @@ guipids() { echo "ws=$(/usr/bin/pgrep -x WindowServer | /usr/bin/head -1) dock=$
 safe() { [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]] || die "bad name '$1'"; }
 safesub() { [[ "$1" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)?$ && ! "$1" =~ (^|/)\.\.?(/|$) ]] || die "bad path '$1'"; }
 fsize() { local s=0 f; for f in "$@"; do [ -f "$f" ] && s=$((s + $(/usr/bin/stat -f %z "$f"))); done; echo $s; }
+# emit FILE LIMIT: the file, or its first 3/4 and last 1/4 of LIMIT bytes with a "@@TRUNCATED N bytes" line between (a
+# result line printed last survives), always ending in a newline (so the next marker line starts a line)
+emit() {
+  local f=$1 lim=$2 n; n=$(fsize "$f")
+  if [ "$n" -le "$lim" ]; then /bin/cat "$f"
+  else /usr/bin/head -c $((lim * 3 / 4)) "$f"; printf '\n@@TRUNCATED %s bytes\n' "$n"; /usr/bin/tail -c $((lim / 4)) "$f"; fi
+  if [ "$n" -gt 0 ] && [ -n "$(/usr/bin/tail -c 1 "$f")" ]; then echo; fi
+  return 0
+}
 
 # watch OUT ERR STALL TOTAL argv...: runs argv in its own process group; sets RC and WD ("" | stall | total)
 watch() {
@@ -115,7 +124,7 @@ shard)
       echo "@@CASE $NAME" >> "$SD.out"
       set -f; CA=($CARGS); set +f
       watch "$SD.c.out" "$SD.c.err" 0 "$CTO" /usr/bin/env ${ENVV[@]+"${ENVV[@]}"} "$PROG" ${ARGS[@]+"${ARGS[@]}"} ${CA[@]+"${CA[@]}"}
-      /usr/bin/head -c 65536 "$SD.c.out" >> "$SD.out"; /usr/bin/head -c 16384 "$SD.c.err" >> "$SD.err"
+      emit "$SD.c.out" 65536 >> "$SD.out"; emit "$SD.c.err" 16384 >> "$SD.err"
       echo "@@END $NAME rc=$RC wd=${WD:-none}" >> "$SD.out"
       if [ "$STO" -gt 0 ] && [ $(($(/bin/date +%s) - T0)) -ge "$STO" ]; then WD=total; break; fi
     done < "$SD.cases"
@@ -159,7 +168,7 @@ logwin)
 fetch)
   ROOT=${1:?} RUN=${2:?} SHARD=${3:?}; safe "$RUN"; safe "$SHARD"
   cd "$ROOT/runs/$RUN" || die "no run"
-  /usr/bin/tar cf - $(/bin/ls -d "$SHARD".* 2>/dev/null)
+  COPYFILE_DISABLE=1 /usr/bin/tar cf - $(/bin/ls -d "$SHARD".* 2>/dev/null)   # no ._ AppleDouble members
   ;;
 sums)
   ROOT=${1:?} SUB=${2:?}; safesub "$SUB"

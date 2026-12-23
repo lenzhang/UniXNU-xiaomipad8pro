@@ -37,6 +37,10 @@ static int behave(const char *name) {
   const char *b = body(name);
   int pad = is_pad();
   if (starts(b, "Poison")) { poisoned = 1; return 0; }
+  if (starts(b, "Big")) {  // piglit-style chatter far over padside's 64 KB per case; the result comes last
+    for (int i = 0; i < 4000; i++) printf("Testing subcase %d of a long run, with the chatter of a big test\n", i);
+    return starts(b + 3, "Skip") ? 2 : starts(b + 3, "Fail") ? 1 : 0;
+  }
   if (starts(b, "PadAfter")) return pad && poisoned ? 1 : 0;
   if (starts(b, "PadFail")) return pad ? 1 : 0;
   if (starts(b, "PadSkip")) return pad ? 2 : 0;
@@ -101,7 +105,8 @@ int main(int argc, char **argv) {
   }
   if (argc >= 3 && !strcmp(argv[1], "--one")) {
     int r = behave(argv[2]);
-    printf("PIGLIT: {\"result\": \"%s\" }\n", r == 0 ? "pass" : r == 2 ? "skip" : "fail");
+    printf("PIGLIT: {\"result\": \"%s\" }%s", r == 0 ? "pass" : r == 2 ? "skip" : "fail",
+           strstr(argv[2], "NoNL") ? "" : "\n");  // NoNL: no final newline
     return r == 1 ? 1 : 0;
   }
   if (argc >= 2 && !strcmp(argv[1], "--matrix-list")) {

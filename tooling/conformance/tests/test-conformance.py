@@ -376,6 +376,29 @@ class OtherKinds(Base):
         self.assertEqual(r['Fake.Hang1'], 'timeout')
         self.assertEqual(len(r), len(CASES))
 
+    def test_percase_big_output(self):
+        """a case over the 64 KB per-case cap keeps its last lines (the result); output without a final newline does not
+        swallow the END marker; every case is recorded once"""
+        names = ['Fake.BigSkip1', 'Fake.PassNoNL1', 'Fake.BigFail1', 'Fake.Pass1', 'Fake.BigPass1']
+        (self.bin / 'big.tsv').write_text(''.join(f'{c}\t--one {c}\n' for c in names))
+        spec = {'name': 'fake-big', 'kind': 'percase', 'bundle': 'fake', 'program': 'fake_suite', 'list_file': 'big.tsv',
+                'shard_size': 5, 'case_timeout': 5}
+        sp = self.tmp / 'big.json'
+        sp.write_text(json.dumps(spec))
+        d = self.tmp / 'big'
+        self.cli('run', '--suite', sp, '--target', 'mac', '--run-dir', d, '--bin-root', self.tmp / 'bin', check=0)
+        r = {k: v['status'] for k, v in self.results(d).items()}
+        self.assertEqual(r, {'Fake.BigSkip1': 'skip', 'Fake.PassNoNL1': 'pass', 'Fake.BigFail1': 'fail', 'Fake.Pass1': 'pass',
+                             'Fake.BigPass1': 'pass'})
+        sh = sorted((d / 'shards').iterdir())[0]
+        self.assertEqual([f.name for f in sh.iterdir() if f.name.startswith('._')], [], 'no AppleDouble members in the fetch')
+        out = (sh / f'{sh.name}.out').read_text()
+        self.assertEqual(out.count('@@TRUNCATED'), 3)
+        self.assertEqual(len([ln for ln in out.splitlines() if ln.startswith('@@END ')]), len(names))
+        glued = 'Testing glCal@@END spec@x y rc=1 wd=none'   # what the older padside wrote
+        res, cur, _ = cf.parse_percase_run('@@CASE spec@x y\n' + glued + '\n', {})
+        self.assertEqual((res['spec@x y']['status'], cur), ('fail', None))
+
     def test_matrix_pixels(self):
         spec = {'name': 'fake-matrix', 'kind': 'matrix', 'bundle': 'fake', 'program': 'fake_suite',
                 'list_args': ['--matrix-list'], 'run_args': ['--matrix', '__CASEFILE__', '__SHARDDIR__'],

@@ -292,8 +292,11 @@ def parse_percase_run(out, rules):
         if ln.startswith('@@CASE '):
             cur, buf = ln[7:].strip(), []
             continue
-        m = re.match(r'^@@END (.+) rc=(-?\d+) wd=(\w+)\s*$', ln)   # piglit names have spaces
+        # piglit names have spaces; an END glued to output without a final newline (older padside) still counts
+        m = re.search(r'@@END (.+) rc=(-?\d+) wd=(\w+)\s*$', ln)
         if m and cur == m.group(1):
+            if m.start():
+                buf.append(ln[:m.start()][:400])
             rc, wd = int(m.group(2)), m.group(3)
             text = '\n'.join(buf)
             pm = re.search(r'PIGLIT: \{"result": "(\w+)"', text)
@@ -310,7 +313,7 @@ def parse_percase_run(out, rules):
             res[cur] = {'status': st, 'ms': 0, 'rc': rc, 'detail': '\n'.join([b for b in buf if b.strip()][-6:])[:600]}
             cur = None
             continue
-        if cur is not None and len(buf) < 200:
+        if cur is not None:  # (at most 64 KB per case: padside keeps the head and the tail)
             buf.append(ln[:400])
     return res, cur, []
 
