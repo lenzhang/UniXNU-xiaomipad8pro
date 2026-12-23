@@ -576,7 +576,10 @@ CommandStream copy_colors(std::span<const ColorCopy> copies, uint32_t gmem_capac
             return {BuildError::InvalidSurface, {}};
         const auto valid = [&](const Surface& surface, uint32_t width, uint32_t height) {
             const Pass plane{.width = width, .height = height};
-            if (!surface_access(surface, plane, 0, format.bytes, false))
+            // FDL tiles R8G8 like 1-byte pixels: 128-byte pitch, 32-row alignment (fd6_layout.c).
+            const bool r8g8 = surface.tiled && format.rg8();
+            if (!surface_access(surface, plane, 0, r8g8 ? 1 : format.bytes, false) ||
+                surface.row_pitch < uint64_t(width) * format.bytes)
                 return false;
             if (!surface.flags)
                 return true;
