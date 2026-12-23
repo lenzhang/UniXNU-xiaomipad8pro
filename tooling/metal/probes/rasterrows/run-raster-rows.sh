@@ -9,6 +9,7 @@
 # each run's stderr must match RASTER_INSERT_MARK (an extended regex) or the run stops. Tablet, a not-installed
 # driver bundle for the probe only: ci-mps-probe's redirect dylib with PIANO_NAM_REDIRECT_BUNDLE=BUNDLE and
 # RASTER_INSERT_MARK='^piano-nam-redirect: '. RASTER_STDERR=FILE appends every run's stderr to FILE.
+# Each run gets RASTER_TIMEOUT seconds (default 30; perl's alarm, so a hung GPU wait ends as CRASH status=142).
 set -uo pipefail
 dir=${1:?usage: run-raster-rows.sh DIR}
 runs=0 ok=0 answer=0 wrong=0 error=0 crashed=0
@@ -17,12 +18,14 @@ trap 'rm -f "$err"' EXIT
 one() {
     local probe=$1 mode=$2 line status
     if [ -n "${RASTER_INSERT:-}" ]; then
-        line=$(DYLD_INSERT_LIBRARIES="$RASTER_INSERT" "$dir/$probe" "$mode" 2>"$err")
+        # perl is a platform binary: dyld drops DYLD_* from its environment, so perl sets the variable itself.
+        line=$(perl -e '$ENV{DYLD_INSERT_LIBRARIES} = shift; alarm shift; exec @ARGV or exit 127' \
+            "$RASTER_INSERT" "${RASTER_TIMEOUT:-30}" "$dir/$probe" "$mode" 2>"$err")
         status=$?
         grep -Eq "${RASTER_INSERT_MARK:?RASTER_INSERT_MARK is required with RASTER_INSERT}" "$err" ||
             { echo "raster-rows: $RASTER_INSERT left no mark in $probe $mode" >&2; exit 2; }
     else
-        line=$("$dir/$probe" "$mode" 2>"$err")
+        line=$(perl -e 'alarm shift; exec @ARGV or exit 127' "${RASTER_TIMEOUT:-30}" "$dir/$probe" "$mode" 2>"$err")
         status=$?
     fi
     if [ -n "${RASTER_STDERR:-}" ]; then
