@@ -45,7 +45,7 @@ static int w64(void *,size_t,uint64_t){return 0;}
 static int bar(void *){return 0;}
 static const ArmSmmu4KIo tableIo{&rec,0x40000,r32,r64,w32,w64,bar};
 static NativeAdrenoSmmuProgrammer programmer()
-{return {&rec,&tableIo,0x4C017E18,0x40000015,0x5511,claim,program,route,verify,faultStreams,disable,false};}
+{return {&rec,&tableIo,0x4C017E18,0x40000015,0x5511,claim,program,route,verify,faultStreams,disable};}
 
 int main()
 {
