@@ -46,8 +46,10 @@ static NSArray<id<MTLCounterSet>>* directCounterSets()
 // GPU writes at the start of its first IB and after the WFI + CP_BARRIER that closes its last IB
 // (GpuTiming.cpp instrument_endpoints, Turnip's tu_CmdWriteTimestamp2 sequence). A sampled pass
 // publishes those values into its slots once its work has retired (DirectPassSampling below).
-// Draw, dispatch and blit boundaries are not offered: they would need a stamp per command.
-static constexpr std::array<MTLCounterSamplingPoint, 0> directCounterSamplingPoints{};
+// Draw, dispatch and blit boundaries are not offered: they would need a WFI + CP_BARRIER + stamp per
+// command (a full drain each), and inside a GMEM pass a draw stamp is replayed per tile. The Mac
+// (M5 Pro) answers the same: stage boundary only.
+static constexpr std::array directCounterSamplingPoints{MTLCounterSamplingPointAtStageBoundary};
 
 // Slot state: never written (resolves to 0, as Metal on the Mac resolves an unwritten sample),
 // a GPU value, or a write whose GPU work failed (MTLCounterErrorValue).

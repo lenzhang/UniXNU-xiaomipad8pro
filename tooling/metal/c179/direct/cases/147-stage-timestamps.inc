@@ -50,6 +50,12 @@ static void dm147(id<MTLDevice> device, char** argv)
     for (id<MTLCounterSet> set in device.counterSets)
         if ([set.name isEqualToString:MTLCommonCounterSetTimestamp])
             timestamp = set;
+    require([device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary] &&
+            ![device supportsCounterSampling:MTLCounterSamplingPointAtDrawBoundary] &&
+            ![device supportsCounterSampling:MTLCounterSamplingPointAtDispatchBoundary] &&
+            ![device supportsCounterSampling:MTLCounterSamplingPointAtTileDispatchBoundary] &&
+            ![device supportsCounterSampling:MTLCounterSamplingPointAtBlitBoundary],
+            "dm147 stage boundary is the one sampling point, as on the Mac");
     const auto sampleBuffer = [&](NSUInteger count, MTLStorageMode mode) {
         auto* descriptor = [MTLCounterSampleBufferDescriptor new];
         descriptor.counterSet = timestamp;

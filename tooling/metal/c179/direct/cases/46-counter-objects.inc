@@ -46,6 +46,11 @@ static void dm46(id<MTLDevice> device, char** argv)
             "the Direct timestamp set contains the measured timestamp counter");
     require(![device supportsCounterSampling:(MTLCounterSamplingPoint)NSUIntegerMax],
             "unknown counter sampling point is not supported");
+    require([device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary] &&
+            ![device supportsCounterSampling:MTLCounterSamplingPointAtDrawBoundary] &&
+            ![device supportsCounterSampling:MTLCounterSamplingPointAtDispatchBoundary] &&
+            ![device supportsCounterSampling:MTLCounterSamplingPointAtBlitBoundary],
+            "stage boundary sampling only");
 
     auto descriptor = [MTLCounterSampleBufferDescriptor new];
     descriptor.counterSet = timestamp;
