@@ -14,6 +14,7 @@
 
 #include <pthread.h>
 #include <stdlib.h>
+#include <string.h>
 
 static _Thread_local uint32_t g_gfx_compile_ablate_mask = PIANO_BRSP_ABLATE_NONE;
 static pthread_rwlock_t g_gfx_ir3_compile_rwlock = PTHREAD_RWLOCK_INITIALIZER;
@@ -323,6 +324,50 @@ lower_texture(nir_builder *b, nir_instr *instr, void *state)
 }
 
 static bool
+storage_image(const struct gfx_air_resource *resource)
+{
+    return resource && (resource->kind == GFX_STORAGE_IMAGE || resource->kind == GFX_STORAGE_IMAGE_WRITE);
+}
+
+/* A storage texture's load, store and size queries read the slot's storage descriptor in the stage's
+ * bindless heap, as the compute compiler's heap images do (compiler.c lower_texture): the handle is the
+ * resource's heap entry, and ir3 emits the bindless isam / stib / resinfo from it (Turnip binds every
+ * storage image bindlessly the same way). The descriptor's extent bounds the access (Turnip's
+ * robustImageAccess, tu_device.cc:578 at ede73731, has no shader-side bounds lowering). A store needs
+ * a slot the function writes: the draw orders only those textures as written. Image atomics are not
+ * lowered here. */
+static bool
+lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *state)
+{
+    struct lowering *lower = state;
+    switch (intr->intrinsic) {
+    case nir_intrinsic_image_deref_load:
+    case nir_intrinsic_image_deref_store:
+    case nir_intrinsic_image_deref_size:
+    case nir_intrinsic_image_deref_samples:
+        break;
+    default:
+        /* Any other access through an image variable (atomics, sparse loads) stays unlowered. */
+        if (!strncmp(nir_intrinsic_infos[intr->intrinsic].name, "image_deref_", strlen("image_deref_")))
+            lower->unsupported = true;
+        return false;
+    }
+    nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+    const struct gfx_air_resource *resource = deref && deref->deref_type == nir_deref_type_var ?
+        find_resource(lower->air, deref->var->data.descriptor_set, deref->var->data.binding) : NULL;
+    if (!storage_image(resource) ||
+        (intr->intrinsic == nir_intrinsic_image_deref_store && resource->kind != GFX_STORAGE_IMAGE_WRITE)) {
+        lower->unsupported = true;
+        return false;
+    }
+    b->cursor = nir_before_instr(&intr->instr);
+    nir_def *handle = nir_bindless_resource_ir3(b, 32, nir_imm_int(b, resource->heap_index),
+                                                .desc_set = lower->heap_set);
+    nir_rewrite_image_intrinsic(intr, handle, nir_image_intrinsic_type_bindless);
+    return true;
+}
+
+static bool
 valid_variables(const nir_shader *nir, const struct gfx_air_stage *air, bool *input_attachments)
 {
     nir_foreach_variable_in_shader(var, nir) {
@@ -338,9 +383,10 @@ valid_variables(const nir_shader *nir, const struct gfx_air_stage *air, bool *in
         case nir_var_image: {
             const struct gfx_air_resource *resource =
                 find_resource(air, var->data.descriptor_set, var->data.binding);
-            if (!resource || resource->kind != GFX_INPUT_ATTACHMENT || glsl_type_is_array(var->type))
+            if (!resource || glsl_type_is_array(var->type) ||
+                (resource->kind != GFX_INPUT_ATTACHMENT && !storage_image(resource)))
                 return false;
-            *input_attachments = true;
+            *input_attachments |= resource->kind == GFX_INPUT_ATTACHMENT;
             break;
         }
         case nir_var_uniform: {
@@ -549,6 +595,7 @@ import_stage(struct gfx_native *native, enum gfx_stage stage,
     NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &mem_options);
     NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_data, nir_metadata_none, &lower);
     NIR_PASS(_, nir, nir_shader_instructions_pass, lower_texture, nir_metadata_none, &lower);
+    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_image, nir_metadata_none, &lower);
     /* Inside the driver UBO's accounting, which ir3_update_driver_ubo closes below. */
     struct amplification_temps layer = {};
     if (stage == GFX_VERTEX)
