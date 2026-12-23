@@ -13,8 +13,7 @@
 // path, the start and the end (lines, bytes, truncated) are logged (subsystem com.unixnu.piano.direct, category
 // record). The capture ends after `seconds` or at `max_mb` (`eof ... truncated=1`). Command buffers that started
 // before the end keep their lines until the end; later lines are dropped. The file is written at least every 250 ms
-// while command buffers arrive and gets its `eof` line at process exit too. Host tests set PIANO_FRONTEND_RECORD_DIR
-// to use that one directory instead.
+// while command buffers arrive and gets its `eof` line at process exit too.
 //
 // What is written: object shapes (lengths, storage options, texture type / format / size / mips / samples / usage,
 // IOSurface backing yes or no, heap sizes, pipeline attachment formats), command buffer and encoder lifecycle, pass
@@ -105,20 +104,16 @@ private:
                 c = '_';
         // /var/tmp first; then the process's own temporary directory, the one place an app sandbox (Maps) lets it
         // stat a trigger and write a file.
-        if (const char* dir = std::getenv("PIANO_FRONTEND_RECORD_DIR"); dir && *dir) {
-            directories_.push_back(dir);
-        } else {
-            directories_.push_back("/var/tmp");
-            char temp[PATH_MAX] = {};
-            const char* env = std::getenv("TMPDIR");
-            if (!(env && *env) && confstr(_CS_DARWIN_USER_TEMP_DIR, temp, sizeof(temp)) > 0)
-                env = temp;
-            std::string own = env && *env ? env : "";
-            while (own.size() > 1 && own.back() == '/')
-                own.pop_back();
-            if (!own.empty() && own != "/var/tmp" && own != "/private/var/tmp")
-                directories_.push_back(own);
-        }
+        directories_.push_back("/var/tmp");
+        char temp[PATH_MAX] = {};
+        const char* env = std::getenv("TMPDIR");
+        if (!(env && *env) && confstr(_CS_DARWIN_USER_TEMP_DIR, temp, sizeof(temp)) > 0)
+            env = temp;
+        std::string own = env && *env ? env : "";
+        while (own.size() > 1 && own.back() == '/')
+            own.pop_back();
+        if (!own.empty() && own != "/var/tmp" && own != "/private/var/tmp")
+            directories_.push_back(own);
         log_ = os_log_create("com.unixnu.piano.direct", "record");
     }
 
