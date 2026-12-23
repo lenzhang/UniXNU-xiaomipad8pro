@@ -44,7 +44,8 @@ IOReturn A830PowerState::init(const A830PowerConfig &config,const A830PowerIo &i
     if(config.slumber>A830SlumberCxKeep || !config.idleMs)return kIOReturnBadArgument;
     if(config.screenSlumber>A830SlumberCxKeep || (config.screenSlumber!=A830SlumberOff && !config.screenIdleMs))
         return kIOReturnBadArgument;
-    /* Each slumber cycle needs the whole bring-up. IFPC alone needs only scoped OOB for direct GX access. */
+    /* Each slumber cycle needs the whole bring-up. IFPC alone needs only scoped OOB for direct GX access: without it a direct
+     * GX reader could not keep GX up and would read a collapsed GX (an abort), so that binding is refused. */
     if(config.ifpc && (!ops.oobSet || !ops.oobClear))return kIOReturnBadArgument;
     const bool cycles=config.slumber!=A830SlumberOff || config.screenSlumber!=A830SlumberOff;
     if(cycles && (!ops.gmuStart || !ops.oobSet || !ops.oobClear || !ops.hfiSend || !ops.rsccSleep || !ops.cpStart ||
