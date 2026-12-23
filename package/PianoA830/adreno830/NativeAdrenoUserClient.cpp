@@ -1081,7 +1081,17 @@ IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoSubmitCommands *reques
     }
 #endif
     if(status)return status;
+#ifdef ADRENO830_MACOS
+    if(surfaces || (surface_manifest_ && surface_complete_ && surface_write_count_)) {
+        uint64_t count=surface_manifest_ && surface_complete_?surface_write_count_:0;
+        for(const Entry *entry=surfaces;entry;entry=entry->next_surface)++count;
+        const uint64_t noted=NativeAdrenoSpanBegin();
+        noteSurfaces(surfaces,fence);
+        NativeAdrenoSpanEnd(NativeAdrenoSpanSurface,noted,count);
+    }
+#else
     noteSurfaces(surfaces,fence);
+#endif
     reply->fence=fence;
     return kIOReturnSuccess;
 }

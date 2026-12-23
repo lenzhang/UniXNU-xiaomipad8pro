@@ -329,7 +329,18 @@ void severalSurfaces()
     for(unsigned i=0;i<4;++i)s[i]=hostSurfaces.create(20+i,{TaskA,TaskB});
     Process a(TaskA,0);
     const uint64_t color=a.surface(20),depth=a.surface(21),texture=a.surface(22),fixed=a.surface(23,1);
+#ifdef ADRENO830_MACOS
+    NativeAdrenoSubmitSpanTotals before,after;
+    NativeAdrenoSpanRead(before);
+#endif
     const uint32_t f1=a.submit({{color,true},{depth,true},{texture,false}});
+#ifdef ADRENO830_MACOS
+    /* machdep.piano_adreno_submit_spans: one surface span for the submit; the complete manifest's two writes and the three pinned
+     * surfaces are five submitted() notes. */
+    NativeAdrenoSpanRead(after);
+    EXPECT(after.calls[NativeAdrenoSpanSurface]-before.calls[NativeAdrenoSpanSurface]==1 &&
+           after.items[NativeAdrenoSpanSurface]-before.items[NativeAdrenoSpanSurface]==5);
+#endif
     EXPECT(s[0]->current && s[1]->current && !s[2]->current);
     {
         EXPECT(returnsAtOnce(s[2]) && returnsAtOnce(s[3]) && returnsAtOnce(s[3],false));

@@ -540,7 +540,26 @@ int main()
         uint32_t fence=0,retry=7;
         const unsigned smmu=mf.calls,cache=fixture.cache_calls,physical=fixture.physical_calls,wptr_writes=(unsigned)cp.writes.size();
         mmio[(CB+0x618)/4]=0xffffffffu;   /* TLBIALL: must stay untouched */
+#ifdef ADRENO830_MACOS
+        /* machdep.piano_adreno_submit_spans: the submit's prepare, its one hold and the relock; nothing retired yet. */
+        NativeAdrenoSubmitSpanTotals spans0,spans1,spans2;
+        NativeAdrenoSpanRead(spans0);
+#endif
         CHECK(p.submit.submit(&buffer,1,0,&fence,&retry,5)==kIOReturnSuccess && fence==1 && retry==0);
+#ifdef ADRENO830_MACOS
+        NativeAdrenoSpanRead(spans1);
+        const auto delta=[](const NativeAdrenoSubmitSpanTotals &a,const NativeAdrenoSubmitSpanTotals &b,NativeAdrenoSubmitSpan span,
+                            uint64_t calls,uint64_t items) {
+            return b.calls[span]-a.calls[span]==calls && b.items[span]-a.items[span]==items && b.ticks[span]>=a.ticks[span];
+        };
+        CHECK(delta(spans0,spans1,NativeAdrenoSpanPrepare,1,0) && delta(spans0,spans1,NativeAdrenoSpanHold,1,1) &&
+              delta(spans0,spans1,NativeAdrenoSpanRelock,1,0));
+        CHECK(delta(spans0,spans1,NativeAdrenoSpanRelease,0,0) && delta(spans0,spans1,NativeAdrenoSpanCharge,0,0) &&
+              delta(spans0,spans1,NativeAdrenoSpanSurface,0,0));
+        /* The hold loop runs inside the prepare: its ticks never exceed the prepare's. */
+        CHECK(spans1.ticks[NativeAdrenoSpanHold]-spans0.ticks[NativeAdrenoSpanHold]<=
+              spans1.ticks[NativeAdrenoSpanPrepare]-spans0.ticks[NativeAdrenoSpanPrepare]);
+#endif
         CHECK(mf.calls==smmu && fixture.cache_calls==cache && fixture.physical_calls==physical && mmio[(CB+0x618)/4]==0xffffffffu);
         CHECK(cp.writes.size()==wptr_writes+1 && cp.writes.back()==0x0807);
         const uint32_t ib=NativeAdrenoRingPrologueWords+NativeAdrenoRingResetWords+NativeAdrenoRingBarrierWords;   /* the first submission enters a fresh context */
@@ -557,6 +576,14 @@ int main()
         complete(1,cp.regs[0x0807]);
         CHECK(p.submit.completed(1) && p.submit.wait(1,&ringclock,1000)==kIOReturnSuccess);
         CHECK(p.submit.outstanding()==0 && p.submit.stats().completed==1);
+#ifdef ADRENO830_MACOS
+        /* The waiter retired its own job: one release of its one pin, the relock after it, one W-097 charge; no new submit span. */
+        NativeAdrenoSpanRead(spans2);
+        CHECK(delta(spans1,spans2,NativeAdrenoSpanRelease,1,1) && delta(spans1,spans2,NativeAdrenoSpanReleaseRelock,1,0) &&
+              delta(spans1,spans2,NativeAdrenoSpanCharge,1,0) && delta(spans1,spans2,NativeAdrenoSpanPrepare,0,0));
+        for(unsigned span=0;span<NativeAdrenoSpans;++span)CHECK(NativeAdrenoSpanName(span));
+        CHECK(!NativeAdrenoSpanName(NativeAdrenoSpans) && std::string(NativeAdrenoSpanName(NativeAdrenoSpanReleaseRelock))=="release_relock");
+#endif
         CHECK(p.object.deviceReferences()==1 && p.submit.stats().references_retired==1 && p.vm.idle(p.handle));
         CHECK(p.submit.wait(1,&ringclock,1000)==kIOReturnSuccess); /* retired job: the CP passed it */
         CHECK(p.submit.wait(2,&ringclock,1000)==kIOReturnBadArgument); /* never submitted */
