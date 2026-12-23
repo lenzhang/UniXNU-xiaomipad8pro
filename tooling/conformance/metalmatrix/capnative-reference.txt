@@ -1,4 +1,4 @@
-# capnative probe rows: reference = name=Apple M5 Pro, macOS 27.2.1, MTL_DEBUG_LAYER=1, 2026-12-23 (cap.cubic.astc* 2026-12-24)
+# capnative probe rows: reference = name=Apple M5 Pro, macOS 27.2.1, MTL_DEBUG_LAYER=1, 2026-12-23 (cap.cubic.astc*, cap.cubic.argpair 2026-12-24)
 # id status w h tol hash (mtlmatrix --run; compare readbacks with conformance.py; the tablet must match before an answer flips)
 cap.vol.bc1.sample status=ok w=468 h=1 tol=f32:0.00588235:0 hash=7d26b8cd440f83a8
 cap.vol.bc1.copy status=ok w=8 h=1 tol=f32:0:0 hash=d6d5be43eee7a95b
@@ -32,4 +32,5 @@ cap.cubic.rgba8.linear status=ok w=1024 h=1 tol=f32:0.01:0 hash=fc0d03e3b8be86d3
 cap.cubic.astchdr.2d status=ok w=4096 h=1 tol=f32:0.01:0 hash=9efe5e200fd49150
 cap.cubic.astchdr.linear status=ok w=4096 h=1 tol=f32:0.01:0 hash=ecd476ff533859c3
 cap.cubic.astcldr.2d status=ok w=4096 h=1 tol=f32:0.01:0 hash=42420f1415018cf8
+cap.cubic.argpair status=ok w=2048 h=1 tol=f32:0.01:0 hash=6390c77a1b1c561f
 cap.featureset.agree status=ok w=22 h=1 tol=f32:0:0 hash=aa0913f0d09b0273

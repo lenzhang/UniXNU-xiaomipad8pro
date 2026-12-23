@@ -21,7 +21,8 @@
 //   cap.featureset.agree   WI-F6: every legacy feature set answers as its family does (1 per set where they agree).
 //   cap.cubic.*            WI-F3: the cubic filter (raw value 2) magnifying an impulse texture: 2D RGBA8 and RGBA16Float
 //                          (Catmull-Rom on the Mac), R32Float (bilinear on the Mac), a 3D view, and a linear control;
-//                          ASTC 4x4 HDR (Catmull-Rom on the Mac, M5 Pro 12-24) with its linear control, and ASTC LDR.
+//                          ASTC 4x4 HDR (Catmull-Rom on the Mac, M5 Pro 12-24) with its linear control, and ASTC LDR;
+//                          argpair: an RGBA8 and an R32Float argument-buffer image through one cubic sampler in one draw.
 
 #import <QuartzCore/CAMetalLayer.h>
 #import <objc/message.h>
@@ -481,6 +482,72 @@ static void famCapNative(void) {
       });
     }
   }
+
+  // ---- WI-F3 per sampled pair (review 12-24 P1-2): two argument-buffer images, the RGBA8 and the R32Float impulse
+  // texture above, through one cubic sampler slot in one draw: the left half samples the RGBA8 one (Catmull-Rom on the
+  // Mac), the right half the R32Float one (bilinear on the Mac). Neither may take the other's filter.
+  add(@"cap.cubic.argpair", ^NSString * {
+    static const char *src =
+        "#include <metal_stdlib>\nusing namespace metal;\n"
+        "struct V { float4 p [[position]]; float2 uv; };\n"
+        "vertex V pair_vs(uint i [[vertex_id]]) {\n"
+        "  float2 q = float2((i << 1) & 2, i & 2); V o; o.p = float4(q * 2 - 1, 0, 1); o.uv = float2(q.x, 1 - q.y); return o; }\n"
+        "struct Pair { texture2d<float> color; texture2d<float> values; };\n"
+        "fragment float4 pair_fs(V in [[stage_in]], constant Pair& p [[buffer(0)]], sampler s [[sampler(0)]]) {\n"
+        "  float2 uv = float2(fract(in.uv.x * 2), in.uv.y);\n"
+        "  float4 a = p.color.sample(s, uv), b = p.values.sample(s, uv);\n"
+        "  return in.uv.x < 0.5 ? a : float4(b.r, 0, 0, 1); }\n";
+    NSError *e = nil;
+    id<MTLLibrary> lib = [D newLibraryWithSource:@(src) options:nil error:&e];
+    if (!lib) return [NSString stringWithFormat:@"library: %@", e.localizedDescription];
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = [lib newFunctionWithName:@"pair_vs"];
+    pd.fragmentFunction = [lib newFunctionWithName:@"pair_fs"];
+    pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;
+    id<MTLRenderPipelineState> ps = [D newRenderPipelineStateWithDescriptor:pd error:&e];
+    if (!ps) return [NSString stringWithFormat:@"pipeline: %@", e.localizedDescription];
+    const int N = 8, W = 64, H = 32;
+    id<MTLTexture> img[2];
+    for (int k = 0; k < 2; k++) {
+      MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:k ? MTLPixelFormatR32Float
+                                                                                          : MTLPixelFormatRGBA8Unorm
+                                                                                   width:N height:N mipmapped:NO];
+      d.usage = MTLTextureUsageShaderRead;
+      d.storageMode = MTLStorageModeShared;
+      img[k] = [D newTextureWithDescriptor:d];
+      if (!img[k]) return @"unsupported: texture";
+      uint8_t bytes[8 * 8 * 4];
+      for (int y = 0; y < N; y++)
+        for (int x = 0; x < N; x++) {
+          const float f = x == 3 && y == 3 ? 1.0f : x == 5 && y == 4 ? 0.0f : 0.25f;
+          uint8_t *o = bytes + (y * N + x) * 4;
+          if (k) memcpy(o, &f, 4);
+          else { const uint8_t c = (uint8_t)lrintf(f * 255); o[0] = o[1] = o[2] = c; o[3] = 255; }
+        }
+      [img[k] replaceRegion:MTLRegionMake2D(0, 0, N, N) mipmapLevel:0 withBytes:bytes bytesPerRow:N * 4];
+    }
+    id<MTLBuffer> ab = [D newBufferWithLength:sizeof(MTLResourceID) * 2 options:MTLResourceStorageModeShared];
+    const MTLResourceID ids[2] = {img[0].gpuResourceID, img[1].gpuResourceID};
+    memcpy(ab.contents, ids, sizeof ids);
+    MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+    sd.minFilter = sd.magFilter = (MTLSamplerMinMagFilter)2;
+    id<MTLSamplerState> s = [D newSamplerStateWithDescriptor:sd];
+    if (!s) return @"unsupported: cubic sampler";
+    id<MTLTexture> t = target(MTLPixelFormatRGBA32Float, W, H);
+    id<MTLCommandBuffer> cb = [Q commandBuffer];
+    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:passColor(t, MTLLoadActionClear, MTLClearColorMake(0, 0, 0, 0))];
+    [re setRenderPipelineState:ps];
+    [re setFragmentBuffer:ab offset:0 atIndex:0];
+    [re useResource:img[0] usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+    [re useResource:img[1] usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+    [re setFragmentSamplerState:s atIndex:0];
+    [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [re endEncoding];
+    NSString *err = finish(cb);
+    if (err) return err;
+    gTol = tolF(0.01f, 0);
+    return readColor(t, 0, 0, NO);
+  });
 
   // ---- WI-F6: each legacy feature set agrees with its family (iOS GPUFamilyN -> AppleN, macOS GPUFamily1 -> Mac1,
   // GPUFamily2_v1 -> Mac2): one word per set, 1 where supportsFeatureSet: equals supportsFamily:.
