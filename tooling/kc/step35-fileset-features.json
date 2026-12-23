@@ -84,7 +84,7 @@
       "__text"
     ],
     "symbols": [
-      "__ZN16NativeGopDisplay12runDirectJobERKN10gopcompose3JobEbbRbPbb",
+      "__ZN16NativeGopDisplay12runDirectJobERKN10gopcompose3JobEbbRbPb",
       "__ZN16NativeGopDisplay12runCursorJobERKN10gopcompose3JobEP9IOSurfaceS5_RKNS0_7OverlayERKNS0_4RectEbRbbPb"
     ]
   },
