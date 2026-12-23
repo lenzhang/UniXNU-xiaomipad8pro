@@ -7,7 +7,7 @@
 
 static void dm175(id<MTLDevice> device, char** argv)
 {
-    require(device.programmableSamplePositionsSupported && [device supportsProgrammableSamplePositions],
+    require(device.programmableSamplePositionsSupported && [[(id)device valueForKey:@"supportsProgrammableSamplePositions"] boolValue],
             "dm175 programmable sample positions must answer YES");
     require([[(id)device valueForKey:@"maxCustomSamplePositions"] unsignedIntegerValue] == 4,
             "dm175 maxCustomSamplePositions must be the largest sample count with custom positions");

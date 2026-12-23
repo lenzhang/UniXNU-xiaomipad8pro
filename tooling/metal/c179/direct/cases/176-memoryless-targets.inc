@@ -7,7 +7,7 @@
 
 static void dm176(id<MTLDevice> device, char** argv)
 {
-    require([device supportsMemorylessRenderTargets], "dm176 memoryless render targets must answer YES");
+    require([[(id)device valueForKey:@"supportsMemorylessRenderTargets"] boolValue], "dm176 memoryless render targets must answer YES");
     auto shaders = library(device, argv[2]);
     auto queue = [device newCommandQueue];
     const auto before = readStats();
