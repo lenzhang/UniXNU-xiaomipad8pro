@@ -1,0 +1,14 @@
+{
+ "name": "piglit-quick-gl",
+ "kind": "percase",
+ "bundle": "piglit",
+ "program": "run1",
+ "list_file": "cases-quick_gl.tsv",
+ "run_args": [],
+ "env": {"PIGLIT_SOURCE_DIR": "."},
+ "shard_size": 100,
+ "case_timeout": 60,
+ "group_depth": 2,
+ "log_process": "",
+ "note": "piglit quick_gl through GLUT on Apple's GL (one process per test). Needs a window-server session for GLUT windows."
+}

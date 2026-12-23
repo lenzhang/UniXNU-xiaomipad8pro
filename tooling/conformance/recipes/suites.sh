@@ -83,11 +83,13 @@ build() {
       (cd "$W/src/angle" && angle_env && mkdir -p out/Release && cp "$HERE/angle-args.gn" out/Release/args.gn &&
        nice -n 19 buildtools/mac/gn gen out/Release &&
        nice -n 19 third_party/ninja/ninja -C out/Release -j"$JOBS" angle_deqp_gles2_tests angle_deqp_gles3_tests angle_end2end_tests) ;;
-    piglit)  # Apple GL through GLUT (piglit's default on macOS); mako + numpy in a venv on the work disk
+    piglit)  # Apple GL through GLUT (piglit's default on macOS); mako + numpy in a venv on the work disk. No Homebrew libpng
+             # and an rpath relative to the executable: the tablet has neither Homebrew nor this build folder.
       [ -x "$W/venv/bin/python3" ] || { python3 -m venv "$W/venv" && "$W/venv/bin/pip" install -q mako numpy; }
-      nice -n 19 cmake -G Ninja -S "$W/src/piglit" -B "$W/build/piglit" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
-        -DPYTHON_EXECUTABLE="$W/venv/bin/python3" -DPIGLIT_BUILD_CL_TESTS=OFF
-      nice -n 19 ninja -C "$W/build/piglit" -j"$JOBS" ;;
+      nice -n 19 cmake -G Ninja -S "$W/src/piglit" -B "$W/build/piglit-tablet" -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_OSX_ARCHITECTURES=arm64 -DPYTHON_EXECUTABLE="$W/venv/bin/python3" -DPIGLIT_BUILD_CL_TESTS=OFF \
+        -DCMAKE_DISABLE_FIND_PACKAGE_PNG=ON -DCMAKE_BUILD_RPATH=@executable_path/../lib -DCMAKE_SKIP_BUILD_RPATH=OFF
+      nice -n 19 ninja -C "$W/build/piglit-tablet" -j"$JOBS" ;;
     moltenvk) : ;;
     metalmatrix)
       mkdir -p "$W/build/metalmatrix"
@@ -121,6 +123,35 @@ stage() { # copy into $W/bin/<bundle>, the folder the runner pushes to a tablet
       mv "$W/bin/vk-cts/cases-sel1.txt.new" "$W/bin/vk-cts/cases-sel1.txt"
       cp "$B/external/openglcts/modules/glcts" "$W/bin/glcts/"
       rsync -a --delete --exclude mustpass "$B/external/openglcts/modules/gl_cts/" "$W/bin/glcts/gl_cts/" ;;
+    piglit)  # binaries + libs + one exec wrapper + the quick_gl commands as NAME<TAB>ARGS (paths relative to the bundle)
+      local B=$W/build/piglit-tablet P=$W/bin/piglit
+      mkdir -p "$P"
+      rsync -a --delete "$B/bin/" "$P/bin/"; rsync -a --delete "$B/lib/" "$P/lib/"
+      printf '#!/bin/sh\n# one piglit test: the command line of the case\nexec "$@"\n' > "$P/run1"; chmod +x "$P/run1"
+      (cd "$B" && PIGLIT_BUILD_DIR=$B PIGLIT_SOURCE_DIR=$W/src/piglit "$W/venv/bin/python3" "$W/src/piglit/piglit" print-cmd \
+         --format '{name} ::: {command}' quick_gl) | python3 -c '
+import os, shutil, sys
+B, P, S = sys.argv[1], sys.argv[2], sys.argv[3]
+out = []
+for ln in sys.stdin:
+    name, _, cmd = ln.rstrip("\n").partition(" ::: ")
+    args = cmd.split()
+    if not args or "\t" in name:
+        continue
+    args[0] = "bin/" + os.path.basename(args[0])
+    if not os.path.exists(os.path.join(P, args[0])):   # GLX/WGL/X11-only tests are not built on macOS
+        continue
+    for i, a in enumerate(args[1:], 1):
+        if a.startswith(B + "/"):   # data files named in the build tree (found there or in the source): copied
+            rel = a[len(B) + 1:]
+            src = a if os.path.exists(a) else os.path.join(S, rel)
+            if os.path.exists(src):
+                os.makedirs(os.path.dirname(os.path.join(P, rel)), exist_ok=True)
+                shutil.copy2(src, os.path.join(P, rel))
+            args[i] = rel
+    out.append(name + "\t" + " ".join(args))
+open(os.path.join(P, "cases-quick_gl.tsv"), "w").write("\n".join(out) + "\n")
+print(f"piglit: {len(out)} cases")' "$B" "$P" "$W/src/piglit" ;;
     angle)  # the files of the three tests' runtime_deps (paths relative to out/Release), python helpers left out
       python3 - "$W/src/angle/out/Release" "$W/bin/angle" <<'PY'
 import os, shutil, sys

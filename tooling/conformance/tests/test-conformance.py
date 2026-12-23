@@ -259,6 +259,32 @@ class GtestRuns(Base):
         self.assertTrue(any(g['solo_tried'] for g in rep['groups']))
         self.assertFalse((self.tmp / 'locks' / 'pad3.lock').exists())
 
+    def test_9_signal_stops_after_shard(self):
+        """SIGTERM: no new shard, the running ones are recorded, exit 2; nothing is written after the process ends"""
+        import signal
+        import time
+        cases = [f'Fake.Slow{i}' for i in range(12)]
+        spec = dict(self.spec, name='fake-slow', shard_size=2)
+        sp = self.tmp / 'fake-slow.json'
+        sp.write_text(json.dumps(spec))
+        d = self.tmp / 'sig'
+        p = subprocess.Popen([sys.executable, str(TOOL / 'conformance.py'), 'run', '--suite', str(sp), '--target', 'mac',
+                              '--run-dir', str(d), '--bin-root', str(self.tmp / 'bin'), '--jobs', '2'],
+                             env=dict(self.env, FAKE_CASES=','.join(cases)), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        res = d / 'results.jsonl'
+        t0 = time.time()
+        while not (res.exists() and res.read_text().strip()) and time.time() - t0 < 60:
+            time.sleep(0.2)
+        p.send_signal(signal.SIGTERM)
+        out, _ = p.communicate(timeout=60)
+        self.assertEqual(p.returncode, 2, out.decode()[-2000:])
+        self.assertIn(b'SIGNAL', out)
+        n = len(res.read_text().splitlines())
+        self.assertTrue(2 <= n < len(cases), n)
+        time.sleep(3)
+        self.assertEqual(len(res.read_text().splitlines()), n, 'no record after the runner ended')
+        self.assertIn('SIGNAL', json.loads((d / 'run.json').read_text())['stop_reason'])
+
 class OtherKinds(Base):
     def test_deqp(self):
         """dEQP kind: host-made case list file, caselist + qpa log per shard, crash culprit from the open qpa record."""
@@ -338,6 +364,15 @@ class Parsers(unittest.TestCase):
                '[       OK ] dEQP-GLES2.a.wide (0 ms)\n[ RUN      ] dEQP-GLES2.a.thin\n[       OK ] dEQP-GLES2.a.thin (4 ms)\n')
         res, _, _ = cf.parse_gtest_run(out, cf.re.compile(r'^Not supported!'))
         self.assertEqual({k: v['status'] for k, v in res.items()}, {'dEQP-GLES2.a.wide': 'skip', 'dEQP-GLES2.a.thin': 'pass'})
+
+    def test_percase_names_with_spaces(self):
+        out = ('@@CASE spec@fcc@read blit rb\nPIGLIT: {"result": "fail" }\n@@END spec@fcc@read blit rb rc=1 wd=none\n'
+               '@@CASE spec@x\n@@END spec@x rc=0 wd=none\n')
+        res, cur, _ = cf.parse_percase_run(out, {})
+        self.assertEqual({k: v['status'] for k, v in res.items()}, {'spec@fcc@read blit rb': 'fail', 'spec@x': 'pass'})
+        self.assertIsNone(cur)
+        self.assertEqual(cf.Suite({'name': 'p', 'kind': 'percase', 'bundle': 'b', 'program': 'p', 'group_depth': 2}).group(
+            'spec@arb_x@test a'), 'spec.arb_x')
 
     def test_gtest_list_angle(self):
         text = ('Using test config with:\n  mac\n  metal\ndEQP-GLES2.\n  functional.a.b\n  DISABLED_functional.c\n'

@@ -131,7 +131,7 @@ class Suite:
             suite, _, test = norm.partition('.')
             parts = [suite] + [p for p in re.split(r'[./]', test) if p][: max(0, self.group_depth - 1)]
             return '.'.join(parts)
-        parts = re.split(r'[./]', norm)
+        parts = re.split(r'[./@]', norm)   # piglit: spec@ext@test
         return '.'.join(parts[: self.group_depth])
 
     # -- listing
@@ -285,7 +285,7 @@ def parse_percase_run(out, rules):
         if ln.startswith('@@CASE '):
             cur, buf = ln[7:].strip(), []
             continue
-        m = re.match(r'^@@END (\S+) rc=(-?\d+) wd=(\w+)', ln)
+        m = re.match(r'^@@END (.+) rc=(-?\d+) wd=(\w+)\s*$', ln)   # piglit names have spaces
         if m and cur == m.group(1):
             rc, wd = int(m.group(2)), m.group(3)
             text = '\n'.join(buf)
@@ -786,14 +786,26 @@ def cmd_run(args):
                        max_hold_s=int(args.max_hold_min * 60), hold_gap_s=args.hold_gap_s, max_wait_s=int(args.max_wait_min * 60),
                        busy_check=not args.no_busy_check)
 
-    def cleanup(*_a):
+    stop_reason = None
+    stop = threading.Event()
+    started = [False]
+
+    def cleanup(signum, _frame):
+        """First signal: no new shard; the running shards finish and are recorded, the lock is released at the end (a tablet
+        shard keeps running on the pad anyway, so the lock stays ours until it ends). Before the shards start, or on a second
+        signal: release the lock and exit at once."""
+        nonlocal stop_reason
+        if started[0] and not stop.is_set():
+            stop_reason = f'SIGNAL {signum}: stopped after the running shard(s) (resumable: rerun the same command)'
+            log(stop_reason)
+            stop.set()
+            return
         if lock:
             lock.release()
-        raise SystemExit(130)
+        os._exit(130)
 
-    for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
-        signal.signal(s, cleanup)
-    stop_reason = None
+    for sg in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sg, cleanup)
     try:
         if lock:
             lock.acquire()
@@ -820,7 +832,6 @@ def cmd_run(args):
         qlock = threading.Lock()
         shards_run = [0]
         setup_failures = [0]
-        stop = threading.Event()
 
         def worker():
             nonlocal stop_reason
@@ -907,11 +918,13 @@ def cmd_run(args):
                     return
 
         jobs = 1 if target.remote else max(1, args.jobs)
-        threads = [threading.Thread(target=worker) for _ in range(jobs)]
+        threads = [threading.Thread(target=worker, daemon=True) for _ in range(jobs)]
+        started[0] = True
         for t in threads:
             t.start()
         for t in threads:
-            t.join()
+            while t.is_alive():   # a timed join keeps the main thread responsive to signals
+                t.join(0.5)
     except WaitTimeout as e:
         stop_reason = f'WAIT-LIMIT: {e} (resumable: rerun the same command)'
     finally:
