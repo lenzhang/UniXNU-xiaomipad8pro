@@ -88,7 +88,7 @@ static void dm127(id<MTLDevice> device, char** argv)
         ++lines;
         require(line.starts_with(prefix), "dm127 every line is tagged with version, pid and process");
         std::map<std::string, std::string> keys;
-        std::istringstream words(line);
+        std::istringstream words(line.substr(std::string_view("direct_stats ").size()));
         for (std::string word; words >> word;) {
             const auto equals = word.find('=');
             require(equals != std::string::npos && equals > 0, "dm127 every field is key=value");

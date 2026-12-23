@@ -12,7 +12,7 @@
 
 namespace {
 namespace dstats = piano::direct::stats;
-namespace estats = piano::a830::stats;
+namespace estats = piano::a830::driver_stats;
 
 constexpr const char* directStatsNotification = "com.unixnu.piano.direct.stats";
 constexpr unsigned directStatsVersion = 1;

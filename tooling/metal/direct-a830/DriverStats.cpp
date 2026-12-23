@@ -6,7 +6,7 @@
 #include <array>
 #include <atomic>
 
-namespace piano::a830::stats {
+namespace piano::a830::driver_stats {
 namespace {
 
 struct CpuCopyCell {
@@ -80,4 +80,4 @@ CpuCopyScope::CpuCopyScope(CpuCopy cause, uint64_t bytes) noexcept
 
 CpuCopyScope::~CpuCopyScope() { note_cpu_copy(cause_, bytes_, mach_absolute_time() - begin_); }
 
-} // namespace piano::a830::stats
+} // namespace piano::a830::driver_stats

@@ -8,7 +8,7 @@
 
 #include <cstdint>
 
-namespace piano::a830::stats {
+namespace piano::a830::driver_stats {
 
 // Kernel jobs PianoA830 accepted through SubmitJob (render, blit and compute alike).
 void note_submit_job() noexcept;
@@ -53,4 +53,4 @@ private:
     uint64_t bytes_, begin_;
 };
 
-} // namespace piano::a830::stats
+} // namespace piano::a830::driver_stats
