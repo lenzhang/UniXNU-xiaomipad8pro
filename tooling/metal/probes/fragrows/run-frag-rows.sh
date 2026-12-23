@@ -11,6 +11,7 @@
 # each run's stderr must match FRAG_INSERT_MARK (an extended regex) or the run stops. Tablet, a not-installed
 # driver bundle for the probe only: ci-mps-probe's redirect dylib with PIANO_NAM_REDIRECT_BUNDLE=BUNDLE and
 # FRAG_INSERT_MARK='^piano-nam-redirect: '. FRAG_STDERR=FILE appends every run's stderr to FILE.
+# FRAG_MODES='M1 M2 ...' runs only those modes.
 # Each run gets FRAG_TIMEOUT seconds (default 30; perl's alarm, so a hung GPU wait ends as CRASH status=142).
 set -uo pipefail
 dir=${1:?usage: run-frag-rows.sh DIR}
@@ -53,7 +54,7 @@ one() {
         printf 'rm=%s %s\n' "$rm" "$line"
     done <<< "$out"
 }
-for mode in $("$dir/mtlfrag" --list); do
+for mode in ${FRAG_MODES:-$("$dir/mtlfrag" --list)}; do
     for rm in auto gmem sysmem; do
         [ "$rm" = sysmem ] && [[ "$gmem_only" == *" $mode "* ]] && continue
         one "$mode" "$rm"

@@ -65,8 +65,7 @@ fragment float4 fs_layer(VOutLayer in [[stage_in]])
     return in.color;
 }
 
-// A fragment function with a side effect: it marks its pixel in a buffer (a plain store; the Direct compiler
-// has no graphics-stage buffer atomics).
+// A fragment function with a side effect: it marks its pixel in a buffer (a plain store).
 fragment float4 fs_mark(VOut in [[stage_in]], device uint* marks [[buffer(0)]])
 {
     marks[uint(in.position.y) * 16u + uint(in.position.x)] = 1u;
@@ -115,4 +114,18 @@ struct HalfOut {
 fragment HalfOut fs_half_samples(VOut in [[stage_in]])
 {
     return {in.color, 0x3u};
+}
+
+// Graphics-stage buffer atomics: each vertex sets its bit, each fragment adds 1 to a counter and keeps the value
+// it saw at its pixel (so the values are 0..255, each once).
+vertex VOut vs_atomic(uint vid [[vertex_id]], constant Params& p [[buffer(1)]], device atomic_uint* bits [[buffer(2)]])
+{
+    atomic_fetch_or_explicit(bits, 1u << vid, memory_order_relaxed);
+    return {clip(corner(vid, p.rect), p), p.color};
+}
+
+fragment float4 fs_atomic(VOut in [[stage_in]], device atomic_uint* count [[buffer(0)]], device uint* seen [[buffer(1)]])
+{
+    seen[uint(in.position.y) * 16u + uint(in.position.x)] = atomic_fetch_add_explicit(count, 1u, memory_order_relaxed);
+    return in.color;
 }

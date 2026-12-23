@@ -8,6 +8,11 @@
 //   unspec    blending on with Metal 26's Unspecialized operation, factors and write mask: they behave
 //             as Add, One / Zero and All, so the source is written                                    [B22]
 //   unspec-mask  blending off, write mask Unspecialized (behaves as All)                               [B22]
+//   mask-rg, mask-unspec, mask-unspec-blend, mask-unspec-red  write mask Red|Green (the control), Unspecialized
+//             with blending off and on (Unspecialized operation and factors), Unspecialized|Red; a (.5,.5,.5,.5)
+//             clear and a (.25,.75,1,0) draw: the channels written                                    [B22]
+//   vs-atomic, fs-atomic  buffer atomics in a vertex function (fetch_or of 1 << vertex_id) and a fragment function
+//             (fetch_add per pixel, the returned values kept): want 0x3f, and 256 with every value once
 //   clear-FMT one process per render-target format: private and shared storage, each a clear-only pass and
 //             a pass that clears and draws the left half with the same colour (1,1,0,0); the bytes of
 //             a cleared and a drawn pixel against the format's packing                         [R17, B20, B21]
@@ -317,6 +322,63 @@ static int modeUnspecialized(int maskOnly)
     printf("mtlfrag mode=%s red=%u want=%u px=%u,%u,%u,%u result=%s\n", gMode, red, kPixels, px[0], px[1], px[2],
            px[3], red == kPixels ? "OK" : "WRONG");
     return red == kPixels ? 0 : 1;
+}
+
+// ---- Write mask per channel [B22] -------------------------------------------------------------------------
+// Clear (.5,.5,.5,.5), draw (.25,.75,1,0): every channel's byte tells whether it was written (64,191,255,0) or
+// kept (128). `want` is the RGBA letters the Mac writes (measured: frag-mac-expected.txt).
+static int modeMaskChannels(unsigned mask, int blend, const char* want)
+{
+    MTLRenderPipelineDescriptor* d = rectPipeline("fs_color", MTLPixelFormatRGBA8Unorm);
+    MTLRenderPipelineColorAttachmentDescriptor* a = d.colorAttachments[0];
+    a.blendingEnabled = blend != 0;
+    if (blend) {
+        a.rgbBlendOperation = (MTLBlendOperation)5;
+        a.alphaBlendOperation = (MTLBlendOperation)5;
+        a.sourceRGBBlendFactor = (MTLBlendFactor)19;
+        a.destinationRGBBlendFactor = (MTLBlendFactor)19;
+        a.sourceAlphaBlendFactor = (MTLBlendFactor)19;
+        a.destinationAlphaBlendFactor = (MTLBlendFactor)19;
+    }
+    a.writeMask = (MTLColorWriteMask)mask;
+    NSError* error = nil;
+    id<MTLRenderPipelineState> state = pipeline(d, &error);
+    if (!state)
+        return fail("pipeline", error, "no pipeline");
+    id<MTLTexture> color = texture(MTLPixelFormatRGBA8Unorm, MTLStorageModePrivate, 1, 1);
+    id<MTLCommandBuffer> cb = [gQueue commandBuffer];
+    id<MTLRenderCommandEncoder> e =
+        [cb renderCommandEncoderWithDescriptor:colorPass(color, MTLClearColorMake(0.5, 0.5, 0.5, 0.5))];
+    [e setRenderPipelineState:state];
+    static const float kDrawn[4] = {0.25f, 0.75f, 1.0f, 0.0f};
+    drawRect(e, params(0.5f, kDrawn, 0, 0, kSide, kSide), 1);
+    [e endEncoding];
+    id<MTLBuffer> out = readback(cb, color, 0, 4);
+    const int rc = complete(cb);
+    if (rc)
+        return rc;
+    static const unsigned char kWritten[4] = {64, 191, 255, 0};
+    const unsigned char* bytes = out.contents;
+    char letters[5] = "";
+    unsigned odd = 0, mixed = 0;
+    for (int c = 0, n = 0; c < 4; ++c) {
+        unsigned written = 0, kept = 0;
+        for (unsigned i = 0; i < kPixels; ++i) {
+            const int v = bytes[4 * i + c];
+            written += (unsigned)(abs(v - kWritten[c]) <= 1);
+            kept += (unsigned)(abs(v - 128) <= 1);
+        }
+        odd += kPixels - written - kept;
+        mixed += (unsigned)(written && kept);
+        if (written == kPixels)
+            letters[n++] = "RGBA"[c];
+    }
+    if (!*letters)
+        strcpy(letters, "-");
+    const int good = !odd && !mixed && !strcmp(letters, want);
+    printf("mtlfrag mode=%s mask=0x%x blend=%d written=%s want=%s px=%u,%u,%u,%u odd=%u result=%s\n", gMode, mask,
+           blend, letters, want, bytes[0], bytes[1], bytes[2], bytes[3], odd + mixed, good ? "OK" : "WRONG");
+    return good ? 0 : 1;
 }
 
 // ---- Clears and draws per render-target format [R17, B20, B21] --------------------------------------------
@@ -909,6 +971,58 @@ static int modeMsaaResolve(int shared9e5)
     return bad ? 1 : 0;
 }
 
+// ---- Graphics-stage buffer atomics ------------------------------------------------------------------------
+// vertex: vs_atomic ORs 1 << vertex_id into a word (want 0x3f for six vertices); fragment: fs_atomic adds 1 per
+// pixel and stores the value it saw (want a count of 256 and every value 0..255 once).
+static int modeAtomic(int vertexStage)
+{
+    MTLRenderPipelineDescriptor* d = rectPipeline(vertexStage ? "fs_color" : "fs_atomic", MTLPixelFormatRGBA8Unorm);
+    if (vertexStage)
+        d.vertexFunction = function("vs_atomic");
+    NSError* error = nil;
+    id<MTLRenderPipelineState> state = pipeline(d, &error);
+    if (!state)
+        return fail("pipeline", error, "no pipeline");
+    id<MTLBuffer> word = [gDevice newBufferWithLength:16 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> seen = [gDevice newBufferWithLength:kPixels * 4 options:MTLResourceStorageModeShared];
+    memset(word.contents, 0, 16);
+    memset(seen.contents, 0xff, kPixels * 4);
+    id<MTLTexture> color = texture(MTLPixelFormatRGBA8Unorm, MTLStorageModePrivate, 1, 1);
+    id<MTLCommandBuffer> cb = [gQueue commandBuffer];
+    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:colorPass(color, MTLClearColorMake(0, 0, 0, 0))];
+    [e setRenderPipelineState:state];
+    if (vertexStage) {
+        [e setVertexBuffer:word offset:0 atIndex:2];
+    } else {
+        [e setFragmentBuffer:word offset:0 atIndex:0];
+        [e setFragmentBuffer:seen offset:0 atIndex:1];
+    }
+    drawRect(e, params(0.5f, kRed, 0, 0, kSide, kSide), 1);
+    [e endEncoding];
+    id<MTLBuffer> out = readback(cb, color, 0, 4);
+    const int rc = complete(cb);
+    if (rc)
+        return rc;
+    const unsigned red = countRed(out.contents, kPixels);
+    const unsigned value = ((const unsigned*)word.contents)[0];
+    if (vertexStage) {
+        const int good = value == 0x3f && red == kPixels;
+        printf("mtlfrag mode=%s bits=0x%x want=0x3f red=%u result=%s\n", gMode, value, red, good ? "OK" : "WRONG");
+        return good ? 0 : 1;
+    }
+    unsigned char once[kPixels] = {0};
+    unsigned distinct = 0;
+    for (unsigned i = 0; i < kPixels; ++i) {
+        const unsigned v = ((const unsigned*)seen.contents)[i];
+        if (v < kPixels && !once[v]++)
+            ++distinct;
+    }
+    const int good = value == kPixels && distinct == kPixels && red == kPixels;
+    printf("mtlfrag mode=%s count=%u want=%u distinct=%u red=%u result=%s\n", gMode, value, kPixels, distinct, red,
+           good ? "OK" : "WRONG");
+    return good ? 0 : 1;
+}
+
 // ---- Modes -----------------------------------------------------------------------------------------------
 typedef struct {
     const char* name;
@@ -918,6 +1032,8 @@ typedef struct {
 static const Mode kModes[] = {
     {"blend-add", 0}, {"blend-sub", 0}, {"blend-rsub", 0}, {"blend-min", 0}, {"blend-max", 0},
     {"blendf-sub", 0}, {"blendf-rsub", 0}, {"unspec", 0}, {"unspec-mask", 0},
+    {"mask-rg", 0}, {"mask-unspec", 0}, {"mask-unspec-blend", 0}, {"mask-unspec-red", 0}, {"vs-atomic", 0},
+    {"fs-atomic", 0},
     {"late-depth", 0}, {"pass-depth", 0}, {"late-stencil", 0}, {"eft-depth", 0}, {"eft-stencil", 0},
     {"discard", 0}, {"eft-discard", 0}, {"mrt-hole1", 0}, {"mrt-hole2", 0}, {"mrt-gap", 0}, {"layered", 0},
     {"vis-reset", 0}, {"vis-accum", 0}, {"counters", 0}, {"nan-blend", 0}, {"nan-bias", 0}, {"msaa-sidefx", 1},
@@ -941,6 +1057,12 @@ static int run(const char* mode)
     if (!strcmp(mode, "blendf-rsub")) return modeBlend(MTLBlendOperationReverseSubtract, 1);
     if (!strcmp(mode, "unspec")) return modeUnspecialized(0);
     if (!strcmp(mode, "unspec-mask")) return modeUnspecialized(1);
+    if (!strcmp(mode, "mask-rg")) return modeMaskChannels(MTLColorWriteMaskRed | MTLColorWriteMaskGreen, 0, "RG");
+    if (!strcmp(mode, "mask-unspec")) return modeMaskChannels(0x10, 0, "RGBA");
+    if (!strcmp(mode, "mask-unspec-blend")) return modeMaskChannels(0x10, 1, "RGBA");
+    if (!strcmp(mode, "mask-unspec-red")) return modeMaskChannels(0x10 | MTLColorWriteMaskRed, 0, "RGBA");
+    if (!strcmp(mode, "vs-atomic")) return modeAtomic(1);
+    if (!strcmp(mode, "fs-atomic")) return modeAtomic(0);
     if (!strcmp(mode, "late-depth")) return modeCount(0, 0);
     if (!strcmp(mode, "pass-depth")) return modeCount(1, 0);
     if (!strcmp(mode, "late-stencil")) return modeCount(2, 0);
