@@ -575,6 +575,9 @@ class Parsers(unittest.TestCase):
         self.assertEqual(len(lines), 2, lines)   # the periodic statistics lines are not events
         self.assertIn('direct-failure', lines[0])
         self.assertIn('GPU fault', lines[1])
+        # crash signatures group by the line without its process[pid:tid] and numbers
+        self.assertEqual(cf.driver_key(lines[0]), cf.driver_key(lines[0].replace('78871:3d05c', '91742:448b9').replace('=1', '=2')))
+        self.assertTrue(cf.driver_key(lines[0]).startswith('[com.unixnu.piano.direct:failure] direct-failure'))
 
     def test_classify(self):
         P, F, S, C, T = ({'status': s} for s in ('pass', 'fail', 'skip', 'crash', 'timeout'))

@@ -711,11 +711,19 @@ def run_shard(target, suite, bin_root, state, run_id, sid, cases, env, log_pred=
     return recs, culprit, meta
 
 
+STATS_RX = re.compile(r'PianoA830: gpu (clients|pt:) ')   # the kext's periodic statistics ("refused ... 0") are no event
+
+
+def driver_key(ln):
+    """A driver line without its process[pid:tid] prefix and with numbers replaced: lines of one defect compare equal."""
+    return re.sub(r'\d+', 'N', re.sub(r'^\S+\[\d+:\w+\] ', '', ln))[:200]
+
+
 def first_driver_lines(text, n=6):
     """The driver lines that matter for triage: failure / missing / refusal categories and kernel fault lines first."""
     keep = []
     for ln in text.splitlines():
-        if re.search(r'PianoA830: gpu (clients|pt:) ', ln):  # the kext's periodic statistics ("refused ... 0") are no event
+        if STATS_RX.search(ln):
             continue
         if re.search(r'(:failure\]|:missing\]|direct-failure|refus|unsupported|fault|recovery|lost)', ln, re.I):
             keep.append(re.sub(r'^\S+ \S+ +\w+ +', '', ln)[:300])
@@ -1218,7 +1226,8 @@ def cmd_report(args):
         rec = r['rec']
         grp = suite.group(r['case']) if suite else r['case'].split('.')[0]
         if r['cls'] in ('crash', 'timeout'):
-            msg = '; '.join(rec.get('driver_lines', [])[:1]) or ('signal %s' % rec.get('signal', '?'))
+            lines = [ln for ln in rec.get('driver_lines', []) if not STATS_RX.search(ln)]
+            msg = driver_key(lines[0]) if lines else 'signal %s' % rec.get('signal', '?')
             top = (rec.get('ips') or {}).get('top', [])
             if top:
                 msg += ' @ ' + top[0]
@@ -1233,7 +1242,8 @@ def cmd_report(args):
         for k, v in (rec.get('gpu_events') or {}).items():
             g['gpu_events'][k] += v
         for ln in rec.get('driver_lines', [])[:2]:
-            g['driver_lines'][re.sub(r'\d+', 'N', ln)[:200]] += 1
+            if not STATS_RX.search(ln):
+                g['driver_lines'][driver_key(ln)] += 1
         for s in solo.get(r['case'], []):
             cap = r['cls'] == 'capability' and s['status'] == 'skip'   # the device declines it again: reproduced
             g['solo'].append({'case': r['case'], 'status': s['status'], 'driver_lines': s.get('driver_lines', [])[:2],
@@ -1249,8 +1259,8 @@ def cmd_report(args):
         if not g['driver_lines']:  # a failing (not crashing) case's lines come from its solo rerun, where they are its own
             for s in g['solo']:
                 for ln in s['driver_lines']:
-                    if not re.search(r'PianoA830: gpu (clients|pt:) ', ln):
-                        g['driver_lines'][re.sub(r'\d+', 'N', re.sub(r'^\S+\[\d+:\w+\] ', '', ln))[:200]] += 1
+                    if not STATS_RX.search(ln):
+                        g['driver_lines'][driver_key(ln)] += 1
         if repro:
             (out / f'{gid}.repro').write_text('\n'.join(repro[0]['repro_list']) + '\n')
         gl.append({'id': gid, 'group': grp, 'cls': cls, 'signature': msg, 'known': g['known'], 'n': len(g['cases']),
