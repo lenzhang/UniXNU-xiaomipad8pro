@@ -33,7 +33,17 @@ def analyze(text):
     result = None
     errors = []
     unknown = []
+    # frontend-replay.sh appends the unified-log copy after `replay-exit`: the front end logs its per-buffer and hold
+    # lines to both stderr and os_log, so those are read from the process output only; the 10 s batch line exists
+    # only in the unified log.
+    process_part = True
     for line in text.splitlines():
+        if line.startswith("replay-exit "):
+            process_part = False
+            continue
+        if not process_part and ("native-metal direct: render_cb=" in line or "display_hold_lifecycle " in line
+                                 or "direct-failure " in line):
+            continue
         if line.startswith("replay-error "):
             errors.append(line[len("replay-error "):])
         elif line.startswith("replay-unknown "):

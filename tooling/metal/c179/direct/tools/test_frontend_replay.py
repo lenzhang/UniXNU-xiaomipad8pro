@@ -29,6 +29,9 @@ replay-result program=Maps lines=10 unknown_lines=0 missing_refs=0 command_buffe
 replay-failure count=1 detail=PianoA830 render WaitFence: Unknown error -536870186
 replay-host renders=5 passes=5 render_jobs=5 batched_jobs=0 blits=0 compute=0 busy=0 peak_in_flight=2
 native-metal direct: display_hold_lifecycle taken=7 ended=5 refused=0 failed=2 strays=0 errors=0 slow=0 hold=1,2,3,4,5,6,go
+replay-exit rc=0
+Timestamp Ty Process[PID:TID] native-metal direct: render_cb=1 draws=287 gpu_submissions=4 merged_passes=0 tile_transfer_bytes=629145600
+Timestamp Ty Process[PID:TID] native-metal direct: display_hold_lifecycle taken=99 ended=0 refused=0 failed=99
 Timestamp Ty Process[PID:TID] native-metal direct: batched_jobs=3 batched_passes=5 slot_waits=1 memory_waits=2 memory_wait_us=40 kernel_busy=0 peak_inflight_jobs=2 peak_inflight_transient_bytes=8388608 credit_peak_bytes=16777216
 """
 
