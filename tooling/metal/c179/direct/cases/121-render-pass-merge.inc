@@ -5,8 +5,9 @@
 // a later clear or a replayed read of the attachment keeps the boundary, and an index buffer the
 // client rewrites after encoding and before commit still draws what it holds at commit. A resource
 // reached through an argument buffer (useResource / useHeap) that shares storage with the attachment
-// keeps the boundary too, by IOSurface, by host pages or by heap: a repacked copy of it must be made
-// after the earlier pass, and the merged pass would read it before its tiles are stored.
+// keeps the boundary too, by IOSurface, by host pages or by heap, and so does a bound buffer on the
+// attachment's host pages: a repacked copy must be made after the earlier pass, and the merged pass
+// would read the storage before its tiles are stored.
 
 static void dm121(id<MTLDevice> device, char** argv)
 {
@@ -144,13 +145,14 @@ static void dm121(id<MTLDevice> device, char** argv)
     require(pair(true) == 2, "dm121 a pass that samples its attachment keeps the boundary");
 
     // Two single-sample passes on `target`; the second binds an argument buffer and declares `resource`
-    // (a texture whose ID the argument buffer holds, or a heap).
+    // (a texture whose ID the argument buffer holds, or a heap), or binds `resource` (a buffer).
     auto plain = renderPipeline(device, shaders, MTLPixelFormatBGRA8Unorm, false, false, false);
     auto arguments = [device newBufferWithLength:64 options:shared];
     require(plain && arguments, "dm121 argument pipeline");
     const auto declared = [&](id<MTLTexture> target, id resource) {
         const bool heap = [resource conformsToProtocol:@protocol(MTLHeap)];
-        if (!heap) {
+        const bool bound = [resource conformsToProtocol:@protocol(MTLBuffer)];
+        if (!heap && !bound) {
             const MTLResourceID handle = ((id<MTLTexture>)resource).gpuResourceID;
             std::memcpy(arguments.contents, &handle, sizeof(handle));
         }
@@ -167,7 +169,9 @@ static void dm121(id<MTLDevice> device, char** argv)
             [enc setVertexBuffer:vertex offset:0 atIndex:0];
             if (i) {
                 [enc setFragmentBuffer:arguments offset:0 atIndex:0];
-                if (heap)
+                if (bound)
+                    [enc setFragmentBuffer:resource offset:0 atIndex:1];
+                else if (heap)
                     [enc useHeap:resource stages:MTLRenderStageFragment];
                 else
                     [enc useResource:resource usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
@@ -233,6 +237,7 @@ static void dm121(id<MTLDevice> device, char** argv)
         require(hostTarget && hostAlias, "dm121 host page textures");
         require(declared(hostTarget, hostAlias) == 2,
                 "dm121 an argument texture on the attachment's host pages keeps the boundary");
+        require(declared(hostTarget, first) == 2, "dm121 a bound buffer on the attachment's host pages keeps the boundary");
     }
     munmap(pages, 2 * page);
 

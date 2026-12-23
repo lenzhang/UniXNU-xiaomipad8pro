@@ -29,6 +29,10 @@ MUTANTS = [
      "    readsAttachment = readsAttachment || directOverlapsAny(attachmentRanges, range);\n"
      "    NSArray<NSMutableSet*>* declared",
      "    NSArray<NSMutableSet*>* declared", CASE),
+    ("a bound buffer on the attachment's host pages continues the pass", "DirectRender.inc",
+     "        [self.commandBuffer trackRange:range write:true];\n"
+     "        readsAttachment = readsAttachment || directOverlapsAny(attachmentRanges, range);\n",
+     "        [self.commandBuffer trackRange:range write:true];\n", CASE),
 ]
 
 
