@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "A830Perfctr.h"
 #include "A830Regs.h"
-#include <stdio.h>
+#include <IOKit/IOLib.h>
 #include <string.h>
 
 /* Carried by the kernel collection only: tooling/k27/check-gpu-abi-match.py reports whether a KC offers the optional
