@@ -710,7 +710,8 @@ specification only); PI = `docs/power-irq.md` §2.1.
 - **The stall detector**. The hardware can lose an interrupt (a dead line, a controller that was reset). Found by:
   a reading past its window for 50 ms without its interrupt (a miss; the sweep moves the window); the thresholds and TM_INT_EN read
   back against what was written (written again); and a heartbeat: at rest, every 5 s, one controller in turn gets a cool sensor's
-  upper threshold under its reading and must interrupt within 10 ms (all four after a system wake). A controller that failed one of
+  upper threshold under its reading and must interrupt within 10 ms (all four after a system wake; a sensor that cools below that
+  threshold meanwhile is asked again, twice at most). A controller that failed one of
   these is not trusted until an interrupt of it arrives, and the guard sweeps run. Three failures in a row, more than 40 late or
   spurious interrupts in 10 s, or a line's stray guard end the path for the boot: logged once, every up/low interrupt masked, the
   thresholds and TM_INT_EN back as found, the lines disabled at the GIC, `UplowIrq` says `off: <why>`, the guard sweeps go on.
@@ -769,7 +770,8 @@ of the older ones found. CPU idle and cluster power collapse do not touch the TS
 - `uplow_host.cpp`: the trips and windows against a reference model written after the thermal core, the machine against a model of
   the four controllers and their level lines (`TsensModel.h`) under three models of the status latch: start and proof, crossings,
   dither, new limits, lost, late, repeated and spurious interrupts, resets, heartbeats, storms, suspend, the synthetic test, random
-  faults. `--threads`: the handler, the thread and the temperatures as real threads.
+  faults. `--threads`: the handler, the thread and the temperatures as real threads; the machine's clock is the handler thread's, so
+  a loaded host does not look like a lost interrupt.
 - `cadence_host.cpp`: the sweep clock, the guard's load reason, the wait, the one-shot deadlines.
 - `test_thermal_events.py` with `thermal_events.cpp`: the thermal thread's own functions, cut out of `PianoThermal.cpp`, on a virtual
   clock, with the scheduler at the rates measured on the tablet (about 10,700 context switches and 2,200 FastChannel writes a
