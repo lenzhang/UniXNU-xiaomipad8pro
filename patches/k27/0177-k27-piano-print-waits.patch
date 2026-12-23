@@ -1,0 +1,1107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Wed, 23 Dec 2026 23:30:00 +0800
+Subject: [PATCH] k27: piano_print_waits, every user thread's kernel wait for the USB console's "waits"
+
+When user space stalls with the kernel alive and idle (pad2 2026-12-22 and 12-23, ledger W-165), none of the console's
+commands names the thread that blocks the others. piano_print_waits(name, emit, ctx) prints, for every user thread (or
+those of the processes whose name begins with name), its state, how long it has waited, the wait event, the wait queue's
+kind, the receiver of the port or the inheritor of the turnstile it waits for, the continuation and up to 8 kernel return
+addresses; identical threads of a process fold into one line, and a summary line ends it.
+
+It reads what stackshot reads (the table in piano_waits.c), live: one process per round in pid order, tasks_threads_lock
+and the task's lock by try-lock only, every pointer they do not pin copied by ml_nofault_copy, frames only inside the
+thread's own kernel stack, nothing allocated, emit called with no lock held, at most 1200 lines / 160 KiB. Addresses are
+offsets from the kernel text base, heap addresses permuted as stackshot does.
+
+PianoDwc3 calls it for "waits [name]" (package/include/PianoWaits.h is its copy of piano_waits.h). The pure part
+(piano_waits_core.h: the frame walk's bounds, the fold, the lines, the caps) is compiled by the host test
+UniXNU-piano tooling/k27/test-piano-waits.sh byte for byte.
+
+diff --git a/osfmk/arm64/Makefile b/osfmk/arm64/Makefile
+index ceae8e6..4dd1df3 100644
+--- a/osfmk/arm64/Makefile
++++ b/osfmk/arm64/Makefile
+@@ -65,6 +65,7 @@ EXPORT_MD_LIST = \
+ 	piano_halt_trace.h \
+ 	piano_perflevel_policy.h \
+ 	piano_vm_kpi.h \
++	piano_waits.h \
+ 
+ # These headers will be available with #include <arm64/header_file.h>
+ EXPORT_MD_DIR = arm64
+diff --git a/osfmk/arm64/piano_waits.c b/osfmk/arm64/piano_waits.c
+new file mode 100644
+index 0000000..790a4a0
+--- /dev/null
++++ b/osfmk/arm64/piano_waits.c
+@@ -0,0 +1,435 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++/*
++ * k27 0177: piano_print_waits(), the kernel side of the USB console's "waits [name]" (PianoDwc3): for every user thread its
++ * state, how long it has waited, the wait event, the wait queue's kind, the port receiver or turnstile inheritor it waits for,
++ * the continuation and up to 8 kernel return addresses, identical threads folded into one line (piano_waits_core.h).
++ *
++ * It runs live, possibly on a system whose user space is deadlocked, from the console's own thread. Stackshot is not used:
++ * for all processes it is multi-CPU and kmem_alloc()s its final buffer (kern_stackshot.c:1733), and its owner helpers are only
++ * correct with the other CPUs stopped (turnstile_is_send_turnstile() panics outside the debugger, turnstile.c:217/234;
++ * ip_validate() panics on a stale port). So the facts are read as stackshot reads them, with the reads made safe live:
++ *
++ *   XNU (the k27 tree)                                           gives                                  here (this file)
++ *   kern/kern_stackshot.c:6444 stackshot_thread_wait_owner_info  owner by block_hint / waitq            pw_wait_owner:229
++ *   kern/kern_stackshot.c:4430-4431, 4552-4554                   event, continuation, state, last run   pw_thread_read:284
++ *   kern/kern_stackshot.c:4688, kdp/ml/arm/kdp_machdep.c:400     kernel frames (machine_trace_thread64) pw_backtrace:269
++ *   ipc/ipc_port.c:3333 kdp_mqueue_recv_find_owner               receiver of the port waited on         pw_port_owner:138
++ *   ipc/ipc_port.c:3257 kdp_mqueue_send_find_owner               receiver behind a send turnstile       pw_turnstile_owner:182
++ *   kern/turnstile.c:1999 thread_get_waiting_turnstile           port wait -> its receive turnstile     pw_wait_owner:229
++ *   kern/turnstile.c:3293 kdp_turnstile_traverse_inheritor_chain thread / workq / port at the end       pw_turnstile_owner:182
++ *   kern/turnstile.c:205 turnstile_get_type                      TURNSTILE_SYNC_IPC                     pw_turnstile_owner:182
++ *   kern/waitq.c:728 waitq_held (on our copy)                    "locked", as kdp reports it            pw_port_owner:138
++ *   arm64/machine_routines.c:4376 ml_nofault_copy                the read that cannot fault             pw_read:81
++ *   bsd/kern/kern_proc.c:1700 proc_name_kdp                      name of a live task                    pw_task_name:121
++ *   kern/task.c:8195 pid_from_task                               pid of a live task                     pw_task_name:121
++ *   mach/vm_param.h:407 VM_KERNEL_UNSLIDE_OR_PERM                the event as stackshot gives it        pw_event:106
++ *   (pw_frames, the fold and the lines: piano_waits_core.h)
++ *
++ * Why no walk can hang or fault (each structure):
++ * - tasks (the global list): walked only with tasks_threads_lock held, taken by lck_mtx_try_lock (1 s of tries, sleeping
++ *   1 ms between them with no lock held, then "busy"). A task leaves the list only under that lock, so every task on it is
++ *   allocated while we hold it; one round per process (pid order), so the lock is held for one process at a time.
++ * - a task's threads: walked with that task's lock, taken by task_lock_try() (20 rounds 1 ms apart, then the process gets a
++ *   "task lock busy" line). Threads leave task->threads only under it (thread_terminate_daemon), so each is allocated.
++ *   The thread's own fields are read without its lock, as stackshot's snapshot does: a racing change gives a stale value,
++ *   never a fault, and every pointer taken from them goes through pw_read().
++ * - wait queues, turnstiles, ports, port spaces, an inheritor thread and its thread_ro: none is pinned by our locks (a
++ *   woken thread's port can be freed at once), so each is copied by ml_nofault_copy(): it translates through the page tables
++ *   without a lock (AT, then a lock-free walk) and copies through the physical aperture, so an unmapped or freed address
++ *   yields "unreadable", never a fault. Signed fields (ip_receiver, is_task) are taken raw from the copy and stripped, never
++ *   authenticated. Turnstile chains stop after PW_HOPS. A task found that way is named only if the same pointer is on the
++ *   tasks list we hold; otherwise "?".
++ * - kernel frames: only for a thread that is blocked (TH_WAIT without TH_RUN), has no continuation and has a stack; the saved
++ *   state must lie inside [kernel_stack, kernel_stack + kernel_stack_size), every frame record wholly inside it, aligned and
++ *   above the previous one, read by ml_nofault_copy; at most PW_FRAMES. User frames are never read.
++ * - output: lines are formatted on the stack and passed to emit with no lock held; PW_MAX_LINES / PW_MAX_BYTES, then one
++ *   "more" line; PW_MAX_THREADS threads in all. One static fold table (one call at a time: pw_busy).
++ * Nothing is woken and no scheduling state is written: the only writes are our own table and counters.
++ */
++#include <kern/kern_types.h>
++#include <kern/task.h>
++#include <kern/thread.h>
++#include <kern/processor.h>
++#include <kern/locks.h>
++#include <kern/clock.h>
++#include <kern/waitq.h>
++#include <kern/turnstile.h>
++#include <kern/block_hint.h>
++#include <kern/thread_kernel_state.h>
++#include <ipc/ipc_port.h>
++#include <ipc/ipc_space.h>
++#include <mach/vm_param.h>
++#include <machine/machine_routines.h>
++#include <os/atomic_private.h>
++#include <string.h>
++#include <arm64/piano_waits.h>
++#include <arm64/piano_waits_core.h>
++
++extern void proc_name_kdp(struct proc *p, char *buf, int size);
++
++_Static_assert(PW_TH_WAIT == TH_WAIT && PW_TH_SUSP == TH_SUSP && PW_TH_RUN == TH_RUN && PW_TH_UNINT == TH_UNINT &&
++    PW_TH_TERM == TH_TERMINATE && PW_TH_IDLE == TH_IDLE, "piano_waits_core.h state bits");
++_Static_assert(kThreadWaitParkedWorkQueue == 0x0f && kThreadWaitParkedBoundWorkQueue == 0x15 &&
++    kThreadWaitVMEntryKUnwireEvent == 0x22, "piano_waits_core.h hint names");
++_Static_assert(WQT_QUEUE == 1 && WQT_TURNSTILE == 2 && WQT_PORT == 3 && WQT_PORT_SET == 5 && WQT_SELECT_SET == 6,
++    "piano_waits_core.h waitq names");
++
++static struct pw_proc pw_table;
++static uint32_t pw_busy;
++
++static bool
++pw_read(uint64_t src, void *dst, size_t n)
++{
++	src = VM_KERNEL_STRIP_UPTR(src);
++	if (src < VM_MIN_KERNEL_ADDRESS || src > VM_MAX_KERNEL_ADDRESS - n) {
++		return false;
++	}
++	return ml_nofault_copy((vm_offset_t)src, (vm_offset_t)dst, n) == n;
++}
++
++static uint64_t
++pw_raw(const void *field)
++{
++	uint64_t v;
++	memcpy(&v, field, sizeof v);           /* the bytes, not an authenticated load */
++	return VM_KERNEL_STRIP_UPTR(v);
++}
++
++static int64_t
++pw_text(uint64_t a)
++{
++	a = VM_KERNEL_STRIP_UPTR(a);
++	return (a && VM_KERNEL_IS_SLID(a)) ? (int64_t)(a - (uint64_t)vm_kernel_stext) : PW_NOADDR;
++}
++
++static void
++pw_event(event64_t ev, struct pw_thread *t)
++{
++	if (ev == 0) {
++		t->event_kind = PW_EV_NONE;
++	} else if (VM_KERNEL_IS_SLID(ev)) {
++		t->event_kind = PW_EV_TEXT;
++		t->event = (uint64_t)pw_text(ev);
++	} else {
++		t->event_kind = PW_EV_PERM;
++		t->event = VM_KERNEL_UNSLIDE_OR_PERM(ev);
++	}
++}
++
++/* Called with tasks_threads_lock held: names a task only if it is on the list. */
++static void
++pw_task_name(uint64_t task, struct pw_thread *t)
++{
++	task_t it;
++	t->on_pid = -1;
++	t->on_name[0] = 0;
++	queue_iterate(&tasks, it, task_t, tasks) {
++		if ((uint64_t)it == task) {
++			char name[PW_NAME];
++			t->on_pid = pid_from_task(it);
++			proc_name_kdp(get_bsdtask_info(it), name, (int)sizeof name);
++			pw_copy_name(t->on_name, name);
++			return;
++		}
++	}
++}
++
++static void
++pw_port_owner(uint64_t port, struct pw_thread *t)
++{
++	struct ipc_port p;
++	uint64_t task;
++	if (!pw_read(port, &p, sizeof p)) {
++		t->on_kind = PW_ON_UNREADABLE;
++		return;
++	}
++	if (waitq_held(&p.ip_waitq)) {
++		t->on_kind = PW_ON_LOCKED_PORT;
++		return;
++	}
++	t->on_kind = PW_ON_PORT;
++	t->on_pid = -1;
++	if (!ip_active(&p) || !ip_in_a_space(&p)) {
++		return;                        /* dead or in transit: no receiver */
++	}
++	t->on_id = p.ip_receiver_name;
++	if (pw_read(pw_raw(&p.ip_receiver) + offsetof(struct ipc_space, is_task), &task, sizeof task)) {
++		pw_task_name(VM_KERNEL_STRIP_UPTR(task), t);
++	}
++}
++
++static void
++pw_thread_owner(uint64_t thread, struct pw_thread *t)
++{
++	uint64_t tid = 0, tro = 0, task = 0;
++	t->on_kind = PW_ON_THREAD;
++	t->on_pid = -1;
++	if (pw_read(thread + offsetof(struct thread, thread_id), &tid, sizeof tid)) {
++		t->on_id = tid;
++	}
++	if (pw_read(thread + offsetof(struct thread, t_tro), &tro, sizeof tro) &&
++	    pw_read(VM_KERNEL_STRIP_UPTR(tro) + offsetof(struct thread_ro, tro_task), &task, sizeof task)) {
++		pw_task_name(VM_KERNEL_STRIP_UPTR(task), t);
++	}
++}
++
++/*
++ * The inheritor chain from ts, as kdp_turnstile_traverse_inheritor_chain: a thread or workqueue inheritor is the answer; else
++ * the receiver of the furthest port whose send turnstile is on the chain. from_port: ts is a port's receive turnstile and the
++ * receiver already stands in t, kept unless the chain gives an answer.
++ */
++static void
++pw_turnstile_owner(uint64_t ts, struct pw_thread *t, bool from_port)
++{
++	uint64_t port = 0;
++	for (unsigned hop = 0; hop < PW_HOPS && ts; hop++) {
++		struct turnstile c;
++		uint64_t send;
++		if (!pw_read(ts, &c, sizeof c)) {
++			if (!from_port) {
++				t->on_kind = PW_ON_UNREADABLE;
++			}
++			return;
++		}
++		if (waitq_held(&c.ts_waitq)) {
++			if (!from_port) {
++				t->on_kind = PW_ON_LOCKED_TS;
++			}
++			return;
++		}
++		if ((os_atomic_load(&c.ts_type_gencount, relaxed) & 0xff) == TURNSTILE_SYNC_IPC && c.ts_proprietor &&
++		    pw_read(c.ts_proprietor + offsetof(struct ipc_port, ip_send_turnstile), &send, sizeof send) &&
++		    VM_KERNEL_STRIP_UPTR(send) == ts) {
++			port = c.ts_proprietor;
++		}
++		if (c.ts_inheritor_flags & TURNSTILE_INHERITOR_TURNSTILE) {
++			ts = VM_KERNEL_STRIP_UPTR((uint64_t)c.ts_inheritor);
++			continue;
++		}
++		if ((c.ts_inheritor_flags & TURNSTILE_INHERITOR_THREAD) && c.ts_inheritor) {
++			pw_thread_owner(VM_KERNEL_STRIP_UPTR((uint64_t)c.ts_inheritor), t);
++			return;
++		}
++		if ((c.ts_inheritor_flags & TURNSTILE_INHERITOR_WORKQ) && c.ts_inheritor) {
++			t->on_kind = PW_ON_WORKQ;
++			t->on_pid = -1;
++			t->on_id = VM_KERNEL_UNSLIDE_OR_PERM(c.ts_inheritor);
++			return;
++		}
++		break;
++	}
++	if (port) {
++		pw_port_owner(port, t);
++	} else if (!from_port) {
++		t->on_kind = PW_ON_TS_UNKNOWN;
++	}
++}
++
++static void
++pw_wait_owner(uint64_t wq, struct pw_thread *t)
++{
++	struct waitq w;
++	if (!pw_read(wq, &w, sizeof w)) {
++		t->on_kind = PW_ON_UNREADABLE;
++		return;
++	}
++	t->wqtype = (uint8_t)waitq_type(&w);
++	switch (t->wqtype) {
++	case WQT_PORT:
++		pw_port_owner(wq - offsetof(struct ipc_port, ip_waitq), t);
++		if (t->on_kind == PW_ON_PORT && w.waitq_ts) {     /* a reply port: who will answer */
++			pw_turnstile_owner(VM_KERNEL_STRIP_UPTR((uint64_t)w.waitq_ts), t, true);
++		}
++		break;
++	case WQT_PORT_SET:
++		t->on_kind = PW_ON_PSET;
++		break;
++	case WQT_TURNSTILE:
++		pw_turnstile_owner(wq - offsetof(struct turnstile, ts_waitq), t, false);
++		break;
++	default:
++		break;                         /* an event queue or select: no owner */
++	}
++}
++
++static bool
++pw_read_pair(void *ctx, uint64_t addr, uint64_t pair[2])
++{
++	uint64_t w[2];
++	(void)ctx;
++	if (!pw_read(addr, w, sizeof w)) {
++		return false;
++	}
++	pair[0] = VM_KERNEL_STRIP_UPTR(w[0]);
++	pair[1] = VM_KERNEL_STRIP_UPTR(w[1]);
++	return true;
++}
++
++static void
++pw_backtrace(thread_t th, struct pw_thread *t)
++{
++	uint64_t lo = th->kernel_stack, hi = lo + kernel_stack_size, ks = pw_raw(&th->machine.kstackptr), raw[PW_FRAMES];
++	struct arm_kernel_saved_state ss;
++	if (lo == 0 || ks < lo || ks + sizeof(struct thread_kernel_state) > hi ||
++	    !pw_read(ks + offsetof(struct thread_kernel_state, machine.ss), &ss, sizeof ss)) {
++		return;
++	}
++	t->nbt = (uint8_t)pw_frames(pw_read_pair, NULL, lo, hi, VM_KERNEL_STRIP_UPTR(ss.fp), VM_KERNEL_STRIP_UPTR(ss.lr), raw);
++	for (unsigned i = 0; i < t->nbt; i++) {
++		t->bt[i] = pw_text(raw[i]);
++	}
++}
++
++static void
++pw_thread_read(thread_t th, uint64_t now, struct pw_thread *t)
++{
++	uint32_t st = (uint32_t)th->state;
++	uint64_t since, ns = 0;
++	thread_continue_t cont;
++	*t = (struct pw_thread){ .on_pid = -1, .cont = PW_NOADDR };
++	t->state = st & (PW_TH_WAIT | PW_TH_SUSP | PW_TH_RUN | PW_TH_UNINT | PW_TH_TERM | PW_TH_IDLE);
++	since = (st & TH_WAIT) ? th->last_run_time : th->last_made_runnable_time;
++	if (since && now > since) {
++		absolutetime_to_nanoseconds(now - since, &ns);
++	}
++	t->wait_ms = ns / 1000000;
++	if (!(st & TH_WAIT)) {
++		return;                        /* on a CPU or a run queue: no wait facts */
++	}
++	t->hint = (uint8_t)th->block_hint;
++	pw_event(th->wait_event, t);
++	cont = th->continuation;
++	if (cont) {
++		t->cont = pw_text((uint64_t)cont);
++	}
++	if (th->waitq.wq_q) {
++		pw_wait_owner((uint64_t)th->waitq.wq_q, t);
++	}
++	if (!cont && !(st & TH_RUN)) {
++		pw_backtrace(th, t);
++	}
++}
++
++static bool
++pw_lock_tasks(void)
++{
++	for (unsigned i = 0; i < 1000; i++) {
++		if (lck_mtx_try_lock(&tasks_threads_lock)) {
++			return true;
++		}
++		delay(1000);
++	}
++	return false;
++}
++
++/* With tasks_threads_lock held: the user task of the smallest pid above after whose name matches; counts nothing. */
++static task_t
++pw_next(int32_t after, const char *filter, int32_t *pid_out, char name_out[PW_NAME])
++{
++	task_t it, best = TASK_NULL;
++	int32_t best_pid = 0;
++	queue_iterate(&tasks, it, task_t, tasks) {
++		int32_t pid;
++		char name[PW_NAME];
++		if (it == kernel_task || (pid = pid_from_task(it)) <= after || (best != TASK_NULL && pid >= best_pid)) {
++			continue;
++		}
++		proc_name_kdp(get_bsdtask_info(it), name, (int)sizeof name);
++		if (!pw_name_match(filter, name)) {
++			continue;
++		}
++		best = it;
++		best_pid = pid;
++		pw_copy_name(name_out, name);
++	}
++	*pid_out = best_pid;
++	return best;
++}
++
++static void
++pw_send(struct pw_out *o, const char *line, size_t len, uint64_t threads, int (*emit)(const char *, void *), void *ctx)
++{
++	if (!o->stop && pw_take(o, len, threads) && emit(line, ctx)) {
++		o->stop = true;
++	}
++}
++
++void
++piano_print_waits(const char *name, int (*emit)(const char *line, void *ctx), void *ctx)
++{
++	static struct pw_out o;              /* under pw_busy, like the table */
++	char line[PW_LINE];
++	int32_t after = -1;
++	unsigned busy_tries = 0;
++	if (emit == NULL) {
++		return;
++	}
++	if (!os_atomic_cmpxchg(&pw_busy, 0, 1, acquire)) {
++		emit("waits: busy: another waits is running", ctx);
++		return;
++	}
++	if (name != NULL && name[0] == 0) {
++		name = NULL;
++	}
++	pw_out_begin(&o);
++	while (!o.stop) {
++		int32_t pid;
++		char pname[PW_NAME];
++		task_t task;
++		thread_t th;
++		if (!pw_lock_tasks()) {
++			emit("waits: busy: tasks_threads_lock was not free for 1 s", ctx);
++			break;
++		}
++		task = pw_next(after, name, &pid, pname);
++		if (task == TASK_NULL) {
++			lck_mtx_unlock(&tasks_threads_lock);
++			break;
++		}
++		pw_proc_begin(&pw_table, pid, pname);
++		if (!task_lock_try(task)) {
++			lck_mtx_unlock(&tasks_threads_lock);
++			if (++busy_tries < 20) {
++				delay(1000);
++				continue;                /* the same process again */
++			}
++			busy_tries = 0;
++			after = pid;
++			o.procs++;
++			pw_send(&o, line, pw_line_note(&pw_table, "task lock busy for 20 ms: threads not read", line, sizeof line), 0,
++			    emit, ctx);
++			continue;
++		}
++		busy_tries = 0;
++		after = pid;
++		o.procs++;
++		uint64_t now = mach_absolute_time();
++		queue_iterate(&task->threads, th, thread_t, task_threads) {
++			struct pw_thread t;
++			if (o.threads >= PW_MAX_THREADS) {
++				break;
++			}
++			pw_thread_read(th, now, &t);
++			pw_fold(&pw_table, &t, &o);
++		}
++		task_unlock(task);
++		lck_mtx_unlock(&tasks_threads_lock);
++		for (uint32_t i = 0; i < pw_table.ngroups; i++) {
++			pw_send(&o, line, pw_line_group(&pw_table, &pw_table.g[i], line, sizeof line), pw_table.g[i].count, emit, ctx);
++		}
++		if (pw_table.other) {
++			pw_send(&o, line, pw_line_other(&pw_table, line, sizeof line), pw_table.other, emit, ctx);
++		}
++		if (o.threads >= PW_MAX_THREADS) {
++			emit("waits: thread cap reached: the walk stops here", ctx);
++			break;
++		}
++	}
++	if (o.more_lines) {
++		pw_line_more(&o, line, sizeof line);
++		emit(line, ctx);
++	}
++	pw_line_summary(&o, line, sizeof line);
++	emit(line, ctx);
++	os_atomic_store(&pw_busy, 0, release);
++}
+diff --git a/osfmk/arm64/piano_waits.h b/osfmk/arm64/piano_waits.h
+new file mode 100644
+index 0000000..a94e231
+--- /dev/null
++++ b/osfmk/arm64/piano_waits.h
+@@ -0,0 +1,20 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// k27 0177: the "waits" command of the USB debug console (PianoDwc3): the kernel wait of every user thread, folded.
++#ifndef PIANO_WAITS_H
++#define PIANO_WAITS_H
++#ifdef __cplusplus
++extern "C" {
++#endif
++/*
++ * piano_print_waits(name, emit, ctx): one line per folded group of user threads, for every process or for those whose name
++ * begins with name (NULL or "": all), then at most one "more" line and a summary line (piano_waits_core.h has the format).
++ * emit gets each line without its newline, with no lock held, and returns nonzero to stop (Ctrl-C). Nothing is allocated;
++ * tasks_threads_lock and each task's lock are taken by try-lock only (the call waits at most 1 s for each, sleeping between
++ * tries with no lock held, then prints "busy"), so the caller must be a thread that may sleep. One call at a time: a second
++ * one prints "waits: busy" and returns.
++ */
++void piano_print_waits(const char *name, int (*emit)(const char *line, void *ctx), void *ctx);
++#ifdef __cplusplus
++}
++#endif
++#endif /* PIANO_WAITS_H */
+diff --git a/osfmk/arm64/piano_waits_core.h b/osfmk/arm64/piano_waits_core.h
+new file mode 100644
+index 0000000..63b40b5
+--- /dev/null
++++ b/osfmk/arm64/piano_waits_core.h
+@@ -0,0 +1,590 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++/*
++ * k27 0177: the pure part of piano_print_waits() (piano_waits.c): the kernel frame walk inside the thread's own stack, the fold
++ * of identical threads, the lines and the output caps. Integers and characters only: the host test (UniXNU-piano
++ * tooling/k27/piano-waits) compiles this header byte for byte, with the kernel's reads replaced by a model.
++ *
++ * One line per folded group, then at most one "more" line and the summary:
++ *   waits: <proc>[pid] x<threads> state=<RWUSTI> wait=<ms> event=<t+off|h:perm|-> kind=<hint>/<waitq> on=<owner> cont=<t+off|->
++ *          bt=<t+off,...|->
++ *   waits: N more lines (M threads) not printed: output cap (L lines, B bytes)
++ *   waits: procs=N threads=N blocked=N runnable=N longest=<proc>[pid] <ms>
++ * t+off is an offset from the kernel's text base (vm_kernel_stext): add the unstripped kernel's __TEXT address to symbolicate.
++ * h:perm is a heap address as stackshot gives it (VM_KERNEL_UNSLIDE_OR_PERM). on= is self/port:NAME (the thread's own task
++ * receives), proc[pid]/port:NAME (another task receives), proc[pid]/thread:TID (a turnstile's inheritor thread), self/pset,
++ * workq:perm, locked/port, locked/ts (the wait queue's lock was held when read), ts:? (no inheritor), unreadable, or -.
++ */
++#ifndef PIANO_WAITS_CORE_H
++#define PIANO_WAITS_CORE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define PW_FRAMES     8u                 /* kernel return addresses per thread */
++#define PW_NAME       24u                /* bytes of a process name kept, with its NUL */
++#define PW_GROUPS     48u                /* folded lines per process; the threads beyond are counted on one line */
++#define PW_HOPS       8u                 /* turnstile inheritor hops followed */
++#define PW_LINE       384u               /* the longest line, with its NUL */
++#define PW_MAX_LINES  1200u              /* output caps, then one "more" line */
++#define PW_MAX_BYTES  (160u * 1024u)
++#define PW_MAX_THREADS 16384u            /* threads read in one call */
++#define PW_NOADDR     INT64_MIN          /* an address outside the kernel collection */
++
++/* thread->state bits (osfmk/kern/thread.h TH_*; piano_waits.c asserts they agree) */
++#define PW_TH_WAIT    0x01u
++#define PW_TH_SUSP    0x02u
++#define PW_TH_RUN     0x04u
++#define PW_TH_UNINT   0x08u
++#define PW_TH_TERM    0x10u
++#define PW_TH_IDLE    0x80u
++
++enum pw_event_kind { PW_EV_NONE, PW_EV_TEXT, PW_EV_PERM };
++enum pw_on { PW_ON_NONE, PW_ON_PORT, PW_ON_PSET, PW_ON_THREAD, PW_ON_WORKQ, PW_ON_LOCKED_PORT, PW_ON_LOCKED_TS, PW_ON_TS_UNKNOWN,
++	     PW_ON_UNREADABLE };
++
++/* One thread as the walk read it. Everything but wait_ms is the fold key. */
++struct pw_thread {
++	uint32_t state;              /* PW_TH_* */
++	uint8_t  hint;               /* block_hint_t (osfmk/kern/block_hint.h) */
++	uint8_t  wqtype;             /* WQT_* of the wait queue, 0 without one */
++	uint8_t  event_kind;         /* enum pw_event_kind */
++	uint8_t  on_kind;            /* enum pw_on */
++	uint8_t  nbt;
++	int32_t  on_pid;             /* the owner's pid, -1 when it is no live task */
++	uint64_t wait_ms;            /* blocked: since it was switched off; otherwise since it was made runnable */
++	uint64_t event;              /* a text offset (PW_EV_TEXT, as int64) or the permuted value (PW_EV_PERM) */
++	uint64_t on_id;              /* port name, thread id, or the permuted workqueue */
++	int64_t  cont;               /* text offset of the continuation, PW_NOADDR without one */
++	int64_t  bt[PW_FRAMES];      /* text offsets */
++	char     on_name[PW_NAME];
++};
++
++struct pw_group {
++	struct pw_thread t;          /* the first thread's facts, t.wait_ms the longest */
++	uint32_t count;
++};
++
++/* The fold table of one process. */
++struct pw_proc {
++	int32_t  pid;
++	char     name[PW_NAME];
++	uint32_t ngroups;
++	uint32_t other;              /* threads that found the table full */
++	uint64_t other_wait_ms;
++	struct pw_group g[PW_GROUPS];
++};
++
++/* The output budget and the summary's totals over one call. */
++struct pw_out {
++	uint32_t lines, bytes;
++	uint32_t more_lines;
++	uint64_t more_threads;
++	bool     capped, stop;
++	uint32_t procs, threads, blocked, runnable;
++	uint64_t longest_ms;
++	int32_t  longest_pid;
++	char     longest_name[PW_NAME];
++};
++
++/* ------------------------------------------------------------------------------------------------ bounded text */
++struct pw_buf {
++	char  *p;
++	size_t size, len;            /* len < size always; p[len] == 0 */
++};
++
++static inline void
++pw_c(struct pw_buf *b, char c)
++{
++	if (b->len + 1 < b->size) {
++		b->p[b->len++] = c;
++		b->p[b->len] = 0;
++	}
++}
++
++static inline void
++pw_s(struct pw_buf *b, const char *s)
++{
++	for (size_t i = 0; s[i]; i++) {
++		pw_c(b, s[i]);
++	}
++}
++
++static inline void
++pw_u(struct pw_buf *b, uint64_t v)
++{
++	char d[21];
++	unsigned n = 0;
++	do {
++		d[n++] = (char)('0' + v % 10);
++		v /= 10;
++	} while (v && n < sizeof d);
++	while (n) {
++		pw_c(b, d[--n]);
++	}
++}
++
++static inline void
++pw_x(struct pw_buf *b, uint64_t v)
++{
++	char d[17];
++	unsigned n = 0;
++	do {
++		d[n++] = "0123456789abcdef"[v & 15];
++		v >>= 4;
++	} while (v && n < sizeof d);
++	pw_s(b, "0x");
++	while (n) {
++		pw_c(b, d[--n]);
++	}
++}
++
++static inline void
++pw_i(struct pw_buf *b, int64_t v)
++{
++	if (v < 0) {
++		pw_c(b, '-');
++		pw_u(b, (uint64_t)0 - (uint64_t)v);
++	} else {
++		pw_u(b, (uint64_t)v);
++	}
++}
++
++/* A text offset: t+0x1234, t-0x10 (below the text base), ? (outside the collection). */
++static inline void
++pw_off(struct pw_buf *b, int64_t off)
++{
++	if (off == PW_NOADDR) {
++		pw_c(b, '?');
++	} else if (off < 0) {
++		pw_s(b, "t-");
++		pw_x(b, (uint64_t)0 - (uint64_t)off);
++	} else {
++		pw_s(b, "t+");
++		pw_x(b, (uint64_t)off);
++	}
++}
++
++/* ------------------------------------------------------------------------------------------------ names */
++static inline const char *
++pw_hint_name(uint8_t hint)
++{
++	/* kThreadWait* in osfmk/kern/block_hint.h, by value 0x00..0x22 */
++	static const char *const names[] = {
++		"none", "kmutex", "port_recv", "pset_recv", "port_send", "port_send_transit", "semaphore", "krwlock_read",
++		"krwlock_write", "krwlock_upgrade", "ulock", "pthread_mutex", "pthread_rwlock_read", "pthread_rwlock_write",
++		"pthread_cond", "parked_wq", "workloop_sync", "on_process", "sleep_inheritor", "eventlink", "compressor",
++		"parked_bound_wq", "page_busy", "plreq", "pager_ready", "paging_activity", "mapping", "memory_blocked", "paging",
++		"pagein_throttle", "exclave_core", "exclave_kit", "vme_excl", "vme_shared", "vme_kunwire",
++	};
++	return hint < sizeof names / sizeof names[0] ? names[hint] : NULL;
++}
++
++static inline const char *
++pw_wqtype_name(uint8_t type)
++{
++	/* WQT_* in osfmk/kern/waitq.h */
++	static const char *const names[] = { "-", "queue", "turnstile", "port", "select", "pset", "selset" };
++	return type < sizeof names / sizeof names[0] ? names[type] : NULL;
++}
++
++static inline void
++pw_state(struct pw_buf *b, uint32_t st)
++{
++	size_t at = b->len;
++	if (st & PW_TH_RUN) {
++		pw_c(b, 'R');
++	}
++	if (st & PW_TH_WAIT) {
++		pw_c(b, 'W');
++	}
++	if (st & PW_TH_UNINT) {
++		pw_c(b, 'U');
++	}
++	if (st & PW_TH_SUSP) {
++		pw_c(b, 'S');
++	}
++	if (st & PW_TH_TERM) {
++		pw_c(b, 'T');
++	}
++	if (st & PW_TH_IDLE) {
++		pw_c(b, 'I');
++	}
++	if (b->len == at) {
++		pw_c(b, '-');
++	}
++}
++
++/* A process filter: NULL or "" takes all, else a prefix of the name (of its first PW_NAME - 1 characters). */
++static inline bool
++pw_name_match(const char *filter, const char *name)
++{
++	if (filter == NULL) {
++		return true;
++	}
++	for (size_t i = 0; filter[i]; i++) {
++		if (i + 1 >= PW_NAME) {
++			return true;         /* the kept name ends here */
++		}
++		if (name[i] != filter[i]) {
++			return false;
++		}
++	}
++	return true;
++}
++
++static inline void
++pw_copy_name(char dst[PW_NAME], const char *src)
++{
++	size_t i = 0;
++	for (; src != NULL && src[i] && i + 1 < PW_NAME; i++) {
++		dst[i] = src[i];
++	}
++	dst[i] = 0;
++}
++
++/* ------------------------------------------------------------------------------------------------ frames */
++/*
++ * The kernel frame chain of a blocked thread, inside its own kernel stack [lo, hi): lr is the return address saved at the
++ * switch, fp the saved frame pointer. A frame record {next fp, lr} is read only when it lies wholly inside the stack, is 8-byte
++ * aligned and above the previous one (the stack grows down, so a caller's frame is higher); read() may fail (nofault copy), and
++ * then the walk ends. Returns the addresses stored in out, at most PW_FRAMES.
++ */
++typedef bool (*pw_read_pair_fn)(void *ctx, uint64_t addr, uint64_t pair[2]);
++
++static inline unsigned
++pw_frames(pw_read_pair_fn read, void *ctx, uint64_t lo, uint64_t hi, uint64_t fp, uint64_t lr, uint64_t out[PW_FRAMES])
++{
++	unsigned n = 0;
++	uint64_t prev = 0;
++	if (lr == 0 || hi <= lo || hi - lo < 16) {
++		return 0;
++	}
++	out[n++] = lr;
++	while (n < PW_FRAMES) {
++		uint64_t pair[2];
++		if (fp == 0 || (fp & 7) || fp < lo || fp > hi - 16 || (prev && fp <= prev)) {
++			break;
++		}
++		if (!read(ctx, fp, pair) || pair[1] == 0) {
++			break;
++		}
++		out[n++] = pair[1];
++		prev = fp;
++		fp = pair[0];
++	}
++	return n;
++}
++
++/* ------------------------------------------------------------------------------------------------ fold */
++static inline void
++pw_proc_begin(struct pw_proc *p, int32_t pid, const char *name)
++{
++	p->pid = pid;
++	pw_copy_name(p->name, name);
++	p->ngroups = 0;
++	p->other = 0;
++	p->other_wait_ms = 0;
++}
++
++/* Parked workqueue threads each wait on an event of their own: their event is not part of the key. */
++static inline bool
++pw_event_in_key(const struct pw_thread *t)
++{
++	return t->hint != 0x0f && t->hint != 0x15;   /* kThreadWaitParkedWorkQueue, kThreadWaitParkedBoundWorkQueue */
++}
++
++static inline bool
++pw_same(const struct pw_thread *a, const struct pw_thread *b)
++{
++	if (a->state != b->state || a->hint != b->hint || a->wqtype != b->wqtype || a->event_kind != b->event_kind ||
++	    a->on_kind != b->on_kind || a->on_pid != b->on_pid || a->on_id != b->on_id || a->cont != b->cont || a->nbt != b->nbt) {
++		return false;
++	}
++	if (pw_event_in_key(a) && a->event != b->event) {
++		return false;
++	}
++	for (unsigned i = 0; i < a->nbt && i < PW_FRAMES; i++) {
++		if (a->bt[i] != b->bt[i]) {
++			return false;
++		}
++	}
++	for (unsigned i = 0; i < PW_NAME; i++) {
++		if (a->on_name[i] != b->on_name[i]) {
++			return false;
++		}
++		if (!a->on_name[i]) {
++			break;
++		}
++	}
++	return true;
++}
++
++static inline void
++pw_fold(struct pw_proc *p, const struct pw_thread *t, struct pw_out *o)
++{
++	bool blocked = (t->state & PW_TH_WAIT) && !(t->state & PW_TH_RUN);
++	o->threads++;
++	if (blocked) {
++		o->blocked++;
++		if (t->wait_ms > o->longest_ms || o->longest_pid < 0) {
++			o->longest_ms = t->wait_ms;
++			o->longest_pid = p->pid;
++			pw_copy_name(o->longest_name, p->name);
++		}
++	} else if (t->state & PW_TH_RUN) {
++		o->runnable++;
++	}
++	for (uint32_t i = 0; i < p->ngroups; i++) {
++		struct pw_group *g = &p->g[i];
++		if (pw_same(&g->t, t)) {
++			g->count++;
++			if (t->wait_ms > g->t.wait_ms) {
++				g->t.wait_ms = t->wait_ms;
++			}
++			return;
++		}
++	}
++	if (p->ngroups < PW_GROUPS) {
++		p->g[p->ngroups].t = *t;
++		p->g[p->ngroups].count = 1;
++		p->ngroups++;
++	} else {
++		p->other++;
++		if (t->wait_ms > p->other_wait_ms) {
++			p->other_wait_ms = t->wait_ms;
++		}
++	}
++}
++
++/* ------------------------------------------------------------------------------------------------ lines */
++static inline void
++pw_proc_tag(struct pw_buf *b, const char *name, int32_t pid)
++{
++	pw_s(b, name[0] ? name : "?");
++	pw_c(b, '[');
++	pw_i(b, pid);
++	pw_c(b, ']');
++}
++
++static inline void
++pw_on(struct pw_buf *b, const struct pw_proc *p, const struct pw_thread *t)
++{
++	bool self = t->on_pid >= 0 && t->on_pid == p->pid;
++	switch (t->on_kind) {
++	case PW_ON_PORT:
++	case PW_ON_THREAD:
++		if (self) {
++			pw_s(b, "self");
++		} else if (t->on_pid >= 0) {
++			pw_proc_tag(b, t->on_name, t->on_pid);
++		} else {
++			pw_c(b, '?');
++		}
++		if (t->on_kind == PW_ON_PORT) {
++			pw_s(b, "/port:");
++			pw_x(b, t->on_id);
++		} else {
++			pw_s(b, "/thread:");
++			pw_u(b, t->on_id);
++		}
++		break;
++	case PW_ON_PSET:
++		pw_s(b, "self/pset");
++		break;
++	case PW_ON_WORKQ:
++		pw_s(b, "workq:");
++		pw_x(b, t->on_id);
++		break;
++	case PW_ON_LOCKED_PORT:
++		pw_s(b, "locked/port");
++		break;
++	case PW_ON_LOCKED_TS:
++		pw_s(b, "locked/ts");
++		break;
++	case PW_ON_TS_UNKNOWN:
++		pw_s(b, "ts:?");
++		break;
++	case PW_ON_UNREADABLE:
++		pw_s(b, "unreadable");
++		break;
++	default:
++		pw_c(b, '-');
++		break;
++	}
++}
++
++static inline size_t
++pw_line_group(const struct pw_proc *p, const struct pw_group *g, char *buf, size_t size)
++{
++	struct pw_buf b = { buf, size, 0 };
++	const struct pw_thread *t = &g->t;
++	const char *name;
++	if (size == 0) {
++		return 0;
++	}
++	buf[0] = 0;
++	pw_s(&b, "waits: ");
++	pw_proc_tag(&b, p->name, p->pid);
++	pw_s(&b, " x");
++	pw_u(&b, g->count);
++	pw_s(&b, " state=");
++	pw_state(&b, t->state);
++	pw_s(&b, " wait=");
++	pw_u(&b, t->wait_ms);
++	pw_s(&b, " event=");
++	if (t->event_kind == PW_EV_TEXT) {
++		pw_off(&b, (int64_t)t->event);
++	} else if (t->event_kind == PW_EV_PERM && !pw_event_in_key(t) && g->count > 1) {
++		pw_s(&b, "*");               /* folded parked threads: each had its own */
++	} else if (t->event_kind == PW_EV_PERM) {
++		pw_s(&b, "h:");
++		pw_x(&b, t->event);
++	} else {
++		pw_c(&b, '-');
++	}
++	pw_s(&b, " kind=");
++	if (t->state & PW_TH_WAIT) {
++		if ((name = pw_hint_name(t->hint)) != NULL) {
++			pw_s(&b, name);
++		} else {
++			pw_s(&b, "hint");
++			pw_x(&b, t->hint);
++		}
++		pw_c(&b, '/');
++		if ((name = pw_wqtype_name(t->wqtype)) != NULL) {
++			pw_s(&b, name);
++		} else {
++			pw_s(&b, "wq");
++			pw_u(&b, t->wqtype);
++		}
++	} else {
++		pw_c(&b, '-');
++	}
++	pw_s(&b, " on=");
++	pw_on(&b, p, t);
++	pw_s(&b, " cont=");
++	if (t->cont == PW_NOADDR) {
++		pw_c(&b, '-');
++	} else {
++		pw_off(&b, t->cont);
++	}
++	pw_s(&b, " bt=");
++	if (t->nbt == 0) {
++		pw_c(&b, '-');
++	}
++	for (unsigned i = 0; i < t->nbt && i < PW_FRAMES; i++) {
++		if (i) {
++			pw_c(&b, ',');
++		}
++		pw_off(&b, t->bt[i]);
++	}
++	return b.len;
++}
++
++static inline size_t
++pw_line_other(const struct pw_proc *p, char *buf, size_t size)
++{
++	struct pw_buf b = { buf, size, 0 };
++	if (size == 0) {
++		return 0;
++	}
++	buf[0] = 0;
++	pw_s(&b, "waits: ");
++	pw_proc_tag(&b, p->name, p->pid);
++	pw_s(&b, " x");
++	pw_u(&b, p->other);
++	pw_s(&b, " not folded (more than ");
++	pw_u(&b, PW_GROUPS);
++	pw_s(&b, " kinds of wait) longest wait=");
++	pw_u(&b, p->other_wait_ms);
++	return b.len;
++}
++
++static inline size_t
++pw_line_note(const struct pw_proc *p, const char *what, char *buf, size_t size)
++{
++	struct pw_buf b = { buf, size, 0 };
++	if (size == 0) {
++		return 0;
++	}
++	buf[0] = 0;
++	pw_s(&b, "waits: ");
++	pw_proc_tag(&b, p->name, p->pid);
++	pw_c(&b, ' ');
++	pw_s(&b, what);
++	return b.len;
++}
++
++static inline size_t
++pw_line_more(const struct pw_out *o, char *buf, size_t size)
++{
++	struct pw_buf b = { buf, size, 0 };
++	if (size == 0) {
++		return 0;
++	}
++	buf[0] = 0;
++	pw_s(&b, "waits: ");
++	pw_u(&b, o->more_lines);
++	pw_s(&b, " more lines (");
++	pw_u(&b, o->more_threads);
++	pw_s(&b, " threads) not printed: output cap (");
++	pw_u(&b, PW_MAX_LINES);
++	pw_s(&b, " lines, ");
++	pw_u(&b, PW_MAX_BYTES);
++	pw_s(&b, " bytes)");
++	return b.len;
++}
++
++static inline size_t
++pw_line_summary(const struct pw_out *o, char *buf, size_t size)
++{
++	struct pw_buf b = { buf, size, 0 };
++	if (size == 0) {
++		return 0;
++	}
++	buf[0] = 0;
++	pw_s(&b, "waits: procs=");
++	pw_u(&b, o->procs);
++	pw_s(&b, " threads=");
++	pw_u(&b, o->threads);
++	pw_s(&b, " blocked=");
++	pw_u(&b, o->blocked);
++	pw_s(&b, " runnable=");
++	pw_u(&b, o->runnable);
++	pw_s(&b, " longest=");
++	if (o->longest_pid >= 0) {
++		pw_proc_tag(&b, o->longest_name, o->longest_pid);
++		pw_c(&b, ' ');
++		pw_u(&b, o->longest_ms);
++	} else {
++		pw_c(&b, '-');
++	}
++	return b.len;
++}
++
++static inline void
++pw_out_begin(struct pw_out *o)
++{
++	*o = (struct pw_out){ .longest_pid = -1 };
++}
++
++/*
++ * Whether a line of len bytes may still go out; once one did not fit, none does (the count goes to the "more" line).
++ * threads: the threads the line stands for.
++ */
++static inline bool
++pw_take(struct pw_out *o, size_t len, uint64_t threads)
++{
++	if (!o->capped && o->lines < PW_MAX_LINES && (uint64_t)o->bytes + len + 1 <= PW_MAX_BYTES) {
++		o->lines++;
++		o->bytes += (uint32_t)(len + 1);
++		return true;
++	}
++	o->capped = true;
++	o->more_lines++;
++	o->more_threads += threads;
++	return false;
++}
++
++#endif /* PIANO_WAITS_CORE_H */
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+index 898afe8..0efbd30 100644
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -72,6 +72,7 @@ osfmk/arm64/machine_routines.c		standard
+ osfmk/arm64/piano_dev_abi.c		standard
+ osfmk/arm64/piano_pm.c		standard
+ osfmk/arm64/piano_vm_kpi.c		standard
++osfmk/arm64/piano_waits.c		standard
+ osfmk/arm64/machine_routines_asm.s	optional nos_arm_asm
+ osfmk/arm64/machine_task.c		standard
+ osfmk/arm/machine_routines_apple.c	optional nos_arm_asm
