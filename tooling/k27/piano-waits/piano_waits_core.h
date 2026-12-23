@@ -11,8 +11,10 @@
  *   waits: procs=N threads=N blocked=N runnable=N longest=<proc>[pid] <ms>   (the longest wait that is not idle: pw_idle)
  * t+off is an offset from the kernel's text base (vm_kernel_stext): add the unstripped kernel's __TEXT address to symbolicate.
  * h:perm is a heap address as stackshot gives it (VM_KERNEL_UNSLIDE_OR_PERM). on= is self/port:NAME (the thread's own task
- * receives), proc[pid]/port:NAME (another task receives), proc[pid]/thread:TID (a turnstile's inheritor thread), self/pset,
- * workq:perm, locked/port, locked/ts (the wait queue's lock was held when read), ts:? (no inheritor), unreadable, or -.
+ * receives), proc[pid]/port:NAME (another task receives), proc[pid]/thread:TID (a turnstile's inheritor thread),
+ * proc[pid]/reply:NAME (a sync RPC on the special reply port NAME, its inheritor chain empty: the server is the pid the port
+ * keeps; ?[pid] when that pid is on no listed task, ?/reply:NAME when the port keeps none), self/pset, workq:perm, locked/port,
+ * locked/ts (the wait queue's lock was held when read), ts:? (no inheritor), unreadable, or -.
  */
 #ifndef PIANO_WAITS_CORE_H
 #define PIANO_WAITS_CORE_H
@@ -41,7 +43,7 @@
 
 enum pw_event_kind { PW_EV_NONE, PW_EV_TEXT, PW_EV_PERM };
 enum pw_on { PW_ON_NONE, PW_ON_PORT, PW_ON_PSET, PW_ON_THREAD, PW_ON_WORKQ, PW_ON_LOCKED_PORT, PW_ON_LOCKED_TS, PW_ON_TS_UNKNOWN,
-	     PW_ON_UNREADABLE };
+	     PW_ON_UNREADABLE, PW_ON_REPLY };
 
 /* One thread as the walk read it. Everything but wait_ms is the fold key. */
 struct pw_thread {
@@ -51,7 +53,7 @@ struct pw_thread {
 	uint8_t  event_kind;         /* enum pw_event_kind */
 	uint8_t  on_kind;            /* enum pw_on */
 	uint8_t  nbt;
-	int32_t  on_pid;             /* the owner's pid, -1 when it is no live task */
+	int32_t  on_pid;             /* the owner's pid, -1 when it is no live task (PW_ON_REPLY: the pid the port keeps, or -1) */
 	uint64_t wait_ms;            /* blocked: since it was switched off; otherwise since it was made runnable */
 	uint64_t event;              /* a text offset (PW_EV_TEXT, as int64) or the permuted value (PW_EV_PERM) */
 	uint64_t on_id;              /* port name, thread id, or the permuted workqueue */
@@ -243,6 +245,23 @@ pw_copy_name(char dst[PW_NAME], const char *src)
 	dst[i] = 0;
 }
 
+/*
+ * A task's name into out: "" when it has no process. fn is proc_name_kdp(), which returns without writing anything for a NULL
+ * process (bsd/kern/kern_proc.c:1700), so the buffer starts zeroed and fn is called only with a process.
+ */
+typedef void (*pw_name_fn)(void *proc, char *buf, int size);
+
+static inline void
+pw_name_of(pw_name_fn fn, void *proc, char out[PW_NAME])
+{
+	char raw[PW_NAME] = { 0 };
+	if (proc != NULL) {
+		fn(proc, raw, (int)sizeof raw);
+	}
+	raw[PW_NAME - 1] = 0;
+	pw_copy_name(out, raw);
+}
+
 /* ------------------------------------------------------------------------------------------------ frames */
 /*
  * The kernel frame chain of a blocked thread, inside its own kernel stack [lo, hi): lr is the return address saved at the
@@ -322,12 +341,27 @@ pw_same(const struct pw_thread *a, const struct pw_thread *b)
 
 /*
  * An idle wait: a parked workqueue thread, or a receive on a port set or on a port the thread's own task receives (a server
- * waiting for work). The summary's longest= leaves these out, so it names the longest wait for someone else.
+ * waiting for work). The summary's longest= leaves these out, so it names the longest wait for someone else. A wait on a
+ * special reply port (PW_ON_REPLY) is an outstanding RPC, never idle, whether or not its server was found.
  */
 static inline bool
 pw_idle(const struct pw_thread *t, int32_t pid)
 {
 	return !pw_event_in_key(t) || t->on_kind == PW_ON_PSET || (t->on_kind == PW_ON_PORT && t->on_pid == pid);
+}
+
+/*
+ * A wait on a special reply port whose receive turnstile's inheritor chain gave no answer (piano_waits.c, as stackshot's
+ * kdp_turnstile_traverse_inheritor_chain falls back, kern/turnstile.c:3388): the server is the pid the port keeps (ip_pid, 0
+ * before a send-once right was copied out). Returns whether that pid is to be named.
+ */
+static inline bool
+pw_reply_owner(struct pw_thread *t, int32_t reply_pid)
+{
+	t->on_kind = PW_ON_REPLY;
+	t->on_pid = reply_pid > 0 ? reply_pid : -1;
+	t->on_name[0] = 0;
+	return reply_pid > 0;
 }
 
 static inline void
@@ -384,6 +418,7 @@ pw_on(struct pw_buf *b, const struct pw_proc *p, const struct pw_thread *t)
 	switch (t->on_kind) {
 	case PW_ON_PORT:
 	case PW_ON_THREAD:
+	case PW_ON_REPLY:
 		if (self) {
 			pw_s(b, "self");
 		} else if (t->on_pid >= 0) {
@@ -393,6 +428,9 @@ pw_on(struct pw_buf *b, const struct pw_proc *p, const struct pw_thread *t)
 		}
 		if (t->on_kind == PW_ON_PORT) {
 			pw_s(b, "/port:");
+			pw_x(b, t->on_id);
+		} else if (t->on_kind == PW_ON_REPLY) {
+			pw_s(b, "/reply:");
 			pw_x(b, t->on_id);
 		} else {
 			pw_s(b, "/thread:");
@@ -595,6 +633,23 @@ pw_take(struct pw_out *o, size_t len, uint64_t nthreads)
 	o->more_lines++;
 	o->more_threads += nthreads;
 	return false;
+}
+
+/*
+ * One line to emit, or past the cap a poll: emit(NULL, ctx) prints nothing and only answers whether to stop, so Ctrl-C still
+ * ends a walk whose lines no longer go out. A nonzero answer stops the walk (o->stop).
+ */
+typedef int (*pw_emit_fn)(const char *line, void *ctx);
+
+static inline void
+pw_send(struct pw_out *o, const char *line, size_t len, uint64_t nthreads, pw_emit_fn emit, void *ctx)
+{
+	if (o->stop) {
+		return;
+	}
+	if (emit(pw_take(o, len, nthreads) ? line : NULL, ctx)) {
+		o->stop = true;
+	}
 }
 
 #endif /* PIANO_WAITS_CORE_H */

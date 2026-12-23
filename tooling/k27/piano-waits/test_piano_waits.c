@@ -312,6 +312,10 @@ test_bounds_of_lines(void)
 	char big[PW_LINE];
 	size_t len = pw_line_group(p, &g, big, sizeof big);
 	CHECK(len == strlen(big) && len + 1 < PW_LINE);
+	struct pw_group gr = g;
+	gr.t.on_kind = PW_ON_REPLY;
+	CHECK(pw_line_group(p, &gr, big, sizeof big) + 1 < PW_LINE);
+	len = pw_line_group(p, &g, big, sizeof big);
 	for (size_t size = 0; size < 64; size++) {
 		char *small = malloc(size ? size : 1);
 		assert(small);
@@ -398,6 +402,169 @@ test_names(void)
 	CHECK(!strcmp(pw_wqtype_name(6), "selset") && pw_wqtype_name(7) == NULL);
 }
 
+/* ------------------------------------------------------------------------------------------------ review 12-24 */
+/* proc_name_kdp() as the k27 tree has it (bsd/kern/kern_proc.c:1700): nothing written for a NULL process. */
+static unsigned kdp_calls;
+static bool kdp_saw_dirty;
+
+static void
+model_kdp_name(void *proc, char *buf, int size)
+{
+	kdp_calls++;
+	for (int i = 0; i < size; i++) {
+		kdp_saw_dirty |= buf[i] != 0;
+	}
+	if (proc == NULL) {
+		return;
+	}
+	snprintf(buf, (size_t)size, "%s", (const char *)proc);
+}
+
+static void
+model_unterminated(void *proc, char *buf, int size)
+{
+	(void)proc;
+	memset(buf, 'x', (size_t)size);           /* a name with no NUL in reach: cut, still terminated */
+}
+
+static void
+test_review_names(void)
+{
+	/* 1: a task without a process prints "?", never what the buffer held before; a filter does not match it */
+	char out[PW_NAME];
+	memset(out, 0xa5, sizeof out);
+	kdp_calls = 0;
+	kdp_saw_dirty = false;
+	pw_name_of(model_kdp_name, NULL, out);
+	CHECK(out[0] == 0 && kdp_calls == 0);
+	pw_name_of(model_kdp_name, "opendirectoryd", out);
+	CHECK(!strcmp(out, "opendirectoryd") && kdp_calls == 1 && !kdp_saw_dirty);
+	pw_name_of(model_unterminated, "x", out);
+	CHECK(strlen(out) == PW_NAME - 1);
+	pw_name_of(model_kdp_name, NULL, out);
+	CHECK(out[0] == 0);
+	CHECK(!pw_name_match("launchd", out) && pw_name_match(NULL, out));
+
+	char line[PW_LINE];
+	struct pw_thread t = port_wait(0x55aa, 0, "", 0x1503, 10);
+	memset(t.on_name, 0xa5, sizeof t.on_name);
+	pw_name_of(model_kdp_name, NULL, t.on_name);       /* a port the kernel task (no process) receives */
+	pw_proc_begin(&table, 150, "opendirectoryd");
+	struct pw_group g = { .t = t, .count = 1 };
+	pw_line_group(&table, &g, line, sizeof line);
+	CHECK_STR(line, "waits: opendirectoryd[150] x1 state=W wait=10 event=h:0x55aa kind=port_recv/port on=?[0]/port:0x1503 "
+	    "cont=- bt=t+0x1a2b0,t+0x1a000,t+0x2f00");
+}
+
+/* 2: the console's emit: prints a line, or with NULL only answers; Ctrl-C at line abort_at. */
+struct model_console {
+	unsigned lines, polls, calls_after_stop, abort_at;
+	bool stopped;
+};
+
+static int
+model_emit(const char *line, void *ctx)
+{
+	struct model_console *c = ctx;
+	if (c->stopped) {
+		c->calls_after_stop++;
+	}
+	if (line) {
+		c->lines++;
+	} else {
+		c->polls++;
+	}
+	if (c->lines + c->polls >= c->abort_at) {
+		c->stopped = true;
+		return 1;
+	}
+	return 0;
+}
+
+static void
+test_review_cancel(void)
+{
+	char line[] = "waits: x";
+	struct pw_out o;
+
+	/* Ctrl-C after the cap: the suppressed lines poll, the walk stops at the first answer, nothing is called after it */
+	struct model_console c = { .abort_at = PW_MAX_LINES + 50 };
+	pw_out_begin(&o);
+	unsigned sent = 0;
+	for (; sent < PW_MAX_LINES + 400 && !o.stop; sent++) {
+		pw_send(&o, line, strlen(line), 1, model_emit, &c);
+	}
+	CHECK(o.stop && c.lines == PW_MAX_LINES && c.polls == 50 && c.calls_after_stop == 0);
+	CHECK(sent == PW_MAX_LINES + 50 && o.more_lines == 50 && o.capped);
+	pw_send(&o, line, strlen(line), 1, model_emit, &c);   /* once stopped, emit is not called again */
+	CHECK(c.calls_after_stop == 0 && c.polls == 50);
+
+	/* before the cap: the answer to a printed line stops it */
+	struct model_console d = { .abort_at = 3 };
+	pw_out_begin(&o);
+	for (unsigned i = 0; i < 10; i++) {
+		pw_send(&o, line, strlen(line), 1, model_emit, &d);
+	}
+	CHECK(o.stop && d.lines == 3 && d.polls == 0 && o.lines == 3);
+
+	/* no Ctrl-C: every line past the cap is one poll, none printed */
+	struct model_console e = { .abort_at = UINT32_MAX };
+	pw_out_begin(&o);
+	for (unsigned i = 0; i < PW_MAX_LINES + 7; i++) {
+		pw_send(&o, line, strlen(line), 2, model_emit, &e);
+	}
+	CHECK(!o.stop && e.lines == PW_MAX_LINES && e.polls == 7 && o.more_lines == 7 && o.more_threads == 14);
+}
+
+static void
+test_review_reply(void)
+{
+	/* 3: a sync RPC on a special reply port with an empty inheritor chain was "self/port" and idle; now it names the server
+	 * the port keeps and counts for longest= */
+	char line[PW_LINE];
+	struct pw_out o;
+	pw_out_begin(&o);
+	pw_proc_begin(&table, 163, "xpcproxy");
+	struct pw_thread own = port_wait(0x5513c8, 163, "xpcproxy", 0x2a03, 370880);
+	CHECK(pw_idle(&own, 163));                             /* an ordinary own-port receive stays idle */
+
+	struct pw_thread rpc = own;
+	CHECK(pw_reply_owner(&rpc, 150));
+	pw_copy_name(rpc.on_name, "opendirectoryd");            /* piano_waits.c: pw_pid_name() under tasks_threads_lock */
+	CHECK(!pw_idle(&rpc, 163));
+	pw_fold(&table, &rpc, &o);
+	CHECK(o.longest_pid == 163 && o.longest_ms == 370880);
+	pw_line_group(&table, &table.g[0], line, sizeof line);
+	CHECK_STR(line, "waits: xpcproxy[163] x1 state=W wait=370880 event=h:0x5513c8 kind=port_recv/port "
+	    "on=opendirectoryd[150]/reply:0x2a03 cont=- bt=t+0x1a2b0,t+0x1a000,t+0x2f00");
+
+	struct pw_thread gone = own;                            /* the pid is on no listed task */
+	CHECK(pw_reply_owner(&gone, 4711));
+	struct pw_group g = { .t = gone, .count = 1 };
+	pw_line_group(&table, &g, line, sizeof line);
+	CHECK(strstr(line, " on=?[4711]/reply:0x2a03 ") != NULL);
+
+	struct pw_thread unset = own;                           /* no send-once right copied out yet: ip_pid 0 */
+	CHECK(!pw_reply_owner(&unset, 0));
+	CHECK(unset.on_pid == -1 && !pw_idle(&unset, 163));
+	g.t = unset;
+	pw_line_group(&table, &g, line, sizeof line);
+	CHECK(strstr(line, " on=?/reply:0x2a03 ") != NULL);
+
+	struct pw_thread self = own;                            /* an RPC to itself */
+	CHECK(pw_reply_owner(&self, 163));
+	g.t = self;
+	pw_line_group(&table, &g, line, sizeof line);
+	CHECK(strstr(line, " on=self/reply:0x2a03 ") != NULL && !pw_idle(&self, 163));
+
+	struct pw_out only;                                     /* longest= names it although it is a wait on its own port */
+	pw_out_begin(&only);
+	pw_fold(&table, &own, &only);
+	CHECK(only.longest_pid == -1);
+	pw_fold(&table, &unset, &only);
+	CHECK(only.longest_pid == 163);
+}
+
 /* ------------------------------------------------------------------------------------------------ a modelled stall */
 struct sample_proc {
 	int32_t pid;
@@ -481,11 +648,15 @@ main(int argc, char **argv)
 	test_bounds_of_lines();
 	test_caps_and_summary();
 	test_names();
+	test_review_names();
+	test_review_cancel();
+	test_review_reply();
 	sample(show);
 	if (failures) {
 		fprintf(stderr, "test_piano_waits: %d failures\n", failures);
 		return 1;
 	}
-	printf("test_piano_waits: frames (bounds, loops, faults, 20000 fuzzed stacks), fold, lines, caps, names, sample: all passed\n");
+	printf("test_piano_waits: frames (bounds, loops, faults, 20000 fuzzed stacks), fold, lines, caps, names, "
+	    "unset names, Ctrl-C past the cap, special reply owner, sample: all passed\n");
 	return 0;
 }

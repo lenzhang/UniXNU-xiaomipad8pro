@@ -32,10 +32,10 @@ index ceae8e6..4dd1df3 100644
  EXPORT_MD_DIR = arm64
 diff --git a/osfmk/arm64/piano_waits.c b/osfmk/arm64/piano_waits.c
 new file mode 100644
-index 0000000..7c94f36
+index 0000000..302a1ea
 --- /dev/null
 +++ b/osfmk/arm64/piano_waits.c
-@@ -0,0 +1,435 @@
+@@ -0,0 +1,467 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +/*
 + * k27 0177: piano_print_waits(), the kernel side of the USB console's "waits [name]" (PianoDwc3): for every user thread its
@@ -48,19 +48,21 @@ index 0000000..7c94f36
 + * ip_validate() panics on a stale port). So the facts are read as stackshot reads them, with the reads made safe live:
 + *
 + *   XNU (the k27 tree)                                           gives                                  here (this file)
-+ *   kern/kern_stackshot.c:6444 stackshot_thread_wait_owner_info  owner by block_hint / waitq            pw_wait_owner:229
-+ *   kern/kern_stackshot.c:4430-4431, 4552-4554                   event, continuation, state, last run   pw_thread_read:284
-+ *   kern/kern_stackshot.c:4688, kdp/ml/arm/kdp_machdep.c:400     kernel frames (machine_trace_thread64) pw_backtrace:269
-+ *   ipc/ipc_port.c:3333 kdp_mqueue_recv_find_owner               receiver of the port waited on         pw_port_owner:138
-+ *   ipc/ipc_port.c:3257 kdp_mqueue_send_find_owner               receiver behind a send turnstile       pw_turnstile_owner:182
-+ *   kern/turnstile.c:1999 thread_get_waiting_turnstile           port wait -> its receive turnstile     pw_wait_owner:229
-+ *   kern/turnstile.c:3293 kdp_turnstile_traverse_inheritor_chain thread / workq / port at the end       pw_turnstile_owner:182
-+ *   kern/turnstile.c:205 turnstile_get_type                      TURNSTILE_SYNC_IPC                     pw_turnstile_owner:182
-+ *   kern/waitq.c:728 waitq_held (on our copy)                    "locked", as kdp reports it            pw_port_owner:138
-+ *   arm64/machine_routines.c:4376 ml_nofault_copy                the read that cannot fault             pw_read:80
-+ *   bsd/kern/kern_proc.c:1700 proc_name_kdp                      name of a live task                    pw_task_name:121
-+ *   kern/task.c:8195 pid_from_task                               pid of a live task                     pw_task_name:121
-+ *   mach/vm_param.h:407 VM_KERNEL_UNSLIDE_OR_PERM                the event as stackshot gives it        pw_event:106
++ *   kern/kern_stackshot.c:6444 stackshot_thread_wait_owner_info  owner by block_hint / waitq            pw_wait_owner:261
++ *   kern/kern_stackshot.c:4430-4431, 4552-4554                   event, continuation, state, last run   pw_thread_read:324
++ *   kern/kern_stackshot.c:4688, kdp/ml/arm/kdp_machdep.c:400     kernel frames (machine_trace_thread64) pw_backtrace:309
++ *   ipc/ipc_port.c:3333 kdp_mqueue_recv_find_owner               receiver of the port waited on         pw_port_owner:161
++ *   ipc/ipc_port.c:3257 kdp_mqueue_send_find_owner               receiver behind a send turnstile       pw_turnstile_owner:211
++ *   kern/turnstile.c:1999 thread_get_waiting_turnstile           port wait -> its receive turnstile     pw_wait_owner:261
++ *   kern/turnstile.c:3293 kdp_turnstile_traverse_inheritor_chain thread / workq / port at the end       pw_turnstile_owner:211
++ *   kern/turnstile.c:205 turnstile_get_type                      TURNSTILE_SYNC_IPC                     pw_turnstile_owner:211
++ *   kern/turnstile.c:3388-3396 (special reply port fallback)     the server pid when the chain is empty pw_wait_owner:261
++ *   ipc/ipc_port.c:1619 ipc_special_reply_get_pid_locked         ip_pid of a special reply port         pw_port_owner:161
++ *   kern/waitq.c:728 waitq_held (on our copy)                    "locked", as kdp reports it            pw_port_owner:161
++ *   arm64/machine_routines.c:4376 ml_nofault_copy                the read that cannot fault             pw_read:85
++ *   bsd/kern/kern_proc.c:1700 proc_name_kdp (no write for NULL)  name of a live task, "" without proc   pw_kdp_name:125
++ *   kern/task.c:8195 pid_from_task                               pid of a live task                     pw_task_name:132
++ *   mach/vm_param.h:407 VM_KERNEL_UNSLIDE_OR_PERM                the event as stackshot gives it        pw_event:111
 + *   (pw_frames, the fold and the lines: piano_waits_core.h)
 + *
 + * Why no walk can hang or fault (each structure):
@@ -76,12 +78,15 @@ index 0000000..7c94f36
 + *   without a lock (AT, then a lock-free walk) and copies through the physical aperture, so an unmapped or freed address
 + *   yields "unreadable", never a fault. Signed fields (ip_receiver, is_task) are taken raw from the copy and stripped, never
 + *   authenticated. Turnstile chains stop after PW_HOPS. A task found that way is named only if the same pointer is on the
-+ *   tasks list we hold; otherwise "?".
++ *   tasks list we hold; otherwise "?". A special reply port's ip_pid is an int in our copy (no pointer followed); its name
++ *   comes from the tasks list we hold, by pid, or "?". A name buffer starts zeroed: proc_name_kdp() writes nothing for a task
++ *   without a process, which then prints as "?" and matches no filter.
 + * - kernel frames: only for a thread that is blocked (TH_WAIT without TH_RUN), has no continuation and has a stack; the saved
 + *   state must lie inside [kernel_stack, kernel_stack + kernel_stack_size), every frame record wholly inside it, aligned and
 + *   above the previous one, read by ml_nofault_copy; at most PW_FRAMES. User frames are never read.
 + * - output: lines are formatted in a static buffer and passed to emit with no lock held; PW_MAX_LINES / PW_MAX_BYTES, then one
-+ *   "more" line; PW_MAX_THREADS threads in all. One static fold table (one call at a time: pw_busy).
++ *   "more" line; PW_MAX_THREADS threads in all. Past the cap every suppressed line is an emit(NULL) poll, so Ctrl-C still stops
++ *   the walk. One static fold table (one call at a time: pw_busy).
 + * Nothing is woken and no scheduling state is written: the only writes are our own table and counters.
 + */
 +#include <kern/kern_types.h>
@@ -154,7 +159,13 @@ index 0000000..7c94f36
 +	}
 +}
 +
-+/* Called with tasks_threads_lock held: names a task only if it is on the list. */
++static void
++pw_kdp_name(void *proc, char *buf, int size)
++{
++	proc_name_kdp((struct proc *)proc, buf, size);
++}
++
++/* Called with tasks_threads_lock held: names a task only if it is on the list ("" for one without a process). */
 +static void
 +pw_task_name(uint64_t task, struct pw_thread *t)
 +{
@@ -163,20 +174,35 @@ index 0000000..7c94f36
 +	t->on_name[0] = 0;
 +	queue_iterate(&tasks, it, task_t, tasks) {
 +		if ((uint64_t)it == task) {
-+			char name[PW_NAME];
 +			t->on_pid = pid_from_task(it);
-+			proc_name_kdp(get_bsdtask_info(it), name, (int)sizeof name);
-+			pw_copy_name(t->on_name, name);
++			pw_name_of(pw_kdp_name, get_bsdtask_info(it), t->on_name);
 +			return;
 +		}
 +	}
 +}
 +
++/* Called with tasks_threads_lock held: the name of the user task with this pid, "" when none is on the list. */
 +static void
-+pw_port_owner(uint64_t port, struct pw_thread *t)
++pw_pid_name(int32_t pid, struct pw_thread *t)
++{
++	task_t it;
++	queue_iterate(&tasks, it, task_t, tasks) {
++		if (it != kernel_task && pid_from_task(it) == pid) {
++			pw_name_of(pw_kdp_name, get_bsdtask_info(it), t->on_name);
++			return;
++		}
++	}
++}
++
++/* reply_pid (may be NULL): the pid a special reply port keeps (ip_pid, an int in our copy), else -1. */
++static void
++pw_port_owner(uint64_t port, struct pw_thread *t, int32_t *reply_pid)
 +{
 +	struct ipc_port p;
 +	uint64_t task;
++	if (reply_pid != NULL) {
++		*reply_pid = -1;
++	}
 +	if (!pw_read(port, &p, sizeof p)) {
 +		t->on_kind = PW_ON_UNREADABLE;
 +		return;
@@ -189,6 +215,9 @@ index 0000000..7c94f36
 +	t->on_pid = -1;
 +	if (!ip_active(&p) || !ip_in_a_space(&p)) {
 +		return;                        /* dead or in transit: no receiver */
++	}
++	if (reply_pid != NULL && ip_is_special_reply_port(&p)) {
++		*reply_pid = p.ip_pid;
 +	}
 +	t->on_id = p.ip_receiver_name;
 +	if (pw_read(pw_raw(&p, offsetof(struct ipc_port, ip_receiver)) + offsetof(struct ipc_space, is_task), &task, sizeof task)) {
@@ -214,9 +243,9 @@ index 0000000..7c94f36
 +/*
 + * The inheritor chain from ts, as kdp_turnstile_traverse_inheritor_chain: a thread or workqueue inheritor is the answer; else
 + * the receiver of the furthest port whose send turnstile is on the chain. from_port: ts is a port's receive turnstile and the
-+ * receiver already stands in t, kept unless the chain gives an answer.
++ * receiver already stands in t, kept unless the chain gives an answer. Returns whether it gave one.
 + */
-+static void
++static bool
 +pw_turnstile_owner(uint64_t ts, struct pw_thread *t, bool from_port)
 +{
 +	uint64_t port = 0;
@@ -227,13 +256,13 @@ index 0000000..7c94f36
 +			if (!from_port) {
 +				t->on_kind = PW_ON_UNREADABLE;
 +			}
-+			return;
++			return false;
 +		}
 +		if (waitq_held(&c.ts_waitq)) {
 +			if (!from_port) {
 +				t->on_kind = PW_ON_LOCKED_TS;
 +			}
-+			return;
++			return false;
 +		}
 +		if ((os_atomic_load(&c.ts_type_gencount, relaxed) & 0xff) == TURNSTILE_SYNC_IPC && c.ts_proprietor &&
 +		    pw_read(c.ts_proprietor + offsetof(struct ipc_port, ip_send_turnstile), &send, sizeof send) &&
@@ -246,21 +275,24 @@ index 0000000..7c94f36
 +		}
 +		if ((c.ts_inheritor_flags & TURNSTILE_INHERITOR_THREAD) && c.ts_inheritor) {
 +			pw_thread_owner(VM_KERNEL_STRIP_UPTR((uint64_t)c.ts_inheritor), t);
-+			return;
++			return true;
 +		}
 +		if ((c.ts_inheritor_flags & TURNSTILE_INHERITOR_WORKQ) && c.ts_inheritor) {
 +			t->on_kind = PW_ON_WORKQ;
 +			t->on_pid = -1;
 +			t->on_id = VM_KERNEL_UNSLIDE_OR_PERM(c.ts_inheritor);
-+			return;
++			return true;
 +		}
 +		break;
 +	}
 +	if (port) {
-+		pw_port_owner(port, t);
-+	} else if (!from_port) {
++		pw_port_owner(port, t, NULL);
++		return true;
++	}
++	if (!from_port) {
 +		t->on_kind = PW_ON_TS_UNKNOWN;
 +	}
++	return false;
 +}
 +
 +static void
@@ -273,12 +305,20 @@ index 0000000..7c94f36
 +	}
 +	t->wqtype = (uint8_t)waitq_type(&w);
 +	switch (t->wqtype) {
-+	case WQT_PORT:
-+		pw_port_owner(wq - offsetof(struct ipc_port, ip_waitq), t);
-+		if (t->on_kind == PW_ON_PORT && w.waitq_ts) {     /* a reply port: who will answer */
-+			pw_turnstile_owner(VM_KERNEL_STRIP_UPTR((uint64_t)w.waitq_ts), t, true);
++	case WQT_PORT: {
++		int32_t reply_pid;
++		pw_port_owner(wq - offsetof(struct ipc_port, ip_waitq), t, &reply_pid);
++		if (t->on_kind != PW_ON_PORT) {
++			break;
++		}
++		if (w.waitq_ts && pw_turnstile_owner(VM_KERNEL_STRIP_UPTR((uint64_t)w.waitq_ts), t, true)) {
++			break;                     /* the receive turnstile's chain named who will answer */
++		}
++		if (reply_pid >= 0 && pw_reply_owner(t, reply_pid)) {
++			pw_pid_name(reply_pid, t);     /* a sync RPC: the server the special reply port keeps */
 +		}
 +		break;
++	}
 +	case WQT_PORT_SET:
 +		t->on_kind = PW_ON_PSET;
 +		break;
@@ -372,7 +412,7 @@ index 0000000..7c94f36
 +		if (it == kernel_task || (pid = pid_from_task(it)) <= after || (best != TASK_NULL && pid >= best_pid)) {
 +			continue;
 +		}
-+		proc_name_kdp(get_bsdtask_info(it), name, (int)sizeof name);
++		pw_name_of(pw_kdp_name, get_bsdtask_info(it), name);   /* "" without a process: a filter does not match it */
 +		if (!pw_name_match(filter, name)) {
 +			continue;
 +		}
@@ -382,14 +422,6 @@ index 0000000..7c94f36
 +	}
 +	*pid_out = best_pid;
 +	return best;
-+}
-+
-+static void
-+pw_send(struct pw_out *o, const char *line, size_t len, uint64_t nthreads, int (*emit)(const char *, void *), void *ctx)
-+{
-+	if (!o->stop && pw_take(o, len, nthreads) && emit(line, ctx)) {
-+		o->stop = true;
-+	}
 +}
 +
 +void
@@ -473,10 +505,10 @@ index 0000000..7c94f36
 +}
 diff --git a/osfmk/arm64/piano_waits.h b/osfmk/arm64/piano_waits.h
 new file mode 100644
-index 0000000..a94e231
+index 0000000..d47c6e7
 --- /dev/null
 +++ b/osfmk/arm64/piano_waits.h
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,21 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// k27 0177: the "waits" command of the USB debug console (PianoDwc3): the kernel wait of every user thread, folded.
 +#ifndef PIANO_WAITS_H
@@ -487,7 +519,8 @@ index 0000000..a94e231
 +/*
 + * piano_print_waits(name, emit, ctx): one line per folded group of user threads, for every process or for those whose name
 + * begins with name (NULL or "": all), then at most one "more" line and a summary line (piano_waits_core.h has the format).
-+ * emit gets each line without its newline, with no lock held, and returns nonzero to stop (Ctrl-C). Nothing is allocated;
++ * emit gets each line without its newline, with no lock held, and returns nonzero to stop (Ctrl-C). Past the output cap it
++ * gets NULL instead of a line: print nothing, only answer whether to stop. Nothing is allocated;
 + * tasks_threads_lock and each task's lock are taken by try-lock only (the call waits at most 1 s for each, sleeping between
 + * tries with no lock held, then prints "busy"), so the caller must be a thread that may sleep. One call at a time: a second
 + * one prints "waits: busy" and returns.
@@ -499,10 +532,10 @@ index 0000000..a94e231
 +#endif /* PIANO_WAITS_H */
 diff --git a/osfmk/arm64/piano_waits_core.h b/osfmk/arm64/piano_waits_core.h
 new file mode 100644
-index 0000000..2bc2c6c
+index 0000000..c47294a
 --- /dev/null
 +++ b/osfmk/arm64/piano_waits_core.h
-@@ -0,0 +1,600 @@
+@@ -0,0 +1,655 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +/*
 + * k27 0177: the pure part of piano_print_waits() (piano_waits.c): the kernel frame walk inside the thread's own stack, the fold
@@ -516,8 +549,10 @@ index 0000000..2bc2c6c
 + *   waits: procs=N threads=N blocked=N runnable=N longest=<proc>[pid] <ms>   (the longest wait that is not idle: pw_idle)
 + * t+off is an offset from the kernel's text base (vm_kernel_stext): add the unstripped kernel's __TEXT address to symbolicate.
 + * h:perm is a heap address as stackshot gives it (VM_KERNEL_UNSLIDE_OR_PERM). on= is self/port:NAME (the thread's own task
-+ * receives), proc[pid]/port:NAME (another task receives), proc[pid]/thread:TID (a turnstile's inheritor thread), self/pset,
-+ * workq:perm, locked/port, locked/ts (the wait queue's lock was held when read), ts:? (no inheritor), unreadable, or -.
++ * receives), proc[pid]/port:NAME (another task receives), proc[pid]/thread:TID (a turnstile's inheritor thread),
++ * proc[pid]/reply:NAME (a sync RPC on the special reply port NAME, its inheritor chain empty: the server is the pid the port
++ * keeps; ?[pid] when that pid is on no listed task, ?/reply:NAME when the port keeps none), self/pset, workq:perm, locked/port,
++ * locked/ts (the wait queue's lock was held when read), ts:? (no inheritor), unreadable, or -.
 + */
 +#ifndef PIANO_WAITS_CORE_H
 +#define PIANO_WAITS_CORE_H
@@ -546,7 +581,7 @@ index 0000000..2bc2c6c
 +
 +enum pw_event_kind { PW_EV_NONE, PW_EV_TEXT, PW_EV_PERM };
 +enum pw_on { PW_ON_NONE, PW_ON_PORT, PW_ON_PSET, PW_ON_THREAD, PW_ON_WORKQ, PW_ON_LOCKED_PORT, PW_ON_LOCKED_TS, PW_ON_TS_UNKNOWN,
-+	     PW_ON_UNREADABLE };
++	     PW_ON_UNREADABLE, PW_ON_REPLY };
 +
 +/* One thread as the walk read it. Everything but wait_ms is the fold key. */
 +struct pw_thread {
@@ -556,7 +591,7 @@ index 0000000..2bc2c6c
 +	uint8_t  event_kind;         /* enum pw_event_kind */
 +	uint8_t  on_kind;            /* enum pw_on */
 +	uint8_t  nbt;
-+	int32_t  on_pid;             /* the owner's pid, -1 when it is no live task */
++	int32_t  on_pid;             /* the owner's pid, -1 when it is no live task (PW_ON_REPLY: the pid the port keeps, or -1) */
 +	uint64_t wait_ms;            /* blocked: since it was switched off; otherwise since it was made runnable */
 +	uint64_t event;              /* a text offset (PW_EV_TEXT, as int64) or the permuted value (PW_EV_PERM) */
 +	uint64_t on_id;              /* port name, thread id, or the permuted workqueue */
@@ -748,6 +783,23 @@ index 0000000..2bc2c6c
 +	dst[i] = 0;
 +}
 +
++/*
++ * A task's name into out: "" when it has no process. fn is proc_name_kdp(), which returns without writing anything for a NULL
++ * process (bsd/kern/kern_proc.c:1700), so the buffer starts zeroed and fn is called only with a process.
++ */
++typedef void (*pw_name_fn)(void *proc, char *buf, int size);
++
++static inline void
++pw_name_of(pw_name_fn fn, void *proc, char out[PW_NAME])
++{
++	char raw[PW_NAME] = { 0 };
++	if (proc != NULL) {
++		fn(proc, raw, (int)sizeof raw);
++	}
++	raw[PW_NAME - 1] = 0;
++	pw_copy_name(out, raw);
++}
++
 +/* ------------------------------------------------------------------------------------------------ frames */
 +/*
 + * The kernel frame chain of a blocked thread, inside its own kernel stack [lo, hi): lr is the return address saved at the
@@ -827,12 +879,27 @@ index 0000000..2bc2c6c
 +
 +/*
 + * An idle wait: a parked workqueue thread, or a receive on a port set or on a port the thread's own task receives (a server
-+ * waiting for work). The summary's longest= leaves these out, so it names the longest wait for someone else.
++ * waiting for work). The summary's longest= leaves these out, so it names the longest wait for someone else. A wait on a
++ * special reply port (PW_ON_REPLY) is an outstanding RPC, never idle, whether or not its server was found.
 + */
 +static inline bool
 +pw_idle(const struct pw_thread *t, int32_t pid)
 +{
 +	return !pw_event_in_key(t) || t->on_kind == PW_ON_PSET || (t->on_kind == PW_ON_PORT && t->on_pid == pid);
++}
++
++/*
++ * A wait on a special reply port whose receive turnstile's inheritor chain gave no answer (piano_waits.c, as stackshot's
++ * kdp_turnstile_traverse_inheritor_chain falls back, kern/turnstile.c:3388): the server is the pid the port keeps (ip_pid, 0
++ * before a send-once right was copied out). Returns whether that pid is to be named.
++ */
++static inline bool
++pw_reply_owner(struct pw_thread *t, int32_t reply_pid)
++{
++	t->on_kind = PW_ON_REPLY;
++	t->on_pid = reply_pid > 0 ? reply_pid : -1;
++	t->on_name[0] = 0;
++	return reply_pid > 0;
 +}
 +
 +static inline void
@@ -889,6 +956,7 @@ index 0000000..2bc2c6c
 +	switch (t->on_kind) {
 +	case PW_ON_PORT:
 +	case PW_ON_THREAD:
++	case PW_ON_REPLY:
 +		if (self) {
 +			pw_s(b, "self");
 +		} else if (t->on_pid >= 0) {
@@ -898,6 +966,9 @@ index 0000000..2bc2c6c
 +		}
 +		if (t->on_kind == PW_ON_PORT) {
 +			pw_s(b, "/port:");
++			pw_x(b, t->on_id);
++		} else if (t->on_kind == PW_ON_REPLY) {
++			pw_s(b, "/reply:");
 +			pw_x(b, t->on_id);
 +		} else {
 +			pw_s(b, "/thread:");
@@ -1100,6 +1171,23 @@ index 0000000..2bc2c6c
 +	o->more_lines++;
 +	o->more_threads += nthreads;
 +	return false;
++}
++
++/*
++ * One line to emit, or past the cap a poll: emit(NULL, ctx) prints nothing and only answers whether to stop, so Ctrl-C still
++ * ends a walk whose lines no longer go out. A nonzero answer stops the walk (o->stop).
++ */
++typedef int (*pw_emit_fn)(const char *line, void *ctx);
++
++static inline void
++pw_send(struct pw_out *o, const char *line, size_t len, uint64_t nthreads, pw_emit_fn emit, void *ctx)
++{
++	if (o->stop) {
++		return;
++	}
++	if (emit(pw_take(o, len, nthreads) ? line : NULL, ctx)) {
++		o->stop = true;
++	}
 +}
 +
 +#endif /* PIANO_WAITS_CORE_H */
