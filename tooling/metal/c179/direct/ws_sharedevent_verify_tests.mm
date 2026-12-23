@@ -421,7 +421,9 @@ void testSurfaceScheduleTrace(id<MTLCommandQueue> queue, id<MTLTexture> attachme
 
     // A modeled IOSurface writer reaches its own endpoint 8 ms before the
     // group's real final render can finish. Use the normal CB milestone,
-    // follower joining, mock fence and timer path.
+    // follower joining, mock fence and timer path. The writer is scheduled at
+    // its submission (PianoA830 holds CPU lockers until its last writer
+    // retired), not at the group's retirement.
     auto* writer = (NAMDirectCommandBuffer*)[queue commandBuffer];
     require([writer beginEncoder], "could not begin modeled surface writer");
     [writer trackRange:DirectRange{.length = 1, .surface = 1} write:true];
@@ -446,24 +448,28 @@ void testSurfaceScheduleTrace(id<MTLCommandQueue> queue, id<MTLTexture> attachme
     });
     dispatch_semaphore_signal(beginWork);
     require(dispatch_semaphore_wait(pollBlocked, deadline) == 0, "worker did not reach the poll delay");
-    require(state.joinedRenderBuffers.load() == joined + 1 && io.in_flight_count() == 1 &&
-            writer.status < MTLCommandBufferStatusScheduled, "group did not hold its surface writer");
+    require(state.joinedRenderBuffers.load() == joined + 1 && io.in_flight_count() == 1,
+            "group did not join its surface writer");
+    require(dispatch_semaphore_wait(scheduled, deadline) == 0 && writer.status == MTLCommandBufferStatusScheduled &&
+            io.in_flight_count() == 1, "surface writer was not scheduled at its submission");
     require(io.retire_all() == 1, "mock did not retire the group tail");
     std::this_thread::sleep_for(std::chrono::milliseconds(14));
     dispatch_semaphore_signal(unblockPoll);
-    require(dispatch_semaphore_wait(scheduled, deadline) == 0 &&
-            dispatch_semaphore_wait(completed, deadline) == 0, "late poll did not publish retirement");
+    require(dispatch_semaphore_wait(completed, deadline) == 0, "late poll did not publish retirement");
     require(writer.status == MTLCommandBufferStatusCompleted && tail.status == MTLCommandBufferStatusCompleted,
             "modeled group failed");
     io.set_deferred_retire(0);
     render::VerifyMockBackend::manualRenderProgress.store(false, std::memory_order_relaxed);
     requireScheduleSample(lateBefore, readScheduleHistogram(surfaceWaiter, "retire_poll_late_us"), 8000);
     requireScheduleSample(tailBefore, readScheduleHistogram(surfaceWaiter, "retire_group_tail_lag_us"), 7500);
-    requireScheduleSample(readyBefore, readScheduleHistogram(surfaceWaiter, "surface_ready_to_scheduled_us"), 8000);
-    requireScheduleSample(waitBefore, readScheduleHistogram(surfaceWaiter, "surface_schedule_wait_us"), 8000);
+    const auto ready = readScheduleHistogram(surfaceWaiter, "surface_ready_to_scheduled_us");
+    require(ready[0] == readyBefore[0], "a writer scheduled at submission sampled a retirement-to-schedule delay");
+    const auto wait = readScheduleHistogram(surfaceWaiter, "surface_schedule_wait_us");
+    requireScheduleSample(waitBefore, wait, 0);
+    require(wait[1] - waitBefore[1] < 8000, "surface writer waited for the group's retirement to be scheduled");
     require(state.renderDrains.load() == drains && renderer.batch_stats().fence_wait_calls == before.fence_wait_calls &&
             gDirectSubmitWaitStats.waits.load() == submitWaits, "group incurred a blocking wait or drain");
-    report("surface waiter histograms measure a late poll and a later group tail with zero waits and drains");
+    report("a surface writer is scheduled at submission; its histograms measure a late poll and a later group tail with zero waits and drains");
 }
 
 void testQuietRenderCompletion(id<MTLDevice> device, id<MTLCommandQueue> queue,
