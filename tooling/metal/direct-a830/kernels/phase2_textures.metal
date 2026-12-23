@@ -105,3 +105,19 @@ kernel void phase2_write_dynamic(texture2d<float, access::write> target [[textur
 {
     target.write(float4(0.2f), uint2(0), x);
 }
+
+// Conformance D05: argument-buffer images of the classes Dawn's compute passes bind (DepthCopyTests' 2D array,
+// MultisampledSamplingTest's texture2d_ms, ReadWriteStorageTextureTests' 3D, StorageTextureTests' 1D).
+struct HeapClasses {
+    texture2d_array<float> layers [[id(0)]];
+    texture2d_ms<float> samples [[id(1)]];
+    texture3d<uint, access::read_write> volume [[id(2)]];
+    texture1d<uint, access::write> line [[id(3)]];
+};
+kernel void phase2_heap_classes(constant HeapClasses& args [[buffer(0)]], device float4* out [[buffer(1)]],
+                                uint tid [[thread_position_in_grid]])
+{
+    out[tid] = args.layers.read(uint2(tid, 0), 1) + args.samples.read(uint2(tid, 0), 2);
+    args.volume.write(args.volume.read(uint3(tid, 0, 1)) + 1u, uint3(tid, 0, 1));
+    args.line.write(uint4(tid), tid);
+}
