@@ -3,7 +3,10 @@
 // 4x MSAA target: clear->store, two load->store passes and a drawless load->resolve pass. With
 // nothing recorded between them they reach the GPU as one render pass. A blit, an event, a fence,
 // a later clear or a replayed read of the attachment keeps the boundary, and an index buffer the
-// client rewrites after encoding and before commit still draws what it holds at commit.
+// client rewrites after encoding and before commit still draws what it holds at commit. A resource
+// reached through an argument buffer (useResource / useHeap) that shares storage with the attachment
+// keeps the boundary too, by IOSurface, by host pages or by heap: a repacked copy of it must be made
+// after the earlier pass, and the merged pass would read it before its tiles are stored.
 
 static void dm121(id<MTLDevice> device, char** argv)
 {
@@ -139,4 +142,113 @@ static void dm121(id<MTLDevice> device, char** argv)
     };
     require(pair(false) == 1, "dm121 two single-sample passes merge");
     require(pair(true) == 2, "dm121 a pass that samples its attachment keeps the boundary");
+
+    // Two single-sample passes on `target`; the second binds an argument buffer and declares `resource`
+    // (a texture whose ID the argument buffer holds, or a heap).
+    auto plain = renderPipeline(device, shaders, MTLPixelFormatBGRA8Unorm, false, false, false);
+    auto arguments = [device newBufferWithLength:64 options:shared];
+    require(plain && arguments, "dm121 argument pipeline");
+    const auto declared = [&](id<MTLTexture> target, id resource) {
+        const bool heap = [resource conformsToProtocol:@protocol(MTLHeap)];
+        if (!heap) {
+            const MTLResourceID handle = ((id<MTLTexture>)resource).gpuResourceID;
+            std::memcpy(arguments.contents, &handle, sizeof(handle));
+        }
+        const auto before = readStats();
+        auto cb = [queue commandBuffer];
+        for (unsigned i = 0; i < 2; ++i) {
+            auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            pass.colorAttachments[0].texture = target;
+            pass.colorAttachments[0].loadAction = i ? MTLLoadActionLoad : MTLLoadActionClear;
+            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+            auto enc = [cb renderCommandEncoderWithDescriptor:pass];
+            require(enc != nil, "dm121 argument pass");
+            [enc setRenderPipelineState:plain];
+            [enc setVertexBuffer:vertex offset:0 atIndex:0];
+            if (i) {
+                [enc setFragmentBuffer:arguments offset:0 atIndex:0];
+                if (heap)
+                    [enc useHeap:resource stages:MTLRenderStageFragment];
+                else
+                    [enc useResource:resource usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+            }
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [enc endEncoding];
+        }
+        finish(cb);
+        require(cb.status == MTLCommandBufferStatusCompleted && !cb.error, "dm121 argument passes complete");
+        return readStats().renders - before.renders;
+    };
+
+    // 64x32 'BGRA' rows of 320 bytes: a BGRA8 render target (64-byte rows) whose RGBA32Uint view
+    // (256-byte rows) is sampled through a repacked copy, made when the later pass replays.
+    const auto surface = [] {
+        IOSurfaceRef result = IOSurfaceCreate((__bridge CFDictionaryRef) @{
+            (__bridge NSString*)kIOSurfaceWidth: @64,
+            (__bridge NSString*)kIOSurfaceHeight: @32,
+            (__bridge NSString*)kIOSurfaceBytesPerElement: @4,
+            (__bridge NSString*)kIOSurfaceBytesPerRow: @320,
+            (__bridge NSString*)kIOSurfacePixelFormat: @((OSType)'BGRA'),
+        });
+        require(result != nullptr, "dm121 IOSurfaceCreate");
+        return result;
+    };
+    const auto surfaceTexture = [&](IOSurfaceRef from, MTLPixelFormat format, NSUInteger width, MTLTextureUsage usage) {
+        auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:width height:32
+                                                                    mipmapped:NO];
+        desc.storageMode = MTLStorageModeShared;
+        desc.usage = usage;
+        id<MTLTexture> result = [device newTextureWithDescriptor:desc iosurface:from plane:0];
+        require(result != nil, "dm121 IOSurface texture");
+        return result;
+    };
+    IOSurfaceRef drawn = surface(), elsewhere = surface();
+    @autoreleasepool {
+        auto surfaceTarget = surfaceTexture(drawn, MTLPixelFormatBGRA8Unorm, 64,
+                                            MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+        require(declared(surfaceTarget, surfaceTexture(drawn, MTLPixelFormatRGBA32Uint, 16, MTLTextureUsageShaderRead)) == 2,
+                "dm121 a repacked argument view of the attachment's IOSurface keeps the boundary");
+        require(declared(surfaceTarget, surfaceTexture(elsewhere, MTLPixelFormatRGBA32Uint, 16, MTLTextureUsageShaderRead)) == 1,
+                "dm121 a repacked argument texture of another IOSurface merges");
+    }
+    CFRelease(drawn);
+    CFRelease(elsewhere);
+
+    // Two no-copy imports of the same host pages at different GPU addresses (as dm-119 2B): the
+    // attachment is a linear texture on one, the argument texture a linear texture on the other.
+    const size_t page = vm_page_size;
+    void* pages = mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    require(pages != MAP_FAILED, "dm121 mmap");
+    @autoreleasepool {
+        auto whole = [device newBufferWithBytesNoCopy:pages length:2 * page options:shared deallocator:nil];
+        auto first = [device newBufferWithBytesNoCopy:pages length:page options:shared deallocator:nil];
+        require(whole && first && whole.gpuAddress != first.gpuAddress, "dm121 distinct imports of the same pages");
+        auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64
+                                                                       height:32 mipmapped:NO];
+        desc.storageMode = MTLStorageModeShared;
+        desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        auto hostTarget = [whole newTextureWithDescriptor:desc offset:0 bytesPerRow:256];
+        desc.usage = MTLTextureUsageShaderRead;
+        auto hostAlias = [first newTextureWithDescriptor:desc offset:0 bytesPerRow:256];
+        require(hostTarget && hostAlias, "dm121 host page textures");
+        require(declared(hostTarget, hostAlias) == 2,
+                "dm121 an argument texture on the attachment's host pages keeps the boundary");
+    }
+    munmap(pages, 2 * page);
+
+    // A heap covers every texture placed in it: declaring the attachment's heap keeps the boundary,
+    // another heap does not.
+    auto* heapDesc = [MTLHeapDescriptor new];
+    heapDesc.size = 1 << 20;
+    heapDesc.storageMode = MTLStorageModePrivate;
+    auto heap = [device newHeapWithDescriptor:heapDesc];
+    auto otherHeap = [device newHeapWithDescriptor:heapDesc];
+    auto* heapTexture = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64
+                                                                          height:32 mipmapped:NO];
+    heapTexture.storageMode = MTLStorageModePrivate;
+    heapTexture.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    auto heapTarget = [heap newTextureWithDescriptor:heapTexture];
+    require(heap && otherHeap && heapTarget, "dm121 heaps");
+    require(declared(heapTarget, heap) == 2, "dm121 the heap holding the attachment keeps the boundary");
+    require(declared(heapTarget, otherHeap) == 1, "dm121 another heap merges");
 }
