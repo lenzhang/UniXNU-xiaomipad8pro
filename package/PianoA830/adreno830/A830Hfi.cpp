@@ -96,6 +96,15 @@ A830HfiStartOptions A830Hfi::startOptions(const Adreno830Board &board,uint8_t le
 
 void A830Hfi::setIo(const A830HfiIo &io) {io_=io;}
 
+/* Exchange, HFI mutex held: an answer found at a live wait's deadline (A830HfiIrqGraceUs). */
+void A830Hfi::noteIrqMissed()
+{
+    __atomic_fetch_add(&stats_.irq_missed,1u,__ATOMIC_RELAXED);
+    if(++irq_streak_<A830HfiIrqSilentMisses || stats_.irq_silent)return;
+    stats_.irq_silent=1;
+    if(io_.msg_silent)io_.msg_silent(io_.context);
+}
+
 void A830Hfi::layoutQueues()
 {
     for(unsigned i=0;i<A830_HFI_QUEUE_COUNT;++i) {
@@ -362,11 +371,11 @@ IOReturn A830Hfi::exchange(uint8_t id,const uint32_t *payload,uint32_t dwords,A8
     A830HfiAck *answer=ack?ack:&local;
     const uint64_t deadline=io_.now(io_.context)+timeoutUs;
     bool matched=false,bit23=false;
+    /* expired: the last live wait reached its deadline with no 336 entry; woke: a wait of this exchange was woken by 336. */
+    bool expired=false,woke=false;
     for(;;) {
-        if(timeoutUs<A830_T_HFI_ACK_US && io_.now(io_.context)>=deadline) {
-            ++stats_.timeouts;
-            return fail(step,A830ReasonTimeout,kIOReturnTimeout,header,stats_.last_info,0);
-        }
+        /* Every deadline check follows a look at the queue, so an answer already there is taken, even in an exchange shorter
+         * than a 336 grace (review R1). */
         /* The sequence before the round's look at the queue: an answer that lands after the look moves it (W-025). With 336
          * live its top half clears MSGQ and the fatal bits (the fatal ones reach io_.faulted); while it is off this round
          * clears what it polls (annibale: MSGQ and DBGQ, as K90's poll). */
@@ -395,16 +404,30 @@ IOReturn A830Hfi::exchange(uint8_t id,const uint32_t *payload,uint32_t dwords,A8
             return fail(step,A830ReasonUnexpectedState,kIOReturnIOError,header,h[A830_HFI_QHDR_READ_INDEX],
                         h[A830_HFI_QHDR_WRITE_INDEX]);
         }
-        if(matched)break;
+        if(matched) {
+            if(live && expired)noteIrqMissed();
+            else if(woke)irq_streak_=0;
+            break;
+        }
         const uint32_t init=rd(A8XX_GMUCX_CM3_FW_INIT_RESULT);
         if(init&A830_GMU_FW_INIT_NMI_MASK)return fail(step,A830ReasonGmuNmi,kIOReturnIOError,header,init,0);
         if(io_.now(io_.context)>=deadline) {
             ++stats_.timeouts;
             return fail(step,A830ReasonTimeout,kIOReturnTimeout,header,info,0);
         }
-        /* 336 wakes the wait when the answer (or a fatal bit) arrives; the deadline above bounds it. The 100 us poll step only
-         * while 336 cannot (not wired, storm-off). */
-        if(live && io_.msg_wait(io_.context,seen,deadline))++stats_.irq_waits;
+        /* 336 wakes the wait when the answer (or a fatal bit) arrives; the deadline above, or a grace of A830HfiIrqGraceUs,
+         * bounds it. At the grace the queue is looked at again: an answer there is a missed 336 entry. The 100 us poll step
+         * only while 336 cannot (not wired, storm-off, silent). */
+        const uint64_t now=io_.now(io_.context);
+        const uint64_t until=now<deadline && deadline-now>A830HfiIrqGraceUs?now+A830HfiIrqGraceUs:deadline;
+        expired=false;
+        if(live && io_.msg_wait(io_.context,seen,until)) {
+            ++stats_.irq_waits;
+            uint32_t after=0;
+            const bool still=io_.msg_seq(io_.context,&after);
+            if(still && after!=seen)woke=true;
+            else expired=still && io_.now(io_.context)>=until;
+        }
         else {io_.sleep(io_.context,A830_POLL_STEP_US);++stats_.polls;}
     }
     /* v5 (FEATURE_CTRL/GET_VALUE/SET_VALUE, HFI minor > 4): word 2 the value, word 3 the error; else word 2 the error. */

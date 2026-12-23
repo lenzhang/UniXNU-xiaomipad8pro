@@ -205,11 +205,11 @@ static void ioLock(void *) {observe();CHECK(!lockState.held);lockState.held=true
 static void ioUnlock(void *) {CHECK(lockState.held);observe();lockState.held=false;++lockState.unlocks;}
 static bool ioFaulted(void *) {return fw.faulted;}
 
-static const A830HfiIo io={nullptr,ioRead,ioWrite,ioSleep,ioNow,ioLock,ioUnlock,ioFaulted,nullptr,nullptr};
+static const A830HfiIo io={nullptr,ioRead,ioWrite,ioSleep,ioNow,ioLock,ioUnlock,ioFaulted,nullptr,nullptr,nullptr};
 
 /* 336 (W-025): the answer wait sleeps on the HFI interrupt. The model's top half takes every opened GMU2HOST bit the firmware
  * raised (clears it, counts the entry, wakes the waiter); a wait lets the firmware's time run one step. live=false: 336 off. */
-struct IrqModel {bool live=true;uint32_t seq=0;unsigned waits=0,wakes=0;};
+struct IrqModel {bool live=true,silent=false;uint32_t seq=0;unsigned waits=0,wakes=0,silenced=0;};
 static IrqModel irq;
 static bool ioMsgSeq(void *,uint32_t *seq)
 {
@@ -223,12 +223,21 @@ static bool ioMsgWait(void *,uint32_t seen,uint64_t deadline)
     CHECK(lockState.held && irq.live);
     ++irq.waits;
     if(irq.seq!=seen)return true;
+    if(irq.silent) {
+        /* attached, never delivered: the wait sleeps to its deadline while the firmware works on */
+        if(fw.now<deadline)fw.now=deadline;
+        fwTick();
+        return true;
+    }
     if(fw.now<deadline)fw.now+=A830_POLL_STEP_US<deadline-fw.now?A830_POLL_STEP_US:deadline-fw.now;
     fwTick();
     if(fw.info&A830_GMU2HOST_IRQ_CLEAR) {fw.info&=~A830_GMU2HOST_IRQ_CLEAR;++irq.seq;++irq.wakes;}
     return true;
 }
-static const A830HfiIo irqIo={nullptr,ioRead,ioWrite,ioSleep,ioNow,ioLock,ioUnlock,ioFaulted,ioMsgSeq,ioMsgWait};
+static const A830HfiIo irqIo={nullptr,ioRead,ioWrite,ioSleep,ioNow,ioLock,ioUnlock,ioFaulted,ioMsgSeq,ioMsgWait,nullptr};
+/* A830Gmu::hfiSilent's model: 336 off for the HFI from now on (msg_seq answers false). */
+static void ioMsgSilent(void *) {CHECK(lockState.held);++irq.silenced;irq.live=false;}
+static const A830HfiIo silentIo={nullptr,ioRead,ioWrite,ioSleep,ioNow,ioLock,ioUnlock,ioFaulted,ioMsgSeq,ioMsgWait,ioMsgSilent};
 
 /* ---- vote tables from the PKX110 levels and a plausible cmd-db ---------------------------------------------------- */
 
@@ -732,6 +741,49 @@ static void testInterruptWait(bool timeout)
     CHECK(lockState.violations==0 && !lockState.held);
 }
 
+/* Lead follow-up 1: 336 attached but never delivered. Every exchange still succeeds: a live wait sleeps at most
+ * A830HfiIrqGraceUs, and an answer found there is taken and counted (gmu_irq_missed). The first exchange after HFI ready is
+ * one of them. The third miss in a row turns the waits to polling for the boot (msg_silent, once): the later exchanges poll
+ * and count no miss. A miss with a 336 wake after it starts the streak again. */
+static void testSilentInterrupt()
+{
+    A830Hfi hfi;
+    boot(hfi,A830HfiLayoutLinux,silentIo);
+    irq.silent=true;
+    const uint64_t began=fw.now;
+    CHECK(hfi.start(adreno830_annibale()?annibaleTables:tables,2,2)==kIOReturnSuccess);
+    const A830HfiStats &st=hfi.stats();
+    std::printf("HOSTLOAD hfi silent336 start_us=%llu missed=%u silenced=%u silent=%u waits=%u polls=%u\n",
+                (unsigned long long)(fw.now-began),st.irq_missed,irq.silenced,st.irq_silent,st.irq_waits,st.polls);
+    CHECK(st.irq_missed==A830HfiIrqSilentMisses && irq.silenced==1 && st.irq_silent==1 && !irq.live);
+    /* a wait whose answer is not in the queue yet at the grace waits again (no miss): the model's firmware takes a few of its
+     * steps for some commands. Every wait is one grace; the whole start stays far below the 1 s of one exchange's deadline. */
+    const uint32_t waited=st.irq_waits;
+    CHECK(waited>=A830HfiIrqSilentMisses && st.polls>=1 && fw.msgqClears>=1 && st.timeouts==0);
+    CHECK(fw.now-began<=uint64_t(waited)*A830HfiIrqGraceUs+uint64_t(st.polls)*A830_POLL_STEP_US && fw.now-began<A830_T_HFI_ACK_US/4);
+    for(uint8_t i=0;i<4;++i)CHECK(hfi.perfVote(uint8_t(2+(i&1)),2)==kIOReturnSuccess);
+    hfi.qualification(true);
+    CHECK(hfi.confirmThermalExit(false)==kIOReturnSuccess);
+    CHECK(st.irq_missed==A830HfiIrqSilentMisses && irq.silenced==1 && st.irq_waits==waited && st.timeouts==0);
+
+    /* Not silent: two misses, then a wake by 336, then two misses again: never three in a row, the waits stay on 336.
+     * The 100 ms exchange (confirmThermalExit, shorter than the 1 s default) succeeds at its grace too. */
+    A830Hfi other;
+    boot(other,A830HfiLayoutLinux,silentIo);
+    CHECK(other.start(adreno830_annibale()?annibaleTables:tables,2,2)==kIOReturnSuccess && other.stats().irq_missed==0);
+    other.qualification(true);
+    irq.silent=true;
+    CHECK(other.perfVote(3,2)==kIOReturnSuccess && other.confirmThermalExit(false)==kIOReturnSuccess);
+    irq.silent=false;
+    CHECK(other.perfVote(2,2)==kIOReturnSuccess);
+    irq.silent=true;
+    CHECK(other.perfVote(3,2)==kIOReturnSuccess && other.perfVote(2,2)==kIOReturnSuccess);
+    CHECK(other.stats().irq_missed==4 && irq.silenced==0 && irq.live && other.stats().irq_silent==0 && other.stats().polls==0);
+    CHECK(lockState.violations==0 && !lockState.held);
+    std::printf("PASS: silent 336: every exchange answered, %u misses counted, polling after %u in a row (once); a wake resets the streak\n",
+                A830HfiIrqSilentMisses,A830HfiIrqSilentMisses);
+}
+
 /* Knob mapping (ARCHITECTURE 3.6) and the gmu-window binding (byte offset = 4 * dword - 0x37000). */
 static void testHelpers()
 {
@@ -951,6 +1003,7 @@ int main()
     testWrap();
     testDebugQueue();
     testInterruptWait(true);
+    testSilentInterrupt();
     /* The annibale profile. */
     adreno830_profile_value=A830ProfileAnnibale;
     testAnnibaleStart(A830HfiLayoutLinux);
@@ -960,6 +1013,7 @@ int main()
     testAnnibaleClear();
     testLateDrain();
     testInterruptWait(false);
+    testSilentInterrupt();
     // C5: real queue/doorbell and real matching ACK consumed, then the unmodified timeout path. No pre-queue fake.
     {
         A830Hfi h;boot(h);CHECK(h.start(annibaleTables,1,2)==0);h.qualification(true);

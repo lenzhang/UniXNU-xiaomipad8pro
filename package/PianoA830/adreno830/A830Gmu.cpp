@@ -383,6 +383,7 @@ IOReturn A830Gmu::coldBoot(uint32_t *init_result)
     failure_={};
     ++report_.boot_attempts;
     booted_=false;
+    __atomic_store_n(&irq_gate_,1u,__ATOMIC_SEQ_CST);   /* the clocks are on from here: the top halves may read */
     oob_refs_[0]=oob_refs_[1]=0;
     __atomic_store_n(&fatal_,0u,__ATOMIC_RELEASE);
     __atomic_store_n(&info_pending_,0u,__ATOMIC_RELEASE);
@@ -814,6 +815,7 @@ IOReturn A830Gmu::forceOff(bool strict)
     put(A830GmuWindowGmu,gmuReg(A8XX_GMUCX_CX_FALNEXT_INTF),A830_GMU_CX_FAL_VETO);
     put(A830GmuWindowGmu,gmuReg(A8XX_GMUCX_PWR_COL_KEEPALIVE),0);
     barrier();
+    quiesceInterrupts();
     /* 2. GPU RSCC votes complete, 1 ms each, record only. */
     if(waitRsccTcs(A830_T_RSCC_TCS_FORCE_OFF_US)!=kIOReturnSuccess && strict)access_ok=false;
     /* 3. AHB fence: dropped-write status cleared, allow mode. */
@@ -919,6 +921,7 @@ IOReturn A830Gmu::forceOffStrict(int (*gxVote)(void *,int),void *cookie)
         A8XX_GMUCX_GMU2HOST_INTR_CLR,A8XX_GMUAO_AO_HOST_INTERRUPT_CLR};
     IOReturn result;
     for(const auto reg:irqRegs)if((result=gmuPut(reg,UINT32_MAX,Mask))!=kIOReturnSuccess)return result;
+    quiesceInterrupts();
     if((result=gmuPut(A8XX_GMUCX_CX_FALNEXT_INTF,A830_GMU_CX_FAL_VETO,Mask))!=kIOReturnSuccess ||
        (result=gmuPut(A8XX_GMUCX_PWR_COL_KEEPALIVE,0,Mask))!=kIOReturnSuccess)return result;
 
@@ -1042,6 +1045,7 @@ IOReturn A830Gmu::slumber(const A830GmuSlumberOps &ops)
     access_ok=wr(A830GmuWindowGmu,gmuReg(A8XX_GMUCX_GMU2HOST_INTR_CLR),0xffffffff) && access_ok;
     access_ok=wr(A830GmuWindowGmu,gmuReg(A8XX_GMUAO_AO_HOST_INTERRUPT_CLR),0xffffffff) && access_ok;
     barrier();
+    quiesceInterrupts();
     if(!access_ok)return fail(step(9),A830ReasonReadback,A830_GMU_PHYS+gmuReg(A8XX_GMUCX_GMU2HOST_INTR_MASK),0xffffffff,0,
                               kIOReturnIOError);
     booted_=false;
@@ -1171,6 +1175,26 @@ bool A830Gmu::hfiSeq(uint32_t *seq) const
     return true;
 }
 
+void A830Gmu::quiesceInterrupts()
+{
+    __atomic_store_n(&irq_gate_,0u,__ATOMIC_SEQ_CST);
+    for(uint32_t us=0;__atomic_load_n(&irq_users_,__ATOMIC_SEQ_CST);++us) {
+        if(us>=A830GmuQuiesceUs) {__atomic_fetch_add(&report_.quiesce_late,1u,__ATOMIC_RELAXED);return;}
+        os_.delay_us(os_.cookie,1);
+    }
+}
+
+bool A830Gmu::hfiSilent()
+{
+    if(!(__atomic_load_n(&irq_wired_,__ATOMIC_ACQUIRE)&A830GmuIrqHfi))return false;
+    /* Nothing is masked or disabled: a silent line raises nothing, and an entry that does come is handled as before (MSGQ
+     * and DBGQ cleared, fatal bits to gmuWork). pollFatal polls the fatal bits from now on, as for a line that is off. */
+    if(__atomic_fetch_or(&irq_off_,uint32_t(A830GmuIrqHfi),__ATOMIC_ACQ_REL)&A830GmuIrqHfi)return false;
+    __atomic_fetch_or(&adreno830_status.irq_off,A830StatusIrqOffHfi,__ATOMIC_RELAXED);
+    warn(A830GmuWarnHfiSilent);
+    return true;
+}
+
 /* assert_wait before the second look at the sequence, so an entry between the caller's look and thread_block is not lost (the
  * top half counts, then wakes). Uninterruptible: the caller holds the HFI mutex and its deadline bounds the wait. */
 bool A830Gmu::hfiWait(uint32_t seen,uint64_t deadline_us)
@@ -1191,6 +1215,8 @@ void A830Gmu::hfiIrq(void *context)
 {
     A830Gmu *gmu=static_cast<A830Gmu *>(context);
     if(!gmu || !gmu->bound_)return;
+    const TopHalf use(*gmu);
+    if(!use.open()) {__atomic_fetch_add(&gmu->report_.gated,1u,__ATOMIC_RELAXED);return;}   /* masked: nothing can be pending */
     const uint32_t info_reg=gmuReg(A8XX_GMUCX_GMU2HOST_INTR_INFO);
     uint32_t info=0;
     if(gmu->io_.read32(gmu->io_.cookie,A830GmuWindowGmu,info_reg,&info))info=0;
@@ -1223,6 +1249,8 @@ void A830Gmu::aoIrq(void *context)
 {
     A830Gmu *gmu=static_cast<A830Gmu *>(context);
     if(!gmu || !gmu->bound_)return;
+    const TopHalf use(*gmu);
+    if(!use.open()) {__atomic_fetch_add(&gmu->report_.gated,1u,__ATOMIC_RELAXED);return;}
     const uint32_t status_reg=gmuReg(A8XX_GMUAO_AO_HOST_INTERRUPT_STATUS);
     uint32_t status=0;
     if(gmu->io_.read32(gmu->io_.cookie,A830GmuWindowGmu,status_reg,&status))status=0;

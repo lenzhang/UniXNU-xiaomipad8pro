@@ -110,6 +110,7 @@ enum : uint32_t {
     A830GmuWarnOobResidue=1u<<14,    /* the OOB ack bit was already set before the request */
     A830GmuWarnRpmhState=1u<<15,     /* after the GX confirmation RPMH_POWER_STATE was not ACTIVE */
     A830GmuWarnGeneral11=1u<<16,     /* annibale profile: GENERAL_11 read nonzero (or unreadable) before CM3 left reset */
+    A830GmuWarnHfiSilent=1u<<17,     /* 336 attached but silent: the HFI answer waits poll for the boot (hfiSilent) */
 };
 struct A830GmuReport {
     uint32_t info_before,ao_before;      /* B2: GMU2HOST_INTR_INFO and AO_HOST_INTERRUPT_STATUS before the clear */
@@ -131,6 +132,8 @@ struct A830GmuReport {
     uint32_t hfi_wakes;                  /* HFI waiters woken by 336 (MSGQ or another opened bit; W-025) */
     uint32_t irq_readback[2];            /* attach read back of 336, 337 */
     uint32_t fenced_retries;             /* fencedWrite rewrites since boot */
+    uint32_t gated;                      /* 336/337 entries after quiesceInterrupts closed the registers: nothing read */
+    uint32_t quiesce_late;               /* quiesceInterrupts gave up waiting for a top half (A830GmuQuiesceUs) */
 };
 
 /* Callbacks into the HFI layer and the recovery owner. Any may be null (then that part is skipped). */
@@ -223,6 +226,8 @@ class A830Gmu final {
     uint32_t hfi_idle_=0,ao_idle_=0;                    /* consecutive top-half entries without progress */
     uint32_t irq_wired_=0,irq_off_=0,storm_off_=0;      /* bit0 336, bit1 337 */
     uint32_t hfi_msgs_=0;                               /* 336 entries with an opened bit (the HFI waiters' sequence) */
+    uint32_t irq_gate_=0;                               /* 1 from coldBoot to quiesceInterrupts: the top halves may read */
+    uint32_t irq_users_=0;                              /* top halves inside (counted before they look at irq_gate_) */
     char hfi_event_=0;                                  /* the HFI waiters' wait channel (a830Wakeup from the top half) */
     uint32_t log_wptr_=0;                               /* GENERAL_9 kept across an RSCC sleep */
     bool bound_=false,booted_=false,first_boot_done_=false,rscc_asleep_=false;
@@ -237,6 +242,15 @@ class A830Gmu final {
     void recordInterrupts(uint32_t info,uint32_t ao);
     void stormOff(unsigned which);
     void kick();
+    /* A top half's entry: counted first, then the gate is read (both seq_cst, against quiesceInterrupts' store then read):
+     * either the top half sees the gate closed and reads nothing, or quiesceInterrupts sees it and waits for its exit. */
+    class TopHalf {
+        A830Gmu &gmu_;
+    public:
+        explicit TopHalf(A830Gmu &gmu):gmu_(gmu) {__atomic_fetch_add(&gmu_.irq_users_,1u,__ATOMIC_SEQ_CST);}
+        ~TopHalf() {__atomic_fetch_sub(&gmu_.irq_users_,1u,__ATOMIC_SEQ_CST);}
+        bool open() const {return __atomic_load_n(&gmu_.irq_gate_,__ATOMIC_SEQ_CST)!=0;}
+    };
     IOReturn readPowerCounter(uint32_t low,uint32_t high,uint64_t *ticks);
     IOReturn waitRsccTcs(uint32_t timeout_us,bool strict=false);
     IOReturn haltGbif(uint32_t mask,bool release);
@@ -322,6 +336,11 @@ public:
     IOReturn attachInterrupts(const A830GmuIrqOps &ops);
     /* After recovery re-initialized the device side (B2): re-enable what the storm guard turned off. */
     IOReturn reenableInterrupts();
+    /* Review R2 (lead follow-up 1). Call it once both masks are written, before the GMU clocks or CX can go off: slumber S9
+     * (A830PowerState, through the irq hook; A830Gmu::slumber), forceOff and forceOffStrict. From then on a 336/337 top half
+     * reads no register. The call waits for a top half already inside on another CPU, at most A830GmuQuiesceUs, as Linux's
+     * a6xx_gmu_irq_disable does (disable_irq waits for running handlers). coldBoot opens the registers again. */
+    void quiesceInterrupts();
     /* Top halves (primary interrupt context, no lock, interrupt registers only). hfiIrq: read GMU2HOST_INTR_INFO, write CLR
      * = 0x00808007 unconditionally, wake the HFI waiters on any opened bit (MSGQ: an answer is in the queue), hand every
      * opened bit but MSGQ to gmuWork. aoIrq: read AO_HOST_INTERRUPT_STATUS, write the
@@ -341,6 +360,10 @@ public:
      * when 336 is not live. */
     bool hfiSeq(uint32_t *seq) const;
     bool hfiWait(uint32_t seen,uint64_t deadline_us);
+    /* A830HfiIo::msg_silent (lead follow-up 1): 336 is attached but its entries do not come. It is off for the HFI for the
+     * rest of the boot: hfiSeq answers false, irq_off bit1, A830GmuWarnHfiSilent. reenableInterrupts does not bring it back
+     * (only storm-off lines). true only for the call that turned it off (the caller logs once). */
+    bool hfiSilent();
     const A830GmuFailure &failure() const {return failure_;}
     const A830GmuReport &report() const {return report_;}
     bool bound() const {return bound_;}
@@ -354,6 +377,9 @@ public:
     uint32_t interruptsWired() const {return irq_wired_;}
 };
 enum : uint32_t {A830GmuStormLimit=64,A830GmuIrqHfi=1u<<0,A830GmuIrqAo=1u<<1};
+/* quiesceInterrupts' wait for a running top half: it makes at most six interrupt-register accesses (microseconds), so 1 ms
+ * is far beyond it. Past that, report_.quiesce_late counts it and the caller goes on. */
+enum : uint32_t {A830GmuQuiesceUs=1000};
 /* adreno830_status.irq_off bits of the two GMU interrupts (ARCHITECTURE 8.2). */
 enum : uint32_t {A830StatusIrqOffHfi=1u<<1,A830StatusIrqOffGmu=1u<<2};
 

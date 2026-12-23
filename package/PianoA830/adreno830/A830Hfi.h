@@ -53,6 +53,9 @@ struct A830HfiIo {
      * msg_wait sleeps until the sequence moved past seen, 336 went off or deadline_us (now() time). */
     bool (*msg_seq)(void *context,uint32_t *seq);
     bool (*msg_wait)(void *context,uint32_t seen,uint64_t deadline_us);
+    /* Optional (lead follow-up 1, A830Gmu::hfiSilent): 336 is attached but silent (A830HfiIrqSilentMisses answers in a row
+     * found at a wait's deadline without a 336 entry): from now on msg_seq answers false, so the answer waits poll. */
+    void (*msg_silent)(void *context);
 };
 
 enum A830HfiLayout : uint32_t {A830HfiLayoutLinux,A830HfiLayoutKgsl};
@@ -91,6 +94,15 @@ enum : uint32_t {
  * GMU's own report of a failure often arrives after the driver stopped waiting, so the queues are read every 100 ms for 3 s
  * more (a round now and one after each of 30 steps) before the failure is reported. */
 enum : uint32_t {A830HfiLateDrainUs=3000000,A830HfiLateDrainStepUs=100000};
+/* A silent 336 (lead follow-up 1). A live answer wait sleeps at most A830HfiIrqGraceUs before it looks at the queue again:
+ * twice the longest MSGQ wait Linux allows before it calls an answer late (a6xx_hfi_wait_for_msg_interrupt: 100 us steps,
+ * 5 ms). An answer found there with no 336 entry since the wait began is a missed interrupt (gmu_irq_missed). A slower
+ * answer, not yet in the queue, only waits again. A830HfiIrqSilentMisses misses in a row, with no wait woken by 336 between
+ * them, turn 336 off for the HFI (msg_silent: the waits poll for the rest of the boot).
+ * Why 3: one miss can be a race. The answer can land in the last microseconds of a wait while its 336 entry is on the way,
+ * or a single interrupt can be lost. Three in a row, each ten milliseconds long, cannot be a race. Three also bounds what a
+ * silent line costs: 30 ms once per boot. One miss alone would move a working line to polling for the whole boot. */
+enum : uint32_t {A830HfiIrqGraceUs=10000,A830HfiIrqSilentMisses=3};
 /* Start messages M1..M9 (ARCHITECTURE 4.7.6); S5 step = 0x10 + M. */
 enum A830HfiMessage : uint8_t {
     A830HfiM1Perf=1,A830HfiM2Bw=2,A830HfiM3Acd=3,A830HfiM5Ifpc=5,A830HfiM6CoreFwStart=6,A830HfiM7AbQuery=7,A830HfiM8Start=8,
@@ -124,6 +136,8 @@ struct A830HfiStats {
     uint32_t f2h_err,f2h_debug,f2h_log,f2h_unknown,f2h_resource,malformed;
     uint32_t dbg_messages,polls,queue_full;
     uint32_t irq_waits;         /* answer waits that slept on 336 (msg_wait) instead of a poll step */
+    uint32_t irq_missed;        /* answers found at a live wait's deadline with no 336 entry (gmu_irq_missed) */
+    uint32_t irq_silent;        /* 1 once A830HfiIrqSilentMisses misses in a row turned the waits to polling */
     uint32_t info_bit23;        /* GMU2HOST bit 23 seen (Linux CM3 fault bit, record only) */
     uint32_t last_info;         /* last GMU2HOST_INTR_INFO read */
     uint32_t last_debug[4];     /* last F2H_MSG_DEBUG: hdr, type, timestamp, data */
@@ -243,6 +257,7 @@ private:
     uint32_t rd(uint32_t dword) const {return io_.read(io_.context,dword);}
     void wr(uint32_t dword,uint32_t value) const {io_.write(io_.context,dword,value);}
     bool v5(uint8_t id) const;
+    void noteIrqMissed();
     void lock() const {if(io_.lock)io_.lock(io_.context);}
     void unlock() const {if(io_.unlock)io_.unlock(io_.context);}
     void layoutQueues();
@@ -254,6 +269,7 @@ private:
     Queue queue_[A830_HFI_QUEUE_COUNT]{};
     uint32_t seq_=0;
     uint32_t version_=0;
+    uint32_t irq_streak_=0;   /* consecutive gmu_irq_missed answers, no 336 wake between them */
     bool ready_=false,started_=false,ab_=false,first_ack_=false,pending_=false;
     bool late_done_=false;    /* the last failure was drained already (drainLate) */
     void (*qualLimit_)(void *,uint8_t &,uint8_t &)=nullptr;

@@ -68,6 +68,7 @@ struct Model {
     bool ifpc_carry=false;
     uint32_t noise_info=0,noise_ao=0,sticky_info=0,sticky_ao=0,fence_drops=0,idle_state=0,general9=0x1234;
     uint32_t cfg_ignore=0;            /* B6 register that ignores writes (diag read back) */
+    void (*on_read)()=nullptr;        /* once, after the next read: another CPU acting while a top half is inside */
     uint64_t release_at=~0ull,hfi_at=~0ull,oob_at=~0ull,gx_at=~0ull,noise_at=~0ull;uint32_t noise_us=1000;
     uint32_t oob_ack=0;
     unsigned reads=0,writes=0,fail_read=0,fail_write=0,gx_accesses=0,sleeps=0,delays=0,barriers=0;
@@ -132,6 +133,7 @@ static int read32(void *cookie,unsigned window,uint32_t offset,uint32_t *value)
     if(phys==CX_BUSY)v=(m.cx_busy?(1u<<30):0)|(m.cx_busy23?(1u<<23):0);
     *value=v;
     m.log.push_back({'r',phys,v,m.now});
+    if(void (*hook)()=m.on_read) {m.on_read=nullptr;hook();}
     return 0;
 }
 static int write32(void *cookie,unsigned window,uint32_t offset,uint32_t value)
@@ -753,6 +755,58 @@ int main()
         m.fail_write=m.writes+2;
         CHECK(a830CxAhbTimeout(ahb)==kIOReturnIOError);
         checks+=15;
+    }
+
+    /* A silent 336 (lead follow-up 1): the HFI's msg_silent turns it off for the HFI waits once; nothing masked or
+     * disabled; reenableInterrupts (slumber exit, recovery) does not bring it back; an entry that still comes is handled. */
+    {
+        initial();irq=decltype(irq){};adreno830_status=Adreno830Status{};publishes=0;
+        A830Gmu gmu;bindGmu(gmu);boot(gmu);
+        CHECK(!gmu.hfiSilent());   /* not attached: nothing to turn off */
+        CHECK(gmu.attachInterrupts(ops)==kIOReturnSuccess && gmu.interruptsOff()==0);
+        uint32_t seq=0;
+        const uint32_t mask=R(MASK);
+        CHECK(gmu.hfiSeq(&seq) && gmu.hfiSilent() && !gmu.hfiSilent());
+        CHECK(!gmu.hfiSeq(&seq) && !gmu.hfiWait(seq,UINT64_MAX) && gmu.interruptsOff()==1 && (adreno830_status.irq_off&2));
+        CHECK((gmu.report().warnings&A830GmuWarnHfiSilent) && gmu.report().storms==0 && irq.disabled.empty() && R(MASK)==mask);
+        CHECK(gmu.reenableInterrupts()==kIOReturnSuccess && gmu.interruptsOff()==1 && !gmu.hfiSeq(&seq));
+        R(INFO)=1u<<15;
+        A830Gmu::hfiIrq(&gmu);
+        CHECK(gmu.fatalSeen());
+    }
+
+    /* Review R2: quiesceInterrupts (slumber S9, forceOff) closes the GMU registers to both top halves and waits for one
+     * already inside on another CPU. Here the slumber quiesces while 336's top half is inside (after its first read): the
+     * wait is bounded and counted, nothing hangs. After it neither top half reads anything; coldBoot opens them again. */
+    {
+        initial();irq=decltype(irq){};adreno830_status=Adreno830Status{};publishes=0;
+        static A830Gmu *quiescing;
+        A830Gmu gmu;bindGmu(gmu);boot(gmu);
+        CHECK(gmu.attachInterrupts(ops)==kIOReturnSuccess);
+        quiescing=&gmu;
+        m.on_read=[] {quiescing->quiesceInterrupts();};
+        R(INFO)=A830_GMU2HOST_MSGQ;
+        const unsigned delays=m.delays;
+        A830Gmu::hfiIrq(&gmu);
+        CHECK(gmu.report().quiesce_late==1 && m.delays-delays==A830GmuQuiesceUs && R(INFO)==0);
+        const size_t from=m.log.size();
+        R(INFO)=A830_GMU2HOST_MSGQ;
+        A830Gmu::hfiIrq(&gmu);A830Gmu::aoIrq(&gmu);
+        CHECK(m.log.size()==from && gmu.report().gated==2 && R(INFO)==A830_GMU2HOST_MSGQ);
+        const unsigned idle=m.delays;
+        gmu.quiesceInterrupts();   /* nobody inside: at once */
+        CHECK(m.delays==idle && gmu.report().quiesce_late==1);
+        boot(gmu);
+        uint32_t seq0=0,seq=0;
+        CHECK(gmu.hfiSeq(&seq0));
+        R(INFO)=A830_GMU2HOST_MSGQ;
+        A830Gmu::hfiIrq(&gmu);
+        CHECK(R(INFO)==0 && gmu.hfiSeq(&seq) && seq==seq0+1 && gmu.report().gated==2);
+        /* forceOff quiesces after its masks: a later entry reads nothing */
+        (void)gmu.forceOff();   /* its result is the force-off tests' (below) */
+        const size_t off=m.log.size();
+        A830Gmu::hfiIrq(&gmu);
+        CHECK(m.log.size()==off && gmu.report().gated==3);
     }
 
     /* 336 top half, bottom half and the storm guard (4.12.1, 4.12.3). */
