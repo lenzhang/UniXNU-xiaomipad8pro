@@ -755,7 +755,7 @@ sides. Change only the barrier option.
 | Direct shader dependency or explicit compute barrier | Clean, invalidate UCHE, WFI, ME | WFI, invalidate CCHE, WFI |
 | Same dependency with a pending storage image write | Same full sequence | Clean, WFI, invalidate CCHE, WFI |
 | Blit boundary | Full sequence | Full sequence |
-| Noninitial indirect launch | Full on dependency or driver copy, otherwise WFI, ME | Full sequence |
+| Noninitial indirect launch | Full on dependency or driver copy, otherwise WFI; ME before the launch | Clean, invalidate UCHE, WFI; ME before the launch |
 
 WFI and ME denote `CP_WAIT_FOR_IDLE` and `CP_WAIT_FOR_ME`. Pinned Mesa
 `cecc0e96` treats shader storage, sampled and uniform reads as potential
@@ -768,8 +768,11 @@ descriptors. Carry this condition through independent launches. A conflicting
 no-copy alias through a different IOVA forces the full sequence even across
 intervening CCHE barriers.
 
-Indirect arguments are CP reads. Clean previous shader writes before a
-driver-UBO copy, then order the three copies with `CP_WAIT_MEM_WRITES`,
+Indirect arguments are CP reads, and A8XX reads them without waiting for an
+earlier WFI (Turnip `tu_flush_for_stage`), so every indirect launch, the first
+one after the preamble included, has `CP_WAIT_FOR_ME` as the packet right
+before `CP_EXEC_CS_INDIRECT`, as every indirect draw has before its draw
+packet. Clean previous shader writes before a driver-UBO copy, then order the three copies with `CP_WAIT_MEM_WRITES`,
 `CACHE_INVALIDATE7` and WFI before loading the UBO. The first launch still
 calls the common preamble. Every IB still ends with `CACHE_FLUSH7` and the
 timestamp clean. With compute tracing enabled, the host mock emits
