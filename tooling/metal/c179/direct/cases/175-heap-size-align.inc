@@ -47,6 +47,33 @@ id<MTLHeap> heap(id<MTLDevice> device, NSUInteger size, MTLStorageMode storage, 
     return [device newHeapWithDescriptor:desc];
 }
 
+class StderrCapture {
+    std::unique_ptr<FILE, decltype(&fclose)> file{tmpfile(), fclose};
+    int saved = -1;
+public:
+    StderrCapture()
+    {
+        require(file && fflush(stderr) == 0, "open heap-full log capture");
+        saved = dup(STDERR_FILENO);
+        require(saved >= 0 && dup2(fileno(file.get()), STDERR_FILENO) >= 0, "capture heap-full stderr");
+    }
+    ~StderrCapture()
+    {
+        fflush(stderr);
+        dup2(saved, STDERR_FILENO);
+        close(saved);
+    }
+    std::string str()
+    {
+        require(fflush(stderr) == 0 && fseek(file.get(), 0, SEEK_SET) == 0, "read heap-full log");
+        std::string out;
+        char line[1024];
+        while (fgets(line, sizeof(line), file.get()))
+            out += line;
+        return out;
+    }
+};
+
 } // namespace dm175Fixture
 
 static void dm175(id<MTLDevice> device, char** argv)
@@ -133,5 +160,138 @@ static void dm175(id<MTLDevice> device, char** argv)
                 "place the measured 3424x2126 texture in its answer-sized heap");
         printf("heap-size-align measured answer=%lu used=%lu allocated=%lu\n",
                (unsigned long)answer.size, (unsigned long)h.usedSize, (unsigned long)texture.allocatedSize);
+    }
+
+    // Follow-up 1 (W-175): a heap refusal that is only "does not fit" is a
+    // normal nil answer (the client allocates elsewhere), not a failure. It
+    // emits no direct-failure line, bumps the heap-full counter, and an
+    // invalid descriptor still emits its failure line.
+    @autoreleasepool {
+        NSString* executable = [@(argv[1]) stringByAppendingPathComponent:@"Contents/MacOS/NativeAdrenoMetal"];
+        std::unique_ptr<void, decltype(&dlclose)> plugin(
+            dlopen(executable.fileSystemRepresentation, RTLD_NOLOAD | RTLD_NOW | RTLD_LOCAL), dlclose);
+        require(plugin != nullptr, "dm175 find the loaded pure Direct bundle");
+        using VoidFn = void (*)();
+        using CountFn = uint64_t (*)();
+        auto reset = reinterpret_cast<VoidFn>(
+            dlsym(plugin.get(), "_ZN5piano6direct34reset_failure_accounting_for_testsEv"));
+        auto failures = reinterpret_cast<CountFn>(
+            dlsym(plugin.get(), "_ZN5piano6direct19total_failure_countEv"));
+        require(reset && failures, "dm175 find the Direct failure accounting hooks");
+        reset();
+        require(failures() == 0, "dm175 fresh failure counter");
+
+        auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                        width:3424 height:2126 mipmapped:NO];
+        desc.storageMode = MTLStorageModePrivate;
+        desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        const auto answer = [device heapTextureSizeAndAlignWithDescriptor:desc];
+        require(answer.size == 29417472, "dm175 measured answer before heap-full checks");
+
+        // Too big for the heap: the measured 27 MiB heap cannot hold 29,417,472 B.
+        std::string tooBigLog;
+        {
+            StderrCapture capture;
+            id<MTLHeap> h = heap(device, 28311552, MTLStorageModePrivate, MTLHeapTypeAutomatic);
+            require(h != nil, "dm175 allocate the 27 MiB heap");
+            id<MTLTexture> tooBig = [h newTextureWithDescriptor:desc];
+            require(tooBig == nil, "dm175 too-big heap texture returns nil");
+            tooBigLog = capture.str();
+        }
+        require(tooBigLog.find("direct-failure") == std::string::npos,
+                "dm175 too-big refusal emitted a direct-failure line");
+        require(failures() == 0, "dm175 too-big refusal counted as a failure");
+        auto heapFull = reinterpret_cast<CountFn>(
+            dlsym(plugin.get(), "_ZN5piano6direct15heap_full_countEv"));
+        require(heapFull != nullptr, "dm175 find the heap-full counter");
+        require(heapFull() == 1, "dm175 too-big refusal bumps the heap-full counter");
+
+        // No free range large enough: a 32 MiB heap holds one 3424x2126 texture
+        // (29,417,472 B), but not a second one while the first is live.
+        std::string noRangeLog;
+        {
+            StderrCapture capture;
+            id<MTLHeap> h = heap(device, 32 * 1024 * 1024, MTLStorageModePrivate, MTLHeapTypeAutomatic);
+            require(h != nil, "dm175 allocate the 32 MiB heap");
+            id<MTLTexture> first = [h newTextureWithDescriptor:desc];
+            id<MTLTexture> second = [h newTextureWithDescriptor:desc];
+            require(first != nil && second == nil, "dm175 no-free-range heap texture returns nil");
+            noRangeLog = capture.str();
+        }
+        require(noRangeLog.find("direct-failure") == std::string::npos,
+                "dm175 no-free-range refusal emitted a direct-failure line");
+        require(failures() == 0, "dm175 no-free-range refusal counted as a failure");
+        require(heapFull() == 2, "dm175 no-free-range refusal bumps the heap-full counter");
+
+        // The same two normal answers on the heap buffer site.
+        constexpr NSUInteger kBufferBytes = 20 * 1024 * 1024;
+        std::string tooBigBufferLog;
+        {
+            StderrCapture capture;
+            id<MTLHeap> h = heap(device, 28311552, MTLStorageModePrivate, MTLHeapTypeAutomatic);
+            require(h != nil, "dm175 allocate the buffer too-big heap");
+            id<MTLBuffer> tooBig = [h newBufferWithLength:30 * 1024 * 1024
+                                                  options:MTLResourceStorageModePrivate];
+            require(tooBig == nil, "dm175 too-big heap buffer returns nil");
+            tooBigBufferLog = capture.str();
+        }
+        require(tooBigBufferLog.find("direct-failure") == std::string::npos,
+                "dm175 too-big buffer refusal emitted a direct-failure line");
+        require(failures() == 0, "dm175 too-big buffer refusal counted as a failure");
+        require(heapFull() == 3, "dm175 too-big buffer refusal bumps the heap-full counter");
+
+        std::string noRangeBufferLog;
+        {
+            StderrCapture capture;
+            id<MTLHeap> h = heap(device, 32 * 1024 * 1024, MTLStorageModePrivate, MTLHeapTypeAutomatic);
+            require(h != nil, "dm175 allocate the buffer no-range heap");
+            id<MTLBuffer> first = [h newBufferWithLength:kBufferBytes options:MTLResourceStorageModePrivate];
+            id<MTLBuffer> second = [h newBufferWithLength:kBufferBytes options:MTLResourceStorageModePrivate];
+            require(first != nil && second == nil, "dm175 no-free-range heap buffer returns nil");
+            noRangeBufferLog = capture.str();
+        }
+        require(noRangeBufferLog.find("direct-failure") == std::string::npos,
+                "dm175 no-free-range buffer refusal emitted a direct-failure line");
+        require(failures() == 0, "dm175 no-free-range buffer refusal counted as a failure");
+        require(heapFull() == 4, "dm175 no-free-range buffer refusal bumps the heap-full counter");
+
+        // Invalid descriptors (storage mode disagrees with the heap): the failure
+        // line and the failure counter stay unchanged and the heap-full counter
+        // does not move.
+        std::string invalidLog;
+        {
+            StderrCapture capture;
+            id<MTLHeap> h = heap(device, 1024 * 1024, MTLStorageModePrivate, MTLHeapTypeAutomatic);
+            require(h != nil, "dm175 allocate the invalid-descriptor heap");
+            auto* bad = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                           width:16 height:16 mipmapped:NO];
+            bad.storageMode = MTLStorageModeShared;
+            id<MTLTexture> none = [h newTextureWithDescriptor:bad];
+            require(none == nil, "dm175 mismatched heap texture descriptor returns nil");
+            invalidLog = capture.str();
+        }
+        require(invalidLog.find("direct-failure first reason=creation_texture_refused") != std::string::npos,
+                "dm175 invalid heap texture descriptor emitted no failure line");
+        require(invalidLog.find("op=heap_newTexture") != std::string::npos,
+                "dm175 invalid heap texture failure line lacks the heap site");
+        require(failures() == 1, "dm175 invalid texture descriptor counted as one failure");
+
+        std::string invalidBufferLog;
+        {
+            StderrCapture capture;
+            id<MTLHeap> h = heap(device, 1024 * 1024, MTLStorageModePrivate, MTLHeapTypeAutomatic);
+            require(h != nil, "dm175 allocate the invalid-buffer heap");
+            id<MTLBuffer> none = [h newBufferWithLength:256 options:MTLResourceStorageModeShared];
+            require(none == nil, "dm175 mismatched heap buffer descriptor returns nil");
+            invalidBufferLog = capture.str();
+        }
+        require(invalidBufferLog.find("direct-failure first reason=creation_buffer_refused") != std::string::npos,
+                "dm175 invalid heap buffer descriptor emitted no failure line");
+        require(invalidBufferLog.find("op=heap_newBuffer") != std::string::npos,
+                "dm175 invalid heap buffer failure line lacks the heap site");
+        require(failures() == 2, "dm175 invalid buffer descriptor counted as one failure");
+        require(heapFull() == 4, "dm175 invalid descriptors do not bump the heap-full counter");
+        printf("heap-size-align heap-full count=%llu failures=%llu\n",
+               (unsigned long long)heapFull(), (unsigned long long)failures());
     }
 }

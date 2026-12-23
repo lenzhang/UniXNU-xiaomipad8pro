@@ -69,6 +69,20 @@ struct AccountingState {
 // so exit-time teardown can never race worker threads logging Direct failures.
 [[clang::no_destroy]] AccountingState gAccounting;
 
+constexpr uint64_t kHeapFullLogIntervalNs = 10'000'000'000ULL;
+
+struct HeapFullState {
+    os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    uint64_t count = 0;
+    uint64_t last_log_ns = 0;
+    uint64_t largest_req = 0;
+    uint64_t heap_size = 0;
+    uint64_t largest_free = 0;
+};
+
+[[clang::no_destroy]] HeapFullState gHeapFull;
+[[clang::no_destroy]] os_log_t const gHeapFullLog = os_log_create("com.unixnu.piano.direct", "heap");
+
 static_assert(std::atomic<uint64_t>::is_always_lock_free);
 static_assert(std::atomic<FailureClockFn>::is_always_lock_free);
 static_assert(std::atomic<FailureLogSinkFn>::is_always_lock_free);
@@ -518,6 +532,53 @@ void maybe_log_failure_summary() noexcept
     emit_summary_if_due(monotonic_now_ns());
 }
 
+void record_heap_full(uint64_t request, uint64_t heap_size, uint64_t largest_free) noexcept
+{
+    uint64_t count = 0;
+    uint64_t largestReq = 0;
+    uint64_t heapSize = 0;
+    uint64_t largestFree = 0;
+    bool emit = false;
+    {
+        os_unfair_lock_lock(&gHeapFull.lock);
+        count = ++gHeapFull.count;
+        if (!gHeapFull.largest_req || request >= gHeapFull.largest_req) {
+            gHeapFull.largest_req = request;
+            gHeapFull.heap_size = heap_size;
+            gHeapFull.largest_free = largest_free;
+        }
+        const uint64_t now = monotonic_now_ns();
+        const uint64_t stamped = now ? now : 1;
+        if (!gHeapFull.last_log_ns ||
+            (stamped >= gHeapFull.last_log_ns &&
+             stamped - gHeapFull.last_log_ns >= kHeapFullLogIntervalNs) ||
+            stamped < gHeapFull.last_log_ns) {
+            emit = true;
+            largestReq = gHeapFull.largest_req;
+            heapSize = gHeapFull.heap_size;
+            largestFree = gHeapFull.largest_free;
+            gHeapFull.last_log_ns = stamped;
+        }
+        os_unfair_lock_unlock(&gHeapFull.lock);
+    }
+    if (emit)
+        os_log_info(gHeapFullLog,
+                    "direct-heap-full count=%{public}llu largest_req=%{public}llu "
+                    "heap_size=%{public}llu largest_free=%{public}llu",
+                    static_cast<unsigned long long>(count),
+                    static_cast<unsigned long long>(largestReq),
+                    static_cast<unsigned long long>(heapSize),
+                    static_cast<unsigned long long>(largestFree));
+}
+
+uint64_t heap_full_count() noexcept
+{
+    os_unfair_lock_lock(&gHeapFull.lock);
+    const uint64_t count = gHeapFull.count;
+    os_unfair_lock_unlock(&gHeapFull.lock);
+    return count;
+}
+
 uint64_t failure_count(FailureReason reason) noexcept
 {
     const auto idx = static_cast<size_t>(reason);
@@ -614,6 +675,13 @@ void reset_failure_accounting_for_tests() noexcept
     gAccounting.surfaces = {};
     gAccounting.surface_overflow = 0;
     os_unfair_lock_unlock(&gAccounting.key_lock);
+    os_unfair_lock_lock(&gHeapFull.lock);
+    gHeapFull.count = 0;
+    gHeapFull.last_log_ns = 0;
+    gHeapFull.largest_req = 0;
+    gHeapFull.heap_size = 0;
+    gHeapFull.largest_free = 0;
+    os_unfair_lock_unlock(&gHeapFull.lock);
 }
 
 } // namespace piano::direct

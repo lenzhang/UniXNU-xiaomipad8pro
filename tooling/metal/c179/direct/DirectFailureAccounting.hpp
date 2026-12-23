@@ -63,6 +63,12 @@ void record_failure(FailureReason reason, const char *detail) noexcept;
 void count_forwarded_selector() noexcept;
 void maybe_log_failure_summary() noexcept;
 
+// Heap allocations refused only because the request does not fit the heap
+// (too big for the heap or no free range large enough) are normal answers,
+// not failures: count them and emit at most one INFO line per 10 s.
+void record_heap_full(uint64_t request, uint64_t heap_size, uint64_t largest_free) noexcept;
+uint64_t heap_full_count() noexcept;
+
 uint64_t failure_count(FailureReason reason) noexcept;
 uint64_t total_failure_count() noexcept;
 
