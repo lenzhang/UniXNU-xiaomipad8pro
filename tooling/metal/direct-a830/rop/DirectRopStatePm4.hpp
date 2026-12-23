@@ -309,6 +309,9 @@ void validate_rop_state(const RopState& state);
 
 // Encodes the requested groups in RopGroup order as PKT4 register writes.
 void emit_rop_state(detail::PacketWriter out, const RopState& state, uint32_t groups);
+// Every field equal, floating-point ones bit for bit (-0.0 is not 0.0): two such states
+// encode the same words for every group.
+bool same_state(const RopState& a, const RopState& b);
 std::vector<uint32_t> emit_rop_state(const RopState& state, uint32_t groups = kRopAllGroups);
 
 // Hardware enumerations: adreno_common.xml and a6xx_enums.xml values. The
