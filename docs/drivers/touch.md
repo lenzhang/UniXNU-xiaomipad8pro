@@ -33,7 +33,7 @@ The table records the audit as run on 2026-11-28. The pointer and trackpad paths
 | THP transport and framing | Frame readers check buffer capacity, packet bounds and checksums. A short DMA receive with DONE set now fails the transfer before the caller can decode it. Duplicate and backward packet counters are rejected. Forward gaps and 16-bit wrap are allowed, and a restart starts a fresh counter epoch. Malformed firmware descriptors fail before download. |
 | Contact rollover and palm rejection | The tracker and native HID now carry ten fingers with distinct IDs and a 61-byte report. A slot carries its final lift before reuse, including when a new finger lands in the same frame. Expired palm zones are removed before new palms can join them. Regressing host timestamps are ignored for contact and gesture updates. |
 | Rotation and routing | Host replay checks native panel and desktop axes and pointer tap, wheel, pan and pinch at 0°, 90°, 180° and 270°. Pointer double-tap history is cleared when the coordinate map changes. A deferred native publication waits for the active gesture to end, and explicit UUID replacement serializes device ownership with report submission. |
-| Sleep, display blank and cover close | The worker cancels live touches and releases pointer buttons and pinch modifiers before parking. Failed HID releases are retained for retry. Reporting after wake or a bad frame with live contacts waits for a decoded frame showing clear glass. Wake restores the GPIO162 latch and optional IRQ path, and keeps a compatible baseline so fingers held across wake are still visible to the decoder. |
+| Sleep, display blank and cover close | The worker cancels live touches and releases pointer buttons and pinch modifiers before parking. Failed HID releases are retained for retry. Reporting after wake waits for a decoded frame showing clear glass. A torn or unreadable frame with a live contact is one dropped frame: the tracker holds through it, while sustained loss and a watchdog cancel. Wake restores the GPIO162 latch and optional IRQ path, and keeps a compatible baseline so fingers held across wake are still visible to the decoder. |
 | SPI / ESD recovery | Eleven consecutive watchdog signatures or 50 consecutive unusable reads start recovery. An interrupted signature run resets its watchdog count. Recovery sets up GENI again, reloads the pinned firmware, and retries a failed recovery pass after ten seconds while the display is usable, even if no new IRQ arrives. The panel transport is SPI. The disabled trackpad experiment uses an I2C HID identity. |
 | Startup and ownership | Startup failures release partial frame and injection allocations. GCC vote changes require the shared lock. A rejected test injection leaves the previous script intact, and an in-progress injection cancels on a power transition. |
 
@@ -182,7 +182,6 @@ rotation is CGDisplayRotation's (degrees clockwise, 90 = the panel's left edge u
 | `piano-touch-loopback=0` | 1 | skip the engine's loopback self-test |
 | `piano-touch-mode=V` | 2 | operating-mode command value (65536: not sent); 2 is the stock driver's idle mode (1 its active one) |
 | `piano-touch-baseline=0` | 1 | no idle-baseline command (default: sent with 1 as the stock driver and Ubuntu; 0 until 2026-11-12) |
-| `piano-touch-stylus=1` | 0 | stylus scanning left on (default: off, host command 0x04 = 0 first, as the stock driver without a pen and Ubuntu) |
 | `piano-touch-threshold=T` | 200 | contact threshold of the decoder |
 | `piano-touch-flip=B` | auto | auto: this unit's Y from the build (`PIANO_TOUCH_INVERT_Y`, §7) if given, else by the panel (BOE none, CSOT Y reversed; the calibration's panel wins over gpio100 here, its `invert_y` over both); 0..3: bit 0 X, bit 1 Y flipped (wins over all of them) |
 | `piano-touch-poll=MS` | 1 | edge polling interval while the panel is busy |
@@ -542,7 +541,7 @@ What to count, in the capture and in the dump's `xnu-console.txt` (`grep -a 'Pia
 
 Fails and what they mean: a download beyond the first with `the first read on an edge ...` in its `11 watchdog frames in a row`
 line and B = 0: the announced-frame inference of §13 is wrong (the controller resets by itself: the next suspects are the
-environment, the charger state command the stock driver sends, and the A/B `DESK_EXTRA="piano-touch-trace=1 piano-touch-stylus=1
+environment, the charger state command the stock driver sends, and the A/B `DESK_EXTRA="piano-touch-trace=1
 piano-touch-baseline=0"`); B > 0: a read path still reads without an edge (a bug); no edges at all (`0 on an edge`): the latch.
 Optional A/B partner (the same image with `DESK_EXTRA="piano-touch-trace=1 piano-touch-noedge=50"`): the old reads with the new
 start sequence, which should loop again if §13 is right.
@@ -683,6 +682,10 @@ fingers does not matter. Nothing else is published for the panel: no pointer, no
   sent under a touch.
 - Every touch that went down ends exactly once, lifting or cancelled (W-181).
 - Reports go out only while a finger is down, one per frame, plus the lift. Nothing is sent at rest.
+- User activity (`IOHIDSystemActivityTickle`: `HIDIdleTime`, the display-sleep timer; W-186, 2026-12-24) is a finger that lands,
+  lifts, or has gone 64 px (4.7 mm, `kActivityMovePx`) on either axis since it last counted, at most once per 100 ms. A finger that
+  rests counts once, when it lands, so the display sleeps by its timer under it. A cancel or a release of the driver's own never
+  counts. Until then every frame did, and a finger on the glass kept the power button from putting the tablet to sleep.
 
 #### 17.2 What macOS makes of it (touch-native2 and touch-native3, 2026-11-23, measured)
 The 2026-11-23 runs published this same router and device. The descriptor then had eight slots and no multitouch device
@@ -730,7 +733,8 @@ Root writes a keyframe script to `machdep.piano_touch_inject`: segments `MS:x,y[
 nodes; 48 or more is a palm. A segment with as many contacts as the one before moves them in a straight line over MS, and `MS:` alone
 means no contact. The frame thread plays it as decoded panel frames (one every `piano-touch-inject-ms`) through the tracker and the
 native screen. It is refused while touch is muted, a finger is on the panel or a touch is going on. Reading the sysctl gives the
-touch screen's status; `last="played N: ... touches down D, up U, cancels C, palms P, native reports R"` describes the last script.
+touch screen's status; `last="played N: ... touches down D, up U, cancels C, palms P, native reports R, move_abs=T"` describes the last script.
+T is `mach_absolute_time()` when a contact or the pen first left the place it went down (0: none did); `piano-bench touchlat` measures from it.
 For example, a pinch out about the middle:
 `sudo sysctl -w machdep.piano_touch_inject="80:1400,1068;1800,1068 600:900,1068;2300,1068 80:"`.
 
