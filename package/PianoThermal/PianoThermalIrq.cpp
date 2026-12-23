@@ -257,12 +257,12 @@ uint32_t pianothermal::irq::hookEpoch() { return gWake.now(); }
 
 bool pianothermal::irq::hookPending() { return gMachine.pending(kEnv); }
 
-void pianothermal::irq::hookSleep(uint32_t ms, const volatile bool *stop, uint32_t epoch)
+void pianothermal::irq::hookSleep(uint32_t ms, bool coalesce, const volatile bool *stop, uint32_t epoch)
 {
   if (stop && *stop) return;
   const bool rest = gMachine.rest();
   const uint64_t t0 = nowMsBoot(), handled = __atomic_load_n(&gHandled, __ATOMIC_ACQUIRE);
-  const bool woke = gWake.wait(epoch, ms);
+  const bool woke = gWake.wait(epoch, ms, coalesce);
   if (rest) gRestMs += nowMsBoot() - t0;
   if (gLevel) {
     const bool byIrq = __atomic_load_n(&gHandled, __ATOMIC_ACQUIRE) != handled;

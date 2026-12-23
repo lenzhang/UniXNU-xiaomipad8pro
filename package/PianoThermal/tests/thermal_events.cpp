@@ -202,7 +202,7 @@ static void hookTrips(const Monitor &m, const trips::Table &table)
   if (gIrqOn) gMachine->retrip(kEnv, m, table);
 }
 static void hookWoke() { gMachine->woke(); }
-static void hookSleep(uint32_t ms, const volatile bool *stop, uint32_t epoch);
+static void hookSleep(uint32_t ms, bool coalesce, const volatile bool *stop, uint32_t epoch);
 }  // namespace irq
 
 static uint32_t gGpuLoad;                    // per mille of the last DCVS window
@@ -262,7 +262,7 @@ class PianoThermal {
   void passLoad();
   void passSweep(Sweep why, uint64_t at);
   bool passLoadDue(uint64_t now, bool anew);
-  uint32_t passSettle(uint64_t now);
+  Wake::Nap passSettle(uint64_t now);
   void passDeadlines(Wake &wake, uint64_t now);
   uint32_t polledLoadMs(uint64_t now) const;
   bool guardHolds() const;
@@ -340,6 +340,8 @@ class PianoThermal {
   ClusterTrips junctionTrips_;
   perf::BatteryGuard batteryGuard_;
   uint64_t battAtNs_ = 0;
+  int32_t battChargeMilli_ = 0;
+  bool battChargeValid_ = false, battSweep_ = false;
   ActivityCadence loadCadence_;
   cpuicc::Demand cpuIccDemand_;
   SleepPlan sleep_;
@@ -347,7 +349,7 @@ class PianoThermal {
 
   bool schedutil_ = true, halted_ = false;
   uint32_t loadSamples_ = 0, packReads_ = 0;
-  uint64_t packGapNs_ = 0;                   // the longest time between two readings of PianoPower's battery temperature while warm
+  uint64_t packGapNs_ = 0;                   // the longest time between two readings of PianoPower's battery temperature
   IOSimpleLock locks_[kDomains];
 };
 
@@ -549,10 +551,10 @@ struct World {
       }
     }
   }
-  void sleep(uint32_t ms, uint32_t epoch)
+  void sleep(uint32_t ms, bool coalesce, uint32_t epoch)
   {
     if (onPass) onPass();
-    const uint64_t wait = ms * kMs, leeway = ms >= 20 ? wait / 8 : 0;
+    const uint64_t wait = ms * kMs, leeway = coalesce && ms >= 20 ? wait / 8 : 0;
     const double where = lateness < 0 ? double(rng() % 1001) / 1000 : lateness;
     const bool kicked = run(nowNs() + wait + uint64_t(double(leeway) * where), &epoch);
     ++(kicked ? wokenByEvent : wokenByTimer);
@@ -575,9 +577,9 @@ static uint64_t coreActiveNs(unsigned cpu)
   return k.active + (k.on >= 0 ? nowNs() - k.since : 0);
 }
 
-void irq::hookSleep(uint32_t ms, const volatile bool *stop, uint32_t epoch)
+void irq::hookSleep(uint32_t ms, bool coalesce, const volatile bool *stop, uint32_t epoch)
 {
-  if (!gThreads) return World::gWorld->sleep(ms, epoch);
+  if (!gThreads) return World::gWorld->sleep(ms, coalesce, epoch);
   std::unique_lock<std::mutex> l(gWaitLock);
   gWaiters.wait_for(l, std::chrono::milliseconds(ms), [&] { return gEpoch.load() != epoch; });
   (void)stop;
@@ -687,13 +689,17 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     }
     ++loadSamples_;
   }
-  if (!battAtNs_ || now < battAtNs_ || now - battAtNs_ >= kSec) {
-    if (battAtNs_ && batteryGuard_.level() != perf::BatteryHeat::normal && now - battAtNs_ > packGapNs_) packGapNs_ = now - battAtNs_;
+  const bool sweep = battSweep_;
+  battSweep_ = false;
+  if (BatteryRead::due(now, battAtNs_, sweep)) {          // cpuUpdateBattery: PianoPower's reading holds until the next
+    if (battAtNs_ && now - battAtNs_ > packGapNs_) packGapNs_ = now - battAtNs_;
     battAtNs_ = now;
+    battChargeValid_ = gBoard.packValid;
+    battChargeMilli_ = gBoard.packMilli;
     ++packReads_;
   }
   int32_t milli = 0;
-  const bool valid = perf::batteryTemp(gBoard.adcValid, gBoard.adcMilli, gBoard.packValid, gBoard.packMilli, milli) != 0;
+  const bool valid = perf::batteryTemp(gBoard.adcValid, gBoard.adcMilli, battChargeValid_, battChargeMilli_, milli) != 0;
   const perf::BatteryHeat heat = batteryGuard_.update(valid, milli);
   const uint64_t launchNs = __atomic_load_n(&gLaunchNs, __ATOMIC_ACQUIRE), inputNs = __atomic_load_n(&gInputNs, __ATOMIC_ACQUIRE);
   config.now = now;
@@ -784,7 +790,8 @@ static void testStream()
   CHECK(swept(Sweep::start) == 1 && !swept(Sweep::irq) && !swept(Sweep::trip) && !swept(Sweep::guard));
   CHECK(swept(Sweep::rest) >= span / (5625 * kMs) - 1 && swept(Sweep::rest) <= span / (5 * kSec));
   CHECK(gLoadKicks == 0);
-  CHECK(w.passes <= 2 * w.sweeps + unsigned(span / w.boardPeriod) + 2);   // a heartbeat's own interrupt ends the next wait
+  // a heartbeat's own interrupt ends the next wait; PianoPower's battery every second
+  CHECK(w.passes <= 2 * w.sweeps + unsigned(span / w.boardPeriod) + w.thermal->packReads_ + 2);
   CHECK(w.machine.live() && w.machine.trusted() && w.machine.beats() == swept(Sweep::rest) && w.machine.misses() == 0);
   CHECK(gLoadPeriodMs == 0 && gSensorPeriodMs == 5000 && gIrqTrusted == 1);
 }
@@ -810,7 +817,7 @@ static void testDesktop()
               perSecond(w.sweeps, span), perSecond(swept(Sweep::guard), span), perSecond(swept(Sweep::rest), span), perSecond(w.passes, span),
               perSecond(gLoadKicks, span));
   CHECK(!swept(Sweep::irq) && !swept(Sweep::trip) && !wrong);
-  CHECK(perSecond(w.sweeps, span) < 1.0 && perSecond(w.passes, span) < 4.0);
+  CHECK(perSecond(w.sweeps, span) < 1.05 && perSecond(w.passes, span) < 4.6);   // PianoPower's battery every second
   CHECK(gLoadKicks >= steps && gLoadKicks <= 3 * steps);
 }
 
@@ -924,7 +931,7 @@ static void testLoadStep()
 }
 
 // F5: a board round wakes the thread once and reads no sensor; 48 C acts in that very pass; PianoPower's own reading is taken every
-// second from 45 C up.
+// second.
 static void testBoard()
 {
   World w(4);
@@ -954,7 +961,45 @@ static void testBoard()
   const double warmS = double(coolAt - warmAt) / 1e9;
   std::printf("  board rounds: 48 C acted on %.3f ms after its round; %.2f readings of PianoPower's battery/s from 45 C up, at most %.0f ms apart\n",
               (seenHot - hotAt) / 1e6, readsWarm / warmS, w.thermal->packGapNs_ / 1e6);
-  CHECK(readsWarm / warmS > 0.85 && w.thermal->packGapNs_ <= 1130 * kMs);
+  CHECK(readsWarm / warmS > 0.99 && w.thermal->packGapNs_ <= 1005 * kMs);
+}
+
+// Review P1-3: only PianoPower's reading says 48 C, the ADC has none (no rounds) or a cooler one (40 C, rounds every 5 s). The
+// guard acts within the old second, whether the cached state was warm (47.9 C) or normal (44.9 C): PianoPower is read every second
+// in every state, on a deadline the timer's leeway does not move.
+static void testPack()
+{
+  uint64_t worst[2][2] = {};   // [the ADC: none, cooler][cached: normal, warm]
+  unsigned reads = 0;
+  double span = 0;
+  for (unsigned phase = 0; phase < 64; ++phase) {
+    World w(5800 + phase, false);
+    const unsigned adc = phase % 2, warm = phase / 2 % 2;
+    if (!adc) w.boardPeriod = 0, gBoard.adcValid = false;
+    gBoard.adcMilli = 40000;
+    gBoard.packMilli = warm ? 47900 : 44900;
+    const uint64_t t0 = nowNs(), hot = t0 + 3 * kSec + w.rng() % 5000000 * kUs;
+    const unsigned reads0 = w.thermal->packReads_;
+    uint64_t published = 0, acted = 0;
+    w.script = [&](uint64_t at) {
+      if (at >= hot && !published) published = at, gBoard.packMilli = 48000;
+    };
+    w.onPass = [&] {
+      if (!acted && w.thermal->batteryGuard_.level() == perf::BatteryHeat::hot) acted = nowNs();
+      if (!published) CHECK(w.thermal->batteryGuard_.level() == (warm ? perf::BatteryHeat::warm : perf::BatteryHeat::normal));
+    };
+    w.go(hot - nowNs() + 7 * kSec);
+    CHECK(published && acted > published);
+    worst[adc][warm] = std::max(worst[adc][warm], acted > published ? acted - published : 7 * kSec);
+    reads += w.thermal->packReads_ - reads0;
+    span += double(nowNs() - t0) / 1e9;
+    CHECK(w.thermal->packGapNs_ <= 1005 * kMs);
+  }
+  std::printf("  PianoPower's battery alone at 48 C, 64 phases: the guard is hot after at most %.1f / %.1f ms with no ADC (from 44.9 / "
+              "47.9 C), %.1f / %.1f ms with the ADC at 40 C; %.2f readings/s\n", worst[0][0] / 1e6, worst[0][1] / 1e6, worst[1][0] / 1e6,
+              worst[1][1] / 1e6, reads / span);
+  for (auto &a : worst)
+    for (uint64_t ns : a) CHECK(ns <= 1005 * kMs);
 }
 
 // Input, launches, profile and knob writes: passes, no sweep.
@@ -1399,8 +1444,10 @@ static void testSleep()
     unsigned naps = 0, sweepsAtSleep = 0;
     uint64_t wokeAt = 0, beats = 0, lateSweep = 0;
     int32_t asleepAt = 0;
+    bool limitedBefore = false;
     w.asleep = [&] {
       ++naps;
+      limitedBefore = w.thermal->governor_[1].limit() < 15;   // a ladder that an earlier 95 C stepped down climbs back sweep by sweep
       asleepAt = 400 + int32_t(w.rng() % 700);             // it wakes with this zone at 40 .. 110 C
       w.model.ctl[1].temp[2] = asleepAt;
       for (unsigned c = 0; c < kControllers && w.masked; ++c) CHECK((w.model.ctl[c].mask & lowerIntBits(kMap[c].count)) == lowerIntBits(kMap[c].count));
@@ -1422,7 +1469,7 @@ static void testSleep()
       lateSweep = std::max(lateSweep, nowNs() - wokeAt);
       const Monitor &m = w.thermal->monitor_;
       CHECK(m.deci(1, 2) == asleepAt);
-      CHECK((w.thermal->governor_[1].limit() < 15) == (asleepAt >= 950));
+      if (asleepAt >= 950 || !limitedBefore) CHECK((w.thermal->governor_[1].limit() < 15) == (asleepAt >= 950));
       const trips::Window win = w.machine.armedWindow(1, 2);
       CHECK(asleepAt > win.low && (asleepAt < win.high || w.machine.unexplained() || irq::hookPending() || gModel->ctl[1].events));
       if (w.machine.rest()) CHECK(w.machine.beats() == beats + kControllers);
@@ -1439,6 +1486,7 @@ static void testSleep()
 static void testPublish()
 {
   World w(13);
+  w.lateness = 1;                                        // every timer at the end of its leeway
   Watch watch(w);
   uint64_t next = nowNs(), changedAt = 0, worst = 0;
   unsigned stale = 0;
@@ -1739,7 +1787,7 @@ int main(int argc, char **argv)
       {"stream", testStream}, {"desktop", testDesktop}, {"app", testApp}, {"step", testLoadStep}, {"board", testBoard}, {"events", testEvents},
       {"ramp", testLostRamp}, {"rest", testLostAtRest}, {"gpu", testLostUnderGpu}, {"ladder", testLadder}, {"sleep", testSleep}, {"publish", testPublish},
       {"off", testNoInterrupts}, {"polled", testPolledGovernor}, {"boost", testBootBoost}, {"limit", testLimitMoves}, {"critical", testCritical},
-      {"readings", testLostReadings}, {"record", testLateRecord}, {"fixed", testFixedRamp},
+      {"readings", testLostReadings}, {"record", testLateRecord}, {"fixed", testFixedRamp}, {"pack", testPack},
       {"works", [&] { testLimits(World::Path::works, seeds); }}, {"lost", [&] { testLimits(World::Path::lost, seeds); }},
       {"late", [&] { testLimits(World::Path::late, seeds); }}, {"spurious", [&] { testLimits(World::Path::spurious, seeds); }},
   };

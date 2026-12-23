@@ -74,10 +74,15 @@ MUTANTS = {
     'no sweep after a wake': (D, 'const bool anew = passRebase(woke, before) || pass.first;',
                               'const bool anew = (passRebase(woke, before), pass.first);', 'sleep'),
     'no heartbeats after a wake': (D, '  irq::hookWoke();\n', '', 'sleep'),
-    'a young change waits for the next sweep': (D, '  wake.at(publishAtNs_);\n', '', 'publish'),
+    'a young change waits for the next sweep': (D, '  wake.at(publishAtNs_, true);', '', 'publish'),
+    'a young change takes the leeway': (D, '  wake.at(publishAtNs_, true);', '  wake.at(publishAtNs_);', 'publish'),
     'temperatures only with the report': (D, 'why != Sweep::none || (publishAtNs_', 'false || (publishAtNs_', 'publish'),
     'the vote is not dropped in time': (D, 'if (cpuIccEnabled()) wake.at(cpuIccDemand_.dropAt());', '', 'step'),
-    'a warm battery is read with the sweeps': (D, 'wake.at(battAtNs_ + 1000 * kMs);', '{}', 'board'),
+    'the battery is read only while warm (the code before review P1-3)': (D, '  const uint64_t battery = BatteryRead::next(battAtNs_);\n'
+        '  wake.at(battery > now ? battery : now + BatteryRead::kPeriodNs, true);\n',
+        '  if (batteryGuard_.level() != perf::BatteryHeat::normal) wake.at(battAtNs_ + 1000 * kMs);\n', 'pack'),
+    'the battery deadline takes the leeway': (D, 'now + BatteryRead::kPeriodNs, true);', 'now + BatteryRead::kPeriodNs, false);', 'pack'),
+    'the battery is read with the sweeps': (D, 'wake.at(battery > now ? battery : now + BatteryRead::kPeriodNs, true);', '{}', 'board'),
     # the interrupt machine
     'a window that stays after its crossing': (Q, '        k.reached[s] = next;\n        program(env, c, s, trips::window(l, next));\n        if (logged_',
                                                '        k.reached[s] = next;\n        if (logged_', 'uplow_host'),

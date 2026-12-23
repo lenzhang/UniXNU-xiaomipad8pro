@@ -121,13 +121,28 @@ class AtWork {
   bool on_ = false;
 };
 
-// The thread's wait: the earliest of the sweep and the one-shot deadlines, in whole ms rounded up, at least 1.
+// PianoPower's battery reading (the pack temperature for the 48 C guard, the pack current): at least once a second in every state,
+// cool or warm, at rest or at work, whatever the ADC reads. It comes with every sweep but the 5 ms trip polls, and a second after
+// the last one in any case, on an exact deadline (Wake: the kernel's timer leeway does not move it); a pass up to 5 ms before that
+// second takes it with it. The rest sweep's second and the reading's thus start together and are one wake-up.
+struct BatteryRead {
+  static constexpr uint64_t kPeriodNs = 1000000000ull, kEarlyNs = 5000000ull;
+  static bool withSweep(Sweep why) { return why != Sweep::none && why != Sweep::trip; }
+  static bool due(uint64_t now, uint64_t at, bool sweep) { return sweep || !at || now < at || now - at >= kPeriodNs - kEarlyNs; }
+  static uint64_t next(uint64_t at) { return at + kPeriodNs; }
+};
+
+// The thread's wait: the earliest of the sweep and the one-shot deadlines, in whole ms rounded up, at least 1. The kernel gives
+// a wait of 20 ms and more 1/8 leeway for its timer coalescing (PianoIrq.h waitFor); an exact deadline is one that leeway must
+// not pass, and the wait then goes without it.
 class Wake {
  public:
   explicit Wake(uint64_t now) : now_(now) {}
-  void at(uint64_t ns)
+  void at(uint64_t ns, bool exact = false)
   {
-    if (ns && ns < at_) at_ = ns;
+    if (!ns) return;
+    if (ns < at_) at_ = ns;
+    if (exact && ns < exact_) exact_ = ns;
   }
   void in(uint64_t ns) { at(now_ + ns); }
   uint32_t ms(uint64_t now) const
@@ -136,9 +151,19 @@ class Wake {
     const uint64_t wait = (at_ - now + 999999ull) / 1000000ull;
     return wait > 3600000ull ? 3600000u : uint32_t(wait);
   }
+  bool coalesce(uint64_t now) const
+  {
+    const uint64_t wait = ms(now);
+    return wait < 20 || exact_ == ~0ull || now + (wait + wait / 8) * 1000000ull <= exact_;
+  }
+  struct Nap {
+    uint32_t ms;
+    bool coalesce;
+  };
+  Nap nap(uint64_t now) const { return {ms(now), coalesce(now)}; }
 
  private:
-  uint64_t now_, at_ = ~0ull;
+  uint64_t now_, at_ = ~0ull, exact_ = ~0ull;
 };
 
 }  // namespace pianothermal

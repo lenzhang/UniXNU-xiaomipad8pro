@@ -35,9 +35,10 @@ View hookView();
 // An interrupt waits to be processed, or a line has died.
 bool hookPending();
 // The thread's one wait: up to ms, ended by an uplow interrupt, hookKick or *stop (the system-sleep park request, with hookKick).
-// epoch: hookEpoch() from the top of the pass, so that everything that came during the pass ends the wait at once.
+// epoch: hookEpoch() from the top of the pass, so that everything that came during the pass ends the wait at once. coalesce: the
+// kernel may end it up to 1/8 late (Cadence.h Wake: false when that would pass an exact deadline).
 uint32_t hookEpoch();
-void hookSleep(uint32_t ms, const volatile bool *stop, uint32_t epoch);
+void hookSleep(uint32_t ms, bool coalesce, const volatile bool *stop, uint32_t epoch);
 // Ends a hookSleep in progress, or the next one (any context, a scheduler callout included).
 void hookKick();
 // The suspend hooks while the interrupt is live: every lower interrupt masked, the upper ones kept armed; the number of controllers,

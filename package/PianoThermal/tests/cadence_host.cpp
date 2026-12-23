@@ -138,6 +138,27 @@ static SweepClock clockAt(uint64_t now, const SweepNeed &need = {})
   CHECK(w.ms(1000 * ms) == 100 && w.ms(1099 * ms + 1) == 1 && w.ms(1100 * ms) == 1 && w.ms(2000 * ms) == 1);
   w.at(1200 * ms);
   CHECK(w.ms(1000 * ms) == 100);                       // the earliest stays
+  CHECK(w.coalesce(1000 * ms) && w.nap(1000 * ms).ms == 100 && w.nap(1000 * ms).coalesce);
+  // an exact deadline: no leeway for a wait that would pass it, and none needed for one that ends well before it
+  Wake e(0);
+  e.at(1000 * ms, true);
+  CHECK(e.ms(0) == 1000 && !e.coalesce(0) && e.coalesce(999 * ms + 1));   // 1 ms waits take no leeway
+  e.at(900 * ms);                                      // a sweep 100 ms before it: 900 + 112 ms would pass it
+  CHECK(e.ms(0) == 900 && !e.coalesce(0));
+  Wake f(0);
+  f.at(1000 * ms, true);
+  f.at(800 * ms);                                      // 800 + 100 ms ends before it
+  CHECK(f.ms(0) == 800 && f.coalesce(0));
+  Wake g(0);
+  g.at(0, true);                                       // no deadline
+  CHECK(g.coalesce(0));
+  // PianoPower's reading: due at the first pass, then a second after the last (5 ms early with a pass that is there anyway)
+  CHECK(BatteryRead::due(5 * ms, 0, false));           // none yet
+  CHECK(!BatteryRead::due(1994 * ms, 1000 * ms, false) && BatteryRead::due(1995 * ms, 1000 * ms, false) && BatteryRead::next(1000 * ms) == 2000 * ms);
+  CHECK(BatteryRead::due(999 * ms, 1000 * ms, false));  // a clock that went back
+  CHECK(BatteryRead::due(1001 * ms, 1000 * ms, true));  // with a sweep
+  CHECK(BatteryRead::withSweep(Sweep::rest) && BatteryRead::withSweep(Sweep::guard) && BatteryRead::withSweep(Sweep::irq) &&
+        BatteryRead::withSweep(Sweep::start) && !BatteryRead::withSweep(Sweep::trip) && !BatteryRead::withSweep(Sweep::none));
 }
 
 [[gnu::noinline]] static void testDeadlines()
