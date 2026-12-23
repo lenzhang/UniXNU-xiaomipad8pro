@@ -38,6 +38,7 @@ package/PianoCamera/tests/camera_irq_host.cpp          # SUITE: package/PianoCam
 package/PianoCamera/tests/camera_isp_contract_host.cpp # SUITE: package/PianoCamera/tests/run-camera-host.sh
 package/PianoCamera/tests/camera_lastframe_host.cpp    # SUITE: package/PianoCamera/tests/run-camera-host.sh
 package/PianoCamera/tests/camera_pix_host.cpp          # SUITE: package/PianoCamera/tests/run-camera-host.sh
+package/PianoCamera/tests/camera_rate_host.cpp         # SUITE: package/PianoCamera/tests/run-camera-host.sh
 package/PianoSensors/tests/ram_pages_host.cpp         # SUITE: package/PianoSensors/tests/run-host-tests.py links the C policy
 package/PianoDp/tests/dp_host.cpp                      # SUITE: package/PianoDp/tests/run-dp-host.sh
 package/PianoDp/tests/dp_d0_host.cpp                   # SUITE: package/PianoDp/tests/run-dp-host.sh generates the PHY header
