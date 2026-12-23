@@ -77,7 +77,8 @@ void check_plan(const Pass& pass, const Plan& p)
     check((p.tiles_x - 1) * p.tile_width < pass.width && p.tiles_x * p.tile_width >= pass.width &&
           (p.tiles_y - 1) * p.tile_height < pass.height && p.tiles_y * p.tile_height >= pass.height,
           "grid covers the framebuffer");
-    check(p.tiles_x * p.tiles_y <= 1024, "total tile limit");
+    if (p.hw_binning)
+        check(p.tiles_x * p.tiles_y <= 1024, "total tile limit");
     uint32_t end = 0;
     for (const auto& plane : p.planes) {
         if (!plane.bytes)
@@ -134,6 +135,59 @@ void planner()
     ++exact.width;
     check(plan(exact)->fallback == Fallback::Visibility, "over 1024 tiles");
     check(build(exact, resources()).words.empty(), "fallback emits no partial commands");
+
+    // 8x MSAA (W-158): tile pixels come from the GMEM budget with the doubled
+    // bytes per pixel; the largest 16384x16384 render target is bounded by
+    // that budget, not by any fixed tile size.
+    Pass max8{.width = 16384, .height = 16384, .samples = 8, .binning = Binning::Disabled};
+    max8.colors[0] = Attachment{.format = Format::RGBA8, .load = LoadAction::Clear,
+                                .store = StoreAction::MultisampleResolve};
+    const auto layout8 = plan(max8);
+    check(layout8 && !layout8->use_sysmem, "8x at the largest render target plans GMEM");
+    check_plan(max8, *layout8);
+    constexpr uint32_t block_bytes = 8 * tile_align_w * tile_align_h;
+    const uint32_t budget_blocks = carve().depth / block_bytes;
+    const uint32_t cpp8 = 4 * 8, align8 = std::max(1u, cpp8 >> 3);
+    const uint32_t blocks8 = std::max((budget_blocks * cpp8 / cpp8) & ~(align8 - 1), align8);
+    const uint32_t pixels8 = blocks8 * block_bytes / cpp8;
+    const auto& plane8 = layout8->planes[0];
+    check(plane8.bytes_per_pixel == 32 && plane8.bytes == blocks8 * block_bytes &&
+          layout8->tile_width * layout8->tile_height == pixels8 &&
+          uint64_t(layout8->tile_width) * layout8->tile_height * plane8.bytes_per_pixel <= plane8.bytes,
+          "8x tile extent is bounded by the hardware GMEM budget");
+    Pass max4 = max8;
+    max4.samples = 4;
+    const auto layout4 = plan(max4);
+    check(layout4 && layout4->planes[0].bytes_per_pixel == 16 &&
+          layout4->tile_width * layout4->tile_height == 52224 &&
+          layout8->tile_width * layout8->tile_height * 2 <= layout4->tile_width * layout4->tile_height,
+          "8x doubles cpp and halves the budgeted tile pixels against 4x");
+    // Two 8x attachments share the budget: RGBA16Float colour and Depth32Float.
+    Pass paired{.width = 512, .height = 512, .samples = 8, .binning = Binning::Disabled};
+    paired.colors[0] = Attachment{.format = Format::RGBA16Float, .load = LoadAction::Clear,
+                                  .store = StoreAction::Store};
+    paired.depth = Attachment{.format = Format::Depth32Float, .load = LoadAction::Clear,
+                             .store = StoreAction::MultisampleResolve};
+    const auto pair = plan(paired);
+    check(pair && !pair->use_sysmem && pair->planes[0].bytes_per_pixel == 64 &&
+          pair->planes[8].bytes_per_pixel == 32 && pair->planes[0].offset == 0 &&
+          pair->planes[8].offset >= pair->planes[0].bytes &&
+          pair->planes[0].bytes + pair->planes[8].bytes <= carve().depth &&
+          pair->tile_width * pair->tile_height * 64 <= pair->planes[0].bytes &&
+          pair->tile_width * pair->tile_height * 32 <= pair->planes[8].bytes &&
+          pair->tile_width * pair->tile_height == 6144,
+          "8x colour and depth planes split the GMEM budget");
+    check_plan(paired, *pair);
+    // Exactly 1024 tiles is the largest hardware-binned 8x target at full budget.
+    Pass widest{.width = 6144, .height = 4096, .samples = 8, .binning = Binning::Enabled};
+    widest.colors[0] = Attachment{.format = Format::RGBA8, .load = LoadAction::Clear,
+                                  .store = StoreAction::MultisampleResolve};
+    const auto grid = plan(widest);
+    check(grid && !grid->use_sysmem && grid->hw_binning &&
+          grid->tiles_x * grid->tiles_y == 1024 &&
+          grid->tile_width * grid->tile_height == pixels8,
+          "largest hardware-binned 8x grid fills the tile budget");
+    check_plan(widest, *grid);
 
     Pass stencil{.width = 137, .height = 91};
     stencil.stencil = Attachment{.format = Format::Stencil8};
@@ -578,6 +632,66 @@ void packets()
             }
         }
         check(blits == 1 && stores == 1, "2D resolve and original multisample store");
+    }
+
+    // 8x MSAA resolve fields: MSAA_EIGHT (3) in the GMEM info, the backing
+    // system buffer info and the A2D source descriptor.
+    {
+        Pass p{.width = 16, .height = 16, .samples = 8, .binning = Binning::Disabled};
+        p.colors[0] = Attachment{.format = Format::RGBA8, .load = LoadAction::Clear,
+            .store = StoreAction::StoreAndMultisampleResolve,
+            .backing = surface(1, 2048, 16, base + 0x100000, true),
+            .resolve = surface(1, 64, 16, base)};
+        const auto stream = build(p, {});
+        check(stream.error == BuildError::None && !stream.words.empty(), "8x event resolve builds");
+        std::span<const uint32_t> words(stream.words);
+        std::map<uint32_t, uint32_t> regs;
+        unsigned resolves = 0, backings = 0;
+        Packet packet;
+        while (!words.empty()) {
+            check(read_packet(words, packet), "decode 8x event resolve");
+            if (packet.register_write) {
+                for (unsigned i = 0; i < packet.payload.size(); ++i) regs[packet.id + i] = packet.payload[i];
+            } else if (packet.id == CP_EVENT_WRITE7 && packet.payload[0] == CCU_RESOLVE &&
+                       (regs.at(0x88e3) & 3) == 0) {
+                check((regs.at(0x88d5) & 24) == 24, "8x GMEM resolve SAMPLES is MSAA_EIGHT");
+                if ((regs.at(0x88d7) & 24) == 0) {
+                    check((regs.at(0x88e3) & 4) == 0, "float-unorm 8x resolve averages samples");
+                    ++resolves;
+                } else {
+                    check((regs.at(0x88d7) & 24) == 24, "8x backing store keeps all eight samples");
+                    ++backings;
+                }
+            }
+        }
+        check(resolves == 1 && backings == 1, "8x resolve and backing transfer events");
+    }
+    {
+        Pass p{.width = 16, .height = 16, .samples = 8, .binning = Binning::Disabled};
+        p.colors[0] = Attachment{.format = Format::RGBA16Float, .load = LoadAction::Clear,
+            .store = StoreAction::StoreAndMultisampleResolve,
+            .backing = surface(1, 4096, 16, base + 0x200000, true),
+            .resolve = surface(1, 128, 16, base)};
+        const auto stream = build(p, {});
+        check(stream.error == BuildError::None && !stream.words.empty(), "8x 2D resolve builds");
+        std::span<const uint32_t> words(stream.words);
+        std::map<uint32_t, uint32_t> regs;
+        unsigned blits = 0;
+        Packet packet;
+        while (!words.empty()) {
+            check(read_packet(words, packet), "decode 8x 2D resolve");
+            if (packet.register_write) {
+                for (unsigned i = 0; i < packet.payload.size(); ++i) regs[packet.id + i] = packet.payload[i];
+            } else if (packet.id == CP_BLIT) {
+                const auto src = regs.at(0xb2c0);
+                check(((src >> 14) & 3) == 3 && (src & (1u << 18)) != 0,
+                      "8x A2D source descriptor carries MSAA_EIGHT and averaging");
+                check((regs.at(0x88d5) & 24) == 24 && regs.at(0xb2c2) == stream.layout.planes[0].offset,
+                      "8x A2D reads the GMEM plane");
+                ++blits;
+            }
+        }
+        check(blits == 1, "8x RGBA16F hardware 2D resolve");
     }
 
     // A masked generic clear into GMEM must restore the untouched aspect first.
