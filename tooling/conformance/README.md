@@ -49,6 +49,13 @@ tests/test-conformance.py          # host self-test (fake suite); CONFORMANCE_SA
 * **Candidate driver**: `--candidate PATH/NativeAdrenoMetal.bundle --redirect-dylib redirect_nam.dylib` pushes the bundle and
   the interposer next to the suite and sets `DYLD_INSERT_LIBRARIES` + `PIANO_ALT_NAM_EXEC` for the suite processes only.
   Build the interposer with `clang -dynamiclib -O2 redirect/redirect_nam.c -o redirect_nam.dylib`.
+* **GUI session** (`--gui-session SECRET_FILE`, tablet): an ssh login has no window-server bootstrap, and ANGLE's tests
+  (an `OSWindow` per test or per dEQP context), piglit (GLUT) and Dawn's surface tests open windows. With this option the
+  listing and every shard run as the console user inside the GUI session: `sudo -S` (the secret file is the call's only
+  stdin), `launchctl asuser UID`, `sudo -n -H -u #UID`, the same method as the project's on-screen tools. The shard's case
+  file is stored first by a plain call (`padside.sh put`, MODE `batch+put` / `percase+put`), so the secret is never read by
+  padside or the suite. A refused launch stops the run (exit 2, resumable) with nothing recorded. Pass the same file to
+  `--log-sudo` when the unified log needs root.
 
 ## Diff classes (`report`)
 
@@ -83,6 +90,9 @@ expectation rows that now pass (FIXED) or match nothing (stale).
 | `angle-end2end.json` | ANGLE end2end (Metal parameterizations) | 12,425 | |
 | `glcts-gl41.json` | Khronos GL CTS KHR-GL41 on CGL | 2,136 | Apple's GL over the device's Metal; needs the state-reset patch |
 | `vk-cts-sel1.json` | Vulkan CTS over MoltenVK, 13 groups | 141,555 | about 2/3 NotSupported on the Mac (MoltenVK); use `--oracle-select DIR:pass,fail` on a tablet |
+| `piglit-quick-gl.json` | piglit `quick_gl` on CGL (GLUT) | 7,528 | one process per case (`percase`); the GLX/WGL-only cases have no macOS binary and are left out at staging |
+
+Suites that open windows (ANGLE, piglit, Dawn's surface tests) need `--gui-session` on a tablet.
 
 ## Night run (lead)
 
@@ -95,6 +105,8 @@ vk-cts-sel1 (the last with `--oracle-select ORACLE:pass,fail`).
 ```
 tooling/conformance/night.sh pad2 /Volumes/<ssd>/gpu-conformance-1223                      # all suites, no hold limit
 CONFORMANCE_NIGHT_ARGS="--max-hold-min 15" tooling/conformance/night.sh pad2 /Volumes/<ssd>/gpu-conformance-1223 metalmatrix
+CONFORMANCE_NIGHT_ARGS="--max-hold-min 0 --gui-session SECRET_FILE --log-sudo SECRET_FILE" \
+  tooling/conformance/night.sh pad2 /Volumes/<ssd>/gpu-conformance-1223                    # suites that open windows
 ```
 
 Exit status of `conformance.py run`: 0 complete, 2 stopped and resumable (wait limit, max shards, setup failure), 4 GUI-DOWN

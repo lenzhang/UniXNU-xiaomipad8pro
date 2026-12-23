@@ -285,6 +285,41 @@ class GtestRuns(Base):
         self.assertEqual(len(res.read_text().splitlines()), n, 'no record after the runner ended')
         self.assertIn('SIGNAL', json.loads((d / 'run.json').read_text())['stop_reason'])
 
+    def test_10_gui_session(self):
+        """--gui-session: list and shards go through the GUI wrapper with only the secret on stdin; the case file is put
+        first; the secret never reaches a file; a refused launch stops the run (resumable) with nothing recorded"""
+        secret, wrong = self.tmp / 'gui.secret', self.tmp / 'gui-wrong.secret'
+        secret.write_text('fake-secret-1223\n')
+        wrong.write_text('not-it\n')
+        mark = self.tmp / 'gui-mark.txt'
+        wrap = ("/bin/sh -c 'IFS= read -r pw; [ \"$pw\" = fake-secret-1223 ] || "
+                "{ echo \"sudo: 1 incorrect password attempt\" >&2; exit 1; }; echo x >> \"$GUI_MARK\"; exec \"$@\"' gui")
+        env = {'CONFORMANCE_GUI_WRAP': wrap, 'GUI_MARK': str(mark), 'FAKE_ADAPTER': 'Piano_A830_Direct'}
+        d, root = self.tmp / 'gui', self.tmp / 'padroot-gui'
+        common = ['run', '--suite', self.spec_path, '--target', 'pad7', '--run-dir', d, '--bin-root', self.tmp / 'bin',
+                  '--pad-root', root, '--no-busy-check', '--no-log', '--env', 'FAKE_ROLE=pad']
+        self.cli(*common, '--gui-session', secret, '--max-shards', '1', env=env, check=2)
+        n1 = len(self.results(d))
+        self.assertEqual(n1, 3)  # Pass1 Fail1 Crash1; Pass2 is queued again after the crash
+        self.assertEqual(len(mark.read_text().split()), 2, 'list + one shard went through the wrapper')
+        p = self.cli(*common, '--gui-session', wrong, env=env, check=2)
+        self.assertIn(b'GUI-session launch failed', p.stdout + p.stderr)
+        self.assertIn(b'incorrect password', p.stdout + p.stderr)
+        self.assertEqual(len(self.results(d)), n1, 'nothing recorded by a refused launch')
+        self.cli(*common, '--gui-session', secret, env=env, check=0)
+        r = self.results(d)
+        self.assertEqual(len(r), len(CASES))
+        self.assertEqual(r['Fake.PadFail1/Metal_GPU']['status'], 'fail')
+        self.assertEqual(r['Fake.Crash1/Metal_GPU']['status'], 'crash')
+        self.assertEqual(r['Fake.Pass5/Metal_GPU']['status'], 'pass')
+        self.assertTrue(json.loads((d / 'run.json').read_text())['gui_session'])
+        leaked = [f for top in (d, root) for f in top.rglob('*') if f.is_file() and b'fake-secret' in f.read_bytes()]
+        self.assertEqual(leaked, [])
+        left = list(root.rglob('*.cases.in'))
+        self.assertEqual(len(left), 1, 'only the refused shard left its put case file (inert: shard ids are not reused)')
+        self.assertFalse(left[0].with_name(left[0].name.split('.')[0] + '.end').exists(), 'and that shard never ran')
+
+
 class OtherKinds(Base):
     def test_deqp(self):
         """dEQP kind: host-made case list file, caselist + qpa log per shard, crash culprit from the open qpa record."""

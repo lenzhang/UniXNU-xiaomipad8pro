@@ -48,6 +48,13 @@ PADSIDE = HERE / 'padside.sh'
 DEFAULT_PAD_ROOT = os.environ.get('CONFORMANCE_PAD_ROOT', '/private/var/tmp/conformance-1223')
 DEFAULT_SSH = os.environ.get('CONFORMANCE_SSH', '/tmp/pssh.sh')
 LOCK_DIR = os.environ.get('CONFORMANCE_LOCK_DIR', '/tmp')
+# --gui-session: the shard runs as the console user inside the GUI session (an ssh login has no window-server bootstrap; ANGLE's
+# test windows and piglit's GLUT windows need one). sudo -S reads the secret from stdin (nothing else in the shard reads stdin:
+# the case file is put first by a plain call), launchctl asuser enters the console user's bootstrap, sudo -u drops root again.
+GUI_WRAP = os.environ.get('CONFORMANCE_GUI_WRAP') or (
+    "sudo -S -p '' /bin/sh -c 'u=$(/usr/bin/stat -f %u /dev/console); [ \"$u\" -ge 501 ] || "
+    "{ echo \"PADSIDE-ERROR no console user (uid $u)\"; exit 64; }; "
+    "exec /bin/launchctl asuser \"$u\" /usr/bin/sudo -n -H -u \"#$u\" -- \"$@\"' gui")
 BUSY_SESSIONS = ('autogo', 'rerun', 'chain-', 'c1f')
 DEFECT_CLASSES = ('regress', 'crash', 'timeout', 'pixel', 'capability', 'overclaim')
 INFO_CLASSES = ('device-better', 'absent-device', 'absent-oracle', 'oracle-bad', 'not-run')
@@ -319,7 +326,9 @@ class Target:
         self.name = name
         self.root = root
 
-    def padside(self, args, stdin=None, timeout=None):
+    gui_secret = None
+
+    def padside(self, args, stdin=None, timeout=None, gui=False):
         raise NotImplementedError
 
     def bindir(self, suite, bin_root):
@@ -329,7 +338,7 @@ class Target:
 class LocalTarget(Target):
     """The oracle Mac (or a self-test): padside.sh runs here; the suite runs from the local bundle folder in place."""
 
-    def padside(self, args, stdin=None, timeout=None):
+    def padside(self, args, stdin=None, timeout=None, gui=False):
         env = {k: v for k, v in os.environ.items() if not re.search(r'KEY|TOKEN|SECRET|PASSWORD', k)}
         p = subprocess.run(['/bin/bash', str(PADSIDE)] + args, input=stdin, capture_output=True, timeout=timeout, env=env)
         return p.returncode, p.stdout, p.stderr
@@ -345,16 +354,21 @@ class SshTarget(Target):
     """A tablet through the ssh wrapper. padside.sh and the suite bundle are pushed under ROOT (checked by sha256)."""
     remote = True
 
-    def __init__(self, name, root, wrapper=DEFAULT_SSH):
+    def __init__(self, name, root, wrapper=DEFAULT_SSH, gui_secret=None):
         super().__init__(name, root)
         self.wrapper = wrapper
+        self.gui_secret = gui_secret
 
     def ssh(self, cmd, stdin=None, timeout=None):
         p = subprocess.run([self.wrapper, self.name, cmd], input=stdin, capture_output=True, timeout=timeout)
         return p.returncode, p.stdout, p.stderr
 
-    def padside(self, args, stdin=None, timeout=None):
-        return self.ssh('/bin/bash ' + shlex.quote(f'{self.root}/padside.sh') + ' ' + shlex.join(args), stdin, timeout)
+    def padside(self, args, stdin=None, timeout=None, gui=False):
+        cmd = '/bin/bash ' + shlex.quote(f'{self.root}/padside.sh') + ' ' + shlex.join(args)
+        if gui and self.gui_secret:
+            # the secret is the only stdin of a GUI-session call (sudo -S consumes it; padside and the suite read none)
+            return self.ssh(GUI_WRAP + ' ' + cmd, Path(self.gui_secret).read_bytes(), timeout)
+        return self.ssh(cmd, stdin, timeout)
 
     def push_file(self, local, remote_path, mode='0755'):
         data = Path(local).read_bytes()
@@ -411,11 +425,11 @@ class SshTarget(Target):
         return suite.bundle
 
 
-def make_target(name, root, local_root):
+def make_target(name, root, local_root, gui_secret=None):
     if name in ('mac', 'local'):
         return LocalTarget(name, str(Path(local_root).resolve()))
     if re.fullmatch(r'pad\d', name):
-        return SshTarget(name, root)
+        return SshTarget(name, root, gui_secret=gui_secret)
     raise SystemExit(f'unknown target {name}')
 
 
@@ -589,12 +603,22 @@ def run_shard(target, suite, bin_root, state, run_id, sid, cases, env, log_pred=
         lines = [percase_map[c] for c in cases]
     else:
         lines = cases
-    args = ['shard', target.root, run_id, sid, mode, str(suite.case_timeout), str(suite.shard_timeout),
+    gui = bool(target.gui_secret)
+    args = ['shard', target.root, run_id, sid, mode + ('+put' if gui else ''), str(suite.case_timeout), str(suite.shard_timeout),
             target.bindir(suite, bin_root)] + [f'{k}={v}' for k, v in sorted(env.items())] + ['--', suite.program] + suite.run_args
     limit = (suite.shard_timeout or (suite.case_timeout * max(1, len(cases)) + 60)) + 300
     t0 = time.time()
+    payload = ('\n'.join(lines) + '\n').encode()
+    put_error = None
     try:
-        rc, out, err = target.padside(args, stdin=('\n'.join(lines) + '\n').encode(), timeout=limit)
+        if gui:  # the case file goes first through a plain call; the GUI-session call's stdin carries only the secret
+            prc, pout, perr = target.padside(['put', target.root, run_id, sid], stdin=payload, timeout=300)
+            if prc != 0 or f'PUT-END {len(lines)}'.encode() not in pout:
+                put_error = f'case file put failed (rc={prc}): {(pout + perr).decode(errors="replace")[-200:]}'
+        if put_error:
+            rc, out, err = 64, b'', b''
+        else:
+            rc, out, err = target.padside(args, stdin=None if gui else payload, timeout=limit, gui=gui)
     except subprocess.TimeoutExpired:
         rc, out, err = 124, b'', b'host-side timeout of the shard call'
     sdir = state.dir / 'shards' / sid
@@ -629,6 +653,12 @@ def run_shard(target, suite, bin_root, state, run_id, sid, cases, env, log_pred=
             'padside_out': out.decode(errors='replace')[-300:]}
     if b'PADSIDE-ERROR' in out:
         meta['error'] = out.decode(errors='replace').strip()[-300:]
+    elif put_error:
+        meta['error'] = put_error
+    elif gui and b'SHARD-END' not in out and 'end' not in files:  # sudo / launchctl refused: nothing ran
+        tail = [ln for ln in (out + err).decode(errors='replace').splitlines()
+                if ln.strip() and not re.search(r'KEY|TOKEN|SECRET|PASSWORD', ln)][-3:]
+        meta['error'] = f'GUI-session launch failed (rc={rc}): ' + ' | '.join(tail)
     c0 = parse_counters(files.get('ctr0', b'').decode(errors='replace'))
     c1 = parse_counters(files.get('ctr1', b'').decode(errors='replace'))
     meta['counter_delta'] = counter_delta(c0, c1)
@@ -701,7 +731,7 @@ def list_on_target(target, suite, bin_root, state, run_id, env, percase_map):
         return [ln.strip() for ln in path.read_text().splitlines() if ln.strip() and not ln.startswith('#')]
     args = ['shard', target.root, run_id, 'list', 'list', '120', '600', target.bindir(suite, bin_root)] + \
            [f'{k}={v}' for k, v in sorted(env.items())] + ['--', suite.program] + suite.list_args
-    rc, out, err = target.padside(args, stdin=b'', timeout=900)
+    rc, out, err = target.padside(args, stdin=b'', timeout=900, gui=True)
     frc, tar, ferr = target.padside(['fetch', target.root, run_id, 'list'], timeout=600)
     sdir = state.dir / 'list'
     sdir.mkdir(exist_ok=True)
@@ -752,7 +782,7 @@ def cmd_run(args):
     run_id = re.sub(r'[^A-Za-z0-9._-]', '-', args.run_id or state.meta.get('run_id') or
                     f'{suite.name}-{args.target}-{dt.datetime.now():%m%d-%H%M%S}')
     local_root = args.local_root or str(state.dir / 'target-root')
-    target = make_target(args.target, args.pad_root, local_root)
+    target = make_target(args.target, args.pad_root, local_root, args.gui_session)
     env = dict(suite.env)
     for kv in args.env or []:
         k, _, v = kv.partition('=')
@@ -774,7 +804,8 @@ def cmd_run(args):
     pred = args.log_predicate or (f'(subsystem == "com.unixnu.piano.direct" AND process == "{suite.log_process}") OR '
                                   f'(sender == "PianoA830") OR (process == "{suite.log_process}" AND messageType >= 16)')
     state.meta.update({'run_id': run_id, 'suite': suite.name, 'suite_spec': suite.spec, 'target': args.target,
-                       'pad_root': target.root, 'env': env, 'bin_root': str(Path(args.bin_root).resolve())})
+                       'pad_root': target.root, 'env': env, 'bin_root': str(Path(args.bin_root).resolve()),
+                       'gui_session': bool(target.gui_secret)})
     state.meta.setdefault('started', now_iso())
     prog = Path(args.bin_root, suite.bundle, suite.program)
     if prog.exists():
@@ -1190,7 +1221,7 @@ def cmd_triage(args):
     rep = json.loads(Path(args.report or Path(args.run_dir) / 'report' / 'report.json').read_text())
     state = RunState(args.run_dir)
     run_id = state.meta['run_id']
-    target = make_target(args.target, args.pad_root, args.local_root or str(state.dir / 'target-root'))
+    target = make_target(args.target, args.pad_root, args.local_root or str(state.dir / 'target-root'), args.gui_session)
     env = dict(state.meta.get('env') or suite.env)
     actual_of = {r['case']: r['actual'] for r in state.done.values()}
     todo = []
@@ -1309,6 +1340,9 @@ def main(argv=None):
         p.add_argument('--max-wait-min', type=float, default=30, help='stop (resumable) after waiting this long for the pad')
         p.add_argument('--no-busy-check', action='store_true', help='do not wait for pipeline tmux sessions (self-tests only)')
         p.add_argument('--log-sudo', help='secret file for sudo -S when the unified log needs root (passed on stdin only)')
+        p.add_argument('--gui-session', metavar='SECRET_FILE',
+                       help='tablet: run the suite processes as the console user inside the GUI session (sudo -S, launchctl '
+                            'asuser, sudo -u; the secret is passed on stdin only); needed by suites that open windows')
 
     p = sub.add_parser('run')
     p.add_argument('--suite', required=True)

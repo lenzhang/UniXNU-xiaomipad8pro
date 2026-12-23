@@ -7,7 +7,8 @@
 #   A resumable stop (exit 2: wait limit, setup failure, max shards) moves on to the next suite; calling night.sh again later
 #   continues every suite where it stopped.
 # Environment: CONFORMANCE_SUITES (spec folder, default suites/ next to this script), CONFORMANCE_NIGHT_ARGS (arguments for
-# run and triage, default "--max-hold-min 0"; e.g. "--max-hold-min 15" in daytime), CONFORMANCE_RUN_ARGS (run only, e.g.
+# run and triage, default "--max-hold-min 0"; e.g. "--max-hold-min 15" in daytime; "--gui-session FILE --log-sudo FILE" for
+# suites that open windows), CONFORMANCE_RUN_ARGS (run only, e.g.
 # "--env VAR=VALUE"), CONFORMANCE_TAG (run folder suffix, default "night"), CONFORMANCE_STOP_ON_STOP=1 (a resumable stop
 # ends the sequence instead of moving on: daytime, so that one wait limit is not followed by another), and the runner's own
 # (CONFORMANCE_SSH, CONFORMANCE_LOCK_DIR, ...).

@@ -14,6 +14,9 @@
 #        MODE list:    PROGRAM ARGS once, no case file (the target's own case list)
 #      CASE_TIMEOUT: seconds without any output growth (batch / list) or one case's time (percase) before the process group
 #      is ended (TERM, then KILL after 3 s). SHARD_TIMEOUT: the whole shard's limit (0 = none).
+#        MODE+put (batch+put, percase+put): the case file is RUN/SHARD.cases.in, stored by "put" (a GUI-session shard's stdin
+#        is the sudo secret, which nothing here reads); otherwise it is stdin.
+#   padside.sh put ROOT RUN SHARD < CASEFILE     stores the shard's case file for the next "shard" call
 #   padside.sh logwin ROOT RUN SHARD PREDICATE   the unified log of the shard's window on stdout (KEY/TOKEN/SECRET/PASSWORD lines dropped)
 #   padside.sh fetch ROOT RUN SHARD              tar of the shard's files on stdout
 #   padside.sh sums ROOT SUBDIR                  sha256 of every file below ROOT/SUBDIR (push check)
@@ -79,6 +82,8 @@ shard)
   [ $# -ge 9 ] || die "shard needs ROOT RUN SHARD MODE CASE_TIMEOUT SHARD_TIMEOUT BINDIR [VAR=VALUE ...] -- PROGRAM"
   ROOT=$1 RUN=$2 SHARD=$3 MODE=$4 CTO=$5 STO=$6 BINDIR=$7; shift 7
   safe "$RUN"; safe "$SHARD"
+  PUT=0; case "$MODE" in *+put) PUT=1; MODE=${MODE%+put};; esac
+  case "$MODE" in batch|percase|list) ;; *) die "bad mode '$MODE'";; esac
   [[ "$CTO" =~ ^[0-9]+$ ]] && [[ "$STO" =~ ^[0-9]+$ ]] || die "bad timeouts"
   ENVV=()
   while [ $# -gt 0 ] && [ "$1" != "--" ]; do
@@ -88,7 +93,9 @@ shard)
   [ $# -ge 1 ] || die "missing program"
   D=$ROOT/runs/$RUN; SD=$D/$SHARD; /bin/mkdir -p "$D" "$SD.d" || die "cannot create $D"
   /bin/rm -f "$SD".cases "$SD".out "$SD".err "$SD".end "$SD".ctr0 "$SD".ctr1 "$SD".gui0 "$SD".gui1 "$SD".ips "$SD".log "$SD".pid "$SD".start
-  if [ "$MODE" != list ]; then /bin/cat > "$SD.cases"; else : > "$SD.cases"; fi
+  if [ "$MODE" = list ]; then : > "$SD.cases"
+  elif [ $PUT = 1 ]; then /bin/mv -f "$SD.cases.in" "$SD.cases" 2>/dev/null || die "no case file put for $SHARD"
+  else /bin/rm -f "$SD.cases.in"; /bin/cat > "$SD.cases"; fi
   cd "$ROOT/bin/$BINDIR" 2>/dev/null || cd "$BINDIR" 2>/dev/null || die "no bin dir $BINDIR"
   PROG=$1; shift
   case "$PROG" in /*) ;; *) PROG=$PWD/$PROG;; esac
@@ -132,6 +139,13 @@ shard)
   /bin/rmdir "$SD.d" 2>/dev/null
   echo "SHARD-END $(/bin/cat "$SD.end")"
   ;;
+put)
+  ROOT=${1:?} RUN=${2:?} SHARD=${3:?}; safe "$RUN"; safe "$SHARD"
+  /bin/mkdir -p "$ROOT/runs/$RUN" || die "cannot create run folder"
+  /bin/cat > "$ROOT/runs/$RUN/$SHARD.cases.in.new" && /bin/mv -f "$ROOT/runs/$RUN/$SHARD.cases.in.new" "$ROOT/runs/$RUN/$SHARD.cases.in" \
+    || die "cannot store the case file"
+  echo "PUT-END $(/usr/bin/wc -l < "$ROOT/runs/$RUN/$SHARD.cases.in" | /usr/bin/tr -d ' ')"
+  ;;
 logwin)
   ROOT=${1:?} RUN=${2:?} SHARD=${3:?} PRED=${4:?}; safe "$RUN"; safe "$SHARD"
   SD=$ROOT/runs/$RUN/$SHARD; [ -f "$SD.start" ] || die "no shard $SHARD"
@@ -153,5 +167,5 @@ sums)
   /usr/bin/find . -type f ! -name '.*' | /usr/bin/sort | while read -r f; do /usr/bin/shasum -a 256 "$f"; done
   echo "SUMS-END"
   ;;
-*) die "usage: padside.sh probe|shard|logwin|fetch|sums ...";;
+*) die "usage: padside.sh probe|shard|put|logwin|fetch|sums ...";;
 esac
