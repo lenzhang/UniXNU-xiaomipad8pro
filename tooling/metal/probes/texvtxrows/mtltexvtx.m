@@ -20,6 +20,12 @@
 //               the position from [[attribute(N)]] (Metal allows 0..30)                                [V20]
 //   vtx11       a FloatRG11B10 colour attribute (1.0, 0.5, 0.25) into an RGBA32Float target            [V2]
 //   wide        a Float4 position attribute at offset 0 of a stride-8 layout (legal Metal; .xy used)   [V23]
+//   vtxoob, instoob
+//               a colour attribute (UChar4Normalized, stride 4) fetched past its buffer's end: four columns,
+//               the first two in range (red, green), the last two past the end, per vertex (vtxoob) or per
+//               instance (instoob). The bytes after the buffer are a second buffer of the same heap holding
+//               192 (an unclamped fetch reads them; nothing outside the heap is read). Answers what the two
+//               columns past the end get: oob=zero (the fetch reads 0), sentinel, other         [V24]
 //   restart     an indexed triangle list 0 1 2 0xffff 3 4 5: Metal restarts strips only, so a list draws
 //               (0 1 2) and (65535 3 4)                                                              [V29]
 //   restartstrip  the same indices as a triangle strip: (0 1 2) and (3 4 5)                       [V29]
@@ -52,7 +58,7 @@
 
 static const char* const kModes[] = {"tri", "border0", "border1", "border2", "bordercs", "redavg", "redmin",
     "redmax", "redmincs", "redmaxcs", "fbf", "fbfgmem", "fbfsys", "fbfmless", "attr15", "attr16", "attr20", "attr30", "vtx11", "wide",
-    "restart", "restartstrip", "msview", "cubeview", "copysame", "rmw", "clearu", "clearug", "srgbup", "rgbaup",
+    "vtxoob", "instoob", "restart", "restartstrip", "msview", "cubeview", "copysame", "rmw", "clearu", "clearug", "srgbup", "rgbaup",
     "clear16f", "ms16f", "ms9e5"};
 static const char* const kExtraModes[] = {"view3d", "viewbc1", "copybgra", "copyuint", "copysrgb", "mipbc1"};
 
@@ -597,6 +603,103 @@ static int modeWide(void)
     return judge(out, want, 4, 16, 16, NULL);
 }
 
+// V24: buffer A's last `inRange` vertices of colour, then buffer B of the same heap (192 everywhere) directly after
+// A's end. The heap is one allocation: a fetch that is not clamped reads B, never memory outside the heap. Columns 0
+// and 1 are in range (red, green), columns 2 and 3 fetch past A's end.
+static int modeVertexPastEnd(int perInstance)
+{
+    MTLHeapDescriptor* hd = [MTLHeapDescriptor new];
+    hd.storageMode = MTLStorageModeShared;
+    hd.size = 1u << 20;
+    id<MTLHeap> heap = [gDevice newHeapWithDescriptor:hd];
+    if (!heap)
+        return fail("heap", nil, "no heap");
+    const MTLSizeAndAlign sa = [gDevice heapBufferSizeAndAlignWithLength:256 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> a = [heap newBufferWithLength:sa.size options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b = [heap newBufferWithLength:sa.size options:MTLResourceStorageModeShared];
+    if (!a || !b)
+        return fail("heap", nil, "no heap buffers");
+    if (b.gpuAddress != a.gpuAddress + a.length) {
+        char text[160];
+        snprintf(text, sizeof text, "heap buffers not adjacent: a=%llx+%lx b=%llx", (unsigned long long)a.gpuAddress,
+                 (unsigned long)a.length, (unsigned long long)b.gpuAddress);
+        return fail("layout", nil, text);
+    }
+    memset(b.contents, 192, b.length);
+    // Per vertex: column i is two triangles, vertices 6i .. 6i + 5 (flat: each triangle's first vertex).
+    // Per instance: one quad of six vertices, instance i draws column i.
+    const unsigned perColumn = perInstance ? 1 : 6, inRange = 2 * perColumn;
+    const NSUInteger offset = a.length - inRange * 4;
+    unsigned char* colors = (unsigned char*)a.contents + offset;
+    for (unsigned v = 0; v < inRange; ++v) {
+        const unsigned column = v / perColumn;
+        colors[4 * v] = column == 0 ? 255 : 0;
+        colors[4 * v + 1] = column == 1 ? 255 : 0;
+        colors[4 * v + 2] = 0;
+        colors[4 * v + 3] = 255;
+    }
+    float xy[24][2];
+    const unsigned quads = perInstance ? 1 : 4;
+    for (unsigned q = 0; q < quads; ++q) {
+        const float x0 = perInstance ? -1.0f : -1.0f + 0.5f * q, x1 = perInstance ? 1.0f : x0 + 0.5f;
+        const float quad[6][2] = {{x0, -1}, {x1, -1}, {x0, 1}, {x1, -1}, {x1, 1}, {x0, 1}};
+        memcpy(xy[6 * q], quad, sizeof quad);
+    }
+    MTLVertexDescriptor* v = [MTLVertexDescriptor vertexDescriptor];
+    v.attributes[0].format = MTLVertexFormatFloat2;
+    v.attributes[0].bufferIndex = 0;
+    v.attributes[1].format = MTLVertexFormatUChar4Normalized;
+    v.attributes[1].bufferIndex = 1;
+    v.layouts[0].stride = 8;
+    v.layouts[1].stride = 4;
+    if (perInstance)
+        v.layouts[1].stepFunction = MTLVertexStepFunctionPerInstance;
+    const MTLPixelFormat format = MTLPixelFormatRGBA8Unorm;
+    NSError* error = nil;
+    id<MTLRenderPipelineState> state =
+        pipeline(perInstance ? "tv_icolor" : "tv_vcolor", "tv_color", &format, 1, 1, v, &error);
+    if (!state)
+        return fail("pipeline", error, "no pipeline");
+    id<MTLTexture> color = target(format, 8);
+    id<MTLCommandBuffer> cb = [gQueue commandBuffer];
+    id<MTLRenderCommandEncoder> e =
+        [cb renderCommandEncoderWithDescriptor:clearPass(color, MTLClearColorMake(0.5, 0.5, 0.5, 0.5))];
+    [e setRenderPipelineState:state];
+    [e setVertexBytes:xy length:6 * quads * sizeof *xy atIndex:0];
+    [e setVertexBuffer:a offset:offset atIndex:1];
+    if (perInstance)
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:4];
+    else
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:24];
+    [e endEncoding];
+    unsigned char out[8 * 8 * 4];
+    const int rc = finish(cb, color, 4, out);
+    if (rc)
+        return rc;
+    // Each column must be one colour; columns 0 and 1 red and green, 2 and 3 what the fetch past the end read.
+    char text[256];
+    int length = 0, uniform = 1;
+    unsigned char seen[4][4];
+    for (unsigned c = 0; c < 4; ++c) {
+        memcpy(seen[c], out + (4 * 8 + 2 * c) * 4, 4);
+        for (unsigned y = 0; y < 8; ++y)
+            for (unsigned x = 2 * c; x < 2 * c + 2; ++x)
+                uniform &= !memcmp(out + (y * 8 + x) * 4, seen[c], 4);
+        length += snprintf(text + length, sizeof text - length, "col%u=%u,%u,%u,%u ", c, seen[c][0], seen[c][1],
+                           seen[c][2], seen[c][3]);
+    }
+    const unsigned char red[4] = {255, 0, 0, 255}, green[4] = {0, 255, 0, 255};
+    const unsigned char zero[4] = {0, 0, 0, 255}, sentinel[4] = {192, 192, 192, 255};
+    const char* oob = !memcmp(seen[2], zero, 4) && !memcmp(seen[3], zero, 4) ? "zero"
+                    : !memcmp(seen[2], sentinel, 4) && !memcmp(seen[3], sentinel, 4) ? "sentinel" : "other";
+    snprintf(text + length, sizeof text - length, "uniform=%d oob=%s", uniform, oob);
+    if (!uniform || memcmp(seen[0], red, 4) || memcmp(seen[1], green, 4)) {
+        printf("mtltexvtx mode=%s %s result=WRONG\n", gMode, text);
+        return 1;
+    }
+    return answer(text);
+}
+
 // Whether pixel centre (px, py) in clip space lies inside triangle abc (either winding).
 static int insideTriangle(const float* a, const float* b, const float* c, float px, float py)
 {
@@ -1008,6 +1111,8 @@ static int run(const char* mode)
     if (!strcmp(mode, "attr20")) return modeAttribute(20);
     if (!strcmp(mode, "attr30")) return modeAttribute(30);
     if (!strcmp(mode, "vtx11")) return modeVertexRG11B10();
+    if (!strcmp(mode, "vtxoob")) return modeVertexPastEnd(0);
+    if (!strcmp(mode, "instoob")) return modeVertexPastEnd(1);
     if (!strcmp(mode, "restart")) return modeRestart(0);
     if (!strcmp(mode, "restartstrip")) return modeRestart(1);
     if (!strcmp(mode, "msview")) return modeMsaaView();

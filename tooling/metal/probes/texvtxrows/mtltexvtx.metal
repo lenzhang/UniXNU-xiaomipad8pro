@@ -81,6 +81,15 @@ vertex ColorOut tv_vcolor(ColorIn in [[stage_in]])
 }
 fragment float4 tv_color(ColorOut in [[stage_in]]) { return in.color; }
 
+// V24: a quad (x in [-1, 1]) narrowed to column iid of four; the colour comes per instance.
+vertex ColorOut tv_icolor(ColorIn in [[stage_in]], uint iid [[instance_id]])
+{
+    ColorOut out;
+    out.pos = float4(in.pos.x * 0.25 - 0.75 + 0.5 * float(iid), in.pos.y, 0.0, 1.0);
+    out.color = float4(in.color, 1.0);
+    return out;
+}
+
 // V23: a float4 attribute wider than its stride (the position is .xy).
 struct WideIn { float4 pos [[attribute(0)]]; };
 vertex float4 tv_wide(WideIn in [[stage_in]]) { return float4(in.pos.xy, 0.0, 1.0); }
