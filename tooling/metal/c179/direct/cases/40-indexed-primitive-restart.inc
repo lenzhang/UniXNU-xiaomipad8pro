@@ -142,9 +142,9 @@ static void dm40(id<MTLDevice> device, char** argv)
                 auto cb = [queue commandBuffer];
                 id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:makePass()];
                 if (spi) {
-                    require([(id)enc respondsToSelector:@selector(setPrimitiveRestartEnabled:)],
-                            "dm40 encoder lacks setPrimitiveRestartEnabled:");
-                    [(id)enc setPrimitiveRestartEnabled:YES];
+                    const SEL restart = sel_registerName("setPrimitiveRestartEnabled:");
+                    require([(id)enc respondsToSelector:restart], "dm40 encoder lacks setPrimitiveRestartEnabled:");
+                    ((void (*)(id, SEL, BOOL))objc_msgSend)(enc, restart, YES);
                 }
                 [enc setRenderPipelineState:pipeline];
                 [enc setVertexBuffer:vertex offset:0 atIndex:0];
