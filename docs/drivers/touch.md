@@ -1,21 +1,32 @@
 # Touch: NT36532E on GENI SPI (`PianoTouch`)
 
-## Daily status (2026-11-27)
+## Daily status (2026-12-24)
 
-- **Installed v13.1y12q.** PianoTouch publishes a native built-in Touch Screen bound to the display. macOS acquired it at
-  boot on the November 26 v13.1y12l disk check.
-  [Support status](../STATUS.md) · [November 26 install results](../results-2026-11-26.md#install)
-- **Full gesture set on RAM, `touch-native3`, November 23.** **44 passed, 0 failed** for tap, long press (right click),
-  pan and scroll, pinch, rotate, smart magnify, palm rejection and 90° touch axes. Longer hands-on use of the installed
-  native path remains pending.
+- **Final design: the native touch screen carries every finger** (W-174; branch `claude/fix-touch-native-all-fingers-1224`,
+  host-tested, not booted yet). At `piano-touch=2` PianoTouch publishes ONE device, the display-integrated Touch Screen
+  (§17): every finger is a touch of its own, up to ten, from its first frame to its lift. A second finger cancels nothing.
+  macOS makes the gestures. No pointer device and no trackpad are published for the panel any more. The multitouch trackpad
+  of 2026-12-02 (`6a248173f`) was deleted with its router, the pointer warp and `piano-touch-mt`. The pointer engine was
+  deleted with it (`PianoTouchHID`, the HID mouse with its tap / drag / wheel gestures). §17.7 has the history.
+- **Full native gesture set on RAM, `touch-native3`, November 23** (no multitouch device, `piano-touch-mt` off), measured
+  at the app:
+  - tap = click; long press = right click;
+  - pinch = 36 magnify events; rotation = 34 rotate events;
+  - two-finger double tap = smart magnify;
+  - one- and two-finger pan in a scroll view = scrolling (148 / 84 clip-view moves);
+  - direct touches reach a gesture recognizer; palm rejection; the 90° axes.
+  - **44 passed, 0 failed.** §17.2 lists what macOS does and does not make of direct touches.
   [Support status](../STATUS.md) · [Hardware backlog](../BACKLOG-hardware.md#1-already-covered-in-flight-or-done--extend-only-where-a-gap-is-listed)
 
 ## Host touchscreen audit (2026-11-28)
 
-The daily arguments are `piano-touch=2 piano-touch-native=1 piano-touch-pinch=1`. The display-bound native digitizer
-sends direct contacts in panel axes by default. B3 changes the display rotation and BackBoard maps those contacts into the
-rotated desktop. The optional desktop-axis and pointer paths latch the reported rotation at the next gesture. Command-wheel
-pinch synthesis belongs to the pointer fallback. Native pinch and scrolling are handled by macOS. [B3 auto-rotate](auto-rotate.md)
+The daily argument is `piano-touch=2`. `piano-touch-native` and `piano-touch-pinch` have no reader since 2026-12-24, and the
+kext ignores them if they are still on the line. The display-bound native digitizer sends direct contacts in panel axes by
+default. B3 changes the display rotation, and BackBoard maps those contacts into the rotated desktop. The optional desktop-axis
+mode latches the reported rotation at the next touch-down. Native pinch and scrolling are handled by macOS.
+[B3 auto-rotate](auto-rotate.md)
+
+The table records the audit as run on 2026-11-28. The pointer and trackpad paths it names were deleted on 2026-12-24 (§17).
 
 | Path | Finding and fix |
 | --- | --- |
@@ -34,20 +45,25 @@ owner authorization.
 
 - Run an attended RAM session with the daily arguments and B3 auto-rotate. Confirm the internal display UUID and panel axes.
   At each of the four rotations, check taps at the corners and center, scrolling in both directions, pinch in and out, and
-  rollover from ten fingers through a lift and replacement. Compare the native result with the host-tested pointer fallback.
+  rollover from ten fingers through a lift and replacement.
 - Repeat display blank, cover close and system sleep with fingers and a palm already on the glass. Confirm that existing
   contacts are released, the held fingers stay suppressed through wake, and a fresh touch works after clear glass.
 - Where fault injection is authorized, verify GPIO162 delivery after wake, recovery from SPI faults and watchdog bursts,
   and the first clean touch after MCU reset. Confirm that recovery pauses while the panel is parked.
-- Host checks cover the calibration generator, TLMM helpers, GENI SPI, THP model with both pinned panel firmware images,
-  pointer and multitouch routing, native HID, stylus descriptor model, and gesture and recovery stress. The PianoTouch C/C++
-  suites use ASan, UBSan, and `-Wall -Wextra -Werror`.
-- The arm64e build passed import resolution against the 27.3 native kernel. The mac17j collection link reported zero
-  IOHIDDevice vtable problems for PianoTouchHID, PianoTouchScreen and PianoTouchMT.
+- Host checks cover:
+  - the calibration generator, the TLMM helpers, GENI SPI, and the THP model with both pinned panel firmware images;
+  - the native routing and HID (every finger a slot, ten contacts, lift before reuse, the power cancels);
+  - MtHid.h (the cover trackpad's model), the stylus descriptor model, and THP / recovery stress.
+  - The PianoTouch C/C++ suites use ASan, UBSan, and `-Wall -Wextra -Werror`.
+- The arm64e build of the final design resolves its imports against K-s92: "370 imports from the kernel, 73 from the
+  libraries, 0 unresolved". The vtable check names PianoTouchScreen, 334 slots; PianoTouchHID and PianoTouchMT no longer
+  exist.
 
 ## Historical bring-up notes
 
-The design, boot arguments, test plans and measurements below describe the builds under test at the time.
+The design, boot arguments, test plans and measurements below describe the builds under test at the time. The pointer
+gestures (§14) and the multitouch trackpad were deleted on 2026-12-24. The final design is §17, and §6 lists the boot arguments
+as they are now.
 
 Status 2026-11-11: **level 1 ran on the tablet** (`package/PianoTouch`, listed in `configs/k27-native-kexts.txt`, inert without
 `piano-touch=N`): GENI SPI loopback passed, NT36532 identified, the BOE image downloaded with its CRC, scanning, the unit's
@@ -126,23 +142,18 @@ too slow).
 | SE DMA through stream 0xa3, cache maintenance, vote bits | UniXNU-Odin3 `PaganiInput` (13T), UniXNU-sm8750-common `PeripheralIO.h` | re-expressed |
 | start sequence (fw info, idle baseline 0x19, host-command handshake) | ShengNovatekTouch 69fdd62, Apache-2.0 (NOTICE kept) | re-written |
 | bypass context bank | `package/PianoDwc3/SmmuStream.h` | included |
-| HID class, publication, personality | `package/PianoKeyboard` / the VM-era HID class | same pattern |
+| HID class, publication, personality | `package/PianoKeyboard` / the VM-era HID class | same pattern (`TouchScreenHid.h`, §18.1) |
 | calibrated position, edge mapping, calibration check | piano-thp `nvt_touch_core.cpp` (Apache-2.0, modified from xiaomi-sheng-thp by ianchb), `calibration.cpp`, `orientation.hpp`, `panel.cpp` (MIT) | re-written (`TouchMatrix.h`, `gen-touch-calibration.py`); the centroid's window widened (§14.2) |
-| scroll resolution declared through the Wheel's physical extents | `package/PianoKeyboard/HidDescriptors.h` (`makeTouchpadDescriptor`, [keyboard.md](keyboard.md) §6a) | the same formula (`TouchHid.h` `makeTouchDescriptor`) |
-| multi-contact tracker, palm rejection, gestures | new for piano | `TouchTrack.h`, `TouchGesture.h` |
+| multi-contact tracker, palm rejection, the native touch router | new for piano | `TouchTrack.h`, `TouchNative.h` |
 
 Not used: the multi-contact trackers of ShengNovatekTouch and piano-thp, and piano-thp's filters (`TouchTrack.h` is written anew).
 
 ### 5. IOKit family / ABI
 
 `PianoTouch : IOService` on `IOPlatformExpertDevice`, a kernel thread, polled; in the power tree (`pianopower::join`, §16). At
-level 2 a `PianoTouchHID : IOHIDDevice` (vendor 0x1af4, product 0x5054), matched by a codeless `IOHIDEventDriver` personality; the
-334-slot vtable is checked at the KC link. Its descriptor (`TouchHid.h` `makeTouchDescriptor`, 89 bytes): mouse usage, 3 buttons,
-absolute X/Y 0..32767 (the tablet shape that logged in by tap in the piano VM), and the Wheel and AC Pan as relative bytes with
-physical extents that declare 45 counts per inch (Physical -2822..2822, Unit inch, Unit Exponent -3: IOHIDEventService's
-quotient 254000 / 5644 = 45; PianoKeyboard's touchpad formula, [keyboard.md](keyboard.md) §6a). Report: 7 bytes {buttons, X LE16,
-Y LE16, wheel, AC Pan}, no report ID. With `piano-touch-pinch=1|2` (124 bytes) a second application collection with the eight
-keyboard modifiers: report ID 1 the pointer (8 bytes), report ID 2 the modifiers (2 bytes).
+level 2 a `PianoTouchScreen : IOHIDDevice` (vendor 0x1af4, product 0x5453; `TouchScreenHid.h`, §18.1), matched by a codeless
+`IOHIDEventDriver` personality (`PianoTouchScreenEventDriver`); the 334-slot vtable is checked at the KC link. It is the panel's
+only HID device since 2026-12-24 (§17).
 
 **Display rotation** (`piano-touch-rotate=1`; without it both inputs are refused as before and the reports are unchanged). The
 rotation is CGDisplayRotation's (degrees clockwise, 90 = the panel's left edge up), told by the rotation agent `piano-rotated`
@@ -152,17 +163,17 @@ rotation is CGDisplayRotation's (degrees clockwise, 90 = the panel's left edge u
   the logged-in user; xnu's `"console"` privilege). Both only record the request (`kIOReturnBadArgument` for another value,
   `kIOReturnNotPrivileged` for another caller, `kIOReturnUnsupported` without the argument). `piano-touch-rotation` is also
   published: the rotation in use.
-- A new rotation takes effect when a gesture begins (its first contact while no gesture runs), never in the middle of one
-  (`pat_latch`). Every contact is mapped into the rotated desktop (`package/PianoAuto/TouchRotation.h`, `pat_rotate`) **before** the
-  gestures, so taps land under the finger and every direction (drag, the scroll's wheel up / AC Pan right, the pinch) is the
-  desktop's; each report is scaled over the rotated desktop's size. At 0 the bytes are `tabletReport`'s. One line per change:
+- A new rotation takes effect when no touch is going on (`nativeIdle`), never in the middle of one (`pat_latch`). The native
+  positions are the panel's own by default, and BackBoard applies the display's rotation itself (§18.7). With
+  `piano-touch-native-axes=0` every contact is mapped into the rotated desktop (`package/PianoAuto/TouchRotation.h`,
+  `pat_rotate`) and scaled over its size. One line per change:
   `rotation: 90 degrees from this touch on (was 0; from setProperties, change 1)`.
 
 ### 6. Boot args
 
 | Argument | Default | Meaning |
 |---|---|---|
-| `piano-touch=N` | 0 (inert: probe declines, nothing mapped) | 1: steps 1-7, statistics, contacts and the gestures they would make in the log, nothing for macOS; 2: the same plus the HID pointer and its gestures (§14). At 2 positions are not logged (taps on an on-screen keyboard at the login window would spell a password) unless `piano-touch-trace=1` |
+| `piano-touch=N` | 2 (the daily line; `pianoboot::kDefaultTouchLevel`) | 0: inert (probe declines, nothing mapped); 1: steps 1-7, statistics and contacts in the log, nothing for macOS; 2: the same plus the native touch screen, every finger a touch of it (§17). At 2 positions are not logged (taps on an on-screen keyboard at the login window would spell a password) unless `piano-touch-trace=1` |
 | `piano-touch-stop=N` | 0 | stop before step N (2: survey only; 4: bus up and self-tested, controller untouched) |
 | `piano-touch-bus=N` | 0 | 0 GENI, else SPI by hand; 1 GENI only; 2 SPI by hand only (no SMMU access then) |
 | `piano-touch-khz=K` | 9600 | GENI SPI rate, 1000..19200 |
@@ -180,34 +191,32 @@ rotation is CGDisplayRotation's (degrees clockwise, 90 = the panel's left edge u
 | `piano-wake-log=S` | 60 | the `idle: N wakeups in S s` line every S seconds (0 none; shared) |
 | `piano-touch-trace=1` | 0 | more frame headers; contact positions also at level 2 |
 | `piano-touch-rotate=1` | 0 | follow the display's rotation (§5): `PianoTouchRotation` and `piano-touch-rotation` taken, contacts mapped from their touch-down |
-| `piano-touch-mt=1` | 1 | the multitouch path (§17): two or more fingers to macOS's multitouch stack through a second HID device, ahead of the native touch screen too (its touches are cancelled on the takeover); one finger unchanged; `piano-touch-mt=0` is the explicit rollback (nothing published, as lead/v131y8) |
-| `piano-touch-mt-scale=PCT` | 100 | the size the multitouch surface declares, percent of the panel's (25..400; 100 = 1:1 in millimetres) |
-| `piano-touch-mt-tap=0` | 1 | no right click from a two-finger tap on the multitouch path |
-| `piano-touch-mt-trace=1` | 0 | every multitouch frame in the log (default: the first 40) |
 | `piano-touch-inject=1` | 0 | TEST ONLY: `machdep.piano_touch_inject` (root writes a keyframe script, §17.4); never in a daily profile |
 | `piano-touch-inject-ms=MS` | 8 | the injected frames' period (4..50) |
 | `piano-touch-noedge=MS` | 0 | A/B only: also read without an announced frame, as before 2026-11-12 (busy MS after the last read, 25..200; at rest the idle period + 50 ms; the display off every 200 ms; never in the 2 s after a start until its first edge). 0: never (§13) |
-| `piano-touch-gestures=0` | 1 | level 2 without the gestures: the first contact is the tip (down presses, moves drag, up releases), as before this change |
-| `piano-touch-hold=MS` | 500 | a finger held this long within the slop: right click (200..3000; 0: never, and a long press is a click) |
-| `piano-touch-slop=PX` | 64 | panel pixels (~4.7 mm) a finger may move and still tap or hold; past it a drag, a scroll or a pinch (4..200; 32 before 2026-11-12) |
-| `piano-touch-drag-delay=MS` | 80 | past the slop this long before a drag starts (or past three times the slop at once); a lift before is the tap (0..500; 0: at once, as before 2026-11-12) |
-| `piano-touch-scroll=PX` | 4 | finger travel per wheel / AC Pan count (1..64): smaller is finer and faster |
-| `piano-touch-scroll-res=N` | 45 | the scroll resolution the descriptor declares, counts per inch (10..900): macOS's scroll acceleration works in it, so higher is slower; 45 gives a finger's millimetre the wheel travel of PianoKeyboard's touchpad (§14.3) |
-| `piano-touch-scroll-invert=1` | 0 | both scroll axes reversed (natural scrolling is macOS's setting, one for every device) |
-| `piano-touch-pinch=N` | 0 | 0: a pinch is recognised and nothing is sent; 1: Command held while the wheel turns (apart: up); 2: Control (Accessibility Zoom's modifier). 1 and 2 add the keyboard modifiers to the descriptor (§5) |
 | `piano-touch-palm=N` | 48 | a blob of N nodes or more (at half the threshold) is a palm (8..2400; 0: no palm rejection by size or peaks) |
 | `piano-touch-confirm=N` | 2 | frames a new contact needs before it counts (1..5) |
 | `piano-touch-fast=P` | 2 x threshold | a first peak of P or more counts in its first frame (the first report a frame sooner; 0: never) |
 | `piano-touch-cpu-hold=US` | 2000 | while the panel is busy no CPU idle state slower than US to leave (`piano_cpuidle_latency_hold`, compiled in only for a kernel that has it, §7); 0: none |
 | `piano-touch-pm=0` | 1 | not in the power tree: system sleep and restart do not stop the frames (§16) |
 | `piano-touch-display=0` | 1 | ignore NativeGopDisplay's `piano-display-power`: touch reports with the display off as well (§16) |
+| `piano-touch-native-axes=0` | 1 | the touch screen's positions in the rotated desktop's axes (default: the panel's own; BackBoard rotates a digitizer's positions itself, §18.7) |
+| `piano-touch-native-uuid=U` | the panel's | the display UUID the touch screen's event service carries (default: NativeGopDisplay's IOMFBUUID of the panel, §18.6-18.7) |
+
+Deleted on 2026-12-24 with the pointer and the trackpad (§17.7). These have no reader, and a token left on the line is
+ignored: `piano-touch-native`, `piano-touch-mt`, `-mt-scale`, `-mt-tap`, `-mt-trace`, `piano-touch-gestures`, `-hold`,
+`-slop`, `-drag-delay`, `-scroll`, `-scroll-res`, `-scroll-invert`, `-pinch`.
 
 ### 7. Build and kernel collection
 
-`tooling/k27/build-native-piano-touch.sh`: host tests (GeniSpi; the NT36532E model over whole transfers and bit by bit; both
-real images downloaded into the model with its CRC check; the probe after a suspend; decoder, tip debounce, the multi-contact
-points, tracker, palms and every gesture on synthetic frames (§14.5), the HID descriptor and reports, the rotated report and the
-gestures under rotation, clocks, the frame pace with and without edges, the burst hold, the power states), the pinned images staged
+`tooling/k27/build-native-piano-touch.sh`: host tests. The images and objects come after them.
+- GeniSpi; the NT36532E model over whole transfers and bit by bit; both real images downloaded into the model with its CRC
+  check; the probe after a suspend.
+- The decoder, the multi-contact points, the tracker and palms on synthetic frames through the native router (§14.2, §17.6).
+- The rotation latch, clocks, the frame pace with and without edges, the burst hold, the power states.
+- `touch_native_host`, `mt_hid_host`, `stylus_hid_host`, `touch_stress_host` (§17.6).
+
+Then the pinned images are staged
 into the ignored `out/native-kexts/PianoTouch/firmware` and `.incbin`'d, the objects. `tooling/k27/build-native-image.sh` builds it
 with the list; PianoTouch links after PianoA830 (it takes A830's `sm8750_gcc_vote_owner` around the 0x52008 write). Without the
 images the build warns and step 5 stops on the target ("no usable image"). The CPU latency hold is compiled in only when the
@@ -267,15 +276,14 @@ controller quiet (no edge for 400 ms) 1: N frames since the last start ...` (abo
 ...` (formed once the controller went quiet, or of 32), `frames at 5 s: ...` every 5 s for 30 s then every 60 s (nobody touching,
 the controller idles: ~1 read/s, ~1 edge/s; while touching ~80 of each), each with `frames: reads N: E on an edge, L on the line
 still high, B without either` (B stays 0), and per contact `contact N down at (x, y) px, peak P,
-area A nodes, frame F` / `contact N up at (x, y) px after T ms (F frames, peak up to P, area up to A nodes)` with the
-`gesture: ...` lines of §14.4; every minute
+area A nodes, frame F` / `contact N up at (x, y) px after T ms (F frames, peak up to P, area up to A nodes)`; every minute
 `idle: N wakeups in 60 s, irq M (R frame reads; S idle sleeps; ...)` (~1200 at rest, R ~40). Pass: checksum ok >= 99 %;
 the corner presses land within about 10 px of the panel's corners, (0, 0), (3199, 0), (0, 2135), (3199, 2135) (the edge stretch
 reaches the border), the middle one near (1600, 1068), Y growing downward. A corner on the wrong side means the orientation is
 wrong (`piano-touch-flip=2` reverses Y, `=1` X, `=3` both); corners 20-60 px short of the border mean the edge mapping is not in
-use (`calibration: none` in the log). Level 2 adds `HID device: touch screen pointer (absolute X/Y, 3 buttons, wheel and AC Pan at
-45 counts/inch) ...` and `event service IOHIDEventDriver published on the touch screen`; the pointer lands under the fingertip
-(within about 10 px, under a millimetre) and the gestures of §14 work (§15 lists the checks).
+use (`calibration: none` in the log). Level 2 adds `native: touch screen published: ... every finger is a touch of it ...` and
+`native: event service IOHIDEventDriver published on the touch screen ...` (§17.3). Touches land under the fingertip, with no
+pointer, and give what §17.2 lists (§17.5 lists the checks).
 
 | Line | Meaning, next step |
 |---|---|
@@ -302,13 +310,12 @@ use (`calibration: none` in the log). Level 2 adds `HID device: touch screen poi
 | `geni: a QUP1/SE2 clock branch is off ...` | someone cleared PianoTouch's 0x52008 votes or the branch stopped: voted again, that transfer skipped (an SE2 access then would have stalled the bus) |
 | `FAILED at step 7: frames: 50 frame reads in a row failed` | the transport died mid-run |
 | level 2 without `event service ... published` | IOHIDEventDriver did not attach (personality/IDs) |
-| `contact N down` lines but no pointer movement in macOS | the reports go nowhere: `HID: handleReport` failures, or the descriptor not taken (compare with `piano-touch-gestures=0`, the plain tip) |
+| `contact N down` lines but no touch in macOS | the reports go nowhere: `native: handleReport` failures, no `native: event service IOHIDEventDriver published on the touch screen`, or `displayUUID none` (§18.6) |
 | every tap a `contact N is a palm` | the finger's blob is larger than `piano-touch-palm` (the `area A nodes` of its down line): raise it |
-| taps logged `gesture: drag` | the centroid moves more than the slop for longer than the drag delay: `piano-touch-slop=96` or `piano-touch-drag-delay=150`; the tap lines' `M px at most` say how far taps go |
 
 ### 9. Fallback
 
-`piano-touch=0` (the default) removes the driver from the boot; `piano-touch-bus=2` keeps the controller questions answerable
+`piano-touch=0` removes the driver from the boot (the default is 2, §6); `piano-touch=1` keeps it running with nothing published to macOS; `piano-touch-bus=2` keeps the controller questions answerable
 without SE DMA. Input meanwhile: the keyboard cover, or the Mac's keyboard and mouse over USB.
 
 ### 10. Open questions
@@ -317,8 +324,8 @@ without SE DMA. Input meanwhile: the keyboard cover, or the Mac's keyboard and m
 2. Are the inferred clock facts right (vote bit 24, branch 0x1827c, the rate)? (step 3 lines)
 3. The orientation and the edge mapping natively (the verification step): Ubuntu's BOE no-flip and edge stretch, not yet seen here.
 4. Frame rate and checksum rate at 9.6 vs 19.2 MHz; CPU cost of the polled thread.
-5. Multi-touch: contacts, palms and gestures through the HID pointer are done (§14, not run). Apple's own path (frames to
-   HSTouchHIDService, as the VM-era HID kext fb07165 did) would give macOS's trackpad gestures; not attempted.
+5. Multi-touch: answered by the native touch screen (§17, §18). macOS's own direct-touch path takes every finger, and the
+   multitouch trackpad detour of 2026-12-02 was deleted on 2026-12-24.
 6. Charger noise (USB cable always in): the stock driver and Ubuntu send the external-power state after every start (host
    command 0x53 online / 0x51 offline, `{0x53, 0x00}` at event + 0x50, no command-byte handshake); not done (PianoPower knows the
    USB input's state). The first suspect if §15.2's run still shows a watchdog after announced reads only.
@@ -444,32 +451,14 @@ busy, released 1.5 s after it was last busy (so the idle frames never hold it), 
 `piano_cpuidle_latency_hold` is k27 0061's: compiled in only for a kernel that exports it (§7); with `piano-cpuidle` below 3 its
 2000 µs keeps nothing out (cl5 leaves in 1983 µs), with 3 it keeps the CPU subsystem state (4400 µs) out during touches.
 
-### 14. Level 2: the touch screen on macOS (2026-11-11, host-tested, not run)
+### 14. Level 2 before the native screen: the pointer gestures (2026-11-11 to 2026-12-24, deleted)
 
-macOS has no touch screen interface: no touch events, no gesture recogniser for a panel, no on-screen tap targets of its own. What
-it takes from HID is a pointer, so PianoTouch turns touches into what a pointer can say (`TouchGesture.h`), from contacts it follows
-itself (`TouchTrack.h`) over the matrix's peaks (`TouchMatrix.h` points).
-
-#### 14.1 What a touch does
-
-| Touch | macOS gets | Notes |
-|---|---|---|
-| a finger lands | the pointer moves there, no button | the first report of a touch: in the contact's first frame when its peak reaches 400 (`piano-touch-fast`), else its second |
-| **tap**: lifted within 500 ms, moved at most 32 px (~2.4 mm) | **left click** where it landed | pressed and released when the lift is seen (3 frames without the contact, ~38 ms at the ~80 frames a second the controller gives). A tap within 500 ms and 48 px of the previous one clicks exactly where that one did, so macOS counts a double click |
-| **hold**: 500 ms within 32 px | **right click** where it landed, at 500 ms | the context menu opens under the finger; the finger then only moves the pointer (past the slop), its lift sends nothing |
-| **drag**: moved past 32 px before 500 ms | **left drag**: pressed where it landed, the pointer follows the finger, released at the lift | selecting text, moving windows and icons, sliders; a second finger during a drag changes nothing |
-| two fingers (the second seen in 2 frames while the first was undecided) | the pointer moves between them | the window under it is the one that scrolls |
-| **two-finger tap**: every finger lifted within 500 ms of the first landing, neither their middle nor their spread moved past 32 px | **right click** between them | |
-| **two-finger scroll**: their middle moved past 32 px | **Wheel / AC Pan**, one count per 4 px of the middle's travel, declared at 45 counts per inch | fingers up = wheel up and right = AC Pan right, so under macOS's natural scrolling (its default) the content follows the fingers as on a Mac trackpad; the axis locks at the start when one is at least twice the other; the pointer stays put; it ends when a finger lifts |
-| **pinch**: the spread changed past 32 px and more than the middle moved | nothing by default; `piano-touch-pinch=1`: Command held while the wheel turns, `=2`: Control (Accessibility Zoom's modifier), one count per 16 px of spread, apart = up = zoom in | recognised either way, so a pinch never scrolls; the modifier is released when it ends (or anything is cancelled) |
-| three or more fingers | nothing until every finger is up | whatever was going on ends first (a held button released) |
-| a **palm** (a blob of 48+ nodes or 3+ peaks), or anything where a palm was in the last 500 ms | nothing | a finger elsewhere still taps and drags beside a resting palm; a followed contact that turns out a palm ends its gesture (released, never clicked) |
-| the display off (NativeGopDisplay's `piano-display-power`) | nothing | §16 |
-| `piano-touch-gestures=0` | the plain tip of before: down presses, moves drag, up releases | |
-
-Every press is released and every modifier let go on every path: a lift, three fingers, a palm, frames lost (a read error or the
-watchdog's re-download: `gesture: cancelled (frames lost): released`), the display going off, a suspend. The host tests check that
-each sequence ends with no button and no modifier held.
+From 2026-11-11 to 2026-11-23, level 2 published a HID pointer (`PianoTouchHID`, `TouchHid.h`), and `TouchGesture.h` turned
+touches into what a pointer can say: tap = click, hold = right click, drag, two-finger wheel scroll, two-finger tap = right
+click, and pinch as Command + wheel. From 2026-11-23 the native touch screen (§18) took every finger instead, and the
+pointer stayed only as a fallback and A/B mode (`piano-touch-native=0|2`). It was deleted on 2026-12-24 with the multitouch
+trackpad (§17.7): the owner sees no pointer where a touch screen should show none. The text of §14.1 and §14.3-14.5 is in
+the history before that change (`ee980b6e0`). The contact tracking below is unchanged and feeds the native screen.
 
 #### 14.2 Contacts
 
@@ -493,53 +482,11 @@ each sequence ends with no button and no modifier held.
   nodes around) for 500 ms; a contact whose point turns into a palm, or that starts in a zone, is a palm until it lifts. So a palm
   that lands (small, then large) or lifts (large, then a fingertip-sized remnant) never clicks.
 
-#### 14.3 Scroll resolution
+### 15. Attended test list (2026-11-11, the pointer gestures; historical)
 
-As PianoKeyboard's touchpad ([keyboard.md](keyboard.md) §6a): macOS takes the scroll resolution from the Wheel's physical extents
-and has no Resolution Multiplier, so fine scrolling is fine counts declared at a correspondingly higher resolution. A count is
-4 px of finger travel, about 0.3 mm on this ~345 px/inch panel: ~86 counts per inch of finger, declared at 45 per inch. That is
-the touchpad's ratio (173 counts per inch of finger declared at 90): a finger's millimetre turns the wheel as far as it does on the
-cover's touchpad, and macOS's scroll acceleration applies on top. Faster: `piano-touch-scroll-res=30`; slower: `=60`; finer
-steps: `piano-touch-scroll=2`.
+The steps below checked the pointer gestures of §14, which are deleted. For the native screen, the RAM checks are the
+touch-native runs (§18.6-18.7) and the rows of §17.5.
 
-#### 14.4 Latency and the log
-
-From the finger's landing to the first report: at rest the idling controller's wake (its first announced frame; the model
-assumes 30 ms, the run tells) and up to one idle period (50 ms) and a frame read (~5 ms; the model: at most 85 ms, §13); then the
-pointer moves in the contact's first frame read when its peak is strong, else in the second (~12.6 ms later: under a finger
-every frame is read on its edge, ~80 a second). A tap's click: 3 frames (~38 ms) after the lift;
-a hold's right click 500 ms after the landing (host test: 504 ms). `piano-touch-idle=20` shortens the rest latency by 30 ms for 50
-looks at the latch a second instead of 20; `piano-touch-irq=1` takes the edge at once (≤ 1 ms).
-
-Lines, at level 1 and with `piano-touch-trace=1` at level 2 (without it at level 2 the positions are left out): per contact
-`contact N down at (x, y) px, peak P, area A nodes[ (a palm's)], frame F`, `contact N up at (x, y) px after T ms (F frames, peak
-up to P, area up to A nodes)`, `contact N is a palm (area A nodes, K peaks in its blob): no gesture from it` (panel pixels); per
-gesture (desktop pixels) `gesture: tap at (x, y) -> click (T ms)`, `gesture: held T ms at (x, y) -> right click`, `gesture: drag
-at (x, y), left button down (T ms after the touch)`, `gesture: drag ends at (x, y) after T ms, D px from its start`, `gesture:
-two-finger tap at (x, y) -> right click (T ms)`, `gesture: two-finger scroll at (x, y), vertical|horizontal|both axes`,
-`gesture: scroll ends after T ms: wheel W, AC Pan P counts`, `gesture: pinch at (x, y): recognised, nothing sent|Command +
-wheel|Control + wheel`, `gesture: pinch ends after T ms: spread D px, Z zoom counts[ (not sent)]`, `gesture: three or more
-fingers: nothing until every finger is up`, `gesture: cancelled (a contact turned out a palm); ...`, `gesture: cancelled
-(frames lost): released`. The first 200 of each, then about every 20th. With the stats: `gestures at N s: T taps, R right
-clicks, D drags, S scrolls, P pinches, C cancelled; contacts N (palms ...), M merged peaks; K reports sent, F failed; CPU
-latency holds H`.
-
-#### 14.5 Host tests (`tests/touch_host.cpp`, synthetic frames through the matrix, the tracker and the gestures)
-
-Points: two fingers, fingertips side by side, a ridge merged, a palm's size and peaks, a weak peak, a palm's peaks not crowding
-out a finger, the flicker between electrodes, a sweep. Tracker: two fingers crossing keep their IDs, a 2-frame dropout kept and
-a 3-frame one ended, 200 ms frames ending at once, the hysteresis, the fast confirmation, palms by size and by peaks, the lifting
-palm's remnant, a finger flattening into a palm, a palm beside a finger. Gestures: tap (first report in the first frame; without
-the fast confirmation in the second), no jitter while resting, hold (504 ms), hold then move, drag (pressed where it landed,
-monotonic, released), a second finger during a drag, two-finger tap (also staggered), two fingers held (nothing), scroll up /
-down / right / left / diagonal / inverted / coarser, pinch (nothing; Command; Control), three fingers, a palm alone, a palm and a
-finger, a palm landing and lifting, one-frame noise, double-tap snapping (and too late, too far), frames lost during a drag and
-a pinch, the plain tip, the corners, every gesture at 12 ms frames. Rotation: taps at 0/90/180/270 under the finger, scroll and
-drag directions at 90/180/270. The descriptor: two variants, six resolutions, the report bytes. The pace with and without edges,
-the read decision (`readOn`), the idling controller model (desk-diag's loop and its absence), the quiet reference (`matrixSettle`).
-The burst hold. The power states and the probe (§16).
-
-### 15. Attended test list (the next tablet session)
 
 #### 15.1 Results of 2026-11-11
 
@@ -678,7 +625,7 @@ The touch part of the driver contract (`package/include/PianoPowerContract.h`, `
 
 - **Joined** at start (`pianopower::join`; `piano-touch-pm=0` leaves it out): IOPMrootDomain sends `setPowerState(off)` before a
   system sleep (k27 0062, `piano-sleep=1`), a restart or a shutdown, and `on` after a wake.
-- **Off**: recorded and the frame thread kicked (an idle wait ends at once); the thread ends every contact and gesture (released),
+- **Off**: recorded and the frame thread kicked (an idle wait ends at once); the thread ends every contact and cancels every live touch,
   releases the CPU latency hold, masks gpio162 at the pin (INTR_CFG enable off; touch is no wake source, as in Ubuntu, and its PDC
   bit stays clear) and parks; `setPowerState` waits for that at most 600 ms and acknowledges (`kIOPMAckImplied`, within the
   contract's 1 s). The facts give the NT36532E no sleep command of its own (the host commands known are 0x19 and 0x01), so off is
@@ -693,7 +640,7 @@ The touch part of the driver contract (`package/include/PianoPowerContract.h`, `
   If firmware state was lost, the worker tries up to two downloads per recovery pass, with a ten-second retry after a failed pass.
   A system resume into a dark display defers the probe until the display comes on.
 - **The display off** (`piano-touch-display`, default 1): NativeGopDisplay's `piano-display-power` (published with
-  `piano-backlight=2`; without it the display counts as on), read every 250 ms. Off: every contact and gesture ended, nothing
+  `piano-backlight=2`; without it the display counts as on), read every 250 ms. Off: every contact ended and every live touch cancelled, nothing
   reported, the latch looked at once per 200 ms and an announced frame read (§13; decoded only so that the reference keeps following the drift), never busy (no
   latency hold), read errors and watchdog frames only counted (a TDDI stops scanning with its panel: Ubuntu started the THP stream
   after panel enable and stopped it at disable, `../ubuntu-history/device.md` §2.10). A panel sleep handshake parks SPI completely
@@ -707,72 +654,110 @@ The touch part of the driver contract (`package/include/PianoPowerContract.h`, `
   log records `controller unavailable, retry scheduled`.
 - Host tests: the state machine (mute, suspend from either, resume into a dark display, an unknown display as on,
   `piano-touch-display=0`), the restart plan (kept, two downloads per pass, retry), the probe on the chip model (kept after the
-  start, a lost SRAM detected, the download bringing it back, another image's version refused) and a drag released at a mute.
+  start, a lost SRAM detected, the download bringing it back, another image's version refused). Live touches are cancelled
+  at a system sleep, a display off and a closed cover's panel park (`touch_native_host` testPowerCancels: `powerEndsTouches`,
+  the one predicate powerStep runs lost() for), and at a mute with a drag on (`touch_host` testPower).
 - Risks: the power tree's `off` also comes at a restart (harmless: the frames stop); a controller that loses its firmware with the
   panel is re-downloaded at each display return (~1 s without touch); NativeGopDisplay publishes the display's state only with
   `piano-backlight=2` (a one-line change in its owner's package would publish it always).
 
-### 17. The multitouch path (`piano-touch-mt`, default on since 2026-12-02, `piano-touch-mt=0` the rollback; host-tested, RAM-measured)
+### 17. The native touch screen carries every finger (final design, 2026-12-24; host-tested, RAM run pending)
 
-On by default (the owner's call, 2026-12-02): PianoTouch publishes the trackpad and PianoTouch.json carries the `PianoTouchMultitouch`
-personality, so two or more fingers go to macOS's multitouch stack out of the box. `piano-touch-mt=0` is the explicit rollback: nothing
-is published and the router stays idle, exactly as lead/v131y8 (2026-11-23), which refused the token at start. The test-only injection
-(17.4) stays behind `piano-touch-inject=1`, never in a daily profile.
+At `piano-touch=2` (the default level), PianoTouch publishes one HID device to macOS: `PianoTouchScreen`, a Digitizer / Touch Screen
+with ten finger slots (§18.1). Every finger the tracker follows is a touch of it, from its first frame until it lifts. The count of
+fingers does not matter. Nothing else is published for the panel: no pointer, no trackpad, no switch. macOS's own direct-touch path
+(WindowServer and BackBoard, §18) turns those touches into what an app gets.
 
-Until now the screen was a HID mouse: macOS made no magnify, rotate or swipe event and no `NSTouch` from it, and a pinch was Command +
-Wheel. With the multitouch path PianoTouch publishes a second HID device, a trackpad of Apple's multitouch family (`MtHid.h`), which
-macOS's own AppleMultitouchDriver (already in the native kext collection) drives with `AppleMultitouchHIDEventDriverV2` through
-PianoTouch.json's personality `PianoTouchMultitouch`; its MultitouchHID plug-in recognises the gestures, and AppKit gets magnify,
-rotate, swipe, phased scrolling with momentum and indirect touches, as from a trackpad.
+#### 17.1 What a touch does (`TouchNative.h`, `PianoTouch::touches`)
+- A finger down: a free slot. Contact Identifier = slot + 1. Tip, In Range and Touch Valid are set at its panel position (the
+  panel's axes by default, §18.7).
+- A second, third or tenth finger: its own slot, in the same report. The touches already down are not cancelled and stay in their
+  slots.
+- A lift: that slot is sent once with no tip. A slot is reused only after its lift has gone out.
+- An eleventh contact: the tracker follows at most ten (`TouchTrack.h` `kMaxTracks` = `kScreenSlots` = 10). It is counted and never
+  sent.
+- A palm (`TouchTrack.h`), lost frames, a system sleep, a display off and a closed cover's panel park (`powerEndsTouches`, §16):
+  every live touch is cancelled (tip with Untouch, then released). After a palm, nothing more is sent until every contact is up.
+- Reports go out only while a finger is down, one per frame, plus the lift. Nothing is sent at rest.
 
-#### 17.1 What a touch does (`TouchMt.h`)
-- One finger: unchanged — the native touch screen's touch (§18; the default), or the pointer without it (§14.1: tap, hold, drag).
-- Two counted fingers while no button is held: the takeover. The screen's touches (or the pointer engine's finger) are let go — the
-  screen gets a cancel, the pointer engine an abandon with no click — the pointer goes to the fingers' middle (macOS
-  zooms and rotates about the pointer and scrolls the window under it), and every finger goes to the multitouch device at its place: the
-  rotated desktop centred on a square surface of the panel's long side (236.8 mm at 74 um a pixel), 1:1 in millimetres in either
-  orientation; the screen's right edge is the surface's.
-- More fingers join (three- and four-finger swipes); a finger that lifts while two stay is sent lifting once.
-- Fewer than two fingers: the gesture ends (every finger lifting; 10 ms later gone; 20 ms later an empty frame), nothing more until
-  every finger is up. A two-finger tap (both up within 700 ms, middle and spread under the slop) stays our right click.
-- Palms (`TouchTrack.h`): never in a frame; a followed finger that turns palm ends the gesture at once.
+#### 17.2 What macOS makes of it (touch-native2 and touch-native3, 2026-11-23, measured)
+The 2026-11-23 runs published this same router and device. The descriptor then had eight slots and no multitouch device
+(touch-native3: `mt=0 published=0`). A probe app counted AppKit events and NSScrollView clip-view moves. Measured:
 
-#### 17.2 The device (`MtHid.h`)
-Identity 0x05AC / 0x0281 / 0x0804, transport "I2C", our location ID 0x50544d00 (the personality also matches it). Descriptor: Generic
-Desktop / Mouse report 0x02, Digitizer / Touch Pad report 0x3F, vendor report 0x44 (1387 bytes). The feature reports the driver asks
-(0x00, 0x01 size requests, 0x02, 0xD1 family, 0xD3 rows and columns, 0xD0 region, 0xA1, 0xD9 surface size, 0x7F, 0xC8, 0xDB all of them)
-are answered with the documented values; every request is counted (`machdep.piano_touch_mt`) and the first 64 logged. Frames: report
-0x02, a 12-byte header and 9 bytes a finger (13-bit X and Y, finger type, state, sizes, pressure, number, angle). Written from documented
-behaviour (Linux hid-magicmouse and acidanthera VoodooInput, both GPL-2.0: facts only, no code text).
+| Done on the panel | What the app got |
+| --- | --- |
+| tap | a click (down 1, up 1) |
+| long press | a right click |
+| one-finger pan, plain view | a left-mouse drag |
+| two-finger pan, plain view | a left-mouse drag (touch-native2: a drag or nothing; no scrolling) |
+| one- or two-finger pan, scroll view | the view scrolls (NSScrollView's touch scrolling; scrolled 148 and 84) |
+| pinch | magnify events (36, +2.203) |
+| rotate | rotate events (34, -94.3 degrees) |
+| two-finger double tap | smart magnify (1) |
+| two-finger single tap | nothing |
+| any of them | no scrollWheel event, no momentum |
+| direct touches in a view that takes them | a recognizer began and moved; a palm cancels |
+
+That is AppKit's direct-touch design, not a gap of the driver. It is inferred from those rows, not read from AppKit. A touch screen
+scrolls the view under it by touch scrolling, not by wheel events. A secondary click is the long press. These are the gestures that
+were "missing" before the trackpad detour of §17.7.
 
 #### 17.3 The log and the status
-`mt: multitouch device published`, `mt: event service <class> published on the multitouch device`, `mt: AppleMultitouchDevice ...
-published` (family, parser type, surface), `mt: getReport type T id ID -> N bytes`, `mt: gesture N starts with K fingers`, `mt: frame N,
-B bytes, K fingers [...]`, `mt: gesture ends`, `mt: a palm: the gesture ends`, `mt: two-finger tap -> right click`.
-`sysctl machdep.piano_touch_mt`: the device, the driver macOS gave it, the AMD, the requests by report ID, frames, errors, gestures,
-palms, taps, the rotation, the injection.
+Lines: `native: touch screen published: ... every finger is a touch of it; axes ...; displayUUID ...`, `native: event service
+IOHIDEventDriver published on the touch screen: DisplayIntegrated 1, Built-In 1, collection dispatch 1, ...`, `native: contact N down
+as touch S`, `native: touch S (contact N) up`, `native: touch S (contact N) cancelled`, `native: contact N turned palm: ...`. A
+`touches at N s: ...` line comes with the periodic stats.
+
+`sysctl machdep.piano_touch_native` reads `published=1 driver=IOHIDEventDriver slots=10 axes=panel displayintegrated=1 builtin=1
+collection=1 primary=0xd/0x4`. Then come the counters `reports errors downs ups cancels palms full maxfingers rotation`, the UUID
+fields (`uuid uuidsrc uuidservice republishes dropped deferred`), the injection fields and the GPIO162 fields. Root's words are
+`axes=panel|desktop` and `uuid=U` (§18.3). Two fingers used normally leave `cancels` at 0 and `maxfingers` at 2 or more.
 
 #### 17.4 Test-only injection (`piano-touch-inject=1`, `TouchInject.h`)
-Root writes a keyframe script to `machdep.piano_touch_inject`: segments `MS:x,y[,area];x,y ...` in panel pixels (area in sensor
-nodes; 48 or more is a palm), a segment with as many contacts as the one before moving them in a straight line over MS, `MS:` alone no
-contact. The frame thread plays it as decoded panel frames (every `piano-touch-inject-ms`) through the tracker, the gestures and the
-multitouch path; refused while a finger, a gesture or a muted display is on. Example, a pinch out about the middle:
+Root writes a keyframe script to `machdep.piano_touch_inject`: segments `MS:x,y[,area];x,y ...` in panel pixels. The area is in sensor
+nodes; 48 or more is a palm. A segment with as many contacts as the one before moves them in a straight line over MS, and `MS:` alone
+means no contact. The frame thread plays it as decoded panel frames (one every `piano-touch-inject-ms`) through the tracker and the
+native screen. It is refused while touch is muted, a finger is on the panel or a touch is going on. Reading the sysctl gives the
+touch screen's status; `last="played N: ... touches down D, up U, cancels C, palms P, native reports R"` describes the last script.
+For example, a pinch out about the middle:
 `sudo sysctl -w machdep.piano_touch_inject="80:1400,1068;1800,1068 600:900,1068;2300,1068 80:"`.
 
-#### 17.5 Host tests (`tests/touch_mt_host.cpp`)
-The descriptor parsed; every feature answer and size answer, the 0xDB bundle; the frame bit packing against an independent decoder;
-pinch, rotation, three-finger swipe, a finger joining and leaving, palms (resting, grown mid-gesture, counted at the start), the
-two-finger tap, one finger untouched, a drag holding its button, disabled, 90-degree rotation, all through the tracker; script parsing,
-interpolation and palm areas. Since 2026-12-02 also the default-on routing with the native screen published (§18): a lone finger the
-screen's, two counted fingers the takeover with the screen's touches cancelled, nothing native while the gesture runs, the screen back
-after it, and `piano-touch-mt=0` keeping both fingers the screen's.
+#### 17.5 RAM checks (the rows for the next run)
+- Injected:
+  - a pinch: magnify events;
+  - a rotation: rotate events;
+  - a two-finger double tap: smart magnify 1;
+  - a two-finger pan in a scroll view: it scrolls;
+  - a two-finger single tap: nothing (by design, §17.2);
+  - each with `cancels` unchanged and every down matched by an up.
+- Real fingers: read the `machdep.piano_touch_native` counters only, before and after.
+- `ioreg`: PianoTouchScreen with IOHIDEventDriver, and no other HID device of the panel.
+- Regressions: tap, long press, the keyboard, the cover's trackpad, sleep, display off and cover close.
 
-#### 17.6 Not yet
-The run (`touch-mt1`: the AMD built? gestures in AppKit? Preview and Maps?); scroll speed against the trackpad acceleration defaults; the
-cover touchpad through the same device class (all fingers, the clickpad's button); macOS 27's direct-touch path for the screen (the
-touch MacBook Pro's), which needs its gates read first.
+#### 17.6 Host tests (`tests/touch_native_host.cpp`, `tests/touch_host.cpp`, `tests/touch_stress_host.cpp`)
+- The model of IOHIDEventDriver's digitizer rules (§18.4) with the router's reports.
+- The lock flow of `touches()`: the screen, or waiting while it is published again.
+- Routing counters for a mixed session: 26 firm, 17 light and 2 simultaneous two-finger gestures and 67 single touches
+  give downs = ups = 157, cancels 0, maxfingers 2, no cancel in any report; a loss after that cancels the live touches.
+- Ten contacts in slots 1 to 10; an eleventh unslotted; a lift before reuse.
+- `powerEndsTouches`: suspend, display off and panel park cancel; resume and unmute do not.
+- The pipeline from synthetic frames through the matrix, the tracker and the router: power, corrupt frames during a contact, a
+  silent contact stall, the rotation latch.
+- Script parsing.
 
-### 18. The native touch screen (`piano-touch-native=1|2`, 2026-11-23, host-tested, not run)
+#### 17.7 History: the trackpad and the pointer (deleted 2026-12-24)
+- From 2026-12-02 (6a248173f), `piano-touch-mt` (default on) published a second device for the panel: a trackpad of Apple's
+  multitouch family (`MtHid.h`, AppleMultitouchHIDEventDriverV2 through PianoTouch.json's `PianoTouchMultitouch`). Two counted
+  fingers were taken from the screen: its touches were cancelled and the pointer was warped to the fingers' middle.
+- From 2026-11-11, `PianoTouchHID`, a HID mouse with the gestures of §14, was the fallback for `piano-touch-native=0|2` and the
+  multitouch path's warp and two-finger right click.
+
+The owner saw a pointer and cancelled screen touches where a touch screen should show neither. Both devices, their personalities,
+`TouchMt.h`, `TouchHid.h`, `TouchGesture.h`, the `piano-touch-mt` / `-native` / gesture boot arguments and `machdep.piano_touch_mt` were
+deleted. `MtHid.h` stays, with its host test `tests/mt_hid_host.cpp`, for the keyboard cover's trackpad (W-176). That device binds
+AppleMultitouchDriver through PianoKeyboard.json's `PianoCoverMultitouch` and is not part of the panel's path.
+
+### 18. The native touch screen's bring-up (2026-11-23, RAM-measured in touch-native1 to touch-native3)
 
 macOS 27.3 has a direct-touch stack: the seed's own model, Mac17,11, is the touch-screen MacBook Pro (board K114cAP, "MacBook Pro (14-inch
 PROLED XDR Display)"), whose panel's controller is an MTP function matched by AppleMultitouchDriver's generic touch-screen personality.
@@ -792,25 +777,23 @@ manufacturer (AppleMultitouchDriver's touch-screen personality would take it for
 #### 18.2 The router (`TouchNative.h`)
 Every followed finger keeps a slot from its first frame to its lift (Contact Identifier = slot + 1: the path index); a report per frame
 while a finger is down, the lift as one report, nothing at rest; palms never; a finger that turns palm cancels every touch (tip + Untouch,
-then released) and nothing follows until every contact is up; frames lost cancel the same way. Positions in the rotated desktop
-(pat_rotate), or the panel's axes (`piano-touch-native-axes=1`). In native mode the pointer gestures get nothing; the multitouch path
-(§17, default on) still takes two or more counted fingers ahead of the screen and cancels its touches on the takeover, a lone finger
-staying a touch of the screen.
+then released) and nothing follows until every contact is up; frames lost cancel the same way. Positions in the panel's
+axes (`piano-touch-native-axes=1`, the default since touch-native2) or the rotated desktop (pat_rotate). Since 2026-12-24 this
+router is the panel's only path to macOS (§17).
 
-#### 18.3 Boot arguments and the switch
-`piano-touch-native=1` publishes the device and starts native; `=2` publishes it and keeps the pointer gestures until root writes `on` to
-`machdep.piano_touch_native` (`off` back, `axes=panel|desktop`; taken when no contact is active): an A/B on one boot. Reading the sysctl
-gives the driver macOS gave the device, its DisplayIntegrated / Built-In / collection-dispatch flags, the mode, reports, downs, ups,
-cancels, palms. Needs `piano-touch=2`. Default 0: nothing published.
+#### 18.3 Boot arguments and the status
+At 2026-11-23, `piano-touch-native=1|2` and root's `on` / `off` words were an A/B switch between the native screen and the pointer.
+Both were deleted on 2026-12-24. Now `piano-touch=2` publishes the screen. Root's words on `machdep.piano_touch_native` are
+`axes=panel|desktop` and `uuid=U`, taken when no contact is active. Reading the sysctl gives the screen's state, §17.3.
 
 #### 18.4 Host tests (`tests/touch_native_host.cpp`)
 The usage constants against the SDK; the descriptor through an independent item parser (one Touch Screen application collection, ten
 Finger collections with every field at its bit offset, nothing global leaking between items); the packer through the parsed offsets; a
 model of IOHIDEventDriver's digitizer rules (finger transducers, collection dispatch, Touch Valid, the transducer index, dropped empty
 slots, touch / range / position / cancel masks) fed with the router's reports for a tap, a drag, two fingers, ten-finger rollover, palms (resting,
-grown), frames lost, 90 degrees in both axes and an injected two-finger spread.
+grown), frames lost, 90 degrees in both axes and an injected two-finger spread; since 2026-12-24 also §17.6's cases.
 
-#### 18.5 Not yet
+#### 18.5 Open at 2026-11-23 (answered by touch-native1 to touch-native3, §18.6-18.7 and the status at the top)
 The run (`touch-native1`): does WindowServer acquire it as the main display's digitizer, do touches reach AppKit (direct touches in a view
 that takes them; clicks, scrolling, magnify and rotation in one that does not), which axes BackBoard expects under rotation, system edge
 gestures. Without a display UUID WindowServer does not mark the display touch-capable ("DisplaySupportsTouch"); nothing found reads it.
