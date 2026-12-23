@@ -718,6 +718,16 @@ def select_cases(cases, suite, args):
         pats = [w for w in want if any(ch in w for ch in '*?[')]
         exact = set(w for w in want if w not in pats)
         sel = [c for c in sel if suite.norm(c) in exact or c in exact or any(fnmatch.fnmatchcase(suite.norm(c), p) for p in pats)]
+    if args.oracle_select:
+        # only the cases whose oracle result has one of these statuses (e.g. DIR:pass,fail leaves out what the Mac
+        # does not support; that drops the overclaim class for those cases, so use it for regression runs)
+        odir, _, sts = args.oracle_select.rpartition(':')
+        want_st = set(sts.split(','))
+        ost = {}
+        for ln in Path(odir, 'results.jsonl').read_text().splitlines():
+            r = json.loads(ln)
+            ost[r['case']] = r['status']
+        sel = [c for c in sel if ost.get(suite.norm(c)) in want_st]
     for pat in args.filter or []:
         neg = pat.startswith('-')
         p = pat[1:] if neg else pat
@@ -864,7 +874,9 @@ def cmd_run(args):
                 else:
                     with qlock:
                         setup_failures[0] = 0
-                if meta['rc'] == 0 and meta['wd'] == 'none' and suite.kind != 'percase':
+                if meta['rc'] == 0 and meta['wd'] == 'none' and suite.kind not in ('percase', 'deqp'):
+                    # (a dEQP run that stops early, e.g. "Test run was ABORTED!" after a device loss, reported what it
+                    # ran: its other cases go back to the queue below)
                     have = {r['actual'] for r in recs}
                     for c in shard:  # the process ended normally without these: the filter did not match them
                         if c not in have:
@@ -1225,6 +1237,8 @@ def main(argv=None):
     p.add_argument('--run-id')
     p.add_argument('--cases', help='file of case ids (normalized; globs allowed) to run')
     p.add_argument('--filter', action='append', help='glob on the case id; --filter=-GLOB excludes; repeatable')
+    p.add_argument('--oracle-select', metavar='ORACLE_DIR:STATUS,...',
+                   help='run only cases whose oracle status is listed (e.g. DIR:pass,fail)')
     p.add_argument('--limit', type=int)
     p.add_argument('--shard-size', type=int)
     p.add_argument('--case-timeout', type=int)

@@ -100,6 +100,16 @@ class GtestRuns(Base):
         # report: three NEW differences (regress, crash, capability), exit 3
         p = self.cli('report', '--oracle', o, '--run', d, check=3)
         rep = json.loads((d / 'report' / 'report.json').read_text())
+        # --oracle-select: only what the Mac passed or failed
+        d2 = self.tmp / 'deqp-pad-sel'
+        self.cli('run', '--suite', sp, '--target', 'pad6', '--run-dir', d2, '--bin-root', self.tmp / 'bin', '--pad-root',
+                 self.tmp / 'padroot6', '--no-busy-check', '--no-log', '--oracle-select', f'{o}:pass,fail',
+                 '--filter=-*Hang*', check=0)
+        r2 = self.results(d2)
+        self.assertNotIn('dEQP-FAKE.Skip1', r2)
+        self.assertNotIn('dEQP-FAKE.Crash1', r2)
+        self.assertIn('dEQP-FAKE.Fail1', r2)
+        self.assertIn('dEQP-FAKE.PadSkip1', r2)
         self.assertEqual(rep['new'], 3)
         cls = sorted(g['cls'] for g in rep['groups'])
         self.assertEqual(cls, ['capability', 'crash', 'regress'])
@@ -202,7 +212,9 @@ class GtestRuns(Base):
 class OtherKinds(Base):
     def test_deqp(self):
         """dEQP kind: host-made case list file, caselist + qpa log per shard, crash culprit from the open qpa record."""
-        (self.bin / 'deqp-cases.txt').write_text('\n'.join(f'dEQP-FAKE.{c.split(".")[1]}' for c in CASES) + '\n')
+        names = [f'dEQP-FAKE.{c.split(".")[1]}' for c in CASES]
+        names.insert(3, 'dEQP-FAKE.Stop1')  # ends the run after itself: the rest of its shard must be queued again
+        (self.bin / 'deqp-cases.txt').write_text('\n'.join(names) + '\n')
         spec = {'name': 'fake-deqp', 'kind': 'deqp', 'bundle': 'fake', 'program': 'fake_suite', 'list_file': 'deqp-cases.txt',
                 'run_args': ['--deqp-caselist-file=__CASEFILE__', '--deqp-log-filename=__SHARDDIR__/test.qpa'],
                 'shard_size': 5, 'case_timeout': 2, 'group_depth': 1}
@@ -213,7 +225,9 @@ class OtherKinds(Base):
         self.cli('run', '--suite', sp, '--target', 'pad6', '--run-dir', d, '--bin-root', self.tmp / 'bin', '--pad-root',
                  self.tmp / 'padroot6', '--no-busy-check', '--no-log', '--env', 'FAKE_ROLE=pad', check=0)
         ro, rd = self.results(o), self.results(d)
-        self.assertEqual(len(ro), len(CASES))
+        self.assertEqual(len(ro), len(CASES) + 1)
+        self.assertEqual(ro['dEQP-FAKE.Stop1']['status'], 'fail')
+        self.assertNotIn('missing', {v['status'] for v in ro.values()})
         self.assertEqual({k: v['status'] for k, v in ro.items() if k.split('.')[1] in ('Pass1', 'Fail1', 'Skip1', 'Crash1', 'Hang1')},
                          {'dEQP-FAKE.Pass1': 'pass', 'dEQP-FAKE.Fail1': 'fail', 'dEQP-FAKE.Skip1': 'skip',
                           'dEQP-FAKE.Crash1': 'crash', 'dEQP-FAKE.Hang1': 'timeout'})
@@ -222,6 +236,16 @@ class OtherKinds(Base):
         self.assertEqual(rd['dEQP-FAKE.PadSkip1']['status'], 'skip')
         p = self.cli('report', '--oracle', o, '--run', d, check=3)
         rep = json.loads((d / 'report' / 'report.json').read_text())
+        # --oracle-select: only what the Mac passed or failed
+        d2 = self.tmp / 'deqp-pad-sel'
+        self.cli('run', '--suite', sp, '--target', 'pad6', '--run-dir', d2, '--bin-root', self.tmp / 'bin', '--pad-root',
+                 self.tmp / 'padroot6', '--no-busy-check', '--no-log', '--oracle-select', f'{o}:pass,fail',
+                 '--filter=-*Hang*', check=0)
+        r2 = self.results(d2)
+        self.assertNotIn('dEQP-FAKE.Skip1', r2)
+        self.assertNotIn('dEQP-FAKE.Crash1', r2)
+        self.assertIn('dEQP-FAKE.Fail1', r2)
+        self.assertIn('dEQP-FAKE.PadSkip1', r2)
         self.assertEqual(sorted((g['cls'], g['n']) for g in rep['groups'] if not g['known']),
                          [('capability', 1), ('crash', 1), ('regress', 1)], p.stdout.decode()[-2000:])
 

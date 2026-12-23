@@ -9,7 +9,8 @@
 //   fake_suite --matrix CASEFILE OUTDIR           "@@CASE" / "@@RESULT" lines, 16x16 RGBA8 readback files in OUTDIR
 //   fake_suite --deqp-caselist-file=F --deqp-log-filename=Q   dEQP style: "Test case '...'.." on stdout, qpa records in Q
 // Behaviour by name prefix (after "Suite."): Pass, Fail, Skip, Crash (SIGSEGV), Abort, Hang (no output, sleeps), Slow (1 s),
-// PadFail / PadCrash / PadHang / PadSkip / PadPixel (only when FAKE_ROLE=pad; a pass otherwise). FAKE_SETUP_CRASH=1: the gtest
+// PadFail / PadCrash / PadHang / PadSkip / PadPixel (only when FAKE_ROLE=pad; a pass otherwise), Stop (dEQP mode: fails and
+// ends the run). FAKE_SETUP_CRASH=1: the gtest
 // mode dies before its first case.
 #include <signal.h>
 #include <stdio.h>
@@ -147,6 +148,10 @@ int main(int argc, char **argv) {
       printf("  %s (%s)\n", code, r == 1 ? "Image comparison failed" : code);
       fprintf(q, " <Result StatusCode=\"%s\">%s</Result>\n</TestCaseResult>\n#endTestCaseResult\n", code,
               r == 1 ? "Image comparison failed" : code);
+      if (starts(body(line), "Stop")) {  // dEQP ends the whole run after a device loss
+        printf("Test run was ABORTED!\n");
+        break;
+      }
     }
     fprintf(q, "#endSession\n");
     fclose(q);

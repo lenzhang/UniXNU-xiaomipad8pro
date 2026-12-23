@@ -84,14 +84,21 @@ stage() { # copy into $W/bin/<bundle>, the folder the runner pushes to a tablet
           cp "$W/build/metalmatrix/mtlmatrix" "$CF/metalmatrix/shaders.metal" "$W/bin/metalmatrix/" ;;
     vkgl)
       local B=$W/build/vkgl-osx S=$W/src/vk-gl-cts M=$W/src/moltenvk-1.4.2/MoltenVK/MoltenVK/dynamic/dylib/macOS
+      local MP=$S/external/vulkancts/mustpass/main/vk-default g
       mkdir -p "$W/bin/vk-cts" "$W/bin/glcts"
       cp "$B/external/vulkancts/modules/vulkan/deqp-vk" "$M/libMoltenVK.dylib" "$W/bin/vk-cts/"
       rsync -a --delete "$B/external/vulkancts/modules/vulkan/vulkan/" "$W/bin/vk-cts/vulkan/"
-      rsync -a --delete "$S/external/vulkancts/mustpass/main/" "$W/bin/vk-cts/mustpass/"
+      # first Vulkan selection: the groups closest to what the Metal driver translates (raster rules incl. points and
+      # lines, textures and samplers, draws, clipping, depth, fragment ops, queries, memory, uniform/storage buffers,
+      # image load/store and reinterpretation); about 140k of the 1.7M mustpass cases
+      : > "$W/bin/vk-cts/cases-sel1.txt.new"
+      for g in rasterization texture draw clipping depth fragment-operations query-pool memory ubo ssbo \
+               image/load-store image/format-reinterpret image/texel-view-compatible; do
+        grep -v '^#' "$MP/$g.txt" >> "$W/bin/vk-cts/cases-sel1.txt.new"
+      done
+      mv "$W/bin/vk-cts/cases-sel1.txt.new" "$W/bin/vk-cts/cases-sel1.txt"
       cp "$B/external/openglcts/modules/glcts" "$W/bin/glcts/"
-      rsync -a --delete "$B/external/openglcts/modules/gl_cts/" "$W/bin/glcts/gl_cts/" 2>/dev/null || true
-      rsync -a --delete "$S/external/openglcts/data/gl_cts/data/mustpass/gl/khronos_mustpass/main/" \
-        "$W/bin/glcts/mustpass/" ;;
+      rsync -a --delete --exclude mustpass "$B/external/openglcts/modules/gl_cts/" "$W/bin/glcts/gl_cts/" ;;
     *) echo "unknown suite $1" >&2; exit 2 ;;
   esac
   echo "STAGED $1"
