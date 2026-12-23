@@ -23,3 +23,9 @@ glprims mode=lfrac red=64 want=64 wrong=0 result=OK gl=0x0000
 glprims mode=rdiscard red=0 want=0 wrong=0 result=OK gl=0x0000
 glprims mode=xfb red=0 want=0 wrong=0 captured=16/16 result=OK gl=0x0000
 raster-rows: runs=24 ok=23 answer=1 wrong=0 error=0 crashed=0
+# A830 on claude/fix-raster-audit-1223 (W-136 follow-up 1): every row as above except
+# mtlraster mode=nofrag result=ERROR step=pipeline why="unsupported Direct render pipeline feature: rasterizationEnabled=NO"
+# and the summary line with ok=22 error=1. The library answers rasterizationEnabled = NO as the installed
+# driver does; the front end that builds such a pipeline is parked on claude/feat-raster-discard-1223
+# until GL transform feedback has its own path (it turns Apple's GL capture from 16/16 to 0/16).
+# Compare with: grep -v '^#' raster-mac-expected.txt | diff - TABLET_ROWS

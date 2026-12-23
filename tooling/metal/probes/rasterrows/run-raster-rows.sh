@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MIT
 # Run every raster row (W-136): each mtlraster mode, then each glprims mode, each in its own process.
 # Usage: run-raster-rows.sh DIR   (DIR holds mtlraster, mtlraster.metallib and glprims from build-rasterrows.sh)
-# Prints one line per run without the renderer name, so the Mac's output (raster-mac-expected.txt) and a tablet's
-# compare with diff, then "raster-rows: runs=N ok=N answer=N wrong=N error=N crashed=N".
+# Prints one line per run without the renderer name, so the Mac's output (raster-mac-expected.txt without its
+# '#' notes, which name the rows a branch expects to differ on A830) and a tablet's compare with diff, then "raster-rows: runs=N ok=N answer=N wrong=N error=N crashed=N".
 # A run that dies prints "<probe> mode=M result=CRASH status=N".
 # RASTER_INSERT=DYLIB runs each mode with DYLIB inserted (a shell drops an inherited DYLD_INSERT_LIBRARIES), and
 # each run's stderr must match RASTER_INSERT_MARK (an extended regex) or the run stops. Tablet, a not-installed
