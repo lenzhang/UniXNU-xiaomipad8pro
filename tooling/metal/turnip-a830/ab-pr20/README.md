@@ -10,7 +10,7 @@ recipe (pinned Droid-VM Mesa `cecc0e96`, 23 VM patches; no seed staging). The co
 | B | A + `0025`, `0026`, `0027` from `tooling/metal/turnip-a830/mesa`: 50 patches total | derived `build-turnip-pr20.sh` |
 | D / E (diagnostic only) | A + exactly one patch from `variants/`: 48 patches total | derived `build-turnip-var-D-ibsize.sh` / `build-turnip-var-E-indexzero.sh` |
 
-`stage` replaces the standalone recipe's old ABI v2 wrapper with the in-tree native ABI v3 header and the same
+`stage` replaces the standalone recipe's old ABI v2 wrapper with the in-tree native ABI header (v5 since the Maps line) and the same
 compatibility wrapper as the real builder. D and E are never built by `build A`, `build B`, or any default target.
 
 Every patch is applied by the recipe's own `LC_ALL=C /usr/bin/patch -f -s -F 0 -V never -r /dev/null -p1`.
@@ -23,7 +23,7 @@ on a copy of A's Mesa tree (`PATCH_VERBOSE=1`, one result line per hunk) and dif
 ```sh
 export TURNIP_AB_RECIPE=<nam2-r4a checkout>            # PINS, inputs/, scripts/, and a git object store with the Mesa pin
 export NAM2_MESON_BIN=<bin dir with meson 1.12.1, mako 1.4.3, PyYAML 6.0.3, packaging 26.3>
-tooling/metal/turnip-a830/ab-pr20/build-turnip-ab.sh stage   # copies the recipe, derives A/B/D/E, stages ABI v3
+tooling/metal/turnip-a830/ab-pr20/build-turnip-ab.sh stage   # copies the recipe, derives A/B/D/E, stages the in-tree ABI
 tooling/metal/turnip-a830/ab-pr20/build-turnip-ab.sh build A  # -> out/A-control/libvulkan_freedreno.dylib
 tooling/metal/turnip-a830/ab-pr20/build-turnip-ab.sh build B  # -> out/B-pr20/libvulkan_freedreno.dylib
 tooling/metal/turnip-a830/ab-pr20/build-turnip-ab.sh replay   # per-hunk log of 0025-0027, replay tree == B tree
