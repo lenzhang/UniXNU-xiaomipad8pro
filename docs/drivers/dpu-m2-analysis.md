@@ -291,7 +291,7 @@ with adaptive refresh and native panel sleep disabled.
 piano-dpu=2 piano-dpu-smmu=2 piano-dpu-flip=4 piano-dpu-clean-skip=1
 piano-dpu-snapshot=1 piano-dpu-modes=120 piano-dpu-irq=1 piano-dpu-underrun=1
 piano-dpu-watch=10 piano-dpu-latch=50 piano-dpu-panel=0
-native-gop-display-flip=1 native-gop-display-flip-lossless=1
+native-gop-display-flip-lossless=1
 native-gop-display-cursor=0 native-gop-display-thumb=0 native-gop-display-defer=2
 native-gop-display-gpu-fence=1 native-gop-display-gpu-fence-ms=1000
 ```

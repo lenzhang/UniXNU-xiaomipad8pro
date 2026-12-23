@@ -311,11 +311,12 @@ static void dm25(id<MTLDevice> device, char** argv)
             log.find("count=10 ") == std::string::npos && log.find("count=100 ") == std::string::npos &&
             log.find("count=1000 ") == std::string::npos,
             "1000 clear refusals exceeded their time or diagnostic bound");
+    // The idle transient pool may free the last clear's BOs meanwhile.
     require(after.boAllocatedBytes == before.boAllocatedBytes && after.boMaps == before.boMaps &&
-            after.boImports == before.boImports && after.liveBOs == before.liveBOs &&
+            after.boImports == before.boImports && after.liveBOs <= before.liveBOs &&
             after.liveImports == before.liveImports && after.renders == before.renders,
-            "clear refusal changed GPU allocation, residency, or submit counts");
-    require(mallocDelta <= 8 * 1024 * 1024, "clear refusal leaked heap allocations");
+            "clear refusal performed GPU work or kept GPU resources live");
+    require(mallocDelta <= 8 * 1024 * 1024, "clear refusal grew live host allocations past the budget");
 
     // The same queue and device remain usable after the refusal run.
     auto* validPass = [MTLRenderPassDescriptor renderPassDescriptor];

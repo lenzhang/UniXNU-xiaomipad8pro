@@ -397,7 +397,8 @@ void testScheduleBuckets()
 void testSurfaceScheduleTrace(id<MTLCommandQueue> queue, id<MTLTexture> attachment)
 {
     constexpr unsigned surfaceWaiter = 3;
-    const auto lateBefore = readScheduleHistogram(surfaceWaiter, "retire_poll_late_us");
+    const auto eventBefore = readScheduleHistogram(0, "retire_event_to_retire_us");
+    const auto ageBefore = readScheduleHistogram(surfaceWaiter, "retire_executor_queue_age_us");
     const auto tailBefore = readScheduleHistogram(surfaceWaiter, "retire_group_tail_lag_us");
     const auto waitBefore = readScheduleHistogram(surfaceWaiter, "surface_schedule_wait_us");
     const auto readyBefore = readScheduleHistogram(surfaceWaiter, "surface_ready_to_scheduled_us");
@@ -410,20 +411,18 @@ void testSurfaceScheduleTrace(id<MTLCommandQueue> queue, id<MTLTexture> attachme
     const auto joined = state.joinedRenderBuffers.load();
     const auto worker = state.worker;
     const auto beginWork = dispatch_semaphore_create(0);
-    const auto unblockPoll = dispatch_semaphore_create(0);
-    const auto pollBlocked = dispatch_semaphore_create(0);
+    const auto unblockWorker = dispatch_semaphore_create(0);
+    const auto workerBlocked = dispatch_semaphore_create(0);
     const auto scheduled = dispatch_semaphore_create(0);
     const auto completed = dispatch_semaphore_create(0);
     const auto deadline = dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC);
-    io.set_deferred_retire(8);
+    io.set_hold_fences(true);
     render::VerifyMockBackend::manualRenderProgress.store(true, std::memory_order_relaxed);
     dispatch_async(worker, ^{ dispatch_semaphore_wait(beginWork, deadline); });
 
     // A modeled IOSurface writer reaches its own endpoint 8 ms before the
     // group's real final render can finish. Use the normal CB milestone,
-    // follower joining, mock fence and timer path. The writer is scheduled at
-    // its submission (PianoA830 holds CPU lockers until its last writer
-    // retired), not at the group's retirement.
+    // follower joining and an IRQ-style wake of the oldest group's waiter.
     auto* writer = (NAMDirectCommandBuffer*)[queue commandBuffer];
     require([writer beginEncoder], "could not begin modeled surface writer");
     [writer trackRange:DirectRange{.length = 1, .surface = 1} write:true];
@@ -431,7 +430,7 @@ void testSurfaceScheduleTrace(id<MTLCommandQueue> queue, id<MTLTexture> attachme
         const auto end = (gpu_timing::mock_counter_now() - gpu_timing::counter_frequency * 8 / 1000)
             & (gpu_timing::counter_period - 1);
         gpu_timing::record({.retired = {{end, end, 0}}});
-    } link:nullptr];
+    }];
     [writer __waitUntilScheduledAsync:^(id<MTLCommandBuffer>) { dispatch_semaphore_signal(scheduled); }];
     auto tail = [queue commandBuffer];
     MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -443,33 +442,32 @@ void testSurfaceScheduleTrace(id<MTLCommandQueue> queue, id<MTLTexture> attachme
     [writer commit];
     [tail commit];
     dispatch_async(worker, ^{
-        dispatch_semaphore_signal(pollBlocked);
-        dispatch_semaphore_wait(unblockPoll, deadline);
+        dispatch_semaphore_signal(workerBlocked);
+        dispatch_semaphore_wait(unblockWorker, deadline);
     });
     dispatch_semaphore_signal(beginWork);
-    require(dispatch_semaphore_wait(pollBlocked, deadline) == 0, "worker did not reach the poll delay");
-    require(state.joinedRenderBuffers.load() == joined + 1 && io.in_flight_count() == 1,
-            "group did not join its surface writer");
-    require(dispatch_semaphore_wait(scheduled, deadline) == 0 && writer.status == MTLCommandBufferStatusScheduled &&
-            io.in_flight_count() == 1, "surface writer was not scheduled at its submission");
-    require(io.retire_all() == 1, "mock did not retire the group tail");
-    std::this_thread::sleep_for(std::chrono::milliseconds(14));
-    dispatch_semaphore_signal(unblockPoll);
-    require(dispatch_semaphore_wait(completed, deadline) == 0, "late poll did not publish retirement");
+    require(dispatch_semaphore_wait(workerBlocked, deadline) == 0 && io.wait_for_held_fence(),
+            "worker and fence waiter did not park independently");
+    require(state.joinedRenderBuffers.load() == joined + 1 && io.in_flight_count() == 1 &&
+            writer.status < MTLCommandBufferStatusScheduled, "group did not hold its surface writer");
+    std::this_thread::sleep_for(std::chrono::milliseconds(12));
+    io.release_next_fence();
+    require(dispatch_semaphore_wait(scheduled, deadline) == 0 &&
+            dispatch_semaphore_wait(completed, deadline) == 0, "fence wake did not publish retirement on time");
+    dispatch_semaphore_signal(unblockWorker);
     require(writer.status == MTLCommandBufferStatusCompleted && tail.status == MTLCommandBufferStatusCompleted,
             "modeled group failed");
-    io.set_deferred_retire(0);
+    io.set_hold_fences(false);
     render::VerifyMockBackend::manualRenderProgress.store(false, std::memory_order_relaxed);
-    requireScheduleSample(lateBefore, readScheduleHistogram(surfaceWaiter, "retire_poll_late_us"), 8000);
+    requireScheduleSample(eventBefore, readScheduleHistogram(0, "retire_event_to_retire_us"), 0);
+    requireScheduleSample(ageBefore, readScheduleHistogram(surfaceWaiter, "retire_executor_queue_age_us"), 0);
     requireScheduleSample(tailBefore, readScheduleHistogram(surfaceWaiter, "retire_group_tail_lag_us"), 7500);
-    const auto ready = readScheduleHistogram(surfaceWaiter, "surface_ready_to_scheduled_us");
-    require(ready[0] == readyBefore[0], "a writer scheduled at submission sampled a retirement-to-schedule delay");
-    // One schedule-wait sample; its length is the submission's, which a loaded host can stretch past the
-    // 8 ms tail: that the writer did not wait for retirement is the check above (scheduled before retire_all).
-    requireScheduleSample(waitBefore, readScheduleHistogram(surfaceWaiter, "surface_schedule_wait_us"), 0);
-    require(state.renderDrains.load() == drains && renderer.batch_stats().fence_wait_calls == before.fence_wait_calls &&
-            gDirectSubmitWaitStats.waits.load() == submitWaits, "group incurred a blocking wait or drain");
-    report("a surface writer is scheduled at submission; its histograms measure a late poll and a later group tail with zero waits and drains");
+    requireScheduleSample(readyBefore, readScheduleHistogram(surfaceWaiter, "surface_ready_to_scheduled_us"), 0);
+    requireScheduleSample(waitBefore, readScheduleHistogram(surfaceWaiter, "surface_schedule_wait_us"), 8000);
+    require(state.renderDrains.load() == drains &&
+            renderer.batch_stats().fence_wait_calls == before.fence_wait_calls + 1 &&
+            gDirectSubmitWaitStats.waits.load() == submitWaits, "group did not use exactly one executor fence wait");
+    report("surface waiter histograms measure an event and a later group tail with the encode worker parked");
 }
 
 void testQuietRenderCompletion(id<MTLDevice> device, id<MTLCommandQueue> queue,
@@ -511,7 +509,7 @@ void testQuietRenderCompletion(id<MTLDevice> device, id<MTLCommandQueue> queue,
             completion->error.localizedDescription.UTF8String);
     require(buffer.status == MTLCommandBufferStatusCompleted && signal.signaledValue == 1,
             "quiet frame did not publish its terminal signal at completion");
-    require(!waits && !drained && polls, "quiet frame did not retire by nonblocking poll");
+    require(waits == 1 && !drained && !polls, "quiet frame did not retire on the executor's wait");
     report("quiet render retired after a foreign event with only a completion handler");
 }
 
@@ -528,7 +526,7 @@ std::pair<bool, NSError*> finishedWithin(id<MTLCommandBuffer> buffer, uint64_t m
     [buffer commit];
     const bool finished = dispatch_semaphore_wait(completion->semaphore,
         dispatch_time(DISPATCH_TIME_NOW, microseconds * NSEC_PER_USEC)) == 0;
-    return {finished, completion->error};
+    return {finished, finished ? completion->error : nil};
 }
 
 // Captures the first-failure accounting lines emitted during the misuse

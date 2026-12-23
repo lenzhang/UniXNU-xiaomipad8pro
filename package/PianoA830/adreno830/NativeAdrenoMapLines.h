@@ -256,6 +256,7 @@ static inline const char *NativeAdrenoSubmitWhyText(uint8_t why)
     case NativeAdrenoSubmitWhyRange: return "range";
     case NativeAdrenoSubmitWhyQueueFull: return "queue full";
     case NativeAdrenoSubmitWhyOther: return "other";
+    case NativeAdrenoSubmitWhyTransient: return "transient";
     default: return "no reason recorded";
     }
 }
@@ -275,6 +276,9 @@ static inline int NativeAdrenoSubmitRefusalLine(char *line,size_t size,const Nat
             return snprintf(line,size,"submit refused: queue: %llu is not an open queue of this connection (%u buffers)",u64(r.a),r.count);
         case NativeAdrenoSubmitWhyWaitFence:
             return snprintf(line,size,"submit refused: wait fence: %llu was never issued (%s, %u buffers)",u64(r.a),status,r.count);
+        case NativeAdrenoSubmitWhyTransient:
+            return snprintf(line,size,"submit refused: transient: %llu bytes charged, the job pins %llu (%u buffers)",u64(r.a),u64(r.b),
+                            r.count);
         default:
             return snprintf(line,size,"submit refused: %s: %s (%u buffers)",what,status,r.count);
         }

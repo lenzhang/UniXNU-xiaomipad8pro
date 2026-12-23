@@ -107,14 +107,6 @@ public:
   }
 };
 
-inline unsigned cursorKindSlot(const SlotKind kinds[kLayers])
-{
-  unsigned pick = kLayers;
-  for (unsigned i = 0; i < kLayers; ++i)
-    if (kinds[i] == SlotKind::cursor) pick = i;   // CA's later slot is the upper glyph when more than one is present
-  return pick;
-}
-
 // The family's per-slot ready bits in role form: layer 0's bit is the desktop's slot's, layer 1's the cursor slot's.
 inline uint32_t roleReadySlots(uint32_t ready, unsigned baseSlot, unsigned cursorSlot = 1)
 {

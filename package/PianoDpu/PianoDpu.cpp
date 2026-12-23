@@ -20,8 +20,8 @@
 //                CLK_ENABLE set if clear (under PianoA830's GCC vote lock) and the gate's GCC check by Linux's rule (enabled and
 //                hardware-gated counts as on), 2 also its HW_CTL cleared (forced on, CLK_OFF must read clear); the only stores of
 //                level 1, all to GCC_DISP_AHB_CBCR, undone after the survey unless a later stage reads MDSS.
-//   piano-dpu=2  level 1, then B1b, the zero-copy flips (DpuFlip.cpp: piano-dpu-flip=N, the ladder of docs/drivers/dpu.md section 8);
-//                the service is registered so that NativeGopDisplay (native-gop-display-flip=1) finds its "PianoDpuFlip" function.
+//   piano-dpu=2  level 1, then B1b, the zero-copy flips (DpuFlip.cpp, docs/drivers/dpu.md section 8);
+//                the service is registered so that NativeGopDisplay finds its "PianoDpuFlip" function.
 // The writing slices B1c (piano-dpu-refresh), B1d (piano-dpu-pcc) and B1e (piano-dpu-panel) are DpuSlices.cpp's: their own thread,
 // page maps and store guard, started here after the survey's thread and waiting for it (at any level >= 1); their platform functions
 // come through callPlatformFunction below. Without their arguments nothing of them runs.
@@ -98,7 +98,7 @@ void readArgs()
   if (gArgs.repeat > 3600) gArgs.repeat = 3600;
   gArgs.samples = bootArg("piano-dpu-samples", 3);
   if (gArgs.samples > 100) gArgs.samples = 100;
-  // B1b's levels (piano-dpu=2) need the survey's path, which needs the gate open: the AHB vote's rule 1 by default there (2026-11-12:
+  // B1b flips (piano-dpu=2) need the survey's path, which needs the gate open: the AHB vote's rule 1 by default there (2026-11-12:
   // dpu-ahb1 passed with it; it writes nothing while CLK_ENABLE reads set, as on the tablet). Level 1 keeps 0, loads only.
   gArgs.ahbVote = bootArg("piano-dpu-ahb-vote", gArgs.level >= 2 ? 1 : 0);
   if (gArgs.ahbVote > 2) gArgs.ahbVote = 0;   // an unknown value writes nothing
@@ -612,8 +612,8 @@ bool PianoDpu::start(IOService *provider)
   if (gArgs.ahbVote)
     note("level 1: loads only, but piano-dpu-ahb-vote=%u: GCC_DISP_AHB_CBCR (GCC %#x) %s, under the GCC vote lock, before the survey%s",
          gArgs.ahbVote, kGccDispAhb, gArgs.ahbVote >= 2 ? "enable set and hw gating off if not so" : "enable set if clear",
-         gArgs.level >= 2 ? "; then B1b (piano-dpu=2): the flips of piano-dpu-flip" : "");
-  else note("level 1: loads only, nothing written%s", gArgs.level >= 2 ? "; then B1b (piano-dpu=2): the flips of piano-dpu-flip" : "");
+         gArgs.level >= 2 ? "; then B1b (piano-dpu=2): zero-copy flips" : "");
+  else note("level 1: loads only, nothing written%s", gArgs.level >= 2 ? "; then B1b (piano-dpu=2): zero-copy flips" : "");
   setProperty("piano-dpu", gArgs.level, 32);
   dpuSlicesReadArgs();   // the survey may consult these options as soon as its thread runs
   fDpArena = dp::startDpScanout(dpuSlicesFixedPanel());

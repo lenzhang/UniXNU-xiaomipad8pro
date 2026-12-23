@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "NativeAdrenoRing.h"
 #include "NativeAdrenoFenceSeq.h"
+#include "NativeAdrenoSurfaceFence.h"
 #include "A830Regs.h"
 #include "AdrenoPM4.h"
 #include <IOKit/IOLib.h>
@@ -327,9 +328,10 @@ IOReturn NativeAdrenoRing::submit(const uint32_t *words,size_t word_count,uint32
 {
     return submitWords(words,word_count,fence,RingFenceKernel,NativeAdrenoRingSourceKernel);
 }
-IOReturn NativeAdrenoRing::submitFramed(const uint32_t *words,size_t word_count,uint32_t *fence,uint32_t source,bool barrier)
+IOReturn NativeAdrenoRing::submitFramed(const uint32_t *words,size_t word_count,uint32_t *fence,uint32_t source,bool barrier,
+    const NativeAdrenoSurfaceWrites *writes)
 {
-    return submitWords(words,word_count,fence,RingFenceFramed,source,0,0,barrier);
+    return submitWords(words,word_count,fence,RingFenceFramed,source,0,0,barrier,writes);
 }
 IOReturn NativeAdrenoRing::submitRaw(const uint32_t *words,size_t word_count,uint32_t *wptr)
 {
@@ -348,7 +350,7 @@ uint32_t NativeAdrenoRing::framedWords(size_t word_count,bool reset,bool barrier
     return words<UINT32_MAX?uint32_t(words):UINT32_MAX;
 }
 IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,uint32_t *fence,int kind,uint32_t source,uint32_t replay,
-    uint32_t after,bool barrier)
+    uint32_t after,bool barrier,const NativeAdrenoSurfaceWrites *writes)
 {
     if(!fence)return kIOReturnBadArgument;
     *fence=0;
@@ -387,11 +389,7 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
         if(kind!=RingFenceNone && waiter_.stamp)
             waiter_.stamp(waiter_.cookie,seq,(source&NativeAdrenoRingSourceMask)|(reset?NativeAdrenoRingStampContext:0u));
         if(io_.barrier(io_.cookie)) {status=poison();break;}   /* dsb: every ring word lands before the CP sees WPTR */
-        const uint32_t priorCompleted=io_.published?__atomic_load_n(&fence_[1],__ATOMIC_ACQUIRE):0;
-        if((status=writeWptr(end))) {
-            if(io_.published)io_.published(io_.cookie,priorCompleted,false);
-            break;
-        }
+        if((status=writeWptr(end)))break;
         next_=end;++submissions_;
         cache_barrier_pending_=!framed;
         if(framed && !needBarrier)__atomic_fetch_add(&prologue_skips_,1u,__ATOMIC_RELAXED);
@@ -402,11 +400,13 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
             if(reset)reset_pending_=false;
         }
         else {
-            __atomic_store_n(&issued_,issued_+(previous==UINT32_MAX?2u:1u),__ATOMIC_RELEASE);
+            const uint64_t sequence=issued_+(previous==UINT32_MAX?2u:1u);
+            /* A PROGRAM snapshot that sees this sequence must also see its write record. */
+            if(writes)writes->table->record(writes->pages,writes->count,writes->complete,sequence);
+            __atomic_store_n(&issued_,sequence,__ATOMIC_RELEASE);
             *fence=seq;
             if(reset)reset_pending_=false;
         }
-        if(io_.published)io_.published(io_.cookie,priorCompleted,kind!=RingFenceNone);
     } while(false);
     leave();
     return status;

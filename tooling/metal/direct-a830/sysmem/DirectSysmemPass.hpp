@@ -23,6 +23,7 @@ struct Resources {
     std::optional<FlagSurface> depth_flags;
     uint32_t max_ib_words = max_pm4_ib_words; // Optional IB1 budget, in dwords.
     bool elide_empty_pass = false; // The caller has ruled out non-raster effects.
+    tiler::GpuRange lrz;
 };
 
 enum class BuildError : uint8_t {
@@ -43,13 +44,15 @@ struct CommandStream {
     size_t thread_select_words = 0;
     size_t head_sync_begin = 0, head_sync_end = 0;
     size_t attachments_begin = 0, attachments_end = 0;
+    std::vector<lrz::Patch> lrz_patches;
 };
 
 // Emits the BR-only IB1 body for an initialized A830 graphics context. Route
 // tiler::plan(pass)->use_sysmem here. The caller owns ring framing, mappings,
 // residency, CPU synchronization, and draw IB contents. The draw IB supplies
 // pipeline/draw state and preserves pass registers, the window, and CP state.
-// It must keep LRZ disabled and synchronize shader feedback/barriers as needed.
+// With an LRZ allocation it also supplies matching LRZ controls per draw.
+// It synchronizes shader feedback/barriers as needed.
 //
 // Attachment ranges start at the first layer of each view. Every attachment
 // has backing in SYSMEM. Load and Store use it in place. DontCare makes the

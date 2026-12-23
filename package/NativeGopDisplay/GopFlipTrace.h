@@ -26,7 +26,7 @@ namespace gopcompose {
 namespace fliptrace {
 
 constexpr uint32_t kCapacity = 256;      // the last 256 presents: seconds of cursor moves, minutes of frames
-constexpr uint32_t kLineBytes = 240;     // a formatted entry never reaches this (the test formats the largest values)
+constexpr uint32_t kLineBytes = 272;     // a formatted entry never reaches this (the test formats the largest values)
 constexpr uint32_t kHeadBytes = 1024;    // the first line (the ring's position and the period's counters)
 constexpr uint32_t kTextBytes = kHeadBytes + kCapacity * kLineBytes;   // the sysctl's text buffer
 constexpr uint64_t kNoEntry = ~0ull;
@@ -64,8 +64,11 @@ struct Entry {
   uint8_t result;           // PianoDpuFlipResult (base, both, boot)
   uint8_t cursorResult;     // PianoDpuCursorResult (cursor-only, both, hide); 0xff: none asked
   uint8_t flags;            // k* bits
+  uint32_t cursorHoldUs;    // deliberate wait for a base before issuing the position, 0 when dispatched without holding
+  bool cursorArmed;         // position-only flush returned before latch; frame is the frame at arming
+  bool cursorMerged;        // a changed position latched with a base in one flush
 };
-static_assert(sizeof(Entry) == 40, "the trace's record");
+static_assert(sizeof(Entry) == 48, "the trace's record");
 
 // What a swap's job carries for the trace: filled when the swap is programmed, read by the copy thread's presents. Not a field of
 // Job (GopCompose.h): a Job sits in the framebuffer's class, which is at its 16 KiB allocation bound. So the jobs' info is a small
@@ -113,9 +116,20 @@ struct Present {
   uint8_t cursorResult = 0xff;  // PianoDpuCursorResult
   bool latched = false;     // PianoDpu answered shown
   bool frameCovered = false; // the offered frame's producer fence had retired (a leased direct present is covered by admission)
+  bool cursorArmed = false;
+  uint32_t cursorHoldUs = 0;
 };
 
-enum class Count : uint8_t { presents, base, cursorOnly, both, boot, hide, refused, completions, retScanned, sameFrame, cursorMixer, layersChanged, count };
+enum class Count : uint8_t {
+  presents, base, cursorOnly, both, boot, hide, refused, completions, retScanned, sameFrame, cursorMixer, layersChanged,
+  cursorMerged, cursorHeld, heldBelow250, heldBelow1000, heldBelow4000, heldBelow8000, heldAtLeast8000, count
+};
+
+constexpr Count cursorHoldBucket(uint32_t us)
+{
+  return us < 250 ? Count::heldBelow250 : us < 1000 ? Count::heldBelow1000 : us < 4000 ? Count::heldBelow4000 :
+         us < 8000 ? Count::heldBelow8000 : Count::heldAtLeast8000;
+}
 
 // The slots other than the cursor's, each its kind: what the layers counter compares between two swaps with layer 0.
 constexpr uint16_t layerSet(uint16_t slotKinds)
@@ -176,6 +190,16 @@ struct Ring {
     e.latchUs = p.latchUs;
     e.baseID = withBase ? p.baseID : 0;
     e.prevBaseID = scanned;
+    e.cursorArmed = p.cursorArmed;
+    const bool position = p.latched && (p.flushMask & kPianoDpuCursorPipeFlush) &&
+                          (p.cursorOp & (kOpMove | kOpImage)) == kOpMove;
+    e.cursorMerged = position && p.kind == Kind::both && (p.flushMask & ~kPianoDpuCursorPipeFlush);
+    e.cursorHoldUs = position ? p.cursorHoldUs : 0;
+    if (e.cursorMerged) bump(Count::cursorMerged);
+    if (e.cursorHoldUs) {
+      bump(Count::cursorHeld);
+      bump(cursorHoldBucket(e.cursorHoldUs));
+    }
     if (p.latched) e.flags |= kLatched;
     if (p.frameCovered) e.flags |= kFrameCovered;
     if (withBase && p.latched) {
@@ -299,11 +323,11 @@ static inline size_t formatEntry(char *out, size_t size, uint64_t seq, const Ent
   flagsText(e.flags, flags);
   const unsigned long long ms = e.machNs / 1000000ull, us = e.machNs / 1000ull % 1000000ull;
   const int n = snprintf(out, size, "#%llu t=%llu.%06u swap=%u %s base=%08x prev=%08x flush=%08x frame=%u latch=%u layers=%02x kinds=%s op=%s "
-                                "res=%s cur=%s covered=%u flags=%s\n",
+                                "res=%s cur=%s covered=%u flags=%s arm=%u merged=%u hold_us=%u\n",
                           static_cast<unsigned long long>(seq), ms, unsigned(us), e.swapID, kindName(Kind(e.kind)), e.baseID, e.prevBaseID,
                           e.flushMask, e.latchFrame, e.latchUs, unsigned(e.layers), kinds, op, pianoDpuFlipResultName(e.result),
                           e.cursorResult < unsigned(PianoDpuCursorResult::count) ? kPianoDpuCursorResults[e.cursorResult] : "-",
-                          (e.flags & kFrameCovered) != 0, flags);
+                          (e.flags & kFrameCovered) != 0, flags, e.cursorArmed, e.cursorMerged, e.cursorHoldUs);
   if (n < 0) return 0;
   if (size_t(n) >= size && size >= 2) out[size - 2] = '\n';   // cut: still one line
   return size_t(n);
@@ -311,8 +335,8 @@ static inline size_t formatEntry(char *out, size_t size, uint64_t seq, const Ent
 
 // The whole trace as text: the first line (where the ring is, the period's counters as they stand: the 10 s line resets them), then
 // the entries oldest first (a snapshot copy: the caller formats with no lock held). Returns the length, as snprintf (bounded).
-static inline size_t formatAll(char *out, size_t size, const Entry *entries, uint32_t count, uint64_t first, uint64_t total,
-                               uint64_t nowNs, const uint64_t *counts)
+static __attribute__((noinline)) size_t formatAll(char *out, size_t size, const Entry *entries, uint32_t count, uint64_t first,
+                                                  uint64_t total, uint64_t nowNs, const uint64_t *counts)
 {
   if (!size) return 0;
   out[0] = 0;
@@ -320,7 +344,8 @@ static inline size_t formatAll(char *out, size_t size, const Entry *entries, uin
   const unsigned long long ms = nowNs / 1000000ull, us = nowNs / 1000ull % 1000000ull;
   int n = snprintf(out + used, size - used, "flip trace: %u presents (first #%llu, %llu written), now %llu.%06u ms; this period: presents=%llu "
                                             "base=%llu cursor=%llu both=%llu boot=%llu hide=%llu not_shown=%llu completions=%llu; suspicious: "
-                                            "ret_scanned=%llu same_frame=%llu cursor_mixer=%llu layers=%llu\n",
+                                            "ret_scanned=%llu same_frame=%llu cursor_mixer=%llu layers=%llu; cursor_merged=%llu "
+                                            "cursor_held=%llu hold_us_lt250=%llu lt1000=%llu lt4000=%llu lt8000=%llu ge8000=%llu\n",
                    unsigned(count), static_cast<unsigned long long>(first), static_cast<unsigned long long>(total), ms, unsigned(us),
                    static_cast<unsigned long long>(counts[unsigned(Count::presents)]),
                    static_cast<unsigned long long>(counts[unsigned(Count::base)]),
@@ -333,7 +358,14 @@ static inline size_t formatAll(char *out, size_t size, const Entry *entries, uin
                    static_cast<unsigned long long>(counts[unsigned(Count::retScanned)]),
                    static_cast<unsigned long long>(counts[unsigned(Count::sameFrame)]),
                    static_cast<unsigned long long>(counts[unsigned(Count::cursorMixer)]),
-                   static_cast<unsigned long long>(counts[unsigned(Count::layersChanged)]));
+                   static_cast<unsigned long long>(counts[unsigned(Count::layersChanged)]),
+                   static_cast<unsigned long long>(counts[unsigned(Count::cursorMerged)]),
+                   static_cast<unsigned long long>(counts[unsigned(Count::cursorHeld)]),
+                   static_cast<unsigned long long>(counts[unsigned(Count::heldBelow250)]),
+                   static_cast<unsigned long long>(counts[unsigned(Count::heldBelow1000)]),
+                   static_cast<unsigned long long>(counts[unsigned(Count::heldBelow4000)]),
+                   static_cast<unsigned long long>(counts[unsigned(Count::heldBelow8000)]),
+                   static_cast<unsigned long long>(counts[unsigned(Count::heldAtLeast8000)]));
   if (n < 0) return 0;
   used = size_t(n) < size ? size_t(n) : size;
   for (uint32_t i = 0; i < count && used < size; ++i) {

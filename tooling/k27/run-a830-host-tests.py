@@ -107,13 +107,13 @@ int main()
     check(NativeAdrenoEventNote(&full, "late", 1, 1) == 1 && NativeAdrenoEventNote(&full, "later", 1, 1) == 0,
           "with every key used, the overflow is one key");
     check(NativeAdrenoCallRoutine(NativeAdrenoMethodWaitFence, code(0xe00002d6u)) &&
-          NativeAdrenoCallRoutine(NativeAdrenoMethodSubmitPins, code(0xe00002d5u)) &&
+          NativeAdrenoCallRoutine(NativeAdrenoMethodSubmitJob, code(0xe00002d5u)) &&
           NativeAdrenoCallRoutine(NativeAdrenoMethodBoFree, code(0xe00002d5u)) &&
           NativeAdrenoCallRoutine(NativeAdrenoMethodGetStatus, code(0xe00002c7u)) && NativeAdrenoCallRoutine(NativeAdrenoMethodBoAlloc, 0),
           "the answers Turnip expects are routine");
     check(!NativeAdrenoCallRoutine(NativeAdrenoMethodBoAlloc, code(0xe00002bdu)) &&
           !NativeAdrenoCallRoutine(NativeAdrenoMethodWaitFence, code(0xe00002edu)) &&
-          !NativeAdrenoCallRoutine(NativeAdrenoMethodSubmitPins, code(0xe00002edu)) &&
+          !NativeAdrenoCallRoutine(NativeAdrenoMethodSubmitJob, code(0xe00002edu)) &&
           !NativeAdrenoCallRoutine(NativeAdrenoMethodBoImport, code(0xe00002c2u)), "every other failure is an event");
     static const struct {uint32_t method; const char *name;} methods[] = {
         {NativeAdrenoMethodQuery, "Query"}, {NativeAdrenoMethodBoAlloc, "BoAlloc"}, {NativeAdrenoMethodBoMap, "BoMap"},
@@ -123,7 +123,7 @@ int main()
         {NativeAdrenoMethodCreateQueue, "CreateQueue"}, {NativeAdrenoMethodCloseQueue, "CloseQueue"},
         {NativeAdrenoMethodBoCpuMap, "BoCpuMap"}, {NativeAdrenoMethodBoCpuUnmap, "BoCpuUnmap"},
         {NativeAdrenoMethodGetDeviceInfo, "GetDeviceInfo"}, {NativeAdrenoMethodBoImport, "BoImport"},
-        {NativeAdrenoMethodSubmitPins, "SubmitPins"}};
+        {NativeAdrenoMethodSubmitJob, "SubmitJob"}};
     for (const auto &m : methods)
         check(NativeAdrenoMethodName(m.method) && !std::strcmp(NativeAdrenoMethodName(m.method), m.name), m.name);
     check(!NativeAdrenoMethodName(0) && !NativeAdrenoMethodName(23) && !NativeAdrenoMethodName(0x7000), "no name for another number");
@@ -173,8 +173,9 @@ def publish_test(root, out, name, text, plain):
 def submit_close_test(root, out, plain):
     source = (root / 'NativeAdrenoPublish.cpp').read_text()
     methods = []
-    for name in ('clientClose', 'submitPins', 'submit'):
-        signature = source.index(f'AGXDeviceUserClient::{name}(')
+    for name in ('AGXDeviceUserClient::clientClose(', 'AGXDeviceUserClient::submitJob(', 'AGXDeviceUserClient::submit(',
+                 'void native_adreno_dispatch_refresh('):
+        signature = source.index(name)
         start = source.rfind('\n', 0, signature) + 1
         end = source.index('\n}\n', start) + 3
         methods.append(source[start:end])

@@ -106,7 +106,8 @@ unsafe fn with_constant_function(
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let bytes = unsafe { std::slice::from_raw_parts(bytes, length) };
         let Ok(entry) = unsafe { CStr::from_ptr(entry) }.to_str() else { return false };
-        let Ok(library) = Library::parse(bytes) else { return false };
+        let Ok(library) = gfx::library_cache::cached_library(bytes, gfx::library_cache::ParseKind::Parse)
+            else { return false };
         let Some(index) = library.functions().position(|function| function.name == entry) else {
             return false;
         };

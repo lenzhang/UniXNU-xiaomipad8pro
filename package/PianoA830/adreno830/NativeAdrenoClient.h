@@ -36,7 +36,7 @@ public:
     IOReturn freeBo(uint64_t handle);
     /* buffers are the caller's own array; the fixed record is assembled here. */
     IOReturn submit(const NativeAdrenoAbiSubmitBuffer *buffers,size_t count,
-        uint64_t wait_fence,uint64_t wait_timeout_ns,uint64_t *fence,uint64_t queue=0);
+        uint64_t wait_fence,uint64_t transient_bytes,uint64_t *fence,uint64_t queue=0);
     IOReturn waitFence(uint64_t fence,uint64_t timeout_ns);
     IOReturn timestamp(uint64_t *ticks);
     IOReturn status(uint64_t *faults,uint64_t *suspends);

@@ -700,7 +700,7 @@ void cpTiming()
     alignas(8) static volatile uint32_t skewed[a830cptiming::RingBytes/4+1];   /* +1: 4-byte aligned only */
     for(size_t i=0;i<a830cptiming::RingBytes/4;++i)__atomic_store_n(&slots[i],0u,__ATOMIC_RELAXED);
     for(size_t i=0;i<a830cptiming::RingBytes/4+1;++i)__atomic_store_n(&skewed[i],0u,__ATOMIC_RELAXED);
-    const uint64_t ms=1000000,off=7000000000000ull;   /* the model: mach (ns) = ticks x 625 / 12 + off */
+    const uint64_t ms=1000000,off=a830Now()-1000000000;   /* the model: mach (ns) = ticks x 625 / 12 + off */
     auto mach=[&](uint64_t ticks) {return ticks*625/12+off;};
     auto cpWrote=[&](uint32_t seq,uint64_t start,uint64_t end,uint64_t done) {
         volatile uint32_t *slot=slots+a830cptiming::SlotWords*(seq&(a830cptiming::Slots-1));
@@ -749,6 +749,11 @@ void cpTiming()
     r=f.cpTimingReport(scratch);
     EXPECT(r.samples==1 && r.seen==1 && r.untimed==1 && !r.jumps && !r.slow && !r.early && !r.invalid && !r.batched && !r.polled);
     EXPECT(r.st.n==1 && r.st.mean==1200 && r.ex.n==1 && r.ex.mean==20000 && r.dr.mean==3000 && r.sg.n==1 && r.sg.mean==0);
+#ifdef ADRENO830_MACOS
+    uint32_t service=a830cptiming::kNone,framing=a830cptiming::kNone;
+    f.dispatchTiming(3,service,framing,nullptr);
+    EXPECT(service==23000 && framing==1200);
+#endif
     /* two completions in one pass: the older has no latency of its own; the newer was noticed 0.5 ms after its fence */
     cpWrote(4,s+100*19200,e+100*19200,d+100*19200);
     cpWrote(5,s+200*19200,e+200*19200,d+200*19200);
@@ -758,14 +763,26 @@ void cpTiming()
     f.queueCompleted(mach(d+200*19200)+500000,false);
     r=f.cpTimingReport(scratch);
     EXPECT(r.samples==3 && r.seen==3 && r.batched==1 && r.st.n==3 && r.st.mean==1200 && r.sg.n==2 && r.sg.mean==150 && r.sg.p95==300);
+#ifdef ADRENO830_MACOS
+    uint32_t wait=a830cptiming::kNone;
+    framing=a830cptiming::kNone;
+    f.dispatchTiming(5,service,framing,&wait);
+    EXPECT(wait==1200 && framing==a830cptiming::kNone);
+#endif
     /* accounted without its stamp: no submit-to-start; noticed by a poll: counted */
     cpWrote(6,s+300*19200,e+300*19200,d+300*19200);
+    f.queueSubmitted(67,mach(s+400*19200)-ms,NativeAdrenoRingSourceRender);
+#ifdef ADRENO830_MACOS
+    // Reject an old tag once its timing slot has been promised to another job.
+    service=a830cptiming::kNone;
+    f.dispatchTiming(3,service,framing,nullptr);
+    EXPECT(service==a830cptiming::kNone);
+#endif
     cpWrote(67,s+400*19200,e+400*19200,d+400*19200);   /* the slot of 3, by another seqno (67 & 63) */
     rig->publish(6);
     f.queueCompleted(mach(d+300*19200)+200000,false);
     r=f.cpTimingReport(scratch);
     EXPECT(r.samples==4 && r.st.n==3 && r.ex.n==4);
-    f.queueSubmitted(67,mach(s+400*19200)-ms,NativeAdrenoRingSourceRender);
     rig->publish(67);
     f.queueCompleted(mach(d+400*19200)+200000,true);
     r=f.cpTimingReport(scratch);
@@ -789,6 +806,11 @@ void cpTiming()
     r=f.cpTimingReport(scratch);
     EXPECT(r.samples==1 && r.seen==1 && !r.jumps && r.st.mean==1200);
     EXPECT(f.cpTimingReport(nullptr).samples==1 && f.cpTimingReport(nullptr).st.n==0);
+#ifdef ADRENO830_MACOS
+    const uint64_t published=a830Now();
+    f.queueSubmitted(70,published,NativeAdrenoRingSourceRender);
+    EXPECT(f.dispatchPublishedUs(70,123)==published/1000 && f.dispatchPublishedUs(71,123)==123);
+#endif
     timingChecks=checks-timingChecksFrom;
 }
 

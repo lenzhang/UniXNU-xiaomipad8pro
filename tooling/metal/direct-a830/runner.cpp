@@ -210,7 +210,7 @@ try {
     Engine engine(backend);
     const bool hardware = engine.backend() == Backend::iokit;
     std::cout << "A830 " << std::hex << engine.chip_id() << std::dec
-              << (hardware ? " via PianoA830 IOKit\n" : " via ABI v5 mock (fence simulation)\n");
+              << (hardware ? " via PianoA830 IOKit\n" : " via ABI v6 mock (fence simulation)\n");
     if (verify || bench) {
         const auto before = engine.device_status();
         if (verify)

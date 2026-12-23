@@ -1,11 +1,12 @@
 SPDX-License-Identifier: MIT
 Origin: MIT, UniXNU-piano (clean-room; per-surface fence design from private host-checks fn-rea-per-surface-fence-1214)
 
-turnip: submit executable IBs and surface residency with PianoA830 ABI v4
+turnip: submit executable IBs and surface residency as one PianoA830 ABI v6 record
 
-Declare live writable imports for the per-surface fence and retain them with
-out-of-line pins. An incomplete write set uses conservative surface tracking.
-The executable IB capacity still bounds each GEM/NativeAdreno job.
+Declare live writable imports for the per-surface fence and pin them in the
+same SubmitJob record (header, IBs, Write accesses, pins; copied in once). An
+incomplete write set uses conservative surface tracking. The executable IB
+capacity still bounds each GEM/NativeAdreno job.
 
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
@@ -29,7 +30,7 @@ The executable IB capacity still bounds each GEM/NativeAdreno job.
     case NativeAdrenoMethodBoMap: return "BoMap";
     case NativeAdrenoMethodBoFree: return "BoFree";
 -   case NativeAdrenoMethodSubmit: return "Submit";
-+   case NativeAdrenoMethodSubmitPins: return "SubmitPins";
++   case NativeAdrenoMethodSubmitJob: return "SubmitJob";
     case NativeAdrenoMethodWaitFence: return "WaitFence";
     case NativeAdrenoMethodGetTimestamp: return "GetTimestamp";
     case NativeAdrenoMethodGetStatus: return "GetStatus";
@@ -38,25 +39,29 @@ The executable IB capacity still bounds each GEM/NativeAdreno job.
  {
     if ((method == NativeAdrenoMethodWaitFence && kr == kIOReturnTimeout) ||
 -       ((method == NativeAdrenoMethodSubmit || method == NativeAdrenoMethodBoFree) && kr == kIOReturnBusy) ||
-+       ((method == NativeAdrenoMethodSubmitPins || method == NativeAdrenoMethodBoFree) &&
++       ((method == NativeAdrenoMethodSubmitJob || method == NativeAdrenoMethodBoFree) &&
 +        kr == kIOReturnBusy) ||
         (method == NativeAdrenoMethodGetStatus && kr == kIOReturnUnsupported))
        return;
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-@@ -415,10 +416,10 @@
+@@ -415,10 +416,14 @@
                 size_t out_size)
  {
     size_t out_bytes = out_size;
 -   alignas(uint64_t) uint8_t buffer[8 + sizeof(NativeAdrenoAbiSubmit)];
-+   alignas(uint64_t) uint8_t buffer[8 + sizeof(NativeAdrenoAbiSubmitPins)];
++   /* The largest input sent: a SubmitJob record with every IB and each listed import as a Write access and a pin. IOKit passes
++    * an input over 4096 bytes out of line, which the driver accepts for SubmitJob alone. */
++   constexpr size_t max_in = NativeAdrenoAbiSubmitJobBytes(NativeAdrenoAbiMaxBuffers, NativeAdrenoAbiMaxAccesses,
++                                                           NativeAdrenoAbiMaxAccesses);
++   alignas(uint64_t) uint8_t buffer[8 + max_in];
     uint32_t selector = method;
     if (dw.tunnel) {
 -      if (in_size > sizeof(NativeAdrenoAbiSubmit))
-+      if (in_size > sizeof(NativeAdrenoAbiSubmitPins))
++      if (in_size > max_in)
           return kIOReturnBadArgument;
        const uint32_t header[2] = {DW_TUNNEL_MAGIC, method};
        memcpy(buffer, header, sizeof(header));
-@@ -488,15 +489,13 @@
+@@ -488,15 +493,13 @@
     if (dwv_enabled())
        return dw_open_virtgpu(instance);
     /* TU_DARWIN_SERVICE names the IOKit service (default: the AGX accelerator the original Metal discovery finds), TU_DARWIN_OPEN_TYPE its open
@@ -74,7 +79,7 @@ The executable IB capacity still bounds each GEM/NativeAdreno job.
     io_service_t service = dw_requested_service;
     if (service)
        IOObjectRetain(service);
-@@ -2343,6 +2342,57 @@
+@@ -2343,6 +2346,57 @@
        TU_RMV(resource_name, dev, bo, name);
     }
     return VK_SUCCESS;
@@ -82,7 +87,7 @@ The executable IB capacity still bounds each GEM/NativeAdreno job.
 +
 +/* Per-surface GPU fence (kernel: NativeAdrenoSurfaceFence.h, PianoA830). The display's flip used to wait for the newest fence the ring
 + * had handed out, every client's work. The kernel now remembers, per physical page, the newest fence of a submit that declared a write
-+ * to it (a SubmitPins manifest of Write accesses), and the flip waits for the fence of its own surface.
++ * to it (a SubmitJob manifest of Write accesses), and the flip waits for the fence of its own surface.
 + *
 + * What a submit may write is over-approximated here, which is sound: the memory a display can scan is a caller's pages (an IOSurface's)
 + * that the GPU reached through BoImport; a BO of the driver's own is private to this process and is never scanned. So the write set
@@ -92,8 +97,8 @@ The executable IB capacity still bounds each GEM/NativeAdreno job.
 + * manifest holds, under a page) leaves the manifest without the Complete flag: the kernel then treats the submit as one that may have
 + * written anywhere. Guarded by dw.lock. */
 +static struct {
-+   uint64_t handle[NativeAdrenoAbiMaxManifestLegacyAccesses];
-+   uint32_t pages[NativeAdrenoAbiMaxManifestLegacyAccesses];
++   uint64_t handle[NativeAdrenoAbiMaxAccesses];
++   uint32_t pages[NativeAdrenoAbiMaxAccesses];
 +   unsigned count;      /* listed */
 +   unsigned untracked;  /* writable imports alive that are not listed */
 +   uint64_t seq;
@@ -132,7 +137,7 @@ The executable IB capacity still bounds each GEM/NativeAdreno job.
  }
 
  /* VK_EXT_external_memory_host: the kernel pins the caller's pages (an IOSurface's) as a BO, which is then mapped into the GPU like any
-@@ -2413,6 +2463,7 @@
+@@ -2413,6 +2467,7 @@
     bo->darwin_token = 0;
     bo->map = pointer;
     bo->never_unmap = true;
@@ -140,7 +145,7 @@ The executable IB capacity still bounds each GEM/NativeAdreno job.
     tu_dump_bo_init(dev, bo);
     TU_RMV(bo_allocate, dev, bo);
     *out_bo = bo;
-@@ -2558,6 +2609,8 @@
+@@ -2558,6 +2613,8 @@
 
     if (bo->map && bo->darwin_token)
        TU_RMV(bo_unmap, dev, bo);
@@ -149,31 +154,33 @@ The executable IB capacity still bounds each GEM/NativeAdreno job.
     TU_RMV(bo_destroy, dev, bo);
 
     /* 0013: what the retire record needs, taken before the struct is cleared (its fence below). */
-@@ -3114,6 +3167,31 @@
+@@ -3114,6 +3171,33 @@
     dw.last_fence = fence;
  }
 
-+/* Snapshot the writable imports for this submission. Their handles also go
-+ * into the pin table, so a retired userspace reference cannot end DMA early. */
++/* Snapshot the writable imports for this submission: each is a Write access of the manifest and, within the Query pin limit, a
++ * pin in the same record, so a retired userspace reference cannot end DMA early. The kernel copies the record in once. */
 +static kern_return_t
-+darwin_submit_call(NativeAdrenoAbiSubmitPins &wire, NativeAdrenoAbiSubmitReply *reply)
++darwin_submit_call(NativeAdrenoSubmitCommands &commands, NativeAdrenoAbiSubmitReply *reply)
 +{
-+   if (dw.virtgpu)
-+      return dw_call(NativeAdrenoMethodSubmitPins, &wire, sizeof(wire), reply, sizeof(*reply));
++   alignas(uint64_t) uint8_t wire[NativeAdrenoAbiSubmitJobBytes(NativeAdrenoAbiMaxBuffers, NativeAdrenoAbiMaxAccesses,
++                                                                NativeAdrenoAbiMaxAccesses)];
++   uint64_t bytes;
++   if (dw.virtgpu) {
++      bytes = NativeAdrenoEncodeSubmitJob(commands, NULL, 0, 0, wire, sizeof(wire));
++      return bytes ? dw_call(NativeAdrenoMethodSubmitJob, wire, bytes, reply, sizeof(*reply)) : kIOReturnBadArgument;
++   }
 +
-+   auto &manifest = wire.commands;
-+   NativeAdrenoAbiSubmitAccessLegacy *access = (NativeAdrenoAbiSubmitAccessLegacy *)manifest.accesses;
-+   const auto pin_limit = (dw.params.flags & NativeAdrenoParamsPinLimitMask) >> NativeAdrenoParamsPinLimitShift;
++   const uint32_t pin_limit = (dw.params.flags & NativeAdrenoParamsPinLimitMask) >> NativeAdrenoParamsPinLimitShift;
 +   pthread_mutex_lock(&dw.lock);
 +   for (unsigned i = 0; i < dw_writes.count; i++)
-+      access[i] = (NativeAdrenoAbiSubmitAccessLegacy) {
-+         .handle = dw_writes.handle[i], .offset_pages = 0, .pages_and_flags = dw_writes.pages[i] | NativeAdrenoAccessFlagWrite};
-+   manifest.access_count = dw_writes.count;
-+   manifest.manifest_flags = NativeAdrenoManifestFlagHasManifest | (dw_writes.untracked ? 0u : NativeAdrenoManifestFlagComplete);
-+   manifest.manifest_seq = ++dw_writes.seq;
-+   manifest.base.pin_count = MIN2(dw_writes.count, pin_limit);
-+   wire.pin_handles = (uintptr_t)dw_writes.handle;
-+   const kern_return_t kr = dw_call(NativeAdrenoMethodSubmitPins, &wire, sizeof(wire), reply, sizeof(*reply));
++      commands.accesses[i] = {dw_writes.handle[i], 0, dw_writes.pages[i] | NativeAdrenoAccessFlagWrite, 0};
++   commands.access_count = dw_writes.count;
++   commands.manifest_flags = NativeAdrenoManifestFlagHasManifest | (dw_writes.untracked ? 0u : NativeAdrenoManifestFlagComplete);
++   commands.manifest_seq = ++dw_writes.seq;
++   bytes = NativeAdrenoEncodeSubmitJob(commands, dw_writes.handle, MIN2(dw_writes.count, pin_limit), 0, wire, sizeof(wire));
++   const kern_return_t kr = bytes ? dw_call(NativeAdrenoMethodSubmitJob, wire, bytes, reply, sizeof(*reply)) :
++                                    kIOReturnBadArgument;
 +   pthread_mutex_unlock(&dw.lock);
 +   return kr;
 +}
@@ -181,22 +188,21 @@ The executable IB capacity still bounds each GEM/NativeAdreno job.
  /* One kernel submission of up to NativeAdrenoAbiMaxBuffers indirect buffers; while the kernel's ring has no room (kIOReturnBusy, as msm
   * waits for ring space) it waits for this client's oldest job, or yields when none is in flight. */
  static VkResult
-@@ -3121,7 +3199,8 @@
+@@ -3121,7 +3205,7 @@
                      unsigned count, uint32_t *fence)
  {
     struct tu_device *dev = queue->device;
 -   NativeAdrenoAbiSubmit req = {};
-+   NativeAdrenoAbiSubmitPins wire = {};
-+   auto &req = wire.commands.base;
++   NativeAdrenoSubmitCommands req = {};
     req.buffer_count = count;
     req.queue = 0;
     for (unsigned i = 0; i < count; i++)
-@@ -3135,13 +3214,17 @@
+@@ -3135,13 +3219,17 @@
  #endif
     for (;;) {
        NativeAdrenoAbiSubmitReply reply = {};
 -      kern_return_t kr = dw_call(NativeAdrenoMethodSubmit, &req, sizeof(req), &reply, sizeof(reply));
-+      kern_return_t kr = darwin_submit_call(wire, &reply);
++      kern_return_t kr = darwin_submit_call(req, &reply);
        if (kr == KERN_SUCCESS) {
           if (!reply.fence || reply.fence > UINT32_MAX)
              return vk_device_set_lost(&dev->vk, "submit returned an invalid fence");
@@ -210,7 +216,7 @@ The executable IB capacity still bounds each GEM/NativeAdreno job.
        if (kr != kIOReturnBusy)
           return vk_device_set_lost(&dev->vk, "submit failed: 0x%x", kr);
 
-@@ -3187,8 +3270,15 @@
+@@ -3187,8 +3275,15 @@
           unsigned count = MIN2(total - at, (unsigned)NativeAdrenoAbiMaxBuffers);
           uint32_t chunk_fence = 0;
           VkResult result = darwin_submit_chunk(queue, all + at, count, &chunk_fence);
@@ -229,7 +235,16 @@ The executable IB capacity still bounds each GEM/NativeAdreno job.
           pthread_mutex_unlock(&dw.lock);
 --- a/src/freedreno/vulkan/tu_knl_darwin_virtgpu.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin_virtgpu.cc
-@@ -676,11 +676,18 @@
+@@ -435,7 +435,7 @@
+ }
+ 
+ static kern_return_t
+-dwv_submit(const NativeAdrenoAbiSubmit *req, NativeAdrenoAbiSubmitReply *reply)
++dwv_submit(const NativeAdrenoSubmitCommands *req, NativeAdrenoAbiSubmitReply *reply)
+ {
+    if (!req->buffer_count || req->buffer_count > NativeAdrenoAbiMaxBuffers)
+       return kIOReturnBadArgument;
+@@ -676,11 +676,24 @@
           *bo = (struct dwv_bo){};
        break;
     }
@@ -238,16 +253,22 @@ The executable IB capacity still bounds each GEM/NativeAdreno job.
 -              ? dwv_submit((const NativeAdrenoAbiSubmit *)in, (NativeAdrenoAbiSubmitReply *)out)
 -              : kIOReturnBadArgument;
 -      break;
-+   case NativeAdrenoMethodSubmitPins: {
-+      const auto *wire = static_cast<const NativeAdrenoAbiSubmitPins *>(in);
-+      if (in_size != sizeof(*wire) || out_size != sizeof(NativeAdrenoAbiSubmitReply)) {
++   case NativeAdrenoMethodSubmitJob: {
++      // GEM_SUBMIT holds the executable BOs itself. Pins, transient charges and the surface manifest are PianoA830 residency
++      // and fencing, which darwin_submit_call never sends to this transport.
++      NativeAdrenoAbiSubmitJob head;
++      uint64_t pins_offset;
++      if (!NativeAdrenoSubmitJobLayout(in, in_size, head, pins_offset) || out_size != sizeof(NativeAdrenoAbiSubmitReply)) {
 +         kr = kIOReturnBadArgument;
 +         break;
 +      }
-+      // The virtgpu producer supplies executable BOs to GEM_SUBMIT directly.
-+      // Additional native residency handles are used only on PianoA830.
-+      kr = wire->commands.base.pin_count ? kIOReturnUnsupported :
-+         dwv_submit(&wire->commands.base, (NativeAdrenoAbiSubmitReply *)out);
++      if (head.pin_count || head.access_count || head.transient_bytes) {
++         kr = kIOReturnUnsupported;
++         break;
++      }
++      NativeAdrenoSubmitCommands commands;
++      NativeAdrenoDecodeSubmitJob(in, head, commands);
++      kr = dwv_submit(&commands, (NativeAdrenoAbiSubmitReply *)out);
 +      break;
 +   }
     case NativeAdrenoMethodSetMetadata: {

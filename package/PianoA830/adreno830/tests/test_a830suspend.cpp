@@ -112,9 +112,9 @@ static void runFor(unsigned ms)
 }
 
 static const std::vector<std::string> kFullEntry={"oobSet","irq:01:off","oobClear","hfi:33:ffff0002:00000002","rsccSleep",
-                                                  "irq:3f:off","cxPowerOff"};
+                                                  "irq:27:off","cxPowerOff"};
 static const std::vector<std::string> kFullWake={"cxPowerOn","smmuRestore","cxTimerSeed","gmuStart","cpStart","secureResume",
-                                                 "irq:3f:on"};
+                                                 "irq:27:on"};
 
 static void testFromP0()
 {
@@ -209,7 +209,7 @@ static void testFromSlumber()
     CHECK(gPower.phase()==A830PowerSlumber && gPower.cxOn());
     gOps.calls.clear();
     CHECK(gPower.suspend(500000,&info)==kIOReturnSuccess && !info.alreadyAsleep && !gPower.cxOn());
-    std::vector<std::string> expected={"gmuStart","cpStart","secureResume","irq:3f:on"};
+    std::vector<std::string> expected={"gmuStart","cpStart","secureResume","irq:27:on"};
     expected.insert(expected.end(),kFullEntry.begin(),kFullEntry.end());
     CHECK(gOps.calls==expected);
     /* A failed wake at the resume: the recovery, as for any wake. */

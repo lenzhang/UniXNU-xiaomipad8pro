@@ -67,21 +67,19 @@ IOReturn NativeAdrenoClient::freeBo(uint64_t handle)
         sizeof(request),nullptr,0);
 }
 IOReturn NativeAdrenoClient::submit(const NativeAdrenoAbiSubmitBuffer *buffers,size_t count,
-    uint64_t wait_fence,uint64_t wait_timeout_ns,uint64_t *fence,uint64_t queue)
+    uint64_t wait_fence,uint64_t transient_bytes,uint64_t *fence,uint64_t queue)
 {
     if(!fence)return kIOReturnBadArgument;*fence=0;
     if(!open_)return kIOReturnNotReady;
     if(!buffers || !count || count>NativeAdrenoAbiMaxBuffers)return kIOReturnBadArgument;
-    NativeAdrenoAbiSubmitPins wire{};
-    auto &request=wire.commands.base;
-    request.buffer_count=(uint32_t)count;
-    request.queue=queue;
-    request.wait_fence=wait_fence;
-    request.wait_timeout_ns=wait_timeout_ns;
-    for(size_t i=0;i<count;++i)request.buffers[i]=buffers[i];
+    /* The record: its header and the IBs, no manifest and no pins (the job holds its IBs). */
+    uint8_t wire[NativeAdrenoAbiSubmitJobHeaderBytes+NativeAdrenoAbiMaxBuffers*sizeof(NativeAdrenoAbiSubmitBuffer)];
+    const NativeAdrenoAbiSubmitJob head{(uint32_t)count,0,0,0,queue,wait_fence,transient_bytes,0};
+    memcpy(wire,&head,sizeof(head));
+    memcpy(wire+sizeof(head),buffers,count*sizeof(*buffers));
     NativeAdrenoAbiSubmitReply reply{};
-    const IOReturn status=transport_.call(transport_.cookie,NativeAdrenoMethodSubmitPins,
-        &wire,sizeof(wire),&reply,sizeof(reply));
+    const IOReturn status=transport_.call(transport_.cookie,NativeAdrenoMethodSubmitJob,
+        wire,(size_t)NativeAdrenoAbiSubmitJobBytes((uint32_t)count,0,0),&reply,sizeof(reply));
     if(!status)*fence=reply.fence;
     return status;
 }

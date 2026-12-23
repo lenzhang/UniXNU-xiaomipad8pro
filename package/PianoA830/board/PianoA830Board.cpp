@@ -10,7 +10,7 @@
 //    S_N) with the diagnostic overlay rows (piano-gpu-status=2) unless told otherwise;
 //  - the SoC id: piano's boot DT names SoC 639 and the stock DT lists 618 and 639 (the 13T measured 618); the SMEM socinfo value is
 //    read first (the same two SMEM ranges S0 reads) and taken when it is one of the DT's SoCs, so S0's identity check stays a check;
-//  - started from the native kext's thread (PianoA830.cpp), not from Stage7Probe; pagani-gpu-async has no meaning here.
+//  - started from the native kext's thread (PianoA830.cpp).
 #include "../../include/PianoDriverDefaults.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
@@ -31,6 +31,7 @@
 #include "PianoLlccAudit.h"
 #include <PianoGpuAndroidPreset.h>
 #include <PianoRpmhIrqOnly.h>
+#include "../../common/PianoIrq.h"
 
 // The images of the generated firmware source (strong), or the driver's weak zero-length defaults without firmware.
 extern "C" const uint8_t native_adreno_firmware_image[], native_adreno_sqe_firmware_image[], native_adreno_aqe_firmware_image[],
@@ -41,6 +42,21 @@ extern "C" const uint64_t native_adreno_firmware_image_size, native_adreno_sqe_f
 namespace {
 Adreno830Board board;
 unsigned runLevel;
+uintptr_t smmuGicd;
+
+bool prepareSmmuIrqs()
+{
+  if (!smmuGicd) smmuGicd = pianoirq::mapDevice(pianoirq::kGicd, pianoirq::kGicdBytes);
+  return smmuGicd != 0;
+}
+
+IOReturn setSmmuIrq(uint32_t intid, bool enable)
+{
+  const uint32_t reg = enable ? 0x100 + 4 * (intid / 32) : pianoirq::gicdIcenabler(intid);
+  pianoirq::wr32(smmuGicd + reg, pianoirq::gicdBit(intid));
+  pianoirq::dsb();
+  return kIOReturnSuccess;
+}
 
 static_assert(PIANO_GPU_IRQ_SMMU_CB_COUNT == 4 && PIANO_GPU_DDR_KBPS_COUNT <= 255 && PIANO_GPU_CNOC_LEVELS_COUNT == 2 &&
                   PIANO_GPU_GMU_KHZ_COUNT == 2 && PIANO_GPU_GMU_VLVL_COUNT == 2 && PIANO_GPU_BIN_COUNT == Adreno830BinCount &&
@@ -113,6 +129,8 @@ void fillBoard(Adreno830Board *b)
   b->irq_smmu_global = PIANO_GPU_IRQ_SMMU_GLOBAL;
   const uint32_t banks[] = PIANO_GPU_IRQ_SMMU_CB;
   for (unsigned i = 0; i < 4; ++i) b->irq_smmu_cb[i] = banks[i];
+  b->prepare_smmu_irqs = prepareSmmuIrqs;
+  b->set_smmu_irq = setSmmuIrq;
   b->irq_scm_waitq = PIANO_GPU_IRQ_SCM_WAITQ;
   b->sid_gpu = PIANO_GPU_SID_GPU;
   b->sid_lpac = PIANO_GPU_SID_LPAC;

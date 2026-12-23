@@ -20,7 +20,7 @@ enum A830Reason : uint16_t {
     A830ReasonHang,A830ReasonIrqWiring,A830ReasonPublish,A830ReasonStopped,
     A830ReasonGmuHostResource,   /* 22: the GMU asked for a host resource (F2H MEM_ALLOC / CNTR_REGISTER), unsupported in RB mode */
     A830ReasonIrqStorm,          /* 23: an interrupt was turned off by the storm guard (run-time event, see irq_off) */
-    A830ReasonUnsupported,       /* 24: a boot argument asks for what this build does not have (pagani-gpu-hwsched=1) */
+    A830ReasonUnsupported,       /* 24: unsupported operation */
     A830ReasonCount
 };
 enum : uint32_t {Adreno830StatusMagic=0x41383330 /* 'A830' */,Adreno830StatusVersion=1};

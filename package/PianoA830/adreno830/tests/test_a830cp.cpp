@@ -131,10 +131,9 @@ int fenceStatus(void *,int,uint32_t *status) {*status=0;return 0;}
 A830CpIo cpio{&m,write32,read32,barrier,sleepUs,delayUs,now,lock,unlock};
 NativeAdrenoRingIo ringio{&m,write32,read32,barrier,&m,fenceStatus,nullptr};
 NativeAdrenoRingCache wc{&m,nullptr,nullptr};
-struct Smmu {unsigned routes=0,sticky=0;IOReturn result=kIOReturnSuccess;uint32_t s2cr=0x300;} smmu;
+struct Smmu {unsigned routes=0;IOReturn result=kIOReturnSuccess;uint32_t s2cr=0x300;} smmu;
 IOReturn lpacRoute(void *cookie,uint32_t *readback) {CHECK(cookie==&smmu);++smmu.routes;*readback=smmu.s2cr;return smmu.result;}
-void recordSticky(void *cookie) {CHECK(cookie==&smmu);++smmu.sticky;}
-A830CpSmmu smmuCheck{&smmu,lpacRoute,recordSticky};
+A830CpSmmu smmuCheck{&smmu,lpacRoute};
 /* The annibale hooks: sGFSR (gfsr, plus `appear` once the SQE runs) and the GMU side; never called under the MMIO lock. */
 struct Health {uint32_t gfsr=0,appear=0;int gmu=0;bool failRead=false;unsigned gfsrReads=0,gmuCalls=0;} health;
 int globalFaultHook(void *cookie,uint32_t *sgfsr)
@@ -351,7 +350,7 @@ int main()
         m.writes.clear();
         uint32_t fence=0;
         CHECK(cp.startCp(0x301000,&fence)==kIOReturnSuccess && fence==10);
-        CHECK(smmu.routes==1 && smmu.sticky==1 && cp.record().lpac_route==0x300);
+        CHECK(smmu.routes==1 && cp.record().lpac_route==0x300);
         CHECK(m.writes[0].reg==0x815 && m.writes[0].value==1 && cp.record().sqe_cntl_readback==0);
         CHECK(m.writes[1].reg==0x807 && m.writes[1].value==10 && m.writes.size()==2);
         CHECK(((ringMem[0]>>16)&0x7fu)==0x17 && (ringMem[0]&0x3fffu)==1 && ringMem[1]==0x08000000);
@@ -403,7 +402,7 @@ int main()
         CHECK(cp.exitSecure(A830_T_CP_IDLE_US)==kIOReturnSuccess && cp.record().secure_exits==2);
         ++cases;
     }
-    /* The only start gate is the LPAC route: refused before the SQE starts; sticky SMMU status never blocks. */
+    /* The only start gate is the LPAC route: refused before the SQE starts. */
     {
         reset();NativeAdrenoRing r;A830Cp cp;
         CHECK(attachRing(r)==kIOReturnSuccess && cp.attach(&cpio,&r,&smmuCheck)==kIOReturnSuccess);
@@ -414,7 +413,7 @@ int main()
         for(auto &w:m.writes)CHECK(w.reg!=0x815 && w.reg!=0x807);
         smmu.result=kIOReturnSuccess;smmu.s2cr=0x300;
         cp.setHealth(&healthHooks);   /* the design never calls the annibale hooks */
-        CHECK(cp.startCp(0x301000,&fence)==kIOReturnSuccess && fence==10 && smmu.sticky==2);
+        CHECK(cp.startCp(0x301000,&fence)==kIOReturnSuccess && fence==10);
         CHECK(health.gfsrReads==0 && health.gmuCalls==0 && cp.record().sgfsr_before==0 && cp.record().sgfsr_after==0);
         CHECK(cp.startCp(0x301000,&fence)==kIOReturnNotReady);   /* CP_ME_INIT only on a fresh ring */
         ++cases;

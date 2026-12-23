@@ -33,9 +33,14 @@ static NAMDirectBuffer* importSurface(id<MTLDevice> device, IOSurfaceRef surface
     buffer.length = allocation;
     [buffer setIosurface:surface];
     {
-        std::lock_guard lock(gDirectDeviceState->surfaceMutex);
+        auto& state = *gDirectDeviceState;
+        std::lock_guard lock(state.surfaceMutex);
         auto key = std::tuple{IOSurfaceGetID(surface), uintptr_t(address), allocation};
-        auto& cached = gDirectDeviceState->surfaceImports[key];
+        auto& imports = state.surfaceImports;
+        const auto [entry, inserted] = imports.try_emplace(key);
+        if (inserted)
+            state.surfaceImportCount.store(imports.size(), std::memory_order_relaxed);
+        auto& cached = entry->second;
         buffer->backing = cached.lock();
         if (!buffer->backing) {
             // An import keeps the surface alive (CFRetain) but does not mark it in use: surface pools (WindowServer's
@@ -65,11 +70,13 @@ static NAMDirectBuffer* importSurface(id<MTLDevice> device, IOSurfaceRef surface
             });
             buffer->backing = tryImportMetal(address, allocation, IOSurfaceGetID(surface), std::move(owner), error);
             if (!buffer->backing) {
-                gDirectDeviceState->surfaceImports.erase(key);
+                imports.erase(entry);
+                state.surfaceImportCount.store(imports.size(), std::memory_order_relaxed);
                 return nil;
             }
             cached = buffer->backing;
-            std::erase_if(gDirectDeviceState->surfaceImports, [](const auto& entry) { return entry.second.expired(); });
+            std::erase_if(imports, [](const auto& item) { return item.second.expired(); });
+            state.surfaceImportCount.store(imports.size(), std::memory_order_relaxed);
         }
     }
     return buffer;

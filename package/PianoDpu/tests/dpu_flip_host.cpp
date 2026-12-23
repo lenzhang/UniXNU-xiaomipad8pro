@@ -10,7 +10,7 @@
 //   - time: a simulated clock with a frame every 8333 us; the vsync interrupt (when live) runs the SPI handler at a frame start.
 // The tests: the table layout and its descriptors (stage 1 and 2), the window mapping and its guard, the bank plan for every route
 // and bank kind, the in-place enable and its undo (readback refusals, a stuck TLB sync, a fault during the watch), the take-over of
-// a bank the boot loader translates, the four ladder steps, the flip service (windows, LRU, TLB invalidation, refusals, the clean
+// a bank the boot loader translates, flip startup, the flip service (windows, LRU, TLB invalidation, refusals, the clean
 // policy, the alpha bit, multirect), the safety reverts (missed latch, fault, underrun, the watch), the interrupt (service, misses),
 // the rate-limited summary.
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. dpu_flip_host.cpp -o /tmp/dpu_flip_host && /tmp/dpu_flip_host
@@ -505,8 +505,7 @@ struct HostHw {
   unsigned misses = 0, handled = 0, strays = 0;
   uint32_t gen = 0, armed = 0, sticky = 0;
   std::vector<std::string> notes;
-  bool verbose = false, allocFails = false;
-  FakeSurface testBuf{0x900000000ull, 2136ull * 12800};   // region1 below the old window base: managed
+  bool allocFails = false;
   FakeSurface testGlyph{testram::kTopPage, 65536};        // the 24 GB top fixture page: managed
   int liveCookies = 0;
   unsigned readOnlyPrepares = 0;
@@ -701,14 +700,13 @@ struct HostHw {
     --liveCookies;
     delete c;
   }
-  bool testBuffer(uint64_t *pages, unsigned max, unsigned *count, void **cookie, bool cursor = false)
+  bool cursorTestBuffer(uint64_t *pages, unsigned max, unsigned *count, void **cookie)
   {
-    auto &buffer = cursor ? testGlyph : testBuf;
-    if (buffer.pages.size() > max) return false;
-    for (size_t i = 0; i < buffer.pages.size(); ++i) pages[i] = buffer.pages[i];
-    *count = unsigned(buffer.pages.size());
-    *cookie = new Cookie{&buffer, false};
-    ++buffer.refs;
+    if (testGlyph.pages.size() > max) return false;
+    for (size_t i = 0; i < testGlyph.pages.size(); ++i) pages[i] = testGlyph.pages[i];
+    *count = unsigned(testGlyph.pages.size());
+    *cookie = new Cookie{&testGlyph, false};
+    ++testGlyph.refs;
     ++liveCookies;
     return true;
   }
@@ -720,7 +718,6 @@ struct HostHw {
     vsnprintf(line, sizeof line, fmt, ap);
     va_end(ap);
     notes.push_back(line);
-    if (verbose) std::printf("PianoDpu: %s\n", line);
   }
   bool said(const char *needle) const
   {
@@ -750,13 +747,10 @@ struct Rig {
     m = surveySmmu(2, [&](uint32_t off) { return smmu.rd(off); });
     smmu.writes.clear();
     dpu.writes.clear();
-    f.cfg.holdMs = 100;
-    f.cfg.minuteMs = 1000;
   }
   bool ready(bool identity = false)
   {
-    f.cfg.level = 4;
-    return f.ladder(s, m, identity) && f.state == State::ready;
+    return f.startServing(s, m, identity) && f.state == State::ready;
   }
 };
 
@@ -1057,14 +1051,13 @@ static void testBankOn()
   CHECK(q.dpu.lastFetch[0] == kSplash && q.smmu.onlyBankWrites());
 }
 
-static void testLadder()
+static void testStartup()
 {
-  {   // step 1: three reflushes, interrupt
+  {   // one boot reflush before taking over the SMMU bank
     Rig r;
-    r.f.cfg.level = 1;
-    CHECK(r.f.ladder(r.s, r.m, false));
-    CHECK(r.hw.said("flip 1: reflush 3/3") && r.hw.said("B1b step 1 passed") && r.hw.handled >= 3 && r.hw.strays == 0);
-    CHECK(r.f.state == State::off && r.dpu.flushWrites == 3 && r.smmu.writes.empty());
+    CHECK(r.f.startServing(r.s, r.m, false));
+    CHECK(r.hw.said("flip 1: reflush 1/1") && r.hw.handled >= 1 && r.hw.strays == 0);
+    CHECK(r.f.state == State::ready && r.dpu.flushWrites == 1 && r.smmu.onlyBankWrites());
     // Only the pipes' address/stride/format, the CTL flush and the interrupt enable/clear were written, all pipe values as found.
     std::set<uint64_t> allowed = {DpuModel::kFlush, kMdp + kTopIntrEn, kMdp + kTopIntrClear};
     for (unsigned v = 0; v < 2; ++v)
@@ -1082,81 +1075,38 @@ static void testLadder()
   }
   {   // polled
     Rig r;
-    r.f.cfg.level = 1;
     r.f.cfg.irq = false;
     r.hw.irq = false;
-    CHECK(r.f.ladder(r.s, r.m, false) && r.hw.handled == 0);
+    CHECK(r.f.startServing(r.s, r.m, false) && r.hw.handled == 0);
   }
   {   // a flush that never latches: failed, nothing more
     Rig r;
-    r.f.cfg.level = 4;
     r.dpu.latchNever = true;
-    CHECK(!r.f.ladder(r.s, r.m, false) && r.f.state == State::failed && r.hw.said("did NOT latch") && r.smmu.writes.empty());
+    CHECK(!r.f.startServing(r.s, r.m, false) && r.f.state == State::failed && r.hw.said("did NOT latch") && r.smmu.writes.empty());
   }
   {   // an underrun before any flip: stopped
     Rig r;
-    r.f.cfg.level = 1;
     r.dpu.underrunNext = true;
-    CHECK(!r.f.ladder(r.s, r.m, false) && r.hw.said("an underrun before any flip"));
+    CHECK(!r.f.startServing(r.s, r.m, false) && r.hw.said("an underrun before any flip"));
     Rig q;
-    q.f.cfg.level = 1;
     q.f.cfg.underrun = false;
     q.dpu.underrunNext = true;
-    CHECK(q.f.ladder(q.s, q.m, false));
+    CHECK(q.f.startServing(q.s, q.m, false));
   }
   {   // another block holds the MDSS line: no interrupt wanted
     Rig r;
     r.dpu.mdssOther = 1u << 4;
-    r.f.cfg.level = 1;
-    CHECK(r.f.ladder(r.s, r.m, false) && !r.f.interruptWanted() && !r.hw.attached && r.hw.handled == 0);
+    CHECK(r.f.startServing(r.s, r.m, false) && !r.f.interruptWanted() && !r.hw.attached && r.hw.handled == 0);
     CHECK(r.hw.said("another block holds the line"));
   }
   {   // the status does not latch with its enable off: underruns enabled to latch
     Rig r;
     r.dpu.rawLatch = false;
-    r.f.cfg.level = 1;
     r.hw.irq = false;
     r.f.cfg.irq = false;
     CHECK(r.f.setup(r.s) && !r.f.rawLatch && r.f.baseEn == kUnderrunBits && r.dpu.en == kUnderrunBits);
   }
-  {   // step 2: 64 rows lower while held, then back; the addresses as found at the end
-    Rig r;
-    r.f.cfg.level = 2;
-    r.f.cfg.holdMs = 100;
-    CHECK(r.f.ladder(r.s, r.m, false) && r.hw.said("B1b step 2 passed"));
-    CHECK(r.hw.said("address fc8c8000"));   // 0xfc800000 + 64 * 12800
-    CHECK(r.dpu.act(0, kSrc0Addr) == uint32_t(kSplash) && r.dpu.act(1, kSrc0Addr) == uint32_t(kSplash) && r.smmu.writes.empty());
-  }
-  {   // step 3: the test pattern through window 0, then the bank as found
-    Rig r;
-    r.f.cfg.level = 3;
-    r.f.cfg.holdMs = 100;
-    r.f.cfg.minuteMs = 2000;
-    std::vector<uint64_t> shown;
-    CHECK(r.f.ladder(r.s, r.m, false) && r.hw.said("B1b step 3 passed"));
-    CHECK(r.hw.testBuf.refs == 0 && r.hw.liveCookies == 0);
-    CHECK(r.smmu.rd(r.smmu.cb()) == 0xe0 && r.smmu.rd(r.smmu.cb() + sm::kTtbr0Lo) == 0x12345000 && r.smmu.onlyBankWrites());
-    CHECK(r.dpu.act(0, kSrc0Addr) == uint32_t(kSplash) && r.dpu.lastFetch[0] == kSplash);
-  }
-  {   // step 3, the pattern on the panel: what the DPU fetched is the buffer's pages
-    Rig r;
-    r.f.cfg.level = 3;
-    CHECK(r.f.setup(r.s) && r.f.smmuStart(r.m, false));
-    unsigned count = 0;
-    void *cookie = nullptr;
-    CHECK(r.hw.testBuffer(r.f.pages, sm::kSlotPages, &count, &cookie));
-    const char *why = nullptr;
-    CHECK(r.f.mapPages(0, count, &why));
-    CHECK(r.f.flushTo(Target{sm::slotIova(0), kSplashStride, true}).ok);
-    r.hw.advance(9000);
-    const auto &tp = r.hw.testBuf.pages;
-    CHECK(r.dpu.lastFetch.size() == 4 && r.dpu.lastFetch[0] == tp[0] && r.dpu.lastFetch[2] == tp[1] + 6400 % 4096);
-    CHECK(r.dpu.lastFetch[3] == tp.back() + 4095 && !(r.smmu.rd(r.smmu.cb() + sm::kFsr) & sm::kFsrFaults));
-    CHECK(r.dpu.act(0, kSrcFormat) == 0x000236ffu);   // alpha cleared on a surface
-    CHECK(r.f.flushTo(Target{}).ok && r.dpu.act(0, kSrcFormat) == 0x000237ffu);
-    r.hw.surfaceRelease(cookie);
-  }
-  {   // step 4 refused: tables not allocatable, bank changed since the survey
+  {   // startup refused: tables not allocatable, bank changed since the survey
     Rig r;
     r.hw.allocFails = true;
     CHECK(!r.ready() && r.f.state == State::failed && r.hw.said("no memory for the tables"));
@@ -1525,8 +1475,7 @@ static void testVariants()
   {   // the flush override
     Rig r;
     r.f.cfg.flush = 0x20003;
-    r.f.cfg.level = 1;
-    CHECK(r.f.ladder(r.s, r.m, false) && r.f.path.flushMask == 0x20003);
+    CHECK(r.f.startServing(r.s, r.m, false) && r.f.path.flushMask == 0x20003);
   }
   {   // not flippable: command mode, no splash pipe, an RGBA format
     Rig r;
@@ -2330,7 +2279,7 @@ static void testCadence()
   CHECK(off.f.cad.flips == 0 && !off.hw.said("cadence "));
 }
 
-// piano-dpu-flip-ring: one record per latched new surface, none for a reshow or a refused flip, nothing without slots.
+// The flip ring has one record per latched new surface, none for a reshow or a refused flip, nothing without slots.
 static void testFlipRing()
 {
   Rig r;
@@ -3009,7 +2958,7 @@ static void testModeQuarantineHoldsScanout()
     CHECK(r.f.request(next) == kPianoDpuFlipIndeterminate);
     CHECK(r.f.request(boot) == kPianoDpuFlipIndeterminate);
     CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipIndeterminate);
-    CHECK(!r.f.ladder(r.s, r.m, false));
+    CHECK(!r.f.startServing(r.s, r.m, false));
     CHECK(r.f.slots.shown == shown && r.f.slots.pending == pending && flip::sameTarget(before, r.f.current));
     CHECK(r.dpu.writes.size() == dpuWrites && r.smmu.writes.size() == smmuWrites);
     CHECK(a.refs == 1 && (direct ? a.lease.references == 1 && b.refs == 1 && b.lease.references == 1 : !b.refs));
@@ -3145,6 +3094,17 @@ static void testDirectCursor()
   CHECK(r.dpu.act(overlay::kCursorPipe, kOutXy) == move.y * 65536u + move.x);
   CHECK(r.dpu.act(overlay::kCursorPipe, kSrc0Addr) == glyphIova && r.f.directBusy());
 
+  CHECK(r.f.requestCursor(show, true) == R::shown && show.moved);
+  CHECK(!(r.f.directFlush & overlay::kCursorFlush));
+  expectFlush(r.f.directFlush, [&] {
+    CHECK(r.f.requestDirect(shadow, nullptr, true) == kPianoDpuFlipShown);
+  });
+  checkCursorStage(r, true);
+  CHECK(!r.f.directBusy() && !a.refs && !a.lease.references && glyph.refs == 1);
+  CHECK(r.dpu.lastFetch.size() == 6 && r.dpu.lastFetch.front() == kSplash && r.dpu.lastFetch[4] == glyph.pages[0]);
+  CHECK(r.f.requestCursor(move, true) == R::shown && move.moved);
+  CHECK(r.f.requestDirect(qa, &move) == kPianoDpuFlipShown);
+
   const unsigned flushes = r.dpu.flushWrites;
   r.f.cfg.yuv = r.f.cfg.scaler = true;
   PianoDpuVideoRequest video{};
@@ -3199,6 +3159,7 @@ static void testDirectCursor()
   checkCursorStage(r, false);
   CHECK(!r.f.directBusy() && !a.refs && !a.lease.references && !b.refs && !b.lease.references);
   CHECK(r.dpu.lastFetch.size() == 4 && r.dpu.lastFetch.front() == kSplash);
+
   r.f.revert("model done");
   CHECK(!glyph.refs && !r.hw.liveCookies);
   std::puts("PianoDpu direct cursor: one CTL flush, cursor-only moves, size fallback, and confirmed lease retirement");
@@ -3337,6 +3298,17 @@ static void testCursorPositionOnly()
   refuse(move, R::mapping);   // wake needs a normally ordered show before it can move
   CHECK(r.f.requestCursor(show) == R::shown);
   CHECK(r.f.requestCursor(move, true) == R::shown && move.moved);
+
+  FakeSurface base(testram::kRegion1Page, kSplashStride * kPanelHeight);
+  move.flipFrame = move.producerComplete = true;
+  move.frame = req(&base);
+  CHECK(r.f.requestCursor(move) == R::shown);
+  auto shadow = req(nullptr);
+  CHECK(r.f.request(shadow, false, true) == kPianoDpuFlipShown);
+  CHECK(shadow.flushMask == (overlay::flushBit(0) | overlay::flushBit(1)) && r.f.cursorVisible());
+  checkCursorStage(r, true);
+  CHECK(r.dpu.lastFetch.size() == 6 && r.dpu.lastFetch.front() == kSplash && r.dpu.lastFetch[4] == glyph.pages[0]);
+  CHECK(r.f.requestCursor(show, true) == R::shown && show.moved);
   r.f.revert("model done");
   CHECK(!glyph.refs && !other.refs && !r.hw.liveCookies);
   std::puts("PianoDpu DMA4 hold bypass: position and flush only, image and clipping guards, late latch, mode and wake");
@@ -4109,8 +4081,9 @@ static void testCursorAsyncNoVblankStarvation()
     CHECK(!glyph.refs && !r.hw.liveCookies);
   }
 
-  // 7. 6 s drag at 120 Hz cursor + 60 Hz base AND 120 Hz cursor + 120 Hz base:
-  //    base latches >= 95% of submitted within 6.0 s (720 VBlanks), cursor active coords keep up.
+  // 7. 6 s drag at 120 Hz cursor with 60 and 120 Hz base. At +700 us the
+  //    cursor can arm without blocking; a base arriving at +1100 us can
+  //    still add VIG0/VIG1 to pending DMA4 for the very next edge.
   for (unsigned baseHz : {60u, 120u}) {
     Rig r;
     CHECK(readyCursor(r));
@@ -4129,24 +4102,33 @@ static void testCursorAsyncNoVblankStarvation()
     const uint32_t framesBefore = r.dpu.frameCount;
     unsigned submitted = 0, cursorMatched = 0;
     for (unsigned tick = 0; tick < kTicks; ++tick) {
+      const uint64_t nextEdge = r.hw.nextFrame;
+      const uint32_t frame = r.dpu.frameCount;
+      const uint64_t cursorAt = nextEdge - r.hw.frameUs + 700;
+      CHECK(r.hw.nowUs() <= cursorAt);
+      if (r.hw.nowUs() > cursorAt) break;
+      r.hw.advance(cursorAt - r.hw.nowUs());
       const int32_t cx = 100 + int32_t(tick % 1000);
       const int32_t cy = 200 + int32_t(tick % 800);
       auto mv = cursorReq(&glyph, cx, cy);
-      CHECK(r.f.requestCursor(mv) == R::shown);
+      CHECK(r.f.requestCursor(mv, true) == R::shown && r.dpu.pendingFlush == overlay::kCursorFlush);
+      CHECK(r.dpu.frameCount == frame);
       const bool doBase = baseHz == 120u ? true : (tick % 2u == 0u);
       if (doBase) {
         ++submitted;
+        r.hw.advance(400);
         auto q = req(ring[(tick + 1) % 3]);
         CHECK(r.f.request(q) == kPianoDpuFlipShown);
+        CHECK(!r.dpu.lastFetch.empty() && r.dpu.lastFetch.front() == ring[(tick + 1) % 3]->pages[0]);
       } else {
-        r.hw.advance(r.hw.frameUs);
+        r.hw.advance(nextEdge - r.hw.nowUs());
       }
+      CHECK(r.dpu.frameCount == frame + 1 && r.dpu.pendingFlush == 0);
       if (r.dpu.act(8, kOutXy) == pack(cy, cx)) ++cursorMatched;
     }
     const uint64_t baseLatched = r.f.st.flips - flipsBefore;
     const uint32_t elapsedFrames = r.dpu.frameCount - framesBefore;
-    CHECK(baseLatched * 100 >= uint64_t(submitted) * 95);
-    CHECK(elapsedFrames <= kTicks + 2);
+    CHECK(baseLatched == submitted && elapsedFrames == kTicks);
     CHECK(cursorMatched == kTicks);
     r.f.revert("model done");
     CHECK(!s0.refs && !s1.refs && !s2.refs && !glyph.refs && !r.hw.liveCookies);
@@ -5012,32 +4994,12 @@ int main(int argc, char **argv)
     std::printf("bgra-session-writes %016llx\n", (unsigned long long)bgraSessionHash(false));
     return failures != 0;
   }
-  if (argc > 1) {   // dpu_flip_host N: step N against the model, its log lines as the kernel prints them (docs/drivers/dpu.md §8)
-    Rig r;
-    r.hw.verbose = true;
-    r.hw.attachIrq();
-    r.f.cfg.level = unsigned(argv[1][0] - '0');
-    r.f.cfg.holdMs = 2000;
-    r.f.cfg.minuteMs = 60000;
-    r.f.ladder(r.s, r.m, false);
-    if (r.f.cfg.level == 4) {
-      FakeSurface a(0x8d0000000ull, 2136ull * 12800);
-      PianoDpuFlipRequest q = req(&a);
-      r.f.request(q);
-      r.hw.advance(61000000);
-      q = req(nullptr);
-      r.f.request(q);
-      q = req(&a, 12800, 0x52476841);
-      r.f.request(q);
-    }
-    return 0;
-  }
   testTables();
   testSlotClockWrap();
   testPlan();
   testEnable();
   testBankOn();
-  testLadder();
+  testStartup();
   testService();
   testClean();
   testCleanGeneration();

@@ -95,7 +95,7 @@ static void testSlumberSequence()
     CHECK(gPower.phase()==A830PowerSlumber);
     /* Exact order of S2..S10. */
     const std::vector<std::string> expected={"oobSet","irq:01:off","oobClear","hfi:33:ffff0002:00000002","rsccSleep",
-                                             "irq:3f:off","cxPowerOff"};
+                                             "irq:27:off","cxPowerOff"};
     CHECK(gOps.calls==expected);
     const long mask=gHw.writeAt(A830PowerWinGpu,G(A8XX_RBBM_INT_0_MASK),0);
     const long counter=gHw.writeAt(A830PowerWinGmu,M(A8XX_GMUCX_POWER_COUNTER_ENABLE),0);
@@ -127,7 +127,7 @@ static void testSlumberSequence()
     gPower.setWakeTargets(6,4,7,6);
     gOps.lastSubmitted=gOps.retired=41;
     CHECK(gPower.acquire()==kIOReturnSuccess && gPower.phase()==A830PowerActive && gPower.holders()==1);
-    const std::vector<std::string> wake={"cxPowerOn","smmuRestore","cxTimerSeed","gmuStart","cpStart","secureResume","irq:3f:on"};
+    const std::vector<std::string> wake={"cxPowerOn","smmuRestore","cxTimerSeed","gmuStart","cpStart","secureResume","irq:27:on"};
     CHECK(gOps.calls==wake);
     CHECK(gOps.lastArgs.level==6 && gOps.lastArgs.bus==4 && gOps.lastArgs.rsccWake && gOps.lastArgs.cxLost &&
           !gOps.lastArgs.ifpc && gOps.fence==41);
@@ -347,7 +347,7 @@ static void testAnnibale()
     runFor(300);
     CHECK(gPower.phase()==A830PowerSlumber && gOps.oobDepth==0);
     const std::vector<std::string> expected={"oobSet","irq:01:off","oobClear","oobClear","hfi:33:ffff0002:00000002","rsccSleep",
-                                             "irq:3f:off","cxPowerOff"};
+                                             "irq:27:off","cxPowerOff"};
     CHECK(gOps.calls==expected);
     /* The wake is the design's: the bring-up operations set it again (gmuStart), resume keeps it (not modelled here). */
     gOps.calls.clear();

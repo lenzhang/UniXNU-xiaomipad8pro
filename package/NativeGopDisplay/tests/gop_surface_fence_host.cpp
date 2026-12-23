@@ -2,7 +2,7 @@
 // Build: c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. gop_surface_fence_host.cpp -o /tmp/gop_surface_fence_host && /tmp/gop_surface_fence_host
 //
 // The per-surface GPU fence (NativeAdrenoSurfaceFence.h) as the display uses it: a model of the GPU ring and of the provider PianoA830
-// publishes ("native-adreno-surface-fences": the same table, the same query), then the real pick (NativeAdrenoSurfaceFencePickFence),
+// publishes ("native-adreno-surface-fences-v2": the same table, the same query), then the real pick (NativeAdrenoSurfaceFencePickFence),
 // the real job (gopcompose::Pipeline::swapJob) and the real fence wait (gopfence::wait, the copy thread's loop). The production method
 // that calls the provider is run by test_gop_surface_fence.py. The model's durations are properties of its loads, not measurements.
 #include "GopCompose.h"
@@ -16,6 +16,39 @@
 #define CHECK(x) do { if (!(x)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); return 1; } } while (0)
 
 namespace {
+
+int routes()
+{
+    using R = gopfence::Route;
+    constexpr bool eligible = gopfence::surfaceEligible(true, true, true, false, false, false, false, true, false);
+    CHECK(eligible && gopfence::route(eligible, false, false) == R::ordinary);
+    CHECK(gopfence::route(eligible, true, false) == R::tryLease);
+    CHECK(!gopfence::surfaceEligible(false, true, true, false, false, false, false, true, false));
+    CHECK(!gopfence::surfaceEligible(true, false, true, false, false, false, false, true, false));
+    CHECK(!gopfence::surfaceEligible(true, true, false, false, false, false, false, true, false));
+    CHECK(!gopfence::surfaceEligible(true, true, true, true, false, false, false, true, false));
+    CHECK(!gopfence::surfaceEligible(true, true, true, false, true, false, false, true, false));
+    CHECK(!gopfence::surfaceEligible(true, true, true, false, false, true, false, true, false));
+    CHECK(!gopfence::surfaceEligible(true, true, true, false, false, false, true, true, false));
+    CHECK(!gopfence::surfaceEligible(true, true, true, false, false, false, false, false, false));
+    CHECK(!gopfence::surfaceEligible(true, true, true, false, false, false, false, true, true));
+    for (bool direct : {false, true}) {
+        CHECK(gopfence::route(false, direct, false) == R::global);
+        CHECK(gopfence::route(eligible, direct, true) == R::global);
+    }
+    gopcompose::Job base, cursor;
+    base.kind = gopcompose::Job::kFull;
+    base.fenced = base.surfaceAcquire = true;
+    base.fence = 901;
+    cursor.kind = gopcompose::Job::kCursor;
+    cursor.overlay = &base;
+    cursor.overlayChanged = cursor.cursorPositionOnly = true;
+    CHECK(gopcompose::mergeJobs(base, cursor).surfaceAcquire);
+    cursor.cursorPositionOnly = false;
+    base.overlay = cursor.overlay;
+    CHECK(!gopcompose::mergeJobs(cursor, base).surfaceAcquire);
+    return 0;
+}
 
 constexpr uint64_t kMs = 1000000;
 constexpr uint64_t kSurface = 0x40000000, kBackground = 0x50000000;
@@ -53,12 +86,11 @@ struct Ring {
 // What PianoA830's native_adreno_surface_fences does, over the model.
 struct Provider {
     NativeAdrenoSurfaceFenceTable table{};
-    bool enabled = true, ready = true;
+    bool ready = true;
     // The status the family's callPlatformFunction would return, and the reply.
     uint32_t answer(uint64_t firstPa, const Ring &ring, uint64_t at, NativeAdrenoSurfaceFenceReply *reply)
     {
         *reply = {};
-        if (!enabled) return NativeAdrenoSurfaceFenceAnswerOff;
         if (!ready) return NativeAdrenoSurfaceFenceAnswerNotReady;
         reply->global = ring.submittedAt(at);
         reply->retired = ring.retiredAt(at);
@@ -126,14 +158,14 @@ int exclusion()
     CHECK(a.pick.saved == background - own);
     CHECK(a.waitedNs == 0 && !a.unfinished);   // the flip proceeds at once
 
-    // The same load with the switch off: today's rule. The job waits for the newest fence and, past the guard, is left undrawn.
-    Provider off = on;
-    off.enabled = false;
-    const Flip b = flip(off, ring, at, kSurface, true, 16 * kMs);
+    // Without a provider reply the job uses PROGRAM and stays undrawn if it times out.
+    Provider notReady = on;
+    notReady.ready = false;
+    const Flip b = flip(notReady, ring, at, kSurface, true, 16 * kMs);
     CHECK(b.pick.kind == NativeAdrenoSurfaceFenceKept && b.job.fence == ring.submittedAt(at) && b.job.fence == background);
     CHECK(b.unfinished && b.waitedNs >= 16 * kMs);
     // ... and the ticks retry until the app's fence retires: a longer guard sees the same fence retire at the compute job's end.
-    const Flip c = flip(off, ring, at, kSurface, true, 1000 * kMs);
+    const Flip c = flip(notReady, ring, at, kSurface, true, 1000 * kMs);
     CHECK(!c.unfinished && at + c.waitedNs >= ring.retireTime(background));
 
     // Matched = 0 (a surface the GPU never saw written): exactly today's choice.
@@ -142,8 +174,6 @@ int exclusion()
     CHECK(d.pick.kind == NativeAdrenoSurfaceFenceMiss && d.job.fence == background && d.pick.fenced && d.pick.saved == 0);
 
     // The provider NotReady: today's path, fenced or not as the global read said.
-    Provider notReady = on;
-    notReady.ready = false;
     const Flip e = flip(notReady, ring, at, kSurface, true, 1000 * kMs);
     CHECK(e.pick.kind == NativeAdrenoSurfaceFenceKept && e.job.fence == background && e.job.fenced);
     const Flip f = flip(notReady, ring, at, kSurface, false, 1000 * kMs);
@@ -169,18 +199,18 @@ int bitForBit()
     unsigned hits = 0;
     for (unsigned i = 0; i < 200000; ++i) {
         NativeAdrenoSurfaceFenceReply reply{};
-        reply.global = next();
+        reply.global = (uint64_t(next() & 0xffff) << 32) + next() + 2048;
         reply.target = (next() & 3) ? next() % 4096 + reply.global - 2048 : 0;
         reply.matched = next() & 1;
         const bool fenced = next() & 1;
-        const uint32_t fence = next() % 4096 + reply.global - 2048;
-        const uint32_t answer = next() % 4;
+        const uint64_t fence = next() % 4096 + reply.global - 2048;
+        const uint32_t answer = next() % 3;
         const auto pick = NativeAdrenoSurfaceFencePickFence(answer, reply, fenced, fence);
         const bool takes = answer == NativeAdrenoSurfaceFenceAnswerReply && fenced && reply.matched && reply.target;
         if (takes) {
             ++hits;
             CHECK(pick.fenced && pick.fence == reply.target && pick.kind == NativeAdrenoSurfaceFenceHit);
-            CHECK(pick.saved == (int32_t(fence - reply.target) > 0 ? fence - reply.target : 0));
+            CHECK(pick.saved == (fence > reply.target ? fence - reply.target : 0));
         } else {
             CHECK(pick.fenced == fenced && pick.fence == fence && pick.saved == 0);
             CHECK(pick.kind == (answer == NativeAdrenoSurfaceFenceAnswerReply && fenced ? NativeAdrenoSurfaceFenceMiss : NativeAdrenoSurfaceFenceKept));
@@ -201,7 +231,7 @@ int drag()
     for (int onArm = 0; onArm < 2; ++onArm) {
         Ring ring;
         Provider provider;
-        provider.enabled = onArm;
+        provider.ready = onArm;
         unsigned rng = 12345;
         for (unsigned frame = 0; frame < 240; ++frame) {
             const uint64_t t = frame * period;
@@ -286,19 +316,19 @@ int checkDecision()
     }
     // Wrap-around fences across 0xffffffff -> 1.
     {
-        const auto earlyWrap = NativeAdrenoSurfaceFenceCheck(0xfffffffeu, 5u, 2u, true, false, false);
+        const auto earlyWrap = NativeAdrenoSurfaceFenceCheck(0xfffffffeu, 0x100000005ull, 0x100000002ull, true, false, false);
         CHECK(earlyWrap.early && earlyWrap.advanced && !earlyWrap.unknown && earlyWrap.distance == 4u);
-        const auto earlyEdge = NativeAdrenoSurfaceFenceCheck(0xffffffffu, 2u, 1u, true, false, false);
+        const auto earlyEdge = NativeAdrenoSurfaceFenceCheck(0xffffffffu, 0x100000002ull, 0x100000001ull, true, false, false);
         CHECK(earlyEdge.early && earlyEdge.advanced && !earlyEdge.unknown && earlyEdge.distance == 2u);
-        const auto earlyPreZero = NativeAdrenoSurfaceFenceCheck(0xfffffffeu, 1u, 0xffffffffu, true, false, false);
+        const auto earlyPreZero = NativeAdrenoSurfaceFenceCheck(0xfffffffeu, 0x100000001ull, 0xffffffffu, true, false, false);
         CHECK(earlyPreZero.early && earlyPreZero.advanced && !earlyPreZero.unknown && earlyPreZero.distance == 1u);
-        const auto afterGlobalWrap = NativeAdrenoSurfaceFenceCheck(0xfffffffeu, 1u, 2u, true, false, false);
+        const auto afterGlobalWrap = NativeAdrenoSurfaceFenceCheck(0xfffffffeu, 0x100000001ull, 0x100000002ull, true, false, false);
         CHECK(!afterGlobalWrap.early && afterGlobalWrap.advanced && !afterGlobalWrap.unknown && afterGlobalWrap.distance == 0);
-        const auto olderWrap = NativeAdrenoSurfaceFenceCheck(2u, 5u, 0xfffffffeu, true, false, false);
+        const auto olderWrap = NativeAdrenoSurfaceFenceCheck(0x100000002ull, 0x100000005ull, 0xfffffffeu, true, false, false);
         CHECK(!olderWrap.early && olderWrap.advanced && !olderWrap.unknown && olderWrap.distance == 0);
-        const auto advancedWrap = NativeAdrenoSurfaceFenceCheck(0xfffffffeu, 2u, 0xfffffffeu, true, true, false);
+        const auto advancedWrap = NativeAdrenoSurfaceFenceCheck(0xfffffffeu, 0x100000002ull, 0xfffffffeu, true, true, false);
         CHECK(!advancedWrap.early && advancedWrap.advanced && !advancedWrap.unknown && advancedWrap.distance == 0);
-        const auto retiredWrap = NativeAdrenoSurfaceFenceCheck(0xfffffffeu, 2u, 0xfffffffeu, true, true, true);
+        const auto retiredWrap = NativeAdrenoSurfaceFenceCheck(0xfffffffeu, 0x100000002ull, 0xfffffffeu, true, true, true);
         CHECK(!retiredWrap.early && !retiredWrap.advanced && !retiredWrap.unknown && retiredWrap.distance == 0);
     }
     // Retirement watermark helper across wrap and fence 0.
@@ -306,7 +336,7 @@ int checkDecision()
     CHECK(!NativeAdrenoSurfaceFenceRetired(901, 900));
     CHECK(!NativeAdrenoSurfaceFenceRetired(1, 0) && !NativeAdrenoSurfaceFenceRetired(0x80000001u, 0));
     CHECK(NativeAdrenoSurfaceFenceRetired(0, 0) && NativeAdrenoSurfaceFenceRetired(0, 10));
-    CHECK(NativeAdrenoSurfaceFenceRetired(0xffffffffu, 1u) && !NativeAdrenoSurfaceFenceRetired(1u, 0xffffffffu));
+    CHECK(NativeAdrenoSurfaceFenceRetired(0xffffffffu, 0x100000001ull) && !NativeAdrenoSurfaceFenceRetired(0x100000001ull, 0xffffffffu));
     // Fence 0 ("none") in each position.
     {
         const auto noPicked = NativeAdrenoSurfaceFenceCheck(0, 1000, 905, true, false, false);
@@ -329,7 +359,7 @@ int checkModel()
     //  - Normal exclusion: advanced, not early.
     //  - Record-after-issue window: a write issued before PROGRAM is recorded after the pick and is still unretired at flip -> early.
     //  - Later write after PROGRAM: not early.
-    //  - Eviction / switch off / NotReady before flip: unknown.
+    //  - Eviction / NotReady before flip: unknown.
     //  - Global already retired by flip: neither early nor advanced.
     Ring ring;
     ring.jobs.reserve(1100);
@@ -398,11 +428,7 @@ int checkModel()
     const auto unkEvicted = runCheck(evicted, ring, programAt, kSurface, pick.fence, pickReply.global);
     CHECK(!unkEvicted.early && !unkEvicted.advanced && unkEvicted.unknown);
 
-    // 6. Provider turned off or NotReady between pick and flip -> unknown.
-    Provider off = base;
-    off.enabled = false;
-    const auto unkOff = runCheck(off, ring, programAt, kSurface, pick.fence, pickReply.global);
-    CHECK(!unkOff.early && !unkOff.advanced && unkOff.unknown);
+    // 6. A NotReady provider between pick and flip yields unknown.
     Provider notReady = base;
     notReady.ready = false;
     const auto unkNotReady = runCheck(notReady, ring, programAt, kSurface, pick.fence, pickReply.global);
@@ -414,7 +440,7 @@ int checkModel()
 
 int main()
 {
-    if (exclusion() || bitForBit() || drag() || checkDecision() || checkModel()) return 1;
+    if (routes() || exclusion() || bitForBit() || drag() || checkDecision() || checkModel()) return 1;
     std::puts("GOP surface fence: exclusion (proceeds at once on the surface's own retired fence while the app's newest is outstanding; switch off, "
               "unknown page, NotReady, no global read and unmanifested all keep today's wait), 200000 bit-for-bit pick cases, 120 Hz drag model, "
               "flip-time check decision and ring model");

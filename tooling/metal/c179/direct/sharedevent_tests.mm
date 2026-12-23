@@ -653,6 +653,32 @@ static void testOrdinaryForeignEvent(id<MTLDevice> device)
     puts("PASS foreign MTLEvent: signal and wait complete on the owning device in order");
 }
 
+static void testRenderTransportProgress(id<MTLDevice> device)
+{
+    auto& io = *gDirectDeviceState->backend->transport;
+    const auto before = io.stats();
+    auto queue = [device newCommandQueue];
+    auto buffer = [queue commandBuffer];
+    auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = [device newTextureWithDescriptor:
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                          width:16 height:16 mipmapped:NO]];
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    [[buffer renderCommandEncoderWithDescriptor:pass] endEncoding];
+    auto done = dispatch_semaphore_create(0);
+    [buffer addCompletedHandler:^(id<MTLCommandBuffer>) {
+        dispatch_semaphore_signal(done);
+    }];
+    [buffer commit];
+    require(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0,
+            "mock transient render submission did not complete by polling");
+    const auto after = io.stats();
+    require(buffer.status == MTLCommandBufferStatusCompleted && after.submitted == before.submitted + 1 &&
+            after.retired == before.retired + 1, "mock transient render fence did not retire");
+    puts("PASS render transport progress: transient submit completes through the registered handler");
+}
+
 static void testRenderOnlyCommandJoin(id<MTLDevice> device)
 {
     id<MTLCommandQueue> queue = [device newCommandQueue];
@@ -943,6 +969,7 @@ int main()
         id<MTLDevice> device = native_bridge_metal_open_direct(0x1000, 42);
         require(device != nil, "failed to open mock NAMDirectDevice");
 
+        testRenderTransportProgress(device);
         testEventPortContract(device);
         testEventPortDeallocation(device);
         testWindowServerReplay(device);

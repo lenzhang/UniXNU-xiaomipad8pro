@@ -71,8 +71,8 @@ struct Gpu {
     }
     int method(uint32_t m, const void *in, size_t is, void *out, size_t os) {
         if (mailbox) return mailboxMethod(m, in, is, out, os);
-        uint8_t buffer[8 + sizeof(NativeAdrenoAbiSubmitPins)];
-        if (is > sizeof(NativeAdrenoAbiSubmitPins)) return -1;
+        uint8_t buffer[8 + sizeof(NativeAdrenoAbiSubmitJob)];
+        if (is > sizeof(NativeAdrenoAbiSubmitJob)) return -1;
         const uint32_t header[2] = {kTunnelMagic, m};
         memcpy(buffer, header, 8);
         if (is) memcpy(buffer + 8, in, is);
@@ -100,6 +100,12 @@ struct Gpu {
         return found;
     }
 };
+// SubmitJob with one IB and nothing else: the packed record is its header and that one buffer entry.
+static int submitIb(Gpu &gpu, const NativeAdrenoAbiSubmitBuffer &ib, NativeAdrenoAbiSubmitReply *sr) {
+    struct {NativeAdrenoAbiSubmitJob head; NativeAdrenoAbiSubmitBuffer ib;} record = {{1, 0, 0, 0, 0, 0, 0, 0}, ib};
+    static_assert(sizeof record == NativeAdrenoAbiSubmitJobHeaderBytes + sizeof(NativeAdrenoAbiSubmitBuffer), "packed record");
+    return gpu.method(NativeAdrenoMethodSubmitJob, &record, sizeof record, sr, sizeof *sr);
+}
 
 void report(Gpu &gpu, const char *process, int step, int error, int verified, int verifiedWc, uint64_t ticks) {
     // SetMetadata with a bogus handle: the driver records the text before it validates the handle.
@@ -155,12 +161,9 @@ int runTest(Gpu &gpu, uint32_t mapFlags, int &step, int &error) {
     }
     for (unsigned i = 0; i < 12; ++i) iw[i] = words[i];
     __asm__ volatile("dsb sy" ::: "memory");   // the mapping is non-cacheable and the GPU is an outer-shareable observer
-    NativeAdrenoAbiSubmitPins wire{};
-    auto &submit=wire.commands.base;
-    submit.buffer_count = 1;
-    submit.buffers[0] = {ib.handle, ibIova, sizeof words};
+    const NativeAdrenoAbiSubmitBuffer ibEntry = {ib.handle, ibIova, sizeof words};
     NativeAdrenoAbiSubmitReply sr = {};
-    if (!check(gpu.method(NativeAdrenoMethodSubmitPins, &wire, sizeof wire, &sr, sizeof sr))) return -1;
+    if (!check(submitIb(gpu, ibEntry, &sr))) return -1;
     NativeAdrenoAbiWaitFence wait = {sr.fence, 200000000ull};
     if (!check(gpu.method(NativeAdrenoMethodWaitFence, &wait, sizeof wait, nullptr, 0))) return -1;
     __asm__ volatile("dsb sy" ::: "memory");
@@ -287,12 +290,9 @@ __attribute__((unused)) static void remapProbe(Gpu &gpu) {
             if (probeMap(gpu, next, kSource)) {gProbe[1 + v] = 'x'; probeFree(gpu, next); break;}
             source = next;
         }
-        NativeAdrenoAbiSubmitPins wire{};
-        auto &submit=wire.commands.base;
-        submit.buffer_count = 1;
-        submit.buffers[0] = {ib.handle, kIb, uint64_t(n) * 4};
+        const NativeAdrenoAbiSubmitBuffer ibEntry = {ib.handle, kIb, uint64_t(n) * 4};
         NativeAdrenoAbiSubmitReply sr = {};
-        if (gpu.method(NativeAdrenoMethodSubmitPins, &wire, sizeof wire, &sr, sizeof sr)) {gProbe[1 + v] = 'x'; probeFree(gpu, next); continue;}
+        if (submitIb(gpu, ibEntry, &sr)) {gProbe[1 + v] = 'x'; probeFree(gpu, next); continue;}
         if (v == 3) {
             usleep(20000);   // the CP is spinning on the flag
             probeFree(gpu, source);
@@ -362,12 +362,9 @@ static int replayLoad(Gpu &gpu, Replay &r, uint32_t mapFlags) {
 }
 // Submits the first dwords of the IB and waits up to 2 s; a timeout leaves the buffers referenced by the stuck CP.
 static int replayRun(Gpu &gpu, Replay &r, uint32_t dwords) {
-    NativeAdrenoAbiSubmitPins wire{};
-    auto &submit=wire.commands.base;
-    submit.buffer_count = 1;
-    submit.buffers[0] = {r.handles[r.ibIndex], turnipreplay::kIbIova, uint64_t(dwords) * 4};
+    const NativeAdrenoAbiSubmitBuffer ibEntry = {r.handles[r.ibIndex], turnipreplay::kIbIova, uint64_t(dwords) * 4};
     NativeAdrenoAbiSubmitReply sr = {};
-    if (int e = gpu.method(NativeAdrenoMethodSubmitPins, &wire, sizeof wire, &sr, sizeof sr)) return e;
+    if (int e = submitIb(gpu, ibEntry, &sr)) return e;
     int waited = -1;
     for (unsigned t = 0; t < 10 && waited; ++t) {
         NativeAdrenoAbiWaitFence wait = {sr.fence, 200000000ull};

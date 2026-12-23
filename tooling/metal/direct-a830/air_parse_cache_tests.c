@@ -1,16 +1,17 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * The AIR parse cache (air/air.rs cached_library). Weather (VFX) re-parsed its whole metallib,
+ * The AIR parse cache (air/LibraryCache.rs). Weather (VFX) re-parsed its whole metallib,
  * SHA-256 of every function included, for each argument encoder, linked function and
  * specialization (smooth-1220/s1, 12-20). The cache must:
- *  1. serve a second call on the same bytes from the cache (one miss, then hits), also from a
- *     different buffer with the same content;
+ *  1. share one cold parse across concurrent requests, then hit from a different
+ *     buffer with the same content;
  *  2. return the same reflection as an uncached parse;
  *  3. never serve a library for different bytes at the same address and length (content key);
  *  4. stay correct after many distinct contents went through it (eviction).
  * Reads a host metallib (QuartzCore or Core Image); exits 77 (meson skip) when none is present.
  */
 #include <stdbool.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -62,6 +63,31 @@ static unsigned char *slurp(const char *path, size_t *size)
 static void stats(uint64_t *h, uint64_t *m) { piano_air_parse_stats(h, m); }
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL " __VA_ARGS__); printf("\n"); return 1; } } while (0)
 
+struct cold_gate {
+   pthread_mutex_t mutex;
+   pthread_cond_t changed;
+   bool go;
+};
+struct cold_request {
+   struct cold_gate *gate;
+   const unsigned char *bytes;
+   size_t length;
+   const char *entry;
+   struct refl result;
+   bool ok;
+};
+static void *cold_reflect(void *context)
+{
+   struct cold_request *req = context;
+   pthread_mutex_lock(&req->gate->mutex);
+   while (!req->gate->go)
+      pthread_cond_wait(&req->gate->changed, &req->gate->mutex);
+   pthread_mutex_unlock(&req->gate->mutex);
+   req->ok = piano_direct_compute_reflection(req->bytes, req->length, req->entry,
+                                              NULL, 0, &req->result, reflect);
+   return NULL;
+}
+
 int main(int argc, char **argv)
 {
    static const char *paths[] = {
@@ -87,12 +113,35 @@ int main(int argc, char **argv)
    }
    uint64_t h0, m0, h1, m1, h2, m2;
    stats(&h0, &m0);
-   struct refl a = {0}, b = {0}, c = {0};
-   CHECK(piano_direct_compute_reflection(bytes, size, p.name, NULL, 0, &a, reflect), "reflect 1 %s", p.name);
+   enum { callers = 8 };
+   struct cold_gate gate = {.mutex = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER};
+   struct cold_request requests[callers];
+   pthread_t workers[callers];
+   unsigned active = 0;
+   for (; active < callers; ++active) {
+      requests[active] = (struct cold_request){.gate = &gate, .bytes = bytes, .length = size, .entry = p.name};
+      if (pthread_create(&workers[active], NULL, cold_reflect, &requests[active]))
+         break;
+   }
+   pthread_mutex_lock(&gate.mutex);
+   gate.go = true;
+   pthread_cond_broadcast(&gate.changed);
+   pthread_mutex_unlock(&gate.mutex);
+   for (unsigned i = 0; i < active; ++i)
+      pthread_join(workers[i], NULL);
+   pthread_cond_destroy(&gate.changed);
+   pthread_mutex_destroy(&gate.mutex);
+   CHECK(active == callers, "start eight cold library requests");
+   const struct refl a = requests[0].result;
+   for (unsigned i = 0; i < callers; ++i)
+      CHECK(requests[i].ok && requests[i].result.count == a.count && requests[i].result.sum == a.sum,
+            "same reflection for caller %u", i);
    stats(&h1, &m1);
-   CHECK(m1 == m0 + 1 && h1 == h0, "first call: one miss (hits %llu->%llu misses %llu->%llu)",
+   CHECK(m1 == m0 + 1 && h1 == h0 + callers - 1, "cold callers share one parse (hits %llu->%llu misses %llu->%llu)",
          (unsigned long long)h0, (unsigned long long)h1, (unsigned long long)m0, (unsigned long long)m1);
+   struct refl b = {0}, c = {0};
    unsigned char *copy = malloc(size);
+   CHECK(copy, "allocate alternate input");
    memcpy(copy, bytes, size);
    CHECK(piano_direct_compute_reflection(copy, size, p.name, NULL, 0, &b, reflect), "reflect 2");
    stats(&h2, &m2);

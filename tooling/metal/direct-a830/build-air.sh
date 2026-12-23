@@ -203,6 +203,7 @@ else
 fi
 rsync --checksum "$here/air/"Cargo.{toml,lock} "$out/air/"
 rsync --checksum "$here/air/air.rs" "$out/air/compute.rs"
+rsync --checksum "$here/air/LibraryCache.rs" "$out/air/"
 rsync --checksum "$here/render/"{air.rs,GraphicsSpecialization.rs} "$out/air/"
 # BEGIN NAM metadata
 if [ -n "$nam_source" ]; then

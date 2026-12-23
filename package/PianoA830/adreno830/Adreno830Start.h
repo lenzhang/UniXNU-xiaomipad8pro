@@ -44,7 +44,6 @@ extern "C" void adreno830_initial_display_scanout(uint32_t hz);
  *    not arrive or wake the waiter turns 332 off for the boot (A830Irq::fallBack); either way S8 carries on with the polled
  *    fences above, never failing for it. With 332 live the fence interrupt wakes waiters and kicks the retirement.
  * S0 hands both to the status block (adreno830_status_knobs): the RUN row ends with " m<n>" and " i1" (" i0" polled).
- * pagani-gpu-hwsched is reserved: anything but 0 stops S0 with reason 24.
  *
  * Bring-up register trace (pagani-gpu-trace, A830Trace.h, ARCHITECTURE 8.7): while adreno830_start runs, a power operation
  * re-runs a stage body or a recovery runs, every access through the tables bound here (rd/wr, the wrapped SMMU, GMU and
@@ -62,7 +61,7 @@ enum : uint16_t {
     A830S0StepActlr=0x41,      /* reg 0, value = smmu_actlr */
     A830S0StepLevels=0x42,     /* the bins, the common table or the DDR table: reg = bin (0xff common, 0xfe DDR), value = count */
     A830S0StepPool=0x48,       /* reg 0, value = pool_mib */
-    A830S0StepKnobs=0x49,      /* reg = Adreno830Knob, value = knob value, expect = limit (pagani-gpu-hwsched: reason 24) */
+    A830S0StepKnobs=0x49,      /* reg = Adreno830Knob, value = knob value, expect = limit */
     A830S0StepFirmware=0x50,   /* + firmware (0 GMU, 1 SQE, 2 AQE, 3 ZAP): reg = index, value = length, expect = pinned sha256[0..7] */
     A830S0StepOptionalWindow=0x58,   /* + optional window, checked only when set: reg = phys, value = bytes */
     A830S0StepLlccWindow=0x5C,       /* + LLCC window index: reg = phys, value = bytes */

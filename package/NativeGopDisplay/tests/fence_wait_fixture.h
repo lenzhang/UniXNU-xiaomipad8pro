@@ -81,9 +81,23 @@ struct NativeGopDisplay {
         uint64_t waits = 0, sleeps = 0, sleepNs = 0, lateSleeps = 0;
     } fFencePollTiming[2]{};
     uint64_t fGpuWaits = 0, fGpuWaitNs = 0, fGpuWaitMaxNs = 0, fGpuTimeouts = 0, fGpuEventWakes = 0, fGpuSliceWakes = 0;
+    uint64_t cursorArmedAt = 0, cutoff = 0;
+    unsigned cursorArms = 0;
 
     void lateBoost(IOService *, uint64_t, bool) {}
-    bool waitGpuFence(uint32_t fence, bool *answered);
+    // The lane itself is exercised by cursor_hold_fixture.h. This one-shot
+    // cutoff checks only how the wait divides its sleeps around it.
+    uint64_t serviceFenceCursor()
+    {
+        if (cutoff && now >= cutoff) {
+            cursorArmedAt = now;
+            ++cursorArms;
+            cutoff = 0;
+        }
+        return cutoff ? cutoff - now : UINT64_MAX;
+    }
+    bool readGpuFenceSequence(uint64_t *, uint64_t *) { return false; }
+    bool waitGpuFence(uint64_t sequence, bool *answered, uint64_t acquireStarted, bool exact = false);
 };
 
 int main()
@@ -101,7 +115,7 @@ int main()
         gGpuWatchWakes = gGpuWatchTimeouts = gGpuFencePollTicks = 0;
         NativeGopDisplay display{&gpu};
         bool answered = false;
-        check(display.waitGpuFence(7, &answered) && answered, "worker observes the fence retirement");
+        check(display.waitGpuFence(7, &answered, mach_absolute_time()) && answered, "worker observes the fence retirement");
         return display;
     };
 
@@ -145,10 +159,49 @@ int main()
     NativeGopDisplay guarded{&pending};
     guarded.fGpuFenceWaitMs = 1;
     bool answered = false;
-    check(!guarded.waitGpuFence(7, &answered) && answered && now == ms && guarded.fGpuTimeouts == 1 &&
+    check(!guarded.waitGpuFence(7, &answered, mach_absolute_time()) && answered && now == ms && guarded.fGpuTimeouts == 1 &&
           guarded.fGpuEventWakes == 0 && guarded.fGpuSliceWakes == 0, "hang guard does not count an unfinished fence as retired");
 
+    IOService secondFence{2 * ms};
+    now = ms / 2;
+    NativeGopDisplay sharedGuard{&secondFence};
+    sharedGuard.fGpuFenceWaitMs = 1;
+    check(!sharedGuard.waitGpuFence(7, &answered, 0) && answered && now == ms && sharedGuard.fGpuWaitNs == ms / 2,
+          "a fallback wait gets the remaining budget and records only its own wait");
+
+    for (const bool targeted : {true, false}) {
+        constexpr uint64_t edge = 8333000, cutoff = edge - 500000;
+        IOService onTime{1100000, true, targeted, false};
+        now = 700000;
+        NativeGopDisplay merged{&onTime};
+        merged.cutoff = cutoff;
+        check(merged.waitGpuFence(7, &answered, now) && answered && !merged.cursorArms,
+              "the 1.1 ms fence gives the base the pending position");
+
+        IOService slow{edge * 2 + 100000, true, targeted, false};
+        now = 700000;
+        gGpuWatchTimeouts = 0;
+        NativeGopDisplay split{&slow};
+        split.cutoff = cutoff;
+        split.fGpuFencePollMode = gopfence::Legacy;
+        check(split.waitGpuFence(7, &answered, now) && answered && split.cursorArms == 1 &&
+              split.cursorArmedAt == cutoff && now >= slow.completesAt,
+              "the position arms at its own cutoff while the producer stays pending beyond two edges");
+        check(slow.watches == (targeted ? 2u : 1u) && !gGpuWatchTimeouts,
+              "a cursor deadline is not a missing producer IRQ and leaves the watch available");
+
+        // The guard started with an earlier wait of the same acquire. The
+        // cutoff is absolute, so it neither moves nor extends the budget.
+        IOService second{3 * edge, true, targeted, false};
+        now = 700000;
+        NativeGopDisplay later{&second};
+        later.cutoff = cutoff;
+        later.fGpuFenceWaitMs = 10;
+        check(!later.waitGpuFence(7, &answered, 200000) && answered && later.cursorArms == 1 &&
+              later.cursorArmedAt == cutoff && now == 200000 + 10 * ms && later.fGpuTimeouts == 1,
+              "a cutoff keeps its time and the shared guard its end in a later wait");
+    }
     if (!failures)
-        std::puts("GOP fence wait: 7 cases passed");
+        std::puts("GOP fence wait: 16 cases passed");
     return failures ? 1 : 0;
 }

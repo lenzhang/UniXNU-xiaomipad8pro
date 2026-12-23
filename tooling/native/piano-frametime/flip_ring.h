@@ -7,7 +7,7 @@
 
 #include "frametime_stats.h"
 
-// machdep.piano_dpu_flip_ring (PianoDpu, piano-dpu-flip-ring=1; package/PianoDpu/DpuFlipRing.h): one record per latched flip of a
+// machdep.piano_dpu_flip_ring (PianoDpu flip service; package/PianoDpu/DpuFlipRing.h): one record per latched flip of a
 // new surface. This is the panel side of a present: it counts every composed desktop frame the panel accepted, whichever app
 // caused it, so with one animating window it bounds that window's distinct frames from above.
 enum { FT_RING_MAGIC = 0x31524650, FT_RING_VERSION = 1, FT_RING_MAX_RECORDS = 8192 };

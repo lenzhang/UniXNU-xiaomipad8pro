@@ -7,7 +7,10 @@
 extern "C" {
 #endif
 
+struct fd_dev_id;
 struct fd_dev_info;
+struct ir3_compiler;
+struct ir3_compiler_options;
 struct ir3_shader_variant;
 
 enum {
@@ -32,6 +35,7 @@ struct gfx_native *gfx_compile_native(const struct gfx_air_stage *,
 struct gfx_native *gfx_compile_native_stage(enum gfx_stage, const struct gfx_air_stage *,
                                             const char **error);
 void gfx_free_native(struct gfx_native *);
+size_t gfx_native_bytes(const struct gfx_native *);
 const struct fd_dev_info *gfx_device(const struct gfx_native *);
 const struct ir3_shader_variant *gfx_vertex(const struct gfx_native *, int binning);
 const struct ir3_shader_variant *gfx_fragment(const struct gfx_native *);
@@ -48,6 +52,10 @@ uint32_t gfx_get_compile_ablate_mask(void);
  * shared reader lock with zero mutation of global state. */
 void gfx_ir3_compile_rdlock(void);
 void gfx_ir3_compile_rdunlock(void);
+
+/* Acquires the reader lock internally. Call without holding the compile lock. */
+struct ir3_compiler *gfx_ir3_compiler_create(const struct fd_dev_id *, const struct fd_dev_info *,
+                                           const struct ir3_compiler_options *);
 
 #ifdef __cplusplus
 }

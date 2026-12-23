@@ -343,6 +343,71 @@ void gather_offset(const char* path, bool print)
     std::cout << "gather-offset: " << gather->opcode << " reads offsets (-8, 7)\n";
 }
 
+// MPS's cnnConvWinograd_8x8_3x3_32x32_256 (Vision classification) samples with offsets computed
+// at run time; the compute profile refused it ("unsupported: TexelOffset; needs AnyOf([[
+// Feature(Maintenance8), Feature(ShaderImageGatherExtended)]])") once its offset arms passed 512,
+// and MPS aborts the client on that refusal. With both features the offset is the instruction's
+// own register operand: ir3 emits the same `.o` sample and gather as for a constant offset, one
+// per access (no switch of 256 arms per access), and the registers hold the computed values.
+void dynamic_offset(const char* path, bool print)
+{
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    REQUIRE(input && input.tellg() > 0);
+    std::vector<uint8_t> air(static_cast<size_t>(input.tellg()));
+    input.seekg(0);
+    REQUIRE(input.read(reinterpret_cast<char*>(air.data()), air.size()));
+
+    struct Result {
+        Shader shader;
+        const char* error = nullptr;
+    } result;
+    const auto consume = +[](void* context, const uint32_t* words, size_t count,
+                             const char* entry, const piano_direct_air_abi* abi) {
+        auto& r = *static_cast<Result*>(context);
+        return piano_direct_compile_air_spirv(PIANO_GPU_CHIP_ID, 0, words, count, entry, abi,
+                                             &r.shader.code, &r.error);
+    };
+    const uint32_t local[] = {32, 1, 1};
+    char error[2048]{};
+    if (piano_direct_translate_air(air.data(), air.size(), "dynamic_offset", local, false,
+                                   nullptr, 0, consume, &result, error, sizeof(error)))
+        throw std::runtime_error(result.error ? result.error : error);
+
+    const auto program = disassemble(result.shader.code, print);
+    auto immediate = [](const Instruction* w, std::string_view value) {
+        return w && (w->text.ends_with(", (" + std::string(value) + ")") ||
+                     w->text.ends_with(", " + std::string(value)));
+    };
+    unsigned gathers = 0, samples = 0, dynamic = 0, constant = 0, accesses = 0;
+    for (size_t i = 0; i < program.size(); ++i) {
+        const auto& instr = program[i];
+        const bool gather = starts(instr, "gather4");
+        const bool sample = std::regex_match(instr.opcode, std::regex(R"(saml?(\..*)?)"));
+        if (!gather && !sample)
+            continue;
+        ++accesses;
+        // The fixture's own accesses all carry the `.o` operand; the preamble may hold one
+        // sample of its own (no offset), which is not an arm.
+        if (instr.opcode.find(".o") == std::string::npos)
+            continue;
+        REQUIRE(instr.srcs.size() >= 2);
+        gathers += gather;
+        samples += sample;
+        const auto* x = writer(program, i, instr.srcs[1]);
+        if (immediate(x, "0xfffffff8") || immediate(x, "-8"))
+            ++constant;
+        else
+            ++dynamic;
+    }
+    // One gather and three samples: the arms of the switch fallback would be hundreds.
+    REQUIRE(accesses <= 5);
+    REQUIRE(gathers == 1);
+    REQUIRE(samples == 3);
+    REQUIRE(constant == 1);
+    REQUIRE(dynamic == 3);
+    std::cout << "dynamic-offset: 1 gather and 3 samples, 3 offsets in computed registers, 1 constant\n";
+}
+
 struct LoopRegion {
     size_t start, end;   // program indices of the loop body [start, end)
     unsigned isams, nops;
@@ -1152,7 +1217,7 @@ try {
     if (argc != 3 && !(argc == 4 && std::string_view(argv[1]) == "unroll"))
         throw std::invalid_argument("usage: piano-direct-ir3-tests "
                                     "barrier-sync|mixed-width|signed-fold|narrow-select|native-half|"
-                                    "gather-offset|unroll-count|udiv-correction|uub-imul-urem|dump INPUT or "
+                                    "gather-offset|dynamic-offset|unroll-count|udiv-correction|uub-imul-urem|dump INPUT or "
                                     "unroll HINTED NOHINT");
     const std::string_view mode = argv[1];
     // Every check reads the decoded program. Report a Meson skip without it.
@@ -1171,6 +1236,8 @@ try {
         native_half(argv[2], print);
     else if (mode == "gather-offset")
         gather_offset(argv[2], print);
+    else if (mode == "dynamic-offset")
+        dynamic_offset(argv[2], print);
     else if (mode == "unroll")
         unroll(argv[2], argv[3], print);
     else if (mode == "unroll-count")

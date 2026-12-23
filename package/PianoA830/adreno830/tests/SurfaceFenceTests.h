@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* Per-surface GPU fence (NativeAdrenoSurfaceFence.h): the table's rules, then the same rules through the real user client's
- * SubmitPins with and without a manifest over test_userclient's SMMU and CP fixture. Run by `test_userclient --surface-fence`. */
+ * SubmitJob with and without a manifest over test_userclient's SMMU and CP fixture. Run by `test_userclient --surface-fence`. */
 #ifndef PIANO_A830_SURFACE_FENCE_TESTS_H
 #define PIANO_A830_SURFACE_FENCE_TESTS_H
 #include "NativeAdrenoSurfaceFence.h"
@@ -12,14 +12,14 @@ namespace surfacefence {
 using Table = NativeAdrenoSurfaceFenceTable;
 using Reply = NativeAdrenoSurfaceFenceReply;
 
-static Reply ask(const Table &t, uint64_t pa, uint32_t global)
+static Reply ask(const Table &t, uint64_t pa, uint64_t global)
 {
     Reply r{};
     r.global = global;
     t.query(pa, global, &r);
     return r;
 }
-static void put(Table &t, uint64_t pa, uint32_t fence, bool complete = true)
+static void put(Table &t, uint64_t pa, uint64_t fence, bool complete = true)
 {
     t.record(&pa, 1, complete, fence);
 }
@@ -75,9 +75,9 @@ static void tableRules()
         CHECK(!ask(*t, X, 13).matched);   /* its pages were not keyed */
         r = ask(*t, S, 14);
         CHECK(r.matched && r.unmanifested && r.target == 13);
-        /* A target above what the ring issued is clamped to the ring. */
+        /* A writer may publish after the query sampled the issued sequence. */
         r = ask(*t, S, 12);
-        CHECK(r.matched && r.target == 12);
+        CHECK(r.matched && r.target == 13);
         /* More pages than the cap: incomplete. */
         std::vector<uint64_t> many(NativeAdrenoSurfaceFenceMaxWrites + 1);
         for (size_t i = 0; i < many.size(); ++i) many[i] = 0x70000000 + 4096 * i;
@@ -124,19 +124,19 @@ static void tableRules()
         CHECK(t->unmanifestedHigh() == 30 && t->stats.recoveries == 1);
         delete t;
     }
-    {   /* Wrap: fence 0 is skipped, newer is the signed distance. */
+    {   /* Wrap: fence 0 is skipped, and the issued sequence carries the high word. */
         auto *t = new Table{};
         put(*t, S, UINT32_MAX - 1);
         CHECK(ask(*t, S, UINT32_MAX).target == UINT32_MAX - 1);
         put(*t, S, UINT32_MAX);
-        put(*t, S, 1);   /* after the wrap */
-        CHECK(ask(*t, S, 2).target == 1);
+        put(*t, S, 0x100000001ull);   /* after the wrap */
+        CHECK(ask(*t, S, 0x100000002ull).target == 0x100000001ull);
         put(*t, S, UINT32_MAX);   /* an old fence never lowers it */
-        CHECK(ask(*t, S, 2).target == 1);
+        CHECK(ask(*t, S, 0x100000002ull).target == 0x100000001ull);
         t->record(nullptr, 0, false, UINT32_MAX - 3);   /* old unmanifested */
-        t->record(nullptr, 0, false, 2);
-        CHECK(t->unmanifestedHigh() == 2 && ask(*t, S, 2).target == 2);
-        CHECK(NativeAdrenoSurfaceFenceMax(0, 5) == 5 && NativeAdrenoSurfaceFenceMax(5, 0) == 5 && !NativeAdrenoSurfaceFenceNewer(0, 0));
+        t->record(nullptr, 0, false, 0x100000002ull);
+        CHECK(t->unmanifestedHigh() == 0x100000002ull && ask(*t, S, 0x100000002ull).target == 0x100000002ull);
+        CHECK(NativeAdrenoSurfaceFenceMax(0, 5) == 5 && NativeAdrenoSurfaceFenceMax(5, 0) == 5);
         delete t;
     }
 }
@@ -190,7 +190,7 @@ static std::vector<uint64_t> pagesWithFence(const Table &t, uint32_t fence)
 
 static int wireThrough()
 {
-    static_assert(NativeAdrenoMethodSubmitPins == 22);
+    static_assert(NativeAdrenoMethodSubmitJob == 23);
     Path p;
     CHECK(!exposed(p));
     CHECK(!p.client.setScope(NativeAdrenoAbiMaxQueues, Base, ArenaBytes / 2));
@@ -233,19 +233,17 @@ static int wireThrough()
         }};
     CHECK(!p.execbuf.attachLocks(&locks));
 
-    auto submitManifest = [&](uint32_t flags, std::initializer_list<NativeAdrenoAbiSubmitAccessLegacy> accesses, uint64_t wait = 0) {
-        NativeAdrenoAbiSubmitPins request{};
-        auto &manifest=request.commands;
-        manifest.base.buffer_count = 1;
-        manifest.base.wait_fence = wait;
-        manifest.base.buffers[0] = {ib, Base, 4};
+    struct Access {uint64_t handle; uint32_t offset_pages, pages_and_flags;};
+    auto submitManifest = [&](uint32_t flags, std::initializer_list<Access> accesses, uint64_t wait = 0) {
+        NativeAdrenoSubmitCommands manifest{};
+        manifest.buffer_count = 1;
+        manifest.wait_fence = wait;
+        manifest.buffers[0] = {ib, Base, 4};
         manifest.manifest_flags = flags;
-        manifest.access_count = uint32_t(accesses.size());
-        auto *payload = reinterpret_cast<uint8_t *>(manifest.accesses);
-        size_t at = 0;
-        for (const auto &access : accesses) {memcpy(payload + at, &access, sizeof(access)); at += sizeof(access);}
+        for (const auto &access : accesses)
+            manifest.accesses[manifest.access_count++] = {access.handle, access.offset_pages, access.pages_and_flags, 0};
         NativeAdrenoAbiSubmitReply reply{};
-        CHECK(!pinCall(p.client, p.execbuf, &request, sizeof(request), &reply, sizeof(reply)));
+        CHECK(!jobCall(p.client, p.execbuf, jobRecord(manifest), &reply, sizeof(reply)));
         return uint32_t(reply.fence);
     };
     const uint32_t full = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete;
@@ -294,11 +292,11 @@ static int wireThrough()
     CHECK(table.unmanifestedHigh() == f6);
     r = ask(table, surfacePage0, p.ring.lastSubmitted());
     CHECK(r.matched && r.unmanifested && r.target == f6);
-    NativeAdrenoAbiSubmitPins plain{};
-    plain.commands.base.buffer_count = 1;
-    plain.commands.base.buffers[0] = {ib, Base, 4};
+    NativeAdrenoSubmitCommands plain{};
+    plain.buffer_count = 1;
+    plain.buffers[0] = {ib, Base, 4};
     NativeAdrenoAbiSubmitReply plainReply{};
-    CHECK(!pinCall(p.client, p.execbuf, &plain, sizeof(plain), &plainReply, sizeof(plainReply)));
+    CHECK(!jobCall(p.client, p.execbuf, jobRecord(plain), &plainReply, sizeof(plainReply)));
     const uint32_t f7 = uint32_t(plainReply.fence);
     CHECK(f7 == f6 + 1 && table.unmanifestedHigh() == f7);
     r = ask(table, surfacePage0, p.ring.lastSubmitted());
@@ -308,16 +306,14 @@ static int wireThrough()
     /* 6. An access the table cannot resolve to a page (no handle) is refused by the manifest check, so nothing is recorded. */
     {
         const uint64_t before = table.stats.records;
-        NativeAdrenoAbiSubmitPins request{};
-        auto &manifest=request.commands;
-        manifest.base.buffer_count = 1;
-        manifest.base.buffers[0] = {ib, Base, 4};
+        NativeAdrenoSubmitCommands manifest{};
+        manifest.buffer_count = 1;
+        manifest.buffers[0] = {ib, Base, 4};
         manifest.manifest_flags = full;
         manifest.access_count = 1;
-        const NativeAdrenoAbiSubmitAccessLegacy ghost{0x7777, 0, 1 | NativeAdrenoAccessFlagWrite};
-        memcpy(manifest.accesses, &ghost, sizeof(ghost));
+        manifest.accesses[0] = {0x7777, 0, 1 | NativeAdrenoAccessFlagWrite, 0};
         NativeAdrenoAbiSubmitReply reply{};
-        CHECK(pinCall(p.client, p.execbuf, &request, sizeof(request), &reply, sizeof(reply)) == kIOReturnBadArgument);
+        CHECK(jobCall(p.client, p.execbuf, jobRecord(manifest), &reply, sizeof(reply)) == kIOReturnBadArgument);
         CHECK(table.stats.records == before && p.ring.lastSubmitted() == f7);
     }
 

@@ -524,17 +524,13 @@ boots v4b6 and v5b3 with persistent Data.
 5. **password -> Finder: 25 s on the RAM boot, ~9 s installed** (the user's first-login caches on the seed; iconservicesagent and
    others at a core each, ufs3 76 s). Item 2's seed would cover it.
 6. **SecurityAgent -> visible login window**: <= 10 s here, 10-16 s on the November 14 installed boots. NativeGopDisplay's whole-frame
-   copy costs ~21.5 ms, 17.5 ms of it reading the surface uncached (ufs4a: `read 17456 us`). Copy mode bit 1 (cacheable reads,
-   DC CIVAC first) exists but never ran on the tablet: **`native-gop-display-copy-ab=1`** (2026-11-14) runs both on one boot, one
-   report period each, and the period line gives each mode's read and copy means.
+   copy costs ~21.5 ms, 17.5 ms of it reading the surface uncached (ufs4a: `read 17456 us`). The installed internal panel now uses PianoDpu flips for eligible frames.
 
 **Markers added for the next boots** (2026-11-14): PianoA830's `X opens the accelerator, type T: R (at N ms)` (every GUI process's
 GPU open with its uptime), NativeGopDisplay's `first frame (swap N) ... (at N ms)` and `first lit frame: frame N, P% non-black,
 mean #RRGGBB, at N ms (N ms after the first frame)` (once, at the first copied frame at least half lit).
 
-**ufs5** used ufs4a's switches + `piano-cpufreq-boost=120` + `pc-sample=2
-pc-sample-hz=500` + `native-gop-display-copy-ab=1`, kernel 0070 (0069's restart path, 0070's M4 hardening). The control is ufs4a
-(the same image line without the three); `ufs5b` (the same without the boost) separates the boost from the rest if needed.
+**ufs5** used kernel 0070 (0069's restart path with 0070's M4 hardening) and added CPU frequency boost and 500 Hz PC sampling to the ufs4a setup.
 
 ### 11.1 Historical warm RAM test seed (2026-11-14)
 

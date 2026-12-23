@@ -50,7 +50,7 @@
 #include <pexpert/device_tree.h>
 #include <sys/kauth.h>
 #include <sys/sysctl.h>
-#include "../PianoDpu/PianoDpuFlipClient.h"   // the zero-copy flip's request (native-gop-display-flip=1)
+#include "../PianoDpu/PianoDpuFlipClient.h"   // the zero-copy flip's request
 #include "../PianoDpu/DpuModes.h"
 #include <PianoRam.h>
 #include "../PianoDp/DpFake.h"                 // D6: the second, RAM-backed test display (piano-dp-fake)
@@ -526,7 +526,7 @@ private:
     __attribute__((noinline)) void prepareProgrammed(IOMFBSwapIORequest *, uint8_t, bool, bool cursorPositionOnly);
     __attribute__((noinline)) bool drawJob(const Job &, bool covered, bool *flipped, bool *shown);
     __attribute__((noinline)) void admitProgrammed(IOMFBSwapIORequest *, const gopcompose::LayerChange &);
-    __attribute__((noinline)) bool copyStats(const gopcompose::Plan &, uint64_t began, uint64_t abReadBefore,
+    __attribute__((noinline)) bool copyStats(const gopcompose::Plan &, uint64_t began,
                                             uint64_t width, uint64_t height, bool haveBase, bool first, bool thumb, bool refresh);
     void noteJobFence(const Job &, bool covered);
     bool runJob(const Job &, bool retired, bool covered, bool *flipped, bool *shown);
@@ -542,8 +542,12 @@ private:
     void noteLayers(const gopcompose::SwapLayers &, uint32_t swapID);
     static void jobDoneAction(OSObject *, IOInterruptEventSource *, int);
     static void holdKickAction(OSObject *, IOInterruptEventSource *, int);
-    bool cursorHoldIndependent(IOMFBSwapIORequest *swap);
-    bool cursorBatchBaseReady(IOMFBSwapIORequest *swap);
+    bool cursorHoldIndependent(IOMFBSwapIORequest *swap, bool fenceLane = false);
+    IOMFBSwapIORequest *unlinkQueuedSwap_gated(IOMFBSwapIORequest *swap);
+    void drainFenceCursor_gated();
+    void noteIdleSwap(bool cursorOnly);
+    bool hasQueuedBase(IOMFBSwapIORequest *swap) const;
+    uint64_t cursorCommitDeadline(IOMFBSwapIORequest *next);
     struct SwapDrain {
         uint64_t pacedWake = 0;
         bool waitingForTime = false, waitingForHold = false;
@@ -569,6 +573,8 @@ private:
     {
         return fVblankArg && !fVblankDead && fVblankIrq && !(fExternal && !fPhysical) && !softwarePaced();
     }
+    bool cursorVblankEligible() const;
+    void observeVblankStamp_gated();
     IOInterruptEventSource *fVblankIrq = nullptr;
     IOService *fDpuVblank = nullptr;
     const OSSymbol *fDpuVblankSymbol = nullptr;
@@ -704,7 +710,6 @@ private:
     volatile bool fLastFlipped;       // the job the swap waited for was flipped (flip mode)
     bool fFrameCovered;               // copy thread: the last frame's copy waited for its fence and saw it retired
     bool fNeedFenced;                 // copy thread: the fence the panel's state needs (the newest swap job's), when it has one
-    uint32_t fNeedFence;
     volatile bool fUnfinished;        // copy thread -> work loop: a swap's job was left undrawn (its fence had not passed): retry
     volatile uint64_t fAbortSerial;   // work loop -> copy thread: the refresh with this serial stops at its next row
     uint64_t fUnfinishedJobs, fRetries, fRefreshAborts;
@@ -731,8 +736,8 @@ private:
     bool fGpuFences;
     IOService *fGpu;                  // retained once found (written once, by the swap path)
     const OSSymbol *fGpuFenceSymbol;
-    // Per-surface GPU fence (NativeAdrenoSurfaceFence.h): PianoA830's "native-adreno-surface-fences" answers with the fence of the work that
-    // wrote the swap's surface; machdep.piano_surface_fence on the GPU is the live off-control. Counted per period next to the GPU wait.
+    // Per-surface GPU fence (NativeAdrenoSurfaceFence.h): PianoA830's "native-adreno-surface-fences-v2" answers with the fence of the work that
+    // wrote the swap's surface. Counted per period next to the GPU wait.
     // Its symbol (gSurfaceFenceSymbol) and pick counters (SwapState::surfFencePick) live outside the class: 16 KiB bound.
     const OSSymbol *fGpuFenceEventSymbol = nullptr;   // gpu-gap A: the fence wait on PianoA830's completion event
     uint64_t fGpuLookupNext;          // mach time of the next lookup while none was found
@@ -825,7 +830,7 @@ private:
     void swapBrightness(const uint8_t *rec);   // 2026-11-21: the swap's nits to PianoBacklight
     int32_t fSwapNitsLast = -1;
     uint32_t fSwapNitsSent = 0;
-    // Zero-copy flips (boot-arg native-gop-display-flip=1, with PianoDpu's piano-dpu=2 piano-dpu-flip=4; docs/drivers/dpu.md §4.1;
+    // Zero-copy flips (with PianoDpu serving flips; docs/drivers/dpu.md §4.1;
     // without the argument nothing of this runs): the copy thread hands a swap's surface, after the GPU fence wait, to PianoDpu's
     // "PianoDpuFlip" (package/PianoDpu/PianoDpuFlipClient.h), found by class like the GPU; refused, it copies the surface as before
     // and asks for the boot framebuffer back. The swap completes only then (native-gop-display-defer=2: on the work loop, fJobDone):
@@ -851,7 +856,8 @@ private:
     uint64_t fLosslessFlips;
     // The PianoDpu presents, the cursor plane's removal and the two restores are never inlined: each keeps a request by value, and
     // since the flip trace grew the requests (two words) an inlined one pushes its caller's frame past the kext's 384-byte limit.
-    bool __attribute__((noinline)) dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request, bool producerComplete = false);
+    bool __attribute__((noinline)) dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request, bool producerComplete = false,
+                                          bool *cursorVisible = nullptr);
     IOMemoryDescriptor *fillFlip(IOSurface *, PianoDpuFlipRequest &, bool &normalized);
     bool __attribute__((noinline)) callCursor(PianoDpuCursorRequest &, bool positionOnly = false);
     bool __attribute__((noinline)) clearCursorPlane();
@@ -866,8 +872,10 @@ private:
     // at file scope (gFlipTrace: the class is at its allocation bound); these only build the records, never inlined (frame limits).
     void __attribute__((noinline)) traceRecord(gopcompose::fliptrace::Present &present) const;
     void __attribute__((noinline)) traceFlip(const IOSurface *surface, const PianoDpuFlipRequest &request, bool answered, bool covered) const;
-    void __attribute__((noinline)) traceCursor(const PianoDpuCursorRequest &cursor, bool shown) const;
-    void __attribute__((noinline)) traceDirect(const PianoDpuDirectRequest &request, const PianoDpuCursorRequest *cursor, bool latched) const;
+    uint32_t cursorHoldUs() const;
+    void __attribute__((noinline)) traceCursor(const PianoDpuCursorRequest &cursor, bool shown, bool armed, uint32_t holdUs) const;
+    void __attribute__((noinline)) traceDirect(const PianoDpuDirectRequest &request, const PianoDpuCursorRequest *cursor, bool latched,
+                                               uint32_t holdUs) const;
     void __attribute__((noinline)) traceSwap(uint32_t swapID, const gopcompose::SwapLayers &layers, const gopcompose::SlotKind *kinds);
     void __attribute__((noinline)) traceJob(const Job &job, const gopcompose::LayerChange &change);
     void __attribute__((noinline)) traceBegin(uint64_t serial);
@@ -910,12 +918,20 @@ private:
     static int directStats(struct sysctl_oid *, void *, int, struct sysctl_req *);
     void recordDirectLeaseFailure(pianodisplay::LeaseDiagnostic, IOSurface *, IOMemoryDescriptor *,
                                   const gopdirect::Surface *);
-    uint32_t __attribute__((noinline)) callDirect(PianoDpuDirectRequest &, PianoDpuCursorRequest * = nullptr);
+    uint32_t __attribute__((noinline)) callDirect(PianoDpuDirectRequest &, PianoDpuCursorRequest * = nullptr,
+                                                   bool *cursorVisible = nullptr);
     uint32_t callDirectFrame(PianoDpuDirectRequest &, const Job &, IOSurface *);
-    bool runDirectJob(const Job &, bool retired, bool covered, bool &flipped, bool *shown);
+    bool runDirectJob(const Job &, bool retired, bool covered, bool &flipped, bool *shown, bool deferFence);
+    bool runOrdinaryFallback(const Job &, bool retired, bool covered, bool &flipped, bool *shown, bool deferFence);
     bool runVideoJob(const Job &, bool &flipped, bool &settled);   // piano-dpu-yuv: the fullscreen 420v on the base VIG pair
     bool runCursorPosition(const Job &);
-    void runCursorBeforeFence(const Job &);
+    bool cursorCanOutliveBase(const Job &);
+    void openFenceCursor(const Job &);
+    uint64_t __attribute__((noinline)) serviceFenceCursor();
+    void closeFenceCursor(bool retired);
+    void takeFenceCursor(bool close);
+    uint64_t nextFenceCursorCutoff(uint64_t now, uint64_t period) const;
+    void releaseHeldCursor();
     void prepareCursorRetry(Job &);
     static void setVideoSurface(const void *surface, bool ready);
     bool readDirectFence(pianodisplay::Fence &);
@@ -923,7 +939,7 @@ private:
     bool directSourcesCurrent(const Job &);
     bool directLeaseCurrent();
     bool yieldDirectToDp();
-    bool __attribute__((noinline)) restoreDirect();
+    bool __attribute__((noinline)) restoreDirect(bool keepCursor = false);
     bool pausePresentation(bool keepParkedOnFailure = false);
     void resumePresentation();
     // The PianoDpu callouts (docs/drivers/dpu.md §4.3-4.5), each off without its boot argument (and then nothing of this runs):
@@ -962,34 +978,25 @@ private:
     uint32_t fMatrixCalls, fMatrixChanges, fMatrixHash, fCorrectionCalls, fCorrectionChanges, fCorrectionLast;
     IOService *dpuService(bool now);
     IOReturn nightShiftCall(const char *name, void *value = nullptr);
-    // The copy's cost (boot-arg native-gop-display-copy=BITS, default 0: nothing of this runs). A copy is ~20-39 ms for 3200x2136
-    // BGRA, most of it reading the surface (uncached).
-    //   bit 0: (since 2026-11-12 the default, native-gop-display-refresh=1) a frame whose copy waited for the GPU's fence and saw it
-    //          retired needs no refresh copies but the last (tick 30); with native-gop-display-refresh=2 it brings that back
-    //   bit 1: surfaces mapped cacheable, the rows each job reads cleaned and invalidated by VA (DC CIVAC) after the fence wait and
-    //          before the read, so the read streams through the cache instead of single uncached loads
-    static constexpr uint32_t kCopyFencedRefresh = 1, kCopyCachedRead = 2;
-    uint32_t fCopyMode;
     uint32_t fCopyThreads = gopcopy::kMaxWorkers;
     bool fCopyThreadsSysctl = false;
-    // native-gop-display-copy-ab=1 (2026-11-14, one-boot A/B of copy mode bit 1): every report period the work loop asks for the
-    // other read mode (fCopyModeWanted), the copy thread takes it before its next job (its surface maps let go, so the next jobs map
-    // them again the new way), and each whole-frame copy's read time is counted by the mode it really used (fAbReads/fAbReadNs:
-    // [0] uncached, [1] cached), printed in the period line.
-    bool fCopyAB = false;
-    volatile uint32_t fCopyModeWanted = 0;
-    uint64_t fAbReads[2] = {}, fAbReadNs[2] = {}, fAbCopyNs[2] = {}, fAbSwitches = 0;
-    bool fCachedMapRefused;
     // Surface maps (surfaceBytes, all boot): prepared read-only because their own direction was refused; not prepared or not mapped
     // (each such frame reads black: its "cannot map" line).
     uint64_t fReadOnlyPrepares = 0, fMapFailures = 0;
-    uint64_t fRefreshSkipped, fInvalidateNs, fInvalidates;
+    uint64_t fRefreshSkipped;
     bool gpuFence(uint32_t *fence, pianodisplay::Fence *direct = nullptr);
     bool readGpuFences(uint32_t *submitted, uint32_t *retired);
-    void pickSurfaceFence(const gopcompose::SwapLayers &layers, bool &fenced, uint32_t &fence, uint32_t *globalAtProgram = nullptr);
-    __attribute__((noinline)) void checkSurfaceFence(const Job &job, uint32_t swapID);
-    bool waitGpuFence(uint32_t fence, bool *answered);
-    bool gpuRetired(uint32_t fence);
+    uint32_t querySurfaceFence(const IOSurface *, NativeAdrenoSurfaceFenceReply &);
+    uint64_t pickSurfaceFence(const Job &);
+    bool checkSurfaceFence(const Job &, uint32_t swapID, uint64_t picked, uint64_t &global);
+    __attribute__((noinline)) gopfence::Acquire waitJobFence(const Job &, bool ordinary, uint64_t started = mach_absolute_time());
+    __attribute__((noinline)) gopfence::Acquire waitProducerFence(const Job &, bool ordinary, uint64_t started);
+    gopfence::Acquire waitDirectFallback(const Job &);
+    gopfence::WorkerAcquire acquireWorkerFence(const Job &, gopfence::Route);
+    bool readGpuFenceSequence(uint64_t *issued, uint64_t *retired);
+    bool waitGpuFence(uint64_t fence, bool *answered, uint64_t acquireStarted, bool exact = false);
+    bool panelFenceReady();
+    bool gpuRetired(uint32_t fence, bool requireAnswer = false);
     gopswapinfo::Ring<SwapInfo, kSwapInfoRing> fSwapInfo;
     bool fSwapInfoHoldEnabled = false;
     void flushSwapInfo_gated();
@@ -1090,7 +1097,22 @@ struct NativeGopDisplay::SwapState : gopswap::SwapChainTimeline {
     // Under fCopyLock. The image is only an eligibility hint. PianoDpu checks
     // its own active window before it honors a position-only request.
     gopcompose::CursorHoldImage cursorHoldImage;
-    unsigned cursorBatches = 0;
+    struct CursorCommit {
+        uint64_t since = 0, deadline = 0;
+        bool owed = false;        // the worker's base job carries a position DMA4 has not taken yet
+    };
+    CursorCommit pendingCursor;   // fCopyLock: the position in the waiting slot
+    CursorCommit activeCursor;    // copy worker: the position in its job
+    struct {
+        uint64_t opened = 0, cutoff = 0, period = 0;   // absolute time; no cutoff: the wait has no position to serve
+    } cursorWait;                 // copy worker, during waitJobFence
+    bool drainingCursor = false;  // fCopyLock: a base can still join the position in this drain
+    struct {
+        const void *glyph = nullptr;  // borrowed from the worker's retained base job while it waits
+        int32_t x = 0, y = 0;
+        bool pending = false;
+    } fenceCursor;  // fCopyLock
+    bool fenceCursorNeedsDrain = false;  // fCopyLock: a position arrived before the worker opened the fence lane
 
     // Serialized by the family work loop.
     Job refresh, programmed, queued;
@@ -1107,16 +1129,23 @@ struct NativeGopDisplay::SwapState : gopswap::SwapChainTimeline {
     // read and reset per period by swap_begin_gated. Kept in SwapState so NativeGopDisplay stays under its 16 KiB bound.
     struct SurfFenceCheck {
         uint64_t early = 0, advanced = 0, unknown = 0;
-        uint32_t maxDist = 0;
-        uint32_t earlySwap = 0, earlyPicked = 0, earlyWriter = 0, earlyGlobal = 0;
+        uint64_t maxDist = 0, earlyPicked = 0, earlyWriter = 0, earlyGlobal = 0;
+        uint32_t earlySwap = 0;
     } surfFenceCheck;
-    // Program-time picks (pickSurfaceFence, the swap path), read and reset per period by swap_begin_gated like the class fields they were.
+    // Worker picks, read and reset atomically by the work loop.
     struct SurfFencePick {
         uint64_t hits = 0, misses = 0, kept = 0, saved = 0;
     } surfFencePick;
+    uint64_t acquireFlips[unsigned(gopfence::Source::count)] = {};
+    uint64_t acquireWaitNs[unsigned(gopfence::Source::count)] = {};
+    uint64_t acquireFallbacks = 0;
 
     // Only copyLoop and synchronous calls from it use this section.
     uint64_t fenceObservedUs = 0;
+    uint64_t acquiredFence = 0, needFence = 0, drawAt = 0;
+    bool needFenceExact = false;
+    bool needStrictFence = false;
+    gopfence::Source acquireSource = gopfence::Source::none;
     Job current, retry, shadow;
     gopdirect::Layer layer;
     gopdirect::VideoSurface videoPixels;
@@ -1137,7 +1166,7 @@ struct NativeGopDisplay::SwapState : gopswap::SwapChainTimeline {
 // PianoA830's "piano-gpu-fence-deadline" (PR #19's VSYNC fence deadline boost). Kept out of the class: NativeGopDisplay sits
 // at its 16 KiB size bound (OSDefineMetaClassAndStructors). Interned once by the first start, shared by both heads, never released.
 static const OSSymbol *gGpuDeadlineSymbol;
-// PianoA830's "native-adreno-surface-fences" (per-surface GPU fence), out of the class for the same reason; interned like the one above.
+// PianoA830's "native-adreno-surface-fences-v2" (per-surface GPU fence), out of the class for the same reason; interned like the one above.
 static const OSSymbol *gSurfaceFenceSymbol;
 
 OSDefineMetaClassAndStructors(NativeGopDisplay, IOMobileFramebufferLegacy)
@@ -1882,7 +1911,7 @@ bool NativeGopDisplay::startOnce(IOService *provider)
         fHeightMM = 163;
     }
     // native-gop-display-refresh: 0 none, 1 (default) all six after a frame no fence covered and only the last after one it did,
-    // 2 all six after every frame (the default before 2026-11-12; native-gop-display-copy bit 0 brings it back to 1).
+    // 2 all six after every frame (the default before 2026-11-12).
     fRefreshPolicy = gopcompose::kRefreshUncovered;
     PE_parse_boot_argn("native-gop-display-refresh", &fRefreshPolicy, sizeof(fRefreshPolicy));
     if (fRefreshPolicy > gopcompose::kRefreshAlways)
@@ -1917,7 +1946,7 @@ bool NativeGopDisplay::startOnce(IOService *provider)
         fTimedPresent = timedPresent == 1 || fTimedEstimate;
         fGpuFenceSymbol = OSSymbol::withCStringNoCopy("native-adreno-fences");
         if (!__atomic_load_n(&gSurfaceFenceSymbol, __ATOMIC_ACQUIRE)) {
-            const OSSymbol *surfaceFence = OSSymbol::withCStringNoCopy("native-adreno-surface-fences");
+            const OSSymbol *surfaceFence = OSSymbol::withCStringNoCopy("native-adreno-surface-fences-v2");
             const OSSymbol *expected = nullptr;
             if (surfaceFence && !__atomic_compare_exchange_n(&gSurfaceFenceSymbol, &expected, surfaceFence, false, __ATOMIC_ACQ_REL,
                                                              __ATOMIC_ACQUIRE))
@@ -1941,7 +1970,6 @@ bool NativeGopDisplay::startOnce(IOService *provider)
             lateBoost = 0;
         }
         fLateBoostMhz = lateBoost;
-        PE_parse_boot_argn("native-gop-display-copy", &fCopyMode, sizeof(fCopyMode));
         fCopyThreads = gopcopy::kMaxWorkers;
         PE_parse_boot_argn("native-gop-display-copy-threads", &fCopyThreads, sizeof(fCopyThreads));
         if (fCopyThreads < 1 || fCopyThreads > gopcopy::kMaxWorkers)
@@ -1951,10 +1979,6 @@ bool NativeGopDisplay::startOnce(IOService *provider)
             registerNativeGopCopyThreadsSysctl();
             fCopyThreadsSysctl = true;
         }
-        unsigned copyAB = 0;
-        PE_parse_boot_argn("native-gop-display-copy-ab", &copyAB, sizeof(copyAB));
-        fCopyAB = copyAB != 0;
-        fCopyModeWanted = fCopyMode;
     }();
     if (fExternal) {   // D6: its own timing and size; nothing scans the RAM surface, so no refresh copies; none of the panel's callouts
         fRefreshHz = fFake.hz;
@@ -2053,39 +2077,28 @@ bool NativeGopDisplay::startOnce(IOService *provider)
               fDpuPanel ? " display power (piano-dpu-panel)" : "", fDpuSwaps ? " frames shown (piano-dpu-refresh=auto)" : "",
               fDpuIdle ? " swaps and display power for the idle refresh (piano-dpu-modes=120)" : "");
     }
-    if ((fCopyMode & kCopyFencedRefresh) && fRefreshPolicy == gopcompose::kRefreshAlways)
-        fRefreshPolicy = gopcompose::kRefreshUncovered;
-    if (fCopyAB)
-        GOPLOG("copy A/B: surface reads uncached and cached by turns, one report period each (native-gop-display-copy-ab); "
-              "the period line counts each copy by the mode it used\n");
-    if (fCopyMode)
-        GOPLOG("copy mode %#x:%s%s (native-gop-display-copy)\n", fCopyMode,
-              fCopyMode & kCopyFencedRefresh ? " refresh copies only when no GPU fence covered the frame (and the last one)" : "",
-              fCopyMode & kCopyCachedRead ? " cached surface reads with DC CIVAC first" : "");
     GOPLOG("parallel row copy: %u workers (native-gop-display-copy-threads), runtime sysctl machdep.native_gop_display_copy_threads (1..6)\n",
            fCopyThreads);
-    // Flip mode is on by default where PianoDpu serves flips (piano-dpu=2 with piano-dpu-flip=4 or more, 2026-11-12): the ladder's
-    // last step needs no argument of this driver; native-gop-display-flip=0 keeps the copy, =1 asks PianoDpu whatever its level.
+    // Offer internal frames to PianoDpu when its profile serves flips.
     [&]() __attribute__((noinline)) {
-        unsigned dpuLevel = pianoboot::kDefaultDpuLevel, dpuFlip = 4;   // matches DpuFlip.cpp governed default (piano-dpu-flip=4); explicit =0..3 still overrides
+        unsigned dpuLevel = pianoboot::kDefaultDpuLevel, dpuFlip = 4;   // PianoDpu defaults to serving flips
         PE_parse_boot_argn("piano-dpu", &dpuLevel, sizeof(dpuLevel));
         PE_parse_boot_argn("piano-dpu-flip", &dpuFlip, sizeof(dpuFlip));
-        unsigned flip = dpuLevel >= 2 && dpuFlip >= 4 ? 1 : 0;
-        PE_parse_boot_argn("native-gop-display-flip", &flip, sizeof(flip));
+        const bool flip = dpuLevel >= 2 && dpuFlip >= 4 && !fExternal;
         unsigned directScanout = kPianoDpuDirectDefault;
         PE_parse_boot_argn("piano-dpu-direct-scanout", &directScanout, sizeof(directScanout));
         const auto dpStream = unsigned(dpStreamFromBootArgs());
-        fDirectEnabled = flip && !fExternal && pianoDpuDirectEnabled(directScanout, fDpuSwaps, !fBuiltin && dynamicRefresh == 1, dpStream);
+        fDirectEnabled = flip && pianoDpuDirectEnabled(directScanout, fDpuSwaps, !fBuiltin && dynamicRefresh == 1, dpStream);
         fPairRequested = gopmodes::wantsPair(dynamicRefresh, NATIVE_GOP_IOMFB_ABI, fExternal, fDpuModeHz, fBuiltin, fDirectEnabled);
         if (dynamicRefresh == 1 && !fExternal && !fPairRequested)
             GOPLOG("dynamic refresh requires ABI 2 and piano-dpu-modes=120\n");
-        fFlipMode = flip != 0 && !fExternal;
+        fFlipMode = flip;
         if (fFlipMode) {
             fDpuFlipSymbol = OSSymbol::withCString(kPianoDpuFlipFunction);
             fFlipMode = fDpuFlipSymbol != nullptr;
             fDirectEnabled &= fFlipMode;
             fDefer = gopcompose::kDeferAlways;
-            GOPLOG("flip mode (native-gop-display-flip): each frame offered to PianoDpu (piano-dpu=2 piano-dpu-flip=4), "
+            GOPLOG("flip mode: each frame offered to PianoDpu (piano-dpu=2 piano-dpu-flip=4), "
                    "with composition fallback; a swap completes once on the panel\n");
             unsigned lossless = 1;   // governed default on: the token leaves the line; an explicit =0 still disables, the sysctl still overrides
             PE_parse_boot_argn("native-gop-display-flip-lossless", &lossless, sizeof(lossless));
@@ -2101,7 +2114,6 @@ bool NativeGopDisplay::startOnce(IOService *provider)
         }
         if (fPhysical) {
             fDefer = gopcompose::kDeferAlways;
-            fCopyAB = false;
             fThumbPeriod = 0;
         }
         unsigned scaler = 1;
@@ -2620,7 +2632,7 @@ bool NativeGopDisplay::start_hardware()
         unsigned relbufInfo = 1;
         PE_parse_boot_argn("gop-relbufinfo", &relbufInfo, sizeof(relbufInfo));
         if (relbufInfo == 1) {
-            if (fFrameInfoMode && fJobDone && !fDirectEnabled)
+            if (fFrameInfoMode && fJobDone)
                 fRelbufInfo = setProperty("SupportRelbufInfoCb", 1ULL, 32);
             GOPLOG("gop-relbufinfo=1: %s\n", fRelbufInfo ? "active" :
                    "inactive (requires published capability and the verified fixed 120 Hz frame-info flip path)");
@@ -2978,8 +2990,6 @@ bool NativeGopDisplay::runDpJob(const Job &job, bool retired)
 {
     if (!retired || !job.displayGeneration || job.displayGeneration != dpGeneration())
         return false;
-    if (job.surfaceFenceGlobal)
-        checkSurfaceFence(job, gFlipTraceJob.swapID);
     auto *base = static_cast<IOSurface *>(const_cast<void *>(job.base));
     auto *cursor = static_cast<IOSurface *>(const_cast<void *>(job.overlay));
     const uint32_t width = uint32_t(fVideo.v_width), height = uint32_t(fVideo.v_height);
@@ -3067,20 +3077,17 @@ void NativeGopDisplay::vblankTick(bool fromIrq)
     if (!fromIrq && fDynamicRefresh && (!fVBLDue || now < fVBLDue))
         return;  // a callback from before cancel/rearm cannot consume the new epoch
     swapEdge_gated(now);
-    if (fTimedPresent) {
-        if (fromIrq && fVblankArmed && !(fPowerPublished && !fPowerPublishedOn)) {
-            const uint64_t stamp = __atomic_load_n(&fTimedVblankStamp, __ATOMIC_ACQUIRE);
-            if (fTimedPhase.observe(stamp, fTimedPeriod, fTimedEstimate))
-                ++fTimedEstimates;
-        } else if (!fVblIdle) {
+    if (fTimedPresent || cursorVblankEligible()) {
+        if (fromIrq && !(fPowerPublished && !fPowerPublishedOn))
+            observeVblankStamp_gated();
+        else if (!fVblIdle)
             fTimedPhase.reset();
-        }
     }
     if (fVblIdle) {
         // The absolute idle deadline is already armed. IRQs never extend it.
         if (fVBLDue && now >= fVBLDue) {
             if (fVblankArmed) {
-                vblankArm(false, fPowerPublishedOn);
+                vblankArm(false, fPowerPublishedOn && fTimedEstimate && timedVblankEligible());
                 if (!fExternal)
                     __atomic_fetch_add(&gIdleVblankDisarms, 1, __ATOMIC_RELAXED);
             }
@@ -3105,10 +3112,25 @@ void NativeGopDisplay::vblankIrqFired(OSObject *owner, IOInterruptEventSource *,
     static_cast<NativeGopDisplay *>(owner)->vblankTick(true);
 }
 
+void NativeGopDisplay::observeVblankStamp_gated()
+{
+    if (!fVblankArmed || (fPowerPublished && !fPowerPublishedOn))
+        return;
+    const uint64_t stamp = __atomic_load_n(&fTimedVblankStamp, __ATOMIC_ACQUIRE);
+    if (stamp && fTimedPhase.observe(stamp, fTimedPeriod, fTimedEstimate))
+        ++fTimedEstimates;
+}
+
 bool NativeGopDisplay::timedVblankEligible() const
 {
     return fTimedPresent && fFlipMode && fRefreshContract && !hardwarePair() &&
            fRefreshHz == pianodpu::modes::kInheritedModeHz && fDpuModeHz == fRefreshHz;
+}
+
+bool NativeGopDisplay::cursorVblankEligible() const
+{
+    return !fExternal && !fPhysical && fFlipMode && fCursorMode && !fDpuSwaps && fDpuModeHz && !softwarePaced() &&
+           (fNativeModes || hardwarePair() || fRefreshHz == fDpuModeHz);
 }
 
 // (Dis)arm this instance's client at PianoDpu (the panel instance INTF1's bit, the DP head's INTF0's; PianoDpuVblank,
@@ -3131,19 +3153,19 @@ bool NativeGopDisplay::vblankArm(bool arm, bool keepPeriod)
     r.arm = arm ? 1u : 0u;
     r.mask = fPhysical ? kPianoDpuVsyncIntf0 : kPianoDpuVsyncIntf1;
     uint64_t *timestamp = nullptr;
-    if (arm && timedVblankEligible()) {
+    const bool timed = arm && timedVblankEligible();
+    if (timed || (arm && cursorVblankEligible())) {
         nanoseconds_to_absolutetime(goprefresh::periodNs(fRefreshHz), &fTimedPeriod);
-        nanoseconds_to_absolutetime(1000000000ull, &fTimedHorizon);
         timestamp = &fTimedVblankStamp;
     }
+    if (timed)
+        nanoseconds_to_absolutetime(1000000000ull, &fTimedHorizon);
     const IOReturn status = fDpuVblank->callPlatformFunction(fDpuVblankSymbol, false, &r, fVblankIrq, timestamp, nullptr);
     if (!arm) {
         fVblankArmed = false;
-        if (fTimedPresent) {
-            __atomic_store_n(&fTimedVblankStamp, 0ull, __ATOMIC_RELAXED);
-            if (keepPeriod) fTimedPhase.park();
-            else fTimedPhase.reset();
-        }
+        __atomic_store_n(&fTimedVblankStamp, 0ull, __ATOMIC_RELAXED);
+        if (keepPeriod) fTimedPhase.park();
+        else fTimedPhase.reset();
         return true;
     }
     fVblankArmed = status == kIOReturnSuccess && r.outLive;
@@ -3266,7 +3288,7 @@ void NativeGopDisplay::dropFailedSwaps_gated(const gophold::Failure &failure)
     }
 }
 
-bool __attribute__((noinline)) NativeGopDisplay::cursorHoldIndependent(IOMFBSwapIORequest *swap)
+bool __attribute__((noinline)) NativeGopDisplay::cursorHoldIndependent(IOMFBSwapIORequest *swap, bool fenceLane)
 {
     if (fMaxLayers <= 1 || fExternal || fPhysical || !fFlipMode || !fCursorMode || !cursorPlaneEnabled() ||
         fModeActive || fModeClosing || (fPowerPublished && !fPowerPublishedOn) || fPipe.layers.scaledWidth ||
@@ -3284,7 +3306,7 @@ bool __attribute__((noinline)) NativeGopDisplay::cursorHoldIndependent(IOMFBSwap
     const auto image = fSwapTimeline->cursorHoldImage;
     // A forced/final refresh or repair in the slot can become a base job
     // when merged. Preserve its normally ordered path.
-    const bool needsRefresh = fSlot.busy && fSlot.job.refresh && !gopcompose::intermediateRefresh(fSlot.job);
+    const bool needsRefresh = !fenceLane && fSlot.busy && fSlot.job.refresh && !gopcompose::intermediateRefresh(fSlot.job);
     IOLockUnlock(fCopyLock);
     if (image.surface != glyph || needsRefresh)
         return false;
@@ -3302,19 +3324,82 @@ bool __attribute__((noinline)) NativeGopDisplay::cursorHoldIndependent(IOMFBSwap
                              uint32_t(fVideo.v_width), uint32_t(fVideo.v_height));
 }
 
-bool __attribute__((noinline)) NativeGopDisplay::cursorBatchBaseReady(IOMFBSwapIORequest *swap)
+IOMFBSwapIORequest *NativeGopDisplay::unlinkQueuedSwap_gated(IOMFBSwapIORequest *swap)
 {
-    const unsigned slot = fRoles.baseSlot;
-    const uint32_t bit = 1u << slot;
-    if ((at<uint8_t>(swap, kSwapLayers) & ((1u << kSwapLayerCount) - 1)) != bit ||
-        (at<uint32_t>(swap, kSwapDropReasons) & ~8u))
-        return false;
-    const auto *base = at<IOSurface *>(swap, kSwapMainSurface + 8 * slot);
-    if (!base || gopcompose::slotKind(slot, ioSurfacePixelFormat(base), ioSurfaceWidth(base), ioSurfaceHeight(base),
-                                    fVideo.v_width, fVideo.v_height) != gopcompose::SlotKind::base)
-        return false;
-    uint32_t fence = 0;
-    return (at<uint32_t>(swap, kSwapFenceReady) & bit) || (gpuFence(&fence) && gpuRetired(fence));
+    auto *next = at<IOMFBSwapIORequest *>(swap, kSwapNext);
+    auto **prev = at<IOMFBSwapIORequest **>(swap, kSwapPrev);
+    if (next)
+        at<IOMFBSwapIORequest **>(next, kSwapPrev) = prev;
+    else
+        at<IOMFBSwapIORequest **>(this, kSwapQueueLast) = prev;
+    *prev = next;
+    return next;
+}
+
+// Only a swap that changes coordinates without releasing any layer may
+// complete ahead of the base. The base keeps its family request and serial.
+void __attribute__((noinline)) NativeGopDisplay::drainFenceCursor_gated()
+{
+    auto *&current = at<IOMFBSwapIORequest *>(this, kCurrentSwap);
+    auto *base = current;
+    auto &state = *fSwapTimeline;
+    while (auto *swap = at<IOMFBSwapIORequest *>(this, kSwapQueueFirst)) {
+        if (!cursorHoldIndependent(swap, true))
+            break;
+        const unsigned slot = fRoles.cursorSlot();
+        const auto *glyph = at<IOSurface *>(swap, kSwapMainSurface + 8 * slot);
+        const uint32_t id = at<uint32_t>(swap, kSwapID);
+        int32_t xy[2];
+        memcpy(xy, reinterpret_cast<const uint8_t *>(swap) + kSwapLayerDestRect + 16 * slot, sizeof xy);
+
+        IOLockLock(fCopyLock);
+        if (!state.fenceCursor.glyph && !fDirectBarrier && !fCopyStop)
+            state.fenceCursorNeedsDrain = true;
+        if (state.fenceCursor.glyph != glyph || state.cursorHoldImage.surface != glyph || fDirectBarrier || fCopyStop) {
+            IOLockUnlock(fCopyLock);
+            break;
+        }
+        if (!gopcompose::staleCursorMove(true, id, state.lastCursorSwapID, state.hasCursorSwapID)) {
+            state.fenceCursor.x = fPipe.layers.x1 = xy[0];
+            state.fenceCursor.y = fPipe.layers.y1 = xy[1];
+            state.fenceCursor.pending = true;
+            if (fSlot.busy && fSlot.job.overlay == glyph) {
+                fSlot.job.x1 = xy[0];
+                fSlot.job.y1 = xy[1];
+            }
+        }
+        IOLockUnlock(fCopyLock);
+
+        ++state.hold.cursorBypasses;
+        fSubmitTimes.take(id);
+        noteIdleSwap(true);
+        unlinkQueuedSwap_gated(swap);
+        current = swap;
+        iomfbUpdateSwapInfoState(this, swap, 2);
+        state.markCursorSwap(id);
+        completeDisplaySwap_gated(swap);
+        current = base;
+    }
+}
+
+bool NativeGopDisplay::hasQueuedBase(IOMFBSwapIORequest *swap) const
+{
+    const auto slot = fRoles.baseSlot;
+    for (; swap; swap = at<IOMFBSwapIORequest *>(swap, kSwapNext)) {
+        if (!(at<uint32_t>(swap, kSwapDropReasons) & ~8u) && (at<uint8_t>(swap, kSwapLayers) & (1u << slot)) &&
+            at<IOSurface *>(swap, kSwapMainSurface + 8 * slot))
+            return true;
+    }
+    return false;
+}
+
+uint64_t __attribute__((noinline)) NativeGopDisplay::cursorCommitDeadline(IOMFBSwapIORequest *next)
+{
+    if (!fVblankArmed || !cursorVblankEligible() || !hasQueuedBase(next))
+        return 0;
+    // Queue processing can precede the event-source action for this edge.
+    observeVblankStamp_gated();
+    return goptimed::cursorDeadline(mach_absolute_time(), fTimedPhase.anchor, fTimedPeriod, refreshAbsoluteTime(500000));
 }
 
 gophold::Verdict NativeGopDisplay::holdDefers(IOMFBSwapIORequest *swap)
@@ -3384,7 +3469,9 @@ bool NativeGopDisplay::deferTimedPresent(IOMFBSwapIORequest *swap)
 NativeGopDisplay::SwapDrain __attribute__((noinline)) NativeGopDisplay::drainSwaps_gated(uint64_t pacedPeriod)
 {
     SwapDrain result;
-    bool cursorBatch = false;
+    if (at<IOMFBSwapIORequest *>(this, kCurrentSwap))
+        drainFenceCursor_gated();
+    bool drainingCursor = false;
     while (clean_queue_gated()) {
         const uint64_t now = pacedPeriod ? mach_absolute_time() : 0;
         if (pacedPeriod && (result.pacedWake = fPresentationPace.deferUntil(now)))
@@ -3409,25 +3496,18 @@ NativeGopDisplay::SwapDrain __attribute__((noinline)) NativeGopDisplay::drainSwa
         }
         at<IOMFBSwapIORequest *>(this, kCurrentSwap) = swap;
         iomfbUpdateSwapInfoState(this, swap, 2);
-        IOMFBSwapIORequest *next = at<IOMFBSwapIORequest *>(swap, kSwapNext);
-        IOMFBSwapIORequest **prev = at<IOMFBSwapIORequest **>(swap, kSwapPrev);
-        if (next)
-            at<IOMFBSwapIORequest **>(next, kSwapPrev) = prev;
-        else
-            at<IOMFBSwapIORequest **>(this, kSwapQueueLast) = prev;
-        *prev = next;
+        IOMFBSwapIORequest *next = unlinkQueuedSwap_gated(swap);
         if ((at<uint32_t>(swap, kSwapDropReasons) & ~8u) == 0) {
             if (cursorPositionOnly) {
                 ++fSwapTimeline->hold.cursorBypasses;
-                // Let a ready base in this drain merge into the cursor job
-                // before the worker can take it. Release it even if the next
-                // request must wait for its producer or presentation time.
-                if (next && !cursorBatch && cursorBatchBaseReady(next)) {
-                    IOLockLock(fCopyLock);
-                    ++fSwapTimeline->cursorBatches;
-                    cursorBatch = true;
-                    IOLockUnlock(fCopyLock);
-                }
+                // Keep the slot open to the base even while its producer is
+                // unfinished. The first position keeps the earlier cutoff.
+                const uint64_t deadline = cursorCommitDeadline(next);
+                IOLockLock(fCopyLock);
+                fSwapTimeline->drainingCursor = drainingCursor = true;
+                if (!fSwapTimeline->pendingCursor.since && deadline)
+                    fSwapTimeline->pendingCursor = {mach_absolute_time(), deadline};
+                IOLockUnlock(fCopyLock);
             }
             const uint64_t prevFrames = fFrames;
             program_hardware_gated(cursorPositionOnly);
@@ -3438,12 +3518,16 @@ NativeGopDisplay::SwapDrain __attribute__((noinline)) NativeGopDisplay::drainSwa
             fDropped++;
         }
     }
-    if (cursorBatch) {
-        IOLockLock(fCopyLock);
-        if (!--fSwapTimeline->cursorBatches)
-            IOLockWakeup(fCopyLock, &fSlot, true);
-        IOLockUnlock(fCopyLock);
+    IOLockLock(fCopyLock);
+    const bool lostBase = fSwapTimeline->pendingCursor.deadline && fSlot.busy && fSlot.job.onlyCursorPosition() &&
+        !hasQueuedBase(at<IOMFBSwapIORequest *>(this, kSwapQueueFirst));
+    if (drainingCursor || lostBase) {
+        fSwapTimeline->drainingCursor = false;
+        if (lostBase || !fSlot.busy || !fSlot.job.cursorPositionOnly)
+            fSwapTimeline->pendingCursor = {};
+        IOLockWakeup(fCopyLock, &fSlot, true);
     }
+    IOLockUnlock(fCopyLock);
     return result;
 }
 
@@ -3640,6 +3724,11 @@ IOReturn NativeGopDisplay::swap_begin_gated()
                    c[unsigned(C::presents)], c[unsigned(C::base)], c[unsigned(C::cursorOnly)], c[unsigned(C::both)], c[unsigned(C::boot)],
                    c[unsigned(C::hide)], c[unsigned(C::refused)], c[unsigned(C::completions)], c[unsigned(C::retScanned)],
                    c[unsigned(C::sameFrame)], c[unsigned(C::cursorMixer)], c[unsigned(C::layersChanged)]);
+            if (c[unsigned(C::cursorMerged)] || c[unsigned(C::cursorHeld)])
+                GOPLOG("flip trace cursor: merged=%llu held=%llu hold_us_lt250=%llu lt1000=%llu lt4000=%llu lt8000=%llu ge8000=%llu\n",
+                       c[unsigned(C::cursorMerged)], c[unsigned(C::cursorHeld)], c[unsigned(C::heldBelow250)],
+                       c[unsigned(C::heldBelow1000)], c[unsigned(C::heldBelow4000)], c[unsigned(C::heldBelow8000)],
+                       c[unsigned(C::heldAtLeast8000)]);
         }();
         if (fCursorJobs)
             GOPLOG("cursor: %llu updates of its old and new rectangles, mean %llu us max %llu us, last at (%d, %d)\n", fCursorJobs,
@@ -3683,11 +3772,15 @@ IOReturn NativeGopDisplay::swap_begin_gated()
                   fGpuSliceWakes);
         [&]() __attribute__((noinline)) {
             uint64_t checkEarly = 0, checkAdvanced = 0, checkUnknown = 0;
-            uint32_t checkMaxDist = 0, earlySwap = 0, earlyPicked = 0, earlyWriter = 0, earlyGlobal = 0;
+            uint64_t checkMaxDist = 0, earlyPicked = 0, earlyWriter = 0, earlyGlobal = 0;
+            uint32_t earlySwap = 0;
             SwapState::SurfFencePick picks;
             if (fSwapTimeline) {
-                picks = fSwapTimeline->surfFencePick;
-                fSwapTimeline->surfFencePick = {};
+                auto &p = fSwapTimeline->surfFencePick;
+                picks.hits = __atomic_exchange_n(&p.hits, 0, __ATOMIC_RELAXED);
+                picks.misses = __atomic_exchange_n(&p.misses, 0, __ATOMIC_RELAXED);
+                picks.kept = __atomic_exchange_n(&p.kept, 0, __ATOMIC_RELAXED);
+                picks.saved = __atomic_exchange_n(&p.saved, 0, __ATOMIC_RELAXED);
                 auto &c = fSwapTimeline->surfFenceCheck;
                 const uint64_t earlySeen = __atomic_load_n(&c.early, __ATOMIC_ACQUIRE);
                 if (earlySeen) {
@@ -3708,9 +3801,8 @@ IOReturn NativeGopDisplay::swap_begin_gated()
                 }
             }
             if (picks.hits || picks.misses || picks.kept || checkEarly || checkAdvanced || checkUnknown) {
-                GOPLOG("surface fence: %llu swaps waited for their own surface's fence (mean %llu fences earlier than the ring's newest), %llu "
-                       "surfaces the GPU never saw written, %llu kept the ring's newest (switch machdep.piano_surface_fence off, GPU not answering "
-                       "or no surface page); check: early %llu (max distance %u) advanced %llu unknown %llu\n",
+                GOPLOG("surface fence: %llu picks used the surface's fence (mean %llu fences earlier than the ring's newest), %llu "
+                       "surfaces the GPU never saw written, %llu kept the PROGRAM fence (GPU not answering or no surface page); check: early %llu (max distance %llu) advanced %llu unknown %llu\n",
                        static_cast<unsigned long long>(picks.hits),
                        static_cast<unsigned long long>(picks.hits ? picks.saved / picks.hits : 0),
                        static_cast<unsigned long long>(picks.misses),
@@ -3719,9 +3811,21 @@ IOReturn NativeGopDisplay::swap_begin_gated()
                        static_cast<unsigned long long>(checkAdvanced),
                        static_cast<unsigned long long>(checkUnknown));
                 if (checkEarly)
-                    GOPLOG("surface fence EARLY: swap %u picked %u later writer %u global-at-program %u\n",
+                    GOPLOG("surface fence EARLY prevented: swap %u picked %llu later writer %llu global-at-program %llu\n",
                            earlySwap, earlyPicked, earlyWriter, earlyGlobal);
             }
+        }();
+        [&]() __attribute__((noinline)) {
+            if (fExternal) return;
+            const auto &s = *fSwapTimeline;
+            const auto read = [](const uint64_t *c, gopfence::Source source) {
+                return __atomic_load_n(&c[unsigned(source)], __ATOMIC_RELAXED);
+            };
+            using S = gopfence::Source;
+            GOPLOG("fence acquire since start: flips surface/global/none %llu/%llu/%llu, wait us %llu/%llu/%llu, global fallbacks %llu\n",
+                   read(s.acquireFlips, S::surface), read(s.acquireFlips, S::global), read(s.acquireFlips, S::none),
+                   read(s.acquireWaitNs, S::surface) / 1000, read(s.acquireWaitNs, S::global) / 1000,
+                   read(s.acquireWaitNs, S::none) / 1000, __atomic_load_n(&s.acquireFallbacks, __ATOMIC_RELAXED));
         }();
         if (fFrameInfoMode) {
             const auto &f = fFrameInfoStats;
@@ -3762,23 +3866,6 @@ IOReturn NativeGopDisplay::swap_begin_gated()
                            arm ? "deadline" : "legacy", s.waits, s.sleeps, s.sleepNs / 1000, s.lateSleeps);
             }
         }
-        if (fCopyMode) {   // what the copy mode saved: refresh copies not made (at this period's mean copy time), the reads' cost
-            const uint64_t mean = fCopies ? fCopyNs / fCopies : 0;
-            GOPLOG("copy mode %#x: %llu refresh copies skipped (about %llu ms of copying saved, mean copy %llu us); "
-                  "%llu cache invalidations mean %llu us%s\n", fCopyMode, fRefreshSkipped, fRefreshSkipped * mean / 1000000, mean / 1000,
-                  fInvalidates, fInvalidates ? fInvalidateNs / fInvalidates / 1000 : 0,
-                  fCachedMapRefused ? " (a cacheable mapping was refused: those surfaces read uncached)" : "");
-            fInvalidates = fInvalidateNs = 0;
-        }
-        if (fCopyAB) {
-            GOPLOG("copy A/B: uncached %llu copies, read mean %llu us, copy mean %llu us; cached %llu copies, read mean %llu us, "
-                  "copy mean %llu us; %llu switches; next period %s\n", fAbReads[0], fAbReads[0] ? fAbReadNs[0] / fAbReads[0] / 1000 : 0,
-                  fAbReads[0] ? fAbCopyNs[0] / fAbReads[0] / 1000 : 0, fAbReads[1], fAbReads[1] ? fAbReadNs[1] / fAbReads[1] / 1000 : 0,
-                  fAbReads[1] ? fAbCopyNs[1] / fAbReads[1] / 1000 : 0, fAbSwitches,
-                  (fCopyModeWanted & kCopyCachedRead) ? "uncached" : "cached");
-            fAbReads[0] = fAbReads[1] = fAbReadNs[0] = fAbReadNs[1] = fAbCopyNs[0] = fAbCopyNs[1] = 0;
-            __atomic_store_n(&fCopyModeWanted, fCopyModeWanted ^ kCopyCachedRead, __ATOMIC_RELEASE);
-        }
         fRefreshSkipped = 0;
         fGpuWaits = fGpuWaitNs = fGpuWaitMaxNs = fGpuTimeouts = 0;
         fGpuEventWakes = fGpuSliceWakes = 0;
@@ -3804,11 +3891,12 @@ IOReturn NativeGopDisplay::swap_begin_gated()
             fVBLDue = mach_absolute_time() + fTimedPeriod * goptimed::VblankPhase::kIdleFrames;
         }
         fVblIdle = true;
-        if (!fExternal && fPowerPublished && fPowerPublishedOn && fTimedEstimate && timedVblankEligible() &&
-            fVblankArmed) {
+        const bool keepPeriod = fTimedEstimate && timedVblankEligible();
+        if (!fExternal && !(fPowerPublished && !fPowerPublishedOn) && fVblankArmed &&
+            (keepPeriod || cursorVblankEligible())) {
             if (fVBLDue > mach_absolute_time())
                 return fVBL->wakeAtTime(fVBLDue);
-            vblankArm(false, true);
+            vblankArm(false, keepPeriod);
             __atomic_fetch_add(&gIdleVblankDisarms, 1, __ATOMIC_RELAXED);
         }
         if (fVblankArmed) vblankArm(false);
@@ -4059,7 +4147,7 @@ IOReturn NativeGopDisplay::do_power_state_change_gated()
     bool on = at<uint32_t>(this, kSystemPowerState) && at<uint32_t>(this, kAPIPowerState);
     if (!on && fDisplayOn && fSwapTimeline)
         __atomic_store_n(&fSwapTimeline->bootCoverInterrupted, true, __ATOMIC_RELEASE);
-    if (fTimedPresent && (!on || on != fDisplayOn)) {
+    if (!on || on != fDisplayOn) {
         __atomic_store_n(&fTimedVblankStamp, 0ull, __ATOMIC_RELAXED);
         fTimedPhase.reset();
     }
@@ -4524,12 +4612,7 @@ void NativeGopDisplay::program_hardware_gated(bool cursorPositionOnly)
                                     fSwapTimeline->lastCursorSwapID, fSwapTimeline->hasCursorSwapID);
     if (isCursorOnlySwap)
         fSwapTimeline->markCursorSwap(swapID);
-    if (fDpuIdle && !fDpuSwaps && fDpuSwapSymbol) {   // the idle refresh: frame or cursor activity (refresh=auto: below)
-        IOService *dpu = dpuService(false);
-        if (dpu)
-            dpu->callPlatformFunction(fDpuSwapSymbol, false,
-                isCursorOnlySwap ? reinterpret_cast<void *>(kPianoDpuSwapCursorOnly) : nullptr, nullptr, nullptr, nullptr);
-    }
+    noteIdleSwap(isCursorOnlySwap);
     const gopcompose::SwapLayers &scanoutView = composed;   // == layers on the one-layer contract
     uint8_t rawChanges = 0;
     if ((fDirectEnabled || fPhysical) && !cursorPositionOnly) {
@@ -4542,6 +4625,15 @@ void NativeGopDisplay::program_hardware_gated(bool cursorPositionOnly)
     prepareProgrammed(swap, rawChanges, detachedOther, cursorPositionOnly);
 }
 
+void NativeGopDisplay::noteIdleSwap(bool cursorOnly)
+{
+    if (fDpuIdle && !fDpuSwaps && fDpuSwapSymbol) {
+        if (IOService *dpu = dpuService(false))
+            dpu->callPlatformFunction(fDpuSwapSymbol, false,
+                cursorOnly ? reinterpret_cast<void *>(kPianoDpuSwapCursorOnly) : nullptr, nullptr, nullptr, nullptr);
+    }
+}
+
 void NativeGopDisplay::prepareProgrammed(IOMFBSwapIORequest *swap, uint8_t rawChanges, bool detachedOther, bool cursorPositionOnly)
 {
     const bool roleMapped = fMaxLayers > 1;
@@ -4551,11 +4643,9 @@ void NativeGopDisplay::prepareProgrammed(IOMFBSwapIORequest *swap, uint8_t rawCh
     uint32_t fence = 0;
     pianodisplay::Fence producer;
     bool fenced = !cursorPositionOnly && gpuFence(&fence, fDirectEnabled ? &producer : nullptr);
-    if (fPipeline && !cursorPositionOnly) {   // the sequence read when this swap was queued, if it has one that is still good; else the one just read
-        const gopticket::Selection selection = fTickets.select(swap, swapID, ticketNowUs(),
-            fFlipMode && __atomic_load_n(&fPipelineUse, __ATOMIC_ACQUIRE) != 0, fenced, fence);
-        fenced = selection.fenced;
-        fence = selection.fence;
+    if (!fenced && fDirectEnabled && !cursorPositionOnly) {
+        producer = {};
+        fenced = gpuFence(&fence);   // A lease still requires its own producer snapshot.
     }
     // piano-dpu-yuv: the fullscreen video role (GopLayerRoles.h): its slot, whether this swap started or ended it, and the surface the copy
     // thread presents. With the switch at 0 and no video up nothing here runs and swapJob gets its defaults.
@@ -4573,18 +4663,32 @@ void NativeGopDisplay::prepareProgrammed(IOMFBSwapIORequest *swap, uint8_t rawCh
         if (videoEdge)
             GOPLOG("yuv: swap %u: the fullscreen video %s (slot %u)\n", swapID, up ? "starts" : "ends", up ? videoSlot : 0u);
     }
-    // Per-surface fence: the flip waits for the work that wrote its own surface, not for everything the ring handed out. Only the flip of the
-    // internal panel's desktop alone; everything else keeps the rule above (the ring's newest fence or the ticket) bit for bit.
-    uint32_t surfFenceGlobal = 0;
-    if (fFlipMode && fGpuFences && fenced && !fExternal && !fDirectEnabled && !detachedOther && videoSlot == gopcompose::LayerRoles::kNoSlot &&
-        !videoEdge)
-        pickSurfaceFence(composedJob, fenced, fence, &surfFenceGlobal);
     gopcompose::LayerChange change;
     auto &job = fSwapTimeline->programmed;
     job = fPipe.swapJob(composedJob, fenced, fence, fFlipMode, &change, videoSlot, videoEdge);
     job.cursorPositionOnly = cursorPositionOnly && job.kind == Job::kCursor;
-    if (surfFenceGlobal && job.kind != Job::kNone)
-        job.surfaceFenceGlobal = surfFenceGlobal;
+    job.surfaceAcquire = gopfence::surfaceEligible(fFlipMode, fGpuFences, fenced, fExternal, detachedOther,
+        videoSlot != gopcompose::LayerRoles::kNoSlot, videoEdge, (composedJob.mask & 1u) && job.base,
+        job.overlay && job.overlayChanged);
+    if (job.surfaceAcquire) {
+        uint64_t issued = 0;
+        if (readGpuFenceSequence(&issued, nullptr)) {
+            job.fenceSequence = issued;
+            job.fence = fence = uint32_t(issued);
+        }
+    }
+    // Ordinary acquires fall back to the PROGRAM watermark. The next queue
+    // observation prunes their unused tickets when they leave the queue.
+    if (fPipeline && !cursorPositionOnly && !job.surfaceAcquire) {
+        const auto selection = fTickets.select(swap, swapID, ticketNowUs(),
+            fFlipMode && __atomic_load_n(&fPipelineUse, __ATOMIC_ACQUIRE) != 0, fenced, fence);
+        if (job.kind != Job::kNone) {
+            job.fenced = selection.fenced;
+            job.fence = selection.fence;
+        }
+        fenced = selection.fenced;
+        fence = selection.fence;
+    }
     if (!fExternal && fenced && job.kind != Job::kNone && fGpu && __atomic_load_n(&gGpuDeadlineSymbol, __ATOMIC_ACQUIRE)) {
         const uint64_t nowAbs = mach_absolute_time();
         uint64_t nowNs = 0;
@@ -4691,7 +4795,9 @@ void NativeGopDisplay::admitProgrammed(IOMFBSwapIORequest *swap, const gopcompos
     if (admission.hadJob) {
         if (admission.offer == gopcompose::Offer::Taken)
             fCopyRequestTime = mach_absolute_time();
-        if (!fSwapTimeline->cursorBatches)
+        if (!fSlot.job.cursorPositionOnly)
+            fSwapTimeline->pendingCursor = {};
+        if (!fSwapTimeline->drainingCursor)
             IOLockWakeup(fCopyLock, &fSlot, true);
     }
     IOLockUnlock(fCopyLock);
@@ -4766,7 +4872,8 @@ IOMemoryDescriptor *NativeGopDisplay::fillFlip(IOSurface *surface, PianoDpuFlipR
     return memory;
 }
 
-bool __attribute__((noinline)) NativeGopDisplay::dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request, bool producerComplete)
+bool __attribute__((noinline)) NativeGopDisplay::dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request, bool producerComplete,
+                                                        bool *cursorVisible)
 {
     if (!findFlipService())
         return false;
@@ -4784,8 +4891,10 @@ bool __attribute__((noinline)) NativeGopDisplay::dpuFlip(IOSurface *surface, Pia
         return false;
     }
     void *handoff = producerComplete ? reinterpret_cast<void *>(kPianoDpuFlipProducerComplete) : nullptr;
-    void *fence = producerComplete && surface ? reinterpret_cast<void *>(uintptr_t(fSwapTimeline->fenceObservedUs)) : nullptr;
-    const IOReturn result = fDpu->callPlatformFunction(fDpuFlipSymbol, false, request, handoff, nullptr, fence);
+    const uintptr_t info = surface ? (producerComplete ? fSwapTimeline->fenceObservedUs : 0) :
+                                    (cursorVisible ? kPianoDpuFlipKeepCursor : 0);
+    const IOReturn result = fDpu->callPlatformFunction(fDpuFlipSymbol, false, request, handoff, cursorVisible,
+                                                      reinterpret_cast<void *>(info));
     OSSafeReleaseNULL(memory);
     if (result == kIOReturnOffline)
         markScaleTerminal();
@@ -4807,12 +4916,13 @@ bool __attribute__((noinline)) NativeGopDisplay::callCursor(PianoDpuCursorReques
     cursor.frame.size = sizeof cursor;
     cursor.frame.version = positionOnly ? kPianoDpuCursorMoveVersion : kPianoDpuCursorVersion;
     const uintptr_t selector = positionOnly ? kPianoDpuFlipCursorMove : kPianoDpuFlipCursor;
+    const uint32_t holdUs = cursorHoldUs();
     const auto status = fDpu->callPlatformFunction(fDpuFlipSymbol, false, &cursor,
                                                   reinterpret_cast<void *>(selector), nullptr, nullptr);
     if (status == kIOReturnOffline)
         markScaleTerminal();
     const bool shown = status == kIOReturnSuccess && cursor.result == PianoDpuCursorResult::shown;
-    traceCursor(cursor, shown);
+    traceCursor(cursor, shown, positionOnly && shown && cursor.flushed, holdUs);
     return shown;
 }
 
@@ -4846,19 +4956,22 @@ void NativeGopDisplay::cursorRefusal(PianoDpuCursorResult result, uint32_t route
     }
 }
 
-uint32_t __attribute__((noinline)) NativeGopDisplay::callDirect(PianoDpuDirectRequest &request, PianoDpuCursorRequest *cursor)
+uint32_t __attribute__((noinline)) NativeGopDisplay::callDirect(PianoDpuDirectRequest &request, PianoDpuCursorRequest *cursor,
+                                                                bool *cursorVisible)
 {
     request.flip.size = sizeof request;
     request.flip.version = kPianoDpuDirectVersion;
     if (!findFlipService())
         return kPianoDpuFlipOff;
-    void *fence = request.flip.surface ? reinterpret_cast<void *>(uintptr_t(fSwapTimeline->fenceObservedUs)) : nullptr;
+    const uintptr_t info = request.flip.surface ? fSwapTimeline->fenceObservedUs : (cursorVisible ? kPianoDpuFlipKeepCursor : 0);
+    void *cursorArg = cursorVisible ? static_cast<void *>(cursorVisible) : static_cast<void *>(cursor);
+    const uint32_t holdUs = cursor ? cursorHoldUs() : 0;
     const auto status = fDpu->callPlatformFunction(fDpuFlipSymbol, false, &request,
-        reinterpret_cast<void *>(kPianoDpuFlipDirect), cursor, fence);
+        reinterpret_cast<void *>(kPianoDpuFlipDirect), cursorArg, reinterpret_cast<void *>(info));
     if (status == kIOReturnOffline)
         markScaleTerminal();
     const uint32_t result = status == kIOReturnSuccess || status == kIOReturnOffline ? request.flip.result : kPianoDpuFlipOff;
-    traceDirect(request, cursor, result == kPianoDpuFlipShown);
+    traceDirect(request, cursor, result == kPianoDpuFlipShown, holdUs);
     return result;
 }
 
@@ -4917,7 +5030,19 @@ void __attribute__((noinline)) NativeGopDisplay::traceFlip(const IOSurface *surf
 }
 
 // A cursor request as PianoDpu answered it: the cursor alone, its frame with it (flipFrame), or the plane's removal.
-void __attribute__((noinline)) NativeGopDisplay::traceCursor(const PianoDpuCursorRequest &cursor, bool shown) const
+uint32_t __attribute__((noinline)) NativeGopDisplay::cursorHoldUs() const
+{
+    const uint64_t since = fSwapTimeline->activeCursor.since;
+    if (!since)
+        return 0;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - since, &ns);
+    const uint64_t us = ns / 1000;
+    return us >= UINT32_MAX ? UINT32_MAX : us ? uint32_t(us) : 1;
+}
+
+void __attribute__((noinline)) NativeGopDisplay::traceCursor(const PianoDpuCursorRequest &cursor, bool shown, bool armed,
+                                                             uint32_t holdUs) const
 {
     if (fExternal || fPhysical)
         return;
@@ -4933,11 +5058,14 @@ void __attribute__((noinline)) NativeGopDisplay::traceCursor(const PianoDpuCurso
     present.cursorResult = uint8_t(cursor.result);
     present.latched = shown;
     present.frameCovered = cursor.producerComplete;
+    present.cursorArmed = armed;
+    present.cursorHoldUs = holdUs;
     traceRecord(present);
 }
 
 // A direct request (the base from its leased producer, the cursor with it, or the shadow back): callDirect's after the call.
-void __attribute__((noinline)) NativeGopDisplay::traceDirect(const PianoDpuDirectRequest &request, const PianoDpuCursorRequest *cursor, bool latched) const
+void __attribute__((noinline)) NativeGopDisplay::traceDirect(const PianoDpuDirectRequest &request, const PianoDpuCursorRequest *cursor,
+                                                             bool latched, uint32_t holdUs) const
 {
     if (fExternal || fPhysical)
         return;
@@ -4954,6 +5082,7 @@ void __attribute__((noinline)) NativeGopDisplay::traceDirect(const PianoDpuDirec
         present.cursorResult = uint8_t(cursor->result);
     }
     present.latched = latched;
+    present.cursorHoldUs = holdUs;
     // callDirectFrame is reached only after directProducerReady and a lease certifying completion of this exact surface revision.
     present.frameCovered = request.flip.surface != nullptr;
     traceRecord(present);
@@ -5081,17 +5210,20 @@ uint32_t NativeGopDisplay::callDirectFrame(PianoDpuDirectRequest &request, const
     return result;
 }
 
-bool __attribute__((noinline)) NativeGopDisplay::restoreDirect()
+bool __attribute__((noinline)) NativeGopDisplay::restoreDirect(bool keepCursor)
 {
     if (!fDirectNeedsShadow)
         return true;
     // Present the last complete shadow image. A reset, a seed check or a
     // retained IOSurface gives no authority to reread the old producer.
     PianoDpuDirectRequest request{};
-    if (callDirect(request) != kPianoDpuFlipShown)
+    bool cursorVisible = false;
+    if (callDirect(request, nullptr, keepCursor ? &cursorVisible : nullptr) != kPianoDpuFlipShown)
         return false;
     fDirectNeedsShadow = false;
-    fCursorPlaneShown = false;
+    fCursorPlaneShown = cursorVisible;
+    if (!cursorVisible)
+        invalidateCursorHoldImage();
     __atomic_store_n(&fDirectMayFetch, false, __ATOMIC_RELEASE);
     for (auto &entry : fSurfaceMaps) {
         if (entry.surface && reinterpret_cast<OSObject *>(entry.surface) == fDirectSurface)
@@ -5386,8 +5518,11 @@ void NativeGopDisplay::jobDoneAction(OSObject *owner, IOInterruptEventSource *, 
             display->queueRefresh(repair);
         }
     }
-    if (!done)
+    if (!done) {
+        if (swap && !wake)
+            display->drainFenceCursor_gated();
         return;
+    }
     if (display->fPhysical) {
         bool shown = false;
         if (latched && latched == display->dpGeneration()) {
@@ -5574,7 +5709,7 @@ bool NativeGopDisplay::overlayOf(IOSurface *surface, int32_t x, int32_t y, gopco
 
 bool NativeGopDisplay::runNativeRecovery(const Job &job, bool retired)
 {
-    if (!retired || (job.refresh && fNeedFenced && !gpuRetired(fNeedFence)))
+    if (!retired || (job.refresh && !panelFenceReady()))
         return false;
     if (fDirectEnabled && (!directSourcesCurrent(job) || !directProducerReady(job)))
         return false;
@@ -5598,7 +5733,9 @@ bool NativeGopDisplay::runNativeRecovery(const Job &job, bool retired)
     fPanel = {};
     if (!job.refresh) {
         fNeedFenced = job.fenced;
-        fNeedFence = job.fence;
+        fSwapTimeline->needFence = job.fenceSequence ? job.fenceSequence : job.fence;
+        fSwapTimeline->needFenceExact = job.fenceSequence != 0;
+        fSwapTimeline->needStrictFence = false;  // Recovery already acquired the PROGRAM fence above.
     }
     __atomic_store_n(&fScaledPixels, false, __ATOMIC_RELEASE);
     __atomic_store_n(&fUnfinished, false, __ATOMIC_RELEASE);
@@ -5609,7 +5746,7 @@ bool NativeGopDisplay::runDpCursorShadow(const Job &job, bool retired, bool cove
 {
     if (fDirectNeedsShadow && !directLeaseCurrent())
         return restoreDirect();
-    if (!retired || (job.refresh && fNeedFenced && !gpuRetired(fNeedFence)))
+    if (!retired || (job.refresh && !panelFenceReady()))
         return false;
     if (fDirectEnabled && (!directSourcesCurrent(job) || !directProducerReady(job)))
         return false;
@@ -5628,10 +5765,13 @@ bool NativeGopDisplay::runDpCursorShadow(const Job &job, bool retired, bool cove
         return false;
     fDirectAwaitingBase = false;
     fCursorPlaneShown = false;
+    invalidateCursorHoldImage();
     gopcompose::commitJob(fPanel, plan, false, onPanel);
     if (!job.refresh) {
         fNeedFenced = job.fenced;
-        fNeedFence = job.fence;
+        fSwapTimeline->needFence = job.fenceSequence ? job.fenceSequence : job.fence;
+        fSwapTimeline->needFenceExact = job.fenceSequence != 0;
+        fSwapTimeline->needStrictFence = job.surfaceAcquire && !covered;
         fFrameCovered = covered;
     }
     __atomic_store_n(&fUnfinished, false, __ATOMIC_RELEASE);
@@ -5666,6 +5806,7 @@ void NativeGopDisplay::recordCursor(const PianoDpuCursorRequest &cursor, bool vi
     if (cursor.newSeed) __atomic_add_fetch(&fPlaneSeedChanges, 1u, __ATOMIC_RELAXED);
     if (visible) __atomic_store_n(&fPlaneCacheMode, cursor.cacheMode, __ATOMIC_RELAXED);
     fCursorPlaneShown = visible;
+    fSwapTimeline->activeCursor.owed = false;
     const gopcompose::CursorHoldImage image{cursor.glyph.surface, cursor.glyph.memory, cursor.glyphSeed,
                                            {cursor.glyphX, cursor.glyphY, cursor.glyphW, cursor.glyphH}};
     const bool movable = visible && image.permitsMove(image.surface, image.memory, image.seed, cursor.x, cursor.y,
@@ -5681,6 +5822,10 @@ void NativeGopDisplay::invalidateCursorHoldImage()
         return;
     IOLockLock(fCopyLock);
     fSwapTimeline->cursorHoldImage = {};
+    fSwapTimeline->pendingCursor = {};
+    fSwapTimeline->fenceCursor = {};
+    fSwapTimeline->fenceCursorNeedsDrain = false;
+    IOLockWakeup(fCopyLock, &fSlot, true);
     IOLockUnlock(fCopyLock);
 }
 
@@ -5708,28 +5853,134 @@ void __attribute__((noinline)) NativeGopDisplay::prepareCursorRetry(Job &job)
     uint32_t submitted = 0, retired = 0;
     const bool answered = readGpuFences(&submitted, &retired);
     job.fenced = answered || fNeedFenced;
-    job.fence = answered ? submitted : fNeedFence;
+    job.fence = answered ? submitted : uint32_t(fSwapTimeline->needFence);
+    job.fenceSequence = !answered && fSwapTimeline->needFenceExact ? fSwapTimeline->needFence : 0;
 }
 
-// The base can reach the waiting slot before the woken worker takes the
-// cursor. Its selected fence can also advance after the readiness check.
-void __attribute__((noinline)) NativeGopDisplay::runCursorBeforeFence(const Job &job)
+bool NativeGopDisplay::cursorCanOutliveBase(const Job &job)
 {
-    if (job.kind != Job::kFull || !job.cursorPositionOnly || !job.fenced || gpuRetired(job.fence) ||
-        __atomic_load_n(&fScaleTerminal, __ATOMIC_ACQUIRE) || !presentationOnline())
-        return;
-    Job move = job;
-    move.kind = Job::kCursor;
+    if (job.kind != Job::kFull || !job.base || !job.overlay || job.video || job.scaledWidth || job.scaledHeight ||
+        (job.overlayChanged && !job.cursorPositionOnly) || !fCursorPlaneShown || !fPanel.cursor.empty())
+        return false;
     IOLockLock(fCopyLock);
-    if (fShotEnabled)
+    const bool sameGlyph = fSwapTimeline->cursorHoldImage.surface == job.overlay;
+    IOLockUnlock(fCopyLock);
+    return sameGlyph;
+}
+
+// A fence wait of the worker's job starts. A position that can move without
+// the base gets a cutoff on each refresh, on whichever fence the job waits.
+void NativeGopDisplay::openFenceCursor(const Job &job)
+{
+    auto &state = *fSwapTimeline;
+    state.cursorWait = {};
+    if (!job.fenced)
+        return;
+    bool kick = false;
+    if (cursorCanOutliveBase(job)) {
+        IOLockLock(fCopyLock);
+        if (state.cursorHoldImage.surface == job.overlay && !fDirectBarrier && !fCopyStop) {
+            state.fenceCursor.glyph = job.overlay;
+            state.cursorWait.period = refreshAbsoluteTime(goprefresh::periodNs(__atomic_load_n(&fRefreshHz, __ATOMIC_RELAXED)));
+            kick = state.fenceCursorNeedsDrain;
+        }
+        state.fenceCursorNeedsDrain = false;
+        IOLockUnlock(fCopyLock);
+    }
+    const uint64_t now = state.cursorWait.opened = mach_absolute_time();
+    if (state.activeCursor.owed)
+        state.cursorWait.cutoff = state.activeCursor.deadline ? state.activeCursor.deadline : now;
+    else if (state.cursorWait.period)
+        state.cursorWait.cutoff = nextFenceCursorCutoff(now, state.cursorWait.period);
+    if (kick && fJobDone)
+        fJobDone->interruptOccurred(nullptr, nullptr, 0);
+}
+
+// Between two looks at the fence: arm a position whose cutoff came. Returns
+// the time to the next cutoff in ns, the longest the wait may sleep.
+uint64_t __attribute__((noinline)) NativeGopDisplay::serviceFenceCursor()
+{
+    auto &state = *fSwapTimeline;
+    auto &wait = state.cursorWait;
+    uint64_t now = mach_absolute_time();
+    if (wait.cutoff && now >= wait.cutoff) {
+        takeFenceCursor(false);
+        if (state.activeCursor.owed)
+            releaseHeldCursor();
+        now = mach_absolute_time();
+        wait.cutoff = wait.period ? nextFenceCursorCutoff(now, wait.period) : 0;
+    }
+    if (!wait.cutoff)
+        return UINT64_MAX;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(wait.cutoff - now, &ns);
+    return ns;
+}
+
+// The wait is over. A finished base takes the position along unless the cutoff
+// came while it waited. A base that will not be drawn must not take the last
+// position with it.
+void NativeGopDisplay::closeFenceCursor(bool retired)
+{
+    auto &state = *fSwapTimeline;
+    takeFenceCursor(true);
+    const auto wait = state.cursorWait;
+    state.cursorWait = {};
+    if (state.activeCursor.owed && (!retired || (wait.cutoff > wait.opened && mach_absolute_time() >= wait.cutoff)))
+        releaseHeldCursor();
+}
+
+void NativeGopDisplay::takeFenceCursor(bool close)
+{
+    auto &state = *fSwapTimeline;
+    IOLockLock(fCopyLock);
+    if (state.fenceCursor.pending) {
+        state.current.x1 = state.fenceCursor.x;
+        state.current.y1 = state.fenceCursor.y;
+        state.current.cursorPositionOnly = state.current.overlayChanged = true;
+        state.activeCursor.owed = true;
+        state.fenceCursor.pending = false;
+    }
+    if (close)
+        state.fenceCursor = {};
+    IOLockUnlock(fCopyLock);
+}
+
+uint64_t NativeGopDisplay::nextFenceCursorCutoff(uint64_t now, uint64_t period) const
+{
+    const uint64_t stamp = __atomic_load_n(&fTimedVblankStamp, __ATOMIC_ACQUIRE);
+    const uint64_t lead = refreshAbsoluteTime(500000);
+    if (!stamp || now < stamp || now - stamp >= period || period <= lead)
+        return now + period;
+    const uint64_t cutoff = stamp + period - lead;
+    return now < cutoff ? cutoff : cutoff + period;
+}
+
+// The base has missed the cursor's programming cutoff. Arm only DMA4 so the
+// cursor can take this edge without waiting for the base's producer or latch.
+void __attribute__((noinline)) NativeGopDisplay::releaseHeldCursor()
+{
+    auto &state = *fSwapTimeline;
+    IOLockLock(fCopyLock);
+    const bool canPresent = !fCopyStop && !fDirectBarrier && fPanelPower.canPresent() && state.current.overlay &&
+                            state.cursorHoldImage.surface == state.current.overlay;
+    const bool capture = canPresent && fShotEnabled;
+    if (capture)
         fCapture.beginWrite();
     IOLockUnlock(fCopyLock);
-    traceBegin(job.serial);
-    runCursorPosition(move);
-    IOLockLock(fCopyLock);
-    if (fShotEnabled)
+    if (!canPresent)
+        return;
+    if (!__atomic_load_n(&fScaleTerminal, __ATOMIC_ACQUIRE) && presentationOnline()) {
+        Job move = state.current;
+        move.kind = Job::kCursor;
+        if (runCursorPosition(move))
+            state.activeCursor = {};
+    }
+    if (capture) {
+        IOLockLock(fCopyLock);
         fCapture.finishWrite();
-    IOLockUnlock(fCopyLock);
+        IOLockUnlock(fCopyLock);
+    }
 }
 
 bool NativeGopDisplay::runCursorJob(const Job &job, IOSurface *base, IOSurface *glyph, const gopcompose::Overlay &o,
@@ -5823,7 +6074,9 @@ void NativeGopDisplay::noteJobFence(const Job &job, bool covered)
         fFrameCovered = covered;
     if (!job.refresh && (job.kind == Job::kFull || job.fenced)) {   // the newest swap job's fence: what the panel's state needs
         fNeedFenced = job.fenced;
-        fNeedFence = job.fence;
+        fSwapTimeline->needFence = job.surfaceAcquire ? fSwapTimeline->acquiredFence : (job.fenceSequence ? job.fenceSequence : job.fence);
+        fSwapTimeline->needFenceExact = job.fenceSequence != 0;
+        fSwapTimeline->needStrictFence = job.surfaceAcquire && !covered;
     }
 }
 
@@ -5832,8 +6085,11 @@ void NativeGopDisplay::noteJobFence(const Job &job, bool covered)
 bool NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *flipped, bool *shown)
 {
     *flipped = false;
+    if (job.kind == Job::kCursor && !covered && fNeedFenced && fSwapTimeline->needStrictFence &&
+        !panelFenceReady())
+        return true;   // A composed cursor update would also read the pending desktop.
     noteJobFence(job, covered);
-    const bool panelFinished = !fNeedFenced || (job.refresh ? gpuRetired(fNeedFence) : retired);
+    const bool panelFinished = !fNeedFenced || (job.refresh ? panelFenceReady() : retired);
     const bool retryCover = job.refresh && fSwapTimeline->bootCover.coveredUs;
     switch (gopcompose::verdict(job, retired, (job.gpuRepair || retryCover) ? gopcompose::kRefreshAlways : fRefreshPolicy,
                                 fFrameCovered, panelFinished)) {
@@ -5842,13 +6098,19 @@ bool NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
         return true;
     case gopcompose::Verdict::Unfinished:   // the previous composition stays on the panel; the ticks retry (swap_begin_gated)
         if (!job.refresh) {
-            if (!clearCursorPlane()) return false;
+            const bool keepCursor = cursorCanOutliveBase(job);
+            if (!keepCursor && !clearCursorPlane()) return false;
             fPanel.current = false;   // the next job composes the whole panel
             fUnfinishedJobs++;
             if (fPanel.flipped) {     // flip mode: the swap completes, so the surface the DPU scans must not stay on the panel
                 auto &request = fSwapTimeline->fallbackFlip;
                 request = {};
-                dpuFlip(nullptr, &request);
+                bool cursorVisible = false;
+                dpuFlip(nullptr, &request, false, keepCursor ? &cursorVisible : nullptr);
+                if (keepCursor && !cursorVisible) {
+                    fCursorPlaneShown = false;
+                    invalidateCursorHoldImage();
+                }
                 fPanel.flipped = false;
                 fPanel.cursor = Rect();
                 GOPLOG("flip mode: the boot framebuffer (an older frame) is back until the GPU finishes the frame\n");
@@ -5864,8 +6126,6 @@ bool NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
     case gopcompose::Verdict::Draw:
         break;
     }
-    if (job.surfaceFenceGlobal)
-        checkSurfaceFence(job, gFlipTraceJob.swapID);
     if (job.scaledWidth || job.scaledHeight) {
         if (cursorPlaneEnabled() && fCursorMode && !job.refresh && (job.overlay || job.overlayChanged || fCursorPlaneShown))
             cursorRefusal(PianoDpuCursorResult::scaled);
@@ -6087,21 +6347,33 @@ void __attribute__((noinline)) NativeGopDisplay::recordDirectLeaseFailure(pianod
     fSwapTimeline->leaseStats.record(diagnostic.failure, facts);
 }
 
-bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, bool &flipped, bool *shown)
+bool __attribute__((noinline)) NativeGopDisplay::runOrdinaryFallback(const Job &job, bool retired, bool covered,
+    bool &flipped, bool *shown, bool deferFence)
+{
+    if (deferFence) {
+        const auto acquire = waitDirectFallback(job);
+        if (__atomic_load_n(&fScaleTerminal, __ATOMIC_ACQUIRE) || !presentationOnline())
+            return false;
+        retired = acquire.retired;
+        covered = acquire.covered;
+    }
+    const bool finished = runJob(job, retired, covered, &flipped, shown);
+    return finished || (!job.scaledWidth && !fScaledPixels);
+}
+
+bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, bool &flipped, bool *shown, bool deferFence)
 {
     using namespace gopdirect;
     const uint64_t closed = __atomic_load_n(&fDirectClosedThrough, __ATOMIC_ACQUIRE);
     if (closed && job.serial <= closed)
         return restoreDirect();
-    const auto legacy = [&]() __attribute__((noinline)) {
-        const bool finished = runJob(job, retired, covered, &flipped, shown);
-        return finished || (!job.scaledWidth && !fScaledPixels);
-    };
     if (job.refresh) {
         if (fDirectNeedsShadow && directLeaseCurrent() && scaleRecovery(PianoDpuScaleRecovery::directYieldRequested) == kIOReturnSuccess)
             return yieldDirectToDp();
-        return fDirectNeedsShadow || fDirectAwaitingBase || (closed && fDirectLastAttempt <= closed) || legacy();
+        return fDirectNeedsShadow || fDirectAwaitingBase || (closed && fDirectLastAttempt <= closed) || runOrdinaryFallback(job, retired, covered, flipped, shown, deferFence);
     }
+    if (fDirectNeedsShadow && job.fenced && !retired && cursorCanOutliveBase(job))
+        return restoreDirect(true);
     if (fDirectAwaitingBase && !(job.scanoutChanged & 1u))
         return true;
 
@@ -6109,6 +6381,8 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
     auto *cursor = static_cast<IOSurface *>(const_cast<void *>(job.overlay));
     const bool unsupported = !supportedShadow(job.scanoutActive, cursor != nullptr);
     bool ready = directProducerReady(job);
+    if (deferFence && ready)
+        fSwapTimeline->fenceObservedUs = ticketNowUs();
     bool stale = !directSourcesCurrent(job);
     auto &cover = fSwapTimeline->bootCover;
     const bool wasCovering = cover.coveredUs != 0;
@@ -6252,6 +6526,7 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
                             ++fLosslessFlips;
                         flipped = true;
                         if (shown) *shown = true;
+                        noteJobFence(job, true);
                         return true;
                     }
                     lease->release();
@@ -6290,7 +6565,7 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
     // paths own the frame. A live direct window has to retire through shadow.
     if (!fDirectNeedsShadow && !unsupported && !stale) {
         fDirectAwaitingBase = false;
-        return legacy();
+        return runOrdinaryFallback(job, retired, covered, flipped, shown, deferFence);
     }
     // An unsupported slot, stale backing or failed producer can only keep a
     // known image. Never read the previous direct allocation as a recovery source.
@@ -6456,87 +6731,154 @@ bool NativeGopDisplay::gpuFence(uint32_t *fence, pianodisplay::Fence *direct)
     return readGpuFences(fence, &retired);
 }
 
-// The per-surface pick (NativeAdrenoSurfaceFencePickFence, host-tested in tests/gop_surface_fence_host.cpp): ask PianoA830 for the fence of the
-// work that wrote the desktop surface of this swap, by the physical address of its first page. A matched answer replaces `fence` (and stores
-// `reply.global` into `*globalAtProgram` for the flip-time check); every other outcome leaves today's choice untouched.
-void NativeGopDisplay::pickSurfaceFence(const gopcompose::SwapLayers &layers, bool &fenced, uint32_t &fence, uint32_t *globalAtProgram)
+// Ask by the first byte of the retained IOSurface's backing, without taking the GPU's gate. The copy worker asks before the frame's
+// flip or copy, so nobody may have wired a new surface yet, and XNU panics on a physical lookup in unwired memory. The worker holds no
+// lock here: a first prepare can block.
+uint32_t NativeGopDisplay::querySurfaceFence(const IOSurface *surface, NativeAdrenoSurfaceFenceReply &reply)
 {
-    if (globalAtProgram) *globalAtProgram = 0;
-    uint32_t answer = NativeAdrenoSurfaceFenceAnswerNoPage;
-    NativeAdrenoSurfaceFenceReply reply = {};
     IOService *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
-    const auto *surface = (layers.mask & 1u) ? static_cast<const IOSurface *>(layers.surface[0]) : nullptr;
-    IOMemoryDescriptor *memory = surface ? ioSurfaceMemory(surface) : nullptr;
-    const OSSymbol *surfaceFenceSymbol = __atomic_load_n(&gSurfaceFenceSymbol, __ATOMIC_ACQUIRE);
-    if (gpu && surfaceFenceSymbol && memory) {
-        IOByteCount length = 0;
-        uint64_t firstPa = memory->getPhysicalSegment(ioSurfaceBaseOffset(surface), &length, kIOMemoryMapperNone);
-        if (firstPa) {
-            const IOReturn status = gpu->callPlatformFunction(surfaceFenceSymbol, false, &firstPa, &reply, nullptr, nullptr);
-            answer = status == kIOReturnSuccess ? NativeAdrenoSurfaceFenceAnswerReply
-                   : status == kIOReturnUnsupported ? NativeAdrenoSurfaceFenceAnswerOff : NativeAdrenoSurfaceFenceAnswerNotReady;
-        }
-    }
-    const NativeAdrenoSurfaceFencePick pick = NativeAdrenoSurfaceFencePickFence(answer, reply, fenced, fence);
-    fenced = pick.fenced;
-    fence = pick.fence;
-    if (pick.kind == NativeAdrenoSurfaceFenceHit && globalAtProgram) *globalAtProgram = reply.global;
-    if (!fSwapTimeline) return;
-    auto &counts = fSwapTimeline->surfFencePick;
-    if (pick.kind == NativeAdrenoSurfaceFenceHit) {
-        counts.hits++;
-        counts.saved += pick.saved;
-    } else if (pick.kind == NativeAdrenoSurfaceFenceMiss) {
-        counts.misses++;
-    } else {
-        counts.kept++;
-    }
+    const OSSymbol *symbol = __atomic_load_n(&gSurfaceFenceSymbol, __ATOMIC_ACQUIRE);
+    auto *memory = surface ? ioSurfaceMemory(surface) : nullptr;
+    if (!gpu || !symbol || !memory)
+        return NativeAdrenoSurfaceFenceAnswerNoPage;
+    const PianoPrepared how = pianoPrepareSurface(
+        [memory](bool readOnly) { return memory->prepare(readOnly ? kIODirectionOut : kIODirectionNone) == kIOReturnSuccess; });
+    if (how == pianoPrepareNone)
+        return NativeAdrenoSurfaceFenceAnswerNoPage;
+    IOByteCount length = 0;
+    uint64_t firstPa = memory->getPhysicalSegment(ioSurfaceBaseOffset(surface), &length, kIOMemoryMapperNone);
+    memory->complete();
+    if (!firstPa)
+        return NativeAdrenoSurfaceFenceAnswerNoPage;
+    return gpu->callPlatformFunction(symbol, false, &firstPa, &reply, nullptr, nullptr) == kIOReturnSuccess
+        ? NativeAdrenoSurfaceFenceAnswerReply : NativeAdrenoSurfaceFenceAnswerNotReady;
 }
 
-// Flip-time check for a Hit-picked job (NativeAdrenoSurfaceFenceCheck, host-tested in tests/gop_surface_fence_host.cpp and
-// test_gop_surface_fence.py): after the job's fence wait, re-query the same surface page (lock-free, no sleep) to count whether the flip
-// beat the program-time global fence (advanced), missed a later writer issued before PROGRAM (early), or could not verify (unknown).
-void NativeGopDisplay::checkSurfaceFence(const Job &job, uint32_t swapID)
+uint64_t NativeGopDisplay::pickSurfaceFence(const Job &job)
 {
-    if (!job.surfaceFenceGlobal || !job.fenced || !job.fence || !fSwapTimeline)
-        return;
     NativeAdrenoSurfaceFenceReply reply = {};
-    IOReturn status = kIOReturnNotReady;
-    IOService *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
-    const auto *surface = static_cast<const IOSurface *>(job.base);
-    IOMemoryDescriptor *memory = surface ? ioSurfaceMemory(surface) : nullptr;
-    const OSSymbol *surfaceFenceSymbol = __atomic_load_n(&gSurfaceFenceSymbol, __ATOMIC_ACQUIRE);
-    if (gpu && surfaceFenceSymbol && memory) {
-        IOByteCount length = 0;
-        uint64_t firstPa = memory->getPhysicalSegment(ioSurfaceBaseOffset(surface), &length, kIOMemoryMapperNone);
-        if (firstPa)
-            status = gpu->callPlatformFunction(surfaceFenceSymbol, false, &firstPa, &reply, nullptr, nullptr);
+    const uint32_t answer = job.fenceSequence ? querySurfaceFence(static_cast<const IOSurface *>(job.base), reply)
+                                              : NativeAdrenoSurfaceFenceAnswerNotReady;
+    const auto pick = NativeAdrenoSurfaceFencePickFence(answer, reply, job.fenced, job.fenceSequence);
+    auto &counts = fSwapTimeline->surfFencePick;
+    if (pick.kind == NativeAdrenoSurfaceFenceHit) {
+        __atomic_fetch_add(&counts.hits, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&counts.saved, pick.saved, __ATOMIC_RELAXED);
+        return pick.fence;
     }
-    const bool matched = status == kIOReturnSuccess && reply.matched != 0;
-    const bool t2Retired = matched && NativeAdrenoSurfaceFenceRetired(reply.target, reply.retired);
-    const bool globalRetired = status == kIOReturnSuccess && NativeAdrenoSurfaceFenceRetired(job.surfaceFenceGlobal, reply.retired);
-    const NativeAdrenoSurfaceFenceCheckResult check = NativeAdrenoSurfaceFenceCheck(
-        job.fence, job.surfaceFenceGlobal, reply.target, matched, t2Retired, globalRetired);
+    if (pick.kind == NativeAdrenoSurfaceFenceMiss)
+        __atomic_fetch_add(&counts.misses, 1, __ATOMIC_RELAXED);
+    else
+        __atomic_fetch_add(&counts.kept, 1, __ATOMIC_RELAXED);
+    return 0;
+}
+
+// A surface pick can race a writer publication. Recheck after waiting and
+// require confirmation before allowing scanout. Fall back to the PROGRAM
+// watermark and any later writer we can identify for this page.
+bool NativeGopDisplay::checkSurfaceFence(const Job &job, uint32_t swapID, uint64_t picked, uint64_t &global)
+{
+    NativeAdrenoSurfaceFenceReply reply = {};
+    const bool answered = querySurfaceFence(static_cast<const IOSurface *>(job.base), reply) == NativeAdrenoSurfaceFenceAnswerReply;
+    const bool matched = answered && reply.matched && reply.target;
+    const uint64_t programmed = job.fenceSequence;
+    const uint64_t target = NativeAdrenoSurfaceFenceTarget(reply, programmed);
+    const uint64_t writer = reply.unmanifested && reply.target > programmed ? reply.writer : reply.target;
+    const bool writerRetired = matched && NativeAdrenoSurfaceFenceRetired(target, reply.retired);
+    const auto check = NativeAdrenoSurfaceFenceCheck(picked, programmed, writer, matched,
+        NativeAdrenoSurfaceFenceRetired(writer, reply.retired), NativeAdrenoSurfaceFenceRetired(programmed, reply.retired));
     auto &c = fSwapTimeline->surfFenceCheck;
-    if (check.unknown) {
+    if (check.unknown)
         __atomic_fetch_add(&c.unknown, 1, __ATOMIC_RELAXED);
-        return;
-    }
-    if (check.advanced)
+    if (check.advanced && writerRetired)
         __atomic_fetch_add(&c.advanced, 1, __ATOMIC_RELAXED);
     if (check.early) {
         if (!__atomic_load_n(&c.early, __ATOMIC_RELAXED)) {
             __atomic_store_n(&c.earlySwap, swapID, __ATOMIC_RELAXED);
-            __atomic_store_n(&c.earlyPicked, job.fence, __ATOMIC_RELAXED);
-            __atomic_store_n(&c.earlyWriter, reply.target, __ATOMIC_RELAXED);
-            __atomic_store_n(&c.earlyGlobal, job.surfaceFenceGlobal, __ATOMIC_RELAXED);
+            __atomic_store_n(&c.earlyPicked, picked, __ATOMIC_RELAXED);
+            __atomic_store_n(&c.earlyWriter, writer, __ATOMIC_RELAXED);
+            __atomic_store_n(&c.earlyGlobal, programmed, __ATOMIC_RELAXED);
         }
-        uint32_t curMax = __atomic_load_n(&c.maxDist, __ATOMIC_RELAXED);
+        uint64_t curMax = __atomic_load_n(&c.maxDist, __ATOMIC_RELAXED);
         while (check.distance > curMax &&
                !__atomic_compare_exchange_n(&c.maxDist, &curMax, check.distance, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
             {}
         __atomic_fetch_add(&c.early, 1, __ATOMIC_RELEASE);
     }
+    if (matched)
+        global = NativeAdrenoSurfaceFenceMax(programmed, target);
+    return writerRetired && NativeAdrenoSurfaceFenceRetired(picked, reply.retired);
+}
+
+// runDirectJob has finished trying the lease. Let shots use the current
+// frame during the GPU wait, then bracket only the ordinary presentation.
+gopfence::Acquire NativeGopDisplay::waitDirectFallback(const Job &job)
+{
+    if (fShotEnabled) {
+        IOLockLock(fCopyLock);
+        fCapture.finishWrite();
+        IOLockUnlock(fCopyLock);
+    }
+    const auto acquire = waitJobFence(job, true);
+    if (fShotEnabled) {
+        IOLockLock(fCopyLock);
+        fCapture.beginWrite();
+        IOLockUnlock(fCopyLock);
+    }
+    if (fSwapTimeline->drawAt)
+        fSwapTimeline->drawAt = mach_absolute_time();
+    return acquire;
+}
+
+// The one place the worker waits for a producer. The cursor lane spans the
+// surface wait and its global fallback, so a move never waits for either.
+gopfence::Acquire NativeGopDisplay::waitJobFence(const Job &job, bool ordinary, uint64_t acquireStarted)
+{
+    openFenceCursor(job);
+    const auto acquire = waitProducerFence(job, ordinary, acquireStarted);
+    closeFenceCursor(acquire.retired);
+    return acquire;
+}
+
+gopfence::Acquire NativeGopDisplay::waitProducerFence(const Job &job, bool ordinary, uint64_t acquireStarted)
+{
+    using S = gopfence::Source;
+    auto &state = *fSwapTimeline;
+    state.fenceObservedUs = 0;
+    state.acquiredFence = job.fenceSequence ? job.fenceSequence : job.fence;
+    state.acquireSource = job.fenced ? S::global : S::none;
+    if (!job.fenced)
+        return {};
+
+    const auto wait = [&](uint64_t fence, S source, bool &answered) {
+        state.acquireSource = source;
+        const uint64_t before = mach_absolute_time();
+        const bool retired = waitGpuFence(fence, &answered, acquireStarted, job.fenceSequence != 0);
+        uint64_t elapsed = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - before, &elapsed);
+        __atomic_fetch_add(&state.acquireWaitNs[unsigned(source)], elapsed, __ATOMIC_RELAXED);
+        return retired;
+    };
+    bool answered = false;
+    if (ordinary) {
+        const uint64_t picked = pickSurfaceFence(job);
+        if (picked) {
+            if (!wait(picked, S::surface, answered)) {
+                state.acquiredFence = NativeAdrenoSurfaceFenceMax(state.acquiredFence, picked);
+                return {false, false};
+            }
+            if (checkSurfaceFence(job, gFlipTraceJob.swapID, picked, state.acquiredFence)) {
+                state.acquiredFence = picked;
+                state.fenceObservedUs = ticketNowUs();
+                return {true, true};
+            }
+        }
+        __atomic_fetch_add(&state.acquireFallbacks, 1, __ATOMIC_RELAXED);
+    }
+    const bool retired = wait(state.acquiredFence, S::global, answered);
+    if (retired)
+        state.fenceObservedUs = ticketNowUs();
+    return {retired || (!answered && !job.surfaceAcquire), retired && answered};
 }
 
 bool NativeGopDisplay::readDirectFence(pianodisplay::Fence &fence)
@@ -6546,9 +6888,16 @@ bool NativeGopDisplay::readDirectFence(pianodisplay::Fence &fence)
                                             nullptr, nullptr, nullptr) == kIOReturnSuccess;
 }
 
-// The copy thread: until the GPU retired fence (32-bit sequence numbers), at most fGpuFenceWaitMs (the hang guard). True when the GPU
+bool NativeGopDisplay::readGpuFenceSequence(uint64_t *issued, uint64_t *retired)
+{
+    IOService *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
+    return gpu && gpu->callPlatformFunction("native-adreno-fence-sequence", false, issued, retired,
+                                            nullptr, nullptr) == kIOReturnSuccess;
+}
+
+// The copy thread waits for retirement for at most fGpuFenceWaitMs. True when the GPU
 // retired it; *answered false when the GPU does not answer (no fence to go by: the job is drawn as without fences).
-bool NativeGopDisplay::waitGpuFence(uint32_t fence, bool *answered)
+bool NativeGopDisplay::waitGpuFence(uint64_t sequence, bool *answered, uint64_t acquireStarted, bool exact)
 {
     *answered = false;
     IOService *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
@@ -6563,19 +6912,32 @@ bool NativeGopDisplay::waitGpuFence(uint32_t fence, bool *answered)
     bool watch = !fExternal;
     bool sharedEvent = fGpuFenceEventSymbol != nullptr;
     FencePollTiming sample;
-    const auto elapsed = [start] {
+    const auto elapsed = [acquireStarted] {
         uint64_t ns = 0;
-        absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
+        absolutetime_to_nanoseconds(mach_absolute_time() - acquireStarted, &ns);
         return ns;
     };
-    const auto readFence = [&](uint32_t *retired) {
-        uint32_t submitted = 0;
-        return gpu->callPlatformFunction(fGpuFenceSymbol, false, &submitted, retired, nullptr, nullptr) == kIOReturnSuccess;
+    // The hardware's 32-bit event is a wake hint. Only the sampled sequence authorizes a latch.
+    uint32_t fence = uint32_t(sequence);
+    const auto observe = [&](bool *retired) {
+        if (exact) {
+            uint64_t issued = 0, done = 0;
+            const bool ok = readGpuFenceSequence(&issued, &done);
+            *retired = done >= sequence;
+            return ok;
+        }
+        uint32_t submitted = 0, done = 0;
+        const bool ok = gpu->callPlatformFunction(fGpuFenceSymbol, false, &submitted, &done, nullptr, nullptr) == kIOReturnSuccess;
+        *retired = static_cast<int32_t>(done - fence) >= 0;
+        return ok;
     };
     const auto sleepPoll = [&](uint32_t delayNs) {
+        const uint64_t untilCursor = serviceFenceCursor();
         const uint64_t before = elapsed();
         if (before >= budget)
             return;
+        const bool cursorLimit = untilCursor < budget - before;
+        const uint64_t remaining = cursorLimit ? untilCursor : budget - before;
         wake = FenceWake::Ready;
         const auto noteSleep = [&](uint64_t requested) {
             if (mode != gopfence::Unavailable) {
@@ -6589,7 +6951,7 @@ bool NativeGopDisplay::waitGpuFence(uint32_t fence, bool *answered)
             // The provider rechecks after arming. If the IRQ was lost, one
             // safety deadline gets us back to polling the watermark.
             watch = false;
-            uint64_t safety = budget - before < gopfence::kWatchSafetyNs ? budget - before : gopfence::kWatchSafetyNs;
+            uint64_t safety = remaining < gopfence::kWatchSafetyNs ? remaining : gopfence::kWatchSafetyNs;
             const IOReturn slept = gpu->callPlatformFunction("native-adreno-display-fence-watch", false, &fence, &safety, &wake, nullptr);
             if (slept == kIOReturnSuccess || slept == kIOReturnTimeout) {
                 noteSleep(safety);
@@ -6598,14 +6960,18 @@ bool NativeGopDisplay::waitGpuFence(uint32_t fence, bool *answered)
                 if (wake == FenceWake::Event)
                     __atomic_fetch_add(&gGpuWatchWakes, 1, __ATOMIC_RELAXED);
                 if (wake == FenceWake::Slice) {
-                    __atomic_fetch_add(&gGpuWatchTimeouts, 1, __ATOMIC_RELAXED);
-                    sharedEvent = false;
+                    if (cursorLimit && safety == remaining)
+                        watch = true;   // wake to arm DMA4, then resume watching the producer
+                    else {
+                        __atomic_fetch_add(&gGpuWatchTimeouts, 1, __ATOMIC_RELAXED);
+                        sharedEvent = false;
+                    }
                 }
                 return;
             }
         }
         if (sharedEvent) {
-            uint64_t slice = budget - before < gopfence::kPollNs ? budget - before : gopfence::kPollNs;
+            uint64_t slice = remaining < gopfence::kPollNs ? remaining : gopfence::kPollNs;
             const IOReturn slept = gpu->callPlatformFunction(fGpuFenceEventSymbol, false, &fence, &slice, &wake, nullptr);
             if (slept == kIOReturnSuccess || slept == kIOReturnTimeout) {
                 noteSleep(slice);
@@ -6617,10 +6983,11 @@ bool NativeGopDisplay::waitGpuFence(uint32_t fence, bool *answered)
             }
             sharedEvent = false;
         }
-        if (deadline) {
+        if (deadline || cursorLimit) {
             // The interval uses a 1 ns scale. Only the display worker waits on this channel.
             if (assert_wait_timeout_with_leeway(reinterpret_cast<event_t>(&fGpuFencePollMode), THREAD_UNINT,
-                    TIMEOUT_URGENCY_SYS_CRITICAL | TIMEOUT_URGENCY_LEEWAY, delayNs, 0, 1) == THREAD_WAITING)
+                    TIMEOUT_URGENCY_SYS_CRITICAL | TIMEOUT_URGENCY_LEEWAY,
+                    remaining < delayNs ? uint32_t(remaining) : delayNs, 0, 1) == THREAD_WAITING)
                 thread_block(THREAD_CONTINUE_NULL);
         } else {
             IOSleep(1);
@@ -6630,8 +6997,9 @@ bool NativeGopDisplay::waitGpuFence(uint32_t fence, bool *answered)
         if (!fExternal)
             __atomic_fetch_add(&gGpuFencePollTicks, 1, __ATOMIC_RELAXED);
     };
-    const auto result = gopfence::wait(fence, budget, deadline, readFence, elapsed, sleepPoll);
-    const uint64_t waited = elapsed();
+    const auto result = gopfence::wait(budget, deadline, observe, elapsed, sleepPoll);
+    uint64_t waited = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - start, &waited);
     if (result.retired) {
         if (wake == FenceWake::Event)
             fGpuEventWakes++;
@@ -6693,17 +7061,65 @@ bool NativeGopDisplay::readGpuFences(uint32_t *submitted, uint32_t *retired)
     return gpu && gpu->callPlatformFunction(fGpuFenceSymbol, false, submitted, retired, nullptr, nullptr) == kIOReturnSuccess;
 }
 
+bool NativeGopDisplay::panelFenceReady()
+{
+    if (!fNeedFenced)
+        return true;
+    auto &state = *fSwapTimeline;
+    uint64_t issued = 0, retired = 0;
+    const bool ready = state.needFenceExact
+        ? (readGpuFenceSequence(&issued, &retired) ? retired >= state.needFence : !state.needStrictFence)
+        : gpuRetired(uint32_t(fSwapTimeline->needFence), state.needStrictFence);
+    if (ready)
+        state.needStrictFence = false;
+    return ready;
+}
+
 // Whether the GPU retired fence (true when it does not answer). This never waits.
-bool NativeGopDisplay::gpuRetired(uint32_t fence)
+bool NativeGopDisplay::gpuRetired(uint32_t fence, bool requireAnswer)
 {
     uint32_t submitted = 0, retired = 0;
-    return !readGpuFences(&submitted, &retired) || static_cast<int32_t>(retired - fence) >= 0;
+    return readGpuFences(&submitted, &retired) ? static_cast<int32_t>(retired - fence) >= 0 : !requireAnswer;
 }
 
 void NativeGopDisplay::copyThreadMain(void *owner, wait_result_t)
 {
     static_cast<NativeGopDisplay *>(owner)->copyLoop();
     thread_terminate(current_thread());
+}
+
+gopfence::WorkerAcquire __attribute__((noinline)) NativeGopDisplay::acquireWorkerFence(const Job &job, gopfence::Route route)
+{
+    gopfence::WorkerAcquire result;
+    result.deferred = route == gopfence::Route::tryLease;
+    const uint64_t acquireStarted = mach_absolute_time();
+    if (result.deferred) {
+        // A lease can run now only if its original producer is already covered.
+        auto &state = *fSwapTimeline;
+        state.fenceObservedUs = 0;
+        state.acquireSource = gopfence::Source::global;
+        state.acquiredFence = job.fenceSequence ? job.fenceSequence : job.fence;
+    } else {
+        result.fence = waitJobFence(job, route == gopfence::Route::ordinary, acquireStarted);
+    }
+    if (__atomic_load_n(&fScaleTerminal, __ATOMIC_ACQUIRE) || !presentationOnline())
+        return result;
+
+    IOLockLock(fCopyLock);
+    result.recoverNative = !job.onlyCursorPosition() && fNativeRecovery == NativeRecovery::pending;
+    const bool cursorHandoff = !job.onlyCursorPosition() && fDpCursorYield;
+    if (cursorHandoff)
+        fDpCursorYield = false;
+    IOLockUnlock(fCopyLock);
+
+    result.yieldCursor = cursorHandoff && !job.video &&
+        scaleRecovery(PianoDpuScaleRecovery::cursorYieldRequested) == kIOReturnSuccess;
+    if (route != gopfence::Route::global && (result.recoverNative || result.yieldCursor)) {
+        // A shadow handoff needs the PROGRAM producer and shares the original guard.
+        result.fence = waitJobFence(job, false, acquireStarted);
+        result.deferred = false;
+    }
+    return result;
 }
 
 // The copy thread: takes the waiting job (busy with it under the lock, so a swap that takes its surfaces off the screen waits), waits
@@ -6763,9 +7179,16 @@ void NativeGopDisplay::copyLoop()
             continue;
         }
         auto &job = fSwapTimeline->current;
-        if (fSwapTimeline->cursorBatches) {
+        if (fSwapTimeline->drainingCursor) {
             IOLockSleep(fCopyLock, &fSlot, THREAD_UNINT);
             continue;
+        }
+        if (!retryJob.serial && fSlot.busy && fSlot.job.onlyCursorPosition()) {
+            const uint64_t deadline = fSwapTimeline->pendingCursor.deadline;
+            if (deadline > mach_absolute_time()) {
+                IOLockSleepDeadline(fCopyLock, &fSlot, deadline, THREAD_UNINT);
+                continue;
+            }
         }
         if (!fPanelPower.canPresent() || (!retryJob.serial && !gopcompose::takeJob(fSlot, fBusy, &job))) {
             if (!fDirectLease) {
@@ -6800,33 +7223,32 @@ void NativeGopDisplay::copyLoop()
         if (retryJob.serial) {
             job = retryJob;
             retryJob = {};
+        } else {
+            fSwapTimeline->activeCursor = fSwapTimeline->pendingCursor;
+            fSwapTimeline->activeCursor.owed = job.kind == Job::kFull && job.cursorPositionOnly;
+            fSwapTimeline->pendingCursor = {};
         }
         uint64_t waited = 0;
         absolutetime_to_nanoseconds(mach_absolute_time() - fCopyRequestTime, &waited);
+        // Boot cover examines the base itself before trying a lease. The
+        // same surface acquire covers that read when there is no live shadow.
+        const auto fenceRoute = gopfence::route(job.surfaceAcquire, fDirectEnabled && !fSwapTimeline->bootCover.enabled,
+            fNativeRecovery == NativeRecovery::pending || fDpCursorYield || fScaledPixels || fDirectNeedsShadow);
         IOLockUnlock(fCopyLock);
         if (waited > 20000000) {
             fWakeLate++;
             if (waited > fWakeMaxNs)
                 fWakeMaxNs = waited;
         }
-        if (fCopyAB) {   // native-gop-display-copy-ab: the read mode the work loop asked for, from this job on
-            const uint32_t wanted = __atomic_load_n(&fCopyModeWanted, __ATOMIC_ACQUIRE);
-            if (wanted != fCopyMode) {
-                releaseSurfaceMaps();
-                fCopyMode = wanted;
-                fAbSwitches++;
-            }
-        }
-        runCursorBeforeFence(job);
-        bool answered = false;   // a GPU that does not answer has no fence to go by: drawn as without fences
-        const bool retired = !job.fenced || waitGpuFence(job.fence, &answered) || !answered;
+        traceBegin(job.serial);   // the acquire can arm a position after the cursor cutoff
+        const auto acquire = acquireWorkerFence(job, fenceRoute);
         if (__atomic_load_n(&fScaleTerminal, __ATOMIC_ACQUIRE) || !presentationOnline()) {
             retryJob = job;
+            gFlipTraceJob = {};
             IOLockLock(fCopyLock);
             continue;
         }
-        const bool covered = job.fenced && answered && retired;
-        fSwapTimeline->fenceObservedUs = covered ? ticketNowUs() : 0;
+        const bool recoverNative = acquire.recoverNative, yieldCursor = acquire.yieldCursor;
         bool flipped = false;
         IOLockLock(fCopyLock);
         if (fPanelNeedsFull) {
@@ -6836,21 +7258,16 @@ void NativeGopDisplay::copyLoop()
         }
         if (fShotEnabled)
             fCapture.beginWrite();
-        const bool recoverNative = !job.onlyCursorPosition() && fNativeRecovery == NativeRecovery::pending;
-        const bool cursorHandoff = !job.onlyCursorPosition() && fDpCursorYield;
-        if (cursorHandoff)
-            fDpCursorYield = false;
-        const uint64_t drawAt = fWakeFrameSync && job.kind == Job::kFull && job.base && !job.refresh ? mach_absolute_time() : 0;
+        auto &drawAt = fSwapTimeline->drawAt;
+        drawAt = fWakeFrameSync && job.kind == Job::kFull && job.base && !job.refresh ? mach_absolute_time() : 0;
         IOLockUnlock(fCopyLock);
+        const bool retired = acquire.fence.retired, covered = acquire.fence.covered;
         bool settled = true;
         bool shown = false;
         bool retryCursor = false;
-        const bool yieldCursor = cursorHandoff && !job.video &&
-            scaleRecovery(PianoDpuScaleRecovery::cursorYieldRequested) == kIOReturnSuccess;
         fFrameInfoFlipTime = 0;
         if (fRelbufInfo)
             fRelbufInfoLatch = 0;
-        traceBegin(job.serial);   // the flip trace: what this job's presents name
         if (job.onlyCursorPosition()) {
             retryCursor = !runCursorPosition(job);
             if (retryCursor)
@@ -6864,9 +7281,9 @@ void NativeGopDisplay::copyLoop()
         } else if (!fPhysical && yuvEnabled() && runVideoJob(job, flipped, settled)) {
             shown = settled;
         } else if (fPhysical)
-            flipped = runDpJob(job, job.fenced ? answered && retired : job.scanoutFamilyReady);
+            flipped = runDpJob(job, job.fenced ? covered : job.scanoutFamilyReady);
         else if (fDirectEnabled)
-            settled = runDirectJob(job, retired, covered, flipped, drawAt ? &shown : nullptr);
+            settled = runDirectJob(job, retired, covered, flipped, drawAt ? &shown : nullptr, acquire.deferred);
         else {
             const bool finished = runJob(job, retired, covered, &flipped, drawAt ? &shown : nullptr);
             settled = finished || (!job.scaledWidth && !fScaledPixels);
@@ -6913,6 +7330,8 @@ void NativeGopDisplay::copyLoop()
             __asm__ volatile("dsb sy" ::: "memory");
             __atomic_store_n(&fWakeFrameAt, drawAt, __ATOMIC_RELEASE);
         }
+        if (flipped)
+            __atomic_fetch_add(&fSwapTimeline->acquireFlips[unsigned(fSwapTimeline->acquireSource)], 1, __ATOMIC_RELAXED);
         __atomic_store_n(&fLastFlipped, flipped, __ATOMIC_RELEASE);
         uint64_t done = 0;
         const bool signal = gopcompose::finishJob(fBusy, &done, fWaitSerial);
@@ -6924,13 +7343,17 @@ void NativeGopDisplay::copyLoop()
         if (signal)   // the flip trace: the job's last present is where its swap's completion is marked
             __atomic_store_n(&gFlipTraceDoneEntry, __atomic_load_n(&gFlipTrace.lastSwapEntry, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
         IOLockUnlock(fCopyLock);
+        if (fSwapTimeline->activeCursor.owed)
+            releaseHeldCursor();   // the base was dropped (a stale source): its position still moves the pointer
         releaseJob(job);
         gFlipTraceJob = gopcompose::fliptrace::JobInfo{};   // no job runs: a present outside one names no swap
+        fSwapTimeline->activeCursor = {};
         if (signal && fJobDone)
             fJobDone->interruptOccurred(nullptr, nullptr, 0);
         IOLockLock(fCopyLock);
     }
     IOLockUnlock(fCopyLock);
+    fSwapTimeline->activeCursor = {};
     clearCursorPlane();
     if (fDirectEnabled) {
         restoreDirect();
@@ -6952,7 +7375,7 @@ void NativeGopDisplay::copyLoop()
     IOLockUnlock(fCopyLock);
 }
 
-// The kernel address of a surface's memory, mapped once for the next jobs. *cached: the mapping is cacheable (copy mode bit 1).
+// The kernel address of a surface's memory, mapped once for the next jobs. *cached: the mapping is cacheable.
 const uint8_t *NativeGopDisplay::surfaceBytes(IOSurface *surface, IOMemoryDescriptor *memory, bool *cached)
 {
     SurfaceMap *slot = &fSurfaceMaps[0];
@@ -6978,17 +7401,7 @@ const uint8_t *NativeGopDisplay::surfaceBytes(IOSurface *surface, IOMemoryDescri
     if (how == pianoPrepareReadOnly && fReadOnlyPrepares++ < 4)
         GOPLOG("a %llux%llu surface's memory is prepared read-only by another holder: read through a read-only prepare (%llu so far)\n",
               ioSurfaceWidth(surface), ioSurfaceHeight(surface), fReadOnlyPrepares);
-    IOMemoryMap *map = nullptr;
-    if (fCopyMode & kCopyCachedRead) {   // native-gop-display-copy bit 1: cacheable, invalidated before each read (compose)
-        map = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly | kIOMapCopybackCache);
-        if (!map && !fCachedMapRefused) {
-            fCachedMapRefused = true;
-            GOPLOG("a cacheable mapping of a %llux%llu surface was refused: it is read uncached\n", ioSurfaceWidth(surface),
-                  ioSurfaceHeight(surface));
-        }
-    }
-    if (!map)
-        map = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly);
+    auto *map = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly);
     if (!map) {
         memory->complete();
         fMapFailures++;
@@ -7000,7 +7413,7 @@ const uint8_t *NativeGopDisplay::surfaceBytes(IOSurface *surface, IOMemoryDescri
     return reinterpret_cast<const uint8_t *>(map->getVirtualAddress());
 }
 
-// Copy mode bit 1: before a cacheable read of memory others write (the GPU through the SMMU, not snooping the CPU's caches), every
+// Before a cacheable read of memory others write (the GPU through the SMMU, not snooping the CPU's caches), every
 // cache line of the range is cleaned and invalidated to the point of coherency by VA (DC CIVAC: a read-permission operation, so a
 // read-only mapping takes it; this kernel is not built IO-coherent, so IOKit's incoherent-IO flush would be a set/way flush of the
 // whole cache above its bulk size). Lines this alias never dirtied are only dropped; the next loads fetch what memory holds. It runs
@@ -7556,7 +7969,6 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
     uint64_t partialLaps = 0;
     uint64_t &prepareNs = full ? fPrepareNs : partialLaps, &readNs = full ? fReadNs : partialLaps;
     uint64_t &convertNs = full ? fConvertNs : partialLaps, &writeNs = full ? fWriteNs : partialLaps;
-    const uint64_t abReadBefore = readNs;   // copy-ab: this copy's own read time
     const uint64_t began = mach_absolute_time();
     uint64_t mark = began, now;
     auto lap = [&](uint64_t &total) {
@@ -7599,10 +8011,10 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
     }
     uint8_t *destination = staged ? (scaled ? fScaledStage : fDirectShadowPixels) : target;
     lap(prepareNs);
-    [this, &plan, &onPanel, &o, &lap](bool haveBase, bool haveCursor) __attribute__((noinline)) {
+    [this, &plan, &onPanel, &o, &mark](bool haveBase, bool haveCursor) __attribute__((noinline)) {
         const auto &baseMap = fSwapTimeline->baseMap, &cursorMap = fSwapTimeline->cursorMap;
         const auto &baseRows = fSwapTimeline->baseRows, &cursorRows = fSwapTimeline->cursorRows;
-        if (baseMap.cached || cursorMap.cached) {   // native-gop-display-copy bit 1: the rows about to be read, from memory
+        if (baseMap.cached || cursorMap.cached) {
             for (unsigned i = 0; i < plan.count; i++) {
                 const Rect &r = plan.rect[i];
                 if (haveBase && baseMap.cached)
@@ -7612,8 +8024,7 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
                     invalidateRows(cursorRows, int64_t(c.x) - o.x, c.right() - o.x, int64_t(c.y) - o.y, c.bottom() - o.y);
             }
             __asm__ volatile("dsb sy" ::: "memory");
-            lap(fInvalidateNs);
-            fInvalidates++;
+            mark = mach_absolute_time();
         }
     }(haveBase, haveCursor);
     // Each new frame's statistics, and the thumbnail when one is due: the first new frame, then once every fThumbPeriod s, on a new
@@ -7737,14 +8148,13 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
     if (frameCopied) *frameCopied = haveBase;
     if (complete)
         *complete = true;
-    return copyStats(plan, began, abReadBefore, width, height, haveBase, first, thumb, refresh);
+    return copyStats(plan, began, width, height, haveBase, first, thumb, refresh);
 }
 
-bool NativeGopDisplay::copyStats(const gopcompose::Plan &plan, uint64_t began, uint64_t abReadBefore, uint64_t width,
-                                 uint64_t height, bool haveBase, bool first, bool thumb, bool refresh)
+bool NativeGopDisplay::copyStats(const gopcompose::Plan &plan, uint64_t began, uint64_t width, uint64_t height,
+                                bool haveBase, bool first, bool thumb, bool refresh)
 {
     const bool full = plan.full;
-    const auto &baseMap = fSwapTimeline->baseMap;
     const auto &baseRows = fSwapTimeline->baseRows;
     const auto &stats = fSwapTimeline->stats;
     uint64_t ns;
@@ -7772,12 +8182,6 @@ bool NativeGopDisplay::copyStats(const gopcompose::Plan &plan, uint64_t began, u
     fCopyNs += ns;
     if (ns > fCopyMaxNs)
         fCopyMaxNs = ns;
-    if (fCopyAB && haveBase) {
-        const unsigned m = baseMap.cached ? 1 : 0;
-        fAbReads[m]++;
-        fAbReadNs[m] += fReadNs - abReadBefore;
-        fAbCopyNs[m] += ns;
-    }
     const uint32_t format = haveBase ? baseRows.format : 0;
     if (first && haveBase)
         GOPLOG("first copy %llux%llu format %#x into the framebuffer in %llu us\n", width, height, format, ns / 1000);
@@ -7818,7 +8222,7 @@ bool NativeGopDisplay::copyStats(const gopcompose::Plan &plan, uint64_t began, u
 // After a frame composed from its damage (the copy thread, its surface still prepared): kAuditPoints panel pixels outside the plan's
 // rectangles and the cursor's old and new ones (GopCompose.h auditPoints) must show what the new frame has there, since its dirty
 // region said nothing changed there. Each point's base pixel is read and converted as compose() does and compared with the boot
-// framebuffer (one uncached load each way: some 20 us for the lot; copy mode bit 1 invalidates the pixel's line first). A difference
+// framebuffer (a cacheable input mapping requires invalidating the pixel's line first). A difference
 // sets fAuditFailedNow (runJob turns damage off).
 void NativeGopDisplay::auditDamage(const gopcompose::Plan &plan, const gopcompose::RowSource &base, bool cached, const Rect &cursorNow)
 {
@@ -7834,7 +8238,7 @@ void NativeGopDisplay::auditDamage(const gopcompose::Plan &plan, const gopcompos
     unsigned bad = 0;
     for (unsigned i = 0; i < points.count; i++) {
         const int32_t x = points.x[i], y = points.y[i];
-        if (cached && uint32_t(x) < base.width && uint32_t(y) < base.height)   // copy mode bit 1: this pixel from memory, as the rows were
+        if (cached && uint32_t(x) < base.width && uint32_t(y) < base.height)
             invalidateForRead(base.bytes + uint64_t(y) * base.rowBytes + uint64_t(x) * gopcompose::bytesPerPixel(base.format),
                               gopcompose::bytesPerPixel(base.format));
         const uint32_t count = gopcompose::readBaseSpan(fLine, fRow, y, x, x + 1, &base);
@@ -8517,9 +8921,10 @@ IOReturn NativeGopDisplay::applyDynamicMode(unsigned index)
         return kIOReturnOffline;
     }
     invalidateCursorHoldImage();
-    const bool rearmVblank = fNativeModes && fVblankArmed;
+    const bool rearmVblank = (fNativeModes || hardwarePair()) && fVblankArmed;
     if (rearmVblank) vblankArm(false);
-    if (fTimedPresent) fTimedPhase.reset();
+    __atomic_store_n(&fTimedVblankStamp, 0ull, __ATOMIC_RELAXED);
+    fTimedPhase.reset();
     const unsigned previousHz = __atomic_load_n(&fRefreshHz, __ATOMIC_RELAXED);
     const IOReturn result = gopmodes::switchMode(index, previousHz, IOReturn(kIOReturnSuccess), IOReturn(kIOReturnAborted),
         IOReturn(kIOReturnOffline), IOReturn(kIOReturnNotReady), [this, previousHz](unsigned hz, unsigned &verified) {
@@ -8587,7 +8992,8 @@ void NativeGopDisplay::commitDynamicMode(unsigned index)
     // existing values without growing its table. The registry lock covers
     // both replacements and the work-loop gate covers the timer and slot 423.
     const unsigned hz = gopmodes::kTimings[index].hz;
-    if (fTimedPresent) fTimedPhase.reset();
+    __atomic_store_n(&fTimedVblankStamp, 0ull, __ATOMIC_RELAXED);
+    fTimedPhase.reset();
     runPropertyAction([](OSObject *owner, void *value, void *, void *, void *) {
         auto *display = static_cast<NativeGopDisplay *>(owner);
         const unsigned selected = unsigned(uintptr_t(value));

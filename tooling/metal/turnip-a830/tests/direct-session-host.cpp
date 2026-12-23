@@ -123,18 +123,21 @@ kern_return_t call(io_connect_t connection, uint32_t selector, const void *input
         if (test.fault == HostFault::wait_error)
             return kIOReturnIOError;
     }
-    if (bundle_mode && method == NativeAdrenoMethodSubmitPins) {
-        NativeAdrenoAbiSubmitPins request{};
-        if (length != sizeof(header) + sizeof(request) || !output || !out_length ||
+    if (bundle_mode && method == NativeAdrenoMethodSubmitJob) {
+        NativeAdrenoAbiSubmitJob head{};
+        uint64_t pins_offset = 0;
+        if (!NativeAdrenoSubmitJobLayout(payload, length - sizeof(header), head, pins_offset) || !output || !out_length ||
             *out_length < sizeof(NativeAdrenoAbiSubmitReply))
             return kIOReturnBadArgument;
-        memcpy(&request, payload, sizeof(request));
-        if (request.commands.base.buffers[0].iova >= direct_base) {
+        NativeAdrenoSubmitCommands commands;
+        NativeAdrenoDecodeSubmitJob(payload, head, commands);
+        if (commands.buffers[0].iova >= direct_base) {
             // Decode and retire native PM4 through the same mock as the library's
             // tests. Turnip's PM4 gets a simulated fence so the real Metal
             // command-buffer scheduler is exercised independently of rendering.
             NativeAdrenoAbiSubmitReply reply{};
-            const auto status = transport->request(method, request, reply);
+            size_t reply_bytes = sizeof(reply);
+            const auto status = transport->call(method, payload, length - sizeof(header), &reply, &reply_bytes);
             if (status != kIOReturnSuccess)
                 return status;
             const auto retired = transport->send(NativeAdrenoMethodWaitFence, NativeAdrenoAbiWaitFence{reply.fence, UINT64_C(1000000000)});
@@ -161,7 +164,7 @@ kern_return_t call(io_connect_t connection, uint32_t selector, const void *input
         return kIOReturnSuccess;
     }
     const auto status = transport->call(method, payload, length - sizeof(header), output, out_length);
-    if (status == kIOReturnSuccess && method == NativeAdrenoMethodSubmitPins &&
+    if (status == kIOReturnSuccess && method == NativeAdrenoMethodSubmitJob &&
         test.fault == HostFault::submit_reply)
         *out_length = 0;
     if (status == kIOReturnSuccess && method == NativeAdrenoMethodGetDeviceInfo) {

@@ -208,6 +208,7 @@ public:
         // Shaders held in memory and the bytes of their ir3 binaries.
         uint64_t memory_entries = 0;
         uint64_t memory_bytes = 0;
+        uint64_t disk_queue_depth = 0, disk_queue_peak = 0, disk_queue_dropped = 0;
     };
 
     // Layout below the root: <first two key digits>/<key>.ir3cache.
@@ -217,11 +218,12 @@ public:
 
     // Returns the cached shader for the key, or null on a miss.
     std::shared_ptr<const DirectCachedShader> load(const DirectShaderKey& key);
-    // Caches a compiler output under its key. Returns false, and stores nothing,
-    // only when the shader is malformed. A shader stays in memory even when the
-    // directory cannot be written. An entry that is already present under the
-    // key, in memory or on disk, wins: the shader is then dropped.
+    // Retains the output in memory and queues best-effort disk publication.
+    // Returns false when bypassed or when the shader is malformed.
     bool store(const DirectShaderKey& key, const piano_direct_shader& shader);
+    // Wait for queued writes. Compilation and lookup never call this.
+    void flush();
+    uint64_t disk_queue_depth() const noexcept;
 
     // false while entries are not written: no directory was configured, or the
     // directory could not be created or written. Reads then still use memory

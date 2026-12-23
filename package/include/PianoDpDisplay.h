@@ -31,8 +31,9 @@ template <class Read>
 Stream streamProfile(Read arg)
 {
   const unsigned stream = arg(kStreamArg, kDefaultDpStream);
+  const bool panelServing = arg("piano-dpu-flip", 4) == 4;
   const bool hardwarePair = arg("piano-dpu-dyn-refresh", 0) && arg("native-gop-display-builtin", 1) != 1;
-  if (!streamRequested(stream) || !enabled(arg(kBootArg, 1)) || arg("piano-dpu", pianoboot::kDefaultDpuLevel) != 2 || arg("piano-dpu-flip", 4) != 4 ||
+  if (!streamRequested(stream) || !enabled(arg(kBootArg, 1)) || arg("piano-dpu", pianoboot::kDefaultDpuLevel) != 2 || !panelServing ||
       arg("piano-dpu-smmu", 3) != 3 || arg("piano-dp", pianoboot::kDefaultDpLevel) != 2 || arg("piano-dp-train", 1) != 1 ||
       arg("piano-dp-live", 1) != 1 || arg("piano-dp-fake", 0) || arg("piano-dp-fake-boot", 0) ||
       arg("piano-dpu-refresh", 0) || hardwarePair)

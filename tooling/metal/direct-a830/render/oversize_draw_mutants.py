@@ -6,7 +6,7 @@
     oversize_draw_mutants.py list           prints "index<TAB>source file<TAB>name" per mutant
     oversize_draw_mutants.py apply SRC NAME prints the mutated SRC on stdout
 
-Each mutant breaks one rule of the SubmitPins access record that a draw with more accesses
+Each mutant breaks one rule of the SubmitJob access record that a draw with more accesses
 than entries depends on: the retry of a lone draw (DirectRenderEngine.cpp), the record
 itself and the submit line that names it (Device::finish_chunk and Device::execute in
 DirectRenderTransport.cpp) and what the mock kernel takes (DirectRenderMock.cpp). The test

@@ -10,13 +10,11 @@ using namespace gopgpu;
 using namespace std::chrono_literals;
 
 static_assert(NGP_VERSION == 1 && NGP_BGRX8888 == 1 && NGP_RGBA16F_LINEAR == 2 && NGP_RGBA16F_ENCODED == 3);
-static_assert(NGP_METHOD_MODE == 0 && NGP_METHOD_PRESENT == 1 && NGP_METHOD_WAIT_SWAP == 2 &&
+static_assert(NGP_METHOD_MODE == 0 && NGP_METHOD_WAIT_SWAP == 2 &&
               NGP_METHOD_COMPLETE_SWAP == 3 && NGP_METHOD_HOLD == 6 && NGP_MEMORY_SCANOUT_RW == 1);
 static_assert(sizeof(NGPHold) == 8 && offsetof(NGPHold, ticket) == 0);
 static_assert(offsetof(NGPMode, version) == 0 && offsetof(NGPMode, format) == 4 && offsetof(NGPMode, width) == 8 &&
               offsetof(NGPMode, height) == 16 && offsetof(NGPMode, stride) == 24 && offsetof(NGPMode, bytes) == 32);
-static_assert(offsetof(NGPPresent, address) == 0 && offsetof(NGPPresent, bytes) == 8 && offsetof(NGPPresent, width) == 16 &&
-              offsetof(NGPPresent, height) == 20 && offsetof(NGPPresent, stride) == 24 && offsetof(NGPPresent, format) == 28);
 static_assert(offsetof(NGPTransfer, sequence) == 0 && offsetof(NGPTransfer, bytes) == 8);
 static_assert(offsetof(NGPWait, timeout_ms) == 0);
 static_assert(offsetof(NGPSwap, sequence) == 0 && offsetof(NGPSwap, address) == 8 && offsetof(NGPSwap, bytes) == 16 &&
@@ -227,7 +225,7 @@ int main()
     CHECK(!native_gop_handoff_memory());
     CHECK(f.worker().get() == Result::noClient && f.cpuCopies == 1 && f.retirements == 1);
     CHECK(native_gop_handoff_call(NGP_METHOD_MODE, &f.owner, nullptr, 1, &mode, sizeof(mode)) == kIOReturnBadArgument);
-    CHECK(native_gop_handoff_call(NGP_METHOD_PRESENT, &f.owner, nullptr, 0, nullptr, 0) == kIOReturnUnsupported);
+    CHECK(native_gop_handoff_call(1, &f.owner, nullptr, 0, nullptr, 0) == kIOReturnUnsupported);
 
     f.connect();
     CHECK(f.owner.refs == 2 && f.modeFor(&f.stranger, mode) == kIOReturnExclusiveAccess);

@@ -458,12 +458,15 @@ void child_chain(const fs::path& spv_path, const fs::path& dir)
 {
     struct Wire final : Transport {
         std::shared_ptr<Transport> io;
-        std::vector<NativeAdrenoAbiSubmit> requests;
+        std::vector<NativeAdrenoSubmitCommands> requests;
         IOReturn call(unsigned method, const void* in, size_t bytes, void* out, size_t* size) override
         {
             const auto status = io->call(method, in, bytes, out, size);
-            if (method == NativeAdrenoMethodSubmitPins && status == kIOReturnSuccess)
-                requests.push_back(static_cast<const NativeAdrenoAbiSubmitPins*>(in)->commands.base);
+            NativeAdrenoAbiSubmitJob head{};
+            uint64_t pins_offset = 0;
+            if (method == NativeAdrenoMethodSubmitJob && status == kIOReturnSuccess &&
+                NativeAdrenoSubmitJobLayout(in, bytes, head, pins_offset))
+                NativeAdrenoDecodeSubmitJob(in, head, requests.emplace_back());
             return status;
         }
         IOReturn map_cpu(unsigned token, bool coherent, uintptr_t& address, size_t& bytes) override

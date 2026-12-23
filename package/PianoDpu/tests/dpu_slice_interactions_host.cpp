@@ -537,7 +537,7 @@ void testInterleavedSlices()
 
   struct FlipHardware {} hw;
   flip::Flipper flipper(hw);
-  flipper.cfg.level = 4;
+
   using Action = flip::CleanEpoch::Action;
   unsigned cleans = 0, barriers = 0;
   const auto prepare = [&](unsigned slot) {
@@ -701,7 +701,7 @@ void testDailyCombo(unsigned hz, bool switchFrom60, bool failReadback)
   io.resetPccOnTimingChange = true;
   DailyFlipIo hw(io);
   flip::Flipper flipper(hw);
-  flipper.cfg.level = boot.number("piano-dpu-flip", 1);
+
   flipper.path.ctl = 0;
   flipper.path.flushMask = 3;  // VIG0 and VIG1 on the two halves
   flipper.path.count = 2;

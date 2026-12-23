@@ -431,7 +431,7 @@ IOReturn A830PowerState::enterLocked(uint8_t mode,uint64_t now)
         result=ops_.releaseLlcc(ops_.context);
         if(result!=kIOReturnSuccess) {fail(A830SlumberStepGbif,result,A830FaultSlumber);return result;}
     }
-    /* S9: GMU and CX_MISC interrupts masked and cleared; the GIC lines of the domain that goes down disabled. */
+    /* S9: GMU and CX_MISC interrupts masked and cleared; the GPU/GMU GIC lines disabled. The CX-off operation owns the SMMU lines. */
     wr(A830PowerWinGmu,gmuReg(A8XX_GMUCX_GMU2HOST_INTR_MASK),0xffffffffu);
     wr(A830PowerWinGmu,gmuReg(A8XX_GMUAO_AO_HOST_INTERRUPT_MASK),0xffffffffu);
     wr(A830PowerWinGmu,gmuReg(A8XX_GMUCX_GMU2HOST_INTR_CLR),0xffffffffu);
@@ -440,7 +440,7 @@ IOReturn A830PowerState::enterLocked(uint8_t mode,uint64_t now)
     wr(A830PowerWinCxMisc,cxReg(A8XX_CX_MISC_INT_CLEAR_CMD),0xffffffffu);
     io_.barrier(io_.context);
     if(ops_.irqEnable)
-        ops_.irqEnable(ops_.context,mode==A830SlumberFull?A830PowerIrqCxDomain:A830PowerIrqGpuDomain,false);
+        ops_.irqEnable(ops_.context,A830PowerIrqGpuDomain,false);
 #ifdef ADRENO830_MACOS
     /* UniXNU-piano (gpu-slumber): record only: did the GMU's slumber leave GX off (GDSC and clock bits, the GMU CX register the
      * recovery's force-off reads at the same point)? GX still on means the slumber saves little: the state line says so. */
@@ -449,16 +449,14 @@ IOReturn A830PowerState::enterLocked(uint8_t mode,uint64_t now)
     else ++stats_.gxStillOn;
 #endif
     /* S10 (full slumber): the CX power-down of 4.2.3; the host votes stay. CX may stay up if the GMU still votes it. */
-    bool lostCx=false;
     if(mode==A830SlumberFull) {
         uint32_t warnings=0;
         result=ops_.cxPowerOff(ops_.context,&warnings);
         stats_.warnings=warnings;
+        // Even a partial power-off may have gated the CX clocks. Recovery must power on before it uses them.
+        setCxState(false,result!=kIOReturnSuccess || !(warnings&Sm8750GpuOffCxStillOn));
         if(result!=kIOReturnSuccess) {fail(A830SlumberStepPowerOff,result,A830FaultSlumber);return result;}
-        lostCx=!(warnings&Sm8750GpuOffCxStillOn);
-        __atomic_store_n(&cxOn_,false,__ATOMIC_RELEASE);
     }
-    if(lostCx) {cxLost_=true;cxRestored_=false;}
     slumberMode_=mode;
     sleptAt_=now;nextSlumberRow_=0;
     ++stats_.entries;
@@ -523,7 +521,7 @@ IOReturn A830PowerState::bringUp(uint8_t &level,uint8_t &bus,bool powerOn,uint16
     result=ops_.secureResume(ops_.context,subStep);
     if(result!=kIOReturnSuccess)return result;
     at(A830WakeStepIrq);
-    if(ops_.irqEnable)ops_.irqEnable(ops_.context,A830PowerIrqCxDomain,true);
+    if(ops_.irqEnable)ops_.irqEnable(ops_.context,A830PowerIrqGpuDomain,true);
     noteVoted(level,bus);
     return kIOReturnSuccess;
 }
@@ -683,9 +681,9 @@ IOReturn A830PowerState::collapseCxForRecovery()
     if(result!=kIOReturnSuccess)return result;
     uint32_t warnings=0;
     result=ops_.cxPowerOff(ops_.context,&warnings);
+    setCxState(false,result!=kIOReturnSuccess || !(warnings&Sm8750GpuOffCxStillOn));
     if(result!=kIOReturnSuccess)return result;
     if(warnings&Sm8750GpuOffCxStillOn)return kIOReturnNotReady;
-    setCxState(false,true);
     rsccSlept_=false;
     __atomic_store_n(&ifpcActive_,false,__ATOMIC_RELEASE);
     return kIOReturnSuccess;

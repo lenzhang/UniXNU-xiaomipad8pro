@@ -71,10 +71,9 @@ struct A830GmuStartArgs {
 
 /* Line bits of A830PowerOps::irqEnable: the A830IrqOff* bits of Adreno830Status.h. */
 enum : uint32_t {
-    A830PowerIrqGpu=1u<<0,A830PowerIrqHfi=1u<<1,A830PowerIrqGmu=1u<<2,A830PowerIrqSmmuCb0=1u<<3,A830PowerIrqSmmuCb2=1u<<4,
+    A830PowerIrqGpu=1u<<0,A830PowerIrqHfi=1u<<1,A830PowerIrqGmu=1u<<2,
     A830PowerIrqCxHost=1u<<5,
     A830PowerIrqGpuDomain=A830PowerIrqGpu|A830PowerIrqHfi|A830PowerIrqGmu|A830PowerIrqCxHost,
-    A830PowerIrqCxDomain=A830PowerIrqGpuDomain|A830PowerIrqSmmuCb0|A830PowerIrqSmmuCb2,
 };
 
 /* Operations of the other modules (bound by Adreno830Start.cpp). All are thread context; none takes the power mutex.

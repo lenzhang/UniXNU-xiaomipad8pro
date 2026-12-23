@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// piano-dpu-flip-ring=1: one record per successfully latched flip of a NEW surface (never a reshow, a refused flip or a return to
+// The flip ring has one record per successfully latched flip of a NEW surface (never a reshow, a refused flip or a return to
 // the boot framebuffer), read through machdep.piano_dpu_flip_ring. Portable, no kernel headers.
 //   The record is what the panel side of a present is: the monotonic time just after the latch was observed, INTF1's hardware
 //   frame and line counters before the flush and after the latch, and the latch wait. A reader subtracts the lines since a fixed

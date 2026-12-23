@@ -275,6 +275,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   bool fModeGateAttached = false, fDpuPanel = false, fPlugged = false, fDpuNightShift = false;
   bool fModeActive = false, fModeClosing = false, inactive = false;
   bool fTimedPresent = true;
+  uint64_t fTimedVblankStamp = 0;
   goptimed::VblankPhase fTimedPhase;
   bool fPowerPublished = false, fPowerPublishedOn = false, fVblankArmed = false;
   unsigned fPendingDynamicMode = gopmodes::kMaxTimings;
@@ -1145,7 +1146,8 @@ int main()
     d.fExternal = i == 7;
     rejectJobDone = i == 8;
     assert(d.start(&nub) && d.registered);
-    assert(d.relbufProperty == (i == 1) && d.fRelbufInfo == d.relbufProperty);
+    // A lease-capable display can also present ordinary flips and advertise their release callbacks.
+    assert(d.relbufProperty == (i == 1 || i == 5) && d.fRelbufInfo == d.relbufProperty);
   }
   for (bool builtin : {false, true}) {
     IOService nub;

@@ -522,6 +522,40 @@ void A830Fence::cpSample(uint32_t seq,uint64_t now,bool polled,uint64_t stamp,bo
     timing_.Add(start,end,done,now,stampFor(stamp,seq),stamp&kStampTimeMask,newest,polled);
 }
 
+#ifdef ADRENO830_MACOS
+uint64_t A830Fence::dispatchPublishedUs(uint32_t seq,uint64_t fallback_us) const
+{
+    const uint64_t stamp=__atomic_load_n(&q_stamps_[seq&(A830FenceQueueStamps-1)],__ATOMIC_ACQUIRE);
+    if(!stampFor(stamp,seq))return fallback_us;
+    const uint64_t now=a830Now();
+    const uint64_t age=(now-stamp)&kStampTimeMask;
+    return age<=now && age<kStampTimeMask/2?a830AbsToNs(now-age)/1000:fallback_us;
+}
+
+void A830Fence::dispatchTiming(uint32_t seq,uint32_t &service_us,uint32_t &framing_us,uint32_t *queue_us) const
+{
+    // The caller already observed the completed fence. A later publication
+    // claims this stamp slot before the CP can overwrite any timing word.
+    const auto *slot=&q_stamps_[seq&(A830FenceQueueStamps-1)];
+    const uint64_t stamp=__atomic_load_n(slot,__ATOMIC_ACQUIRE);
+    uint64_t start=0,end=0,done=0;
+    if(!stampFor(stamp,seq) || !a830cptiming::Read(config_.timing,seq,&start,&end,&done) ||
+       __atomic_load_n(slot,__ATOMIC_ACQUIRE)!=stamp)return;
+    const uint64_t exec=(end-start)&a830cptiming::kCounterMask;
+    const uint64_t drain=(done-end)&a830cptiming::kCounterMask;
+    const uint64_t ticks=exec+drain;
+    if(ticks>=uint64_t(a830cptiming::CounterHz)*a830cptiming::LimitSeconds)return;
+    service_us=uint32_t((ticks*1000000+a830cptiming::CounterHz-1)/a830cptiming::CounterHz);
+    // Only an empty FIFO at the WPTR stamp separates framing from queued work.
+    const bool isolated=depthOf(stamp)==1;
+    if(isolated || queue_us) {
+        const uint32_t delay=timing_.DispatchQueueUs(start,done,stamp&kStampTimeMask,a830Now());
+        if(isolated)framing_us=delay;
+        if(queue_us)*queue_us=delay;
+    }
+}
+#endif
+
 bool A830Fence::externalAhead(uint32_t seq,uint32_t depth,uint64_t stamped,uint64_t *ahead) const
 {
     *ahead=0;
@@ -548,6 +582,9 @@ void A830Fence::queueSkip(uint32_t seq)
     __atomic_store_n(&q_skip_,seq,__ATOMIC_RELAXED);
     __atomic_store_n(&q_skip_set_,1u,__ATOMIC_RELEASE);
     queueCompleted(a830Now(),false);
+#ifdef ADRENO830_MACOS
+    timing_.InvalidateDispatchClock();
+#endif
 }
 
 void A830Fence::takeQueue(Adreno830StatusQueue *out) {takeQueueAt(out,a830Now());}

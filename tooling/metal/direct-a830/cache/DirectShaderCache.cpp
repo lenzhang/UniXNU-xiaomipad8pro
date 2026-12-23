@@ -8,14 +8,18 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fcntl.h>
 #include <list>
 #include <mutex>
+#include <pthread.h>
 #include <pwd.h>
 #include <sys/stat.h>
+#include <thread>
 #include <tuple>
 #include <unistd.h>
 #include <unordered_map>
@@ -37,6 +41,7 @@ struct DirectShaderCacheState {
         // Last use in this process, 0 until the first one.
         uint64_t touch = 0;
         std::shared_ptr<const DirectCachedShader> memory;
+        std::shared_ptr<const DirectCachedShader> pending;
         std::list<Entry*>::iterator lru;
     };
 
@@ -53,6 +58,9 @@ struct DirectShaderCacheState {
 
     DirectShaderCache::Options options;
     std::mutex mutex;
+    // Serializes final rename, corrupt-file removal and disk eviction in this
+    // instance. Reads, validation and the writer's fsync run outside both locks.
+    std::mutex disk_mutations;
     std::unordered_map<DirectShaderKey, std::unique_ptr<Entry>, KeyHash> index;
     std::list<Entry*> lru; // memory-resident entries, most recently used first
     bool persistent = true;
@@ -60,6 +68,12 @@ struct DirectShaderCacheState {
     uint64_t disk_entries = 0;
     uint64_t memory_bytes = 0;
     uint64_t clock = 0;
+    std::condition_variable queue_changed;
+    std::deque<DirectShaderKey> queue;
+    std::atomic<uint64_t> queue_depth{0};
+    uint64_t queue_bytes = 0; // Includes the active write.
+    std::thread writer;
+    bool stopping = false;
     DirectShaderCache::Stats stats;
 };
 
@@ -337,51 +351,37 @@ void forget_memory(State& state, Entry& entry)
     state.memory_bytes -= entry.memory->binary().size();
     state.lru.erase(entry.lru);
     entry.memory.reset();
-    if (!entry.file_bytes)
+    if (!entry.file_bytes && !entry.pending)
         state.index.erase(entry.key);
 }
 
-// Removes an entry from the index, which destroys entry, together with its
-// memory copy and, when requested, its file.
-void drop(State& state, Entry& entry, bool remove_file)
+void set_file_bytes(State& state, Entry& entry, uint64_t bytes)
 {
-    const DirectShaderKey key = entry.key;
-    if (entry.file_bytes) {
-        if (remove_file)
-            ::unlink(entry_path(state.options.directory, key).c_str());
-        state.disk_bytes -= entry.file_bytes;
-        --state.disk_entries;
-    }
-    if (entry.memory) {
-        state.memory_bytes -= entry.memory->binary().size();
-        state.lru.erase(entry.lru);
-    }
-    state.index.erase(key);
+    state.disk_entries += bool(bytes);
+    state.disk_entries -= bool(entry.file_bytes);
+    state.disk_bytes -= entry.file_bytes;
+    state.disk_bytes += bytes;
+    entry.file_bytes = bytes;
+    entry.mtime_ns = 0;
 }
 
-Entry& remember(State& state, const DirectShaderKey& key,
-                std::shared_ptr<const DirectCachedShader> shader, uint64_t file_bytes)
+Entry& ensure_entry(State& state, const DirectShaderKey& key)
 {
-    std::unique_ptr<Entry>& slot = state.index[key];
-    if (!slot)
-        slot = std::make_unique<Entry>();
-    Entry& entry = *slot;
-    entry.key = key;
+    if (auto* entry = find_entry(state, key))
+        return *entry;
+    auto entry = std::make_unique<Entry>();
+    entry->key = key;
+    return *state.index.emplace(key, std::move(entry)).first->second;
+}
+
+void remember(State& state, Entry& entry, const std::shared_ptr<const DirectCachedShader>& shader)
+{
     if (!entry.memory) {
-        state.memory_bytes += shader->binary().size();
-        entry.memory = std::move(shader);
         entry.lru = state.lru.insert(state.lru.begin(), &entry);
+        state.memory_bytes += shader->binary().size();
+        entry.memory = shader;
     }
-    if (file_bytes) {
-        if (!entry.file_bytes)
-            ++state.disk_entries;
-        state.disk_bytes += file_bytes;
-        state.disk_bytes -= entry.file_bytes;
-        entry.file_bytes = file_bytes;
-    }
-    entry.mtime_ns = 0;
     touch(state, entry);
-    return entry;
 }
 
 enum class ReadResult { ok, missing, corrupt };
@@ -399,8 +399,13 @@ ReadResult read_file(const std::filesystem::path& path, std::vector<std::byte>& 
     ReadResult result = ReadResult::missing;
     if (::fstat(fd, &status) == 0 && S_ISREG(status.st_mode) && status.st_uid == ::geteuid() && !(status.st_mode & 0022)) {
         result = ReadResult::corrupt;
-        if (status.st_size <= off_t(file_bytes_of(format::max_binary_bytes))) {
-            out.resize(size_t(status.st_size));
+        if (status.st_size >= 0 && status.st_size <= off_t(file_bytes_of(format::max_binary_bytes))) {
+            try {
+                out.resize(size_t(status.st_size));
+            } catch (...) {
+                ::close(fd);
+                throw;
+            }
             size_t filled = 0;
             while (filled < out.size()) {
                 const ssize_t count = ::read(fd, out.data() + filled, out.size() - filled);
@@ -455,7 +460,7 @@ bool lasting_write_error(int error)
 
 // Writes <shard>/tmp.XXXXXXXX, flushes it and renames it over the entry, so a
 // reader finds the previous file, the complete new one or nothing. Returns 0 or errno.
-int write_entry(const std::filesystem::path& path, const FileHeader& header,
+int write_entry(State& state, const std::filesystem::path& path, const FileHeader& header,
                 std::span<const std::byte> payload)
 {
     if (!owned_directory(path.parent_path(), true))
@@ -474,23 +479,29 @@ int write_entry(const std::filesystem::path& path, const FileHeader& header,
         failure = errno;
     if (::close(fd) != 0 && !failure)
         failure = errno;
-    if (!failure && ::rename(temporary.data(), path.c_str()) != 0)
-        failure = errno;
+    if (!failure) {
+        std::lock_guard lock(state.disk_mutations);
+        if (::rename(temporary.data(), path.c_str()) != 0)
+            failure = errno;
+    }
     if (failure)
         ::unlink(temporary.data());
     return failure;
 }
 
-// Brings the disk and the memory use back under their limits. keep is the entry
-// that was just stored or loaded; it may exceed a limit on its own.
-void prune(State& state, const Entry& keep)
+// The newest entry may exceed the configured budget on its own.
+void prune_disk(State& state, const DirectShaderKey& keep)
 {
-    while ((state.options.max_entries && state.disk_entries > state.options.max_entries) ||
-           (state.options.max_disk_bytes && state.disk_bytes > state.options.max_disk_bytes)) {
+    for (;;) {
+        std::lock_guard disk_lock(state.disk_mutations);
+        std::unique_lock lock(state.mutex);
+        if ((!state.options.max_entries || state.disk_entries <= state.options.max_entries) &&
+            (!state.options.max_disk_bytes || state.disk_bytes <= state.options.max_disk_bytes))
+            return;
         Entry* victim = nullptr;
         for (const auto& row : state.index) {
             Entry& candidate = *row.second;
-            if (!candidate.file_bytes || &candidate == &keep)
+            if (!candidate.file_bytes || candidate.key == keep)
                 continue;
             if (victim && std::pair(candidate.touch, candidate.mtime_ns) >=
                               std::pair(victim->touch, victim->mtime_ns))
@@ -498,19 +509,106 @@ void prune(State& state, const Entry& keep)
             victim = &candidate;
         }
         if (!victim)
-            break;
-        drop(state, *victim, true);
+            return;
+        const auto path = entry_path(state.options.directory, victim->key);
+        set_file_bytes(state, *victim, 0);
+        if (victim->memory)
+            forget_memory(state, *victim);
+        else if (!victim->pending)
+            state.index.erase(victim->key);
+        lock.unlock();
+        ::unlink(path.c_str());
     }
+}
+
+void prune_memory(State& state)
+{
     while (state.options.max_memory_bytes && state.memory_bytes > state.options.max_memory_bytes) {
-        Entry* victim = nullptr;
-        for (auto it = state.lru.rbegin(); it != state.lru.rend(); ++it)
-            if (*it != &keep) {
-                victim = *it;
-                break;
-            }
-        if (!victim)
+        if (state.lru.size() <= 1)
             break;
-        forget_memory(state, *victim);
+        forget_memory(state, *state.lru.back());
+    }
+}
+
+constexpr uint64_t disk_queue_budget = 32u << 20;
+
+uint64_t queue_charge(const DirectCachedShader& shader)
+{
+    return sizeof(shader) + shader.binary().size() + sizeof(DirectShaderKey);
+}
+
+void drain_writes(State& state)
+{
+#ifdef __APPLE__
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#endif
+    std::unique_lock lock(state.mutex);
+    for (;;) {
+        state.queue_changed.wait(lock, [&] { return state.stopping || !state.queue.empty(); });
+        if (state.queue.empty())
+            return;
+        const auto key = state.queue.front();
+        state.queue.pop_front();
+        auto& entry = *find_entry(state, key); // pending pins its index row
+        const auto shader = entry.pending;
+        const bool indexed = entry.file_bytes != 0;
+        const bool writable = state.persistent;
+        lock.unlock();
+
+        uint64_t file_bytes = 0;
+        int failure = 0;
+        bool replaced_missing = false;
+        try {
+            if (writable) {
+                const auto path = entry_path(state.options.directory, key);
+                if (indexed) {
+                    std::vector<std::byte> file;
+                    struct stat status {};
+                    if (read_file(path, file, status) == ReadResult::ok && parse_entry(file, key))
+                        file_bytes = file.size();
+                }
+                if (!file_bytes) {
+                    replaced_missing = indexed;
+                    auto header = format::encode(shader->meta(), key.bytes);
+                    format::seal(header, shader->binary());
+                    failure = write_entry(state, path, header, shader->binary());
+                    if (!failure)
+                        file_bytes = file_bytes_of(header.binary_bytes);
+                }
+            }
+        } catch (...) {
+            // Loss of an optional disk write must not terminate the process.
+        }
+        lock.lock();
+        if (file_bytes)
+            set_file_bytes(state, entry, file_bytes);
+        else if (replaced_missing)
+            set_file_bytes(state, entry, 0);
+        if (replaced_missing && !entry.memory) {
+            try {
+                remember(state, entry, shader);
+                prune_memory(state);
+                ++state.stats.stored;
+            } catch (...) {
+                // The caller still owns its compiled result.
+            }
+        }
+        if (lasting_write_error(failure))
+            state.persistent = false;
+        lock.unlock();
+        try {
+            if (file_bytes)
+                prune_disk(state, key);
+        } catch (...) {
+            // A later successful write can retry pruning.
+        }
+        lock.lock();
+        entry.pending.reset();
+        if (!entry.memory && !entry.file_bytes)
+            state.index.erase(key);
+        state.queue_bytes -= queue_charge(*shader);
+        state.queue_depth.fetch_sub(1, std::memory_order_relaxed);
+        state.queue_changed.notify_all();
     }
 }
 
@@ -866,7 +964,29 @@ DirectShaderCache::DirectShaderCache() : DirectShaderCache(Options{}) {}
 
 DirectShaderCache::DirectShaderCache(Options options) : state_(std::make_unique<State>(std::move(options))) {}
 
-DirectShaderCache::~DirectShaderCache() = default;
+DirectShaderCache::~DirectShaderCache()
+{
+    auto& state = *state_;
+    {
+        std::lock_guard lock(state.mutex);
+        state.stopping = true;
+    }
+    state.queue_changed.notify_all();
+    if (state.writer.joinable())
+        state.writer.join();
+}
+
+void DirectShaderCache::flush()
+{
+    auto& state = *state_;
+    std::unique_lock lock(state.mutex);
+    state.queue_changed.wait(lock, [&] { return !disk_queue_depth(); });
+}
+
+uint64_t DirectShaderCache::disk_queue_depth() const noexcept
+{
+    return state_->queue_depth.load(std::memory_order_relaxed);
+}
 
 bool DirectShaderCache::persistent() const
 {
@@ -882,48 +1002,61 @@ DirectShaderCache::Stats DirectShaderCache::stats() const
     stats.disk_bytes = state_->disk_bytes;
     stats.memory_entries = state_->lru.size();
     stats.memory_bytes = state_->memory_bytes;
+    stats.disk_queue_depth = disk_queue_depth();
     return stats;
 }
 
 std::shared_ptr<const DirectCachedShader> DirectShaderCache::load(const DirectShaderKey& key)
 {
     State& state = *state_;
-    std::lock_guard lock(state.mutex);
-    if (state.options.bypass) {
-        ++state.stats.misses;
-        return nullptr;
-    }
-    if (Entry* entry = find_entry(state, key); entry && entry->memory) {
+    const auto memory_hit = [&](Entry* entry) -> std::shared_ptr<const DirectCachedShader> {
+        if (!entry || (!entry->memory && (entry->file_bytes || !entry->pending)))
+            return {};
         touch(state, *entry);
         ++state.stats.hits;
-        return entry->memory;
+        return entry->memory ? entry->memory : entry->pending;
+    };
+    {
+        std::lock_guard lock(state.mutex);
+        if (auto hit = memory_hit(find_entry(state, key)))
+            return hit;
+        if (state.options.bypass || state.options.directory.empty()) {
+            ++state.stats.misses;
+            return nullptr;
+        }
     }
-    // A memory miss consults the disk even when the index lacks the key: another
-    // process may have stored the entry after this cache read its directory.
-    if (state.options.directory.empty()) {
-        ++state.stats.misses;
-        return nullptr;
-    }
+    // Read even on an index miss: another cache may have published this key.
     const std::filesystem::path path = entry_path(state.options.directory, key);
     std::vector<std::byte> file;
     struct stat status {};
     const ReadResult read = read_file(path, file, status);
-    std::shared_ptr<const DirectCachedShader> shader =
-        read == ReadResult::ok ? parse_entry(file, key) : nullptr;
+    const auto shader = read == ReadResult::ok ? parse_entry(file, key) : nullptr;
+    std::lock_guard disk_lock(state.disk_mutations);
+    // Only delete the invalid file we read. A writer may have replaced it.
+    const bool current = read != ReadResult::missing && !replaced(path, status);
+    if (current && !shader)
+        ::unlink(path.c_str());
+    const bool absent = read == ReadResult::missing && ::lstat(path.c_str(), &status) != 0 && errno == ENOENT;
+    std::lock_guard lock(state.mutex);
+    auto* entry = find_entry(state, key);
+    if (auto hit = memory_hit(entry))
+        return hit;
     if (shader) {
-        Entry& entry = remember(state, key, std::move(shader), file.size());
-        prune(state, entry);
+        auto& kept = ensure_entry(state, key);
+        remember(state, kept, shader);
+        if (current)
+            set_file_bytes(state, kept, file.size());
+        prune_memory(state);
         ++state.stats.hits;
-        return entry.memory;
+        return shader;
     }
-    // Unusable: forget the entry. The file that was read is removed too, unless
-    // another process has put a new one in its place meanwhile.
-    if (Entry* entry = find_entry(state, key))
-        drop(state, *entry, false);
-    if (read != ReadResult::missing) {
+    if (read != ReadResult::missing)
         ++state.stats.corrupt;
-        if (!replaced(path, status))
-            ::unlink(path.c_str());
+    if (entry && (current || absent)) {
+        set_file_bytes(state, *entry, 0);
+        if (auto hit = memory_hit(entry))
+            return hit;
+        state.index.erase(key);
     }
     ++state.stats.misses;
     return nullptr;
@@ -940,39 +1073,43 @@ bool DirectShaderCache::store(const DirectShaderKey& key, const piano_direct_sha
         ++state.stats.rejected;
         return false;
     }
-    auto copy = std::make_shared<DirectCachedShader>(
+    const auto copy = std::make_shared<DirectCachedShader>(
         shader, static_cast<const std::byte*>(shader.binary), shader.binary_bytes);
 
     std::lock_guard lock(state.mutex);
-    // The entry that is already present under the key wins: in memory, or on disk
-    // while its file is still there. Another process may have pruned that file
-    // after this cache indexed it.
-    if (Entry* entry = find_entry(state, key); entry && entry->memory) {
-        touch(state, *entry);
+    Entry& entry = ensure_entry(state, key);
+    if (entry.memory || entry.pending) {
+        touch(state, entry);
         return true;
     }
-    const std::filesystem::path path = entry_path(state.options.directory, key);
-    std::error_code present;
-    if (Entry* entry = find_entry(state, key); entry && entry->file_bytes) {
-        if (std::filesystem::exists(path, present)) {
-            touch(state, *entry);
-            return true;
-        }
-        drop(state, *entry, false);
+    // If an indexed file exists, let the writer check whether it wins. Until
+    // then a load can still check disk. New keys are available immediately.
+    if (!entry.file_bytes) {
+        remember(state, entry, copy);
+        prune_memory(state);
+        ++state.stats.stored;
+    } else {
+        touch(state, entry);
     }
-    uint64_t file_bytes = 0;
     if (state.persistent) {
-        FileHeader sealed = header;
-        format::seal(sealed, copy->binary());
-        const int failure = write_entry(path, sealed, copy->binary());
-        if (!failure)
-            file_bytes = file_bytes_of(shader.binary_bytes);
-        else if (lasting_write_error(failure))
-            state.persistent = false;
+        const auto bytes = queue_charge(*copy);
+        if (bytes <= disk_queue_budget - state.queue_bytes) {
+            try {
+                if (!state.writer.joinable())
+                    state.writer = std::thread([&state] { drain_writes(state); });
+                state.queue.push_back(key);
+                entry.pending = copy;
+                state.queue_bytes += bytes;
+                const auto depth = state.queue_depth.fetch_add(1, std::memory_order_relaxed) + 1;
+                state.stats.disk_queue_peak = std::max(state.stats.disk_queue_peak, depth);
+                state.queue_changed.notify_all();
+            } catch (...) {
+                ++state.stats.disk_queue_dropped;
+            }
+        } else {
+            ++state.stats.disk_queue_dropped;
+        }
     }
-    Entry& entry = remember(state, key, std::move(copy), file_bytes);
-    ++state.stats.stored;
-    prune(state, entry);
     return true;
 }
 

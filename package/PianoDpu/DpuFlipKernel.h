@@ -15,9 +15,8 @@ namespace pianodpu {
 namespace flip { struct Stats; struct CleanQualification; struct CursorSnapshot; }
 namespace scaler { struct Snapshot; }
 
-// piano-dpu=2: B1b's ladder (piano-dpu-flip=N, docs/drivers/dpu.md section 8) on the calling thread, after the survey s and m
-// (smmuLevel: piano-dpu-smmu, 3 lets a bank the boot loader translates be walked and taken over). Step 4 does not return while
-// it serves: the thread then watches the surface on the panel (piano-dpu-watch) and logs the summaries.
+// piano-dpu=2: B1b flip startup (docs/drivers/dpu.md section 8) on the calling thread, after the survey s and m
+// (smmuLevel: piano-dpu-smmu, 3 lets a bank the boot loader translates be walked and taken over). On success, the thread watches the surface on the panel (piano-dpu-watch) and logs the summaries.
 void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t smmuLevel, bool reserveDp, uint32_t measuredFramePeriodUs);
 
 // PianoDpu::callPlatformFunction: true when name is "PianoDpuFlip" (PianoDpuFlipClient.h), with *result set.

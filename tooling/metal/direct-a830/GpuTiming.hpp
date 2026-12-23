@@ -21,7 +21,7 @@ struct ClockSample {
     uint64_t mach = 0, gpu = 0;
 };
 IOReturn sample_clock(Transport&, ClockSample&);
-// Owned by one device's serial command worker. Explicit Metal timestamp
+// The frontend serializes its per-device cache. Explicit Metal timestamp
 // sampling continues to use sample_clock() for a fresh pair.
 class ClockCorrelation {
 public:

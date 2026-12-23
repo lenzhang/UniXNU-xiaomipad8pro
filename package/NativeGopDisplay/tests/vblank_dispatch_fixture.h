@@ -2,6 +2,7 @@
 #pragma once
 
 #include "../GopCompose.h"
+#include "../GopModes.h"
 #include "../GopRefresh.h"
 #include "../GopSubmitDiagnostics.h"
 #include "../GopTimedPresent.h"
@@ -13,6 +14,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 
 using IOReturn = int32_t;
 constexpr IOReturn kIOReturnSuccess = 0;
@@ -21,6 +23,8 @@ constexpr IOReturn kIOReturnNoResources = static_cast<IOReturn>(0xe00002be);
 constexpr IOReturn kIOReturnUnsupported = static_cast<IOReturn>(0xe00002c7);
 constexpr IOReturn kIOReturnBusy = static_cast<IOReturn>(0xe00002d5);
 constexpr IOReturn kIOReturnOffline = static_cast<IOReturn>(0xe00002d7);
+constexpr IOReturn kIOReturnAborted = static_cast<IOReturn>(0xe00002eb);
+constexpr IOReturn kIOReturnNotReady = static_cast<IOReturn>(0xe00002d8);
 constexpr unsigned kIOMessageServicePropertyChange = 1;
 
 static uint64_t now;
@@ -29,6 +33,7 @@ uint64_t mach_absolute_time() { return now; }
 uint64_t mach_continuous_time() { return now; }
 void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *stamp) { *stamp = ns; }
 void absolutetime_to_nanoseconds(uint64_t stamp, uint64_t *ns) { *ns = stamp; }
+inline uint64_t refreshAbsoluteTime(uint64_t ns) { return ns; }
 
 struct IOTimerEventSource {
     uint64_t due = 0;
@@ -137,8 +142,9 @@ template<class T> T &at(void *object, size_t offset)
 struct NativeGopDisplay : OSObject {
     uint32_t fRefreshHz = pianodpu::modes::kInheritedModeHz, fDpuModeHz = fRefreshHz;
     bool fPhysical = false, fFlipMode = true, fRefreshContract = true, fDynamicRefresh = false;
-    bool fBuiltin = true;
+    bool fBuiltin = true, fNativeModes = false;
     bool fTimedPresent = true, fTimedEstimate = true;  // fixed 120 Hz, timed-present mode 2
+    bool fDpuSwaps = false, fCursorMode = true;
     bool fPowerPublished = true, fPowerPublishedOn = true, fVblankArmed = false, fVblankDead = false;
     bool fExternal = false, fPlugged = true, fVblIdleStop = false, fVblDarkStop = true;
     bool fVblIdle = false, fVblStopped = false, fUnfinished = false;
@@ -150,6 +156,7 @@ struct NativeGopDisplay : OSObject {
     uint64_t fVBLDue = 0, fTickRuns = 0, fVBLLate = 0, fVBLLateMaxNs = 0;
     uint64_t fTimedVblankStamp = 0, fTimedPeriod = 0, fTimedHorizon = 0;
     uint64_t fTimedEstimates = 0, fTimedEvaluated = 0, fTimedEscapes = 0, fTimedDeferred = 0;
+    void observeVblankStamp_gated();
     const OSSymbol *fDpuVblankSymbol = nullptr;
     IOService *fDpuVblank = nullptr;
     IOInterruptEventSource *fVblankIrq;
@@ -161,6 +168,7 @@ struct NativeGopDisplay : OSObject {
     IOTimerEventSource timer;
     IOTimerEventSource *fVBL = &timer;
     goptimed::VblankPhase fTimedPhase;
+    gopmodes::PresentationPace fPresentationPace;
     gopsubmit::SubmitTimes fSubmitTimes;
     struct { unsigned refreshLeft = 0; } fPipe;
 
@@ -170,13 +178,13 @@ struct NativeGopDisplay : OSObject {
     bool presentationOnline() const { return true; }
     const char *logTag() const { return ""; }
     bool hardwarePair() const { return fDynamicRefresh && !fBuiltin; }
-    bool softwarePaced() const { return fDynamicRefresh && fBuiltin && fRefreshHz != fDpuModeHz; }
+    bool softwarePaced() const { return fDynamicRefresh && !fNativeModes && fBuiltin && fRefreshHz != fDpuModeHz; }
     bool pollDpHead() { return dpDisconnected; }
     IOService *getProvider() { return &dpu; }
     void setProperty(const char *, bool) {}
     void messageClients(unsigned, void *) {}
     void darkIdleDark() {}
-    void invalidateCursorHoldImage() { assert(fCursorDisplayOff); }
+    void invalidateCursorHoldImage() { assert(fCursorDisplayOff || modePaused); }
     void markScaleTerminal() {}
     IOService *dpuService(bool) { return nullptr; }
     bool vblankReady() const { return !fVblankDead && fVblankIrq; }
@@ -189,6 +197,7 @@ struct NativeGopDisplay : OSObject {
     }
     IOReturn scheduleVblank();
     bool timedVblankEligible() const;
+    bool cursorVblankEligible() const;
     bool vblankArm(bool, bool = false);
     void vblankTick(bool);
     static void vblankIrqFired(OSObject *, IOInterruptEventSource *, int);
@@ -196,6 +205,30 @@ struct NativeGopDisplay : OSObject {
     static void vblFired(OSObject *, IOTimerEventSource *);
     void publishDisplayPower(bool);
     bool deferTimedPresent(IOMFBSwapIORequest *);
+
+    struct Properties {
+        void *getObject(unsigned) { return nullptr; }
+        void setObject(const OSSymbol *, void *) {}
+    } properties, *fModeIDs = &properties, *fModeRefresh = &properties;
+    const OSSymbol *fModeIDKey = nullptr, *fModeRefreshKey = nullptr;
+    Properties *getPropertyTable() { return &properties; }
+    template<class Action> void runPropertyAction(Action action, OSObject *owner, void *value)
+    {
+        assert(action(owner, value, nullptr, nullptr, nullptr) == kIOReturnSuccess);
+    }
+    bool modePaused = false;
+    bool pausePresentation(bool) { return modePaused = true; }
+    void resumePresentation() { modePaused = false; }
+    void disconnectMode(gopmodes::Presentation) { assert(false); }
+    IOReturn setPianoDpuMode(unsigned hz, unsigned &verified, pianodpu::modes::ModeCall *call)
+    {
+        assert(modePaused && !fVblankArmed && !fTimedVblankStamp && !fTimedPhase.anchor);
+        assert(call->runtime && call->previousHz == fRefreshHz);
+        verified = hz;
+        return kIOReturnSuccess;
+    }
+    IOReturn applyDynamicMode(unsigned);
+    void commitDynamicMode(unsigned);
 };
 
 constexpr size_t kSwapQueueFirst = offsetof(NativeGopDisplay, queued);
@@ -327,6 +360,7 @@ static void testTimedIdleStops(IOInterruptEventSource &irq)
     NativeGopDisplay display;
     display.fVblankIrq = &irq;
     display.runScheduler = true;
+    display.fCursorMode = false;
 
     display.fTimedEstimate = false;
     assert(display.vblankArm(true));
@@ -383,6 +417,74 @@ static void testPacedVblank(IOInterruptEventSource &irq)
     assert(display.vblankArm(false));
 }
 
+#if HAS_CURSOR_VBLANK
+static void testCursorPhase(IOInterruptEventSource &irq)
+{
+    NativeGopDisplay display;
+    display.fVblankIrq = &irq;
+    display.fTimedPresent = display.fTimedEstimate = false;
+    assert(display.vblankArm(true));
+    const uint64_t period = goprefresh::periodNs(display.fRefreshHz);
+    const uint64_t start = 100 * period;
+    // A pending status at arming and a short interval do not establish phase.
+    const uint64_t stamps[] = {start, start + period / 4, start + period / 4 + period};
+    for (uint64_t stamp : stamps) {
+        now = stamp;
+        fireVblankClients(kPianoDpuVsyncIntf1);
+        assert(irq.pending);
+        irq.pending = false;
+        now += period / 20;   // the callback may arrive after the ISR
+        display.vblankIrqFired(&display, &irq, 1);
+        assert(display.fTimedPhase.last == stamp);
+        assert(display.fTimedPhase.anchor == (stamp > start + period ? stamp : 0));
+    }
+    assert(display.vblankArm(false));
+    assert(!display.fTimedPhase.anchor && !display.fTimedVblankStamp && !irq.pending);
+    std::puts("GOP cursor phase: a short interval after rearm cannot delay a move");
+}
+#endif
+
+#if HAS_DYNAMIC_MODE && HAS_CURSOR_VBLANK
+static void testCursorModeChangesAcrossQueueIdle(IOInterruptEventSource &irq)
+{
+    for (bool native : {false, true}) {
+        NativeGopDisplay display;
+        display.fVblankIrq = &irq;
+        display.fNativeModes = display.fBuiltin = native;
+        display.fDynamicRefresh = display.runScheduler = true;
+        display.fTimedPresent = display.fTimedEstimate = false;
+        assert(display.vblankArm(true));
+
+        for (unsigned index : {1u, 2u, 0u}) {
+            if (index == 2 && !native)
+                continue;
+            assert(display.applyDynamicMode(index) == kIOReturnSuccess);
+            const uint64_t period = goprefresh::periodNs(gopmodes::kTimings[index].hz);
+            assert(display.fVblankArmed && !display.fTimedVblankStamp && !display.fTimedPhase.anchor);
+            assert(display.fTimedPeriod == period && display.fDpuModeHz == 120);
+            uint64_t edge = now + period;
+            for (unsigned frame = 0; frame < 5; ++frame, edge += period) {
+                // The queue is empty at completion and then receives the next frame.
+                display.fPipe.refreshLeft = 0;
+                display.swap_begin_gated();
+                assert(display.fVblIdle && display.fVblankArmed);
+                now = edge;
+                fireVblankClients(kPianoDpuVsyncIntf1);
+                assert(irq.pending);
+                irq.pending = false;
+                display.vblankIrqFired(&display, &irq, 1);
+                assert(display.fTimedPhase.anchor == (frame ? edge : 0));
+                now += 700000;
+                display.fPipe.refreshLeft = 1;
+                display.swap_begin_gated();
+                assert(display.fVblankArmed && !display.fVblIdle);
+            }
+        }
+        assert(display.vblankArm(false));
+    }
+}
+#endif
+
 int main()
 {
     IOInterruptEventSource irq;
@@ -390,6 +492,12 @@ int main()
     testTimedPresentAcrossQueueIdle(irq);
     testTimedIdleStops(irq);
     testPacedVblank(irq);
+#if HAS_CURSOR_VBLANK
+    testCursorPhase(irq);
+#endif
+#if HAS_DYNAMIC_MODE && HAS_CURSOR_VBLANK
+    testCursorModeChangesAcrossQueueIdle(irq);
+#endif
 
 #if HAS_DP_HEAD_WATCH
     NativeGopDisplay head;

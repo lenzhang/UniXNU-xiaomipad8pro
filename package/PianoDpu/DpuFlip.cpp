@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // PianoDpu B1b in the kernel (piano-dpu=2; docs/drivers/dpu.md sections 4.2, 6 and 8): DpuFlip.h's Hw (the MDSS/DPU block mapped
 // once; the apps SMMU's page 0 and the DPU bank's page, stores only to that bank; the MDSS SPI 83 through ArmCpu with PianoIrq.h's
-// storm guard; the table memory; the surfaces' wired pages; level 3's test pattern), the boot arguments,
-// the ladder on the survey's thread, the watch while a surface is on the panel, and the "PianoDpuFlip" platform function.
-//   piano-dpu-flip=N      absent default 4 (the installed step); 1: the boot framebuffer's addresses flushed again, 3 times;
-//                         2: + the boot framebuffer 64 rows
-//                         lower for 2 s and back; 3: + the DPU's SMMU bank in place (identity + windows), a test pattern through
-//                         window 0 for 2 s, the fault status after a minute, the bank back as found; 4: the bank in place and the
-//                         flips served to NativeGopDisplay. 5 first shows the DMA4 test cursor. 0 clamps to 1 as before.
+// storm guard; the table memory; the surfaces' wired pages), the boot arguments,
+// flip startup on the survey's thread, the watch while a surface is on the panel, and the "PianoDpuFlip" platform function.
+//   piano-dpu-flip=N      0 keeps the boot framebuffer, 4 (default) serves flips, 5 first shows the DMA4 test cursor.
 //   piano-dpu-ubwc-scanout=1  allow the explicit UBWC 5.0 HBB16 RGB plane-pair handoff (default 0).
 //   piano-dpu-irq=0       CTL_FLUSH polled every ~1 ms instead of the vsync interrupt (default 1)
 //   piano-dpu-flush=MASK  the CTL_FLUSH bits of a flip (default 0: the pipes' own bits)
@@ -15,10 +11,7 @@
 //                         gives flips up like a streak of drops, and the watch's second check in a row with one does at once)
 //   piano-dpu-latch=MS    the latch timeout (default 50, 10..500): past it that frame is dropped (DpuFlip.h, Recovery)
 //   piano-dpu-latch-2stage=1  use adaptive polling when the vsync IRQ is unavailable (default 1)
-//   piano-dpu-flip-ring=1 at piano-dpu-flip=4: one record per latched new surface (time, INTF1 frame and line before the flush and
-//                         after the latch, the latch wait) in a ring of 8192, read through machdep.piano_dpu_flip_ring (read only,
-//                         any user: tooling/native/piano-frametime reads it for the panel-side present cadence); absent default 1
-//                         (the installed value); =0: off, nothing allocated, no register read added to a flip
+// The flip service records each latched new surface in the read-only machdep.piano_dpu_flip_ring.
 //   piano-dpu-cadence=S   a "cadence N:" line every S s of flips: latched-flip intervals, the clean, the latch wait (default 0: off)
 //   piano-dpu-watch=S     the fault/underrun check while a surface is on the panel (default 10, 0 off; nothing wakes while the boot
 //                         framebuffer is)
@@ -523,29 +516,19 @@ class KernelHw {
     IOFree(c, sizeof(Cookie));
   }
 
-  // Level 3: 3200x2136 'BGRA' at row 12800, eight vertical bars (white yellow cyan green magenta red blue black, NativeGopDisplay's
-  // native-gop-display-bars), a 16-pixel white border, a 256x256 black-and-white checker of 32-pixel squares at the top left inside it.
-  bool testBuffer(uint64_t *pages, unsigned max, unsigned *count, void **cookie, bool cursor = false)
+  bool cursorTestBuffer(uint64_t *pages, unsigned max, unsigned *count, void **cookie)
   {
-    static const uint32_t bars[8] = {0xffffffff, 0xffffff00, 0xff00ffff, 0xff00ff00, 0xffff00ff, 0xffff0000, 0xff0000ff, 0xff000000};
-    const uint32_t width = cursor ? 128 : kPanelWidth, height = cursor ? 128 : kPanelHeight;
-    const uint64_t bytes = uint64_t(width) * height * 4;
-    // Page-size alignment: XNU hands out scattered pages and the SMMU maps one 4 KiB leaf per page (DpuSmmu.h mapSlot), as for every
-    // scanned surface. An alignment above the page size makes XNU allocate one physically contiguous run instead (26 MiB here) that
-    // nothing reads contiguously (memory policy M2). No 16 KiB rounding either: both patterns are a whole number of pages (6675 and
-    // 16), so the guard pages follow the last pixel at once.
+    constexpr uint32_t size = 128;
+    constexpr size_t bytes = size * size * sizeof(uint32_t);
+    // Page-size alignment lets the SMMU map discontiguous 4 KiB pages, as for every scanned surface.
     IOBufferMemoryDescriptor *b = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, bytes, page_size);
     if (!b) return false;
     uint32_t *px = static_cast<uint32_t *>(b->getBytesNoCopy());
-    for (uint32_t y = 0; y < height; ++y)
-      for (uint32_t x = 0; x < width; ++x) {
-        uint32_t v = bars[x * 8 / width];
-        if (cursor) {
-          if (x >= 40 && x < 88 && y >= 40 && y < 88) v = 0; // transparent hole
-          else v = ((x / 16 + y / 16) & 1) ? 0xff101010 : 0xffffffff;
-        } else if (x < 16 || y < 16 || x >= width - 16 || y >= height - 16) v = 0xffffffff;
-        else if (x < 16 + 256 && y < 16 + 256) v = (((x - 16) / 32 + (y - 16) / 32) & 1) ? 0xff000000 : 0xffffffff;
-        px[size_t(y) * width + x] = v;
+    for (uint32_t y = 0; y < size; ++y)
+      for (uint32_t x = 0; x < size; ++x) {
+        const bool hole = x >= 40 && x < 88 && y >= 40 && y < 88;
+        const uint32_t checker = ((x / 16 + y / 16) & 1) ? 0xff101010 : 0xffffffff;
+        px[size_t(y) * size + x] = hole ? 0 : checker;
       }
     cleanRange(px, size_t(bytes));
     const char *why = nullptr;
@@ -555,7 +538,7 @@ class KernelHw {
     }
     Cookie *c = static_cast<Cookie *>(IOMallocZero(sizeof(Cookie)));
     if (!c || !listPages(b, pages, max, count, &why)) {
-      if (why) note("flip %u: the test buffer: %s", cursor ? 5u : 3u, why);
+      if (why) note("flip 5: the test buffer: %s", why);
       if (c) IOFree(c, sizeof(Cookie));
       b->complete(kIODirectionOut);
       b->release();
@@ -1099,11 +1082,15 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, void *dire
     return true;
   }
   const bool before = gFlipper.watching();
+  bool *cursorVisible = !r->surface && (direct || !kind) &&
+                         reinterpret_cast<uintptr_t>(fenceObservedUs) == kPianoDpuFlipKeepCursor
+                       ? static_cast<bool *>(directCursor) : nullptr;
   auto &timing = gFlipper.presentTiming;
   timing.pending = r->surface && !scale;
   timing.observedUs = reinterpret_cast<uintptr_t>(fenceObservedUs);
   if (direct)
-    gFlipper.requestDirect(*static_cast<PianoDpuDirectRequest *>(request), static_cast<PianoDpuCursorRequest *>(directCursor));
+    gFlipper.requestDirect(*static_cast<PianoDpuDirectRequest *>(request),
+                           cursorVisible ? nullptr : static_cast<PianoDpuCursorRequest *>(directCursor), cursorVisible != nullptr);
   else if (scale)
     gFlipper.requestScale(*r, kind == kPianoDpuScalePrepare);
   else if (video)
@@ -1111,7 +1098,9 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, void *dire
   else if (ubwc)
     gFlipper.requestUbwc(*static_cast<flip::UbwcRequest *>(request));
   else
-    gFlipper.request(*r, kind == kPianoDpuFlipProducerComplete);
+    gFlipper.request(*r, kind == kPianoDpuFlipProducerComplete, cursorVisible != nullptr);
+  if (cursorVisible)
+    *cursorVisible = r->result == kPianoDpuFlipShown && gFlipper.cursorVisible();
   timing.pending = false;
   if (!r->surface && dp::dpScanoutBlocksDirect() && !gFlipper.directBusy() && !cursorYieldRequested())
     IOLockWakeup(lock, &gFlipper, false);
@@ -1270,7 +1259,7 @@ bool flipScalerSnapshot(scaler::Snapshot &sample)
 
 namespace {
 
-// piano-dpu-flip-ring: the ring's newest records behind a header (DpuFlipRing.h), as many as the caller's buffer holds. The copy
+// The flip ring's newest records behind a header (DpuFlipRing.h), as many as the caller's buffer holds. The copy
 // is made under the readers' lock into a second buffer; the flip thread never waits for a reader.
 IOLock *gRingLock = nullptr;
 flipring::Entry *gRingCopy = nullptr;
@@ -1321,7 +1310,7 @@ void registerFlipRing()
   oid.oid_version = SYSCTL_OID_VERSION;
   sysctl_register_oid(&oid);
   registered = true;
-  note("flip ring: piano-dpu-flip-ring=1: machdep.piano_dpu_flip_ring registered (%u records of %u bytes, read only)", kCapacity,
+  note("flip ring: machdep.piano_dpu_flip_ring registered (%u records of %u bytes, read only)", kCapacity,
        unsigned(sizeof(Entry)));
 }
 
@@ -1363,12 +1352,12 @@ void registerPresentTimingSysctl()
 void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t smmuLevel, bool reserveDp, uint32_t measuredFramePeriodUs)
 {
   using pianoirq::bootArg;
+  uint32_t level = bootArg("piano-dpu-flip", 4);
+  if (level < 4) return;   // Keep the boot framebuffer when flips are off.
+  if (level > 5) level = 5;
+  if (level == 5 && bootArg(kPianoDpuCursorSwitch, 1) != 1) level = 4;
   gOwner = owner;
   flip::Config &cfg = gFlipper.cfg;
-  cfg.level = bootArg("piano-dpu-flip", 4);   // the installed step; explicit 0 still clamps to 1
-  if (cfg.level < 1) cfg.level = 1;
-  if (cfg.level > 5) cfg.level = 5;
-  if (cfg.level == 5 && bootArg(kPianoDpuCursorSwitch, 1) != 1) cfg.level = 4;
   cfg.irq = bootArg("piano-dpu-irq", 1) != 0;
   cfg.scaler = pianoDpuScalerEnabled(bootArg("piano-dpu-scaler", 1));
   cfg.ubwcScanout = bootArg("piano-dpu-ubwc-scanout", 0) == 1;
@@ -1393,9 +1382,9 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   if (cfg.watchS > 3600) cfg.watchS = 3600;
   cfg.cadenceS = bootArg("piano-dpu-cadence", 0);
   if (cfg.cadenceS > 3600) cfg.cadenceS = 3600;
-  if (cfg.level >= 4 && bootArg("piano-dpu-flip-ring", 1) == 1) registerFlipRing();   // installed; explicit 0 still keeps it off
+  registerFlipRing();
   stage(6, "B1b: zero-copy flips (docs/drivers/dpu.md section 8)");
-  note("B1b: piano-dpu-flip=%u irq=%u flush=%#x underrun=%u latch=%u ms watch=%u s smmu=%u cadence=%u s", cfg.level, cfg.irq, cfg.flush,
+  note("B1b: piano-dpu-flip=%u irq=%u flush=%#x underrun=%u latch=%u ms watch=%u s smmu=%u cadence=%u s", level, cfg.irq, cfg.flush,
        cfg.underrun, cfg.latchMs, cfg.watchS, smmuLevel, cfg.cadenceS);
   IOMemoryMap *mdss = mapIo(kMdss, kMdp + kMdpBytes - kMdss);
   IOMemoryMap *gcc = mapIo(kGcc + (kGccDispAhb & ~4095u), 4096);
@@ -1417,7 +1406,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   const SmmuEntry *e = nullptr;
   for (unsigned i = 0; i < m.count && !e; ++i)
     if (smrCovers(m.found[i].smr, kStreamDpu)) e = &m.found[i];
-  if (cfg.level >= 3 && e && !m.error && ((e->s2cr >> 16) & 3u) == 0 && (e->s2cr & 0xffu) < m.banks) {
+  if (e && !m.error && ((e->s2cr >> 16) & 3u) == 0 && (e->s2cr & 0xffu) < m.banks) {
     IOMemoryMap *p0 = mapIo(kSmmu, 0x1000);
     gHw.bankOff = (m.pages + (e->s2cr & 0xffu)) * 4096;
     IOMemoryMap *pb = gHw.bankOff + 0x1000 <= kSmmuBytes ? mapIo(kSmmu + gHw.bankOff, 0x1000) : nullptr;
@@ -1449,10 +1438,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   }
   __atomic_store_n(&gSymbol, symbol, __ATOMIC_RELEASE);
   gFlipper.pages = static_cast<uint64_t *>(IOMalloc(smmu::kSlotPages * sizeof(uint64_t)));   // kept for the boot
-  stage(7, cfg.level == 1 ? "B1b step 1: the boot framebuffer's addresses flushed again"
-           : cfg.level == 2 ? "B1b step 2: the boot framebuffer shifted by 64 rows and back"
-           : cfg.level == 3 ? "B1b step 3: the DPU's SMMU bank in place and a test pattern"
-                            : "B1b step 4: the DPU's SMMU bank in place and flips for NativeGopDisplay");
+  stage(7, "B1b step 4: the DPU's SMMU bank in place and flips for NativeGopDisplay");
   IOLockLock(lock);
   if (flipPresentationQuarantined()) {
     IOLockUnlock(lock);
@@ -1463,9 +1449,8 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
     if (page) gHw.smmu1 = uintptr_t(page->getVirtualAddress());
   }
   gFlipper.measuredFramePeriodUs = measuredFramePeriodUs;
-  const bool ok = gFlipper.ladder(s, m, identity, reserveDp && gHw.smmu1 ? reserveDpDma : nullptr) &&
-                  (cfg.level < 5 || gFlipper.cursorProbe());
-  const bool ready = gFlipper.state == flip::State::ready;
+  const bool ok = gFlipper.startServing(s, m, identity, reserveDp && gHw.smmu1 ? reserveDpDma : nullptr) &&
+                  (level < 5 || gFlipper.cursorProbe());
   DpSmmuIo dpIo;
   const bool dpReady = reserveDp && dpBankHealthy(dpIo);
   IOLockUnlock(lock);
@@ -1473,15 +1458,14 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   note("B1b: %llu DPU stores, %llu SMMU stores (all to bank page %#x), %llu refused stores", (unsigned long long)gHw.stores,
        (unsigned long long)gHw.smmuStores, gHw.bankOff, (unsigned long long)gHw.refusedStores);
   char what[160];
-  snprintf(what, sizeof what, "step %u %s%s%s", cfg.level, ok ? (ready ? "serving" : "passed") : "failed", gFlipper.failure ? ": " : "",
+  snprintf(what, sizeof what, "step %u %s%s%s", level, ok ? "serving" : "failed", gFlipper.failure ? ": " : "",
            gFlipper.failure ? gFlipper.failure : "");
   publish(what);
   if (!ok) {
     stage(-7, "B1b: a step failed (the lines above say which); the boot framebuffer stays");
     return;
   }
-  stage(8, ready ? "B1b: serving" : "B1b: done");
-  if (!ready) return;
+  stage(8, "B1b: serving");
   owner->setProperty("piano-dpu-scaler", cfg.scaler ? 1ULL : 0ULL, 32);
   if (cfg.latch2Stage) owner->setProperty("piano-dpu-latch-2stage", 1ULL, 32);
   registerPresentTimingSysctl();

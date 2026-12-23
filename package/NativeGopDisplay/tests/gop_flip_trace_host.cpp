@@ -102,6 +102,8 @@ void testFormattingBound()
     e.result = kPianoDpuFlipIndeterminate;
     e.cursorResult = unsigned(PianoDpuCursorResult::underrun);
     e.flags = kLatched | kBaseChanged | kSameFrame | kCursorMixer | kLayersChanged | kRetScanned | kOwnScanned | kFrameCovered;
+    e.cursorHoldUs = ~0u;
+    e.cursorArmed = e.cursorMerged = true;
     char line[kLineBytes];
     const size_t n = formatEntry(line, sizeof line, ~0ull, e);
     check(n < kLineBytes, "the largest entry fits one line");
@@ -280,7 +282,35 @@ void testFenceCoverage()
     check(std::strstr(line, "covered=1") != nullptr, "a covered present is explicit in the sysctl text");
     formatEntry(line, sizeof line, first + 1, out[1]);
     check(std::strstr(line, "covered=0") != nullptr, "an uncovered offer or boot return is explicit too");
-    std::puts("fence coverage: per-present covered=1/0 in a 40-byte record");
+    std::puts("fence coverage: per-present covered=1/0");
+}
+
+void testCursorCommit()
+{
+    Ring r;
+    Present p = cursor(kOpMove, kBase | kCursor, 100);
+    p.kind = Kind::both;
+    for (uint32_t us : {1u, 249u, 250u, 999u, 1000u, 3999u, 4000u, 7999u, 8000u}) {
+        p.cursorHoldUs = us;
+        r.record(p, {}, 100);
+    }
+    p.cursorOp |= kOpImage;
+    r.record(p, {}, 100);
+    p = cursor(kOpMove, kCursor, 100);
+    p.cursorArmed = true;
+    r.record(p, {}, 100);
+    uint64_t c[unsigned(Count::count)];
+    r.peek(c);
+    check(c[unsigned(Count::cursorMerged)] == 9 && c[unsigned(Count::cursorHeld)] == 9 &&
+          c[unsigned(Count::heldBelow250)] == 2 && c[unsigned(Count::heldBelow1000)] == 2 &&
+          c[unsigned(Count::heldBelow4000)] == 2 && c[unsigned(Count::heldBelow8000)] == 2 &&
+          c[unsigned(Count::heldAtLeast8000)] == 1,
+          "the cursor commit histogram counts moves and distinguishes bucket boundaries");
+    char line[kLineBytes];
+    formatEntry(line, sizeof line, 0, r.slots[8]);
+    check(std::strstr(line, "arm=0 merged=1 hold_us=8000"), "the ring carries a merged cursor's own hold time");
+    formatEntry(line, sizeof line, 0, r.slots[10]);
+    check(std::strstr(line, "arm=1 merged=0 hold_us=0"), "an immediate arm names its arming frame");
 }
 
 void testCounters()
@@ -307,7 +337,7 @@ void testCounters()
 
 int main()
 {
-    static_assert(sizeof(Entry) == 40, "the record the sysctl's text is formatted from");
+    static_assert(sizeof(Entry) == 48, "the record the sysctl's text is formatted from");
     static_assert(kCapacity == 256 && (kCapacity & (kCapacity - 1)) == 0, "a power of two: the ring's mask");
     testWrap();
     testFormattingBound();
@@ -317,6 +347,7 @@ int main()
     testLayers();
     testJobTable();
     testFenceCoverage();
+    testCursorCommit();
     testCounters();
     if (gFailures) {
         std::printf("NativeGopDisplay flip trace host tests: %d FAILED\n", gFailures);

@@ -43,6 +43,12 @@ def main():
          'IOReturn NativeGopDisplay::swap_begin_gated'], args.revision)
     eligibility = methods('package/NativeGopDisplay/NativeGopDisplay.cpp', [], args.revision,
                           optional=['bool NativeGopDisplay::timedVblankEligible'])
+    cursor_phase = list(methods('package/NativeGopDisplay/NativeGopDisplay.cpp', [], args.revision,
+                                optional=['bool NativeGopDisplay::cursorVblankEligible',
+                                          'void NativeGopDisplay::observeVblankStamp_gated']))
+    mode = list(methods('package/NativeGopDisplay/NativeGopDisplay.cpp', [], args.revision,
+                        optional=['IOReturn NativeGopDisplay::applyDynamicMode',
+                                  'void NativeGopDisplay::commitDynamicMode']))
     hotplug = list(methods('package/NativeGopDisplay/NativeGopDisplay.cpp', [], args.revision,
                            optional=['void NativeGopDisplay::dpHeadChanged']))
     # Model queue processing, then run the production VBL scheduling tail.
@@ -53,8 +59,10 @@ def main():
     with tempfile.TemporaryDirectory() as temp:
         source = Path(temp) / 'vblank_dispatch.cpp'
         source.write_text('\n'.join([f'#define HAS_DP_HEAD_WATCH {int(bool(hotplug))}',
+                                     f'#define HAS_CURSOR_VBLANK {int(bool(cursor_phase))}',
+                                     f'#define HAS_DYNAMIC_MODE {int(len(mode) == 2)}',
                                      '#include "vblank_dispatch_fixture.h"', *dispatch, *client, *display,
-                                     *eligibility, *hotplug, scheduler]))
+                                     *eligibility, *cursor_phase, *mode, *hotplug, scheduler]))
         binary = source.with_suffix('')
         subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-Wall', '-Wextra', '-Werror',
                         '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-I', TESTS,

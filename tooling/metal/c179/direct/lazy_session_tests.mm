@@ -413,7 +413,7 @@ struct MockHarness {
                     case NativeAdrenoMethodBoFree: ++c->counters->bo_frees; break;
                     case NativeAdrenoMethodBoCpuMap: ++c->counters->lease_maps; break;
                     case NativeAdrenoMethodBoCpuUnmap: ++c->counters->lease_unmaps; break;
-                    case NativeAdrenoMethodSubmitPins: ++c->counters->submits; break;
+                    case NativeAdrenoMethodSubmitJob: ++c->counters->submits; break;
                     default: break;
                     }
                 }

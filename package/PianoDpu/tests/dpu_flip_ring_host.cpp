@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Host tests of DpuFlipRing.h (piano-dpu-flip-ring): order, wrap, a bounded reader, the writer racing a reader's copy.
+// Host tests of DpuFlipRing.h: order, wrap, a bounded reader, the writer racing a reader's copy.
 #include "DpuFlipRing.h"
 
 #include <cstdio>

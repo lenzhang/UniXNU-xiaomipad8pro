@@ -100,11 +100,30 @@ Cursor-only describes the layers in a request. The request can move an existing 
 backing or seed, or show or hide the plane. Source changes and stage changes still need their existing fence, mapping
 and retirement rules. Even an ordinary Step 88 move can request a glyph cache clean via the overlay-changed flag.
 
-NativeGopDisplay now bypasses the producer hold for a move of the already accepted DMA4 image. PianoDpu verifies
-the active mapping, source rectangle and seed before allowing the asynchronous position update. A ready base and
-cursor in the same queue drain merge before worker dispatch and share one flush. The worker can also dispatch the
-cursor independently if the base is still awaiting its producer. The periodic `display holds` line reports
-`cursor hold bypasses` beside `swaps waited`.
+NativeGopDisplay bypasses the producer hold for a move of the already accepted DMA4 image. PianoDpu verifies the
+active mapping, source rectangle and seed before allowing the asynchronous position update. The periodic
+`display holds` line reports `cursor hold bypasses` beside `swaps waited`.
+
+### Cursor and window frame on one refresh
+
+A verified position waits for the window frame queued behind it, so both use one flush. The wait ends 500 µs before
+the next expected scanout edge, measured from two consecutive hardware vblanks. Without a queued window frame or a
+known phase the position goes out at once.
+
+The same cutoff applies while the worker waits for the window frame's GPU work. `waitJobFence` is the only place it
+waits, for the surface's own fence, for the PROGRAM watermark and after a refused direct lease. It opens a lane for
+position-only moves, which the work loop completes ahead of the waiting frame. At each cutoff the worker writes the
+newest position to DMA4 alone. A frame that finishes before the cutoff takes the position along. If the wait ends
+without a finished frame (the 1,000 ms guard or a GPU that stopped answering), the last position goes out before the
+desktop returns to the boot framebuffer, and DMA4 keeps its image. The lane reads no pixels and does not change what
+the frame has to wait for. A glyph change, clipping, fullscreen video and hide keep the ordered path.
+
+In `machdep.native_gop_flip_trace`, `arm=1` marks a position written alone, `merged=1` a position in the window
+frame's flush and `hold_us` how long it waited. Positions written during a fence wait carry the swap ID of the waiting
+frame, so count rows and not swap IDs.
+
+Host tests: `test_gop_cursor_holds.py` (including two consecutive window frames that never finish),
+`test_gop_fence_wait.py`, `test_gop_surface_fence.py` and `test_gop_cursor_path.py`.
 
 #### Loaded-tablet qualification
 

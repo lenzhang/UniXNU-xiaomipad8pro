@@ -9,36 +9,6 @@
 
 namespace dm42Fixture {
 
-struct WorkerPause {
-    dispatch_semaphore_t entered = dispatch_semaphore_create(0);
-    dispatch_semaphore_t release = dispatch_semaphore_create(0);
-};
-
-id<MTLCommandBuffer> pauseWorker(id<MTLDevice> device, const std::shared_ptr<WorkerPause>& pause)
-{
-    id<MTLCommandQueue> holdQ = [device newCommandQueue];
-    id<MTLCommandBuffer> holder = [holdQ commandBuffer];
-    const size_t page = getpagesize();
-    void* pages = mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    require(pages != MAP_FAILED, "dm42 mmap worker pause");
-    @autoreleasepool {
-        auto buf = [device newBufferWithBytesNoCopy:pages length:page options:shared
-            deallocator:^(void* addr, NSUInteger len) {
-                dispatch_semaphore_signal(pause->entered);
-                dispatch_semaphore_wait(pause->release, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
-                munmap(addr, len);
-            }];
-        require(buf != nil, "dm42 noCopy worker pause");
-        auto blit = [holder blitCommandEncoder];
-        [blit fillBuffer:buf range:NSMakeRange(0, 64) value:0x55];
-        [blit endEncoding];
-    }
-    [holder commit];
-    require(dispatch_semaphore_wait(pause->entered, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0,
-            "dm42 worker did not pause in holder deallocator");
-    return holder;
-}
-
 id<MTLTexture> wrapSurface(id<MTLDevice> device, IOSurfaceRef surf, unsigned w, unsigned h)
 {
     auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -380,8 +350,8 @@ void testFailedPromiseRuntimeParkDoesNotDeadlock(id<MTLDevice> device,
     id<MTLTexture> tex = wrapSurface(device, tile.surface, 64, 64);
 
     auto ev = [device newSharedEvent];
-    auto pause = std::make_shared<WorkerPause>();
-    id<MTLCommandBuffer> holder = pauseWorker(device, pause);
+    auto pause = std::make_shared<HostEncodeGate>();
+    id<MTLCommandBuffer> holder = pauseHostEncodeWorker(device, *pause);
 
     auto b1 = [q1 commandBuffer];
     encodeFailingPass(b1, tex);
@@ -441,8 +411,8 @@ static void testDisplayHoldSubmission(id<MTLDevice> device, id<MTLCommandQueue> 
     enableHolds();
     const PixelSurface surface(64, 64, false);
     auto target = dm42Fixture::wrapSurface(device, surface.surface, 64, 64);
-    const auto pause = std::make_shared<dm42Fixture::WorkerPause>();
-    auto holder = dm42Fixture::pauseWorker(device, pause);
+    const auto pause = std::make_shared<HostEncodeGate>();
+    auto holder = pauseHostEncodeWorker(device, *pause);
     const auto before = readStats();
     auto frame = [queue commandBuffer];
     dm42Fixture::encodeDrawPass(frame, target, pipeline, vertex, 0);
@@ -482,8 +452,8 @@ static void dm120(id<MTLDevice> device, char** argv)
     auto event = [device newSharedEvent];
     unsigned wronglyAuthorized = 0;
     for (bool prefix : {false, true}) {
-        const auto pause = std::make_shared<dm42Fixture::WorkerPause>();
-        auto holder = dm42Fixture::pauseWorker(device, pause);
+        const auto pause = std::make_shared<HostEncodeGate>();
+        auto holder = pauseHostEncodeWorker(device, *pause);
         const auto before = readStats();
         auto frame = [queue commandBuffer];
         if (prefix) {
@@ -524,8 +494,8 @@ static void dm120(id<MTLDevice> device, char** argv)
 
     // A render-only follower joined to a leader whose shared submission fails shares the loss: neither swap may program.
     {
-        const auto pause = std::make_shared<dm42Fixture::WorkerPause>();
-        auto holder = dm42Fixture::pauseWorker(device, pause);
+        const auto pause = std::make_shared<HostEncodeGate>();
+        auto holder = pauseHostEncodeWorker(device, *pause);
         const auto before = readStats();
         auto leader = [queue commandBuffer];
         auto follower = [queue commandBuffer];

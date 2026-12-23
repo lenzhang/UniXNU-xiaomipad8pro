@@ -55,7 +55,7 @@ static void testMinimalRecovery()
     CHECK(gRecovery.recover(A830FaultHang,0x800000)==kIOReturnSuccess);
     /* Operation order. */
     const std::vector<std::string> expected={"gate:1","snapshot","failInflight","gmuForceOff","gmuStart","cpStart",
-                                             "secureResume","irq:3f:on","fenceSignal","irqRestore","gate:0"};
+                                             "secureResume","irq:27:on","fenceSignal","irqRestore","gate:0"};
     std::vector<std::string> ops;
     for(const auto &c:gOps.calls)if(c!="readPipe")ops.push_back(c);
     CHECK(ops==expected);
@@ -270,7 +270,7 @@ static void testColdRecovery()
     boot({}, {},rops,ops);
     gOps.fail["gmuForceOff"]=kIOReturnNotReady;
     gOps.warnings=Sm8750GpuOffCxStillOn;
-    CHECK(gRecovery.recover(A830FaultGmu,0)==kIOReturnNotReady && gRecovery.lost() && gPower.cxOn());
+    CHECK(gRecovery.recover(A830FaultGmu,0)==kIOReturnNotReady && gRecovery.lost() && !gPower.cxOn() && !gPower.cxLost());
     CHECK(gOps.count("cxPowerOff")==1 && !gOps.count("cxPowerOn") && !gOps.count("gmuStart"));
 
     rops.cxAccessible=[](void *) {return false;};
@@ -405,6 +405,16 @@ static void testSlumberInteraction()
     CHECK(gStatus.lost.empty());
     CHECK(gPower.acquire()==kIOReturnSuccess);
     gPower.release();
+    /* The failed off callback may already have stopped the clocks. Recovery must reopen CX before restoring it. */
+    boot(A830RecoveryConfig{},full);
+    quiet();
+    gOps.fail["cxPowerOff"]=kIOReturnIOError;
+    CHECK(gPower.enterSlumber(A830SlumberFull)==kIOReturnIOError && gRecovery.pending() && !gPower.cxOn() && gPower.cxLost());
+    gOps.calls.clear();
+    CHECK(gRecovery.runPending()==kIOReturnSuccess && !gRecovery.lost());
+    CHECK(!gOps.count("gmuForceOff") && gOps.index("cxPowerOn")<gOps.index("smmuRestore") &&
+          gOps.index("smmuRestore")<gOps.index("gmuStart"));
+
     /* CX power-up itself failed during the wake: the recovery powers up, restores SMMU and timer (CX was lost). */
     boot(A830RecoveryConfig{},full);
     quiet();

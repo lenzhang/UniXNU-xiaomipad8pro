@@ -1,25 +1,13 @@
 // SPDX-License-Identifier: MIT
 #include "DirectSysmemPass.hpp"
 
+#include "../DirectLrzPm4.hpp"
 #include "../tex/DirectTextureIO.hpp"
 #include "../tiler/GmemPass.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <initializer_list>
-
-#include "fd6_hw.h"
-#include "freedreno_pm4.h"
-
-struct fd_reg_pair {
-    uint32_t reg;
-    uint64_t value;
-    bool is_address;
-};
-
-#define TU_CS_H
-#include "a6xx-pack.xml.h"
-#undef TU_CS_H
 
 namespace piano::a830::sysmem {
 namespace {
@@ -214,10 +202,12 @@ using Flags = std::array<std::optional<Access>, depth_id + 1>;
 
 BuildError validate_surfaces(const Pass& pass, const Resources& resources, Flags& flags)
 {
-    std::array<Access, 1 + 2 * (stencil_id + 1)> accesses{};
+    std::array<Access, 2 + 2 * (stencil_id + 1)> accesses{};
     size_t count = 0;
     if (resources.draw_ib.bytes)
         accesses[count++] = {resources.draw_ib.iova, resources.draw_ib.bytes, 0, 1};
+    if (resources.lrz.bytes)
+        accesses[count++] = {resources.lrz.iova, resources.lrz.bytes, 0, 1};
 
     for (uint32_t id = 0; id <= stencil_id; ++id) {
         const auto& att = attachment(pass, id);
@@ -271,8 +261,7 @@ void begin_pass(Writer& out, const tiler::Carve& carve, CommandStream* stream = 
     // binning disabled and no LRZ allocation.
     out.packet(CP_REG_TEST, {A6XX_CP_REG_TEST_0_PRED_UPDATE | A6XX_CP_REG_TEST_0_SKIP_WAIT_FOR_ME,
                              1u << 2, 0});
-    out.reg(GRAS_LRZ_CNTL(A8XX, 0));
-    out.reg(A6XX_RB_LRZ_CNTL(0));
+    lrz::disable(out);
 
     out.packet(CP_SET_MARKER, {A8XX_CP_SET_MARKER_0_MODE(RM6_DIRECT_RENDER)});
     out.packet(CP_SKIP_IB2_ENABLE_GLOBAL, {0});
@@ -310,13 +299,21 @@ void begin_pass(Writer& out, const tiler::Carve& carve, CommandStream* stream = 
     out.reg(RB_BIN_FOVEAT(A8XX, 0));
 }
 
-void set_render_state(Writer& out, Rect rect, const Pass& pass)
+void set_render_state(Writer& out, Rect rect, const Pass& pass, bool use_lrz,
+                      std::vector<lrz::Patch>& patches)
 {
     // Gen8 encodes the individual locations in RB_BUFFER_CNTL.
-    out.reg(GRAS_SC_BIN_CNTL(A8XX, .render_mode = RENDERING_PASS, .force_lrz_write_dis = true,
-                             .buffers_location = BUFFERS_IN_SYSMEM, .force_lrz_dis = true));
-    out.reg(RB_CNTL(A8XX, .render_mode = RENDERING_PASS, .force_lrz_write_dis = true,
-                    .buffers_location = BUFFERS_IN_SYSMEM));
+    constexpr auto mask = LRZ_FEEDBACK_EARLY_Z_OR_EARLY_Z_LATE_Z;
+    lrz::mode_register(out, patches, use_lrz,
+                      GRAS_SC_BIN_CNTL(A8XX, .render_mode = RENDERING_PASS, .force_lrz_write_dis = true,
+                                       .buffers_location = BUFFERS_IN_SYSMEM, .force_lrz_dis = true),
+                      GRAS_SC_BIN_CNTL(A8XX, .render_mode = RENDERING_PASS,
+                                       .buffers_location = BUFFERS_IN_SYSMEM, .lrz_feedback_zmode_mask = mask));
+    lrz::mode_register(out, patches, use_lrz,
+                      RB_CNTL(A8XX, .render_mode = RENDERING_PASS, .force_lrz_write_dis = true,
+                              .buffers_location = BUFFERS_IN_SYSMEM),
+                      RB_CNTL(A8XX, .render_mode = RENDERING_PASS, .buffers_location = BUFFERS_IN_SYSMEM,
+                              .lrz_feedback_zmode_mask = mask));
     out.reg(RB_BUFFER_CNTL(A8XX, .z_sysmem = true, .s_sysmem = true, .rt0_sysmem = true,
                             .rt1_sysmem = true, .rt2_sysmem = true, .rt3_sysmem = true,
                             .rt4_sysmem = true, .rt5_sysmem = true, .rt6_sysmem = true,
@@ -390,6 +387,8 @@ void set_attachments(Writer& out, const Pass& pass, const Resources& resources, 
         out.reg(A6XX_SP_PS_MRT_REG(i, .color_format = a6xx_format(info.rb),
                                     .color_sint = info.numeric == tex::Numeric::Sint,
                                     .color_uint = info.numeric == tex::Numeric::Uint));
+        if (i == 0)
+            out.reg(GRAS_LRZ_MRT_BUFFER_INFO_0(A8XX, .color_format = a6xx_format(info.rb)));
     }
 
     // S8 still uses the D32 depth-buffer setup, with the S8 plane bound to
@@ -501,6 +500,14 @@ CommandStream build(const Pass& pass, const Resources& resources)
     if (!carve)
         return {BuildError::InsufficientGmem, {}};
 
+    std::optional<lrz::Layout> lrz_layout;
+    if (resources.lrz.bytes || resources.lrz.iova) {
+        lrz_layout = lrz::layout(pass.width, pass.height, pass.samples, pass.layers);
+        if (!lrz_layout || !pass.depth || !lrz::can_clear(*pass.depth) ||
+            !valid_range(resources.lrz, 256) ||
+            resources.lrz.bytes < lrz_layout->total_bytes)
+            return {BuildError::InvalidSurface, {}};
+    }
     Flags flags;
     const auto error = validate_surfaces(pass, resources, flags);
     if (error != BuildError::None)
@@ -520,14 +527,24 @@ CommandStream build(const Pass& pass, const Resources& resources)
     disable_binning(out);
     result.thread_select_words = result.words.size();
     begin_pass(out, *carve, &result);
-    set_render_state(out, rect, pass);
+    set_render_state(out, rect, pass, lrz_layout.has_value(), result.lrz_patches);
     clear_attachments(out, pass, rect, resources, flags);
     result.attachments_begin = out.size();
     set_attachments(out, pass, resources, flags);
     result.attachments_end = out.size();
+    if (lrz_layout) {
+        const auto start = out.size();
+        lrz::clear(out, pass, resources.lrz.iova, *lrz_layout);
+        lrz::skip_when_disabled(result.lrz_patches, start, out.size());
+    }
     const auto ib = resources.draw_ib;
     if (ib.bytes)
         out.packet(CP_INDIRECT_BUFFER, {lo(ib.iova), hi(ib.iova), uint32_t(ib.bytes / 4)});
+    if (lrz_layout) {
+        const auto start = out.size();
+        lrz::flush(out, pass, resources.lrz.iova, *lrz_layout);
+        lrz::skip_when_disabled(result.lrz_patches, start, out.size());
+    }
     end_pass(out);
 
     if (out.full())

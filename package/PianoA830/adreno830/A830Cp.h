@@ -56,8 +56,6 @@ struct A830CpSmmu {
     /* Gate: the LPAC stream (SID1 -> slot 3 -> CB0) reads back routed ((S2CR & 0x030303FF) == 0x300 | cb). readback receives
      * the S2CR value. Anything but kIOReturnSuccess stops S6 before the SQE starts. */
     IOReturn (*lpacRoute)(void *cookie,uint32_t *readback);
-    /* Record only: read sGFSR and the CB0/CB2 FSR, write the FSRs back to clear them, store into the status sticky words. */
-    void (*recordSticky)(void *cookie);
 };
 /* Optional checks of the annibale profile that need other modules (A830Cp::setHealth; annibale 9.7 steps 5, 6 and 9). Each
  * hook may be null (that check is then skipped); the design profile never calls them. Neither is called with the device

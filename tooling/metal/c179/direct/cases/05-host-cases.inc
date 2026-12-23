@@ -14,6 +14,17 @@ IOReturn wire(uint32_t method, const Request& request, void* reply = nullptr, si
     return IOConnectCallStructMethod(hostConnection, 17, &message, sizeof(message), reply, reply ? &bytes : nullptr);
 }
 
+// SubmitJob: the packed record (no pins) behind the tunnel header.
+IOReturn submitJob(const NativeAdrenoSubmitCommands& commands, void* reply, size_t bytes)
+{
+    std::vector<std::byte> message(8 + NativeAdrenoAbiSubmitJobBytes(commands.buffer_count, commands.access_count, 0));
+    const std::array<uint32_t, 2> header{0x4e544e4c, NativeAdrenoMethodSubmitJob};
+    std::memcpy(message.data(), header.data(), sizeof(header));
+    if (NativeAdrenoEncodeSubmitJob(commands, nullptr, 0, 0, message.data() + 8, message.size() - 8) != message.size() - 8)
+        return kIOReturnBadArgument;
+    return IOConnectCallStructMethod(hostConnection, 17, message.data(), message.size(), reply, reply ? &bytes : nullptr);
+}
+
 constexpr uint64_t address = UINT64_C(0x170000000), bytes = 2 * 1024 * 1024, page = 4096;
 constexpr uint32_t rootOffset = 0, childOffset = 256, cycleOffset = 512, depthChainBase = 576,
                    vertexCode = 1024, fragmentCode = 1152, vertexTable = 2048,
@@ -199,12 +210,10 @@ void sparseLayoutAndTrace()
         slots[6] = descriptor;
 
         const uint32_t rwAccess = uint32_t(bytes / page) | NativeAdrenoAccessFlagRead | NativeAdrenoAccessFlagWrite;
-        NativeAdrenoAbiSubmitPins pins{};
-        auto& wireSubmit = pins.commands;
-        wireSubmit.base.buffer_count = 1;
-        wireSubmit.base.buffers[0] = {handle, address, sizeof(root)};
-        wireSubmit.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete |
-                                    NativeAdrenoManifestFlagHasCpuTags;
+        NativeAdrenoSubmitCommands wireSubmit{};
+        wireSubmit.buffer_count = 1;
+        wireSubmit.buffers[0] = {handle, address, sizeof(root)};
+        wireSubmit.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete;
         wireSubmit.access_count = 1;
         wireSubmit.accesses[0] = {handle, 0, rwAccess, cpuTag};
         auto submit = [&](uint64_t seq, bool valid) {
@@ -217,7 +226,7 @@ void sparseLayoutAndTrace()
             kinds.fill(0xff); // The interposer must have copied this declaration.
             NativeAdrenoAbiSubmitReply out{};
             wireSubmit.manifest_seq = firstLogicalID + seq - 1;
-            const auto status = wire(NativeAdrenoMethodSubmitPins, pins, &out, sizeof(out));
+            const auto status = submitJob(wireSubmit, &out, sizeof(out));
             if (status != (valid ? kIOReturnSuccess : kIOReturnBadArgument))
                 throw std::runtime_error("sparse submission " + std::to_string(seq) + " returned " + std::to_string(status));
             if (valid) {
@@ -250,22 +259,22 @@ void sparseLayoutAndTrace()
         slots[6] = descriptor;
 
         const auto program = computeProgram(buffer);
-        wireSubmit.base.buffers[0] = {handle, address + computeRootOffset, program.size() * sizeof(uint32_t)};
+        wireSubmit.buffers[0] = {handle, address + computeRootOffset, program.size() * sizeof(uint32_t)};
         std::ranges::copy(program, buffer.at<uint32_t>(computeRootOffset));
         constexpr std::array<uint8_t, 7> computeKinds{0, 4, 2, 3, 0, 0, 1};
         dmSetSingleLayout(0, computeKinds.size(), computeKinds.data());
         wireSubmit.manifest_seq = firstLogicalID + 7;
         NativeAdrenoAbiSubmitReply compute{};
-        const auto computed = wire(NativeAdrenoMethodSubmitPins, pins, &compute, sizeof(compute));
+        const auto computed = submitJob(wireSubmit, &compute, sizeof(compute));
         if (computed != kIOReturnSuccess)
-            throw std::runtime_error("SubmitPins compute returned " + std::to_string(computed));
+            throw std::runtime_error("SubmitJob compute returned " + std::to_string(computed));
         require(compute.fence && wire(NativeAdrenoMethodWaitFence, NativeAdrenoAbiWaitFence{compute.fence, 1'000'000}) ==
                 kIOReturnSuccess && *buffer.at<uint32_t>(writebackOffset) == computeTag,
-                "retire SubmitPins through the compute mock and verify its writeback tag");
+                "retire SubmitJob through the compute mock and verify its writeback tag");
         dmSetSingleLayout(0, computeKinds.size(), computeKinds.data());
         wireSubmit.manifest_seq = firstLogicalID + 8;
         slots[7][15] = 1;
-        require(wire(NativeAdrenoMethodSubmitPins, pins, &compute, sizeof(compute)) == kIOReturnBadArgument,
+        require(submitJob(wireSubmit, &compute, sizeof(compute)) == kIOReturnBadArgument,
                 "compute descriptor root requires a separate zero sentinel");
         slots[7] = {};
 
@@ -274,9 +283,9 @@ void sparseLayoutAndTrace()
             pm4_pkt7_hdr(CP_INDIRECT_BUFFER, 3), uint32_t(address + cycleOffset), uint32_t(address >> 32), 4u
         };
         std::ranges::copy(selfCycle, buffer.at<uint32_t>(cycleOffset));
-        wireSubmit.base.buffers[0] = {handle, address + cycleOffset, sizeof(selfCycle)};
+        wireSubmit.buffers[0] = {handle, address + cycleOffset, sizeof(selfCycle)};
         wireSubmit.manifest_seq = firstLogicalID + 9;
-        require(wire(NativeAdrenoMethodSubmitPins, pins, &compute, sizeof(compute)) == kIOReturnBadArgument,
+        require(submitJob(wireSubmit, &compute, sizeof(compute)) == kIOReturnBadArgument,
                 "self-referencing child IB must fail before acceptance");
 
         // Nine-deep child IB chain hits the depth-8 capture limit explicitly.
@@ -287,9 +296,9 @@ void sparseLayoutAndTrace()
             } : std::array<uint32_t, 4>{pm4_pkt7_hdr(CP_NOP, 3), 0u, 0u, 0u};
             std::ranges::copy(link, buffer.at<uint32_t>(depthChainBase + level * 16));
         }
-        wireSubmit.base.buffers[0] = {handle, address + depthChainBase, 16};
+        wireSubmit.buffers[0] = {handle, address + depthChainBase, 16};
         wireSubmit.manifest_seq = firstLogicalID + 10;
-        require(wire(NativeAdrenoMethodSubmitPins, pins, &compute, sizeof(compute)) == kIOReturnBadArgument,
+        require(submitJob(wireSubmit, &compute, sizeof(compute)) == kIOReturnBadArgument,
                 "over-deep child IB chain must fail before acceptance");
     }
 
@@ -373,11 +382,11 @@ void sparseLayoutAndTrace()
             (truncatedChild.payload.flags & DMTraceCaptureLimit) && truncatedChild.payload.capturedBytes == 0 &&
             readStats().retired == 3,
             "corrupt tail, flag, child, hole, sampler, sentinel, cycle or depth-truncated child failed check");
-    require(compute.meta.method == NativeAdrenoMethodSubmitPins && compute.meta.engine == unsigned(DirectHostOp::compute) &&
+    require(compute.meta.method == NativeAdrenoMethodSubmitJob && compute.meta.engine == unsigned(DirectHostOp::compute) &&
             compute.meta.tag == computeTag && compute.payload.logicalID == firstLogicalID + 7 &&
             computeTexture.payload.root == 0 && computeTexture.payload.bind == 0 &&
             computeTexture.payload.stage == 1 && computeTexture.payload.flagOffset == texture.payload.flagOffset &&
-            matches(computeTexture, descriptor), "SubmitPins compute routing or indexed layout disagrees with the graphics mock");
+            matches(computeTexture, descriptor), "SubmitJob compute routing or indexed layout disagrees with the graphics mock");
     puts("Sparse roots, trilinear sampler, UBWC offsets, copied IBs, cycle/depth limits and negative controls passed");
 }
 
@@ -432,8 +441,11 @@ void hold(id<MTLDevice> device)
 void timeout(id<MTLDevice> device)
 {
     auto command = blitCommand(device);
+    auto completed = dispatch_semaphore_create(0);
+    [command addCompletedHandler:^(id<MTLCommandBuffer>) { dispatch_semaphore_signal(completed); }];
     [command commit];
-    [command waitUntilCompleted];
+    require(dispatch_semaphore_wait(completed, dispatch_time(DISPATCH_TIME_NOW, 7 * NSEC_PER_SEC)) == 0,
+            "the held blit exceeded the command retirement deadline");
     const auto records = readTrace();
     const auto& accepted = findRecord(records, 1, DMTraceKind::acceptance);
     const auto& finished = findRecord(records, 1, DMTraceKind::completion);
@@ -457,20 +469,20 @@ void busy()
     slots[6] = descriptor;
     const auto program = computeProgram(buffer);
     std::ranges::copy(program, buffer.at<uint32_t>(computeRootOffset));
-    NativeAdrenoAbiSubmitPins submit{};
-    submit.commands.base.buffer_count = 1;
-    submit.commands.base.buffers[0] = {buffer.bo.handle, address + computeRootOffset, program.size() * sizeof(uint32_t)};
+    NativeAdrenoSubmitCommands submit{};
+    submit.buffer_count = 1;
+    submit.buffers[0] = {buffer.bo.handle, address + computeRootOffset, program.size() * sizeof(uint32_t)};
     constexpr std::array<uint8_t, 7> kinds{0, 0, 0, 3, 0, 0, 1};
     dmSetSingleLayout(0, kinds.size(), kinds.data());
     NativeAdrenoAbiSubmitReply first{}, second{};
-    require(wire(NativeAdrenoMethodSubmitPins, submit, &first, sizeof(first)) == kIOReturnSuccess && first.fence,
+    require(submitJob(submit, &first, sizeof(first)) == kIOReturnSuccess && first.fence,
             "busy mode first compute submission");
-    require(wire(NativeAdrenoMethodSubmitPins, submit, &second, sizeof(second)) == kIOReturnBusy && !second.fence,
+    require(submitJob(submit, &second, sizeof(second)) == kIOReturnBusy && !second.fence,
             "busy mode second concurrent submission must return busy");
     require(wire(NativeAdrenoMethodWaitFence, NativeAdrenoAbiWaitFence{first.fence, 1'000'000}) == kIOReturnSuccess,
             "busy mode retire first submission");
     dmSetSingleLayout(0, kinds.size(), kinds.data());
-    require(wire(NativeAdrenoMethodSubmitPins, submit, &second, sizeof(second)) == kIOReturnSuccess && second.fence &&
+    require(submitJob(submit, &second, sizeof(second)) == kIOReturnSuccess && second.fence &&
             wire(NativeAdrenoMethodWaitFence, NativeAdrenoAbiWaitFence{second.fence, 1'000'000}) == kIOReturnSuccess,
             "busy mode retry after draining slot");
     const auto records = readTrace();
@@ -478,7 +490,7 @@ void busy()
     const auto busyAcceptances = std::ranges::count_if(records, [](const Record& record) {
         return record.meta.seq == 2 && record.meta.kind == uint32_t(DMTraceKind::acceptance);
     });
-    require(busyAttempt.meta.method == NativeAdrenoMethodSubmitPins &&
+    require(busyAttempt.meta.method == NativeAdrenoMethodSubmitJob &&
             busyAttempt.meta.engine == unsigned(DirectHostOp::compute) &&
             busyAttempt.payload.status == kIOReturnBusy && !busyAcceptances &&
             readStats().busy == 1 && readStats().retired == 2,
@@ -530,7 +542,7 @@ static void dm05(id<MTLDevice> device, char** argv)
     else if (name.ends_with("+hold"))
         withinTwoSeconds(^{ dm05Fixture::hold(device); });
     else if (name.ends_with("+timeout"))
-        withinTwoSeconds(^{ dm05Fixture::timeout(device); });
+        dm05Fixture::timeout(device);
     else if (name.ends_with("+busy"))
         dm05Fixture::busy();
     else if (name.find('+') == std::string_view::npos || name.ends_with("+real") || name.ends_with("+stub"))

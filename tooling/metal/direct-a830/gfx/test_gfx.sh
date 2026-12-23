@@ -67,6 +67,7 @@ rsync --checksum "$here/../tex"/DirectTextureDescriptors.{cpp,hpp} "$here/../tex
 rsync --checksum "$here/../tiler"/DirectGmemTiler.{hpp,cpp} "$here/../tiler"/{DirectGmemPm4.cpp,GmemPass.hpp} "$source/tiler/"
 rsync --checksum "$here"/DirectGraphics* "$here/air.h" "$source/gfx/"
 rsync --checksum "$here/air.rs" "$here/../air/"Cargo.{lock,toml} "$out/air/"
+rsync --checksum "$here/../air/LibraryCache.rs" "$out/air/"
 
 if [ ! -x "$out/venv/bin/meson" ]; then
     python3 -m venv "$out/venv"

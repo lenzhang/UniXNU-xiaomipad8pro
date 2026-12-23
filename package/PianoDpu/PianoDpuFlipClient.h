@@ -20,7 +20,7 @@
 // translation back as found, and every later request is refused (kPianoDpuFlipOff): the copy for the rest of the boot.
 // Blocking (a latch wait; up to a few latch timeouts while latches are missing): call it from a thread, never with a command gate
 // or a spinlock held, never from an interrupt.
-// NativeGopDisplay calls it from its copy thread, after the GPU's fence wait (native-gop-display-flip=1).
+// NativeGopDisplay calls it from its copy thread, after the GPU's fence wait.
 #ifndef PIANO_DPU_FLIP_CLIENT_H
 #define PIANO_DPU_FLIP_CLIENT_H
 #include <stddef.h>
@@ -58,6 +58,9 @@ struct PianoDpuScanoutDiagnostics {
 };
 // Optional pointer-sized value in handoff. Legacy callers pass nullptr. Only pass this at a producer handoff with known completion.
 constexpr uintptr_t kPianoDpuFlipProducerComplete = 1;
+// For a null-surface return to splash (legacy or direct), p4 can request
+// that the mapped DMA4 plane stay up. In this case p3 is a bool output.
+constexpr uintptr_t kPianoDpuFlipKeepCursor = 1;
 // Optional pointer-sized flag passed in p1 of "PianoDpuSwap": cursor-only swap (keeps idle power awake, counted under cursors=,
 // excluded from frames= / content_frames so composed fps counts only frame presents).
 constexpr uintptr_t kPianoDpuSwapCursorOnly = 1;
@@ -118,7 +121,7 @@ struct PianoDpuVblankRequest {
 
 enum PianoDpuFlipResult : uint32_t {
   kPianoDpuFlipShown = 0,     // latched: on the panel
-  kPianoDpuFlipOff,           // not serving: piano-dpu-flip below 4, not ready yet, flips given up for a while (a later flip takes
+  kPianoDpuFlipOff,           // not serving: flips disabled, not ready yet, flips given up for a while (a later flip takes
                                // them back), or off for the boot after a memory fault
   kPianoDpuFlipFormat,        // not 'BGRA' (8-bit): 'RGhA' half float, 'b3a8' and the rest are copied
   kPianoDpuFlipPlanes,        // a planar surface

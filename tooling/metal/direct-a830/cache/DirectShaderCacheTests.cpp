@@ -4,6 +4,7 @@
 #include "DirectShaderCache.hpp"
 #include "DirectShaderCacheFormat.hpp"
 
+#include <dlfcn.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -13,13 +14,16 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iostream>
+#include <mutex>
 #include <new>
 #include <set>
 #include <span>
@@ -49,6 +53,26 @@ void* operator new(std::size_t size)
 
 void operator delete(void* pointer) noexcept { std::free(pointer); }
 void operator delete(void* pointer, std::size_t) noexcept { std::free(pointer); }
+
+// The standalone test links the cache directly. Hold the real fsync so the
+// producer, readers and queue bound can be checked while the writer is stalled.
+static std::mutex sync_mutex;
+static std::condition_variable sync_changed;
+static bool hold_sync = false, entered_sync = false;
+
+extern "C" int fsync(int fd)
+{
+    {
+        std::unique_lock lock(sync_mutex);
+        if (hold_sync) {
+            entered_sync = true;
+            sync_changed.notify_all();
+            sync_changed.wait(lock, [] { return !hold_sync; });
+        }
+    }
+    static const auto system_fsync = reinterpret_cast<int (*)(int)>(dlsym(RTLD_NEXT, "fsync"));
+    return system_fsync(fd);
+}
 
 namespace {
 
@@ -750,6 +774,14 @@ void test_key_sensitivity(const std::filesystem::path&)
                  &piano_direct_rt_slot::slot, &piano_direct_rt_slot::kind);
 }
 
+// Disk assertions explicitly wait for the asynchronous writer.
+bool store_and_flush(DirectShaderCache& cache, const DirectShaderKey& key, const piano_direct_shader& shader)
+{
+    const bool accepted = cache.store(key, shader);
+    cache.flush();
+    return accepted;
+}
+
 void test_round_trip(const std::filesystem::path& root)
 {
     const std::filesystem::path directory = root / "round-trip";
@@ -785,7 +817,7 @@ void test_round_trip(const std::filesystem::path& root)
             const DirectShaderKey key = *make_direct_shader_key(input);
             const DirectShaderCache::Options options{.directory = directory};
             DirectShaderCache writer(options);
-            CHECK(writer.store(key, shader.meta));
+            CHECK(store_and_flush(writer, key, shader.meta));
 
             // Warm: this process.
             std::shared_ptr<const DirectCachedShader> hit = writer.load(key);
@@ -801,7 +833,7 @@ void test_round_trip(const std::filesystem::path& root)
             CHECK(std::filesystem::exists(entry_file(directory, key)));
             // Storing the same key again leaves one file and the first shader in place.
             Shader again = make_shader(physical ? 1 : 2, bytes);
-            CHECK(reader.store(key, again.meta));
+            CHECK(store_and_flush(reader, key, again.meta));
             CHECK(reader.load(key) && exact(*reader.load(key), shader));
             // One file per source that was compiled so far.
             const unsigned stored = 2 * unsigned(!physical) + unsigned(bytes > 4096) + 1;
@@ -820,19 +852,19 @@ void test_round_trip(const std::filesystem::path& root)
     const uint64_t before = forgetful.stats().entries;
     const Shader first = make_shader(5, 4096);
     const DirectShaderKey first_key = key_of(130);
-    CHECK(forgetful.store(first_key, first.meta));
-    CHECK(forgetful.store(key_of(131), make_shader(6, 4096).meta)); // releases first from memory
+    CHECK(store_and_flush(forgetful, first_key, first.meta));
+    CHECK(store_and_flush(forgetful, key_of(131), make_shader(6, 4096).meta)); // releases first from memory
     CHECK(forgetful.stats().memory_entries == 1 && forgetful.stats().entries == before + 2);
-    CHECK(forgetful.store(first_key, make_shader(7, 4096).meta));
+    CHECK(store_and_flush(forgetful, first_key, make_shader(7, 4096).meta));
     const std::shared_ptr<const DirectCachedShader> kept = forgetful.load(first_key);
     CHECK(kept && exact(*kept, first));
 
     // A file that another process removed after this cache indexed it is written
     // again instead of leaving the entry stale.
-    CHECK(forgetful.store(key_of(132), make_shader(8, 4096).meta)); // releases first from memory
+    CHECK(store_and_flush(forgetful, key_of(132), make_shader(8, 4096).meta)); // releases first from memory
     const uint64_t indexed = forgetful.stats().entries;
     std::filesystem::remove(entry_file(directory, first_key));
-    CHECK(forgetful.store(first_key, first.meta));
+    CHECK(store_and_flush(forgetful, first_key, first.meta));
     CHECK(std::filesystem::exists(entry_file(directory, first_key)));
     CHECK(forgetful.load(first_key) && forgetful.stats().entries == indexed);
 }
@@ -887,7 +919,7 @@ void test_rejects_malformed(const std::filesystem::path& root)
     CHECK(cache.stats().rejected == std::size(damages) + 1);
     CHECK(!cache.load(key));
     const Shader limit = make_shader(5, format::max_binary_bytes);
-    CHECK(cache.store(key, limit.meta));
+    CHECK(store_and_flush(cache, key, limit.meta));
     const std::shared_ptr<const DirectCachedShader> hit = cache.load(key);
     CHECK(hit && exact(*hit, limit));
 }
@@ -900,12 +932,12 @@ void test_corruption(const std::filesystem::path& root)
     Shader shader = make_shader(6, 96);
     {
         DirectShaderCache writer({.directory = directory});
-        CHECK(writer.store(key, shader.meta));
+        CHECK(store_and_flush(writer, key, shader.meta));
         // A second entry supplies a valid file with another key.
         const std::vector<std::byte> other_air = source_bytes(31, 40);
         const DirectShaderKey other_key = *make_direct_shader_key(air_input(other_air));
         Shader other = make_shader(7, 96);
-        CHECK(writer.store(other_key, other.meta));
+        CHECK(store_and_flush(writer, other_key, other.meta));
         const std::filesystem::path file = entry_file(directory, key);
         const std::vector<std::byte> original = read_bytes(file);
         CHECK(original.size() == sizeof(FileHeader) + 96);
@@ -1112,7 +1144,7 @@ void test_temp_files(const std::filesystem::path& root)
         DirectShaderCache cache({.directory = directory});
         for (uint32_t i = 0; i < 4; ++i) {
             const Shader shader = make_shader(10 + i, 512);
-            CHECK(cache.store(key_of(40 + i), shader.meta));
+            CHECK(store_and_flush(cache, key_of(40 + i), shader.meta));
         }
     }
     // A complete store leaves nothing but the entry.
@@ -1188,7 +1220,7 @@ void test_budgets(const std::filesystem::path& root)
 {
     const auto store_n = [](DirectShaderCache& cache, uint32_t seed, size_t bytes) {
         const Shader shader = make_shader(seed, bytes);
-        CHECK(cache.store(key_of(seed), shader.meta));
+        CHECK(store_and_flush(cache, key_of(seed), shader.meta));
     };
     const auto loads = [](DirectShaderCache& cache, uint32_t seed, size_t bytes) {
         const Shader shader = make_shader(seed, bytes);
@@ -1266,7 +1298,7 @@ void test_read_only(const std::filesystem::path& root)
     const Shader shader = make_shader(12, 2048);
     const auto memory_only = [&](DirectShaderCache& cache) {
         CHECK(!cache.persistent());
-        CHECK(cache.store(key, shader.meta));
+        CHECK(store_and_flush(cache, key, shader.meta));
         const std::shared_ptr<const DirectCachedShader> hit = cache.load(key);
         CHECK(hit && exact(*hit, shader));
         CHECK(cache.stats().entries == 0);
@@ -1308,7 +1340,7 @@ void test_read_only(const std::filesystem::path& root)
         DirectShaderCache cache({.directory = later});
         CHECK(cache.persistent());
         CHECK(::chmod(later.c_str(), 0555) == 0);
-        CHECK(cache.store(key, shader.meta));
+        CHECK(store_and_flush(cache, key, shader.meta));
         CHECK(!cache.persistent() && cache.stats().entries == 0);
         const std::shared_ptr<const DirectCachedShader> hit = cache.load(key);
         CHECK(hit && exact(*hit, shader));
@@ -1333,20 +1365,20 @@ void test_instances_share_disk(const std::filesystem::path& root)
     const Shader b = make_shader(14, 700);
     const DirectShaderKey key_a = key_of(100);
     const DirectShaderKey key_b = key_of(101);
-    CHECK(first.store(key_a, a.meta));
+    CHECK(store_and_flush(first, key_a, a.meta));
     CHECK(second.load(key_a) && exact(*second.load(key_a), a));
-    CHECK(second.store(key_b, b.meta));
+    CHECK(store_and_flush(second, key_b, b.meta));
     CHECK(first.load(key_b) && exact(*first.load(key_b), b));
     // The second store of a key does not rewrite the file.
     const auto written = std::filesystem::last_write_time(entry_file(directory, key_a));
     std::this_thread::sleep_for(10ms);
-    CHECK(second.store(key_a, a.meta));
+    CHECK(store_and_flush(second, key_a, a.meta));
     CHECK(std::filesystem::last_write_time(entry_file(directory, key_a)) == written);
     // What one cache prunes, a cache opened before stops finding.
     options.max_entries = 1;
     DirectShaderCache survivor(options);
     DirectShaderCache pruning(options);
-    CHECK(pruning.store(key_of(102), make_shader(15, 700).meta));
+    CHECK(store_and_flush(pruning, key_of(102), make_shader(15, 700).meta));
     CHECK(count_files(directory, "", format::entry_suffix) == 1);
     CHECK(!survivor.load(key_a) && !survivor.load(key_b));
     CHECK(survivor.stats().entries == 0);
@@ -1377,6 +1409,7 @@ void test_concurrent(const std::filesystem::path& root)
         DirectShaderCache cache(options);
         for (unsigned i = 0; i < keyspace; ++i)
             CHECK(cache.store(keys[i], shaders[i].meta));
+        cache.flush();
         std::atomic<bool> sound{true};
         std::atomic<uint64_t> hits{0};
         std::vector<std::thread> workers;
@@ -1402,6 +1435,7 @@ void test_concurrent(const std::filesystem::path& root)
             });
         for (std::thread& worker : workers)
             worker.join();
+        cache.flush();
         CHECK(sound);
         total_hits += hits;
         CHECK(cache.stats().memory_bytes <= options.max_memory_bytes);
@@ -1419,6 +1453,55 @@ void test_concurrent(const std::filesystem::path& root)
         }
     }
     CHECK(total_hits >= threads * operations);
+}
+
+void test_async_writes(const std::filesystem::path& root)
+{
+    const auto directory = root / "async-writes";
+    DirectShaderCache cache({.directory = directory});
+    const auto first_key = key_of(181);
+    const auto second_key = key_of(182);
+    const auto shader = make_shader(8, format::max_binary_bytes);
+    {
+        std::lock_guard lock(sync_mutex);
+        hold_sync = true;
+        entered_sync = false;
+    }
+    auto producer = std::async(std::launch::async, [&] {
+        return cache.store(first_key, shader.meta);
+    });
+    bool stalled = false;
+    {
+        std::unique_lock lock(sync_mutex);
+        stalled = sync_changed.wait_for(lock, 5s, [] { return entered_sync; });
+    }
+    CHECK(stalled);
+    auto reader = std::async(std::launch::async, [&] {
+        const auto hit = cache.load(first_key);
+        return hit && hit->binary().size() == shader.bytes.size() && cache.store(second_key, shader.meta);
+    });
+    CHECK(producer.wait_for(2s) == std::future_status::ready);
+    const auto ready = reader.wait_for(2s) == std::future_status::ready;
+    CHECK(ready);
+    if (ready && stalled) {
+        CHECK(cache.disk_queue_depth() == 1);
+        CHECK(cache.stats().disk_queue_dropped == 1);
+        DirectShaderCache fresh({.directory = directory});
+        CHECK(!fresh.load(first_key));
+    }
+    {
+        std::lock_guard lock(sync_mutex);
+        hold_sync = false;
+    }
+    sync_changed.notify_all();
+    CHECK(producer.get());
+    CHECK(reader.get());
+    cache.flush();
+    CHECK(cache.disk_queue_depth() == 0);
+    DirectShaderCache fresh({.directory = directory});
+    const auto restored = fresh.load(first_key);
+    CHECK(restored && exact(*restored, shader));
+    CHECK(!fresh.load(second_key) && cache.load(second_key));
 }
 
 void test_user_options(const std::filesystem::path& root)
@@ -1584,7 +1667,7 @@ void test_cache_fallback(const std::filesystem::path& root)
         // The chosen tree is a real cache: another process finds the entry.
         DirectShaderCache cache({.directory = expected});
         CHECK(cache.persistent());
-        CHECK(cache.store(key, shader.meta));
+        CHECK(store_and_flush(cache, key, shader.meta));
         CHECK(count_files(expected, "", format::entry_suffix) == 1);
         int reported[2];
         if (::pipe(reported) != 0)
@@ -1616,7 +1699,7 @@ void test_cache_fallback(const std::filesystem::path& root)
     // served from memory and nothing reaches a disk.
     DirectShaderCache memory_only;
     CHECK(!memory_only.persistent());
-    CHECK(memory_only.store(key, shader.meta));
+    CHECK(store_and_flush(memory_only, key, shader.meta));
     const std::shared_ptr<const DirectCachedShader> served = memory_only.load(key);
     CHECK(served && exact(*served, shader));
     CHECK(memory_only.stats().entries == 0);
@@ -1698,7 +1781,7 @@ void test_cache_fallback_entries(const std::filesystem::path& root)
     const Shader shader = make_shader(13, 2048);
     {
         DirectShaderCache writer({.directory = chosen});
-        CHECK(writer.store(key, shader.meta));
+        CHECK(store_and_flush(writer, key, shader.meta));
         const std::filesystem::path file = entry_file(chosen, key);
         const std::vector<std::byte> original = read_bytes(file);
         CHECK(original.size() == sizeof(FileHeader) + 2048);
@@ -1718,7 +1801,7 @@ void test_cache_fallback_entries(const std::filesystem::path& root)
     }
     // The entry is rebuilt, and the process after it finds the rebuilt one.
     DirectShaderCache rebuilt({.directory = chosen});
-    CHECK(rebuilt.store(key, shader.meta));
+    CHECK(store_and_flush(rebuilt, key, shader.meta));
     CHECK(count_files(chosen, "", format::entry_suffix) == 1);
     DirectShaderCache reader({.directory = chosen});
     const std::shared_ptr<const DirectCachedShader> hit = reader.load(key);
@@ -1955,6 +2038,7 @@ constexpr TestCase tests[] = {
     {"read-only", test_read_only},
     {"instances-share-disk", test_instances_share_disk},
     {"concurrent", test_concurrent},
+    {"async-writes", test_async_writes},
     {"key-seed-equality", test_key_seed_equality},
     {"key-seed-counter", test_key_seed_counter},
     {"key-seed-content-change", test_key_seed_content_change},

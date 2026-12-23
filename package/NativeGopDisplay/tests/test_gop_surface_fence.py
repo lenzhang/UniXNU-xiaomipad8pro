@@ -14,26 +14,33 @@ from test_gop_vblank_dispatch import ROOT, methods
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument('--revision', help='read the display method from this Git revision')
+    parser.add_argument('--plain', action='store_true')
     args = parser.parse_args()
     display = list(methods('package/NativeGopDisplay/NativeGopDisplay.cpp',
-                           ['void NativeGopDisplay::pickSurfaceFence',
-                            'void NativeGopDisplay::checkSurfaceFence'], args.revision))
+                           ['uint32_t NativeGopDisplay::querySurfaceFence',
+                            'uint64_t NativeGopDisplay::pickSurfaceFence',
+                            'bool NativeGopDisplay::checkSurfaceFence',
+                            'gopfence::Acquire NativeGopDisplay::waitProducerFence',
+                            'gopfence::Acquire NativeGopDisplay::waitJobFence'], args.revision))
     source_text = (subprocess.check_output(['git', 'show', f'{args.revision}:package/NativeGopDisplay/NativeGopDisplay.cpp'],
                                            cwd=ROOT, text=True)
                    if args.revision else (ROOT / 'package/NativeGopDisplay/NativeGopDisplay.cpp').read_text())
     for needle in (
-        'check: early %llu (max distance %u) advanced %llu unknown %llu',
-        'surface fence EARLY: swap %u picked %u later writer %u global-at-program %u',
-        'checkSurfaceFence(job, gFlipTraceJob.swapID)',
+        'check: early %llu (max distance %llu) advanced %llu unknown %llu',
+        'surface fence EARLY prevented: swap %u picked %llu later writer %llu global-at-program %llu',
+        'checkSurfaceFence(job, gFlipTraceJob.swapID, picked, state.acquiredFence)',
+        'waitJobFence(job, route == gopfence::Route::ordinary, acquireStarted)',
+        'const auto acquire = waitDirectFallback(job)',
+        'if (fFrameInfoMode && fJobDone)',
     ):
         assert needle in source_text, f'NativeGopDisplay.cpp missing expected wiring: {needle}'
+    flags = [] if args.plain else ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
     with tempfile.TemporaryDirectory() as temp:
         source = Path(temp) / 'surface_fence.cpp'
         source.write_text('\n'.join(['#include "surface_fence_fixture.h"', *display]))
         binary = source.with_suffix('')
         subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-Wall', '-Wextra', '-Werror',
-                        '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                        '-I', Path(__file__).resolve().parent, source, '-o', binary], check=True)
+                        *flags, '-I', Path(__file__).resolve().parent, source, '-o', binary], check=True)
         return subprocess.run([binary]).returncode
 
 

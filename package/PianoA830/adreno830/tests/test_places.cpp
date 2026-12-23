@@ -232,7 +232,7 @@ struct Shell {
     }
     IOReturn submitJob(Connection &c,uint64_t handle,uint64_t iova,uint32_t *fence)
     {
-        NativeAdrenoAbiSubmit request{};
+        NativeAdrenoSubmitCommands request{};
         request.buffer_count=1;request.buffers[0]={handle,iova,1024};
         NativeAdrenoAbiSubmitReply reply{};
         std::unique_lock<std::mutex> own(c.lock);
@@ -304,7 +304,7 @@ static unsigned randomOrder()
     const auto work=[&](Client &c) {
         uint32_t fence=0;
         for(;;) {
-            NativeAdrenoAbiSubmit request{};
+            NativeAdrenoSubmitCommands request{};
             request.buffer_count=1;request.buffers[0]={c.handle,c.iova,1024};
             NativeAdrenoAbiSubmitReply reply{};
             const IOReturn status=c.connection.box->core.submit(&request,&reply,&ringClock);

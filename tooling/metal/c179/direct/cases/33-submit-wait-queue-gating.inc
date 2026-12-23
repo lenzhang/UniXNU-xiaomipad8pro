@@ -103,30 +103,6 @@ id<MTLSharedEvent> makeForeignSharedEvent()
     return [cls new];
 }
 
-struct WorkerGate {
-    dispatch_semaphore_t entered = dispatch_semaphore_create(0);
-    dispatch_semaphore_t release = dispatch_semaphore_create(0);
-};
-
-void encodeDeallocatorGate(id<MTLDevice> device, id<MTLCommandBuffer> cb, std::shared_ptr<WorkerGate> gate)
-{
-    const size_t page = getpagesize();
-    void* pages = mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    require(pages != MAP_FAILED, "dm33 mmap gate buffer");
-    @autoreleasepool {
-        auto buf = [device newBufferWithBytesNoCopy:pages length:page options:shared
-            deallocator:^(void* addr, NSUInteger len) {
-                dispatch_semaphore_signal(gate->entered);
-                dispatch_semaphore_wait(gate->release, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
-                munmap(addr, len);
-            }];
-        require(buf != nil, "dm33 create noCopy gate buffer");
-        auto blit = [cb blitCommandEncoder];
-        [blit fillBuffer:buf range:NSMakeRange(0, 64) value:0x5a];
-        [blit endEncoding];
-    }
-}
-
 id<MTLTexture> makeRenderTarget(id<MTLDevice> device)
 {
     auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -202,9 +178,9 @@ void testDeadEnqueueHole(id<MTLDevice> device, id<MTLTexture> target)
     id<MTLCommandQueue> holdQ = [device newCommandQueue];
     id<MTLCommandQueue> q = [device newCommandQueue];
 
-    auto holdGate = std::make_shared<WorkerGate>();
+    auto holdGate = std::make_shared<HostEncodeGate>();
     id<MTLCommandBuffer> holder = [holdQ commandBuffer];
-    encodeDeallocatorGate(device, holder, holdGate);
+    encodeHostWorkerGate(holder, *holdGate);
     [holder commit];
     require(dispatch_semaphore_wait(holdGate->entered, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0,
             "dm33 holdQ did not pause worker for dead-hole test");
@@ -240,18 +216,18 @@ void testOutOfOrderEnqueueCommit(id<MTLDevice> device, id<MTLTexture> target)
 {
     id<MTLCommandQueue> q = [device newCommandQueue];
 
-    auto b0Gate = std::make_shared<WorkerGate>();
+    auto b0Gate = std::make_shared<HostEncodeGate>();
     id<MTLCommandBuffer> b0 = [q commandBuffer];
     [b0 enqueue];
-    encodeDeallocatorGate(device, b0, b0Gate);
+    encodeHostWorkerGate(b0, *b0Gate);
 
-    auto b1Gate = std::make_shared<WorkerGate>();
+    auto b1Gate = std::make_shared<HostEncodeGate>();
     id<MTLCommandBuffer> b1 = [q commandBuffer];
-    encodeDeallocatorGate(device, b1, b1Gate);
+    encodeHostWorkerGate(b1, *b1Gate);
     // Commit b1 while b0 is still an uncommitted enqueue hole ahead of it.
     [b1 commit];
 
-    // Now commit b0 out of order. b0 runs and pauses in its deallocator while b1 stays pending.
+    // Now commit b0 out of order. b0 runs and pauses in an encode task while b1 stays pending.
     [b0 commit];
     require(dispatch_semaphore_wait(b0Gate->entered, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0,
             "dm33 out-of-order b0 did not start");
@@ -273,7 +249,7 @@ void testOutOfOrderEnqueueCommit(id<MTLDevice> device, id<MTLTexture> target)
         require(false, "dm33 b2 returned early behind out-of-order b0/b1 (b1 inherited gatedAhead)");
     }
 
-    // b0 finished; b1 is now running and paused in its deallocator.
+    // b0 submitted; b1 is now running and paused in an encode task.
     require(dispatch_semaphore_wait(b1Gate->entered, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0,
             "dm33 out-of-order b1 did not start");
     if (waitB2.returned.load(std::memory_order_acquire)) {
@@ -321,12 +297,12 @@ void testTransientCrossProcessEvent(id<MTLDevice> device, id<MTLTexture> target)
     id<MTLSharedEvent> extEv1 = makeForeignSharedEvent();
     id<MTLSharedEvent> extEv2 = makeForeignSharedEvent();
 
-    auto b1Gate = std::make_shared<WorkerGate>();
+    auto b1Gate = std::make_shared<HostEncodeGate>();
     id<MTLCommandBuffer> b1 = [q commandBuffer];
     [b1 encodeWaitForEvent:extEv1 value:1];
     encodeRenderPass(b1, target);
     [b1 encodeWaitForEvent:extEv2 value:1];
-    encodeDeallocatorGate(device, b1, b1Gate);
+    encodeHostWorkerGate(b1, *b1Gate);
     [b1 commit];
 
     // Drain an independent queue so worker has parked b1 on extEv1.
@@ -334,9 +310,9 @@ void testTransientCrossProcessEvent(id<MTLDevice> device, id<MTLTexture> target)
     require(b1.status == MTLCommandBufferStatusScheduled, "dm33 b1 did not park on extEv1");
 
     // While extEv1 is closed, a follower committed via commitAndWaitUntilSubmitted must NOT deadlock.
-    auto b2Gate = std::make_shared<WorkerGate>();
+    auto b2Gate = std::make_shared<HostEncodeGate>();
     id<MTLCommandBuffer> b2 = [q commandBuffer];
-    encodeDeallocatorGate(device, b2, b2Gate);
+    encodeHostWorkerGate(b2, *b2Gate);
     const auto tClosed1 = std::chrono::steady_clock::now();
     require(submitToFIFO(b2), "dm33 b2 while extEv1 closed rejected");
     require(std::chrono::steady_clock::now() - tClosed1 < std::chrono::milliseconds(200),

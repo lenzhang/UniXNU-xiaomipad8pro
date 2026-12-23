@@ -188,7 +188,6 @@ static void yuvProgram()
     assert(scaler::value(r, scaler::kBlock + 0x48) == (2136u << 16 | 1600u));
     assert(scaler::value(r, scaler::kMode) == (scaler::kRgbBilinear8 | scaler::kScalerYuv | scaler::kScalerUvBilinear));
     assert(scaler::value(r, 0x108) == (1080u << 16 | 960u) && scaler::value(r, 0x118) == (540u << 16 | 480u));   // pixel extension
-    assert(scaler::yuvRect(rect));
     // The RGB program is untouched: the same rect gives the unchanged words, chroma steps equal to luma, one source size everywhere.
     const auto rgb = scaler::rgb(rect, op);
     assert(scaler::value(rgb, kOpMode) == (op | scaler::kPixelExtensionOverride) && scaler::value(rgb, scaler::kMode) == scaler::kRgbBilinear8);

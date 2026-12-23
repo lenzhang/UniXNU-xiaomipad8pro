@@ -30,6 +30,7 @@ struct DirectHostStats {
     // primary, and blits counts jobs with a copy. passes counts all graphics
     // primaries and batchedJobs counts jobs that ran several.
     unsigned renderJobs = 0, passes = 0, batchedJobs = 0;
+    unsigned retireWaiters = 0, retireWakeups = 0, retirePolls = 0;
     uint32_t fragmentDescriptor[7]{};
     // CPU locks of an IOSurface that waited for a submitted job writing one of its imports.
     unsigned surfaceLockWaits = 0;
@@ -49,7 +50,7 @@ struct DirectHostFenceEvent {
 
 enum class DirectHostMode : unsigned {
     native, scanout, legacy, timeout, hold_fence, single_slot, two_slot, benchmark, no_rt, coherent_benchmark,
-    timeout_once, offline, discard_first_compute, stage1_window
+    timeout_once, offline, discard_first_compute, stage1_window, retire_event
 };
 enum class DirectHostOp : unsigned { compute = 1, blit = 2, render = 3 };
 
@@ -104,6 +105,8 @@ extern "C" void piano_phase3_host_offer(const void*, uint64_t, uint64_t, uint32_
 extern "C" bool piano_phase3_host_second_open_refused();
 extern "C" bool piano_phase3_host_wait_for_fence();
 extern "C" void piano_phase3_host_release_fence();
+extern "C" bool piano_phase3_host_release_waiting_fence();
+extern "C" bool piano_phase3_host_interrupt_fence_wait(int status);
 extern "C" void piano_phase3_host_enable_display_holds();
 extern "C" bool piano_phase3_host_swap_fence(uint64_t* fence, uint64_t timeoutMs);
 // As above for a swap submitted at submittedAt (mach time); false also when the swap is dropped.

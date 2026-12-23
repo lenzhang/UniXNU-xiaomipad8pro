@@ -133,7 +133,7 @@ IOReturn A830Cp::attach(const A830CpIo *io,NativeAdrenoRing *ring,const A830CpSm
 {
     if(attached_)return kIOReturnBusy;
     if(!io || !io->write32 || !io->read32 || !io->barrier || !io->sleep_us || !io->now_us || !ring ||
-        (io->lock==nullptr)!=(io->unlock==nullptr) || (smmu && (!smmu->lpacRoute || !smmu->recordSticky)))return kIOReturnBadArgument;
+        (io->lock==nullptr)!=(io->unlock==nullptr) || (smmu && !smmu->lpacRoute))return kIOReturnBadArgument;
     io_=*io;
     if(!io_.delay_us)io_.delay_us=io_.sleep_us;
     smmu_=smmu?*smmu:A830CpSmmu{};
@@ -549,12 +549,11 @@ IOReturn A830Cp::startCp(uint64_t pwrup_iova,uint32_t *fence)
     if(ring_->writeIndex())   /* CP_ME_INIT must be the first packet the SQE fetches */
         return fail(A830CpStepSqeStart,A830ReasonUnexpectedState,A8XX_CP_RB_WPTR,ring_->writeIndex(),0,kIOReturnNotReady);
     /* The only functional gate before the SQE starts in the design: the LPAC stream is routed (a missing route parks BR/BV at
-     * SQE PC 0xE3/0x4A). Sticky SMMU fault status is recorded, never a precondition. */
+     * SQE PC 0xE3/0x4A). */
     if(smmu_.lpacRoute) {
         uint32_t readback=0;
         const IOReturn route=smmu_.lpacRoute(smmu_.cookie,&readback);
         record_.lpac_route=readback;
-        smmu_.recordSticky(smmu_.cookie);
         if(route)return fail(A830CpStepLpacRoute,A830ReasonSmmuRoute,0,readback,A830_SMMU_S2CR_TRANS_NSH(A830_SMMU_CB_GPU),route);
     }
     /* annibale (9.7 steps 5-6; section 14 row 32): sGFSR before the SQE start and again after its barrier; a bit already set

@@ -26,6 +26,15 @@ constexpr bool consecutive(uint64_t now, uint64_t last, uint64_t nominal)
     return delta >= nominal - nominal / 8 && delta <= nominal + nominal / 8;
 }
 
+// Reserve time to arm DMA4 before the next edge. A missing or stale IRQ
+// sample means there is no safe interval in which to hold a position.
+constexpr uint64_t cursorDeadline(uint64_t now, uint64_t edge, uint64_t period, uint64_t lead)
+{
+    if (!edge || now < edge || period <= lead || now - edge >= period - lead)
+        return 0;
+    return edge + period - lead;
+}
+
 struct VblankPhase {
     static constexpr unsigned kSpanFrames = 64;
     static constexpr unsigned kIdleFrames = 2;

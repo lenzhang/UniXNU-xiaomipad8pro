@@ -8,23 +8,11 @@ namespace dm36Fixture {
 
 void pauseWorkerForMs(id<MTLDevice> device, int ms, dispatch_semaphore_t entered)
 {
-    id<MTLCommandQueue> holdQ = [device newCommandQueue];
-    id<MTLCommandBuffer> holder = [holdQ commandBuffer];
-    const size_t page = getpagesize();
-    void* pages = mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    require(pages != MAP_FAILED, "dm36 mmap worker pause");
-    @autoreleasepool {
-        auto buf = [device newBufferWithBytesNoCopy:pages length:page options:shared
-            deallocator:^(void* addr, NSUInteger len) {
-                dispatch_semaphore_signal(entered);
-                usleep(useconds_t(ms) * 1000u);
-                munmap(addr, len);
-            }];
-        require(buf != nil, "dm36 noCopy pause buffer");
-        auto blit = [holder blitCommandEncoder];
-        [blit fillBuffer:buf range:NSMakeRange(0, 64) value:0x11];
-        [blit endEncoding];
-    }
+    auto holder = [[device newCommandQueue] commandBuffer];
+    encodeHostTask(holder, ^{
+        dispatch_semaphore_signal(entered);
+        usleep(useconds_t(ms) * 1000u);
+    });
     [holder commit];
 }
 

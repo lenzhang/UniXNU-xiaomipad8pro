@@ -564,7 +564,7 @@ static NSDictionary *ring_json(const FtRingLog *log, const FtRingReport *r, int 
                 w->stalls_gt_50_ms, panel.frame_delta[0], panel.frame_delta[1], panel.frame_delta[2], panel.frame_delta[3],
                 panel.reference_line, panel.line_spread);
     } else {
-        fprintf(stderr, "panel flip ring unavailable (%s, errno %d): boot with piano-dpu-flip-ring=1\n", ringName, _ringError);
+        fprintf(stderr, "panel flip ring unavailable (%s, errno %d)\n", ringName, _ringError);
     }
     if (presented.intervals) {
         fprintf(stderr, "presented %.3f Hz (%.3f Hz over full window), %zu distinct, %llu estimated missed vsyncs, "

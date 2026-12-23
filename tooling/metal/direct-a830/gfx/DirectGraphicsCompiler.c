@@ -44,6 +44,16 @@ gfx_ir3_compile_rdunlock(void)
     pthread_rwlock_unlock(&g_gfx_ir3_compile_rwlock);
 }
 
+struct ir3_compiler *
+gfx_ir3_compiler_create(const struct fd_dev_id *id, const struct fd_dev_info *info,
+                       const struct ir3_compiler_options *options)
+{
+    gfx_ir3_compile_rdlock();
+    struct ir3_compiler *compiler = ir3_compiler_create(NULL, id, info, options);
+    gfx_ir3_compile_rdunlock();
+    return compiler;
+}
+
 struct gfx_native_stage {
     struct ir3_shader *shader;
     struct ir3_shader_variant *variant;
@@ -613,7 +623,7 @@ compile_native(const struct gfx_air_stage *const air[2], unsigned stages,
         .storage_16bit = native->info.props.storage_16bit,
         .storage_8bit = native->info.props.storage_8bit,
     };
-    native->compiler = ir3_compiler_create(NULL, &native->id, &native->info, &compiler_options);
+    native->compiler = gfx_ir3_compiler_create(&native->id, &native->info, &compiler_options);
     if (!native->compiler) {
         *error = "ir3 compiler allocation failed";
         glsl_type_singleton_decref();
@@ -631,7 +641,7 @@ compile_native(const struct gfx_air_stage *const air[2], unsigned stages,
         saved_debug = ir3_shader_debug;
         ir3_shader_debug = saved_debug | IR3_DBG_NOPREAMBLE | IR3_DBG_NOUBOOPT;
     } else {
-        pthread_rwlock_rdlock(&g_gfx_ir3_compile_rwlock);
+        gfx_ir3_compile_rdlock();
     }
 
     for (unsigned i = 0; i < ARRAY_SIZE(native->stages); ++i) {
@@ -733,6 +743,24 @@ gfx_free_native(struct gfx_native *native)
 }
 
 const struct fd_dev_info *gfx_device(const struct gfx_native *native) { return &native->info; }
+
+size_t
+gfx_native_bytes(const struct gfx_native *native)
+{
+    size_t bytes = sizeof(*native) + sizeof(*native->compiler);
+    for (unsigned i = 0; i < ARRAY_SIZE(native->stages); ++i) {
+        const struct gfx_native_stage *stage = &native->stages[i];
+        if (stage->shader)
+            bytes += sizeof(*stage->shader) + sizeof(*stage->shader->nir);
+        if (stage->variant) {
+            bytes += sizeof(*stage->variant) + stage->variant->info.size;
+            const struct ir3_shader_variant *bin = stage->variant->binning;
+            if (bin)
+                bytes += sizeof(*bin) + bin->info.size;
+        }
+    }
+    return bytes;
+}
 
 const struct ir3_shader_variant *
 gfx_vertex(const struct gfx_native *native, int binning)

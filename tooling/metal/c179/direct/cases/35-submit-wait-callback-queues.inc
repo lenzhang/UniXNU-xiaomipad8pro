@@ -7,36 +7,6 @@
 
 namespace dm35Fixture {
 
-struct WorkerGate {
-    dispatch_semaphore_t entered = dispatch_semaphore_create(0);
-    dispatch_semaphore_t release = dispatch_semaphore_create(0);
-};
-
-id<MTLCommandBuffer> pauseWorker(id<MTLDevice> device, const std::shared_ptr<WorkerGate>& gate)
-{
-    id<MTLCommandQueue> holdQ = [device newCommandQueue];
-    id<MTLCommandBuffer> holder = [holdQ commandBuffer];
-    const size_t page = getpagesize();
-    void* pages = mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    require(pages != MAP_FAILED, "dm35 mmap worker gate");
-    @autoreleasepool {
-        auto buf = [device newBufferWithBytesNoCopy:pages length:page options:shared
-            deallocator:^(void* addr, NSUInteger len) {
-                dispatch_semaphore_signal(gate->entered);
-                dispatch_semaphore_wait(gate->release, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
-                munmap(addr, len);
-            }];
-        require(buf != nil, "dm35 noCopy worker gate");
-        auto blit = [holder blitCommandEncoder];
-        [blit fillBuffer:buf range:NSMakeRange(0, 64) value:0x77];
-        [blit endEncoding];
-    }
-    [holder commit];
-    require(dispatch_semaphore_wait(gate->entered, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0,
-            "dm35 worker did not pause in holder deallocator");
-    return holder;
-}
-
 id<MTLTexture> makeRenderTarget(id<MTLDevice> device)
 {
     auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -84,8 +54,8 @@ void testCallbacksQueueDoesNotStall(id<MTLDevice> device, id<MTLTexture> target)
     require(dispatch_semaphore_wait(h0Entered, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0,
             "dm35 callbacks H0 did not start");
 
-    auto workerGate = std::make_shared<WorkerGate>();
-    id<MTLCommandBuffer> holder = pauseWorker(device, workerGate);
+    auto workerGate = std::make_shared<HostEncodeGate>();
+    id<MTLCommandBuffer> holder = pauseHostEncodeWorker(device, *workerGate);
 
     dispatch_semaphore_signal(proceedH0);
     const bool unstalled =
@@ -138,8 +108,8 @@ void testCustomCompletionQueueDoesNotStall(id<MTLDevice> device, id<MTLTexture> 
     require(dispatch_semaphore_wait(h0Entered, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0,
             "dm35 custom completion queue H0 did not start");
 
-    auto workerGate = std::make_shared<WorkerGate>();
-    id<MTLCommandBuffer> holder = pauseWorker(device, workerGate);
+    auto workerGate = std::make_shared<HostEncodeGate>();
+    id<MTLCommandBuffer> holder = pauseHostEncodeWorker(device, *workerGate);
 
     dispatch_semaphore_signal(proceedH0);
     const bool unstalled =
@@ -226,8 +196,8 @@ void testPresentationQueueDoesNotStall(id<MTLDevice> device, id<MTLTexture> targ
     require(dispatch_semaphore_wait(presEntered, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0,
             "dm35 presentation callback did not start");
 
-    auto workerGate = std::make_shared<WorkerGate>();
-    id<MTLCommandBuffer> holder = pauseWorker(device, workerGate);
+    auto workerGate = std::make_shared<HostEncodeGate>();
+    id<MTLCommandBuffer> holder = pauseHostEncodeWorker(device, *workerGate);
 
     dispatch_semaphore_signal(proceedPres);
     const bool unstalled =
@@ -252,8 +222,8 @@ void testPresentationQueueDoesNotStall(id<MTLDevice> device, id<MTLTexture> targ
 
 void testNormalCallerStillWaits(id<MTLDevice> device, id<MTLTexture> target)
 {
-    auto workerGate = std::make_shared<WorkerGate>();
-    id<MTLCommandBuffer> holder = pauseWorker(device, workerGate);
+    auto workerGate = std::make_shared<HostEncodeGate>();
+    id<MTLCommandBuffer> holder = pauseHostEncodeWorker(device, *workerGate);
 
     id<MTLCommandQueue> q = [device newCommandQueue];
     const unsigned rendersBefore = readStats().renders;

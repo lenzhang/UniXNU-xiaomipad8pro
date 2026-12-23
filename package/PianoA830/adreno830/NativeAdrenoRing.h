@@ -32,8 +32,6 @@ struct NativeAdrenoRingIo {
     int (*fence_status)(void *,int clear,uint32_t *status);
     /* Optional: busy-wait between fenced WPTR retries (IODelay); without it the retries follow each other directly. */
     void (*delay_us)(void *,uint32_t us);
-    /* Doorbell observer. Successful fenced commits publish their issued fence first. */
-    void (*published)(void *,uint32_t priorCompleted,bool fenced)=nullptr;
 };
 struct NativeAdrenoRingCache {
     void *cookie;
@@ -122,6 +120,14 @@ enum : uint32_t {
     NativeAdrenoRingWptrDelayUs = 10,        /* KGSL GMU_CORE_WAKEUP_DELAY_US */
     NativeAdrenoRingFenceBvOffset = 12       /* msm_rbmemptrs.bv_fence */
 };
+struct NativeAdrenoSurfaceFenceTable;
+struct NativeAdrenoSurfaceWrites {
+    NativeAdrenoSurfaceFenceTable *table;
+    const uint64_t *pages;
+    uint32_t count;
+    bool complete;
+};
+
 class NativeAdrenoRing final {
     NativeAdrenoRingIo io_{};
     NativeAdrenoRingCache cache_{};
@@ -151,7 +157,7 @@ class NativeAdrenoRing final {
     uint32_t extraWords(bool framed,bool reset,bool barrier) const;
     /* replay (nonzero, framed only): the submission takes that issued fence again, behind fence after; the numbering does not move. */
     IOReturn submitWords(const uint32_t *words,size_t word_count,uint32_t *fence,int kind,uint32_t source,uint32_t replay=0,
-        uint32_t after=0,bool barrier=false);
+        uint32_t after=0,bool barrier=false,const NativeAdrenoSurfaceWrites *writes=nullptr);
     NativeAdrenoRingFence poll(uint32_t fence,const NativeAdrenoRingClock *,uint32_t timeout_us,uint32_t *observed,bool retire);
     void noteCompleted(uint32_t value);
 public:
@@ -193,7 +199,8 @@ public:
     /* User command buffers: Linux a7xx_submit() framing (BR/BV threads, CCU invalidates, BV timestamp, BR wait) and, on a
      * context change, the A8XX context entry of a6xx_set_pagetable() with both SRAM init writes and the 0x19F wait. source
      * (NativeAdrenoRingSourceRender or External) changes no word: it only goes to the stamp, for the queue meter's attribution. */
-    IOReturn submitFramed(const uint32_t *words,size_t word_count,uint32_t *fence,uint32_t source=NativeAdrenoRingSourceExternal,bool barrier=false);
+    IOReturn submitFramed(const uint32_t *words,size_t word_count,uint32_t *fence,uint32_t source=NativeAdrenoRingSourceExternal,
+        bool barrier=false,const NativeAdrenoSurfaceWrites *writes=nullptr);
     /* Packets without a timestamp fence (CP_ME_INIT, CP_SET_SECURE_MODE: KGSL/Linux spin on RPTR == WPTR instead). wptr
      * receives the new write index, which the CP has consumed everything at when CP_RB_RPTR equals it (A830Cp::waitIdle). */
     IOReturn submitRaw(const uint32_t *words,size_t word_count,uint32_t *wptr);

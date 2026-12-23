@@ -1,22 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include "GmemPass.hpp"
+#include "../DirectLrzPm4.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <initializer_list>
-
-#include "fd6_hw.h"
-#include "freedreno_pm4.h"
-
-struct fd_reg_pair {
-    uint32_t reg;
-    uint64_t value;
-    bool is_address;
-};
-
-#define TU_CS_H // Pack raw addresses into the generated register fields.
-#include "a6xx-pack.xml.h"
-#undef TU_CS_H
 
 namespace piano::a830::tiler {
 namespace {
@@ -92,6 +80,8 @@ public:
         words[count_word] = uint32_t(words.size() - count_word - 1);
     }
 
+    size_t size() const { return words.size(); }
+
 private:
     std::vector<uint32_t>& words;
 };
@@ -165,6 +155,8 @@ BuildError validate_resources(const Pass& pass, const Plan& plan, const Resource
         accesses.push_back({{resources.vsc.iova, vsc->bytes}, true});
         accesses.push_back({{resources.vsc_overflow.iova, vsc_overflow_bytes}, true});
     }
+    if (resources.lrz.bytes)
+        accesses.push_back({resources.lrz, true});
     for (uint32_t id = 0; id < plan.planes.size(); ++id) {
         const auto& att = attachment(pass, id);
         if (!att)
@@ -257,14 +249,23 @@ void begin_pass(Writer& out)
 
 // tu6_emit_bin_size, tu6_emit_zs and tu6_emit_mrt. The draw IB owns
 // shader, sample-mask and raster state, while these registers define GMEM.
-void set_bin_mode(Writer& out, const Plan& plan, a6xx_render_mode mode)
+void set_bin_mode(Writer& out, const Plan& plan, a6xx_render_mode mode,
+                  bool use_lrz, std::vector<lrz::Patch>& patches)
 {
     const auto w = plan.tile_width, h = plan.tile_height;
-    out.reg(GRAS_SC_BIN_CNTL(A8XX, .binw = w, .binh = h, .render_mode = mode,
-                             .force_lrz_write_dis = true, .buffers_location = BUFFERS_IN_GMEM,
-                             .force_lrz_dis = true));
-    out.reg(RB_CNTL(A8XX, .binw = w, .binh = h, .render_mode = mode,
-                    .force_lrz_write_dis = true, .buffers_location = BUFFERS_IN_GMEM));
+    const auto mask = mode == RENDERING_PASS && plan.hw_binning ?
+        LRZ_FEEDBACK_EARLY_Z_OR_EARLY_Z_LATE_Z : LRZ_FEEDBACK_EARLY_Z_LATE_Z;
+    const auto gras = GRAS_SC_BIN_CNTL(A8XX, .binw = w, .binh = h, .render_mode = mode,
+                                      .force_lrz_write_dis = true, .buffers_location = BUFFERS_IN_GMEM,
+                                      .force_lrz_dis = true);
+    const auto rb = RB_CNTL(A8XX, .binw = w, .binh = h, .render_mode = mode,
+                           .force_lrz_write_dis = true, .buffers_location = BUFFERS_IN_GMEM);
+    lrz::mode_register(out, patches, use_lrz, gras,
+                      GRAS_SC_BIN_CNTL(A8XX, .binw = w, .binh = h, .render_mode = mode,
+                                      .buffers_location = BUFFERS_IN_GMEM, .lrz_feedback_zmode_mask = mask));
+    lrz::mode_register(out, patches, use_lrz, rb,
+                      RB_CNTL(A8XX, .binw = w, .binh = h, .render_mode = mode,
+                              .buffers_location = BUFFERS_IN_GMEM, .lrz_feedback_zmode_mask = mask));
     out.reg(TPL1_BIN_SIZE(A8XX, .binw = w, .binh = h));
     out.reg(TPL1_A2D_BIN_SIZE(A8XX, .binw = w, .binh = h));
     out.reg(SP_BIN_SIZE(A8XX, .binw = w, .binh = h));
@@ -286,6 +287,8 @@ void set_attachments(Writer& out, const Pass& pass, const Plan& plan)
                                     .color_sint = info.numeric == tex::Numeric::Sint,
                                     .color_uint = info.numeric == tex::Numeric::Uint));
         out.reg(RB_MRT_GMEM_DIMENSION_REG(A8XX, i, .width = w, .height = h));
+        if (i == 0)
+            out.reg(GRAS_LRZ_MRT_BUFFER_INFO_0(A8XX, .color_format = a6xx_format(info.rb)));
     }
     const auto depth_format = !pass.depth ? (pass.stencil ? DEPTH6_32 : DEPTH6_NONE) :
         pass.depth->format == Format::Depth16 ? DEPTH6_16 :
@@ -381,10 +384,10 @@ void select_visibility_stream(Writer& out, uint64_t overflow, uint64_t visibilit
 // tu6_emit_binning_pass and tu6_tile_render_begin, with concurrent binning
 // disabled. BV still advances its count before BR reads visibility.
 void binning_pass(Writer& out, const Pass& pass, const Plan& plan,
-                  const Resources& resources, const VscLayout& vsc)
+                  const Resources& resources, const VscLayout& vsc, std::vector<lrz::Patch>& patches)
 {
     vsc_bases(out, resources.vsc.iova, vsc);
-    set_bin_mode(out, plan, BINNING_PASS);
+    set_bin_mode(out, plan, BINNING_PASS, resources.lrz.bytes != 0, patches);
     set_scissor(out, {0, 0, pass.width, pass.height});
     out.marker(RM6_BIN_VISIBILITY);
     out.packet(CP_SET_VISIBILITY_OVERRIDE, {1});
@@ -440,10 +443,11 @@ void binning_pass(Writer& out, const Pass& pass, const Plan& plan,
 
 // tu6_emit_tile_select. Edge-pipe rows use the edge pipe's actual width.
 void select_tile(Writer& out, const Plan& plan, Rect tile, uint32_t tile_x, uint32_t tile_y,
-                 const VscLayout* vsc, uint32_t& pipe, uint32_t& slot)
+                 const VscLayout* vsc, uint32_t& pipe, uint32_t& slot,
+                 bool use_lrz, std::vector<lrz::Patch>& patches)
 {
     out.marker(RM6_BIN_RENDER_START, true);
-    set_bin_mode(out, plan, RENDERING_PASS);
+    set_bin_mode(out, plan, RENDERING_PASS, use_lrz, patches);
     out.reg(A6XX_VFD_RENDER_MODE(.render_mode = RENDERING_PASS));
     set_scissor(out, tile);
     set_window(out, tile_x * plan.tile_width, tile_y * plan.tile_height);
@@ -663,6 +667,16 @@ CommandStream build(const Pass& pass, const Resources& resources)
         return result;
 
     const auto vsc = vsc_layout(resources.draw_pitch, resources.prim_pitch);
+    std::optional<lrz::Layout> lrz_layout;
+    if (resources.lrz.bytes || resources.lrz.iova) {
+        lrz_layout = lrz::layout(pass.width, pass.height, pass.samples, pass.layers);
+        if (!lrz_layout || !pass.depth || !lrz::can_clear(*pass.depth) ||
+            !valid_range(resources.lrz, 256) ||
+            resources.lrz.bytes < lrz_layout->total_bytes) {
+            result.error = BuildError::InvalidSurface;
+            return result;
+        }
+    }
     result.error = validate_resources(pass, *layout, resources, vsc);
     if (result.error != BuildError::None)
         return result;
@@ -670,11 +684,19 @@ CommandStream build(const Pass& pass, const Resources& resources)
     Writer out(result.words);
     out.packet(CP_THREAD_CONTROL, {CP_SET_THREAD_BR | CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE});
     result.thread_select_words = result.words.size();
+    lrz::disable(out);
     begin_pass(out);
+    if (lrz_layout) {
+        const auto start = out.size();
+        const auto mrt0 = pass.colors[0] ? a6xx_format(format_info(pass.colors[0]->format).rb) : FMT6_NONE;
+        out.reg(GRAS_LRZ_MRT_BUFFER_INFO_0(A8XX, .color_format = mrt0));
+        lrz::clear(out, pass, resources.lrz.iova, *lrz_layout);
+        lrz::skip_when_disabled(result.lrz_patches, start, out.size());
+    }
     const bool drawless = !resources.draw_ib.bytes;
     const bool binned = layout->hw_binning;
     if (binned)
-        binning_pass(out, pass, *layout, resources, *vsc);
+        binning_pass(out, pass, *layout, resources, *vsc, result.lrz_patches);
     set_attachments(out, pass, *layout);
 
     for (uint32_t y = 0; y < layout->tiles_y; ++y) {
@@ -685,10 +707,16 @@ CommandStream build(const Pass& pass, const Resources& resources)
             if (!region.width || !region.height)
                 continue;
             uint32_t pipe = 0, slot = 0;
-            select_tile(out, *layout, region, x, y, binned ? &*vsc : nullptr, pipe, slot);
+            select_tile(out, *layout, region, x, y, binned ? &*vsc : nullptr, pipe, slot,
+                        lrz_layout.has_value(), result.lrz_patches);
             const auto loads = transfer_tile(out, pass, *layout, region, TilePhase::Load, drawless, binned, pipe, slot, result);
             out.event(CCU_RESOLVE_CLEAN);
             out.packet(CP_WAIT_FOR_IDLE);
+            if (lrz_layout) {
+                const auto start = out.size();
+                lrz::buffer(out, pass, resources.lrz.iova, *lrz_layout);
+                lrz::skip_when_disabled(result.lrz_patches, start, out.size());
+            }
             out.call(resources.draw_ib);
             if (binned) {
                 const auto valid = out.begin_visibility_test(vsc_valid_bit);
@@ -709,6 +737,11 @@ CommandStream build(const Pass& pass, const Resources& resources)
                 return result;
             }
         }
+    }
+    if (lrz_layout) {
+        const auto start = out.size();
+        lrz::flush(out, pass, resources.lrz.iova, *lrz_layout);
+        lrz::skip_when_disabled(result.lrz_patches, start, out.size());
     }
     // tu6_tile_render_end. Ring framing and the fence remain the caller's.
     out.packet(CP_EVENT_WRITE7, {CP_EVENT_WRITE7_0_EVENT(DUMMY_EVENT) |

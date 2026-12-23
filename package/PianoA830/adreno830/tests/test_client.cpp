@@ -124,8 +124,8 @@ static int call(void *cookie,uint32_t method,const void *input,size_t input_size
     size_t size=input_size;
     if(w->corrupt_input && size)size-=1;
     NativeAdrenoPinTable pins;
-    if(method==NativeAdrenoMethodSubmitPins)
-        if(const auto prepared=pins.prepare(input,size,nullptr,*w->submit,w->core->capacity()))return prepared;
+    if(method==NativeAdrenoMethodSubmitJob)
+        if(const auto prepared=pins.prepare(input,size,*w->submit,w->core->capacity()))return prepared;
     const IOReturn status=w->core->dispatch(method,input,size,output,output_size,w->clock,&pins);
     if(!status && w->corrupt_version && method==NativeAdrenoMethodQuery &&
         output && output_size==sizeof(NativeAdrenoAbiParams))

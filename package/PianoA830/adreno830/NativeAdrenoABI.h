@@ -8,11 +8,12 @@
 
 /* Versioned kernel/user-client wire ABI for the native Adreno driver. This is
  * NOT the Metal, IOKit or Turnip ABI and it does not describe an ioctl. The
- * IOKit service will copy exactly these fixed-size records across its external
- * methods. All fields are little endian; both participants are ARM64.
- * Submit carries executable IBs plus a separately copied table of BO handles. */
+ * IOKit service will copy exactly these records across its external methods; all
+ * are fixed-size except SubmitJob's. All fields are little endian; both participants are ARM64.
+ * SubmitJob is one variable-length record (header, executable IBs, access manifest, BO handles to pin) copied in once, with the
+ * job's transient charge in its header. */
 enum {
-    NativeAdrenoAbiVersion = 5,        /* 5: BoImport names the IOSurface (4: SubmitPins) */
+    NativeAdrenoAbiVersion = 6,        /* 6: the one variable-length SubmitJob with pins and transient charge (5: BoImport names the IOSurface) */
     NativeAdrenoPluginOpenType = (NativeAdrenoAbiVersion << 16) | 0x4147,
     NativeAdrenoAbiMaxBuffers = 128,   /* a frame's IBs in one submission (Turnip splits a larger one) */
     NativeAdrenoAbiMaxBoBytesShift = 28, /* 256MiB per object */
@@ -35,17 +36,17 @@ enum {
     NativeAdrenoMethodNote = 18,
     NativeAdrenoMethodGetSurfaceGen = 20,
     NativeAdrenoMethodBoSetPurgeable = 21,
-    NativeAdrenoMethodSubmitPins = 22,
+    NativeAdrenoMethodGetTransientInfo = 22,
+    NativeAdrenoMethodSubmitJob = 23,
     NativeAdrenoAbiMaxPins = 16384,    /* 128 KiB snapshot, plus at most 128 executable BOs */
-    NativeAdrenoAbiMaxManifestAccesses = 40,
-    NativeAdrenoAbiMaxManifestLegacyAccesses = 60,
+    NativeAdrenoAbiMaxAccesses = 60,   /* access manifest entries in one SubmitJob */
     NativeAdrenoAbiMetadataBytes = 64,
     NativeAdrenoAbiMaxQueues = 8
 };
 /* Every binary built on this header (the kernel collection's PianoA830 and the Turnip KMD) carries this string; tooling/k27/
  * check-gpu-abi-match.py reads it from both and refuses an image whose pair differs. Not read by any code. Keep the number equal to
  * NativeAdrenoAbiVersion above (the check refuses a header where they differ). */
-static const char NativeAdrenoAbiMarker[] __attribute__((used)) = "piano-a830-uc-abi=5";
+static const char NativeAdrenoAbiMarker[] __attribute__((used)) = "piano-a830-uc-abi=6";
 struct NativeAdrenoAbiParams {
     uint32_t abi_version;
     uint32_t input_bits;          /* GPU VA bits below 2^input_bits */
@@ -123,29 +124,33 @@ struct NativeAdrenoAbiSubmitBuffer {
     uint64_t iova;
     uint64_t bytes;               /* 4-byte multiple, dword count = bytes/4 */
 };
-struct NativeAdrenoAbiSubmit {
+/* SubmitJob (method 23) is this header followed, packed in this order, by buffer_count NativeAdrenoAbiSubmitBuffer (the executable
+ * IBs), access_count NativeAdrenoAbiSubmitAccess (the access manifest) and pin_count uint64_t BO handles (the pin table). The record
+ * is exactly NativeAdrenoAbiSubmitJobBytes(buffer_count, access_count, pin_count) bytes; any other size is refused. A record of up to
+ * NativeAdrenoAbiInbandSubmitJobBytes travels in band after the 8-byte tunnel header; a larger one goes out of line (IOKit's
+ * structure input descriptor, the same tunnel header in front). Every pinned handle must identify a mapped BO of this connection;
+ * repeats and executable BOs in the table are allowed. The job holds every BO it names (IBs and pins) until it retires.
+ * transient_bytes is charged against the ring-wide overlap budget (GetTransientInfo) from the ring commit until the job retires;
+ * it may not exceed the distinct bytes of the BOs the job holds. A zero access_count requests conservative surface tracking. */
+struct NativeAdrenoAbiSubmitJob {
     uint32_t buffer_count;        /* 1..NativeAdrenoAbiMaxBuffers */
-    uint32_t pin_count;           /* number of uint64_t entries at pin_handles */
+    uint32_t access_count;        /* 0..NativeAdrenoAbiMaxAccesses */
+    uint32_t pin_count;           /* 0..the Query pin limit (NativeAdrenoParamsPinLimit*) */
+    uint32_t manifest_flags;      /* NativeAdrenoManifestFlag* */
     uint64_t queue;               /* open queue; 0 is created by open() */
     uint64_t wait_fence;          /* zero or an earlier fence of this client */
-    uint64_t wait_timeout_ns;     /* used only when wait_fence is nonzero */
-    NativeAdrenoAbiSubmitBuffer buffers[NativeAdrenoAbiMaxBuffers];
+    uint64_t transient_bytes;     /* the job's temporary BO bytes (the ring-wide overlap charge) */
+    uint64_t manifest_seq;        /* the client's own sequence, for its trace; not read by the kernel */
 };
 enum {
     NativeAdrenoManifestFlagHasManifest   = 1u << 0,
     NativeAdrenoManifestFlagComplete      = 1u << 1,
-    NativeAdrenoManifestFlagHasCpuTags    = 1u << 2,
-    NativeAdrenoManifestFlagKnownMask     = 0x0000ff07u,
+    NativeAdrenoManifestFlagKnownMask     = 0x0000ff03u,
     NativeAdrenoManifestReasonShift       = 8,
     NativeAdrenoManifestReasonMask        = 0xffu,
     NativeAdrenoAccessFlagRead            = 1u << 30,
     NativeAdrenoAccessFlagWrite           = 1u << 31,
     NativeAdrenoAccessPageCountMask       = 0x3fffffffu
-};
-struct NativeAdrenoAbiSubmitAccessLegacy {
-    uint64_t handle;
-    uint32_t offset_pages;
-    uint32_t pages_and_flags;
 };
 struct NativeAdrenoAbiSubmitAccess {
     uint64_t handle;
@@ -153,21 +158,31 @@ struct NativeAdrenoAbiSubmitAccess {
     uint32_t pages_and_flags;
     uint64_t cpu_tag;
 };
-struct NativeAdrenoAbiSubmitManifest {
-    struct NativeAdrenoAbiSubmit base;
-    uint32_t manifest_flags;
-    uint32_t access_count;
-    uint64_t manifest_seq;
-    /* With HasCpuTags clear, these same 960 bytes contain up to 60 legacy entries. */
-    struct NativeAdrenoAbiSubmitAccess accesses[NativeAdrenoAbiMaxManifestAccesses];
+enum {
+    NativeAdrenoAbiSubmitJobHeaderBytes = 48,
+    NativeAdrenoAbiInbandSubmitJobBytes = 4096 - 8,   /* XNU's in-band structure input (io_struct_inband_t) less the tunnel header */
+    NativeAdrenoAbiMaxSubmitJobBytes = 48 + 24 * NativeAdrenoAbiMaxBuffers + 24 * NativeAdrenoAbiMaxAccesses + 8 * NativeAdrenoAbiMaxPins
 };
-/* pin_handles addresses base.pin_count uint64_t BO handles in the calling task.
- * Every handle must identify a mapped BO of this connection. Repeats and
- * executable BOs in the table are allowed. A zero count ignores the pointer.
- * A zeroed manifest requests conservative surface tracking. */
-struct NativeAdrenoAbiSubmitPins {
-    struct NativeAdrenoAbiSubmitManifest commands;
-    uint64_t pin_handles;
+/* Bytes of a SubmitJob record with these counts (no overflow for any 32-bit counts). */
+#ifdef __cplusplus
+constexpr
+#endif
+static inline uint64_t NativeAdrenoAbiSubmitJobBytes(uint32_t buffer_count, uint32_t access_count, uint32_t pin_count)
+{
+    return (uint64_t)NativeAdrenoAbiSubmitJobHeaderBytes + 24ull * buffer_count + 24ull * access_count + 8ull * pin_count;
+}
+enum {
+    NativeAdrenoPressureNormal = 0,
+    NativeAdrenoPressureWarning = 1,
+    NativeAdrenoPressureUrgent = 2,
+    NativeAdrenoPressureCritical = 3
+};
+/* GetTransientInfo (method 22, no input): the overlap budget the next SubmitJob is admitted against. */
+struct NativeAdrenoAbiTransientInfo {
+    uint64_t overlap_bytes;       /* ring-wide budget at current pressure */
+    uint64_t inflight_bytes;      /* ring-wide charge, including a sole oversized job */
+    uint32_t job_slots;           /* current limit for this connection */
+    uint32_t pressure;            /* NativeAdrenoPressure* */
 };
 struct NativeAdrenoAbiSurfaceGenQuery {
     uint64_t handle;
@@ -254,15 +269,17 @@ static_assert(sizeof(NativeAdrenoAbiPriority) == 8 && __builtin_offsetof(NativeA
               "ABI priority layout");
 static_assert(sizeof(NativeAdrenoAbiNote) == 128 && __builtin_offsetof(NativeAdrenoAbiNote, words) == 8,
               "ABI note layout");
-static_assert(sizeof(NativeAdrenoAbiSubmitAccessLegacy) == 16 && sizeof(NativeAdrenoAbiSubmitAccess) == 24 &&
-              __builtin_offsetof(NativeAdrenoAbiSubmitAccess, cpu_tag) == 16, "ABI manifest access layout");
-static_assert(sizeof(NativeAdrenoAbiSubmitAccessLegacy) * NativeAdrenoAbiMaxManifestLegacyAccesses ==
-              sizeof(NativeAdrenoAbiSubmitAccess) * NativeAdrenoAbiMaxManifestAccesses, "manifest payload parity");
-static_assert(sizeof(NativeAdrenoAbiSubmitManifest) == 4080 &&
-              __builtin_offsetof(NativeAdrenoAbiSubmitManifest, manifest_flags) == 3104 &&
-              __builtin_offsetof(NativeAdrenoAbiSubmitManifest, accesses) == 3120, "submit command and access layout");
-static_assert(sizeof(NativeAdrenoAbiSubmitPins) == 4088 &&
-              __builtin_offsetof(NativeAdrenoAbiSubmitPins, pin_handles) == 4080, "ABI submit layout");
+static_assert(sizeof(NativeAdrenoAbiSubmitAccess) == 24 && __builtin_offsetof(NativeAdrenoAbiSubmitAccess, cpu_tag) == 16,
+              "ABI manifest access layout");
+static_assert(sizeof(NativeAdrenoAbiSubmitJob) == NativeAdrenoAbiSubmitJobHeaderBytes &&
+              __builtin_offsetof(NativeAdrenoAbiSubmitJob, pin_count) == 8 &&
+              __builtin_offsetof(NativeAdrenoAbiSubmitJob, queue) == 16 &&
+              __builtin_offsetof(NativeAdrenoAbiSubmitJob, transient_bytes) == 32 &&
+              __builtin_offsetof(NativeAdrenoAbiSubmitJob, manifest_seq) == 40, "ABI submit header layout");
+static_assert(NativeAdrenoAbiMaxSubmitJobBytes == 135632 &&
+              NativeAdrenoAbiSubmitJobBytes(NativeAdrenoAbiMaxBuffers, NativeAdrenoAbiMaxAccesses, NativeAdrenoAbiMaxPins) ==
+              NativeAdrenoAbiMaxSubmitJobBytes, "largest SubmitJob record");
+static_assert(sizeof(NativeAdrenoAbiTransientInfo) == 24, "ABI transient info layout");
 static_assert(NativeAdrenoAbiMaxPins <= (NativeAdrenoParamsPinLimitMask >> NativeAdrenoParamsPinLimitShift),
               "Query pin limit fits flags");
 static_assert(sizeof(NativeAdrenoAbiSurfaceGenQuery) == 8 && sizeof(NativeAdrenoAbiSurfaceGenReply) == 8,
@@ -273,7 +290,6 @@ static_assert(sizeof(NativeAdrenoAbiBoAlloc) == 16, "ABI alloc layout");
 static_assert(sizeof(NativeAdrenoAbiBoMap) == 32, "ABI map layout");
 static_assert(sizeof(NativeAdrenoAbiBoImport) == 24, "ABI import layout");
 static_assert(sizeof(NativeAdrenoAbiSubmitBuffer) == 24, "ABI buffer layout");
-static_assert(sizeof(NativeAdrenoAbiSubmit) == 32 + 24 * NativeAdrenoAbiMaxBuffers, "executable IB list layout");
 static_assert(sizeof(NativeAdrenoAbiBoCpuMap) == 8, "ABI cpu map layout");
 static_assert(sizeof(NativeAdrenoAbiBoCpuMapReply) == 16, "ABI cpu map reply layout");
 static_assert(sizeof(NativeAdrenoAbiBoCpuUnmap) == 16, "ABI cpu unmap layout");
@@ -283,5 +299,73 @@ static_assert(sizeof(NativeAdrenoAbiMetadata) == 80, "ABI metadata layout");
 static_assert(sizeof(NativeAdrenoAbiWaitFence) == 16, "ABI wait layout");
 static_assert(sizeof(NativeAdrenoAbiTimestamp) == 8, "ABI timestamp layout");
 static_assert(sizeof(NativeAdrenoAbiStatus) == 16, "ABI status layout");
+#endif
+#if defined(__cplusplus)
+/* A submit's fixed parts as the client stages them and as the kernel decodes them (not a wire record: SubmitJob packs only the used
+ * entries, see NativeAdrenoAbiSubmitJob). */
+struct NativeAdrenoSubmitCommands {
+    uint32_t buffer_count;
+    uint32_t access_count;
+    uint32_t manifest_flags;
+    uint32_t reserved;
+    uint64_t queue;
+    uint64_t wait_fence;
+    uint64_t manifest_seq;
+    NativeAdrenoAbiSubmitBuffer buffers[NativeAdrenoAbiMaxBuffers];
+    NativeAdrenoAbiSubmitAccess accesses[NativeAdrenoAbiMaxAccesses];
+};
+/* Packs one SubmitJob record into out[0, capacity): the header, the used buffers and accesses, then the pins. Returns its bytes, or 0
+ * when a count is out of range or the record does not fit. */
+static inline uint64_t NativeAdrenoEncodeSubmitJob(const NativeAdrenoSubmitCommands &commands, const uint64_t *pins,
+                                                   uint32_t pin_count, uint64_t transient_bytes, void *out, uint64_t capacity)
+{
+    if (!commands.buffer_count || commands.buffer_count > NativeAdrenoAbiMaxBuffers ||
+        commands.access_count > NativeAdrenoAbiMaxAccesses || pin_count > NativeAdrenoAbiMaxPins || (pin_count && !pins))
+        return 0;
+    const uint64_t bytes = NativeAdrenoAbiSubmitJobBytes(commands.buffer_count, commands.access_count, pin_count);
+    if (bytes > capacity)
+        return 0;
+    const NativeAdrenoAbiSubmitJob head{commands.buffer_count, commands.access_count, pin_count, commands.manifest_flags,
+                                        commands.queue, commands.wait_fence, transient_bytes, commands.manifest_seq};
+    uint8_t *at = static_cast<uint8_t *>(out);
+    __builtin_memcpy(at, &head, sizeof(head));
+    at += sizeof(head);
+    __builtin_memcpy(at, commands.buffers, commands.buffer_count * sizeof(NativeAdrenoAbiSubmitBuffer));
+    at += commands.buffer_count * sizeof(NativeAdrenoAbiSubmitBuffer);
+    __builtin_memcpy(at, commands.accesses, commands.access_count * sizeof(NativeAdrenoAbiSubmitAccess));
+    at += commands.access_count * sizeof(NativeAdrenoAbiSubmitAccess);
+    if (pin_count)
+        __builtin_memcpy(at, pins, pin_count * sizeof(uint64_t));
+    return bytes;
+}
+/* The record's header and the offset of its pin table, after checking that size is exactly what its counts say. */
+static inline bool NativeAdrenoSubmitJobLayout(const void *in, uint64_t size, NativeAdrenoAbiSubmitJob &head, uint64_t &pins_offset)
+{
+    if (!in || size < sizeof(NativeAdrenoAbiSubmitJob))
+        return false;
+    __builtin_memcpy(&head, in, sizeof(head));
+    if (!head.buffer_count || head.buffer_count > NativeAdrenoAbiMaxBuffers || head.access_count > NativeAdrenoAbiMaxAccesses ||
+        head.pin_count > NativeAdrenoAbiMaxPins ||
+        size != NativeAdrenoAbiSubmitJobBytes(head.buffer_count, head.access_count, head.pin_count))
+        return false;
+    pins_offset = size - uint64_t(head.pin_count) * sizeof(uint64_t);
+    return true;
+}
+/* Unpacks a record that NativeAdrenoSubmitJobLayout accepted: header fields, buffers and accesses into commands (unused entries
+ * zero); the pins stay at pins_offset in the record. */
+static inline void NativeAdrenoDecodeSubmitJob(const void *in, const NativeAdrenoAbiSubmitJob &head, NativeAdrenoSubmitCommands &commands)
+{
+    commands = NativeAdrenoSubmitCommands{};
+    commands.buffer_count = head.buffer_count;
+    commands.access_count = head.access_count;
+    commands.manifest_flags = head.manifest_flags;
+    commands.queue = head.queue;
+    commands.wait_fence = head.wait_fence;
+    commands.manifest_seq = head.manifest_seq;
+    const uint8_t *at = static_cast<const uint8_t *>(in) + sizeof(head);
+    __builtin_memcpy(commands.buffers, at, head.buffer_count * sizeof(NativeAdrenoAbiSubmitBuffer));
+    at += head.buffer_count * sizeof(NativeAdrenoAbiSubmitBuffer);
+    __builtin_memcpy(commands.accesses, at, head.access_count * sizeof(NativeAdrenoAbiSubmitAccess));
+}
 #endif
 #endif

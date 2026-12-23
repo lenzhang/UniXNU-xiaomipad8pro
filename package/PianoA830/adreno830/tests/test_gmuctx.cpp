@@ -46,6 +46,7 @@ int main()
     {
         model.boot(101,0x2,false);step_count=0;
         Adreno830Status status{};A830SmmuHostPlatform host;A830Smmu smmu;surveyed(smmu,host,&status);
+        CHECK(smmu.attachIrqs()==2);
         GmuMemory memory{};
         NativeAdrenoGmuContext context;
         NativeAdrenoGmuContextReport report;
@@ -74,6 +75,7 @@ int main()
         const NativeAdrenoGmuContextConfig config{smmu.programmer(),2,3,smmu.gmuStream().slot,5,0,nullptr,nullptr};
         CHECK(context.bringUp(config,nullptr,&report)==kIOReturnSuccess && report.spans==0);
         CHECK(model.at(0x800+16)==0x80000005 && model.at(0xC00+16)==0x302 && model.at(0x800+4)==0x80000123);
+        CHECK(report.program.got.sctlr==0x127 && model.at(cb2)==0x127);   /* no SPI registered for this bank */
         ++cases;
     }
     /* A context write the hypervisor drops (TCR) stops the Program step: step 0x207 named, the bank left off, the stream

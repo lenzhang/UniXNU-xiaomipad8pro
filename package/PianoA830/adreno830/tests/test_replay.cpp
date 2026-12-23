@@ -74,7 +74,6 @@ struct CpPeer {
 };
 static CpPeer cp;
 static uint64_t clockUs=0;
-static A830Smmu *faultPoll;
 static int cwrite(void *c,uint32_t reg,uint32_t v)
 {
     CHECK(c==&cp && reg<cp.regs.size());
@@ -90,8 +89,7 @@ static uint64_t cnow(void *c) {CHECK(c==&cp);return clockUs;}
 static int cidle(void *c) {CHECK(c==&cp);clockUs+=1000;return 0;}
 static uint32_t ringmem[8192],fencemem[1024];
 static uint32_t replayStore[NativeAdrenoSubmitReplayStoreWords];   /* the publish shell's heap store (native_adreno_publish) */
-static NativeAdrenoRingIo ringio{&cp,cwrite,cread,cbarrier,nullptr,nullptr,nullptr,
-    [](void *,uint32_t priorCompleted,bool fenced) {if(faultPoll)faultPoll->kickGpuPoll(priorCompleted,fenced);}};
+static NativeAdrenoRingIo ringio{&cp,cwrite,cread,cbarrier,nullptr,nullptr,nullptr};
 static NativeAdrenoRingCache ringcache{&cp,cpublish,cacquire};
 static NativeAdrenoRingClock ringclock{&cp,cnow,cidle};
 enum : uint64_t {RingIova=0x100000,MemptrsIova=0x108000,BufferIova=0x800000};
@@ -292,8 +290,41 @@ static const A830RecoveryOps kReplayOps={nullptr,opFailInflightW,opGateW,gRecove
     readPipeW,snapshotW,opPlanW,opReplayW,nullptr,nullptr,nullptr,nullptr,
     [](void *) {return W->submit.hasCancelledJobs();}};
 
+struct ReplaySmmuCx {
+    A830SmmuModel model;
+    A830SmmuHostPlatform irq;
+    A830Smmu smmu;
+
+    static IOReturn powerOff(void *context,uint32_t *warnings)
+    {
+        auto &cx=*static_cast<ReplaySmmuCx *>(context);
+        cx.smmu.suspendFaults();
+        CHECK(!cx.irq.lines[0].enabled && !cx.irq.lines[1].enabled && cx.model.terminate_resumes==1);
+        cx.model.powered=false;
+        cx.irq.deliverPending(710);
+        cx.irq.deliverPending(712);
+        return opPowerOff(nullptr,warnings);
+    }
+    static IOReturn powerOn(void *context)
+    {
+        auto &cx=*static_cast<ReplaySmmuCx *>(context);
+        CHECK(!cx.model.powered && !cx.irq.lines[0].enabled && !cx.irq.lines[1].enabled);
+        cx.model.boot(51);
+        return opPowerOn(nullptr);
+    }
+    static IOReturn restore(void *context)
+    {
+        auto &cx=*static_cast<ReplaySmmuCx *>(context);
+        CHECK(!cx.irq.lines[0].enabled && !cx.irq.lines[1].enabled);
+        cx.irq.deliverPending(710);  // A pending primary callback must ignore the cold register contents.
+        cx.irq.deliverPending(712);
+        CHECK(cx.smmu.irqCount(0)==0 && cx.smmu.irqCount(2)==0);
+        return opSmmu(nullptr)?kIOReturnIOError:cx.smmu.restore();
+    }
+};
+
 /* A fresh world: WindowServer (range 0, context 5), the hog (range 3, context 8), the innocent bench (range 7, context 9). */
-static void boot(bool replay=true,uint32_t watchdogMs=A830InstalledWatchdogMs,bool canCollapseCx=false)
+static void boot(bool replay=true,uint32_t watchdogMs=A830InstalledWatchdogMs,ReplaySmmuCx *cx=nullptr)
 {
     resetAll();
     bvIbs={};
@@ -303,7 +334,13 @@ static void boot(bool replay=true,uint32_t watchdogMs=A830InstalledWatchdogMs,bo
     gShell=Shell{};
     gShell.names[WS]=kRenderServer;gShell.names[HOG]="PianoGpuHog";gShell.names[BENCH]="PianoGpuBench";
     A830PowerOps ops=powerOps();
-    if(canCollapseCx)ops.prepareCxCollapse=[](void *) {return gOps.hit("prepareCxCollapse");};
+    if(cx) {
+        ops.context=cx;
+        ops.prepareCxCollapse=[](void *) {return gOps.hit("prepareCxCollapse");};
+        ops.cxPowerOn=ReplaySmmuCx::powerOn;
+        ops.cxPowerOff=ReplaySmmuCx::powerOff;
+        ops.smmuRestore=ReplaySmmuCx::restore;
+    }
     CHECK(gPower.init(A830PowerConfig{},gIo,gPowerEnv,ops)==kIOReturnSuccess);
     A830RecoveryConfig config;config.replay=replay;config.watchdogLimitMs=watchdogMs;
     CHECK(gRecovery.init(config,gIo,gPowerEnv,ops,kReplayOps,&gPower)==kIOReturnSuccess);
@@ -421,7 +458,7 @@ static void testReplay()
      * the fence signal and the interrupt restore, before the gate opens. */
     std::vector<std::string> ops;
     for(const auto &c:gOps.calls)if(c!="readPipe")ops.push_back(c);
-    const std::vector<std::string> expected={"gate:1","snapshot","gmuForceOff","plan","gmuStart","cpStart","secureResume","irq:3f:on",
+    const std::vector<std::string> expected={"gate:1","snapshot","gmuForceOff","plan","gmuStart","cpStart","secureResume","irq:27:on",
                                              "fenceSignal","irqRestore","replay","gate:0"};
     CHECK(ops==expected && gShell.begins==0 && gShell.beginsReplay==1);
     CHECK(gOps.fence==f2 && fencemem[1]==f2 && fencemem[3]==f2);
@@ -1114,7 +1151,20 @@ static void testDailyLine()
 
 static void testDailyColdRecovery()
 {
-    boot(true,2000,true);
+    auto cx=std::make_unique<ReplaySmmuCx>();
+    boot(true,2000,cx.get());
+    cx->model.boot(50);
+    auto config=A830SmmuBoardConfig(cx->model,cx->irq,&adreno830_status);
+    config.platform.fences=[](void *,uint32_t *completed,uint32_t *issued) {
+        *completed=fencemem[1];*issued=W->ring.lastSubmitted();
+    };
+    A830Smmu &smmu=cx->smmu;
+    CHECK(!smmu.init(config) && !smmu.survey(nullptr) && !smmu.resetBank(0) && !smmu.resetBank(2) && smmu.attachIrqs()==2);
+    for(const auto route:{smmu.gmuStream(),smmu.gpuStream()}) {
+        const ArmSmmu4KContextImage image{0x1f300,1,0x80803520,0x38011,0xff44,0,0x1167,0,
+                                         uint64_t(route.cb+1)<<48|0x9a000000,0};
+        CHECK(!smmu.claimStream(route) && !smmu.programContext(route.cb,image,0x303,0,nullptr) && !smmu.routeStream(route));
+    }
     gUnsafeExits=0;
     gRecovery.qualification(unsafeExit,nullptr);
     gRecovery.qualificationR3b();
@@ -1123,9 +1173,20 @@ static void testDailyColdRecovery()
     complete(done,0);
     const uint64_t wsBefore=gShell.faults(WS);
     gOps.fail["gmuForceOff"]=kIOReturnIOError;   // pad1's logged force-off result
+    cx->model.stallFault(0,2,0x10002000,0);
+    cx->model.fault(2,8,0x60003000,5);
     gRecovery.report(A830FaultWatchdog,0);
     CHECK(gRecovery.runPending()==kIOReturnSuccess && !gRecovery.lost());
     CHECK(gOps.count("cxPowerOff")==1 && gOps.count("cxPowerOn")==1 && gOps.lastArgs.cxLost);
+    CHECK(cx->irq.lines[0].enabled && cx->irq.lines[1].enabled && smmu.routesIntact());
+    std::vector<A830SmmuFault> faults;
+    CHECK(smmu.drainFaults([](void *out,const A830SmmuFault &fault) {
+        static_cast<std::vector<A830SmmuFault> *>(out)->push_back(fault);
+    },&faults)==2);
+    CHECK(faults[0].terminated && faults[0].polled && faults[0].far==0x10002000 &&
+          faults[0].completed==done && faults[0].issued==innocent);
+    CHECK(faults[1].cb==2 && faults[1].polled && faults[1].sid==5 && faults[1].far==0x60003000);
+    CHECK(smmu.watchdogFaultCount(0)==1 && smmu.watchdogFaultCount(2)==1 && !adreno830_status.irq_off);
     CHECK(fencemem[1]==stalled && gRecovery.stats().jobsReplayed==1 && gRecovery.stats().recoveries==1);
     CHECK(gShell.faults(HOG)==1 && gShell.faults(WS)==wsBefore && gShell.open("New client")==kIOReturnSuccess && !gUnsafeExits);
     complete(innocent,wptr());
@@ -1136,51 +1197,73 @@ static void testDailyColdRecovery()
 static void testPriorityRecoveryAndSlumber()
 {
     boot();
-    using Dispatch=NativeAdrenoDispatch;
+    using Dispatch=NativeAdrenoDispatch<NativeAdrenoSubmitJobs>;
     Dispatch queue;
-    int app=0,compositor=0;
-    Dispatch::Request hung{&app},display{&compositor},ordinary{&app};
+    int app=0,compositor=0,bench=0,other=0;
+    constexpr unsigned PeerRange=8;
+    Dispatch::Connection hog{&app},ws{&compositor},peer{&bench},secondPeer{&other};
+    for(auto *connection:{&hog,&peer,&secondPeer})connection->service.add(200);
+    Dispatch::Request hung{&hog},display{&ws},ordinary{&peer},second{&secondPeer};
     queue.setOwner(&compositor);
+    auto untimed=[](uint32_t,bool) {return Dispatch::Timing{};};
+    auto append=[&](Dispatch::Request &request) {queue.append(request,clockUs,[](auto *) {});};
     auto publish=[&](Dispatch::Request &request,uint32_t range) {
-        uint32_t blocked=0;
-        CHECK(queue.select(request,fencemem[1],blocked)==Dispatch::Publish);
+        queue.retire(fencemem[1],untimed);
+        CHECK(queue.select(request)==Dispatch::Publish);
         CHECK(gPower.acquire()==kIOReturnSuccess && gPower.phase()==A830PowerActive);
         const uint32_t seq=submitJob(range);
         gPower.release();
-        queue.finish(seq,false);
+        queue.finish(seq,false,clockUs);
         return seq;
     };
-    queue.append(hung);
+    append(hung);
     CHECK(publish(hung,HOG)==1);
-    queue.append(ordinary);
-    queue.append(display);
+    append(ordinary);
+    append(display);
     CHECK(publish(display,WS)==2);
-    queue.append(display);
-    CHECK(gPower.holders()==0 && W->submit.outstanding()==2 && W->ring.lastSubmitted()==2);
+    CHECK(publish(ordinary,BENCH)==3);
+    append(second);
+    CHECK(publish(second,PeerRange)==4 && queue.depth()==3 && queue.outstandingUs()==600);
+    append(ordinary);
+    append(display);
+    CHECK(gPower.holders()==0 && W->submit.outstanding()==4 && W->ring.lastSubmitted()==4);
     CHECK(gPower.enterSlumber(A830SlumberFull)==kIOReturnBusy && gPower.phase()==A830PowerActive);
 
     // Only published work belongs to recovery. The parked jobs acquire
-    // fresh fences and follow the replayed display job on the same ring.
+    // fresh fences and follow the replayed display and ordinary jobs.
+    queue.pause();
     gRecovery.report(A830FaultWatchdog,0);
     CHECK(gRecovery.runPending()==kIOReturnSuccess && !gRecovery.lost());
-    CHECK(fencemem[1]==1 && W->ring.lastSubmitted()==2 && gRecovery.stats().jobsReplayed==1);
+    CHECK(fencemem[1]==1 && W->ring.lastSubmitted()==4 && gRecovery.stats().jobsReplayed==3);
+    queue.resume(fencemem[1]);
+    CHECK(queue.depth()==2 && queue.outstandingUs()==400);
+    const uint32_t displayEnd=checkFramed(0,true,1,2,1);
+    const uint32_t benchEnd=checkFramed(displayEnd,true,1,3,2);
+    CHECK(wptr()==checkFramed(benchEnd,true,1,4,3));
     CHECK(W->submit.wait(1,&ringclock,0)==NativeAdrenoAbiFenceDiscarded);
     CHECK(W->submit.wait(2,&ringclock,0)==kIOReturnTimeout);
-    CHECK(queue.pending() && gPower.holders()==0);
-    complete(2,wptr());
-    CHECK(W->submit.wait(2,&ringclock,0)==kIOReturnSuccess && W->submit.outstanding()==0);
+    CHECK(queue.next()==&display && gPower.holders()==0);
+    complete(2,displayEnd);
+    CHECK(queue.retire(fencemem[1],untimed) && queue.depth()==2 && queue.outstandingUs()==400);
+    CHECK(W->submit.wait(2,&ringclock,0)==kIOReturnSuccess && W->submit.wait(3,&ringclock,0)==kIOReturnTimeout);
+    complete(3,benchEnd);
+    CHECK(queue.retire(fencemem[1],untimed) && queue.depth()==1 && queue.outstandingUs()==200);
+    CHECK(W->submit.wait(3,&ringclock,0)==kIOReturnSuccess && W->submit.wait(4,&ringclock,0)==kIOReturnTimeout);
+    complete(4,wptr());
+    CHECK(queue.retire(fencemem[1],untimed) && queue.depth()==0 && queue.outstandingUs()==0);
+    CHECK(W->submit.wait(4,&ringclock,0)==kIOReturnSuccess && W->submit.outstanding()==0);
 
     // The pending software work carries neither a power holder nor DMA
     // references. It survives collapse and the winner wakes before WPTR.
     gHw.at(A830PowerWinGpu,G(A8XX_RBBM_STATUS))=0;
     CHECK(gPower.enterSlumber(A830SlumberFull)==kIOReturnSuccess && gPower.phase()==A830PowerSlumber);
-    CHECK(publish(display,WS)==3 && gOps.count("cpStart")==2);
-    CHECK(publish(ordinary,BENCH)==4 && !queue.pending());
-    complete(3,0);
-    CHECK(W->submit.wait(3,&ringclock,0)==kIOReturnSuccess);
-    CHECK(W->submit.wait(4,&ringclock,0)==kIOReturnTimeout);
-    complete(4,wptr());
-    CHECK(W->submit.wait(4,&ringclock,0)==kIOReturnSuccess);
+    CHECK(publish(display,WS)==5 && gOps.count("cpStart")==2);
+    CHECK(publish(ordinary,BENCH)==6 && !queue.next());
+    complete(5,0);
+    CHECK(W->submit.wait(5,&ringclock,0)==kIOReturnSuccess);
+    CHECK(W->submit.wait(6,&ringclock,0)==kIOReturnTimeout);
+    complete(6,wptr());
+    CHECK(W->submit.wait(6,&ringclock,0)==kIOReturnSuccess);
     CHECK(!W->submit.outstanding() && !gPower.holders());
     std::puts("PASS: mixed dispatch queue survives hang/replay and full slumber, with fresh in-order fences after wake");
 }
@@ -1200,38 +1283,39 @@ static void testTerminateThenRecover()
         *completed=fencemem[1];
         *issued=W->ring.lastSubmitted();
     };
-    config.platform.schedule_gpu_poll=A830SmmuHostPlatform::schedule;
-    config.platform.cancel_gpu_poll=A830SmmuHostPlatform::cancel;
     CHECK(!smmu.init(config) && !smmu.survey(nullptr));
-    CHECK(!smmu.resetBank(0) && !smmu.resetBank(2) && !smmu.attachIrqs());
+    CHECK(!smmu.resetBank(0) && !smmu.resetBank(2) && smmu.attachIrqs()==2);
     ArmSmmu4KContextImage image{0x1f300,1,0x80803520,0x38011,0xff44,0,0x1167,0,uint64_t(1)<<48|0x9a000000,0};
     CHECK(!smmu.programContext(0,image,0x303,0,nullptr));
     constexpr uint32_t bank=A830SmmuModel::cb(0);
     constexpr uint32_t fsr=bank+A830_SMMU_CB_FSR;
     constexpr uint64_t far=0x101003f3f8000;
     model.at(fsr)=0; // Model fault syndromes below describe transactions after bring-up.
-    CHECK((model.at(bank)&0x180)==0x100); // CFCFG clear, HUPCF set.
-    faultPoll=&smmu;
+    CHECK(model.at(bank)==0x167); // Terminate mode, HUPCF and CFIE set.
     const auto inject=[&](uint32_t fence,bool stalled) {
-        const uint64_t occurred=host.clock;
-        CHECK(host.poll_due && host.poll_due-occurred<=10000);
         if(stalled)model.stallFault(0,0x402,far,0);
         else model.fault(0,0x402,far,0);
         model.at(bank+A830_SMMU_CB_FSYNR0)=0xa0000;
         model.at(bank+A830_SMMU_CB_FSYNR1)=3;
-        host.runPoll(smmu,true);
-        CHECK(host.clock-occurred<=10000 && model.at(fsr)==0 && !model.stalled[0]);
+        CHECK(host.fire(710)==1 && model.at(fsr)==0 && !model.stalled[0]);
         A830SmmuFault seen{};
         CHECK(smmu.drainFaults([](void *out,const A830SmmuFault &fault) {
             *static_cast<A830SmmuFault *>(out)=fault;
         },&seen)==1);
-        CHECK(seen.terminated && seen.polled && seen.sampled && seen.completed!=fence && seen.issued==fence);
+        CHECK(seen.terminated && !seen.polled && seen.sampled && seen.completed!=fence && seen.issued==fence);
         CHECK(seen.cb==0 && seen.far==far && seen.fsr==(stalled?0x40000402u:0x402u));
         CHECK(seen.fsynr0==0xa0000 && seen.fsynr1==3);
         return seen;
     };
 
-    CHECK(!host.poll_due);
+    for(unsigned i=0;i<10;++i) {
+        const uint32_t frame=submitJob(WS);
+        smmu.watchdog();
+        complete(frame,wptr());
+        CHECK(!W->submit.wait(frame,&ringclock,0,&gShell.status[WS]));
+    }
+    CHECK(!smmu.watchdogFaultCount(0) && !smmu.irqCount(0));
+
     for(unsigned i=0;i<5;++i) {
         const uint32_t frame=submitJob(WS);
         const uint64_t begin=gEnv.now;
@@ -1244,10 +1328,34 @@ static void testTerminateThenRecover()
         unsigned range=NativeAdrenoNoPlace;
         CHECK(W->submit.singleInFlightContext(fault.completed,fault.issued,range)==contextOf(WS) && range==WS);
         CHECK(!gShell.faults(WS) && !gRecovery.watchdogTick(gEnv.now=begin+2000000000ull));
-        host.runPoll(smmu,true);
-        CHECK(!host.poll_due);  // Completed jobs leave no periodic wakeup.
+        smmu.watchdog();
+        CHECK(!smmu.watchdogFaultCount(0) && smmu.drainFaults(nullptr,nullptr)==0);
     }
     CHECK(smmu.bankState(0)->terminated==5 && gRecovery.recoveries()==0 && gStatus.recovering.empty());
+
+    // A silent line leaves the stalled fault latched until the slow watchdog samples it.
+    const uint32_t silent=submitJob(WS);
+    model.stallFault(0,0x2,far,0);
+    host.clock+=1000000;
+    model.on_read_cookie=&host;
+    model.on_read32=[](void *cookie,size_t at) {
+        // A racing primary IRQ declines ownership while the watchdog owns the bank.
+        if(at==fsr)CHECK(static_cast<A830SmmuHostPlatform *>(cookie)->fire(710)==1);
+    };
+    smmu.watchdog();
+    model.on_read32=nullptr;
+    CHECK(smmu.irqCount(0)==5 && smmu.watchdogFaultCount(0)==1);
+    A830SmmuFault watched{};
+    auto capture=[](void *out,const A830SmmuFault &fault) {*static_cast<A830SmmuFault *>(out)=fault;};
+    CHECK(smmu.drainFaults(capture,&watched)==1 && watched.polled && watched.firstWatchdogFault &&
+          watched.terminated && watched.issued==silent && watched.far==far);
+    CHECK(!model.at(fsr) && !model.stalled[0] && model.at(bank)==0x167 && host.lines[0].enabled);
+    CHECK(!(adreno830_status.irq_off&(A830SmmuIrqOffGpu|A830SmmuIrqOffGmu)));
+    smmu.watchdog();
+    CHECK(smmu.drainFaults(nullptr,nullptr)==0 && !gRecovery.pending());
+    complete(silent,wptr());
+    CHECK(!W->submit.wait(silent,&ringclock,0,&gShell.status[WS]));
+    std::puts("PASS: watchdog terminates and records a silent-line fault once; normal IRQ delivery can resume");
 
     uint64_t windowEnd=0;
     for(unsigned i=0;i<3;++i) {
@@ -1264,10 +1372,9 @@ static void testTerminateThenRecover()
             CHECK(gShell.plan.culprit_fence==frame && gShell.plan.culprit_context==contextOf(WS));
             CHECK(gShell.faults(WS)==i+1 && !gShell.faults(BENCH));
         }
-        if(host.poll_due)host.runPoll(smmu,i<2);
         CHECK(gRecovery.lost()==(i==2));
     }
-    CHECK(smmu.bankState(0)->terminated==8 && gRecovery.recoveries()==2 && gRecovery.lostEvents()==1);
+    CHECK(smmu.bankState(0)->terminated==9 && gRecovery.recoveries()==2 && gRecovery.lostEvents()==1);
     CHECK(!gRecovery.reviveTick(gEnv.now=windowEnd-1));
     CHECK(gRecovery.reviveTick(gEnv.now=windowEnd));
     CHECK(gRecovery.recoveries()==3 && gRecovery.recoverEvents()==4 && gRecovery.lostEvents()==1 &&
@@ -1275,54 +1382,6 @@ static void testTerminateThenRecover()
     const uint32_t frame=submitJob(WS);
     complete(frame,wptr());
     CHECK(!W->submit.wait(frame,&ringclock,0,&gShell.status[WS]));
-    host.runPoll(smmu,true);
-    CHECK(!host.poll_due);
-    const uint64_t wakes=smmu.gpuPollWakes();
-    for(unsigned i=0;i<10;++i) {
-        const uint32_t shortFrame=submitJob(WS);
-        smmu.retireGpuPoll();
-        CHECK(host.poll_due);  // The deadline stays armed while the current job is outstanding.
-        host.clock+=275+i*12;
-        complete(shortFrame,wptr());
-        smmu.retireGpuPoll();
-        if(host.poll_due)host.runPoll(smmu,true);
-        CHECK(!W->submit.wait(shortFrame,&ringclock,0,&gShell.status[WS]));
-    }
-    CHECK(smmu.gpuPollWakes()==wakes && smmu.gpuPollCancels()==10);
-    std::puts("PASS: ten short GPU jobs cancel ten delayed polls with no timer wakes");
-
-    const uint32_t terminated=submitJob(WS);
-    model.fault(0,0x402,far,0);
-    complete(terminated,wptr());
-    smmu.retireGpuPoll();
-    CHECK(!host.poll_due && model.at(fsr)==0 && smmu.gpuPollCancels()==11);
-    A830SmmuFault seen{};
-    CHECK(smmu.drainFaults([](void *out,const A830SmmuFault &fault) {
-        *static_cast<A830SmmuFault *>(out)=fault;
-    },&seen)==1 && seen.completed!=terminated && seen.issued==terminated && seen.terminated);
-    CHECK(!W->submit.wait(terminated,&ringclock,0,&gShell.status[WS]));
-    smmu.kickGpuPoll(terminated-1,true); // A fence visible before the poll request never arms the timer.
-    CHECK(!host.poll_due);
-
-    uint32_t nop[2]={};
-    CHECK(AdrenoPM4Type7(A8XX_PM4_CP_NOP,1,&nop[0])==AdrenoPM4Success);
-    uint32_t rawWptr=0;
-    CHECK(W->ring.submitRaw(nop,2,&rawWptr)==kIOReturnSuccess && host.poll_due);
-    smmu.retireGpuPoll();
-    CHECK(host.poll_due && smmu.gpuPollCancels()==11);
-    host.runPoll(smmu,true);
-    CHECK(!host.poll_due && smmu.gpuPollWakes()==wakes+1);
-
-    const uint32_t racingFrame=submitJob(WS);
-    complete(racingFrame,wptr());
-    host.uncertainPollOnCancel=&smmu; // Model the storm IRQ requiring a timer while cancellation holds the worker lock.
-    smmu.retireGpuPoll();
-    host.uncertainPollOnCancel=nullptr;
-    CHECK(host.poll_due && smmu.gpuPollCancels()==11);
-    host.runPoll(smmu,true);
-    CHECK(!host.poll_due && smmu.gpuPollWakes()==wakes+2);
-    CHECK(!W->submit.wait(racingFrame,&ringclock,0,&gShell.status[WS]));
-    faultPoll=nullptr;
     adreno830_profile_value=oldProfile;
 }
 
@@ -1421,7 +1480,7 @@ int main()
                 "fallbacks, replay failure at S6.0x18, A/B switch, client-exit cancellation and reopen, R3b daily vs strict, "
                 "10 s watchdog on both sides of fence rollover, "
                 "capped restart vote, page-fault IB and single-client attribution, 2 s watchdog bound and 1.5 s job, "
-                "5 ms SMMU poll, terminate and retire, 3 no-progress hangs and timed reopen (%u checks)\n",
+                "SMMU IRQ and slow watchdog, fault capture across CX collapse and restore, 3 no-progress hangs and timed reopen (%u checks)\n",
                 unsigned(NativeAdrenoClientHangLimit),gChecks);
     return 0;
 }

@@ -223,6 +223,10 @@ public:
      * the window's reset. Any thread, no lock; all zero before start() or without slots. */
     a830cptiming::Report cpTimingReport(uint32_t *scratch) {return timing_.Make(scratch);}
     void cpTimingReset() {timing_.Reset();}
+#ifdef ADRENO830_MACOS
+    uint64_t dispatchPublishedUs(uint32_t seq,uint64_t fallback_us) const;
+    void dispatchTiming(uint32_t seq,uint32_t &service_us,uint32_t &framing_us,uint32_t *queue_us) const;
+#endif
     void *event() {return &event_;}
     /* The device's fence (set by start(); null before): for the publish shell, the submit path and recovery. */
     static A830Fence *instance();

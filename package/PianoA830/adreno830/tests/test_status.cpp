@@ -377,10 +377,6 @@ int main()
     expectProfile(s,"GPU S5.07 GMU-HFI RUN 12ms p1");
     s.state=A830Failed;s.ioreturn=0xe00002d6;s.reg=0x3d7e070;s.value=0;s.reason=A830ReasonTimeout;
     expectProfile(s,"GPU S5.07 GMU-HFI FAIL E00002D6 3D7E070=00000000 r5 p1");
-    /* The hwsched refusal of S0 comes before the profile is accepted: reason 24, no suffix. */
-    s=blank();s.stage=A830SInputs;s.state=A830Failed;s.step=0x49;s.ioreturn=0xe00002c7;s.reg=24;s.value=1;
-    s.reason=A830ReasonUnsupported;
-    expectProfile(s,"GPU S0.49 INPUTS FAIL E00002C7 18=00000001 r24");
     s=blank();s.profile_set=1;s.profile=1;s.stage=A830SRunning;s.state=A830Done;s.mhz=342;s.busy_permille=375;s.gmu_level=3;
     s.bus_level=3;s.submits=123456;
     expectProfile(s,"GPU RUN 342M b37 g3/b3 s123456 f0 h0 p1");

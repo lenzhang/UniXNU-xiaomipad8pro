@@ -4,6 +4,8 @@
 #pragma once
 #include "../GopBootCover.h"
 #include "../GopCompose.h"
+#include "../GopFence.h"
+#include "../GopShot.h"
 #include "../GopLayerRoles.h"
 #include "../GopDirectScanout.h"
 #include "../GopDirectLeaseStats.h"
@@ -88,12 +90,13 @@ struct IOLock {};
 IOLock *gCursorPlaneLock;
 void IOLockLock(IOLock *) {}
 void IOLockUnlock(IOLock *) {}
+void IOLockWakeup(IOLock *, void *, bool) {}
 bool gEnabled = true;
 uint32_t gFlipLossless = 1;
 uint64_t gFlipWithheldUncovered = 0;
 bool cursorPlaneEnabled() { return gEnabled; }
-uint64_t mach_absolute_time() { return 1; }
 uint64_t clockUs = 10000000;
+uint64_t mach_absolute_time() { return clockUs; }
 uint64_t ticketNowUs() { return clockUs; }
 void invalidateForRead(const uint8_t *, uint64_t) {}
 constexpr int kIOReturnSuccess = 0, kIOReturnUnsupported = 1;
@@ -161,20 +164,35 @@ struct NativeGopDisplay {
     gopdirect::LeaseStats leaseStats;
     PianoDpuCursorRequest planeCursor{}, directCursor{};
     gopcompose::CursorHoldImage cursorHoldImage;
+    struct { uint64_t since = 0, deadline = 0; } pendingCursor;
+    struct { bool owed = false; } activeCursor;
+    struct { const void *glyph = nullptr; } fenceCursor;
+    bool fenceCursorNeedsDrain = false;
     gopdirect::Layer layer{};
     PianoDpuDirectRequest direct{};
     gopcompose::Job shadow{};
     gopbootcover::State bootCover;
     bool bootCoverInterrupted = false;
+    bool needStrictFence = false;
+    uint64_t acquiredFence = 0, needFence = 0, drawAt = 0;
+    bool needFenceExact = false;
+    uint64_t fenceObservedUs = 0;
+    gopfence::Source acquireSource = gopfence::Source::none;
     PianoDpuFlipRequest fallbackFlip{};
   } scratch;
   SwapState *fSwapTimeline = &scratch;
   IOLock *fCopyLock = nullptr;
+  gopcompose::Slot fSlot;
   using Job = gopcompose::Job;
   struct Mapped { IOMemoryDescriptor *memory; bool cached; };
   unsigned fCursorMode = 1;
   bool fCursorPlaneShown = false, fCursorDisplayOff = false, fRelbufInfo = false;
-  bool fDirectEnabled = false;
+  bool fDirectEnabled = false, fDpCursorYield = false;
+  enum class NativeRecovery { none, pending };
+  NativeRecovery fNativeRecovery = NativeRecovery::none;
+  bool fShotEnabled = false;
+  gopshot::CaptureState fCapture;
+  bool fScaleTerminal = false;
   uint32_t fSurfaceFormat = 0;
   uint64_t fScaledPixels = 0, fRelbufInfoLatch = 0, fLosslessFlips = 0, fCopies = 0, fCopyNs = 0;
   bool fLosslessLayoutLogged = false;
@@ -188,7 +206,6 @@ struct NativeGopDisplay {
   bool fDirectNeedsShadow = false, fDirectMayFetch = false, fDirectAwaitingBase = false;
   bool fDpuSwaps = false, fUnfinished = false;
   bool fNeedFenced = false, fFrameCovered = false;
-  uint32_t fNeedFence = 0;
   uint32_t issuedFence = 0;
   int32_t fCursorX = 0, fCursorY = 0;
   uint32_t fRefreshPolicy = gopcompose::kRefreshOff, fGpuFenceWaitMs = 0;
@@ -204,21 +221,50 @@ struct NativeGopDisplay {
   unsigned copies = 0, legacy = 0;
   enum class ScaledResult { fallback, retry, shown };
   ScaledResult runScaledJob(const Job &) { return ScaledResult::fallback; }
-  int scaleRecovery(PianoDpuScaleRecovery) { return kIOReturnUnsupported; }
+  bool cursorYieldAllowed = false;
+  int scaleRecovery(PianoDpuScaleRecovery what)
+  {
+    return what == PianoDpuScaleRecovery::cursorYieldRequested && cursorYieldAllowed
+        ? kIOReturnSuccess : kIOReturnUnsupported;
+  }
+  void testLateHandoff(bool eligible);
   bool yieldDirectToDp() { return false; }
   bool restoreScaled() { return true; }
   void dropSurfaceMap(SurfaceMap &entry) { entry = {}; }
   bool readDirectFence(pianodisplay::Fence &out) { out = producer; return true; }
+  bool panelFenceReady();
+  bool gpuAnswers = true;
+  uint64_t sequenceRetired = UINT64_MAX;
+  bool readGpuFenceSequence(uint64_t *issued, uint64_t *retired)
+  {
+    *issued = *retired = sequenceRetired;
+    return gpuAnswers;
+  }
   bool directLeaseCurrent() { return fDirectLease && gpu.leaseValid; }
   bool directProducerReady(const Job &);
   bool directSourcesCurrent(const Job &);
   void recordDirectLeaseFailure(pianodisplay::LeaseDiagnostic, IOSurface *, IOMemoryDescriptor *,
                                 const gopdirect::Surface *);
   static int directStats(sysctl_oid *, void *, int, sysctl_req *);
-  bool restoreDirect();
-  bool runDirectJob(const Job &, bool retired, bool covered, bool &flipped, bool *shown);
+  bool restoreDirect(bool keepCursor = false);
+  bool runDirectJob(const Job &, bool retired, bool covered, bool &flipped, bool *shown, bool deferFence = false);
+  bool runOrdinaryFallback(const Job &, bool retired, bool covered, bool &flipped, bool *shown, bool deferFence);
   bool runDpCursorShadow(const Job &, bool retired, bool covered);
-  bool gpuRetired(uint32_t) { return true; }
+  bool gpuRetired(uint32_t, bool = false) { return true; }
+  gopfence::Acquire waitDirectFallback(const Job &);
+  gopfence::WorkerAcquire acquireWorkerFence(const Job &, gopfence::Route);
+  unsigned ordinaryAcquires = 0, globalAcquires = 0;
+  bool ordinaryReady = true;
+  gopfence::Acquire waitJobFence(const Job &job, bool ordinary, uint64_t = 0)
+  {
+    if (fShotEnabled) assert(fCapture.check(fCapture.epoch, true) == 0);
+    clockUs += 10;
+    if (ordinary) ++ordinaryAcquires;
+    else ++globalAcquires;
+    scratch.acquiredFence = job.fence;
+    return {ordinaryReady, ordinaryReady && job.fenced};
+  }
+  bool presentationOnline() const { return true; }
   bool readGpuFences(uint32_t *submitted, uint32_t *retired)
   {
     *submitted = *retired = issuedFence;
@@ -226,12 +272,15 @@ struct NativeGopDisplay {
   }
   bool findFlipService() { return true; }
   bool clearCursorPlane() { fCursorPlaneShown = false; return true; }
-  void checkSurfaceFence(const Job &, unsigned) {}
-  bool dpuFlip(IOSurface *surface, PianoDpuFlipRequest *)
+  bool dpuFlip(IOSurface *surface, PianoDpuFlipRequest *, bool = false, bool *cursorVisible = nullptr)
   {
     assert(!dpu.lease);
     dpu.base = surface;
-    if (!surface) ++dpu.bootFlips;
+    if (!surface) {
+      ++dpu.bootFlips;
+      if (cursorVisible) *cursorVisible = dpu.visible;
+      else dpu.visible = false;
+    }
     return true;
   }
   void noteJobFence(const Job &, bool covered);
@@ -259,7 +308,7 @@ struct NativeGopDisplay {
     *overlay = {.visible = true, .x = x, .y = y, .glyph = {0, 0, int32_t(glyph->width), int32_t(glyph->height)}};
     return true;
   }
-  uint32_t callDirect(PianoDpuDirectRequest &request, PianoDpuCursorRequest *cursor = nullptr)
+  uint32_t callDirect(PianoDpuDirectRequest &request, PianoDpuCursorRequest *cursor = nullptr, bool *cursorVisible = nullptr)
   {
     if (request.flip.surface) {
       assert(request.activeSlots == 1 || request.activeSlots == 3);
@@ -277,7 +326,8 @@ struct NativeGopDisplay {
       ++dpu.directFrames;
     } else {
       ++dpu.shadowFrames;
-      dpu.visible = false;
+      if (cursorVisible) *cursorVisible = dpu.visible;
+      else dpu.visible = false;
     }
     OSSafeReleaseNULL(dpu.lease);
     dpu.lease = static_cast<OSObject *>(request.lease);
@@ -332,6 +382,7 @@ struct NativeGopDisplay {
   void invalidateCursorHoldImage();
   bool runCursorPosition(const Job &);
   void prepareCursorRetry(Job &);
+  bool cursorCanOutliveBase(const Job &);
   bool runCursorJob(const Job &job, IOSurface *base, IOSurface *glyph, const gopcompose::Overlay &o, const Rect &onPanel,
                     bool covered, bool &flipped, bool leasedBase = false, bool *uncoveredFlip = nullptr);
 };

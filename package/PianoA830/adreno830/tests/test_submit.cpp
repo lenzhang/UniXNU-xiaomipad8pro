@@ -2,6 +2,7 @@
 /* Real VM, ring and execbuf code over two software register peers (ARCHITECTURE 5.4, IMPLEMENTATION_PLAN 2.1 test_submit).
  * host-test: NativeAdrenoMemory.cpp NativeAdrenoSmmuMemory.cpp NativeAdrenoVm.cpp NativeAdrenoRing.cpp NativeAdrenoSubmit.cpp Adreno830Status.cpp */
 #include "XnuMemoryFixture.h"
+#include "NativeAdrenoABI.h"
 #include "NativeAdrenoSubmit.h"
 #include "NativeAdrenoKopt.h"
 #include "Adreno830Status.h"
@@ -431,9 +432,58 @@ static void displayLeaseBlocksIssue()
     NativeAdrenoMemory::setKopt(savedKopt);
 }
 
+static void transientOverlap()
+{
+    Path p;CHECK(exposed(p)==kIOReturnSuccess);
+    constexpr uint64_t MiB=1u<<20;
+    uint32_t pressure=NativeAdrenoPressureNormal,fence=0,retry=0;
+    const NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};
+    const auto issue=[&](uint32_t range,uint64_t bytes) {
+        return p.submit.submit(&buffer,1,range*NativeAdrenoSubmitRangeQueues,&fence,&retry,range,NativeAdrenoRingSourceExternal
+#ifdef ADRENO830_MACOS
+            ,nullptr
+#endif
+            ,nullptr,{},nullptr,nullptr,bytes);
+    };
+    const auto info=[&](bool render_server=false) {
+        NativeAdrenoAbiTransientInfo result{};
+        p.submit.transientInfo(render_server,result);
+        return result;
+    };
+    p.submit.configureTransientOverlap(100*MiB,nullptr);
+    CHECK(info().pressure==NativeAdrenoPressureCritical && !info().overlap_bytes);
+    p.submit.configureTransientOverlap(100*MiB,&pressure);
+    extSetting(5);
+    CHECK(info().job_slots==5 && info(true).job_slots==NativeAdrenoSubmitSharedJobs+1);
+    extSetting(1);
+    CHECK(info().job_slots==1);
+    extSetting(0);
+    CHECK(issue(1,48*MiB)==kIOReturnSuccess && fence==1);
+    CHECK(issue(2,48*MiB)==kIOReturnSuccess && fence==2 && info().inflight_bytes==96*MiB);
+    CHECK(issue(3,48*MiB)==NativeAdrenoSubmitRetry && !fence && retry==1 && info().inflight_bytes==96*MiB);
+    complete(1,0);
+    CHECK(issue(3,48*MiB)==kIOReturnSuccess && fence==3 && info().inflight_bytes==96*MiB);
+    pressure=NativeAdrenoPressureWarning;
+    CHECK(info().overlap_bytes==50*MiB && issue(4,4*MiB)==NativeAdrenoSubmitRetry && retry==2);
+    pressure=NativeAdrenoPressureCritical;
+    CHECK(!info().overlap_bytes && issue(4,120*MiB)==NativeAdrenoSubmitRetry && retry==2);
+    complete(3,cp.regs[0x0807]);
+    CHECK(issue(4,120*MiB)==kIOReturnSuccess && fence==4 && info().inflight_bytes==120*MiB);
+    CHECK(issue(5,MiB)==NativeAdrenoSubmitRetry && retry==4 && info().inflight_bytes==120*MiB);
+    complete(4,cp.regs[0x0807]);
+    CHECK(p.submit.retireCompleted()==kIOReturnSuccess && !info().inflight_bytes);
+    cp.fail_publish=cp.publish+1;
+    CHECK(issue(2,48*MiB)==kIOReturnIOError && p.submit.poisoned() && info().inflight_bytes==48*MiB);
+    uint32_t last=0;NativeAdrenoRanges ranges;
+    CHECK(p.ring.recover(&last)==kIOReturnSuccess && p.submit.recover(&ranges)==kIOReturnSuccess);
+    CHECK(!info().inflight_bytes && p.object.deviceReferences()==1 && p.submit.detach()==kIOReturnSuccess);
+    std::puts("PASS: shared transient overlap, pressure, sole submission, and recovery accounting");
+}
+
 int main()
 {
     displayLeaseBlocksIssue();
+    transientOverlap();
     unsigned cases=0;
     /* One validated indirect-buffer submission: exact ring words, one WPTR write, a job reference, no SMMU access, no cache
      * maintenance, no TLB invalidation (ARCHITECTURE 5.4). */

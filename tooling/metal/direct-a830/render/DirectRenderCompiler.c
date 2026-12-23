@@ -88,7 +88,7 @@ restore(const void *bytes, size_t length)
         .storage_16bit = native->info.props.storage_16bit,
         .storage_8bit = native->info.props.storage_8bit,
     };
-    native->compiler = ir3_compiler_create(NULL, &native->id, &native->info, &options);
+    native->compiler = gfx_ir3_compiler_create(&native->id, &native->info, &options);
     if (!native->compiler) {
         glsl_type_singleton_decref();
         free(native);

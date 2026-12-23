@@ -192,27 +192,24 @@ struct Process {
     enum Manifest {Complete,Incomplete,Absent};
     IOReturn trySubmit(std::initializer_list<Use> uses,Manifest manifest,uint32_t *fence)
     {
-        NativeAdrenoAbiSubmitPins wire{};
-        auto &commands=wire.commands;
-        commands.base.buffer_count=1;
-        commands.base.buffers[0]={ib,base,16};
+        NativeAdrenoSubmitCommands commands{};
+        commands.buffer_count=1;
+        commands.buffers[0]={ib,base,16};
         uint64_t pins[16];
-        auto *payload=reinterpret_cast<uint8_t *>(commands.accesses);
+        uint32_t pin_count=0;
         for(const auto &use:uses) {
-            pins[commands.base.pin_count++]=use.handle;
+            pins[pin_count++]=use.handle;
             if(manifest==Absent)continue;
-            const NativeAdrenoAbiSubmitAccessLegacy access{use.handle,0,2u|uint32_t(use.write?NativeAdrenoAccessFlagWrite:NativeAdrenoAccessFlagRead)};
-            memcpy(payload+commands.access_count++*sizeof access,&access,sizeof access);
+            commands.accesses[commands.access_count++]={use.handle,0,2u|uint32_t(use.write?NativeAdrenoAccessFlagWrite:NativeAdrenoAccessFlagRead),0};
         }
         if(manifest!=Absent)commands.manifest_flags=NativeAdrenoManifestFlagHasManifest|
             (manifest==Complete?uint32_t(NativeAdrenoManifestFlagComplete):0u);
-        wire.pin_handles=reinterpret_cast<uint64_t>(pins);
+        uint8_t wire[NativeAdrenoAbiSubmitJobHeaderBytes+sizeof(NativeAdrenoAbiSubmitBuffer)+16*sizeof(NativeAdrenoAbiSubmitAccess)+sizeof pins];
+        const size_t bytes=size_t(NativeAdrenoEncodeSubmitJob(commands,pins,pin_count,0,wire,sizeof wire));
         NativeAdrenoPinTable table;
-        IOReturn status=table.prepare(&wire,sizeof wire,[](uint64_t address,void *target,size_t bytes) {
-            memcpy(target,reinterpret_cast<const void *>(address),bytes);return true;
-        },gpu->submit,client.capacity());
+        IOReturn status=table.prepare(wire,bytes,gpu->submit,client.capacity());
         NativeAdrenoAbiSubmitReply reply{};
-        if(!status)status=client.dispatch(NativeAdrenoMethodSubmitPins,&wire,sizeof wire,&reply,sizeof reply,&gpu->clock,&table);
+        if(!status)status=client.dispatch(NativeAdrenoMethodSubmitJob,wire,bytes,&reply,sizeof reply,&gpu->clock,&table);
         *fence=uint32_t(reply.fence);
         return status;
     }

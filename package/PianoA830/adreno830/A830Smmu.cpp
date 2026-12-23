@@ -9,7 +9,7 @@
  * interrupts, storm guard, polling), 4.17 (restore after a CX collapse). Every register access goes through io_; nothing here
  * gates progress on a register the hypervisor or the firmware controls (sGFSR, sACR, ACTLR, FSR): those are recorded.
  * The annibale profile (A830Profile.h, the header's profile notes) changes the context values, the ACTLR banks, the TLB
- * invalidation, the global writes and the interrupts; everything else is the same in both profiles. */
+ * invalidation and the global writes; everything else is the same in both profiles. */
 
 namespace {
 constexpr uint32_t kFault=A830_SMMU_FSR_FAULT_MASK;
@@ -31,7 +31,7 @@ int A830Smmu::read32(uint32_t offset,uint32_t *value) const
 }
 int A830Smmu::write32(uint32_t offset,uint32_t value) const
 {
-    ++writes_;
+    __atomic_fetch_add(&writes_,1u,__ATOMIC_RELAXED);
     return io_.write32(io_.cookie,offset,value);
 }
 int A830Smmu::barrier() const {return io_.barrier(io_.cookie);}
@@ -234,23 +234,52 @@ IOReturn A830Smmu::clearGlobalFault()
     return kIOReturnSuccess;
 }
 
+/* Thread owners mask their local IRQs before acquiring. Primary context can lose to a thread on another CPU
+ * and return without touching the device. All owners keep this guard across the FSR/syndrome/W1C/RESUME sequence. */
+struct A830Smmu::FaultAccess {
+    const A830SmmuPlatform &platform;
+    Bank &bank;
+    const bool local;
+    const uintptr_t state;
+    bool acquired;
+    FaultAccess(const A830SmmuPlatform &p,Bank &b,bool thread)
+        :platform(p),bank(b),local(thread && p.irq_disable && p.irq_restore),
+         state(local?p.irq_disable(p.cookie):0),acquired(false)
+    {
+        do {
+            bool expected=false;
+            acquired=__atomic_compare_exchange_n(&bank.servicing_fault,&expected,true,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED);
+            if(acquired || !thread)return;
+            while(__atomic_load_n(&bank.servicing_fault,__ATOMIC_RELAXED)) {
+#if defined(__aarch64__)
+                __asm__ volatile("yield");
+#endif
+            }
+        } while(true);
+    }
+    ~FaultAccess()
+    {
+        if(acquired)__atomic_store_n(&bank.servicing_fault,false,__ATOMIC_RELEASE);
+        if(local)platform.irq_restore(platform.cookie,state);
+    }
+};
+
 IOReturn A830Smmu::resetBank(unsigned cb)
 {
     Bank *b=bank(cb);
     if(!b)return kIOReturnBadArgument;
     const uint16_t step=uint16_t(stepBase(cb,0xFFFF)+A830SmmuStepReset);
     const uint32_t off=cbOffset(cb);
-    /* Not counted as enabled from here: a fault interrupt now only clears FSR. SCTLR = 0 first (random CFIE and M at boot). */
-    __atomic_store_n(&b->enabled,false,__ATOMIC_RELEASE);
+    /* SCTLR = 0 first (random CFIE and M at boot). */
     uint32_t sctlr=0,fsr=0;
-    if(write32(off+A830_SMMU_CB_SCTLR,0) || barrier() || read32(off+A830_SMMU_CB_SCTLR,&sctlr))
+    if(stopContext(*b,&sctlr))
         return fail(step,A830ReasonUnexpectedState,off+A830_SMMU_CB_SCTLR,0,0,kIOReturnIOError);
     if(sctlr)return fail(step,A830ReasonReadback,off+A830_SMMU_CB_SCTLR,sctlr,0,kIOReturnIOError);
     if(write32(off+A830_SMMU_CB_FSR,kFault) || barrier() || read32(off+A830_SMMU_CB_FSR,&fsr))
         return fail(step,A830ReasonUnexpectedState,off+A830_SMMU_CB_FSR,0,kFault,kIOReturnIOError);
     b->fsr_boot=fsr;
     if(fsr&kFault)noteSticky(cb,fsr);
-    b->reset=true;b->no_progress=0;
+    b->reset=true;
     return kIOReturnSuccess;
 }
 
@@ -258,25 +287,23 @@ unsigned A830Smmu::attachIrqs()
 {
     unsigned wired=0;
     const uint8_t banks[2]={config_.cb_gpu,config_.cb_gmu};
-    const uint32_t bits[2]={A830SmmuIrqOffGpu,A830SmmuIrqOffGmu};
-    for(unsigned i=0;i<2;++i) {
-        Bank &b=banks_[banks[i]];
-        auto off=[&] {
-            b.irq_off=true;
-            if(config_.status)__atomic_fetch_or(&config_.status->irq_off,bits[i],__ATOMIC_RELAXED);
-        };
-        if(b.irq_attached) {wired+=!b.irq_off;continue;}   /* no detach exists: one attach per boot */
-        /* Annibale: no SMMU interrupt in the first round (kernel-sequences 14 #13; SCTLR has no CFIE): polled, as unwired. */
-        if(annibale_ || !b.reset || !b.intid || !config_.platform.spi_attach) {off();continue;}
+    for(uint8_t cb:banks) {
+        Bank &b=banks_[cb];
+        if(b.irq_attached) {wired+=irqUsable(b);continue;}   /* one attach per boot */
+        if(!b.reset || !b.intid || !config_.platform.spi_attach || !config_.platform.spi_set_enabled) {
+            markIrqOff(b);
+            continue;
+        }
         uint32_t readback=0;uint64_t router=0;
         const IOReturn status=config_.platform.spi_attach(b.intid,false,contextIrq,&b,&readback,&router);
         b.irq_readback=readback;
-        if(status!=kIOReturnSuccess) {off();continue;}
+        if(status!=kIOReturnSuccess) {markIrqOff(b);continue;}
         b.irq_attached=true;
-        /* A level, enabled Group 1 SPI at priority 0xA0; anything else is polled as if it were not wired. */
-        if((readback&0xFF07u)!=0xA003u) {off();continue;}
+        const IOReturn masked=config_.platform.spi_set_enabled(b.intid,false);
+        /* The bank's level source must reach the Group 1 dispatcher. Priority and initial enable are not prerequisites. */
+        if(masked!=kIOReturnSuccess || (readback&5u)!=1u) {markIrqOff(b);continue;}
         b.irq_off=false;
-        if(config_.status)__atomic_fetch_and(&config_.status->irq_off,~bits[i],__ATOMIC_RELAXED);
+        if(config_.status)__atomic_fetch_and(&config_.status->irq_off,~irqOffBit(b),__ATOMIC_RELAXED);
         ++wired;
     }
     return wired;
@@ -343,12 +370,12 @@ IOReturn A830Smmu::tlbSyncAt(uint32_t off)
         }
     }
 }
-int A830Smmu::invalidateBank(unsigned cb,uint32_t off,uint32_t *reg)
+int A830Smmu::invalidateBank(uint32_t asid,uint32_t off,uint32_t *reg)
 {
     /* Design: TLBIALL. Annibale: TLBIASID of the bank's ASID, the only invalidation K90 used (every leaf has nG, so the ASID
      * covers the whole space; kernel-sequences 7.5). Both are 32-bit stores. */
     *reg=off+(annibale_?A830_SMMU_CB_TLBIASID:A830_SMMU_CB_TLBIALL);
-    return write32(*reg,annibale_?bankAsid(cb):A830_SMMU_TLBI_ALL_VALUE) || barrier();
+    return write32(*reg,annibale_?asid:A830_SMMU_TLBI_ALL_VALUE) || barrier();
 }
 
 IOReturn A830Smmu::programContext(unsigned cb,const ArmSmmu4KContextImage &image,uint32_t actlr,uint64_t ttbr1,
@@ -370,7 +397,7 @@ IOReturn A830Smmu::programContext(unsigned cb,const ArmSmmu4KContextImage &image
          * stay invalid. A wider context (UniXNU-piano, W-091: the GPU's 48 bits, IDR2.UBS) has a level-0 root and takes its own T0SZ,
          * as Linux does. TCR has no TTBR1 walk fields (EPD1 alone closes the upper region), so TTBR1 is 0 and the design's guard
          * table is not used (kernel-sequences 14 #11: the guard only goes with the design TCR). Our PTEs use MAIR indexes 0
-         * and 1 only, the same bytes in both MAIR0 values. No CFIE: faults are polled. */
+         * and 1 only, the same bytes in both MAIR0 values. */
         const uint32_t t0sz=image.tcr&A830SmmuTcrT0szMask,annibale=A830SmmuAnnibaleTcr&A830SmmuTcrT0szMask;
         want.sctlr=A830SmmuAnnibaleSctlr;want.tcr=(A830SmmuAnnibaleTcr&~A830SmmuTcrT0szMask)|(t0sz<annibale?t0sz:annibale);want.ttbr1=0;
         want.mair0=A830SmmuAnnibaleMair0;want.mair1=0;
@@ -380,9 +407,6 @@ IOReturn A830Smmu::programContext(unsigned cb,const ArmSmmu4KContextImage &image
     want.reserved_zero=0;
     /* Annibale: ACTLR on the GPU bank only (K90's direct-ring CB0 0x303); the GMU bank's is left as found. */
     const bool actlr_write=!annibale_ || cb==config_.cb_gpu;
-    b->image=want;b->actlr=actlr;b->actlr_written=actlr_write;b->programmed=false;
-    __atomic_store_n(&b->enabled,false,__ATOMIC_RELEASE);
-    A830SmmuReadback got{};
     uint32_t value=0,hi=0;
     auto io=[&](uint16_t n,uint32_t reg) {return fail(step(n),A830ReasonUnexpectedState,reg,0,0,kIOReturnIOError);};
     auto check=[&](uint16_t n,uint32_t reg,uint32_t read,uint32_t expect) {
@@ -390,7 +414,7 @@ IOReturn A830Smmu::programContext(unsigned cb,const ArmSmmu4KContextImage &image
     };
     IOReturn status;
     /* Step 3: SCTLR = 0 (the bank may be enabled with random values; it must read 0 before anything else is written). */
-    if(write32(off+A830_SMMU_CB_SCTLR,0) || barrier() || read32(off+A830_SMMU_CB_SCTLR,&value))
+    if(stopContext(*b,&value))
         return io(A830SmmuStepSctlrOff,off+A830_SMMU_CB_SCTLR);
     if((status=check(A830SmmuStepSctlrOff,off+A830_SMMU_CB_SCTLR,value,0)))return status;
     /* Step 4: ACTLR (0x303 by default; pagani-gpu-actlr), recorded only; a bank the profile leaves alone is read only. */
@@ -398,85 +422,99 @@ IOReturn A830Smmu::programContext(unsigned cb,const ArmSmmu4KContextImage &image
         return io(A830SmmuStepActlr,off+A830_SMMU_CB_ACTLR);
     /* Step 5: VA64, then stage 1 translate with stage 2 bypass. */
     if(write32(A830_SMMU_GR1_CBA2R(cb),want.cba2r) || write32(A830_SMMU_GR1_CBAR(cb),want.cbar) || barrier() ||
-        read32(A830_SMMU_GR1_CBA2R(cb),&got.cba2r) || read32(A830_SMMU_GR1_CBAR(cb),&got.cbar))
+        read32(A830_SMMU_GR1_CBA2R(cb),&hi) || read32(A830_SMMU_GR1_CBAR(cb),&value))
         return io(A830SmmuStepCbar,A830_SMMU_GR1_CBAR(cb));
-    if((status=check(A830SmmuStepCbar,A830_SMMU_GR1_CBA2R(cb),got.cba2r,want.cba2r)) ||
-        (status=check(A830SmmuStepCbar,A830_SMMU_GR1_CBAR(cb),got.cbar,want.cbar)))return status;
+    if((status=check(A830SmmuStepCbar,A830_SMMU_GR1_CBA2R(cb),hi,want.cba2r)) ||
+        (status=check(A830SmmuStepCbar,A830_SMMU_GR1_CBAR(cb),value,want.cbar)))return status;
     /* Step 6: TCR2; TBI0/TBI1 may read 1 (read-only 1 on this SMMU). */
-    if(write32(off+A830_SMMU_CB_TCR2,want.tcr2) || barrier() || read32(off+A830_SMMU_CB_TCR2,&got.tcr2))
+    if(write32(off+A830_SMMU_CB_TCR2,want.tcr2) || barrier() || read32(off+A830_SMMU_CB_TCR2,&value))
         return io(A830SmmuStepTcr2,off+A830_SMMU_CB_TCR2);
-    if((got.tcr2&~(A830_SMMU_TCR2_TBI0|A830_SMMU_TCR2_TBI1))!=want.tcr2)
-        return fail(step(A830SmmuStepTcr2),A830ReasonReadback,off+A830_SMMU_CB_TCR2,got.tcr2,want.tcr2,kIOReturnIOError);
+    if((value&~(A830_SMMU_TCR2_TBI0|A830_SMMU_TCR2_TBI1))!=want.tcr2)
+        return fail(step(A830SmmuStepTcr2),A830ReasonReadback,off+A830_SMMU_CB_TCR2,value,want.tcr2,kIOReturnIOError);
     /* Step 7: TCR before any TTBR. */
-    if(write32(off+A830_SMMU_CB_TCR,want.tcr) || barrier() || read32(off+A830_SMMU_CB_TCR,&got.tcr))
+    if(write32(off+A830_SMMU_CB_TCR,want.tcr) || barrier() || read32(off+A830_SMMU_CB_TCR,&value))
         return io(A830SmmuStepTcr,off+A830_SMMU_CB_TCR);
-    if((status=check(A830SmmuStepTcr,off+A830_SMMU_CB_TCR,got.tcr,want.tcr)))return status;
+    if((status=check(A830SmmuStepTcr,off+A830_SMMU_CB_TCR,value,want.tcr)))return status;
     /* Steps 8, 9: TTBR0 and TTBR1 as two 32-bit halves each (SCTLR.M is 0). */
     if(write32(off+A830_SMMU_CB_TTBR0,lo32(want.ttbr0)) || write32(off+A830_SMMU_CB_TTBR0_HI,hi32(want.ttbr0)) || barrier() ||
         read32(off+A830_SMMU_CB_TTBR0,&value) || read32(off+A830_SMMU_CB_TTBR0_HI,&hi))
         return io(A830SmmuStepTtbr0,off+A830_SMMU_CB_TTBR0);
-    got.ttbr0=uint64_t(hi)<<32|value;
-    if(got.ttbr0!=want.ttbr0)
-        return fail(step(A830SmmuStepTtbr0),A830ReasonReadback,off+A830_SMMU_CB_TTBR0,got.ttbr0,want.ttbr0,kIOReturnIOError);
+    const uint64_t programmedTtbr0=uint64_t(hi)<<32|value;
+    if(programmedTtbr0!=want.ttbr0)
+        return fail(step(A830SmmuStepTtbr0),A830ReasonReadback,off+A830_SMMU_CB_TTBR0,programmedTtbr0,want.ttbr0,kIOReturnIOError);
     if(write32(off+A830_SMMU_CB_TTBR1,lo32(want.ttbr1)) || write32(off+A830_SMMU_CB_TTBR1_HI,hi32(want.ttbr1)) || barrier() ||
         read32(off+A830_SMMU_CB_TTBR1,&value) || read32(off+A830_SMMU_CB_TTBR1_HI,&hi))
         return io(A830SmmuStepTtbr1,off+A830_SMMU_CB_TTBR1);
-    got.ttbr1=uint64_t(hi)<<32|value;
-    if(got.ttbr1!=want.ttbr1)
-        return fail(step(A830SmmuStepTtbr1),A830ReasonReadback,off+A830_SMMU_CB_TTBR1,got.ttbr1,want.ttbr1,kIOReturnIOError);
+    const uint64_t programmedTtbr1=uint64_t(hi)<<32|value;
+    if(programmedTtbr1!=want.ttbr1)
+        return fail(step(A830SmmuStepTtbr1),A830ReasonReadback,off+A830_SMMU_CB_TTBR1,programmedTtbr1,want.ttbr1,kIOReturnIOError);
     /* Step 10: MAIR0 0xFF44 (index 0 NC, index 1 WBRWA; annibale 0xF404FF44), MAIR1 0. */
     if(write32(off+A830_SMMU_CB_MAIR0,want.mair0) || write32(off+A830_SMMU_CB_MAIR1,want.mair1) || barrier() ||
-        read32(off+A830_SMMU_CB_MAIR0,&got.mair0) || read32(off+A830_SMMU_CB_MAIR1,&got.mair1))
+        read32(off+A830_SMMU_CB_MAIR0,&value) || read32(off+A830_SMMU_CB_MAIR1,&hi))
         return io(A830SmmuStepMair,off+A830_SMMU_CB_MAIR0);
-    if((status=check(A830SmmuStepMair,off+A830_SMMU_CB_MAIR0,got.mair0,want.mair0)) ||
-        (status=check(A830SmmuStepMair,off+A830_SMMU_CB_MAIR1,got.mair1,want.mair1)))return status;
+    if((status=check(A830SmmuStepMair,off+A830_SMMU_CB_MAIR0,value,want.mair0)) ||
+        (status=check(A830SmmuStepMair,off+A830_SMMU_CB_MAIR1,hi,want.mair1)))return status;
     /* Step 11: FSR written with ones to clear. */
     if(write32(off+A830_SMMU_CB_FSR,kFault) || barrier())return io(A830SmmuStepFsr,off+A830_SMMU_CB_FSR);
     /* Step 12: TLBIALL (annibale: TLBIASID of this context's ASID) and TLBSYNC (10 ms). */
     uint32_t tlbi=0;
-    if(invalidateBank(cb,off,&tlbi))return io(A830SmmuStepTlb,tlbi);
+    if(invalidateBank(uint32_t(want.ttbr0>>48),off,&tlbi))return io(A830SmmuStepTlb,tlbi);
     if((status=tlbSyncAt(off))!=kIOReturnSuccess)
         return fail(step(A830SmmuStepTlb),status==kIOReturnTimeout?A830ReasonTimeout:A830ReasonUnexpectedState,
                     off+A830_SMMU_CB_TLBSTATUS,A830_SMMU_TLBSTATUS_SACTIVE,0,status);
-    /* Step 13: enable; from the write on, contextIrq counts this bank's faults. ASIDPNE may read 0. */
+    /* Recompute CFIE from the current SPI state on every program and restore. */
+    want.sctlr&=~A830_SMMU_SCTLR_CFIE;
+    if(irqUsable(*b))want.sctlr|=A830_SMMU_SCTLR_CFIE;
+    /* Step 13: enable translations. ASIDPNE may read 0. */
     if(write32(off+A830_SMMU_CB_SCTLR,want.sctlr))return io(A830SmmuStepEnable,off+A830_SMMU_CB_SCTLR);
-    __atomic_store_n(&b->enabled,true,__ATOMIC_RELEASE);
-    b->no_progress=0;
-    if(barrier() || read32(off+A830_SMMU_CB_SCTLR,&got.sctlr))return io(A830SmmuStepEnable,off+A830_SMMU_CB_SCTLR);
-    if((got.sctlr|A830_SMMU_SCTLR_ASIDPNE)!=(want.sctlr|A830_SMMU_SCTLR_ASIDPNE) ||
-        (got.sctlr&A830_SMMU_SCTLR_ASIDPNE&~want.sctlr)) {
-        (void)disableBank(cb);
-        return fail(step(A830SmmuStepEnable),A830ReasonReadback,off+A830_SMMU_CB_SCTLR,got.sctlr,want.sctlr,kIOReturnIOError);
+    if(barrier() || read32(off+A830_SMMU_CB_SCTLR,&value))return io(A830SmmuStepEnable,off+A830_SMMU_CB_SCTLR);
+    checkCfie(*b,value,want.sctlr);
+    if((value|A830_SMMU_SCTLR_ASIDPNE)!=(want.sctlr|A830_SMMU_SCTLR_ASIDPNE) ||
+        (value&A830_SMMU_SCTLR_ASIDPNE&~want.sctlr)) {
+        (void)disableBank(cb,uint32_t(want.ttbr0>>48));
+        return fail(step(A830SmmuStepEnable),A830ReasonReadback,off+A830_SMMU_CB_SCTLR,value,want.sctlr,kIOReturnIOError);
     }
+    if((status=readbackContext(*b,want,readback)))return status;
+    b->image=want;b->actlr=actlr;b->actlr_written=actlr_write;b->programmed=true;
+    {
+        FaultAccess access(config_.platform,*b,true);
+        __atomic_store_n(&b->enabled,true,__ATOMIC_RELEASE);
+        enableSpi(*b);
+    }
+    return kIOReturnSuccess;
+}
+
+/* Keep the full readback off the kernel stack while the programming half retains the proposed image. */
+__attribute__((noinline)) IOReturn A830Smmu::readbackContext(Bank &b,ArmSmmu4KContextImage &want,A830SmmuReadback *readback)
+{
+    const unsigned cb=b.cb;
+    const uint16_t step=uint16_t(stepBase(cb,0xFFFF)+A830SmmuStepReadback);
+    const uint32_t off=cbOffset(cb);
+    A830SmmuReadback got{};
     /* Step 14: everything again with the tolerance rules. */
-    ArmSmmu4KContextImage seen{};
     uint32_t lo_bits=0,hi_bits=0;
-    if(read32(A830_SMMU_GR1_CBAR(cb),&seen.cbar) || read32(A830_SMMU_GR1_CBA2R(cb),&seen.cba2r) ||
-        read32(off+A830_SMMU_CB_TCR2,&seen.tcr2) || read32(off+A830_SMMU_CB_TCR,&seen.tcr) ||
+    if(read32(A830_SMMU_GR1_CBAR(cb),&got.cbar) || read32(A830_SMMU_GR1_CBA2R(cb),&got.cba2r) ||
+        read32(off+A830_SMMU_CB_TCR2,&got.tcr2) || read32(off+A830_SMMU_CB_TCR,&got.tcr) ||
         read32(off+A830_SMMU_CB_TTBR0,&lo_bits) || read32(off+A830_SMMU_CB_TTBR0_HI,&hi_bits))
-        return io(A830SmmuStepReadback,off);
-    seen.ttbr0=uint64_t(hi_bits)<<32|lo_bits;
+        return fail(step,A830ReasonUnexpectedState,off,0,0,kIOReturnIOError);
+    got.ttbr0=uint64_t(hi_bits)<<32|lo_bits;
     if(read32(off+A830_SMMU_CB_TTBR1,&lo_bits) || read32(off+A830_SMMU_CB_TTBR1_HI,&hi_bits) ||
-        read32(off+A830_SMMU_CB_MAIR0,&seen.mair0) || read32(off+A830_SMMU_CB_MAIR1,&seen.mair1) ||
-        read32(off+A830_SMMU_CB_SCTLR,&seen.sctlr) || read32(off+A830_SMMU_CB_FSR,&got.fsr))
-        return io(A830SmmuStepReadback,off);
-    seen.ttbr1=uint64_t(hi_bits)<<32|lo_bits;
-    const uint32_t mismatch=uint32_t((seen.cbar!=want.cbar)|(seen.cba2r!=want.cba2r)<<1|(seen.tcr!=want.tcr)<<2|
-        ((seen.tcr2&~(A830_SMMU_TCR2_TBI0|A830_SMMU_TCR2_TBI1))!=want.tcr2)<<3|(seen.mair0!=want.mair0)<<4|
-        (seen.mair1!=want.mair1)<<5|(seen.ttbr0!=want.ttbr0)<<6|(seen.ttbr1!=want.ttbr1)<<7|
-        ((seen.sctlr|A830_SMMU_SCTLR_ASIDPNE)!=(want.sctlr|A830_SMMU_SCTLR_ASIDPNE))<<8);
-    got.sctlr=seen.sctlr;got.actlr=b->actlr_read;got.mismatch=mismatch;
-    if(readback) {
-        *readback=got;
-        readback->cbar=seen.cbar;readback->cba2r=seen.cba2r;readback->tcr2=seen.tcr2;readback->tcr=seen.tcr;
-        readback->ttbr0=seen.ttbr0;readback->ttbr1=seen.ttbr1;readback->mair0=seen.mair0;readback->mair1=seen.mair1;
-    }
+        read32(off+A830_SMMU_CB_MAIR0,&got.mair0) || read32(off+A830_SMMU_CB_MAIR1,&got.mair1) ||
+        read32(off+A830_SMMU_CB_SCTLR,&got.sctlr) || read32(off+A830_SMMU_CB_FSR,&got.fsr))
+        return fail(step,A830ReasonUnexpectedState,off,0,0,kIOReturnIOError);
+    checkCfie(b,got.sctlr,want.sctlr);
+    got.ttbr1=uint64_t(hi_bits)<<32|lo_bits;
+    const uint32_t mismatch=uint32_t((got.cbar!=want.cbar)|(got.cba2r!=want.cba2r)<<1|(got.tcr!=want.tcr)<<2|
+        ((got.tcr2&~(A830_SMMU_TCR2_TBI0|A830_SMMU_TCR2_TBI1))!=want.tcr2)<<3|(got.mair0!=want.mair0)<<4|
+        (got.mair1!=want.mair1)<<5|(got.ttbr0!=want.ttbr0)<<6|(got.ttbr1!=want.ttbr1)<<7|
+        ((got.sctlr|A830_SMMU_SCTLR_ASIDPNE)!=(want.sctlr|A830_SMMU_SCTLR_ASIDPNE))<<8);
+    got.actlr=b.actlr_read;got.mismatch=mismatch;
+    if(readback)*readback=got;
     if(got.fsr&kFault)noteSticky(cb,got.fsr);
     if(mismatch) {
-        (void)disableBank(cb);
-        return fail(step(A830SmmuStepReadback),A830ReasonReadback,off,mismatch,0,kIOReturnIOError);
+        (void)disableBank(cb,uint32_t(want.ttbr0>>48));
+        return fail(step,A830ReasonReadback,off,mismatch,0,kIOReturnIOError);
     }
-    b->programmed=true;
     return kIOReturnSuccess;
 }
 
@@ -497,13 +535,9 @@ IOReturn A830Smmu::routeStream(const A830SmmuStream &stream)
         return fail(uint16_t(base+A830SmmuStepRoute),A830ReasonReadback,A830_SMMU_GR0_S2CR(stream.slot),value,want,
                     kIOReturnIOError);
     routed_[index]=true;
-    /* Step 16: the bank's FSR, record only (the CM3 is in reset, GX is off: normally 0). */
-    const uint32_t off=cbOffset(stream.cb);
-    uint32_t fsr=0;
-    if(!read32(off+A830_SMMU_CB_FSR,&fsr) && (fsr&kFault)) {
-        (void)write32(off+A830_SMMU_CB_FSR,fsr);(void)barrier();
-        noteSticky(stream.cb,fsr);
-    }
+    /* Step 16 uses the same capture and acknowledgement as the primary handler. */
+    FaultAccess access(config_.platform,*b,true);
+    if(b->enabled)checkPendingFault(*b,false);
     return kIOReturnSuccess;
 }
 
@@ -599,27 +633,47 @@ IOReturn A830Smmu::faultStream(const A830SmmuStream &stream)
     return kIOReturnSuccess;
 }
 
+bool A830Smmu::stopContext(Bank &b,uint32_t *sctlr)
+{
+    FaultAccess access(config_.platform,b,true);
+    const bool live=b.enabled;
+    if(live) {
+        if(irqUsable(b))(void)config_.platform.spi_set_enabled(b.intid,false);
+        checkPendingFault(b,true);
+    }
+    const uint32_t reg=cbOffset(b.cb)+A830_SMMU_CB_SCTLR;
+    const bool failed=write32(reg,0) || barrier() || read32(reg,sctlr);
+    /* Capture a syndrome that arrived while stopping translations. A cold bank's reset values have no owner. */
+    if(live)checkPendingFault(b,true);
+    __atomic_store_n(&b.enabled,false,__ATOMIC_RELEASE);
+    b.cx_suspended=false;
+    b.no_progress=0;
+    return failed;
+}
 IOReturn A830Smmu::stopBank(unsigned cb)
 {
     Bank *b=bank(cb);
     if(!b)return kIOReturnBadArgument;
     const uint16_t step=uint16_t(stepBase(cb,0xFFFF)+A830SmmuStepRelease);
     const uint32_t off=cbOffset(cb);
-    __atomic_store_n(&b->enabled,false,__ATOMIC_RELEASE);
     uint32_t sctlr=0;
-    if(write32(off+A830_SMMU_CB_SCTLR,0) || barrier() || read32(off+A830_SMMU_CB_SCTLR,&sctlr))
+    if(stopContext(*b,&sctlr))
         return fail(step,A830ReasonUnexpectedState,off+A830_SMMU_CB_SCTLR,0,0,kIOReturnIOError);
     if(sctlr)return fail(step,A830ReasonReadback,off+A830_SMMU_CB_SCTLR,sctlr,0,kIOReturnIOError);
     return kIOReturnSuccess;
 }
 IOReturn A830Smmu::disableBank(unsigned cb)
 {
+    return disableBank(cb,bankAsid(cb));
+}
+IOReturn A830Smmu::disableBank(unsigned cb,uint32_t asid)
+{
     IOReturn status=stopBank(cb);
     if(status!=kIOReturnSuccess)return status;
     const uint16_t step=uint16_t(stepBase(cb,0xFFFF)+A830SmmuStepRelease);
     const uint32_t off=cbOffset(cb);
     uint32_t tlbi=0;
-    if(invalidateBank(cb,off,&tlbi))return fail(step,A830ReasonUnexpectedState,tlbi,0,0,kIOReturnIOError);
+    if(invalidateBank(asid,off,&tlbi))return fail(step,A830ReasonUnexpectedState,tlbi,0,0,kIOReturnIOError);
     status=tlbSyncAt(off);
     if(status!=kIOReturnSuccess)
         return fail(step,status==kIOReturnTimeout?A830ReasonTimeout:A830ReasonUnexpectedState,off+A830_SMMU_CB_TLBSTATUS,
@@ -672,7 +726,8 @@ bool A830Smmu::acknowledgeFault(uint32_t off,uint32_t fsr)
         (!write32(off+A830_SMMU_CB_RESUME,A830_SMMU_RESUME_TERMINATE) && !barrier());
     return cleared && resumed;
 }
-bool A830Smmu::recordFault(Bank &b,uint32_t fsr,bool polled,bool sampled,uint32_t completed,uint32_t issued,uint32_t recoveries)
+bool A830Smmu::recordFault(Bank &b,uint32_t fsr,bool polled,bool sampled,uint32_t completed,uint32_t issued,uint32_t recoveries,
+                           bool firstWatchdogFault)
 {
     const uint32_t off=cbOffset(b.cb);
     A830SmmuFault fault{};
@@ -681,7 +736,10 @@ bool A830Smmu::recordFault(Bank &b,uint32_t fsr,bool polled,bool sampled,uint32_
     (void)read32(off+A830_SMMU_CB_FSYNR0,&fault.fsynr0);(void)read32(off+A830_SMMU_CB_FSYNR1,&fault.fsynr1);
     (void)read32(A830_SMMU_GR1_CBFRSYNRA(b.cb),&frsynra);
     fault.far=uint64_t(far_hi)<<32|far_lo;fault.fsr=fsr;fault.sid=uint16_t(frsynra);fault.cb=b.cb;fault.polled=polled;
-    fault.sampled=sampled;fault.completed=completed;fault.issued=issued;fault.recoveries=recoveries;
+    fault.firstWatchdogFault=firstWatchdogFault;fault.sampled=sampled;fault.completed=completed;fault.issued=issued;fault.recoveries=recoveries;
+    if(b.cb==config_.cb_gpu) {
+        b.probe_far=fault.far;b.probe_fsr=fsr;
+    }
     const bool acknowledged=acknowledgeFault(off,fsr);
     fault.terminated=acknowledged && b.cb==config_.cb_gpu;
     __atomic_fetch_add(&b.faults,uint64_t(1),__ATOMIC_RELAXED);
@@ -691,32 +749,99 @@ bool A830Smmu::recordFault(Bank &b,uint32_t fsr,bool polled,bool sampled,uint32_
     (void)pushFault(fault);
     return acknowledged;
 }
-void A830Smmu::stormGuard(Bank &b,bool progress)
+bool A830Smmu::irqUsable(const Bank &b)
 {
-    if(progress) {b.no_progress=0;return;}
-    if(++b.no_progress<StormLimit || b.irq_off)return;
-    /* 64 handlings in a row without progress: mask at the device (SCTLR.CFIE), then at the GIC; the bank is polled from now. */
+    return b.irq_attached && !b.irq_off;
+}
+uint32_t A830Smmu::irqOffBit(const Bank &b) const
+{
+    return b.cb==config_.cb_gpu?A830SmmuIrqOffGpu:A830SmmuIrqOffGmu;
+}
+void A830Smmu::markIrqOff(Bank &b)
+{
+    b.irq_off=true;
+    if(config_.status)__atomic_fetch_or(&config_.status->irq_off,irqOffBit(b),__ATOMIC_RELAXED);
+}
+void A830Smmu::clearCfie(const Bank &b)
+{
     const uint32_t off=cbOffset(b.cb);
     uint32_t sctlr=0;
-    if(!read32(off+A830_SMMU_CB_SCTLR,&sctlr))(void)write32(off+A830_SMMU_CB_SCTLR,sctlr&~A830_SMMU_SCTLR_CFIE);
-    (void)barrier();
-    if(config_.platform.spi_disable && b.intid)(void)config_.platform.spi_disable(b.intid);
-    __atomic_store_n(&b.irq_off,true,__ATOMIC_RELEASE);
-    __atomic_fetch_add(&storms_,1u,__ATOMIC_RELAXED);
-    if(config_.status)
-        __atomic_fetch_or(&config_.status->irq_off,b.cb==config_.cb_gpu?A830SmmuIrqOffGpu:A830SmmuIrqOffGmu,__ATOMIC_RELAXED);
-    if(b.cb==config_.cb_gpu && config_.platform.schedule_gpu_poll && config_.platform.fences) {
-        uint32_t completed=0,issued=0;
-        config_.platform.fences(config_.platform.cookie,&completed,&issued);
-        // This IRQ can race a cancellation in the retire worker. Keep its fallback timer.
-        if(completed!=issued)armGpuPoll(completed,false);
+    if(!read32(off+A830_SMMU_CB_SCTLR,&sctlr) && (sctlr&A830_SMMU_SCTLR_CFIE)) {
+        (void)write32(off+A830_SMMU_CB_SCTLR,sctlr&~A830_SMMU_SCTLR_CFIE);
+        (void)barrier();
     }
+}
+void A830Smmu::checkCfie(Bank &b,uint32_t sctlr,uint32_t &want)
+{
+    if((want&~sctlr)&A830_SMMU_SCTLR_CFIE) {
+        maskIrq(b);
+        want&=~A830_SMMU_SCTLR_CFIE;
+    }
+}
+void A830Smmu::enableSpi(Bank &b)
+{
+    if(irqUsable(b) && config_.platform.spi_set_enabled(b.intid,true)!=kIOReturnSuccess) {
+        clearCfie(b);
+        markIrqOff(b);
+    }
+}
+void A830Smmu::maskIrq(Bank &b)
+{
+    clearCfie(b);
+    (void)config_.platform.spi_set_enabled(b.intid,false);
+    markIrqOff(b);
+}
+void A830Smmu::suspendFaults()
+{
+    const uint8_t banks[2]={config_.cb_gpu,config_.cb_gmu};
+    for(uint8_t cb:banks) {
+        Bank &b=banks_[cb];
+        if(b.irq_attached)(void)config_.platform.spi_set_enabled(b.intid,false);
+        FaultAccess access(config_.platform,b,true);
+        if(!b.enabled)continue;
+        clearCfie(b);
+        /* Recovery/RSCC has stopped the masters. With the SPI masked, this is the final live harvest before CX clocks stop. */
+        checkPendingFault(b,true);
+        b.cx_suspended=true;
+        __atomic_store_n(&b.enabled,false,__ATOMIC_RELEASE);
+        b.no_progress=0;
+    }
+}
+bool A830Smmu::resumeRetainedFaults()
+{
+    const bool suspended=banks_[config_.cb_gpu].cx_suspended || banks_[config_.cb_gmu].cx_suspended;
+    if(suspended && !routesIntact())return false;
+    const uint8_t banks[2]={config_.cb_gpu,config_.cb_gmu};
+    for(uint8_t cb:banks) {
+        Bank &b=banks_[cb];
+        FaultAccess access(config_.platform,b,true);
+        if(!b.cx_suspended)continue;
+        b.cx_suspended=false;
+        if(irqUsable(b)) {
+            const uint32_t reg=cbOffset(cb)+A830_SMMU_CB_SCTLR;
+            uint32_t sctlr=0;
+            if(read32(reg,&sctlr) || write32(reg,sctlr|A830_SMMU_SCTLR_CFIE) || barrier() ||
+               read32(reg,&sctlr) || !(sctlr&A830_SMMU_SCTLR_CFIE))markIrqOff(b);
+        }
+        __atomic_store_n(&b.enabled,true,__ATOMIC_RELEASE);
+        enableSpi(b);
+    }
+    return true;
+}
+void A830Smmu::stormGuard(Bank &b,bool progress)
+{
+    b.no_progress=progress?0:b.no_progress+1;
+    if(b.no_progress<StormLimit)return;
+    maskIrq(b);
+    __atomic_fetch_add(&storms_,1u,__ATOMIC_RELAXED);
 }
 void A830Smmu::contextIrq(void *context)
 {
     Bank *b=static_cast<Bank *>(context);
     if(!b || !b->owner)return;
     A830Smmu *s=b->owner;
+    FaultAccess access(s->config_.platform,*b,false);
+    if(!access.acquired || !b->enabled || !s->irqUsable(*b))return;
     /* The jobs in flight right now, before any register read (M14 P0): the faulting one is among them unless it completed in the
      * few microseconds since the fault. */
     uint32_t completed=0,issued=0;
@@ -727,21 +852,11 @@ void A830Smmu::contextIrq(void *context)
     __atomic_fetch_add(&b->irqs,uint64_t(1),__ATOMIC_RELAXED);
     uint32_t fsr=0;
     if(s->read32(off+A830_SMMU_CB_FSR,&fsr) || !(fsr&kFault)) {s->stormGuard(*b,false);return;}
-    if(!__atomic_load_n(&b->enabled,__ATOMIC_ACQUIRE)) {
-        /* A value from before this driver enabled the bank: cleared, neither recorded nor counted. */
-        (void)s->acknowledgeFault(off,fsr);
-    } else {
-        s->recordFault(*b,fsr,false,sampled,completed,issued,recoveries);
-        if(s->config_.platform.fault_notify)s->config_.platform.fault_notify(s->config_.platform.cookie);
-    }
+    s->recordFault(*b,fsr,false,sampled,completed,issued,recoveries);
+    if(s->config_.platform.fault_notify)s->config_.platform.fault_notify(s->config_.platform.cookie);
     uint32_t again=0;
     const bool progress=!s->read32(off+A830_SMMU_CB_FSR,&again) && (!(again&kFault) || (again&kFault)!=(fsr&kFault));
     s->stormGuard(*b,progress);
-}
-void A830Smmu::globalIrq(void *context)
-{
-    A830Smmu *s=static_cast<A830Smmu *>(context);
-    if(s && s->surveyed_)s->globalCheck();
 }
 unsigned A830Smmu::drainFaults(void (*sink)(void *cookie,const A830SmmuFault &fault),void *cookie)
 {
@@ -757,146 +872,53 @@ unsigned A830Smmu::drainFaults(void (*sink)(void *cookie,const A830SmmuFault &fa
     }
     return drained;
 }
-void A830Smmu::poll()
+void A830Smmu::watchdog()
 {
-    if(!surveyed_)return;
-    pollBank(banks_[config_.cb_gpu]);
-    pollBank(banks_[config_.cb_gmu]);
-    globalCheck();
-}
-bool A830Smmu::pollBank(Bank &b,const uint32_t *firstCompleted)
-{
-    if(!b.reset)return false;
-    if(b.irq_attached && !__atomic_load_n(&b.irq_off,__ATOMIC_ACQUIRE))return true;
-    if(__atomic_exchange_n(&b.polling,true,__ATOMIC_ACQUIRE))return false;
-    const uint32_t off=cbOffset(b.cb);
-    uint32_t fsr=0;
-    bool notify=false;
-    bool checked=read32(off+A830_SMMU_CB_FSR,&fsr)==0;
-    if(checked && (fsr&kFault)) {
-        if(__atomic_load_n(&b.enabled,__ATOMIC_ACQUIRE)) {
-            uint32_t completed=0,issued=0;
-            const bool sampled=b.cb==config_.cb_gpu && config_.platform.fences;
-            if(sampled) {
-                config_.platform.fences(config_.platform.cookie,&completed,&issued);
-                // A short submit may have retired between the fault and this poll.
-                if(firstCompleted)completed=*firstCompleted;
-            }
-            const uint32_t recoveries=config_.status?__atomic_load_n(&config_.status->recoveries,__ATOMIC_RELAXED):0;
-            checked=recordFault(b,fsr,true,sampled,completed,issued,recoveries);
-            notify=true;
-        } else checked=acknowledgeFault(off,fsr);
-    }
-    __atomic_store_n(&b.polling,false,__ATOMIC_RELEASE);
-    if(notify && config_.platform.fault_notify)config_.platform.fault_notify(config_.platform.cookie);
-    return checked;
-}
-bool A830Smmu::gpuNeedsPoll() const
-{
-    const Bank &gpu=banks_[config_.cb_gpu];
-    return config_.platform.schedule_gpu_poll && config_.platform.fences &&
-           (!gpu.irq_attached || __atomic_load_n(&gpu.irq_off,__ATOMIC_ACQUIRE));
-}
-void A830Smmu::kickGpuPoll(uint32_t priorCompleted,bool fenced)
-{
-    if(!gpuNeedsPoll())return;
-    const auto &p=config_.platform;
-    // The CP can finish before the producer publishes the timer request.
-    if(fenced && p.cancel_gpu_poll && !__atomic_load_n(&gpu_poll_,__ATOMIC_ACQUIRE)) {
-        uint32_t completed=0,issued=0;
-        p.fences(p.cookie,&completed,&issued);
-        if(completed==issued && pollBank(banks_[config_.cb_gpu],&priorCompleted))return;
-    }
-    armGpuPoll(priorCompleted,fenced);
-}
-void A830Smmu::armGpuPoll(uint32_t completed,bool fenced)
-{
-    uint64_t state=__atomic_load_n(&gpu_poll_,__ATOMIC_RELAXED);
-    for(;;) {
-        const uint64_t next=(state?state:GpuPollArmed|completed)|(fenced?0:GpuPollNeedsTimer);
-        if(state==next)return;
-        if(__atomic_compare_exchange_n(&gpu_poll_,&state,next,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED)) {
-            if(!state)config_.platform.schedule_gpu_poll(config_.platform.cookie,GpuPollUs);
-            return;
-        }
-    }
-}
-void A830Smmu::retireGpuPoll()
-{
-    const auto &p=config_.platform;
-    const uint64_t armed=__atomic_load_n(&gpu_poll_,__ATOMIC_ACQUIRE);
-    if(!p.cancel_gpu_poll || !armed || (armed&GpuPollNeedsTimer))return;
-    uint32_t completed=0,issued=0;
-    p.fences(p.cookie,&completed,&issued);
-    if(completed!=issued)return;
-    // Even a completed job can leave a terminating fault. Service it before cancelling the delayed call.
-    const uint32_t firstCompleted=uint32_t(armed);
-    if(pollBank(banks_[config_.cb_gpu],&firstCompleted) && p.cancel_gpu_poll(p.cookie)) {
-        uint64_t expected=armed;
-        if(__atomic_compare_exchange_n(&gpu_poll_,&expected,0,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))
-            __atomic_fetch_add(&gpu_poll_cancels_,1u,__ATOMIC_RELAXED);
-        else p.schedule_gpu_poll(p.cookie,GpuPollUs); // Storm IRQ marked the pending call while it was being cancelled.
-    }
-}
-void A830Smmu::runGpuPoll(bool accessible)
-{
-    __atomic_fetch_add(&gpu_poll_wakes_,1u,__ATOMIC_RELAXED);
-    const uint64_t armed=__atomic_exchange_n(&gpu_poll_,0,__ATOMIC_ACQ_REL);
-    if(!armed || !accessible)return;
-    uint32_t completed=0,issued=0;
-    config_.platform.fences(config_.platform.cookie,&completed,&issued);
-    if(completed!=issued && gpuNeedsPoll())armGpuPoll(completed,!(armed&GpuPollNeedsTimer));
-    const uint32_t firstCompleted=uint32_t(armed);
-    pollBank(banks_[config_.cb_gpu],&firstCompleted);
-}
-void A830Smmu::recordSticky()
-{
-    if(!surveyed_)return;
-    uint32_t gfsr=0;
-    if(!read32(A830_SMMU_GR0_SGFSR,&gfsr) && gfsr)noteSticky(0xFFu,gfsr);
     const uint8_t banks[2]={config_.cb_gpu,config_.cb_gmu};
     for(uint8_t cb:banks) {
-        const uint32_t off=cbOffset(cb);
-        uint32_t fsr=0;
-        if(read32(off+A830_SMMU_CB_FSR,&fsr) || !(fsr&kFault))continue;
-        (void)acknowledgeFault(off,fsr);
-        noteSticky(cb,fsr);
+        Bank &b=banks_[cb];
+        FaultAccess access(config_.platform,b,true);
+        if(!b.enabled)continue;
+        checkPendingFault(b,true);
+        if(cb==config_.cb_gpu)globalCheck();
     }
 }
-void A830Smmu::snapshot(uint32_t fsr[2],uint64_t far[2])
+void A830Smmu::checkPendingFault(Bank &b,bool watchdog)
 {
-    const uint8_t banks[2]={config_.cb_gpu,config_.cb_gmu};
-    for(unsigned i=0;i<2;++i) {
-        fsr[i]=0;far[i]=0;
-        if(!surveyed_)continue;
-        const uint32_t off=cbOffset(banks[i]);
-        uint32_t lo=0,hi=0;
-        (void)read32(off+A830_SMMU_CB_FSR,&fsr[i]);
-        (void)read32(off+A830_SMMU_CB_FAR,&lo);(void)read32(off+A830_SMMU_CB_FAR_HI,&hi);
-        far[i]=uint64_t(hi)<<32|lo;
-    }
-}
-unsigned A830Smmu::restoreIrqs()
-{
-    unsigned restored=0;
-    const uint8_t banks[2]={config_.cb_gpu,config_.cb_gmu};
-    const uint32_t bits[2]={A830SmmuIrqOffGpu,A830SmmuIrqOffGmu};
-    for(unsigned i=0;i<2;++i) {
-        Bank &b=banks_[banks[i]];
-        if(!b.irq_attached || !b.irq_off || (b.irq_readback&0xFF07u)!=0xA003u)continue;
-        const uint32_t off=cbOffset(b.cb);
-        uint32_t sctlr=0;
-        if(__atomic_load_n(&b.enabled,__ATOMIC_ACQUIRE) && !read32(off+A830_SMMU_CB_SCTLR,&sctlr))
-            (void)write32(off+A830_SMMU_CB_SCTLR,sctlr|A830_SMMU_SCTLR_CFIE);
-        (void)barrier();
-        if(config_.platform.spi_enable && config_.platform.spi_enable(b.intid)!=kIOReturnSuccess)continue;
-        b.no_progress=0;__atomic_store_n(&b.irq_off,false,__ATOMIC_RELEASE);
-        if(config_.status)__atomic_fetch_and(&config_.status->irq_off,~bits[i],__ATOMIC_RELAXED);
-        ++restored;
-    }
-    return restored;
-}
+    uint32_t fsr=0;
+    if(read32(cbOffset(b.cb)+A830_SMMU_CB_FSR,&fsr) || !(fsr&kFault))return;
 
+    uint32_t completed=0,issued=0;
+    const bool sampled=config_.platform.fences!=nullptr;
+    if(sampled)config_.platform.fences(config_.platform.cookie,&completed,&issued);
+    const uint32_t recoveries=config_.status?__atomic_load_n(&config_.status->recoveries,__ATOMIC_RELAXED):0;
+    const bool first=watchdog && __atomic_fetch_add(&b.watchdog_faults,uint64_t(1),__ATOMIC_RELAXED)==0;
+    recordFault(b,fsr,true,sampled,completed,issued,recoveries,first);
+    if(config_.platform.fault_notify)config_.platform.fault_notify(config_.platform.cookie);
+}
+uint32_t A830Smmu::probeFault(uint64_t *far)
+{
+    Bank &b=banks_[config_.cb_gpu];
+    FaultAccess access(config_.platform,b,true);
+    if(b.enabled)checkPendingFault(b,false);
+    const uint32_t recorded=b.probe_fsr;
+    b.probe_fsr=0;
+    if(far && recorded)*far=b.probe_far;
+    return recorded&kFault;
+}
+void A830Smmu::snapshot(unsigned cb,uint32_t *fsr,uint64_t *far,bool primary)
+{
+    *fsr=0;*far=0;
+    if(cb>=MaxBanks)return;
+    Bank &b=banks_[cb];
+    FaultAccess access(config_.platform,b,!primary);
+    if(!access.acquired || !b.enabled)return;
+    const uint32_t off=cbOffset(cb);
+    uint32_t lo=0,hi=0;
+    (void)read32(off+A830_SMMU_CB_FSR,fsr);
+    (void)read32(off+A830_SMMU_CB_FAR,&lo);(void)read32(off+A830_SMMU_CB_FAR_HI,&hi);
+    *far=uint64_t(hi)<<32|lo;
+}
 bool A830Smmu::routesIntact()
 {
     if(!surveyed_)return false;
@@ -909,7 +931,8 @@ bool A830Smmu::routesIntact()
     }
     for(unsigned cb=0;cb<MaxBanks && cb<survey_.banks;++cb) {
         const Bank &b=banks_[cb];
-        if(!b.programmed || !__atomic_load_n(&b.enabled,__ATOMIC_ACQUIRE))continue;
+        if(!b.programmed)continue;
+        if(!b.cx_suspended && !__atomic_load_n(&b.enabled,__ATOMIC_ACQUIRE))return false;
         const uint32_t off=cbOffset(cb);
         uint32_t sctlr=0,lo=0,hi=0;
         if(read32(off+A830_SMMU_CB_SCTLR,&sctlr) || read32(off+A830_SMMU_CB_TTBR0,&lo) || read32(off+A830_SMMU_CB_TTBR0_HI,&hi) ||
@@ -917,21 +940,11 @@ bool A830Smmu::routesIntact()
     }
     return true;
 }
-IOReturn A830Smmu::save()
-{
-    if(!surveyed_)return kIOReturnNotReady;
-    recordSticky();
-    /* What restore() will replay must be what the hardware holds now. */
-    for(unsigned cb=0;cb<MaxBanks && cb<survey_.banks;++cb) {
-        if(!banks_[cb].programmed)continue;
-        const IOReturn status=verifyRoutes(cb);
-        if(status!=kIOReturnSuccess)return status;
-    }
-    return kIOReturnSuccess;
-}
 IOReturn A830Smmu::restore()
 {
     if(!surveyed_)return kIOReturnNotReady;
+    /* Live reprogramming, like a cold wake, keeps the handlers away from old or partially written contexts. */
+    suspendFaults();
     bool routed[MaxStreams];
     for(size_t i=0;i<MaxStreams;++i)routed[i]=routed_[i];
     const A830SmmuStream lpac=lpacStream();
@@ -940,13 +953,11 @@ IOReturn A830Smmu::restore()
     for(uint8_t cb:banks) {
         Bank &b=banks_[cb];
         if(!b.programmed)continue;
-        const ArmSmmu4KContextImage image=b.image;
         IOReturn status=resetBank(cb);
         for(size_t i=0;status==kIOReturnSuccess && i<stream_count_;++i)
             if(streams_[i].cb==cb && !(streams_[i].slot==lpac.slot && streams_[i].sid==lpac.sid && cb==lpac.cb))
                 status=claimStream(streams_[i]);
-        A830SmmuReadback readback;
-        if(status==kIOReturnSuccess)status=programContext(cb,image,b.actlr,image.ttbr1,&readback);
+        if(status==kIOReturnSuccess)status=programContext(cb,b.image,b.actlr,b.image.ttbr1,nullptr);
         for(size_t i=0;status==kIOReturnSuccess && i<stream_count_;++i)
             if(streams_[i].cb==cb && routed[i] && !(streams_[i].slot==lpac.slot && streams_[i].sid==lpac.sid && cb==lpac.cb))
                 status=routeStream(streams_[i]);
@@ -956,6 +967,7 @@ IOReturn A830Smmu::restore()
             if(status==kIOReturnSuccess && aperture_state_)status=grantAperture(cb);
         }
         if(status!=kIOReturnSuccess) {
+            for(size_t i=0;i<MaxStreams;++i)routed_[i]=routed[i];
             failure_.step=uint16_t(failure_.step|A830SmmuStepRestore);
             return status;
         }
@@ -1037,7 +1049,7 @@ int A830Smmu::tableWrite32(void *cookie,size_t at,uint32_t value)
     if(bank>=0 && s->annibale_) {
         if(reg==A830_SMMU_CB_TLBIASID || reg==A830_SMMU_CB_TLBIALL)return 0;   /* the TLBIASID before the TLBSYNC covers it */
         if(reg==A830_SMMU_CB_TLBSYNC) {
-            ++s->writes_;
+            __atomic_fetch_add(&s->writes_,1u,__ATOMIC_RELAXED);
             const int failed=s->io_.write32(s->io_.cookie,at-reg+A830_SMMU_CB_TLBIASID,s->bankAsid(unsigned(bank)));
             if(failed)return failed;
             value=A830SmmuAnnibaleTlbSync;
@@ -1047,7 +1059,7 @@ int A830Smmu::tableWrite32(void *cookie,size_t at,uint32_t value)
         s->sync_started_us_[bank]=s->config_.platform.now_us(s->config_.platform.cookie);
         s->sync_polls_[bank]=0;
     }
-    ++s->writes_;
+    __atomic_fetch_add(&s->writes_,1u,__ATOMIC_RELAXED);
     return s->io_.write32(s->io_.cookie,at,value);
 }
 int A830Smmu::tableWrite64(void *cookie,size_t at,uint64_t value)
@@ -1056,7 +1068,7 @@ int A830Smmu::tableWrite64(void *cookie,size_t at,uint64_t value)
     const uint32_t reg=uint32_t(at&0xFFF);
     if(s->annibale_ && s->tableBank(at)>=0 && (reg==A830_SMMU_CB_TLBIVA || reg==A830_SMMU_CB_TLBIVAA ||
         reg==A830_SMMU_CB_TLBIVAL || reg==A830_SMMU_CB_TLBIVAAL))return 0;   /* the TLBIASID before the TLBSYNC covers it */
-    ++s->writes_;
+    __atomic_fetch_add(&s->writes_,1u,__ATOMIC_RELAXED);
     return s->io_.write64(s->io_.cookie,at,value);
 }
 int A830Smmu::tableBarrier(void *cookie)
@@ -1077,7 +1089,7 @@ IOReturn A830Smmu::programmerProgram(void *cookie,unsigned bank,const ArmSmmu4KC
     A830Smmu *s=static_cast<A830Smmu *>(cookie);
     if(report)*report={};
     if(!image || bank>=MaxBanks)return kIOReturnBadArgument;
-    const uint32_t writes=s->writes_;
+    const uint32_t writes=__atomic_load_n(&s->writes_,__ATOMIC_RELAXED);
     A830SmmuReadback readback{};
     const IOReturn status=s->programContext(bank,*image,s->config_.actlr,ttbr1,&readback);
     if(report) {
@@ -1089,7 +1101,7 @@ IOReturn A830Smmu::programmerProgram(void *cookie,unsigned bank,const ArmSmmu4KC
         report->actlr=b.actlr_written?b.actlr:0;report->actlr_read=b.actlr_read;report->fsr=readback.fsr;
         report->mismatch=readback.mismatch;
         report->step=status==kIOReturnSuccess?uint32_t(s->stepBase(bank,0xFFFF)+A830SmmuStepReadback):s->failure_.step;
-        report->writes=s->writes_-writes;
+        report->writes=__atomic_load_n(&s->writes_,__ATOMIC_RELAXED)-writes;
         report->context_offset=s->cbOffset(bank);
     }
     return status;
@@ -1221,7 +1233,7 @@ IOReturn A830SmmuKernelPlatform(A830SmmuPlatform *platform,Sm8750Scm *scm,void (
 {
     if(!platform)return kIOReturnBadArgument;
     kernelPlatform={scm,notify,notify_cookie};
-    *platform={&kernelPlatform,kernelNowUs,kernelDelayUs,nullptr,nullptr,nullptr,kernelNotify,scm?kernelAperture:nullptr,nullptr};
+    *platform={&kernelPlatform,kernelNowUs,kernelDelayUs,nullptr,nullptr,kernelNotify,scm?kernelAperture:nullptr,nullptr};
     return kIOReturnSuccess;
 }
 #endif

@@ -24,7 +24,7 @@
 //   CleanPages surfaceAttributes(const uint64_t *pages, unsigned count)           physical attributes of a page list or PTEs
 //   bool surfaceCleanPhysical(const uint64_t *ptes, uint64_t offset, uint64_t bytes)  PoC clean through the DRAM aperture
 //   void surfaceRelease(void *cookie)
-//   bool testBuffer(uint64_t *pages, unsigned max, unsigned *count, void **cookie)   level 3's 3200x2136 pattern, drawn and cleaned
+//   bool cursorTestBuffer(uint64_t *pages, unsigned max, unsigned *count, void **cookie)   DMA4 test glyph, drawn and cleaned
 //   void note(const char *fmt, ...)                 one "PianoDpu: ..." line
 // Every entry point is called with the caller's lock held (one flip at a time).
 //
@@ -80,7 +80,6 @@ constexpr uint32_t kOpBwcEnable = 1u;
 constexpr uint32_t kUbwcStaticRgb = 1u << 30 | 1u << 31;
 constexpr uint32_t kFetchConfigUbwc = 0x87u | (16u - 13u) << 18;
 constexpr uint32_t kUbwcErrorClear = 1u << 31;   // the clear request, not a decode error bit
-constexpr uint32_t kShiftRows = 64;                // level 2: the boot framebuffer shown 64 rows lower
 constexpr uint32_t kRowAlign = 64;                 // rows and offsets: multiples of 64 bytes (the policy: see checkSurface)
 
 // The SPI handler: what the MDSS line carries now. Clears the DPU's enabled status bits (the line drops) and returns them; 0 is a
@@ -318,7 +317,6 @@ bool splashIdentity(const SmmuBank &b, Load64 load64, unsigned *walks, uint64_t 
 
 // --------------------------------------------------------------------------------------------------------------- the engine
 struct Config {
-  uint32_t level = 1;         // piano-dpu-flip: 1 reflush, 2 shift, 3 SMMU pattern, 4 serve flips, 5 cursor probe then serve
   bool irq = true;            // piano-dpu-irq: the vsync interrupt (else CTL_FLUSH polled every ~1 ms)
   bool directScanout = false;
   bool scaler = false;
@@ -331,9 +329,6 @@ struct Config {
   bool underrun = true;       // piano-dpu-underrun: an underrun reverts
   uint32_t latchMs = 50;      // piano-dpu-latch: the latch timeout
   uint32_t watchS = 10;       // piano-dpu-watch: the fault/underrun check while a surface is shown (0 off)
-  uint32_t reflushes = 3;     // level 1
-  uint32_t holdMs = 2000;     // levels 2 and 3: how long the shifted picture / the pattern stays
-  uint32_t minuteMs = 60000;  // level 3: the second fault check
   uint32_t summaryS = 60;     // the rate-limited summary line
   uint32_t detailFlips = 8;   // flips logged one by one
   uint32_t cadenceS = 0;      // piano-dpu-cadence=S (default 0 off): a "cadence N:" line every S s of flips (DpuCadence.h)
@@ -557,7 +552,7 @@ class Flipper {
   const char *failure = nullptr;
   Stats st;
   Cadence cad;
-  flipring::Ring ring;        // piano-dpu-flip-ring=1: one record per latched new surface (DpuFlipRing.h); off without slots
+  flipring::Ring ring;        // One record per latched new surface (DpuFlipRing.h); off without slots
   CleanEpoch cleanEpochs[smmu::kSlots];
   uint64_t backingBytes[smmu::kSlots] = {};
   bool directShown = false, directUncertain = false, directFailed = false;
@@ -1189,49 +1184,19 @@ class Flipper {
   }
   bool interruptWanted() const { return cfg.irq && !mdssBefore; }
 
-  // ------------------------------------------------------------------------------------------------- the ladder steps
-  // Step 1: the boot framebuffer's own addresses written again and flushed: latched, the frame counter moving, no underrun.
-  bool reflush(unsigned n, unsigned of)
+  // Verify the boot framebuffer can latch before taking over its SMMU bank.
+  bool reflushBootFramebuffer()
   {
     const uint32_t f0 = frames();
     const Latch l = flushTo(Target{});
     const uint32_t f1 = frames(), u = underruns();
     const bool pass = l.ok && (!path.counter || f1 != f0) && !(cfg.underrun && u);
-    hw.note("flip 1: reflush %u/%u: ctl%d flush %08x %s in %u us (%u vsync interrupts, %u waits), frames %u -> %u, underrun %s: %s", n,
-            of, path.ctl, path.flushMask, l.ok ? "latched" : "did NOT latch", l.us, l.irqs, l.slices, f0, f1, u ? "SET" : "none",
+    hw.note("flip 1: reflush 1/1: ctl%d flush %08x %s in %u us (%u vsync interrupts, %u waits), frames %u -> %u, underrun %s: %s",
+            path.ctl, path.flushMask, l.ok ? "latched" : "did NOT latch", l.us, l.irqs, l.slices, f0, f1, u ? "SET" : "none",
             pass ? "pass" : "FAIL");
     if (!pass) fail(!l.ok ? "the reflush did not latch" : u ? "an underrun at the reflush" : "the frame counter stopped");
     return pass;
   }
-  // Step 2: the boot framebuffer 64 rows lower for holdMs (a visible jolt, no SMMU), then back.
-  bool shift()
-  {
-    const Target down{uint32_t(kSplash) + kShiftRows * kSplashStride, kSplashStride, false};
-    const Latch a = flushTo(down);
-    hw.note("flip 2: the boot framebuffer + %u rows (address %08x): %s in %u us; held %u ms", kShiftRows, rectAddress(path.pipe[0].offset[0], down),
-            a.ok ? "latched" : "did NOT latch", a.us, cfg.holdMs);
-    if (!a.ok) {
-      revert("the shifted flip did not latch");
-      return false;
-    }
-    hw.sleepMs(cfg.holdMs);
-    const uint32_t u = underruns();
-    const Latch b = flushTo(Target{});
-    hw.note("flip 2: back to the boot framebuffer: %s in %u us; underrun %s: %s", b.ok ? "latched" : "did NOT latch", b.us, u ? "SET" : "none",
-            b.ok && !(cfg.underrun && u) ? "pass" : "FAIL");
-    if (!b.ok) {
-      revert("the flip back did not latch");
-      return false;
-    }
-    if (cfg.underrun && u) {
-      fail("an underrun while shifted");
-      return false;
-    }
-    return true;
-  }
-
-  // Step 3 (and 4): the bank in place. smmuLevel: piano-dpu-smmu; identityVerified: the boot loader's tables (when translation is on)
-  // map the boot framebuffer to itself.
   using ReserveExternal = bool (*)(const smmu::Tables &);
   bool smmuStart(const SmmuSurvey &m, bool identityVerified, ReserveExternal reserveExternal = nullptr)
   {
@@ -1315,63 +1280,7 @@ class Flipper {
     return syncPrimarySlot(io, s, window(s).pages);
   }
 
-  // Step 3: the test pattern at IOVA 0x10000000 for holdMs and back, then the minute's fault check, then the bank as found.
-  bool pattern()
-  {
-    unsigned count = 0;
-    void *cookie = nullptr;
-    if (!hw.testBuffer(pages, smmu::kSlotPages - smmu::kGuardPages, &count, &cookie)) {
-      hw.note("flip 3: no test buffer");
-      return false;
-    }
-    const char *why = nullptr;
-    slots.take(0, cookie, nullptr, cookie, count);
-    if (!mapPages(0, count, &why)) {
-      hw.note("flip 3: the test buffer not mapped: %s", why);
-      if (!slots.slot[0].quarantined) releaseSlot(0);
-      return false;
-    }
-    slots.pending = 0;
-    const Latch a = flushTo(Target{smmu::slotIova(0), kSplashStride, true});
-    const uint32_t f = fsr(), u = underruns();
-    hw.note("flip 3: the test pattern (8 colour bars, a white border, a checker at the top left) at iova %#x (%u pages): %s in %u us, "
-            "fsr %08x, underrun %s; held %u ms", smmu::slotIova(0), count, a.ok ? "latched" : "did NOT latch", a.us, f, u ? "SET" : "none",
-            cfg.holdMs);
-    if (!a.ok || (f & smmu::kFsrFaults) || (cfg.underrun && u)) {
-      revert(!a.ok ? "the test pattern did not latch" : (f & smmu::kFsrFaults) ? "an SMMU fault on the test pattern" : "an underrun on the test pattern");
-      return false;
-    }
-    slots.shown = 0;
-    slots.pending = -1;
-    hw.sleepMs(cfg.holdMs);
-    const uint32_t f2 = fsr(), u2 = underruns();
-    const Latch b = flushTo(Target{});
-    hw.note("flip 3: back to the boot framebuffer: %s in %u us; fsr %08x, underrun %s while shown", b.ok ? "latched" : "did NOT latch", b.us,
-            f2, u2 ? "SET" : "none");
-    if (!b.ok || (f2 & smmu::kFsrFaults) || (cfg.underrun && u2)) {
-      revert(!b.ok ? "the flip back did not latch" : (f2 & smmu::kFsrFaults) ? "an SMMU fault on the test pattern" : "an underrun on the test pattern");
-      return false;
-    }
-    slots.shown = -1;
-    if (!evict(0)) {
-      fail("the test pattern's TLB invalidation timed out");
-      return false;
-    }
-    hw.note("flip 3: translation stays on with the identity blocks for %u s, then the fault status again", cfg.minuteMs / 1000);
-    hw.sleepMs(cfg.minuteMs);
-    const uint32_t f3 = fsr(), u3 = underruns();
-    const bool pass = !(f3 & smmu::kFsrFaults) && !(cfg.underrun && u3);
-    hw.note("flip 3: after %u s: fsr %08x, underrun %s: %s", cfg.minuteMs / 1000, f3, u3 ? "SET" : "none", pass ? "pass" : "FAIL");
-    if (!pass) {
-      revert((f3 & smmu::kFsrFaults) ? "an SMMU fault with the identity table" : "an underrun with the identity table");
-      return false;
-    }
-    smmuStop("step 3 done");
-    return true;
-  }
-
-  // The steps of cfg.level, in order; a failure stops them. Level 4 ends ready to serve.
-  bool ladder(const Survey &s, const SmmuSurvey &m, bool identityVerified, ReserveExternal reserveExternal = nullptr)
+  bool startServing(const Survey &s, const SmmuSurvey &m, bool identityVerified, ReserveExternal reserveExternal = nullptr)
   {
     if (quarantined()) return false;
     st.windowStartUs = hw.nowUs();
@@ -1381,31 +1290,13 @@ class Flipper {
     }
     if (!setup(s)) return false;
     if (interruptWanted()) hw.attachIrq();   // the DPU's enables are off and the MDSS line is low: attaching raises nothing
-    const unsigned n = cfg.level == 1 ? (cfg.reflushes ? cfg.reflushes : 1) : 1;
-    for (unsigned i = 1; i <= n; ++i) {
-      if (!reflush(i, n)) return false;
-      if (i < n) hw.sleepMs(1000);
-    }
-    if (cfg.level == 1) {
-      hw.note("B1b step 1 passed: %u reflushes latched; the next image takes piano-dpu-flip=2", n);
-      return true;
-    }
-    if (cfg.level == 2) {
-      if (!shift()) return false;
-      hw.note("B1b step 2 passed; the next image takes piano-dpu-flip=3");
-      return true;
-    }
-    if (!smmuStart(m, identityVerified, cfg.level >= 4 ? reserveExternal : nullptr)) {
+    if (!reflushBootFramebuffer()) return false;
+    if (!smmuStart(m, identityVerified, reserveExternal)) {
       fail("the SMMU bank was not taken");
       return false;
     }
-    if (cfg.level == 3) {
-      if (!pattern()) return false;
-      hw.note("B1b step 3 passed; the next image takes piano-dpu-flip=4 with native-gop-display-flip=1");
-      return true;
-    }
     state = State::ready;
-    hw.note("B1b: serving flips (NativeGopDisplay with native-gop-display-flip=1): %u windows, latch timeout %u ms, watch %u s, "
+    hw.note("B1b: serving flips: %u windows, latch timeout %u ms, watch %u s, "
             "vsync %s; a window's surface is prepared with its own direction (read-only only when refused)", smmu::kSlots,
             cfg.latchMs, cfg.watchS, hw.irqLive() ? "interrupt" : "polled");
     hw.note("B1b: a latch that does not come, or an underrun, drops that frame: %u in a row within %u ms give flips up (the boot "
@@ -1646,13 +1537,13 @@ class Flipper {
     return r.result;
   }
   // Back to the boot framebuffer (the caller copied a frame there).
-  uint32_t toBoot(PianoDpuFlipRequest &r)
+  uint32_t toBoot(PianoDpuFlipRequest &r, bool keepCursor = false)
   {
     r.result = kPianoDpuFlipShown;
     r.latchUs = r.workUs = 0;
     if (directBusy()) return r.result = kPianoDpuFlipPaused;
     const bool yieldCursor = cursorShown.visible() && cfg.dpHoldsPipe && cfg.dpHoldsPipe(overlay::kCursorPipe);
-    if (!yieldCursor && !clearCursor()) return r.result = kPianoDpuFlipIndeterminate;
+    if (!yieldCursor && (!keepCursor || cursorStaged) && !clearCursor()) return r.result = kPianoDpuFlipIndeterminate;
     if (state != State::ready || (slots.shown < 0 && !scalerStaged && !videoStaged && !yieldCursor)) return r.result;
     const overlay::CursorTarget hidden;
     const uint32_t mask = scalerStaged || videoStaged ? overlay::makePlan({true, 0}).flush : 0;
@@ -1687,7 +1578,7 @@ class Flipper {
     ++st.toBoot;
     return r.result;
   }
-  uint32_t request(PianoDpuFlipRequest &r, bool producerComplete = false)
+  uint32_t request(PianoDpuFlipRequest &r, bool producerComplete = false, bool keepCursor = false)
   {
     if (r.size < sizeof(PianoDpuFlipRequest) || r.version != kPianoDpuFlipVersion) return r.result = kPianoDpuFlipVersionMismatch;
     if (quarantined()) {
@@ -1696,7 +1587,7 @@ class Flipper {
     }
     if (needsNativeCopy()) return r.result = kPianoDpuFlipPaused;
     if (directBusy()) return r.result = kPianoDpuFlipPaused;
-    return r.surface ? flipSurface(r, producerComplete) : toBoot(r);
+    return r.surface ? flipSurface(r, producerComplete) : toBoot(r, keepCursor);
   }
 
   uint32_t requestUbwc(UbwcRequest &u)
@@ -2079,8 +1970,7 @@ class Flipper {
     return r.result;
   }
 
-  // Explicit step 5, before serving any client. The test buffer is already
-  // written and cleaned by the same boot-pattern allocator as step 3.
+  // Explicit step 5, before serving any client.
   bool cursorProbe()
   {
     overlay::RouteRefusal route;
@@ -2091,7 +1981,7 @@ class Flipper {
     }
     constexpr unsigned s = smmu::kSlots;
     auto &w = window(s);
-    if (!hw.testBuffer(pages, smmu::kCursorPages - smmu::kGuardPages, &w.pages, &w.cookie, true)) {
+    if (!hw.cursorTestBuffer(pages, smmu::kCursorPages - smmu::kGuardPages, &w.pages, &w.cookie)) {
       hw.note("B1b step 5: DMA4 test glyph allocation failed");
       return false;
     }
@@ -2132,7 +2022,7 @@ class Flipper {
 
   // The caller has prepared the shadow pixels. Neither a timed-out flip nor
   // a timed-out return to shadow makes either window safe to unwire.
-  uint32_t retireDirect(PianoDpuFlipRequest &r)
+  uint32_t retireDirect(PianoDpuFlipRequest &r, bool keepCursor = false)
   {
     if (!directBusy()) return r.result = kPianoDpuFlipShown;
     if (!directShadowLatched) {
@@ -2143,8 +2033,10 @@ class Flipper {
       underruns();
       SmmuIo io{hw};
       smmu::clearFault(io, plan.cb);
-      const overlay::CursorTarget hidden;
-      const Latch l = flushTo(Target{}, directFlush, &hidden);
+      static constexpr overlay::CursorTarget hidden{};
+      const bool preserve = keepCursor && !directUncertain && !cursorStaged &&
+                            !(cfg.dpHoldsPipe && cfg.dpHoldsPipe(overlay::kCursorPipe));
+      const Latch l = flushTo(Target{}, directFlush, preserve ? nullptr : &hidden);
       r.latchUs = l.us;
       r.flushMask = l.mask;
       r.latchFrame = l.frame;
@@ -2410,7 +2302,7 @@ class Flipper {
     return r.result = kPianoDpuFlipShown;
   }
 
-  uint32_t requestDirect(PianoDpuDirectRequest &request, PianoDpuCursorRequest *cursor = nullptr)
+  uint32_t requestDirect(PianoDpuDirectRequest &request, PianoDpuCursorRequest *cursor = nullptr, bool keepCursor = false)
   {
     auto &r = request.flip;
     r.latchUs = r.workUs = 0;
@@ -2419,7 +2311,7 @@ class Flipper {
     if (needsNativeCopy()) return r.result = kPianoDpuFlipPaused;
     if (!cfg.directScanout) return r.result = kPianoDpuFlipOff;
     if (r.surface && cfg.dpHoldsScanout && cfg.dpHoldsScanout()) return r.result = kPianoDpuFlipOff;
-    if (!r.surface) return retireDirect(r);
+    if (!r.surface) return retireDirect(r, keepCursor);
     if (directUncertain) return r.result = kPianoDpuFlipIndeterminate;
     if (state != State::ready || !smmuOn || directFailed || rec.suspended())
       return r.result = kPianoDpuFlipOff;
@@ -2571,7 +2463,7 @@ class Flipper {
     return true;
   }
 
-  // piano-dpu-flip-ring: the record of one latched flip of a new surface, after its fault and underrun checks. The line and the
+  // The record of one latched flip of a new surface, after its fault and underrun checks. The line and the
   // time are read next to each other (a reader takes the wake-up delay out with the line), then the frame.
   void ringFlip(uint32_t frameBefore, uint32_t lineBefore, const Latch &l, uint64_t work)
   {

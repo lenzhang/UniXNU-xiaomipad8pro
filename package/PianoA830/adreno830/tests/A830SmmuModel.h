@@ -20,7 +20,8 @@ struct A830SmmuModel {
     enum : uint32_t {Bytes=0x40000,GlobalPages=32,Banks=21,Smrs=24};
     alignas(4096) uint32_t r[Bytes/4];
     /* behaviour */
-    bool sgfsr_write_ignored=true,sacr_write_ignored=false,tlb_stuck=false;
+    bool powered=true,sgfsr_write_ignored=true,sacr_write_ignored=false,tlb_stuck=false;
+    uint32_t sctlr_ignored[Banks]{};
     unsigned tlb_busy=2;
     /* observation */
     unsigned aborts=0,violations=0,tlbiasid=0,tlbiall=0,tlbsync=0,writes=0,reads=0;
@@ -28,6 +29,8 @@ struct A830SmmuModel {
     std::vector<std::pair<uint32_t,uint32_t>> s2cr_writes;   /* (slot, value) in order */
     uint32_t busy_left[Banks]{};
     bool stalled[Banks]{};
+    void (*on_read32)(void *,size_t)=nullptr;
+    void *on_read_cookie=nullptr;
     unsigned terminate_resumes=0;
     uint32_t last_tlbiasid=0;
     ArmSmmu4KIo io{};
@@ -39,10 +42,13 @@ struct A830SmmuModel {
     /* Boot state: seed drives the random context banks (every boot differs, ARCHITECTURE 4.5.1). */
     void boot(uint32_t seed,uint32_t sgfsr=0,bool cache_lock=false)
     {
+        powered=true;
         std::memset(r,0,sizeof r);
+        on_read32=nullptr;on_read_cookie=nullptr;
         aborts=violations=tlbiasid=tlbiall=tlbsync=writes=reads=0;tlbival.clear();s2cr_writes.clear();
         for(auto &b:busy_left)b=0;
         for(auto &b:stalled)b=false;
+        for(auto &b:sctlr_ignored)b=0;
         terminate_resumes=0;
         at(0x00)=0x002E0406;at(0x20)=0x4C017E18;at(0x24)=0x40000015;at(0x28)=0x5511;
         at(0x10)=0x00000002|(cache_lock?(1u<<26):0);at(0x48)=sgfsr;
@@ -63,8 +69,9 @@ struct A830SmmuModel {
     static int read32(void *cookie,size_t offset,uint32_t *value)
     {
         A830SmmuModel *m=static_cast<A830SmmuModel *>(cookie);
-        MODEL_CHECK(offset%4==0 && offset<Bytes && value);
+        MODEL_CHECK(m->powered && offset%4==0 && offset<Bytes && value);
         ++m->reads;
+        if(m->on_read32)m->on_read32(m->on_read_cookie,offset);
         const int bank=m->bankOf(uint32_t(offset));
         if(bank>=0 && (offset&0xFFF)==0x7F4) {
             if(m->tlb_stuck)*value=1;
@@ -78,7 +85,7 @@ struct A830SmmuModel {
     static int read64(void *cookie,size_t offset,uint64_t *value)
     {
         A830SmmuModel *m=static_cast<A830SmmuModel *>(cookie);
-        MODEL_CHECK(offset%8==0 && offset<Bytes && value);
+        MODEL_CHECK(m->powered && offset%8==0 && offset<Bytes && value);
         ++m->reads;
         *value=m->at64(uint32_t(offset));
         return 0;
@@ -86,7 +93,7 @@ struct A830SmmuModel {
     static int write32(void *cookie,size_t offset,uint32_t value)
     {
         A830SmmuModel *m=static_cast<A830SmmuModel *>(cookie);
-        MODEL_CHECK(offset%4==0 && offset<Bytes);
+        MODEL_CHECK(m->powered && offset%4==0 && offset<Bytes);
         ++m->writes;
         const uint32_t o=uint32_t(offset);
         if(o>=0x20 && o<0x2C)return 0;                                   /* IDRs are read-only */
@@ -104,7 +111,7 @@ struct A830SmmuModel {
             const uint32_t in=o&0xFFF;
             if(tlbi64(in)) {++m->violations;return 0;}                     /* a split TLBIVA* store invalidates with ASID 0 */
             switch(in) {
-            case 0x000:m->r[o/4]=value&~0x1000u;return 0;                 /* ASIDPNE is not kept */
+            case 0x000:m->r[o/4]=value&~(0x1000u|m->sctlr_ignored[bank]);return 0; /* ASIDPNE is not kept */
             case 0x004:if(!(m->r[0x10/4]&(1u<<26)))m->r[o/4]=value;return 0;
             case 0x008:
                 if(m->stalled[bank] && value==1 && m->at(cb(bank)+0x58)==(1u<<30)) {
@@ -128,7 +135,7 @@ struct A830SmmuModel {
     static int write64(void *cookie,size_t offset,uint64_t value)
     {
         A830SmmuModel *m=static_cast<A830SmmuModel *>(cookie);
-        MODEL_CHECK(offset%8==0 && offset<Bytes);
+        MODEL_CHECK(m->powered && offset%8==0 && offset<Bytes);
         ++m->writes;
         const uint32_t o=uint32_t(offset);
         const int bank=m->bankOf(o);
@@ -154,7 +161,7 @@ struct A830SmmuModel {
 struct A830SmmuHostPlatform {
     struct Line {uint32_t intid;void (*handler)(void *);void *context;bool enabled;};
     uint64_t clock=0,delayed=0;
-    unsigned delays=0,notifies=0,disables=0,enables=0,apertures=0;
+    unsigned delays=0,notifies=0,disables=0,apertures=0;
     uint32_t readback=0xA003;
     IOReturn attach_status=kIOReturnSuccess;
     int aperture_status=0;int64_t aperture_x0=0;uint32_t aperture_cb=~0u;
@@ -162,7 +169,10 @@ struct A830SmmuHostPlatform {
     static A830SmmuHostPlatform *&current() {static A830SmmuHostPlatform *p;return p;}
     static uint64_t now(void *cookie) {return static_cast<A830SmmuHostPlatform *>(cookie)->clock;}
     static void delay(void *cookie,uint32_t us)
-    {auto *p=static_cast<A830SmmuHostPlatform *>(cookie);p->clock+=us;p->delayed+=us;++p->delays;}
+    {
+        auto *p=static_cast<A830SmmuHostPlatform *>(cookie);
+        p->clock+=us;p->delayed+=us;++p->delays;
+    }
     static IOReturn attach(uint32_t intid,bool edge,void (*handler)(void *),void *context,uint32_t *readback,uint64_t *router)
     {
         A830SmmuHostPlatform *p=current();
@@ -173,16 +183,10 @@ struct A830SmmuHostPlatform {
         *readback=p->readback;*router=0x81000000;
         return kIOReturnSuccess;
     }
-    static IOReturn disable(uint32_t intid)
+    static IOReturn setEnabled(uint32_t intid,bool enable)
     {
         A830SmmuHostPlatform *p=current();
-        for(Line &l:p->lines)if(l.intid==intid) {l.enabled=false;++p->disables;return kIOReturnSuccess;}
-        return kIOReturnBadArgument;
-    }
-    static IOReturn enable(uint32_t intid)
-    {
-        A830SmmuHostPlatform *p=current();
-        for(Line &l:p->lines)if(l.intid==intid) {l.enabled=true;++p->enables;return kIOReturnSuccess;}
+        for(Line &l:p->lines)if(l.intid==intid) {l.enabled=enable;if(!enable)++p->disables;return kIOReturnSuccess;}
         return kIOReturnBadArgument;
     }
     static void notify(void *cookie) {++static_cast<A830SmmuHostPlatform *>(cookie)->notifies;}
@@ -190,29 +194,6 @@ struct A830SmmuHostPlatform {
     bool fenced=false;
     uint32_t completed=0,issued=0;
     unsigned fence_reads=0;
-    uint64_t poll_due=0;
-    A830Smmu *uncertainPollOnCancel=nullptr;
-    static void schedule(void *cookie,uint32_t delay_us)
-    {
-        auto *p=static_cast<A830SmmuHostPlatform *>(cookie);
-        MODEL_CHECK(!p->poll_due);
-        p->poll_due=p->clock+delay_us;
-    }
-    static bool cancel(void *cookie)
-    {
-        auto *p=static_cast<A830SmmuHostPlatform *>(cookie);
-        if(!p->poll_due)return false;
-        if(p->uncertainPollOnCancel)p->uncertainPollOnCancel->kickGpuPoll(0,false);
-        p->poll_due=0;
-        return true;
-    }
-    void runPoll(A830Smmu &smmu,bool accessible)
-    {
-        MODEL_CHECK(poll_due && poll_due>=clock);
-        clock=poll_due;
-        poll_due=0;
-        smmu.runGpuPoll(accessible);
-    }
     static void fences(void *cookie,uint32_t *completed,uint32_t *issued)
     {
         auto *p=static_cast<A830SmmuHostPlatform *>(cookie);
@@ -232,10 +213,16 @@ struct A830SmmuHostPlatform {
             for(unsigned i=0;i<times && l.enabled;++i) {l.handler(l.context);++ran;}
         return ran;
     }
+    /* The dispatcher may already have accepted the interrupt when the distributor is masked. */
+    void deliverPending(uint32_t intid)
+    {
+        for(Line &l:lines)if(l.intid==intid) {l.handler(l.context);return;}
+        MODEL_CHECK(false);
+    }
     A830SmmuPlatform platform(bool irqs=true)
     {
         current()=this;
-        return {this,now,delay,irqs?attach:nullptr,irqs?disable:nullptr,irqs?enable:nullptr,notify,aperture,fenced?fences:nullptr};
+        return {this,now,delay,irqs?attach:nullptr,irqs?setEnabled:nullptr,notify,aperture,fenced?fences:nullptr};
     }
 };
 /* The 13T board values (ARCHITECTURE 3.5): CB0 GPU (slots 0 and 3, SIDs 0 and 1), CB2 GMU (slot 1, SID 5), ACTLR 0x303. */

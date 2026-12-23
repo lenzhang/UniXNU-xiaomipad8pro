@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: MIT
 """Grade the panel side of a browser animation: PianoDpu's flip ring (machdep.piano_dpu_flip_ring) over a time window.
 
-The ring holds one record per latched flip of a NEW surface (package/PianoDpu/DpuFlipRing.h), so while one window
-animates every refresh, an interval of two periods between records is a refresh that showed the previous frame again.
+The PianoDpu flip service records each latch of a new surface (package/PianoDpu/DpuFlipRing.h).
+While a window animates every refresh, an interval of two periods between records is a refresh
+that showed the previous frame again.
 It counts every composed desktop frame, whichever app caused it: an upper bound for the animating window's own frames.
 The latch time is the record time minus the lines since the reference line (the start of the arc of line positions the
 flip thread was seen at), as tooling/native/piano-frametime/flip_ring.c does, so intervals come out in whole periods.

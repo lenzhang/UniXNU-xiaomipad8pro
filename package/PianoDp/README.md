@@ -31,7 +31,7 @@ until a DP partner's notification arrives. Nothing DP has run on the tablet yet 
 
 - **D4** (`piano-dp-stream=1`) offers 1080p60 bars. **D5** (`piano-dp-stream=2`) offers a removable physical IOMFB
   on k27.3, with one admitted EDID mode per connection. Both add `piano-dpu-dp=1 piano-dpu=2 piano-dpu-flip=4
-  piano-dpu-smmu=3 native-gop-display-flip=0` to the D3 profile and require fixed 120 Hz on both DSI links.
+  piano-dpu-smmu=3` to the D3 profile and require fixed 120 Hz on both DSI links.
   PianoDpu reserves two guarded IOVA slots under the primary B1b root. Connect and disconnect update those leaf entries
   with address-scoped invalidation. Teardown acknowledges the external VBIF halt, stops INTF_0, clears its routes and
   synchronizes the external PTE invalidations before releasing DMA backing and allowing the link to close. A DP pipe carries the

@@ -17,36 +17,6 @@ using AsyncWaitFn = void (*)(id, SEL, MTLCommandBufferHandler);
 static const SEL kSchedAsyncSel = sel_registerName("__waitUntilScheduledAsync:");
 static const SEL kCompAsyncSel = sel_registerName("__waitUntilCompletedAsync:");
 
-struct WorkerPause {
-    dispatch_semaphore_t entered = dispatch_semaphore_create(0);
-    dispatch_semaphore_t release = dispatch_semaphore_create(0);
-};
-
-id<MTLCommandBuffer> pauseWorker(id<MTLDevice> device, const std::shared_ptr<WorkerPause>& pause)
-{
-    id<MTLCommandQueue> holdQ = [device newCommandQueue];
-    id<MTLCommandBuffer> holder = [holdQ commandBuffer];
-    const size_t page = getpagesize();
-    void* pages = mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    require(pages != MAP_FAILED, "dm43 mmap worker pause");
-    @autoreleasepool {
-        auto buf = [device newBufferWithBytesNoCopy:pages length:page options:shared
-            deallocator:^(void* addr, NSUInteger len) {
-                dispatch_semaphore_signal(pause->entered);
-                dispatch_semaphore_wait(pause->release, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
-                munmap(addr, len);
-            }];
-        require(buf != nil, "dm43 noCopy worker pause");
-        auto blit = [holder blitCommandEncoder];
-        [blit fillBuffer:buf range:NSMakeRange(0, 64) value:0x55];
-        [blit endEncoding];
-    }
-    [holder commit];
-    require(dispatch_semaphore_wait(pause->entered, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0,
-            "dm43 worker did not pause in holder deallocator");
-    return holder;
-}
-
 id<MTLTexture> wrapSurface(id<MTLDevice> device, IOSurfaceRef surf, unsigned w, unsigned h)
 {
     auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -145,8 +115,8 @@ void testDeferredImmediateWaitersAfterSubmit(id<MTLDevice> device, id<MTLCommand
     }
 
     constexpr unsigned kPasses = 6;
-    auto pause = std::make_shared<WorkerPause>();
-    id<MTLCommandBuffer> holder = pauseWorker(device, pause);
+    auto pause = std::make_shared<HostEncodeGate>();
+    id<MTLCommandBuffer> holder = pauseHostEncodeWorker(device, *pause);
 
     const auto before = readStats();
     auto cb = [queue commandBuffer];
@@ -557,8 +527,8 @@ void testFailedPromiseRuntimeParkAsyncWaitersRunOnce(id<MTLDevice> device,
     id<MTLTexture> tex = wrapSurface(device, tile.surface, 64, 64);
 
     auto ev = [device newSharedEvent];
-    auto pause = std::make_shared<WorkerPause>();
-    id<MTLCommandBuffer> holder = pauseWorker(device, pause);
+    auto pause = std::make_shared<HostEncodeGate>();
+    id<MTLCommandBuffer> holder = pauseHostEncodeWorker(device, *pause);
 
     auto b1 = [q1 commandBuffer];
     encodeFailingPass(b1, tex);

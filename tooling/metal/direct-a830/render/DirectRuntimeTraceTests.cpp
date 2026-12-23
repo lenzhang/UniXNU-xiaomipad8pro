@@ -199,7 +199,7 @@ struct TraceFixture {
         const auto fence = engine.submit(commands);
         const auto now = transport->stats();
         require(fence != 0 && now.submitted - old.submitted == commands.streams().size() &&
-                now.retired == now.submitted, "SubmitPins job submitted and retired");
+                now.retired == now.submitted, "SubmitJob job submitted and retired");
     }
 
     // One frame's pass: clear-store BGRA output, one draw with an offset
@@ -1706,6 +1706,7 @@ void brsp_live_ablation(std::span<const uint8_t> library)
 
     // 7. Warm on-disk shader cache hit still retains SPIR-V and supports live ablation.
     {
+        f.engine.flush_shader_cache();
         std::filesystem::remove(trigger);
         TraceFixture warm(library, false);
         warm.engine.trace().set_trigger_path(trigger);

@@ -449,7 +449,7 @@ static inline const char *NativeAdrenoMethodName(uint32_t method)
     static const char *const names[]={nullptr,"Query","BoAlloc","BoMap","BoFree",nullptr,"WaitFence","GetTimestamp","GetStatus",
                                       "SetMetadata","GetMetadata","CreateQueue","CloseQueue","BoCpuMap","BoCpuUnmap","GetDeviceInfo",
                                       "BoImport","SetPriority","Note",nullptr,"GetSurfaceGen","BoSetPurgeable",
-                                      "SubmitPins"};
+                                      "GetTransientInfo","SubmitJob"};
     return method<sizeof names/sizeof names[0]?names[method]:nullptr;
 }
 /* IOReturn.h's name of the codes the shell and its core answer, null for another. */
@@ -481,7 +481,7 @@ static inline const char *NativeAdrenoReturnName(IOReturn status)
 static inline bool NativeAdrenoCallRoutine(uint32_t method,IOReturn status)
 {
     return !status || (method==6 /* WaitFence */ && uint32_t(status)==0xe00002d6u) ||
-           ((method==NativeAdrenoMethodSubmitPins || method==NativeAdrenoMethodBoFree) && uint32_t(status)==0xe00002d5u) ||
+           ((method==NativeAdrenoMethodSubmitJob || method==NativeAdrenoMethodBoFree) && uint32_t(status)==0xe00002d5u) ||
            (method==8 /* GetStatus */ && uint32_t(status)==0xe00002c7u);
 }
 /* How often a repeated event is written: its first time, then at its 10th, 100th, 1000th, ... occurrence with the count, so a failure
@@ -568,9 +568,8 @@ uint32_t native_adreno_coherent_imports(void);
 IOReturn native_adreno_fence_event_wait(uint32_t seq,uint64_t timeout_ns,pianodisplay::FenceWake *wake=nullptr);
 IOReturn native_adreno_display_fence_watch(uint32_t seq,uint64_t timeout_ns,pianodisplay::FenceWake *wake=nullptr);
 /* Per-surface GPU fence (NativeAdrenoSurfaceFence.h, NativeAdrenoPublish.cpp; the board's callPlatformFunction
- * "native-adreno-surface-fences": param1 = uint64_t *firstPa, param2 = NativeAdrenoSurfaceFenceReply *). machdep.piano_surface_fence
- * (native_adreno_surface_fence_enabled, default 1) is the live off-control. */
-extern "C" volatile uint32_t native_adreno_surface_fence_enabled;
+ * "native-adreno-surface-fences-v2": param1 = uint64_t *firstPa, param2 = NativeAdrenoSurfaceFenceReply *). */
+extern "C" bool native_adreno_fence_sequence(uint64_t *issued,uint64_t *completed);
 extern "C" IOReturn native_adreno_surface_fences(uint64_t firstPa,NativeAdrenoSurfaceFenceReply *reply);
 /* The promise behind the plugin's seed rule (AdrenoMetal SurfaceMaintenance.h, METAL2VULKAN_SURFACE_CLEAN=seed), a property of the accelerator and
  * the published service, value 1: NativeAdrenoVm's map path cleans a non-coherent import through its physical pages, invalidating

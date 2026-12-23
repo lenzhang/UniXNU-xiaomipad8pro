@@ -573,7 +573,7 @@ def main():
         print('\n' + failure, file=sys.stderr)
     if failures:
         raise SystemExit(f'{len(failures)} check(s) failed')
-    print(f'PASS: Turnip ({library.name}, arm64e) on Adreno830 ABI v5 over the host kernel stack: AGXAccelerator, versioned plugin open, '
+    print(f'PASS: Turnip ({library.name}, arm64e) on Adreno830 ABI v6 over the host kernel stack: AGXAccelerator, versioned plugin open, '
           'NTNL tunnel; no GPU')
 
 

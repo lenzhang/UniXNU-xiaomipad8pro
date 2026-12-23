@@ -5,11 +5,13 @@
 namespace {
 
 enum DirectScheduleMetric {
-    scheduleWait, readyToScheduled, pollLate, groupTailLag, scheduleApiWait, scheduleMetricCount
+    scheduleWait, readyToScheduled, groupTailLag, scheduleApiWait,
+    eventToRetire, executorAge, retireToPresent, scheduleMetricCount
 };
 constexpr const char* directScheduleNames[] = {
     "surface_schedule_wait_us", "surface_ready_to_scheduled_us",
-    "retire_poll_late_us", "retire_group_tail_lag_us", "wait_until_scheduled_us"
+    "retire_group_tail_lag_us", "wait_until_scheduled_us",
+    "retire_event_to_retire_us", "retire_executor_queue_age_us", "retire_to_present_us"
 };
 enum class DirectScheduleReason : unsigned {
     unknown, existingIssue, sideCompute, staging, count
@@ -48,6 +50,7 @@ struct DirectScheduleHistogram {
 struct DirectScheduleStats {
     DirectScheduleHistogram hist[scheduleMetricCount];
     std::atomic<uint64_t> atEntry{0}, atIssue{0}, failed{0}, atRetire{0}, missingEndpoint{0};
+    std::atomic<uint64_t> retirementStalls{0};
     std::atomic<uint64_t> reasons[unsigned(DirectScheduleReason::count)]{};
 };
 
@@ -118,6 +121,7 @@ extern "C" int piano_direct_schedule_stats(unsigned cohort, char* out, size_t si
            U(stats.missingEndpoint.load(std::memory_order_relaxed)));
     for (unsigned i = 0; i < std::size(directScheduleReasonNames); ++i)
         append(" %s=%llu", directScheduleReasonNames[i], U(stats.reasons[i].load(std::memory_order_relaxed)));
+    append(" retirement_stalls=%llu", U(stats.retirementStalls.load(std::memory_order_relaxed)));
     for (unsigned metric = 0; metric < scheduleMetricCount; ++metric) {
         const auto& h = stats.hist[metric];
         std::array<uint64_t, directScheduleLimits.size() + 1> buckets;
@@ -136,7 +140,7 @@ extern "C" int piano_direct_schedule_stats(unsigned cohort, char* out, size_t si
 
 static void directLogScheduleStats(os_log_t log)
 {
-    char line[1536];
+    char line[2048];
     for (unsigned cohort = 0; cohort < directScheduleClasses; ++cohort) {
         piano_direct_schedule_stats(cohort, line, sizeof(line));
         if (log)

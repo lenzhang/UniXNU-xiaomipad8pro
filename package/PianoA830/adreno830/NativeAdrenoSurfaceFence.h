@@ -3,11 +3,11 @@
  *
  * The display copy worker used to wait for the newest fence the ring had handed out when a swap was programmed: every client's
  * work, not the work that wrote the scanout surface. This table remembers, per physical page, the newest fence of a submit
- * that declared a write to it (the SubmitPins access manifest), so the display can ask for the fence of ITS surface only.
+ * that declared a write to it (the SubmitJob access manifest), so the display can ask for the fence of ITS surface only.
  *
  * Rules (the host test pins each):
  *  - A submit records its write set: every page address of a Write access, with the submit's fence. The newest fence per page
- *    only ever grows (wrap-safe, fence 0 is "none").
+ *    only ever grows (64-bit issued sequence, fence 0 is "none").
  *  - A submit with no manifest, an incomplete one, or one that could not be resolved to pages ("unmanifested") may have written
  *    anywhere: it raises the unmanifested high-water, and every matched query is raised to it (never lower).
  *  - A query for a page the table does not know answers "not matched": the caller keeps today's rule (the ring's newest fence).
@@ -31,26 +31,22 @@ enum : uint32_t {
     NativeAdrenoSurfaceFenceReadTries = 8
 };
 
-/* The provider's answer, plain data shared with NativeGopDisplay by callPlatformFunction("native-adreno-surface-fences"):
- * param1 = uint64_t* firstPa, param2 = this struct (32 bytes). */
+/* The provider's answer, plain data shared with NativeGopDisplay by callPlatformFunction("native-adreno-surface-fences-v2"):
+ * param1 = uint64_t* firstPa, param2 = this struct (40 bytes). */
 struct NativeAdrenoSurfaceFenceReply {
-    uint32_t global;         /* the ring's newest issued fence (today's rule) */
-    uint32_t retired;        /* the newest fence the CP completed */
-    uint32_t target;         /* matched: the surface's own fence (raised by the unmanifested high-water); else global */
+    uint64_t global;         /* the ring's newest issued fence (today's rule) */
+    uint64_t retired;        /* the newest fence the CP completed */
+    uint64_t target;         /* matched: the surface's own fence (raised by the unmanifested high-water); else global */
+    uint64_t writer;         /* matched: page record before applying the unmanifested high-water */
     uint32_t matched;        /* 1: the page is in the table */
     uint32_t unmanifested;   /* 1: the target was raised by an unmanifested submit */
-    uint32_t reserved[3];
 };
-static_assert(sizeof(NativeAdrenoSurfaceFenceReply) == 32, "surface fence reply is a cross-kext POD");
+static_assert(sizeof(NativeAdrenoSurfaceFenceReply) == 40, "surface fence reply is a cross-kext POD");
 
-/* Fence 0 is "none"; ordering is the signed distance within half the 32-bit range. */
-constexpr bool NativeAdrenoSurfaceFenceNewer(uint32_t a, uint32_t b)
+/* The low word is the CP fence. The high word comes from the ring's issued sequence. */
+constexpr uint64_t NativeAdrenoSurfaceFenceMax(uint64_t a, uint64_t b)
 {
-    return a && (!b || int32_t(a - b) > 0);
-}
-constexpr uint32_t NativeAdrenoSurfaceFenceMax(uint32_t a, uint32_t b)
-{
-    return NativeAdrenoSurfaceFenceNewer(b, a) ? b : a;
+    return a < b ? b : a;
 }
 
 struct NativeAdrenoSurfaceFenceStats {
@@ -61,18 +57,19 @@ struct NativeAdrenoSurfaceFenceStats {
 struct NativeAdrenoSurfaceFenceTable {
     struct Slot {
         uint64_t pa;                                   /* page-aligned physical address, 0 = empty */
-        uint32_t fence[NativeAdrenoSurfaceFenceRings];
+        uint64_t fence[NativeAdrenoSurfaceFenceRings];
         uint32_t seq;                                  /* insertion/touch order (LRU) */
     };
     struct Set {
-        uint32_t version;                              /* odd while a writer changes the set */
-        uint32_t evicted[NativeAdrenoSurfaceFenceRings];
+        uint64_t version;                              /* odd while a writer changes the set */
+        uint64_t evicted[NativeAdrenoSurfaceFenceRings];
         Slot slot[NativeAdrenoSurfaceFenceWays];
     };
     Set set[NativeAdrenoSurfaceFenceSets];
-    uint32_t last_submitted[NativeAdrenoSurfaceFenceRings];
-    uint32_t unmanifested[NativeAdrenoSurfaceFenceRings];
-    uint32_t epoch, seq, lock;
+    uint64_t last_submitted[NativeAdrenoSurfaceFenceRings];
+    uint64_t unmanifested[NativeAdrenoSurfaceFenceRings];
+    uint64_t epoch;
+    uint32_t seq, lock;
     mutable NativeAdrenoSurfaceFenceStats stats;   /* relaxed counters: the const query adds to them */
 
     static constexpr uint32_t setFor(uint64_t pa)
@@ -83,7 +80,7 @@ struct NativeAdrenoSurfaceFenceTable {
     /* One submit. `pas` are the pages its manifest declared written (BO pages, any alignment: rounded down here), `complete`
      * the manifest's own verdict that the list names every write (complete with count 0 is a submit that writes no BO). Not
      * complete, over the cap or a null list with a count: unmanifested. */
-    void record(const uint64_t *pas, uint32_t count, bool complete, uint32_t fence, uint32_t ring = 0)
+    void record(const uint64_t *pas, uint32_t count, bool complete, uint64_t fence, uint32_t ring = 0)
     {
         if (!fence || ring >= NativeAdrenoSurfaceFenceRings) return;
         const bool listed = complete && (pas || !count) && count <= NativeAdrenoSurfaceFenceMaxWrites;
@@ -100,35 +97,36 @@ struct NativeAdrenoSurfaceFenceTable {
     }
 
     /* A device recovery (the epoch is the device's recovery count): anything issued so far may be a lost or replayed job. */
-    void recordRecovery(uint32_t newEpoch, uint32_t lastIssued, uint32_t ring = 0)
+    void recordRecovery(uint64_t newEpoch, uint64_t lastIssued, uint32_t ring = 0)
     {
         if (ring >= NativeAdrenoSurfaceFenceRings) return;
         if (__atomic_load_n(&epoch, __ATOMIC_ACQUIRE) == newEpoch) return;
         acquire();
-        if (epoch != newEpoch) {
-            epoch = newEpoch;
-            const uint32_t high = NativeAdrenoSurfaceFenceMax(last_submitted[ring], lastIssued);
+        if (__atomic_load_n(&epoch, __ATOMIC_RELAXED) != newEpoch) {
+            const uint64_t high = NativeAdrenoSurfaceFenceMax(last_submitted[ring], lastIssued);
             unmanifested[ring] = NativeAdrenoSurfaceFenceMax(unmanifested[ring], high);
             add(&stats.recoveries, 1);
+            __atomic_store_n(&epoch, newEpoch, __ATOMIC_RELEASE);
         }
         release();
     }
 
     /* The provider's lookup: `global` is the ring's newest issued fence, read by the caller. Lock-free. Fills target/matched/
      * unmanifested; global/retired are the caller's. No match (or no stable read): target = global, matched 0. */
-    void query(uint64_t firstPa, uint32_t global, NativeAdrenoSurfaceFenceReply *reply, uint32_t ring = 0) const
+    void query(uint64_t firstPa, uint64_t global, NativeAdrenoSurfaceFenceReply *reply, uint32_t ring = 0) const
     {
         reply->target = global;
+        reply->writer = 0;
         reply->matched = reply->unmanifested = 0;
         add(&stats.queries, 1);
         const uint64_t pa = firstPa & ~UINT64_C(4095);
         if (!pa || ring >= NativeAdrenoSurfaceFenceRings) return;
         const Set &s = set[setFor(pa)];
         for (uint32_t tries = 0; tries < NativeAdrenoSurfaceFenceReadTries; ++tries) {
-            const uint32_t v = __atomic_load_n(&s.version, __ATOMIC_ACQUIRE);
+            const uint64_t v = __atomic_load_n(&s.version, __ATOMIC_ACQUIRE);
             if (v & 1) continue;
             bool found = false;
-            uint32_t fence = 0;
+            uint64_t fence = 0;
             for (uint32_t w = 0; w < NativeAdrenoSurfaceFenceWays; ++w) {
                 if (__atomic_load_n(&s.slot[w].pa, __ATOMIC_RELAXED) == pa) {
                     fence = __atomic_load_n(&s.slot[w].fence[ring], __ATOMIC_RELAXED);
@@ -139,15 +137,14 @@ struct NativeAdrenoSurfaceFenceTable {
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
             if (__atomic_load_n(&s.version, __ATOMIC_RELAXED) != v) continue;
             if (!found) return;
-            const uint32_t floor = __atomic_load_n(&unmanifested[ring], __ATOMIC_ACQUIRE);
-            uint32_t target = fence;
-            if (NativeAdrenoSurfaceFenceNewer(floor, target)) {
+            const uint64_t floor = __atomic_load_n(&unmanifested[ring], __ATOMIC_ACQUIRE);
+            uint64_t target = fence;
+            if (floor > target) {
                 target = floor;
                 reply->unmanifested = 1;
                 add(&stats.fallbacks, 1);
             }
-            /* The table never holds a fence the ring did not issue; if it does (a ring restarted its numbering) trust the ring. */
-            if (NativeAdrenoSurfaceFenceNewer(target, global)) target = global;
+            reply->writer = fence;
             reply->target = target;
             reply->matched = 1;
             add(&stats.matched, 1);
@@ -156,8 +153,8 @@ struct NativeAdrenoSurfaceFenceTable {
         add(&stats.contended, 1);
     }
 
-    uint32_t lastSubmitted(uint32_t ring = 0) const {return __atomic_load_n(&last_submitted[ring], __ATOMIC_ACQUIRE);}
-    uint32_t unmanifestedHigh(uint32_t ring = 0) const {return __atomic_load_n(&unmanifested[ring], __ATOMIC_ACQUIRE);}
+    uint64_t lastSubmitted(uint32_t ring = 0) const {return __atomic_load_n(&last_submitted[ring], __ATOMIC_ACQUIRE);}
+    uint64_t unmanifestedHigh(uint32_t ring = 0) const {return __atomic_load_n(&unmanifested[ring], __ATOMIC_ACQUIRE);}
 
 private:
     static void add(uint64_t *counter, uint64_t n) {__atomic_fetch_add(counter, n, __ATOMIC_RELAXED);}
@@ -169,11 +166,11 @@ private:
     }
     void release() {__atomic_store_n(&lock, 0u, __ATOMIC_RELEASE);}
 
-    void insertLocked(uint64_t pa, uint32_t fence, uint32_t ring)
+    void insertLocked(uint64_t pa, uint64_t fence, uint32_t ring)
     {
         if (!pa) return;
         Set &s = set[setFor(pa)];
-        const uint32_t v = s.version;
+        const uint64_t v = s.version;
         __atomic_store_n(&s.version, v + 1, __ATOMIC_RELAXED);
         __atomic_thread_fence(__ATOMIC_RELEASE);
         Slot *hit = nullptr, *empty = nullptr, *oldest = nullptr;
@@ -205,62 +202,71 @@ private:
 /* The display's pick (NativeGopDisplay::prepareProgrammed; portable so tests/gop_surface_fence_host.cpp runs the same code): given
  * what it already chose (`fenced`/`fence`: today's rule, the ring's newest fence or the ticket) and the provider's answer for the
  * swap surface's first page, which fence the swap's job waits for. Only a matched answer changes it, to the surface's own target;
- * switch off, a provider that does not answer, a swap with no surface page and a page the table never saw leave the choice
+ * a provider that does not answer, a swap with no surface page and a page the table never saw leave the choice
  * bit for bit as it was. `saved` is how many fences the pick excludes from the wait (today's fence minus the target, never < 0). */
 enum NativeAdrenoSurfaceFenceAnswer : uint32_t {
-    NativeAdrenoSurfaceFenceAnswerOff = 0,       /* machdep.piano_surface_fence=0 (kIOReturnUnsupported) */
-    NativeAdrenoSurfaceFenceAnswerNotReady = 1,  /* no provider, before S9, after a loss, recovering */
-    NativeAdrenoSurfaceFenceAnswerNoPage = 2,    /* the swap has no surface page to ask for: not asked */
-    NativeAdrenoSurfaceFenceAnswerReply = 3      /* the reply is valid */
+    NativeAdrenoSurfaceFenceAnswerNotReady = 0,  /* no provider, before S9, after a loss, recovering */
+    NativeAdrenoSurfaceFenceAnswerNoPage = 1,    /* the swap has no surface page to ask for: not asked */
+    NativeAdrenoSurfaceFenceAnswerReply = 2      /* the reply is valid */
 };
 enum NativeAdrenoSurfaceFenceKind : uint32_t {
-    NativeAdrenoSurfaceFenceKept = 0,   /* off / not ready / no page / nothing fenced to begin with */
+    NativeAdrenoSurfaceFenceKept = 0,   /* not ready / no page / nothing fenced to begin with */
     NativeAdrenoSurfaceFenceMiss = 1,   /* asked, the page is not in the table */
     NativeAdrenoSurfaceFenceHit = 2     /* the surface's own target replaced the choice */
 };
 struct NativeAdrenoSurfaceFencePick {
     bool fenced;
-    uint32_t fence;
+    uint64_t fence;
     uint32_t kind;
-    uint32_t saved;
+    uint64_t saved;
 };
+/* A later opaque submit says nothing about which pre-PROGRAM write it
+ * superseded. Cover the original watermark and any known page writer. */
+constexpr uint64_t NativeAdrenoSurfaceFenceTarget(const NativeAdrenoSurfaceFenceReply &reply, uint64_t programmed)
+{
+    if (reply.unmanifested && reply.target > programmed)
+        return NativeAdrenoSurfaceFenceMax(programmed, reply.writer);
+    return reply.target;
+}
+
 constexpr NativeAdrenoSurfaceFencePick NativeAdrenoSurfaceFencePickFence(uint32_t answer, const NativeAdrenoSurfaceFenceReply &reply,
-                                                                         bool fenced, uint32_t fence)
+                                                                         bool fenced, uint64_t fence)
 {
     if (!fenced || answer != NativeAdrenoSurfaceFenceAnswerReply) return {fenced, fence, NativeAdrenoSurfaceFenceKept, 0};
     if (!reply.matched || !reply.target) return {fenced, fence, NativeAdrenoSurfaceFenceMiss, 0};
-    const uint32_t saved = NativeAdrenoSurfaceFenceNewer(fence, reply.target) ? fence - reply.target : 0;
-    return {true, reply.target, NativeAdrenoSurfaceFenceHit, saved};
+    const uint64_t target = NativeAdrenoSurfaceFenceTarget(reply, fence);
+    const uint64_t saved = fence > target ? fence - target : 0;
+    return {true, target, NativeAdrenoSurfaceFenceHit, saved};
 }
 
 /* Whether `fence` is retired at CP completion watermark `retired` (fence 0 is "none", always retired; wrap-safe). */
-constexpr bool NativeAdrenoSurfaceFenceRetired(uint32_t fence, uint32_t retired)
+constexpr bool NativeAdrenoSurfaceFenceRetired(uint64_t fence, uint64_t retired)
 {
-    return !NativeAdrenoSurfaceFenceNewer(fence, retired);
+    return fence <= retired;
 }
 
 /* Flip-time check for a Hit-picked job (NativeGopDisplay::checkSurfaceFence; portable so tests/gop_surface_fence_host.cpp runs
  * the same code): after the job's fence wait, the display re-queries the provider for the same surface page.
  *  - early: matched with a non-zero t2 newer than picked and not newer than globalAtProgram (a write issued before PROGRAM but
- *    recorded after the pick, or any missed writer) and t2 is not yet retired; distance = t2 - picked (mod 2^32).
+ *    recorded after the pick, or any missed writer) and t2 is not yet retired; distance = t2 - picked in the issued sequence.
  *  - advanced: globalAtProgram is not retired at flip time (the old newest-fence rule would still be waiting).
- *  - unknown: the re-query did not match (NotReady / off / evicted / zero target).
+ *  - unknown: the re-query did not match (NotReady / evicted / zero target).
  * Fence 0 is "none": picked == 0 or globalAtProgram == 0 yields neither early, advanced nor unknown. */
 struct NativeAdrenoSurfaceFenceCheckResult {
     bool early;
     bool advanced;
     bool unknown;
-    uint32_t distance;
+    uint64_t distance;
 };
 constexpr NativeAdrenoSurfaceFenceCheckResult NativeAdrenoSurfaceFenceCheck(
-    uint32_t picked, uint32_t globalAtProgram, uint32_t t2, bool matched, bool t2Retired, bool globalRetired)
+    uint64_t picked, uint64_t globalAtProgram, uint64_t t2, bool matched, bool t2Retired, bool globalRetired)
 {
     if (!picked || !globalAtProgram) return {false, false, false, 0};
     if (!matched || !t2) return {false, false, true, 0};
-    const bool laterWriter = NativeAdrenoSurfaceFenceNewer(t2, picked) && !NativeAdrenoSurfaceFenceNewer(t2, globalAtProgram);
+    const bool laterWriter = t2 > picked && t2 <= globalAtProgram;
     const bool early = laterWriter && !t2Retired;
     const bool advanced = !globalRetired;
-    return {early, advanced, false, early ? uint32_t(t2 - picked) : 0u};
+    return {early, advanced, false, early ? t2 - picked : 0u};
 }
 
 #endif

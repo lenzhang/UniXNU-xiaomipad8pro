@@ -286,8 +286,38 @@ static uint8_t *read_file(const char *path, size_t *length)
 /* One compile attempt per function, in its own process. The child writes
  * the function's line itself; the parent only adds the timeout and crash
  * lines. */
+/* PIANO_BATCH_TIMEOUT_S: the per-function limit in seconds (default 10; a
+ * loaded host makes large kernels pass it). PIANO_BATCH_ONLY: a comma-separated
+ * list of function names to compile (default: all), to recheck single rows. */
+static long batch_timeout_s(void)
+{
+   const char *v = getenv("PIANO_BATCH_TIMEOUT_S");
+   long s = v ? strtol(v, NULL, 10) : 0;
+   return s > 0 ? s : 10;
+}
+
+static int batch_selected(const char *name)
+{
+   const char *only = getenv("PIANO_BATCH_ONLY");
+   if (!only || !*only)
+      return 1;
+   const size_t n = strlen(name);
+   for (const char *p = only; *p;) {
+      const char *e = strchr(p, ',');
+      const size_t l = e ? (size_t)(e - p) : strlen(p);
+      if (l == n && !strncmp(p, name, n))
+         return 1;
+      if (!e)
+         break;
+      p = e + 1;
+   }
+   return 0;
+}
+
 static void run_function(const char *name, uint32_t stage)
 {
+   if (!batch_selected(name))
+      return;
    if (stage == 5) {
       emit(name, stage_name(stage), "SKIP", "stage",
            "function-table entry, not a stage", NULL);
@@ -332,8 +362,9 @@ static void run_function(const char *name, uint32_t stage)
       if (waitpid(pid, &status, WNOHANG) == pid)
          break;
       clock_gettime(CLOCK_MONOTONIC, &now);
-      if (now.tv_sec - start.tv_sec > 10 ||
-          (now.tv_sec - start.tv_sec == 10 && now.tv_nsec - start.tv_nsec > 0)) {
+      const long limit = batch_timeout_s();
+      if (now.tv_sec - start.tv_sec > limit ||
+          (now.tv_sec - start.tv_sec == limit && now.tv_nsec - start.tv_nsec > 0)) {
          kill(pid, SIGKILL);
          waitpid(pid, &status, 0);
          timed_out = 1;
@@ -341,9 +372,11 @@ static void run_function(const char *name, uint32_t stage)
       }
       usleep(50 * 1000);
    }
-   if (timed_out)
-      emit(name, stage_name(stage), "FAIL", "timeout", "per-function timeout (10 s)", NULL);
-   else if (WIFSIGNALED(status)) {
+   if (timed_out) {
+      char reason[64];
+      snprintf(reason, sizeof(reason), "per-function timeout (%ld s)", batch_timeout_s());
+      emit(name, stage_name(stage), "FAIL", "timeout", reason, NULL);
+   } else if (WIFSIGNALED(status)) {
       char reason[128];
       snprintf(reason, sizeof(reason), "child killed by signal %d (%s)",
                WTERMSIG(status), strsignal(WTERMSIG(status)));

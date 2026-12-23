@@ -442,30 +442,30 @@ struct ScanoutSource {
 struct Job {
   enum Kind : uint8_t {kNone = 0, kCursor = 1, kFull = 2};
   Kind kind = kNone;
-  bool refresh = false;   // a refresh copy (no swap waits for it)
-  bool last = false;      // the countdown's last refresh (tick 30): it runs even after a fence-covered frame
-  bool fenced = false;    // wait for the GPU's fence first
+  // Keep the flags in one byte so the queued job still fits in its original storage.
+  bool refresh : 1 = false;   // a refresh copy (no swap waits for it)
+  bool last : 1 = false;      // the countdown's last refresh (tick 30) runs even after a fence-covered frame
+  bool fenced : 1 = false;    // wait for the GPU's fence first
+  bool surfaceAcquire : 1 = false;  // ordinary presentation can acquire just this base surface
+  bool flip : 1 = false;      // flip mode: a full job may be shown by the DPU itself
+  bool frameAll : 1 = true;   // layer 0 requires a full refresh
+  bool video : 1 = false;     // piano-dpu-yuv: a fullscreen 420v holds the base pipes
+  bool overlayChanged : 1 = false;  // layer 1 was shown, moved, given another image or hidden
+  uint8_t scanoutActive = 0, scanoutChanged = 0;  // raw IOMFB slot masks before the cursor policy
   uint32_t fence = 0;
-  uint32_t surfaceFenceGlobal = 0;   // per-surface fence Hit only: program-time global fence for flip-time check
-  // What of layer 0 the job must compose (damage, 2026-11-12): frameAll, the whole panel (a frame without a dirty region, layer 0
-  // off, a forced refresh); else only frameDamage (a frame's dirty region, possibly empty; a cursor job's is empty). A refresh of the
-  // countdown has neither: the copy thread recomposes what it drew since its last whole composition, or the whole panel (planJob).
+  // Damage to layer 0 for a job that does not refresh the whole panel.
   Rect frameDamage;
-  bool flip = false;      // flip mode: a full job may be shown by the DPU itself
-  bool frameAll = true;
-  bool video = false;     // piano-dpu-yuv: a fullscreen 420v holds the base pipes (the surface itself is the display's, not the job's)
-  bool overlayChanged = false;   // layer 1 was shown, moved, given another image or hidden (a damage plan then redraws its rectangles)
   const void *base = nullptr;      // layer 0 (nullptr: black)
   const void *overlay = nullptr;   // layer 1 (nullptr: hidden)
   int32_t x1 = 0, y1 = 0;
   uint64_t serial = 0;    // the order of the jobs: they run in increasing serials
   uint64_t displayGeneration = 0;  // physical DP only
-  uint8_t scanoutActive = 0, scanoutChanged = 0;  // raw IOMFB slot masks before the cursor policy
   bool scanoutFullscreen = false, scanoutFamilyReady = false;
   bool gpuRepair = false; // rebuild the firmware framebuffer after an expired writer retires
   bool cursorPositionOnly = false;   // the overlay change only moves an already mapped DMA4 image
   ScanoutSource scanout[2];  // both supported layers, including unchanged layers
   uint32_t scaledWidth = 0, scaledHeight = 0;
+  uint64_t fenceSequence = 0;  // full issued sequence for an ordinary PROGRAM snapshot
 
   bool onlyCursorPosition() const { return kind == kCursor && cursorPositionOnly; }
 };
@@ -491,8 +491,10 @@ inline Job mergeJobs(const Job &older, const Job &newer)
   if (!newer.fenced && older.fenced && !j.onlyCursorPosition()) {
     j.fenced = true;
     j.fence = older.fence;
-    if (newer.cursorPositionOnly) j.surfaceFenceGlobal = older.surfaceFenceGlobal;
+    j.fenceSequence = older.fenceSequence;
+    if (newer.cursorPositionOnly) j.surfaceAcquire = older.surfaceAcquire;
   }
+  if (j.overlay && j.overlayChanged && !j.cursorPositionOnly) j.surfaceAcquire = false;
   // A cursor-only update can overtake a desktop swap waiting for the worker.
   // Carry the base change and its rectangle proof into the combined job.
   j.scanoutChanged |= older.scanoutChanged;
@@ -559,22 +561,24 @@ inline bool hasReleased(const LayerChange &change)
 // Guard against LIFO head-insertion cursor inversions in IOMobileFramebufferLegacy's kSwapQueueFirst:
 // if a same-glyph cursor move arrives with an older swapID than the newest cursor update already applied,
 // strip layer 1 so the cursor never snaps backward. Surface show/hide/glyph-switch updates are never dropped.
+inline bool staleCursorMove(bool sameGlyph, uint32_t swapID, uint32_t &lastCursorSwapID, bool &hasCursorSwapID)
+{
+  if (!swapID) return false;
+  const bool newer = !hasCursorSwapID || static_cast<int32_t>(swapID - lastCursorSwapID) > 0;
+  if (sameGlyph && !newer) return true;
+  lastCursorSwapID = swapID;
+  hasCursorSwapID = true;
+  return false;
+}
 inline bool dropStaleCursorMove(SwapLayers &composedJob, SwapLayers &composed, const LayerState &current,
                                 uint32_t swapID, uint32_t &lastCursorSwapID, bool &hasCursorSwapID)
 {
-  if (!(composedJob.mask & 2u) || !swapID) return false;
+  if (!(composedJob.mask & 2u)) return false;
   const bool sameGlyph = composedJob.surface[1] && composedJob.surface[1] == current.surface[1];
-  const bool newer = !hasCursorSwapID || static_cast<int32_t>(swapID - lastCursorSwapID) > 0;
-  if (sameGlyph && !newer) {
-    composedJob.mask &= ~2u;
-    composed.mask &= ~2u;
-    return true;
-  }
-  if (newer || !sameGlyph) {
-    lastCursorSwapID = swapID;
-    hasCursorSwapID = true;
-  }
-  return false;
+  if (!staleCursorMove(sameGlyph, swapID, lastCursorSwapID, hasCursorSwapID)) return false;
+  composedJob.mask &= ~2u;
+  composed.mask &= ~2u;
+  return true;
 }
 // A pure same-glyph cursor move releases no surface and introduces no new glyph surface, so it can coalesce
 // into the waiting slot and complete immediately without holding kCurrentSwap across a VBlank.
@@ -652,7 +656,7 @@ inline CursorWork cursorWork(bool enabled, const PanelState &panel, const Job &j
   // A software cursor already in the splash needs a new frame to replace
   // its pixels. A cursor-only swap also cannot establish a missing base.
   if (job.kind == Job::kFull) return job.base ? CursorWork::frame : CursorWork::shadow;
-  if (!panel.cursor.empty() || (!panel.flipped && !panel.current && job.base))
+  if (!panel.cursor.empty() || (!panel.flipped && !panel.current && job.base && !job.onlyCursorPosition()))
     return CursorWork::shadow;
   return CursorWork::update;
 }

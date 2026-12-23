@@ -1759,7 +1759,7 @@ void testStreamLifecycle()
   std::map<std::string_view, uint32_t> args{{"piano-dp", 2}, {"piano-dp-train", 1}, {"piano-dp-live", 1},
     {"piano-dpu", 2}, {"piano-dpu-dp", 1}, {"piano-dpu-smmu", 3}, {"piano-dpu-flip", 4}};
   // G4 (2026-12-02): the governed panel/modes/flip terms are absent here, so they read the installed defaults (1/120/1):
-  // the DP stream structure now coexists with the live 120 Hz panel and the panel's GOP flip.
+  // the DP stream structure now coexists with the live 120 Hz panel and the panel flip path.
   const auto boot = [&](const char *key, uint32_t fallback) { return args.contains(key) ? args.at(key) : fallback; };
   CHECK(!streamRequested(0) && streamRequested(1) && streamRequested(2) && !streamRequested(3));
   CHECK(streamProfile(boot) == Stream::desktop);
@@ -1774,8 +1774,7 @@ void testStreamLifecycle()
     args[key] = previous;
   }
   // The panel coexistence terms keep the stream on at their governed defaults and any explicit panel-on value.
-  for (auto [key, value] : {std::pair<const char *, uint32_t>{"piano-dpu-panel", 1}, {"piano-dpu-modes", 120},
-                            {"native-gop-display-flip", 1}}) {
+  for (auto [key, value] : {std::pair<const char *, uint32_t>{"piano-dpu-panel", 1}, {"piano-dpu-modes", 120}}) {
     args[key] = value;
     CHECK(streamProfile(boot) == Stream::desktop);
     args.erase(key);

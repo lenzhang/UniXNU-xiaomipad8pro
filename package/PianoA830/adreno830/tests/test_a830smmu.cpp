@@ -10,7 +10,10 @@
 #include "NativeAdrenoGpuContext.h"
 #include "A830Regs.h"
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
+#include <latch>
+#include <thread>
 static bool annibale() {return adreno830_annibale()!=0;}
 static const char *profileName() {return annibale()?"annibale":"design";}
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d (%s): %s\n",__LINE__,profileName(),#x);std::exit(1);}}while(0)
@@ -36,7 +39,10 @@ static A830SmmuModel model;
 static unsigned cases;
 
 /* The context values each profile writes and the SMMU reads back (ASIDPNE is not kept). */
-static uint32_t sctlrRead(unsigned cb) {return annibale()?(cb?0x27u:0x127u):0x167u;}
+static uint32_t sctlrRead(unsigned cb,bool wired=true)
+{
+    return (annibale() && cb?0x27u:0x127u)|(wired?A830_SMMU_SCTLR_CFIE:0);
+}
 static uint32_t tcrOf(unsigned cb) {return annibale()?0x00803519u:cb==0?0xB5A03520u:0x80803520u;}   /* CB0 with its guard */
 /* CB0's TCR for an input size: the design's T0SZ (and the guard's T1SZ) follow it, 34 bits for 16 GiB (T0SZ 30); the annibale value is
  * the same up to 39 bits (T0SZ 25) and takes the input's own past that. */
@@ -185,9 +191,8 @@ static void surveyCases()
 
 /* Global steps 3 and 4. Design: sACR's CACHE_LOCK cleared, the read-back recorded; an sGFSR write-back the hypervisor drops is
  * recorded and never fails. Annibale: neither register is ever stored, even where the hypervisor would take the store; a changed
- * sGFSR is recorded once. Bank reset: SCTLR 0, FSR cleared. Design: the 710/712 handlers only after it, a bank not yet enabled
- * has its random FSR cleared without a fault being counted. Annibale: 710/712 never attached (both in irq_off), the same FSR
- * found and cleared by poll(). */
+ * sGFSR is recorded once. Bank reset: SCTLR 0, FSR cleared. The 710/712 handlers attach after reset in both profiles.
+ * A bank not yet enabled has its random FSR cleared without a fault being counted. */
 static void globalAndResetCases()
 {
     Adreno830Status status{};
@@ -206,11 +211,11 @@ static void globalAndResetCases()
         CHECK(smmu.releaseCacheLock()==kIOReturnSuccess && (model.at(0x10)&(1u<<26)) && !model.writes);
         CHECK(smmu.clearGlobalFault()==kIOReturnSuccess && model.at(0x48)==2 && status.sticky[0]==2 && !model.writes);
         /* The poll records a changed sGFSR once and stores nothing; the same value again is not a new global fault. */
-        status.sticky[0]=0;smmu.poll();
+        status.sticky[0]=0;smmu.clearGlobalFault();
         CHECK(!status.sticky[0] && !model.writes);
-        model.at(0x48)=6;smmu.poll();
+        model.at(0x48)=6;smmu.clearGlobalFault();
         CHECK(status.sticky[0]==6 && model.at(0x48)==6 && !model.writes);
-        status.sticky[0]=0;smmu.poll();
+        status.sticky[0]=0;smmu.clearGlobalFault();
         CHECK(!status.sticky[0] && !model.writes);
     }
     /* The interrupts need the resets first. */
@@ -218,20 +223,13 @@ static void globalAndResetCases()
     CHECK(smmu.resetBank(2)==kIOReturnSuccess && smmu.resetBank(0)==kIOReturnSuccess);
     CHECK(model.at(A830SmmuModel::cb(0))==0 && model.at(A830SmmuModel::cb(2))==0);
     CHECK(!(model.at(A830SmmuModel::cb(0)+0x58)&0xC00001FE) && !(model.at(A830SmmuModel::cb(2)+0x58)&0xC00001FE));
-    if(!annibale()) {
-        CHECK(smmu.attachIrqs()==2 && host.lines.size()==2 && host.lines[0].intid==710 && host.lines[1].intid==712);
-        CHECK(!(status.irq_off&(A830SmmuIrqOffGpu|A830SmmuIrqOffGmu)));
-        CHECK(smmu.attachIrqs()==2 && host.lines.size()==2);   /* never attached twice */
-        model.fault(0,0x2,0x1234000,0);
-        CHECK(host.fire(710)==1 && !(model.at(A830SmmuModel::cb(0)+0x58)&0xC00001FE));
-    } else {
-        CHECK(smmu.attachIrqs()==0 && host.lines.empty());
-        CHECK((status.irq_off&(A830SmmuIrqOffGpu|A830SmmuIrqOffGmu))==(A830SmmuIrqOffGpu|A830SmmuIrqOffGmu));
-        CHECK(!smmu.bankState(0)->irq_attached && smmu.bankState(0)->irq_off && smmu.bankState(2)->irq_off);
-        model.fault(0,0x2,0x1234000,0);
-        smmu.poll();   /* CB0 is reset, not enabled: its FSR is cleared, nothing counted */
-        CHECK(!(model.at(A830SmmuModel::cb(0)+0x58)&0xC00001FE));
-    }
+    CHECK(smmu.attachIrqs()==2 && host.lines.size()==2 && host.lines[0].intid==710 && host.lines[1].intid==712);
+    CHECK(!(status.irq_off&(A830SmmuIrqOffGpu|A830SmmuIrqOffGmu)));
+    CHECK(smmu.attachIrqs()==2 && host.lines.size()==2);
+    model.fault(0,0x2,0x1234000,0);
+    CHECK(!host.fire(710));
+    host.deliverPending(710);
+    CHECK((model.at(A830SmmuModel::cb(0)+0x58)&A830_SMMU_FSR_FAULT_MASK)==2);
     CHECK(!status.smmu_faults && !host.notifies && smmu.drainFaults(nullptr,nullptr)==0);
     /* A reset bank whose SCTLR does not read 0 stops S3. */
     model.boot(22);
@@ -243,7 +241,7 @@ static void globalAndResetCases()
 
 /* The 13T take-over over the model with the real contexts: CB2 for the GMU, CB0 for the GPU (design: with its TTBR1 guard) and
  * 4 GiB aperture, LPAC, aperture; then the VM through the programmer: PTEs, the TLB stores of its transactions (design: page
- * TLBIVAL as single 64-bit stores; annibale: TLBIASID + TLBSYNC only), a client fault (design: 710; annibale: poll) that never
+ * TLBIVAL as single 64-bit stores; annibale: TLBIASID + TLBSYNC only), a client fault (INTID 710) that never
  * poisons the VM, the null guard and GMEM windows; the global stores of each profile. */
 static void takeOverCases(uint32_t aperture_gib)
 {
@@ -257,7 +255,7 @@ static void takeOverCases(uint32_t aperture_gib)
     CHECK(smmu.init(recordedConfig(host,&status))==kIOReturnSuccess);
     CHECK(smmu.survey(nullptr)==kIOReturnSuccess && smmu.releaseCacheLock()==kIOReturnSuccess);
     CHECK(smmu.clearGlobalFault()==kIOReturnSuccess);
-    CHECK(smmu.resetBank(2)==kIOReturnSuccess && smmu.resetBank(0)==kIOReturnSuccess && smmu.attachIrqs()==(annibale()?0u:2u));
+    CHECK(smmu.resetBank(2)==kIOReturnSuccess && smmu.resetBank(0)==kIOReturnSuccess && smmu.attachIrqs()==2);
     const NativeAdrenoSmmuProgrammer *programmer=smmu.programmer();
     CHECK(programmer && programmer->id2==0x5511 && programmer->io==smmu.tableIo());
     const uint32_t cb2=A830SmmuModel::cb(2),cb0=A830SmmuModel::cb(0);
@@ -364,12 +362,15 @@ static void takeOverCases(uint32_t aperture_gib)
     /* A client page fault in CB0 (design: 710; annibale: the poll): recorded with FAR and SID, counted, the bottom half
      * notified; the VM keeps working. */
     model.fault(0,0x8,0x20001000,0);
-    if(annibale())smmu.poll();
-    else CHECK(host.fire(710)==1);
+    CHECK(host.fire(710)==1);
     CHECK(status.smmu_faults==1 && host.notifies==1 && status.sticky[1]==0x8);
     std::vector<A830SmmuFault> seen;
     CHECK(smmu.drainFaults(fault,&seen)==1 && seen.size()==1 && seen[0].far==0x20001000 && seen[0].cb==0 && (seen[0].fsr&0xC00001FE)==0x8);
-    CHECK(seen[0].polled==annibale());
+    CHECK(!seen[0].polled && seen[0].terminated && !model.terminate_resumes);
+    uint64_t probeFar=0;
+    CHECK(smmu.probeFault(&probeFar)==0x8 && probeFar==0x20001000 && !smmu.probeFault(nullptr));
+    smmu.watchdog();
+    CHECK(smmu.watchdogFaultCount(0)==0 && smmu.drainFaults(nullptr,nullptr)==0);
     /* Its log line: all of FAR, the registers that say what kind of fault it was, at the widest values inside the buffer. */
     {
         char line[A830SmmuFaultLineBytes+8];
@@ -386,8 +387,8 @@ static void takeOverCases(uint32_t aperture_gib)
         A830SmmuFaultLine(line,one);
         CHECK(!strncmp(line,"gpu fault cb12 far ",19));
     }
-    /* Both paths carry the ring's fences. The polled record still identifies its source. */
-    CHECK(seen[0].polled==annibale() && seen[0].sampled && seen[0].completed==7 && seen[0].issued==9 && host.fence_reads==1);
+    /* The IRQ carries the ring's fences. */
+    CHECK(seen[0].sampled && seen[0].completed==7 && seen[0].issued==9 && host.fence_reads==1);
     model.fault(0,0x2,0x20002000,0);   /* still pending while the VM maps and unmaps: nothing polls it */
     CHECK(!big.allocate(0x202000,36,false,0x202000));   /* 514 pages: more than the 512 a page-by-page invalidation covers */
     uint64_t bigHandle=0;
@@ -414,8 +415,7 @@ static void takeOverCases(uint32_t aperture_gib)
     CHECK(vm->invalidateTlb()==kIOReturnSuccess);
     if(annibale())CHECK(model.tlbiall==all1 && model.tlbiasid==asid1+1 && model.last_tlbiasid==1 && annibaleTlb(mark)==1);
     else CHECK(model.tlbiall==all1+1 && model.tlbiasid==asid1);
-    if(annibale())smmu.poll();
-    else CHECK(host.fire(710)==1);
+    CHECK(host.fire(710)==1);
     CHECK(!vm->poisoned() && status.smmu_faults==2);
     /* The GMU VM's unmap: ASID 3. */
     mark=stores.size();
@@ -529,66 +529,206 @@ static void vmMapSyncCases()
     ++cases;
 }
 
-/* ARCHITECTURE 4.12.1 storm guard (design): 64 handlings without progress mask CFIE and the SPI and the bank is polled;
- * restoreIrqs turns them back on. Annibale: nothing is attached, SCTLR has no CFIE, a fault is found by poll() and restoreIrqs
- * has nothing to restore. A fault on the GMU bank with the interrupts unwired is found by poll(). */
+/* Progress keeps the level line armed. A genuinely stuck line is masked and covered by the slow watchdog. */
 static void stormAndPollCases()
 {
+    constexpr uint32_t cb=A830SmmuModel::cb(0);
+    const ArmSmmu4KContextImage image{0x1F300,1,0x80803520,0x38011,0xFF44,0,0x1167,0,
+                                    uint64_t(1)<<48|0x9A000000,uint64_t(1)<<48};
+    for(bool reasserts:{false,true}) {
+        Adreno830Status status{};
+        A830SmmuHostPlatform host;
+        host.fenced=true;host.issued=3;host.completed=2;
+        model.boot(41);
+        A830Smmu smmu;
+        auto config=A830SmmuBoardConfig(model,host,&status);
+        CHECK(!smmu.init(config) && !smmu.survey(nullptr));
+        CHECK(!smmu.resetBank(2) && !smmu.resetBank(0) && smmu.attachIrqs()==2);
+        CHECK(!smmu.claimStream(smmu.gpuStream()) && !smmu.programContext(0,image,0x303,0,nullptr));
+        CHECK(!smmu.routeStream(smmu.gpuStream()));
+        model.at(cb+A830_SMMU_CB_FSR)=0;
+        for(unsigned i=0;i<A830Smmu::StormLimit;++i) {
+            if(reasserts)model.fault(0,0x2,0x1000,0);
+            else host.clock+=1000;  // Slow no-progress entries still trigger the guard.
+            CHECK(host.fire(710)==1);
+            CHECK(host.lines[0].enabled==(reasserts || i+1<A830Smmu::StormLimit));
+            CHECK(!model.at(cb+A830_SMMU_CB_FSR));
+        }
+        CHECK(!host.lines[1].enabled && smmu.storms()==unsigned(!reasserts) && host.disables==2+unsigned(!reasserts));
+        CHECK(bool(status.irq_off&A830SmmuIrqOffGpu)==!reasserts && model.at(cb)==sctlrRead(0,reasserts));
+        smmu.drainFaults(nullptr,nullptr);
+        model.fault(0,0x8,0x2000,0);
+        host.completed=host.issued;
+        smmu.watchdog();
+        std::vector<A830SmmuFault> seen;
+        CHECK(smmu.drainFaults(fault,&seen)==1 && seen[0].polled && seen[0].far==0x2000);
+        CHECK(smmu.watchdogFaultCount(0)==1 && !model.at(cb+A830_SMMU_CB_FSR));
+        smmu.suspendFaults();
+        model.boot(42);
+        CHECK(!smmu.restore() && model.at(cb)==sctlrRead(0,reasserts));
+        CHECK(bool(status.irq_off&A830SmmuIrqOffGpu)==!reasserts && host.lines[0].enabled==reasserts);
+    }
+    ++cases;
+}
+
+static void irqFallbackCases()
+{
+    const uint32_t offBits=A830SmmuIrqOffGpu|A830SmmuIrqOffGmu;
+    for(unsigned reason=0;reason<4;++reason) {
+        model.boot(43);
+        A830SmmuHostPlatform host;
+        Adreno830Status status{};
+        A830Smmu smmu;
+        auto config=A830SmmuBoardConfig(model,host,&status,reason!=0);
+        if(reason==1)config.platform.spi_set_enabled=nullptr;
+        if(reason==2)host.attach_status=kIOReturnUnsupported;
+        if(reason==3)host.readback=0xA007;
+        CHECK(!smmu.init(config) && !smmu.survey(nullptr));
+        CHECK(!smmu.resetBank(0) && !smmu.resetBank(2) && !smmu.attachIrqs());
+        CHECK((status.irq_off&offBits)==offBits && host.disables==(reason==3?2u:0u));
+        model.fault(2,0x2,0x60000000,5);
+        smmu.watchdog();
+        CHECK(!status.smmu_faults && (model.at(A830SmmuModel::cb(2)+0x58)&A830_SMMU_FSR_FAULT_MASK)==2);
+    }
+    model.boot(44);
+    model.sctlr_ignored[0]=A830_SMMU_SCTLR_CFIE;
+    A830SmmuHostPlatform host;
+    Adreno830Status status{};
+    A830Smmu smmu;
+    CHECK(!smmu.init(A830SmmuBoardConfig(model,host,&status)) && !smmu.survey(nullptr));
+    CHECK(!smmu.resetBank(0) && !smmu.resetBank(2) && smmu.attachIrqs()==2);
+    const ArmSmmu4KContextImage image{0x1F300,1,0x80803520,0x38011,0xFF44,0,0x1167,0,
+                                    uint64_t(1)<<48|0x9A000000,uint64_t(1)<<48};
+    A830SmmuReadback rb;
+    CHECK(!smmu.programContext(0,image,0x303,0,&rb) && !rb.mismatch && rb.sctlr==sctlrRead(0,false));
+    CHECK((status.irq_off&offBits)==A830SmmuIrqOffGpu && !host.lines[0].enabled && !host.lines[1].enabled);
+    ArmSmmu4KContextImage gmuImage=image;
+    gmuImage.ttbr0=uint64_t(3)<<48|0x9A100000;
+    CHECK(!smmu.programContext(2,gmuImage,0x303,0,&rb) && rb.sctlr==sctlrRead(2));
+    model.at(A830SmmuModel::cb(2)+A830_SMMU_CB_FSR)=0;
+    model.fault(2,0x8,0x60000000,5);
+    smmu.watchdog();
+    smmu.watchdog();
+    CHECK((status.irq_off&offBits)==A830SmmuIrqOffGpu && host.lines[1].enabled);
+    CHECK(smmu.watchdogFaultCount(2)==1 && !smmu.irqCount(2));
+    std::vector<A830SmmuFault> seen;
+    CHECK(smmu.drainFaults(fault,&seen)==1 && seen[0].polled && seen[0].cb==2 && seen[0].sid==5);
+    ++cases;
+}
+
+/* A pending SPI can reach the trampoline after its distributor mask, including with CX MMIO forbidden. */
+static void pendingCxOffCase()
+{
+    model.boot(63);
     Adreno830Status status{};
     A830SmmuHostPlatform host;
-    model.boot(41);
     A830Smmu smmu;
-    CHECK(smmu.init(A830SmmuBoardConfig(model,host,&status))==kIOReturnSuccess && smmu.survey(nullptr)==kIOReturnSuccess);
-    CHECK(smmu.resetBank(2)==kIOReturnSuccess && smmu.resetBank(0)==kIOReturnSuccess);
-    CHECK(smmu.attachIrqs()==(annibale()?0u:2u) && host.lines.size()==(annibale()?0u:2u));
-    CHECK(smmu.claimStream({0,0,0})==kIOReturnSuccess);
-    ArmSmmu4KContextImage image{0x1F300,1,0x80803520,0x38011,0xFF44,0,0x1167,0,uint64_t(1)<<48|0x9A000000,uint64_t(1)<<48};
-    A830SmmuReadback rb;
-    CHECK(smmu.programContext(0,image,0x303,0,&rb)==kIOReturnSuccess && !rb.mismatch && rb.sctlr==sctlrRead(0) && rb.tcr2==0x38071);
-    CHECK(smmu.routeStream({0,0,0})==kIOReturnSuccess);
-    if(!annibale()) {
-        /* A level line nobody clears (the status stays the same fault): 64 times and it is off. */
-        CHECK(host.fire(710,63)==63 && !(status.irq_off&A830SmmuIrqOffGpu));
-        for(unsigned i=0;i<63;++i)model.fault(0,0x2,0x1000,0);
-        unsigned ran=0;
-        for(unsigned i=0;i<200 && host.lines[0].enabled;++i) {model.at(A830SmmuModel::cb(0)+0x58)=0;ran+=host.fire(710);}
-        CHECK(!host.lines[0].enabled && (status.irq_off&A830SmmuIrqOffGpu) && smmu.storms()==1 && host.disables==1);
-        CHECK(!(model.at(A830SmmuModel::cb(0))&A830_SMMU_SCTLR_CFIE) && ran);
-    } else CHECK((status.irq_off&A830SmmuIrqOffGpu) && model.at(A830SmmuModel::cb(0))==0x127 && !smmu.storms());
-    /* Polled now: the next fault is found once a second by the DCVS thread. */
-    model.fault(0,0x8,0x2000,0);
-    const uint32_t before=status.smmu_faults;
-    smmu.poll();
-    CHECK(status.smmu_faults==before+1 && !(model.at(A830SmmuModel::cb(0)+0x58)&0xC00001FE));
+    auto config=A830SmmuBoardConfig(model,host,&status);
+    static std::latch *maskObserved=nullptr;
+    config.platform.spi_set_enabled=[](uint32_t id,bool enable) {
+        const IOReturn result=A830SmmuHostPlatform::setEnabled(id,enable);
+        if(maskObserved && id==710 && !enable)maskObserved->count_down();
+        return result;
+    };
+    CHECK(!smmu.init(config) && !smmu.survey(nullptr));
+    CHECK(!smmu.resetBank(0) && !smmu.resetBank(2) && smmu.attachIrqs()==2);
+    const ArmSmmu4KContextImage image{0x1F300,1,0x80803520,0x38011,0xFF44,0,0x1167,0,
+                                    uint64_t(1)<<48|0x9A000000,uint64_t(1)<<48};
+    CHECK(!smmu.programContext(0,image,0x303,0,nullptr));
+    CHECK(host.lines[0].enabled && !host.lines[1].enabled);
+    model.stallFault(0,2,0x12345000,0);
+    smmu.suspendFaults();
+    CHECK(!host.lines[0].enabled && !host.lines[1].enabled && !smmu.bankState(0)->enabled);
+    CHECK(!status.irq_off && !model.stalled[0] && model.terminate_resumes==1);
+    CHECK(model.at(A830SmmuModel::cb(0))==sctlrRead(0,false));
+
+    model.powered=false;
+    host.deliverPending(710);
+    host.deliverPending(712);
+    smmu.watchdog();
+    uint32_t fsr=1;uint64_t far=1;
+    smmu.snapshot(0,&fsr,&far,true);
+    CHECK(!fsr && !far && !smmu.irqCount(0) && !smmu.irqCount(2));
     std::vector<A830SmmuFault> seen;
-    smmu.drainFaults(fault,&seen);
-    CHECK(!seen.empty() && seen.back().polled && seen.back().far==0x2000);
-    if(!annibale()) {
-        CHECK(smmu.restoreIrqs()==1 && host.lines[0].enabled && !(status.irq_off&A830SmmuIrqOffGpu) && host.enables==1);
-        CHECK(model.at(A830SmmuModel::cb(0))&A830_SMMU_SCTLR_CFIE);
-    } else {
-        CHECK(smmu.restoreIrqs()==0 && model.at(A830SmmuModel::cb(0))==0x127 && (status.irq_off&A830SmmuIrqOffGpu));
-        CHECK(!host.enables);
-    }
-    /* No SPI interface: nothing wired, both banks polled. */
-    model.boot(42);
-    Adreno830Status quiet{};
-    A830Smmu unwired;
-    CHECK(unwired.init(A830SmmuBoardConfig(model,host,&quiet,false))==kIOReturnSuccess && unwired.survey(nullptr)==0);
-    CHECK(unwired.resetBank(0)==0 && unwired.resetBank(2)==0 && unwired.attachIrqs()==0);
-    CHECK((quiet.irq_off&(A830SmmuIrqOffGpu|A830SmmuIrqOffGmu))==(A830SmmuIrqOffGpu|A830SmmuIrqOffGmu));
-    model.fault(2,0x2,0x60000000,5);
-    unwired.poll();   /* the GMU bank is not enabled yet: cleared, not counted */
-    CHECK(!quiet.smmu_faults && !(model.at(A830SmmuModel::cb(2)+0x58)&0xC00001FE));
-    /* Design: an attach whose readback is not an enabled level Group 1 SPI at 0xA0 is polled as if unwired. Annibale: no
-     * attach at all. */
-    model.boot(43);
-    A830SmmuHostPlatform bad;bad.readback=0xA001;
-    Adreno830Status other{};
-    A830Smmu badwired;
-    CHECK(badwired.init(A830SmmuBoardConfig(model,bad,&other))==kIOReturnSuccess && badwired.survey(nullptr)==0);
-    CHECK(badwired.resetBank(0)==0 && badwired.resetBank(2)==0 && badwired.attachIrqs()==0 && bad.lines.size()==(annibale()?0u:2u));
-    CHECK(other.irq_off&A830SmmuIrqOffGpu);
+    CHECK(smmu.drainFaults(fault,&seen)==1 && seen[0].far==0x12345000 && seen[0].terminated);
+
+    model.powered=true;
+    CHECK(smmu.resumeRetainedFaults());
+    CHECK(host.lines[0].enabled && !host.lines[1].enabled && model.at(A830SmmuModel::cb(0))==sctlrRead(0));
+    model.fault(0,2,0x34567000,0);
+    CHECK(host.fire(710)==1 && smmu.drainFaults(fault,&seen)==1 && seen[1].far==0x34567000 && !seen[1].polled);
+
+    struct IrqRace {
+        std::latch atFsr{1},proceed{1},masked{1};
+        std::atomic<bool> entered{false};
+    } race;
+    maskObserved=&race.masked;
+    model.on_read_cookie=&race;
+    model.on_read32=[](void *cookie,size_t at) {
+        auto &r=*static_cast<IrqRace *>(cookie);
+        if(at==A830SmmuModel::cb(0)+A830_SMMU_CB_FSR && !r.entered.exchange(true)) {
+            r.atFsr.count_down();
+            r.proceed.wait();
+        }
+    };
+    model.stallFault(0,2,0x45678000,0);
+    std::thread irq([&] {host.deliverPending(710);});
+    race.atFsr.wait();
+    std::thread collapse([&] {smmu.suspendFaults();model.powered=false;});
+    race.masked.wait();
+    CHECK(!host.lines[0].enabled);
+    race.proceed.count_down();
+    irq.join();
+    collapse.join();
+    maskObserved=nullptr;
+    model.on_read32=nullptr;
+    host.deliverPending(710);
+    CHECK(!model.stalled[0] && model.terminate_resumes==2 && smmu.watchdogFaultCount(0)==1);
+    CHECK(smmu.drainFaults(fault,&seen)==1 && seen[2].far==0x45678000 && !seen[2].polled && seen[2].terminated);
+    model.boot(65);
+    CHECK(!smmu.resumeRetainedFaults() && !host.lines[0].enabled);
+    CHECK(!smmu.restore() && host.lines[0].enabled && smmu.drainFaults(nullptr,nullptr)==0);
+    ++cases;
+}
+
+/* Exercise destructive FSR paths with a silent IRQ and replay across an unsuccessful program attempt. */
+static void liveResetAndRestoreCase()
+{
+    model.boot(64);
+    Adreno830Status status{};
+    A830SmmuHostPlatform host;
+    A830Smmu smmu;
+    CHECK(!smmu.init(A830SmmuBoardConfig(model,host,&status)) && !smmu.survey(nullptr));
+    CHECK(!smmu.resetBank(0) && !smmu.resetBank(2) && smmu.attachIrqs()==2);
+    const ArmSmmu4KContextImage image{0x1F300,1,0x80803520,0x38011,0xFF44,0,0x1167,0,
+                                    uint64_t(1)<<48|0x9A000000,uint64_t(1)<<48};
+    const auto stream=smmu.gpuStream();
+    CHECK(!smmu.claimStream(stream) && !smmu.programContext(0,image,0x303,0,nullptr) && !smmu.routeStream(stream));
+    constexpr uint32_t cb=A830SmmuModel::cb(0);
+    std::vector<A830SmmuFault> seen;
+    model.stallFault(0,2,0x11111000,0);
+    CHECK(!smmu.resetBank(0) && !host.lines[0].enabled && !smmu.bankState(0)->enabled);
+    CHECK(!model.stalled[0] && smmu.drainFaults(fault,&seen)==1 && seen.back().far==0x11111000);
+
+    CHECK(!smmu.programContext(0,image,0x303,0,nullptr));
+    model.fault(0,8,0x22222000,0);
+    model.on_read_cookie=&host;
+    model.on_read32=[](void *cookie,size_t at) {
+        if(at==cb+A830_SMMU_CB_TCR || at==cb+A830_SMMU_CB_SCTLR)
+            static_cast<A830SmmuHostPlatform *>(cookie)->deliverPending(710);
+    };
+    CHECK(!smmu.programContext(0,image,0x303,0,nullptr) && host.lines[0].enabled);
+    CHECK(!smmu.irqCount(0) && smmu.drainFaults(fault,&seen)==1 && seen.back().far==0x22222000);
+
+    model.stallFault(0,2,0x33333000,0);
+    model.tlb_stuck=true;
+    CHECK(smmu.restore()==kIOReturnTimeout && !smmu.bankState(0)->enabled && !host.lines[0].enabled);
+    CHECK(!model.stalled[0] && smmu.drainFaults(fault,&seen)==1 && seen.back().far==0x33333000);
+    model.tlb_stuck=false;
+    CHECK(!smmu.restore() && host.lines[0].enabled && !smmu.irqCount(0));
+    model.on_read32=nullptr;
+    CHECK(smmu.routesIntact());
+    CHECK(smmu.watchdogFaultCount(0)==3 && smmu.drainFaults(nullptr,nullptr)==0 && !status.irq_off);
     ++cases;
 }
 
@@ -675,7 +815,7 @@ static void restoreCases()
     model.boot(71);
     A830Smmu smmu;
     CHECK(smmu.init(A830SmmuBoardConfig(model,host,&status))==kIOReturnSuccess && smmu.survey(nullptr)==kIOReturnSuccess);
-    CHECK(smmu.resetBank(2)==0 && smmu.resetBank(0)==0);
+    CHECK(smmu.resetBank(2)==0 && smmu.resetBank(0)==0 && smmu.attachIrqs()==2);
     ArmSmmu4KContextImage gmuImage{0x1F300,1,0x80803520,0x38011,0xFF44,0,0x1167,0,uint64_t(3)<<48|0x9A100000,uint64_t(3)<<48};
     ArmSmmu4KContextImage gpuImage{0x1F300,1,0x80803520,0x38011,0xFF44,0,0x1167,0,uint64_t(1)<<48|0x9A200000,uint64_t(1)<<48};
     A830SmmuReadback rb;
@@ -683,10 +823,11 @@ static void restoreCases()
     CHECK(smmu.routeStream(smmu.gmuStream())==0);
     CHECK(smmu.claimStream(smmu.gpuStream())==0 && smmu.programContext(0,gpuImage,0x303,uint64_t(1)<<48|0x9A300000,&rb)==0);
     CHECK(smmu.routeStream(smmu.gpuStream())==0 && smmu.attachLpac(3,1,0)==0 && smmu.grantAperture(0)==0);
-    CHECK(smmu.routesIntact() && smmu.save()==kIOReturnSuccess);
+    CHECK(smmu.routesIntact());
     const uint32_t cb0=A830SmmuModel::cb(0),cb2=A830SmmuModel::cb(2);
     const uint64_t ttbr1=annibale()?0:uint64_t(1)<<48|0x9A300000;
     CHECK(model.at(cb0+0x30)==tcrOf(0) && model.at64(cb0+0x28)==ttbr1 && model.at(cb0+0x38)==mair0());
+    smmu.suspendFaults();
     model.boot(72);   /* CX collapsed: boot values again */
     const uint32_t cb2Actlr=model.at(cb2+4);
     CHECK(!smmu.routesIntact());
@@ -714,6 +855,7 @@ static void sequenceCases()
     model.boot(91);
     A830Smmu smmu;
     CHECK(smmu.init(recordedConfig(host,&status))==kIOReturnSuccess && smmu.survey(nullptr)==kIOReturnSuccess);
+    CHECK(!smmu.resetBank(2) && !smmu.resetBank(0) && smmu.attachIrqs()==2);
     const ArmSmmu4KContextImage kit{0x1F300,1,0x80803520,0x38011,0xFF44,0,0x1167,0,0,0};
     const uint32_t sync=annibale()?1u:0xFFFFFFFFu;
     for(unsigned cb:{2u,0u}) {
@@ -872,6 +1014,9 @@ int main()
         vmSyncBudget();
         vmMapSyncCases();
         stormAndPollCases();
+        irqFallbackCases();
+        pendingCxOffCase();
+        liveResetAndRestoreCase();
         tlbCases();
         readbackCases();
         restoreCases();
@@ -880,11 +1025,11 @@ int main()
     }
     mmioCases();
     std::printf("PASS: A830Smmu over the hypervisor-emulated SMMU model: %u cases, %u per profile (design, annibale) and the MMIO "
-        "binding (survey and slot choice, sACR/sGFSR record-only vs never stored, bank reset before 710/712 vs not attached, "
+        "binding (survey and slot choice, sACR/sGFSR record-only vs never stored, bank reset before attaching 710/712, "
         "CB2/CB0/LPAC take-over at 4, 2 and 16 GiB with each profile's exact context stores, 16 GiB on a 32-bit UBS falls back to "
         "4 GiB (a 32-bit IAS does not), a paged context opens the whole input (48/40/36/32 bits), VM TLB stores as 64-bit TLBIVAL/32-bit "
         "TLBIASID vs TLBIASID+TLBSYNC only, a VM map with no TLB store vs TLBIASID+TLBSYNC (sync_after_map), faults never "
-        "poison the VM, the ring's fences on an interrupt's fault (none on a polled one), the aperture outcome on the S3 page, storm "
-        "guard vs polling, TLB sync budget, restore after CX collapse)\n",cases,perProfile[A830ProfileDesign]);
+        "poison the VM, the ring's fences on an interrupt's fault, the aperture outcome on the S3 page, storm "
+        "masking and polling fallbacks, TLB sync budget, restore after CX collapse)\n",cases,perProfile[A830ProfileDesign]);
     return perProfile[A830ProfileDesign]==perProfile[A830ProfileAnnibale]?0:1;
 }

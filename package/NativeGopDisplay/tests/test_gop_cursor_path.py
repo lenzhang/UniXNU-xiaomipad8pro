@@ -15,20 +15,25 @@ methods = ['static gopdirect::Layout ioSurfaceLayout(', 'static bool ioSurfaceLi
            'void NativeGopDisplay::invalidateCursorHoldImage(',
            'bool __attribute__((noinline)) NativeGopDisplay::runCursorPosition(',
            'void __attribute__((noinline)) NativeGopDisplay::prepareCursorRetry(',
+           'bool NativeGopDisplay::cursorCanOutliveBase(',
            'bool NativeGopDisplay::runCursorJob(', 'void NativeGopDisplay::cursorRefusal(', 'bool NativeGopDisplay::openSource(',
            'uint32_t NativeGopDisplay::callDirectFrame(',
            # caaf54b29 marked the definition noinline; the anchor must carry the attribute
            'bool __attribute__((noinline)) NativeGopDisplay::restoreDirect(',
-           'void NativeGopDisplay::noteJobFence(', 'bool NativeGopDisplay::runJob(',
+           'bool NativeGopDisplay::panelFenceReady(', 'void NativeGopDisplay::noteJobFence(', 'bool NativeGopDisplay::runJob(',
            'static gopbootcover::Picture bootPicture(', 'int NativeGopDisplay::copyBootArtwork(',
            'bool NativeGopDisplay::coverBootSwap(',
            'bool NativeGopDisplay::directProducerReady(', 'bool NativeGopDisplay::directSourcesCurrent(',
            'void __attribute__((noinline)) NativeGopDisplay::recordDirectLeaseFailure(',
+           'gopfence::Acquire NativeGopDisplay::waitDirectFallback(', 'bool __attribute__((noinline)) NativeGopDisplay::runOrdinaryFallback(',
            'bool NativeGopDisplay::runDirectJob(', 'bool NativeGopDisplay::runDpCursorShadow(',
-           'int NativeGopDisplay::directStats(']
+           'int NativeGopDisplay::directStats(',
+           'gopfence::WorkerAcquire __attribute__((noinline)) NativeGopDisplay::acquireWorkerFence(']
 assert 'fSwapTimeline->bootCover.enabled = keepBootPicture;' in driver
 worker = driver.split('void NativeGopDisplay::copyLoop()', 1)[1]
 assert worker.index('retryCursor = !runCursorPosition(job)') < worker.index('prepareCursorRetry(job)')
+acquire_start = worker.index('acquireWorkerFence(job, fenceRoute)')
+assert acquire_start < worker.index('fCapture.beginWrite()', acquire_start)
 retry = worker[worker.index('if (retryCursor ||'):]
 assert retry.index('retryJob = job;') < retry.index('continue;') < retry.index('finishJob(fBusy')
 start = [driver.index(method) for method in methods]
@@ -36,6 +41,118 @@ bodies = '\n'.join(driver[at:driver.index('\n}', at) + 2] for at in start)
 bodies = bodies.replace('__asm__ volatile("dsb sy" ::: "memory");', 'std::atomic_thread_fence(std::memory_order_seq_cst);')
 main = r'''
 using namespace gopcompose;
+
+static void deferredOrdinaryAcquire()
+{
+  for (bool direct : {false, true}) {
+    NativeGopDisplay d;
+    d.fDirectEnabled = true;
+    IOSurface base{.width = 3200, .height = 2136, .rowBytes = 12800, .memory = {2136 * 12800}};
+    Job job{};
+    job.kind = Job::kFull;
+    job.base = &base;
+    job.flip = job.fenced = job.surfaceAcquire = job.scanoutFamilyReady = job.scanoutFullscreen = true;
+    job.scanoutActive = job.scanoutChanged = 1;
+    job.fence = 1;
+    job.serial = 1;
+    base.seed = direct ? 1 : 0;
+    job.scanout[0] = {d.producer, ioSurfaceMemory(&base), base.seed};
+    d.ordinaryReady = false;
+    bool flipped = false;
+    assert(d.runDirectJob(job, true, false, flipped, nullptr, true));
+    if (direct) {
+      assert(flipped && d.dpu.directFrames == 1 && d.ordinaryAcquires == 0);
+      assert(d.restoreDirect());
+    } else {
+      assert(!flipped && !d.dpu.directFrames && d.ordinaryAcquires == 1 && !d.legacy);
+      d.ordinaryReady = true;
+      assert(d.runDirectJob(job, true, false, flipped, nullptr, true));
+      assert(flipped && !d.dpu.directFrames && d.ordinaryAcquires == 2 && d.legacy == 1);
+    }
+  }
+  std::puts("GOP lease route: 2 scenarios passed (real lease uses producer, refusal acquires ordinary surface before latch)");
+}
+
+void NativeGopDisplay::testLateHandoff(bool eligible)
+{
+  auto &d = *this;
+  d.fDirectEnabled = d.fShotEnabled = true;
+  d.cursorYieldAllowed = eligible;
+  IOSurface base{.width = 3200, .height = 2136, .rowBytes = 12800, .memory = {2136 * 12800}};
+  Job job{};
+  job.kind = Job::kFull;
+  job.base = &base;
+  job.flip = job.fenced = job.surfaceAcquire = job.scanoutFamilyReady = job.scanoutFullscreen = true;
+  job.scanoutActive = job.scanoutChanged = 1;
+  base.seed = 0;
+  job.scanout[0] = {d.producer, ioSurfaceMemory(&base), base.seed}; // zero seed refuses the lease
+  job.serial = job.fence = 1;
+  d.fDpCursorYield = true;
+  const auto acquireStarted = mach_absolute_time();
+  const auto acquire = d.acquireWorkerFence(job, gopfence::Route::tryLease);
+  if (eligible) {
+    assert(acquire.yieldCursor && !acquire.deferred && acquire.fence.covered && d.globalAcquires == 1 && !d.ordinaryAcquires);
+    return;
+  }
+  assert(!acquire.yieldCursor && acquire.deferred && !d.globalAcquires && !d.ordinaryAcquires);
+  bool flipped = false, shown = false;
+  d.scratch.drawAt = acquireStarted;
+  d.fCapture.beginWrite();
+  assert(d.runDirectJob(job, acquire.fence.retired, acquire.fence.covered, flipped, &shown, acquire.deferred));
+  assert(flipped && shown && d.scratch.drawAt > acquireStarted && d.ordinaryAcquires == 1 && !d.globalAcquires);
+  assert(d.fCapture.epoch & 1);
+  d.fCapture.finishWrite();
+  assert(d.fCapture.check(d.fCapture.epoch, true) == 0);
+}
+
+static void deferredCapture()
+{
+  for (bool eligible : {false, true}) {
+    NativeGopDisplay d;
+    d.testLateHandoff(eligible);
+  }
+  std::puts("GOP deferred acquire: one wait per late handoff, capture readable while waiting, wake timestamp after retirement");
+}
+
+static void retiredDesktopAfterGpuLoss()
+{
+  for (bool retiredByWait : {true, false}) {
+    NativeGopDisplay d;
+    IOSurface base{.width = 3200, .height = 2136, .rowBytes = 12800};
+    Job desktop{};
+    desktop.kind = Job::kFull;
+    desktop.base = &base;
+    desktop.fenced = desktop.flip = desktop.surfaceAcquire = true;
+    desktop.fenceSequence = d.scratch.acquiredFence = 0x100000001ull;
+    bool flipped = false;
+    assert(d.runJob(desktop, retiredByWait, retiredByWait, &flipped, nullptr));
+    assert(d.scratch.needStrictFence == !retiredByWait);
+    Job refresh = desktop;
+    refresh.refresh = refresh.last = true;
+    refresh.fenced = false;
+    d.fRefreshPolicy = kRefreshAlways;
+    Job cursor{};
+    cursor.kind = Job::kCursor;
+    cursor.base = &base;
+    if (!retiredByWait) {
+      d.sequenceRetired = 0xffffffffu;
+      d.gpuAnswers = false;
+      const unsigned before = d.legacy;
+      assert(d.runJob(cursor, true, false, &flipped, nullptr) && d.legacy == before);
+      assert(d.runJob(refresh, true, false, &flipped, nullptr) && d.legacy == before && d.fUnfinished);
+      d.gpuAnswers = true;
+      d.sequenceRetired = desktop.fenceSequence;
+      assert(d.runJob(refresh, true, false, &flipped, nullptr));
+      assert(!d.scratch.needStrictFence);
+    }
+    d.gpuAnswers = false;
+    const unsigned before = d.legacy;
+    assert(d.runJob(cursor, true, false, &flipped, nullptr));
+    assert(d.runJob(refresh, true, false, &flipped, nullptr));
+    assert(!d.fUnfinished && d.legacy == before + 2 && !d.scratch.needStrictFence);
+  }
+  std::puts("GOP fence coverage: cursor and refresh continue after a covered desktop loses the GPU");
+}
 
 static void directLeaseDiagnostics()
 {
@@ -335,7 +452,7 @@ static void directBootCover()
   const auto hold = [&](NativeGopDisplay &d) {
     assert(!submit(d, blank));
     assert(d.scratch.bootCover.coveredUs == clockUs && d.fUnfinished);
-    assert(d.fFrameCovered && d.fNeedFenced && d.fNeedFence == serial);
+    assert(d.fFrameCovered && d.fNeedFenced && d.scratch.needFence == serial);
     assert(d.dpu.base == nullptr && d.dpu.scanoutReads == 1 && d.dpu.bootFlips == 1 && gop == artwork);
     assert(!d.gpu.acquisitions && !d.fDirectHits && !d.fDirectFallbacks && !d.fDirectLastAttempt);
   };
@@ -415,6 +532,26 @@ static void uncoveredCombinedFrame()
   assert(!present(d, roles, pipe, {.mask = 3, .surface = {&desktop, &arrow}, .x1 = 10, .y1 = 10, .dirty = {}}, kinds,
                   &job, false, &withheld));
   assert(job.kind == Job::kFull && withheld && d.dpu.calls.empty() && !d.fPanel.flipped && !d.fLosslessFlips);
+  for (bool direct : {false, true}) {
+    NativeGopDisplay shown;
+    IOLock lock;
+    shown.fCopyLock = &lock;
+    shown.fDirectEnabled = shown.fDirectNeedsShadow = direct;
+    shown.fPanel.flipped = shown.fCursorPlaneShown = shown.dpu.visible = true;
+    shown.dpu.surface = &arrow;
+    shown.dpu.seed = arrow.seed;
+    shown.scratch.cursorHoldImage = {&arrow, &arrow.memory, arrow.seed, {0, 0, 64, 64}};
+    job.fenced = job.cursorPositionOnly = true;
+    job.fence = 7;
+    bool flipped = false;
+    assert(direct ? shown.runDirectJob(job, false, false, flipped, nullptr)
+                  : shown.runJob(job, false, false, &flipped, nullptr));
+    assert(!flipped && shown.fCursorPlaneShown && shown.dpu.visible && shown.scratch.cursorHoldImage.surface == &arrow);
+    assert((direct ? shown.dpu.shadowFrames : shown.dpu.bootFlips) == 1);
+    auto move = job;
+    move.kind = Job::kCursor;
+    assert(shown.runCursorPosition(move) && shown.dpu.x == move.x1 && shown.dpu.y == move.y1 && shown.dpu.visible);
+  }
   std::puts("NativeGopDisplay cursor path: an uncovered combined frame is withheld before any DMA4/DPU call");
 }
 
@@ -450,11 +587,77 @@ static void refusedFinalMove()
   std::puts("NativeGopDisplay cursor path: refused final move replayed at the pipe position");
 }
 
+// A combined job's position is owed to DMA4 until a present takes it. A base
+// dropped as stale after its lease was deferred presents nothing: the worker
+// (test_gop_cursor_holds.py) then arms the position by itself.
+static void droppedBaseOwesItsPosition()
+{
+  for (bool stale : {false, true}) {
+    NativeGopDisplay d;
+    IOLock lock;
+    d.fCopyLock = &lock;
+    d.fDirectEnabled = d.fCursorPlaneShown = d.dpu.visible = true;
+    IOSurface base{.width = 3200, .height = 2136, .rowBytes = 12800, .memory = {2136 * 12800}}, arrow;
+    d.dpu.surface = &arrow;
+    d.dpu.seed = arrow.seed;
+    d.scratch.cursorHoldImage = {&arrow, &arrow.memory, arrow.seed, {0, 0, 128, 128}};
+    Job job{};
+    job.kind = Job::kFull;
+    job.base = &base;
+    job.overlay = &arrow;
+    job.x1 = 44;
+    job.y1 = 55;
+    job.flip = job.fenced = job.surfaceAcquire = job.scanoutFamilyReady = job.scanoutFullscreen = true;
+    job.overlayChanged = job.cursorPositionOnly = true;
+    job.scanoutActive = 3;
+    job.scanoutChanged = 1;
+    job.fence = 1;
+    job.serial = 1;
+    job.scanout[0] = {d.producer, ioSurfaceMemory(&base), base.seed};
+    job.scanout[1] = {d.producer, ioSurfaceMemory(&arrow), arrow.seed};
+    if (stale) ++base.seed;
+    d.scratch.activeCursor.owed = true;
+    bool flipped = false;
+    assert(d.runDirectJob(job, true, false, flipped, nullptr, true));
+    assert(flipped == !stale && d.scratch.activeCursor.owed == stale && !d.ordinaryAcquires);
+    if (stale) {
+      assert(!d.dpu.directFrames && d.dpu.calls.empty() && d.scratch.cursorHoldImage.surface == &arrow);
+      job.kind = Job::kCursor;
+      assert(d.runCursorPosition(job));
+    } else {
+      assert(d.dpu.directFrames == 1);
+    }
+    assert(d.dpu.x == 44 && d.dpu.y == 55 && !d.scratch.activeCursor.owed);
+    assert(stale || d.restoreDirect());
+  }
+}
+
+static void shadowFallbackInvalidatesHeldCursor()
+{
+  for (bool direct : {false, true}) {
+    NativeGopDisplay d;
+    IOLock lock;
+    IOSurface arrow;
+    d.fCopyLock = &lock;
+    d.fCursorPlaneShown = d.dpu.visible = true;
+    d.scratch.cursorHoldImage = {&arrow, &arrow.memory, arrow.seed, {0, 0, 64, 64}};
+    d.scratch.pendingCursor = {100, 200};
+    d.fDirectNeedsShadow = direct;
+    assert(direct ? d.restoreDirect() : d.runDpCursorShadow(Job{}, true, true));
+    assert(!d.fCursorPlaneShown && !d.scratch.cursorHoldImage.surface && !d.scratch.pendingCursor.deadline);
+  }
+}
+
 int main()
 {
+  deferredOrdinaryAcquire();
+  deferredCapture();
+  retiredDesktopAfterGpuLoss();
   directLeaseDiagnostics();
   uncoveredCombinedFrame();
   refusedFinalMove();
+  droppedBaseOwesItsPosition();
+  shadowFallbackInvalidatesHeldCursor();
   directDesktopWithCursor();
   directBootCover();
   windowServerLosslessDesktop();

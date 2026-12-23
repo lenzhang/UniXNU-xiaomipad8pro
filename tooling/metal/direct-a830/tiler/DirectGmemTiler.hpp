@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "../DirectLrz.hpp"
+
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -172,6 +174,7 @@ struct Resources {
     GpuRange vsc_overflow; // two dwords: draw, prim. Initialize to zero for fresh feedback.
     uint32_t draw_pitch = initial_draw_pitch;
     uint32_t prim_pitch = initial_prim_pitch;
+    GpuRange lrz;
 };
 
 enum class BuildError : uint8_t { None, InvalidPass, InvalidSurface, InvalidIb, InvalidVsc, Aliasing, CommandTooLarge };
@@ -184,6 +187,7 @@ struct CommandStream {
     std::array<uint32_t, num_vsc_pipes> transfer_visibility_masks{};
     uint32_t conditional_transfers_per_tile = 0;
     uint64_t transfer_events = 0, transfer_bytes = 0;  // Encoded transfers and logical texel bytes.
+    std::vector<lrz::Patch> lrz_patches;
 };
 
 // Emits an IB1 body for the initialized A830 graphics context. The caller owns

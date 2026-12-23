@@ -33,7 +33,7 @@ enum Adreno830Llcc : unsigned {Adreno830Llcc0,Adreno830Llcc1,Adreno830Llcc2,Adre
 /* Boot-argument knobs (ARCHITECTURE 3.6), in this order. Adreno830ParseKnobs sets bit (1 << index) of Adreno830Board::flags
  * for every knob given on the command line, so a stage can tell a default from an explicit value (coherent, perf, ddr). */
 enum Adreno830Knob : uint32_t {
-    Adreno830KnobStop,Adreno830KnobStatus,Adreno830KnobAsync,Adreno830KnobRails,Adreno830KnobDdrBoot,Adreno830KnobDdrFloor,
+    Adreno830KnobStop,Adreno830KnobStatus,Adreno830KnobRails,Adreno830KnobDdrBoot,Adreno830KnobDdrFloor,
     Adreno830KnobActlr,Adreno830KnobCoherent,Adreno830KnobDcvs,Adreno830KnobDcvsMin,Adreno830KnobDcvsMax,Adreno830KnobPerf,
     Adreno830KnobLlcc,Adreno830KnobSpeedbin,Adreno830KnobAcd,Adreno830KnobHfi,Adreno830KnobDiag,Adreno830KnobQmp,
     Adreno830KnobCohtest,
@@ -44,9 +44,8 @@ enum Adreno830Knob : uint32_t {
      * all default to the design's P0 (no slumber, no IFPC, no CX_AHB timeout detection). */
     Adreno830KnobSlumber,Adreno830KnobIfpc,Adreno830KnobAhbTimeout,
     /* The bring-up profile (A830Profile.h): 1 annibale (default), 0 design; S0 checks it and sets adreno830_profile_value
-     * before anything reads it. HWSCHED is reserved: 0 only, S0 refuses anything else (reason 24) until the GMU hardware
-     * scheduler is built (annibale kernel-sequences section 14 row 1: RB is the main line, HWSCHED the proven fallback). */
-    Adreno830KnobProfile,Adreno830KnobHwsched,
+     * before anything reads it. */
+    Adreno830KnobProfile,
     /* The bring-up register trace (A830Trace.h, ARCHITECTURE 8.7): 1 (default while the bring-up runs) every register
      * access and SMC of the bring-up and of the power/recovery operations goes to the ramoops log before it is made, polls
      * and sequential blocks counted; 2 the same with a line for every access; 0 off. Nothing is written while BootProgress's
@@ -102,14 +101,14 @@ struct Adreno830Board {
     uint32_t ubwc_mode,highest_bank_bit,min_access_length;
     Adreno830Firmware gmu_fw,sqe_fw,aqe_fw,zap_fw;
     uint32_t flags;                                  /* Adreno830Knob bits and Adreno830BoardFlag*: boot arguments given */
-    struct Adreno830Knobs {uint32_t stop,status,async,rails,ddr_boot,ddr_floor,actlr,coherent,
+    struct Adreno830Knobs {uint32_t stop,status,rails,ddr_boot,ddr_floor,actlr,coherent,
                            dcvs,dcvs_min_mhz,dcvs_max_mhz,perf,llcc,speedbin,acd,hfi,diag,
                            qmp,cohtest,
 #ifndef ADRENO830_MACOS
                            va,
 #endif
                            slumber,ifpc,ahbto,          /* slumber 0 off, 1 P1 full, 2 P1 keeping CX; ifpc 0/1 (P2); ahbto 0/1 */
-                           profile,hwsched,             /* profile A830Profile* (0/1); hwsched 0 (reserved) */
+                           profile,                     /* profile A830Profile* (0/1) */
                            trace,                       /* 0 off, 1 bring-up trace (default), 2 every access */
                            maxlevel,irq,                /* maxlevel 0 or a GMU level (1..16); irq 0/1 (annibale profile) */
                            ttarget,                     /* design thermal loop target, whole degrees C (50..100) */
@@ -125,6 +124,9 @@ struct Adreno830Board {
     uint32_t input_floor_mhz;                     /* pagani-gpu-input-floor=M: every submission holds >= M MHz for 64 ms (0 off) */
     bool watchdog_bv;                            /* a830-fault-continue=1: include BV progress in both watchdogs */
     uint32_t system_diag;                            /* pagani-diag: not a knob of this driver (no flag bit, no table row, 0 when absent) */
+    /* Optional board access to the distributor where ArmCpu exports registration but lacks a line mask. */
+    bool (*prepare_smmu_irqs)();
+    IOReturn (*set_smmu_irq)(uint32_t intid,bool enable);
 };
 static_assert(sizeof(Adreno830Board::Adreno830Knobs)==Adreno830KnobCount*sizeof(uint32_t),"one word per knob, in Adreno830Knob order");
 
@@ -133,7 +135,6 @@ using Adreno830KnobField=uint32_t Adreno830Board::Adreno830Knobs::*;
 inline constexpr struct {const char *name;Adreno830KnobField field;} Adreno830KnobTable[Adreno830KnobCount]={
     {"pagani-gpu-stop",&Adreno830Board::Adreno830Knobs::stop},
     {"pagani-gpu-status",&Adreno830Board::Adreno830Knobs::status},
-    {"pagani-gpu-async",&Adreno830Board::Adreno830Knobs::async},
     {"pagani-gpu-rails",&Adreno830Board::Adreno830Knobs::rails},
     {"pagani-gpu-ddr",&Adreno830Board::Adreno830Knobs::ddr_boot},
     {"pagani-gpu-ddr-floor",&Adreno830Board::Adreno830Knobs::ddr_floor},
@@ -157,7 +158,6 @@ inline constexpr struct {const char *name;Adreno830KnobField field;} Adreno830Kn
     {"pagani-gpu-ifpc",&Adreno830Board::Adreno830Knobs::ifpc},
     {"pagani-gpu-ahbto",&Adreno830Board::Adreno830Knobs::ahbto},
     {"pagani-gpu-profile",&Adreno830Board::Adreno830Knobs::profile},
-    {"pagani-gpu-hwsched",&Adreno830Board::Adreno830Knobs::hwsched},
     {"pagani-gpu-trace",&Adreno830Board::Adreno830Knobs::trace},
     {"pagani-gpu-maxlevel",&Adreno830Board::Adreno830Knobs::maxlevel},
     {"pagani-gpu-irq",&Adreno830Board::Adreno830Knobs::irq},
@@ -186,7 +186,7 @@ static inline void Adreno830KnobDefaults(Adreno830Board::Adreno830Knobs *knobs)
 #ifndef ADRENO830_MACOS
     knobs->va=16;
 #endif
-    knobs->profile=A830ProfileAnnibale;knobs->hwsched=0;knobs->trace=1;knobs->ttarget=95;knobs->kopt=NativeAdrenoKoptSupported;
+    knobs->profile=A830ProfileAnnibale;knobs->trace=1;knobs->ttarget=95;knobs->kopt=NativeAdrenoKoptSupported;
 }
 
 /* Fill board->knobs and board->flags from boot arguments. The board's smmu_actlr supplies its default. */

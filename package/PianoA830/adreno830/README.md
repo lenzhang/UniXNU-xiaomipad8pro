@@ -104,8 +104,7 @@ overlay then ends with `p1` or `p0` (left out only when a 64-66 character row ha
   takes 389 MHz at once), shown on the DCVS row as ` T95+`; `adreno830_thermal_state()` and `adreno830_cpu_hint()` feed
   PaganiArmCpu's governor (`pagani-cpufreq=2`), which then keeps the CPU clusters off their top levels.
 
-`pagani-gpu-hwsched` is reserved for the GMU hardware scheduler, the proven fallback if the ring buffer fails after
-CP_INIT on the 13T: only 0 exists in this build, and any other value stops S0 (step `0x49`, reason 24, `kIOReturnUnsupported`).
+Command submission uses the ring buffer.
 
 ## Layout
 

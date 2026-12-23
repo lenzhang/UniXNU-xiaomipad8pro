@@ -161,12 +161,6 @@ struct YuvProgram {
   constexpr bool operator==(const YuvProgram &) const = default;
 };
 
-// 4:2:0 chroma needs every luma source coordinate even; the chroma plane is exactly half the size in both axes.
-constexpr bool yuvRect(overlay::PipeRect r)
-{
-  return r.used() && kPipes[r.pipe].vig && overlay::even(r.src) && overlay::even(r.dst);
-}
-
 constexpr YuvProgram yuv(overlay::PipeRect rect, uint32_t opMode, Nv12Planes planes, Matrix matrix = Matrix::bt709Limited)
 {
   YuvProgram p;

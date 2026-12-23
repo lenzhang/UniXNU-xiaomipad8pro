@@ -177,6 +177,9 @@ static_assert(TextBytes>=240+4*100,"the line's room: the window and the four spa
  * (one at a time), read and reset from any other thread: no lock, no allocation. */
 class Window {
     Clock clock_;
+#ifdef ADRENO830_MACOS
+    uint64_t dispatch_offset_=UINT64_MAX;
+#endif
     uint32_t samples_[WindowSamples*4]={};   /* st, ex, dr, sg by sample & (WindowSamples - 1) */
     uint64_t head_=0;                        /* recorded since the reset; published after the sample's words */
     uint64_t seen_=0;
@@ -246,6 +249,20 @@ class Window {
 public:
     /* Once, before the first completion: mach ticks per second. */
     void Start(uint64_t mach_per_second) {clock_.SetRate(mach_per_second);}
+#ifdef ADRENO830_MACOS
+    // Dispatch reads the same clock relation as the sysctl, without
+    // taking the queue accountant's lock or sorting its sample window.
+    uint32_t DispatchQueueUs(uint64_t start,uint64_t done,uint64_t stamp,uint64_t observed) const
+    {
+        const uint64_t offset=__atomic_load_n(&dispatch_offset_,__ATOMIC_ACQUIRE);
+        if(offset==UINT64_MAX)return kNone;
+        const uint64_t done_mach=clock_.ToMach(done);
+        const uint64_t service=clock_.Span(clock_.ToMach(start),done_mach);
+        const uint64_t finish=(done_mach+offset-stamp)&kStampMask;
+        return service<=finish && finish<=((observed-stamp)&kStampMask)?clock_.Us(finish-service):kNone;
+    }
+    void InvalidateDispatchClock() {__atomic_store_n(&dispatch_offset_,UINT64_MAX,__ATOMIC_RELEASE);}
+#endif
     /* A timed seqno without stamps (a kernel submission, one the recovery skipped). */
     void Miss() {__atomic_add_fetch(&untimed_,1u,__ATOMIC_RELAXED);}
     /* One accounted framed seqno: its stamps (counter ticks), when its fence was noticed (mach time), the host's stamp for it
@@ -263,6 +280,9 @@ public:
             return;
         }
         const Clock::Verdict verdict=clock_.Observe(r.done,now,nullptr);
+#ifdef ADRENO830_MACOS
+        __atomic_store_n(&dispatch_offset_,verdict==Clock::Verdict::Away?UINT64_MAX:clock_.Offset(),__ATOMIC_RELEASE);
+#endif
         /* The completion held before this one takes the relation this one leaves in force. */
         if(__atomic_exchange_n(&holding_,false,__ATOMIC_ACQ_REL))Place(held_);
         if(verdict==Clock::Verdict::Away) {   /* away from the relation: the next completion decides which one places it */
