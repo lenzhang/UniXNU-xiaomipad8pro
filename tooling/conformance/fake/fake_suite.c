@@ -10,7 +10,7 @@
 //   fake_suite --deqp-caselist-file=F --deqp-log-filename=Q   dEQP style: "Test case '...'.." on stdout, qpa records in Q
 // Behaviour by name prefix (after "Suite."): Pass, Fail, Skip, Crash (SIGSEGV), Abort, Hang (no output, sleeps), Slow (1 s),
 // PadFail / PadCrash / PadHang / PadSkip / PadPixel (only when FAKE_ROLE=pad; a pass otherwise), Stop (dEQP mode: fails and
-// ends the run). FAKE_SETUP_CRASH=1: the gtest
+// ends the run), Poison + PadAfter (PadAfter fails on the pad after a Poison case ran in the same process). FAKE_SETUP_CRASH=1: the gtest
 // mode dies before its first case.
 #include <signal.h>
 #include <stdio.h>
@@ -30,10 +30,14 @@ static const char *body(const char *name) {
 
 static int starts(const char *s, const char *p) { return !strncmp(s, p, strlen(p)); }
 
+static int poisoned;  // set by a Poison case: a later PadAfter case in the same process fails on the pad
+
 // 0 pass, 1 fail, 2 skip; crashes and hangs do not return
 static int behave(const char *name) {
   const char *b = body(name);
   int pad = is_pad();
+  if (starts(b, "Poison")) { poisoned = 1; return 0; }
+  if (starts(b, "PadAfter")) return pad && poisoned ? 1 : 0;
   if (starts(b, "PadFail")) return pad ? 1 : 0;
   if (starts(b, "PadSkip")) return pad ? 2 : 0;
   if (starts(b, "PadCrash") && pad) raise(SIGSEGV);

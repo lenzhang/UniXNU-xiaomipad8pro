@@ -1,0 +1,3 @@
+# Known tablet differences for suite dawn-end2end (the regression gate: report shows only NEW and FIXED).
+# PATTERN<TAB>CLASSES<TAB>LEDGER-ID[<TAB>NOTE]   PATTERN: fnmatch on the normalized case id; CLASSES: comma list or *
+# (classes: regress crash timeout pixel capability overclaim). One row per defect group; the lead assigns the ledger id.

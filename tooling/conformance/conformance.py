@@ -1115,17 +1115,23 @@ def cmd_report(args):
         for ln in rec.get('driver_lines', [])[:2]:
             g['driver_lines'][re.sub(r'\d+', 'N', ln)[:200]] += 1
         for s in solo.get(r['case'], []):
-            g['solo'].append({'case': r['case'], 'status': s['status'], 'driver_lines': s.get('driver_lines', [])[:2]})
+            g['solo'].append({'case': r['case'], 'status': s['status'], 'driver_lines': s.get('driver_lines', [])[:2],
+                              'repro': s.get('repro', s['status'] in BAD), 'repro_list': s.get('repro_list') or
+                              ([r['case']] if s['status'] in BAD else []), 'mode': s.get('mode', 'solo')})
     out = Path(args.out or Path(args.run) / 'report')
     out.mkdir(parents=True, exist_ok=True)
     gl = []
     for i, ((grp, cls, msg, kn), g) in enumerate(sorted(groups.items(), key=lambda kv: (kv[0][3] != 'new', -len(kv[1]['cases']))), 1):
         gid = f'G{i:03d}'
         (out / f'{gid}.cases').write_text('\n'.join(g['cases']) + '\n')
-        repro = [s for s in g['solo'] if s['status'] in BAD]
+        repro = sorted((s for s in g['solo'] if s['repro']), key=lambda s: len(s['repro_list']))
+        if repro:
+            (out / f'{gid}.repro').write_text('\n'.join(repro[0]['repro_list']) + '\n')
         gl.append({'id': gid, 'group': grp, 'cls': cls, 'signature': msg, 'known': g['known'], 'n': len(g['cases']),
                    'first': g['cases'][0], 'gpu_events': dict(g['gpu_events']), 'driver_lines': [k for k, _ in g['driver_lines'].most_common(2)],
-                   'solo_tried': len(g['solo']), 'solo_repro': len(repro),
+                   'solo_tried': len(g['solo']), 'solo_repro': sum(1 for s in g['solo'] if s['repro'] and s['mode'] == 'solo'),
+                   'repro_mode': repro[0]['mode'] if repro else ('not-reproduced' if g['solo'] else 'untried'),
+                   'repro_list': repro[0]['repro_list'] if repro else [],
                    'repro': repro[0]['case'] if repro else (g['cases'][0] if not g['solo'] else None)})
     stale = [e for e in exp.rows if not e['hits'] and not e['fixed']]
     rep = {'oracle': str(args.oracle), 'run': str(args.run), 'suite': spec.get('name'), 'counts': dict(counts),
@@ -1139,12 +1145,15 @@ def cmd_report(args):
           'Class counts: ' + ', '.join(f'{k} {v}' for k, v in sorted(counts.items())), '',
           f'**NEW differences: {len(new_rows)}** in {sum(1 for g in gl if not g["known"])} groups; known: {len(known_rows)}; '
           f'fixed (expected defect now equal to the oracle): {len(fixed_rows)}; stale expectation rows: {len(stale)}.', '',
-          '| id | class | group | cases | signature | GPU events | driver line | solo repro | repro case |', '|---|---|---|---|---|---|---|---|---|']
+          '| id | class | group | cases | signature | GPU events | driver line | solo repro | smallest repro list |',
+          '|---|---|---|---|---|---|---|---|---|']
     for g in gl:
         md.append(f'| {g["id"]}{" (known " + g["known"] + ")" if g["known"] else ""} | {g["cls"]} | {g["group"]} | {g["n"]} | '
                   f'{g["signature"].replace("|", "/")[:120]} | {", ".join(f"{k}+{v}" for k, v in g["gpu_events"].items()) or "-"} | '
                   f'{(g["driver_lines"][0] if g["driver_lines"] else "-").replace("|", "/")[:100]} | '
-                  f'{g["solo_repro"]}/{g["solo_tried"]} | `{g["repro"] or "-"}` |')
+                  f'{g["solo_repro"]}/{g["solo_tried"]} | ' +
+                  (f'{len(g["repro_list"])} case(s), {g["repro_mode"]}: `{g["repro_list"][-1]}` ({g["id"]}.repro)'
+                   if g['repro_list'] else f'{g["repro_mode"]}: `{g["repro"] or "-"}`') + ' |')
     if fixed_rows:
         md += ['', '## Fixed (expected defects that now match the oracle)', ''] + [f'- `{f["case"]}` ({f["id"]})' for f in fixed_rows[:200]]
     if stale:
@@ -1171,34 +1180,84 @@ def cmd_triage(args):
         if g['known'] and not args.include_known:
             continue
         cases = Path(args.report_dir or Path(args.run_dir) / 'report', f'{g["id"]}.cases').read_text().split()
-        todo += [c for c in cases[: args.per_group] if c in actual_of]
-    log(f'triage: {len(todo)} solo reruns')
+        todo += [(c, g['cls']) for c in cases[: args.per_group] if c in actual_of]
+    log(f'triage: {len(todo)} cases (solo rerun; shard-prefix bisection when the solo rerun does not reproduce)')
     lock = PadLock(args.target, f'conformance triage {run_id}', max_hold_s=int(args.max_hold_min * 60), hold_gap_s=args.hold_gap_s,
                    max_wait_s=int(args.max_wait_min * 60), busy_check=not args.no_busy_check) if target.remote else None
     percase_map = suite.percase_lines(state.meta['bin_root']) if suite.kind == 'percase' else None
     pred = (f'(subsystem == "com.unixnu.piano.direct" AND process == "{suite.log_process}") OR (sender == "PianoA830") OR '
             f'(process == "{suite.log_process}" AND messageType >= 16)')
+
+    def shard_order(rec):
+        """the cases of the shard that recorded REC, in run order (actual names)"""
+        f = state.dir / 'shards' / rec.get('shard', '') / f'{rec.get("shard", "")}.cases'
+        if not f.exists():
+            return []
+        return [ln.split('\t', 1)[0] for ln in f.read_text().splitlines() if ln.strip()]
+
+    def attempt(lst, target_actual, cls, orig):
+        """runs LST as one shard; (reproduced?, record of TARGET_ACTUAL, meta)"""
+        if lock:
+            lock.maybe_cycle()
+        sid = 't' + state.shard_id()[1:]
+        recs, culprit, meta = run_shard(target, suite, state.meta['bin_root'], state, run_id, sid, lst, env,
+                                        pred if target.remote else None, args.log_sudo, percase_map)
+        r = next((x for x in recs if x['actual'] == target_actual), None)
+        if r is None:
+            r = {'case': suite.norm(target_actual), 'actual': target_actual,
+                 'status': 'blocked' if culprit and culprit != target_actual else 'missing', 'shard': sid}
+        bad = r['status'] in BAD or (cls == 'pixel' and r.get('hash') and r.get('hash') == orig.get('hash')
+                                     and r.get('status') == orig.get('status'))
+        if meta['gui']['down'] and target.remote:
+            (state.dir / 'GUI-DOWN').write_text('during triage: ' + '; '.join(meta['gui']['down']) + '\n')
+            raise GuiDown('; '.join(meta['gui']['down']))
+        return bool(bad), r, meta
+
     try:
         if lock:
             lock.acquire()
         target.prepare(suite, state.meta['bin_root'])
         with open(state.dir / 'triage.jsonl', 'a') as f:
-            for c in todo:
-                if lock:
-                    lock.maybe_cycle()
-                sid = 't' + state.shard_id()[1:]
-                recs, culprit, meta = run_shard(target, suite, state.meta['bin_root'], state, run_id, sid, [actual_of[c]], env,
-                                                pred if target.remote else None, args.log_sudo, percase_map)
-                r = recs[0] if recs else {'case': c, 'actual': actual_of[c], 'status': 'missing'}
-                r['driver_lines'] = meta['driver_lines']
-                r['gpu_events'] = meta['gpu_events']
+            for c, cls in todo:
+                a = actual_of[c]
+                orig = state.done[a]
+                ok, r, meta = attempt([a], a, cls, orig)
+                r.update({'driver_lines': meta['driver_lines'], 'gpu_events': meta['gpu_events'], 'mode': 'solo', 'repro': ok,
+                          'repro_list': [c] if ok else [], 'tries': 1})
+                if not ok and args.bisect:
+                    order = shard_order(orig)
+                    prefix = order[: order.index(a)][-args.max_prefix:] if a in order else []
+                    if prefix:
+                        ok2, r2, _ = attempt(prefix + [a], a, cls, orig)
+                        r['tries'] += 1
+                        if ok2:
+                            steps = 0
+                            while len(prefix) > 1 and steps < args.bisect_steps:  # the nearest half first
+                                steps += 1
+                                half = len(prefix) // 2
+                                near, far = prefix[half:], prefix[:half]
+                                okn, _, _ = attempt(near + [a], a, cls, orig)
+                                r['tries'] += 1
+                                if okn:
+                                    prefix = near
+                                    continue
+                                okf, _, _ = attempt(far + [a], a, cls, orig)
+                                r['tries'] += 1
+                                if okf:
+                                    prefix = far
+                                    continue
+                                break  # needs cases from both halves
+                            r.update({'mode': 'prefix', 'repro': True,
+                                      'repro_list': [suite.norm(x) for x in prefix] + [c]})
+                        else:
+                            r['mode'] = 'not-reproduced'
                 f.write(json.dumps(r, sort_keys=True) + '\n')
                 f.flush()
-                log(f'triage {c}: {r["status"]} {meta["driver_lines"][:1]}')
-                if meta['gui']['down'] and target.remote:
-                    (state.dir / 'GUI-DOWN').write_text('during triage: ' + '; '.join(meta['gui']['down']) + '\n')
-                    log('GUI-DOWN during triage: stopping')
-                    return 4
+                log(f'triage {c}: {r["status"]} mode={r["mode"]} repro={r["repro"]} list={len(r["repro_list"])} '
+                    f'tries={r["tries"]} {meta["driver_lines"][:1]}')
+    except GuiDown as e:
+        log(f'GUI-DOWN during triage ({e}): stopping')
+        return 4
     except WaitTimeout as e:
         log(f'WAIT-LIMIT {e}')
         return 2
@@ -1206,6 +1265,10 @@ def cmd_triage(args):
         if lock:
             lock.release()
     return 0
+
+
+class GuiDown(Exception):
+    pass
 
 
 def cmd_status(args):
@@ -1268,6 +1331,10 @@ def main(argv=None):
     p.add_argument('--report')
     p.add_argument('--report-dir')
     p.add_argument('--per-group', type=int, default=2)
+    p.add_argument('--no-bisect', dest='bisect', action='store_false',
+                   help='only solo reruns (default: when a solo rerun does not reproduce, rerun behind its shard prefix and bisect)')
+    p.add_argument('--max-prefix', type=int, default=64)
+    p.add_argument('--bisect-steps', type=int, default=6)
     p.add_argument('--include-known', action='store_true')
     lockopts(p)
     p.set_defaults(fn=cmd_triage)

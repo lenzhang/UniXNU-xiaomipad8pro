@@ -139,6 +139,31 @@ class GtestRuns(Base):
         rep = json.loads((d / 'report' / 'report.json').read_text())
         self.assertTrue(all(g['solo_repro'] == 1 for g in rep['groups'] if not g['known']))
 
+    def test_7_triage_bisects_shard_prefix(self):
+        """a failure that needs an earlier case of its shard: triage finds the two-case list"""
+        cases = ['Fake.Pass1', 'Fake.Poison1', 'Fake.Pass2', 'Fake.Pass3', 'Fake.PadAfter1', 'Fake.Pass4']
+        spec = dict(self.spec, name='fake-state', shard_size=10)
+        sp = self.tmp / 'fake-state.json'
+        sp.write_text(json.dumps(spec))
+        env = {'FAKE_CASES': ','.join(cases)}
+        o, d = self.tmp / 'state-oracle', self.tmp / 'state-pad'
+        self.cli('run', '--suite', sp, '--target', 'mac', '--run-dir', o, '--bin-root', self.tmp / 'bin', env=env, check=0)
+        self.cli('run', '--suite', sp, '--target', 'pad5', '--run-dir', d, '--bin-root', self.tmp / 'bin', '--pad-root',
+                 self.tmp / 'padroot5', '--no-busy-check', '--no-log', '--env', 'FAKE_ROLE=pad', env=env, check=0)
+        self.cli('report', '--oracle', o, '--run', d, env=env, check=3)
+        self.cli('triage', '--suite', sp, '--target', 'pad5', '--run-dir', d, '--pad-root', self.tmp / 'padroot5',
+                 '--no-busy-check', env=env, check=0)
+        tri = [json.loads(ln) for ln in (d / 'triage.jsonl').read_text().splitlines()]
+        self.assertEqual(len(tri), 1)
+        self.assertEqual((tri[0]['mode'], tri[0]['repro']), ('prefix', True))
+        self.assertEqual(tri[0]['repro_list'], ['Fake.Poison1/Metal_GPU', 'Fake.PadAfter1/Metal_GPU'])
+        self.cli('report', '--oracle', o, '--run', d, env=env, check=3)
+        rep = json.loads((d / 'report' / 'report.json').read_text())
+        g = [g for g in rep['groups'] if not g['known']][0]
+        self.assertEqual((g['repro_mode'], g['solo_repro']), ('prefix', 0))
+        self.assertEqual((d / 'report' / f'{g["id"]}.repro').read_text().split(),
+                         ['Fake.Poison1/Metal_GPU', 'Fake.PadAfter1/Metal_GPU'])
+
     def test_2_resume(self):
         d = self.tmp / 'resume'
         self.cli('run', '--suite', self.spec_path, '--target', 'mac', '--run-dir', d, '--bin-root', self.tmp / 'bin',
