@@ -115,7 +115,7 @@
   "PianoFastrpc synchronous file unmap": {
     "entry": "com.unixnu.driver.PianoFastrpc",
     "section": ["__TEXT", "__cstring"],
-    "strings": ["file_unmaps_kept=", "the span stays pinned until the PD release"]
+    "strings": ["file_unmaps_kept=", "INIT_MEM_UNMAP: client %u fd %d, transport %d, DSP %#x: kept until the process ends"]
   },
   "PianoAudio AudioClientGate open and level gates": {
     "entry": "com.unixnu.driver.PianoAudio",

@@ -14,10 +14,10 @@
     "section": ["__TEXT", "__cstring"],
     "strings": ["late_opens=%u", "SMEM item 432 (master-kernel outbound)"]
   },
-  "FastRPC loader-owned low DMA": {
+  "FastRPC buffers through the SMMU": {
     "entry": "com.unixnu.driver.PianoFastrpc",
     "section": ["__TEXT", "__cstring"],
-    "strings": ["piano-fastrpc-dma", "pool: %s low DMA at %#llx"]
+    "strings": ["translate through bank %u (groups %u %u %u %u", "a compute stream matches several stream-match groups"]
   },
   "NVRAM Path B early-slot and commit receipts": {
     "entry": "com.unixnu.driver.NativeUfs",

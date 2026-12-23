@@ -1,10 +1,10 @@
 {
-  "FastRPC parks the shell lookup and retries on client open": {
+  "FastRPC loads the shell at a client's open and looks again at the next open": {
     "entry": "com.unixnu.driver.PianoFastrpc",
     "section": ["__TEXT", "__cstring"],
     "strings": [
-      "the shell is not there yet: a client's open retries stages 4..8",
-      "retry %u: stages 4..8 once more (a client's open asked)"
+      "shell: could not open %s (error %d)",
+      "its id and its memory are kept"
     ]
   },
   "A830 retire snapshots and in-progress submissions": {
