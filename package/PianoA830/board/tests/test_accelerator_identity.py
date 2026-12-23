@@ -60,6 +60,7 @@ static int bootArg(const char *,int value) {return value;}
 static void piano_a830_note(const char *,...) {}
 static void boot_progress_gpu_event(const char *) {std::exit(2);}
 static const NativeAdrenoSurfaceWaiter surfaceWaiter={};
+static IOLock *gUtilizationLock;   /* W-097: start() allocates the Device Utilization lock before registerService */
 static IOSurfaceRoot *surfaceRoot() {return hostSurfaces.asRoot();}
 @SHELL@
 @START@
