@@ -49,40 +49,39 @@ IOReturn A830Perfctr::get(uint64_t owner,const A830PerfctrRequest *requests,uint
         o=find(0);
         if(!o)return refuse(0,A830PerfctrOwnersFull,kIOReturnBusy);
     }
-    /* Tentative assignment over copies, committed only when every entry found a counter. */
-    uint16_t pick[MaxRequests];
-    uint8_t added[Counters]={};   /* new references per counter in this call (at most MaxRequests) */
-    uint16_t countable[Counters];
-    memcpy(countable,countable_,sizeof countable);
-    uint32_t active=active_,fresh=0;
-    uint16_t freshList[MaxRequests];
+    /* Tentative assignment: the counters this call would start (at most MaxRequests; small, the kernel's 384-byte frame
+     * cap), committed only when every entry found a counter. */
+    uint16_t pick[MaxRequests],freshList[MaxRequests],freshCountable[MaxRequests];
+    uint32_t fresh=0;
     for(uint32_t i=0;i<n;++i) {
         const A830PerfctrGroup &info=A830PerfctrGroups[requests[i].group];
         uint32_t chosen=Counters,empty=Counters;
         for(uint32_t c=info.index+info.first;c<uint32_t(info.index)+info.count;++c) {
-            const bool counting=refs_[c]+added[c]>0;
-            if(counting && countable[c]==requests[i].countable) {chosen=c;break;}
+            uint32_t f=0;
+            while(f<fresh && freshList[f]!=c)++f;
+            const bool counting=refs_[c]>0 || f<fresh;
+            const uint16_t countable=refs_[c]?countable_[c]:f<fresh?freshCountable[f]:0;
+            if(counting && countable==requests[i].countable) {chosen=c;break;}
             if(!counting && empty==Counters)empty=c;
         }
         if(chosen==Counters) {
             if(empty==Counters)return refuse(i,A830PerfctrGroupFull,kIOReturnBusy);
-            if(active>=MaxActive)return refuse(i,A830PerfctrActiveFull,kIOReturnBusy);
-            chosen=empty;countable[chosen]=requests[i].countable;++active;
-            freshList[fresh++]=uint16_t(chosen);
+            if(active_+fresh>=MaxActive)return refuse(i,A830PerfctrActiveFull,kIOReturnBusy);
+            chosen=empty;
+            freshList[fresh]=uint16_t(chosen);freshCountable[fresh]=requests[i].countable;++fresh;
         }
-        ++added[chosen];
         pick[i]=uint16_t(chosen);
     }
     if(!o->id)memset(o,0,sizeof *o);
     o->id=owner;
+    for(uint32_t f=0;f<fresh;++f)countable_[freshList[f]]=freshCountable[f];
     for(uint32_t i=0;i<n;++i) {
         const uint32_t c=pick[i];
-        if(!refs_[c])countable_[c]=countable[c];
         ++refs_[c];++o->refs[c];++o->total;
         const A830PerfctrGroup &info=A830PerfctrGroups[requests[i].group];
         result[i]={A830PerfctrCounters[c].lo,uint16_t(A830PerfctrCounters[c].lo+1u),A830PerfctrOk,uint8_t(c-info.index)};
     }
-    active_=active;
+    active_+=fresh;
     if(fresh)++generation_;
     if(activated)memcpy(activated,freshList,fresh*sizeof freshList[0]);
     if(activated_count)*activated_count=fresh;
@@ -96,15 +95,16 @@ IOReturn A830Perfctr::put(uint64_t owner,const A830PerfctrRequest *requests,uint
     for(uint32_t i=0;i<n;++i)
         if(const uint8_t why=check(requests[i]))return refuse(i,why,kIOReturnNotPermitted);
     Owner *o=find(owner);
-    uint8_t taken[Counters]={};   /* references this call would drop per counter */
     uint16_t pick[MaxRequests];
     for(uint32_t i=0;i<n;++i) {
         const A830PerfctrGroup &info=A830PerfctrGroups[requests[i].group];
         uint32_t chosen=Counters;
-        for(uint32_t c=info.index+info.first;o && c<uint32_t(info.index)+info.count;++c)
-            if(refs_[c] && countable_[c]==requests[i].countable && o->refs[c]>taken[c]) {chosen=c;break;}
+        for(uint32_t c=info.index+info.first;o && c<uint32_t(info.index)+info.count;++c) {
+            uint32_t taken=0;   /* references earlier entries of this call already drop */
+            for(uint32_t j=0;j<i;++j)taken+=pick[j]==c;
+            if(refs_[c] && countable_[c]==requests[i].countable && o->refs[c]>taken) {chosen=c;break;}
+        }
         if(chosen==Counters)return refuse(i,A830PerfctrNotHeld,kIOReturnNotFound);
-        ++taken[chosen];
         pick[i]=uint16_t(chosen);
     }
     bool changed=false;
