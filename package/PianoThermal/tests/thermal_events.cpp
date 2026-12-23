@@ -1204,6 +1204,63 @@ static void testLostRamp()
   CHECK(worst <= kToday + kPass && hottest <= 950 + 112 * 22 / 10 + 10);
 }
 
+// piano-cpufreq=2: the fixed level (the cap, here the top: above 2.5 GHz) with the ladder under it; the scheduler's callbacks only
+// count. Load is no event there.
+static void fixedMode(World &w)
+{
+  PianoThermal &t = *w.thermal;
+  gArgs.cpufreq = 2;
+  t.governing_ = false;
+  t.schedutil_ = false;
+  for (unsigned d = 0; d < kDomains; ++d) {
+    GovernorConfig gc;
+    gc.stepMs = 5;
+    t.governor_[d].init(CpuMode::fixed, gc, kOpp[d], 16, d ? 13 : 15, 15);
+    t.governor_[d].bindZones(&t.zoneReadings_[d]);
+  }
+}
+
+// Review P1-2: the fixed level heats a cluster and its interrupt does not come (nobody knows yet). The guard runs whenever load is no
+// event, so 95 C is acted on as in the governor's worst case (testLostRamp). Step 89's fixed level over the same temperatures: its
+// 5 s rest poll below 70 C, 5 ms from 70 C above 2.5 GHz.
+static void testFixedRamp()
+{
+  uint64_t worst = 0, oldCool = 0, oldWarm = 0;
+  int32_t hottest = 0;
+  for (unsigned phase = 0; phase < 200; ++phase) {
+    World w(5600 + phase, false);
+    fixedMode(w);
+    const uint64_t heat = nowNs() + 1500 * kMs + w.rng() % 5000000 * kUs;
+    const unsigned d = phase % 2, zone = kMap[d].cpuFirst + w.rng() % (kMap[d].cpuLast - kMap[d].cpuFirst + 1);
+    const int32_t from = 600 + int32_t(w.rng() % 250);
+    uint64_t crossed = 0, acted = 0, oldNext = nowNs() + (from >= 700 ? 0 : w.rng() % 5000 * kMs), oldActed = 0;
+    int32_t actedAt = 0;
+    w.script = [&](uint64_t at) {
+      if (at >= heat - 200 * kMs)
+        for (auto &k : w.model.ctl) k.deliver = false;
+      const int32_t t = at < heat ? from : std::min(1250, from + int32_t((at - heat) * 22 / (10 * kMs)));
+      w.model.ctl[d].temp[zone] = t;
+      if (!crossed && t >= 950) crossed = at;
+      if (at >= oldNext) {
+        if (crossed && !oldActed) oldActed = at;
+        oldNext = at + (t >= 700 ? 5 * kMs : 5000 * kMs + w.rng() % 625001 * kUs);
+      }
+    };
+    w.onSweep = [&](Sweep) {
+      if (!acted && w.thermal->monitor_.deci(d, zone) >= 950) acted = nowNs(), actedAt = w.thermal->monitor_.deci(d, zone);
+      if (acted) CHECK(w.thermal->governor_[d].limit() < 15 && w.thermal->governor_[d].ladderTripped());
+    };
+    w.go(heat - nowNs() + 6 * kSec);
+    CHECK(crossed && acted && oldActed && !w.thermal->loadEvents_);
+    worst = std::max(worst, acted - crossed);
+    hottest = std::max(hottest, actedAt);
+    (from >= 700 ? oldWarm : oldCool) = std::max(from >= 700 ? oldWarm : oldCool, oldActed - crossed);
+  }
+  std::printf("  the fixed level, 95 C at 220 C/s, interrupt lost, 200 phases: acted on after at most %.1f ms at %.1f C (Step 89's fixed level: "
+              "%.1f ms from under 70 C, %.1f ms from 70 C up)\n", worst / 1e6, hottest / 10.0, oldCool / 1e6, oldWarm / 1e6);
+  CHECK(worst <= kToday + kPass && hottest <= 950 + 112 * 22 / 10 + 10);
+}
+
 // The one case that is slower than Step 89: no core at work, something else heats a zone, and the interrupts are lost. The rest sweep
 // sees it within 5 s and its leeway; the heartbeats find the dead lines within four rounds, and then the guard runs for good.
 static void testLostAtRest()
@@ -1682,7 +1739,7 @@ int main(int argc, char **argv)
       {"stream", testStream}, {"desktop", testDesktop}, {"app", testApp}, {"step", testLoadStep}, {"board", testBoard}, {"events", testEvents},
       {"ramp", testLostRamp}, {"rest", testLostAtRest}, {"gpu", testLostUnderGpu}, {"ladder", testLadder}, {"sleep", testSleep}, {"publish", testPublish},
       {"off", testNoInterrupts}, {"polled", testPolledGovernor}, {"boost", testBootBoost}, {"limit", testLimitMoves}, {"critical", testCritical},
-      {"readings", testLostReadings}, {"record", testLateRecord},
+      {"readings", testLostReadings}, {"record", testLateRecord}, {"fixed", testFixedRamp},
       {"works", [&] { testLimits(World::Path::works, seeds); }}, {"lost", [&] { testLimits(World::Path::lost, seeds); }},
       {"late", [&] { testLimits(World::Path::late, seeds); }}, {"spurious", [&] { testLimits(World::Path::spurious, seeds); }},
   };
