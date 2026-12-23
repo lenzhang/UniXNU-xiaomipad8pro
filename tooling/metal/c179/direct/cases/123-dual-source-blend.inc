@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: MIT */
-// dm-122: dual-source blending through the Metal objects (Chromium's Skia Graphite, W-089). A Source1
+// dm-123: dual-source blending through the Metal objects (Chromium's Skia Graphite, W-089). A Source1
 // blend factor of the descriptor reaches the four enable bits of its own draw and of no other, and
 // the two mistakes Metal names come back as errors. The mock runs no shaders: the picture is
 // tooling/metal/probes/dualsource, on a tablet.
 
-namespace dm122Fixture {
+namespace dm123Fixture {
 
 // The last value of each register at every draw of the submitted IBs that set the shader's outputs.
 std::vector<std::map<uint32_t, uint32_t>> drawsSince(size_t start)
@@ -21,9 +21,9 @@ std::vector<std::map<uint32_t, uint32_t>> drawsSince(size_t start)
         std::map<uint32_t, uint32_t> state;
         for (size_t i = 0; i < words.size();) {
             const bool registers = pkt_is_type4(words[i]);
-            require(registers || pkt_is_type7(words[i]), "dm122 PM4 packet");
+            require(registers || pkt_is_type7(words[i]), "dm123 PM4 packet");
             const size_t count = registers ? type4_pkt_size(words[i]) : type7_pkt_size(words[i]);
-            require(i + 1 + count <= words.size(), "dm122 truncated PM4 packet");
+            require(i + 1 + count <= words.size(), "dm123 truncated PM4 packet");
             for (size_t j = 0; registers && j < count; ++j)
                 state[type4_pkt_offset(words[i]) + uint32_t(j)] = words[i + 1 + j];
             if (!registers && cp_type7_opcode(words[i]) == CP_DRAW_INDX_OFFSET && state.contains(kSpPsOutputCntl))
@@ -34,9 +34,9 @@ std::vector<std::map<uint32_t, uint32_t>> drawsSince(size_t start)
     return draws;
 }
 
-} // namespace dm122Fixture
+} // namespace dm123Fixture
 
-static void dm122(id<MTLDevice> device, char** argv)
+static void dm123(id<MTLDevice> device, char** argv)
 {
     auto shaders = library(device, argv[2]);
     auto queue = [device newCommandQueue];
@@ -44,7 +44,7 @@ static void dm122(id<MTLDevice> device, char** argv)
         auto* d = [MTLRenderPipelineDescriptor new];
         d.vertexFunction = [shaders newFunctionWithName:@"dual_source_vs"];
         d.fragmentFunction = [shaders newFunctionWithName:fragment];
-        require(d.vertexFunction && d.fragmentFunction, "dm122 functions");
+        require(d.vertexFunction && d.fragmentFunction, "dm123 functions");
         d.rasterSampleCount = samples;
         for (unsigned i = 0; i < targets; ++i)
             d.colorAttachments[i].pixelFormat = MTLPixelFormatBGRA8Unorm;
@@ -59,7 +59,7 @@ static void dm122(id<MTLDevice> device, char** argv)
         NSError* error = nil;
         auto plain = make(@"dual_source_first_fs", samples, 1, false, &error);
         auto dual = make(@"dual_source_fs", samples, 1, true, &error);
-        require(plain && dual, error.localizedDescription.UTF8String ?: "dm122 pipelines");
+        require(plain && dual, error.localizedDescription.UTF8String ?: "dm123 pipelines");
         auto* spec = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                         width:64 height:64 mipmapped:NO];
         spec.usage = MTLTextureUsageRenderTarget;
@@ -68,7 +68,7 @@ static void dm122(id<MTLDevice> device, char** argv)
         spec.textureType = samples > 1 ? MTLTextureType2DMultisample : MTLTextureType2D;
         spec.sampleCount = samples;
         auto target = [device newTextureWithDescriptor:spec];
-        require(target && resolve, "dm122 targets");
+        require(target && resolve, "dm123 targets");
         auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = target;
         pass.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -86,15 +86,15 @@ static void dm122(id<MTLDevice> device, char** argv)
         }
         [encoder endEncoding];
         finish(commands);
-        const auto draws = dm122Fixture::drawsSince(start);
-        require(!draws.empty() && draws.size() % 3 == 0, "dm122 three draws in each rendering IB");
+        const auto draws = dm123Fixture::drawsSince(start);
+        require(!draws.empty() && draws.size() % 3 == 0, "dm123 three draws in each rendering IB");
         for (size_t i = 0; i < draws.size(); ++i) {
             const uint32_t on = i % 3 == 1;
             const auto bit = [&](uint32_t reg, unsigned at) { return draws[i].at(reg) >> at & 1; };
-            require(bit(0xa98c, 0) == on && bit(0x880b, 0) == on, "dm122 PS_OUTPUT_CNTL.DUAL_COLOR_IN_ENABLE (SP, RB)");
-            require(bit(0xa989, 9) == on && bit(0x8865, 9) == on, "dm122 BLEND_CNTL.DUAL_COLOR_IN_ENABLE (SP, RB)");
+            require(bit(0xa98c, 0) == on && bit(0x880b, 0) == on, "dm123 PS_OUTPUT_CNTL.DUAL_COLOR_IN_ENABLE (SP, RB)");
+            require(bit(0xa989, 9) == on && bit(0x8865, 9) == on, "dm123 BLEND_CNTL.DUAL_COLOR_IN_ENABLE (SP, RB)");
         }
-        printf("dm-122: %u samples, %zu draws, the second colour is on for the Source1 pipeline only\n", samples, draws.size());
+        printf("dm-123: %u samples, %zu draws, the second colour is on for the Source1 pipeline only\n", samples, draws.size());
     }
 
     // Chrome's and Electron's own Skia Graphite pipeline: one BGRA8 target, 4 samples, depth and stencil.
@@ -115,8 +115,8 @@ static void dm122(id<MTLDevice> device, char** argv)
         MTLRenderPipelineReflection* reflection = nil;
         auto state = [device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionBindingInfo
                                                        reflection:&reflection error:&error];
-        require(state && reflection, error.localizedDescription.UTF8String ?: "dm122 Graphite's pipeline");
-        printf("dm-122: %s's Graphite pipeline is made\n", version.UTF8String);
+        require(state && reflection, error.localizedDescription.UTF8String ?: "dm123 Graphite's pipeline");
+        printf("dm-123: %s's Graphite pipeline is made\n", version.UTF8String);
     }
 
     const auto refused = [&](NSString* fragment, unsigned targets, const char* words) {
@@ -126,5 +126,5 @@ static void dm122(id<MTLDevice> device, char** argv)
     };
     refused(@"dual_source_first_fs", 1, "Fragment shader does not write to render target color(0), index(1)");
     refused(@"dual_source_mrt_fs", 2, "Dual source blending is used in combination with multiple render targets");
-    printf("dm-122: Metal's two errors come back in Metal's words\n");
+    printf("dm-123: Metal's two errors come back in Metal's words\n");
 }
