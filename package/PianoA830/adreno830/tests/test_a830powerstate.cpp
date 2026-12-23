@@ -319,7 +319,7 @@ static void testIfpc()
     gHw.at(A830PowerWinGmu,M(A8XX_GMUCX_GFX_PWR_CLK_STATUS))=1;   /* Only one off bit. */
     CHECK(gPower.enterSlumber(A830SlumberFull)==kIOReturnTimeout && gSinkCause==A830FaultSlumber);
 
-    both.slumber=A830SlumberCxKeep;both.idleMs=80;
+    both.slumber=A830SlumberCxKeep;both.idleMs=1000;   /* the daily P1 interval */
     A830PowerOps ops=gPowerOps;
     ops.drainGpuIrq=[](void *) {
         CHECK(gOps.oobDepth==1 && gOps.count("irq:01:off")==1);
@@ -331,15 +331,15 @@ static void testIfpc()
     gHw.at(A830PowerWinGmu,M(A8XX_GMUCX_RPMH_POWER_STATE))=A830_GMU_RPMH_POWER_STATE_IFPC;
     gHw.at(A830PowerWinGmu,M(A8XX_GMUCX_GFX_PWR_CLK_STATUS))=A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF;
     const uint64_t quiet=gEnv.now;
-    CHECK(gPower.tick(quiet)==quiet+80000000);
-    gEnv.now=quiet+79000000;gPower.tick(gEnv.now);
+    CHECK(gPower.tick(quiet)==quiet+1000000000);
+    gEnv.now=quiet+999000000;gPower.tick(gEnv.now);
     CHECK(gPower.phase()==A830PowerActive && gOps.calls.empty());
-    gEnv.now=quiet+80000000;gPower.tick(gEnv.now);
+    gEnv.now=quiet+1000000000;gPower.tick(gEnv.now);
     CHECK(gPower.phase()==A830PowerSlumber && gOps.oobDepth==0);
     CHECK(gHw.at(A830PowerWinGpu,G(A8XX_RBBM_INT_0_MASK))==0 && gOps.count("drainGpuIrq")==1);
     CHECK(gPower.acquire()==kIOReturnSuccess && gPower.gmuEpoch()==2 && gOps.lastArgs.ifpc);
     CHECK(gOps.count("smmuRestore")==0 && gOps.count("cxPowerOff")==0);
-    CHECK(gOps.oobDepth==0 && gOps.index("oobClear",gOps.index("gmuStart"))>gOps.index("irq:3f:on"));
+    CHECK(gOps.oobDepth==0 && gOps.index("oobClear",gOps.index("gmuStart"))>gOps.index("irq:27:on"));
     gPower.release();
 }
 

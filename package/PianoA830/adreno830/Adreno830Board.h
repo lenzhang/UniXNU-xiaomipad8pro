@@ -40,9 +40,10 @@ enum Adreno830Knob : uint32_t {
 #ifndef ADRENO830_MACOS   /* paged: the aperture is the SMMU's whole input range, nothing to choose */
     Adreno830KnobVa,
 #endif
-    /* M13 single-variable switches the design leaves unnamed (IMPLEMENTATION_PLAN M13 c, e, f; ARCHITECTURE 4.4.2, 4.17):
-     * all default to the design's P0 (no slumber, no IFPC, no CX_AHB timeout detection). */
-    Adreno830KnobSlumber,Adreno830KnobIfpc,Adreno830KnobAhbTimeout,
+    /* M13 single-variable switches the design leaves unnamed (IMPLEMENTATION_PLAN M13 c, e; ARCHITECTURE 4.4.2, 4.17): both
+     * default to off (no slumber, no CX_AHB timeout detection). IFPC (M13 f) has no switch: S5 negotiates it on every GMU
+     * start, as Linux does for this chip (a8xx_catalog.c:1544-1547, a6xx_gmu.c:2368-2369); see gmuStart's one-shot fallback. */
+    Adreno830KnobSlumber,Adreno830KnobAhbTimeout,
     /* The bring-up profile (A830Profile.h): 1 annibale (default), 0 design; S0 checks it and sets adreno830_profile_value
      * before anything reads it. */
     Adreno830KnobProfile,
@@ -107,7 +108,7 @@ struct Adreno830Board {
 #ifndef ADRENO830_MACOS
                            va,
 #endif
-                           slumber,ifpc,ahbto,          /* slumber 0 off, 1 P1 full, 2 P1 keeping CX; ifpc 0/1 (P2); ahbto 0/1 */
+                           slumber,ahbto,               /* slumber 0 off, 1 P1 full, 2 P1 keeping CX; ahbto 0/1 */
                            profile,                     /* profile A830Profile* (0/1) */
                            trace,                       /* 0 off, 1 bring-up trace (default), 2 every access */
                            maxlevel,irq,                /* maxlevel 0 or a GMU level (1..16); irq 0/1 (annibale profile) */
@@ -155,7 +156,6 @@ inline constexpr struct {const char *name;Adreno830KnobField field;} Adreno830Kn
     {"pagani-gpu-va",&Adreno830Board::Adreno830Knobs::va},
 #endif
     {"pagani-gpu-slumber",&Adreno830Board::Adreno830Knobs::slumber},
-    {"pagani-gpu-ifpc",&Adreno830Board::Adreno830Knobs::ifpc},
     {"pagani-gpu-ahbto",&Adreno830Board::Adreno830Knobs::ahbto},
     {"pagani-gpu-profile",&Adreno830Board::Adreno830Knobs::profile},
     {"pagani-gpu-trace",&Adreno830Board::Adreno830Knobs::trace},

@@ -3,6 +3,7 @@
 #define ADRENO830_START_H
 #include "Adreno830Board.h"
 #include "Adreno830Device.h"
+#include "A830IfpcStats.h"
 #include "platform/sm8750/Sm8750Llcc.h"
 
 #ifdef ADRENO830_MACOS
@@ -155,13 +156,6 @@ inline constexpr Adreno830Firmware Adreno830Board::*Adreno830BoardFirmware[]={
 Sm8750LlccCpuss adreno830_llcc_cpuss_state();
 Sm8750LlccStatus adreno830_llcc_cpuss_set_wrs(int enable);
 
-struct A830IfpcCounter {
-    uint64_t entries,offNsMin,samples,offSamples;
-    uint64_t wakes,wakeFailures,wakeLastUs,wakeMaxUs,keepaliveTimeouts;
-    uint32_t boots,active,negotiated,fallbacks,gxOff;
-    uint32_t hwcgValid,hwcgGlobal,hwcgP2s; // cached after secure startup, not live GX reads
-    uint32_t hwcgLoads,hwcgTimeouts;
-};
 /* 0: sampled, 1: sleeping/transitioning (no MMIO), -1: not ready, -2: read failed. Never wakes the GPU. */
 int adreno830_ifpc_counter(A830IfpcCounter *out);
 

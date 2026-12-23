@@ -56,7 +56,7 @@ IOReturn A830PowerState::init(const A830PowerConfig &config,const A830PowerIo &i
     config_=config;io_=io;env_=env;ops_=ops;stats_={};
     phase_=A830PowerDown;refs_=access_=gxAccess_=0;
     cxOn_=true;cxLost_=cxRestored_=false;rsccSlept_=false;ifpcActive_=false;touchPending_=false;gmuEpoch_=0;
-    ifpcResidency_={};ifpcSampleEnd_=ifpcSampleEntries_=0;ifpcSampleEpoch_=0;
+    ifpcResidency_={};ifpcOffAt_=ifpcSampleEntries_=0;ifpcSampleEpoch_=0;ifpcSampled_=false;
     screenOff_=screenSlept_=screenEntering_=false;screenOffAt_=0;
 #ifdef ADRENO830_MACOS
     suspended_=false;
@@ -190,11 +190,10 @@ bool A830PowerState::drain(uint32_t us)
     }
 }
 
-void A830PowerState::sampleIfpc()
+void A830PowerState::sampleIfpc(uint64_t now)
 {
     if(!ifpcActive() || !ops_.readIfpcEntries)return;
     const uint32_t epoch=gmuEpoch();
-    const uint64_t begin=now();
     uint64_t first=0,last=0;
     const bool sampled=ops_.readIfpcEntries(ops_.context,&first)==kIOReturnSuccess;
     const uint32_t state=rd(A830PowerWinGmu,gmuReg(A8XX_GMUCX_RPMH_POWER_STATE));
@@ -203,17 +202,23 @@ void A830PowerState::sampleIfpc()
         (clocks&A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF)==A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF;
     const bool valid=sampled && clocks!=UINT32_MAX && state!=UINT32_MAX &&
         (!off || (ops_.readIfpcEntries(ops_.context,&last)==kIOReturnSuccess && first==last));
-    const uint64_t previousEnd=ifpcSampleEnd_;
-    ifpcSampleEnd_=0;
+    const uint64_t previousOff=ifpcOffAt_;
+    ifpcOffAt_=0;
     if(!valid)return;
+    /* The counter restarts with every GMU boot: within one boot its growth, after a restart its whole value. */
+    const bool sameBoot=ifpcSampled_ && ifpcSampleEpoch_==epoch;
+    const uint64_t grown=!sameBoot?first:first>=ifpcSampleEntries_?first-ifpcSampleEntries_:0;
+    if(grown)__atomic_add_fetch(&ifpcResidency_.entriesTotalMin,grown,__ATOMIC_RELAXED);
     __atomic_add_fetch(&ifpcResidency_.samples,1ull,__ATOMIC_RELAXED);
-    if(!off)return;
-    __atomic_add_fetch(&ifpcResidency_.offSamples,1ull,__ATOMIC_RELAXED);
-    /* Two off samples with the same entry count in one GMU epoch bracket an uninterrupted collapse.
-     * Only count the interval between the samples, excluding the MMIO and every unobserved interval. */
-    if(ifpcSampleEpoch_==epoch && ifpcSampleEntries_==first && previousEnd && begin>previousEnd)
-        __atomic_add_fetch(&ifpcResidency_.offNsMin,begin-previousEnd,__ATOMIC_RELAXED);
-    ifpcSampleEpoch_=epoch;ifpcSampleEntries_=first;ifpcSampleEnd_=now();
+    if(off) {
+        __atomic_add_fetch(&ifpcResidency_.offSamples,1ull,__ATOMIC_RELAXED);
+        /* Two consecutive off samples with the same entry count in one GMU boot bracket one uninterrupted collapse: only that
+         * interval counts, every unobserved one is left out (a lower bound). */
+        if(sameBoot && !grown && previousOff && now>previousOff)
+            __atomic_add_fetch(&ifpcResidency_.offNsMin,now-previousOff,__ATOMIC_RELAXED);
+        ifpcOffAt_=now;
+    }
+    ifpcSampleEpoch_=epoch;ifpcSampleEntries_=first;ifpcSampled_=true;
 }
 
 /* ---- service thread --------------------------------------------------------------------------------------------- */

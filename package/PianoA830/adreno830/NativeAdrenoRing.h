@@ -2,6 +2,7 @@
 #ifndef NATIVE_ADRENO_RING_H
 #define NATIVE_ADRENO_RING_H
 #include "A830CpTiming.h"
+#include "A830IfpcStats.h"
 #include <IOKit/IOTypes.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -109,8 +110,11 @@ struct NativeAdrenoRingWptrStats {
     uint32_t slow;       /* writes that needed more than NativeAdrenoRingWptrSlowAfter retries (recorded, ARCHITECTURE 4.13.2) */
     uint32_t failures;   /* writes still dropped after the last retry: the ring is poisoned, the device goes to recovery */
 };
+/* Doorbells that found GX collapsed (IFPC): accepted wakes with their doorbell-to-acceptance time, and the ones whose fenced
+ * write was never taken (A830IfpcStats.h). */
 struct NativeAdrenoRingWakeStats {
-    uint64_t wakes,failures,lastUs,maxUs;
+    uint64_t wakes,failures,lastUs,maxUs,sumUs;
+    uint64_t hist[A830IfpcWakeBuckets];
 };
 enum : uint32_t {
     NativeAdrenoRingPrologueWords = 6,       /* thread selection and IFPC marker */
@@ -287,9 +291,14 @@ public:
     const volatile uint32_t *memptrs() const {return fence_;}
     const NativeAdrenoRingWptrStats &wptrStats() const {return wptr_;}
     NativeAdrenoRingWakeStats wakeStats() const {
-        return {__atomic_load_n(&wake_.wakes,__ATOMIC_RELAXED),__atomic_load_n(&wake_.failures,__ATOMIC_RELAXED),
-                __atomic_load_n(&wake_.lastUs,__ATOMIC_RELAXED),__atomic_load_n(&wake_.maxUs,__ATOMIC_RELAXED)};
+        NativeAdrenoRingWakeStats s={__atomic_load_n(&wake_.wakes,__ATOMIC_RELAXED),__atomic_load_n(&wake_.failures,__ATOMIC_RELAXED),
+                                     __atomic_load_n(&wake_.lastUs,__ATOMIC_RELAXED),__atomic_load_n(&wake_.maxUs,__ATOMIC_RELAXED),
+                                     __atomic_load_n(&wake_.sumUs,__ATOMIC_RELAXED),{}};
+        for(uint32_t i=0;i<A830IfpcWakeBuckets;++i)s.hist[i]=__atomic_load_n(&wake_.hist[i],__ATOMIC_RELAXED);
+        return s;
     }
+    /* Fenced WPTR writes still dropped after the last retry (the ring was poisoned), since attach. */
+    uint32_t wptrFailures() const {return __atomic_load_n(&wptr_.failures,__ATOMIC_RELAXED);}
     const NativeAdrenoRingRegs &regs() const {return regs_;}
 };
 #endif

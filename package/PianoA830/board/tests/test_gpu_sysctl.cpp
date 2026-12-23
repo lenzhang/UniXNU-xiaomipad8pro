@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. test_gpu_sysctl.cpp -o /tmp/test_gpu_sysctl && /tmp/test_gpu_sysctl
 #include "PianoGpuSysctl.h"
+#include "../adreno830/A830IfpcStats.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -12,9 +13,40 @@
 
 static uint64_t hostTraceClock(void *) { return 1000; }
 
+// machdep.piano_gpu_ifpc (W-065): the one line a RAM proof reads, its derived fields and the latency median's bucket.
+static void ifpcLine()
+{
+  A830IfpcCounter c{};
+  char line[A830IfpcLineBytes];
+  CHECK(A830IfpcWakeP50Us(c) == 0);
+  c.entries = 40; c.entriesTotalMin = 1000; c.boots = 3; c.active = 1; c.negotiated = 1; c.gxOff = 1;
+  c.hwcgValid = 1; c.hwcgP2s = 1; c.hwcgLoads = 3; c.offNsMin = 2500000000ull; c.samples = 200; c.offSamples = 190;
+  c.wakes = 4; c.wakeSumUs = 3000; c.wakeLastUs = 210; c.wakeMaxUs = 2400; c.wakeHist[1] = 3; c.wakeHist[5] = 1;
+  const int n = A830IfpcLine(line, sizeof line, 0, c);
+  const char expected[] =
+      "status 0 entries 40 boots 3 ifpc_active 1 ifpc_negotiated 1 ifpc_fallbacks 0 startup_hwcg_valid 1 startup_hwcg_global 0x0 "
+      "startup_hwcg_p2s 0x1 hwcg_loads 3 hwcg_timeouts 0 gx_off 1 ifpc_off_ns_min 2500000000 ifpc_samples 200 ifpc_off_samples 190 "
+      "submit_wakes 4 submit_wake_failures 0 submit_wake_last_us 210 submit_wake_max_us 2400 keepalive_timeouts 0 "
+      "entries_total_min 1000 exits_min 999 residency_ms_min 2500 off_permille 950 submit_wake_mean_us 750 "
+      "submit_wake_p50_le_us 250 submit_wake_hist 0,3,0,0,0,1,0\n";
+  CHECK(n == int(sizeof expected - 1) && !std::strcmp(line, expected));
+  // The median in the open last bucket reports the worst value; a line at its widest still fits the buffer.
+  c = A830IfpcCounter{};
+  c.wakeHist[6] = 2; c.wakeMaxUs = 10175;
+  CHECK(A830IfpcWakeP50Us(c) == 10175);
+  for (uint64_t *v : {&c.entries, &c.entriesTotalMin, &c.offNsMin, &c.samples, &c.offSamples, &c.wakes, &c.wakeFailures,
+                      &c.wakeLastUs, &c.wakeMaxUs, &c.wakeSumUs, &c.keepaliveTimeouts})
+    *v = UINT64_MAX;
+  for (uint64_t &v : c.wakeHist) v = UINT64_MAX;
+  c.boots = c.active = c.negotiated = c.fallbacks = c.gxOff = c.hwcgValid = c.hwcgGlobal = c.hwcgP2s = c.hwcgLoads =
+      c.hwcgTimeouts = UINT32_MAX;
+  CHECK(A830IfpcLine(line, sizeof line, -2, c) < int(sizeof line));
+}
+
 int main()
 {
   using namespace pianogpu;
+  ifpcLine();
   CHECK(snapshotLength(-1, 4) == 0 && snapshotLength(0, 4) == 0);
   CHECK(snapshotLength(3, 4) == 3 && snapshotLength(3, 4, true) == 4);
   CHECK(snapshotLength(4, 4, true) == 0 && snapshotLength(5, 4) == 0);
@@ -110,5 +142,5 @@ int main()
   const std::string statusText{std::istreambuf_iterator<char>(status), std::istreambuf_iterator<char>()};
   CHECK(status.good() && statusText.find("enum : uint32_t {Adreno830ExtInflightMax=6};") != std::string::npos);
   CHECK(statusText.find("extern volatile uint64_t native_adreno_wait_split[6],native_adreno_fence_notice_us;") != std::string::npos);
-  std::puts("PASS: structured GPU sysctl bounds, recovery counters, deterministic no-EAGAIN verdicts, ext-inflight 0..6 and its boot default 5");
+  std::puts("PASS: structured GPU sysctl bounds, recovery counters, deterministic no-EAGAIN verdicts, ext-inflight 0..6 and its boot default 5, the IFPC idle line");
 }

@@ -126,6 +126,8 @@ IOReturn NativeAdrenoRing::writeWptr(uint32_t value)
     if(collapsed && result==kIOReturnSuccess) {
         const uint64_t us=io_.nowUs(io_.cookie)-begin;
         __atomic_add_fetch(&wake_.wakes,1ull,__ATOMIC_RELAXED);
+        __atomic_add_fetch(&wake_.sumUs,us,__ATOMIC_RELAXED);
+        __atomic_add_fetch(&wake_.hist[A830IfpcWakeBucket(us)],1ull,__ATOMIC_RELAXED);
         __atomic_store_n(&wake_.lastUs,us,__ATOMIC_RELAXED);
         if(us>__atomic_load_n(&wake_.maxUs,__ATOMIC_RELAXED))__atomic_store_n(&wake_.maxUs,us,__ATOMIC_RELAXED);
     } else if(collapsed) {

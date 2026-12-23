@@ -116,7 +116,7 @@ struct A830PowerOps {
 };
 
 struct A830IfpcResidency {
-    uint64_t offNsMin,samples,offSamples;
+    uint64_t offNsMin,samples,offSamples,entriesTotalMin;   /* A830IfpcStats.h */
 };
 
 enum A830PowerPhase : uint8_t {
@@ -382,11 +382,13 @@ public:
     void setCxState(bool on,bool lost) {__atomic_store_n(&cxOn_,on,__ATOMIC_RELEASE);cxLost_=lost;cxRestored_=false;}
     bool ifpcActive() const {return __atomic_load_n(&ifpcActive_,__ATOMIC_ACQUIRE);}
     uint32_t gmuEpoch() const {return __atomic_load_n(&gmuEpoch_,__ATOMIC_ACQUIRE);}
-    void sampleIfpc();      /* DCVS window already holds CX access. */
+    /* The DCVS window holds CX access and passes its own timestamp (no clock read here). */
+    void sampleIfpc(uint64_t now);
     A830IfpcResidency ifpcResidency() const {
         return {__atomic_load_n(&ifpcResidency_.offNsMin,__ATOMIC_RELAXED),
                 __atomic_load_n(&ifpcResidency_.samples,__ATOMIC_RELAXED),
-                __atomic_load_n(&ifpcResidency_.offSamples,__ATOMIC_RELAXED)};
+                __atomic_load_n(&ifpcResidency_.offSamples,__ATOMIC_RELAXED),
+                __atomic_load_n(&ifpcResidency_.entriesTotalMin,__ATOMIC_RELAXED)};
     }
     bool rsccSlept() const {return rsccSlept_;}
     void setRsccSlept(bool slept) {rsccSlept_=slept;}
@@ -476,8 +478,9 @@ private:
     bool cxOn_=true,cxLost_=false,cxRestored_=false,rsccSlept_=false,ifpcActive_=false,touchPending_=false;
     uint32_t gmuEpoch_=0;
     A830IfpcResidency ifpcResidency_{};
-    uint64_t ifpcSampleEnd_=0,ifpcSampleEntries_=0;
+    uint64_t ifpcOffAt_=0,ifpcSampleEntries_=0;   /* the previous sample: its time if it found GX collapsed (else 0), its count */
     uint32_t ifpcSampleEpoch_=0;
+    bool ifpcSampled_=false;
     bool initialized_=false;
     /* the screen rule (config.screenSlumber) */
     bool screenOff_=false,screenSlept_=false,screenEntering_=false;

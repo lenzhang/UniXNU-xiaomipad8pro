@@ -618,7 +618,7 @@ bool A830Dcvs::window(uint64_t now)
     if(!power_->accessBegin(false)) {haveSample_=false;return false;}
     const uint32_t epoch=power_->gmuEpoch();
     readBusy(&ticks);
-    power_->sampleIfpc();
+    power_->sampleIfpc(now);
     power_->accessEnd(false);
     const uint32_t vsyncs=__atomic_load_n(&vsyncs_,__ATOMIC_ACQUIRE);
     // XOCLK0 survives IFPC. A GMU restart can go unnoticed between polls, even if the new counter has overtaken the old one.

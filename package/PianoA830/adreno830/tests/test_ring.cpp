@@ -282,7 +282,10 @@ int main()
         CHECK(r.submitFramed(one,1,&fence)==kIOReturnSuccess && fence==1 && r.lastSubmitted()==1);
         CHECK(wptrWrites()==200 && clock_us==1990 && !r.poisoned());
         auto wake=r.wakeStats();
-        CHECK(wake.wakes==1 && wake.lastUs==1990 && wake.maxUs==1990 && wake.failures==0);
+        CHECK(wake.wakes==1 && wake.lastUs==1990 && wake.maxUs==1990 && wake.failures==0 && wake.sumUs==1990);
+        CHECK(A830IfpcWakeBucket(1990)==4 && wake.hist[4]==1 && wake.hist[0]+wake.hist[1]+wake.hist[2]+wake.hist[3]==0 &&
+              wake.hist[5]+wake.hist[6]==0 && A830IfpcWakeBucket(100)==0 && A830IfpcWakeBucket(101)==1 &&
+              A830IfpcWakeBucket(5000)==5 && A830IfpcWakeBucket(5001)==6 && r.wptrFailures()==0);
         CHECK(peer.reads.empty()); // all observations are over the GMU peer, with no GX read
         consume(fence);
         uint32_t retired=0;
@@ -310,7 +313,7 @@ int main()
         CHECK(locked.submitFramed(one,1,&fence)==kIOReturnTimeout && locked.poisoned());
         CHECK(fence==0 && locked.lastSubmitted()==0 && clock_us==1990 && wptrWrites()==200);
         wake=locked.wakeStats();
-        CHECK(wake.wakes==0 && wake.failures==1 && wake.maxUs==0);
+        CHECK(wake.wakes==0 && wake.failures==1 && wake.maxUs==0 && locked.wptrFailures()==1);   /* gmuStart's doorbell fallback */
         ++cases;
     }
     /* Ring space: a stream that can never fit is NoResources; one that does not fit now is Busy, then fits once the CP's
