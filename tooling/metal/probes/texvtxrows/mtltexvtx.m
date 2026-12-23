@@ -9,6 +9,8 @@
 //   redavg, redmin, redmax
 //               one linear sample in the middle of a 2 x 2 texture with reduction weighted average,
 //               minimum, maximum (macOS 26 MTLSamplerDescriptor.reductionMode)                       [S14]
+//   redmincs, redmaxcs
+//               the minimum and maximum sample in a compute kernel                                   [S14]
 //   fbf, fbfgmem, fbfsys
 //               a 64 x 64 pattern, then [[color(0)]] read back and written with red and green swapped,
 //               in the pass mode the driver picks, forced GMEM and forced SYSMEM (PIANO_DIRECT_RENDER_MODE,
@@ -49,7 +51,7 @@
 #include <string.h>
 
 static const char* const kModes[] = {"tri", "border0", "border1", "border2", "bordercs", "redavg", "redmin",
-    "redmax", "fbf", "fbfgmem", "fbfsys", "fbfmless", "attr15", "attr16", "attr20", "attr30", "vtx11", "wide",
+    "redmax", "redmincs", "redmaxcs", "fbf", "fbfgmem", "fbfsys", "fbfmless", "attr15", "attr16", "attr20", "attr30", "vtx11", "wide",
     "restart", "restartstrip", "msview", "cubeview", "copysame", "rmw", "clearu", "clearug", "srgbup", "rgbaup",
     "clear16f", "ms16f", "ms9e5"};
 static const char* const kExtraModes[] = {"view3d", "viewbc1", "copybgra", "copyuint", "copysrgb", "mipbc1"};
@@ -376,6 +378,48 @@ static int modeReduce(unsigned reduction)
     else
         fillRGBA(want, 16, 105, 90, 255, 255);
     return judge(out, want, 4, 4, 4, NULL);
+}
+
+static int modeReduceCompute(unsigned reduction)
+{
+    const unsigned char texels[2 * 2 * 4] = {0, 200, 255, 255, 60, 100, 255, 255,
+                                             120, 40, 255, 255, 240, 20, 255, 255};
+    id<MTLTexture> texture = sharedTexture(MTLPixelFormatRGBA8Unorm, 2, 2, texels, 8, MTLTextureUsageShaderRead);
+    MTLSamplerDescriptor* s = [MTLSamplerDescriptor new];
+    s.minFilter = MTLSamplerMinMagFilterLinear;
+    s.magFilter = MTLSamplerMinMagFilterLinear;
+    if (@available(macOS 26.0, *))
+        s.reductionMode = (MTLSamplerReductionMode)reduction;
+    else
+        return answer("reductionMode=unavailable");
+    id<MTLSamplerState> sampler = [gDevice newSamplerStateWithDescriptor:s];
+    id<MTLFunction> kernel = function("tv_reduce_cs");
+    NSError* error = nil;
+    id<MTLComputePipelineState> state = kernel ? [gDevice newComputePipelineStateWithFunction:kernel error:&error] : nil;
+    if (!texture || !sampler || !state)
+        return fail("resources", error, "no texture, sampler or kernel");
+    id<MTLBuffer> out = [gDevice newBufferWithLength:16 options:MTLResourceStorageModeShared];
+    memset(out.contents, 0x7f, 16);
+    id<MTLCommandBuffer> cb = [gQueue commandBuffer];
+    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    [e setComputePipelineState:state];
+    [e setTexture:texture atIndex:0];
+    [e setSamplerState:sampler atIndex:0];
+    [e setBuffer:out offset:0 atIndex:0];
+    [e dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [e endEncoding];
+    const int rc = finish(cb, nil, 0, NULL);
+    if (rc)
+        return rc;
+    unsigned char got[4], want[4];
+    const float* f = out.contents;
+    for (unsigned i = 0; i < 4; ++i)
+        got[i] = (unsigned char)lrintf(fminf(fmaxf(f[i], 0.0f), 1.0f) * 255.0f);
+    if (reduction == 1)
+        fillRGBA(want, 1, 0, 20, 255, 255);
+    else
+        fillRGBA(want, 1, 240, 200, 255, 255);
+    return judge(got, want, 4, 1, 1, NULL);
 }
 
 // T19 / T20. forced: NULL leaves the pass mode to the driver.
@@ -953,6 +997,8 @@ static int run(const char* mode)
     if (!strcmp(mode, "redavg")) return modeReduce(0);
     if (!strcmp(mode, "redmin")) return modeReduce(1);
     if (!strcmp(mode, "redmax")) return modeReduce(2);
+    if (!strcmp(mode, "redmincs")) return modeReduceCompute(1);
+    if (!strcmp(mode, "redmaxcs")) return modeReduceCompute(2);
     if (!strcmp(mode, "fbf")) return modeFbf(NULL);
     if (!strcmp(mode, "fbfgmem")) return modeFbf("gmem");
     if (!strcmp(mode, "fbfsys")) return modeFbf("sysmem");

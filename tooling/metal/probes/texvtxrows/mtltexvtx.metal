@@ -131,6 +131,13 @@ kernel void tv_gather(texture2d<uint, access::read> t [[texture(0)]], device uin
 }
 
 // S18 (control): a compute sample of the border, the texture value inside, and the border again.
+// S14 in a compute kernel: one linear sample in the middle of the 2 x 2 texture.
+kernel void tv_reduce_cs(texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]],
+                         device float4* out [[buffer(0)]])
+{
+    out[0] = t.sample(s, float2(0.5, 0.5), level(0.0));
+}
+
 kernel void tv_border_cs(texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]],
                          device float4* out [[buffer(0)]])
 {
