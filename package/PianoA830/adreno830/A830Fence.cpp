@@ -63,6 +63,9 @@ IOReturn A830Fence::start(const A830FenceConfig &config)
     q_done_at_=0;
     __atomic_store_n(&q_skip_set_,0u,__ATOMIC_RELAXED);
     __atomic_store_n(&q_seen_,completed(),__ATOMIC_RELEASE);
+    /* Nothing completed before start() is this fence's to retire or to miss an interrupt for. */
+    __atomic_store_n(&irq_seen_,completed(),__ATOMIC_RELEASE);
+    noteRetired(completed());
     started_=true;
     __atomic_store_n(&gInstance,this,__ATOMIC_RELEASE);
     return kIOReturnSuccess;
@@ -101,6 +104,7 @@ IOReturn A830Fence::wait(uint32_t seq,uint64_t deadline_abs,A830WaitStats *stats
      * A seqno somebody waits for has been handed to the CP: the watchdog learns about it here even when the submit path does
      * not report it with submitted(). */
     const auto retry=[&] {return recovering && __atomic_load_n(recovering,__ATOMIC_ACQUIRE);};
+    __atomic_add_fetch(&waiters_,1u,__ATOMIC_ACQ_REL);   /* before submitted(): the watchdog it arms sees this waiter */
     if(!retry() && !passed(seq) && (!any() || static_cast<int32_t>(seq-lastSubmitted())>0))submitted(seq);
     const uint64_t began=a830Now();
     bool after_slice=false;
@@ -135,6 +139,7 @@ IOReturn A830Fence::wait(uint32_t seq,uint64_t deadline_abs,A830WaitStats *stats
         result=lost()?kA830NotResponding:!retry() && passed(seq)?kIOReturnSuccess:kIOReturnTimeout;
         break;
     }
+    __atomic_sub_fetch(&waiters_,1u,__ATOMIC_ACQ_REL);
     /* With 332 off (storm guard) nothing kicks retirement: the waiter that saw the fence pass does. */
     if(result==kIOReturnSuccess && config_.irq && config_.irq->off() && retirePending())config_.irq->kickRetire();
     s.returned=a830Now();
@@ -164,12 +169,15 @@ IOReturn A830Fence::waitNs(uint32_t seq,uint64_t timeout_ns,A830WaitStats *stats
 void A830Fence::pause(uint32_t seq)
 {
     if(!started_) {a830SleepUs(1000);return;}
+    __atomic_add_fetch(&waiters_,1u,__ATOMIC_ACQ_REL);
     if(!passed(seq) && (!any() || static_cast<int32_t>(seq-lastSubmitted())>0))submitted(seq);   /* the watchdog, as in wait() */
     const uint64_t now=a830Now();
     const uint64_t bound=now+a830NsToAbs(uint64_t(config_.watchdog_period_ms)*1000000);
-    if(a830AssertWait(&event_,sleepUntil(now,bound),false)!=A830WaitWaiting)return;
-    if(passed(seq) || lost())a830ClearWait();
-    else a830Block();
+    if(a830AssertWait(&event_,sleepUntil(now,bound),false)==A830WaitWaiting) {
+        if(passed(seq) || lost())a830ClearWait();
+        else a830Block();
+    }
+    __atomic_sub_fetch(&waiters_,1u,__ATOMIC_ACQ_REL);
 }
 
 /* The display uses its captured sequence from this one in-order ring. The
@@ -239,12 +247,21 @@ void A830Fence::signal(uint64_t irqAt)
 {
     const uint64_t observedAt=a830Now();
     __atomic_fetch_add(&irq_seq_,1u,__ATOMIC_RELAXED);
+    noteSeen(completed());   /* the lost-interrupt detector's mark: a completion past it came without its interrupt */
     signalDisplayWatch(false);
     a830Wakeup(&event_);
     const uint64_t wokeAt=a830Now();
     atomicMax(&irq_wake_max_,wokeAt-irqAt);
     // Account before the retire worker can recycle the timing and ownership records.
     queueCompleted(observedAt,false);
+}
+
+/* irq_seen_ only moves forward (seqnos wrap at 32 bits): the top half and the watchdog's catch-up may race. */
+void A830Fence::noteSeen(uint32_t fence)
+{
+    uint32_t seen=__atomic_load_n(&irq_seen_,__ATOMIC_RELAXED);
+    while(static_cast<int32_t>(fence-seen)>0 &&
+          !__atomic_compare_exchange_n(&irq_seen_,&seen,fence,true,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {}
 }
 
 void A830Fence::wakeAll()
@@ -262,6 +279,7 @@ void A830Fence::markLost()
 
 void A830Fence::clearLost()
 {
+    noteSeen(completed());   /* the recovery's restart fence came without an interrupt; it is no lost one */
     __atomic_store_n(&lost_,false,__ATOMIC_RELEASE);
     startWatchdog();
 }
@@ -283,6 +301,7 @@ void A830Fence::forceComplete(uint32_t seq)
     __atomic_store_n(&config_.memptrs[0],0u,__ATOMIC_RELAXED);
     __atomic_store_n(&config_.memptrs[1],seq,__ATOMIC_RELEASE);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    noteSeen(seq);   /* written by the CPU, not missed by the interrupt */
     wakeAll();
 }
 
@@ -301,7 +320,6 @@ void A830Fence::armWatchdog()
     wd_stalled_ms_=0;wd_fence_=completed();wd_rptr_shadow_=__atomic_load_n(&config_.memptrs[0],__ATOMIC_RELAXED);
     wd_rptr_=~0u;wd_ib1_base_=~0ull;wd_ib1_rem_=~0u;
     wd_bv_valid_=false;
-    wd_irq_fence_=wd_fence_;wd_irq_seq_=irqSeq();
     ++wd_stats_.armed;
     a830CallEnterDelayed(watchdog_call_,a830DeadlineAfterNs(uint64_t(config_.watchdog_period_ms)*1000000));
     __atomic_store_n(&wd_lock_,0u,__ATOMIC_RELEASE);
@@ -316,13 +334,15 @@ void A830Fence::watchdogTick()
     ++wd_stats_.ticks;
     bool rearm=false,hang=false;
     uint32_t stalled=0;
-    /* The one stall detector of the fence interrupt (W-025): the fence moved since the last look while no fence interrupt came
-     * and 332 is on. Every waiter is woken and retirement kicked, and A830Irq reports it (counted, logged). Looked at on every
-     * tick, the last one too (nothing in flight any more: the completion whose interrupt went missing was the newest). An
-     * interrupt still on its way to the top half counts too; its wakeups are harmless. */
-    const uint32_t irq_fence=completed(),irqs=irqSeq();
-    const bool missed=!polling() && irq_fence!=wd_irq_fence_ && irqs==wd_irq_seq_;
-    wd_irq_fence_=irq_fence;wd_irq_seq_=irqs;
+    /* The one stall detector of the fence interrupt (W-025, review P1-1): the hardware's completed fence is past the one the top
+     * half last saw (signal) while 332 is on: that completion's interrupt went missing, whatever other fence interrupts came in
+     * the period (an earlier job's must not hide the newest one's). Every waiter is woken and retirement kicked, and A830Irq
+     * reports it (counted, logged); the mark then catches up so one loss counts once. Linux's hangcheck retires on every tick
+     * ("workaround for missing irq", msm_gpu.c:756). An interrupt still on its way to the top half counts too; its wakeup is
+     * harmless. While polling no interrupt can come: the mark follows the fence and nothing counts. */
+    const uint32_t irq_fence=completed();
+    const bool missed=!polling() && static_cast<int32_t>(irq_fence-__atomic_load_n(&irq_seen_,__ATOMIC_ACQUIRE))>0;
+    noteSeen(irq_fence);
     if(missed)++wd_stats_.irq_missed;
     const uint64_t missed_total=wd_stats_.irq_missed;
     if(!shutdown_ && !lost() && !__atomic_load_n(&watchdog_stopped_,__ATOMIC_ACQUIRE) && inFlight()) {
@@ -348,7 +368,11 @@ void A830Fence::watchdogTick()
         wd_stats_.last_ib1_base=base;wd_stats_.last_ib1_rem=rem;
         if(stalled>=config_.hang_ms) {hang=true;++wd_stats_.hangs;}
         else rearm=true;
+    } else if(!shutdown_ && !lost() && !__atomic_load_n(&watchdog_stopped_,__ATOMIC_ACQUIRE) &&
+              (__atomic_load_n(&waiters_,__ATOMIC_ACQUIRE) || retirePending())) {
+        rearm=true;   /* nothing in flight, but a waiter sleeps or a completion waits for retirement: keep looking (no stall count) */
     }
+    const bool retire=!missed && config_.irq && retirePending();
     if(!rearm)__atomic_store_n(&watchdog_armed_,false,__ATOMIC_RELEASE);
     if(rearm)a830CallEnterDelayed(watchdog_call_,a830DeadlineAfterNs(uint64_t(config_.watchdog_period_ms)*1000000));
     __atomic_store_n(&wd_lock_,0u,__ATOMIC_RELEASE);
@@ -358,6 +382,7 @@ void A830Fence::watchdogTick()
         if(config_.irq)config_.irq->fenceMissed(irq_fence,missed_total,retirePending());
         queueCompleted(a830Now(),true);
     }
+    if(retire)config_.irq->kickRetire();   /* as Linux's hangcheck: a completion not yet retired is retired from the tick */
     if(rearm)return;
     if(hang) {
         if(config_.irq)config_.irq->escalate(A830IrqFaultWatchdog,A830ReasonHang,stalled);

@@ -108,7 +108,8 @@ class A830Fence final {
     A830BvProgress wd_bv_{};
     bool wd_bv_valid_=false;
     uint32_t wd_stalled_ms_=0;
-    uint32_t wd_irq_fence_=0,wd_irq_seq_=0;   /* the fence and irq_seq_ at the last look (the lost-interrupt detector) */
+    uint32_t irq_seen_=0;        /* the completed fence the top half last saw (signal), or a catch-up that was no interrupt's */
+    uint32_t waiters_=0;         /* threads inside wait() or pause(): the watchdog stays armed for them */
     uint32_t wd_progress_=0;
     A830WatchdogStats wd_stats_{};
     uint32_t wd_lock_=0;
@@ -143,6 +144,7 @@ class A830Fence final {
     static void watchdogCall(void *param0,void *param1);
     bool polling() const;      /* no fence interrupt can wake a waiter: no A830Irq, 332 not attached, off, or polled */
     void signalDisplayWatch(bool force);
+    void noteSeen(uint32_t fence);
     /* The end of one sleep before deadline_abs (> now): the deadline with 332 on, at most A830_FENCE_POLL_SLICE_US while polling(). */
     uint64_t sleepUntil(uint64_t now,uint64_t deadline_abs) const;
     void armWatchdog();

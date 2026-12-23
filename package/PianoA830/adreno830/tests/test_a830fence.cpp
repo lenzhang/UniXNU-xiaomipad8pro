@@ -246,6 +246,54 @@ void missedInterruptWatchdog()
     EXPECT(polled->fence.watchdogStats().irq_missed==0);
 }
 
+/* Review P1-1 (W-025): two jobs in one watchdog period, the first one's interrupt delivered, the second one's lost. The earlier
+ * interrupt must not hide the later loss: the next tick wakes the waiter of the second job (well before its 3 s deadline), counts
+ * one miss and kicks retirement. The no-loss companion: both interrupts delivered, the tick counts nothing and wakes no waiter. */
+void newestLostAfterEarlierIrq()
+{
+    Rig *rig=fresh();
+    const uint64_t missed_before=adreno830_gap_irq_missed;
+    rig->fence.submitted(1);rig->fence.submitted(2);
+    IOReturn result=kIOReturnIOError;A830WaitStats s{};uint64_t waited_ms=0;
+    std::thread waiter([&] {
+        const Clock::time_point began=Clock::now();
+        result=rig->fence.waitNs(2,3000000000ull,&s);
+        waited_ms=ms(Clock::now()-began);
+    });
+    waitUntilBlocked(rig->fence);
+    complete(rig,1);   /* job 1 with its interrupt: the waiter looks (2 not passed) and sleeps again */
+    CHECK(waitFor(handshake_ms,[&] {return rig->fence.irqSeq()==1 && a830HostWaiting(rig->fence.event())==1;}));
+    rig->publish(2);   /* job 2 completes; its interrupt is lost */
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    EXPECT(a830HostWaiting(rig->fence.event())==1);   /* no slice found it */
+    rig->fence.watchdogTick();   /* one tick of the same period */
+    waiter.join();
+    a830HostRunCalls(true);
+    std::printf("HOSTLOAD fence newestLost waited_ms=%llu woken=%u slices=%u\n",(unsigned long long)waited_ms,s.woken,s.slices);
+    EXPECT(result==kIOReturnSuccess && waited_ms<1500 && s.woken==2 && s.slices==0);
+    EXPECT(rig->fence.watchdogStats().irq_missed==1 && adreno830_gap_irq_missed==missed_before+1);
+    EXPECT(sink.missed==1 && sink.missed_fence==2 && sink.retires>=1);
+    rig->fence.watchdogTick();   /* the mark caught up: the same loss is not counted twice */
+    EXPECT(rig->fence.watchdogStats().irq_missed==1);
+
+    /* No loss: both interrupts delivered; a waiter for a third job sleeps through the tick. */
+    Rig *clean=fresh();
+    clean->fence.submitted(1);clean->fence.submitted(2);
+    complete(clean,1);complete(clean,2);
+    A830WaitStats t{};
+    IOReturn third=kIOReturnIOError;
+    std::thread later([&] {third=clean->fence.waitNs(3,3000000000ull,&t);});
+    waitUntilBlocked(clean->fence);
+    clean->fence.watchdogTick();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    EXPECT(a830HostWaiting(clean->fence.event())==1 && clean->fence.watchdogStats().irq_missed==0 && sink.missed==0);
+    complete(clean,3);
+    later.join();
+    EXPECT(third==kIOReturnSuccess && t.woken==1 && t.slices==0);   /* woken once, by its own interrupt: no spurious wakeup */
+    clean->fence.watchdogTick();
+    EXPECT(clean->fence.watchdogStats().irq_missed==0);
+}
+
 /* The storm guard turning 332 off wakes every waiter (they slept without a slice): from then on they poll and find a completion
  * that comes without an interrupt within the poll slices. */
 void tripWakesIntoPolling()
@@ -455,8 +503,7 @@ void recoveryCompletesWaiters()
 void watchdogHang()
 {
     a830HostManualCalls(true);
-    Rig *rig=fresh(true,500,2000);
-    rig->publish(9);
+    Rig *rig=fresh(true,500,2000,9);   /* 9 completed before start: a fence moved without an interrupt would be a miss */
     rig->fence.submitted(11); // 10 is the culprit, 11 is an innocent frame
     volatile uint32_t recovering=0;
     std::atomic<IOReturn> waited{kIOReturnIOError};
@@ -520,8 +567,7 @@ void watchdogShutdown()
 void watchdogProgress()
 {
     a830HostManualCalls(true);
-    Rig *rig=fresh(true,500,2000);
-    rig->publish(20);
+    Rig *rig=fresh(true,500,2000,20);
     rig->fence.submitted(21);
     /* one long IB: neither fence nor RPTR moves, but IB1_REM_SIZE shrinks -> progress */
     for(uint32_t i=0;i<12;++i) {
@@ -537,9 +583,10 @@ void watchdogProgress()
         EXPECT(a830HostRunCalls(true)==(i?2u:1u) && sink.lost==0);
     }
     EXPECT(rig->fence.watchdogStats().irq_missed==6 && sink.missed==6);
-    /* everything completed: the watchdog disarms (only the last retire call is left) and stays off until the next submission */
+    /* everything completed: that look still sees 30 unretired and stays armed (review P1-1: armed while a completion waits
+     * for retirement); the next turn retires 30 and its look disarms; it stays off until the next submission */
     rig->publish(30);
-    EXPECT(a830HostRunCalls(true)==2 && a830HostRunCalls(true)==1 && a830HostRunCalls(true)==0 && sink.lost==0);
+    EXPECT(a830HostRunCalls(true)==2 && a830HostRunCalls(true)==2 && a830HostRunCalls(true)==0 && sink.lost==0);
     rig->fence.submitted(31);
     EXPECT(rig->fence.watchdogStats().armed==2 && a830HostRunCalls(true)==1);
     /* stopped (slumber entry): no look, no re-arm; started again it resumes */
@@ -1188,6 +1235,7 @@ int main()
     racingWakeups();
     noMmioWhileWaiting();
     missedInterruptWatchdog();
+    newestLostAfterEarlierIrq();
     tripWakesIntoPolling();
     pollingWithoutInterrupt();
     displayWatch();
