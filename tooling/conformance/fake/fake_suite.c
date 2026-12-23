@@ -7,6 +7,7 @@
 //   fake_suite --one NAME                         one case, piglit style ("PIGLIT: {"result": ...}")
 //   fake_suite --matrix-list                      "@@LIST name" for each of FAKE_CASES
 //   fake_suite --matrix CASEFILE OUTDIR           "@@CASE" / "@@RESULT" lines, 16x16 RGBA8 readback files in OUTDIR
+//   fake_suite --deqp-caselist-file=F --deqp-log-filename=Q   dEQP style: "Test case '...'.." on stdout, qpa records in Q
 // Behaviour by name prefix (after "Suite."): Pass, Fail, Skip, Crash (SIGSEGV), Abort, Hang (no output, sleeps), Slow (1 s),
 // PadFail / PadCrash / PadHang / PadSkip / PadPixel (only when FAKE_ROLE=pad; a pass otherwise). FAKE_SETUP_CRASH=1: the gtest
 // mode dies before its first case.
@@ -126,6 +127,29 @@ int main(int argc, char **argv) {
       printf("@@RESULT %s status=%s ms=1 w=16 h=16 fmt=rgba8unorm tol=u8:2:0 raw=%s hash=%08x msg=fake\n", line,
              r == 0 ? "ok" : r == 2 ? "unsupported" : "error", raw, (unsigned)px[100] * 31u + px[101]);
     }
+    fclose(cf);
+    return 0;
+  }
+  if (argc >= 3 && starts(argv[1], "--deqp-caselist-file=") && starts(argv[2], "--deqp-log-filename=")) {
+    FILE *cf = fopen(argv[1] + strlen("--deqp-caselist-file="), "r");
+    FILE *q = fopen(argv[2] + strlen("--deqp-log-filename="), "w");
+    char line[512];
+    if (!cf || !q) return 2;
+    setvbuf(q, NULL, _IONBF, 0);  // a crash leaves the open record in the log, as dEQP's own writer does
+    fprintf(q, "#sessionInfo targetName \"fake\"\n#beginSession\n");
+    while (fgets(line, sizeof line, cf)) {
+      line[strcspn(line, "\r\n")] = 0;
+      if (!line[0]) continue;
+      printf("Test case '%s'..\n", line);
+      fprintf(q, "\n#beginTestCaseResult %s\n<TestCaseResult CasePath=\"%s\">\n", line, line);
+      int r = behave(line);
+      const char *code = r == 0 ? "Pass" : r == 2 ? "NotSupported" : "Fail";
+      printf("  %s (%s)\n", code, r == 1 ? "Image comparison failed" : code);
+      fprintf(q, " <Result StatusCode=\"%s\">%s</Result>\n</TestCaseResult>\n#endTestCaseResult\n", code,
+              r == 1 ? "Image comparison failed" : code);
+    }
+    fprintf(q, "#endSession\n");
+    fclose(q);
     fclose(cf);
     return 0;
   }

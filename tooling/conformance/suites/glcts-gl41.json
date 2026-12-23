@@ -1,0 +1,14 @@
+{
+ "name": "glcts-gl41",
+ "kind": "deqp",
+ "bundle": "glcts",
+ "program": "glcts",
+ "list_args": ["--deqp-runmode=stdout-caselist", "--deqp-case=KHR-GL41.*"],
+ "run_args": ["--deqp-caselist-file=__CASEFILE__", "--deqp-log-filename=__SHARDDIR__/test.qpa", "--deqp-surface-type=fbo",
+              "--deqp-terminate-on-device-lost=disable", "--deqp-log-images=disable", "--deqp-log-shader-sources=disable"],
+ "shard_size": 200,
+ "case_timeout": 60,
+ "group_depth": 2,
+ "log_process": "glcts",
+ "note": "Khronos GL CTS, KHR-GL41 package, on CGL (Apple's GL 4.1 core over the device's Metal driver). Needs recipes/vkgl-apple-gl-state-reset.patch."
+}

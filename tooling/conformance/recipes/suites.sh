@@ -58,7 +58,10 @@ build() {
         -DDAWN_USE_GLFW=ON -DDAWN_ENABLE_METAL=ON -DDAWN_ENABLE_NULL=ON -DDAWN_FETCH_DEPENDENCIES=OFF
       nice -n 19 ninja -C "$B" -j"$JOBS" dawn_end2end_tests ;;
     vkgl)
-      local B=$W/build/vkgl-osx
+      local B=$W/build/vkgl-osx P=$HERE/vkgl-apple-gl-state-reset.patch
+      # Apple's GL fails glcts's between-case state reset; the patch makes the reset log and continue (same binary on
+      # the Mac and the tablet, so the diff stays valid).
+      if ! git -C "$W/src/vk-gl-cts" apply --reverse --check "$P" 2>/dev/null; then git -C "$W/src/vk-gl-cts" apply "$P"; fi
       nice -n 19 cmake -S "$W/src/vk-gl-cts" -B "$B" -G Ninja -DDEQP_TARGET=osx -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_OSX_ARCHITECTURES=arm64
       nice -n 19 ninja -C "$B" -j"$JOBS" glcts deqp-vk ;;

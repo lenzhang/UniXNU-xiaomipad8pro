@@ -690,6 +690,10 @@ def ips_summary(text):
 def list_on_target(target, suite, bin_root, state, run_id, env, percase_map):
     if suite.kind == 'percase':
         return list(percase_map)
+    if suite.kind == 'deqp' and suite.list_file:
+        # a dEQP case tree does not depend on the device: a list made on the host (e.g. from mustpass groups) is used as is
+        path = Path(bin_root) / suite.bundle / suite.list_file
+        return [ln.strip() for ln in path.read_text().splitlines() if ln.strip() and not ln.startswith('#')]
     args = ['shard', target.root, run_id, 'list', 'list', '120', '600', target.bindir(suite, bin_root)] + \
            [f'{k}={v}' for k, v in sorted(env.items())] + ['--', suite.program] + suite.list_args
     rc, out, err = target.padside(args, stdin=b'', timeout=900)

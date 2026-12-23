@@ -200,6 +200,31 @@ class GtestRuns(Base):
         self.assertEqual(self.results(d)['Fake.Pass1/Metal_GPU']['status'], 'pass')
 
 class OtherKinds(Base):
+    def test_deqp(self):
+        """dEQP kind: host-made case list file, caselist + qpa log per shard, crash culprit from the open qpa record."""
+        (self.bin / 'deqp-cases.txt').write_text('\n'.join(f'dEQP-FAKE.{c.split(".")[1]}' for c in CASES) + '\n')
+        spec = {'name': 'fake-deqp', 'kind': 'deqp', 'bundle': 'fake', 'program': 'fake_suite', 'list_file': 'deqp-cases.txt',
+                'run_args': ['--deqp-caselist-file=__CASEFILE__', '--deqp-log-filename=__SHARDDIR__/test.qpa'],
+                'shard_size': 5, 'case_timeout': 2, 'group_depth': 1}
+        sp = self.tmp / 'fake-deqp.json'
+        sp.write_text(json.dumps(spec))
+        o, d = self.tmp / 'deqp-oracle', self.tmp / 'deqp-pad'
+        self.cli('run', '--suite', sp, '--target', 'mac', '--run-dir', o, '--bin-root', self.tmp / 'bin', check=0)
+        self.cli('run', '--suite', sp, '--target', 'pad6', '--run-dir', d, '--bin-root', self.tmp / 'bin', '--pad-root',
+                 self.tmp / 'padroot6', '--no-busy-check', '--no-log', '--env', 'FAKE_ROLE=pad', check=0)
+        ro, rd = self.results(o), self.results(d)
+        self.assertEqual(len(ro), len(CASES))
+        self.assertEqual({k: v['status'] for k, v in ro.items() if k.split('.')[1] in ('Pass1', 'Fail1', 'Skip1', 'Crash1', 'Hang1')},
+                         {'dEQP-FAKE.Pass1': 'pass', 'dEQP-FAKE.Fail1': 'fail', 'dEQP-FAKE.Skip1': 'skip',
+                          'dEQP-FAKE.Crash1': 'crash', 'dEQP-FAKE.Hang1': 'timeout'})
+        self.assertIn('Image comparison failed', ro['dEQP-FAKE.Fail1']['detail'])
+        self.assertEqual(rd['dEQP-FAKE.PadCrash1']['status'], 'crash')
+        self.assertEqual(rd['dEQP-FAKE.PadSkip1']['status'], 'skip')
+        p = self.cli('report', '--oracle', o, '--run', d, check=3)
+        rep = json.loads((d / 'report' / 'report.json').read_text())
+        self.assertEqual(sorted((g['cls'], g['n']) for g in rep['groups'] if not g['known']),
+                         [('capability', 1), ('crash', 1), ('regress', 1)], p.stdout.decode()[-2000:])
+
     def test_percase(self):
         spec = {'name': 'fake-percase', 'kind': 'percase', 'bundle': 'fake', 'program': 'fake_suite', 'list_file': 'cases.tsv',
                 'shard_size': 5, 'case_timeout': 2}
