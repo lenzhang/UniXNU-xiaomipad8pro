@@ -132,7 +132,7 @@ void viewports(id<MTLDevice> device, id<MTLCommandQueue> queue, const char* meta
 void samplePositions(id<MTLDevice> device)
 {
     GuardedDeviceMemory memory;
-    for (const NSUInteger count : {1, 2, 4}) {
+    for (const NSUInteger count : {1, 2, 4, 8}) {
         std::vector<MTLSamplePosition> positions(count);
         [device getDefaultSamplePositions:positions.data() count:count];
         const auto bytes = std::as_bytes(std::span(positions));

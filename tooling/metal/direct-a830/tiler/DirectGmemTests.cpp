@@ -77,7 +77,8 @@ void check_plan(const Pass& pass, const Plan& p)
     check((p.tiles_x - 1) * p.tile_width < pass.width && p.tiles_x * p.tile_width >= pass.width &&
           (p.tiles_y - 1) * p.tile_height < pass.height && p.tiles_y * p.tile_height >= pass.height,
           "grid covers the framebuffer");
-    check(p.tiles_x * p.tiles_y <= 1024, "total tile limit");
+    check(p.tiles_x * p.tiles_y <= 1024 || (pass.samples > 1 && !p.hw_binning),
+          "total tile limit (only an unbinned multisample pass exceeds the VSC bins)");
     uint32_t end = 0;
     for (const auto& plane : p.planes) {
         if (!plane.bytes)
@@ -178,6 +179,59 @@ void planner()
           pair->tile_width * pair->tile_height == 6144,
           "8x colour and depth planes split the GMEM budget");
     check_plan(paired, *pair);
+
+    // More 8x bins than the 32 VSC pipes carry: a multisample pass has no
+    // SYSMEM path, so it renders GMEM tiles without hardware binning
+    // (tu_util.cc binning_possible). The panel (3200x2136) with two
+    // RGBA16Float colours and Depth32Float + Stencil8 at 8x needs 168 bytes
+    // per pixel; the largest Metal target (16384x16384) needs 10923 bins.
+    Pass panel{.width = 3200, .height = 2136, .samples = 8};
+    for (uint32_t i : {0u, 1u})
+        panel.colors[i] = Attachment{.format = Format::RGBA16Float, .load = LoadAction::Clear,
+                                     .store = StoreAction::MultisampleResolve,
+                                     .resolve = surface(1, 3200 * 8, 2136, base + 0x10000000 * (i + 1))};
+    panel.depth = Attachment{.format = Format::Depth32Float, .load = LoadAction::Clear};
+    panel.stencil = Attachment{.format = Format::Stencil8, .load = LoadAction::Clear};
+    const auto unbinned = plan(panel);
+    check(unbinned && !unbinned->use_sysmem && !unbinned->hw_binning &&
+          unbinned->tiles_x * unbinned->tiles_y > 1024 &&
+          unbinned->planes[0].bytes_per_pixel == 64 && unbinned->planes[8].bytes_per_pixel == 32 &&
+          unbinned->planes[9].bytes_per_pixel == 8,
+          "8x panel pass beyond the VSC bins plans unbinned GMEM");
+    check_plan(panel, *unbinned);
+    for (const auto& plane : unbinned->planes)
+        check(uint64_t(unbinned->tile_width) * unbinned->tile_height * plane.bytes_per_pixel <= plane.bytes,
+              "unbinned 8x tile fits each budgeted plane");
+    const auto panel_stream = build(panel, resources());
+    check(panel_stream.error == BuildError::None && !panel_stream.words.empty() &&
+          !panel_stream.layout.hw_binning, "unbinned 8x panel pass builds");
+    Pass largest{.width = 16384, .height = 16384, .samples = 8};
+    largest.colors[0] = Attachment{.format = Format::RGBA8, .load = LoadAction::Clear,
+                                   .store = StoreAction::MultisampleResolve};
+    const auto huge = plan(largest);
+    check(huge && !huge->use_sysmem && !huge->hw_binning && huge->tiles_x * huge->tiles_y > 10000 &&
+          uint64_t(huge->tile_width) * huge->tile_height * 32 <= huge->planes[0].bytes,
+          "8x at the largest Metal target sizes its tiles from the GMEM budget");
+    check_plan(largest, *huge);
+    Pass required = panel;
+    required.binning = Binning::Enabled;
+    check(plan(required)->fallback == Fallback::Visibility, "8x pass that requires binning keeps the bin limit");
+    required = panel;
+    required.primitive_query = true;
+    check(plan(required)->fallback == Fallback::Visibility, "8x primitive query keeps the bin limit");
+    Pass single = largest;
+    single.samples = 1;
+    single.colors[0]->store = StoreAction::Store;
+    const auto single_plan = plan(single);
+    check(single_plan && single_plan->use_sysmem && single_plan->fallback == Fallback::Visibility,
+          "a single-sample pass over 1024 bins keeps its SYSMEM fallback");
+    for (Format wide : {Format::RGBA32Float}) {
+        Pass p8{.width = 64, .height = 64, .samples = 8};
+        p8.colors[0] = Attachment{.format = wide, .load = LoadAction::Clear};
+        check(!plan(p8), "128-bit colour has no 8x GMEM layout");
+        p8.samples = 4;
+        check(plan(p8).has_value(), "128-bit colour keeps 4x");
+    }
 
     Pass stencil{.width = 137, .height = 91};
     stencil.stencil = Attachment{.format = Format::Stencil8};

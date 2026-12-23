@@ -43,7 +43,9 @@ bool valid_pass(const Pass& pass)
         if ((id < depth_id ? format_id != 0 : format_id != id) ||
             !format_info(att->format).cpp || att->load > LoadAction::Clear ||
             att->store > StoreAction::StoreAndMultisampleResolve ||
-            (resolves(att->store) && pass.samples == 1))
+            (resolves(att->store) && pass.samples == 1) ||
+            // tu_formats.cc: 8x stops at 64 bits per sample (128-bit formats have no 8x mode).
+            (pass.samples == 8 && format_info(att->format).cpp > 8))
             return false;
     }
     return true;
@@ -273,15 +275,21 @@ std::optional<Plan> plan(const Pass& pass)
     choose_tiles(pass, p, align_w, align_h, pixels);
     if (!p.tile_width)
         return fallback(Fallback::Capacity);
-    if (p.tiles_x * p.tiles_y > num_vsc_pipes * 32)
+    const bool requires_binning = pass.transform_feedback || pass.primitive_query;
+    // More bins than the VSC pipes carry cannot be binned (tu_util.cc
+    // binning_possible). A multisampled pass has no SYSMEM path here (its
+    // resolve reads GMEM), so it renders those bins unbinned as Turnip does;
+    // a single-sample pass keeps the SYSMEM fallback.
+    const bool unbinned_msaa = pass.samples > 1 && !requires_binning && pass.binning != Binning::Enabled;
+    if (p.tiles_x * p.tiles_y > num_vsc_pipes * 32 && !unbinned_msaa)
         return fallback(Fallback::Visibility);
 
-    const bool requires_binning = pass.transform_feedback || pass.primitive_query;
     const auto configure_binning = [&](Plan& candidate) {
         const bool possible = choose_pipes(candidate);
         candidate.hw_binning = possible && pass.binning != Binning::Disabled &&
             (candidate.tiles_x * candidate.tiles_y > 2 || requires_binning || pass.binning == Binning::Enabled);
-        return (possible || candidate.tiles_x * candidate.tiles_y <= 2 || pass.binning == Binning::Disabled) &&
+        return (possible || candidate.tiles_x * candidate.tiles_y <= 2 ||
+                pass.binning == Binning::Disabled || unbinned_msaa) &&
                (!(requires_binning || pass.binning == Binning::Enabled) || candidate.hw_binning);
     };
     if (!configure_binning(p))

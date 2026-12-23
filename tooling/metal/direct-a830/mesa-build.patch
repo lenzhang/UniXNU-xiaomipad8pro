@@ -1273,3 +1273,17 @@ diff --git a/src/compiler/nir/nir_opcodes.py b/src/compiler/nir/nir_opcodes.py
 -unop("iabs", tint, "(src0 < 0) ? -src0 : src0")
 +unop("iabs", tint, "src0 == u_intN_min(bit_size) ? src0 : ((src0 < 0) ? -src0 : src0)")
  unop("fabs", tfloat, "fabs(src0)")
+diff --git a/src/freedreno/ir3/ir3_compiler.c b/src/freedreno/ir3/ir3_compiler.c
+--- a/src/freedreno/ir3/ir3_compiler.c
++++ b/src/freedreno/ir3/ir3_compiler.c
+@@ -166,7 +166,9 @@
+    .force_indirect_unrolling_sampler = true,
+    .lower_uniforms_to_ubo = true,
+    .max_unroll_iterations = 32,
+-   .max_samples = 4,
++   /* Piano: A830 renders 8x (tu_formats.cc a7xx); range analysis bounds
++    * texture_samples and sample loops by this value. */
++   .max_samples = 8,
+ 
+    /* Not actually supported but we want fmulz to be produced and then be
+     * lowered with the abs min pattern since we have free abs on min.
