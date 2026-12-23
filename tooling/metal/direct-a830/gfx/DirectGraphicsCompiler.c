@@ -62,6 +62,7 @@ struct lowering {
     struct ir3_driver_ubo *data;
     unsigned heap_set;
     uint64_t xr;
+    bool atomic64;
     bool unsupported;
 };
 
@@ -133,13 +134,26 @@ lower_data(nir_builder *b, nir_intrinsic_instr *intr, void *state)
     const bool push = intr->intrinsic == nir_intrinsic_load_push_constant;
     const bool store = intr->intrinsic == nir_intrinsic_store_ssbo;
     const bool query = intr->intrinsic == nir_intrinsic_get_ssbo_size;
-    const bool atomic = intr->intrinsic == nir_intrinsic_ssbo_atomic ||
-                        intr->intrinsic == nir_intrinsic_ssbo_atomic_swap;
+    const bool swap = intr->intrinsic == nir_intrinsic_ssbo_atomic_swap;
+    const bool atomic = swap || intr->intrinsic == nir_intrinsic_ssbo_atomic;
+    const nir_atomic_op op = atomic ? nir_intrinsic_atomic_op(intr) : nir_atomic_op_iadd;
     if (atomic) {
-        lower->unsupported = true;
-        return false;
+        /* Turnip offers vertexPipelineStoresAndAtomics and fragmentStoresAndAtomics (tu_device.cc)
+         * and ir3 emits global atomics in every stage: the compute path's operations and widths
+         * (compiler.c lower_storage), bounds-checked like a store. */
+        const unsigned bits = intr->def.bit_size;
+        const bool valid_op = op == nir_atomic_op_iadd || op == nir_atomic_op_imin ||
+                              op == nir_atomic_op_umin || op == nir_atomic_op_imax ||
+                              op == nir_atomic_op_umax || op == nir_atomic_op_iand ||
+                              op == nir_atomic_op_ior || op == nir_atomic_op_ixor ||
+                              op == nir_atomic_op_xchg || op == nir_atomic_op_cmpxchg;
+        if (!valid_op || (bits != 32 && (bits != 64 || !lower->atomic64 ||
+                                         op == nir_atomic_op_imin || op == nir_atomic_op_imax))) {
+            lower->unsupported = true;
+            return false;
+        }
     }
-    if (!push && !store && !query && intr->intrinsic != nir_intrinsic_load_ssbo &&
+    if (!push && !store && !query && !atomic && intr->intrinsic != nir_intrinsic_load_ssbo &&
         intr->intrinsic != nir_intrinsic_load_ubo)
         return false;
 
@@ -156,7 +170,7 @@ lower_data(nir_builder *b, nir_intrinsic_instr *intr, void *state)
 
     if (slot == GFX_ARGUMENT_SLOT) {
         const bool address = intr->def.bit_size == 64 && intr->def.num_components == 1;
-        if (store || query || (!address && intr->def.bit_size != 32)) {
+        if (store || query || atomic || (!address && intr->def.bit_size != 32)) {
             lower->unsupported = true;
             return false;
         }
@@ -178,7 +192,7 @@ lower_data(nir_builder *b, nir_intrinsic_instr *intr, void *state)
         return true;
     }
 
-    if (store && (slot >= GFX_BLOB_SLOT || !(lower->air->writes & (1u << slot)))) {
+    if ((store || atomic) && (slot >= GFX_BLOB_SLOT || !(lower->air->writes & (1u << slot)))) {
         lower->unsupported = true;
         return false;
     }
@@ -195,7 +209,7 @@ lower_data(nir_builder *b, nir_intrinsic_instr *intr, void *state)
     nir_def *value = store ? intr->src[0].ssa : &intr->def;
     unsigned width = value->num_components * MAX2(value->bit_size, 8) / 8;
     nir_def *raw_offset = intr->src[store ? 2 : 1].ssa;
-    unsigned shift = store || intr->intrinsic == nir_intrinsic_load_ssbo ?
+    unsigned shift = store || atomic || intr->intrinsic == nir_intrinsic_load_ssbo ?
                      nir_intrinsic_offset_shift(intr) : 0;
     nir_def *offset = nir_ishl_imm(b, raw_offset, shift);
     nir_def *valid = nir_iand(b, nir_uge_imm(b, size, width),
@@ -203,8 +217,9 @@ lower_data(nir_builder *b, nir_intrinsic_instr *intr, void *state)
     if (shift)
         valid = nir_iand(b, valid, nir_ule_imm(b, raw_offset, UINT32_MAX >> shift));
 
-    const unsigned align_mul = nir_intrinsic_align_mul(intr);
-    const unsigned align_offset = nir_intrinsic_align_offset(intr);
+    /* An atomic carries no alignment; the hardware needs its natural one. */
+    const unsigned align_mul = atomic ? width : nir_intrinsic_align_mul(intr);
+    const unsigned align_offset = atomic ? 0 : nir_intrinsic_align_offset(intr);
     if (align_mul > 1) {
         nir_def *low = nir_iadd(b, nir_channel(b, record, 0), offset);
         nir_def *remainder = nir_iand_imm(b, low, align_mul - 1);
@@ -220,9 +235,12 @@ lower_data(nir_builder *b, nir_intrinsic_instr *intr, void *state)
         nir_pop_if(b, NULL);
         nir_instr_remove(&intr->instr);
     } else {
-        nir_def *load = nir_load_global(b, value->num_components, value->bit_size, address,
-                                      .align_mul = align_mul, .align_offset = align_offset,
-                                      .access = nir_intrinsic_access(intr) & ~ACCESS_CAN_SPECULATE);
+        nir_def *load = swap ? nir_global_atomic_swap(b, value->bit_size, address, intr->src[2].ssa,
+                                                      intr->src[3].ssa, .atomic_op = op)
+                      : atomic ? nir_global_atomic(b, value->bit_size, address, intr->src[2].ssa, .atomic_op = op)
+                      : nir_load_global(b, value->num_components, value->bit_size, address,
+                                        .align_mul = align_mul, .align_offset = align_offset,
+                                        .access = nir_intrinsic_access(intr) & ~ACCESS_CAN_SPECULATE);
         nir_push_else(b, NULL);
         nir_def *zero = nir_imm_zero(b, value->num_components, value->bit_size);
         nir_pop_if(b, NULL);
@@ -508,7 +526,8 @@ import_stage(struct gfx_native *native, enum gfx_stage stage,
     NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo | nir_var_mem_ssbo,
              nir_address_format_vec2_index_32bit_offset);
     nir->info.num_ubos = 0;
-    struct lowering lower = { .air = air, .data = &native->stages[stage].data, .heap_set = stage, .xr = xr };
+    struct lowering lower = { .air = air, .data = &native->stages[stage].data, .heap_set = stage, .xr = xr,
+                              .atomic64 = native->info.props.has_64b_ssbo_atomics };
     NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_resource, nir_metadata_none, &lower);
     NIR_PASS(_, nir, nir_opt_copy_prop);
     NIR_PASS(_, nir, nir_opt_algebraic);
