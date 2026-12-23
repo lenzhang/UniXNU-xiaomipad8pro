@@ -988,7 +988,7 @@ static void testTransitionsEndEveryContact()
       CHECK(s.reports == reports && s.nat.downs == n && nativeOpen(s.nat) == 0 && s.hidOpen() == 0 && trackerLive(s.tr) == 0);
       // a frame reaching touches() anyway (a frame racing the transition, the stall path): nativeFrame opens nothing either
       s.realPath = false;
-      s.frame(spread(n));
+      for (int i = 0; i < 3; ++i) s.frame(spread(n));   // past the tracker's confirmation (2 frames)
       s.realPath = true;
       CHECK(s.reports == reports && s.nat.downs == n && nativeOpen(s.nat) == 0 && s.hidOpen() == 0);
       s.lose();   // the stall path: the tracker holds contacts, so lost()
