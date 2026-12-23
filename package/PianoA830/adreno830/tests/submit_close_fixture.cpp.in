@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Host fixture for the publish shell's Submit and clientClose methods.
 #include "NativeAdrenoABI.h"
-#include "NativeAdrenoDispatch.h"
+#include "NativeAdrenoEntry.h"
 #include "NativeAdrenoSubmit.h"
 #include <atomic>
 #include <cassert>
@@ -14,6 +14,10 @@
 #include <future>
 #include <mutex>
 #include <thread>
+
+/* NativeAdrenoPublish.cpp's weak default for the perf-counter release (under ADRENO830_MACOS) is not among the
+ * extracted clientClose methods; its declaration is file-local there, so the fixture carries the same weak default. */
+extern "C" __attribute__((weak)) void adreno830_perfctr_release(uint64_t) {}
 
 struct IOLock {
     std::mutex mutex;
@@ -35,83 +39,71 @@ static void IOLockSleep(IOLock *lock,void *,int)
 }
 static void IOLockWakeup(IOLock *lock,void *,bool) {lock->changed.notify_all();}
 static constexpr int THREAD_UNINT=0,Adreno830WaitConnection=0;
-static constexpr int kMicrosecondScale=1;
-static void clock_interval_to_deadline(uint32_t interval,int,uint64_t *deadline) {*deadline=interval;}
-static int IOLockSleepDeadline(IOLock *lock,void *event,uint64_t,int mode)
-{
-    IOLockSleep(lock,event,mode);
-    return 0;
-}
 static void lockMetered(IOLock *lock,int) {IOLockLock(lock);}
-static void *current_task() {return nullptr;}
-static struct {
-    IOMemoryDescriptor *memory() {return nullptr;}
-} gDisplayHandoff;
-
-struct Ring {
-    std::promise<void> retry;
-    std::shared_future<void> resume;
-    NativeAdrenoRingFence observeFence(uint32_t,const NativeAdrenoRingClock *,uint32_t,uint32_t *)
-    {
-        retry.set_value();
-        resume.wait();
-        return NativeAdrenoRingFenceTimeout;
-    }
-    bool poisoned() const {return false;}
-    uint32_t lastSubmitted() const {return 0;}
-    const uint32_t *memptrs() const {return ptrs;}
-    uint32_t ptrs[2]{};
-    struct {unsigned failures=0;} stats;
-    auto wptrStats() const {return stats;}
+struct Rings {
+    bool failed() const {return false;}
+    unsigned current() const {return 0;}
 };
 struct A830Fence {
     static A830Fence *instance() {static A830Fence fence;return &fence;}
+    std::promise<void> retry;            /* a Submit sleeps on a fence */
+    std::shared_future<void> resume;     /* and the test lets it go on */
     bool woken=false;
+    uint32_t submittedFence=0,waited=0;
     void wakeAll() {woken=true;}
-    void submitted(uint32_t) {}
-    IOReturn waitNs(uint32_t,uint64_t,void *,const volatile uint32_t *,const volatile uint32_t *)
-    {assert(false);return kIOReturnTimeout;}
+    void submitted(uint32_t fence) {assert(fence);submittedFence=fence;}
+    IOReturn waitNs(uint32_t fence,uint64_t ns,void *,const volatile uint32_t *closing,const volatile uint32_t *)
+    {
+        assert(closing && ns && ns<=1000ull*NativeAdrenoSubmitRetryLimitUs);
+        waited=fence;
+        retry.set_value();
+        resume.wait();
+        return __atomic_load_n(closing,__ATOMIC_ACQUIRE)?kIOReturnAborted:kIOReturnSuccess;
+    }
 };
 struct A830PowerState {
     IOReturn acquire() {return kIOReturnSuccess;}
     void release() {}
 };
 static A830PowerState *adreno830_power_state() {return nullptr;}
-static uint64_t nowUs() {return 1;}
+static uint64_t mockTime;
+static uint64_t nowUs() {return __atomic_add_fetch(&mockTime,1ull,__ATOMIC_RELAXED);}
 static bool lost() {return false;}
 static bool recovering() {return false;}
 static void IOSleep(unsigned) {assert(false);}
 static constexpr int A830FaultWptrFence=0;
 static void adreno830_recovery_report(int,unsigned) {assert(false);}
 static uint64_t native_adreno_submit_outer[6];
-static struct {uint64_t submits=0;} adreno830_status;
-static void adreno830_status_add64(uint64_t *n,unsigned count) {*n+=count;}
-static void adreno830_dcvs_submit() {}
-static int copyin(uint64_t,void *,size_t) {return 0;}
 static constexpr unsigned NativeAdrenoClientCloseTimeoutUs=200000;
 static struct {
     IOLock *lock;
-    IOLock *dispatch_lock;
-    NativeAdrenoDispatch dispatch;
     struct {uint32_t recovering=0;} gate;
-    Ring *ring;
+    Rings *rings;
     NativeAdrenoSubmit *submit;
     NativeAdrenoRingClock clock{};
     struct {void change(bool,uint32_t) {}} displayProducer;
 } g;
-static void dispatchChangedLocked()
-{
-    g.dispatch.changed([](auto *request) {IOLockWakeup(g.dispatch_lock,request,true);});
-}
-
+// The publish shell reads an out-of-line record through descriptor->readBytes; this fixture's records are in band.
+struct OutOfLineSource {
+    uint64_t readBytes(uint64_t,void *,uint64_t) const {assert(false);return 0;}
+};
+struct NativeAdrenoOutOfLineRecord {
+    OutOfLineSource *descriptor;
+    uint64_t offset;
+};
 struct NativeAdrenoPinTable {
-    const NativeAdrenoSubmit::CommitGate *commit_gate=nullptr;
-    std::function<void()> preparing;   // runs with no driver lock held, as the real copyin does
+    using Read=bool (*)(void *context,uint64_t offset,void *target,size_t bytes);
+    std::function<void()> preparing;   // runs with no driver lock held, as the real record read does
     std::atomic<unsigned> owners{0};
     unsigned prepared=0;
-    IOReturn prepare(const void *,size_t,bool (*)(uint64_t,void *,size_t),NativeAdrenoSubmit &,size_t)
+    IOReturn prepare(uint64_t,Read,void *,NativeAdrenoSubmit &,size_t)
     {
-        assert(!owners++);
+        assert(false);   // the fixture passes its records in band
+        return kIOReturnBadArgument;
+    }
+    IOReturn prepare(const void *record,size_t,NativeAdrenoSubmit &,size_t)
+    {
+        assert(record && !owners++);
         ++prepared;
         if(preparing)preparing();
         return kIOReturnSuccess;
@@ -122,19 +114,31 @@ struct NativeAdrenoPinTable {
 struct CoreBox {
     struct {
         unsigned submitting=0,begins=0,ends=0,attempts=0;
+        uint32_t successFence=0;
         void submitBegin() {++begins;++submitting;}
         void submitEnd() {assert(submitting);--submitting;++ends;}
-        IOReturn dispatch(uint32_t,const void *,size_t,void *,size_t,const NativeAdrenoRingClock *,NativeAdrenoPinTable *)
-        {++attempts;return answer;}
+        IOReturn dispatch(uint32_t,const void *,size_t,void *out,size_t size,const NativeAdrenoRingClock *,NativeAdrenoPinTable *)
+        {
+            ++attempts;
+            if(answer!=NativeAdrenoSubmitRetry)return answer;
+            if(!successFence || attempts==1)return NativeAdrenoSubmitRetry;
+            NativeAdrenoAbiSubmitReply reply{};
+            reply.fence=successFence;
+            assert(size==sizeof(reply));
+            std::memcpy(out,&reply,sizeof(reply));
+            return kIOReturnSuccess;
+        }
         IOReturn answer=NativeAdrenoSubmitRetry;
         size_t capacity() const {return NativeAdrenoAbiMaxPins;}
         uint32_t retryFence() const {return 1;}
         NativeAdrenoSubmitRefusal lastSubmitRefusal() const {return {};}
     } core;
-    struct {bool contextLost() const {return false;}} status;
+    NativeAdrenoStatus status;   /* W-097: lastSubmittedTime, stamped by an accepted submission only */
     NativeAdrenoPinTable pin_table;
     bool preparing_pins=false;
 };
+static uint64_t gMachNow;
+static uint64_t mach_absolute_time() {return ++gMachNow;}
 struct AGXDeviceUserClient {
     IOLock *lock_=nullptr;
     CoreBox *box_=nullptr;
@@ -162,16 +166,22 @@ struct AGXDeviceUserClient {
     IOReturn clientClose();
     IOReturn submit(uint32_t,const void *,size_t,void *,size_t,NativeAdrenoSubmitRefusal * = nullptr,
         NativeAdrenoPinTable * = nullptr);
-    IOReturn submitPins(const void *,size_t,void *,size_t,NativeAdrenoSubmitRefusal *);
+    IOReturn submitJob(const void *,size_t,void *,size_t,NativeAdrenoSubmitRefusal *,const NativeAdrenoOutOfLineRecord *);
 };
+// machdep.piano_adreno_submit_entry's counters, as the publish shell keeps them (NativeAdrenoEntry.h).
+static uint64_t gEntry[NativeAdrenoEntryCounters];
+static void noteSubmitEntry(NativeAdrenoEntryCounter which) {NativeAdrenoEntryNote(gEntry,which);}
+static void noteSubmitEntryBytes(uint64_t bytes) {NativeAdrenoEntryNoteBytes(gEntry,bytes);}
 static AGXDeviceUserClient *gMailboxOwner;
 static bool gMailboxMapped;
 #include "submit_close_methods.inc"
 
 int main()
 {
-    IOLock connection,global,dispatcher;
-    Ring ring;
+    IOLock connection,global;
+    Rings rings;
+    alignas(NativeAdrenoSubmit) static std::byte pool[sizeof(NativeAdrenoSubmit)];   // its line of fences and its counters
+    A830Fence &fence=*A830Fence::instance();
     CoreBox box;
     AGXDeviceUserClient client;
     auto submit=[&]{return client.submit(0,nullptr,0,nullptr,0);};
@@ -181,12 +191,12 @@ int main()
     client.box_=&box;
     client.live_=true;
     g.lock=&global;
-    g.dispatch_lock=&dispatcher;
-    g.ring=&ring;
+    g.rings=&rings;
+    g.submit=reinterpret_cast<NativeAdrenoSubmit *>(pool);
 
     std::promise<void> resume;
-    ring.resume=resume.get_future();
-    auto retry=ring.retry.get_future();
+    fence.resume=resume.get_future();
+    auto retry=fence.retry.get_future();
     auto sleeping=connection.sleeping.get_future();
     auto worker=std::async(std::launch::async,submit);
     retry.wait();
@@ -194,7 +204,7 @@ int main()
     sleeping.wait();
     {
         std::lock_guard guard(connection.mutex);
-        assert(A830Fence::instance()->woken);
+        assert(fence.woken && fence.waited==1);
         assert(client.closing() && client.active_submits_==1 && box.core.submitting==1);
         assert(client.box_==&box && !client.dropped && client.releases==0);
     }
@@ -204,33 +214,13 @@ int main()
     assert(closer.get()==kIOReturnSuccess);
     assert(!client.active_submits_ && !box.core.submitting && !client.box_);
     assert(client.releases==1 && box.core.begins==1 && box.core.ends==1 && box.core.attempts==1);
+    assert(!box.status.submitted());   /* W-097: a retried (not accepted) submission is no lastSubmittedTime */
     assert(submit()==NativeAdrenoReturnAborted);   // no core remains after close
     std::puts("PASS submit/close: retry drained before view drop and core release; late submissions refused");
 
-    // A caller waiting for a turn must leave the queue on close without
-    // touching the core's dispatch or waiting for an unrelated publisher.
-    IOLock queuedLock;
-    CoreBox queuedBox;
-    AGXDeviceUserClient queued;
-    queued.lock_=&queuedLock;queued.box_=&queuedBox;queued.live_=true;
-    NativeAdrenoDispatch::Request publisher{nullptr};
-    g.dispatch.append(publisher);
-    uint32_t fence=0;
-    assert(g.dispatch.select(publisher,0,fence)==NativeAdrenoDispatch::Publish);
-    auto parked=dispatcher.sleeping.get_future();
-    auto queuedWorker=std::async(std::launch::async,[&]{return queued.submit(0,nullptr,0,nullptr,0);});
-    parked.wait();
-    assert(queued.clientClose()==kIOReturnSuccess);
-    assert(queuedWorker.get()==NativeAdrenoReturnAborted);
-    assert(!queuedBox.core.attempts && queuedBox.core.ends==1);
-    g.dispatch.finish(0,false);
-    assert(!g.dispatch.pending());
-    std::puts("PASS submit/close: queued Submit wakes and unlinks before core release");
-
     // The pin table has one owner per connection. A second thread waits for
     // it: Busy would send a caller with no fence in flight to wait for one.
-    alignas(NativeAdrenoSubmit) static std::byte pool[sizeof(NativeAdrenoSubmit)];   // passed through, never used
-    g.submit=reinterpret_cast<NativeAdrenoSubmit *>(pool);
+    g.submit->line().seed(1);   // the core double answers success: something was submitted
     for(const bool close:{false,true}) {
         IOLock pinLock;
         CoreBox pinBox;
@@ -243,14 +233,15 @@ int main()
         pinBox.pin_table.preparing=[&] {
             if(first.exchange(false)) {entered.set_value();go.wait();}
         };
-        const auto submitPins=[&] {
+        const auto submitJob=[&] {
             NativeAdrenoAbiSubmitReply reply{};
-            return pinned.submitPins(nullptr,0,&reply,sizeof(reply),nullptr);
+            const uint8_t record[NativeAdrenoAbiSubmitJobHeaderBytes]{};   // in band; the table double does not decode it
+            return pinned.submitJob(record,sizeof(record),&reply,sizeof(reply),nullptr,nullptr);
         };
         auto waiting=pinLock.sleeping.get_future();
-        auto owner=std::async(std::launch::async,submitPins);
+        auto owner=std::async(std::launch::async,submitJob);
         entered.get_future().wait();
-        auto second=std::async(std::launch::async,submitPins);
+        auto second=std::async(std::launch::async,submitJob);
         while(waiting.wait_for(std::chrono::milliseconds(1))!=std::future_status::ready)
             assert(second.wait_for(std::chrono::seconds(0))!=std::future_status::ready);
         std::future<IOReturn> closing;
@@ -264,7 +255,44 @@ int main()
         assert(!pinned.active_submits_ && !pinBox.preparing_pins && !pinBox.pin_table.owners);
         assert(pinBox.pin_table.prepared==(close?1u:2u) && pinBox.core.attempts==(close?0u:2u));
         if(close)assert(closing.get()==kIOReturnSuccess && pinned.releases==1 && !pinned.box_);
-        assert(!g.dispatch.pending());
     }
-    std::puts("PASS submit/close: a second Submit waits for the pin table and leaves before core release");
+    // W-133: each Submit entry answer counted once: four in-band arrivals, the two Aborted ones as closed, nothing else.
+    for(unsigned i=0;i<NativeAdrenoEntryCounters;++i)
+        assert(gEntry[i]==(i==NativeAdrenoEntryInBand?4u:i==NativeAdrenoEntryClosed?2u:0u));
+    {
+        IOLock shapeLock;
+        CoreBox shapeBox;
+        AGXDeviceUserClient shaped;
+        shaped.lock_=&shapeLock;shaped.box_=&shapeBox;shaped.live_=true;
+        NativeAdrenoAbiSubmitReply reply{};
+        const uint8_t record[NativeAdrenoAbiSubmitJobHeaderBytes]{};
+        assert(shaped.submitJob(record,sizeof(record),&reply,sizeof(reply)-1,nullptr,nullptr)==kIOReturnBadArgument);
+        assert(shaped.submitJob(nullptr,0,&reply,sizeof(reply),nullptr,nullptr)==kIOReturnBadArgument);
+        assert(gEntry[NativeAdrenoEntryShape]==2 && gEntry[NativeAdrenoEntryInBand]==6 && !shapeBox.pin_table.prepared);
+    }
+    std::puts("PASS submit/close: a second Submit waits for the pin table and leaves before core release; each entry answer counted once");
+
+    // Without a job slot a Submit sleeps on the fence that frees one, with no lock held, and is tried again.
+    IOLock progressLock;
+    CoreBox progressBox;
+    AGXDeviceUserClient progress;
+    progress.lock_=&progressLock;progress.box_=&progressBox;progress.live_=true;
+    progressBox.core.successFence=4;
+    std::promise<void> slot;
+    fence.retry=std::promise<void>();
+    fence.resume=slot.get_future();
+    auto parked=fence.retry.get_future();
+    NativeAdrenoAbiSubmitReply reply{};
+    auto progressWorker=std::async(std::launch::async,[&]{return progress.submit(0,nullptr,0,&reply,sizeof(reply));});
+    parked.wait();
+    {
+        std::lock_guard guard(progressLock.mutex);
+        assert(progressBox.core.attempts==1 && progress.active_submits_==1);
+    }
+    g.submit->line().seed(4);
+    slot.set_value();
+    assert(progressWorker.get()==kIOReturnSuccess && reply.fence==4);
+    assert(progressBox.core.attempts==2 && !native_adreno_submit_outer[1] && progressBox.status.submitted());
+    assert(fence.submittedFence==4 && !progress.active_submits_);
+    std::puts("PASS submit/close: a Submit without a job slot sleeps on the next fence without a lock and then goes in");
 }
