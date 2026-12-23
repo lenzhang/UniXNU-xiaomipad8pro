@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Compare two PIANO_PHASE3_HOST_IB_TREE_OUT files (DirectBundleInterposer.cpp dumpIbTree) word for word.
 
-usage: ib_tree_diff.py BEFORE AFTER [--max-report N]
+usage: ib_tree_diff.py BEFORE AFTER [--also BEFORE2 ...] [--max-report N]
 
 GPU addresses are canonical before the comparison: the host fake kernel places BOs in the order threads allocate them,
 which differs from run to run. A word pair (lo, hi & 0x1ffff) naming a byte of a GPU-mapped BO of the job (the 'J' table)
@@ -17,6 +17,10 @@ buffer is decoded into PM4 packets and aligned; every difference is put in a cla
   added / changed    a packet only in AFTER, or a packet whose words differ;
   ib-size            a CP_INDIRECT_BUFFER whose size word follows a callee that shrank by removed-redundant writes alone.
 Exit 0 when the files are identical or every difference is removed-redundant / ib-size; 1 otherwise.
+
+--also BEFORE2: another run of the BEFORE build. Where the host itself varies from run to run (on the ABI 5 line one
+job per CA desktop scene, the frame whose timing differs), a job of AFTER that equals the same job of any BEFORE run
+counts as equal; the summary says how many matched only another run. Differences are reported against BEFORE.
 """
 import bisect
 import difflib
@@ -150,20 +154,38 @@ def main():
         k = args.index("--max-report")
         limit = int(args[k + 1])
         del args[k:k + 2]
+    others = []
+    while "--also" in args:
+        k = args.index("--also")
+        others.append(read_jobs(args[k + 1]))
+        del args[k:k + 2]
     if len(args) != 2:
         raise SystemExit(__doc__)
     a, b = read_jobs(args[0]), read_jobs(args[1])
-    if len(a) != len(b):
-        print("IB-TREE DIFFERENT job count before=%d after=%d" % (len(a), len(b)))
+    if len(a) != len(b) or any(len(o) != len(a) for o in others):
+        print("IB-TREE DIFFERENT job count before=%d after=%d%s" % (len(a), len(b),
+              "".join(" also=%d" % len(o) for o in others)))
         return 1
+
+    def canonical(job):
+        canon = Canon(job["extents"])
+        return [(d, canon.find(v) or v, n, m, packets(w, canon)) for d, v, n, m, w in job["ibs"]]
+
+    matched_other = 0
     classes, examples = Counter(), []
     clean = True
     total_words = total_ibs = 0
     words_before = words_after = 0
-    for ja, jb in zip(a, b):
-        ca, cb = Canon(ja["extents"]), Canon(jb["extents"])
-        ja["ibs"] = [(d, ca.find(v) or v, n, m, packets(w, ca)) for d, v, n, m, w in ja["ibs"]]
-        jb["ibs"] = [(d, cb.find(v) or v, n, m, packets(w, cb)) for d, v, n, m, w in jb["ibs"]]
+    for k, (ja, jb) in enumerate(zip(a, b)):
+        ja["ibs"], jb["ibs"] = canonical(ja), canonical(jb)
+        if ja["ibs"] != jb["ibs"] and any(canonical(o[k]) == jb["ibs"] for o in others):
+            matched_other += 1
+            for ib in jb["ibs"]:
+                total_ibs += 1
+                total_words += ib[2]
+                words_before += ib[2]
+                words_after += ib[2]
+            continue
         if len(ja["ibs"]) != len(jb["ibs"]):
             print("IB-TREE DIFFERENT job %d buffer count before=%d after=%d" % (ja["job"], len(ja["ibs"]),
                                                                                 len(jb["ibs"])))
@@ -182,7 +204,8 @@ def main():
                 classes["iova"] += 1
             clean &= compare_ib(ia[4], ib[4], classes, examples, limit)
     if not classes:
-        print("IB-TREE IDENTICAL jobs=%d buffers=%d words=%d" % (len(a), total_ibs, total_words))
+        print("IB-TREE IDENTICAL jobs=%d buffers=%d words=%d%s" % (
+            len(a), total_ibs, total_words, " (%d jobs equal to another BEFORE run)" % matched_other if others else ""))
         return 0
     state = "REDUNDANT-ONLY" if clean and "iova" not in classes else "DIFFERENT"
     print("IB-TREE %s jobs=%d buffers=%d words before=%d after=%d" % (state, len(a), total_ibs, words_before,
