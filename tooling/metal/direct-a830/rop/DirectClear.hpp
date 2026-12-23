@@ -5,48 +5,100 @@
 
 #include <algorithm>
 #include <bit>
+#include <cfloat>
 #include <cmath>
 
 namespace piano::a830::rop {
 
 using ClearWords = std::array<uint32_t, 4>;
 
+// Metal's clear values (MTLClearColor, clearDepth) are doubles, and Metal
+// narrows them to float before it converts them; the rules below are the ones
+// Apple's driver applies, measured on an M5 Pro with macOS 27.2 by
+// tooling/metal/probes/clearconv (73,624 values around every rounding tie,
+// each rule exact over its format's samples). The double itself is never
+// rounded at the destination width: 0.7 clears RGBA8 to 178, not 179.
+//
+// The IEEE narrowing to float; outside float's range it is infinite (a C++
+// cast of such a double would be undefined).
+inline float narrow(double value)
+{
+    if (std::isnan(value)) return NAN;
+    if (std::fabs(value) >= 0x1.ffffffp127) return std::copysign(INFINITY, float(value));
+    return float(value);
+}
+
+// UNORM 2/8/10/16 bits and the video planes: round(float(v) * max).
 inline uint32_t pack_unorm(double value, unsigned bits)
 {
     if (std::isnan(value)) return 0;
-    return uint32_t(std::round(std::clamp(value, 0., 1.) * ((1u << bits) - 1)));
+    return uint32_t(std::round(double(float(std::clamp(value, 0., 1.))) * ((1u << bits) - 1)));
+}
+
+// The 16-bit packed UNORM formats (B5G6R5, A1BGR5, BGR5A1, ABGR4): Metal
+// rounds the float to binary16 first, then that half to the nearest even
+// code (a 0.5 clear leaves the 1-bit alpha at 0).
+inline uint32_t pack_unorm_half(double value, unsigned bits)
+{
+    if (std::isnan(value)) return 0;
+    const double half = double(_Float16(float(std::clamp(value, 0., 1.))));
+    return uint32_t(std::nearbyint(half * ((1u << bits) - 1)));
+}
+
+// SNORM 8/16 bits: round(float(v) * max), symmetric.
+inline uint32_t pack_snorm(double value, unsigned bits)
+{
+    if (std::isnan(value)) return 0;
+    const double maximum = double((1u << (bits - 1)) - 1);
+    return uint32_t(int32_t(std::round(double(float(std::clamp(value, -1., 1.))) * maximum)));
+}
+
+// UNORM depth truncates: floor(float(z) * max). Measured for Depth16Unorm
+// (32768/65535 clears to 0x7FFF); Apple silicon has no Depth24Unorm_Stencil8,
+// so the 24-bit depth of D24S8 follows the measured 16-bit rule (inferred).
+inline uint32_t pack_depth_unorm(double z, unsigned bits)
+{
+    if (std::isnan(z)) return 0;
+    return uint32_t(std::floor(double(float(std::clamp(z, 0., 1.))) * ((1u << bits) - 1)));
 }
 
 // The XR sampler decodes color = (code - 384) / 510, so an extended-range
-// clear stores the biased 10-bit code rather than ordinary UNORM bits.
+// clear stores the biased 10-bit code rather than ordinary UNORM bits. Metal
+// rounds the float to binary16, then the code to nearest even; NaN is 0.
 inline uint32_t pack_xr(double value)
 {
-    if (std::isnan(value)) return 0;
-    return uint32_t(std::clamp(std::round(value * 510 + 384), 0., 1023.));
+    if (std::isnan(value)) return 384;
+    const double half = double(_Float16(narrow(value)));
+    return uint32_t(std::clamp(std::nearbyint(half * 510 + 384), 0., 1023.));
 }
 
-// The standard sRGB EOTF, applied to the RGB components of an _sRGB clear.
+// The standard sRGB EOTF, applied to the float of an _sRGB clear's RGB
+// components. Apple's own encode differs from this exact curve by one code
+// at about 1% of the values (51 of 5,095 RGBA8 samples): not modelled.
 inline double pack_eotf(double value)
 {
+    value = std::isnan(value) ? value : double(narrow(value));
     return value <= .0031308 ? 12.92 * value : 1.055 * std::pow(value, 1. / 2.4) - .055;
 }
 
 inline uint32_t depth_clear(tex::Format format, double z, uint32_t stencil)
 {
-    if (format == tex::Format::depth16_unorm) return pack_unorm(z, 16);
-    if (format == tex::Format::depth24_stencil8) return pack_unorm(z, 24) | (stencil << 24);
-    return std::bit_cast<uint32_t>(float(z));
+    if (format == tex::Format::depth16_unorm) return pack_depth_unorm(z, 16);
+    if (format == tex::Format::depth24_stencil8) return pack_depth_unorm(z, 24) | (stencil << 24);
+    // Depth32Float clamps to [0, 1] and keeps a NaN.
+    return std::bit_cast<uint32_t>(std::isnan(z) ? narrow(z) : float(std::clamp(z, 0., 1.)));
 }
 
-// E5M6/E5M5 have the binary16 exponent and no sign. Round once at the
-// destination precision, allowing mantissa carry into the exponent.
+// E5M6/E5M5 have the binary16 exponent and no sign. Metal truncates the
+// float's mantissa at the destination precision (0.3 clears R11 to 0x34C).
 inline uint32_t pack_ufloat(double value, int fraction)
 {
     if (std::isnan(value)) return 63u << (fraction - 1);
-    if (value <= 0) return 0;
-    if (value >= 65536) return 31u << fraction;
-    const int exponent = std::max(-14, std::ilogb(value));
-    return ((exponent + 14) << fraction) + uint32_t(std::nearbyint(std::ldexp(value, fraction - exponent)));
+    const double x = narrow(value);
+    if (x <= 0) return 0;
+    if (x >= 65536) return 31u << fraction;
+    const int exponent = std::max(-14, std::ilogb(x));
+    return ((exponent + 14) << fraction) + uint32_t(std::floor(std::ldexp(x, fraction - exponent)));
 }
 
 // RB_RESOLVE_CLEAR_COLOR uses logical RGBA. RB performs the surface swap.
@@ -64,23 +116,24 @@ inline ClearWords pack_clear(tex::Format format, std::array<double, 4> c)
         for (unsigned i = 0; i < 3; ++i)
             c[i] = pack_eotf(c[i]);
     const auto un = [&](unsigned channel, unsigned bits) { return pack_unorm(c[channel], bits); };
+    const auto uh = [&](unsigned channel, unsigned bits) { return pack_unorm_half(c[channel], bits); };
     switch (format) {
     case F::a8_unorm: return {un(3, 8)};
-    case F::b5g6r5_unorm: return {un(0, 5) | un(1, 6) << 5 | un(2, 5) << 11};
+    case F::b5g6r5_unorm: return {uh(0, 5) | uh(1, 6) << 5 | uh(2, 5) << 11};
     case F::a1bgr5_unorm: case F::bgr5a1_unorm:
-        return {un(0, 5) | un(1, 5) << 5 | un(2, 5) << 10 | un(3, 1) << 15};
-    case F::abgr4_unorm: return {un(0, 4) | un(1, 4) << 4 | un(2, 4) << 8 | un(3, 4) << 12};
+        return {uh(0, 5) | uh(1, 5) << 5 | uh(2, 5) << 10 | uh(3, 1) << 15};
+    case F::abgr4_unorm: return {uh(0, 4) | uh(1, 4) << 4 | uh(2, 4) << 8 | uh(3, 4) << 12};
     case F::rgb10a2_unorm: case F::bgr10a2_unorm:
         return {un(0, 10) | un(1, 10) << 10 | un(2, 10) << 20 | un(3, 2) << 30};
     case F::rg11b10_float:
         return {pack_ufloat(c[0], 6) | pack_ufloat(c[1], 6) << 11 | pack_ufloat(c[2], 5) << 22};
     case F::rgb9e5_float: {
+        // The shared exponent of the largest float; each mantissa truncates.
         for (auto& x : c)
-            x = std::fmin(65408., std::fmax(0., x));
+            x = std::isnan(x) ? 0. : std::fmin(65408., std::fmax(0., double(narrow(x))));
         const double peak = std::max({c[0], c[1], c[2]});
-        int exponent = peak ? std::max(-15, 1 + std::ilogb(peak)) : -15;
-        const auto channel = [&](double v) { return uint32_t(std::round(std::ldexp(v, 9 - exponent))); };
-        if (channel(peak) == 512) ++exponent;
+        const int exponent = peak ? std::max(-15, 1 + std::ilogb(peak)) : -15;
+        const auto channel = [&](double v) { return uint32_t(std::floor(std::ldexp(v, 9 - exponent))); };
         return {channel(c[0]) | channel(c[1]) << 9 | channel(c[2]) << 18 | uint32_t(exponent + 15) << 27};
     }
     case F::bgr10_xr: case F::bgr10_xr_srgb:
@@ -112,11 +165,12 @@ inline ClearWords pack_clear(tex::Format format, std::array<double, 4> c)
         uint32_t value;
         switch (info.numeric) {
         case N::Unorm: case N::Srgb: value = un(i, bits); break;
-        case N::Snorm: value = uint32_t(int32_t(std::round(std::clamp(x, -1., 1.) * maximum))); break;
+        case N::Snorm: value = pack_snorm(x, bits); break;
         case N::Sint: value = uint32_t(int32_t(std::clamp(x, -maximum - 1., maximum))); break;
         case N::Uint: value = uint32_t(std::clamp(x, 0., double(mask))); break;
-        case N::Float: value = bits == 16 ? std::bit_cast<uint16_t>(_Float16(c[i])) :
-                                            std::bit_cast<uint32_t>(float(c[i])); break;
+        // Half clears round the float, not the double (double rounding).
+        case N::Float: value = bits == 16 ? std::bit_cast<uint16_t>(_Float16(narrow(c[i]))) :
+                                            std::bit_cast<uint32_t>(narrow(c[i])); break;
         default: throw std::invalid_argument("invalid color encoding");
         }
         result[shift / 32] |= (value & mask) << (shift % 32);
