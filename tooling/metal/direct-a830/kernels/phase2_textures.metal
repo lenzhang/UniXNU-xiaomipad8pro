@@ -83,6 +83,20 @@ kernel void phase2_volume(texture3d<float> volume [[texture(0)]],
     layers.write(v + sky.sample(s, float3(1, 0, 0)), uint2(0), 1);
 }
 
+// Two argument-buffer images sampled through one runtime sampler: a texture-less sampler binding,
+// whose cubic filter is decided per sampled pair (host_tests cubic_pairs).
+struct CubicImages {
+    texture2d<float> color [[id(0)]];
+    texture2d<float> values [[id(1)]];
+};
+kernel void phase2_argument_cubic(constant CubicImages& images [[buffer(0)]],
+                                  sampler s [[sampler(0)]],
+                                  device float4* out [[buffer(1)]])
+{
+    out[0] = images.color.sample(s, float2(0.5f), level(0.0f));
+    out[1] = images.values.sample(s, float2(0.5f), level(0.0f));
+}
+
 kernel void phase2_mip_count(texture2d<float, access::write> target [[texture(2)]])
 {
     target.write(float4(target.get_num_mip_levels()), uint2(0));

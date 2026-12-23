@@ -260,6 +260,22 @@ lower_data(nir_builder *b, nir_intrinsic_instr *intr, void *state)
     return true;
 }
 
+/* The bit of descriptor slot `texture` in the stage's linear-view set (GFX_LINEAR_SLOT): 1 where
+ * the slot holds a sampled view without the cubic filter. The engine sizes the set to the stage's
+ * descriptor table; a heap index past it reads the set's last word, never memory past it. */
+static nir_def *
+linear_view_bit(nir_builder *b, struct lowering *lower, nir_def *texture)
+{
+    nir_def *record = ir3_load_driver_ubo(b, 4, lower->data, GFX_LINEAR_SLOT * 4);
+    nir_def *last = nir_iadd_imm(b, nir_ushr_imm(b, nir_channel(b, record, 2), 2), -1);
+    nir_def *word = nir_umin(b, nir_ushr_imm(b, texture, 5), last);
+    nir_def *address = nir_iadd(b, nir_pack_64_2x32(b, nir_trim_vector(b, record, 2)),
+                                nir_u2u64(b, nir_ishl_imm(b, word, 2)));
+    nir_def *bits = nir_load_global(b, 1, 32, address, .align_mul = 4,
+                                    .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+    return nir_iand_imm(b, nir_ushr(b, bits, nir_iand_imm(b, texture, 31)), 1);
+}
+
 static bool
 lower_texture(nir_builder *b, nir_instr *instr, void *state)
 {
@@ -269,6 +285,9 @@ lower_texture(nir_builder *b, nir_instr *instr, void *state)
     nir_tex_instr *tex = nir_instr_as_tex(instr);
     bool found = false;
     enum gfx_xr_class xr = GFX_XR_NONE;
+    nir_def *texture_slot = NULL, *sampler_slot = NULL;
+    int sampler_src = -1;
+    bool twin = false;
     b->cursor = nir_before_instr(instr);
     for (unsigned i = 0; i < tex->num_srcs; ++i) {
         const nir_tex_src_type type = tex->src[i].src_type;
@@ -303,18 +322,31 @@ lower_texture(nir_builder *b, nir_instr *instr, void *state)
         unsigned slot = resource->heap_index + (sampler && resource->kind == GFX_COMBINED);
         nir_def *element = nir_imm_int(b, slot);
         if (indexed) {
-            unsigned stride = 0;
-            for (size_t j = 0; j < lower->air->resource_count; ++j) {
-                const unsigned kind = lower->air->resources[j].kind;
-                stride += kind == GFX_IMAGE_HEAP || kind == GFX_SAMPLER_HEAP;
-            }
+            const unsigned stride = gfx_heap_stride(lower->air->resources, lower->air->resource_count);
             element = nir_iadd(b, element, nir_imul_imm(b, nir_u2u32(b, deref->arr.index.ssa), stride));
         }
-        nir_def *handle = nir_bindless_resource_ir3(b, 32, element,
-                                                    .desc_set = lower->heap_set);
+        if (sampler) {
+            /* Rewritten below, once the texture it pairs with is known. */
+            sampler_slot = element;
+            sampler_src = (int)i;
+            twin = gfx_linear_twin(resource);
+            found = true;
+            continue;
+        }
+        texture_slot = element;
+        nir_def *handle = nir_bindless_resource_ir3(b, 32, element, .desc_set = lower->heap_set);
         nir_src_rewrite(&tex->src[i].src, handle);
-        tex->src[i].src_type = sampler ? nir_tex_src_sampler_handle : nir_tex_src_texture_handle;
+        tex->src[i].src_type = nir_tex_src_texture_handle;
         found = true;
+    }
+    if (sampler_src >= 0) {
+        /* A twinned sampler is decided per sampled pair: its linear twin where this texture's
+         * view does not take the cubic filter. */
+        if (twin && texture_slot)
+            sampler_slot = nir_iadd(b, sampler_slot, linear_view_bit(b, lower, texture_slot));
+        nir_def *handle = nir_bindless_resource_ir3(b, 32, sampler_slot, .desc_set = lower->heap_set);
+        nir_src_rewrite(&tex->src[sampler_src].src, handle);
+        tex->src[sampler_src].src_type = nir_tex_src_sampler_handle;
     }
     if (!found)
         lower->unsupported = true;
