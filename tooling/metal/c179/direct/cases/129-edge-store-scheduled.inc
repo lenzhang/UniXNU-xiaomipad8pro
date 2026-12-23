@@ -119,11 +119,18 @@ static void dm129(id<MTLDevice> device, char** argv)
         require(symbol<decltype(&dmHoldNextFence)>("dmHoldNextFence")(), "dm129 arm the one-fence loss fixture");
         auto commands = [queue commandBuffer];
         auto scheduled = std::make_shared<std::atomic<unsigned>>(0);
-        [commands addScheduledHandler:^(id<MTLCommandBuffer>) { scheduled->fetch_add(1); }];
+        auto handled = dispatch_semaphore_create(0);
+        [commands addScheduledHandler:^(id<MTLCommandBuffer>) {
+            scheduled->fetch_add(1);
+            dispatch_semaphore_signal(handled);
+        }];
         encodeStaged(device, commands, surface, pipeline, vertex);
         [commands commit];
         withinTwoSeconds(^{ [commands waitUntilScheduled]; });
         const auto status = commands.status;
+        // The handler runs after the status turns scheduled: wait for it, the fence still held.
+        require(dispatch_semaphore_wait(handled, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0,
+                "dm129 the lost buffer's scheduled handler ran before the loss");
         require(waitForFence(), "dm129 the staged frame reached its fence");
         require(symbol<decltype(&dmNotifyVmLoss)>("dmNotifyVmLoss")(), "dm129 inject the VM loss");
         [commands waitUntilCompleted];
