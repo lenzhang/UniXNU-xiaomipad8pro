@@ -179,14 +179,16 @@ def parse_gtest_list(text):
             continue
         m = re.match(r'^  ([A-Za-z_]\S*?)\s*(#.*)?$', ln)
         if m and suite:
-            cases.append(f'{suite}.{m.group(1)}')
+            if not (suite.startswith('DISABLED_') or '/DISABLED_' in suite or m.group(1).startswith('DISABLED_')):
+                cases.append(f'{suite}.{m.group(1)}')   # gtest skips DISABLED_ tests unless asked
         else:
             suite = None
     return cases
 
 
 GTEST_RUN = re.compile(r'^\[ RUN      \] (\S+)')
-GTEST_END = re.compile(r'^\[\s+(OK|FAILED|SKIPPED)\s+\] (\S+)(?: \((\d+) ms\))?')
+# Parameterized FAILED lines carry ", where GetParam() = ..." between the name and the time.
+GTEST_END = re.compile(r'^\[\s+(OK|FAILED|SKIPPED)\s+\] ([^\s,]+)(?:,.*?)?(?: \((\d+) ms\))?$')
 
 
 def parse_gtest_run(out):

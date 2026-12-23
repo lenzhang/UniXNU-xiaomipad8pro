@@ -211,6 +211,18 @@ class OtherKinds(Base):
 
 
 class Parsers(unittest.TestCase):
+    def test_gtest_param_failed(self):
+        out = ('[ RUN      ] A.B/Metal_X_TileDim_32\nfoo.cpp:1: Failure\n'
+               '[  FAILED  ] A.B/Metal_X_TileDim_32, where GetParam() = Metal X_TileDim_32 (94 ms)\n'
+               '[ RUN      ] A.C/Metal_X\n[       OK ] A.C/Metal_X (3 ms)\n'
+               '[ RUN      ] A.D/Metal_X\n[  SKIPPED ] A.D/Metal_X (0 ms)\n'
+               '[==========] 3 tests from 1 test suite ran. (100 ms total)\n'
+               '[  FAILED  ] A.B/Metal_X_TileDim_32, where GetParam() = Metal X_TileDim_32\n')
+        res, cur, _ = cf.parse_gtest_run(out)
+        self.assertIsNone(cur)
+        self.assertEqual({k: (v['status'], v['ms']) for k, v in res.items()},
+                         {'A.B/Metal_X_TileDim_32': ('fail', 94), 'A.C/Metal_X': ('pass', 3), 'A.D/Metal_X': ('skip', 0)})
+
     def test_qpa(self):
         qpa = ('#beginTestCaseResult dEQP-VK.a.b\n<Result StatusCode="Pass">Pass</Result>\n#endTestCaseResult\n'
                '#beginTestCaseResult dEQP-VK.a.c\n<Result StatusCode="NotSupported">Feature not supported: x</Result>\n'
@@ -247,6 +259,39 @@ class Parsers(unittest.TestCase):
         self.assertEqual(cf.classify(F, P), 'device-better')
         self.assertEqual(cf.classify(None, P), 'absent-oracle')
         self.assertEqual(cf.classify(P, None), 'absent-device')
+
+
+class Redirect(unittest.TestCase):
+    """redirect_nam.dylib turns the load of an installed NativeAdrenoMetal into the candidate's, in one process only."""
+
+    def test_redirect(self):
+        tmp = Path(tempfile.mkdtemp(prefix='conformance-redirect-'))
+        try:
+            def lib(where, value):
+                d = tmp / where / 'NativeAdrenoMetal.bundle' / 'Contents' / 'MacOS'
+                d.mkdir(parents=True)
+                src = tmp / f'{where}.c'
+                src.write_text(f'int who(void) {{ return {value}; }}\n')
+                subprocess.run(['clang', '-dynamiclib', str(src), '-o', str(d / 'NativeAdrenoMetal')], check=True)
+                return d / 'NativeAdrenoMetal'
+            inst, cand = lib('installed', 1), lib('candidate', 2)
+            prog = tmp / 'loader.c'
+            prog.write_text('#include <dlfcn.h>\n#include <stdio.h>\nint main(int c, char **v) { void *h = dlopen(v[1], RTLD_NOW); '
+                            'if (!h) return 9; int (*w)(void) = (int (*)(void))dlsym(h, "who"); printf("who=%d\\n", w()); return 0; }\n')
+            subprocess.run(['clang', str(prog), '-o', str(tmp / 'loader')], check=True)
+            flags = ['-fsanitize=address,undefined'] if os.environ.get('CONFORMANCE_SANITIZE') else []
+            subprocess.run(['clang', '-dynamiclib', '-Wall', '-Wextra', '-Werror'] + flags +
+                           [str(TOOL / 'redirect' / 'redirect_nam.c'), '-o', str(tmp / 'redirect_nam.dylib')], check=True)
+            plain = subprocess.run([str(tmp / 'loader'), str(inst)], capture_output=True)
+            self.assertIn(b'who=1', plain.stdout)
+            env = dict(os.environ, DYLD_INSERT_LIBRARIES=str(tmp / 'redirect_nam.dylib'), PIANO_ALT_NAM_EXEC=str(cand))
+            red = subprocess.run([str(tmp / 'loader'), str(inst)], capture_output=True, env=env)
+            self.assertIn(b'who=2', red.stdout, red.stderr)
+            self.assertIn(b'redirect_nam: ', red.stderr)
+            other = subprocess.run([str(tmp / 'loader'), str(tmp / 'candidate.c')], capture_output=True, env=env)
+            self.assertEqual(other.returncode, 9, 'other paths pass through untouched')
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == '__main__':

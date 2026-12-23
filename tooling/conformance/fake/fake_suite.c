@@ -82,7 +82,12 @@ int main(int argc, char **argv) {
       ran++;
       if (r == 0) printf("[       OK ] %s (1 ms)\n", t);
       else if (r == 2) printf("fake.cc:1: Skipped\nunsupported on this adapter\n[  SKIPPED ] %s (0 ms)\n", t);
-      else { failed++; printf("fake.cc:42: Failure\nExpected: 255, actual: %d\n[  FAILED  ] %s (2 ms)\n", 7 + ran, t); }
+      else {
+        failed++;
+        /* gtest appends ", where GetParam() = ..." to FAILED lines of parameterized tests */
+        if (strchr(t, '/')) printf("fake.cc:42: Failure\nExpected: 255, actual: %d\n[  FAILED  ] %s, where GetParam() = Fake GPU (2 ms)\n", 7 + ran, t);
+        else printf("fake.cc:42: Failure\nExpected: 255, actual: %d\n[  FAILED  ] %s (2 ms)\n", 7 + ran, t);
+      }
     }
     printf("[==========] %d tests from 1 test suite ran. (5 ms total)\n", ran);
     if (failed) printf("[  FAILED  ] %d tests, listed below:\n", failed);
