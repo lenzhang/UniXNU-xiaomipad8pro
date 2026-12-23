@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: MIT */
 // dm-126: render pass merging. VectorKit (Maps) encodes a frame as four render encoders on one
 // 4x MSAA target: clear->store, two load->store passes and a drawless load->resolve pass. With
-// nothing recorded between them they reach the GPU as one render pass. A blit, an event, a fence,
-// a later clear or a replayed read of the attachment keeps the boundary, and an index buffer the
+// nothing recorded between them they reach the GPU as one render pass, also when every encoder
+// updates a fence before it ends (as VectorKit's passes do) or waits for one this command buffer
+// updates. A blit, an event, a wait for a fence another command buffer updates (before the waiting
+// pass only), a later clear or a replayed read of the attachment keeps the boundary, and an index buffer the
 // client rewrites after encoding and before commit still draws what it holds at commit. A resource
 // reached through an argument buffer (useResource / useHeap) that shares storage with the attachment
 // keeps the boundary too, by IOSurface, by host pages or by heap, and so does a bound buffer on the
@@ -36,7 +38,8 @@ static void dm126(id<MTLDevice> device, char** argv)
     auto scratch = [device newBufferWithLength:64 options:shared];
     auto event = [device newSharedEvent];
     auto fence = [device newFence];
-    require(vertex && index && scratch && event && fence, "dm126 resources");
+    auto outside = [device newFence];
+    require(vertex && index && scratch && event && fence && outside, "dm126 resources");
 
     struct Frame {
         unsigned clearAt = 0;      // the pass that clears (0: only the first)
@@ -105,11 +108,35 @@ static void dm126(id<MTLDevice> device, char** argv)
                 if (i == 1)
                     [cb encodeSignalEvent:event value:1];
             }}) == 2, "dm126 an event between passes keeps the boundary");
-    // The pass that updates the fence and the pass after it keep their own boundaries.
+    // VectorKit (ggl::MetalDeviceContextPass) updates its pass fence in every encoder before it ends:
+    // an update is released only after the merged pass, so it keeps no boundary. Nor does a wait for
+    // an update earlier in this command buffer.
+    require(run({.inside = ^(id<MTLRenderCommandEncoder> enc, unsigned) {
+                [enc updateFence:fence afterStages:MTLRenderStageFragment];
+            }}) == 1, "dm126 fence updates in every pass keep one GPU pass");
     require(run({.inside = ^(id<MTLRenderCommandEncoder> enc, unsigned i) {
-                if (i == 1)
-                    [enc updateFence:fence afterStages:MTLRenderStageFragment];
-            }}) == 3, "dm126 a fence keeps the boundaries around its pass");
+                if (i)
+                    [enc waitForFence:fence beforeStages:MTLRenderStageVertex];
+                [enc updateFence:fence afterStages:MTLRenderStageFragment];
+            }}) == 1, "dm126 waits for this command buffer's own fence updates keep one GPU pass");
+    // `outside` is updated by an earlier command buffer. Waiting for it ends the pass before the
+    // waiting one (its fence prefix releases earlier updates after a GPU drain), not the one after.
+    {
+        auto producer = [queue commandBuffer];
+        auto blit = [producer blitCommandEncoder];
+        [blit fillBuffer:scratch range:NSMakeRange(0, 64) value:2];
+        [blit updateFence:outside];
+        [blit endEncoding];
+        finish(producer);
+    }
+    require(run({.inside = ^(id<MTLRenderCommandEncoder> enc, unsigned i) {
+                if (i == 2)
+                    [enc waitForFence:outside beforeStages:MTLRenderStageVertex];
+            }}) == 2, "dm126 a wait for another command buffer's fence ends the pass before it");
+    require(run({.inside = ^(id<MTLRenderCommandEncoder> enc, unsigned i) {
+                if (i == 0)
+                    [enc waitForFence:outside beforeStages:MTLRenderStageVertex];
+            }}) == 1, "dm126 the first pass's wait for another command buffer's fence keeps one GPU pass");
     // Rewritten after encoding, before commit: the draws read what the buffer holds at commit.
     std::memcpy(index.contents, invalid.data(), sizeof(invalid));
     require(run({.indexed = true, .beforeCommit = ^{

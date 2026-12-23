@@ -6,9 +6,9 @@
     pass_merge_frontend_mutants.py list           prints "index<TAB>source file<TAB>name<TAB>bundle case" per mutant
     pass_merge_frontend_mutants.py apply SRC NAME prints the mutated SRC on stdout
 
-Each mutant drops one rule that keeps the boundary between two render encoders: the adjacency and
-fence checks of endRenderEncoder:link: and the attachment-read checks that end an open pass before a
-replay reads its attachments' storage. Source files are relative to tooling/metal/c179/direct. The
+Each mutant drops one rule that keeps the boundary between two render encoders (the adjacency and
+fence-wait checks of endRenderEncoder:link: and the attachment-read checks that end an open pass before
+a replay reads its attachments' storage) or adds a boundary the Maps frame must not have. Source files are relative to tooling/metal/c179/direct. The
 named bundle host case must fail against every mutant. A mutant whose text is not found exactly once
 is an error, so a refactor cannot silently empty the list.
 """
@@ -19,12 +19,19 @@ A = "DirectArguments.inc"
 CASE = "dm-126-render-pass-merge"
 # name, source file, old, new, bundle case
 MUTANTS = [
-    ("a fence between passes continues the pass", C,
-     "_lastRenderTask + 1 == _tasks.count && _fenceEncoder < _lastRenderEncoder",
-     "_lastRenderTask + 1 == _tasks.count", CASE),
+    ("a wait for another command buffer's fence continues the pass", C,
+     "} else if (previous && _fenceBoundaryEncoder > _lastRenderEncoder) {",
+     "} else if (false) {", CASE),
     ("a task between passes continues the pass", C,
-     "_lastRenderTask + 1 == _tasks.count && _fenceEncoder < _lastRenderEncoder",
-     "_fenceEncoder < _lastRenderEncoder", CASE),
+     "if (previous && _lastRenderTask + 1 != _tasks.count) {",
+     "if (false) {", CASE),
+    ("a wait in the first pass ends it (over-strict boundary)", C,
+     "} else if (previous && _fenceBoundaryEncoder > _lastRenderEncoder) {",
+     "} else if (previous && _fenceBoundaryEncoder >= _lastRenderEncoder) {", CASE),
+    ("a fence update ends the pass (the 92 rule Maps never merged under)", C,
+     "        use.updateEncoder = _encoderIndex;\n    }\n",
+     "        use.updateEncoder = _encoderIndex;\n        _fenceBoundaryEncoder = _encoderIndex;\n    }\n",
+     "dm-127-maps-frame-shape"),
     ("an argument-declared alias of the attachment continues the pass", A,
      "    readsAttachment = readsAttachment || directOverlapsAny(attachmentRanges, range);\n"
      "    NSArray<NSMutableSet*>* declared",
