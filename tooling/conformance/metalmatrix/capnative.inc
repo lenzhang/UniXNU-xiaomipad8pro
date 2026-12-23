@@ -20,7 +20,8 @@
 //                          at 4x), and the 4x depth case (the nearer edge quad wins only at its covered samples).
 //   cap.featureset.agree   WI-F6: every legacy feature set answers as its family does (1 per set where they agree).
 //   cap.cubic.*            WI-F3: the cubic filter (raw value 2) magnifying an impulse texture: 2D RGBA8 and RGBA16Float
-//                          (Catmull-Rom on the Mac), R32Float (bilinear on the Mac), a 3D view, and a linear control.
+//                          (Catmull-Rom on the Mac), R32Float (bilinear on the Mac), a 3D view, and a linear control;
+//                          ASTC 4x4 HDR (Catmull-Rom on the Mac, M5 Pro 12-24) with its linear control, and ASTC LDR.
 
 #import <QuartzCore/CAMetalLayer.h>
 #import <objc/message.h>
@@ -437,6 +438,46 @@ static void famCapNative(void) {
         TUni tu = {W, H, 1, 1, 0, 0, 0, v == 3 ? 0.25f : 0, 0, 0, 0, 0};
         gTol = tolF(0.01f, 0);
         return drawTextured(t, s, v == 3 ? "fs_tex_3d" : "fs_tex", tu, W, H);
+      });
+    }
+  }
+
+  // ---- WI-F3: the cubic filter on an ASTC HDR texture (its texels decode to half floats). A 16x16 ASTC 4x4 HDR texture of
+  // void-extent blocks (one FP16 colour each): 0.25, with 1.0 in block (1, 1) and 0.0 in block (2, 2), magnified 4x;
+  // "linear" is the control, as above. An ASTC LDR twin shows the block path itself filters cubically.
+  {
+    const char *names[] = {"astchdr.2d", "astchdr.linear", "astcldr.2d"};
+    for (int v = 0; v < 3; v++) {
+      add([NSString stringWithFormat:@"cap.cubic.%s", names[v]], ^NSString * {
+        const BOOL hdr = v < 2;
+        const int N = 16, W = 64, H = 64;
+        MTLTextureDescriptor *d = [MTLTextureDescriptor new];
+        d.textureType = MTLTextureType2D;
+        d.pixelFormat = hdr ? MTLPixelFormatASTC_4x4_HDR : MTLPixelFormatASTC_4x4_LDR;
+        d.width = N; d.height = N;
+        d.usage = MTLTextureUsageShaderRead;
+        d.storageMode = MTLStorageModeShared;
+        id<MTLTexture> t = [D newTextureWithDescriptor:d];
+        if (!t) return @"unsupported: texture";
+        // Void-extent block: bits 0-8 0x1FC, bit 9 HDR, bits 10-11 set, bits 12-63 all ones (no extent), then RGBA16.
+        uint64_t blocks[4][4][2];
+        for (int y = 0; y < 4; y++)
+          for (int x = 0; x < 4; x++) {
+            const float f = x == 1 && y == 1 ? 1.0f : x == 2 && y == 2 ? 0.0f : 0.25f;
+            uint16_t c[4];
+            if (hdr) { __fp16 h[4] = {f, f, f, 1}; memcpy(c, h, 8); }
+            else { c[0] = c[1] = c[2] = (uint16_t)lrintf(f * 65535); c[3] = 0xffff; }
+            blocks[y][x][0] = hdr ? 0xfffffffffffffffcull : 0xfffffffffffffdfcull;
+            memcpy(&blocks[y][x][1], c, 8);
+          }
+        [t replaceRegion:MTLRegionMake2D(0, 0, N, N) mipmapLevel:0 withBytes:blocks bytesPerRow:4 * 16];
+        MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+        sd.minFilter = sd.magFilter = v == 1 ? MTLSamplerMinMagFilterLinear : (MTLSamplerMinMagFilter)2;
+        id<MTLSamplerState> s = [D newSamplerStateWithDescriptor:sd];
+        if (!s) return @"unsupported: cubic sampler";
+        TUni tu = {W, H, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0};
+        gTol = tolF(0.01f, 0);
+        return drawTextured(t, s, "fs_tex", tu, W, H);
       });
     }
   }
