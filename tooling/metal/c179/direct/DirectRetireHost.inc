@@ -105,9 +105,31 @@ void retireScheduledOrderCase(id<MTLDevice> device)
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     [[first renderCommandEncoderWithDescriptor:pass] endEncoding];
     auto order = std::make_shared<std::atomic<unsigned>>(0);
-    [first addScheduledHandler:^(id<MTLCommandBuffer>) { *order = *order * 10 + 1; }];
-    require(submitToFIFO(first) && wait() && first.status == MTLCommandBufferStatusCommitted,
-            "import writer is issued and awaiting CPU acquire");
+    const auto writerScheduled = dispatch_semaphore_create(0);
+    [first addScheduledHandler:^(id<MTLCommandBuffer>) {
+        *order = *order * 10 + 1;
+        dispatch_semaphore_signal(writerScheduled);
+    }];
+    const auto before = readStats();
+    // An IOSurface writer is scheduled at its submission, while its fence is held (s92, 131c602e3): the
+    // kernel then holds every CPU IOSurfaceLock of the surface until the writer retired
+    // (NativeAdrenoSurfaceSync, modelled by the host's IOSurfaceLock).
+    require(submitToFIFO(first) && wait() &&
+            dispatch_semaphore_wait(writerScheduled, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0 &&
+            first.status == MTLCommandBufferStatusScheduled && *order == 1,
+            "an import writer is scheduled at its submission while its fence is held");
+    auto locked = dispatch_group_create();
+    __block bool lockedAfterRetire = false;
+    const IOSurfaceRef ref = surface.surface;
+    dispatch_group_async(locked, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        if (IOSurfaceLock(ref, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
+            lockedAfterRetire = first.status == MTLCommandBufferStatusCompleted || readStats().retired > before.retired;
+            IOSurfaceUnlock(ref, kIOSurfaceLockReadOnly, nullptr);
+        }
+    });
+    require(dispatch_group_wait(locked, dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_MSEC)) != 0 &&
+            readStats().surfaceLockWaits == before.surfaceLockWaits + 1,
+            "a CPU lock of the surface waits for the scheduled writer");
 
     auto follower = [queue commandBuffer];
     HostEncodeGate gate;
@@ -116,13 +138,22 @@ void retireScheduledOrderCase(id<MTLDevice> device)
     [follower commit];
     require(!dispatch_semaphore_wait(gate.entered, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)),
             "same-queue follower can encode before the writer retires");
-    const bool ordered = follower.status == MTLCommandBufferStatusCommitted && !*order &&
-                         IOSurfaceIsInUse(surface.surface);
+    // The writer's scheduled point is behind it, so the parked follower may report Scheduled already; its
+    // scheduled handler still runs after the writer's, and it cannot complete while it encodes.
+    const unsigned seen = *order;
+    const bool followerHeld = follower.status >= MTLCommandBufferStatusCommitted &&
+                              follower.status < MTLCommandBufferStatusCompleted && (seen == 1 || seen == 12);
+    const bool surfaceHeld = IOSurfaceIsInUse(surface.surface) && dispatch_group_wait(locked, DISPATCH_TIME_NOW) != 0;
     release();
     dispatch_semaphore_signal(gate.release);
     [follower waitUntilCompleted];
-    require(ordered && *order == 12 && !IOSurfaceIsInUse(surface.surface),
-            "same-queue scheduled points follow IOSurface acquire in order");
+    [first waitUntilCompleted];
+    require(followerHeld, "the encoding follower is neither scheduled ahead of the writer nor complete");
+    require(surfaceHeld, "the surface stays in use and its CPU lock waits while the writer's fence is held");
+    require(*order == 12 && first.status == MTLCommandBufferStatusCompleted, "same-queue scheduled points stay in order");
+    require(dispatch_group_wait(locked, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0 && lockedAfterRetire,
+            "the CPU lock is granted once the writer retired");
+    require(!IOSurfaceIsInUse(surface.surface), "the retired writer releases the surface");
 }
 
 unsigned long long retirementMetric(void* plugin, std::string_view field)
