@@ -479,16 +479,18 @@ then a summary.
   switched off (blocked) or made runnable, `event` the wait event (`t+` an offset from the kernel text base, `h:` a heap
   address permuted as stackshot does), `kind` the block hint and the wait queue's type, `on` the task that receives the port
   waited on (`self` for the thread's own task) or the thread a turnstile chain ends at (a mutex, a ulock, a sync IPC's
-  server), `cont` the continuation, `bt` up to 8 kernel return addresses. Identical threads of a process fold (parked
+  server); `proc[pid]/reply:NAME` is a sync RPC on a special reply port whose chain is empty, named by the server pid the
+  port keeps (`?/reply` before the server took the send-once right), `cont` the continuation, `bt` up to 8 kernel return addresses. Identical threads of a process fold (parked
   workqueue threads also when their events differ: `event=*`). `longest=` leaves idle waits out (parked workers, receives on a
-  port set or on the thread's own port).
+  port set or on the thread's own port; a special reply port's RPC is never idle). A task without a process prints `?`.
 - It runs live, from the console's thread: one process per round in pid order; `tasks_threads_lock` and the task's lock by
   try-lock only (1 s, then `busy`; 20 ms, then `task lock busy`); every pointer they do not pin (wait queue, turnstile, port,
   space, an inheritor thread) copied by `ml_nofault_copy`; frames only inside the thread's own kernel stack; nothing
-  allocated; lines sent with no lock held; at most 1200 lines and 160 KiB, then one `more` line. The table of the XNU
+  allocated; lines sent with no lock held; at most 1200 lines and 160 KiB, then one `more` line (past the cap each line not
+  sent polls the console, so Ctrl-C still stops the walk). The table of the XNU
   functions it follows (stackshot's wait-owner and thread snapshot, the kdp port and turnstile owner helpers,
   `machine_trace_thread64`) and the argument for each structure are at the top of `piano_waits.c`. Stackshot itself is not
   used: for all processes it allocates its final buffer, and its owner helpers need the other CPUs stopped.
 - `bash tooling/k27/test-piano-waits.sh` compiles the pure part (`piano_waits_core.h`: the frame walk's bounds, the fold, the
-  lines, the caps) against a model, plain and with ASan and UBSan (20000 fuzzed stacks: no read outside the stack), checks the
+  lines, the caps, Ctrl-C past the cap, the special reply owner, names of tasks without a process) against a model, plain and with ASan and UBSan (20000 fuzzed stacks: no read outside the stack), checks the
   patch's copies of both headers byte for byte, and that the reference table names the lines of its functions.
