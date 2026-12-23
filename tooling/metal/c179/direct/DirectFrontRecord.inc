@@ -3,16 +3,18 @@
 // FrontendRecord.hpp, so the host can replay a tablet workload through the same front end and engine
 // (FrontendReplayHost.mm, frontend-replay.sh). A diagnostic, never a behaviour switch: recording only observes.
 //
-// Trigger: the file /var/tmp/piano-frontend-record.<program> (getprogname(), e.g. WindowServer, Maps). Idle cost: one
-// relaxed atomic load and one mach_absolute_time per command buffer; the trigger is stat'ed at most once a second
-// from the command-buffer path (no thread, no timer). Optional contents: `seconds=N` (default 10, 1..120) and
-// `max_mb=M` (default 32, 1..256). One capture per trigger mtime: touch the file again for another capture.
-// Output: /var/tmp/piano-frontend-record.<program>.<pid>.<n>.pfr, or the process's own temporary directory
-// (confstr _CS_DARWIN_USER_TEMP_DIR) when /var/tmp is not writable for it; the chosen path, the start and the end
-// (lines, bytes, truncated) are logged (subsystem com.unixnu.piano.direct, category record). The capture ends after
-// `seconds` or at `max_mb` (`eof ... truncated=1`). Command buffers that started before the end keep their lines until
-// the end; later lines are dropped. The file is written at least every 250 ms while command buffers arrive and gets
-// its `eof` line at process exit too. Host tests set PIANO_FRONTEND_RECORD_DIR to use another directory.
+// Trigger: the file piano-frontend-record.<program> (getprogname(), e.g. WindowServer, Maps) in /var/tmp or in the
+// process's own temporary directory (TMPDIR, else confstr _CS_DARWIN_USER_TEMP_DIR: the place an app sandbox lets it
+// see); both paths are logged at the first poll. Idle cost: one relaxed atomic load and one mach_absolute_time per
+// command buffer; the trigger is stat'ed at most once a second from the command-buffer path (no thread, no timer).
+// Optional contents: `seconds=N` (default 10, 1..120) and `max_mb=M` (default 32, 1..256). One capture per trigger
+// mtime: touch the file again for another capture.
+// Output: piano-frontend-record.<program>.<pid>.<n>.pfr next to the trigger, else in the other directory; the chosen
+// path, the start and the end (lines, bytes, truncated) are logged (subsystem com.unixnu.piano.direct, category
+// record). The capture ends after `seconds` or at `max_mb` (`eof ... truncated=1`). Command buffers that started
+// before the end keep their lines until the end; later lines are dropped. The file is written at least every 250 ms
+// while command buffers arrive and gets its `eof` line at process exit too. Host tests set PIANO_FRONTEND_RECORD_DIR
+// to use that one directory instead.
 //
 // What is written: object shapes (lengths, storage options, texture type / format / size / mips / samples / usage,
 // IOSurface backing yes or no, heap sizes, pipeline attachment formats), command buffer and encoder lifecycle, pass
@@ -85,6 +87,9 @@ public:
         body(*this);
     }
     uint32_t refUnlocked(id object) { return refLocked(object); }
+    // A command buffer or encoder of an earlier capture (still encoding when the next one started) writes nothing.
+    bool currentUnlocked(id commandBuffer) const { return [ids_ objectForKey:commandBuffer] != nil; }
+    bool currentEncoderUnlocked(uint32_t encoder) const { return encoder > firstEncoder_; }
     template <class... Args>
     void lineUnlocked(const char* format, Args... args) { lineLocked(format, args...); }
 
@@ -98,18 +103,42 @@ private:
         for (auto& c : program_)
             if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-' && c != '_' && c != '.')
                 c = '_';
-        const char* dir = std::getenv("PIANO_FRONTEND_RECORD_DIR");
-        directory_ = dir && *dir ? dir : "/var/tmp";
-        trigger_ = directory_ + "/piano-frontend-record." + program_;
+        // /var/tmp first; then the process's own temporary directory, the one place an app sandbox (Maps) lets it
+        // stat a trigger and write a file.
+        if (const char* dir = std::getenv("PIANO_FRONTEND_RECORD_DIR"); dir && *dir) {
+            directories_.push_back(dir);
+        } else {
+            directories_.push_back("/var/tmp");
+            char temp[PATH_MAX] = {};
+            const char* env = std::getenv("TMPDIR");
+            if (!(env && *env) && confstr(_CS_DARWIN_USER_TEMP_DIR, temp, sizeof(temp)) > 0)
+                env = temp;
+            std::string own = env && *env ? env : "";
+            while (own.size() > 1 && own.back() == '/')
+                own.pop_back();
+            if (!own.empty() && own != "/var/tmp" && own != "/private/var/tmp")
+                directories_.push_back(own);
+        }
         log_ = os_log_create("com.unixnu.piano.direct", "record");
     }
+
+    std::string triggerIn(const std::string& directory) const { return directory + "/piano-frontend-record." + program_; }
 
     void pollLocked(uint64_t now)
     {
         const uint64_t second = uint64_t(1000000000) * timebase_.denom / timebase_.numer;
         nextPoll_ = now + second;
+        if (!announced_) {
+            announced_ = true;
+            os_log(log_, "frontend-record: trigger %{public}s%{public}s%{public}s", triggerIn(directories_[0]).c_str(),
+                   directories_.size() > 1 ? " or " : "",
+                   directories_.size() > 1 ? triggerIn(directories_[1]).c_str() : "");
+        }
         struct stat st {};
-        if (stat(trigger_.c_str(), &st) != 0) {
+        size_t found = 0;
+        while (found < directories_.size() && stat(triggerIn(directories_[found]).c_str(), &st) != 0)
+            ++found;
+        if (found == directories_.size()) {
             armedMtime_ = 0;   // removing the trigger re-arms the same mtime
             gGate.store(nextPoll_, std::memory_order_relaxed);
             return;
@@ -122,7 +151,7 @@ private:
         armedMtime_ = mtime;
         unsigned seconds = piano::direct::record::kDefaultSeconds;
         uint64_t cap = piano::direct::record::kDefaultMaxBytes;
-        if (FILE* file = std::fopen(trigger_.c_str(), "r")) {
+        if (FILE* file = std::fopen(triggerIn(directories_[found]).c_str(), "r")) {
             char text[256] = {};
             const size_t got = std::fread(text, 1, sizeof(text) - 1, file);
             std::fclose(file);
@@ -135,17 +164,10 @@ private:
         ++captures_;
         const std::string name = "/piano-frontend-record." + program_ + "." + std::to_string(getpid()) + "." +
                                  std::to_string(captures_) + ".pfr";
-        path_ = directory_ + name;
-        fd_ = open(path_.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-        if (fd_ < 0 && !std::getenv("PIANO_FRONTEND_RECORD_DIR")) {
-            char temp[PATH_MAX] = {};
-            if (confstr(_CS_DARWIN_USER_TEMP_DIR, temp, sizeof(temp)) > 0) {
-                std::string dir = temp;
-                if (!dir.empty() && dir.back() == '/')
-                    dir.pop_back();
-                path_ = dir + name;
-                fd_ = open(path_.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-            }
+        // Next to the trigger, else in the other directory.
+        for (size_t i = 0; fd_ < 0 && i < directories_.size(); ++i) {
+            path_ = directories_[(found + i) % directories_.size()] + name;
+            fd_ = open(path_.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         }
         if (fd_ < 0) {
             os_log_error(log_, "frontend-record: cannot open an output file (errno %d); no capture", errno);
@@ -158,7 +180,7 @@ private:
         cap_ = cap;
         bytes_ = 0;
         lines_ = 0;
-        nextEncoder_ = 0;
+        firstEncoder_ = nextEncoder_;   // encoder numbers keep counting across captures
         nextObject_ = 0;
         ids_ = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality
                                      valueOptions:NSPointerFunctionsStrongMemory];
@@ -298,13 +320,15 @@ private:
 
     std::mutex mutex_;
     mach_timebase_info_data_t timebase_{};
-    std::string program_, directory_, trigger_, path_;
+    std::string program_, path_;
+    std::vector<std::string> directories_;
+    bool announced_ = false;
     os_log_t log_ = nullptr;
     bool active_ = false;
     int fd_ = -1;
     uint64_t nextPoll_ = 0, start_ = 0, end_ = 0, cap_ = 0, bytes_ = 0, lines_ = 0, armedMtime_ = 0;
     uint64_t lastFlush_ = 0, flushInterval_ = 0;
-    uint32_t captures_ = 0, nextEncoder_ = 0, nextObject_ = 0;
+    uint32_t captures_ = 0, nextEncoder_ = 0, firstEncoder_ = 0, nextObject_ = 0;
     NSMapTable* ids_ = nil;
     std::string buffer_;
 };
@@ -335,6 +359,8 @@ static uint32_t directRecordRenderPass(id commandBuffer, MTLRenderPassDescriptor
 {
     uint32_t encoder = 0;
     directrecord::Recorder::shared().with([&](directrecord::Recorder& r) {
+        if (!r.currentUnlocked(commandBuffer))
+            return;
         encoder = r.encoderUnlocked();
         const uint32_t cb = r.refUnlocked(commandBuffer);
         std::string fields;
@@ -369,6 +395,8 @@ static uint32_t directRecordEncoder(id commandBuffer, const char* kind, long dis
 {
     uint32_t encoder = 0;
     directrecord::Recorder::shared().with([&](directrecord::Recorder& r) {
+        if (!r.currentUnlocked(commandBuffer))
+            return;
         encoder = r.encoderUnlocked();
         const uint32_t cb = r.refUnlocked(commandBuffer);
         if (dispatchType >= 0)
@@ -394,6 +422,8 @@ static void directRecordOp(uint32_t encoder, const char* op, std::initializer_li
     if (!encoder)
         return;
     directrecord::Recorder::shared().with([&](directrecord::Recorder& r) {
+        if (!r.currentEncoderUnlocked(encoder))
+            return;
         char line[384];
         int n = std::snprintf(line, sizeof(line), "e%u %s", encoder, op);
         for (const auto& field : fields)
@@ -408,6 +438,8 @@ static void directRecordOp(uint32_t encoder, const char* op, std::initializer_li
 static void directRecordBufferOp(id commandBuffer, const char* op, id object, std::initializer_list<unsigned long long> values)
 {
     directrecord::Recorder::shared().with([&](directrecord::Recorder& r) {
+        if (!r.currentUnlocked(commandBuffer))
+            return;
         char line[256];
         int n = std::snprintf(line, sizeof(line), "%s %u", op, r.refUnlocked(commandBuffer));
         if (object && n > 0 && size_t(n) < sizeof(line))

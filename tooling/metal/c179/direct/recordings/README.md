@@ -29,12 +29,17 @@ relaxed atomic load and a clock read per command buffer. A plugin with the recor
 
 1. `touch /var/tmp/piano-frontend-record.PROGRAM` (PROGRAM is the process name: `WindowServer`, `Maps`, `Weather`,
    `Finder`). Optional contents `seconds=N max_mb=M` (defaults 10 s and 32 MiB; at most 120 s and 256 MiB). The
-   process polls the file at most once a second, at its next command buffer.
+   process polls the file at most once a second, at its next command buffer. A sandboxed app (Maps) may not see
+   /var/tmp: the recorder also looks for the same file name in the process's own temporary directory, and logs both
+   paths once, at its first command buffer after launch (`frontend-record: trigger A or B`; step 2's command with
+   a `--last` reaching back to the launch shows it).
 2. Wait N + 2 s, then read where it wrote:
    `log show --last 2m --style compact --predicate 'subsystem == "com.unixnu.piano.direct" AND category == "record"'`
    prints `frontend-record: start PATH ...` and `frontend-record: end PATH lines=... bytes=... truncated=...`.
-   PATH is `/var/tmp/piano-frontend-record.PROGRAM.PID.N.pfr`, or the process's own temporary directory when
-   /var/tmp is not writable for it. `frontend-record: cannot open an output file` means no capture.
+   PATH is `piano-frontend-record.PROGRAM.PID.N.pfr` next to the trigger (else in the other directory).
+   `frontend-record: cannot open an output file` means no capture. The file is written every 250 ms while the
+   process draws and ends with an `eof` line at the time limit, at the size cap (`truncated=1`) or when the process
+   exits; a file without `eof` is from a process that crashed or stopped drawing (still replayable).
 3. Copy PATH to the host (`sudo cat PATH` through the user ssh when the file belongs to another user), then remove
    the trigger and the output file (`rm` of the two files; one capture per trigger modification time: touch the
    trigger again for another capture).
