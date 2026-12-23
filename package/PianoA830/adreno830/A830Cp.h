@@ -94,6 +94,7 @@ enum : uint16_t {
     A830CpStepMicrocode=0x30,A830CpStepRing=0x31,A830CpStepLpacRoute=0x32,A830CpStepSqeStart=0x40,A830CpStepMeInit=0x41,
     A830CpStepSecureMode=0x08,A830CpStepGmemProtect=0x09,A830CpStepPwrup=0x10,A830CpStepHwcg=0x11,
     A830CpStepHaltSqe=0x50,A830CpStepHaltGbif=0x51,A830CpStepHaltGbifGx=0x52,
+    A830CpStepPerfctr=0x60,
 };
 /* What a failed call reports for adreno830_status_fail (reg is the physical address of the last register touched). */
 struct A830CpFailure {
@@ -147,6 +148,9 @@ struct A830CpRecord {
     uint32_t sgfsr_before,sgfsr_after;      /* annibale with the A830CpHealth hook: sGFSR around the SQE start */
     uint32_t scache_cntl1,scache_cntl0;     /* step 9a GBIF readback */
     uint32_t scache_valid;                /* bit 0: CNTL0 read succeeded; bit 1: CNTL1 read succeeded */
+    /* Client performance counters (setPerfctr/reapplyPerfctr): select writes, re-applications at a CP start, CP semaphore
+     * acquisitions that timed out, power-up list updates and cpu_gpu_lock waits that timed out. */
+    uint32_t perf_writes,perf_reapplies,perf_sem_timeouts,perf_list_updates,perf_lock_timeouts;
 };
 
 class A830Cp final {
@@ -160,6 +164,13 @@ class A830Cp final {
     uint32_t aperture_=0xffffffffu;   /* cached CP_APERTURE_CNTL_HOST; unknown until the first write */
     uint32_t gmem_protect_=0;
     bool attached_=false,pwrup_patched_=false,io_error_=false,secure_=true;
+    /* The client performance-counter image (A830Perfctr::image, triplets {pipe << 12, register, value}), the power-up list
+     * page it is appended to and where the dynamic list's client tail starts (bytes into the page, triplets before it). */
+    enum : uint32_t {PerfTriplets=194};
+    uint32_t perf_[PerfTriplets*3]={};
+    uint32_t perf_count_=0;
+    void *pwrup_page_=nullptr;
+    uint32_t pwrup_tail_=0,pwrup_dynamic_=0,pwrup_tail_count_=0;
     IOReturn fail(uint16_t step,uint16_t reason,uint32_t reg,uint64_t value,uint64_t expect,IOReturn result);
     IOReturn write(uint16_t step,uint32_t reg,uint32_t value);
     IOReturn read(uint16_t step,uint32_t reg,uint32_t *value);
@@ -179,6 +190,12 @@ class A830Cp final {
     IOReturn idle(uint32_t timeout_us,uint16_t step);
     IOReturn idleAnnibale(uint32_t polls,uint16_t step);
     void dumpLocked();
+    IOReturn semaphoreLocked();
+    void semaphoreReleaseLocked();
+    bool pwrupLock();
+    void pwrupUnlock();
+    void pwrupTailLocked();
+    IOReturn perfWritesLocked(const uint32_t *triplets,uint32_t count);
 public:
     A830Cp()=default;
     A830Cp(const A830Cp &)=delete;
@@ -255,6 +272,20 @@ public:
     /* S7 steps 8-11 in order: exitSecure, programGmemProtect, patchPwrup (first time only; pwrup_page may be null to skip it),
      * enableHwcg. The caller holds OOB_GPU through all four operations. */
     IOReturn finishSecure(void *pwrup_page,uint32_t timeout_us);
+    /* Client performance counters (A830Perfctr; KGSL gen8_perfcounter_update). image/count is the full set of select triplets
+     * {pipe << 12, register, value} with the two control triplets last (at most PerfTriplets; count 0 = nothing counts); it is
+     * kept for reapplyPerfctr and becomes the client tail of the power-up list's dynamic part (patched page only), rewritten
+     * under the cpu_gpu_lock (kgsl_hwlock: cpu_req = 1, turn = 0, wait while gpu_req and turn == 0, at most 1 s). writes/n are
+     * the triplets to write now by MMIO; with n > 0 GX must be up (the caller holds A830PowerState access) and the call first
+     * takes the CP semaphore (CP_SEMAPHORE_REG_0 = BIT(8), read back nonzero, 10 tries 10 us apart; kIOReturnBusy and nothing
+     * changed when it is not granted), then updates the list, writes each triplet through its aperture, puts the aperture back
+     * at 0 and releases the semaphore. All under the MMIO lock. */
+    IOReturn setPerfctr(const uint32_t *image,uint32_t count,const uint32_t *writes,uint32_t n);
+    /* KGSL adreno_perfcounter_start at a CP start (cpStartOnce, after hwInit, before the ring): every kept triplet by MMIO under
+     * the CP semaphore. Nothing kept: no access. A semaphore timeout is counted and returned; the start goes on. */
+    IOReturn reapplyPerfctr();
+    uint32_t perfTriplets() const {return perf_count_;}
+    enum : uint32_t {PerfTripletsMax=PerfTriplets};
     /* Recovery (ARCHITECTURE 4.13.4): CP_SQE_CNTL = 3 halts the SQE (Linux a8xx_recover when GX is on). */
     IOReturn haltSqe();
     /* Recovery: a8xx_bus_clear_pending_transactions with the GX side: RBBM_GBIF_HALT = 1 until RBBM_GBIF_HALT_ACK bit 0,

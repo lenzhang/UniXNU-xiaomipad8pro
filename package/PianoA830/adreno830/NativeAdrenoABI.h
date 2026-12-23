@@ -38,6 +38,10 @@ enum {
     NativeAdrenoMethodBoSetPurgeable = 21,
     NativeAdrenoMethodGetTransientInfo = 22,
     NativeAdrenoMethodSubmitJob = 23,
+    /* Optional, outside NativeAdrenoAbiVersion (no record of the versioned methods changes): a kernel without it answers
+     * kIOReturnUnsupported and the client runs without performance counters. See NativeAdrenoAbiPerfCounters. */
+    NativeAdrenoMethodPerfCounters = 24,
+    NativeAdrenoAbiPerfMaxEntries = 16,
     NativeAdrenoAbiMaxPins = 16384,    /* 128 KiB snapshot, plus at most 128 executable BOs */
     NativeAdrenoAbiMaxAccesses = 60,   /* access manifest entries in one SubmitJob */
     NativeAdrenoAbiMetadataBytes = 64,
@@ -101,6 +105,45 @@ enum {
     NativeAdrenoPurgeableVolatile = 3,
     NativeAdrenoPurgeableEmpty = 4
 };
+/* NativeAdrenoMethodPerfCounters: the kernel programs performance-counter selects for this connection (the selects are
+ * protected from command streams) and answers each counter's register offsets, which the client's command stream reads with
+ * CP_REG_TO_MEM. op Get reserves count entries {group, countable} (group: Mesa's a8xx_perfcntr_groups index), sharing a
+ * counter that already counts the same countable; op Put drops one reference per entry; a connection's references go
+ * when it closes. All or nothing: on a refusal nothing changes and slots[i].status names the entry (A830Perfctr.h codes).
+ * Only an allowlisted group, an allowed counter and a countable below the group's bound are ever programmed. */
+enum {NativeAdrenoPerfGet = 1, NativeAdrenoPerfPut = 2,
+      NativeAdrenoPerfDeferred = 1};   /* reply flag: the GPU was not up; the new selects are written at the next CP start */
+struct NativeAdrenoAbiPerfEntry {
+    uint16_t group;
+    uint16_t countable;
+};
+struct NativeAdrenoAbiPerfCounters {
+    uint32_t op;                  /* NativeAdrenoPerfGet / NativeAdrenoPerfPut */
+    uint32_t count;               /* 1 .. NativeAdrenoAbiPerfMaxEntries */
+    uint32_t reserved[2];         /* zero */
+    struct NativeAdrenoAbiPerfEntry entries[16];
+};
+struct NativeAdrenoAbiPerfSlot {
+    uint16_t lo, hi;              /* counter register dword offsets (64-bit counter: lo, lo + 1) */
+    uint8_t status;               /* 0 granted; else the refusal */
+    uint8_t counter;              /* index within the group */
+    uint16_t reserved;
+};
+struct NativeAdrenoAbiPerfCountersReply {
+    uint32_t count;               /* entries answered */
+    uint32_t generation;          /* changes whenever the programmed set changes */
+    uint32_t reapplies;           /* CP starts that programmed the set again (counters restart from 0 after one) */
+    uint16_t active;              /* counters counting for all connections */
+    uint16_t flags;               /* NativeAdrenoPerfDeferred */
+    struct NativeAdrenoAbiPerfSlot slots[16];
+};
+#ifdef __cplusplus
+static_assert(sizeof(NativeAdrenoAbiPerfCounters) == 80 && sizeof(NativeAdrenoAbiPerfSlot) == 8 &&
+              sizeof(NativeAdrenoAbiPerfCountersReply) == 144 && NativeAdrenoAbiPerfMaxEntries == 16, "ABI perf counters layout");
+#else
+_Static_assert(sizeof(struct NativeAdrenoAbiPerfCounters) == 80 && sizeof(struct NativeAdrenoAbiPerfSlot) == 8 &&
+               sizeof(struct NativeAdrenoAbiPerfCountersReply) == 144, "ABI perf counters layout");
+#endif
 struct NativeAdrenoAbiBoSetPurgeable {
     uint64_t handle;
     uint32_t state;

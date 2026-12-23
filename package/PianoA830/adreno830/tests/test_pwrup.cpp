@@ -84,14 +84,15 @@ int main()
         CHECK(word(page,4+2*77)==0x00e01u);   /* the pwrup list starts with UCHE_MODE_CNTL */
         CHECK(word(page,4+2*126)==0x1000 && word(page,4+2*126+1)==0x008b4u);   /* BR CP_HW_FAULT_STATUS_MASK_PIPE first */
         for(size_t i=bytes;i<sizeof(page);++i)CHECK(page[i]==0);
-        /* A triplet must name exactly one pipe in [BR, DDE_BV] in its aperture word. */
+        /* A triplet's aperture word names one pipe in [NONE, DDE_BV] and nothing else. PIPE_NONE is KGSL's aperture of the
+         * performance-counter entries (gen8_perfcounter_update: regular groups and the RBBM_PERFCTR_CNTL pair). */
         std::vector<uint32_t> bad=dyn;
         bad[0]=0;
         A830PwrupTables broken=tables;broken.dynamic=bad.data();
+        CHECK(NativeAdrenoPwrup::buildGen8(broken,page,sizeof(page),&bytes)==kIOReturnSuccess && bytes==1744 && word(page,4+2*126)==0);
+        bad[0]=8u<<12;
         std::memset(page,0xee,sizeof(page));
         CHECK(NativeAdrenoPwrup::buildGen8(broken,page,sizeof(page),&bytes)==kIOReturnBadArgument && !bytes && page[0]==0xee);
-        bad[0]=8u<<12;
-        CHECK(NativeAdrenoPwrup::buildGen8(broken,page,sizeof(page),&bytes)==kIOReturnBadArgument);
         bad[0]=(1u<<12)|(1u<<16);   /* a slice select is not part of the list */
         CHECK(NativeAdrenoPwrup::buildGen8(broken,page,sizeof(page),&bytes)==kIOReturnBadArgument);
         CHECK(NativeAdrenoPwrup::buildGen8(tables,page,1743,&bytes)==kIOReturnNoResources && page[0]==0xee);
@@ -105,5 +106,5 @@ int main()
         for(uint8_t b:page)CHECK(b==0);
     }
     std::printf("PASS: 1 exact cpu_gpu_lock image, 1 Gen8 list (77 IFPC + 49 pwrup pairs, 60 pipe triplets) with zero tail, "
-                "1 empty list, 6 capacity/argument refusals and 3 aperture refusals\n");
+                "1 empty list, 1 PIPE_NONE triplet, 6 capacity/argument refusals and 2 aperture refusals\n");
 }

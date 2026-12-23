@@ -264,6 +264,8 @@
 
 /* CP_APERTURE_CNTL_HOST [MESA a8xx_aperture_cntl]：PIPEID [15:12]、SLICEID [18:16]、USESLICEID bit23 */
 #define A8XX_CP_APERTURE_CNTL_HOST_PIPE(p) (((uint32_t)(p) & 0xFu) << 12)
+#define A8XX_CP_SEMAPHORE_REG_0         0x00825u       /* KGSL GEN8_CP_SEMAPHORE_REG_0: host holds the CP's list (bit 8) */
+#define A8XX_CP_SEMAPHORE_REG_0_HOST    (1u << 8)
 #define A8XX_PIPE_NONE                  0u             /* 写 0 即清 aperture */
 #define A8XX_PIPE_BR                    1u
 #define A8XX_PIPE_BV                    2u

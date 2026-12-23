@@ -40,8 +40,8 @@ IOReturn NativeAdrenoPwrup::buildGen8(const A830PwrupTables &tables,void *page,s
     for(uint32_t i=0;i<tables.dynamic_count;++i) {
         if(!tables.dynamic)return kIOReturnBadArgument;
         const uint32_t aperture=tables.dynamic[i*3];
-        /* CP_APERTURE_CNTL_HOST PIPEID only: BR (1) .. DDE_BV (7); no slice selection, no PIPE_NONE entry. */
-        if((aperture&~0xf000u) || !(aperture>>12) || (aperture>>12)>7)return kIOReturnBadArgument;
+        /* CP_APERTURE_CNTL_HOST PIPEID only: NONE (0, KGSL's performance-counter entries) .. DDE_BV (7); no slice selection. */
+        if((aperture&~0xf000u) || (aperture>>12)>7)return kIOReturnBadArgument;
     }
     const NativeAdrenoPwrupCounts counts={tables.ifpc_count,tables.pwrup_count,tables.dynamic_count};
     size_t image=0;

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "A830Cp.h"
 #include "A830HwInit.h"
+#include "A830Perfctr.h"
 #include "A830Profile.h"
 #include "A830Regs.h"
 #include "Adreno830Status.h"
@@ -40,8 +41,11 @@ bool hwInitPipe(uint32_t pipe) {return pipe!=A8XX_PIPE_LPAC && pipe<=A8XX_PIPE_D
 static_assert(A830_HWINIT_PWRUP_COUNT<=255 && A830_HWINIT_IFPC_COUNT<=255 && A830_HWINIT_DYN_TRIPLETS<=0xffff,
               "the cpu_gpu_lock length fields");
 static_assert(size_t(NativeAdrenoPwrup::HeaderBytes)+(A830_HWINIT_PWRUP_COUNT+A830_HWINIT_IFPC_COUNT)*size_t(NativeAdrenoPwrup::PairBytes)+
-              A830_HWINIT_DYN_TRIPLETS*size_t(NativeAdrenoPwrup::TripletBytes)<=size_t(PwrupPage),"the power-up list fits its page");
+              (A830_HWINIT_DYN_TRIPLETS+size_t(A830Perfctr::MaxTriplets))*size_t(NativeAdrenoPwrup::TripletBytes)<=size_t(PwrupPage),
+              "the power-up list with the largest client tail fits its page");
+enum : uint32_t {SemaphoreTries=10,SemaphoreStepUs=10,ListLockUs=1000000};   /* KGSL gen8_acquire_cp_semaphore, kgsl_hwlock */
 }
+static_assert(uint32_t(A830Perfctr::MaxTriplets)<=uint32_t(A830Cp::PerfTripletsMax),"A830Cp keeps the largest client image");
 
 A830HwInitConfig A830HwInitDefaults()
 {
@@ -685,7 +689,7 @@ IOReturn A830Cp::patchPwrup(void *page)
 {
     if(!attached_)return kIOReturnNotReady;
     if(!page)return kIOReturnBadArgument;
-    static uint32_t ifpc[A830_HWINIT_IFPC_COUNT],pwrup[A830_HWINIT_PWRUP_COUNT],dynamic[A830_HWINIT_DYN_TRIPLETS*3];
+    static uint32_t ifpc[A830_HWINIT_IFPC_COUNT],pwrup[A830_HWINIT_PWRUP_COUNT],dynamic[(A830_HWINIT_DYN_TRIPLETS+PerfTriplets)*3];
     uint32_t triplets=0;
     lock();
     IOReturn s=aperture(A830CpStepPwrup,A8XX_PIPE_NONE);
@@ -701,15 +705,124 @@ IOReturn A830Cp::patchPwrup(void *page)
             ++triplets;
         }
     const IOReturn back=aperture(A830CpStepPwrup,A8XX_PIPE_NONE);
-    unlock();
-    if(s || back)return s?s:back;
+    if(s || back) {unlock();return s?s:back;}
+    /* The client performance-counter triplets follow the driver's own (KGSL: ext_pwrup_list_len first, perf entries after);
+     * built under the MMIO lock so setPerfctr sees either no page or this page with its tail. */
+    const uint32_t base=triplets;
+    memcpy(dynamic+base*3,perf_,perf_count_*3*sizeof(uint32_t));
     const A830PwrupTables tables={A830HwInitIfpc,ifpc,A830_HWINIT_IFPC_COUNT,A830HwInitPwrup,pwrup,A830_HWINIT_PWRUP_COUNT,
-                                  dynamic,triplets};
+                                  dynamic,base+perf_count_};
     size_t written=0;
     s=NativeAdrenoPwrup::buildGen8(tables,page,PwrupPage,&written);
+    if(!s) {
+        pwrup_page_=page;pwrup_dynamic_=base;pwrup_tail_count_=perf_count_;
+        pwrup_tail_=uint32_t(NativeAdrenoPwrup::HeaderBytes+(A830_HWINIT_IFPC_COUNT+A830_HWINIT_PWRUP_COUNT)*NativeAdrenoPwrup::PairBytes+
+                             base*NativeAdrenoPwrup::TripletBytes);
+    }
+    unlock();
     if(s)return fail(A830CpStepPwrup,A830ReasonArgument,0,written,PwrupPage,s);
     s=barrier(A830CpStepPwrup);
     if(!s)pwrup_patched_=true;
+    return s;
+}
+/* KGSL gen8_acquire_cp_semaphore: request, post, read back; 10 tries 10 us apart and one last look. A refusal is counted
+ * (record().perf_sem_timeouts), not a CP failure. */
+IOReturn A830Cp::semaphoreLocked()
+{
+    uint32_t held=0;
+    for(uint32_t i=0;i<=SemaphoreTries;++i) {
+        IOReturn s=kIOReturnSuccess;
+        if(i<SemaphoreTries) {
+            s=write(A830CpStepPerfctr,A8XX_CP_SEMAPHORE_REG_0,A8XX_CP_SEMAPHORE_REG_0_HOST);
+            if(!s)s=barrier(A830CpStepPerfctr);
+        }
+        if(!s)s=read(A830CpStepPerfctr,A8XX_CP_SEMAPHORE_REG_0,&held);
+        if(s)return s;
+        if(held)return kIOReturnSuccess;
+        if(i<SemaphoreTries)io_.delay_us(io_.cookie,SemaphoreStepUs);
+    }
+    ++record_.perf_sem_timeouts;
+    return kIOReturnBusy;
+}
+void A830Cp::semaphoreReleaseLocked() {(void)write(A830CpStepPerfctr,A8XX_CP_SEMAPHORE_REG_0,0);}
+/* kgsl_hwlock / kgsl_hwunlock on the page's cpu_gpu_lock words {gpu_req, cpu_req, turn}. */
+bool A830Cp::pwrupLock()
+{
+    volatile uint32_t *words=static_cast<volatile uint32_t *>(pwrup_page_);
+    words[1]=1;
+    (void)io_.barrier(io_.cookie);
+    words[2]=0;
+    (void)io_.barrier(io_.cookie);
+    const uint64_t start=now();
+    while(words[0] && words[2]==0) {
+        if(now()-start>=ListLockUs)return false;
+        io_.delay_us(io_.cookie,1);
+    }
+    return true;
+}
+void A830Cp::pwrupUnlock()
+{
+    (void)io_.barrier(io_.cookie);
+    static_cast<volatile uint32_t *>(pwrup_page_)[1]=0;
+}
+/* The client tail of the dynamic list and dynamic_list_len, under the cpu_gpu_lock (taken by the caller). */
+void A830Cp::pwrupTailLocked()
+{
+    uint8_t *page=static_cast<uint8_t *>(pwrup_page_);
+    volatile uint32_t *tail=reinterpret_cast<volatile uint32_t *>(page+pwrup_tail_);
+    for(uint32_t i=0;i<perf_count_*3;++i)tail[i]=perf_[i];
+    for(uint32_t i=perf_count_*3;i<pwrup_tail_count_*3;++i)tail[i]=0;
+    *reinterpret_cast<volatile uint16_t *>(page+14)=uint16_t(pwrup_dynamic_+perf_count_);
+    pwrup_tail_count_=perf_count_;
+    ++record_.perf_list_updates;
+}
+IOReturn A830Cp::perfWritesLocked(const uint32_t *triplets,uint32_t count)
+{
+    IOReturn s=kIOReturnSuccess;
+    for(uint32_t i=0;!s && i<count;++i) {
+        s=pipeWrite(A830CpStepPerfctr,(triplets[i*3]>>12)&0xfu,triplets[i*3+1],triplets[i*3+2]);
+        if(!s)++record_.perf_writes;
+    }
+    const IOReturn back=aperture(A830CpStepPerfctr,A8XX_PIPE_NONE);
+    if(!s)s=back;
+    return s?s:barrier(A830CpStepPerfctr);
+}
+IOReturn A830Cp::setPerfctr(const uint32_t *image,uint32_t count,const uint32_t *writes,uint32_t n)
+{
+    if(!attached_)return kIOReturnNotReady;
+    if(count>PerfTriplets || n>PerfTriplets || (count && !image) || (n && !writes))return kIOReturnBadArgument;
+    for(uint32_t i=0;i<count;++i)
+        if(image[i*3]&~0xf000u || (image[i*3]>>12)>A8XX_PIPE_BV)return kIOReturnBadArgument;
+    for(uint32_t i=0;i<n;++i)
+        if(writes[i*3]&~0xf000u || (writes[i*3]>>12)>A8XX_PIPE_BV)return kIOReturnBadArgument;
+    lock();
+    IOReturn s=n?semaphoreLocked():kIOReturnSuccess;
+    const bool semaphore=n && !s;
+    if(!s && pwrup_page_ && !pwrupLock()) {
+        pwrupUnlock();
+        ++record_.perf_lock_timeouts;
+        s=kIOReturnBusy;
+    } else if(!s) {
+        memcpy(perf_,image,count*3*sizeof(uint32_t));
+        perf_count_=count;
+        if(pwrup_page_) {pwrupTailLocked();pwrupUnlock();}
+    }
+    if(!s && n)s=perfWritesLocked(writes,n);
+    if(semaphore)semaphoreReleaseLocked();
+    unlock();
+    return s;
+}
+IOReturn A830Cp::reapplyPerfctr()
+{
+    if(!attached_)return kIOReturnNotReady;
+    lock();
+    IOReturn s=kIOReturnSuccess;
+    if(perf_count_ && !(s=semaphoreLocked())) {
+        s=perfWritesLocked(perf_,perf_count_);
+        semaphoreReleaseLocked();
+        if(!s)++record_.perf_reapplies;
+    }
+    unlock();
     return s;
 }
 /* Load GX HWCG under the start's OOB_GPU. Use KGSL's A830 AO values and three polls on annibale,

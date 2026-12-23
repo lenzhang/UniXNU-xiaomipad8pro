@@ -35,8 +35,8 @@ public:
         const uint32_t *preemption_regs,const uint32_t *preemption_values,
         const uint32_t *dynamic_triplets,uint8_t *out,size_t capacity,size_t *written);
     /* The Gen8 list (Linux a8xx_patch_pwrup_reglist layout) into page[0..bytes): the image, then zeros to the end of the page
-     * so stale entries from an earlier list can never follow it. Every dynamic triplet must carry a pipe in [1,7] << 12 and
-     * nothing else in its aperture word. written (optional) receives the image length. */
+     * so stale entries from an earlier list can never follow it. Every dynamic triplet must carry a pipe in [0,7] << 12 and
+     * nothing else in its aperture word (0: KGSL's PIPE_NONE performance-counter entries). written (optional) receives the image length. */
     static IOReturn buildGen8(const A830PwrupTables &,void *page,size_t bytes,size_t *written=nullptr);
 };
 /* The pre-Gen8 name of the packer. */
