@@ -44,6 +44,9 @@ struct Transfer {
                            uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t d,
                            uint64_t pitch = 0, uint64_t image_pitch = 0, Aspect = Aspect::all);
     void copy(void* backing, void* linear, bool upload) const;
+    // Exclusive end of the backing bytes copy() may touch: callers compare it
+    // with the real allocation, which can be shorter than the layout.
+    uint64_t backing_end() const;
     bool raw() const { return !main.tiled && !stencil.pitch && aspect == Aspect::all; }
 };
 } // namespace piano::a830::tex
