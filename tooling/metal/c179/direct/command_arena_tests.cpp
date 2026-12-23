@@ -206,6 +206,29 @@ void test_threads()
     CHECK(kept <= peak);
 }
 
+// The process totals of the 10 s effect line: an arena released counts once with its used bytes, every
+// chunk it took counts, and a chunk the pool held is no malloc.
+void test_totals()
+{
+    {
+        DirectCommandArena warm;
+        warm.make<Entry>();
+    }
+    const auto before = DirectCommandArena::totals();
+    size_t used = 0;
+    {
+        DirectCommandArena arena;
+        arena.make<Entry>();
+        used = arena.stats().used;
+        CHECK(arena.stats().chunks == 1);
+    }
+    const auto after = DirectCommandArena::totals();
+    CHECK(after.arenas == before.arenas + 1);
+    CHECK(after.chunks == before.chunks + 1);
+    CHECK(after.mallocs == before.mallocs);   // the warm arena's chunk came back from the pool
+    CHECK(after.used_bytes == before.used_bytes + used);
+}
+
 } // namespace
 
 int main()
@@ -215,10 +238,11 @@ int main()
     test_destructors();
     test_hold_balance();
     test_threads();
+    test_totals();
     if (failures) {
         std::fprintf(stderr, "command-arena-tests: %d failure(s)\n", failures);
         return 1;
     }
-    std::printf("command-arena-tests: OK (5 tests)\n");
+    std::printf("command-arena-tests: OK (6 tests)\n");
     return 0;
 }

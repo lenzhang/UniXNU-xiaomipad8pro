@@ -48,6 +48,11 @@ public:
     struct Stats {
         size_t chunks = 0, bytes = 0, used = 0, held = 0;
     };
+    // Process totals (the frontend's 10 s effect line): arenas released, chunks they took, chunks
+    // that came from malloc rather than the pool (the recording's heap allocations), bytes used.
+    struct Totals {
+        uint64_t arenas = 0, chunks = 0, mallocs = 0, used_bytes = 0;
+    };
 
     DirectCommandArena() = default;
     DirectCommandArena(const DirectCommandArena&) = delete;
@@ -67,6 +72,9 @@ public:
             chunk = previous;
         }
         last_use().store(used, std::memory_order_relaxed);
+        auto& t = counters();
+        t.arenas.fetch_add(1, std::memory_order_relaxed);
+        t.used_bytes.fetch_add(used, std::memory_order_relaxed);
     }
 
     void* allocate(size_t bytes, size_t align)
@@ -154,7 +162,23 @@ public:
     // Chunks kept for reuse and the bound on them (host tests read both).
     static std::pair<size_t, size_t> pool_bytes() { return Pool::instance().bytes(); }
 
+    static Totals totals()
+    {
+        const auto& t = counters();
+        return {t.arenas.load(std::memory_order_relaxed), t.chunks.load(std::memory_order_relaxed),
+                t.mallocs.load(std::memory_order_relaxed), t.used_bytes.load(std::memory_order_relaxed)};
+    }
+
 private:
+    struct Counters {
+        std::atomic<uint64_t> arenas{0}, chunks{0}, mallocs{0}, used_bytes{0};
+    };
+    static Counters& counters()
+    {
+        [[clang::no_destroy]] static Counters value;
+        return value;
+    }
+
     struct Chunk {
         Chunk* previous;
         size_t size;   // usable bytes after the header
@@ -172,6 +196,7 @@ private:
 
         Chunk* get(size_t size)
         {
+            counters().chunks.fetch_add(1, std::memory_order_relaxed);
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 // Most recent first: the best-sized chunk is usually the one just returned.
@@ -189,6 +214,7 @@ private:
                 live_ += size;
                 peak_ = std::max(peak_, live_);
             }
+            counters().mallocs.fetch_add(1, std::memory_order_relaxed);
             void* memory = std::malloc(sizeof(Chunk) + size);
             if (!memory) {
                 std::lock_guard<std::mutex> lock(mutex_);
