@@ -229,14 +229,16 @@ static void dm129(id<MTLDevice> device, char** argv)
     require(effect != nullptr, "dm129 schedule effect counter");
     char line[512];
     effect(line, sizeof(line));
-    unsigned long long waits = 0, submitted = 0;
+    unsigned long long waits = 0, submitted = 0, retires = 0;
     double submittedMax = -1;
     require(std::sscanf(line, "schedule_effect wait_until_scheduled n=%llu %*s %*s %*s submitted_to_scheduled n=%llu "
-                              "%*s %*s max_ms=%lf", &waits, &submitted, &submittedMax) == 3,
+                              "%*s %*s max_ms=%lf submit_retires n=%llu", &waits, &submitted, &submittedMax,
+                        &retires) == 4,
             "dm129 schedule effect line");
     printf("dm-129: %s\n", line);
-    // Three buffers, each scheduled at its submission while the GPU fence was held.
-    require(waits >= 1 && submitted >= buffers.size() && submittedMax >= 0 && submittedMax < 1000,
-            "dm129 the effect counter saw the waits and the submissions");
+    // Three buffers, each scheduled at its submission while the GPU fence was held, and no submit
+    // waited for the GPU (a blocking retire inside execute would have sat on the held fence).
+    require(waits >= 1 && submitted >= buffers.size() && submittedMax >= 0 && submittedMax < 1000 && retires == 0,
+            "dm129 the effect counter saw the waits and the submissions, and no retire inside submit");
     puts("dm-129: scheduled at submission, completed after the fence, the surface ordered after the copy job");
 }
