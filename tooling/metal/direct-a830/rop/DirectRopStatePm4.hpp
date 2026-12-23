@@ -64,6 +64,10 @@
 //    pixel, in the field's quarters of a pixel (radix 2), as Turnip writes
 //    line.width / 2; RECTANGULAR lines then cover each pixel centre within
 //    half a pixel of the line.
+//  * Rasterizer discard: the rasterizer group writes VPC_RAST_STREAM_CNTL
+//    (stream 0, DISCARD the pipeline's rasterizationEnabled = NO), as
+//    Turnip's tu6_emit_rast does; the vertex stage still runs and its stores
+//    land, and no primitive reaches the rasterizer.
 
 #include <array>
 #include <cstdint>
@@ -241,6 +245,9 @@ struct RasterizerState {
     float slope_scale = 0.0f;
     float clamp = 0.0f;
     DepthPlaneMode depth_plane = DepthPlaneMode::Auto;
+    // The pipeline's rasterizationEnabled = NO: the vertex stage runs (its stores land) and
+    // every primitive is dropped before rasterization (VPC_RAST_STREAM_CNTL.DISCARD).
+    bool rasterizer_discard = false;
 };
 
 // One validated encoder state. Every field is checked before anything is
@@ -283,7 +290,7 @@ FormatInfo format_info(PixelFormat format);
 const char* format_name(PixelFormat format);
 
 enum RopGroup : uint32_t {
-    kRopRasterizer = 1u << 0,     // GRAS_SU_CNTL, GRAS_CL_CNTL, polygon mode, bias, MSAA, point size
+    kRopRasterizer = 1u << 0,     // GRAS_SU_CNTL, GRAS_CL_CNTL, polygon mode, bias, MSAA, point size, discard
     kRopViewport = 1u << 1,       // GRAS_CL_VIEWPORT, viewport scissor, z clamps, guardband
     kRopScissor = 1u << 2,        // GRAS_SC_SCREEN_SCISSOR
     kRopDepthStencil = 1u << 3,   // RB_DEPTH_CNTL, RB_STENCIL_CNTL, masks, depth plane
@@ -358,6 +365,7 @@ struct RopRegisters {
     bool z_clamp = false;
     bool zero_gb_scale_z = false;   // near plane at z = 0 (Metal); clear: z = -w (OpenGL)
     HwPolygonMode polygon_mode = HwPolygonMode::Points;
+    bool rasterizer_discard = false;       // VPC_RAST_STREAM_CNTL.DISCARD
     float offset_scale = 0.0f;
     float offset_offset = 0.0f;
     float offset_clamp = 0.0f;
@@ -475,6 +483,7 @@ struct SimTriangle {
     bool degenerate = false;               // zero area: nothing rasterizes
     bool culled = false;                   // the winding rule and cull mode drop it
     bool front_facing = false;
+    bool discarded = false;                // VPC_RAST_STREAM_CNTL.DISCARD drops it before rasterization
 };
 
 // Viewport-transforms the three vertices and applies the winding rule.
