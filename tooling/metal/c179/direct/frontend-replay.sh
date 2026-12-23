@@ -15,9 +15,10 @@
 #              speaks TREE's ABI); the replay host and the analyzer are this checkout's.
 #   --fast     do not pace commits by their recorded time stamps
 #   --expect   e.g. 'merged_passes>0', 'gpu_submissions<=60', 'holds_failed==0' (analyze-frontend-replay.py)
-#   --record-to DIR  arm TREE's front-end recorder (DirectFrontRecord.inc) for the replay itself, through the trigger
-#              in the process's own temporary directory (the path a sandboxed app uses): DIR receives the recording
-#              the front end makes of the replayed calls (the round-trip check of the recorder)
+#   --record-to DIR  arm TREE's front-end recorder (DirectFrontRecord.inc) for the replay itself: a trigger with a
+#              token in the replay process's temporary directory, reported root-owned by the host-only
+#              frontend-replay-root-trigger.c interposer; DIR receives the recording the front end makes of the replayed
+#              calls (the round-trip check of the recorder)
 # Exit 0 only when the replay ran, no command buffer failed and every expectation holds.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -96,11 +97,16 @@ xcrun clang++ -target "$arch-apple-macos14.0" -O2 -std=c++20 -fobjc-arc -Wall -W
     -o "$out/$host" >>"$out/build.log" 2>&1 || { tail -20 "$out/build.log"; echo "REPLAY GATE FAIL: replay host build"; exit 1; }
 codesign --force --sign - --timestamp=none "$out/$host" 2>/dev/null
 
+inserted="$out/phase3-iokit.dylib"
 if [ -n "$record_to" ]; then
     mkdir -p "$record_to" "$out/tmp" || exit 1
     record_to=$(cd "$record_to" && pwd)
     program=$(head -1 "$recording" | tr ' ' '\n' | sed -n 's/^program=//p')
-    echo "seconds=120 max_mb=64" >"$out/tmp/piano-frontend-record.${program:-unknown}"
+    (umask 077 && echo "token=roundtrip seconds=120 max_mb=64" >"$out/tmp/piano-frontend-record.${program:-unknown}")
+    xcrun clang -target "$arch-apple-macos14.0" -O2 -Wall -Werror -dynamiclib "$here/frontend-replay-root-trigger.c" \
+        -o "$out/root-trigger.dylib" >>"$out/build.log" 2>&1 || { tail -5 "$out/build.log"; echo "REPLAY GATE FAIL: root-trigger build"; exit 1; }
+    codesign --force --sign - --timestamp=none "$out/root-trigger.dylib" 2>/dev/null
+    inserted="$inserted:$out/root-trigger.dylib"
 fi
 # The front end's 10 s batch line (transient peak, credit waits) goes to the unified log only.
 log stream --style compact --level default \
@@ -113,7 +119,7 @@ env -u PIANO_DIRECT_UCHE_BARRIER -u PIANO_METAL_DIRECT -u PIANO_METAL_DIRECT_COM
     -u PIANO_DIRECT_ISOLATE_KERNELS -u PIANO_DIRECT_COMPUTE_DEPTH -u PIANO_DIRECT_MERGE_PASSES \
     -u PIANO_DIRECT_MAX_DISPATCHES -u PIANO_DIRECT_MAX_ENCODER_DISPATCHES -u PIANO_DIRECT_FENCE_TIMEOUT_MS \
     -u PIANO_DIRECT_TRACE_TRIGGER -u PIANO_DIRECT_TRACE_OUTPUT \
-    DYLD_INSERT_LIBRARIES="$out/phase3-iokit.dylib" \
+    DYLD_INSERT_LIBRARIES="$inserted" \
     PIANO_PHASE3_HOST_TMP="$out/tmp/" CFFIXED_USER_HOME="$out/home" TMPDIR="$out/tmp/" NATIVE_METAL_NO_SHADER_CACHE=1 \
     TU_DARWIN_VIRTGPU=0 PIANO_METAL_DIRECT_STATS=1 FRONTEND_REPLAY_STATS_TAIL=1 \
     "$out/$host" "$bundle" "$build/src/piano-direct-a830/render/DirectRenderTests.metallib" "$recording" $fast \

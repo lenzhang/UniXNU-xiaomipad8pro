@@ -23,27 +23,32 @@ replay itself could not run (an unknown line or a missing object is a harness pr
 
 ## Taking a recording on a tablet (read-only for the system)
 
-The recorder is compiled into the plugin (`DirectFrontRecord.inc`) and is idle until its trigger file exists: one
-relaxed atomic load and a clock read per command buffer. A plugin with the recorder is a userland kit (a new
-`NativeAdrenoMetal` binary), not a live change. Under the pad lock:
+The recorder is compiled into the plugin (`DirectFrontRecord.inc`) and is idle until its trigger exists: one relaxed
+atomic load and a clock read per command buffer, one `openat` a second. A plugin with the recorder is a userland kit
+(a new `NativeAdrenoMetal` binary), not a live change. Only root arms it. Under the pad lock:
 
-1. `touch /var/tmp/piano-frontend-record.PROGRAM` (PROGRAM is the process name: `WindowServer`, `Maps`, `Weather`,
-   `Finder`). Optional contents `seconds=N max_mb=M` (defaults 10 s and 32 MiB; at most 120 s and 256 MiB). The
-   process polls the file at most once a second, at its next command buffer. A sandboxed app (Maps) may not see
-   /var/tmp: the recorder also looks for the same file name in the process's own temporary directory, and logs both
-   paths once, at its first command buffer after launch (`frontend-record: trigger A or B`; step 2's command with
-   a `--last` reaching back to the launch shows it).
-2. Wait N + 2 s, then read where it wrote:
-   `log show --last 2m --style compact --predicate 'subsystem == "com.unixnu.piano.direct" AND category == "record"'`
-   prints `frontend-record: start PATH ...` and `frontend-record: end PATH lines=... bytes=... truncated=...`.
-   PATH is `piano-frontend-record.PROGRAM.PID.N.pfr` next to the trigger (else in the other directory).
-   `frontend-record: cannot open an output file` means no capture. The file is written every 250 ms while the
-   process draws and ends with an `eof` line at the time limit, at the size cap (`truncated=1`) or when the process
-   exits; a file without `eof` is from a process that crashed or stopped drawing (still replayable).
-3. Copy PATH to the host (`sudo cat PATH` through the user ssh when the file belongs to another user), then remove
-   the trigger and the output file (`rm` of the two files; one capture per trigger modification time: touch the
-   trigger again for another capture).
-4. On the host: `frontend-replay.sh PATH TREE`.
+1. Find DIR, the process's own temporary directory (the recorder uses nothing else; it must be owned by that user or
+   root and not group/world-writable):
+   - WindowServer (user `_windowserver`): `sudo -u _windowserver getconf DARWIN_USER_TEMP_DIR`;
+   - an app of the login user: `getconf DARWIN_USER_TEMP_DIR` as that user; a sandboxed app (Maps) uses its container,
+     `~/Library/Containers/com.apple.Maps/Data/tmp`;
+   - in doubt: the recorder logs `frontend-record: trigger DIR/piano-frontend-record.PROGRAM` once per process, at its
+     first command buffer: `log show --last boot --style compact --predicate 'subsystem == "com.unixnu.piano.direct" AND category == "record"'`.
+2. Create the trigger as root with a new token (1 to 32 of `A-Z a-z 0-9 _ -`):
+   `sudo sh -c 'umask 077; printf "token=ws1 seconds=10 max_mb=32\n" > "DIR/piano-frontend-record.WindowServer"'`.
+   It counts only as a regular root-owned file not writable by group or others (no symlink, no FIFO). One capture per
+   token: the same token again, also after a restart of the process, records nothing; use a new token for the next
+   capture. Defaults 10 s and 32 MiB; at most 120 s and 256 MiB per capture, 512 MiB per DIR and boot.
+3. Wait N + 2 s, then:
+   `log show --last 5m --style compact --predicate 'subsystem == "com.unixnu.piano.direct" AND category == "record"'`
+   prints `frontend-record: start DIR/piano-frontend-record.PROGRAM.TOKEN.pfr ...` and
+   `frontend-record: end ... lines=... bytes=... reason=time|cap|exit|error`; `no capture for token ...` says why
+   nothing was recorded (token used, budget spent, file exists). The file (mode 0600, owned by the process's user) is
+   written every 250 ms and ends with `eof` (`truncated=1` at the cap, `error=1` when the recorder stopped itself); a
+   file without `eof` is from a process that crashed.
+4. Copy it to the host: `sudo cat DIR/piano-frontend-record.PROGRAM.TOKEN.pfr` through the user ssh. Then
+   `sudo rm DIR/piano-frontend-record.PROGRAM DIR/piano-frontend-record.PROGRAM.TOKEN.pfr` (the two files only).
+5. On the host: `frontend-replay.sh FILE TREE`.
 
 A recording names the program and carries object sizes, formats and call counts only; run `privacy-scan.py` on it
 before it is copied anywhere public anyway.

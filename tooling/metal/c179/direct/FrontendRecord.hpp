@@ -38,14 +38,20 @@
 //                                                                  the recording started
 //   waitdone CB | waitsched CB
 //   evset EVENT VALUE                                              CPU setSignaledValue
-//   eof LINES [truncated=1]                                        last line
+//   eof LINES [truncated=1] [error=1]                              last line: truncated at the cap; error: the recorder
+//                                                                  hit an exception or a write failure and stopped
 #pragma once
 
 #include <cstdint>
 
 namespace piano::direct::record {
 constexpr int kVersion = 1;
-// The default cap of one recording file. The recorder stops at the cap and writes `eof ... truncated=1`.
+// The default and hard caps of one recording file (the trigger's max_mb, clamped). The recorder stops at the cap and
+// writes `eof ... truncated=1`.
 constexpr uint64_t kDefaultMaxBytes = 32ull << 20;
+constexpr uint64_t kMaxBytes = 256ull << 20;
 constexpr unsigned kDefaultSeconds = 10;
+constexpr unsigned kMaxSeconds = 120;
+// All recordings of one directory born since boot: no capture starts beyond it, the last one is cut to it.
+constexpr uint64_t kBootBudgetBytes = 512ull << 20;
 }
