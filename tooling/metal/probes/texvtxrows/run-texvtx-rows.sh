@@ -45,5 +45,6 @@ one() {
     esac
     printf '%s\n' "$line"
 }
-for mode in $("$dir/mtltexvtx" --list); do one "$mode"; done
+# TEXVTX_MODES="m1 m2 ..." runs those modes only (default: every mode of --list).
+for mode in ${TEXVTX_MODES:-$("$dir/mtltexvtx" --list)}; do one "$mode"; done
 echo "texvtx-rows: runs=$runs ok=$ok answer=$answer wrong=$wrong error=$error crashed=$crashed"
