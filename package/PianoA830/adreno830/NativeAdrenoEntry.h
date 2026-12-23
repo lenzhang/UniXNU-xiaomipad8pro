@@ -79,6 +79,17 @@ static inline const char *NativeAdrenoEntryCounterName(unsigned counter)
     static_assert(NativeAdrenoEntryCounters==13,"a new counter needs its sysctl name");
     return counter<NativeAdrenoEntryCounters?names[counter]:nullptr;
 }
+/* One count, and the out-of-line maximum: relaxed atomics on the counters' array, no lock (the in-band path pays one atomic add). */
+static inline void NativeAdrenoEntryNote(uint64_t *counters,NativeAdrenoEntryCounter which)
+{
+    if(which<NativeAdrenoEntryCounters)__atomic_fetch_add(&counters[which],1,__ATOMIC_RELAXED);
+}
+static inline void NativeAdrenoEntryNoteBytes(uint64_t *counters,uint64_t bytes)
+{
+    uint64_t seen=__atomic_load_n(&counters[NativeAdrenoEntryOutOfLineMax],__ATOMIC_RELAXED);
+    while(bytes>seen && !__atomic_compare_exchange_n(&counters[NativeAdrenoEntryOutOfLineMax],&seen,bytes,true,__ATOMIC_RELAXED,
+        __ATOMIC_RELAXED)) {}
+}
 /* The publish shell's counters (NativeAdrenoPublish.cpp), for machdep.piano_adreno_submit_entry (board/PianoA830.cpp). */
 extern "C" void native_adreno_submit_entry_stats(NativeAdrenoSubmitEntryInfo *out);
 
