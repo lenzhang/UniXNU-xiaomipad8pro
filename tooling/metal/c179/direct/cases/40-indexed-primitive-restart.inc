@@ -8,8 +8,9 @@
 //      after setPrimitiveRestartEnabled:YES,
 //   1) emits PC_CNTL.PRIMITIVE_RESTART = 1, VPC_PC_CNTL.PRIMITIVE_RESTART = 1,
 //      and PC_RESTART_INDEX = 0xFFFF / 0xFFFFFFFF before CP_DRAW_INDX_OFFSET,
-//   2) excludes restart indices from the VFD max_index vertex-buffer bounds
-//      check so stage_in vertex buffers sized to actual vertices do not fail,
+//   2) draws with stage_in vertex buffers sized to the actual vertices (the
+//      restart index names no vertex; VFD_VERTEX_BUFFER_SIZE bounds the fetches,
+//      W-136 V24),
 //   3) turns PC_CNTL.PRIMITIVE_RESTART back off for non-indexed draws in the
 //      same pass and restores it for subsequent indexed draws.
 
@@ -111,8 +112,8 @@ static void dm40(id<MTLDevice> device, char** argv)
     auto target = [device newTextureWithDescriptor:texDesc];
     require(target != nil, "dm40 target texture");
 
-    // Only 3 vertices in the stage_in vertex buffer: 0xFFFF / 0xFFFFFFFF restart
-    // sentinels must NOT trip the VFD per-vertex bounds check.
+    // Only 3 vertices in the stage_in vertex buffer: the 0xFFFF / 0xFFFFFFFF restart
+    // sentinels name no vertex, and the draws are not refused.
     auto vertex = [device newBufferWithBytes:vertices.data() length:sizeof(vertices) options:shared];
     const std::array<uint16_t, 7> strip16{0, 1, 2, 0xffffu, 0, 1, 2};
     const std::array<uint32_t, 7> strip32{0, 1, 2, 0xffffffffu, 0, 1, 2};

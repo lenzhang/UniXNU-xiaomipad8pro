@@ -179,17 +179,13 @@ struct Draw {
     bool indirect = false;
     PrimitiveType primitive = PrimitiveType::Triangle;
     IndexType index_type = IndexType::None;
-    // Direct draw: the vertex count, or the index count when indexed.
-    // Indirect draw: the most vertices the arguments can name, so that every
-    // fetch is still proved inside its binding.
+    // Direct draw: the vertex count, or the index count when indexed. An indirect draw's counts are
+    // the CP's to read from its arguments; VFD_VERTEX_BUFFER_SIZE bounds every fetch (check_draw).
     uint32_t vertex_count = 0;
-    uint32_t instance_count = 0;             // direct: the count; indirect: the most
+    uint32_t instance_count = 0;             // direct only
     uint32_t base_vertex = 0;                // direct only
     uint32_t base_instance = 0;              // direct only
     uint32_t first_index = 0;                // direct indexed draw only
-    // Indexed draws: the largest index value the index buffer holds for this
-    // draw (for an indirect draw, index + vertexOffset included).
-    uint32_t max_index = 0;
     uint32_t args_offset = 0;                // indirect: byte offset of the arguments
     bool indirect_multi = false;            // single full Metal record, including baseInstance
     bool runtime_index_bounds = false;      // direct draw with GPU-read index values

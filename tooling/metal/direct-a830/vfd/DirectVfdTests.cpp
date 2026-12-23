@@ -670,7 +670,17 @@ void divisor_test()
                  "base vertex offset");
         draw.base_vertex = 13;   // vertices 13, 14, 15: the last one is past the buffer
         state.draws[0] = draw;
-        REQUIRE(refusal([&] { encode_vfd_stream(state); }).find("fetched past its end") != std::string::npos);
+        // The draw is the hardware's: VFD_VERTEX_BUFFER_SIZE is the binding's byte size, and the fetch past it
+        // reads 0 without touching memory (W-136 V24, measured on the A830 with mtltexvtx vtxoob / instoob).
+        const VfdStream past = decoded(checked_encode(state));
+        same(past.final.binding[0].size, 15u * 12, "VFD_VERTEX_BUFFER_SIZE is the binding's byte size");
+        uint32_t inside = 0;
+        std::memcpy(&inside, memory.owned[0].data() + 14 * 12, 4);
+        same(fetch(past.final, memory.memory, 1, 0).regs[0], inside, "the last vertex inside reads memory");
+        const FetchRecord last = fetch(past.final, memory.memory, 2, 0);
+        same(last.fetched_offset[0], 15u * 12, "the fetch past the end");
+        for (uint32_t c = 0; c < 3; ++c)
+            same(last.regs[c], 0u, "a fetch past VFD_VERTEX_BUFFER_SIZE reads 0");
     }
 }
 
@@ -766,14 +776,12 @@ VertexState full_state()
     Draw indexed = triangle(6, 1);
     indexed.index_type = IndexType::UInt16;
     indexed.first_index = 1;
-    indexed.max_index = 100;
     Draw indirect = triangle(2, 2);
     indirect.indirect = true;
     indirect.args_offset = 12;
     Draw indirect_indexed = triangle(0, 2);
     indirect_indexed.indirect = true;
     indirect_indexed.index_type = IndexType::UInt32;
-    indirect_indexed.max_index = 50;
     state.draws = {direct, indexed, indirect, indirect_indexed};
     return state;
 }
@@ -906,7 +914,6 @@ void indexed_test()
     memory.add(0x2000, {0, 0, 2, 0, 1, 0, 0xff, 0xff, 3, 0, 1, 0});
     Draw draw = triangle(6, 1);
     draw.index_type = IndexType::UInt16;
-    draw.max_index = 3;
     state.draws.push_back(draw);
     const VfdStream stream = decoded(checked_encode(state));
     same(stream.final.pc_cntl & 1u, 1u, "primitive restart");
@@ -936,7 +943,6 @@ void indexed_test()
     wide.index_type = IndexType::UInt32;
     wide.first_index = 1;
     wide.base_vertex = 5;
-    wide.max_index = 3;
     state.draws = {wide};
     const VfdStream wider = decoded(checked_encode(state));
     same(wider.final.restart_index, 0xffffffffu, "the restart index of UInt32");
@@ -959,7 +965,6 @@ void indexed_test()
     memory.add(0x1c0000, pattern(0x10000 * 12, 7));
     Draw largest = triangle(3, 1);
     largest.index_type = IndexType::UInt16;
-    largest.max_index = 0xffff;
     state.draws = {largest};
     const VfdStream plain = decoded(checked_encode(state));
     same(plain.final.pc_cntl & 1u, 0u, "restart is off");
@@ -990,12 +995,11 @@ void indirect_test()
     // {indexCount 3, instanceCount 1, firstIndex 1, vertexOffset 4}.
     memory.add(0x4000, {3, 0, 0, 0, 2, 0, 0, 0, 5, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0,
                          1, 0, 0, 0, 4, 0, 0, 0});
-    Draw plain = triangle(8, 2);       // at most 5 + 3 vertices, 2 instances
+    Draw plain = triangle(8, 2);       // the counts the CP uses are the arguments'
     plain.indirect = true;
-    Draw indexed = triangle(0, 1);     // at most index 3 + vertexOffset 4
+    Draw indexed = triangle(0, 1);
     indexed.indirect = true;
     indexed.index_type = IndexType::UInt16;
-    indexed.max_index = 7;
     indexed.args_offset = 12;
     state.draws = {plain, indexed};
     const std::vector<uint32_t> words = checked_encode(state);
@@ -1044,7 +1048,7 @@ void indirect_test()
 }
 
 // An attribute wider than its stride (a float4 at stride 8: consecutive vertices overlap) is legal in Metal and
-// Vulkan: each vertex fetches its 16 bytes at 8 * v, and only a draw whose last fetch passes the end is refused.
+// Vulkan: each vertex fetches its 16 bytes at 8 * v; a fetch across the binding's end is VFD_VERTEX_BUFFER_SIZE's.
 void overlap_test()
 {
     Memory memory;
@@ -1060,10 +1064,15 @@ void overlap_test()
         for (uint32_t c = 0; c < 4; ++c)
             same(record.regs[c], read_le(data.data() + 8 * v + 4 * c, 4), "overlapping float4 component");
     }
-    // The third vertex ends at byte 32: one byte less and the draw fetches past the end.
+    // The third vertex ends at byte 32: with one byte less its fetch crosses the end. The draw is drawn and that
+    // fetch reads 0 (W-136 V24: measured on the A830 with mtltexvtx inststraddle), the vertices inside read memory.
     state.buffers[0] = vertex_buffer(0x100000, 31, 8);
-    const std::string message = refusal([&] { encode_vfd_stream(state); });
-    REQUIRE(message.find("past its end") != std::string::npos);
+    const VfdStream across = decoded(checked_encode(state));
+    for (uint32_t c = 0; c < 4; ++c)
+        same(fetch(across.final, memory.memory, 1).regs[c], read_le(data.data() + 8 + 4 * c, 4), "vertex 1 inside");
+    const FetchRecord last = fetch(across.final, memory.memory, 2);
+    for (uint32_t c = 0; c < 4; ++c)
+        same(last.regs[c], 0u, "a fetch across VFD_VERTEX_BUFFER_SIZE reads 0");
 }
 
 // A fetch outside the memory the host maps is the fault the checks prevent.
@@ -1086,7 +1095,6 @@ void simulator_fault_test()
     memory.add(0x2000, {0, 0, 1, 0});
     Draw draw = triangle(3, 1);
     draw.index_type = IndexType::UInt16;
-    draw.max_index = 2;
     state.draws = {draw};
     const VfdStream indexed = decoded(checked_encode(state));
     REQUIRE(!simulate_draw(indexed, 0, memory.memory, 16, &records, &error));
@@ -1109,7 +1117,6 @@ void refusal_test()
         state.index_buffer = {0x2000, 12};
         Draw draw = triangle(6, 1);
         draw.index_type = IndexType::UInt16;
-        draw.max_index = 3;
         state.draws = {draw};
     };
     const auto indirect = [](VertexState& state) {
@@ -1234,17 +1241,12 @@ void refusal_test()
          [&](VertexState& s) { indexed(s); s.draws[0].vertex_count = 9; }, "runs past the index buffer"},
         {"first index past the buffer",
          [&](VertexState& s) { indexed(s); s.draws[0].first_index = 6; }, "runs past the index buffer"},
-        {"max_index over the index type",
-         [&](VertexState& s) { indexed(s); s.draws[0].max_index = 0x10000; },
-         "larger than the index type holds"},
-        {"vertex fetch past the binding",
-         [](VertexState& s) { s.draws[0].base_vertex = 400; }, "fetched past its end"},
-        {"instances fetch past the binding", [&](VertexState& s) { instances(s); },
-         "fetched past its end"},
+        // Fetches past a binding are VFD_VERTEX_BUFFER_SIZE's to clamp, not the CPU's to refuse (W-136 V24).
+        {"vertex fetch past the binding is drawn",
+         [](VertexState& s) { s.draws[0].base_vertex = 400; }, nullptr},
+        {"instances fetch past the binding is drawn", [&](VertexState& s) { instances(s); }, nullptr},
         {"instances that fit are fine",
          [&](VertexState& s) { instances(s); s.draws[0].instance_count = 8; }, nullptr},
-        {"indexed fetch past the binding",
-         [&](VertexState& s) { indexed(s); s.draws[0].max_index = 500; }, "fetched past its end"},
         {"indirect arguments at zero",
          [&](VertexState& s) { indirect(s); s.indirect_args.iova = 0; },
          "indirect arguments are not a range below 2^48"},
@@ -1260,36 +1262,15 @@ void refusal_test()
         {"base inputs on an indirect draw",
          [&](VertexState& s) { indirect(s); s.system_values.base_vertex = true; },
          "CP_DRAW_INDIRECT_MULTI"},
-        {"indirect draw without a vertex bound",
-         [&](VertexState& s) { indirect(s); s.draws[0].vertex_count = 0; }, "the most vertices"},
-        {"indirect indexed draw with a vertex count",
-         [&](VertexState& s) {
-             indirect(s);
-             s.draws[0].index_type = IndexType::UInt16;
-             s.index_buffer = {0x2000, 12};
-             s.draws[0].vertex_count = 4;
-         },
-         "bounds its fetches with max_index"},
-        {"indirect indexed fetch past the binding",
-         [&](VertexState& s) {
-             indirect(s);
-             s.draws[0].index_type = IndexType::UInt16;
-             s.draws[0].vertex_count = 0;
-             s.index_buffer = {0x2000, 12};
-             s.draws[0].max_index = 900;
-         },
-         "fetched past its end"},
-        {"indirect instances past the binding",
-         [&](VertexState& s) { instances(s); indirect(s); s.draws[0].instance_count = 20; },
-         "fetched past its end"},
+        {"indirect draw names no counts",
+         [&](VertexState& s) { indirect(s); s.draws[0].vertex_count = 0; s.draws[0].instance_count = 0; },
+         nullptr},
         {"indirect indexed draw is fine",
          [&](VertexState& s) {
              indirect(s);
              s.draws[0].index_type = IndexType::UInt16;
              s.draws[0].vertex_count = 0;
              s.index_buffer = {0x2000, 12};
-             s.draws[0].max_index = 2;
-             s.draws[0].instance_count = 1;
          },
          nullptr},
     };
@@ -1349,7 +1330,6 @@ void incomplete_primitives_test()
             Draw draw = triangle(case_.count, 1);
             draw.primitive = case_.primitive;
             draw.index_type = IndexType::UInt16;
-            draw.max_index = 5;
             state.draws = {draw};
             const VfdStream stream = decoded(checked_encode(state));
             REQUIRE(stream.draws.size() == 1 && stream.draws[0].indexed);
@@ -1698,13 +1678,7 @@ void fuzz_test()
             if (want.indirect) {
                 indirect = true;
                 draw.args_offset = 16 * d;
-                if (want.indexed) {
-                    want.vertex_base = rng.below(4);
-                    draw.max_index = 4 + want.vertex_base;
-                } else {
-                    want.vertex_base = want.first;
-                    draw.vertex_count = want.count + want.first;
-                }
+                want.vertex_base = want.indexed ? rng.below(4) : want.first;
                 put32(args, 16 * d, want.count);
                 put32(args, 16 * d + 4, want.instances);
                 put32(args, 16 * d + 8, want.indexed ? want.first : want.vertex_base);
@@ -1715,8 +1689,6 @@ void fuzz_test()
                 draw.base_instance = rng.below(3);
                 want.vertex_base = draw.base_vertex;
                 want.instance_base = draw.base_instance;
-                if (want.indexed)
-                    draw.max_index = 4;
             }
             if (want.indexed) {
                 draw.index_type = index_type;
