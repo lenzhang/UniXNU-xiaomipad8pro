@@ -14,6 +14,7 @@
 #include <stdexcept>
 
 #include "RegisterPack.hpp"
+#include "render/DirectStreamState.hpp"
 
 namespace piano::a830::detail {
 
@@ -87,6 +88,14 @@ public:
         return pkt7(opcode, std::span(payload));
     }
 
+    bool words(std::span<const uint32_t> expected)
+    {
+        if (words_.size() < expected.size() || !std::ranges::equal(words_.first(expected.size()), expected))
+            return false;
+        words_ = words_.subspan(expected.size());
+        return true;
+    }
+
     bool reg(fd_reg_pair pair)
     {
         Packet packet{};
@@ -106,15 +115,21 @@ constexpr uint32_t event_word(vgt_event_type event)
     return CP_EVENT_WRITE7_0_EVENT(event);
 }
 
-auto static_compute_registers()
+// tu_init_hw's static block (render/DirectStreamState.hpp), which Turnip writes for compute-only
+// command buffers too: a compute stream starts from the reference's state, not from what the
+// previous client left (TPL1_MODE_CNTL, read by every texture fetch, among it). The compute thread
+// selection follows it again.
+std::vector<uint32_t> compute_stream_state()
 {
-    // Compute state subset of A830's a8xx_base_raw_magic_regs and tu_init_hw.
-    return std::array{
-        SP_UNKNOWN_AB01(A8XX, 0),
-        SP_HLSQ_MODE_CNTL(A8XX, 0),
-        SP_UNKNOWN_AB23(A8XX, 0),
-        SP_UPDATE_CNTL(A8XX, .cs_state = true),
-    };
+    const std::array restore{pm4_pkt7_hdr(CP_THREAD_CONTROL, 1), br_compute};
+    std::vector<uint32_t> words;
+    render::emit_stream_state(words, restore);
+    return words;
+}
+
+auto compute_state_update()
+{
+    return SP_UPDATE_CNTL(A8XX, .cs_state = true);
 }
 
 auto compute_mode()
@@ -508,8 +523,9 @@ std::vector<uint32_t> build_preamble()
     out.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_INVALIDATE7)});
     // Match tu_init_hw: finish the cache event before touching SP state.
     out.pkt7(CP_WAIT_FOR_IDLE, {});
-    for (auto reg : static_compute_registers())
-        out.reg(reg);
+    const auto block = compute_stream_state();
+    words.insert(words.end(), block.begin(), block.end());
+    out.reg(compute_state_update());
     out.pkt7(CP_WAIT_FOR_IDLE, {});
     out.pkt7(CP_SET_DRAW_STATE, {CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS, 0, 0});
     out.pkt7(CP_SET_AMBLE, {0, 0, CP_SET_AMBLE_2_TYPE(PREAMBLE_AMBLE_TYPE)});
@@ -522,11 +538,9 @@ bool validate_preamble(std::span<const uint32_t> words)
     Reader in(words);
     if (!in.pkt7(CP_THREAD_CONTROL, {br_compute}) ||
         !in.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_INVALIDATE7)}) ||
-        !in.pkt7(CP_WAIT_FOR_IDLE, {}))
+        !in.pkt7(CP_WAIT_FOR_IDLE, {}) ||
+        !in.words(compute_stream_state()) || !in.reg(compute_state_update()))
         return false;
-    for (auto reg : static_compute_registers())
-        if (!in.reg(reg))
-            return false;
     return in.pkt7(CP_WAIT_FOR_IDLE, {}) &&
            in.pkt7(CP_SET_DRAW_STATE, {CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS, 0, 0}) &&
            in.pkt7(CP_SET_AMBLE, {0, 0, CP_SET_AMBLE_2_TYPE(PREAMBLE_AMBLE_TYPE)}) &&

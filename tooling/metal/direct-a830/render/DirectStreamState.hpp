@@ -24,9 +24,15 @@
 // stream with the value Turnip writes for such a pipeline. Every entry names
 // the reference line it copies.
 //
-// emit_stream_state() writes the block at the start of every pass's primary
-// IB, before the pass builder's own framing, on both CP threads (tu_init_hw
-// selects CP_SET_THREAD_BOTH first).
+// Turnip runs tu_init_hw for every primary command buffer. Here the block
+// starts every stream that reads its registers: each render pass's primary
+// (build_chunk) and the compute preamble (pm4.cpp build_preamble; compute
+// reads TPL1_MODE_CNTL and the SP mode registers). Blit batches and the
+// staging / UBWC copies run only the 2D engine (CP_BLIT), which reads none of
+// the block's registers; their stream grammar (decode_blit_stream, and the
+// render mock's copy interpreter) admits no other register write. The block goes right after
+// the stream's own thread selection, on both CP threads (tu_init_hw selects
+// CP_SET_THREAD_BOTH first), and the stream's selection is then repeated.
 
 #include <cstddef>
 #include <cstdint>
