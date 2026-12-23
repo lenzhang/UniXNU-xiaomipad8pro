@@ -19,7 +19,8 @@ enum { TunnelMagic = 0x4e544e4c };
 static kern_return_t call(uint32_t method, const void *in, size_t in_size, void *out, size_t out_size)
 {
   const uint32_t header[] = {TunnelMagic, method};
-  alignas(uint64_t) uint8_t buffer[4096];   /* in band: every record of this check fits */
+  /* Up to 4096 bytes IOKit sends it in band, a larger record (SubmitJob only) out of line; one thread, one buffer. */
+  alignas(uint64_t) static uint8_t buffer[8 + NativeAdrenoAbiMaxSubmitJobBytes];
   if (in_size > sizeof buffer - sizeof header) return kIOReturnBadArgument;
   memcpy(buffer, header, sizeof header);
   if (in_size) memcpy(buffer + sizeof header, in, in_size);
@@ -102,6 +103,23 @@ int main(void)
       pending[i % depth] = fence.fence;
     }
   }
+  /* A record over the in-band 4096 bytes travels out of line, and PianoA830 reads it from its structure input descriptor (W-133): the
+   * same IB with its BO named 1000 times (8072 bytes; the kernel folds the repeats). */
+  constexpr uint32_t many = 1000;
+  static uint8_t large[NativeAdrenoAbiSubmitJobBytes(1, 0, many)];
+  const NativeAdrenoAbiSubmitJob largeHead = {1, 0, many, 0, queue.queue, 0, 0, 0};
+  memcpy(large, &largeHead, sizeof largeHead);
+  memcpy(large + sizeof largeHead, &wire.ib, sizeof wire.ib);
+  for (uint32_t i = 0; i < many; ++i)
+    memcpy(large + sizeof largeHead + sizeof wire.ib + 8 * i, &bo.handle, sizeof bo.handle);
+  const uint64_t before = fence.fence;
+  REQUIRE(call(NativeAdrenoMethodSubmitJob, large, sizeof large, &fence, sizeof fence) == KERN_SUCCESS && fence.fence > before,
+          "out-of-line SubmitJob (%zu bytes)", sizeof large);
+  {
+    struct NativeAdrenoAbiWaitFence wait = {fence.fence, 1000000000ull};
+    REQUIRE(call(NativeAdrenoMethodWaitFence, &wait, sizeof wait, NULL, 0) == KERN_SUCCESS, "WaitFence (out of line)");
+  }
+  printf("PASS: out-of-line SubmitJob of %zu bytes (%u pins)\n", sizeof large, many);
   struct NativeAdrenoAbiTimestamp stamp = {};
   REQUIRE(call(NativeAdrenoMethodGetTimestamp, NULL, 0, &stamp, sizeof stamp) == KERN_SUCCESS, "GetTimestamp");
   struct NativeAdrenoAbiStatus status = {};

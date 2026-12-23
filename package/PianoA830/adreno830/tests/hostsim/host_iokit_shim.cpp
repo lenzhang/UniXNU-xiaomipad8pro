@@ -2,6 +2,7 @@
 /* IOKit entry points the Turnip darwin backend uses, answered by the host copy of the kernel stack. Inserted with DYLD_INSERT_LIBRARIES
  * and redirected by dyld interposing. Never built for the tablet. */
 #include "../../NativeAdrenoABI.h"
+#include "../../NativeAdrenoEntry.h"
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
 #include <atomic>
@@ -38,7 +39,7 @@ static kern_return_t translate(int fixture_status) {
 /* Two-level-namespace binding of the Turnip library to the real IOKit is redirected with dyld interposing (the flat-namespace route no longer
  * takes effect on current macOS). The service answers like the tablet: "IOAcceleratorES" needs the v4 plugin open type and only the tunnel through one
  * admitted selector (kAdmitted, deliberately not 0), "NativeAdrenoGpuPublished" is the unrestricted direct form. */
-static const uint32_t kAdmitted = 5, kTunnelMagic = 0x4e544e4c;
+static const uint32_t kAdmitted = 5;   /* the tunnel: NativeAdrenoEntry.h */
 static uint32_t gOpenKind;   /* 1 direct, 2 tunnel only */
 static std::atomic<unsigned> gViewUnmaps{0};
 /* Every other service and connection is the host's own, reached through the real functions (an interposing image's own calls are not
@@ -97,8 +98,23 @@ static kern_return_t shim_IOConnectCallStructMethod(mach_port_t connect,uint32_t
     if(connect!=kConnection)return IOConnectCallStructMethod(connect,selector,in,in_size,out,out_size);
     if(gOpenKind==2) {
         if(selector!=kAdmitted)return kIOReturnNotPermitted;
+        if(!in || in_size<8)return kIOReturnBadArgument;
+        /* IOKit's rule (XNU is_io_connect_method): over 4096 bytes the input travels out of line, and the driver sees a non-NULL
+         * structureInput of size 0 and the bytes in its descriptor; the routing is PianoA830's own (NativeAdrenoEntry.h). */
+        static const unsigned char migInband[4096]={};
+        const bool descriptor=in_size>sizeof migInband;
+        uint32_t method=0;
+        const auto route=NativeAdrenoEntryRouteOf(selector,descriptor?static_cast<const void *>(migInband):in,descriptor?0:in_size,
+            descriptor,&method);
+        if(route==NativeAdrenoRouteOutOfLine) {
+            uint32_t first[2];
+            memcpy(first,in,sizeof first);
+            NativeAdrenoOutOfLineSpan span{};
+            if(NativeAdrenoEntrySpan(selector,in_size,first,&span)!=NativeAdrenoEntryNone)return kIOReturnBadArgument;
+            return dispatch_fixture(span.method,static_cast<const uint8_t *>(in)+span.offset,size_t(span.bytes),out,out_size);
+        }
+        if(route!=NativeAdrenoRouteTunnel && route!=NativeAdrenoRouteProbe)return kIOReturnBadArgument;
         const uint32_t *header=static_cast<const uint32_t *>(in);
-        if(!in || in_size<8 || header[0]!=kTunnelMagic)return kIOReturnBadArgument;
         if(header[1]==0xffffffffu)return KERN_SUCCESS;
         /* HOSTSIM_STALL=<seconds>: the first BoAlloc (the first call vkCreateDevice makes) blocks that long, to exercise the plugin's watchdog. */
         static bool stalled=false;

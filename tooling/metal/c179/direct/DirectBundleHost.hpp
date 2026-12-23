@@ -110,9 +110,14 @@ extern "C" void piano_phase3_host_release_fence();
 extern "C" bool piano_phase3_host_release_waiting_fence();
 extern "C" bool piano_phase3_host_interrupt_fence_wait(int status);
 extern "C" void piano_phase3_host_enable_display_holds();
-// The simulated NativeGopDisplay's hold counters, and the IOKit calls refused for an out-of-line structure input.
-struct DirectHostDisplayHolds { uint64_t taken = 0, ended = 0, failed = 0, outOfLineCalls = 0; };
+// The simulated NativeGopDisplay's hold counters, the IOKit calls whose structure input went out of line (over 4096 B), and those
+// the kernel's entry refused (NativeAdrenoEntrySpan).
+struct DirectHostDisplayHolds { uint64_t taken = 0, ended = 0, failed = 0, outOfLineCalls = 0, outOfLineRefused = 0; };
 extern "C" void piano_phase3_host_display_hold_stats(DirectHostDisplayHolds*);
+// The PianoA830 entry the simulated kernel runs: descriptor (the fixed one, NativeAdrenoEntry.h; the default) or KC 678a9098's,
+// which answered every out-of-line call kIOReturnUnsupported (W-133).
+enum class DirectHostKernelEntry { descriptor, kc678a9098 };
+extern "C" void piano_phase3_host_kernel_entry(DirectHostKernelEntry);
 extern "C" bool piano_phase3_host_swap_fence(uint64_t* fence, uint64_t timeoutMs);
 // As above for a swap submitted at submittedAt (mach time); false also when the swap is dropped.
 extern "C" bool piano_phase3_host_swap_fence_at(uint64_t* fence, uint64_t timeoutMs, uint64_t submittedAt);
