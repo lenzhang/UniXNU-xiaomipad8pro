@@ -49,4 +49,4 @@ The Step 84 KC path gate (clone-kc84.py) names these merges as regular Step 93 e
   - machdep.piano_adreno_submit_entry refusal counters 0;
   - the IFPC boot line;
   - W-081 smoke on pad2;
-  - PianoAne advertises nothing without a helper (also a permanent row in the installed regress set). As root, `sysctl -n machdep.piano_ane_state` shows helper_attached=0, ready=0, published_ane_type=0x0, and `ioreg -p IODeviceTree -l -w0 | grep -c '"ane-type"'` prints 0. Known-positive: the sysctl exists and prints a helper_attached= line.
+  - PianoAne advertises nothing without a helper (also a permanent row in the installed regress set). As root, `sysctl -n machdep.piano_ane_state` shows helper_attached=0, ready=0, published_ane_type=0x0 and calls_forwarded=0 (known-positive: a helper_generation= line; a missing sysctl is a packaging FAIL). `ioreg -p IODeviceTree -l -w0 | grep -c '"ane-type"'` prints 0 (known-positive: the same read counts '"chip-id"' >= 1).
