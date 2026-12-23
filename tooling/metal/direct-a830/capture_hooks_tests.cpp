@@ -459,14 +459,17 @@ void child_chain(const fs::path& spv_path, const fs::path& dir)
     struct Wire final : Transport {
         std::shared_ptr<Transport> io;
         std::vector<NativeAdrenoSubmitCommands> requests;
+        std::vector<uint32_t> pin_counts;   // the header's pin_count of each request
         IOReturn call(unsigned method, const void* in, size_t bytes, void* out, size_t* size) override
         {
             const auto status = io->call(method, in, bytes, out, size);
             NativeAdrenoAbiSubmitJob head{};
             uint64_t pins_offset = 0;
             if (method == NativeAdrenoMethodSubmitJob && status == kIOReturnSuccess &&
-                NativeAdrenoSubmitJobLayout(in, bytes, head, pins_offset))
+                NativeAdrenoSubmitJobLayout(in, bytes, head, pins_offset)) {
                 NativeAdrenoDecodeSubmitJob(in, head, requests.emplace_back());
+                pin_counts.push_back(head.pin_count);
+            }
             return status;
         }
         IOReturn map_cpu(unsigned token, bool coherent, uintptr_t& address, size_t& bytes) override
@@ -508,7 +511,7 @@ void child_chain(const fs::path& spv_path, const fs::path& dir)
     for (size_t i = 0; i < files.size(); ++i) {
         const auto rd = parse_rd_file(files[i]);
         const auto& req = wire->requests[i];
-        CHECK(rd.cmdstreams.size() == 1 && req.buffer_count == 1 && req.pin_count);
+        CHECK(rd.cmdstreams.size() == 1 && req.buffer_count == 1 && wire->pin_counts[i]);
         CHECK(rd.cmdstreams.front().iova == req.buffers[0].iova &&
               rd.cmdstreams.front().dwords * 4 == req.buffers[0].bytes);
         const auto* buffer = rd.find_buffer(imported, 256);
