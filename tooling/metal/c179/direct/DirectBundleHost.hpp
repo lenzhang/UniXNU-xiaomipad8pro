@@ -61,6 +61,11 @@ extern "C" bool dmNotifyLoss();
 extern "C" bool dmNotifyVmLoss();
 extern "C" bool dmReviveVm();
 extern "C" bool dmHoldNextFence();
+// Fault injection for host cases: on the calling thread, let `skip` C++ allocations succeed and
+// throw std::bad_alloc from the next one (skip < 0 disarms). dmAllocationFailureHit answers whether
+// the failure was thrown since the arming, and disarms.
+extern "C" void dmFailAllocationAfter(int skip);
+extern "C" bool dmAllocationFailureHit();
 
 struct DMTrace {
     uint64_t seq, handle, offset, length;
