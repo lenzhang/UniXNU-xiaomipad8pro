@@ -8,6 +8,14 @@
 //   lines   GL_LINES: 4 rows across the target, each one pixel high
 //   strip   GL_LINE_STRIP: the same 4 rows, each a strip of two segments
 //   tri     one triangle over the target (the known positive)
+// Rows of the Mesa raster audit (W-136):
+//   pfixed4 16 points, no gl_PointSize write, GL_PROGRAM_POINT_SIZE off, glPointSize(4): 4 x 4 blocks (the fixed
+//           size Apple's renderer hands a device through the encoder's setPointSize: when it has one)
+//   lfrac   GL_LINES: 4 rows at y = 2.1, 6.3, 10.7, 14.9: a one-pixel line covers the centre 0.4 away, a
+//           half-width line does not
+//   rdiscard GL_RASTERIZER_DISCARD around the triangle: nothing drawn, no GL error (the renderer's pipeline
+//           then has rasterizationEnabled NO)
+//   xfb     transform feedback of 16 points under GL_RASTERIZER_DISCARD: the buffer holds 2i+1, nothing drawn
 // A 16 x 16 RGBA8 target cleared to 0.5 grey; every primitive draws opaque red. The expected
 // coverage is exact: points cover each pixel whose centre lies in their square, every line row is
 // a pixel row whose centres the line crosses (its ends lie outside the viewport), no ties.
@@ -21,7 +29,8 @@
 
 enum { kSide = 16, kPixels = kSide * kSide, kMaxVertices = 16 };
 
-static const char* const kModes[] = {"p1", "p4", "pnone", "pedge", "lines", "strip", "tri"};
+static const char* const kModes[] = {"p1", "p4", "pnone", "pedge", "lines", "strip", "tri",
+                                     "pfixed4", "lfrac", "rdiscard", "xfb"};
 
 static CGLContextObj makeContext(void)
 {
@@ -56,7 +65,7 @@ static GLuint compile(GLenum stage, const char* src)
     return s;
 }
 
-static GLuint linkProgram(const char* vs, const char* fs)
+static GLuint linkProgram(const char* vs, const char* fs, const char* captured)
 {
     GLuint v = compile(GL_VERTEX_SHADER, vs), f = compile(GL_FRAGMENT_SHADER, fs);
     if (!v || !f)
@@ -66,6 +75,8 @@ static GLuint linkProgram(const char* vs, const char* fs)
     glAttachShader(p, f);
     glBindAttribLocation(p, 0, "aPos");
     glBindFragDataLocation(p, 0, "oColor");
+    if (captured)
+        glTransformFeedbackVaryings(p, 1, &captured, GL_INTERLEAVED_ATTRIBS);
     glLinkProgram(p);
     GLint ok = 0;
     glGetProgramiv(p, GL_LINK_STATUS, &ok);
@@ -76,6 +87,8 @@ static const char* kVsSized = "#version 410 core\nin vec2 aPos;\nuniform float u
                               "void main() { gl_Position = vec4(aPos, 0.0, 1.0); gl_PointSize = uSize; }\n";
 static const char* kVsPlain = "#version 410 core\nin vec2 aPos;\n"
                               "void main() { gl_Position = vec4(aPos, 0.0, 1.0); }\n";
+static const char* kVsCapture = "#version 410 core\nin vec2 aPos;\nout float vCaptured;\n"
+                                "void main() { gl_Position = vec4(aPos, 0.0, 1.0); vCaptured = aPos.x * 2.0 + 1.0; }\n";
 static const char* kFsRed = "#version 410 core\nout vec4 oColor;\nvoid main() { oColor = vec4(1.0, 0.0, 0.0, 1.0); }\n";
 
 // Window coordinates (pixels, y up as GL's window space) to clip space.
@@ -101,7 +114,7 @@ int main(int argc, char** argv)
         return 0;
     }
     if (argc != 2 || !known(argv[1])) {
-        fprintf(stderr, "usage: glprims p1|p4|pnone|pedge|lines|strip|tri | --list\n");
+        fprintf(stderr, "usage: glprims p1|p4|pnone|pedge|lines|strip|tri|pfixed4|lfrac|rdiscard|xfb | --list\n");
         return 2;
     }
     const char* mode = argv[1];
@@ -117,8 +130,9 @@ int main(int argc, char** argv)
     memset(want, 0, sizeof want);
     float size = 1.0f;
     const int points = mode[0] == 'p';
-    if (!strcmp(mode, "p1") || !strcmp(mode, "pnone") || !strcmp(mode, "p4")) {
-        const int big = !strcmp(mode, "p4");
+    const int capture = !strcmp(mode, "xfb");
+    if (!strcmp(mode, "p1") || !strcmp(mode, "pnone") || !strcmp(mode, "p4") || !strcmp(mode, "pfixed4")) {
+        const int big = !strcmp(mode, "p4") || !strcmp(mode, "pfixed4");
         size = big ? 4.0f : 1.0f;
         for (unsigned j = 0; j < 4; ++j)
             for (unsigned i = 0; i < 4; ++i) {
@@ -140,6 +154,20 @@ int main(int argc, char** argv)
                     for (unsigned x = 0; x < 2; ++x)
                         want[j ? kSide - 2 + y : y][i ? kSide - 2 + x : x] = 1;
             }
+    } else if (!strcmp(mode, "lfrac")) {
+        const double at[4] = {2.1, 6.3, 10.7, 14.9};
+        for (unsigned j = 0; j < 4; ++j) {
+            put(xy, count++, -1.0, at[j]);
+            put(xy, count++, kSide + 1.0, at[j]);
+            for (unsigned x = 0; x < kSide; ++x)
+                want[(unsigned)at[j]][x] = 1;
+        }
+    } else if (capture) {   // 16 points whose x is i in clip space units; nothing is drawn
+        for (unsigned i = 0; i < kMaxVertices; ++i) {
+            xy[2 * i] = (GLfloat)i;
+            xy[2 * i + 1] = 0.0f;
+        }
+        count = kMaxVertices;
     } else if (!strcmp(mode, "lines") || !strcmp(mode, "strip")) {
         const int strip = !strcmp(mode, "strip");
         for (unsigned j = 0; j < 4; ++j) {
@@ -151,11 +179,11 @@ int main(int argc, char** argv)
             for (unsigned x = 0; x < kSide; ++x)
                 want[4 * j + 2][x] = 1;
         }
-    } else {   // tri: one triangle with the whole target inside it
+    } else {   // tri and rdiscard: one triangle with the whole target inside it
         put(xy, count++, -kSide, -kSide);
         put(xy, count++, 3.0 * kSide, -kSide);
         put(xy, count++, -kSide, 3.0 * kSide);
-        memset(want, 1, sizeof want);
+        memset(want, strcmp(mode, "rdiscard") ? 1 : 0, sizeof want);
     }
 
     GLuint tex = 0, fbo = 0;
@@ -169,8 +197,9 @@ int main(int argc, char** argv)
         printf("glprims mode=%s result=ERROR step=framebuffer\n", mode);
         return 2;
     }
-    const int sized = points && strcmp(mode, "pnone");
-    GLuint program = linkProgram(sized ? kVsSized : kVsPlain, kFsRed);
+    const int sized = points && strcmp(mode, "pnone") && strcmp(mode, "pfixed4");
+    GLuint program = linkProgram(capture ? kVsCapture : sized ? kVsSized : kVsPlain, kFsRed,
+                                 capture ? "vCaptured" : NULL);
     if (!program) {
         printf("glprims mode=%s result=ERROR step=link\n", mode);
         return 2;
@@ -179,6 +208,9 @@ int main(int argc, char** argv)
     if (sized) {
         glUniform1f(glGetUniformLocation(program, "uSize"), size);
         glEnable(GL_PROGRAM_POINT_SIZE);
+    } else if (!strcmp(mode, "pfixed4")) {
+        glDisable(GL_PROGRAM_POINT_SIZE);
+        glPointSize(size);
     }
     GLuint vao = 0, vbo = 0;
     glGenVertexArrays(1, &vao);
@@ -191,15 +223,40 @@ int main(int argc, char** argv)
     glViewport(0, 0, kSide, kSide);
     glClearColor(0.5f, 0.5f, 0.5f, 0.5f);
     glClear(GL_COLOR_BUFFER_BIT);
-    if (points)
+    GLuint feedback = 0;
+    if (capture) {
+        GLfloat poison[kMaxVertices];
+        for (unsigned i = 0; i < kMaxVertices; ++i)
+            poison[i] = -7.0f;
+        glGenBuffers(1, &feedback);
+        glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, feedback);
+        glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, sizeof poison, poison, GL_STATIC_READ);
+        glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, feedback);
+    }
+    if (capture || !strcmp(mode, "rdiscard"))
+        glEnable(GL_RASTERIZER_DISCARD);
+    if (capture) {
+        glBeginTransformFeedback(GL_POINTS);
         glDrawArrays(GL_POINTS, 0, (GLsizei)count);
-    else if (!strcmp(mode, "lines"))
+        glEndTransformFeedback();
+    } else if (points)
+        glDrawArrays(GL_POINTS, 0, (GLsizei)count);
+    else if (!strcmp(mode, "lines") || !strcmp(mode, "lfrac"))
         glDrawArrays(GL_LINES, 0, (GLsizei)count);
     else if (!strcmp(mode, "strip"))
         for (unsigned j = 0; j < 4; ++j)
             glDrawArrays(GL_LINE_STRIP, (GLint)(3 * j), 3);
     else
         glDrawArrays(GL_TRIANGLES, 0, 3);
+    glDisable(GL_RASTERIZER_DISCARD);
+    unsigned captured = 0;
+    if (capture) {
+        GLfloat back[kMaxVertices];
+        memset(back, 0, sizeof back);
+        glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof back, back);
+        for (unsigned i = 0; i < kMaxVertices; ++i)
+            captured += back[i] == (GLfloat)(2 * i + 1);
+    }
 
     unsigned char out[kPixels * 4];
     memset(out, 0x7f, sizeof out);
@@ -220,9 +277,13 @@ int main(int argc, char** argv)
         }
     }
     const char* r = (const char*)glGetString(GL_RENDERER);
-    printf("glprims mode=%s red=%u want=%u wrong=%u result=%s", mode, red, wanted, wrong,
-           err ? "ERROR" : wrong ? "WRONG" : "OK");
-    if (wrong)
+    if (capture && captured != kMaxVertices)
+        ++wrong;
+    printf("glprims mode=%s red=%u want=%u wrong=%u", mode, red, wanted, wrong);
+    if (capture)
+        printf(" captured=%u/%u", captured, (unsigned)kMaxVertices);
+    printf(" result=%s", err ? "ERROR" : wrong ? "WRONG" : "OK");
+    if (wrong && firstWrong < kPixels)
         printf(" first=%u,%u got=%u,%u,%u,%u", firstWrong % kSide, firstWrong / kSide, out[4 * firstWrong],
                out[4 * firstWrong + 1], out[4 * firstWrong + 2], out[4 * firstWrong + 3]);
     printf(" gl=0x%04x renderer=\"%s\"\n", (unsigned)err, r ? r : "?");

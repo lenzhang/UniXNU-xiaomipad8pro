@@ -1,0 +1,25 @@
+mtlraster mode=tri red=256 blue=0 want=256 wrong=0 result=OK
+mtlraster mode=lineh red=64 blue=0 want=64 wrong=0 result=OK
+mtlraster mode=linev red=64 blue=0 want=64 wrong=0 result=OK
+mtlraster mode=lmsaa red=16 blue=0 want=16 wrong=0 row8=255,0,0,255 result=OK
+mtlraster mode=pt4 red=256 blue=0 want=256 wrong=0 result=OK
+mtlraster mode=nofrag written=16/16 untouched=16/16 clear=256/256 result=OK
+mtlraster mode=revdepth depth_red=191 want=191 wrong=0 result=OK
+mtlraster mode=fwddepth depth_red=102 want=102 wrong=0 result=OK
+mtlraster mode=vp1 red=128 blue=0 want=128 wrong=0 result=OK
+mtlraster mode=ampvp red=128 blue=128 want=256 wrong=0 result=OK
+mtlraster mode=tess red=256 blue=0 want=256 wrong=0 result=OK
+mtlraster mode=ratemap supportsRasterizationRateMapWithLayerCount1=YES result=ANSWER
+mtlraster mode=farvp red=0 blue=0 want=0 wrong=0 cb=completed result=OK
+glprims mode=p1 red=16 want=16 wrong=0 result=OK gl=0x0000
+glprims mode=p4 red=256 want=256 wrong=0 result=OK gl=0x0000
+glprims mode=pnone red=16 want=16 wrong=0 result=OK gl=0x0000
+glprims mode=pedge red=16 want=16 wrong=0 result=OK gl=0x0000
+glprims mode=lines red=64 want=64 wrong=0 result=OK gl=0x0000
+glprims mode=strip red=64 want=64 wrong=0 result=OK gl=0x0000
+glprims mode=tri red=256 want=256 wrong=0 result=OK gl=0x0000
+glprims mode=pfixed4 red=256 want=256 wrong=0 result=OK gl=0x0000
+glprims mode=lfrac red=64 want=64 wrong=0 result=OK gl=0x0000
+glprims mode=rdiscard red=0 want=0 wrong=0 result=OK gl=0x0000
+glprims mode=xfb red=0 want=0 wrong=0 captured=16/16 result=OK gl=0x0000
+raster-rows: runs=24 ok=23 answer=1 wrong=0 error=0 crashed=0
