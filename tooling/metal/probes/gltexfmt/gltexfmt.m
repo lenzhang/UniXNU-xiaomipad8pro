@@ -1,14 +1,20 @@
 /* SPDX-License-Identifier: MIT */
 // gltexfmt: one OpenGL texture format through Apple's OpenGL-on-Metal renderer, sampled and checked.
 //
-// Usage: gltexfmt CASE [FILTER [FETCH [UPLOAD]]]     gltexfmt --list
+// Usage: gltexfmt CASE [FILTER [FETCH [UPLOAD]]]     gltexfmt wr     gltexfmt --list
 //   CASE    a texture format (see --list): the GL internal format, client format and type WebRender and
 //           ordinary GL apps use (R8, RG8, RGBA8, BGRA8, R16, RG16, the half and single float formats,
 //           RGBA32I, depth).
 //   FILTER  nearest (default) | linear      GL_TEXTURE_MIN/MAG_FILTER of the texture
-//   FETCH   fetch (default) | sample        texelFetch() or texture() at the texel centres
+//   FETCH   fetch (default) | sample        texelFetch() or texture() at the texel centres, in the fragment shader
+//           vfetch                          texelFetch() in the vertex shader (one point per texel): how
+//                                            WebRender reads its float and integer data textures
 //   UPLOAD  image (default) | sub | pbo     glTexImage2D with data; glTexImage2D(NULL) + glTexSubImage2D;
 //                                            the same from a pixel-unpack buffer (WebRender's uploader)
+//   wr      WebRender's shape instead of one format: two instanced quads whose rectangles and colours the vertex
+//           shader reads from RGBA32F and RGBA32I data textures (units 3, 4, 5, 7, 8, filled from a pixel-unpack
+//           buffer), times an RGBA8 texture (BGRA upload, unit 0) in the fragment shader, sColor1 declared and
+//           unused; checked against the values computed here ("gltexfmt case=wr ... result=...").
 // A 4x4 texture with distinct texel values is drawn into a 4x4 RGBA8 framebuffer object and read back.
 // One line on stdout: "gltexfmt case=.. filter=.. fetch=.. upload=.. result=OK|ZERO|WRONG|ERROR ...".
 // Apple's renderer prints "UNSUPPORTED (log once): ... is unloadable ..." on stderr when it binds its
@@ -90,8 +96,190 @@ static GLuint compile(GLenum stage, const char* source)
 
 static int usage(void)
 {
-    fprintf(stderr, "usage: gltexfmt CASE [nearest|linear [fetch|sample [image|sub|pbo]]] | --list\n");
+    fprintf(stderr, "usage: gltexfmt CASE [nearest|linear [fetch|sample|vfetch [image|sub|pbo]]] | wr | --list\n");
     return 2;
+}
+
+static CGLContextObj makeContext(void)
+{
+    CGLPixelFormatAttribute attributes[] = {kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_GL4_Core,
+                                            kCGLPFAAccelerated, kCGLPFANoRecovery, (CGLPixelFormatAttribute)0};
+    CGLPixelFormatObj pixelFormat = NULL;
+    GLint screens = 0;
+    if (CGLChoosePixelFormat(attributes, &pixelFormat, &screens) != kCGLNoError || !pixelFormat) {
+        fprintf(stderr, "gltexfmt: no accelerated GL 4 core pixel format\n");
+        return NULL;
+    }
+    CGLContextObj context = NULL;
+    if (CGLCreateContext(pixelFormat, NULL, &context) != kCGLNoError || !context) {
+        fprintf(stderr, "gltexfmt: CGLCreateContext failed\n");
+        context = NULL;
+    }
+    CGLDestroyPixelFormat(pixelFormat);
+    if (context)
+        CGLSetCurrentContext(context);
+    return context;
+}
+
+// The 4x4 RGBA8 target, bound as the draw framebuffer; 0 when it is not complete.
+static GLuint makeTarget(void)
+{
+    GLuint target = 0, fbo = 0;
+    glActiveTexture(GL_TEXTURE0);
+    glGenTextures(1, &target);
+    glBindTexture(GL_TEXTURE_2D, target);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kSide, kSide, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    return glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE ? fbo : 0;
+}
+
+static GLuint linkProgram(const char* vs, const char* fs)
+{
+    GLuint vertex = compile(GL_VERTEX_SHADER, vs), fragment = compile(GL_FRAGMENT_SHADER, fs);
+    if (!vertex || !fragment)
+        return 0;
+    GLuint program = glCreateProgram();
+    glAttachShader(program, vertex);
+    glAttachShader(program, fragment);
+    glBindFragDataLocation(program, 0, "oColor");
+    glLinkProgram(program);
+    GLint linked = 0;
+    glGetProgramiv(program, GL_LINK_STATUS, &linked);
+    return linked ? program : 0;
+}
+
+// A WebRender data texture: storage first, then the texels from a pixel-unpack buffer (WebRender's uploader).
+static void dataTexture(GLenum unit, GLenum internal, GLenum format, GLenum type, const void* texels, GLsizei width)
+{
+    GLuint texture = 0, pbo = 0;
+    glGenTextures(1, &texture);
+    glActiveTexture(unit);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, (GLint)internal, width, 1, 0, format, type, NULL);
+    glGenBuffers(1, &pbo);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
+    glBufferData(GL_PIXEL_UNPACK_BUFFER, width * 16, texels, GL_STREAM_DRAW);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, 1, format, type, NULL);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+}
+
+static void bindSampler(GLuint program, const char* name, GLint unit)
+{
+    const GLint location = glGetUniformLocation(program, name);
+    if (location >= 0)
+        glUniform1i(location, unit);
+}
+
+// gltexfmt wr: WebRender's brush shape (see the usage above). Instance i draws the half i of the target (left,
+// right) in colour i of the GPU cache times texel (x & 1, y & 1) of the colour texture.
+static int runWebRender(void)
+{
+    CGLContextObj context = makeContext();
+    if (!context)
+        return 2;
+    if (!makeTarget()) {
+        printf("gltexfmt case=wr result=ERROR step=framebuffer\n");
+        return 2;
+    }
+    const float rects[8] = {-1, -1, 0, 1, 0, -1, 1, 1};
+    float colours[8];
+    for (unsigned i = 0; i < 8; ++i)
+        colours[i] = (float)want8(i, 1) / 255.0f;
+    const float transform[4] = {1, 1, 0, 0}, task[4] = {0, 0, 0, 0};
+    const int32_t headers[8] = {0, 0, 0, 0, 1, 1, 0, 0}; // rect, colour, transform, task of each instance
+    uint8_t bgra[16];
+    for (unsigned t = 0; t < 4; ++t)
+        for (unsigned ch = 0; ch < 4; ++ch)
+            bgra[t * 4 + ch] = (uint8_t)want8(t, ch);
+    dataTexture(GL_TEXTURE3, GL_RGBA32F, GL_RGBA, GL_FLOAT, colours, 2);
+    dataTexture(GL_TEXTURE4, GL_RGBA32F, GL_RGBA, GL_FLOAT, transform, 1);
+    dataTexture(GL_TEXTURE5, GL_RGBA32F, GL_RGBA, GL_FLOAT, task, 1);
+    dataTexture(GL_TEXTURE7, GL_RGBA32F, GL_RGBA, GL_FLOAT, rects, 2);
+    dataTexture(GL_TEXTURE8, GL_RGBA32I, GL_RGBA_INTEGER, GL_INT, headers, 2);
+    // The colour texture: 2x2 BGRA8 the way WebRender uploads it (internal RGBA8, BGRA, 8_8_8_8_REV).
+    GLuint colour = 0;
+    glGenTextures(1, &colour);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, colour);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 2, 0, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, bgra);
+    const char* vs = "#version 150\n"
+        "uniform sampler2D sGpuCache; uniform sampler2D sTransformPalette; uniform sampler2D sRenderTasks;\n"
+        "uniform sampler2D sPrimitiveHeadersF; uniform isampler2D sPrimitiveHeadersI;\n"
+        "flat out vec4 vColor;\n"
+        "void main() { ivec4 h = texelFetch(sPrimitiveHeadersI, ivec2(gl_InstanceID, 0), 0);\n"
+        "  vec4 rect = texelFetch(sPrimitiveHeadersF, ivec2(h.x, 0), 0);\n"
+        "  vColor = texelFetch(sGpuCache, ivec2(h.y, 0), 0);\n"
+        "  vec4 t = texelFetch(sTransformPalette, ivec2(h.z, 0), 0);\n"
+        "  vec4 task = texelFetch(sRenderTasks, ivec2(h.w, 0), 0);\n"
+        "  vec2 corner = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));\n"
+        "  gl_Position = vec4(mix(rect.xy, rect.zw, corner) * t.xy + task.xy, 0.0, 1.0); }\n";
+    const char* fs = "#version 150\n"
+        "uniform sampler2D sColor0; uniform sampler2D sColor1;\n"
+        "flat in vec4 vColor; out vec4 oColor;\n"
+        "void main() { oColor = texelFetch(sColor0, ivec2(gl_FragCoord.xy) & 1, 0) * vColor; }\n";
+    const GLuint program = linkProgram(vs, fs);
+    if (!program) {
+        printf("gltexfmt case=wr result=ERROR step=link\n");
+        return 2;
+    }
+    glUseProgram(program);
+    bindSampler(program, "sColor0", 0);
+    bindSampler(program, "sColor1", 1);
+    bindSampler(program, "sGpuCache", 3);
+    bindSampler(program, "sTransformPalette", 4);
+    bindSampler(program, "sRenderTasks", 5);
+    bindSampler(program, "sPrimitiveHeadersF", 7);
+    bindSampler(program, "sPrimitiveHeadersI", 8);
+    GLuint vao = 0;
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glViewport(0, 0, kSide, kSide);
+    glClearColor(0.5f, 0.5f, 0.5f, 0.5f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, 2);
+    unsigned char out[kTexels * 4];
+    memset(out, 0x7f, sizeof out);
+    glReadPixels(0, 0, kSide, kSide, GL_RGBA, GL_UNSIGNED_BYTE, out);
+    const GLenum error = glGetError();
+    unsigned bad = 0, zero = 0, first = kTexels, expect[kTexels * 4];
+    for (unsigned i = 0; i < kTexels; ++i) {
+        const unsigned x = i % kSide, y = i / kSide, instance = x >= kSide / 2, texel = (y & 1) * 2 + (x & 1);
+        int texelBad = 0, texelZero = 1;
+        for (unsigned ch = 0; ch < 4; ++ch) {
+            // BGRA bytes B, G, R, A: channel ch of the texture is byte (ch == 3 ? 3 : 2 - ch).
+            const unsigned t = want8(texel, ch == 3 ? 3 : 2 - ch), c = want8(instance * 4 + ch, 1);
+            expect[i * 4 + ch] = (t * c + 127) / 255;
+            const int d = (int)out[i * 4 + ch] - (int)expect[i * 4 + ch];
+            if (d > 1 || d < -1)
+                texelBad = 1;
+            if (out[i * 4 + ch] != 0 && !(ch == 3 && out[i * 4 + ch] == 255))
+                texelZero = 0;
+        }
+        bad += (unsigned)texelBad;
+        zero += (unsigned)(texelBad && texelZero);
+        if (texelBad && first == kTexels)
+            first = i;
+    }
+    const char* result = error != GL_NO_ERROR ? "ERROR" : !bad ? "OK" : zero == kTexels ? "ZERO" : "WRONG";
+    const char* renderer = (const char*)glGetString(GL_RENDERER);
+    printf("gltexfmt case=wr result=%s bad=%u/%u", result, bad, (unsigned)kTexels);
+    if (first < kTexels)
+        printf(" texel=%u got=%u,%u,%u,%u want=%u,%u,%u,%u", first, out[first * 4], out[first * 4 + 1],
+               out[first * 4 + 2], out[first * 4 + 3], expect[first * 4], expect[first * 4 + 1], expect[first * 4 + 2],
+               expect[first * 4 + 3]);
+    printf(" gl=0x%04x renderer=\"%s\"\n", error, renderer ? renderer : "?");
+    CGLSetCurrentContext(NULL);
+    CGLDestroyContext(context);
+    return !strcmp(result, "OK") ? 0 : !strcmp(result, "ERROR") ? 2 : 1;
 }
 
 int main(int argc, char** argv)
@@ -103,6 +291,8 @@ int main(int argc, char** argv)
             printf("%s\n", cases[i].name);
         return 0;
     }
+    if (!strcmp(argv[1], "wr"))
+        return runWebRender();
     const Case* c = NULL;
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i)
         if (!strcmp(argv[1], cases[i].name))
@@ -111,27 +301,15 @@ int main(int argc, char** argv)
     const char* fetch = argc > 3 ? argv[3] : "fetch";
     const char* upload = argc > 4 ? argv[4] : "image";
     if (!c || (strcmp(filter, "nearest") && strcmp(filter, "linear")) ||
-        (strcmp(fetch, "fetch") && strcmp(fetch, "sample")) ||
+        (strcmp(fetch, "fetch") && strcmp(fetch, "sample") && strcmp(fetch, "vfetch")) ||
         (strcmp(upload, "image") && strcmp(upload, "sub") && strcmp(upload, "pbo")))
         return usage();
     if (c->kind == kInt32 && !strcmp(filter, "linear"))
         filter = "nearest"; // integer textures are never filtered
 
-    CGLPixelFormatAttribute attributes[] = {kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_GL4_Core,
-                                            kCGLPFAAccelerated, kCGLPFANoRecovery, (CGLPixelFormatAttribute)0};
-    CGLPixelFormatObj pixelFormat = NULL;
-    GLint screens = 0;
-    if (CGLChoosePixelFormat(attributes, &pixelFormat, &screens) != kCGLNoError || !pixelFormat) {
-        fprintf(stderr, "gltexfmt: no accelerated GL 4 core pixel format\n");
+    CGLContextObj context = makeContext();
+    if (!context)
         return 2;
-    }
-    CGLContextObj context = NULL;
-    if (CGLCreateContext(pixelFormat, NULL, &context) != kCGLNoError || !context) {
-        fprintf(stderr, "gltexfmt: CGLCreateContext failed\n");
-        return 2;
-    }
-    CGLDestroyPixelFormat(pixelFormat);
-    CGLSetCurrentContext(context);
 
     // The source texture.
     unsigned char bytes[kTexels * 4 * 4];
@@ -187,45 +365,49 @@ int main(int argc, char** argv)
     }
 
     // The target: 4x4 RGBA8.
-    GLuint target = 0, fbo = 0;
-    glActiveTexture(GL_TEXTURE0);
-    glGenTextures(1, &target);
-    glBindTexture(GL_TEXTURE_2D, target);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kSide, kSide, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-    glGenFramebuffers(1, &fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
-    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+    if (!makeTarget()) {
         printf("gltexfmt case=%s result=ERROR step=framebuffer\n", c->name);
         return 2;
     }
 
-    const char* vs = "#version 410 core\n"
-                     "void main() { vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n"
-                     "  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }\n";
-    char fs[1024];
     const int integer = c->kind == kInt32;
-    snprintf(fs, sizeof fs,
-             "#version 410 core\n"
-             "uniform %s sTex;\n"
-             "out vec4 oColor;\n"
-             "void main() { ivec2 p = ivec2(gl_FragCoord.xy);\n"
-             "  %s v = %s;\n"
-             "  oColor = %s; }\n",
-             integer ? "isampler2D" : "sampler2D", integer ? "ivec4" : "vec4",
-             !strcmp(fetch, "fetch") ? "texelFetch(sTex, p, 0)" : "texture(sTex, (vec2(p) + 0.5) / 4.0)",
-             integer ? "vec4(v) / 255.0" : "v");
-    GLuint vertex = compile(GL_VERTEX_SHADER, vs), fragment = compile(GL_FRAGMENT_SHADER, fs);
-    if (!vertex || !fragment)
-        return 2;
-    GLuint program = glCreateProgram();
-    glAttachShader(program, vertex);
-    glAttachShader(program, fragment);
-    glBindFragDataLocation(program, 0, "oColor");
-    glLinkProgram(program);
-    GLint linked = 0;
-    glGetProgramiv(program, GL_LINK_STATUS, &linked);
-    if (!linked) {
+    const int vertexFetch = !strcmp(fetch, "vfetch");
+    char vs[1024], fs[1024];
+    if (vertexFetch) {
+        // One point per texel at its pixel centre; the vertex shader reads the texel, the fragment shader
+        // writes what the vertex shader passed on.
+        snprintf(vs, sizeof vs,
+                 "#version 410 core\n"
+                 "uniform %s sTex;\n"
+                 "flat out vec4 vColor;\n"
+                 "void main() { ivec2 p = ivec2(gl_VertexID & 3, gl_VertexID >> 2);\n"
+                 "  %s v = texelFetch(sTex, p, 0);\n"
+                 "  vColor = %s;\n"
+                 "  gl_Position = vec4((vec2(p) + 0.5) * 0.5 - 1.0, 0.0, 1.0); gl_PointSize = 1.0; }\n",
+                 integer ? "isampler2D" : "sampler2D", integer ? "ivec4" : "vec4", integer ? "vec4(v) / 255.0" : "v");
+        snprintf(fs, sizeof fs,
+                 "#version 410 core\n"
+                 "flat in vec4 vColor;\n"
+                 "out vec4 oColor;\n"
+                 "void main() { oColor = vColor; }\n");
+    } else {
+        snprintf(vs, sizeof vs,
+                 "#version 410 core\n"
+                 "void main() { vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n"
+                 "  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }\n");
+        snprintf(fs, sizeof fs,
+                 "#version 410 core\n"
+                 "uniform %s sTex;\n"
+                 "out vec4 oColor;\n"
+                 "void main() { ivec2 p = ivec2(gl_FragCoord.xy);\n"
+                 "  %s v = %s;\n"
+                 "  oColor = %s; }\n",
+                 integer ? "isampler2D" : "sampler2D", integer ? "ivec4" : "vec4",
+                 !strcmp(fetch, "fetch") ? "texelFetch(sTex, p, 0)" : "texture(sTex, (vec2(p) + 0.5) / 4.0)",
+                 integer ? "vec4(v) / 255.0" : "v");
+    }
+    const GLuint program = linkProgram(vs, fs);
+    if (!program) {
         printf("gltexfmt case=%s result=ERROR step=link\n", c->name);
         return 2;
     }
@@ -237,7 +419,12 @@ int main(int argc, char** argv)
     glViewport(0, 0, kSide, kSide);
     glClearColor(0.5f, 0.5f, 0.5f, 0.5f); // neither the zero texture nor any expected texel
     glClear(GL_COLOR_BUFFER_BIT);
-    glDrawArrays(GL_TRIANGLES, 0, 3);
+    if (vertexFetch) {
+        glEnable(GL_PROGRAM_POINT_SIZE);
+        glDrawArrays(GL_POINTS, 0, kTexels);
+    } else {
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
     unsigned char out[kTexels * 4];
     memset(out, 0x7f, sizeof out);
     glReadPixels(0, 0, kSide, kSide, GL_RGBA, GL_UNSIGNED_BYTE, out);

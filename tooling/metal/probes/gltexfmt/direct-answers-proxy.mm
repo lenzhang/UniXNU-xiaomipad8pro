@@ -10,11 +10,15 @@
 //   GLTEXFMT_ANSWERS  = direct (default) : the other capability answers of DirectDevice.inc
 //                     = real              : forward them too (only the family answer differs)
 //   GLTEXFMT_TRACE=1  : print each forwarded selector once (to see what the renderer asks)
+//   GLTEXFMT_REFLECT=1: print the real device's reflection of each render pipeline the renderer builds (the
+//                       texture and sampler arguments per stage and the GL plugin return data), the answers
+//                       the renderer's processReflection maps to GL texture units
 // Build: build-gltexfmt.sh. Never shipped; the tablet runs gltexfmt against the real Direct device.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 #include <mutex>
 #include <set>
@@ -43,7 +47,64 @@ static bool directAnswers()
 }
 @end
 
+static NSString* pluginReturn(MTLRenderPipelineReflection* reflection, SEL selector)
+{
+    if (![reflection respondsToSelector:selector])
+        return @"(no selector)";
+    NSData* data = ((NSData * (*)(id, SEL)) objc_msgSend)(reflection, selector);
+    if (!data)
+        return @"nil";
+    id plist = [NSPropertyListSerialization propertyListWithData:data options:0 format:nil error:nil];
+    NSString* text = plist ? [plist description] : [NSString stringWithFormat:@"(%zu bytes, not a plist)", data.length];
+    return [[text componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
+        componentsJoinedByString:@""];
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+static void printArguments(const char* stage, NSArray<MTLArgument*>* arguments)
+{
+    for (MTLArgument* a in arguments) {
+        if (a.type == MTLArgumentTypeTexture)
+            fprintf(stderr, "gltexfmt-reflect: %s texture name=%s index=%lu active=%d textureDataType=%lu depth=%d\n",
+                    stage, a.name.UTF8String, (unsigned long)a.index, a.isActive, (unsigned long)a.textureDataType,
+                    a.isDepthTexture);
+        else if (a.type == MTLArgumentTypeSampler)
+            fprintf(stderr, "gltexfmt-reflect: %s sampler name=%s index=%lu active=%d\n", stage, a.name.UTF8String,
+                    (unsigned long)a.index, a.isActive);
+        else if (a.type == MTLArgumentTypeBuffer)
+            fprintf(stderr, "gltexfmt-reflect: %s buffer name=%s index=%lu active=%d dataType=%lu\n", stage,
+                    a.name.UTF8String, (unsigned long)a.index, a.isActive, (unsigned long)a.bufferDataType);
+    }
+}
+#pragma clang diagnostic pop
+
 @implementation GLTexDirectAnswers
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor*)descriptor
+                                                           options:(MTLPipelineOption)options
+                                                        reflection:(MTLAutoreleasedRenderPipelineReflection*)reflection
+                                                             error:(NSError**)error
+{
+    id<MTLRenderPipelineState> state = [real newRenderPipelineStateWithDescriptor:descriptor
+                                                                          options:options
+                                                                       reflection:reflection
+                                                                            error:error];
+    if (getenv("GLTEXFMT_REFLECT") && reflection && *reflection) {
+        MTLRenderPipelineReflection* r = *reflection;
+        fprintf(stderr, "gltexfmt-reflect: pipeline vertex=%s fragment=%s\n", descriptor.vertexFunction.name.UTF8String,
+                descriptor.fragmentFunction.name.UTF8String);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        printArguments("vertex", r.vertexArguments);
+        printArguments("fragment", r.fragmentArguments);
+#pragma clang diagnostic pop
+        fprintf(stderr, "gltexfmt-reflect: vertexPluginReturnData=%s\n",
+                pluginReturn(r, NSSelectorFromString(@"vertexPluginReturnData")).UTF8String);
+        fprintf(stderr, "gltexfmt-reflect: fragmentPluginReturnData=%s\n",
+                pluginReturn(r, NSSelectorFromString(@"fragmentPluginReturnData")).UTF8String);
+    }
+    return state;
+}
 - (BOOL)supportsFamily:(MTLGPUFamily)family
 {
     switch (familiesMode()) {
