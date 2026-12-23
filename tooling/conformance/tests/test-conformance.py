@@ -176,6 +176,29 @@ class GtestRuns(Base):
             lock.rmdir()
 
 
+    def test_6_candidate_push(self):
+        """--candidate pushes only the bundle and the interposer (not their folders) and sets the redirect env."""
+        src = self.tmp / 'cand-src'
+        macos = src / 'NativeAdrenoMetal.bundle' / 'Contents' / 'MacOS'
+        macos.mkdir(parents=True)
+        (src / 'unrelated.bin').write_bytes(b'x' * 1000)
+        (src / 'c.c').write_text('int who(void) { return 2; }\n')
+        subprocess.run(['clang', '-dynamiclib', str(src / 'c.c'), '-o', str(macos / 'NativeAdrenoMetal')], check=True)
+        subprocess.run(['clang', '-dynamiclib', str(TOOL / 'redirect' / 'redirect_nam.c'), '-o', str(src / 'redirect_nam.dylib')],
+                       check=True)
+        d, root = self.tmp / 'cand', self.tmp / 'padroot7'
+        self.cli('run', '--suite', self.spec_path, '--target', 'pad7', '--run-dir', d, '--bin-root', self.tmp / 'bin',
+                 '--pad-root', root, '--no-busy-check', '--no-log', '--filter=Fake.Pass1*',
+                 '--candidate', src / 'NativeAdrenoMetal.bundle', '--redirect-dylib', src / 'redirect_nam.dylib', check=0)
+        self.assertTrue((root / 'bin/_cand/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal').is_file())
+        self.assertTrue((root / 'bin/_redirect/redirect_nam.dylib').is_file())
+        self.assertFalse((root / 'bin/_cand/unrelated.bin').exists())
+        self.assertFalse((root / 'bin/_redirect/unrelated.bin').exists())
+        env = json.loads((d / 'run.json').read_text())['env']
+        self.assertTrue(env['DYLD_INSERT_LIBRARIES'].endswith('/bin/_redirect/redirect_nam.dylib'))
+        self.assertTrue(env['PIANO_ALT_NAM_EXEC'].endswith('/bin/_cand/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal'))
+        self.assertEqual(self.results(d)['Fake.Pass1/Metal_GPU']['status'], 'pass')
+
 class OtherKinds(Base):
     def test_percase(self):
         spec = {'name': 'fake-percase', 'kind': 'percase', 'bundle': 'fake', 'program': 'fake_suite', 'list_file': 'cases.tsv',

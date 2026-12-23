@@ -33,6 +33,7 @@ counters() {  # one "== name" block per GPU counter; "absent" where the kernel h
 }
 guipids() { echo "ws=$(/usr/bin/pgrep -x WindowServer | /usr/bin/head -1) dock=$(/usr/bin/pgrep -x Dock | /usr/bin/head -1) finder=$(/usr/bin/pgrep -x Finder | /usr/bin/head -1) ws_ips=$(/bin/ls /Library/Logs/DiagnosticReports 2>/dev/null | /usr/bin/grep -c '^WindowServer.*\.ips$')"; }
 safe() { [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]] || die "bad name '$1'"; }
+safesub() { [[ "$1" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)?$ && ! "$1" =~ (^|/)\.\.?(/|$) ]] || die "bad path '$1'"; }
 fsize() { local s=0 f; for f in "$@"; do [ -f "$f" ] && s=$((s + $(/usr/bin/stat -f %z "$f"))); done; echo $s; }
 
 # watch OUT ERR STALL TOTAL argv...: runs argv in its own process group; sets RC and WD ("" | stall | total)
@@ -147,7 +148,7 @@ fetch)
   /usr/bin/tar cf - $(/bin/ls -d "$SHARD".* 2>/dev/null)
   ;;
 sums)
-  ROOT=${1:?} SUB=${2:?}; safe "$SUB"
+  ROOT=${1:?} SUB=${2:?}; safesub "$SUB"
   cd "$ROOT/bin/$SUB" 2>/dev/null || { echo "SUMS-NONE"; exit 0; }
   /usr/bin/find . -type f ! -name '.*' | /usr/bin/sort | while read -r f; do /usr/bin/shasum -a 256 "$f"; done
   echo "SUMS-END"

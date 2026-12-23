@@ -396,8 +396,11 @@ class SshTarget(Target):
     def prepare(self, suite, bin_root, extra=None):
         self.push_file(PADSIDE, f'{self.root}/padside.sh')
         self.push_dir(Path(bin_root, suite.bundle), suite.bundle)
-        for local, sub in (extra or []):
-            self.push_dir(local, sub)
+        for local, sub in (extra or []):  # a directory is mirrored into bin/SUB, a single file goes to bin/SUB/NAME
+            if Path(local).is_dir():
+                self.push_dir(local, sub)
+            else:
+                self.push_file(local, f'{self.root}/bin/{sub}/{Path(local).name}')
 
     def bindir(self, suite, bin_root):
         return suite.bundle
@@ -742,7 +745,7 @@ def cmd_run(args):
         if not (cand / 'Contents/MacOS/NativeAdrenoMetal').is_file() or not redirect.is_file():
             raise SystemExit('--candidate needs NativeAdrenoMetal.bundle and --redirect-dylib')
         if target.remote:
-            extra = [(cand.parent, '_cand'), (redirect.parent, '_redirect')]
+            extra = [(cand, f'_cand/{cand.name}'), (redirect, '_redirect')]
             base = f'{target.root}/bin'
             env['DYLD_INSERT_LIBRARIES'] = f'{base}/_redirect/{redirect.name}'
             env['PIANO_ALT_NAM_EXEC'] = f'{base}/_cand/{cand.name}/Contents/MacOS/NativeAdrenoMetal'
