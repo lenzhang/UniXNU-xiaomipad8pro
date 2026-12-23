@@ -57,8 +57,22 @@ struct NativeRouter {
   uint32_t reports = 0, downs = 0, ups = 0, cancels = 0, palms = 0, full = 0, maxFingers = 0;
 };
 
+// Whose doing a report is, for the user-activity tickle (PianoHidActivity.h; W-186). driver: a cancel, or the lift NativeDelivery sends
+// after a refused report: delivered, never activity. finger: a frame of the glass. moveX, moveY: kActivityMovePx in the report's units,
+// the distance a contact goes before its movement counts.
+// 64 px is 4.7 mm. The sensor's own noise is far below it (a finger at rest stays within 3 px in the matrix model, touch_host.cpp, and
+// TouchTrack.h holds changes up to 2 px back). What sets it is the finger: holds of 700 to 1050 ms on the tablet ended 20 to 52 px from
+// where they landed (attend1, docs/drivers/touch.md), on electrodes 53 px apart.
+enum class NativeOrigin : uint8_t { driver, finger };
+constexpr int32_t kActivityMovePx = 64;
+struct NativeSource {
+  NativeOrigin origin = NativeOrigin::driver;
+  int32_t moveX = 0, moveY = 0;
+};
+
 constexpr unsigned kNativeMaxReports = 2, kNativeMaxNotes = 3 * kScreenSlots;
 struct NativeOut {
+  NativeSource source;         // of every report in it
   unsigned count = 0;          // reports to send, in order
   uint8_t report[kNativeMaxReports][kScreenReportBytes];
   unsigned noteCount = 0;
@@ -209,6 +223,8 @@ inline void nativeUpdate(NativeRouter &r, const NativeContact *c, unsigned n, in
   unsigned touching = 0;
   for (const NativeSlotRec &k : r.slot) touching += k.state == NativeSlotState::touching;
   if (touching > r.maxFingers) r.maxFingers = touching;
+  o.source = {NativeOrigin::finger, screenScale(kActivityMovePx, r.panelAxes ? panelW : w),
+              screenScale(kActivityMovePx, r.panelAxes ? panelH : h)};
   if (send) detail::emit(r, o, out);
 }
 
@@ -247,6 +263,7 @@ inline void nativeTrackFrame(NativeRouter &r, const Tracker &tr, uint32_t rotati
 
 // If a submission fails, the receiver may still have its previous contacts. Send an explicit lift for the union of those slots
 // and the attempted slots before submitting another frame. This also covers failure of the final lift during sleep or at idle.
+// Send: bool(const uint8_t *report, const NativeSource &source), true when macOS took it.
 struct NativeDelivery {
   ScreenSlot slots[kScreenSlots] = {};
   bool retry = false;
@@ -256,7 +273,7 @@ struct NativeDelivery {
     if (!retry) return true;
     uint8_t bytes[kScreenReportBytes];
     screenReport(slots, bytes);
-    if (!send(bytes)) return false;
+    if (!send(bytes, NativeSource{})) return false;
     retry = false;
     for (ScreenSlot &slot : slots) slot = {};
     return true;
@@ -267,7 +284,7 @@ struct NativeDelivery {
     if (!flush(send)) return;
     for (unsigned i = 0; i < out.count; ++i) {
       const uint8_t *bytes = out.report[i];
-      const bool accepted = send(bytes);
+      const bool accepted = send(bytes, out.source);
       for (unsigned s = 0; s < kScreenSlots; ++s) {
         const uint8_t *p = bytes + 1 + s * kScreenSlotBytes;
         if (accepted && !(p[0] & kSlotTip)) slots[s] = {};

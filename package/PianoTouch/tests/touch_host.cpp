@@ -4,7 +4,7 @@
 //     reads with the dummy byte, the engine and bootloader resets, the trim ID on one of the three hw-register tables, ENB_CASC,
 //     auto copy, the hardware CRC check at BOOT_RDY over what reached its SRAM, the reset and calibration states, host commands,
 //     poll info, firmware info, THP frames with their checksum), over a whole-transfer bus (the GENI engine's shape) and over
-//     Se2Bus.h's SPI by hand driving a bit-level model of the same chip;
+//     TouchSpiTiming.h's SPI by hand driving a bit-level model of the same chip;
 //   - the image parser on synthetic images (with and without a cascaded second header) and, when given, on the real images: every
 //     partition downloaded into the model must pass the model's CRC check (byte-exact SRAM contents); nothing of an image is printed;
 //   - TouchMatrix.h on synthetic frames (type lock, median reference, line noise, centroid, Y flip, release) and the tip debounce;
@@ -218,11 +218,24 @@ struct BitSlave {
   }
 };
 BitSlave *gSlave;
-const PinIo kSlaveIo = {nullptr, [](void *, bool h) { gSlave->mosi = h; }, [](void *, bool h) { gSlave->setClk(h); },
-                        [](void *, bool h) { gSlave->setCs(h); }, [](void *) { return gSlave->misoLevel(); }, [](void *, unsigned) {}};
+#include "TouchSpiTiming.h"
+struct touch_spi {};
+static inline void touch_spi_set(touch_spi *, touch_spi_pin pin, int high)
+{
+  if (pin == TOUCH_SPI_MOSI) gSlave->mosi = high;
+  if (pin == TOUCH_SPI_CLK) gSlave->setClk(high);
+  if (pin == TOUCH_SPI_CS) gSlave->setCs(high);
+}
+static inline uint32_t touch_spi_get(touch_spi *, touch_spi_pin) { return gSlave->misoLevel(); }
+static inline void touch_spi_barrier(touch_spi *) {}
+static inline void touch_spi_pace(touch_spi *) {}
+static inline void touch_spi_pace_queued(touch_spi *) {}
+static inline void touch_spi_pace_loaded(touch_spi *, uint32_t) {}
+static inline void touch_delay_us(unsigned) {}
 int bitXfer(void *, const uint8_t *tx, uint8_t *rx, uint32_t len)
 {
-  bitSpiTransfer(kSlaveIo, tx, rx, len);
+  touch_spi bus;
+  touch_spi_transfer(&bus, tx, rx, len);
   return 0;
 }
 
@@ -349,8 +362,8 @@ void testBringUpBytes()
     CHECK(identify(r.c) == kOk && download(r.c, im, fw.data(), uint32_t(fw.size())) == kOk);
     CHECK(start(r.c, true, 2) == kOk && r.c.stylusRc == kErrTimeout && r.c.baselineRc == kErrTimeout && r.c.modeRc == kErrTimeout &&
           r.m.hostCmds.size() == 15);
-    CHECK(start(r.c, false, 0x10000, false) == kOk && r.c.stylusRc == 1 && r.c.baselineRc == 1 && r.c.modeRc == 1 &&
-          r.m.hostCmds.size() == 15);
+    CHECK(start(r.c, false, 0x10000) == kOk && r.c.stylusRc == kErrTimeout && r.c.baselineRc == 1 && r.c.modeRc == 1 &&
+          r.m.hostCmds.size() == 20);
   }
   // No controller: the trim never matches.
   {
@@ -381,6 +394,15 @@ void testBringUpBytes()
     CHECK(download(r.c, im, fw.data(), uint32_t(fw.size())) == kOk && start(r.c, true, 2) == kOk);
     recovery.finished(100, true);
     CHECK(!recovery.pending && !recovery.watchdog);
+    // A dropped frame or a handshake (alive, no frame) is held through; a watchdog block interrupts a contact.
+    CHECK(!interruptsContact(FrameResult::usable) && !interruptsContact(FrameResult::duplicate) &&
+          !interruptsContact(FrameResult::handshake) && !interruptsContact(FrameResult::invalid) &&
+          interruptsContact(FrameResult::watchdog));
+    FrameRecovery handshake;
+    handshake.observed(FrameResult::invalid);
+    CHECK(handshake.faults == 1);
+    handshake.observed(FrameResult::handshake);
+    CHECK(!handshake.pending && handshake.faults == 0 && handshake.watchdog == 0);
     CHECK(probeState(r.c, &kept) == kOk && kept);
     r.m.mem[r.m.eventBuf() + kEvFwInfo] = 0x22;
     r.m.mem[r.m.eventBuf() + kEvFwInfo + 1] = 0xdd;
@@ -471,20 +493,8 @@ void testStaleIrqBackoff()
     storm.observed(FrameResult::duplicate, i * 16);
     CHECK(storm.backoffMs() == (i < 16 ? 0u : i < 32 ? 16u : 32u));
   }
-  CHECK(storm.wakeCue(true, true, true) == ReadOn::none);
-  storm.peekAfterWait = true;
-  CHECK(storm.wakeCue(true, true, true) == ReadOn::edge);   // a pulse while delivery is masked
-  CHECK(storm.wakeCue(true, true, true) == ReadOn::none);
-  storm.peekAfterWait = true;
-  CHECK(storm.wakeCue(true, false, true) == ReadOn::level);   // pin still high at the end of 16 ms
-  storm.peekAfterWait = true;
-  CHECK(storm.wakeCue(true, false, false) == ReadOn::wakePeek);   // one chance to recover a frame without the latch
-  CHECK(storm.wakeCue(true, false, false) == ReadOn::none);
-  storm.peekAfterWait = true;
-  CHECK(storm.wakeCue(false, true, true) == ReadOn::none);   // dark/system off/fallback wins
-  storm.peekAfterWait = true;
   storm.reset();
-  CHECK(storm.backoffMs() == 0 && storm.wakeCue(true, false, false) == ReadOn::none);
+  CHECK(storm.backoffMs() == 0);
 }
 
 void testStaleIrqReDoze()
@@ -1187,15 +1197,13 @@ static void testTracker()
   }
 }
 
-// The power states (TouchPower.h): the display off mutes (frames still read, slowly), the system off suspends (no frames) from
-// either, resume returns to what the display is; an unknown display counts as on; piano-touch-display=0 ignores it. The restart
-// plan: kept, go on; lost, at most two downloads per recovery pass.
+// Both dark display and system sleep suspend the transport.
 static void testPower()
 {
   TouchPower p;
   CHECK(p.step(false, -1) == PowerStep::none && p.reporting() && p.reading());
   CHECK(p.step(false, 1) == PowerStep::none);
-  CHECK(p.step(false, 0) == PowerStep::mute && p.muted() && !p.reporting() && p.reading());
+  CHECK(p.step(false, 0) == PowerStep::mute && p.muted() && !p.reporting() && !p.reading());
   CHECK(p.step(false, 0) == PowerStep::none && p.muted());
   CHECK(p.step(true, 0) == PowerStep::suspend && !p.reading() && !p.reporting());
   CHECK(p.step(true, 1) == PowerStep::none && !p.reading());
@@ -1210,9 +1218,6 @@ static void testPower()
   CHECK(q.step(false, 1, true) == PowerStep::mute && !q.reporting());  // the M5a hold overrides the reporting policy
   CHECK(q.step(true, 1, true) == PowerStep::suspend && !q.reading());
   CHECK(q.step(false, 1) == PowerStep::resume && q.reporting());       // the panel worker released the hold
-  CHECK(restartPlan(true, 0) == Restart::keep);
-  CHECK(restartPlan(false, 0) == Restart::download && restartPlan(false, 1) == Restart::download);
-  CHECK(restartPlan(false, kResumeDownloads) == Restart::giveUp);
   PanelPark park;
   park.request();
   CHECK(park.state() == PanelPark::requested && park.cancelRequest());
@@ -1392,6 +1397,8 @@ void testClock()
   CHECK(kVoteBits == 0x013c0000u && kGpio[kMiso] == 40 && kGpio[kCs] == 43 && kGpio[kIrq] == 162 && kGpio[kLcdId] == 100);
 }
 
+// Keep the old image comparisons isolated from the production IRQ worker.
+#include "n52_historical.h"
 // The frame pace against a model of the NT36532E (TouchPace.h). Active (a finger, a start): a frame is ready kScan us after the
 // read of the previous one ended; it raises the line (a rising edge the host's TLMM latch keeps, unless the test loses it) and
 // waits; a read that starts before it is ready, or an announced frame left unread for unreadLimit us, puts the controller into its
@@ -1529,7 +1536,7 @@ struct FeedModel {
   }
 };
 
-// The loop's rules: the default ones (TouchPace.h readOn and PianoTouch::serve), the ones before 2026-11-12's announced-frame rule
+// The loop's rules: the pre-N52 ones (n52_historical.h readOn), the ones before 2026-11-12's announced-frame rule
 // (blind: piano-touch-noedge=50, the desk-diag image, with the start's grace; noGrace: without it, the desk1 image), or the attend
 // images' of 2026-11-11 (previous: the latch dropped after each idle sleep, 12 ms without an edge while busy, the idle period + 10
 // ms at rest and blind after three edge-less reads, 500 ms reads with 250 ms waits with the display off).
@@ -1662,7 +1669,7 @@ static FeedRun simulateFeed(LoopRules rules, const FeedSetup &s)
         if (was && !touching) r.lastLiftUs = t;
       } else {
         ++r.watchdogFrames;
-        if (++wdtRun >= kWatchdogRun && !muted) {
+        if (++wdtRun >= kHistoricalWatchdogRun && !muted) {
           if (rules.previous ? r.m.downloads < 3 : wd.due(t / 1000)) {
             wd.downloaded(t / 1000);
             r.m.download(t);
@@ -1770,11 +1777,11 @@ static void testPace()
   }
   // 1. The 2026-11-11 runs, reproduced by the attend images' rules on the model without idling: the display off for 70 s at boot
   //    starves the controller (attend1); no edges at all while a finger is down makes the 12 ms reads collide with the scan
-  //    (attend2: 0xfd at once, three downloads, given up). The default rules keep it out of both.
+  //    (attend2: 0xfd at once, three downloads, given up). The pre-N52 rules keep it out of both.
   {
     const FeedSetup boot{80000000, 70000000};
     const FeedRun prev = simulateFeed(kAttendRules, boot), now = simulateFeed(kDefaultRules, boot);
-    std::printf("feed: display off 70 s at boot: attend rules %u watchdogs (max %llu ms unread), default %u (an announced frame waits "
+    std::printf("feed: display off 70 s at boot: attend rules %u watchdogs (max %llu ms unread), pre-N52 %u (an announced frame waits "
                 "at most %llu ms)\n", prev.m.starvations + prev.m.collisions, (unsigned long long)(prev.maxGapUs / 1000),
                 now.m.starvations + now.m.collisions, (unsigned long long)(now.maxWaitUs / 1000));
     CHECK(prev.m.starvations >= 1);
@@ -1784,12 +1791,12 @@ static void testPace()
   {
     FeedSetup noEdges{30000000, 0, 10000000, 20000000, 1, 7500};   // no edges, a 12.6 ms cycle
     const FeedRun prev = simulateFeed(kAttendRules, noEdges), now = simulateFeed(kDefaultRules, noEdges);
-    std::printf("feed: no edges, a finger for 10 s: attend rules %u collisions, %u downloads; default %u, %u (%u reads on the line, "
+    std::printf("feed: no edges, a finger for 10 s: attend rules %u collisions, %u downloads; pre-N52 %u, %u (%u reads on the line, "
                 "%u without)\n", prev.m.collisions, prev.downloads, now.m.collisions, now.downloads, now.levelReads, now.blindReads);
     CHECK(prev.m.collisions >= 1 && prev.downloads >= 1);
     CHECK(now.m.collisions == 0 && now.m.starvations == 0 && now.downloads == 0 && now.frames > 300 && now.blindReads == 0);
   }
-  // 2. The default rules on the model without idling: edges always, every 3rd edge lost, none at all (then the line's level);
+  // 2. The pre-N52 rules on the model without idling: edges always, every 3rd edge lost, none at all (then the line's level);
   //    cycles of 11.6 and 16 ms; with and without a finger; the display off at boot. Never a watchdog, never a read without an
   //    announced frame, an announced frame read within kMaxWaitMs.
   for (unsigned lose : {0u, 3u, 1u})
@@ -1801,13 +1808,13 @@ static void testPace()
       }
   // 3. desk-diag (2026-11-12): 20 minutes nobody touching; the controller idles ~0.3 s after each start (about 12 frames, then one
   //    announced every 1.5 s). The rules of that image (reads without an edge: busy 50 ms, at rest 100 ms) put it into the watchdog
-  //    state ~2 s after every download and every minute or two at rest: the download loop. The default ones read only its
+  //    state ~2 s after every download and every minute or two at rest: the download loop. The pre-N52 ones read only its
   //    announced frames: no watchdog, the reference from the quiet controller's frames (matrixSettle) within seconds.
   {
     const FeedSetup desk{1200000000, 0, ~0ull, ~0ull, 0, 6500, 0, 0, 300000};
     const FeedRun old = simulateFeed(kDeskDiagRules, desk), now = simulateFeed(kDefaultRules, desk);
     std::printf("feed: 20 min at rest, the controller idling: desk-diag's rules %u downloads (%u reads without an edge, %u collisions); "
-                "default %u downloads, %u collisions, %u reads (%u without an edge), %u wake-ups, the reference after %llu ms (%u settled)\n",
+                "pre-N52 %u downloads, %u collisions, %u reads (%u without an edge), %u wake-ups, the reference after %llu ms (%u settled)\n",
                 old.downloads, old.blindReads, old.m.collisions, now.downloads, now.m.collisions, now.reads, now.blindReads, now.wakeups,
                 (unsigned long long)(now.learnedUs / 1000), now.settled);
     CHECK(old.downloads >= 20 && old.m.idleCollisions >= 20);
@@ -1851,7 +1858,7 @@ static void testPace()
   }
   // 6. desk1 (2026-11-12): after a download the controller's first frame comes ~850 ms later. Without the start's grace the old
   //    rules read 50 ms after the download without an edge, inside the start: the watchdog again, download after download; the
-  //    grace and the default rules wait for the first edge.
+  //    grace and the pre-N52 rules wait for the first edge.
   {
     StartGrace g;
     CHECK(!g.holds(0));
@@ -1862,12 +1869,12 @@ static void testPace()
     const FeedSetup start{40000000, 0, ~0ull, ~0ull, 0, 6500, 3000000, 850000};
     const FeedRun old = simulateFeed(kDesk1Rules, start), grace = simulateFeed(kDeskDiagRules, start), now = simulateFeed(kDefaultRules, start);
     std::printf("feed: a start of 850 ms after each download: desk1's rules %u downloads, %u collisions (back: %s); desk-diag's %u, %u; "
-                "default %u, %u (back: %s)\n", old.downloads, old.m.collisions, old.m.watchdog ? "no" : "yes", grace.downloads,
+                "pre-N52 %u, %u (back: %s)\n", old.downloads, old.m.collisions, old.m.watchdog ? "no" : "yes", grace.downloads,
                 grace.m.collisions, now.downloads, now.m.collisions, now.m.watchdog ? "no" : "yes");
     CHECK(old.downloads >= 3 && old.m.collisions >= 2);
     CHECK(grace.downloads == 1 && grace.m.collisions == 0);
     CHECK(now.downloads == 1 && now.m.collisions == 0 && !now.m.watchdog && now.frames > 300);
-    // A line that never rises after the start: the old rules read without edges again 2 s later; the default ones wait.
+    // A line that never rises after the start: the old rules read without edges again 2 s later; the pre-N52 ones wait.
     const FeedRun dead = simulateFeed(kDeskDiagRules, FeedSetup{20000000, 0, ~0ull, ~0ull, 1, 6500, 3000000, 850000});
     CHECK(dead.reads > 50);
   }
@@ -1876,7 +1883,7 @@ static void testPace()
 // w49-r5u6 (2026-12-06, both pads): the controller stays active after a lift, scanning a frame every ~10 ms whether it was read or
 // not. The rest pace that began kHoldMs after the lift read the latch once per idle period, mid-rewrite (~47 % bad checksums); each
 // bad frame dropped a forming contact and the controller never went quiet: touch dead. The busy pace holds while the controller is
-// active (TouchPace.h paceBusy): every announced frame read on time, never torn; the idle pace only kQuietMs after its last edge
+// active (n52_historical.h paceBusy): every announced frame read on time, never torn; the idle pace only kQuietMs after its last edge
 // (and kHoldMs after that). A second touch during the active stretch is seen at once.
 static void testActiveAfterLift()
 {
@@ -1939,7 +1946,7 @@ static void testSettle()
   CHECK(matrixSettle(m, 0));   // with a reference: true, nothing changes
 }
 
-// The at-rest interrupt branch (PianoTouch::serve's fPin.wait, piano-touch-irq now the default) against a synthetic edge: the
+// The at-rest interrupt branch (PianoTouch::serve's fPin.wait, piano-touch-irq now the pre-N52) against a synthetic edge: the
 // controller idles and announces a frame every 1.5 s. Delivered, the wait ends on the edge and the frame is read at once (no
 // idle-period quantization; the kernel's wake adds the sub-millisecond slice the host cannot model); not delivered, the wait
 // times out at the idle period with the edge latched -- that is a miss, and three in a row (fMiss) put the latch look per idle
@@ -2024,7 +2031,7 @@ static void testIrqIdleEdge()
   CHECK(idleIrqGuardMs(kIdleReadMs, false, false, false) == kIdleReadMs);
   CHECK(idleIrqGuardMs(kIdleReadMs, false, true, true) == kIdleReadMs);
   CHECK(idleIrqGuardMs(kIdleReadMs, true, true, false) == 20);
-  std::printf("settled touch timer wakes/min: %u -> %u\n", 60000 / kIdleReadMs, 60000 / quiet);
+  std::printf("pre-N52 settled touch timer wakes/min: %u -> %u\n", 60000 / kIdleReadMs, 60000 / quiet);
 }
 
 int main(int argc, char **argv)

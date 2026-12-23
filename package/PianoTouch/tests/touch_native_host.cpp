@@ -365,7 +365,8 @@ struct Rig {
     sc.s[0].ms = 0;
     sc.s[0].n = uint8_t(pts.size());
     for (unsigned i = 0; i < pts.size(); ++i) sc.s[0].c[i] = pts[i];
-    const unsigned n = injectAt(sc, 0, 200, p);
+    InjectPen pen;
+    const unsigned n = injectAt(sc, 0, 200, p, pen);
     trackerUpdate(tr, p, n, now);
     NativeContact c[kMaxTracks];
     unsigned k = 0;
@@ -538,6 +539,7 @@ static void testLost()
   rig.take(o);
   CHECK(park.acknowledge() && !power.reporting());
   CHECK(o.count == 2 && rig.r.cancels == 2 && nativeIdle(rig.r) && trackerLive(rig.tr) == 0 && nativeBalanced(rig.r));
+  CHECK(o.source.origin == NativeOrigin::driver);   // nobody lifted: no user activity (W-186)
   for (const auto &ch : rig.events.back().children) CHECK(!ch.touch);
   nativeCancel(rig.r, o);   // nothing touching: nothing sent
   CHECK(o.count == 0);
@@ -607,7 +609,8 @@ static void testInjectedScript()
   for (uint32_t t = 0;; t += 8) {
     if (t > sc.totalMs) t = sc.totalMs;
     MatrixPoint p[kMaxPoints] = {};
-    const unsigned n = injectAt(sc, t, 200, p);
+    InjectPen pen;
+    const unsigned n = injectAt(sc, t, 200, p, pen);
     trackerUpdate(rig.tr, p, n, rig.now);
     NativeContact c[kMaxTracks];
     unsigned k = 0;
@@ -701,7 +704,8 @@ struct TouchesRig {
     sc.s[0].ms = 0;
     sc.s[0].n = uint8_t(pts.size());
     for (unsigned i = 0; i < pts.size(); ++i) sc.s[0].c[i] = pts[i];
-    const unsigned n = injectAt(sc, 0, 200, p);
+    InjectPen pen;
+    const unsigned n = injectAt(sc, 0, 200, p, pen);
     for (unsigned i = 0; i < n && i < firm.size(); ++i)
       if (firm[i]) p[i].peak = TrackConfig().fastPeak;   // a firm touch: the tracker's one-frame start
     if (!accepting && realPath) {   // frame(): `if (!fPower.reporting() || inputQuiescing()) return` before the tracker
@@ -1060,7 +1064,8 @@ static void testInjectedTransition()
         break;
       }
       MatrixPoint p[kMaxPoints] = {};
-      const unsigned k = injectAt(sc, t, 200, p);
+      InjectPen pen;
+      const unsigned k = injectAt(sc, t, 200, p, pen);
       trackerUpdate(s.tr, p, k, s.now);
       s.lock.lock();
       NativeOut no;
@@ -1111,14 +1116,23 @@ static void testInjectParse()
   // interpolation: halfway through the second segment, the middle of the way
   CHECK(injectParse(ok, unsigned(std::strlen(ok)), s) == 0);
   MatrixPoint p[kInjectMaxContacts];
-  CHECK(injectAt(s, 0, 200, p) == 2 && p[0].x == 1400);
-  CHECK(injectAt(s, 60 + 200, 200, p) == 2 && p[0].x == 1200 && p[1].x == 2000);
-  CHECK(injectAt(s, 470, 200, p) == 0);
-  CHECK(injectAt(s, 9999, 200, p) == 0);
+  InjectPen pen;
+  CHECK(injectAt(s, 0, 200, p, pen) == 2 && p[0].x == 1400);
+  CHECK(injectAt(s, 60 + 200, 200, p, pen) == 2 && p[0].x == 1200 && p[1].x == 2000);
+  CHECK(injectAt(s, 470, 200, p, pen) == 0);
+  CHECK(injectAt(s, 9999, 200, p, pen) == 0);
   CHECK(p[0].peak == 250 && p[0].strong && p[0].area == kFingerNodes);
+  CHECK(!pen.there);
+  // the pen beside a finger: its own, not one of the points; without a force it hovers
+  const char *draw = "40:p100,200;1400,1068 80:p300,400,8191;1400,1068 40:1400,1068";
+  CHECK(injectParse(draw, unsigned(std::strlen(draw)), s) == 0);
+  CHECK(injectAt(s, 0, 200, p, pen) == 1 && p[0].x == 1400 && pen.there && pen.x == 100 && !pen.force);
+  CHECK(injectAt(s, 80, 200, p, pen) == 1 && pen.x == 200 && pen.y == 300 && pen.force == 8191);
+  CHECK(injectAt(s, 130, 200, p, pen) == 1 && !pen.there);
+  for (const char *b : {"40:p", "40:p1,1,0", "40:p1,1,8192", "40:pp1,1"}) CHECK(injectParse(b, unsigned(std::strlen(b)), s) != 0);
   // a palm's points are a palm to the tracker (palmNodes 48 by default)
   CHECK(injectParse(palm, unsigned(std::strlen(palm)), s) == 0);
-  CHECK(injectAt(s, 0, 200, p) == 1 && p[0].area == 90 && p[0].r1 > p[0].r0 && p[0].c1 > p[0].c0);
+  CHECK(injectAt(s, 0, 200, p, pen) == 1 && p[0].area == 90 && p[0].r1 > p[0].r0 && p[0].c1 > p[0].c0);
   Tracker tr;
   trackerReset(tr, TrackConfig());
   for (int i = 0; i < 4; ++i) trackerUpdate(tr, p, 1, 1000 + 8 * i);
