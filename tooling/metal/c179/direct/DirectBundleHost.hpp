@@ -34,6 +34,8 @@ struct DirectHostStats {
     uint32_t fragmentDescriptor[7]{};
     // CPU locks of an IOSurface that waited for a submitted job writing one of its imports.
     unsigned surfaceLockWaits = 0;
+    // Linear-to-linear 2D copies the GPU was given (a staged surface's store, dm-129).
+    unsigned linearCopies = 0;
 };
 
 struct DirectHostFenceEvent {
