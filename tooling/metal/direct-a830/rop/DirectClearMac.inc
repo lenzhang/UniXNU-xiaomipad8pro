@@ -7,7 +7,7 @@
 // where narrowing to float first changes the result, plus a spread of plain
 // values and the out-of-range ones; the full probe run had 73,624 values.
 // The words are Metal's memory layout: A1BGR5 holds alpha at bit 0, and
-// BGR10_XR sets its two pad bits.
+// the BGR10_XR formats set their two pad bits.
     // r8unorm: 383 of 5083 distinct probe values differ from the double rule
     {F::r8_unorm, 0xc000000000000000, 0x00}, {F::r8_unorm, 0x0000000000000000, 0x00},
     {F::r8_unorm, 0x3fb2929292929292, 0x13}, {F::r8_unorm, 0x3fc2d2d2d2d2d2d2, 0x26},
@@ -227,6 +227,33 @@
     {F::bgr10_xr, 0x3ff0f579d5400000, 0xf9ce739c}, {F::bgr10_xr, 0x3ff0fd7926266666, 0xf9de779d},
     {F::bgr10_xr, 0x3ff11dc845599999, 0xfa1e87a1}, {F::bgr10_xr, 0x4000000000000000, 0xffffffff},
     {F::bgr10_xr, 0x7ff8000000000000, 0xd8060180},
+    // bgr10xrsrgb: 145 of 1949 distinct probe values differ from the double rule
+    {F::bgr10_xr_srgb, 0xbfe0000000000000, 0xc0902409},
+    {F::bgr10_xr_srgb, 0xbfb6255b90666667, 0xcda368da},
+    {F::bgr10_xr_srgb, 0xbfb4d959fccccccd, 0xcdf37cdf},
+    {F::bgr10_xr_srgb, 0xbfb4391234666667, 0xce1384e1},
+    {F::bgr10_xr_srgb, 0xbfb3ceebcd333334, 0xce338ce3},
+    {F::bgr10_xr_srgb, 0xbfb2c40312000000, 0xce739ce7},
+    {F::bgr10_xr_srgb, 0xbfb2989099333334, 0xce83a0e8},
+    {F::bgr10_xr_srgb, 0xbfac11d4f7333334, 0xcfc3f0fc},
+    {F::bgr10_xr_srgb, 0xbfa9659204ccccce, 0xd0240902},
+    {F::bgr10_xr_srgb, 0xbfa95d48ef333334, 0xd0240902},
+    {F::bgr10_xr_srgb, 0xbfa44eb740ccccce, 0xd1044110},
+    {F::bgr10_xr_srgb, 0xbfa2636c2c000001, 0xd1645916},
+    {F::bgr10_xr_srgb, 0xbfa0d2b753333334, 0xd1a4691a},
+    {F::bgr10_xr_srgb, 0xbf9de4433199999c, 0xd2148521},
+    {F::bgr10_xr_srgb, 0xbf99e101f8000002, 0xd284a128},
+    {F::bgr10_xr_srgb, 0xbf97302094cccccf, 0xd2d4b52d},
+    {F::bgr10_xr_srgb, 0xbf96445a7e666669, 0xd2f4bd2f},
+    {F::bgr10_xr_srgb, 0xbf8d76cc93333338, 0xd4050140},
+    {F::bgr10_xr_srgb, 0xbf863b81e999999f, 0xd4a5294a},
+    {F::bgr10_xr_srgb, 0xbf782c60ccccccd7, 0xd5d5755d},
+    {F::bgr10_xr_srgb, 0x0000000000000000, 0xd8060180},
+    {F::bgr10_xr_srgb, 0x3f81b10e5ffffffa, 0xdae6b9ae},
+    {F::bgr10_xr_srgb, 0x3fb93e7b45333332, 0xe318c631},
+    {F::bgr10_xr_srgb, 0x3fe92d28ef733333, 0xf4bd2f4b},
+    {F::bgr10_xr_srgb, 0x3fee494ec3e66666, 0xf72dcb72},
+    {F::bgr10_xr_srgb, 0x3feeee07ea333333, 0xf76ddb76},
     // r16float: 20 of 2358 distinct probe values differ from the double rule
     {F::r16_float, 0xbf9bfb3f54cccccf, 0xa6ff}, {F::r16_float, 0x0000000000000000, 0x0000},
     {F::r16_float, 0x3fb0020000001002, 0x2c00}, {F::r16_float, 0x3fb005ffffffeffa, 0x2c02},
