@@ -78,6 +78,24 @@ uint64_t ioSurfaceBaseOffset(const IOSurface *) __asm("__ZNK9IOSurface13getBaseO
 uint32_t ioSurfacePixelFormat(const IOSurface *) __asm("__ZNK9IOSurface14getPixelFormatEv");
 uint32_t ioSurfacePlaneCount(const IOSurface *) __asm("__ZNK9IOSurface13getPlaneCountEv");
 
+// The clients' shared events (docs/drivers/ane.md, shared events). retainFromTask resolves a port name in a task to a
+// retained event (copyObjectForPortNameInTask, an IOSurfaceSharedEventReference, its event), or null. notifyListener
+// adds a notification that retains the event, the listener and the target and calls back once, on IOSurface's event
+// work loop and never in the registering thread, when the value is reached (there is no cancel); it returns
+// kIOReturnNoMemory when it cannot. listener() makes an asynchronous listener (it waits for IOSurfaceRoot).
+class IOSurfaceSharedEvent;
+class IOSurfaceSharedEventListener;
+using SharedEventCallback = void (*)(OSObject *, IOSurfaceSharedEvent *, uint64_t, uint64_t);
+IOSurfaceSharedEvent *ioSharedEventRetainFromTask(task_t, uint32_t)
+    __asm("__ZN20IOSurfaceSharedEvent14retainFromTaskEP4taskj");
+IOReturn ioSharedEventNotify(IOSurfaceSharedEvent *, IOSurfaceSharedEventListener *, uint64_t, uint64_t, OSObject *,
+                             SharedEventCallback)
+    __asm("__ZN20IOSurfaceSharedEvent14notifyListenerEP28IOSurfaceSharedEventListeneryyP8OSObjectPFvS3_PS_yyE");
+void ioSharedEventSignal(IOSurfaceSharedEvent *, uint64_t) __asm("__ZN20IOSurfaceSharedEvent15signalCompletedEy");
+uint64_t ioSharedEventValue(const IOSurfaceSharedEvent *) __asm("__ZNK20IOSurfaceSharedEvent17getCompletedValueEv");
+IOSurfaceSharedEventListener *ioSharedEventListener(thread_call_priority_t)
+    __asm("__ZN28IOSurfaceSharedEventListener8listenerE22thread_call_priority_t");
+
 namespace {
 
 constexpr char kAccessEntitlement[] = "com.apple.ane.iokit-user-access";
@@ -126,6 +144,11 @@ struct KextEnv {
         if (m->surface) reinterpret_cast<OSObject *>(m->surface)->release();
         IOFree(m, sizeof(*m));
     }
+    // The shared events, outside the lock: resolved in the user client's own task (the reference driver's task too).
+    static void *resolveEvent(void *client, uint32_t port);
+    static uint64_t eventValue(void *event) { return ioSharedEventValue(static_cast<IOSurfaceSharedEvent *>(event)); }
+    static void signalEvent(void *event, uint64_t value) { ioSharedEventSignal(static_cast<IOSurfaceSharedEvent *>(event), value); }
+    static void releaseEvent(void *event) { reinterpret_cast<OSObject *>(event)->release(); }
 };
 
 using KextCore = Core<KextEnv>;
@@ -140,6 +163,7 @@ struct Globals {
     IORegistryEntry *entry;       // /arm-io/ane0 when the kext created it
     IORegistryEntry *entryParent;
     IORegistryEntry *surfaceRoot; // IOSurfaceRoot, found once
+    IOSurfaceSharedEventListener *listener;   // the wait notifications' listener: made on first use, released at stop
     PublishState publish;
     uint32_t publishedType;
     uint32_t forwardingHint;      // core->forwarding(), read without the lock to skip a pointless allocation
@@ -414,6 +438,7 @@ public:
     task_t task() const { return fTask; }
 private:
     bool forward(uint32_t selector, IOExternalMethodArguments *args, Path path, TraceRecord *trace, IOReturn *status);
+    uint32_t loadEvents(Request *r, const IOExternalMethodArguments *args, Path path, uint32_t selector);
     task_t fTask;
     uint64_t fClientId;
     ClientEvidence *fEvidence;
@@ -484,6 +509,7 @@ private:
     uint64_t fGeneration;
     int32_t fPid;
     bool fExited;
+    bool fRefused;                // Hello named another ABI version: every other selector refuses the connection
 };
 
 OSDefineMetaClassAndAbstractStructors(PianoAneService, IOService)
@@ -516,6 +542,9 @@ void KextEnv::releaseAsync(const uint64_t *ref)
 }
 
 namespace {
+
+IOReturn callerBytes(task_t task, uint64_t address, uint64_t length, void *buffer, bool write);
+uint32_t armEvents(const Request *r);
 
 // IOService::newUserClient's sequence for a chosen class.
 template <class Client>
@@ -737,6 +766,18 @@ bool H11ANEInUserClient::forward(uint32_t selector, IOExternalMethodArguments *a
         IOLockUnlock(gAne.lock);
         return true;
     }
+    // A list the kext cannot serve fails the call at once (the reference driver's statuses), never later.
+    const uint32_t events = loadEvents(r, args, path, selector);
+    if (events != kReturnSuccess) {
+        KextCore::discard(r);
+        release();
+        *status = static_cast<IOReturn>(events);
+        IOLockLock(gAne.lock);
+        gAne.core->countRefusal(kPianoAneReason_bad_events, selector, path);
+        IOLockUnlock(gAne.lock);
+        if (trace) trace->reason = kPianoAneReason_bad_events;
+        return true;
+    }
     Garbage g;
     Outcome outcome{};
     bool first = false;
@@ -749,11 +790,35 @@ bool H11ANEInUserClient::forward(uint32_t selector, IOExternalMethodArguments *a
     }
     const bool queued = gAne.core->submit(r, nowUs(), fClosed, g, &outcome, &first);
     wake(g);
-    if (queued) {
+    bool answered = false;
+    if (queued && gAne.core->registering(r)) {
+        // Its wait notifications, outside the lock (IOSurface takes its own locks and its work loop's gate, under
+        // which the callback takes ours); the caller's reference keeps the request and its events.
+        const uint64_t id = r->id;
+        IOLockUnlock(gAne.lock);
+        const uint32_t armed = armEvents(r);
+        IOLockLock(gAne.lock);
+        answered = gAne.core->settleEvents(r, armed, nowUs(), g);
+        wake(g);
+        if (answered) {
+            // The no-wait call returns at once, as on the hardware: success, no outputs; the reference is the kext's.
+            outcome = Outcome{kReturnSuccess, kPianoAneReason_none, id, 0, true};
+            args->structureOutputSize = 0;
+            args->scalarOutputCount = 0;
+        }
+    }
+    if (queued && !answered) {
         bool interrupted = false;
         while (gAne.core->callerCheck(r, nowUs(), interrupted, g) == Step::Wait) {
-            const wait_result_t w = IOLockSleepDeadline(gAne.lock, &gAne.callerEvent,
-                                                        absoluteAtUs(gAne.core->deadlineUs(r) + 1), THREAD_INTERRUPTIBLE);
+            // Held for its events the call has no time bound (as on the hardware): the sleep ends at a wake (its waits
+            // reached: queue() wakes it to take up its deadline; the client's close, the helper's exit, the kext's
+            // stop: each ends the request and wakes the callers) or at a signal to this thread (THREAD_INTERRUPTIBLE:
+            // interrupted, callerCheck ends it with caller_abort).
+            const uint64_t deadline = gAne.core->deadlineUs(r);
+            const wait_result_t w =
+                deadline == kNoDeadline
+                    ? IOLockSleep(gAne.lock, &gAne.callerEvent, THREAD_INTERRUPTIBLE)
+                    : IOLockSleepDeadline(gAne.lock, &gAne.callerEvent, absoluteAtUs(deadline + 1), THREAD_INTERRUPTIBLE);
             interrupted = w == THREAD_INTERRUPTED;
         }
         // An access to this task admitted before the request ended may still run: wait for it (bounded: the kext's own
@@ -995,6 +1060,91 @@ IOReturn descriptorBytes(IOMemoryDescriptor *md, void *buffer, uint64_t length, 
 
 task_t callerTask(void *client) { return static_cast<H11ANEInUserClient *>(client)->task(); }
 
+// ---- shared events (docs/drivers/ane.md) ----
+
+OSObject *asObject(IOSurfaceSharedEventListener *listener) { return reinterpret_cast<OSObject *>(listener); }
+
+// Under the lock: installs made when there is no listener yet (else it is released after the lock) and returns the
+// listener retained, or null once the kext stopped.
+IOSurfaceSharedEventListener *takeListener(IOSurfaceSharedEventListener *made)
+{
+    IOLockLock(gAne.lock);
+    const bool stopped = gAne.core->eventsStopped();
+    if (made && !stopped && !gAne.listener) {
+        gAne.listener = made;
+        made = nullptr;
+    }
+    IOSurfaceSharedEventListener *listener = stopped ? nullptr : gAne.listener;
+    if (listener) asObject(listener)->retain();
+    IOLockUnlock(gAne.lock);
+    if (made) asObject(made)->release();
+    return listener;
+}
+
+// The kext's one listener, made on first use outside the lock (listener() may wait for IOSurfaceRoot), retained.
+IOSurfaceSharedEventListener *retainListener()
+{
+    if (IOSurfaceSharedEventListener *listener = takeListener(nullptr)) return listener;
+    IOSurfaceSharedEventListener *made = ioSharedEventListener(THREAD_CALL_PRIORITY_KERNEL);
+    return made ? takeListener(made) : nullptr;
+}
+
+// A wait's notification (IOSurface's event work loop): the request is found by its id; a request that ended or went on
+// meanwhile is not, and nothing changes. After the kext stopped nothing is looked at.
+void eventFired(OSObject *, IOSurfaceSharedEvent *event, uint64_t value, uint64_t requestId)
+{
+    if (!gAne.core) return;
+    Garbage g;
+    IOLockLock(gAne.lock);
+    if (!gAne.core->eventsStopped()) gAne.core->eventReached(requestId, event, value, nowUs(), g);
+    wake(g);
+    IOLockUnlock(gAne.lock);
+    settle(g);
+}
+
+// The request's wait notifications, outside the lock, its id as their context: the first failure.
+uint32_t armEvents(const Request *r)
+{
+    IOSurfaceSharedEventListener *listener = nullptr;
+    const uint32_t result = KextCore::armWaits(r, [&listener](uint64_t id, void *event, uint64_t value) -> uint32_t {
+        if (!listener && !(listener = retainListener())) return kReturnNoMemory;
+        return static_cast<uint32_t>(
+            ioSharedEventNotify(static_cast<IOSurfaceSharedEvent *>(event), listener, value, id, nullptr, eventFired));
+    });
+    if (listener) asObject(listener)->release();
+    return result;
+}
+
+} // namespace
+
+void *KextEnv::resolveEvent(void *client, uint32_t port)
+{
+    return ioSharedEventRetainFromTask(callerTask(client), port);
+}
+
+// The request's shared-events list (the u64 at +0xc30 of the 0xc50 request; 0 = none), copied from this client's task
+// during the call (the client frees the block when the call returns), checked and resolved in that task (KextCore::
+// loadEvents) and attached to r. The reference driver reads and resolves it in the user client's task as well.
+uint32_t H11ANEInUserClient::loadEvents(Request *r, const IOExternalMethodArguments *args, Path path, uint32_t selector)
+{
+    if (path != Path::Direct || selector != kProgramSendRequestSelector || !args->structureInput ||
+        args->structureInputSize < kRequestEvents + sizeof(uint64_t)) {
+        return kReturnSuccess;
+    }
+    const uint64_t list = load64(static_cast<const uint8_t *>(args->structureInput) + kRequestEvents);
+    if (!list) return kReturnSuccess;
+    auto *block = static_cast<uint8_t *>(IOMallocZero(kEventsBytes));
+    if (!block) return kReturnNoMemory;
+    uint32_t result = static_cast<uint32_t>(callerBytes(fTask, list, kEventsBytes, block, false));
+    EventSet *set = nullptr;
+    if (result == kReturnSuccess) result = KextCore::loadEvents(this, block, &set);
+    IOFree(block, kEventsBytes);
+    if (result == kReturnSuccess) KextCore::attachEvents(r, set);
+    return result;
+}
+
+namespace {
+
 bool scalars(const IOExternalMethodArguments *args, uint32_t in, uint32_t out)
 {
     return args->scalarInputCount == in && args->scalarOutputCount >= out;
@@ -1022,8 +1172,9 @@ IOReturn PianoAneControlUserClient::externalMethod(uint32_t selector, IOExternal
     const bool admitted = gAne.core->beginHelperOp(fGeneration);
     IOLockUnlock(gAne.lock);
     if (!admitted) return kIOReturnNotAttached;
-    IOReturn result;
-    switch (selector) {
+    IOReturn result = kIOReturnNotAttached;
+    const bool refused = selector != kPianoAneSelHello && __atomic_load_n(&fRefused, __ATOMIC_RELAXED);
+    if (!refused) switch (selector) {
         case kPianoAneSelHello: result = hello(args); break;
         case kPianoAneSelSetReady: result = setReady(args); break;
         case kPianoAneSelWaitRequest: result = waitRequest(args); break;
@@ -1050,7 +1201,10 @@ IOReturn PianoAneControlUserClient::hello(IOExternalMethodArguments *args)
 {
     if (!scalars(args, 1, 4)) return kIOReturnBadArgument;
     if (args->scalarInput[0] != kHelperVersion) {
-        printf("PianoAne: helper pid=%d speaks ABI %llu, kext %u\n", fPid, args->scalarInput[0], kHelperVersion);
+        // No interface is kept in two versions: a peer of another one is refused here and at every later selector.
+        __atomic_store_n(&fRefused, true, __ATOMIC_RELAXED);
+        printf("PianoAne: helper pid=%d speaks ABI %llu, kext %u: refused\n", fPid, args->scalarInput[0], kHelperVersion);
+        return kIOReturnUnsupported;
     }
     args->scalarOutput[0] = kPianoAneControlVersion;
     args->scalarOutput[1] = kMaxInFlight;
@@ -1191,6 +1345,7 @@ IOReturn PianoAneControlUserClient::asyncNotify(IOExternalMethodArguments *args)
         IOLockUnlock(gAne.lock);
         if (result == kIOReturnSuccess) {
             const Notify &n = scratch->notify;
+            KextCore::signalBeforeSend(scratch->notify);   // a final message's type-0 signals precede it
             KextEnv::sendAsync(n.ref, n.wakePort, n.callback, n.refcon, n.result, n.args, n.count);
             IOLockLock(gAne.lock);
             gAne.core->finishNotify(scratch->notify, g);
@@ -1616,6 +1771,18 @@ extern "C" kern_return_t native_kext_start(kmod_info_t *, void *)
 extern "C" kern_return_t native_kext_stop(kmod_info_t *, void *)
 {
     if (!gAne.core) return KERN_SUCCESS;
+    // No notification can release a held request any more: they end now, an answered one with its failure message
+    // after its type 0 (the drain below still sends: sendAsyncResult64 needs only the wake port's send right, which the
+    // kext owns); later callbacks look at nothing (the notifications keep their own reference on the listener).
+    Garbage g;
+    IOLockLock(gAne.lock);
+    gAne.core->stopEvents(g);
+    IOSurfaceSharedEventListener *listener = gAne.listener;
+    gAne.listener = nullptr;
+    wake(g);
+    IOLockUnlock(gAne.lock);
+    KextCore::drain(g);
+    if (listener) asObject(listener)->release();
     sysctl_unregister_oid(&gAne.traceOid);
     sysctl_unregister_oid(&gAne.stateOid);
     thread_call_cancel_wait(gAne.timer);

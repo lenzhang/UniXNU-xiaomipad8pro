@@ -12,7 +12,7 @@ ROW = struct.Struct('<QQQQQQIIIIiIIIII32s256s')
 VERSION = 2
 # PIANO_ANE_REASONS in PianoAneControl.h, in order.
 REASONS = ('none', 'no_helper', 'unmatched', 'queue_full', 'deadline', 'helper_died', 'caller_abort', 'bad_complete',
-           'no_memory')
+           'no_memory', 'bad_events')
 
 
 def main():

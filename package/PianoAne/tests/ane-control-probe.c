@@ -278,6 +278,10 @@ static int serveRefuse(unsigned seconds, bool dieMidRequest)
             continue;
         }
         if (h.kind != kPianoAneKindCall) continue;
+        if (h.flags & kPianoAneRequestAnnounce) {   /* an answered call's announcement: no work, its call comes later */
+            printf("  announcement: no abort completion set\n");
+            continue;
+        }
         ++calls;
         hex("  in", bytes, h.inlineBytes);
         if (dieMidRequest) {
@@ -346,7 +350,9 @@ static int selfTest(void)
     PROBE_CHECK(sizeof(PianoAneSurfaceInfo) == 56);
     PROBE_CHECK(sizeof(PianoAneStats) == 8 + 8 * kPianoAneStatCount);
     PROBE_CHECK(strcmp(kStatNames[0], "opens_regular") == 0);
-    PROBE_CHECK(strcmp(kStatNames[kPianoAneStatCount - 1], "surface_locks_live") == 0);
+    PROBE_CHECK(strcmp(kStatNames[kPianoAneStatCount - 1], "events_waiting") == 0);
+    PROBE_CHECK(kPianoAneControlVersion == 2 && kPianoAneRequestAnswered == 2 && kPianoAneRequestAnnounce == 4);
+    PROBE_CHECK(kPianoAneMaxHeld == kPianoAneMaxInFlight / 2 && kPianoAneMaxHeldPerClient == kPianoAneMaxInFlight / 4);
     uint8_t blob[0x40];
     memset(blob, 0xff, sizeof blob);
     const uint64_t base = 0x100004000ull, length = 0x180000ull;

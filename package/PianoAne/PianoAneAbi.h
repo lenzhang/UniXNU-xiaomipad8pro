@@ -89,6 +89,33 @@ inline const Method *matchMethod(Path path, uint32_t selector, const Call &call)
            call.scalarIn == method.scalarIn && call.scalarOut <= method.maxScalarOut ? &method : nullptr;
 }
 
+// ---- shared events (docs/drivers/ane.md, REA-ane-shared-events-1223) ----
+//
+// ProgramSendRequest (direct selector 2) names its shared events by a pointer at kRequestEvents of its 0xc50-byte
+// input to ANEServices' ANESharedEvents block (27.3: 0x1808 bytes, freed when the call returns): wait count, signal
+// count, then kMaxEvents wait entries and kMaxEvents signal entries of kEventStride bytes each. An entry: the port
+// name of an IOSurfaceSharedEvent in the user client's task (u32), its type (u32), its value (u64); a signal entry's
+// symbol index and agent mask follow (unused here). The reference driver waits in the kernel until each wait event's
+// value is reached (>=) and signals a signal entry with its value: type 0 when the request completes (before the
+// client hears it), types 2 and 3 when it is sent and starts; no other type is signalled for such a request.
+constexpr uint32_t kProgramSendRequestSelector = 2;    // direct path
+constexpr uint32_t kRequestEvents = 0xc30;             // u64: the caller's address of the block, 0 = none
+constexpr uint32_t kEventsBytes = 0x1808;
+constexpr uint32_t kMaxEvents = 64;                    // per list (the reference refuses more: 0xe00002c2)
+constexpr uint32_t kEventsWaitCount = 0;
+constexpr uint32_t kEventsSignalCount = 4;
+constexpr uint32_t kEventsWaits = 8;
+constexpr uint32_t kEventsSignals = 0xc08;
+constexpr uint32_t kEventStride = 0x30;
+constexpr uint32_t kEventPort = 0;
+constexpr uint32_t kEventType = 4;
+constexpr uint32_t kEventValue = 8;
+constexpr uint32_t kSignalAtEnd = 0;                   // signal types the kext signals, and when
+constexpr uint32_t kSignalAtSend = 2;
+constexpr uint32_t kSignalAtStart = 3;
+static_assert(kEventsWaits + kMaxEvents * kEventStride == kEventsSignals, "the signal entries follow the waits");
+static_assert(kEventsSignals + kMaxEvents * kEventStride == kEventsBytes, "the block's size");
+
 struct CallResult {
     uint32_t status;
     uint32_t captured;

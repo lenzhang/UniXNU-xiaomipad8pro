@@ -2,7 +2,7 @@
 /*
  * The PianoAne control ABI: the wire contract between the PianoAne kext and its ONE root helper
  * (docs/drivers/ane.md). Plain C, includable from user space and from the kext; every field little-endian
- * and fixed width; every size and offset asserted. Version 1.
+ * and fixed width; every size and offset asserted. Version 2 (the kext serves the clients' shared events).
  *
  * The helper opens the IOService of class PianoAneControl (root only, one at a time) and calls the selectors
  * below with IOConnectCallMethod. Scalars are uint64_t; structures are inline (<= 4096 bytes) or, for
@@ -20,11 +20,13 @@
 #define PIANO_ANE_STATIC_ASSERT(expr, msg) _Static_assert(expr, msg)
 #endif
 
-#define kPianoAneControlVersion 1u
+#define kPianoAneControlVersion 2u
 #define kPianoAneControlClass "PianoAneControl"
 
 /* Limits (Hello reports the first three). */
 #define kPianoAneMaxInFlight 64u               /* requests in the table: queued, dequeued, cancelled, async pending */
+#define kPianoAneMaxHeld (kPianoAneMaxInFlight / 2)          /* requests held for their shared events, all clients */
+#define kPianoAneMaxHeldPerClient (kPianoAneMaxInFlight / 4) /* ... one client */
 #define kPianoAneMaxCopyBytes (1u << 20)       /* CopyIn / CopyOut bytes per call */
 #define kPianoAneMaxCallerMapBytes (1ull << 30) /* MapCallerRange length */
 #define kPianoAneMaxAddressCopyBytes (64u << 10) /* CopyIn at a named address (no named range) */
@@ -35,9 +37,11 @@
 #define kPianoAneMaxInline 0xc50u              /* inline struct input a forwarded call carries */
 #define kPianoAneMaxScalarIn 4u
 #define kPianoAneMaxAsyncArgs 16u
-#define kPianoAneDefaultDeadlineMs 10000u      /* a call's deadline from enqueue */
+#define kPianoAneDefaultDeadlineMs 10000u      /* a call's deadline from enqueue (held for shared events: none until
+                                                  its waits are reached, then from there) */
 #define kPianoAneMaxDeadlineMs 600000u         /* ExtendDeadline cap (from enqueue, or from the async start) */
-#define kPianoAneDefaultAsyncMs 60000u         /* async pending deadline when Complete gives 0 */
+#define kPianoAneDefaultAsyncMs 60000u         /* async pending deadline when Complete gives 0; an answered call's
+                                                  deadline from its waits reached until its Complete */
 #define kPianoAneAsyncFinal 0xffffffffu        /* Complete's async deadline: the reply is final (no async pending) */
 #define kPianoAneMaxWaitMs 60000u              /* WaitRequest timeout clamp */
 #define kPianoAneArchBytes 16u                 /* SetReady architecture string, NUL included */
@@ -48,19 +52,24 @@
  * Selectors and their arguments (scalars in order; "struct" = the structure input or output):
  *   0 Hello               in: helper ABI version            out: kext ABI version, max in-flight, max copy bytes,
  *                                                                max caller-map bytes
+ *                         Another version is refused (kIOReturnUnsupported: IOKit then returns no outputs); every
+ *                         other selector then refuses the connection (kIOReturnNotAttached).
  *   1 SetReady            in: ready 0/1, ane-type (u32, published as given); struct (ready=1): architecture,
  *                         <= 15 chars + NUL
  *   2 WaitRequest         in: timeout ms (0 = poll, clamped to 60000)   out struct: RequestHeader + inline bytes
  *                         (kPianoAneWaitBytes holds any record; a smaller buffer works for records that fit it, else
  *                         kIOReturnNoSpace and the record stays queued); kIOReturnTimeout when nothing came,
- *                         kIOReturnAborted on a signal
+ *                         kIOReturnAborted on a signal. Notices first, then announcements (kPianoAneRequestAnnounce),
+ *                         then the oldest queued call.
  *   3 Complete            in: request id, status, scalar-out count, scalar-out[0], async deadline ms;
  *                         struct: the call's struct output (exactly RequestHeader.structOut bytes, or none).
  *                         A successful Complete of an async call makes it async pending for the deadline (0 = 60 s,
  *                         capped at 600 s), unless the deadline is kPianoAneAsyncFinal: then the reply is final, the
  *                         async reference is released at once with no message (async_final) and the request ends.
  *   4 SetAbortCompletion  in: request id, result [, callback, refcon]; struct: u64 args[<= 16]. Without the callback
- *                         and refcon the abort only releases the reference (no message).
+ *                         and refcon the abort only releases the reference (no message). Accepted for an async call
+ *                         dequeued or async pending, and for an answered call (kPianoAneRequestAnswered) from its
+ *                         announcement on: held, queued, dequeued or async pending.
  *   5 AsyncNotify         in: request id, result, final 0/1, callback, refcon; struct: u64 args[<= 16]
  *                         The callback and refcon are accepted only when EACH appears as a u64 at an offset that is a
  *                         multiple of 4 in the same client's selector-0 inputs, or in the request's own evidence or
@@ -103,7 +112,21 @@ enum PianoAneRequestKind {
 };
 
 /* RequestHeader.flags */
-#define kPianoAneRequestAsync 1u /* the call carries an async wake port (direct selector 2) */
+#define kPianoAneRequestAsync 1u    /* the call carries an async wake port (direct selector 2) */
+#define kPianoAneRequestAnswered 2u /* the kext already answered the call (success, no outputs): a no-wait call that
+                                       names shared events. It ends with exactly ONE message to the client: the
+                                       helper's (Complete with status 0, no outputs and async ms not
+                                       kPianoAneAsyncFinal, then AsyncNotify final, an error result too), or else the
+                                       failure message the helper set as its abort completion at the announcement,
+                                       which the kext sends when the call ends any other way (an error Complete, the
+                                       helper's exit or death, a deadline, the kext's stop). A Complete with outputs
+                                       or kPianoAneAsyncFinal is refused (kIOReturnBadArgument) and ends it the same
+                                       way. The kext held it until its wait events were reached and signals its
+                                       events itself (docs/drivers/ane.md, shared events). */
+#define kPianoAneRequestAnnounce 4u /* with Answered: the announcement of an answered call, once, before the call itself
+                                       can be delivered or lost (header and inline bytes; its state does not change).
+                                       No work: set its abort completion (the failure message) now. The call comes
+                                       later without this flag. */
 
 /* RequestHeader.path */
 #define kPianoAnePathRegular 0u
@@ -177,7 +200,7 @@ PIANO_ANE_STATIC_ASSERT(sizeof(PianoAneSurfaceInfo) == 56, "SurfaceInfo size");
 /* Caller-visible refusal reasons (trace rows, Stats, piano_ane_state). */
 #define PIANO_ANE_REASONS(X) \
     X(none) X(no_helper) X(unmatched) X(queue_full) X(deadline) X(helper_died) X(caller_abort) X(bad_complete) \
-    X(no_memory)
+    X(no_memory) X(bad_events)
 
 /* Bound-rule refusals of the helper's primitives (Stats, piano_ane_state). */
 #define PIANO_ANE_RULES(X) \
@@ -197,7 +220,9 @@ PIANO_ANE_STATIC_ASSERT(sizeof(PianoAneSurfaceInfo) == 56, "SurfaceInfo size");
     X(rule_unknown_token) X(rule_lock_unbalanced) X(rule_lock_limit) X(rule_bad_argument) X(rule_io_error) \
     X(rule_lookup_failed) X(refused_async_target) X(async_aborted_silent) X(client_opens_kept) X(async_final) \
     X(helper_attaches) X(helper_detaches) X(helper_waits) X(max_wait_us) X(in_flight) \
-    X(async_pending) X(caller_maps_live) X(surface_maps_live) X(surface_maps_orphaned) X(surface_locks_live)
+    X(async_pending) X(caller_maps_live) X(surface_maps_live) X(surface_maps_orphaned) X(surface_locks_live) \
+    X(refused_bad_events) X(events_requests) X(events_answered) X(events_announced) X(events_waits) \
+    X(events_waits_reached) X(events_signalled) X(events_callbacks_stale) X(events_lost) X(events_waiting)
 
 #define PIANO_ANE_ENUM_REASON(name) kPianoAneReason_##name,
 enum PianoAneReason { PIANO_ANE_REASONS(PIANO_ANE_ENUM_REASON) kPianoAneReasonCount };

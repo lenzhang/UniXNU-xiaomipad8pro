@@ -61,10 +61,15 @@ constexpr uint64_t kUsPerMs = 1000;
 constexpr uint64_t kDefaultDeadlineUs = uint64_t{kPianoAneDefaultDeadlineMs} * kUsPerMs;
 constexpr uint64_t kMaxDeadlineUs = uint64_t{kPianoAneMaxDeadlineMs} * kUsPerMs;
 constexpr uint64_t kDefaultAsyncUs = uint64_t{kPianoAneDefaultAsyncMs} * kUsPerMs;
+constexpr uint64_t kNoDeadline = UINT64_MAX;    // a request held for its shared events: no time bound (as on the hardware)
+constexpr uint32_t kMaxHeld = kPianoAneMaxHeld;
+constexpr uint32_t kMaxHeldPerClient = kPianoAneMaxHeldPerClient;
 constexpr uint64_t kCallerMapTokenBit = uint64_t{1} << 63;
 constexpr unsigned kMethodRows = 22;            // 11 regular + 11 direct (PianoAneAbi.h)
 
-enum class State : uint8_t { Queued, Dequeued, Cancelled, AsyncPending, Ended };
+// EventWait: held by the kext until every wait event of the request reached its value (the helper sees only an answered
+// one's announcement).
+enum class State : uint8_t { Queued, Dequeued, Cancelled, AsyncPending, Ended, EventWait };
 enum class Op : uint8_t { CopyIn, CopyOut, MapCaller, MapSurface };
 enum class Step : uint8_t { Wait, Done };
 
@@ -118,6 +123,45 @@ struct ClientEvidence {
     uint32_t count;               // valid snapshots
     uint32_t next;                // the slot the next snapshot replaces
     bool dropped;                 // the client closed
+};
+
+// ---- shared events (docs/drivers/ane.md; PianoAneAbi.h has the block's layout) ----
+
+// One entry of a request's list: the event the kext retained for it (Env::resolveEvent, released with the set).
+struct EventEntry {
+    void *event;
+    uint64_t value;
+    uint32_t type;
+    bool armed;                   // a wait not reached when the list was loaded: the kext registers a notification
+    bool reached;                 // a wait whose value was reached (under the lock)
+    uint8_t action;               // a signal: the action that signals it (1 start: types 2, 3; 2 end: type 0; 0 never)
+};
+
+struct EventSet;
+
+// A signal action, taken once under the lock and performed after it (Core::runSignal), before the outcome it precedes
+// reaches the client; a pending action holds a reference on its set. Everything but taken and next is fixed when the
+// list is loaded, so the thread performing it reads nothing another thread writes.
+struct EventSignal {
+    EventSignal *next;
+    EventSet *set;
+    uint32_t count;               // its entries
+    uint8_t by;                   // 1 start, 2 end
+    bool taken;                   // queued once (under the lock)
+};
+
+// A request's shared events, from the caller's list (loadEvents). Reference counted with atomics, as an action may
+// still signal after its request ended: the request holds one, each pending action one; the last release releases
+// every event.
+struct EventSet {
+    uint32_t refs;
+    uint32_t waits;
+    uint32_t signals;
+    uint32_t open;                // waits not reached (under the lock)
+    EventSignal start;            // types 2 and 3: when the helper takes the request
+    EventSignal end;              // type 0: when a request the helper took ends
+    EventEntry wait[kMaxEvents];
+    EventEntry signal[kMaxEvents];
 };
 
 // What a forwarded call carries into submission (all copied; nothing here is referenced after prepare()).
@@ -202,7 +246,8 @@ struct Request {
     uint32_t status;
     uint32_t reason;
     uint64_t enqueueUs;
-    uint64_t deadlineUs;
+    uint64_t queuedUs;            // when it became queued (a request held for its events: when its waits were reached)
+    uint64_t deadlineUs;          // kNoDeadline while held for its events
     uint64_t asyncStartUs;
     uint64_t asyncDeadlineUs;
     PianoAneRequestHeader header;
@@ -223,12 +268,27 @@ struct Request {
     uint64_t evidenceBytes;
     CallerMap *maps;
     CallerMap *retired;           // caller maps that ended while the caller waits: it releases them before returning
+    EventSet *events;             // its shared events (null: none)
+    bool answer;                  // an async no-wait call with events: the kext answers it once its waits are armed
+    bool answered;                // the kext answered the call (kPianoAneRequestAnswered): no caller waits; it ends with
+                                  // exactly one message (the helper's final one, or the failure message, abortSends)
+    bool announce;                // answered: the helper still has to see its announcement (kPianoAneRequestAnnounce)
+    bool notified;                // answered: the helper's final message was sent (prepareNotify)
+    bool closed;                  // its client closed: nothing is sent or signalled for it any more, it only releases
+    bool registering;             // its wait notifications are being registered: it stays held until settleEvents
+    bool ran;                     // the helper took it: its type-0 signals are due when it ends
+    bool startDue;                // dequeued: its type-2/3 signals go when unpin() settles the WaitRequest
     uint8_t *inlineBytes() { return reinterpret_cast<uint8_t *>(this + 1); }
     const uint8_t *inlineBytes() const { return reinterpret_cast<const uint8_t *>(this + 1); }
     uint8_t *reply() { return inlineBytes() + header.structIn; }
 };
 
+// An ending request's abort completion goes (after its type-0 signals, before its reference is released): it was
+// aborted, the kext owns its async reference, the helper set a target, and its client did not close (nobody would hear).
+inline bool abortSends(const Request *r) { return r->asyncOwned && r->abortPending && r->abortTarget && !r->closed; }
+
 struct Garbage {
+    EventSignal *signals = nullptr;   // performed first: before any abort completion or release of the same drain
     Request *requests = nullptr;
     SurfaceMap *surfaceMaps = nullptr;
     CallerMap *callerMaps = nullptr;
@@ -259,6 +319,7 @@ struct LockAccess {
 // One async notification prepared under the lock and sent after it (the request stays pinned until finishNotify).
 struct Notify {
     Request *request = nullptr;
+    EventSignal *signal = nullptr;    // a final notification's type-0 signals: performed before the send
     uint64_t ref[kAsyncRefWords] = {};
     uint64_t wakePort = 0;
     uint64_t callback = 0;
@@ -324,7 +385,9 @@ inline bool splitCallerMap(uint64_t address, uint64_t length, uint64_t page, Map
 // sendAsync(ref, wakePort, callback, refcon, result, args, n) (the kext: setAsyncReference64 on a copy of ref, then
 // sendAsyncResult64), releaseAsync(ref), releaseClient(client), releaseCallerMap(handle),
 // undoSurfaceLock(handle, kind, options), releaseSurfaceMap(handle); and armTimer(deadlineUs), which armDeadlines()
-// calls under the lock (the kext: thread_call_enter_delayed, which does not block).
+// calls under the lock (the kext: thread_call_enter_delayed, which does not block). The shared events, outside the
+// lock: resolveEvent(client, port) (a retained event of the user client's task, or null), eventValue(event) (its
+// completed value), signalEvent(event, value), releaseEvent(event).
 template <class Env>
 class Core {
 public:
@@ -394,21 +457,122 @@ public:
     // A request that never entered the table (prepare() succeeded, submit() not called).
     static void discard(Request *r)
     {
-        if (r) Env::release(r, r->allocSize);
+        if (!r) return;
+        if (r->events) releaseEvents(r->events);
+        Env::release(r, r->allocSize);
+    }
+
+    // ---- shared events, outside the lock ----
+
+    // The request's list, as the kext copied it from the caller during the call (block: kEventsBytes): each count at
+    // most kMaxEvents, else kReturnBadArgument (the reference driver's status); every port resolved in the user
+    // client's task (Env::resolveEvent), else kReturnNotFound and nothing is kept. A wait already reached is reached
+    // now and needs no notification. Two empty lists give no set (*out null).
+    static uint32_t loadEvents(void *client, const uint8_t *block, EventSet **out)
+    {
+        *out = nullptr;
+        const uint32_t waits = load32(block + kEventsWaitCount), signals = load32(block + kEventsSignalCount);
+        if (waits > kMaxEvents || signals > kMaxEvents) return kReturnBadArgument;
+        if (!waits && !signals) return kReturnSuccess;
+        auto *s = static_cast<EventSet *>(Env::alloc(sizeof(EventSet)));
+        if (!s) return kReturnNoMemory;
+        s->refs = 1;
+        s->start.by = 1;
+        s->end.by = 2;
+        uint32_t result = kReturnSuccess;
+        for (uint32_t i = 0; i < waits + signals && result == kReturnSuccess; ++i) {
+            const bool wait = i < waits;
+            const uint8_t *e = block + (wait ? kEventsWaits + i * kEventStride : kEventsSignals + (i - waits) * kEventStride);
+            EventEntry &entry = wait ? s->wait[s->waits] : s->signal[s->signals];
+            entry.event = Env::resolveEvent(client, load32(e + kEventPort));
+            if (!entry.event) {
+                result = kReturnNotFound;
+                break;
+            }
+            entry.type = load32(e + kEventType);
+            entry.value = load64(e + kEventValue);
+            if (wait) {
+                ++s->waits;
+                entry.reached = Env::eventValue(entry.event) >= entry.value;
+                entry.armed = !entry.reached;
+                s->open += entry.armed;
+            } else {
+                ++s->signals;
+                entry.action = entry.type == kSignalAtEnd                                      ? s->end.by
+                               : entry.type == kSignalAtSend || entry.type == kSignalAtStart ? s->start.by
+                                                                                             : 0;
+                s->start.count += entry.action == s->start.by;
+                s->end.count += entry.action == s->end.by;
+            }
+        }
+        if (result != kReturnSuccess) {
+            releaseEvents(s);
+            return result;
+        }
+        s->start.set = s->end.set = s;
+        *out = s;
+        return kReturnSuccess;
+    }
+
+    // Before submit(): the request owns the set. A no-wait async call (scalar 0 is 0) with events is answered by the
+    // kext (the reference driver returns such a call at once; the helper's reply would come only after the work).
+    static void attachEvents(Request *r, EventSet *s)
+    {
+        r->events = s;
+        r->answer = s && r->async && r->header.scalarInCount >= 1 && r->header.scalarIn[0] == 0;
+    }
+
+    // The registration step, outside the lock while registering(r) after submit(): listen(id, event, value) for each
+    // armed wait (armed, event and value are fixed after loadEvents; the caller's reference keeps the set). Returns the
+    // first failure, for settleEvents.
+    template <class Listen>
+    static uint32_t armWaits(const Request *r, Listen &&listen)
+    {
+        const EventSet *s = r->events;
+        for (uint32_t i = 0; i < s->waits; ++i) {
+            if (!s->wait[i].armed) continue;
+            const uint32_t rc = listen(r->id, s->wait[i].event, s->wait[i].value);
+            if (rc != kReturnSuccess) return rc;
+        }
+        return kReturnSuccess;
+    }
+
+    static void releaseEvents(EventSet *s)
+    {
+        if (__atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL)) return;
+        for (uint32_t i = 0; i < s->waits; ++i) Env::releaseEvent(s->wait[i].event);
+        for (uint32_t i = 0; i < s->signals; ++i) Env::releaseEvent(s->signal[i].event);
+        Env::release(s, sizeof(EventSet));
+    }
+
+    // One prepared signal action: its entries signalled with their values, then its reference dropped.
+    static void runSignal(EventSignal *a)
+    {
+        EventSet *s = a->set;
+        const uint8_t by = a->by;
+        for (uint32_t i = 0; i < s->signals; ++i) {
+            if (s->signal[i].action == by) Env::signalEvent(s->signal[i].event, s->signal[i].value);
+        }
+        releaseEvents(s);
     }
 
     // ---- the side effects, outside the lock ----
 
     static void drain(Garbage &g)
     {
+        while (EventSignal *a = g.signals) {
+            g.signals = a->next;
+            runSignal(a);
+        }
         while (Request *r = g.requests) {
             g.requests = r->next;
-            if (r->asyncOwned && r->abortPending && r->abortTarget) {
+            if (abortSends(r)) {
                 Env::sendAsync(r->asyncRef, r->wakePort, r->abortCallback, r->abortRefcon, r->abortResult, r->abortArgs,
                                r->abortCount);
             }
             if (r->asyncOwned) Env::releaseAsync(r->asyncRef);
             if (r->client) Env::releaseClient(r->client);
+            if (r->events) releaseEvents(r->events);
             Env::release(r, r->allocSize);
         }
         while (SurfaceMap *m = g.surfaceMaps) {
@@ -483,7 +647,9 @@ public:
     }
 
     // Step 2, the sweep: every waiting caller gets its refusal (helper_died); every request leaves the table (an async
-    // pending one with its abort completion, or silently without a target); every surface mapping leaves its table.
+    // pending or answered one with its abort completion: for an answered call the failure message the helper set at its
+    // announcement, after its type 0; without a target silently, an answered call counted events_lost); every surface
+    // mapping leaves its table.
     // drain() then does the IOKit side in the contract's order, and helperGone() lets the next helper attach.
     void sweepDetached(Garbage &g)
     {
@@ -492,9 +658,11 @@ public:
             Request *r = slot;
             if (!r) continue;
             switch (r->state) {
+                case State::EventWait:
                 case State::Queued:
                 case State::Dequeued:
                     finishCaller(r, kReturnUnsupported, kPianoAneReason_helper_died);
+                    if (r->answered) markAbort(r);   // the call returned: only its failure message can tell it
                     break;
                 case State::AsyncPending:
                     markAbort(r);
@@ -577,7 +745,8 @@ public:
 
     // The owning client closed: its client evidence is dropped; tell the helper (kind 2) and cancel its requests (as
     // on a deadline, reason caller_abort); an async pending one ends and its reference is released without a
-    // completion. Its surface mappings stay valid and count as orphaned.
+    // completion. Nobody hears any more: none of its requests sends a message or signals an event after this, each
+    // only releases (closed). Its surface mappings stay valid and count as orphaned.
     void clientClosed(uint64_t clientId, ClientEvidence *ce, Garbage &g)
     {
         if (ce) {
@@ -588,7 +757,9 @@ public:
         for (Request *&slot : fSlots) {
             Request *r = slot;
             if (!r || r->clientId != clientId) continue;
+            r->closed = true;
             switch (r->state) {
+                case State::EventWait:
                 case State::Queued:
                     finishCaller(r, kReturnAborted, kPianoAneReason_caller_abort);
                     end(r, g);
@@ -624,14 +795,24 @@ public:
         Request **free = nullptr;
         if (!fAttached || fDetaching) reason = kPianoAneReason_helper_died;
         else if (clientClosed) reason = kPianoAneReason_caller_abort;
+        else if (r->events && fEventsStopped) reason = kPianoAneReason_no_helper;   // no notification can come
         else {
+            // A request that will be held (a wait not reached when its list was loaded) has no time bound while held,
+            // so held requests have two limits of their own, from the table's size: all clients kMaxHeld, one client
+            // kMaxHeldPerClient (one stuck client cannot refuse every other client's event requests).
+            const bool holds = r->events && r->events->open;
+            uint32_t held = 0, heldByClient = 0;
             for (Request *&slot : fSlots) {
                 if (!slot) {
-                    free = &slot;
-                    break;
+                    if (!free) free = &slot;
+                } else if (slot->state == State::EventWait && slot->events->open) {
+                    ++held;
+                    heldByClient += slot->clientId == r->clientId;
                 }
             }
-            if (!free) reason = kPianoAneReason_queue_full;
+            if (!free || (holds && (held >= kMaxHeld || heldByClient >= kMaxHeldPerClient))) {
+                reason = kPianoAneReason_queue_full;
+            }
         }
         if (reason != kPianoAneReason_none) {
             const uint32_t status = reason == kPianoAneReason_caller_abort ? kReturnAborted : kReturnUnsupported;
@@ -649,16 +830,102 @@ public:
         r->state = State::Queued;
         r->callerWaiting = true;
         r->refs = 2;                       // the table and the waiting caller
-        r->enqueueUs = nowUs;
+        r->enqueueUs = r->queuedUs = nowUs;
         r->deadlineUs = nowUs + kDefaultDeadlineUs;
         *free = r;
         ++fStats[kPianoAneStat_calls_forwarded];
         const uint32_t bit = 1u << r->methodRow;
         *first = !(fFirstSeen & bit);
         fFirstSeen |= bit;
+        if (r->events) {
+            ++fStats[kPianoAneStat_events_requests];
+            fStats[kPianoAneStat_events_waits] += r->events->waits;
+            // Held (EventWait) while notifications are registered outside the lock, then by settleEvents until every
+            // wait is reached; a request without such a wait is held only for settleEvents (registering). No time
+            // bound while held: its deadline starts when it is queued (queue()).
+            r->state = State::EventWait;
+            r->registering = true;
+            r->deadlineUs = kNoDeadline;
+            return true;
+        }
         g.wakeHelper = true;
         return true;
     }
+
+    // A request with events after submit(): true while its wait notifications are to be registered (outside the lock,
+    // for every wait marked armed; armed never changes after loadEvents).
+    bool registering(const Request *r) const { return r->registering; }
+
+    // After the registration (status: the first failure, or success): a failure refuses the call with that status
+    // (nothing ran; notifications already registered stay with their events and find nothing later). Else the request
+    // is queued once every wait is reached, and a call to answer (attachEvents) is answered now: true, the caller
+    // returns success with no outputs at once (the kext then owns the async reference, kPianoAneRequestAnswered), and
+    // the helper is shown its announcement before anything else of it, so that it can set the failure message before
+    // the call can be lost.
+    bool settleEvents(Request *r, uint32_t status, uint64_t nowUs, Garbage &g)
+    {
+        if (!r->registering) return false;
+        r->registering = false;
+        if (r->state != State::EventWait) return false;   // ended meanwhile (client closed, helper died, kext stop)
+        if (status != kReturnSuccess) {
+            finishCaller(r, status, kPianoAneReason_no_memory);
+            end(r, g);
+            return false;
+        }
+        if (!r->events->open) queue(r, nowUs, g);
+        if (!r->answer) return false;
+        r->answered = true;
+        r->announce = true;
+        r->header.flags |= kPianoAneRequestAnswered;
+        r->asyncOwned = true;
+        r->callerWaiting = false;
+        r->replyReady = true;
+        r->status = kReturnSuccess;
+        ++fStats[kPianoAneStat_events_answered];
+        ++fStats[kPianoAneStat_calls_completed];
+        g.wakeHelper = true;
+        unref(r, g);   // the caller's reference: it returns now
+        return true;
+    }
+
+    // An IOSurface notification (any thread, under the lock): event reached at least value (the value it was
+    // registered with). id is the request's, as registered; a request that ended (or went on) meanwhile is not found
+    // or not held, and nothing changes.
+    void eventReached(uint64_t id, const void *event, uint64_t value, uint64_t nowUs, Garbage &g)
+    {
+        Request *r = find(id);
+        bool changed = false;
+        if (r && r->events && r->state == State::EventWait) {
+            EventSet *s = r->events;
+            for (uint32_t i = 0; i < s->waits; ++i) {
+                EventEntry &e = s->wait[i];
+                if (e.reached || e.event != event || e.value > value) continue;
+                e.reached = true;
+                --s->open;
+                ++fStats[kPianoAneStat_events_waits_reached];
+                changed = true;
+            }
+            if (!s->open && !r->registering) queue(r, nowUs, g);
+        }
+        if (!changed) ++fStats[kPianoAneStat_events_callbacks_stale];
+    }
+
+    // The kext stops: every request still held for its events ends (no notification can release it any more): a
+    // waiting caller with kReturnNotAttached, an answered call with its failure message (after its type 0; the kext's
+    // drain at stop still sends); later notifications find nothing.
+    void stopEvents(Garbage &g)
+    {
+        fEventsStopped = true;
+        for (Request *&slot : fSlots) {
+            Request *r = slot;
+            if (!r || r->state != State::EventWait) continue;
+            finishCaller(r, kReturnNotAttached, kPianoAneReason_no_helper);
+            if (r->answered) markAbort(r);
+            end(r, g);
+        }
+        g.wakeCallers = true;
+    }
+    bool eventsStopped() const { return fEventsStopped; }
 
     uint64_t deadlineUs(const Request *r) const { return r->deadlineUs; }
 
@@ -670,15 +937,17 @@ public:
     bool callerBusy(const Request *r) const { return r->accesses != 0; }
 
     // After each wake of the caller (or before its first sleep): Done when its outcome is final. A timed-out or
-    // aborted wait cancels the request: still queued, it leaves the table; dequeued, it stays known to the helper as
-    // kind 3 until the helper completes it.
+    // aborted wait cancels the request: still held or queued, it leaves the table; dequeued, it stays known to the
+    // helper as kind 3 until the helper completes it. Held for its events there is no deadline (kNoDeadline): only its
+    // waits reached (queue() wakes it to take up its deadline), a signal to the thread, the client's close, the
+    // helper's exit or the kext's stop end the wait.
     Step callerCheck(Request *r, uint64_t nowUs, bool interrupted, Garbage &g)
     {
         if (r->replyReady) return Step::Done;
         if (!interrupted && nowUs < r->deadlineUs) return Step::Wait;
-        const uint32_t reason = interrupted ? kPianoAneReason_caller_abort : kPianoAneReason_deadline;
-        finishCaller(r, interrupted ? kReturnAborted : kReturnUnsupported, reason);
-        if (r->state == State::Queued) {
+        finishCaller(r, interrupted ? kReturnAborted : kReturnUnsupported,
+                     interrupted ? kPianoAneReason_caller_abort : kPianoAneReason_deadline);
+        if (r->state == State::Queued || r->state == State::EventWait) {
             end(r, g);
         } else if (r->state == State::Dequeued) {
             r->state = State::Cancelled;
@@ -722,7 +991,10 @@ public:
 
     // ---- the helper's requests (under the lock) ----
 
-    // The next item for WaitRequest: a notice (kind 2 / 3) or the oldest queued call, which becomes dequeued. A call is
+    // The next item for WaitRequest: a notice (kind 2 / 3), the oldest announcement of an answered call (its header
+    // with kPianoAneRequestAnnounce and its inline bytes; its state does not change), or the oldest queued call, which
+    // becomes dequeued. An answered call's announcement always comes before the call (both wait in the table; the
+    // announcement is set in the same locked step that answers it, before it can be queued). A call or announcement is
     // pinned (*pinned) so the caller of dequeue can copy its inline bytes after the lock; unpin() it then. The item
     // must fit the helper's buffer (capacity: the header, plus a call's inline bytes); one that does not stays where
     // it is and *noSpace is set (the helper retries with a larger buffer; the order is kept).
@@ -748,7 +1020,7 @@ public:
             out.clientId = n.clientId;
             return true;
         }
-        Request *oldest = nullptr;
+        Request *oldest = nullptr, *announce = nullptr;
         for (Request *r : fSlots) {
             if (!r) continue;
             if (r->cancelNotice) {
@@ -764,23 +1036,43 @@ public:
                 out.clientId = r->clientId;
                 return true;
             }
+            if (r->announce && (!announce || r->id < announce->id)) announce = r;
             if (r->state == State::Queued && (!oldest || r->id < oldest->id)) oldest = r;
         }
-        if (!oldest) return false;
-        if (capacity < sizeof(PianoAneRequestHeader) + uint64_t{oldest->header.structIn}) {
+        Request *next = announce ? announce : oldest;
+        if (!next) return false;
+        if (capacity < sizeof(PianoAneRequestHeader) + uint64_t{next->header.structIn}) {
             if (noSpace) *noSpace = true;
             return false;
         }
-        oldest->state = State::Dequeued;
-        out = oldest->header;
-        out.remainingMs = static_cast<uint32_t>(oldest->deadlineUs > nowUs ? (oldest->deadlineUs - nowUs) / kUsPerMs : 0);
-        out.inlineBytes = oldest->header.structIn;
-        ++oldest->refs;
-        *pinned = oldest;
+        out = next->header;
+        out.inlineBytes = next->header.structIn;
+        if (next == announce) {
+            announce->announce = false;
+            out.flags |= kPianoAneRequestAnnounce;
+            out.remainingMs = 0;
+            ++fStats[kPianoAneStat_events_announced];
+        } else {
+            oldest->state = State::Dequeued;
+            oldest->ran = true;
+            oldest->startDue = oldest->events != nullptr;
+            out.remainingMs = static_cast<uint32_t>(oldest->deadlineUs > nowUs ? (oldest->deadlineUs - nowUs) / kUsPerMs : 0);
+        }
+        ++next->refs;
+        *pinned = next;
         return true;
     }
 
-    void unpin(Request *r, Garbage &g) { unref(r, g); }
+    // After a WaitRequest copied the call out: its start signals (types 2, 3: sent, started) are queued here, so the
+    // WaitRequest performs them before it returns the call to the helper.
+    void unpin(Request *r, Garbage &g)
+    {
+        if (r->startDue) {
+            r->startDue = false;
+            g.signals = queueSignal(r->events->start, g.signals);
+        }
+        unref(r, g);
+    }
 
     void countWait() { ++fStats[kPianoAneStat_helper_waits]; }
 
@@ -801,6 +1093,16 @@ public:
             ++fStats[kPianoAneStat_completes_ignored];
             end(r, g);
             return kReturnSuccess;
+        }
+        if (r->answered && (status != kReturnSuccess || scalarCount || structOutSize || asyncMs == kPianoAneAsyncFinal)) {
+            // The call was answered: its outcome goes only by a message. An error ends it with the failure message
+            // the helper set at its announcement (none set: silently, events_lost); outputs, or a final reply (no
+            // message would ever come), have nowhere to go and end it the same way.
+            const bool error = status != kReturnSuccess;
+            ++fStats[error ? kPianoAneStat_async_dropped : kPianoAneStat_completes_refused];
+            markAbort(r);
+            end(r, g);
+            return error ? kReturnSuccess : kReturnBadArgument;
         }
         if (scalarCount > r->header.scalarOutMax || (structOutSize && structOutSize != r->header.structOut)) {
             ++fStats[kPianoAneStat_completes_refused];
@@ -844,13 +1146,16 @@ public:
 
     // The abort completion an async request sends on its deadline or the helper's death. Without a target (callback,
     // refcon) the abort only releases the reference (async_aborted_silent); a target must pass the same rule as
-    // AsyncNotify's.
+    // AsyncNotify's. An answered call takes it from its announcement on, while still held or queued too: it is its
+    // failure message, sent if the call ends without the helper's own message.
     uint32_t setAbortCompletion(uint64_t generation, uint64_t id, uint32_t result, bool hasTarget, uint64_t callback,
                                 uint64_t refcon, const uint64_t *args, uint64_t count)
     {
         if (!isHelper(generation)) return kReturnNotAttached;
         Request *r = find(id);
-        if (!r || !r->async || (r->state != State::Dequeued && r->state != State::AsyncPending)) return kReturnNotFound;
+        const bool live = r && (r->state == State::Dequeued || r->state == State::AsyncPending ||
+                                (r->answered && (r->state == State::EventWait || r->state == State::Queued)));
+        if (!live || !r->async) return kReturnNotFound;
         if (count > kMaxAsyncArgs) return kReturnBadArgument;
         if (hasTarget && !(targetNamed(r, callback) && targetNamed(r, refcon))) return refuseAsyncTarget();
         r->abortTarget = hasTarget;
@@ -884,7 +1189,13 @@ public:
         n.result = result;
         for (uint64_t i = 0; i < count; ++i) n.args[i] = args[i];
         ++fStats[kPianoAneStat_async_sent];
-        if (final) end(r, g);
+        if (final) {
+            // Its type-0 signals precede the message that completes it (the reference signals before the result). An
+            // answered call's one message is this one: its failure message is not sent any more.
+            if (r->events) n.signal = queueSignal(r->events->end, n.signal);
+            r->notified = true;
+            end(r, g);
+        }
         return kReturnSuccess;
     }
 
@@ -894,20 +1205,30 @@ public:
         n.request = nullptr;
     }
 
-    // ExtendDeadline: adds time, capped at 600 s from enqueue (a call) or from the async start; returns the remaining ms.
+    // A prepared notification's signals, outside the lock and before the send.
+    static void signalBeforeSend(Notify &n)
+    {
+        if (n.signal) runSignal(n.signal);
+        n.signal = nullptr;
+    }
+
+    // ExtendDeadline: adds time, capped at 600 s from when the call was queued or from the async start; returns the
+    // remaining ms. A request held for its events has no deadline to extend.
     uint32_t extendDeadline(uint64_t generation, uint64_t id, uint64_t extraMs, uint64_t nowUs, uint64_t *remainingMs,
                             Garbage &g)
     {
         if (!isHelper(generation)) return kReturnNotAttached;
         Request *r = find(id);
-        if (!r || r->state == State::Cancelled || r->state == State::Ended) return kReturnNotFound;
+        if (!r || r->state == State::Cancelled || r->state == State::Ended || r->state == State::EventWait) {
+            return kReturnNotFound;
+        }
         const uint64_t extra = extraMs > kPianoAneMaxDeadlineMs ? kMaxDeadlineUs : extraMs * kUsPerMs;
         uint64_t &deadline = r->state == State::AsyncPending ? r->asyncDeadlineUs : r->deadlineUs;
-        const uint64_t start = r->state == State::AsyncPending ? r->asyncStartUs : r->enqueueUs;
+        const uint64_t start = r->state == State::AsyncPending ? r->asyncStartUs : r->queuedUs;
         const uint64_t cap = start + kMaxDeadlineUs;
         deadline = deadline + extra > cap ? cap : deadline + extra;
         *remainingMs = deadline > nowUs ? (deadline - nowUs) / kUsPerMs : 0;
-        if (r->state == State::AsyncPending) g.rearmTimer = true;
+        if (r->state == State::AsyncPending || r->answered) g.rearmTimer = true;
         return kReturnSuccess;
     }
 
@@ -918,7 +1239,27 @@ public:
         uint64_t next = 0;
         for (Request *&slot : fSlots) {
             Request *r = slot;
-            if (!r || r->state != State::AsyncPending) continue;
+            if (!r) continue;
+            if (r->answered && (r->state == State::Queued || r->state == State::Dequeued)) {
+                // An answered call before its Complete (queued, dequeued; held for its events it has no time bound):
+                // nobody waits in the call, so its deadline is kept here. Past it, it ends with its failure message
+                // (queued: now; dequeued: the helper is told (kind 3) and its Complete ends it).
+                if (r->deadlineUs > nowUs) {
+                    if (!next || r->deadlineUs < next) next = r->deadlineUs;
+                    continue;
+                }
+                countRefusal(kPianoAneReason_deadline, r->header.selector, r->header.path);
+                markAbort(r);
+                if (r->state == State::Dequeued) {
+                    r->state = State::Cancelled;
+                    r->cancelNotice = true;
+                    g.wakeHelper = true;
+                } else {
+                    end(r, g);
+                }
+                continue;
+            }
+            if (r->state != State::AsyncPending) continue;
             if (r->asyncDeadlineUs <= nowUs) {
                 markAbort(r);
                 end(r, g);
@@ -1226,6 +1567,7 @@ public:
             kPianoAneStatCount, kPianoAneStat_refused_no_helper, kPianoAneStat_refused_unmatched,
             kPianoAneStat_refused_queue_full, kPianoAneStat_refused_deadline, kPianoAneStat_refused_helper_died,
             kPianoAneStat_refused_caller_abort, kPianoAneStat_refused_bad_complete, kPianoAneStat_refused_no_memory,
+            kPianoAneStat_refused_bad_events,
         };
         if (reason < kPianoAneReasonCount && index[reason] < kPianoAneStatCount) ++fStats[index[reason]];
         noteRefusal(selector, path == kPianoAnePathDirect ? Path::Direct : Path::Regular, reason);
@@ -1284,6 +1626,30 @@ private:
             if (r && r->id == id) return r;
         }
         return nullptr;
+    }
+
+    // Queued for the helper. A request held for its events takes up its deadline only now (an answered one the async
+    // bound, watched by the timer; a waiting caller its call's, which it takes up when woken).
+    void queue(Request *r, uint64_t nowUs, Garbage &g)
+    {
+        r->state = State::Queued;
+        r->queuedUs = nowUs;
+        r->deadlineUs = nowUs + (r->answer ? kDefaultAsyncUs : kDefaultDeadlineUs);
+        if (r->answer) g.rearmTimer = true;
+        if (r->callerWaiting) g.wakeCallers = true;
+        g.wakeHelper = true;
+    }
+
+    // Takes the action once (its entries: type 0 for the end action; 2 and 3 for the start), pins the set, and pushes
+    // the action on list; an action with no entry, or taken before, is not pushed.
+    EventSignal *queueSignal(EventSignal &a, EventSignal *list)
+    {
+        if (a.taken || !a.count) return list;
+        a.taken = true;
+        fStats[kPianoAneStat_events_signalled] += a.count;
+        __atomic_add_fetch(&a.set->refs, 1, __ATOMIC_ACQ_REL);
+        a.next = list;
+        return &a;
     }
 
     bool clientGone(const Request *r) const { return r->state == State::Cancelled && r->reason == kPianoAneReason_caller_abort; }
@@ -1428,6 +1794,7 @@ private:
         }
         releaseAccess(r, g);
         r->cancelNotice = false;
+        r->announce = false;
         r->state = State::Ended;
         unref(r, g);
     }
@@ -1435,6 +1802,17 @@ private:
     void unref(Request *r, Garbage &g)
     {
         if (--r->refs) return;
+        // Its type-0 signals, once, before whatever else this drain sends or releases (the reference signals at every
+        // completion, before the result), and only before an outcome the client gets: a request the helper took (its
+        // caller hears in the call), or an answered call whose failure message goes now (the helper's own final
+        // message queued them already). A closed client's requests only release; an answered call that ends with no
+        // message is counted (events_lost: no failure message was set, as when the helper died between the answer and
+        // its SetAbortCompletion).
+        if (r->events && !r->closed) {
+            const bool sends = abortSends(r);
+            if (r->answered ? sends : r->ran) g.signals = queueSignal(r->events->end, g.signals);
+            if (r->answered && !sends && !r->notified) ++fStats[kPianoAneStat_events_lost];
+        }
         if (r->asyncOwned) ++fStats[kPianoAneStat_async_released];
         r->callerWaiting = false;
         while (CallerMap *m = r->retired) {
@@ -1489,6 +1867,11 @@ private:
                 for (const Request *r : fSlots) n += r && r->state == State::AsyncPending;
                 return n;
             }
+            case kPianoAneStat_events_waiting: {
+                uint64_t n = 0;
+                for (const Request *r : fSlots) n += r && r->state == State::EventWait;
+                return n;
+            }
             case kPianoAneStat_caller_maps_live: return fCallerLive;
             case kPianoAneStat_surface_maps_live: return fSurfaceLive;
             case kPianoAneStat_surface_locks_live: return fLocksLive;
@@ -1528,6 +1911,7 @@ private:
     bool fAttached;
     bool fDetaching;
     bool fReady;
+    bool fEventsStopped;
 };
 
 } // namespace pianoane::transport

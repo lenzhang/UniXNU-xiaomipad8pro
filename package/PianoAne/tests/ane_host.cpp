@@ -25,6 +25,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <variant>
 #include <vector>
@@ -67,7 +68,69 @@ struct Ledger {
 };
 static Ledger ledger;
 
+// A model of IOSurfaceSharedEvent, as unkind as the tablet's binary (W-131 review): port names per task (the user
+// client stands for its task), a completed value, the references (the client's own, one per retain of the kext, one
+// per notification), the values the kext signalled, and the notifications: each fires once, when its value is
+// reached, never inline (Harness::fire() is the IOSurface event work loop), and passes the value it was REGISTERED
+// with. There is no cancel: a notification stays until it fires, a failed registration's too. Freeing the client's own
+// reference signals the event to ~0 (every notification fires; the port name is gone).
+struct FakeEvent {
+    uint64_t value = 0;
+    long refs = 1;
+    bool clientHolds = true;                 // the client's own reference (its port name)
+    std::vector<uint64_t> signals;
+    struct Listener {
+        uint64_t id;
+        uint64_t value;
+    };
+    std::vector<Listener> listeners;
+};
+struct EventWorld {
+    std::mutex lock;
+    std::map<std::pair<const void *, uint32_t>, std::unique_ptr<FakeEvent>> ports;
+    long resolves = 0;
+    long releases = 0;
+    long registrations = 0;
+    long failRegistration = -1;              // this registration (0-based) fails with kReturnNoMemory
+};
+static EventWorld world;
+
 struct TestEnv {
+    // IOSurfaceSharedEvent::retainFromTask(task, port): a retained event of the task, or null.
+    static void *resolveEvent(void *client, uint32_t port)
+    {
+        std::lock_guard<std::mutex> hold(world.lock);
+        auto it = world.ports.find({client, port});
+        if (it == world.ports.end() || !it->second->clientHolds) return nullptr;
+        ++it->second->refs;
+        ++world.resolves;
+        return it->second.get();
+    }
+    static uint64_t eventValue(void *event)
+    {
+        std::lock_guard<std::mutex> hold(world.lock);
+        return static_cast<FakeEvent *>(event)->value;
+    }
+    static void signalEvent(void *event, uint64_t value)
+    {
+        {
+            std::lock_guard<std::mutex> hold(world.lock);
+            auto *e = static_cast<FakeEvent *>(event);
+            CHECK(e->refs > long(e->clientHolds));   // signalled only while the kext holds it
+            if (value > e->value) e->value = value;  // signalCompleted: a compare-and-swap to the larger value
+            e->signals.push_back(value);
+        }
+        std::lock_guard<std::mutex> hold(ledger.lock);
+        if (ledger.recordOrder) ledger.order.push_back("signal");
+    }
+    static void releaseEvent(void *event)
+    {
+        std::lock_guard<std::mutex> hold(world.lock);
+        auto *e = static_cast<FakeEvent *>(event);
+        CHECK(e->refs > long(e->clientHolds));
+        --e->refs;
+        ++world.releases;
+    }
     static void *alloc(size_t size)
     {
         std::lock_guard<std::mutex> hold(ledger.lock);
@@ -166,6 +229,130 @@ static void put32(uint8_t *p, uint32_t v)
 
 static uint64_t nextPort = 0x1000;
 static int fakeClient;   // the "user client" the requests retain
+static int otherClient;  // another client's task
+
+// A shared-events list as the client builds it (kEventsBytes at +0xc30 of the request): counts, then up to 64 waits
+// and 64 signals of (port, type, value). forgedWaits / forgedSignals replace the counts.
+struct EventItem {
+    uint32_t port;
+    uint32_t type;
+    uint64_t value;
+};
+static std::vector<uint8_t> eventList(const std::vector<EventItem> &waits, const std::vector<EventItem> &signals,
+                                      int64_t forgedWaits = -1, int64_t forgedSignals = -1)
+{
+    std::vector<uint8_t> b(kEventsBytes, 0);
+    CHECK(waits.size() <= kMaxEvents && signals.size() <= kMaxEvents);
+    put32(b.data() + kEventsWaitCount, forgedWaits >= 0 ? uint32_t(forgedWaits) : uint32_t(waits.size()));
+    put32(b.data() + kEventsSignalCount, forgedSignals >= 0 ? uint32_t(forgedSignals) : uint32_t(signals.size()));
+    for (size_t i = 0; i < waits.size(); ++i) {
+        uint8_t *e = b.data() + kEventsWaits + i * kEventStride;
+        put32(e + kEventPort, waits[i].port);
+        put32(e + kEventType, waits[i].type);
+        put64(e + kEventValue, waits[i].value);
+    }
+    for (size_t i = 0; i < signals.size(); ++i) {
+        uint8_t *e = b.data() + kEventsSignals + i * kEventStride;
+        put32(e + kEventPort, signals[i].port);
+        put32(e + kEventType, signals[i].type);
+        put64(e + kEventValue, signals[i].value);
+    }
+    return b;
+}
+
+// A shared event of a task under a port name.
+static FakeEvent *newEvent(uint32_t port, uint64_t value = 0, const void *task = &fakeClient)
+{
+    std::lock_guard<std::mutex> hold(world.lock);
+    auto &slot = world.ports[{task, port}];
+    CHECK(!slot);
+    slot.reset(new FakeEvent());
+    slot->value = value;
+    return slot.get();
+}
+
+static std::vector<uint64_t> signalsOf(FakeEvent *e)
+{
+    std::lock_guard<std::mutex> hold(world.lock);
+    return e->signals;
+}
+
+static uint64_t valueOf(FakeEvent *e)
+{
+    std::lock_guard<std::mutex> hold(world.lock);
+    return e->value;
+}
+
+// The client signals its own event.
+static void setValue(FakeEvent *e, uint64_t value)
+{
+    std::lock_guard<std::mutex> hold(world.lock);
+    e->value = value;
+}
+
+// The client frees its own reference (it released the event, or its task died): IOSurface signals it to ~0.
+static void dropClientRef(FakeEvent *e)
+{
+    std::lock_guard<std::mutex> hold(world.lock);
+    CHECK(e->clientHolds);
+    e->clientHolds = false;
+    --e->refs;
+    e->value = UINT64_MAX;
+}
+
+// Every retain of the kext released; only the client's own reference and the notifications still registered remain.
+static void checkEventsBalanced()
+{
+    std::lock_guard<std::mutex> hold(world.lock);
+    CHECK(world.resolves == world.releases);
+    for (auto &[key, e] : world.ports) {
+        (void)key;
+        CHECK(e->refs == long(e->clientHolds) + long(e->listeners.size()));
+    }
+}
+
+static void resetEvents()
+{
+    std::lock_guard<std::mutex> hold(world.lock);
+    world.ports.clear();
+    world.resolves = world.releases = world.registrations = 0;
+    world.failRegistration = -1;
+}
+
+// IOSurfaceSharedEvent::notifyListener: the notification retains the event and fires later. It is added before the
+// agent-mask step whose result is returned, so a failed registration stays registered and may still fire.
+static uint32_t listen(uint64_t id, void *event, uint64_t value)
+{
+    std::lock_guard<std::mutex> hold(world.lock);
+    auto *e = static_cast<FakeEvent *>(event);
+    ++e->refs;
+    e->listeners.push_back({id, value});
+    return world.registrations++ == world.failRegistration ? kReturnNoMemory : kReturnSuccess;
+}
+
+// The notifications due now (their values reached; at most max), taken from the events: (request id, event, the value
+// each was registered with, as IOSurface passes it).
+static std::vector<std::tuple<uint64_t, FakeEvent *, uint64_t>> dueNotifications(size_t max = SIZE_MAX)
+{
+    std::vector<std::tuple<uint64_t, FakeEvent *, uint64_t>> due;
+    std::lock_guard<std::mutex> hold(world.lock);
+    for (auto &[key, e] : world.ports) {
+        (void)key;
+        auto &list = e->listeners;
+        for (auto it = list.begin(); it != list.end();) {
+            if (e->value < it->value || due.size() == max) {
+                ++it;
+                continue;
+            }
+            due.emplace_back(it->id, e.get(), it->value);
+            --e->refs;
+            it = list.erase(it);
+        }
+    }
+    return due;
+}
+
+static std::vector<uint8_t> blob(size_t size, uint8_t fill = 0);
 
 // A single-threaded harness: the lock is implicit, time is explicit.
 struct Harness {
@@ -199,6 +386,8 @@ struct Harness {
         bool async = false;
         uint64_t port = 0;
         bool first = false;
+        bool answered = false;   // the kext answered it (success, no outputs; the kext owns the reference)
+        uint64_t id = 0;
     };
 
     void drain(Garbage &g)
@@ -220,8 +409,12 @@ struct Harness {
         CHECK(core->helperGone());
     }
 
+    // The kext's forward(): with a shared-events list (events) the list is loaded and attached before submit (a
+    // refusal returns its status, counted bad_events), and a request that registers its waits does so outside the
+    // lock and settles (settle(); deferSettle leaves that to the test).
     Call call(Path path, uint32_t selector, std::vector<uint8_t> input, uint32_t structOut, uint32_t scalarOutMax,
-              bool async, uint64_t clientId = 1, bool closed = false)
+              bool async, uint64_t clientId = 1, bool closed = false, const std::vector<uint8_t> *events = nullptr,
+              uint64_t scalar = 7, bool deferSettle = false, void *task = &fakeClient)
     {
         Call c;
         c.async = async;
@@ -230,7 +423,6 @@ struct Harness {
             c.port = (nextPort += 0x10);
             ref[0] = c.port | 1;   // kIOUCAsync64Flag, as is_io_connect_async_method sets it; refCnt 0 from the client
         }
-        const uint64_t scalar = 7;
         Submission s{};
         s.clientId = clientId;
         s.client = &fakeClient;
@@ -252,11 +444,54 @@ struct Harness {
         s.clientEvidence = evidence(clientId);
         Request *r = TestCore::prepare(s);
         CHECK(r);
+        if (events) {
+            EventSet *set = nullptr;
+            const uint32_t rc = TestCore::loadEvents(task, events->data(), &set);
+            if (rc != kReturnSuccess) {
+                TestCore::discard(r);
+                core->countRefusal(kPianoAneReason_bad_events, selector, path);
+                c.refusal = Outcome{rc, kPianoAneReason_bad_events, 0, 0, false};
+                return c;
+            }
+            TestCore::attachEvents(r, set);
+        }
         Garbage g;
         c.queued = core->submit(r, now, closed, g, &c.refusal, &c.first);
-        if (c.queued) c.request = r;
+        if (c.queued) c.request = r, c.id = r->id;
         drain(g);
+        if (c.queued && core->registering(r) && !deferSettle) settle(c);
         return c;
+    }
+
+    // The registration (outside the lock) and settleEvents: an answered call returns success with no outputs now.
+    void settle(Call &c)
+    {
+        const uint32_t status = TestCore::armWaits(c.request, listen);
+        Garbage g;
+        if (core->settleEvents(c.request, status, now, g)) {
+            c.answered = true;
+            c.request = nullptr;
+        }
+        drain(g);
+    }
+
+    // The IOSurface event work loop: every notification due fires once (eventReached under the lock, then drain).
+    size_t fire(size_t max = SIZE_MAX)
+    {
+        const auto due = dueNotifications(max);
+        for (auto &[id, event, value] : due) {
+            Garbage g;
+            core->eventReached(id, event, value, now, g);
+            drain(g);
+        }
+        return due.size();
+    }
+
+    // An async direct selector-2 call (0xc50 in, 0x40 out) with a shared-events list; scalar 0 is the no-wait call.
+    Call eventCall(const std::vector<uint8_t> &events, uint64_t scalar = 0, uint64_t clientId = 1, bool deferSettle = false,
+                   void *task = &fakeClient)
+    {
+        return call(Path::Direct, 2, blob(0xc50), 0x40, 0, true, clientId, false, &events, scalar, deferSettle, task);
     }
 
     // The caller's side after a wake (or a timeout / abort): Done -> finish and return the outcome.
@@ -407,6 +642,7 @@ struct Harness {
         uint32_t rc = core->prepareNotify(generation, id, result, final, callback, refcon, args.data(), args.size(), n, g);
         drain(g);
         if (rc) return rc;
+        TestCore::signalBeforeSend(n);
         TestEnv::sendAsync(n.ref, n.wakePort, n.callback, n.refcon, n.result, n.args, n.count);
         Garbage g2;
         core->finishNotify(n, g2);
@@ -442,7 +678,7 @@ struct Harness {
     uint64_t stat(unsigned index) const { return core->stat(index); }
 };
 
-static std::vector<uint8_t> blob(size_t size, uint8_t fill = 0)
+static std::vector<uint8_t> blob(size_t size, uint8_t fill)
 {
     return std::vector<uint8_t>(size, fill);
 }
@@ -2446,6 +2682,1066 @@ static void testConcurrentTrace()
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Shared events (the request's list at +0xc30): the kext loads it in the call, holds the request until its waits are
+// reached (no time bound), answers a no-wait call at once and announces it to the helper, signals types 2 and 3 when
+// the helper takes the request and type 0 once, right before the outcome reaches the client. An answered call ends
+// with exactly one message: the helper's, or the failure message the helper set at the announcement.
+
+constexpr uint32_t kFailure = 0xe00002c9u;   // the helper's failure message's result (kIOReturnInternalError)
+
+static void startOrder()
+{
+    std::lock_guard<std::mutex> hold(ledger.lock);
+    ledger.order.clear();
+    ledger.recordOrder = true;
+}
+
+static std::vector<std::string> stopOrder()
+{
+    std::lock_guard<std::mutex> hold(ledger.lock);
+    ledger.recordOrder = false;
+    return ledger.order;
+}
+
+// The helper's answer to an announcement: the failure message (its words: the event word 0, the request, state 0) as
+// the call's abort completion, to the target the client's open named.
+static uint32_t setFailure(Harness &h, uint64_t id)
+{
+    const uint64_t words[3] = {0, id, 0};
+    return h.core->setAbortCompletion(h.generation, id, kFailure, true, kCallback, kRefcon, words, 3);
+}
+
+// The next client call for the helper: notices skipped; an answered call's announcement answered as the helper does
+// (setFailure), or left (setAbort false: the helper died before it could).
+static bool takeCall(Harness &h, PianoAneRequestHeader &hdr, bool setAbort = true)
+{
+    while (h.takeNext(hdr)) {
+        if (hdr.kind != kPianoAneKindCall) continue;
+        if (!(hdr.flags & kPianoAneRequestAnnounce)) return true;
+        CHECK(hdr.flags & kPianoAneRequestAnswered);
+        if (setAbort) CHECK(setFailure(h, hdr.requestId) == 0);
+    }
+    return false;
+}
+
+// The next n client records are announcements (none of them a call; notices skipped); each answered as the helper
+// does.
+static void takeAnnouncements(Harness &h, unsigned n, bool setAbort = true)
+{
+    PianoAneRequestHeader hdr{};
+    for (unsigned i = 0; i < n; ++i) {
+        do CHECK(h.takeNext(hdr));
+        while (hdr.kind != kPianoAneKindCall);
+        CHECK(hdr.flags & kPianoAneRequestAnnounce);
+        if (setAbort) CHECK(setFailure(h, hdr.requestId) == 0);
+    }
+}
+
+// The helper's reply to an answered call: Complete with no outputs, then the final message.
+static void answer(Harness &h, uint64_t id, uint32_t result = 0)
+{
+    CHECK(h.complete(id, 0) == 0);
+    CHECK(h.notify(id, result, true, {}, kCallback, kRefcon) == 0);
+}
+
+// The one message an answered call's client got, with this result; its reference released once.
+static bool oneMessage(uint64_t port, uint32_t result)
+{
+    return ledger.sends[port].size() == 1 && ledger.sends[port][0].result == result && ledger.kextReleases[port] == 1;
+}
+
+// No message, the reference released once (a closed client's call, or a lost one).
+static bool noMessage(uint64_t port)
+{
+    return ledger.sends[port].empty() && ledger.kextReleases[port] == 1;
+}
+
+static std::vector<uint64_t> sorted(std::vector<uint64_t> v)
+{
+    std::sort(v.begin(), v.end());
+    return v;
+}
+
+// The list's bounds: 64 of each load; 65 or a forged count is refused before any port is resolved; a port that does
+// not name an event of the client's own task (forged entries, another task's name) refuses the call with every
+// retain released; two empty lists are no list.
+static void testEventsLoad()
+{
+    resetEvents();
+    Harness h;
+    h.attach();
+    h.open(1, kCallback, kRefcon);
+    FakeEvent *a = newEvent(0x101), *b = newEvent(0x102);
+    newEvent(0x201, 0, &otherClient);
+    const std::vector<EventItem> waits(kMaxEvents, EventItem{0x101, 0, 0});
+    const std::vector<EventItem> signals(kMaxEvents, EventItem{0x102, kSignalAtEnd, 1});
+    auto c = h.eventCall(eventList(waits, signals));
+    CHECK(c.queued && c.answered && !c.request);
+    CHECK(world.resolves == 2 * long(kMaxEvents) && world.registrations == 0);   // every wait reached already
+    PianoAneRequestHeader hdr{};
+    CHECK(takeCall(h, hdr) && hdr.requestId == c.id && (hdr.flags & kPianoAneRequestAnswered));
+    answer(h, c.id);
+    CHECK(signalsOf(b) == std::vector<uint64_t>(kMaxEvents, 1) && signalsOf(a).empty());
+    CHECK(h.stat(kPianoAneStat_events_signalled) == kMaxEvents && h.stat(kPianoAneStat_events_waits) == kMaxEvents);
+
+    const long resolves = world.resolves;
+    const std::vector<std::vector<uint8_t>> bounds = {
+        eventList({}, {}, kMaxEvents + 1), eventList({}, {}, 0, kMaxEvents + 1),
+        eventList({}, {}, 0xffffffffu), eventList({}, {}, 0, 0x80000000u),
+    };
+    for (const auto &list : bounds) {
+        auto r = h.eventCall(list);
+        CHECK(!r.queued && r.refusal.status == kReturnBadArgument && r.refusal.reason == kPianoAneReason_bad_events);
+        h.refusedSubmission(r);
+    }
+    CHECK(world.resolves == resolves && h.stat(kPianoAneStat_refused_bad_events) == bounds.size());
+
+    // A count larger than the entries written (the next one names port 0), another task's port name, an unknown
+    // signal port: kReturnNotFound, and what was resolved is released.
+    const std::vector<std::vector<uint8_t>> ports = {
+        eventList({{0x101, 0, 0}, {0x101, 0, 0}}, {{0x102, kSignalAtEnd, 1}}, 3),
+        eventList({{0x101, 0, 0}, {0x201, 0, 0}}, {}),
+        eventList({{0x101, 0, 0}}, {{0x102, kSignalAtEnd, 1}, {0x999, kSignalAtEnd, 1}}),
+    };
+    for (const auto &list : ports) {
+        auto r = h.eventCall(list);
+        CHECK(!r.queued && r.refusal.status == kReturnNotFound && r.refusal.reason == kPianoAneReason_bad_events);
+        h.refusedSubmission(r);
+    }
+    CHECK(world.resolves > resolves && world.resolves == world.releases);
+    CHECK(h.stat(kPianoAneStat_refused_bad_events) == bounds.size() + ports.size());
+    // The same port name in the other task resolves there only.
+    {
+        auto r = h.eventCall(eventList({{0x201, 0, 0}}, {}), 0, 1, false, &otherClient);
+        CHECK(r.queued && r.answered && takeCall(h, hdr) && hdr.requestId == r.id);
+        answer(h, r.id);
+    }
+
+    // Two empty lists: a plain call (not held, not answered; the helper's reply goes to the caller).
+    auto none = h.eventCall(eventList({}, {}));
+    CHECK(none.queued && !none.answered && none.request);
+    CHECK(takeCall(h, hdr) && !(hdr.flags & kPianoAneRequestAnswered));
+    CHECK(h.complete(hdr.requestId, 0, blob(0x40), 0, 0, kPianoAneAsyncFinal) == 0);
+    CHECK(h.callerDone(none) && h.finish(none).status == 0);
+    CHECK(h.stat(kPianoAneStat_events_requests) == 2 && h.stat(kPianoAneStat_events_lost) == 0);
+    h.detach();
+    checkBalanced();
+    checkEventsBalanced();
+}
+
+// Signals only: the no-wait call is answered at once; types 2 and 3 go when the helper takes it, type 0 once before
+// the final message (after progress messages), types 1, 4, 5 and others never. After the answer every outcome goes
+// by one message: an error Complete ends it with the failure message (the last one the helper set), outputs or a
+// final reply are refused and end it the same way; type 0 goes right before. With no failure message set, an error
+// ends it with nothing at all (no message, no type 0; events_lost). A wait-mode or synchronous call with events is
+// served for its caller.
+static void testEventsSignals()
+{
+    resetEvents();
+    Harness h;
+    h.attach();
+    h.open(1, kCallback, kRefcon);
+    FakeEvent *end = newEvent(0x301), *never = newEvent(0x302), *send = newEvent(0x303), *start = newEvent(0x304);
+    auto list = eventList({}, {{0x301, kSignalAtEnd, 5}, {0x302, 1, 6}, {0x303, kSignalAtSend, 7},
+                               {0x304, kSignalAtStart, 8}, {0x302, 4, 9}, {0x302, 5, 10}, {0x302, 9, 11}});
+    startOrder();
+    auto c = h.eventCall(list);
+    CHECK(c.queued && c.answered && ledger.sends[c.port].empty() && signalsOf(send).empty());
+    CHECK(h.stat(kPianoAneStat_events_answered) == 1 && h.stat(kPianoAneStat_events_requests) == 1);
+    PianoAneRequestHeader hdr{};
+    CHECK(takeCall(h, hdr) && (hdr.flags & kPianoAneRequestAsync) && (hdr.flags & kPianoAneRequestAnswered));
+    CHECK(!(hdr.flags & kPianoAneRequestAnnounce) && h.stat(kPianoAneStat_events_announced) == 1);
+    CHECK(signalsOf(send) == std::vector<uint64_t>{7} && signalsOf(start) == std::vector<uint64_t>{8});
+    CHECK(signalsOf(end).empty());
+    CHECK(h.complete(hdr.requestId, 0) == 0 && signalsOf(end).empty());
+    CHECK(h.notify(hdr.requestId, 0, false, {1}, kCallback, kRefcon) == 0 && signalsOf(end).empty());
+    CHECK(h.notify(hdr.requestId, 0, true, {2}, kCallback, kRefcon) == 0);
+    CHECK(signalsOf(end) == std::vector<uint64_t>{5} && signalsOf(never).empty());
+    CHECK((stopOrder() == std::vector<std::string>{"signal", "signal", "send", "signal", "send", "release"}));
+    CHECK(ledger.sends[c.port].size() == 2 && ledger.kextReleases[c.port] == 1);
+    CHECK(h.stat(kPianoAneStat_events_signalled) == 3);
+
+    // An error after the answer; the helper set the failure message again while dequeued (the last one counts): type
+    // 0, then that message.
+    auto e = h.eventCall(eventList({}, {{0x301, kSignalAtEnd, 6}}));
+    CHECK(e.answered && takeCall(h, hdr) && (hdr.flags & kPianoAneRequestAnswered));
+    CHECK(h.core->setAbortCompletion(h.generation, hdr.requestId, 0x77, true, kCallback, kRefcon, nullptr, 0) == 0);
+    startOrder();
+    CHECK(h.complete(hdr.requestId, kReturnUnsupported) == 0);
+    CHECK((stopOrder() == std::vector<std::string>{"signal", "send", "release"}));
+    CHECK(signalsOf(end).back() == 6 && oneMessage(e.port, 0x77));
+    CHECK(h.stat(kPianoAneStat_async_dropped) == 1);
+    // No failure message set (its announcement went unanswered): nothing reaches the client, so nothing is
+    // signalled either; the reference is released and the loss counted.
+    auto f = h.eventCall(eventList({}, {{0x301, kSignalAtEnd, 7}}));
+    CHECK(f.answered && takeCall(h, hdr, false));
+    CHECK(h.complete(hdr.requestId, kReturnUnsupported) == 0);
+    CHECK(signalsOf(end).back() == 6 && noMessage(f.port) && h.stat(kPianoAneStat_events_lost) == 1);
+    // Outputs, or a final reply (no message would ever come): refused, and it ends with the failure message.
+    for (const bool final : {false, true}) {
+        const uint64_t mark = final ? 9 : 8;
+        auto o = h.eventCall(eventList({}, {{0x301, kSignalAtEnd, mark}}));
+        CHECK(o.answered && takeCall(h, hdr));
+        startOrder();
+        CHECK(h.complete(hdr.requestId, 0, final ? std::vector<uint8_t>{} : blob(0x40), 0, 0,
+                         final ? kPianoAneAsyncFinal : 0) == kReturnBadArgument);
+        CHECK((stopOrder() == std::vector<std::string>{"signal", "send", "release"}));
+        CHECK(signalsOf(end).back() == mark && oneMessage(o.port, kFailure));
+        CHECK(h.complete(hdr.requestId, 0) == kReturnNotFound);
+    }
+    CHECK(h.stat(kPianoAneStat_async_dropped) == 2 && h.stat(kPianoAneStat_events_lost) == 1);
+
+    // A wait-mode call (scalar 0 not 0) with events: not answered, not announced; its caller gets the helper's
+    // outputs; type 0 goes before the final message.
+    auto w = h.eventCall(eventList({}, {{0x301, kSignalAtEnd, 10}, {0x303, kSignalAtSend, 11}}), 7);
+    CHECK(w.queued && !w.answered && w.request && !h.callerDone(w));
+    CHECK(h.takeNext(hdr) && hdr.requestId == w.id && !(hdr.flags & (kPianoAneRequestAnswered | kPianoAneRequestAnnounce)));
+    CHECK(signalsOf(send).back() == 11);
+    CHECK(h.complete(hdr.requestId, 0, blob(0x40, 3)) == 0 && h.callerDone(w));
+    std::vector<uint8_t> out;
+    Outcome o = h.finish(w, &out);
+    CHECK(o.status == 0 && o.asyncAdopted && out == blob(0x40, 3) && signalsOf(end).back() == 9);
+    CHECK(h.notify(hdr.requestId, 0, true, {}, kCallback, kRefcon) == 0 && signalsOf(end).back() == 10);
+    // A synchronous selector 2 with events: type 0 goes before the call returns, not before the caller has the result.
+    auto syncList = eventList({}, {{0x301, kSignalAtEnd, 12}});
+    auto sync = h.call(Path::Direct, 2, blob(0xc50), 0x40, 0, false, 1, false, &syncList, 0);
+    CHECK(sync.queued && !sync.answered && takeCall(h, hdr) && !(hdr.flags & kPianoAneRequestAsync));
+    CHECK(h.complete(hdr.requestId, 0, blob(0x40)) == 0 && signalsOf(end).back() == 10);
+    CHECK(h.callerDone(sync) && h.finish(sync).status == 0 && signalsOf(end).back() == 12);
+    CHECK(signalsOf(never).empty());
+    h.detach();
+    checkBalanced();
+    checkEventsBalanced();
+}
+
+// The announcement: an answered call is shown to the helper once, header and inline bytes with Announce, before any
+// queued call (an older plain one too) and before the call itself; its state does not change. The failure message is
+// accepted from then on in every live state of an answered call (held, queued, dequeued, async pending) under the
+// target rule, and only for answered calls while held or queued. Exactly one message: the helper's success, the
+// helper's refusal after the take (its own message), an error Complete (the failure message); never a second one.
+static void testEventsAnnounce()
+{
+    resetEvents();
+    Harness h;
+    h.attach();
+    h.open(1, kCallback, kRefcon);
+    FakeEvent *w = newEvent(0x501), *s = newEvent(0x502);
+    PianoAneRequestHeader hdr{};
+    std::vector<uint8_t> in;
+    auto plain = h.call(Path::Direct, 2, blob(0xc50, 0x33), 0x40, 0, true, 1, false, nullptr, 0);
+    auto input = blob(0xc50, 0x44);
+    auto list = eventList({}, {{0x502, kSignalAtEnd, 1}, {0x502, kSignalAtSend, 101}});
+    auto a = h.call(Path::Direct, 2, input, 0x40, 0, true, 1, false, &list, 0);
+    CHECK(plain.queued && a.answered && a.id > plain.id);
+    CHECK(h.takeNext(hdr, &in) && hdr.requestId == a.id && in == input && hdr.inlineBytes == 0xc50);
+    CHECK(hdr.flags == (kPianoAneRequestAsync | kPianoAneRequestAnswered | kPianoAneRequestAnnounce));
+    CHECK(hdr.remainingMs == 0 && signalsOf(s).empty() && h.stat(kPianoAneStat_events_announced) == 1);
+    CHECK(h.stat(kPianoAneStat_in_flight) == 2);   // still queued: the announcement changed nothing
+    // Too small a buffer: it waits, in order.
+    {
+        auto c2 = h.eventCall(eventList({}, {}), 0);   // no list: a plain call
+        bool noSpace = false;
+        Request *pinned = nullptr;
+        auto d = h.eventCall(eventList({}, {{0x502, kSignalAtEnd, 2}}));
+        CHECK(!h.core->takeNext(h.generation, h.now, hdr, &pinned, sizeof hdr + 0x10, &noSpace) && noSpace && !pinned);
+        CHECK(h.takeNext(hdr) && hdr.requestId == d.id && (hdr.flags & kPianoAneRequestAnnounce));
+        CHECK(setFailure(h, d.id) == 0);
+        CHECK(h.takeNext(hdr) && hdr.requestId == plain.id && !(hdr.flags & kPianoAneRequestAnswered));
+        CHECK(h.complete(plain.id, 0, blob(0x40), 0, 0, kPianoAneAsyncFinal) == 0);
+        CHECK(h.callerDone(plain) && h.finish(plain).status == 0);
+        CHECK(h.takeNext(hdr) && hdr.requestId == a.id && !(hdr.flags & kPianoAneRequestAnnounce));
+        CHECK(signalsOf(s) == std::vector<uint64_t>{101});
+        // (b) the helper's success: exactly one message, the failure message never.
+        CHECK(setFailure(h, a.id) == 0);   // dequeued: accepted (unused)
+        answer(h, a.id);
+        CHECK(oneMessage(a.port, 0) && signalsOf(s).back() == 1);
+        CHECK(h.takeNext(hdr) && hdr.requestId == c2.id);
+        CHECK(h.complete(c2.id, 0, blob(0x40), 0, 0, kPianoAneAsyncFinal) == 0);
+        CHECK(h.callerDone(c2) && h.finish(c2).status == 0);
+        // (b) a refusal after the take (the helper's own message with its error): exactly one.
+        CHECK(h.takeNext(hdr) && hdr.requestId == d.id && !(hdr.flags & kPianoAneRequestAnnounce));
+        answer(h, d.id, kReturnBadArgument);
+        CHECK(oneMessage(d.port, kReturnBadArgument) && signalsOf(s).back() == 2);
+    }
+    // (b) an error Complete: exactly one, the failure message, after type 0.
+    auto e = h.eventCall(eventList({}, {{0x502, kSignalAtEnd, 3}}));
+    CHECK(takeCall(h, hdr) && hdr.requestId == e.id);
+    startOrder();
+    CHECK(h.complete(e.id, kFailure) == 0);
+    CHECK((stopOrder() == std::vector<std::string>{"signal", "send", "release"}) && oneMessage(e.port, kFailure));
+    CHECK(ledger.sends[e.port][0].args == (std::vector<uint64_t>{0, e.id, 0}) && signalsOf(s).back() == 3);
+    CHECK(ledger.sends[e.port][0].ref[1] == kCallback && ledger.sends[e.port][0].ref[2] == kRefcon);
+
+    // The failure message in each state of an answered call; refused for a waiting caller's held or queued request
+    // (its caller hears in the call), and the target rule applies.
+    auto held = h.eventCall(eventList({{0x501, 0, 1}}, {{0x502, kSignalAtEnd, 4}}));
+    auto waiting = h.eventCall(eventList({{0x501, 0, 1}}, {}), 7);
+    auto waitingQueued = h.eventCall(eventList({}, {}), 7);
+    CHECK(held.answered && !waiting.answered && waitingQueued.request);
+    CHECK(h.core->setAbortCompletion(h.generation, held.id, kFailure, true, kCallback + 8, kRefcon, nullptr, 0) ==
+          kReturnNotPermitted);
+    CHECK(setFailure(h, held.id) == 0);   // before its announcement was taken: accepted all the same
+    CHECK(setFailure(h, waiting.id) == kReturnNotFound && setFailure(h, waitingQueued.id) == kReturnNotFound);
+    CHECK(h.takeNext(hdr) && hdr.requestId == held.id && (hdr.flags & kPianoAneRequestAnnounce));
+    setValue(w, 1);
+    CHECK(h.fire() == 2);   // held and waiting are queued
+    CHECK(h.callerDone(waiting) == false);
+    CHECK(setFailure(h, held.id) == 0);   // queued
+    CHECK(h.takeNext(hdr) && hdr.requestId == held.id && setFailure(h, held.id) == 0);   // dequeued
+    CHECK(h.complete(held.id, 0) == 0 && setFailure(h, held.id) == 0);                    // async pending
+    for (auto *call : {&waiting, &waitingQueued}) {
+        CHECK(h.takeNext(hdr) && hdr.requestId == call->id);
+        CHECK(h.complete(hdr.requestId, 0, blob(0x40), 0, 0, kPianoAneAsyncFinal) == 0);
+        CHECK(h.callerDone(*call) && h.finish(*call).status == 0);
+    }
+    // Async pending past its bound: the failure message, after type 0; exactly one.
+    h.now += kDefaultAsyncUs;
+    h.expire();
+    CHECK(oneMessage(held.port, kFailure) && signalsOf(s).back() == 4);
+    h.detach();
+    CHECK(oneMessage(held.port, kFailure) && oneMessage(e.port, kFailure) && oneMessage(a.port, 0));
+    CHECK(h.stat(kPianoAneStat_events_lost) == 0);
+    checkBalanced();
+    checkEventsBalanced();
+}
+
+// Waits: a call is held (the helper sees only its announcement) until every wait reached its value; the answer does
+// not wait. A value below the wait's changes nothing; a wait reached already needs no notification; a notification
+// during the registration holds the request until settleEvents; two waits on one event, two requests on one event, a
+// pipeline whose consumer is submitted first.
+static void testEventsWaits()
+{
+    resetEvents();
+    Harness h;
+    h.attach();
+    h.open(1, kCallback, kRefcon);
+    PianoAneRequestHeader hdr{};
+    FakeEvent *w = newEvent(0x401), *s = newEvent(0x402);
+    auto c = h.eventCall(eventList({{0x401, 0, 5}}, {{0x402, kSignalAtEnd, 1}}));
+    CHECK(c.queued && c.answered && world.registrations == 1);
+    CHECK(!takeCall(h, hdr) && h.stat(kPianoAneStat_events_waiting) == 1);
+    setValue(w, 4);
+    CHECK(h.fire() == 0 && !takeCall(h, hdr));
+    {
+        Garbage g;
+        h.core->eventReached(c.id, w, 4, h.now, g);   // a callback below the value
+        h.drain(g);
+    }
+    CHECK(!takeCall(h, hdr) && h.stat(kPianoAneStat_events_callbacks_stale) == 1);
+    setValue(w, 5);
+    CHECK(h.fire() == 1 && h.stat(kPianoAneStat_events_waiting) == 0 && h.stat(kPianoAneStat_events_waits_reached) == 1);
+    CHECK(takeCall(h, hdr) && hdr.requestId == c.id && (hdr.flags & kPianoAneRequestAnswered) && signalsOf(s).empty());
+    answer(h, c.id);
+    CHECK(signalsOf(s) == std::vector<uint64_t>{1} && oneMessage(c.port, 0));
+    CHECK(h.fire() == 0);
+
+    // Reached already: no notification, queued at once.
+    auto r = h.eventCall(eventList({{0x401, 0, 3}}, {}));
+    CHECK(r.answered && world.registrations == 1 && takeCall(h, hdr) && hdr.requestId == r.id);
+    answer(h, r.id);
+
+    // The work loop runs while the caller still registers: reached, but held until settleEvents.
+    FakeEvent *early = newEvent(0x403);
+    auto d = h.eventCall(eventList({{0x403, 0, 1}}, {}), 0, 1, true);
+    CHECK(d.queued && d.request && h.core->registering(d.request));
+    CHECK(TestCore::armWaits(d.request, listen) == 0);
+    setValue(early, 1);
+    CHECK(h.fire() == 1 && !takeCall(h, hdr));
+    {
+        Garbage g;
+        CHECK(h.core->settleEvents(d.request, 0, h.now, g));
+        h.drain(g);
+    }
+    CHECK(takeCall(h, hdr) && hdr.requestId == d.id);
+    answer(h, d.id);
+
+    // Two waits of one request on one event, and another request on the same event.
+    FakeEvent *m = newEvent(0x404);
+    const long before = world.registrations;
+    auto x = h.eventCall(eventList({{0x404, 0, 2}, {0x404, 0, 4}}, {}));
+    auto y = h.eventCall(eventList({{0x404, 0, 4}}, {}));
+    CHECK(x.answered && y.answered && world.registrations == before + 3);
+    setValue(m, 2);
+    CHECK(h.fire() == 1 && !takeCall(h, hdr));
+    setValue(m, 4);
+    CHECK(h.fire() == 2);
+    CHECK(takeCall(h, hdr) && hdr.requestId == x.id && takeCall(h, hdr) && hdr.requestId == y.id);
+    answer(h, x.id);
+    answer(h, y.id);
+    // Two notifications for one request delivered at once: the first reaches both waits, the second changes nothing.
+    const uint64_t stale = h.stat(kPianoAneStat_events_callbacks_stale);
+    auto z = h.eventCall(eventList({{0x404, 0, 6}, {0x404, 0, 6}}, {}));
+    setValue(m, 6);
+    CHECK(h.fire() == 2 && h.stat(kPianoAneStat_events_callbacks_stale) == stale + 1);
+    CHECK(takeCall(h, hdr) && hdr.requestId == z.id);
+    answer(h, z.id);
+    // The second one after the helper took the request: it is not queued again.
+    auto v = h.eventCall(eventList({{0x404, 0, 8}, {0x404, 0, 8}}, {}));
+    setValue(m, 8);
+    CHECK(h.fire(1) == 1 && takeCall(h, hdr) && hdr.requestId == v.id);
+    CHECK(h.fire() == 1 && !takeCall(h, hdr) && h.stat(kPianoAneStat_events_callbacks_stale) == stale + 2);
+    answer(h, v.id);
+
+    // The pipeline the client builds (B waits for A's signal, B first): A runs, its type 0 releases B.
+    FakeEvent *mid = newEvent(0x405), *done = newEvent(0x406);
+    auto pb = h.eventCall(eventList({{0x405, 0, 1}}, {{0x406, kSignalAtEnd, 1}}));
+    auto pa = h.eventCall(eventList({}, {{0x405, kSignalAtEnd, 1}}));
+    CHECK(pa.answered && pb.answered && takeCall(h, hdr) && hdr.requestId == pa.id && !takeCall(h, hdr));
+    answer(h, pa.id);
+    CHECK(valueOf(mid) == 1 && h.fire() == 1 && takeCall(h, hdr) && hdr.requestId == pb.id);
+    answer(h, pb.id);
+    CHECK(valueOf(done) == 1 && oneMessage(pa.port, 0) && oneMessage(pb.port, 0));
+    h.detach();
+    checkBalanced();
+    checkEventsBalanced();
+}
+
+// The client closes in each state: registering, held (answered and with a waiting caller), queued, dequeued, async
+// pending, and cancelled past its deadline with its failure message due at the helper's Complete. Nobody hears any more: nothing is sent, nothing is signalled (not type 0 either, even for a request the
+// helper took or whose failure message was set), each only releases; a waiting caller gets caller_abort; the
+// notifications left behind find nothing; nothing is counted lost.
+static void testEventsClientClose()
+{
+    resetEvents();
+    Harness h;
+    h.attach();
+    PianoAneRequestHeader hdr{};
+    FakeEvent *w = newEvent(0x601), *s = newEvent(0x602);
+    for (uint64_t client = 2; client <= 8; ++client) h.open(client, kCallback, kRefcon);
+    auto list = [](uint64_t wait, uint64_t mark) {
+        return eventList(wait ? std::vector<EventItem>{{0x601, 0, wait}} : std::vector<EventItem>{},
+                         {{0x602, kSignalAtEnd, mark}, {0x602, kSignalAtSend, 100 + mark}});
+    };
+
+    auto a = h.eventCall(list(1, 1), 0, 2, true);           // registering
+    h.clientClosed(2);
+    h.settle(a);
+    CHECK(!a.answered && h.callerDone(a));
+    Outcome o = h.finish(a);
+    CHECK(o.status == kReturnAborted && o.reason == kPianoAneReason_caller_abort && ledger.ipcReleases[a.port] == 1);
+
+    auto b = h.eventCall(list(1, 2), 0, 3);                 // held, answered, its failure message set
+    CHECK(b.answered && !takeCall(h, hdr));
+    h.clientClosed(3);
+    CHECK(noMessage(b.port));
+
+    auto c = h.eventCall(list(1, 3), 7, 4);                 // held, its caller waits
+    CHECK(!c.answered && !h.callerDone(c));
+    h.clientClosed(4);
+    CHECK(h.callerDone(c));
+    o = h.finish(c);
+    CHECK(o.status == kReturnAborted && o.reason == kPianoAneReason_caller_abort);
+
+    auto d = h.eventCall(list(0, 4), 0, 5);                 // queued, its failure message set
+    CHECK(d.answered);
+    takeAnnouncements(h, 1);
+    h.clientClosed(5);
+    CHECK(noMessage(d.port) && signalsOf(s).empty());
+
+    auto e = h.eventCall(list(0, 5), 0, 6);                 // dequeued
+    CHECK(takeCall(h, hdr) && hdr.requestId == e.id && signalsOf(s) == std::vector<uint64_t>{105});
+    h.clientClosed(6);
+    bool cancelled = false;
+    while (h.takeNext(hdr)) cancelled |= hdr.kind == kPianoAneKindCallCancelled && hdr.requestId == e.id;
+    CHECK(cancelled && h.complete(e.id, 0) == 0);           // accepted and ignored
+    CHECK(signalsOf(s) == std::vector<uint64_t>{105} && noMessage(e.port));
+
+    auto f = h.eventCall(list(0, 6), 0, 7);                 // async pending
+    CHECK(takeCall(h, hdr) && hdr.requestId == f.id && h.complete(f.id, 0) == 0);
+    h.clientClosed(7);
+    CHECK((signalsOf(s) == std::vector<uint64_t>{105, 106}) && noMessage(f.port) && h.core->idle());
+
+    auto g = h.eventCall(list(0, 7), 0, 8);                 // dequeued, past its deadline: cancelled, failure message due
+    CHECK(takeCall(h, hdr) && hdr.requestId == g.id);
+    h.now += kDefaultAsyncUs + 1;
+    h.expire();
+    h.clientClosed(8);
+    cancelled = false;
+    while (h.takeNext(hdr)) cancelled |= hdr.kind == kPianoAneKindCallCancelled && hdr.requestId == g.id;
+    CHECK(cancelled && h.complete(g.id, 0) == 0);
+    CHECK((signalsOf(s) == std::vector<uint64_t>{105, 106, 107}) && noMessage(g.port) && h.core->idle());
+
+    const uint64_t stale = h.stat(kPianoAneStat_events_callbacks_stale);
+    setValue(w, 1);
+    CHECK(h.fire() == 3 && h.stat(kPianoAneStat_events_callbacks_stale) == stale + 3 && !takeCall(h, hdr));
+    CHECK(signalsOf(s).size() == 3 && h.stat(kPianoAneStat_events_lost) == 0);
+    h.detach();
+    checkBalanced();
+    checkEventsBalanced();
+}
+
+// (a) The helper dies (or exits) with answered calls held, queued and dequeued, each with its failure message set:
+// each gets type 0 once, then exactly one failure message, all signals before any send. An answered call whose
+// announcement the helper never answered (it died in between: the window) ends with nothing and is counted lost. A
+// waiting caller gets helper_died. Later notifications find nothing; the next helper serves new calls.
+static void testEventsHelperDeath()
+{
+    resetEvents();
+    Harness h;
+    h.attach();
+    h.open(1, kCallback, kRefcon);
+    PianoAneRequestHeader hdr{};
+    FakeEvent *w = newEvent(0x701), *s = newEvent(0x702);
+    auto dq = h.eventCall(eventList({}, {{0x702, kSignalAtEnd, 4}, {0x702, kSignalAtSend, 104}}));
+    CHECK(takeCall(h, hdr) && hdr.requestId == dq.id);
+    auto held = h.eventCall(eventList({{0x701, 0, 1}}, {{0x702, kSignalAtEnd, 1}}));
+    auto waiting = h.eventCall(eventList({{0x701, 0, 1}}, {{0x702, kSignalAtEnd, 2}}), 7);
+    auto queued = h.eventCall(eventList({}, {{0x702, kSignalAtEnd, 3}}));
+    takeAnnouncements(h, 2);                                 // held's and queued's (not queued's call)
+    auto lost = h.eventCall(eventList({{0x701, 0, 1}}, {{0x702, kSignalAtEnd, 5}}));
+    CHECK(held.answered && !waiting.answered && queued.answered && lost.answered);
+    CHECK(h.stat(kPianoAneStat_events_waiting) == 3);
+    startOrder();
+    h.detach();
+    const auto order = stopOrder();
+    CHECK(order.size() == 3 + 3 * 2 + 1);
+    CHECK((std::vector<std::string>(order.begin(), order.begin() + 3) == std::vector<std::string>(3, "signal")));
+    CHECK(std::count(order.begin(), order.end(), "send") == 3 && std::count(order.begin(), order.end(), "release") == 4);
+    CHECK((sorted(signalsOf(s)) == std::vector<uint64_t>{1, 3, 4, 104}));
+    for (const auto *call : {&dq, &held, &queued}) {
+        CHECK(oneMessage(call->port, kFailure));
+        CHECK(ledger.sends[call->port][0].args == (std::vector<uint64_t>{0, call->id, 0}));
+    }
+    CHECK(noMessage(lost.port) && h.stat(kPianoAneStat_events_lost) == 1);
+    CHECK(h.callerDone(waiting));
+    const Outcome o = h.finish(waiting);
+    CHECK(o.status == kReturnUnsupported && o.reason == kPianoAneReason_helper_died);
+    setValue(w, 1);
+    CHECK(h.fire() == 3 && signalsOf(s).size() == 4);
+    h.attach();
+    auto next = h.eventCall(eventList({{0x701, 0, 1}}, {{0x702, kSignalAtEnd, 6}}));
+    CHECK(next.answered && takeCall(h, hdr) && hdr.requestId == next.id);
+    answer(h, next.id);
+    CHECK(signalsOf(s).back() == 6 && oneMessage(next.port, 0));
+    // The same in async pending (the helper's Complete came, its message not): type 0, then the failure message.
+    auto pending = h.eventCall(eventList({}, {{0x702, kSignalAtEnd, 7}}));
+    CHECK(takeCall(h, hdr) && h.complete(pending.id, 0) == 0);
+    h.detach();
+    CHECK(signalsOf(s).back() == 7 && oneMessage(pending.port, kFailure) && h.stat(kPianoAneStat_events_lost) == 1);
+    checkBalanced();
+    checkEventsBalanced();
+}
+
+// The kext stops with waits registered: every held request ends (an answered one with its failure message after its
+// type 0; a waiting caller and one still registering with kReturnNotAttached); a call with events is refused after;
+// one without is not; callbacks find nothing.
+static void testEventsStop()
+{
+    resetEvents();
+    Harness h;
+    h.attach();
+    h.open(1, kCallback, kRefcon);
+    PianoAneRequestHeader hdr{};
+    FakeEvent *w = newEvent(0x801), *s = newEvent(0x802);
+    auto held = h.eventCall(eventList({{0x801, 0, 1}}, {{0x802, kSignalAtEnd, 1}}));
+    auto waiting = h.eventCall(eventList({{0x801, 0, 1}}, {}), 7);
+    auto registering = h.eventCall(eventList({{0x801, 0, 1}}, {}), 0, 1, true);
+    CHECK(!takeCall(h, hdr));   // held's announcement: its failure message set
+    startOrder();
+    {
+        Garbage g;
+        h.core->stopEvents(g);
+        h.drain(g);
+    }
+    CHECK((stopOrder() == std::vector<std::string>{"signal", "send", "release"}));
+    CHECK(h.core->eventsStopped() && oneMessage(held.port, kFailure) && signalsOf(s) == std::vector<uint64_t>{1});
+    CHECK(h.callerDone(waiting) && h.finish(waiting).status == kReturnNotAttached);
+    h.settle(registering);
+    CHECK(!registering.answered && h.callerDone(registering));
+    const Outcome o = h.finish(registering);
+    CHECK(o.status == kReturnNotAttached && o.reason == kPianoAneReason_no_helper);
+    auto late = h.eventCall(eventList({}, {{0x802, kSignalAtEnd, 2}}));
+    CHECK(!late.queued && late.refusal.reason == kPianoAneReason_no_helper);
+    h.refusedSubmission(late);
+    auto plain = h.call(Path::Direct, 2, blob(0xc50), 0x40, 0, true);
+    CHECK(plain.queued && takeCall(h, hdr) && h.complete(hdr.requestId, 0, blob(0x40), 0, 0, kPianoAneAsyncFinal) == 0);
+    CHECK(h.callerDone(plain) && h.finish(plain).status == 0);
+    setValue(w, 1);
+    CHECK(h.fire() == 3 && signalsOf(s).size() == 1 && !takeCall(h, hdr));   // the registering caller's too
+    h.detach();
+    checkBalanced();
+    checkEventsBalanced();
+}
+
+// (d) No time bound while held (as on the hardware): an answered call held ten times the old 60 s is still held, the
+// timer is never armed for it, and it runs when its event is signalled; its 60 s bound starts there. A waiting caller
+// held an hour still waits (no deadline; queue() wakes it to take up its 10 s); a signal to its thread ends it. Past
+// its bound a queued answered call ends with its failure message after type 0, a dequeued one when the helper
+// completes the kind-3 notice. ExtendDeadline: nothing to extend while held; capped at 600 s from the queueing.
+static void testEventsExpiry()
+{
+    resetEvents();
+    Harness h;
+    h.attach();
+    h.open(1, kCallback, kRefcon);
+    PianoAneRequestHeader hdr{};
+    FakeEvent *w = newEvent(0x901), *s = newEvent(0x902);
+    newEvent(0x903);
+    auto held = h.eventCall(eventList({{0x901, 0, 1}}, {{0x902, kSignalAtEnd, 1}}));
+    auto waiting = h.eventCall(eventList({{0x901, 0, 1}}, {}), 7);
+    auto interrupted = h.eventCall(eventList({{0x903, 0, 1}}, {}), 7);
+    CHECK(held.answered && !takeCall(h, hdr));
+    CHECK(h.core->deadlineUs(waiting.request) == kNoDeadline);
+    uint64_t remaining = 0;
+    {
+        Garbage g;
+        CHECK(h.core->extendDeadline(h.generation, held.id, 1000, h.now, &remaining, g) == kReturnNotFound);
+        h.drain(g);
+    }
+    const long arms = ledger.arms;
+    h.now += 10 * kDefaultAsyncUs;
+    h.arm();
+    CHECK(ledger.arms == arms && h.expire() == 0);   // nothing to arm for
+    CHECK(!h.callerDone(waiting) && h.stat(kPianoAneStat_events_waiting) == 3 && ledger.sends[held.port].empty());
+    h.now += 3600 * 1000000ull;
+    CHECK(!h.callerDone(waiting) && !h.callerDone(interrupted));
+    CHECK(h.callerDone(interrupted, true));
+    Outcome o = h.finish(interrupted);
+    CHECK(o.status == kReturnAborted && o.reason == kPianoAneReason_caller_abort);
+    // Its event: both are queued now; the answered one takes up its 60 s (the timer is armed for it), the waiting
+    // caller is woken to take up its 10 s.
+    setValue(w, 1);
+    {
+        const auto due = dueNotifications();
+        CHECK(due.size() == 2);
+        bool woken = false, rearmed = false;
+        for (auto &[id, event, value] : due) {
+            Garbage g;
+            h.core->eventReached(id, event, value, h.now, g);
+            woken |= g.wakeCallers && id == waiting.id;
+            rearmed |= g.rearmTimer && id == held.id;
+            h.drain(g);
+        }
+        CHECK(woken && rearmed);
+    }
+    CHECK(h.core->deadlineUs(waiting.request) == h.now + kDefaultDeadlineUs && h.expire() == h.now + kDefaultAsyncUs);
+    h.now += kDefaultDeadlineUs;
+    CHECK(h.callerDone(waiting));
+    o = h.finish(waiting);
+    CHECK(o.status == kReturnUnsupported && o.reason == kPianoAneReason_deadline);
+    // ExtendDeadline while queued: capped at 600 s from the queueing (not from the call, more than an hour ago).
+    {
+        Garbage g;
+        CHECK(h.core->extendDeadline(h.generation, held.id, 10 * kPianoAneMaxDeadlineMs, h.now, &remaining, g) == 0);
+        h.drain(g);
+    }
+    CHECK(remaining == (kMaxDeadlineUs - kDefaultDeadlineUs) / kUsPerMs);
+    CHECK(takeCall(h, hdr) && hdr.requestId == held.id);
+    answer(h, held.id);
+    CHECK(oneMessage(held.port, 0) && signalsOf(s) == std::vector<uint64_t>{1});
+
+    // Past its bound: queued, the failure message now (after type 0); dequeued, once the helper completes the notice.
+    auto dq = h.eventCall(eventList({}, {{0x902, kSignalAtEnd, 3}}));
+    auto queued = h.eventCall(eventList({}, {{0x902, kSignalAtEnd, 2}}));
+    takeAnnouncements(h, 2);
+    CHECK(h.takeNext(hdr) && hdr.requestId == dq.id && hdr.remainingMs == kPianoAneDefaultAsyncMs);
+    h.now += kDefaultAsyncUs;
+    startOrder();
+    CHECK(h.expire() == 0);
+    CHECK((stopOrder() == std::vector<std::string>{"signal", "send", "release"}));
+    CHECK(oneMessage(queued.port, kFailure) && signalsOf(s).back() == 2 && h.stat(kPianoAneStat_refused_deadline) == 3);
+    CHECK(h.takeNext(hdr) && hdr.kind == kPianoAneKindCallCancelled && hdr.requestId == dq.id);
+    CHECK(ledger.sends[dq.port].empty() && h.complete(dq.id, 0) == 0);
+    CHECK(oneMessage(dq.port, kFailure) && signalsOf(s).back() == 3);
+    CHECK(h.core->idle() && h.stat(kPianoAneStat_events_lost) == 0);
+    h.detach();
+    checkBalanced();
+    checkEventsBalanced();
+}
+
+// (c) Held requests have two limits from the table's size, checked in the call: one client at most kMaxHeldPerClient,
+// all clients at most kMaxHeld. Over either the call is refused at once with queue_full (counted with its selector
+// and path). A request that will not be held (no wait, or its waits reached already) is not limited; another client's
+// plain call and event request are served; a share that was released can be used again.
+static void testEventsLimits()
+{
+    resetEvents();
+    Harness h;
+    h.attach();
+    for (uint64_t client = 1; client <= 4; ++client) h.open(client, kCallback, kRefcon);
+    PianoAneRequestHeader hdr{};
+    FakeEvent *w1 = newEvent(0xa01), *w2 = newEvent(0xa02);
+    newEvent(0xa03);
+    newEvent(0xa04, 9);   // reached already
+    CHECK(kMaxHeldPerClient == 16 && kMaxHeld == 32);
+    for (uint32_t i = 0; i < kMaxHeldPerClient; ++i) CHECK(h.eventCall(eventList({{0xa01, 0, 1}}, {}), 0, 1).answered);
+    const uint64_t full = h.stat(kPianoAneStat_refused_queue_full);
+    auto over = h.eventCall(eventList({{0xa01, 0, 1}}, {}), 0, 1);
+    CHECK(!over.queued && over.refusal.reason == kPianoAneReason_queue_full && over.refusal.status == kReturnUnsupported);
+    CHECK(h.stat(kPianoAneStat_refused_queue_full) == full + 1);
+    CHECK(h.core->lastRefusalSelector() == 2 && h.core->lastRefusalPath() == kPianoAnePathDirect);
+    h.refusedSubmission(over);
+    auto overWaiting = h.eventCall(eventList({{0xa01, 0, 1}}, {}), 7, 1);   // a waiting caller: the same limit
+    CHECK(!overWaiting.queued && overWaiting.refusal.reason == kPianoAneReason_queue_full);
+    h.refusedSubmission(overWaiting);
+    // Not held: served.
+    auto signalsOnly = h.eventCall(eventList({}, {{0xa03, kSignalAtEnd, 1}}), 0, 1);
+    auto reached = h.eventCall(eventList({{0xa04, 0, 9}}, {}), 0, 1);
+    CHECK(signalsOnly.answered && reached.answered);
+    // Another client: its plain call and its event request.
+    auto plain2 = h.call(Path::Direct, 2, blob(0xc50), 0x40, 0, true, 2);
+    auto event2 = h.eventCall(eventList({{0xa02, 0, 1}}, {}), 0, 2);
+    CHECK(plain2.queued && event2.answered);
+    // All clients: clients 2 (15) and 3 (1) bring it to kMaxHeld; then client 4's held request is refused, its plain
+    // call not.
+    for (uint32_t i = 2; i < kMaxHeldPerClient; ++i) CHECK(h.eventCall(eventList({{0xa02, 0, 1}}, {}), 0, 2).answered);
+    CHECK(h.eventCall(eventList({{0xa02, 0, 1}}, {}), 0, 3).answered);
+    CHECK(h.stat(kPianoAneStat_events_waiting) == kMaxHeld);
+    auto over4 = h.eventCall(eventList({{0xa02, 0, 1}}, {}), 0, 4);
+    CHECK(!over4.queued && over4.refusal.reason == kPianoAneReason_queue_full);
+    h.refusedSubmission(over4);
+    auto plain4 = h.call(Path::Direct, 2, blob(0xc50), 0x40, 0, true, 4);
+    CHECK(plain4.queued);
+    // Client 1's held requests reach their event: its share is free again.
+    setValue(w1, 1);
+    CHECK(h.fire() == kMaxHeldPerClient);
+    auto again = h.eventCall(eventList({{0xa01, 0, 2}}, {}), 0, 1);
+    CHECK(again.answered && h.stat(kPianoAneStat_events_waiting) == kMaxHeld - kMaxHeldPerClient + 1);
+    auto serve = [&] {
+        while (takeCall(h, hdr)) {
+            if (hdr.flags & kPianoAneRequestAnswered) answer(h, hdr.requestId);
+            else CHECK(h.complete(hdr.requestId, 0, blob(0x40), 0, 0, kPianoAneAsyncFinal) == 0);
+        }
+    };
+    serve();
+    setValue(w1, 2);
+    setValue(w2, 1);
+    CHECK(h.fire() == 1 + (kMaxHeldPerClient - 1) + 1);
+    serve();
+    for (auto *c : {&plain2, &plain4}) CHECK(h.callerDone(*c) && h.finish(*c).status == 0);
+    CHECK(h.core->idle() && h.stat(kPianoAneStat_events_lost) == 0);
+    h.detach();
+    checkBalanced();
+    checkEventsBalanced();
+}
+
+// (e) Where IOSurface is unkinder than a simple model: a notification passes the value it was registered with (one
+// request with two waits on one event needs both); a failed registration stays registered and calls back later (the
+// call was refused; the callback finds nothing); freeing the client's event reference signals it to ~0, which releases
+// a held request (it may run once for a client that is going, as on the reference) and, after the client's close,
+// finds nothing; the port name is gone with it.
+static void testEventsModel()
+{
+    resetEvents();
+    Harness h;
+    h.attach();
+    h.open(1, kCallback, kRefcon);
+    h.open(2, kCallback, kRefcon);
+    PianoAneRequestHeader hdr{};
+    FakeEvent *e = newEvent(0xb01), *f = newEvent(0xb02), *d1 = newEvent(0xb03), *d2 = newEvent(0xb04);
+    auto two = h.eventCall(eventList({{0xb01, 0, 1}, {0xb01, 0, 3}}, {}));
+    CHECK(two.answered && !takeCall(h, hdr));
+    setValue(e, 3);
+    CHECK(h.fire(1) == 1 && !takeCall(h, hdr) && h.stat(kPianoAneStat_events_waits_reached) == 1);
+    CHECK(h.fire() == 1 && takeCall(h, hdr) && hdr.requestId == two.id);
+    answer(h, two.id);
+
+    world.failRegistration = world.registrations;
+    auto failed = h.eventCall(eventList({{0xb02, 0, 1}}, {}));
+    CHECK(!failed.answered && h.callerDone(failed));
+    Outcome o = h.finish(failed);
+    CHECK(o.status == kReturnNoMemory && o.reason == kPianoAneReason_no_memory && ledger.ipcReleases[failed.port] == 1);
+    const uint64_t stale = h.stat(kPianoAneStat_events_callbacks_stale);
+    setValue(f, 1);
+    CHECK(h.fire() == 1 && h.stat(kPianoAneStat_events_callbacks_stale) == stale + 1 && !takeCall(h, hdr));
+
+    auto going = h.eventCall(eventList({{0xb03, 0, 5}}, {}));
+    CHECK(going.answered && !takeCall(h, hdr));
+    dropClientRef(d1);
+    CHECK(h.fire() == 1 && takeCall(h, hdr) && hdr.requestId == going.id);
+    answer(h, going.id);
+    CHECK(oneMessage(going.port, 0));
+    auto closed = h.eventCall(eventList({{0xb04, 0, 5}}, {}), 0, 2);
+    CHECK(closed.answered && !takeCall(h, hdr));
+    h.clientClosed(2);
+    dropClientRef(d2);
+    CHECK(h.fire() == 1 && !takeCall(h, hdr) && noMessage(closed.port));
+    auto gone = h.eventCall(eventList({{0xb03, 0, 1}}, {}));
+    CHECK(!gone.queued && gone.refusal.status == kReturnNotFound);
+    h.refusedSubmission(gone);
+    CHECK(h.stat(kPianoAneStat_events_lost) == 0);
+    h.detach();
+    checkBalanced();
+    checkEventsBalanced();
+}
+
+// Callers, the helper (it answers most announcements with the failure message, not all), the IOSurface work loop,
+// the client's producer and client closes at once (TSan): every request ends once; each signals its start at most
+// once and its end at most once; an answered call gets at most one message, exactly one when its failure message was
+// set and its client never closed, and its type 0 goes exactly when its message does; a waiting caller held with no
+// deadline is woken when its waits are reached; every retain is released.
+static void testEventsThreads()
+{
+    resetEvents();
+    Threaded t;
+    {
+        std::lock_guard<std::mutex> hold(t.lock);
+        t.generation = t.core->attachHelper(1);
+    }
+    constexpr unsigned kCallers = 4, kCallsEach = 150;
+    constexpr uint64_t kClosing = 9;          // the last caller's client, closed now and then
+    constexpr uint64_t kStartMark = 1000000;
+    std::vector<std::unique_ptr<ClientEvidence>> evidence;
+    std::vector<FakeEvent *> waits, signals;
+    for (unsigned i = 0; i < kCallers; ++i) {
+        evidence.emplace_back(new ClientEvidence());
+        uint8_t open[kClientOpenBytes] = {};
+        put64(open + 8, 0xcb000000u | (i + 1));
+        put64(open + 16, 0x5ef00000u | (i + 1));
+        {
+            std::lock_guard<std::mutex> hold(t.lock);
+            t.core->noteClientOpen(evidence.back().get(), open);
+        }
+        waits.push_back(newEvent(0xa00 + i));
+        signals.push_back(newEvent(0xb00 + i));
+    }
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> port{0x200000};
+    std::atomic<unsigned> answered{0};
+    struct Mark {
+        uint64_t port;
+        uint64_t clientId;
+        uint64_t id;
+        bool answered;
+    };
+    std::mutex marksLock;
+    std::map<uint32_t, Mark> marks;           // a request's mark (its signal values) -> what it was
+    std::set<uint64_t> failureSet;            // requests whose failure message the helper set
+
+    auto caller = [&](unsigned index) {
+        const uint64_t clientId = index + 1 == kCallers ? kClosing : index + 1;
+        for (unsigned i = 0; i < kCallsEach; ++i) {
+            const uint64_t wakePort = port.fetch_add(0x10);
+            uint64_t ref[8] = {wakePort | 1};
+            const uint64_t scalar = i % 4 == 0 ? 7 : 0;
+            std::vector<uint8_t> in = blob(0xc50);
+            Submission s{};
+            s.clientId = clientId;
+            s.client = &fakeClient;
+            s.process = "thread";
+            s.path = Path::Direct;
+            s.selector = 2;
+            s.async = true;
+            s.scalarInCount = 1;
+            s.scalarIn = &scalar;
+            s.structIn = in.data();
+            s.structInSize = uint32_t(in.size());
+            s.structOutSize = 0x40;
+            s.asyncRef = ref;
+            s.asyncRefCount = 1;
+            s.wakePort = wakePort;
+            s.clientEvidence = evidence[index].get();
+            Request *r = TestCore::prepare(s);
+            CHECK(r);
+            const uint32_t mark = index << 16 | i;
+            auto list = eventList({{0xa00 + index, 0, i / 2}},
+                                  {{0xb00 + index, kSignalAtEnd, mark}, {0xb00 + index, kSignalAtSend, kStartMark + mark}});
+            EventSet *set = nullptr;
+            CHECK(TestCore::loadEvents(&fakeClient, list.data(), &set) == 0);
+            TestCore::attachEvents(r, set);
+            Garbage g;
+            Outcome out{};
+            bool first = false;
+            std::unique_lock<std::mutex> hold(t.lock);
+            auto ipcRelease = [&] {
+                std::lock_guard<std::mutex> l(ledger.lock);
+                ++ledger.ipcReleases[wakePort];
+            };
+            if (!t.core->submit(r, t.now(), false, g, &out, &first)) {
+                t.wake(g);
+                hold.unlock();
+                TestCore::drain(g);
+                ipcRelease();
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+                continue;
+            }
+            const uint64_t id = r->id;
+            t.wake(g);
+            bool answeredHere = false;
+            if (t.core->registering(r)) {
+                hold.unlock();
+                const uint32_t status = TestCore::armWaits(r, listen);
+                hold.lock();
+                answeredHere = t.core->settleEvents(r, status, t.now(), g);
+                t.wake(g);
+            }
+            {
+                std::lock_guard<std::mutex> l(marksLock);
+                marks[mark] = Mark{wakePort, clientId, id, answeredHere};
+            }
+            if (answeredHere) {
+                ++answered;
+                hold.unlock();
+                TestCore::drain(g);
+                continue;
+            }
+            while (t.core->callerCheck(r, t.now(), false, g) == Step::Wait) {
+                const uint64_t deadline = t.core->deadlineUs(r);
+                if (deadline == kNoDeadline) t.callers.wait(hold);   // held: woken when its waits are reached
+                else t.callers.wait_until(hold, t.at(deadline));
+            }
+            while (t.core->callerBusy(r)) t.callers.wait(hold);
+            uint8_t reply[0x40];
+            uint32_t size = 0, count = 0;
+            uint64_t sc = 0;
+            out = t.core->callerFinish(r, t.now(), reply, &size, &sc, &count, g);
+            t.wake(g);
+            hold.unlock();
+            TestCore::drain(g);
+            if (!(out.status == 0 && out.asyncAdopted)) ipcRelease();
+        }
+    };
+
+    auto helper = [&] {
+        std::mt19937 random(7);
+        while (!stop.load()) {
+            std::unique_lock<std::mutex> hold(t.lock);
+            const uint64_t generation = t.generation;
+            PianoAneRequestHeader h{};
+            Request *pinned = nullptr;
+            Garbage g;
+            if (!t.core->takeNext(generation, t.now(), h, &pinned)) {
+                t.core->expireAsync(t.now(), g);
+                t.wake(g);
+                hold.unlock();
+                TestCore::drain(g);
+                hold.lock();
+                t.helpers.wait_for(hold, std::chrono::microseconds(200));
+                continue;
+            }
+            if (pinned) t.core->unpin(pinned, g);
+            const uint64_t index = h.clientId == kClosing ? kCallers : h.clientId;
+            const uint64_t callback = 0xcb000000u | index, refcon = 0x5ef00000u | index;
+            if (h.kind == kPianoAneKindCall && (h.flags & kPianoAneRequestAnnounce)) {
+                if (random() % 8 &&
+                    t.core->setAbortCompletion(generation, h.requestId, kFailure, true, callback, refcon, nullptr, 0) == 0) {
+                    std::lock_guard<std::mutex> l(marksLock);
+                    failureSet.insert(h.requestId);
+                }
+            } else if (h.kind == kPianoAneKindCall) {
+                const unsigned action = random() % 20;
+                const bool answeredCall = h.flags & kPianoAneRequestAnswered;
+                if (action < 14) {
+                    std::vector<uint8_t> out(answeredCall ? 0 : h.structOut, 0x5c);
+                    if (t.core->complete(generation, h.requestId, 0, 0, 0, 0, out.data(), out.size(), t.now(), g) == 0) {
+                        Notify n;
+                        if (t.core->prepareNotify(generation, h.requestId, 0, true, callback, refcon, nullptr, 0, n, g) == 0) {
+                            hold.unlock();
+                            TestCore::signalBeforeSend(n);
+                            TestEnv::sendAsync(n.ref, n.wakePort, n.callback, n.refcon, n.result, n.args, n.count);
+                            hold.lock();
+                            t.core->finishNotify(n, g);
+                        }
+                    }
+                } else if (action < 18) {
+                    t.core->complete(generation, h.requestId, kReturnUnsupported, 0, 0, 0, nullptr, 0, t.now(), g);
+                } else if (action == 19) {
+                    std::vector<uint8_t> out(answeredCall ? 0 : h.structOut, 0x5c);
+                    t.core->complete(generation, h.requestId, 0, 0, 0, 0, out.data(), out.size(), t.now(), g);
+                }   // 18: left to its deadline
+            } else if (h.kind == kPianoAneKindCallCancelled) {
+                t.core->complete(generation, h.requestId, 0, 0, 0, 0, nullptr, 0, t.now(), g);
+            }
+            t.core->expireAsync(t.now(), g);
+            t.wake(g);
+            hold.unlock();
+            TestCore::drain(g);
+        }
+    };
+
+    auto workLoop = [&] {
+        while (!stop.load()) {
+            const auto due = dueNotifications();
+            for (auto &[id, event, value] : due) {
+                Garbage g;
+                {
+                    std::lock_guard<std::mutex> hold(t.lock);
+                    t.core->eventReached(id, event, value, t.now(), g);
+                    t.wake(g);
+                }
+                TestCore::drain(g);
+            }
+            if (due.empty()) std::this_thread::sleep_for(std::chrono::microseconds(20));
+        }
+    };
+
+    auto producer = [&] {
+        for (uint64_t v = 1; v <= kCallsEach / 2 + 1 && !stop.load(); ++v) {
+            for (FakeEvent *e : waits) setValue(e, v);
+            std::this_thread::sleep_for(std::chrono::microseconds(300));
+        }
+    };
+
+    auto closer = [&] {
+        while (!stop.load()) {
+            Garbage g;
+            {
+                std::lock_guard<std::mutex> hold(t.lock);
+                t.core->clientClosed(kClosing, nullptr, g);
+                t.wake(g);
+            }
+            TestCore::drain(g);
+            std::this_thread::sleep_for(std::chrono::microseconds(700));
+        }
+    };
+
+    std::vector<std::thread> threads;
+    for (unsigned i = 0; i < kCallers; ++i) threads.emplace_back(caller, i);
+    std::thread helperThread(helper), loopThread(workLoop), producerThread(producer), closerThread(closer);
+    for (auto &thread : threads) thread.join();
+    stop = true;
+    helperThread.join();
+    loopThread.join();
+    producerThread.join();
+    closerThread.join();
+    uint64_t lost = 0;
+    {
+        Garbage g;
+        {
+            std::lock_guard<std::mutex> hold(t.lock);
+            t.core->detachHelper(t.generation, g);
+            CHECK(t.core->helperGone());
+            t.core->stopEvents(g);
+            lost = t.core->stat(kPianoAneStat_events_lost);
+        }
+        TestCore::drain(g);
+    }
+    CHECK(answered.load() > 0);
+    std::set<uint64_t> starts, ends;
+    for (FakeEvent *e : signals) {
+        for (uint64_t v : signalsOf(e)) CHECK((v >= kStartMark ? starts : ends).insert(v % kStartMark).second);
+    }
+    unsigned answeredCalls = 0, exactlyOne = 0, silentOpen = 0, silent = 0;
+    for (auto &[mark, m] : marks) {
+        const size_t sent = ledger.sends[m.port].size();
+        const bool ended = ends.count(mark) != 0;
+        CHECK(sent <= 1);
+        if (!m.answered) {
+            CHECK(!ended || starts.count(mark));   // a waiting caller's type 0 only after the helper took it
+            continue;
+        }
+        ++answeredCalls;
+        CHECK(ended == (sent == 1));               // type 0 exactly when the one message goes
+        if (m.clientId != kClosing && failureSet.count(m.id)) {
+            CHECK(sent == 1);
+            ++exactlyOne;
+        }
+        if (!sent) {
+            ++silent;
+            silentOpen += m.clientId != kClosing;
+        }
+    }
+    CHECK(answeredCalls > 0 && exactlyOne > 0);
+    CHECK(lost >= silentOpen && lost <= silent);   // lost: every answered call of a client that stayed with no message
+    {
+        std::lock_guard<std::mutex> hold(t.lock);
+        CHECK(t.core->idle());
+    }
+    checkBalanced();
+    checkEventsBalanced();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Wire header
 
 static void testWire()
@@ -2454,6 +3750,15 @@ static void testWire()
     CHECK(sizeof(PianoAneStats) == 8 + 8 * kPianoAneStatCount);
     CHECK(kPianoAneSelCount == 14 && kPianoAneSelGetStats == 13);
     CHECK(kPianoAneReason_no_helper == 1 && kPianoAneReason_bad_complete == 7);
+    // Version 2: the shared events (the Answered and Announce flags, one reason, the events counters after
+    // surface_locks_live, the held limits from the table's size).
+    CHECK(kPianoAneControlVersion == 2 && kPianoAneRequestAnswered == 2 && kPianoAneRequestAsync == 1);
+    CHECK(kPianoAneRequestAnnounce == 4 && kPianoAneMaxHeld == 32 && kPianoAneMaxHeldPerClient == 16);
+    CHECK(kPianoAneReason_bad_events == 9 && kPianoAneReasonCount == 10);
+    CHECK(kPianoAneStat_refused_bad_events == kPianoAneStat_surface_locks_live + 1);
+    CHECK(kPianoAneStat_events_waiting == kPianoAneStatCount - 1);
+    CHECK(kEventsBytes == 0x1808 && kEventsSignals == kEventsWaits + kMaxEvents * kEventStride);
+    CHECK(kEventsSignals + kMaxEvents * kEventStride == kEventsBytes && kRequestEvents + 8 <= 0xc50);
     CHECK(kPianoAneMaxInFlight == 64 && kPianoAneMaxCopyBytes == 1u << 20 && kPianoAneMaxCallerMapBytes == 1ull << 30);
     // Header + the largest inline input stay under the 4096-byte inline limit.
     CHECK(sizeof(PianoAneRequestHeader) + kPianoAneMaxInline < 4096);
@@ -2523,5 +3828,16 @@ int main(int argc, char **argv)
     testPublishOrder();
     testWrap();
     testConcurrentTrace();
+    testEventsLoad();
+    testEventsSignals();
+    testEventsAnnounce();
+    testEventsWaits();
+    testEventsClientClose();
+    testEventsHelperDeath();
+    testEventsStop();
+    testEventsExpiry();
+    testEventsLimits();
+    testEventsModel();
+    testEventsThreads();
     std::printf("PianoAne host: %u checks passed\n", checks.load());
 }

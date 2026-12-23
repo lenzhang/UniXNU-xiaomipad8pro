@@ -21,4 +21,6 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoAne \
 # The IOSurface methods resolve against com.apple.iokit.IOSurface (a library in PianoAne.json) at the KC link.
 [ ! -f "${KERNEL:-}" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" \
   --library-prefix __ZN9IOSurface --library-prefix __ZNK9IOSurface --library-prefix __ZN13IOSurfaceRoot \
+  --library-prefix __ZN20IOSurfaceSharedEvent --library-prefix __ZNK20IOSurfaceSharedEvent \
+  --library-prefix __ZN28IOSurfaceSharedEventListener \
   | cut -c1-160 >&2

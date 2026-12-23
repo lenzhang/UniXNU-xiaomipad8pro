@@ -47,9 +47,10 @@ A call that matches one of the 22 method rows, with inline structures, is forwar
 3. the caller wakes with the helper's status and outputs, or with `kIOReturnUnsupported` on its deadline, the helper's
    death or a malformed Complete, or `kIOReturnAborted` when it was itself aborted.
 
-Every way out has a deadline: helper death (the sweep wakes every caller), helper hang (the call's deadline), a full
-table (64 requests: refused at once), the caller's abort (the request is cancelled and the helper told). A call that
-races the helper's exit gets the no-helper reply.
+Every way out has an end: helper death (the sweep wakes every caller), helper hang (the call's deadline), a full
+table (64 requests: refused at once), the caller's abort (the request is cancelled and the helper told). A call held
+for its shared events has no deadline while held (below). A call that races the helper's exit gets the no-helper
+reply.
 
 Each control call is admitted for its connection's generation and counted until it returned, its side effects
 included. The helper's exit (close or death) sweeps the table, then waits for those calls before the next helper may
@@ -60,7 +61,7 @@ that finishes after the sweep is released, never installed (`kIOReturnNotAttache
 Async calls (direct selector 2 carries a wake port): a successful Complete keeps the request "async pending" (the
 deadline argument, 0 = 60 s, at most 600 s); `AsyncNotify` sends completions to the client's wake port; the deadline or
 the helper's death sends the abort completion set with `SetAbortCompletion`, or only releases the reference when none
-was set. `kPianoAneAsyncFinal` as Complete's deadline makes the reply final: the reference is released at once with no
+was set (a call the kext answered takes it from its announcement on, below). `kPianoAneAsyncFinal` as Complete's deadline makes the reply final: the reference is released at once with no
 message (the reference driver answers the direct request in the call). The kext owns the wake port's send right only
 after a successful return and releases it exactly once; on an error return IPC destroys it.
 
@@ -72,7 +73,71 @@ evidence (kept while the request is async pending; it grants no access after Com
 words; otherwise
 `kIOReturnNotPermitted` (`refused_async_target`).
 
-## 3. The control ABI (`PianoAneControl.h`, version 1)
+### Shared events (direct selector 2, the list at `+0xc30`)
+
+Core ML's completion-handler predictions, Vision's async paths and text recognition hand the engine IOSurface shared
+events: waits (the request may start only once each event reached its value) and signals (values the engine sets
+as the request goes). ANEServices builds a `0x1808`-byte list (wait count, signal count, then up to 64 waits at
+`+8` and 64 signals at `+0xc08`, `0x30` bytes each: port name, type, value) and stores its address at `+0xc30` of the
+`0xc50` request; it frees the list when the call returns. The kext serves the list itself (the helper never sees it,
+and could not reach the client's ports):
+
+1. In the call it copies the list from the user client's task (the reference driver's task too), refuses a count
+   above 64 (`kIOReturnBadArgument`) and an unreadable list (the VM status), and resolves every port name in that task
+   (`IOSurfaceSharedEvent::retainFromTask`; a name that is not a shared event: `kIOReturnNotFound`, every event already
+   resolved released). Each such refusal is immediate and counted as reason `bad_events`.
+2. A wait whose value is reached is satisfied now; for each other one the kext registers an IOSurface notification
+   (`notifyListener` on its one listener, the request id as context, outside its lock). The request is held, not
+   visible to the helper, until every wait is reached. A registration failure refuses the call with its status
+   (reason `no_memory`).
+3. An async no-wait call (scalar 0 is 0: what Apple's client sends with events) is answered at once with success and
+   no outputs, as on the hardware; its header then carries `kPianoAneRequestAnswered` and the kext owns the wake port's
+   reference. The rule: every call the kext answered ends with exactly one message to the client, the helper's final
+   AsyncNotify or the failure message; never silence, and type 0 is never signalled without one of them following.
+   So the helper is shown the call's announcement first (WaitRequest returns its header and inline bytes with
+   `kPianoAneRequestAnnounce`, after notices and before any queued call; the call stays where it is) and sets the
+   failure message with SetAbortCompletion (result `kIOReturnInternalError`, the completion words with state 0, to the
+   target the client's open named); SetAbortCompletion is accepted for an answered call held, queued, dequeued or async
+   pending. The helper completes the call with status 0 and no outputs (a final reply or outputs are refused) and
+   reports its result, an error too, by its own final AsyncNotify; the kext sends no failure message after it. Every
+   other end sends the failure message after the call's type 0: an error Complete, the deadline of a queued or
+   dequeued call, the helper's exit or death (held, queued, dequeued), the kext's stop (its drain still sends:
+   `sendAsyncResult64` needs only the wake port's right). The client's own close sends and signals nothing: its calls
+   only release. Left: a helper that dies between the answer and its SetAbortCompletion leaves no failure message (a
+   next helper cannot know the client's target); the call ends silently at the sweep and is counted (`events_lost`).
+   A wait-mode or synchronous call with events (Apple's client sends none) is served too: its caller waits, the
+   event waits included.
+4. Signals: types 2 and 3 (sent, started) when the helper takes the request, before WaitRequest returns; type 0 once
+   before the outcome the client hears: when a request the helper took ends (the call's return), and for an answered
+   call before its one message (its final message or its failure message). Types 1, 4, 5 and above are never
+   signalled (the reference signals them only for firmware chaining). A request that never ran and sends no message,
+   and every request of a closed client, signals nothing.
+5. No time bound while held, as on the hardware (a wait never reached holds forever): a held request ends when its
+   waits are reached, at the client's close, the helper's death or the kext's stop. Held requests have two limits
+   instead, from the table's size, checked in the call under the lock: all clients together at most
+   `kPianoAneMaxHeld` (32), one client at most `kPianoAneMaxHeldPerClient` (16); a call that would be held beyond either
+   is refused at once (`queue_full`). A call's deadline starts when it is queued: an answered one has 60 s
+   (`kPianoAneDefaultAsyncMs`; ExtendDeadline adds, capped at 600 s from the queueing) until the helper's Complete,
+   then ends with its failure message (queued) or is cancelled (dequeued, kind 3; its Complete ends it with the
+   failure message); a waiting caller has its call's 10 s. A held waiting caller sleeps with no deadline
+   (`IOLockSleep`, interruptible): its waits reached wake it to take up its deadline, a signal ends it (`caller_abort`,
+   `kIOReturnAborted`), the client's close, the helper's death and the kext's stop end the request and wake it
+   (`caller_abort`, `helper_died`, `kIOReturnNotAttached`). After the kext stopped a call with events is refused
+   (`no_helper`).
+6. Notifications cannot be cancelled: one that fires after its request ended or went on finds nothing
+   (`events_callbacks_stale`). Each notification retains its event and the listener; the listener is made on first
+   use (it waits for IOSurfaceRoot) and released when the kext stops.
+
+The imports (`com.apple.iokit.IOSurface`, a library in `PianoAne.json`): `retainFromTask`, `notifyListener`,
+`signalCompleted`, `getCompletedValue`, `IOSurfaceSharedEventListener::listener`; the tablet's 27.3 collection
+exports all five.
+
+## 3. The control ABI (`PianoAneControl.h`, version 2)
+
+Version 2 serves the clients' shared events (the Answered and Announce flags, SetAbortCompletion for an answered
+call, the held limits, reason `bad_events`, the `events_*` counters). One interface, no compatibility: Hello refuses any other version (`kIOReturnUnsupported`) and the
+connection's every other selector then returns `kIOReturnNotAttached`; the helper refuses a kext of another version
+the same way.
 
 | Sel | Name | Scalars in | Struct in | Out |
 |---|---|---|---|---|
@@ -92,7 +157,8 @@ words; otherwise
 | 13 | GetStats | - | - | Stats (every counter of `PIANO_ANE_STATS`) |
 
 WaitRequest also returns notices: kind 2 (a client closed) and kind 3 (a call was cancelled: Complete it, the result is
-ignored). A refused bound rule returns `kIOReturnNotPermitted`, an id that is not in flight `kIOReturnNotFound`.
+ignored), and announcements (kind 1 with `kPianoAneRequestAnnounce`: set the call's failure message; the call itself
+comes later). A refused bound rule returns `kIOReturnNotPermitted`, an id that is not in flight `kIOReturnNotFound`.
 
 ## 4. Bounds: what the kext lets the helper touch
 
@@ -138,13 +204,17 @@ architecture follow SetReady while ready.
 
 ## 6. Readouts
 
-- `machdep.piano_ane_state` (root, text, one `key=value` per line): helper pid and generation, forwarding, ready,
+- `machdep.piano_ane_state` (root, text, one `key=value` per line; the shared events: `events_requests`,
+  `events_answered`, `events_announced`, `events_waits`, `events_waits_reached`, `events_signalled`,
+  `events_callbacks_stale`, `events_lost` (answered calls that ended with no message), the gauge `events_waiting`,
+  `refused_bad_events`; held limits count in `refused_queue_full`): helper pid and generation, forwarding, ready,
   ane-type, `helper_detaching` and `helper_ops` (control calls still running), every counter, refusals by reason, the last refusal (selector, path, reason), `platform_name_added`,
   `ane_entry_created` and one `publish_row_N` line per publish row (published / pre-existing).
 - `machdep.piano_ane_trace` (root, binary, version 2): the last 128 calls (pid, process, path, selector, sizes, status,
   reason, request id, client id, wait, the first 256 input bytes); decode with
   `package/PianoAne/tests/read_trace.py`.
 - Console lines: `PianoAne: helper attached pid=N generation=G`, `helper detached pid=N reason=R`,
+  `helper pid=N speaks ABI V, kext 2: refused`,
   `platform-name published` / `kept (already present)` / `removed`, `ane-type published type=0x.. arch=..` /
   `removed (reason)`, `first forwarded call path=P sel=S pid=N`, `deadline request=I sel=S pid=N (K more suppressed)`.
 
@@ -156,7 +226,15 @@ rule with its overflow, straddle and TOCTOU cases, the evidence budget, surfaces
 final reply, the deadline timer's arm order, accesses racing Complete / deadline / close (the caller waits; its maps
 are torn down before it returns), an old connection's calls after a replacement, the caller-map page layout (every
 byte the helper can read is a named one or zero), WaitRequest buffers that fit only some records, six callers against
-two helpers with a reaper), the no-helper replies against a verbatim copy of the
+two helpers with a reaper; the shared events against a model of the IOSurface event: the list at 64 / 65 and forged
+counts and ports, signals by type and their order before the message, waits held and released, a callback during
+the registration, two waits on one event and two requests on one event, a callback after the request was taken, the
+pipeline whose consumer comes first, the announcement and exactly one message per answered call (the helper's message
+after success or a refusal; the failure message after an error Complete, the deadline of a queued or dequeued call,
+helper death in every state, kext stop; nothing after the client's close; `events_lost`), the held limits for all
+clients and for one, no time bound while held (held past the old 60 s, then run), a model as unkind as IOSurface (the
+registered value passed, a failed registration that stays and fires later, the client's freed event reference
+signalling ~0), and callers, helper, work loop and client closes at once), the no-helper replies against a verbatim copy of the
 proof kext's, the open rules, the property and publish tables (order, pre-existing values, every failure point), the
 trace decoder, `tests/ane-control-probe.c` built for arm64e and arm64 (and its self-test run), and
 `tests/ane-proof-probe.m` built.
