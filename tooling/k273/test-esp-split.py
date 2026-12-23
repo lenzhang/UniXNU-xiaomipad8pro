@@ -195,10 +195,13 @@ def test_edit_syntax():
 
 # The extra-RAM pools are gone (IMPL-WP3) and with them the builder's --extra-ram and the Round 2 arguments; the GPU cap, the
 # 4K reservation and the compressor pool's pin left with their readers (IMPL-WP4, IMPL-WP5, IMPL-WP8), the choice of
-# PianoDpu's clean policy with k27 0174.
+# PianoDpu's clean policy with k27 0174, PianoTouch's pointer, gesture and trackpad arguments with W-174 (2026-12-24).
+TOUCH_RETIRED = ['piano-touch-drag-delay', 'piano-touch-gestures', 'piano-touch-hold', 'piano-touch-mt', 'piano-touch-mt-scale',
+                 'piano-touch-mt-tap', 'piano-touch-mt-trace', 'piano-touch-native', 'piano-touch-pinch', 'piano-touch-scroll',
+                 'piano-touch-scroll-invert', 'piano-touch-scroll-res', 'piano-touch-slop']
 RETIRED_ARGS = ['piano-extra-ram', 'piano-gpu-tier', 'piano-video-extra-ram', 'piano-video-extra-ram-hevc',
                 'piano-gpu-mem-cap-mib', 'piano-video-4k', 'piano-gpu-user-vm', 'vm_compression_limit',
-                'piano-dpu-clean', 'piano-dpu-clean-skip', 'piano-dpu-clean-threads']
+                'piano-dpu-clean', 'piano-dpu-clean-skip', 'piano-dpu-clean-threads', *TOUCH_RETIRED]
 
 
 def entry_words(record):
@@ -258,9 +261,9 @@ def test_no_extra_ram(tmp, out, inputs):
     check(rc3 == 0 and 'piano-gpu-delay=20' not in gov_line and 'piano-gpu-delay=20' not in gov_tail
           and 'piano-rtc-offset=1000000' in gov_line + gov_tail
           and 'piano-usb-shell=1' in gov_line + gov_tail
-          and sorted(gov.get('arg_edits', {}).get('drop', [])) == [
+          and sorted(gov.get('arg_edits', {}).get('drop', [])) == sorted([
               'piano-dpu-clean', 'piano-dpu-clean-skip', 'piano-dpu-clean-threads', 'piano-gpu-delay',
-              'vm_compression_limit'],
+              'vm_compression_limit', *TOUCH_RETIRED]),
           f'--drop-args-file: the named args are gone (line and tail), the others stay ({log3.strip()[-70:]})')
     badfile = tmp / 'governed-bad.txt'
     badfile.write_text('piano-gpu-delay=20\n')

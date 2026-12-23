@@ -67,7 +67,7 @@ historical status paragraph.
 | P11 | [AutoRotate.c](../../package/PianoAuto/AutoRotate.c): `par_defaults`, `par_cover`, `par_edge`, `par_observed`, `par_applied`, `par_step`, `par_deadline`; [piano-rotated.m](../../package/PianoAuto/daemon/piano-rotated.m): `main`, `configure`, `readInputs`, `sensorsTick`, `runPolicy`, `backendInit`, `applyRotation`, `degreesShown`, `pushTouch`, `reconfigured` |
 | P12 | [PianoBootArgs.h](../../package/include/PianoBootArgs.h): `pianoBootArgs`, `pianoBootArgValue`; [LaunchAgent](../../package/PianoAuto/daemon/com.unixnu.piano-rotated.plist): `LimitLoadToSessionType`, `KeepAlive` |
 | P13 | [PianoKeyboard.cpp](../../package/PianoKeyboard/PianoKeyboard.cpp): `PianoKeyboard::acceptHall`, `PianoKeyboard::coverAttached`, `piano-keyboard-attached`, `piano-keyboard-hall`; [TouchRotation.h](../../package/PianoAuto/TouchRotation.h): `pat_rotate`, `pat_unrotate`, `pat_request`, `pat_latch` |
-| P14 | [PianoTouch.cpp](../../package/PianoTouch/PianoTouch.cpp): `PianoTouch::{gestures,setProperties,callPlatformFunction}`, `panelDisplayUuid`; [TouchMatrix.h](../../package/PianoTouch/TouchMatrix.h): `chooseOrientation`; [TouchMt.h](../../package/PianoTouch/TouchMt.h): `mtIdle`; [TouchNative.h](../../package/PianoTouch/TouchNative.h): `nativeUpdate`, `nativeIdle` |
+| P14 | [PianoTouch.cpp](../../package/PianoTouch/PianoTouch.cpp): `PianoTouch::{touches,setProperties,callPlatformFunction}`, `panelDisplayUuid`; [TouchMatrix.h](../../package/PianoTouch/TouchMatrix.h): `chooseOrientation`; [TouchNative.h](../../package/PianoTouch/TouchNative.h): `nativeUpdate`, `nativeIdle` |
 | P15 | [SensorsGuard.c](../../package/PianoSensors/SensorsGuard.c): `sg_observe`, `sg_may_request`, `sg_result`, `sg_file_call`, `sg_strike`; [SensorsRpc.c](../../package/PianoSensors/SensorsRpc.c): `invoke`, `ssr_core_step`; [PianoAdspContract.h](../../package/include/PianoAdspContract.h): client API |
 | P16 | Synthetic coverage. [persist_ext4_ro_host.cpp](../../package/PianoSensors/tests/persist_ext4_ro_host.cpp) exercises extraction, htrees, checksums, bounds and equivalence failures. [run-host-tests.py](../../package/PianoSensors/tests/run-host-tests.py) produces and compares a synthetic calibration pack. Other coverage includes [streams.c](../../package/PianoSensors/tests/streams.c), [auto_host.c](../../package/PianoAuto/tests/auto_host.c), [ambient_host.cpp](../../package/PianoAuto/tests/ambient_host.cpp) and [touch_native_host.cpp](../../package/PianoTouch/tests/touch_native_host.cpp). |
 
@@ -397,10 +397,11 @@ transform in `TouchRotation.h:pat_rotate` is:
 
 Level 3 sends only a **read-back** angle through `piano-touch-rotation`, gated in
 PianoTouch by `piano-touch-rotate=1` and administrator/console-user privilege.
-`PianoTouch::gestures` latches `pat_request` only when `gestureIdle`, **`mtIdle`**
-and `nativeIdle` are all true and a non-palm tracked contact starts. The `mtIdle`
-guard prevents relatching while the multitouch router owns a gesture even if the
-pointer engine is idle. A held gesture retains its starting coordinate map.
+`PianoTouch::touches` latches `pat_request` only when `nativeIdle` is true and a
+non-palm tracked contact starts. While any touch of the native screen is down, the
+rotation is not relatched. A held gesture keeps its starting coordinate map. (The
+pointer engine and the multitouch router, with their `gestureIdle` and `mtIdle`
+guards, were deleted on 2026-12-24; [touch.md](touch.md) §17.7.)
 Property-write success acknowledges a request; the applied rotation property
 updates when the frame thread latches it, not immediately (P13/P14).
 
@@ -479,10 +480,10 @@ hardware result. “Host” refers to the synthetic verification described above
 | R12 | Automatic all-angle WindowServer/scanout behavior | unknown | P11 call site exists; lower symbols in sensors.md are names, not runtime traces. Check 180°/270°, bounds, surface layout and copy/flip evidence; K6. |
 | R13 | Unconditional agent dwell reset on display/session inactivity | ours-missing | P11:`par_observed`, `par_step` can retain `rot.edge`/`edge_since` while shown is unknown. An active no-edge pass clears it via P8:`ps_rotation_step`; same-edge return timing needs qualification. |
 | T1 | Per-unit/panel correction and four-angle transform | ours-OK | P14:`chooseOrientation`; P13:`pat_rotate`, `pat_unrotate`; all-corner synthetic coverage in `touch_native_host.cpp`. |
-| T2 | Gesture latch including multitouch ownership | ours-OK | P14:`PianoTouch::gestures` requires `mtIdle`, `gestureIdle`, `nativeIdle`; P13:`pat_latch`. No mid-gesture map update. |
+| T2 | Gesture latch | ours-OK | P14:`PianoTouch::touches` requires `nativeIdle`; P13:`pat_latch`. No mid-gesture map update. |
 | T3 | Native display binding and panel-coordinate ownership | ours-OK | P14:`panelDisplayUuid`, `nativeUpdate`; existing native 90° RAM evidence. Agent level 2 is the corresponding qualification profile. |
 | T4 | Atomic display/touch transform handoff for desktop axes | ours-missing | P11:`pushTouch` follows angle read-back; P14 latches at gesture start. Neither forms an atomic transaction with WindowServer. |
-| T5 | Sixteen physical corner targets and drag through rotation | unknown | P14:`PianoTouch::gestures`, P13:`pat_rotate` need all four corners at 0/90/180/270 with actual display angle, coordinate mode and visual evidence; property acceptance alone is insufficient. |
+| T5 | Sixteen physical corner targets and drag through rotation | unknown | P14:`PianoTouch::touches`, P13:`pat_rotate` need all four corners at 0/90/180/270 with actual display angle, coordinate mode and visual evidence; property acceptance alone is insufficient. |
 | D1 | Gyro/mag/proximity default SUID/attribute discovery | ours-OK | P5:`SC_GYRO`, `SC_MAG`, `SC_PROX`, `send_request`; P1:`publishTypes` distinguishes absence/timeouts. |
 | D2 | Native gyro/mag/proximity sampling and consumers | ours-missing | P6:`SS_STREAMS` contains only light/accel; proximity parser in P5 is unused by it. No fusion/compass/near-far policy. |
 | D3 | Actual native availability, units/axes and calibration of these types | unknown | P1:`publishTypes` and P6:`SS_STREAMS` delimit discovery versus sampling. ROM/SSC historical identities do not prove current native reports; record future sampling separately. |

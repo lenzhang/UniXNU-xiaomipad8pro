@@ -88,6 +88,11 @@ ACTIONS = ('[[entry]]\nid = "reset"\ntitle = "Restart"\ntype = "action"\naction 
            '[[entry]]\nid = "tools"\ntitle = "Tools"\ntype = "action"\naction = "tools"\n')
 ANDROID_ACTION = '[[entry]]\nid = "android"\ntitle = "HyperOS"\ntype = "action"\naction = "android"\n'
 
+# PianoTouch's boot arguments deleted with the pointer, its gestures and the multitouch trackpad (2026-12-24): no reader.
+TOUCH_RETIRED = ('piano-touch-drag-delay', 'piano-touch-gestures', 'piano-touch-hold', 'piano-touch-mt', 'piano-touch-mt-scale',
+                 'piano-touch-mt-tap', 'piano-touch-mt-trace', 'piano-touch-native', 'piano-touch-pinch', 'piano-touch-scroll',
+                 'piano-touch-scroll-invert', 'piano-touch-scroll-res', 'piano-touch-slop')
+
 
 def h(data):
     return hashlib.sha256(data).hexdigest()
@@ -463,9 +468,10 @@ def build(a, base_json, base, base_img, image):
         # The compressor pool's pin leaves every entry (IMPL-WP8): k27 0137 sizes the pool from the memory the kernel
         # manages when no vm_compression_limit argument is present, so one line serves every capacity. A --arg
         # vm_compression_limit=N still pins it (an edit replaces the dropped occurrence). The others leave with their
-        # readers: PianoDpu has one clean policy since k27 0174.
+        # readers: PianoDpu has one clean policy since k27 0174; PianoTouch's pointer, gesture and trackpad arguments went
+        # when the native touch screen took every finger (2026-12-24, docs/drivers/touch.md §6).
         a.drop_arg = sorted(set(a.drop_arg) | {'vm_compression_limit', 'piano-dpu-clean', 'piano-dpu-clean-skip',
-                                               'piano-dpu-clean-threads'})
+                                               'piano-dpu-clean-threads', *TOUCH_RETIRED})
         edits = list(a.arg)
         # No GPU memory-cap argument is added: the kext reads none since the on-demand pool (IMPL-WP5, IMPL-WP8).
         requested_pool = common.pool_only_args(edits) or (common.pool_only_args(base_args) and

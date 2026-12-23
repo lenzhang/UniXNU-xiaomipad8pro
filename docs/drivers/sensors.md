@@ -294,10 +294,11 @@ rotation 0 (machdep.piano_audio_miplay_rot = 0 ...)`; failures: `MonitorPanel ha
   `setProperties({"piano-touch-rotation": 0|90|180|270})` for the agent, allowed for root (`kIOClientPrivilegeAdministrator`) or the
   console user (`kIOClientPrivilegeConsoleUser`: the agent runs as the logged-in user); other values `kIOReturnBadArgument`, other
   callers `kIOReturnNotPrivileged`. Published: `piano-touch-rotation` (the rotation in use).
-- In `contact()`: `pat_latch(&fRotation, 1)` at each touch-down; `send()` builds `rotatedTabletReport(tip, x, y, kPanelW, kPanelH,
-  fRotation.shown, report)` (`TouchHid.h`: `pat_rotate`, then `tabletReport` over the rotated size). The degrees are CGDisplayRotation's
-  (the agent sends what it read back); a change takes effect at the next touch-down, never mid-drag. At 0 the bytes are the same as
-  before (host test). One log line per change. The agent needs `piano-touch-rotate=1` with `piano-rotate=3`.
+- In `touches()`: `pat_latch(&fRotation, 1)` at a touch-down while no native touch is going on (`nativeIdle`). The native
+  screen's positions are the panel's own by default (BackBoard rotates them itself); with `piano-touch-native-axes=0`,
+  `nativeTrackFrame` maps each contact with `pat_rotate` and scales it over the rotated size (`TouchNative.h`). The degrees are
+  CGDisplayRotation's (the agent sends what it read back); a change takes effect at the next touch-down, never mid-drag. One
+  log line per change. (Until 2026-12-24 the HID pointer's `rotatedTabletReport` in `TouchHid.h` did this; deleted.) The agent needs `piano-touch-rotate=1` with `piano-rotate=3`.
 
 #### 5a.4 Automatic brightness: PianoBacklight's automatic mode (built: `piano-backlight-auto=1`, backlight.md §5)
 

@@ -160,7 +160,7 @@ tilt units, hover distance or sample rate. [TouchMatrix.h:lockType, matrixFeed][
 
 `MatrixPoint::peak` is electrode delta, not measured tip force. The helper
 named `Tip` in `TouchMatrix.h` debounces a derived pointer contact; its name
-does not imply an active-pen decoder. Similarly, the virtual trackpad's
+does not imply an active-pen decoder. Similarly, the cover trackpad model's
 `kMtPressure` and `kMtPressureButton` are synthetic finger values, unsuitable
 as pen pressure. [TouchMatrix.h:MatrixPoint, Tip, tipUpdate][t-matrix];
 [MtHid.h:40–41][t-mt].
@@ -218,27 +218,25 @@ The current input chain is:
 → one of the finger output paths. `TouchTrack.h` classifies palms by blob area
 and peak count, keeps palm classification sticky until lift, and retains recent
 palm zones. This is useful finger rejection, but it has no pen-in-range input.
-[PianoTouch.cpp:frame, contacts, gestures][t-driver];
+[PianoTouch.cpp:frame, contacts, touches][t-driver];
 [TouchTrack.h:palmPoint, palmZone, trackerUpdate][t-track].
 
 | Existing output | Actual descriptor/event path | Pen limitation |
 |---|---|---|
-| Absolute pointer | `TouchHid.h:makeTouchDescriptor` declares Generic Desktop Mouse/Pointer, absolute X/Y, buttons, Wheel and AC Pan; `sendBytes` calls `IOHIDDevice::handleReport`. | Its historical "tablet pointer" description does not declare a Digitizer/Pen or force/tilt fields. |
-| Multitouch trackpad | `MtHid.h` and `TouchMt.h` publish finger frames for the multitouch stack; `sendMt` submits reports. | Trackpad gesture and synthetic finger pressure are not stylus samples. |
-| Native touchscreen | `TouchScreenHid.h:makeScreenDescriptor` declares Digitizer/Touch Screen with eight Finger collections; `deliverNative` submits 49-byte reports. | Slots contain flags, contact ID and X/Y, without Tip Pressure, tilt, Barrel Switch or Eraser. |
+| Native touchscreen (the panel's only output since 2026-12-24) | `TouchScreenHid.h:makeScreenDescriptor` declares Digitizer/Touch Screen with ten Finger collections; `deliverNative` submits 61-byte reports through `sendNative`. | Slots contain flags, contact ID and X/Y, without Tip Pressure, tilt, Barrel Switch or Eraser. |
 
-Sources: [TouchHid.h:makeTouchDescriptor, pointerReport][t-pointer];
-[MtHid.h][t-mt]; [TouchScreenHid.h:makeScreenDescriptor, ScreenSlot][t-screen];
-[PianoTouch.cpp:sendBytes, sendMt, publishNative, deliverNative][t-driver].
+The absolute pointer (`TouchHid.h`) and the panel's multitouch trackpad (`TouchMt.h`) were deleted on 2026-12-24
+([touch.md](touch.md) §17.7). `MtHid.h` stays as the model of the keyboard cover's trackpad, which is not a pen path.
+
+Sources: [TouchScreenHid.h:makeScreenDescriptor, ScreenSlot][t-screen];
+[PianoTouch.cpp:publishNative, deliverNative, sendNative][t-driver].
 
 If a tracked native finger turns palm, `TouchNative.h` cancels active touches
 using Untouch plus a release report, then blocks until contacts lift.
-`TouchGesture.h` similarly cancels a followed palm and releases a held pointer
-button. Loss, mute and power transitions already have cancellation machinery.
+Loss, mute and power transitions already have cancellation machinery.
 There is no arbitration between pen and fingers and no cross-driver stream
 joining SPI samples to BLE samples. [TouchNative.h:cancelAll, nativeCancel,
-nativeUpdate][t-native]; [TouchGesture.h:cancelTo, gestureUpdate][t-gesture];
-[PianoTouch.cpp:lost, park, powerStep][t-driver].
+nativeUpdate][t-native]; [PianoTouch.cpp:lost, park, powerStep][t-driver].
 
 A **future design**, after report provenance is known, should have one owner of
 the logical pen state. On a validated pen-in-range transition it should cancel
@@ -503,13 +501,13 @@ subject to the gates in the next section.
 | Actual coordinate/tilt/hover report encoding | unknown | Raw THP transport and type-filtering matrix decoder contain no M80p field schema. [Linux core][k-thp-core], [matrixFeed][t-matrix]. | Pen-aware format source or sanitized attended SPI/report correlation. |
 | Darwin pen sample decoder | ours-missing | `PianoTouch::frame` feeds only `matrixFeed` and finger tracking. [Driver][t-driver], [MatrixPoint][t-matrix]. | A bounded parser with independent valid/range/tip/pressure/tilt state. |
 | Finger palm rejection and cancellation | ours-OK | `palmPoint`, `palmZone`, `trackerUpdate`, native `cancelAll`. [Tracker][t-track], [native router][t-native]. | Confirm unchanged finger behavior with pen absent. |
-| Pen-aware palm policy and touch/pen handoff | ours-missing | Native/gesture inputs contain fingers and palm flags, no pen range state. [Native router][t-native], [gestures][t-gesture]. | Balanced cancellation, one pointer owner and safe re-entry after hover/loss. |
+| Pen-aware palm policy and touch/pen handoff | ours-missing | Native router inputs contain fingers and palm flags, no pen range state. [Native router][t-native]. | Balanced cancellation, one pointer owner and safe re-entry after hover/loss. |
 | WCN7860 UART/H4 transport to macOS host | ours-OK | `PianoBluetooth.cpp:publishRadio, pump`; `H4Decoder`; daily preflight. [Driver][b-driver], [H4][b-h4], [status](bluetooth.md#daily-status-2026-11-27). | Goal 11 actual HID pairing/input/reconnect remains prerequisite. |
 | LE event-mask correction and connection observation | ours-OK | `H4LeMaskPatcher`, `linkEvent`; Linux `hci_le_set_event_mask_sync`. [H4][b-h4], [driver][b-driver], [Linux][k-bt-mask]. | Status-aware timeline through real/assisted events and ATT/SMP start. |
 | M80p GATT services, Report Map and report subscriptions | unknown | H4 transport has no pen GATT inventory; HOGP describes only the candidate profile. [H4][b-h4], [HOGP][hogp]. | Discover the actual services after the pairing gate; record field layout and successful notifications. |
-| Pressure and side-button transport ownership | unknown | Neither `MatrixPoint` nor existing HID reports contains a real pen force/button source. [Matrix][t-matrix], [screen][t-screen], [pointer][t-pointer]. | Establish SPI/BLE/vendor origin for each field; do not synthesize force from matrix delta. |
+| Pressure and side-button transport ownership | unknown | Neither `MatrixPoint` nor existing HID reports contains a real pen force/button source. [Matrix][t-matrix], [screen][t-screen]. | Establish SPI/BLE/vendor origin for each field; do not synthesize force from matrix delta. |
 | M80p encryption, bonding and persistent reconnect | unknown | Host route exists; owner HID checks pending; assist only detects protocol start. [BT status](bluetooth.md), [LeReadyAssist][b-h4]. | Successful security, input and reconnect, then a separate persistence check without publishing keys. |
-| Stylus HID descriptor/report and cross-stream state owner | ours-missing | Mouse, Touch Pad and Touch Screen/Finger are the current outputs. [Pointer][t-pointer], [trackpad][t-mt], [screen][t-screen]. | Digitizer/Pen + Stylus fields and coherent timestamps with no duplicate cursor. |
+| Stylus HID descriptor/report and cross-stream state owner | ours-missing | Touch Screen/Finger is the panel's current output. [Screen][t-screen]. | Digitizer/Pen + Stylus fields and coherent timestamps with no duplicate cursor. |
 | 27.3 tablet/AppKit and Pencil-specific behavior | unknown | Current source documents finger publication; Apple defines tablet APIs and Pencil change-mode separately. [Driver][t-driver], [tablet API][apple-tablets], [Pencil API][apple-pencil]. | Observe range, tip, real pressure, tilt and supported buttons in an AppKit event probe and drawing app. |
 | Magnetic transmitter and Hall wiring in reference | ours-missing | DTS/binding specify SC96231 and six Hall/two keyboard inputs; PianoPower has no dock client. [DTS][k-dock-dt], [binding][k-dock-binding], [MCA header][p-mca-h]. | Separately reviewed attachment-only observation, then a dedicated transmitter implementation. |
 | Pen boost supply and charge-pump coordination | ours-missing | Linux `xiaomi_mca_pen_on/off` uses `0x200f/0x2010`; Darwin allowlists omit them. [Linux MCA][k-mca], [our MCA][p-mca]. | Guarded provider, rollback, wired-source priority and sleep/fault handover before power trials. |
@@ -570,9 +568,7 @@ M80p has been qualified on the target macOS build.
 [t-spi]: ../../package/PianoTouch/GeniSpi.c
 [t-matrix]: ../../package/PianoTouch/TouchMatrix.h
 [t-track]: ../../package/PianoTouch/TouchTrack.h
-[t-gesture]: ../../package/PianoTouch/TouchGesture.h
 [t-native]: ../../package/PianoTouch/TouchNative.h
-[t-pointer]: ../../package/PianoTouch/TouchHid.h
 [t-screen]: ../../package/PianoTouch/TouchScreenHid.h
 [t-mt]: ../../package/PianoTouch/MtHid.h
 [t-pace]: ../../package/PianoTouch/TouchPace.h

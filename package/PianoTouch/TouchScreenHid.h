@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The native touch screen PianoTouch publishes at piano-touch-native=1|2 (PianoTouchScreen): a standard HID multi-touch Touch Screen
+// The native touch screen PianoTouch publishes at piano-touch=2 (PianoTouchScreen; every finger a touch): a HID multi-touch Touch Screen
 // on the Digitizer page, so that macOS 27.3 takes the panel as a direct-touch screen (private host-checks 20261122-touch
 // NATIVE-TOUCH.md): IOHIDFamily's IOHIDEventDriver parses it (a finger transducer per Finger collection, collection dispatch because
 // of the Untouch usage, Finger rather than Hand because of Touch Valid), IOHIDEventService marks the service DisplayIntegrated for its
