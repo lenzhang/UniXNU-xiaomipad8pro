@@ -276,7 +276,12 @@ void emit_copy(Writer& w, const Plan& plan)
     const bool disjoint = !overlaps(op.src, plan.src_bytes, op.dst, plan.dst_bytes) || same_pitch_disjoint();
     if (width >= 8 && disjoint) {
         if (waited) {
-            w.packet({pkt7_header(kOpcodeWaitMemWrites, 0)});
+            // CP_MEMCPY reads through the ROQ: drain the writes, then the
+            // engine, then the SQE queue, as the firmware does before the ROQ
+            // read of CP_MEM_TO_REG. CP_WAIT_MEM_WRITES alone read old bytes
+            // on A830 (Dawn writeBuffer followed by a readback copy).
+            w.packet({pkt7_header(kOpcodeWaitMemWrites, 0), pkt7_header(kOpcodeWaitForIdle, 0),
+                      pkt7_header(kOpcodeWaitForMe, 0)});
             w.dirty.clear();
         }
         for (uint32_t row = 0; row < (rows ? op.height : 1); ++row) {
@@ -512,8 +517,10 @@ bool decode_blit_stream(std::span<const uint32_t> words, std::span<const BlitBuf
             break;
         case kOpcodeWaitForIdle:
         case kOpcodeWaitMemWrites:
-            packet.kind = opcode == kOpcodeWaitForIdle ? BlitPacketKind::WaitForIdle
-                                                       : BlitPacketKind::WaitMemWrites;
+        case kOpcodeWaitForMe:
+            packet.kind = opcode == kOpcodeWaitForIdle    ? BlitPacketKind::WaitForIdle
+                          : opcode == kOpcodeWaitMemWrites ? BlitPacketKind::WaitMemWrites
+                                                           : BlitPacketKind::WaitForMe;
             if (count)
                 return fail("wait packet needs no payload", header);
             break;
@@ -630,15 +637,21 @@ bool check_blit_grammar(const std::vector<BlitPacket>& packets, BlitIbRole role,
     }
 
     // Dataflow: a read may not touch a dword written earlier in this IB
-    // unless its packet waits for those writes first.
-    IntervalMap dirty;
+    // unless its packet waits for those writes first. CP_MEM_TO_MEM reads
+    // after any write wait; a CP_MEMCPY (ROQ) read only after the complete
+    // CP_WAIT_MEM_WRITES / CP_WAIT_FOR_IDLE / CP_WAIT_FOR_ME barrier.
+    IntervalMap dirty, roq_dirty;
+    unsigned barrier = 0;   // packets of the ROQ read barrier seen in order
     for (size_t i = 3; i < end - epilogue_packets; ++i) {
         const BlitPacket& packet = packets[i];
+        const unsigned step = barrier;
+        barrier = 0;
         switch (packet.kind) {
         case BlitPacketKind::Memcpy:
-            if (intersects(dirty, packet.src, packet.src + packet.copy_bytes))
-                return fail("CP_MEMCPY reads an earlier write without CP_WAIT_MEM_WRITES");
+            if (intersects(roq_dirty, packet.src, packet.src + packet.copy_bytes))
+                return fail("CP_MEMCPY reads an earlier write without the ROQ read barrier");
             insert(dirty, packet.address, packet.address + packet.copy_bytes);
+            insert(roq_dirty, packet.address, packet.address + packet.copy_bytes);
             break;
         case BlitPacketKind::MemToMem:
             if (intersects(dirty, packet.src, packet.src + 4) && !packet.waited)
@@ -646,13 +659,23 @@ bool check_blit_grammar(const std::vector<BlitPacket>& packets, BlitIbRole role,
             if (packet.waited)
                 dirty.clear();
             insert(dirty, packet.address, packet.address + 4);
+            insert(roq_dirty, packet.address, packet.address + 4);
             break;
         case BlitPacketKind::MemWrite:
             insert(dirty, packet.address, packet.address + 4 * uint64_t(packet.data.size()));
+            insert(roq_dirty, packet.address, packet.address + 4 * uint64_t(packet.data.size()));
             break;
-        case BlitPacketKind::WaitForIdle:
         case BlitPacketKind::WaitMemWrites:
             dirty.clear();
+            barrier = 1;
+            break;
+        case BlitPacketKind::WaitForIdle:
+            dirty.clear();
+            barrier = step == 1 ? 2 : 0;
+            break;
+        case BlitPacketKind::WaitForMe:
+            if (step == 2)
+                roq_dirty.clear();
             break;
         default:
             return fail("a control packet sits inside the body of the IB");

@@ -464,7 +464,10 @@ artifact. Restarts can reuse archives while the matching shader cache entries
 remain available. A stale entry or an older function-only manifest reports an
 error. Pipeline creation without the miss option can compile on demand.
 
-Large nonoverlapping dword copies use CP_MEMCPY packets of at most 1 MiB.
+Nonoverlapping copies of two or more dwords use CP_MEMCPY packets of at most
+1 MiB. CP_MEMCPY reads its source through the ROQ, so a copy whose source an
+earlier packet of the same IB wrote is preceded by `CP_WAIT_MEM_WRITES`,
+`CP_WAIT_FOR_IDLE` and `CP_WAIT_FOR_ME`.
 Directional copies preserve overlap ordering. The encoder still requires
 dword-aligned copy addresses and lengths.
 

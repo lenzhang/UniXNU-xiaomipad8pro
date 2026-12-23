@@ -75,6 +75,7 @@ uint32_t opcode_of(BlitPacketKind kind)
     case BlitPacketKind::Event: return A8XX_PM4_CP_EVENT_WRITE7;
     case BlitPacketKind::WaitForIdle: return A8XX_PM4_CP_WAIT_FOR_IDLE;
     case BlitPacketKind::WaitMemWrites: return A8XX_PM4_CP_WAIT_MEM_WRITES;
+    case BlitPacketKind::WaitForMe: return kOpcodeWaitForMe;
     case BlitPacketKind::Memcpy: return kOpcodeMemcpy;
     case BlitPacketKind::MemToMem: return A8XX_PM4_CP_MEM_TO_MEM;
     case BlitPacketKind::MemWrite: return A8XX_PM4_CP_MEM_WRITE;
@@ -319,8 +320,9 @@ void stream_shape_test()
     same(ibs.size(), 1u, "IB count");
     const std::vector<BlitPacket> packets = decoded(ibs[0]);
     const size_t n = packets.size();
-    // prologue(3), A->B memcpy(1), fill(1), wait(1), B->C memcpy(1), 8 row memcpys, WFI, flush, fence
-    same(n, 3u + 1u + 1u + 1u + 1u + 8u + 3u, "packet count");
+    // prologue(3), A->B memcpy(1), fill(1), ROQ read barrier(3), B->C memcpy(1), 8 row memcpys,
+    // WFI, flush, fence
+    same(n, 3u + 1u + 1u + 3u + 1u + 8u + 3u, "packet count");
     same(packets[0].kind, BlitPacketKind::ThreadControl, "prologue thread control");
     same(packets[1].event, kEventCacheInvalidate7, "prologue invalidate");
     same(packets[2].kind, BlitPacketKind::WaitForIdle, "prologue wait");
@@ -347,14 +349,17 @@ void stream_shape_test()
     same(fill.address, 0x200800u, "fill address");
     for (uint32_t value : fill.data)
         same(value, 0xdeadbeefu, "fill value");
-    // A -> B writes 0x200000..0x200100; B -> C drains before reading it back.
+    // A -> B writes 0x200000..0x200100; B -> C reads it back through the
+    // ROQ after the write drain, the idle wait and the SQE queue wait.
     same(packets[5].kind, BlitPacketKind::WaitMemWrites, "dependent copy wait");
-    same(packets[6].kind, BlitPacketKind::Memcpy, "second copy kind");
-    same(packets[6].src, 0x200000u, "second copy source");
-    same(packets[6].address, 0x300004u, "second copy destination");
-    same(packets[6].copy_bytes, 0x100u, "second copy bytes");
+    same(packets[6].kind, BlitPacketKind::WaitForIdle, "dependent copy idle");
+    same(packets[7].kind, BlitPacketKind::WaitForMe, "dependent copy ME wait");
+    same(packets[8].kind, BlitPacketKind::Memcpy, "second copy kind");
+    same(packets[8].src, 0x200000u, "second copy source");
+    same(packets[8].address, 0x300004u, "second copy destination");
+    same(packets[8].copy_bytes, 0x100u, "second copy bytes");
     // Strided rows: 8 rows of 0x20 bytes, source pitch 0x40, destination 0x80.
-    const BlitPacket& row1 = packets[7 + 1];
+    const BlitPacket& row1 = packets[9 + 1];
     same(row1.kind, BlitPacketKind::Memcpy, "row 1 kind");
     same(row1.src, 0x100440u, "row 1 source");
     same(row1.address, 0x202080u, "row 1 destination");
@@ -1012,21 +1017,37 @@ void hazard_test()
         throw std::runtime_error("accepted an unwaited read of the first written dword");
     REQUIRE(error.find("without WAIT_FOR_MEM_WRITES") != std::string::npos);
 
-    // Removing CP_WAIT_MEM_WRITES before a dependent CP_MEMCPY is also a dataflow fault.
+    // A dependent CP_MEMCPY needs the whole ROQ read barrier in order:
+    // removing any of its three packets, or reordering them, is a dataflow
+    // fault (the lone CP_WAIT_MEM_WRITES read old bytes on A830).
     BlitEncoder dep({buffer_at(a, 0x1000), buffer_at(b, 0x1000), buffer_at(c, 0x1000)},
                     fence_at(a + 0xf00));
     dep.copy_buffer(a, b, 16);
     dep.copy_buffer(b, c, 16);
-    std::vector<uint32_t> dep_words = checked_encode(dep.batch())[0];
+    const std::vector<uint32_t> dep_words = checked_encode(dep.batch())[0];
     const auto dep_packets = decoded(dep_words);
+    size_t barrier_at = 0;
     for (const BlitPacket& p : dep_packets) {
         if (p.kind == BlitPacketKind::WaitMemWrites) {
-            dep_words.erase(dep_words.begin() + p.header_word);
+            barrier_at = p.header_word;
             break;
         }
     }
-    REQUIRE(!validate_blit_stream(dep_words, dep.batch(), 0, &error));
-    REQUIRE(error.find("without CP_WAIT_MEM_WRITES") != std::string::npos);
+    REQUIRE(barrier_at);
+    REQUIRE(dep_words[barrier_at + 1] == pkt7_header(kOpcodeWaitForIdle, 0));
+    REQUIRE(dep_words[barrier_at + 2] == pkt7_header(kOpcodeWaitForMe, 0));
+    for (size_t drop = 0; drop < 3; ++drop) {
+        auto mutant = dep_words;
+        mutant.erase(mutant.begin() + barrier_at + drop);
+        REQUIRE(!validate_blit_stream(mutant, dep.batch(), 0, &error));
+        REQUIRE(error.find("without the ROQ read barrier") != std::string::npos);
+    }
+    {
+        auto mutant = dep_words;   // CP_WAIT_FOR_ME before CP_WAIT_FOR_IDLE
+        std::swap(mutant[barrier_at + 1], mutant[barrier_at + 2]);
+        REQUIRE(!validate_blit_stream(mutant, dep.batch(), 0, &error));
+        REQUIRE(error.find("without the ROQ read barrier") != std::string::npos);
+    }
 }
 
 void simulator_fault_test()
@@ -1138,17 +1159,95 @@ void narrow_linear_2d_uses_memcpy_test()
         BlitEncoder encoder({buffer_at(a, 0x1000), buffer_at(b, 0x1000), buffer_at(slot, 16)},
                             fence_at(slot));
         encoder.copy_linear_2d(a, b, 1, 3, 16, 64, 4);      // 4 B/row -> 3 CP_MEM_TO_MEM
-        encoder.copy_buffer(b, a + 0x100, 8);               // 8 B dependent -> CP_WAIT_MEM_WRITES + CP_MEMCPY
+        encoder.copy_buffer(b, a + 0x100, 8);               // 8 B dependent -> ROQ read barrier + CP_MEMCPY
         const auto ibs = checked_encode(encoder.batch());
-        size_t m2m = 0, memcpy_pkts = 0, waits = 0;
-        for (const BlitPacket& p : decoded(ibs[0])) {
+        const auto packets = decoded(ibs[0]);
+        size_t m2m = 0, memcpy_pkts = 0, waits = 0, me = 0;
+        for (const BlitPacket& p : packets) {
             m2m += (p.kind == BlitPacketKind::MemToMem);
             memcpy_pkts += (p.kind == BlitPacketKind::Memcpy);
             waits += (p.kind == BlitPacketKind::WaitMemWrites);
+            me += (p.kind == BlitPacketKind::WaitForMe);
         }
         same(m2m, 3u, "4-byte rows keep CP_MEM_TO_MEM");
         same(memcpy_pkts, 1u, "8-byte copy uses CP_MEMCPY");
-        same(waits, 1u, "dependent narrow CP_MEMCPY emits CP_WAIT_MEM_WRITES");
+        same(waits, 1u, "dependent narrow CP_MEMCPY drains the writes");
+        same(me, 1u, "dependent narrow CP_MEMCPY waits for the SQE queue");
+        same(packets[6].kind, BlitPacketKind::WaitMemWrites, "barrier write drain");
+        same(packets[7].kind, BlitPacketKind::WaitForIdle, "barrier idle");
+        same(packets[8].kind, BlitPacketKind::WaitForMe, "barrier ME");
+        same(packets[9].kind, BlitPacketKind::Memcpy, "barrier precedes the read");
+    }
+}
+
+// Byte ranges written since the last read barrier, for the dataflow tests.
+struct IntervalSet {
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    void add(uint64_t at, uint64_t bytes) { ranges.emplace_back(at, at + bytes); }
+    void clear() { ranges.clear(); }
+    bool touches(uint64_t at, uint64_t bytes) const
+    {
+        for (const auto& [start, end] : ranges)
+            if (at < end && start < at + bytes)
+                return true;
+        return false;
+    }
+};
+
+// Dawn's writeBuffer followed by a readback copy in one blit encoder (D07):
+// staging -> buffer, then buffer -> readback, for every WGSL buffer size the
+// layout test uses (scalar through arrays of mat4x3), at offset 0 and inside
+// a larger buffer, plus a fill read back (lazy clear) and a staged chain.
+// Every read of a byte written earlier in the IB is a 4-byte CP_MEM_TO_MEM
+// with its wait flag or a CP_MEMCPY behind the complete ROQ read barrier.
+void write_then_read_test()
+{
+    const uint64_t staging = 0x100000, buffer = 0x200000, readback = 0x300000, slot = 0x400000;
+    const auto barrier_before_reads = [](const std::vector<BlitPacket>& packets) {
+        IntervalSet written;
+        for (size_t i = 3; i < packets.size(); ++i) {
+            const BlitPacket& p = packets[i];
+            if (p.kind == BlitPacketKind::Memcpy && written.touches(p.src, p.copy_bytes)) {
+                REQUIRE(i >= 6 && packets[i - 3].kind == BlitPacketKind::WaitMemWrites &&
+                        packets[i - 2].kind == BlitPacketKind::WaitForIdle &&
+                        packets[i - 1].kind == BlitPacketKind::WaitForMe);
+                written.clear();
+            }
+            if (p.kind == BlitPacketKind::MemToMem && written.touches(p.src, 4))
+                REQUIRE(p.waited);
+            if (p.kind == BlitPacketKind::Memcpy || p.kind == BlitPacketKind::MemToMem)
+                written.add(p.address, p.copy_bytes);
+            else if (p.kind == BlitPacketKind::MemWrite)
+                written.add(p.address, 4 * uint64_t(p.data.size()));
+        }
+    };
+    const uint32_t sizes[] = {4, 8, 12, 16, 24, 32, 48, 64, 72, 96, 128, 144, 192, 4096, 65536};
+    for (const uint32_t size : sizes) {
+        for (const uint32_t offset : {0u, 16u, 256u}) {
+            BlitEncoder encoder({buffer_at(staging, 0x20000), buffer_at(buffer, 0x20000),
+                                 buffer_at(readback, 0x20000), buffer_at(slot, 16)},
+                                fence_at(slot));
+            encoder.copy_buffer(staging + 0x40, buffer + offset, size);   // writeBuffer
+            encoder.copy_buffer(buffer + offset, readback, size);         // readback expectation
+            encoder.fill_buffer_bytes(buffer + 0x10000, size, 0x01);      // lazy (nonzero) clear
+            encoder.copy_buffer(buffer + 0x10000, readback + 0x10000, size);
+            const auto ibs = checked_encode(encoder.batch());
+            for (const auto& ib : ibs)
+                barrier_before_reads(decoded(ib));
+            std::vector<BlitRegion> regions{{staging, pattern_bytes(0x20000, 3)},
+                                            {buffer, std::vector<uint8_t>(0x20000)},
+                                            {readback, std::vector<uint8_t>(0x20000, 0xff)},
+                                            {slot, std::vector<uint8_t>(16)}};
+            const std::vector<uint8_t> source = regions[0].bytes;
+            std::string error;
+            REQUIRE(simulate_blit_stream(ibs, regions, nullptr, &error));
+            for (uint32_t i = 0; i < size; ++i) {
+                same(regions[2].bytes[i], source[0x40 + i], "readback of the written bytes");
+                same(regions[2].bytes[0x10000 + i], uint8_t(1), "readback of the fill");
+            }
+            if (size < 0x10000)
+                same(regions[2].bytes[size], uint8_t(0xff), "readback past the copy");
+        }
     }
 }
 
@@ -1163,6 +1262,7 @@ const struct {
     {"overlap", overlap_test},
     {"linear-2d", linear_2d_test},
     {"narrow-linear-2d-memcpy", narrow_linear_2d_uses_memcpy_test},
+    {"write-then-read", write_then_read_test},
     {"high-iova", high_iova_test},
     {"bulk-boundaries", bulk_boundaries_test},
     {"large-copy", large_copy_test},
@@ -1187,6 +1287,7 @@ void print_opcodes()
     const Row rows[] = {
         {"value", "CP_NOP", kOpcodeNop},
         {"value", "CP_WAIT_MEM_WRITES", kOpcodeWaitMemWrites},
+        {"value", "CP_WAIT_FOR_ME", kOpcodeWaitForMe},
         {"value", "CP_THREAD_CONTROL", kOpcodeThreadControl},
         {"value", "CP_WAIT_FOR_IDLE", kOpcodeWaitForIdle},
         {"value", "CP_MEM_WRITE", kOpcodeMemWrite},
