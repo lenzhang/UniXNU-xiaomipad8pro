@@ -2,7 +2,7 @@
 /* S2 saves CX_MISC_SW_FUSE_VALUE and S9 publishes NativeAdrenoDeviceRaytracing iff its RAYTRACING bit is set. A failed read is
  * indistinguishable from a zero fuse to userspace: both fail closed. The full S0-S10 doubles of test_start provide the real
  * register read and DeviceInfo publication path.
- * host-test: Adreno830Start.cpp Adreno830Status.cpp NativeAdrenoFirmware.cpp NativeAdrenoSha256.cpp */
+ * host-test: Adreno830Start.cpp Adreno830Status.cpp NativeAdrenoFirmware.cpp NativeAdrenoSha256.cpp A830Perfctr.cpp */
 #define main test_start_main
 #include "test_start.cpp"
 #undef main
