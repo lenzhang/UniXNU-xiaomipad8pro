@@ -142,6 +142,7 @@ static void dm129(id<MTLDevice> device, char** argv)
     const auto before = readStats();
     auto order = std::make_shared<std::vector<unsigned>>();
     auto orderLock = std::make_shared<std::mutex>();
+    auto handled = dispatch_semaphore_create(0);
     auto consumed = dispatch_group_create();
     auto consumedBytes = std::make_shared<std::vector<uint8_t>>();
     const auto readQueue = dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
@@ -151,8 +152,11 @@ static void dm129(id<MTLDevice> device, char** argv)
     for (unsigned i = 0; i < buffers.size(); ++i) {
         auto commands = buffers[i] = [queue commandBuffer];
         [commands addScheduledHandler:^(id<MTLCommandBuffer>) {
-            std::lock_guard lock(*orderLock);
-            order->push_back(i);
+            {
+                std::lock_guard lock(*orderLock);
+                order->push_back(i);
+            }
+            dispatch_semaphore_signal(handled);
         }];
         if (i == 0) {
             encodeStaged(device, commands, surface, pipeline, vertex);
@@ -177,6 +181,10 @@ static void dm129(id<MTLDevice> device, char** argv)
         [commands commit];
     withinTwoSeconds(^{ [buffers.back() waitUntilScheduled]; });
     const auto scheduledMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    // Handlers run after the status turns scheduled: wait for all three, the fence still held.
+    bool handlersRan = true;
+    for (unsigned i = 0; i < buffers.size(); ++i)
+        handlersRan &= dispatch_semaphore_wait(handled, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0;
     const auto held = readStats();
     std::vector<unsigned> seen;
     {
@@ -192,7 +200,7 @@ static void dm129(id<MTLDevice> device, char** argv)
            held.retired - before.retired, held.linearCopies - before.linearCopies);
     require(waitForFence() && allScheduled && held.retired == before.retired,
             "dm129 waitUntilScheduled returns while the GPU fence is outstanding");
-    require(seen == std::vector<unsigned>{0, 1, 2}, "dm129 scheduled handlers run in commit order");
+    require(handlersRan && seen == std::vector<unsigned>{0, 1, 2}, "dm129 scheduled handlers run in commit order");
     require(held.linearCopies > before.linearCopies, "dm129 the staged store was submitted as a GPU copy");
     require(dispatch_group_wait(consumed, dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_MSEC)) != 0 &&
             readStats().surfaceLockWaits == before.surfaceLockWaits + 1,
@@ -211,5 +219,24 @@ static void dm129(id<MTLDevice> device, char** argv)
         require((*consumedBytes)[x] == (x < row ? Surface::pattern(x) : 0x77),
                 "dm129 the consumer sees the copied rows");
     require(surface.stored(0x77), "dm129 the GPU copy writes the stored rows and nothing else");
+
+    // The effect line of the 10 s stats: the app's waitUntilScheduled calls and submission-to-scheduled times.
+    using Effect = int (*)(char*, size_t);
+    NSString* executable = [@(argv[1]) stringByAppendingPathComponent:@"Contents/MacOS/NativeAdrenoMetal"];
+    std::unique_ptr<void, decltype(&dlclose)> plugin(
+        dlopen(executable.fileSystemRepresentation, RTLD_NOLOAD | RTLD_NOW | RTLD_LOCAL), dlclose);
+    const auto effect = plugin ? reinterpret_cast<Effect>(dlsym(plugin.get(), "piano_direct_schedule_effect")) : nullptr;
+    require(effect != nullptr, "dm129 schedule effect counter");
+    char line[512];
+    effect(line, sizeof(line));
+    unsigned long long waits = 0, submitted = 0;
+    double submittedMax = -1;
+    require(std::sscanf(line, "schedule_effect wait_until_scheduled n=%llu %*s %*s %*s submitted_to_scheduled n=%llu "
+                              "%*s %*s max_ms=%lf", &waits, &submitted, &submittedMax) == 3,
+            "dm129 schedule effect line");
+    printf("dm-129: %s\n", line);
+    // Three buffers, each scheduled at its submission while the GPU fence was held.
+    require(waits >= 1 && submitted >= buffers.size() && submittedMax >= 0 && submittedMax < 1000,
+            "dm129 the effect counter saw the waits and the submissions");
     puts("dm-129: scheduled at submission, completed after the fence, the surface ordered after the copy job");
 }
