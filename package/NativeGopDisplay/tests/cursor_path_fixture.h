@@ -52,7 +52,6 @@ public:
   const IOMemoryDescriptor &memory;
   uintptr_t getVirtualAddress() const { return reinterpret_cast<uintptr_t>(memory.bytes); }
   size_t getLength() const { return memory.length; }
-  unsigned getMapOptions() const { return 0; }
 };
 struct IOSurface : OSObject {
   uint32_t format = 'BGRA';
@@ -98,7 +97,6 @@ uint64_t clockUs = 10000000;
 uint64_t ticketNowUs() { return clockUs; }
 void invalidateForRead(const uint8_t *, uint64_t) {}
 constexpr int kIOReturnSuccess = 0, kIOReturnUnsupported = 1;
-constexpr unsigned kIOMapCacheMask = 1, kIOMapCopybackCache = 1;
 struct IOService {
   unsigned acquisitions = 0;
   bool leaseValid = true;

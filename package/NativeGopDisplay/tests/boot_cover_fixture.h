@@ -10,7 +10,7 @@
 #include <vector>
 
 constexpr unsigned width = 128, height = 96, pitch = width * 4 + 16;
-constexpr int kIOReturnSuccess = 0, kIOMapCacheMask = 1, kIOMapCopybackCache = 1;
+constexpr int kIOReturnSuccess = 0;
 static uint64_t clockUs = 10000000;
 inline uint64_t ticketNowUs() { return clockUs; }
 inline void invalidateForRead(const uint8_t *, uint64_t) {}
@@ -22,7 +22,6 @@ public:
     size_t length = 0;
     uintptr_t getVirtualAddress() const { return reinterpret_cast<uintptr_t>(bytes); }
     size_t getLength() const { return length; }
-    int getMapOptions() const { return kIOMapCopybackCache; }
 };
 class OSObject {};
 class IOSurface : public OSObject {

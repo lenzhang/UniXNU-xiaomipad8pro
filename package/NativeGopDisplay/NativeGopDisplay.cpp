@@ -7028,7 +7028,9 @@ static gopbootcover::Picture bootPicture(const gopcompose::RowSource &source, bo
 }
 
 // The DPU retains the settled scanout's map during this callback. Keep the
-// image in the reserved GOP buffer, which the producer cannot reuse.
+// image in the reserved GOP buffer, which the producer cannot reuse. PianoDpu
+// maps the surface read-only and uncached (it has no cacheable alias since
+// k27 0174's attribute generation): nothing to invalidate before the read.
 int NativeGopDisplay::copyBootArtwork(void *context, const OSObject *surface, IOMemoryMap *map,
                                       uint64_t offset, uint32_t stride)
 {
@@ -7044,11 +7046,8 @@ int NativeGopDisplay::copyBootArtwork(void *context, const OSObject *surface, IO
         ioSurfaceWidth(iosurface) != width || ioSurfaceHeight(iosurface) != height)
         return ENOTSUP;
     const auto *pixels = reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) + offset;
-    const bool cached = (map->getMapOptions() & kIOMapCacheMask) == kIOMapCopybackCache;
-    if (bootPicture({pixels, stride, width, height, gopcompose::kFormatBGRA}, cached) != gopbootcover::Picture::artwork)
+    if (bootPicture({pixels, stride, width, height, gopcompose::kFormatBGRA}, false) != gopbootcover::Picture::artwork)
         return ENOENT;
-    if (cached)
-        invalidateForRead(pixels, uint64_t(height - 1) * stride + rowBytes);
     for (uint32_t y = 0; y < height; ++y)
         memcpy(display->fScanout + uint64_t(y) * display->fVideo.v_rowBytes, pixels + uint64_t(y) * stride, rowBytes);
     __asm__ volatile("dsb sy" ::: "memory");
@@ -7162,7 +7161,6 @@ int NativeGopDisplay::shotRead(void *context, const OSObject *surface, IOMemoryM
     if (bounds)
         return bounds;
     const auto *bytes = reinterpret_cast<const uint8_t *>(address) + offset;
-    const bool cached = surface && (map->getMapOptions() & kIOMapCacheMask) == kIOMapCopybackCache;
     const GopShotHeader header{GOP_SHOT_VERSION, GOP_SHOT_WIDTH, GOP_SHOT_HEIGHT, format,
                                surface ? GOP_SHOT_FLIP : GOP_SHOT_BOOT};
     int error = SYSCTL_OUT(read->req, &header, sizeof header);
@@ -7177,11 +7175,8 @@ int NativeGopDisplay::shotRead(void *context, const OSObject *surface, IOMemoryM
         if (!IOLockTryLock(display->fCopyLock))
             return EBUSY;
         error = display->shotCheckLocked(read->epoch);
-        if (!error) {
-            if (cached)
-                invalidateForRead(bytes + at, count);
-            memcpy(read->chunk, bytes + at, count);
-        }
+        if (!error)
+            memcpy(read->chunk, bytes + at, count);   // neither PianoDpu's map nor the boot framebuffer's needs an invalidate
         IOLockUnlock(display->fCopyLock);
         if (!error) {
             error = SYSCTL_OUT(read->req, read->chunk, count);
