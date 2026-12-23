@@ -119,6 +119,7 @@ public:
         const uint32_t budget=budgetUs();
         return budget?budget:1;
     }
+    bool pending() const {return head_!=nullptr;}
     Request *next() const {return blocked()?nullptr:choose().request;}
     template<class Wake>
     void changed(Wake wake)
