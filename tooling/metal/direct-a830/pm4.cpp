@@ -555,7 +555,8 @@ std::vector<uint32_t> build_dispatch(const Dispatch& d)
     return words;
 }
 
-static void begin_batch_work(Writer& out, GpuRange preamble, DispatchFraming framing, bool pipelined)
+static void begin_batch_work(Writer& out, GpuRange preamble, DispatchFraming framing, bool pipelined,
+                             bool indirect = false)
 {
     if (framing.first) {
         out.pkt7(CP_INDIRECT_BUFFER, {low(preamble.address), high(preamble.address),
@@ -576,7 +577,8 @@ static void begin_batch_work(Writer& out, GpuRange preamble, DispatchFraming fra
             }
         }
         out.pkt7(CP_WAIT_FOR_IDLE, {});
-        if (!framing.turnip)
+        // An indirect dispatch waits for ME right before CP_EXEC_CS_INDIRECT.
+        if (!framing.turnip && !indirect)
             out.pkt7(CP_WAIT_FOR_ME, {});
     }
 }
@@ -609,14 +611,15 @@ ComputeState append_dispatch(std::vector<uint32_t>& words, const Dispatch& d, Di
         throw std::invalid_argument("A830 dispatch dimensions or GPU addresses are out of range");
 
     Writer out{words};
-    // A8XX indirect reads have no implicit ME wait. Publish even if an
-    // earlier CS dependency consumed the hazard but kept dirty UCHE lines.
+    // A8XX indirect reads have no implicit ME wait (the CP_WAIT_FOR_ME is
+    // right before CP_EXEC_CS_INDIRECT). Publish even if an earlier CS
+    // dependency consumed the hazard but kept dirty UCHE lines.
     if (framing.turnip && d.indirect.address) {
         framing.turnip = false;
         framing.dependency = true;
     }
     const bool pipelined = framing.pipelined(d);
-    begin_batch_work(out, d.preamble, framing, pipelined);
+    begin_batch_work(out, d.preamble, framing, pipelined, d.indirect.address != 0);
     if (!pipelined)
         out.reg(compute_mode());
     // A8XX SP_UPDATE_CNTL clears pending LOAD_STATE6 loads (a6xx.xml).
@@ -682,11 +685,18 @@ ComputeState append_dispatch(std::vector<uint32_t>& words, const Dispatch& d, Di
     out.pkt7(CP_SET_MARKER, {marker});
     for (auto reg : dispatch_dimensions(d))
         out.reg(reg);
-    if (d.indirect.address)
+    if (d.indirect.address) {
+        // A8XX CP_EXEC_CS_INDIRECT reads its group counts on the CP without
+        // waiting for an earlier WFI or cache event, so the ME wait sits right
+        // before it: after the preamble, a CS barrier, and the driver-UBO
+        // copies' trailing WFI alike (Turnip tu_cmd_buffer.cc:6301-6311,
+        // draw_wfm 9402-9414; the draws' rule is DirectVfdPm4.cpp).
+        out.pkt7(CP_WAIT_FOR_ME, {});
         out.pkt7(CP_EXEC_CS_INDIRECT, indirect_dispatch(d));
-    else
+    } else {
         out.pkt7(CP_EXEC_CS, {0, CP_EXEC_CS_1_NGROUPS_X(d.groups[0]),
                              CP_EXEC_CS_2_NGROUPS_Y(d.groups[1]), CP_EXEC_CS_3_NGROUPS_Z(d.groups[2])});
+    }
 
     if (long_shader)
         out.pkt7(CP_EVENT_WRITE7, {event_word(DEBUG_LABEL)});
@@ -722,7 +732,7 @@ bool validate_dispatch(std::span<const uint32_t> words, const Dispatch& d,
                 (!in.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_CLEAN)}) ||
                  !in.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_INVALIDATE7)})))
                 return false;
-            if (!in.pkt7(CP_WAIT_FOR_IDLE, {}) || !in.pkt7(CP_WAIT_FOR_ME, {}))
+            if (!in.pkt7(CP_WAIT_FOR_IDLE, {}) || (!d.indirect.address && !in.pkt7(CP_WAIT_FOR_ME, {})))
                 return false;
         }
     }
@@ -789,7 +799,8 @@ bool validate_dispatch(std::span<const uint32_t> words, const Dispatch& d,
         if (!in.reg(reg))
             return false;
 
-    const bool execute = d.indirect.address ? in.pkt7(CP_EXEC_CS_INDIRECT, indirect_dispatch(d))
+    const bool execute = d.indirect.address ? in.pkt7(CP_WAIT_FOR_ME, {}) &&
+                                                  in.pkt7(CP_EXEC_CS_INDIRECT, indirect_dispatch(d))
                                             : in.pkt7(CP_EXEC_CS, {0, d.groups[0], d.groups[1], d.groups[2]});
     if (!execute ||
         (long_shader && !in.pkt7(CP_EVENT_WRITE7, {event_word(DEBUG_LABEL)})))
