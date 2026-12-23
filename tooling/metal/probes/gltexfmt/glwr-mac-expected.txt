@@ -1,0 +1,32 @@
+glwr mode=tile-tex-none-full result=OK bad=0/4096 gl=0x0000
+glwr mode=tile-tex-none-scis result=OK bad=0/4096 gl=0x0000
+glwr mode=tile-tex-d24-full result=OK bad=0/4096 gl=0x0000
+glwr mode=tile-tex-d24-scis result=OK bad=0/4096 gl=0x0000
+glwr mode=tile-tex-d24s8-full result=OK bad=0/4096 gl=0x0000
+glwr mode=tile-tex-d24s8-scis result=OK bad=0/4096 gl=0x0000
+glwr mode=tile-tex-d32f-full result=OK bad=0/4096 gl=0x0000
+glwr mode=tile-tex-d32f-scis result=OK bad=0/4096 gl=0x0000
+glwr mode=tile-ios-none-full result=OK bad=0/4096 cpu=OK cpubad=0 cpufin=OK cpufinbad=0 gl=0x0000
+glwr mode=tile-ios-none-scis result=OK bad=0/4096 cpu=OK cpubad=0 cpufin=OK cpufinbad=0 gl=0x0000
+glwr mode=tile-ios-d24-full result=OK bad=0/4096 cpu=OK cpubad=0 cpufin=OK cpufinbad=0 gl=0x0000
+glwr mode=tile-ios-d24-scis result=OK bad=0/4096 cpu=OK cpubad=0 cpufin=OK cpufinbad=0 gl=0x0000
+glwr mode=tile-ios-d24s8-full result=OK bad=0/4096 cpu=OK cpubad=0 cpufin=OK cpufinbad=0 gl=0x0000
+glwr mode=tile-ios-d24s8-scis result=OK bad=0/4096 cpu=OK cpubad=0 cpufin=OK cpufinbad=0 gl=0x0000
+glwr mode=tile-ios-d32f-full result=OK bad=0/4096 cpu=OK cpubad=0 cpufin=OK cpufinbad=0 gl=0x0000
+glwr mode=tile-ios-d32f-scis result=OK bad=0/4096 cpu=OK cpubad=0 cpufin=OK cpufinbad=0 gl=0x0000
+glwr mode=tile-tex-d24-scis-big result=OK bad=0/524288 gl=0x0000
+glwr mode=tile-ios-d24s8-scis-big result=OK bad=0/524288 cpu=OK cpubad=0 cpufin=OK cpufinbad=0 gl=0x0000
+glwr mode=tile-ios-d24s8-scis-shared result=OK bad=0/4096 cpu=OK cpubad=0 cpufin=OK cpufinbad=0 gl=0x0000
+glwr mode=copy-bgra8 result=OK bad=0/1600 gl=0x0000
+glwr mode=copy-r8 result=OK bad=0/1600 gl=0x0000
+glwr mode=dual result=OK bad=0/4096 gl=0x0000
+glwr mode=ivec4 result=OK bad=0/4096 gl=0x0000
+glwr mode=rect-sample result=OK bad=0/4096 gl=0x0000
+glwr mode=seq-blendon result=OK bad=0/4096 q=127.128.0.255/32.160.32.255/127.0.128.255/32.32.160.255 gl=0x0000
+glwr mode=seq-blendon-opaque result=OK bad=0/4096 q=0.255.0.255/0.255.0.255/0.0.255.255/0.0.255.255 gl=0x0000
+glwr mode=seq-blendzero result=OK bad=0/4096 q=0.255.0.255/0.255.0.255/0.0.255.255/0.0.255.255 gl=0x0000
+glwr mode=seq-uniforms result=OK bad=0/4096 q=0.255.0.255/0.255.0.255/0.0.255.255/0.0.255.255 gl=0x0000
+glwr mode=seq-mask result=OK bad=0/4096 q=0.255.0.255/0.255.0.255/0.0.255.255/0.0.255.255 gl=0x0000
+glwr mode=seq-always result=OK bad=0/4096 q=127.128.0.255/32.160.32.255/127.0.128.255/32.32.160.255 gl=0x0000
+glwr mode=seq-sacrifice result=OK bad=0/4096 q=127.128.0.255/32.160.32.255/127.0.128.255/32.32.160.255 gl=0x0000
+glwr mode=seq-prog result=OK bad=0/4096 q=0.255.0.255/0.255.0.255/0.0.255.255/0.0.255.255 gl=0x0000
