@@ -98,6 +98,19 @@ class Suite:
         self.log_process = spec.get('log_process', Path(self.program).name)
         self.percase_rules = spec.get('percase', {})
         self.tolerance = spec.get('tolerance', {})
+        self.adapter_rx = re.compile(spec['adapter_from_list']) if spec.get('adapter_from_list') else None
+
+    def learn_adapters(self, list_text):
+        """Dawn-style names embed the adapter ("Metal_Apple_M5_Pro_..."): rules that turn every listed adapter into GPU."""
+        names = []
+        if self.adapter_rx:
+            for m in self.adapter_rx.finditer(list_text):
+                san = re.sub(r'[^A-Za-z0-9]', '_', m.group(1))
+                if san not in names:
+                    names.append(san)
+            for san in sorted(names, key=len, reverse=True):
+                self.normalize_rules.insert(0, (re.compile(r'/([A-Za-z0-9]+)_' + re.escape(san) + r'(?=_|$)'), r'/\1_GPU'))
+        return names
 
     @classmethod
     def load(cls, path):
@@ -246,12 +259,12 @@ def parse_matrix_run(out):
             cur = ln.split(None, 1)[1].strip()
             continue
         if ln.startswith('@@RESULT '):
-            parts = ln.split()
+            head, _, det = ln.partition(' msg=')
+            parts = head.split()
             name = parts[1]
             kv = dict(p.split('=', 1) for p in parts[2:] if '=' in p)
             st = {'ok': 'pass', 'unsupported': 'skip', 'error': 'fail', 'fail': 'fail'}.get(kv.get('status'), 'fail')
-            det = ln.split(' msg=', 1)[1] if ' msg=' in ln else ''
-            res[name] = {'status': st, 'ms': int(kv.get('ms', 0) or 0), 'detail': det[:400], 'hash': kv.get('hash', ''),
+            res[name] = {'status': st, 'ms': int(float(kv.get('ms', 0) or 0)), 'detail': det[:400], 'hash': kv.get('hash', ''),
                          'raw': kv.get('raw', ''), 'fmt': kv.get('fmt', ''), 'w': int(kv.get('w', 0) or 0),
                          'h': int(kv.get('h', 0) or 0), 'tol': kv.get('tol', '')}
             if name == cur:
@@ -771,7 +784,10 @@ def cmd_run(args):
         else:
             cases = list_on_target(target, suite, args.bin_root, state, run_id, env, percase_map)
             lp.write_text('\n'.join(cases) + '\n')
-        log(f'{len(cases)} cases on {args.target}')
+        lo = state.dir / 'list' / 'list.out'
+        if lo.exists():
+            state.meta['adapters'] = suite.learn_adapters(lo.read_text(errors='replace'))
+        log(f'{len(cases)} cases on {args.target}' + (f'; adapters {state.meta.get("adapters")}' if suite.adapter_rx else ''))
         sel = select_cases(cases, suite, args)
         pending = collections.deque(c for c in sel if c not in state.done)
         log(f'{len(sel)} selected, {len(pending)} still to run, shard size {suite.shard_size}, case timeout {suite.case_timeout} s')
@@ -783,6 +799,16 @@ def cmd_run(args):
         stop = threading.Event()
 
         def worker():
+            nonlocal stop_reason
+            try:
+                work()
+            except Exception as e:  # a runner bug must stop the run visibly, never read as "complete"
+                import traceback
+                traceback.print_exc()
+                stop_reason = stop_reason or f'RUNNER-ERROR: {type(e).__name__}: {e}'
+                stop.set()
+
+        def work():
             nonlocal stop_reason
             while not stop.is_set():
                 with qlock:

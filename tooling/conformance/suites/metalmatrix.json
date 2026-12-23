@@ -1,0 +1,12 @@
+{
+ "name": "metalmatrix",
+ "kind": "matrix",
+ "bundle": "metalmatrix",
+ "program": "mtlmatrix",
+ "list_args": ["--list"],
+ "run_args": ["--run", "__CASEFILE__", "__SHARDDIR__"],
+ "shard_size": 150,
+ "case_timeout": 20,
+ "group_depth": 2,
+ "log_process": "mtlmatrix"
+}

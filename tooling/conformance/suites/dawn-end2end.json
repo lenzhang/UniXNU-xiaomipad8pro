@@ -1,0 +1,13 @@
+{
+ "name": "dawn-end2end",
+ "kind": "gtest",
+ "bundle": "dawn-end2end",
+ "program": "dawn_end2end_tests",
+ "list_args": ["--gtest_list_tests"],
+ "run_args": ["--gtest_filter=__GTESTFILTER__", "--gtest_color=no", "--gtest_print_time=1"],
+ "adapter_from_list": "(?m)^ - \"([^\"]+)\" - ",
+ "shard_size": 250,
+ "case_timeout": 90,
+ "group_depth": 1,
+ "log_process": "dawn_end2end_tests"
+}
