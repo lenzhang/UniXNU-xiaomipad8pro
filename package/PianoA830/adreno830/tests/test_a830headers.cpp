@@ -64,9 +64,9 @@ static_assert(sizeof(Adreno830Status)==576 && Adreno830StatusMagic==0x41383330u 
 static_assert(offsetof(Adreno830Status,hfi_late)==20 && offsetof(Adreno830Status,gmu_general11)==188,
               "the late HFI drain and GENERAL_11 in the former reserved words (ARCH 8.2)");
 #ifdef ADRENO830_MACOS   /* one knob less: no pagani-gpu-va */
-static constexpr unsigned KnobTrace=22;
+static constexpr unsigned KnobTrace=21;   /* IFPC has no knob (W-065) */
 #else
-static constexpr unsigned KnobTrace=23;
+static constexpr unsigned KnobTrace=22;   /* IFPC has no knob (W-065) */
 #endif
 static_assert(Adreno830KnobTrace==KnobTrace && Adreno830KnobMaxLevel==KnobTrace+1 && Adreno830KnobIrq==KnobTrace+2 &&
               Adreno830KnobTtarget==KnobTrace+3 && Adreno830KnobScreenOff==KnobTrace+4 && Adreno830KnobKopt==KnobTrace+5 &&
