@@ -232,7 +232,7 @@ void refusals()
     require(perf::instrument(pass, render_ib, 0, samples, regs, pass.size() + 100, out, wraps) ==
                 perf::Refusal::too_large && out.empty(), "over the IB limit is refused, the stream kept");
     std::vector<uint32_t> broken = pass;
-    broken.resize(broken.size() - 1);
+    broken.resize(broken.size() - 2);   // the event's payload and the last WFI: a header without its payload
     require(perf::instrument(broken, render_ib, 0, samples, regs, 0xfffff, out, wraps) == perf::Refusal::malformed,
             "an unreadable stream is refused");
     require(perf::instrument(pass, render_ib, 0, samples, std::span(regs).first(3), 0xfffff, out, wraps) ==
@@ -516,7 +516,7 @@ void profiler()
                     text.find(" mode=gmem size=1587x966 draws=12 tiles=20 first_tile=0 ibs=3 calls=b1/r4 chunk_us=2000.0 "
                               "fs=particle_quad_frag,sky_frag b.us=100.0 b.cp_busy=1001") != std::string::npos &&
                     text.find(" r.us=1000.0 r.cp_busy=1001 r.sp_busy=1002") != std::string::npos &&
-                    text.find(" r.ccu_gmem_write=1028\n") != std::string::npos,
+                    text.find(" r.ccu_gmem_write=1028 r.cp_always=1029\n") != std::string::npos,
                 "the pass line: " + text);
         require(text.find("late=1 lost=1") != std::string::npos, "a lost and a late pass are counted, not written");
         require(text.find("end reason=test passes=1 reapplies=3->5") != std::string::npos, "end line");

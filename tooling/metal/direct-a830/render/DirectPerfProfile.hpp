@@ -37,7 +37,7 @@ struct Counter {
 // Countable: a8xx_perfcntrs.xml @cecc0e96d. The set answers: shading (SP), texturing (TP, its UCHE traffic), memory
 // (UCHE to and from DRAM), raster/blend/tile memory (RAS, RB, LRZ, CCU) and the command processor (CP).
 enum Group : uint16_t { CP = 0, RAS = 7, UCHE = 8, TP = 9, SP = 10, RB = 11, CCU = 13, LRZ = 14 };
-inline constexpr std::array<Counter, 28> counters{{
+inline constexpr std::array<Counter, 29> counters{{
     {CP, 3, "cp_busy"},                   // A8XX_PERF_CP_BUSY_CYCLES
     {SP, 1, "sp_busy"},                   // SP_BUSY_CYCLES
     {SP, 2, "sp_alu_cycles"},             // SP_ALU_WORKING_CYCLES
@@ -66,6 +66,7 @@ inline constexpr std::array<Counter, 28> counters{{
     {LRZ, 19, "lrz_visible_pixel"},       // LRZ_VISIBLE_PIXEL_AFTER_LRZ
     {CCU, 9, "ccu_gmem_read"},            // CCU_GMEM_READ
     {CCU, 10, "ccu_gmem_write"},          // CCU_GMEM_WRITE
+    {CP, 1, "cp_always"},                 // A8XX_PERF_CP_ALWAYS_COUNT: GPU core cycles (fd_pps_a7xx.cc "Clocks / Second")
 }};
 // Value 0 of a sample is the always-on clock (19.2 MHz), then the counters in table order.
 inline constexpr size_t values = counters.size() + 1;
