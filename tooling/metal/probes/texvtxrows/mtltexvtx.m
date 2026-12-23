@@ -26,6 +26,10 @@
 //               instance (instoob). The bytes after the buffer are a second buffer of the same heap holding
 //               192 (an unclamped fetch reads them; nothing outside the heap is read). Answers what the two
 //               columns past the end get: oob=zero (the fetch reads 0), sentinel, other         [V24]
+//   inststraddle  instoob with a UShort4Normalized colour at stride 8 and the third instance's fetch across
+//               the end: x, y in the buffer (0x8080: 128), z, w past it (192). Answers what that fetch gets:
+//               straddle=zero (0,0,0: the whole fetch is clamped), read (128,128,192: the bytes past the
+//               end are read), part (128,128,0), other; oob= is the fourth column, wholly past the end  [V24]
 //   restart     an indexed triangle list 0 1 2 0xffff 3 4 5: Metal restarts strips only, so a list draws
 //               (0 1 2) and (65535 3 4)                                                              [V29]
 //   restartstrip  the same indices as a triangle strip: (0 1 2) and (3 4 5)                       [V29]
@@ -58,7 +62,7 @@
 
 static const char* const kModes[] = {"tri", "border0", "border1", "border2", "bordercs", "redavg", "redmin",
     "redmax", "redmincs", "redmaxcs", "fbf", "fbfgmem", "fbfsys", "fbfmless", "attr15", "attr16", "attr20", "attr30", "vtx11", "wide",
-    "vtxoob", "instoob", "restart", "restartstrip", "msview", "cubeview", "copysame", "rmw", "clearu", "clearug", "srgbup", "rgbaup",
+    "vtxoob", "instoob", "inststraddle", "restart", "restartstrip", "msview", "cubeview", "copysame", "rmw", "clearu", "clearug", "srgbup", "rgbaup",
     "clear16f", "ms16f", "ms9e5"};
 static const char* const kExtraModes[] = {"view3d", "viewbc1", "copybgra", "copyuint", "copysrgb", "mipbc1"};
 
@@ -605,8 +609,9 @@ static int modeWide(void)
 
 // V24: buffer A's last `inRange` vertices of colour, then buffer B of the same heap (192 everywhere) directly after
 // A's end. The heap is one allocation: a fetch that is not clamped reads B, never memory outside the heap. Columns 0
-// and 1 are in range (red, green), columns 2 and 3 fetch past A's end.
-static int modeVertexPastEnd(int perInstance)
+// and 1 are in range (red, green), columns 2 and 3 fetch past A's end. With `straddle` (per instance): a
+// UShort4Normalized colour at stride 8 whose third instance has x, y in A and z, w in B.
+static int modeVertexPastEnd(int perInstance, int straddle)
 {
     MTLHeapDescriptor* hd = [MTLHeapDescriptor new];
     hd.storageMode = MTLStorageModeShared;
@@ -628,15 +633,24 @@ static int modeVertexPastEnd(int perInstance)
     memset(b.contents, 192, b.length);
     // Per vertex: column i is two triangles, vertices 6i .. 6i + 5 (flat: each triangle's first vertex).
     // Per instance: one quad of six vertices, instance i draws column i.
-    const unsigned perColumn = perInstance ? 1 : 6, inRange = 2 * perColumn;
-    const NSUInteger offset = a.length - inRange * 4;
+    const unsigned perColumn = perInstance ? 1 : 6, inRange = 2 * perColumn, stride = straddle ? 8 : 4;
+    const NSUInteger offset = a.length - inRange * stride - (straddle ? 4 : 0);
     unsigned char* colors = (unsigned char*)a.contents + offset;
     for (unsigned v = 0; v < inRange; ++v) {
         const unsigned column = v / perColumn;
+        if (straddle) {
+            const uint16_t c[4] = {column == 0 ? 0xffff : 0, column == 1 ? 0xffff : 0, 0, 0xffff};
+            memcpy(colors + 8 * v, c, sizeof c);
+            continue;
+        }
         colors[4 * v] = column == 0 ? 255 : 0;
         colors[4 * v + 1] = column == 1 ? 255 : 0;
         colors[4 * v + 2] = 0;
         colors[4 * v + 3] = 255;
+    }
+    if (straddle) {   // the third instance: x and y are A's last four bytes, z and w B's first four
+        const uint16_t half[2] = {0x8080, 0x8080};
+        memcpy(colors + 8 * inRange, half, sizeof half);
     }
     float xy[24][2];
     const unsigned quads = perInstance ? 1 : 4;
@@ -648,10 +662,10 @@ static int modeVertexPastEnd(int perInstance)
     MTLVertexDescriptor* v = [MTLVertexDescriptor vertexDescriptor];
     v.attributes[0].format = MTLVertexFormatFloat2;
     v.attributes[0].bufferIndex = 0;
-    v.attributes[1].format = MTLVertexFormatUChar4Normalized;
+    v.attributes[1].format = straddle ? MTLVertexFormatUShort4Normalized : MTLVertexFormatUChar4Normalized;
     v.attributes[1].bufferIndex = 1;
     v.layouts[0].stride = 8;
-    v.layouts[1].stride = 4;
+    v.layouts[1].stride = stride;
     if (perInstance)
         v.layouts[1].stepFunction = MTLVertexStepFunctionPerInstance;
     const MTLPixelFormat format = MTLPixelFormatRGBA8Unorm;
@@ -690,8 +704,17 @@ static int modeVertexPastEnd(int perInstance)
     }
     const unsigned char red[4] = {255, 0, 0, 255}, green[4] = {0, 255, 0, 255};
     const unsigned char zero[4] = {0, 0, 0, 255}, sentinel[4] = {192, 192, 192, 255};
-    const char* oob = !memcmp(seen[2], zero, 4) && !memcmp(seen[3], zero, 4) ? "zero"
-                    : !memcmp(seen[2], sentinel, 4) && !memcmp(seen[3], sentinel, 4) ? "sentinel" : "other";
+    const char* oob;
+    if (straddle) {
+        const unsigned char read[4] = {128, 128, 192, 255}, part[4] = {128, 128, 0, 255};
+        const char* across = !memcmp(seen[2], zero, 4) ? "zero" : !memcmp(seen[2], read, 4) ? "read"
+                           : !memcmp(seen[2], part, 4) ? "part" : "other";
+        oob = !memcmp(seen[3], zero, 4) ? "zero" : !memcmp(seen[3], sentinel, 4) ? "sentinel" : "other";
+        length += snprintf(text + length, sizeof text - length, "straddle=%s ", across);
+    } else {
+        oob = !memcmp(seen[2], zero, 4) && !memcmp(seen[3], zero, 4) ? "zero"
+            : !memcmp(seen[2], sentinel, 4) && !memcmp(seen[3], sentinel, 4) ? "sentinel" : "other";
+    }
     snprintf(text + length, sizeof text - length, "uniform=%d oob=%s", uniform, oob);
     if (!uniform || memcmp(seen[0], red, 4) || memcmp(seen[1], green, 4)) {
         printf("mtltexvtx mode=%s %s result=WRONG\n", gMode, text);
@@ -1111,8 +1134,9 @@ static int run(const char* mode)
     if (!strcmp(mode, "attr20")) return modeAttribute(20);
     if (!strcmp(mode, "attr30")) return modeAttribute(30);
     if (!strcmp(mode, "vtx11")) return modeVertexRG11B10();
-    if (!strcmp(mode, "vtxoob")) return modeVertexPastEnd(0);
-    if (!strcmp(mode, "instoob")) return modeVertexPastEnd(1);
+    if (!strcmp(mode, "vtxoob")) return modeVertexPastEnd(0, 0);
+    if (!strcmp(mode, "instoob")) return modeVertexPastEnd(1, 0);
+    if (!strcmp(mode, "inststraddle")) return modeVertexPastEnd(1, 1);
     if (!strcmp(mode, "restart")) return modeRestart(0);
     if (!strcmp(mode, "restartstrip")) return modeRestart(1);
     if (!strcmp(mode, "msview")) return modeMsaaView();
