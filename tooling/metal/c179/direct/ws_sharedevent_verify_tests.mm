@@ -423,6 +423,8 @@ void testSurfaceScheduleTrace(id<MTLCommandQueue> queue, id<MTLTexture> attachme
     // A modeled IOSurface writer reaches its own endpoint 8 ms before the
     // group's real final render can finish. Use the normal CB milestone,
     // follower joining and an IRQ-style wake of the oldest group's waiter.
+    // The writer is scheduled at its submission (PianoA830 holds CPU lockers
+    // until its last writer retired), not at the group's retirement.
     auto* writer = (NAMDirectCommandBuffer*)[queue commandBuffer];
     require([writer beginEncoder], "could not begin modeled surface writer");
     [writer trackRange:DirectRange{.length = 1, .surface = 1} write:true];
@@ -448,12 +450,12 @@ void testSurfaceScheduleTrace(id<MTLCommandQueue> queue, id<MTLTexture> attachme
     dispatch_semaphore_signal(beginWork);
     require(dispatch_semaphore_wait(workerBlocked, deadline) == 0 && io.wait_for_held_fence(),
             "worker and fence waiter did not park independently");
-    require(state.joinedRenderBuffers.load() == joined + 1 && io.in_flight_count() == 1 &&
-            writer.status < MTLCommandBufferStatusScheduled, "group did not hold its surface writer");
+    require(state.joinedRenderBuffers.load() == joined + 1, "group did not join its surface writer");
+    require(dispatch_semaphore_wait(scheduled, deadline) == 0 && writer.status == MTLCommandBufferStatusScheduled &&
+            io.in_flight_count() == 1, "surface writer was not scheduled at its submission");
     std::this_thread::sleep_for(std::chrono::milliseconds(12));
     io.release_next_fence();
-    require(dispatch_semaphore_wait(scheduled, deadline) == 0 &&
-            dispatch_semaphore_wait(completed, deadline) == 0, "fence wake did not publish retirement on time");
+    require(dispatch_semaphore_wait(completed, deadline) == 0, "fence wake did not publish retirement on time");
     dispatch_semaphore_signal(unblockWorker);
     require(writer.status == MTLCommandBufferStatusCompleted && tail.status == MTLCommandBufferStatusCompleted,
             "modeled group failed");
@@ -462,12 +464,15 @@ void testSurfaceScheduleTrace(id<MTLCommandQueue> queue, id<MTLTexture> attachme
     requireScheduleSample(eventBefore, readScheduleHistogram(0, "retire_event_to_retire_us"), 0);
     requireScheduleSample(ageBefore, readScheduleHistogram(surfaceWaiter, "retire_executor_queue_age_us"), 0);
     requireScheduleSample(tailBefore, readScheduleHistogram(surfaceWaiter, "retire_group_tail_lag_us"), 7500);
-    requireScheduleSample(readyBefore, readScheduleHistogram(surfaceWaiter, "surface_ready_to_scheduled_us"), 0);
-    requireScheduleSample(waitBefore, readScheduleHistogram(surfaceWaiter, "surface_schedule_wait_us"), 8000);
+    const auto ready = readScheduleHistogram(surfaceWaiter, "surface_ready_to_scheduled_us");
+    require(ready[0] == readyBefore[0], "a writer scheduled at submission sampled a retirement-to-schedule delay");
+    const auto wait = readScheduleHistogram(surfaceWaiter, "surface_schedule_wait_us");
+    requireScheduleSample(waitBefore, wait, 0);
+    require(wait[1] - waitBefore[1] < 8000, "surface writer waited for the group's retirement to be scheduled");
     require(state.renderDrains.load() == drains &&
             renderer.batch_stats().fence_wait_calls == before.fence_wait_calls + 1 &&
             gDirectSubmitWaitStats.waits.load() == submitWaits, "group did not use exactly one executor fence wait");
-    report("surface waiter histograms measure an event and a later group tail with the encode worker parked");
+    report("a surface writer is scheduled at submission; an event and a later group tail are measured with the encode worker parked");
 }
 
 void testQuietRenderCompletion(id<MTLDevice> device, id<MTLCommandQueue> queue,
