@@ -2,8 +2,9 @@
 
 // OpenGL on the Direct device.
 //   A. The two encoder answers OpenGL's renderer needs for GL's raster rules, read from the draw IB (dm-40's
-//      reader): an indexed draw restarts by default and takes the first vertex as the provoking one (PC_CNTL
-//      1); setProvokingVertexMode:Last adds PROVOKING_VTX_LAST; setPrimitiveRestartEnabled:index: turns
+//      reader): an indexed strip restarts by default and takes the first vertex as the provoking one (PC_CNTL
+//      1; a list does not restart by default, dm-40); setProvokingVertexMode:Last adds PROVOKING_VTX_LAST;
+//      setPrimitiveRestartEnabled:index: turns
 //      restart off for that index type only, setPrimitiveRestartEnabled: for both. The renderer skips a
 //      selector that is not really there (it asks objc_opt_respondsToSelector), so they must be methods.
 //   B. End to end: Apple's own OpenGL renderer of this Mac, in this process, handed the Direct device under
@@ -116,7 +117,7 @@ static void dm97(id<MTLDevice> device, char** argv)
                 [encoder setVertexBuffer:vertex offset:0 atIndex:0];
                 if (configure)
                     configure(encoder);
-                [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:type
+                [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangleStrip indexCount:3 indexType:type
                                   indexBuffer:type == MTLIndexTypeUInt16 ? index16 : index32 indexBufferOffset:0];
                 [encoder endEncoding];
                 finish(buffer);
@@ -124,7 +125,7 @@ static void dm97(id<MTLDevice> device, char** argv)
             return collectDrawsSince(start);
         };
         requirePcCntl(draw(MTLIndexTypeUInt16, nil), 1u,
-                      "dm97 an indexed draw must restart and take the first vertex as the provoking one by default");
+                      "dm97 an indexed strip must restart and take the first vertex as the provoking one by default");
         requirePcCntl(draw(MTLIndexTypeUInt16, ^(id<MTLRenderCommandEncoder> encoder) {
             ((void (*)(id, SEL, NSUInteger))objc_msgSend)(encoder, provoking, NSUInteger(1)); // last
         }), 3u, "dm97 setProvokingVertexMode:Last did not reach PC_CNTL.PROVOKING_VTX_LAST");
@@ -150,12 +151,12 @@ static void dm97(id<MTLDevice> device, char** argv)
                 auto* encoder = [buffer renderCommandEncoderWithDescriptor:makePass()];
                 [encoder setRenderPipelineState:pipeline];
                 [encoder setVertexBuffer:vertex offset:0 atIndex:0];
-                [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
+                [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangleStrip indexCount:3 indexType:MTLIndexTypeUInt16
                                   indexBuffer:index16 indexBufferOffset:0];
                 [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                 ((void (*)(id, SEL, NSUInteger))objc_msgSend)(encoder, provoking, NSUInteger(1));
                 ((void (*)(id, SEL, BOOL, NSUInteger))objc_msgSend)(encoder, restartAt, NO, MTLIndexTypeUInt16);
-                [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
+                [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangleStrip indexCount:3 indexType:MTLIndexTypeUInt16
                                   indexBuffer:index16 indexBufferOffset:0];
                 [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                 [encoder endEncoding];

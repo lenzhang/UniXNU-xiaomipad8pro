@@ -145,7 +145,7 @@ static void dm114(id<MTLDevice> device, char** argv)
             auto enc = [cb renderCommandEncoderWithDescriptor:makePass()];
             [enc setRenderPipelineState:pipeline];
             [enc setVertexBuffer:vertex offset:0 atIndex:0];
-            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexType:MTLIndexTypeUInt16 indexBuffer:indexBuffer
+            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangleStrip indexType:MTLIndexTypeUInt16 indexBuffer:indexBuffer
                        indexBufferOffset:0 indirectBuffer:arguments indirectBufferOffset:0];
             [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexType:MTLIndexTypeUInt16 indexBuffer:indexBuffer
                        indexBufferOffset:2 indirectBuffer:arguments indirectBufferOffset:sizeof(Arguments)];
@@ -170,8 +170,9 @@ static void dm114(id<MTLDevice> device, char** argv)
                 require(packet.index_address == indexAddress + 2 * offsetIndices &&
                         packet.max_indices == indices16.size() - offsetIndices,
                         "dm114 indexed indirect draw names another index buffer or size");
-                require(packet.pc_cntl == 1u && packet.restart_index == 0xffffu,
-                        "dm114 indexed indirect draw must restart on 0xFFFF as a direct one does");
+                // Metal's rule, as for a direct draw: the strip (draw 0) restarts on 0xFFFF, a list does not.
+                require(packet.pc_cntl == (i == 0 ? 1u : 0u) && packet.restart_index == 0xffffu,
+                        "dm114 indexed indirect draw must restart a strip on 0xFFFF and not a list, as a direct one does");
             } else {
                 require(packet.pc_cntl == 0u, "dm114 indirect draw without indices must not restart");
             }

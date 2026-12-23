@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: MIT */
-// dm-40: RCA-clock-field regression — Metal indexed draws always enable
-// primitive restart (0xFFFF for UInt16, 0xFFFFFFFF for UInt32).
+// dm-40: RCA-clock-field regression — Metal indexed strips always enable
+// primitive restart (0xFFFF for UInt16, 0xFFFFFFFF for UInt32); a list does not
+// restart (0xFFFF is vertex 65535 on the Mac, W-136 V29) unless the GL renderer's
+// SPI setPrimitiveRestartEnabled: turned restart on for every topology.
 // Verifies that drawIndexedPrimitives:
+//   0) leaves PC_CNTL.PRIMITIVE_RESTART = 0 for a list, and sets it for a list
+//      after setPrimitiveRestartEnabled:YES,
 //   1) emits PC_CNTL.PRIMITIVE_RESTART = 1, VPC_PC_CNTL.PRIMITIVE_RESTART = 1,
 //      and PC_RESTART_INDEX = 0xFFFF / 0xFFFFFFFF before CP_DRAW_INDX_OFFSET,
 //   2) excludes restart indices from the VFD max_index vertex-buffer bounds
@@ -127,31 +131,38 @@ static void dm40(id<MTLDevice> device, char** argv)
         return pass;
     };
 
-    // 0. Plain UInt16 indexed draw (no restart sentinel in buffer) must still enable
-    //    PC_CNTL.PRIMITIVE_RESTART = 1, VPC_PC_CNTL.PRIMITIVE_RESTART = 1, PC_RESTART_INDEX = 0xFFFF.
+    // 0. A UInt16 triangle list does not restart (Metal's rule); after the GL renderer's
+    //    SPI setPrimitiveRestartEnabled:YES the same list restarts (GL's rule).
     {
         auto plainIb = [device newBufferWithBytes:indices.data() length:sizeof(indices) options:shared];
         require(plainIb != nil, "dm40 plain index buffer");
-        const size_t t0 = dm05Fixture::readTrace().size();
-        @autoreleasepool {
-            auto cb = [queue commandBuffer];
-            auto enc = [cb renderCommandEncoderWithDescriptor:makePass()];
-            [enc setRenderPipelineState:pipeline];
-            [enc setVertexBuffer:vertex offset:0 atIndex:0];
-            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:indices.size()
-                             indexType:MTLIndexTypeUInt16 indexBuffer:plainIb indexBufferOffset:0];
-            [enc endEncoding];
-            finish(cb);
-        }
-        const auto draws = collectDrawsSince(t0);
-        require(!draws.empty(), "dm40 plain UInt16 draw emitted no draw IB");
-        for (const auto& d : draws) {
-            require(d.indexed && d.has_pc && d.has_vpc && d.has_restart,
-                    "dm40 plain UInt16 draw missing PC_CNTL/VPC_PC_CNTL/PC_RESTART_INDEX");
-            require(d.pc_cntl == 1u && d.vpc_pc_cntl == 1u,
-                    "dm40 plain UInt16 draw must enable PC_CNTL.PRIMITIVE_RESTART and VPC_PC_CNTL.PRIMITIVE_RESTART");
-            require(d.restart_index == 0xffffu,
-                    "dm40 plain UInt16 draw must set PC_RESTART_INDEX to 0xFFFF");
+        for (const bool spi : {false, true}) {
+            const size_t t0 = dm05Fixture::readTrace().size();
+            @autoreleasepool {
+                auto cb = [queue commandBuffer];
+                id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:makePass()];
+                if (spi) {
+                    require([(id)enc respondsToSelector:@selector(setPrimitiveRestartEnabled:)],
+                            "dm40 encoder lacks setPrimitiveRestartEnabled:");
+                    [(id)enc setPrimitiveRestartEnabled:YES];
+                }
+                [enc setRenderPipelineState:pipeline];
+                [enc setVertexBuffer:vertex offset:0 atIndex:0];
+                [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:indices.size()
+                                 indexType:MTLIndexTypeUInt16 indexBuffer:plainIb indexBufferOffset:0];
+                [enc endEncoding];
+                finish(cb);
+            }
+            const auto draws = collectDrawsSince(t0);
+            require(!draws.empty(), "dm40 UInt16 list emitted no draw IB");
+            for (const auto& d : draws) {
+                require(d.indexed && d.has_pc && d.has_vpc && d.has_restart,
+                        "dm40 UInt16 list missing PC_CNTL/VPC_PC_CNTL/PC_RESTART_INDEX");
+                require(d.pc_cntl == (spi ? 1u : 0u) && d.vpc_pc_cntl == (spi ? 1u : 0u),
+                        spi ? "dm40 UInt16 list after setPrimitiveRestartEnabled:YES must restart"
+                            : "dm40 UInt16 list must not restart (Metal restarts strips only)");
+                require(d.restart_index == 0xffffu, "dm40 UInt16 list must set PC_RESTART_INDEX to 0xFFFF");
+            }
         }
     }
 
@@ -236,5 +247,5 @@ static void dm40(id<MTLDevice> device, char** argv)
         }
     }
 
-    printf("dm-40: indexed primitive restart PM4 + bounds OK (UInt16 0xFFFF, UInt32 0xFFFFFFFF, mixed)\n");
+    printf("dm-40: indexed primitive restart PM4 + bounds OK (list off / SPI on, UInt16 0xFFFF, UInt32 0xFFFFFFFF, mixed)\n");
 }
