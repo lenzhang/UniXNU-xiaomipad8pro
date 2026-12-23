@@ -97,8 +97,11 @@ enum class CullMode : uint8_t { None = 0, Front = 1, Back = 2 };
 enum class Winding : uint8_t { Clockwise = 0, CounterClockwise = 1 };
 enum class TriangleFillMode : uint8_t { Fill = 0, Lines = 1 };
 enum class DepthClipMode : uint8_t { Clip = 0, Clamp = 1 };
+// Metal 26's Unspecialized values (MTLRenderPipeline.h:47-76) behave as Add,
+// as One for a source factor and Zero for a destination factor until the app
+// specializes the pipeline.
 enum class BlendOperation : uint8_t {
-    Add = 0, Subtract = 1, ReverseSubtract = 2, Min = 3, Max = 4
+    Add = 0, Subtract = 1, ReverseSubtract = 2, Min = 3, Max = 4, Unspecialized = 5
 };
 enum class BlendFactor : uint8_t {
     Zero = 0, One = 1, SourceColor = 2, OneMinusSourceColor = 3,
@@ -106,7 +109,8 @@ enum class BlendFactor : uint8_t {
     OneMinusDestinationColor = 7, DestinationAlpha = 8, OneMinusDestinationAlpha = 9,
     SourceAlphaSaturated = 10, BlendColor = 11, OneMinusBlendColor = 12,
     BlendAlpha = 13, OneMinusBlendAlpha = 14, Source1Color = 15,
-    OneMinusSource1Color = 16, Source1Alpha = 17, OneMinusSource1Alpha = 18
+    OneMinusSource1Color = 16, Source1Alpha = 17, OneMinusSource1Alpha = 18,
+    Unspecialized = 19
 };
 // 1, 2 and 4 samples: MTLSampleCount values. 8x is not built.
 enum class SampleCount : uint8_t { Count1 = 1, Count2 = 2, Count4 = 4 };
