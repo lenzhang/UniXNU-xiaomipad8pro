@@ -231,6 +231,26 @@ bool contains_ci(const char *haystack, const char *needle) noexcept
     return false;
 }
 
+// needle as a whole word: no letter right before or after it ("ray" in "ray_intersection" and "ray query",
+// not in "arrayed", which every ImageHandleClass refusal prints; conformance D04 / D05).
+static bool contains_word_ci(const char *haystack, const char *needle) noexcept
+{
+    if (!haystack || !needle || !*needle)
+        return false;
+    const auto letter = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); };
+    const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? char(c - 'A' + 'a') : c; };
+    for (const char *p = haystack; *p; ++p) {
+        if (p != haystack && letter(p[-1]))
+            continue;
+        size_t i = 0;
+        while (needle[i] && p[i] && lower(p[i]) == lower(needle[i]))
+            ++i;
+        if (!needle[i] && !letter(p[i]))
+            return true;
+    }
+    return false;
+}
+
 void emit_summary_if_due(uint64_t now_ns) noexcept
 {
     const uint64_t total = gAccounting.total_events.load(std::memory_order_acquire);
@@ -396,7 +416,7 @@ void classify_variant_failure(const char *what, char *out, size_t cap) noexcept
     } else if (contains_ci(clean, "mesh") || contains_ci(clean, "tile")) {
         cls = "air_feature_unsupported";
         feat = "mesh_or_tile";
-    } else if (contains_ci(clean, "ray") || contains_ci(clean, "intersection")) {
+    } else if (contains_word_ci(clean, "ray") || contains_ci(clean, "raytrac") || contains_ci(clean, "intersection")) {
         cls = "air_feature_unsupported";
         feat = "ray_intersection";
     } else if (contains_ci(clean, "archive")) {
