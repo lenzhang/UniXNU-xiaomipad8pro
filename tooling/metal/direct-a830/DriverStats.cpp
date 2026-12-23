@@ -14,6 +14,7 @@ struct CpuCopyCell {
 };
 
 std::atomic<uint64_t> g_submit_jobs{0};
+thread_local std::atomic<uint32_t>* t_job_attribution = nullptr;
 std::array<CpuCopyCell, size_t(CpuCopy::count)> g_cpu_copies{};
 std::atomic<int64_t> g_key_material{0};
 std::atomic<uint64_t> g_key_material_peak{0};
@@ -30,7 +31,19 @@ static_assert(std::size(cpu_copy_names) == size_t(CpuCopy::count));
 
 } // namespace
 
-void note_submit_job() noexcept { g_submit_jobs.fetch_add(1, std::memory_order_relaxed); }
+void note_submit_job() noexcept
+{
+    g_submit_jobs.fetch_add(1, std::memory_order_relaxed);
+    if (auto* counter = t_job_attribution)
+        counter->fetch_add(1, std::memory_order_relaxed);
+}
+
+JobAttribution::JobAttribution(std::atomic<uint32_t>& counter) noexcept : previous_(t_job_attribution)
+{
+    t_job_attribution = &counter;
+}
+
+JobAttribution::~JobAttribution() { t_job_attribution = previous_; }
 uint64_t submit_jobs() noexcept { return g_submit_jobs.load(std::memory_order_relaxed); }
 
 const char* cpu_copy_name(CpuCopy cause) noexcept

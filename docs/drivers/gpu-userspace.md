@@ -181,7 +181,7 @@ log show --last 2m --style compact --info \
   `PIANO_METAL_DIRECT_STATS=1` it is also echoed to stderr.
 - **Line format:** each answer is one line per group,
   `direct_stats v=1 pid=P proc=NAME group=G key=value ...`. The block opens with `group=header` and closes with
-  `group=end lines=N`, where N counts the group lines before it.
+  `group=end lines=N truncated=0|1`, where N counts the group lines before it.
 - **Repeated cadence lines:** after the end line, the dump repeats the driver's 10 s cadence
   lines as they stand (`native-metal direct: batched_jobs=...`, fence waits, pass and invalidation reasons).
   They keep their own format, and the parser skips them.
@@ -190,6 +190,9 @@ log show --last 2m --style compact --info \
   [`tools/direct_stats.py`](../../tooling/metal/c179/direct/tools/direct_stats.py) parses the dump, and its test
   checks a host dump against the table below.
 - **Counter totals:** every counter is a total since the process loaded the driver. Two dumps subtract.
+- **A dump never ends the process:** lines are formatted one at a time into a fixed buffer and logged as they
+  are made. A failed allocation or lock while a group is collected leaves that group out and sets
+  `truncated=1` on the end line.
 
 **Cost.**
 - Counting uses relaxed atomics, and nothing on the draw path takes a lock.
@@ -223,8 +226,7 @@ log show --last 2m --style compact --info \
 | header | `dump` | dumps answered by this process, this one included |
 | header | `uptime_s` | seconds since the driver's device opened |
 | header | `queues` | live command queues; one `queue` line each |
-| queue | `queue` | queue id in this process (creation order) |
-| queue | `label` | the queue's label as a token, `none` when unset |
+| queue | `queue` | the queue's number in this process (creation order); a queue's label, which is client text, is never logged |
 | queue | `capacity` | ring records |
 | queue | `recorded` | records ever pushed |
 | queue | `dropped` | records dropped at a busy slot |
@@ -235,7 +237,7 @@ log show --last 2m --style compact --info \
 | queue | `encode_us` `submit_us` `schedule_us` `gpu_us` `retire_us` `callback_us` `total_us` | p50,p90,p99,max µs |
 | queue | `passes` | render passes (encoders) per buffer, p50,max |
 | queue | `draws` | draws per buffer, p50,max |
-| queue | `jobs` | kernel jobs accepted between the buffer's first worker task and its submitted point, p50,max; a job shared by batched buffers counts in each |
+| queue | `worker_jobs` | kernel jobs the device worker submitted while it ran this buffer's tasks, p50,max. Jobs other threads submit meanwhile (a synchronous `replaceRegion` / `getBytes`) are not counted; a batch leader carries the jobs it submits for its followers, and a drain inside the run can submit an earlier buffer's batched passes |
 | queue | `scheduled_before_gpu_done` `scheduled_after_gpu_done` | the ring's records by schedule order |
 | schedule | `before_gpu_done` `after_gpu_done` `unknown` | all command buffers since load, by schedule order |
 | schedule | `surface_before_gpu_done` `surface_after_gpu_done` `surface_unknown` | the same for buffers that wrote an IOSurface |
@@ -247,17 +249,14 @@ log show --last 2m --style compact --info \
 | pipeline | `render_created` `render_failed` `compute_created` `compute_failed` | pipeline state objects asked for |
 | pipeline | `render_create_us` `compute_create_us` | µs creating them: sum,max |
 | pipeline | `creating_peak` | most pipeline creations at once |
-| pipeline | `render_cache_hits` `render_built` `render_compiled` `render_translated` | render pipeline cache: hits, builds, native compiles, translations |
-| pipeline | `render_compile_us` | µs in native render compiles |
-| pipeline | `render_duplicates_avoided` `render_evictions` | concurrent builds of one key joined; entries evicted |
-| pipeline | `render_resident_bytes` `render_peak_resident_bytes` | bytes the render cache holds, now and at most |
+| pipeline | `render_cache_hits` `render_compiled` `render_translated` | render pipeline cache: hits, native compiles, translations |
 | pipeline | `compute_cache_hits` `compute_cache_misses` | compute shader cache |
 | pipeline | `key_calls` `key_bytes_hashed` | shader key derivations and the bytes they hashed |
 | pipeline | `key_material_bytes` `key_material_peak_bytes` | bytes held by live pipeline cache keys, now and at most |
 | pipeline | `nam_containers_hashed` `nam_container_bytes_hashed` | NAM shader containers hashed and their bytes |
 | submit | `kernel_jobs` | kernel jobs PianoA830 accepted |
 | submit | `command_buffers` | command buffers created |
-| end | `lines` | group lines in this dump |
+| end | `lines` `truncated` | group lines in this dump; 1 when a group was left out (an allocation or lock failed while it was collected), else 0 |
 
 The host bundle case `dm-127` posts the notification in its own process, checks every group, and prints a dump.
 

@@ -1,20 +1,112 @@
 /* SPDX-License-Identifier: MIT */
 // dm-127: Direct statistics on demand (W-103, W-104, W-107, W-108, W-109). The case renders a few
-// frames on a labelled queue, copies a shared texture through replaceRegion / getBytes and builds a
-// pipeline, then posts com.unixnu.piano.direct.stats as notifyutil -p would. The process logs its
-// block once: the dump count rises, and the block it formats holds one line per group with the
-// queue's stage ring, the schedule order, the CPU copies by cause, the pipeline and the submit
-// counts, each line tagged with this pid. The block goes to stdout as the sample dump.
+// frames, copies a shared texture through replaceRegion / getBytes and builds a pipeline, then
+// posts com.unixnu.piano.direct.stats as notifyutil -p would. The process logs its block once: the
+// dump count rises, and the block it formats holds one line per group with the queue's stage ring,
+// the schedule order, the CPU copies by cause, the pipeline and the submit counts, each line tagged
+// with this pid. The block goes to stdout as the sample dump. Three checks from the 12-24 review:
+//  - a queue's label never reaches the block, even one that names a user and is replaced while the
+//    process dumps: queues are numbered (the label is client text; its setter is nonatomic);
+//  - a failed allocation while the block is formatted, on the notification's queue or through
+//    piano_direct_stats_format, costs the dump, not the process: the block still ends, truncated=1;
+//  - worker_jobs counts only the jobs a buffer's own worker run submitted: replaceRegion / getBytes
+//    on another thread while frames run (each submits a transfer job) leave it unchanged.
+#include <new>
 #include <notify.h>
 #include <sstream>
 #include <string>
+
+// Allocation failure injection for the stats queue only (not under a sanitizer, which owns
+// operator new): armed, the dm127FailAt-th allocation made on a queue labelled as the driver's
+// statistics queue throws std::bad_alloc. Every other allocation of the host is malloc, as the
+// default operator new is.
+#if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
+#define DM127_INJECT 1
+static std::atomic<int> dm127FailAt{0}, dm127Seen{0}, dm127Fired{0};
+static bool dm127OnStatsQueue() noexcept
+{
+    const char* label = dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL);
+    return label && std::strcmp(label, "org.droidvm.NativeAdrenoMetal.stats") == 0;
+}
+void* operator new(std::size_t size)
+{
+    const int failAt = dm127FailAt.load(std::memory_order_relaxed);
+    if (failAt && dm127OnStatsQueue() && dm127Seen.fetch_add(1, std::memory_order_relaxed) + 1 == failAt) {
+        dm127Fired.fetch_add(1, std::memory_order_relaxed);
+        throw std::bad_alloc();
+    }
+    for (;;) {
+        if (void* memory = std::malloc(size ? size : 1))
+            return memory;
+        auto handler = std::get_new_handler();
+        if (!handler)
+            throw std::bad_alloc();
+        handler();
+    }
+}
+#else
+#define DM127_INJECT 0
+#endif
+
+namespace {
+using DM127Groups = std::map<std::string, std::map<std::string, std::string>>;
+struct DM127Block {
+    std::string text;
+    DM127Groups groups; // the queue entry is the line of the newest queue
+    unsigned lines = 0;
+};
+
+DM127Block dm127Parse(const char* text, size_t length)
+{
+    DM127Block block{std::string(text, length), {}, 0};
+    const std::string prefix = "direct_stats v=1 pid=" + std::to_string(getpid()) + " proc=";
+    unsigned long long newestQueue = 0;
+    std::istringstream input(block.text);
+    for (std::string line; std::getline(input, line);) {
+        ++block.lines;
+        require(line.starts_with(prefix), "dm127 every line is tagged with version, pid and process");
+        std::map<std::string, std::string> keys;
+        std::istringstream words(line.substr(std::string_view("direct_stats ").size()));
+        for (std::string word; words >> word;) {
+            const auto equals = word.find('=');
+            require(equals != std::string::npos && equals > 0, "dm127 every field is key=value");
+            require(keys.emplace(word.substr(0, equals), word.substr(equals + 1)).second, "dm127 keys are unique");
+        }
+        const std::string group = keys["group"];
+        if (group == "queue") {
+            const auto id = std::stoull(keys["queue"]);
+            if (id < newestQueue)
+                continue;
+            newestQueue = id;
+            block.groups[group] = std::move(keys);
+            continue;
+        }
+        require(block.groups.emplace(group, std::move(keys)).second, "dm127 one line per group");
+    }
+    return block;
+}
+
+unsigned long long dm127Number(const DM127Block& block, const char* group, const char* key, unsigned field = 0)
+{
+    const auto line = block.groups.find(group);
+    require(line != block.groups.end(), "dm127 group present");
+    const auto found = line->second.find(key);
+    require(found != line->second.end(), "dm127 key present");
+    std::istringstream fields(found->second);
+    std::string value;
+    for (unsigned i = 0; i <= field; ++i)
+        require(bool(std::getline(fields, value, ',')), "dm127 value field present");
+    return std::stoull(value);
+}
+} // namespace
 
 static void dm127(id<MTLDevice> device, char** argv)
 {
     auto shaders = library(device, argv[2]);
     auto pipeline = renderPipeline(device, shaders, MTLPixelFormatBGRA8Unorm, false, false, false);
     auto queue = [device newCommandQueue];
-    queue.label = @"dm127 stats";
+    // A label as an application may choose it: a user and a document. It must never be logged.
+    queue.label = @"/Users/alice/Secret Plans.key";
     auto* targetDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                           width:64 height:64 mipmapped:NO];
     targetDesc.storageMode = MTLStorageModePrivate;
@@ -36,9 +128,21 @@ static void dm127(id<MTLDevice> device, char** argv)
     const auto format = reinterpret_cast<Format>(dlsym(plugin.get(), "piano_direct_stats_format"));
     const auto dumps = reinterpret_cast<Dumps>(dlsym(plugin.get(), "piano_direct_stats_dumps"));
     require(format && dumps, "dm127 statistics entry points");
+    const auto snapshot = [&] {
+        std::vector<char> text(65536);
+        const int length = format(text.data(), text.size());
+        require(length > 0 && size_t(length) < text.size(), "dm127 the block fits");
+        return dm127Parse(text.data(), size_t(length));
+    };
+    const auto waitForDump = [&](uint64_t before) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (dumps() == before && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        require(dumps() > before, "dm127 the notification makes the process dump its statistics");
+    };
 
-    constexpr unsigned kFrames = 6, kPasses = 2, kDraws = 12;
-    for (unsigned frame = 0; frame < kFrames; ++frame) {
+    constexpr unsigned kFrames = 6, kBusyFrames = 12, kPasses = 2, kDraws = 12;
+    const auto frame = [&] {
         auto cb = [queue commandBuffer];
         for (unsigned i = 0; i < kPasses; ++i) {
             auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -53,82 +157,147 @@ static void dm127(id<MTLDevice> device, char** argv)
                 [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [enc endEncoding];
         }
-        __block bool handled = false;
-        [cb addCompletedHandler:^(id<MTLCommandBuffer>) { handled = true; }];
+        [cb addCompletedHandler:^(id<MTLCommandBuffer>) {}];
         [cb commit];
         [cb waitUntilCompleted];
         require(cb.status == MTLCommandBufferStatusCompleted && !cb.error, "dm127 frame completed");
-        (void)handled;
-    }
+    };
+    for (unsigned i = 0; i < kFrames; ++i)
+        frame();
     std::vector<uint32_t> pixels(32 * 32, 0x11223344u), back(32 * 32, 0u);
     const MTLRegion region = MTLRegionMake2D(0, 0, 32, 32);
     [cpuTexture replaceRegion:region mipmapLevel:0 withBytes:pixels.data() bytesPerRow:32 * 4];
     [cpuTexture getBytes:back.data() bytesPerRow:32 * 4 fromRegion:region mipmapLevel:0];
     require(back == pixels, "dm127 CPU texture round trip");
 
-    const uint64_t before = dumps();
+    // 1. The block of a quiet queue, through the notification and through the formatter.
+    uint64_t before = dumps();
     require(notify_post("com.unixnu.piano.direct.stats") == NOTIFY_STATUS_OK, "dm127 notify_post");
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (dumps() == before && std::chrono::steady_clock::now() < deadline)
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    require(dumps() > before, "dm127 the notification makes the process dump its statistics");
-
-    const int sized = format(nullptr, 0);
-    require(sized > 0, "dm127 formatted statistics");
-    // The uptime can gain a digit between the calls.
-    std::vector<char> block(size_t(sized) + 256);
-    const int length = format(block.data(), block.size());
-    require(length > 0 && size_t(length) < block.size(), "dm127 the block fits");
-    // key=value lines: a value of the requested key on the first line of the group that matches.
-    std::map<std::string, std::map<std::string, std::string>> groups;
-    const std::string prefix = "direct_stats v=1 pid=" + std::to_string(getpid()) + " proc=";
-    unsigned lines = 0;
-    std::istringstream input(std::string(block.data(), size_t(length)));
-    for (std::string line; std::getline(input, line);) {
-        ++lines;
-        require(line.starts_with(prefix), "dm127 every line is tagged with version, pid and process");
-        std::map<std::string, std::string> keys;
-        std::istringstream words(line.substr(std::string_view("direct_stats ").size()));
-        for (std::string word; words >> word;) {
-            const auto equals = word.find('=');
-            require(equals != std::string::npos && equals > 0, "dm127 every field is key=value");
-            require(keys.emplace(word.substr(0, equals), word.substr(equals + 1)).second, "dm127 keys are unique");
-        }
-        const std::string group = keys["group"];
-        if (group == "queue" && keys["label"] != "dm127_stats")
-            continue;
-        require(groups.emplace(group, std::move(keys)).second || group == "queue", "dm127 one line per group");
-    }
+    waitForDump(before);
+    const auto quiet = snapshot();
     for (const char* group : {"header", "queue", "schedule", "cpu_copy", "pipeline", "submit", "end"})
-        require(groups.count(group), "dm127 every group is present");
-    const auto number = [&](const char* group, const char* key, unsigned field = 0) {
-        const auto& keys = groups.at(group);
-        const auto found = keys.find(key);
-        require(found != keys.end(), "dm127 key present");
-        std::istringstream fields(found->second);
-        std::string value;
-        for (unsigned i = 0; i <= field; ++i)
-            require(bool(std::getline(fields, value, ',')), "dm127 value field present");
-        return std::stoull(value);
-    };
-    // Every buffer of the labelled queue completed; its record carries the passes and draws it encoded.
-    require(number("queue", "recorded") == kFrames && number("queue", "records") == kFrames &&
-                number("queue", "dropped") == 0 && number("queue", "errors") == 0,
+        require(quiet.groups.count(group), "dm127 every group is present");
+    require(dm127Number(quiet, "queue", "recorded") == kFrames && dm127Number(quiet, "queue", "records") == kFrames &&
+                dm127Number(quiet, "queue", "dropped") == 0 && dm127Number(quiet, "queue", "errors") == 0,
             "dm127 one stage record per command buffer");
-    require(number("queue", "passes", 1) == kPasses && number("queue", "draws", 1) == kPasses * kDraws,
+    require(dm127Number(quiet, "queue", "passes", 1) == kPasses &&
+                dm127Number(quiet, "queue", "draws", 1) == kPasses * kDraws,
             "dm127 the records carry the buffer's passes and draws");
-    require(number("queue", "jobs", 1) >= 1, "dm127 the records carry the buffer's kernel submissions");
-    require(number("queue", "total_us", 3) >= number("queue", "total_us", 0), "dm127 percentiles are ordered");
-    require(number("schedule", "before_gpu_done") + number("schedule", "after_gpu_done") +
-                    number("schedule", "unknown") >= kFrames,
+    const auto workerJobs = dm127Number(quiet, "queue", "worker_jobs", 1);
+    require(workerJobs >= 1 && dm127Number(quiet, "queue", "worker_jobs", 0) == workerJobs,
+            "dm127 each buffer's worker run submitted its render");
+    require(dm127Number(quiet, "queue", "total_us", 3) >= dm127Number(quiet, "queue", "total_us", 0),
+            "dm127 percentiles are ordered");
+    require(dm127Number(quiet, "schedule", "before_gpu_done") + dm127Number(quiet, "schedule", "after_gpu_done") +
+                    dm127Number(quiet, "schedule", "unknown") >= kFrames,
             "dm127 each buffer's scheduled callback is ordered against its GPU end");
-    require(number("cpu_copy", "replace") >= 1 && number("cpu_copy", "get_bytes") >= 1 &&
-                number("cpu_copy", "replace", 1) >= sizeof(uint32_t) * pixels.size(),
+    require(dm127Number(quiet, "cpu_copy", "replace") >= 1 && dm127Number(quiet, "cpu_copy", "get_bytes") >= 1 &&
+                dm127Number(quiet, "cpu_copy", "replace", 1) >= sizeof(uint32_t) * pixels.size(),
             "dm127 replaceRegion and getBytes are counted with their bytes");
-    require(number("pipeline", "render_created") >= 1 && number("pipeline", "render_failed") == 0,
+    require(dm127Number(quiet, "pipeline", "render_created") >= 1 &&
+                dm127Number(quiet, "pipeline", "render_failed") == 0,
             "dm127 the render pipeline creation is counted");
-    require(number("end", "lines") == lines - 1, "dm127 the end line counts the group lines");
-    require(number("submit", "command_buffers") >= kFrames && number("submit", "kernel_jobs") >= kFrames,
+    require(dm127Number(quiet, "end", "lines") == quiet.lines - 1 && dm127Number(quiet, "end", "truncated") == 0,
+            "dm127 the end line counts the group lines, nothing truncated");
+    require(dm127Number(quiet, "submit", "command_buffers") >= kFrames &&
+                dm127Number(quiet, "submit", "kernel_jobs") >= kFrames,
             "dm127 the command buffers and kernel jobs are counted");
-    printf("dm-127: dumps=%llu lines=%u\n%s", (unsigned long long)dumps(), lines, block.data());
+
+    // 2. worker_jobs under transfers on another thread: each replaceRegion / getBytes on the shared
+    // texture submits its own job (kernel_jobs rises by them), none in a buffer's record.
+    std::atomic<bool> stop{false};
+    std::atomic<unsigned> transfers{0};
+    std::thread transferer([&] {
+        @autoreleasepool {
+            std::vector<uint32_t> mine(32 * 32, 0x55667788u);
+            while (!stop.load()) {
+                [cpuTexture replaceRegion:region mipmapLevel:0 withBytes:mine.data() bytesPerRow:32 * 4];
+                [cpuTexture getBytes:mine.data() bytesPerRow:32 * 4 fromRegion:region mipmapLevel:0];
+                transfers += 2;
+            }
+        }
+    });
+    for (unsigned i = 0; i < kBusyFrames; ++i)
+        frame();
+    stop = true;
+    transferer.join();
+    const auto busy = snapshot();
+    const auto transferJobs = dm127Number(busy, "submit", "kernel_jobs") - dm127Number(quiet, "submit", "kernel_jobs");
+    printf("dm-127: concurrent transfers=%u kernel_jobs_delta=%llu worker_jobs=%llu,%llu (quiet max %llu)\n",
+           transfers.load(), transferJobs, dm127Number(busy, "queue", "worker_jobs", 0),
+           dm127Number(busy, "queue", "worker_jobs", 1), workerJobs);
+    require(transfers.load() >= 2 && transferJobs >= kBusyFrames * workerJobs + transfers.load() / 2,
+            "dm127 the transfers on the other thread submitted jobs while the frames ran");
+    require(dm127Number(busy, "queue", "records") == kFrames + kBusyFrames &&
+                dm127Number(busy, "queue", "worker_jobs", 1) == workerJobs,
+            "dm127 another thread's transfer jobs are not charged to a command buffer");
+
+    // 3. The label: replaced while the process dumps, and never in the block.
+    std::atomic<bool> relabel{true};
+    std::thread labeller([&] {
+        @autoreleasepool {
+            for (unsigned i = 0; relabel.load(); ++i)
+                queue.label = [NSString stringWithFormat:@"/Users/alice/Secret Plans %u.key", i];
+        }
+    });
+    for (unsigned i = 0; i < 4; ++i) {
+        before = dumps();
+        require(notify_post("com.unixnu.piano.direct.stats") == NOTIFY_STATUS_OK, "dm127 notify_post");
+        waitForDump(before);
+    }
+    const auto labelled = snapshot();
+    relabel = false;
+    labeller.join();
+    for (const auto* text : {&quiet.text, &busy.text, &labelled.text})
+        require(text->find("Secret") == std::string::npos && text->find("alice") == std::string::npos &&
+                    text->find("label=") == std::string::npos,
+                "dm127 a queue label never reaches the block");
+
+    // 4. Failed allocations while formatting: the block still ends and says truncated=1, through
+    // the formatter on a queue labelled as the stats queue and through the notification itself.
+#if DM127_INJECT
+    std::this_thread::sleep_for(std::chrono::milliseconds(200)); // the last dump has finished
+    dispatch_queue_t statsLike = dispatch_queue_create("org.droidvm.NativeAdrenoMetal.stats", DISPATCH_QUEUE_SERIAL);
+    std::vector<char> text(65536);
+    unsigned fired = 0, truncatedBlocks = 0;
+    for (int failAt = 1; failAt < 64; ++failAt) {
+        __block int length = 0;
+        dm127Seen = 0;
+        dm127Fired = 0;
+        dm127FailAt = failAt;
+        char* out = text.data();
+        const size_t size = text.size();
+        dispatch_sync(statsLike, ^{ length = format(out, size); });
+        dm127FailAt = 0;
+        require(length > 0 && size_t(length) < text.size(), "dm127 a failed allocation still yields a block");
+        const auto block = dm127Parse(text.data(), size_t(length));
+        require(block.groups.count("end") && dm127Number(block, "end", "lines") == block.lines - 1,
+                "dm127 the block still ends with its end line");
+        if (!dm127Fired.load())
+            break;
+        ++fired;
+        truncatedBlocks += dm127Number(block, "end", "truncated") == 1;
+    }
+    require(fired >= 1 && truncatedBlocks == fired, "dm127 every failed allocation marks the block truncated");
+    unsigned notified = 0;
+    for (int failAt = 1; failAt <= 8; ++failAt) {
+        dm127Seen = 0;
+        dm127Fired = 0;
+        dm127FailAt = failAt;
+        before = dumps();
+        require(notify_post("com.unixnu.piano.direct.stats") == NOTIFY_STATUS_OK, "dm127 notify_post");
+        waitForDump(before);
+        // The dump counts itself before it formats; give it the time to finish.
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        dm127FailAt = 0;
+        notified += dm127Fired.load() != 0;
+    }
+    require(notified >= 1, "dm127 a failed allocation inside a notification dump leaves the process running");
+    printf("dm-127: allocation failures injected: formatter %u (all truncated=1), notification dumps %u, process alive\n",
+           fired, notified);
+#else
+    printf("dm-127: allocation failure injection skipped under a sanitizer\n");
+#endif
+    frame(); // the device still works after the failed dumps
+    printf("dm-127: dumps=%llu lines=%u\n%s", (unsigned long long)dumps(), quiet.lines, quiet.text.c_str());
 }

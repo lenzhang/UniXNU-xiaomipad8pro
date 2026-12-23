@@ -41,7 +41,8 @@ enum RecordFlags : uint32_t {
 
 struct StageRecord {
     std::array<uint64_t, stage_count> at{}; // mach_absolute_time ticks
-    uint32_t passes = 0, draws = 0, jobs = 0, flags = 0;
+    uint32_t passes = 0, draws = 0, flags = 0;
+    uint32_t jobs = 0; // kernel jobs the device worker submitted inside this buffer's runs (worker_jobs)
 };
 
 // One sequence word per slot; the record's words beside it. All are atomics, so a reader
@@ -291,7 +292,7 @@ inline void append_queue_summary(StatsLine& line, std::span<const StageRecord> r
     static constexpr struct {
         const char* name;
         uint32_t StageRecord::*field;
-    } counts[] = {{"passes", &StageRecord::passes}, {"draws", &StageRecord::draws}, {"jobs", &StageRecord::jobs}};
+    } counts[] = {{"passes", &StageRecord::passes}, {"draws", &StageRecord::draws}, {"worker_jobs", &StageRecord::jobs}};
     for (const auto& count : counts) {
         values.clear();
         for (const auto& record : records)

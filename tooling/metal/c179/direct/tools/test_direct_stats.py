@@ -54,7 +54,9 @@ class DirectStatsTests(unittest.TestCase):
 
     def test_values(self):
         dump = direct_stats.parse(self.lines)[0]
-        queue = next(q for q in dump["queues"] if q["label"] == "dm127_stats")
+        queue = max(dump["queues"], key=lambda q: q["queue"])
+        self.assertNotIn("label", queue)
+        self.assertEqual(dump["groups"]["end"]["truncated"], 0)
         self.assertEqual(queue["records"], 6)
         self.assertEqual(queue["passes"], [2, 2])
         self.assertEqual(queue["draws"], [24, 24])
@@ -99,7 +101,7 @@ class DirectStatsTests(unittest.TestCase):
         result = subprocess.run([sys.executable, str(HERE / "direct_stats.py"), str(FIXTURE)],
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("dm127_stats", result.stdout)
+        self.assertIn("queue ", result.stdout)
         self.assertIn("cpu_copy replace", result.stdout)
 
     def pid(self):

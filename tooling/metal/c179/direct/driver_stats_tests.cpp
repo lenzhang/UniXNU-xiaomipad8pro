@@ -184,15 +184,15 @@ static void queue_line()
     records[2].flags |= stats::record_error;
     char text[2048];
     stats::StatsLine line(text, sizeof(text));
-    line.append("direct_stats v=1 pid=1 proc=test group=queue queue=1 label=none");
+    line.append("direct_stats v=1 pid=1 proc=test group=queue queue=1");
     stats::append_queue_summary(line, records, 1234, 2, 512, 1.0);
     CHECK(line.length() > 0 && size_t(line.length()) < sizeof(text));
     const auto fields = parse_line(text);
-    static constexpr const char* scalars[] = {"v", "pid", "proc", "group", "queue", "label", "capacity", "recorded",
+    static constexpr const char* scalars[] = {"v", "pid", "proc", "group", "queue", "capacity", "recorded",
         "dropped", "records", "window_s", "gpu_clock", "errors", "scheduled_before_gpu_done", "scheduled_after_gpu_done"};
     static constexpr const char* quads[] = {"encode_us", "submit_us", "schedule_us", "gpu_us", "retire_us",
         "callback_us", "total_us"};
-    static constexpr const char* pairs[] = {"passes", "draws", "jobs"};
+    static constexpr const char* pairs[] = {"passes", "draws", "worker_jobs"};
     CHECK(fields.size() == std::size(scalars) + std::size(quads) + std::size(pairs));
     for (const char* key : scalars)
         CHECK(fields.count(key) && commas(fields.at(key)) == 0);
@@ -209,7 +209,7 @@ static void queue_line()
     // encode: 10+i over the 99 non-error records (i = 0, 1, 3..99); rank k >= 3 holds 10+k.
     CHECK(fields.at("encode_us") == "60,100,109,109");
     // Counts cover every record: passes 0..3 (25 each), draws 0..99.
-    CHECK(fields.at("passes") == "1,3" && fields.at("draws") == "49,99" && fields.at("jobs") == "1,1");
+    CHECK(fields.at("passes") == "1,3" && fields.at("draws") == "49,99" && fields.at("worker_jobs") == "1,1");
     std::printf("driver-stats: %s\n", text);
 }
 

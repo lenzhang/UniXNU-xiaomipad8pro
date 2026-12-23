@@ -7,6 +7,7 @@
 // when a queue is made and by the dump.
 #include "DirectStageRing.hpp"
 #include "DriverStats.hpp"
+#include <climits>
 #include <mutex>
 #include <notify.h>
 
@@ -21,9 +22,8 @@ constexpr unsigned directStatsVersion = 1;
 // writer; the ring record is written once, when its completed handlers start.
 struct DirectStageState {
     std::array<std::atomic<uint64_t>, dstats::stage_count> at{};
-    std::atomic<uint64_t> jobsAtStart{0}, jobsAtSubmitted{0};
+    std::atomic<uint32_t> workerJobs{0}; // jobs the device worker submitted inside this buffer's runs
     std::atomic<uint32_t> flags{0};
-    std::atomic<bool> started{false};
     uint32_t passes = 0, draws = 0; // the encoding thread, under the command buffer's lock
 };
 
@@ -32,15 +32,7 @@ void directStageStamp(DirectStageState& stage, dstats::Stage at, uint64_t ticks)
     stage.at[at].store(ticks, std::memory_order_relaxed);
 }
 
-// The worker's first look at a buffer: kernel jobs from here to its submitted point are its own.
-void directStageStarted(DirectStageState& stage) noexcept
-{
-    if (!stage.started.exchange(true, std::memory_order_relaxed))
-        stage.jobsAtStart.store(estats::submit_jobs(), std::memory_order_relaxed);
-}
-
 struct DirectStatsQueue {
-    __weak id<MTLCommandQueue> queue;
     std::weak_ptr<dstats::StageRing> ring;
     uint64_t id;
 };
@@ -53,7 +45,7 @@ struct DirectStatsRegistry {
 };
 [[clang::no_destroy]] DirectStatsRegistry gDirectStatsRegistry;
 
-uint64_t directStatsRegisterQueue(id<MTLCommandQueue> queue, const std::shared_ptr<dstats::StageRing>& ring)
+uint64_t directStatsRegisterQueue(const std::shared_ptr<dstats::StageRing>& ring)
 {
     auto& registry = gDirectStatsRegistry;
     std::lock_guard lock(registry.mutex);
@@ -61,7 +53,8 @@ uint64_t directStatsRegisterQueue(id<MTLCommandQueue> queue, const std::shared_p
         std::erase_if(registry.queues, [](const DirectStatsQueue& entry) { return entry.ring.expired(); });
         registry.pruneAt = std::max<size_t>(16, registry.queues.size() * 2);
     }
-    registry.queues.push_back({queue, ring, ++registry.nextId});
+    registry.queues.push_back({ring, registry.nextId + 1});
+    ++registry.nextId;
     return registry.nextId;
 }
 
@@ -79,9 +72,7 @@ void directStageRecord(DirectStageState& stage, dstats::StageRing* ring, size_t 
         record.at[i] = stage.at[i].load(std::memory_order_relaxed);
     record.passes = stage.passes;
     record.draws = stage.draws;
-    const auto start = stage.jobsAtStart.load(std::memory_order_relaxed);
-    const auto submitted = stage.jobsAtSubmitted.load(std::memory_order_relaxed);
-    record.jobs = submitted > start ? uint32_t(std::min<uint64_t>(submitted - start, UINT32_MAX)) : 0;
+    record.jobs = stage.workerJobs.load(std::memory_order_relaxed);
     record.flags = stage.flags.load(std::memory_order_relaxed);
     const unsigned surface = (record.flags & dstats::record_writes_surface) != 0;
     switch (dstats::schedule_order(record)) {
@@ -156,61 +147,65 @@ uint64_t directSecondsToTicks(double seconds)
 
 static void directLogBatchStatsLines(render::DirectRenderEngine& engine, os_log_t log);
 
-// The whole block, one line per group, '\n' after each; snprintf's return convention.
-extern "C" int piano_direct_stats_format(char* out, size_t size)
+// Receives each finished line of a block (no newline), from the formatter's own stack buffer.
+using DirectStatsSink = void (*)(void* context, const char* line, size_t length);
+
+// The block, one line per group, through the end line. It never throws: a dump runs on the
+// notification's queue inside WindowServer and every Metal client, and a failed allocation or
+// lock there must cost the diagnostic, not the process. Lines are formatted into one fixed
+// buffer; a group whose collection fails is left out and the end line says truncated=1.
+// Queues are named by their per-process number only: a queue's label is the client's text
+// (it can carry a user or document name) and its nonatomic setter races any reader.
+static unsigned directStatsLines(DirectStatsSink sink, void* context) noexcept
 {
     using U = unsigned long long;
     char proc[64];
     dstats::stats_token(proc, sizeof(proc), getprogname(), "unknown");
     const int pid = getpid();
-    int total = 0;
     unsigned lines = 0;
-    std::vector<char> scratch(2048);
-    const auto emit = [&](const char* group, auto body) {
-        for (;;) {
-            dstats::StatsLine line(scratch.data(), scratch.size());
-            line.append("direct_stats v=%u pid=%d proc=%s group=%s", directStatsVersion, pid, proc, group);
+    bool truncated = false;
+    char buffer[4096];
+    const auto emit = [&](const char* group, auto body) noexcept {
+        dstats::StatsLine line(buffer, sizeof(buffer));
+        line.append("direct_stats v=%u pid=%d proc=%s group=%s", directStatsVersion, pid, proc, group);
+        try {
             body(line);
-            if (line.length() < 0)
-                return;
-            if (size_t(line.length()) >= scratch.size()) {
-                scratch.resize(size_t(line.length()) + 1);
-                continue;
-            }
-            if (out && size_t(total) < size)
-                std::snprintf(out + total, size - size_t(total), "%s\n", scratch.data());
-            total += line.length() + 1;
-            ++lines;
+        } catch (...) {
+            truncated = true;
             return;
         }
+        if (line.length() < 0 || size_t(line.length()) >= sizeof(buffer)) {
+            truncated = true;
+            return;
+        }
+        sink(context, buffer, size_t(line.length()));
+        ++lines;
     };
 
-    std::vector<DirectStatsQueue> queues;
-    {
+    std::vector<std::pair<uint64_t, std::shared_ptr<dstats::StageRing>>> live;
+    try {
         std::lock_guard lock(gDirectStatsRegistry.mutex);
-        queues = gDirectStatsRegistry.queues;
+        live.reserve(gDirectStatsRegistry.queues.size());
+        for (const auto& entry : gDirectStatsRegistry.queues)
+            if (auto ring = entry.ring.lock())
+                live.emplace_back(entry.id, std::move(ring));
+    } catch (...) {
+        truncated = true;
     }
-    std::vector<std::pair<DirectStatsQueue, std::shared_ptr<dstats::StageRing>>> live;
-    for (auto& entry : queues)
-        if (auto ring = entry.ring.lock())
-            live.emplace_back(entry, std::move(ring));
 
     const uint64_t now = mach_absolute_time();
     const uint64_t opened = gDirectStatsOpenedAt.load(std::memory_order_relaxed);
+    const double ticksToMicros = directTicksToMicros();
     emit("header", [&](dstats::StatsLine& line) {
         line.append(" dump=%llu uptime_s=%.3f queues=%llu", U(gDirectStatsDumps.load(std::memory_order_relaxed)),
-                    opened && now > opened ? double(now - opened) * directTicksToMicros() / 1e6 : 0.0, U(live.size()));
+                    opened && now > opened ? double(now - opened) * ticksToMicros / 1e6 : 0.0, U(live.size()));
     });
-    const double ticksToMicros = directTicksToMicros();
     std::vector<dstats::StageRecord> records;
-    for (const auto& [entry, ring] : live) {
-        records.clear();
-        const uint64_t recorded = ring->snapshot(records);
-        char label[48];
-        id<MTLCommandQueue> queue = entry.queue;
-        dstats::stats_token(label, sizeof(label), queue ? queue.label.UTF8String : nullptr, "none");
+    for (const auto& [id, ring] : live) {
         emit("queue", [&](dstats::StatsLine& line) {
-            line.append(" queue=%llu label=%s", U(entry.id), label);
+            records.clear();
+            const uint64_t recorded = ring->snapshot(records);
+            line.append(" queue=%llu", U(id));
             dstats::append_queue_summary(line, records, recorded, ring->dropped(), ring->capacity(), ticksToMicros);
         });
     }
@@ -249,13 +244,10 @@ extern "C" int piano_direct_stats_format(char* out, size_t size)
             if (gDirectDeviceState->backend->compute)
                 compute = gDirectDeviceState->backend->compute->shader_cache_stats();
         }
-        line.append(" render_cache_hits=%llu render_built=%llu render_compiled=%llu render_translated=%llu"
-                    " render_compile_us=%llu render_duplicates_avoided=%llu render_evictions=%llu"
-                    " render_resident_bytes=%llu render_peak_resident_bytes=%llu compute_cache_hits=%llu"
+        line.append(" render_cache_hits=%llu render_compiled=%llu render_translated=%llu compute_cache_hits=%llu"
                     " compute_cache_misses=%llu",
-                    U(graphics.hits), U(graphics.compile_attempts), U(graphics.compilations), U(graphics.translations),
-                    U(graphics.compile_wall_ns / 1000), U(graphics.duplicate_compiles_avoided), U(graphics.evictions),
-                    U(graphics.resident_bytes), U(graphics.peak_resident_bytes), U(compute.hits), U(compute.misses));
+                    U(graphics.hits), U(graphics.compilations), U(graphics.translations), U(compute.hits),
+                    U(compute.misses));
         uint64_t containers = 0, containerBytes = 0;
         piano_nam_air_hash_stats(&containers, &containerBytes);
         const auto keys = piano::a830::direct_shader_key_stats();
@@ -269,8 +261,45 @@ extern "C" int piano_direct_stats_format(char* out, size_t size)
                     U(gDirectDeviceState ? gDirectDeviceState->commandBuffers.load(std::memory_order_relaxed) : 0));
     });
     const unsigned groupLines = lines;
-    emit("end", [&](dstats::StatsLine& line) { line.append(" lines=%u", groupLines); });
-    return total;
+    emit("end", [&](dstats::StatsLine& line) { line.append(" lines=%u truncated=%u", groupLines, unsigned(truncated)); });
+    return lines;
+}
+
+namespace {
+struct DirectStatsText {
+    char* out;
+    size_t size;
+    size_t total;
+};
+
+void directStatsCopyLine(void* context, const char* line, size_t length)
+{
+    auto& text = *static_cast<DirectStatsText*>(context);
+    if (text.out && text.total < text.size)
+        std::snprintf(text.out + text.total, text.size - text.total, "%s\n", line);
+    text.total += length + 1;
+}
+
+struct DirectStatsLog {
+    os_log_t log;
+    bool echo;
+};
+
+void directStatsLogLine(void* context, const char* line, size_t)
+{
+    const auto& sink = *static_cast<const DirectStatsLog*>(context);
+    os_log(sink.log, "%{public}s", line);
+    if (sink.echo)
+        std::fprintf(stderr, "%s\n", line);
+}
+} // namespace
+
+// The block as text, '\n' after each line; snprintf's return convention.
+extern "C" int piano_direct_stats_format(char* out, size_t size)
+{
+    DirectStatsText text{out, size, 0};
+    directStatsLines(directStatsCopyLine, &text);
+    return int(std::min<size_t>(text.total, INT_MAX));
 }
 
 extern "C" uint64_t piano_direct_stats_dumps(void)
@@ -278,35 +307,19 @@ extern "C" uint64_t piano_direct_stats_dumps(void)
     return gDirectStatsDumps.load(std::memory_order_relaxed);
 }
 
-// One dump: the groups above through the end line, then the 10 s cadence's lines as they stand now.
-static void directStatsDump()
+// One dump: the block, logged line by line as it is formatted (nothing to allocate for the
+// block), then the 10 s cadence's lines as they stand now. Nothing escapes into libdispatch.
+static void directStatsDump() noexcept
 {
     gDirectStatsDumps.fetch_add(1, std::memory_order_relaxed);
     static os_log_t log = os_log_create("com.unixnu.piano.direct", "stats");
-    // Counters move between the sizing call and the fill: grow until the whole block fits.
-    std::vector<char> block(4096);
-    for (;;) {
-        const int length = piano_direct_stats_format(block.data(), block.size());
-        if (length <= 0)
-            return;
-        if (size_t(length) < block.size())
-            break;
-        block.resize(size_t(length) + 512);
+    DirectStatsLog sink{log, gDirectDeviceState && gDirectDeviceState->statsEnabled};
+    directStatsLines(directStatsLogLine, &sink);
+    try {
+        if (gDirectDeviceState && gDirectDeviceState->backend && gDirectDeviceState->backend->render)
+            directLogBatchStatsLines(render::unwrap(gDirectDeviceState->backend->render), log);
+    } catch (...) {
     }
-    const bool echo = gDirectDeviceState && gDirectDeviceState->statsEnabled;
-    for (char* line = block.data(); *line;) {
-        char* end = std::strchr(line, '\n');
-        if (end)
-            *end = '\0';
-        os_log(log, "%{public}s", line);
-        if (echo)
-            std::fprintf(stderr, "%s\n", line);
-        if (!end)
-            break;
-        line = end + 1;
-    }
-    if (gDirectDeviceState && gDirectDeviceState->backend && gDirectDeviceState->backend->render)
-        directLogBatchStatsLines(render::unwrap(gDirectDeviceState->backend->render), log);
 }
 
 // Once per process, when the device opens: `notifyutil -p com.unixnu.piano.direct.stats` (or

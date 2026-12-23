@@ -104,7 +104,7 @@ def summary(dump):
     for queue in dump["queues"]:
         total = queue.get("total_us", [0, 0, 0, 0])
         gpu = queue.get("gpu_us", [0, 0, 0, 0])
-        out.append(f"  queue {queue['queue']} {queue['label']}: records {queue['records']} dropped {queue['dropped']}"
+        out.append(f"  queue {queue['queue']}: records {queue['records']} dropped {queue['dropped']}"
                    f" total_us p50 {total[0]} p99 {total[2]} gpu_us p50 {gpu[0]} p99 {gpu[2]}"
                    f" late_scheduled {queue['scheduled_after_gpu_done']}")
     schedule = dump["groups"].get("schedule")

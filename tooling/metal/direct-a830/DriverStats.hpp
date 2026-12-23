@@ -6,13 +6,29 @@
 // relaxed atomic add (a CAS loop only for a new maximum); none takes a lock, and none
 // sits on the per-draw path.
 
+#include <atomic>
 #include <cstdint>
 
 namespace piano::a830::driver_stats {
 
-// Kernel jobs PianoA830 accepted through SubmitJob (render, blit and compute alike).
+// Kernel jobs PianoA830 accepted through SubmitPins (render, blit and compute alike), process-wide.
 void note_submit_job() noexcept;
 uint64_t submit_jobs() noexcept;
+
+// While a JobAttribution is open on a thread, each job that thread submits is also added to its
+// counter: the frontend opens one around a command buffer's run on the device worker, so jobs
+// other threads submit meanwhile (a caller's synchronous replaceRegion / getBytes) are not its.
+// Scopes nest; the innermost one counts.
+class JobAttribution {
+public:
+    explicit JobAttribution(std::atomic<uint32_t>& counter) noexcept;
+    ~JobAttribution();
+    JobAttribution(const JobAttribution&) = delete;
+    JobAttribution& operator=(const JobAttribution&) = delete;
+
+private:
+    std::atomic<uint32_t>* previous_;
+};
 
 // CPU copies by cause (W-108). The causes the frontend names are whole transfer_texture
 // calls; staging is the engine's own CPU half of a UBWC transfer (rows to or from the
