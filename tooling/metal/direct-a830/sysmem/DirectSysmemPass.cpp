@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <bit>
 #include <initializer_list>
+#include <optional>
+#include <tuple>
 
 namespace piano::a830::sysmem {
 namespace {
@@ -653,6 +655,112 @@ CommandStream copy_colors(std::span<const ColorCopy> copies, uint32_t gmem_capac
     if (out.full())
         return {BuildError::CommandTooLarge, {}};
     return result;
+}
+
+std::vector<CommandStream> copy_linear(const LinearCopy& copy, uint32_t gmem_capacity)
+{
+    std::vector<CommandStream> streams;
+    const auto refuse = [&](BuildError error) {
+        streams.assign(1, CommandStream{error, {}});
+        return streams;
+    };
+    const auto carve = cache_layout(gmem_capacity);
+    if (!carve)
+        return refuse(BuildError::InsufficientGmem);
+    if (!copy.width_bytes || !copy.height)
+        return refuse(BuildError::InvalidSurface);
+    // Both sides must hold every byte of the rectangle, and nothing more is touched.
+    const auto covered = [&](GpuRange range, uint32_t pitch) {
+        const uint64_t last = uint64_t(copy.y + copy.height - 1) * pitch + copy.x_bytes + copy.width_bytes;
+        return range.iova && range.iova < va_limit && range.bytes <= va_limit - range.iova &&
+               (copy.height == 1 || pitch >= copy.x_bytes + copy.width_bytes) && last <= range.bytes;
+    };
+    if (!covered(copy.source, copy.source_pitch) || !covered(copy.destination, copy.destination_pitch) ||
+        (copy.source.iova < copy.destination.iova + copy.destination.bytes &&
+         copy.destination.iova < copy.source.iova + copy.source.bytes))
+        return refuse(BuildError::InvalidSurface);
+
+    // The widest raw element that divides every address and length (tu copy_format by cpp).
+    const bool whole = copy.source.iova % 64 == 0 && copy.destination.iova % 64 == 0 &&
+                       copy.source_pitch % 64 == 0 && copy.destination_pitch % 64 == 0;
+    uint64_t bits = copy.source.iova | copy.destination.iova | copy.x_bytes | copy.width_bytes | 16;
+    if (copy.y + copy.height > 1)
+        bits |= copy.source_pitch | copy.destination_pitch;
+    const uint32_t element = uint32_t(bits & (~bits + 1));
+    const auto& format = tex::format_info(element == 1 ? tex::Format::r8_uint : element == 2 ? tex::Format::r16_uint :
+                                          element == 4 ? tex::Format::r32_uint : element == 8 ? tex::Format::rg32_uint :
+                                          tex::Format::rgba32_uint);
+    const auto ifmt = element == 1 ? R2D_INT8 : element == 2 ? R2D_INT16 : R2D_INT32;
+    const auto fmt = a6xx_format(format.hw_format);
+    const auto swap = a3xx_color_swap(format.swap);
+    // A blit addresses at most max_extent elements per axis, from a 64-byte aligned base.
+    const uint32_t strip_bytes = (max_extent - 64 / element) * element;
+    const uint32_t rows_per_blit = whole ? max_extent : 1;
+    constexpr size_t blits_per_stream = 4096;
+
+    std::optional<Writer> out;
+    size_t blits = 0;
+    const auto open = [&] {
+        auto& stream = streams.emplace_back();
+        out.emplace(stream.words, max_pm4_ib_words);
+        disable_binning(*out);
+        stream.thread_select_words = stream.words.size();
+        begin_pass(*out, *carve);
+        out->reg(A6XX_RB_A2D_PIXEL_CNTL(.pixel_op = PIXEL_OP_DISABLED));
+        out->reg(A6XX_RB_A2D_BLT_CNTL(.color_format = fmt, .mask = 15, .ifmt = ifmt));
+        out->reg(GRAS_A2D_BLT_CNTL(A8XX, .color_format = fmt, .mask = 15, .ifmt = ifmt));
+        out->reg(TPL1_A2D_BLT_CNTL(A8XX, .type = A6XX_TEX_2D));
+        out->reg(SP_A2D_OUTPUT_INFO(A8XX, .ifmt_type = OUTPUT_IFMT_2D_UINT, .color_format = fmt, .mask = 15));
+        out->reg(TPL1_A2D_SRC_TEXTURE_INFO(A8XX, .color_format = fmt, .tile_mode = TILE6_LINEAR, .color_swap = swap,
+                                           .unk20 = true, .unk22 = true));
+        out->reg(A6XX_RB_A2D_DEST_BUFFER_INFO(.color_format = fmt, .tile_mode = TILE6_LINEAR, .color_swap = swap));
+        out->registers(__TPL1_A2D_SRC_TEXTURE_FLAG_BASE<A8XX>({}).reg, {0, 0, 0});
+        out->registers(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, {0, 0, 0});
+    };
+    const auto close = [&] {
+        out->event(CCU_RESOLVE_CLEAN);
+        end_pass(*out);
+        const bool full = out->full();
+        out.reset();
+        blits = 0;
+        return !full;
+    };
+    for (uint32_t row = 0; row < copy.height; row += rows_per_blit) {
+        const uint32_t rows = std::min(rows_per_blit, copy.height - row);
+        for (uint32_t done = 0; done < copy.width_bytes; done += strip_bytes) {
+            const uint32_t bytes = std::min(strip_bytes, copy.width_bytes - done);
+            const uint64_t offset_bytes = copy.x_bytes + done;
+            const uint32_t columns = bytes / element;
+            // Each side's rows start at a 64-byte boundary; the column keeps the remainder.
+            const auto side = [&](GpuRange range, uint32_t pitch) {
+                const uint64_t start = range.iova + uint64_t(copy.y + row) * pitch + offset_bytes;
+                const uint32_t x = uint32_t(start % 64) / element;
+                const uint32_t line = whole ? pitch : uint32_t((uint64_t(x + columns) * element + 63) & ~uint64_t(63));
+                return std::tuple{start - start % 64, x, line};
+            };
+            const auto [src, sx, src_pitch] = side(copy.source, copy.source_pitch);
+            const auto [dst, dx, dst_pitch] = side(copy.destination, copy.destination_pitch);
+            if (!out)
+                open();
+            out->reg(GRAS_A2D_DEST_TL(A8XX, .x = dx, .y = 0));
+            out->reg(GRAS_A2D_DEST_BR(A8XX, .x = dx + columns - 1, .y = rows - 1));
+            out->reg(GRAS_A2D_SRC_XMIN(A8XX, int32_t(sx)));
+            out->reg(GRAS_A2D_SRC_XMAX(A8XX, int32_t(sx + columns - 1)));
+            out->reg(GRAS_A2D_SRC_YMIN(A8XX, 0));
+            out->reg(GRAS_A2D_SRC_YMAX(A8XX, int32_t(rows - 1)));
+            out->reg(TPL1_A2D_SRC_TEXTURE_SIZE(A8XX, .width = sx + columns, .height = rows));
+            out->registers(__TPL1_A2D_SRC_TEXTURE_BASE<A8XX>({}).reg, {lo(src), hi(src)});
+            out->reg(TPL1_A2D_SRC_TEXTURE_PITCH(A8XX, .pitch = src_pitch));
+            out->registers(REG_A6XX_RB_A2D_DEST_BUFFER_BASE, {lo(dst), hi(dst)});
+            out->reg(A6XX_RB_A2D_DEST_BUFFER_PITCH(dst_pitch));
+            out->packet(CP_BLIT, {CP_BLIT_0_OP(BLIT_OP_SCALE)});
+            if (++blits == blits_per_stream && !close())
+                return refuse(BuildError::CommandTooLarge);
+        }
+    }
+    if (out && !close())
+        return refuse(BuildError::CommandTooLarge);
+    return streams;
 }
 
 } // namespace piano::a830::sysmem

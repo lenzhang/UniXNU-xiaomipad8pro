@@ -94,4 +94,17 @@ inline CommandStream copy_color(const tiler::Surface& source, tiler::Rect src,
     return copy_colors(std::span(&copy, 1), gmem_capacity);
 }
 
+// A rectangle of raw bytes between two non-overlapping linear allocations, at the same row and
+// byte column in both: rows y .. y + height - 1, bytes x_bytes .. x_bytes + width_bytes - 1 of each
+// row. The 2D engine copies it bit for bit (an integer format of the widest element that divides
+// every address, pitch and length) and writes no byte outside it, unlike the tile engine's 16x4
+// event window. A side whose base or pitch is not a multiple of 64 bytes is copied one row per
+// blit from the 64-byte boundary below each row. Long copies take several IBs, in order.
+struct LinearCopy {
+    tiler::GpuRange source, destination; // Row 0, byte 0 of each side.
+    uint32_t source_pitch = 0, destination_pitch = 0;
+    uint32_t x_bytes = 0, y = 0, width_bytes = 0, height = 0;
+};
+std::vector<CommandStream> copy_linear(const LinearCopy& copy, uint32_t gmem_capacity);
+
 } // namespace piano::a830::sysmem
