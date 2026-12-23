@@ -1,0 +1,94 @@
+{
+  "name": "PianoAne",
+  "bundle": "com.unixnu.driver.PianoAne",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/PianoAne/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.iokit.IOSurface": "1.0",
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0"
+  },
+  "personalities": {
+    "ANEDriver": {
+      "CFBundleIdentifier": "com.unixnu.driver.PianoAne",
+      "IOClass": "ANEDriver",
+      "IOProviderClass": "IOResources",
+      "IOResourceMatch": "IOKit",
+      "IOMatchCategory": "ANEDriver",
+      "IOUserClientClass": "H11ANEInUserClient"
+    },
+    "H11ANEIn": {
+      "CFBundleIdentifier": "com.unixnu.driver.PianoAne",
+      "IOClass": "H11ANEIn",
+      "IOProviderClass": "IOResources",
+      "IOResourceMatch": "IOKit",
+      "IOMatchCategory": "H11ANEIn",
+      "IOUserClientClass": "H11ANEInUserClient"
+    },
+    "PianoAneControl": {
+      "CFBundleIdentifier": "com.unixnu.driver.PianoAne",
+      "IOClass": "PianoAneControl",
+      "IOProviderClass": "IOResources",
+      "IOResourceMatch": "IOKit",
+      "IOMatchCategory": "PianoAneControl",
+      "IOUserClientClass": "PianoAneControlUserClient"
+    }
+  },
+  "vtable": {
+    "class": "ANEDriver",
+    "base": "IOService",
+    "base_kext": "com.apple.kernel",
+    "slots": 272,
+    "check_pac": true
+  },
+  "extra_vtables": [
+    {
+      "class": "H11ANEIn",
+      "base": "IOService",
+      "base_kext": "com.apple.kernel",
+      "slots": 272,
+      "check_pac": true
+    },
+    {
+      "class": "H11ANEInUserClient",
+      "base": "IOUserClient",
+      "base_kext": "com.apple.kernel",
+      "slots": 306,
+      "check_pac": true
+    },
+    {
+      "class": "H11ANEInDirectPathClient",
+      "base": "IOUserClient",
+      "base_kext": "com.apple.kernel",
+      "slots": 306,
+      "check_pac": true
+    },
+    {
+      "class": "H1xANELoadBalancerDirectPathClient",
+      "base": "IOUserClient",
+      "base_kext": "com.apple.kernel",
+      "slots": 306,
+      "check_pac": true
+    },
+    {
+      "class": "PianoAneControl",
+      "base": "IOService",
+      "base_kext": "com.apple.kernel",
+      "slots": 272,
+      "check_pac": true
+    },
+    {
+      "class": "PianoAneControlUserClient",
+      "base": "IOUserClient",
+      "base_kext": "com.apple.kernel",
+      "slots": 306,
+      "check_pac": true
+    }
+  ]
+}

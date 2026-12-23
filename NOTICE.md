@@ -84,6 +84,7 @@ Every directory with an `UPSTREAM` provenance file:
 | `package/PianoA830/adreno830/` | MIT | Shad0w23333/Adreno830 `1a1321056ffc5428ae925f4680093718b46ca7c2` (137 files byte-equal; GPL drivers read as the specification only, nothing copied) |
 | `package/PianoA830/kits/AdrenoPM4/` | MIT | UniXNU/AdrenoPM4 `282606b528b2595bc4274ea7490b62b323f35a5f` |
 | `package/PianoA830/kits/ArmSmmu4K/` | MIT | UniXNU/ArmSmmu4K `3ba92451bd44bb742d11758fbfcd3a446ecad685` |
+| `package/PianoAne/` | BSD-2-Clause-Patent | our own code; the service layout follows this repository's own prototype `0ccaedef30eee3c5f6422ed00c1cdf5082e9457b`; interoperability constants are our own measurements |
 | `package/PianoAudio/` | GPL-2.0-or-later | our own code (takes from this repository's `package/PianoWifi` only) |
 | `package/PianoAuto/` | GPL-2.0-or-later | our own code; nothing copied from elsewhere |
 | `package/PianoBacklight/` | GPL-2.0-or-later | our own code; design follows UniXNU-sheng `00ba90984e831e4c6ce30ec3d8a56e6434e9f1af` |
