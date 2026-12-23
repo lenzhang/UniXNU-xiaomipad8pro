@@ -469,7 +469,7 @@ void profiler()
         require(read_file(d + "/piano-gpu-profile.probe.r1.txt").find("status=refused ioreturn=0xe00002e2 refused=" +
                                                                        std::string(perf::counters[2].name) + ":4") !=
                     std::string::npos, "the refusal names the counter and its status");
-        kernel->refuse_call = 1;
+        kernel->refuse_call = kernel->gets + 1;   // the second Get of the next attempt
         kernel->refuse_entry = 0;
         write_trigger(d, "token=r2\n");
         p.poll_now_for_test();
