@@ -54,6 +54,12 @@
 //    group here; whoever wires the stream together emits them once.
 //  * Everything is for viewport 0 and a (0, 0) window offset; the GMEM tile
 //    engine re-bases scissor and viewport for its bins.
+//  * Points: the rasterizer group writes GRAS_SU_POINT_MINMAX and
+//    GRAS_SU_POINT_SIZE, as Turnip's tu6_emit_rast does. Never written, both
+//    read zero and every point clamps to size 0 and draws nothing. MIN and
+//    the size of a point whose vertex shader exports none are Turnip's
+//    (1/16 and 1.0); MAX is kMaxPointSize, the device's maxPointSize, where
+//    Turnip clamps to its own pointSizeRange (4092).
 
 #include <array>
 #include <cstdint>
@@ -67,6 +73,8 @@ namespace piano::a830::rop {
 
 inline constexpr uint32_t kMaxRenderSize = 1u << 14;   // MAX_VIEWPORT_SIZE, Turnip's maxViewportDimensions
 inline constexpr uint32_t kMaxColorAttachments = 8;    // MAX_RTS
+// The largest point: GRAS_SU_POINT_MINMAX.MAX and the device's maxPointSize.
+inline constexpr float kMaxPointSize = 511.0f;
 
 // Metal enumerations. The values are the NS_ENUM values of the SDK headers
 // (MTLDepthStencil.h, MTLRenderCommandEncoder.h, MTLRenderPipeline.h,
@@ -264,7 +272,7 @@ FormatInfo format_info(PixelFormat format);
 const char* format_name(PixelFormat format);
 
 enum RopGroup : uint32_t {
-    kRopRasterizer = 1u << 0,     // GRAS_SU_CNTL, GRAS_CL_CNTL, polygon mode, bias, MSAA
+    kRopRasterizer = 1u << 0,     // GRAS_SU_CNTL, GRAS_CL_CNTL, polygon mode, bias, MSAA, point size
     kRopViewport = 1u << 1,       // GRAS_CL_VIEWPORT, viewport scissor, z clamps, guardband
     kRopScissor = 1u << 2,        // GRAS_SC_SCREEN_SCISSOR
     kRopDepthStencil = 1u << 3,   // RB_DEPTH_CNTL, RB_STENCIL_CNTL, masks, depth plane
@@ -341,6 +349,10 @@ struct RopRegisters {
     float offset_offset = 0.0f;
     float offset_clamp = 0.0f;
     HwSamples samples = HwSamples::One;
+    // GRAS_SU_POINT_MINMAX and GRAS_SU_POINT_SIZE, in pixels
+    float point_size_min = 0.0f;
+    float point_size_max = 0.0f;
+    float point_size = 0.0f;
     // GRAS_CL_VIEWPORT[0], GRAS_CL_VIEWPORT_ZCLAMP[0], RB_VIEWPORT_ZCLAMP_[MIN,MAX][0]
     float x_offset = 0.0f;
     float x_scale = 0.0f;
@@ -455,5 +467,24 @@ struct SimTriangle {
 // Viewport-transforms the three vertices and applies the winding rule.
 SimTriangle simulate_rop_triangle(const RopRegisters& registers,
                                   const std::array<SimPoint, 3>& vertices);
+
+// One point primitive: its size is the vertex shader's exported size, or
+// GRAS_SU_POINT_SIZE when the shader exports none, clamped to
+// GRAS_SU_POINT_MINMAX. The square of that side centred on the viewport
+// transform of the vertex covers each pixel whose centre lies in
+// [centre - size / 2, centre + size / 2) on both axes; both scissors cut it.
+struct SimPointCoverage {
+    double size = 0.0;                     // after the clamp
+    HwScissor pixels{1, 1, 0, 0};          // inclusive; left > right when nothing is covered
+    uint64_t count() const
+    {
+        return pixels.left > pixels.right || pixels.top > pixels.bottom ? 0 :
+            uint64_t(pixels.right - pixels.left + 1) * uint64_t(pixels.bottom - pixels.top + 1);
+    }
+};
+
+// `exported_size` < 0 stands for a vertex shader without a point size output.
+SimPointCoverage simulate_rop_point(const RopRegisters& registers, const SimPoint& vertex,
+                                    float exported_size);
 
 } // namespace piano::a830::rop

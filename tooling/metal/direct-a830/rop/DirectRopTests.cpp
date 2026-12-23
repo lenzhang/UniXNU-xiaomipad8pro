@@ -133,6 +133,9 @@ const LayoutRow kLayout[] = {
     ROW("GRAS_SU_CNTL.LINEHALFWIDTH", "LINEHALFWIDTH", 0x8209, 3, 8),
     ROW("GRAS_SU_CNTL.POLY_OFFSET", "POLY_OFFSET", 0x8209, 11, 1),
     ROW("GRAS_SU_CNTL.LINE_MODE", "LINE_MODE", 0x8209, 13, 1),
+    ROW("GRAS_SU_POINT_MINMAX.MIN", "MIN", 0x820a, 0, 16),
+    ROW("GRAS_SU_POINT_MINMAX.MAX", "MAX", 0x820a, 16, 16),
+    ROW("GRAS_SU_POINT_SIZE", nullptr, 0x820b, 0, 0),
     ROW("GRAS_RAST_CNTL.MODE", "MODE", 0x8211, 0, 2),
     ROW("VPC_PS_RAST_CNTL.MODE", "MODE", 0x9306, 0, 2),
     ROW("VPC_RAST_CNTL.MODE", "MODE", 0x930e, 0, 2),
@@ -621,13 +624,13 @@ void test_stream_layout()
 {
     const RopState s = plain_state();
     const Checked c = checked(s);
-    same(c.stream.words.size(), 110u, "stream dwords");
-    same(c.stream.plan.size(), 39u, "stream packets");
+    same(c.stream.words.size(), 113u, "stream dwords");
+    same(c.stream.plan.size(), 40u, "stream packets");
     struct Group {
         uint32_t bit;
         size_t dwords;
     };
-    const Group groups[] = {{kRopRasterizer, 22}, {kRopViewport, 19}, {kRopScissor, 3},
+    const Group groups[] = {{kRopRasterizer, 25}, {kRopViewport, 19}, {kRopScissor, 3},
                             {kRopDepthStencil, 18}, {kRopStencilReference, 2}, {kRopBlend, 41},
                             {kRopBlendColor, 5}};
     size_t at = 0;
@@ -651,12 +654,12 @@ void test_stream_layout()
     // Hand-reckoned headers of the first packet of each group: each parity
     // bit completes an odd population of its field.
     same(c.stream.words[0], 0x48820901u, "GRAS_SU_CNTL header");
-    same(c.stream.words[22], 0x4082d086u, "GRAS_CL_VIEWPORT header");
-    same(c.stream.words[41], 0x40824002u, "GRAS_SC_SCREEN_SCISSOR header");
-    same(c.stream.words[44], 0x48887101u, "RB_DEPTH_CNTL header");
-    same(c.stream.words[62], 0x48888701u, "RB_STENCIL_REF_CNTL header");
-    same(c.stream.words[90], 0x40a98901u, "SP_BLEND_CNTL header");
-    same(c.stream.words[105], 0x48886004u, "RB_BLEND_CONSTANT_RED header");
+    same(c.stream.words[25], 0x4082d086u, "GRAS_CL_VIEWPORT header");
+    same(c.stream.words[44], 0x40824002u, "GRAS_SC_SCREEN_SCISSOR header");
+    same(c.stream.words[47], 0x48887101u, "RB_DEPTH_CNTL header");
+    same(c.stream.words[65], 0x48888701u, "RB_STENCIL_REF_CNTL header");
+    same(c.stream.words[93], 0x40a98901u, "SP_BLEND_CNTL header");
+    same(c.stream.words[108], 0x48886004u, "RB_BLEND_CONSTANT_RED header");
 }
 
 void test_group_selection()
@@ -665,7 +668,7 @@ void test_group_selection()
     // Every subset of the seven groups is a prefix-free concatenation in
     // RopGroup order and validates alone.
     const Checked all = checked(s);
-    const size_t offsets[] = {0, 22, 41, 44, 62, 64, 105, 110};
+    const size_t offsets[] = {0, 25, 44, 47, 65, 67, 108, 113};
     const uint32_t bits[] = {kRopRasterizer, kRopViewport, kRopScissor, kRopDepthStencil,
                              kRopStencilReference, kRopBlend, kRopBlendColor};
     for (uint32_t mask = 0; mask < 128; ++mask) {
@@ -1316,6 +1319,65 @@ void test_rasterizer()
     c = checked(s, kRopRasterizer);
     same(c.stream.bits("GRAS_SU_CNTL.POLY_OFFSET"), 0u, "bias disabled");
     same(c.stream.bits("GRAS_SU_POLY_OFFSET_SCALE"), as_bits(1.5f), "slope scale kept");
+}
+
+// Points: the rasterizer group carries Turnip's point clamp and size in the
+// binning pass's group set and the rendering pass's, and a point covers the
+// square of its clamped size, cut at the viewport's edge. A stream without
+// the pair is the reset state: every point clamps to size 0 and draws nothing.
+void test_points()
+{
+    const RopState s = plain_state();
+    const uint32_t binning = kRopRasterizer | kRopViewport | kRopScissor | kRopDepthStencil;
+    for (const uint32_t groups : {binning, uint32_t(kRopAllGroups)}) {
+        const Checked c = checked(s, groups);
+        same(c.stream.bits("GRAS_SU_POINT_MINMAX.MIN"), 1u, "MIN: 1/16 pixel");
+        same(c.stream.bits("GRAS_SU_POINT_MINMAX.MAX"), 511u * 16u, "MAX: maxPointSize");
+        same(c.stream.bits("GRAS_SU_POINT_SIZE"), 16u, "size without an export: one pixel");
+        same(c.registers.point_size_min, 0.0625f, "decoded MIN");
+        same(c.registers.point_size_max, kMaxPointSize, "decoded MAX");
+        same(c.registers.point_size, 1.0f, "decoded size");
+        // Window position (x, y) of plain_state's 1920 x 1080 viewport.
+        const auto at = [](double x, double y) {
+            return SimPoint{x / 1920.0 * 2.0 - 1.0, 1.0 - y / 1080.0 * 2.0, 0.5, 1.0};
+        };
+        struct Case {
+            double x, y;
+            float size;              // < 0: the vertex shader exports no size
+            HwScissor pixels;
+            uint64_t count;
+            const char* what;
+        };
+        const Case cases[] = {
+            {100.5, 200.5, 1.0f, {100, 200, 100, 200}, 1, "size 1 covers its pixel"},
+            {100.5, 200.5, -1.0f, {100, 200, 100, 200}, 1, "no size export: GRAS_SU_POINT_SIZE"},
+            {100.0, 200.0, 4.0f, {98, 198, 101, 201}, 16, "size 4 covers 4 x 4"},
+            {0.0, 0.0, 4.0f, {0, 0, 1, 1}, 4, "top-left corner: the scissor cuts the square"},
+            {1920.0, 1080.0, 4.0f, {1918, 1078, 1919, 1079}, 4, "bottom-right corner"},
+            {0.0, 540.5, 3.0f, {0, 539, 0, 541}, 3, "left edge, odd size"},
+            {960.5, 540.5, 600.0f, {705, 285, 1215, 795}, 511u * 511u, "600 clamps to 511"},
+        };
+        for (const Case& item : cases) {
+            const SimPointCoverage point = simulate_rop_point(c.registers, at(item.x, item.y), item.size);
+            same(point.count(), item.count, item.what);
+            same(point.pixels.left, item.pixels.left, item.what);
+            same(point.pixels.top, item.pixels.top, item.what);
+            same(point.pixels.right, item.pixels.right, item.what);
+            same(point.pixels.bottom, item.pixels.bottom, item.what);
+        }
+        same(simulate_rop_point(c.registers, at(-3.0, 540.5), 4.0f).count(), uint64_t(0),
+             "a point wholly left of the viewport");
+        RopRegisters reset = c.registers;
+        reset.point_size_min = reset.point_size_max = reset.point_size = 0.0f;
+        same(simulate_rop_point(reset, at(100.5, 200.5), 4.0f).count(), uint64_t(0),
+             "reset point registers draw nothing");
+    }
+    // The pair is rasterizer state: no other group writes it.
+    for (const uint32_t group : {kRopViewport, kRopScissor, kRopDepthStencil, kRopStencilReference,
+                                 kRopBlend, kRopBlendColor}) {
+        const Checked c = checked(s, group);
+        same(c.registers.point_size_max, 0.0f, "point MAX outside the rasterizer group");
+    }
 }
 
 // Clip drops what lies outside the viewport depth range, Clamp keeps it
@@ -1976,8 +2038,8 @@ void test_stream_mutations()
     mutant("a PKT7 header", "not PKT4", base, [&](auto& w) { w[0] = kit7; });
     mutant("truncated stream", "truncated", base, [&](auto& w) { w.pop_back(); });
     mutant("empty packet", "empty", base, [&](auto& w) { w[0] = 0x48820980u; });
-    mutant("register one past GRAS_SU_CNTL", "outside the ROP profile", base, [&](auto& w) {
-        w[header_index(base, 0x8209)] = kit_header(0x820a, 1);
+    mutant("register one past GRAS_SU_POINT_SIZE", "outside the ROP profile", base, [&](auto& w) {
+        w[header_index(base, 0x8209)] = kit_header(0x820c, 1);
     });
     mutant("render target buffer info", "outside the ROP profile", base, [&](auto& w) {
         w[header_index(base, 0x8820)] = kit_header(0x8822, 2);
@@ -1986,6 +2048,12 @@ void test_stream_mutations()
            [&](auto& w) { set(w, 0x8209, get(0x8209) | 0x1000u); });
     mutant("GRAS_SU_CNTL multiview", "bits outside", base,
            [&](auto& w) { set(w, 0x8209, get(0x8209) | 0x20000u); });
+    mutant("point size range at reset", "clamps every point to nothing", base,
+           [&](auto& w) { set(w, 0x820a, 0); });
+    mutant("point MIN above MAX", "clamps every point to nothing", base,
+           [&](auto& w) { set(w, 0x820a, 0x00010002u); });
+    mutant("point size past 16 bits", "bits outside", base,
+           [&](auto& w) { set(w, 0x820b, 0x10010u); });
     mutant("depth bounds test", "bits outside", base,
            [&](auto& w) { set(w, 0x8871, get(0x8871) | 0x80u); });
     mutant("depth clamp off", "depth clamp", base,
@@ -2094,6 +2162,8 @@ void test_stream_mutations()
     benign("another stencil reference", [&](auto& w) { set(w, 0x8887, 0); });
     benign("another guardband", [&](auto& w) { set(w, 0x8205, 0x8080u); });
     benign("another depth bias", [&](auto& w) { set(w, 0x808a, as_bits(2.0f)); });
+    benign("another point size", [&](auto& w) { set(w, 0x820b, 32); });
+    benign("another point MAX", [&](auto& w) { set(w, 0x820a, 0xffc00001u); });
 }
 
 // Every single-bit flip of a full stream: the full validator refuses all of
@@ -2226,6 +2296,7 @@ const Test kTests[] = {
     {"stencil pixels", test_stencil_pixels},
     {"depth plane", test_depth_plane},
     {"rasterizer and winding", test_rasterizer},
+    {"points", test_points},
     {"depth clip", test_depth_clip},
     {"multisampling", test_msaa},
     {"blend table", test_blend_table},
