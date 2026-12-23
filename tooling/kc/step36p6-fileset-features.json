@@ -12,7 +12,7 @@
     "section": ["__TEXT_EXEC", "__text"],
     "symbols": [
       "__ZN18NativeAdrenoSubmit16retireRangeSinceEjjjjPbPj",
-      "__ZN19AGXDeviceUserClient6submitEjPKvmPvmP25NativeAdrenoSubmitRefusal"
+      "__ZN19AGXDeviceUserClient6submitEjPKvmPvmP25NativeAdrenoSubmitRefusalP20NativeAdrenoPinTable"
     ]
   },
   "VideoToolbox encoder host identity": {
