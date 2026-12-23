@@ -65,16 +65,17 @@ fragment float4 fs_layer(VOutLayer in [[stage_in]])
     return in.color;
 }
 
-// A fragment function with a side effect: every invocation counts.
-fragment float4 fs_count(VOut in [[stage_in]], device atomic_uint* counter [[buffer(0)]])
+// A fragment function with a side effect: it marks its pixel in a buffer (a plain store; the Direct compiler
+// has no graphics-stage buffer atomics).
+fragment float4 fs_mark(VOut in [[stage_in]], device uint* marks [[buffer(0)]])
 {
-    atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
+    marks[uint(in.position.y) * 16u + uint(in.position.x)] = 1u;
     return in.color;
 }
 
-[[early_fragment_tests]] fragment float4 fs_count_early(VOut in [[stage_in]], device atomic_uint* counter [[buffer(0)]])
+[[early_fragment_tests]] fragment float4 fs_mark_early(VOut in [[stage_in]], device uint* marks [[buffer(0)]])
 {
-    atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
+    marks[uint(in.position.y) * 16u + uint(in.position.x)] = 1u;
     return in.color;
 }
 

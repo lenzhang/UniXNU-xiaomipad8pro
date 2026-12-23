@@ -25,21 +25,21 @@ rm=sysmem mtlfrag mode=unspec red=256 want=256 px=255,0,0,255 result=OK
 rm=auto mtlfrag mode=unspec-mask red=256 want=256 px=255,0,0,255 result=OK
 rm=gmem mtlfrag mode=unspec-mask red=256 want=256 px=255,0,0,255 result=OK
 rm=sysmem mtlfrag mode=unspec-mask red=256 want=256 px=255,0,0,255 result=OK
-rm=auto mtlfrag mode=late-depth invocations=256 red=0 result=OK
-rm=gmem mtlfrag mode=late-depth invocations=256 red=0 result=OK
-rm=sysmem mtlfrag mode=late-depth invocations=256 red=0 result=OK
-rm=auto mtlfrag mode=pass-depth invocations=256 red=256 result=OK
-rm=gmem mtlfrag mode=pass-depth invocations=256 red=256 result=OK
-rm=sysmem mtlfrag mode=pass-depth invocations=256 red=256 result=OK
-rm=auto mtlfrag mode=late-stencil invocations=256 red=0 result=OK
-rm=gmem mtlfrag mode=late-stencil invocations=256 red=0 result=OK
-rm=sysmem mtlfrag mode=late-stencil invocations=256 red=0 result=OK
-rm=auto mtlfrag mode=eft-depth invocations=0 red=0 result=OK
-rm=gmem mtlfrag mode=eft-depth invocations=0 red=0 result=OK
-rm=sysmem mtlfrag mode=eft-depth invocations=0 red=0 result=OK
-rm=auto mtlfrag mode=eft-stencil invocations=0 red=0 result=OK
-rm=gmem mtlfrag mode=eft-stencil invocations=0 red=0 result=OK
-rm=sysmem mtlfrag mode=eft-stencil invocations=0 red=0 result=OK
+rm=auto mtlfrag mode=late-depth marked=256 red=0 result=OK
+rm=gmem mtlfrag mode=late-depth marked=256 red=0 result=OK
+rm=sysmem mtlfrag mode=late-depth marked=256 red=0 result=OK
+rm=auto mtlfrag mode=pass-depth marked=256 red=256 result=OK
+rm=gmem mtlfrag mode=pass-depth marked=256 red=256 result=OK
+rm=sysmem mtlfrag mode=pass-depth marked=256 red=256 result=OK
+rm=auto mtlfrag mode=late-stencil marked=256 red=0 result=OK
+rm=gmem mtlfrag mode=late-stencil marked=256 red=0 result=OK
+rm=sysmem mtlfrag mode=late-stencil marked=256 red=0 result=OK
+rm=auto mtlfrag mode=eft-depth marked=0 red=0 result=OK
+rm=gmem mtlfrag mode=eft-depth marked=0 red=0 result=OK
+rm=sysmem mtlfrag mode=eft-depth marked=0 red=0 result=OK
+rm=auto mtlfrag mode=eft-stencil marked=0 red=0 result=OK
+rm=gmem mtlfrag mode=eft-stencil marked=0 red=0 result=OK
+rm=sysmem mtlfrag mode=eft-stencil marked=0 red=0 result=OK
 rm=auto mtlfrag mode=discard depth_written=128 depth_kept=128 depth_other=0 red=128 result=OK
 rm=gmem mtlfrag mode=discard depth_written=128 depth_kept=128 depth_other=0 red=128 result=OK
 rm=sysmem mtlfrag mode=discard depth_written=128 depth_kept=128 depth_other=0 red=128 result=OK
@@ -73,8 +73,8 @@ rm=sysmem mtlfrag mode=nan-blend red=256 want=256 result=OK
 rm=auto mtlfrag mode=nan-bias red=256 want=256 result=OK
 rm=gmem mtlfrag mode=nan-bias red=256 want=256 result=OK
 rm=sysmem mtlfrag mode=nan-bias red=256 want=256 result=OK
-rm=auto mtlfrag mode=msaa-sidefx invoked=yes red=256 want=256 result=OK
-rm=gmem mtlfrag mode=msaa-sidefx invoked=yes red=256 want=256 result=OK
+rm=auto mtlfrag mode=msaa-sidefx marked=128 red=256 want=256 result=OK
+rm=gmem mtlfrag mode=msaa-sidefx marked=128 red=256 want=256 result=OK
 rm=auto mtlfrag mode=clear-rgba8 st=private v=clear cleared=ffff0000 drawn=- bad=0 result=OK
 rm=auto mtlfrag mode=clear-rgba8 st=private v=cleardraw cleared=ffff0000 drawn=ffff0000 bad=0 result=OK
 rm=auto mtlfrag mode=clear-rgba8 st=shared v=clear cleared=ffff0000 drawn=- bad=0 result=OK

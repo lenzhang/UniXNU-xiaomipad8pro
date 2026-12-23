@@ -11,7 +11,7 @@
 //   clear-FMT one process per render-target format: private and shared storage, each a clear-only pass and
 //             a pass that clears and draws the left half with the same colour (1,1,0,0); the bytes of
 //             a cleared and a drawn pixel against the format's packing                         [R17, B20, B21]
-//   late-depth, late-stencil  a fragment function that counts its invocations; the depth (stencil) test
+//   late-depth, late-stencil  a fragment function that marks its pixel in a buffer; the depth (stencil) test
 //             fails everywhere: without [[early_fragment_tests]] the function still runs         [D10]
 //   pass-depth  the control: the same draw passes the depth test                                       [D10]
 //   eft-depth, eft-stencil  the same failing tests with [[early_fragment_tests]]: the function never runs  [D11]
@@ -434,11 +434,20 @@ static int modeClear(const ClearFormat* f)
 }
 
 // ---- Depth plane: side effects and early fragment tests [D10, D11] ----------------------------------------
+// The pixels whose fragment function ran (fs_mark stores 1 at its pixel).
+static unsigned marked(id<MTLBuffer> marks)
+{
+    unsigned count = 0;
+    for (unsigned i = 0; i < kPixels; ++i)
+        count += ((const unsigned*)marks.contents)[i] != 0;
+    return count;
+}
+
 // kind: 0 depth fails, 1 depth passes, 2 stencil fails.
 static int modeCount(int kind, int early)
 {
     const int stencil = kind == 2;
-    MTLRenderPipelineDescriptor* d = rectPipeline(early ? "fs_count_early" : "fs_count", MTLPixelFormatRGBA8Unorm);
+    MTLRenderPipelineDescriptor* d = rectPipeline(early ? "fs_mark_early" : "fs_mark", MTLPixelFormatRGBA8Unorm);
     if (stencil)
         d.stencilAttachmentPixelFormat = MTLPixelFormatStencil8;
     else
@@ -465,8 +474,8 @@ static int modeCount(int kind, int early)
     zd.storageMode = MTLStorageModePrivate;
     zd.usage = MTLTextureUsageRenderTarget;
     id<MTLTexture> zs = [gDevice newTextureWithDescriptor:zd];
-    id<MTLBuffer> counter = [gDevice newBufferWithLength:16 options:MTLResourceStorageModeShared];
-    memset(counter.contents, 0, 16);
+    id<MTLBuffer> counter = [gDevice newBufferWithLength:kPixels * 4 options:MTLResourceStorageModeShared];
+    memset(counter.contents, 0, kPixels * 4);
     MTLRenderPassDescriptor* p = colorPass(color, MTLClearColorMake(0, 0, 0, 0));
     if (stencil) {
         p.stencilAttachment.texture = zs;
@@ -491,12 +500,12 @@ static int modeCount(int kind, int early)
     const int rc = complete(cb);
     if (rc)
         return rc;
-    const unsigned count = *(const unsigned*)counter.contents;
+    const unsigned count = marked(counter);
     const unsigned red = countRed(out.contents, kPixels);
     // The pass draws red everywhere and runs the function per pixel; a failing test draws nothing. Whether
     // a failing late test still runs the function is the oracle's answer (the expected file).
     const int ok = kind == 1 ? (red == kPixels && count == kPixels) : red == 0;
-    printf("mtlfrag mode=%s invocations=%u red=%u result=%s\n", gMode, count, red, ok ? "OK" : "WRONG");
+    printf("mtlfrag mode=%s marked=%u red=%u result=%s\n", gMode, count, red, ok ? "OK" : "WRONG");
     return ok ? 0 : 1;
 }
 
@@ -743,7 +752,7 @@ static int modeNan(int bias)
 // ---- MSAA with a side-effect draw [R23] -------------------------------------------------------------------
 static int modeMsaaSideEffect(void)
 {
-    MTLRenderPipelineDescriptor* d = rectPipeline("fs_count", MTLPixelFormatRGBA8Unorm);
+    MTLRenderPipelineDescriptor* d = rectPipeline("fs_mark", MTLPixelFormatRGBA8Unorm);
     d.rasterSampleCount = 4;
     NSError* error = nil;
     id<MTLRenderPipelineState> counting = pipeline(d, &error);
@@ -756,8 +765,8 @@ static int modeMsaaSideEffect(void)
         return fail("pipeline", error, "no pipeline");
     id<MTLTexture> msaa = texture(MTLPixelFormatRGBA8Unorm, MTLStorageModePrivate, 4, 1);
     id<MTLTexture> resolve = texture(MTLPixelFormatRGBA8Unorm, MTLStorageModePrivate, 1, 1);
-    id<MTLBuffer> counter = [gDevice newBufferWithLength:16 options:MTLResourceStorageModeShared];
-    memset(counter.contents, 0, 16);
+    id<MTLBuffer> counter = [gDevice newBufferWithLength:kPixels * 4 options:MTLResourceStorageModeShared];
+    memset(counter.contents, 0, kPixels * 4);
     MTLRenderPassDescriptor* p = colorPass(msaa, MTLClearColorMake(0, 0, 0, 0));
     p.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
     p.colorAttachments[0].resolveTexture = resolve;
@@ -773,13 +782,11 @@ static int modeMsaaSideEffect(void)
     const int rc = complete(cb);
     if (rc)
         return rc;
-    // How often a side-effect function runs per pixel under MSAA is the implementation's (Apple's GPU: once
-    // per sample); that it ran, and the picture, are not.
-    const unsigned count = *(const unsigned*)counter.contents;
+    // The first draw covers the left half: its function marks those pixels.
+    const unsigned count = marked(counter);
     const unsigned red = countRed(out.contents, kPixels);
-    const int ok = red == kPixels && count >= kPixels / 2;
-    printf("mtlfrag mode=%s invoked=%s red=%u want=%u result=%s\n", gMode, count >= kPixels / 2 ? "yes" : "no", red,
-           kPixels, ok ? "OK" : "WRONG");
+    const int ok = red == kPixels && count == kPixels / 2;
+    printf("mtlfrag mode=%s marked=%u red=%u want=%u result=%s\n", gMode, count, red, kPixels, ok ? "OK" : "WRONG");
     return ok ? 0 : 1;
 }
 
