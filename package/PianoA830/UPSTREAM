@@ -31,6 +31,14 @@ Adreno830 (github.com/Shad0w23333/Adreno830; local unixnu-research/Adreno830), m
       and stand aside under while the suspend gate is shut; adreno830_suspend_gpu (A830PowerState::suspend), adreno830_suspend_votes
       (the DDR to the display's floor or the keepalive minimum, then the rails through Sm8750RpmhHostRailsSet, a failure put back),
       adreno830_resume_votes (rails, then DDR, as found), adreno830_resume_gpu (A830PowerState::resume) and adreno830_host_votes.
+      2026-12-23 (W-097, Activity Monitor's GPU columns): stageMetal binds the CP timing slots to the submit object
+      (NativeAdrenoSubmit::attachTiming); each retiring job's start -> done span (A830CpTiming.h Busy) goes to the submitting
+      connection's NativeAdrenoStatus (the Job's owner), which the publish shell publishes on read as accumulatedGPUTime /
+      lastSubmittedTime of an IOAccelSubmitter2 (macOS); the board's AGXAccelerator adds PerformanceStatistics. Tests: test_gpuusage
+      (new), mutants tests/mutate_gpuusage.py (new).
+    NativeAdrenoUsage.h     (new)                                                            -> 49f00c1179000fc65a78cf5060c2a206fa6ec9f7694a9af31be6f0256475ed5b
+      2026-12-23, MIT, this repository's: the registry names and units SafeEjectGPU reads, the refresh limit, the connection's two
+      figures and Device Utilization % over the reader's interval (W-097).
     A830Idle.h              (new)                                                            -> b90f05f80501078f9de1429a51d73b9644278b35ae8fcd167c15abc738848512
       2026-11-11, MIT, this repository's: the idle policy's configuration, the scanout's DDR floor, the idle votes' state machine, the
       transitions' line rule and the board hooks' declarations.
