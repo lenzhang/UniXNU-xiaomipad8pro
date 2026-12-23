@@ -23,8 +23,7 @@ Changed here (marked "UniXNU-piano"):
 - The configuration (31, aks_get_configuration) is answered with the grace period only, DER SET{ SEQUENCE{ "gp", INTEGER 0 } }
   ("require the password immediately"): the Lock Screen settings extension force-unwraps MobileKeyBag's GracePeriod and trapped
   on every opening; 0 is what loginwindow, sysadminctl and MKBScreenLockEnabled already act on without a configuration. No other
-  configuration key is described, and the setter (30) stays refused (private/host-checks/20261217-display/rea-1222/
-  ANALYSIS-sweep-small-trio-1223.md, A21).
+  configuration key is described, and the setter (30) stays refused (macOS 27.3 MobileKeyBag and its readers).
 - Outputs above 4096 bytes (libaks's 0x8000-byte configuration buffer) arrive as the caller's memory descriptor, unprepared:
   writeOutput prepares it around the copy and reports the size only when every byte was written (before: writeBytes on the
   unprepared descriptor).

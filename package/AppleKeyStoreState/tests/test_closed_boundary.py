@@ -21,8 +21,8 @@ import tempfile
 
 root = Path(__file__).resolve().parent.parent   # UniXNU-piano: the test lives in tests/
 # UniXNU-piano: aks_get_configuration (selector 31) as its readers see it. Written from macOS 27.3's AppleKeyStore.framework and
-# MobileKeyBag and the readers named below (private/host-checks/20261217-display/rea-1222/ANALYSIS-sweep-small-trio-1223.md, A21
-# lane review R2/R3), not from the driver: if the driver's reply changes, these models say what each reader then does.
+# MobileKeyBag and the readers named below (their 27.3 code), not from the driver: if the driver's reply changes, these models
+# say what each reader then does.
 CONFIG_READER = r'''
 #pragma once
 #include <cstdint>
@@ -231,8 +231,8 @@ def der_set(items):
     return tlv(0x31, b''.join(tlv(0x30, tlv(0x0c, k.encode()) + value(v)) for k, v in items))
 
 
-# Known-positive control: the reply of a Mac with a Secure Enclave (the host, macOS 27.2, one read-only selector 31 call, lane
-# W-096): its keys, order, values and size; the two keybag identifiers are zeroed here.
+# Known-positive control: the reply of a Mac with a Secure Enclave (a host Mac, macOS 27.2, one read-only selector 31 call): its
+# keys, order, values and size; the two keybag identifiers are zeroed here.
 mac_reply = der_set([("etp", 172800), ("epp", 604800), ("guuid", bytes(16)), ("mua", 10), ("cf", 1), ("bd", 5),
                      ("uuuid", bytes(16)), ("gp", 0x7fffffff), ("cpg", 0)])
 assert len(mac_reply) == 131 and mac_reply[:3] == bytes([0x31, 0x81, 0x80])   # as measured
@@ -558,7 +558,7 @@ int main() {
         IOExternalMethodArguments flow{bag, 1, nullptr, 0, nullptr, 0};
         assert(client->externalMethod(160, &flow) == kIOReturnSuccess);
     }
-    // UniXNU-piano (W-096): the configuration (31). libaks asks with the user id and an out-of-line 0x8000-byte buffer and reads
+    // UniXNU-piano: the configuration (31). libaks asks with the user id and an out-of-line 0x8000-byte buffer and reads
     // the reply with the parser modelled in config_reader.h (reader::libaks); every reader of the result is compared with what it
     // does today, without a configuration (MKBGetDeviceConfigurations returns NULL).
     {
