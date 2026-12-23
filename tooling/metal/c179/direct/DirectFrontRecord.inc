@@ -11,7 +11,8 @@
 // (confstr _CS_DARWIN_USER_TEMP_DIR) when /var/tmp is not writable for it; the chosen path, the start and the end
 // (lines, bytes, truncated) are logged (subsystem com.unixnu.piano.direct, category record). The capture ends after
 // `seconds` or at `max_mb` (`eof ... truncated=1`). Command buffers that started before the end keep their lines until
-// the end; later lines are dropped. Host tests set PIANO_FRONTEND_RECORD_DIR to use another directory.
+// the end; later lines are dropped. The file is written at least every 250 ms while command buffers arrive and gets
+// its `eof` line at process exit too. Host tests set PIANO_FRONTEND_RECORD_DIR to use another directory.
 //
 // What is written: object shapes (lengths, storage options, texture type / format / size / mips / samples / usage,
 // IOSurface backing yes or no, heap sizes, pipeline attachment formats), command buffer and encoder lifecycle, pass
@@ -50,6 +51,8 @@ public:
         const uint64_t now = mach_absolute_time();
         if (active_ && (now >= end_ || bytes_ >= cap_))
             closeLocked(bytes_ >= cap_);
+        else if (active_ && !buffer_.empty() && now - lastFlush_ >= flushInterval_)
+            flushLocked(now);   // a process that crashes or stops submitting loses at most this interval
         if (!active_) {
             if (now < nextPoll_) {
                 gGate.store(nextPoll_, std::memory_order_relaxed);
@@ -89,6 +92,7 @@ private:
     Recorder()
     {
         mach_timebase_info(&timebase_);
+        flushInterval_ = uint64_t(250000000) * timebase_.denom / timebase_.numer;
         const char* program = getprogname();
         program_ = program && *program ? program : "unknown";
         for (auto& c : program_)
@@ -159,10 +163,21 @@ private:
         ids_ = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality
                                      valueOptions:NSPointerFunctionsStrongMemory];
         buffer_.clear();
+        lastFlush_ = now;
+        static std::once_flag exitHook;
+        std::call_once(exitHook, [] { std::atexit([] { Recorder::shared().closeAtExit(); }); });
         lineLocked("pfr %d program=%s seconds=%u source=record", piano::direct::record::kVersion, program_.c_str(), seconds);
         gGate.store(kActive, std::memory_order_relaxed);
         os_log(log_, "frontend-record: start %{public}s seconds=%u max_bytes=%llu", path_.c_str(), seconds,
                (unsigned long long)cap);
+    }
+
+    // A process that exits during a capture still ends its file with the `eof` line.
+    void closeAtExit()
+    {
+        std::lock_guard lock(mutex_);
+        if (active_)
+            closeLocked(bytes_ >= cap_);
     }
 
     void closeLocked(bool truncated)
@@ -171,7 +186,7 @@ private:
         const int n = std::snprintf(tail, sizeof(tail), "eof %llu%s\n", (unsigned long long)(lines_ + 1),
                                     truncated ? " truncated=1" : "");
         buffer_.append(tail, size_t(std::max(n, 0)));
-        flushLocked();
+        flushLocked(mach_absolute_time());
         close(fd_);
         fd_ = -1;
         active_ = false;
@@ -181,8 +196,9 @@ private:
         gGate.store(nextPoll_, std::memory_order_relaxed);
     }
 
-    void flushLocked()
+    void flushLocked(uint64_t now)
     {
+        lastFlush_ = now;
         size_t done = 0;
         while (done < buffer_.size() && fd_ >= 0) {
             const ssize_t n = write(fd_, buffer_.data() + done, buffer_.size() - done);
@@ -215,7 +231,7 @@ private:
         bytes_ += length + 1;
         ++lines_;
         if (buffer_.size() >= 64 * 1024)
-            flushLocked();
+            flushLocked(mach_absolute_time());
     }
 
     uint32_t refLocked(id object)
@@ -287,6 +303,7 @@ private:
     bool active_ = false;
     int fd_ = -1;
     uint64_t nextPoll_ = 0, start_ = 0, end_ = 0, cap_ = 0, bytes_ = 0, lines_ = 0, armedMtime_ = 0;
+    uint64_t lastFlush_ = 0, flushInterval_ = 0;
     uint32_t captures_ = 0, nextEncoder_ = 0, nextObject_ = 0;
     NSMapTable* ids_ = nil;
     std::string buffer_;
