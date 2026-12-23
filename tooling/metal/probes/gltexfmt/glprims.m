@@ -1,0 +1,231 @@
+/* SPDX-License-Identifier: MIT */
+// glprims: GL point, line and triangle coverage through Apple's OpenGL-on-Metal renderer (W-093).
+// Usage: glprims MODE | glprims --list
+//   p1      16 points, gl_PointSize 1.0 (GL_PROGRAM_POINT_SIZE), one pixel each
+//   p4      16 points, gl_PointSize 4.0, each a 4 x 4 block: the whole target
+//   pnone   16 points, no gl_PointSize write, GL_PROGRAM_POINT_SIZE off (glPointSize's 1.0)
+//   pedge   4 points of size 4 a quarter pixel inside the viewport's corners: the scissor keeps 2 x 2 each
+//   lines   GL_LINES: 4 rows across the target, each one pixel high
+//   strip   GL_LINE_STRIP: the same 4 rows, each a strip of two segments
+//   tri     one triangle over the target (the known positive)
+// A 16 x 16 RGBA8 target cleared to 0.5 grey; every primitive draws opaque red. The expected
+// coverage is exact: points cover each pixel whose centre lies in their square, every line row is
+// a pixel row whose centres the line crosses (its ends lie outside the viewport), no ties.
+// Output: glprims mode=M red=N want=N wrong=N result=OK|WRONG|ERROR gl=0x.... renderer="..."
+// Exit status: 0 OK, 1 WRONG, 2 setup error.
+#define GL_SILENCE_DEPRECATION 1
+#import <OpenGL/OpenGL.h>
+#import <OpenGL/gl3.h>
+#include <stdio.h>
+#include <string.h>
+
+enum { kSide = 16, kPixels = kSide * kSide, kMaxVertices = 16 };
+
+static const char* const kModes[] = {"p1", "p4", "pnone", "pedge", "lines", "strip", "tri"};
+
+static CGLContextObj makeContext(void)
+{
+    CGLPixelFormatAttribute a[] = {kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_GL4_Core,
+                                   kCGLPFAAccelerated, kCGLPFANoRecovery, (CGLPixelFormatAttribute)0};
+    CGLPixelFormatObj pf = NULL;
+    GLint screens = 0;
+    if (CGLChoosePixelFormat(a, &pf, &screens) != kCGLNoError || !pf)
+        return NULL;
+    CGLContextObj c = NULL;
+    if (CGLCreateContext(pf, NULL, &c) != kCGLNoError)
+        c = NULL;
+    CGLDestroyPixelFormat(pf);
+    if (c)
+        CGLSetCurrentContext(c);
+    return c;
+}
+
+static GLuint compile(GLenum stage, const char* src)
+{
+    GLuint s = glCreateShader(stage);
+    glShaderSource(s, 1, &src, NULL);
+    glCompileShader(s);
+    GLint ok = 0;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[1024] = {0};
+        glGetShaderInfoLog(s, sizeof log, NULL, log);
+        fprintf(stderr, "glprims: compile: %s\n", log);
+        return 0;
+    }
+    return s;
+}
+
+static GLuint linkProgram(const char* vs, const char* fs)
+{
+    GLuint v = compile(GL_VERTEX_SHADER, vs), f = compile(GL_FRAGMENT_SHADER, fs);
+    if (!v || !f)
+        return 0;
+    GLuint p = glCreateProgram();
+    glAttachShader(p, v);
+    glAttachShader(p, f);
+    glBindAttribLocation(p, 0, "aPos");
+    glBindFragDataLocation(p, 0, "oColor");
+    glLinkProgram(p);
+    GLint ok = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    return ok ? p : 0;
+}
+
+static const char* kVsSized = "#version 410 core\nin vec2 aPos;\nuniform float uSize;\n"
+                              "void main() { gl_Position = vec4(aPos, 0.0, 1.0); gl_PointSize = uSize; }\n";
+static const char* kVsPlain = "#version 410 core\nin vec2 aPos;\n"
+                              "void main() { gl_Position = vec4(aPos, 0.0, 1.0); }\n";
+static const char* kFsRed = "#version 410 core\nout vec4 oColor;\nvoid main() { oColor = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+
+// Window coordinates (pixels, y up as GL's window space) to clip space.
+static void put(GLfloat* xy, unsigned i, double x, double y)
+{
+    xy[2 * i] = (GLfloat)(x / kSide * 2.0 - 1.0);
+    xy[2 * i + 1] = (GLfloat)(y / kSide * 2.0 - 1.0);
+}
+
+static int known(const char* mode)
+{
+    for (unsigned i = 0; i < sizeof kModes / sizeof kModes[0]; ++i)
+        if (!strcmp(mode, kModes[i]))
+            return 1;
+    return 0;
+}
+
+int main(int argc, char** argv)
+{
+    if (argc == 2 && !strcmp(argv[1], "--list")) {
+        for (unsigned i = 0; i < sizeof kModes / sizeof kModes[0]; ++i)
+            printf("%s\n", kModes[i]);
+        return 0;
+    }
+    if (argc != 2 || !known(argv[1])) {
+        fprintf(stderr, "usage: glprims p1|p4|pnone|pedge|lines|strip|tri | --list\n");
+        return 2;
+    }
+    const char* mode = argv[1];
+    if (!makeContext()) {
+        printf("glprims mode=%s result=ERROR step=context\n", mode);
+        return 2;
+    }
+
+    // Geometry and the exact expected coverage (want[y][x], y up as glReadPixels returns rows).
+    GLfloat xy[2 * kMaxVertices];
+    unsigned count = 0;
+    unsigned char want[kSide][kSide];
+    memset(want, 0, sizeof want);
+    float size = 1.0f;
+    const int points = mode[0] == 'p';
+    if (!strcmp(mode, "p1") || !strcmp(mode, "pnone") || !strcmp(mode, "p4")) {
+        const int big = !strcmp(mode, "p4");
+        size = big ? 4.0f : 1.0f;
+        for (unsigned j = 0; j < 4; ++j)
+            for (unsigned i = 0; i < 4; ++i) {
+                // Size 1: centre on pixel (4i + 2, 4j + 2). Size 4: centre on the block's middle.
+                put(xy, count++, 4.0 * i + (big ? 2.0 : 2.5), 4.0 * j + (big ? 2.0 : 2.5));
+                for (unsigned y = 0; y < 4; ++y)
+                    for (unsigned x = 0; x < 4; ++x)
+                        if (big || (x == 2 && y == 2))
+                            want[4 * j + y][4 * i + x] = 1;
+            }
+    } else if (!strcmp(mode, "pedge")) {
+        size = 4.0f;
+        const double c[2] = {0.25, kSide - 0.25};
+        for (unsigned j = 0; j < 2; ++j)
+            for (unsigned i = 0; i < 2; ++i) {
+                put(xy, count++, c[i], c[j]);
+                // The square [c - 2, c + 2) holds the centres of pixels 0..1 or 14..15 of each axis.
+                for (unsigned y = 0; y < 2; ++y)
+                    for (unsigned x = 0; x < 2; ++x)
+                        want[j ? kSide - 2 + y : y][i ? kSide - 2 + x : x] = 1;
+            }
+    } else if (!strcmp(mode, "lines") || !strcmp(mode, "strip")) {
+        const int strip = !strcmp(mode, "strip");
+        for (unsigned j = 0; j < 4; ++j) {
+            const double y = 4.0 * j + 2.5;   // the centres of pixel row 4j + 2
+            put(xy, count++, -1.0, y);
+            if (strip)
+                put(xy, count++, 8.25, y);
+            put(xy, count++, kSide + 1.0, y);
+            for (unsigned x = 0; x < kSide; ++x)
+                want[4 * j + 2][x] = 1;
+        }
+    } else {   // tri: one triangle with the whole target inside it
+        put(xy, count++, -kSide, -kSide);
+        put(xy, count++, 3.0 * kSide, -kSide);
+        put(xy, count++, -kSide, 3.0 * kSide);
+        memset(want, 1, sizeof want);
+    }
+
+    GLuint tex = 0, fbo = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kSide, kSide, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        printf("glprims mode=%s result=ERROR step=framebuffer\n", mode);
+        return 2;
+    }
+    const int sized = points && strcmp(mode, "pnone");
+    GLuint program = linkProgram(sized ? kVsSized : kVsPlain, kFsRed);
+    if (!program) {
+        printf("glprims mode=%s result=ERROR step=link\n", mode);
+        return 2;
+    }
+    glUseProgram(program);
+    if (sized) {
+        glUniform1f(glGetUniformLocation(program, "uSize"), size);
+        glEnable(GL_PROGRAM_POINT_SIZE);
+    }
+    GLuint vao = 0, vbo = 0;
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(count * 2 * sizeof(GLfloat)), xy, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
+    glViewport(0, 0, kSide, kSide);
+    glClearColor(0.5f, 0.5f, 0.5f, 0.5f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (points)
+        glDrawArrays(GL_POINTS, 0, (GLsizei)count);
+    else if (!strcmp(mode, "lines"))
+        glDrawArrays(GL_LINES, 0, (GLsizei)count);
+    else if (!strcmp(mode, "strip"))
+        for (unsigned j = 0; j < 4; ++j)
+            glDrawArrays(GL_LINE_STRIP, (GLint)(3 * j), 3);
+    else
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+
+    unsigned char out[kPixels * 4];
+    memset(out, 0x7f, sizeof out);
+    glReadPixels(0, 0, kSide, kSide, GL_RGBA, GL_UNSIGNED_BYTE, out);
+    const GLenum err = glGetError();
+    unsigned red = 0, wanted = 0, wrong = 0, firstWrong = kPixels;
+    for (unsigned p = 0; p < kPixels; ++p) {
+        const unsigned char* px = out + 4 * p;
+        const int isRed = px[0] == 255 && px[1] == 0 && px[2] == 0 && px[3] == 255;
+        const int isClear = px[0] == 128 && px[1] == 128 && px[2] == 128 && px[3] == 128;
+        const int expect = want[p / kSide][p % kSide];
+        red += (unsigned)isRed;
+        wanted += (unsigned)expect;
+        if (expect ? !isRed : !isClear) {
+            if (!wrong)
+                firstWrong = p;
+            ++wrong;
+        }
+    }
+    const char* r = (const char*)glGetString(GL_RENDERER);
+    printf("glprims mode=%s red=%u want=%u wrong=%u result=%s", mode, red, wanted, wrong,
+           err ? "ERROR" : wrong ? "WRONG" : "OK");
+    if (wrong)
+        printf(" first=%u,%u got=%u,%u,%u,%u", firstWrong % kSide, firstWrong / kSide, out[4 * firstWrong],
+               out[4 * firstWrong + 1], out[4 * firstWrong + 2], out[4 * firstWrong + 3]);
+    printf(" gl=0x%04x renderer=\"%s\"\n", (unsigned)err, r ? r : "?");
+    CGLSetCurrentContext(NULL);
+    return err ? 2 : wrong ? 1 : 0;
+}
