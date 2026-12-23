@@ -464,3 +464,31 @@ The layout is `osfmk/console/piano_panic_record.h` = `tooling/k27/piano-panic-re
 `bash tooling/k27/test-piano-panic-record.sh` runs it against a model of the RAM, plain and with ASan and UBSan, and compares
 the patch's copy of the header. The steps after a panic are in
 [docs/bringup-debugging.md](../../docs/bringup-debugging.md#after-a-panic).
+
+### The waits of user threads (0177)
+
+[0177](0177-k27-piano-print-waits.patch) adds `piano_print_waits(name, emit, ctx)` (`osfmk/arm64/piano_waits.h`; the drivers'
+copy is `package/include/PianoWaits.h`), which PianoDwc3's USB console runs for `waits [name]`. When user space stalls with the
+kernel alive and idle (W-165), it names what each user thread waits for: one line per folded group of a process's threads,
+then a summary.
+
+    waits: xpcproxy[163] x1 state=W wait=370880 event=h:0x5513c8 kind=port_recv/port on=opendirectoryd[150]/thread:2011 cont=- bt=t+0x1a2b0,...
+    waits: procs=181 threads=742 blocked=731 runnable=3 longest=logd[111] 370950
+
+- `state` is `thread->state` (R run, W wait, U uninterruptible, S suspended, T terminating), `wait` the ms since the thread was
+  switched off (blocked) or made runnable, `event` the wait event (`t+` an offset from the kernel text base, `h:` a heap
+  address permuted as stackshot does), `kind` the block hint and the wait queue's type, `on` the task that receives the port
+  waited on (`self` for the thread's own task) or the thread a turnstile chain ends at (a mutex, a ulock, a sync IPC's
+  server), `cont` the continuation, `bt` up to 8 kernel return addresses. Identical threads of a process fold (parked
+  workqueue threads also when their events differ: `event=*`). `longest=` leaves idle waits out (parked workers, receives on a
+  port set or on the thread's own port).
+- It runs live, from the console's thread: one process per round in pid order; `tasks_threads_lock` and the task's lock by
+  try-lock only (1 s, then `busy`; 20 ms, then `task lock busy`); every pointer they do not pin (wait queue, turnstile, port,
+  space, an inheritor thread) copied by `ml_nofault_copy`; frames only inside the thread's own kernel stack; nothing
+  allocated; lines sent with no lock held; at most 1200 lines and 160 KiB, then one `more` line. The table of the XNU
+  functions it follows (stackshot's wait-owner and thread snapshot, the kdp port and turnstile owner helpers,
+  `machine_trace_thread64`) and the argument for each structure are at the top of `piano_waits.c`. Stackshot itself is not
+  used: for all processes it allocates its final buffer, and its owner helpers need the other CPUs stopped.
+- `bash tooling/k27/test-piano-waits.sh` compiles the pure part (`piano_waits_core.h`: the frame walk's bounds, the fold, the
+  lines, the caps) against a model, plain and with ASan and UBSan (20000 fuzzed stacks: no read outside the stack), checks the
+  patch's copies of both headers byte for byte, and that the reference table names the lines of its functions.
