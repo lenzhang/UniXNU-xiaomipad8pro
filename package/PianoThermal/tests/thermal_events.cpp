@@ -969,7 +969,7 @@ static void testBoard()
   CHECK(w.thermal->batteryGuard_.level() == perf::BatteryHeat::normal);
   CHECK(swept(Sweep::rest) + 1 == w.sweeps);
   const double warmS = double(coolAt - warmAt) / 1e9;
-  std::printf("  board rounds: 48 C acted on %.3f ms after its round; %.2f readings of PianoPower's battery/s from 45 C up, at most %.0f ms apart\n",
+  std::printf("  board rounds: 48 C acted on %.3f ms after its round; %.2f readings of PianoPower's battery/s from 45 C up, at most %.0f ms apart in any state\n",
               (seenHot - hotAt) / 1e6, readsWarm / warmS, w.thermal->packGapNs_ / 1e6);
   CHECK(readsWarm / warmS > 0.99 && w.thermal->packGapNs_ <= 1005 * kMs);
 }

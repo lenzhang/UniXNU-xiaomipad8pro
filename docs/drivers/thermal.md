@@ -272,7 +272,7 @@ once); the fixed level (mode 2) has no power caps and ignores it. One line per c
 | `piano-thermal-adc-s` | `-log-s` (30) | the ADC round period, 5..3600 s (the first round right after the start survey, after `-delay`) |
 | `piano-thermal-sleep-mask=1` | 0 | a system sleep also masks the threshold interrupts (the suspend hooks, §5); 0: the thread is parked only |
 | `piano-thermal-irq=0` | 1 (the interrupts; 0: a guard sweep every 100 ms) | §13: the TSENS upper/lower threshold interrupts (SPI 771-774): a proof on each controller at the first poll, then a window per sensor; any failure, repeated misses or a stormy interrupt: off for the boot, the guard sweeps run on. Needs `piano-thermal` ≥ 1 (or an argument that implies it); a system sleep then masks as with `-sleep-mask=1` |
-| `piano-thermal-irq-poll-ms` | 5000 | the sweep at rest (1000..60000); 0: only the report's (`-log-s`) |
+| `piano-thermal-irq-poll-ms` | 1000 | the sweep at rest, 250..1000: shorter only; it cannot be longer or switched off (§13.7) |
 | `piano-thermal-irq-test=N` / `-test-s` | 0 / 120 | the synthetic test (§13.8): per controller the hottest sensor's upper threshold N tenths of a degree above its reading (1..200), for that many seconds (10..600), then its window back |
 
 ### 7. Kernel archive / component
@@ -658,7 +658,7 @@ is what keeps the rule off it; report the pin line and the raw codes).
 ### 13. The uplow interrupt: on unless `piano-thermal-irq=0`
 
 Status: code, 2026-11-11; default on since 2026-12-01; since 2026-12-23 every sensor has a window between the trips of its own
-consumers, and no timer reads the sensors at rest but a 5 s sweep. `Trips.h` (the trips, their hysteresis, the window), `TsensIrq.h`
+consumers, and no timer reads the sensors at rest but a 1 s sweep (5 s until the review of 2026-12-23). `Trips.h` (the trips, their hysteresis, the window), `TsensIrq.h`
 (the facts, the threshold encoders, the handler's decision, the state machine), `Cadence.h` (when the sensors are read),
 `PianoThermalIrq.cpp` (the kernel side), the pass functions at the end of `PianoThermal.cpp`. Measured on the tablet with the
 fixed window before: delivery under Gunyah, 47 sensors armed, 0 misses. The windows, the sweep clock and the load events: **host
@@ -725,8 +725,8 @@ specification only); PI = `docs/power-irq.md` §2.1.
 | `start` | - | the first pass, and the first after a system wake |
 | `irq` | at once | a threshold interrupt |
 | `trip` | `piano-thermal-fast-ms` (5 ms; Linux's passive polling) | a polled trip is reached, a cluster is thermally limited, or a reading is past its window and its interrupt has not come |
-| `guard` | 100 ms; 50 ms while any trip is reached | a core or the GPU works (the busiest core, or the GPU's load, from 200 ‰ until under 150 ‰), the interrupt path is not proven (off, starting, a controller not trusted), a sensor has no reading, the boot boost, or the polled governor |
-| `rest` | 5 s (`piano-thermal-irq-poll-ms`) | none of the above |
+| `guard` | 100 ms; 50 ms while any trip is reached | a core or the GPU works (the busiest core, or the GPU's load, from 200 ‰ until under 150 ‰; the GPU's start also through its notice, below), the battery charges (PianoPower's pack current from 100 mA until under 50 mA), the load is no event (the fixed level `piano-cpufreq=2`, report mode, the polled governor), the interrupt path is not proven (off, starting, a controller not trusted), a sensor has no reading, or the boot boost |
+| `rest` | 1 s (`piano-thermal-irq-poll-ms`: 250..1000, never longer, never off) | none of the above |
 
 A scheduler event is an input of the clock and of the DDR vote, never a reason to read the sensors: a sweep is due at an interrupt
 or at a time of this table only. The guard is there for an interrupt that never comes while the die heats: with every interrupt lost
@@ -734,9 +734,14 @@ the limits still act within what the 100 ms sweep gave before (§13.7).
 
 The thread has no load timer. The scheduler's callbacks set the clock (below), and they also wake the thread when a core's load
 passes the armed level (200, 500, 900 ‰; one wake-up per arming, `Schedutil.h` `LoadArm`), which is what the DDR vote's tiers, the
-bursts and the guard need to know. Other wake-ups: input, a launch, a knob, a finished board-temperature round, and one-shot
-deadlines (the end of a boost or burst, a DDR vote that may drop, PianoPower's battery reading every second from 45 C up, a
-publication, the report). Where the callbacks do not set the clock (`machdep.piano_cpufreq_schedutil=0`, PerfMax, a sweep pin, the
+bursts and the guard need to know. Other wake-ups: input, a launch, a knob, a finished board-temperature round, one-shot
+deadlines (the end of a boost or burst, a DDR vote that may drop, a publication, the report), and PianoPower's battery reading:
+the pack temperature for the 48 C guard and the pack current, with every sweep but the 5 ms trip polls and a second after the last
+one in any case, in every state and whatever the ADC reads (`Cadence.h` `BatteryRead`). Its deadline is exact: the wait goes
+without the kernel's 1/8 timer leeway when that would pass it (the young-change publication's deadline is exact too). At rest it
+comes with the rest sweep, one wake-up a second. The GPU's start: PianoA830's DCVS thread calls `piano-thermal-cpu-mhz` at most
+every 200 ms while it runs with gpu-votes-follow's CPU input (mode 1's default); when the thread last saw the GPU idle and the
+DCVS load word says work, that call kicks the thread once (`gpuWorkNotice`), and the guard is in force from that pass. Where the callbacks do not set the clock (`machdep.piano_cpufreq_schedutil=0`, PerfMax, a sweep pin, the
 boot boost, an SCMI request in doubt) the governor samples the load itself: every 5 ms while a core works or a boost lasts, else
 every 100 ms.
 
@@ -749,7 +754,7 @@ controller's hottest sensor move by 1 C. The messages to the registry's readers 
 #### 13.5 Boot arguments
 
 `piano-thermal-irq=0` turns the path off for the boot (without the argument it is on: needs PianoThermal running: `piano-thermal`
-≥ 1, or `piano-cpufreq` / `piano-thermal-adc`, which imply it), `-poll-ms` (5000), `-test` / `-test-s` (0 / 120): §6. The windows
+≥ 1, or `piano-cpufreq` / `piano-thermal-adc`, which imply it), `-poll-ms` (1000; 250..1000), `-test` / `-test-s` (0 / 120): §6. The windows
 have no argument: they are the limits'.
 
 #### 13.6 System sleep and the suspend hooks
@@ -779,18 +784,35 @@ of the older ones found. CPU idle and cluster power collapse do not touch the TS
 
 | Scene | Result |
 |---|---|
-| the event stream at rest | 0.20 sweeps/s, 0.57 passes/s, 0.37 wake-ups/s |
-| a quiet desktop (0.46 short loads a second) | 0.91 sweeps/s, 3.45 passes/s |
+| the event stream at rest | 1.00 sweeps/s, 1.39 passes/s, 1.20 wake-ups/s (with the 5 s rest before the review: 0.20 / 0.57 / 0.37) |
+| a quiet desktop (0.48 short loads a second) | 1.66 sweeps/s, 4.34 passes/s (before the review: 0.91 / 3.45) |
 | an app at work all the time | 9.5 sweeps/s, 16.2 passes/s |
 | a limit's reaction, interrupts that work | 0.1 ms after the crossing |
-| every interrupt lost, random temperatures and load | 5.1 ms with a polled trip reached, 52 with any trip reached, 106 under load; before (100 ms sweep and its 12.5 ms leeway): 112.5 |
-| every interrupt lost, 95 C reached at 220 C/s | acted on within 62.7 ms (before: 66.0) |
-| the GPU at work, no core, interrupts lost | a passive trip beside it acted on within 4.5 ms (its warm trip had brought the faster guard) |
-| nothing at work, interrupts lost | up to 3.7 s (5.6 s by construction); 95 ms once the heartbeat has found the line dead (within 12.5 s in the test, 4 x 5.6 s by construction) |
+| every interrupt lost, random temperatures and load | 5.1 ms with a polled trip reached, 41.8 with any trip reached, 101.8 under load, 125.1 at rest; before (100 ms sweep and its 12.5 ms leeway): 112.5 |
+| every interrupt lost, 95 C reached at 220 C/s | acted on within 65.0 ms (before: 64.0) |
+| the fixed level (`piano-cpufreq=2`), interrupt lost, 95 C at 220 C/s | 63.0 ms (Step 89's fixed level: 5.26 s from under 70 C, 4 ms from 70 C up at its 5 ms poll; before the review's fix: 4.8 s) |
+| PianoPower's battery alone at 48 C, the ADC absent or cooler | the guard hot after at most 991.6 ms (before the review's fix: 5.3 s from a normal state, 1.04 s from 47.9 C); readings at most 1001 ms apart in any state |
+| charging (1.5 A), interrupts lost | 85 C acted on within 104.5 ms (before the review's fix: 938 ms) |
+| the GPU starts, no core at work | the guard in force within 286 ms with gpu-votes-follow's calls, 946 ms without |
+| the GPU at work, no core, interrupts lost | a passive trip beside it acted on within 5.0 ms (its warm trip had brought the faster guard) |
+| a threshold record taken in the middle of a step | processed by the very next pass, an interrupt sweep (24 of 24; 9 of 24 before the review's fix) |
+| nothing at work, interrupts lost: the accepted case | at most 994.9 ms (below); 111 ms once the heartbeat has found the line dead (within 12.1 s in the test, 4 x 5.6 s by construction) |
 
-  The last row is the price of a rest without a timer and the one case that is slower than before. It takes a line that died in the
-  last seconds and a zone that heats with every core and the GPU under 20 % (or in the first 5.6 s of a GPU load that no core's
-  load announces). The CPU ladder and the GPU's own governor (PianoA830) are not in it; Policy's passive step and critical halt are.
+  **The accepted case** (lead decision on the review's P1-4, 2026-12-23). An interrupt line that died within its detection window,
+  a heat source with no activity signal, and everything else idle (no core and no GPU at work, no charging, no boot boost): a limit
+  is acted on at the next rest sweep. Measured in the model (scene `residual`: 400 phases, 10 C/s from 83 C, the line dead and not
+  yet found): 85 C acted on after at most 994.9 ms (mean 0.46 s). By construction: at most 1 s + 1 ms (the wait rounded up) + one
+  pass while PianoThermal sets the CPU frequency, for PianoPower's exact battery deadline comes with the rest sweep and takes the
+  leeway away (plus the kernel's own timer slack, inferred under a millisecond); 1.125 s + one pass without CPU control. In it:
+  Policy's passive step and critical halt, a CPU zone's first trip (85 C; its 5 ms trip polling then has the 95 C ladder 5.1 ms
+  after its crossing in the same scene). Not in it: the GPU's own governor (PianoA830). The reason on record: Linux and the stock
+  design have no dead-line detector at all (a zone at rest waits for its interrupt), and heat sources without a signal are slow.
+  The detection window: a heartbeat every 5 s, one controller in turn, so four rounds (20 s; 22.5 s by construction).
+  Work signals used: the scheduler's load events, the GPU's DCVS load word and gpu-votes-follow's call, PianoPower's pack current.
+  None reaches PianoThermal today, and none is added here (a ledger row): an open neural-processor session (PianoFastrpc,
+  PianoCdsp), a streaming camera (PianoCamera), an active video decode (PianoVideo calls `piano-thermal-skin-temps` on
+  PianoThermal's messages and on a 5 s tick while its cap is open, a call PianoA830 and PianoPower make too, without the session's
+  state), the torch (PianoTorch only reads `TemperaturesDeciC`), the modem and Wi-Fi.
 - `test_thermal_events.py --mutants`: one fault at a time (a scheduler event that brings a sweep, no guard, a window that does not
   move, no heartbeat, ...); each must be found.
 
@@ -834,7 +856,11 @@ Failure meanings:
    CPU 0 is bounded by the guard (2000 entries).
 5. Suspend: the upper interrupts stay armed across a sleep while the path is live (Linux's rule); whether one wakes the SoC from a
    deep state depends on the PDC (not programmed here) and the sleep driver.
-6. Not done: the critical interrupt.
+6. Not done: the critical interrupt and thresholds. The critical thresholds read 204.7 C on the tablet (the review's reading:
+   unprogrammed); Linux does not program them on this controller version either (`tsens.c` writes CRIT_THRESH only before
+   VER_0_1, and its critical handler only clears the watchdog bark and masks a violated sensor's critical interrupt), so the
+   controller's own critical line is no backstop on either side. Programming them is a separate item (ledger), with its risks: the firmware may
+   route a critical violation to a hardware reset (SROT), and the registers' ownership under Gunyah / TZ is not known.
 
 ### Scheduler-driven CPU frequency (k27 0155)
 
