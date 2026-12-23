@@ -220,7 +220,9 @@ struct ShaderHazards {
 };
 
 // The selection Turnip's tu6_build_depth_plane_z_mode makes, minus what Metal
-// has no counterpart for (LRZ, occlusion queries).
+// has no counterpart for (LRZ, occlusion queries). ForceEarlyZ is the fragment
+// function's [[early_fragment_tests]], which wins over every other rule;
+// ForceLateZ is Turnip's force_late_z (a memory write, a depth or stencil export).
 enum class DepthPlaneMode : uint8_t { Auto = 0, ForceEarlyZ, ForceLateZ };
 
 struct RasterizerState {
