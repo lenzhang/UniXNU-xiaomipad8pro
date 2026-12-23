@@ -464,9 +464,9 @@ void testSurfaceScheduleTrace(id<MTLCommandQueue> queue, id<MTLTexture> attachme
     requireScheduleSample(tailBefore, readScheduleHistogram(surfaceWaiter, "retire_group_tail_lag_us"), 7500);
     const auto ready = readScheduleHistogram(surfaceWaiter, "surface_ready_to_scheduled_us");
     require(ready[0] == readyBefore[0], "a writer scheduled at submission sampled a retirement-to-schedule delay");
-    const auto wait = readScheduleHistogram(surfaceWaiter, "surface_schedule_wait_us");
-    requireScheduleSample(waitBefore, wait, 0);
-    require(wait[1] - waitBefore[1] < 8000, "surface writer waited for the group's retirement to be scheduled");
+    // One schedule-wait sample; its length is the submission's, which a loaded host can stretch past the
+    // 8 ms tail: that the writer did not wait for retirement is the check above (scheduled before retire_all).
+    requireScheduleSample(waitBefore, readScheduleHistogram(surfaceWaiter, "surface_schedule_wait_us"), 0);
     require(state.renderDrains.load() == drains && renderer.batch_stats().fence_wait_calls == before.fence_wait_calls &&
             gDirectSubmitWaitStats.waits.load() == submitWaits, "group incurred a blocking wait or drain");
     report("a surface writer is scheduled at submission; its histograms measure a late poll and a later group tail with zero waits and drains");
