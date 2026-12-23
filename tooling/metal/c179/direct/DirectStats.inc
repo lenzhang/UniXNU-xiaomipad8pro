@@ -164,6 +164,7 @@ extern "C" int piano_direct_stats_format(char* out, size_t size)
     dstats::stats_token(proc, sizeof(proc), getprogname(), "unknown");
     const int pid = getpid();
     int total = 0;
+    unsigned lines = 0;
     std::vector<char> scratch(2048);
     const auto emit = [&](const char* group, auto body) {
         for (;;) {
@@ -179,6 +180,7 @@ extern "C" int piano_direct_stats_format(char* out, size_t size)
             if (out && size_t(total) < size)
                 std::snprintf(out + total, size - size_t(total), "%s\n", scratch.data());
             total += line.length() + 1;
+            ++lines;
             return;
         }
     };
@@ -266,6 +268,8 @@ extern "C" int piano_direct_stats_format(char* out, size_t size)
         line.append(" kernel_jobs=%llu command_buffers=%llu", U(estats::submit_jobs()),
                     U(gDirectDeviceState ? gDirectDeviceState->commandBuffers.load(std::memory_order_relaxed) : 0));
     });
+    const unsigned groupLines = lines;
+    emit("end", [&](dstats::StatsLine& line) { line.append(" lines=%u", groupLines); });
     return total;
 }
 
@@ -274,18 +278,22 @@ extern "C" uint64_t piano_direct_stats_dumps(void)
     return gDirectStatsDumps.load(std::memory_order_relaxed);
 }
 
-// One dump: the groups above, then the 10 s cadence's lines as they stand now, then the end line.
+// One dump: the groups above through the end line, then the 10 s cadence's lines as they stand now.
 static void directStatsDump()
 {
     gDirectStatsDumps.fetch_add(1, std::memory_order_relaxed);
     static os_log_t log = os_log_create("com.unixnu.piano.direct", "stats");
-    const int length = piano_direct_stats_format(nullptr, 0);
-    if (length <= 0)
-        return;
-    std::vector<char> block(size_t(length) + 1);
-    piano_direct_stats_format(block.data(), block.size());
+    // Counters move between the sizing call and the fill: grow until the whole block fits.
+    std::vector<char> block(4096);
+    for (;;) {
+        const int length = piano_direct_stats_format(block.data(), block.size());
+        if (length <= 0)
+            return;
+        if (size_t(length) < block.size())
+            break;
+        block.resize(size_t(length) + 512);
+    }
     const bool echo = gDirectDeviceState && gDirectDeviceState->statsEnabled;
-    unsigned lines = 0;
     for (char* line = block.data(); *line;) {
         char* end = std::strchr(line, '\n');
         if (end)
@@ -293,19 +301,12 @@ static void directStatsDump()
         os_log(log, "%{public}s", line);
         if (echo)
             std::fprintf(stderr, "%s\n", line);
-        ++lines;
         if (!end)
             break;
         line = end + 1;
     }
     if (gDirectDeviceState && gDirectDeviceState->backend && gDirectDeviceState->backend->render)
         directLogBatchStatsLines(render::unwrap(gDirectDeviceState->backend->render), log);
-    char proc[64];
-    dstats::stats_token(proc, sizeof(proc), getprogname(), "unknown");
-    os_log(log, "direct_stats v=%u pid=%d proc=%{public}s group=end lines=%u", directStatsVersion, getpid(), proc, lines);
-    if (echo)
-        std::fprintf(stderr, "direct_stats v=%u pid=%d proc=%s group=end lines=%u\n", directStatsVersion, getpid(), proc,
-                     lines);
 }
 
 // Once per process, when the device opens: `notifyutil -p com.unixnu.piano.direct.stats` (or
