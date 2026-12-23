@@ -59,24 +59,32 @@ inline uint64_t A830IfpcWakeP50Us(const A830IfpcCounter &c)
 
 enum : size_t {A830IfpcLineBytes=1024};
 /* machdep.piano_gpu_ifpc: one line, the fields in this order (docs/drivers/gpu.md, "Idle power: IFPC and clock gating").
- * Returns snprintf's count (the caller bounds it). */
+ * Three snprintf calls of at most 14 arguments each keep the kext's frame under its 384-byte cap. Returns the characters
+ * written (as snprintf: what would have been written), or a negative value on an encoding error. */
 inline int A830IfpcLine(char *line,size_t bytes,int status,const A830IfpcCounter &c)
 {
     typedef unsigned long long ull;
     const ull exits=c.entriesTotalMin-(c.gxOff==1 && c.entriesTotalMin?1u:0u);
     const unsigned permille=c.samples?unsigned(c.offSamples*1000/c.samples):0u;
     const ull mean=c.wakes?c.wakeSumUs/c.wakes:0;
-    return snprintf(line,bytes,"status %d entries %llu boots %u ifpc_active %u ifpc_negotiated %u ifpc_fallbacks %u "
-                    "startup_hwcg_valid %u startup_hwcg_global 0x%x startup_hwcg_p2s 0x%x "
-                    "hwcg_loads %u hwcg_timeouts %u gx_off %u ifpc_off_ns_min %llu ifpc_samples %llu ifpc_off_samples %llu "
-                    "submit_wakes %llu submit_wake_failures %llu submit_wake_last_us %llu submit_wake_max_us %llu "
-                    "keepalive_timeouts %llu entries_total_min %llu exits_min %llu residency_ms_min %llu off_permille %u "
-                    "submit_wake_mean_us %llu submit_wake_p50_le_us %llu submit_wake_hist %llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
-                    status,ull(c.entries),c.boots,c.active,c.negotiated,c.fallbacks,c.hwcgValid,c.hwcgGlobal,c.hwcgP2s,
-                    c.hwcgLoads,c.hwcgTimeouts,c.gxOff,ull(c.offNsMin),ull(c.samples),ull(c.offSamples),ull(c.wakes),
-                    ull(c.wakeFailures),ull(c.wakeLastUs),ull(c.wakeMaxUs),ull(c.keepaliveTimeouts),ull(c.entriesTotalMin),exits,
-                    ull(c.offNsMin/1000000u),permille,mean,ull(A830IfpcWakeP50Us(c)),ull(c.wakeHist[0]),ull(c.wakeHist[1]),
-                    ull(c.wakeHist[2]),ull(c.wakeHist[3]),ull(c.wakeHist[4]),ull(c.wakeHist[5]),ull(c.wakeHist[6]));
+    int n=snprintf(line,bytes,"status %d entries %llu boots %u ifpc_active %u ifpc_negotiated %u ifpc_fallbacks %u "
+                   "startup_hwcg_valid %u startup_hwcg_global 0x%x startup_hwcg_p2s 0x%x hwcg_loads %u hwcg_timeouts %u gx_off %u ",
+                   status,ull(c.entries),c.boots,c.active,c.negotiated,c.fallbacks,c.hwcgValid,c.hwcgGlobal,c.hwcgP2s,
+                   c.hwcgLoads,c.hwcgTimeouts,c.gxOff);
+    if(n<0)return n;
+    size_t at=size_t(n)<bytes?size_t(n):bytes;
+    int m=snprintf(line+at,bytes-at,"ifpc_off_ns_min %llu ifpc_samples %llu ifpc_off_samples %llu submit_wakes %llu "
+                   "submit_wake_failures %llu submit_wake_last_us %llu submit_wake_max_us %llu keepalive_timeouts %llu "
+                   "entries_total_min %llu exits_min %llu residency_ms_min %llu off_permille %u ",
+                   ull(c.offNsMin),ull(c.samples),ull(c.offSamples),ull(c.wakes),ull(c.wakeFailures),ull(c.wakeLastUs),
+                   ull(c.wakeMaxUs),ull(c.keepaliveTimeouts),ull(c.entriesTotalMin),exits,ull(c.offNsMin/1000000u),permille);
+    if(m<0)return m;
+    n+=m;at=size_t(n)<bytes?size_t(n):bytes;
+    m=snprintf(line+at,bytes-at,"submit_wake_mean_us %llu submit_wake_p50_le_us %llu "
+               "submit_wake_hist %llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+               mean,ull(A830IfpcWakeP50Us(c)),ull(c.wakeHist[0]),ull(c.wakeHist[1]),ull(c.wakeHist[2]),ull(c.wakeHist[3]),
+               ull(c.wakeHist[4]),ull(c.wakeHist[5]),ull(c.wakeHist[6]));
+    return m<0?m:n+m;
 }
 static_assert(A830IfpcWakeBuckets==7,"A830IfpcLine prints seven buckets");
 #endif
