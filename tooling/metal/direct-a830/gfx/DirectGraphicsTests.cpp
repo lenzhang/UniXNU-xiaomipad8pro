@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "DirectGraphicsPipeline.hpp"
+#include "DirectGraphicsCompiler.h"
 #include "air.h"
 #include "AdrenoPM4.h"
 #include "../tiler/DirectGmemTiler.hpp"
@@ -646,7 +647,8 @@ void patches(std::span<const uint8_t> library)
                 bindings.vertex_strides[2] = 16;
                 StageBindings hull_bindings;
                 hull_bindings.buffers[GFX_HULL_FACTORS] = {0x5000000, 0x100};
-                hull_bindings.patch = {.factor_offset = 2, .instance_stride = 48, .factor_scale = 1.5f};
+                hull_bindings.patch = {.factor_offset = 2, .instance_stride = 48, .factor_scale = 1.5f,
+                                       .patch_index_offset = 1, .patch_indices = true, .control_index_offset = 3};
                 const auto domain = pipeline.program(Program::RenderingVertex), fs = pipeline.program(Program::Fragment);
                 const auto vs = pipeline.program(Program::PatchVertex), hull = pipeline.program(Program::Hull);
                 const bool inspect = inspect_opcodes && !winding && partition == pow2;
@@ -659,8 +661,11 @@ void patches(std::span<const uint8_t> library)
                 const auto hull_data = pipeline.prepare(Program::Hull, hull_bindings);
                 check((domain_data.buffer_mask & 6) == 6 && !domain_data.written_buffers, "attribute buffers");
                 check(hull_data.buffer_mask & 1 << GFX_HULL_FACTORS && !hull_data.written_buffers, "factor buffer");
-                for (const uint32_t word : {2u, 48u})
-                    check(std::ranges::find(hull_data.data, word) != hull_data.data.end(), "factor offset and stride");
+                // The translator's control::PUSH_FIELDS, in its order; the last word it reads ends the block.
+                const std::array<uint32_t, 6> hull_words{2, 48, std::bit_cast<uint32_t>(1.5f), 1, 1, 3};
+                const auto told = std::span(hull_data.data).subspan(std::min<size_t>(hull_data.data.size(), GFX_PUSH_START));
+                check(told.size() >= 5 && std::equal(told.begin(), told.begin() + std::min(told.size(), hull_words.size()),
+                                                     hull_words.begin()), "the hull stage's six words");
 
                 const auto dbo = resident(0x100000100000, domain, domain_data);
                 const auto fbo = resident(0x100000900000, fs, fs_data);
@@ -687,14 +692,11 @@ void patches(std::span<const uint8_t> library)
                 const uint32_t spacing = partition == fractional_odd ? TESS_FRACTIONAL_ODD :
                                          partition == fractional_even ? TESS_FRACTIONAL_EVEN : TESS_EQUAL;
                 const uint32_t ds_param = pm4.reg(PC_DS_PARAM(A8XX).reg);
-                check(ds_param == PC_DS_PARAM(A8XX, .spacing = a6xx_tess_spacing(spacing), .output = TESS_CW_TRIS).value ||
-                      ds_param == PC_DS_PARAM(A8XX, .spacing = a6xx_tess_spacing(spacing), .output = TESS_CCW_TRIS).value,
-                      "tessellation spacing");
-                static uint32_t clockwise[2][4];
-                if (!winding)
-                    clockwise[quad][partition] = ds_param;
-                else
-                    check(ds_param != clockwise[quad][partition], "the output winding reaches the tessellator");
+                // Metal's clockwise is SPIR-V's VertexOrderCcw with an upper-left domain origin (an M5 Pro's front faces,
+                // metalmatrix tess.winding), which Turnip programs as TESS_CW_TRIS (tess_output_upper_left).
+                check(ds_param == PC_DS_PARAM(A8XX, .spacing = a6xx_tess_spacing(spacing),
+                                              .output = winding ? TESS_CCW_TRIS : TESS_CW_TRIS).value,
+                      "tessellation spacing and output winding");
                 // Three outer and one inner float with the patch header word, or four and two.
                 const uint32_t factor_stride = quad ? 28 : 20;
                 check(patch->subdraw_size && patch->subdraw_size <= 0x4040 / factor_stride / 2, "half of the factor buffer");
@@ -702,6 +704,7 @@ void patches(std::span<const uint8_t> library)
                 // ir3's hull and domain parameters: the parameter buffer behind the factors.
                 const uint64_t params = buffer + 0x4040;
                 size_t parameter_loads = 0;
+                std::map<unsigned, unsigned> addressed; // state block -> loads that name the buffer
                 for (const auto& [slot, at] : pm4.loads) {
                     const uint64_t address = pm4.words[at] | uint64_t(pm4.words[at + 1] & 0xffff) << 32;
                     if (address < constants || address >= constants + words.size() * 4)
@@ -709,12 +712,15 @@ void patches(std::span<const uint8_t> library)
                     const auto* load = words.data() + (address - constants) / 4;
                     ++parameter_loads;
                     if (slot.first == SB6_VS_SHADER)
-                        check(load[0] == load[1] && load[0], "one vertex per patch");
-                    else if (load + 8 <= words.data() + words.size() && load[4] == uint32_t(params))
-                        check(load[5] == params >> 32 && load[6] == uint32_t(buffer) && load[7] == buffer >> 32,
-                              "factor and parameter addresses");
+                        check(load[0] == load[1] && load[0] && load[0] == 16 * pm4.reg(PC_HS_PARAM_1(A8XX).reg),
+                              "one vertex per patch, in the local memory the patch gets");
+                    else if (load + 8 <= words.data() + words.size())
+                        addressed[slot.first] += load[4] == uint32_t(params) && load[5] == params >> 32 &&
+                                                 load[6] == uint32_t(buffer) && load[7] == buffer >> 32;
                 }
                 check(parameter_loads >= 3, "parameters for the vertex, hull and domain stages");
+                check(addressed[SB6_HS_SHADER] == 1 && addressed[SB6_DS_SHADER] == 1,
+                      "the hull and domain stages know the parameters behind the factors");
 
                 const auto domain_xyz = pm4.reg(REG_A6XX_VFD_CNTL_3);
                 check((domain_xyz >> 16 & 0xff) != 0xfc && (domain_xyz >> 24 & 0xff) == (domain_xyz >> 16 & 0xff) + 1,
@@ -759,6 +765,11 @@ void patches(std::span<const uint8_t> library)
     check(primitive.linkage(Pass::Rendering).fragment_components > 0, "primitive id varying");
     // A pipeline without a fragment function, and one whose state the pipeline does not state.
     check(!DirectGraphicsPipeline::compile({library, "quad_patch_vs"}, {}, options).has_fragment(), "depth-only patches");
+    // A fragment function that reads [[primitive_id]] gets the patch's position, which the hull stage stores.
+    const auto plain = DirectGraphicsPipeline::compile({library, "triangle_patch_vs"}, {library, "msaa_fs"}, options);
+    const auto named = DirectGraphicsPipeline::compile({library, "triangle_patch_vs"}, {library, "primid_fs"}, options);
+    check(!std::ranges::equal(plain.program(Program::Hull).binary, named.program(Program::Hull).binary),
+          "the hull stage stores the patch's position for the fragment function");
     auto bad = options;
     bad.tessellation.partition_mode = 9;
     rejects("unknown partition mode", [&] {
