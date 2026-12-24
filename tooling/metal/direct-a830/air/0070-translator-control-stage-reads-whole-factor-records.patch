@@ -1,0 +1,208 @@
+Subject: [PATCH] link: the control stage reads a factor record its buffer holds whole, or none
+
+A patch whose factor record runs past the bound range had the factors that are inside it: the words
+outside read 0 one by one, so a triangle's three edges were real, its inside factor 0 became 1, and
+the patch drew. A consumer that binds a Metal buffer at its own length (the Direct engine) meets
+this in every draw past the buffer's end.
+
+The control stage now reads a record its range holds only in part as zeros, which cull the patch.
+Metal's validation refuses such a draw (offset plus the bytes used must not pass the buffer's
+length). The range's words are the bound: an offset, a stride and a record are multiples of 4 bytes.
+The interpreter tests bind buffers of every even length and refuse a load outside one.
+
+The typed-refusal test follows 0069: a fragment `[[primitive_id]]` behind the evaluation stage links.
+---
+diff --git a/crates/metal2vulkan/src/pipeline/link/tessellation/control.rs b/crates/metal2vulkan/src/pipeline/link/tessellation/control.rs
+--- a/crates/metal2vulkan/src/pipeline/link/tessellation/control.rs
++++ b/crates/metal2vulkan/src/pipeline/link/tessellation/control.rs
+@@ -60,7 +60,11 @@
+ //! `half`s, low half first, the first `half` that word's high one where the address is 2 past a
+ //! multiple of 4. The binder refuses an odd offset or stride. The descriptor binds the buffer from
+ //! an aligned base below the bind offset, as a buffer slot's: the address adds the pushed residual.
+-//! A word outside the bound range reads 0 (contained), which culls. Edge `k` is Vulkan's outer
++//! A patch's factors are read only where the bound range holds the words of every one of them
++//! ([`record_held`]); a record the range holds in part, or not at all, reads as zeros, which cull.
++//! Metal's validation stops such a draw (`tessellationFactorBufferOffset` plus the bytes the draw
++//! uses must not pass the buffer's length); without it an M5 draws from whatever follows the
++//! buffer, which this stage must not read. Edge `k` is Vulkan's outer
+ //! level `k` and inside factor `k` its inner level `k` (Metal's edge 0 is the edge `u = 0`, 1 `v =
+ //! 0`, 2 `u = 1` or `w = 0`, 3 `v = 1`, as Vulkan's outer levels; SPIRV-Cross maps them lane for
+ //! lane too). Then, as Metal states:
+@@ -258,6 +262,29 @@ pub struct Sources {
+     pub members: [u32; 6],
+ }
+
++/// Whether the bound range of `factors` holds every word of the `bytes`-byte factor record at the
++/// byte `address`: a record it holds in part is no record (the module docs). The range's length is
++/// counted in whole words, so the record that ends in half a word at the range's end is not held;
++/// Metal's offsets and strides are multiples of 4, and so is a record's size.
++fn record_held(
++    fb: &mut FunctionBuilder<'_>,
++    factors: GlobalId,
++    address: Value,
++    bytes: u32,
++) -> BResult<Value> {
++    let base = fb.module().global_value(factors)?;
++    let len = fb.array_length(base, 0)?;
++    let two = ku(fb, 2)?;
++    let first = fb.binary(BinOp::ShiftRightLogical, address, two)?;
++    let to_end = ku(fb, bytes - 1)?;
++    let end = fb.binary(BinOp::IAdd, address, to_end)?;
++    let last = fb.binary(BinOp::ShiftRightLogical, end, two)?;
++    // Both ends: an address whose record wraps past 2^32 begins outside.
++    let first = fb.binary(BinOp::ULessThan, first, len)?;
++    let last = fb.binary(BinOp::ULessThan, last, len)?;
++    fb.binary(BinOp::LogicalAnd, first, last)
++}
++
+ /// Declare the factor, patch index, and (for `c`'s control-point index type) control-point
+ /// index buffers, the push fields at `c.push_offset`, and the push block.
+ pub fn declare_sources(mb: &mut ModuleBuilder, c: &Control) -> BResult<Sources> {
+@@ -480,7 +507,12 @@ pub fn levels(
+         let at = fb.binary(BinOp::IMul, instance, stride)?;
+         address = fb.binary(BinOp::IAdd, address, at)?;
+     }
+-    let halves = factor_halves(fb, src.factors, address, edges + insides)?;
++    let held = record_held(fb, src.factors, address, Control::factor_bytes(c.domain))?;
++    let none = ku(fb, 0)?;
++    let halves = factor_halves(fb, src.factors, address, edges + insides)?
++        .into_iter()
++        .map(|half| fb.select(held, half, none))
++        .collect::<BResult<Vec<_>>>()?;
+     // Each factor is classified on its bits (the module docs).
+     // 1. An edge factor that is not above zero (negative, zero, or NaN: bits outside
+     //    `[0x0001, 0x7c00]`) culls the patch.
+diff --git a/crates/metal2vulkan/src/pipeline/link/tessellation/control/tests.rs b/crates/metal2vulkan/src/pipeline/link/tessellation/control/tests.rs
+--- a/crates/metal2vulkan/src/pipeline/link/tessellation/control/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/link/tessellation/control/tests.rs
+@@ -224,15 +224,27 @@ fn pack(domain: PatchDomain, offset: u32, patches: &[Vec<u16>]) -> Vec<u32> {
+     words_of(&bytes)
+ }
+
+-/// The levels [`levels`] computes for patches `0..patches` of instances `0..instances` with
+-/// `factors` bound and `push` (residual offset, instance stride, scale) pushed: per invocation,
+-/// the outer levels then the inner ones, as `float`s.
++/// [`run_levels_of`] the whole words `factors`.
+ fn run_levels(
+     c: &Control,
+     factors: &[u32],
+     push: (u32, u32, f32),
+     patches: u32,
+     instances: u32,
++) -> Vec<Vec<f32>> {
++    run_levels_of(c, &le_words(factors), push, patches, instances)
++}
++
++/// The levels [`levels`] computes for patches `0..patches` of instances `0..instances` with the
++/// bytes `factors` bound and `push` (residual offset, instance stride, scale) pushed: per
++/// invocation, the outer levels then the inner ones, as `float`s. The interpreter refuses an
++/// access outside the bytes.
++fn run_levels_of(
++    c: &Control,
++    factors: &[u8],
++    push: (u32, u32, f32),
++    patches: u32,
++    instances: u32,
+ ) -> Vec<Vec<f32>> {
+     let (edges, insides) = c.counts();
+     let per = (edges + insides) as u32;
+@@ -267,7 +279,7 @@ fn run_levels(
+             Buffer {
+                 slot: Some(FACTOR_SLOT),
+                 address: None,
+-                bytes: le_words(factors),
++                bytes: factors.to_vec(),
+             },
+             Buffer {
+                 slot: Some(out_slot()),
+@@ -552,6 +564,43 @@ fn each_step_function_addresses_its_factors() {
+     assert_eq!(got[1], [0.0, 0.0, 0.0, 0.0, 1.0, 1.0]);
+ }
+
++/// A patch is drawn from its factors only where the bound bytes hold the whole record: every even
++/// length up to three records, at an offset that is a multiple of 4 and at one that is not.
++/// Each patch the buffer does not hold whole is culled, one that holds six of a triangle's eight
++/// bytes (all three edges) or eight of a quad's twelve (all four) too, and no byte outside the
++/// buffer is read: the interpreter refuses such an access.
++#[test]
++fn a_factor_record_the_buffer_holds_in_part_culls() {
++    for domain in [PatchDomain::Triangle, PatchDomain::Quad] {
++        let c = control(domain, Partition::Integer, 64);
++        let (edges, insides) = c.counts();
++        let size = Control::factor_bytes(domain);
++        for offset in [0u32, 2] {
++            // The contained reads need one word; the binder's range is never empty.
++            for length in (4..=offset + 3 * size + 2).step_by(2) {
++                let bytes = vec![h(3.0); length as usize / 2]
++                    .into_iter()
++                    .flat_map(u16::to_le_bytes)
++                    .collect::<Vec<u8>>();
++                let got = run_levels_of(&c, &bytes, (offset, 0, 1.0), 4, 1);
++                for (p, got) in (0u32..).zip(got) {
++                    // The words of the record: Metal's records end on a word.
++                    let whole = (offset + (p + 1) * size).next_multiple_of(4) <= length;
++                    let want = if whole {
++                        vec![3.0; edges + insides]
++                    } else {
++                        [vec![0.0; edges], vec![1.0; insides]].concat()
++                    };
++                    assert_eq!(
++                        got, want,
++                        "{domain:?} offset {offset} length {length} patch {p}"
++                    );
++                }
++            }
++        }
++    }
++}
++
+ /// Factors at any even byte are read from that byte, each `half` its own: an offset or an instance
+ /// stride 2 past a multiple of 4, which plain Metal reads at that byte (Metal probe case
+ /// `factor_offset_2` on an M4), as one at a multiple of 4, for each step function and both domains.
+diff --git a/crates/metal2vulkan/src/tests/engine_tessellation.rs b/crates/metal2vulkan/src/tests/engine_tessellation.rs
+--- a/crates/metal2vulkan/src/tests/engine_tessellation.rs
++++ b/crates/metal2vulkan/src/tests/engine_tessellation.rs
+@@ -1112,9 +1112,8 @@ fn a_tessellation_pipeline_links_four_stages_on_every_profile_with_tessellation(
+ }
+
+ /// What the control stage does not implement or the device lacks is a typed refusal: a factor
+-/// maximum Metal rejects, a fragment function reading `[[primitive_id]]`, and multiview
+-/// tessellation without `multiviewTessellationShader` (MoltenVK's profile; RADV's has it and the
+-/// pipeline requires it).
++/// maximum Metal rejects, and multiview tessellation without `multiviewTessellationShader`
++/// (MoltenVK's profile; RADV's has it and the pipeline requires it).
+ #[test]
+ fn what_the_control_stage_cannot_do_is_refused_typed() {
+     let Some(bc) = fixture() else { return };
+@@ -1124,23 +1123,14 @@ fn what_the_control_stage_cannot_do_is_refused_typed() {
+     let dev = device("moltenvk-m3");
+     let budget = Budget::standard();
+     let compile = |d: &RenderPipelineDescriptor| dev.compile_render_pipeline(d, &budget);
+-    let not_implemented = |r: Result<_, Error>, what: &str| match r {
+-        Err(Error::Unsupported(u)) => {
+-            assert_eq!(u.feature, Feature::Tessellation, "{what}");
+-            assert_eq!(u.needs, Needs::NotImplemented, "{what}");
+-        }
+-        other => panic!("{what}: {:?}", other.map(|_| ())),
+-    };
+-    not_implemented(
+-        compile(&tessellation_pipeline(
+-            &bc,
+-            &fragments,
+-            "tess_quad_buffer",
+-            Some("tess_fragment_primitive"),
+-            None,
+-        )),
+-        "primitive id",
+-    );
++    compile(&tessellation_pipeline(
++        &bc,
++        &fragments,
++        "tess_quad_buffer",
++        Some("tess_fragment_primitive"),
++        None,
++    ))
++    .expect("a fragment [[primitive_id]] behind the evaluation stage links");
+     let t = TessellationDescriptor {
+         max_tessellation_factor: 24,
+         ..Default::default()
