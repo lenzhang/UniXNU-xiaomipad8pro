@@ -1,4 +1,4 @@
-# capnative probe rows: reference = name=Apple M5 Pro, macOS 27.2.1, MTL_DEBUG_LAYER=1, 2026-12-23 (cap.cubic.astc*, cap.cubic.argpair, cap.ycbcr.*, cap.pvrtc.* 2026-12-24)
+# capnative probe rows: reference = name=Apple M5 Pro, macOS 27.2.1, MTL_DEBUG_LAYER=1, 2026-12-23 (cap.cubic.astc*, cap.cubic.argpair, cap.ycbcr.*, cap.pvrtc.*, cap.family.* 2026-12-24)
 # id status w h tol hash (mtlmatrix --run; compare readbacks with conformance.py; the tablet must match before an answer flips)
 cap.vol.bc1.sample status=ok w=468 h=1 tol=f32:0.00588235:0 hash=7d26b8cd440f83a8
 cap.vol.bc1.copy status=ok w=8 h=1 tol=f32:0:0 hash=d6d5be43eee7a95b
@@ -81,3 +81,21 @@ cap.pvrtc.164 status=ok w=1365 h=1 tol=f32:0.006:0 hash=ff95ecb3f800b544
 cap.pvrtc.165 status=ok w=1365 h=1 tol=f32:0.006:0 hash=162fa54fed9d2295
 cap.pvrtc.166 status=ok w=1365 h=1 tol=f32:0.006:0 hash=3c5ca2a619639c08
 cap.pvrtc.167 status=ok w=1365 h=1 tol=f32:0.006:0 hash=b2576ab3f2477376
+cap.family.tables status=ok w=180 h=1 tol=f32:0.02:0 hash=1d4fe99e632e2506
+cap.family.tables.array status=ok w=120 h=1 tol=f32:0.02:0 hash=f3d347513b1c4e7b
+cap.family.threadgroup status=ok w=256 h=1 tol=f32:0:0 hash=2c885f1ccdea44fe
+cap.family.constant-offset status=ok w=60 h=1 tol=f32:0:0 hash=3853740a127ed22b
+cap.family.int64.kernel status=ok w=384 h=1 tol=f32:0:0 hash=e2516cffcbdc294e
+cap.family.int64.fragment status=ok w=192 h=1 tol=f32:0:0 hash=4352f7ac47cdb27e
+cap.family.resolve.sample0 status=ok w=64 h=1 tol=f32:0.0001:0 hash=2d747748e88e653e
+cap.family.resolve.min status=ok w=64 h=1 tol=f32:0.0001:0 hash=51dfdc9babf4703b
+cap.family.resolve.max status=ok w=64 h=1 tol=f32:0.0001:0 hash=4d1785b85a3a8cd3
+cap.family.resolve.memoryless.min status=ok w=64 h=1 tol=f32:0.0001:0 hash=51dfdc9babf4703b
+cap.family.resolve.d16.max status=ok w=64 h=1 tol=f32:0.0001:0 hash=1dcf493f97da3ca1
+cap.family.resolve.d32fs8.min status=ok w=64 h=1 tol=f32:0.0001:0 hash=51dfdc9babf4703b
+cap.family.resolve.stencil status=ok w=64 h=1 tol=f32:0:0 hash=3de653cc70c48593
+cap.family.resolve.layer status=ok w=64 h=1 tol=f32:0.0001:0 hash=51dfdc9babf4703b
+cap.family.dualsource.color status=ok w=256 h=1 tol=f32:0.002:0 hash=790a1261f245ff0b
+cap.family.dualsource.one-minus-color status=ok w=256 h=1 tol=f32:0.002:0 hash=5ca79a00c59b3aeb
+cap.family.dualsource.alpha status=ok w=256 h=1 tol=f32:0.002:0 hash=53da6651ac9ca983
+cap.family.dualsource.one-minus-alpha status=ok w=256 h=1 tol=f32:0.002:0 hash=1cd9f1006a5f6dfb

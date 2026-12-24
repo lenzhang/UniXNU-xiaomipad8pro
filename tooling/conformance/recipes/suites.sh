@@ -94,7 +94,7 @@ build() {
     metalmatrix)
       mkdir -p "$W/build/metalmatrix"
       nice -n 19 clang -arch arm64 -O2 -fobjc-arc -Wall -Wextra -Wno-unused-parameter -Wno-deprecated-declarations \
-        -Wno-four-char-constants -framework Foundation -framework Metal -framework IOSurface "$CF/metalmatrix/mtlmatrix.m" \
+        -Wno-four-char-constants -framework Foundation -framework Metal -framework IOSurface -framework QuartzCore "$CF/metalmatrix/mtlmatrix.m" \
         -o "$W/build/metalmatrix/mtlmatrix" ;;
     *) echo "unknown suite $1" >&2; exit 2 ;;
   esac

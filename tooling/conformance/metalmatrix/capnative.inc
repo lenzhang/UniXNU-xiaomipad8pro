@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // capnative: the probe rows of the native-capability lane (cap-native-exposures-1223), one family of the metalmatrix probe.
-// The cases use mtlmatrix.m's helpers; mtlmatrix.m includes this file after famIOSurface and calls famCapNative() from build():
-//
-//   #include "capnative.inc"            (after famIOSurface)
-//   famCapNative();                     (last line of build())
+// The cases use mtlmatrix.m's helpers; mtlmatrix.m includes this file after famIOSurface and calls famCapNative() and
+// famCapFamily() last in build().
 //
 // Each row is the evidence an answer needs before it may flip to YES; the Apple GPU's readback is the reference. A row whose
 // capability the device refuses reports "unsupported" (the tablet's answer today) and must turn "ok" and match the Mac first.
@@ -24,6 +22,9 @@
 //                          ASTC 4x4 HDR (Catmull-Rom on the Mac, M5 Pro 12-24) with its linear control, and ASTC LDR;
 //                          argpair: an RGBA8 and an R32Float argument-buffer image through one cubic sampler in one draw.
 //   cap.pvrtc.<n>          Apple1: the eight PVRTC formats (MTL 160-167), pseudo-random blocks at every mip level read back.
+//   cap.family.*           Apple1-Apple3: argument tables of 31 textures, 16 samplers, 31 attributes and 60 fragment inputs, 31
+//                          threadgroup arguments and 16 KB, constant offsets of 4 bytes, 64-bit integers, depth and stencil
+//                          resolve with each filter, the four source-1 blend factors.
 //   cap.ycbcr.<code>.*     Apple1-Apple3: the video formats CoreAnimation maps an IOSurface code to (MTL 500-510, 550, 562) and
 //                          the split-plane RGB of 540: texture.read, a linear 2x magnification, and a render whose planes the
 //                          CPU reads back as codes; kernel: the same surface read by a kernel; copy: both planes of a blit.
@@ -762,4 +763,323 @@ static void famCapNative(void) {
     gH = 1;
     return nil;
   });
+}
+
+// ---- the remaining rows of Apple1 to Apple3 in Apple's feature set tables (2026-10-23), one probe each
+static NSString *capList(int n, const char *pattern, const char *separator) {
+  NSMutableArray *items = [NSMutableArray array];
+  for (int i = 0; i < n; i++) [items addObject:[@(pattern) stringByReplacingOccurrencesOfString:@"#" withString:@(i).stringValue]];
+  return [items componentsJoinedByString:@(separator)];
+}
+static id<MTLLibrary> capLibrary(NSString *body, NSString **err) {
+  NSError *e = nil;
+  id<MTLLibrary> lib = [D newLibraryWithSource:[@"#include <metal_stdlib>\nusing namespace metal;\n"
+      "vertex float4 full_vs(uint id [[vertex_id]]) { return float4(float2(id & 1, id >> 1) * 4 - 1, 0.5, 1); }\n" stringByAppendingString:body]
+                                     options:nil error:&e];
+  if (!lib) *err = e.localizedDescription ?: @"library";
+  return lib;
+}
+static id<MTLComputePipelineState> capKernel(NSString *body, NSString *name, NSString **err) {
+  id<MTLLibrary> lib = capLibrary(body, err);
+  NSError *e = nil;
+  id<MTLComputePipelineState> ps = lib ? [D newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:&e] : nil;
+  if (lib && !ps) *err = e.localizedDescription ?: @"compute pipeline";
+  return ps;
+}
+static id<MTLRenderPipelineState> capRender(id<MTLLibrary> lib, NSString *vs, NSString *fs, void (^set)(MTLRenderPipelineDescriptor *), NSString **err) {
+  MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+  d.vertexFunction = [lib newFunctionWithName:vs];
+  d.fragmentFunction = fs ? [lib newFunctionWithName:fs] : nil;
+  d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;
+  if (set) set(d);
+  NSError *e = nil;
+  id<MTLRenderPipelineState> ps = [D newRenderPipelineStateWithDescriptor:d error:&e];
+  if (!ps) *err = e.localizedDescription ?: @"render pipeline";
+  return ps;
+}
+static id<MTLTexture> capTexture(MTLPixelFormat f, int w, int h, MTLTextureUsage usage, MTLStorageMode mode) {
+  MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:NO];
+  d.usage = usage;
+  d.storageMode = mode;
+  return [D newTextureWithDescriptor:d];
+}
+static void famCapFamily(void) {
+  // the argument tables at their limits: row 0 = texture i, row 1 = texture i through sampler i, row 2 = 60 scalar inputs made of
+  // attribute i, vertex texture i and i; "array" indexes array<texture2d, 31> and array<sampler, 16> with a buffer's value
+  for (int v = 0; v < 2; v++) {
+    add(v ? @"cap.family.tables.array" : @"cap.family.tables", ^NSString * {
+      NSString *body = [NSString stringWithFormat:
+          @"struct In { %@ };\nstruct Out { float4 position [[position]]; %@ };\n"
+          "vertex Out limits_vs(In in [[stage_in]], uint id [[vertex_id]], %@) {\n  Out o; o.position = float4(float2(id & 1, id >> 1) * 4 - 1, 0.5, 1);\n"
+          "  const float a[31] = {%@}; const float t[31] = {%@};\n%@\n  return o; }\n"
+          "fragment float4 limits_fs(Out in [[stage_in]], %@, %@) {\n  const int x = int(in.position.x), y = int(in.position.y);\n"
+          "  if (y == 0) { switch (x) { %@ } }\n  if (y == 1) { switch (x) { %@ } }\n  if (y == 2) { switch (x) { %@ } }\n  return float4(-1); }\n"
+          "fragment float4 array_fs(float4 p [[position]], array<texture2d<float>, 31> t [[texture(0)]], array<sampler, 16> s [[sampler(0)]],\n"
+          "                         constant uint &shift [[buffer(0)]]) {\n  float4 r = 0; const uint x = uint(p.x);\n"
+          "  for (uint i = 0; i < 31; ++i) { const uint k = (i + shift) %% 31; const float4 c = p.y < 1 ? t[k].read(uint2(0)) : t[k].sample(s[k %% 16], float2(0.5));\n"
+          "    if (k == x) r = c; }\n  return r; }\n",
+          capList(31, "float2 a# [[attribute(#)]];", " "), capList(60, "float v#;", " "), capList(31, "texture2d<float> t# [[texture(#)]]", ", "),
+          capList(31, "in.a#.x + in.a#.y", ", "), capList(31, "t#.read(uint2(0)).x", ", "), capList(60, "  o.v# = a[# % 31] + t[# % 31] + #;", "\n"),
+          capList(31, "texture2d<float> t# [[texture(#)]]", ", "), capList(16, "sampler s# [[sampler(#)]]", ", "),
+          capList(31, "case #: return t#.read(uint2(0));", " "), capList(16, "case #: return t#.sample(s#, float2(0.5));", " "),
+          capList(60, "case #: return float4(in.v#);", " ")];
+      NSString *e = nil;
+      id<MTLLibrary> lib = capLibrary(body, &e);
+      if (!lib) return e;
+      const int W = 60, H = v ? 2 : 3;
+      id<MTLRenderPipelineState> ps = capRender(lib, v ? @"full_vs" : @"limits_vs", v ? @"array_fs" : @"limits_fs", ^(MTLRenderPipelineDescriptor *d) {
+        if (v) return;
+        MTLVertexDescriptor *a = [MTLVertexDescriptor vertexDescriptor];
+        for (int i = 0; i < 31; i++) {
+          a.attributes[i].format = MTLVertexFormatFloat2;
+          a.attributes[i].offset = 4 * (i % 3);
+          a.attributes[i].bufferIndex = i;
+          a.layouts[i].stride = 16;
+        }
+        d.vertexDescriptor = a;
+      }, &e);
+      if (!ps) return e;
+      id<MTLTexture> rt = target(MTLPixelFormatRGBA32Float, W, H);
+      id<MTLCommandBuffer> cb = [Q commandBuffer];
+      id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:passColor(rt, MTLLoadActionClear, MTLClearColorMake(0, 0, 0, 1))];
+      [re setRenderPipelineState:ps];
+      for (int i = 0; i < 31; i++) {
+        id<MTLTexture> t = capTexture(MTLPixelFormatRGBA32Float, 1, 1, MTLTextureUsageShaderRead, MTLStorageModeShared);
+        const float c[4] = {i + 0.25f, 100.0f - i, i * i, 1};
+        [t replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:c bytesPerRow:16];
+        [re setFragmentTexture:t atIndex:i];
+        if (!v) {
+          float data[16];
+          for (int k = 0; k < 16; k++) data[k] = 1000 * i + 7 * (k % 4);       // the same for every vertex
+          [re setVertexTexture:t atIndex:i];
+          [re setVertexBytes:data length:sizeof data atIndex:i];
+        }
+      }
+      for (int i = 0; i < 16; i++) [re setFragmentSamplerState:[D newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]] atIndex:i];
+      const uint32_t shift = 5;
+      [re setFragmentBytes:&shift length:4 atIndex:0];
+      [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+      [re endEncoding];
+      if ((e = finish(cb))) return e;
+      gTol = tolF(0.02f, 0);
+      return readColor(rt, 0, 0, NO);
+    });
+  }
+  // 31 threadgroup arguments, 512 threads, and the whole 16 KB of threadgroup memory
+  add(@"cap.family.threadgroup", ^NSString * {
+    NSString *e = nil;
+    id<MTLComputePipelineState> ps = capKernel([NSString stringWithFormat:
+        @"kernel void tg(device float *out [[buffer(0)]], uint i [[thread_index_in_threadgroup]], %@) {\n"
+        "  if (i < 4) { %@ }\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  float r = 0; %@\n  out[i] = r; }\n",
+        capList(31, "threadgroup float *g# [[threadgroup(#)]]", ", "), capList(31, "g#[i] = # * 4 + i;", " "),
+        capList(31, "r += g#[(i + #) & 3] * (# + 1);", " ")], @"tg", &e);
+    if (!ps) return e;
+    if (ps.maxTotalThreadsPerThreadgroup < 512) return @"maxTotalThreadsPerThreadgroup < 512";
+    id<MTLBuffer> out = buf(NULL, 1024 * 4);
+    id<MTLCommandBuffer> cb = [Q commandBuffer];
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    [ce setComputePipelineState:ps];
+    [ce setBuffer:out offset:0 atIndex:0];
+    for (int i = 0; i < 31; i++) [ce setThreadgroupMemoryLength:16 atIndex:i];
+    [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+    id<MTLComputePipelineState> mem = capKernel(@"kernel void tgmem(device float *out [[buffer(0)]], threadgroup float *g [[threadgroup(0)]], uint i [[thread_index_in_threadgroup]]) {\n"
+        "  for (uint k = 0; k < 8; ++k) g[i * 8 + k] = i * 8 + k;\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "  float r = 0; for (uint k = 0; k < 8; ++k) r += g[(511 - i) * 8 + k];\n  out[512 + i] = r; }\n", @"tgmem", &e);
+    if (!mem) { [ce endEncoding]; return e; }
+    [ce setComputePipelineState:mem];
+    [ce setThreadgroupMemoryLength:16384 atIndex:0];
+    [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+    [ce endEncoding];
+    if ((e = finish(cb))) return e;
+    readBufferF32(out, 1024);
+    gTol = tolF(0, 0);
+    return nil;
+  });
+  // constant buffers at every multiple of four bytes, in a kernel and in a fragment function
+  add(@"cap.family.constant-offset", ^NSString * {
+    NSString *e = nil;
+    NSString *params = capList(30, "constant packed_float4 &c# [[buffer(#)]]", ", "), *pick = capList(30, "case #: return c#;", " ");
+    id<MTLLibrary> lib = capLibrary([NSString stringWithFormat:
+        @"fragment float4 offset_fs(float4 p [[position]], %@) { switch (int(p.x)) { %@ } return 0; }\n"
+        "static float4 pick(uint x, %@) { switch (x) { %@ } return 0; }\n"
+        "kernel void offset_cs(device float4 *out [[buffer(30)]], uint i [[thread_position_in_grid]], %@) { out[i] = pick(i, %@); }\n",
+        params, pick, capList(30, "constant packed_float4 &c#", ", "), pick, params, capList(30, "c#", ", ")], &e);
+    if (!lib) return e;
+    id<MTLRenderPipelineState> ps = capRender(lib, @"full_vs", @"offset_fs", nil, &e);
+    if (!ps) return e;
+    NSError *ne = nil;
+    id<MTLComputePipelineState> cs = [D newComputePipelineStateWithFunction:[lib newFunctionWithName:@"offset_cs"] error:&ne];
+    if (!cs) return ne.localizedDescription ?: @"compute pipeline";
+    float words[64];
+    for (int i = 0; i < 64; i++) words[i] = i * 3 + 1;
+    id<MTLBuffer> b = buf(words, sizeof words), out = buf(NULL, 30 * 16);
+    id<MTLTexture> rt = target(MTLPixelFormatRGBA32Float, 30, 1);
+    id<MTLCommandBuffer> cb = [Q commandBuffer];
+    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:passColor(rt, MTLLoadActionClear, MTLClearColorMake(0, 0, 0, 1))];
+    [re setRenderPipelineState:ps];
+    for (int i = 0; i < 30; i++) [re setFragmentBuffer:b offset:4 * i atIndex:i];
+    [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [re endEncoding];
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    [ce setComputePipelineState:cs];
+    for (int i = 0; i < 30; i++) [ce setBuffer:b offset:4 * i atIndex:i];
+    [ce setBuffer:out offset:0 atIndex:30];
+    [ce dispatchThreadgroups:MTLSizeMake(30, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [ce endEncoding];
+    if ((e = finish(cb))) return e;
+    readBufferF32(out, 120);
+    gTol = tolF(0, 0);
+    return readColor(rt, 0, 0, NO);
+  });
+  // 64-bit integer math (Apple3), in a kernel and in a fragment function
+  for (int v = 0; v < 2; v++) {
+    add(v ? @"cap.family.int64.fragment" : @"cap.family.int64.kernel", ^NSString * {
+      NSString *e = nil;
+      NSString *ops = @"static ulong op(uint k, ulong a, ulong b) {\n  const long s = as_type<long>(a), t = as_type<long>(b);\n  switch (k) {\n"
+          "  case 0: return a + b; case 1: return a - b; case 2: return a * b; case 3: return a / (b | 1); case 4: return a % (b | 1);\n"
+          "  case 5: return as_type<ulong>(s / (t | 1)); case 6: return as_type<ulong>(s % (t | 1)); case 7: return a << (b & 63); case 8: return a >> (b & 63);\n"
+          "  case 9: return as_type<ulong>(s >> (b & 63)); case 10: return a & b; case 11: return a | b; case 12: return a ^ ~b;\n"
+          "  case 13: return ulong(a < b) | ulong(s < t) << 1 | ulong(a == b) << 2 | ulong(s >= t) << 3; case 14: return min(a, b); case 15: return as_type<ulong>(max(s, t));\n"
+          "  case 16: return ulong(uint(a)) * ulong(uint(b)); case 17: return as_type<ulong>(long(int(a)) * long(int(b)));\n"
+          "  case 18: return as_type<uint>(float(a)); case 19: return as_type<uint>(float(s)); case 20: return as_type<ulong>(abs(s)); case 21: return popcount(a);\n"
+          "  case 22: return clz(a); default: return as_type<ulong>(uint2(as_type<uint2>(a).y, as_type<uint2>(b).x)); } }\n"
+          "static uint2 cell(uint i, constant ulong *v) { return as_type<uint2>(op(i % 24, v[i / 24], v[(i / 24 * 5 + 3) % 8])); }\n"
+          "kernel void int64_cs(device uint2 *out [[buffer(1)]], constant ulong *v [[buffer(0)]], uint i [[thread_position_in_grid]]) { out[i] = cell(i, v); }\n"
+          "fragment float4 int64_fs(float4 p [[position]], constant ulong *v [[buffer(0)]]) { const uint2 r = cell(uint(p.y) * 24 + uint(p.x), v);\n"
+          "  return float4(r.x & 0xffff, r.x >> 16, r.y & 0xffff, r.y >> 16); }\n";
+      static const uint64_t values[8] = {0, 1, 0xffffffffull, 0x100000000ull, 0x8000000000000000ull, 0xfffffffffffffff3ull, 0x123456789abcdef1ull, 0x0000000700000005ull};
+      gTol = tolF(0, 0);
+      id<MTLCommandBuffer> cb = [Q commandBuffer];
+      if (v) {
+        id<MTLLibrary> lib = capLibrary(ops, &e);
+        id<MTLRenderPipelineState> ps = lib ? capRender(lib, @"full_vs", @"int64_fs", nil, &e) : nil;
+        if (!ps) return e;
+        id<MTLTexture> rt = target(MTLPixelFormatRGBA32Float, 24, 8);
+        id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:passColor(rt, MTLLoadActionClear, MTLClearColorMake(0, 0, 0, 1))];
+        [re setRenderPipelineState:ps];
+        [re setFragmentBytes:values length:sizeof values atIndex:0];
+        [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [re endEncoding];
+        return finish(cb) ?: readColor(rt, 0, 0, NO);
+      }
+      id<MTLComputePipelineState> ps = capKernel(ops, @"int64_cs", &e);
+      if (!ps) return e;
+      id<MTLBuffer> out = buf(NULL, 192 * 8);
+      id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+      [ce setComputePipelineState:ps];
+      [ce setBytes:values length:sizeof values atIndex:0];
+      [ce setBuffer:out offset:0 atIndex:1];
+      [ce dispatchThreadgroups:MTLSizeMake(192, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+      [ce endEncoding];
+      if ((e = finish(cb))) return e;
+      readBufferU32(out, 384);
+      return nil;
+    });
+  }
+  // MSAA depth resolve with its three filters (Apple3), stencil resolve: a slanted plane, so the samples of a pixel differ
+  for (int v = 0; v < 8; v++) {
+    const char *names[] = {"sample0", "min", "max", "memoryless.min", "d16.max", "d32fs8.min", "stencil", "layer"};
+    add([NSString stringWithFormat:@"cap.family.resolve.%s", names[v]], ^NSString * {
+      const int W = 16, H = 16;
+      const MTLPixelFormat pf = v == 4 ? MTLPixelFormatDepth16Unorm : v >= 5 && v < 7 ? MTLPixelFormatDepth32Float_Stencil8 : MTLPixelFormatDepth32Float;
+      const BOOL stencil = pf == MTLPixelFormatDepth32Float_Stencil8;
+      MTLTextureDescriptor *d = [MTLTextureDescriptor new];
+      d.textureType = MTLTextureType2DMultisample;
+      d.pixelFormat = pf; d.width = W; d.height = H; d.sampleCount = 4;
+      d.usage = MTLTextureUsageRenderTarget;
+      d.storageMode = v == 3 && capMemoryless() ? MTLStorageModeMemoryless : MTLStorageModePrivate;
+      id<MTLTexture> ms = [D newTextureWithDescriptor:d];
+      MTLTextureDescriptor *r = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:W height:H mipmapped:NO];
+      r.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+      r.storageMode = MTLStorageModePrivate;
+      if (v == 7) { r.textureType = MTLTextureType2DArray; r.arrayLength = 3; }
+      id<MTLTexture> rt = [D newTextureWithDescriptor:r];
+      if (!ms || !rt) return @"unsupported: 4x depth texture";
+      NSString *e = nil;
+      id<MTLLibrary> lib = capLibrary(@"vertex float4 slope_vs(uint id [[vertex_id]]) { const float2 p = float2(id & 1, id >> 1) * 4 - 1;\n"
+                                       "  return float4(p, 0.5 + 0.21 * p.x + 0.17 * p.y, 1); }\n", &e);
+      if (!lib) return e;
+      id<MTLRenderPipelineState> ps = capRender(lib, @"slope_vs", nil, ^(MTLRenderPipelineDescriptor *p) {
+        p.colorAttachments[0].pixelFormat = MTLPixelFormatInvalid;
+        p.depthAttachmentPixelFormat = pf;
+        if (stencil) p.stencilAttachmentPixelFormat = pf;
+        p.rasterSampleCount = 4;
+      }, &e);
+      if (!ps) return e;
+      MTLDepthStencilDescriptor *ds = [MTLDepthStencilDescriptor new];
+      ds.depthCompareFunction = MTLCompareFunctionLess;           // clear depth 0.6: the plane is behind it in one corner
+      ds.depthWriteEnabled = YES;
+      if (stencil) ds.backFaceStencil.depthStencilPassOperation = ds.frontFaceStencil.depthStencilPassOperation = MTLStencilOperationReplace;
+      MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+      rp.depthAttachment.texture = ms;
+      rp.depthAttachment.resolveTexture = rt;
+      rp.depthAttachment.resolveSlice = v == 7 ? 2 : 0;
+      rp.depthAttachment.loadAction = MTLLoadActionClear;
+      rp.depthAttachment.clearDepth = 0.6;
+      rp.depthAttachment.storeAction = MTLStoreActionMultisampleResolve;
+      rp.depthAttachment.depthResolveFilter = v == 0 || v == 6 ? MTLMultisampleDepthResolveFilterSample0 : v == 2 || v == 4 ?
+          MTLMultisampleDepthResolveFilterMax : MTLMultisampleDepthResolveFilterMin;
+      if (stencil) {
+        rp.stencilAttachment.texture = ms;
+        rp.stencilAttachment.resolveTexture = rt;
+        rp.stencilAttachment.loadAction = MTLLoadActionClear;
+        rp.stencilAttachment.clearStencil = 3;
+        rp.stencilAttachment.storeAction = MTLStoreActionMultisampleResolve;
+      }
+      id<MTLCommandBuffer> cb = [Q commandBuffer];
+      id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+      [re setRenderPipelineState:ps];
+      [re setDepthStencilState:[D newDepthStencilStateWithDescriptor:ds]];
+      [re setStencilReferenceValue:77];
+      [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+      [re endEncoding];
+      if ((e = finish(cb))) return e;
+      gTol = tolF(v == 6 ? 0 : 0.0001f, 0);
+      id<MTLBuffer> out = buf(NULL, W * H * 4);
+      const BOOL s8 = v == 6;
+      const int bpp = s8 ? 1 : pf == MTLPixelFormatDepth16Unorm ? 2 : 4;
+      cb = [Q commandBuffer];
+      id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+      [be copyFromTexture:rt sourceSlice:v == 7 ? 2 : 0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, H, 1) toBuffer:out
+          destinationOffset:0 destinationBytesPerRow:W * bpp destinationBytesPerImage:W * H * bpp
+                    options:!stencil ? MTLBlitOptionNone : s8 ? MTLBlitOptionStencilFromDepthStencil : MTLBlitOptionDepthFromDepthStencil];
+      [be endEncoding];
+      if ((e = finish(cb))) return e;
+      float values[256];
+      for (int i = 0; i < W * H; i++)
+        values[i] = bpp == 1 ? ((uint8_t *)out.contents)[i] : bpp == 2 ? ((uint16_t *)out.contents)[i] / 65535.0f : ((float *)out.contents)[i];
+      readBufferF32(buf(values, sizeof values), W * H);
+      return nil;
+    });
+  }
+  // dual-source blending (Apple2): the four source-1 factors
+  for (int v = 0; v < 4; v++) {
+    const char *names[] = {"color", "one-minus-color", "alpha", "one-minus-alpha"};
+    add([NSString stringWithFormat:@"cap.family.dualsource.%s", names[v]], ^NSString * {
+      NSString *e = nil;
+      id<MTLLibrary> lib = capLibrary(@"struct Two { float4 a [[color(0), index(0)]]; float4 b [[color(0), index(1)]]; };\n"
+          "fragment Two two_fs(float4 p [[position]]) { const float x = p.x / 16, y = p.y / 16;\n"
+          "  return {float4(x, y, 0.5, 0.75), float4(y, x, 1 - x, 1 - y)}; }\n", &e);
+      if (!lib) return e;
+      const MTLBlendFactor f[] = {MTLBlendFactorSource1Color, MTLBlendFactorOneMinusSource1Color, MTLBlendFactorSource1Alpha, MTLBlendFactorOneMinusSource1Alpha};
+      const MTLBlendFactor rgb = f[v], alpha = f[v | 2];
+      id<MTLRenderPipelineState> ps = capRender(lib, @"full_vs", @"two_fs", ^(MTLRenderPipelineDescriptor *d) {
+        MTLRenderPipelineColorAttachmentDescriptor *c = d.colorAttachments[0];
+        c.pixelFormat = MTLPixelFormatRGBA16Float;
+        c.blendingEnabled = YES;
+        c.sourceRGBBlendFactor = MTLBlendFactorOne; c.destinationRGBBlendFactor = rgb;
+        c.sourceAlphaBlendFactor = MTLBlendFactorOne; c.destinationAlphaBlendFactor = alpha;
+      }, &e);
+      if (!ps) return e;
+      id<MTLTexture> rt = target(MTLPixelFormatRGBA16Float, 16, 16);
+      id<MTLCommandBuffer> cb = [Q commandBuffer];
+      id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:passColor(rt, MTLLoadActionClear, MTLClearColorMake(0.25, 0.5, 0.75, 1))];
+      [re setRenderPipelineState:ps];
+      [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+      [re endEncoding];
+      if ((e = finish(cb))) return e;
+      gTol = tolF(0.002f, 0);
+      return readColor(rt, 0, 0, NO);
+    });
+  }
 }

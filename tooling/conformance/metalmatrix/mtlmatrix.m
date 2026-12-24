@@ -2438,6 +2438,8 @@ static void famIOSurface(void) {
   });
 }
 
+#include "capnative.inc"
+
 static uint64_t fnv(const void *p, size_t n) {
   uint64_t h = 1469598103934665603ull;
   const uint8_t *b = p;
@@ -2466,6 +2468,8 @@ static void build(void) {
   famIcb();
   famAttach();
   famIOSurface();
+  famCapNative();
+  famCapFamily();
 }
 
 static void openDevice(NSString *dir) {
