@@ -298,6 +298,26 @@ static void touchScreenActivity()
       if (rig.frame({rig.at(1, 1200, 1000)})) { ++tickles; at = i; }
     CHECK(tickles == 1 && at == 13);   // 104 ms
   }
+  // Out and back inside that gap: owed all the same, once.
+  {
+    reset();
+    TouchRig rig;
+    CHECK(rig.frame({rig.at(1, 1000, 1000)}) == 1 && rig.frame({rig.at(1, 1200, 1000)}) == 0);
+    unsigned tickles = 0;
+    for (unsigned i = 0; i < 200; ++i) tickles += rig.frame({rig.at(1, 1000, 1000)});
+    CHECK(tickles == 1);
+  }
+  // A lift macOS refused, and its retry with it for a while: the finger that lands next at the same place is a new one.
+  {
+    reset();
+    TouchRig rig;
+    rig.frame({rig.at(1, 500, 500)});
+    advance(5000);
+    rig.screen.answer = kIOReturnOffline;
+    CHECK(rig.frame({}) == 0 && rig.frame({}) == 0);
+    rig.screen.answer = kIOReturnSuccess;
+    CHECK(rig.frame({rig.at(2, 500, 500)}) == 1);
+  }
   // Two fingers, one resting, one moving: the moving one's movement counts, the resting one adds nothing; when the mover rests too,
   // nothing; its lift counts and leaves the resting one silent.
   {
@@ -531,6 +551,52 @@ static void coverTrackpadMultitouch()
   CHECK(gTickles == rest + 2);
 }
 
+// Reports macOS did not take leave no contact behind: the next hold, with the same identifiers at the same place, is a landing.
+static void coverTrackpadRefused()
+{
+  using Origin = pianokeyboard::Origin;
+  const auto frame = [](uint8_t state) {
+    pianokeyboard::CoverMtFrame f = twoFingers();
+    for (auto &finger : f.f) finger.state = state;
+    return f;
+  };
+  const pianokeyboard::CoverMtFrame start = frame(pianotouch::kMtStateStart), touching = frame(pianotouch::kMtStateTouching),
+                                    lift = frame(pianotouch::kMtStateLift), gone = frame(pianotouch::kMtStateGone), empty = {};
+  // what the two fingers of the second hold send first, and what macOS missed of the first hold's end
+  enum class Second { start, lostStart };
+  enum class End { refused, refusedDriver, never };
+  for (const End end : {End::refused, End::refusedDriver, End::never})
+    for (const Second second : {Second::start, Second::lostStart}) {
+      if (end == End::never && second == Second::lostStart) continue;   // nothing tells it from the first hold
+      reset();
+      gNowMs = 1000;
+      PianoKeyboard driver;
+      PianoKeyboardMT mt;
+      driver.fMtHid = &mt;
+      driver.sendMt(start, gNowMs);
+      advanceMs(1000);
+      driver.sendMt(touching, gNowMs);
+      CHECK(gTickles == 1);
+      advanceMs(1000);
+      mt.answer = kIOReturnOffline;
+      if (end != End::never)
+        for (const auto *f : {&lift, &gone, &empty}) driver.sendMt(*f, gNowMs, end == End::refusedDriver ? Origin::driver : Origin::cover);
+      advanceMs(1000);
+      if (second == Second::lostStart) driver.sendMt(start, gNowMs);
+      CHECK(gTickles == 1);
+      mt.answer = kIOReturnSuccess;
+      driver.sendMt(second == Second::start ? start : touching, gNowMs);
+      CHECK(gTickles == 2 && gLastSender == &mt);
+      // and it rests like any other, a frame macOS did not take in between included
+      for (unsigned i = 0; i < 100; ++i) {
+        advanceMs(8);
+        mt.answer = i == 50 ? kIOReturnNotReady : kIOReturnSuccess;
+        driver.sendMt(touching, gNowMs);
+      }
+      CHECK(gTickles == 2);
+    }
+}
+
 // ------------------------------------------------------------------------------------------------------------------- the power changes
 // A touchpad report as the cover's touch frames carry it (tests/keyboard_host.cpp's touchpad): the buttons and up to three
 // {flags, id, x, y}. kTouch: touching, in range, valid.
@@ -750,6 +816,7 @@ int main()
   touchScreenActivity();
   coverKeyboard();
   coverTrackpadMultitouch();
+  coverTrackpadRefused();
   coverPowerChanges();
   usbPointer();
   if (failures) {

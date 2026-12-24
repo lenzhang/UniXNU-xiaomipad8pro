@@ -72,10 +72,12 @@ class UserActivity {
 // the last report it took), each with the position at which it last counted: where it landed, or where it was at the last tickle its
 // own movement gave. So a slow drag counts each time it has gone the distance, however little it moves per frame, and the wobble of a
 // resting finger never adds up. A landing or a lift inside the limiter's gap is covered by the tickle at most kMinGapNs before it; a
-// movement inside it stays owed, and a later report gives it. The caller serialises the calls (one device, one delivery thread or lock).
+// movement inside it stays owed, wherever the contact goes meanwhile, and a later report gives it. The caller serialises the calls (one
+// device, one delivery thread or lock).
 struct ActivityContact {
   uint8_t id;      // the device's own contact identifier
   int32_t x, y;    // the report's units
+  bool start = false;   // the report says it begins here: a landing, whatever was held under its identifier
 };
 template <unsigned Contacts>
 class ContactActivity {
@@ -85,24 +87,33 @@ class ContactActivity {
   template <class Tickle>
   void user(const ActivityContact *c, unsigned n, int32_t moveX, int32_t moveY, const Tickle &tickle)
   {
-    bool acted = false, moved[Contacts] = {};
-    for (unsigned i = 0; i < Contacts; ++i) {
-      Held &h = held_[i];
+    bool acted = false;
+    for (Held &h : held_) {
       if (!h.down) continue;
       const ActivityContact *now = find(c, n, h.at.id);
-      if (!now) {
+      if (!now || now->start) {
         h.down = false;
         acted = true;
-      } else if (far(now->x, h.at.x, moveX) || far(now->y, h.at.y, moveY)) {
-        moved[i] = acted = true;
+        continue;
       }
+      h.owed |= far(now->x, h.at.x, moveX) || far(now->y, h.at.y, moveY);
+      acted |= h.owed;
     }
     for (unsigned k = 0; k < n; ++k) acted |= land(c[k]);
     if (!acted || !tickle()) return;
-    for (unsigned i = 0; i < Contacts; ++i)
-      if (moved[i]) held_[i].at = *find(c, n, held_[i].at.id);
+    for (Held &h : held_)
+      if (h.down && h.owed) h = Held{true, false, *find(c, n, h.at.id)};
   }
-  // A report the driver made and macOS took (a cancel, a release): it ends every contact, and nobody did anything.
+  // A report of the user's that macOS did not take: nothing counts, and a contact that is not down in it is over. (Kept, it would make
+  // the next one with its identifier at its place look like a finger that rests.)
+  void refused(const ActivityContact *c, unsigned n)
+  {
+    for (Held &h : held_) {
+      const ActivityContact *now = h.down ? find(c, n, h.at.id) : nullptr;
+      h.down = now && !now->start;
+    }
+  }
+  // A report the driver made (a cancel, a release): it ends every contact, taken or not, and nobody did anything.
   void driver()
   {
     for (Held &h : held_) h.down = false;
@@ -110,7 +121,7 @@ class ContactActivity {
 
  private:
   struct Held {
-    bool down = false;
+    bool down = false, owed = false;   // owed: it moved, and the limiter has let no tickle through since
     ActivityContact at = {};
   } held_[Contacts];
 
@@ -129,7 +140,7 @@ class ContactActivity {
       if (h.down && h.at.id == c.id) return false;
       if (!h.down && !free) free = &h;
     }
-    if (free) *free = Held{true, c};
+    if (free) *free = Held{true, false, c};
     return free != nullptr;
   }
 };

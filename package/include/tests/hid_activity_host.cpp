@@ -202,6 +202,11 @@ static void contacts()
   CHECK(report({{7, 200, 120}}) == 1 && report({{7, 200, 120}}) == 1);
   open = true;
   CHECK(report({{7, 200, 120}}) == 1 && report({{7, 200, 120}}) == 0);
+  // owed also when it has come back meanwhile; counted, it rests where it is
+  open = false;
+  CHECK(report({{7, 240, 120}}) == 1 && report({{7, 200, 120}}) == 1);
+  open = true;
+  CHECK(report({{7, 200, 120}}) == 1 && report({{7, 200, 120}}) == 0);
   // one that moves takes nothing from one that creeps: each has its own position
   CHECK(report({{7, 200, 120}, {8, 0, 0}}) == 1);
   CHECK(report({{7, 206, 120}, {8, 50, 0}}) == 1 && report({{7, 210, 120}, {8, 50, 0}}) == 1);

@@ -1462,15 +1462,18 @@ void PianoKeyboard::sendMt(const CoverMtFrame &frame, uint64_t now, Origin origi
   const IOReturn rc = report ? fMtHid->handleReport(report) : kIOReturnNoMemory;
   OSSafeReleaseNULL(report);
   ++fMtSent;
-  if (rc == kIOReturnSuccess && origin == Origin::cover) {
+  if (origin == Origin::cover) {
     pianohid::ActivityContact down[kMtFrameFingers];
     unsigned n = 0;
-    for (unsigned i = 0; i < frame.n; ++i)
-      if (frame.f[i].state == pianotouch::kMtStateStart || frame.f[i].state == pianotouch::kMtStateTouching)
-        down[n++] = {frame.f[i].id, frame.f[i].x, frame.f[i].y};
-    fMtHid->fContacts.user(down, n, kMtActivityMoveX, kMtActivityMoveY, [this] { return fMtHid->fActivity.tickle(fMtHid); });
-  } else if (rc == kIOReturnSuccess) {
-    fMtHid->fContacts.driver();
+    for (unsigned i = 0; i < frame.n; ++i) {
+      const bool start = frame.f[i].state == pianotouch::kMtStateStart;
+      if (start || frame.f[i].state == pianotouch::kMtStateTouching) down[n++] = {frame.f[i].id, frame.f[i].x, frame.f[i].y, start};
+    }
+    if (rc == kIOReturnSuccess)
+      fMtHid->fContacts.user(down, n, kMtActivityMoveX, kMtActivityMoveY, [this] { return fMtHid->fActivity.tickle(fMtHid); });
+    else fMtHid->fContacts.refused(down, n);
+  } else {
+    fMtHid->fContacts.driver();   // the fingers' state here ended with it, whether macOS took the report or not
   }
   if (rc != kIOReturnSuccess && (++fMtErrors <= 5 || fMtErrors % 1000 == 0))
     note("mt: handleReport %#x (%u failures)", rc, fMtErrors);
