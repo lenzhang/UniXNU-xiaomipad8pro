@@ -17,8 +17,8 @@
 #                environment or ~/.config/piano/env; PIANO_TOUCH_CALIBRATION= in the environment does not read the file),
 #                PIANO_TOUCH_INVERT_Y (this unit's Y orientation, environment or ~/.config/piano/env: 1 reversed, 0 not; the
 #                default of piano-touch-flip=auto, before the calibration's invert_y and the panel; docs/drivers/touch.md §5),
-#                K27_KERNEL (the kernel the KC will link, default the 0059 one: the import check, and the CPU latency hold compiled
-#                in when it exports piano_cpuidle_latency_hold), LLVM_NM
+#                K27_KERNEL (the kernel the KC will link, default the 0059 one, required: the import check, and the CPU latency
+#                hold compiled in when it exports piano_cpuidle_latency_hold)
 # The calibration (private: made by xiaomipad-8pro-mainline tools/extract-thp-calibration.py from the vendor thp_config.ini) is
 # checked and turned into out/native-kexts/PianoTouch/gen/PianoTouchCalibration.h by tooling/k27/gen-touch-calibration.py, which
 # prints which one is used; absent or invalid: the linear map. Neither the file, its path nor its hash is in any committed file.
@@ -28,6 +28,7 @@
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 . "$D/tooling/k27/k27-sdk-env.sh" headers
+. "$D/tooling/k27/probe.sh"
 HID=$K27_HEADER_ROOT/inc-hid
 P=$D/package/PianoTouch; O=$D/out/native-kexts/PianoTouch
 [ -f "$HID/IOKit/hid/IOHIDDevice.h" ] || { echo "Error: no IOKit/hid headers at $HID" >&2; exit 1; }
@@ -45,9 +46,9 @@ for PANEL in boe:b7999389d49decb14019e24ce68c6fbb0a388e26391b9b0ab913e285c5e44c6
       # Not the pinned image: the known set PIANO_FWSET names (default os3, whose row is the pin itself, so it is never
       # consulted there) may carry this panel file; a match is staged and embedded as the file is (the runtime logs the
       # embedded image's size and the sha string below), anything else refuses exactly as the pin does.
-      SETID=""
+      SETID=none
       if [ -n "${PIANO_FWSET:-}" ] && [ "${PIANO_FWSET:-os3}" != "os3" ]; then
-        SETID=$(python3 - "$SRC" "novatek_nt36532_piano_fw_$NAME.bin" "$D" 2> /dev/null <<'PY' || true
+        probe_output SETID "PIANO_FWSET known set" python3 - "$SRC" "novatek_nt36532_piano_fw_$NAME.bin" "$D" <<'PY'
 import hashlib, pathlib, sys
 sys.path.insert(0, sys.argv[3] + '/tooling/firmware')
 import fwsets
@@ -56,10 +57,11 @@ row = fwsets.find(s, sys.argv[2])
 data = pathlib.Path(sys.argv[1]).read_bytes()
 if row and fwsets.matches(row, len(data), hashlib.sha256(data).hexdigest()):
     print(s['id'])
+else:
+    print('none')
 PY
-)
       fi
-      if [ -n "$SETID" ]; then
+      if [ "$SETID" != none ]; then
         BYTES=$(wc -c < "$SRC" | tr -d ' ') SHA=$(shasum -a 256 "$SRC" | cut -d' ' -f1)
         echo "PianoTouch: $(basename "$SRC") is the $SETID known set (sha256 $SHA)"
       else
@@ -106,9 +108,10 @@ done
 # The CPU latency hold of a read burst (k27 0061's piano_cpuidle_latency_hold, docs/power.md §2) is compiled in only when the kernel
 # the KC links exports it: the KC linker takes no weak imports, so a call into a kernel without it would not link.
 HOLD=0
-NM=${LLVM_NM:-/opt/homebrew/opt/llvm/bin/llvm-nm}; [ -x "$NM" ] || NM=nm
-# grep -c reads to the end (grep -q would stop early and fail the pipe under pipefail).
-if [ -f "$KERNEL" ] && [ "$("$NM" "$KERNEL" 2>/dev/null | grep -c ' _piano_cpuidle_latency_hold$' || true)" -gt 0 ]; then HOLD=1; fi
+if probe_input "CPU latency hold (K27_KERNEL)" "$KERNEL"; then
+  probe_answer hold "CPU latency hold" 'present|absent' python3 -B "$D/tooling/k27/probe-symbols.py" "$KERNEL" _piano_cpuidle_latency_hold
+  if [ "$hold" = present ]; then HOLD=1; fi
+fi
 if [ "$HOLD" = 1 ]; then echo "PianoTouch: CPU latency hold compiled in ($(basename "$KERNEL") exports piano_cpuidle_latency_hold)" >&2
 else echo "PianoTouch: no CPU latency hold ($(basename "$KERNEL") has no piano_cpuidle_latency_hold; K27_KERNEL=... a 0061+ kernel)" >&2; fi
 python3 "$D/tooling/k27/build-native-kext.py" PianoTouch "$P/PianoTouch.cpp" "$P/GeniSpi.c" "$D/tooling/k27/NativeKextGlue.cpp" "$GEN" \

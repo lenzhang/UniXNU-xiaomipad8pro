@@ -15,6 +15,7 @@
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 . "$D/tooling/k27/k27-sdk-env.sh" headers
+. "$D/tooling/k27/probe.sh"
 HID=$K27_HEADER_ROOT/inc-hid
 P=$D/package/PianoKeyboard; O=$D/out/native-kexts/PianoKeyboard
 [ -f "$HID/IOKit/hid/IOHIDDevice.h" ] || { echo "Error: no IOKit/hid headers at $HID" >&2; exit 1; }
@@ -33,9 +34,9 @@ else
     # Not the pinned image: the known set PIANO_FWSET names (default os3, whose row is the pin itself, so it is never
     # consulted there) may carry MCU_Upgrade.bin; a match is staged and embedded as the file is (the generated source's
     # _piano_keyboard_firmware_size is the staged file's size, which the runtime logs), anything else refuses as the pin does.
-    SETID=""
+    SETID=none
     if [ -n "${PIANO_FWSET:-}" ] && [ "${PIANO_FWSET:-os3}" != "os3" ]; then
-      SETID=$(python3 - "$FW" "MCU_Upgrade.bin" "$D" 2> /dev/null <<'PY' || true
+      probe_output SETID "PIANO_FWSET known set" python3 - "$FW" "MCU_Upgrade.bin" "$D" <<'PY'
 import hashlib, pathlib, sys
 sys.path.insert(0, sys.argv[3] + '/tooling/firmware')
 import fwsets
@@ -44,10 +45,11 @@ row = fwsets.find(s, sys.argv[2])
 data = pathlib.Path(sys.argv[1]).read_bytes()
 if row and fwsets.matches(row, len(data), hashlib.sha256(data).hexdigest()):
     print(s['id'])
+else:
+    print('none')
 PY
-)
     fi
-    if [ -n "$SETID" ]; then
+    if [ "$SETID" != none ]; then
       FW_BYTES=$(wc -c < "$FW" | tr -d ' ') FW_SHA=$(shasum -a 256 "$FW" | cut -d' ' -f1)
       echo "PianoKeyboard: $(basename "$FW") is the $SETID known set (sha256 $FW_SHA)"
     else
