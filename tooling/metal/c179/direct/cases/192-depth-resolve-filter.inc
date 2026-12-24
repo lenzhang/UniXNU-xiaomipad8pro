@@ -6,6 +6,7 @@
 static void dm192(id<MTLDevice> device, char** argv)
 {
     using namespace dm188Fixture;
+    require([[(id)device valueForKey:@"supportsMSAADepthResolveFilter"] boolValue], "dm192 device answer");
     auto shaders = library(device, argv[2]);
     auto queue = [device newCommandQueue];
     const auto make = [&](MTLPixelFormat format, NSUInteger samples, NSUInteger layers, MTLStorageMode mode) {
