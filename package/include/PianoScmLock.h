@@ -19,9 +19,12 @@
 //          counts one more holder: the count lives in the kext and is changed under the kext's own hold mutex, which is held while
 //          waiting, so a kext's threads queue behind its first waiter. Waiting sleeps 1 ms per try (callers are in thread context;
 //          the SCM yielding calls already sleep), reports the holder at the first wait and every second, and is bounded: after
-//          bound_ms (default 30 s) the waiter takes the word over (counted, reported). A holder past 30 s is either stuck in the
-//          secure world (then the Gunyah watchdog resets the board soon anyway) or a leaked lock; taking over keeps the system going
-//          and never turns a wait into a new failure path for the caller.
+//          bound_ms (default 30 s) without a beat the waiter takes the word over (counted, reported). The bound restarts whenever
+//          the holder's beat word or the owner changes since the waiter's last look, so a call that is legitimately still inside
+//          the secure world (INTERRUPTED resumes or a WAITQ wait) keeps its lock however long it takes, and only a holder that
+//          shows no sign of life is taken over (a leaked lock; the Gunyah watchdog resets a stuck board soon anyway).
+//   beat:  the holder increments sm8750_scm_beat through piano_scm_lock_beat(l) while it owns the word (the SCM layer calls it at
+//          every INTERRUPTED resume of a yielding call and every WAITQ wait slice).
 //   give:  the last holder of the kext compare-exchanges tag -> 0; finding another tag there (taken over) is counted, not undone.
 //   use:   the kext's Sm8750Scm ops->lock/unlock take and give it around every yielding request (after / before the kext's own SCM
 //          mutex: lock order SCM mutex -> hold mutex), and a multi-call sequence takes it once around the whole sequence (the calls
@@ -66,11 +69,19 @@ typedef struct PianoScmLock {
     // Under the hold mutex:
     uint32_t holds;            // this kext's current holders (sequences and calls)
     uint32_t takes, contended, taken_over, lost, unbalanced, max_wait_ms;
+    volatile uint32_t *beat;   // &sm8750_scm_beat (host tests: a word of their own; NULL: no beat)
 } PianoScmLock;
 
 static inline uint32_t piano_scm_lock_owner(const PianoScmLock *l)
 {
     return l && l->word ? __atomic_load_n(l->word, __ATOMIC_ACQUIRE) : 0;
+}
+
+// The holder's liveness beat: only while it owns the word (a word taken over is the new owner's).
+static inline void piano_scm_lock_beat(PianoScmLock *l)
+{
+    if (!l || !l->word || !l->beat || piano_scm_lock_owner(l) != l->tag) return;
+    __atomic_fetch_add(l->beat, 1u, __ATOMIC_RELEASE);
 }
 
 static inline void piano_scm_lock_report(PianoScmLock *l, uint32_t event, uint32_t other, uint32_t waited)
@@ -91,14 +102,27 @@ static inline int piano_scm_lock_take(PianoScmLock *l)
         return PianoScmLockOk;
     }
     const uint32_t bound = l->bound_ms ? l->bound_ms : (uint32_t)PianoScmLockDefaultBoundMs;
-    uint32_t waited = 0, other = 0;
+    uint32_t waited = 0, other = 0, quiet = 0, last_other = 0;
+    uint32_t last_beat = l->beat ? __atomic_load_n(l->beat, __ATOMIC_ACQUIRE) : 0;
     int answer = PianoScmLockOk;
     for (;;) {
         uint32_t expected = 0;
         if (__atomic_compare_exchange_n(l->word, &expected, l->tag, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) break;
         if (expected == l->tag) break;   // ours already (a release that found it taken over, then handed back): keep it
         other = expected;
-        if (waited >= bound) {
+        // The bound is "bound_ms without a beat": a beat of the holder, or a change of owner, restarts it.
+        if (l->beat) {
+            const uint32_t beat = __atomic_load_n(l->beat, __ATOMIC_ACQUIRE);
+            if (beat != last_beat) {
+                quiet = 0;
+                last_beat = beat;
+            }
+        }
+        if (expected != last_other) {
+            quiet = 0;
+            last_other = expected;
+        }
+        if (quiet >= bound) {
             // Take it over from whoever holds it now (if that changes under us, try again).
             if (__atomic_compare_exchange_n(l->word, &expected, l->tag, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
                 l->taken_over++;
@@ -116,6 +140,7 @@ static inline int piano_scm_lock_take(PianoScmLock *l)
         }
         l->ops->sleep_ms(l->ops->context, 1);
         waited++;
+        quiet++;
     }
     if (waited && answer == PianoScmLockOk) piano_scm_lock_report(l, PianoScmLockGot, other, waited);
     if (waited > l->max_wait_ms) l->max_wait_ms = waited;
@@ -156,6 +181,7 @@ static inline void piano_scm_lock_give(PianoScmLock *l)
 #include <libkern/libkern.h>
 
 extern "C" volatile uint32_t sm8750_scm_owner;   // PianoA830's (board/PianoA830.cpp)
+extern "C" volatile uint32_t sm8750_scm_beat;    // PianoA830's (board/PianoA830.cpp): the holder's liveness beat
 
 struct PianoScmKernelLock {
     PianoScmLock lock;
@@ -190,7 +216,7 @@ static inline void piano_scm_kernel_report(void *c, uint32_t event, uint32_t oth
     IOLog("%s: secure-call lock (sm8750_scm_owner, ours %#x): %s\n", k->label, k->lock.tag, line);
 }
 #define PIANO_SCM_KERNEL_LOCK(name, tag, label)                                                                                  \
-    PianoScmKernelLock name = {{&sm8750_scm_owner, (tag), 0, &name.ops, 0, 0, 0, 0, 0, 0, 0},                                    \
+    PianoScmKernelLock name = {{&sm8750_scm_owner, (tag), 0, &name.ops, 0, 0, 0, 0, 0, 0, 0, &sm8750_scm_beat},                  \
                                {&name, piano_scm_kernel_sleep, piano_scm_kernel_mutex_lock, piano_scm_kernel_mutex_unlock,       \
                                 piano_scm_kernel_report},                                                                         \
                                nullptr, (label)}

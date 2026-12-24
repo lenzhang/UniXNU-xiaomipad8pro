@@ -196,7 +196,7 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoPower "$P/PianoPower.cpp" "$P
 # lock words (package/include/PianoScmLock.h, docs/scm-lock.md) and its optional LLCC audit gate.
 # The kernel must define the remaining imports.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$D/out/native-kexts/PianoPower/objects.json" "$KERNEL" --library-prefix _piano_log_verbose \
-  --library-prefix _native_ufs_part_ --library-prefix _sm8750_rpmh_drv2_owner --library-prefix _sm8750_scm_owner \
+  --library-prefix _native_ufs_part_ --library-prefix _sm8750_rpmh_drv2_owner --library-prefix _sm8750_scm_owner --library-prefix _sm8750_scm_beat \
   --library-prefix _piano_spmi_words --library-prefix _piano_rsc_irq_ --library-prefix _piano_a830_llcc_audit_wait \
   --library-prefix _piano_a830_llcc_island4_run --library-prefix _Sm8750CmdDbCopy --library-prefix _Sm8750CmdDbBcm \
   --library-prefix _Sm8750BcmCommand --library-prefix _Sm8750RpmhAdspIcc | cut -c1-160 >&2

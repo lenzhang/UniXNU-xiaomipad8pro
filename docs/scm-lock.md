@@ -20,12 +20,19 @@ and MP_VIDEO_VAR (`drivers/video.md` §4.3).
 | Item | What |
 |---|---|
 | Word | `sm8750_scm_owner`, 32 bits, defined by PianoA830 (`board/PianoA830.cpp`), next to its DRV-2 word `sm8750_rpmh_drv2_owner`: PianoA830 links before every user (`configs/k27-native-kexts.txt`), each user's descriptor names `com.unixnu.driver.PianoA830` as a library, so the KC resolves every import to this one copy. 0 free, else the holder's tag |
+| Beat | `sm8750_scm_beat`, 32 bits, beside it (same file, same import rule); the holder bumps it through `piano_scm_lock_beat(l)` while it owns the word: the `Sm8750Scm` `alive` op calls it at every INTERRUPTED resume of a yielding call and every WAITQ wait slice |
 | Tags | `A830` 0x41383330, `POWR` 0x504f5752, `VIDE` 0x56494445, `CDSP` 0x43445350 (`PianoScmTag*`) |
 | Take | compare-exchange 0 → tag. A kext that already holds it (its own sequence, or another of its threads in a call) only counts one more hold: the count is the kext's, under its own hold mutex, held while waiting, so its threads queue behind its first waiter |
 | Wait | 1 ms sleeps (callers are in thread context; yielding SCM calls already sleep); one line at the first wait, every second and when it comes free (`<kext>: secure-call lock (sm8750_scm_owner, ours ...): held by ... `) |
-| Bound | 30 s, then the waiter **takes the word over** (a line, counted): a holder that long is stuck in the secure world (the Gunyah watchdog then resets the board anyway) or leaked the lock; taking over keeps the system running and gives no caller a new failure path |
+| Bound | 30 s without a beat, then the waiter **takes the word over** (a line, counted): the bound restarts whenever the beat word or the owner changed since the waiter's last look, so a call legitimately still inside the secure world (INTERRUPTED resumes, a WAITQ wait with no deadline) keeps its lock, and only a holder that shows no sign of life (leaked lock; the Gunyah watchdog resets a stuck board soon anyway) is taken over; taking over keeps the system running and gives no caller a new failure path |
 | Give | the kext's last hold compare-exchanges tag → 0; a word taken over meanwhile is counted and left alone |
 | Where | every yielding request: the kext's `Sm8750Scm` `ops->lock`/`unlock` take/give one hold after/before its own SCM mutex (lock order: SCM mutex → hold mutex). Every multi-call sequence: one hold around the whole sequence (the calls inside only count). Fast calls (GET_WQ_CTX in the wait-queue interrupt) take nothing |
+| SCM waits | INTERRUPTED resumes and the WAITQ_SLEEP wait have no deadline (the request budget bounds only the EBUSY retry loop); the holder beats while it waits, so the takeover does not fire on a live call |
+
+Liveness rule, in three lines: (1) the holder beats while it owns the word (`piano_scm_lock_beat`, through `Sm8750Scm`'s `alive`
+op at every INTERRUPTED resume of a yielding call and every WAITQ wait slice); (2) the waiter's 30 s bound restarts whenever the
+beat word or the owner changed since its last look; (3) a holder that stops beating is taken over 30 s after its last beat, and
+one that never beats behaves as before.
 
 | Kext | Requests | Sequences |
 |---|---|---|
@@ -36,12 +43,13 @@ and MP_VIDEO_VAR (`drivers/video.md` §4.3).
 
 Without contention a take is one compare-exchange, so nothing else changes. A new user: define `PIANO_SCM_LOCK_KERNEL`, include
 `<PianoScmLock.h>`, declare `PIANO_SCM_KERNEL_LOCK(name, tag, "Label")` with a tag of its own, name PianoA830 as a library in its
-descriptor, list it after PianoA830, and add `--library-prefix _sm8750_scm_owner` to its build script's import check.
+descriptor, list it after PianoA830, and add `--library-prefix _sm8750_scm_owner --library-prefix _sm8750_scm_beat` to its build script's import check.
 
 ## Tests
 
 `package/include/tests/run.sh` (run by the PianoA830 and PianoPower build scripts): nesting, waits and their reports, the bound and
-the take-over, the lost give, unbalanced gives, bad arguments, and two kexts with one and two threads each doing sequences with
-nested calls and lone calls: never both inside, the word free at the end. On the tablet: a boot with `piano-gpu=2` and
-`piano-power=2` together shows either no lock line (no overlap) or `held by 0x...: waiting` followed by `free again`, and no
-`TAKEN OVER`.
+the take-over (also the liveness beat: a holder that beats is never taken over, a holder that stops is taken over 30 s after its last
+beat, a holder that never beats as before), the lost give, unbalanced gives, bad arguments, and two kexts with one and two threads
+each doing sequences with nested calls and lone calls: never both inside, the word free at the end. On the tablet: a boot with
+`piano-gpu=2` and `piano-power=2` together shows either no lock line (no overlap) or `held by 0x...: waiting` followed by
+`free again`, and no `TAKEN OVER`.

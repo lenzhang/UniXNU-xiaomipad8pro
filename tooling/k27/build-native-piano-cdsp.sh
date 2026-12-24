@@ -37,4 +37,5 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoCdsp "$P/PianoCdsp.cpp" "$P/P
   --library-prefix _Sm8750RpmhSetIrqOnly \
   --library-prefix _adreno830_cdsp_cx_proxy \
   --library-prefix _piano_adsp_ipcc_ \
-  --library-prefix _piano_mm_votes --library-prefix _piano_aoss_ --library-prefix _sm8750_scm_owner | cut -c1-160 >&2
+  --library-prefix _piano_mm_votes --library-prefix _piano_aoss_ --library-prefix _sm8750_scm_owner \
+  --library-prefix _sm8750_scm_beat | cut -c1-160 >&2

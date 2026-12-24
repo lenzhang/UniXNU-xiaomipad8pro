@@ -33,7 +33,7 @@ struct Model {
   std::function<void(uint32_t)> onSleep;     // what the other kext does meanwhile (by total ms slept)
   PianoScmLockOps ops{};
   PianoScmLock lock{};
-  Model(volatile uint32_t *w, uint32_t tag, uint32_t bound = 0)
+  Model(volatile uint32_t *w, uint32_t tag, uint32_t bound = 0, volatile uint32_t *b = nullptr)
   {
     word = w;
     ops = {this,
@@ -48,7 +48,7 @@ struct Model {
            },
            [](void *c) { --static_cast<Model *>(c)->mutexDepth; },
            [](void *c, uint32_t e, uint32_t o, uint32_t w) { static_cast<Model *>(c)->events.push_back({e, o, w}); }};
-    lock = {w, tag, bound, &ops, 0, 0, 0, 0, 0, 0, 0};
+    lock = {w, tag, bound, &ops, 0, 0, 0, 0, 0, 0, 0, b};
   }
 };
 
@@ -144,6 +144,52 @@ static void testBound()
   CHECK(word == 0);
 }
 
+// F4: the bound is "30 s without a beat" (or a change of owner). A holder that is alive inside an unbounded secure call
+// (INTERRUPTED resumes or a WAITQ wait: Sm8750Scm's alive op calls piano_scm_lock_beat) is never taken over.
+static void testBeat()
+{
+  // A holder that beats every second for 120 s of fake time is never taken over; the waiter gets the lock at release.
+  volatile uint32_t word = PianoScmTagPower, beat = 0;
+  Model v(&word, PianoScmTagVideo, 0, &beat);
+  v.onSleep = [&](uint32_t ms) {
+    if (ms % 1000 == 0 && ms <= 120000) {
+      beat = beat + 1;
+      if (ms == 120000) word = 0;   // the holder gives it back at 120 s, after its last beat
+    }
+  };
+  CHECK(piano_scm_lock_take(&v.lock) == PianoScmLockOk);
+  CHECK(word == PianoScmTagVideo && v.slept == 120000 && v.lock.taken_over == 0 && v.lock.max_wait_ms == 120000);
+  CHECK(!v.events.empty() && v.events.back().event == PianoScmLockGot && v.events.back().other == PianoScmTagPower &&
+        v.events.back().waited == 120000);
+  piano_scm_lock_give(&v.lock);
+  CHECK(word == 0);
+  // A holder that beats for 5 s and then stops is taken over 30 s after its LAST beat (slept = 35000), reported as today.
+  word = PianoScmTagA830;
+  beat = 0;
+  Model s(&word, PianoScmTagPower, 0, &beat);
+  s.onSleep = [&](uint32_t ms) {
+    if (ms % 1000 == 0 && ms <= 5000) beat = beat + 1;
+  };
+  CHECK(piano_scm_lock_take(&s.lock) == PianoScmLockTakenOver);
+  CHECK(word == PianoScmTagPower && s.slept == 35000 && s.lock.taken_over == 1);
+  CHECK(!s.events.empty() && s.events.back().event == PianoScmLockTookOver && s.events.back().other == PianoScmTagA830 &&
+        s.events.back().waited == 35000);
+  piano_scm_lock_give(&s.lock);
+  CHECK(word == 0);
+  // The beat only moves while the kext owns the word.
+  word = PianoScmTagVideo;
+  beat = 7;
+  Model a(&word, PianoScmTagA830, 0, &beat);
+  piano_scm_lock_beat(&a.lock);
+  CHECK(beat == 7);
+  word = PianoScmTagA830;
+  beat = 9;
+  piano_scm_lock_beat(&a.lock);
+  CHECK(beat == 10);
+  piano_scm_lock_beat(nullptr);
+  CHECK(beat == 10);
+}
+
 // ---------------------------------------------------------------------------------------------------------------- threads
 struct Kext {
   std::mutex mutex;
@@ -163,7 +209,7 @@ static void testThreads()
                     [](void *c) { static_cast<Kext *>(c)->mutex.lock(); },
                     [](void *c) { static_cast<Kext *>(c)->mutex.unlock(); },
                     nullptr};
-    kexts[i].lock = {&word, tags[i], 0, &kexts[i].ops, 0, 0, 0, 0, 0, 0, 0};
+    kexts[i].lock = {&word, tags[i], 0, &kexts[i].ops, 0, 0, 0, 0, 0, 0, 0, nullptr};
   }
   std::atomic<int> overlaps{0}, sameKext{0}, notOwner{0};
   auto enter = [&](unsigned k) {
@@ -218,6 +264,7 @@ int main()
   testTakeGive();
   testWait();
   testBound();
+  testBeat();
   testThreads();
   if (failures) {
     std::printf("PianoScmLock host tests: %d failed\n", failures);

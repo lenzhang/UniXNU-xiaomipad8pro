@@ -249,7 +249,7 @@ static void global_sync(void)
         raw[1] = m.result;
         ++m.calls;
         return 0;
-    }, [](void *) -> uint64_t {return 0;}, [](void *, uint32_t) {}, nullptr, nullptr, nullptr, nullptr, nullptr};
+    }, [](void *) -> uint64_t {return 0;}, [](void *, uint32_t) {}, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
     Sm8750Scm scm = {};
     Sm8750ScmInit(&scm, &ops);
     CHECK(Sm8750ScmCallIndirect(&scm, PIANO_CDSP_SHARE_FID, PIANO_CDSP_SHARE_ARGINFO, regs, nullptr) == Sm8750ScmOk);
@@ -603,6 +603,226 @@ static void retry_gate()
     piano_cdsp_retry_init(nullptr);
 }
 
+// F1: the stall line's GIC snapshot against a fake device: every access is recorded and checked (32-bit reads
+// 4-aligned, 64-bit reads 8-aligned, inside GICD 0x10000 or the calling CPU's 0x40000 GICR frame, mapped windows only).
+struct GicFake {
+    unsigned cpu = 0;
+    bool have_gicd = true, have_gicr = true;
+    unsigned gicd_reads = 0, gicr_reads = 0, reads64 = 0;
+    std::map<unsigned long long, uint32_t> w32;
+    std::map<unsigned long long, uint64_t> w64;
+    static unsigned long long key(int win, uint32_t off) { return (win == PIANO_CDSP_GIC_GICR ? 1ull << 40 : 0) | off; }
+    void set32(int win, uint32_t off, uint32_t v) { w32[key(win, off)] = v; }
+    void set64(int win, uint32_t off, uint64_t v) { w64[key(win, off)] = v; }
+    uint32_t get32(int win, uint32_t off) const { const auto it = w32.find(key(win, off)); return it == w32.end() ? 0 : it->second; }
+    uint64_t get64(int win, uint32_t off) const { const auto it = w64.find(key(win, off)); return it == w64.end() ? 0 : it->second; }
+};
+static uint32_t gicFakeRead32(void *c, int win, uint32_t off)
+{
+    GicFake &f = *static_cast<GicFake *>(c);
+    CHECK((off & 3u) == 0);
+    if (win == PIANO_CDSP_GIC_GICD) {
+        CHECK(f.have_gicd);
+        CHECK(off <= PIANO_CDSP_GIC_GICD_BYTES - 4);
+        f.gicd_reads++;
+    } else {
+        CHECK(win == PIANO_CDSP_GIC_GICR);
+        CHECK(f.have_gicr && f.cpu < PIANO_CDSP_GIC_CPUS);
+        const uint32_t base = f.cpu * (uint32_t)PIANO_CDSP_GIC_GICR_BYTES;
+        CHECK(off >= base && off <= base + PIANO_CDSP_GIC_GICR_BYTES - 4);
+        f.gicr_reads++;
+    }
+    return f.get32(win, off);
+}
+static uint64_t gicFakeRead64(void *c, int win, uint32_t off)
+{
+    GicFake &f = *static_cast<GicFake *>(c);
+    CHECK((off & 7u) == 0);
+    CHECK(win == PIANO_CDSP_GIC_GICD && f.have_gicd);
+    CHECK(off <= PIANO_CDSP_GIC_GICD_BYTES - 8);
+    f.reads64++;
+    return f.get64(win, off);
+}
+static size_t gicLine(char *buf, size_t size, unsigned cpu, uint64_t hppir1, const PianoCdspGicSnapshot &s)
+{
+    const PianoCdspGicLine line = {cpu, 0x3c0, 0xff, hppir1, 1, 2, 0xabc, 20, 20};
+    return piano_cdsp_gic_format(buf, size, &line, &s);
+}
+static void gic_snapshot()
+{
+    char buf[1024];
+    // 1. Nothing pending: the field names are kept, the GICR frame of CPU 0 is read (3 words), GICD words 1..31 are read.
+    {
+        GicFake f;
+        PianoCdspGicSnapshot s{};
+        piano_cdsp_gic_snapshot(gicFakeRead32, gicFakeRead64, &f, 0, 1, 1, &s);
+        CHECK(s.gicd_ok && s.gicr_ok && s.pending == 0 && s.listed == 0 && s.top_word == 0);
+        CHECK_EQ(f.gicr_reads, 3);
+        CHECK_EQ(f.gicd_reads, 62);
+        CHECK_EQ(f.reads64, 0);
+        gicLine(buf, sizeof buf, 0, 1023, s);
+        CHECK(strstr(buf, "smc: stall: resumes=1 calls=2 session=0xabc min_us=20 max_us=20 cpu=0 daif=0x3c0 I=1 ICC_PMR_EL1=0xff ICC_HPPIR1_EL1=1023 top=1023 ") != nullptr);
+        CHECK(strstr(buf, "GICR_ISPENDR0=0 GICR_ISACTIVER0=0 GICR_ISENABLER0=0 GICD_ISPENDR=0 GICD_ISACTIVER=0 pending=[] (id[e=GICD_ISENABLER a=active g=group p=priority r=GICD_IROUTER])") != nullptr);
+        CHECK(strstr(buf, "unmapped") == nullptr && strstr(buf, "+more") == nullptr);
+    }
+    // 2. One pending SPI for each id & 3 value (1016..1019): the aligned priority word is read and the right byte is
+    //    reported for each; the listed fields are there; a valid highest pending interrupt is passed through as top.
+    {
+        GicFake f;
+        f.set32(PIANO_CDSP_GIC_GICD, 0x200 + 4 * 31, 0x0f000000u);   // GICD_ISPENDR word 31: INTID 1016..1019
+        f.set32(PIANO_CDSP_GIC_GICD, 0x100 + 4 * 31, 0x0f000000u);   // GICD_ISENABLER
+        f.set32(PIANO_CDSP_GIC_GICD, 0x080 + 4 * 31, 0x05000000u);   // GICD_IGROUPR (1016 and 1018)
+        f.set32(PIANO_CDSP_GIC_GICD, 0x400 + 1016, 0x44332211u);     // GICD_IPRIORITYR bytes for 1016..1019
+        for (unsigned id = 1016; id <= 1019; ++id) f.set64(PIANO_CDSP_GIC_GICD, 0x6000 + 8 * id, 0x1234);
+        PianoCdspGicSnapshot s{};
+        piano_cdsp_gic_snapshot(gicFakeRead32, gicFakeRead64, &f, 0, 1, 1, &s);
+        CHECK(s.pending == 4 && s.listed == 4);
+        const uint32_t pri[4] = {0x11, 0x22, 0x33, 0x44}, grp[4] = {1, 0, 1, 0};
+        for (unsigned i = 0; i < 4 && i < s.listed; ++i) {
+            CHECK_EQ(s.first[i].id, 1016 + i);
+            CHECK_EQ(s.first[i].pri, pri[i]);
+            CHECK_EQ(s.first[i].grp, grp[i]);
+            CHECK_EQ(s.first[i].en, 1);
+            CHECK_EQ(s.first[i].act, 0);
+            CHECK_EQ(s.first[i].router, 0x1234);
+        }
+        gicLine(buf, sizeof buf, 0, 1023, s);
+        CHECK(strstr(buf, "pending=[1016[e1 a0 g1 p11 r1234],1017[e1 a0 g0 p22 r1234],1018[e1 a0 g1 p33 r1234],1019[e1 a0 g0 p44 r1234]] (id[e=GICD_ISENABLER") != nullptr);
+        CHECK(strstr(buf, "+more") == nullptr);
+        gicLine(buf, sizeof buf, 0, 45, s);
+        CHECK(strstr(buf, "top=45 ") != nullptr);
+    }
+    // 3. INTID 1019 and bits above it in word 31: 1020..1023 are ignored (count, list, top = 1019); bits above only = none.
+    {
+        GicFake f;
+        f.set32(PIANO_CDSP_GIC_GICD, 0x200 + 4 * 31, 0xf8000000u);
+        f.set32(PIANO_CDSP_GIC_GICD, 0x100 + 4 * 31, 0x08000000u);
+        f.set32(PIANO_CDSP_GIC_GICD, 0x400 + 1016, 0xaa000000u);
+        f.set64(PIANO_CDSP_GIC_GICD, 0x6000 + 8 * 1019, 0x77);
+        PianoCdspGicSnapshot s{};
+        piano_cdsp_gic_snapshot(gicFakeRead32, gicFakeRead64, &f, 0, 1, 1, &s);
+        CHECK(s.pending == 1 && s.listed == 1 && s.first[0].id == 1019 && s.first[0].pri == 0xaa && s.first[0].router == 0x77);
+        CHECK(s.top_word == 0x08000000u && s.top_word_at == 31);
+        gicLine(buf, sizeof buf, 0, 1023, s);
+        CHECK(strstr(buf, "top=1019 ") != nullptr && strstr(buf, "GICD_ISPENDR=w31=f8000000 ") != nullptr);
+        CHECK(strstr(buf, "1019[e1 a0 g0 paa r77]") != nullptr && strstr(buf, "1020[") == nullptr);
+        GicFake g;
+        g.set32(PIANO_CDSP_GIC_GICD, 0x200 + 4 * 31, 0xf0000000u);
+        PianoCdspGicSnapshot t{};
+        piano_cdsp_gic_snapshot(gicFakeRead32, gicFakeRead64, &g, 0, 1, 1, &t);
+        CHECK(t.pending == 0 && t.listed == 0 && t.top_word == 0);
+        gicLine(buf, sizeof buf, 0, 1023, t);
+        CHECK(strstr(buf, "top=1023 ") != nullptr && strstr(buf, "pending=[] ") != nullptr);
+    }
+    // 4. More than four pending: four are listed, the pending count is all six, and "+more" marks the rest.
+    {
+        GicFake f;
+        f.set32(PIANO_CDSP_GIC_GICD, 0x200 + 4, 0x3fu);   // GICD_ISPENDR word 1: INTID 32..37
+        f.set32(PIANO_CDSP_GIC_GICD, 0x100 + 4, 0x3fu);
+        f.set32(PIANO_CDSP_GIC_GICD, 0x400 + 32, 0x44332211u);
+        PianoCdspGicSnapshot s{};
+        piano_cdsp_gic_snapshot(gicFakeRead32, gicFakeRead64, &f, 0, 1, 1, &s);
+        CHECK(s.pending == 6 && s.listed == 4 && s.first[0].id == 32 && s.first[3].id == 35);
+        gicLine(buf, sizeof buf, 0, 1023, s);
+        CHECK(strstr(buf, "pending=[32[e1 a0 g0 p11 r0],") != nullptr && strstr(buf, "p44") != nullptr);
+        CHECK(strstr(buf, "+more] (id[e=GICD_ISENABLER a=active g=group p=priority r=GICD_IROUTER])") != nullptr);
+    }
+    // 5. 31 words all ones: 988 pending SPIs (30*32 + 28), the text buffers never overflow and the line is terminated
+    //    and inside its buffer, also when the caller's buffer is small.
+    {
+        GicFake f;
+        for (unsigned w = 1; w <= 31; ++w) {
+            f.set32(PIANO_CDSP_GIC_GICD, 0x200 + 4 * w, 0xffffffffu);
+            f.set32(PIANO_CDSP_GIC_GICD, 0x300 + 4 * w, 0xffffffffu);
+            f.set32(PIANO_CDSP_GIC_GICD, 0x100 + 4 * w, 0xffffffffu);
+            f.set32(PIANO_CDSP_GIC_GICD, 0x080 + 4 * w, 0xffffffffu);
+            f.set32(PIANO_CDSP_GIC_GICD, 0x400 + 4 * w, 0xffffffffu);
+        }
+        PianoCdspGicSnapshot s{};
+        piano_cdsp_gic_snapshot(gicFakeRead32, gicFakeRead64, &f, 0, 1, 1, &s);
+        CHECK(s.pending == 30u * 32u + 28u && s.listed == 4 && s.top_word == 0x0fffffffu);
+        const PianoCdspGicLine ln = {0, 0, 0, 1023, 1, 2, 0, 0, 0};
+        memset(buf, 0xaa, sizeof buf);
+        const size_t n = piano_cdsp_gic_format(buf, sizeof buf, &ln, &s);
+        CHECK(n < sizeof buf && memchr(buf, 0, sizeof buf) != nullptr && strlen(buf) < sizeof buf);
+        CHECK(strstr(buf, "GICD_ISPENDR=w1=ffffffff,w2=ffffffff") != nullptr && strstr(buf, "+more]") != nullptr);
+        char small[72];
+        memset(small, 0xaa, sizeof small);
+        (void)piano_cdsp_gic_format(small, 64, &ln, &s);
+        CHECK(memchr(small, 0, 64) != nullptr && strlen(small) < 64);
+        for (unsigned i = 64; i < sizeof small; ++i) CHECK((unsigned char)small[i] == 0xaa);
+        char tiny[16];
+        memset(tiny, 0xaa, sizeof tiny);
+        (void)piano_cdsp_gic_format(tiny, 8, &ln, &s);
+        CHECK(tiny[7] == 0);
+        for (unsigned i = 8; i < sizeof tiny; ++i) CHECK((unsigned char)tiny[i] == 0xaa);
+        char one[4] = {(char)0xaa, (char)0xaa, (char)0xaa, (char)0xaa};
+        (void)piano_cdsp_gic_format(one, 1, &ln, &s);
+        CHECK(one[0] == 0 && (unsigned char)one[1] == 0xaa && (unsigned char)one[2] == 0xaa && (unsigned char)one[3] == 0xaa);
+    }
+    // 6. CPU 7: its own GICR frame (7 * 0x40000) is read; top falls back to the highest pending PPI/SGI in it.
+    {
+        GicFake f;
+        f.cpu = 7;
+        const uint32_t base = 7u * (uint32_t)PIANO_CDSP_GIC_GICR_BYTES;
+        f.set32(PIANO_CDSP_GIC_GICR, base + 0x10200, 0x80000000u);
+        f.set32(PIANO_CDSP_GIC_GICR, base + 0x10300, 0x40000000u);
+        f.set32(PIANO_CDSP_GIC_GICR, base + 0x10100, 0x80000000u);
+        PianoCdspGicSnapshot s{};
+        piano_cdsp_gic_snapshot(gicFakeRead32, gicFakeRead64, &f, 7, 1, 1, &s);
+        CHECK(s.gicr_ok && s.gicr_pend == 0x80000000u && s.gicr_act == 0x40000000u && s.gicr_en == 0x80000000u);
+        CHECK_EQ(f.gicr_reads, 3);
+        gicLine(buf, sizeof buf, 7, 1023, s);
+        CHECK(strstr(buf, "cpu=7 ") != nullptr && strstr(buf, "top=31 ") != nullptr);
+        CHECK(strstr(buf, "GICR_ISPENDR0=0x80000000 GICR_ISACTIVER0=0x40000000 GICR_ISENABLER0=0x80000000 ") != nullptr);
+        CHECK(strstr(buf, "gicr=unmapped") == nullptr);
+    }
+    // 7. CPU 8: no GICR read at all (8 frames), GICR reported as unmapped.
+    {
+        GicFake f;
+        f.cpu = 8;
+        PianoCdspGicSnapshot s{};
+        piano_cdsp_gic_snapshot(gicFakeRead32, gicFakeRead64, &f, 8, 1, 1, &s);
+        CHECK(!s.gicr_ok && f.gicr_reads == 0 && s.gicr_pend == 0 && s.gicr_act == 0 && s.gicr_en == 0);
+        gicLine(buf, sizeof buf, 8, 1023, s);
+        CHECK(strstr(buf, "GICR_ISPENDR0=0 ") != nullptr && strstr(buf, " gicr=unmapped") != nullptr);
+    }
+    // 8. GICD unmapped: no distributor read; the rest of the line is still printed.
+    {
+        GicFake f;
+        f.have_gicd = false;
+        PianoCdspGicSnapshot s{};
+        piano_cdsp_gic_snapshot(gicFakeRead32, gicFakeRead64, &f, 0, 0, 1, &s);
+        CHECK(!s.gicd_ok && f.gicd_reads == 0 && f.reads64 == 0 && f.gicr_reads == 3 && s.pending == 0);
+        gicLine(buf, sizeof buf, 0, 1023, s);
+        CHECK(strstr(buf, "GICD_ISPENDR=unmapped GICD_ISACTIVER=unmapped pending=[] ") != nullptr);
+    }
+    // 9. GICR unmapped: no redistributor read; GICR fields zero and " gicr=unmapped".
+    {
+        GicFake f;
+        f.have_gicr = false;
+        PianoCdspGicSnapshot s{};
+        piano_cdsp_gic_snapshot(gicFakeRead32, gicFakeRead64, &f, 0, 1, 0, &s);
+        CHECK(!s.gicr_ok && f.gicr_reads == 0 && f.gicd_reads == 62);
+        gicLine(buf, sizeof buf, 0, 1023, s);
+        CHECK(strstr(buf, "GICR_ISPENDR0=0 GICR_ISACTIVER0=0 GICR_ISENABLER0=0 ") != nullptr && strstr(buf, " gicr=unmapped") != nullptr);
+    }
+}
+
+// F5: the "DSP is running already" guard: only a first boot with a known READY bit refuses; a restart after a stop and
+// the gated retry after a complete tear-down (stale READY) go.
+static void already_running_guard()
+{
+    CHECK_EQ(piano_cdsp_already_running(1, -1), 0);                                        // first boot, bits unknown -> go
+    CHECK_EQ(piano_cdsp_already_running(1, PIANO_CDSP_SLAVE_READY), 1);                    // first boot + READY -> refuse
+    CHECK_EQ(piano_cdsp_already_running(1, PIANO_CDSP_SLAVE_READY | PIANO_CDSP_SLAVE_HANDOVER), 1);
+    CHECK_EQ(piano_cdsp_already_running(1, 0), 0);                                         // first boot, not ready
+    CHECK_EQ(piano_cdsp_already_running(1, PIANO_CDSP_SLAVE_FATAL), 0);
+    CHECK_EQ(piano_cdsp_already_running(0, PIANO_CDSP_SLAVE_READY), 0);                    // restart after a stop -> go
+    CHECK_EQ(piano_cdsp_already_running(0, PIANO_CDSP_SLAVE_READY), 0);                    // gated retry, stale READY -> go
+    CHECK_EQ(piano_cdsp_already_running(0, -1), 0);
+}
+
 int main()
 {
     gate();
@@ -613,6 +833,8 @@ int main()
     glink_edge();
     smp2p_handshake();
     retry_gate();
+    gic_snapshot();
+    already_running_guard();
     printf("PianoCdsp plan host tests: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;
 }

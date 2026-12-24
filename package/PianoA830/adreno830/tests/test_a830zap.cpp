@@ -152,7 +152,7 @@ void modelUnmap(void *,void *handle)
 }
 void modelBarrier(void *) {++w->barriers;if(w->log.empty() || w->log.back()!=EvBarrier)w->log.push_back(EvBarrier);}
 
-Sm8750ScmOps scmOps={nullptr,modelSmc,modelNow,modelSleep,modelLock,modelUnlock,nullptr,nullptr,nullptr};
+Sm8750ScmOps scmOps={nullptr,modelSmc,modelNow,modelSleep,modelLock,modelUnlock,nullptr,nullptr,nullptr,nullptr};
 const A830ZapMemoryOps memoryOps={nullptr,modelAlloc,modelFree,modelMap,modelUnmap,modelBarrier};
 Sm8750Scm scm;
 
@@ -492,16 +492,29 @@ int main()
         CHECK(busy.load(v.data(),v.size(),Region,RegionBytes)==kIOReturnBusy && busy.report().busy==21 &&
               busy.report().metadata_held,"EBUSY forever");
         w->metaLive=false;
-        /* WAITQ never woken: the 1 s budget ends it. */
+        /* WAITQ_SLEEP with no wake inside the old 1 s budget: the wait has no deadline (F3) and the wake after >1 s of
+         * GET_WQ_CTX polls completes it (the old budget would have returned Timeout). */
         fresh();
         answer(expect(0x42000201,0x82,13,MetaPhys,0,0),0,0);
         answer(expect(0x42000202,3,13,Region,0x1000,0),0,0);
         answer(expect(0x42000205,1,13,0,0,0),2,0,0x12);
-        answer(expect(0xc2002403,0,0,0,0,0),-1).repeat=true;
+        for(unsigned i=0;i<1001;i++) answer(expect(0xc2002403,0,0,0,0,0),-1);
+        answer(expect(0xc2002403,0,0,0,0,0),0,0,1,0);          /* context 0, WAKE_ONE, after the old 1 s budget */
+        answer(expect(0x42002402,1,0x12,0,0,0),0,0);
+        A830Zap slow;
+        slow.init(&scm,&memoryOps);
+        CHECK(slow.load(v.data(),v.size(),Region,RegionBytes)==kIOReturnSuccess && slow.report().waitq==1 &&
+              w->now-1000000>1000000,"WAITQ wait past the old 1 s budget succeeds");
+        done();
+        /* WAITQ context the driver cannot track: a bounded, logged WaitqError; the region is unmapped and the metadata kept. */
+        fresh();
+        answer(expect(0x42000201,0x82,13,MetaPhys,0,0),0,0);
+        answer(expect(0x42000202,3,13,Region,0x1000,0),0,0);
+        answer(expect(0x42000205,1,13,0,0,0),2,99,0x12);
         A830Zap stuck;
         stuck.init(&scm,&memoryOps);
-        CHECK(stuck.load(v.data(),v.size(),Region,RegionBytes)==kIOReturnTimeout && stuck.report().waitq==1 &&
-              !w->mapped && stuck.report().metadata_held,"WAITQ timeout unmaps the region and keeps the metadata");
+        CHECK(stuck.load(v.data(),v.size(),Region,RegionBytes)==kIOReturnIOError && stuck.report().waitq==1 &&
+              !w->mapped && stuck.report().metadata_held,"WAITQ bad context unmaps the region and keeps the metadata");
         w->metaLive=false;
         checks+=3;
     }

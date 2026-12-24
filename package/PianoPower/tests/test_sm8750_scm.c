@@ -50,16 +50,24 @@ struct Model {
     Step *cur;               /* the step being answered (a during() hook may change its out[]) */
     /* Sleep bookkeeping: every sleep_us call, and the ones from the INTERRUPTED window (a held interrupted call). */
     unsigned sleeps, window_sleeps;
-    /* Hold model (track_hold): the secure world holds an interrupted call until a non-INTERRUPTED answer. */
-    int track_hold, hold;
+    /* Hold model (track_hold): the secure world holds an interrupted call until a non-INTERRUPTED answer, and a
+     * wait-queue call from WAITQ_SLEEP until the answer to WAITQ_RESUME (lock may not be released meanwhile). */
+    int track_hold, hold, wq_hold;
     uint64_t hold_x6;
+    uint32_t wq_call_ctx;
     /* log op captures. */
-    unsigned stalls, waitq_logs;
+    unsigned stalls, waitq_logs, waitq_stalls;
     uint32_t stall_resumes[16];
     uint64_t stall_session;
     uint32_t stall_min_us, stall_max_us;
     uint64_t waitq_x1, waitq_x2;
     uint32_t waitq_log_wq, waitq_log_call;
+    uint32_t waitq_stall_age[16], waitq_stall_polls[16], waitq_stall_calls[16];
+    uint32_t waitq_stall_wq, waitq_stall_call;
+    uint64_t waitq_stall_now[16];
+    /* alive op captures: the call's first SMC time, the alive calls and the largest gap between them. */
+    unsigned alive_calls;
+    uint64_t call_start, alive_first_us, alive_last_us, alive_max_gap_us;
 };
 
 static int model_smc(void *cookie, uint64_t regs[8])
@@ -73,11 +81,17 @@ static int model_smc(void *cookie, uint64_t regs[8])
     Step *s = &m->steps[m->next];
     if (!s->repeat)
         m->next++;
+    if (!m->smcs)
+        m->call_start = m->now;
     m->smcs++;
     if (m->track_hold && m->hold)
         CHECK(regs[0] == Sm8750ScmX0Interrupted && regs[6] == m->hold_x6,
               "SMC #%u: another request while TZ holds the interrupted call (x0 %#llx, x6 %#llx, want 1 / %#llx)", m->smcs,
               (unsigned long long)regs[0], (unsigned long long)regs[6], (unsigned long long)m->hold_x6);
+    if (m->track_hold && m->wq_hold && !(regs[0] & 0x80000000u))
+        CHECK(regs[0] == SM8750_SCM_WAITQ_RESUME && regs[2] == m->wq_call_ctx,
+              "SMC #%u: another request while TZ holds the wait-queue call (x0 %#llx, x2 %#llx, want WAITQ_RESUME / %#x)",
+              m->smcs, (unsigned long long)regs[0], (unsigned long long)regs[2], m->wq_call_ctx);
     for (unsigned i = 0; i < 8; i++)
         CHECK(!(s->in_mask & 1u << i) || regs[i] == s->in[i], "SMC #%u (step %u): x%u = %#llx, expected %#llx", m->smcs,
               (unsigned)(s - m->steps), i, (unsigned long long)regs[i], (unsigned long long)s->in[i]);
@@ -95,8 +109,14 @@ static int model_smc(void *cookie, uint64_t regs[8])
         if ((int64_t)regs[0] == Sm8750ScmX0Interrupted) {
             m->hold = 1;
             m->hold_x6 = regs[6];
+            m->wq_hold = 0;
+        } else if ((int64_t)regs[0] == Sm8750ScmX0WaitqSleep && (uint32_t)regs[1] < Sm8750ScmWaitqContexts) {
+            m->wq_hold = 1;
+            m->wq_call_ctx = (uint32_t)regs[2];
+            m->hold = 0;
         } else {
             m->hold = 0;
+            m->wq_hold = 0;
         }
     }
     return 0;
@@ -142,9 +162,12 @@ static void model_unlock(void *cookie)
 {
     Model *m = cookie;
     CHECK(m->held == 1, "unlock without lock");
-    if (m->track_hold)
+    if (m->track_hold) {
         CHECK(m->hold == 0, "lock released while TZ holds the interrupted call (session %#llx)",
               (unsigned long long)m->hold_x6);
+        CHECK(m->wq_hold == 0, "lock released while TZ holds the wait-queue call (wq_ctx %u, call_ctx %#x)",
+              m->waitq_log_wq, m->wq_call_ctx);
+    }
     m->held--;
 }
 
@@ -189,13 +212,40 @@ static void model_log(void *cookie, const char *event, const Sm8750SmcResult *r)
         m->waitq_x2 = r->x2;
         m->waitq_log_wq = r->wq_ctx;
         m->waitq_log_call = r->call_ctx;
+    } else if (!strcmp(event, SM8750_SCM_EVENT_WAITQ_STALL)) {
+        CHECK(r->x0 == Sm8750ScmX0WaitqSleep && r->wq_ctx < Sm8750ScmWaitqContexts, "waitq-stall: x0 %lld wq_ctx %#x",
+              (long long)r->x0, r->wq_ctx);
+        if (m->waitq_stalls < 16) {
+            m->waitq_stall_age[m->waitq_stalls] = r->waitq_age_us;
+            m->waitq_stall_polls[m->waitq_stalls] = r->waitq_polls;
+            m->waitq_stall_calls[m->waitq_stalls] = r->calls;
+            m->waitq_stall_now[m->waitq_stalls] = m->now;
+        }
+        m->waitq_stall_wq = r->wq_ctx;
+        m->waitq_stall_call = r->call_ctx;
+        m->waitq_stalls++;
     } else {
         CHECK(0, "unknown log event %s", event);
     }
 }
 
+/* The liveness op: every call advances the beat; gaps must stay within one fake second. */
+static void model_alive(void *cookie)
+{
+    Model *m = cookie;
+    if (!m->alive_calls) {
+        m->alive_first_us = m->now;
+    } else {
+        const uint64_t gap = m->now - m->alive_last_us;
+        if (gap > m->alive_max_gap_us)
+            m->alive_max_gap_us = gap;
+    }
+    m->alive_last_us = m->now;
+    m->alive_calls++;
+}
+
 static const Sm8750ScmOps ops_template = {NULL, model_smc, model_now, model_sleep, model_lock, model_unlock, model_wait,
-                                          model_wake, model_log};
+                                          model_wake, model_log, model_alive};
 
 static Sm8750Scm *g_other;
 
@@ -285,6 +335,32 @@ static void answer_after(Model *m)
 static void flip_cost(Model *m)
 {
     m->smc_cost_us = m->smc_cost_us == 1000 ? 4000 : 1000;
+}
+
+/* Endless INTERRUPTED with every 50th resume slow (150 us, not immediate) and the rest 20 us: the stall log follows
+ * the request's total INTERRUPTED count, not the run of immediate resumes. */
+static void slow_every_50th(Model *m)
+{
+    answer_after(m);
+    m->smc_cost_us = ((g_resumes_seen + 1) % 50 == 0) ? 150 : 20;
+}
+
+/* A wake found by GET_WQ_CTX once the fake clock reaches g_wake_at_us (repeat step: error before, wake after). */
+static uint64_t g_wake_at_us, g_wake_now;
+static uint32_t g_wake_ctx = 1;
+static unsigned g_wake_stalls_at;
+static void wake_at_time(Model *m)
+{
+    if (m->now >= g_wake_at_us) {
+        m->cur->out[0] = 0;
+        m->cur->out[1] = g_wake_ctx;
+        m->cur->out[2] = Sm8750ScmWakeOne;
+        m->cur->out[3] = 0;
+        m->cur->repeat = 0;
+        m->next++;                              /* the wake consumed the repeating poll: next is WAITQ_RESUME */
+        g_wake_stalls_at = m->waitq_stalls;
+        g_wake_now = m->now;
+    }
 }
 static void flip_and_answer(Model *m)
 {
@@ -455,17 +531,29 @@ int main(void)
     CHECK(s == Sm8750ScmOk && m->waits == 2 && g_scm.wakes[0] == 2, "stale wake: %d waits %u", s, m->waits);
     done(m);
 
-    /* 11. WAITQ that is never woken: the interrupt never comes, GET_WQ_CTX polls (from the 10 ms grace on) find
-     *     nothing, the budget ends it and the lock is released. */
+    /* 11. WAITQ not woken for 2.5 s (F3): the interrupt never comes, GET_WQ_CTX polls (from the 10 ms grace on) find
+     *     nothing; the wait has no deadline and the wake found at 2.5 s completes it, the lock is released. */
     m = reset(&model);
     Sm8750ScmSetIrqAttached(&g_scm, 1);
-    answer(expect(m, 0x42000205, 1, 13, 0, 0, 0), Sm8750ScmX0WaitqSleep, 0, 3, 0);
-    answer(expect(m, 0xc2002403, 0, 0, 0, 0, 0), Sm8750ScmX0Error, 0, 0, 0)->repeat = 1;
+    g_wake_ctx = 1;
+    g_wake_at_us = m->now + 2500000;
+    g_wake_stalls_at = 0;
+    g_wake_now = 0;
+    answer(expect(m, 0x42000205, 1, 13, 0, 0, 0), Sm8750ScmX0WaitqSleep, 1, 3, 0);
+    Step *w11 = answer(expect(m, 0xc2002403, 0, 0, 0, 0, 0), Sm8750ScmX0Error, 0, 0, 0);
+    w11->repeat = 1;
+    w11->during = wake_at_time;
+    answer(expect(m, 0x42002402, 1, 3, 0, 0, 0), 0, 0, 0, 0);
     s = Sm8750ScmPasAuthAndReset(&g_scm, 13, &r);
-    CHECK(s == Sm8750ScmTimeout && r.waitq == 1 && r.x0 == Sm8750ScmX0WaitqSleep && m->held == 0 &&
-              r.elapsed_us >= 1000000 && r.elapsed_us < 1001000 && m->waits >= 990 && g_scm.irq_fallbacks == 1 &&
-              g_scm.polls >= 980 && g_scm.polls <= 991 && m->poll_sleeps == 0,
-          "waitq timeout: %d elapsed %u waits %u polls %u", s, r.elapsed_us, m->waits, g_scm.polls);
+    CHECK(s == Sm8750ScmOk && r.waitq == 1 && r.wq_ctx == 1 && r.call_ctx == 3 && m->held == 0 &&
+              r.elapsed_us >= 2500000 && r.elapsed_us < 2600000 && m->waits >= 2480 && g_scm.irq_fallbacks == 1 &&
+              g_scm.polls >= 2470 && g_scm.polls <= 2540 && m->poll_sleeps == 0 && m->waitq_stalls == 2 &&
+              m->waitq_stall_age[0] >= 1000000 && m->waitq_stall_age[0] < 1011000 &&
+              m->waitq_stall_age[1] >= 2000000 && m->waitq_stall_age[1] < 2011000 && g_wake_stalls_at == 2 &&
+              g_wake_now - m->call_start >= 2500000 && m->waitq_stall_wq == 1 && m->waitq_stall_call == 3,
+          "waitq 2.5 s: %d elapsed %u waits %u polls %u stalls %u age0 %u age1 %u", s, r.elapsed_us, m->waits,
+          g_scm.polls, m->waitq_stalls, m->waitq_stall_age[0], m->waitq_stall_age[1]);
+    done(m);
 
     /* 11a. An attached interrupt that is never delivered: after the grace period the waiter's own GET_WQ_CTX
      *      finds the wake, and the call completes instead of timing out. */
@@ -745,9 +833,10 @@ int main(void)
     CHECK(s == Sm8750ScmOk && r.calls == 561 && r.interrupted == 560 && g_resumes_seen == 560 && m->held == 0 &&
               m->stalls == 2 && m->stall_resumes[0] == 256 && m->stall_resumes[1] == 512 && g_stalls_at_answer == 2 &&
               m->stall_session == 0xabc && m->stall_min_us == 20 && m->stall_max_us == 20 &&
-              m->sleeps == 560 / Sm8750ScmInterruptedWindowAfter && r.resume_min_us == 20 && r.resume_max_us == 20,
-          "never-ending: status %d calls %u interrupted %u stalls %u at-answer %u sleeps %u", s, r.calls, r.interrupted,
-          m->stalls, g_stalls_at_answer, m->sleeps);
+              m->sleeps == 560 / Sm8750ScmInterruptedWindowAfter && r.resume_min_us == 20 && r.resume_max_us == 20 &&
+              m->alive_calls >= r.interrupted && m->alive_first_us - m->call_start <= 1000000 && m->alive_max_gap_us <= 1000000,
+          "never-ending: status %d calls %u interrupted %u stalls %u at-answer %u sleeps %u alive %u gap %llu", s, r.calls,
+          r.interrupted, m->stalls, g_stalls_at_answer, m->sleeps, m->alive_calls, (unsigned long long)m->alive_max_gap_us);
 
     /* 30. Stall hook (analysis d): exactly once at 256 immediate resumes with the session and min/max resume us. */
     m = interrupted_script(&model, 300, 20);
@@ -757,6 +846,30 @@ int main(void)
               r.resume_min_us == 20 && r.resume_max_us == 20,
           "stall once: status %d calls %u stalls %u resumes %u session %#llx min %u max %u", s, r.calls, m->stalls,
           m->stall_resumes[0], (unsigned long long)m->stall_session, m->stall_min_us, m->stall_max_us);
+
+    /* 30a. Stall keyed on the request's total INTERRUPTED count (F2): every 50th resume slow (150 us) would reset the
+     *      old run of immediate resumes forever; the stall lines still appear at totals 256, 512 and 1024 and the call
+     *      is still alive (it answers at resume 1100). 49 immediate resumes between slow ones: no window sleep. */
+    m = interrupted_script(&model, 1100, 20);
+    m->steps[m->count - 1].during = slow_every_50th;
+    s = Sm8750ScmPasMemSetup(&g_scm, 13, 0x9d200000, 0x1900000, &r);
+    CHECK(s == Sm8750ScmOk && r.calls == 1101 && r.interrupted == 1100 && g_resumes_seen == 1100 && m->held == 0 &&
+              m->stalls == 3 && m->stall_resumes[0] == 256 && m->stall_resumes[1] == 512 && m->stall_resumes[2] == 1024 &&
+              g_stalls_at_answer == 3 && m->stall_session == 0xabc && m->sleeps == 0 && r.resume_min_us == 20 &&
+              r.resume_max_us == 150,
+          "mixed slow stall: status %d calls %u interrupted %u stalls %u first %u second %u third %u at-answer %u sleeps %u",
+          s, r.calls, r.interrupted, m->stalls, m->stall_resumes[0], m->stall_resumes[1], m->stall_resumes[2],
+          g_stalls_at_answer, m->sleeps);
+
+    /* 30b. Endless slow source (each resume 150 us on the fake clock, never "immediate"): the stall line still appears
+     *      at total 256, and no window sleep fires (none are immediate). */
+    m = interrupted_script(&model, 300, 150);
+    s = Sm8750ScmPasMemSetup(&g_scm, 13, 0x9d200000, 0x1900000, &r);
+    CHECK(s == Sm8750ScmOk && r.calls == 301 && r.interrupted == 300 && m->held == 0 && m->stalls == 1 &&
+              m->stall_resumes[0] == 256 && g_stalls_at_answer == 1 && m->sleeps == 0 && r.resume_min_us == 150 &&
+              r.resume_max_us == 150,
+          "slow source stall: status %d calls %u interrupted %u stalls %u first %u at-answer %u sleeps %u", s, r.calls,
+          r.interrupted, m->stalls, m->stall_resumes[0], g_stalls_at_answer, m->sleeps);
 
     /* 31. Good path (condition 6): answered at once is 1 SMC, 0 interrupted, no sleep; 4..61 resumes at 1..4 ms each
      *     take no added pause and no stall line. */
@@ -853,13 +966,144 @@ int main(void)
     done(m);
     m = reset(&model);
     m->track_hold = 1;
-    g_scm.budget_us = 5000;
-    answer(expect(m, 0x42000205, 1, 13, 0, 0, 0), Sm8750ScmX0WaitqSleep, 0, 3, 0);
-    answer(expect(m, 0xc2002403, 0, 0, 0, 0, 0), Sm8750ScmX0Error, 0, 0, 0)->repeat = 1;
+    g_scm.budget_us = 5000;                 /* 5 ms: no longer cuts the WAITQ wait (F3) */
+    g_wake_ctx = 1;
+    g_wake_at_us = m->now + 3000000;
+    g_wake_stalls_at = 0;
+    g_wake_now = 0;
+    answer(expect(m, 0x42000205, 1, 13, 0, 0, 0), Sm8750ScmX0WaitqSleep, 1, 0x55, 0);
+    Step *wq = answer(expect(m, 0xc2002403, 0, 0, 0, 0, 0), Sm8750ScmX0Error, 0, 0, 0);
+    wq->repeat = 1;
+    wq->during = wake_at_time;
+    answer(expect(m, 0x42002402, 1, 0x55, 0, 0, 0), 0, 0, 0, 0);
     s = Sm8750ScmPasAuthAndReset(&g_scm, 13, &r);
-    CHECK(s == Sm8750ScmTimeout && r.waitq == 1 && r.x0 == Sm8750ScmX0WaitqSleep && m->hold == 0 && m->held == 0 &&
-              r.elapsed_us >= 5000 && r.elapsed_us < 7000,
-          "held, waitq budget: status %d elapsed %u", s, r.elapsed_us);
+    CHECK(s == Sm8750ScmOk && r.waitq == 1 && r.wq_ctx == 1 && r.call_ctx == 0x55 && r.interrupted == 0 &&
+              m->hold == 0 && m->wq_hold == 0 && m->held == 0 && r.elapsed_us >= 3000000 && r.elapsed_us < 3100000 &&
+              m->waitq_stalls == 2 && g_wake_stalls_at == 2 && g_wake_now - m->call_start >= 3000000 &&
+              m->waitq_stall_wq == 1 && m->waitq_stall_call == 0x55,
+          "held, waitq no deadline: status %d elapsed %u stalls %u", s, r.elapsed_us, m->waitq_stalls);
+    done(m);
+
+    /* 32a. WAITQ_SLEEP whose wake arrives after 3 s, polling variant (no wait op): no deadline; success; stall lines
+     *      at 1 s and 2 s; WAITQ_RESUME issued once with the call context. */
+    m = reset(&model);
+    m->lockless = 1;
+    g_ops.lock = NULL;
+    g_ops.unlock = NULL;
+    g_ops.wait = NULL;
+    g_ops.wake = NULL;
+    g_wake_ctx = 1;
+    g_wake_at_us = m->now + 3000000;
+    g_wake_stalls_at = 0;
+    g_wake_now = 0;
+    answer(expect(m, 0x42000205, 1, 13, 0, 0, 0), Sm8750ScmX0WaitqSleep, 1, 0x66, 0);
+    Step *wp = answer(expect(m, 0xc2002403, 0, 0, 0, 0, 0), Sm8750ScmX0Error, 0, 0, 0);
+    wp->repeat = 1;
+    wp->during = wake_at_time;
+    answer(expect(m, 0x42002402, 1, 0x66, 0, 0, 0), 0, 0, 0, 0);
+    s = Sm8750ScmPasAuthAndReset(&g_scm, 13, &r);
+    CHECK(s == Sm8750ScmOk && r.waitq == 1 && r.wq_ctx == 1 && r.call_ctx == 0x66 && r.interrupted == 0 &&
+              r.calls == 2 + g_scm.polls && m->smcs == r.calls && m->waits == 0 && m->poll_sleeps >= 2970 &&
+              m->held == 0 && r.elapsed_us >= 3000000 && r.elapsed_us < 3100000 && m->waitq_stalls == 2 &&
+              m->waitq_stall_age[0] >= 1000000 && m->waitq_stall_age[0] < 1003000 &&
+              m->waitq_stall_age[1] >= 2000000 && m->waitq_stall_age[1] < 2003000 &&
+              m->waitq_stall_polls[0] > 0 && m->waitq_stall_polls[0] < m->waitq_stall_polls[1] &&
+              m->waitq_stall_polls[1] < g_scm.polls && m->waitq_stall_calls[0] < m->waitq_stall_calls[1] &&
+              m->waitq_stall_calls[1] < r.calls && g_wake_stalls_at == 2 && g_wake_now - m->call_start >= 3000000 &&
+              m->waitq_stall_wq == 1 && m->waitq_stall_call == 0x66,
+          "waitq 3 s poll: status %d elapsed %u calls %u polls %u stalls %u ages %u %u", s, r.elapsed_us, r.calls,
+          g_scm.polls, m->waitq_stalls, m->waitq_stall_age[0], m->waitq_stall_age[1]);
+    done(m);
+
+    /* 32b. The same 3 s wake through the wait-queue interrupt (wait op in 1 ms slices), with the model holding the
+     *      wait-queue call (5c, interrupt variant): the lock stays ours until WAITQ_RESUME. */
+    m = reset(&model);
+    m->track_hold = 1;
+    Sm8750ScmSetIrqAttached(&g_scm, 1);
+    g_wake_ctx = 1;
+    g_wake_at_us = m->now + 3000000;
+    g_wake_stalls_at = 0;
+    g_wake_now = 0;
+    m->irq_on_wait = 2986;
+    answer(expect(m, 0x42000205, 1, 13, 0, 0, 0), Sm8750ScmX0WaitqSleep, 1, 0x77, 0);
+    Step *wi3 = answer(expect(m, 0xc2002403, 0, 0, 0, 0, 0), Sm8750ScmX0Error, 0, 0, 0);
+    wi3->repeat = 1;
+    wi3->during = wake_at_time;
+    answer(expect(m, 0x42002402, 1, 0x77, 0, 0, 0), 0, 0, 0, 0);
+    s = Sm8750ScmPasAuthAndReset(&g_scm, 13, &r);
+    CHECK(s == Sm8750ScmOk && r.waitq == 1 && r.wq_ctx == 1 && r.call_ctx == 0x77 && r.interrupted == 0 &&
+              r.calls == 2 + g_scm.polls && m->hold == 0 && m->wq_hold == 0 && m->held == 0 && g_scm.irqs >= 1 &&
+              m->waits >= 2980 && m->sleeps == 0 && r.elapsed_us >= 3000000 && r.elapsed_us < 3200000 &&
+              m->waitq_stalls == 2 && m->waitq_stall_age[0] >= 1000000 && m->waitq_stall_age[1] >= 2000000 &&
+              m->waitq_stall_age[1] < 2011000 && g_wake_stalls_at == 2 && g_wake_now - m->call_start >= 3000000 &&
+              m->waitq_stall_wq == 1 && m->waitq_stall_call == 0x77,
+          "waitq 3 s irq: status %d elapsed %u waits %u irqs %u stalls %u ages %u %u", s, r.elapsed_us, m->waits,
+          g_scm.irqs, m->waitq_stalls, m->waitq_stall_age[0], m->waitq_stall_age[1]);
+    done(m);
+
+    /* 32c. A wake that never arrives, polling variant: the call is still alive after 60 s of fake time (answers on the
+     *      first poll past 60 s), stall lines at 1, 2, 4, 8, 16 and 32 s, alive at least once per fake second. */
+    m = reset(&model);
+    m->lockless = 1;
+    g_ops.lock = NULL;
+    g_ops.unlock = NULL;
+    g_ops.wait = NULL;
+    g_ops.wake = NULL;
+    g_wake_ctx = 1;
+    g_wake_at_us = m->now + 60000000;
+    g_wake_stalls_at = 0;
+    g_wake_now = 0;
+    answer(expect(m, 0x42000205, 1, 13, 0, 0, 0), Sm8750ScmX0WaitqSleep, 1, 0x88, 0);
+    Step *wn = answer(expect(m, 0xc2002403, 0, 0, 0, 0, 0), Sm8750ScmX0Error, 0, 0, 0);
+    wn->repeat = 1;
+    wn->during = wake_at_time;
+    answer(expect(m, 0x42002402, 1, 0x88, 0, 0, 0), 0, 0, 0, 0);
+    s = Sm8750ScmPasAuthAndReset(&g_scm, 13, &r);
+    {
+        const uint32_t want[6] = {1000000, 2000000, 4000000, 8000000, 16000000, 32000000};
+        int ages_ok = m->waitq_stalls == 6;
+        for (unsigned i = 0; ages_ok && i < 6; ++i)
+            ages_ok = m->waitq_stall_age[i] >= want[i] && m->waitq_stall_age[i] < want[i] + 3000;
+        CHECK(s == Sm8750ScmOk && r.waitq == 1 && r.wq_ctx == 1 && r.call_ctx == 0x88 && r.calls == 2 + g_scm.polls &&
+                  m->smcs == r.calls && m->waits == 0 && m->held == 0 && r.elapsed_us >= 60000000 &&
+                  r.elapsed_us < 61000000 && ages_ok && g_wake_stalls_at == 6 && g_wake_now - m->call_start >= 60000000 &&
+                  g_wake_now - m->call_start < 61000000 && m->waitq_stall_wq == 1 && m->waitq_stall_call == 0x88 &&
+                  m->alive_calls > 0 && m->alive_first_us - m->call_start <= 1000000 && m->alive_max_gap_us <= 1000000,
+              "waitq 60 s poll: status %d elapsed %u stalls %u ages %u %u %u %u %u %u alive %u gap %llu", s, r.elapsed_us,
+              m->waitq_stalls, m->waitq_stall_age[0], m->waitq_stall_age[1], m->waitq_stall_age[2],
+              m->waitq_stall_age[3], m->waitq_stall_age[4], m->waitq_stall_age[5], m->alive_calls,
+              (unsigned long long)m->alive_max_gap_us);
+    }
+    done(m);
+
+    /* 32d. A wake that never arrives, interrupt variant: same 60 s, stall lines at 1..32 s, alive per fake second. */
+    m = reset(&model);
+    Sm8750ScmSetIrqAttached(&g_scm, 1);
+    g_wake_ctx = 1;
+    g_wake_at_us = m->now + 60000000;
+    g_wake_stalls_at = 0;
+    g_wake_now = 0;
+    answer(expect(m, 0x42000205, 1, 13, 0, 0, 0), Sm8750ScmX0WaitqSleep, 1, 0x89, 0);
+    Step *wi60 = answer(expect(m, 0xc2002403, 0, 0, 0, 0, 0), Sm8750ScmX0Error, 0, 0, 0);
+    wi60->repeat = 1;
+    wi60->during = wake_at_time;
+    answer(expect(m, 0x42002402, 1, 0x89, 0, 0, 0), 0, 0, 0, 0);
+    s = Sm8750ScmPasAuthAndReset(&g_scm, 13, &r);
+    {
+        const uint32_t want[6] = {1000000, 2000000, 4000000, 8000000, 16000000, 32000000};
+        int ages_ok = m->waitq_stalls == 6;
+        for (unsigned i = 0; ages_ok && i < 6; ++i)
+            ages_ok = m->waitq_stall_age[i] >= want[i] && m->waitq_stall_age[i] < want[i] + 3000;
+        CHECK(s == Sm8750ScmOk && r.waitq == 1 && r.wq_ctx == 1 && r.call_ctx == 0x89 && r.calls == 2 + g_scm.polls &&
+                  m->smcs == r.calls && m->waits >= 59000 && m->sleeps == 0 && m->held == 0 && g_scm.irq_fallbacks == 1 &&
+                  r.elapsed_us >= 60000000 && r.elapsed_us < 61000000 && ages_ok && g_wake_stalls_at == 6 &&
+                  g_wake_now - m->call_start >= 60000000 && g_wake_now - m->call_start < 61000000 &&
+                  m->waitq_stall_wq == 1 && m->waitq_stall_call == 0x89 && m->alive_calls > 0 &&
+                  m->alive_first_us - m->call_start <= 1000000 && m->alive_max_gap_us <= 1000000,
+              "waitq 60 s irq: status %d elapsed %u waits %u polls %u stalls %u alive %u gap %llu", s, r.elapsed_us,
+              m->waits, g_scm.polls, m->waitq_stalls, m->alive_calls, (unsigned long long)m->alive_max_gap_us);
+    }
+    done(m);
 
     /* 33. Atomic variant (Linux __scm_smc_do's atomic quirk only): a fast call keeps its 64-call bound and never
      *     sleeps or locks, since it may run in the wait-queue interrupt handler (a context that cannot block). */
@@ -898,7 +1142,7 @@ int main(void)
         static Sm8750Scm other;
         static Sm8750ScmOps other_ops;
         m = reset(&model);
-        other_ops = (Sm8750ScmOps){m, model_smc, model_now, model_sleep, NULL, NULL, NULL, NULL, NULL};
+        other_ops = (Sm8750ScmOps){m, model_smc, model_now, model_sleep, NULL, NULL, NULL, NULL, NULL, NULL};
         Sm8750ScmInit(&other, &other_ops);
         g_other = &other;
         answer(expect(m, 0x42000205, 1, 13, 0, 0, 0), Sm8750ScmX0WaitqSleep, 1, 0x77, 0)->during = irq_other;

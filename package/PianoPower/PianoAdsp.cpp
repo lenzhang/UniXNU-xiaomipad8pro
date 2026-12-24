@@ -899,7 +899,10 @@ void scmLog(void *, const char *event, const Sm8750SmcResult *r) {
 PIANO_SCM_KERNEL_LOCK(gScmShared, PianoScmTagPower, "PianoPower");
 void scmLock(void *) {IOLockLock(gScmLock); piano_scm_kernel_take(&gScmShared);}
 void scmUnlock(void *) {piano_scm_kernel_give(&gScmShared); IOLockUnlock(gScmLock);}
-const Sm8750ScmOps gScmOps = {nullptr, Sm8750ScmSmcInstruction, nowUs, sleepUs, scmLock, scmUnlock, nullptr, nullptr, scmLog};
+// Sm8750ScmOps.alive: the holder's liveness beat on the kernel-wide lock (every INTERRUPTED resume and WAITQ slice).
+void scmAlive(void *) {piano_scm_lock_beat(&gScmShared.lock);}
+const Sm8750ScmOps gScmOps = {nullptr, Sm8750ScmSmcInstruction, nowUs, sleepUs, scmLock, scmUnlock, nullptr, nullptr, scmLog,
+                              scmAlive};
 // A secure call with a line before it (and a moment for the console) and one after it: a call the secure world does not return from
 // leaves the first line last in the log.
 template <typename F> bool secure(const char *what, F call) {

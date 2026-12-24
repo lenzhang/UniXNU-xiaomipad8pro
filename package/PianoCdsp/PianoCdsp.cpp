@@ -35,6 +35,7 @@
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <kern/cpu_number.h>
+#include <machine/machine_routines.h>
 #include <sys/errno.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
@@ -443,10 +444,21 @@ void sleepUs(void *, uint32_t us) {if (us >= 1000) IOSleep(us / 1000); else IODe
 PIANO_SCM_KERNEL_LOCK(gScmShared, PianoScmTagCdsp, "PianoCdsp");
 void scmLock(void *) {IOLockLock(gScmLock); piano_scm_kernel_take(&gScmShared);}
 void scmUnlock(void *) {piano_scm_kernel_give(&gScmShared); IOLockUnlock(gScmLock);}
+// Sm8750ScmOps.alive: the holder's liveness beat on the kernel-wide lock (every INTERRUPTED resume and WAITQ slice).
+void scmAlive(void *) {piano_scm_lock_beat(&gScmShared.lock);}
 // Sm8750ScmOps.log: the layer's diagnostics, called with the SCM lock held (no sleeping). A stall prints the pending-interrupt
 // identity at EL1: CPU, DAIF, ICC_PMR_EL1 and ICC_HPPIR1_EL1, GICR_ISPENDR0/ISACTIVER0/ISENABLER0 of that CPU and the
 // distributor's pending/active SPI words, the GICD_ISENABLER bit, priority and GICD_IROUTER of the first pending SPIs, the
-// session x6 and min/max resume us. A mapping that failed is named "unmapped" and the rest is still printed.
+// session x6 and min/max resume us. The register walk and the line are PianoCdspPlan.c's pure functions (F1: every read
+// aligned and in its window); a mapping that failed is named "unmapped" and the rest is still printed.
+uint32_t gicDiagRead32(void *, int window, uint32_t offset) {
+    const Window &w = window == PIANO_CDSP_GIC_GICR ? gDiagGicr : gDiagGicd;
+    return *reinterpret_cast<volatile uint32_t *>(w.va + offset);
+}
+uint64_t gicDiagRead64(void *, int window, uint32_t offset) {
+    const Window &w = window == PIANO_CDSP_GIC_GICR ? gDiagGicr : gDiagGicd;
+    return *reinterpret_cast<volatile uint64_t *>(w.va + offset);
+}
 void scmLog(void *, const char *event, const Sm8750SmcResult *r) {
     if (strcmp(event, SM8750_SCM_EVENT_STALL) != 0) {
         say("smc: %s: x0 %lld x1 %#llx x2 %#llx wq_ctx %#x call_ctx %#x status %d calls %u", event, (long long)r->x0,
@@ -454,69 +466,26 @@ void scmLog(void *, const char *event, const Sm8750SmcResult *r) {
         return;
     }
     uint64_t daif = 0;
-    __asm__ volatile("mrs %0, daif" : "=r"(daif) :: "memory");
+    __asm__ volatile("mrs %0, daif" : "=r"(daif) :: "memory");  // the caller's interrupt-mask state, before masking
+    PianoCdspGicSnapshot snapshot = {};
+    // The per-CPU snapshot with interrupts masked so cpu_number, ICC_PMR_EL1, ICC_HPPIR1_EL1 and the GICR frame belong
+    // to one CPU (the thread must not migrate between them); the previous mask state is restored straight after.
+    const boolean_t irq = ml_set_interrupts_enabled(FALSE);
     const uint64_t pmr = __builtin_arm_rsr64("S3_0_C4_C6_0");      // ICC_PMR_EL1
     const uint64_t hppir1 = __builtin_arm_rsr64("S3_0_C12_C12_2");  // ICC_HPPIR1_EL1
     const unsigned cpu = unsigned(cpu_number());
-    const Window &gd = gDiagGicd;
-    const Window &gr = gDiagGicr;
-    const bool haveGicr = gr.va && cpu < kDiagCpus;
-    uint32_t gicrPend = 0, gicrAct = 0, gicrEn = 0;
-    if (haveGicr) {
-        const uint64_t base = uint64_t(cpu) * kDiagGicrStride;
-        gicrPend = rd(gr, base + 0x10200);  // GICR_ISPENDR0 (SGI_base + 0x200)
-        gicrAct = rd(gr, base + 0x10300);   // GICR_ISACTIVER0
-        gicrEn = rd(gr, base + 0x10100);    // GICR_ISENABLER0
-    }
-    char pendWords[72] = "", actWords[72] = "", details[132] = "";
-    size_t pl = 0, al = 0, dl = 0;
-    unsigned pending = 0, listed = 0;
-    uint32_t topWord = 0;
-    unsigned topWordAt = 0;
-    for (unsigned w = 1; w <= 31; ++w) {   // SPI INTID 32..1019
-        const uint32_t pv = gd.va ? rd(gd, 0x200 + 4 * w) : 0;   // GICD_ISPENDR
-        const uint32_t av = gd.va ? rd(gd, 0x300 + 4 * w) : 0;   // GICD_ISACTIVER
-        const uint32_t topBits = w == 31 ? pv & 0x0fffffffu : pv;  // INTID 992..1019 (word 31) only
-        if (topBits) {topWord = topBits; topWordAt = w;}
-        if (pv && pl + 20 < sizeof pendWords)
-            pl += (size_t)snprintf(pendWords + pl, sizeof pendWords - pl, "%sw%u=%08x", pl ? "," : "", w, pv);
-        if (av && al + 20 < sizeof actWords)
-            al += (size_t)snprintf(actWords + al, sizeof actWords - al, "%sw%u=%08x", al ? "," : "", w, av);
-        uint32_t bits = pv;
-        while (bits) {
-            const unsigned b = unsigned(__builtin_ctz(bits));
-            bits &= bits - 1;
-            const unsigned id = w * 32 + b;
-            if (id > 1019) continue;
-            pending++;
-            if (listed >= 4 || dl + 34 >= sizeof details) continue;
-            const uint32_t en = (rd(gd, 0x100 + 4 * w) >> b) & 1u;   // GICD_ISENABLER
-            const uint32_t act = (rd(gd, 0x300 + 4 * w) >> b) & 1u;  // GICD_ISACTIVER
-            const uint32_t grp = (rd(gd, 0x080 + 4 * w) >> b) & 1u;  // GICD_IGROUPR
-            const uint32_t pri = rd(gd, 0x400 + id) & 0xffu;          // GICD_IPRIORITYR
-            const uint64_t router = *reinterpret_cast<volatile uint64_t *>(gd.va + 0x6000 + 8 * id);  // GICD_IROUTER
-            dl += (size_t)snprintf(details + dl, sizeof details - dl, "%s%u[e%u a%u g%u p%02x r%llx]", dl ? "," : "", id, en,
-                                   act, grp, pri, (unsigned long long)router);
-            listed++;
-        }
-    }
-    unsigned top = (unsigned)(hppir1 & 0xffffffu);
-    if (top >= 1020) {
-        top = 1023;
-        if (gicrPend) top = 31u - unsigned(__builtin_clz(gicrPend));
-        else if (topWord) top = topWordAt * 32 + 31u - unsigned(__builtin_clz(topWord));
-    }
-    say("smc: stall: resumes=%u calls=%u session=%#llx min_us=%u max_us=%u cpu=%u daif=%#llx I=%u ICC_PMR_EL1=%#llx "
-        "ICC_HPPIR1_EL1=%u top=%u GICR_ISPENDR0=%#x GICR_ISACTIVER0=%#x GICR_ISENABLER0=%#x GICD_ISPENDR=%s%s GICD_ISACTIVER=%s%s "
-        "pending=[%s%s] (id[e=GICD_ISENABLER a=active g=group p=priority r=GICD_IROUTER])%s",
-        r->interrupted, r->calls, (unsigned long long)r->session, r->resume_min_us, r->resume_max_us, cpu,
-        (unsigned long long)daif, unsigned((daif >> 7) & 1u), (unsigned long long)pmr, (unsigned)(hppir1 & 0xffffffu), top,
-        haveGicr ? gicrPend : 0, haveGicr ? gicrAct : 0, haveGicr ? gicrEn : 0,
-        pendWords[0] ? pendWords : (gd.va ? "0" : ""), gd.va ? "" : "unmapped",
-        actWords[0] ? actWords : (gd.va ? "0" : ""), gd.va ? "" : "unmapped", details, pending > listed ? "+more" : "",
-        haveGicr ? "" : " gicr=unmapped");
+    piano_cdsp_gic_cpu(gicDiagRead32, nullptr, cpu, gDiagGicr.va != nullptr, &snapshot);
+    ml_set_interrupts_enabled(irq);
+    // The distributor walk, the formatting and the print run after the restore.
+    piano_cdsp_gic_dist(gicDiagRead32, gicDiagRead64, nullptr, gDiagGicd.va != nullptr, &snapshot);
+    const PianoCdspGicLine line = {cpu, daif, pmr, hppir1, r->interrupted, r->calls, r->session, r->resume_min_us,
+                                   r->resume_max_us};
+    char text[600];
+    piano_cdsp_gic_format(text, sizeof text, &line, &snapshot);
+    say("%s", text);
 }
-const Sm8750ScmOps gScmOps = {nullptr, Sm8750ScmSmcInstruction, nowUs, sleepUs, scmLock, scmUnlock, nullptr, nullptr, scmLog};
+const Sm8750ScmOps gScmOps = {nullptr, Sm8750ScmSmcInstruction, nowUs, sleepUs, scmLock, scmUnlock, nullptr, nullptr, scmLog,
+                              scmAlive};
 template <typename F> bool secure(const char *what, F call) {
     say("smc: %s: calling", what);
     IOSleep(20);
@@ -1076,10 +1045,14 @@ bool tearDown() {
     const bool released = !gCxHeld && !gMxcHeld && !gNspHeld && !gBcmHeld && !gXoHeld && !gLoadStateSent &&
                           !gDtbImage.file && !gDtbImage.meta && !gDtbImage.metaPrepared && !gDspImage.file &&
                           !gDspImage.meta && !gDspImage.metaPrepared;
-    return pasDown && released;
+    const bool complete = pasDown && released;
+    if (complete) __atomic_store_n(&gSlaveBits, -1, __ATOMIC_RELEASE);  // the cached inbound bits are stale after a full tear-down
+    return complete;
 }
 
-bool bringUp() {
+// firstBoot: 1 only for the first bring-up of the boot; a restart after a stop and the one retry after a tear-down are
+// not subject to the "DSP is running already" guard (PianoCdspPlan.c piano_cdsp_already_running).
+bool bringUp(bool firstBoot) {
     gText[0] = 0;
     gError = 0;
     if (gDspImage.pasInitialized || gDtbImage.pasInitialized) {
@@ -1100,7 +1073,7 @@ bool bringUp() {
         gDtbImage.mdt.count);
     stage(PIANO_CDSP_FIRMWARE);
     const int32_t slave = __atomic_load_n(&gSlaveBits, __ATOMIC_ACQUIRE);
-    if (!gStops && slave >= 0 && (static_cast<uint32_t>(slave) & kReady)) {
+    if (piano_cdsp_already_running(firstBoot ? 1 : 0, slave)) {
         note("", "the DSP is running already");
         fail(PIANO_CDSP_FIRMWARE, -114);
         release(gDtbImage); release(gDspImage);
@@ -1266,7 +1239,7 @@ void runCdsp() {
         first = false;
         __atomic_store_n(&gRestartRequested, 0u, __ATOMIC_RELEASE);
         bool up = false;
-        if (bringUp()) {
+        if (bringUp(first)) {
             up = startGlink();
             if (!up) tearDown();
         } else {
@@ -1279,7 +1252,7 @@ void runCdsp() {
             if (piano_cdsp_retry_after_teardown(&gRetry, complete ? 1 : 0, stop ? 1 : 0, firstStage, firstError)) {
                 say("retrying bring-up (attempt 2/2): step %d (%s) failed, error %d; tear-down complete", firstStep,
                     piano_cdsp_stage_name(firstStage), firstError);
-                up = bringUp() && startGlink();
+                up = bringUp(false) && startGlink();
                 if (!up) {
                     const int secondStage = gStage, secondError = gError;
                     const bool complete2 = tearDown();

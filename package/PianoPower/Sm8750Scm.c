@@ -49,9 +49,11 @@ static void unlock(const Sm8750Scm *scm)
  * Yielding calls (yielding != 0) never stop on a call cap or the request's deadline while the secure world
  * answers INTERRUPTED; a resume that returned in under Sm8750ScmInterruptedFastUs is "immediate": after every
  * Sm8750ScmInterruptedWindowAfter immediate resumes the thread calls ops->sleep_us(Sm8750ScmInterruptedWindowUs)
- * (a blocking 1 ms sleep with interrupts enabled: the kexts' IOSleep(1)) so a pending interrupt can be taken, and
- * at Sm8750ScmInterruptedDiagAfter immediate resumes and at doubling counts ops->log reports the stall. Neither
- * ends the call. Fast calls (atomic, may run in interrupt context) keep max_calls and never sleep or log. */
+ * (a blocking 1 ms sleep with interrupts enabled: the kexts' IOSleep(1)) so a pending interrupt can be taken
+ * (a slow resume restarts that run: the window is keyed on immediate resumes), and at Sm8750ScmInterruptedDiagAfter
+ * INTERRUPTED answers of the request and at doubling totals ops->log reports the stall, independent of resume speed
+ * (the run of immediate resumes is reset by one slow resume; the request's total is not). Neither ends the call.
+ * Fast calls (atomic, may run in interrupt context) keep max_calls and never sleep or log. */
 static Sm8750ScmStatus smc_quirk(const Sm8750Scm *scm, const uint64_t request[8], uint64_t regs[8],
                                  Sm8750SmcResult *r, uint32_t max_calls, int yielding)
 {
@@ -91,18 +93,19 @@ static Sm8750ScmStatus smc_quirk(const Sm8750Scm *scm, const uint64_t request[8]
         if (!yielding)
             continue;
         r->last_resume_us = t1;
+        if (ops->alive)
+            ops->alive(ops->cookie);
+        if (r->interrupted >= diag_next) {
+            if (ops->log)
+                ops->log(ops->cookie, SM8750_SCM_EVENT_STALL, r);
+            diag_next = diag_next < UINT32_MAX / 2 ? diag_next * 2 : UINT32_MAX;
+        }
         if (dt < Sm8750ScmInterruptedFastUs) {
             fast_run++;
-            if (fast_run >= diag_next) {
-                if (ops->log)
-                    ops->log(ops->cookie, SM8750_SCM_EVENT_STALL, r);
-                diag_next = diag_next < UINT32_MAX / 2 ? diag_next * 2 : UINT32_MAX;
-            }
             if (fast_run % Sm8750ScmInterruptedWindowAfter == 0)
                 ops->sleep_us(ops->cookie, Sm8750ScmInterruptedWindowUs);
         } else {
             fast_run = 0;
-            diag_next = Sm8750ScmInterruptedDiagAfter;
         }
     }
 }
@@ -143,46 +146,59 @@ static __attribute__((noinline)) int drain_wq(Sm8750Scm *scm, Sm8750SmcResult *r
 }
 
 /* Sleep until the wait-queue context we were parked on has been woken (Linux
- * qcom_scm_wait_for_wq_completion), by the interrupt handler or by polling GET_WQ_CTX ourselves. With the
- * interrupt attached we poll only once the wait is Sm8750ScmWaitqIrqGraceUs old: an attach that succeeded
- * does not prove that INTID 994 is delivered, and a lost edge is never repeated. GET_WQ_CTX from both sides
- * is safe: every wake it reports is counted once, by whoever fetched it, also in another Sm8750Scm (all_wakes). */
+ * qcom_scm_wait_for_wq_completion waits without a timeout), by the interrupt handler or by polling GET_WQ_CTX
+ * ourselves. No deadline: it keeps waiting until the context is woken. With the interrupt attached we poll only
+ * once the wait is Sm8750ScmWaitqIrqGraceUs old: an attach that succeeded does not prove that INTID 994 is
+ * delivered, and a lost edge is never repeated. GET_WQ_CTX from both sides is safe: every wake it reports is
+ * counted once, by whoever fetched it, also in another Sm8750Scm (all_wakes). At ages of Sm8750ScmDefaultBudgetUs
+ * and doubling it calls ops->log(SM8750_SCM_EVENT_WAITQ_STALL, r) with the wait's age and poll count; it does not
+ * end the call. */
 static Sm8750ScmStatus wait_wq(Sm8750Scm *scm, uint32_t context, const uint32_t seen[Sm8750ScmWaitqContexts],
-                               Sm8750SmcResult *r, uint64_t deadline)
+                               Sm8750SmcResult *r)
 {
     const Sm8750ScmOps *ops = scm->ops;
     const int interrupt = load32(&scm->irq_attached) && ops->wait;
     const uint64_t start = ops->now_us(ops->cookie);
+    uint64_t stall_age = Sm8750ScmDefaultBudgetUs;
+    uint32_t polls = 0;
     int poll = !interrupt;
     for (;;) {
+        if (ops->alive)
+            ops->alive(ops->cookie);
         if (load32(&all_wakes[context]) != seen[context])
             return Sm8750ScmOk;
-        if (!poll && ops->now_us(ops->cookie) - start >= Sm8750ScmWaitqIrqGraceUs) {
+        const uint64_t age = ops->now_us(ops->cookie) - start;
+        if (age >= stall_age) {
+            if (ops->log) {
+                r->waitq_age_us = age > UINT32_MAX ? UINT32_MAX : (uint32_t)age;
+                r->waitq_polls = polls;
+                ops->log(ops->cookie, SM8750_SCM_EVENT_WAITQ_STALL, r);
+            }
+            while (stall_age <= age && stall_age <= UINT64_MAX / 2)
+                stall_age *= 2;
+        }
+        if (!poll && age >= Sm8750ScmWaitqIrqGraceUs) {
             poll = 1;
             scm->irq_fallbacks++;
         }
         if (poll) {
+            polls++;
             scm->polls++;
             if (drain_wq(scm, r))
                 return Sm8750ScmIoError;
             if (load32(&all_wakes[context]) != seen[context])
                 return Sm8750ScmOk;
         }
-        const uint64_t now = ops->now_us(ops->cookie);
-        if (now >= deadline)
-            return Sm8750ScmTimeout;
-        const uint32_t slice = deadline - now < Sm8750ScmWaitqPollUs ? (uint32_t)(deadline - now) : Sm8750ScmWaitqPollUs;
         if (interrupt)
-            ops->wait(ops->cookie, scm->wakes, slice);
+            ops->wait(ops->cookie, scm->wakes, Sm8750ScmWaitqPollUs);
         else
-            ops->sleep_us(ops->cookie, slice);
+            ops->sleep_us(ops->cookie, Sm8750ScmWaitqPollUs);
     }
 }
 
 /* One locked attempt (Linux __scm_smc_do_quirk_handle_waitq): the request, its INTERRUPTED
  * continuations, and WAITQ_SLEEP -> wait -> WAITQ_RESUME(call context) until a final status. */
-static __attribute__((noinline)) Sm8750ScmStatus attempt(Sm8750Scm *scm, const uint64_t request[8], Sm8750SmcResult *r,
-                                                          uint64_t deadline)
+static __attribute__((noinline)) Sm8750ScmStatus attempt(Sm8750Scm *scm, const uint64_t request[8], Sm8750SmcResult *r)
 {
     uint64_t current[8], regs[8];
     uint32_t seen[Sm8750ScmWaitqContexts];
@@ -208,7 +224,7 @@ static __attribute__((noinline)) Sm8750ScmStatus attempt(Sm8750Scm *scm, const u
                 scm->ops->log(scm->ops->cookie, SM8750_SCM_EVENT_WAITQ_CTX, r);
             return Sm8750ScmWaitqError;
         }
-        if ((s = wait_wq(scm, r->wq_ctx, seen, r, deadline)))
+        if ((s = wait_wq(scm, r->wq_ctx, seen, r)))
             return s;
         const uint64_t resume[8] = {SM8750_SCM_WAITQ_RESUME, SM8750_SCM_ARGS(1, 0, 0, 0, 0), r->call_ctx};
         for (unsigned i = 0; i < 8; i++)
@@ -241,7 +257,8 @@ static Sm8750ScmStatus judge(const Sm8750SmcResult *r, Policy policy)
 }
 
 /* Linux __scm_smc_do: locked attempts; EBUSY sleeps 30 ms outside the lock and retries while retry_count++ <= 20
- * (21 sleeps, 22 SMCs); the request's budget still bounds the EBUSY sleep loop (WAITQ poll bound). */
+ * (21 sleeps, 22 SMCs); the request's budget bounds only this EBUSY sleep loop (nothing is held between attempts;
+ * Linux gives up there too). The WAITQ wait and the INTERRUPTED resumes have no deadline. */
 static Sm8750ScmStatus request_regs(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
                                Sm8750SmcResult *out, Policy policy, int indirect)
 {
@@ -262,7 +279,7 @@ static Sm8750ScmStatus request_regs(Sm8750Scm *scm, uint32_t fid, uint32_t argin
     Sm8750ScmStatus s;
     for (;;) {
         lock(scm);
-        s = attempt(scm, req, r, deadline);
+        s = attempt(scm, req, r);
         unlock(scm);
         if (s || r->x0 != Sm8750ScmX0Busy)
             break;

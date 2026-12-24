@@ -178,6 +178,53 @@ void piano_cdsp_retry_init(PianoCdspRetryState *state);
  * no stop requested), 0 to park. first_stage/first_error keep the first failure; retries counts the retry. */
 int piano_cdsp_retry_after_teardown(PianoCdspRetryState *state, int teardown_complete, int stop_requested, int stage, int error);
 
+/* The "the DSP is running already" guard of bringUp(): 1 = refuse. first_boot is 1 only for the first bring-up of the
+ * boot; a restart after a stop and the one retry after a complete tear-down are not subject to the guard (it exists
+ * for a DSP started before us at first boot). slave_bits is gSlaveBits (-1: unknown). */
+int piano_cdsp_already_running(int first_boot, int32_t slave_bits);
+
+/* The SCM stall line's GICv3 snapshot (PianoCdsp.cpp scmLog): the distributor GICD (0x10000 bytes) and the calling
+ * CPU's redistributor frame in GICR (0x40000 bytes each, 8 CPUs), read through callbacks so the host tests model the
+ * device. Offsets are from the window base; every 32-bit read is 4-aligned, every 64-bit read 8-aligned, nothing is
+ * read outside a mapped window or outside the calling CPU's GICR frame (none at all for cpu >= 8). */
+enum { PIANO_CDSP_GIC_GICD = 0, PIANO_CDSP_GIC_GICR = 1 };
+enum { PIANO_CDSP_GIC_GICD_BYTES = 0x10000, PIANO_CDSP_GIC_GICR_BYTES = 0x40000, PIANO_CDSP_GIC_CPUS = 8 };
+typedef uint32_t (*PianoCdspGicRead32)(void *cookie, int window, uint32_t offset);
+typedef uint64_t (*PianoCdspGicRead64)(void *cookie, int window, uint32_t offset);
+typedef struct {
+    unsigned id;
+    uint32_t en, act, grp, pri;
+    uint64_t router;
+} PianoCdspGicPending;
+typedef struct {
+    unsigned cpu;
+    int gicd_ok, gicr_ok;       /* window mapped (GICR also requires cpu < PIANO_CDSP_GIC_CPUS) */
+    uint32_t gicr_pend, gicr_act, gicr_en;
+    uint32_t pend[31], act[31]; /* GICD_ISPENDR / GICD_ISACTIVER words 1..31 */
+    uint32_t pending;           /* pending SPI INTIDs 32..1019 (bits above 1019 in word 31 ignored) */
+    unsigned listed;            /* pending SPIs recorded (at most 4) */
+    PianoCdspGicPending first[4];
+    uint32_t top_word;          /* highest pending word 31 bits (INTID <= 1019) */
+    unsigned top_word_at;
+} PianoCdspGicSnapshot;
+typedef struct {
+    unsigned cpu;
+    uint64_t daif, pmr, hppir1;
+    uint32_t resumes, calls;
+    uint64_t session;
+    uint32_t resume_min_us, resume_max_us;
+} PianoCdspGicLine;
+/* The per-CPU reads (GICR frame of cpu) and the distributor walk (GICD), split so scmLog can take the per-CPU part
+ * with interrupts masked; piano_cdsp_gic_snapshot does both. */
+void piano_cdsp_gic_cpu(PianoCdspGicRead32 read32, void *cookie, unsigned cpu, int have_gicr, PianoCdspGicSnapshot *out);
+void piano_cdsp_gic_dist(PianoCdspGicRead32 read32, PianoCdspGicRead64 read64, void *cookie, int have_gicd,
+                         PianoCdspGicSnapshot *out);
+void piano_cdsp_gic_snapshot(PianoCdspGicRead32 read32, PianoCdspGicRead64 read64, void *cookie, unsigned cpu,
+                             int have_gicd, int have_gicr, PianoCdspGicSnapshot *out);
+/* Writes the stall line ("smc: stall: resumes=... GICR_ISPENDR0=... GICD_ISPENDR=... pending=[...] (...) +more
+ * gicr=unmapped") into buf, always terminated when size > 0; returns the length snprintf would have written. */
+size_t piano_cdsp_gic_format(char *buf, size_t size, const PianoCdspGicLine *line, const PianoCdspGicSnapshot *s);
+
 #ifdef __cplusplus
 }
 #endif
