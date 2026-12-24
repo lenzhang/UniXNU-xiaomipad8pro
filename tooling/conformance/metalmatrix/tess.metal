@@ -88,6 +88,40 @@ static void mark(device TessMarks &out, uint patch_id, float2 at) {
     return {clip(p + float2(amp * 16, 0), u), float4(at, float(amp + 1) / count, 1)};
 }
 
+// Colour = a value of each domain point that no plane fits: which three points make a triangle shows in every pixel of it.
+static float4 scatter(float2 at) {
+    const uint2 q = uint2(round(at * 240));
+    const uint h = (q.x * 7919u + q.y * 104729u) ^ (q.x * q.y * 31u);
+    return float4(h % 61u, h % 53u, h % 47u, 1) / float4(60, 52, 46, 1);
+}
+[[patch(triangle, 3)]] vertex TessOut tess_tri_mesh(TessPatch in [[stage_in]], float3 at [[position_in_patch]],
+                                                    constant TessUni &u [[buffer(4)]]) {
+    return {clip(in.cp[0].pos * at.x + in.cp[1].pos * at.y + in.cp[2].pos * at.z, u), scatter(at.xy)};
+}
+[[patch(quad, 4)]] vertex TessOut tess_quad_mesh(TessPatch in [[stage_in]], float2 at [[position_in_patch]],
+                                                 constant TessUni &u [[buffer(4)]]) {
+    const float2 p = mix(mix(in.cp[0].pos, in.cp[1].pos, at.x), mix(in.cp[3].pos, in.cp[2].pos, at.x), at.y);
+    return {clip(p, u), scatter(at)};
+}
+// An ordinary vertex function beside the patches: a rectangle of the draw's first instance.
+vertex TessOut tess_plain(uint v [[vertex_id]], uint i [[instance_id]], constant TessUni &u [[buffer(4)]]) {
+    const float2 p = float2(i * 16 + (v & 1) * 16, 8 + (v >> 1) * 8);
+    return {clip(p, u), float4(0.25f, float(v & 1), float(v >> 1), 1)};
+}
+// Simdgroup and quadgroup functions whose value does not depend on how the points are spread over simdgroups.
+[[patch(quad, 4)]] vertex TessOut tess_quad_simd(TessPatch in [[stage_in]], float2 at [[position_in_patch]],
+                                                 uint id [[patch_id]], constant TessUni &u [[buffer(4)]]) {
+    const float2 p = mix(mix(in.cp[0].pos, in.cp[1].pos, at.x), mix(in.cp[3].pos, in.cp[2].pos, at.x), at.y);
+    const uint active = simd_sum(1u), lane = simd_prefix_exclusive_sum(1u);
+    const ulong mask = ulong(simd_active_threads_mask());
+    const bool counts = active == popcount(uint(mask)) + popcount(uint(mask >> 32)) && simd_max(lane) == active - 1 &&
+                        simd_sum(uint(simd_is_first())) == 1 && simd_or(simd_is_first() ? 1u << (lane & 31) : 0u) == 1;
+    const bool values = simd_min(id) <= id && simd_max(id) >= id && simd_all(id < 100) && !simd_any(id > 100) &&
+                        simd_sum(id) >= id && simd_broadcast_first(active) == active;
+    const bool quad = quad_max(id) >= id && quad_all(id < 100) && quad_shuffle_xor(id, 0) == id;
+    return {clip(p, u), float4(counts, values, quad, 1)};
+}
+
 fragment float4 tess_fs(TessOut in [[stage_in]]) { return in.col; }
 fragment float4 tess_fs_face(TessOut in [[stage_in]], bool front [[front_facing]]) { return front ? in.col : 1 - in.col; }
 fragment float4 tess_fs_primitive(TessOut in [[stage_in]], uint id [[primitive_id]]) { return float4(id, in.col.xy, 1); }

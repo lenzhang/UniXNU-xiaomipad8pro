@@ -12,6 +12,7 @@
 // cases list the domain points themselves.
 //   tess.{tri,quad}.<mode>        one patch with uneven edge factors in every partition mode: the domain point as a colour
 //   tess.mark.{tri,quad}.<mode>.* the set of domain points, for whole and for broken factors, clamped and scaled
+//   tess.mesh.{tri,quad}.<mode>.* which points make a triangle: a colour per point that no plane fits
 //   tess.disc.<mode>              the outline of a disc: each edge's own subdivision
 //   tess.grid.{tri,quad}.<mode>   8 x 8 cells with one random factor per shared edge, displaced: no crack, no overlap
 //   tess.cull                     edge factors 0, negative, NaN and infinite; inside factors 0 and negative
@@ -23,9 +24,18 @@
 //   tess.winding.*                front faces and culling for both output windings and both front-facing windings
 //   tess.msaa, tess.depth, tess.amplify
 //   tess.compute                  the factors come from a compute encoder of the same command buffer
+//   tess.rate.<n>.<base>          a per-instance attribute of step rate n from a base instance
+//   tess.tail, .tail16            attributes and 16-bit indices whose last element ends at the last byte of an odd-sized buffer
+//   tess.simd                     simdgroup and quadgroup functions in the post-tessellation vertex function
+//   tess.sequence, .nextpass      patches, an ordinary draw and patches again; in one pass and over two
+//   tess.visibility               counting visibility queries around patches and an ordinary draw
+//   (A buffer shorter than a draw needs has no row: Metal's validation stops it and without validation an Apple GPU reads what
+//   follows the buffer. direct-render-tests patch-shaders runs those draws.)
 //   tess.anim                     120 frames of 1024 patches with moving levels up to 64, a command buffer each: the last
 //                                 frame's coverage, and the frames that completed. It stops at the first frame that fails or
 //                                 takes longer than 0.5 s, long before a GPU hang limit, and says which one.
+
+#include <objc/message.h>
 
 static id<MTLLibrary> tessLibrary(NSString **err) {
   static id<MTLLibrary> lib;
@@ -58,7 +68,8 @@ typedef struct {
   const char *vs, *fs;
   int mode, step, max, samples;
   BOOL scale, blend, depth, ccw, indexed32, indexed;
-  int amplify;
+  int amplify, rate;
+  BOOL tail;
   MTLPixelFormat format;
 } TessPipe;
 static TessPipe tessPipe(const char *vs) {
@@ -81,6 +92,15 @@ static id<MTLRenderPipelineState> tessMake(const TessPipe *p, NSString **err) {
     v.layouts[0].stride = sizeof(TessPoint); v.layouts[0].stepFunction = MTLVertexStepFunctionPerPatchControlPoint;
     v.layouts[1].stride = 16; v.layouts[1].stepFunction = MTLVertexStepFunctionPerPatch;
     v.layouts[2].stride = 8; v.layouts[2].stepFunction = MTLVertexStepFunctionPerInstance;
+    if (p->rate) v.layouts[2].stepRate = p->rate;
+    if (p->tail) {     // elements of 6, 3 and 6 bytes 8, 4 and 8 bytes apart
+      v.attributes[0].format = MTLVertexFormatHalf3;
+      v.attributes[1].format = MTLVertexFormatUChar; v.attributes[1].offset = 0;
+      v.attributes[2].format = MTLVertexFormatUChar3Normalized;
+      v.attributes[3].format = MTLVertexFormatHalf3;
+      v.layouts[0].stride = 8;
+      v.layouts[1].stride = 4;
+    }
     d.vertexDescriptor = v;
   }
   d.maxTessellationFactor = p->max;
@@ -458,6 +478,171 @@ static void famTess(void) {
         }
         TESS_DRAW(en, 4, 0, 4, 1, 0);
       }, NULL);
+    });
+  }
+
+  // ---- the triangles between the domain points: an M5 Pro connects them as the D3D11 reference tessellator does (all 32 rows)
+  for (int mode = 0; mode < 4; mode++) for (int quads = 0; quads < 2; quads++) for (int k = 0; k < 4; k++) {
+    static const struct { const char *name; float f[6]; } levels[] = {
+      {"even", {2, 4, 6, 8, 4, 6}}, {"odd", {1, 3, 5, 7, 3, 5}}, {"wide", {16, 2, 9, 5, 3, 12}}, {"one", {1, 1, 1, 1, 1, 1}}};
+    tessAdd([NSString stringWithFormat:@"mesh.%s.%s.%s", quads ? "quad" : "tri", TESS_MODES[mode], levels[k].name], ^NSString * {
+      TessPipe p = tessPipe(quads ? "tess_quad_mesh" : "tess_tri_mesh");
+      p.mode = mode;
+      const TessPoint q[4] = {tp(0, 0, 0), tp(256, 0, 0), tp(256, 256, 0), tp(0, 256, 0)}, t[3] = {tp(0, 0, 0), tp(256, 128, 0), tp(0, 128, 0)};
+      uint16_t h[6];
+      for (int i = 0; i < 6; i++) h[i] = f2h(levels[k].f[i]);
+      id<MTLBuffer> points = quads ? buf(q, sizeof q) : buf(t, sizeof t), factors = buf(h, sizeof h);
+      gTol = tolF(0.01f, 16);                               // the colour is continuous over the edge of two triangles
+      return tessRender(&p, 256, 256, 0, 0, points, nil, nil, nil, ^(id<MTLRenderCommandEncoder> en) {
+        [en setTessellationFactorBuffer:factors offset:0 instanceStride:0];
+        TESS_DRAW(en, quads ? 4 : 3, 0, 1, 1, 0);
+      }, NULL);
+    });
+  }
+  // ---- step rates: an instance's shift is element base + (instance - base) / rate
+  for (int k = 0; k < 6; k++) {
+    static const int rates[][2] = {{2, 0}, {2, 1}, {2, 3}, {3, 0}, {3, 4}, {1, 3}};
+    const int rate = rates[k][0], base = rates[k][1];
+    tessAdd([NSString stringWithFormat:@"rate.%d.%d", rate, base], ^NSString * {
+      TessPipe p = tessPipe("tess_tri_ids");
+      p.mode = 1; p.rate = rate; p.blend = YES;
+      const TessPoint t[3] = {tp(0, 0, 0), tp(8, 0, 0), tp(0, 8, 0)};
+      float shift[12][2];
+      for (int i = 0; i < 12; i++) { shift[i][0] = i * 8; shift[i][1] = 0; }
+      const uint16_t two[4] = {f2h(2), f2h(2), f2h(2), f2h(2)};
+      id<MTLBuffer> factors = buf(two, sizeof two);
+      gTol = tolF(0.004f, 0);
+      return tessRender(&p, 96, 8, 0, 0, buf(t, sizeof t), nil, buf(shift, sizeof shift), nil, ^(id<MTLRenderCommandEncoder> en) {
+        [en setTessellationFactorBuffer:factors offset:0 instanceStride:0];
+        TESS_DRAW(en, 3, 0, 1, 5, base);
+      }, NULL);
+    });
+  }
+  // ---- the last element ends at the buffer's last byte, inside a word
+  for (int indexed = 0; indexed < 2; indexed++)
+    tessAdd(indexed ? @"tail16" : @"tail", ^NSString * {
+      TessPipe p = tessPipe("tess_tri");
+      p.mode = 1; p.tail = YES; p.indexed = indexed;
+      const uint16_t o = f2h(0), a = f2h(8), b = f2h(16), z = f2h(1);
+      const uint16_t points[6][4] = {{o, o, z, 0}, {a, o, z, 0}, {o, a, z, 0}, {a, o, z, 0}, {b, o, z, 0}, {a, a, z, 0}};
+      const uint8_t tints[2][4] = {{255, 51, 102, 9}, {51, 255, 204, 9}};
+      const uint16_t shift[4] = {o, o, o, 0}, index[7] = {0, 5, 4, 3, 2, 1, 0}, two[8] = {a, a, a, a, a, a, a, a};
+      id<MTLBuffer> factors = buf(two, sizeof two), ib = buf(index, sizeof index);
+      gTol = tolF(0.004f, 0);
+      return tessRender(&p, 16, 8, 0, 0, buf(points, sizeof points - 2), buf(tints, 7), buf(shift, 6), nil, ^(id<MTLRenderCommandEncoder> en) {
+        [en setTessellationFactorBuffer:factors offset:0 instanceStride:0];
+        if (indexed)
+          [en drawIndexedPatches:3 patchStart:0 patchCount:2 patchIndexBuffer:nil patchIndexBufferOffset:0 controlPointIndexBuffer:ib
+            controlPointIndexBufferOffset:2 instanceCount:1 baseInstance:0];
+        else
+          TESS_DRAW(en, 3, 0, 2, 1, 0);
+      }, NULL);
+    });
+  // ---- simdgroups
+  tessAdd(@"simd", ^NSString * {
+    TessPipe p = tessPipe("tess_quad_simd");
+    p.mode = 1;
+    const float levels[8] = {1, 2, 5, 16, 3, 33, 64, 7};
+    id<MTLBuffer> factors = tessQuadFactors(levels, 8), points = tessRow(8);
+    gTol = tolF(0.004f, 0);
+    NSString *e = tessRender(&p, 64, 8, 0, 0, points, buf(NULL, 128), nil, nil, ^(id<MTLRenderCommandEncoder> en) {
+      [en setTessellationFactorBuffer:factors offset:0 instanceStride:0];
+      TESS_DRAW(en, 4, 0, 8, 1, 0);
+    }, NULL);
+    if (e) return e;
+    const float *v = gRaw.bytes;
+    for (int i = 0; i < 4 * 64 * 8; i++)
+      if (v[i] != 1) return [NSString stringWithFormat:@"group %d is wrong at pixel %d", i % 4, i / 4];
+    return nil;
+  });
+  // ---- patches, an ordinary draw and patches again. A stage that stays enabled or a buffer that is not restored shows in the
+  // draw behind it; the second pass keeps the first one's image and starts with the ordinary draw.
+  for (int kind = 0; kind < 3; kind++) {
+    static const char *names[] = {"sequence", "nextpass", "visibility"};
+    tessAdd(@(names[kind]), ^NSString * {
+      NSString *err = nil;
+      TessPipe pipe[3] = {tessPipe("tess_quad"), tessPipe("tess_plain"), tessPipe("tess_tri")};
+      NSMutableArray<id<MTLRenderPipelineState>> *ps = [NSMutableArray array];
+      for (int i = 0; i < 3; i++) {
+        pipe[i].mode = i == 2 ? 2 : 1; pipe[i].depth = YES;
+        id<MTLRenderPipelineState> made;
+        if (i != 1) {
+          made = tessMake(&pipe[i], &err);
+        } else {
+          MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+          id<MTLLibrary> lib = tessLibrary(&err);
+          d.vertexFunction = [lib newFunctionWithName:@"tess_plain"];
+          d.fragmentFunction = [lib newFunctionWithName:@"tess_fs"];
+          d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+          d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+          made = [D newRenderPipelineStateWithDescriptor:d error:nil];
+        }
+        if (!made) return err ?: @"pipeline";
+        [ps addObject:made];
+      }
+      const float levels[8] = {2, 0, 5, 3, 4, 0, 7, 1};
+      TessTriF tf[4];
+      for (int i = 0; i < 4; i++) tf[i] = (TessTriF){{f2h(3), f2h(i == 2 ? 0 : 5), f2h(2)}, f2h(4)};
+      NSMutableData *pd = [NSMutableData data];
+      for (int i = 0; i < 4; i++) {
+        const TessPoint t[3] = {tp(i * 16, 16, 0), tp(i * 16 + 16, 16, 0), tp(i * 16, 24, 0)};
+        [pd appendBytes:t length:sizeof t];
+      }
+      id<MTLBuffer> quad = tessRow(8), tri = buf(pd.bytes, pd.length), qf = tessQuadFactors(levels, 8), f3 = buf(tf, sizeof tf);
+      float white[32], zeros[8] = {0};
+      for (int i = 0; i < 32; i++) white[i] = 1;
+      id<MTLBuffer> tints = buf(white, sizeof white), shifts = buf(zeros, sizeof zeros), counts = buf(NULL, 4 * 8);
+      id<MTLTexture> rt = target(MTLPixelFormatRGBA16Float, 64, 32), depth = tex2d(MTLPixelFormatDepth32Float, 64, 32, 1, MTLTextureUsageRenderTarget, 1);
+      const TessUni u = {64, 32, 0, 0};
+      id<MTLCommandBuffer> cb = [Q commandBuffer];
+      MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
+      dd.depthCompareFunction = MTLCompareFunctionLess; dd.depthWriteEnabled = YES;
+      id<MTLDepthStencilState> ds = [D newDepthStencilStateWithDescriptor:dd];
+      id<MTLRenderCommandEncoder> (^begin)(MTLLoadAction) = ^(MTLLoadAction load) {
+        MTLRenderPassDescriptor *rp = passColor(rt, load, MTLClearColorMake(0, 0, 0, 0));
+        rp.depthAttachment.texture = depth;
+        rp.depthAttachment.loadAction = load;
+        rp.depthAttachment.clearDepth = 1;
+        rp.depthAttachment.storeAction = MTLStoreActionStore;
+        if (kind == 2) rp.visibilityResultBuffer = counts;
+        id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
+        [en setDepthStencilState:ds];
+        [en setVertexBuffer:tints offset:0 atIndex:1];
+        [en setVertexBuffer:shifts offset:0 atIndex:2];
+        [en setVertexBytes:&u length:sizeof u atIndex:4];
+        return en;
+      };
+      __block int query = 0;
+      void (^draw)(id<MTLRenderCommandEncoder>, int) = ^(id<MTLRenderCommandEncoder> en, int what) {
+        if (kind == 2) [en setVisibilityResultMode:MTLVisibilityResultModeCounting offset:8 * query++];
+        [en setRenderPipelineState:ps[what]];
+        if (what == 1) {
+          [en drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:3 baseInstance:0];
+          return;
+        }
+        [en setVertexBuffer:what ? tri : quad offset:0 atIndex:0];
+        [en setTessellationFactorBuffer:what ? f3 : qf offset:0 instanceStride:0];
+        TESS_DRAW(en, what ? 3 : 4, 0, what ? 4 : 8, 1, 0);
+      };
+      id<MTLRenderCommandEncoder> en = begin(MTLLoadActionClear);
+      draw(en, 0);
+      if (kind == 1) {
+        [en endEncoding];
+        en = begin(MTLLoadActionLoad);
+      }
+      draw(en, 1);
+      if (kind == 1) {
+        [en endEncoding];
+        en = begin(MTLLoadActionLoad);
+      }
+      draw(en, 2);
+      draw(en, 1);                    // every fragment fails the depth test
+      [en endEncoding];
+      NSString *e = finish(cb);
+      if (e) return e;
+      gTol = tolF(0.004f, 0);
+      if (kind == 2) readBufferU32(counts, 8);
+      return readColor(rt, 0, 0, NO);
     });
   }
 
