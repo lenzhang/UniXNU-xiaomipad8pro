@@ -172,5 +172,13 @@ static void dm194(id<MTLDevice> device, char**)
         });
     }
     require(good, "dm194 a row of the Apple2 / Apple3 table does not work");
+    // min_lod_clamp() of a sample call; the translator refused the function. Values: cap.family.sampler.
+    NSError* clampError = nil;
+    id<MTLLibrary> clampLibrary = [device newLibraryWithSource:@R"(#include <metal_stdlib>
+        using namespace metal;
+        kernel void clamped(texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], device float4* o [[buffer(0)]]) {
+            o[0] = t.sample(s, float2(0.5), gradient2d(float2(0), float2(0)), min_lod_clamp(3)); })" options:nil error:&clampError];
+    require(clampLibrary && [device newComputePipelineStateWithFunction:[clampLibrary newFunctionWithName:@"clamped"] error:&clampError],
+            clampError ? clampError.localizedDescription.UTF8String : "dm194 min_lod_clamp");
     std::puts("dm-194: fast resource loading, spatial scaling, shared depth-stencil and multisample blits");
 }

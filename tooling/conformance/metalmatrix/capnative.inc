@@ -1044,7 +1044,189 @@ static NSString *capColorFormat(const CapColorFmt *F) {
   readBufferF32(out, 64);
   return nil;
 }
+// Reads what a pass left in textures: the body gives the arguments and statements that fill o[0..15].
+static NSString *capReadback(id<MTLCommandBuffer> cb, id<MTLLibrary> lib, NSArray<id<MTLTexture>> *textures, id<MTLSamplerState> sampler, float tol) {
+  NSString *e = nil;
+  id<MTLComputePipelineState> ps = capPipeline(lib, @"read_cs", &e);
+  if (!ps) return e;
+  id<MTLBuffer> out = buf(NULL, 16 * 16);
+  id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+  [ce setComputePipelineState:ps];
+  [ce setBuffer:out offset:0 atIndex:0];
+  for (NSUInteger i = 0; i < textures.count; i++) [ce setTexture:textures[i] atIndex:i];
+  if (sampler) [ce setSamplerState:sampler atIndex:0];
+  [ce dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+  [ce endEncoding];
+  if ((e = finish(cb))) return e;
+  gTol = tolF(tol, 0);
+  readBufferF32(out, 64);
+  return nil;
+}
+static void famCapFamilyRows(void) {
+  // separate depth and stencil attachments, one and four samples; every sample read back, stencil through its views
+  static const struct { MTLPixelFormat d, s, view; const char *name; } zs[] = {
+    {MTLPixelFormatDepth16Unorm, MTLPixelFormatStencil8, MTLPixelFormatStencil8, "d16.s8"},
+    {MTLPixelFormatDepth32Float, MTLPixelFormatStencil8, MTLPixelFormatStencil8, "d32f.s8"},
+    {MTLPixelFormatDepth32Float_Stencil8, MTLPixelFormatInvalid, MTLPixelFormatX32_Stencil8, "d32fs8"}};
+  for (int zi = 0; zi < 3; zi++) for (int samples = 1; samples <= 4; samples *= 4) {
+    const MTLPixelFormat df = zs[zi].d, sf = zs[zi].s ?: zs[zi].d, view = zs[zi].view;
+    add([NSString stringWithFormat:@"cap.family.zs.%s.%dx", zs[zi].name, samples], ^NSString * {
+      NSString *e = nil;
+      id<MTLLibrary> lib = capLibrary([NSString stringWithFormat:
+          @"struct Z { float d [[depth(any)]]; };\nstruct ZM { float d [[depth(any)]]; uint m [[sample_mask]]; };\n"
+          "fragment Z one_fs(float4 p [[position]]) { return {p.x < 4 ? 0.25 : 0.75}; }\nfragment ZM four_fs(float4 p [[position]]) { return {p.x < 4 ? 0.25 : 0.75, 5}; }\n"
+          "kernel void read_cs(device float4 *o [[buffer(0)]], %@ d [[texture(0)]], %@ s [[texture(1)]]) {\n"
+          "  constexpr sampler linear(filter::linear);\n  for (uint i = 0; i < 4; ++i) {\n    const uint2 a(1, 2), b(6, 5);\n"
+          "    o[i] = float4(%@);\n  }\n  o[4] = %@;\n}\n",
+          samples > 1 ? @"depth2d_ms<float, access::read>" : @"depth2d<float>", samples > 1 ? @"texture2d_ms<uint, access::read>" : @"texture2d<uint>",
+          samples > 1 ? @"d.read(a, i), d.read(b, i), s.read(a, i).x, s.read(b, i).x" : @"d.read(a), d.read(b), s.read(a).x, s.read(b).x",
+          // Depth16Unorm is the one depth format with Filter
+          samples == 1 && df == MTLPixelFormatDepth16Unorm ? @"float4(d.sample(linear, float2(0.5)))" : @"float4(0)"], &e);
+      if (!lib) return e;
+      id<MTLTexture> t[2] = {nil, nil};
+      for (int i = 0; i < (zs[zi].s ? 2 : 1); i++) {
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:i ? sf : df width:8 height:8 mipmapped:NO];
+        if (samples > 1) { d.textureType = MTLTextureType2DMultisample; d.sampleCount = samples; }
+        d.storageMode = MTLStorageModePrivate;
+        d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | (view == MTLPixelFormatX32_Stencil8 ? MTLTextureUsagePixelFormatView : 0);
+        t[i] = [D newTextureWithDescriptor:d];
+        if (!t[i]) return @"no depth or stencil texture";
+      }
+      if (!t[1]) t[1] = t[0];
+      id<MTLRenderPipelineState> ps = capRender(lib, @"full_vs", samples > 1 ? @"four_fs" : @"one_fs", ^(MTLRenderPipelineDescriptor *d) {
+        d.colorAttachments[0].pixelFormat = MTLPixelFormatInvalid;
+        d.rasterSampleCount = samples; d.depthAttachmentPixelFormat = df; d.stencilAttachmentPixelFormat = sf;
+      }, &e);
+      if (!ps) return e;
+      MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
+      dd.depthCompareFunction = MTLCompareFunctionAlways; dd.depthWriteEnabled = YES;
+      MTLStencilDescriptor *sd = [MTLStencilDescriptor new];
+      sd.depthStencilPassOperation = MTLStencilOperationReplace;
+      dd.frontFaceStencil = dd.backFaceStencil = sd;
+      MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+      rp.depthAttachment.texture = t[0]; rp.depthAttachment.loadAction = MTLLoadActionClear; rp.depthAttachment.clearDepth = 0.5;
+      rp.stencilAttachment.texture = t[1]; rp.stencilAttachment.loadAction = MTLLoadActionClear; rp.stencilAttachment.clearStencil = 9;
+      // Deferred store actions: named on the encoder, after the draw
+      rp.depthAttachment.storeAction = rp.stencilAttachment.storeAction = MTLStoreActionUnknown;
+      id<MTLCommandBuffer> cb = [Q commandBuffer];
+      id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+      [re setRenderPipelineState:ps];
+      [re setDepthStencilState:[D newDepthStencilStateWithDescriptor:dd]];
+      [re setStencilReferenceValue:170];
+      [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+      [re setDepthStoreAction:MTLStoreActionStore];
+      [re setStencilStoreAction:MTLStoreActionStore];
+      [re endEncoding];
+      id<MTLTexture> stencil = view == sf ? t[1] : [t[1] newTextureViewWithPixelFormat:view];
+      if (!stencil) return @"no stencil view";
+      return capReadback(cb, lib, @[t[0], stencil], nil, 0.0001f);
+    });
+  }
+  // the two 4:2:2 formats of the table: sampled and filtered, no conversion
+  for (int rev = 0; rev < 2; rev++) add(rev ? @"cap.family.fmt.bgrg422" : @"cap.family.fmt.gbgr422", ^NSString * {
+    NSString *e = nil;
+    id<MTLLibrary> lib = capLibrary(@"kernel void read_cs(device float4 *o [[buffer(0)]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
+        "  for (uint i = 0; i < 8; ++i) o[i] = t.sample(s, float2((i + 0.5) / 8, 0.25)); o[8] = t.sample(s, float2(0.25, 0.5)); }\n", &e);
+    if (!lib) return e;
+    id<MTLTexture> t = capTexture(rev ? MTLPixelFormatBGRG422 : MTLPixelFormatGBGR422, 8, 2, MTLTextureUsageShaderRead, MTLStorageModeShared);
+    if (!t) return @"no texture";
+    uint8_t row[2][16];
+    // equal chroma along a row: where chroma is sited between texels is left open by the specification
+    for (int y = 0; y < 2; y++) for (int x = 0; x < 16; x++) row[y][x] = (x & 1) == rev ? 20 + x * 12 + y * 30 : (x & 2 ? 200 - y * 60 : 40 + y * 60);
+    [t replaceRegion:MTLRegionMake2D(0, 0, 8, 2) mipmapLevel:0 withBytes:row bytesPerRow:16];
+    MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+    sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
+    return capReadback([Q commandBuffer], lib, @[t], [D newSamplerStateWithDescriptor:sd], 0.006f);
+  });
+  // LOD clamps, the LOD bias and anisotropy on a chain whose level n is n / 8 (anisotropy: the footprint is 8 x 1 texels)
+  add(@"cap.family.sampler", ^NSString * {
+    NSString *e = nil;
+    id<MTLLibrary> lib = capLibrary(@"kernel void read_cs(device float4 *o [[buffer(0)]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
+        "  for (uint i = 0; i < 6; ++i) o[i] = t.sample(s, float2(0.5), level(i)); o[6] = t.sample(s, float2(0.5), gradient2d(float2(0), float2(0)), min_lod_clamp(3));\n"
+        "  constexpr sampler a(filter::linear, mip_filter::linear, max_anisotropy(16));\n"
+        "  o[7] = float4(t.sample(a, float2(0.5), gradient2d(float2(8.0 / 64, 0), float2(0, 1.0 / 64))).x < 0.2); }\n", &e);
+    if (!lib) return e;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:64 height:64 mipmapped:YES];
+    d.pixelFormat = MTLPixelFormatR16Float; d.storageMode = MTLStorageModeShared; d.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> t = [D newTextureWithDescriptor:d];
+    const uint16_t half[] = {0x0000, 0x3000, 0x3400, 0x3600, 0x3800, 0x3900, 0x3a00}; // 0, 1/8 .. 6/8
+    uint16_t texels[64 * 64];
+    for (int l = 0; l < 7; l++) {
+      for (int i = 0; i < 64 * 64; i++) texels[i] = half[l];
+      [t replaceRegion:MTLRegionMake2D(0, 0, 64 >> l, 64 >> l) mipmapLevel:l withBytes:texels bytesPerRow:128 >> l];
+    }
+    MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+    sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear; sd.mipFilter = MTLSamplerMipFilterLinear;
+    sd.lodMinClamp = 1.5f; sd.lodMaxClamp = 3.25f;
+    return capReadback([Q commandBuffer], lib, @[t], [D newSamplerStateWithDescriptor:sd], 0.002f);
+  });
+  // a placement heap: two buffers and a texture at chosen offsets, one of them aliased; a linear texture over a buffer of the heap
+  add(@"cap.family.heap", ^NSString * {
+    NSString *e = nil;
+    id<MTLLibrary> lib = capLibrary(@"constant uint add [[function_constant(0)]];\nkernel void fill_cs(device uint *b [[buffer(0)]], uint i [[thread_position_in_grid]]) { b[i] = (i + add) * 0x01010101u; }\n"
+        "kernel void read_cs(device float4 *o [[buffer(0)]], texture2d<float> a [[texture(0)]], texture2d<float> b [[texture(1)]]) {\n"
+        "  for (uint i = 0; i < 4; ++i) { o[i] = a.read(uint2(i, i)); o[4 + i] = b.read(uint2(i, i)); } }\n", &e);
+    if (!lib) return e;
+    MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
+    const uint32_t add3 = 3;
+    [values setConstantValue:&add3 type:MTLDataTypeUInt atIndex:0];
+    NSError *error = nil;
+    id<MTLFunction> f = [lib newFunctionWithName:@"fill_cs" constantValues:values error:&error];
+    id<MTLComputePipelineState> fill = f ? [D newComputePipelineStateWithFunction:f error:&error] : nil;
+    if (!fill) return error.localizedDescription ?: @"specialized pipeline";
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate; td.usage = MTLTextureUsageShaderRead;
+    const MTLSizeAndAlign size = [D heapTextureSizeAndAlignWithDescriptor:td];
+    const NSUInteger unit = 65536;
+    if (size.align > unit) return @"texture alignment";
+    MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+    hd.type = MTLHeapTypePlacement; hd.storageMode = MTLStorageModePrivate; hd.hazardTrackingMode = MTLHazardTrackingModeTracked;
+    hd.size = 2 * unit + ((size.size + unit - 1) & ~(unit - 1));
+    id<MTLHeap> heap = [D newHeapWithDescriptor:hd];
+    const MTLResourceOptions options = MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeTracked;
+    id<MTLBuffer> first = [heap newBufferWithLength:4096 options:options offset:unit], alias = [heap newBufferWithLength:4096 options:options offset:unit];
+    id<MTLTexture> t = [heap newTextureWithDescriptor:td offset:2 * unit];
+    if (!first || !alias || !t || first.heapOffset != unit || t.heapOffset != 2 * unit) return @"placement heap resources";
+    id<MTLCommandBuffer> cb = [Q commandBuffer];
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    [ce setComputePipelineState:fill];
+    [ce setBuffer:first offset:0 atIndex:0];
+    [ce dispatchThreads:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    [ce endEncoding];
+    id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+    [be copyFromBuffer:alias sourceOffset:0 sourceBytesPerRow:64 sourceBytesPerImage:1024 sourceSize:MTLSizeMake(16, 16, 1) toTexture:t destinationSlice:0 destinationLevel:0
+        destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [be endEncoding];
+    td.width = 16; td.height = 4;
+    id<MTLTexture> line = [alias newTextureWithDescriptor:td offset:0 bytesPerRow:MAX(256, [D minimumLinearTextureAlignmentForPixelFormat:td.pixelFormat])];
+    if (!line) return @"linear texture";
+    return capReadback(cb, lib, @[t, line], nil, 0.003f);
+  });
+  // a pipeline goes through a binary archive on disk and is made from it alone
+  add(@"cap.family.archive", ^NSString * {
+    NSString *e = nil;
+    NSError *error = nil;
+    id<MTLLibrary> lib = capLibrary(@"kernel void read_cs(device float4 *o [[buffer(0)]], uint i [[thread_position_in_grid]]) { for (uint k = 0; k < 16; ++k) o[k] = float4(k, k * k, i, 1); }\n", &e);
+    if (!lib) return e;
+    MTLComputePipelineDescriptor *pd = [MTLComputePipelineDescriptor new];
+    pd.computeFunction = [lib newFunctionWithName:@"read_cs"];
+    NSURL *url = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"mtlmatrix-%d.metalarchive", getpid()]]];
+    id<MTLBinaryArchive> archive = [D newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&error];
+    if (![archive addComputePipelineFunctionsWithDescriptor:pd error:&error] || ![archive serializeToURL:url error:&error]) return error.localizedDescription ?: @"archive";
+    MTLBinaryArchiveDescriptor *ad = [MTLBinaryArchiveDescriptor new];
+    ad.url = url;
+    archive = [D newBinaryArchiveWithDescriptor:ad error:&error];
+    [[NSFileManager defaultManager] removeItemAtURL:url error:NULL];
+    if (!archive) return error.localizedDescription ?: @"archive from disk";
+    pd.binaryArchives = @[archive];
+    id<MTLComputePipelineState> ps = [D newComputePipelineStateWithDescriptor:pd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&error];
+    if (!ps) return error.localizedDescription ?: @"the archive misses the pipeline";
+    id<MTLCommandBuffer> cb = [Q commandBuffer];
+    return capReadback(cb, lib, @[], nil, 0);
+  });
+}
 static void famCapFamily(void) {
+  famCapFamilyRows();
   for (size_t i = 0; i < sizeof CAP_COLOR_FMTS / sizeof *CAP_COLOR_FMTS; i++) {
     const CapColorFmt *F = &CAP_COLOR_FMTS[i];
     add([NSString stringWithFormat:@"cap.family.fmt.%s", F->name], ^NSString * { return capColorFormat(F); });
