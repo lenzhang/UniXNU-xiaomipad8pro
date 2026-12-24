@@ -112,7 +112,11 @@ enum {
 #define SM8750_SCM_EVENT_WAITQ_STALL "waitq-stall"
 
 struct Sm8750SmcResult;
-/* The generic diagnostic line shared by all four kext log ops. Only WAITQ_STALL appends age_us/polls. */
+/* The generic diagnostic report shared by all four kext log ops: newline-separated lines, each starting
+ * "smc: <event> P/N: " with the fields in the original order (only WAITQ_STALL appends age_us/polls), each at most
+ * SM8750_SCM_EVENT_LINE_MAX bytes so the longest kext prefix ("PianoPower: adsp: ") and the newline fit the 200-byte
+ * console line. Always terminated when size > 0; returns the length snprintf would have written. */
+enum { SM8750_SCM_EVENT_LINE_MAX = 172 };
 size_t Sm8750ScmFormatEvent(char *buf, size_t size, const char *event, const struct Sm8750SmcResult *r);
 
 typedef struct {

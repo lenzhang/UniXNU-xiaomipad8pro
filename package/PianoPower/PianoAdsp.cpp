@@ -145,6 +145,18 @@ void say(const char *fmt, ...) {
     va_end(ap);
     IOLog("PianoPower: adsp: %s\n", line);
 }
+// A newline-separated report printed one console line at a time: each line keeps the "PianoPower: adsp: " prefix.
+static void __attribute__((unused)) sayLines(char *text) {
+    char *line = text;
+    for (char *p = text;; ++p) {
+        if (*p != '\n' && *p != '\0') continue;
+        const char end = *p;
+        *p = '\0';
+        if (*line) say("%s", line);
+        if (!end) break;
+        line = p + 1;
+    }
+}
 void stage(int value) {gStage = value; say("step %d done: %s", value, piano_adsp_stage_name(value));}
 void fail(int step, int error) {
     gError = error;
@@ -891,7 +903,7 @@ void sleepUs(void *, uint32_t us) {if (us >= 1000) IOSleep(us / 1000); else IODe
 void scmLog(void *, const char *event, const Sm8750SmcResult *r) {
     char text[384];
     Sm8750ScmFormatEvent(text, sizeof text, event, r);
-    say("%s", text);
+    sayLines(text);
 }
 // The kernel-wide secure-call lock (package/include/PianoScmLock.h, docs/scm-lock.md): PianoA830's word, imported (PianoPower.json
 // names PianoA830 as a library). Taken after our own SCM mutex around every yielding request, and once around each image's PAS

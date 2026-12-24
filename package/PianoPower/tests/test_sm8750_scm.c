@@ -410,12 +410,74 @@ static void event_format(void)
     formatted.waitq_age_us = 2000000;
     formatted.waitq_polls = 1990;
     size_t n = Sm8750ScmFormatEvent(text, sizeof(text), SM8750_SCM_EVENT_WAITQ_STALL, &formatted);
-    CHECK(n < sizeof(text) && strstr(text, "smc: waitq-stall: ") == text && strstr(text, " age_us 2000000 polls 1990") != NULL,
+    CHECK(n < sizeof(text) && strstr(text, "smc: waitq-stall 1/1: ") == text && strstr(text, " age_us 2000000 polls 1990") != NULL,
           "waitq-stall event text: %s", text);
     const char *others[] = {SM8750_SCM_EVENT_STALL, SM8750_SCM_EVENT_WAITQ_CTX};
     for (unsigned i = 0; i < sizeof(others) / sizeof(others[0]); ++i) {
         Sm8750ScmFormatEvent(text, sizeof(text), others[i], &formatted);
         CHECK(strstr(text, "age_us") == NULL && strstr(text, "polls") == NULL, "other event has wait age: %s", text);
+    }
+}
+
+/* Worst case: every field at its maximum printed width for every event kind. Every line stays within 200 printed bytes
+ * (the kext prefix and newline included), starts with the event prefix and a sequential P/N part tag, carries every
+ * field, and only waitq-stall carries age_us/polls. */
+static void event_worst_case(void)
+{
+    char text[512];
+    Sm8750SmcResult r;
+    memset(&r, 0, sizeof(r));
+    r.x0 = -9223372036854775807LL - 1;
+    r.x1 = UINT64_MAX;
+    r.x2 = UINT64_MAX;
+    r.wq_ctx = UINT32_MAX;
+    r.call_ctx = UINT32_MAX;
+    r.status = -2147483647 - 1;
+    r.calls = UINT32_MAX;
+    r.interrupted = UINT32_MAX;
+    r.session = UINT64_MAX;
+    r.resume_min_us = UINT32_MAX;
+    r.resume_max_us = UINT32_MAX;
+    r.waitq_age_us = UINT32_MAX;
+    r.waitq_polls = UINT32_MAX;
+    const char *events[] = {SM8750_SCM_EVENT_STALL, SM8750_SCM_EVENT_WAITQ_CTX, SM8750_SCM_EVENT_WAITQ_STALL};
+    for (unsigned i = 0; i < sizeof(events) / sizeof(events[0]); ++i) {
+        memset(text, 0xaa, sizeof(text));
+        const size_t n = Sm8750ScmFormatEvent(text, sizeof(text), events[i], &r);
+        CHECK(n < sizeof(text) && strlen(text) == n, "event worst case length: %zu vs %zu", n, strlen(text));
+        unsigned lines = 0, total = 0;
+        const char *p = text;
+        while (*p) {
+            const char *e = strchr(p, '\n');
+            const size_t len = e ? (size_t)(e - p) : strlen(p);
+            CHECK(len > 0 && len <= SM8750_SCM_EVENT_LINE_MAX, "line longer than the event budget: %zu: %.80s", len, p);
+            CHECK(strlen("PianoPower: adsp: ") + len + 1 <= 200, "prefixed line longer than 200: %zu", len);
+            char line[256];
+            CHECK(len < sizeof(line), "line fits scratch");
+            memcpy(line, p, len);
+            line[len] = 0;
+            char head[64];
+            snprintf(head, sizeof(head), "smc: %s ", events[i]);
+            const size_t hl = strlen(head);
+            CHECK(strncmp(line, head, hl) == 0, "event line prefix: %s", line);
+            unsigned part = 0, parts = 0;
+            CHECK(line[hl] && sscanf(line + hl, "%u/%u: ", &part, &parts) == 2, "event part tag: %s", line);
+            if (!lines) total = parts;
+            CHECK(parts == total, "event total parts %u vs %u", parts, total);
+            ++lines;
+            CHECK(part == lines && part <= total, "event part %u of %u at line %u", part, total, lines);
+            p = e ? e + 1 : p + len;
+        }
+        CHECK(lines > 0 && lines == total, "event lines %u vs total %u", lines, total);
+        const char *fields[] = {"x0 -9223372036854775808", "x1 0xffffffffffffffff", "x2 0xffffffffffffffff",
+                                "wq_ctx 0xffffffff", "call_ctx 0xffffffff", "status -2147483648",
+                                "calls 4294967295", "interrupted 4294967295", "session 0xffffffffffffffff",
+                                "min_us 4294967295", "max_us 4294967295"};
+        for (unsigned f = 0; f < sizeof(fields) / sizeof(fields[0]); ++f)
+            CHECK(strstr(text, fields[f]) != NULL, "event field missing: %s", fields[f]);
+        const int wait = !strcmp(events[i], SM8750_SCM_EVENT_WAITQ_STALL);
+        CHECK((strstr(text, "age_us 4294967295") != NULL) == wait, "waitq-stall age_us presence: %s", text);
+        CHECK((strstr(text, "polls 4294967295") != NULL) == wait, "waitq-stall polls presence: %s", text);
     }
 }
 
@@ -426,6 +488,7 @@ int main(void)
     Sm8750ScmStatus s;
 
     event_format();
+    event_worst_case();
 
     /* Function ids and argument words as Linux builds them. */
     CHECK(SM8750_SCM_GPU_INIT_REGS == 0x42002801u && SM8750_SCM_IS_CALL_AVAIL == 0x42000601u &&

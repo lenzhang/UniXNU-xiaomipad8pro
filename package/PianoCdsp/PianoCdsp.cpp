@@ -129,6 +129,19 @@ void say(const char *fmt, ...) {
     va_end(ap);
     IOLog("PianoCdsp: %s\n", line);
 }
+// A newline-separated report printed one console line at a time: each line keeps the "PianoCdsp: " prefix, and the
+// formatters keep every line within the console line budget (PianoCdspPlan.h, Sm8750Scm.h).
+static void __attribute__((unused)) sayLines(char *text) {
+    char *line = text;
+    for (char *p = text;; ++p) {
+        if (*p != '\n' && *p != '\0') continue;
+        const char end = *p;
+        *p = '\0';
+        if (*line) say("%s", line);
+        if (!end) break;
+        line = p + 1;
+    }
+}
 void stage(int value) {gStage = value; say("step %d done: %s", value, piano_cdsp_stage_name(value));}
 void fail(int step, int error) {
     gError = error;
@@ -449,8 +462,9 @@ void scmAlive(void *) {piano_scm_lock_beat(&gScmShared.lock);}
 // Sm8750ScmOps.log: the layer's diagnostics, called with the SCM lock held (no sleeping). The start baseline and a stall print
 // identity at EL1: CPU, DAIF, ICC_PMR_EL1 and ICC_HPPIR1_EL1, GICR_ISPENDR0/ISACTIVER0/ISENABLER0 of that CPU and the
 // distributor's pending/active SPI words, the GICD_ISENABLER bit, priority and GICD_IROUTER of the first pending SPIs, the
-// session x6 and min/max resume us. The register walk and the line are PianoCdspPlan.c's pure functions (F1: every read
-// aligned and in its window); a mapping that failed is named "unmapped" and the rest is still printed.
+// session x6 and min/max resume us. The register walk and the newline-separated report (each line "smc: gic baseline P/N: "
+// or "smc: stall P/N: ", at most 200 printed bytes) are PianoCdspPlan.c's pure functions (F1: every read aligned and in its
+// window); a mapping that failed is named "unmapped" and the rest is still printed.
 uint32_t gicDiagRead32(void *, int window, uint32_t offset) {
     const Window &w = window == PIANO_CDSP_GIC_GICR ? gDiagGicr : gDiagGicd;
     return *reinterpret_cast<volatile uint32_t *>(w.va + offset);
@@ -475,16 +489,16 @@ void scmGicLog(bool baseline, const Sm8750SmcResult *r) {
     const PianoCdspGicLine line = {cpu, daif, pmr, hppir1, baseline ? 0 : r->interrupted, baseline ? 0 : r->calls,
                                    baseline ? 0 : r->session, baseline ? 0 : r->resume_min_us,
                                    baseline ? 0 : r->resume_max_us};
-    char text[768];
+    char text[PIANO_CDSP_GIC_REPORT_MAX];
     if (baseline) piano_cdsp_gic_baseline_format(text, sizeof text, &line, &snapshot);
     else piano_cdsp_gic_format(text, sizeof text, &line, &snapshot);
-    say("%s", text);
+    sayLines(text);
 }
 void scmLog(void *, const char *event, const Sm8750SmcResult *r) {
     if (strcmp(event, SM8750_SCM_EVENT_STALL) != 0) {
         char text[384];
         Sm8750ScmFormatEvent(text, sizeof text, event, r);
-        say("%s", text);
+        sayLines(text);
         return;
     }
     scmGicLog(false, r);

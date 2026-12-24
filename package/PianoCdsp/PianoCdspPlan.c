@@ -264,28 +264,113 @@ void piano_cdsp_gic_snapshot(PianoCdspGicRead32 read32, PianoCdspGicRead64 read6
     piano_cdsp_gic_dist(read32, read64, cookie, have_gicd, out);
 }
 
-static size_t gic_format(char *buf, size_t size, const PianoCdspGicLine *line, const PianoCdspGicSnapshot *s,
-                         int baseline)
+/* The report is packed token by token into lines of at most GIC_TOKEN_BUDGET bytes of fields; the line tag
+ * ("smc: gic baseline P/N: " at most 25 bytes, 28 reserved) brings every formatted line to at most
+ * PIANO_CDSP_GIC_LINE_MAX bytes, and PianoCdsp.cpp's "PianoCdsp: " prefix plus newline keeps the printed line within
+ * PIANO_CDSP_GIC_CONSOLE_LINE_MAX (200) bytes. A token never splits across lines and no field is dropped: the pending
+ * words and the detailed entries continue on further lines, and the pending SPIs beyond the detailed ones are the
+ * explicit "(+N more)". */
+enum { GIC_TOKEN_BUDGET = 160, GIC_TAG_RESERVE = 28, GIC_TOKEN_MAX = 128 };
+_Static_assert(GIC_TOKEN_BUDGET + GIC_TAG_RESERVE <= PIANO_CDSP_GIC_LINE_MAX, "GIC line budget");
+
+typedef struct {
+    char *buf;
+    size_t size;
+    size_t total;
+    const char *base;
+    unsigned parts, total_parts;
+    int emit;
+    size_t line_len;
+    char line[GIC_TOKEN_BUDGET + 1];
+} GicPack;
+
+static void gic_out(GicPack *p, const char *text, size_t bytes)
 {
-    if (!buf || !size) return 0;
-    buf[0] = 0;
-    if (!line || !s) return 0;
-    char pendWords[72] = "", actWords[72] = "", details[132] = "";
-    size_t pl = 0, al = 0, dl = 0;
-    for (unsigned w = 1; w <= 31; ++w) {
-        const uint32_t pv = s->pend[w - 1], av = s->act[w - 1];
-        if (pv && pl + 20 < sizeof pendWords)
-            pl += (size_t)snprintf(pendWords + pl, sizeof pendWords - pl, "%sw%u=%08x", pl ? "," : "", w, pv);
-        if (av && al + 20 < sizeof actWords)
-            al += (size_t)snprintf(actWords + al, sizeof actWords - al, "%sw%u=%08x", al ? "," : "", w, av);
+    if (!p->emit) return;
+    for (size_t i = 0; i < bytes; ++i) {
+        if (p->buf && p->total + 1 < p->size) p->buf[p->total] = text[i];
+        p->total++;
     }
-    unsigned listed = 0;
-    for (unsigned i = 0; i < s->listed && i < 4; ++i) {
-        const PianoCdspGicPending *p = &s->first[i];
-        if (listed >= 4 || dl + 34 >= sizeof details) continue;
-        dl += (size_t)snprintf(details + dl, sizeof details - dl, "%s%u[e%u a%u g%u p%02x r%llx]", dl ? "," : "", p->id,
-                               p->en, p->act, p->grp, p->pri, (unsigned long long)p->router);
-        listed++;
+    if (p->buf && p->size) p->buf[p->total < p->size ? p->total : p->size - 1] = 0;
+}
+
+static void gic_flush(GicPack *p)
+{
+    if (!p->line_len) return;
+    p->parts++;
+    if (p->emit) {
+        if (p->parts > 1) gic_out(p, "\n", 1);
+        char tag[48];
+        const int n = snprintf(tag, sizeof tag, "%s %u/%u: ", p->base, p->parts, p->total_parts);
+        if (n > 0) gic_out(p, tag, (size_t)n < sizeof tag ? (size_t)n : sizeof tag - 1);
+        gic_out(p, p->line, p->line_len);
+    }
+    p->line_len = 0;
+}
+
+static void gic_token(GicPack *p, const char *tok, size_t n)
+{
+    if (p->line_len && p->line_len + 1 + n > GIC_TOKEN_BUDGET) gic_flush(p);
+    const size_t sep = p->line_len ? 1 : 0;
+    if (p->emit) {
+        size_t at = p->line_len;
+        if (sep) p->line[at++] = ' ';
+        for (size_t i = 0; i < n; ++i) p->line[at + i] = tok[i];
+        p->line[at + n] = 0;
+    }
+    p->line_len += sep + n;
+}
+
+static void gic_words(GicPack *p, int gicd_ok, const char *label, const uint32_t *words)
+{
+    char tok[GIC_TOKEN_MAX];
+    int n;
+    if (!gicd_ok) {
+        n = snprintf(tok, sizeof tok, "%s=unmapped", label);
+        if (n > 0) gic_token(p, tok, (size_t)n);
+        return;
+    }
+    unsigned last = 0;
+    for (unsigned w = 1; w <= 31; ++w)
+        if (words[w - 1]) last = w;
+    if (!last) {
+        n = snprintf(tok, sizeof tok, "%s=0", label);
+        if (n > 0) gic_token(p, tok, (size_t)n);
+        return;
+    }
+    int first = 1;
+    for (unsigned w = 1; w <= 31; ++w) {
+        if (!words[w - 1]) continue;
+        if (first)
+            n = snprintf(tok, sizeof tok, "%s=w%u=%08x%s", label, w, words[w - 1], w == last ? "" : ",");
+        else
+            n = snprintf(tok, sizeof tok, "w%u=%08x%s", w, words[w - 1], w == last ? "" : ",");
+        if (n > 0) gic_token(p, tok, (size_t)n);
+        first = 0;
+    }
+}
+
+static void gic_emit(GicPack *p, const PianoCdspGicLine *line, const PianoCdspGicSnapshot *s, int baseline)
+{
+    char tok[GIC_TOKEN_MAX];
+    int n;
+    if (s->gicd_ok)
+        n = snprintf(tok, sizeof tok, "wq%u=[e%u a%u p%u g%u p%02x r%llx]", s->wq.id, s->wq.en, s->wq.act,
+                     s->wq.pend, s->wq.grp, s->wq.pri, (unsigned long long)s->wq.router);
+    else
+        n = snprintf(tok, sizeof tok, "wq%u=unmapped", (unsigned)PIANO_CDSP_GIC_WAITQ_INTID);
+    if (n > 0) gic_token(p, tok, (size_t)n);
+    if (!baseline) {
+        n = snprintf(tok, sizeof tok, "resumes=%u", line->resumes);
+        if (n > 0) gic_token(p, tok, (size_t)n);
+        n = snprintf(tok, sizeof tok, "calls=%u", line->calls);
+        if (n > 0) gic_token(p, tok, (size_t)n);
+        n = snprintf(tok, sizeof tok, "session=%#llx", (unsigned long long)line->session);
+        if (n > 0) gic_token(p, tok, (size_t)n);
+        n = snprintf(tok, sizeof tok, "min_us=%u", line->resume_min_us);
+        if (n > 0) gic_token(p, tok, (size_t)n);
+        n = snprintf(tok, sizeof tok, "max_us=%u", line->resume_max_us);
+        if (n > 0) gic_token(p, tok, (size_t)n);
     }
     unsigned top = (unsigned)(line->hppir1 & 0xffffffu);
     if (top >= 1020) {
@@ -293,27 +378,72 @@ static size_t gic_format(char *buf, size_t size, const PianoCdspGicLine *line, c
         if (s->gicr_ok && s->gicr_pend) top = 31u - (unsigned)__builtin_clz(s->gicr_pend);
         else if (s->top_word) top = s->top_word_at * 32 + 31u - (unsigned)__builtin_clz(s->top_word);
     }
-    char request[144] = "";
-    if (!baseline)
-        (void)snprintf(request, sizeof request, "resumes=%u calls=%u session=%#llx min_us=%u max_us=%u ",
-                       line->resumes, line->calls, (unsigned long long)line->session, line->resume_min_us,
-                       line->resume_max_us);
-    char wq[96];
-    if (s->gicd_ok)
-        (void)snprintf(wq, sizeof wq, "wq%u=[e%u a%u p%u g%u p%02x r%llx]", s->wq.id, s->wq.en, s->wq.act,
-                       s->wq.pend, s->wq.grp, s->wq.pri, (unsigned long long)s->wq.router);
-    else
-        (void)snprintf(wq, sizeof wq, "wq%u=unmapped", (unsigned)PIANO_CDSP_GIC_WAITQ_INTID);
-    return (size_t)snprintf(buf, size,
-        "smc: %s: %scpu=%u daif=%#llx I=%u ICC_PMR_EL1=%#llx "
-        "ICC_HPPIR1_EL1=%u top=%u GICR_ISPENDR0=%#x GICR_ISACTIVER0=%#x GICR_ISENABLER0=%#x GICD_ISPENDR=%s%s GICD_ISACTIVER=%s%s "
-        "pending=[%s%s] (id[e=GICD_ISENABLER a=active g=group p=priority r=GICD_IROUTER]) %s%s",
-        baseline ? "gic baseline" : "stall", request, line->cpu,
-        (unsigned long long)line->daif, (unsigned)((line->daif >> 7) & 1u), (unsigned long long)line->pmr,
-        (unsigned)(line->hppir1 & 0xffffffu), top, s->gicr_ok ? s->gicr_pend : 0, s->gicr_ok ? s->gicr_act : 0,
-        s->gicr_ok ? s->gicr_en : 0, pendWords[0] ? pendWords : (s->gicd_ok ? "0" : ""), s->gicd_ok ? "" : "unmapped",
-        actWords[0] ? actWords : (s->gicd_ok ? "0" : ""), s->gicd_ok ? "" : "unmapped", details,
-        s->pending > listed ? "+more" : "", wq, s->gicr_ok ? "" : " gicr=unmapped");
+    n = snprintf(tok, sizeof tok, "cpu=%u", line->cpu);
+    if (n > 0) gic_token(p, tok, (size_t)n);
+    n = snprintf(tok, sizeof tok, "daif=%#llx", (unsigned long long)line->daif);
+    if (n > 0) gic_token(p, tok, (size_t)n);
+    n = snprintf(tok, sizeof tok, "I=%u", (unsigned)((line->daif >> 7) & 1u));
+    if (n > 0) gic_token(p, tok, (size_t)n);
+    n = snprintf(tok, sizeof tok, "ICC_PMR_EL1=%#llx", (unsigned long long)line->pmr);
+    if (n > 0) gic_token(p, tok, (size_t)n);
+    n = snprintf(tok, sizeof tok, "ICC_HPPIR1_EL1=%u", (unsigned)(line->hppir1 & 0xffffffu));
+    if (n > 0) gic_token(p, tok, (size_t)n);
+    n = snprintf(tok, sizeof tok, "top=%u", top);
+    if (n > 0) gic_token(p, tok, (size_t)n);
+    n = snprintf(tok, sizeof tok, "GICR_ISPENDR0=%#x", (unsigned)(s->gicr_ok ? s->gicr_pend : 0));
+    if (n > 0) gic_token(p, tok, (size_t)n);
+    n = snprintf(tok, sizeof tok, "GICR_ISACTIVER0=%#x", (unsigned)(s->gicr_ok ? s->gicr_act : 0));
+    if (n > 0) gic_token(p, tok, (size_t)n);
+    n = snprintf(tok, sizeof tok, "GICR_ISENABLER0=%#x", (unsigned)(s->gicr_ok ? s->gicr_en : 0));
+    if (n > 0) gic_token(p, tok, (size_t)n);
+    if (!s->gicr_ok) gic_token(p, "gicr=unmapped", 13);
+    gic_words(p, s->gicd_ok, "GICD_ISPENDR", s->pend);
+    gic_words(p, s->gicd_ok, "GICD_ISACTIVER", s->act);
+    const unsigned listed = s->listed > 4 ? 4 : s->listed;
+    if (!listed) {
+        n = snprintf(tok, sizeof tok, "pending=%u[]", s->pending);
+        if (n > 0) gic_token(p, tok, (size_t)n);
+    } else {
+        for (unsigned i = 0; i < listed; ++i) {
+            const PianoCdspGicPending *q = &s->first[i];
+            const char *close = i + 1 == listed ? "]" : ",";
+            if (!i)
+                n = snprintf(tok, sizeof tok, "pending=%u[%u[e%u a%u g%u p%02x r%llx]%s", s->pending, q->id, q->en,
+                             q->act, q->grp, q->pri, (unsigned long long)q->router, close);
+            else
+                n = snprintf(tok, sizeof tok, "%u[e%u a%u g%u p%02x r%llx]%s", q->id, q->en, q->act, q->grp,
+                             q->pri, (unsigned long long)q->router, close);
+            if (n > 0) gic_token(p, tok, (size_t)n);
+        }
+    }
+    if (s->pending > listed) {
+        n = snprintf(tok, sizeof tok, "(+%u more)", s->pending - listed);
+        if (n > 0) gic_token(p, tok, (size_t)n);
+    }
+    static const char legend[] = "(id[e=GICD_ISENABLER a=active g=group p=priority r=GICD_IROUTER])";
+    gic_token(p, legend, sizeof legend - 1);
+}
+
+static size_t gic_format(char *buf, size_t size, const PianoCdspGicLine *line, const PianoCdspGicSnapshot *s,
+                         int baseline)
+{
+    if (!buf || !size) return 0;
+    buf[0] = 0;
+    if (!line || !s) return 0;
+    const char *base = baseline ? "smc: gic baseline" : "smc: stall";
+    GicPack p = {0};
+    p.base = base;
+    gic_emit(&p, line, s, baseline);
+    gic_flush(&p);
+    p.buf = buf;
+    p.size = size;
+    p.total = 0;
+    p.total_parts = p.parts;
+    p.parts = 0;
+    p.emit = 1;
+    gic_emit(&p, line, s, baseline);
+    gic_flush(&p);
+    return p.total;
 }
 
 size_t piano_cdsp_gic_format(char *buf, size_t size, const PianoCdspGicLine *line, const PianoCdspGicSnapshot *s)

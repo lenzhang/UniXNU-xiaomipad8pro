@@ -665,7 +665,7 @@ static size_t gicBaseline(char *buf, size_t size, const PianoCdspGicSnapshot &s)
 }
 static void gic_snapshot()
 {
-    char buf[1024];
+    char buf[PIANO_CDSP_GIC_REPORT_MAX];
     // 1. Nothing pending: the field names are kept, the GICR frame of CPU 0 is read (3 words), GICD words 1..31 are read.
     {
         GicFake f;
@@ -676,9 +676,15 @@ static void gic_snapshot()
         CHECK_EQ(f.gicd_reads, 65);
         CHECK_EQ(f.reads64, 1);
         gicLine(buf, sizeof buf, 0, 1023, s);
-        CHECK(strstr(buf, "smc: stall: resumes=1 calls=2 session=0xabc min_us=20 max_us=20 cpu=0 daif=0x3c0 I=1 ICC_PMR_EL1=0xff ICC_HPPIR1_EL1=1023 top=1023 ") != nullptr);
-        CHECK(strstr(buf, "GICR_ISPENDR0=0 GICR_ISACTIVER0=0 GICR_ISENABLER0=0 GICD_ISPENDR=0 GICD_ISACTIVER=0 pending=[] (id[e=GICD_ISENABLER a=active g=group p=priority r=GICD_IROUTER])") != nullptr);
-        CHECK(strstr(buf, "unmapped") == nullptr && strstr(buf, "+more") == nullptr);
+        CHECK(strstr(buf, "smc: stall 1/") == buf);
+        CHECK(strstr(buf, "resumes=1") != nullptr && strstr(buf, "calls=2") != nullptr && strstr(buf, "session=0xabc") != nullptr);
+        CHECK(strstr(buf, "min_us=20") != nullptr && strstr(buf, "max_us=20") != nullptr);
+        CHECK(strstr(buf, "cpu=0") != nullptr && strstr(buf, "daif=0x3c0") != nullptr && strstr(buf, "I=1") != nullptr);
+        CHECK(strstr(buf, "ICC_PMR_EL1=0xff") != nullptr && strstr(buf, "ICC_HPPIR1_EL1=1023") != nullptr && strstr(buf, "top=1023") != nullptr);
+        CHECK(strstr(buf, "GICR_ISPENDR0=0") != nullptr && strstr(buf, "GICR_ISACTIVER0=0") != nullptr && strstr(buf, "GICR_ISENABLER0=0") != nullptr);
+        CHECK(strstr(buf, "GICD_ISPENDR=0") != nullptr && strstr(buf, "GICD_ISACTIVER=0") != nullptr && strstr(buf, "pending=0[]") != nullptr);
+        CHECK(strstr(buf, "(id[e=GICD_ISENABLER a=active g=group p=priority r=GICD_IROUTER])") != nullptr);
+        CHECK(strstr(buf, "unmapped") == nullptr && strstr(buf, "more)") == nullptr);
         CHECK(strstr(buf, "wq994=[e0 a0 p0 g0 p00 r0]") != nullptr);
     }
     // 2. One pending SPI for each id & 3 value (1016..1019): the aligned priority word is read and the right byte is
@@ -703,10 +709,12 @@ static void gic_snapshot()
             CHECK_EQ(s.first[i].router, 0x1234);
         }
         gicLine(buf, sizeof buf, 0, 1023, s);
-        CHECK(strstr(buf, "pending=[1016[e1 a0 g1 p11 r1234],1017[e1 a0 g0 p22 r1234],1018[e1 a0 g1 p33 r1234],1019[e1 a0 g0 p44 r1234]] (id[e=GICD_ISENABLER") != nullptr);
-        CHECK(strstr(buf, "+more") == nullptr);
+        CHECK(strstr(buf, "pending=4[1016[e1 a0 g1 p11 r1234]") != nullptr);
+        CHECK(strstr(buf, "1017[e1 a0 g0 p22 r1234]") != nullptr && strstr(buf, "1018[e1 a0 g1 p33 r1234]") != nullptr);
+        CHECK(strstr(buf, "1019[e1 a0 g0 p44 r1234]") != nullptr && strstr(buf, "more)") == nullptr);
+        CHECK(strstr(buf, "(id[e=GICD_ISENABLER") != nullptr);
         gicLine(buf, sizeof buf, 0, 45, s);
-        CHECK(strstr(buf, "top=45 ") != nullptr);
+        CHECK(strstr(buf, "top=45") != nullptr);
     }
     // 3. INTID 1019 and bits above it in word 31: 1020..1023 are ignored (count, list, top = 1019); bits above only = none.
     {
@@ -720,7 +728,7 @@ static void gic_snapshot()
         CHECK(s.pending == 1 && s.listed == 1 && s.first[0].id == 1019 && s.first[0].pri == 0xaa && s.first[0].router == 0x77);
         CHECK(s.top_word == 0x08000000u && s.top_word_at == 31);
         gicLine(buf, sizeof buf, 0, 1023, s);
-        CHECK(strstr(buf, "top=1019 ") != nullptr && strstr(buf, "GICD_ISPENDR=w31=f8000000 ") != nullptr);
+        CHECK(strstr(buf, "top=1019") != nullptr && strstr(buf, "GICD_ISPENDR=w31=f8000000") != nullptr);
         CHECK(strstr(buf, "1019[e1 a0 g0 paa r77]") != nullptr && strstr(buf, "1020[") == nullptr);
         GicFake g;
         g.set32(PIANO_CDSP_GIC_GICD, 0x200 + 4 * 31, 0xf0000000u);
@@ -728,7 +736,7 @@ static void gic_snapshot()
         piano_cdsp_gic_snapshot(gicFakeRead32, gicFakeRead64, &g, 0, 1, 1, &t);
         CHECK(t.pending == 0 && t.listed == 0 && t.top_word == 0);
         gicLine(buf, sizeof buf, 0, 1023, t);
-        CHECK(strstr(buf, "top=1023 ") != nullptr && strstr(buf, "pending=[] ") != nullptr);
+        CHECK(strstr(buf, "top=1023") != nullptr && strstr(buf, "pending=0[]") != nullptr);
     }
     // 4. More than four pending: four are listed, the pending count is all six, and "+more" marks the rest.
     {
@@ -740,8 +748,9 @@ static void gic_snapshot()
         piano_cdsp_gic_snapshot(gicFakeRead32, gicFakeRead64, &f, 0, 1, 1, &s);
         CHECK(s.pending == 6 && s.listed == 4 && s.first[0].id == 32 && s.first[3].id == 35);
         gicLine(buf, sizeof buf, 0, 1023, s);
-        CHECK(strstr(buf, "pending=[32[e1 a0 g0 p11 r0],") != nullptr && strstr(buf, "p44") != nullptr);
-        CHECK(strstr(buf, "+more] (id[e=GICD_ISENABLER a=active g=group p=priority r=GICD_IROUTER])") != nullptr);
+        CHECK(strstr(buf, "pending=6[32[e1 a0 g0 p11 r0]") != nullptr && strstr(buf, "35[e1 a0 g0 p44 r0]") != nullptr);
+        CHECK(strstr(buf, "(+2 more)") != nullptr);
+        CHECK(strstr(buf, "(id[e=GICD_ISENABLER a=active g=group p=priority r=GICD_IROUTER])") != nullptr);
     }
     // 5. 31 words all ones: 988 pending SPIs (30*32 + 28), the text buffers never overflow and the line is terminated
     //    and inside its buffer, also when the caller's buffer is small.
@@ -761,7 +770,8 @@ static void gic_snapshot()
         memset(buf, 0xaa, sizeof buf);
         const size_t n = piano_cdsp_gic_format(buf, sizeof buf, &ln, &s);
         CHECK(n < sizeof buf && memchr(buf, 0, sizeof buf) != nullptr && strlen(buf) < sizeof buf);
-        CHECK(strstr(buf, "GICD_ISPENDR=w1=ffffffff,w2=ffffffff") != nullptr && strstr(buf, "+more]") != nullptr);
+        CHECK(strstr(buf, "GICD_ISPENDR=w1=ffffffff,") != nullptr && strstr(buf, "w2=ffffffff,") != nullptr);
+        CHECK(strstr(buf, "pending=988[") != nullptr && strstr(buf, "(+984 more)") != nullptr);
         char small[72];
         memset(small, 0xaa, sizeof small);
         (void)piano_cdsp_gic_format(small, 64, &ln, &s);
@@ -789,8 +799,9 @@ static void gic_snapshot()
         CHECK(s.gicr_ok && s.gicr_pend == 0x80000000u && s.gicr_act == 0x40000000u && s.gicr_en == 0x80000000u);
         CHECK_EQ(f.gicr_reads, 3);
         gicLine(buf, sizeof buf, 7, 1023, s);
-        CHECK(strstr(buf, "cpu=7 ") != nullptr && strstr(buf, "top=31 ") != nullptr);
-        CHECK(strstr(buf, "GICR_ISPENDR0=0x80000000 GICR_ISACTIVER0=0x40000000 GICR_ISENABLER0=0x80000000 ") != nullptr);
+        CHECK(strstr(buf, "cpu=7") != nullptr && strstr(buf, "top=31") != nullptr);
+        CHECK(strstr(buf, "GICR_ISPENDR0=0x80000000") != nullptr && strstr(buf, "GICR_ISACTIVER0=0x40000000") != nullptr);
+        CHECK(strstr(buf, "GICR_ISENABLER0=0x80000000") != nullptr);
         CHECK(strstr(buf, "gicr=unmapped") == nullptr);
     }
     // 7. CPU 8: no GICR read at all (8 frames), GICR reported as unmapped.
@@ -801,7 +812,7 @@ static void gic_snapshot()
         piano_cdsp_gic_snapshot(gicFakeRead32, gicFakeRead64, &f, 8, 1, 1, &s);
         CHECK(!s.gicr_ok && f.gicr_reads == 0 && s.gicr_pend == 0 && s.gicr_act == 0 && s.gicr_en == 0);
         gicLine(buf, sizeof buf, 8, 1023, s);
-        CHECK(strstr(buf, "GICR_ISPENDR0=0 ") != nullptr && strstr(buf, " gicr=unmapped") != nullptr);
+        CHECK(strstr(buf, "GICR_ISPENDR0=0") != nullptr && strstr(buf, "gicr=unmapped") != nullptr);
     }
     // 8. GICD unmapped: no distributor read; the rest of the line is still printed.
     {
@@ -811,7 +822,8 @@ static void gic_snapshot()
         piano_cdsp_gic_snapshot(gicFakeRead32, gicFakeRead64, &f, 0, 0, 1, &s);
         CHECK(!s.gicd_ok && f.gicd_reads == 0 && f.reads64 == 0 && f.gicr_reads == 3 && s.pending == 0);
         gicLine(buf, sizeof buf, 0, 1023, s);
-        CHECK(strstr(buf, "GICD_ISPENDR=unmapped GICD_ISACTIVER=unmapped pending=[] ") != nullptr);
+        CHECK(strstr(buf, "GICD_ISPENDR=unmapped") != nullptr && strstr(buf, "GICD_ISACTIVER=unmapped") != nullptr);
+        CHECK(strstr(buf, "pending=0[]") != nullptr);
     }
     // 9. GICR unmapped: no redistributor read; GICR fields zero and " gicr=unmapped".
     {
@@ -821,13 +833,14 @@ static void gic_snapshot()
         piano_cdsp_gic_snapshot(gicFakeRead32, gicFakeRead64, &f, 0, 1, 0, &s);
         CHECK(!s.gicr_ok && f.gicr_reads == 0 && f.gicd_reads == 65);
         gicLine(buf, sizeof buf, 0, 1023, s);
-        CHECK(strstr(buf, "GICR_ISPENDR0=0 GICR_ISACTIVER0=0 GICR_ISENABLER0=0 ") != nullptr && strstr(buf, " gicr=unmapped") != nullptr);
+        CHECK(strstr(buf, "GICR_ISPENDR0=0") != nullptr && strstr(buf, "GICR_ISACTIVER0=0") != nullptr);
+        CHECK(strstr(buf, "GICR_ISENABLER0=0") != nullptr && strstr(buf, "gicr=unmapped") != nullptr);
     }
 }
 
 static void gic_baseline()
 {
-    char buf[1024];
+    char buf[PIANO_CDSP_GIC_REPORT_MAX];
     constexpr unsigned id = PIANO_CDSP_GIC_WAITQ_INTID, word = id / 32, bit = 1u << (id % 32);
     static_assert(id == 994 && word == 31 && bit == 4);  // repository constant: SPI 962 + 32 = INTID 994
     const uint32_t pend = 0x200 + 4 * word, active = 0x300 + 4 * word, enable = 0x100 + 4 * word;
@@ -842,17 +855,18 @@ static void gic_baseline()
         PianoCdspGicSnapshot s{};
         piano_cdsp_gic_snapshot(gicFakeRead32, gicFakeRead64, &f, 0, 1, 1, &s);
         const size_t n = gicBaseline(buf, sizeof buf, s);
-        CHECK(n < sizeof buf && strncmp(buf, "smc: gic baseline: ", 19) == 0);
-        CHECK(strstr(buf, "cpu=0 daif=0 I=0 ICC_PMR_EL1=0xff ICC_HPPIR1_EL1=1023 top=1023 ") != nullptr);
-        CHECK(strstr(buf, "GICR_ISPENDR0=0 GICR_ISACTIVER0=0 GICR_ISENABLER0=0 ") != nullptr);
-        CHECK(strstr(buf, "GICD_ISPENDR=0 GICD_ISACTIVER=0 pending=[] ") != nullptr);
+        CHECK(n < sizeof buf && strstr(buf, "smc: gic baseline 1/") == buf);
+        CHECK(strstr(buf, "cpu=0") != nullptr && strstr(buf, "daif=0") != nullptr && strstr(buf, "I=0") != nullptr);
+        CHECK(strstr(buf, "ICC_PMR_EL1=0xff") != nullptr && strstr(buf, "ICC_HPPIR1_EL1=1023") != nullptr && strstr(buf, "top=1023") != nullptr);
+        CHECK(strstr(buf, "GICR_ISPENDR0=0") != nullptr && strstr(buf, "GICR_ISACTIVER0=0") != nullptr && strstr(buf, "GICR_ISENABLER0=0") != nullptr);
+        CHECK(strstr(buf, "GICD_ISPENDR=0") != nullptr && strstr(buf, "GICD_ISACTIVER=0") != nullptr && strstr(buf, "pending=0[]") != nullptr);
         CHECK(strstr(buf, "wq994=[e1 a0 p0 g0 p80 r1234]") != nullptr);
         CHECK(strstr(buf, "resumes=") == nullptr && strstr(buf, "calls=") == nullptr && strstr(buf, "session=") == nullptr);
         CHECK(strstr(buf, "min_us=") == nullptr && strstr(buf, "max_us=") == nullptr && strstr(buf, "unmapped") == nullptr);
         CHECK_EQ(s.wq.en, 1); CHECK_EQ(s.wq.act, 0); CHECK_EQ(s.wq.grp, 0); CHECK_EQ(s.wq.pri, 0x80);
         CHECK_EQ(f.gicd_reads, 65); CHECK_EQ(f.reads64, 1);
     }
-    // Enabled, pending and active, Group1: it appears both in pending=[...] and in the unconditional wq field.
+    // Enabled, pending and active, Group1: it appears both in pending=1[...] and in the unconditional wq field.
     {
         GicFake f;
         f.cpu = 3;
@@ -865,10 +879,10 @@ static void gic_baseline()
         PianoCdspGicSnapshot s{};
         piano_cdsp_gic_snapshot(gicFakeRead32, gicFakeRead64, &f, 3, 1, 1, &s);
         gicBaseline(buf, sizeof buf, s);
-        CHECK(strstr(buf, "smc: gic baseline: cpu=3 ") == buf);
-        CHECK(strstr(buf, "GICD_ISPENDR=w31=00000004 GICD_ISACTIVER=w31=00000004 ") != nullptr);
-        CHECK(strstr(buf, "pending=[994[e1 a1 g1 p40 rabcdef]] ") != nullptr);
-        CHECK(strstr(buf, "wq994=[e1 a1 p1 g1 p40 rabcdef]") != nullptr && strstr(buf, "top=994 ") != nullptr);
+        CHECK(strstr(buf, "smc: gic baseline 1/") == buf && strstr(buf, "cpu=3") != nullptr);
+        CHECK(strstr(buf, "GICD_ISPENDR=w31=00000004") != nullptr && strstr(buf, "GICD_ISACTIVER=w31=00000004") != nullptr);
+        CHECK(strstr(buf, "pending=1[994[e1 a1 g1 p40 rabcdef]") != nullptr);
+        CHECK(strstr(buf, "wq994=[e1 a1 p1 g1 p40 rabcdef]") != nullptr && strstr(buf, "top=994") != nullptr);
         CHECK(s.wq.id == id && s.wq.en == 1 && s.wq.act == 1 && s.wq.grp == 1 && s.wq.pri == 0x40);
     }
     // Disabled: all three state bits are zero, but priority and routing still identify the line.
@@ -890,7 +904,8 @@ static void gic_baseline()
         memset(buf, 0xaa, sizeof buf);
         const size_t n = gicBaseline(buf, sizeof buf, s);
         CHECK(n < sizeof buf && memchr(buf, 0, sizeof buf) != nullptr && strlen(buf) < sizeof buf);
-        CHECK(strstr(buf, "GICD_ISPENDR=w1=ffffffff,w2=ffffffff") != nullptr && strstr(buf, "+more]") != nullptr);
+        CHECK(strstr(buf, "GICD_ISPENDR=w1=ffffffff,") != nullptr && strstr(buf, "w2=ffffffff,") != nullptr);
+        CHECK(strstr(buf, "pending=988[") != nullptr && strstr(buf, "(+984 more)") != nullptr);
     }
     // Either mapping may fail independently; the other half and the wq/unmapped diagnosis are still printed.
     {
@@ -900,8 +915,9 @@ static void gic_baseline()
         PianoCdspGicSnapshot s{};
         piano_cdsp_gic_snapshot(gicFakeRead32, gicFakeRead64, &f, 0, 0, 1, &s);
         gicBaseline(buf, sizeof buf, s);
-        CHECK(strstr(buf, "GICR_ISPENDR0=0x1 ") != nullptr && strstr(buf, "gicr=unmapped") == nullptr);
-        CHECK(strstr(buf, "GICD_ISPENDR=unmapped GICD_ISACTIVER=unmapped pending=[] ") != nullptr);
+        CHECK(strstr(buf, "GICR_ISPENDR0=0x1") != nullptr && strstr(buf, "gicr=unmapped") == nullptr);
+        CHECK(strstr(buf, "GICD_ISPENDR=unmapped") != nullptr && strstr(buf, "GICD_ISACTIVER=unmapped") != nullptr);
+        CHECK(strstr(buf, "pending=0[]") != nullptr);
         CHECK(strstr(buf, "wq994=unmapped") != nullptr && f.gicd_reads == 0 && f.reads64 == 0 && f.gicr_reads == 3);
     }
     {
@@ -910,8 +926,111 @@ static void gic_baseline()
         PianoCdspGicSnapshot s{};
         piano_cdsp_gic_snapshot(gicFakeRead32, gicFakeRead64, &f, 0, 1, 0, &s);
         gicBaseline(buf, sizeof buf, s);
-        CHECK(strstr(buf, "GICD_ISPENDR=0 GICD_ISACTIVER=0 ") != nullptr && strstr(buf, "wq994=[") != nullptr);
+        CHECK(strstr(buf, "GICD_ISPENDR=0") != nullptr && strstr(buf, "GICD_ISACTIVER=0") != nullptr);
+        CHECK(strstr(buf, "wq994=[") != nullptr);
         CHECK(strstr(buf, "gicr=unmapped") != nullptr && f.gicr_reads == 0 && f.gicd_reads == 65);
+    }
+}
+
+static size_t occurrences(const char *hay, const char *needle)
+{
+    size_t n = 0;
+    for (const char *p = hay; (p = strstr(p, needle)) != nullptr; p += strlen(needle)) ++n;
+    return n;
+}
+
+/* Every line of a GIC report: the shared prefix, a sequential P/N part tag, and at most 200 printed bytes once the
+ * kext's "PianoCdsp: " prefix and the newline are added. Returns the number of lines. */
+static void check_gic_lines(const char *buf, const char *base, unsigned *lines)
+{
+    unsigned count = 0, total = 0;
+    const char *p = buf;
+    while (*p) {
+        const char *e = p;
+        while (*e && *e != '\n') ++e;
+        const size_t len = (size_t)(e - p);
+        CHECK(len > 0 && len <= PIANO_CDSP_GIC_LINE_MAX);
+        CHECK(strlen("PianoCdsp: ") + len + 1 <= PIANO_CDSP_GIC_CONSOLE_LINE_MAX);
+        char line[1024];
+        CHECK(len < sizeof line);
+        const size_t copy = len < sizeof line - 1 ? len : sizeof line - 1;
+        memcpy(line, p, copy);
+        line[copy] = 0;
+        char head[64];
+        snprintf(head, sizeof head, "smc: %s ", base);
+        const size_t hl = strlen(head);
+        CHECK(strncmp(line, head, hl) == 0);
+        unsigned part = 0, parts = 0;
+        CHECK(line[hl] && sscanf(line + hl, "%u/%u: ", &part, &parts) == 2);
+        if (!count) total = parts;
+        CHECK(parts == total);
+        ++count;
+        CHECK(part == count && part <= total);
+        p = *e ? e + 1 : e;
+    }
+    CHECK(count > 0 && count == total);
+    CHECK(buf[0] && buf[strlen(buf) - 1] != '\n');
+    *lines = count;
+}
+
+/* Worst case: every printed field at its maximum width, the longest pending list (all 31 GICD words and all four
+ * detailed INTIDs), and more pending SPIs than listed. Every line stays within 200 printed bytes, every field appears,
+ * the wq state leads and the pending list continues on further lines with an explicit (+N more). */
+static void gic_worst_case()
+{
+    const PianoCdspGicLine line = {0xffffffffu, ~0ull, ~0ull, ~0ull, 0xffffffffu, 0xffffffffu, ~0ull, 0xffffffffu,
+                                   0xffffffffu};
+    PianoCdspGicSnapshot s{};
+    s.cpu = 0xffffffffu;
+    s.gicd_ok = 1;
+    s.gicr_ok = 1;
+    s.gicr_pend = s.gicr_act = s.gicr_en = 0xffffffffu;
+    for (unsigned w = 0; w < 31; ++w) s.pend[w] = s.act[w] = 0xffffffffu;
+    s.pending = 0xffffffffu;
+    s.listed = 4;
+    for (unsigned i = 0; i < 4; ++i)
+        s.first[i] = (PianoCdspGicPending){0xffffffffu - 3 + i, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu,
+                                           ~0ull, 0xffffffffu};
+    s.top_word = 0x0fffffffu;
+    s.top_word_at = 31;
+    s.wq = (PianoCdspGicPending){0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, ~0ull, 0xffffffffu};
+    char buf[PIANO_CDSP_GIC_REPORT_MAX];
+    for (int baseline = 0; baseline <= 1; ++baseline) {
+        memset(buf, 0xaa, sizeof buf);
+        const size_t n = baseline ? piano_cdsp_gic_baseline_format(buf, sizeof buf, &line, &s)
+                                  : piano_cdsp_gic_format(buf, sizeof buf, &line, &s);
+        CHECK(n < sizeof buf && strlen(buf) == n && buf[n] == 0);
+        unsigned lines = 0;
+        check_gic_lines(buf, baseline ? "gic baseline" : "stall", &lines);
+        CHECK(lines >= 5);  // the long pending words and details continue on further lines
+        CHECK(strstr(buf, "wq4294967295=[e4294967295 a4294967295 p4294967295 g4294967295 pffffffff rffffffffffffffff]") != nullptr);
+        CHECK(strstr(buf, "cpu=4294967295") != nullptr && strstr(buf, "daif=0xffffffffffffffff") != nullptr);
+        CHECK(strstr(buf, "I=1") != nullptr && strstr(buf, "ICC_PMR_EL1=0xffffffffffffffff") != nullptr);
+        CHECK(strstr(buf, "ICC_HPPIR1_EL1=16777215") != nullptr && strstr(buf, "top=31") != nullptr);
+        CHECK(strstr(buf, "GICR_ISPENDR0=0xffffffff") != nullptr && strstr(buf, "GICR_ISACTIVER0=0xffffffff") != nullptr);
+        CHECK(strstr(buf, "GICR_ISENABLER0=0xffffffff") != nullptr && strstr(buf, "gicr=unmapped") == nullptr);
+        CHECK(strstr(buf, "GICD_ISPENDR=w1=ffffffff,") != nullptr && strstr(buf, "GICD_ISACTIVER=w1=ffffffff,") != nullptr);
+        for (unsigned w = 1; w <= 31; ++w) {
+            char tok[32];
+            snprintf(tok, sizeof tok, w < 31 ? "w%u=ffffffff," : "w%u=ffffffff", w);
+            CHECK_EQ(occurrences(buf, tok), 2);  // both pending and active word lists
+        }
+        CHECK(strstr(buf, "pending=4294967295[") != nullptr && strstr(buf, "(+4294967291 more)") != nullptr);
+        CHECK(strstr(buf, "(id[e=GICD_ISENABLER a=active g=group p=priority r=GICD_IROUTER])") != nullptr);
+        for (unsigned i = 0; i < 4; ++i) {
+            char detail[128];
+            snprintf(detail, sizeof detail, "%u[e4294967295 a4294967295 g4294967295 pffffffff rffffffffffffffff]",
+                     0xffffffffu - 3 + i);
+            CHECK(strstr(buf, detail) != nullptr);
+        }
+        if (baseline) {
+            CHECK(strstr(buf, "resumes=") == nullptr && strstr(buf, "calls=") == nullptr && strstr(buf, "session=") == nullptr);
+            CHECK(strstr(buf, "min_us=") == nullptr && strstr(buf, "max_us=") == nullptr);
+        } else {
+            CHECK(strstr(buf, "resumes=4294967295") != nullptr && strstr(buf, "calls=4294967295") != nullptr);
+            CHECK(strstr(buf, "session=0xffffffffffffffff") != nullptr && strstr(buf, "min_us=4294967295") != nullptr);
+            CHECK(strstr(buf, "max_us=4294967295") != nullptr);
+        }
     }
 }
 
@@ -969,6 +1088,7 @@ int main()
     retry_gate();
     gic_snapshot();
     gic_baseline();
+    gic_worst_case();
     gic_start_source();
     already_running_guard();
     printf("PianoCdsp plan host tests: %u checks, %u failures\n", checks, failures);

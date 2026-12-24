@@ -5,6 +5,94 @@
 int snprintf(char *buf, size_t size, const char *format, ...);
 int strcmp(const char *left, const char *right);
 
+/* Fields are packed token by token into lines of at most SCM_TOKEN_BUDGET bytes; the event tag ("smc: <event>
+ * P/N: ", at most 28 bytes for the longest event name and a 1-digit part count; the header's LINE_MAX reserves 28)
+ * keeps every formatted line within SM8750_SCM_EVENT_LINE_MAX and every kext's printed line within 200 bytes. The
+ * worst case (all fields at their widest, 13 tokens, 252 bytes with spaces) packs greedily into two lines. */
+enum { SCM_TOKEN_BUDGET = 144, SCM_TOKEN_MAX = 64 };
+
+typedef struct {
+    char *buf;
+    size_t size;
+    size_t total;
+    const char *event;
+    unsigned parts, total_parts;
+    int emit;
+    size_t line_len;
+    char line[SCM_TOKEN_BUDGET + 1];
+} ScmPack;
+
+static void scm_out(ScmPack *p, const char *text, size_t bytes)
+{
+    if (!p->emit) return;
+    for (size_t i = 0; i < bytes; ++i) {
+        if (p->buf && p->total + 1 < p->size) p->buf[p->total] = text[i];
+        p->total++;
+    }
+    if (p->buf && p->size) p->buf[p->total < p->size ? p->total : p->size - 1] = 0;
+}
+
+static void scm_flush(ScmPack *p)
+{
+    if (!p->line_len) return;
+    p->parts++;
+    if (p->emit) {
+        if (p->parts > 1) scm_out(p, "\n", 1);
+        char tag[64];
+        const int n = snprintf(tag, sizeof tag, "smc: %s %u/%u: ", p->event, p->parts, p->total_parts);
+        if (n > 0) scm_out(p, tag, (size_t)n < sizeof tag ? (size_t)n : sizeof tag - 1);
+        scm_out(p, p->line, p->line_len);
+    }
+    p->line_len = 0;
+}
+
+static void scm_token(ScmPack *p, const char *tok, size_t n)
+{
+    if (p->line_len && p->line_len + 1 + n > SCM_TOKEN_BUDGET) scm_flush(p);
+    const size_t sep = p->line_len ? 1 : 0;
+    if (p->emit) {
+        size_t at = p->line_len;
+        if (sep) p->line[at++] = ' ';
+        for (size_t i = 0; i < n; ++i) p->line[at + i] = tok[i];
+        p->line[at + n] = 0;
+    }
+    p->line_len += sep + n;
+}
+
+static void scm_tokens(ScmPack *p, const Sm8750SmcResult *r)
+{
+    char tok[SCM_TOKEN_MAX];
+    int n;
+    n = snprintf(tok, sizeof tok, "x0 %lld", (long long)r->x0);
+    if (n > 0) scm_token(p, tok, (size_t)n);
+    n = snprintf(tok, sizeof tok, "x1 %#llx", (unsigned long long)r->x1);
+    if (n > 0) scm_token(p, tok, (size_t)n);
+    n = snprintf(tok, sizeof tok, "x2 %#llx", (unsigned long long)r->x2);
+    if (n > 0) scm_token(p, tok, (size_t)n);
+    n = snprintf(tok, sizeof tok, "wq_ctx %#x", (unsigned)r->wq_ctx);
+    if (n > 0) scm_token(p, tok, (size_t)n);
+    n = snprintf(tok, sizeof tok, "call_ctx %#x", (unsigned)r->call_ctx);
+    if (n > 0) scm_token(p, tok, (size_t)n);
+    n = snprintf(tok, sizeof tok, "status %d", (int)r->status);
+    if (n > 0) scm_token(p, tok, (size_t)n);
+    n = snprintf(tok, sizeof tok, "calls %u", r->calls);
+    if (n > 0) scm_token(p, tok, (size_t)n);
+    n = snprintf(tok, sizeof tok, "interrupted %u", r->interrupted);
+    if (n > 0) scm_token(p, tok, (size_t)n);
+    n = snprintf(tok, sizeof tok, "session %#llx", (unsigned long long)r->session);
+    if (n > 0) scm_token(p, tok, (size_t)n);
+    n = snprintf(tok, sizeof tok, "min_us %u", r->resume_min_us);
+    if (n > 0) scm_token(p, tok, (size_t)n);
+    n = snprintf(tok, sizeof tok, "max_us %u", r->resume_max_us);
+    if (n > 0) scm_token(p, tok, (size_t)n);
+    if (!strcmp(p->event, SM8750_SCM_EVENT_WAITQ_STALL)) {
+        n = snprintf(tok, sizeof tok, "age_us %u", r->waitq_age_us);
+        if (n > 0) scm_token(p, tok, (size_t)n);
+        n = snprintf(tok, sizeof tok, "polls %u", r->waitq_polls);
+        if (n > 0) scm_token(p, tok, (size_t)n);
+    }
+}
+
 size_t Sm8750ScmFormatEvent(char *buf, size_t size, const char *event, const Sm8750SmcResult *r)
 {
     if (!buf || !size)
@@ -13,15 +101,19 @@ size_t Sm8750ScmFormatEvent(char *buf, size_t size, const char *event, const Sm8
         buf[0] = 0;
         return 0;
     }
-    char wait[48] = "";
-    if (!strcmp(event, SM8750_SCM_EVENT_WAITQ_STALL))
-        (void)snprintf(wait, sizeof(wait), " age_us %u polls %u", r->waitq_age_us, r->waitq_polls);
-    const int n = snprintf(buf, size,
-        "smc: %s: x0 %lld x1 %#llx x2 %#llx wq_ctx %#x call_ctx %#x status %d calls %u interrupted %u session %#llx "
-        "min_us %u max_us %u%s", event, (long long)r->x0, (unsigned long long)r->x1, (unsigned long long)r->x2,
-        r->wq_ctx, r->call_ctx, r->status, r->calls, r->interrupted, (unsigned long long)r->session,
-        r->resume_min_us, r->resume_max_us, wait);
-    return n < 0 ? 0 : (size_t)n;
+    ScmPack p = {0};
+    p.event = event;
+    scm_tokens(&p, r);
+    scm_flush(&p);
+    p.buf = buf;
+    p.size = size;
+    p.total = 0;
+    p.total_parts = p.parts;
+    p.parts = 0;
+    p.emit = 1;
+    scm_tokens(&p, r);
+    scm_flush(&p);
+    return p.total;
 }
 
 /* Request policy: when is x0/x1 a success. */

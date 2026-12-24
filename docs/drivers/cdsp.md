@@ -80,9 +80,9 @@ the DTB, votes and AOSS load_state off, metadata and files released) and retried
 boot unless a stop was requested: `machdep.piano_cdsp_state` carries `bringup retries=N
 failures=M first_fail=<step> (<name>) error=<code>`; a second failure parks as before with
 both reasons logged. The shared SCM layer never abandons an INTERRUPTED call; a stall logs
-one line with CPU, DAIF, the GIC pending/active bits and the x6 session.
-At CDSP start, immediately after its two GIC mappings, `PianoCdsp: smc: gic baseline: cpu=...` runs that same register walk once and includes the secure wait-queue state as `wq994=[e... a... p... g... p... r...]`.
-A good boot's baseline line has numeric GICD/GICR fields and no `unmapped`; `unmapped` or a missing baseline line means the later stall diagnostic is not trustworthy.
+a report with CPU, DAIF, the GIC pending/active bits and the x6 session.
+At CDSP start, immediately after its two GIC mappings, the baseline report (`PianoCdsp: smc: gic baseline P/N: ...`, one console line per part, each at most 200 bytes) runs that same register walk once: the secure wait-queue state first (`wq994=[e... a... p... g... p... r...]`), then cpu / daif / ICC_PMR_EL1 / ICC_HPPIR1_EL1 / GICR enables, then the GICD pending and active words and the detailed INTIDs (long pending lists continue on further lines and end with `(+N more)`). The stall report (`PianoCdsp: smc: stall P/N: ...`) carries the same fields after its request/resume/session fields.
+A good boot's baseline report has numeric GICD/GICR fields and no `unmapped`; `unmapped` or a missing baseline report means the later stall diagnostic is not trustworthy.
 
 Host tests exercise the protocol and build paths. The B1 audio and sensor
 regression boot, B2 PAS and GLINK, and B3 calculator round trip require a tablet.

@@ -225,10 +225,19 @@ void piano_cdsp_gic_dist(PianoCdspGicRead32 read32, PianoCdspGicRead64 read64, v
                          PianoCdspGicSnapshot *out);
 void piano_cdsp_gic_snapshot(PianoCdspGicRead32 read32, PianoCdspGicRead64 read64, void *cookie, unsigned cpu,
                              int have_gicd, int have_gicr, PianoCdspGicSnapshot *out);
-/* Writes the stall line ("smc: stall: resumes=... GICR_ISPENDR0=... GICD_ISPENDR=... pending=[...] (...) +more
- * gicr=unmapped") into buf, always terminated when size > 0; returns the length snprintf would have written. */
+/* The GIC report is newline-separated lines, each starting "smc: gic baseline P/N: " or "smc: stall P/N: " (P of N):
+ * the secure wait-queue state (wq994=[...]), the stall's request fields (stall only), cpu / daif / PMR / enables, then
+ * the pending GICD words and the detailed INTIDs; long pending lists continue on further lines and the pending SPIs
+ * beyond the detailed ones are the explicit "(+N more)". PianoCdsp.cpp prints each line as "PianoCdsp: <line>\n", so
+ * a formatted line is at most PIANO_CDSP_GIC_LINE_MAX bytes and the printed line (11-byte prefix and newline included)
+ * at most PIANO_CDSP_GIC_CONSOLE_LINE_MAX (200) bytes; the whole report is at most PIANO_CDSP_GIC_REPORT_MAX bytes.
+ * Each writer always terminates buf when size > 0 and returns the length snprintf would have written. */
+#define PIANO_CDSP_GIC_CONSOLE_LINE_MAX 200
+#define PIANO_CDSP_GIC_LINE_MAX 188
+#define PIANO_CDSP_GIC_REPORT_MAX 2560
+/* Writes the stall report ("smc: stall P/N: ...", with the request/resume/session fields) into buf. */
 size_t piano_cdsp_gic_format(char *buf, size_t size, const PianoCdspGicLine *line, const PianoCdspGicSnapshot *s);
-/* The start-of-day line: "smc: gic baseline: cpu=...", with no request/resume/session fields. */
+/* The start-of-day report ("smc: gic baseline P/N: ..."), with no request/resume/session fields. */
 size_t piano_cdsp_gic_baseline_format(char *buf, size_t size, const PianoCdspGicLine *line,
                                       const PianoCdspGicSnapshot *s);
 
