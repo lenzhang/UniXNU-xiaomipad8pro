@@ -153,6 +153,7 @@ class ArmDTOptionsTests(unittest.TestCase):
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / relative, dest)
         if PREPARE in scripts:
+            self.write('patches/k27/HELD', '# this series holds nothing back\n')
             verifier = Path('tooling/repro/k27-inputs.py')
             (self.root / verifier.parent).mkdir(parents=True)
             shutil.copyfile(ROOT / verifier, self.root / verifier)
